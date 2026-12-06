@@ -31,14 +31,32 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// Most selfcheck output kept.
 const MAX_OUTPUT: usize = 64 * 1024;
 
+/// Admission rules that refuse a selfcheck without saying anything about
+/// the sandbox: the account is frozen after `kill_all` (H4), or the helper
+/// is at its spawn limit or rate (H12).
+const NOT_ADMITTED: [&str; 2] = ["H4", "H12"];
+
 /// Run the selfcheck for both identities against the startup report and
-/// return the report with the selftest applied.
-pub(super) async fn run(state: &Arc<HelperState>, base: &HelperCapabilities) -> HelperCapabilities {
+/// return the report with the selftest applied. An identity whose
+/// selfcheck was not admitted (H4, H12) learns nothing and keeps its result
+/// from `previous`; the other is checked as usual (#157 re-review: a frozen
+/// tool account used to skip the harness's check too). `None` when
+/// neither was admitted: the caller keeps the last report.
+pub(super) async fn run(
+    state: &Arc<HelperState>,
+    base: &HelperCapabilities,
+    previous: &SelftestReport,
+) -> Option<HelperCapabilities> {
     let tool = identity(state, base, Account::Tool, TOOL_PROFILE).await;
     let harness = identity(state, base, Account::Harness, HARNESS_PROFILE).await;
+    if tool.is_none() && harness.is_none() {
+        return None;
+    }
+    let tool = tool.unwrap_or_else(|| previous.tool.clone());
+    let harness = harness.unwrap_or_else(|| previous.harness.clone());
     let mut caps = base.clone();
     selfcheck::apply(&mut caps, SelftestReport { tool, harness });
-    caps
+    Some(caps)
 }
 
 /// A directory DAC lets everyone write but no profile grants: only
@@ -68,12 +86,13 @@ impl Drop for ProbeDir {
 /// happen. When Landlock was applied, the UID checks run once more without
 /// it: they test DAC, the first line of defence (§4.11), and a Landlock
 /// deny set would otherwise refuse `kernel_dir` for them (#146 review).
+/// `None`: not admitted (see [`run`]).
 async fn identity(
     state: &Arc<HelperState>,
     base: &HelperCapabilities,
     account: Account,
     profile: &str,
-) -> SelftestResult {
+) -> Option<SelftestResult> {
     let mut require = Requirements {
         landlock: base.landlock.fs,
         seccomp: base.seccomp.available,
@@ -104,6 +123,8 @@ async fn identity(
                 .seccomp
                 .then(|| selfcheck::filter_count().unwrap_or(0)),
             egress: base.egress_filter.in_effect(),
+            // Only the tool account loses loopback DNS (#157 decision).
+            dns: base.egress_filter.in_effect() && account == Account::Tool,
         };
         let outcome = check(state, base, account, profile, &args, require).await;
         drop(probe);
@@ -127,6 +148,10 @@ async fn identity(
                 failed.push(CGROUP.to_owned());
                 require.cgroup = false;
             }
+            Err((step, message)) if NOT_ADMITTED.contains(&step.as_str()) => {
+                eprintln!("andromeda-sandbox spawner: selfcheck {account} not admitted: {message}");
+                return None;
+            }
             Err((step, message)) => {
                 eprintln!("andromeda-sandbox spawner: selfcheck {account} at {step}: {message}");
                 failed.push(SPAWN.to_owned());
@@ -142,6 +167,7 @@ async fn identity(
             probe_dir: None,
             seccomp: None,
             egress: false,
+            dns: false,
         };
         let without = Requirements {
             landlock: false,
@@ -149,6 +175,10 @@ async fn identity(
         };
         match check(state, base, account, profile, &args, without).await {
             Ok(report) => failed.extend(report.result(&args.checks()).failed),
+            Err((step, message)) if NOT_ADMITTED.contains(&step.as_str()) => {
+                eprintln!("andromeda-sandbox spawner: selfcheck {account} not admitted: {message}");
+                return None;
+            }
             Err((step, message)) => {
                 eprintln!(
                     "andromeda-sandbox spawner: selfcheck {account} without Landlock at {step}: {message}"
@@ -159,10 +189,10 @@ async fn identity(
     }
     failed.sort();
     failed.dedup();
-    SelftestResult {
+    Some(SelftestResult {
         ok: failed.is_empty(),
         failed,
-    }
+    })
 }
 
 /// One selfcheck run. The report counts only if the selfcheck exited

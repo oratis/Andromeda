@@ -25,14 +25,22 @@ axum.workspace = true
 # no new crate to the lockfile.
 chrono.workspace = true
 clap.workspace = true
+# The single-instance lock on `kernel/.lock` (startup step 3). Already locked.
+fs4.workspace = true
 # Buffers request bodies under the per-endpoint limit (`src/endpoints.rs`).
 # Already locked through axum, so this adds no lockfile entry.
 http-body-util = "0.1.3"
+# Core dumps off at startup step 1 (`setrlimit`, Linux `PR_SET_DUMPABLE`) and
+# `O_NOFOLLOW` on `kernel/.lock`. Already locked for the executor, so this adds
+# no lockfile entry.
+rustix = { workspace = true, features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
+# Condenses the kernel signing key's seed (startup step 5). Already locked.
+sha2.workspace = true
 thiserror.workspace = true
-# `sync`, `time` and `io-util`: the supervisor's timers, channels and
-# readiness probes.
+# `sync` and `time`: the listener's connection cap and idle timeout, and
+# the supervisor's timers and channels; `io-util`: its readiness probes.
 tokio = { workspace = true, features = ["io-util", "sync", "time"] }
 # Deployment configuration (`src/config.rs`); same version and features as
 # `andromeda-policy`, so this adds no lockfile entry.
