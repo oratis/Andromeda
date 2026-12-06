@@ -185,3 +185,39 @@ fn services_start_after_what_they_name_and_cycles_are_refused() {
     let twice = start_order(&[s("a", ""), s("a", "")]).unwrap_err();
     assert_eq!(twice.code(), "reference_invalid");
 }
+
+/// T11 §4.2.2: the built-in `lisa` service, made from `andromeda-lisa`'s
+/// facts for the Linux layout, passes this crate's rules as a built-in
+/// manifest (a generation could not use the name or the account).
+#[test]
+fn the_builtin_lisa_service_is_a_valid_manifest() {
+    use andromeda_lisa::launch;
+    let paths =
+        andromeda_core::paths::Paths::for_layout(&andromeda_core::paths::InstallLayout::LinuxFhs)
+            .unwrap();
+    let quoted = |text: &str| serde_json::to_string(text).unwrap();
+    let argv: Vec<String> = launch::argv(&paths)
+        .iter()
+        .map(|word| quoted(word))
+        .collect();
+    let text = format!(
+        "schema = 1\nname = {name}\naccount = \"harness\"\nargv = [{argv}]\ncwd = {cwd}\n\
+         profiles = [\"cli\", \"gui\"]\nrestart = \"always\"\ncritical = true\n\
+         [ready]\nkind = \"http\"\ntarget = {target}\ntimeout_seconds = {timeout}\n\
+         [stop]\nsignal = {signal}\ngrace_seconds = {grace}\n",
+        name = quoted(launch::SERVICE),
+        argv = argv.join(", "),
+        cwd = quoted(launch::cwd(&paths).to_str().unwrap()),
+        target = quoted(&launch::ready_target()),
+        timeout = launch::READY_TIMEOUT_SECONDS,
+        signal = quoted(launch::STOP_SIGNAL),
+        grace = launch::STOP_GRACE_SECONDS,
+    );
+    let manifest = ServiceManifest::parse("builtin:lisa", &text, ServiceSource::Builtin)
+        .unwrap_or_else(|error| panic!("{error}\n{text}"));
+    assert_eq!(manifest.argv, launch::argv(&paths));
+    assert!(
+        ServiceManifest::parse("services/lisa.toml", &text, ServiceSource::Generation).is_err(),
+        "only the built-in may be lisa"
+    );
+}

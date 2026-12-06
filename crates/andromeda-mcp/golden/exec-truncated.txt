@@ -1,0 +1,77 @@
+=== andromeda_exec: output over the limit (isError: false; 49856 bytes, sha256 b33455daa42b65b9ae3d460a73a7d7b8704a1812b24a3bbd4bb0ede87eadcd67)
+andromeda: exited, exit code 0
+{
+  "duration_ms": 1234,
+  "exec_id": "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10",
+  "exit_code": 0,
+  "isolation": {
+    "backend": "linux-landlock",
+    "boundary": "container",
+    "features": [
+      "uid_separation",
+      "landlock"
+    ],
+    "level": "sandbox"
+  },
+  "reason": "exited",
+  "signal": null,
+  "state": "exited",
+  "stderr": "<untrusted:2>",
+  "stderr_bytes_total": 0,
+  "stdout": "<untrusted:1>",
+  "stdout_bytes_total": 168000,
+  "truncated": true
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_exec/stdout">>>
+line 00000 of the build log
+line 00001 of the build log
+line 00002 of the build log
+line 00003 of the build log
+line 00004 of the build log
+line 00005 of the build log
+line 00006 of the build log
+line 00007 of the build log
+line 00008 of the build log
+line 00009 of the build log
+line 00010 of the build log
+line 00011 of the 
+[golden: 3610 bytes elided]
+e build log
+line 00141 of the build log
+line 00142 of the build log
+line 00143 of the build log
+line 00144 of the build log
+line 00145 of the build log
+line 001[… 118896 bytes omitted …]e build log
+line 04393 of the build log
+line 04394 of the build log
+line 04395 of the build log
+line 04396 of the build log
+line 04397 of the build log
+line 043
+[golden: 44396 bytes elided]
+log
+line 05984 of the build log
+line 05985 of the build log
+line 05986 of the build log
+line 05987 of the build log
+line 05988 of the build log
+line 05989 of the build log
+line 05990 of the build log
+line 05991 of the build log
+line 05992 of the build log
+line 05993 of the build log
+line 05994 of the build log
+line 05995 of the build log
+line 05996 of the build log
+line 05997 of the build log
+line 05998 of the build log
+line 05999 of the build log
+
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_exec/stderr">>>
+
+<<<END-EXTERNAL-CONTENT id=<id2>>>>
+

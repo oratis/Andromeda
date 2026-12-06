@@ -328,7 +328,7 @@ fn exec_refused(error: &crate::client::ClientError) -> String {
 }
 
 /// Bytes of a `stdout`/`stderr` event: `data` (UTF-8) or `data_b64`.
-fn chunk(event: &Value) -> Option<Vec<u8>> {
+pub(crate) fn chunk(event: &Value) -> Option<Vec<u8>> {
     if let Some(text) = event.get("data").and_then(Value::as_str) {
         return Some(text.as_bytes().to_vec());
     }
@@ -338,7 +338,7 @@ fn chunk(event: &Value) -> Option<Vec<u8>> {
 /// The shell convention: the exit code (0–255), or 128 + the signal's
 /// number on this host (the executor runs on the same host). Anything else
 /// is 125, "outcome unknown".
-fn exit_code(event: &Value) -> i32 {
+pub(crate) fn exit_code(event: &Value) -> i32 {
     use signal_hook::consts as sig;
     if let Some(code) = event.get("exit_code").and_then(Value::as_i64) {
         return u8::try_from(code).map_or(125, i32::from);

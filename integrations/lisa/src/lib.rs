@@ -10,7 +10,10 @@
 //!   `LISA_HOME` before LISA starts (preflight P2 and the fixed part of P3).
 //! - [`plugin`]: renders the `andromeda` LISA plugin (hooks, MCP
 //!   registration) and materializes it into `plugins/andromeda/` (P3).
+//! - [`launch`]: the built-in `lisa` service's command line and
+//!   environment, and preflight P1 and P5 (T11 §4.2.2–§4.2.4).
 
+pub mod launch;
 pub mod layout;
 pub mod plugin;
 pub mod prepare;
