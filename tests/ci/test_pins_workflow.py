@@ -30,6 +30,12 @@ class RenovateTests(unittest.TestCase):
         found = {m["depName"]: m["currentValue"] for m in pattern.finditer(ci)}
         self.assertIn("cargo-audit", found)
         self.assertIn("cargo-deny", found)
+        self.assertIn("/^images/linux/Containerfile$/", manager["managerFilePatterns"])
+        containerfile = "    cargo install --locked cargo-auditable@0.7.8 \\\n && cargo install --locked --features cli cargo-about@0.9.3"
+        self.assertEqual(
+            [(m["depName"], m["currentValue"]) for m in pattern.finditer(containerfile)],
+            [("cargo-auditable", "0.7.8"), ("cargo-about", "0.9.3")],
+        )
         line = "tool: cargo-auditable@0.7.8,cargo-audit@0.23.0"
         self.assertEqual(
             [(m["depName"], m["currentValue"]) for m in pattern.finditer(line)],

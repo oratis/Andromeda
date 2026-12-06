@@ -54,8 +54,8 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Cargo-installed CI tools written as name@x.y.z (taiki-e/install-action `tool:` lists).",
-      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+      "description": "Cargo-installed tools written as name@x.y.z (taiki-e/install-action `tool:` lists, `cargo install` in the Containerfile).",
+      "managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/", "/^images/linux/Containerfile$/"],
       "matchStrings": [
         "(?<depName>cargo-audit|cargo-deny|cargo-about|cargo-auditable)@(?<currentValue>\\d+\\.\\d+\\.\\d+)"
       ],
