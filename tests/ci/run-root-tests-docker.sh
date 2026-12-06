@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# The second environment of T06 §6 (T06-14): the root-only executor tests in
+# a default, unprivileged Docker container, the way most users run the
+# image. Compared with the runner itself there is no CAP_NET_ADMIN (no
+# egress filter), cgroups are read-only (rlimit fallback) and the container
+# runtime's own seccomp profile applies. The tests skip or narrow what such
+# an environment cannot do and say so.
+set -euo pipefail
+
+# The Rust builder image of images/linux/Containerfile, by digest
+# (check-toolchain-pins.sh checks the toolchain and that a digest is there).
+image="rust:1.100.1-trixie@sha256:b374c4920d0fe1b53f8f6159590c7c9cdfa1ed7e0c1528eee734c82df0e31771"
+summary=$(mktemp)
+trap 'rm -f "$summary"' EXIT
+status=0
+docker run --rm \
+  -v "$PWD":/src -w /src \
+  -v "$summary":/summary \
+  -e CARGO_PROFILE_DEV_DEBUG=0 \
+  -e CARGO_TERM_COLOR=always \
+  "$image" bash -euo pipefail -c '
+    for account in andromeda-test-kernel andromeda-test-harness andromeda-test-tool; do
+      useradd --system --no-create-home --shell /usr/sbin/nologin "$account"
+    done
+    export ANDROMEDA_TEST_ACCOUNTS=andromeda-test-kernel,andromeda-test-harness,andromeda-test-tool
+    # What this environment has: Landlock and our seccomp, a runtime seccomp
+    # filter before ours, no egress filter (no CAP_NET_ADMIN), read-only
+    # cgroups. The tests assert exactly that and fail instead of skipping
+    # (#159 review); ANDROMEDA_REQUIRE_LANDLOCK keeps the Landlock tests
+    # from skipping too.
+    export ANDROMEDA_TEST_EXPECT=docker ANDROMEDA_TEST_SUMMARY=/summary
+    export ANDROMEDA_REQUIRE_LANDLOCK=1
+    cargo test -p andromeda-executor --locked -- --test-threads=1
+  ' || status=$?
+echo "asserted groups:"
+cat "$summary"
+if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+  { echo '### executor root tests (docker)'; sed 's/^/- /' "$summary"; } >>"$GITHUB_STEP_SUMMARY"
+fi
+# A default container has no NET_ADMIN, so no pf; the rest must have been
+# asserted, with every generated probe (#159 re-review).
+expected='adversarial (docker): asserted dac, seccomp, landlock; 14 generated probes'
+if ! grep -qF "$expected" "$summary"; then
+  echo "the summary lacks: $expected" >&2
+  status=1
+fi
+exit "$status"

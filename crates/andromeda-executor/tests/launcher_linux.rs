@@ -41,10 +41,26 @@ fn private_dir() -> PathBuf {
     paths.spawner_private_dir().unwrap().to_owned()
 }
 
+/// What a CI environment promises (#159 review): `full` on the runner,
+/// `docker` in a default container, whose runtime installs a seccomp filter
+/// of its own. Unset (a developer's machine), tests skip what is missing.
+fn expected() -> Option<String> {
+    let value = std::env::var("ANDROMEDA_TEST_EXPECT").ok()?;
+    assert!(
+        matches!(value.as_str(), "full" | "docker"),
+        "ANDROMEDA_TEST_EXPECT={value}: expected full or docker"
+    );
+    Some(value)
+}
+
 fn as_root() -> bool {
     if rustix::process::geteuid().is_root() {
         return true;
     }
+    assert!(
+        expected().is_none(),
+        "ANDROMEDA_TEST_EXPECT is set, but the test does not run as root"
+    );
     eprintln!("skipped: launcher tests need root");
     false
 }
@@ -1369,11 +1385,28 @@ fn the_standard_seccomp_policy_and_its_inet_tiers() {
         return;
     }
     let baseline = seccomp_probe(InetRule::Allow, false, false);
-    // Without the filter, user namespaces work for the target: otherwise
-    // the refusals below would prove nothing.
-    assert_eq!(baseline.get("unshare_newuser"), "ok", "{}", baseline.0);
-    assert_eq!(baseline.get("clone_newuser"), "ok");
-    assert_eq!(baseline.get("clone3"), "EINVAL");
+    // A container runtime's own filter (Docker's default profile) is
+    // already there before ours: it refuses user namespaces and answers
+    // clone3 with ENOSYS itself. The environment must say which it is, so
+    // neither case passes for the other (#159 review).
+    let outer = baseline.get("Seccomp") == "2";
+    match expected().as_deref() {
+        Some("docker") => assert!(outer, "no runtime filter in docker: {}", baseline.0),
+        Some(_) => assert!(!outer, "a filter before ours on the runner: {}", baseline.0),
+        None => {}
+    }
+    if outer {
+        // The refusals below prove nothing about our filter here; the
+        // runner's job, without an outer filter, covers them.
+        eprintln!("note: an outer seccomp filter refuses user namespaces already");
+        assert_eq!(baseline.get("unshare_newuser"), "EPERM", "{}", baseline.0);
+    } else {
+        // Without the filter, user namespaces work for the target:
+        // otherwise the refusals below would prove nothing.
+        assert_eq!(baseline.get("unshare_newuser"), "ok", "{}", baseline.0);
+        assert_eq!(baseline.get("clone_newuser"), "ok");
+        assert_eq!(baseline.get("clone3"), "EINVAL");
+    }
     assert_eq!(baseline.get("socket:2:1"), "ok");
     assert_eq!(baseline.get("socket:2:2"), "ok");
     for inet in [InetRule::Allow, InetRule::DenyAll, InetRule::DenyDgramRaw] {

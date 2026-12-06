@@ -2151,3 +2151,32 @@ async fn credentials_follow_the_need_and_die_with_a_refused_start() {
     assert!(refused.is_err());
     assert_eq!(table.live_count(), 0, "the issued credential was revoked");
 }
+
+/// A8, second half (T06 §6; untested until the #159 review): a `cwd` that
+/// is a link in the workspace to `LISA_HOME` or the kernel directory is
+/// resolved first and refused as outside the profile (400), like the
+/// directory itself.
+#[tokio::test]
+async fn a_cwd_linked_into_a_deny_root_is_refused() {
+    let w = world().await;
+    std::fs::create_dir_all(w.root.join("home/lisa")).unwrap();
+    for (link, target) in [("l", "home/lisa"), ("k", "home/kernel")] {
+        let at = w.root.join("ws/app").join(link);
+        std::os::unix::fs::symlink(w.root.join(target), &at).unwrap();
+        let mut action = execute(&w, "pwd", &[]);
+        if let Action::Execute { cwd, .. } = &mut action {
+            *cwd = at;
+        }
+        let refused = w
+            .service
+            .start(ExecOrigin::Operator, request(action, None))
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(&refused, andromeda_executor::ExecError::BadRequest(m) if m.contains("outside the profile")),
+            "{link}: {refused:?}"
+        );
+    }
+    assert!(w.backend.spawned.lock().unwrap().is_empty());
+}
