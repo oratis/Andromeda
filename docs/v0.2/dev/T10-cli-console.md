@@ -507,6 +507,8 @@ $ andromeda audit verify
   - **`chain_verifiable` 为假**（协调者的决定，2026-12-06）：
     - 带 `kinds`：是部分记录（`not_verifiable`），不做链检查；
     - 不带 `kinds`：只可能是范围跨越了隔离（#272）。这时检查做到序号跳过的地方为止，记 `quarantine_crossed`，`quarantine` 里给出两侧的序号，并提示用 `--to-seq <after_seq>` 与 `--from-seq <resume_seq + 1>` 分别校验两侧。
+      起点是清理过的（`anchored`）时，前一侧改为 `--from-seq <first_seq + 1> --to-seq <after_seq>`：它的 `audit.pruned` 记录通常写在跳号之后，单独校验前一侧就找不到它。
+      提示同时说明跨过跳号的那一步两边都不检查，两侧都通过不等于整份日志通过；最早保留的记录恰好是恢复点时会误报 `anchor_unconfirmed`（T03 §9 第 7 条的已知限制）。
     - 两种情况下，没有覆盖整份导出的检查都显示为“没检查”（`null`、“–”），既不算通过也不算失败（跳号之前发现的问题照样报 ✘），记录照常计数。
     - 首行列出隔离恢复点、让客户端跨过跳号，是 v0.2 之后的后续项（T03 §9 第 7 条）。
   - **链尾**：读完后核对。`GET /v2/audit?after_seq=<last_seq>&limit=1` 有下一条时，它必须是 `last_seq + 1` 且 `prev` 等于 `last_hash`；没有时，`GET /v2/health` 的 `audit.tail_seq`、`tail_hash` 必须等于它们。

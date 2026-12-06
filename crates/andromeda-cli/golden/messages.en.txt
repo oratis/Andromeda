@@ -171,8 +171,9 @@
 [Audit::VerifyTail] Tail: seq 48239, hash 4e0a5c2e9b1d7f3a8c6e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a. Keep both off this machine: a later check can show they are still on the chain.
 [Audit::VerifyPassed] passed
 [Audit::VerifyNothing] nothing was checked: the range holds no records
-[Audit::QuarantineHint] The log skips from seq 40000 to seq 40100 at a quarantine. Verify each side on its own: `andromeda audit verify --to-seq 40000` and `andromeda audit verify --from-seq 40101`.
-[Audit::QuarantineHint] The export crosses a quarantine. Verify each side on its own with --to-seq and --from-seq.
+[Audit::QuarantineHint] The log skips from seq 40000 to seq 40100 (the export's header says a quarantine lies in its range). Verify each side on its own: `andromeda audit verify --to-seq 40000` and `andromeda audit verify --from-seq 40101`. The step across the skip is checked by neither: both passing is not the whole log passing.
+[Audit::QuarantineHint] The log skips from seq 40000 to seq 40100 (the export's header says a quarantine lies in its range). Verify each side on its own: `andromeda audit verify --from-seq 1002 --to-seq 40000` and `andromeda audit verify --from-seq 40101`. The step across the skip is checked by neither: both passing is not the whole log passing.
+[Audit::QuarantineHint] The export's header says a quarantine lies in its range. Verify each side on its own with --to-seq and --from-seq; the step across it is checked by neither.
 [Audit::TailMoving] andromedad's log kept growing while the tail was compared, so it was not compared
 [Audit::VerifyFailed] the audit chain did not verify: 1 problem
 [Audit::TailUnknown] andromedad did not report its audit tail, so the tail was not compared

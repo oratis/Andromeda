@@ -723,6 +723,31 @@ fn a_run_across_a_quarantine_says_how_to_verify_each_side() {
         json!({"after_seq": 3, "resume_seq": 10})
     );
     assert_eq!(report["records"], 5);
+
+    // A pruned start (its `audit.pruned` record lies past the skip): the
+    // first side starts from its own first record, which needs no anchor
+    // (#281 re-review).
+    let mut records = chain(5, 3, &"a".repeat(64));
+    records.extend(chain(20, 2, &"e".repeat(64)));
+    let tail = previous_line_hash(records[4].as_bytes());
+    let server = serve(
+        Daemon::new(Export::Whole(sealed_across(&records)))
+            .get("GET /v2/audit?after_seq=21&limit=1", empty_page())
+            .get("GET /v2/health", health(21, &tail)),
+    );
+    let output = andromeda(&server.path, &["audit", "verify"]);
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains(
+            "`andromeda audit verify --from-seq 6 --to-seq 7` and `andromeda audit verify \
+             --from-seq 21`"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("both passing is not the whole log passing"),
+        "{stdout}"
+    );
 }
 
 /// A log that keeps growing through three looks: its tail is not

@@ -661,6 +661,14 @@ fn present(output: Output, report: &Report) -> Result<(), CliError> {
         line(AuditMsg::QuarantineHint {
             after_seq: report.quarantine.map(|crossing| crossing.after_seq),
             resume_seq: report.quarantine.map(|crossing| crossing.resume_seq),
+            // A pruned start's `audit.pruned` record is written after the
+            // pruning, usually past the skip: the first side starts from
+            // its first record instead of asking for the anchor (#281
+            // re-review).
+            first_from: report
+                .first_seq
+                .filter(|_| report.anchored)
+                .map(|first| first + 1),
         })?;
     }
     if let (Some(seq), Some(hash)) = (report.last_seq, &report.last_hash) {

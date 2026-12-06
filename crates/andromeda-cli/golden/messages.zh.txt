@@ -171,8 +171,9 @@
 [Audit::VerifyTail] 链尾：seq 48239，哈希 4e0a5c2e9b1d7f3a8c6e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a。把两者存到这台机器之外，之后可以核对它们仍在链上。
 [Audit::VerifyPassed] 通过
 [Audit::VerifyNothing] 什么都没有检查：这个范围里没有记录
-[Audit::QuarantineHint] 日志在一次隔离处从 seq 40000 跳到 seq 40100。请分别校验两侧：`andromeda audit verify --to-seq 40000` 与 `andromeda audit verify --from-seq 40101`。
-[Audit::QuarantineHint] 导出跨越了一次隔离。请用 --to-seq 与 --from-seq 分别校验两侧。
+[Audit::QuarantineHint] 日志从 seq 40000 跳到 seq 40100（导出首行说范围内有一次隔离）。请分别校验两侧：`andromeda audit verify --to-seq 40000` 与 `andromeda audit verify --from-seq 40101`。跨过跳号的那一步两边都不检查：两侧都通过不等于整份日志通过。
+[Audit::QuarantineHint] 日志从 seq 40000 跳到 seq 40100（导出首行说范围内有一次隔离）。请分别校验两侧：`andromeda audit verify --from-seq 1002 --to-seq 40000` 与 `andromeda audit verify --from-seq 40101`。跨过跳号的那一步两边都不检查：两侧都通过不等于整份日志通过。
+[Audit::QuarantineHint] 导出首行说范围内有一次隔离。请用 --to-seq 与 --from-seq 分别校验两侧；跨过隔离的那一步两边都不检查。
 [Audit::TailMoving] 核对链尾时 andromedad 的日志一直在增长，所以没有核对链尾
 [Audit::VerifyFailed] 审计链未通过校验：1 个问题
 [Audit::TailUnknown] andromedad 没有给出审计链尾，未核对链尾

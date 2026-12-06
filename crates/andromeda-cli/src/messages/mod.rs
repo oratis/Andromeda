@@ -335,6 +335,10 @@ pub(crate) enum AuditMsg {
     QuarantineHint {
         after_seq: Option<u64>,
         resume_seq: Option<u64>,
+        /// `--from-seq` for the first side: its first record, when the
+        /// chain starts after pruned ones (its anchor's `audit.pruned`
+        /// record lies past the skip).
+        first_from: Option<u64>,
     },
     /// andromedad's tail kept moving: not compared.
     TailMoving,
@@ -1580,10 +1584,17 @@ mod tests {
                 AuditMsg::QuarantineHint {
                     after_seq: Some(40_000),
                     resume_seq: Some(40_100),
+                    first_from: None,
+                },
+                AuditMsg::QuarantineHint {
+                    after_seq: Some(40_000),
+                    resume_seq: Some(40_100),
+                    first_from: Some(1_002),
                 },
                 AuditMsg::QuarantineHint {
                     after_seq: None,
                     resume_seq: None,
+                    first_from: None,
                 },
                 AuditMsg::TailMoving,
                 AuditMsg::VerifyFailed { problems: 1 },

@@ -823,14 +823,21 @@ fn audit_check(message: &AuditMsg) -> String {
         AuditMsg::QuarantineHint {
             after_seq: Some(after),
             resume_seq: Some(resume),
-        } => format!(
-            "The log skips from seq {after} to seq {resume} at a quarantine. Verify each side on \
-             its own: `andromeda audit verify --to-seq {after}` and `andromeda audit verify \
-             --from-seq {}`.",
-            resume + 1
-        ),
-        AuditMsg::QuarantineHint { .. } => "The export crosses a quarantine. Verify each side \
-                                            on its own with --to-seq and --from-seq."
+            first_from,
+        } => {
+            let first = first_from.map_or_else(String::new, |from| format!("--from-seq {from} "));
+            format!(
+                "The log skips from seq {after} to seq {resume} (the export's header says a \
+                 quarantine lies in its range). Verify each side on its own: `andromeda audit \
+                 verify {first}--to-seq {after}` and `andromeda audit verify --from-seq {}`. The \
+                 step across the skip is checked by neither: both passing is not the whole log \
+                 passing.",
+                resume + 1
+            )
+        }
+        AuditMsg::QuarantineHint { .. } => "The export's header says a quarantine lies in its \
+                                            range. Verify each side on its own with --to-seq and \
+                                            --from-seq; the step across it is checked by neither."
             .to_owned(),
         AuditMsg::TailMoving => "andromedad's log kept growing while the tail was compared, so \
                                  it was not compared"

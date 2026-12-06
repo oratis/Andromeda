@@ -712,12 +712,16 @@ fn audit_check(message: &AuditMsg) -> String {
         AuditMsg::QuarantineHint {
             after_seq: Some(after),
             resume_seq: Some(resume),
-        } => format!(
-            "日志在一次隔离处从 seq {after} 跳到 seq {resume}。请分别校验两侧：`andromeda audit verify --to-seq {after}` 与 `andromeda audit verify --from-seq {}`。",
-            resume + 1
-        ),
+            first_from,
+        } => {
+            let first = first_from.map_or_else(String::new, |from| format!("--from-seq {from} "));
+            format!(
+                "日志从 seq {after} 跳到 seq {resume}（导出首行说范围内有一次隔离）。请分别校验两侧：`andromeda audit verify {first}--to-seq {after}` 与 `andromeda audit verify --from-seq {}`。跨过跳号的那一步两边都不检查：两侧都通过不等于整份日志通过。",
+                resume + 1
+            )
+        }
         AuditMsg::QuarantineHint { .. } => {
-            "导出跨越了一次隔离。请用 --to-seq 与 --from-seq 分别校验两侧。".to_owned()
+            "导出首行说范围内有一次隔离。请用 --to-seq 与 --from-seq 分别校验两侧；跨过隔离的那一步两边都不检查。".to_owned()
         }
         AuditMsg::TailMoving => {
             "核对链尾时 andromedad 的日志一直在增长，所以没有核对链尾".to_owned()
