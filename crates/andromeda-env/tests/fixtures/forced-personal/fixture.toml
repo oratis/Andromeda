@@ -1,0 +1,34 @@
+# docker-capable with the deployment configuration's force_kind = "personal" and nothing declared.
+base = "docker-capable"
+landlock_abi = 6
+euid = 950
+egress_proxy_running = true
+harness_attestation_level = "sandbox"
+host_channel = "none"
+
+[helper]
+backend = "linux-landlock"
+uid_separation = true
+features = ["uid_separation", "no_new_privs", "rlimits", "cgroup_limits", "landlock:6", "seccomp", "personal_data_hidden"]
+cgroup_delegated = true
+egress_filter = true
+selftest_failed = []
+
+[deploy]
+personal_mounts = []
+force_kind = "personal"
+
+[harness]
+force_kind = ""
+not_personal = []
+assume_boundary = ""
+
+[expect]
+boundary = "container"
+kind = "personal"
+principal_separation = "full"
+egress_control = "enforced"
+sandbox_backend = "linux-landlock"
+degraded = ["personal_data_unhidden"]
+cpu_limit_millis = 2000
+memory_limit_bytes = 6442450944

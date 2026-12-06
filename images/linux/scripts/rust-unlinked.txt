@@ -1,0 +1,20 @@
+# Crates cargo auditable records in the binaries but cargo-about leaves out of
+# the licence notice, reviewed as not compiled in (T12 §4.13, #183 review).
+# cargo auditable copies the `cargo metadata` resolve, which follows optional
+# dependencies of features no package enables; cargo-about resolves features.
+# A recorded crate that cargo-about leaves out and that is not listed here
+# fails the build (rust-licenses.py) and test-sbom.sh: it may be linked in
+# with its licence missing. Add one only after checking that no enabled
+# feature pulls it in (`cargo tree -e normal --target <host> -i <crate>`).
+#
+# Format: <crate> <version series: the major, or 0.<minor> below 1.0>  # reason
+aho-corasick  1     # regex-automata's perf-literal-multisubstring feature, not enabled
+base64ct      1     # spki, behind ed25519's pkcs8 feature, not enabled
+const-oid     0.10  # der, behind ed25519's pkcs8 feature, not enabled
+der           0.8   # pkcs8 and spki, behind ed25519's pkcs8 feature, not enabled
+equivalent    1     # indexmap, behind toml's preserve_order feature, not enabled
+hashbrown     0.17  # indexmap, behind toml's preserve_order feature, not enabled
+indexmap      2     # toml's preserve_order feature, not enabled
+pkcs8         0.11  # ed25519's pkcs8 feature, not enabled
+spki          0.8   # pkcs8, behind ed25519's pkcs8 feature, not enabled
+toml_writer   1     # toml's display feature, not enabled (parse only)

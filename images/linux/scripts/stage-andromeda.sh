@@ -7,7 +7,8 @@
 #                      [--form container|vm] [--strict]
 #
 #   --stage   directory holding the built binaries (andromeda, andromedad,
-#             andromeda-sandbox, andromeda-init), e.g. target/release
+#             andromeda-sandbox, andromeda-init), e.g. target/release, and
+#             third-party/rust.html, their crates' licence notice (rust-licenses.py)
 #   --src     repository root, or a copy with the same relative paths
 #   --dest    DESTDIR; created if missing
 #   --strict  fail when a piece is missing instead of only reporting it
@@ -183,6 +184,13 @@ file "$src/tests/footprint/budgets.toml" "$libdir/footprint/budgets.toml" 0644
 install -d -m 0750 "$dest$confdir"
 install -m 0644 "$src/images/linux/config/andromedad.$profile.toml" "$dest$confdir/andromedad.toml"
 file "$src/LICENSE" "$docdir/LICENSE" 0644
+# The licence notice of the crates linked into the binaries (T12 §4.13). The
+# notices of Node and the npm packages come with their own layer in the image.
+if [ -f "$stage/third-party/rust.html" ]; then
+    file "$stage/third-party/rust.html" "$docdir/third-party/rust.html" 0644
+else
+    missing "$docdir/third-party/rust.html" "no third-party/rust.html in $stage; images/linux/scripts/rust-licenses.py writes it"
+fi
 
 # image.json (T12 §4.6): F06's `image` field and F07's image-change check read it.
 version=${ANDROMEDA_VERSION:-}

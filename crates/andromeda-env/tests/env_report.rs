@@ -23,7 +23,7 @@ fn the_report_round_trips_the_golden() {
 /// `report_digest` goes into the audit log, so its value is locked.
 #[test]
 fn the_digest_covers_every_fact_but_the_collection_time() {
-    let expected = "07d97351186257b1625ba7a0bb9ac336ef07ee28d7d15bc187ed51b01a1699f2";
+    let expected = "a8f19dec353d6e624f635d561f7729cde4e07daa7737b6a3f95fcb31cd76110a";
     assert_eq!(digest(golden()), expected);
 
     // Sets are canonical: the order features arrive in does not matter.
@@ -70,9 +70,19 @@ fn unknown_values_are_null_not_a_guess() {
     let report: EnvReport = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(report.identity.kernel_uid, None);
     assert_eq!(report.kernel.kvm_present, None);
-    assert_eq!(report.mounts[1].reliability, None);
-    assert_eq!(report.mounts[0].reliability, Some(Reliability::High));
+    let mounts = report.mounts.as_deref().unwrap();
+    assert_eq!(mounts[1].reliability, None);
+    assert_eq!(mounts[0].reliability, Some(Reliability::High));
     assert_eq!(serde_json::to_value(&report).unwrap(), value);
+
+    // An unreadable mount table is null, which is not an empty one.
+    value["mounts"] = Value::Null;
+    let report: EnvReport = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(report.mounts, None);
+    assert_eq!(serde_json::to_value(&report).unwrap(), value);
+    let mut empty = value;
+    empty["mounts"] = json!([]);
+    assert_ne!(digest(empty), report.digest().unwrap());
 }
 
 #[test]

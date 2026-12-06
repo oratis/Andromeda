@@ -5,13 +5,17 @@ build.sh --dry-run, or build.sh against a stand-in `docker` on PATH.
 """
 
 import importlib.util
+import json
 import os
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -36,11 +40,15 @@ def instructions(text):
     return joined
 
 
-def read_lock_module():
-    spec = importlib.util.spec_from_file_location("read_lock", IMAGE / "scripts/read-lock.py")
+def script_module(name, file):
+    spec = importlib.util.spec_from_file_location(name, IMAGE / "scripts" / file)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def read_lock_module():
+    return script_module("read_lock", "read-lock.py")
 
 
 def build(*args, env=None, check=True):
@@ -110,6 +118,160 @@ class PackageListTests(unittest.TestCase):
             # sudo, bubblewrap, sshd and systemd stay out of the container (T12 §4.3).
             if path.name == "cli.txt":
                 self.assertFalse({"sudo", "bubblewrap", "openssh-server", "systemd"} & set(names))
+
+
+def about_report(*licences):
+    """A `cargo about generate --format json` report: (id, text, [(name, version, source)])."""
+    return {"overview": [], "crates": [], "licenses": [
+        {"name": f"{lid} licence", "id": lid, "text": text, "first_of_kind": True, "source_path": "x",
+         "used_by": [{"path": None, "crate": {"name": n, "version": v, "source": s,
+                                              "repository": f"https://example.test/{n}"}} for n, v, s in crates]}
+        for lid, text, crates in licences]}
+
+
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+def elf(sections, bits=64, order="<"):
+    """A minimal ELF file: a header, the sections' bytes, .shstrtab and the section headers."""
+    names, offsets_of_names = b"\0", []
+    for name, _ in sections:
+        offsets_of_names.append(len(names))
+        names += name + b"\0"
+    shstrtab = len(names)
+    names += b".shstrtab\0"
+    head_size, entry = (64, 64) if bits == 64 else (52, 40)
+    body, offsets = b"", []
+    for _, data in sections:
+        offsets.append(head_size + len(body))
+        body += data
+    names_at = head_size + len(body)
+    body += names
+    table_at = head_size + len(body)
+    count = len(sections) + 2
+    ident = b"\x7fELF" + bytes([2 if bits == 64 else 1, 1 if order == "<" else 2, 1]) + bytes(9)
+    if bits == 64:
+        head = ident + struct.pack(order + "HHIQQQIHHHHHH", 2, 0xB7, 1, 0, 0, table_at, 0, 64, 0, 0, entry,
+                                   count, count - 1)
+        row = order + "IIQQQQIIQQ"
+    else:
+        head = ident + struct.pack(order + "HHIIIIIHHHHHH", 2, 3, 1, 0, 0, table_at, 0, 52, 0, 0, entry,
+                                   count, count - 1)
+        row = order + "IIIIIIIIII"
+    table = struct.pack(row, *[0] * 10)
+    for (_, data), name_at, offset in zip(sections, offsets_of_names, offsets):
+        table += struct.pack(row, name_at, 1, 0, 0, offset, len(data), 0, 0, 1, 0)
+    table += struct.pack(row, shstrtab, 3, 0, 0, names_at, len(names), 0, 0, 1, 0)
+    return head + body + table
+
+
+def dep_v0(*packages):
+    """A `.dep-v0` section: (name, version, source[, kind])."""
+    entries = [dict(name=n, version=v, source=s, **({"kind": rest[0]} if rest else {}))
+               for n, v, s, *rest in packages]
+    return zlib.compress(json.dumps({"format": 1, "packages": entries}).encode())
+
+
+class LicenceNoticeTests(unittest.TestCase):
+    """T12-6: the Rust and npm licence notices the image build writes (T12 §4.13)."""
+
+    def test_about_config_accepts_only_what_deny_toml_allows(self):
+        accepted = tomllib.loads((IMAGE / "scripts/about.toml").read_text())["accepted"]
+        allowed = tomllib.loads((ROOT / "deny.toml").read_text())["licenses"]["allow"]
+        self.assertTrue(accepted)
+        self.assertLessEqual(set(accepted), set(allowed))
+
+    def test_binaries_map_to_their_packages(self):
+        rust = script_module("rust_licenses", "rust-licenses.py")
+        metadata = {"packages": [
+            {"manifest_path": "/w/cli/Cargo.toml", "targets": [{"name": "andromeda", "kind": ["bin"]},
+                                                                {"name": "andromeda_cli", "kind": ["lib"]}]},
+            {"manifest_path": "/w/daemon/Cargo.toml", "targets": [{"name": "andromedad", "kind": ["bin"]}]}]}
+        self.assertEqual(rust.packages_of(["andromeda", "andromedad"], metadata),
+                         {"andromeda": "/w/cli/Cargo.toml", "andromedad": "/w/daemon/Cargo.toml"})
+        with self.assertRaisesRegex(ValueError, "andromeda-init"):
+            rust.packages_of(["andromeda-init"], metadata)
+
+    def test_reports_merge_per_licence_text_without_path_crates(self):
+        rust = script_module("rust_licenses", "rust-licenses.py")
+        first = about_report(("MIT", "MIT text A", [("serde", "1.0.0", REGISTRY), ("andromeda-core", "0.1.0", None)]),
+                             ("Apache-2.0", "Apache text", [("tokio", "1.0.0", REGISTRY)]))
+        second = about_report(("MIT", "MIT text A", [("serde", "1.0.0", REGISTRY), ("libc", "0.2.0", REGISTRY)]),
+                              ("MIT", "MIT text B", [("itoa", "1.0.0", REGISTRY)]),
+                              ("MIT", "MIT text C", [("andromeda-cli", "0.1.0", None)]))
+        merged = rust.merge([first, second])
+        self.assertEqual([(entry["id"], sorted(entry["crates"])) for entry in merged], [
+            ("Apache-2.0", [("tokio", "1.0.0")]),
+            ("MIT", [("itoa", "1.0.0")]),
+            ("MIT", [("libc", "0.2.0"), ("serde", "1.0.0")])])
+        page = rust.render(merged, ["andromeda", "andromedad"])
+        self.assertIn('<li data-crate="serde@1.0.0"><a href="https://example.test/serde">serde 1.0.0</a></li>', page)
+        self.assertIn("<li>MIT: 3 crates</li>", page)
+        self.assertIn("The 4 crates andromeda, andromedad are built from", page)
+        self.assertNotIn("andromeda-core", page)
+        self.assertEqual(page, rust.render(rust.merge([second, first]), ["andromeda", "andromedad"]))
+
+    def test_auditable_data_from_elf64_and_elf32(self):
+        auditable = script_module("auditable", "auditable.py")
+        section = dep_v0(("andromeda-cli", "0.1.0", "local"), ("serde", "1.0.0", "crates.io"),
+                         ("cc", "1.2.0", "crates.io", "build"), ("syn", "2.0.0", "crates.io", "build"))
+        for bits, order in [(64, "<"), (64, ">"), (32, "<")]:
+            with self.subTest(bits=bits, order=order):
+                binary = elf([(b".text", b"\x00" * 16), (b".dep-v0", section)], bits, order)
+                self.assertEqual(auditable.elf_section(binary, b".text"), b"\x00" * 16)
+                self.assertEqual([p["name"] for p in auditable.packages(binary)], ["andromeda-cli", "serde"])
+                self.assertEqual(auditable.third_party(binary), {("serde", "1.0.0")})
+                self.assertEqual(auditable.third_party(binary, build=True),
+                                 {("serde", "1.0.0"), ("cc", "1.2.0"), ("syn", "2.0.0")})
+        self.assertIsNone(auditable.packages(elf([(b".text", b"x")])))
+        self.assertIsNone(auditable.packages(b"#!/bin/sh\necho not elf\n"))
+
+    def test_reconcile_names_recorded_crates_cargo_about_leaves_out(self):
+        rust = script_module("rust_licenses", "rust-licenses.py")
+        licences = rust.merge([about_report(("MIT", "t", [("serde", "1.0.0", REGISTRY), ("syn", "2.0.0", REGISTRY)]))])
+        runtime = {("serde", "1.0.0"), ("toml_writer", "1.2.0")}
+        recorded = runtime | {("syn", "2.0.0")}
+        reviewed = {"toml_writer": "1"}
+        self.assertEqual(rust.reconcile(licences, runtime, recorded, reviewed), [("toml_writer", "1.2.0")])
+        with self.assertRaisesRegex(ValueError, "syn 2.0.0"):
+            rust.reconcile(licences, runtime, runtime, reviewed)
+        # #183 review: a crate cargo-about leaves out and nobody reviewed fails
+        # the build instead of being called "not compiled in".
+        with self.assertRaisesRegex(ValueError, "rust-unlinked.txt does not list.*toml_writer 1.2.0"):
+            rust.reconcile(licences, runtime, recorded, {})
+        with self.assertRaisesRegex(ValueError, "linked 0.1.0"):
+            rust.reconcile(licences, runtime | {("linked", "0.1.0")}, recorded | {("linked", "0.1.0")},
+                           reviewed)
+        page = rust.render(licences, ["andromeda"], [("toml_writer", "1.2.0")])
+        self.assertIn('<li data-crate-unlinked="toml_writer@1.2.0">toml_writer 1.2.0</li>', page)
+        self.assertNotIn("not-compiled", rust.render(licences, ["andromeda"]))
+
+    def test_render_escapes_what_crates_declare(self):
+        rust = script_module("rust_licenses", "rust-licenses.py")
+        report = about_report(("MIT", "<script>x</script>", [("a", "1.0.0", REGISTRY)]))
+        report["licenses"][0]["used_by"][0]["crate"]["repository"] = 'javascript:alert("x")'
+        page = rust.render(rust.merge([report]), ["andromeda"])
+        self.assertIn("&lt;script&gt;", page)
+        self.assertNotIn("javascript:", page)
+
+    def test_npm_listing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "lisa"
+            for relative, manifest in [
+                    (".", {"name": "lisa", "version": "0.34.0", "license": "MIT"}),
+                    ("node_modules/a", {"name": "a", "version": "1.0.0", "license": {"type": "ISC"}}),
+                    ("node_modules/a/lib", {"type": "module"}),
+                    ("node_modules/a/node_modules/c", {"name": "c", "version": "3.0.0"}),
+                    ("node_modules/@s/b", {"name": "@s/b", "version": "2.0.0",
+                                           "licenses": [{"type": "MIT"}, {"type": "Apache-2.0"}]}),
+                    ("node_modules/.cache/x", {"name": "x", "version": "9.9.9"})]:
+                (root / relative).mkdir(parents=True, exist_ok=True)
+                (root / relative / "package.json").write_text(json.dumps(manifest))
+            result = subprocess.run([sys.executable, str(IMAGE / "scripts/npm-licenses.py"), str(root)],
+                                    capture_output=True, text=True, check=True, timeout=60)
+        self.assertEqual(result.stdout.splitlines()[1:], [
+            "lisa\t0.34.0\tMIT\t.", "@s/b\t2.0.0\tMIT OR Apache-2.0\tnode_modules/@s/b",
+            "a\t1.0.0\tISC\tnode_modules/a", "c\t3.0.0\tUNKNOWN\tnode_modules/a/node_modules/c"])
 
 
 class BuildScriptTests(unittest.TestCase):
@@ -290,6 +452,199 @@ class PushDigestTests(unittest.TestCase):
         result = self.run_build("sha256:" + "cd" * 32, engine="x86_64")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("linux/arm64 on a linux/amd64 engine runs under emulation", result.stderr)
+
+
+def final_stage(steps, name="cli"):
+    """The instructions of one stage, from its FROM to the next."""
+    start = next(i for i, s in enumerate(steps) if re.match(rf"FROM \S+ AS {name}$", s))
+    end = next((i for i, s in enumerate(steps) if i > start and s.startswith("FROM ")), len(steps))
+    return steps[start:end]
+
+
+def image_stages(steps, name="cli"):
+    """The instructions of a stage and of every stage it is built FROM."""
+    chain = []
+    while True:
+        stage = final_stage(steps, name)
+        chain = stage + chain
+        parent = stage[0].split()[1]
+        if not any(re.match(rf"FROM \S+ AS {re.escape(parent)}$", s) for s in steps):
+            return chain
+        name = parent
+
+
+class RuntimeStageTests(unittest.TestCase):
+    """The permission properties #167 left untested (00 §8: every "never" has a test)."""
+
+    def setUp(self):
+        self.steps = instructions(CONTAINERFILE.read_text())
+
+    def run_step(self, needle):
+        [step] = [s for s in self.steps if s.startswith("RUN ") and needle in s]
+        return step
+
+    def test_accounts_match_00_section_2_2(self):
+        args = {m.group(1): m.group(2) for s in self.steps if (m := re.match(r"ARG (\w+)=(\S+)$", s))}
+        self.assertEqual({k: args[k] for k in ["UID_ANDROMEDA", "UID_LISA", "GID_OPERATORS", "GID_WS",
+                                               "UID_AGENT"]},
+                         {"UID_ANDROMEDA": "950", "UID_LISA": "951", "GID_OPERATORS": "952",
+                          "GID_WS": "953", "UID_AGENT": "1000"})
+        step = self.run_step("UID_ANDROMEDA\" andromeda")
+        users = {m.group(2): m.group(1) for m in re.finditer(r"useradd ([^&]*?)\s+(\w+)\s*(?:&&|$)", step)}
+        self.assertEqual(set(users), {"andromeda", "lisa", "agent"})
+        expected = {
+            "andromeda": ("--system", '--uid "$UID_ANDROMEDA"', "--gid andromeda", "--groups lisa,andromeda-ws",
+                          "--home-dir /nonexistent", "--shell /usr/sbin/nologin"),
+            "lisa": ("--system", '--uid "$UID_LISA"', "--gid lisa", "--groups andromeda-ws",
+                     "--home-dir /var/lib/andromeda/lisa/.home", "--shell /usr/sbin/nologin"),
+            "agent": ('--uid "$UID_AGENT"', "--gid agent", "--groups andromeda-ws",
+                      "--home-dir /workspace/.home", "--shell /bin/bash"),
+        }
+        for user, flags in expected.items():
+            with self.subTest(user=user):
+                for flag in (*flags, "--no-log-init", "--no-create-home"):
+                    self.assertIn(flag, users[user])
+                # Locked: no password is ever given.
+                self.assertNotRegex(users[user], r"--password|-p ")
+        self.assertNotIn("--system", users["agent"])
+        for group, gid in [("andromeda", "UID_ANDROMEDA"), ("lisa", "UID_LISA"),
+                           ("andromeda-operators", "GID_OPERATORS"), ("andromeda-ws", "GID_WS"),
+                           ("agent", "UID_AGENT")]:
+            self.assertRegex(step, rf'groupadd (--system )?--gid "\${gid}" {group}(?: |$)')
+
+    def test_directories_have_their_modes(self):
+        step = self.run_step("UID_ANDROMEDA\" andromeda")
+        made = re.findall(r"install -d -m (\d+) -o (\S+) -g (\S+) (\S+)", step)
+        self.assertEqual(made, [("0755", "root", "root", "/usr/lib/andromeda"),
+                                ("0750", "root", "andromeda", "/etc/andromeda"),
+                                ("0755", "andromeda", "andromeda", "/var/lib/andromeda"),
+                                ("2775", "agent", "andromeda-ws", "/workspace")])
+        # The payload stage has no accounts: the last RUN restores the group.
+        self.assertIn("chown root:andromeda /etc/andromeda && chmod 0750 /etc/andromeda",
+                      self.run_step("andromedad --check"))
+
+    def test_the_image_declares_no_volume_port_command_or_user(self):
+        stage = final_stage(self.steps)
+        # The cli image and the stages it is built FROM; other targets (the M0
+        # measurement image) have their own.
+        built = image_stages(self.steps)
+        self.assertTrue(built[0].startswith("FROM docker.io/library/debian:"))
+        for instruction in ["VOLUME", "EXPOSE", "CMD", "USER"]:
+            with self.subTest(instruction=instruction):
+                self.assertFalse([s for s in built if s.split()[0] == instruction])
+        [entrypoint] = [s for s in stage if s.startswith("ENTRYPOINT")]
+        self.assertEqual(entrypoint, 'ENTRYPOINT ["/usr/bin/andromeda-init"]')
+        self.assertIn("STOPSIGNAL SIGTERM", stage)
+        self.assertTrue([s for s in stage if s.startswith("HEALTHCHECK ")])
+
+    def test_npm_prefix_and_login_path_for_agent(self):
+        # #167 review: nothing set npm's prefix, so `npm i -g` wrote into the
+        # read-only /usr/lib/andromeda/node, and `bash -lc` lost ~/.local/bin.
+        step = self.run_step("/usr/bin/npm")
+        self.assertIn("--mount=type=bind,source=images/linux/config,target=/tmp/config", step)
+        self.assertIn("install -D -m 0644 /tmp/config/npmrc /usr/lib/andromeda/node/etc/npmrc", step)
+        self.assertIn("install -m 0644 /tmp/config/andromeda-user-bin.sh /etc/profile.d/andromeda-user-bin.sh",
+                      step)
+        settings = [line.strip() for line in (IMAGE / "config/npmrc").read_text().splitlines()
+                    if line.strip() and not line.startswith(("#", ";"))]
+        self.assertEqual(settings, ["prefix=${HOME}/.npm-global"])
+        snippet = IMAGE / "config/andromeda-user-bin.sh"
+        env = {"HOME": "/workspace/.home", "PATH": "/usr/local/bin:/usr/bin:/bin"}
+        path = subprocess.run(["sh", "-c", f'. "{snippet}"; printf %s "$PATH"'], env=env,
+                              capture_output=True, text=True, check=True).stdout
+        # The executor's minimal PATH (T06 §4.12.4) starts with the same three.
+        envbuild = (ROOT / "crates/andromeda-executor/src/envbuild.rs").read_text()
+        executor = re.search(r'"(\{home\}/\.local/bin:[^"]*)"', envbuild).group(1)
+        first = [entry.replace("{home}", "/workspace/.home") for entry in executor.split(":")[:3]]
+        if os.geteuid() != 0:
+            self.assertEqual(path.split(":")[:3], first)
+            self.assertEqual(path.split(":")[3:], ["/usr/local/bin", "/usr/bin", "/bin"])
+        else:
+            self.assertEqual(path, env["PATH"])   # root keeps Debian's own PATH
+
+
+class StageScriptTests(unittest.TestCase):
+    """stage-andromeda.sh against a stand-in binary directory: plain POSIX sh, no Docker."""
+
+    SCRIPT = IMAGE / "scripts/stage-andromeda.sh"
+    ENV = {"ANDROMEDA_VERSION": "0.2.0", "GIT_SHA": "a" * 40, "BUILD_ID": "0123456789abcdef",
+           "SOURCE_DATE_EPOCH": "1700000000", "DEBIAN_SNAPSHOT": "20260101T000000Z",
+           "NODE_VERSION": "24.11.1", "LISA_TAG": "v1.2.3"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.stage = self.tmp / "stage"
+        self.stage.mkdir()
+        for name in ["andromeda", "andromedad", "andromeda-sandbox", "andromeda-init"]:
+            binary = self.stage / name
+            # A CLI that knows --version and nothing else: the probes report pieces as pending.
+            binary.write_text('#!/bin/sh\n[ "$1" = --version ] && exit 0\nexit 2\n')
+            binary.chmod(0o755)
+
+    def stage_into(self, src=ROOT, **env):
+        dest = self.tmp / "dest"
+        result = subprocess.run(["sh", str(self.SCRIPT), "--profile", "cli", "--arch", "amd64",
+                                 "--stage", str(self.stage), "--src", str(src), "--dest", str(dest)],
+                                capture_output=True, text=True, timeout=120,
+                                env={**os.environ, **self.ENV, **env})
+        return result, dest
+
+    def test_staged_tree_is_read_only_content(self):
+        result, dest = self.stage_into()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        writable = []
+        for path in [dest, *dest.rglob("*")]:
+            mode = path.lstat().st_mode & 0o7777
+            if mode & 0o022:
+                writable.append(f"{path.relative_to(dest)} {mode:04o}")
+            if path.is_symlink():
+                writable.append(f"{path.relative_to(dest)} is a symlink")
+        self.assertEqual(writable, [])
+        self.assertEqual((dest / "etc/andromeda").stat().st_mode & 0o7777, 0o750)
+        for name in ["andromeda", "andromedad", "andromeda-sandbox", "andromeda-init"]:
+            self.assertEqual((dest / "usr/bin" / name).stat().st_mode & 0o7777, 0o755)
+        self.assertEqual((dest / "usr/lib/andromeda/policy/builtin.toml").stat().st_mode & 0o7777, 0o644)
+
+    def test_shims_exec_the_cli(self):
+        _, dest = self.stage_into()
+        shims = sorted(p.name for p in (dest / "usr/lib/andromeda/lisa-shim/bin").iterdir())
+        self.assertEqual(shims, ["bwrap", "gh", "git", "npm", "npx", "pnpm", "yarn"])
+        for name in shims:
+            self.assertEqual((dest / "usr/lib/andromeda/lisa-shim/bin" / name).read_text(),
+                             f'#!/bin/sh\nexec /usr/bin/andromeda lisa-shim {name} -- "$@"\n')
+
+    def test_image_json_is_validated(self):
+        _, dest = self.stage_into()
+        meta = json.loads((dest / "usr/lib/andromeda/image.json").read_text())
+        self.assertEqual(meta, {"schema": 1, "version": "0.2.0", "commit": "a" * 40,
+                                "build_id": "0123456789abcdef", "profile": "cli", "arch": "amd64",
+                                "form": "container", "debian_snapshot": "20260101T000000Z",
+                                "node_version": "24.11.1", "lisa_tag": "v1.2.3",
+                                "built_at": "2023-11-14T22:13:20Z"})
+        for key, value in [("GIT_SHA", "abc"), ("BUILD_ID", "x"), ("LISA_TAG", "1.2.3"),
+                           ("ANDROMEDA_VERSION", 'a"b'), ("SOURCE_DATE_EPOCH", "")]:
+            with self.subTest(key=key):
+                result, _ = self.stage_into(**{key: value})
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(f"{key}='{value}' is not valid", result.stderr)
+
+    def test_a_symlink_in_a_copied_tree_is_refused(self):
+        src = self.tmp / "src"
+        for part in ["crates/andromeda-policy/builtin", "crates/andromeda-gateway/builtin",
+                     "crates/andromeda-executor/profiles", "crates/andromeda-harness/defaults",
+                     "integrations/lisa/plugin", "tests/footprint", "images/linux/config"]:
+            if (ROOT / part).is_dir():
+                (src / part).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(ROOT / part, src / part)
+        (src / "LICENSE").write_text("licence\n")
+        ok, _ = self.stage_into(src)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        (src / "integrations/lisa/plugin/escape").symlink_to("/etc/shadow")
+        refused, _ = self.stage_into(src)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("only directories and regular files are staged", refused.stderr)
 
 
 if __name__ == "__main__":
