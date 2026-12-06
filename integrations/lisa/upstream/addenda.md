@@ -1,0 +1,88 @@
+# Drafts: follow-up comments for the LISA upstream issues
+
+2026-12-05. These are **drafts only** (T11-17). Nothing here has been posted
+upstream: commenting on oratis/LISA is an outward publication and needs the
+user's go-ahead. Each section is ready to paste as a comment on the issue it
+names; the Chinese summary for Andromeda readers is in
+[README.md](./README.md) and [T11](../../../docs/v0.2/dev/T11-lisa-integration.md).
+
+They record what the M1 implementation (T11-4 to T11-9, #119–#134) found it
+could not verify from the LISA v0.34.0 sources, or found it needs from the
+interface the issues already propose.
+
+---
+
+## L9 · hooks on every surface, fail closed ([LISA #562](https://github.com/oratis/LISA/issues/562))
+
+While implementing the host side against v0.34.0, four more details of the hook
+contract turned out to matter:
+
+1. **Exit status of a killed hook.** Today a hook killed by a signal counts as
+   exit code 0 (`src/hooks/runner.ts:39`), and the timeout path sends SIGTERM.
+   The host now catches every catchable terminating signal and exits 2, but
+   SIGKILL and fault signals (SIGSEGV, SIGBUS, SIGILL, SIGFPE) cannot be
+   caught. Please treat "terminated by any signal" as a block for
+   `PreToolUse` and `UserPromptSubmit`, not only timeouts.
+2. **Matcher semantics.** Is the `matcher` regex applied to the tool name
+   case-sensitively, and anchored or not (`src/hooks/runner.ts:49-57` builds
+   it unanchored)? The host anchors its own patterns, but a tool added later
+   (`Bash` vs `bash`) must not slip past a profile written today. A short
+   statement in the docs, plus a test, would settle it.
+3. **Payload identifiers.** For a post hook to report the outcome of exactly
+   the call its pre hook authorized, the stdin payload needs a stable
+   `tool_use_id` shared by `PreToolUse` and `PostToolUse` of the same call.
+   Today the host matches by `(tool, sha256(canonical input))`, which is
+   ambiguous when the same input runs twice in one turn.
+4. **No login shell.** Hooks run under `bash -lc`, which reads the account's
+   profile scripts. The host now ships read-only, empty profiles, but running
+   the hook argv directly (or `bash -c` without `-l`) removes the dependency.
+
+## L2 · execution delegation and child environment ([LISA #555](https://github.com/oratis/LISA/issues/555))
+
+1. **Absolute program paths.** The M1 shims work only through `PATH`. Tools
+   that spawn `/usr/bin/git` (or any absolute path) bypass them. Until
+   delegation lands, could spawned helper programs (`git`, `gh`, `npm`, `npx`,
+   `pnpm`, `yarn`, `grep`) be resolved through `PATH` rather than absolute
+   paths, so a host can interpose?
+2. **How `SKILL.md` is written.** Does LISA write skill files in place
+   (truncate and write) or through a temporary file and `rename`? The host
+   would like to make `skills/<slug>/` sticky (mode 3770) so that
+   host-written files cannot be renamed away; that breaks a
+   rename-over-existing write. Knowing the write method decides it.
+3. **Credential variables.** The host scrubs `*_API_KEY`, `*_AUTH_TOKEN`,
+   `*AUTHTOKEN` (for example `NGROK_AUTHTOKEN`), `*_TOKEN`, `*_BASE_URL`,
+   `*_PROXY`, names containing `SECRET`, and `LISA_*`. Please make
+   `childEnv()` drop at least the same set, so the list is defined in one
+   place.
+4. **stdin of delegated commands.** When a command is delegated, the host
+   runs it with stdin at EOF. Commands that read stdin interactively will see
+   EOF; it would help if the delegated-result format could say so.
+
+## Warden (no issue yet; candidate for a new one or for L9)
+
+The host imports Warden's record of tainted sessions
+(`$LISA_HOME/warden/tainted.json`) before every authorization in the Web chat.
+Three questions decide whether that import can be trusted:
+
+1. **Session ids.** Do the `ids` in `tainted.json` equal the `SESSION_ID`
+   passed to hooks for the same conversation? F8 suggests the Web chat creates
+   a Warden session per turn; if the ids differ, the import silently reads
+   "clean".
+2. **Suppression.** Can a field of `warden/rules.json` (for example `targets`
+   or `tools`) make Warden *not* taint a session after `web_fetch`,
+   `web_search` or an attachment? Both files belong to the `lisa` account, so
+   the host cannot verify them.
+3. **Atomic writes.** Is `tainted.json` replaced atomically (write to a
+   temporary file, then `rename`)? A half-written file is read as tainted
+   (the safe direction), but it would stay that way.
+
+## L10 · plugin skills, hot reload, image results ([LISA #563](https://github.com/oratis/LISA/issues/563))
+
+No new requirement. For the record: the host now treats an MCP result over
+96 KiB as truncated text because the post hook receives the tool result in an
+environment variable (about 128 KiB on Linux). Passing hook payloads on stdin
+(L9) removes that limit as well.
+
+## L5 · Improve system changes ([LISA #558](https://github.com/oratis/LISA/issues/558))
+
+No new requirement; T11-16 (the Improve bridge) stays blocked on this issue.
