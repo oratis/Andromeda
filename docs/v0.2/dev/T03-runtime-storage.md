@@ -868,17 +868,23 @@ pub enum SessionError {
  "next":{"after_seq":48236},"scanned_limit_hit":false,"tail_seq":48260}
 ```
 
-`next` 为空表示没有更多；`scanned_limit_hit = true` 表示因扫描上限提前返回，应带 `next` 续查。错误：400（未知参数、`since > until`、`limit` 为 0、游标互斥、`wait_seconds` 越界）；
+`next` 为空表示没有更多；`scanned_limit_hit = true` 表示因扫描上限提前返回，应带 `next` 续查。错误：400（未知参数、`since > until`、`limit` 为 0 或超过 1000、`kind` 超过 32 个、游标互斥、`wait_seconds` 越界）；
 403 `forbidden`（harness 未带或带了不属于它的 `session`）。
 
 **现状（T03-11 与 T03-10 第二部分）**：[`audit_wire.rs`](../../../crates/andromeda-runtime/src/audit_wire.rs) 的 `query(by, raw_query, &AuditLog, &SessionService)` 给出整个响应体；
 T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串（`kind` 可重复，其余键至多一次，百分号解码），上表的每个 400 都带 `details.reason`
 （`unknown_parameter`、`repeated_parameter`、`invalid_value`、`invalid_encoding`、`since_after_until`、`invalid_limit`、`cursors_exclusive`、`invalid_wait`）；
 `kind` 只收小写的事件名或 `前缀.*`，前缀只匹配以 `前缀.` 开头的名字（`call.*` 不含 `callback.sent`）。
-`AuditQuery` 增加 `before_seq`、`principal`、`call`、`change`、`generation`、`since`、`until`；`before_seq` 的页从最新的分段往回读，每段顺读保留最新的匹配项，
-扫描上限只截断往更旧分段走（`scanned_limit_hit`）；`AuditPage` 另带 `next_before_seq` 与 `tail_seq`（写者已确认的链尾）。升序页读到链尾时 `next` 仍给出 `{"after_seq": 最后一条}`，便于跟随。
-范围：harness 必须带 `session`，且 `SessionService::get` 以 harness 身份看得到它；看不到与不存在都是同一个 403，不透露会话是否存在；`data` 去掉 `uid`、`peer_pid`。
-viewer 按 §4.4.4 的白名单（默认拒绝）脱敏，GET 这一半随本项落地，导出与其 CSV 仍随 T03-14。长轮询每 200 毫秒看一次链尾，有新记录就重查，最长 `wait_seconds`。
+`AuditQuery` 增加 `before_seq`、`principal`、`call`、`change`、`generation`、`since`、`until`；`AuditPage` 另带 `next_before_seq` 与 `tail_seq`（写者已确认的链尾）。
+扫描在阻塞线程池里执行，不占异步线程（#226 评审）。
+- **新→旧的页**：从最新的分段往回读。序号是连续的，所以每段只考虑 `before` 以下、扫描上限还允许的那些最新记录，更旧的行只读序号就跳过；扫描上限在段内同样生效。
+  因上限停下时，游标是考虑过的最小序号。所以即使这一页一条也没有匹配，也给出 `next`，接着翻就能翻到更旧的匹配，不会走进死胡同（#226 评审阻塞 1）。
+- **升序的页**：读到末尾时 `next` 给出读过的最后一条（匹配与否都算），带过滤条件的跟随者因此不会反复读同一批不匹配的记录（#226 评审阻塞 2）。
+- **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`）。
+  别人的、不存在的、损坏的、读不出的都是同一个 403，不透露会话是否存在（#226 评审次要 3：此前对损坏的会话不经归属检查就放行）；`data` 去掉 `uid`、`peer_pid`。
+- viewer 按 §4.4.4 的白名单（默认拒绝）脱敏。GET 这一半随本项落地，导出与其 CSV 仍随 T03-14。
+- **长轮询**：每 200 毫秒看一次链尾，有新记录就从上次读到的位置继续查（不从头重扫），最长 `wait_seconds`。
+  扫描上限截断的页立即返回游标，不等待。同时等待的长轮询至多 16 个，超出时按 `wait_seconds = 0` 立即作答。
 测试：`queries_filter_by_every_field_and_page_newest_first`（`tests/audit.rs`）与 `tests/session_service.rs` 的 `the_audit_answers_each_principal_in_its_scope`、
 `the_audit_follows_with_after_seq_and_a_long_poll`、`the_audit_query_string_is_strict`。
 

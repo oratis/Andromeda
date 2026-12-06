@@ -1276,11 +1276,21 @@ impl AuditLog {
             )
         };
         let max = self.settings.query_scan_max_records;
-        let mut page = if q.before_seq.is_some() {
-            scan_newest(&self.dir, q, active, limit_offset, max)?
-        } else {
-            scan_segments(&self.dir, q, active, limit_offset, max)?
-        };
+        let (dir, q) = (self.dir.clone(), q.clone());
+        // Up to `max` records read and parsed: never on the async threads
+        // (#226 review).
+        let mut page = tokio::task::spawn_blocking(move || {
+            if q.before_seq.is_some() {
+                scan_newest(&dir, &q, active, limit_offset, max)
+            } else {
+                scan_segments(&dir, &q, active, limit_offset, max)
+            }
+        })
+        .await
+        .map_err(|e| AuditError::Io {
+            path: self.dir.clone(),
+            source: std::io::Error::other(e),
+        })??;
         page.tail_seq = tail_seq;
         Ok(page)
     }
@@ -1358,12 +1368,18 @@ pub struct AuditPage {
     pub tail_seq: u64,
 }
 
-/// One segment's complete lines, up to `readable` bytes.
-fn each_record(
+/// One segment's complete lines, up to `readable` bytes: `f` sees each
+/// line's sequence (read without parsing the rest) and the line, and says
+/// whether to go on.
+fn each_line(
     path: &Path,
     readable: u64,
-    mut f: impl FnMut(AuditRecord) -> bool,
+    mut f: impl FnMut(u64, &[u8]) -> bool,
 ) -> Result<(), AuditError> {
+    #[derive(serde::Deserialize)]
+    struct Seq {
+        seq: u64,
+    }
     let file = File::open(path).map_err(io(path))?;
     let mut reader = BufReader::new(file.take(readable));
     let mut line = Vec::new();
@@ -1373,18 +1389,22 @@ fn each_record(
         if n == 0 || line.last() != Some(&b'\n') {
             return Ok(());
         }
-        let Ok(record) = serde_json::from_slice::<AuditRecord>(&line[..line.len() - 1]) else {
+        let body = &line[..line.len() - 1];
+        let Ok(Seq { seq }) = serde_json::from_slice::<Seq>(body) else {
             continue;
         };
-        if !f(record) {
+        if !f(seq, body) {
             return Ok(());
         }
     }
 }
 
-/// Newest first below `q.before_seq`: segments from the newest back, each
-/// read forward keeping its newest matches; the scan bound stops the walk
-/// back to older segments.
+/// Newest first below `q.before_seq`: segments from the newest back.
+/// Within a segment only the newest records the scan bound still allows
+/// are considered (sequences are dense, so the window below `before` is
+/// known before reading); older lines are skipped on their sequence alone.
+/// When the bound stops the walk, the cursor is the lowest sequence
+/// considered, so a page that found nothing still continues (#226 review).
 fn scan_newest(
     dir: &Path,
     q: &AuditQuery,
@@ -1392,11 +1412,12 @@ fn scan_newest(
     active_end: u64,
     max_scan: u64,
 ) -> Result<AuditPage, AuditError> {
-    let before = q.before_seq.unwrap_or(u64::MAX);
+    let mut before = q.before_seq.unwrap_or(u64::MAX);
     let limit = q.limit.max(1);
     let segments = list_segments(dir)?;
     let mut out: Vec<AuditRecord> = Vec::new();
     let mut scanned = 0_u64;
+    let mut lowest = None;
     let mut hit = false;
     for (first, path) in segments.iter().rev() {
         if *first > active || *first >= before {
@@ -1407,12 +1428,37 @@ fn scan_newest(
         } else {
             u64::MAX
         };
+        let budget = max_scan - scanned;
+        // From the tail, `before` is past the newest record: the window
+        // starts at the segment's first record at most `budget` back from
+        // its end, found by counting.
+        let end = if before == u64::MAX {
+            let mut last = None;
+            each_line(path, readable, |seq, _| {
+                last = Some(seq);
+                true
+            })?;
+            match last {
+                Some(l) => l + 1,
+                None => continue,
+            }
+        } else {
+            before
+        };
+        let window = end.saturating_sub(budget).max(*first);
         let mut found: std::collections::VecDeque<AuditRecord> = std::collections::VecDeque::new();
-        each_record(path, readable, |r| {
-            if r.seq >= before {
+        each_line(path, readable, |seq, line| {
+            if seq >= end {
                 return false;
             }
+            if seq < window {
+                return true;
+            }
+            let Ok(r) = serde_json::from_slice::<AuditRecord>(line) else {
+                return true;
+            };
             scanned += 1;
+            lowest = Some(lowest.map_or(seq, |l: u64| l.min(seq)));
             if q.matches(&r) {
                 found.push_back(r);
                 if found.len() > limit - out.len() {
@@ -1426,13 +1472,15 @@ fn scan_newest(
             break;
         }
         if scanned >= max_scan {
-            hit = true;
+            hit = window > *first || segments.iter().any(|(f, _)| f < first);
             break;
         }
+        before = *first;
     }
-    let more = out.len() >= limit || hit;
-    let next_before_seq = if more {
+    let next_before_seq = if out.len() >= limit {
         out.last().map(|r| r.seq)
+    } else if hit {
+        lowest
     } else {
         None
     };
@@ -1455,7 +1503,7 @@ fn scan_segments(
     let segments = list_segments(dir)?;
     let mut records = Vec::new();
     let mut scanned = 0_u64;
-    let mut last_seq;
+    let mut last_seq = q.after_seq;
     for (i, (first, path)) in segments.iter().enumerate() {
         if *first > active {
             break;
@@ -1502,9 +1550,11 @@ fn scan_segments(
             }
         }
     }
+    // The end: a follower continues after the last record read, matching
+    // or not, so it never reads the same unmatched records again.
     Ok(AuditPage {
         records,
-        next_after_seq: None,
+        next_after_seq: (last_seq > q.after_seq).then_some(last_seq),
         next_before_seq: None,
         scan_limit_hit: false,
         tail_seq: 0,

@@ -858,7 +858,8 @@ async fn queries_filter_page_and_stop_at_the_scan_bound() {
         page.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
         (15..=20).collect::<Vec<_>>()
     );
-    assert_eq!(page.next_after_seq, None);
+    // At the end: continue after the last record read (#226 review).
+    assert_eq!(page.next_after_seq, Some(20));
     let page = audit
         .query(&AuditQuery {
             after_seq: 0,
@@ -984,5 +985,106 @@ async fn queries_filter_by_every_field_and_page_newest_first() {
         .await
         .unwrap();
     assert_eq!(seqs(&page), [28, 24]);
+    writer.shutdown().unwrap();
+}
+
+/// #226 review blocker 1: newest first with a filter, where the scan
+/// bound stops inside one segment: every page, an empty one included,
+/// gives a cursor, and paging reaches the old matches. Each page
+/// considers at most the bound.
+#[tokio::test]
+async fn newest_first_pages_never_dead_end_at_the_scan_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = AuditSettings {
+        query_scan_max_records: 8,
+        ..settings()
+    };
+    let (audit, writer, _) = start(dir.path(), &settings);
+    // Two old matches, then 40 that do not match, in one segment.
+    for i in 0..42_usize {
+        let kind = if i < 2 {
+            "call.outcome"
+        } else {
+            "service.started"
+        };
+        audit
+            .append(event(kind, i), Durability::Batched, now())
+            .await
+            .unwrap();
+    }
+    assert_eq!(list_segments(dir.path()).unwrap().len(), 1);
+    let mut before = Some(u64::MAX);
+    let mut found = Vec::new();
+    let mut pages = 0;
+    while let Some(b) = before {
+        let page = audit
+            .query(&AuditQuery {
+                before_seq: Some(b),
+                kinds: vec!["call.outcome".into()],
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        pages += 1;
+        assert!(pages < 20, "no progress");
+        if page.records.is_empty() && page.scan_limit_hit {
+            let next = page.next_before_seq.expect("an empty page still continues");
+            assert!(
+                b == u64::MAX || b - next <= 8,
+                "{b} → {next}: more than the bound"
+            );
+        }
+        found.extend(page.records.iter().map(|r| r.seq));
+        before = page.next_before_seq;
+    }
+    assert_eq!(found, [2, 1]);
+    assert!(pages >= 42 / 8, "the bound was not applied: {pages} pages");
+    writer.shutdown().unwrap();
+}
+
+/// #226 review blocker 2: an ascending page that reaches the end without a
+/// match still continues after the last record read, so a filtered
+/// follower never reads the same unmatched records again.
+#[tokio::test]
+async fn an_ascending_follower_moves_past_unmatched_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &settings());
+    fill(&audit, 5).await;
+    let page = audit
+        .query(&AuditQuery {
+            after_seq: 0,
+            kinds: vec!["call.outcome".into()],
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.records.len(), 0);
+    assert_eq!(page.next_after_seq, Some(5));
+    audit
+        .append(event("call.outcome", 6), Durability::Batched, now())
+        .await
+        .unwrap();
+    let page = audit
+        .query(&AuditQuery {
+            after_seq: 5,
+            kinds: vec!["call.outcome".into()],
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.records.iter().map(|r| r.seq).collect::<Vec<_>>(), [6]);
+    // Nothing after the tail: no cursor to move to.
+    let page = audit
+        .query(&AuditQuery {
+            after_seq: 6,
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.next_after_seq, None);
     writer.shutdown().unwrap();
 }

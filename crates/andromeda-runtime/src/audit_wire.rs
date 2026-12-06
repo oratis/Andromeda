@@ -24,9 +24,40 @@ use crate::sessions::{SessionError, SessionService};
 pub const DEFAULT_LIMIT: usize = 100;
 pub const MAX_LIMIT: usize = 1000;
 pub const MAX_WAIT_SECONDS: u64 = 30;
+/// At most this many `kind` values in one query (#226 review).
+pub const MAX_KINDS: usize = 32;
+/// At most this many long polls wait at once; past it a query answers at
+/// once, as if `wait_seconds` were 0 (#226 review).
+pub const MAX_WAITING: usize = 16;
 
 /// How often a long poll looks at the audit tail.
 const POLL: Duration = Duration::from_millis(200);
+
+/// The long polls waiting now.
+static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One waiting long poll, counted while it lives.
+struct Waiting;
+
+impl Waiting {
+    fn enter() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let mut n = WAITING.load(Ordering::SeqCst);
+        while n < MAX_WAITING {
+            match WAITING.compare_exchange(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Self),
+                Err(now) => n = now,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 /// The query string of `GET /v2/audit`, checked.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -130,6 +161,12 @@ impl AuditParams {
                         return Err(bad(
                             "invalid_value",
                             "kind: an event name or a prefix like call.*",
+                        ));
+                    }
+                    if p.kinds.len() == MAX_KINDS {
+                        return Err(bad(
+                            "too_many_values",
+                            format!("kind: at most {MAX_KINDS} values"),
                         ));
                     }
                     p.kinds.push(value);
@@ -273,33 +310,45 @@ pub async fn query(
                     "the harness reads the audit of one of its sessions: session=<id>",
                 ));
             };
-            // Only a session it created; one it cannot see, or none at
-            // all, is the same 403 (never a hint that it exists).
-            match sessions.get(Principal::Harness, session, 0).await {
-                Ok(_) => {}
-                Err(SessionError::Forbidden | SessionError::NotFound(_)) => {
-                    return Err(forbidden("not a session of the harness"));
-                }
-                Err(e) => return Err(WireError::from(&e)),
+            // Only a session it created and that can be read; anything
+            // else (someone else's, none, corrupt, unreadable) is the same
+            // 403, never a hint that it exists (#226 review).
+            if !sessions.harness_owns(session) {
+                return Err(forbidden("not a session of the harness"));
             }
         }
         _ => return Err(forbidden("this principal cannot read the audit")),
     }
-    let q = params.query();
+    let mut q = params.query();
+    let start = q.after_seq;
     let store = |e: crate::audit::AuditError| {
         WireError::from(&SessionError::Store(crate::sessions::StoreError::Audit(e)))
     };
     let mut page = audit.query(&q).await.map_err(store)?;
-    // Long poll: nothing new yet, so wait for the tail to move.
-    if page.records.is_empty() && params.wait_seconds > 0 {
+    // Long poll: nothing new yet, so wait for the tail to move. Not when
+    // the scan bound cut the page (its cursor goes back at once), and
+    // each look reads only what came after the last one: unmatched
+    // records are never read twice.
+    let waiting = (page.records.is_empty() && !page.scan_limit_hit && params.wait_seconds > 0)
+        .then(Waiting::enter)
+        .flatten();
+    if waiting.is_some() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(params.wait_seconds);
-        while page.records.is_empty() && tokio::time::Instant::now() < deadline {
+        while page.records.is_empty()
+            && !page.scan_limit_hit
+            && tokio::time::Instant::now() < deadline
+        {
+            q.after_seq = page.next_after_seq.unwrap_or(q.after_seq);
             tokio::time::sleep(POLL.min(deadline - tokio::time::Instant::now())).await;
             if audit.tail_seq().await.map_err(store)? > q.after_seq {
                 page = audit.query(&q).await.map_err(store)?;
             }
         }
+        if page.next_after_seq.is_none() && q.after_seq > start {
+            page.next_after_seq = Some(q.after_seq);
+        }
     }
+    drop(waiting);
     let next = match (page.next_after_seq, page.next_before_seq) {
         (Some(a), _) => json!({"after_seq": a}),
         (_, Some(b)) => json!({"before_seq": b}),

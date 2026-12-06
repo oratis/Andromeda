@@ -3259,6 +3259,61 @@ async fn the_audit_answers_each_principal_in_its_scope() {
     k.stop().await;
 }
 
+/// #226 review minors 3 and 4: the viewer gets only the whitelist (a kind
+/// without one gets `{}`; `call.authorized` without `action_kinds`,
+/// `input_digest`, `envelope`), every summary null; kernel and tool are
+/// refused; the harness gets the same 403 for a corrupt session, one
+/// created by the kernel, or none, never a hint that one exists.
+#[tokio::test]
+async fn the_audit_shows_each_principal_only_its_share() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let mut e = AuditEvent::new("call.authorized", Principal::Kernel, "git push");
+    e.data = json!({"effect": "allow", "risk": "l1_read", "reason_codes": [], "tool": "bash",
+                    "action_kinds": ["execute"], "input_digest": "a".repeat(64),
+                    "envelope": "e2a9c3f0-1b2c-4d5e-8f60-718293a4b5c6"});
+    k.audit.append(e, Durability::Sync, now()).await.unwrap();
+    let mut e = AuditEvent::new("daemon.started", Principal::Kernel, "started");
+    e.data = json!({"version": "0.2.0", "pid": 1});
+    k.audit.append(e, Durability::Sync, now()).await.unwrap();
+    let seen = audit_get(&k, Principal::Viewer, "").await.unwrap();
+    let records = seen["records"].as_array().unwrap();
+    assert!(records.iter().all(|r| r["summary"].is_null()), "{seen}");
+    let authorized = records
+        .iter()
+        .find(|r| r["kind"] == "call.authorized")
+        .unwrap();
+    assert_eq!(
+        authorized["data"],
+        json!({"effect": "allow", "risk": "l1_read", "reason_codes": [], "tool": "bash"})
+    );
+    let started = records
+        .iter()
+        .find(|r| r["kind"] == "daemon.started")
+        .unwrap();
+    assert_eq!(started["data"], json!({}));
+    for refused in [Principal::Kernel, Principal::Tool] {
+        assert_eq!(
+            audit_get(&k, refused, "").await.unwrap_err(),
+            (403, "forbidden".into())
+        );
+    }
+    // A corrupt closed session (its creator unknown), and none at all.
+    let corrupt = SessionId::new();
+    let dir = vol.paths.closed_sessions().join(corrupt.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("events.corrupt.jsonl"), b"x\n").unwrap();
+    for other in [corrupt, SessionId::new()] {
+        assert_eq!(
+            audit_get(&k, Principal::Harness, &format!("session={other}"))
+                .await
+                .unwrap_err(),
+            (403, "forbidden".into())
+        );
+    }
+    k.stop().await;
+}
+
 /// T03 §4.8: ascending pages from `after_seq`; a long poll answers as soon
 /// as a record arrives, and with nothing after its wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3316,6 +3371,14 @@ fn the_audit_query_string_is_strict() {
     assert_eq!(ok.kinds, ["call.*", "session.created"]);
     assert_eq!(ok.limit, 1000);
     assert_eq!(AuditParams::parse("").unwrap().limit, 100);
+    let many = (0..33)
+        .map(|i| format!("kind=a{}", "x".repeat(i)))
+        .collect::<Vec<_>>()
+        .join("&");
+    assert_eq!(
+        AuditParams::parse(&many).unwrap_err().details.unwrap()["reason"],
+        "too_many_values"
+    );
     for (bad, reason) in [
         ("color=red", "unknown_parameter"),
         ("limit=5&limit=6", "repeated_parameter"),
