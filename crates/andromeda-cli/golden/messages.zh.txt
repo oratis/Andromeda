@@ -156,6 +156,51 @@
 [Audit::More] 可能还有匹配的记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页
 [Audit::ScanLimitHit] andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录
 [Audit::Reconnecting] andromedad 没有应答；5 秒后重试
+[Audit::VerifyRecords] 审计链：48,239 条（seq 1 → 48239）
+[Audit::VerifyRecords] 审计链：3 条（seq 1001 → 1003），起点在 seq 1000 之后（已清理；seq 1002 的 audit.pruned 确认了锚点）
+[Audit::VerifyRecords] 审计链：3 条（seq 1001 → 1003），起点在 seq 1000 之后，这里没有 audit.pruned 记录确认它
+[Audit::VerifyRecords] 审计链：没有记录
+[Audit::VerifyChecks]   ✔ 序号连续   ✔ 哈希链完整   ✔ 链尾与守护进程一致
+[Audit::VerifyChecks]   ✘ 序号连续   ✘ 哈希链完整   – 未核对链尾
+[Audit::VerifyChecks]   ✔ 序号连续   ✔ 哈希链完整   ✘ 链尾与守护进程一致
+[Audit::VerifyChecks]   – 未检查序号   – 未检查哈希链   – 未核对链尾
+[Audit::VerifyProblem]   ✘ 导出在末行之前就结束了
+[Audit::VerifyMore]   ……另有 12 个未列出
+[Audit::TimeWentBack]   ! 2 条记录的时间早于前一条（时钟被回拨）
+[Audit::UnknownKinds]   ! 1 条记录的事件类型本版本不认识（较新版本写入）
+[Audit::VerifyTail] 链尾：seq 48239，哈希 4e0a5c2e9b1d7f3a8c6e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a。把两者存到这台机器之外，之后可以核对它们仍在链上。
+[Audit::VerifyPassed] 通过
+[Audit::VerifyNothing] 什么都没有检查：这个范围里没有记录
+[Audit::QuarantineHint] 日志从 seq 40000 跳到 seq 40100（导出首行说范围内有一次隔离）。请分别校验两侧：`andromeda audit verify --to-seq 40000` 与 `andromeda audit verify --from-seq 40101`。跨过跳号的那一步两边都不检查：两侧都通过不等于整份日志通过。
+[Audit::QuarantineHint] 日志从 seq 40000 跳到 seq 40100（导出首行说范围内有一次隔离）。请分别校验两侧：`andromeda audit verify --from-seq 1002 --to-seq 40000` 与 `andromeda audit verify --from-seq 40101`。跨过跳号的那一步两边都不检查：两侧都通过不等于整份日志通过。
+[Audit::QuarantineHint] 导出首行说范围内有一次隔离。请用 --to-seq 与 --from-seq 分别校验两侧；跨过隔离的那一步两边都不检查。
+[Audit::TailMoving] 核对链尾时 andromedad 的日志一直在增长，所以没有核对链尾
+[Audit::VerifyFailed] 审计链未通过校验：1 个问题
+[Audit::TailUnknown] andromedad 没有给出审计链尾，未核对链尾
+[Audit::FromAfterTo] --from-seq 在 --to-seq 之后
+[Audit::FileUnreadable] 无法读取导出文件：No such file or directory (os error 2)
+[Audit::ExportedRecords] 已导出 48,239 条记录（seq 1 → 48239）到 /safe/place.ndjson。
+[Audit::ExportedRecords] 没有记录可导出；已写入 /safe/place.ndjson。
+[Audit::ExportedBytes] 已导出 CSV（1,048,576 字节）到 /safe/place.csv。
+[Audit::ExportSelection] 带 --kind 的导出只是部分记录，无法校验它的链。
+[Audit::ExportExists] /safe/place.ndjson 已存在；请导出到一个新文件
+[Audit::ExportWriteFailed] 无法写入导出：No space left on device (os error 28)
+[Audit::ExportIncomplete] andromedad 给出的导出不完整或被改动：末行与读到的内容不符
+[Audit::PartialRemoved] 已删除不完整的文件。
+[Audit::ExportToTerminal] 不会把审计日志写到终端：其中有 harness 与模型的原话。请给一个文件，或者用管道。
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：不是审计导出（没有版本 1 的导出首行）；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：导出只含部分记录（--kind），无法校验链；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：导出首行说的第一条记录与实际不符；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：不是审计记录；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：序号重复；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：序号有缺口；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：哈希链断裂；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：导出在末行之前就结束了；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：末行与读到的内容不符；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：末行之后还有内容；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：链的末端与 andromedad 的日志末端不一致；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：链从已清理的记录之后开始，但没有 audit.pruned 记录确认这个锚点；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：导出跨越了一次隔离：序号在那里跳过，之后的链没有检查；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
 [Exec::NotRun] 命令没有运行。
 [Exec::Invalid] 命令无法交给执行器：invalid or reserved environment variable name or value
 [Exec::Forwarded] 已向命令发送 SIGINT；再按一次 Ctrl-C 将其杀掉

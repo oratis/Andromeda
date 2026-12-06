@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    AuditMsg, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who,
+    AuditMsg, ChainProblem, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg,
+    Step, Who, grouped,
 };
 
 fn who(who: &Who) -> String {
@@ -712,6 +713,207 @@ fn audit(message: &AuditMsg) -> String {
         }
         AuditMsg::Reconnecting { seconds } => {
             format!("andromedad did not answer; trying again in {seconds} s")
+        }
+        _ => audit_check(message),
+    }
+}
+
+fn mark(passed: bool) -> char {
+    if passed { '✔' } else { '✘' }
+}
+
+fn span(first_seq: Option<u64>, last_seq: Option<u64>) -> String {
+    match (first_seq, last_seq) {
+        (Some(first), Some(last)) => format!(" (seq {first} → {last})"),
+        _ => String::new(),
+    }
+}
+
+fn records(count: u64) -> String {
+    if count == 1 {
+        "1 record".to_owned()
+    } else {
+        format!("{} records", grouped(count))
+    }
+}
+
+/// `audit verify` and `audit export` (T10-14).
+#[allow(clippy::too_many_lines)]
+fn audit_check(message: &AuditMsg) -> String {
+    match message {
+        AuditMsg::VerifyRecords { records: 0, .. } => "Audit chain: no records".to_owned(),
+        AuditMsg::VerifyRecords {
+            records: count,
+            first_seq,
+            last_seq,
+            anchored,
+            confirmed_by,
+        } => {
+            let before = first_seq.map_or(0, |seq| seq.saturating_sub(1));
+            let anchor = match (anchored, confirmed_by) {
+                (false, _) => String::new(),
+                (true, Some(by)) => format!(
+                    ", starting after seq {before} (pruned; confirmed by audit.pruned at seq {by})"
+                ),
+                (true, None) => format!(
+                    ", starting after seq {before}, which no audit.pruned record here confirms"
+                ),
+            };
+            format!(
+                "Audit chain: {}{}{anchor}",
+                records(*count),
+                span(*first_seq, *last_seq)
+            )
+        }
+        AuditMsg::VerifyChecks {
+            seq_continuous,
+            chain_intact,
+            tail,
+        } => {
+            let tail = match tail {
+                Some(matches) => format!("{} tail matches andromedad", mark(*matches)),
+                None => "– tail not compared".to_owned(),
+            };
+            let seq = match seq_continuous {
+                Some(continuous) => format!("{} sequence continuous", mark(*continuous)),
+                None => "– sequence not checked".to_owned(),
+            };
+            let chain = match chain_intact {
+                Some(intact) => format!("{} hash chain intact", mark(*intact)),
+                None => "– hash chain not checked".to_owned(),
+            };
+            format!("  {seq}   {chain}   {tail}")
+        }
+        AuditMsg::VerifyProblem {
+            problem,
+            seq,
+            line,
+            expected,
+            actual,
+        } => {
+            let at = match (seq, line) {
+                (Some(seq), Some(line)) => format!("seq {seq} (line {line}): "),
+                (Some(seq), None) => format!("seq {seq}: "),
+                (None, Some(line)) => format!("line {line}: "),
+                (None, None) => String::new(),
+            };
+            let diff = match (expected, actual) {
+                (Some(expected), Some(actual)) => {
+                    format!("; expected {expected}, found {actual}")
+                }
+                _ => String::new(),
+            };
+            format!("  ✘ {at}{}{diff}", chain_problem(*problem))
+        }
+        AuditMsg::VerifyMore { count } => format!("  … and {} more not listed", grouped(*count)),
+        AuditMsg::TimeWentBack { count } => format!(
+            "  ! {} earlier than the record before (the clock was set back)",
+            records(*count)
+        ),
+        AuditMsg::UnknownKinds { count } => format!(
+            "  ! {} of kinds this andromeda does not know (written by a newer version)",
+            records(*count)
+        ),
+        AuditMsg::VerifyTail { seq, hash } => format!(
+            "Tail: seq {seq}, hash {hash}. Keep both off this machine: a later check can show \
+             they are still on the chain."
+        ),
+        AuditMsg::VerifyPassed => "passed".to_owned(),
+        AuditMsg::VerifyNothing => "nothing was checked: the range holds no records".to_owned(),
+        AuditMsg::QuarantineHint {
+            after_seq: Some(after),
+            resume_seq: Some(resume),
+            first_from,
+        } => {
+            let first = first_from.map_or_else(String::new, |from| format!("--from-seq {from} "));
+            format!(
+                "The log skips from seq {after} to seq {resume} (the export's header says a \
+                 quarantine lies in its range). Verify each side on its own: `andromeda audit \
+                 verify {first}--to-seq {after}` and `andromeda audit verify --from-seq {}`. The \
+                 step across the skip is checked by neither: both passing is not the whole log \
+                 passing.",
+                resume + 1
+            )
+        }
+        AuditMsg::QuarantineHint { .. } => "The export's header says a quarantine lies in its \
+                                            range. Verify each side on its own with --to-seq and \
+                                            --from-seq; the step across it is checked by neither."
+            .to_owned(),
+        AuditMsg::TailMoving => "andromedad's log kept growing while the tail was compared, so \
+                                 it was not compared"
+            .to_owned(),
+        AuditMsg::VerifyFailed { problems: 1 } => {
+            "the audit chain did not verify: 1 problem".to_owned()
+        }
+        AuditMsg::VerifyFailed { problems } => format!(
+            "the audit chain did not verify: {} problems",
+            grouped(*problems)
+        ),
+        AuditMsg::TailUnknown => {
+            "andromedad did not report its audit tail, so the tail was not compared".to_owned()
+        }
+        AuditMsg::FromAfterTo => "--from-seq is after --to-seq".to_owned(),
+        AuditMsg::FileUnreadable { error } => format!("could not read the export: {error}"),
+        AuditMsg::ExportedRecords {
+            records: 0, path, ..
+        } => format!("Exported no records to {path}."),
+        AuditMsg::ExportedRecords {
+            records: count,
+            first_seq,
+            last_seq,
+            path,
+        } => format!(
+            "Exported {}{} to {path}.",
+            records(*count),
+            span(*first_seq, *last_seq)
+        ),
+        AuditMsg::ExportedBytes { bytes, path } => {
+            format!("Exported {} bytes of CSV to {path}.", grouped(*bytes))
+        }
+        AuditMsg::ExportSelection => "With --kind the export is a selection: its chain cannot \
+                                      be verified."
+            .to_owned(),
+        AuditMsg::ExportExists { path } => {
+            format!("{path} exists already; export to a new file")
+        }
+        AuditMsg::ExportWriteFailed { error } => format!("could not write the export: {error}"),
+        AuditMsg::ExportIncomplete { problem } => format!(
+            "the export andromedad sent is incomplete or altered: {}",
+            chain_problem(*problem)
+        ),
+        AuditMsg::ExportToTerminal => "will not write the audit log to a terminal: it holds the \
+                                       harness's and the model's words as written. Give a file, \
+                                       or pipe it."
+            .to_owned(),
+        AuditMsg::PartialRemoved => "The partial file was removed.".to_owned(),
+        AuditMsg::NoRecords
+        | AuditMsg::More { .. }
+        | AuditMsg::ScanLimitHit
+        | AuditMsg::Reconnecting { .. } => audit(message),
+    }
+}
+
+fn chain_problem(problem: ChainProblem) -> &'static str {
+    match problem {
+        ChainProblem::BadHeader => "not an audit export (no export header of version 1)",
+        ChainProblem::NotVerifiable => {
+            "the export is a selection (--kind), so its chain cannot be checked"
+        }
+        ChainProblem::HeaderMismatch => "the export header names another first record",
+        ChainProblem::ParseError => "not an audit record",
+        ChainProblem::SeqDuplicate => "a sequence number comes again",
+        ChainProblem::SeqGap => "sequence numbers are missing",
+        ChainProblem::ChainBroken => "the hash chain is broken",
+        ChainProblem::Incomplete => "the export ends before its end line",
+        ChainProblem::EndMismatch => "the end line does not match what was read",
+        ChainProblem::TrailingData => "lines follow the end line",
+        ChainProblem::TailMismatch => "the chain does not end where andromedad's log does",
+        ChainProblem::AnchorUnconfirmed => {
+            "the chain starts after pruned records, but no audit.pruned record confirms the anchor"
+        }
+        ChainProblem::QuarantineCrossed => {
+            "the export crosses a quarantine: the sequence skips there, and the chain past it was \
+             not checked"
         }
     }
 }
