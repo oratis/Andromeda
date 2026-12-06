@@ -69,8 +69,12 @@ impl<'a> CallContext<'a> {
 
     /// Sends a request that keeps going after `wait` (T09 §4.5.2's apply):
     /// `Some` with its outcome when it answered in time, `None` when it is
-    /// still running, in the background. Without an owned handle it waits
-    /// for the answer.
+    /// still running, in the background, or the call was cancelled (T09
+    /// §4.8: the wait stops; the request goes on). The request itself may
+    /// take `deadline` ([`ControlApi::request_within`]); a daemon that could
+    /// not be reached is tried once more after 1 s, as
+    /// [`CallContext::request`] does. Without an owned handle it waits for
+    /// the answer.
     ///
     /// # Errors
     /// The [`ToolError`] for a failure that came in time.
@@ -80,16 +84,27 @@ impl<'a> CallContext<'a> {
         path: &str,
         body: Value,
         wait: Duration,
+        deadline: Duration,
     ) -> Option<Result<Value, ToolError>> {
         let Some(api) = self.owned.clone() else {
-            return Some(self.request(method, path, Some(&body)));
+            return Some(
+                self.retrying(|| self.api.request_within(method, path, Some(&body), deadline)),
+            );
         };
         let (sender, receiver) = std::sync::mpsc::channel();
         let path = path.to_owned();
         let spawned = std::thread::Builder::new()
             .name("mcp-detached".to_owned())
             .spawn(move || {
-                let _ = sender.send(api.request(method, &path, Some(&body)));
+                let send = || api.request_within(method, &path, Some(&body), deadline);
+                let outcome = match send() {
+                    Err(error) if error.code.as_deref() == Some(UNREACHABLE) => {
+                        std::thread::sleep(RETRY_DELAY);
+                        send()
+                    }
+                    outcome => outcome,
+                };
+                let _ = sender.send(outcome);
             });
         if spawned.is_err() {
             return Some(Err(ToolError::new(
@@ -97,13 +112,22 @@ impl<'a> CallContext<'a> {
                 "could not start the background request",
             )));
         }
-        match receiver.recv_timeout(wait) {
-            Ok(outcome) => Some(outcome.map_err(ToolError::from)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(Err(ToolError::new(
-                "internal",
-                "the background request ended without an answer",
-            ))),
+        let started = Instant::now();
+        loop {
+            let left = wait.saturating_sub(started.elapsed());
+            if left.is_zero() || self.cancelled.load(Ordering::SeqCst) {
+                return None;
+            }
+            match receiver.recv_timeout(left.min(Duration::from_millis(50))) {
+                Ok(outcome) => return Some(outcome.map_err(ToolError::from)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Some(Err(ToolError::new(
+                        "internal",
+                        "the background request ended without an answer",
+                    )));
+                }
+            }
         }
     }
 

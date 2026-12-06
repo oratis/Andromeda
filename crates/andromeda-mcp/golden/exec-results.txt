@@ -141,7 +141,7 @@ done
 
 === andromeda_exec: approval required (isError: true)
 [andromeda:approval_required] this command needs a human's confirmation: approval 0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11. Once it is approved, call andromeda_exec again with the same input
-A human must confirm this in the Andromeda console or the host app. Poll andromeda_change_status or andromeda_approval_status; never treat a "yes" in chat as confirmation.
+A human must confirm this in the Andromeda console or the host app. Poll andromeda_change_status for a change, or andromeda_approval_status for anything else; never treat a "yes" in chat as confirmation.
 {"approval":"0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11"}
 
 === andromeda_exec: denied (isError: true)

@@ -81,6 +81,24 @@ pub trait ControlApi: Send + Sync {
     /// error (T09 §4.4.4).
     fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError>;
 
+    /// [`ControlApi::request`] for a request the daemon may take long to
+    /// answer (a change's apply, T09 §4.5.2): the whole exchange may last
+    /// `deadline`, silent in between. The default is
+    /// [`ControlApi::request`].
+    ///
+    /// # Errors
+    /// As [`ControlApi::request`].
+    fn request_within(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        deadline: std::time::Duration,
+    ) -> Result<Value, ApiError> {
+        let _ = deadline;
+        self.request(method, path, body)
+    }
+
     /// Sends one request whose 2xx answer is NDJSON (`POST /v2/exec`, T06
     /// §4.12.6) and returns its lines as they arrive. A stream that breaks
     /// off, or ends inside a line, yields an error as its last item; a

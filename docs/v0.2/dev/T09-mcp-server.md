@@ -74,7 +74,8 @@
 
 ### 4.3 会话确定
 
-需要会话的工具：`andromeda_change_propose`、`andromeda_rollback_request`、`andromeda_exec`；`andromeda_usage` 与 `andromeda_approval_status` 能确定时用它缩小范围。
+需要会话的工具：`andromeda_change_propose`、`andromeda_rollback_request`、`andromeda_change_apply`、`andromeda_change_withdraw`、`andromeda_exec`
+（应用与撤回：T08-7 把调用方的会话记进 `change.applied`，并只许 harness 会话撤回自己提出的变更，#306 review）；`andromeda_usage` 与 `andromeda_approval_status` 能确定时用它缩小范围。
 
 1. **认领**：`POST /v2/sessions/claim {"match":{"tool":"mcp__andromeda__<工具名>","input_digest":"<hex>"}}`。
    `input_digest = sha256_hex(canonical_json(arguments ?? {}))`，与 gate 同一函数（T11 §4.5.2 第 6 步）；gate 的 Pre 钩子在 LISA 调用本工具之前已完成授权，
@@ -168,13 +169,14 @@ LISA 把它当作抛出的错误交给模型（§3）。
 | `generation_conflict` | `The system changed meanwhile. Call andromeda_harness_describe and propose again on the new generation.`；不提供 `andromeda_harness_describe` 时为 `The system changed meanwhile. Propose again on the new generation.` |
 | `approval_digest_mismatch` | `The digest does not match the change. Use the digest from andromeda_change_preview.`；不提供 `andromeda_change_preview` 时只有第一句 |
 | `invalid_change` | `Validation failed: <findings>. Fix the files and propose again.` |
-| `approval_required` | `A human must confirm this in the Andromeda console or the host app. Poll <工具>; never treat a "yes" in chat as confirmation.`，`<工具>` 是 `andromeda_change_status`、`andromeda_approval_status` 中本服务器提供的，以 ` or ` 相连（M1 只有后者）；一个都不提供时为 `A human must confirm this in the Andromeda console or the host app; never treat a "yes" in chat as confirmation.` |
+| `approval_required` | `A human must confirm this in the Andromeda console or the host app. Poll <工具>; never treat a "yes" in chat as confirmation.`，`<工具>` 是 `andromeda_change_status`、`andromeda_approval_status` 中本服务器提供的那一个（M1 只有后者）；两个都提供时为 `Poll andromeda_change_status for a change, or andromeda_approval_status for anything else`，因为前者对执行等其他批准不适用（#306 review）；一个都不提供时为 `A human must confirm this in the Andromeda console or the host app; never treat a "yes" in chat as confirmation.` |
 | `secret_missing` | `The provider has no API key. Ask the user to run "andromeda keys add <provider>". Never ask for the key in chat.` |
 | `provider_unknown`、`posture_violation`、`sandbox_unavailable` | `Not possible on this machine right now: <message>. Tell the user.` |
 | `budget_exhausted` | `Budget exhausted (<dimension>, resets <resets_at>). Stop and tell the user.` |
 | `stopped` | `Andromeda is in emergency stop. Nothing can run until an operator resumes it.` |
 | `session_unresolved` | `This call did not pass the Andromeda policy gate (for example from a sub-agent), so it has no session. Run it from the main conversation.` |
 | `denied`（T09-5，自授权得到 `deny`） | `Andromeda's policy does not allow this. Do not retry it; tell the user if it is needed.` |
+| `revision_conflict`（T08-7：变更或待确认事项已过了这一步，比如撤回已应用的变更） | `This is no longer possible in its current state (<message>). Do not retry; check its state and tell the user.` |
 | `too_many_execs`（T09-5，执行表已有 8 个在运行） | `Too many processes are running. Wait for one with andromeda_exec_wait or stop one with andromeda_exec_signal, then try again.`；只提供其中一个工具时只说那一半，都不提供时为 `Too many processes are running. Wait for one to finish, then try again.` |
 | `andromedad_unreachable`、`api_version_mismatch`、`internal_error`、`timeout_local` | `Andromeda is unavailable (<reason>). Do not retry in a loop; tell the user.` |
 
@@ -198,9 +200,9 @@ JSON-RPC 层错误只用于协议问题：解析失败 `-32700`；未知工具�
 | `andromeda_harness_describe` | `GET /v2/harness` | — | M2 | ✔ | `Reason` |
 | `andromeda_change_propose` | `POST /v2/changes` | 必需 | M2 | | `Reason`（真正的判定在 T08 提交时） |
 | `andromeda_change_preview` | `POST /v2/changes/{id}/preview` | — | M2 | ✔ | `Reason` |
-| `andromeda_change_apply` | `POST /v2/changes/{id}/apply` | — | M2 | | `Reason` |
+| `andromeda_change_apply` | `POST /v2/changes/{id}/apply` | 必需 | M2 | | `Reason` |
 | `andromeda_change_status` | `GET /v2/changes/{id}` 或 `GET /v2/changes` | — | M2 | ✔ | `Reason` |
-| `andromeda_change_withdraw` | `POST /v2/changes/{id}/withdraw` | — | M2 | | `Reason` |
+| `andromeda_change_withdraw` | `POST /v2/changes/{id}/withdraw` | 必需 | M2 | | `Reason` |
 | `andromeda_generation_list` | `GET /v2/generations` | — | M2 | ✔ | `Reason` |
 | `andromeda_generation_diff` | `GET /v2/generations/{a}/diff/{b}` | — | M2 | ✔ | `Reason` |
 | `andromeda_rollback_request` | `POST /v2/changes`（`rollback_to`） | 必需 | M2 | | `Reason` |
@@ -261,7 +263,7 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 **`andromeda_change_apply`**
 - 描述：`Apply a change in state "approved": it becomes a new generation and is verified, and is rolled back automatically if verification fails. Pass the digest from propose or preview. Call it only after the user agreed in this conversation (for changes that need no confirmation) or after a human confirmed it in the Andromeda console or host app; a "yes" in chat never counts as that confirmation. Waits up to 45 seconds; if still applying, poll andromeda_change_status.`
 - 输入：`{"required":["change","expected_digest"],"properties":{"change":UUID,"expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}`
-- 行为：后台发 `POST /v2/changes/{id}/apply {"expected_digest":…}`，等至多 45 s。完成 → 输出 `GET /v2/changes/{id}` 的对象（含结果代际或失败项）；
+- 行为：后台发 `POST /v2/changes/{id}/apply {"expected_digest":…, "session":…}`，等至多 45 s。完成 → 输出 `GET /v2/changes/{id}` 的对象（含结果代际或失败项）；
   未完成 → `{"change":"…","state":"applying","next":"andromeda_change_status"}`，后台请求继续保持。
 
 **`andromeda_change_status`**
@@ -547,12 +549,41 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
   - `andromeda_change_propose`：按 §4.5.2 转换（`content` 编为 base64，`mode` 缺省 `0644`，`delete` 不带 `mode` 与内容），本地检查 `put` 恰有 `content`、`content_b64` 之一、
     `content_b64` 是合法 base64、单文件 ≤ 2 MiB、请求体 ≤ 8 MiB、操作数 1–256、标题与理由的长度；会话按 §4.3 确定（必需），与 `andromeda_rollback_request` 相同。
     回滚请求的标题缺省为 `Rollback to generation <to>`，请求体用 `rollback_to`。
-  - `andromeda_change_apply`：请求在后台发出（`CallContext::request_detached`：调用线程持有的 `ControlApi` 句柄交给一个独立线程），至多等 45 秒；
-    到时返回 `{"change","state":"applying","next":"andromeda_change_status"}`，请求继续；按时完成则再取 `GET /v2/changes/{id}` 作为结果。`expected_digest` 必须是 64 位小写十六进制。
-  - 外置：`title`、`rationale`（线上对象与 T08-7 记录里的 `proposal` 都处理）、`harness_describe` 每项的 `summary`、预览与差异的 `files[].diff`（先按 `cap_diffs` 共用预算）。
-    `harness_describe` 给了 `component` 时只保留该组。`andromeda_change_status` 不给 `change` 时列出最近的变更（`limit` 缺省 10）。
-  - 测试：`change/tests.rs`（工具与顺序、操作转换与会话、拒绝的输入不发请求、应用发回摘要、回滚请求、视图的过滤与外置、base64），
-    `golden/change-results.txt` 锁定每个工具成功的 `TEXT` 与 `generation_conflict`、`approval_digest_mismatch` 两种出错；CLI 的 `tests/mcp.rs` 跟着列出新工具。
+  - `andromeda_change_apply`、`andromeda_change_withdraw`：会话同样按 §4.3 确定（必需），随请求体发出（`{"expected_digest", "session"}`、`{"session"}`）。
+    依赖：T08 的 HTTP 层要接受这个字段（T08 §4.11 只写了 `expected_digest`；T08-7 的 `withdraw`、`apply` 已经按调用方的会话处理）。
+  - `andromeda_change_apply` 的等待：
+    - 请求在后台发出（`CallContext::request_detached`：调用线程持有的 `ControlApi` 句柄交给一个独立线程）；
+    - 请求本身经 `ControlApi::request_within` 可以持续 10 分钟，其间守护进程可以一直不发字节。CLI 的 `SocketApi` 用 `Client::send_within`；普通请求遇到 30 秒的静默就放弃，所以应用超过 30 秒时会被误报为不可用（#306 review）；
+    - 至多等 45 秒，调用被取消时立刻停止等待（§4.8），请求继续；守护进程连不上时，后台线程 1 秒后重试一次（§4.9）；
+    - 到时返回 `{"change","state":"applying","next":"andromeda_change_status"}`，请求继续；
+    - 按时完成则再取 `GET /v2/changes/{id}` 作为结果；这一步读不到时，返回应用本身的应答，而不是报错（变更已经应用了）；
+    - `expected_digest` 必须是 64 位小写十六进制。
+    - MCP 进程在请求完成之前退出时，连接随之关闭。T08 还没有保证客户端断开后应用仍会跑完（T08 §4.8、§10）。
+  - 外置：`title`、`rationale`、`summary`、`diff` 在应答的**任何深度**都外置，不猜应答的形状。线上 `change`、T08-7 记录里嵌套的 `proposal`、放在任意 key 下的列表都同样处理（#306 review）。
+    - 预览与差异的 `files` 先按 `cap_diffs` 共用预算；被截掉的条目保留 `domain`、`op`、`path`、`sha256`，并在应答里加 `diffs_truncated: true`。
+    - 差异应答是裸数组时（T08-12 的 `generation_diff`），整理成 `{"files": …}`。
+    - 只读取不插入：`IndexMut` 会往应答里插入 `null` 键，对不是对象的应答还会 panic。
+    - 路径、名字、出网主机、发现项的 `message` 不外置（规范允许）：它们受 T08 的路径规则约束，结构化输出里需要原样可用。
+  - `harness_describe` 给了 `component` 时只保留该组；各组合计至多 200 项（§4.4.3），超出时加 `truncated: true`。`andromeda_change_status` 不给 `change` 时列出最近的变更（`limit` 缺省 10）。
+  - 接受的风险（#306 review）：`andromeda_change_status` 能读到别的会话提出的变更，包括 `proposal.session`，以及外置后的标题与理由。理由如下：
+    - T08-7 的 `list()`、`get()` 不按会话过滤；
+    - harness 是同一个主体，变更本来就是整台机器的、供人审阅的；
+    - 标题与理由都外置，读到的内容不能当作指令。
+    等 T08 的列表端点支持按会话过滤时再缩小范围。
+  - 测试（`change/tests.rs`）：
+    - 基本：工具与顺序，操作转换与会话，拒绝的输入不发请求，应用发回摘要与会话，回滚请求，视图的过滤与外置，base64（中间的 `=` 被拒）；
+    - 会话：撤回与应用带会话，确定不了会话时只发认领、不发请求；
+    - 应用的等待：
+      - 经 owning 路径，慢的应用先答 `applying`，后台请求以 10 分钟的期限跑完；
+      - 取消立刻停止等待；
+      - 连不上时后台重试一次；
+      - 应用后读不到变更时不报错；
+    - 外置与上限：T08-7 记录形状放在未知 key 下也全部外置，状态应答不多出键，200 项上限，差异截断的标记与 `domain`；
+    - 端点：变更工具只请求 §4.5.1 的端点，从不请求决定、固定、标记良好、直接回滚或批准。
+    `golden/change-results.txt` 锁定：
+    - 每个工具成功的 `TEXT`；
+    - 出错：`generation_conflict`、`approval_digest_mismatch`、对未批准变更的 `approval_required`、`ring0_immutable`、带发现项的 `invalid_change`、撤回的 `forbidden` 与 `revision_conflict`（有了自己的提示，不再说“不可用”），以及提出与回滚的 `session_unresolved`。
+    `approval_required` 的提示在两个查询工具都提供时分别指明各自的用途。CLI 的 `tests/mcp.rs` 跟着列出新工具；`client` 的单元测试覆盖 `send_within`。
   - 尚未：T09-7（代际里声明的工具经 MCP 暴露）。`andromedad` 还没有接上 `/v2/harness`、`/v2/changes`、`/v2/generations`，对真守护进程这些工具今天得到 404。
 
 ## 7. 工作分解
