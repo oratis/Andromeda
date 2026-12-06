@@ -13,6 +13,7 @@ pub mod v1;
 pub use confirm::{APPROVAL_DOMAIN, ApprovalSubject, approval_digest};
 pub use egress::{
     EgressDecision, decide_egress, denied_address, egress_hosts, generation_egress_hosts,
+    harness_egress_hosts,
 };
 pub use evaluate::{
     ApprovalFacts, ApprovalStatus, BrokerFacts, ChangeFacts, Charge, EvalContext, IsolationFacts,
@@ -21,6 +22,7 @@ pub use evaluate::{
 pub use reason::ReasonCode;
 pub use rules::{PathVars, RuleError, RuleErrorKind, RuleSet, RuleSource};
 pub use template::{
-    EnvelopeRequest, EnvelopeSpec, GrantSpec, ParentFacts, TemplateError, envelope_spec,
+    EnvelopeRequest, EnvelopeSpec, GrantAllocation, GrantSpec, ParentFacts, TemplateError,
+    envelope_spec,
 };
 pub use v1::{DecisionEffect, EvaluationContext, PolicyDecision, PolicyEngine, PolicySet};

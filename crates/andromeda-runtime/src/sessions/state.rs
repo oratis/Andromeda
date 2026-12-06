@@ -1,0 +1,249 @@
+//! A session's state, folded from its log (T03 §4.3.3). The log is the
+//! authority; this state and the checkpoint that saves it are a cache.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use andromeda_core::{
+    CallId, CapabilityId, Decision, Envelope, PermissionMode, Principal, SessionId, SessionOrigin,
+    TaintState, Usage,
+};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use super::record::{CallRec, CloseReason, OpenedRec, OutcomeRec, SessionLine, SessionRec};
+
+/// How many calls a session keeps in memory for replay and `GET`.
+pub const RECENT_CALLS: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallEntry {
+    pub tool: String,
+    pub request_digest: String,
+    pub decision: Decision,
+    pub at: DateTime<Utc>,
+    pub outcome: Option<OutcomeRec>,
+}
+
+/// The most recent calls, oldest first; a call decided again (an `Ask`
+/// later allowed) moves to the end.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecentCalls {
+    order: VecDeque<CallId>,
+    entries: BTreeMap<CallId, CallEntry>,
+}
+
+impl RecentCalls {
+    #[must_use]
+    pub fn get(&self, call: CallId) -> Option<&CallEntry> {
+        self.entries.get(&call)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The newest `n` calls, newest first.
+    pub fn newest(&self, n: usize) -> impl Iterator<Item = &CallEntry> {
+        self.order
+            .iter()
+            .rev()
+            .take(n)
+            .filter_map(|c| self.entries.get(c))
+    }
+
+    fn put(&mut self, call: CallId, entry: CallEntry) {
+        if self.entries.insert(call, entry).is_some() {
+            self.order.retain(|c| *c != call);
+        }
+        self.order.push_back(call);
+        while self.order.len() > RECENT_CALLS {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+    }
+
+    fn set_outcome(&mut self, outcome: &OutcomeRec) {
+        if let Some(entry) = self.entries.get_mut(&outcome.call) {
+            entry.outcome = Some(outcome.clone());
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClosedInfo {
+    pub reason: CloseReason,
+    pub by: Principal,
+    pub at: DateTime<Utc>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionState {
+    pub id: SessionId,
+    /// The seq of the last record folded in. A checkpoint is used only when
+    /// its state is at its own `through_seq`, and every later record must
+    /// carry the next seq, so a state that lags or runs ahead of its log is
+    /// never resumed.
+    pub seq: u64,
+    pub created_at: DateTime<Utc>,
+    pub created_by: Principal,
+    pub origin: SessionOrigin,
+    pub requested_mode: Option<PermissionMode>,
+    pub parent: Option<SessionId>,
+    /// Filled from the index of the other sessions, not from this log.
+    pub children: BTreeSet<SessionId>,
+    pub client_ref: Option<String>,
+    pub rules_digest: String,
+    pub closed: Option<ClosedInfo>,
+    pub envelope: Envelope,
+    pub taint: TaintState,
+    /// Call counts charged to the session; the ledger adds resource usage.
+    pub usage: Usage,
+    pub grant_usage: BTreeMap<CapabilityId, Usage>,
+    /// `once_per_session` grants confirmed in this session.
+    pub confirmed: BTreeSet<CapabilityId>,
+    pub recent: RecentCalls,
+    pub calls_total: u64,
+}
+
+impl SessionState {
+    /// The state after a log's first line, which must be `opened` at seq 1.
+    ///
+    /// # Errors
+    /// Any other first line, or an `opened` record that does not describe
+    /// its own envelope's session.
+    pub fn first(line: &SessionLine) -> Result<Self, String> {
+        let SessionRec::Opened(rec) = &line.rec else {
+            return Err("the log does not start with `opened`".into());
+        };
+        if line.seq != 1 {
+            return Err(format!("`opened` has seq {}, not 1", line.seq));
+        }
+        Self::opened(rec, line.ts)
+    }
+
+    fn opened(rec: &OpenedRec, at: DateTime<Utc>) -> Result<Self, String> {
+        if rec.envelope.session != rec.session {
+            return Err("the envelope belongs to another session".into());
+        }
+        let mut taint = TaintState::default();
+        for source in &rec.inherited_taint {
+            taint.record(source.clone()).map_err(|e| e.to_string())?;
+        }
+        Ok(Self {
+            id: rec.session,
+            seq: 1,
+            created_at: at,
+            created_by: rec.created_by,
+            origin: rec.origin.clone(),
+            requested_mode: rec.requested_mode,
+            parent: rec.parent,
+            children: BTreeSet::new(),
+            client_ref: rec.client_ref.clone(),
+            rules_digest: rec.rules_digest.clone(),
+            closed: None,
+            envelope: rec.envelope.clone(),
+            taint,
+            usage: Usage::default(),
+            grant_usage: BTreeMap::new(),
+            confirmed: BTreeSet::new(),
+            recent: RecentCalls::default(),
+            calls_total: 0,
+        })
+    }
+
+    /// Fold the next line in.
+    ///
+    /// # Errors
+    /// A line that is not the next seq, or a record that cannot follow: a
+    /// second `opened`, an envelope for another session, or after `closed`
+    /// anything but `tainted` and `outcome` (both are accepted for a closed
+    /// session, T03 §4.8: a call allowed before the close may finish later).
+    pub fn apply(&mut self, line: &SessionLine) -> Result<(), String> {
+        if line.seq != self.seq + 1 {
+            return Err(format!(
+                "seq {} follows seq {}: the state is not at this point of the log",
+                line.seq, self.seq
+            ));
+        }
+        self.apply_rec(&line.rec, line.ts)?;
+        self.seq = line.seq;
+        Ok(())
+    }
+
+    fn apply_rec(&mut self, rec: &SessionRec, at: DateTime<Utc>) -> Result<(), String> {
+        if self.closed.is_some() && !matches!(rec, SessionRec::Tainted(_) | SessionRec::Outcome(_))
+        {
+            return Err("only `tainted` and `outcome` may follow `closed`".into());
+        }
+        match rec {
+            SessionRec::Opened(_) => return Err("a second `opened` record".into()),
+            SessionRec::Call(call) => self.call(call, at),
+            SessionRec::Outcome(outcome) => self.recent.set_outcome(outcome),
+            SessionRec::Tainted(t) => {
+                for source in &t.sources {
+                    self.taint
+                        .record(source.clone())
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            SessionRec::Resigned(r) => {
+                if r.envelope.session != self.id {
+                    return Err("a re-issued envelope belongs to another session".into());
+                }
+                for carry in &r.usage_carry {
+                    if let Some(usage) = self.grant_usage.remove(&carry.from) {
+                        let to = self.grant_usage.entry(carry.to).or_default();
+                        *to = to.saturating_add(&usage);
+                    }
+                    if self.confirmed.remove(&carry.from) {
+                        self.confirmed.insert(carry.to);
+                    }
+                }
+                self.envelope = r.envelope.clone();
+            }
+            SessionRec::Closed(c) => {
+                self.closed = Some(ClosedInfo {
+                    reason: c.reason,
+                    by: c.by,
+                    at,
+                    message: c.message.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, call: &CallRec, at: DateTime<Utc>) {
+        self.calls_total += 1;
+        for charge in &call.charges {
+            let slot = match charge.grant {
+                None => &mut self.usage,
+                Some(grant) => self.grant_usage.entry(grant).or_default(),
+            };
+            *slot = slot.saturating_add(&charge.usage);
+        }
+        self.confirmed.extend(call.newly_confirmed.iter().copied());
+        self.recent.put(
+            call.decision.call,
+            CallEntry {
+                tool: call.tool.clone(),
+                request_digest: call.request_digest.clone(),
+                decision: call.decision.clone(),
+                at,
+                outcome: None,
+            },
+        );
+    }
+}

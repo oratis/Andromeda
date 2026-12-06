@@ -31,8 +31,9 @@ use andromeda_executor::spawner::{ProcessConnection, ProcessControl, ProcessEven
 use serde_json::{Value, json};
 
 const CLIENT_ENV: &str = "ANDROMEDA_SPAWNER_TEST_SOCKET";
-/// What the re-executed client does: `all` (the scenarios) or `refused`
-/// (connect raw and count the bytes the helper sends).
+/// What the re-executed client does: `all` (the scenarios), `refused`
+/// (connect raw and count the bytes the helper sends) or `caps` (report
+/// the handshake's capability report).
 const MODE_ENV: &str = "ANDROMEDA_SPAWNER_TEST_MODE";
 
 fn accounts() -> Option<[String; 3]> {
@@ -88,6 +89,13 @@ impl Drop for Helper {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // The helper loaded the egress filter if it could (T06-12).
+        if Path::new(andromeda_executor::spawner::pf::NFT).exists() {
+            let _ = Command::new(andromeda_executor::spawner::pf::NFT)
+                .args(["delete", "table", "inet", "andromeda"])
+                .stderr(Stdio::null())
+                .status();
+        }
         self.files.remove();
         // The helper's cgroup subtree: children first (rmdir only).
         let base = PathBuf::from(format!(
@@ -104,7 +112,22 @@ fn start_helper(accounts: &[String; 3]) -> Helper {
     launch_helper(prepare_helper(accounts))
 }
 
+/// Start a helper whose profile directory lacks `missing`.
+fn start_helper_without(accounts: &[String; 3], missing: &[&str]) -> Helper {
+    launch_helper(prepare_helper_without(accounts, missing))
+}
+
 fn prepare_helper(accounts: &[String; 3]) -> HelperFiles {
+    prepare_helper_without(accounts, &[])
+}
+
+fn prepare_helper_without(accounts: &[String; 3], missing: &[&str]) -> HelperFiles {
+    prepare_helper_with(accounts, missing, 0o700)
+}
+
+/// `kernel_mode` is the mode of the kernel state directory, which the
+/// selfcheck must find refused by DAC (0700, the kernel account's).
+fn prepare_helper_with(accounts: &[String; 3], missing: &[&str], kernel_mode: u32) -> HelperFiles {
     // Not under /tmp: the factory profiles grant /tmp, which may not contain
     // the (Ring 0) library directory.
     let dir = PathBuf::from(format!("/var/tmp/andromeda-spawner-{}", std::process::id()));
@@ -118,22 +141,40 @@ fn prepare_helper(accounts: &[String; 3]) -> HelperFiles {
     std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     let profiles = dir.join("lib/sandbox/profiles");
     std::fs::create_dir_all(&profiles).unwrap();
-    for (name, text) in FACTORY {
+    for (name, text) in FACTORY.iter().filter(|(n, _)| !missing.contains(n)) {
         let file = profiles.join(format!("{name}.toml"));
         std::fs::write(&file, text).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    // The state directories the selfcheck probes: the kernel's and LISA's,
+    // private to their accounts as in the image. A missing one would not
+    // be a refusal.
+    let home = dir.join("home");
+    for (sub, owner, mode) in [
+        ("", None, 0o755),
+        ("kernel", Some(&accounts[0]), kernel_mode),
+        ("lisa", Some(&accounts[1]), 0o700),
+    ] {
+        let path = home.join(sub);
+        std::fs::create_dir_all(&path).unwrap();
+        if let Some(owner) = owner {
+            let (uid, gid) = ids(owner);
+            std::os::unix::fs::chown(&path, Some(uid), Some(gid)).unwrap();
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
     let socket = run_dir.join("spawner.sock");
     let config = dir.join("andromedad.toml");
     std::fs::write(
         &config,
         format!(
-            "schema = 1\n[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\nlib_dir = \"{}\"\n",
+            "schema = 1\n[accounts]\nkernel = \"{}\"\nharness = \"{}\"\ntool = \"{}\"\n[spawner]\nsocket = \"{}\"\ncgroup_base = \"/sys/fs/cgroup/andromeda-test-{}\"\n[paths]\nhome = \"{}\"\nlib_dir = \"{}\"\n",
             accounts[0],
             accounts[1],
             accounts[2],
             socket.display(),
             std::process::id(),
+            home.display(),
             dir.join("lib").display()
         ),
     )
@@ -400,7 +441,403 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
     assert_eq!(result["after"], json!([]));
 }
 
+/// The #146 re-review: a selfcheck that cannot join its cgroup withdraws
+/// the delegation and nothing else. After startup the base's
+/// `cgroup.procs` is made read-only; the launcher, without
+/// `CAP_DAC_OVERRIDE`, can no longer move into a spawn's cgroup.
+#[test]
+fn a_failed_cgroup_join_withdraws_only_the_delegation() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper(&accounts);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    if caps["cgroup"]["delegated"] != json!(true) {
+        assert!(
+            std::env::var_os("ANDROMEDA_REQUIRE_CGROUP").is_none_or(|v| v != "1"),
+            "ANDROMEDA_REQUIRE_CGROUP=1 but the helper reports cgroups not delegated"
+        );
+        eprintln!("skipped: cgroups are not delegated here");
+        return;
+    }
+    let procs = PathBuf::from(format!(
+        "/sys/fs/cgroup/andromeda-test-{}/cgroup.procs",
+        std::process::id()
+    ));
+    std::fs::set_permissions(&procs, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let refreshed = run_client(&helper, &accounts, 0, "refresh");
+    std::fs::set_permissions(&procs, std::fs::Permissions::from_mode(0o644)).unwrap();
+    for who in ["tool", "harness"] {
+        assert_eq!(
+            refreshed["selftest"][who]["failed"],
+            json!(["cgroup"]),
+            "{who}: {}",
+            refreshed["selftest"]
+        );
+    }
+    assert_eq!(refreshed["cgroup"]["delegated"], json!(false));
+    assert_eq!(
+        json!([
+            refreshed["uid_separation"],
+            refreshed["landlock"]["fs"],
+            refreshed["seccomp"]["available"]
+        ]),
+        json!([
+            caps["uid_separation"],
+            caps["landlock"]["fs"],
+            caps["seccomp"]["available"]
+        ]),
+        "{refreshed}"
+    );
+}
+
+/// A selftest that cannot run confirms nothing: without the harness
+/// profile the harness selfcheck is refused, and the helper stops claiming
+/// UID separation, Landlock and seccomp (T06 §4.5.4).
+#[test]
+fn an_unconfirmed_selftest_withdraws_every_claim() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper_without(&accounts, &["service-lisa"]);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert_eq!(
+        caps["selftest"],
+        json!({"tool": {"ok": true, "failed": []}, "harness": {"ok": false, "failed": ["spawn"]}})
+    );
+    assert_eq!(
+        json!([
+            caps["backend"],
+            caps["uid_separation"],
+            caps["landlock"]["fs"],
+            caps["seccomp"]["available"]
+        ]),
+        json!(["linux-uid", false, false, false])
+    );
+}
+
+/// The #146 review, minor 3: the UID checks run once more without
+/// Landlock. Here the kernel directory is world-readable, a DAC hole that
+/// the workspace profile's deny set would hide from a Landlocked selfcheck;
+/// UID separation (the first line of defence) must not be confirmed.
+#[test]
+fn landlock_does_not_mask_a_dac_hole_in_the_uid_checks() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    if andromeda_executor::launcher::landlock::probe_abi().is_none() {
+        eprintln!("skipped: without Landlock nothing masks the DAC hole");
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = launch_helper(prepare_helper_with(&accounts, &[], 0o755));
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert_eq!(caps["uid_separation"], json!(false), "{caps}");
+    for who in ["tool", "harness"] {
+        assert!(
+            caps["selftest"][who]["failed"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("kernel_dir")),
+            "{who}: {}",
+            caps["selftest"]
+        );
+    }
+}
+
+/// With the egress filter, a principal reaches loopback but nothing else:
+/// a connection to a documentation address is refused at once.
+async fn egress_scenario(client: &SpawnerClient) -> Value {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept = tokio::spawn(async move { listener.accept().await.is_ok() });
+    let script = format!(
+        "if timeout 5 bash -c 'exec 3<>/dev/tcp/192.0.2.1/80' 2>/dev/null; then echo outside:open; \
+         elif [ $? = 124 ]; then echo outside:timeout; else echo outside:refused; fi; \
+         if timeout 5 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}' 2>/dev/null; then echo loopback:ok; \
+         else echo loopback:failed; fi"
+    );
+    let mut conn = client
+        .spawn(request("workspace", "bash", &["-c", &script]))
+        .await
+        .unwrap();
+    let c = collect(&mut conn, |_| false).await;
+    let accepted = accept.await.unwrap_or(false);
+    json!({"stdout": c.stdout, "accepted": accepted})
+}
+
+/// Whether this environment must have the egress filter: `nft` is there
+/// and the test runs with `CAP_NET_ADMIN`. A filter that is missing here
+/// failed to load or to read back, and that fails the test instead of
+/// skipping it (#157 review, minor 3).
+fn filter_expected() -> bool {
+    let cap_net_admin = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            let eff = status.lines().find_map(|l| l.strip_prefix("CapEff:"))?;
+            u64::from_str_radix(eff.trim(), 16).ok()
+        })
+        .is_some_and(|eff| eff & (1 << 12) != 0);
+    cap_net_admin && Path::new(andromeda_executor::spawner::pf::NFT).exists()
+}
+
+fn assert_egress(result: &Value) {
+    if result["egress"] == json!("not installed") {
+        assert!(
+            !filter_expected(),
+            "nft and CAP_NET_ADMIN are here, yet the egress filter is not installed"
+        );
+        eprintln!("note: no egress filter here (needs nft and CAP_NET_ADMIN)");
+        return;
+    }
+    assert_eq!(
+        result["egress"],
+        json!({"stdout": "outside:refused\nloopback:ok\n", "accepted": true})
+    );
+}
+
+/// The filter is claimed only after reading it back; once the table is
+/// gone, a refresh withdraws the claim through the selfcheck's `egress`
+/// and `dns` checks (T06 §4.9.4, §4.5.4), and the next refresh does not
+/// bring it back (#157 review: every second refresh used to).
+#[test]
+fn the_egress_filter_is_confirmed_and_withdrawn() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper(&accounts);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    if caps["egress_filter"]["installed"] != json!(true) {
+        assert!(!filter_expected(), "{caps}");
+        eprintln!("note: no egress filter here (needs nft and CAP_NET_ADMIN)");
+        return;
+    }
+    assert_eq!(caps["egress_filter"]["mechanism"], "nftables");
+    assert!(caps["egress_filter"]["verified_at"].is_string());
+    assert_eq!(caps["selftest"]["tool"]["failed"], json!([]));
+    let deleted = Command::new(andromeda_executor::spawner::pf::NFT)
+        .args(["delete", "table", "inet", "andromeda"])
+        .status()
+        .unwrap();
+    assert!(deleted.success());
+    for round in 1..=2 {
+        let refreshed = run_client(&helper, &accounts, 0, "refresh");
+        assert_eq!(
+            refreshed["egress_filter"]["installed"],
+            json!(false),
+            "{round}"
+        );
+        assert_eq!(refreshed["egress_filter"]["verified_at"], json!(null));
+        for (who, check) in [("tool", "egress"), ("tool", "dns"), ("harness", "egress")] {
+            assert!(
+                refreshed["selftest"][who]["failed"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(check)),
+                "refresh {round}, {who}: {}",
+                refreshed["selftest"]
+            );
+        }
+    }
+}
+
+/// Answers on `127.0.0.11:<port>` and sends DNS for `127.0.0.11:53` there,
+/// the way Docker's embedded resolver is reached on a user-defined
+/// network; removed again on drop.
+struct NatResolver {
+    port: u16,
+}
+
+const NAT_TABLE: &str = "andromeda_test_nat";
+
+impl NatResolver {
+    fn start() -> Self {
+        let (tcp, udp) = loop {
+            let tcp = std::net::TcpListener::bind("127.0.0.11:0").unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            if let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.11", port)) {
+                break (tcp, udp);
+            }
+        };
+        let port = tcp.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for conn in tcp.incoming() {
+                drop(conn);
+            }
+        });
+        std::thread::spawn(move || {
+            let mut buf = [0_u8; 512];
+            while let Ok((n, peer)) = udp.recv_from(&mut buf) {
+                let _ = udp.send_to(&buf[..n], peer);
+            }
+        });
+        let script = format!(
+            "table ip {NAT_TABLE} {{
+  chain out {{
+    type nat hook output priority -100; policy accept;
+    ip daddr 127.0.0.11 udp dport 53 dnat to 127.0.0.11:{port}
+    ip daddr 127.0.0.11 tcp dport 53 dnat to 127.0.0.11:{port}
+  }}
+}}
+"
+        );
+        let mut nft = Command::new(andromeda_executor::spawner::pf::NFT)
+            .args(["-f", "-"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut nft.stdin.take().unwrap(), script.as_bytes()).unwrap();
+        assert!(nft.wait().unwrap().success());
+        Self { port }
+    }
+}
+
+impl Drop for NatResolver {
+    fn drop(&mut self) {
+        let _ = Command::new(andromeda_executor::spawner::pf::NFT)
+            .args(["delete", "table", "ip", NAT_TABLE])
+            .status();
+    }
+}
+
+/// The #157 decision: the tool account gets no DNS, not even from a
+/// loopback resolver, and not when the resolver sits behind a NAT rule
+/// (Docker's `127.0.0.11`, which a rule on the packet's port misses). TCP
+/// is "administratively prohibited", which no listener or missing listener
+/// gives; UDP is dropped. The harness account, which keeps DNS, reaches the
+/// same resolver: the NAT path works here.
+#[test]
+fn the_tool_account_has_no_dns_even_behind_nat() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    if !filter_expected() {
+        eprintln!("note: no egress filter here (needs nft and CAP_NET_ADMIN)");
+        return;
+    }
+    let resolver = NatResolver::start();
+    let helper = start_helper(&accounts);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert_eq!(caps["egress_filter"]["installed"], json!(true), "{caps}");
+    let port = resolver.port;
+    let result = run_client(&helper, &accounts, 0, &format!("dns:{port}"));
+    // The resolver's own port too (#157 re-review: Docker's resolver
+    // listens there and only `:53` is NAT'ed), and DNS over TLS.
+    assert_eq!(
+        result["tool"],
+        json!(format!(
+            "tcp:127.0.0.1:53 EHOSTUNREACH\nudp:127.0.0.1:53 send:EPERM\n\
+             tcp:127.0.0.1:853 EHOSTUNREACH\n\
+             tcp:127.0.0.11:53 EHOSTUNREACH\nudp:127.0.0.11:53 send:EPERM\n\
+             tcp:127.0.0.11:{port} EHOSTUNREACH\nudp:127.0.0.11:{port} send:EPERM\n"
+        )),
+    );
+    let harness = result["harness"].as_str().unwrap();
+    assert!(
+        harness.contains(&format!(
+            "tcp:127.0.0.11:53 connected\nudp:127.0.0.11:53 answer\n\
+             tcp:127.0.0.11:{port} connected\nudp:127.0.0.11:{port} answer\n"
+        )),
+        "{harness}"
+    );
+    assert!(
+        !harness.contains("EHOSTUNREACH") && !harness.contains("EPERM"),
+        "{harness}"
+    );
+    drop(resolver);
+}
+
+/// The #157 review, minor 2: a refresh whose selfcheck is not admitted (the
+/// tool account is frozen after `kill_all`) learns nothing and keeps the
+/// last report; it used to withdraw every capability. After `unblock` the
+/// selfcheck runs again.
+#[test]
+fn a_frozen_account_keeps_the_last_report() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper(&accounts);
+    let result = run_client(&helper, &accounts, 0, "frozen");
+    assert_eq!(result["frozen"], result["before"]);
+    assert_eq!(result["after"]["selftest"], result["before"]["selftest"]);
+    assert_eq!(
+        result["before"]["selftest"]["tool"]["failed"],
+        json!([]),
+        "{result}"
+    );
+}
+
+/// The #157 re-review, minor 1: a frozen tool account keeps its last
+/// result, but the harness is still checked. With the table deleted while
+/// the tool account is frozen, the harness's `egress` check withdraws the
+/// claim; it used to be kept for the whole freeze.
+#[test]
+fn a_frozen_tool_account_does_not_skip_the_harness_check() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    if !filter_expected() {
+        eprintln!("note: no egress filter here (needs nft and CAP_NET_ADMIN)");
+        return;
+    }
+    let helper = start_helper(&accounts);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert_eq!(caps["egress_filter"]["installed"], json!(true), "{caps}");
+    run_client(&helper, &accounts, 0, "freeze");
+    let deleted = Command::new(andromeda_executor::spawner::pf::NFT)
+        .args(["delete", "table", "inet", "andromeda"])
+        .status()
+        .unwrap();
+    assert!(deleted.success());
+    let refreshed = run_client(&helper, &accounts, 0, "refresh");
+    run_client(&helper, &accounts, 0, "unblock");
+    assert_eq!(
+        refreshed["egress_filter"]["installed"],
+        json!(false),
+        "{refreshed}"
+    );
+    assert_eq!(refreshed["selftest"]["tool"], caps["selftest"]["tool"]);
+    assert!(
+        refreshed["selftest"]["harness"]["failed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("egress")),
+        "{}",
+        refreshed["selftest"]
+    );
+}
+
 fn assert_sandbox_results(result: &Value) {
+    assert_egress(result);
+    // Both identities confirm every claim, Landlock is claimed exactly
+    // when the kernel has it, and a refresh changes nothing.
+    let abi = andromeda_executor::launcher::landlock::probe_abi();
+    assert_eq!(
+        result["selftest"],
+        json!({"tool": {"ok": true, "failed": []}, "harness": {"ok": true, "failed": []},
+               "landlock": abi.is_some(), "seccomp": true, "uid_separation": true,
+               "refreshed_unchanged": true})
+    );
     assert_eq!(
         result["kill_all"],
         json!({"killed_spawns": 1, "remaining": 0, "blocked": true, "signal": "KILL",
@@ -761,6 +1198,35 @@ t 'mkdir "$d/escape"' mkdir_leaf
     json!({"lifecycle": lifecycle, "pids": pids, "oom": oom, "escaped": escaped, "confined": confined})
 }
 
+/// Connect to each `tcp|udp:host:port` and print the errno name: what the
+/// kernel answered, not just whether it failed (#159 review).
+const DNS_PROBE: &str = r"
+import errno, socket, sys
+for spec in sys.argv[1:]:
+    kind, host, port = spec.split(':')
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM if kind == 'tcp' else socket.SOCK_DGRAM)
+    s.settimeout(3)
+    name = lambda e: errno.errorcode.get(e.errno, 'timeout')
+    try:
+        s.connect((host, int(port)))
+        if kind == 'tcp':
+            r = 'connected'
+        else:
+            try:
+                s.send(b'q')
+            except OSError as e:
+                r = 'send:' + name(e)
+            else:
+                try:
+                    s.recv(64)
+                    r = 'answer'
+                except OSError as e:
+                    r = 'recv:' + name(e)
+    except OSError as e:
+        r = name(e)
+    print(spec, r)
+";
+
 #[test]
 fn client_scenarios() {
     let Some(socket) = std::env::var_os(CLIENT_ENV) else {
@@ -771,10 +1237,63 @@ fn client_scenarios() {
         .build()
         .unwrap();
     let socket = Path::new(&socket);
-    let result = if std::env::var(MODE_ENV).as_deref() == Ok("refused") {
-        json!({"bytes": refused_bytes(socket)})
-    } else {
-        runtime.block_on(scenarios(socket))
+    let result = match std::env::var(MODE_ENV).as_deref() {
+        Ok("refused") => json!({"bytes": refused_bytes(socket)}),
+        Ok("caps") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            json!(client.hello().capabilities.clone().unwrap())
+        }),
+        Ok("refresh") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            json!(client.capabilities(true).await.unwrap())
+        }),
+        Ok("frozen") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            let before = client.capabilities(false).await.unwrap();
+            client.kill_all(&[Account::Tool], true).await.unwrap();
+            let frozen = client.capabilities(true).await.unwrap();
+            client.unblock(&[Account::Tool]).await.unwrap();
+            let after = client.capabilities(true).await.unwrap();
+            json!({"before": before, "frozen": frozen, "after": after})
+        }),
+        Ok("freeze") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            client.kill_all(&[Account::Tool], true).await.unwrap();
+            json!({})
+        }),
+        Ok("unblock") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            client.unblock(&[Account::Tool]).await.unwrap();
+            json!({})
+        }),
+        Ok(mode) if mode.starts_with("dns:") => runtime.block_on(async {
+            let port = &mode["dns:".len()..];
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            let mut out = serde_json::Map::new();
+            for (who, account, profile) in [
+                ("tool", Account::Tool, "workspace"),
+                ("harness", Account::Harness, "service-lisa"),
+            ] {
+                let mut args = vec!["-c", DNS_PROBE];
+                args.extend(["tcp:127.0.0.1:53", "udp:127.0.0.1:53"]);
+                if account == Account::Tool {
+                    args.push("tcp:127.0.0.1:853");
+                }
+                args.extend(["tcp:127.0.0.11:53", "udp:127.0.0.11:53"]);
+                let (tcp, udp) = (
+                    format!("tcp:127.0.0.11:{port}"),
+                    format!("udp:127.0.0.11:{port}"),
+                );
+                args.extend([tcp.as_str(), udp.as_str()]);
+                let mut probe = request(profile, "python3", &args);
+                probe.account = account;
+                let mut conn = client.spawn(probe).await.unwrap();
+                let c = collect(&mut conn, |_| false).await;
+                out.insert(who.to_owned(), json!(c.stdout));
+            }
+            Value::Object(out)
+        }),
+        _ => runtime.block_on(scenarios(socket)),
     };
     println!("RESULT {result}");
 }
@@ -787,6 +1306,10 @@ async fn scenarios(socket: &Path) -> Value {
     assert_eq!(client.capabilities(false).await.unwrap(), *caps);
     let hello =
         json!({"accounts": caps.accounts, "caps": caps.caps, "landlock_abi": caps.landlock.abi});
+    let selftest = json!({"tool": caps.selftest.tool, "harness": caps.selftest.harness,
+                          "landlock": caps.landlock.fs, "seccomp": caps.seccomp.available,
+                          "uid_separation": caps.uid_separation,
+                          "refreshed_unchanged": client.capabilities(true).await.unwrap() == *caps});
 
     // Output, order, identity and exit code.
     let mut conn = client
@@ -908,6 +1431,11 @@ async fn scenarios(socket: &Path) -> Value {
     };
 
     let (raw, flood, stdin_overflow, rate) = robustness(&client, socket).await;
+    let egress = if caps.egress_filter.installed {
+        egress_scenario(&client).await
+    } else {
+        json!("not installed")
+    };
     // With Landlock, the workspace profile's grants are enforced: /tmp is
     // writable, /var/tmp (world-writable by DAC) is not.
     let landlock = if caps.landlock.fs {
@@ -956,7 +1484,8 @@ async fn scenarios(socket: &Path) -> Value {
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
            "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all,
            "kill_all_starting": kill_all_starting, "after": after,
-           "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate})
+           "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate, "egress": egress,
+           "selftest": selftest})
 }
 
 /// Send `frames` on a fresh connection and describe every control message

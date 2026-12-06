@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use andromeda_core::{Principal, SessionId, Usage};
+use andromeda_core::{CapabilityId, Principal, SessionId, Usage};
 use andromeda_runtime::usage::LEDGER_LOG;
 use andromeda_runtime::{
-    LedgerKey, LogId, Recovery, Reservation, SettledBy, Source, UsageError, UsageStore, Writer,
-    WriterConfig, open_ledger,
+    AllocatedFrom, Allocation, DayTotals, LedgerKey, LogId, Recovery, Reservation, SettledBy,
+    Source, UsageError, UsageStore, Writer, WriterConfig, open_ledger,
 };
 use chrono::{DateTime, Datelike as _, TimeDelta, Utc};
 use serde_json::{Value, json};
@@ -656,4 +656,363 @@ async fn a_tampered_ledger_does_not_open() {
         open_ledger(dir.path(), day(1)),
         Err(UsageError::Chain(_) | UsageError::Corrupt(_))
     ));
+}
+
+// Q14 (b): a child's share of its parent's budget.
+
+fn tokens(tokens_out: u64) -> Usage {
+    Usage {
+        tokens_out,
+        ..Usage::default()
+    }
+}
+
+fn uses(n: u64) -> Usage {
+    Usage {
+        uses: n,
+        ..Usage::default()
+    }
+}
+
+struct Family {
+    parent: SessionId,
+    child: SessionId,
+    grant: CapabilityId,
+    child_grant: CapabilityId,
+}
+
+impl Family {
+    fn new() -> Self {
+        Self {
+            parent: SessionId::new(),
+            child: SessionId::new(),
+            grant: CapabilityId::new(),
+            child_grant: CapabilityId::new(),
+        }
+    }
+
+    fn session_part(&self, usage: Usage) -> Allocation {
+        Allocation {
+            child: self.child,
+            from: AllocatedFrom::Session(self.parent),
+            usage,
+        }
+    }
+
+    fn grant_part(&self, usage: Usage) -> Allocation {
+        Allocation {
+            child: self.child,
+            from: AllocatedFrom::Grant {
+                parent: self.grant,
+                child: self.child_grant,
+            },
+            usage,
+        }
+    }
+}
+
+async fn allocate(store: &UsageStore, parts: Vec<Allocation>, now: DateTime<Utc>) -> Vec<String> {
+    store
+        .allocate_if(parts, now, |_| true)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_allocation_holds_the_parent_budget_and_is_not_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let Started { store, writer, .. } = start(dir.path(), day(0));
+    let f = Family::new();
+    let ids = allocate(
+        &store,
+        vec![f.session_part(tokens(500)), f.grant_part(uses(3))],
+        day(0),
+    )
+    .await;
+    // The parent cannot spend what its child holds.
+    assert_eq!(store.session(f.parent), tokens(500));
+    assert_eq!(store.grant(f.grant), uses(3));
+    // It is not usage: no day, origin or hourly total moves, and the child starts at zero.
+    assert_eq!(store.day(day(0).date_naive()), DayTotals::default());
+    assert_eq!(store.session(f.child), Usage::default());
+    // The child spends on its own account.
+    store
+        .record(model_reservation(f.child, 120), day(0))
+        .await
+        .unwrap();
+    assert_eq!(store.day(day(0).date_naive()).all, usage(1, 1000, 120));
+    // The child closes: the parent keeps paying for what it used, the rest goes back.
+    let spent = store.session(f.child);
+    store
+        .release(&ids[0], &spent, SettledBy::Released, day(0))
+        .await
+        .unwrap();
+    store
+        .release(&ids[1], &uses(1), SettledBy::Released, day(0))
+        .await
+        .unwrap();
+    assert_eq!(store.session(f.parent), usage(1, 1000, 120));
+    assert_eq!(store.grant(f.grant), uses(1));
+    assert_eq!(store.day(day(0).date_naive()).all, usage(1, 1000, 120));
+    assert_eq!(store.allocations(), vec![]);
+    writer.flush().await.unwrap();
+    writer.shutdown().unwrap();
+    // Review minor (#178): the child used dimensions the parent does not
+    // limit (requests, tokens_in), which the allocation does not hold;
+    // that is not an overrun.
+    let settles: Vec<Value> = lines(dir.path(), "2026-12-04.jsonl")
+        .into_iter()
+        .filter(|l| l["rec"]["type"] == "settle")
+        .collect();
+    assert_eq!(settles.len(), 2);
+    assert!(
+        settles
+            .iter()
+            .all(|l| l["rec"]["exceeded_reservation"] == false)
+    );
+    let s = start(dir.path(), day(0));
+    assert_eq!(s.store.session(f.parent), usage(1, 1000, 120));
+    assert_eq!(s.store.grant(f.grant), uses(1));
+    assert_eq!(s.store.day(day(0).date_naive()).all, usage(1, 1000, 120));
+    s.writer.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn allocation_lines_are_golden() {
+    let dir = tempfile::tempdir().unwrap();
+    let Started { store, writer, .. } = start(dir.path(), day(0));
+    let f = Family::new();
+    let ids = allocate(
+        &store,
+        vec![f.session_part(tokens(500)), f.grant_part(uses(3))],
+        day(0),
+    )
+    .await;
+    store
+        .release(&ids[1], &uses(1), SettledBy::Reconciled, day(0))
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    writer.shutdown().unwrap();
+    let got = lines(dir.path(), "2026-12-04.jsonl");
+    let full = |u: Usage| serde_json::to_value(u).unwrap();
+    let rec = |i: usize| got[i]["rec"].clone();
+    assert_eq!(
+        rec(0),
+        json!({"type":"allocate","id":ids[0],"allocation":{"child":f.child.to_string(),
+               "from":{"session":f.parent.to_string()},"usage":full(tokens(500))}})
+    );
+    assert_eq!(
+        rec(1),
+        json!({"type":"allocate","id":ids[1],"allocation":{"child":f.child.to_string(),
+               "from":{"grant":{"parent":serde_json::to_value(f.grant).unwrap(),
+                                "child":serde_json::to_value(f.child_grant).unwrap()}},
+               "usage":full(uses(3))}})
+    );
+    assert_eq!(
+        rec(2),
+        json!({"type":"settle","id":ids[1],"by":"reconciled","usage":full(uses(1)),
+               "exceeded_reservation":false})
+    );
+    assert_eq!(got.len(), 3);
+}
+
+#[tokio::test]
+async fn a_crash_leaves_allocations_held_for_the_start_reconciliation() {
+    let dir = tempfile::tempdir().unwrap();
+    let Started { store, writer, .. } = start(dir.path(), day(0));
+    let f = Family::new();
+    allocate(
+        &store,
+        vec![f.session_part(tokens(500)), f.grant_part(uses(3))],
+        day(0),
+    )
+    .await;
+    writer.shutdown().unwrap();
+    let s = start(dir.path(), day(0));
+    // Not an orphan reservation: recovery does not charge it at the held amount.
+    assert_eq!(s.open, 0);
+    assert_eq!(s.store.recover(day(0)).await.unwrap(), 0);
+    assert_eq!(s.store.session(f.parent), tokens(500));
+    let held = s.store.allocations();
+    assert_eq!(held.len(), 2);
+    assert!(held.iter().all(|(_, a)| a.child == f.child));
+    // The child is gone and spent nothing: everything goes back.
+    for (id, _) in &held {
+        s.store
+            .release(id, &Usage::default(), SettledBy::Reconciled, day(0))
+            .await
+            .unwrap();
+    }
+    assert_eq!(s.store.session(f.parent), Usage::default());
+    assert_eq!(s.store.grant(f.grant), Usage::default());
+    s.writer.flush().await.unwrap();
+    s.writer.shutdown().unwrap();
+    let s = start(dir.path(), day(0));
+    assert_eq!(s.store.allocations(), vec![]);
+    assert_eq!(s.store.session(f.parent), Usage::default());
+    s.writer.shutdown().unwrap();
+}
+
+/// Two children cannot both take a share only one of them fits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn children_do_not_overdraw_the_parent_concurrently() {
+    let dir = tempfile::tempdir().unwrap();
+    let Started { store, writer, .. } = start(dir.path(), day(0));
+    let parent = SessionId::new();
+    let granted = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for _ in 0..16 {
+        let store = store.clone();
+        let granted = Arc::clone(&granted);
+        tasks.push(tokio::spawn(async move {
+            let part = Allocation {
+                child: SessionId::new(),
+                from: AllocatedFrom::Session(parent),
+                usage: tokens(30),
+            };
+            let ids = store
+                .allocate_if(vec![part], day(0), |view| {
+                    view.session(parent).tokens_out + 30 <= 100
+                })
+                .await
+                .unwrap();
+            if ids.is_some() {
+                granted.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(granted.load(Ordering::SeqCst), 3);
+    assert_eq!(store.session(parent), tokens(90));
+    writer.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn allocations_that_cannot_be_written_are_all_withdrawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let Started { store, writer, .. } = start(dir.path(), day(0));
+    let f = Family::new();
+    writer.faults().fail_write_in.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        store
+            .allocate_if(
+                vec![f.session_part(tokens(500)), f.grant_part(uses(3))],
+                day(0),
+                |_| true
+            )
+            .await,
+        Err(UsageError::Writer(_))
+    ));
+    assert_eq!(store.session(f.parent), Usage::default());
+    assert_eq!(store.grant(f.grant), Usage::default());
+    assert_eq!(store.allocations(), vec![]);
+    let _ = writer.shutdown();
+}
+
+#[tokio::test]
+async fn a_refused_check_holds_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let Started { store, writer, .. } = start(dir.path(), day(0));
+    let f = Family::new();
+    let got = store
+        .allocate_if(vec![f.session_part(tokens(500))], day(0), |_| false)
+        .await
+        .unwrap();
+    assert!(got.is_none());
+    assert_eq!(store.session(f.parent), Usage::default());
+    writer.flush().await.unwrap();
+    writer.shutdown().unwrap();
+    assert_eq!(lines(dir.path(), "2026-12-04.jsonl"), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn an_open_allocation_is_carried_through_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let Started { store, writer, .. } = start(dir.path(), day(0));
+    let f = Family::new();
+    let ids = allocate(&store, vec![f.session_part(tokens(500))], day(0)).await;
+    store
+        .record(model_reservation(f.child, 40), day(1))
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    assert_eq!(store.compact(day(3), 2, 400).unwrap().len(), 1);
+    writer.shutdown().unwrap();
+    let snapshot: Value =
+        serde_json::from_slice(&fs::read(dir.path().join("aggregates.json")).unwrap()).unwrap();
+    assert_eq!(snapshot["held"][&ids[0]]["usage"], json!(tokens(500)));
+    let s = start(dir.path(), day(3));
+    assert_eq!(s.store.allocations().len(), 1);
+    assert_eq!(s.store.session(f.parent), tokens(500));
+    s.store
+        .release(&ids[0], &tokens(40), SettledBy::Released, day(3))
+        .await
+        .unwrap();
+    assert_eq!(s.store.session(f.parent), tokens(40));
+    // The day totals never saw the allocation.
+    assert_eq!(
+        s.store.between(day(0).date_naive(), day(3).date_naive()),
+        usage(1, 1000, 40)
+    );
+    s.writer.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn release_only_settles_a_held_allocation_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let Started { store, writer, .. } = start(dir.path(), day(0));
+    let f = Family::new();
+    let ticket = store
+        .reserve(model_reservation(f.parent, 10), day(0))
+        .await
+        .unwrap();
+    // A reservation is settled by its ticket, never by `release`.
+    assert!(matches!(
+        store
+            .release(ticket.id(), &Usage::default(), SettledBy::Released, day(0))
+            .await,
+        Err(UsageError::NotOpen(_))
+    ));
+    let ids = allocate(&store, vec![f.session_part(tokens(500))], day(0)).await;
+    store
+        .release(&ids[0], &tokens(7), SettledBy::Released, day(0))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .release(&ids[0], &Usage::default(), SettledBy::Released, day(0))
+            .await,
+        Err(UsageError::NotOpen(_))
+    ));
+    assert_eq!(store.session(f.parent), usage(1, 1000, 17));
+    ticket
+        .settle(usage(1, 1000, 10), SettledBy::Gateway, day(0))
+        .await
+        .unwrap();
+    writer.shutdown().unwrap();
+}
+
+/// Re-review (#178): releasing more than an allocation holds in a
+/// dimension it holds is flagged; the flag is not just always false.
+#[tokio::test]
+async fn releasing_past_a_held_dimension_is_flagged() {
+    let dir = tempfile::tempdir().unwrap();
+    let Started { store, writer, .. } = start(dir.path(), day(0));
+    let f = Family::new();
+    let ids = allocate(&store, vec![f.session_part(tokens(500))], day(0)).await;
+    store
+        .release(&ids[0], &tokens(600), SettledBy::Released, day(0))
+        .await
+        .unwrap();
+    writer.flush().await.unwrap();
+    writer.shutdown().unwrap();
+    let settle = lines(dir.path(), "2026-12-04.jsonl")
+        .into_iter()
+        .find(|l| l["rec"]["type"] == "settle")
+        .unwrap();
+    assert_eq!(settle["rec"]["exceeded_reservation"], true);
 }

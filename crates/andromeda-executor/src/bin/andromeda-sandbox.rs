@@ -1,7 +1,8 @@
 //! `andromeda-sandbox`: privileged helper and sandbox launcher (T06).
 //!
 //! Subcommands: `spawner [--config <path>]` (privileged helper), `run --spawn
-//! <id>` (launcher) and `version`. `selfcheck` arrives with T06-9.
+//! <id>` (launcher), `killall <uid> <gid>`, `selfcheck` (run by the helper
+//! inside the sandbox, T06 §4.5.4) and `version`.
 
 use std::process::ExitCode;
 
@@ -9,7 +10,7 @@ use andromeda_core::{Paths, install_layout};
 use andromeda_executor::launcher;
 use andromeda_executor::proto::{PROTOCOL_VERSION, SpawnId};
 
-const USAGE: &str = "usage: andromeda-sandbox spawner [--config <path>] | run --spawn <id> | killall <uid> <gid> | version";
+const USAGE: &str = "usage: andromeda-sandbox spawner [--config <path>] | run --spawn <id> | killall <uid> <gid> | selfcheck [--json] --kernel-dir <path> --spawner-sock <path> [--lisa-home <path>] [--probe-dir <path>] [--seccomp <filters>] [--egress] | version";
 
 fn main() -> ExitCode {
     let args: Vec<String> = match std::env::args_os()
@@ -50,6 +51,10 @@ fn main() -> ExitCode {
             (Ok(uid), Ok(gid)) => launcher::killall(uid, gid),
             _ => usage(),
         },
+        ["selfcheck", rest @ ..] => match launcher::selfcheck::SelfcheckArgs::parse(rest) {
+            Some((args, json)) => selfcheck(&args, json),
+            None => usage(),
+        },
         ["spawner"] => spawner(None),
         ["spawner", "--config", path] => spawner(Some(std::path::Path::new(path))),
         _ => usage(),
@@ -71,6 +76,29 @@ fn spawner(config: Option<&std::path::Path>) -> ExitCode {
 fn spawner(_config: Option<&std::path::Path>) -> ExitCode {
     eprintln!("andromeda-sandbox: the privileged helper is only available on Linux");
     ExitCode::from(1)
+}
+
+fn selfcheck(args: &launcher::selfcheck::SelfcheckArgs, json: bool) -> ExitCode {
+    let report = launcher::selfcheck::run(args);
+    if json {
+        match serde_json::to_string(&report) {
+            Ok(line) => println!("{line}"),
+            Err(err) => {
+                eprintln!("andromeda-sandbox selfcheck: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        for check in &report.checks {
+            let mark = if check.ok { "ok  " } else { "FAIL" };
+            println!("{mark} {}: {}", check.name, check.detail);
+        }
+    }
+    if report.ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
 }
 
 fn usage() -> ExitCode {
