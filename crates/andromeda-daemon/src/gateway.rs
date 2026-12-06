@@ -1,14 +1,72 @@
-//! What startup steps 10–11 (the model gateway and LISA's token; Track C,
-//! T05) hand to step 13 (T04 §4.3): an environment for each start of
-//! `lisa`, resolved with a token issued for that start.
+//! Startup steps 10 and 11 (T04 §4.3; T05 §4.6–§4.10; T04-4): the model
+//! gateway on `[listen] gateway`, the egress proxy on the same listener
+//! (T06 §4.9.3), and LISA's gateway token.
+//!
+//! - **Step 10** ([`ModelGateway::start`]) binds the listener
+//!   (`gateway_bind`, 69, when it cannot) and builds the request pipeline:
+//!   `Upstream` (the system roots, or `[gateway] ca_bundle`) inside
+//!   `Metering` (T03's ledger through [`KernelLedger`], the current
+//!   generation's `harness.toml` budgets) with the audit pipe over T03's
+//!   audit log ([`KernelAudit`]). Requests that are not origin-form
+//!   (`CONNECT`, absolute URIs) go to T06's egress proxy ([`EgressHandoff`],
+//!   [`RulesEgress`]). `Booted::serve` serves the listener once the control
+//!   socket is bound, before step 13 starts LISA, stops accepting with the
+//!   control socket at shutdown, and drains the ledger and audit queues
+//!   before `daemon.stopping`.
+//! - **Step 11** happens before every start of `lisa` ([`LisaTokens`],
+//!   step 13's `LisaEnvSource`): LISA's previous tokens are revoked, a new
+//!   one is issued bound to the harness account, and T05's `LisaModelEnv`
+//!   is resolved with it, together with the kernel secret `lisa_web_token`.
+//!   An error refuses that start of `lisa` and never the kernel's: F07
+//!   lists no failure code for step 11.
+//!
+//! Not wired yet, and closed until it is: mode A (`Metering::with_sessions`,
+//! T05-16), so every model request is unattributed; `EgressGrant::Live`
+//! (decided from the current generation and live envelopes), refused until
+//! step 7 issues the `harness-*` and `svc-*` credentials; reloads (T04-11).
 
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::io::Read as _;
+use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use andromeda_core::{Budget, Paths, Principal, Usage};
+use andromeda_executor::egress::{
+    CredentialTable, Decision, EgressGrant, EgressPolicy, EgressProxy, Holder, Route, route,
+};
+use andromeda_gateway::audit::{AuditEntry, AuditError, AuditFuture, AuditPipe, GatewayAudit};
+use andromeda_gateway::meter::{
+    Attribution, Budgets, LedgerError, LedgerFuture, LedgerKey, Metering, ModelUsageRecord,
+    UsageBy, UsageLedger, UsageQuery, UsageRow,
+};
+use andromeda_gateway::proxy::{ConnectionSlot, Forward, Gateway, GatewayParts, Handoff};
+use andromeda_gateway::registry::{CompiledModels, LisaModelEnv};
+use andromeda_gateway::upstream::{
+    Client, Roots, StopSwitch, SystemResolver, TappedForward, Upstream,
+};
+use andromeda_gateway::{GatewayDeploy, SecretStore, TokenLabel, TokenStore};
+use andromeda_harness::manifest::harness::{BudgetWindow, HarnessToml};
+use andromeda_policy::{EgressDecision, RuleSet, decide_egress, denied_address};
+use andromeda_runtime::usage::{self, Reservation, Source};
+use andromeda_runtime::{AuditEvent, AuditLog, Durability, UsageStore};
+use chrono::Utc;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
+
+use crate::config::DeploymentConfig;
+use crate::startup::{StartupFailure, Step};
 pub use crate::supervisor::BoxFut;
 
 /// LISA's environment for one start (T11 §4.2.3): T05's `LisaModelEnv`
 /// resolved with a token issued for this start, and the kernel secret
-/// `lisa_web_token`.
+/// `lisa_web_token`. `Debug` shows the names only: the values hold the
+/// gateway token.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LisaEnv {
     pub set: Vec<(String, String)>,
@@ -36,7 +94,7 @@ pub trait LisaEnvSource: Send + Sync + 'static {
     fn for_next_start(&self) -> BoxFut<'_, Result<LisaEnv, String>>;
 }
 
-/// Until steps 10–11 land: no gateway, so LISA does not start.
+/// No gateway, so LISA does not start (tests).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoGateway;
 
@@ -46,7 +104,7 @@ impl LisaEnvSource for NoGateway {
     }
 }
 
-/// Steps 10–11's result for step 13.
+/// Steps 10–11's result for step 13: [`LisaTokens`] after every start.
 #[derive(Clone)]
 pub struct GatewayStart {
     pub lisa: Arc<dyn LisaEnvSource>,
@@ -63,6 +121,535 @@ impl GatewayStart {
     pub fn unavailable() -> Self {
         Self {
             lisa: Arc::new(NoGateway),
+        }
+    }
+}
+
+/// The kernel secret LISA's web interface checks (T11 §4.2.3), under
+/// `kernel/secrets/`: 64 lowercase hex characters and a newline, 0600.
+pub const WEB_TOKEN_FILE: &str = "lisa_web_token";
+
+/// How long shutdown waits for the gateway's queued usage records, and
+/// then for its queued audit records.
+pub const DRAIN_LIMIT: Duration = Duration::from_secs(2);
+
+/// T05's ledger over T03's `UsageStore` (T05 §4.8.4).
+pub struct KernelLedger(pub UsageStore);
+
+impl UsageLedger for KernelLedger {
+    fn record_model(&self, record: ModelUsageRecord) -> LedgerFuture<'_> {
+        let (session, grant, principal) = match &record.attribution {
+            Attribution::Unattributed { label } => (
+                None,
+                None,
+                // A probe is the gateway's own request (T05 §4.11.3).
+                if *label == TokenLabel::Probe {
+                    Principal::Kernel
+                } else {
+                    Principal::Harness
+                },
+            ),
+            // Mode A (T05-16): T03 keeps one grant per record.
+            Attribution::Session {
+                session, grants, ..
+            } => (Some(*session), grants.first().copied(), Principal::Harness),
+            // A kind this build does not know: counted, unattributed.
+            _ => (None, None, Principal::Harness),
+        };
+        let charge = Reservation {
+            session,
+            grant,
+            principal,
+            source: Source::Model,
+            origin: record.origin,
+            provider: Some(record.provider),
+            model: record.model,
+            usage: record.usage,
+        };
+        let at = record.at;
+        Box::pin(async move {
+            self.0
+                .record(charge, at)
+                .await
+                .map_err(|e| LedgerError(e.to_string()))
+        })
+    }
+
+    fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage> {
+        let keys: Vec<usage::LedgerKey> = keys
+            .iter()
+            .map(|key| match key {
+                LedgerKey::Day(day) => usage::LedgerKey::Day(*day),
+                LedgerKey::Month { year, month } => usage::LedgerKey::Month {
+                    year: *year,
+                    month: *month,
+                },
+                LedgerKey::UnattributedDay(day) => usage::LedgerKey::UnattributedDay(*day),
+                LedgerKey::OriginDay(origin, day) => {
+                    usage::LedgerKey::OriginDay(origin.clone(), *day)
+                }
+            })
+            .collect();
+        self.0.totals(&keys)
+    }
+
+    fn query(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
+        usage_rows(&self.0, query)
+    }
+}
+
+/// `GET /v2/usage`'s rows from T03's hourly buckets (T05 §4.8.4): model
+/// requests whose hour starts in `since..until`. The buckets hold `Usage`
+/// only, so `failed`, the cache counts and `estimated_requests` stay
+/// `None`. They have no session: by session is not answered from them.
+fn usage_rows(store: &UsageStore, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
+    if query.by == UsageBy::Session || query.session.is_some() {
+        return Err(LedgerError(
+            "usage by session is not kept by the hour (T03 §4.5)".into(),
+        ));
+    }
+    let mut rows: BTreeMap<BTreeMap<String, String>, UsageRow> = BTreeMap::new();
+    let last = query.until.date_naive();
+    let mut day = query.since.date_naive();
+    while day <= last {
+        for (key, used) in store.day(day).hours {
+            let Some(start) = day.and_hms_opt(u32::from(key.hour), 0, 0) else {
+                continue;
+            };
+            let start = start.and_utc();
+            if key.source != Source::Model || start < query.since || start >= query.until {
+                continue;
+            }
+            let provider = key.provider.unwrap_or_default();
+            let group: BTreeMap<String, String> = match query.by {
+                UsageBy::Provider => [("provider".to_owned(), provider)].into(),
+                UsageBy::Model => {
+                    let mut group = BTreeMap::from([("provider".to_owned(), provider)]);
+                    if let Some(model) = key.model {
+                        group.insert("model".to_owned(), model);
+                    }
+                    group
+                }
+                UsageBy::Day | UsageBy::Session => [("day".to_owned(), day.to_string())].into(),
+            };
+            let row = rows.entry(group.clone()).or_insert_with(|| UsageRow {
+                key: group,
+                ..UsageRow::default()
+            });
+            row.requests = row.requests.saturating_add(used.requests);
+            row.tokens_in = row.tokens_in.saturating_add(used.tokens_in);
+            row.tokens_out = row.tokens_out.saturating_add(used.tokens_out);
+            row.cost_usd_micros = row.cost_usd_micros.saturating_add(used.cost_usd_micros);
+        }
+        let Some(next) = day.succ_opt() else {
+            break;
+        };
+        day = next;
+    }
+    Ok(rows.into_values().collect())
+}
+
+/// The gateway's audit records through T03's audit log. `model.request`
+/// is batched, anything else (`budget.exceeded`) synced (T03 §4.9).
+pub struct KernelAudit(pub AuditLog);
+
+impl GatewayAudit for KernelAudit {
+    fn record(&self, entry: AuditEntry) -> AuditFuture<'_> {
+        let durability = if entry.kind == "model.request" {
+            Durability::Batched
+        } else {
+            Durability::Sync
+        };
+        let mut event = AuditEvent::new(entry.kind, entry.principal, entry.summary);
+        event.session = entry.session;
+        event.data = entry.data;
+        Box::pin(async move {
+            self.0
+                .append(event, durability, Utc::now())
+                .await
+                .map(|_| ())
+                .map_err(|e| AuditError(e.to_string()))
+        })
+    }
+}
+
+/// T02's answer for one proxied connection (T06 §4.9.3): `deny_host` of
+/// Ring 0 and Ring 1, then the credential's grant.
+pub struct RulesEgress(pub Arc<RuleSet>);
+
+/// The rule a `Live` grant is refused by until step 7 brings what decides
+/// it (the generation's manifests, the posture, the live envelopes).
+pub const LIVE_GRANT_PENDING: &str = "live_grant_pending";
+
+impl EgressPolicy for RulesEgress {
+    fn decide(&self, holder: &Holder, host: &str, port: u16) -> Decision {
+        let allowed = match &holder.grant {
+            EgressGrant::Hosts(hosts) | EgressGrant::HostsOnPorts { hosts, .. } => {
+                Some(hosts.as_slice())
+            }
+            EgressGrant::Any => None,
+            EgressGrant::Live => {
+                return Decision::Deny {
+                    rule: LIVE_GRANT_PENDING.to_owned(),
+                };
+            }
+        };
+        match decide_egress(&self.0, allowed, host, port) {
+            EgressDecision::Allow { literal } => Decision::Allow { literal },
+            EgressDecision::Deny { rule } => Decision::Deny { rule },
+        }
+    }
+
+    fn deny_address(&self, addr: IpAddr, port: u16) -> Option<String> {
+        denied_address(&self.0, addr, port)
+    }
+}
+
+/// T06's egress proxy behind the gateway's listener: `CONNECT` and
+/// absolute URIs.
+pub struct EgressHandoff(pub EgressProxy);
+
+impl Handoff for EgressHandoff {
+    fn claims(&self, request_line: &[u8]) -> bool {
+        std::str::from_utf8(request_line).is_ok_and(|line| route(line.trim_end()) == Route::Egress)
+    }
+
+    fn handle(
+        &self,
+        stream: TcpStream,
+        already_read: Vec<u8>,
+        slot: ConnectionSlot,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            if let Err(error) = self.0.handle(stream, already_read, slot).await {
+                tracing::debug!(%error, "egress proxy connection ended");
+            }
+        })
+    }
+}
+
+/// The current generation's `[budget]` for the gateway (F05 §3.2): none
+/// without a `harness.toml`.
+///
+/// # Errors
+/// `harness.toml` cannot be read or does not validate.
+pub fn generation_budgets(paths: &Paths) -> Result<Budgets, String> {
+    let path = paths.harness_view().join("harness.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Budgets::default()),
+        Err(e) => return Err(format!("cannot read harness.toml: {e}")),
+    };
+    // Pricing only decides a warning for the change preview.
+    let (manifest, _warnings) =
+        HarnessToml::parse(&text, true).map_err(|e| format!("harness.toml: {e}"))?;
+    let window = |w: Option<&BudgetWindow>| {
+        w.map_or_else(Budget::default, |w| Budget {
+            requests: w.requests,
+            tokens_in: w.tokens_in,
+            tokens_out: w.tokens_out,
+            cost_usd_micros: w.cost_usd_micros,
+            ..Budget::default()
+        })
+    };
+    let b = &manifest.budget;
+    Ok(Budgets {
+        daily: window(b.daily.as_ref()),
+        monthly: window(b.monthly.as_ref()),
+        unattributed_daily: window(b.unattributed_daily.as_ref()),
+        origin_daily: b
+            .origin_daily
+            .iter()
+            .map(|(origin, w)| (origin.clone(), window(Some(w))))
+            .collect(),
+    })
+}
+
+/// `kernel/secrets/lisa_web_token`, created on first use (T11 §4.2.3).
+///
+/// # Errors
+/// The file cannot be read or written, or does not hold a token: it is
+/// never replaced, so a damaged one refuses LISA's start until removed.
+pub fn web_token(path: &Path) -> Result<String, String> {
+    let shown = path.display();
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let seed = crate::boot::random_seed();
+            let token = hex(&seed);
+            crate::boot::write_private(path, format!("{token}\n").as_bytes())
+                .map_err(|e| format!("cannot create {shown}: {e}"))?;
+            return Ok(token);
+        }
+        Err(e) => return Err(format!("cannot read {shown}: {e}")),
+    };
+    let mut text = String::new();
+    file.by_ref()
+        .take(128)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("cannot read {shown}: {e}"))?;
+    let token = text.strip_suffix('\n').unwrap_or(&text);
+    if token.len() == 64
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(token.to_owned())
+    } else {
+        Err(format!(
+            "{shown} is not 64 lowercase hex characters; remove it and a new one is created"
+        ))
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+/// Step 11 for step 13: LISA's environment for its next start.
+pub struct LisaTokens {
+    tokens: Arc<TokenStore>,
+    models: Arc<CompiledModels>,
+    deploy: GatewayDeploy,
+    harness_uid: u32,
+    web_token: PathBuf,
+    stopped: Arc<AtomicBool>,
+    /// One start at a time: the web token is created once, and a revoke
+    /// is never interleaved with another start's issue.
+    turn: tokio::sync::Mutex<()>,
+}
+
+impl std::fmt::Debug for LisaTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LisaTokens")
+            .field("harness_uid", &self.harness_uid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LisaEnvSource for LisaTokens {
+    fn for_next_start(&self) -> BoxFut<'_, Result<LisaEnv, String>> {
+        Box::pin(async move {
+            let _turn = self.turn.lock().await;
+            // The stop revoked every token (T05 §4.9): none is issued
+            // until it is cleared.
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err("the emergency stop is in force: LISA gets no gateway token".into());
+            }
+            let tokens = Arc::clone(&self.tokens);
+            let path = self.web_token.clone();
+            let uid = self.harness_uid;
+            let (web_token, token) = tokio::task::spawn_blocking(move || {
+                let web_token = web_token(&path)?;
+                tokens
+                    .revoke_label(TokenLabel::Lisa)
+                    .map_err(|e| format!("cannot revoke LISA's previous gateway token: {e}"))?;
+                let token = tokens
+                    .issue(TokenLabel::Lisa, Some(uid), None, None, Utc::now())
+                    .map_err(|e| format!("cannot issue LISA's gateway token: {e}"))?;
+                Ok::<_, String>((web_token, token))
+            })
+            .await
+            .map_err(|e| format!("issuing LISA's gateway token: {e}"))??;
+            let env = LisaModelEnv::build(&self.models, &self.deploy);
+            let resolved = env.resolve(token.value());
+            Ok(LisaEnv {
+                set: resolved
+                    .pairs()
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                    .collect(),
+                unset: env.unset().iter().map(|&name| name.to_owned()).collect(),
+                web_token,
+            })
+        })
+    }
+}
+
+/// What step 10 is built from.
+pub struct StepTen<'a> {
+    pub paths: &'a Paths,
+    pub config: &'a DeploymentConfig,
+    pub secrets: &'a Arc<SecretStore>,
+    pub models: &'a Arc<CompiledModels>,
+    /// Loaded with the secret store (`kernel/secrets/gateway_tokens.json`).
+    pub tokens: TokenStore,
+    /// The current generation's (`generation_budgets`).
+    pub budgets: Budgets,
+    pub rules: &'a Arc<RuleSet>,
+    pub audit: &'a AuditLog,
+    pub usage: &'a UsageStore,
+    pub stopped: &'a Arc<AtomicBool>,
+    /// The harness account: LISA's tokens are bound to it.
+    pub harness_uid: u32,
+}
+
+/// The model gateway after step 10, and LISA's token source (step 11).
+pub struct ModelGateway {
+    pub gateway: Arc<Gateway>,
+    /// Where it listens: `[listen] gateway`.
+    pub addr: SocketAddr,
+    pub tokens: Arc<TokenStore>,
+    /// Budgets are replaced here when a generation is activated (T04-11).
+    pub metering: Arc<Metering>,
+    /// The egress proxy's credentials: step 7 issues `exec-*`, `svc-*`
+    /// and `harness-*` into this table (T06 §4.9.3). Empty until then, so
+    /// every proxied connection is refused (407).
+    pub egress_credentials: Arc<CredentialTable>,
+    pub lisa: Arc<LisaTokens>,
+    audit: Arc<AuditPipe>,
+    listener: Option<TcpListener>,
+}
+
+impl std::fmt::Debug for ModelGateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelGateway")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ModelGateway {
+    /// Step 10: bind `[listen] gateway` and build the gateway on it.
+    ///
+    /// # Errors
+    /// `gateway_bind` (69) when the address cannot be bound;
+    /// `secrets_config_invalid` (78) for a configuration step 1 did not
+    /// catch (none is known).
+    pub async fn start(step: StepTen<'_>) -> Result<Self, StartupFailure> {
+        let settings = crate::secrets::settings(step.config)?;
+        let config = step.config.gateway_settings().map_err(|e| {
+            StartupFailure::new(
+                Step::Gateway,
+                "secrets_config_invalid",
+                e,
+                "correct the [gateway] section of the deployment configuration",
+            )
+        })?;
+        let deploy = GatewayDeploy::new(&step.config.listen.gateway, settings, config.clone())
+            .map_err(|e| {
+                StartupFailure::new(
+                    Step::Gateway,
+                    "secrets_config_invalid",
+                    e.to_string(),
+                    "correct the [listen], [secrets] and [gateway] sections of the \
+                         deployment configuration",
+                )
+            })?;
+        let addr = deploy.listen();
+        let listener = TcpListener::bind(addr).await.map_err(|e| {
+            StartupFailure::new(
+                Step::Gateway,
+                "gateway_bind",
+                format!("cannot listen on {addr}: {e}"),
+                format!(
+                    "find the process that holds the port (`ss -ltnp 'sport = :{}'`) and stop \
+                     it, or set another [listen] gateway",
+                    addr.port()
+                ),
+            )
+        })?;
+        let roots = Roots::load(config.ca_bundle.as_deref());
+        if let Some(problem) = &roots.problem {
+            tracing::error!(%problem, "no trust roots: every upstream request fails");
+        }
+        let switch = StopSwitch::default();
+        let client = Client::new(
+            roots,
+            Arc::new(SystemResolver),
+            Duration::from_secs(config.connect_timeout_seconds),
+        );
+        let upstream = Upstream::new(
+            client,
+            Arc::clone(step.secrets),
+            config.clone(),
+            switch.clone(),
+        );
+        let audit = AuditPipe::new(Arc::new(KernelAudit(step.audit.clone())));
+        let metering = Arc::new(Metering::new(
+            Arc::new(upstream) as Arc<dyn TappedForward>,
+            Arc::new(KernelLedger(step.usage.clone())) as Arc<dyn UsageLedger>,
+            Arc::clone(&audit),
+            step.budgets,
+            &config,
+        ));
+        let egress_credentials = Arc::new(CredentialTable::default());
+        let proxy = EgressProxy::new(
+            Arc::clone(&egress_credentials),
+            Arc::new(RulesEgress(Arc::clone(step.rules))),
+            Arc::new(andromeda_executor::egress::SystemResolver),
+        );
+        let tokens = Arc::new(step.tokens);
+        let gateway = Gateway::new(GatewayParts {
+            config,
+            models: Arc::clone(step.models),
+            tokens: Arc::clone(&tokens),
+            secrets: Arc::clone(step.secrets),
+            peer: None,
+            forward: Arc::clone(&metering) as Arc<dyn Forward>,
+            handoff: Some(Arc::new(EgressHandoff(proxy))),
+            stop: switch,
+            audit: Arc::clone(&audit),
+        });
+        // A start during an emergency stop: refused at G3, every token
+        // revoked again in case the stop's own revocation was not written.
+        if step.stopped.load(Ordering::SeqCst)
+            && let Err(error) = gateway.set_stopped(true)
+        {
+            tracing::error!(%error, "could not revoke the gateway tokens for the emergency stop");
+        }
+        let lisa = Arc::new(LisaTokens {
+            tokens: Arc::clone(&tokens),
+            models: Arc::clone(step.models),
+            deploy,
+            harness_uid: step.harness_uid,
+            web_token: step.paths.secrets_dir().join(WEB_TOKEN_FILE),
+            stopped: Arc::clone(step.stopped),
+            turn: tokio::sync::Mutex::new(()),
+        });
+        Ok(Self {
+            gateway,
+            addr,
+            tokens,
+            metering,
+            egress_credentials,
+            lisa,
+            audit,
+            listener: Some(listener),
+        })
+    }
+
+    /// Start accepting on the listener step 10 bound; `None` once it was
+    /// taken. Aborting the task stops accepting; requests in flight go on.
+    pub fn serve(&mut self) -> Option<JoinHandle<()>> {
+        let listener = self.listener.take()?;
+        let gateway = Arc::clone(&self.gateway);
+        tracing::info!(address = %self.addr, "model gateway listening");
+        Some(tokio::spawn(async move {
+            if let Err(error) = gateway.serve(listener).await {
+                tracing::error!(%error, "the model gateway stopped");
+            }
+        }))
+    }
+
+    /// For a planned shutdown (T05 §4.8.4, §4.10): finished requests into
+    /// the ledger, then what the audit pipe still holds, each for at most
+    /// [`DRAIN_LIMIT`].
+    pub async fn drain(&self) {
+        if !self.metering.drain(DRAIN_LIMIT).await {
+            tracing::warn!("gateway usage records still queued at shutdown");
+        }
+        if !self.audit.drain(DRAIN_LIMIT).await {
+            tracing::warn!("gateway audit records still queued at shutdown");
         }
     }
 }
