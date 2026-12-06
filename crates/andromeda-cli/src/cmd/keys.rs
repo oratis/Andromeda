@@ -30,7 +30,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use andromeda_core::{ProviderId, SecretName};
-use chrono::{DateTime, Utc};
 use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -39,7 +38,7 @@ use super::Context;
 use crate::client::{Client, ClientError, Method};
 use crate::failure::{CliError, exit};
 use crate::messages::{Code, KeysMsg, Msg};
-use crate::output::{Output, sanitize_line};
+use crate::output::{Output, sanitize_line, table, when};
 
 /// Longest key (F01 §3.2's local check), and how much is read to tell.
 const MAX_KEY_BYTES: usize = 8192;
@@ -183,15 +182,9 @@ fn names(values: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// `2026-12-03T15:02:11Z` as `2026-12-03 15:02 UTC`.
-fn when(value: &Value) -> Option<String> {
-    let at: DateTime<Utc> = value.as_str()?.parse().ok()?;
-    Some(at.format("%Y-%m-%d %H:%M UTC").to_string())
-}
-
 /// Reads from fd 0 into a wiped buffer, never through std's stdin buffer:
 /// up to `limit` bytes, or (with `line`) up to and including a newline.
-fn read_stdin(limit: usize, line: bool) -> std::io::Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn read_stdin(limit: usize, line: bool) -> std::io::Result<Zeroizing<Vec<u8>>> {
     let stdin = std::io::stdin();
     // Reserved up front: growing would leave copies behind.
     let mut out = Zeroizing::new(Vec::with_capacity(limit + 1));
@@ -679,45 +672,6 @@ fn probe(
         }
         Err(error) => Err(CliError::from_client(&error, client, context.output)),
     }
-}
-
-/// Display width: East Asian wide characters take two columns.
-fn width(text: &str) -> usize {
-    text.chars()
-        .map(|c| {
-            let code = u32::from(c);
-            let wide = matches!(code,
-                0x1100..=0x115f | 0x2e80..=0xa4cf | 0xac00..=0xd7a3 | 0xf900..=0xfaff
-                | 0xfe30..=0xfe4f | 0xff00..=0xff60 | 0xffe0..=0xffe6);
-            if wide { 2 } else { 1 }
-        })
-        .sum()
-}
-
-/// Lines of `rows` with each column padded to its widest cell.
-fn table(rows: &[Vec<String>]) -> Vec<String> {
-    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let widths: Vec<usize> = (0..columns)
-        .map(|column| {
-            rows.iter()
-                .filter_map(|row| row.get(column))
-                .map(|cell| width(cell))
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    rows.iter()
-        .map(|row| {
-            let mut line = String::new();
-            for (column, cell) in row.iter().enumerate() {
-                line.push_str(cell);
-                if column + 1 < row.len() {
-                    line.push_str(&" ".repeat(widths[column] - width(cell) + 3));
-                }
-            }
-            line
-        })
-        .collect()
 }
 
 /// `andromeda keys list`.

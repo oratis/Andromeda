@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, KeysMsg, Membership, Msg, Step, Who};
+use super::{Code, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -234,6 +234,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } => format!("andromedad 的应答无法读取：{detail}"),
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
         Msg::Keys(message) => keys(message),
+        Msg::Ops(message) => ops(message),
     }
 }
 
@@ -387,5 +388,42 @@ fn keys(message: &KeysMsg) -> String {
             format!("删除 {name} 需要确认：没有可以确认的终端时请带 --yes。")
         }
         KeysMsg::Removed { name } => format!("已删除 {name}。"),
+    }
+}
+
+fn ops(message: &OpsMsg) -> String {
+    match message {
+        OpsMsg::ServicesHeader => "名称\t账户\t状态\tPID\t已运行\t窗口内重启\t内存".to_owned(),
+        OpsMsg::ServicesFooter { count, components } => {
+            format!("共 {count} 个被管进程。内部组件：{components}")
+        }
+        OpsMsg::Restarting { service, state } => format!("正在重启 {service}（{state}）"),
+        OpsMsg::StopOn { since, by } => {
+            let mut text = "紧急停止已启用".to_owned();
+            match (since, by) {
+                (Some(since), Some(by)) => {
+                    let _ = write!(text, "（自 {since}，由 {by} 触发）");
+                }
+                (Some(since), None) => {
+                    let _ = write!(text, "（自 {since}）");
+                }
+                (None, Some(by)) => {
+                    let _ = write!(text, "（由 {by} 触发）");
+                }
+                (None, None) => {}
+            }
+            text.push_str(
+                "。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。",
+            );
+            text
+        }
+        OpsMsg::StopEffects => "待确认事项在停止期间只能拒绝。恢复：`andromeda resume`".to_owned(),
+        OpsMsg::NotStopped => "系统不在紧急停止状态，无需恢复。".to_owned(),
+        OpsMsg::ResumePrompt { code } => format!("输入确认码 {code} 解除紧急停止，直接回车取消: "),
+        OpsMsg::ResumeCancelled => "未恢复，紧急停止仍然有效。".to_owned(),
+        OpsMsg::ResumeNeedsYes => {
+            "恢复需要在终端里输入确认码；没有终端时运行 `andromeda resume --yes`".to_owned()
+        }
+        OpsMsg::Resumed => "紧急停止已解除：lisa 与常驻服务重新启动。".to_owned(),
     }
 }

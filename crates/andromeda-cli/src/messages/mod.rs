@@ -270,6 +270,37 @@ pub(crate) enum Msg {
     InvalidRequest { detail: String },
     /// `andromeda keys` (T10 §4.6.1, F01 §3.5).
     Keys(KeysMsg),
+    /// `andromeda services`, `stop` and `resume` (T10 §4.6.6).
+    Ops(OpsMsg),
+}
+
+/// The lines of `andromeda services`, `stop` and `resume`. Every text that
+/// came from the daemon is sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OpsMsg {
+    /// The `services list` header, tab-separated.
+    ServicesHeader,
+    /// After the table: how many, and the internal components.
+    ServicesFooter { count: usize, components: String },
+    /// `services restart` accepted.
+    Restarting { service: String, state: String },
+    /// Emergency stop is on, since when and by whom when known.
+    StopOn {
+        since: Option<String>,
+        by: Option<String>,
+    },
+    /// What the stop did and how to undo it.
+    StopEffects,
+    /// `resume` when nothing is stopped.
+    NotStopped,
+    /// The confirmation code prompt (no newline: the answer follows).
+    ResumePrompt { code: String },
+    /// A wrong or empty answer.
+    ResumeCancelled,
+    /// No terminal to ask on and no `--yes`.
+    ResumeNeedsYes,
+    /// The stop is lifted.
+    Resumed,
 }
 
 /// The lines of `andromeda keys`. Every text that came from the daemon or
@@ -435,6 +466,18 @@ mod tests {
             Msg::UnreadableResponse { .. } => "UnreadableResponse",
             Msg::InvalidRequest { .. } => "InvalidRequest",
             Msg::Keys(keys) => keys_variant(keys),
+            Msg::Ops(ops) => match ops {
+                OpsMsg::ServicesHeader => "Ops::ServicesHeader",
+                OpsMsg::ServicesFooter { .. } => "Ops::ServicesFooter",
+                OpsMsg::Restarting { .. } => "Ops::Restarting",
+                OpsMsg::StopOn { .. } => "Ops::StopOn",
+                OpsMsg::StopEffects => "Ops::StopEffects",
+                OpsMsg::NotStopped => "Ops::NotStopped",
+                OpsMsg::ResumePrompt { .. } => "Ops::ResumePrompt",
+                OpsMsg::ResumeCancelled => "Ops::ResumeCancelled",
+                OpsMsg::ResumeNeedsYes => "Ops::ResumeNeedsYes",
+                OpsMsg::Resumed => "Ops::Resumed",
+            },
         }
     }
 
@@ -480,7 +523,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 64] = [
+    const VARIANTS: [&str; 74] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -545,6 +588,16 @@ mod tests {
         "Keys::RemovePrompt",
         "Keys::RemoveNeedsYes",
         "Keys::Removed",
+        "Ops::ServicesHeader",
+        "Ops::ServicesFooter",
+        "Ops::Restarting",
+        "Ops::StopOn",
+        "Ops::StopEffects",
+        "Ops::NotStopped",
+        "Ops::ResumePrompt",
+        "Ops::ResumeCancelled",
+        "Ops::ResumeNeedsYes",
+        "Ops::Resumed",
     ];
 
     /// One sample of every variant and every branch inside one: each
@@ -716,6 +769,37 @@ mod tests {
         }
         samples.extend(Code::ALL.into_iter().map(|code| Msg::Code { code }));
         samples.extend(keys_samples().into_iter().map(Msg::Keys));
+        samples.extend(
+            [
+                OpsMsg::ServicesHeader,
+                OpsMsg::ServicesFooter {
+                    count: 1,
+                    components: "gateway ready · spawner ready · scheduler ready".into(),
+                },
+                OpsMsg::Restarting {
+                    service: "lisa".into(),
+                    state: "starting".into(),
+                },
+                OpsMsg::StopOn {
+                    since: Some("2026-12-03 15:04 UTC".into()),
+                    by: Some("operator".into()),
+                },
+                OpsMsg::StopOn {
+                    since: None,
+                    by: None,
+                },
+                OpsMsg::StopEffects,
+                OpsMsg::NotStopped,
+                OpsMsg::ResumePrompt {
+                    code: "K7Q2".into(),
+                },
+                OpsMsg::ResumeCancelled,
+                OpsMsg::ResumeNeedsYes,
+                OpsMsg::Resumed,
+            ]
+            .into_iter()
+            .map(Msg::Ops),
+        );
         samples
     }
 
@@ -1082,11 +1166,10 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 6] = [
+    const PLANNED: [(&str, &str); 5] = [
         ("approvals", "T10-12"),
         ("doctor", "T10-6"),
         ("rescue", "T10-17"),
-        ("resume", "T10-11"),
         ("setup", "T10-5"),
         ("usage", "T10-11"),
     ];

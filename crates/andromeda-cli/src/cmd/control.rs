@@ -1,0 +1,269 @@
+//! `andromeda services list|restart`, `stop` and `resume` (T10 §4.6.6):
+//! the supervised processes (F06 §3.3, T04 §4.6) and the emergency stop
+//! (T04 §4.9, F07 §3.9).
+//!
+//! - `stop` never asks: one command must take effect at once. A reason the
+//!   daemon does not take back (400) is dropped and the stop sent again.
+//! - `resume` asks for a 4-character confirmation code on the terminal
+//!   (F04 §6.2.3's alphabet, from `/dev/urandom`, typed-ahead input flushed
+//!   first); `--yes` skips it, and without a terminal it is required. When
+//!   the daemon says nothing is stopped there is nothing to confirm.
+
+use std::io::{IsTerminal as _, Read as _, Write as _};
+use std::os::fd::AsFd as _;
+
+use clap::Subcommand;
+use serde_json::{Value, json};
+
+use super::Context;
+use crate::client::Method;
+use crate::client::http::percent_encode;
+use crate::failure::{CliError, exit};
+use crate::messages::{Msg, OpsMsg};
+use crate::output::{Output, sanitize_line, table, when};
+
+/// `andromeda services …`
+#[derive(Debug, Subcommand)]
+pub(crate) enum ServicesCommand {
+    /// The supervised processes and the internal components.
+    List,
+    /// Restart one supervised process.
+    Restart {
+        /// The service, as `services list` names it.
+        name: String,
+    },
+}
+
+pub(crate) fn services(context: &Context, command: &ServicesCommand) -> Result<(), CliError> {
+    match command {
+        ServicesCommand::List => list(context),
+        ServicesCommand::Restart { name } => restart(context, name),
+    }
+}
+
+/// `andromeda services list` (`GET /v2/services`, F06 §3.3).
+fn list(context: &Context) -> Result<(), CliError> {
+    let output = context.output;
+    let client = context.client();
+    if output.json {
+        let body = context.request_raw(&client, Method::Get, "/v2/services", None)?;
+        return Output::raw(&body);
+    }
+    let answer = context.request(&client, Method::Get, "/v2/services", None)?;
+    let services = answer["services"].as_array().cloned().unwrap_or_default();
+    let cell = |value: &Value| match value {
+        Value::String(text) => sanitize_line(text),
+        Value::Number(number) => number.to_string(),
+        _ => "—".to_owned(),
+    };
+    let mut rows = vec![
+        output
+            .render(&Msg::Ops(OpsMsg::ServicesHeader))
+            .split('\t')
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+    ];
+    for service in &services {
+        rows.push(vec![
+            cell(&service["name"]),
+            cell(&service["account"]),
+            cell(&service["state"]),
+            cell(&service["pid"]),
+            service["uptime_seconds"]
+                .as_u64()
+                .map_or_else(|| "—".to_owned(), uptime),
+            cell(&service["restarts_in_window"]),
+            service["memory_bytes"]
+                .as_u64()
+                .map_or_else(|| "—".to_owned(), mebibytes),
+        ]);
+    }
+    let components: Vec<String> = answer["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|component| format!("{} {}", cell(&component["name"]), cell(&component["state"])))
+        .collect();
+    let mut text = table(&rows).join("\n");
+    text.push('\n');
+    text.push_str(&output.render(&Msg::Ops(OpsMsg::ServicesFooter {
+        count: services.len(),
+        components: if components.is_empty() {
+            "—".to_owned()
+        } else {
+            components.join(" · ")
+        },
+    })));
+    // Every cell from the daemon is sanitized above.
+    Output::raw(text.as_bytes())
+}
+
+/// `2h13m`, `45s`, `3d4h`.
+fn uptime(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m", seconds / 60),
+        3600..86_400 => format!("{}h{}m", seconds / 3600, seconds % 3600 / 60),
+        _ => format!("{}d{}h", seconds / 86_400, seconds % 86_400 / 3600),
+    }
+}
+
+/// Whole mebibytes, rounded.
+fn mebibytes(bytes: u64) -> String {
+    format!("{} MiB", bytes.saturating_add(1 << 19) >> 20)
+}
+
+/// `andromeda services restart <NAME>`.
+fn restart(context: &Context, name: &str) -> Result<(), CliError> {
+    let client = context.client();
+    let path = format!("/v2/services/{}/restart", percent_encode(name));
+    if context.output.json {
+        let body = context.request_raw(&client, Method::Post, &path, None)?;
+        return Output::raw(&body);
+    }
+    let answer = context.request(&client, Method::Post, &path, None)?;
+    let text = |key: &str, fallback: &str| sanitize_line(answer[key].as_str().unwrap_or(fallback));
+    context.output.line(&Msg::Ops(OpsMsg::Restarting {
+        service: text("service", name),
+        state: text("state", "?"),
+    }))
+}
+
+/// `andromeda stop [--reason <TEXT>]` (`POST /v2/stop-all`).
+pub(crate) fn stop(context: &Context, reason: Option<&str>) -> Result<(), CliError> {
+    let output = context.output;
+    let client = context.client();
+    let with_reason = reason.map(|reason| json!({"reason": reason}));
+    let mut answer = client.send_raw(Method::Post, "/v2/stop-all", with_reason.as_ref());
+    // The stop matters more than its reason: a daemon that does not take
+    // one (400) gets the bare stop.
+    if with_reason.is_some()
+        && let Err(error) = &answer
+        && error.status() == Some(400)
+    {
+        answer = client.send_raw(Method::Post, "/v2/stop-all", None);
+    }
+    let body = answer.map_err(|error| CliError::from_client(&error, &client, output))?;
+    if output.json {
+        return Output::raw(&body);
+    }
+    let answer: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    stopped(output, &answer)
+}
+
+/// The stop's state as the daemon reported it.
+fn stopped(output: Output, answer: &Value) -> Result<(), CliError> {
+    output.line(&Msg::Ops(OpsMsg::StopOn {
+        since: when(&answer["since"]).or_else(|| answer["since"].as_str().map(sanitize_line)),
+        by: answer["by"].as_str().map(sanitize_line),
+    }))?;
+    output.note(&Msg::Ops(OpsMsg::StopEffects));
+    Ok(())
+}
+
+/// `andromeda resume` (`POST /v2/resume`).
+pub(crate) fn resume(context: &Context) -> Result<(), CliError> {
+    let output = context.output;
+    let client = context.client();
+    // Nothing stopped, nothing to confirm (`/v2/health`'s `stopped`).
+    if let Ok(health) = client.send(Method::Get, "/v2/health", None)
+        && health["stopped"]["active"] == Value::Bool(false)
+    {
+        if output.json {
+            return Output::data(&json!({"stopped": false, "since": null, "by": null}));
+        }
+        return output.line(&Msg::Ops(OpsMsg::NotStopped));
+    }
+    if !context.yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(failed(output, exit::CONFLICT, OpsMsg::ResumeNeedsYes));
+        }
+        if !confirmed(output)? {
+            return Err(failed(output, exit::RUNTIME, OpsMsg::ResumeCancelled));
+        }
+    }
+    if output.json {
+        let body = context.request_raw(&client, Method::Post, "/v2/resume", None)?;
+        return Output::raw(&body);
+    }
+    let answer = context.request(&client, Method::Post, "/v2/resume", None)?;
+    if answer["stopped"] == Value::Bool(true) {
+        return stopped(output, &answer);
+    }
+    output.line(&Msg::Ops(OpsMsg::Resumed))
+}
+
+fn failed(output: Output, exit: u8, message: OpsMsg) -> CliError {
+    CliError {
+        exit,
+        code: None,
+        message: output.render(&Msg::Ops(message)),
+        causes: Vec::new(),
+    }
+}
+
+/// F04 §6.2.3's alphabet: no characters that are easy to mix up.
+const ALPHABET: &[u8; 26] = b"ACDEFGHJKMNPQRTUVWXY234679";
+
+/// A fresh confirmation code from `/dev/urandom`, without modulo bias.
+fn code() -> std::io::Result<String> {
+    let mut random = std::fs::File::open("/dev/urandom")?;
+    let mut code = String::with_capacity(4);
+    let mut byte = [0_u8; 1];
+    while code.len() < 4 {
+        random.read_exact(&mut byte)?;
+        // 234 = 9 × 26: the bytes above would favour the first letters.
+        if byte[0] < 234 {
+            code.push(char::from(ALPHABET[usize::from(byte[0] % 26)]));
+        }
+    }
+    Ok(code)
+}
+
+/// Asks for a fresh code on the terminal; anything but that code, in any
+/// case, cancels. Input typed before the prompt is discarded first, so
+/// keys pressed ahead (or bytes a terminal answered with) cannot count.
+fn confirmed(output: Output) -> Result<bool, CliError> {
+    let code =
+        code().map_err(|error| CliError::runtime(format!("cannot read /dev/urandom: {error}")))?;
+    let _ = rustix::termios::tcflush(
+        std::io::stdin().as_fd(),
+        rustix::termios::QueueSelector::IFlush,
+    );
+    let mut stderr = std::io::stderr();
+    // Even with --quiet: it is what is confirmed.
+    let _ = stderr.write_all(
+        output
+            .render(&Msg::Ops(OpsMsg::ResumePrompt { code: code.clone() }))
+            .as_bytes(),
+    );
+    let _ = stderr.flush();
+    let line = super::keys::read_stdin(64, true)
+        .map_err(|error| CliError::runtime(format!("cannot read the answer: {error}")))?;
+    let answer = String::from_utf8_lossy(&line);
+    Ok(answer.trim().eq_ignore_ascii_case(&code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_are_four_letters_of_the_alphabet() {
+        for _ in 0..200 {
+            let code = code().unwrap();
+            assert_eq!(code.len(), 4);
+            assert!(code.bytes().all(|byte| ALPHABET.contains(&byte)), "{code}");
+        }
+    }
+
+    #[test]
+    fn durations_and_sizes_read_like_the_example() {
+        assert_eq!(uptime(7978), "2h12m");
+        assert_eq!(uptime(45), "45s");
+        assert_eq!(uptime(600), "10m");
+        assert_eq!(uptime(3 * 86_400 + 4 * 3600 + 5), "3d4h");
+        assert_eq!(mebibytes(222_298_112), "212 MiB");
+        assert_eq!(mebibytes(0), "0 MiB");
+    }
+}

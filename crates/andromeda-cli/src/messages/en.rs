@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, KeysMsg, Membership, Msg, Step, Who};
+use super::{Code, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -269,6 +269,7 @@ pub(super) fn render(message: &Msg) -> String {
         ),
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
         Msg::Keys(message) => keys(message),
+        Msg::Ops(message) => ops(message),
     }
 }
 
@@ -455,5 +456,49 @@ fn keys(message: &KeysMsg) -> String {
              confirm on."
         ),
         KeysMsg::Removed { name } => format!("Deleted {name}."),
+    }
+}
+
+fn ops(message: &OpsMsg) -> String {
+    match message {
+        OpsMsg::ServicesHeader => "NAME\tACCOUNT\tSTATE\tPID\tUPTIME\tRESTARTS\tMEMORY".to_owned(),
+        OpsMsg::ServicesFooter { count, components } => format!(
+            "{count} supervised {}. Internal components: {components}",
+            if *count == 1 { "process" } else { "processes" }
+        ),
+        OpsMsg::Restarting { service, state } => format!("restarting {service} ({state})"),
+        OpsMsg::StopOn { since, by } => {
+            let mut text = "Emergency stop is on".to_owned();
+            match (since, by) {
+                (Some(since), Some(by)) => {
+                    let _ = write!(text, " (since {since}, by {by})");
+                }
+                (Some(since), None) => {
+                    let _ = write!(text, " (since {since})");
+                }
+                (None, Some(by)) => {
+                    let _ = write!(text, " (by {by})");
+                }
+                (None, None) => {}
+            }
+            text.push_str(
+                ". Processes running as agent were ended, lisa and the services were stopped, \
+                 and the model gateway refuses every request.",
+            );
+            text
+        }
+        OpsMsg::StopEffects => {
+            "Pending approvals can only be denied while stopped. To resume: `andromeda resume`"
+                .to_owned()
+        }
+        OpsMsg::NotStopped => "Andromeda is not in emergency stop; nothing to resume.".to_owned(),
+        OpsMsg::ResumePrompt { code } => {
+            format!("Type {code} to lift the emergency stop, or press Enter to cancel: ")
+        }
+        OpsMsg::ResumeCancelled => "Not resumed; the emergency stop stays on.".to_owned(),
+        OpsMsg::ResumeNeedsYes => "resuming asks for a confirmation code on a terminal; \
+                                   without one, run `andromeda resume --yes`"
+            .to_owned(),
+        OpsMsg::Resumed => "Emergency stop lifted: lisa and the services start again.".to_owned(),
     }
 }

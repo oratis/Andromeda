@@ -110,6 +110,20 @@ enum Command {
         #[command(subcommand)]
         command: cmd::keys::KeysCommand,
     },
+    /// The supervised processes: list them, restart one (operator).
+    Services {
+        #[command(subcommand)]
+        command: cmd::control::ServicesCommand,
+    },
+    /// Emergency stop: end every agent process, stop lisa and the services,
+    /// refuse every model request. Takes effect at once, without asking.
+    Stop {
+        /// Why, for the audit log.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+    },
+    /// Lift the emergency stop (asks for a confirmation code; `--yes` skips it).
+    Resume,
     /// LISA hook entry points (run by LISA's hooks, not by people).
     #[command(hide = true)]
     Gate {
@@ -542,6 +556,9 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
         Command::Keys { command } => cmd::keys::run(&context, &command),
+        Command::Services { command } => cmd::control::services(&context, &command),
+        Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
+        Command::Resume => cmd::control::resume(&context),
         Command::Task { command } => run_task(
             cli.connect,
             cli.state_dir,

@@ -123,3 +123,14 @@
 [Keys::ProbeFailed disabled] openrouter ✘ the provider is not enabled; run `andromeda setup` to choose it.
 [Keys::ProbeFailed upstream_error] openrouter ✘ the provider answered with an error (HTTP 500): could not resolve openrouter.ai
 [Keys::ProbeFailed something_new] openrouter ✘ the provider answered with an error: could not resolve openrouter.ai
+[Ops::ServicesHeader] NAME	ACCOUNT	STATE	PID	UPTIME	RESTARTS	MEMORY
+[Ops::ServicesFooter] 1 supervised process. Internal components: gateway ready · spawner ready · scheduler ready
+[Ops::Restarting] restarting lisa (starting)
+[Ops::StopOn] Emergency stop is on (since 2026-12-03 15:04 UTC, by operator). Processes running as agent were ended, lisa and the services were stopped, and the model gateway refuses every request.
+[Ops::StopOn] Emergency stop is on. Processes running as agent were ended, lisa and the services were stopped, and the model gateway refuses every request.
+[Ops::StopEffects] Pending approvals can only be denied while stopped. To resume: `andromeda resume`
+[Ops::NotStopped] Andromeda is not in emergency stop; nothing to resume.
+[Ops::ResumePrompt] Type K7Q2 to lift the emergency stop, or press Enter to cancel: 
+[Ops::ResumeCancelled] Not resumed; the emergency stop stays on.
+[Ops::ResumeNeedsYes] resuming asks for a confirmation code on a terminal; without one, run `andromeda resume --yes`
+[Ops::Resumed] Emergency stop lifted: lisa and the services start again.

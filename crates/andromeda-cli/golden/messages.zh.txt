@@ -123,3 +123,14 @@
 [Keys::ProbeFailed disabled] openrouter ✘ 该服务商未启用；运行 `andromeda setup` 选择它。
 [Keys::ProbeFailed upstream_error] openrouter ✘ 服务商返回错误（HTTP 500）：could not resolve openrouter.ai
 [Keys::ProbeFailed something_new] openrouter ✘ 服务商返回错误：could not resolve openrouter.ai
+[Ops::ServicesHeader] 名称	账户	状态	PID	已运行	窗口内重启	内存
+[Ops::ServicesFooter] 共 1 个被管进程。内部组件：gateway ready · spawner ready · scheduler ready
+[Ops::Restarting] 正在重启 lisa（starting）
+[Ops::StopOn] 紧急停止已启用（自 2026-12-03 15:04 UTC，由 operator 触发）。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。
+[Ops::StopOn] 紧急停止已启用。agent 身份的进程已终止，lisa 与常驻服务已停止，模型网关拒绝一切请求。
+[Ops::StopEffects] 待确认事项在停止期间只能拒绝。恢复：`andromeda resume`
+[Ops::NotStopped] 系统不在紧急停止状态，无需恢复。
+[Ops::ResumePrompt] 输入确认码 K7Q2 解除紧急停止，直接回车取消: 
+[Ops::ResumeCancelled] 未恢复，紧急停止仍然有效。
+[Ops::ResumeNeedsYes] 恢复需要在终端里输入确认码；没有终端时运行 `andromeda resume --yes`
+[Ops::Resumed] 紧急停止已解除：lisa 与常驻服务重新启动。
