@@ -448,7 +448,9 @@ proposed … approved ─提出者撤回─► withdrawn
   5. V1 的数量、单文件与总大小，同一路径不得出现两次，一个路径不能既是文件又是目录；
   6. 模式只能是 0644 或 0755，内容是严格的 base64（拒绝空白与非规范的填充）；
   7. V2：路径不超过 512 字节，逐段不得为空、`.`、`..`；
-  8. V3、V4：§4.2 的归类表。LISA 自己的状态（`memory/`、`soul/`、`sessions/`、`tasks/`）以 `path_unmapped` 拒绝；`plugins/andromeda/**` 以 `ring0_immutable` 拒绝。
+  8. V3、V4：§4.2 的归类表。
+     - Andromeda 域用本模块的表。
+     - LISA 域整份交给 T11 的 `andromeda_lisa::layout::classify`，T08 不留副本。T11 归为 Ring 0 的（`plugins/andromeda/**`、`skills/andromeda-*/**`、`.home/**`、`config.env`）以 `ring0_immutable` 拒绝；不跟踪的、结构目录、以及被拒的路径（如 `skills/<slug>/tool.js`，附 T11 给的理由）以 `path_unmapped` 拒绝。
 - **初步归类**：
   - 环取各路径的最内层；`kinds` 是各路径的类别。
   - `executable` 在三种情况下为真：路径本身算可执行，模式为 0755，或内容以 `#!` 开头。删除不算。

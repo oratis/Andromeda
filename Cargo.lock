@@ -148,6 +148,7 @@ name = "andromeda-harness"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-lisa",
  "chrono",
  "fs4",
  "rustix",

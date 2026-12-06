@@ -36,6 +36,9 @@ pub enum PathError {
     /// V4: Ring 0 (`ring0_immutable`).
     #[error("{0}: Ring 0 cannot be changed")]
     Ring0(String),
+    /// T11 never accepts this path, for the reason given (`path_unmapped`).
+    #[error("{0}: {1}")]
+    Denied(String, &'static str),
 }
 
 impl PathError {
@@ -43,7 +46,7 @@ impl PathError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Unmapped(_) | Self::Untracked(_) => "path_unmapped",
+            Self::Unmapped(_) | Self::Untracked(_) | Self::Denied(..) => "path_unmapped",
             Self::Ring0(_) => "ring0_immutable",
         }
     }
@@ -65,10 +68,11 @@ const fn class(kind: HarnessKind, ring: Ring, executable: bool, category: Catego
 pub fn classify_path(domain: Domain, path: &str) -> Result<PathClass, PathError> {
     let segments: Vec<&str> = path.split('/').collect();
     match domain {
-        Domain::Andromeda => andromeda(&segments).map(Ok),
-        Domain::Lisa => lisa(path, &segments),
+        Domain::Andromeda => {
+            andromeda(&segments).ok_or_else(|| PathError::Unmapped(path.to_owned()))
+        }
+        Domain::Lisa => lisa(path),
     }
-    .ok_or_else(|| PathError::Unmapped(path.to_owned()))?
 }
 
 /// `<name>.toml`, lower case: the table names manifests exactly.
@@ -99,21 +103,35 @@ fn andromeda(s: &[&str]) -> Option<PathClass> {
     Some(found)
 }
 
-fn lisa(path: &str, s: &[&str]) -> Option<Result<PathClass, PathError>> {
-    use Category::{Free, Protected};
-    use HarnessKind as K;
-    let found = match s {
-        ["plugins", "andromeda", ..] => return Some(Err(PathError::Ring0(path.to_owned()))),
-        ["plugins", _, ..] => class(K::Hook, Ring::Ring2, true, Protected),
-        ["mcp.json"] => class(K::LisaConfig, Ring::Ring2, true, Protected),
-        ["channels.json"] => class(K::Channel, Ring::Ring2, false, Protected),
-        ["heartbeat.json"] => class(K::Schedule, Ring::Ring2, false, Protected),
-        ["skills", _, "SKILL.md"] => class(K::Skill, Ring::Ring2, false, Free),
-        ["skills", _, _, ..] => class(K::Skill, Ring::Ring2, true, Protected),
-        ["memory" | "soul" | "sessions" | "tasks", ..] => {
-            return Some(Err(PathError::Untracked(path.to_owned())));
+/// The LISA domain: T11's table (`andromeda_lisa::layout::classify`) is the
+/// one authority; T08 does not keep a copy (T11 §4.12).
+fn lisa(path: &str) -> Result<PathClass, PathError> {
+    use andromeda_lisa::layout::{Category as L, classify};
+    let unmapped = || PathError::Unmapped(path.to_owned());
+    let found = classify(std::path::Path::new(path)).map_err(|_| unmapped())?;
+    let category = match found.category {
+        L::Immutable | L::Ring0Fixed => return Err(PathError::Ring0(path.to_owned())),
+        L::Untracked => return Err(PathError::Untracked(path.to_owned())),
+        L::Denied => {
+            return Err(PathError::Denied(
+                path.to_owned(),
+                found.reason.unwrap_or("not accepted"),
+            ));
         }
-        _ => return None,
+        L::Structural => return Err(unmapped()),
+        L::Free => Category::Free,
+        L::Protected => Category::Protected,
     };
-    Some(Ok(found))
+    let kind = found.kind.ok_or_else(unmapped)?;
+    let ring = found.ring.unwrap_or(Ring::Ring2);
+    // §4.2: plugins and LISA's MCP configuration are executable, and so is
+    // every skill file but the free SKILL.md.
+    let executable = matches!(kind, HarnessKind::Hook | HarnessKind::LisaConfig)
+        || (kind == HarnessKind::Skill && category == Category::Protected);
+    Ok(PathClass {
+        kind,
+        ring,
+        executable,
+        category,
+    })
 }

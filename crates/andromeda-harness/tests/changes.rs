@@ -241,21 +241,44 @@ fn the_table_maps_paths_to_kinds_rings_and_categories() {
             "{path}"
         );
     }
-    for (domain, path) in [
-        (Domain::Andromeda, "kernel/audit.log"),
-        (Domain::Andromeda, "policy/sub/x.toml"),
-        (Domain::Andromeda, "policy/.toml"),
-        (Domain::Andromeda, "policy/x.TOML"),
-        (Domain::Andromeda, "tools/x"),
-        (Domain::Andromeda, "models/other.toml"),
-        (Domain::Lisa, "skills/notes"),
-        (Domain::Lisa, "config.json"),
-        (Domain::Lisa, "harness.toml"),
+    for path in [
+        "kernel/audit.log",
+        "policy/sub/x.toml",
+        "policy/.toml",
+        "policy/x.TOML",
+        "tools/x",
+        "models/other.toml",
     ] {
         assert!(
-            matches!(classify_path(domain, path), Err(PathError::Unmapped(_))),
+            matches!(
+                classify_path(Domain::Andromeda, path),
+                Err(PathError::Unmapped(_))
+            ),
             "{path}"
         );
+    }
+    // The LISA domain is T11's table (andromeda-lisa): anything it does
+    // not track, a structural directory, or a denied path is refused.
+    for path in [
+        "skills/notes",
+        "config.json",
+        "harness.toml",
+        "skills/notes/tool.js",
+    ] {
+        let err = classify_path(Domain::Lisa, path).unwrap_err();
+        assert_eq!(err.code(), "path_unmapped", "{path}: {err}");
+    }
+    assert!(matches!(
+        classify_path(Domain::Lisa, "skills/notes/tool.js"),
+        Err(PathError::Denied(..))
+    ));
+    for path in [
+        ".home/.bashrc",
+        "config.env",
+        "skills/andromeda-change/SKILL.md",
+    ] {
+        let err = classify_path(Domain::Lisa, path).unwrap_err();
+        assert_eq!(err.code(), "ring0_immutable", "{path}");
     }
     for path in ["plugins/andromeda", "plugins/andromeda/index.js"] {
         let err = classify_path(Domain::Lisa, path).unwrap_err();
