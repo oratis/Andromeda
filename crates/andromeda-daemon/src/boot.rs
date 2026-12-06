@@ -972,12 +972,7 @@ fn activate_generation(paths: &Paths, now: DateTime<Utc>) -> Result<Active, Star
             CHECK.into(),
         )
     })?;
-    // #219 (T08-14, open) returns a `Started` here. Whichever merges second
-    // takes `.current` and also handles `unverified_update` (run the
-    // verification, T08-9) and `overlay_dropped` (tell the operator), or a
-    // factory update that dropped the overlay runs unnoticed (T04 §4.3,
-    // step 8).
-    let generation = ensure_active(&store, &Layout::of(paths), now).map_err(|e| {
+    let started = ensure_active(&store, &Layout::of(paths), now).map_err(|e| {
         let pointers = store.pointers().ok();
         let current = pointers.as_ref().and_then(|p| p.current);
         let good = pointers.as_ref().and_then(|p| p.good);
@@ -991,8 +986,29 @@ fn activate_generation(paths: &Paths, now: DateTime<Utc>) -> Result<Active, Star
         );
         fail(message, unusable_generation_fix(current, good, &otherwise))
     })?;
+    // A new factory layer (T08-14). Until the reload ports run the
+    // verification at start (T04-11 part 2, T08-9), an unverified update
+    // and a dropped overlay are only logged, on every start until the
+    // generation has a verification result (`Started` derives both from
+    // the store each time).
+    if let Some(reason) = &started.overlay_dropped {
+        tracing::warn!(
+            generation = %started.current,
+            %reason,
+            "the new factory layer could not carry the overlay: it was dropped; roll back to keep it"
+        );
+    }
+    if started.unverified_update {
+        tracing::warn!(
+            generation = %started.current,
+            "the current generation is a factory update without a verification result (T08-9)"
+        );
+    }
     let good = store.pointers().ok().and_then(|p| p.good);
-    Ok(Active { generation, good })
+    Ok(Active {
+        generation: started.current,
+        good,
+    })
 }
 
 /// Step 9: the built-in rules and the active generation's `policy/*.toml`

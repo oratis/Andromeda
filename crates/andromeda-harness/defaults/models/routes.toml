@@ -1,0 +1,7 @@
+# Which model serves which purpose (T05 §4.5). Without routes, the gateway
+# offers no model until one is chosen; `chat` is LISA's strong tier and is
+# required once any route is set.
+schema = 1
+
+# [routes]
+# chat = { provider = "anthropic", model = "claude-sonnet-5-5" }

@@ -11,5 +11,7 @@ mod materialize;
 
 pub use components::{Component, HarnessView, Item, harness_view};
 pub use materialize::{
-    Layout, ViewError, ensure_active, linked_generation, materialize, switch_to,
+    FactoryUpdate, Layout, Started, ViewError, check_view, ensure_active, ensure_active_with,
+    linked_generation, materialize, switch_to,
 };
+pub(crate) use materialize::{activate, prune, remove_view, remove_views_of};
