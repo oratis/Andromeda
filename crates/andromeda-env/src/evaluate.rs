@@ -99,8 +99,8 @@ pub struct Determined {
 /// What [`Evaluator::evaluate`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// The same posture: only the report kept in memory was replaced, and
-    /// nothing is recorded.
+    /// The same posture: only the report and the explanation kept in
+    /// memory were replaced, and nothing is recorded.
     Unchanged,
     /// Record it, then make the new posture the one in force: envelopes and
     /// pending approvals of the old digest go stale by themselves (T02
@@ -132,9 +132,9 @@ impl Evaluator {
     }
 
     /// Decide again from `report` and `cfg`. A digest equal to the one in
-    /// force replaces only the report kept (the posture keeps its
-    /// `determined_at`), except at [`Trigger::Startup`], which always
-    /// records.
+    /// force replaces only the report and the explanation kept (the
+    /// posture keeps its `determined_at`), except at [`Trigger::Startup`],
+    /// which always records.
     ///
     /// # Errors
     /// The posture or the report cannot be serialized for its digest.
@@ -152,6 +152,10 @@ impl Evaluator {
             && current.digest == digest
         {
             current.report = report;
+            // Not in the digest, so it can change alone: a forced personal
+            // posture whose mount table became unreadable gains
+            // `mounts_unknown` (#295 review).
+            current.decision.explain = decision.explain;
             return Ok(Outcome::Unchanged);
         }
         let previous = self.current.as_ref();
@@ -194,7 +198,7 @@ impl Evaluator {
 }
 
 /// The fields of `now` that differ from `before` (all of them when there
-/// is none), `determined_at` aside.
+/// is none), `determined_at` aside, sorted.
 fn changed_fields(before: Option<&Posture>, now: &Posture) -> Result<Vec<String>, EvaluateError> {
     let Value::Object(now) = serde_json::to_value(now)? else {
         return Ok(Vec::new());
@@ -203,13 +207,17 @@ fn changed_fields(before: Option<&Posture>, now: &Posture) -> Result<Vec<String>
         Some(p) => serde_json::to_value(p)?,
         None => Value::Null,
     };
-    Ok(now
+    let mut changed: Vec<String> = now
         .iter()
         .filter(|(key, value)| {
             key.as_str() != "determined_at" && before.get(key.as_str()) != Some(value)
         })
         .map(|(key, _)| key.clone())
-        .collect())
+        .collect();
+    // Sorted here, not by the map: serde_json's `preserve_order`, if any
+    // crate in the build turns it on, keeps the struct's order.
+    changed.sort();
+    Ok(changed)
 }
 
 /// `kind · boundary · principal_separation · egress_control`, wire names.
@@ -232,7 +240,10 @@ pub struct MountWatch {
 }
 
 impl MountWatch {
-    /// A watch that has seen the table as it is now.
+    /// A watch that has seen the table as it is now. Build it before
+    /// collecting the report of the first evaluation: a mount added in
+    /// between is then a change at the next look, instead of a baseline
+    /// the posture never saw until the periodic evaluation (#295 review).
     #[must_use]
     pub fn new(fs: &dyn HostFs) -> Self {
         let mut watch = Self::default();

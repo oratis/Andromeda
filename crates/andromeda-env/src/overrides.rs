@@ -3,7 +3,7 @@
 //! changing inputs (which mounts are personal, what the boundary is when
 //! it cannot be detected), never `kind` itself.
 
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 
 use andromeda_core::MachineBoundary;
 
@@ -20,7 +20,7 @@ pub struct DeployPosture {
 pub struct HarnessPosture {
     pub force_personal: bool,
     /// Detected mounts declared not personal: only the rules
-    /// `linux::mounts::waivable` allows (M2, M3, M3b, M6). Loosening.
+    /// `linux::mounts::waivable` allows (M2, M3, M3b, M5h, M6). Loosening.
     pub not_personal: Vec<PathBuf>,
     /// Used only when detection says `unknown`. Loosening.
     pub assume_boundary: Option<MachineBoundary>,
@@ -65,14 +65,26 @@ fn force_personal(key: &'static str, force_kind: &str) -> Result<bool, OverrideE
     }
 }
 
+/// Absolute, without `..` and without NUL, as the manifest validator
+/// (T08) and the deployment configuration want them: a path compared
+/// with mount points must name one place.
 fn absolute(key: &'static str, paths: &[PathBuf]) -> Result<Vec<PathBuf>, OverrideError> {
-    match paths.iter().find(|p| !p.is_absolute()) {
-        Some(p) => Err(OverrideError {
+    for p in paths {
+        let why = if p.as_os_str().as_encoded_bytes().contains(&0) {
+            "holds a NUL byte"
+        } else if !p.is_absolute() {
+            "is not an absolute path"
+        } else if p.components().any(|c| c == Component::ParentDir) {
+            "has a `..` component"
+        } else {
+            continue;
+        };
+        return Err(OverrideError {
             key,
-            why: format!("{} is not an absolute path", p.display()),
-        }),
-        None => Ok(paths.to_vec()),
+            why: format!("{} {why}", p.display()),
+        });
     }
+    Ok(paths.to_vec())
 }
 
 impl DeployPosture {
@@ -80,7 +92,8 @@ impl DeployPosture {
     /// `personal_mounts` and `force_kind`.
     ///
     /// # Errors
-    /// A relative mount, or a `force_kind` other than `""` or `"personal"`.
+    /// A mount that is relative, has `..` or holds NUL, or a `force_kind`
+    /// other than `""` or `"personal"`.
     pub fn from_config(
         personal_mounts: &[PathBuf],
         force_kind: &str,
@@ -97,9 +110,9 @@ impl HarnessPosture {
     /// `PostureOverrides`): `force_kind`, `not_personal`, `assume_boundary`.
     ///
     /// # Errors
-    /// A `force_kind` other than `""` or `"personal"`, a relative path in
-    /// `not_personal`, or an `assume_boundary` other than `""`,
-    /// `"container"` or `"vm"`.
+    /// A `force_kind` other than `""` or `"personal"`, a path in
+    /// `not_personal` that is relative, has `..` or holds NUL, or an
+    /// `assume_boundary` other than `""`, `"container"` or `"vm"`.
     pub fn from_manifest(
         force_kind: &str,
         not_personal: &[PathBuf],

@@ -31,6 +31,22 @@ fn with_personal_mount(mut report: EnvReport, point: &str) -> EnvReport {
     report
 }
 
+/// Compare `body` with `tests/golden/<name>`, or write it there under
+/// `UPDATE_GOLDEN`.
+fn golden(name: &str, body: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name);
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, format!("{body}\n")).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{body}\n"),
+        "{name}"
+    );
+}
+
 fn determined(outcome: Outcome) -> andromeda_env::Determined {
     match outcome {
         Outcome::Determined(d) => *d,
@@ -58,6 +74,7 @@ fn start_records_and_the_same_posture_does_not() {
     assert_eq!(record.report_digest, capable().digest().unwrap());
     assert!(record.changed.contains(&"kind".to_owned()));
     assert!(!record.changed.contains(&"determined_at".to_owned()));
+    assert!(record.changed.is_sorted(), "{:?}", record.changed);
     assert_eq!(first.summary, "disposable · container · full · enforced");
     assert_eq!(first.new_personal_mounts, Vec::<PathBuf>::new());
 
@@ -87,6 +104,55 @@ fn start_records_and_the_same_posture_does_not() {
     assert_eq!(
         again.record.previous_digest.as_deref(),
         Some(record.digest.as_str())
+    );
+}
+
+/// The explanation is not in the digest: when it changes alone, the view
+/// shows the new one next to the new report (#295 review). Forced
+/// personal, then the mount table cannot be read: the same posture, now
+/// also for `mounts_unknown`.
+#[test]
+fn the_same_posture_keeps_the_newest_explanation() {
+    let cfg = PostureConfig {
+        deploy: DeployPosture {
+            force_personal: true,
+            ..DeployPosture::default()
+        },
+        ..PostureConfig::default()
+    };
+    let mut evaluator = Evaluator::new();
+    let first = determined(
+        evaluator
+            .evaluate(Trigger::Startup, capable(), &cfg, now())
+            .unwrap(),
+    );
+    assert_eq!(first.record.kind_reasons, ["forced_personal"]);
+    let mut unreadable = capable();
+    unreadable.mounts = None;
+    let later = now() + Duration::seconds(60);
+    let outcome = evaluator
+        .evaluate(Trigger::MountsChanged, unreadable.clone(), &cfg, later)
+        .unwrap();
+    assert_eq!(outcome, Outcome::Unchanged);
+    let current = evaluator.current().unwrap();
+    assert_eq!(current.report, unreadable);
+    assert_eq!(current.decision.posture.determined_at, now());
+    assert!(
+        current
+            .decision
+            .explain
+            .kind_reasons
+            .contains(&"mounts_unknown".to_owned()),
+        "{:?}",
+        current.decision.explain.kind_reasons
+    );
+    let body = serde_json::to_value(view(current, Principal::Operator)).unwrap();
+    assert_eq!(body["report"]["mounts"], serde_json::Value::Null);
+    assert!(
+        body["explain"]["kind_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("mounts_unknown"))
     );
 }
 
@@ -130,6 +196,11 @@ fn a_new_personal_mount_is_recorded_and_named_for_the_sandboxes() {
     assert_eq!(record.report_digest, report.digest().unwrap());
     assert!(second.summary.starts_with("personal · "));
     assert_eq!(second.new_personal_mounts, [PathBuf::from("/home/alice")]);
+    // The data of `posture.determined`, `changed` sorted, pinned.
+    golden(
+        "posture_determined.json",
+        &serde_json::to_string_pretty(record).unwrap(),
+    );
 
     // Already personal: a second mount is named alone.
     let both = with_personal_mount(report, "/home/bob");
@@ -185,7 +256,8 @@ fn the_record_names_signals_and_overrides_and_not_the_report() {
 }
 
 /// `GET /v2/posture`: everyone sees the posture, its digest and why; only
-/// the operator and the host see the report. Its exact JSON is pinned.
+/// the operator and the host see the report. The exact JSON of every
+/// principal's view is pinned.
 #[test]
 fn the_view_shows_the_report_only_to_the_operator_and_the_host() {
     let mut evaluator = Evaluator::new();
@@ -198,6 +270,8 @@ fn the_view_shows_the_report_only_to_the_operator_and_the_host() {
         )
         .unwrap();
     let evaluated = evaluator.current().unwrap();
+    // Each body as the daemon sends it (struct order), by principal.
+    let mut views = std::collections::BTreeMap::new();
     for principal in [
         Principal::Operator,
         Principal::Host,
@@ -213,16 +287,13 @@ fn the_view_shows_the_report_only_to_the_operator_and_the_host() {
         assert_eq!(shown.report.is_some(), full, "{principal:?}");
         let body = serde_json::to_value(&shown).unwrap();
         assert_eq!(body.get("report").is_some(), full, "{principal:?}");
+        views.insert(format!("{principal:?}").to_lowercase(), shown);
     }
-    let body = serde_json::to_string_pretty(&view(evaluated, Principal::Operator)).unwrap();
-    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/posture_view.json");
-    if std::env::var_os("UPDATE_GOLDEN").is_some() {
-        std::fs::write(&golden, format!("{body}\n")).unwrap();
-    }
-    assert_eq!(
-        std::fs::read_to_string(&golden).unwrap(),
-        format!("{body}\n")
+    golden(
+        "posture_views.json",
+        &serde_json::to_string_pretty(&views).unwrap(),
     );
+    let body = serde_json::to_string(&view(evaluated, Principal::Operator)).unwrap();
     // `posture` is T01's `Posture` byte for byte.
     let back: PostureView = serde_json::from_str(&body).unwrap();
     assert_eq!(
@@ -277,6 +348,8 @@ fn the_posture_tables_become_overrides() {
     );
     for (mounts, kind, key) in [
         (vec![PathBuf::from("home")], "", "personal_mounts"),
+        (vec![PathBuf::from("/srv/../home")], "", "personal_mounts"),
+        (vec![PathBuf::from("/home/a\0b")], "", "personal_mounts"),
         (vec![], "disposable", "force_kind"),
     ] {
         assert_eq!(
@@ -299,9 +372,16 @@ fn the_posture_tables_become_overrides() {
             .assume_boundary,
         Some(MachineBoundary::Container)
     );
+    assert!(
+        HarnessPosture::from_manifest("personal", &[], "")
+            .unwrap()
+            .force_personal
+    );
     for (kind, paths, boundary, key) in [
         ("disposable", vec![], "", "force_kind"),
         ("", vec![PathBuf::from("data")], "", "not_personal"),
+        ("", vec![PathBuf::from("/srv/data/..")], "", "not_personal"),
+        ("", vec![PathBuf::from("/srv/\0")], "", "not_personal"),
         ("", vec![], "none", "assume_boundary"),
         ("", vec![], "jail", "assume_boundary"),
     ] {
