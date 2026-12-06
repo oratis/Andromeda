@@ -304,7 +304,7 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
 - 只读接口用另一张表，只含 GET，处理函数返回脱敏后的 DTO。
 - “仅自己的会话”“仅提出者”这类资源级限制在处理函数里检查，不在表里表达。
 
-紧急停止期间仍然放行的端点：全部 GET、`/v2/resume`、`/v2/secrets` 的全部方法、`/v2/generations/rollback`、
+紧急停止期间仍然放行的端点：全部 GET、`/v2/stop-all`（再次停止返回当前状态）、`/v2/resume`、`/v2/secrets` 的全部方法、`/v2/generations/rollback`、
 `/v2/approvals/{id}/decide`（只允许拒绝）、`/v2/approvals/{id}/cancel`、`/v2/sessions/{id}/close`、`/v2/audit/export`。
 
 **现状（T04-3）**：端点表与中间件在 [`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs)。
@@ -504,6 +504,21 @@ impl ApprovalBroker {
 
 `stop-all` 的响应体：`{"stopped":true,"since":"2026-12-03T15:04:05Z","by":"operator"}`；`resume` 的响应体见 F07 §3.9。
 停止状态跨重启保持，直到显式恢复。停止不关闭会话：会话与信封保留，恢复后继续可用；操作员可单独关闭会话。
+
+**现状（T04-8）**：[`stop.rs`](../../../crates/andromeda-daemon/src/stop.rs) 的 `EmergencyStop`（`Booted.emergency`）与两个端点。
+
+- **请求体**：`stop-all` 为空或 `{"reason": "<≤500 字符>"}`；`resume` 为空或 `{}`。其余字段与过长的原因为 400。
+- **`kernel/stopped`**：0600，`{since, by, reason?}`，整体写入（临时文件、fsync、rename、目录 fsync）。启动时读它设内存标志；读不出的文件（手写或 `rescue` 留下）
+  照样算停止，`since`、`by` 显示为 `null`。`GET /v2/health` 的 `stopped` 带上 `since` 与 `by`。
+- **停止先生效、后审计**：先置内存标志（守卫、网关、调度器读它），再写文件、终止进程、停服务、写 `stop_all`（`data` 含原因、终止数或终止失败的原因、文件是否写成）。
+  文件或审计写不成时停止照样生效，返回 503 `storage_unavailable`，`details` 为当前状态：审计写不进不能挡住紧急停止。
+- **再次停止**：本表改为停止期间放行 `stop-all`（原为 503）。F07 §3.9 要求重复的 `stop` 返回当前状态、不写审计；它还会再执行一遍终止与停服务（前一次可能失败了）。
+- **恢复先审计**：删文件 → 写 `resume`（`data.stopped_since`、`stopped_by`）→ 清标志 → 解除助手的派生冻结并重跑第 13、14 步。审计写不成时把文件放回，仍处于停止，返回 503。
+  未处于停止时 `resume` 返回当前状态，不写审计。
+- **接线**：终止进程（助手 `kill_all{block_new: true}`）、停服务（监督器 `stop_all`）、恢复（`unblock` 与第 13、14 步）经 `StopHooks` 注入，
+  随 T04-4 第二部分接入 `andromedad`；在此之前是什么也不做的 `NoHooks`（还没有被管进程）。网关与调度器读同一个 `Booted.stopped` 标志，随各自接入。
+- 测试：`tests/boot.rs` 的 `an_emergency_stop_holds_until_an_operator_resumes`、`an_unwritable_audit_log_never_blocks_a_stop_or_lets_a_resume_through`、
+  `an_unreadable_stop_flag_still_stops`。
 
 ### 4.10 宿主通道
 

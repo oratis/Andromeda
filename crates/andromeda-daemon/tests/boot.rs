@@ -782,3 +782,264 @@ async fn step_ten_refuses_what_it_cannot_serve() {
     assert_eq!(kinds.iter().filter(|k| *k == "daemon.started").count(), 2);
     assert_eq!(kinds.iter().filter(|k| *k == "daemon.stopping").count(), 2);
 }
+
+/// What a stop drove, for the T04-8 tests.
+#[derive(Default)]
+struct Hooks {
+    kills: std::sync::atomic::AtomicU32,
+    service_stops: std::sync::atomic::AtomicU32,
+    resumes: std::sync::atomic::AtomicU32,
+    kill_fails: bool,
+}
+
+impl andromeda_daemon::stop::StopHooks for Hooks {
+    fn kill_agents(&self) -> andromeda_daemon::stop::HookFuture<'_, Result<u64, String>> {
+        self.kills.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let fails = self.kill_fails;
+        Box::pin(async move {
+            if fails {
+                Err("helper unreachable".into())
+            } else {
+                Ok(3)
+            }
+        })
+    }
+    fn stop_services(&self) -> andromeda_daemon::stop::HookFuture<'_, ()> {
+        self.service_stops
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {})
+    }
+    fn resume(&self) -> andromeda_daemon::stop::HookFuture<'_, Result<(), String>> {
+        self.resumes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn count(n: &std::sync::atomic::AtomicU32) -> u32 {
+    n.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// T04-8 (T04 §4.9, F07 §3.9): an operator's stop takes effect at once
+/// (the guard's flag, the processes, the services), is written to
+/// `kernel/stopped` and audited, and lasts across a restart; a second
+/// stop answers the state and writes nothing; only a human resumes, once.
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one stop, restart and resume in order"
+)]
+async fn an_emergency_stop_holds_until_an_operator_resumes() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let hooks = std::sync::Arc::new(Hooks::default());
+    kernel.emergency.set_hooks(hooks.clone());
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    // Only humans: the kernel account, LISA and tools are refused.
+    for uid in [f.me, f.me + 1, f.me + 2] {
+        assert_eq!(call(&router, uid, "POST", "/v2/stop-all", "").await.0, 403);
+    }
+    assert!(!kernel.stopped.load(Ordering::SeqCst));
+    // A reason over 500 characters, or an unknown field: 400, not stopped.
+    let long = format!("{{\"reason\":\"{}\"}}", "x".repeat(501));
+    assert_eq!(
+        call(&router, operator, "POST", "/v2/stop-all", &long)
+            .await
+            .0,
+        400
+    );
+    let (status, _) = call(&router, operator, "POST", "/v2/stop-all", "{\"why\":1}").await;
+    assert_eq!(status, 400);
+    assert!(!kernel.stopped.load(Ordering::SeqCst));
+
+    let (status, body) = call(
+        &router,
+        operator,
+        "POST",
+        "/v2/stop-all",
+        "{\"reason\":\"suspicious outbound request\"}",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["stopped"], true);
+    assert_eq!(body["by"], "operator");
+    let since = body["since"].clone();
+    assert!(since.is_string());
+    assert_eq!(body.as_object().unwrap().len(), 3, "{body}");
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    assert_eq!((count(&hooks.kills), count(&hooks.service_stops)), (1, 1));
+    let flag = f.kernel().join("stopped");
+    assert_eq!(
+        fs::metadata(&flag).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let stored: Value = serde_json::from_slice(&fs::read(&flag).unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        serde_json::json!({"since": since, "by": "operator",
+                           "reason": "suspicious outbound request"})
+    );
+    let (_, health) = call(&router, operator, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "stopped");
+    assert_eq!(
+        health["stopped"],
+        serde_json::json!({"active": true, "since": since, "by": "operator"})
+    );
+    let audited: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "stop_all")
+        .collect();
+    assert_eq!(audited.len(), 1);
+    assert_eq!(audited[0]["principal"], "operator");
+    assert_eq!(audited[0]["data"]["agents_killed"], 3);
+    assert_eq!(audited[0]["data"]["reason"], "suspicious outbound request");
+    assert_eq!(audited[0]["data"]["persisted"], true);
+
+    // Again: the processes and services once more; the same state, no record.
+    let (status, again) = call(&router, operator, "POST", "/v2/stop-all", "").await;
+    assert_eq!((status, &again["since"]), (200, &since));
+    assert_eq!((count(&hooks.kills), count(&hooks.service_stops)), (2, 2));
+    assert_eq!(f.kinds().iter().filter(|k| *k == "stop_all").count(), 1);
+
+    // A restart keeps it.
+    kernel.stop("test").await;
+    let kernel = f.boot().await.unwrap();
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    let router = kernel.control_router();
+    let (_, health) = call(&router, operator, "GET", "/v2/health", "").await;
+    assert_eq!(health["stopped"]["since"], since);
+    let hooks = std::sync::Arc::new(Hooks::default());
+    kernel.emergency.set_hooks(hooks.clone());
+
+    // Resume: human only; the flag goes, startup steps 13 and 14 run again.
+    assert_eq!(
+        call(&router, f.me + 1, "POST", "/v2/resume", "").await.0,
+        403
+    );
+    let (status, body) = call(&router, operator, "POST", "/v2/resume", "{}").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({"stopped": false, "since": null, "by": null})
+    );
+    assert!(!kernel.stopped.load(Ordering::SeqCst));
+    assert!(!flag.exists());
+    assert_eq!(count(&hooks.resumes), 1);
+    let resumed: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "resume")
+        .collect();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0]["data"]["stopped_since"], since);
+    assert_eq!(resumed[0]["data"]["stopped_by"], "operator");
+    // Again: nothing to resume, nothing written.
+    let (status, _) = call(&router, operator, "POST", "/v2/resume", "").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        (
+            count(&hooks.resumes),
+            f.kinds().iter().filter(|k| *k == "resume").count()
+        ),
+        (1, 1)
+    );
+    let (_, health) = call(&router, operator, "GET", "/v2/health", "").await;
+    assert_eq!(health["stopped"]["active"], false);
+    kernel.stop("test").await;
+}
+
+/// T04-8: an audit log that cannot take the record never keeps a stop
+/// from taking effect (503 with the state), and never lets a resume
+/// happen unrecorded (503, still stopped, the flag file back). A helper
+/// that cannot kill is recorded, and the stop holds.
+#[tokio::test]
+async fn an_unwritable_audit_log_never_blocks_a_stop_or_lets_a_resume_through() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    kernel.emergency.set_hooks(std::sync::Arc::new(Hooks {
+        kill_fails: true,
+        ..Hooks::default()
+    }));
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let recover = || async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while kernel.writer.failure().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the writer recovers");
+    };
+    kernel
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, Ordering::SeqCst);
+    let (status, body) = call(&router, operator, "POST", "/v2/stop-all", "").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "storage_unavailable");
+    assert_eq!(body["details"]["stopped"], true);
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    let flag = f.kernel().join("stopped");
+    assert!(flag.exists());
+    recover().await;
+
+    kernel
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, Ordering::SeqCst);
+    let (status, body) = call(&router, operator, "POST", "/v2/resume", "").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["details"]["stopped"], true);
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    assert!(flag.exists(), "the flag file is put back");
+    recover().await;
+    assert_eq!(f.kinds().iter().filter(|k| *k == "resume").count(), 0);
+
+    let (status, _) = call(&router, operator, "POST", "/v2/resume", "").await;
+    assert_eq!(status, 200);
+    assert!(!flag.exists());
+
+    // The helper could not kill: recorded, and the stop holds.
+    let (status, _) = call(&router, operator, "POST", "/v2/stop-all", "").await;
+    assert_eq!(status, 200);
+    let last = f
+        .audit()
+        .into_iter()
+        .rfind(|r| r["kind"] == "stop_all")
+        .unwrap();
+    assert_eq!(last["data"]["kill_error"], "helper unreachable");
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    kernel.stop("test").await;
+}
+
+/// T04-8: a flag file that does not parse (written by hand or by
+/// `rescue`) still means stopped, with nothing to show for when or who;
+/// a resume clears it.
+#[tokio::test]
+async fn an_unreadable_stop_flag_still_stops() {
+    use std::sync::atomic::Ordering;
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    fs::write(f.kernel().join("stopped"), "").unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert!(kernel.stopped.load(Ordering::SeqCst));
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let (_, health) = call(&router, operator, "GET", "/v2/health", "").await;
+    assert_eq!(
+        health["stopped"],
+        serde_json::json!({"active": true, "since": null, "by": null})
+    );
+    let (status, _) = call(&router, operator, "POST", "/v2/resume", "").await;
+    assert_eq!(status, 200);
+    assert!(!kernel.stopped.load(Ordering::SeqCst));
+    assert!(!f.kernel().join("stopped").exists());
+    kernel.stop("test").await;
+}
