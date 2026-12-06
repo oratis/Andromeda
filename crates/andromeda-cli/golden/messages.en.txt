@@ -202,7 +202,7 @@
 [Doctor::Egress] outbound network cooperative: the allowlist is not enforced by the kernel
 [Doctor::Egress] outbound network none: nothing controls outbound traffic
 [Doctor::LimitsDelegated] cgroup limits delegated
-[Doctor::LimitsNotDelegated] cgroups not delegated: limits fall back to rlimits
+[Doctor::LimitsNotDelegated] cgroups not delegated: per-execution cgroup limits and approval-origin check 2 are unavailable (limits fall back to rlimits). The default Docker container cannot delegate them; use the VM unit (Delegate=yes), or set [spawner] cgroup_base to a root-owned subtree with the cpu, memory and pids controllers
 [Doctor::Resources] CPU 2000m · memory 6.0 GiB (2000m and 5.5 GiB recommended)
 [Doctor::Resources] CPU unknown · memory unknown (2000m and 5.5 GiB recommended)
 [Doctor::PersonalDataHidden] no personal data visible to tools
