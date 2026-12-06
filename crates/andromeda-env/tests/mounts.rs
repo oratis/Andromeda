@@ -844,9 +844,12 @@ fn a_workspace_that_is_a_tree_of_homes_is_personal() {
 /// The #127 re-review: the agent account's home is `/workspace/.home`
 /// (00 §2), where `ssh`, `gpg` and `gcloud` leave their files. In the
 /// recommended deployment (`-v andromeda-ws:/workspace`) the workspace
-/// stays ours, whether `andromedad` can list `.home` or not and whether
-/// `.home` is a mount of its own; so does the single-volume spelling. A
-/// real home at the workspace is still found next to it.
+/// stays ours, whether `andromedad` can list `.home` or not; so does the
+/// single-volume spelling. A real home at the workspace is still found
+/// next to it. `.home` as a mount of its own is looked into like any other
+/// workspace mount (second re-review): `-v ~:/workspace/.home` with the
+/// home its own filesystem, or `-v /home:/workspace/.home`, is M5h, and
+/// waiving `/workspace/.home` leaves `/workspace` alone.
 #[test]
 fn the_agents_own_home_is_not_a_home_like_workspace() {
     let agent_home = |tree: Tree| {
@@ -871,20 +874,7 @@ fn the_agents_own_home_is_not_a_home_like_workspace() {
     };
     let (ws, notes) = workspace_finding(&fs);
     assert_eq!((ws.rule.as_str(), notes.len()), (OURS_RULE, 0), "{notes:?}");
-    // `.home` a mount of its own, and the single-volume spelling.
-    let tree = agent_home(Tree::new().file(
-        "/proc/self/mountinfo",
-        "36 35 0:30 / / rw - overlay overlay rw\n\
-         40 36 8:17 / /workspace rw - ext4 /dev/sdb1 rw\n\
-         41 40 8:33 / /workspace/.home rw - ext4 /dev/sdc1 rw\n",
-    ));
-    let mut notes = Vec::new();
-    let found = mounts(&tree.fs(), &ctx(&[]), &mut notes).unwrap();
-    assert!(
-        found.iter().all(|f| f.rule != WORKSPACE_HOME_RULE),
-        "{found:?}"
-    );
-    assert_eq!(notes, Vec::<String>::new());
+    // The single-volume spelling.
     let single = Tree::new()
         .file("/var/lib/andromeda/workspace/.home/.ssh/id_ed25519", "x")
         .dir("/var/lib/andromeda/workspace/.home/.gnupg");
@@ -905,6 +895,91 @@ fn the_agents_own_home_is_not_a_home_like_workspace() {
     let tree = agent_home(Tree::new().file("/proc/self/mountinfo", WORKSPACE_DISK))
         .file("/workspace/alice/.zsh_history", "x");
     assert_home_like(&tree.fs(), "*/.zsh_history");
+
+    // `.home` a whole filesystem of its own: a home, or a tree of homes.
+    let own_mount = "36 35 0:30 / / rw - overlay overlay rw\n\
+                     40 36 8:17 / /workspace rw - ext4 /dev/sdb1 rw\n\
+                     41 40 8:33 / /workspace/.home rw - ext4 /dev/sdc1 rw\n";
+    let a_home = agent_home(Tree::new().file("/proc/self/mountinfo", own_mount));
+    let homes = Tree::new()
+        .file("/proc/self/mountinfo", own_mount)
+        .file("/workspace/.home/alice/.ssh/id_ed25519", "k")
+        .file("/workspace/app/src/main.rs", "x");
+    for (tree, marker) in [(a_home, ".ssh, .gnupg"), (homes, "*/.ssh")] {
+        let mut notes = Vec::new();
+        let found = mounts(&tree.fs(), &ctx(&[]), &mut notes).unwrap();
+        let rules: Vec<_> = found
+            .iter()
+            .map(|f| (f.mount_point.to_str().unwrap(), f.class, f.rule.as_str()))
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                ("/", MountClass::System, SYSTEM_RULE),
+                ("/workspace", MountClass::Ours, OURS_RULE),
+                (
+                    "/workspace/.home",
+                    MountClass::Personal,
+                    WORKSPACE_HOME_RULE
+                ),
+            ],
+            "{marker}"
+        );
+        assert_eq!(found[2].reliability, Some(Reliability::Medium), "{marker}");
+        assert_eq!(notes.len(), 1, "{marker}: {notes:?}");
+        assert!(
+            notes[0].starts_with("workspace mount /workspace/.home looks like a home")
+                && notes[0].contains(marker),
+            "{marker}: {notes:?}"
+        );
+        // An operator whose agent home is a dedicated disk waives just it.
+        assert_eq!(
+            personal_mounts(&found, &[], &[]),
+            [PathBuf::from("/workspace/.home")]
+        );
+        assert_eq!(
+            personal_mounts(&found, &[], &paths(&["/workspace/.home"])),
+            Vec::<PathBuf>::new()
+        );
+    }
+}
+
+/// The skip is exactly the agent's home, by whole path: a directory whose
+/// name only starts with `.home`, and a `.home` that is not the agent's
+/// (in another whole filesystem under the workspace), are looked into.
+#[test]
+fn only_the_agents_own_home_is_skipped() {
+    let tree = Tree::new()
+        .file("/proc/self/mountinfo", WORKSPACE_DISK)
+        .file("/workspace/.home/.ssh/known_hosts", "x")
+        .file("/workspace/.homex/.ssh/id_ed25519", "k");
+    assert_home_like(&tree.fs(), "*/.ssh");
+
+    let tree = Tree::new()
+        .file(
+            "/proc/self/mountinfo",
+            "36 35 0:30 / / rw - overlay overlay rw\n\
+             40 36 8:17 / /workspace rw - ext4 /dev/sdb1 rw\n\
+             41 40 8:33 / /workspace/alice rw - ext4 /dev/sdc1 rw\n",
+        )
+        .file("/workspace/.home/.ssh/known_hosts", "x")
+        .file("/workspace/alice/.home/.ssh/id_ed25519", "k");
+    let mut notes = Vec::new();
+    let found = mounts(&tree.fs(), &ctx(&[]), &mut notes).unwrap();
+    let rules: Vec<_> = found
+        .iter()
+        .map(|f| (f.mount_point.to_str().unwrap(), f.rule.as_str()))
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            ("/", SYSTEM_RULE),
+            ("/workspace", OURS_RULE),
+            ("/workspace/alice", WORKSPACE_HOME_RULE),
+        ]
+    );
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("*/.ssh"), "{notes:?}");
 }
 
 /// A named volume at the workspace and a whole filesystem under it are
