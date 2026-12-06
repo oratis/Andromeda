@@ -30,9 +30,6 @@ pub const MAX_KINDS: usize = 32;
 /// once, as if `wait_seconds` were 0 (#226 review).
 pub const MAX_WAITING: usize = 16;
 
-/// How often a long poll looks at the audit tail.
-const POLL: Duration = Duration::from_millis(200);
-
 /// The long polls waiting now.
 static WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -334,15 +331,16 @@ pub async fn query(
         .flatten();
     if waiting.is_some() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(params.wait_seconds);
-        while page.records.is_empty()
-            && !page.scan_limit_hit
-            && tokio::time::Instant::now() < deadline
-        {
+        while page.records.is_empty() && !page.scan_limit_hit {
             q.after_seq = page.next_after_seq.unwrap_or(q.after_seq);
-            tokio::time::sleep(POLL.min(deadline - tokio::time::Instant::now())).await;
-            if audit.tail_seq().await.map_err(store)? > q.after_seq {
-                page = audit.query(&q).await.map_err(store)?;
+            if !audit
+                .wait_after(q.after_seq, deadline)
+                .await
+                .map_err(store)?
+            {
+                break;
             }
+            page = audit.query(&q).await.map_err(store)?;
         }
         if page.next_after_seq.is_none() && q.after_seq > start {
             page.next_after_seq = Some(q.after_seq);

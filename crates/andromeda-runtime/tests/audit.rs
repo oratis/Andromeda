@@ -1088,3 +1088,62 @@ async fn an_ascending_follower_moves_past_unmatched_records() {
     assert_eq!(page.next_after_seq, None);
     writer.shutdown().unwrap();
 }
+
+/// Track C's request (the `/v2/audit` long poll): `wait_after` wakes when
+/// a record after the given sequence is published, through `append` or
+/// written inside another transaction (`AuditLog::op`), and gives up at
+/// its deadline; it answers at once when the tail is already past.
+#[tokio::test]
+async fn wait_after_wakes_on_a_new_record_without_polling() {
+    use std::time::Duration;
+    use tokio::time::Instant;
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &settings());
+    fill(&audit, 3).await;
+    assert!(audit.wait_after(2, Instant::now()).await.unwrap());
+    let at = Instant::now();
+    assert!(
+        !audit
+            .wait_after(3, at + Duration::from_millis(300))
+            .await
+            .unwrap()
+    );
+    assert!(at.elapsed() >= Duration::from_millis(300));
+    // Through append.
+    let (a, b) = (audit.clone(), Instant::now());
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        a.append(event("service.started", 9), Durability::Batched, now())
+            .await
+            .unwrap();
+    });
+    assert!(
+        audit
+            .wait_after(3, b + Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    assert!(b.elapsed() < Duration::from_secs(5));
+    late.await.unwrap();
+    // Inside another transaction.
+    let (w, b) = (writer.clone(), Instant::now());
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let op = AuditLog::op(event("service.started", 10), now()).unwrap();
+        w.write(andromeda_runtime::Txn {
+            appends: vec![op],
+            durability: Durability::Batched,
+        })
+        .await
+        .unwrap();
+    });
+    assert!(
+        audit
+            .wait_after(4, b + Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    assert!(b.elapsed() < Duration::from_secs(5));
+    late.await.unwrap();
+    writer.shutdown().unwrap();
+}
