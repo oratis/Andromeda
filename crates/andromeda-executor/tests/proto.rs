@@ -566,6 +566,14 @@ fn apt_messages_match_golden_and_validate() {
         panic!("apt_done");
     };
     assert_eq!(done.outcome, AptOutcome::Integrity);
+    assert_eq!(done.read_only_anchor, ["/etc/apt"]);
+    // An older helper's apt_done without the field still reads (D4 is new).
+    let mut older = golden("apt_done");
+    older.as_object_mut().unwrap().remove("read_only_anchor");
+    let HelperMessage::AptDone(older) = HelperMessage::decode(&older.to_string()).unwrap() else {
+        panic!("apt_done");
+    };
+    assert_eq!(older.read_only_anchor, Vec::<String>::new());
 
     // A spawn's `applied` stays as it was: `caps` is omitted when empty.
     assert!(golden("started")["applied"].get("caps").is_none());
@@ -791,6 +799,26 @@ fn a_stdio_plan_refuses_duplicate_keys() {
         err.message.contains("duplicate field `kind`"),
         "{}",
         err.message
+    );
+}
+
+/// `hangup` (#204): its golden, it travels to the helper only, and it has
+/// no fields.
+#[test]
+fn hangup_matches_golden() {
+    let message = assert_client_golden("hangup");
+    assert_eq!(message, ClientMessage::Hangup {});
+    assert_eq!(message.type_name(), "hangup");
+    assert_eq!(
+        HelperMessage::decode(&golden("hangup").to_string())
+            .unwrap_err()
+            .code,
+        ErrorCode::BadFrame
+    );
+    let extra = json!({"type":"hangup","now":true});
+    assert_eq!(
+        ClientMessage::decode(&extra.to_string()).unwrap_err().code,
+        ErrorCode::InvalidRequest
     );
 }
 

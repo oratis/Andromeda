@@ -13,15 +13,23 @@
 //!   export can be checked offline. `since` and `until` select a
 //!   contiguous run (from the first record at or after `since` to the
 //!   first at or after `until`), so a clock set back inside it does not
-//!   break the chain. A `kinds` filter leaves gaps: `chain_verifiable` is
-//!   then `false`.
+//!   break the chain. A `kinds` filter leaves gaps, and a run that may
+//!   cross a quarantine skips sequence numbers: `chain_verifiable` is then
+//!   `false`.
 //! - **CSV**: `seq,ts,kind,principal,session,call,change,generation,summary,data_json`
-//!   (RFC 4180 quoting). A text cell that a spreadsheet would read as a
-//!   formula (it starts with `=`, `+`, `-`, `@`, a tab or a CR) gets a
-//!   leading `'`: the summary is the harness's text.
+//!   (RFC 4180 quoting), then an end row: `seq` empty, `ts` the export's
+//!   time, `kind` `export_end`, `data_json` the same object as NDJSON's
+//!   `export_end` (its `sha256` covers every byte before that row). A text
+//!   cell that a spreadsheet would read as a formula (it starts with `=`,
+//!   `+`, `-`, `@`, a tab or a CR) gets a leading `'`: the kernel renders
+//!   the summary, but from the action, whose command and paths the harness
+//!   chose.
 //!
-//! A read error after the stream has started ends it without the end line:
-//! an export without `export_end` is incomplete.
+//! Every stored line in the range is either exported or ends the export:
+//! one that is not a readable record is never skipped
+//! ([`Published::each_record`]). An error after the stream has started
+//! sends what was read, then the error, and no end line: an export without
+//! `export_end`, in either format, is incomplete.
 
 use andromeda_core::audit::previous_line_hash;
 use andromeda_core::encoding::hex;
@@ -32,7 +40,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 
-use crate::audit::{AuditLog, AuditQuery};
+use crate::audit::{AuditError, AuditLog, AuditQuery, Published};
 use crate::audit_wire::{MAX_KINDS, bad, forbidden, valid_kind};
 use crate::sessions::wire::WireError;
 use crate::{AuditEvent, Durability};
@@ -136,7 +144,7 @@ pub async fn export(
         ));
     }
     let req = ExportRequest::parse(body)?;
-    let unavailable = |e: crate::audit::AuditError| WireError {
+    let unavailable = |e: AuditError| WireError {
         status: 503,
         code: "storage_unavailable",
         message: e.to_string(),
@@ -159,23 +167,31 @@ pub async fn export(
         Format::Csv => "text/csv",
     };
     tokio::task::spawn_blocking(move || {
-        let mut out = Writer::new(tx, req.format);
-        let read = published.each_line(req.from_seq.unwrap_or(1), |seq, line| {
-            if req.to_seq.is_some_and(|to| seq > to) {
-                return false;
-            }
-            out.offer(&req, now, seq, line)
-        });
-        match read {
+        let mut out = Writer::new(tx, &req);
+        match stream(&published, &req, now, &mut out) {
             Ok(()) => out.finish(&req, now),
-            Err(e) => {
-                let _ = out.tx.blocking_send(Err(e.to_string()));
-            }
+            Err(e) => out.fail(e.to_string()),
         }
     });
     Ok(Export {
         content_type,
         chunks: rx,
+    })
+}
+
+/// Read the selected records into `out`. Blocking I/O.
+fn stream(
+    published: &Published,
+    req: &ExportRequest,
+    now: DateTime<Utc>,
+    out: &mut Writer,
+) -> Result<(), AuditError> {
+    out.resumes = published.quarantine_resumes()?;
+    published.each_record(req.from_seq.unwrap_or(1), |record, line| {
+        if req.to_seq.is_some_and(|to| record.seq > to) {
+            return false;
+        }
+        out.offer(req, now, record, line)
     })
 }
 
@@ -196,6 +212,10 @@ struct Writer {
     started: bool,
     /// The header is out (NDJSON) or the column row (CSV).
     headed: bool,
+    /// `kinds`, built once.
+    kinds: AuditQuery,
+    /// [`Published::quarantine_resumes`].
+    resumes: Vec<u64>,
     records: u64,
     last: Option<(u64, String)>,
     /// The receiver went away.
@@ -203,14 +223,19 @@ struct Writer {
 }
 
 impl Writer {
-    fn new(tx: mpsc::Sender<Result<Vec<u8>, String>>, format: Format) -> Self {
+    fn new(tx: mpsc::Sender<Result<Vec<u8>, String>>, req: &ExportRequest) -> Self {
         Self {
             tx,
-            format,
+            format: req.format,
             buf: Vec::with_capacity(CHUNK),
             hash: Sha256::new(),
             started: false,
             headed: false,
+            kinds: AuditQuery {
+                kinds: req.kinds.clone(),
+                ..AuditQuery::default()
+            },
+            resumes: Vec::new(),
             records: 0,
             last: None,
             closed: false,
@@ -242,13 +267,22 @@ impl Writer {
         self.headed = true;
         match self.format {
             Format::Ndjson => {
+                // A quarantine after the first record that `to_seq` does
+                // not rule out: the run may skip numbers there, which the
+                // online `audit verify` reads as a break (#272 review).
+                // `until` is not known to stop before it.
+                let crosses = first.is_some_and(|f| {
+                    self.resumes
+                        .iter()
+                        .any(|r| *r > f.seq && req.to_seq.is_none_or(|to| *r <= to))
+                });
                 let line = json!({"export": {
                     "v": 1,
                     "generated_at": now,
                     "filters": req.filters(),
                     "first_seq": first.map(|r| r.seq),
                     "anchor_prev": first.map(|r| r.prev.clone()),
-                    "chain_verifiable": req.kinds.is_empty(),
+                    "chain_verifiable": req.kinds.is_empty() && !crosses,
                 }});
                 self.line(&line.to_string());
             }
@@ -265,14 +299,17 @@ impl Writer {
         self.write(b"\n");
     }
 
-    /// One stored line; whether to read on.
-    fn offer(&mut self, req: &ExportRequest, now: DateTime<Utc>, seq: u64, line: &[u8]) -> bool {
+    /// One stored record and its line; whether to read on.
+    fn offer(
+        &mut self,
+        req: &ExportRequest,
+        now: DateTime<Utc>,
+        record: &AuditRecord,
+        line: &[u8],
+    ) -> bool {
         if self.closed {
             return false;
         }
-        let Ok(record) = serde_json::from_slice::<AuditRecord>(line) else {
-            return true;
-        };
         if !self.started {
             if req.since.is_some_and(|s| record.ts < s) {
                 return true;
@@ -282,42 +319,50 @@ impl Writer {
         if req.until.is_some_and(|u| record.ts >= u) {
             return false;
         }
-        let only_kinds = AuditQuery {
-            kinds: req.kinds.clone(),
-            ..AuditQuery::default()
-        };
-        if !only_kinds.matches(&record) {
+        if !self.kinds.matches(record) {
             return true;
         }
-        self.header(req, now, Some(&record));
+        self.header(req, now, Some(record));
         match self.format {
             Format::Ndjson => {
                 self.write(line);
                 self.write(b"\n");
             }
             Format::Csv => {
-                let row = csv_row(&record);
+                let row = csv_row(record);
                 self.write(row.as_bytes());
             }
         }
         self.records += 1;
-        self.last = Some((seq, previous_line_hash(line)));
+        self.last = Some((record.seq, previous_line_hash(line)));
         !self.closed
     }
 
+    /// The end line (NDJSON) or end row (CSV): the export is complete.
     fn finish(mut self, req: &ExportRequest, now: DateTime<Utc>) {
         self.header(req, now, None);
-        if self.format == Format::Ndjson {
-            let sha = hex::encode(&self.hash.clone().finalize());
-            let end = json!({"export_end": {
-                "records": self.records,
-                "last_seq": self.last.as_ref().map(|(s, _)| s),
-                "last_hash": self.last.as_ref().map(|(_, h)| h),
-                "sha256": sha,
-            }});
-            self.line(&end.to_string());
+        let end = json!({
+            "records": self.records,
+            "last_seq": self.last.as_ref().map(|(s, _)| s),
+            "last_hash": self.last.as_ref().map(|(_, h)| h),
+            "sha256": hex::encode(&self.hash.clone().finalize()),
+        });
+        match self.format {
+            Format::Ndjson => self.line(&json!({ "export_end": end }).to_string()),
+            Format::Csv => {
+                let row = csv_end_row(now, &end);
+                self.write(row.as_bytes());
+            }
         }
         self.flush();
+    }
+
+    /// What was read, then the error; no end line.
+    fn fail(mut self, message: String) {
+        self.flush();
+        if !self.closed {
+            let _ = self.tx.blocking_send(Err(message));
+        }
     }
 }
 
@@ -328,9 +373,9 @@ fn csv_row(r: &AuditRecord) -> String {
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default();
-    let cells = [
+    csv_line(&[
         r.seq.to_string(),
-        r.ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        csv_ts(r.ts),
         r.kind.clone(),
         principal,
         id(r.session.map(|s| s.to_string())),
@@ -339,7 +384,33 @@ fn csv_row(r: &AuditRecord) -> String {
         id(r.generation.map(|g| g.to_string())),
         r.summary.clone(),
         r.data.to_string(),
-    ];
+    ])
+}
+
+/// The CSV end row (#272 review: a CSV cut short must look cut short):
+/// `seq` empty, `ts` the export's time, `kind` `export_end`, `data_json`
+/// the end object.
+fn csv_end_row(now: DateTime<Utc>, end: &Value) -> String {
+    let empty = String::new;
+    csv_line(&[
+        empty(),
+        csv_ts(now),
+        "export_end".to_owned(),
+        empty(),
+        empty(),
+        empty(),
+        empty(),
+        empty(),
+        empty(),
+        end.to_string(),
+    ])
+}
+
+fn csv_ts(ts: DateTime<Utc>) -> String {
+    ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+}
+
+fn csv_line(cells: &[String; 10]) -> String {
     let mut row = cells
         .iter()
         .map(|c| csv_cell(c))
@@ -361,5 +432,55 @@ fn csv_cell(value: &str) -> String {
         format!("\"{}\"", defused.replace('"', "\"\""))
     } else {
         defused
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every formula lead (`=`, `+`, `-`, `@`, tab, CR) is defused, and
+    /// only at the start of the cell (#272 review: only `=` was tested).
+    #[test]
+    fn every_formula_lead_is_defused() {
+        for (raw, cell) in [
+            ("=1+1", "'=1+1"),
+            ("+1", "'+1"),
+            ("-1", "'-1"),
+            ("@SUM(A1)", "'@SUM(A1)"),
+            ("\tx", "'\tx"),
+            ("\rx", "\"'\rx\""),
+            ("a=1", "a=1"),
+            ("1-2", "1-2"),
+            ("{\"a\":1}", "\"{\"\"a\"\":1}\""),
+        ] {
+            assert_eq!(csv_cell(raw), cell, "{raw:?}");
+        }
+    }
+
+    /// The reading stops once the receiver has gone (T03 §4.8): `offer`
+    /// says to stop after the first chunk that cannot be sent.
+    #[test]
+    fn the_reading_stops_when_the_receiver_goes() {
+        let (tx, rx) = mpsc::channel(16);
+        drop(rx);
+        let req = ExportRequest::parse(br#"{"format":"ndjson"}"#).unwrap();
+        let now = "2026-12-04T00:00:00Z".parse().unwrap();
+        let mut out = Writer::new(tx, &req);
+        let line = serde_json::to_vec(&json!({
+            "v": 1, "seq": 1, "ts": now, "prev": andromeda_core::audit::GENESIS_HASH,
+            "kind": "service.started", "principal": "kernel", "session": null,
+            "call": null, "change": null, "generation": null, "summary": "",
+            "data": {"pad": "x".repeat(1000)},
+        }))
+        .unwrap();
+        let record: AuditRecord = serde_json::from_slice(&line).unwrap();
+        let mut offered = 0;
+        while out.offer(&req, now, &record, &line) {
+            offered += 1;
+            assert!(offered < 1000, "still reading after the receiver left");
+        }
+        assert!(offered * line.len() < 2 * CHUNK, "{offered}");
+        assert!(!out.offer(&req, now, &record, &line), "and stays stopped");
     }
 }

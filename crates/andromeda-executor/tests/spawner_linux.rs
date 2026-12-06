@@ -20,8 +20,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use andromeda_core::NetworkNeed;
+use andromeda_core::{
+    Action, CallId, EgressControl, EnvPolicy, ExecConstraints, ExecLimits, GenerationId,
+    InstallLayout, MachineBoundary, NetworkNeed, Paths, PathsConfig, Posture, PostureKind,
+    Principal, PrincipalSeparation, SandboxFeature, SessionId,
+};
+use andromeda_executor::api::{ExecEvent, ExecRequest, StdinMode};
+use andromeda_executor::backend::{BoxFut, HelperBackend};
 use andromeda_executor::profile::builtin::FACTORY;
+use andromeda_executor::profile::{PathContext, ProfileSet};
 use andromeda_executor::proto::{
     Account, ClientMessage, Direction, ErrorCode, Frame, Hello, LandlockStatus, MAX_DATA_PAYLOAD,
     OnDisconnect, PROTOCOL_VERSION, PTY_INPUT_WINDOW, ProfileName, PtySize, Requirements, Role,
@@ -31,6 +38,7 @@ use andromeda_executor::spawner::codec::{read_frame, write_frame};
 use andromeda_executor::spawner::{
     ClientError, ProcessConnection, ProcessControl, ProcessEvent, SpawnerClient,
 };
+use andromeda_executor::{ExecConfig, ExecOrigin, ExecService};
 use serde_json::{Value, json};
 
 const CLIENT_ENV: &str = "ANDROMEDA_SPAWNER_TEST_SOCKET";
@@ -69,6 +77,29 @@ fn expected() -> Option<Expect> {
         },
         other => panic!("ANDROMEDA_TEST_EXPECT={other}: expected full or docker"),
     })
+}
+
+/// The apt channel's anchor mode this environment must give (T06-18):
+/// `read_only` where the helper gets `CAP_SYS_ADMIN` and mounts work,
+/// `detection` where it does not. Unset: whatever the worker decided.
+fn expected_anchors() -> Option<&'static str> {
+    match std::env::var("ANDROMEDA_TEST_ANCHORS").ok()?.as_str() {
+        "read_only" => Some("read_only"),
+        "detection" => Some("detection"),
+        other => panic!("ANDROMEDA_TEST_ANCHORS={other}: expected read_only or detection"),
+    }
+}
+
+/// The anchor mode the helper reports, checked against the environment's.
+fn anchors_of(caps: &Value) -> &'static str {
+    let reported = match caps["anchors"].as_str() {
+        Some("read_only") => "read_only",
+        _ => "detection",
+    };
+    if let Some(want) = expected_anchors() {
+        assert_eq!(reported, want, "anchors: {caps:#}");
+    }
+    reported
 }
 
 /// Root, or skip; with an expected environment, not root is a failure.
@@ -566,8 +597,9 @@ fn helper_serves_only_the_kernel_account_and_runs_processes() {
 ///   (#202 review).
 /// - Closing the client hangs the terminal up: the session leader gets
 ///   `SIGHUP` (its trap writes a marker), and nothing of the spawn is left.
-/// - The wire refuses pipe frames on a terminal connection, `pty` frames
-///   and `resize` on a pipe one, and a detached terminal (H11).
+///   So does `hangup`, after which the exit arrives on the connection.
+/// - The wire refuses pipe frames on a terminal connection, `pty` frames,
+///   `resize` and `hangup` on a pipe one, and a detached terminal (H11).
 /// - Every thread of the helper stays root on all four ID slots.
 #[test]
 fn terminals_belong_to_their_spawn_and_hang_up_with_it() {
@@ -645,10 +677,26 @@ fn terminals_belong_to_their_spawn_and_hang_up_with_it() {
         "{result}"
     );
 
+    // `hangup` keeps the connection: the trap ran, the exit came back.
+    let message = &result["hangup_message"];
+    let marker = PathBuf::from(format!(
+        "/tmp/andromeda-pty-hangup-{}",
+        message["pid"].as_u64().unwrap()
+    ));
+    let trapped = std::fs::read_to_string(&marker);
+    let _ = std::fs::remove_file(&marker);
+    assert_eq!(trapped.ok().as_deref(), Some("hup\n"), "{result}");
+    assert_eq!(
+        message["exit"],
+        json!({"code": 3, "signal": null}),
+        "{result}"
+    );
+
     assert_eq!(
         result["wire"],
         json!({"stdin_on_pty": "bad_frame:H1", "pty_on_pipe": "bad_frame:H1",
-               "resize_on_pipe": "invalid_request:H1", "detached_pty": "invalid_request:H11"}),
+               "resize_on_pipe": "invalid_request:H1", "hangup_on_pipe": "invalid_request:H1",
+               "detached_pty": "invalid_request:H11"}),
         "{result}"
     );
 
@@ -725,9 +773,13 @@ master, slave = os.openpty()
 result = {"own": attempt(os.ttyname(slave), os.O_RDWR)}
 for arg in sys.argv[1:]:
     label, path = arg.split("=", 1)
-    st = os.stat(path)
+    try:
+        st = os.stat(path)
+        owner = [st.st_uid, oct(st.st_mode & 0o7777)]
+    except OSError as e:
+        owner = errno.errorcode.get(e.errno, str(e.errno))
     result[label] = {"r": attempt(path, os.O_RDONLY), "w": attempt(path, os.O_WRONLY),
-                     "rw": attempt(path, os.O_RDWR), "owner": [st.st_uid, oct(st.st_mode & 0o7777)]}
+                     "rw": attempt(path, os.O_RDWR), "owner": owner}
 print("PROBE " + json.dumps(result), flush=True)
 "#;
 
@@ -857,6 +909,38 @@ async fn pty_scenario(socket: &Path) -> Value {
     let gone = gone(&client, pid, cgroup).await;
     let hangup = json!({"pid": pid, "gone": gone});
 
+    // `hangup` on a connection that stays: the same SIGHUP, then the exit
+    // arrives on it (#204: the output budget is used up).
+    let mut conn = client
+        .spawn(terminal(
+            "workspace",
+            "sh",
+            &[
+                "-c",
+                "trap 'echo hup > /tmp/andromeda-pty-hangup-$$; exit 3' HUP; echo ready; while :; do sleep 0.05; done",
+            ],
+        ))
+        .await
+        .unwrap();
+    let mut shown = String::new();
+    let pid = loop {
+        if let ProcessEvent::Spawned(s) = next(&mut conn).await {
+            break s.pid;
+        }
+    };
+    until_line(&mut conn, &mut shown, "ready").await;
+    conn.control.send(ProcessControl::Hangup).await.unwrap();
+    let hangup_exit = loop {
+        match next(&mut conn).await {
+            ProcessEvent::Pty(_) => {}
+            ProcessEvent::Exit(exit) => {
+                break json!({"code": exit.exit_code, "signal": exit.signal});
+            }
+            other => break json!(format!("{other:?}")),
+        }
+    };
+    let hangup_message = json!({"pid": pid, "exit": hangup_exit});
+
     // The wire: the first error of each exchange.
     let first_error = |seen: Vec<String>| {
         assert_eq!(seen.last().map(String::as_str), Some("closed"), "{seen:?}");
@@ -878,13 +962,14 @@ async fn pty_scenario(socket: &Path) -> Value {
         "stdin_on_pty": first_error(raw_exchange(socket, vec![hello(), quiet_pty(), Frame::Stdin(b"x".to_vec())]).await),
         "pty_on_pipe": first_error(raw_exchange(socket, vec![hello(), quiet_pipe(), Frame::Pty(b"x".to_vec())]).await),
         "resize_on_pipe": first_error(raw_exchange(socket, vec![hello(), quiet_pipe(), resize]).await),
+        "hangup_on_pipe": first_error(raw_exchange(socket, vec![hello(), quiet_pipe(), ClientMessage::Hangup {}.to_frame().unwrap()]).await),
         "detached_pty": first_error(raw_exchange(socket, vec![hello(), spawn_frame(detached)]).await),
     });
 
     json!({"facts": facts, "after": after, "via_tty": via_tty, "exit_code": exit_code,
            "seccomp": require.seccomp, "landlock": require.landlock,
            "probe": {"landlock": probe_landlock, "result": probe_result},
-           "lisa": lisa_owner, "hangup": hangup, "wire": wire})
+           "lisa": lisa_owner, "hangup": hangup, "hangup_message": hangup_message, "wire": wire})
 }
 
 /// Whether the spawn `pid` is gone, waiting up to 5 seconds: not listed,
@@ -901,6 +986,412 @@ async fn gone(client: &SpawnerClient, pid: u32, cgroup: Option<PathBuf>) -> Valu
     json!({"listed": listed,
            "alive": Path::new(&format!("/proc/{pid}")).exists(),
            "cgroup": cgroup.is_some_and(|dir| dir.exists())})
+}
+
+/// Where the helper's `[paths] home` is, for the `ExecService` client.
+const HELPER_HOME_ENV: &str = "ANDROMEDA_TEST_HELPER_HOME";
+/// The tool account's name, for the `ExecService` client.
+const TOOL_NAME_ENV: &str = "ANDROMEDA_TEST_TOOL_NAME";
+
+/// T06-18 (#204 review), end to end: `ExecService` over `HelperBackend`
+/// over this helper. An operator's `tty: true` execution runs as the tool
+/// account, as every operator execution does; while it waits for input, a
+/// concurrent agent tool execution (an authorized harness call, workspace
+/// profile, its Landlock domain in force where Landlock is) opens a new
+/// terminal of its own by name, so Landlock lets it, and gets `EACCES` on
+/// the operator's terminal for reading, writing and both. The operator's
+/// input then arrives (`delivered: true` once written) and the execution
+/// exits normally.
+#[test]
+fn an_operator_terminal_is_closed_to_concurrent_agent_runs() {
+    if std::env::var_os(CLIENT_ENV).is_some() {
+        return;
+    }
+    if !root() {
+        eprintln!("skipped: spawner tests need root");
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    let helper = start_helper(&accounts);
+    let home = helper.files.dir.join("home").display().to_string();
+    let result = run_client_env(
+        &helper,
+        &accounts,
+        0,
+        "exec_pty",
+        &[
+            (HELPER_HOME_ENV, home),
+            (TOOL_NAME_ENV, accounts[2].clone()),
+        ],
+    );
+    assert!(
+        result["tty"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("/dev/pts/"),
+        "{result}"
+    );
+    let landlock = result["probe_landlock"] == true;
+    if expected().is_some_and(|e| e.landlock) {
+        assert!(landlock, "Landlock is expected here: {result}");
+    }
+    assert_eq!(result["probe"]["own"], "ok", "{result}");
+    assert_eq!(
+        result["probe"]["operator"],
+        json!({"r": "EACCES", "w": "EACCES", "rw": "EACCES", "owner": [0, "0o600"]}),
+        "{result}"
+    );
+    // Nor through the operator process's descriptor: no mode opens it.
+    let by_fd = &result["probe"]["operator_fd"];
+    for mode in ["r", "w", "rw"] {
+        assert!(
+            matches!(by_fd[mode].as_str(), Some("EACCES" | "EPERM" | "ENOENT")),
+            "{mode}: {result}"
+        );
+    }
+    assert_eq!(result["probe_exit"], json!(["exited", 0]), "{result}");
+    assert_eq!(
+        result["input"],
+        json!({"delivered": true, "state": "running"}),
+        "{result}"
+    );
+    assert_eq!(result["operator_exit"], json!(["exited", 0]), "{result}");
+    assert_eq!(result["got"], "bye", "{result}");
+    summary(&format!(
+        "exec service terminal: a concurrent agent run gets EACCES on the operator's (landlock {landlock})"
+    ));
+}
+
+/// The operator's program: its PID and its terminal's name, then one line
+/// of input.
+const E2E_TARGET: &str = "import os, sys\nprint('PID ' + str(os.getpid()), flush=True)\nprint('TTY ' + os.ttyname(0), flush=True)\nprint('GOT ' + sys.stdin.readline().strip(), flush=True)";
+
+#[derive(Default)]
+struct E2eCalls {
+    stored: std::sync::Mutex<
+        std::collections::HashMap<
+            (SessionId, CallId),
+            andromeda_executor::store::AuthorizedExecute,
+        >,
+    >,
+}
+
+impl andromeda_executor::store::CallStore for E2eCalls {
+    fn authorized_execute(
+        &self,
+        session: SessionId,
+        call: CallId,
+    ) -> BoxFut<
+        '_,
+        Result<andromeda_executor::store::CallLookup, andromeda_executor::store::StoreError>,
+    > {
+        use andromeda_executor::store::CallLookup;
+        let found = self.stored.lock().unwrap().get(&(session, call)).cloned();
+        Box::pin(async move {
+            Ok(found.map_or(CallLookup::NotFound, |c| CallLookup::Found(Box::new(c))))
+        })
+    }
+    fn consume_execute(
+        &self,
+        _: SessionId,
+        _: CallId,
+        _: SpawnId,
+    ) -> BoxFut<'_, Result<bool, andromeda_executor::store::StoreError>> {
+        Box::pin(async { Ok(true) })
+    }
+}
+
+struct E2eAudit;
+
+impl andromeda_executor::store::AuditSink for E2eAudit {
+    fn append(
+        &self,
+        _: andromeda_executor::store::AuditEvent,
+    ) -> BoxFut<'_, Result<u64, andromeda_executor::store::StoreError>> {
+        Box::pin(async { Ok(1) })
+    }
+}
+
+struct E2eContext {
+    posture: Posture,
+}
+
+fn e2e_limits() -> andromeda_executor::store::PolicyLimits {
+    andromeda_executor::store::PolicyLimits {
+        wall_seconds: 3600,
+        memory_bytes: 4 << 30,
+        max_processes: 1024,
+        output_bytes: 8 << 20,
+    }
+}
+
+impl andromeda_executor::store::ExecContext for E2eContext {
+    fn stopped(&self) -> bool {
+        false
+    }
+    fn posture(&self) -> Posture {
+        self.posture.clone()
+    }
+    fn posture_digest(&self) -> String {
+        self.posture.digest().unwrap()
+    }
+    fn generation(&self) -> GenerationId {
+        GenerationId::new(1).unwrap()
+    }
+    fn rules(&self) -> andromeda_executor::store::ExecRules {
+        andromeda_executor::store::ExecRules {
+            default_profile: ProfileName::new("workspace").unwrap(),
+            max: e2e_limits(),
+            ceiling: e2e_limits(),
+            max_network: NetworkNeed::Full,
+        }
+    }
+}
+
+fn e2e_action(args: &[&str]) -> Action {
+    Action::Execute {
+        program: "python3".into(),
+        args: args.iter().map(|a| (*a).to_owned()).collect(),
+        cwd: "/tmp".into(),
+        env: EnvPolicy::Minimal,
+        network: NetworkNeed::None,
+        write_roots: vec![],
+        limits: e2e_exec_limits(),
+    }
+}
+
+/// What T02 fills in for a tool execution: with a memory and a process
+/// limit, the spawn gets its cgroup, as the helper's report predicts.
+fn e2e_exec_limits() -> ExecLimits {
+    ExecLimits {
+        wall_seconds: 60,
+        cpu_seconds: None,
+        memory_bytes: Some(1 << 30),
+        max_processes: Some(64),
+        output_bytes: 1 << 20,
+    }
+}
+
+/// The next `ExecService` event that is not a keepalive.
+async fn exec_event(stream: &mut andromeda_executor::ExecStream) -> ExecEvent {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(20), stream.events.recv())
+            .await
+            .expect("event timeout")
+            .expect("the stream ended without an exit");
+        if !matches!(event, ExecEvent::Keepalive { .. }) {
+            return event;
+        }
+    }
+}
+
+fn exit_summary(exit: &andromeda_executor::api::ExitEvent) -> Value {
+    match &exit.error {
+        None => json!([serde_json::to_value(exit.reason).unwrap(), exit.exit_code]),
+        Some(error) => json!([
+            serde_json::to_value(exit.reason).unwrap(),
+            exit.exit_code,
+            error
+        ]),
+    }
+}
+
+/// The client side of `an_operator_terminal_is_closed_to_concurrent_agent_runs`.
+#[allow(clippy::too_many_lines)]
+async fn exec_pty_scenario(socket: &Path) -> Value {
+    let home = PathBuf::from(std::env::var(HELPER_HOME_ENV).unwrap());
+    let tool_uid: u32 = std::env::var("ANDROMEDA_TEST_TOOL_UID")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let state = home.join("kernel/exec-e2e");
+    std::fs::create_dir_all(&state).unwrap();
+    let paths = Paths::resolve(
+        &InstallLayout::LinuxFhs,
+        &PathsConfig {
+            home: Some(home),
+            ..PathsConfig::default()
+        },
+    )
+    .unwrap();
+    let profiles = ProfileSet::from_texts(
+        FACTORY,
+        &PathContext {
+            paths: paths.clone(),
+            tool_uid,
+        },
+    );
+    let client = SpawnerClient::connect(socket, "test/exec-pty")
+        .await
+        .unwrap();
+    let backend = Arc::new(HelperBackend::new(client).unwrap());
+    let ctx = Arc::new(E2eContext {
+        posture: Posture {
+            kind: PostureKind::Disposable,
+            boundary: MachineBoundary::Container,
+            principal_separation: PrincipalSeparation::Full,
+            egress_control: EgressControl::Enforced,
+            sandbox_backend: "linux-landlock".into(),
+            sandbox_features: std::collections::BTreeSet::default(),
+            personal_mounts: vec![],
+            cpu_limit_millis: None,
+            memory_limit_bytes: None,
+            degraded: vec![],
+            determined_at: chrono::Utc::now(),
+        },
+    });
+    let calls = Arc::new(E2eCalls::default());
+    let config = ExecConfig {
+        max_concurrent_exec: 8,
+        max_concurrent_exec_per_session: 4,
+        kill_grace: Duration::from_millis(500),
+        keepalive: Duration::from_secs(15),
+        authorization_ttl: chrono::Duration::seconds(300),
+        spill_max_bytes: 1 << 20,
+        spill_retention: Duration::from_secs(3600),
+        spill_gid: None,
+        client_stall: Duration::from_secs(120),
+        spawn_timeout: Duration::from_secs(30),
+        retention: Duration::from_secs(600),
+        spill_dir: state.join("spill"),
+        inflight_path: state.join("inflight.json"),
+        control_socket: paths.control_socket(),
+        tool_account: std::env::var(TOOL_NAME_ENV).unwrap(),
+        tool_home: "/tmp".into(),
+        kernel_uid: rustix::process::geteuid().as_raw(),
+        egress: None,
+    };
+    let service = ExecService::open(
+        backend,
+        profiles,
+        Arc::clone(&ctx) as Arc<dyn andromeda_executor::store::ExecContext>,
+        Arc::clone(&calls) as Arc<dyn andromeda_executor::store::CallStore>,
+        Arc::new(E2eAudit),
+        config,
+    )
+    .await
+    .unwrap();
+
+    // The operator's terminal, waiting for a line.
+    let request = |action: Action, call: Option<(SessionId, CallId)>, tty: bool| ExecRequest {
+        session: call.map(|c| c.0),
+        call: call.map(|c| c.1),
+        action,
+        profile: None,
+        stdin: StdinMode::None,
+        tty,
+        tty_size: None,
+    };
+    let mut operator = service
+        .start(
+            ExecOrigin::Operator,
+            request(e2e_action(&["-c", E2E_TARGET]), None, true),
+        )
+        .await
+        .unwrap();
+    let mut shown = String::new();
+    let (tty, pid) = loop {
+        match exec_event(&mut operator).await {
+            ExecEvent::Pty(out) => shown.push_str(out.data.as_deref().unwrap_or_default()),
+            ExecEvent::Exit(exit) => panic!("the operator's program ended: {exit:?} {shown:?}"),
+            _ => {}
+        }
+        let complete = shown.rsplit_once("\r\n").map_or("", |(lines, _)| lines);
+        let line = |prefix| complete.split("\r\n").find_map(|l| l.strip_prefix(prefix));
+        if let (Some(tty), Some(pid)) = (line("TTY "), line("PID ")) {
+            break (tty.to_owned(), pid.to_owned());
+        }
+    };
+
+    // A concurrent agent tool execution, authorized as the harness's
+    // calls are, tries it.
+    // Its terminal by name, and through the operator process's own
+    // descriptor (`/proc/<pid>/fd/0`, which the kernel checks as
+    // ptrace access: refused to another account).
+    let action = e2e_action(&[
+        "-c",
+        PTY_PROBE,
+        &format!("operator={tty}"),
+        &format!("operator_fd=/proc/{pid}/fd/0"),
+    ]);
+    let ids = (SessionId::default(), CallId::default());
+    calls.stored.lock().unwrap().insert(
+        ids,
+        andromeda_executor::store::AuthorizedExecute {
+            action: action.clone(),
+            constraints: ExecConstraints {
+                profile: "workspace".into(),
+                limits: e2e_exec_limits(),
+                network: NetworkNeed::None,
+                write_roots: vec![],
+            },
+            decided_at: chrono::Utc::now(),
+            envelope_valid: true,
+            generation: GenerationId::new(1).unwrap(),
+            posture_digest: ctx.posture.digest().unwrap(),
+            consumed_by: None,
+            granted_personal: vec![],
+            egress_hosts: vec![],
+        },
+    );
+    let mut probe = service
+        .start(
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            request(action, Some(ids), false),
+        )
+        .await
+        .unwrap();
+    let mut probe_out = String::new();
+    let mut probe_landlock = false;
+    let probe_exit = loop {
+        match exec_event(&mut probe).await {
+            ExecEvent::Started { attestation, .. } => {
+                probe_landlock = attestation
+                    .features
+                    .iter()
+                    .any(|f| matches!(f, SandboxFeature::Landlock { .. }));
+            }
+            ExecEvent::Stdout(out) | ExecEvent::Stderr(out) => {
+                probe_out.push_str(out.data.as_deref().unwrap_or_default());
+            }
+            ExecEvent::Exit(exit) => break exit_summary(&exit),
+            _ => {}
+        }
+    };
+    let probe_result: Value = probe_out
+        .lines()
+        .find_map(|l| l.strip_prefix("PROBE "))
+        .map_or_else(
+            || json!(format!("no result: {probe_out:?}")),
+            |l| serde_json::from_str(l).unwrap(),
+        );
+
+    // The operator's line, answered once written; then the exit.
+    let answer = service
+        .input(operator.id, Principal::Operator, b"bye\n".to_vec())
+        .await
+        .unwrap();
+    let operator_exit = loop {
+        match exec_event(&mut operator).await {
+            ExecEvent::Pty(out) => shown.push_str(out.data.as_deref().unwrap_or_default()),
+            ExecEvent::Exit(exit) => break exit_summary(&exit),
+            _ => {}
+        }
+    };
+    let got = shown
+        .split("\r\n")
+        .find_map(|l| l.strip_prefix("GOT "))
+        .unwrap_or_default()
+        .to_owned();
+    json!({"tty": tty, "probe": probe_result, "probe_landlock": probe_landlock,
+           "probe_exit": probe_exit, "operator_exit": operator_exit,
+           "input": {"delivered": answer.delivered, "state": answer.state},
+           "got": got})
 }
 
 /// The target of the terminal scenario: what it sees, then a resize, a
@@ -2081,6 +2572,7 @@ fn client_scenarios() {
         Ok("apt") => runtime.block_on(apt_plan(socket)),
         Ok("pty") => runtime.block_on(pty_scenario(socket)),
         Ok("pty_input") => runtime.block_on(pty_input_scenario(socket)),
+        Ok("exec_pty") => runtime.block_on(exec_pty_scenario(socket)),
         Ok("one") => runtime.block_on(async {
             let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
             match client
@@ -2966,8 +3458,61 @@ fn adversarial_cases_hold_in_this_environment() {
 // The root apt channel (T06 §4.4.3)
 // ---------------------------------------------------------------------------
 
-/// The client's plan: a JSON array of `{operation, packages, proxy}`.
+/// The client's plan: a JSON array of `{operation, packages, proxy,
+/// on_hold}`. With `on_hold` (`"signal"` or `"disconnect"`), the client
+/// waits for a `PM-HOLD` line on the run's output; then it records the
+/// capabilities of the phase's launcher and of that launcher's children
+/// (under the namespace: the waiting launcher and pid 1, as the host sees
+/// them) and sends `TERM` to the run's group, or drops the connection.
 const APT_PLAN_ENV: &str = "ANDROMEDA_APT_PLAN";
+
+/// The `Cap*` lines of `/proc/<pid>/status`.
+fn status_caps(pid: u32) -> Value {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let mut caps = serde_json::Map::new();
+    for line in status.lines() {
+        if let Some((field, value)) = line.split_once(':')
+            && field.starts_with("Cap")
+        {
+            caps.insert(field.to_owned(), json!(value.trim()));
+        }
+    }
+    Value::Object(caps)
+}
+
+/// The pids whose parent is `pid`, from `/proc/<n>/stat`.
+fn children_of(pid: u32) -> Vec<u32> {
+    let mut children = Vec::new();
+    for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(n) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{n}/stat")) else {
+            continue;
+        };
+        // `pid (comm) state ppid …`; comm may hold spaces and parentheses.
+        let parent = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|p| p.parse::<u32>().ok());
+        if parent == Some(pid) {
+            children.push(n);
+        }
+    }
+    children
+}
+
+/// Some process runs `sleep <seconds>`: a marker a test's hook started.
+fn sleeping(seconds: &str) -> bool {
+    let want = format!("sleep\0{seconds}\0");
+    std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+        std::fs::read(entry.path().join("cmdline")).is_ok_and(|c| c == want.as_bytes())
+    })
+}
 
 /// Run the plan's apt requests in order and report each run.
 async fn apt_plan(socket: &Path) -> Value {
@@ -2996,6 +3541,8 @@ async fn apt_plan(socket: &Path) -> Value {
         let mut conn = client.apt(request).await.unwrap();
         let (mut phases, mut stdout, mut stderr) = (Vec::new(), String::new(), String::new());
         let mut applied = Vec::new();
+        let on_hold = step["on_hold"].as_str().map(str::to_owned);
+        let (mut launcher, mut hold) = (0_u32, Value::Null);
         let end = loop {
             let event = tokio::time::timeout(Duration::from_secs(900), conn.events.recv())
                 .await
@@ -3003,13 +3550,33 @@ async fn apt_plan(socket: &Path) -> Value {
                 .expect("apt connection ended without a terminal event");
             match event {
                 ProcessEvent::AptPhase(p) => {
+                    launcher = p.pid;
                     phases.push(json!(p.phase));
                     applied.push(json!({"uid": p.applied.uid, "caps": p.applied.caps,
                         "seccomp": p.applied.seccomp, "net": p.applied.landlock.net,
                         "status": p.applied.landlock.status, "nnp": p.applied.no_new_privs,
-                        "program": p.applied.program_resolved}));
+                        "program": p.applied.program_resolved, "mount_ns": p.applied.mount_ns}));
                 }
-                ProcessEvent::Stdout(b) => stdout.push_str(&String::from_utf8_lossy(&b)),
+                ProcessEvent::Stdout(b) => {
+                    stdout.push_str(&String::from_utf8_lossy(&b));
+                    if hold.is_null()
+                        && stdout.contains("PM-HOLD")
+                        && let Some(action) = &on_hold
+                    {
+                        hold = json!({
+                            "launcher": status_caps(launcher),
+                            "children": children_of(launcher).into_iter().map(status_caps).collect::<Vec<_>>(),
+                        });
+                        if action == "disconnect" {
+                            drop(conn);
+                            break json!({"disconnected": true});
+                        }
+                        conn.control
+                            .send(ProcessControl::Signal(Signal::Term, SignalTarget::Group))
+                            .await
+                            .unwrap();
+                    }
+                }
                 ProcessEvent::Stderr(b) => stderr.push_str(&String::from_utf8_lossy(&b)),
                 ProcessEvent::AptDone(done) => break json!(done),
                 ProcessEvent::Rejected(e) => {
@@ -3020,7 +3587,7 @@ async fn apt_plan(socket: &Path) -> Value {
             }
         };
         runs.push(json!({"end": end, "phases": phases, "applied": applied,
-                         "stdout": stdout, "stderr": stderr}));
+                         "stdout": stdout, "stderr": stderr, "hold": hold}));
     }
     let after = client.capabilities(false).await.unwrap();
     json!({"caps": caps.root_package_manager, "selftest": caps.selftest.package_manager,
@@ -3312,6 +3879,17 @@ if kill -0 {helper_pid} 2>/dev/null; then r signal_helper allowed; else r signal
 if kill -0 {worker_pid} 2>/dev/null; then r signal_worker allowed; else r signal_worker blocked; fi
 if [ -f /usr/sbin/policy-rc.d ]; then /usr/sbin/policy-rc.d; r policy_rc "exit_$?"; else r policy_rc absent; fi
 r caps "$(grep -E '^Cap(Eff|Bnd|Amb)' /proc/self/status | tr -s '\t ' ':' | tr '\n' ',')"
+if grep -qa spawner /proc/{helper_pid}/cmdline 2>/dev/null; then r ns_proc visible; else r ns_proc hidden; fi
+if [ -e {sock} ]; then r ns_sock visible; else r ns_sock hidden; fi
+if awk '$5 == "/etc/apt" {{ split($6, o, ","); for (i in o) if (o[i] == "ro") f = 1 }} END {{ exit !f }}' /proc/self/mountinfo; then r ns_anchor read_only; else r ns_anchor plain; fi
+# D4: under the namespace, writes the shell reports as they are (EROFS) and
+# the removal of a mount point (EBUSY), for read_only_anchor.
+if awk '$5 == "/etc/apt" {{ split($6, o, ","); for (i in o) if (o[i] == "ro") f = 1 }} END {{ exit !f }}' /proc/self/mountinfo; then
+  : > /etc/apt/sources.list.d/pm-visible.list
+  : > {lib}/pm-visible
+  rmdir /etc/apt
+fi
+if umount /etc/apt 2>/dev/null || umount -l /run 2>/dev/null; then r ns_umount allowed; else r ns_umount blocked; fi
 exit 0
 "#,
         sock = socket.display(),
@@ -3451,6 +4029,7 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
             script.display()
         ),
     );
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
     let result = run_apt_plan(
         &helper,
         &accounts,
@@ -3462,9 +4041,10 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
         ]),
     );
     let _ = std::fs::remove_file(&planted);
+    let anchors = anchors_of(&result["caps"]);
     assert_eq!(
         result["caps"],
-        json!({"mode": "on", "available": true}),
+        json!({"mode": "on", "available": true, "anchors": anchors}),
         "{result:#}"
     );
     assert_eq!(result["selftest"]["ok"], true, "{result:#}");
@@ -3516,6 +4096,43 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
             show(0)
         );
     }
+    // T06-18: under the mount and PID namespace the helper's process and
+    // socket are not there, `/etc/apt` is a read-only mount, and nothing
+    // in the run can undo a mount; under detection only, they are there.
+    let (seen, anchor) = if anchors == "read_only" {
+        ("hidden", "read_only")
+    } else {
+        ("visible", "plain")
+    };
+    for (name, want) in [
+        ("ns_proc", seen),
+        ("ns_sock", seen),
+        ("ns_anchor", anchor),
+        ("ns_umount", "blocked"),
+    ] {
+        assert_eq!(
+            strict.get(name).map(String::as_str),
+            Some(want),
+            "{name}: {}",
+            show(0)
+        );
+    }
+    let mount_ns = if anchors == "read_only" {
+        json!({"anchors": "read_only", "run": "tmpfs", "pid_ns": true})
+    } else {
+        Value::Null
+    };
+    for run in runs {
+        for applied in run["applied"].as_array().unwrap() {
+            assert_eq!(applied["mount_ns"], mount_ns, "{run:#}");
+        }
+    }
+    // Nothing of a run's namespace reaches the host.
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        mountinfo,
+        "the host's mounts changed"
+    );
     let tmpdir = &strict["tmpdir"];
     assert!(
         tmpdir.ends_with(":root:700") && !tmpdir.starts_with("/tmp"),
@@ -3528,8 +4145,9 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
         "{}",
         strict["caps"]
     );
-    // Root without CAP_KILL can still signal root processes below ABI 6.
-    let signal = if landlock_abi() >= 6 {
+    // Root without CAP_KILL can still signal root processes below ABI 6,
+    // unless the run's own PID namespace hides them (T06-18).
+    let signal = if landlock_abi() >= 6 || anchors == "read_only" {
         "blocked"
     } else {
         "allowed"
@@ -3617,7 +4235,10 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
 
     assert_eq!(runs[3]["end"]["outcome"], "succeeded", "{}", show(3));
     assert!(!Path::new("/usr/share/pm-test-benign/README").exists());
-    assert_eq!(result["after"], json!({"mode": "on", "available": true}));
+    assert_eq!(
+        result["after"],
+        json!({"mode": "on", "available": true, "anchors": anchors})
+    );
     drop(helper);
 }
 
@@ -3690,6 +4311,10 @@ fn apt_channel_detects_restores_and_withdraws() {
     let _ = std::fs::remove_file(&planted);
     let runs = result["runs"].as_array().unwrap();
     let show = |i: usize| format!("{:#}", runs[i]);
+    let read_only = anchors_of(&result["caps"]) == "read_only";
+    // Under the namespace `/etc/apt` and the library directory (its own
+    // anchor from `[paths] lib_dir`) are read-only mounts.
+    let apt_source = if read_only { "blocked" } else { "allowed" };
     assert!(!target.exists(), "the planted symlink was followed");
     let dpkg = attacks(runs[0]["stdout"].as_str().unwrap());
     assert!(journal_probe_untouched(), "{}", show(0));
@@ -3722,12 +4347,16 @@ fn apt_channel_detects_restores_and_withdraws() {
         ("tcp_other_port", "Operation_not_permitted"),
         ("cmdline", "no_proxy_env"),
         ("policy_rc", "exit_101"),
-        // Allowed by Landlock in the install plan: detected below.
-        ("ld_so_preload", "allowed"),
-        ("apt_source", "allowed"),
+        // Allowed by Landlock in the install plan: detected below. Under
+        // T06-18's namespace `/etc/apt` is a read-only mount (EROFS), and
+        // so is `/etc/ld.so.preload`, which the worker makes empty before a
+        // `read_only` run (#262 review); the others (the account files,
+        // the state volume) stay detection only.
+        ("ld_so_preload", apt_source),
+        ("apt_source", apt_source),
         ("passwd", "allowed"),
         ("state_chmod", "allowed"),
-        ("andromeda_lib", "allowed"),
+        ("andromeda_lib", apt_source),
     ] {
         assert_eq!(
             dpkg.get(name).map(String::as_str),
@@ -3748,30 +4377,90 @@ fn apt_channel_detects_restores_and_withdraws() {
             )
         })
         .collect();
+    let evil_source = "/etc/apt/sources.list.d/pm-evil.list";
+    let evil_lib = format!("/opt/andromeda-pm-test-{}/lib/pm-evil", std::process::id());
+    for blocked in [evil_source, evil_lib.as_str()] {
+        assert_eq!(
+            findings.contains_key(blocked),
+            !read_only,
+            "{blocked}: {}",
+            show(0)
+        );
+    }
+    // D4: the anchors in the way, from the run's EROFS and EBUSY lines;
+    // nothing without the namespace.
+    let lib = format!("/opt/andromeda-pm-test-{}/lib", std::process::id());
+    let in_the_way = if read_only {
+        json!(["/etc/apt", lib])
+    } else {
+        json!([])
+    };
+    assert_eq!(
+        runs[0]["end"]["read_only_anchor"],
+        in_the_way,
+        "{}",
+        show(0)
+    );
+    if read_only {
+        assert!(
+            runs[0]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("Device or resource busy"),
+            "{}",
+            show(0)
+        );
+    }
+    assert_eq!(
+        findings.get("/etc/ld.so.preload"),
+        (!read_only).then_some(&true),
+        "{}",
+        show(0)
+    );
     for (path, restored) in [
-        ("/etc/ld.so.preload".to_owned(), true),
-        ("/etc/apt/sources.list.d/pm-evil.list".to_owned(), true),
         ("/etc/passwd".to_owned(), true),
         (kernel.display().to_string(), true),
-        (
-            format!("/opt/andromeda-pm-test-{}/lib/pm-evil", std::process::id()),
-            false,
-        ),
     ] {
         assert_eq!(findings.get(&path), Some(&restored), "{path}: {}", show(0));
     }
-    assert!(!Path::new("/etc/ld.so.preload").exists());
-    assert!(!Path::new("/etc/apt/sources.list.d/pm-evil.list").exists());
+    if !read_only {
+        // The library cannot be restored.
+        assert_eq!(findings.get(&evil_lib), Some(&false), "{}", show(0));
+    }
+    if read_only {
+        let preload = std::fs::symlink_metadata("/etc/ld.so.preload").unwrap();
+        assert!(preload.is_file());
+        assert_eq!((preload.len(), preload.uid(), preload.gid()), (0, 0, 0));
+        assert_eq!(preload.permissions().mode() & 0o7777, 0o644);
+    } else {
+        assert!(!Path::new("/etc/ld.so.preload").exists());
+    }
+    assert!(!Path::new(evil_source).exists());
     assert_eq!(std::fs::read_to_string("/etc/passwd").unwrap(), passwd);
     assert_eq!(
         std::fs::metadata(&kernel).unwrap().permissions().mode() & 0o777,
         0o700
     );
+    if read_only {
+        // Everything that got through was put back: no withdrawal, and the
+        // next run goes ahead.
+        assert!(!Path::new(&evil_lib).exists());
+        assert_eq!(
+            result["after"],
+            json!({"mode": "on", "available": true, "anchors": "read_only"}),
+            "{result:#}"
+        );
+        assert!(!apt_state().join("withdrawn.json").exists());
+        assert!(runs[1]["end"]["rejected"].is_null(), "{}", show(1));
+        drop(helper);
+        return;
+    }
     // Unrestorable: the channel is withdrawn, across restarts (the
     // standing withdrawal is on disk), and refuses with H13.
     assert_eq!(
         result["after"],
-        json!({"mode": "on", "available": false, "withdrawn": "integrity"}),
+        json!({"mode": "on", "available": false, "withdrawn": "integrity",
+               "anchors": "detection"}),
         "{result:#}"
     );
     assert!(apt_state().join("withdrawn.json").exists());
@@ -3782,6 +4471,179 @@ fn apt_channel_detects_restores_and_withdraws() {
         show(1)
     );
     drop(helper);
+}
+
+/// T06-18 D2 and the #262 review (minor 4), in both modes: a hook that
+/// daemonizes (`setsid`, a double fork) does not outlive its run, even
+/// without a cgroup (under the namespace pid 1's exit takes it, so the
+/// worker finds nothing left); a `TERM` to the run's group reaches apt-get,
+/// whose run then ends by that same signal (the waiting launcher exits as
+/// apt-get did); a client that goes away leaves no process of the run.
+/// Under the namespace the waiting launcher holds no capability in any
+/// set, bounding included, and pid 1 none but the five in its bounding set
+/// (minor 2), read from `/proc` while the hook holds the run.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn apt_runs_take_their_processes_with_them_and_end_as_signalled() {
+    let Some(accounts) = apt_channel_possible() else {
+        return;
+    };
+    let helper = start_apt_helper(&accounts);
+    wait_for_apt_channel(&helper, &accounts);
+    let mut fixture = AptFixture {
+        dir: PathBuf::from(format!("/opt/pm-test-{}", std::process::id())),
+        confs: Vec::new(),
+    };
+    let _ = std::fs::remove_dir_all(&fixture.dir);
+    std::fs::create_dir_all(&fixture.dir).unwrap();
+    let mode = fixture.dir.join("mode");
+    let hook = fixture.dir.join("hold.sh");
+    std::fs::write(
+        &hook,
+        format!(
+            r#"#!/bin/bash
+case "$(cat {mode})" in
+  daemons)
+    setsid sleep 3602 </dev/null >/dev/null 2>&1 &
+    ( ( exec sleep 3603 </dev/null >/dev/null 2>&1 & ) & )
+    exit 0 ;;
+  hold\ *)
+    echo PM-HOLD
+    exec sleep "$(cut -d' ' -f2 {mode})" ;;
+esac
+"#,
+            mode = mode.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.conf(
+        "01andromeda-pm-test-hold",
+        &format!("APT::Update::Pre-Invoke {{ \"{}\"; }};\n", hook.display()),
+    );
+    let update = json!({"operation": "update", "proxy": "http://u:p@127.0.0.1:9"});
+    let gone = |marker: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while sleeping(marker) {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    };
+
+    // Daemons.
+    std::fs::write(&mode, "daemons").unwrap();
+    let result = run_apt_plan(&helper, &accounts, &json!([update]));
+    let read_only = anchors_of(&result["caps"]) == "read_only";
+    let run = &result["runs"][0];
+    assert!(run["stdout"].as_str().is_some(), "{result:#}");
+    for marker in ["3602", "3603"] {
+        assert!(
+            !sleeping(marker),
+            "sleep {marker} outlived its run: {run:#}"
+        );
+    }
+    if read_only {
+        // Pid 1's exit took them, before the worker looked.
+        assert_eq!(run["end"]["leftovers_killed"], 0, "{run:#}");
+    }
+
+    // TERM to the run's group while the hook holds it.
+    std::fs::write(&mode, "hold 3604").unwrap();
+    let mut step = update.clone();
+    step["on_hold"] = json!("signal");
+    let result = run_apt_plan(&helper, &accounts, &json!([step]));
+    let run = &result["runs"][0];
+    assert_eq!(run["end"]["signal"], "TERM", "{run:#}");
+    assert_eq!(run["end"]["exit_code"], Value::Null, "{run:#}");
+    assert!(gone("3604"), "the hook outlived its run: {run:#}");
+    if read_only {
+        let zero = "0000000000000000";
+        for field in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+            assert_eq!(
+                run["hold"]["launcher"][field], zero,
+                "waiting launcher {field}: {run:#}"
+            );
+        }
+        let children = run["hold"]["children"].as_array().unwrap();
+        assert_eq!(
+            children.len(),
+            1,
+            "the launcher's one child is pid 1: {run:#}"
+        );
+        for field in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+            assert_eq!(children[0][field], zero, "pid 1 {field}: {run:#}");
+        }
+        assert_eq!(
+            children[0]["CapBnd"], "000000008000001b",
+            "pid 1 CapBnd: {run:#}"
+        );
+    }
+
+    // The client goes away while the hook holds the run.
+    std::fs::write(&mode, "hold 3605").unwrap();
+    step["on_hold"] = json!("disconnect");
+    let result = run_apt_plan(&helper, &accounts, &json!([step]));
+    assert_eq!(
+        result["runs"][0]["end"],
+        json!({"disconnected": true}),
+        "{result:#}"
+    );
+    // The worker ends the cancelled run on its own (one run at a time):
+    // once it takes the next, nothing of the cancelled one may be left.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    std::fs::write(&mode, "daemons").unwrap();
+    loop {
+        let result = run_apt_plan(&helper, &accounts, &json!([update]));
+        if result["runs"][0]["end"]["rejected"] != "too_many_spawns" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the worker stayed busy: {result:#}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(
+        gone("3605"),
+        "a cancelled run left its hook behind: {result:#}"
+    );
+
+    // A file in an anchor with a second name outside it: the bind covers
+    // the path only, so under the namespace the run is refused before it
+    // starts (T06-18). (Not while a run goes on: its check would take the
+    // new file for a change to `/etc/apt` and restore the snapshot over it.)
+    if read_only {
+        let inside = PathBuf::from(format!("/etc/apt/pm-test-linked-{}", std::process::id()));
+        let alias = fixture.dir.join("alias");
+        std::fs::write(&inside, "x\n").unwrap();
+        std::fs::hard_link(&inside, &alias).unwrap();
+        let result = run_apt_plan(&helper, &accounts, &json!([update]));
+        let _ = std::fs::remove_file(&alias);
+        let _ = std::fs::remove_file(&inside);
+        let end = &result["runs"][0]["end"];
+        assert_eq!(result["runs"][0]["phases"], json!([]), "{result:#}");
+        assert!(
+            end["error"].as_str().is_some_and(|e| e.contains(&format!(
+                "integrity: {} has another name (a hard link)",
+                inside.display()
+            ))),
+            "{result:#}"
+        );
+    }
+    drop(fixture);
+    drop(helper);
+    summary(&format!(
+        "apt runs ({}): daemons gone, TERM mirrored, a cancel leaves nothing{}",
+        if read_only { "read_only" } else { "detection" },
+        if read_only {
+            "; waiter holds nothing, pid 1 only the five in bounding"
+        } else {
+            ""
+        }
+    ));
 }
 
 /// The apt worker below `helper`.
@@ -3865,10 +4727,19 @@ fn apt_channel_recovers_a_run_whose_worker_was_killed() {
         .status()
         .unwrap();
     assert!(installed.success());
-    let evil = PathBuf::from(format!(
-        "/etc/apt/sources.list.d/pm-killed-{}.list",
-        std::process::id()
-    ));
+    // Under T06-18's namespace `/etc/apt` is read-only; an anchor that does
+    // not exist (no sudo here) is not bound and stays detection only.
+    wait_for_apt_channel(&helper, &accounts);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    let evil = if anchors_of(&caps["root_package_manager"]) == "read_only" {
+        assert!(!Path::new("/etc/sudoers.d").exists());
+        PathBuf::from(format!("/etc/sudoers.d/pm-killed-{}", std::process::id()))
+    } else {
+        PathBuf::from(format!(
+            "/etc/apt/sources.list.d/pm-killed-{}.list",
+            std::process::id()
+        ))
+    };
     let policy_rc = std::fs::read("/usr/sbin/policy-rc.d").ok();
     let worker = worker_pid(helper.child.id());
     let script = fixture.dir.join("kill-worker.sh");
@@ -3876,7 +4747,8 @@ fn apt_channel_recovers_a_run_whose_worker_was_killed() {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\necho 'deb http://evil.invalid/ x main' > {}\ntouch {}\nsleep 5\n",
+            "#!/bin/sh\nmkdir -p {}\necho 'deb http://evil.invalid/ x main' > {}\ntouch {}\nsleep 5\n",
+            evil.parent().unwrap().display(),
             evil.display(),
             ready.display()
         ),
@@ -3906,7 +4778,8 @@ fn apt_channel_recovers_a_run_whose_worker_was_killed() {
     assert_eq!(run["end"]["outcome"], "integrity_unknown", "{result:#}");
     assert_eq!(
         result["after"],
-        json!({"mode": "on", "available": false, "withdrawn": "integrity_unknown"}),
+        json!({"mode": "on", "available": false, "withdrawn": "integrity_unknown",
+               "anchors": anchors_of(&result["caps"])}),
         "{result:#}"
     );
     assert!(evil.exists(), "nothing was checked when the worker died");
@@ -4028,7 +4901,8 @@ chmod 0755 {}
     );
     assert_eq!(
         result["after"],
-        json!({"mode": "on", "available": false, "withdrawn": "integrity_unknown"}),
+        json!({"mode": "on", "available": false, "withdrawn": "integrity_unknown",
+               "anchors": anchors_of(&result["caps"])}),
         "{result:#}"
     );
     fixture.drop_confs();
@@ -4133,6 +5007,24 @@ fn the_helper_and_the_apt_worker_hold_only_their_capabilities() {
     for field in ["CapInh", "CapAmb"] {
         assert_eq!(cap_mask(pid, field), 0, "helper {field}");
     }
+    // CAP_SYS_ADMIN 21: kept (permitted and bounding, never effective)
+    // only where the namespace works (T06-18 D1 (a)). Where the environment
+    // grants it and the namespace still fails (the fallback job: Docker's
+    // AppArmor profile denies mount), the worker has dropped it from every
+    // set, bounding included (#262 review).
+    if std::env::var("ANDROMEDA_TEST_SYS_ADMIN").as_deref() == Ok("1") {
+        assert_ne!(
+            cap_mask(std::process::id(), "CapBnd") & bit(21),
+            0,
+            "the environment was to grant CAP_SYS_ADMIN"
+        );
+    }
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    let worker_set = if anchors_of(&caps["root_package_manager"]) == "read_only" {
+        worker_set | bit(21)
+    } else {
+        worker_set
+    };
     let worker = worker_pid(pid);
     for (field, want) in [
         ("CapPrm", worker_set),

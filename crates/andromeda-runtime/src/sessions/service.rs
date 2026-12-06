@@ -15,10 +15,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use andromeda_core::{
-    Action, ApprovalId, Budget, CallId, CallRequest, CapabilityId, Decision, Effect, Envelope,
-    Evidence, ExecConstraints, GenerationId, GrantSource, NetworkNeed, OutcomeStatus,
-    PermissionMode, Principal, ProviderId, Resource, RiskLevel, SessionId, SessionOrigin,
-    TaintKind, TaintSource, TaintState, Usage,
+    Action, Budget, CallId, CallRequest, CapabilityId, Decision, Effect, Envelope, Evidence,
+    ExecConstraints, GenerationId, GrantSource, NetworkNeed, OutcomeStatus, PermissionMode,
+    Principal, ProviderId, Resource, RiskLevel, SessionId, SessionOrigin, TaintKind, TaintSource,
+    TaintState, Usage,
 };
 use andromeda_policy::{
     ApprovalFacts, ApprovalStatus, EvalContext, IsolationFacts, ReasonCode, Verdict, egress_hosts,
@@ -30,7 +30,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::ports::{
-    ApprovalRequest, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports,
+    ApprovalRequest, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports, Requested,
 };
 use super::record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
@@ -1306,11 +1306,14 @@ impl SessionService {
     }
 
     /// A Web session (a `client_ref`, no parent) under its reference's link
-    /// lock: with a link, the new session continues the conversation whose
-    /// session closed (for whatever reason) and starts with all of its
-    /// taint (T03 §4.8); a link that cannot be read refuses the creation
-    /// (503), never starts it clean. Without a link nothing was ever closed
-    /// under the reference: a new conversation.
+    /// lock: with a link, the new session continues the conversation under
+    /// the reference and starts with all of its taint (T03 §4.8); a link
+    /// that cannot be read refuses the creation (503), never starts it
+    /// clean. Every reference has a link from its first session's creation
+    /// on (the holder marker, written before that session's first record;
+    /// a creation that fails before it puts back what was there), so
+    /// without one no session was ever created under the reference, or an
+    /// operator deleted the link: a new conversation, clean.
     ///
     /// The reference is free here (no open session holds it), so a holder
     /// the link still names that never closed cleanly was lost with its
@@ -2283,7 +2286,10 @@ impl SessionService {
     /// reference's link (under the link's lock, so a successor being
     /// created reads it or is registered before), then to the session that
     /// holds the reference now, if any (`via_predecessor`). Returns that
-    /// session. Without a link nothing is passed on.
+    /// session. The link is there from the reference's first creation on
+    /// (the holder marker) and every close writes it, so it is missing only
+    /// when an operator deleted it, which restarts the conversation clean
+    /// (T03 §4.8): then nothing is passed on and no link is made.
     async fn pass_on(
         &self,
         client_ref: &str,
@@ -2310,7 +2316,7 @@ impl SessionService {
         }
         .await;
         self.release_link_lock(client_ref, lock);
-        // No link: nothing was ever closed under this reference.
+        // No link: deleted by an operator, the conversation restarted.
         if !linked? {
             return Ok(None);
         }
@@ -2454,6 +2460,19 @@ impl SessionService {
             .await
     }
 
+    /// Whether a decision is written synced before it is answered: every
+    /// refusal or question, a call a person approved, an external side
+    /// effect, and a harness change.
+    fn synced(req: &CallRequest, verdict: &Verdict, approved: bool) -> bool {
+        verdict.effect != Effect::Allow
+            || approved
+            || verdict.risk >= Some(RiskLevel::L3ExternalSideEffect)
+            || req
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::HarnessChange { .. }))
+    }
+
     async fn authorize_inner(
         &self,
         by: Principal,
@@ -2524,21 +2543,16 @@ impl SessionService {
                 .any(|r| r.code == ReasonCode::Approved.as_str());
         // T01: only an `Ask` names an approval; the one an approved call
         // used goes to its audit record.
-        let approval =
-            self.approval_for(id, &req, &verdict, facts.as_ref(), state.taint.is_tainted())?;
+        let (verdict, approval) = self
+            .ask(id, &req, verdict, facts.as_ref(), state.taint.is_tainted())
+            .await?;
         let used = if approved { prior_approval } else { None };
         let execute = if verdict.effect == Effect::Allow {
             Self::authorized_exec(&req, &verdict, &state.envelope, &ectx)
         } else {
             None
         };
-        let sync = verdict.effect != Effect::Allow
-            || approved
-            || verdict.risk >= Some(RiskLevel::L3ExternalSideEffect)
-            || req
-                .actions
-                .iter()
-                .any(|a| matches!(a, Action::HarnessChange { .. }));
+        let sync = Self::synced(&req, &verdict, approved);
         let mut decision = Decision {
             call: req.call,
             effect: verdict.effect,
@@ -2560,7 +2574,7 @@ impl SessionService {
         };
         decision.audit_seq = self.append(state, event, rec, durability, now).await?;
         if let Some(a) = used
-            && let Err(e) = i.ports.approvals.consume(a)
+            && let Err(e) = i.ports.approvals.consume(a).await
         {
             // The decision is on disk; T03-16 consumes it again at start.
             tracing::warn!(approval = %a, error = %e, "could not mark an approval used");
@@ -2568,16 +2582,42 @@ impl SessionService {
         Ok(decision)
     }
 
+    /// The verdict with the approval it names: an `Ask` the broker took, or
+    /// a `Deny` with the broker's reason when it would not ask (F04 §3.4).
+    async fn ask(
+        &self,
+        id: SessionId,
+        req: &CallRequest,
+        verdict: Verdict,
+        facts: Option<&ApprovalFacts>,
+        tainted: bool,
+    ) -> Result<(Verdict, Option<andromeda_core::ApprovalId>), SessionError> {
+        Ok(
+            match self.approval_for(id, req, &verdict, facts, tainted).await? {
+                Some(Requested::Asked(a)) => (verdict, Some(a)),
+                Some(Requested::Refused { code, message }) => {
+                    let mut denied = verdict;
+                    denied.effect = Effect::Deny;
+                    denied.constraints = None;
+                    denied.approval = None;
+                    denied.reasons.push(code.reason(message));
+                    (denied, None)
+                }
+                None => (verdict, None),
+            },
+        )
+    }
+
     /// The approval an `Ask` points at: the pending one while the call is
     /// unchanged, otherwise a new request.
-    fn approval_for(
+    async fn approval_for(
         &self,
         id: SessionId,
         req: &CallRequest,
         verdict: &Verdict,
         facts: Option<&ApprovalFacts>,
         tainted: bool,
-    ) -> Result<Option<ApprovalId>, SessionError> {
+    ) -> Result<Option<Requested>, SessionError> {
         let (Effect::Ask, Some((subject, want))) = (verdict.effect, &verdict.approval) else {
             return Ok(None);
         };
@@ -2585,7 +2625,7 @@ impl SessionService {
             && f.digest == *want
             && f.status == ApprovalStatus::Pending
         {
-            return Ok(Some(f.id));
+            return Ok(Some(Requested::Asked(f.id)));
         }
         self.inner
             .ports
@@ -2600,6 +2640,7 @@ impl SessionService {
                 tainted,
                 ttl_seconds: self.inner.cfg.call_approval_ttl_seconds,
             })
+            .await
             .map(Some)
             .map_err(SessionError::Approval)
     }

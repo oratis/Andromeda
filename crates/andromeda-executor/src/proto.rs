@@ -81,9 +81,9 @@ macro_rules! string_enum {
 mod apt;
 
 pub use apt::{
-    AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest, ChannelWithdrawn,
-    IntegrityFinding, MAX_APT_PACKAGES, PackageManagerMode, PackageManagerReport, PreflightFinding,
-    PrivilegedFile, debian_package_name, proxy_port,
+    AnchorMode, AppliedMountNs, AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted,
+    AptRequest, ChannelWithdrawn, IntegrityFinding, MAX_APT_PACKAGES, PackageManagerMode,
+    PackageManagerReport, PreflightFinding, PrivilegedFile, debian_package_name, proxy_port,
 };
 
 string_enum! {
@@ -686,6 +686,9 @@ pub enum ClientMessage {
     /// New size of the terminal of a process connection whose `spawn`
     /// asked for one (T06-18): `{"type":"resize","rows":…,"cols":…}`.
     Resize(PtySize),
+    /// Hang that terminal up, as when the client leaves, but keep the
+    /// connection for the `exit` (T06-18: the output budget is used up).
+    Hangup {},
 }
 
 // ---------------------------------------------------------------------------
@@ -905,6 +908,10 @@ pub struct Applied {
     /// every spawn, the package-manager set for an apt phase (§4.4.3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caps: Vec<String>,
+    /// The mount and PID namespace an apt phase ran in (T06-18); absent
+    /// for every spawn and for an apt phase under detection only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_ns: Option<AppliedMountNs>,
 }
 
 /// `spawned`: the launcher process exists.
@@ -1073,6 +1080,7 @@ const CLIENT_TYPES: &[&str] = &[
     "apt",
     "signal",
     "resize",
+    "hangup",
 ];
 const HELPER_TYPES: &[&str] = &[
     "hello_ok",
@@ -1169,6 +1177,7 @@ impl ClientMessage {
             Self::Apt(_) => "apt",
             Self::Signal(_) => "signal",
             Self::Resize(_) => "resize",
+            Self::Hangup {} => "hangup",
         }
     }
 }

@@ -1043,6 +1043,42 @@ async fn newest_first_pages_never_dead_end_at_the_scan_bound() {
     writer.shutdown().unwrap();
 }
 
+/// #226 re-review minor 1: a `before_seq` past the tail pages from the
+/// tail. Uncapped, the scan window sat above every record, nothing counted
+/// against the bound, and the walk passed the segment by as if it had been
+/// scanned: every record was skipped and paging ended at once.
+#[tokio::test]
+async fn a_cursor_past_the_tail_pages_from_the_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = AuditSettings {
+        query_scan_max_records: 8,
+        ..settings()
+    };
+    let (audit, writer, _) = start(dir.path(), &settings);
+    fill(&audit, 42).await;
+    let tail = audit.tail_seq().await.unwrap();
+    assert_eq!(tail, 42);
+    let mut before = Some(tail + 30);
+    let mut all = Vec::new();
+    let mut pages = 0;
+    while let Some(b) = before {
+        let page = audit
+            .query(&AuditQuery {
+                before_seq: Some(b),
+                limit: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        pages += 1;
+        assert!(pages < 30, "no progress");
+        all.extend(page.records.iter().map(|r| r.seq));
+        before = page.next_before_seq;
+    }
+    assert_eq!(all, (1..=42).rev().collect::<Vec<_>>());
+    writer.shutdown().unwrap();
+}
+
 /// #226 review blocker 2: an ascending page that reaches the end without a
 /// match still continues after the last record read, so a filtered
 /// follower never reads the same unmatched records again.
@@ -1295,7 +1331,24 @@ async fn a_csv_export_quotes_and_defuses_formulas() {
         "the formula is defused and quoted: {row}"
     );
     assert!(row.ends_with(r#""{""note"":""line\nbreak""}""#), "{row}");
+    // The end row (#272 review): without it a CSV is incomplete. Its
+    // `sha256` covers every byte before it.
+    let end = rows.next().unwrap();
+    let lead = ",2026-12-04T00:00:00Z,export_end,,,,,,,\"";
+    assert!(end.starts_with(lead), "{end}");
+    let data: serde_json::Value =
+        serde_json::from_str(&end[lead.len()..end.len() - 1].replace("\"\"", "\"")).unwrap();
+    assert_eq!(data["records"], 1);
+    assert_eq!(data["last_seq"], 1);
+    let before_end = &text[..text.len() - end.len() - 2];
+    assert_eq!(
+        data["sha256"],
+        andromeda_core::encoding::hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(
+            before_end.as_bytes()
+        ))
+    );
     assert_eq!(rows.next(), Some(""));
+    assert_eq!(rows.next(), None);
     writer.shutdown().unwrap();
 }
 
@@ -1356,6 +1409,137 @@ async fn only_operators_export_and_never_unrecorded() {
     assert!(!kinds.iter().any(|k| k == "audit.exported"), "{kinds:?}");
     // The injected fault failed the writer on purpose.
     let _ = writer.shutdown();
+}
+
+/// An export read to its end: the bytes, and the error it ended with.
+async fn export_ending(audit: &AuditLog, body: &str) -> (Vec<u8>, Option<String>) {
+    let mut e =
+        andromeda_runtime::audit_export::export(Principal::Operator, body.as_bytes(), audit, now())
+            .await
+            .unwrap();
+    let mut out = Vec::new();
+    while let Some(chunk) = e.chunks.recv().await {
+        match chunk {
+            Ok(bytes) => out.extend(bytes),
+            Err(message) => {
+                assert!(e.chunks.recv().await.is_none(), "nothing after the error");
+                return (out, Some(message));
+            }
+        }
+    }
+    (out, None)
+}
+
+/// #272 review minor 1: a stored line in the range that is not a readable
+/// record is never skipped. The export ends with an error and no end line,
+/// in either format and through a `kinds` filter, after the records before
+/// it. Each case defeats one guard: not JSON; no record behind the `seq`,
+/// or one that does not validate; no LF; longer than a record may be.
+#[tokio::test]
+async fn an_unreadable_line_ends_the_export_without_its_end_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &small());
+    fill(&audit, 20).await;
+    let segments = list_segments(dir.path()).unwrap();
+    assert!(segments.len() > 2);
+    // The last line of a sealed segment, so nothing after it in the
+    // segment could reveal the gap.
+    let (_, sealed) = segments[1].clone();
+    let original = fs::read(&sealed).unwrap();
+    let text = String::from_utf8(original.clone()).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    let last = lines.pop().unwrap();
+    let record: serde_json::Value = serde_json::from_str(last).unwrap();
+    let seq = record["seq"].as_u64().unwrap();
+    let with = |key: &str, value: serde_json::Value| {
+        let mut r = record.clone();
+        r[key] = value;
+        r.to_string()
+    };
+    let huge = with(
+        "data",
+        serde_json::json!({"pad": "x".repeat(andromeda_runtime::chain::MAX_RECORD_BYTES)}),
+    );
+    assert!(
+        serde_json::from_str::<AuditRecord>(&huge)
+            .unwrap()
+            .validate()
+            .is_ok()
+    );
+    let cases = [
+        ("not json", format!("{}\nnot json\n", lines.join("\n"))),
+        (
+            "only a seq",
+            format!("{}\n{{\"seq\":{seq}}}\n", lines.join("\n")),
+        ),
+        (
+            "invalid",
+            format!("{}\n{}\n", lines.join("\n"), with("v", 2.into())),
+        ),
+        ("no LF", text.trim_end_matches('\n').to_owned()),
+        ("over-long", format!("{}\n{huge}\n", lines.join("\n"))),
+    ];
+    for (case, bytes) in cases {
+        fs::write(&sealed, bytes).unwrap();
+        for body in [
+            r#"{"format":"ndjson"}"#,
+            r#"{"format":"csv"}"#,
+            r#"{"format":"csv","kinds":["call.*"]}"#,
+        ] {
+            let (out, error) = export_ending(&audit, body).await;
+            let error = error.unwrap_or_else(|| panic!("{case}, {body}: the export completed"));
+            assert!(
+                error.contains(&format!("seq {seq}")),
+                "{case}, {body}: {error}"
+            );
+            let out = String::from_utf8_lossy(&out);
+            assert!(!out.contains("export_end"), "{case}, {body}: an end line");
+            if body.contains("ndjson") {
+                // The records before it were sent.
+                assert!(out.contains(&format!("\"seq\":{},", seq - 1)), "{case}");
+            }
+        }
+    }
+    fs::write(&sealed, &original).unwrap();
+    let (out, error) = export_ending(&audit, r#"{"format":"csv"}"#).await;
+    assert_eq!(error, None);
+    assert!(String::from_utf8(out).unwrap().contains(",export_end,"));
+    writer.shutdown().unwrap();
+}
+
+/// #272 review NOTE: a run that crosses a quarantine skips sequence
+/// numbers, which the online `audit verify` reads as a break, so the
+/// header does not claim it verifies; a run that stops before the
+/// quarantine, or starts after it, still does.
+#[tokio::test]
+async fn an_export_across_a_quarantine_does_not_claim_to_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = AuditSettings {
+        on_broken_chain: OnBrokenChain::Quarantine,
+        ..small()
+    };
+    written(dir.path(), &s, 30).await;
+    let (resume, _, _) = quarantined_volume(dir.path(), &s);
+    let (audit, writer, _) = start(dir.path(), &s);
+    fill(&audit, 2).await;
+    let verifiable = |body: Vec<u8>| {
+        let first = body.split(|b| *b == b'\n').next().unwrap().to_vec();
+        serde_json::from_slice::<serde_json::Value>(&first).unwrap()["export"]["chain_verifiable"]
+            .clone()
+    };
+    for (body, expected) in [
+        (r#"{"format":"ndjson"}"#.to_owned(), false),
+        (format!(r#"{{"format":"ndjson","to_seq":{resume}}}"#), false),
+        (r#"{"format":"ndjson","to_seq":5}"#.to_owned(), true),
+        (
+            format!(r#"{{"format":"ndjson","from_seq":{resume}}}"#),
+            true,
+        ),
+    ] {
+        let (_, out) = exported(&audit, Principal::Operator, &body).await.unwrap();
+        assert_eq!(verifiable(out), expected, "{body}");
+    }
+    writer.shutdown().unwrap();
 }
 
 /// Track C's request (the `/v2/audit` long poll): `wait_after` wakes when

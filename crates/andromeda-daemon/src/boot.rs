@@ -120,6 +120,10 @@ pub struct Booted {
     /// until boot builds it: `GET /v2/audit` then refuses only the harness
     /// (503 `storage_unavailable`); the other callers query as usual.
     pub session_service: Option<andromeda_runtime::sessions::SessionService>,
+    /// The executor service (T06), once boot step 7 has connected the
+    /// helper. `None` until then: `/v2/exec` answers 503
+    /// `sandbox_unavailable`.
+    pub exec: Option<Arc<dyn crate::exec::ExecPort>>,
     /// Held until the process exits: the single-instance lock (step 3).
     _lock: File,
 }
@@ -243,6 +247,7 @@ async fn boot_locked(
         started_at: now,
         stopped: Arc::new(AtomicBool::new(paths.stopped_file().exists())),
         session_service: None,
+        exec: None,
         _lock: lock,
     })
 }
@@ -904,6 +909,9 @@ impl Booted {
             audit: self.audit.clone(),
             sessions: self.session_service.clone(),
         };
+        let exec = crate::exec::ExecState {
+            exec: self.exec.clone(),
+        };
         let entries: Vec<(&'static endpoints::Endpoint, MethodRouter)> = ENDPOINTS
             .iter()
             .filter_map(|e| {
@@ -911,6 +919,12 @@ impl Booted {
                 let route: MethodRouter = match (method, e.path()) {
                     (_, "/v2/health") => get(health).with_state(health_state.clone()),
                     (_, "/v2/whoami") => get(endpoints::whoami),
+                    (_, "/v2/exec") => {
+                        axum::routing::post(crate::exec::exec).with_state(exec.clone())
+                    }
+                    (_, "/v2/exec/{id}/signal") => {
+                        axum::routing::post(crate::exec::signal).with_state(exec.clone())
+                    }
                     (_, path) if path.starts_with("/v1/tasks") => tasks
                         .iter()
                         .find(|(p, _)| *p == path)
