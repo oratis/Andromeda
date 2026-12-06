@@ -17,6 +17,7 @@ pub mod listen;
 pub mod peer;
 pub mod secrets;
 pub mod startup;
+pub mod supervisor;
 mod wire;
 
 use std::net::SocketAddr;
