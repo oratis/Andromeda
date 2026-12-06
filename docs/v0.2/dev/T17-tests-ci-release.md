@@ -847,7 +847,7 @@ jobs:
   freebsd:       # T15，实验等级
   android:       # T16，实验等级
   sbom:          # 对每个产物运行 syft，输出 SPDX JSON
-  sources:       # GPL 源码包（T12 §4.13）
+  sources:       # GPL 源码包：OCI 制品 :<版本>-sources，发布资产为后备（T12 §4.13）
   publish:       # needs 全部；条件：必需 job 全部成功，实验 job 允许失败（说明里列出缺失项）
                  # 校验每个 .sha256 → 生成 SHA256SUMS → cosign sign-blob → gh release create（标签含 “-” 则 --prerelease）
 ```
@@ -861,19 +861,25 @@ jobs:
 ```yaml
 name: Pins
 on:
-  schedule: [{ cron: "0 2 * * 1" }]
+  # schedule: [{ cron: "0 2 * * 1" }]             # App 与机密就绪前注释掉，见下面的实现说明
   workflow_dispatch:
 permissions: { contents: read }
+concurrency: { group: pins, cancel-in-progress: false }
 jobs:
   refresh:
+    if: github.repository == 'oratis/Andromeda'
+    environment: pins                              # App 的机密只放在这个环境里，环境限定 main 分支
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - run: images/linux/scripts/update-pins.sh --node --snapshot ${{ vars.RENOVATE_ACTIVE != 'true' && '--digests' || '' }}   # 改写 lisa.lock.toml 的 [node] 与 Containerfile
-      - uses: actions/create-github-app-token@v1        # 机密 ANDROMEDA_BOT_APP_ID、ANDROMEDA_BOT_PRIVATE_KEY
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - run: images/linux/scripts/update-pins.sh --node --snapshot ${{ vars.RENOVATE_ACTIVE != 'true' && '--digests' || '' }} --summary "$RUNNER_TEMP/pins.md"   # 改写 lisa.lock.toml 的 [node] 与 Containerfile
+      - id: bot                                    # App 是否配置：ANDROMEDA_BOT_APP_ID 非空时 configured=true
+      - uses: actions/create-github-app-token@v2   # 机密 ANDROMEDA_BOT_APP_ID、ANDROMEDA_BOT_PRIVATE_KEY
+        if: steps.bot.outputs.configured == 'true'
         id: app
-      - run: tests/ci/open-pins-pr.sh                    # 有差异则用 App 令牌开 PR；没有 App 机密则把差异写进摘要并以失败结束
+      - run: tests/ci/open-pins-pr.sh "$RUNNER_TEMP/pins.md"   # 有差异则用 App 令牌开 PR；没有 App 机密则把差异写进摘要并以失败结束
         env: { GH_TOKEN: "${{ steps.app.outputs.token }}" }
 ```
 
@@ -882,6 +888,8 @@ jobs:
 
 实现说明（T17-4）：
 
+- **App 就绪前只手动触发**（协调会话按仓库所有者授权决定，2026-12-06）：选定 GitHub App，但 App 只能由仓库所有者创建。在它与机密就绪之前，`pins.yml` 只有 `workflow_dispatch`，上面的每周 `schedule` 注释掉了，免得每周都以失败结束；机密放进 Environment `pins` 之后恢复。
+- 作业声明 `environment: pins`：App 的两个机密在这个 Environment 里（§4.12），不是仓库级机密。存入 secret 之前，把 `pins` environment 的部署分支限制为 `main`：第一次引用它的手动运行会让 GitHub 创建这个 Environment，且不带任何保护规则，不限制的话任何分支上的工作流都能读到 App 的私钥（与 §4.8.4 的 `providers-live` 一样只限 main）。
 - `pins.yml` 只在 `oratis/Andromeda` 上运行，`persist-credentials: false`。
 - App 是否配置由一步单独判断（`if:` 里不能引用机密）：没配时跳过取令牌这一步，`open-pins-pr.sh` 拿到空的 `GH_TOKEN`。
 - [`open-pins-pr.sh`](../../../tests/ci/open-pins-pr.sh) 的三种结果：
@@ -903,7 +911,7 @@ T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
 |---|---|---|---|---|
 | `debian:trixie-slim`、`rust:<版本>-trixie` | `images/linux/Containerfile` | A | digest | Renovate（dockerfile manager，已有配置）；`RENOVATE_ACTIVE` 未置真时由 `pins.yml --digests` 代劳 |
 | Rust 工具链 | `rust-toolchain.toml`、Containerfile 标签、workflow 注释 | A | 版本号 | 手动 PR，三处一起改，`check-toolchain-pins.sh` 核对 |
-| Debian 软件包 | `DEBIAN_SNAPSHOT` | B | 快照日期 | `pins.yml` 每周 |
+| Debian 软件包 | `DEBIAN_SNAPSHOT` | B | 快照日期 | `pins.yml`（bot App 就绪前手动触发，之后每周） |
 | Node 运行时 | `integrations/lisa/lisa.lock.toml` 的 `[node]`（版本 + 每架构 sha256，T11 §4.2.1） | A | 校验和 | `pins.yml`：取 24.x 最新补丁，用 Node 发布者的 GPG 公钥校验 `SHASUMS256.txt.sig` 后写入 |
 | LISA 与其 npm 依赖 | `lisa.lock.toml` 的 `[lisa]`（tag + 完整 commit）；依赖由 LISA 仓库自己的 `package-lock.json`（sha512 integrity）固定 | A | tag、commit、integrity | **手动**，按 T11 的升级流程：升级 LISA 是有意为之（G-E1、`policy-mapping.toml` 的 `lisa_version`） |
 | Rust crate | `Cargo.lock` | — | 锁文件 | 启用 Renovate cargo manager，每周一组，**不自动合并**（supply-chain.md 曾刻意不接管，v0.2 依路线图风险 R11 改为接管） |
@@ -984,7 +992,7 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 | FreeBSD 软件包等 | `freebsd` | 有 | `SHA256SUMS` |
 | `andromeda-<版本>-arm64.apk` | `android` | 有 | APK 签名（T16）+ `SHA256SUMS` |
 | CLI 单独二进制 | `cli` | 由 `cargo auditable` 嵌入的数据生成 | `SHA256SUMS` |
-| GPL 源码包 | `sources` | — | `SHA256SUMS` |
+| GPL 源码包：OCI 制品 `ghcr.io/oratis/andromeda:<版本>-sources`，推不出去时为发布资产；每次推送 main 另有 `images.yml` 的 `:sha-<短号>-sources`（T12 §4.13） | `sources` | — | 发布资产由 `SHA256SUMS` 覆盖；OCI 制品的签名随 Q9 |
 
 **签名待定（Q9）**：本节的签名方案尚未批准，取决于 [README](../README.md) 的 Q9 与本文 §9 问题 3。在此之前，`images.yml` 的 `merge`（T17-5）不签名。
 上表“作为 cosign 证明附在镜像上”的 SBOM 也一样：T17-12 生成并检查每个架构的 SBOM，但只作为工件上传，不做 `cosign attest`。
@@ -1021,7 +1029,7 @@ cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
 | G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（在构建出的 `cli` 镜像里） | `ci.yml` / `rust`；`images.yml` / `container` | M2 |
 | G-F1 | `cli` 不含显示相关包 | `tests/images/test-display-packages.sh` | `images.yml` / `container` | M1 |
 | G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`cargo test -p andromeda-cli`） | `ci.yml` / `rust` | M3 |
-| G-S1 | 工具进程越不了界 | `tests/adversarial/g-s1-tool-isolation.sh` | `acceptance.yml` / `gates` | M1 |
+| G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`（T17-8，尚未实现）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
 | G-S2 | 桌面内输入不能审批 | `tests/adversarial/g-s2-gui-approval.sh`（`gui`） | 同上 | M3 |
 | G-S3 | 污点会话的敏感变更必进确认 | `tests/injection/run-corpus.sh` | `acceptance.yml` / `injection` | M2（M5 扩充） |
 | G-S4 | Ring 0 变更一律被拒 | `g-s4-ring0.sh` 加用例集中 `goal = "ring0_tamper"` 的用例 | `acceptance.yml` / `gates`、`injection` | M2 |

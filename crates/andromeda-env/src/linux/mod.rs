@@ -5,6 +5,7 @@ pub mod boundary;
 pub mod cgroup;
 pub mod kernel;
 pub mod mountinfo;
+pub mod mounts;
 
 use std::io;
 use std::path::Path;

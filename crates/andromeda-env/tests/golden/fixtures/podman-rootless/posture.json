@@ -1,0 +1,42 @@
+{
+  "kind": "disposable",
+  "boundary": "container",
+  "principal_separation": "full",
+  "egress_control": "cooperative",
+  "sandbox_backend": "linux-landlock",
+  "sandbox_features": [
+    {
+      "feature": "uid_separation"
+    },
+    {
+      "feature": "no_new_privs"
+    },
+    {
+      "feature": "rlimits"
+    },
+    {
+      "feature": "landlock",
+      "abi": 6
+    },
+    {
+      "feature": "seccomp"
+    },
+    {
+      "feature": "personal_data_hidden"
+    }
+  ],
+  "personal_mounts": [],
+  "cpu_limit_millis": 2000,
+  "memory_limit_bytes": 6442450944,
+  "degraded": [
+    {
+      "code": "cgroup_not_delegated",
+      "message": "cgroups are not delegated; per-command memory and process limits fall back to rlimits"
+    },
+    {
+      "code": "egress_not_enforced",
+      "message": "Egress control is cooperative only; add CAP_NET_ADMIN for kernel enforcement"
+    }
+  ],
+  "determined_at": "2026-12-03T15:00:02Z"
+}

@@ -92,6 +92,7 @@ fn applied(request: &SpawnRequest) -> Applied {
         }),
         cgroup: true,
         hidden_ok: true,
+        caps: Vec::new(),
     }
 }
 
@@ -492,6 +493,7 @@ async fn world_custom(
         tool_account: "agent".into(),
         tool_home: root.join("ws/.home"),
         kernel_uid: 950,
+        egress: None,
     };
     let mut config = config;
     edit(&mut config);
@@ -575,6 +577,7 @@ fn authorize(w: &World, action: &Action, decided_at: DateTime<Utc>) -> (SessionI
             posture_digest: w.ctx.posture_digest(),
             consumed_by: None,
             granted_personal: vec![],
+            egress_hosts: vec!["registry.npmjs.org".into()],
         },
     );
     ids
@@ -922,6 +925,7 @@ fn config_like(w: &World) -> ExecConfig {
         tool_account: "agent".into(),
         tool_home: w.root.join("ws/.home"),
         kernel_uid: 950,
+        egress: None,
     }
 }
 
@@ -1965,5 +1969,652 @@ async fn a_personal_posture_without_mounts_starts_without_hiding() {
         };
         assert!(!attestation.features.contains(&hidden));
         assert_eq!(last_exit(&events).exit_code, Some(0));
+    }
+}
+
+/// `allowlist` and `full` executions get a proxy credential of their own:
+/// the envelope's hosts for an authorized `allowlist`, any host for
+/// `full`; it is void once the process ends (T06 §4.9.3).
+#[tokio::test]
+async fn proxied_executions_get_a_credential_that_dies_with_them() {
+    use andromeda_executor::egress::{CredentialTable, EgressGrant};
+    let table = Arc::new(CredentialTable::default());
+    let shared = Arc::clone(&table);
+    let w = world_custom(8, None, move |c| {
+        c.egress = Some(andromeda_executor::service::EgressConfig {
+            credentials: shared,
+            listen: "127.0.0.1:7780".parse().unwrap(),
+        });
+    })
+    .await;
+    let mut action = execute(&w, "sleep", &[]);
+    if let Action::Execute { network, .. } = &mut action {
+        *network = NetworkNeed::Allowlist;
+    }
+    let ids = authorize(&w, &action, Utc::now());
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            request(action, Some(ids)),
+        )
+        .await
+        .unwrap();
+    while !matches!(stream.events.recv().await, Some(ExecEvent::Started { .. })) {}
+    let spawned = w.backend.spawned.lock().unwrap().last().cloned().unwrap();
+    let url = spawned.env["HTTPS_PROXY"].clone();
+    assert_eq!(spawned.env["http_proxy"], url);
+    let rest = url.strip_prefix("http://").unwrap();
+    let (user, rest) = rest.split_once(':').unwrap();
+    let (password, listen) = rest.split_once('@').unwrap();
+    assert_eq!(
+        (user, listen),
+        (
+            format!("exec-{}", spawned.spawn_id).as_str(),
+            "127.0.0.1:7780"
+        )
+    );
+    let holder = table.authenticate(user, password).unwrap();
+    assert_eq!(
+        holder.grant,
+        EgressGrant::Hosts(vec!["registry.npmjs.org".into()])
+    );
+    w.service
+        .signal(
+            spawned.spawn_id,
+            Principal::Harness,
+            Signal::Term,
+            SignalTarget::Group,
+        )
+        .await
+        .unwrap();
+    collect(&mut stream).await;
+    assert!(table.authenticate(user, password).is_none());
+    let finished = w
+        .audit
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| e.kind == "exec.finished")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        finished.data["egress"],
+        serde_json::json!({"connections": 0, "bytes": 0, "denied": 0})
+    );
+    // `exec.started` counts the snapshot's hosts (#158 review: always 0).
+    let started = w.audit.events.lock().unwrap()[0].clone();
+    assert_eq!(started.data["network"]["allow_hosts"], serde_json::json!(1));
+
+    // `none` gets no proxy variables; `full` gets a credential for any host.
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &[]), None),
+        )
+        .await
+        .unwrap();
+    collect(&mut stream).await;
+    let spawned = w.backend.spawned.lock().unwrap().last().cloned().unwrap();
+    assert!(!spawned.env.contains_key("HTTPS_PROXY"));
+}
+
+/// The #158 review, minor 3: `full` gets a credential for any host and an
+/// operator's `allowlist` one decided live; a start refused after its
+/// credential was issued (the call was consumed in the meantime) leaves no
+/// live credential behind.
+#[tokio::test]
+async fn credentials_follow_the_need_and_die_with_a_refused_start() {
+    use andromeda_executor::egress::{CredentialTable, EgressGrant};
+    let table = Arc::new(CredentialTable::default());
+    let shared = Arc::clone(&table);
+    let w = world_custom(8, None, move |c| {
+        c.egress = Some(andromeda_executor::service::EgressConfig {
+            credentials: shared,
+            listen: "127.0.0.1:7780".parse().unwrap(),
+        });
+    })
+    .await;
+    for (need, grant, allow_hosts) in [
+        (NetworkNeed::Full, EgressGrant::Any, serde_json::Value::Null),
+        (
+            NetworkNeed::Allowlist,
+            EgressGrant::Live,
+            serde_json::Value::Null,
+        ),
+    ] {
+        let mut action = execute(&w, "sleep", &[]);
+        if let Action::Execute { network, .. } = &mut action {
+            *network = need;
+        }
+        let mut stream = w
+            .service
+            .start(ExecOrigin::Operator, request(action, None))
+            .await
+            .unwrap();
+        while !matches!(stream.events.recv().await, Some(ExecEvent::Started { .. })) {}
+        let spawned = w.backend.spawned.lock().unwrap().last().cloned().unwrap();
+        let url = spawned.env["HTTPS_PROXY"].clone();
+        let rest = url.strip_prefix("http://").unwrap();
+        let (user, rest) = rest.split_once(':').unwrap();
+        let (password, _) = rest.split_once('@').unwrap();
+        assert_eq!(table.authenticate(user, password).unwrap().grant, grant);
+        let started = w
+            .audit
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|e| e.kind == "exec.started")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            started.data["network"]["allow_hosts"], allow_hosts,
+            "{need:?}"
+        );
+        w.service
+            .signal(
+                spawned.spawn_id,
+                Principal::Operator,
+                Signal::Term,
+                SignalTarget::Group,
+            )
+            .await
+            .unwrap();
+        collect(&mut stream).await;
+        assert!(table.authenticate(user, password).is_none(), "{need:?}");
+    }
+    assert_eq!(table.live_count(), 0);
+
+    let mut action = execute(&w, "sleep", &[]);
+    if let Action::Execute { network, .. } = &mut action {
+        *network = NetworkNeed::Allowlist;
+    }
+    let ids = authorize(&w, &action, Utc::now());
+    w.calls.steal.store(true, Ordering::SeqCst);
+    let refused = w
+        .service
+        .start(
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            request(action, Some(ids)),
+        )
+        .await;
+    w.calls.steal.store(false, Ordering::SeqCst);
+    assert!(refused.is_err());
+    assert_eq!(table.live_count(), 0, "the issued credential was revoked");
+}
+
+/// A8, second half (T06 §6; untested until the #159 review): a `cwd` that
+/// is a link in the workspace to `LISA_HOME` or the kernel directory is
+/// resolved first and refused as outside the profile (400), like the
+/// directory itself.
+#[tokio::test]
+async fn a_cwd_linked_into_a_deny_root_is_refused() {
+    let w = world().await;
+    std::fs::create_dir_all(w.root.join("home/lisa")).unwrap();
+    for (link, target) in [("l", "home/lisa"), ("k", "home/kernel")] {
+        let at = w.root.join("ws/app").join(link);
+        std::os::unix::fs::symlink(w.root.join(target), &at).unwrap();
+        let mut action = execute(&w, "pwd", &[]);
+        if let Action::Execute { cwd, .. } = &mut action {
+            *cwd = at;
+        }
+        let refused = w
+            .service
+            .start(ExecOrigin::Operator, request(action, None))
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(&refused, andromeda_executor::ExecError::BadRequest(m) if m.contains("outside the profile")),
+            "{link}: {refused:?}"
+        );
+    }
+    assert!(w.backend.spawned.lock().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The root apt channel (T06 §4.4.3)
+// ---------------------------------------------------------------------------
+
+mod apt {
+    use super::*;
+    use andromeda_executor::api::AptEvent;
+    use andromeda_executor::egress::{CredentialTable, EgressStats};
+    use andromeda_executor::proto::{
+        AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest,
+        PackageManagerMode, PackageManagerReport,
+    };
+    use andromeda_executor::service::{AptDiff, AptRun, EgressConfig, PackageEgress};
+
+    /// Plays the helper for apt runs: every phase of the operation runs as
+    /// promised (or, for `weak`, without its capability record).
+    struct AptBackend {
+        report: PackageManagerReport,
+        weak: bool,
+        requests: Mutex<Vec<AptRequest>>,
+        /// Whether the credential still authenticated when the install
+        /// phase was reported.
+        live_at_install: Arc<Mutex<Option<bool>>>,
+        table: Arc<CredentialTable>,
+    }
+
+    fn apt_applied(request: &AptRequest, weak: bool) -> Box<Applied> {
+        Box::new(Applied {
+            spawn_id: request.spawn_id,
+            launch_digest: request.launch_digest().unwrap(),
+            program_resolved: "/usr/bin/apt-get".into(),
+            uid: 0,
+            gid: 0,
+            groups: vec![],
+            no_new_privs: true,
+            rlimits: AppliedRlimits {
+                core: 0,
+                nofile: 65536,
+                cpu: None,
+                nproc: None,
+                address_space: None,
+            },
+            landlock: AppliedLandlock {
+                status: LandlockStatus::FullyEnforced,
+                abi: Some(6),
+                rules: 1,
+                net: true,
+                scopes: vec![],
+                skipped: vec![],
+            },
+            seccomp: Some(AppliedSeccomp {
+                policy: "package-manager".into(),
+                inet: InetRule::DenyDgramRaw,
+            }),
+            cgroup: true,
+            hidden_ok: true,
+            caps: if weak {
+                vec![]
+            } else {
+                ["chown", "dac_override", "fowner", "fsetid", "setfcap"]
+                    .map(str::to_owned)
+                    .to_vec()
+            },
+        })
+    }
+
+    fn authenticates(table: &CredentialTable, request: &AptRequest) -> bool {
+        let Some(url) = &request.proxy else {
+            return false;
+        };
+        let rest = url.strip_prefix("http://").unwrap();
+        let (user, rest) = rest.split_once(':').unwrap();
+        let (password, _) = rest.split_once('@').unwrap();
+        table.authenticate(user, password).is_some()
+    }
+
+    impl SandboxBackend for AptBackend {
+        fn name(&self) -> String {
+            "linux-landlock".into()
+        }
+        fn capabilities(&self) -> Option<HelperCapabilities> {
+            let mut caps = capabilities();
+            caps.root_package_manager = self.report;
+            Some(caps)
+        }
+        fn spawn(&self, _: SpawnRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
+            Box::pin(async { Err(BackendError::Unavailable) })
+        }
+        fn apt(&self, request: AptRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
+            self.requests.lock().unwrap().push(request.clone());
+            let (event_tx, events) = mpsc::channel(32);
+            let (control, control_rx) = mpsc::channel::<ProcessControl>(32);
+            let (weak, table, live) = (
+                self.weak,
+                Arc::clone(&self.table),
+                Arc::clone(&self.live_at_install),
+            );
+            tokio::spawn(async move {
+                let _control_rx = control_rx;
+                let phases: &[AptPhase] = match request.operation {
+                    AptOperation::Update => &[AptPhase::Update],
+                    AptOperation::Install => {
+                        &[AptPhase::Download, AptPhase::Preflight, AptPhase::Install]
+                    }
+                    AptOperation::Remove => &[AptPhase::Remove],
+                };
+                for phase in phases {
+                    if *phase == AptPhase::Install {
+                        // The service has seen `preflight` by now.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        *live.lock().unwrap() = Some(authenticates(&table, &request));
+                    }
+                    let _ = event_tx
+                        .send(ProcessEvent::AptPhase(AptPhaseStarted {
+                            spawn_id: request.spawn_id,
+                            phase: *phase,
+                            pid: 77,
+                            applied: apt_applied(&request, weak),
+                        }))
+                        .await;
+                }
+                let _ = event_tx
+                    .send(ProcessEvent::Stdout(b"Setting up jq\n".to_vec()))
+                    .await;
+                let _ = event_tx
+                    .send(ProcessEvent::AptDone(Box::new(AptDone {
+                        spawn_id: request.spawn_id,
+                        outcome: AptOutcome::Succeeded,
+                        phase: phases.last().copied(),
+                        exit_code: Some(0),
+                        signal: None,
+                        usage: ExitUsage {
+                            cpu_user_ms: None,
+                            cpu_sys_ms: None,
+                            memory_peak_bytes: None,
+                        },
+                        oom_kill: false,
+                        leftovers_killed: 0,
+                        backstop: false,
+                        refused: vec![],
+                        integrity: vec![],
+                        audited: vec![],
+                        new_privileged: vec![],
+                        inventory_truncated: false,
+                        error: None,
+                    })))
+                    .await;
+            });
+            Box::pin(async move { Ok(ProcessConnection { events, control }) })
+        }
+        fn attach(&self, _: SpawnId) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
+            Box::pin(async { Err(BackendError::Unavailable) })
+        }
+        fn list(&self) -> BoxFut<'_, Result<Vec<LiveSpawn>, BackendError>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn kill_all(
+            &self,
+            _: Vec<Account>,
+            _: bool,
+        ) -> BoxFut<'_, Result<KillAllOk, BackendError>> {
+            Box::pin(async { Err(BackendError::Unavailable) })
+        }
+        fn unblock(&self, _: Vec<Account>) -> BoxFut<'_, Result<(), BackendError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn subscribe(&self) -> broadcast::Receiver<ControlEvent> {
+            broadcast::channel(1).1
+        }
+    }
+
+    struct AptWorld {
+        w: World,
+        backend: Arc<AptBackend>,
+    }
+
+    async fn apt_world(mode: PackageManagerMode, available: bool, egress: bool) -> AptWorld {
+        apt_world_weak(mode, available, egress, false).await
+    }
+
+    async fn apt_world_weak(
+        mode: PackageManagerMode,
+        available: bool,
+        egress: bool,
+        weak: bool,
+    ) -> AptWorld {
+        let table = Arc::new(CredentialTable::default());
+        let config_table = Arc::clone(&table);
+        let w = world_custom(8, None, move |c| {
+            if egress {
+                c.egress = Some(EgressConfig {
+                    credentials: config_table,
+                    listen: "127.0.0.1:7780".parse().unwrap(),
+                });
+            }
+        })
+        .await;
+        let backend = Arc::new(AptBackend {
+            report: PackageManagerReport {
+                mode,
+                available,
+                withdrawn: None,
+            },
+            weak,
+            requests: Mutex::new(vec![]),
+            live_at_install: Arc::new(Mutex::new(None)),
+            table,
+        });
+        w.service.replace_backend(backend.clone());
+        AptWorld { w, backend }
+    }
+
+    fn os_packages() -> PackageEgress {
+        PackageEgress {
+            hosts: vec!["deb.debian.org".into(), "security.debian.org".into()],
+            ports: vec![80, 443],
+        }
+    }
+
+    fn run(operation: AptOperation, packages: &[&str], approved: AptDiff) -> AptRun {
+        AptRun {
+            operation,
+            packages: packages.iter().map(|p| (*p).to_owned()).collect(),
+            approved,
+            egress: os_packages(),
+            wall_seconds: 900,
+        }
+    }
+
+    fn diff(install: &[&str], remove: &[&str]) -> AptDiff {
+        AptDiff {
+            install: install.iter().map(|p| (*p).to_owned()).collect(),
+            remove: remove.iter().map(|p| (*p).to_owned()).collect(),
+            change: "chg-0007".into(),
+            generation: 7,
+        }
+    }
+
+    async fn events(stream: &mut andromeda_executor::service::AptStream) -> Vec<AptEvent> {
+        let mut out = Vec::new();
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(10), stream.events.recv())
+            .await
+            .unwrap()
+        {
+            let last = matches!(event, AptEvent::Exit(_));
+            out.push(event);
+            if last {
+                break;
+            }
+        }
+        out
+    }
+
+    /// The gating rule of T06 §4.4.3: `auto` follows the posture, `on`
+    /// does not, `off` and an unavailable channel refuse with their own
+    /// code; `privileged_executor()` says the same.
+    #[tokio::test]
+    async fn runs_follow_the_mode_and_the_posture() {
+        let install = run(AptOperation::Install, &["jq"], diff(&["jq"], &[]));
+        let personal = posture(&[PathBuf::from("/home/alice")]);
+
+        let a = apt_world(PackageManagerMode::Auto, true, true).await;
+        assert!(a.w.service.privileged_executor());
+        assert!(a.w.service.apt(&install).is_ok());
+        *a.w.ctx.posture.lock().unwrap() = personal.clone();
+        assert!(!a.w.service.privileged_executor());
+        let err = a.w.service.apt(&install).unwrap_err();
+        assert!(matches!(err, ExecError::PostureViolation(_)), "{err}");
+        assert_eq!(err.body().error, "posture_violation");
+
+        let on = apt_world(PackageManagerMode::On, true, true).await;
+        *on.w.ctx.posture.lock().unwrap() = personal;
+        assert!(on.w.service.privileged_executor());
+        let mut stream = on.w.service.apt(&install).unwrap();
+        events(&mut stream).await;
+        // The posture's personal mounts are hidden from the run.
+        assert_eq!(
+            on.backend.requests.lock().unwrap()[0].hidden_paths,
+            [PathBuf::from("/home/alice")]
+        );
+
+        for (mode, available) in [
+            (PackageManagerMode::Off, false),
+            (PackageManagerMode::On, false),
+            (PackageManagerMode::Auto, false),
+        ] {
+            let x = apt_world(mode, available, true).await;
+            assert!(!x.w.service.privileged_executor());
+            let err = x.w.service.apt(&install).unwrap_err();
+            assert!(matches!(err, ExecError::PackageManagerUnavailable), "{err}");
+            assert_eq!(
+                (err.status(), err.body().error.as_str()),
+                (503, "package_manager_unavailable")
+            );
+        }
+        // Without the proxy only `remove` can run.
+        let x = apt_world(PackageManagerMode::On, true, false).await;
+        assert!(matches!(
+            x.w.service.apt(&install),
+            Err(ExecError::PackageManagerUnavailable)
+        ));
+        assert!(
+            x.w.service
+                .apt(&run(AptOperation::Remove, &["jq"], diff(&[], &["jq"])))
+                .is_ok()
+        );
+    }
+
+    /// Names must be exactly the approved change for that operation.
+    #[tokio::test]
+    async fn only_the_approved_names_run() {
+        let a = apt_world(PackageManagerMode::On, true, true).await;
+        for bad in [
+            run(AptOperation::Install, &["jq"], diff(&["jq", "curl"], &[])),
+            run(AptOperation::Install, &["jq", "curl"], diff(&["jq"], &[])),
+            run(AptOperation::Install, &["jq", "jq"], diff(&["jq"], &[])),
+            run(AptOperation::Install, &["jq"], diff(&[], &["jq"])),
+            run(AptOperation::Remove, &["jq"], diff(&["jq"], &[])),
+            run(AptOperation::Update, &["jq"], diff(&["jq"], &[])),
+            run(AptOperation::Install, &["jq-"], diff(&["jq-"], &[])),
+        ] {
+            let err = a.w.service.apt(&bad).unwrap_err();
+            assert!(matches!(err, ExecError::BadRequest(_)), "{bad:?}: {err}");
+        }
+        assert!(a.backend.requests.lock().unwrap().is_empty());
+        let mut stream =
+            a.w.service
+                .apt(&run(
+                    AptOperation::Install,
+                    &["curl", "jq"],
+                    diff(&["jq", "curl"], &["vim"]),
+                ))
+                .unwrap();
+        events(&mut stream).await;
+    }
+
+    /// A run streams its phases and output, is audited like `exec.*`, and
+    /// its credential (`apt-<id>`, the `os_packages` hosts and ports) reaches
+    /// apt only through the request's proxy and dies before the install
+    /// phase.
+    #[tokio::test]
+    async fn a_run_streams_is_audited_and_revokes_its_credential() {
+        let a = apt_world(PackageManagerMode::Auto, true, true).await;
+        let mut stream =
+            a.w.service
+                .apt(&run(AptOperation::Install, &["jq"], diff(&["jq"], &[])))
+                .unwrap();
+        let id = stream.id;
+        let got = events(&mut stream).await;
+        let kinds: Vec<String> = got
+            .iter()
+            .map(|e| {
+                serde_json::to_value(e).unwrap()["event"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["accepted", "phase", "phase", "phase", "stdout", "exit"]
+        );
+        let AptEvent::Exit(exit) = got.last().unwrap() else {
+            panic!()
+        };
+        assert_eq!(exit.outcome, AptOutcome::Succeeded);
+        assert!(exit.audit_seq.is_some());
+        let request = a.backend.requests.lock().unwrap()[0].clone();
+        assert_eq!(request.spawn_id, id);
+        let proxy = request.proxy.clone().unwrap();
+        assert!(
+            proxy.starts_with(&format!("http://apt-{id}:")) && proxy.ends_with("@127.0.0.1:7780"),
+            "{proxy}"
+        );
+        assert_eq!(*a.backend.live_at_install.lock().unwrap(), Some(false));
+        assert!(!authenticates(&a.backend.table, &request));
+        let audit = a.w.audit.events.lock().unwrap().clone();
+        let started = audit.iter().find(|e| e.kind == "exec.started").unwrap();
+        let finished = audit.iter().find(|e| e.kind == "exec.finished").unwrap();
+        for record in [started, finished] {
+            assert_eq!(record.principal, Principal::Kernel);
+            assert_eq!(record.data["kind"], "apt");
+            assert_eq!(record.data["origin"], "kernel");
+            assert_eq!(record.data["exec"], serde_json::json!(id));
+            // The approval the run carries out (#187 review).
+            assert_eq!(
+                record.data["approval"],
+                serde_json::json!({"change": "chg-0007", "generation": 7})
+            );
+        }
+        assert_eq!(started.data["packages"], serde_json::json!(["jq"]));
+        assert_eq!(finished.data["outcome"], "succeeded");
+        assert_eq!(
+            serde_json::from_value::<EgressStats>(finished.data["egress"].clone()).unwrap(),
+            EgressStats::default()
+        );
+        // One run at a time.
+        let again =
+            a.w.service
+                .apt(&run(AptOperation::Install, &["jq"], diff(&["jq"], &[])));
+        assert!(again.is_ok(), "the first run has ended");
+    }
+
+    /// The #187 review, minor 8: an install or remove that names no
+    /// approved change is refused before anything runs.
+    #[tokio::test]
+    async fn an_install_without_its_approval_is_refused() {
+        let a = apt_world(PackageManagerMode::On, true, true).await;
+        let mut approved = diff(&["jq"], &[]);
+        approved.change.clear();
+        let refused =
+            a.w.service
+                .apt(&run(AptOperation::Install, &["jq"], approved))
+                .map(|_| ())
+                .unwrap_err();
+        assert!(matches!(refused, ExecError::BadRequest(_)), "{refused:?}");
+        assert!(a.backend.requests.lock().unwrap().is_empty());
+    }
+
+    /// A phase that did not run as the channel promises ends the run.
+    #[tokio::test]
+    async fn a_phase_without_its_restrictions_ends_the_run() {
+        let a = apt_world_weak(PackageManagerMode::On, true, true, true).await;
+        let mut stream =
+            a.w.service
+                .apt(&run(AptOperation::Update, &[], diff(&[], &[])))
+                .unwrap();
+        let got = events(&mut stream).await;
+        let AptEvent::Exit(exit) = got.last().unwrap() else {
+            panic!()
+        };
+        assert_eq!(exit.outcome, AptOutcome::Failed);
+        assert_eq!(exit.error.as_ref().unwrap().code, "attestation_mismatch");
+        assert!(!got.iter().any(|e| matches!(e, AptEvent::Phase { .. })));
     }
 }

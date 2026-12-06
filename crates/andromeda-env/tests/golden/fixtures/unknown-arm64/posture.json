@@ -1,0 +1,42 @@
+{
+  "kind": "personal",
+  "boundary": "unknown",
+  "principal_separation": "full",
+  "egress_control": "enforced",
+  "sandbox_backend": "linux-landlock",
+  "sandbox_features": [
+    {
+      "feature": "uid_separation"
+    },
+    {
+      "feature": "no_new_privs"
+    },
+    {
+      "feature": "rlimits"
+    },
+    {
+      "feature": "cgroup_limits"
+    },
+    {
+      "feature": "landlock",
+      "abi": 6
+    },
+    {
+      "feature": "seccomp"
+    }
+  ],
+  "personal_mounts": [],
+  "cpu_limit_millis": 4000,
+  "memory_limit_bytes": 8192000000,
+  "degraded": [
+    {
+      "code": "boundary_unknown",
+      "message": "No outer boundary could be proven; commands will be refused"
+    },
+    {
+      "code": "personal_data_unhidden",
+      "message": "Personal data may be visible to tools: it is not known to be hidden"
+    }
+  ],
+  "determined_at": "2026-12-03T15:00:02Z"
+}

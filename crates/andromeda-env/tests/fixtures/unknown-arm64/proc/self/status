@@ -1,0 +1,8 @@
+Name:	andromedad
+Umask:	0022
+State:	S (sleeping)
+Uid:	950	950	950	950
+Gid:	950	950	950	950
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	1
