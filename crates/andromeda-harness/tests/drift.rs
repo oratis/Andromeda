@@ -1040,7 +1040,10 @@ fn a_pending_journal_stops_the_drift_scan_until_recovery() {
     ));
     assert!(pending(repair_view(&home.store, &home.layout).unwrap_err()));
     assert_eq!(fs::read(home.lisa("mcp.json")).unwrap(), b"{\"half\":1}\n");
+    // `to` is current: an activation, whose journal stays until the caller
+    // records it (#243 re-review).
     recover(&home.store, &home.layout, &NoPackages).unwrap();
+    acknowledge(&home.layout, &change).unwrap();
     assert!(home.scan().is_empty());
     assert_eq!(fs::read(home.lisa("mcp.json")).unwrap(), b"{}\n");
 }

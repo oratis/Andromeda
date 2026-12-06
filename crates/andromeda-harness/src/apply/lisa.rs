@@ -342,7 +342,19 @@ fn remove_entry(parent: &OwnedFd, name: &str, path: &str) -> Result<(), LisaErro
         path: path.to_owned(),
         why: "has a NUL byte".into(),
     })?;
-    remove_tree(parent, &name, path)
+    remove_tree(parent, &name, path, Closed::MoveAside)
+}
+
+/// What [`remove_tree`] does with a directory the kernel account cannot
+/// empty.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Closed {
+    /// Move it aside (the apply's undo and recovery, which must free the
+    /// name: #243 re-review).
+    MoveAside,
+    /// Fail (a drift revert: what is moved aside would be drift again, so
+    /// the failure is what the daemon escalates, §4.9).
+    Fail,
 }
 
 /// How many names one read of a directory takes while it is emptied.
@@ -358,20 +370,22 @@ const REMOVE_BATCH: usize = 1024;
 /// - names are read [`REMOVE_BATCH`] at a time, raw (a name that is not
 ///   UTF-8 is removed like any other).
 ///
-/// A directory the kernel account does not own or cannot list (`lisa`
-/// closed it: 0700, 0000), or one that is not empty at the end (`lisa`
-/// added an entry meanwhile, or something below was moved aside), is not
-/// recursed into but moved aside in the directory that holds it, which is
-/// the kernel account's ([`move_aside`], #243 re-review: recursing into one
-/// failed with `EACCES`, and every undo and recovery after it).
+/// With [`Closed::MoveAside`], a directory the kernel account does not own
+/// or cannot list (`lisa` closed it: 0700, 0000), or one that is not empty
+/// at the end (`lisa` added an entry meanwhile, or something below was
+/// moved aside), is not recursed into but moved aside in the directory that
+/// holds it, which is the kernel account's ([`move_aside`], #243 re-review:
+/// recursing into one failed with `EACCES`, and every undo and recovery
+/// after it). With [`Closed::Fail`] that is an error.
 ///
 /// A temporary name left by a crash (`.andromeda-removing-*`) is drift the
 /// next scan reports.
-fn remove_tree(parent: &OwnedFd, name: &CStr, path: &str) -> Result<(), LisaError> {
+fn remove_tree(parent: &OwnedFd, name: &CStr, path: &str, closed: Closed) -> Result<(), LisaError> {
     let mut remover = Remover {
         top: parent,
         parked: Vec::new(),
         count: 0,
+        closed,
     };
     remover.remove(parent, name, path, 0)?;
     while let Some(parked) = remover.parked.pop() {
@@ -385,6 +399,7 @@ struct Remover<'a> {
     /// Directories moved up into `top`, still to be removed.
     parked: Vec<CString>,
     count: u64,
+    closed: Closed,
 }
 
 impl Remover<'_> {
@@ -429,12 +444,15 @@ impl Remover<'_> {
                     Err(err) => Err(io_err(path)(err)),
                 };
             }
-            Err(err) if denied(err) => return move_aside(dir, name, path),
+            Err(err) if denied(err) && self.closed == Closed::MoveAside => {
+                return move_aside(dir, name, path);
+            }
             Err(err) => return Err(io_err(path)(err)),
         };
         // Only the kernel account's own directory is entered.
-        if rustix::fs::fstat(&sub).map_err(io_err(path))?.st_uid
-            != rustix::process::geteuid().as_raw()
+        if self.closed == Closed::MoveAside
+            && rustix::fs::fstat(&sub).map_err(io_err(path))?.st_uid
+                != rustix::process::geteuid().as_raw()
         {
             drop(sub);
             return move_aside(dir, name, path);
@@ -445,7 +463,7 @@ impl Remover<'_> {
         loop {
             let (batch, _) = match raw_names(&sub, REMOVE_BATCH) {
                 Ok(read) => read,
-                Err(err) if denied(err) => {
+                Err(err) if denied(err) && self.closed == Closed::MoveAside => {
                     drop(sub);
                     return move_aside(dir, name, path);
                 }
@@ -455,7 +473,8 @@ impl Remover<'_> {
             let batch: Vec<CString> = batch
                 .into_iter()
                 .filter(|child| {
-                    let aside = child.to_bytes().starts_with(ASIDE.as_bytes());
+                    let aside = self.closed == Closed::MoveAside
+                        && child.to_bytes().starts_with(ASIDE.as_bytes());
                     seen_aside |= aside;
                     !aside
                 })
@@ -473,7 +492,9 @@ impl Remover<'_> {
             Ok(()) | Err(Errno::NOENT) => Ok(()),
             // Not empty: something was moved aside in it, or `lisa` added
             // an entry meanwhile. The whole directory goes aside.
-            Err(Errno::NOTEMPTY | Errno::EXIST) => move_aside(dir, name, path),
+            Err(Errno::NOTEMPTY | Errno::EXIST) if self.closed == Closed::MoveAside => {
+                move_aside(dir, name, path)
+            }
             Err(err) => Err(io_err(path)(err)),
         }
     }
@@ -1081,7 +1102,7 @@ pub(crate) fn remove_any(root: &Path, path: &str) -> Result<(), LisaError> {
         path: path.to_owned(),
         why: "has a NUL byte".into(),
     })?;
-    remove_tree(walk.parent(), &name, path)?;
+    remove_tree(walk.parent(), &name, path, Closed::Fail)?;
     rustix::fs::fsync(walk.parent()).map_err(io_err(path))?;
     remove_empty_parents(&walk)
 }
