@@ -8,6 +8,11 @@
 //! back the upstream permits, records the usage in the [`UsageLedger`]
 //! (G16) and, once the ledger has it, the request's in-flight count.
 //!
+//! The tap finishes inside the body's `poll_frame` or its `Drop`, where
+//! nothing may block or be spawned: it only sends the record down a
+//! channel. One settling task, started with the first request, takes it
+//! from there and gives each record to the ledger in a task of its own.
+//!
 //! Only requests without a session (mode B, §4.7) exist until T05-16
 //! reads `X-Andromeda-Session`: a request that carries one is refused
 //! rather than counted as unattributed, which a wrong header must never
@@ -23,13 +28,14 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, Once, PoisonError, RwLock};
 use std::time::Duration;
 
 use andromeda_core::{ProviderId, Usage};
 use chrono::{DateTime, Utc};
 use http::{HeaderValue, Response};
 use thiserror::Error;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
@@ -112,6 +118,18 @@ pub struct Metering {
     global: Arc<Semaphore>,
     providers: Mutex<HashMap<ProviderId, (u32, Arc<Semaphore>)>>,
     clock: Arc<Clock>,
+    /// Finished requests on their way to the ledger.
+    settled: UnboundedSender<Settled>,
+    /// Taken by the settling task when the first request starts it.
+    settling: Mutex<Option<UnboundedReceiver<Settled>>>,
+    started: Once,
+}
+
+/// A finished request for the ledger, with the in-flight count it gives
+/// back once the ledger has it.
+struct Settled {
+    record: ModelUsageRecord,
+    in_flight: InFlight,
 }
 
 /// What G10–G13 hand to G16.
@@ -132,6 +150,7 @@ impl Metering {
         budgets: Budgets,
         config: &GatewayConfig,
     ) -> Self {
+        let (settled, settling) = unbounded_channel();
         Self {
             inner,
             ledger,
@@ -142,7 +161,42 @@ impl Metering {
             global: Arc::new(Semaphore::new(config.max_upstream_concurrency as usize)),
             providers: Mutex::default(),
             clock: Arc::new(Utc::now),
+            settled,
+            settling: Mutex::new(Some(settling)),
+            started: Once::new(),
         }
+    }
+
+    /// Starts the settling task, once, on the runtime that serves requests.
+    fn start_settling(&self) {
+        self.started.call_once(|| {
+            let Some(mut settling) = self
+                .settling
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            else {
+                return;
+            };
+            let ledger = Arc::clone(&self.ledger);
+            let ledger_failed = Arc::clone(&self.ledger_failed);
+            tokio::spawn(async move {
+                while let Some(Settled { record, in_flight }) = settling.recv().await {
+                    let ledger = Arc::clone(&ledger);
+                    let ledger_failed = Arc::clone(&ledger_failed);
+                    // Concurrently: a ledger that batches its writes must
+                    // not hold up the requests behind this one.
+                    tokio::spawn(async move {
+                        if ledger.record_model(record).await.is_err() {
+                            ledger_failed.store(true, Ordering::SeqCst);
+                        }
+                        // Only now does the request leave the in-flight
+                        // counts: until the ledger counts it, they do.
+                        drop(in_flight);
+                    });
+                }
+            });
+        });
     }
 
     #[must_use]
@@ -173,6 +227,7 @@ impl Metering {
     }
 
     async fn meter(&self, admitted: Admitted) -> Response<GatewayBody> {
+        self.start_settling();
         let request_id = Uuid::new_v4();
         match self.admit(&admitted).await {
             Ok(charge) => self.send(admitted, request_id, charge).await,
@@ -292,10 +347,9 @@ impl Metering {
             provider: admitted.provider.id.clone(),
             model: admitted.prepared.model.clone(),
             charge,
-            ledger: Arc::clone(&self.ledger),
+            settled: self.settled.clone(),
             ledger_failed: Arc::clone(&self.ledger_failed),
             clock: Arc::clone(&self.clock),
-            runtime: tokio::runtime::Handle::current(),
         };
         let make_tap: MakeTap = Box::new(move |request| {
             Box::new(UsageTap::for_request(
@@ -325,10 +379,9 @@ struct Settle {
     provider: ProviderId,
     model: Option<String>,
     charge: Charge,
-    ledger: Arc<dyn UsageLedger>,
+    settled: UnboundedSender<Settled>,
     ledger_failed: Arc<AtomicBool>,
     clock: Arc<Clock>,
-    runtime: tokio::runtime::Handle,
 }
 
 impl Settle {
@@ -359,16 +412,12 @@ impl Settle {
             source: metered.source,
             outcome: metered.outcome,
         };
-        let ledger = self.ledger;
-        let ledger_failed = self.ledger_failed;
-        self.runtime.spawn(async move {
-            if ledger.record_model(record).await.is_err() {
-                ledger_failed.store(true, Ordering::SeqCst);
-            }
-            // Only now does the request leave the in-flight counts: until
-            // the ledger counts it, they do.
-            drop(in_flight);
-        });
+        // Never blocks, never spawns: this may run in a `Drop`.
+        if self.settled.send(Settled { record, in_flight }).is_err() {
+            // The settling task is gone (the runtime is shutting down): the
+            // record cannot reach the ledger.
+            self.ledger_failed.store(true, Ordering::SeqCst);
+        }
     }
 }
 

@@ -877,6 +877,8 @@ pub trait UsageLedger: Send + Sync {
 **现状（T05-10，[`meter/`](../../../crates/andromeda-gateway/src/meter/mod.rs)）**：`Metering` 是监听器的 `Forward`，负责 G10–G13 与 G16；G14、G15 交给它包着的 `TappedForward`（即 `Upstream`）。
 它给每个请求一个自己的 `UsageTap`（T05-9），响应结束时依次：放回上游许可，把 token 用量记到令牌自己的预算上，写账本，等账本收下后才把这个请求移出在途计数。
 这样一个请求在任何时刻都至少在一处被计入，不会出现两处都不算的窗口（对抗测试 `requests_in_flight_count_until_the_ledger_has_them`）。
+旁路在响应体的 `poll_frame` 或 `Drop` 里结束，那里不能阻塞，也不能 spawn，所以它只把记录放进一个无界通道。
+第一个请求启动一个结算任务，由它从通道取出记录，每条记录交给账本时各开一个任务，批量写盘的账本不会拖住后面的请求。
 与上文的出入：
 
 - **接口**：
