@@ -8,7 +8,10 @@ use andromeda_core::{Action, CallId, IsolationAttestation, NetworkNeed, SessionI
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::proto::{Account, ProfileName, Signal, SignalTarget, SpawnId};
+use crate::proto::{
+    Account, AptOperation, AptOutcome, AptPhase, IntegrityFinding, PreflightFinding,
+    PrivilegedFile, ProfileName, Signal, SignalTarget, SpawnId,
+};
 
 /// Execution ids share the spawn id: one execution is one spawn.
 pub type ExecId = SpawnId;
@@ -180,6 +183,54 @@ impl ExecEvent {
         line.push('\n');
         Ok(line)
     }
+}
+
+/// One line of an apt run's stream (T06 §4.4.3), from
+/// `ExecService::apt`. Output lines are those of an execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AptEvent {
+    Accepted {
+        exec: ExecId,
+        operation: AptOperation,
+        packages: Vec<String>,
+    },
+    /// A phase passed its checks and runs.
+    Phase {
+        exec: ExecId,
+        phase: AptPhase,
+        pid: u32,
+        started_at: DateTime<Utc>,
+        audit_seq: Option<u64>,
+    },
+    Stdout(OutputEvent),
+    Stderr(OutputEvent),
+    Keepalive {
+        exec: ExecId,
+        elapsed_ms: u64,
+    },
+    Exit(Box<AptExit>),
+}
+
+/// The last line of an apt run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AptExit {
+    pub exec: ExecId,
+    pub outcome: AptOutcome,
+    pub phase: Option<AptPhase>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<String>,
+    pub wall_ms: u64,
+    /// Preflight refusals: apply these through `packages.toml` at the next
+    /// start.
+    pub refused: Vec<PreflightFinding>,
+    /// Protected paths that changed (restored where `restored`).
+    pub integrity: Vec<IntegrityFinding>,
+    pub audited: Vec<IntegrityFinding>,
+    pub new_privileged: Vec<PrivilegedFile>,
+    pub error: Option<ExitError>,
+    pub audit_seq: Option<u64>,
 }
 
 /// `POST /v2/exec/{id}/signal`.

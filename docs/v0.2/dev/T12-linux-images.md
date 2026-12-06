@@ -680,19 +680,52 @@ Before=andromedad.service
 Type=notify                                  # T06 §4.4.1 第 9 步：VM 形态向 NOTIFY_SOCKET 发 READY=1
 ExecStart=/usr/bin/andromeda-sandbox spawner
 User=root
-CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_SETPCAP
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_SETPCAP CAP_FOWNER CAP_FSETID CAP_SETFCAP
 Delegate=yes                                 # cgroup 子树，用于逐进程限额与整组终止（T06 §4.10.1）
 KillMode=control-group                       # 助手停止时它派生的全部进程一并终止
 Restart=on-failure
 RestartSec=1s
+# 助手与它派生的全部进程共同的系统调用下限（见下文；T06-19 的评估）
+SystemCallArchitectures=native
+SystemCallFilter=~keyctl add_key request_key io_uring_setup io_uring_enter io_uring_register userfaultfd bpf
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=~AF_VSOCK AF_BLUETOOTH AF_PACKET AF_KEY
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-能力集取 T06 列出的“常驻”与“仅启动期”两组的并集，助手启动后自行丢掉后者；`CAP_SETPCAP` 用于收窄自身的能力集。
+能力集取 T06 §4.4.2 列出的“常驻”“仅启动期”与“apt 工作进程”三组的并集，助手启动后自行丢掉后两组；`CAP_SETPCAP` 用于收窄自身的能力集。
+`CAP_FOWNER`、`CAP_FSETID`、`CAP_SETFCAP` 只给 apt 工作进程（T06 §4.4.3）：它在助手丢掉能力之前派生，缺了这三个就起不来，apt 通道随之不可用。主助手在第 7 步之后不再持有它们（`/proc/<pid>/status` 的检查见 T06 §4.4.2）。
 它的子进程就是 LISA 与全部 agent 负载，systemd 的文件系统隔离会被子进程继承，所以这里**刻意不加** `ProtectSystem`、`PrivateTmp`、
 `PrivateDevices` 一类指令：子进程的限制由沙箱启动器逐个施加，不能在单元层面一刀切（否则 `/workspace` 不可写、桌面打不开 `/dev/dri`）。
+
+**系统调用与地址族的下限。** 依据：T06-19 的评估（#199），由仓库所有者授权的协调会话决定（2026-12-06）。助手与 apt 工作进程本身不加进程内的 seccomp 过滤，T06-18 落地后再评估。
+这个单元里另加一个便宜的下限，它对助手及其派生的一切都生效（LISA、agent 负载、apt 通道），因为系统调用过滤会被继承：
+- **`SystemCallArchitectures=native`**：拒绝本机 ABI 以外的系统调用（x86-64 上的 x32 与 32 位兼容层）。启动器对工具的过滤本来就这样做。
+- **`SystemCallFilter=~…`**：拒绝内核密钥环（`keyctl`、`add_key`、`request_key`）、`io_uring_*`、`userfaultfd` 与 `bpf`。
+  - systemd 不接受通配符，所以三个 `io_uring_*` 分别列出。
+  - 这些都是常见的内核漏洞入口，沙箱里的工具与助手都不需要。
+- **`SystemCallErrorNumber=EPERM`**：被拒的调用返回 `EPERM`，而不是用缺省的 `SIGSYS` 杀掉进程。Node（libuv）与 liburing 会先试 `io_uring_setup`，失败后退回普通读写；用 `SIGSYS` 时 LISA 会崩溃。
+- **`RestrictAddressFamilies=~AF_VSOCK AF_BLUETOOTH AF_PACKET AF_KEY`**：工具与助手都不需要这些地址族，启动器对工具也已经拒绝 `AF_PACKET` 与 `AF_VSOCK`（T06 的 A13）。
+  macOS guest 的 vsock 通道走 `andromedad.service`，由它的 drop-in 加上 `AF_VSOCK`，不受这个单元影响。
+- **刻意不加 `RestrictNamespaces`、`~@mount` 与 `~@debug`**：系统调用过滤会被继承，这个单元之下要用到的都会被挡住：
+  - T06-18 的 apt 挂载命名空间（等仓库所有者决定）要调 `unshare(CLONE_NEWNS | CLONE_NEWPID)` 与 `mount`；
+  - 每次执行的网络或用户命名空间（T06 §4.9.1，备选）；
+  - 将来的 `debug` 策略（`ptrace`）。
+- **只管 VM**：这些指令只在 VM 的 systemd 单元里。容器形态的下限由运行时的 seccomp 配置决定（Docker 的默认配置已覆盖其中大部分），不在 T12 的范围。
+- **报告**：`require.seccomp = false` 的派生（启动器不装过滤器）在 VM 上仍在这个继承来的过滤器之下运行，而结果里的 `applied.seccomp` 是空的。报告的是启动器装了什么，不是进程实际受到的全部限制。
+- **测试**（单元文件落地时，T12-10 与 T12-12）：以工具身份探测证明不了什么，启动器的 `standard` 过滤器本来就对这些调用返回 `EPERM`、拒绝这些地址族，单元的下限缺了也照样通过。所以要测下限本身：
+  - **单元文件测试**（T12-10）：
+    - 断言四条指令的取值；
+    - 跑 `systemd-analyze verify`，并要求没有警告。systemd 遇到不认识的系统调用名只警告、跳过，一个拼写错误就会让下限悄悄变薄。
+  - **`ci-verify`**（§6.3，T12-12），在启动后的 VM 里：
+    - `systemctl show andromeda-sandbox-spawner.service -p SystemCallArchitectures -p SystemCallFilter -p SystemCallErrorNumber -p RestrictAddressFamilies` 与上面的取值一致；
+    - 助手进程（它自己不装过滤器）的 `/proc/<pid>/status` 是 `Seccomp: 2`，`Seccomp_filters` 至少为 1，这个过滤器只能来自单元；
+    - 一个 `require.seccomp = false` 的派生，那里只有单元的下限：`io_uring_setup`、`keyctl` 返回 `EPERM`，`socket(AF_PACKET)`、`socket(AF_VSOCK)` 返回 `EAFNOSUPPORT`；
+    - LISA 照常启动。没有 `SystemCallErrorNumber=EPERM` 时，下限的 `SIGSYS` 先于启动器的 `EPERM` 生效，会杀掉 LISA（libuv 先试 `io_uring_setup`）；
+    - 在这个单元之下跑一次 apt 通道安装和一次带终端的派生。VM 没有别的 CI 会走到它们。
+    - 以上都通过才输出 `ANDROMEDA_SPAWNER_FLOOR_OK phase=first-boot`。
 
 **其余单元与文件**：
 
@@ -1035,6 +1068,7 @@ ANDROMEDA_VM_BOOT_OK phase=first-boot
 ANDROMEDA_STATE_VOLUME_OK phase=first-boot formatted=yes
 ANDROMEDA_DAEMON_READY_OK phase=first-boot
 ANDROMEDA_POSTURE_OK phase=first-boot boundary=vm
+ANDROMEDA_SPAWNER_FLOOR_OK phase=first-boot
 ANDROMEDA_GENERATION_OK phase=first-boot current=1
 ANDROMEDA_VM_BOOT_OK phase=reboot
 ANDROMEDA_STATE_VOLUME_OK phase=reboot formatted=no
@@ -1046,7 +1080,7 @@ ANDROMEDA_VM_E2E_OK
 - 超时嵌套由 T17 的 `check_timeout_budget.py` 解析：单元 5 分钟 + 约 2 分钟启动开销 = 每次启动 7 分钟；两次 14 分钟 < 脚本的
   `BOOT_DEADLINE_SECONDS=1080`（18 分钟）< 工作流 job 的 `timeout-minutes`。
 - 直接引导用例：`-kernel …-vmlinuz -initrd …-initrd.img -append "$(cat …-cmdline.txt) andromeda.ci=1"`，`rootfs.ext4` 作第一块 virtio 盘，
-  只断言第一阶段的五个 marker。另以 `andromeda.platform=macos` 追加参数跑一次 arm64 用例，断言生成器生效（`andromedad` 以 macOS 配置启动、cloud-init 被 mask）。
+  只断言第一阶段的六个 marker。另以 `andromeda.platform=macos` 追加参数跑一次 arm64 用例，断言生成器生效（`andromedad` 以 macOS 配置启动、cloud-init 被 mask）。
 - （M5）升级用例：版本 N 的系统盘完成首次启动后换成 N+1 的系统盘、保留状态盘再启动，断言 `ANDROMEDA_UPGRADE_OK`、代际与审计链连续、
   `[[apt]]` 包被补装。
 
@@ -1063,9 +1097,9 @@ ANDROMEDA_VM_E2E_OK
 | T12-7 | `update-pins.sh`（改写 `lisa.lock.toml` 的 `[node]` 与 Containerfile 的快照日期）；`check-pin-freshness.sh` 扫描新 Containerfile | T12-2、T17-4 | M1 | 2 人日 |
 | T12-8 | `[[apt]]` 启动时应用的镜像侧条件与容器测试第 11 项 | T04 的 `--apply-apt`、T08-10 | M2 | 1.5 人日 |
 | T12-9 | `os-gui`、`payload-gui`、`gui` 目标；`andromedad.gui.toml`、`desktop.gui.toml`、字体配置 | T13 的包清单 | M3 | 2 人日 |
-| T12-10 | VM 层与全部单元、`state-setup`、cloud-init、sshd 配置；单元文件测试 | T04、T06 | M3 | 4 人日 |
+| T12-10 | VM 层与全部单元、`state-setup`、cloud-init、sshd 配置；单元文件测试（含助手单元的四条下限与 `systemd-analyze verify`，§4.10） | T04、T06 | M3 | 4 人日 |
 | T12-11 | `build-disk.sh`（`disk`、`direct`、`macos` 三种格式）与 `repart.d`；两个架构 | T12-10 | M3 | 5 人日 |
-| T12-12 | `test-vm-boot.sh`、`ci-verify`、`qemu.sh` 的 arm64 支持；直接引导用例 | T12-11 | M3 | 4 人日 |
+| T12-12 | `test-vm-boot.sh`、`ci-verify`（含助手单元下限的探测、单元下的 apt 安装与终端派生，§4.10）、`qemu.sh` 的 arm64 支持；直接引导用例 | T12-11 | M3 | 4 人日 |
 | T12-13 | macOS guest：平台生成器、`andromedad.macos.toml`、`desktop.macos.toml`、`hvc0` 救援登录、`/mnt/host` 与 Rosetta 单元 | T14、T04-14 | M3 | 2.5 人日 |
 | T12-14 | GPL 源码包收集（snapshot.debian.org 上的精确源码版本）、清单与注解，`images.yml` 每次提交的 `:sha-<短号>-sources` 与 `:edge-sources`（先源码后镜像），npm 原生二进制检查；VM 升级用例；发布集成（`:<版本>-sources`、VM 源码、发布资产后备，等 Q9） | T17-14（仅发布集成） | M5 | 3 人日 |
 
