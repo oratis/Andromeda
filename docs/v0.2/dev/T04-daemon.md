@@ -393,8 +393,10 @@ Stopped ──start──► Starting ──ready──► Ready
   （`ANDROMEDA_*`、`*_PROXY` 不分大小写，`LISA_*`、`LD_*`、`PATH`、`HOME`），也不能含 NUL；名字不能是 `lisa`、`andromedad`、`andromeda`、`rescue`、`init`、`startup`
   （内置服务与守护进程自己的日志名）。`[ready]`：`none` 不带 `target`；`tcp` 为**回环 IP 字面量**加端口（`127.x.x.x:port`、`[::1]:port`）；`http` 为 `http://<回环 IP>:port/path`，
   路径只能是可见 ASCII（2xx、3xx 算就绪）；`file` 为规范化绝对路径；`delay` 为秒数；超时与等待都在 1–600 秒内。探测以内核账户运行，包过滤不限制它，
-  所以不解析主机名（否则是一条 DNS 通道）、不连外部地址、路径里不能夹带第二个请求；落在内核目录下的 `file` 探测由监督器拒绝（服务显示 `Failed`，从不派生），
-  否则可读的服务状态会泄露内核目录下某个路径是否存在。`[stop].signal` 只能是 `TERM`、`INT`、`HUP`、`QUIT`、`USR1`、`USR2`（`KILL` 是宽限期之后的事）。
+  所以不解析主机名（否则是一条 DNS 通道）、不连外部地址、路径里不能夹带第二个请求；`file` 探测（#197 复审）只认允许的根（`SupervisorConfig.probe_roots`，默认 `/run`、`/tmp`）之下、
+  且不在禁止的根之下的目标；默认禁止 `/proc`、`/sys`、`/dev`、状态卷、部署配置目录（`/etc/andromeda`）、工作区与运行时目录（`default_probe_forbidden(paths)`）。
+  不合要求的服务显示 `Failed`、从不派生，否则可读的服务状态会泄露这些地方某个路径是否存在。探测本身从 `/` 逐级以 `O_NOFOLLOW`（Linux 另加 `O_PATH`）打开目录、
+  最后一项不跟随地 `stat` 且不能是链接，所以 `/proc/self/root/…`、指进工作区的链接或路径上任何一个链接都当作不存在（与 `openat2` 的 `RESOLVE_NO_SYMLINKS` 等价，各平台一套代码）。`[stop].signal` 只能是 `TERM`、`INT`、`HUP`、`QUIT`、`USR1`、`USR2`（`KILL` 是宽限期之后的事）。
   `start_order` 按 `after` 排序（Kahn，同层按名字），重名或指向不存在的服务为 `reference_invalid`，成环为 `manifest_invalid`。
 - **监督器**：每个服务一个任务，跑上面的状态机；只监督 `profiles` 为空或包含当前部署 profile 的服务（整套先按全部服务校验 `start_order`，再过滤；
   依赖只在别的 profile 里的服务不等它）。服务等它 `after` 的服务都 `Ready` 后才启动，靠状态变化唤醒、不轮询，状态里写明在等谁。

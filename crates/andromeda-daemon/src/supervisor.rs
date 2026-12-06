@@ -32,7 +32,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
-use andromeda_core::{NetworkNeed, Principal};
+use andromeda_core::{NetworkNeed, Paths, Principal};
 use andromeda_executor::proto::{
     Account, OnDisconnect, ProfileName, Requirements, Signal, SignalTarget, SpawnId, SpawnKind,
     SpawnLimits, SpawnRequest, StdioMode, StdioPlan,
@@ -73,15 +73,41 @@ pub struct SupervisorConfig {
     pub kill_wait: Duration,
     pub log_max_bytes: u64,
     pub log_keep: usize,
-    /// File probes under these directories are refused (the kernel's own
-    /// state: a probe there would leak, through the status, whether a path
-    /// exists). Boot passes the volume's `kernel/`.
+    /// A file probe must lie under one of these roots (default `/run` and
+    /// `/tmp`), and is resolved from `/` without following any symbolic
+    /// link (T04 §4.6).
+    pub probe_roots: Vec<PathBuf>,
+    /// ... and under none of these: the probe runs as the kernel account,
+    /// and its result (in the status a viewer reads) would tell whether a
+    /// path there exists. The default covers `/proc`, `/sys`, `/dev`, the
+    /// state volume, the deployment configuration, the workspace and the
+    /// runtime directory ([`default_probe_forbidden`]).
     pub probe_forbidden: Vec<PathBuf>,
+}
+
+/// The roots file probes may use by default.
+#[must_use]
+pub fn default_probe_roots() -> Vec<PathBuf> {
+    vec![PathBuf::from("/run"), PathBuf::from("/tmp")]
+}
+
+/// The roots file probes may never look into, for this installation.
+#[must_use]
+pub fn default_probe_forbidden(paths: &Paths) -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/proc"),
+        PathBuf::from("/sys"),
+        PathBuf::from("/dev"),
+        paths.home().to_owned(),
+        paths.config_dir().to_owned(),
+        paths.workspace(),
+        paths.runtime_dir().to_owned(),
+    ]
 }
 
 impl SupervisorConfig {
     #[must_use]
-    pub fn from_config(c: &config::Supervisor) -> Self {
+    pub fn from_config(c: &config::Supervisor, paths: &Paths) -> Self {
         Self {
             backoff: c
                 .restart_backoff_ms
@@ -94,7 +120,8 @@ impl SupervisorConfig {
             kill_wait: KILL_WAIT,
             log_max_bytes: LOG_MAX_BYTES,
             log_keep: LOG_KEEP,
-            probe_forbidden: Vec::new(),
+            probe_roots: default_probe_roots(),
+            probe_forbidden: default_probe_forbidden(paths),
         }
     }
 
@@ -444,8 +471,9 @@ impl Supervisor {
     /// Start supervising `services`: those whose `profiles` include the
     /// deployment profile (or name none), each once the services it comes
     /// after are ready. A service that comes after one of another profile
-    /// does not wait for it. A service whose file probe lies under one of
-    /// `cfg.probe_forbidden` is never started and shows `Failed`.
+    /// does not wait for it. A service whose file probe lies outside
+    /// `cfg.probe_roots` or under one of `cfg.probe_forbidden` is never
+    /// started and shows `Failed`.
     ///
     /// # Errors
     /// The whole set fails `start_order` (a duplicate, an unknown name in
@@ -506,7 +534,7 @@ impl Supervisor {
                         .map(|w| (d.as_str().to_owned(), w.clone()))
                 })
                 .collect();
-            let refused = forbidden_probe(&spec, &cfg.probe_forbidden);
+            let refused = probe_refusal(&spec, cfg);
             let service = Service {
                 log: LogFile::new(logs_dir.join(format!("{name}.log")), cfg),
                 name: name.clone(),
@@ -579,16 +607,75 @@ fn services_without_absent_deps(services: &[ServiceManifest]) -> Vec<ServiceMani
         .collect()
 }
 
-/// Why a service's file probe may not run: it would tell, through the
-/// status the viewer can read, whether a path under a kernel directory
-/// exists.
-fn forbidden_probe(spec: &ServiceManifest, forbidden: &[PathBuf]) -> Option<String> {
-    let target = spec.ready.target.as_deref()?;
-    (spec.ready.kind == ReadyKind::File
-        && forbidden
-            .iter()
-            .any(|root| Path::new(target).starts_with(root)))
-    .then(|| format!("refused: the file probe {target} lies under a kernel directory"))
+/// Why a service's file probe may not run: it lies outside the allowed
+/// roots, or under a forbidden one, where its result (in the status a
+/// viewer reads) would tell whether a path exists.
+fn probe_refusal(spec: &ServiceManifest, cfg: &SupervisorConfig) -> Option<String> {
+    let target = Path::new(spec.ready.target.as_deref()?);
+    if spec.ready.kind != ReadyKind::File {
+        return None;
+    }
+    if !cfg.probe_roots.iter().any(|root| target.starts_with(root)) {
+        return Some(format!(
+            "refused: the file probe {} lies outside the allowed roots",
+            target.display()
+        ));
+    }
+    cfg.probe_forbidden
+        .iter()
+        .any(|root| target.starts_with(root))
+        .then(|| {
+            format!(
+                "refused: the file probe {} lies under a kernel directory",
+                target.display()
+            )
+        })
+}
+
+/// Whether `target` (absolute and normalized, as the manifest check
+/// requires) names an entry reached **without following any symbolic
+/// link**: every directory is opened from `/` with `O_NOFOLLOW`
+/// (`O_PATH` on Linux), and the last entry is looked up without following
+/// it and must not be a link itself. So `/proc/self/root/…`, a link into
+/// the workspace or any other link on the way reads as absent: the
+/// portable equivalent of `openat2` with `RESOLVE_NO_SYMLINKS`.
+#[must_use]
+pub fn file_present(target: &Path) -> bool {
+    use std::path::Component;
+
+    use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, statat};
+
+    let mut parts = target.components();
+    if parts.next() != Some(Component::RootDir) {
+        return false;
+    }
+    let Some(names) = parts
+        .map(|c| match c {
+            Component::Normal(n) => Some(n),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let Some((last, dirs)) = names.split_last() else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(mut dir) = openat(CWD, "/", flags, Mode::empty()) else {
+        return false;
+    };
+    for name in dirs {
+        match openat(&dir, *name, flags, Mode::empty()) {
+            Ok(next) => dir = next,
+            Err(_) => return false,
+        }
+    }
+    statat(&dir, *last, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) != FileType::Symlink)
 }
 
 fn initial_status(spec: &ServiceManifest, cfg: &SupervisorConfig) -> ServiceStatus {
@@ -1087,7 +1174,12 @@ async fn probe(ready: ReadySpec, timeout: Duration) -> bool {
             let ok = match kind {
                 ReadyKind::None | ReadyKind::Delay => true,
                 ReadyKind::Tcp => tokio::net::TcpStream::connect(&target).await.is_ok(),
-                ReadyKind::File => Path::new(&target).exists(),
+                ReadyKind::File => {
+                    let path = PathBuf::from(&target);
+                    tokio::task::spawn_blocking(move || file_present(&path))
+                        .await
+                        .unwrap_or(false)
+                }
                 // One attempt never takes the whole readiness timeout.
                 ReadyKind::Http => tokio::time::timeout(PROBE_ATTEMPT, http_ok(&target))
                     .await

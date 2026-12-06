@@ -9,7 +9,7 @@ use std::time::Duration;
 use andromeda_core::NetworkNeed;
 use andromeda_daemon::supervisor::{
     BasicRequests, ExitInfo, Launch, ServiceAudit, ServiceEvent, ServiceProcess, ServiceState,
-    ServiceStatus, Supervisor, SupervisorConfig,
+    ServiceStatus, Supervisor, SupervisorConfig, file_present,
 };
 use andromeda_executor::proto::{OnDisconnect, Requirements, Signal, SpawnKind, SpawnRequest};
 use andromeda_harness::{ServiceManifest, ServiceSource};
@@ -216,6 +216,8 @@ fn cfg() -> SupervisorConfig {
         kill_wait: Duration::from_secs(5),
         log_max_bytes: 1024,
         log_keep: 2,
+        // Tests that are not about the roots probe anywhere.
+        probe_roots: vec![std::path::PathBuf::from("/")],
         probe_forbidden: vec![],
     }
 }
@@ -450,7 +452,8 @@ async fn not_ready_stubborn_and_refused_services() {
 #[tokio::test]
 async fn services_wait_for_their_dependencies() {
     let dir = tempfile::tempdir().unwrap();
-    let flag = dir.path().join("display.ready");
+    // Canonical: file probes follow no link (macOS keeps it behind `/var`).
+    let flag = dir.path().canonicalize().unwrap().join("display.ready");
     let display = service(
         "display",
         &format!(
@@ -587,6 +590,7 @@ async fn foreign_dependencies_and_kernel_probes() {
         ),
     );
     let mut c = cfg();
+    c.probe_roots = vec![kernel_dir.path().parent().unwrap().to_owned()];
     c.probe_forbidden = vec![kernel_dir.path().to_owned()];
     let r = start(
         vec![display, panel, snoop],
@@ -679,4 +683,117 @@ async fn http_and_delay_probes_stop_in_backoff_and_restart_while_running() {
     r.sup.stop_all().await;
     assert_eq!(state(&r, "crashy").state, ServiceState::Stopped);
     assert_eq!(r.fake.spawned().len(), 1);
+}
+
+/// Review (#197): a file probe is resolved from `/` without following any
+/// link, so a link on the way (or `/proc/self/root`) reads as absent, and
+/// it must stay inside its allowed roots and outside the forbidden ones.
+#[tokio::test]
+async fn file_probes_follow_no_links_and_stay_in_their_roots() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Canonical: on macOS the temporary directory sits behind `/var`, a link.
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("real")).unwrap();
+    std::fs::write(root.join("real/ready"), b"").unwrap();
+    std::os::unix::fs::symlink(root.join("real"), root.join("dirlink")).unwrap();
+    std::os::unix::fs::symlink(root.join("real/ready"), root.join("filelink")).unwrap();
+    assert!(file_present(&root.join("real/ready")));
+    // Each of these exists for `Path::exists`, which follows links.
+    for bypass in [root.join("dirlink/ready"), root.join("filelink")] {
+        assert!(bypass.exists());
+        assert!(!file_present(&bypass), "{}", bypass.display());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let through_proc =
+            Path::new("/proc/self/root").join(root.join("real/ready").strip_prefix("/").unwrap());
+        assert!(through_proc.exists());
+        assert!(!file_present(&through_proc));
+    }
+    assert!(!file_present(Path::new("relative/ready")));
+    assert!(!file_present(&root.join("real/../real/ready")));
+    assert!(!file_present(&root.join("missing")));
+
+    // Through the supervisor: ready under the root; a link never is; a
+    // target outside the roots or under a forbidden one is never started.
+    let probe = |name: &str, target: &Path| {
+        service(
+            name,
+            &format!(
+                "[ready]\nkind = \"file\"\ntarget = \"{}\"\ntimeout_seconds = 30\n",
+                target.display()
+            ),
+        )
+    };
+    let forbidden = root.join("kernel");
+    std::fs::create_dir(&forbidden).unwrap();
+    std::fs::write(forbidden.join("key"), b"").unwrap();
+    let mut c = cfg();
+    c.probe_roots = vec![root.clone()];
+    c.probe_forbidden = vec![forbidden.clone()];
+    let r = start(
+        vec![
+            probe("good", &root.join("real/ready")),
+            probe("linked", &root.join("dirlink/ready")),
+            probe("outside", Path::new("/etc/hostname")),
+            probe("inside", &forbidden.join("key")),
+        ],
+        Fake::new(Script::Run { stubborn: false }),
+        &c,
+    );
+    wait_for("good ready", || {
+        state(&r, "good").state == ServiceState::Ready
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(state(&r, "linked").state, ServiceState::Starting);
+    let outside = state(&r, "outside");
+    assert_eq!(outside.state, ServiceState::Failed);
+    assert!(
+        outside
+            .detail
+            .unwrap()
+            .contains("outside the allowed roots")
+    );
+    let inside = state(&r, "inside");
+    assert_eq!(inside.state, ServiceState::Failed);
+    assert!(inside.detail.unwrap().contains("kernel directory"));
+    let spawned: Vec<String> = r.fake.spawned().iter().map(|q| q.label.clone()).collect();
+    assert!(!spawned.contains(&"service:outside".to_owned()));
+    assert!(!spawned.contains(&"service:inside".to_owned()));
+    r.sup.stop_all().await;
+}
+
+/// Review (#197): the deny list is never empty by default. It covers
+/// `/proc`, the state volume, `/etc/andromeda` and the workspace.
+#[test]
+fn the_default_probe_limits_cover_the_kernel_and_the_workspace() {
+    let (deploy, paths) =
+        andromeda_daemon::config::parse("schema = 1\n", &andromeda_core::InstallLayout::LinuxFhs)
+            .unwrap();
+    let c = SupervisorConfig::from_config(&deploy.supervisor, &paths);
+    for root in [
+        Path::new("/proc"),
+        paths.home(),
+        paths.config_dir(),
+        &paths.workspace(),
+    ] {
+        assert!(
+            c.probe_forbidden.iter().any(|f| f == root),
+            "{}",
+            root.display()
+        );
+    }
+    assert!(
+        c.probe_forbidden
+            .iter()
+            .any(|f| f == Path::new("/etc/andromeda"))
+    );
+    assert_eq!(
+        c.probe_roots,
+        [
+            std::path::PathBuf::from("/run"),
+            std::path::PathBuf::from("/tmp")
+        ]
+    );
 }
