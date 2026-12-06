@@ -41,7 +41,9 @@ http-body-util = "0.1.3"
 # Core dumps off at startup step 1 (`setrlimit`, Linux `PR_SET_DUMPABLE`) and
 # `O_NOFOLLOW` on `kernel/.lock`. Already locked for the executor, so this adds
 # no lockfile entry.
-rustix = { workspace = true, features = ["fs", "process"] }
+# `thread`: andromeda-init clears the inheritable and ambient capability
+# sets before it starts anything (Linux, T04 §4.11).
+rustix = { workspace = true, features = ["fs", "process", "thread"] }
 serde.workspace = true
 serde_json.workspace = true
 # Condenses the kernel signing key's seed (startup step 5). Already locked.

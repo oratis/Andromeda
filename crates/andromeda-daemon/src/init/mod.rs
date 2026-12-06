@@ -23,6 +23,8 @@ pub mod restart;
 use std::io;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use andromeda_core::{Executable, InstallLayout, Paths};
 
@@ -59,7 +61,15 @@ fn spawn(cmd: &mut Command) -> io::Result<u32> {
 
 impl pid1::Starter for BinStarter {
     fn helper(&self) -> io::Result<u32> {
-        spawn(Command::new(&self.sandbox).arg("spawner").env_clear())
+        // The same deployment file as `andromedad`, so both agree on the
+        // socket and the state directory.
+        spawn(
+            Command::new(&self.sandbox)
+                .arg("spawner")
+                .arg("--config")
+                .arg(&self.config)
+                .env_clear(),
+        )
     }
 
     fn daemon(&self) -> io::Result<u32> {
@@ -106,21 +116,30 @@ fn load() -> Result<config::LoadedConfig, ExitCode> {
     })
 }
 
-fn prepare_step(loaded: &config::LoadedConfig, container: bool) -> Result<(), ExitCode> {
-    let owners = prepare::resolve_owners(
+fn owners(loaded: &config::LoadedConfig) -> Result<prepare::Owners, ExitCode> {
+    prepare::resolve_owners(
         &loaded.config.accounts,
         &crate::accounts::FileAccountDb::system(),
     )
     .map_err(|e| {
         eprintln!("{e}");
         ExitCode::from(exit::CONFIG)
-    })?;
+    })
+}
+
+/// Steps 2–3 with these owners; `root` owns the root-only directories.
+fn prepare_step(
+    loaded: &config::LoadedConfig,
+    owners: &prepare::Owners,
+    root: (u32, u32),
+    container: bool,
+) -> Result<(), ExitCode> {
     let layout = prepare::Layout::from_paths(
         &loaded.paths,
         loaded.config.profile == Profile::Gui,
         container,
     );
-    match prepare::prepare(&layout, &owners, (0, 0)) {
+    match prepare::prepare(&layout, owners, root) {
         Ok(done) => {
             for p in &done.created {
                 eprintln!("andromeda-init: created {}", p.display());
@@ -143,8 +162,8 @@ fn prepare_step(loaded: &config::LoadedConfig, container: bool) -> Result<(), Ex
     }
 }
 
-fn apply_apt(paths: &Paths) -> ExitCode {
-    match apt::apply(&apt::AptEnv::from_paths(paths)) {
+fn apply_apt(env: &apt::AptEnv) -> ExitCode {
+    match apt::apply(env) {
         Ok(report) => {
             if !report.installed.is_empty() {
                 eprintln!("andromeda-init: installed {}", report.installed.join(" "));
@@ -166,17 +185,16 @@ fn apply_apt(paths: &Paths) -> ExitCode {
 pub fn main(args: &[String]) -> ExitCode {
     match args {
         [flag] if flag == "--prepare" => {
-            let loaded = match load() {
-                Ok(l) => l,
-                Err(code) => return code,
-            };
-            match prepare_step(&loaded, false) {
+            match load().and_then(|l| {
+                let o = owners(&l)?;
+                prepare_step(&l, &o, (0, 0), false)
+            }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(code) => code,
             }
         }
-        [flag] if flag == "--apply-apt" => match load() {
-            Ok(l) => apply_apt(&l.paths),
+        [flag] if flag == "--apply-apt" => match load().and_then(|l| Ok((owners(&l)?, l))) {
+            Ok((o, l)) => apply_apt(&apt::AptEnv::new(&l.paths, &l.config, Some(o.kernel.0))),
             Err(code) => code,
         },
         [] => as_pid1(),
@@ -187,6 +205,27 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 }
 
+/// Linux: nothing init starts inherits a capability through `exec` or a
+/// UID change. A runtime that fills the inheritable set (Docker and
+/// containerd before CVE-2022-24769's fix) would otherwise hand it to
+/// `andromedad`, whose identity check then fails; the ambient set too.
+///
+/// # Errors
+/// The sets cannot be changed.
+pub fn clear_inherited_capabilities() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::thread::{
+            CapabilitySet, capabilities, clear_ambient_capability_set, set_capabilities,
+        };
+        let mut sets = capabilities(None)?;
+        sets.inheritable = CapabilitySet::empty();
+        set_capabilities(None, sets)?;
+        clear_ambient_capability_set()?;
+    }
+    Ok(())
+}
+
 /// Steps 1–8.
 fn as_pid1() -> ExitCode {
     if rustix::process::getpid().as_raw_nonzero().get() != 1 {
@@ -195,28 +234,10 @@ fn as_pid1() -> ExitCode {
         );
         return ExitCode::from(exit::USAGE);
     }
-    let root = rustix::process::geteuid().is_root();
-    let loaded = match load() {
-        Ok(l) => l,
-        Err(code) => return code,
-    };
-    if root {
-        if let Err(code) = prepare_step(&loaded, true) {
-            return code;
-        }
-        // Before the helper and its apt channel (T06 §4.4.3).
-        let _ = apply_apt(&loaded.paths);
-    } else {
-        eprintln!(
-            "andromeda-init: not root: no privileged helper, the three principals share one uid \
-             (principal_separation = degraded, T04 §4.11)"
-        );
+    if let Err(e) = clear_inherited_capabilities() {
+        eprintln!("andromeda-init: cannot clear the inheritable and ambient capabilities: {e}");
+        return ExitCode::from(exit::UNAVAILABLE);
     }
-    let cfg = pid1::Pid1Config::new(root, loaded.paths.spawner_socket());
-    let Some(starter) = BinStarter::new(&loaded.paths, loaded.path.clone(), root) else {
-        eprintln!("andromeda-init: this platform has no container init");
-        return ExitCode::from(exit::CONFIG);
-    };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -227,28 +248,98 @@ fn as_pid1() -> ExitCode {
             return ExitCode::from(exit::UNAVAILABLE);
         }
     };
-    let code = runtime.block_on(async {
-        let stop = async {
-            use tokio::signal::unix::{SignalKind, signal};
-            let (Ok(mut term), Ok(mut int)) = (
-                signal(SignalKind::terminate()),
-                signal(SignalKind::interrupt()),
-            ) else {
-                return std::future::pending().await;
-            };
-            tokio::select! {
-                _ = term.recv() => rustix::process::Signal::TERM,
-                _ = int.recv() => rustix::process::Signal::INT,
-            }
-        };
-        let mut log = |event: pid1::Event| eprintln!("andromeda-init: {event:?}");
-        pid1::run(&cfg, &starter, stop, &mut log).await
-    });
-    match code {
+    runtime.block_on(pid1_main())
+}
+
+async fn pid1_main() -> ExitCode {
+    use rustix::process::Signal;
+    use tokio::signal::unix::{SignalKind, signal};
+    // First: PID 1 ignores TERM and INT unless it handles them, and
+    // `docker stop` would end in KILL, maybe in the middle of dpkg.
+    let (mut term, mut int) = match (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) {
+        (Ok(t), Ok(i)) => (t, i),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("andromeda-init: cannot handle TERM and INT: {e}");
+            return ExitCode::from(exit::UNAVAILABLE);
+        }
+    };
+    let root = rustix::process::geteuid().is_root();
+    let loaded = match load() {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    // Steps 2–3 and the apt replay run off the async thread; a stop ends
+    // the running apt group and init with it.
+    let stop = Arc::new(AtomicBool::new(false));
+    let prepared = {
+        let loaded = loaded.clone();
+        let stop = Arc::clone(&stop);
+        tokio::task::spawn_blocking(move || prepare_and_apply(&loaded, root, &stop))
+    };
+    tokio::pin!(prepared);
+    let signalled = tokio::select! {
+        r = &mut prepared => match r {
+            Ok(Ok(())) => None,
+            Ok(Err(code)) => return code,
+            Err(_) => return ExitCode::from(exit::UNAVAILABLE),
+        },
+        _ = term.recv() => Some(Signal::TERM),
+        _ = int.recv() => Some(Signal::INT),
+    };
+    if let Some(sig) = signalled {
+        eprintln!("andromeda-init: stopping before the start ({sig:?})");
+        stop.store(true, Ordering::SeqCst);
+        let _ = prepared.await;
+        return ExitCode::from(u8::try_from(128 + sig.as_raw()).unwrap_or(1));
+    }
+    let cfg = pid1::Pid1Config::new(root, loaded.config.spawner_socket(&loaded.paths));
+    let Some(starter) = BinStarter::new(&loaded.paths, loaded.path.clone(), root) else {
+        eprintln!("andromeda-init: this platform has no container init");
+        return ExitCode::from(exit::CONFIG);
+    };
+    let stop = async move {
+        tokio::select! {
+            _ = term.recv() => Signal::TERM,
+            _ = int.recv() => Signal::INT,
+        }
+    };
+    let mut log = |event: pid1::Event| eprintln!("andromeda-init: {event:?}");
+    match pid1::run(&cfg, &starter, stop, &mut log).await {
         Ok(c) => ExitCode::from(c),
         Err(e) => {
             eprintln!("andromeda-init: {e}");
             ExitCode::from(exit::UNAVAILABLE)
         }
     }
+}
+
+/// Steps 2–3, then the apt replay (as root); without root, the
+/// directories for one shared uid (the principals are not separated).
+fn prepare_and_apply(
+    loaded: &config::LoadedConfig,
+    root: bool,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), ExitCode> {
+    if root {
+        let o = owners(loaded)?;
+        prepare_step(loaded, &o, (0, 0), true)?;
+        // Before the helper and its apt channel (T06 §4.4.3).
+        let mut env = apt::AptEnv::new(&loaded.paths, &loaded.config, Some(o.kernel.0));
+        env.stop = Arc::clone(stop);
+        let _ = apply_apt(&env);
+    } else {
+        eprintln!(
+            "andromeda-init: not root: no privileged helper, the three principals share one uid \
+             (principal_separation = degraded, T04 §4.11)"
+        );
+        let me = (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        );
+        prepare_step(loaded, &prepare::Owners::single(me), me, true)?;
+    }
+    Ok(())
 }

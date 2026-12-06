@@ -7,11 +7,18 @@
 //! An existing directory is never changed: a `kernel/` that is too open
 //! stops the start instead of being quietly repaired (F07 §3.5). The one
 //! exception is a volume root that is empty and owned by someone else (a
-//! fresh bind mount owned by root, T12 §4.5): nothing can be lost there.
+//! fresh bind mount owned by root, T12 §4.5; a freshly formatted disk's
+//! `lost+found` does not count): nothing can be lost there.
+//!
+//! Root changes owners and modes through descriptors, never by path: each
+//! directory is created with `mkdirat` in its opened parent and reopened
+//! with `O_NOFOLLOW | O_DIRECTORY` before `fchown` and `fchmod`, so a link
+//! swapped in by the kernel account (which owns the volume root) is never
+//! followed, whatever else runs at the time.
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::accounts::AccountDb;
@@ -26,6 +33,21 @@ pub struct Owners {
     pub tool: (u32, u32),
     pub workspace_gid: u32,
     pub operators_gid: u32,
+}
+
+impl Owners {
+    /// Everything owned by one account: init without root, where the three
+    /// principals share one uid (T04 §4.11, `degraded`).
+    #[must_use]
+    pub fn single((uid, gid): (u32, u32)) -> Self {
+        Self {
+            kernel: (uid, gid),
+            harness_gid: gid,
+            tool: (uid, gid),
+            workspace_gid: gid,
+            operators_gid: gid,
+        }
+    }
 }
 
 /// Where the directories go. Production values come from [`Layout::from_paths`].
@@ -133,12 +155,36 @@ pub fn resolve_owners(names: &Accounts, db: &dyn AccountDb) -> Result<Owners, Pr
         workspace_gid: group(&names.workspace_group)?,
         operators_gid: group(&names.operators_group)?,
     };
-    let (k, h, t) = (owners.kernel.0, user(&names.harness)?.0, owners.tool.0);
+    let harness = user(&names.harness)?;
+    let (k, h, t) = (owners.kernel.0, harness.0, owners.tool.0);
     if k == h || k == t || h == t || [k, h, t].contains(&0) {
         return Err(fail(
             "the kernel, harness and tool accounts must be three distinct, non-root users",
             "give each account its own uid (T12)",
         ));
+    }
+    // Neither LISA nor a tool may be an operator: the operators group is
+    // a principal of its own (T04 §4.4).
+    let operators = db
+        .group(&names.operators_group)
+        .map_err(|e| {
+            fail(
+                format!("cannot read the account database: {e}"),
+                "check /etc/group",
+            )
+        })?
+        .map(|g| g.members)
+        .unwrap_or_default();
+    for (name, (_, gid)) in [(&names.harness, harness), (&names.tool, owners.tool)] {
+        if operators.iter().any(|m| m == name) || gid == owners.operators_gid {
+            return Err(fail(
+                format!(
+                    "account \"{name}\" is in the operators group \"{}\"",
+                    names.operators_group
+                ),
+                "remove it from the group (T12)",
+            ));
+        }
     }
     Ok(owners)
 }
@@ -178,7 +224,7 @@ pub fn prepare(
     }
     // The volume root, then its top level (00 §3.3).
     let (ku, kg) = owners.kernel;
-    volume_root(&layout.home, (ku, kg, 0o755), &mut done)?;
+    volume_root(&layout.home, (ku, kg, 0o755), false, &mut done)?;
     for d in &volume_dirs(&layout.home, owners) {
         ensure_dir(d, &mut done)?;
     }
@@ -331,37 +377,75 @@ fn ensure_dir(d: &Dir<'_>, done: &mut Prepared) -> Result<(), PrepareError> {
     }
 }
 
-/// Create with 0700, then owner, then mode: `chown` clears set-id bits and
-/// `mkdir` is subject to the umask, so the final mode is set last.
+/// The flags every directory is opened with here.
+fn dir_flags() -> rustix::fs::OFlags {
+    use rustix::fs::OFlags;
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+/// Create with 0700 in the opened parent, reopen without following a
+/// link, then owner, then mode: `chown` clears set-id bits and `mkdir` is
+/// subject to the umask, so the final mode is set last.
 fn create(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<(), PrepareError> {
-    let mut builder = fs::DirBuilder::new();
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-        .create(path)
-        .map_err(|e| io_fail(path, "create", &e))?;
-    own(path, uid, gid, mode)
+    use rustix::fs::{Mode, mkdirat, open, openat};
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(fail(
+            format!("{} has no parent", path.display()),
+            "check the configured paths",
+        ));
+    };
+    let dir =
+        open(parent, dir_flags(), Mode::empty()).map_err(|e| io_fail(parent, "open", &e.into()))?;
+    mkdirat(&dir, name, Mode::RWXU).map_err(|e| io_fail(path, "create", &e.into()))?;
+    let fd = openat(&dir, name, dir_flags(), Mode::empty())
+        .map_err(|e| io_fail(path, "open", &e.into()))?;
+    own_fd(&fd, path, uid, gid, mode)
 }
 
+/// Owner and mode of an existing directory, through a descriptor opened
+/// without following a link.
 fn own(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<(), PrepareError> {
-    std::os::unix::fs::lchown(path, Some(uid), Some(gid))
-        .map_err(|e| io_fail(path, "chown", &e))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|e| io_fail(path, "chmod", &e))
+    let fd = rustix::fs::open(path, dir_flags(), rustix::fs::Mode::empty())
+        .map_err(|e| io_fail(path, "open", &e.into()))?;
+    own_fd(&fd, path, uid, gid, mode)
 }
 
+fn own_fd(
+    fd: &rustix::fd::OwnedFd,
+    path: &Path,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> Result<(), PrepareError> {
+    use rustix::fs::{Gid, Mode, RawMode, Uid, fchmod, fchown};
+    fchown(fd, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
+        .map_err(|e| io_fail(path, "chown", &e.into()))?;
+    let raw = RawMode::try_from(mode).map_err(|_| fail(format!("mode {mode:o}"), "a bug"))?;
+    fchmod(fd, Mode::from_raw_mode(raw)).map_err(|e| io_fail(path, "chmod", &e.into()))
+}
+
+/// Empty, but for a `lost+found` directory (a freshly formatted disk has
+/// one, root's).
 fn is_empty(path: &Path) -> Result<bool, PrepareError> {
-    Ok(fs::read_dir(path)
-        .map_err(|e| io_fail(path, "list", &e))?
-        .next()
-        .is_none())
+    for entry in fs::read_dir(path).map_err(|e| io_fail(path, "list", &e))? {
+        let entry = entry.map_err(|e| io_fail(path, "list", &e))?;
+        let lost_found =
+            entry.file_name() == "lost+found" && entry.file_type().is_ok_and(|t| t.is_dir());
+        if !lost_found {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// A volume root (`$ANDROMEDA_HOME` or `/workspace`): created when
 /// missing; an empty one owned by someone else is adopted; a non-empty one
-/// owned by someone else stops the start (T12 §4.5).
+/// owned by someone else stops the start (T12 §4.5). `any_group`: only the
+/// owner must match (`/workspace` bound from the host, T12 §4.5).
 fn volume_root(
     path: &Path,
     (uid, gid, mode): (u32, u32, u32),
+    any_group: bool,
     done: &mut Prepared,
 ) -> Result<(), PrepareError> {
     match fs::symlink_metadata(path) {
@@ -378,7 +462,7 @@ fn volume_root(
             format!("{} is not a directory", path.display()),
             "mount the volume there",
         )),
-        Ok(m) if m.uid() == uid && m.gid() == gid => Ok(()),
+        Ok(m) if m.uid() == uid && (any_group || m.gid() == gid) => Ok(()),
         Ok(m) => {
             if is_empty(path)? {
                 own(path, uid, gid, mode)?;
@@ -392,8 +476,10 @@ fn volume_root(
                         m.uid(),
                         m.gid()
                     ),
+                    // Not recursive: what is inside has owners of its own
+                    // (00 §3.3), which init checks or creates.
                     format!(
-                        "chown -R {uid}:{gid} {} if this volume is meant for Andromeda",
+                        "chown {uid}:{gid} {} if this volume is meant for Andromeda (the directory itself, not -R), then start again",
                         path.display()
                     ),
                 ))
@@ -411,10 +497,10 @@ fn workspace(layout: &Layout, owners: &Owners, done: &mut Prepared) -> Result<()
     let in_home = layout.home.join("workspace");
     let spec = (owners.tool.0, owners.workspace_gid, 0o2775);
     if is_mount(ws)? {
-        volume_root(ws, spec, done)?;
+        volume_root(ws, spec, true, done)?;
         return link(&in_home, ws, done);
     }
-    volume_root(&in_home, spec, done)?;
+    volume_root(&in_home, spec, true, done)?;
     match fs::symlink_metadata(ws) {
         Ok(m) if m.file_type().is_symlink() => {}
         Ok(m) if m.is_dir() => {

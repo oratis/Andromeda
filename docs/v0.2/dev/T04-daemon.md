@@ -599,6 +599,22 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
   连续 5 次失败（运行满 60 秒清零）后停止重启；两种情况都保持运行。助手退出时先 TERM `andromedad`，按同一计数一起重启。收到 TERM：转发，等 30 秒，再 TERM 助手、KILL 剩余进程，以 `andromedad` 的退出码退出。
 - **第 5 步以 root 运行时尚不可用**：要经启动器的 `kernel-daemon` 档位启动 `andromedad`（T06 §4.5.2），而规格格式要等 T06-15（`oom_score_adj` 可选、内核账户的写法）。
   在那之前真实启动器拒绝这条路径，init 记录原因并保持容器存活（不会退回到不经启动器的切换身份）；不是 root 时直接启动 `andromedad`（无特权模式，三个主体同 UID，`andromedad` 自己的账户检查是否接受这种降级属 T06、T07）。
+- **评审 #214 之后**：
+  - **apt 通道未定时不装**：助手的 `[spawner] state_dir`（默认 `<home>-sandbox`，`DeploymentConfig::spawner_state_dir` 与助手同一算法）里有 `journal.json`、`held.json` 或 `withdrawn.json`（悬空链接也算）时，
+    `--apply-apt` 不运行 apt，每个包记失败“package channel integrity unknown”，等操作员清除（#187 的决定，T06 §4.4.3）。
+  - **清单**：以 `O_NOFOLLOW | O_NONBLOCK` 打开，必须是内核账户的普通文件、不超过 1 MiB（FIFO 不会卡住 PID 1，`/dev/zero` 不会耗尽内存，root 专用文件的内容不会进日志）。
+  - **apt 的进程组**：`apt-get` 在自己的进程组里运行，超时或停止时先 TERM、两秒后 KILL 整个组（dpkg 与维护脚本一起），结束后把组里剩下的也 KILL 掉；安装时放一个 `exit 101` 的 `policy-rc.d`（原有的装完放回），
+    并加 `-o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-confdef`。`packages-apply.json` 的临时文件用随机名，残留的先删掉（`/run` 不是 tmpfs 时）。
+  - **信号最先处理**：PID 1 一开始就装 TERM、INT 的处理（装不上即以 69 退出）；第 2–3 步与 apt 重放在阻塞线程里跑，期间收到信号就结束正在运行的 apt 组并以 128+信号退出。
+    `andromedad` 从没运行过（保持中，或在启动前就停）时同样以 128+信号退出，不再是 0。
+  - **能力集**：Linux 上 init 在启动任何东西之前清空可继承集与环境集（`capset` 与 `PR_CAP_AMBIENT_CLEAR_ALL`），预填了 CapInh 的运行时也传不过去。
+  - **助手**：带 `--config` 启动（与 `andromedad` 同一部署文件）；等待的是 `config.spawner_socket()`（尊重 `[spawner] socket`），就绪要求 `lstat` 是 socket、属主为 root。
+    助手退出、`andromedad` 退得比助手重启还慢时，`andromedad` 退出后立即再启动（此前会永远不再启动）。
+  - **按描述符改属主与模式**：新目录在已打开的父目录里 `mkdirat`，再以 `O_NOFOLLOW | O_DIRECTORY` 打开后 `fchown`、`fchmod`；接管空卷根同样经描述符，内核账户换进来的链接不会被跟随。
+    卷根、`kernel/`、`$ANDROMEDA_HOME/workspace` 是链接时都拒绝（有测试）。
+  - **其余**：第 2 步另查 harness 与 tool 账户不在操作员组里；卷根属主不对时给的修复命令不再递归；`/workspace` 只要求属主（T12 §4.5，`-v $PWD:/workspace` 的组可以不同）；
+    只有 `lost+found` 的卷根算空（新格式化的盘）；非 root 模式也建目录（全部属于当前 UID）。
+  - **仍待 T06-15（#236）**：第 5 步以 root 运行。#236 合并后 `BinStarter::daemon` 接 `kernel-daemon` 启动器；在那之前容器启动测试按 #242 把这一步报为 pending。
 
 操作员进入容器的方式：平台的 exec 或控制台进入后是 root，即操作员，直接运行 `andromeda console`。
 

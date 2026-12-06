@@ -27,7 +27,11 @@ pub struct Pid1Config {
     /// PID 1: reap every child, and kill every remaining process at the
     /// end. Tests reap only their own children.
     pub reap_orphans: bool,
+    /// `config.spawner_socket()`: `[spawner] socket` when set.
     pub spawner_socket: PathBuf,
+    /// Who must own the socket (root in production): the runtime directory
+    /// is the kernel account's, so anything else there is not the helper's.
+    pub socket_owner: Option<u32>,
     pub socket_wait: Duration,
     /// Step 8: how long `andromedad` gets after the forwarded signal.
     pub stop_wait: Duration,
@@ -42,6 +46,7 @@ impl Pid1Config {
             privileged,
             reap_orphans: true,
             spawner_socket,
+            socket_owner: Some(0),
             socket_wait: Duration::from_secs(30),
             stop_wait: Duration::from_secs(30),
             backoff_unit: Duration::from_secs(1),
@@ -102,6 +107,15 @@ fn ended(status: rustix::process::WaitStatus) -> Option<Ended> {
         .exit_status()
         .map(Ended::Code)
         .or_else(|| status.terminating_signal().map(Ended::Signal))
+}
+
+/// The helper's socket is there: a socket (not followed through a link),
+/// owned by `owner`.
+#[must_use]
+pub fn socket_ready(path: &std::path::Path, owner: Option<u32>) -> bool {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_socket() && owner.is_none_or(|u| m.uid() == u))
 }
 
 fn signal_to(pid: u32, sig: Signal) {
@@ -166,7 +180,16 @@ impl Loop<'_> {
                 .map_or(Duration::ZERO, |d| d.since.elapsed());
             (self.log)(Event::Exited("andromedad", how));
             self.last = Some(how);
-            if std::mem::take(&mut self.both) || self.stopping {
+            if self.stopping {
+                return;
+            }
+            if std::mem::take(&mut self.both) {
+                // It went because the helper did. If the helper's restart
+                // already came (it left `andromedad` alone, still running),
+                // nothing else starts it again: start now.
+                if !self.held && self.restart_at.is_none() {
+                    self.restart_at = Some(Instant::now());
+                }
                 return;
             }
             let next = self.policy.after(how, ran);
@@ -210,7 +233,7 @@ impl Loop<'_> {
                 }
             }
             let deadline = Instant::now() + self.cfg.socket_wait;
-            while !self.cfg.spawner_socket.exists() {
+            while !socket_ready(&self.cfg.spawner_socket, self.cfg.socket_owner) {
                 if Instant::now() >= deadline || self.helper.is_none() {
                     (self.log)(Event::StartFailed(
                         "helper",
@@ -282,7 +305,9 @@ impl Loop<'_> {
         match self.last {
             Some(Ended::Code(c)) => u8::try_from(c).unwrap_or(1),
             Some(Ended::Signal(s)) => u8::try_from(128 + s).unwrap_or(1),
-            None => 0,
+            // `andromedad` never ran (held, or stopped first): ended by
+            // the signal, as a shell reports it.
+            None => u8::try_from(128 + sig.as_raw()).unwrap_or(1),
         }
     }
 }
