@@ -674,7 +674,7 @@ fn created_event(
         "rules_digest": snap.rules.digest(),
         "posture_digest": issued.envelope.posture_digest,
         "client_ref": req.client_ref,
-        "predecessor": link.map(|l| l.predecessor),
+        "predecessor": link.and_then(|l| l.predecessor),
         "inherited_taint": parent
             .map(|p| p.taint.sources().len())
             .or_else(|| link.map(|l| l.taint.sources().len()))
@@ -1270,6 +1270,11 @@ impl SessionService {
     /// taint (T03 §4.8); a link that cannot be read refuses the creation
     /// (503), never starts it clean. Without a link nothing was ever closed
     /// under the reference: a new conversation.
+    ///
+    /// The reference is free here (no open session holds it), so a holder
+    /// the link still names that never closed cleanly was lost with its
+    /// log, however that happened: its reference gets an `unknown` source
+    /// first, and the new session continues from it (#208).
     async fn create_continuing(
         &self,
         by: Principal,
@@ -1280,32 +1285,33 @@ impl SessionService {
         let lock = self.link_lock(client_ref);
         let result = async {
             let _held = lock.lock().await;
-            let link = self.inner.dirs.read_link(client_ref)?;
-            let view = self.create_with(by, req, None, link.as_ref(), now).await?;
-            if let (Some(mut link), SessionView::Full(v)) = (link, &view) {
-                // The successor's `opened` record already names its
-                // predecessor; this only lets the predecessor show it.
-                link.successor = Some(v.id);
-                if let Err(e) = self.inner.dirs.write_link(&link) {
-                    tracing::warn!(error = %e, session = %v.id, "the link could not name its successor");
-                }
+            let dirs = &self.inner.dirs;
+            let mut link = dirs.read_link(client_ref)?;
+            if let Some(lost) = link.as_ref().and_then(RefLink::lost_holder) {
+                tracing::warn!(session = %lost, "a Web session was lost without closing; its reference starts tainted");
+                dirs.link_unknown(client_ref, lost, true, now)?;
+                link = dirs.read_link(client_ref)?;
             }
-            Ok(view)
+            self.create_with(by, req, None, Some((client_ref, link.as_ref())), now)
+                .await
         }
         .await;
         self.release_link_lock(client_ref, lock);
         result
     }
 
+    /// `web`: a Web session's reference, under its link lock, and the link
+    /// it continues, if any.
     async fn create_with(
         &self,
         by: Principal,
         req: &CreateSession,
         parent: Option<(&SessionState, u32)>,
-        link: Option<&RefLink>,
+        web: Option<(&str, Option<&RefLink>)>,
         now: DateTime<Utc>,
     ) -> Result<SessionView, SessionError> {
         let i = &self.inner;
+        let link = web.and_then(|(_, l)| l);
         let snap = i.ports.ctx.snapshot();
         let id = SessionId::new();
         let parent_usage = parent.map(|(p, _)| (self.usage_of(p), self.grant_usage_of(p)));
@@ -1362,11 +1368,19 @@ impl SessionService {
                 .or_else(|| link.map(|l| l.taint.sources().to_vec()))
                 .unwrap_or_default(),
             inherited_dropped: link.map_or(0, |l| l.taint.dropped()),
-            predecessor: link.map(|l| l.predecessor),
+            predecessor: link.and_then(|l| l.predecessor),
             envelope: issued.envelope.clone(),
             audit_seq: 0,
         }));
         let event = created_event(by, req, parent.map(|(p, _)| p), link, &issued, &snap);
+        // A Web session is named as its reference's holder before its first
+        // record: lost later with its log and its checkpoint, it still
+        // never frees the reference clean (#208).
+        if let Some((r, old)) = web {
+            let mut marker = old.cloned().unwrap_or_else(|| RefLink::first(r, id));
+            marker.successor = Some(id);
+            i.dirs.write_link(&marker)?;
+        }
         match self.write_opened(id, event, opened.clone(), now).await {
             Ok((audit_seq, seq)) => {
                 let state = SessionState::first(&line(seq, now, opened.with_audit_seq(audit_seq)))
@@ -1374,6 +1388,15 @@ impl SessionService {
                 Ok(self.register(state))
             }
             Err(e) => {
+                // It never existed: the link goes back as it was. If that
+                // fails, the marker makes the next session under the
+                // reference start with an `unknown` source (too strict,
+                // never too lax).
+                if let Some((r, old)) = web
+                    && let Err(e) = i.dirs.restore_link(r, old)
+                {
+                    tracing::warn!(error = %e, session = %id, "the link of a failed creation could not be restored");
+                }
                 // The child never existed: give its share back now, or the
                 // start reconciliation does.
                 for a in held {
@@ -1610,7 +1633,7 @@ impl SessionService {
                         .read_link(r)
                         .ok()
                         .flatten()
-                        .filter(|l| l.predecessor == id)
+                        .filter(|l| l.predecessor == Some(id))
                         .and_then(|l| l.successor);
                 }
                 Ok(view)
@@ -2160,19 +2183,19 @@ impl SessionService {
             if let Some(old) = &old {
                 merge_taint(&mut taint, &old.taint).map_err(|reason| {
                     SessionStoreError::Corrupt {
-                        id: old.predecessor,
+                        id: old.predecessor.unwrap_or(state.id),
                         reason,
                     }
                 })?;
             }
             let successor = old
-                .filter(|o| o.predecessor == state.id)
+                .filter(|o| o.predecessor == Some(state.id))
                 .and_then(|o| o.successor);
             dirs.write_link(&RefLink {
                 v: 1,
                 client_ref: r.to_owned(),
-                predecessor: state.id,
-                closed_at: state.closed.as_ref().map_or(now, |c| c.at),
+                predecessor: Some(state.id),
+                closed_at: Some(state.closed.as_ref().map_or(now, |c| c.at)),
                 taint,
                 successor,
             })?;
@@ -2183,13 +2206,16 @@ impl SessionService {
         result
     }
 
-    /// The link of a Web session whose log failed a check: an `unknown`
-    /// source naming it, merged into whatever the link held.
+    /// The link of an open Web session whose log failed a check or is
+    /// gone: an `unknown` source naming it, merged into whatever the link
+    /// held; the next session continues from it.
     async fn link_unreadable(&self, client_ref: &str, id: SessionId) -> Result<(), SessionError> {
         let lock = self.link_lock(client_ref);
         let result = {
             let _held = lock.lock().await;
-            self.inner.dirs.link_unknown(client_ref, id, Utc::now())
+            self.inner
+                .dirs
+                .link_unknown(client_ref, id, true, Utc::now())
         };
         self.release_link_lock(client_ref, lock);
         result.map_err(SessionError::from)

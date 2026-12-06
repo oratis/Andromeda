@@ -37,17 +37,47 @@ const LINKS: &str = "links";
 /// session under the same reference starts with it. Written before that
 /// session's `closed` record, so a close never frees the reference without
 /// it.
+///
+/// `successor` names the session that holds the reference now. It is
+/// written before that session's first record, so the link of a reference
+/// whose session is not open and never closed cleanly (`successor` is set
+/// and is not `predecessor`) shows a session lost with its taint (#208).
+/// Before the first close under a reference the link is only that marker:
+/// no `predecessor`, no `closed_at`, no taint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefLink {
     pub v: u32,
     pub client_ref: String,
     /// The session that closed last under this reference.
-    pub predecessor: SessionId,
-    pub closed_at: DateTime<Utc>,
+    pub predecessor: Option<SessionId>,
+    pub closed_at: Option<DateTime<Utc>>,
     pub taint: TaintState,
-    /// The session that continued it, once there is one.
+    /// The session that holds the reference now (continues it), once
+    /// there is one.
     pub successor: Option<SessionId>,
+}
+
+impl RefLink {
+    /// The marker naming `holder` as the first session under `client_ref`.
+    #[must_use]
+    pub fn first(client_ref: &str, holder: SessionId) -> Self {
+        Self {
+            v: 1,
+            client_ref: client_ref.to_owned(),
+            predecessor: None,
+            closed_at: None,
+            taint: TaintState::default(),
+            successor: Some(holder),
+        }
+    }
+
+    /// A session named as the holder that neither is `predecessor` (it
+    /// never closed cleanly) nor, the caller knows, is open: lost.
+    #[must_use]
+    pub fn lost_holder(&self) -> Option<SessionId> {
+        self.successor.filter(|s| self.predecessor != Some(*s))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -624,11 +654,16 @@ impl SessionDirs {
     }
 
     /// A Web session whose taint can no longer be read (its log failed a
-    /// check): an `unknown` source naming it is merged into its reference's
-    /// link, so the next session there starts tainted, never clean. An
-    /// unreadable link is replaced: the result is tainted anyway. The
-    /// caller serializes link changes (the service's link lock; recovery
-    /// runs alone).
+    /// check, or it is gone): an `unknown` source naming it is merged into
+    /// its reference's link, so the next session there starts tainted,
+    /// never clean. An unreadable link is replaced: the result is tainted
+    /// anyway. The caller serializes link changes (the service's link lock;
+    /// recovery runs alone).
+    ///
+    /// `holder`: the session was open, so it was the newest under its
+    /// reference, and the next one continues from it. A closed session is
+    /// older than (or is) the link's `predecessor`: the link keeps its
+    /// `predecessor` and `successor`, and only its taint grows.
     ///
     /// # Errors
     /// The link cannot be written.
@@ -636,6 +671,7 @@ impl SessionDirs {
         &self,
         client_ref: &str,
         id: SessionId,
+        holder: bool,
         at: DateTime<Utc>,
     ) -> Result<(), SessionStoreError> {
         let old = self.read_link(client_ref).ok().flatten();
@@ -649,28 +685,65 @@ impl SessionDirs {
         taint
             .record(source)
             .map_err(|e| corrupt(id, e.to_string()))?;
-        self.write_link(&RefLink {
-            v: 1,
-            client_ref: client_ref.to_owned(),
-            predecessor: id,
-            closed_at: at,
-            taint,
-            successor: None,
-        })
+        let link = match old {
+            Some(old) if !holder => RefLink { taint, ..old },
+            _ => RefLink {
+                v: 1,
+                client_ref: client_ref.to_owned(),
+                predecessor: Some(id),
+                closed_at: Some(at),
+                taint,
+                successor: None,
+            },
+        };
+        self.write_link(&link)
+    }
+
+    /// Put back the link a creation replaced with its marker (`None`: there
+    /// was none), when the creation failed before its first record.
+    ///
+    /// # Errors
+    /// I/O errors.
+    pub fn restore_link(
+        &self,
+        client_ref: &str,
+        old: Option<&RefLink>,
+    ) -> Result<(), SessionStoreError> {
+        if let Some(old) = old {
+            return self.write_link(old);
+        }
+        let path = self.link_path(client_ref);
+        match fs::remove_file(&path) {
+            Ok(()) => sync_dir(&self.links),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(io(&path)(e)),
+        }
     }
 
     /// The `client_ref` of a Web session (no parent) from the first line of
-    /// its log, which a chain that fails further on still has.
-    fn web_ref_in(dir: &Path) -> Option<String> {
-        let file = File::open(dir.join(EVENTS)).ok()?;
-        let mut first = String::new();
-        BufReader::new(file.take(4 << 20))
-            .read_line(&mut first)
-            .ok()?;
-        let line: SessionLine = serde_json::from_str(&first).ok()?;
-        match line.rec {
-            SessionRec::Opened(o) if o.parent.is_none() => o.client_ref,
-            _ => None,
+    /// its log, which a chain that fails further on still has, or else from
+    /// its checkpoint (a log lost, or its first line unreadable). A session
+    /// with neither is caught by its link's holder marker instead.
+    fn web_ref_in(id: SessionId, dir: &Path) -> Option<String> {
+        let from_log = || {
+            let file = File::open(dir.join(EVENTS)).ok()?;
+            let mut first = String::new();
+            BufReader::new(file.take(4 << 20))
+                .read_line(&mut first)
+                .ok()?;
+            let line: SessionLine = serde_json::from_str(&first).ok()?;
+            match line.rec {
+                SessionRec::Opened(o) => Some((o.parent, o.client_ref)),
+                _ => None,
+            }
+        };
+        let from_checkpoint = || {
+            let cp = read_checkpoint(dir).filter(|cp| cp.fits(id))?;
+            Some((cp.state.parent, cp.state.client_ref))
+        };
+        match from_log().or_else(from_checkpoint)? {
+            (None, r) => r,
+            (Some(_), _) => None,
         }
     }
 
@@ -737,8 +810,8 @@ impl SessionDirs {
                 Err(SessionStoreError::Corrupt { .. }) => {
                     // Before its reference is free (it never reaches the
                     // index): review blocker 2, #208.
-                    if let Some(r) = Self::web_ref_in(&self.open_dir(id)) {
-                        self.link_unknown(&r, id, chrono::Utc::now())?;
+                    if let Some(r) = Self::web_ref_in(id, &self.open_dir(id)) {
+                        self.link_unknown(&r, id, true, chrono::Utc::now())?;
                     }
                     self.mark_corrupt(id)?;
                     report.sessions_corrupt.push(id);
@@ -756,8 +829,8 @@ impl SessionDirs {
                 Ok(()) => {}
                 Err(SessionStoreError::Corrupt { .. }) => {
                     // Late taint after its close may be unreadable now.
-                    if let Some(r) = Self::web_ref_in(&self.closed_dir(id)) {
-                        self.link_unknown(&r, id, chrono::Utc::now())?;
+                    if let Some(r) = Self::web_ref_in(id, &self.closed_dir(id)) {
+                        self.link_unknown(&r, id, false, chrono::Utc::now())?;
                     }
                     set_aside(&self.closed_dir(id))?;
                     report.sessions_corrupt.push(id);
