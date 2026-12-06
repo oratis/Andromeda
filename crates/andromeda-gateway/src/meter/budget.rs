@@ -348,6 +348,7 @@ pub(super) fn unpriced(scope: &Scope, provider: &str, model: Option<&str>) -> Re
     let mut details = scope_details(scope);
     details.insert("dimension".to_owned(), json!("cost_usd_micros"));
     details.insert("provider".to_owned(), json!(provider));
+    let model = model.map(crate::audit::clip);
     details.insert("model".to_owned(), json!(model));
     Refusal::new(
         429,
@@ -355,7 +356,7 @@ pub(super) fn unpriced(scope: &Scope, provider: &str, model: Option<&str>) -> Re
         format!(
             "a cost budget applies and model \"{}\" of provider \"{provider}\" has no price. \
              Operator: add a [[price]] row to the providers overlay, or set unpriced = \"allow\" under [pricing]",
-            model.unwrap_or("")
+            model.as_deref().unwrap_or("")
         ),
     )
     .with_reason("unpriced_model")

@@ -171,8 +171,12 @@ impl Streamed {
                 "type": "error",
                 "error": {"type": "api_error", "message": format!("[andromeda:{code}] {message}")},
             });
+            // The blank line first ends whatever event the last frame cut
+            // off midway (#207 review): glued to it, the error would arrive
+            // as an unknown event the SDK ignores. With nothing pending a
+            // blank line dispatches nothing.
             return Poll::Ready(Some(Ok(Frame::data(Bytes::from(format!(
-                "event: error\ndata: {event}\n\n"
+                "\n\nevent: error\ndata: {event}\n\n"
             ))))));
         }
         Poll::Ready(Some(Err(if outcome == Outcome::TimedOut {
@@ -275,4 +279,183 @@ impl Body for Streamed {
 
 fn timed_out(message: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::TimedOut, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex as StdMutex;
+
+    use hyper_util::rt::TokioIo;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    /// A provider that sends a chunked event stream's head and `sent`, then
+    /// breaks the connection, or (`hang`) goes quiet.
+    async fn provider(sent: &'static str, hang: bool) -> Incoming {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                        transfer-encoding: chunked\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            let chunk = format!("{:x}\r\n{sent}\r\n", sent.len());
+            socket.write_all(chunk.as_bytes()).await.unwrap();
+            if hang {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            // Dropped without the last chunk: the stream breaks.
+        });
+        let stream = TcpStream::connect(address).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let request = http::Request::get("/")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        sender.send_request(request).await.unwrap().into_body()
+    }
+
+    #[derive(Clone, Default)]
+    struct Ended(Arc<StdMutex<Option<Outcome>>>);
+
+    impl Tap for Ended {
+        fn observe(&mut self, _: &[u8]) {}
+        fn finish(&mut self, outcome: Outcome) {
+            *self.0.lock().unwrap() = Some(outcome);
+        }
+    }
+
+    /// What the client receives: the bytes, and whether the body ended in
+    /// an error (a cut connection) rather than cleanly.
+    async fn relay(body: Streamed) -> (String, bool) {
+        let mut body = std::pin::pin!(body);
+        let mut bytes = Vec::new();
+        loop {
+            match std::future::poll_fn(|context| body.as_mut().poll_frame(context)).await {
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        bytes.extend_from_slice(data);
+                    }
+                }
+                Some(Err(_)) => return (String::from_utf8_lossy(&bytes).into_owned(), true),
+                None => return (String::from_utf8_lossy(&bytes).into_owned(), false),
+            }
+        }
+    }
+
+    /// The events an SDK's server-sent-events parser dispatches (the
+    /// WHATWG rules: a blank line dispatches an event with data; a line
+    /// still unterminated at the end is dropped).
+    fn dispatched(text: &str) -> Vec<(String, String)> {
+        let mut events = Vec::new();
+        let (mut name, mut data) = (String::new(), Vec::<String>::new());
+        for line in text
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+        {
+            let line = line.trim_end_matches('\n').trim_end_matches('\r');
+            if line.is_empty() {
+                if !data.is_empty() {
+                    let event = if name.is_empty() {
+                        "message".to_owned()
+                    } else {
+                        name.clone()
+                    };
+                    events.push((event, data.join("\n")));
+                }
+                name.clear();
+                data.clear();
+            } else if let Some(value) = line.strip_prefix("event:") {
+                name = value.strip_prefix(' ').unwrap_or(value).to_owned();
+            } else if let Some(value) = line.strip_prefix("data:") {
+                data.push(value.strip_prefix(' ').unwrap_or(value).to_owned());
+            }
+        }
+        events
+    }
+
+    /// Adversarial (#207 review): an Anthropic stream cut in the middle of
+    /// an event, on its `event:` line or its `data:` line, still hands the
+    /// SDK's parser an `error` event as its last word, then ends cleanly.
+    /// Glued to the half event, the error would be an unknown event the
+    /// SDK ignores.
+    #[tokio::test]
+    async fn a_stream_cut_mid_event_still_ends_with_an_error_the_sdk_sees() {
+        for sent in [
+            "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: content_bl",
+            "event: message_start\ndata: {\"type\":\"message_start\"}\n\n\
+             event: content_block_delta\ndata: {\"type\":\"content_blo",
+            "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: ping\ndata: {}\n",
+        ] {
+            let ended = Ended::default();
+            let streamed = Streamed::new(
+                provider(sent, false).await,
+                Box::new(ended.clone()),
+                Duration::from_secs(5),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .with_error_event();
+            let (text, cut) = relay(streamed).await;
+            assert!(!cut, "ends cleanly after the error event");
+            let events = dispatched(&text);
+            let (name, data) = events.last().unwrap();
+            assert_eq!(name, "error", "{text:?}");
+            assert!(data.contains("[andromeda:upstream_unavailable]"), "{data}");
+            assert_eq!(*ended.0.lock().unwrap(), Some(Outcome::UpstreamError));
+        }
+        // The same at an emergency stop.
+        let stop = StopSwitch::default();
+        let ended = Ended::default();
+        let streamed = Streamed::new(
+            provider(
+                "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: content_bl",
+                true,
+            )
+            .await,
+            Box::new(ended.clone()),
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .with_stop(stop.stopped())
+        .with_error_event();
+        let relayed = tokio::spawn(relay(streamed));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.set(true);
+        let (text, cut) = relayed.await.unwrap();
+        assert!(!cut);
+        let events = dispatched(&text);
+        assert_eq!(
+            events.first().map(|(name, _)| name.as_str()),
+            Some("message_start")
+        );
+        let (name, data) = events.last().unwrap();
+        assert_eq!(name, "error");
+        assert!(data.contains("[andromeda:stopped]"), "{data}");
+        assert_eq!(*ended.0.lock().unwrap(), Some(Outcome::Stopped));
+    }
+
+    /// The `OpenAI` and Gemini streams have no error event their SDKs read:
+    /// cut mid-event, the client's body ends in an error, which their SDKs
+    /// report, and nothing is appended (T05 §4.9).
+    #[tokio::test]
+    async fn other_streams_cut_mid_event_end_in_an_error() {
+        let ended = Ended::default();
+        let streamed = Streamed::new(
+            provider("data: {\"choices\":[{\"delta\":{\"content\":\"he", false).await,
+            Box::new(ended.clone()),
+            Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
+        );
+        let (text, cut) = relay(streamed).await;
+        assert!(cut, "the client sees the stream break");
+        assert!(!text.contains("event: error"));
+        assert_eq!(dispatched(&text), Vec::new());
+        assert_eq!(*ended.0.lock().unwrap(), Some(Outcome::UpstreamError));
+    }
 }

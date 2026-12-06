@@ -270,7 +270,7 @@ fn post(path: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
 /// provider-shaped refusal carries as `andromeda` (T05 §4.9).
 fn json_body(text: &str) -> Value {
     let value: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text:?}"));
-    value.get("andromeda").cloned().unwrap_or(value)
+    ours(&value)
 }
 
 #[tokio::test]
@@ -967,4 +967,47 @@ async fn refusals_take_the_shape_of_the_route_asked_for() {
     assert_eq!(status, 404);
     let body: Value = serde_json::from_str(&answer).unwrap();
     assert_eq!(body["error"], "not_found");
+    // #207 review: refused after the prefix is known (route whitelist,
+    // query, an unknown compat id), still in that family's shape.
+    for (path, status, shape) in [
+        (
+            "/gemini/v1beta/models/gemini-x:embedContent",
+            404,
+            "NOT_FOUND",
+        ),
+        (
+            "/gemini/v1beta/models/gemini-x:generateContent?debug=1",
+            400,
+            "INVALID_ARGUMENT",
+        ),
+    ] {
+        let (got, answer) = exchange(harness.address, &post(path, &[json], "{}")).await;
+        assert_eq!(got, status, "{path}: {answer}");
+        let body: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(body["error"]["status"], shape, "{path}");
+        assert_eq!(body["error"]["code"], status, "{path}");
+    }
+    let (status, answer) = exchange(
+        harness.address,
+        &post("/compat/nobody/chat/completions", &[json], "{}"),
+    )
+    .await;
+    assert_eq!(status, 422, "{answer}");
+    let body: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(body["error"]["code"], "provider_unknown");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+}
+
+/// The gateway's own part of an answer: the 00 shape, which a
+/// provider-shaped refusal carries as `andromeda` with the message in the
+/// family's own `error.message` (T05 §4.9).
+fn ours(value: &Value) -> Value {
+    let Some(mut ours) = value.get("andromeda").cloned() else {
+        return value.clone();
+    };
+    if let Some(message) = value["error"]["message"].as_str() {
+        let message = message.split_once("] ").map_or(message, |(_, rest)| rest);
+        ours["message"] = Value::String(message.to_owned());
+    }
+    ours
 }

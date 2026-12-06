@@ -685,7 +685,8 @@ fn admit_model(admitted: &Admitted) -> Result<(), Refusal> {
             403,
             "forbidden",
             format!(
-                "model \"{model}\" is not allowed for provider \"{}\" by the current routes.",
+                "model \"{}\" is not allowed for provider \"{}\" by the current routes.",
+                clip(model),
                 provider.id
             ),
         )

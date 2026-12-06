@@ -108,28 +108,28 @@ pub struct Upstream {
     config: GatewayConfig,
     taps: Arc<TapFactory>,
     /// The emergency stop (T05 §4.9): ends every exchange in flight.
-    stop: Option<StopSwitch>,
+    stop: StopSwitch,
 }
 
 impl Upstream {
+    /// `stop` is the listener's [`StopSwitch`] (`GatewayParts.stop`): when
+    /// it is set, an exchange still waiting for its head gets 503
+    /// `stopped` and a stream ends at once (T05 §4.9). Required, so no
+    /// wiring can leave streams running through a stop (#207 review).
     #[must_use]
-    pub fn new(client: Client, secrets: Arc<SecretStore>, config: GatewayConfig) -> Self {
+    pub fn new(
+        client: Client,
+        secrets: Arc<SecretStore>,
+        config: GatewayConfig,
+        stop: StopSwitch,
+    ) -> Self {
         Self {
             client,
             secrets,
             config,
             taps: Arc::new(|_: &TapRequest<'_>| Box::new(NoTap) as Box<dyn Tap>),
-            stop: None,
+            stop,
         }
-    }
-
-    /// Ends exchanges in flight when `stop` is set: one still waiting for
-    /// the response head gets 503 `stopped`, a stream ends at once (T05
-    /// §4.9). `andromedad` gives the listener's [`StopSwitch`].
-    #[must_use]
-    pub fn with_stop(mut self, stop: StopSwitch) -> Self {
-        self.stop = Some(stop);
-        self
     }
 
     #[must_use]
@@ -199,46 +199,7 @@ impl Upstream {
             .request_for(&mut admitted)
             .map_err(|refusal| (refusal, Outcome::NotSent))?;
         let deadline = Instant::now() + self.total_time(&provider);
-        let first_byte = Duration::from_secs(self.config.first_byte_timeout_seconds);
-        // From here the request may have reached the provider.
-        pending.on_drop = Outcome::ClientAborted;
-        let sent = unless_stopped(
-            tokio::time::timeout_at(
-                deadline.min(Instant::now() + first_byte),
-                self.client.send(&provider, request),
-            ),
-            self.stop.as_ref().map(StopSwitch::stopped),
-        )
-        .await;
-        let Some(sent) = sent else {
-            return Err((
-                Refusal::new(503, "stopped", "Andromeda is in emergency stop"),
-                Outcome::Stopped,
-            ));
-        };
-        let response = match sent {
-            Err(_) => {
-                return Err((
-                    Refusal::new(
-                        504,
-                        "upstream_timeout",
-                        format!("{} did not answer in time", provider.id),
-                    ),
-                    Outcome::TimedOut,
-                ));
-            }
-            Ok(Err(error)) => {
-                // Only a failure before sending is `NotSent`: a request that
-                // may have been written may also have been billed.
-                let outcome = if matches!(error, ConnectError::Broken(_)) {
-                    Outcome::UpstreamError
-                } else {
-                    Outcome::NotSent
-                };
-                return Err((connect_refusal(&error, provider.id.as_str()), outcome));
-            }
-            Ok(Ok(response)) => response,
-        };
+        let response = self.send(&provider, request, deadline, pending).await?;
         // The request body has been written: its memory share goes back.
         drop(admitted);
 
@@ -302,12 +263,67 @@ impl Upstream {
         Ok(reply)
     }
 
+    /// Sends `request`, within the first-byte time and unless the stop
+    /// comes first; a refusal comes back with the outcome its tap
+    /// finishes with.
+    async fn send(
+        &self,
+        provider: &Provider,
+        request: Request<Full<Bytes>>,
+        deadline: Instant,
+        pending: &mut Pending,
+    ) -> Result<Response<Incoming>, (Refusal, Outcome)> {
+        let first_byte = Duration::from_secs(self.config.first_byte_timeout_seconds);
+        // Stopped before anything was sent: nothing to charge (#207 review).
+        if self.stop.is_stopped() {
+            return Err((
+                Refusal::new(503, "stopped", "Andromeda is in emergency stop"),
+                Outcome::NotSent,
+            ));
+        }
+        // From here the request may have reached the provider.
+        pending.on_drop = Outcome::ClientAborted;
+        let sent = unless_stopped(
+            tokio::time::timeout_at(
+                deadline.min(Instant::now() + first_byte),
+                self.client.send(provider, request),
+            ),
+            Some(self.stop.stopped()),
+        )
+        .await;
+        let Some(sent) = sent else {
+            return Err((
+                Refusal::new(503, "stopped", "Andromeda is in emergency stop"),
+                Outcome::Stopped,
+            ));
+        };
+        match sent {
+            Err(_) => Err((
+                Refusal::new(
+                    504,
+                    "upstream_timeout",
+                    format!("{} did not answer in time", provider.id),
+                ),
+                Outcome::TimedOut,
+            )),
+            Ok(Err(error)) => {
+                // Only a failure before sending is `NotSent`: a request that
+                // may have been written may also have been billed.
+                let outcome = if matches!(error, ConnectError::Broken(_)) {
+                    Outcome::UpstreamError
+                } else {
+                    Outcome::NotSent
+                };
+                Err((connect_refusal(&error, provider.id.as_str()), outcome))
+            }
+            Ok(Ok(response)) => Ok(response),
+        }
+    }
+
     /// A response body that ends at the emergency stop and, for an
     /// Anthropic event stream, ends a failure with an `event: error`.
     fn streamed(&self, mut streamed: Streamed, family: Family, headers: &HeaderMap) -> Streamed {
-        if let Some(stop) = &self.stop {
-            streamed = streamed.with_stop(stop.stopped());
-        }
+        streamed = streamed.with_stop(self.stop.stopped());
         let event_stream = headers
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
@@ -400,6 +416,12 @@ impl Upstream {
                 Some(provider.family),
             );
             *reply.status_mut() = status;
+            // The provider's own back-off (a 429's) still reaches the SDK.
+            if let Some(after) = headers.get(header::RETRY_AFTER) {
+                reply
+                    .headers_mut()
+                    .insert(header::RETRY_AFTER, after.clone());
+            }
             return reply;
         };
         headers.remove(header::CONTENT_LENGTH);

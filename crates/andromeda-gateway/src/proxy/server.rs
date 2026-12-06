@@ -30,7 +30,7 @@ use super::handoff::{
     ConnectionSlot, FirstLine, Handoff, Rewind, origin_form, read_first_line, trim_line,
 };
 use super::refusal::Refusal;
-use super::route::{ProviderRef, RouteKind, Target, parse_target, provider};
+use super::route::{ProviderRef, RouteKind, Target, family_of, parse_target, provider};
 use crate::audit::{AuditPipe, RequestAudit};
 use crate::config::GatewayConfig;
 use crate::registry::{CompiledModels, Family, Provider};
@@ -369,6 +369,7 @@ impl Gateway {
         let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
         // G2 and G5 together: the route whitelist is public (T05 §4.6.4),
         // and the token's place (Gemini's `key`) depends on the query.
+        *family = family_of(path_and_query);
         let mut target = parse_target(parts.method.as_str(), path_and_query, models.providers())?;
         *family = Some(target.family);
         // G3.

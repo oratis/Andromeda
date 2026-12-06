@@ -277,8 +277,7 @@ async fn start_inner(
         Duration::from_secs(config.connect_timeout_seconds),
     );
     let stop = StopSwitch::default();
-    let mut forward =
-        Upstream::new(client, Arc::clone(&secrets), config.clone()).with_stop(stop.clone());
+    let mut forward = Upstream::new(client, Arc::clone(&secrets), config.clone(), stop.clone());
     if let Some(taps) = taps {
         forward = forward.with_taps(taps);
     }
@@ -447,7 +446,7 @@ fn anthropic_body(model: &str, stream: bool) -> String {
 /// provider-shaped refusal carries as `andromeda` (T05 §4.9).
 fn json(text: &str) -> Value {
     let value: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text:?}"));
-    value.get("andromeda").cloned().unwrap_or(value)
+    ours(&value)
 }
 
 /// What reached the provider: the stored key through the provider's own
@@ -1312,4 +1311,69 @@ async fn a_broken_anthropic_stream_ends_with_an_error_event() {
         "{}",
         reply.body
     );
+}
+
+/// The gateway's own part of an answer: the 00 shape, which a
+/// provider-shaped refusal carries as `andromeda` with the message in the
+/// family's own `error.message` (T05 §4.9).
+fn ours(value: &Value) -> Value {
+    let Some(mut ours) = value.get("andromeda").cloned() else {
+        return value.clone();
+    };
+    if let Some(message) = value["error"]["message"].as_str() {
+        let message = message.split_once("] ").map_or(message, |(_, rest)| rest);
+        ours["message"] = Value::String(message.to_owned());
+    }
+    ours
+}
+
+/// #207 review: a request that reaches the forwarder after the stop was
+/// set (it was queued at G13) is answered 503 and finishes `NotSent`, so it
+/// is never charged; nothing reaches the provider.
+#[tokio::test]
+async fn a_request_stopped_before_it_is_sent_is_not_charged() {
+    use andromeda_gateway::proxy::body::Prepared;
+    use andromeda_gateway::proxy::route::parse_target;
+
+    let (seen, taps) = recording();
+    let harness = start_with("local", None, GatewayConfig::default(), Some(taps)).await;
+    let target =
+        parse_target("POST", "/anthropic/v1/messages", harness.models.providers()).unwrap();
+    let provider = harness
+        .models
+        .providers()
+        .get(&andromeda_core::ProviderId::new("anthropic").unwrap())
+        .unwrap()
+        .clone();
+    let quota = Arc::new(tokio::sync::Semaphore::new(1))
+        .acquire_owned()
+        .await
+        .unwrap();
+    let admitted = andromeda_gateway::proxy::Admitted {
+        target,
+        provider,
+        models: Arc::clone(&harness.models),
+        prepared: Prepared {
+            provider: andromeda_core::ProviderId::new("anthropic").unwrap(),
+            family: andromeda_gateway::registry::Family::Anthropic,
+            model: Some("claude-mock-smoke".into()),
+            stream: false,
+            body: anthropic_body("claude-mock-smoke", false).into_bytes(),
+            limits: andromeda_gateway::proxy::body::OutputLimits::default(),
+        },
+        token: andromeda_gateway::TokenMatch {
+            id: uuid::Uuid::new_v4(),
+            label: TokenLabel::Lisa,
+            uid: None,
+            budget: None,
+        },
+        headers: http::HeaderMap::new(),
+        remote: "127.0.0.1:1".parse().unwrap(),
+        quota,
+    };
+    harness.stop.set(true);
+    let response = harness.upstream.forward(admitted).await;
+    assert_eq!(response.status(), 503);
+    assert_eq!(take(&seen).outcomes, vec![Outcome::NotSent]);
+    assert!(harness.mock.requests().is_empty(), "nothing was sent");
 }

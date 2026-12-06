@@ -392,7 +392,17 @@ async fn ask(metering: &Metering, admitted: Admitted) -> Answer {
         // The gateway's own part: a provider-shaped refusal carries the
         // 00 shape as `andromeda` (T05 §4.9).
         let value: Value = serde_json::from_slice(&bytes).unwrap();
-        value.get("andromeda").cloned().unwrap_or(value)
+        match value.get("andromeda").cloned() {
+            // The message lives once, in the family's `error.message`.
+            Some(mut ours) => {
+                if let Some(message) = value["error"]["message"].as_str() {
+                    let message = message.split_once("] ").map_or(message, |(_, rest)| rest);
+                    ours["message"] = Value::String(message.to_owned());
+                }
+                ours
+            }
+            None => value,
+        }
     };
     // The ledger's task runs on this runtime.
     for _ in 0..10 {
