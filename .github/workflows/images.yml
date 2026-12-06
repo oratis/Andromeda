@@ -196,6 +196,13 @@ jobs:
           merge-multiple: true
       # Only spares snapshot.debian.org the downloads: sources.py checks every
       # cached file against the snapshot's SHA-1 and its .dsc's SHA-256.
+      # The digests merge tags, to check the manifest against (push only).
+      - uses: actions/download-artifact@v8
+        if: env.PUSH_SOURCES == 'true'
+        with:
+          pattern: digest-*
+          path: out/merge-digests
+          merge-multiple: true
       - uses: actions/cache@v5
         with:
           path: out/sources/files
@@ -225,7 +232,13 @@ jobs:
         if: env.PUSH_SOURCES == 'true'
         working-directory: out/sources
         run: |
-          python3 ../../images/linux/scripts/sources.py annotations manifest.json --revision "$GITHUB_SHA" \
+          # The manifest names exactly the digests merge tags (#267 review).
+          expect=()
+          for file in ../merge-digests/*; do
+            name=$(basename "$file")
+            expect+=(--image "${name%-*}/${name##*-}=$(cat "$file")")
+          done
+          python3 ../../images/linux/scripts/sources.py annotations manifest.json "${expect[@]}" --revision "$GITHUB_SHA" \
             --epoch "$(git log -1 --format=%ct HEAD)" > "$RUNNER_TEMP/annotations.json"
           tag="sha-${GITHUB_SHA::7}-sources"
           digest=$(oras push "$REPOSITORY:$tag" --artifact-type application/vnd.oratis.andromeda.sources.v1+tar \

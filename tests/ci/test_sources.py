@@ -123,10 +123,15 @@ class SnapshotServer:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 status, body = snap.serve(self.path)
+                # A body cut short: the length promised, part of it sent.
+                short = status == "short"
+                status = 200 if short else status
                 self.send_response(status)
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", str(len(body) + (100 if short else 0)))
                 self.end_headers()
                 self.wfile.write(body)
+                if short:
+                    self.close_connection = True
 
             def log_message(self, *args):
                 pass
@@ -159,7 +164,7 @@ AMD64 = status(("hello", "2.10-3", None, INSTALLED),
                ("libhello1", "2.10-3+b1", "hello (2.10-3)", INSTALLED),
                ("libattr1", "1:2.5.2-3", "attr", INSTALLED),
                ("gone", "1.0-1", None, "deinstall ok config-files"),
-               ("half", "1.0-1", None, "install reinstreq half-installed"))
+               ("never", "1.0-1", None, "purge ok not-installed"))
 ARM64 = status(("hello", "2.10-3", None, INSTALLED))
 
 
@@ -199,9 +204,25 @@ class StatusTests(unittest.TestCase):
 
     def test_malformed_status_is_refused(self):
         with self.assertRaisesRegex(sources.SourcesError, "Source"):
-            sources.sources_of(status(("x", "1", "Bad Name (1)", INSTALLED)))
+            sources.sources_of(status(("xx", "1", "Bad Name (1)", INSTALLED)))
         with self.assertRaisesRegex(sources.SourcesError, "without Package or Version"):
-            sources.sources_of("Package: x\nStatus: install ok installed\n")
+            sources.sources_of("Package: xx\nStatus: install ok installed\n")
+        # Names and versions are Debian's before they become paths.
+        for package, version, source in [("x", "1", None), ("Up", "1", None), ("a/b", "1", None),
+                                         ("xx", "../1", None), ("xx", "1/2", None), ("xx", "a1", None),
+                                         ("xx", "1", "src (1/../2)"), ("xx", "1", "src (x)")]:
+            with self.subTest(package=package, version=version, source=source):
+                with self.assertRaises(sources.SourcesError):
+                    sources.sources_of(status((package, version, source, INSTALLED)))
+        with self.assertRaisesRegex(sources.SourcesError, "three words"):
+            sources.sources_of("Package: xx\nStatus: installed\nVersion: 1\n")
+
+    def test_a_package_dpkg_did_not_finish_with_is_refused(self):
+        """#267 review: its files are in the image, so its source is owed."""
+        for state in ["install reinstreq half-installed", "install ok unpacked", "install ok half-configured",
+                      "install ok triggers-awaited", "install ok triggers-pending"]:
+            with self.subTest(state=state), self.assertRaisesRegex(sources.SourcesError, "did not finish"):
+                sources.sources_of(status(("hello", "2.10-3", None, state)))
 
     def test_dsc_checksums(self):
         text = dsc("hello", "2.10-3", [("a.tar.gz", b"a")]).decode()
@@ -228,7 +249,7 @@ class CollectTests(Fixture):
         self.assertEqual({f["name"]: f["sha256"] for f in by_name["hello"]["files"]},
                          {n: hashlib.sha256(d).hexdigest() for n, d in self.hello.items()})
         self.assertEqual(json.loads((out / "manifest.json").read_text()), manifest)
-        self.assertFalse([r for r in self.snapshot.requests if "gone" in r or "half" in r])
+        self.assertFalse([r for r in self.snapshot.requests if "gone" in r or "never" in r])
 
     def test_the_dsc_decides_the_file_names(self):
         # snapshot.debian.org lists a reused tarball under each version's name.
@@ -328,6 +349,13 @@ class CollectTests(Fixture):
         with self.assertRaisesRegex(sources.SourcesError, "503"):
             self.collect()
 
+    def test_a_body_cut_short_is_retried(self):
+        """#267 review: IncompleteRead (and TLS read errors) are retried."""
+        path = f"/file/{sha1(self.attr['attr_2.5.2.orig.tar.xz'])}"
+        self.snapshot.overrides[path] = [("short", b"partial")]
+        self.collect()
+        self.assertEqual(self.snapshot.requests.count(path), 2)
+
     def test_files_already_there_are_checked_like_downloads(self):
         out = self.tmp / "out"
         cached = out / "files/attr_2.5.2-3"
@@ -340,21 +368,40 @@ class CollectTests(Fixture):
         self.assertEqual((cached / "attr_2.5.2-3.debian.tar.xz").read_bytes(), self.attr["attr_2.5.2-3.debian.tar.xz"])
 
     def test_the_tar_is_the_same_bytes_for_the_same_inputs(self):
-        first, _ = self.collect("one")
-        second, _ = self.collect("two")
-        a, b = sources.write_tar(first, 1764547200), sources.write_tar(second, 1764547200)
+        first, manifest = self.collect("one")
+        second, other = self.collect("two", images={"cli/amd64": DIGEST_ARM64, "cli/arm64": DIGEST_AMD64})
+        self.assertNotEqual(other["images"], manifest["images"])
+        # Another commit's images, the same source packages: the same bytes,
+        # so the registry keeps one blob (#267 review: the manifest is not in it).
+        a, b = sources.write_tar(first, manifest, 1764547200), sources.write_tar(second, other, 1764547200)
         self.assertEqual(a.read_bytes(), b.read_bytes())
         with tarfile.open(a) as tar:
             members = tar.getmembers()
         names = [m.name for m in members]
-        self.assertEqual(names[0], "manifest.json")
-        self.assertEqual(names[1:], sorted(names[1:]))
+        self.assertNotIn("manifest.json", names)
+        self.assertEqual(names, sorted(names))
+        listed = {f"files/{p['name']}_{p['version'].split(':')[-1]}/{f['name']}"
+                  for p in manifest["sources"] for f in p["files"]}
+        self.assertEqual({n for n in names if n.count("/") == 2}, listed)
         for member in members:
             with self.subTest(member=member.name):
                 self.assertEqual((member.uid, member.gid, member.uname, member.gname), (0, 0, "", ""))
                 self.assertEqual(member.mtime, 1764547200)
                 self.assertEqual(member.mode, 0o755 if member.isdir() else 0o644)
                 self.assertTrue(member.isdir() or member.isfile())
+
+
+    def test_only_what_the_manifest_lists_goes_into_the_tar(self):
+        """#267 review: a restored cache holds other packages' files."""
+        out, manifest = self.collect()
+        stale = out / "files/oldpkg_1.0-1"
+        stale.mkdir(parents=True)
+        (stale / "oldpkg_1.0-1.dsc").write_text("old")
+        (out / "files/hello_2.10-3/extra.orig.tar.gz").write_text("not listed")
+        with tarfile.open(sources.write_tar(out, manifest, 0)) as tar:
+            names = tar.getnames()
+        self.assertFalse([n for n in names if "oldpkg" in n or "extra" in n], names)
+        self.assertIn("files/hello_2.10-3/hello_2.10-3.dsc", names)
 
 
 class CommandLineTests(Fixture):

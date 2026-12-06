@@ -869,12 +869,11 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 | `:<版本>-<profile>`（`release.yml`，T17 §4.8.5） | `:<版本>-sources` | 发布 |
 | — | `:edge-sources` | 移动标签，指向 main 上最新一次推送的源码，只为方便查找 |
 
-- **先源码，后镜像。** 同一个 job 里先推源码，再给镜像打标签。源码推不出去，打标签这一步也失败，所以不会出现带标签、却没有对应源码的镜像。
-- **保留。** 只要还有由它构建的镜像带着标签，对应的源码制品就不删。清理任务（将来有的话）先删镜像的标签，再删源码的标签与版本，删之前核对两件事，任一不满足就不删：
-  - 配对的镜像标签都已不在：`:sha-<短号>-sources` 对 `:sha-<短号>-<profile>`，`:<版本>-sources` 对 `:<版本>-<profile>`；
-  - 清单与注解里的每个按架构的镜像 digest，都不再被仓库里任何带标签的多架构 index 引用。只查“这个 digest 有没有标签”是不够的（#198 re-review）：
-    标签打在 `imagetools create` 或 `release` 推出的 index 上，按架构的 manifest 本身从来不带标签，那样的检查永远通过。
-  同一个仓库并不自动给出相同的保留期：清理无标签的版本时，必须照这条规则来。
+- **先源码，后镜像。** `images.yml`：单独的 `sources` job 推源码，给镜像打标签的 `merge` 依赖它（#198 re-review：按 profile 的 `merge` 各推一次会互相竞争）；`release.yml`：同一个 `release` job 先按 digest 推源码，再推镜像，打标签时也先源码后镜像（#267 review）。源码推不出去，后面的步骤都不运行，所以不会出现带标签、却没有对应源码的镜像，发布时连按 digest 可拉取的镜像也不会有。
+- **保留。** 只要由它构建的镜像还能拉取，对应的源码制品就不删。ghcr 是公开的，发布说明公开了 digest，没有标签的镜像版本仍能按 digest 拉取，所以“标签不在了”不够（#267 review）。
+  清理任务（将来有的话）先删镜像，再删源码，删源码之前核对：清单与注解里列出的每个按架构的 manifest，以及由它们组成的多架构 index，在仓库里按 digest 取都是 404。
+  任一个还取得到就不删。（#198 re-review 指出过另一种永远通过的检查：只查按架构的 digest 有没有标签，而标签从来打在 index 上。）
+  同一个仓库并不自动给出相同的保留期：清理无标签的版本时，必须照这条规则来。现在没有清理任务，这条规则也就没有测试；写清理任务的 PR 要带上它的测试。
 - **关联镜像与源码。**
   - 现在：靠标签的对应，以及源码清单和注解里的镜像 digest。
   - 计划中（Q9）：镜像的 SBOM 证明记下源码制品的 digest。`images.yml` 不做 SBOM 证明，发布时的证明是 T17 §4.10 的 cosign 步骤（Q9 已决定，仓库所有者 2026-12-06：“全部按照推荐进行”；随 T17-14 实现）。
@@ -903,7 +902,9 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 
 **现状（T12-14）。** 收集、清单、注解、`images.yml` 与 `release.yml` 的接入、npm 检查都已实现；VM 的源码随 VM 产物（T12-10 至 T12-13），发布资产后备没有做（见下）。
 - [`sources.py`](../../../images/linux/scripts/sources.py)（只用标准库）直接读镜像的 `/var/lib/dpkg/status`（容器只创建、不启动），
-  取每个已安装包的 `Source:`（带版本的用其版本，否则用包的版本）。对 `rust:1.100.1-trixie` 实测，结果与 `dpkg-query -W -f '${source:Package} ${source:Version}'` 逐行相同：
+  取每个已安装包的 `Source:`（带版本的用其版本，否则用包的版本）。`not-installed` 与 `config-files` 的包没有文件在镜像里，跳过；
+  其他任何未完成的状态（`half-installed`、`unpacked`、`half-configured`、`triggers-*`）文件在镜像里，所以失败，而不是悄悄跳过（#267 review）。
+  包名与版本先按 Debian 的语法核对（policy 5.6.1、5.6.12），再拼成路径。对 `rust:1.100.1-trixie` 实测，结果与 `dpkg-query -W -f '${source:Package} ${source:Version}'` 逐行相同：
   195 个源码包，其中 72 个的 `Source:` 带版本。
 - **文件名以 `.dsc` 为准**：snapshot.debian.org 的 `srcfiles?fileinfo=1` 会把同一个文件列在多个名字下。
   例如 `less` 668-1 的上游 tarball 也叫 `less_710+really668.orig.tar.gz`，因为后来的版本复用了它。所以先按 `<源码包>_<去掉 epoch 的版本>.dsc` 找到唯一的 `.dsc`，
@@ -917,15 +918,18 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
   `sources` job 的 60 分钟上限因此宽裕；第一次推送 main 时再看一次推送 575 MiB 到 ghcr 的时间。
 - 产出：`files/<源码包>_<版本>/`（目录名不含 epoch，与 `dpkg-source` 一致）、`manifest.json`（提交号；按 `<profile>/<架构>` 的镜像 digest；
   每个源码包的名称、版本、`.dsc` 的 SHA-256、各文件的名称、SHA-1、SHA-256、大小，以及带着它的镜像）、`sources.tar`
-  （按名称排序，属主 0:0，权限 0644/0755，mtime 为提交时间；相同输入得到相同字节）。
+  （只有清单列出的文件，恢复的缓存里别的包不会混进来；按名称排序，属主 0:0，权限 0644/0755，mtime 为提交时间）。
+  `manifest.json` 不进 tar，它是制品的第二层：tar 里没有提交号与镜像 digest，源码包不变时 tar 的字节也不变，registry 能复用同一个 blob，不必每个提交多存约 575 MiB（#267 review）。
   实测：两次运行的 `sources.tar` 字节相同，`dpkg-source -x` 能在 trixie 里解开每个包。
+  读到一半断掉（`IncompleteRead`）或 TLS 读错，与连接被拒一样重试。
 - `sources.py annotations` 写出 `oras push --annotation-file`：`org.opencontainers.image.revision`、`org.opencontainers.image.created`（提交时间，
   所以同样的输入推出同样的 manifest digest）、`io.andromeda.images`（镜像 digest 的 JSON）、源码包个数。清单的提交号不符、或给了 `--image` 而 digest 不完全相同，都失败。
   artifactType 为 `application/vnd.oratis.andromeda.sources.v1+tar`，两层分别是 `sources.tar` 与 `manifest.json`。用固定版本的 oras 1.4.0 对本地 registry 实测：
   本地 OCI 布局与直接推送得到同一个 digest，`oras cp` 按 digest 推送不带标签，`oras pull` 取回的文件逐字节相同。
 - `images.yml`：每次运行都收集（PR 上就能发现取不到源码的包），只有 push main 推送，`merge` 等 `sources` 完成才打镜像标签（T17 §4.8.2）。
-- `release.yml`：只读的 `sources` job 收集；`release` 按 digest 推送、签名，说明的验证命令里有它，打标签时先源码后镜像（T17 §4.8.5）。
-- **发布资产后备没有做**：协调方的决定要求正式版带“与镜像并列发布的源码制品”，`release` 推不出去就失败，可以重跑失败的 job；为推送失败另备一条发布路径，反而会让门变松。
+  推送前，清单里的镜像 digest 要与 `merge` 用来打标签的 `digest-*` 完全一致（`annotations --image`，#267 review）。
+- `release.yml`：只读的 `sources` job 收集；`release` 在任何推送之前核对清单与镜像、提交的对应，先按 digest 推源码再推镜像、签名，说明的验证命令里有它，打标签时先源码后镜像（T17 §4.8.5）。
+- **发布资产后备没有做**（这是分给 T17-14 的部分）：现在 `release` 推不出源码就失败，可以重跑失败的 job。它仍记在 T17 §4.8.5“尚未构建”的表里，没有取消。
 - npm：[`npm-licenses.py`](../../../images/linux/scripts/npm-licenses.py) 在写 `npm.txt` 的同时检查：只能按 GPL 或 LGPL 使用的包（`MIT OR GPL-2.0` 这样有非 GPL 选项的不算）
   在自己的目录里（不含嵌套的 `node_modules`）有 `.node` 文件，就让镜像构建失败。
 - 测试：[`test_sources.py`](../../../tests/ci/test_sources.py) 用假的 snapshot.debian.org 覆盖上面每一条，工作流的顺序与权限在 `test_release_workflow.py`；25 个变异全部被测试抓到。

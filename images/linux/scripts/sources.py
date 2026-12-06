@@ -42,9 +42,12 @@ It writes into --out:
                                       name, version, `.dsc` SHA-256, files
                                       (name, SHA-1, SHA-256, size) and the
                                       images that carry it
-    sources.tar                       manifest.json and files/, sorted, owner
-                                      0:0, mode 0644 or 0755, mtime --epoch:
-                                      the same inputs give the same bytes
+    sources.tar                       the files manifest.json lists (nothing
+                                      else under files/), sorted, owner 0:0,
+                                      mode 0644 or 0755, mtime --epoch: the
+                                      same source packages give the same
+                                      bytes, whatever the commit; the
+                                      manifest is the artifact's own layer
 
 Files already in --out/files that match are kept, so a cache of an earlier
 run saves the downloads and is checked like one.
@@ -60,6 +63,8 @@ import collections
 import concurrent.futures
 import datetime
 import hashlib
+import http.client
+import ssl
 import json
 import re
 import sys
@@ -79,6 +84,13 @@ SOURCE_URL = "https://github.com/oratis/Andromeda"
 USER_AGENT = "andromeda-sources/1 (+https://github.com/oratis/Andromeda)"
 ATTEMPTS = 5
 SOURCE_FIELD = re.compile(r"(?P<name>[a-z0-9][a-z0-9+.-]+)(?:\s+\((?P<version>[^)\s]+)\))?")
+# Debian policy 5.6.1 and 5.6.12: a package name, and [epoch:]upstream[-revision].
+PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9+.-]+")
+VERSION = re.compile(r"(?:[0-9]+:)?[0-9][A-Za-z0-9.+~-]*")
+# dpkg states whose package has no files in the image (config-files keeps
+# only conffiles, which are the distribution's own); any other state but
+# `installed` means files of a package dpkg did not finish with.
+NO_FILES = {"not-installed", "config-files"}
 LABEL = re.compile(r"[a-z0-9-]+/[a-z0-9]+")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
@@ -114,11 +126,20 @@ def sources_of(status_text):
     found = {}
     for fields in paragraphs(status_text):
         state = fields.get("Status", "").split()
-        if len(state) != 3 or state[2] != "installed":
+        if len(state) != 3:
+            raise SourcesError(f"{fields.get('Package')}: Status {fields.get('Status')!r} is not three words")
+        if state[2] in NO_FILES:
             continue
+        if state[2] != "installed":
+            # half-installed, unpacked, half-configured, triggers-*: its
+            # files are in the image, so its source is owed; refuse rather
+            # than skip (#267 review).
+            raise SourcesError(f"{fields.get('Package')} is {state[2]}: dpkg did not finish with it")
         package, version = fields.get("Package"), fields.get("Version")
         if not package or not version:
             raise SourcesError(f"an installed package without Package or Version: {fields}")
+        if not PACKAGE_NAME.fullmatch(package) or not VERSION.fullmatch(version):
+            raise SourcesError(f"{package} {version}: not a Debian package name and version")
         source, source_version = package, version
         if "Source" in fields:
             match = SOURCE_FIELD.fullmatch(fields["Source"])
@@ -126,6 +147,8 @@ def sources_of(status_text):
                 raise SourcesError(f"{package}: Source {fields['Source']!r} is not `name [(version)]`")
             source = match["name"]
             source_version = match["version"] or version
+            if not VERSION.fullmatch(source_version):
+                raise SourcesError(f"{package}: source version {source_version!r} is not a Debian version")
         found.setdefault((source, source_version), []).append(package)
     return found
 
@@ -143,7 +166,10 @@ def fetch(url, retry_delay, attempts=ATTEMPTS):
             if error.code == 404:
                 raise NotFound(f"{url}: not found") from error
             last = error
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException,
+                ssl.SSLError) as error:
+            # A read cut short (IncompleteRead) or a TLS error mid-body is
+            # retried like a refused connection (#267 review).
             last = error
         if attempt + 1 < attempts:
             time.sleep(retry_delay * (2 ** attempt))
@@ -302,12 +328,27 @@ def collect(statuses, images, revision, out, site=Site(), jobs=4):
     return manifest
 
 
-def write_tar(out, epoch):
-    """sources.tar of manifest.json and files/, the same bytes for the same inputs."""
-    members = [out / "manifest.json"] + sorted(p for p in (out / "files").rglob("*"))
+def write_tar(out, manifest, epoch):
+    """sources.tar of the files `manifest` lists, the same bytes for the same
+    source packages: sorted, owner 0:0, modes 0644/0755, mtime `epoch`.
+
+    Only what the manifest lists goes in, so a restored cache's other files
+    stay out (#267 review). manifest.json is not in it: it is the artifact's
+    second layer, and with the revision and image digests in the tar no two
+    commits could share the tar's blob (#267 review)."""
+    paths = set()
+    for package in manifest["sources"]:
+        directory = Path("files") / f"{package['name']}_{unepoch(package['version'])}"
+        paths.add(Path("files"))
+        paths.add(directory)
+        for entry in package["files"]:
+            paths.add(directory / safe_name(entry["name"]))
     with tarfile.open(out / "sources.tar", "w", format=tarfile.PAX_FORMAT) as tar:
-        for path in members:
-            info = tar.gettarinfo(str(path), arcname=path.relative_to(out).as_posix())
+        for relative in sorted(paths):
+            path = out / relative
+            info = tar.gettarinfo(str(path), arcname=relative.as_posix())
+            if not (info.isdir() or info.isfile()):
+                raise SourcesError(f"{path} is neither a file nor a directory")
             info.uid = info.gid = 0
             info.uname = info.gname = ""
             info.mtime = epoch
@@ -405,7 +446,7 @@ def main(argv=None):
                     mirrors[archive] = url.rstrip("/")
         manifest = collect(statuses, images, args.revision, out,
                            Site(args.base.rstrip("/"), mirrors, args.retry_delay), args.jobs)
-        tar = write_tar(out, args.epoch)
+        tar = write_tar(out, manifest, args.epoch)
         print(f"{len(manifest['sources'])} source packages for {len(images)} images: {tar} "
               f"({tar.stat().st_size} bytes)")
     except (OSError, SourcesError) as error:

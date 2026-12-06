@@ -169,7 +169,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS",
             "release_notes.py render",
             "release_notes.py script",
-            'oras tag "$REPOSITORY@$(jq -r .digest out/sources.json)" "$VERSION-sources"',
+            'oras tag "$REPOSITORY@$(jq -r .digest "$RUNNER_TEMP/sources.json")" "$VERSION-sources"',
             'oras tag "$REPOSITORY@$(jq -r --arg p "$profile" \'.[$p].index\' out/images.json)"',
             'gh release create "$TAG"',
         ]
@@ -197,38 +197,57 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("images/linux/scripts/sources.py", self.doc["on"]["pull_request"]["paths"])
 
     def test_sources_first_signed_and_checked_before_any_tag(self):
-        """Pushed by digest, of exactly the pushed images, signed, verified, tagged before the images."""
+        """T12 §4.13, #260 and #267 reviews: the sources are checked against
+        the images and this commit before anything is pushed, pushed by digest
+        before any image, signed, verified, and tagged before the images."""
+        release = steps(self.jobs["release"])
         text = runs(self.jobs["release"])
+        names = [s.get("name", "") for s in release]
+        check = release[names.index("Check what the build jobs handed over")]["run"]
+        self.assertIn('expect+=(--image "$profile/$arch=$(cat "images/andromeda-$profile-$arch.digest")")', check)
+        self.assertIn('sources.py annotations sources/manifest.json "${expect[@]}"', check)
+        self.assertIn('--revision "$GITHUB_SHA"', check)
         order = [
-            'oras cp --from-oci-layout "$base.oci.tar@$digest" "$REPOSITORY"',
-            "sources.py annotations manifest.json",
+            'sources.py annotations sources/manifest.json "${expect[@]}"',
             'oras cp --from-oci-layout "$layout@$digest" "$REPOSITORY"',
-            "| tee ../out/sources.json",
-            'cosign sign --yes "$REPOSITORY@$(jq -r .digest out/sources.json)"',
-            'oras manifest fetch "$REPOSITORY@$(jq -r .digest out/sources.json)"',
-            "--sources out/sources.json",
+            '| tee "$RUNNER_TEMP/sources.json"',
+            'oras manifest fetch "$REPOSITORY@$(jq -r .digest "$RUNNER_TEMP/sources.json")"',
+            'oras cp --from-oci-layout "$base.oci.tar@$digest" "$REPOSITORY"',
+            'cosign sign --yes "$REPOSITORY@$(jq -r .digest "$RUNNER_TEMP/sources.json")"',
+            '--sources "$RUNNER_TEMP/sources.json"',
             "release_notes.py script",
             '"$VERSION-sources"',
             'oras tag "$REPOSITORY@$(jq -r --arg p "$profile"',
         ]
         positions = [text.index(command) for command in order]
         self.assertEqual(positions, sorted(positions))
-        self.assertIn('expect+=(--image "$profile/$arch=$(cat "../images/andromeda-$profile-$arch.digest")")', text)
-        self.assertIn('sources.py annotations manifest.json "${expect[@]}"', text)
         self.assertEqual(text.count("--artifact-type application/vnd.oratis.andromeda.sources.v1+tar"), 1)
+        # The job's own record, never a file a commit could carry.
+        self.assertNotIn("out/sources.json", text)
+        downloads = [s.get("with", {}) for s in release if s.get("uses", "").startswith("actions/download-artifact@")]
+        self.assertIn({"name": "sources", "path": "sources"}, downloads)
+
+    def test_a_final_tag_is_refused_without_its_gpl_sources(self):
+        """Coordinator, 2026-12-06: refused in the workflow, before any image
+        of the release is pushed, signed or published (#260 review)."""
         release = steps(self.jobs["release"])
-        gate = [s for s in release if s.get("if") == "env.PRERELEASE != 'true'"]
+        gate = [i for i, s in enumerate(release) if s.get("if") == "env.PRERELEASE != 'true'"]
         self.assertEqual(len(gate), 1)
-        # The job's own record, never a file a commit could carry (#260 review).
-        self.assertIn("$RUNNER_TEMP/sources.json", release[gate[0]]["run"])
-        self.assertNotIn("out/sources.json", runs(self.jobs["release"]))
-        self.assertIn("exit 1", release[gate[0]]["run"])
-        self.assertIn("oras manifest fetch", release[gate[0]]["run"])
-        # Before anything of the release is pushed, signed or published.
+        run = release[gate[0]]["run"]
+        self.assertIn("$RUNNER_TEMP/sources.json", run)
+        self.assertIn("exit 1", run)
+        self.assertIn('oras manifest fetch "$REPOSITORY@', run)
+        names = [s.get("name", "") for s in release]
+        # Only the sources themselves are pushed before it.
+        sources_push = names.index("Push the GPL sources by digest")
+        self.assertEqual(gate[0], sources_push + 1)
         later = [i for i, s in enumerate(release)
-                 if re.search(r"\boras (cp|tag|push)\b|\bcosign\b|gh release create|release_notes\.py render|"
-                              r"attest-build-provenance", s.get("run", "") + s.get("uses", ""))]
+                 if i != sources_push and re.search(r"\boras (tag|push)\b|\bcosign\b|gh release create|release_notes\.py render|"
+                              r"attest-build-provenance|oras cp --from-oci-layout \"\$base",
+                              s.get("run", "") + s.get("uses", ""))]
         self.assertTrue(later and all(gate[0] < i for i in later))
+        # T12-14 has landed: precheck no longer refuses final tags.
+        self.assertFalse([s for s in steps(self.jobs["precheck"]) if "GPL" in s.get("name", "")])
 
     def test_the_tag_must_be_on_main(self):
         """#260 review: a v* tag on any commit would publish that commit's release.yml."""
@@ -328,6 +347,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
         cache = [s for s in steps(jobs["sources"]) if s.get("uses", "").startswith("actions/cache@")]
         self.assertEqual(len(cache), 1)
         self.assertEqual(cache[0]["with"]["path"], "out/sources/files")
+        # The manifest names exactly the digests merge tags (#267 review).
+        merge_digests = [s for s in steps(jobs["sources"]) if s.get("with", {}).get("pattern") == "digest-*"]
+        self.assertEqual(len(merge_digests), 1)
+        self.assertEqual(merge_digests[0]["if"], "env.PUSH_SOURCES == 'true'")
+        self.assertIn('expect+=(--image "${name%-*}/${name##*-}=$(cat "$file")")', text)
+        self.assertIn('sources.py annotations manifest.json "${expect[@]}"', text)
         container = runs(jobs["container"])
         self.assertIn('docker cp "$container:/var/lib/dpkg/status" -', container)
         uploads = [s["with"]["name"] for s in steps(jobs["container"]) if s.get("uses", "").startswith("actions/upload-artifact")]
@@ -692,13 +717,13 @@ class ReleaseNotesTests(unittest.TestCase):
             self.assertIn(f"- {what}: {task}\n", self.notes)
         self.assertIn("This is a pre-release.",
                       release_notes.render("v0.2.0-rc.1", True, release_notes.read_sums(self.sums), IMAGES,
-                                           snapshot="20261201T000000Z"))
+                                           sources=SOURCES))
 
     def test_a_final_release_carries_its_gpl_sources(self):
         """Coordinator, 2026-12-06: final releases wait for T12-14."""
         sums = release_notes.read_sums(self.sums)
         with self.assertRaisesRegex(ValueError, "T12-14"):
-            release_notes.render("v0.2.0", False, sums, IMAGES, snapshot="20261201T000000Z")
+            release_notes.render("v0.2.0", False, sums, IMAGES)
         self.assertIn(f"oras pull ghcr.io/oratis/andromeda@{SOURCES['digest']}", self.notes)
         self.assertIn(f"`{SOURCES['ref']}`", self.notes)
         self.assertIn(f"cosign verify ghcr.io/oratis/andromeda@{SOURCES['digest']} \\", self.notes)
@@ -711,21 +736,16 @@ class ReleaseNotesTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 release_notes.render("v0.2.0", False, sums, IMAGES, sources=bad)
 
-    def test_a_prerelease_names_the_debian_snapshot(self):
-        containerfile = (ROOT / "images/linux/Containerfile").read_text()
-        pinned = re.search(r"^ARG DEBIAN_SNAPSHOT=(\S+)$", containerfile, re.M)[1]
-        self.assertEqual(release_notes.debian_snapshot(), pinned)
-        notes = release_notes.render("v0.2.0-rc.1", True, release_notes.read_sums(self.sums), IMAGES,
-                                     snapshot=pinned)
-        self.assertIn(f"snapshot `{pinned}`", notes)
-        self.assertIn(f"https://snapshot.debian.org/archive/debian/{pinned}/", notes)
-        # Both archives the image installs from, and the base image's older
-        # packages by their exact version (#260 review).
-        self.assertIn(f"https://snapshot.debian.org/archive/debian-security/{pinned}/", notes)
-        self.assertIn("https://snapshot.debian.org/mr/package/<source>/<version>/srcfiles", notes)
-        with self.assertRaises(ValueError):
-            release_notes.render("v0.2.0-rc.1", True, release_notes.read_sums(self.sums), IMAGES,
-                                 snapshot="2026-12-01")
+    def test_every_tag_needs_its_sources(self):
+        """Since T12-14 every tag, a pre-release too, carries its sources
+        artifact; the snapshot-date text of earlier pre-releases is gone."""
+        sums = release_notes.read_sums(self.sums)
+        with self.assertRaisesRegex(ValueError, "T12-14"):
+            release_notes.render("v0.2.0-rc.1", True, sums, IMAGES)
+        notes = release_notes.render("v0.2.0-rc.1", True, sums, IMAGES, sources=SOURCES)
+        self.assertIn(f"oras pull ghcr.io/oratis/andromeda@{SOURCES['digest']}", notes)
+        self.assertNotIn("snapshot.debian.org", notes)
+        self.assertFalse(hasattr(release_notes, "debian_snapshot"))
 
 
 if __name__ == "__main__":
