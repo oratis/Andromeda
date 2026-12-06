@@ -74,13 +74,21 @@ struct Pending {
 }
 
 impl Pending {
-    fn finish(mut self, outcome: Outcome) {
+    fn finish(&mut self, outcome: Outcome) {
         if let Some(mut tap) = self.tap.take() {
             tap.finish(outcome);
         }
     }
 
-    fn into_tap(mut self) -> Box<dyn Tap> {
+    /// Tells the tap what the gateway answered instead, then finishes it.
+    fn refuse(&mut self, refusal: &Refusal, outcome: Outcome) {
+        if let Some(tap) = self.tap.as_mut() {
+            tap.refused(refusal.status, refusal.code, refusal.reason);
+        }
+        self.finish(outcome);
+    }
+
+    fn take_tap(&mut self) -> Box<dyn Tap> {
         self.tap.take().unwrap_or_else(|| Box::new(NoTap))
     }
 }
@@ -140,7 +148,7 @@ impl Upstream {
 
     async fn exchange(
         &self,
-        mut admitted: Admitted,
+        admitted: Admitted,
         make_tap: impl FnOnce(&TapRequest<'_>) -> Box<dyn Tap>,
     ) -> Result<Response<GatewayBody>, Refusal> {
         let mut pending = Pending {
@@ -157,8 +165,26 @@ impl Upstream {
             })),
             on_drop: Outcome::NotSent,
         };
+        match self.answer(admitted, &mut pending).await {
+            Ok(response) => Ok(response),
+            Err((refusal, outcome)) => {
+                pending.refuse(&refusal, outcome);
+                Err(refusal)
+            }
+        }
+    }
+
+    /// G14 and the response head; a refusal comes back with the outcome
+    /// its tap finishes with.
+    async fn answer(
+        &self,
+        mut admitted: Admitted,
+        pending: &mut Pending,
+    ) -> Result<Response<GatewayBody>, (Refusal, Outcome)> {
         let provider = admitted.provider.clone();
-        let request = self.request_for(&mut admitted)?;
+        let request = self
+            .request_for(&mut admitted)
+            .map_err(|refusal| (refusal, Outcome::NotSent))?;
         let deadline = Instant::now() + self.total_time(&provider);
         let first_byte = Duration::from_secs(self.config.first_byte_timeout_seconds);
         // From here the request may have reached the provider.
@@ -170,22 +196,24 @@ impl Upstream {
         .await;
         let response = match sent {
             Err(_) => {
-                pending.finish(Outcome::TimedOut);
-                return Err(Refusal::new(
-                    504,
-                    "upstream_timeout",
-                    format!("{} did not answer in time", provider.id),
+                return Err((
+                    Refusal::new(
+                        504,
+                        "upstream_timeout",
+                        format!("{} did not answer in time", provider.id),
+                    ),
+                    Outcome::TimedOut,
                 ));
             }
             Ok(Err(error)) => {
                 // Only a failure before sending is `NotSent`: a request that
                 // may have been written may also have been billed.
-                pending.finish(if matches!(error, ConnectError::Broken(_)) {
+                let outcome = if matches!(error, ConnectError::Broken(_)) {
                     Outcome::UpstreamError
                 } else {
                     Outcome::NotSent
-                });
-                return Err(connect_refusal(&error, provider.id.as_str()));
+                };
+                return Err((connect_refusal(&error, provider.id.as_str()), outcome));
             }
             Ok(Ok(response)) => response,
         };
@@ -195,46 +223,54 @@ impl Upstream {
         let status = response.status();
         if let Some(tap) = pending.tap.as_mut() {
             tap.status(status.as_u16());
+            tap.headers(response.headers());
         }
         if status.is_redirection() {
-            pending.finish(Outcome::Complete);
             // Never followed, never passed on: the client would carry its
             // token to wherever `location` points (T05 §4.6.5).
-            return Err(unavailable(
-                "upstream_redirect",
-                format!("{} answered with a redirect", provider.id),
+            return Err((
+                unavailable(
+                    "upstream_redirect",
+                    format!("{} answered with a redirect", provider.id),
+                ),
+                Outcome::Complete,
             ));
         }
         let (parts, body) = response.into_parts();
         let headers = self.response_headers(&parts.headers);
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            pending.finish(Outcome::Complete);
             // The provider's text may echo part of the key (T05 §4.9).
-            return Err(Refusal::new(
-                status.as_u16(),
-                "upstream_auth_failed",
-                format!(
-                    "{} refused the stored API key; check it with `andromeda keys test {}`",
-                    provider.id, provider.id
+            return Err((
+                Refusal::new(
+                    status.as_u16(),
+                    "upstream_auth_failed",
+                    format!(
+                        "{} refused the stored API key; check it with `andromeda keys test {}`",
+                        provider.id, provider.id
+                    ),
                 ),
+                Outcome::Complete,
             ));
         }
         let idle = Duration::from_secs(self.config.idle_timeout_seconds);
         if !status.is_success() {
             let longest = self.secrets.longest_value();
             let (bytes, outcome) = read_error_body(body, idle, deadline, longest).await;
-            pending.finish(outcome);
             if outcome == Outcome::TimedOut {
-                return Err(Refusal::new(
-                    504,
-                    "upstream_timeout",
-                    format!("{} stopped sending its error", provider.id),
+                return Err((
+                    Refusal::new(
+                        504,
+                        "upstream_timeout",
+                        format!("{} stopped sending its error", provider.id),
+                    ),
+                    outcome,
                 ));
             }
+            pending.finish(outcome);
             return Ok(self.error_reply(&provider, status, headers, &bytes));
         }
         let mut reply =
-            Response::new(Streamed::new(body, pending.into_tap(), idle, deadline).boxed());
+            Response::new(Streamed::new(body, pending.take_tap(), idle, deadline).boxed());
         *reply.status_mut() = status;
         *reply.headers_mut() = headers;
         Ok(reply)

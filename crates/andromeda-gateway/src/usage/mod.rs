@@ -122,7 +122,33 @@ pub struct Metered {
     pub outcome: Outcome,
     /// The provider's status, when a response head arrived.
     pub status: Option<u16>,
+    /// What the audit records about the exchange (T05 §4.10).
+    pub exchange: Exchange,
 }
+
+/// What the audit records about one exchange (T05 §4.10).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Exchange {
+    /// The gateway's status and error code, when it answered instead of
+    /// the provider.
+    pub gateway_status: Option<u16>,
+    pub error: Option<&'static str>,
+    /// Its `details.reason`.
+    pub reason: Option<&'static str>,
+    /// Response body bytes from the provider that the tap saw.
+    pub response_bytes: u64,
+    /// From the tap's making (just before sending) to the response head.
+    pub first_byte_ms: Option<u64>,
+    pub total_ms: u64,
+    /// Whether the model had a price (else the audit's cost is `null`).
+    pub priced: bool,
+    /// The provider's own request id (`request-id`, `x-request-id`):
+    /// visible ASCII, at most 128 bytes, else left out.
+    pub upstream_request_id: Option<String>,
+}
+
+/// Response headers that carry a provider's request id.
+const REQUEST_ID_HEADERS: [&str; 2] = ["request-id", "x-request-id"];
 
 impl Metered {
     /// Whether the ledger records it (T05 §4.8.3): not when nothing was sent.
@@ -143,6 +169,8 @@ pub struct UsageTap {
     status: Option<u16>,
     extractor: Extractor,
     sink: Option<Sink>,
+    started: std::time::Instant,
+    exchange: Exchange,
 }
 
 impl UsageTap {
@@ -170,7 +198,13 @@ impl UsageTap {
             status: None,
             extractor: Extractor::new(facts.family, facts.choices),
             sink: Some(sink),
+            started: std::time::Instant::now(),
+            exchange: Exchange::default(),
         }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn metered(&mut self, outcome: Outcome) -> Metered {
@@ -203,12 +237,16 @@ impl UsageTap {
                 );
             }
         }
+        let mut exchange = std::mem::take(&mut self.exchange);
+        exchange.total_ms = self.elapsed_ms();
+        exchange.priced = self.price.is_some();
         Metered {
             usage,
             tokens,
             source,
             outcome,
             status: self.status,
+            exchange,
         }
     }
 }
@@ -216,9 +254,31 @@ impl UsageTap {
 impl Tap for UsageTap {
     fn status(&mut self, status: u16) {
         self.status = Some(status);
+        self.exchange.first_byte_ms = Some(self.elapsed_ms());
+    }
+
+    fn headers(&mut self, headers: &http::HeaderMap) {
+        self.exchange.upstream_request_id = REQUEST_ID_HEADERS
+            .iter()
+            .find_map(|name| headers.get(*name))
+            .and_then(|value| value.to_str().ok())
+            .filter(|id| {
+                !id.is_empty() && id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_graphic())
+            })
+            .map(str::to_owned);
+    }
+
+    fn refused(&mut self, status: u16, code: &'static str, reason: Option<&'static str>) {
+        self.exchange.gateway_status = Some(status);
+        self.exchange.error = Some(code);
+        self.exchange.reason = reason;
     }
 
     fn observe(&mut self, frame: &[u8]) {
+        self.exchange.response_bytes = self
+            .exchange
+            .response_bytes
+            .saturating_add(frame.len() as u64);
         self.extractor.feed(frame);
     }
 

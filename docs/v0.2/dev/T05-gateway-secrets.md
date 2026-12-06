@@ -891,7 +891,8 @@ pub trait UsageLedger: Send + Sync {
     - 多一个 `origin`：心跳令牌的请求是 `"heartbeat"`，供 T03 的 `OriginDay`；
     - 明细直接用 T05-9 的 `tokens` 与 `source`；
     - `outcome` 用 T05-8 的 `Outcome`。`Stopped` 随紧急停止对接一起加（T05-11）。
-- **账本失败**：写账本失败后，`Metering` 一直拒绝新请求（500 `internal_error`，`details.reason = "ledger_unavailable"`），直到 `andromedad` 重启；不会自己恢复。
+- **账本失败**：写账本失败或一次写入超过 10 秒（`audit::WRITE_TIMEOUT`，卡住的账本与出错的同样处理）后，`Metering` 一直拒绝新请求（503 `storage_unavailable`，`details.reason = "ledger_unavailable"`，与 T04 §4.12 的 503 一致；00 的约定里 `internal_error` 配 500），直到 `andromedad` 重启；不会自己恢复。
+- **关闭时排空**：计划中的关闭由 `andromedad` 调 `Metering::drain(上限)`，等还在路上的记录进账本；崩溃时丢失通道里与正在写的记录，界限是那一刻在途的请求数。
 - **不记账的请求**：辅助请求、没发出的请求（`Outcome::NotSent`）不写账本。辅助请求也不进预检：用完的预算不拦它们（§4.6.4）。
 - **令牌预算**：用量只在 `Metering` 的内存里，令牌吊销时由 `andromedad` 调 `forget_token` 清掉；超出时的 `details.key` 是令牌记录的 ID（不是令牌本身）。
 - **G12 的细节**：
@@ -975,6 +976,39 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
 
 `secret.set`、`secret.deleted` 见 §4.3。
 
+**现状（T05-10 审计，[`audit.rs`](../../../crates/andromeda-gateway/src/audit.rs)）**：
+- **接口**：`andromedad` 用 T03 的 `AuditLog::append` 实现 `GatewayAudit::record(AuditEntry { kind, principal, summary, data })`，交给网关一个 `AuditPipe`。
+  `Gateway`（`GatewayParts.audit`）与 `Metering` 共用这个 `AuditPipe`。
+- **不阻塞**：`AuditPipe::send` 不阻塞、不 spawn，用量旁路可以在响应体的 `Drop` 里调用它。写入任务在 `serve` 或第一个计量请求时启动，每条记录各开一个任务写。
+- **写入失败**：写入出错或超过 10 秒（`WRITE_TIMEOUT`）后，`Metering` 从此回 503 `storage_unavailable`（`reason = "audit_unavailable"`，T04 §4.12 的 503），直到 `andromedad` 重启；第一条错误文本由 `AuditPipe::failure()` 给 `doctor`。
+- **必有审计**：`GatewayParts.audit` 是必填的 `Arc<AuditPipe>`，与 `Metering` 共用同一个，类型上就不能漏接。
+- **关闭时排空**：计划中的关闭由 `andromedad` 调 `AuditPipe::drain(上限)`，它先写出当前分钟的未认证聚合，再等排队的记录写完；崩溃时丢失排队与正在写的记录（以及不足一分钟的计数）。
+- **离开的客户端（#203 复审）**：在 G4 之后、请求被回答之前离开的客户端，也各有一条 `outcome: "client_aborted"` 的 `model.request`，`usage` 为 `null`。
+  监听器在 G5–G9（读正文、等内存配额）期间、`Metering` 在 G10–G13（排队等许可）期间，各有一个 drop guard 负责（`a_client_that_leaves_while_queued_is_audited`、`a_request_dropped_after_g4_is_audited`）。
+- **G1 的丢弃**（连接数超限、请求行过长、非 origin-form）也计入每分钟的未认证计数。
+- **客户端给的文本**：模型名与路径在记录里最多保留 256 字节，超出截断并加 `…`，一条审计行保持很小，也夹带不了任意文本。
+- **字段补充**：`model.request` 另有顶层 `tokens_in`、`tokens_out`，T03 §4.4.4 的 viewer 白名单保留这两个字段。
+- **`budget.exceeded`**：去重键含来源；`unpriced_model` 的拒绝不写 `budget.exceeded`（那不是预算用尽，也不能占掉当天真正用尽时的那一条）。
+- **顺序**：同一请求的账本记录与审计记录各自写入，互不等待，谁先落盘不确定；审计不以账本为前提，反之亦然。
+- **`model.request` 由三处写**：
+  - 监听器在 G4 之后、G5–G9 的拒绝。这时还没有转发，监听器自己生成 `x-andromeda-request-id` 写进响应与记录；
+  - `Metering` 在 G10–G13 的拒绝；
+  - 走到上游一侧的每个请求，在响应结束时由用量旁路写。
+- **G4 之前的拒绝**（包括 G2、G3）只计数，每 60 秒合成一条 `{"outcome":"unauthenticated","count":…,"window_seconds":60}`；`andromedad` 退出时最后不足一分钟的计数会丢失。
+- **字段**：
+  - `outcome` 取 `ok`、`client_aborted`、`upstream_error`、`timeout`、`not_sent`、`refused`、`unauthenticated`。上游答了但网关改用自己的错误回复的（`upstream_auth_failed`、`upstream_redirect`）记 `refused`，`error` 与 `reason` 是网关的码；
+  - `usage.source` 取 `stream`、`body`、`estimated`、`error_status`、`error_event`。没发出的请求 `usage` 为 `null`；
+  - 没有价格时 `cost_usd_micros` 为 `null`；
+  - `latency_ms.first_byte` 从发出前一刻算到响应头；
+  - `upstream_request_id` 取上游的 `request-id` 或 `x-request-id`，只收可见 ASCII，不超过 128 字节；
+  - mode B 下 `attribution` 恒为 `"unattributed"`，`purpose` 为 `null`。
+
+  为此 T05-8 的 `Tap` 多了两个默认空实现的方法：`headers`（上游响应头）与 `refused`（网关的状态与码，在 `finish` 之前调用）。
+- **`budget.exceeded`**：同一（作用域, 键, 维度）只写第一次；每一次拒绝仍各有一条 `model.request`。键里带窗口，换窗口自然再写一次。
+  记过的键超过 4096 个时整体清空，所以极少情况下同一窗口会再写一次，宁可重复，不可漏记。
+- **对抗测试**：记录里没有提示词、回答、密钥或令牌（`every_request_is_audited_once_without_content`、`refusals_are_audited_after_the_token_and_counted_before_it`，以及 `tests/upstream.rs` 里经过真实转发的一遍）。
+- **未覆盖**：上游的错误体因命中密钥扫描而被换掉时（§4.6.5），记录照上游的状态码写，没有网关的码；预算拒绝的措辞与 F05 对齐，随 T05-11 一起做。
+
 ### 4.11 其余控制端点
 
 #### 4.11.1 `GET /v2/models/providers`（harness、operator、host、viewer）
@@ -1053,13 +1087,14 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 | 上游 DNS 失败、连接失败、TLS 失败 | 502 `upstream_unavailable`，`details.reason` 为 `dns`、`connect`、`tls`、`address_filtered` |
 | 上游超时 | 头之前 504 `upstream_timeout`；流式中途见 §4.9 |
 | 上游 4xx/5xx | 原样透传状态码与响应体；401/403 换成 `upstream_auth_failed`，命中密钥扫描的换成网关错误体（§4.6.5） |
-| 账本或审计写入失败 | 500 `internal_error`，拒绝新请求；在途请求完成后再尝试写入 |
+| 账本或审计写入失败或卡住超过 10 秒 | 503 `storage_unavailable`（`reason` 为 `ledger_unavailable` 或 `audit_unavailable`，与 T04 §4.12 一致），拒绝新请求直到 `andromedad` 重启 |
 | 令牌文件损坏 | 视为空列表并告警；LISA 下次重启拿新令牌，期间其请求 401 |
 | `andromedad` 重启而 LISA 仍在 | 读回 `gateway_tokens.json` 的哈希，旧令牌继续有效 |
 | 账本少返回了合计（适配器的缺陷） | 500 `internal_error`（`details.reason = "ledger_totals"`），不把那个预算当作没用过（§4.8.4 现状） |
 
-**接入前提（T05-10 拆分时由 coordinator 确认）**：T05-10 的审计 PR（`model.request`、未认证请求的聚合、`budget.exceeded`、G6–G9 的拒绝记录）合并之前，
+**接入前提（T05-10 拆分时由 coordinator 确认）**：T05-10 的审计 PR（`model.request`、未认证请求的聚合、`budget.exceeded`、G6–G9 的拒绝记录，§4.10 现状）合并之前，
 `andromedad` 不得把 `meter::Metering` 接进运行中的网关——宁可不可用，不可无审计。在那之前 T05-10 保持未完成。
+接入时 `Metering` 与 `GatewayParts.audit` 必须是同一个 `AuditPipe`，`GatewayParts.audit` 不得为 `None`。
 
 ### 4.13 并发、持久化、性能预算与依赖
 

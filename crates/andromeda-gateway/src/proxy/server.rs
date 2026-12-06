@@ -30,7 +30,8 @@ use super::handoff::{
     ConnectionSlot, FirstLine, Handoff, Rewind, origin_form, read_first_line, trim_line,
 };
 use super::refusal::Refusal;
-use super::route::{Target, parse_target, provider};
+use super::route::{ProviderRef, RouteKind, Target, parse_target, provider};
+use crate::audit::{AuditPipe, RequestAudit};
 use crate::config::GatewayConfig;
 use crate::registry::{CompiledModels, Provider};
 use crate::secrets::SecretStore;
@@ -114,6 +115,10 @@ pub struct GatewayParts {
     /// The egress proxy sharing the listener; `None` answers every
     /// non-origin-form request 400.
     pub handoff: Option<Arc<dyn Handoff>>,
+    /// Where refusals are audited (T05 §4.10): a `model.request` for each
+    /// after G4, a per-minute count for those before. The same pipe
+    /// `Metering` has; required, so no wiring can leave it out.
+    pub audit: Arc<AuditPipe>,
 }
 
 /// The model gateway on its listener.
@@ -125,6 +130,7 @@ pub struct Gateway {
     peer: Option<Arc<dyn PeerUid>>,
     forward: Arc<dyn Forward>,
     handoff: Option<Arc<dyn Handoff>>,
+    audit: Arc<AuditPipe>,
     stopped: AtomicBool,
     failures: FailureLimiter,
     connections: Arc<Semaphore>,
@@ -148,6 +154,7 @@ impl Gateway {
             peer: parts.peer.or_else(platform_peer),
             forward: parts.forward,
             handoff: parts.handoff,
+            audit: parts.audit,
             stopped: AtomicBool::new(false),
             failures: FailureLimiter::default(),
             connections: Arc::new(Semaphore::new(connections)),
@@ -200,6 +207,7 @@ impl Gateway {
                 "the model gateway listens on loopback only",
             ));
         }
+        self.audit.start();
         loop {
             let Ok((stream, remote)) = listener.accept().await else {
                 // EMFILE and the like: back off instead of spinning.
@@ -208,6 +216,8 @@ impl Gateway {
             };
             let Ok(permit) = Arc::clone(&self.connections).try_acquire_owned() else {
                 drop(stream);
+                // G1 drops count with the refusals before G4 (#203 review).
+                self.audit.unauthenticated();
                 continue;
             };
             let gateway = Arc::clone(&self);
@@ -230,6 +240,7 @@ impl Gateway {
         let (line, read) = match first {
             Ok(Ok((FirstLine::Line(line), read))) => (line, read),
             Ok(Ok((FirstLine::TooLong, _))) => {
+                self.audit.unauthenticated();
                 let _ = stream.write_all(&plain_400("request line too long")).await;
                 return;
             }
@@ -246,6 +257,7 @@ impl Gateway {
             return;
         }
         if !origin_form(line) {
+            self.audit.unauthenticated();
             let _ = stream.write_all(&plain_400("not a gateway request")).await;
             return;
         }
@@ -282,18 +294,50 @@ impl Gateway {
         remote: SocketAddr,
         peer: Peer,
     ) -> Response<GatewayBody> {
-        match self.admit(request, remote, peer).await {
+        // A client that leaves after G4 while its body is read or waits for
+        // memory quota is audited too (#203 review).
+        let mut abandoned = Abandoned {
+            audit: Arc::clone(&self.audit),
+            seen: None,
+        };
+        let admitted = self.admit(request, remote, peer, &mut abandoned.seen).await;
+        let seen = abandoned.seen.take();
+        match admitted {
             Ok(admitted) => self.forward.forward(admitted).await,
-            Err(refusal) => refusal_response(&refusal),
+            Err(refusal) => {
+                let mut response = refusal_response(&refusal);
+                let audit = &self.audit;
+                match seen {
+                    // G5–G9: refused after the token was accepted.
+                    Some(mut request) => {
+                        let id = uuid::Uuid::new_v4().to_string();
+                        if let Ok(value) = header::HeaderValue::from_str(&id) {
+                            response
+                                .headers_mut()
+                                .insert("x-andromeda-request-id", value);
+                        }
+                        request.request_id = Some(id);
+                        request.status = Some(refusal.status);
+                        request.outcome = "refused";
+                        request.error = Some(refusal.code);
+                        request.reason = refusal.reason;
+                        audit.send(request.entry());
+                    }
+                    None => audit.unauthenticated(),
+                }
+                response
+            }
         }
     }
 
-    /// G2–G9.
+    /// G2–G9. `seen` is filled once G4 has accepted the token, with what
+    /// the audit may know of the request (never the token).
     async fn admit(
         &self,
         request: Request<Incoming>,
         remote: SocketAddr,
         peer: Peer,
+        seen: &mut Option<RequestAudit>,
     ) -> Result<Admitted, Refusal> {
         let (mut parts, body) = request.into_parts();
         // A later request on a kept-alive connection is parsed by hyper:
@@ -331,6 +375,7 @@ impl Gateway {
             parts.headers.remove(name);
         }
         target.query_key = None;
+        *seen = Some(audit_after_g4(&target, &token));
         // G6.
         let mut content_types = parts.headers.get_all(header::CONTENT_TYPE).iter();
         let content_type = content_types.next().and_then(|value| value.to_str().ok());
@@ -367,6 +412,11 @@ impl Gateway {
         } else {
             prepare(&target, bytes, models.providers())?
         };
+        if let Some(seen) = seen.as_mut() {
+            seen.provider = Some(prepared.provider.to_string());
+            seen.model.clone_from(&prepared.model);
+            (seen.stream, seen.request_bytes) = (prepared.stream, prepared.body.len() as u64);
+        }
         // G8, G9.
         let registered = provider(models.providers(), &prepared.provider)?;
         if let Some(secret) = &registered.secret
@@ -472,6 +522,40 @@ impl Gateway {
     }
 }
 
+/// Audits a request whose client left after G4, during G5–G9 (the future
+/// was dropped): `client_aborted`, nothing forwarded.
+struct Abandoned {
+    audit: Arc<AuditPipe>,
+    seen: Option<RequestAudit>,
+}
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        if let Some(mut request) = self.seen.take() {
+            request.request_id = Some(uuid::Uuid::new_v4().to_string());
+            request.outcome = "client_aborted";
+            self.audit.send(request.entry());
+        }
+    }
+}
+
+/// What the audit may know of a request once G4 has accepted its token
+/// (never the token itself).
+fn audit_after_g4(target: &Target, token: &TokenMatch) -> RequestAudit {
+    RequestAudit {
+        provider: match &target.provider {
+            ProviderRef::Fixed(id) => Some(id.to_string()),
+            ProviderRef::Auto => None,
+        },
+        model: target.path_model.clone(),
+        family: Some(target.family.as_str()),
+        path: Some(target.suffix.clone()),
+        aux: target.kind == RouteKind::Auxiliary,
+        token_label: Some(token.label),
+        ..RequestAudit::default()
+    }
+}
+
 /// The gateway's own answer for a refusal.
 #[must_use]
 pub fn refusal_response(refusal: &Refusal) -> Response<GatewayBody> {
@@ -514,4 +598,50 @@ fn plain_400(reason: &str) -> Vec<u8> {
         body.len()
     )
     .into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::audit::{AuditEntry, AuditFuture, GatewayAudit};
+
+    #[derive(Default)]
+    struct Kept(Mutex<Vec<AuditEntry>>);
+
+    impl GatewayAudit for Kept {
+        fn record(&self, entry: AuditEntry) -> AuditFuture<'_> {
+            self.0.lock().unwrap().push(entry);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// #203 review: a request dropped after G4 (its client left while the
+    /// body was read or waited for quota) is audited as `client_aborted`;
+    /// one dropped before G4, or that ended normally, is not.
+    #[tokio::test]
+    async fn a_request_dropped_after_g4_is_audited() {
+        let kept = Arc::new(Kept::default());
+        let pipe = AuditPipe::new(Arc::clone(&kept) as Arc<dyn GatewayAudit>);
+        pipe.start();
+        drop(Abandoned {
+            audit: Arc::clone(&pipe),
+            seen: Some(RequestAudit {
+                provider: Some("anthropic".to_owned()),
+                token_label: Some(crate::token::TokenLabel::Lisa),
+                ..RequestAudit::default()
+            }),
+        });
+        drop(Abandoned {
+            audit: Arc::clone(&pipe),
+            seen: None,
+        });
+        assert!(pipe.drain(Duration::from_secs(1)).await);
+        let entries = kept.0.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].data["outcome"], "client_aborted");
+        assert_eq!(entries[0].data["provider"], "anthropic");
+        assert!(entries[0].data["request_id"].is_string());
+    }
 }

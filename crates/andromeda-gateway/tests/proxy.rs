@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use andromeda_core::{Principal, SecretName};
+use andromeda_gateway::audit::{AuditEntry, AuditFuture, AuditPipe, GatewayAudit};
 use andromeda_gateway::proxy::{
     Admitted, ConnectionSlot, Forward, Gateway, GatewayBody, GatewayParts, Handoff, PeerUid,
 };
@@ -124,11 +125,24 @@ impl PeerUid for FixedPeer {
     }
 }
 
+/// The audit log: keeps its entries.
+#[derive(Default)]
+struct Kept(Mutex<Vec<AuditEntry>>);
+
+impl GatewayAudit for Kept {
+    fn record(&self, entry: AuditEntry) -> AuditFuture<'_> {
+        self.0.lock().unwrap().push(entry);
+        Box::pin(async { Ok(()) })
+    }
+}
+
 struct Harness {
     address: SocketAddr,
     token: String,
     gateway: Arc<Gateway>,
     seen: Arc<Echo>,
+    audit: Arc<Kept>,
+    pipe: Arc<AuditPipe>,
     _dir: tempfile::TempDir,
 }
 
@@ -174,6 +188,8 @@ async fn start(peer: Option<u32>, config: GatewayConfig) -> Harness {
         )
         .unwrap();
     let seen = Arc::new(Echo(Mutex::default(), std::sync::atomic::AtomicU64::new(0)));
+    let audit = Arc::new(Kept::default());
+    let pipe = AuditPipe::new(Arc::clone(&audit) as Arc<dyn GatewayAudit>);
     let gateway = Gateway::new(GatewayParts {
         config,
         models: Arc::new(models),
@@ -182,6 +198,7 @@ async fn start(peer: Option<u32>, config: GatewayConfig) -> Harness {
         peer: Some(Arc::new(FixedPeer(peer))),
         forward: Arc::clone(&seen) as Arc<dyn Forward>,
         handoff: Some(Arc::new(Proxy)),
+        audit: Arc::clone(&pipe),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -192,6 +209,8 @@ async fn start(peer: Option<u32>, config: GatewayConfig) -> Harness {
         token,
         gateway,
         seen,
+        audit,
+        pipe,
         _dir: dir,
     }
 }
@@ -830,4 +849,62 @@ async fn a_chunked_body_gives_back_what_it_did_not_use() {
     .await;
     assert_eq!(status, 200, "1 KiB fits beside the shrunk share: {answer}");
     assert_eq!(first.await.unwrap().0, 200);
+}
+
+/// T05 §4.10: a request refused after G4 (here at G6) is audited as one
+/// `model.request` without its token; requests refused before G4 are only
+/// counted, and summed into one record per minute.
+#[tokio::test]
+async fn refusals_are_audited_after_the_token_and_counted_before_it() {
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let key = ("x-api-key", harness.token.as_str());
+    let json = ("content-type", "application/json");
+    let body =
+        r#"{"model":"claude-x","messages":[{"role":"user","content":"canary-prompt-7f3a"}]}"#;
+    let (status, _) = exchange(
+        harness.address,
+        &post(
+            "/anthropic/v1/messages",
+            &[key, json, ("content-encoding", "gzip")],
+            body,
+        ),
+    )
+    .await;
+    assert_eq!(status, 400);
+    for _ in 0..3 {
+        let (status, _) = exchange(
+            harness.address,
+            &post(
+                "/anthropic/v1/messages",
+                &[("x-api-key", "agw_wrong"), json],
+                body,
+            ),
+        )
+        .await;
+        assert_eq!(status, 401);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    {
+        let entries = harness.audit.0.lock().unwrap();
+        assert_eq!(entries.len(), 1, "only the request that passed G4");
+        let data = &entries[0].data;
+        assert_eq!(entries[0].kind, "model.request");
+        assert_eq!(data["outcome"], "refused");
+        assert_eq!(data["error"], "bad_request");
+        assert_eq!(data["reason"], "content_encoding");
+        assert_eq!(data["status"], 400);
+        assert_eq!(data["provider"], "anthropic");
+        assert_eq!(data["path"], "/v1/messages");
+        assert_eq!(data["token_label"], "lisa");
+        let all = format!("{entries:?}");
+        assert!(!all.contains(&harness.token), "no token in the audit");
+        assert!(!all.contains("canary-prompt-7f3a"), "no content");
+    }
+    harness.pipe.flush_unauthenticated();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let entries = harness.audit.0.lock().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].data["outcome"], "unauthenticated");
+    assert_eq!(entries[1].data["count"], 3);
+    assert_eq!(entries[1].data["window_seconds"], 60);
 }

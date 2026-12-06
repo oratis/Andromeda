@@ -24,7 +24,7 @@ mod budget;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,11 +34,13 @@ use std::time::Duration;
 use andromeda_core::{ProviderId, Usage};
 use chrono::{DateTime, Utc};
 use http::{HeaderValue, Response};
+use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+use crate::audit::{AuditEntry, AuditPipe, RequestAudit, WRITE_TIMEOUT, clip, outcome_name};
 use crate::config::GatewayConfig;
 use crate::proxy::route::RouteKind;
 use crate::proxy::{Admitted, Forward, GatewayBody, Refusal, refusal_response};
@@ -109,6 +111,10 @@ pub type Clock = dyn Fn() -> DateTime<Utc> + Send + Sync;
 pub struct Metering {
     inner: Arc<dyn TappedForward>,
     ledger: Arc<dyn UsageLedger>,
+    audit: Arc<AuditPipe>,
+    /// The (scope, key, dimension) whose first refusal has been audited
+    /// (§4.10: `budget.exceeded` once per window).
+    exceeded: Mutex<HashSet<String>>,
     budgets: RwLock<Arc<Budgets>>,
     counts: Arc<Mutex<Counts>>,
     /// Set when the ledger fails a record: from then on new requests are
@@ -120,6 +126,8 @@ pub struct Metering {
     /// with different limits each use their own, so a reload that goes back
     /// and forth does not hand out a fresh set of permits each time.
     providers: Mutex<HashMap<(ProviderId, u32), Arc<Semaphore>>>,
+    /// How long one ledger record may take ([`WRITE_TIMEOUT`]).
+    write_timeout: Duration,
     clock: Arc<Clock>,
     /// Finished requests on their way to the ledger.
     settled: UnboundedSender<Settled>,
@@ -133,9 +141,22 @@ pub struct Metering {
 struct LedgerHealth {
     failed: AtomicBool,
     reason: Mutex<Option<String>>,
+    /// Records queued or being written, for [`Metering::drain`].
+    pending: std::sync::atomic::AtomicU64,
+    drained: tokio::sync::Notify,
 }
 
 impl LedgerHealth {
+    fn queued(&self) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn settled(&self) {
+        if self.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.drained.notify_waiters();
+        }
+    }
+
     fn fail(&self, reason: String) {
         self.reason
             .lock()
@@ -171,6 +192,7 @@ impl Metering {
     pub fn new(
         inner: Arc<dyn TappedForward>,
         ledger: Arc<dyn UsageLedger>,
+        audit: Arc<AuditPipe>,
         budgets: Budgets,
         config: &GatewayConfig,
     ) -> Self {
@@ -178,12 +200,15 @@ impl Metering {
         Self {
             inner,
             ledger,
+            audit,
+            exceeded: Mutex::default(),
             budgets: RwLock::new(Arc::new(budgets)),
             counts: Arc::default(),
             ledger_failed: Arc::default(),
             queue: Duration::from_secs(config.queue_timeout_seconds),
             global: Arc::new(Semaphore::new(config.max_upstream_concurrency as usize)),
             providers: Mutex::default(),
+            write_timeout: WRITE_TIMEOUT,
             clock: Arc::new(Utc::now),
             settled,
             settling: Mutex::new(Some(settling)),
@@ -204,6 +229,7 @@ impl Metering {
             };
             let ledger = Arc::clone(&self.ledger);
             let ledger_failed = Arc::clone(&self.ledger_failed);
+            let limit = self.write_timeout;
             tokio::spawn(async move {
                 while let Some(Settled { record, in_flight }) = settling.recv().await {
                     let ledger = Arc::clone(&ledger);
@@ -211,16 +237,30 @@ impl Metering {
                     // Concurrently: a ledger that batches its writes must
                     // not hold up the requests behind this one.
                     tokio::spawn(async move {
-                        if let Err(error) = ledger.record_model(record).await {
-                            ledger_failed.fail(error.0);
+                        match tokio::time::timeout(limit, ledger.record_model(record)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => ledger_failed.fail(error.0),
+                            // A ledger that hangs closes the gateway too.
+                            Err(_) => ledger_failed.fail(format!(
+                                "a record took longer than {} ms",
+                                limit.as_millis()
+                            )),
                         }
                         // Only now does the request leave the in-flight
                         // counts: until the ledger counts it, they do.
                         drop(in_flight);
+                        ledger_failed.settled();
                     });
                 }
             });
         });
+    }
+
+    /// Another ledger write timeout than [`WRITE_TIMEOUT`] (tests).
+    #[must_use]
+    pub fn with_write_timeout(mut self, limit: Duration) -> Self {
+        self.write_timeout = limit;
+        self
     }
 
     #[must_use]
@@ -244,6 +284,24 @@ impl Metering {
             .forget_token(id);
     }
 
+    /// For a planned shutdown: waits up to `limit` for every finished
+    /// request to reach the ledger. Whether all did. A crash loses what is
+    /// still queued (T05 §4.8.4 现状).
+    pub async fn drain(&self, limit: Duration) -> bool {
+        let health = &self.ledger_failed;
+        tokio::time::timeout(limit, async {
+            loop {
+                let notified = health.drained.notified();
+                if health.pending.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
     /// Whether a ledger failure has closed the gateway.
     #[must_use]
     pub fn ledger_failed(&self) -> bool {
@@ -263,10 +321,29 @@ impl Metering {
 
     async fn meter(&self, admitted: Admitted) -> Response<GatewayBody> {
         self.start_settling();
+        self.audit.start();
         let request_id = Uuid::new_v4();
-        match self.admit(&admitted).await {
+        // A client that leaves while queued (G13) is audited too (#203
+        // review): every request past G4 has its `model.request`.
+        let mut abandoned = Abandoned {
+            audit: Arc::clone(&self.audit),
+            request: Some(audit_of(&admitted, request_id)),
+        };
+        let admitted_now = self.admit(&admitted).await;
+        abandoned.request = None;
+        match admitted_now {
             Ok(charge) => self.send(admitted, request_id, charge).await,
             Err(refusal) => {
+                let mut audit = audit_of(&admitted, request_id);
+                audit.status = Some(refusal.status);
+                audit.outcome = "refused";
+                audit.error = Some(refusal.code);
+                audit.reason = refusal.reason;
+                self.audit.send(audit.entry());
+                // An unpriced model is not a used-up budget (#203 review).
+                if refusal.code == "budget_exhausted" && refusal.reason != Some("unpriced_model") {
+                    self.budget_exceeded(&admitted, &refusal);
+                }
                 let mut response = refusal_response(&refusal);
                 if let Ok(value) = HeaderValue::from_str(&request_id.to_string()) {
                     response
@@ -278,12 +355,65 @@ impl Metering {
         }
     }
 
+    /// `budget.exceeded` (§4.10), the first time a (scope, key, dimension)
+    /// refuses a request.
+    fn budget_exceeded(&self, admitted: &Admitted, refusal: &Refusal) {
+        let Some(details) = &refusal.details else {
+            return;
+        };
+        let text = |name: &str| details.get(name).and_then(Value::as_str).unwrap_or("");
+        let seen = format!(
+            "{}/{}/{}/{}",
+            text("scope"),
+            text("origin"),
+            text("key"),
+            text("dimension")
+        );
+        {
+            let mut exceeded = self.exceeded.lock().unwrap_or_else(PoisonError::into_inner);
+            // Keys name their window, so old ones only take room.
+            if exceeded.len() >= 4096 {
+                exceeded.clear();
+            }
+            if !exceeded.insert(seen) {
+                return;
+            }
+        }
+        let mut data = details.clone();
+        data.insert("provider".to_owned(), json!(admitted.provider.id.as_str()));
+        data.insert(
+            "model".to_owned(),
+            json!(admitted.prepared.model.as_deref().map(clip)),
+        );
+        data.insert("session".to_owned(), Value::Null);
+        self.audit.send(AuditEntry {
+            kind: "budget.exceeded",
+            principal: andromeda_core::Principal::Harness,
+            summary: format!(
+                "{} {} {} used up",
+                text("scope"),
+                text("key"),
+                text("dimension")
+            ),
+            data: Value::Object(data),
+        });
+    }
+
     /// G10–G13.
     async fn admit(&self, admitted: &Admitted) -> Result<Charge, Refusal> {
+        if self.audit.failed() {
+            // 503 as for every audited operation (T04 §4.12).
+            return Err(Refusal::new(
+                503,
+                "storage_unavailable",
+                "the audit log failed; the gateway takes no requests until andromedad restarts",
+            )
+            .with_reason("audit_unavailable"));
+        }
         if self.ledger_failed() {
             return Err(Refusal::new(
-                500,
-                "internal_error",
+                503,
+                "storage_unavailable",
                 "the usage ledger failed; the gateway takes no requests until andromedad restarts",
             )
             .with_reason("ledger_unavailable"));
@@ -382,6 +512,8 @@ impl Metering {
             settled: self.settled.clone(),
             ledger_failed: Arc::clone(&self.ledger_failed),
             clock: Arc::clone(&self.clock),
+            audit: Arc::clone(&self.audit),
+            request: audit_of(&admitted, request_id),
         };
         let make_tap: MakeTap = Box::new(move |request| {
             Box::new(UsageTap::for_request(
@@ -414,6 +546,9 @@ struct Settle {
     settled: UnboundedSender<Settled>,
     ledger_failed: Arc<LedgerHealth>,
     clock: Arc<Clock>,
+    audit: Arc<AuditPipe>,
+    /// What the audit knows from the request.
+    request: RequestAudit,
 }
 
 impl Settle {
@@ -426,6 +561,29 @@ impl Settle {
         } = self.charge;
         // The upstream is done with: its permits go back at once.
         drop(permits);
+        let mut audit = self.request;
+        let exchange = &metered.exchange;
+        audit.status = exchange.gateway_status.or(metered.status);
+        // The provider answered, but the client got the gateway's error.
+        audit.outcome = if exchange.error.is_some() && metered.outcome == Outcome::Complete {
+            "refused"
+        } else {
+            outcome_name(metered.outcome)
+        };
+        audit.error = exchange.error;
+        audit.reason = exchange.reason;
+        audit.usage = metered
+            .chargeable()
+            .then_some((metered.tokens, metered.source));
+        audit.cost_usd_micros = exchange.priced.then_some(metered.usage.cost_usd_micros);
+        audit.response_bytes = exchange.response_bytes;
+        audit.first_byte_ms = exchange.first_byte_ms;
+        audit.total_ms = Some(exchange.total_ms);
+        audit
+            .upstream_request_id
+            .clone_from(&exchange.upstream_request_id);
+        // Never blocks, never spawns: this may run in a `Drop`.
+        self.audit.send(audit.entry());
         // Nothing sent, or auxiliary: nothing to charge (§4.8.3, §4.6.4).
         let Some(in_flight) = in_flight else { return };
         if !metered.chargeable() {
@@ -445,12 +603,46 @@ impl Settle {
             outcome: metered.outcome,
         };
         // Never blocks, never spawns: this may run in a `Drop`.
+        self.ledger_failed.queued();
         if self.settled.send(Settled { record, in_flight }).is_err() {
+            self.ledger_failed.settled();
             // The settling task is gone (the runtime is shutting down): the
             // record cannot reach the ledger.
             self.ledger_failed
                 .fail("the settling task has stopped".to_owned());
         }
+    }
+}
+
+/// Audits a request whose client left during G10–G13 (the future was
+/// dropped): `client_aborted`, nothing sent. Disarmed once admission ends.
+struct Abandoned {
+    audit: Arc<AuditPipe>,
+    request: Option<RequestAudit>,
+}
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        if let Some(mut request) = self.request.take() {
+            request.outcome = "client_aborted";
+            self.audit.send(request.entry());
+        }
+    }
+}
+
+/// What the audit knows of a request before it is answered.
+fn audit_of(admitted: &Admitted, request_id: Uuid) -> RequestAudit {
+    RequestAudit {
+        request_id: Some(request_id.to_string()),
+        provider: Some(admitted.provider.id.to_string()),
+        model: admitted.prepared.model.clone(),
+        family: Some(admitted.provider.family.as_str()),
+        path: Some(admitted.target.suffix.clone()),
+        aux: admitted.target.kind == RouteKind::Auxiliary,
+        stream: admitted.prepared.stream,
+        token_label: Some(admitted.token.label),
+        request_bytes: admitted.prepared.body.len() as u64,
+        ..RequestAudit::default()
     }
 }
 

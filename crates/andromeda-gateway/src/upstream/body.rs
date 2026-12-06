@@ -32,6 +32,12 @@ pub enum Outcome {
 pub trait Tap: Send + Sync + 'static {
     /// The provider's status, when its response head arrives.
     fn status(&mut self, _status: u16) {}
+    /// The provider's response headers, with the status (for its request
+    /// id in the audit); never forwarded from here.
+    fn headers(&mut self, _headers: &http::HeaderMap) {}
+    /// The gateway answered with this status and error instead of the
+    /// provider's response; called just before [`Tap::finish`].
+    fn refused(&mut self, _status: u16, _code: &'static str, _reason: Option<&'static str>) {}
     fn observe(&mut self, frame: &[u8]);
     fn finish(&mut self, outcome: Outcome);
 }
