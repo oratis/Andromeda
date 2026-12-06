@@ -802,6 +802,7 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     capabilities.root_package_manager = crate::proto::PackageManagerReport {
         mode,
         available: false,
+        anchors: crate::proto::AnchorMode::Detection,
         withdrawn: None,
     };
     if let Some(cgroups) = &cgroups {

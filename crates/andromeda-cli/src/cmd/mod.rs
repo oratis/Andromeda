@@ -4,6 +4,7 @@
 pub(crate) mod audit;
 pub(crate) mod control;
 pub(crate) mod doctor;
+pub(crate) mod exec;
 pub(crate) mod keys;
 
 use std::path::PathBuf;
