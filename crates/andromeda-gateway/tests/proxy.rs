@@ -1,0 +1,426 @@
+//! The gateway listener (T05-7) on a real loopback socket: G1–G9 in order,
+//! the hand-off of proxy requests, and what reaches the forwarder.
+
+use std::fmt::Write as _;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use andromeda_core::{Principal, SecretName};
+use andromeda_gateway::proxy::{
+    Admitted, Forward, Gateway, GatewayBody, GatewayParts, Handoff, PeerUid,
+};
+use andromeda_gateway::registry::{BUILTIN_PROVIDERS, compile_models};
+use andromeda_gateway::{
+    FileBackend, GatewayConfig, SecretIndex, SecretSource, SecretStore, SecretValue, TokenLabel,
+    TokenStore,
+};
+use bytes::Bytes;
+use chrono::Utc;
+use http::Response;
+use http_body_util::{BodyExt as _, Full};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+
+const PEER: u32 = 1001;
+
+/// Answers 200 with what it was given.
+struct Echo(Mutex<Vec<Value>>);
+
+impl Forward for Echo {
+    fn forward(
+        &self,
+        request: Admitted,
+    ) -> Pin<Box<dyn Future<Output = Response<GatewayBody>> + Send + '_>> {
+        let seen = json!({
+            "provider": request.prepared.provider.as_str(),
+            "model": request.prepared.model,
+            "stream": request.prepared.stream,
+            "body": String::from_utf8_lossy(&request.prepared.body),
+            "query": request.target.query,
+            "label": request.token.label.as_str(),
+        });
+        self.0.lock().unwrap().push(seen.clone());
+        Box::pin(async move {
+            Response::new(
+                Full::new(Bytes::from(seen.to_string()))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+        })
+    }
+}
+
+/// Claims CONNECT and absolute URIs, and answers with what it was handed.
+struct Proxy;
+
+impl Handoff for Proxy {
+    fn claims(&self, request_line: &[u8]) -> bool {
+        request_line.starts_with(b"CONNECT ")
+            || request_line
+                .split(|b| *b == b' ')
+                .nth(1)
+                .is_some_and(|t| t.starts_with(b"http://"))
+    }
+
+    fn handle(
+        &self,
+        mut stream: TcpStream,
+        already_read: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let body = format!("proxy got {} bytes", already_read.len());
+            let _ = stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        })
+    }
+}
+
+struct FixedPeer(Option<u32>);
+
+impl PeerUid for FixedPeer {
+    fn peer_uid(&self, _: SocketAddr, _: SocketAddr) -> Option<u32> {
+        self.0
+    }
+}
+
+struct Harness {
+    address: SocketAddr,
+    token: String,
+    gateway: Arc<Gateway>,
+    seen: Arc<Echo>,
+    _dir: tempfile::TempDir,
+}
+
+async fn start(peer: Option<u32>, config: GatewayConfig) -> Harness {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (backend, _) = FileBackend::open(&dir.path().join("secrets")).unwrap();
+    let (tokens, _) = TokenStore::open(&backend, Utc::now()).unwrap();
+    let token = tokens
+        .issue(TokenLabel::Lisa, Some(PEER), None, None, Utc::now())
+        .unwrap()
+        .value()
+        .to_owned();
+    let (backend, _) = FileBackend::open(&dir.path().join("secrets")).unwrap();
+    let secrets = SecretStore::open(Box::new(backend)).unwrap();
+    secrets
+        .put(
+            SecretName::new("anthropic_api_key").unwrap(),
+            SecretValue::new(b"sk-ant-real-key".to_vec()).unwrap(),
+            Principal::Operator,
+            SecretSource::Stdin,
+            Utc::now(),
+        )
+        .unwrap();
+    secrets
+        .put(
+            SecretName::new("openrouter_api_key").unwrap(),
+            SecretValue::new(b"sk-or-real-key".to_vec()).unwrap(),
+            Principal::Operator,
+            SecretSource::Stdin,
+            Utc::now(),
+        )
+        .unwrap();
+    let models = compile_models(BUILTIN_PROVIDERS, None, None, &SecretIndex::default())
+        .unwrap()
+        .0;
+    let seen = Arc::new(Echo(Mutex::default()));
+    let gateway = Gateway::new(GatewayParts {
+        config,
+        models: Arc::new(models),
+        tokens: Arc::new(tokens),
+        secrets: Arc::new(secrets),
+        peer: Some(Arc::new(FixedPeer(peer))),
+        forward: Arc::clone(&seen) as Arc<dyn Forward>,
+        handoff: Some(Arc::new(Proxy)),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(Arc::clone(&gateway).serve(listener));
+    Harness {
+        address,
+        token,
+        gateway,
+        seen,
+        _dir: dir,
+    }
+}
+
+/// Sends raw bytes and reads until the server closes or answers once.
+async fn exchange(address: SocketAddr, request: &[u8]) -> (u16, String) {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    let mut response = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(15), stream.read(&mut chunk))
+            .await
+            .expect("an answer within 15 s")
+            .unwrap();
+        if read == 0 {
+            break;
+        }
+        response.extend_from_slice(&chunk[..read]);
+        let text = String::from_utf8_lossy(&response);
+        if let Some((head, body)) = text.split_once("\r\n\r\n")
+            && let Some(length) = head.lines().find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length: ")
+                    .map(str::to_owned)
+            })
+            && body.len() >= length.trim().parse::<usize>().unwrap()
+        {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&response).into_owned();
+    let status = text
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_owned())
+        .unwrap_or_default();
+    (status, body)
+}
+
+fn post(path: &str, headers: &[(&str, &str)], body: &str) -> Vec<u8> {
+    let mut request = format!("POST {path} HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n");
+    for (name, value) in headers {
+        let _ = write!(request, "{name}: {value}\r\n");
+    }
+    let _ = write!(request, "content-length: {}\r\n\r\n{body}", body.len());
+    request.into_bytes()
+}
+
+fn json_body(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|_| panic!("not JSON: {text:?}"))
+}
+
+#[tokio::test]
+async fn an_admitted_request_reaches_the_forwarder() {
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let body = r#"{"model":"claude-sonnet-4-5","stream":true,"messages":[]}"#;
+    let (status, answer) = exchange(
+        harness.address,
+        &post(
+            "/anthropic/v1/messages?beta=true",
+            &[
+                ("x-api-key", &harness.token),
+                ("content-type", "application/json"),
+            ],
+            body,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    let seen = json_body(&answer);
+    assert_eq!(seen["provider"], "anthropic");
+    assert_eq!(seen["model"], "claude-sonnet-4-5");
+    assert_eq!(seen["stream"], true);
+    assert_eq!(seen["body"], body);
+    assert_eq!(seen["query"], "beta=true");
+    assert_eq!(seen["label"], "lisa");
+
+    // `_auto` rewrites the model for the forwarder.
+    let (status, answer) = exchange(
+        harness.address,
+        &post(
+            "/compat/_auto/chat/completions",
+            &[
+                ("authorization", &format!("Bearer {}", harness.token)),
+                ("content-type", "application/json"),
+            ],
+            r#"{"model":"@openrouter/x-ai/grok-4","messages":[]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        json_body(&answer)["body"],
+        r#"{"model":"x-ai/grok-4","messages":[]}"#
+    );
+}
+
+/// Adversarial (G4): no token, an unknown token, another account's
+/// connection, and a peer that cannot be identified are all 401, and none
+/// reaches the forwarder.
+#[tokio::test]
+async fn tokens_are_checked_against_the_peer() {
+    let body = r#"{"model":"claude-sonnet-4-5","messages":[]}"#;
+    let json = ("content-type", "application/json");
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let fake = format!("agw_{}", "0".repeat(64));
+    for headers in [vec![json], vec![json, ("x-api-key", fake.as_str())]] {
+        let (status, answer) = exchange(
+            harness.address,
+            &post("/anthropic/v1/messages", &headers, body),
+        )
+        .await;
+        assert_eq!(status, 401, "{answer}");
+        assert_eq!(json_body(&answer)["error"], "principal_unknown");
+    }
+    for peer in [Some(PEER + 1), None] {
+        let other = start(peer, GatewayConfig::default()).await;
+        let (status, answer) = exchange(
+            other.address,
+            &post(
+                "/anthropic/v1/messages",
+                &[json, ("x-api-key", &other.token)],
+                body,
+            ),
+        )
+        .await;
+        assert_eq!(status, 401, "peer {peer:?}: {answer}");
+        assert!(other.seen.0.lock().unwrap().is_empty());
+    }
+    assert!(harness.seen.0.lock().unwrap().is_empty());
+}
+
+/// G3 before G4: an emergency stop answers 503 even with a valid token.
+/// G9: a provider without a stored key is 422 `secret_missing`.
+#[tokio::test]
+async fn stop_and_missing_keys_are_answered_by_the_gateway() {
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let auth = format!("Bearer {}", harness.token);
+    let request = post(
+        "/openai/chat/completions",
+        &[
+            ("authorization", &auth),
+            ("content-type", "application/json"),
+        ],
+        r#"{"model":"gpt-5","messages":[]}"#,
+    );
+    let (status, answer) = exchange(harness.address, &request).await;
+    assert_eq!(status, 422, "{answer}");
+    assert_eq!(json_body(&answer)["error"], "secret_missing");
+    harness.gateway.set_stopped(true);
+    let (status, answer) = exchange(harness.address, &request).await;
+    assert_eq!(status, 503);
+    assert_eq!(json_body(&answer)["error"], "stopped");
+    assert!(harness.seen.0.lock().unwrap().is_empty());
+}
+
+/// G6: the size limit holds with and without `content-length`, and a POST
+/// must be JSON.
+#[tokio::test]
+async fn bodies_are_bounded_and_typed() {
+    let config = GatewayConfig {
+        request_body_bytes: 1024,
+        body_memory_bytes: 4096,
+        ..GatewayConfig::default()
+    };
+    let harness = start(Some(PEER), config).await;
+    let key = ("x-api-key", harness.token.as_str());
+    let big = format!(r#"{{"model":"m","pad":"{}"}}"#, "x".repeat(2000));
+    let (status, answer) = exchange(
+        harness.address,
+        &post(
+            "/anthropic/v1/messages",
+            &[key, ("content-type", "application/json")],
+            &big,
+        ),
+    )
+    .await;
+    assert_eq!(
+        (status, json_body(&answer)["details"]["reason"].clone()),
+        (400, json!("body_too_large"))
+    );
+    let chunked = format!(
+        "POST /anthropic/v1/messages HTTP/1.1\r\nhost: x\r\nconnection: close\r\nx-api-key: {}\r\n\
+         content-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{big}\r\n0\r\n\r\n",
+        harness.token,
+        big.len()
+    );
+    let (status, answer) = exchange(harness.address, chunked.as_bytes()).await;
+    assert_eq!(
+        (status, json_body(&answer)["details"]["reason"].clone()),
+        (400, json!("body_too_large"))
+    );
+    let (status, answer) = exchange(
+        harness.address,
+        &post(
+            "/anthropic/v1/messages",
+            &[key, ("content-type", "text/plain")],
+            "{}",
+        ),
+    )
+    .await;
+    assert_eq!(
+        (status, json_body(&answer)["details"]["reason"].clone()),
+        (400, json!("content_type"))
+    );
+    assert!(harness.seen.0.lock().unwrap().is_empty());
+}
+
+/// The shared listener (T05 §4.6.1): CONNECT and absolute URIs go to the
+/// egress proxy with the bytes already read; anything else that is not
+/// origin-form is 400; a proxy request later on a gateway connection is
+/// refused too.
+#[tokio::test]
+async fn proxy_requests_are_handed_off() {
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let connect = b"CONNECT api.example.com:443 HTTP/1.1\r\nhost: api.example.com:443\r\n\r\n";
+    let (status, answer) = exchange(harness.address, connect).await;
+    assert_eq!(
+        (status, answer),
+        (200, format!("proxy got {} bytes", connect.len()))
+    );
+    let absolute = b"GET http://example.com/ HTTP/1.1\r\nhost: example.com\r\n\r\n";
+    let (status, answer) = exchange(harness.address, absolute).await;
+    assert_eq!(status, 200, "{answer}");
+    let (status, _) = exchange(harness.address, b"GET ftp://x/ HTTP/1.1\r\n\r\n").await;
+    assert_eq!(status, 400);
+    let long = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(9000));
+    let (status, _) = exchange(harness.address, long.as_bytes()).await;
+    assert_eq!(status, 400);
+    // Kept alive: the second request is absolute-form inside hyper.
+    let pipelined = format!(
+        "GET /openai/models HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {}\r\n\r\n\
+         GET http://example.com/ HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+        harness.token
+    );
+    let mut stream = TcpStream::connect(harness.address).await.unwrap();
+    stream.write_all(pipelined.as_bytes()).await.unwrap();
+    let mut all = String::new();
+    tokio::time::timeout(Duration::from_secs(15), stream.read_to_string(&mut all))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(all.matches("HTTP/1.1 ").count(), 2, "{all}");
+    assert!(all.contains("not a gateway request"), "{all}");
+}
+
+/// Linux: `/proc/net/tcp` names the uid of the client end of a loopback
+/// connection: this process's own.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn proc_net_tcp_finds_this_process_as_the_peer() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use andromeda_gateway::proxy::ProcNetTcp;
+    let dir = tempfile::TempDir::new().unwrap();
+    let probe = dir.path().join("uid");
+    std::fs::write(&probe, b"").unwrap();
+    let uid = std::fs::metadata(&probe).unwrap().uid();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (server, remote) = listener.accept().await.unwrap();
+    let local = server.local_addr().unwrap();
+    assert_eq!(remote, client.local_addr().unwrap());
+    assert_eq!(ProcNetTcp.peer_uid(local, remote), Some(uid));
+}

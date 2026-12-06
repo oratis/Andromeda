@@ -595,6 +595,28 @@ LISA ─► accept ─► G1..G13 ─► 上游 ─► 流式回传（G15 抽用
 G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA 用它的默认模型发出的第一条请求得到的是“没有配置 key”，
 这比“模型不在白名单”更能指向正确的修复动作（F01）。正文超过 256 KiB 时，G7 的解析放进阻塞线程池，不占用 2 个工作线程。
 
+现状（T05-7，[`proxy/`](../../../crates/andromeda-gateway/src/proxy/mod.rs)）：监听器与 G1–G9 已实现，G10–G16 是 `andromedad` 注入的 `Forward`（T05-8、T05-10 实现），网关本身不连上游。
+- 监听器：超过 `max_connections` 的新连接立即关闭；先在 10 秒内读出请求行（上限 8 KiB，按行本身计，与它是否和后续字节一起到达无关，超出回 400），
+  注入的 `Handoff` 认领的（`CONNECT`、绝对 URI）连同已读字节交给它；其余非 origin-form 回 400；origin-form 交给 hyper（HTTP/1.1，头部同样 10 秒超时），
+  已读字节经 `Rewind` 重放。同一连接上之后的请求若不是 origin-form，同样 400。
+- G2 与 G5 一起做（`route::parse_target`），在 G3、G4 之前：路由白名单是公开的，而 Gemini 的令牌位置（查询参数 `key`）要先解析查询串。
+  非规范路径（`..`、`//`、`\`、`%2f`、`%2e`、`%5c`、非 ASCII、控制字符）→ 400 `bad_request`（`reason = "path"`）；未知前缀与白名单外的路由 → 404；
+  路由存在但方法不符、方法不是 GET/POST → 400；`/compat/<id>/` 的服务商不存在 → 422 `provider_unknown`，不是 OpenAI 族 → 404。
+  查询参数：白名单外或重复 → 400（`reason = "query"`，上表“查询参数”一列；重复也拒绝，免得网关与上游读到不同的值）；Gemini 的 `key` 取出后不转发。
+- G4（`auth`）：按族读令牌位置；同一请求里两个位置的值不同、同一个头出现两次、`authorization` 不是 Bearer → 401。令牌绑定的 UID 与对端 UID 不同 → 401；
+  需要检查却查不到对端 UID 也 → 401（失败即拒绝）。对端 UID 在 Linux 上读 `/proc/net/tcp`（客户端那一端的行：本地地址为对端、远端地址为网关，`uid` 列），
+  与 `sock_diag` 查的是同一张内核表，但不需要 netlink 代码或 `unsafe`；不支持的平台不注入 `PeerUid`，跳过这一项。全局失败计数每分钟超过 20 次后，每次失败延迟 1 秒再回应。
+- G6：POST 的 `content-type` 本体须为 `application/json`（允许 `charset` 等参数）；`content-length` 超限直接 400 `body_too_large`；
+  正文内存配额以 KiB 为单位的信号量实现，有长度按长度申请、分块按上限申请，`queue_timeout_seconds` 内申请不到回 503 `gateway_busy`；读入时按上限截断计数。
+  配额许可随 `Admitted` 交给转发方，G16 结束时释放。
+- G7（`body::prepare`）：顶层按有序的原始成员读取，重复键 → 400（`reason = "duplicate_key"`），`stream_options` 里也查；`model` 须为字符串，`stream` 须为布尔或 null；
+  `_auto`：`@<id>/<m>` 发往 `<id>`、模型改为 `<m>`，没有 `@` 发往 `openai`，只能到 OpenAI 族服务商；改写只替换 `model` 的值，其余成员的字节与顺序不变，模型不变时正文原样。
+  OpenAI 族流式请求在 `require_stream_usage` 的服务商上须带 `stream_options.include_usage: true`（`reason = "include_usage"`）。GET 不得带正文。
+- G9：服务商声明了 `secret` 而密钥库里没有 → 422 `secret_missing`，消息里给出 `andromeda keys add <服务商>`。
+- 网关自己的拒绝用 00 的通用错误形状（`{"error","message","details":{"reason"}}`），服务商形状的错误体随 T05-11。
+- 测试：`proxy::route`、`proxy::body`、`proxy::auth`、`proxy::handoff` 的单元测试，以及 [`tests/proxy.rs`](../../../crates/andromeda-gateway/tests/proxy.rs) 在真实回环监听上的端到端测试
+  （令牌与对端 UID、紧急停止、缺 key、正文上限与分块、`_auto` 改写、出网代理的交接与长连接上的绝对 URI）。
+
 #### 4.6.4 各族的校验
 
 路径相对网关前缀。`{model}` 只允许 `[A-Za-z0-9._-]`，长度 ≤ 128。
