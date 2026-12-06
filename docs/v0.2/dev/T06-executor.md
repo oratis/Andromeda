@@ -543,7 +543,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 | 3 | 同上两项：工具账户在 `/tmp` 放的符号链接不被跟随，`/tmp`、`/var/tmp` 不可写，TMPDIR 为 root 0700 |
 | 4 | 同上：UDP 为 `EPERM`，连接代理以外的端口为 `EACCES`，代理 URL 不出现在任何 `/proc/*/cmdline`，安装与删除阶段没有代理变量；`tests/egress.rs` 的 `an_apt_credential_reaches_only_its_ports`；`tests/exec_service.rs` 的 `a_run_streams_is_audited_and_revokes_its_credential`；`apt_channel_installs_from_debian_through_the_proxy`（真实的 Debian 源，只经代理） |
 | 5 | 单元测试 `a_failed_selfcheck_or_a_withdrawal_clears_available`（`Channel::report`：自检不过或撤回时 `available` 为假）；`apt_channel_detects_restores_and_withdraws` 的 H13 与持久的 `withdrawn.json`；`tests/exec_service.rs` 的 `runs_follow_the_mode_and_the_posture` |
-| 6 | 严格计划的攻击里向助手发信号：ABI ≥ 6 时断言被拒，否则断言能发（记录残余风险）；`apt_channel_recovers_a_run_whose_worker_was_killed`：维护脚本在 `remove` 期间写 `/etc/apt/sources.list.d` 后杀掉工作进程，结果为 `integrity_unknown`、通道撤回；重启助手后按日志恢复（文件被删），有 cgroup 时通道回来，没有时保持撤回、删掉 `withdrawn.json` 后才回来 |
+| 6 | 严格计划的攻击里向助手发信号：ABI ≥ 6 时断言被拒，否则断言能发（记录残余风险）；`apt_channel_recovers_a_run_whose_worker_was_killed`：维护脚本在 `remove` 期间写 `/etc/apt/sources.list.d`，测试随即从外部杀掉工作进程（ABI ≥ 6 时通道里的 `kill` 被信号作用域拒绝，CI 的内核就是这样），结果为 `integrity_unknown`、通道撤回；重启助手后按日志恢复（文件被删），有 cgroup 时通道回来，没有时保持撤回、删掉 `withdrawn.json` 后才回来 |
 | 7 | 设计上接受；`apt_channel_runs_offline_and_holds_its_boundaries` 断言新的 setuid 文件与 postinst 设置的文件能力出现在结果里 |
 
 **Docker 实测补充（内核 6.8，ABI 4）。**

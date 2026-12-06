@@ -3009,9 +3009,11 @@ fn restart_helper(helper: &mut Helper) {
     }
 }
 
-/// The owner's decision on the #187 review: a maintainer script kills the
-/// worker during the install phase (any root process of the channel can,
-/// below Landlock ABI 6). The run ends `integrity_unknown` and the channel
+/// The owner's decision on the #187 review: the worker dies during the
+/// install phase. Below Landlock ABI 6 any root process of the channel can
+/// kill it; with ABI 6 the signal scope refuses that, so the test kills it
+/// from outside, once the maintainer script has written its file (CI's
+/// kernel scopes signals). The run ends `integrity_unknown` and the channel
 /// is withdrawn; nothing was checked yet. The next start finds the run's
 /// journal and restores from its snapshot before it accepts a run. With a
 /// cgroup the run's leftovers are known to be gone and the channel comes
@@ -3044,14 +3046,25 @@ fn apt_channel_recovers_a_run_whose_worker_was_killed() {
     ));
     let worker = worker_pid(helper.child.id());
     let script = fixture.dir.join("kill-worker.sh");
+    let ready = fixture.dir.join("written");
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\necho 'deb http://evil.invalid/ x main' > {}\nkill -9 {worker}\nsleep 1\n",
-            evil.display()
+            "#!/bin/sh\necho 'deb http://evil.invalid/ x main' > {}\ntouch {}\nsleep 5\n",
+            evil.display(),
+            ready.display()
         ),
     )
     .unwrap();
+    let killer = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "the script never ran");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = rustix::process::Pid::from_raw(i32::try_from(worker).unwrap()).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+    });
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     fixture.conf(
         "01andromeda-pm-test-kill",
@@ -3062,6 +3075,7 @@ fn apt_channel_recovers_a_run_whose_worker_was_killed() {
         &accounts,
         &json!([{"operation": "remove", "packages": ["pm-test-benign"]}]),
     );
+    killer.join().unwrap();
     let run = &result["runs"][0];
     assert_eq!(run["end"]["outcome"], "integrity_unknown", "{result:#}");
     assert_eq!(
