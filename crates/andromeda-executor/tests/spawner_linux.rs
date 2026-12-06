@@ -2534,12 +2534,21 @@ fn landlock_abi() -> u8 {
 }
 
 /// Skip (or, where the environment promises Landlock, fail) when the apt
-/// channel cannot run here.
+/// channel cannot run here. Only on Debian (the image's distribution, and
+/// the Docker CI job): the tests change the system's apt configuration and
+/// packages, and another distribution's apt hooks are not part of the
+/// channel's contract.
 fn apt_channel_possible() -> Option<[String; 3]> {
     if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
         return None;
     }
     let accounts = accounts()?;
+    if !std::fs::read_to_string("/etc/os-release")
+        .is_ok_and(|t| t.lines().any(|l| l == "ID=debian"))
+    {
+        eprintln!("skipped: the apt channel tests run on Debian only");
+        return None;
+    }
     if !Path::new("/usr/bin/apt-get").exists() || !Path::new("/usr/bin/dpkg-deb").exists() {
         eprintln!("skipped: no apt-get or dpkg-deb here");
         return None;
@@ -2983,16 +2992,14 @@ fn apt_channel_installs_from_debian_through_the_proxy() {
     let Some(accounts) = apt_channel_possible() else {
         return;
     };
-    let debian = std::fs::read_to_string("/etc/os-release")
-        .is_ok_and(|t| t.lines().any(|l| l == "ID=debian"));
     let reachable = std::net::ToSocketAddrs::to_socket_addrs("deb.debian.org:80")
         .ok()
         .and_then(|mut addrs| addrs.next())
         .is_some_and(|addr| {
             std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)).is_ok()
         });
-    if !debian || !reachable {
-        eprintln!("skipped: needs Debian with network access to deb.debian.org");
+    if !reachable {
+        eprintln!("skipped: needs network access to deb.debian.org");
         return;
     }
     if Path::new("/usr/bin/jq").exists() {

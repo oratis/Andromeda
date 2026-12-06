@@ -493,7 +493,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 4. 能力由单独的工作进程持有，主助手的收窄不变。
 5. `true` 对个人姿态也生效，带降级原因；能力报告的 `root_package_manager` 从布尔值改为 `{mode, available}`。
 6. 增加 `/var/tmp` 与 `/tmp` 的写禁止（威胁 3），比 2026-12-05 的计划多扣除 `/var/tmp`：它是 `/var` 的子项，按计划本会可写。
-7. 测试用本地 `copy:` 源跑下载、预检与安装，不依赖网络；真实源的测试在能连到 `deb.debian.org` 时运行，否则跳过。
+7. 测试用本地 `copy:` 源跑下载、预检与安装，不依赖网络；真实源的测试在能连到 `deb.debian.org` 时运行，否则跳过。apt 通道的测试只在 Debian 上运行（镜像的发行版，即 CI 的 `executor-docker` 作业）：它们会改动系统的 apt 配置与软件包，别的发行版的 apt 钩子（例如 Ubuntu runner 上 command-not-found 的更新钩子要写 `/var/lib/command-not-found`）不属于通道的约定。在特权容器（cgroup 委派）与默认的非特权容器（rlimit 回退、Docker 自己的 seccomp）里都已通过。
 
 **实现（T06-17）。**
 
