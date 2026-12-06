@@ -1361,21 +1361,27 @@ pub struct Published {
 }
 
 impl Published {
-    /// Every complete published record line from `from_seq` on, in order,
-    /// as stored (without its LF): `f(seq, line)` says whether to go on.
+    /// Every published record from `from_seq` on, in order, with its line
+    /// as stored (without its LF): `f(record, line)` says whether to go on.
     /// Blocking I/O.
     ///
+    /// Nothing is skipped (#272 review): a line that is not a valid record,
+    /// is longer than [`chain::MAX_RECORD_BYTES`] (read no further than
+    /// that) or lacks its LF ends the walk with [`AuditError::ChainBroken`],
+    /// so an export never leaves a stored line out unnoticed. The chain
+    /// itself is not checked here: copied byte for byte, a break stays for
+    /// `audit verify` to find (F06 §3.5).
+    ///
     /// # Errors
-    /// The segments cannot be read.
-    pub fn each_line(
+    /// [`AuditError::ChainBroken`] as above; the segments cannot be read.
+    pub fn each_record(
         &self,
         from_seq: u64,
-        mut f: impl FnMut(u64, &[u8]) -> bool,
+        mut f: impl FnMut(&AuditRecord, &[u8]) -> bool,
     ) -> Result<(), AuditError> {
         let segments = list_segments(&self.dir)?;
-        let mut go_on = true;
         for (i, (first, path)) in segments.iter().enumerate() {
-            if *first > self.active || !go_on {
+            if *first > self.active {
                 break;
             }
             if segments
@@ -1389,15 +1395,78 @@ impl Published {
             } else {
                 u64::MAX
             };
-            each_line(path, readable, |seq, line| {
-                if seq < from_seq {
-                    return true;
-                }
-                go_on = f(seq, line);
-                go_on
-            })?;
+            if !each_stored_record(path, *first, readable, from_seq, &mut f)? {
+                break;
+            }
         }
         Ok(())
+    }
+
+    /// Where quarantines resumed the chain (`resume_seq`, T03 §4.4.3): the
+    /// record there does not follow the one before it in sequence.
+    ///
+    /// # Errors
+    /// `anchors.jsonl` cannot be read.
+    pub fn quarantine_resumes(&self) -> Result<Vec<u64>, AuditError> {
+        Ok(read_anchors(&self.dir, false)?
+            .iter()
+            .filter_map(|a| match a {
+                Anchor::Marker(Marker::Quarantined { resume_seq, .. }) => Some(*resume_seq),
+                _ => None,
+            })
+            .collect())
+    }
+}
+
+/// One segment's records from `from_seq` for [`Published::each_record`],
+/// nothing skipped; `false` when `f` stopped the walk.
+fn each_stored_record(
+    path: &Path,
+    first: u64,
+    readable: u64,
+    from_seq: u64,
+    f: &mut impl FnMut(&AuditRecord, &[u8]) -> bool,
+) -> Result<bool, AuditError> {
+    #[derive(serde::Deserialize)]
+    struct Seq {
+        seq: u64,
+    }
+    let file = File::open(path).map_err(io(path))?;
+    let mut reader = BufReader::new(file.take(readable));
+    let mut line = Vec::new();
+    // The sequence the next line should carry, for the error.
+    let mut next = first;
+    loop {
+        line.clear();
+        let n = (&mut reader)
+            .take(record_window())
+            .read_until(b'\n', &mut line)
+            .map_err(io(path))?;
+        if n == 0 {
+            return Ok(true);
+        }
+        let broken = |seq: u64| AuditError::ChainBroken {
+            first_bad_seq: seq,
+            segment: path.to_owned(),
+        };
+        // Over-long, or cut short.
+        let Some(body) = line.strip_suffix(b"\n") else {
+            return Err(broken(next));
+        };
+        let Ok(Seq { seq }) = serde_json::from_slice::<Seq>(body) else {
+            return Err(broken(next));
+        };
+        next = seq.saturating_add(1);
+        if seq < from_seq {
+            continue;
+        }
+        // Parsing validates the record too.
+        let Ok(record) = serde_json::from_slice::<AuditRecord>(body) else {
+            return Err(broken(seq));
+        };
+        if !f(&record, body) {
+            return Ok(false);
+        }
     }
 }
 

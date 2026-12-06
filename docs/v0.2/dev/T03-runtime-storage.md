@@ -910,17 +910,28 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 `format` 为 `ndjson` 或 `csv`。先同步写一条 `audit.exported`，再流式返回（`application/x-ndjson` 或 `text/csv`）。NDJSON：首行
 `{"export":{"v":1,"generated_at":"…","filters":{…},"first_seq":…,"anchor_prev":"<首条记录的 prev>","chain_verifiable":true}}`，
 中间是**原始记录行逐字节照抄**（未按 `kinds` 过滤时可离线验链），末行 `{"export_end":{"records":N,"last_seq":…,"last_hash":…,"sha256":"<前面所有行的 sha256>"}}`。
-按 `kinds` 过滤时 `chain_verifiable = false`。CSV 列：`seq,ts,kind,principal,session,call,change,generation,summary,data_json`。错误：400。
+按 `kinds` 过滤时 `chain_verifiable = false`。CSV 列：`seq,ts,kind,principal,session,call,change,generation,summary,data_json`，
+末行是 `kind = export_end` 的结束行（`seq` 为空，`data_json` 与 NDJSON 的 `export_end` 相同；#272 评审次要 2）。两种格式都是没有结束行即不完整。错误：400。
 
 **现状（T03-14）**：[`audit_export.rs`](../../../crates/andromeda-runtime/src/audit_export.rs) 的 `export(by, body, &AuditLog, now)` 返回内容类型与按块的流（`mpsc` 接收端）；T04 只把它接成响应体（随 `/v2/audit` 的接线）。
 - **请求与范围**：只有 operator、host（其余 403）。请求体逐层拒绝未知字段；`kinds` 与 `GET` 同一规则、至多 32 个；`since > until`、`from_seq > to_seq` 为 400。
 - **先审计**：`audit.exported`（`data` 为 `format`、`filters`、`by`）同步写成之后才开始读；写不成返回 503，不导出（不会有未记录的导出）。导出包含这条记录本身。
-- **读取**：读写者已发布的部分，在阻塞线程池里逐行读，按 64 KiB 一块经通道送出，接收端走掉就停。中途读错只送出错误、不写末行：没有 `export_end` 的导出是不完整的。
+- **读取**：读写者已发布的部分，在阻塞线程池里逐行读，按 64 KiB 一块经通道送出，接收端走掉就停。中途读错时先送出已读的部分，再送出错误，不写结束行：没有 `export_end` 的导出是不完整的（CSV 同样，见下）。
+- **读不出的行不跳过**（#272 评审次要 1）：范围内的每一行要么导出，要么让导出失败。不是合法记录（解析不出 `seq`，或解析、校验不过 `AuditRecord`）、没有 LF、或超过 `MAX_RECORD_BYTES` 的行
+  （只读到这个长度为止）都按 `ChainBroken`（序号、分段）结束导出，`kinds`、`since` 也遮不住它。`Published::each_record` 不验链：能读出的记录逐字节照抄，断链留给 `audit verify`（F06 §3.5）去报。
+  代价：一行损坏后，它之后的记录不能经在线导出取得，只能离线读（`rescue audit-verify` 或直接复制段文件）。
 - **时间范围是连续的一段**：从第一条 `ts >= since` 的记录起，到第一条 `ts >= until` 的记录为止（不含），中间时钟回拨的记录也在内，所以只按时间筛选仍可验链；`from_seq`、`to_seq` 同样截出连续的一段。
+  反过来，一条时钟被调快的记录会让 `until` 在它那里提前结束。
 - **NDJSON**：记录行逐字节照抄存储的行；`last_hash` 是最后一行的哈希（下一条记录的 `prev` 应有的值）；`sha256` 覆盖末行之前的全部字节。没有选中任何记录时只有首末两行，`first_seq`、`anchor_prev` 为 `null`。
-- **CSV**：RFC 4180 引号规则，CRLF 换行。以 `=`、`+`、`-`、`@`、制表符或回车开头的单元格前加 `'`，防止电子表格把 harness 写的 `summary` 当公式执行。
+  范围可能跨过隔离（§4.4.3，在首条记录之后、`to_seq` 之内有隔离的 `resume_seq`）时 `chain_verifiable = false`：那里序号跳过，在线 `audit verify` 会把它当成断链。带 `until` 时不预先知道会不会停在它之前，按跨过算。
+- **CSV**：RFC 4180 引号规则，CRLF 换行。以 `=`、`+`、`-`、`@`、制表符或回车开头的单元格前加 `'`，防止电子表格把单元格当公式执行：`summary` 虽由内核渲染，
+  内容却来自动作，命令与路径都是 harness 选的（§4.4.1）。最后一行是结束行：`seq` 为空，`ts` 为导出时间，`kind` 为 `export_end`，`data_json` 为与 NDJSON 末行相同的
+  `{"records","last_seq","last_hash","sha256"}`（`sha256` 覆盖结束行之前的全部字节）。截断的 CSV 没有这一行（#272 评审次要 2：此前 CSV 没有末行，截断后看起来是完整的）。
 - 测试（`tests/audit.rs`）：`an_ndjson_export_copies_the_chain_and_verifies_offline`（逐字节与段文件一致、离线验链、`sha256`）、`export_filters_select_runs_and_kinds`、
-  `a_csv_export_quotes_and_defuses_formulas`、`only_operators_export_and_never_unrecorded`（审计写不成时 503、没有 `audit.exported`）。
+  `a_csv_export_quotes_and_defuses_formulas`（含结束行及其 `sha256`）、`only_operators_export_and_never_unrecorded`（审计写不成时 503、没有 `audit.exported`）、
+  `an_unreadable_line_ends_the_export_without_its_end_line`（已封存段末行换成非 JSON、只有 `seq`、校验不过、缺 LF、超长五种情形，NDJSON、CSV、带 `kinds` 都以错误结束、没有结束行）、
+  `an_export_across_a_quarantine_does_not_claim_to_verify`；`audit_export.rs` 单元测试 `every_formula_lead_is_defused`（六种前导字符）、`the_reading_stops_when_the_receiver_goes`。
+  并发导出的个数与客户端不读时的超时尚未设上限（只有 operator、host 能导出），留给 T04 的响应体接线。
 
 ### 4.9 关键流程
 
