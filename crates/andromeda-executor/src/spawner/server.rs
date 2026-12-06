@@ -23,7 +23,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use super::accounts::{self, Accounts};
 use super::caps;
 use super::codec::{read_frame, write_frame};
-use super::config::SpawnerConfig;
+use super::config::{EgressFilterMode, SpawnerConfig};
 use super::process::{self, ProcControl, Sink};
 use crate::profile::{PathContext, ProfileSet};
 use crate::proto::Direction;
@@ -34,6 +34,9 @@ use crate::proto::{
     NamespacesReport, PROTOCOL_VERSION, Role, SeccompReport, SelftestReport, SelftestResult,
     ShapeError, SpawnId, SpawnKind, SpawnRequest, SpawnState,
 };
+
+/// How often the egress filter is confirmed while it is claimed.
+pub const EGRESS_RECHECK: Duration = Duration::from_secs(60);
 
 /// H12: live processes.
 pub const MAX_LIVE_SPAWNS: usize = 256;
@@ -117,10 +120,16 @@ impl HelperState {
     }
 
     /// Rerun the selfcheck (§4.5.4) against the startup report, keep the
-    /// result and push it to the control connections if it changed.
+    /// result and push it to the control connections if it changed. A
+    /// selfcheck that was not admitted (frozen account, spawn limit) keeps
+    /// the last report: nothing was learned (#157 review).
     pub(super) async fn refresh_capabilities(self: &Arc<Self>) -> HelperCapabilities {
         let _one = self.selftest.lock().await;
-        let next = super::selftest::run(self, &self.base_capabilities).await;
+        let previous = self.capabilities().selftest;
+        let Some(next) = super::selftest::run(self, &self.base_capabilities, &previous).await
+        else {
+            return self.capabilities();
+        };
         let changed = {
             let mut current = self
                 .capabilities
@@ -402,6 +411,20 @@ pub fn main(config_path: &Path) -> ExitCode {
         // capability sets every later spawn inherits.
         state.refresh_capabilities().await;
         notify_ready();
+        // Without CAP_NET_ADMIN the table cannot be listed again; the
+        // selfcheck's `egress` check confirms it by its effect, every minute
+        // while the filter is claimed (T06 §4.9.4).
+        if state.base_capabilities.egress_filter.installed {
+            let watched = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut every = tokio::time::interval(EGRESS_RECHECK);
+                every.tick().await;
+                loop {
+                    every.tick().await;
+                    watched.refresh_capabilities().await;
+                }
+            });
+        }
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
@@ -634,8 +657,11 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
         }
     };
 
-    // Step 7: narrow the capability sets.
+    // Step 5 (egress filter), while CAP_NET_ADMIN is still held.
     let initial = caps::current().map_err(|err| format!("capget: {err}"))?;
+    let egress = install_egress_filter(&config, &accounts, initial.effective);
+
+    // Step 7: narrow the capability sets.
     caps::narrow_for_listen().map_err(|err| format!("narrowing capabilities: {err}"))?;
 
     // Step 8: the socket, then drop CAP_CHOWN.
@@ -647,6 +673,13 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     let mut capabilities = report(&accounts, initial.permitted, resident);
     if let Some(cgroups) = &cgroups {
         capabilities.cgroup = cgroups.report();
+    }
+    if let Some(verified_at) = egress {
+        capabilities.egress_filter = EgressFilterReport {
+            installed: true,
+            mechanism: Some("nftables".to_owned()),
+            verified_at: Some(verified_at),
+        };
     }
     let info = HelperInfo {
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -670,6 +703,27 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
         },
         listener,
     ))
+}
+
+/// Step 5: load and verify the egress filter when configured and
+/// `CAP_NET_ADMIN` is held (T06 §4.9.4). Returns when it was verified.
+fn install_egress_filter(
+    config: &SpawnerConfig,
+    accounts: &Accounts,
+    effective: CapabilitySet,
+) -> Option<DateTime<Utc>> {
+    match config.egress_filter {
+        EgressFilterMode::Off => None,
+        EgressFilterMode::Auto if !effective.contains(CapabilitySet::NET_ADMIN) => None,
+        EgressFilterMode::Auto => match super::pf::install(accounts.harness.uid, accounts.tool.uid)
+        {
+            Ok(verified_at) => Some(verified_at),
+            Err(reason) => {
+                eprintln!("andromeda-sandbox spawner: egress filter not installed: {reason}");
+                None
+            }
+        },
+    }
 }
 
 fn prepare_private_dir(dir: &Path) -> Result<(), String> {
