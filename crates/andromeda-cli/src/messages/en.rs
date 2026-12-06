@@ -375,7 +375,14 @@ fn signal(signal: &BasisSignal) -> String {
         "userns_mapped" => "a mapped user namespace".to_owned(),
         "overlay_root" => format!("the root is {observed}"),
         "cgroupns_root" => "a cgroup namespace root".to_owned(),
-        "host_channel_vsock" => "the vsock host channel".to_owned(),
+        // Declared by the deployment configuration, corroborated by a
+        // virtio device (T07 §4.3.1).
+        "host_channel_vsock" => {
+            return format!(
+                "the vsock host channel ({}, declared by the deployment configuration)",
+                signal.reliability
+            );
+        }
         "dmi_vm_vendor" | "dmi_physical" => format!("DMI: {observed}"),
         "xen_hypervisor" => format!("hypervisor {observed}"),
         "virtio_bus" => "a virtio bus".to_owned(),
@@ -393,16 +400,23 @@ fn source(source: &str) -> String {
         "cgroup_v1" => "cgroup v1".to_owned(),
         "meminfo" => "MemTotal".to_owned(),
         "online_cpus" => "online CPUs".to_owned(),
+        "unknown" => "source unknown".to_owned(),
         other => other.to_owned(),
     }
 }
 
-fn list_or_none(items: &[String]) -> String {
-    if items.is_empty() {
-        "none".to_owned()
-    } else {
-        items.join(", ")
+/// A list the posture block shows: unknown when missing or unreadable,
+/// `none` when empty.
+fn list_or_none(items: Option<&[String]>) -> String {
+    match items {
+        None => "unknown".to_owned(),
+        Some([]) => "none".to_owned(),
+        Some(items) => items.join(", "),
     }
+}
+
+fn or_unknown(value: Option<&str>) -> &str {
+    value.unwrap_or("unknown")
 }
 
 // One arm per message.
@@ -415,25 +429,35 @@ fn doctor(message: &DoctorMsg) -> String {
             separation,
             egress,
         } => format!(
-            "Posture    {kind} · boundary {boundary} · principal separation {separation} · egress control {egress}"
+            "Posture    {} · boundary {} · principal separation {} · egress control {}",
+            or_unknown(kind.as_deref()),
+            or_unknown(boundary.as_deref()),
+            or_unknown(separation.as_deref()),
+            or_unknown(egress.as_deref())
         ),
         DoctorMsg::PostureBasis { signals, overrides } => {
             let mut line = format!(
                 "Boundary   {}",
-                if signals.is_empty() {
-                    "no signal".to_owned()
-                } else {
-                    signals.iter().map(signal).collect::<Vec<_>>().join(" · ")
+                match signals.as_deref() {
+                    None => "signals unknown".to_owned(),
+                    Some([]) => "no signal".to_owned(),
+                    Some(signals) => signals.iter().map(signal).collect::<Vec<_>>().join(" · "),
                 }
             );
-            if !overrides.is_empty() {
-                let _ = write!(line, "; overridden: {}", overrides.join(", "));
+            match overrides.as_deref() {
+                None => line.push_str("; overrides unknown"),
+                Some([]) => {}
+                Some(overrides) => {
+                    let _ = write!(line, "; overridden: {}", overrides.join(", "));
+                }
             }
             line
         }
-        DoctorMsg::PostureSandbox { backend, features } => {
-            format!("Sandbox    {backend}: {}", list_or_none(features))
-        }
+        DoctorMsg::PostureSandbox { backend, features } => format!(
+            "Sandbox    {}: {}",
+            or_unknown(backend.as_deref()),
+            list_or_none(features.as_deref())
+        ),
         DoctorMsg::PostureLimits {
             cpu_millis,
             cpu_source,
@@ -466,22 +490,22 @@ fn doctor(message: &DoctorMsg) -> String {
             }
             line
         }
-        DoctorMsg::PosturePersonal { mounts, hidden } => {
-            if mounts.is_empty() {
-                "Personal   none".to_owned()
-            } else {
-                format!(
-                    "Personal   {} ({})",
-                    mounts.join(", "),
-                    if *hidden {
-                        "hidden from tools"
-                    } else {
-                        "not hidden from tools"
-                    }
-                )
-            }
+        DoctorMsg::PosturePersonal { mounts, hidden } => match mounts.as_deref() {
+            None | Some([]) => format!("Personal   {}", list_or_none(mounts.as_deref())),
+            Some(mounts) => format!(
+                "Personal   {} ({})",
+                mounts.join(", "),
+                match hidden {
+                    Some(true) => "hidden from tools",
+                    Some(false) => "not hidden from tools",
+                    None => "whether hidden from tools is unknown",
+                }
+            ),
+        },
+        DoctorMsg::PostureDegraded { codes } => {
+            format!("Degraded   {}", list_or_none(codes.as_deref()))
         }
-        DoctorMsg::PostureDegraded { codes } => format!("Degraded   {}", list_or_none(codes)),
+        DoctorMsg::PostureUnknown => "Posture    unknown (see the posture check)".to_owned(),
         DoctorMsg::Header {
             cli,
             daemon,

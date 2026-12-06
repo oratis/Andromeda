@@ -329,8 +329,9 @@ fn signal(signal: &BasisSignal) -> String {
         "dockerenv" | "containerenv" => observed.clone(),
         "k8s_serviceaccount" => "Kubernetes 服务账户".to_owned(),
         "userns_mapped" => "user namespace 映射".to_owned(),
-        "overlay_root" => format!("根文件系统为 {observed}"),
+        "overlay_root" => format!("{observed} 根"),
         "cgroupns_root" => "cgroup 命名空间的根".to_owned(),
+        // 部署配置声明、有 virtio 设备佐证（T07 §4.3.1）。
         "host_channel_vsock" => "宿主通道 vsock".to_owned(),
         "dmi_vm_vendor" | "dmi_physical" => format!("DMI：{observed}"),
         "xen_hypervisor" => format!("hypervisor {observed}"),
@@ -345,6 +346,9 @@ fn signal(signal: &BasisSignal) -> String {
         "low" => "低",
         other => other,
     };
+    if signal.id == "host_channel_vsock" {
+        return format!("{what}（{reliability}，部署配置声明）");
+    }
     format!("{what}（{reliability}）")
 }
 
@@ -355,16 +359,22 @@ fn source(source: &str) -> String {
         "cgroup_v1" => "cgroup v1".to_owned(),
         "meminfo" => "MemTotal".to_owned(),
         "online_cpus" => "在线 CPU".to_owned(),
+        "unknown" => "来源未知".to_owned(),
         other => other.to_owned(),
     }
 }
 
-fn list_or_none(items: &[String]) -> String {
-    if items.is_empty() {
-        "无".to_owned()
-    } else {
-        items.join("、")
+/// 姿态块里的列表：缺失或读不了为“未知”，空为“无”。
+fn list_or_none(items: Option<&[String]>) -> String {
+    match items {
+        None => "未知".to_owned(),
+        Some([]) => "无".to_owned(),
+        Some(items) => items.join("、"),
     }
+}
+
+fn or_unknown(value: Option<&str>) -> &str {
+    value.unwrap_or("未知")
 }
 
 // 每条消息一个分支。
@@ -376,25 +386,37 @@ fn doctor(message: &DoctorMsg) -> String {
             boundary,
             separation,
             egress,
-        } => format!("姿态       {kind} · 边界 {boundary} · 主体分离 {separation} · 出网控制 {egress}"),
+        } => format!(
+            "姿态       {} · 边界 {} · 主体分离 {} · 出网控制 {}",
+            or_unknown(kind.as_deref()),
+            or_unknown(boundary.as_deref()),
+            or_unknown(separation.as_deref()),
+            or_unknown(egress.as_deref())
+        ),
         DoctorMsg::PostureBasis { signals, overrides } => {
             let mut line = format!(
                 "边界依据   {}",
-                if signals.is_empty() {
-                    "没有信号".to_owned()
-                } else {
+                match signals.as_deref() {
+                    None => "信号未知".to_owned(),
+                    Some([]) => "没有信号".to_owned(),
                     // Each ends with a full-width parenthesis: no space before `·`.
-                    signals.iter().map(signal).collect::<Vec<_>>().join("· ")
+                    Some(signals) => signals.iter().map(signal).collect::<Vec<_>>().join("· "),
                 }
             );
-            if !overrides.is_empty() {
-                let _ = write!(line, "；覆盖：{}", overrides.join("、"));
+            match overrides.as_deref() {
+                None => line.push_str("；覆盖未知"),
+                Some([]) => {}
+                Some(overrides) => {
+                    let _ = write!(line, "；覆盖：{}", overrides.join("、"));
+                }
             }
             line
         }
-        DoctorMsg::PostureSandbox { backend, features } => {
-            format!("沙箱       {backend}：{}", list_or_none(features))
-        }
+        DoctorMsg::PostureSandbox { backend, features } => format!(
+            "沙箱       {}：{}",
+            or_unknown(backend.as_deref()),
+            list_or_none(features.as_deref())
+        ),
         DoctorMsg::PostureLimits {
             cpu_millis,
             cpu_source,
@@ -428,18 +450,22 @@ fn doctor(message: &DoctorMsg) -> String {
             }
             line
         }
-        DoctorMsg::PosturePersonal { mounts, hidden } => {
-            if mounts.is_empty() {
-                "个人数据   无".to_owned()
-            } else {
-                format!(
-                    "个人数据   {}（{}）",
-                    mounts.join("、"),
-                    if *hidden { "已对工具隐藏" } else { "未对工具隐藏" }
-                )
-            }
+        DoctorMsg::PosturePersonal { mounts, hidden } => match mounts.as_deref() {
+            None | Some([]) => format!("个人数据   {}", list_or_none(mounts.as_deref())),
+            Some(mounts) => format!(
+                "个人数据   {}（{}）",
+                mounts.join("、"),
+                match hidden {
+                    Some(true) => "已对工具隐藏",
+                    Some(false) => "未对工具隐藏",
+                    None => "是否已对工具隐藏未知",
+                }
+            ),
+        },
+        DoctorMsg::PostureDegraded { codes } => {
+            format!("降级       {}", list_or_none(codes.as_deref()))
         }
-        DoctorMsg::PostureDegraded { codes } => format!("降级       {}", list_or_none(codes)),
+        DoctorMsg::PostureUnknown => "姿态       未知（见 posture 检查）".to_owned(),
         DoctorMsg::Header {
             cli,
             daemon,

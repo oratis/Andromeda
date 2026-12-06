@@ -290,6 +290,15 @@ fn what_andromedad_does_not_report_yet_is_skipped() {
     assert_eq!(line["exit_code"], 8);
     // The report is still printed: it is the answer.
     assert!(serde_json::from_slice::<Value>(&strict.stdout).is_ok());
+    // Without a posture the human output still has its place, saying it
+    // is unknown (ADR 0007; the posture check says why).
+    let human = doctor(&server.path, path.path(), &["doctor"]);
+    let stdout = text(&human.stdout);
+    assert_eq!(
+        stdout.lines().nth(1),
+        Some("Posture    unknown (see the posture check)"),
+        "{stdout}"
+    );
 }
 
 /// F06 §3.1: a failed check exits 8, with the report.
