@@ -327,6 +327,17 @@ impl SecretStore {
     }
 
     /// The value, for the upstream authentication header and the scan.
+    /// Whether any stored value appears in `bytes` (an upstream error body
+    /// that echoes a key, T05 §4.6.5). Values shorter than 8 bytes are not
+    /// looked for: they would match by chance.
+    pub(crate) fn appears_in(&self, bytes: &[u8]) -> bool {
+        let entries = self.read();
+        entries.values().any(|entry| {
+            let value = entry.value.expose();
+            value.len() >= 8 && bytes.windows(value.len()).any(|window| window == value)
+        })
+    }
+
     pub(crate) fn value(&self, name: &SecretName) -> Option<Arc<SecretValue>> {
         self.read().get(name).map(|entry| Arc::clone(&entry.value))
     }
@@ -489,6 +500,34 @@ mod tests {
             store.scan(b"1234 1234").is_empty(),
             "values under 8 bytes are skipped"
         );
+    }
+
+    /// T05 §4.6.5: an upstream error body that echoes a stored key is
+    /// recognised; short values are not looked for.
+    #[test]
+    fn stored_values_are_found_in_bytes() {
+        let (_temp, store) = store();
+        for (key, secret) in [
+            ("anthropic_api_key", "sk-ant-long-secret"),
+            ("short", "abc"),
+        ] {
+            store
+                .put(
+                    name(key),
+                    value(secret),
+                    Principal::Operator,
+                    SecretSource::Tty,
+                    at("2026-12-03T15:02:11Z"),
+                )
+                .unwrap();
+        }
+        assert!(store.appears_in(br#"{"error":"invalid key sk-ant-long-secret"}"#));
+        assert!(!store.appears_in(br#"{"error":"invalid key sk-ant-long-secre"}"#));
+        assert!(
+            !store.appears_in(b"abc abc"),
+            "values under 8 bytes are skipped"
+        );
+        assert!(!store.appears_in(b""));
     }
 
     #[test]
