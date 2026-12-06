@@ -24,14 +24,17 @@ pub struct Pid1Config {
     /// Root: the helper is started first (step 4). Without root the helper
     /// is skipped and `andromedad` runs unprivileged (T04 §4.11).
     pub privileged: bool,
-    /// PID 1: reap every child, and kill every remaining process at the
-    /// end. Tests reap only their own children.
+    /// PID 1: reap every child (`wait(-1)`), orphans included. Tests
+    /// reap only their own children.
     pub reap_orphans: bool,
+    /// Step 8: KILL every process left at the end ([`kill_others`]), which
+    /// also refuses unless this process is PID 1.
+    pub kill_remaining: bool,
     /// `config.spawner_socket()`: `[spawner] socket` when set.
     pub spawner_socket: PathBuf,
-    /// Who must own the socket (root in production): the runtime directory
-    /// is the kernel account's, so anything else there is not the helper's.
-    pub socket_owner: Option<u32>,
+    /// Who owns the helper's socket: the kernel account, which the helper
+    /// hands it to (T06 §4.2 step 8), not root.
+    pub socket_owner: u32,
     pub socket_wait: Duration,
     /// Step 8: how long `andromedad` gets after the forwarded signal.
     pub stop_wait: Duration,
@@ -40,13 +43,16 @@ pub struct Pid1Config {
 }
 
 impl Pid1Config {
+    /// `kernel_uid`: the kernel account's (`Owners::kernel`), whom the
+    /// helper hands its socket to.
     #[must_use]
-    pub fn new(privileged: bool, spawner_socket: PathBuf) -> Self {
+    pub fn new(privileged: bool, spawner_socket: PathBuf, kernel_uid: u32) -> Self {
         Self {
             privileged,
             reap_orphans: true,
+            kill_remaining: true,
             spawner_socket,
-            socket_owner: Some(0),
+            socket_owner: kernel_uid,
             socket_wait: Duration::from_secs(30),
             stop_wait: Duration::from_secs(30),
             backoff_unit: Duration::from_secs(1),
@@ -109,13 +115,14 @@ fn ended(status: rustix::process::WaitStatus) -> Option<Ended> {
         .or_else(|| status.terminating_signal().map(Ended::Signal))
 }
 
-/// The helper's socket is there: a socket (not followed through a link),
-/// owned by `owner`.
+/// The helper's socket is in place as the helper leaves it (T06 §4.2
+/// step 8): a socket (not followed through a link), mode 0600, owned by
+/// `owner` (the kernel account).
 #[must_use]
-pub fn socket_ready(path: &std::path::Path, owner: Option<u32>) -> bool {
+pub fn socket_ready(path: &std::path::Path, owner: u32) -> bool {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
     std::fs::symlink_metadata(path)
-        .is_ok_and(|m| m.file_type().is_socket() && owner.is_none_or(|u| m.uid() == u))
+        .is_ok_and(|m| m.file_type().is_socket() && m.uid() == owner && m.mode() & 0o777 == 0o600)
 }
 
 fn signal_to(pid: u32, sig: Signal) {
@@ -297,8 +304,9 @@ impl Loop<'_> {
         for pid in self.known() {
             signal_to(pid, Signal::KILL);
         }
-        if self.cfg.reap_orphans {
-            kill_others();
+        if self.cfg.kill_remaining {
+            // Refused unless PID 1: nothing else is killed.
+            let _ = kill_others();
         }
         let until = Instant::now() + Duration::from_secs(2);
         self.wait_for(|s| s.known().is_empty(), until).await;
@@ -312,18 +320,44 @@ impl Loop<'_> {
     }
 }
 
-/// As PID 1: every process left in the container (step 8).
-fn kill_others() {
+/// [`kill_others`] refused: this process is not PID 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotPid1;
+
+/// Step 8, as PID 1: KILL every process left in the container; returns how
+/// many were signalled. Refused anywhere but PID 1: only there is every
+/// process it can see its own (a PID namespace of its own). Run by
+/// anyone else, on a host, it would KILL every process the caller may
+/// signal, a desktop session included.
+///
+/// # Errors
+/// [`NotPid1`]: nothing is signalled.
+pub fn kill_others() -> Result<usize, NotPid1> {
+    kill_others_as(rustix::process::getpid(), |pid| {
+        signal_to(pid, Signal::KILL);
+    })
+}
+
+/// [`kill_others`] for the process `me`, with `kill` doing the signalling.
+fn kill_others_as(me: Pid, kill: impl FnMut(u32)) -> Result<usize, NotPid1> {
+    if !me.is_init() {
+        return Err(NotPid1);
+    }
+    let others: Vec<u32> = running().into_iter().filter(|&p| p != 1).collect();
+    others.iter().copied().for_each(kill);
+    Ok(others.len())
+}
+
+/// The processes in `/proc` (none where there is no `/proc`).
+fn running() -> Vec<u32> {
     #[cfg(target_os = "linux")]
     if let Ok(entries) = std::fs::read_dir("/proc") {
-        for e in entries.flatten() {
-            if let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok())
-                && pid != 1
-            {
-                signal_to(pid, Signal::KILL);
-            }
-        }
+        return entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse().ok()))
+            .collect();
     }
+    Vec::new()
 }
 
 /// Run until `stop` resolves with the signal to forward, then stop
@@ -371,5 +405,38 @@ pub async fn run(
         for (pid, how) in l.reap() {
             l.exited(pid, how);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Not PID 1 (a test, or init started under another init): refused,
+    /// and nothing is signalled. The signalling is a recorder here, so a
+    /// regression cannot reach a real process.
+    #[test]
+    fn killing_the_rest_is_refused_unless_pid_1() {
+        let me = rustix::process::getpid();
+        assert!(!me.is_init(), "the tests do not run as PID 1");
+        let mut chosen = Vec::new();
+        assert_eq!(kill_others_as(me, |p| chosen.push(p)), Err(NotPid1));
+        assert_eq!(chosen, Vec::<u32>::new());
+        // As PID 1 every other process is chosen: here (not PID 1) only
+        // recorded, never signalled.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let init = Pid::from_raw(1).unwrap();
+        let n = kill_others_as(init, |p| chosen.push(p)).unwrap();
+        assert_eq!(n, chosen.len());
+        assert!(!chosen.contains(&1));
+        if cfg!(target_os = "linux") {
+            assert!(chosen.contains(&child.id()), "{chosen:?}");
+            assert!(chosen.contains(&std::process::id()));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

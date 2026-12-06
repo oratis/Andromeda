@@ -280,22 +280,30 @@ async fn pid1_main() -> ExitCode {
         tokio::task::spawn_blocking(move || prepare_and_apply(&loaded, root, &stop))
     };
     tokio::pin!(prepared);
-    let signalled = tokio::select! {
+    let prepared_or_signal = tokio::select! {
         r = &mut prepared => match r {
-            Ok(Ok(())) => None,
+            Ok(Ok(kernel_uid)) => Ok(kernel_uid),
             Ok(Err(code)) => return code,
             Err(_) => return ExitCode::from(exit::UNAVAILABLE),
         },
-        _ = term.recv() => Some(Signal::TERM),
-        _ = int.recv() => Some(Signal::INT),
+        _ = term.recv() => Err(Signal::TERM),
+        _ = int.recv() => Err(Signal::INT),
     };
-    if let Some(sig) = signalled {
-        eprintln!("andromeda-init: stopping before the start ({sig:?})");
-        stop.store(true, Ordering::SeqCst);
-        let _ = prepared.await;
-        return ExitCode::from(u8::try_from(128 + sig.as_raw()).unwrap_or(1));
-    }
-    let cfg = pid1::Pid1Config::new(root, loaded.config.spawner_socket(&loaded.paths));
+    let kernel_uid = match prepared_or_signal {
+        Ok(uid) => uid,
+        Err(sig) => {
+            eprintln!("andromeda-init: stopping before the start ({sig:?})");
+            stop.store(true, Ordering::SeqCst);
+            let _ = prepared.await;
+            return ExitCode::from(u8::try_from(128 + sig.as_raw()).unwrap_or(1));
+        }
+    };
+    // The helper hands its socket to the kernel account (T06 §4.2 step 8).
+    let cfg = pid1::Pid1Config::new(
+        root,
+        loaded.config.spawner_socket(&loaded.paths),
+        kernel_uid,
+    );
     let Some(starter) = BinStarter::new(&loaded.paths, loaded.path.clone(), root) else {
         eprintln!("andromeda-init: this platform has no container init");
         return ExitCode::from(exit::CONFIG);
@@ -318,11 +326,12 @@ async fn pid1_main() -> ExitCode {
 
 /// Steps 2–3, then the apt replay (as root); without root, the
 /// directories for one shared uid (the principals are not separated).
+/// Returns the kernel account's uid.
 fn prepare_and_apply(
     loaded: &config::LoadedConfig,
     root: bool,
     stop: &Arc<AtomicBool>,
-) -> Result<(), ExitCode> {
+) -> Result<u32, ExitCode> {
     if root {
         let o = owners(loaded)?;
         prepare_step(loaded, &o, (0, 0), true)?;
@@ -330,6 +339,7 @@ fn prepare_and_apply(
         let mut env = apt::AptEnv::new(&loaded.paths, &loaded.config, Some(o.kernel.0));
         env.stop = Arc::clone(stop);
         let _ = apply_apt(&env);
+        Ok(o.kernel.0)
     } else {
         eprintln!(
             "andromeda-init: not root: no privileged helper, the three principals share one uid \
@@ -340,6 +350,6 @@ fn prepare_and_apply(
             rustix::process::getegid().as_raw(),
         );
         prepare_step(loaded, &prepare::Owners::single(me), me, true)?;
+        Ok(me.0)
     }
-    Ok(())
 }

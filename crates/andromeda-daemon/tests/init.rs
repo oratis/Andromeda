@@ -356,6 +356,8 @@ struct Sh {
     daemon: Vec<String>,
     starts: Mutex<(usize, usize)>,
     socket: Mutex<Option<PathBuf>>,
+    /// As root: whom the socket is handed to, as the helper does.
+    socket_owner: Mutex<Option<u32>>,
     listeners: Mutex<Vec<std::os::unix::net::UnixListener>>,
 }
 
@@ -366,6 +368,7 @@ impl Sh {
             daemon: daemon.iter().map(|s| (*s).to_owned()).collect(),
             starts: Mutex::new((0, 0)),
             socket: Mutex::new(None),
+            socket_owner: Mutex::new(None),
             listeners: Mutex::new(Vec::new()),
         })
     }
@@ -391,10 +394,14 @@ impl Starter for Sh {
         let pid = sh(&self.helper)?;
         if let Some(path) = self.socket.lock().unwrap().as_ref() {
             let _ = std::fs::remove_file(path);
-            self.listeners
-                .lock()
-                .unwrap()
-                .push(std::os::unix::net::UnixListener::bind(path)?);
+            let listener = std::os::unix::net::UnixListener::bind(path)?;
+            // As the helper leaves it (T06 §4.2 step 8): 0600, handed to
+            // the kernel account.
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            if let Some(uid) = *self.socket_owner.lock().unwrap() {
+                std::os::unix::fs::lchown(path, Some(uid), None)?;
+            }
+            self.listeners.lock().unwrap().push(listener);
         }
         Ok(pid)
     }
@@ -412,8 +419,9 @@ fn cfg(privileged: bool, socket: PathBuf) -> Pid1Config {
     Pid1Config {
         privileged,
         reap_orphans: false,
+        kill_remaining: false,
         spawner_socket: socket,
-        socket_owner: Some(me().0),
+        socket_owner: me().0,
         socket_wait: Duration::from_secs(5),
         stop_wait: Duration::from_millis(800),
         backoff_unit: Duration::from_millis(10),
@@ -818,22 +826,100 @@ async fn a_slow_daemon_still_comes_back_after_the_helper() {
     assert_eq!(*s.starts.lock().unwrap(), (2, 2));
 }
 
-/// Minor 5: the helper's socket is ready only as a socket (not a file, not
-/// through a link) of the expected owner.
+/// Minor 5: the helper's socket is ready only as the helper leaves it: a
+/// socket (not a file, not through a link), 0600, of the expected owner.
 #[test]
 fn the_helper_socket_must_be_a_socket_of_its_owner() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("s.sock");
-    assert!(!pid1::socket_ready(&path, None));
+    let mine = me().0;
+    assert!(!pid1::socket_ready(&path, mine));
     std::fs::write(&path, b"").unwrap();
-    assert!(!pid1::socket_ready(&path, None));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!pid1::socket_ready(&path, mine));
     std::fs::remove_file(&path).unwrap();
     let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    assert!(pid1::socket_ready(&path, Some(me().0)));
-    assert!(!pid1::socket_ready(&path, Some(me().0 + 1)));
+    for mode in [0o644, 0o666, 0o700, 0o620] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(!pid1::socket_ready(&path, mine), "{mode:o}");
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(pid1::socket_ready(&path, mine));
+    assert!(!pid1::socket_ready(&path, mine + 1));
     let link = tmp.path().join("link.sock");
     std::os::unix::fs::symlink(&path, &link).unwrap();
-    assert!(!pid1::socket_ready(&link, None));
+    assert!(!pid1::socket_ready(&link, mine));
+}
+
+/// #214 review: init waits for the socket the helper hands to the kernel
+/// account (T06 §4.2 step 8), not for a root-owned one: with root expected
+/// it never came up (the helper was killed after 30 s, five times, then
+/// held). The owner comes from the account database, as in `pid1_main`.
+/// As root the stand-in helper hands its socket to a non-root kernel
+/// account, as the real one does; without root the kernel account is the
+/// test user (changing an owner needs root). The container boot test runs
+/// the real helper (T12 §6.2).
+#[tokio::test]
+async fn init_waits_for_the_socket_of_the_kernel_account() {
+    let root = rustix::process::geteuid().is_root();
+    let kernel = if root { 65_534 } else { me().0 };
+    let tmp = tempfile::tempdir().unwrap();
+    let passwd = tmp.path().join("passwd");
+    let group = tmp.path().join("group");
+    std::fs::write(
+        &passwd,
+        format!(
+            "andromeda:x:{kernel}:{kernel}::/:/bin/false\nlisa:x:{}:901::/:/bin/false\n\
+             agent:x:{}:902::/:/bin/false\n",
+            kernel + 1,
+            kernel + 2
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &group,
+        "andromeda:x:900:\nlisa:x:901:\nagent:x:902:\nandromeda-ws:x:910:\nandromeda-operators:x:911:\n",
+    )
+    .unwrap();
+    let owners = prepare::resolve_owners(
+        &Accounts::default(),
+        &FileAccountDb {
+            passwd: passwd.clone(),
+            group: group.clone(),
+        },
+    )
+    .unwrap();
+    let socket = tmp.path().join("spawner.sock");
+    let started = |e: &[Event]| {
+        e.iter()
+            .any(|e| matches!(e, Event::Started("andromedad", _)))
+    };
+    let helper_failed = |e: &[Event]| {
+        e.iter()
+            .any(|e| matches!(e, Event::StartFailed("helper", m) if m.contains("socket")))
+    };
+
+    let mut c = Pid1Config::new(true, socket.clone(), owners.kernel.0);
+    assert_eq!(c.socket_owner, kernel);
+    c.reap_orphans = false;
+    c.kill_remaining = false;
+    c.socket_wait = Duration::from_secs(5);
+    c.stop_wait = Duration::from_millis(800);
+    let s = Sh::new("sleep 30", &["sleep 30"]).with_socket(&socket);
+    *s.socket_owner.lock().unwrap() = root.then_some(kernel);
+    let (_, events) = run_until(&c, &s, started).await;
+    assert!(started(&events), "{events:?}");
+    assert!(!helper_failed(&events), "{events:?}");
+
+    // What #214 waited for: a socket of root's (or, without root, of
+    // anyone but the kernel account). It never counts as ready.
+    c.socket_owner = if root { 0 } else { kernel + 1 };
+    c.socket_wait = Duration::from_millis(300);
+    let s = Sh::new("sleep 30", &["sleep 30"]).with_socket(&socket);
+    *s.socket_owner.lock().unwrap() = root.then_some(kernel);
+    let (_, events) = run_until(&c, &s, helper_failed).await;
+    assert!(helper_failed(&events), "{events:?}");
+    assert!(!started(&events), "{events:?}");
 }
 
 /// Minor 10: as root the real starter never starts `andromedad` (not even
@@ -926,6 +1012,8 @@ fn no_operator_runs_lisa_or_tools() {
 /// Minor 10: as PID 1 every child is reaped (`wait(-1)`), not only the
 /// two known ones. Run in a process of its own, where every child is
 /// this test's: on Linux it is a subreaper, so an orphan comes back to it.
+/// Step 8's KILL of everything left stays off (`kill_remaining`); it is
+/// tested only inside a namespace of its own, below.
 #[test]
 fn every_child_is_reaped_with_wait_any() {
     const CHILD: &str = "ANDROMEDA_INIT_REAP_TEST";
@@ -952,8 +1040,11 @@ fn every_child_is_reaped_with_wait_any() {
         let tmp = tempfile::tempdir().unwrap();
         let mut c = cfg(false, tmp.path().join("s"));
         c.reap_orphans = true;
-        // The daemon leaves an orphan behind and exits 1.
-        let s = Sh::new("", &["(sleep 0.1 &); exit 1"]);
+        // The daemon leaves an orphan behind, which ends at once, and
+        // exits 1 later: every orphan has ended while init runs. (One
+        // still running when init stops is not reaped by it: as PID 1,
+        // init exits, and the kernel ends the rest.)
+        let s = Sh::new("", &["(true &); sleep 0.2; exit 1"]);
         let (code, events) = run_until(&c, &s, |e| {
             e.iter()
                 .filter(|e| matches!(e, Event::Exited("andromedad", Ended::Code(1))))
@@ -969,4 +1060,147 @@ fn every_child_is_reaped_with_wait_any() {
             Ok(None) | Err(_)
         ));
     });
+}
+
+/// The `unshare` options for a fresh user namespace (root in it), with
+/// `extra`; `None` where unprivileged user namespaces are not available.
+#[cfg(target_os = "linux")]
+fn unshare(extra: &[&'static str]) -> Option<Vec<&'static str>> {
+    let mut args = vec!["--user", "--map-root-user"];
+    args.extend_from_slice(extra);
+    let probe = std::process::Command::new("unshare")
+        .args(&args)
+        .arg("true")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if probe.is_ok_and(|s| s.success()) {
+        Some(args)
+    } else {
+        eprintln!(
+            "skipped: `unshare {}` is not available here",
+            args.join(" ")
+        );
+        None
+    }
+}
+
+/// #214 review: step 8's KILL of every process left (`kill_others`) is
+/// run here only as PID 1 of a fresh user and PID namespace, where every
+/// process it can see is this test's: the first version, run on a host,
+/// sent KILL to every process the user had. In the namespace a process that is
+/// not PID 1 is refused (a sibling stays alive); PID 1 kills the rest.
+/// The refusal everywhere else is the unit test
+/// `killing_the_rest_is_refused_unless_pid_1`, which never signals.
+#[cfg(target_os = "linux")]
+#[test]
+fn kill_others_runs_only_as_pid_1_of_a_fresh_namespace() {
+    use std::os::unix::process::ExitStatusExt as _;
+    const MODE: &str = "ANDROMEDA_INIT_KILL_TEST";
+    const NAME: &str = "kill_others_runs_only_as_pid_1_of_a_fresh_namespace";
+    let again = |mode: &str| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(MODE, mode)
+            .status()
+            .unwrap()
+    };
+    match std::env::var(MODE).as_deref() {
+        Ok("pid1") => {
+            // Before anything is signalled: this is the namespace's init.
+            assert!(rustix::process::getpid().is_init());
+            let mut victim = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            assert!(again("other").success());
+            assert!(
+                victim.try_wait().unwrap().is_none(),
+                "not PID 1, yet it killed"
+            );
+            assert!(pid1::kill_others().unwrap() >= 1);
+            assert_eq!(victim.wait().unwrap().signal(), Some(9));
+        }
+        Ok("other") => {
+            assert!(!rustix::process::getpid().is_init());
+            assert_eq!(pid1::kill_others(), Err(pid1::NotPid1));
+        }
+        _ => {
+            let Some(args) = unshare(&["--pid", "--fork", "--mount-proc"]) else {
+                return;
+            };
+            let status = std::process::Command::new("unshare")
+                .args(args)
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(MODE, "pid1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    }
+}
+
+/// #214 review: init empties the inheritable and ambient sets before it
+/// starts anything (T04 §4.11), so a runtime that fills them hands
+/// nothing on. Filled first (as root, or as root of a fresh user
+/// namespace), then cleared; the permitted and effective sets stay, and a
+/// program started afterwards has neither. Capabilities belong to a
+/// thread: this reads `/proc/thread-self`.
+#[cfg(target_os = "linux")]
+#[test]
+fn init_clears_the_inheritable_and_ambient_capabilities() {
+    use rustix::thread::{
+        CapabilitySet, capabilities, configure_capability_in_ambient_set, set_capabilities,
+    };
+    const MODE: &str = "ANDROMEDA_INIT_CAPS_TEST";
+    const NAME: &str = "init_clears_the_inheritable_and_ambient_capabilities";
+    fn set(status: &str, field: &str) -> u64 {
+        let line = status
+            .lines()
+            .find_map(|l| l.strip_prefix(field)?.strip_prefix(':'))
+            .unwrap_or_else(|| panic!("no {field} in {status}"));
+        u64::from_str_radix(line.trim(), 16).unwrap()
+    }
+    let mine = |field: &str| {
+        set(
+            &std::fs::read_to_string("/proc/thread-self/status").unwrap(),
+            field,
+        )
+    };
+    if std::env::var_os(MODE).is_none() && !rustix::process::geteuid().is_root() {
+        let Some(args) = unshare(&[]) else {
+            return;
+        };
+        let status = std::process::Command::new("unshare")
+            .args(args)
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(MODE, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut sets = capabilities(None).unwrap();
+    let two = CapabilitySet::NET_BIND_SERVICE | CapabilitySet::CHOWN;
+    assert!(sets.permitted.contains(two), "{sets:?}");
+    sets.inheritable = two;
+    set_capabilities(None, sets).unwrap();
+    configure_capability_in_ambient_set(CapabilitySet::NET_BIND_SERVICE, true).unwrap();
+    assert_ne!(mine("CapInh"), 0);
+    assert_ne!(mine("CapAmb"), 0);
+    let kept = (mine("CapPrm"), mine("CapEff"));
+
+    andromeda_daemon::init::clear_inherited_capabilities().unwrap();
+    assert_eq!(mine("CapInh"), 0);
+    assert_eq!(mine("CapAmb"), 0);
+    assert_eq!((mine("CapPrm"), mine("CapEff")), kept);
+    // Run from this thread, a program gets neither.
+    let out = std::process::Command::new("cat")
+        .arg("/proc/self/status")
+        .output()
+        .unwrap();
+    let child = String::from_utf8(out.stdout).unwrap();
+    assert_eq!((set(&child, "CapInh"), set(&child, "CapAmb")), (0, 0));
 }

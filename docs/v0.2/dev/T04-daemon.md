@@ -608,7 +608,13 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
   - **信号最先处理**：PID 1 一开始就装 TERM、INT 的处理（装不上即以 69 退出）；第 2–3 步与 apt 重放在阻塞线程里跑，期间收到信号就结束正在运行的 apt 组并以 128+信号退出。
     `andromedad` 从没运行过（保持中，或在启动前就停）时同样以 128+信号退出，不再是 0。
   - **能力集**：Linux 上 init 在启动任何东西之前清空可继承集与环境集（`capset` 与 `PR_CAP_AMBIENT_CLEAR_ALL`），预填了 CapInh 的运行时也传不过去。
-  - **助手**：带 `--config` 启动（与 `andromedad` 同一部署文件）；等待的是 `config.spawner_socket()`（尊重 `[spawner] socket`），就绪要求 `lstat` 是 socket、属主为 root。
+    测试先填满这两个集合（root，或新用户命名空间里的 root）再清空，许可集与有效集不变，之后启动的程序两者皆空。
+  - **助手**：带 `--config` 启动（与 `andromedad` 同一部署文件）；等待的是 `config.spawner_socket()`（尊重 `[spawner] socket`），就绪要求 `lstat` 是 socket、模式 0600、属主为内核账户
+    （T06 §4.2 第 8 步：助手把 socket `lchown` 给内核账户）。初版要求属主为 root，真实助手的 socket 因此永远不算就绪：30 秒后杀掉助手，五次后停止重启（容器启动日志，#214 评审）。
+    属主取自账户数据库（`Owners::kernel`），测试以 root 运行时替身助手把 socket 交给非 root 的内核账户；真实助手在容器启动测试（T12 §6.2）里验证。
+  - **第 8 步的 KILL 只在 PID 1 上**：`kill_others` 在进程不是 PID 1 时拒绝、什么都不发（`NotPid1`）。初版只看配置，测试在宿主机上运行时会 KILL 当前用户的全部进程。
+    `Pid1Config` 另有 `kill_remaining`（生产为真，测试为假）。测试：单元测试以记录代替信号证明非 PID 1 时拒绝；真正发信号的测试只在新的用户与 PID 命名空间里运行
+    （`unshare`；同一命名空间里非 PID 1 的进程被拒绝、旁边的进程仍在，PID 1 杀掉其余），没有非特权用户命名空间时跳过。
     助手退出、`andromedad` 退得比助手重启还慢时，`andromedad` 退出后立即再启动（此前会永远不再启动）。
   - **按描述符改属主与模式**：新目录在已打开的父目录里 `mkdirat`，再以 `O_NOFOLLOW | O_DIRECTORY` 打开后 `fchown`、`fchmod`；接管空卷根同样经描述符，内核账户换进来的链接不会被跟随。
     卷根、`kernel/`、`$ANDROMEDA_HOME/workspace` 是链接时都拒绝（有测试）。
