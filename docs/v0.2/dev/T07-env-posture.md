@@ -151,6 +151,9 @@ pub struct IdentityFinding { pub kernel_uid: Option<u32>, pub harness_uid: Optio
 
 `SandboxFacts.features` 是 T06 对默认档位 `workspace` 预测的特征集合（T06 §4.11），已含 `PersonalDataHidden` 的判断。`andromedad` 把 T06 的 `HandshakeFacts`（`andromeda-executor` 的 `attest.rs`，T06-13）逐字段搬进 `SandboxFacts`，两者字段同名同义。
 
+`package_channel` 例外，依赖 T06-17（#187）：`HandshakeFacts` 必须带 `root_package_manager`（`PackageManagerReport`，`{mode, available, withdrawn}`），`andromedad` 取其中的 `mode` 与 `available` 填 `SandboxFacts.package_channel`。通道配置为关闭时报告为 `{mode: off}`，所以带这个字段的助手总能给出值。
+`None` 只表示**没有报告**（#187 之前的助手）：无法判断 `package_channel_detection_only`，T07 不报这个原因，但缺失必须可见（ADR 0007）。doctor 的 `posture.package_channel` 行此时是 warn `unknown`，不是通过（§4.10）。
+
 实现：[`report.rs`](../../../crates/andromeda-env/src/report.rs)，golden 为 [`tests/golden/env_report.json`](../../../crates/andromeda-env/tests/golden/env_report.json)。`CgroupLevel` 的 `memory_max`、`cpu_max`、`cpuset_cpus` 保存读到的原始文本，解析结果只出现在 `ResourceFinding`，便于操作员核对；`UsernsFinding` 为 `{max_user_namespaces, unprivileged_userns_clone, apparmor_restrict}`，各项读不到为 `null`。每层对象都拒绝未知字段。“未知”一律是 `null`，不折算成某个值：`kernel_uid` 读不到为 `null`，§4.5 不会把它算进“三个 UID 两两不同且非 0”；`kvm_present` 为 `null` 表示没有探测；M7 只报告不下结论，`reliability` 为 `null`。`EnvReport::digest()` 是去掉 `collected_at` 后规范化 JSON 的 sha256（小写十六进制），用于 §4.8 的 `report_digest`；与 `Posture::digest` 去掉 `determined_at` 同理，golden 的摘要值在测试里锁定。v0.1 的 `HardwareReport` 移到 `hardware.rs`，在 T10 用 `doctor --probe` 取代 `hardware probe` 之前保留。
 
 ### 4.3 Linux 探测矩阵
@@ -478,7 +481,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.resources` | CPU ≥ 2000m 且内存 ≥ 5.5 GiB | 低于，或限额未知 | — |
 | `posture.personal_data` | 没有 `personal_data_unhidden`（`disposable`，或列出的个人数据都已隐藏） | — | `personal_data_unhidden` |
 | `posture.harness` | LISA 的证明为 `sandbox` | LISA 未运行 | `harness_unsandboxed` |
-| `posture.package_channel` | 没有 `package_channel_detection_only` | `package_channel_detection_only`（个人姿态下强制开启了 root 包管理通道，T06-18 之前受保护文件只靠检测与恢复） | — |
+| `posture.package_channel` | 有通道报告，且没有 `package_channel_detection_only` | `package_channel_detection_only`（个人姿态下强制开启了 root 包管理通道，T06-18 之前受保护文件只靠检测与恢复）；或没有通道报告（`package_channel` 为 `null`，`unknown`，§4.2） | — |
 
 **(a) 能力完整的容器**（有 `CAP_NET_ADMIN`、cgroup 已委派、宿主内核 6.12）：
 
@@ -489,7 +492,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 限额       CPU 2000m（cgroup v2）· 内存 6.0 GiB（cgroup v2；宿主 MemTotal 31.3 GiB）
 个人数据   无
 降级       无
-姿态检查 8 项：8 通过
+姿态检查 9 项：9 通过
 ```
 
 **(b) 受限的容器平台**（Docker 默认能力：有 `SETUID`/`SETGID`/`KILL`，没有 `NET_ADMIN`；cgroup 只读；宿主内核 6.1）：
@@ -501,7 +504,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 限额       CPU 2000m（cgroup v2）· 内存 6.0 GiB（cgroup v2；宿主 MemTotal 15.6 GiB）
 个人数据   无
 降级       egress_not_enforced、cgroup_not_delegated、landlock_abi_limited
-姿态检查 8 项：6 通过，2 警告
+姿态检查 9 项：7 通过，2 警告
   ! posture.egress：出网只是协作式。给容器加 CAP_NET_ADMIN 后重启可改为内核级强制
   ! posture.limits：cgroup 未委派，单次执行的内存上限不生效（只有进程数的账户级上限）
 ```
@@ -517,7 +520,8 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
   {"name":"posture.limits","status":"warn","message":"cgroup_not_delegated"},
   {"name":"posture.resources","status":"pass","message":"2000m / 6.0 GiB"},
   {"name":"posture.personal_data","status":"pass","message":"none"},
-  {"name":"posture.harness","status":"pass","message":"sandbox"}]
+  {"name":"posture.harness","status":"pass","message":"sandbox"},
+  {"name":"posture.package_channel","status":"pass","message":"auto"}]
 ```
 
 **(c) macOS guest，用户共享了一个目录**（Virtualization.framework VM、systemd、virtiofs 共享挂在 `/mnt/host/Projects`；挂载点约定待 T14 确定）：
@@ -529,7 +533,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 限额       CPU 2000m（在线 CPU）· 内存 5.8 GiB（MemTotal）
 个人数据   /mnt/host/Projects（virtiofs，共享目录）· 已对工具隐藏
 降级       无
-姿态检查 8 项：8 通过
+姿态检查 9 项：9 通过
 ```
 
 (c) 里 `kind = personal` 不是降级而是事实，原因在 `explain.kind_reasons = ["personal_mounts_present"]`。工具执行因 `PersonalDataHidden` 仍满足 L2（T01 §4.9 规则 2）；要让 agent 访问共享目录，需要人批准或操作员直接授予（T02 §4.9 第 3 条）。
