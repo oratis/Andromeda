@@ -207,7 +207,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | 连接 | 第二帧起允许的消息 | 生命周期 |
 |---|---|---|
 | 控制连接（`andromedad` 常驻 1 条） | `capabilities`、`list`、`kill_all`、`unblock`、`ping`，任意多次 | 守护进程退出即断 |
-| 进程连接（每个进程 1 条） | 第二帧必须是 `spawn` 或 `attach`，之后只有 `signal`、stdin 帧；终端模式下是 `signal`、`resize` 与 pty 帧 | 进程退出、助手发出 `exit` 后由助手关闭。客户端先断开时按 `on_disconnect`：`kill`（执行，默认）立即终止进程树（有终端时先挂断终端，§4.12.10）；`detach`（服务）保留进程，此后的输出丢弃但计数，退出状态保留 10 分钟供 `attach` 领取 |
+| 进程连接（每个进程 1 条） | 第二帧必须是 `spawn` 或 `attach`，之后只有 `signal`、stdin 帧；终端模式下是 `signal`、`resize`、`hangup` 与 pty 帧 | 进程退出、助手发出 `exit` 后由助手关闭。客户端先断开时按 `on_disconnect`：`kill`（执行，默认）立即终止进程树（有终端时先挂断终端，§4.12.10）；`detach`（服务）保留进程，此后的输出丢弃但计数，退出状态保留 10 分钟供 `attach` 领取 |
 
 每条连接的第一帧都必须是 `hello`：
 
@@ -283,7 +283,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 |---|---|---|
 | H1 | 帧大小、JSON 结构、未知字段 | `bad_frame` / `invalid_request` |
 | H2 | `spawn_id` 不与存活进程重复（小写 UUID v4 的格式在解码时检查，不合格按 H1 报 `invalid_request`） | `spawn_id_in_use` |
-| H3 | 解析出的 UID ∉ {0, kernel UID}，GID ≠ 0（`account` ∈ {`tool`, `harness`} 在解码时检查，其他取值按 H1 报 `invalid_request`） | `account_forbidden` |
+| H3 | 解析出的 UID ∉ {0, kernel UID}，GID ≠ 0（`account` ∈ {`tool`, `harness`, `kernel`} 在解码时检查，其他取值按 H1 报 `invalid_request`）。`kernel` 只用于 `andromeda-init` 自己写的规格（§4.5.2 末段），助手一律拒绝：`spawn` 以及 `kill_all`、`unblock` 里出现 `kernel` 都报这一条 | `account_forbidden` |
 | H4 | 该账户正被 `kill_all{block_new:true}` 冻结 | `blocked` |
 | H5 | `profile` 文件存在且通过 P1–P6（名称格式在解码时检查，不合格按 H1 报 `invalid_request`）；`account` ∈ `profile.accounts`；`kind` ∈ `profile.kinds`；拒绝 `kernel-daemon` | `profile_unknown` / `profile_mismatch` |
 | H6 | `program` 非空、无 NUL；含 `/` 时必须是绝对路径；`args` 每项无 NUL；`program` 与 `args` 总长 ≤ 128 KiB（T01 §4.4） | `invalid_request` |
@@ -315,6 +315,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | `apt_done` | ← | apt 运行的最后一条消息：`{spawn_id, outcome, phase, exit_code, signal, …}`，字段见 §4.4.3 |
 | `signal` | → | `{signal, target}`：`signal` ∈ TERM INT HUP QUIT KILL USR1 USR2 STOP CONT WINCH；`target` ∈ `group`（默认：cgroup 内全部进程，无 cgroup 时为进程组）、`process`（只发给主进程） |
 | `resize` | → | `{rows, cols}`，都在 1–4096（越界按 H1 报 `invalid_request`）：只在终端模式的进程连接上，助手对主端 `TIOCSWINSZ`，内核向终端的前台进程组发 `SIGWINCH`；管道模式的连接上按 H1 报 `invalid_request` 并关闭（T06-18） |
+| `hangup` | → | 无字段：只在终端模式的进程连接上，与客户端断开时一样挂断终端（关闭主端，会话首进程收到 `SIGHUP`，`HANGUP_GRACE` 后按组 KILL），但连接保留，之后照常发 `exit`；`andromedad` 在终端的输出用完预算时发出（§4.12.10）。管道模式的连接上按 H1 报 `invalid_request` 并关闭（T06-18） |
 | `pty_written` | ← | `{bytes}`：只在终端模式的进程连接上，按发送顺序答复每个键盘输入帧（`0x06`），表示这一帧的 `bytes` 个字节已经完整写进终端（T06-18）。客户端未得到答复的输入帧至多 4 个（`PTY_INPUT_WINDOW`）；再多一个按 H1 报 `invalid_request`：助手先挂断终端（与客户端断开相同，§4.12.10），再回 `error` 并关闭。目标不读输入时终端的缓冲写满，答复就不来，客户端随之等待；助手从不丢弃输入，信号与 `resize` 不排在输入后面 |
 | `attach` / `attached` | → / ← | `{spawn_id}`：领回 `detach` 的进程，成功时回 `{spawn_id, pid, state}`，进程已退出时随后补发保留的 `exit`；已有连接附着时回 `already_attached`，不存在时回 `not_found`（这两种 `error` 之后不关闭连接） |
 | `list` / `list_ok` | → / ← | `{spawns:[{spawn_id, label, kind, account, pid, state, started_at, attached}]}`，供 T04 对账 |
@@ -608,7 +609,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 #### 4.5.1 输入与状态通道
 
 - 调用形式只有一种：`andromeda-sandbox run --spawn <spawn_id>`。助手以 `env_clear()` 启动它，只继承 fd 0、1、2（Rust 标准库打开的文件默认带 `O_CLOEXEC`；启动器在 P1 断言 `/proc/self/fd` 里没有别的描述符）。
-- **规格文件** `/run/andromeda-sandbox/<id>.spec.json`：助手写临时文件后 `rename`，0600 root。启动器以 `O_NOFOLLOW|O_CLOEXEC` 打开，`fstat` 校验属主 0、无组与其他权限位、普通文件、≤ 2 MiB，读完立即 `unlink`。内容是 `{"request": …, "resolved": …}`：`request` 是 §4.3.4 的请求原样（去掉 `type`），`resolved` 是助手补充的 `{uid, gid, groups, cgroup_dir, rlimits:{nofile, nproc, as}, oom_score_adj, egress_tier}`，`egress_tier` 取 §4.5.3 `seccomp.inet` 的值。两层对象而不是把 `resolved` 并进请求，是因为 serde 的展开与 `deny_unknown_fields` 不能同时使用。启动器重跑不需要档位文件和账户数据库的那部分检查（与助手共用同一份代码 `validate_shape`）：H6–H8 的形状、H10、H11 与 `label`，H3 中“`uid`、`gid`、附加组都不为 0”的一半；另外核对 `request.spawn_id` 等于命令行的 `<spawn_id>`、`cgroup_dir` 是 `/sys/fs/cgroup/` 之下的规范化绝对路径、`oom_score_adj` 在 0–1000（工具只能被调成更先被 OOM 杀）、`nofile` 在 1–2²⁰。**不重跑**：H3 的“不是 kernel 账户”、H5（档位、账户与种类）、H8 中 `write_roots` 是否落在档位允许的范围内、H9（网络不超过档位上限）。这些要读账户数据库和档位文件，启动器信任助手；规格文件在 root 专属的 0700 目录里、本身 root 所有 0600，替换它本来就需要 root。实现：[`launcher/spec.rs`](../../../crates/andromeda-executor/src/launcher/spec.rs)。
+- **规格文件** `/run/andromeda-sandbox/<id>.spec.json`：助手写临时文件后 `rename`，0600 root。启动器以 `O_NOFOLLOW|O_CLOEXEC` 打开，`fstat` 校验属主 0、无组与其他权限位、普通文件、≤ 2 MiB，读完立即 `unlink`。内容是 `{"request": …, "resolved": …}`：`request` 是 §4.3.4 的请求原样（去掉 `type`），`resolved` 是助手补充的 `{uid, gid, groups, cgroup_dir, rlimits:{nofile, nproc, as}, oom_score_adj, egress_tier}`，`egress_tier` 取 §4.5.3 `seccomp.inet` 的值。两层对象而不是把 `resolved` 并进请求，是因为 serde 的展开与 `deny_unknown_fields` 不能同时使用。启动器重跑不需要档位文件和账户数据库的那部分检查（与助手共用同一份代码 `validate_shape`）：H6–H8 的形状、H10、H11 与 `label`，H3 中“`uid`、`gid`、附加组都不为 0”的一半；另外核对 `request.spawn_id` 等于命令行的 `<spawn_id>`、`cgroup_dir` 是 `/sys/fs/cgroup/` 之下的规范化绝对路径、`oom_score_adj` 存在且在 0–1000（工具只能被调成更先被 OOM 杀；只有 kernel 规格可以不给或给负值，见 §4.5.2 末段）、`nofile` 在 1–2²⁰、`account = kernel` 当且仅当 `profile = kernel-daemon`。**不重跑**：H3 的“不是 kernel 账户”、H5（档位、账户与种类）、H8 中 `write_roots` 是否落在档位允许的范围内、H9（网络不超过档位上限）。这些要读账户数据库和档位文件，启动器信任助手；规格文件在 root 专属的 0700 目录里、本身 root 所有 0600，替换它本来就需要 root。实现：[`launcher/spec.rs`](../../../crates/andromeda-executor/src/launcher/spec.rs)。
 - **状态通道** `/run/andromeda-sandbox/<id>.status`：助手 `mkfifo` 0600，先以非阻塞方式打开读端；启动器以 root 用 `O_WRONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK` 打开写端（助手没有在读时立即以 `ENXIO` 失败而不是挂起；打开后清除 `O_NONBLOCK`），`fstat` 校验是属 root、无组与其他权限位的 FIFO，然后逐行写 JSON。成功时最后一行是 `{"stage":"applied",…}`，紧接着 `execve`，写端随 exec 关闭，助手读到 EOF 即判定“已启动”。失败时写 `{"stage":"failed","step":…,"errno":…,"message":…}`，然后以 125/126/127 退出。状态 FIFO 本身打不开或校验不过（不是 FIFO、属主不是 root、有组或其他权限位、路径是符号链接、没有读端）时没有地方写 `failed`：启动器把原因写到 stderr，以 125 退出，规格文件留给助手清理（助手在每条路径上都会删除规格与 FIFO）。命令行用法错误时以 64 退出（`EX_USAGE`），这不是助手会触发的情形。
 - 规格与状态都在 root 专属目录里，`andromeda` 账户无法篡改；这比经 stdin 传规格、经 stderr 回报状态更简单，也不需要向子进程传额外的文件描述符。
 
@@ -622,7 +623,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 | P2 | `setsid()` | 新会话与进程组，便于按组发信号；脱离控制终端 |
 | P2a | 仅 `stdio` 为终端时（T06-18）：`ioctl(0, TIOCSCTTY, 0)`，再核对 `tcgetsid(0) == getpid()`；任一不成立以 125 失败关闭（`step = "controlling_tty"`），目标不运行 | 目标在自己的新会话里以自己的从端为控制终端（作业控制、`SIGINT`、挂断时的 `SIGHUP` 才成立）。参数 0 从不抢占别的会话的终端（抢占要参数 1 加 `CAP_SYS_ADMIN`）；fd 0 不是终端、或已是别的会话的控制终端时失败 |
 | P3 | `resolved.cgroup_dir` 非空时，以 `O_WRONLY|O_NOFOLLOW`（不带 `O_CREAT`，文件不存在就失败，绝不新建）打开其 `cgroup.procs` 写入自己的 PID；再读 `/proc/self/cgroup` 确认内核把本进程放进了这个 cgroup，并确认 `memory.max`、`pids.max` 等于助手为该请求写入的值（`memory_bytes` 按页向下取整，即内核保存的值，未给出时为 `max`；`max_processes` 未给出时为默认的 2048，从不为 `max`）。任一不成立都失败关闭（`step = "cgroup"`），**与 `require.cgroup` 无关**：助手已经把这次派生放进这个 cgroup、为它去掉了 `RLIMIT_NPROC`，并通过它限额、计量和终止，留在 cgroup 之外的进程既没有进程数上限也杀不掉（#142 review）。入组成功且两个限额都是数字时 `applied.cgroup` 才为真（`CgroupLimits`） | 在 fork 任何子进程之前入组，没有竞态；`applied.cgroup` 是姿态证据，必须属实 |
-| P4 | 写 `/proc/self/oom_score_adj`，值取 `max(档位值, 当前值)` | 内存紧张时先杀工具进程，保住 `andromedad` 与 LISA。调高不需要特权，调低需要 `CAP_SYS_RESOURCE`；容器或 Kubernetes 可能已经给了更高的分数而不授予这项能力，此时保留更高的继承值，不因此失败（写入本身失败仍以 125 失败关闭） |
+| P4 | 写 `/proc/self/oom_score_adj`，值取 `max(档位值, 当前值)`（kernel 规格见 §4.5.2 末段） | 内存紧张时先杀工具进程，保住 `andromedad` 与 LISA。调高不需要特权，调低需要 `CAP_SYS_RESOURCE`；容器或 Kubernetes 可能已经给了更高的分数而不授予这项能力，此时保留更高的继承值，不因此失败（写入本身失败仍以 125 失败关闭） |
 
 主序列（顺序固定，有安全含义）：
 
@@ -642,7 +643,18 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 
 两点理由：Landlock 在 seccomp 之前，是为了让 seccomp 策略将来即使拒绝 `landlock_*` 也不影响已生效的规则；规则编译放在降权之后，是为了用目标身份打开规则路径，root 能打开而目标打不开的路径不会意外被授予。
 
-`andromeda-init` 以 `kernel-daemon` 档位启动 `andromedad` 时，规格文件由 init 自己写入，只执行 P1、P2、主序列 1–5、8、9（T04 §4.11 第 5 步）。现在的规格格式还表达不了这条路径：`oom_score_adj` 必填且每次都写，`Account` 只有 `tool`、`harness`。T04-7 依赖这一格式之前，要先把 `oom_score_adj` 改为可选并定下 kernel 账户的写法（T06-15 一并处理）。
+`andromeda-init` 以 `kernel-daemon` 档位启动 `andromedad` 时，规格文件由 init 自己写入（T04 §4.11 第 5 步），用 `SpawnSpec::kernel_daemon` 生成，样例见 [`kernel_daemon_spec.json`](../../../crates/andromeda-executor/tests/golden/kernel_daemon_spec.json)。规格里 `account = "kernel"`、`profile = "kernel-daemon"`，两者必须同时出现。启动器另外要求：
+
+- `kind = "service"`，`require` 三项全为假；
+- `cgroup_dir`、`landlock` 为空，`write_roots`、`hidden_paths` 为空，`egress_tier = "allow"`；
+- `oom_score_adj` 为空或在 −1000–1000 之内；
+- 身份照常不得为 0。
+
+不满足任一条都以 125 失败关闭（`step = "spec"`）。执行的步骤是 P1、P2、P4（仅当给出分数时）、主序列 1–5、8、9。第 6、7 步跳过，`applied` 记 `landlock.status = "not_enforced"`、`seccomp = null`、`cgroup = false`。
+
+这条路径上 P4 不取 `max`：按给出的值写入，尽力而为（§4.10.2：`andromedad` 为 −800）。调低需要 `CAP_SYS_RESOURCE`，没有时内核返回 `EACCES`，此时保留继承的分数、继续启动；其他写入错误仍以 125 失败。规格文件与状态 FIFO 的约定和助手一样（§4.5.1）：init 先建 FIFO 并以非阻塞方式打开读端，再写规格、以 `env_clear()` 只带 0、1、2 运行 `andromeda-sandbox run --spawn <id>`。
+
+助手不会写出这种规格：H3 拒绝 `kernel`，H5 拒绝 `kernel-daemon`，档位文件的 `accounts` 不接受 `kernel`（`schema`）。
 
 #### 4.5.3 `applied` 记录
 
@@ -1026,8 +1038,9 @@ apt 通道的运行（§4.4.3）不产生隔离证明：它不是工具执行，
 | `session`、`call` | 必填 | 省略 |
 | `action` | 必填，必须与已授权的动作一致（§4.12.3） | 必填，不经 T02 判定 |
 | `profile` | 不允许（取 `ExecConstraints.profile`） | 可选；缺省取 T02 `[exec].default_profile`；只能是 `kinds` 含 `exec`、`accounts` 含 `tool` 的档位 |
-| `stdin` | 只允许 `"none"`（v0.2 不转发 stdin，T10 §4.6.7） | 同左 |
-| `tty` | 只允许 `false`（§4.12.10） | 同左 |
+| `stdin` | 只允许 `"none"`（v0.2 不转发 stdin，T10 §4.6.7） | 同左；有终端时输入走 `/stdin`（§4.12.10） |
+| `tty` | 只允许 `false` | 可为 `true`：以终端代替管道（§4.12.10，T06-18） |
+| `tty_size` | 不允许 | 可选，只与 `tty: true` 同用：`{"rows","cols"}`，各在 1–4096，缺省 24×80；越界解码即失败 |
 
 operator 的执行同样以 `agent` 身份运行，受档位、T02 `[exec].max` 与 `[ceiling]` 约束，审计主体记 `operator`。内核自己的执行（T08 的工具自检与软件包安装、T04 调度器的 `exec` 动作）不走 HTTP，直接调用 `ExecService::start`，`origin = Kernel`，审计主体记 `kernel`。
 
@@ -1106,6 +1119,7 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 ```
 
 - 块是合法 UTF-8 时给 `data`，否则给 `data_b64`，二者恰有其一。`andromedad` 在块边界把最多 3 个不完整的 UTF-8 尾字节留到下一块；合并窗口 32 KiB 或 50 ms。
+- 有终端的执行（§4.12.10）：`started` 另带 `"tty":{"rows","cols"}`；输出只有 `{"event":"pty",…}` 一种（stdout 与 stderr 已由终端合并，形状同 `stdout`），没有 `stdout`、`stderr` 事件；`exit` 另带 `pty_bytes`，`stdout_bytes`、`stderr_bytes` 为 0。没有终端时这三处都不出现，线上形状不变。
 - `keepalive`：15 秒没有任何输出时发一行（回答 T10 §9 第 2 问）。
 - 数字均为示意。`exit.reason` 的取值：
 
@@ -1120,12 +1134,13 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 | `stopped` | 紧急停止 | `signal` |
 | `posture_changed` | 出现新的个人数据挂载，重建沙箱（§4.14） | `signal` |
 | `client_disconnected` | HTTP 客户端断开，进程被终止 | `signal` |
+| `output_limit` | 有终端的执行的输出用完 `limits.output_bytes`：终端被挂断，宽限后 KILL（§4.12.10） | 退出码或 `signal` |
 | `spawn_failed` | 启动器某步失败，或摘要不符，或实际证明不包含预测（`error.code = "attestation_mismatch"`、`step = "attestation"`，进程已被 KILL，不发 `started`） | 125 / 126 / 127；`error = {code, step, message}` |
 | `helper_lost` | 助手连接中断 | `null` |
 
 #### 4.12.7 截断与落盘
 
-- `limits.output_bytes` 是 stdout 与 stderr 合计**进入响应**的上限。达到后发一次 `truncated`，之后两路输出分别追加到 `$ANDROMEDA_HOME/cache/exec/<id>/{stdout,stderr}`。目录 0750、文件 0640，属主 `andromeda`、组 `lisa`：harness 与操作员可读，`agent` 读不到其他执行的输出。落盘文件只含截断点之后的部分。
+- `limits.output_bytes` 是 stdout 与 stderr 合计**进入响应**的上限。达到后发一次 `truncated`，之后两路输出分别追加到 `$ANDROMEDA_HOME/cache/exec/<id>/{stdout,stderr}`。目录 0750、文件 0640，属主 `andromeda`、组 `lisa`：harness 与操作员可读，`agent` 读不到其他执行的输出。落盘文件只含截断点之后的部分。有终端的执行只有一路输出，计入同一上限，截断后追加到 `…/<id>/pty`，`truncated.spill` 为 `{"pty": …}`；同时挂断终端，以 `output_limit` 结束（§4.12.10）：操作员看不到的终端不再接受输入。
 - 单次执行落盘上限 `spill_max_bytes`（256 MiB），超出部分丢弃并计入 `spill_dropped_bytes`；目录在 `spill_retention_hours`（24 小时）后清理；磁盘写满时停止落盘，不影响进程。
 - 背压：响应写不出去时 `andromedad` 停止读该进程连接，进程最终阻塞在写管道上；每个执行在内存里的输出缓冲 ≤ 1 MiB。实现上，每个执行的循环从不等待客户端：事件先进一个小的待发队列，响应通道有空位时才交出一条；队列里有事件等待时不读进程连接。墙钟、宽限后的 KILL、`/signal` 转发与保活照常运行（发往助手的信号也经队列，在连接有空位时发出）。保活按“上一次交给客户端的时间”计，截断之后进程仍在打印、却没有行发出时照样发保活。客户端保持连接却 `client_stall`（120 秒，与 T10-2 的空闲超时一致）不取走任何事件时，按 `client_disconnected` 结束：断开进程连接，助手杀进程组。响应通道容量 8。
 
@@ -1164,9 +1179,34 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 - harness 只能对 harness 主体发起的执行发信号，对其他执行或不存在的执行一律 404 `not_found`（不泄露存在性）；operator 可对任何执行发信号。
 - 已退出且记录仍在（保留 10 分钟）：`200 {"exec":…,"delivered":false,"state":"exited"}`；更早的：404。
 
+现状（Track C 接线，[`andromedad` 的 `exec.rs`](../../../crates/andromeda-daemon/src/exec.rs)）：两条路由已挂上端点表的两行。`ExecService` 需要启动序列第 7 步的助手连接，`Booted` 里还没有，
+所以 `Booted.exec` 在此之前为 `None`，两个端点都答 503 `sandbox_unavailable`。处理函数经 `ExecPort`（`ExecService` 实现它）调用服务：
+harness 必须带 `session` 与 `call`（`ExecOrigin::Authorized`，由服务经 `SessionCalls` 核对），operator 两者都不能带（`ExecOrigin::Operator`），否则 400，请求不交给服务；
+接受后按服务给出的顺序逐行输出 `ExecEvent`（`application/x-ndjson`，`X-Andromeda-Exec-Id`），客户端断开即丢弃接收端，服务据此以 `client_disconnected` 结束；
+服务的拒绝原样保留状态码、错误码与 `details`。`/signal` 的请求体为 `{"signal","target"?}`（缺省 `group`），不是执行 ID 的路径段与未知的执行一样答 404。
+
 #### 4.12.10 PTY（T06-18）
 
-`/v2/exec` 对 `tty: true` 仍返回 400，直到 `ExecService` 接入终端（只给 operator，harness 保持 `false`）。“只给 operator”由 `andromedad` 强制：助手按它的信任模型（请求只来自 `andromedad`，§4.3.5 末段）对任何账户、任何档位都接受终端请求，不检查是谁要的终端；它保证的是下面的属主与转发，与请求方是谁无关。助手与启动器一侧（不改变任何能力集）：
+终端只给 operator（`andromeda exec -t`、`andromeda chat` 的 LISA REPL）；harness 与内核的 `tty: true` 一律 400 `bad_request`（harness 的照例记 `exec.rejected`），没有 `tty` 却给了 `tty_size` 也是 400。不改变任何能力集。
+
+**`/v2/exec` 一侧（`ExecService`）**：
+
+- `tty: true` 时 `spawn` 的 `stdio` 是 `tty_size`（缺省 24×80）的终端，`on_disconnect` 仍是 `kill`；事件、落盘与计数见 §4.12.6、§4.12.7；`exec.started` 记 `"tty": true`（无终端时 `false`），`exec.finished` 带 `pty_bytes`。
+- 输入与大小，只对有终端的 operator 执行：
+
+```text
+POST /v2/exec/{id}/stdin    原始字节，≤ 64 KiB（一帧）  → ExecService::input(id, Operator, bytes)
+POST /v2/exec/{id}/resize   {"rows":50,"cols":132}         → ExecService::resize(id, Operator, size)
+← 200 {"exec":…,"delivered":true,"state":"running"}（形状同 /signal；含义见下）
+```
+
+  - 主体不是 operator、执行不存在：404 `not_found`（与 `/signal` 一样不泄露存在性）；执行没有终端、输入超过 64 KiB、大小越界：400 `bad_request`；已退出且记录仍在：`delivered: false`、`state: "exited"`。
+  - 与 `/signal` 走同一条队列，在进程连接建立之前到达时排队；驱动循环至多积压 16 条，再多时调用方等待，不丢弃。到助手之后由助手写进主端（§4.3.6 `resize`、`0x06` 帧）。在原始模式下 Ctrl-C 是发给程序的字节，不是 `/signal`。
+  - `/stdin` 的 `delivered: true` 表示助手已把这些字节**完整写进终端**（助手答复 `pty_written`，§4.3.6），不只是交给了助手连接；程序是否已读走不在其内（#202、#204 review）。每个执行同时只有一个 `/stdin` 在途，后来的调用按到达顺序等待，所以发往助手的未答复输入帧至多 1 个，远在助手的窗口（4 帧）之内。调用方中途放弃（HTTP 客户端断开、请求超时）时也是如此：帧交给驱动之后，轮次由驱动持有到助手答复或执行结束，而不是到调用方不再等待为止，下一个调用照样等待（#204 re-review）。否则重试的客户端会让未答复的帧越积越多，第 5 个被助手拒绝并挂断，会话被杀。程序不读输入、终端缓冲写满时调用一直等待，这就是背压：CLI 在上一个调用返回前不发下一块；`/signal`、`/resize` 与墙钟不排在输入后面。执行先结束、或终端已因输出预算挂断时回 `delivered: false`（此时字节可能已部分写入，但从不乱序、从不被悄悄丢掉）；`/resize`、`/signal` 的 `delivered` 仍表示交给了执行的助手连接。
+  - 输出预算：终端的输出用完 `limits.output_bytes` 时，除了发 `truncated`、之后只落盘（§4.12.7），`andromedad` 立即向助手发 `hangup`（排在已排队的消息之前）：会话首进程收到 `SIGHUP`，`HANGUP_GRACE` 后按组 KILL，`exit.reason` 为 `output_limit`。否则 `ls -R`、`top` 把输出推过预算之后，操作员会对着一个看不见的 shell 继续输入（#204 review）。挂断之后的 `/stdin` 回 `delivered: false`，不再转发。
+  - 这两条路由与 `exec -t` 不在本 crate：`andromedad` 的路由表（T04，00 §4.3）与 CLI（T10 §4.6.7）各自接入，接口写在 Track B 的接口说明里。CLI 退出时恢复终端设置并 `tcflush(TCIFLUSH)`，丢弃运行期间终端回应（标题报告、DECRQSS）留下的输入，免得落进用户的 shell。
+
+**助手与启动器一侧**（“只给 operator”由上面的 `andromedad` 强制：助手按它的信任模型，请求只来自 `andromedad`（§4.3.5 末段），对任何账户、任何档位都接受终端请求，不检查是谁要的终端；它保证的是下面的属主与转发，与请求方是谁无关）：
 
 - **协议**：`spawn` 的 `stdio` 写成 `{"pty":{"rows","cols"}}`（§4.3.4），这条进程连接进入终端模式，只用 `0x06` 帧（§4.3.1）；`resize{rows, cols}` 调整大小（§4.3.6）。终端只与 `on_disconnect = "kill"` 组合（H11）。客户端一侧是 `ProcessControl::Pty`、`ProcessControl::Resize`、`ProcessEvent::Pty` 与 `ProcessEvent::PtyWritten`（`pty_written`）；发错模式的帧时客户端自己关闭连接，与助手的处理一样。
 - **分配**：助手自己打开 `/dev/ptmx`（`O_RDWR|O_NOCTTY|O_CLOEXEC`）、`unlockpt`，再用 `ioctl(master, TIOCGPTPEER, O_RDWR|O_NOCTTY|O_CLOEXEC)`（Linux ≥ 4.13）取从端：不按 `/dev/pts/N` 的名字查找，没有名字上的竞态；初始大小经主端 `TIOCSWINSZ` 设置。从端复制成启动器的 0、1、2，助手自己的副本随 `Command` 一起关闭，只留主端；P1 照样只允许 0、1、2。分配失败以 `spawn_failed`、`step = "pty"` 结束。
@@ -1188,6 +1228,9 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 | 并发的执行按名字打开别人的 `/dev/pts/N`（同一账户也算：operator 的执行与 agent 的工具执行都是 `agent`） | 每个档位的 Landlock 都授予 `/dev/pts`，所以屏障是 DAC：从端归 root、`0600`，从不交给目标账户；`fstat` 复核属主与模式，不符即失败关闭。目标只经继承的 fd 与控制终端（`/dev/tty`）用它。代价是按名字重新打开终端的程序会坏（见上） |
 | 换行规程走到少用的内核代码 | `TIOCSETD` 被拒 |
 | 客户端离开后的残留 | 关闭主端（`SIGHUP`），宽限后按 cgroup 或进程组 KILL |
+| 输出用完预算后操作员对着看不见的终端输入 | `andromedad` 发 `hangup` 挂断终端，以 `output_limit` 结束；之后的 `/stdin` 不再转发 |
+| 并发的执行经 `/proc/<pid>/fd/0` 重新打开 operator 的终端 | 经这类链接重新打开，检查的仍是终端本身的 DAC（root、`0600`）：`EACCES`；另一账户连 `/proc/<pid>/fd` 都读不了（ptrace 读权限） |
+| 没有 Landlock 时读 operator 进程的 `/proc/<pid>/mem`（operator 的执行与 agent 的工具执行都是 `agent`） | 有 Landlock 时不同域之间不能 ptrace，`mem` 需要的附加权限被拒；没有 Landlock 时只剩 Yama 的 `ptrace_scope` ≥ 1。这是 operator 执行以 `agent` 运行本来就有的，不是终端带来的；但操作员现在会在终端里交互地输入秘密，所以列为残余风险 |
 | 键盘输入在途中丢失（粘贴的一大段中间缺一块，shell 执行的命令行与粘贴的不同） | 不丢：客户端窗口 4 帧，每帧完整写进终端后才答复 `pty_written`，目标不读时客户端等待；超出窗口的客户端被拒绝并挂断，而不是丢帧 |
 
 测试：
@@ -1196,6 +1239,9 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 - 启动器（需要 root）：`a_terminal_becomes_the_targets_controlling_terminal`：0、1、2 是同一个 `/dev/pts` 终端，是本会话的控制终端且在前台，`/proc/self/fd` 只有 0、1、2，大小与请求一致，三个 `ioctl` 的基线与施加后的结果；`a_terminal_that_is_not_the_spawns_own_fails_closed`：fd 0 不是终端、或终端已是另一个会话（`setsid --ctty`）的控制终端时以 125、`controlling_tty` 失败，持有者的终端不受影响。
 - 助手（需要 root）：`terminals_belong_to_their_spawn_and_hang_up_with_it`：上述事实经助手再查一遍，另有从端属主 UID 0、`0600`（这里的 devpts 是 `mode=620`），按名字打开自己的终端是 `EACCES`；`resize` 到达时是 `SIGWINCH` 与新大小；键盘输入按原样到达；目标经 `/dev/tty` 写出一行、再读入一行；退出码返回；operator 式的终端（`tool` 账户、workspace 档位）与 LISA 的终端都在用时，一个并发的 `tool` 执行在 workspace 档位的 Landlock 域内（要求 Landlock 的环境里断言它已施加）先按名字打开自己新开的终端成功（Landlock 放行 `/dev/pts`），再以 `O_RDONLY`、`O_WRONLY`、`O_RDWR` 打开两者都是 `EACCES`：拒绝来自 DAC；断开后会话首进程的 `HUP` 陷阱写下标记，进程、cgroup 都不在；终端模式下的 stdin 帧、管道模式下的 pty 帧是 `bad_frame`，管道模式下的 `resize` 与带终端的 `detach` 是 `invalid_request`；结束后助手的每个线程四个 UID、GID 槽位都是 0。`terminal_input_waits_and_is_never_dropped`：不读输入的原始模式目标上，逐帧等答复时若干 KiB 之后答复停止，目标仍在运行，此时的 `TERM` 照常送达；不等答复连发 8 个 64 KiB 的帧时第 5 个被拒（`invalid_request:H1`），终端被挂断，进程、cgroup 都不在；晚读的目标收到按满窗口发出的 384 KiB，长度与 SHA-256 一致。
 - 变异核对（Linux 容器）：去掉 `fchmod` 时派生在 `pty` 步失败关闭；同时去掉复核时属主断言失败（`0o620`）；去掉窗口检查时超窗的帧被丢弃、测试等不到拒绝；先答复再写时单元测试发现已答复的字节不在终端里。
+- `ExecService`（脚本化的假后端，`tests/exec_service.rs`）：operator 的终端按请求的大小到达助手，`started.tty`、`pty` 事件、`/resize` 与 `/stdin` 依次到达、`exit.pty_bytes`、`exec.started.tty`、`exec.finished.pty_bytes`；harness 与内核的 `tty` 被拒（harness 记 `exec.rejected`），没有 `tty` 的 `tty_size` 被拒，缺省 24×80；非 operator 调 `/stdin`、`/resize` 是 404，管道执行、超长输入、越界大小是 400，结束后 `delivered: false`；`/stdin` 在假助手答复 `pty_written` 之后才回 `delivered: true`；不读输入的程序上（`terminal_input_is_answered_once_written`）调用一直等待，第二个调用排在后面、它的字节没有离开 `ExecService`，此时 `/resize` 与 `/signal` 照常送达，结束后两个调用都回 `delivered: false`、`state: "exited"`；等待中的调用被放弃（`a_dropped_input_call_keeps_its_turn_until_answered`）时，下一个调用仍在等待，它的字节没有离开 `ExecService`；终端输出超出预算时只落盘到 `pty`，并且 `hangup` 到达助手，挂断后（程序仍在运行）的 `/stdin` 回 `delivered: false` 且没有转发，`exit.reason` 与 `exec.finished` 都是 `output_limit`；`tty_size` 越界不能解码；线上形状的 golden 增加终端的 `started`、`pty`、`truncated`、`exit` 与 `/resize` 请求体，`hangup` 的 golden 与方向。
+- `ExecService` 经 `HelperBackend` 接真实助手（需要 root，`an_operator_terminal_is_closed_to_concurrent_agent_runs`）：operator 的 `tty: true` 执行（以 `tool` 账户运行）等待输入时，一个并发的 agent 工具执行（经授权的 harness 调用，workspace 档位，要求 Landlock 的环境里断言其证明含 Landlock）按名字打开自己新开的终端成功，以 `O_RDONLY`、`O_WRONLY`、`O_RDWR` 打开 operator 的终端都是 `EACCES`，看到的属主是 UID 0、`0600`；经 operator 进程的 `/proc/<pid>/fd/0` 以三种方式打开也都被拒；随后 operator 的一行输入 `delivered: true`，程序读到并正常退出。助手一侧的 `hangup`：同一个 `HUP` 陷阱写下标记，`exit` 照常从这条连接回来；管道模式上的 `hangup` 是 `invalid_request`。
+- 变异核对：`/stdin` 改回“交给驱动即算送达”时，不读输入的用例与预算用例都失败；去掉预算处的挂断时预算用例失败；轮次改回由调用方持有时，放弃调用的用例失败。
 
 模糊测试（T06-19）落地后，把 `0x06` 帧与 `resize` 加进它的语料。
 
@@ -1319,7 +1365,7 @@ impl ExecService {
  "limits_applied":{"memory":"cgroup","processes":"cgroup","cpu_seconds":null},
  "attestation":{"level":"sandbox","features":[{"feature":"uid_separation"},{"feature":"no_new_privs"},{"feature":"rlimits"},
    {"feature":"cgroup_limits"},{"feature":"landlock","abi":6},{"feature":"seccomp"}],"boundary":"container","backend":"linux-landlock"},
- "action_digest":"…","launch_digest":"…","pid":4242,"spawn_ms":38}
+ "action_digest":"…","launch_digest":"…","pid":4242,"spawn_ms":38,"tty":false}
 ```
 
 `exec.finished`：
@@ -1332,6 +1378,7 @@ impl ExecService {
 ```
 
 - 环境变量只记名字，不记值；参数只记前 1 KiB 的预览与摘要，完整动作在 T03 的会话事件日志里。
+- `tty`：执行是否有终端（§4.12.10）；有终端时 `exec.finished` 另带 `pty_bytes`。键盘输入不进审计。
 - 被 §4.12.3 拒绝的请求记 `exec.rejected`（§10 #5 已在 00 采纳）。
 - apt 通道的运行（§4.4.3）同样记 `exec.started`、`exec.finished`，主体为 `kernel`，另带 `kind = "apt"`、操作、名称；`exec.finished` 带结果、预检拒绝、完整性发现、新的 setuid 与文件能力、出网计数。
 - 在途表 `$ANDROMEDA_HOME/kernel/exec/inflight.json`（§10 #7）：`exec.started` 之后加入、`exec.finished` 之后移除，原子重写。守护进程启动时对表里残留的每一项补写 `exec.finished`，`reason = "orphaned"`。

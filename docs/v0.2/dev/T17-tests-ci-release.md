@@ -662,13 +662,13 @@ fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需
 
 与上文大纲的出入：
 
-- **签名**：`merge` 不做 cosign 签名，也不申请 `id-token: write`。[README](./README.md#7-需要你决定的问题) 的 Q9 已决定（仓库所有者，2026-12-06：“全部按照推荐进行”）：签名权限只给 `release.yml` 的发布 job（§4.10），验证命令固定的也是 `release.yml` 在标签上的身份，所以 `sha-` 标签不带签名。
+- **签名**：`merge` 不做 cosign 签名，也不申请 `id-token: write`。[README](./README.md#7-需要你决定的问题) 的 Q9 已决定（仓库所有者，2026-12-06：“全部按照推荐进行”）：签名权限（`id-token: write`、`attestations: write`）只给 `release.yml` 的 `release` job（§4.10），验证命令固定的也是 `release.yml` 在标签上的身份，所以 `sha-` 标签不带签名。`merge` 与 `container` 的 `packages: write` 只用来推 `sha-` 标签与层缓存。
   SBOM 证明（`cosign attest --type spdxjson`，把各架构的 SBOM 附到对应 digest 上）同样只在发布时做，见 §4.10；`images.yml` 里 SBOM 只作为 `evidence-<profile>-<arch>` 工件上传。`merge` 末尾的注释已随 T17-14 改为指向这一决定。
 - **跳过的步骤**：没有 G-E2 的 LISA 侧一致性步骤，因为 `integrations/lisa/conformance/run.mjs` 与 `tests/policy-mapping.toml` 在本分支上都还不存在，由 T17-10 接上。
   `test-sbom.sh` 已由 T12-6 与 T17-12 加入，见下文 T17-12 的现状。
 - **启动测试**：镜像里还没有 `andromeda-init`（T04-7）时，`test-container-boot.sh` 以 77 退出。工作流把 77 显示为一条 notice，并在 step summary 里写一行，job 不失败；其他非零退出码照常失败。
   这一判断由脚本在镜像里查找 `/usr/bin/andromeda-init` 得出，工作流里不写这个路径（`check_layout_paths.py`）。
-  有 `andromeda-init` 之后，镜像还做不到的启动步骤列在脚本的 `WAITING_*` 里（现在是 `DAEMON`：init 第 5 步，等 T06-15；`DOCTOR`：等 T10）。依赖它们的检查各输出一行
+  有 `andromeda-init` 之后，镜像还做不到的启动步骤列在脚本的 `WAITING_*` 里（现在是 `DAEMON`：init 第 5 步，等 T06-15；`DOCTOR` 随 T10-6 成为硬检查）。依赖它们的检查各输出一行
   `ANDROMEDA_TEST_<项>_PENDING reason=<任务>:<原因>`，不算通过；其余各项照常判定，任一失败就以 1 退出。全部通过而有 pending 项时，最后一行是 `ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL`
   （不是 `…_OK`），退出码是 0。工作流为每个 pending 项发一条 `::warning`，并在 step summary 里列出 PARTIAL 与各项；整次运行的 `CONTAINER_BOOT_PENDING`（退出 77）不算一项，不重复报告。
   脚本保证这些条目不会比步骤活得更久，也不会掩盖别的失败，见 T12 §6.2 的现状。
@@ -864,6 +864,7 @@ jobs:
 ```
 
 必需：`preflight`、`cli`、`images`、`vm`、`acceptance`、`macos`、`sbom`、`sources`。实验：`freebsd`、`android`（03 §1 的等级定义）。
+按 Q9（§4.10 的权限），大纲里所有写入与签名（`images` 与 `sources` 的推送、`images-merge` 的签名与 SBOM 证明、`publish`）由一个持有写权限的发布 job 做，其余 job 只读；T17-14 据此把它们并成 `release`（见下文“与大纲的出入”）。
 单个资产超过 2 GiB 时（v0.1 的 `release-beta.yml` 的做法），VM 磁盘改用 `oras push` 推为 `ghcr.io/oratis/andromeda-vm:<版本>-<profile>-<arch>`，
 说明里给出拉取命令与摘要。
 
@@ -1075,6 +1076,7 @@ cosign 无密钥模式：GitHub OIDC 换取短期证书，记录进 Sigstore 的
 `images.yml` 的 `merge`（T17-5）不签名，`sha-` 标签不带签名。
 
 - **权限**：工作流级 `permissions: {}`；`precheck`、`cli`、`images` 只有 `contents: read`；`release` job 有 `contents: write`（release）、`packages: write`（镜像、签名、证明）、`id-token: write`（无密钥签名）、`attestations: write`（构建来源证明）。
+  `images.yml` 的 `container`、`merge`（T12-14 起还有 `sources`）也有 `packages: write`，只推 `sha-` 标签与层缓存，不签名。
   其他工作流都不申请 `id-token: write` 与 `attestations: write`。两条都由 `tests/ci/test_release_workflow.py` 检查。
 - **工具**：cosign 3.1.6、oras 1.4.0，由 `tests/ci/install-release-tools.sh` 按固定版本安装，Linux 与 macOS 的 amd64、arm64 各有固定的 sha256，先校验再安装。
   这些值取自各自 release 的校验和文件（`cosign_checksums.txt`、`oras_1.4.0_checksums.txt`），并与 GitHub API 给出的资产 digest 核对过，两者一致。
