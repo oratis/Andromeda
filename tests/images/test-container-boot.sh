@@ -105,11 +105,12 @@ trap 'echo "test-container-boot: stopped (signal, or past the ${BOOT_DEADLINE_SE
 
 # Boot steps the image cannot do yet (see the header).
 #   DAEMON  T04 §4.11 step 5: andromedad started as andromeda through the
-#           launcher's kernel-daemon spec (T06-15, then T04-7)
+#           launcher's kernel-daemon spec. Landed (T06-15, then T04-7):
+#           andromeda-init starts it, so it is cleared, and
+#           G-A3/container-start in tests/acceptance/gates.toml is enforced
+#           (tests/ci/test_images.py checks that the two go together).
 #   DOCTOR  `andromeda doctor` (T10)
-# While DAEMON waits, nothing measures the start time, so G-A3/container-start
-# in tests/acceptance/gates.toml must stay unenforced (tests/ci/test_images.py).
-WAITING_DAEMON=T06-15
+WAITING_DAEMON=''
 WAITING_DOCTOR=T10
 # The unit tests (tests/ci/test_images.py) also run every check as a hard
 # one. The table can only be emptied this way, never extended.

@@ -970,6 +970,7 @@ fn the_privileged_starter_never_spawns_the_daemon() {
         andromedad: program,
         config: tmp.path().join("andromedad.toml"),
         privileged: true,
+        launch: None,
     };
     assert!(Starter::daemon(&starter).is_err());
     std::thread::sleep(Duration::from_millis(200));
@@ -1236,4 +1237,165 @@ fn init_clears_the_inheritable_and_ambient_capabilities() {
         .unwrap();
     let child = String::from_utf8(out.stdout).unwrap();
     assert_eq!((set(&child, "CapInh"), set(&child, "CapAmb")), (0, 0));
+}
+
+// --- Step 5 through the launcher (T06-15) ------------------------------
+
+fn kernel_db(dir: &Path) -> FileAccountDb {
+    let passwd = dir.join("passwd");
+    let group = dir.join("group");
+    std::fs::write(
+        &passwd,
+        "root:x:0:0::/root:/bin/sh\nandromeda:x:950:950::/nonexistent:/usr/sbin/nologin\n\
+         lisa:x:951:951::/:/bin/false\nagent:x:1000:1000::/:/bin/bash\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &group,
+        "root:x:0:\nandromeda:x:950:\nlisa:x:951:andromeda\nandromeda-operators:x:952:\n\
+         andromeda-ws:x:953:lisa,agent,andromeda\nagent:x:1000:\n",
+    )
+    .unwrap();
+    FileAccountDb { passwd, group }
+}
+
+/// T04 §4.11 step 5: the kernel account as the launcher sets it, with the
+/// supplementary groups the group file lists it in (00 §2.2: `lisa`,
+/// `andromeda-ws`); root or a missing account is refused. The spec is
+/// T06-15's `kernel-daemon` one and passes the launcher's own checks.
+#[test]
+fn the_daemon_starts_as_the_kernel_account_through_the_launcher_spec() {
+    use andromeda_daemon::init::launch::{self, Launch};
+    let tmp = tempfile::tempdir().unwrap();
+    let db = kernel_db(tmp.path());
+    let account = launch::kernel_account(&db, "andromeda").unwrap();
+    assert_eq!(
+        (account.uid, account.gid, account.groups.clone()),
+        (950, 950, vec![951, 953])
+    );
+    assert!(launch::kernel_account(&db, "root").is_err());
+    assert!(launch::kernel_account(&db, "nobody").is_err());
+    let l = Launch {
+        sandbox: "/usr/lib/andromeda/andromeda-sandbox".into(),
+        dir: tmp.path().into(),
+        program: "/usr/lib/andromeda/andromedad".into(),
+        args: vec!["--config".into(), "/etc/andromeda/andromedad.toml".into()],
+        env: std::iter::once(("PATH".to_owned(), "/usr/bin:/bin".to_owned())).collect(),
+        account,
+        timeout: launch::LAUNCH_TIMEOUT,
+    };
+    let id = andromeda_executor::proto::SpawnId::new();
+    let spec = l.spec(id).unwrap();
+    spec.validate(&id).unwrap();
+    let json = serde_json::to_value(&spec).unwrap();
+    assert_eq!(json["request"]["account"], "kernel");
+    assert_eq!(json["request"]["profile"], "kernel-daemon");
+    assert_eq!(json["request"]["args"][0], "--config");
+    assert_eq!(json["resolved"]["uid"], 950);
+    assert_eq!(json["resolved"]["groups"], serde_json::json!([951, 953]));
+    assert_eq!(json["resolved"]["oom_score_adj"], -800);
+}
+
+/// The launcher protocol with a stand-in launcher (Linux: a FIFO): `applied`
+/// for this start as the kernel account, then EOF, is a running daemon and
+/// the launcher's PID; `failed`, an early exit, another identity, or no
+/// report by the deadline is not, and the launcher is killed. The status
+/// FIFO is removed either way.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
+    use andromeda_daemon::init::launch::{self, Launch};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("run");
+    std::fs::create_dir(&dir).unwrap();
+    let account = launch::kernel_account(&kernel_db(tmp.path()), "andromeda").unwrap();
+    // `__ID__` is the spawn id the launcher was given (`run --spawn <id>`).
+    let applied = |uid: u32| {
+        serde_json::json!({"stage":"applied","spawn_id":"00000000-0000-4000-8000-000000000000",
+            "launch_digest":"x","program_resolved":"/usr/lib/andromeda/andromedad","uid":uid,"gid":950,
+            "groups":[951,953],"no_new_privs":true,
+            "rlimits":{"core":0,"nofile":65536,"cpu":null,"nproc":null,"as":null},
+            "landlock":{"status":"not_enforced","abi":null,"rules":0,"net":false,"scopes":[],"skipped":[]},
+            "seccomp":null,"cgroup":false,"hidden_ok":true})
+        .to_string()
+        .replace("00000000-0000-4000-8000-000000000000", "__ID__")
+    };
+    let script = |body: &str| {
+        let path = tmp.path().join(format!("launcher-{}", body.len()));
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\nid=\"$3\"\ncp \"{d}/$id.spec.json\" \"{d}/seen.json\"\n{body}\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let write_line = |line: &str| {
+        format!(
+            "sed \"s/__ID__/$id/\" > \"{}/$id.status\" <<'EOF'\n{line}\nEOF",
+            dir.display()
+        )
+    };
+    let launch_with = |launcher: PathBuf, timeout: Duration| Launch {
+        sandbox: launcher,
+        dir: dir.clone(),
+        program: "/usr/lib/andromeda/andromedad".into(),
+        args: vec![],
+        env: std::collections::BTreeMap::new(),
+        account: account.clone(),
+        timeout,
+    };
+    let fifos = || {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".status"))
+            .count()
+    };
+    // Applied as the kernel account, then exec: running, its PID.
+    let ok = script(&format!(
+        "{}\nrm -f \"{}/$id.spec.json\"\nexec sleep 30",
+        write_line(&applied(950)),
+        dir.display()
+    ));
+    let pid = launch_with(ok, Duration::from_secs(10)).run().unwrap();
+    let seen: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("seen.json")).unwrap()).unwrap();
+    assert_eq!(seen["request"]["account"], "kernel");
+    assert_eq!(fifos(), 0);
+    let _ = rustix::process::kill_process(
+        rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
+        rustix::process::Signal::KILL,
+    );
+    // Another identity: refused.
+    let root = script(&format!("{}\nexec sleep 30", write_line(&applied(0))));
+    let err = launch_with(root, Duration::from_secs(10))
+        .run()
+        .unwrap_err();
+    assert!(err.to_string().contains("something else"), "{err}");
+    // A failure line, then exit 125.
+    let failed = script(&format!(
+        "{}\nexit 125",
+        write_line(r#"{"stage":"failed","step":"uid","errno":1,"message":"setresuid refused"}"#)
+    ));
+    let err = launch_with(failed, Duration::from_secs(10))
+        .run()
+        .unwrap_err();
+    assert!(err.to_string().contains("setresuid refused"), "{err}");
+    // Gone without a word.
+    let silent = script("exit 3");
+    assert!(launch_with(silent, Duration::from_secs(10)).run().is_err());
+    // No report by the deadline: killed.
+    let at = std::time::Instant::now();
+    let stuck = script("sleep 30");
+    assert!(
+        launch_with(stuck, Duration::from_millis(500))
+            .run()
+            .is_err()
+    );
+    assert!(at.elapsed() < Duration::from_secs(10));
+    assert_eq!(fifos(), 0);
 }

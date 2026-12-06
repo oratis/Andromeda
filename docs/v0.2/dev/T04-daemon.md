@@ -605,8 +605,16 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
 - **PID 1**（第 1、4–8 步）：不是 PID 1 以 64 退出（VM 用两个子命令）。root 时先跑第 2–3 步与 `--apply-apt`（在助手及其 apt 通道之前），再启动 `andromeda-sandbox spawner`、等它的 socket 出现（30 秒），
   然后启动 `andromedad`。以 `wait(-1)` 回收所有子进程（含孤儿），只对两个已知进程动作；TERM、INT 转发给 `andromedad`。`andromedad` 以 65、78 退出不再重启；其余按 1、2、4、8 秒退避重启，
   连续 5 次失败（运行满 60 秒清零）后停止重启；两种情况都保持运行。助手退出时先 TERM `andromedad`，按同一计数一起重启。收到 TERM：转发，等 30 秒，再 TERM 助手、KILL 剩余进程，以 `andromedad` 的退出码退出。
-- **第 5 步以 root 运行时尚不可用**：要经启动器的 `kernel-daemon` 档位启动 `andromedad`（T06 §4.5.2），而规格格式要等 T06-15（`oom_score_adj` 可选、内核账户的写法）。
-  在那之前真实启动器拒绝这条路径，init 记录原因并保持容器存活（不会退回到不经启动器的切换身份）；不是 root 时直接启动 `andromedad`（无特权模式，三个主体同 UID，`andromedad` 自己的账户检查是否接受这种降级属 T06、T07）。
+- **第 5 步以 root 运行**（T04-7 后续，T06-15 合并之后）：经启动器以 `kernel-daemon` 规格启动 `andromedad`（[`init/launch.rs`](../../../crates/andromeda-daemon/src/init/launch.rs)），从不在 init 里直接切换身份。
+  内核账户及其附加组从账户数据库取（组文件里成员列有它的组，`initgroups` 的口径：`lisa`、`andromeda-ws`），root 或缺失即不启动。
+  按 T06 §4.5.1 的协议：先在 `/run/andromeda-sandbox` 建 0600 的状态 FIFO 并以非阻塞方式打开读端，再写 0600 的规格（临时文件改名），
+  然后以清空的环境、只有 0/1/2 三个描述符运行 `andromeda-sandbox run --spawn <id>`（启动器进程 `execve` 成为 `andromedad`，PID 即守护进程的）。
+  读到 `applied` 并随后 EOF 才算启动，而且 `applied` 必须是这次启动、内核账户的 UID/GID/附加组、`no_new_privs`、没有任何能力，否则视为“启动器做了别的事”，杀掉它。
+  `failed`、提前退出、30 秒内没有报告同样杀掉并按启动失败处理（init 的重启与保持规则照常）。FIFO 一律删除，启动器没取走的规格也删除。
+  `nofile` 65536，`oom_score_adj` −800（T06 §4.10）。不是 root 时直接启动 `andromedad`（无特权模式，三个主体同 UID，`andromedad` 自己的账户检查是否接受这种降级属 T06、T07）。
+  测试：`the_daemon_starts_as_the_kernel_account_through_the_launcher_spec`（账户、附加组、规格通过启动器自己的校验），
+  `the_launcher_protocol_accepts_only_this_start_as_the_kernel_account`（Linux：替身启动器的 applied、别的身份、failed、提前退出、超时）。
+  容器启动测试随之清掉 `WAITING_DAEMON`，`G-A3/container-start` 改为强制（T17 §4.11）。
 - **评审 #214 之后**：
   - **apt 通道未定时不装**：助手的 `[spawner] state_dir`（默认 `<home>-sandbox`，`DeploymentConfig::spawner_state_dir` 与助手同一算法）里有 `journal.json`、`held.json` 或 `withdrawn.json`（悬空链接也算）时，
     `--apply-apt` 不运行 apt，每个包记失败“package channel integrity unknown”，等操作员清除（#187 的决定，T06 §4.4.3）。
@@ -629,7 +637,7 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
     卷根、`kernel/`、`$ANDROMEDA_HOME/workspace` 是链接时都拒绝（有测试）。
   - **其余**：第 2 步另查 harness 与 tool 账户不在操作员组里；卷根属主不对时给的修复命令不再递归；`/workspace` 只要求属主（T12 §4.5，`-v $PWD:/workspace` 的组可以不同）；
     只有 `lost+found` 的卷根算空（新格式化的盘）；非 root 模式也建目录（全部属于当前 UID）。
-  - **仍待 T06-15（#236）**：第 5 步以 root 运行。#236 合并后 `BinStarter::daemon` 接 `kernel-daemon` 启动器；在那之前容器启动测试按 #242 把这一步报为 pending。
+  - **第 5 步**：#236 合并后已经接上（见上）。
 
 操作员进入容器的方式：平台的 exec 或控制台进入后是 root，即操作员，直接运行 `andromeda console`。
 

@@ -807,13 +807,30 @@ class ScriptTests(unittest.TestCase):
         self.env = dict(os.environ, PATH=f"{docker.parent}{os.pathsep}{os.environ['PATH']}",
                         PYTHON=sys.executable, FAKE_DOCKER_STATE=str(self.state), FAKE_INIT="present",
                         FAKE_LISA_VERSION=lock["lisa"]["version"], ANDROMEDA_TEST_PREFIX="unit",
-                        ANDROMEDA_BOOT_DEADLINE_ARMED="1", FAKE_DAEMON="absent")
+                        ANDROMEDA_BOOT_DEADLINE_ARMED="1", FAKE_DAEMON="present")
         # The image once every boot step has landed, checked as hard as it will be.
         self.complete = {"ANDROMEDA_BOOT_WAITING": "none", "FAKE_DAEMON": "present"}
 
     def run_script(self, name, *args, **env):
         return subprocess.run([str(IMAGES / name), *args], capture_output=True, text=True,
                               env=dict(self.env, **env), timeout=120)
+
+    def run_waiting(self, *args, **env):
+        """test-container-boot.sh as it was while step 5 waited for T06-15:
+        a copy with WAITING_DAEMON=T06-15 restored, beside the original so
+        its libraries resolve, and an image without andromedad by default.
+        The tripwire for a waiting step that has landed stays tested once
+        no real step waits for it."""
+        script = (IMAGES / "test-container-boot.sh").read_text()
+        waiting = re.sub(r"(?m)^WAITING_DAEMON=.*$", "WAITING_DAEMON=T06-15", script, count=1)
+        self.assertNotEqual(waiting, script)
+        copy = IMAGES / f".test-container-boot-waiting-{os.getpid()}.sh"
+        copy.write_text(waiting)
+        copy.chmod(0o755)
+        self.addCleanup(copy.unlink, missing_ok=True)
+        merged = dict(self.env, FAKE_DAEMON="absent")
+        merged.update(env)
+        return subprocess.run([str(copy), *args], capture_output=True, text=True, env=merged, timeout=120)
 
     def calls(self):
         return (self.state / "log").read_text().splitlines()
@@ -831,11 +848,39 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("T04-7", result.stderr)
         self.assertFalse([call for call in self.calls() if call.startswith(("volume create", "run --detach"))])
 
-    def test_boot_asserts_init_and_the_helper_while_later_steps_wait(self):
-        # Today's image (#214): init steps 1-4 and the helper, no andromedad
-        # until T06-15 lands, no doctor until T10. What waits is pending with
-        # its reason, never OK, and the run is PARTIAL.
+    def test_boot_asserts_the_daemon_now_that_step_5_has_landed(self):
+        # T04-7: andromeda-init starts andromedad through the launcher, so the
+        # image's boot is checked hard: whoami within the start budget
+        # (G-A3/container-start, enforced), healthy, exactly one andromedad
+        # as the kernel account, its socket where T04 puts it. Only doctor
+        # (T10, #245) and the M1 CLI's missing commands are pending.
         result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for item in ["INIT", "STARTUP", "HEALTH", "PROCESSES", "ACCOUNTS", "STATE_LAYOUT", "WORKSPACE",
+                     "STATELESS", "LISA_VERSION", "RESTART", "STOP"]:
+            self.assertRegex(result.stdout, rf"(?m)^ANDROMEDA_TEST_{item}_OK")
+        self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DAEMON_OK andromedad_uid=950$")
+        self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_STARTUP_OBSERVED form=container seconds=[0-9.]+ "
+                                        r"budget_seconds=5$")
+        self.assertNotIn("_PENDING reason=T06-15", result.stdout)
+        self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 "
+                                        r"pending=RESTART_GENERATION,AUDIT_VERIFY,DOCTOR,STOP_AUDIT$")
+        calls = self.calls()
+        # The socket T04 §4.4 names, checked as a 0666 socket.
+        self.assertTrue(any("/run/andromeda/andromedad.sock" in c and " stat " in f" {c} " for c in calls),
+                        [c for c in calls if "andromedad.sock" in c])
+        # An image that does not start andromedad now fails.
+        self.forget()
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_DAEMON="absent")
+        self.assertEqual(result.returncode, 1, result.stdout)
+
+    def test_boot_while_step_5_waited(self):
+        # The image before T04-7 (#214): init steps 1-4 and the helper, no
+        # andromedad until T06-15 landed, no doctor until T10. What waits is
+        # pending with its reason, never OK, and the run is PARTIAL. Kept on
+        # a copy with WAITING_DAEMON restored (run_waiting): the waiting
+        # machinery stays tested for the next step that waits.
+        result = self.run_waiting("andromeda:cli-amd64")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for item in ["INIT", "PROCESSES", "ACCOUNTS", "STATE_LAYOUT", "WORKSPACE", "STATELESS", "LISA_VERSION",
                      "RESTART", "STOP"]:
@@ -959,6 +1004,8 @@ class ScriptTests(unittest.TestCase):
         # WAITING_DAEMON is still set, but init no longer refuses step 5 for
         # T06-15, or andromedad shows up: the entry has outlived its step, or
         # hides another failure, and the pending items must not stay soft.
+        # Step 5 has landed (T04-7) and the real table is cleared, so this
+        # runs a copy with the entry restored (run_waiting).
         cases = [
             # Step 5 has landed: init starts andromedad.
             ({"FAKE_DAEMON": "present"}, 'step 5 logged: andromeda-init: Started("andromedad", 8)'),
@@ -978,7 +1025,7 @@ class ScriptTests(unittest.TestCase):
         for env, message in cases:
             with self.subTest(env=env):
                 self.forget()
-                result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **env)
+                result = self.run_waiting("andromeda:cli-amd64", **env)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertIn(message, result.stderr)
                 self.assertIn("clear WAITING_DAEMON", result.stderr)
@@ -1159,16 +1206,21 @@ class ContainerStartGateTests(unittest.TestCase):
         self.script = (ROOT / BOOT).read_text()
         self.registry = (ROOT / REGISTRY).read_text()
 
-    def test_container_start_is_not_enforced_while_the_daemon_waits(self):
+    def test_container_start_is_enforced_once_the_daemon_starts(self):
+        # T04-7: andromeda-init starts andromedad, WAITING_DAEMON is cleared,
+        # and the start time the boot test measures is a gate.
+        self.assertEqual(waiting_daemon(self.script), "")
         self.assertIsNone(container_start_problem(self.script, self.registry))
+        part = [p for p in parts(parse(self.registry)) if p["id"] == CONTAINER_START]
+        self.assertTrue(part[0]["enforced"])
 
     def test_the_check(self):
         enforced = re.sub(r'(name = "container-start"\nenforced = )false', r"\1true", self.registry)
-        self.assertNotEqual(enforced, self.registry)
         cleared = re.sub(r"(?m)^WAITING_DAEMON=.*$", "WAITING_DAEMON=''", self.script)
-        self.assertNotEqual(cleared, self.script)
-        if waiting_daemon(self.script):
-            self.assertIn("is enforced, yet", container_start_problem(self.script, enforced))
+        # A script that still waits, as before T04-7: enforcing is refused.
+        waiting = re.sub(r"(?m)^WAITING_DAEMON=.*$", "WAITING_DAEMON=T06-15", self.script)
+        self.assertNotEqual(waiting, cleared)
+        self.assertIn("is enforced, yet", container_start_problem(waiting, enforced))
         self.assertIsNone(container_start_problem(cleared, enforced))
         self.assertIsNone(container_start_problem(cleared.replace("WAITING_DAEMON=''", "WAITING_DAEMON="), enforced))
         with self.assertRaisesRegex(ValueError, "one top-level WAITING_DAEMON"):
