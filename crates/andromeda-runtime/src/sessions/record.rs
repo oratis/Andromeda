@@ -141,6 +141,9 @@ pub enum CloseReason {
     Expired,
     ParentClosed,
     ResignFailed,
+    /// A subagent session without a record for
+    /// `[sessions] subagent_idle_close_seconds` (T03 §4.5).
+    Idle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

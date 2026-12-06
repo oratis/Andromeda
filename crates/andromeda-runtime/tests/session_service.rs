@@ -4,7 +4,7 @@
 #![cfg(unix)]
 #![allow(clippy::needless_pass_by_value)] // JSON fixtures read better by value
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -348,19 +348,29 @@ impl Kernel {
         by: Principal,
         origin: SessionOrigin,
     ) -> Result<SessionId, SessionError> {
-        let view = self
+        let created = self
             .svc
             .create(
                 by,
                 CreateSession {
                     origin,
                     requested_mode: None,
-                    client_ref: Some("lisa:1".into()),
+                    client_ref: None,
                 },
                 now(),
             )
             .await?;
-        Ok(full(&view).id)
+        assert!(created.new);
+        Ok(full(&created.view).id)
+    }
+
+    /// `POST /v2/sessions` with a `client_ref`: the id and whether it is new.
+    async fn create_ref(
+        &self,
+        origin: SessionOrigin,
+        client_ref: &str,
+    ) -> Result<(SessionId, bool), SessionError> {
+        create_ref(&self.svc, origin, client_ref).await
     }
 
     async fn view(&self, id: SessionId) -> andromeda_runtime::sessions::FullView {
@@ -386,6 +396,25 @@ impl Kernel {
             .await
             .unwrap();
     }
+}
+
+async fn create_ref(
+    svc: &SessionService,
+    origin: SessionOrigin,
+    client_ref: &str,
+) -> Result<(SessionId, bool), SessionError> {
+    let created = svc
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin,
+                requested_mode: None,
+                client_ref: Some(client_ref.into()),
+            },
+            now(),
+        )
+        .await?;
+    Ok((full(&created.view).id, created.new))
 }
 
 fn full(view: &SessionView) -> andromeda_runtime::sessions::FullView {
@@ -1217,5 +1246,195 @@ async fn model_calls_and_executions_reserve_before_they_run() {
         k.svc.exec_started(id, CallId::new(), wall, now()).await,
         Err(SessionError::CallNotFound(_))
     ));
+    k.stop().await;
+}
+
+fn minutes(m: i64) -> DateTime<Utc> {
+    now() + TimeDelta::minutes(m)
+}
+
+fn web_taint(reference: &str) -> TaintInput {
+    TaintInput {
+        kind: TaintKind::Web,
+        reference: reference.into(),
+        call: None,
+    }
+}
+
+/// `POST /v2/sessions` is idempotent by `client_ref` while its session is
+/// open, also across a restart; a closed session's reference names a new
+/// session; another origin under an open reference is refused (T03 §4.8).
+#[tokio::test]
+async fn a_client_ref_names_one_open_session_until_it_closes() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, new) = k
+        .create_ref(SessionOrigin::Interactive, "lisa:sess_1")
+        .await
+        .unwrap();
+    assert!(new);
+    assert_eq!(
+        k.create_ref(SessionOrigin::Interactive, "lisa:sess_1")
+            .await
+            .unwrap(),
+        (web, false)
+    );
+    assert_eq!(k.svc.open_sessions().len(), 1);
+    assert!(matches!(
+        k.create_ref(SessionOrigin::Heartbeat, "lisa:sess_1").await,
+        Err(SessionError::ClientRefInUse(r)) if r == "lisa:sess_1"
+    ));
+    // The reference survives a restart with its session.
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert_eq!(
+        k.create_ref(SessionOrigin::Interactive, "lisa:sess_1")
+            .await
+            .unwrap(),
+        (web, false)
+    );
+    // Closed, it is free again.
+    k.svc
+        .close(Principal::Harness, web, None, now())
+        .await
+        .unwrap();
+    let (again, new) = k
+        .create_ref(SessionOrigin::Interactive, "lisa:sess_1")
+        .await
+        .unwrap();
+    assert!(new);
+    assert_ne!(again, web);
+    k.stop().await;
+}
+
+/// Track C's fallback child: shim processes that open the same subagent
+/// reference at once get one child and the parent lends one share (Q14 (b)).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_creates_for_one_client_ref_make_one_child_and_one_allocation() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (parent, _) = k
+        .create_ref(SessionOrigin::Interactive, "lisa:sess_2")
+        .await
+        .unwrap();
+    let mut racers = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let svc = k.svc.clone();
+        racers.spawn(async move { create_ref(&svc, sub(parent), "lisa:sess_2:subagent").await });
+    }
+    let mut ids = Vec::new();
+    while let Some(r) = racers.join_next().await {
+        ids.push(r.unwrap().unwrap());
+    }
+    let child = ids[0].0;
+    assert!(ids.iter().all(|(id, _)| *id == child));
+    assert_eq!(ids.iter().filter(|(_, new)| *new).count(), 1);
+    let held = k.usage.allocations();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].1.child, child);
+    assert_eq!(k.view(parent).await.children, [child]);
+    k.stop().await;
+}
+
+/// A subagent with no record for `subagent_idle_close_seconds` is closed
+/// and gives back what it did not use; one that is still active, or has an
+/// open child, is kept. Its reference then names a new child with a new
+/// share (Track C's fallback cycle, T03 §4.5).
+#[tokio::test]
+async fn an_idle_subagent_is_closed_and_gives_back_its_share() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let parent = k.create(SessionOrigin::Interactive).await.unwrap();
+    let (idle, _) = k
+        .create_ref(sub(parent), "lisa:sess_3:subagent")
+        .await
+        .unwrap();
+    let busy = k.create(sub(parent)).await.unwrap();
+    let middle = k.create(sub(parent)).await.unwrap();
+    let leaf = k.create(sub(middle)).await.unwrap();
+    k.spend(idle, 100).await;
+    for id in [busy, leaf] {
+        k.svc
+            .taint(
+                Principal::Harness,
+                id,
+                vec![web_taint("https://a.test/")],
+                minutes(10),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(k.svc.close_idle(minutes(14)).await.unwrap(), vec![]);
+    // Fifteen minutes after its last record only `idle` qualifies: `busy`
+    // and `leaf` wrote at minute 10, and `middle` still has `leaf`.
+    let closed = k.svc.close_idle(minutes(16)).await.unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].session, idle);
+    assert_eq!(closed[0].reason, CloseReason::Idle);
+    assert_eq!(closed[0].closed_by, Principal::Kernel);
+    assert!(k.svc.open_sessions().contains(&middle));
+    // Its share went back at what it used; the others still hold theirs.
+    assert!(k.usage.allocations().iter().all(|(_, a)| a.child != idle));
+    assert_eq!(k.usage.allocations().len(), 3);
+    // The parent is not a subagent and is never closed for idleness.
+    assert!(k.svc.open_sessions().contains(&parent));
+    // The shim's next command gets a new child with a new share.
+    let (fresh, new) = k
+        .create_ref(sub(parent), "lisa:sess_3:subagent")
+        .await
+        .unwrap();
+    assert!(new);
+    assert_ne!(fresh, idle);
+    // Activity is read back from the logs after a restart.
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let closed: BTreeSet<SessionId> = k
+        .svc
+        .close_idle(minutes(26))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.session)
+        .collect();
+    assert_eq!(closed, BTreeSet::from([busy, leaf, middle, fresh]));
+    assert_eq!(k.usage.allocations(), vec![]);
+    assert_eq!(k.svc.open_sessions(), BTreeSet::from([parent]));
+    // Zero turns it off.
+    let off = SessionConfig {
+        subagent_idle_close_seconds: 0,
+        ..SessionConfig::default()
+    };
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), off).await;
+    let child = k.create(sub(parent)).await.unwrap();
+    assert_eq!(k.svc.close_idle(minutes(10_000)).await.unwrap(), vec![]);
+    assert!(k.svc.open_sessions().contains(&child));
+    k.stop().await;
+}
+
+/// Closing a parent closes its children with it and settles their shares
+/// (Track C requirement 4).
+#[tokio::test]
+async fn closing_a_parent_closes_its_children_and_settles_their_shares() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let parent = k.create(SessionOrigin::Interactive).await.unwrap();
+    let (child, _) = k
+        .create_ref(sub(parent), "lisa:sess_4:subagent")
+        .await
+        .unwrap();
+    k.spend(child, 40).await;
+    let ack = k
+        .svc
+        .close(Principal::Harness, parent, None, now())
+        .await
+        .unwrap();
+    assert_eq!(ack.cascade, [child]);
+    assert_eq!(k.usage.allocations(), vec![]);
+    let c = k.view(child).await;
+    let p = k.view(parent).await;
+    assert_eq!(c.closed.unwrap().reason, CloseReason::ParentClosed);
+    assert_eq!(p.state, "closed");
+    assert_eq!(p.usage, tokens(40));
     k.stop().await;
 }

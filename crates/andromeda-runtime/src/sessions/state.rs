@@ -124,6 +124,9 @@ pub struct SessionState {
     /// never resumed.
     pub seq: u64,
     pub created_at: DateTime<Utc>,
+    /// The time of the last record folded in: what the idle close of
+    /// subagent sessions measures (T03 §4.5).
+    pub active_at: DateTime<Utc>,
     pub created_by: Principal,
     pub origin: SessionOrigin,
     pub requested_mode: Option<PermissionMode>,
@@ -172,6 +175,7 @@ impl SessionState {
             id: rec.session,
             seq: 1,
             created_at: at,
+            active_at: at,
             created_by: rec.created_by,
             origin: rec.origin.clone(),
             requested_mode: rec.requested_mode,
@@ -206,6 +210,7 @@ impl SessionState {
         }
         self.apply_rec(&line.rec, line.ts)?;
         self.seq = line.seq;
+        self.active_at = self.active_at.max(line.ts);
         Ok(())
     }
 
