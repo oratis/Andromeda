@@ -674,6 +674,7 @@ fn the_failure_code_table_is_pinned() {
         ("config_unreadable", 1, 78),
         ("config_permissions", 1, 78),
         ("config_invalid", 1, 78),
+        ("core_dumps_on", 1, 78),
         ("account_missing", 2, 78),
         ("running_as_root", 2, 78),
         ("tool_is_operator", 2, 78),
@@ -687,8 +688,10 @@ fn the_failure_code_table_is_pinned() {
         ("volume_too_new", 4, 65),
         ("insufficient_space", 4, 65),
         ("migration_failed", 4, 65),
+        ("signing_key_invalid", 5, 65),
         ("audit_unwritable", 6, 65),
         ("audit_chain_broken", 6, 65),
+        ("storage_unreadable", 6, 65),
         ("no_usable_generation", 8, 65),
         ("builtin_policy_invalid", 9, 65),
         ("gateway_bind", 10, 69),
@@ -708,7 +711,7 @@ fn an_unregistered_code_cannot_be_reported() {
 }
 
 #[test]
-fn the_binary_checks_and_refuses_a_v2_start_it_cannot_perform_yet() {
+fn the_binary_checks_and_runs_the_v2_startup_sequence() {
     let (dir, file) = config_dir("schema = 1\n[paths]\nhome = \"/nonexistent/andromeda-check\"\n");
     let bin = env!("CARGO_BIN_EXE_andromedad");
     let output = Command::new(bin)
@@ -738,11 +741,20 @@ fn the_binary_checks_and_refuses_a_v2_start_it_cannot_perform_yet() {
         assert!(stderr.contains("\n  fix: "), "{stderr}");
     }
 
+    // Without `--check` the startup sequence runs. This user cannot pass
+    // step 1 (the file is not root's) or step 2 (not the kernel account,
+    // or root), so it refuses with a configuration error either way.
     let output = Command::new(bin)
         .arg("--config")
         .arg(&file)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(64));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--check"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(78), "{stderr}");
+    assert!(
+        stderr.contains("andromedad: startup failed at step 1 (deployment config): ")
+            || stderr.contains("andromedad: startup failed at step 2 (accounts): "),
+        "{stderr}"
+    );
+    assert!(stderr.contains("\n  fix: "), "{stderr}");
 }

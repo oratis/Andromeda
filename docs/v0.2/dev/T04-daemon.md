@@ -44,7 +44,7 @@ VM 形态的 systemd 单元（[T12](./T12-linux-images.md)）。
 | wire DTO 层与 golden 测试 | [`andromeda-taskd/src/wire.rs`](../../../crates/andromeda-daemon/src/wire.rs) | 沿用为全部新端点的规范 |
 | 所有存储调用进 `spawn_blocking` | 同 `lib.rs` | 沿用 |
 | 加固过的 systemd 单元（`DynamicUser` 等） | [`andromeda-taskd.service`](../../../images/linux/vm/rootfs/usr/lib/systemd/system/andromedad.service) | VM 形态改造后沿用，见 T12；容器形态由 `andromeda-init` 取代 |
-| 命令行参数 `--listen`、`--state-dir`、`--auth-token-file`、`--capability-keyring` | [`andromeda-taskd/src/main.rs`](../../../crates/andromeda-daemon/src/main.rs) | 改为读部署配置文件，命令行只留 `--config` 与 `--check`；T04-1 已加入这两个参数，v0.1 参数在 T04-4 切换前保留（§4.2 现状） |
+| 命令行参数 `--listen`、`--state-dir`、`--auth-token-file`、`--capability-keyring` | [`andromeda-taskd/src/main.rs`](../../../crates/andromeda-daemon/src/main.rs) | 改为读部署配置文件，命令行只留 `--config` 与 `--check`；T04-1 已加入这两个参数，T04-4 起 `--config` 不带 `--check` 即执行 v2 启动序列（§4.3 现状）；不带这两个参数时仍启动 v0.1 任务接口，直到 T04-5 把它挂到新端点表上 |
 
 crate 改名为 `andromeda-daemon`，二进制改名为 `andromedad`（步骤见 [T18](./T18-repo-restructure.md)）。
 
@@ -190,6 +190,29 @@ change_ttl_seconds = 86400              # 变更类（F04）
 **关闭**（收到 SIGTERM 或 SIGINT）：停止接受新连接 → 停调度器 → 让进行中的请求在 5 秒内结束 →
 经特权助手向被管进程发 TERM，等待 `stop_grace_seconds` 后 KILL → 写 `daemon.stopping` 并 fsync → 退出。
 会话与信封留在磁盘上，重启后继续有效（姿态摘要变了的信封需要重签，见 T03）。
+
+**现状（T04-4 第一部分）**：[`boot.rs`](../../../crates/andromeda-daemon/src/boot.rs)，测试在 [`tests/boot.rs`](../../../crates/andromeda-daemon/tests/boot.rs)。
+`andromedad --config <文件>`（不带 `--check`）执行第 1–6、9、12 步与关闭；第 7、8、10、11、13、14 步随 T07、T08、T05、T04-6、T04-9 接入，
+在那之前 `daemon.started.data.pending_steps` 列出它们，`GET /v2/health` 的 `status` 至多为 `degraded`（没有姿态，内核不能担保隔离）。
+
+- **第 1 步**：`config::load` 之后把核心转储大小限制设为 0，Linux 上再设进程不可转储（`PR_SET_DUMPABLE`）；做不到时以 `core_dumps_on`（78）拒绝。
+- **第 2 步**：`accounts::resolve` 与 `check_own_uid`，同 `--check`，另加“自己是 `kernel` 账户且不是 root”。
+- **第 3 步**：首次启动时建卷根（0755）与 `kernel/`（0700）；以 `O_NOFOLLOW` 打开 `kernel/.lock`（0600）并取独占锁，取到后把本进程 pid 写进去；
+  取不到时 `instance_running`（75）的说明带持锁者的 pid。之后做与 `--check` 相同的属主与权限检查（锁文件也在其中）。
+- **第 4 步**：T03 `ensure_volume`，错误码取 `MigrationError::code`。
+- **第 5 步**：内核签名密钥是 `kernel/keys/signing.key`：64 个小写十六进制字符加换行，0600，原子写入（临时文件、fsync、rename、fsync 目录）。
+  不存在时生成（种子 = SHA-256(4 个 v4 UUID)，即工作区现有的 CSPRNG）；存在但不是 32 字节种子时以 `signing_key_invalid`（65）拒绝，**不覆盖**。密钥 ID 按 T01 §4.14。
+- **第 6 步**（T03 §4.9.1）：审计按 §4.4.3 打开校验 → 账本 → 会话日志恢复（以审计尾为界）→ 启动写者 → 结算上次留下的预留 → 迁移日志里待审计的 `volume.migrated` →
+  `daemon.started`（同步），`data` 含版本、pid、卷状态、签名密钥 ID 与是否新生成、审计链状态、`recovered{audit_truncated_bytes, ledger_truncated_bytes,
+  ledger_reserves_settled, sessions_recovered, sessions_corrupt, session_records_dropped, sessions_moved_to_closed, session_ghosts}`、`pending_steps`。
+  账本或会话日志打不开（I/O）为 `storage_unreadable`（65）。
+- **第 9 步**：在 T08 的代际可用之前，规则 = 内置规则（`lib/policy/builtin.toml`）+ 第 1 代所取的出厂默认（`lib/defaults/harness/policy/*.toml`，按文件名排序）。
+- **第 12 步**：绑定控制口与只读口（均 0666，按 §4.4 识别），挂上已有处理函数的端点（目前 `GET /v2/health`、`GET /v2/whoami`），其余端点为 404。
+  绑定成功后删除 `logs/startup-failure.json`（完整的第 14 步尚未接入）。
+- **失败**：任一步失败写 `logs/startup-failure.json`（F07 §3.5 的形状，0600，尽力而为；第 1 步失败时布局未知，不写）。`daemon.started` 之后的失败（第 9、12 步）
+  再写 `daemon.stopping{reason:"startup_failed", step, code}`，审计里因此不会有一次没有结束的启动。
+- **关闭**：信号到达后停止接受连接，进行中的请求最多再等 5 秒，然后写 `daemon.stopping{reason:"signal"}`（同步）、flush 并停止写者，最后释放锁。
+- `SessionService` 的启动（第 9 步之后，T03 §4.9.1）随第二部分：它需要签发器（本节第 5 步的密钥）、确认代理端口与内核上下文（姿态）。
 
 ### 4.4 主体识别
 
