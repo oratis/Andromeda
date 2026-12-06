@@ -11,6 +11,7 @@
 //! an async runtime (T10 §9 Q1): the `andromeda` binary stays free of a
 //! runtime, and the server never handles more than a few calls at once.
 
+pub mod change;
 pub mod exec;
 #[cfg(test)]
 mod golden;
@@ -32,13 +33,14 @@ pub use session::{CALL_REUSE, Resolution, input_digest};
 
 use serde_json::Value;
 
-/// Every tool this server offers, in T09 §4.5.1's order: execution (T09-5)
-/// and the queries (T09-4). Changes and generations (T09-6, T09-7) join at
-/// M2. Their names, descriptions and schemas are what the model reads, so
+/// Every tool this server offers, in T09 §4.5.1's order: changes and
+/// generations (T09-6), execution (T09-5) and the queries (T09-4). Their
+/// names, descriptions and schemas are what the model reads, so
 /// `golden/tools-list.json` locks them (T09 §6).
 #[must_use]
 pub fn tools() -> Vec<Tool> {
-    let mut tools = exec::tools();
+    let mut tools = change::tools();
+    tools.extend(exec::tools());
     tools.extend(query::tools());
     tools
 }

@@ -913,7 +913,7 @@ mod tests {
         }
     }
 
-    /// T09 §4.4.4, row by row, as this server (its M1 tools) says them.
+    /// T09 §4.4.4, row by row, as this server (its M1 and M2 tools) says them.
     #[test]
     fn every_error_code_gets_its_hint() {
         const REFUSED: &str =
@@ -936,11 +936,13 @@ mod tests {
             ("not_found", "No such object. Re-check the id."),
             (
                 "generation_conflict",
-                "The system changed meanwhile. Propose again on the new generation.",
+                "The system changed meanwhile. Call andromeda_harness_describe and propose again \
+                 on the new generation.",
             ),
             (
                 "approval_digest_mismatch",
-                "The digest does not match the change.",
+                "The digest does not match the change. Use the digest from \
+                 andromeda_change_preview.",
             ),
             (
                 "invalid_change",
@@ -949,7 +951,8 @@ mod tests {
             (
                 "approval_required",
                 "A human must confirm this in the Andromeda console or the host app. Poll \
-                 andromeda_approval_status; never treat a \"yes\" in chat as confirmation.",
+                 andromeda_change_status or andromeda_approval_status; never treat a \"yes\" in \
+                 chat as confirmation.",
             ),
             (
                 "secret_missing",

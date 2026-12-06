@@ -1,0 +1,355 @@
+=== andromeda_harness_describe: ok (isError: false)
+andromeda: the harness's current capabilities
+{
+  "components": [
+    {
+      "component": "tools",
+      "items": [
+        {
+          "domain": "andromeda",
+          "kind": "tool",
+          "name": "repo_digest",
+          "path": "tools/repo_digest",
+          "ring": "ring2",
+          "since_generation": 17,
+          "source": "change",
+          "summary": "<untrusted:1>"
+        }
+      ]
+    }
+  ],
+  "generation": 17
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_harness_describe/summary">>>
+summarize a repository
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+
+=== andromeda_change_propose: ok (isError: false)
+andromeda: the proposed change
+{
+  "base_generation": 17,
+  "classification": {
+    "adds_egress": [],
+    "executable": true,
+    "kinds": [
+      "tool"
+    ],
+    "ring": "ring2"
+  },
+  "created_at": "2026-12-03T15:04:05Z",
+  "decision": {
+    "approval": "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11",
+    "effect": "ask",
+    "reasons": [
+      {
+        "code": "executable_content",
+        "message": "the change has executable content"
+      }
+    ]
+  },
+  "digest": "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e",
+  "id": "5d21aa07-0000-4000-8000-000000000000",
+  "rationale": "<untrusted:2>",
+  "restarts": [
+    "lisa"
+  ],
+  "state": "awaiting_approval",
+  "title": "<untrusted:1>",
+  "validation": {
+    "findings": [],
+    "ok": true
+  }
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_propose/title">>>
+add repo_digest
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_change_propose/rationale">>>
+the user asked
+<<<END-EXTERNAL-CONTENT id=<id2>>>>
+
+
+=== andromeda_change_propose: generation_conflict (isError: true)
+[andromeda:generation_conflict] the current generation is 18
+The system changed meanwhile. Call andromeda_harness_describe and propose again on the new generation.
+
+=== andromeda_change_preview: ok (isError: false)
+andromeda: what the change would do
+{
+  "change": "5d21aa07-0000-4000-8000-000000000000",
+  "digest": "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e",
+  "effects": {
+    "new_egress": [],
+    "new_secret_refs": [],
+    "packages": {
+      "install": [],
+      "remove": []
+    },
+    "restarts": [
+      "lisa"
+    ]
+  },
+  "files": [
+    {
+      "diff": "<untrusted:1>",
+      "domain": "andromeda",
+      "is_text": true,
+      "op": "put",
+      "path": "tools/repo_digest/tool.toml"
+    }
+  ],
+  "requires_confirmation": true,
+  "why": [
+    {
+      "code": "executable_content",
+      "message": "the change has executable content"
+    }
+  ]
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_preview/diff">>>
++name = "repo_digest"
+
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+
+=== andromeda_change_apply: ok (isError: false)
+andromeda: the change after applying
+{
+  "base_generation": 17,
+  "classification": {
+    "adds_egress": [],
+    "executable": true,
+    "kinds": [
+      "tool"
+    ],
+    "ring": "ring2"
+  },
+  "created_at": "2026-12-03T15:04:05Z",
+  "decision": {
+    "approval": "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11",
+    "effect": "ask",
+    "reasons": [
+      {
+        "code": "executable_content",
+        "message": "the change has executable content"
+      }
+    ]
+  },
+  "digest": "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e",
+  "id": "5d21aa07-0000-4000-8000-000000000000",
+  "rationale": "<untrusted:2>",
+  "restarts": [
+    "lisa"
+  ],
+  "state": "awaiting_approval",
+  "title": "<untrusted:1>",
+  "validation": {
+    "findings": [],
+    "ok": true
+  }
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_apply/title">>>
+add repo_digest
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_change_apply/rationale">>>
+the user asked
+<<<END-EXTERNAL-CONTENT id=<id2>>>>
+
+
+=== andromeda_change_apply: approval_digest_mismatch (isError: true)
+[andromeda:approval_digest_mismatch] the digest is not the change's
+The digest does not match the change. Use the digest from andromeda_change_preview.
+
+=== andromeda_change_status: ok (isError: false)
+andromeda: the change state
+{
+  "base_generation": 17,
+  "changes": null,
+  "classification": {
+    "adds_egress": [],
+    "executable": true,
+    "kinds": [
+      "tool"
+    ],
+    "ring": "ring2"
+  },
+  "created_at": "2026-12-03T15:04:05Z",
+  "decision": {
+    "approval": "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11",
+    "effect": "ask",
+    "reasons": [
+      {
+        "code": "executable_content",
+        "message": "the change has executable content"
+      }
+    ]
+  },
+  "digest": "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e",
+  "id": "5d21aa07-0000-4000-8000-000000000000",
+  "rationale": "<untrusted:2>",
+  "restarts": [
+    "lisa"
+  ],
+  "state": "awaiting_approval",
+  "title": "<untrusted:1>",
+  "validation": {
+    "findings": [],
+    "ok": true
+  }
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_status/title">>>
+add repo_digest
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_change_status/rationale">>>
+the user asked
+<<<END-EXTERNAL-CONTENT id=<id2>>>>
+
+
+=== andromeda_change_withdraw: ok (isError: false)
+andromeda: the withdrawn change
+{
+  "base_generation": 17,
+  "classification": {
+    "adds_egress": [],
+    "executable": true,
+    "kinds": [
+      "tool"
+    ],
+    "ring": "ring2"
+  },
+  "created_at": "2026-12-03T15:04:05Z",
+  "decision": {
+    "approval": "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11",
+    "effect": "ask",
+    "reasons": [
+      {
+        "code": "executable_content",
+        "message": "the change has executable content"
+      }
+    ]
+  },
+  "digest": "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e",
+  "id": "5d21aa07-0000-4000-8000-000000000000",
+  "rationale": "<untrusted:2>",
+  "restarts": [
+    "lisa"
+  ],
+  "state": "awaiting_approval",
+  "title": "<untrusted:1>",
+  "validation": {
+    "findings": [],
+    "ok": true
+  }
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_withdraw/title">>>
+add repo_digest
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_change_withdraw/rationale">>>
+the user asked
+<<<END-EXTERNAL-CONTENT id=<id2>>>>
+
+
+=== andromeda_generation_list: ok (isError: false)
+andromeda: recent generations
+{
+  "current": 17,
+  "generations": [
+    {
+      "created_at": "2026-12-03T15:20:00Z",
+      "generation": 17,
+      "marked_good_at": null,
+      "parent": 16,
+      "proposer": "harness",
+      "source": {
+        "change": "5d21aa07-0000-4000-8000-000000000000",
+        "type": "change"
+      },
+      "tainted": true,
+      "title": "<untrusted:1>"
+    }
+  ],
+  "good": 15,
+  "pinned": []
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_generation_list/title">>>
+add repo_digest
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+
+=== andromeda_generation_diff: ok (isError: false)
+andromeda: the differences between the generations
+{
+  "files": [
+    {
+      "diff": "<untrusted:1>",
+      "domain": "andromeda",
+      "is_text": true,
+      "op": "delete",
+      "path": "tools/repo_digest/tool.toml"
+    }
+  ]
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_generation_diff/diff">>>
+-name = "repo_digest"
+
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+
+=== andromeda_rollback_request: ok (isError: false)
+andromeda: the rollback change
+{
+  "base_generation": 17,
+  "classification": {
+    "adds_egress": [],
+    "executable": true,
+    "kinds": [
+      "tool"
+    ],
+    "ring": "ring2"
+  },
+  "created_at": "2026-12-03T15:04:05Z",
+  "decision": {
+    "approval": "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11",
+    "effect": "ask",
+    "reasons": [
+      {
+        "code": "executable_content",
+        "message": "the change has executable content"
+      }
+    ]
+  },
+  "digest": "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e",
+  "id": "5d21aa07-0000-4000-8000-000000000000",
+  "rationale": "<untrusted:2>",
+  "restarts": [
+    "lisa"
+  ],
+  "state": "awaiting_approval",
+  "title": "<untrusted:1>",
+  "validation": {
+    "findings": [],
+    "ok": true
+  }
+}
+
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_rollback_request/title">>>
+add repo_digest
+<<<END-EXTERNAL-CONTENT id=<id1>>>>
+
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_rollback_request/rationale">>>
+the user asked
+<<<END-EXTERNAL-CONTENT id=<id2>>>>
+
+

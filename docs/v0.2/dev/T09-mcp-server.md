@@ -530,7 +530,7 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
     测试的输入在全部应答写出之后才结束，因为输入结束会取消仍在运行的调用（§4.8）。配置与 CLI 的 `mcp serve` 相同（带执行支持）。
   - 设了 `CI` 时拒绝 `UPDATE_GOLDEN=1`：重写 golden 只能在本地做并经评审。
 - 一致性：`andromeda_mcp::tools()` 是提供的工具表，CLI 的 `mcp serve` 直接用它。测试从本文 §4.5.1 读出总表：M1 的行按顺序与提供的工具（名字与 `readOnlyHint`）逐一相等，
-  M2 的工具在 T09-6、T09-7 之前不提供；每个 schema 在列出 `properties` 的每一层都是 `additionalProperties: false`，不用 `$ref`；工具描述里提到的工具必须已经提供。
+  M2 的工具随 T09-6 提供（见下）；每个 schema 在列出 `properties` 的每一层都是 `additionalProperties: false`，不用 `$ref`；工具描述里提到的工具必须已经提供。
   T09-8 评审后，描述也要一致：§4.5 每个提供的工具 `- 描述：` 后引号里的文字，必须等于 `tools/list` 现在给出的描述；写明“提供某个 M2 工具时加一句”的，
   提供那个工具时渲染出的描述必须在指定位置多出那一句（`descriptions_are_those_of_t09`）。执行工具的文字互相点名而不经过 `refer`，
   测试保证三者同时提供或都不提供、属于同一个里程碑，且 `exec/mod.rs` 不点名它们之外的工具（`the_exec_tools_are_offered_together`）。
@@ -540,6 +540,20 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
 - 尚未：与真实 LISA 客户端的一致性测试（需要固定版本 LISA 的 `node_modules`，随 T11-2）。协议、集成与其余安全项已有 T09-2 至 T09-5 的测试
   （`exact_output_lines_are_locked`、`tokens_never_leave_the_server`、`approval_secrets_are_filtered_from_details`、会话确定的 `session_unresolved` 各例）。
   T09-6、T09-7 的工具落地时，把各自成功与出错的 `TEXT` 加进 golden。
+- 现状（T09-6，[`change/mod.rs`](../../../crates/andromeda-mcp/src/change/mod.rs)）：§4.5.2 的九个工具已提供，排在总表的位置（执行与查询之前），一致性测试改为对照 M1 与 M2 的全部行。
+  - 描述逐字取自 §4.5.2，schema 同上（每层封闭）。`andromeda_models_list` 的描述因此带上“改它们是对 `models/routes.toml` 的变更”一句；
+    `generation_conflict`、`approval_digest_mismatch`、`approval_required` 的提示改用提到 `andromeda_harness_describe`、`andromeda_change_preview`、`andromeda_change_status` 的版本。
+    `references.m1.txt` 不变（只提供 M1 工具时的文字），`references.m2.txt` 增加这些工具的描述；`references()` 只渲染提供的工具的描述。
+  - `andromeda_change_propose`：按 §4.5.2 转换（`content` 编为 base64，`mode` 缺省 `0644`，`delete` 不带 `mode` 与内容），本地检查 `put` 恰有 `content`、`content_b64` 之一、
+    `content_b64` 是合法 base64、单文件 ≤ 2 MiB、请求体 ≤ 8 MiB、操作数 1–256、标题与理由的长度；会话按 §4.3 确定（必需），与 `andromeda_rollback_request` 相同。
+    回滚请求的标题缺省为 `Rollback to generation <to>`，请求体用 `rollback_to`。
+  - `andromeda_change_apply`：请求在后台发出（`CallContext::request_detached`：调用线程持有的 `ControlApi` 句柄交给一个独立线程），至多等 45 秒；
+    到时返回 `{"change","state":"applying","next":"andromeda_change_status"}`，请求继续；按时完成则再取 `GET /v2/changes/{id}` 作为结果。`expected_digest` 必须是 64 位小写十六进制。
+  - 外置：`title`、`rationale`（线上对象与 T08-7 记录里的 `proposal` 都处理）、`harness_describe` 每项的 `summary`、预览与差异的 `files[].diff`（先按 `cap_diffs` 共用预算）。
+    `harness_describe` 给了 `component` 时只保留该组。`andromeda_change_status` 不给 `change` 时列出最近的变更（`limit` 缺省 10）。
+  - 测试：`change/tests.rs`（工具与顺序、操作转换与会话、拒绝的输入不发请求、应用发回摘要、回滚请求、视图的过滤与外置、base64），
+    `golden/change-results.txt` 锁定每个工具成功的 `TEXT` 与 `generation_conflict`、`approval_digest_mismatch` 两种出错；CLI 的 `tests/mcp.rs` 跟着列出新工具。
+  - 尚未：T09-7（代际里声明的工具经 MCP 暴露）。`andromedad` 还没有接上 `/v2/harness`、`/v2/changes`、`/v2/generations`，对真守护进程这些工具今天得到 404。
 
 ## 7. 工作分解
 
