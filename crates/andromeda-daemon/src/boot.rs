@@ -10,7 +10,8 @@
 //! revoked (`gateway::LisaTokens`, step 13's `LisaEnvSource`).
 //! [`Booted::serve`] runs step 12, serves the gateway, runs step 13 (the
 //! supervisor, [`Booted::start_services`], spawning through the helper
-//! link), keeps the helper link and the posture current, and shuts down.
+//! link) and step 14 (the scheduler, [`Booted::start_scheduler`]), keeps
+//! the helper link and the posture current, and shuts down.
 //! Every refusal is a [`StartupFailure`] in the F07 §3.5 shape, also
 //! written to `logs/startup-failure.json` once the layout is known. There
 //! is no path that continues in a weaker configuration.
@@ -19,8 +20,7 @@
 //! 2026-12-06); `daemon.started.data.pending_steps` lists them, so the
 //! audit says what this start did not do:
 //! - the rest of 8, the boot counter, the fallback to `good`, recovery
-//!   and factory updates: Track B (the T08 stack);
-//! - 14, the scheduler: Track A (T04-9).
+//!   and factory updates: Track B (the T08 stack).
 //!
 //! The executor service over the helper (T06-10) is not a step of its
 //! own: `/v2/exec` answers `sandbox_unavailable` until it is wired. After
@@ -66,7 +66,7 @@ use crate::startup::{StartupFailure, Step};
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// The steps this build does not run yet (owners in the module doc).
-pub const PENDING_STEPS: [u8; 2] = [8, 14];
+pub const PENDING_STEPS: [u8; 1] = [8];
 
 /// The file under `kernel/keys/` that holds the kernel's Ed25519 seed.
 pub const SIGNING_KEY_FILE: &str = "signing.key";
@@ -164,6 +164,8 @@ pub struct Booted {
     /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
     /// with no helper or during an emergency stop (T04-6 part 2).
     pub supervisor: Option<Arc<crate::supervisor::Supervisor>>,
+    /// Step 14's scheduler, once [`Booted::serve`] has run it (T04-9).
+    pub scheduler: Option<Arc<crate::scheduler::Scheduler>>,
     /// The generation active at this start (step 8).
     pub generation: GenerationId,
     /// The executor service (T06), once boot step 7 has connected the
@@ -388,6 +390,7 @@ async fn boot_locked(
         },
         model_gateway,
         supervisor: None,
+        scheduler: None,
         generation,
         exec: None,
         posture,
@@ -1550,8 +1553,10 @@ impl Booted {
         // Step 10's listener is served from here on, before step 13
         // starts LISA, whose model requests go through it.
         let gateway = self.model_gateway.serve();
-        // Step 13, once the control socket is bound (LISA connects to it).
+        // Step 13, once the control socket is bound (LISA connects to it),
+        // then step 14.
         self.start_services();
+        self.start_scheduler();
         let (tx, rx) = tokio::sync::watch::channel(false);
         let mut servers = tokio::task::JoinSet::new();
         for (kind, path, listener) in bound {
@@ -1586,6 +1591,10 @@ impl Booted {
         tracing::info!("shutting down");
         let _ = tx.send(true);
         let _ = maintain.await;
+        // No new scheduled run; those running are killed and closed.
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.stop().await;
+        }
         if tokio::time::timeout(SHUTDOWN_GRACE, async {
             while servers.join_next().await.is_some() {}
         })
@@ -1621,21 +1630,67 @@ impl Booted {
         self.start_services_with(Some(link));
     }
 
-    /// [`Booted::start_services`] spawning through `launch` (tests give a
-    /// helper of their own).
-    pub fn start_services_with(&mut self, launch: Option<Arc<dyn crate::supervisor::Launch>>) {
-        use crate::start::{Services, ServicesStart, start_services};
-        // Every mechanism the helper reports it has; without a helper yet,
-        // Landlock and seccomp. Through the link, each spawn requires what
-        // the helper connected at that moment reports instead.
-        let reqs = self.helper.capabilities().map_or(
+    /// Every mechanism the helper reports it has; without a helper yet,
+    /// Landlock and seccomp. Through the link, each spawn requires what the
+    /// helper connected at that moment reports instead.
+    fn requirements(&self) -> andromeda_executor::proto::Requirements {
+        self.helper.capabilities().map_or(
             andromeda_executor::proto::Requirements {
                 landlock: true,
                 seccomp: true,
                 cgroup: false,
             },
             |caps| crate::start::requirements(&caps),
-        );
+        )
+    }
+
+    /// Startup step 14 (T04-9): the current generation's schedules, each
+    /// run spawned through step 7's helper link with a token from steps
+    /// 10–11. It runs during an emergency stop too, skipping every run
+    /// while the stop lasts, so a resume needs nothing from it.
+    pub fn start_scheduler(&mut self) {
+        let link = Arc::new(self.helper.clone()) as Arc<dyn crate::supervisor::Launch>;
+        self.start_scheduler_with(link, Arc::new(crate::scheduler::SystemClock));
+    }
+
+    /// [`Booted::start_scheduler`] with a helper and a clock of the
+    /// caller's (tests).
+    pub fn start_scheduler_with(
+        &mut self,
+        launch: Arc<dyn crate::supervisor::Launch>,
+        clock: Arc<dyn crate::scheduler::Clock>,
+    ) {
+        let Some(sessions) = self.session_service.clone() else {
+            tracing::error!("no session service: step 14 runs no schedule");
+            return;
+        };
+        let loaded = crate::scheduler::load(&self.paths);
+        let cfg =
+            crate::supervisor::SupervisorConfig::from_config(&self.config.supervisor, &self.paths);
+        let runner = crate::scheduler::Runner {
+            paths: self.paths.clone(),
+            sessions,
+            runs: Arc::clone(&self.gateway_start.runs),
+            launch,
+            stopped: Arc::clone(&self.stopped),
+            basic: crate::supervisor::BasicRequests {
+                path: "/usr/local/bin:/usr/bin:/bin".into(),
+                network: andromeda_core::NetworkNeed::GatewayOnly,
+                require: self.requirements(),
+            },
+            logs_dir: self.paths.logs_dir(),
+            log_max_bytes: cfg.log_max_bytes,
+            log_keep: cfg.log_keep,
+            clock,
+        };
+        self.scheduler = Some(crate::scheduler::Scheduler::start(runner, loaded));
+    }
+
+    /// [`Booted::start_services`] spawning through `launch` (tests give a
+    /// helper of their own).
+    pub fn start_services_with(&mut self, launch: Option<Arc<dyn crate::supervisor::Launch>>) {
+        use crate::start::{Services, ServicesStart, start_services};
+        let reqs = self.requirements();
         let logs = self.paths.logs_dir();
         let started = start_services(&ServicesStart {
             paths: &self.paths,

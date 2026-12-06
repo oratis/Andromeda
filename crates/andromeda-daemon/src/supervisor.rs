@@ -1374,8 +1374,9 @@ async fn http_ok(url: &str) -> bool {
     head.starts_with(b"HTTP/1.") && matches!(head[9], b'2' | b'3')
 }
 
-/// `logs/<service>.log`, rotated at a size with a number of old files kept.
-struct LogFile {
+/// `logs/<service>.log`, rotated at a size with a number of old files kept
+/// (the scheduler's runs use it too).
+pub(crate) struct LogFile {
     path: PathBuf,
     file: Option<File>,
     size: u64,
@@ -1385,22 +1386,42 @@ struct LogFile {
 
 impl LogFile {
     fn new(path: PathBuf, cfg: &SupervisorConfig) -> Self {
+        Self::with_limits(path, cfg.log_max_bytes, cfg.log_keep)
+    }
+
+    pub(crate) fn with_limits(path: PathBuf, max: u64, keep: usize) -> Self {
         Self {
             path,
             file: None,
             size: 0,
-            max: cfg.log_max_bytes,
-            keep: cfg.log_keep,
+            max,
+            keep,
         }
     }
 
     fn open(&mut self) -> std::io::Result<&mut File> {
         if self.file.is_none() {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o640)
-                .open(&self.path)?;
+            let open = || {
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o640)
+                    .open(&self.path)
+            };
+            let file = match open() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // `logs/` not made yet: 0750, as step 1 makes it.
+                    if let Some(dir) = self.path.parent() {
+                        std::os::unix::fs::DirBuilderExt::mode(
+                            fs::DirBuilder::new().recursive(true),
+                            0o750,
+                        )
+                        .create(dir)?;
+                    }
+                    open()?
+                }
+                other => other?,
+            };
             self.size = file.metadata()?.len();
             self.file = Some(file);
         }
@@ -1425,7 +1446,7 @@ impl LogFile {
     }
 
     /// Best effort: a log that cannot be written never stops the service.
-    fn write(&mut self, bytes: &[u8]) {
+    pub(crate) fn write(&mut self, bytes: &[u8]) {
         let result = (|| {
             let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             if self.size > 0 && self.size.saturating_add(len) > self.max {
