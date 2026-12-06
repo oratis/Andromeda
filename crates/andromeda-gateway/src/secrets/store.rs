@@ -326,7 +326,6 @@ impl SecretStore {
         Ok(true)
     }
 
-    /// The value, for the upstream authentication header and the scan.
     /// Whether any stored value appears in `bytes` (an upstream error body
     /// that echoes a key, T05 §4.6.5). Values shorter than 8 bytes are not
     /// looked for: they would match by chance.
@@ -338,6 +337,7 @@ impl SecretStore {
         })
     }
 
+    /// The value, for the upstream authentication header and the scan.
     pub(crate) fn value(&self, name: &SecretName) -> Option<Arc<SecretValue>> {
         self.read().get(name).map(|entry| Arc::clone(&entry.value))
     }

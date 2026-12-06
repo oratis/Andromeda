@@ -28,6 +28,20 @@ use tokio::net::{TcpListener, TcpStream};
 
 const ANTHROPIC_KEY: &str = "sk-ant-ANDROMEDA-CANARY-0123456789abcdef";
 const OPENAI_KEY: &str = "sk-oai-ANDROMEDA-CANARY-0123456789abcdef";
+const GEMINI_KEY: &str = "AIza-ANDROMEDA-CANARY-0123456789abcdef";
+/// Test-only scenarios: an error that echoes the key, and an oversized one.
+const EXTRA_SCENARIOS: [(&str, &str); 2] = [
+    (
+        "live_error_echo.toml",
+        "schema = 1\nname = \"live_error_echo\"\ndescription = \"500 echoing the key\"\n\
+         [[turn]]\n[turn.respond]\nstatus = 500\necho_auth = true\n",
+    ),
+    (
+        "live_big_error.toml",
+        "schema = 1\nname = \"live_big_error\"\ndescription = \"a 100 KB 500\"\n\
+         [[turn]]\n[turn.respond]\nstatus = 500\nbody_bytes = 100000\n",
+    ),
+];
 const PEER: u32 = 1001;
 
 /// Maps every name to `127.0.0.1` on the asked port, counting lookups (one
@@ -80,6 +94,16 @@ secret = "openai_api_key"
 auth = {{ header = "authorization", value = "Bearer {{secret}}" }}
 
 [[provider]]
+id = "gemini"
+display_name = "Gemini"
+family = "gemini"
+base_url = "https://generativelanguage.googleapis.com:{mock_port}"
+network = "{network}"
+secret = "gemini_api_key"
+auth = {{ header = "x-goog-api-key", value = "{{secret}}" }}
+models = ["gemini-*"]
+
+[[provider]]
 id = "stall"
 display_name = "Stall"
 family = "openai"
@@ -103,6 +127,8 @@ struct Harness {
     token: String,
     mock: Arc<Mock>,
     resolver: Arc<Loopback>,
+    upstream: Arc<Upstream>,
+    models: Arc<andromeda_gateway::registry::CompiledModels>,
     _dir: tempfile::TempDir,
 }
 
@@ -124,11 +150,18 @@ async fn start_with(
     let ca = dir.path().join("ca.pem");
     std::fs::write(&ca, &pki.ca_pem).unwrap();
     let keys = Mock::parse_keys(&format!(
-        "schema = 1\n[keys]\n\"api.anthropic.com\" = \"{ANTHROPIC_KEY}\"\n\"api.openai.com\" = \"{OPENAI_KEY}\"\n"
+        "schema = 1\n[keys]\n\"api.anthropic.com\" = \"{ANTHROPIC_KEY}\"\n\"api.openai.com\" = \"{OPENAI_KEY}\"\n\"generativelanguage.googleapis.com\" = \"{GEMINI_KEY}\"\n"
     ))
     .unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/mock-upstream/scenarios");
-    let mock = Mock::new(scenario::load_dir(&root).unwrap(), keys);
+    let mut scenarios = scenario::load_dir(&root).unwrap();
+    let extra = dir.path().join("scenarios");
+    std::fs::create_dir_all(&extra).unwrap();
+    for (file, text) in EXTRA_SCENARIOS {
+        std::fs::write(extra.join(file), text).unwrap();
+    }
+    scenarios.extend(scenario::load_dir(&extra).unwrap());
+    let mock = Mock::new(scenarios, keys);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mock_port = listener.local_addr().unwrap().port();
     let app = upstream(Arc::clone(&mock));
@@ -147,6 +180,7 @@ async fn start_with(
     for (name, value) in [
         ("anthropic_api_key", ANTHROPIC_KEY),
         ("openai_api_key", OPENAI_KEY),
+        ("gemini_api_key", GEMINI_KEY),
     ] {
         secrets
             .put(
@@ -177,13 +211,15 @@ async fn start_with(
     if let Some(taps) = taps {
         forward = forward.with_taps(taps);
     }
+    let forward = Arc::new(forward);
+    let models = Arc::new(models);
     let gateway = Gateway::new(GatewayParts {
         config,
-        models: Arc::new(models),
+        models: Arc::clone(&models),
         tokens: Arc::new(tokens),
         secrets,
         peer: Some(Arc::new(FixedPeer)),
-        forward: Arc::new(forward) as Arc<dyn Forward>,
+        forward: Arc::clone(&forward) as Arc<dyn Forward>,
         handoff: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -194,6 +230,8 @@ async fn start_with(
         token,
         mock,
         resolver,
+        upstream: forward,
+        models,
         _dir: dir,
     }
 }
@@ -550,12 +588,17 @@ async fn a_stalled_stream_is_cut() {
 #[derive(Default)]
 struct Seen {
     bytes: usize,
+    statuses: Vec<u16>,
     outcomes: Vec<Outcome>,
 }
 
 struct Recording(Arc<std::sync::Mutex<Seen>>);
 
 impl Tap for Recording {
+    fn status(&mut self, status: u16) {
+        self.0.lock().unwrap().statuses.push(status);
+    }
+
     fn observe(&mut self, frame: &[u8]) {
         self.0.lock().unwrap().bytes += frame.len();
     }
@@ -589,4 +632,227 @@ async fn the_tap_sees_every_frame_and_the_outcome() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.bytes, reply.body.len());
     assert_eq!(seen.outcomes, [Outcome::Complete]);
+}
+
+fn recording() -> (Arc<std::sync::Mutex<Seen>>, Arc<TapFactory>) {
+    let seen = Arc::new(std::sync::Mutex::new(Seen::default()));
+    let shared = Arc::clone(&seen);
+    let taps: Arc<TapFactory> =
+        Arc::new(move |_| Box::new(Recording(Arc::clone(&shared))) as Box<dyn Tap>);
+    (seen, taps)
+}
+
+fn take(seen: &std::sync::Mutex<Seen>) -> Seen {
+    std::mem::take(&mut *seen.lock().unwrap())
+}
+
+/// #192 review: `finish` runs once on every path: a non-streamed answer
+/// (which hyper stops polling after its last frame) is `Complete`; so are
+/// a redirect and an auth refusal, with their status; a silent provider is
+/// `TimedOut`; a client that leaves mid-stream is `ClientAborted`.
+#[tokio::test]
+async fn every_response_finishes_its_tap_once() {
+    let (seen, taps) = recording();
+    let config = GatewayConfig {
+        first_byte_timeout_seconds: 1,
+        ..GatewayConfig::default()
+    };
+    let harness = start_with("local", None, config, Some(taps)).await;
+    let anthropic = [
+        ("x-api-key", harness.token.as_str()),
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    for (scenario, status) in [
+        ("smoke", 200),
+        ("upstream_redirect", 307),
+        ("upstream_auth_echo", 401),
+    ] {
+        let model = format!("claude-mock-{scenario}");
+        send(
+            harness.address,
+            "/anthropic/v1/messages",
+            &anthropic,
+            &anthropic_body(&model, false),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let seen = take(&seen);
+        assert_eq!(
+            (seen.statuses, seen.outcomes),
+            (vec![status], vec![Outcome::Complete]),
+            "{scenario}"
+        );
+    }
+    let bearer = format!("Bearer {}", harness.token);
+    let openai = [
+        ("authorization", bearer.as_str()),
+        ("content-type", "application/json"),
+    ];
+    let reply = send(
+        harness.address,
+        "/compat/stall/chat/completions",
+        &openai,
+        r#"{"model":"m","messages":[]}"#,
+    )
+    .await;
+    assert_eq!(reply.status, 504);
+    assert_eq!(take(&seen).outcomes, [Outcome::TimedOut]);
+
+    // The trickle provider sends one chunk and then nothing: read it, leave.
+    let mut stream = TcpStream::connect(harness.address).await.unwrap();
+    let body = r#"{"model":"m","stream":true,"messages":[]}"#;
+    stream
+        .write_all(
+            format!(
+                "POST /compat/trickle/chat/completions HTTP/1.1\r\nhost: x\r\n\
+                 authorization: {bearer}\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut buf = vec![0_u8; 4096];
+    let mut got = String::new();
+    while !got.contains("hello") {
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(n > 0);
+        got.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    drop(stream);
+    let since = std::time::Instant::now();
+    while take_outcomes_len(&seen) == 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(5),
+            "the tap never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(take(&seen).outcomes, [Outcome::ClientAborted]);
+
+    // Refused before anything is sent: `NotSent`.
+    let (seen, taps) = recording();
+    let public = start_with("public", None, GatewayConfig::default(), Some(taps)).await;
+    let key = [
+        ("x-api-key", public.token.as_str()),
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    let reply = send(
+        public.address,
+        "/anthropic/v1/messages",
+        &key,
+        &anthropic_body("claude-mock-smoke", false),
+    )
+    .await;
+    assert_eq!(reply.status, 502);
+    assert_eq!(take(&seen).outcomes, [Outcome::NotSent]);
+}
+
+fn take_outcomes_len(seen: &std::sync::Mutex<Seen>) -> usize {
+    seen.lock().unwrap().outcomes.len()
+}
+
+/// #192 review: an error body that echoes the key is replaced end to end; a
+/// long error body is cut to 64 KiB, not dropped.
+#[tokio::test]
+async fn error_bodies_never_carry_a_key_and_are_cut() {
+    let harness = start("local", None, GatewayConfig::default()).await;
+    let headers = [
+        ("x-api-key", harness.token.as_str()),
+        ("content-type", "application/json"),
+        ("anthropic-version", "2023-06-01"),
+    ];
+    let echoed = send(
+        harness.address,
+        "/anthropic/v1/messages",
+        &headers,
+        &anthropic_body("claude-mock-live_error_echo", false),
+    )
+    .await;
+    assert_eq!(echoed.status, 500);
+    assert_eq!(json(&echoed.body)["error"], "upstream_error");
+    assert!(!echoed.body.contains(ANTHROPIC_KEY));
+    let big = send(
+        harness.address,
+        "/anthropic/v1/messages",
+        &headers,
+        &anthropic_body("claude-mock-live_big_error", false),
+    )
+    .await;
+    assert_eq!(big.status, 500);
+    assert_eq!(big.body.len(), 64 * 1024, "cut, not emptied");
+}
+
+/// #192 review: Gemini's `?key=<token>` never reaches the provider; the
+/// stored key does, in its header.
+#[tokio::test]
+async fn the_gemini_query_key_stays_at_the_gateway() {
+    let harness = start("local", None, GatewayConfig::default()).await;
+    let reply = send(
+        harness.address,
+        &format!(
+            "/gemini/v1beta/models/gemini-mock-smoke:generateContent?key={}",
+            harness.token
+        ),
+        &[("content-type", "application/json")],
+        r#"{"contents":[{"role":"user","parts":[{"text":"ping"}]}]}"#,
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let request = harness.mock.requests().pop().unwrap();
+    assert!(request.auth.as_ref().unwrap().ok, "{request:?}");
+    assert!(request.gateway_token_hits.is_empty(), "{request:?}");
+    assert!(
+        request.query.iter().all(|pair| !pair.starts_with("key=")),
+        "{request:?}"
+    );
+}
+
+/// #192 review: behind G8, the forwarder itself refuses a disabled
+/// provider, so its key never leaves even if admission is bypassed.
+#[tokio::test]
+async fn the_forwarder_refuses_a_disabled_provider() {
+    use andromeda_gateway::proxy::body::Prepared;
+    use andromeda_gateway::proxy::route::parse_target;
+
+    let harness = start("local", None, GatewayConfig::default()).await;
+    let target =
+        parse_target("POST", "/anthropic/v1/messages", harness.models.providers()).unwrap();
+    let mut provider = harness
+        .models
+        .providers()
+        .get(&andromeda_core::ProviderId::new("anthropic").unwrap())
+        .unwrap()
+        .clone();
+    provider.enabled = false;
+    let quota = Arc::new(tokio::sync::Semaphore::new(1))
+        .acquire_owned()
+        .await
+        .unwrap();
+    let admitted = andromeda_gateway::proxy::Admitted {
+        target,
+        provider,
+        prepared: Prepared {
+            provider: andromeda_core::ProviderId::new("anthropic").unwrap(),
+            family: andromeda_gateway::registry::Family::Anthropic,
+            model: Some("claude-mock-smoke".into()),
+            stream: false,
+            body: anthropic_body("claude-mock-smoke", false).into_bytes(),
+        },
+        token: andromeda_gateway::TokenMatch {
+            id: uuid::Uuid::new_v4(),
+            label: TokenLabel::Lisa,
+            uid: None,
+            budget: None,
+        },
+        headers: http::HeaderMap::new(),
+        remote: "127.0.0.1:1".parse().unwrap(),
+        quota,
+    };
+    let response = harness.upstream.forward(admitted).await;
+    assert_eq!(response.status(), 422);
+    assert!(harness.mock.requests().is_empty(), "nothing was sent");
 }

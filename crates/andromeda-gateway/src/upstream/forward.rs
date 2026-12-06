@@ -8,28 +8,68 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use http::header::{self, HeaderValue};
+use bytes::{Bytes, BytesMut};
+use http::header::{self, HeaderMap, HeaderValue};
 use http::{Method as HttpMethod, Request, Response, StatusCode, Uri};
-use http_body_util::{BodyExt as _, Full, Limited};
+use http_body_util::{BodyExt as _, Full};
+use hyper::body::Incoming;
 use tokio::time::Instant;
 
-use super::body::{NoTap, Streamed, Tap};
+use super::body::{NoTap, Outcome, Streamed, Tap};
 use super::client::{Client, ConnectError};
 use super::headers::{request_headers, response_headers};
 use super::resolve::NoAddress;
 use crate::config::GatewayConfig;
 use crate::proxy::refusal::Refusal;
-use crate::proxy::route::Method;
+use crate::proxy::route::{Method, Target};
 use crate::proxy::{Admitted, Forward, GatewayBody, refusal_response};
+use crate::registry::Provider;
 use crate::registry::url::Scheme;
 use crate::secrets::SecretStore;
+use crate::token::TokenMatch;
 
 /// How much of an error body is kept (and scanned for keys).
 const ERROR_BODY_BYTES: usize = 64 * 1024;
 
+/// What a tap is told about its request: no headers and no body.
+pub struct TapRequest<'a> {
+    pub provider: &'a Provider,
+    pub target: &'a Target,
+    pub model: Option<&'a str>,
+    pub stream: bool,
+    pub token: &'a TokenMatch,
+}
+
 /// Makes the tap of a response (T05-9 supplies the usage extractor).
-pub type TapFactory = dyn Fn(&Admitted) -> Box<dyn Tap> + Send + Sync;
+pub type TapFactory = dyn Fn(&TapRequest<'_>) -> Box<dyn Tap> + Send + Sync;
+
+/// A tap that has not been handed to a body yet. Whatever path ends the
+/// exchange, `finish` runs exactly once: explicitly, or on drop with the
+/// outcome the exchange had reached.
+struct Pending {
+    tap: Option<Box<dyn Tap>>,
+    on_drop: Outcome,
+}
+
+impl Pending {
+    fn finish(mut self, outcome: Outcome) {
+        if let Some(mut tap) = self.tap.take() {
+            tap.finish(outcome);
+        }
+    }
+
+    fn into_tap(mut self) -> Box<dyn Tap> {
+        self.tap.take().unwrap_or_else(|| Box::new(NoTap))
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(mut tap) = self.tap.take() {
+            tap.finish(self.on_drop);
+        }
+    }
+}
 
 /// The upstream side of the gateway.
 pub struct Upstream {
@@ -46,7 +86,7 @@ impl Upstream {
             client,
             secrets,
             config,
-            taps: Arc::new(|_: &Admitted| Box::new(NoTap) as Box<dyn Tap>),
+            taps: Arc::new(|_: &TapRequest<'_>| Box::new(NoTap) as Box<dyn Tap>),
         }
     }
 
@@ -56,9 +96,104 @@ impl Upstream {
         self
     }
 
-    async fn exchange(&self, admitted: Admitted) -> Result<Response<GatewayBody>, Refusal> {
-        let tap = (self.taps)(&admitted);
+    async fn exchange(&self, mut admitted: Admitted) -> Result<Response<GatewayBody>, Refusal> {
+        let mut pending = Pending {
+            tap: Some((self.taps)(&TapRequest {
+                provider: &admitted.provider,
+                target: &admitted.target,
+                model: admitted.prepared.model.as_deref(),
+                stream: admitted.prepared.stream,
+                token: &admitted.token,
+            })),
+            on_drop: Outcome::NotSent,
+        };
+        let provider = admitted.provider.clone();
+        let request = self.request_for(&mut admitted)?;
+        let deadline = Instant::now() + self.total_time(&provider);
+        let first_byte = Duration::from_secs(self.config.first_byte_timeout_seconds);
+        // From here the request may have reached the provider.
+        pending.on_drop = Outcome::ClientAborted;
+        let sent = tokio::time::timeout_at(
+            deadline.min(Instant::now() + first_byte),
+            self.client.send(&provider, request),
+        )
+        .await;
+        let response = match sent {
+            Err(_) => {
+                pending.finish(Outcome::TimedOut);
+                return Err(Refusal::new(
+                    504,
+                    "upstream_timeout",
+                    format!("{} did not answer in time", provider.id),
+                ));
+            }
+            Ok(Err(error)) => {
+                pending.finish(Outcome::NotSent);
+                return Err(connect_refusal(&error, provider.id.as_str()));
+            }
+            Ok(Ok(response)) => response,
+        };
+        // The request body has been written: its memory share goes back.
+        drop(admitted);
+
+        let status = response.status();
+        if let Some(tap) = pending.tap.as_mut() {
+            tap.status(status.as_u16());
+        }
+        if status.is_redirection() {
+            pending.finish(Outcome::Complete);
+            // Never followed, never passed on: the client would carry its
+            // token to wherever `location` points (T05 §4.6.5).
+            return Err(unavailable(
+                "upstream_redirect",
+                format!("{} answered with a redirect", provider.id),
+            ));
+        }
+        let (parts, body) = response.into_parts();
+        let headers = self.response_headers(&parts.headers);
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            pending.finish(Outcome::Complete);
+            // The provider's text may echo part of the key (T05 §4.9).
+            return Err(Refusal::new(
+                status.as_u16(),
+                "upstream_auth_failed",
+                format!(
+                    "{} refused the stored API key; check it with `andromeda keys test {}`",
+                    provider.id, provider.id
+                ),
+            ));
+        }
+        let idle = Duration::from_secs(self.config.idle_timeout_seconds);
+        if !status.is_success() {
+            let Some(bytes) = read_error_body(body, idle, deadline).await else {
+                pending.finish(Outcome::TimedOut);
+                return Err(Refusal::new(
+                    504,
+                    "upstream_timeout",
+                    format!("{} stopped sending its error", provider.id),
+                ));
+            };
+            pending.finish(Outcome::Complete);
+            return Ok(self.error_reply(&provider, status, headers, bytes));
+        }
+        let mut reply =
+            Response::new(Streamed::new(body, pending.into_tap(), idle, deadline).boxed());
+        *reply.status_mut() = status;
+        *reply.headers_mut() = headers;
+        Ok(reply)
+    }
+
+    /// The upstream request, after the checks that guard the key: the
+    /// provider is enabled (a second line behind G8) and its key is stored.
+    fn request_for(&self, admitted: &mut Admitted) -> Result<Request<Full<Bytes>>, Refusal> {
         let provider = &admitted.provider;
+        if !provider.enabled {
+            return Err(Refusal::new(
+                422,
+                "provider_unknown",
+                format!("provider {} is disabled", provider.id),
+            ));
+        }
         let secret = match &provider.secret {
             Some(name) => Some(self.secrets.value(name).ok_or_else(|| {
                 // Deleted between G9 and here.
@@ -70,84 +205,84 @@ impl Upstream {
             })?),
             None => None,
         };
-        let request = upstream_request(&admitted, secret.as_deref())?;
-        drop(secret);
-        let total = Duration::from_secs(
+        upstream_request(admitted, secret.as_deref())
+    }
+
+    /// The whole response's time: the gateway's, or the provider's own if
+    /// that is shorter.
+    fn total_time(&self, provider: &Provider) -> Duration {
+        Duration::from_secs(
             provider
                 .limits
                 .total_timeout_seconds
                 .map_or(self.config.total_timeout_seconds, |own| {
                     own.min(self.config.total_timeout_seconds)
                 }),
-        );
-        let deadline = Instant::now() + total;
-        let first_byte = Duration::from_secs(self.config.first_byte_timeout_seconds);
-        let sent = tokio::time::timeout_at(
-            deadline.min(Instant::now() + first_byte),
-            self.client.send(provider, request),
         )
-        .await;
-        let response = match sent {
-            Err(_) => {
-                return Err(Refusal::new(
-                    504,
-                    "upstream_timeout",
-                    format!("{} did not answer in time", provider.id),
-                ));
-            }
-            Ok(Err(error)) => return Err(connect_refusal(&error, provider.id.as_str())),
-            Ok(Ok(response)) => response,
-        };
-        // The request body has been written: its memory share goes back.
-        drop(admitted.quota);
+    }
 
-        let status = response.status();
-        if status.is_redirection() {
-            // Never followed, never passed on: the client would carry its
-            // token to wherever `location` points (T05 §4.6.5).
-            return Err(unavailable(
-                "upstream_redirect",
-                format!("{} answered with a redirect", provider.id),
-            ));
-        }
-        let (parts, body) = response.into_parts();
-        let mut headers = response_headers(&parts.headers);
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-            // The provider's text may echo part of the key (T05 §4.9).
-            let refusal = Refusal::new(
-                status.as_u16(),
-                "upstream_auth_failed",
-                format!(
-                    "{} refused the stored API key; check it with `andromeda keys test {}`",
-                    provider.id, provider.id
-                ),
-            );
-            return Err(refusal);
-        }
-        if !status.is_success() {
-            let bytes = Limited::new(body, ERROR_BODY_BYTES)
-                .collect()
-                .await
-                .map(http_body_util::Collected::to_bytes)
-                .unwrap_or_default();
-            if self.secrets.appears_in(&bytes) {
-                return Err(Refusal::new(
-                    status.as_u16(),
-                    "upstream_error",
-                    format!("{} answered HTTP {}", provider.id, status.as_u16()),
-                ));
+    /// The provider's response headers without hop-by-hop and steering ones
+    /// (T05 §4.6.5), and without any whose value holds a stored key.
+    fn response_headers(&self, upstream: &HeaderMap) -> HeaderMap {
+        let mut out = HeaderMap::new();
+        for (name, value) in &response_headers(upstream) {
+            if !self.secrets.appears_in(value.as_bytes()) {
+                out.append(name.clone(), value.clone());
             }
-            headers.remove(header::CONTENT_LENGTH);
-            let mut reply = Response::new(Full::new(bytes).map_err(|never| match never {}).boxed());
-            *reply.status_mut() = status;
-            *reply.headers_mut() = headers;
-            return Ok(reply);
         }
-        let idle = Duration::from_secs(self.config.idle_timeout_seconds);
-        let mut reply = Response::new(Streamed::new(body, tap, idle, deadline).boxed());
+        out
+    }
+
+    /// A non-2xx answer: its first 64 KiB, passed on unless it echoes a key
+    /// or is compressed (and so cannot be checked), in which case the
+    /// gateway's own `upstream_error` replaces it.
+    fn error_reply(
+        &self,
+        provider: &Provider,
+        status: StatusCode,
+        mut headers: HeaderMap,
+        bytes: Bytes,
+    ) -> Response<GatewayBody> {
+        let compressed = headers
+            .get_all(header::CONTENT_ENCODING)
+            .iter()
+            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"));
+        if compressed || self.secrets.appears_in(&bytes) {
+            let mut reply = refusal_response(&Refusal::new(
+                status.as_u16(),
+                "upstream_error",
+                format!("{} answered HTTP {}", provider.id, status.as_u16()),
+            ));
+            *reply.status_mut() = status;
+            return reply;
+        }
+        headers.remove(header::CONTENT_LENGTH);
+        let mut reply = Response::new(Full::new(bytes).map_err(|never| match never {}).boxed());
         *reply.status_mut() = status;
         *reply.headers_mut() = headers;
-        Ok(reply)
+        reply
+    }
+}
+
+/// Reads at most [`ERROR_BODY_BYTES`] of an error body, cutting the rest;
+/// `None` when the provider stops sending (idle gap or total deadline).
+async fn read_error_body(mut body: Incoming, idle: Duration, deadline: Instant) -> Option<Bytes> {
+    let mut kept = BytesMut::new();
+    loop {
+        let next = tokio::time::timeout_at(deadline.min(Instant::now() + idle), body.frame()).await;
+        match next {
+            Err(_) => return None,
+            Ok(None | Some(Err(_))) => return Some(kept.freeze()),
+            Ok(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let room = ERROR_BODY_BYTES - kept.len();
+                    kept.extend_from_slice(&data[..data.len().min(room)]);
+                    if kept.len() == ERROR_BODY_BYTES {
+                        return Some(kept.freeze());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -175,7 +310,7 @@ impl Forward for Upstream {
 /// The request to the provider: its base path and the allowed suffix and
 /// query, the rewritten headers, and the (possibly `_auto`-rewritten) body.
 fn upstream_request(
-    admitted: &Admitted,
+    admitted: &mut Admitted,
     secret: Option<&crate::secrets::SecretValue>,
 ) -> Result<Request<Full<Bytes>>, Refusal> {
     let provider = &admitted.provider;
@@ -193,7 +328,9 @@ fn upstream_request(
     let uri: Uri = path
         .parse()
         .map_err(|_| unavailable("bad_uri", "the upstream path is not a URI"))?;
-    let mut request = Request::new(Full::new(Bytes::from(admitted.prepared.body.clone())));
+    // Moved, not copied: one copy of the body is all the quota counts.
+    let body = std::mem::take(&mut admitted.prepared.body);
+    let mut request = Request::new(Full::new(Bytes::from(body)));
     *request.method_mut() = match admitted.target.method {
         Method::Get => HttpMethod::GET,
         Method::Post => HttpMethod::POST,

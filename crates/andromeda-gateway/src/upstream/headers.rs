@@ -105,12 +105,21 @@ fn visible(bytes: &[u8]) -> Option<HeaderValue> {
         .flatten()
 }
 
-/// The provider's response headers without the dropped ones.
+/// The provider's response headers without the dropped ones, nor any the
+/// provider's `connection` header names (hop-by-hop by declaration).
 #[must_use]
 pub fn response_headers(upstream: &HeaderMap) -> HeaderMap {
+    let declared: Vec<String> = upstream
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect();
     let mut out = HeaderMap::new();
     for (name, value) in upstream {
-        if !DROPPED_RESPONSE.contains(&name.as_str()) {
+        let name_text = name.as_str();
+        if !DROPPED_RESPONSE.contains(&name_text) && !declared.iter().any(|d| d == name_text) {
             out.append(name.clone(), value.clone());
         }
     }
@@ -197,6 +206,8 @@ mod tests {
             ("transfer-encoding", "chunked"),
             ("content-type", "text/event-stream"),
             ("request-id", "req_1"),
+            ("connection", "x-internal-route"),
+            ("x-internal-route", "pod-7"),
         ] {
             upstream.append(name, HeaderValue::from_static(value));
         }

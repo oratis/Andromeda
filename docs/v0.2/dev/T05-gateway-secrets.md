@@ -700,17 +700,24 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
   每个地址都连不上（含 TLS 失败、证书不受信任）→ 502（`reason = "connect_failed"`）。连接含握手受 `connect_timeout_seconds` 限制，逐个地址尝试。
 - **连接池**：按（协议, 主机, 端口, 类别）各至多 4 条空闲连接，空闲 90 秒丢弃；响应体读完后连接才回池，中途放弃的连接关闭。池里的连接已经断开、而请求**还没写出**
   （hyper 的 `try_send_request` 把请求交还）时换一条新连接重发一次；请求可能已写出时从不重发。
-- **头**：按 §4.6.5 的白名单转发；`host` 设为注册表里的主机（非默认端口时带端口）；`accept-encoding: identity`；`extra_headers`；按 `auth` 模板注入真实凭据，
+- **头**（T05-8 评审后补充：上游 `connection` 头点名的头也删；值里出现已存密钥的响应头整条删掉）：按 §4.6.5 的白名单转发；`host` 设为注册表里的主机（非默认端口时带端口）；`accept-encoding: identity`；`extra_headers`；按 `auth` 模板注入真实凭据，
   模板拼出的值必须全是可见 ASCII（否则 502 `reason = "bad_header"`，不会出现 CR/LF 注入），头值标为敏感。响应删去逐跳头、`set-cookie`、`alt-svc`、`strict-transport-security`、`location`，
   并加 `x-andromeda-request-id`。
 - **状态码**：3xx → 502（`reason = "upstream_redirect"`），不跟随、不透传；401/403 保留状态码，正文换成网关的 `upstream_auth_failed`（提示 `andromeda keys test <p>`）；
-  其余非 2xx 只读前 64 KiB，其中出现任何已存密钥值（8 字节以上）就换成网关的 `upstream_error`，否则原样（截到 64 KiB）转回。
+  其余非 2xx 只读前 64 KiB（更长的截断，不丢弃；读取同样受帧间与总时限约束，超时为 504），其中出现任何已存密钥值（8 字节以上）、或正文被压缩（`content-encoding`
+  不是 identity，无法检查）就换成网关的 `upstream_error`，否则原样转回。
+- **启用检查的第二道**：转发器自己再查一次 `enabled`，被禁用的服务商即使绕过了 G8，key 也不会发出。
 - **超时**：首字节按 `first_byte_timeout_seconds` 计（504 `upstream_timeout`）；之后相邻两帧间隔按 `idle_timeout_seconds`，整个响应按 `total_timeout_seconds`
   （服务商 `limits.total_timeout_seconds` 只能更紧）。帧间或总时长超时时流以错误结束，客户端看到被截断的响应。
-- **用量旁路**：每帧先交给 `Tap::observe`，结束时 `Tap::finish(Outcome)`（`Complete`、`ClientAborted`、`UpstreamError`、`TimedOut`），每个响应恰好一次；T05-9 提供抽取用量的 `Tap`。
-  请求正文的内存配额在请求写出后（拿到响应头时）归还，不等响应结束。
+- **用量旁路**：每帧先交给 `Tap::observe`；收到响应头时 `Tap::status`；每个请求恰好一次 `Tap::finish(Outcome)`，任何路径都不例外：
+  `Complete`（上游的整个回答已转回，不论状态码；长度已知的正文在最后一帧时就算完成，因为 hyper 不会再来取）、`NotSent`（发出之前被拒或连不上）、
+  `ClientAborted`（请求可能已发出后客户端离开）、`UpstreamError`、`TimedOut`。T05-9 提供抽取用量的 `Tap`；工厂只拿到 `TapRequest`（服务商、路由、模型、是否流式、令牌记录），
+  拿不到请求头与正文。请求正文从 `Admitted` 里移出（不复制），内存配额在请求写出后（拿到响应头时）归还。
+- **已知局限**：总时限只在客户端读取时检查；客户端停止读取时，上游连接可能开到超过 `total_timeout_seconds`，直到客户端断开或帧间时限触发。
 - 测试：[`tests/upstream.rs`](../../../crates/andromeda-gateway/tests/upstream.rs) 经真实监听器与 TLS 打到模拟上游（`tests/mock-upstream`），由模拟上游核对收到的是注入的 key、
   没有网关令牌与客户端凭据；另有重定向与 401/403、公网类别解析到回环被拒、没有信任根与证书不受信任、首字节超时、流中途停止被切断、连接复用、用量旁路的用例；
+  评审后补充：每条路径恰好一次 `finish`（非流式、重定向、401、超时、客户端中途离开、发出前被拒）、回显 key 的 500 被替换、超长错误正文截断到 64 KiB、
+  Gemini 的 `?key=` 不到上游、转发器拒绝被禁用的服务商；
   `upstream::resolve`、`upstream::headers` 与密钥扫描各有单元测试。
 
 ### 4.7 会话归属

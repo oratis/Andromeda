@@ -47,7 +47,7 @@ zeroize = "1.9.0"
 [dev-dependencies]
 # The scripted providers (T17), for the upstream tests: TLS on the real host
 # names, and a record of what reached them.
-andromeda-mock-upstream = { path = "../../tests/mock-upstream" }
+andromeda-mock-upstream = { version = "0.1.0", path = "../../tests/mock-upstream" }
 tempfile = "3.20.0"
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 
