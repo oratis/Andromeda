@@ -8,6 +8,7 @@ pub mod audit;
 pub mod chain;
 mod tasks;
 pub mod usage;
+pub mod volume;
 pub mod writer;
 
 pub use audit::{

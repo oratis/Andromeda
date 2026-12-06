@@ -589,6 +589,19 @@ evaluate(rules, env, req, ctx):
 软件包、出网的语义直接由 T01 `Grant::covers` 与第 4–9 步给出，本工作项补齐上表各行的测试：未覆盖的卸载同时带 `grant_required` 与 `needs_confirmation`（Ring 0 的 `package_remove`）；
 `manager = other` 只有操作员签发的授权能覆盖。
 
+**现状（出网代理的判定，T06 §4.9.3）**：[`egress.rs`](../../../crates/andromeda-policy/src/egress.rs) 供 `andromedad` 实现执行器的 `EgressPolicy`（执行器因此不依赖本 crate）。
+允许列表统一写成字符串：`host` 或 `.后缀`，只允许某端口时带 `:端口`，带端口的 IPv6 字面量写在方括号里。`egress_hosts(envelope, ctx)` 给出 `Network` 授权的快照，
+T03 随授权的调用存为 `AuthorizedExecute.egress_hosts`，`allowlist` 执行的凭据整次运行都按它判定。`ctx` 是批准这次执行时的同一个 `EvalContext`；
+代理连接没有人能确认，所以只收同一上下文里的 `NetworkRequest` **不经询问就能用**的授权，与 `candidates` 和第 6–9 步一致：
+发给 `ctx.principal` 且属于本会话、当时有效、预算未用完、`confirmation = never` 或本会话已确认过的 `once_per_session`，会话被污染时只收代际来源的授权（污点下限对其他来源一律询问）；
+信封本身不是发给 `ctx.principal` 的则为空。它不是 `harness-*` 的列表（那里只取 `Approval` 来源）。`generation_egress_hosts(rules)` 给出当前代际 `[[egress]]` 里**无需确认**的条目
+（代理连接没有人能确认，`once_per_session`、`always` 的条目不进），供 `svc-*`、`harness-*` 与 operator 的执行逐次判定。`decide_egress(rules, allowed, host, port)` 依次检查：
+主机合法（`HostPattern::exact`，否则 `invalid_host`）→ Ring 0 与 Ring 1 的 `deny_host`（与 `evaluate` 共用一个匹配函数：同一地址的各种写法、整个回环段都算命中）→ 允许列表（`None` 即 `full`，放行任何未被拒绝的主机），
+都不命中为 `not_granted`。命中的条目本身是该 IP 字面量时返回 `Allow { literal }`（按请求里的写法，不规范化，代理拿它与解析出的地址比较），只有这种情况代理才放行禁止网段里的地址。
+`denied_address(rules, addr, port)` 对一个解析出的地址做同样的 `deny_host` 检查，代理连接前对每个解析结果调用，所以授权的域名（或 `full` 下的任何域名）解析到被拒的地址也到不了。
+判定本身不写审计，`Allow` 也不带授权 ID；接线（T03-7、T04-4）给每个判定写审计。测试在 [`tests/egress_proxy.rs`](../../../crates/andromeda-policy/tests/egress_proxy.rs)：
+快照里没有需要确认的、被污染会话里非代际来源的、其他主体或会话的、预算用完的授权，解析出的地址也查 `deny_host`。
+
 ### 4.12 L3 确认摘要
 
 确认对象是下面这个结构，摘要 = `sha256_hex("andromeda.approval.v2\n" + canonical_json(subject))`：
@@ -788,6 +801,9 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
 11. **`Verdict` 不记录用了哪条批准**：T03 §4.9.2 第 ⑨ 步只能从 `approved` 原因码推断；F04 §3.3 的 `details.confirms_session_grants` 也推不出来。倾向增加 `Verdict.used_approval: Option<ApprovalId>`（T02-7 评审提出，延后）。
 12. **会话级确认按授权记账**：批准一次 `once_per_session` 的命中就确认了整条授权，之后同一授权下的写入都不再询问，比 F04 §3.3 的“同类调用”宽。须在 T03 开始写 `newly_confirmed` 之前由 T02-8 收窄。
 13. **`ApprovalSubject` 是否保留 `envelope`**：T03 每次会话级批准后重签信封、换新 ID，同一会话里其他已批准未用或待定的批准随之过期。接受多出来的提示，或把 `envelope` 从主体里去掉，待定。
+14. **harness 自己的出网跳过个人姿态的逐会话确认。** `generation_egress_hosts` 不看模板的 `egress_confirmation`：个人会话的信封对 `@egress` 要求 `once_per_session`，
+   但 LISA 经代理的流量（`harness-*` 凭据）按当前代际 `[[egress]]` 逐次判定，不经这次确认。这与 T06 §4.9.3 的表格一致，属于 T02/T06 层面的设计问题，待定：
+   个人姿态下 `harness-*` 列表是否只取 `confirmation = never` 且模板未要求确认的条目。
 
 ## 10. 对共享约定的修改建议
 
