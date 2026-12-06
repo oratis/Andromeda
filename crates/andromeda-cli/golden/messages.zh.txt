@@ -202,7 +202,7 @@
 [Doctor::Egress] 出网控制 cooperative：允许清单不由内核强制
 [Doctor::Egress] 出网控制 none：出站流量不受控制
 [Doctor::LimitsDelegated] cgroup 限额已委派
-[Doctor::LimitsNotDelegated] cgroup 未委派：限额退回 rlimit
+[Doctor::LimitsNotDelegated] cgroup 未委派：每次执行的 cgroup 限额与批准来源检查第 2 条都不可用（限额退回 rlimit）。要委派：以 --cgroupns=private 并给一个已委派、可写的 cgroup 启动容器，或改用 VM 单元
 [Doctor::Resources] CPU 2000m · 内存 6.0 GiB（建议 2000m 与 5.5 GiB）
 [Doctor::Resources] CPU 未知 · 内存未知（建议 2000m 与 5.5 GiB）
 [Doctor::PersonalDataHidden] 没有对工具可见的个人数据
