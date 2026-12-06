@@ -769,6 +769,30 @@ cloud_final_modules: []
 Node 版本、LISA（`lisa.lock.toml` 的 tag）与全部 npm 依赖、四个二进制里的 Rust crate（二进制用 `cargo auditable` 构建并嵌入依赖清单，syft 能否读出**待核实**；
 读不出时由 `Cargo.lock` 另行生成并合并）。VM 产物对暂存目录做同样的扫描。
 
+**现状（T12-6）**：许可说明随镜像构建生成，内容断言由 [`test-sbom.sh`](../../../tests/images/test-sbom.sh) 完成。SBOM 本身由 T17-12 在 `images.yml` 里生成。
+
+- **Rust**：[`rust-licenses.py`](../../../images/linux/scripts/rust-licenses.py) 在 `rust-builder` 阶段紧接构建、单独一步运行，改说明不会触发重新编译。
+  它按 `cargo metadata` 找到每个二进制所属的 package，对每个 package 跑一次 `cargo about generate --format json --fail`（cargo-about 0.9.3，`--target` 取主机三元组），
+  合并后写出 `/usr/share/doc/andromeda/third-party/rust.html`。本仓库自己的 crate 由 `LICENSE` 覆盖，不列入。
+  配置 [`about.toml`](../../../images/linux/scripts/about.toml) 只列 workspace 实际用到的许可：Apache-2.0、MIT、BSD-3-Clause、ISC、Unicode-3.0，
+  都在 `deny.toml` 允许范围内；构建依赖与开发依赖不列入。
+- **核实结果，cargo auditable 多报**：syft 能读出 cargo auditable 的数据，arm64 的 SBOM 里有三个二进制的全部 crate。但 cargo auditable 0.7.8（目前最新）照抄 `cargo metadata` 的 resolve，
+  其中包括没有任何 package 启用的特性所带的可选依赖：toml 的 display 与 preserve_order、ed25519 的 pkcs8、regex-automata 的 perf-literal。
+  因此 SBOM 多列了 10 个没有编进二进制的 crate：`aho-corasick`、`base64ct`、`const-oid`、`der`、`equivalent`、`hashbrown` 0.17、`indexmap`、`pkcs8`、`spki`、`toml_writer`。
+  二进制里找不到它们的源码路径字符串；cargo-about 按特性解析后也不列它们。
+  `rust-licenses.py` 读取二进制里嵌入的清单（[`auditable.py`](../../../images/linux/scripts/auditable.py)，镜像构建与测试共用），把这些 crate 列在说明末尾的“列入 SBOM、未编入”一节，
+  使 SBOM 里的每个 crate 在说明里都有着落。反过来，cargo-about 列出、但二进制完全没记录的 crate 会让构建失败。cargo-about 额外列出的过程宏（二进制把它们记为构建期依赖）保留在说明里。
+- **Node 与 npm**：在装 Node 与 LISA 的那一层（`os-cli`）里，`third-party/node/LICENSE` 复制自 Node 官方包；该文件也涵盖随 Node 附带的 npm、OpenSSL、ICU、V8 等。
+  [`npm-licenses.py`](../../../images/linux/scripts/npm-licenses.py) 写出 `third-party/npm.txt`，以 tab 分隔，每行是 LISA 及其每个已装 npm 包的名称、版本、许可与相对路径。
+  未声明许可的写 `UNKNOWN`；LISA 0.34.0 目前没有这种包。
+- **`test-sbom.sh <镜像> <sbom.spdx.json>`** 读取 `docker export`（容器只创建、不启动）与 SBOM。它检查 SBOM 含有：
+  每个已安装 dpkg 包及其版本；lock 版本的 Node（`pkg:generic/node`）；lock 版本的 LISA；LISA 下的每个 npm 包；每个二进制嵌入的全部运行期 crate。
+  它还检查镜像里有：`LICENSE`；`rust.html` 为上述每个第三方 crate 给出许可或列入“未编入”一节；`node/LICENSE` 与 Node 自带的 `LICENSE` 相同；
+  `npm.txt` 为每个 npm 包写了许可；每个已安装 dpkg 包都有 `/usr/share/doc/<包>/copyright`（跟随符号链接）。`debian:trixie-slim` 保留了这些 copyright 文件，上述“待核实”已有答案：190 个包全部有。
+- **实测**（2026-12-05，colima arm64）：SBOM 共 758 项，其中 190 个 deb、332 个 npm（含 Node 自带 npm 的包）、234 个按二进制计的 cargo 条目（112 个不同 crate）、1 个 Node。
+  `test-sbom.sh` 十项检查全部通过。`rust.html` 217 KB，列 106 个 crate、41 段许可文本，另有 10 个“未编入”。`npm.txt` 178 个包。
+  镜像压缩后 328,419,446 字节（增加 37 KB），Andromeda 层 4,785,802 字节。
+
 **许可义务**：
 
 | 组件 | 许可（概括） | 镜像内的做法 |
@@ -917,6 +941,7 @@ GPL 类组件的源码提供：每次发布按 SBOM 里的 dpkg 源码包名与�
 | [`test-setuid.sh`](../../../tests/images/test-setuid.sh) + [`setuid.allow`](../../../tests/images/setuid.allow) | 第 8 项 | 见 §4.15 |
 | [`test-secrets.sh`](../../../tests/images/test-secrets.sh) + [`secrets.allow`](../../../tests/images/secrets.allow) | 第 8 项 | 见 §4.15 |
 | [`test-container-boot.sh`](../../../tests/images/test-container-boot.sh) | 第 1–5、7、9、10 项与第 8 项的 LISA 版本，另加 `HEALTHCHECK` | 镜像里没有 `/usr/bin/andromeda-init`（T04-7）时输出 `ANDROMEDA_TEST_CONTAINER_BOOT_PENDING`，以 **77** 退出；文件在但没有执行位是失败 |
+| [`test-sbom.sh`](../../../tests/images/test-sbom.sh) | §4.13（T12-6） | 参数是镜像与它的 SPDX JSON SBOM；检查 SBOM 的内容与镜像里的许可说明，见 §4.13 的现状 |
 
 与上表的出入：
 
@@ -1003,7 +1028,7 @@ ANDROMEDA_VM_E2E_OK
 | `andromeda lisa-shim` 子命令 | T11-9 | 七个垫片已装，调用时以用法错误退出（失败即拒绝，不会落到真实程序） |
 | `andromeda completions`（bash、zsh、fish） | T10-19 | 没有补全文件 |
 
-不在本批范围、也未装入的：`/usr/share/doc/andromeda/third-party/**` 与 SBOM（T12-6）、`gui` 与 VM 目标（T12-9 起）。
+不在本批范围、也未装入的：`gui` 与 VM 目标（T12-9 起）。T12-6 装入了 `/usr/share/doc/andromeda/third-party/**`，并补上了 SBOM 的内容断言（§4.13 的现状）。
 T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，启动测试一直以 77（pending）退出。
 
 ## 8. 完成定义

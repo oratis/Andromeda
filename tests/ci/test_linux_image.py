@@ -9,11 +9,13 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -38,11 +40,15 @@ def instructions(text):
     return joined
 
 
-def read_lock_module():
-    spec = importlib.util.spec_from_file_location("read_lock", IMAGE / "scripts/read-lock.py")
+def script_module(name, file):
+    spec = importlib.util.spec_from_file_location(name, IMAGE / "scripts" / file)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def read_lock_module():
+    return script_module("read_lock", "read-lock.py")
 
 
 def build(*args, env=None, check=True):
@@ -112,6 +118,152 @@ class PackageListTests(unittest.TestCase):
             # sudo, bubblewrap, sshd and systemd stay out of the container (T12 §4.3).
             if path.name == "cli.txt":
                 self.assertFalse({"sudo", "bubblewrap", "openssh-server", "systemd"} & set(names))
+
+
+def about_report(*licences):
+    """A `cargo about generate --format json` report: (id, text, [(name, version, source)])."""
+    return {"overview": [], "crates": [], "licenses": [
+        {"name": f"{lid} licence", "id": lid, "text": text, "first_of_kind": True, "source_path": "x",
+         "used_by": [{"path": None, "crate": {"name": n, "version": v, "source": s,
+                                              "repository": f"https://example.test/{n}"}} for n, v, s in crates]}
+        for lid, text, crates in licences]}
+
+
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+def elf(sections, bits=64, order="<"):
+    """A minimal ELF file: a header, the sections' bytes, .shstrtab and the section headers."""
+    names, offsets_of_names = b"\0", []
+    for name, _ in sections:
+        offsets_of_names.append(len(names))
+        names += name + b"\0"
+    shstrtab = len(names)
+    names += b".shstrtab\0"
+    head_size, entry = (64, 64) if bits == 64 else (52, 40)
+    body, offsets = b"", []
+    for _, data in sections:
+        offsets.append(head_size + len(body))
+        body += data
+    names_at = head_size + len(body)
+    body += names
+    table_at = head_size + len(body)
+    count = len(sections) + 2
+    ident = b"\x7fELF" + bytes([2 if bits == 64 else 1, 1 if order == "<" else 2, 1]) + bytes(9)
+    if bits == 64:
+        head = ident + struct.pack(order + "HHIQQQIHHHHHH", 2, 0xB7, 1, 0, 0, table_at, 0, 64, 0, 0, entry,
+                                   count, count - 1)
+        row = order + "IIQQQQIIQQ"
+    else:
+        head = ident + struct.pack(order + "HHIIIIIHHHHHH", 2, 3, 1, 0, 0, table_at, 0, 52, 0, 0, entry,
+                                   count, count - 1)
+        row = order + "IIIIIIIIII"
+    table = struct.pack(row, *[0] * 10)
+    for (_, data), name_at, offset in zip(sections, offsets_of_names, offsets):
+        table += struct.pack(row, name_at, 1, 0, 0, offset, len(data), 0, 0, 1, 0)
+    table += struct.pack(row, shstrtab, 3, 0, 0, names_at, len(names), 0, 0, 1, 0)
+    return head + body + table
+
+
+def dep_v0(*packages):
+    """A `.dep-v0` section: (name, version, source[, kind])."""
+    entries = [dict(name=n, version=v, source=s, **({"kind": rest[0]} if rest else {}))
+               for n, v, s, *rest in packages]
+    return zlib.compress(json.dumps({"format": 1, "packages": entries}).encode())
+
+
+class LicenceNoticeTests(unittest.TestCase):
+    """T12-6: the Rust and npm licence notices the image build writes (T12 §4.13)."""
+
+    def test_about_config_accepts_only_what_deny_toml_allows(self):
+        accepted = tomllib.loads((IMAGE / "scripts/about.toml").read_text())["accepted"]
+        allowed = tomllib.loads((ROOT / "deny.toml").read_text())["licenses"]["allow"]
+        self.assertTrue(accepted)
+        self.assertLessEqual(set(accepted), set(allowed))
+
+    def test_binaries_map_to_their_packages(self):
+        rust = script_module("rust_licenses", "rust-licenses.py")
+        metadata = {"packages": [
+            {"manifest_path": "/w/cli/Cargo.toml", "targets": [{"name": "andromeda", "kind": ["bin"]},
+                                                                {"name": "andromeda_cli", "kind": ["lib"]}]},
+            {"manifest_path": "/w/daemon/Cargo.toml", "targets": [{"name": "andromedad", "kind": ["bin"]}]}]}
+        self.assertEqual(rust.packages_of(["andromeda", "andromedad"], metadata),
+                         {"andromeda": "/w/cli/Cargo.toml", "andromedad": "/w/daemon/Cargo.toml"})
+        with self.assertRaisesRegex(ValueError, "andromeda-init"):
+            rust.packages_of(["andromeda-init"], metadata)
+
+    def test_reports_merge_per_licence_text_without_path_crates(self):
+        rust = script_module("rust_licenses", "rust-licenses.py")
+        first = about_report(("MIT", "MIT text A", [("serde", "1.0.0", REGISTRY), ("andromeda-core", "0.1.0", None)]),
+                             ("Apache-2.0", "Apache text", [("tokio", "1.0.0", REGISTRY)]))
+        second = about_report(("MIT", "MIT text A", [("serde", "1.0.0", REGISTRY), ("libc", "0.2.0", REGISTRY)]),
+                              ("MIT", "MIT text B", [("itoa", "1.0.0", REGISTRY)]),
+                              ("MIT", "MIT text C", [("andromeda-cli", "0.1.0", None)]))
+        merged = rust.merge([first, second])
+        self.assertEqual([(entry["id"], sorted(entry["crates"])) for entry in merged], [
+            ("Apache-2.0", [("tokio", "1.0.0")]),
+            ("MIT", [("itoa", "1.0.0")]),
+            ("MIT", [("libc", "0.2.0"), ("serde", "1.0.0")])])
+        page = rust.render(merged, ["andromeda", "andromedad"])
+        self.assertIn('<li data-crate="serde@1.0.0"><a href="https://example.test/serde">serde 1.0.0</a></li>', page)
+        self.assertIn("<li>MIT: 3 crates</li>", page)
+        self.assertIn("The 4 crates andromeda, andromedad are built from", page)
+        self.assertNotIn("andromeda-core", page)
+        self.assertEqual(page, rust.render(rust.merge([second, first]), ["andromeda", "andromedad"]))
+
+    def test_auditable_data_from_elf64_and_elf32(self):
+        auditable = script_module("auditable", "auditable.py")
+        section = dep_v0(("andromeda-cli", "0.1.0", "local"), ("serde", "1.0.0", "crates.io"),
+                         ("cc", "1.2.0", "crates.io", "build"), ("syn", "2.0.0", "crates.io", "build"))
+        for bits, order in [(64, "<"), (64, ">"), (32, "<")]:
+            with self.subTest(bits=bits, order=order):
+                binary = elf([(b".text", b"\x00" * 16), (b".dep-v0", section)], bits, order)
+                self.assertEqual(auditable.elf_section(binary, b".text"), b"\x00" * 16)
+                self.assertEqual([p["name"] for p in auditable.packages(binary)], ["andromeda-cli", "serde"])
+                self.assertEqual(auditable.third_party(binary), {("serde", "1.0.0")})
+                self.assertEqual(auditable.third_party(binary, build=True),
+                                 {("serde", "1.0.0"), ("cc", "1.2.0"), ("syn", "2.0.0")})
+        self.assertIsNone(auditable.packages(elf([(b".text", b"x")])))
+        self.assertIsNone(auditable.packages(b"#!/bin/sh\necho not elf\n"))
+
+    def test_reconcile_names_recorded_crates_cargo_about_leaves_out(self):
+        rust = script_module("rust_licenses", "rust-licenses.py")
+        licences = rust.merge([about_report(("MIT", "t", [("serde", "1.0.0", REGISTRY), ("syn", "2.0.0", REGISTRY)]))])
+        runtime = {("serde", "1.0.0"), ("toml_writer", "1.2.0")}
+        recorded = runtime | {("syn", "2.0.0")}
+        self.assertEqual(rust.reconcile(licences, runtime, recorded), [("toml_writer", "1.2.0")])
+        with self.assertRaisesRegex(ValueError, "syn 2.0.0"):
+            rust.reconcile(licences, runtime, runtime)
+        page = rust.render(licences, ["andromeda"], [("toml_writer", "1.2.0")])
+        self.assertIn('<li data-crate-unlinked="toml_writer@1.2.0">toml_writer 1.2.0</li>', page)
+        self.assertNotIn("not-compiled", rust.render(licences, ["andromeda"]))
+
+    def test_render_escapes_what_crates_declare(self):
+        rust = script_module("rust_licenses", "rust-licenses.py")
+        report = about_report(("MIT", "<script>x</script>", [("a", "1.0.0", REGISTRY)]))
+        report["licenses"][0]["used_by"][0]["crate"]["repository"] = 'javascript:alert("x")'
+        page = rust.render(rust.merge([report]), ["andromeda"])
+        self.assertIn("&lt;script&gt;", page)
+        self.assertNotIn("javascript:", page)
+
+    def test_npm_listing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "lisa"
+            for relative, manifest in [
+                    (".", {"name": "lisa", "version": "0.34.0", "license": "MIT"}),
+                    ("node_modules/a", {"name": "a", "version": "1.0.0", "license": {"type": "ISC"}}),
+                    ("node_modules/a/lib", {"type": "module"}),
+                    ("node_modules/a/node_modules/c", {"name": "c", "version": "3.0.0"}),
+                    ("node_modules/@s/b", {"name": "@s/b", "version": "2.0.0",
+                                           "licenses": [{"type": "MIT"}, {"type": "Apache-2.0"}]}),
+                    ("node_modules/.cache/x", {"name": "x", "version": "9.9.9"})]:
+                (root / relative).mkdir(parents=True, exist_ok=True)
+                (root / relative / "package.json").write_text(json.dumps(manifest))
+            result = subprocess.run([sys.executable, str(IMAGE / "scripts/npm-licenses.py"), str(root)],
+                                    capture_output=True, text=True, check=True, timeout=60)
+        self.assertEqual(result.stdout.splitlines()[1:], [
+            "lisa\t0.34.0\tMIT\t.", "@s/b\t2.0.0\tMIT OR Apache-2.0\tnode_modules/@s/b",
+            "a\t1.0.0\tISC\tnode_modules/a", "c\t3.0.0\tUNKNOWN\tnode_modules/a/node_modules/c"])
 
 
 class BuildScriptTests(unittest.TestCase):

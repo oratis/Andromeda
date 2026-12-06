@@ -21,8 +21,12 @@ image: the shell scripts hand over what `docker` exports.
       looked for. With --image: every layer of `docker image save`, files a
       later layer deletes included, and the image configuration (Env, Labels,
       the history's build commands). Without: a filesystem tar on stdin.
+  sbom --sbom F [--lock F]
+      A filesystem tar (`docker export`) and the image's SPDX JSON SBOM: the SBOM
+      lists the dpkg, Node, LISA, npm and Rust components the image holds, and
+      the image carries their licence notices (T12 §4.13). check_sbom() says what.
 
-Both scans refuse an input without /etc/passwd or with fewer than --min-files
+The setuid and secret scans refuse an input without /etc/passwd or with fewer than --min-files
 files: an empty or truncated tar would otherwise pass.
 
 Exit status: 0 passed, 1 a check failed, 2 unusable input.
@@ -33,6 +37,7 @@ import fnmatch
 import hashlib
 import io
 import json
+import posixpath
 import re
 import subprocess
 import sys
@@ -43,6 +48,8 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/footprint"))
 import image_size  # noqa: E402  (one measurement for the footprint and the layer budget)
+sys.path.insert(0, str(ROOT / "images/linux/scripts"))
+import auditable  # noqa: E402  (the reader the image build's licence notice uses)
 
 MiB = 1024 * 1024
 # The cli image has tens of thousands of files; far fewer means the input is not the image.
@@ -513,6 +520,182 @@ def cmd_secrets(args):
     return int(bool(reported))
 
 
+# --- SBOM and licence notices (T12 §4.13) ----------------------------------------------
+
+BINARIES = ("andromeda", "andromedad", "andromeda-sandbox", "andromeda-init")
+DOC = "/usr/share/doc"
+THIRD_PARTY = DOC + "/andromeda/third-party"
+LISA = "/usr/lib/andromeda/lisa"
+NODE_LICENSE = "/usr/lib/andromeda/node/LICENSE"
+TEXTS = (DOC + "/andromeda/LICENSE", THIRD_PARTY + "/rust.html", THIRD_PARTY + "/node/LICENSE",
+         THIRD_PARTY + "/npm.txt", NODE_LICENSE, "/var/lib/dpkg/status")
+# A package.json that is a package: the LISA directory itself, or directly under
+# a node_modules directory (under its @scope for scoped packages).
+NPM_PACKAGE = re.compile(r"(?:node_modules/(?:@[^/]+/)?[^/]+/)*package\.json")
+
+
+def dpkg_installed(text):
+    """{package: version} of the installed packages in a dpkg status file."""
+    found = {}
+    for paragraph in re.split(r"\n[ \t]*\n", text):
+        fields = {}
+        for line in paragraph.splitlines():
+            if line[:1] not in (" ", "\t") and ":" in line:
+                key, _, value = line.partition(":")
+                fields[key] = value.strip()
+        if "Package" in fields and fields.get("Status", "").endswith(" ok installed"):
+            found[fields["Package"]] = fields.get("Version", "")
+    return found
+
+
+def resolve(path, links, limit=40):
+    """path with every symbolic link among its components followed, as in the image."""
+    parts = [part for part in path.split("/") if part]
+    resolved = "/"
+    while parts:
+        candidate = posixpath.join(resolved, parts.pop(0))
+        if candidate in links:
+            limit -= 1
+            if limit < 0:
+                raise ValueError(f"symbolic link loop at {candidate}")
+            target = links[candidate]
+            base = "/" if target.startswith("/") else resolved
+            parts = [part for part in posixpath.normpath(posixpath.join(base, target)).split("/") if part] + parts
+            resolved = "/"
+        else:
+            resolved = candidate
+    return resolved
+
+
+def image_facts(stream):
+    """What check_sbom() needs from a filesystem tar, read in one pass."""
+    facts = {"files": set(), "links": {}, "texts": {}, "npm": {}, "binaries": {}}
+    with tarfile.open(fileobj=stream, mode="r|") as tar:
+        for member in tar:
+            path = member_path(member)
+            if member.issym():
+                facts["links"][path] = member.linkname
+                continue
+            if member.islnk():
+                facts["links"][path] = "/" + member.linkname.lstrip("./")
+                continue
+            if not member.isreg():
+                continue
+            facts["files"].add(path)
+            under_lisa = path.startswith(LISA + "/") and path.endswith("/package.json")
+            name = PurePosixPath(path).name
+            if path in TEXTS or (under_lisa and NPM_PACKAGE.fullmatch(path.split("/", 6)[-1])) \
+                    or (path.startswith("/usr/bin/") and name in BINARIES):
+                data = tar.extractfile(member).read()
+                if path.startswith("/usr/bin/"):
+                    facts["binaries"][name] = auditable.packages(data)
+                elif under_lisa and path not in TEXTS:
+                    facts["npm"][path] = data
+                else:
+                    facts["texts"][path] = data.decode("utf-8", "replace")
+    return facts
+
+
+def spdx_components(document):
+    """{purl type: {(name, version)}} of an SPDX JSON document; "" for packages without a purl."""
+    found = {}
+    for package in document.get("packages", []):
+        kind = ""
+        for reference in package.get("externalRefs", []):
+            if reference.get("referenceType") == "purl":
+                kind = reference["referenceLocator"].split(":", 1)[1].split("/", 1)[0]
+        found.setdefault(kind, set()).add((package.get("name", ""), package.get("versionInfo", "")))
+    return found
+
+
+def lisa_packages(facts):
+    """[(name, version, path relative to LISA's directory)] for the LISA version `current` points at."""
+    root = resolve(LISA + "/current", facts["links"])
+    packages = []
+    for path, data in sorted(facts["npm"].items()):
+        if not path.startswith(root + "/"):
+            continue
+        try:
+            manifest = json.loads(data)
+        except ValueError:
+            continue
+        name, version = manifest.get("name"), manifest.get("version")
+        if isinstance(name, str) and isinstance(version, str) and name and version:
+            relative = posixpath.dirname(path[len(root) + 1:]) or "."
+            packages.append((name, version, relative))
+    return packages
+
+
+def check_sbom(facts, document, lock):
+    """{check: (number checked, [what is missing])}, in report order."""
+    sbom = spdx_components(document)
+    deb, npm, cargo = (sbom.get(kind, set()) for kind in ("deb", "npm", "cargo"))
+    texts = facts["texts"]
+    dpkg = dpkg_installed(texts.get("/var/lib/dpkg/status", ""))
+    lisa = lisa_packages(facts)
+    root = [(name, version) for name, version, path in lisa if path == "."]
+    binaries = {name: packages for name, packages in sorted(facts["binaries"].items())}
+    crates = sorted({(p["name"], p["version"], p.get("source", "")) for packages in binaries.values()
+                     for p in packages or []})
+    node = lock["node"]["version"]
+    npm_lines = [line.split("\t") for line in texts.get(THIRD_PARTY + "/npm.txt", "").splitlines()
+                 if line and not line.startswith("#")]
+    npm_listed = {(fields[0], fields[1]) for fields in npm_lines if len(fields) >= 3 and fields[2].strip()}
+    rust_html = texts.get(THIRD_PARTY + "/rust.html", "")
+
+    def missing(items, present, show=lambda item: f"{item[0]} {item[1]}"):
+        return [show(item) for item in items if item not in present]
+
+    checks = {
+        "dpkg in SBOM": (len(dpkg), missing(sorted(dpkg.items()), deb)),
+        "Node in SBOM": (1, [] if any(component == ("node", node) for kind in sbom.values() for component in kind)
+                         else [f"node {node}"]),
+        "LISA in SBOM": (1, [f"LISA {lock['lisa']['version']} (installed: {root})"]
+                         if len(root) != 1 or root[0][1] != lock["lisa"]["version"] or root[0] not in npm
+                         else []),
+        "npm in SBOM": (len(lisa), missing(sorted({(n, v) for n, v, _ in lisa}), npm)),
+        "Rust in SBOM": (len(crates), [f"{name}: no cargo auditable data" for name, packages in binaries.items()
+                                       if packages is None] + (["no Andromeda binary"] if not binaries else [])
+                         + missing([(n, v) for n, v, _ in crates], cargo)),
+        "Andromeda LICENSE": (1, [] if texts.get(DOC + "/andromeda/LICENSE", "").strip()
+                              else [DOC + "/andromeda/LICENSE"]),
+        # Either with its licence, or in the notice's list of crates the binaries record
+        # but do not compile in (rust-licenses.py explains why there are such).
+        "Rust notice": (len([c for c in crates if c[2] != "local"]),
+                        [f"{n} {v}" for n, v, source in crates if source != "local"
+                         and f'data-crate="{n}@{v}"' not in rust_html
+                         and f'data-crate-unlinked="{n}@{v}"' not in rust_html]),
+        "Node notice": (1, [] if texts.get(NODE_LICENSE, "").strip()
+                        and texts.get(THIRD_PARTY + "/node/LICENSE") == texts.get(NODE_LICENSE)
+                        else [THIRD_PARTY + "/node/LICENSE differs from Node's LICENSE or is missing"]),
+        "npm notice": (len(lisa), missing(sorted({(n, v) for n, v, _ in lisa}), npm_listed)),
+        "Debian copyright": (len(dpkg), [f"{name}: no {DOC}/{name}/copyright" for name in sorted(dpkg)
+                                         if resolve(f"{DOC}/{name}/copyright", facts["links"]) not in facts["files"]]),
+    }
+    return checks
+
+
+def cmd_sbom(args):
+    document = json.loads(Path(args.sbom).read_text())
+    if not str(document.get("spdxVersion", "")).startswith("SPDX-"):
+        raise ValueError(f"{args.sbom} is not an SPDX JSON document")
+    lock = tomllib.loads(Path(args.lock).read_text())
+    facts = image_facts(sys.stdin.buffer)
+    if "/var/lib/dpkg/status" not in facts["texts"]:
+        raise ValueError("the input tar has no /var/lib/dpkg/status: not an image filesystem")
+    failed = 0
+    for check, (count, absent) in check_sbom(facts, document, lock).items():
+        print(f"  {check:<20}{count:>6} checked, {len(absent)} missing")
+        for item in absent[:10]:
+            print(f"      {item}")
+        if len(absent) > 10:
+            print(f"      … and {len(absent) - 10} more")
+        failed += bool(absent)
+    totals = " ".join(sorted(f"{kind or 'other'}={len(items)}" for kind, items in spdx_components(document).items()))
+    print(f"ANDROMEDA_TEST_SBOM_{'FAILED' if failed else 'OK'} {totals}" + (f" failed_checks={failed}" if failed else ""))
+    return int(bool(failed))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -536,6 +719,10 @@ def main(argv=None):
     secrets.add_argument("--image", help="scan `docker image save` of this image")
     secrets.add_argument("--min-files", type=int, default=MIN_FILES)
     secrets.set_defaults(run=cmd_secrets)
+    sbom = sub.add_parser("sbom", help="filesystem tar on stdin, SPDX JSON SBOM in --sbom")
+    sbom.add_argument("--sbom", required=True)
+    sbom.add_argument("--lock", default=str(ROOT / "integrations/lisa/lisa.lock.toml"))
+    sbom.set_defaults(run=cmd_sbom)
     args = parser.parse_args(argv)
     try:
         return args.run(args)
