@@ -1674,7 +1674,11 @@ async fn probes_are_the_callers_and_the_cache_follows_the_key() {
     assert_eq!(principals, [Principal::Operator], "the second was cached");
 
     // G11: the openai chat probe's model is in no route. The operator's
-    // probe asks anyway; the harness's is refused before anything is sent.
+    // probe asks anyway; the harness's is refused before anything is sent,
+    // and leaves the key's `last_probe` alone (#210 re-review): the key was
+    // not tested, so it must not show as failed.
+    let openai_key = andromeda_core::SecretName::new("openai_api_key").unwrap();
+    let last_before = harness.secrets.meta(&openai_key).unwrap().last_probe;
     let asked = harness.mock.requests().len();
     let refused = prober
         .probe(
@@ -1692,6 +1696,21 @@ async fn probes_are_the_callers_and_the_cache_follows_the_key() {
         asked,
         "nothing reached the provider"
     );
+    assert_eq!(
+        harness.secrets.meta(&openai_key).unwrap().last_probe,
+        last_before,
+        "a probe the gateway refused itself is not the key's last probe"
+    );
+    // G11 is skipped for the people and the kernel only: a tool or a viewer
+    // is admitted as a route too (an allowlist, #210 re-review).
+    for caller in [Principal::Tool, Principal::Viewer] {
+        let refused = prober
+            .probe(&harness.models, &id("openai"), None, caller, now)
+            .await
+            .unwrap();
+        assert!(!refused.ok, "{caller:?}: {refused:?}");
+        assert_eq!(harness.mock.requests().len(), asked, "{caller:?}");
+    }
     let operator = prober
         .probe(
             &harness.models,
@@ -1906,6 +1925,7 @@ async fn a_reload_applies_to_new_requests_only() {
     let running = LisaModelEnv::build(&harness.models, &deploy);
     let token = harness.token.clone();
     let address = harness.address;
+    let before = harness.mock.requests().len();
     let streaming = tokio::spawn(async move {
         let headers = [
             ("x-api-key", token.as_str()),
@@ -1920,7 +1940,14 @@ async fn a_reload_applies_to_new_requests_only() {
         )
         .await
     });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // In flight once the provider has it (#213 review: not a fixed sleep).
+    for _ in 0..1000 {
+        if harness.mock.requests().len() > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(harness.mock.requests().len() > before, "the stream started");
     // The next generation has no routes.
     let next = compile_models(
         &harness.registry_text,
@@ -1978,4 +2005,45 @@ async fn a_reload_applies_to_new_requests_only() {
         Budgets::default(),
     );
     assert!(!again.lisa_env_changed);
+}
+
+/// T05-14 (#213 review): the probe cache keys on the registry a result was
+/// made with. Within its 5 s the same generation is answered from it; a new
+/// one asks the provider again, with no `forget` to call.
+#[tokio::test]
+async fn the_probe_cache_does_not_cross_generations() {
+    let ledger = Arc::new(Kept::default());
+    let audit = Arc::new(Audited::default());
+    let harness = start_metered(
+        Arc::clone(&ledger) as Arc<dyn UsageLedger>,
+        Arc::clone(&audit) as Arc<dyn GatewayAudit>,
+    )
+    .await;
+    let metering = Arc::clone(harness.metering.as_ref().unwrap());
+    let prober =
+        andromeda_gateway::probe::Prober::new(Arc::clone(&metering), Arc::clone(&harness.secrets));
+    let anthropic = andromeda_core::ProviderId::new("anthropic").unwrap();
+    let asked = || harness.mock.requests().len();
+    let now = Utc::now();
+    let old = Arc::clone(&harness.models);
+    prober
+        .probe(&old, &anthropic, None, Principal::Operator, now)
+        .await
+        .unwrap();
+    let after_first = asked();
+    prober
+        .probe(&old, &anthropic, None, Principal::Operator, now)
+        .await
+        .unwrap();
+    assert_eq!(asked(), after_first, "the same generation: cached");
+    let newer = Arc::new(
+        compile_models(&harness.registry_text, None, None, &SecretIndex::default())
+            .unwrap()
+            .0,
+    );
+    prober
+        .probe(&newer, &anthropic, None, Principal::Operator, now)
+        .await
+        .unwrap();
+    assert_eq!(asked(), after_first + 1, "a new generation asks again");
 }

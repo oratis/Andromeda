@@ -1732,3 +1732,39 @@ async fn require_session_refuses_requests_without_one() {
         .await;
     assert_eq!(response.status().as_u16(), 200);
 }
+
+/// T05-14 (#213 review): a reload's budgets apply to the next request at
+/// once, and the requests in flight still count against them; the counts
+/// are not reset with the limits.
+#[tokio::test]
+async fn new_budgets_apply_at_once_and_in_flight_requests_still_count() {
+    let rig = Arc::new(rig(
+        Budgets {
+            daily: requests(1),
+            ..Budgets::default()
+        },
+        &GatewayConfig::default(),
+    ));
+    let models = models(ROUTES, None);
+    let hold = Arc::new(Notify::new());
+    let first = held(&rig, &models, &chat("claude-a"), &hold).await;
+    let refused = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(refused.status, 429, "one in flight uses up a budget of one");
+    rig.metering.set_budgets(Budgets {
+        daily: requests(2),
+        ..Budgets::default()
+    });
+    let second = held(&rig, &models, &chat("claude-a"), &hold).await;
+    let third = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(
+        third.status, 429,
+        "both in flight count against the new two"
+    );
+    assert_eq!(third.body["details"]["used"], 2);
+    rig.metering.set_budgets(Budgets::default());
+    let free = ask(&rig.metering, admitted(&models, &chat("claude-a"))).await;
+    assert_eq!(free.status, 200, "no limit any more");
+    hold.notify_waiters();
+    assert_eq!(first.await.unwrap(), 200);
+    assert_eq!(second.await.unwrap(), 200);
+}

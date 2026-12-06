@@ -113,6 +113,9 @@ struct Cached {
     at: Instant,
     result: ProbeResult,
     names: Option<Vec<String>>,
+    /// Held so the registry's address (part of the key) cannot be reused
+    /// by a later generation while this entry lives (#210 re-review).
+    _models: Arc<CompiledModels>,
 }
 
 type Cache = HashMap<CacheKey, Cached>;
@@ -134,15 +137,6 @@ impl Prober {
             cache: Mutex::default(),
             timeout: PROBE_TIMEOUT,
         }
-    }
-
-    /// Drops every cached result: after a reload (T05-14), a provider may
-    /// point elsewhere.
-    pub fn forget(&self) {
-        self.cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
     }
 
     /// Another time limit than [`PROBE_TIMEOUT`] (tests).
@@ -232,7 +226,7 @@ impl Prober {
                 model.map(str::to_owned)
             },
             key_at,
-            caller == Principal::Harness,
+            crate::meter::probe_admits_as_route(caller),
         );
         if let Some(cached) = self
             .cache
@@ -265,6 +259,7 @@ impl Prober {
                 at: Instant::now(),
                 result: result.clone(),
                 names,
+                _models: Arc::clone(models),
             },
         );
         Ok(result)
@@ -314,8 +309,14 @@ impl Prober {
         };
         let listing = matches!(provider.probe, ProbeSpec::Models {});
         let mut names = None;
-        match self.exchange(models, provider, model, caller).await {
-            Err(error) => result.error = Some(error),
+        // Whether the provider was asked: a request the gateway refused
+        // itself (or never built) says nothing about the key, so it does not
+        // become the key's `last_probe` (#210 re-review).
+        let asked = match self.exchange(models, provider, model, caller).await {
+            Err((error, sent)) => {
+                result.error = Some(error);
+                sent
+            }
             Ok(answer) => {
                 result.http_status = Some(answer.status);
                 result.latency_ms = Some(answer.latency_ms);
@@ -335,9 +336,10 @@ impl Prober {
                             .map(|names| names.iter().take(SAMPLE).cloned().collect());
                     }
                 }
+                !answer.refused
             }
-        }
-        if let Some((name, updated_at)) = key {
+        };
+        if let Some((name, updated_at)) = key.filter(|_| asked) {
             let record = ProbeRecord {
                 at: now,
                 provider: provider.id.clone(),
@@ -354,15 +356,17 @@ impl Prober {
         (result, names)
     }
 
-    /// The probe's request through `Metering`, within the time limit.
+    /// The probe's request through `Metering`, within the time limit. A
+    /// failure says whether the request was sent (a timeout) or not (it
+    /// could not be built).
     async fn exchange(
         &self,
         models: &Arc<CompiledModels>,
         provider: &Provider,
         model: Option<&str>,
         caller: Principal,
-    ) -> Result<Answer, ProbeErrorRecord> {
-        let admitted = admitted(models, provider, model)?;
+    ) -> Result<Answer, (ProbeErrorRecord, bool)> {
+        let admitted = admitted(models, provider, model).map_err(|error| (error, false))?;
         let started = Instant::now();
         let exchanged = tokio::time::timeout(self.timeout, async {
             let response = self.metering.probe(admitted, caller).await;
@@ -384,9 +388,12 @@ impl Prober {
         .await;
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let Ok((status, code, body)) = exchanged else {
-            return Err(failure(
-                ProbeErrorKind::Timeout,
-                &format!("no answer within {} s", self.timeout.as_secs()),
+            return Err((
+                failure(
+                    ProbeErrorKind::Timeout,
+                    &format!("no answer within {} s", self.timeout.as_secs()),
+                ),
+                true,
             ));
         };
         let error = classify(status, code.as_deref(), body.as_deref().unwrap_or_default());
@@ -395,6 +402,9 @@ impl Prober {
             latency_ms,
             body,
             error,
+            // The gateway's own refusals carry a code that is not one of
+            // the `upstream_*` ones (T05 §4.6.5).
+            refused: code.is_some_and(|code| !code.starts_with("upstream_")),
         })
     }
 }
@@ -405,6 +415,8 @@ struct Answer {
     latency_ms: u64,
     body: Option<Bytes>,
     error: Option<ProbeErrorRecord>,
+    /// The gateway refused the request itself; the provider was not asked.
+    refused: bool,
 }
 
 fn unknown(provider: &str) -> ApiError {
