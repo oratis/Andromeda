@@ -1,0 +1,8 @@
+{"type":"apt",
+ "spawn_id":"3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10",
+ "operation":"install",
+ "packages":["jq"],
+ "proxy":"http://apt-3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10:0123456789abcdef@127.0.0.1:7780",
+ "hidden_paths":["/home/alice"],
+ "limits":{"wall_seconds":900,"cpu_seconds":null,"memory_bytes":2147483648,"max_processes":512},
+ "label":"apt:3f0c9a1e"}
