@@ -18,3 +18,5 @@ indexmap      2     # toml's preserve_order feature, not enabled
 pkcs8         0.11  # ed25519's pkcs8 feature, not enabled
 spki          0.8   # pkcs8, behind ed25519's pkcs8 feature, not enabled
 toml_writer   1     # toml's display feature, not enabled (parse only)
+try-lock      0.2   # hyper's client feature, enabled only by andromeda-gateway, which no image binary links yet
+want          0.3   # hyper's client feature, enabled only by andromeda-gateway, which no image binary links yet

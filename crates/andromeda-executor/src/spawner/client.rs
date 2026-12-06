@@ -11,10 +11,11 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::codec::{read_frame, write_frame};
 use crate::proto::{
-    Account, Applied, Attach, Attached, CapabilitiesQuery, ClientMessage, DecodeError, Direction,
-    ErrorMessage, Exit, Frame, Hello, HelloOk, HelperCapabilities, HelperMessage, KillAll,
-    KillAllOk, LiveSpawn, PROTOCOL_VERSION, ReadFrameError, Role, Signal, SignalRequest,
-    SignalTarget, SpawnFailed, SpawnId, SpawnRequest, Spawned, Started, Unblock,
+    Account, Applied, AptDone, AptPhaseStarted, AptRequest, Attach, Attached, CapabilitiesQuery,
+    ClientMessage, DecodeError, Direction, ErrorMessage, Exit, Frame, Hello, HelloOk,
+    HelperCapabilities, HelperMessage, KillAll, KillAllOk, LiveSpawn, PROTOCOL_VERSION,
+    ReadFrameError, Role, Signal, SignalRequest, SignalTarget, SpawnFailed, SpawnId, SpawnRequest,
+    Spawned, Started, Unblock,
 };
 
 /// Interval of the control connection keepalive (T06 §4.3.2).
@@ -361,6 +362,15 @@ impl SpawnerClient {
         self.process(ClientMessage::Spawn(Box::new(request))).await
     }
 
+    /// Run the root apt channel on its own connection (T06 §4.4.3).
+    ///
+    /// # Errors
+    /// Connection failures. Validation failures arrive as
+    /// [`ProcessEvent::Rejected`].
+    pub async fn apt(&self, request: AptRequest) -> Result<ProcessConnection, ClientError> {
+        self.process(ClientMessage::Apt(Box::new(request))).await
+    }
+
     /// Reclaim a detached service.
     ///
     /// # Errors
@@ -409,6 +419,8 @@ impl SpawnerClient {
                         Ok(HelperMessage::SpawnFailed(m)) => ProcessEvent::SpawnFailed(m),
                         Ok(HelperMessage::Exit(m)) => ProcessEvent::Exit(m),
                         Ok(HelperMessage::Attached(m)) => ProcessEvent::Attached(m),
+                        Ok(HelperMessage::AptPhase(m)) => ProcessEvent::AptPhase(m),
+                        Ok(HelperMessage::AptDone(m)) => ProcessEvent::AptDone(m),
                         Ok(HelperMessage::Error(m)) => ProcessEvent::Rejected(m),
                         Ok(other) => ProcessEvent::Lost(format!("unexpected {other:?}")),
                         Err(err) => ProcessEvent::Lost(err.to_string()),
@@ -421,7 +433,10 @@ impl SpawnerClient {
                 };
                 let terminal = matches!(
                     event,
-                    ProcessEvent::Exit(_) | ProcessEvent::SpawnFailed(_) | ProcessEvent::Lost(_)
+                    ProcessEvent::Exit(_)
+                        | ProcessEvent::SpawnFailed(_)
+                        | ProcessEvent::AptDone(_)
+                        | ProcessEvent::Lost(_)
                 );
                 let rejected = matches!(&event, ProcessEvent::Rejected(m)
                     if !matches!(m.code, crate::proto::ErrorCode::AlreadyAttached | crate::proto::ErrorCode::NotFound));
@@ -444,6 +459,10 @@ pub enum ProcessEvent {
     SpawnFailed(SpawnFailed),
     Exit(Exit),
     Attached(Attached),
+    /// One phase of an apt run started (`apt_phase`).
+    AptPhase(AptPhaseStarted),
+    /// An apt run ended (`apt_done`): the last event of its connection.
+    AptDone(Box<AptDone>),
     /// The helper refused the request (`error`).
     Rejected(ErrorMessage),
     /// The connection broke before a terminal event.

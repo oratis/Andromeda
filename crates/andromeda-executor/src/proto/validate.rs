@@ -9,7 +9,7 @@ use andromeda_core::action::MAX_ARGV_BYTES;
 use andromeda_core::normalized_absolute;
 use thiserror::Error;
 
-use super::{ErrorCode, OnDisconnect, SpawnKind, SpawnRequest};
+use super::{ErrorCode, OnDisconnect, SpawnKind, SpawnLimits, SpawnRequest};
 
 /// Compile-time ceiling on `wall_seconds` and `cpu_seconds`, equal to T02's
 /// built-in `[ceiling].exec`.
@@ -78,10 +78,39 @@ pub(crate) fn valid_env_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
-fn valid_label(label: &str) -> bool {
+pub(crate) fn valid_label(label: &str) -> bool {
     !label.is_empty()
         && label.len() <= MAX_LABEL_BYTES
         && label.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// H10: every limit within the compile-time ceilings.
+///
+/// # Errors
+/// The first limit out of range.
+pub(crate) fn check_limits(limits: &SpawnLimits) -> Result<(), ShapeError> {
+    if limits.wall_seconds == 0 || limits.wall_seconds > HARD_MAX_SECONDS {
+        return Err(exceeded("wall_seconds must be within 1..=14400"));
+    }
+    if limits
+        .cpu_seconds
+        .is_some_and(|s| s == 0 || s > HARD_MAX_SECONDS)
+    {
+        return Err(exceeded("cpu_seconds must be within 1..=14400"));
+    }
+    if limits
+        .memory_bytes
+        .is_some_and(|m| m == 0 || m > HARD_MAX_MEMORY_BYTES)
+    {
+        return Err(exceeded("memory_bytes must be within 1..=16 GiB"));
+    }
+    if limits
+        .max_processes
+        .is_some_and(|p| p == 0 || p > HARD_MAX_PROCESSES)
+    {
+        return Err(exceeded("max_processes must be within 1..=4096"));
+    }
+    Ok(())
 }
 
 impl SpawnRequest {
@@ -144,28 +173,7 @@ impl SpawnRequest {
         }
 
         // H10: compile-time ceilings.
-        let limits = &self.limits;
-        if limits.wall_seconds == 0 || limits.wall_seconds > HARD_MAX_SECONDS {
-            return Err(exceeded("wall_seconds must be within 1..=14400"));
-        }
-        if limits
-            .cpu_seconds
-            .is_some_and(|s| s == 0 || s > HARD_MAX_SECONDS)
-        {
-            return Err(exceeded("cpu_seconds must be within 1..=14400"));
-        }
-        if limits
-            .memory_bytes
-            .is_some_and(|m| m == 0 || m > HARD_MAX_MEMORY_BYTES)
-        {
-            return Err(exceeded("memory_bytes must be within 1..=16 GiB"));
-        }
-        if limits
-            .max_processes
-            .is_some_and(|p| p == 0 || p > HARD_MAX_PROCESSES)
-        {
-            return Err(exceeded("max_processes must be within 1..=4096"));
-        }
+        check_limits(&self.limits)?;
 
         // H11: only services survive their connection.
         if self.on_disconnect == OnDisconnect::Detach && self.kind != SpawnKind::Service {
