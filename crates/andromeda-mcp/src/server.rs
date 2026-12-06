@@ -617,8 +617,13 @@ mod tests {
 
     /// Tags of the calls that saw their cancellation, recorded by `slow`.
     static SAW_CANCEL: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// Tags of the `slow` calls whose handler has started.
+    static STARTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     fn slow(context: &CallContext<'_>, arguments: &Value) -> Value {
+        if let Some(tag) = arguments.get("tag").and_then(Value::as_str) {
+            STARTED.lock().unwrap().push(tag.to_owned());
+        }
         while !context.cancelled.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -821,16 +826,60 @@ mod tests {
 
     #[test]
     fn a_cancelled_call_gets_no_response_and_eof_cancels_the_rest() {
-        let messages = run(
-            &[
-                INIT,
-                r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"slow","arguments":{"tag":"t10"}}}"#,
-                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10}}"#,
-                r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"slow","arguments":{"tag":"t11"}}}"#,
-                r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"echo","arguments":{"n":12}}}"#,
-            ],
-            vec![tool("slow", slow), tool("echo", echo)],
+        // Each step waits for the previous one through a pipe: with all the
+        // input at once, call 11's thread could run the harness check while
+        // call 10 waited for it, and call 10 would then stop before its tool
+        // started (correct, but not what this test is about).
+        let started = |tag: &str| {
+            let since = Instant::now();
+            while !STARTED.lock().unwrap().iter().any(|seen| seen == tag) {
+                assert!(
+                    since.elapsed() < Duration::from_secs(10),
+                    "{tag} never started"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let sink = Sink::default();
+        let (input, mut feed) = std::io::pipe().unwrap();
+        let server = {
+            let sink = sink.clone();
+            std::thread::spawn(move || {
+                let api = FakeApi::harness();
+                serve(
+                    std::io::BufReader::new(input),
+                    sink,
+                    config(vec![tool("slow", slow), tool("echo", echo)]),
+                    &api,
+                )
+                .unwrap();
+            })
+        };
+        let mut send = |line: &str| writeln!(feed, "{line}").unwrap();
+        send(INIT);
+        send(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"slow","arguments":{"tag":"t10"}}}"#,
         );
+        started("t10");
+        send(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10}}"#);
+        send(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"slow","arguments":{"tag":"t11"}}}"#,
+        );
+        send(
+            r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"echo","arguments":{"n":12}}}"#,
+        );
+        started("t11");
+        let since = Instant::now();
+        while !sink.messages().iter().any(|m| m["id"] == 12) {
+            assert!(
+                since.elapsed() < Duration::from_secs(10),
+                "12 never answered"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(feed);
+        server.join().unwrap();
+        let messages = sink.messages();
         assert!(
             messages.iter().all(|m| m["id"] != 10 && m["id"] != 11),
             "{messages:?}"
