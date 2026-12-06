@@ -714,6 +714,7 @@ fn the_view_survives_pruned_history() {
                 keep_days: 365,
             },
             now(),
+            &std::collections::BTreeSet::new(),
         )
         .unwrap();
     drop(lock);
