@@ -1,0 +1,934 @@
+//! The process supervisor (T04 §4.6, T04-6).
+//!
+//! `andromedad` never forks a service: it asks the privileged helper for
+//! a spawn (T06) and keeps only the state machine. One task per service
+//! runs it:
+//!
+//! ```text
+//! Stopped ──start──► Starting ──ready──► Ready
+//!                      │  ▲                │
+//!                  timeout/exit           exit
+//!                      ▼  │                ▼
+//!                    Backoff ◄────────── Exited
+//!                      │
+//!          restart limit reached in the window
+//!                      ▼
+//!                    Failed ──operator restart──► Starting
+//!
+//! any state ──stop──► Stopping ──► Stopped
+//! ```
+//!
+//! The helper, the request each spawn sends and the audit log are traits,
+//! so the machine is tested without a helper, and the boot sequence (T04-4
+//! step 13) supplies the posture-aware request builder.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::future::Future;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::Duration;
+
+use andromeda_core::{NetworkNeed, Principal};
+use andromeda_executor::proto::{
+    Account, OnDisconnect, ProfileName, Requirements, Signal, SignalTarget, SpawnId, SpawnKind,
+    SpawnLimits, SpawnRequest, StdioMode, StdioPlan,
+};
+use andromeda_executor::spawner::{ProcessControl, ProcessEvent, SpawnerClient};
+use andromeda_harness::{
+    ManifestError, ReadyKind, ReadySpec, RestartPolicy, ServiceAccount, ServiceManifest,
+    StopSignal, start_order,
+};
+use andromeda_runtime::{AuditEvent, AuditLog, Durability};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::time::Instant;
+
+use crate::config;
+
+type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Ready this long, the backoff starts again from its first step.
+pub const READY_RESET: Duration = Duration::from_secs(60);
+
+/// How long to wait for the exit after `KILL`.
+pub const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// Service logs rotate at this size, keeping this many old files (T04 §4.6).
+pub const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+pub const LOG_KEEP: usize = 5;
+
+/// `[supervisor]` of the deployment configuration, as durations.
+#[derive(Debug, Clone)]
+pub struct SupervisorConfig {
+    pub backoff: Vec<Duration>,
+    pub crash_window: Duration,
+    pub crash_max: u32,
+    pub ready_reset: Duration,
+    pub kill_wait: Duration,
+    pub log_max_bytes: u64,
+    pub log_keep: usize,
+}
+
+impl SupervisorConfig {
+    #[must_use]
+    pub fn from_config(c: &config::Supervisor) -> Self {
+        Self {
+            backoff: c
+                .restart_backoff_ms
+                .iter()
+                .map(|ms| Duration::from_millis(*ms))
+                .collect(),
+            crash_window: Duration::from_secs(c.crash_loop_window_seconds),
+            crash_max: c.crash_loop_max_restarts,
+            ready_reset: READY_RESET,
+            kill_wait: KILL_WAIT,
+            log_max_bytes: LOG_MAX_BYTES,
+            log_keep: LOG_KEEP,
+        }
+    }
+
+    fn backoff(&self, step: usize) -> Duration {
+        self.backoff
+            .get(step)
+            .or_else(|| self.backoff.last())
+            .copied()
+            .unwrap_or(Duration::from_secs(1))
+    }
+}
+
+/// How a service's process ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExitInfo {
+    pub code: Option<i32>,
+    /// Without the `SIG` prefix.
+    pub signal: Option<String>,
+    pub oom_kill: bool,
+}
+
+/// What the supervisor sees of one spawned process.
+#[derive(Debug, Clone)]
+pub enum ServiceEvent {
+    /// `execve` succeeded.
+    Started {
+        pid: Option<u32>,
+    },
+    Output {
+        stderr: bool,
+        bytes: Vec<u8>,
+    },
+    Exited(ExitInfo),
+    /// The spawn failed, was refused, or its connection broke.
+    Failed(String),
+}
+
+/// A spawned process: its events, and the signals to send it.
+pub struct ServiceProcess {
+    pub events: mpsc::Receiver<ServiceEvent>,
+    pub signals: mpsc::Sender<Signal>,
+}
+
+/// Spawns service processes (the privileged helper in production).
+pub trait Launch: Send + Sync + 'static {
+    fn spawn(&self, request: SpawnRequest) -> BoxFut<'_, Result<ServiceProcess, String>>;
+}
+
+impl Launch for SpawnerClient {
+    fn spawn(&self, request: SpawnRequest) -> BoxFut<'_, Result<ServiceProcess, String>> {
+        Box::pin(async move {
+            let conn = SpawnerClient::spawn(self, request)
+                .await
+                .map_err(|e| e.to_string())?;
+            let (tx, rx) = mpsc::channel(64);
+            let (signals, mut signal_rx) = mpsc::channel::<Signal>(4);
+            let mut events = conn.events;
+            let control = conn.control;
+            tokio::spawn(async move {
+                let mut pid = None;
+                let mut signals_open = true;
+                loop {
+                    tokio::select! {
+                        event = events.recv() => {
+                            let out = match event {
+                                Some(ProcessEvent::Spawned(s)) => {
+                                    pid = Some(s.pid);
+                                    continue;
+                                }
+                                Some(ProcessEvent::Started(_)) => ServiceEvent::Started { pid },
+                                Some(ProcessEvent::Stdout(bytes)) => ServiceEvent::Output { stderr: false, bytes },
+                                Some(ProcessEvent::Stderr(bytes)) => ServiceEvent::Output { stderr: true, bytes },
+                                Some(ProcessEvent::Exit(e)) => ServiceEvent::Exited(ExitInfo {
+                                    code: e.exit_code,
+                                    signal: e.signal,
+                                    oom_kill: e.oom_kill,
+                                }),
+                                Some(ProcessEvent::SpawnFailed(f)) => {
+                                    ServiceEvent::Failed(format!("{}: {}", f.step, f.message))
+                                }
+                                Some(ProcessEvent::Rejected(m)) => {
+                                    ServiceEvent::Failed(format!("refused: {}", m.message))
+                                }
+                                Some(ProcessEvent::Lost(m)) => ServiceEvent::Failed(format!("lost: {m}")),
+                                Some(ProcessEvent::Attached(_)) => continue,
+                                None => ServiceEvent::Failed("the helper connection closed".into()),
+                            };
+                            let terminal = matches!(out, ServiceEvent::Exited(_) | ServiceEvent::Failed(_));
+                            if tx.send(out).await.is_err() || terminal {
+                                break;
+                            }
+                        }
+                        signal = signal_rx.recv(), if signals_open => match signal {
+                            Some(s) => {
+                                let _ = control.send(ProcessControl::Signal(s, SignalTarget::Group)).await;
+                            }
+                            None => signals_open = false,
+                        }
+                    }
+                }
+            });
+            Ok(ServiceProcess {
+                events: rx,
+                signals,
+            })
+        })
+    }
+}
+
+/// Where `service.*` audit records go (the T03 audit log in production).
+pub trait ServiceAudit: Send + Sync + 'static {
+    fn record(&self, kind: &'static str, service: &str, data: Value) -> BoxFut<'_, ()>;
+}
+
+impl ServiceAudit for AuditLog {
+    fn record(&self, kind: &'static str, service: &str, data: Value) -> BoxFut<'_, ()> {
+        let summary = format!("{kind} {service}");
+        Box::pin(async move {
+            let mut event = AuditEvent::new(kind, Principal::Kernel, summary);
+            event.data = data;
+            if let Err(error) = self.append(event, Durability::Batched, Utc::now()).await {
+                tracing::error!(%error, kind, "could not audit a service event");
+            }
+        })
+    }
+}
+
+/// Builds the spawn request for a service (the boot sequence supplies one
+/// that knows the posture, the helper's capabilities and LISA's
+/// environment, T11).
+pub trait ServiceRequests: Send + Sync + 'static {
+    fn request(&self, service: &ServiceManifest, spawn_id: SpawnId) -> SpawnRequest;
+}
+
+/// The plain request of T06 §4.3.4 for a service: `kind = service`,
+/// `label = service:<name>`, the manifest's program, arguments, directory
+/// and variables plus `PATH`, both output streams piped to its log.
+///
+/// `on_disconnect` is `kill` until the supervisor re-attaches to services
+/// after a restart of `andromedad` (T04-6 part 2); with `detach` and no
+/// re-attach, every restart would leave a second copy running.
+#[derive(Debug, Clone)]
+pub struct BasicRequests {
+    pub path: String,
+    pub network: NetworkNeed,
+    pub require: Requirements,
+}
+
+/// The helper's ceiling on `wall_seconds`; a service is not timed out.
+const SERVICE_WALL_SECONDS: u32 = 14_400;
+
+impl ServiceRequests for BasicRequests {
+    fn request(&self, service: &ServiceManifest, spawn_id: SpawnId) -> SpawnRequest {
+        let (account, default_profile) = match service.account {
+            ServiceAccount::Harness => (Account::Harness, "service-lisa"),
+            ServiceAccount::Tool => (Account::Tool, "desktop"),
+        };
+        let profile = service.profile.as_deref().unwrap_or(default_profile);
+        let mut env = service.env.clone();
+        env.insert("PATH".into(), self.path.clone());
+        SpawnRequest {
+            spawn_id,
+            kind: SpawnKind::Service,
+            account,
+            // Checked when the manifest was parsed.
+            profile: ProfileName::new(profile)
+                .unwrap_or_else(|_| unreachable!("profile names are checked with the manifest")),
+            program: service.argv[0].clone(),
+            args: service.argv[1..].to_vec(),
+            env,
+            cwd: service.cwd.clone(),
+            write_roots: vec![],
+            hidden_paths: vec![],
+            network: self.network,
+            limits: SpawnLimits {
+                wall_seconds: SERVICE_WALL_SECONDS,
+                cpu_seconds: None,
+                memory_bytes: None,
+                max_processes: None,
+            },
+            stdio: StdioPlan {
+                stdin: StdioMode::Null,
+                stdout: StdioMode::Pipe,
+                stderr: StdioMode::Pipe,
+            },
+            on_disconnect: OnDisconnect::Kill,
+            require: self.require,
+            label: format!("service:{}", service.name),
+        }
+    }
+}
+
+/// A state of T04 §4.6's machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceState {
+    Stopped,
+    Starting,
+    Ready,
+    Exited,
+    Backoff,
+    Failed,
+    Stopping,
+}
+
+/// The last exit, for `GET /v2/services` (F06 §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LastExit {
+    pub at: DateTime<Utc>,
+    pub code: Option<i32>,
+    pub signal: Option<String>,
+}
+
+/// One service as `GET /v2/services` shows it (the fields F06 §3.3 has
+/// that the supervisor knows; CPU and memory come with the cgroup reader).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServiceStatus {
+    pub name: String,
+    pub account: &'static str,
+    pub source: &'static str,
+    pub critical: bool,
+    pub state: ServiceState,
+    pub pid: Option<u32>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ready_at: Option<DateTime<Utc>>,
+    pub restarts_in_window: usize,
+    pub window_seconds: u64,
+    pub next_restart_in_ms: Option<u64>,
+    pub last_exit: Option<LastExit>,
+    /// Why a service is stopped or failed, when that is not obvious.
+    pub detail: Option<String>,
+    pub log: String,
+}
+
+enum Command {
+    Restart,
+    Stop(oneshot::Sender<()>),
+}
+
+struct Shared {
+    status: StdMutex<BTreeMap<String, ServiceStatus>>,
+    commands: BTreeMap<String, mpsc::Sender<Command>>,
+    order: Vec<String>,
+    critical: broadcast::Sender<String>,
+}
+
+impl Shared {
+    fn status(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, ServiceStatus>> {
+        self.status.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The running supervisor.
+pub struct Supervisor {
+    shared: Arc<Shared>,
+}
+
+/// Everything one service task needs.
+struct Service {
+    spec: ServiceManifest,
+    name: String,
+    launch: Arc<dyn Launch>,
+    requests: Arc<dyn ServiceRequests>,
+    audit: Arc<dyn ServiceAudit>,
+    cfg: SupervisorConfig,
+    log: LogFile,
+    state: watch::Sender<ServiceState>,
+    deps: Vec<watch::Receiver<ServiceState>>,
+    commands: mpsc::Receiver<Command>,
+    shared: Arc<Shared>,
+}
+
+/// How one run of a process ended.
+enum End {
+    Exited {
+        exit: ExitInfo,
+        ready_for: Option<Duration>,
+    },
+    /// The spawn failed or the connection broke.
+    Failed(String),
+    /// Not ready within its timeout; stopped.
+    NotReady,
+    Stopped(oneshot::Sender<()>),
+    Restart,
+}
+
+/// What to do after a run.
+enum Next {
+    Start,
+    Park,
+}
+
+impl Supervisor {
+    /// Start supervising `services`: those whose `profiles` include the
+    /// deployment profile (or name none), each once the services it comes
+    /// after are ready.
+    ///
+    /// # Errors
+    /// An `after` that names no service in this profile, or a cycle.
+    pub fn start(
+        services: Vec<ServiceManifest>,
+        deployment_profile: &str,
+        launch: &Arc<dyn Launch>,
+        requests: &Arc<dyn ServiceRequests>,
+        audit: &Arc<dyn ServiceAudit>,
+        cfg: &SupervisorConfig,
+        logs_dir: &Path,
+    ) -> Result<Self, ManifestError> {
+        let services: Vec<ServiceManifest> = services
+            .into_iter()
+            .filter(|s| s.profiles.is_empty() || s.profiles.iter().any(|p| p == deployment_profile))
+            .collect();
+        let order: Vec<String> = start_order(&services)?
+            .iter()
+            .map(|n| n.as_str().to_owned())
+            .collect();
+        let mut by_name: BTreeMap<String, ServiceManifest> = services
+            .into_iter()
+            .map(|s| (s.name.as_str().to_owned(), s))
+            .collect();
+        let (critical, _) = broadcast::channel(16);
+        let mut commands = BTreeMap::new();
+        let mut receivers = BTreeMap::new();
+        let mut states = BTreeMap::new();
+        // A receiver per service, for the services that come after it.
+        let mut watchers: BTreeMap<String, watch::Receiver<ServiceState>> = BTreeMap::new();
+        let mut rows = BTreeMap::new();
+        for name in &order {
+            let (tx, rx) = mpsc::channel(8);
+            commands.insert(name.clone(), tx);
+            receivers.insert(name.clone(), rx);
+            let (state, watcher) = watch::channel(ServiceState::Stopped);
+            states.insert(name.clone(), state);
+            watchers.insert(name.clone(), watcher);
+            let spec = &by_name[name];
+            rows.insert(
+                name.clone(),
+                ServiceStatus {
+                    name: name.clone(),
+                    account: match spec.account {
+                        ServiceAccount::Harness => "harness",
+                        ServiceAccount::Tool => "tool",
+                    },
+                    source: match spec.source {
+                        andromeda_harness::ServiceSource::Builtin => "builtin",
+                        andromeda_harness::ServiceSource::Generation => "generation",
+                    },
+                    critical: spec.critical,
+                    state: ServiceState::Stopped,
+                    pid: None,
+                    started_at: None,
+                    ready_at: None,
+                    restarts_in_window: 0,
+                    window_seconds: cfg.crash_window.as_secs(),
+                    next_restart_in_ms: None,
+                    last_exit: None,
+                    detail: None,
+                    log: format!("logs/{name}.log"),
+                },
+            );
+        }
+        let shared = Arc::new(Shared {
+            status: StdMutex::new(rows),
+            commands,
+            order: order.clone(),
+            critical,
+        });
+        for name in &order {
+            let spec = by_name.remove(name).unwrap_or_else(|| unreachable!());
+            let deps = spec
+                .after
+                .iter()
+                .filter_map(|d| watchers.get(d.as_str()).cloned())
+                .collect();
+            let service = Service {
+                log: LogFile::new(logs_dir.join(format!("{name}.log")), cfg),
+                name: name.clone(),
+                spec,
+                launch: Arc::clone(launch),
+                requests: Arc::clone(requests),
+                audit: Arc::clone(audit),
+                cfg: cfg.clone(),
+                state: states.remove(name).unwrap_or_else(|| unreachable!()),
+                deps,
+                commands: receivers.remove(name).unwrap_or_else(|| unreachable!()),
+                shared: Arc::clone(&shared),
+            };
+            tokio::spawn(service.run());
+        }
+        Ok(Self { shared })
+    }
+
+    /// Every supervised service, in start order.
+    #[must_use]
+    pub fn status(&self) -> Vec<ServiceStatus> {
+        let status = self.shared.status();
+        self.shared
+            .order
+            .iter()
+            .filter_map(|n| status.get(n).cloned())
+            .collect()
+    }
+
+    /// `POST /v2/services/{name}/restart`: start it again now (a `Failed`
+    /// service with a fresh crash window). `None` for an unknown service.
+    pub async fn restart(&self, name: &str) -> Option<ServiceState> {
+        let tx = self.shared.commands.get(name)?;
+        tx.send(Command::Restart).await.ok()?;
+        Some(ServiceState::Starting)
+    }
+
+    /// Stop every service, in reverse start order, each with its own stop
+    /// signal and grace period.
+    pub async fn stop_all(&self) {
+        for name in self.shared.order.iter().rev() {
+            if let Some(tx) = self.shared.commands.get(name) {
+                let (ack, done) = oneshot::channel();
+                if tx.send(Command::Stop(ack)).await.is_ok() {
+                    let _ = done.await;
+                }
+            }
+        }
+    }
+
+    /// Names of critical services that reached `Failed` (safe mode, T04-12).
+    #[must_use]
+    pub fn critical_failures(&self) -> broadcast::Receiver<String> {
+        self.shared.critical.subscribe()
+    }
+}
+
+const fn signal_of(s: StopSignal) -> Signal {
+    match s {
+        StopSignal::Term => Signal::Term,
+        StopSignal::Int => Signal::Int,
+        StopSignal::Hup => Signal::Hup,
+        StopSignal::Quit => Signal::Quit,
+        StopSignal::Usr1 => Signal::Usr1,
+        StopSignal::Usr2 => Signal::Usr2,
+    }
+}
+
+impl Service {
+    fn set(&self, state: ServiceState, f: impl FnOnce(&mut ServiceStatus)) {
+        if let Some(s) = self.shared.status().get_mut(&self.name) {
+            s.state = state;
+            f(s);
+        }
+        self.state.send_replace(state);
+    }
+
+    async fn audit(&self, kind: &'static str, data: Value) {
+        let mut data = data;
+        data["service"] = json!(self.name);
+        self.audit.record(kind, &self.name, data).await;
+    }
+
+    async fn run(mut self) {
+        let mut window: VecDeque<Instant> = VecDeque::new();
+        let mut step = 0usize;
+        let mut next = Next::Start;
+        loop {
+            if matches!(next, Next::Park) {
+                match self.commands.recv().await {
+                    Some(Command::Restart) => {
+                        window.clear();
+                        step = 0;
+                    }
+                    Some(Command::Stop(ack)) => {
+                        let _ = ack.send(());
+                        continue;
+                    }
+                    None => return,
+                }
+            }
+            if let Some(ack) = self.wait_for_deps().await {
+                self.set(ServiceState::Stopped, |s| s.pid = None);
+                let _ = ack.send(());
+                next = Next::Park;
+                continue;
+            }
+            let end = self.run_once().await;
+            next = self.after(end, &mut window, &mut step).await;
+        }
+    }
+
+    /// Wait until every service this one comes after is ready. A stop
+    /// meanwhile is answered.
+    async fn wait_for_deps(&mut self) -> Option<oneshot::Sender<()>> {
+        loop {
+            if self.deps.iter().all(|d| *d.borrow() == ServiceState::Ready) {
+                return None;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                cmd = self.commands.recv() => match cmd {
+                    Some(Command::Stop(ack)) => return Some(ack),
+                    Some(Command::Restart) => {}
+                    None => return None,
+                }
+            }
+        }
+    }
+
+    async fn run_once(&mut self) -> End {
+        self.set(ServiceState::Starting, |s| {
+            s.pid = None;
+            s.started_at = Some(Utc::now());
+            s.ready_at = None;
+            s.next_restart_in_ms = None;
+            s.detail = None;
+        });
+        let request = self.requests.request(&self.spec, SpawnId::new());
+        let mut process = match self.launch.spawn(request).await {
+            Ok(p) => p,
+            Err(e) => return End::Failed(e),
+        };
+        let timeout = Duration::from_secs(u64::from(self.spec.ready.timeout_seconds));
+        let start_deadline = Instant::now() + timeout;
+        let mut started = false;
+        let mut ready_since: Option<Instant> = None;
+        let probe = probe(self.spec.ready.clone(), timeout);
+        tokio::pin!(probe);
+        loop {
+            tokio::select! {
+                event = process.events.recv() => match event {
+                    Some(ServiceEvent::Started { pid }) => {
+                        started = true;
+                        self.set(ServiceState::Starting, |s| s.pid = pid);
+                    }
+                    Some(ServiceEvent::Output { bytes, .. }) => self.log.write(&bytes),
+                    Some(ServiceEvent::Exited(exit)) => {
+                        return End::Exited { exit, ready_for: ready_since.map(|t| t.elapsed()) };
+                    }
+                    Some(ServiceEvent::Failed(e)) => return End::Failed(e),
+                    None => return End::Failed("the process connection closed".into()),
+                },
+                ok = &mut probe, if started && ready_since.is_none() => {
+                    if ok {
+                        ready_since = Some(Instant::now());
+                        let pid = self.shared.status().get(&self.name).and_then(|s| s.pid);
+                        self.set(ServiceState::Ready, |s| s.ready_at = Some(Utc::now()));
+                        self.audit("service.started", json!({"pid": pid})).await;
+                    } else {
+                        self.stop_process(&mut process).await;
+                        return End::NotReady;
+                    }
+                }
+                () = tokio::time::sleep_until(start_deadline), if !started => {
+                    self.stop_process(&mut process).await;
+                    return End::NotReady;
+                }
+                cmd = self.commands.recv() => match cmd {
+                    Some(Command::Stop(ack)) => {
+                        self.set(ServiceState::Stopping, |_| {});
+                        let exit = self.stop_process(&mut process).await;
+                        self.exited(exit.as_ref(), "stopped").await;
+                        return End::Stopped(ack);
+                    }
+                    Some(Command::Restart) => {
+                        self.set(ServiceState::Stopping, |_| {});
+                        let exit = self.stop_process(&mut process).await;
+                        self.exited(exit.as_ref(), "restart").await;
+                        return End::Restart;
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    /// The stop signal, the grace period, then `KILL`.
+    async fn stop_process(&mut self, process: &mut ServiceProcess) -> Option<ExitInfo> {
+        let _ = process.signals.send(signal_of(self.spec.stop.signal)).await;
+        let grace = Duration::from_secs(u64::from(self.spec.stop.grace_seconds));
+        if let Some(exit) = self.wait_exit(process, grace).await {
+            return Some(exit);
+        }
+        let _ = process.signals.send(Signal::Kill).await;
+        let wait = self.cfg.kill_wait;
+        self.wait_exit(process, wait).await
+    }
+
+    async fn wait_exit(
+        &mut self,
+        process: &mut ServiceProcess,
+        limit: Duration,
+    ) -> Option<ExitInfo> {
+        let deadline = Instant::now() + limit;
+        loop {
+            let event = tokio::time::timeout_at(deadline, process.events.recv())
+                .await
+                .ok()?;
+            match event {
+                Some(ServiceEvent::Exited(exit)) => return Some(exit),
+                Some(ServiceEvent::Output { bytes, .. }) => self.log.write(&bytes),
+                Some(ServiceEvent::Started { .. }) => {}
+                Some(ServiceEvent::Failed(_)) | None => return None,
+            }
+        }
+    }
+
+    async fn exited(&self, exit: Option<&ExitInfo>, next: &str) {
+        let at = Utc::now();
+        let current = *self.state.borrow();
+        self.set(current, |s| {
+            s.pid = None;
+            s.last_exit = exit.map(|e| LastExit {
+                at,
+                code: e.code,
+                signal: e.signal.clone(),
+            });
+        });
+        self.audit(
+            "service.exited",
+            json!({
+                "code": exit.and_then(|e| e.code),
+                "signal": exit.and_then(|e| e.signal.clone()),
+                "oom_kill": exit.is_some_and(|e| e.oom_kill),
+                "next": next,
+            }),
+        )
+        .await;
+    }
+
+    /// Decide what follows a run (T04 §4.6).
+    async fn after(&mut self, end: End, window: &mut VecDeque<Instant>, step: &mut usize) -> Next {
+        let detail = match end {
+            End::Stopped(ack) => {
+                self.set(ServiceState::Stopped, |s| s.pid = None);
+                let _ = ack.send(());
+                return Next::Park;
+            }
+            End::Restart => {
+                self.audit(
+                    "service.restarted",
+                    json!({"reason": "operator", "backoff_ms": 0}),
+                )
+                .await;
+                return Next::Start;
+            }
+            End::Exited { exit, ready_for } => {
+                if ready_for.is_some_and(|d| d >= self.cfg.ready_reset) {
+                    *step = 0;
+                }
+                let policy = self.spec.restart;
+                let clean = exit.code == Some(0);
+                // Not applicable here (exit 0 before ready), or done.
+                let done = (clean && ready_for.is_none() && policy != RestartPolicy::Always)
+                    || policy == RestartPolicy::Never
+                    || (clean && policy == RestartPolicy::OnFailure);
+                self.set(ServiceState::Exited, |_| {});
+                let next = if done { "stopped" } else { "restart" };
+                self.exited(Some(&exit), next).await;
+                if done {
+                    self.set(ServiceState::Stopped, |s| {
+                        s.detail = clean.then(|| "exited 0".to_owned());
+                    });
+                    return Next::Park;
+                }
+                format!(
+                    "exited with {}",
+                    exit.code.map_or_else(
+                        || format!("signal {}", exit.signal.as_deref().unwrap_or("?")),
+                        |c| format!("code {c}")
+                    )
+                )
+            }
+            End::Failed(e) => {
+                self.exited(None, "restart").await;
+                e
+            }
+            End::NotReady => "not ready within its timeout".to_owned(),
+        };
+        let now = Instant::now();
+        while window
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > self.cfg.crash_window)
+        {
+            window.pop_front();
+        }
+        if window.len() >= self.cfg.crash_max as usize {
+            self.set(ServiceState::Failed, |s| {
+                s.restarts_in_window = window.len();
+                s.detail = Some(format!("crash loop: {detail}"));
+            });
+            self.audit(
+                "service.exited",
+                json!({"next": "failed", "restarts_in_window": window.len(), "detail": detail}),
+            )
+            .await;
+            if self.spec.critical {
+                let _ = self.shared.critical.send(self.name.clone());
+            }
+            return Next::Park;
+        }
+        window.push_back(now);
+        let delay = self.cfg.backoff(*step);
+        *step += 1;
+        let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.set(ServiceState::Backoff, |s| {
+            s.restarts_in_window = window.len();
+            s.next_restart_in_ms = Some(ms);
+            s.detail = Some(detail.clone());
+        });
+        self.audit(
+            "service.restarted",
+            json!({"reason": detail, "backoff_ms": ms, "restarts_in_window": window.len()}),
+        )
+        .await;
+        tokio::select! {
+            () = tokio::time::sleep(delay) => Next::Start,
+            cmd = self.commands.recv() => match cmd {
+                Some(Command::Stop(ack)) => {
+                    self.set(ServiceState::Stopped, |s| s.next_restart_in_ms = None);
+                    let _ = ack.send(());
+                    Next::Park
+                }
+                Some(Command::Restart) | None => Next::Start,
+            }
+        }
+    }
+}
+
+/// Whether the service became ready within `timeout` (T04 §4.6 `[ready]`).
+async fn probe(ready: ReadySpec, timeout: Duration) -> bool {
+    let target = ready.target.unwrap_or_default();
+    let kind = ready.kind;
+    if kind == ReadyKind::Delay {
+        let secs = target.parse::<u64>().unwrap_or(1);
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        return true;
+    }
+    tokio::time::timeout(timeout, async move {
+        loop {
+            let ok = match kind {
+                ReadyKind::None | ReadyKind::Delay => true,
+                ReadyKind::Tcp => tokio::net::TcpStream::connect(&target).await.is_ok(),
+                ReadyKind::File => Path::new(&target).exists(),
+                ReadyKind::Http => http_ok(&target).await,
+            };
+            if ok {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// `GET` the URL over HTTP/1.0; 2xx and 3xx count as ready.
+async fn http_ok(url: &str) -> bool {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let (authority, path) = rest
+        .split_once('/')
+        .map_or((rest, "/".to_owned()), |(a, p)| (a, format!("/{p}")));
+    let Ok(mut stream) = tokio::net::TcpStream::connect(authority).await else {
+        return false;
+    };
+    let request = format!("GET {path} HTTP/1.0\r\nHost: {authority}\r\n\r\n");
+    if stream.write_all(request.as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut head = [0u8; 12];
+    if stream.read_exact(&mut head).await.is_err() {
+        return false;
+    }
+    // "HTTP/1.x NNN"
+    head.starts_with(b"HTTP/1.") && matches!(head[9], b'2' | b'3')
+}
+
+/// `logs/<service>.log`, rotated at a size with a number of old files kept.
+struct LogFile {
+    path: PathBuf,
+    file: Option<File>,
+    size: u64,
+    max: u64,
+    keep: usize,
+}
+
+impl LogFile {
+    fn new(path: PathBuf, cfg: &SupervisorConfig) -> Self {
+        Self {
+            path,
+            file: None,
+            size: 0,
+            max: cfg.log_max_bytes,
+            keep: cfg.log_keep,
+        }
+    }
+
+    fn open(&mut self) -> std::io::Result<&mut File> {
+        if self.file.is_none() {
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o640)
+                .open(&self.path)?;
+            self.size = file.metadata()?.len();
+            self.file = Some(file);
+        }
+        self.file
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("log not open"))
+    }
+
+    fn rotate(&mut self) -> std::io::Result<()> {
+        self.file = None;
+        let numbered = |n: usize| PathBuf::from(format!("{}.{n}", self.path.display()));
+        let _ = fs::remove_file(numbered(self.keep));
+        for n in (1..self.keep).rev() {
+            let from = numbered(n);
+            if from.exists() {
+                fs::rename(&from, numbered(n + 1))?;
+            }
+        }
+        fs::rename(&self.path, numbered(1))?;
+        self.size = 0;
+        Ok(())
+    }
+
+    /// Best effort: a log that cannot be written never stops the service.
+    fn write(&mut self, bytes: &[u8]) {
+        let result = (|| {
+            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            if self.size > 0 && self.size.saturating_add(len) > self.max {
+                self.rotate()?;
+            }
+            let file = self.open()?;
+            file.write_all(bytes)?;
+            self.size = self.size.saturating_add(len);
+            Ok::<(), std::io::Error>(())
+        })();
+        if let Err(error) = result {
+            tracing::warn!(%error, path = %self.path.display(), "could not write a service log");
+        }
+    }
+}

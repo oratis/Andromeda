@@ -13,6 +13,10 @@ path = "src/main.rs"
 
 [dependencies]
 andromeda-core.workspace = true
+# The supervisor spawns services through the privileged helper (T04-6).
+andromeda-executor.workspace = true
+# Service manifests (T04 §4.6).
+andromeda-harness.workspace = true
 andromeda-policy.workspace = true
 andromeda-runtime.workspace = true
 axum.workspace = true
@@ -27,7 +31,9 @@ http-body-util = "0.1.3"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+# `sync`, `time` and `io-util`: the supervisor's timers, channels and
+# readiness probes.
+tokio = { workspace = true, features = ["io-util", "sync", "time"] }
 # Deployment configuration (`src/config.rs`); same version and features as
 # `andromeda-policy`, so this adds no lockfile entry.
 toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }
