@@ -32,6 +32,9 @@ pub struct CallEntry {
     pub posture_digest: String,
     /// The execution that ran this call's `Execute`, once started.
     pub consumed_by: Option<String>,
+    /// When that execution started (the `executed` record's time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_at: Option<DateTime<Utc>>,
 }
 
 /// The most recent calls, oldest first; a call decided again (an `Ask`
@@ -88,7 +91,7 @@ impl RecentCalls {
 
     /// A call older than the kept calls cannot be checked here; its
     /// authorization is stale for the executor anyway (T06 §4.12.3).
-    fn set_executed(&mut self, executed: &ExecutedRec) -> Result<(), String> {
+    fn set_executed(&mut self, executed: &ExecutedRec, at: DateTime<Utc>) -> Result<(), String> {
         let Some(entry) = self.entries.get_mut(&executed.call) else {
             return Ok(());
         };
@@ -99,6 +102,7 @@ impl RecentCalls {
             return Err("a call executed twice".into());
         }
         entry.consumed_by = Some(executed.exec.clone());
+        entry.executed_at = Some(at);
         Ok(())
     }
 }
@@ -223,7 +227,7 @@ impl SessionState {
             SessionRec::Opened(_) => return Err("a second `opened` record".into()),
             SessionRec::Call(call) => self.call(call, at),
             SessionRec::Outcome(outcome) => self.recent.set_outcome(outcome),
-            SessionRec::Executed(e) => self.recent.set_executed(e)?,
+            SessionRec::Executed(e) => self.recent.set_executed(e, at)?,
             SessionRec::Tainted(t) => {
                 for source in &t.sources {
                     self.taint
@@ -281,6 +285,7 @@ impl SessionState {
                 generation: self.envelope.generation,
                 posture_digest: self.envelope.posture_digest.clone(),
                 consumed_by: None,
+                executed_at: None,
             },
         );
     }

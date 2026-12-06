@@ -153,6 +153,10 @@ pub struct CreateSession {
     pub client_ref: Option<String>,
 }
 
+/// How long past an execution's own wall-time limit a missing outcome
+/// still counts as work in flight for the idle close.
+pub const EXEC_OUTCOME_GRACE_SECONDS: i64 = 60;
+
 /// What `POST /v2/sessions` answered: a new session (201) or the open
 /// session that already has this `client_ref` (200).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1534,14 +1538,22 @@ impl SessionService {
     }
 
     /// Work in flight: an execution started (`executed`) without an
-    /// outcome yet, or a reservation not settled (a model request, an
-    /// execution's bound).
-    fn busy(&self, state: &SessionState) -> bool {
-        state
-            .recent
-            .newest(RECENT_CALLS)
-            .any(|c| c.consumed_by.is_some() && c.outcome.is_none())
-            || self.inner.usage.has_open_reservation(state.id)
+    /// outcome yet, until its own wall-time limit plus
+    /// [`EXEC_OUTCOME_GRACE_SECONDS`] has passed (a killed shim or a crashed
+    /// harness never reports, and must not hold the share until the
+    /// envelope expires); or a reservation not settled (a model request,
+    /// an execution's bound).
+    fn busy(&self, state: &SessionState, now: DateTime<Utc>) -> bool {
+        state.recent.newest(RECENT_CALLS).any(|c| {
+            let wall = c
+                .decision
+                .constraints
+                .as_ref()
+                .map_or(0, |k| i64::from(k.limits.wall_seconds));
+            let until = c.executed_at.unwrap_or(c.at)
+                + chrono::TimeDelta::seconds(wall + EXEC_OUTCOME_GRACE_SECONDS);
+            c.consumed_by.is_some() && c.outcome.is_none() && now < until
+        }) || self.inner.usage.has_open_reservation(state.id)
     }
 
     /// Close the subagent sessions that have had no record for
@@ -1648,8 +1660,11 @@ impl SessionService {
         }
         let live = guard.as_mut().ok_or(SessionError::NotFound(id))?;
         let state = &mut live.state;
+        // A subagent already closed in memory (its close failed after the
+        // record) is finished here too, so its share is released.
         if let Some(cutoff) = idle_since
-            && (state.closed.is_some() || state.active_at > cutoff || self.busy(state))
+            && state.closed.is_none()
+            && (state.active_at > cutoff || self.busy(state, now))
         {
             return Ok(None);
         }

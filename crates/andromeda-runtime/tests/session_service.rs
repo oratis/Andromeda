@@ -2041,3 +2041,50 @@ async fn idle_close_waits_for_work_in_flight() {
     assert_eq!(k.view(parent).await.usage, tokens(120));
     k.stop().await;
 }
+
+/// Re-review (#190): an execution that started but never reported keeps a
+/// subagent busy only until its own wall-time limit plus the grace period;
+/// then the idle close takes it and releases its share.
+#[tokio::test]
+async fn a_lost_outcome_holds_a_subagent_only_for_its_time_limit() {
+    let vol = Volume::new();
+    let cfg = SessionConfig {
+        subagent_idle_close_seconds: 30,
+        ..SessionConfig::default()
+    };
+    let k = vol.run(Issuer::new(7), cfg).await;
+    let parent = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(parent)).await.unwrap();
+    let call = CallId::new();
+    k.svc
+        .authorize(
+            Principal::Harness,
+            child,
+            request(call, json!([execute(&["test"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    let ExecLookup::Found(found) = k.svc.authorized_execute(child, call, now()).await.unwrap()
+    else {
+        panic!("the execution was not allowed");
+    };
+    assert!(
+        k.svc
+            .consume_execute(child, call, "exec-1".into(), now())
+            .await
+            .unwrap()
+    );
+    let limit = i64::from(found.constraints.limits.wall_seconds)
+        + andromeda_runtime::sessions::EXEC_OUTCOME_GRACE_SECONDS;
+    // Idle for longer than 30 seconds, but the execution may still run.
+    let during = now() + TimeDelta::seconds(limit - 1);
+    assert_eq!(k.svc.close_idle(during).await.unwrap(), vec![]);
+    // Its limit has passed and nothing reported: closed and settled.
+    let after = now() + TimeDelta::seconds(limit + 1);
+    let closed = k.svc.close_idle(after).await.unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].session, child);
+    assert_eq!(k.usage.allocations(), vec![]);
+    k.stop().await;
+}
