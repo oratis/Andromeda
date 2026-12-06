@@ -129,6 +129,69 @@
 [Keys::ProbeFailed disabled] openrouter ✘ the provider is not enabled; run `andromeda setup` to choose it.
 [Keys::ProbeFailed upstream_error] openrouter ✘ the provider answered with an error (HTTP 500): could not resolve openrouter.ai
 [Keys::ProbeFailed something_new] openrouter ✘ the provider answered with an error: could not resolve openrouter.ai
+[Gen::ListColumns] 	GEN	CREATED	SOURCE	VERIFIED	MARKS
+[Gen::Verified] passed
+[Gen::Verified] failed
+[Gen::Verified] not verified
+[Gen::Marks] pending review, pinned, good
+[Gen::Marks] 
+[Gen::Marks] pending review: ?, good
+[Gen::NoGenerations] andromedad lists no generations
+[Gen::Unreadable] cannot read andromedad's answer: it has no `files` list
+[Gen::ShowTitle] Generation 17: 新增 repo_digest 工具
+[Gen::ShowTitle] Generation 1
+[Gen::ShowFacts] parent 16 · created 2026-12-03 15:20 UTC · source change 5d21aa07 (harness) · pending review
+[Gen::ShowFacts] parent none · created 2026-12-01 09:00 UTC · source factory · good since 2026-12-01 09:05 UTC
+[Gen::ShowFacts] parent 16 · created 2026-12-03 15:20 UTC · source drift · pending review: ?
+[Gen::Classification] ring2 · tool · executable content · new egress: api.github.com
+[Gen::Classification] ring2 · none · no executable content · new egress: none
+[Gen::FactoryConflicts] factory files changed under this overlay: policy/base.toml
+[Gen::Check]   ✔ lisa.health (212 ms)
+[Gen::Check]   ✘ reload.policy
+[Gen::EntryColumns] DOMAIN	PATH	OP	MODE	SHA256
+[Gen::File] === andromeda/tools/repo_digest/tool.toml (put)
+[Gen::DiffCut] … (the diff is cut at 64 KiB)
+[Gen::Binary] binary, 20480 bytes, sha256 9f2c41d7a0e3…
+[Gen::Binary] binary, size unknown
+[Gen::BinaryDeleted] binary, deleted
+[Gen::NoDifference] generations 15 and 18 have the same content
+[Gen::NoCurrent] andromedad reports no current generation
+[Gen::NoPrevious] the current generation has no parent to go back to
+[Gen::NoGood] no generation is marked good
+[Gen::AlreadyCurrent] generation 17 is the current one; nothing to roll back
+[Gen::RollbackPlan] This makes a new generation with the content of generation 15; numbers never go back and the history stays. From the current generation 17, 2 files change:
+[Gen::RollbackPlan] This makes a new generation with the content of generation 15; numbers never go back and the history stays. From the current generation 17, 1 file changes:
+[Gen::RollbackPlan] This makes a new generation with the content of generation 15; numbers never go back and the history stays. From the current generation 17, no file's content changes.
+[Gen::PlanFile]   andromeda/policy/base.toml (delete)
+[Gen::RollbackPackages] packages.toml changes: the rollback installs or removes packages.
+[Gen::RollbackTarget] Generation 15 is pending review, and the new generation will be too. Its verification failed.
+[Gen::RollbackTarget] Generation 15 is not pending review. Its verification passed.
+[Gen::RollbackTarget] andromedad does not say whether generation 15 is pending review; the new generation takes its mark. It was not verified.
+[Gen::RollbackUnassessed] Whether this loosens the policy is not assessed here: read `andromeda gen diff 17 15` first.
+[Gen::CurrentMoved] the current generation moved from 17 to 18 after the plan was shown; nothing was sent: run the rollback again
+[Gen::Prompt] Continue? [y/N] 
+[Gen::RollbackNeedsYes] a rollback needs a confirmation: pass --yes when there is no terminal to confirm on
+[Gen::Cancelled] cancelled; nothing changed
+[Gen::RolledBack] Generation 18 is active, with the content of generation 15. Verification passed.
+[Gen::RolledBack] A new generation is active, with the content of generation 15.
+[Gen::RolledBack] Generation 18 is active, with the content of generation 15. Verification failed: see `andromeda gen show`.
+[Gen::Pinned] Generation 9 is pinned.
+[Gen::Unpinned] Generation 9 is no longer pinned.
+[Gen::MarkGoodTarget] This marks the current generation 17 good and clears its "pending review" mark: read `andromeda gen show 17` first.
+[Gen::MarkGoodTarget] This marks the current generation 17 good.
+[Gen::MarkGoodTarget] This marks the current generation 17 good and clears its "pending review" mark if it has one: andromedad does not say.
+[Gen::MarkGoodNeedsYes] marking good a generation that may be pending review needs a confirmation: pass --yes when there is no terminal to confirm on
+[Gen::MarkedGood] Generation 17 is marked good and is no longer pending review.
+[Gen::MarkedGood] Generation 12 is marked good and is no longer pending review. The good pointer stays at generation 17, which `rollback --last-good` goes to.
+[Gen::Source] change 5d21aa07 (harness)
+[Gen::Source] change 91c04e2b
+[Gen::Source] rollback → 12
+[Gen::Source] rollback
+[Gen::Source] factory
+[Gen::Source] drift adopted
+[Gen::Source] factory update
+[Gen::Source] imported
+[Gen::Source] unknown
 [Ops::ServicesHeader] NAME	ACCOUNT	STATE	PID	UPTIME	RESTARTS	MEMORY
 [Ops::ServicesFooter] 1 supervised process. Internal components: gateway ready · spawner ready · scheduler ready
 [Ops::Restarting] restarting lisa (starting)

@@ -270,12 +270,184 @@ pub(crate) enum Msg {
     InvalidRequest { detail: String },
     /// `andromeda keys` (T10 §4.6.1, F01 §3.5).
     Keys(KeysMsg),
+    /// `andromeda gen` (T10 §4.6.4).
+    Gen(GenMsg),
     /// `andromeda services`, `stop` and `resume` (T10 §4.6.6).
     Ops(OpsMsg),
     /// `andromeda exec` (T10 §4.6.7).
     Exec(ExecMsg),
     /// `andromeda doctor` (T10 §4.6.2, F06 §3.1).
     Doctor(DoctorMsg),
+}
+
+/// The lines of `andromeda gen` (T10 §4.6.4). Text from the daemon is
+/// sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GenMsg {
+    /// The `gen list` column names, tab-separated.
+    ListColumns,
+    /// Where a generation came from.
+    Source(GenSource),
+    /// Its verification: passed, failed, or not run (`None`).
+    Verified {
+        ok: Option<bool>,
+    },
+    /// Its marks: pending review (tainted; `None` when the answer does not
+    /// say), pinned, good.
+    Marks {
+        tainted: Option<bool>,
+        pinned: bool,
+        good: bool,
+    },
+    /// `gen list` found none.
+    NoGenerations,
+    /// The answer has no list `key`, or not as a list.
+    Unreadable {
+        key: &'static str,
+    },
+    /// `gen show`: the first line.
+    ShowTitle {
+        generation: u64,
+        title: Option<String>,
+    },
+    /// `gen show`: parent, time, source and marks.
+    ShowFacts {
+        parent: Option<u64>,
+        created: String,
+        source: String,
+        tainted: Option<bool>,
+        good_since: Option<String>,
+    },
+    /// `gen show`: the change classification of a generation (T01 §4.5).
+    Classification {
+        ring: String,
+        kinds: String,
+        executable: bool,
+        egress: String,
+    },
+    /// `gen show`: factory files that changed under the overlay (T08 §4.4).
+    FactoryConflicts {
+        paths: String,
+    },
+    /// One verification check.
+    Check {
+        name: String,
+        ok: bool,
+        ms: Option<u64>,
+    },
+    /// The manifest entries' column names, tab-separated.
+    EntryColumns,
+    /// A file in a diff: its header.
+    File {
+        domain: String,
+        path: String,
+        op: String,
+    },
+    /// The daemon cut a long text diff.
+    DiffCut,
+    /// A binary file in a diff.
+    Binary {
+        size: Option<u64>,
+        sha256: Option<String>,
+    },
+    /// A binary file a diff deletes.
+    BinaryDeleted,
+    /// Two generations with the same content.
+    NoDifference {
+        from: u64,
+        to: u64,
+    },
+    /// No current generation.
+    NoCurrent,
+    /// `rollback --previous`: the current generation has no parent.
+    NoPrevious,
+    /// `rollback --last-good`: none is marked good.
+    NoGood,
+    /// A rollback to the current generation.
+    AlreadyCurrent {
+        generation: u64,
+    },
+    /// What a rollback will do (on stderr, before asking): the files that
+    /// change from the current generation `from`.
+    RollbackPlan {
+        from: u64,
+        to: u64,
+        files: usize,
+    },
+    /// One file of the plan.
+    PlanFile {
+        domain: String,
+        path: String,
+        op: String,
+    },
+    /// The plan changes `packages.toml`.
+    RollbackPackages,
+    /// The target's review mark, which the new generation inherits, and
+    /// its verification.
+    RollbackTarget {
+        generation: u64,
+        tainted: Option<bool>,
+        verified: Option<bool>,
+    },
+    /// The plan does not judge the policy: `gen diff` shows the content.
+    RollbackUnassessed {
+        from: u64,
+        to: u64,
+    },
+    /// The current generation is not the one the plan was made from.
+    CurrentMoved {
+        was: u64,
+        now: u64,
+    },
+    /// The confirmation prompt (no newline: the answer follows).
+    Prompt,
+    /// No terminal to ask on and no `--yes`.
+    RollbackNeedsYes,
+    /// The answer was not yes.
+    Cancelled,
+    /// The rollback is done.
+    RolledBack {
+        generation: Option<u64>,
+        to: u64,
+        verified: Option<bool>,
+    },
+    Pinned {
+        generation: u64,
+    },
+    Unpinned {
+        generation: u64,
+    },
+    /// `mark-good` without a number: which generation, and whether it is
+    /// pending review.
+    MarkGoodTarget {
+        generation: u64,
+        tainted: Option<bool>,
+    },
+    /// No terminal to ask on and no `--yes`.
+    MarkGoodNeedsYes,
+    /// Marked good; `good` is the good pointer when it stays elsewhere.
+    MarkedGood {
+        generation: u64,
+        good: Option<u64>,
+    },
+}
+
+/// Where a generation came from (T08 §4.4 `meta.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GenSource {
+    Change {
+        change: String,
+        proposer: Option<String>,
+    },
+    Rollback {
+        to: Option<u64>,
+    },
+    Factory,
+    Drift,
+    FactoryUpdate,
+    Other {
+        kind: Option<String>,
+    },
 }
 
 /// The lines of `andromeda services`, `stop` and `resume`. Every text that
@@ -800,6 +972,44 @@ mod tests {
             Msg::UnreadableResponse { .. } => "UnreadableResponse",
             Msg::InvalidRequest { .. } => "InvalidRequest",
             Msg::Keys(keys) => keys_variant(keys),
+            Msg::Gen(message) => match message {
+                GenMsg::ListColumns => "Gen::ListColumns",
+                GenMsg::Source(_) => "Gen::Source",
+                GenMsg::Verified { .. } => "Gen::Verified",
+                GenMsg::Marks { .. } => "Gen::Marks",
+                GenMsg::NoGenerations => "Gen::NoGenerations",
+                GenMsg::Unreadable { .. } => "Gen::Unreadable",
+                GenMsg::ShowTitle { .. } => "Gen::ShowTitle",
+                GenMsg::ShowFacts { .. } => "Gen::ShowFacts",
+                GenMsg::Classification { .. } => "Gen::Classification",
+                GenMsg::FactoryConflicts { .. } => "Gen::FactoryConflicts",
+                GenMsg::Check { .. } => "Gen::Check",
+                GenMsg::EntryColumns => "Gen::EntryColumns",
+                GenMsg::File { .. } => "Gen::File",
+                GenMsg::DiffCut => "Gen::DiffCut",
+                GenMsg::Binary { .. } => "Gen::Binary",
+                GenMsg::BinaryDeleted => "Gen::BinaryDeleted",
+                GenMsg::NoDifference { .. } => "Gen::NoDifference",
+                GenMsg::NoCurrent => "Gen::NoCurrent",
+                GenMsg::NoPrevious => "Gen::NoPrevious",
+                GenMsg::NoGood => "Gen::NoGood",
+                GenMsg::AlreadyCurrent { .. } => "Gen::AlreadyCurrent",
+                GenMsg::RollbackPlan { .. } => "Gen::RollbackPlan",
+                GenMsg::PlanFile { .. } => "Gen::PlanFile",
+                GenMsg::RollbackPackages => "Gen::RollbackPackages",
+                GenMsg::RollbackTarget { .. } => "Gen::RollbackTarget",
+                GenMsg::RollbackUnassessed { .. } => "Gen::RollbackUnassessed",
+                GenMsg::CurrentMoved { .. } => "Gen::CurrentMoved",
+                GenMsg::Prompt => "Gen::Prompt",
+                GenMsg::RollbackNeedsYes => "Gen::RollbackNeedsYes",
+                GenMsg::Cancelled => "Gen::Cancelled",
+                GenMsg::RolledBack { .. } => "Gen::RolledBack",
+                GenMsg::Pinned { .. } => "Gen::Pinned",
+                GenMsg::Unpinned { .. } => "Gen::Unpinned",
+                GenMsg::MarkGoodTarget { .. } => "Gen::MarkGoodTarget",
+                GenMsg::MarkGoodNeedsYes => "Gen::MarkGoodNeedsYes",
+                GenMsg::MarkedGood { .. } => "Gen::MarkedGood",
+            },
             Msg::Ops(ops) => match ops {
                 OpsMsg::ServicesHeader => "Ops::ServicesHeader",
                 OpsMsg::ServicesFooter { .. } => "Ops::ServicesFooter",
@@ -955,7 +1165,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 82] = [
+    const VARIANTS: [&str; 118] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -1020,6 +1230,42 @@ mod tests {
         "Keys::RemovePrompt",
         "Keys::RemoveNeedsYes",
         "Keys::Removed",
+        "Gen::ListColumns",
+        "Gen::Source",
+        "Gen::Verified",
+        "Gen::Marks",
+        "Gen::NoGenerations",
+        "Gen::Unreadable",
+        "Gen::ShowTitle",
+        "Gen::ShowFacts",
+        "Gen::Classification",
+        "Gen::FactoryConflicts",
+        "Gen::Check",
+        "Gen::EntryColumns",
+        "Gen::File",
+        "Gen::DiffCut",
+        "Gen::Binary",
+        "Gen::BinaryDeleted",
+        "Gen::NoDifference",
+        "Gen::NoCurrent",
+        "Gen::NoPrevious",
+        "Gen::NoGood",
+        "Gen::AlreadyCurrent",
+        "Gen::RollbackPlan",
+        "Gen::PlanFile",
+        "Gen::RollbackPackages",
+        "Gen::RollbackTarget",
+        "Gen::RollbackUnassessed",
+        "Gen::CurrentMoved",
+        "Gen::Prompt",
+        "Gen::RollbackNeedsYes",
+        "Gen::Cancelled",
+        "Gen::RolledBack",
+        "Gen::Pinned",
+        "Gen::Unpinned",
+        "Gen::MarkGoodTarget",
+        "Gen::MarkGoodNeedsYes",
+        "Gen::MarkedGood",
         "Ops::ServicesHeader",
         "Ops::ServicesFooter",
         "Ops::Restarting",
@@ -1209,6 +1455,7 @@ mod tests {
         }
         samples.extend(Code::ALL.into_iter().map(|code| Msg::Code { code }));
         samples.extend(keys_samples().into_iter().map(Msg::Keys));
+        samples.extend(gen_samples().into_iter().map(Msg::Gen));
         samples.extend(
             [
                 OpsMsg::ServicesHeader,
@@ -1274,6 +1521,210 @@ mod tests {
         );
         samples.extend(exec_samples().into_iter().map(Msg::Exec));
         samples.extend(doctor_samples().into_iter().map(Msg::Doctor));
+        samples
+    }
+
+    #[allow(clippy::too_many_lines)] // One literal per sample.
+    fn gen_samples() -> Vec<GenMsg> {
+        let mut samples = vec![
+            GenMsg::ListColumns,
+            GenMsg::Verified { ok: Some(true) },
+            GenMsg::Verified { ok: Some(false) },
+            GenMsg::Verified { ok: None },
+            GenMsg::Marks {
+                tainted: Some(true),
+                pinned: true,
+                good: true,
+            },
+            GenMsg::Marks {
+                tainted: Some(false),
+                pinned: false,
+                good: false,
+            },
+            GenMsg::Marks {
+                tainted: None,
+                pinned: false,
+                good: true,
+            },
+            GenMsg::NoGenerations,
+            GenMsg::Unreadable { key: "files" },
+            GenMsg::ShowTitle {
+                generation: 17,
+                title: Some("新增 repo_digest 工具".into()),
+            },
+            GenMsg::ShowTitle {
+                generation: 1,
+                title: None,
+            },
+            GenMsg::ShowFacts {
+                parent: Some(16),
+                created: "2026-12-03 15:20 UTC".into(),
+                source: "change 5d21aa07 (harness)".into(),
+                tainted: Some(true),
+                good_since: None,
+            },
+            GenMsg::ShowFacts {
+                parent: None,
+                created: "2026-12-01 09:00 UTC".into(),
+                source: "factory".into(),
+                tainted: Some(false),
+                good_since: Some("2026-12-01 09:05 UTC".into()),
+            },
+            GenMsg::ShowFacts {
+                parent: Some(16),
+                created: "2026-12-03 15:20 UTC".into(),
+                source: "drift".into(),
+                tainted: None,
+                good_since: None,
+            },
+            GenMsg::Classification {
+                ring: "ring2".into(),
+                kinds: "tool".into(),
+                executable: true,
+                egress: "api.github.com".into(),
+            },
+            GenMsg::Classification {
+                ring: "ring2".into(),
+                kinds: String::new(),
+                executable: false,
+                egress: String::new(),
+            },
+            GenMsg::FactoryConflicts {
+                paths: "policy/base.toml".into(),
+            },
+            GenMsg::Check {
+                name: "lisa.health".into(),
+                ok: true,
+                ms: Some(212),
+            },
+            GenMsg::Check {
+                name: "reload.policy".into(),
+                ok: false,
+                ms: None,
+            },
+            GenMsg::EntryColumns,
+            GenMsg::File {
+                domain: "andromeda".into(),
+                path: "tools/repo_digest/tool.toml".into(),
+                op: "put".into(),
+            },
+            GenMsg::DiffCut,
+            GenMsg::Binary {
+                size: Some(20480),
+                sha256: Some("9f2c41d7a0e3".into()),
+            },
+            GenMsg::Binary {
+                size: None,
+                sha256: None,
+            },
+            GenMsg::BinaryDeleted,
+            GenMsg::NoDifference { from: 15, to: 18 },
+            GenMsg::NoCurrent,
+            GenMsg::NoPrevious,
+            GenMsg::NoGood,
+            GenMsg::AlreadyCurrent { generation: 17 },
+            GenMsg::RollbackPlan {
+                from: 17,
+                to: 15,
+                files: 2,
+            },
+            GenMsg::RollbackPlan {
+                from: 17,
+                to: 15,
+                files: 1,
+            },
+            GenMsg::RollbackPlan {
+                from: 17,
+                to: 15,
+                files: 0,
+            },
+            GenMsg::PlanFile {
+                domain: "andromeda".into(),
+                path: "policy/base.toml".into(),
+                op: "delete".into(),
+            },
+            GenMsg::RollbackPackages,
+            GenMsg::RollbackTarget {
+                generation: 15,
+                tainted: Some(true),
+                verified: Some(false),
+            },
+            GenMsg::RollbackTarget {
+                generation: 15,
+                tainted: Some(false),
+                verified: Some(true),
+            },
+            GenMsg::RollbackTarget {
+                generation: 15,
+                tainted: None,
+                verified: None,
+            },
+            GenMsg::RollbackUnassessed { from: 17, to: 15 },
+            GenMsg::CurrentMoved { was: 17, now: 18 },
+            GenMsg::Prompt,
+            GenMsg::RollbackNeedsYes,
+            GenMsg::Cancelled,
+            GenMsg::RolledBack {
+                generation: Some(18),
+                to: 15,
+                verified: Some(true),
+            },
+            GenMsg::RolledBack {
+                generation: None,
+                to: 15,
+                verified: None,
+            },
+            GenMsg::RolledBack {
+                generation: Some(18),
+                to: 15,
+                verified: Some(false),
+            },
+            GenMsg::Pinned { generation: 9 },
+            GenMsg::Unpinned { generation: 9 },
+            GenMsg::MarkGoodTarget {
+                generation: 17,
+                tainted: Some(true),
+            },
+            GenMsg::MarkGoodTarget {
+                generation: 17,
+                tainted: Some(false),
+            },
+            GenMsg::MarkGoodTarget {
+                generation: 17,
+                tainted: None,
+            },
+            GenMsg::MarkGoodNeedsYes,
+            GenMsg::MarkedGood {
+                generation: 17,
+                good: None,
+            },
+            GenMsg::MarkedGood {
+                generation: 12,
+                good: Some(17),
+            },
+        ];
+        samples.extend(
+            [
+                GenSource::Change {
+                    change: "5d21aa07".into(),
+                    proposer: Some("harness".into()),
+                },
+                GenSource::Change {
+                    change: "91c04e2b".into(),
+                    proposer: None,
+                },
+                GenSource::Rollback { to: Some(12) },
+                GenSource::Rollback { to: None },
+                GenSource::Factory,
+                GenSource::Drift,
+                GenSource::FactoryUpdate,
+                GenSource::Other {
+                    kind: Some("imported".into()),
+                },
+                GenSource::Other { kind: None },
+            ]
+            .map(GenMsg::Source),
+        );
         samples
     }
 
@@ -1804,7 +2255,18 @@ mod tests {
             // Only names and numbers in both languages.
             let same_in_both = matches!(
                 message,
-                Msg::VersionDaemon { .. } | Msg::WhoamiLine { listener: None, .. }
+                Msg::VersionDaemon { .. }
+                    | Msg::WhoamiLine { listener: None, .. }
+                    | Msg::Gen(
+                        GenMsg::Marks {
+                            tainted: Some(false),
+                            pinned: false,
+                            good: false,
+                        } | GenMsg::Check { ms: None, .. }
+                            | GenMsg::File { .. }
+                            | GenMsg::PlanFile { .. }
+                            | GenMsg::Source(GenSource::Other { .. })
+                    )
             );
             assert!(cjk(&zh) || same_in_both, "untranslated: {zh}");
             assert!(!zh.contains('\n'), "one line: {zh:?}");
