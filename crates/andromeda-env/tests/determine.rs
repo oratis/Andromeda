@@ -18,7 +18,8 @@ use andromeda_env::overrides::{DeployPosture, HarnessPosture, PostureConfig};
 use andromeda_env::registry::{REGISTRY, Severity, reason};
 use andromeda_env::report::{
     EnvReport, IdentityFinding, KernelFinding, LimitSource, MountClass, MountFinding, OsInfo,
-    PackageChannelFacts, PackageChannelMode, Platform, Reliability, UsernsFinding,
+    PackageChannelFacts, PackageChannelMode, PackageChannelWithdrawn, Platform, Reliability,
+    UsernsFinding,
 };
 use andromeda_env::{EnvProbe, LinuxProbe, ProbeContext, determine};
 use chrono::{DateTime, Utc};
@@ -70,6 +71,7 @@ fn the_registry_is_locked() {
         ("no_machine_boundary", Severity::Security),
         ("no_privileged_helper", Severity::Security),
         ("package_channel_detection_only", Severity::Security),
+        ("package_channel_withdrawn", Severity::Security),
         ("personal_data_unhidden", Severity::Security),
         ("resources_below_minimum", Severity::Resource),
         ("sandbox_selftest_failed", Severity::Security),
@@ -1261,8 +1263,11 @@ fn a_package_channel_forced_on_in_a_personal_posture_is_detection_only() {
     };
     let with = |mode, available| {
         let mut report = capable();
-        report.sandbox.as_mut().unwrap().package_channel =
-            Some(PackageChannelFacts { mode, available });
+        report.sandbox.as_mut().unwrap().package_channel = Some(PackageChannelFacts {
+            mode,
+            available,
+            withdrawn: None,
+        });
         report
     };
     let flagged = |report: &EnvReport, cfg: &PostureConfig| {
@@ -1306,7 +1311,8 @@ fn a_package_channel_forced_on_in_a_personal_posture_is_detection_only() {
             facts,
             PackageChannelFacts {
                 mode,
-                available: false
+                available: false,
+                withdrawn: None,
             }
         );
     }
@@ -1316,4 +1322,58 @@ fn a_package_channel_forced_on_in_a_personal_posture_is_detection_only() {
         )
         .is_err()
     );
+}
+
+/// #188 and #187 agree: a withdrawn channel reaches the facts, and the
+/// posture names why in any posture, so `doctor` can show "integrity
+/// unknown" (T06 §4.4.3).
+#[test]
+fn a_withdrawn_package_channel_is_a_reason_with_its_cause() {
+    let with = |withdrawn| {
+        let mut report = capable();
+        report.sandbox.as_mut().unwrap().package_channel = Some(PackageChannelFacts {
+            mode: PackageChannelMode::Auto,
+            available: false,
+            withdrawn,
+        });
+        report
+    };
+    for (withdrawn, detail) in [
+        (PackageChannelWithdrawn::Integrity, "integrity"),
+        (
+            PackageChannelWithdrawn::IntegrityUnknown,
+            "integrity_unknown",
+        ),
+    ] {
+        let decision = determine(&with(Some(withdrawn)), &PostureConfig::default(), now());
+        let found = decision
+            .posture
+            .degraded
+            .iter()
+            .find(|r| r.code == "package_channel_withdrawn")
+            .unwrap_or_else(|| panic!("{withdrawn:?}: {:?}", decision.posture.degraded));
+        assert_eq!(found, &reason("package_channel_withdrawn", Some(detail)));
+    }
+    assert!(
+        !codes(&with(None), &PostureConfig::default())
+            .contains(&"package_channel_withdrawn".to_owned())
+    );
+    // The wire shape of T06's `root_package_manager`, both ways; absent
+    // when not withdrawn.
+    let json = serde_json::to_value(&with(Some(PackageChannelWithdrawn::IntegrityUnknown)).sandbox)
+        .unwrap();
+    assert_eq!(
+        json["package_channel"],
+        serde_json::json!({"mode": "auto", "available": false, "withdrawn": "integrity_unknown"})
+    );
+    let json = serde_json::to_value(&with(None).sandbox).unwrap();
+    assert_eq!(
+        json["package_channel"],
+        serde_json::json!({"mode": "auto", "available": false})
+    );
+    let facts: PackageChannelFacts = serde_json::from_value(
+        serde_json::json!({"mode": "on", "available": false, "withdrawn": "integrity"}),
+    )
+    .unwrap();
+    assert_eq!(facts.withdrawn, Some(PackageChannelWithdrawn::Integrity));
 }

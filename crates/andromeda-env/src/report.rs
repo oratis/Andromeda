@@ -212,6 +212,23 @@ pub enum PackageChannelMode {
 pub struct PackageChannelFacts {
     pub mode: PackageChannelMode,
     pub available: bool,
+    /// Why the channel is withdrawn until an operator clears it (T06
+    /// §4.4.3, the helper's `root_package_manager.withdrawn`). Absent when
+    /// it is not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<PackageChannelWithdrawn>,
+}
+
+/// T06's `ChannelWithdrawn`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageChannelWithdrawn {
+    /// A run changed a protected file that could not be put back.
+    Integrity,
+    /// What a run did is not known: its worker died and its processes may
+    /// have outlived it, or the journal cannot be trusted. Nothing was put
+    /// back.
+    IntegrityUnknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

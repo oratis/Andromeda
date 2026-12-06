@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use crate::linux::mounts::{WORKSPACE_HOME_RULE, normalized_declared, personal_mounts, unhideable};
 use crate::overrides::PostureConfig;
 use crate::registry::reason;
-use crate::report::{EnvReport, MountFinding, PackageChannelMode, Platform, Signal, Suggests};
+use crate::report::{
+    EnvReport, MountFinding, PackageChannelMode, PackageChannelWithdrawn, Platform, Signal,
+    Suggests,
+};
 
 /// 2 CPUs.
 pub const MIN_CPU_MILLIS: u32 = 2000;
@@ -237,6 +240,17 @@ fn degraded(
                     .is_some_and(|c| c.mode == PackageChannelMode::On && c.available)
             {
                 out.push(reason("package_channel_detection_only", None));
+            }
+            // In any posture: a withdrawn channel means system files may
+            // have changed (T06 §4.4.3); doctor shows why.
+            if let Some(withdrawn) = s.package_channel.and_then(|c| c.withdrawn) {
+                out.push(reason(
+                    "package_channel_withdrawn",
+                    Some(match withdrawn {
+                        PackageChannelWithdrawn::Integrity => "integrity",
+                        PackageChannelWithdrawn::IntegrityUnknown => "integrity_unknown",
+                    }),
+                ));
             }
             if !s.selftest_failed.is_empty() {
                 out.push(reason(
