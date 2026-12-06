@@ -26,7 +26,14 @@
 #   9 RESTART       `docker restart` keeps the current generation; `andromeda audit verify`
 #  10 STOP          `docker stop` ends within 45 s with status 0; the audit log has
 #                   a daemon.stopping record
-#     DOCTOR        `andromeda --json doctor` succeeds and answers JSON
+#     DOCTOR        `andromeda --json doctor` answers its report (T10-6): while andromedad
+#                   waits, the offline branch (exit 3, `daemon` failed, no socket,
+#                   `andromedad --check` passes, no startup failure); once it runs,
+#                   exit 0 or 8 with `daemon`, `api_version` and `identity` passed, no
+#                   failure but `providers` (a fresh container has no key yet), and a
+#                   skip only where PENDING_SKIPS names the step that lands it (each
+#                   then reported pending, so the run says PARTIAL) or of operator_tty
+#                   (docker exec gives no terminal)
 #
 # WAITING_* below lists the boot steps the image cannot do yet, each with the
 # task that lands it. Every check that needs such a step prints
@@ -38,8 +45,6 @@
 #           name the task (#214: StartFailed("andromedad", "… needs T06-15 …"));
 #           and neither an andromedad process nor andromedad.sock may show up,
 #           checked after the first boot and again just before the stop.
-#   DOCTOR  `andromeda doctor --help` must still be clap's "unrecognized
-#           subcommand".
 # Any of these failing fails the test, whatever the reason: a step that
 # runs, or that fails some other way, is no longer what the entry says.
 #
@@ -106,16 +111,14 @@ trap 'echo "test-container-boot: stopped (signal, or past the ${BOOT_DEADLINE_SE
 # Boot steps the image cannot do yet (see the header).
 #   DAEMON  T04 §4.11 step 5: andromedad started as andromeda through the
 #           launcher's kernel-daemon spec (T06-15, then T04-7)
-#   DOCTOR  `andromeda doctor` (T10)
 # While DAEMON waits, nothing measures the start time, so G-A3/container-start
 # in tests/acceptance/gates.toml must stay unenforced (tests/ci/test_images.py).
 WAITING_DAEMON=T06-15
-WAITING_DOCTOR=T10
 # The unit tests (tests/ci/test_images.py) also run every check as a hard
 # one. The table can only be emptied this way, never extended.
 case "${ANDROMEDA_BOOT_WAITING:-}" in
     '') ;;
-    none) WAITING_DAEMON='' WAITING_DOCTOR='' ;;
+    none) WAITING_DAEMON='' ;;
     *)
         echo "ANDROMEDA_BOOT_WAITING may only be 'none'" >&2
         exit 2
@@ -154,12 +157,8 @@ fail() {
     if [[ -n "${current}" ]]; then
         printf '\n  docker logs --tail 60 %s:\n' "${current}" >&2
         docker logs --tail 60 "${current}" 2>&1 | sed 's/^/    /' >&2 || true
-        if waiting DOCTOR; then
-            printf '\n  andromeda doctor: pending (%s)\n' "${WAITING_DOCTOR}" >&2
-        else
-            printf '\n  andromeda --json doctor in %s:\n' "${current}" >&2
-            docker exec "${current}" andromeda --json doctor 2>&1 | sed 's/^/    /' >&2 || true
-        fi
+        printf '\n  andromeda --json doctor in %s:\n' "${current}" >&2
+        docker exec "${current}" andromeda --json doctor 2>&1 | sed 's/^/    /' >&2 || true
     fi
     printf '\n' >&2
     exit 1
@@ -661,20 +660,85 @@ else
 fi
 ok RESTART "generation=${before:-pending}"
 
-# --- andromeda doctor (T10) -------------------------------------------------------------
-if waiting DOCTOR; then
-    # has_cli fails on anything but "unrecognized subcommand" (#242 review).
-    if has_cli doctor; then
-        fail "andromeda doctor exists, yet WAITING_DOCTOR is set (${WAITING_DOCTOR})" \
-            "the step has landed: clear WAITING_DOCTOR in tests/images/test-container-boot.sh"
-    fi
-    pending_item DOCTOR "$(why DOCTOR no-doctor-command)"
+# --- andromeda doctor (T10-6) -----------------------------------------------------------
+# A hard check in both states: the report is JSON whatever the outcome, and
+# the exit status says which branch it took (F06 §3.1, F06-A13).
+doctor_status=0
+report="$(in_container andromeda --json doctor)" || doctor_status=$?
+if waiting DAEMON; then
+    doctor_mode=offline
 else
-    report="$(in_container andromeda --json doctor)" || fail "andromeda --json doctor failed"
-    "${PYTHON}" -c 'import json, sys; json.loads(sys.argv[1])' "${report}" 2>/dev/null \
-        || fail "andromeda --json doctor did not answer JSON" "${report}"
-    ok DOCTOR
+    doctor_mode=online
 fi
+# The verdict, one line each: `problem: <text>` fails the item; `pending:
+# <NAME> <reason>` goes through pending_item like every other pending check
+# (#245 re-review), so a run with a pending doctor check is never OK.
+verdict="$("${PYTHON}" - "${report}" "${doctor_status}" "${doctor_mode}" <<'PY'
+import json, sys
+# Checks doctor may skip in a running container, each with what lands it
+# (#245 review): a skip of anything else fails, and so does an entry that
+# no longer skips, so no entry outlives its step. When posture is served
+# (T07-10), posture.lisa_web skips until T07 reports its code (T11-10).
+PENDING_SKIPS = {
+    "posture": "T07-10:posture-not-served",
+    "sandbox": "T04-6:services-not-served",
+    "services": "T04-6:services-not-served",
+    "providers": "T05-13:providers-not-served",
+    "generation": "T04-3:health-generation-null",
+    "approvals": "T04-3:health-approvals-null",
+    "disk": "T04-3:health-disk-null",
+}
+# Skips that are not a pending step: docker exec gives doctor no terminal.
+ALLOWED_SKIPS = {"operator_tty"}
+def problem(text):
+    print("problem: " + text)
+    sys.exit()
+try:
+    report = json.loads(sys.argv[1])
+    checks = {check["name"]: check["status"] for check in report["checks"]}
+except (ValueError, KeyError, TypeError):
+    problem("the answer is not doctor's JSON report")
+status, mode = int(sys.argv[2]), sys.argv[3]
+if mode == "offline":
+    # No andromedad yet: the offline branch, with what it found locally.
+    offline = report.get("offline") or {}
+    if status != 3 or checks.get("daemon") != "fail" or "offline" not in report:
+        problem(f"without andromedad, expected exit 3 and the offline report; got exit {status}")
+    elif offline.get("socket_exists") is not False:
+        problem("the offline report says the control socket exists")
+    elif (offline.get("andromedad_check") or {}).get("exit_code") != 0:
+        problem("andromedad --check did not pass: " + json.dumps(offline.get("andromedad_check")))
+    elif offline.get("startup_failure") is not None:
+        problem("a start failed: " + json.dumps(offline.get("startup_failure")))
+else:
+    passed = [name for name in ("daemon", "api_version", "identity") if checks.get(name) != "pass"]
+    failed = sorted(name for name, state in checks.items() if state == "fail")
+    skipped = sorted(name for name, state in checks.items() if state == "skip")
+    unexplained = [name for name in skipped if name not in PENDING_SKIPS and name not in ALLOWED_SKIPS]
+    outlived = sorted(name for name in PENDING_SKIPS if checks.get(name) != "skip")
+    if status not in (0, 8):
+        problem(f"exit {status}, not 0 or 8")
+    elif passed:
+        problem("not passed: " + ", ".join(passed))
+    elif failed not in ([], ["providers"]):
+        problem("failed: " + ", ".join(failed))
+    elif unexplained:
+        problem("skipped without a pending step: " + ", ".join(unexplained))
+    elif outlived:
+        problem("no longer skipped, clear PENDING_SKIPS: " + ", ".join(outlived))
+    for name in skipped:
+        if name in PENDING_SKIPS:
+            print(f"pending: DOCTOR_{name.upper()} {PENDING_SKIPS[name]}")
+PY
+)"
+problem="$(sed -n 's/^problem: //p' <<<"${verdict}")"
+[[ -z "${problem}" ]] || fail "andromeda --json doctor: ${problem}" "exit ${doctor_status}" "${report}"
+while read -r kind name reason; do
+    if [[ "${kind}" == pending: ]]; then
+        pending_item "${name}" "${reason}"
+    fi
+done <<<"${verdict}"
+ok DOCTOR "status=${doctor_status}"
 
 # --- 10. stop ---------------------------------------------------------------------------
 stops() { # how often daemon.stopping occurs in the audit query's answer
@@ -695,7 +759,15 @@ require "stop ${a}" docker stop "${a}" >/dev/null
 seconds="$(since "${t0}")"
 code="$(docker inspect --format '{{.State.ExitCode}}' "${a}")"
 at_most "${seconds}" "${STOP_SECONDS}" || fail "docker stop took ${seconds}s (limit ${STOP_SECONDS}s)"
-[[ "${code}" == 0 ]] || fail "the container exited with status ${code} on docker stop"
+if waiting DAEMON; then
+    # andromedad never ran: andromeda-init exits 128 + TERM (T04 §4.11), so
+    # 143; anything else hides another failure. Exit 0 waits for step 5.
+    [[ "${code}" == 143 ]] || fail "the container exited with status ${code} on docker stop" \
+        "while andromedad never runs, andromeda-init exits 143 (128 + TERM, T04 §4.11)"
+    pending_item STOP_EXIT "$(why DAEMON no-andromedad)"
+else
+    [[ "${code}" == 0 ]] || fail "the container exited with status ${code} on docker stop"
+fi
 if [[ -n "${before}" ]]; then
     require "start ${a} again" docker start "${a}" >/dev/null
     wait_ready "${a}" "$(now)"

@@ -1,0 +1,465 @@
+//! `andromeda doctor` (T10 §4.6.2, F06 §3.1), run as the real binary
+//! against a fake andromedad on a real UNIX socket.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use axum::Router;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use serde_json::{Value, json};
+
+fn v2(status: StatusCode, body: &Value) -> Response {
+    (
+        status,
+        [(
+            header::HeaderName::from_static("x-andromeda-api-version"),
+            "2",
+        )],
+        axum::Json(body.clone()),
+    )
+        .into_response()
+}
+
+struct Server {
+    path: PathBuf,
+    _dir: tempfile::TempDir,
+    _runtime: tokio::runtime::Runtime,
+}
+
+/// A daemon that answers `routes` (path → status and body) and 404 for
+/// everything else, as andromedad does for what it does not serve.
+fn serve(routes: Vec<(&'static str, StatusCode, Value)>) -> Server {
+    let mut app = Router::new();
+    for (path, status, body) in routes {
+        app = app.route(path, get(move || async move { v2(status, &body) }));
+    }
+    let app = app.fallback(|| async {
+        v2(
+            StatusCode::NOT_FOUND,
+            &json!({"error": "not_found", "message": "no such endpoint"}),
+        )
+    });
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("andromedad.sock");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime.block_on(async { tokio::net::UnixListener::bind(&path).unwrap() });
+    runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Server {
+        path,
+        _dir: dir,
+        _runtime: runtime,
+    }
+}
+
+/// The CLI with `PATH` holding only `bin` (for `cli_path`), no terminal.
+fn doctor(socket: &Path, bin: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_andromeda"))
+        .arg("--socket")
+        .arg(socket)
+        .args(args)
+        .env_clear()
+        .env("PATH", bin)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// What `andromedad` answers today (T04): most health fields null, only
+/// `health` and `whoami` routed.
+fn today() -> Vec<(&'static str, StatusCode, Value)> {
+    vec![
+        (
+            "/v2/health",
+            StatusCode::OK,
+            json!({"status": "degraded", "version": "0.2.0", "api_version": 2, "volume_schema": 1,
+                "started_at": "2026-12-06T10:00:00Z", "uptime_seconds": 7980, "build": null, "image": null,
+                "stopped": {"active": false, "since": null, "by": null}, "safe_mode": null,
+                "generation": null, "approvals": null, "posture": null,
+                "audit": {"tail_seq": 12, "tail_hash": "ab", "writable": true}, "disk": null}),
+        ),
+        (
+            "/v2/whoami",
+            StatusCode::OK,
+            json!({"principal": "operator", "uid": 0, "listener": "control"}),
+        ),
+    ]
+}
+
+/// A healthy posture (T07 §4.9), with the operator's report.
+fn posture() -> Value {
+    json!({"posture": {
+        "kind": "disposable", "boundary": "container", "principal_separation": "full",
+        "egress_control": "enforced", "sandbox_backend": "linux-landlock",
+        "sandbox_features": [{"feature": "uid_separation"}, {"feature": "cgroup_limits"},
+                             {"feature": "landlock", "abi": 6}, {"feature": "seccomp"}],
+        "cpu_limit_millis": 2000, "memory_limit_bytes": 6_442_450_944_u64, "degraded": []},
+      "report": {"harness_attestation": {"level": "sandbox"},
+                 "sandbox": {"package_channel": {"mode": "off", "available": false}}}})
+}
+
+/// Everything F06 §3.1 reads, healthy.
+fn complete() -> Vec<(&'static str, StatusCode, Value)> {
+    let mut routes = today();
+    routes[0].2 = json!({"status": "ok", "version": "0.2.0", "api_version": 2, "volume_schema": 1,
+        "uptime_seconds": 60, "image": {"profile": "cli"},
+        "stopped": {"active": false}, "safe_mode": {"active": false},
+        "generation": {"current": 3, "good": 3, "current_tainted": false},
+        "approvals": {"pending": 0, "oldest_pending_age_seconds": null},
+        "audit": {"writable": true}, "disk": {"home_free_bytes": 44_236_001_280u64}});
+    routes.extend([
+        ("/v2/posture", StatusCode::OK, posture()),
+        (
+            "/v2/services",
+            StatusCode::OK,
+            json!({"services": [{"name": "lisa", "critical": true, "state": "ready"}],
+                "components": [{"name": "spawner", "state": "ready", "backend": "linux-landlock"}]}),
+        ),
+        (
+            "/v2/models/providers",
+            StatusCode::OK,
+            json!({"providers": [{"id": "anthropic", "enabled": true, "secret_present": true,
+                "last_probe": {"ok": true, "http_status": 200}}]}),
+        ),
+    ]);
+    routes
+}
+
+/// A directory with an `andromeda` file, standing in for `PATH`.
+fn bin() -> tempfile::TempDir {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("andromeda"), "").unwrap();
+    dir
+}
+
+fn checks(report: &Value) -> Vec<(String, String)> {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|check| {
+            (
+                check["name"].as_str().unwrap().to_owned(),
+                check["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn status_of<'a>(checks: &'a [(String, String)], name: &str) -> &'a str {
+    &checks.iter().find(|(check, _)| check == name).unwrap().1
+}
+
+/// F06 §3.1: every check, each `pass` against a healthy andromedad (but
+/// `cli_path`, which is not /usr/bin here, and the terminal, absent).
+#[test]
+fn a_healthy_system_passes_and_reports_json() {
+    let server = serve(complete());
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    for key in [
+        "cli_version",
+        "health",
+        "whoami",
+        "posture",
+        "services",
+        "providers",
+        "checks",
+    ] {
+        assert!(report.get(key).is_some(), "{key}");
+    }
+    let checks = checks(&report);
+    let names: Vec<&str> = checks.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "daemon",
+            "api_version",
+            "identity",
+            "posture.boundary",
+            "posture.principal_separation",
+            "posture.sandbox",
+            "posture.egress",
+            "posture.limits",
+            "posture.resources",
+            "posture.personal_data",
+            "posture.harness",
+            "posture.lisa_web",
+            "posture.package_channel",
+            "sandbox",
+            "services",
+            "providers",
+            "generation",
+            "approvals",
+            "stopped",
+            "audit",
+            "disk",
+            "cli_path",
+            "approval_provenance",
+            "operator_tty"
+        ]
+    );
+    for (name, status) in &checks {
+        let expected = match name.as_str() {
+            "cli_path" => "warn",
+            // Nothing reports it yet (T11-10): not a pass.
+            "operator_tty" | "posture.lisa_web" => "skip",
+            // Linux reads /proc; elsewhere there is none.
+            "approval_provenance" if !Path::new("/proc/self/mountinfo").exists() => "skip",
+            _ => "pass",
+        };
+        assert_eq!(status, expected, "{name}");
+    }
+    assert!(text(&output.stderr).is_empty(), "{}", text(&output.stderr));
+
+    let human = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(human.status.code(), Some(0));
+    let stdout = text(&human.stdout);
+    assert!(
+        stdout.starts_with(&format!(
+            "Andromeda {} · andromedad 0.2.0 · API v2 · state volume schema 1 · profile cli\n",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{stdout}"
+    );
+    let line = |start: &str| {
+        stdout
+            .lines()
+            .find(|line| line.starts_with(start))
+            .unwrap_or_else(|| panic!("no {start:?} in {stdout}"))
+            .to_owned()
+    };
+    assert!(
+        line("✔ daemon ").ends_with("  andromedad 0.2.0 answers (up 1m 0s)"),
+        "{stdout}"
+    );
+    line("! cli_path ");
+    assert!(stdout.ends_with("skipped\n"), "{stdout}");
+}
+
+/// Today's andromedad: what it does not serve or report is skipped, never
+/// failed, so doctor exits 0; `--strict` counts the warning.
+#[test]
+fn what_andromedad_does_not_report_yet_is_skipped() {
+    let server = serve(today());
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let checks = checks(&report);
+    for name in [
+        "posture",
+        "sandbox",
+        "services",
+        "providers",
+        "generation",
+        "approvals",
+        "disk",
+    ] {
+        assert_eq!(status_of(&checks, name), "skip", "{name}");
+    }
+    assert_eq!(status_of(&checks, "daemon"), "pass");
+    assert_eq!(status_of(&checks, "audit"), "pass");
+    let strict = doctor(&server.path, path.path(), &["--json", "doctor", "--strict"]);
+    assert_eq!(strict.status.code(), Some(8), "cli_path warns");
+    let last = text(&strict.stderr);
+    let line: Value = serde_json::from_str(last.lines().last().unwrap()).unwrap();
+    assert_eq!(line["exit_code"], 8);
+    // The report is still printed: it is the answer.
+    assert!(serde_json::from_slice::<Value>(&strict.stdout).is_ok());
+}
+
+/// F06 §3.1: a failed check exits 8, with the report.
+#[test]
+fn a_failed_check_exits_8() {
+    let mut routes = complete();
+    routes[0].2["audit"]["writable"] = json!(false);
+    routes[4].2["providers"][0]["last_probe"] =
+        json!({"ok": false, "error": {"kind": "auth_failed"}});
+    let server = serve(routes);
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("✘ audit "), "{stdout}");
+    assert!(stdout.contains("✘ providers "), "{stdout}");
+    assert!(
+        text(&output.stderr).contains("some checks failed"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+/// Another principal sees less: identity warns, operator-only views skip.
+#[test]
+fn another_principal_sees_less() {
+    let mut routes = today();
+    routes[1].2 = json!({"principal": "harness", "uid": 951});
+    routes.push((
+        "/v2/services",
+        StatusCode::FORBIDDEN,
+        json!({"error": "forbidden", "message": "no"}),
+    ));
+    let server = serve(routes);
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let checks = checks(&report);
+    assert_eq!(status_of(&checks, "identity"), "warn");
+    assert_eq!(status_of(&checks, "services"), "skip");
+    let services = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "services")
+        .unwrap();
+    assert_eq!(services["message"], "not shown to the harness principal");
+}
+
+/// T10 §4.4 rule 4: what andromedad says is sanitized before a terminal
+/// sees it.
+#[test]
+fn daemon_text_is_sanitized() {
+    let mut routes = today();
+    routes[0].2["version"] = json!("0.2.0\u{1b}[2J");
+    let server = serve(routes);
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    let stdout = text(&output.stdout);
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert!(stdout.contains("andromedad 0.2.0\\x1b[2J"), "{stdout}");
+}
+
+/// F06-A13: without andromedad, exit 3 with what can be found locally;
+/// `--json` still answers JSON.
+#[test]
+fn an_unreachable_daemon_exits_3_with_local_facts() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let missing = dir.path().join("absent.sock");
+    let path = bin();
+    let output = doctor(&missing, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(3));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("andromedad is not reachable"), "{stdout}");
+    assert!(stdout.contains("✘ daemon"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("socket   {} does not exist", missing.display())),
+        "{stdout}"
+    );
+    assert!(stdout.contains("volume   VERSION"), "{stdout}");
+
+    let json = doctor(&missing, path.path(), &["--json", "doctor"]);
+    assert_eq!(json.status.code(), Some(3));
+    let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(report["health"], Value::Null);
+    assert_eq!(report["offline"]["socket_exists"], false);
+    // Every key of the shape, null (#245 review), and who is asking.
+    for key in ["whoami", "posture", "services", "providers"] {
+        assert_eq!(report.get(key), Some(&Value::Null), "{key}");
+    }
+    assert!(report["offline"]["uid"].is_u64());
+    assert!(report["offline"]["operator_group"].is_string());
+    assert_eq!(status_of(&checks(&report), "daemon"), "fail");
+    let line: Value = serde_json::from_str(text(&json.stderr).lines().last().unwrap()).unwrap();
+    assert_eq!(line["exit_code"], 3);
+}
+
+/// #245 review blocker: a withdrawn package channel fails, as "integrity
+/// unknown", with where to clear it; so does a posture-less answer.
+#[test]
+fn a_degraded_posture_fails() {
+    let mut routes = complete();
+    let index = routes
+        .iter()
+        .position(|(path, _, _)| *path == "/v2/posture")
+        .unwrap();
+    routes[index].2["posture"]["degraded"] =
+        json!([{"code": "package_channel_withdrawn", "message": "integrity_unknown"}]);
+    routes[index].2["posture"]["boundary"] = json!("none");
+    let server = serve(routes);
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("✘ posture.boundary"), "{stdout}");
+    assert!(stdout.contains("✘ posture.package_channel"), "{stdout}");
+    assert!(stdout.contains("integrity unknown"), "{stdout}");
+    assert!(stdout.contains("-sandbox/withdrawn.json"), "{stdout}");
+
+    let mut bare = complete();
+    let index = bare
+        .iter()
+        .position(|(path, _, _)| *path == "/v2/posture")
+        .unwrap();
+    bare[index].2 = json!({"digest": "x"});
+    let server = serve(bare);
+    let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status_of(&checks(&report), "posture"), "fail");
+}
+
+/// #245 review: a 401 from /v2/health is the caller's identity, explained
+/// as for any command (T10 §4.3); the daemon did answer. The JSON keeps
+/// every key, null.
+#[test]
+fn an_unknown_caller_is_explained() {
+    let server = serve(vec![(
+        "/v2/health",
+        StatusCode::UNAUTHORIZED,
+        json!({"error": "principal_unknown", "message": "no principal for this uid"}),
+    )]);
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    assert_eq!(output.status.code(), Some(8));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("✔ daemon"), "{stdout}");
+    assert!(stdout.contains("✘ identity"), "{stdout}");
+    assert!(
+        stdout.contains("does not recognize the current identity"),
+        "{stdout}"
+    );
+    let json = doctor(&server.path, path.path(), &["--json", "doctor"]);
+    let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+    for key in ["health", "whoami", "posture", "services", "providers"] {
+        assert_eq!(report.get(key), Some(&Value::Null), "{key}");
+    }
+}
+
+/// #245 review: every string andromedad sends is sanitized: principals,
+/// degraded codes, service names, provider ids.
+#[test]
+fn every_daemon_string_is_sanitized() {
+    let mut routes = complete();
+    let evil = "x\u{1b}[2Jy";
+    for (path, _, body) in &mut routes {
+        match *path {
+            "/v2/whoami" => body["principal"] = json!(evil),
+            "/v2/posture" => {
+                body["posture"]["boundary"] = json!(evil);
+                body["posture"]["degraded"] = json!([{"code": evil, "message": evil}]);
+            }
+            "/v2/services" => {
+                body["services"] = json!([{"name": evil, "critical": false, "state": evil}]);
+            }
+            "/v2/models/providers" => {
+                body["providers"] = json!([{"id": evil, "enabled": true, "secret_present": true,
+                    "last_probe": {"ok": false}}]);
+            }
+            _ => {}
+        }
+    }
+    let server = serve(routes);
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["doctor"]);
+    let stdout = text(&output.stdout);
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert!(stdout.contains("x\\x1b[2Jy"), "{stdout}");
+}

@@ -585,7 +585,13 @@ class SbomTests(unittest.TestCase):
 #       `docker diff` shows the selfcheck's probe directory under /var/tmp
 #   FAKE_PROC_STATUS='{"<pid>": {"<field>": "<value>"}}'  /proc/<pid>/status
 #   FAKE_STAT='{"<path>": "<type>|<mode>|<owner>|<group>"}'  stat answers
-#   FAKE_DOCTOR=present  the CLI has `doctor`
+#   FAKE_DOCTOR=crash|garbage|audit|identity  how `andromeda --json doctor`
+#       goes wrong (it answers its T10-6 report otherwise)
+# The doctor checks a running container still skips, in the order the run
+# reports them (sorted), each a pending step with its reason (#245).
+DOCTOR_PENDING = ",".join("DOCTOR_" + name for name in
+                          ["APPROVALS", "DISK", "GENERATION", "POSTURE", "PROVIDERS", "SANDBOX", "SERVICES"])
+
 FAKE_DOCKER = r'''#!PYTHON
 import io, json, os, sys, tarfile
 
@@ -730,6 +736,10 @@ if command == "inspect":
         say(env("FAKE_HEALTH", "healthy") + "\n")
     if "Running" in fmt:
         say("true\n" if HELPER else "false\n")
+    if "ExitCode" in fmt:
+        # andromeda-init's status on docker stop (T04 §4.11): andromedad's,
+        # or 143 (128 + TERM) when it never ran.
+        say(env("FAKE_STOP_EXIT", "0" if DAEMON else "143") + "\n")
     say("0\n")
 if command == "diff":
     if env("FAKE_DIFF_FAIL"):
@@ -750,7 +760,7 @@ if command == "exec":
         if env("FAKE_CLI_CRASH"):
             sys.stderr.write("thread 'main' panicked at src/main.rs:1:1\n")
             sys.exit(101)
-        known = env("FAKE_DOCTOR") == "present" if cmd[1] == "doctor" else m2
+        known = True if cmd[1] == "doctor" else m2
         if not known:
             sys.stderr.write(f"error: unrecognized subcommand '{cmd[1]}'\n")
         say("", 0 if known else 2)
@@ -760,6 +770,40 @@ if command == "exec":
         say()
     if cmd[:4] == ["andromeda", "--json", "audit", "query"]:
         say(json.dumps([{"kind": "daemon.stopping", "seq": n} for n in range(stops)]) + "\n")
+    if cmd == ["andromeda", "--json", "doctor"]:
+        # T10-6's report: offline (exit 3) without andromedad; with it, a
+        # fresh container whose only failure is the missing provider key.
+        doctor = env("FAKE_DOCTOR", "")
+        if doctor == "crash":
+            sys.stderr.write("thread 'main' panicked at src/main.rs:1:1\n")
+            sys.exit(101)
+        if doctor == "garbage":
+            say("not json\n", 8)
+        checks = [{"name": name, "status": "pass", "message": ""}
+                  for name in ("daemon", "api_version", "identity", "audit")]
+        if not DAEMON:
+            checks[0]["status"] = "fail"
+            offline = {"socket_exists": False, "andromedad_check": {"exit_code": 0, "output": ""},
+                       "startup_failure": None}
+            if doctor == "check_failed":
+                offline["andromedad_check"]["exit_code"] = 78
+            if doctor == "started_and_failed":
+                offline["startup_failure"] = {"step": 5, "code": "x"}
+            say(json.dumps({"health": None, "offline": offline, "checks": checks[:1]}) + "\n", 3)
+        pending = ["posture", "sandbox", "services", "generation", "approvals", "disk", "operator_tty"]
+        if doctor == "providers_served":
+            # Served: a fresh container has no key, so it fails.
+            checks.append({"name": "providers", "status": "fail", "message": ""})
+        else:
+            pending.append("providers")
+        checks += [{"name": name, "status": "skip", "message": ""} for name in pending]
+        if doctor == "audit":
+            checks[3]["status"] = "fail"
+        if doctor == "identity":
+            checks[2]["status"] = "warn"
+        if doctor == "unexplained_skip":
+            checks.append({"name": "stopped", "status": "skip", "message": ""})
+        say(json.dumps({"health": {}, "checks": checks}) + "\n", 8)
     if cmd[:2] == ["andromeda", "--json"]:
         say("{}\n")
     if cmd == ["id", "-u", "andromeda"]:
@@ -831,12 +875,29 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("T04-7", result.stderr)
         self.assertFalse([call for call in self.calls() if call.startswith(("volume create", "run --detach"))])
 
-    def test_boot_asserts_init_and_the_helper_while_later_steps_wait(self):
-        # Today's image (#214): init steps 1-4 and the helper, no andromedad
-        # until T06-15 lands, no doctor until T10. What waits is pending with
-        # its reason, never OK, and the run is PARTIAL.
+    def test_the_stop_status_matches_whether_andromedad_ran(self):
+        # #214 re-review: init exits with andromedad's status, or 128 + TERM
+        # (143) when andromedad never ran (T04 §4.11). While DAEMON waits,
+        # 143 is expected and exit 0 is pending; 0 then hides a failure.
+        # Once step 5 lands, only 0 passes.
         result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ANDROMEDA_TEST_STOP_EXIT_PENDING reason=T06-15:no-andromedad", result.stdout)
+        for env, mode in [({"FAKE_STOP_EXIT": "0"}, {}), ({"FAKE_STOP_EXIT": "143"}, self.complete)]:
+            with self.subTest(env=env, complete=bool(mode)):
+                self.forget()
+                result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **env, **mode)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f"exited with status {env['FAKE_STOP_EXIT']} on docker stop", result.stderr)
+
+    def test_boot_asserts_init_and_the_helper_while_later_steps_wait(self):
+        # Today's image (#214): init steps 1-4 and the helper, no andromedad
+        # until T06-15 lands. What waits is pending with its reason, never OK,
+        # and the run is PARTIAL. doctor (T10-6) is a hard check already: its
+        # offline branch.
+        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DOCTOR_OK status=3$")
         for item in ["INIT", "PROCESSES", "ACCOUNTS", "STATE_LAYOUT", "WORKSPACE", "STATELESS", "LISA_VERSION",
                      "RESTART", "STOP"]:
             self.assertRegex(result.stdout, rf"(?m)^ANDROMEDA_TEST_{item}_OK")
@@ -844,7 +905,8 @@ class ScriptTests(unittest.TestCase):
             "STARTUP": "T06-15:no-andromedad", "HEALTH": "T06-15:health-check-asks-andromedad",
             "DAEMON": "T06-15:init-step-5", "STATE_LAYOUT_DAEMON": "T06-15:no-andromedad",
             "RESTART_GENERATION": "T06-15:no-andromedad", "AUDIT_VERIFY": "T06-15:no-andromedad",
-            "DOCTOR": "T10:no-doctor-command", "STOP_AUDIT": "T06-15:no-andromedad",
+            "STOP_EXIT": "T06-15:no-andromedad",
+            "STOP_AUDIT": "T06-15:no-andromedad",
         }
         for item, reason in pending.items():
             self.assertRegex(result.stdout, rf"(?m)^ANDROMEDA_TEST_{item}_PENDING reason={reason}$")
@@ -853,12 +915,11 @@ class ScriptTests(unittest.TestCase):
         self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 "
                                         r"pending=STARTUP,HEALTH,DAEMON,STATE_LAYOUT_DAEMON,RESTART_GENERATION,"
-                                        r"AUDIT_VERIFY,DOCTOR,STOP_AUDIT$")
+                                        r"AUDIT_VERIFY,STOP_EXIT,STOP_AUDIT$")
         calls = self.calls()
-        # Nothing asks andromedad while it waits; the CLI is asked only
-        # whether it has `doctor` yet.
+        # Nothing asks andromedad while it waits, but doctor (offline).
         asked = [c.split(maxsplit=2)[2] for c in calls if c.startswith("exec") and c.split()[2:3] == ["andromeda"]]
-        self.assertEqual(asked, ["andromeda doctor --help"])
+        self.assertEqual(set(asked), {"andromeda --json doctor"})
         # The tripwires: init's log on each of the four starts (the restart
         # included), and no andromedad socket after the boot or before the stop.
         self.assertEqual(len([c for c in calls if c.startswith("logs unit-boot-")]), 5)
@@ -875,11 +936,13 @@ class ScriptTests(unittest.TestCase):
         for item in ["INIT", "STARTUP", "HEALTH", "PROCESSES", "DAEMON", "ACCOUNTS", "STATE_LAYOUT", "WORKSPACE",
                      "STATELESS", "LISA_VERSION", "RESTART", "DOCTOR", "STOP"]:
             self.assertRegex(result.stdout, rf"(?m)^ANDROMEDA_TEST_{item}_OK")
+        self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DOCTOR_OK status=8$")
         self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_STARTUP_OBSERVED form=container seconds=[0-9.]+ "
                                         r"budget_seconds=5$")
-        # The M1 CLI has no gen list or audit commands: still pending, so PARTIAL.
-        self.assertIn("PARTIAL image=andromeda:cli-amd64 pending=RESTART_GENERATION,AUDIT_VERIFY,STOP_AUDIT",
-                      result.stdout)
+        # The M1 CLI has no gen list or audit commands, and doctor still skips
+        # what andromedad does not serve yet: all pending, so PARTIAL.
+        self.assertIn("PARTIAL image=andromeda:cli-amd64 pending=RESTART_GENERATION,AUDIT_VERIFY," + DOCTOR_PENDING
+                      + ",STOP_AUDIT", result.stdout)
         calls = self.calls()
         started = {call.split("--name ")[1].split()[0] for call in calls if call.startswith("run --detach")}
         volumes = {call.split()[-1] for call in calls if call.startswith("volume create")}
@@ -894,7 +957,14 @@ class ScriptTests(unittest.TestCase):
         result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_M2="1", **self.complete)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ANDROMEDA_TEST_RESTART_OK generation=1", result.stdout)
-        self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_OK image=andromeda:cli-amd64 pending=none", result.stdout)
+        # #245 re-review: doctor's pending checks go through pending_item, so a
+        # run with any of them is PARTIAL, never OK; operator_tty (no terminal
+        # under docker exec) is an allowed skip, not a pending step.
+        self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending=" + DOCTOR_PENDING,
+                      result.stdout)
+        self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
+        self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DOCTOR_POSTURE_PENDING reason=T07-10:posture-not-served$")
+        self.assertNotIn("OPERATOR_TTY", result.stdout + result.stderr)
         self.assertIn("exec unit-boot-", "\n".join(c for c in self.calls() if "audit verify" in c))
 
     def test_boot_failures_name_the_item(self):
@@ -950,10 +1020,28 @@ class ScriptTests(unittest.TestCase):
                 # The evidence follows once a container runs; the probe runs none.
                 if "FAKE_INIT" not in env:
                     self.assertIn("docker logs --tail 60", result.stderr)
-                    if mode:
-                        self.assertIn("andromeda --json doctor in", result.stderr)
-                    else:
-                        self.assertIn("andromeda doctor: pending (T10)", result.stderr)
+                    self.assertIn("andromeda --json doctor in", result.stderr)
+
+    def test_a_broken_doctor_fails_in_both_states(self):
+        # T10-6: doctor is a hard check before and after andromedad runs.
+        cases = [
+            ({"FAKE_DOCTOR": "crash"}, {}, "andromeda --json doctor: the answer is not doctor's JSON report"),
+            ({"FAKE_DOCTOR": "garbage"}, {}, "the answer is not doctor's JSON report"),
+            ({"FAKE_DOCTOR": "garbage"}, self.complete, "the answer is not doctor's JSON report"),
+            ({"FAKE_DOCTOR": "audit"}, self.complete, "failed: audit"),
+            ({"FAKE_DOCTOR": "identity"}, self.complete, "not passed: identity"),
+            # #245 review: the offline facts, and skips only with a named step.
+            ({"FAKE_DOCTOR": "check_failed"}, {}, "andromedad --check did not pass"),
+            ({"FAKE_DOCTOR": "started_and_failed"}, {}, "a start failed"),
+            ({"FAKE_DOCTOR": "unexplained_skip"}, self.complete, "skipped without a pending step: stopped"),
+            ({"FAKE_DOCTOR": "providers_served"}, self.complete, "no longer skipped, clear PENDING_SKIPS: providers"),
+        ]
+        for env, mode, message in cases:
+            with self.subTest(env=env, complete=bool(mode)):
+                result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", **env, **mode)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("ANDROMEDA_TEST_DOCTOR_OK", result.stdout)
 
     def test_a_waiting_step_that_has_landed_fails(self):
         # WAITING_DAEMON is still set, but init no longer refuses step 5 for
@@ -986,13 +1074,6 @@ class ScriptTests(unittest.TestCase):
                 if "FAKE_LATE_DAEMON" in env:
                     self.assertIn("before the stop", result.stderr)
                     self.assertFalse([c for c in self.calls() if c.startswith("stop ")])
-
-    def test_a_doctor_that_has_landed_fails_while_it_waits(self):
-        result = self.run_script("test-container-boot.sh", "andromeda:cli-amd64", FAKE_DOCTOR="present")
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("andromeda doctor exists, yet WAITING_DOCTOR is set (T10)", result.stderr)
-        self.assertIn("clear WAITING_DOCTOR", result.stderr)
-        self.assertNotIn("ANDROMEDA_TEST_DOCTOR_PENDING", result.stdout)
 
     def test_the_helpers_startup_selfcheck_is_waited_out(self):
         # #242 review: the helper's socket appears before its startup

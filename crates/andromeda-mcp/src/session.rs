@@ -244,6 +244,7 @@ mod tests {
             session: session.map(str::to_owned),
             tokens: Vec::new(),
             tools: Vec::new(),
+            exec: None,
         };
         let cancelled = AtomicBool::new(false);
         let calls = CallTable::default();
@@ -365,6 +366,7 @@ mod tests {
             session: None,
             tokens: Vec::new(),
             tools: Vec::new(),
+            exec: None,
         };
         let cancelled = AtomicBool::new(false);
         let calls = CallTable::default();
@@ -418,6 +420,7 @@ mod tests {
             session: Some(SESSION.to_owned()),
             tokens: Vec::new(),
             tools: Vec::new(),
+            exec: None,
         };
         let cancelled = AtomicBool::new(true);
         let calls = CallTable::default();
