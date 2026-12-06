@@ -166,12 +166,25 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// Entries sorted and unique, and no path below a file the manifest
+    /// Every path plain ([`check_path`]) and every mode permission bits
+    /// only; entries sorted and unique; no path below a file the manifest
     /// puts (a path cannot be both a file and a directory).
     ///
     /// # Errors
     /// The first rule broken.
     pub fn check(&self) -> Result<(), String> {
+        // What JSON parsing checks, for a manifest built in Rust too.
+        for entry in &self.entries {
+            check_path(&entry.path)?;
+            if let EntryOp::Put { mode, .. } = entry.op
+                && mode & !0o777 != 0
+            {
+                return Err(format!(
+                    "{:?} {}: mode {mode:o} sets more than permission bits",
+                    entry.domain, entry.path
+                ));
+            }
+        }
         for pair in self.entries.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
             if (a.domain, a.path.as_str()) >= (b.domain, b.path.as_str()) {
@@ -205,8 +218,10 @@ impl Manifest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Source {
-    /// Generation 1: the factory layer alone.
-    Factory,
+    /// Generation 1: the factory layer alone. The variants without data are
+    /// empty structs: serde ignores extra keys on a unit variant of an
+    /// internally tagged enum even with `deny_unknown_fields`.
+    Factory {},
     Change {
         change: ChangeId,
     },
@@ -215,9 +230,9 @@ pub enum Source {
         to: GenerationId,
     },
     /// Free content adopted after a drift scan (§4.9).
-    Drift,
+    Drift {},
     /// A new image brought a new factory layer (§4.1).
-    FactoryUpdate,
+    FactoryUpdate {},
 }
 
 /// One check run after activation.

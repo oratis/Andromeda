@@ -68,7 +68,7 @@ fn meta(generation: u64, parent: u64) -> Meta {
         generation: g(generation),
         parent: Some(g(parent)),
         created_at: now(),
-        source: Source::Drift,
+        source: Source::Drift {},
         proposer: "harness".into(),
         session: None,
         tainted: false,
@@ -325,7 +325,7 @@ fn the_store_is_private_and_starts_with_the_factory_generation() {
     assert_eq!((pointers.current, pointers.good), (Some(g(1)), Some(g(1))));
     assert!(pointers.pinned.is_empty());
     let meta = store.meta(g(1)).unwrap();
-    assert_eq!(meta.source, Source::Factory);
+    assert_eq!(meta.source, Source::Factory {});
     assert_eq!(meta.parent, None);
     assert!(meta.marked_good_at.is_some());
     assert_eq!(store.manifest(g(1)).unwrap().entries, Vec::<Entry>::new());
@@ -554,4 +554,158 @@ fn the_lock_is_exclusive() {
     rx.recv_timeout(Duration::from_secs(5))
         .expect("the second lock never came");
     waiter.join().unwrap();
+}
+
+/// #211 review: a manifest made in Rust is held to what parsing checks.
+#[test]
+fn written_manifests_have_plain_paths_and_permission_bits_only() {
+    let dir = Dir::new();
+    let store = started(&dir);
+    let lock = store.lock().unwrap();
+    for entry in [
+        put(&store, "../x", b"x", 0o644),
+        put(&store, "a/./b", b"x", 0o644),
+        put(&store, "x", b"x", 0o4755),
+        put(&store, "x", b"x", 0o2755),
+        put(&store, "x", b"x", 0o1777),
+    ] {
+        let manifest = Manifest {
+            generation: g(2),
+            factory_digest: Digest::of(b""),
+            entries: vec![entry.clone()],
+        };
+        assert!(manifest.check().is_err(), "{entry:?}");
+        assert!(
+            matches!(
+                store.write(&lock, &manifest, &meta(2, 1)),
+                Err(StoreError::Invalid(_))
+            ),
+            "{entry:?}"
+        );
+    }
+    assert_eq!(store.list().unwrap(), vec![g(1)]);
+}
+
+/// #211 review: data-less sources refuse extra keys too.
+#[test]
+fn sources_refuse_unknown_fields() {
+    for good in [
+        r#"{"type":"factory"}"#,
+        r#"{"type":"drift"}"#,
+        r#"{"type":"factory_update"}"#,
+        r#"{"type":"rollback","to":15}"#,
+    ] {
+        serde_json::from_str::<Source>(good).unwrap();
+    }
+    for bad in [
+        r#"{"type":"factory","to":15}"#,
+        r#"{"type":"drift","change":"x"}"#,
+        r#"{"type":"factory_update","extra":1}"#,
+        r#"{"type":"rollback","to":15,"extra":1}"#,
+    ] {
+        assert!(serde_json::from_str::<Source>(bad).is_err(), "{bad}");
+    }
+    assert_eq!(
+        serde_json::to_string(&Source::Factory {}).unwrap(),
+        r#"{"type":"factory"}"#
+    );
+}
+
+/// #211 review: a number is given out once, also after the highest
+/// generation is gone (discarded or pruned), and `write` takes only the
+/// next one.
+#[test]
+fn the_highest_number_is_remembered() {
+    let dir = Dir::new();
+    let store = started(&dir);
+    let lock = store.lock().unwrap();
+    let empty = |n| Manifest {
+        generation: g(n),
+        factory_digest: Digest::of(b""),
+        entries: Vec::new(),
+    };
+    for (n, parent) in [(2, 1), (3, 2)] {
+        store.write(&lock, &empty(n), &meta(n, parent)).unwrap();
+    }
+    fs::remove_dir_all(dir.0.join("generations/000003")).unwrap();
+    assert_eq!(store.next_id().unwrap(), g(4));
+    for n in [3, 5] {
+        assert!(
+            matches!(
+                store.write(&lock, &empty(n), &meta(n, 2)),
+                Err(StoreError::Invalid(_))
+            ),
+            "{n}"
+        );
+    }
+    store.write(&lock, &empty(4), &meta(4, 2)).unwrap();
+    assert_eq!(store.next_id().unwrap(), g(5));
+}
+
+/// #211 review: a start that stopped between the steps of the first
+/// generation finishes it instead of writing another, and a store whose
+/// generations have no `current` is refused, not started over.
+#[test]
+fn the_first_start_finishes_after_a_crash() {
+    let factory = tree_digest(&[]).unwrap();
+    let open = |dir: &Dir| GenerationStore::open(&dir.0.join("generations")).unwrap();
+    let first = |store: &GenerationStore, lock| {
+        let manifest = Manifest {
+            generation: g(1),
+            factory_digest: factory.clone(),
+            entries: Vec::new(),
+        };
+        let mut meta = meta(1, 1);
+        meta.parent = None;
+        meta.source = Source::Factory {};
+        meta.proposer = "system".into();
+        store.write(lock, &manifest, &meta).unwrap();
+    };
+    // Generation 1 written, no pointer.
+    let dir = Dir::new();
+    let store = open(&dir);
+    let lock = store.lock().unwrap();
+    first(&store, &lock);
+    assert_eq!(store.init_factory(&lock, &factory, now()).unwrap(), g(1));
+    let pointers = store.pointers().unwrap();
+    assert_eq!((pointers.current, pointers.good), (Some(g(1)), Some(g(1))));
+    assert_eq!(store.list().unwrap(), vec![g(1)]);
+    // `current` written by the old order, `good` not.
+    let dir = Dir::new();
+    let store = open(&dir);
+    let lock = store.lock().unwrap();
+    first(&store, &lock);
+    store.set_current(&lock, g(1)).unwrap();
+    assert_eq!(store.init_factory(&lock, &factory, now()).unwrap(), g(1));
+    assert_eq!(store.pointers().unwrap().good, Some(g(1)));
+    // Generations but no `current`, and more than the factory one.
+    let dir = Dir::new();
+    let store = open(&dir);
+    let lock = store.lock().unwrap();
+    first(&store, &lock);
+    let manifest = Manifest {
+        generation: g(2),
+        factory_digest: factory.clone(),
+        entries: Vec::new(),
+    };
+    store.write(&lock, &manifest, &meta(2, 1)).unwrap();
+    assert!(matches!(
+        store.init_factory(&lock, &factory, now()),
+        Err(StoreError::Corrupt { .. })
+    ));
+    assert_eq!(store.pointers().unwrap().current, None);
+}
+
+/// #211 review: writers of the same object do not share a temporary file.
+#[test]
+fn concurrent_puts_of_one_object_all_succeed() {
+    let dir = Dir::new();
+    let store = store(&dir);
+    let bytes = vec![7_u8; 256 * 1024];
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| store.objects().put(&bytes).unwrap());
+        }
+    });
+    assert_eq!(store.objects().get(&Digest::of(&bytes)).unwrap(), bytes);
 }

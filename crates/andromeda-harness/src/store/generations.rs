@@ -16,6 +16,8 @@ use super::{Digest, ObjectStore};
 const CURRENT: &str = "current";
 const GOOD: &str = "good";
 const PINNED: &str = "pinned.json";
+/// The highest generation number ever given out.
+const ALLOCATED: &str = "allocated";
 const LOCK: &str = ".lock";
 const OBJECTS: &str = "objects";
 const MANIFEST: &str = "manifest.json";
@@ -191,19 +193,22 @@ impl GenerationStore {
         self.write_pointer(PINNED, &format!("{text}\n"))
     }
 
-    /// The next generation number: one above every generation directory
-    /// there is, complete or not, so a number is never reused (§4.10).
+    /// The next generation number: one above every number given out
+    /// (`allocated`, written before each generation appears) and every
+    /// generation directory there is. A number is never reused, also after
+    /// the highest generation is discarded or pruned (§4.10).
     ///
     /// # Errors
-    /// The store cannot be listed.
+    /// The store cannot be listed or `allocated` is malformed.
     pub fn next_id(&self) -> Result<GenerationId, StoreError> {
-        let highest = self
+        let listed = self
             .directories()?
             .into_iter()
             .map(GenerationId::get)
             .max()
             .unwrap_or(0);
-        GenerationId::new(highest + 1).map_err(|e| StoreError::Invalid(e.to_string()))
+        let allocated = self.read_number(ALLOCATED)?.map_or(0, GenerationId::get);
+        GenerationId::new(listed.max(allocated) + 1).map_err(|e| StoreError::Invalid(e.to_string()))
     }
 
     /// Write a new generation. Its objects must already be in the library
@@ -241,6 +246,12 @@ impl GenerationStore {
         if fs::symlink_metadata(&dir).is_ok() {
             return Err(StoreError::Exists(generation));
         }
+        let next = self.next_id()?;
+        if generation != next {
+            return Err(StoreError::Invalid(format!(
+                "generation {generation} is not the next number, {next}"
+            )));
+        }
         let tmp = self.root.join(format!(".{}.tmp", dir_name(generation)));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir(&tmp).map_err(StoreError::io(&tmp))?;
@@ -254,6 +265,9 @@ impl GenerationStore {
         .map_err(StoreError::io(&tmp))?;
         write_atomic(&tmp.join(META), to_json(meta)?.as_bytes(), FILE_MODE)
             .map_err(StoreError::io(&tmp))?;
+        // Given out before it appears: a crash in between skips a number,
+        // never reuses one.
+        self.write_pointer(ALLOCATED, &format!("{generation}\n"))?;
         fs::rename(&tmp, &dir).map_err(StoreError::io(&dir))?;
         sync_dir(&self.root).map_err(StoreError::io(&self.root))
     }
@@ -356,8 +370,32 @@ impl GenerationStore {
         factory_digest: &Digest,
         now: DateTime<Utc>,
     ) -> Result<GenerationId, StoreError> {
-        if let Some(current) = self.pointers()?.current {
+        let pointers = self.pointers()?;
+        if let Some(current) = pointers.current {
+            // Written by an older order (current, then good) that stopped
+            // in between: give the fallback its target.
+            if pointers.good.is_none() && matches!(self.meta(current)?.source, Source::Factory {}) {
+                self.set_good(lock, current)?;
+            }
             return Ok(current);
+        }
+        // No `current`: either a new store, or a start that stopped after
+        // writing generation 1. Anything else is not a store this code
+        // made, and is left for the operator.
+        match self.directories()?.as_slice() {
+            [] => {}
+            [only] if matches!(self.meta(*only)?.source, Source::Factory {}) => {
+                self.check(*only)?;
+                self.set_good(lock, *only)?;
+                self.set_current(lock, *only)?;
+                return Ok(*only);
+            }
+            _ => {
+                return Err(StoreError::corrupt(
+                    "generations",
+                    &"generations exist but none is current",
+                ));
+            }
         }
         let generation = self.next_id()?;
         let manifest = Manifest {
@@ -369,7 +407,7 @@ impl GenerationStore {
             generation,
             parent: None,
             created_at: now,
-            source: Source::Factory,
+            source: Source::Factory {},
             proposer: "system".into(),
             session: None,
             tainted: false,
@@ -382,8 +420,9 @@ impl GenerationStore {
             marked_good_at: Some(now),
         };
         self.write(lock, &manifest, &meta)?;
-        self.set_current(lock, generation)?;
+        // `good` first: once `current` is there, a start returns early.
         self.set_good(lock, generation)?;
+        self.set_current(lock, generation)?;
         Ok(generation)
     }
 
@@ -478,10 +517,10 @@ fn check_meta(meta: &Meta) -> Result<(), StoreError> {
         )));
     }
     match meta.source {
-        Source::Factory if meta.parent.is_some() => Err(StoreError::Invalid(
+        Source::Factory {} if meta.parent.is_some() => Err(StoreError::Invalid(
             "the factory generation has no parent".into(),
         )),
-        Source::Factory => Ok(()),
+        Source::Factory {} => Ok(()),
         _ if meta.parent.is_none() => Err(StoreError::Invalid(format!(
             "generation {} has no parent",
             meta.generation

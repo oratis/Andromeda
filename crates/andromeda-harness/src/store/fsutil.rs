@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 /// synced. Readers see the old content or the new, never a part.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let tmp = tmp_of(path);
-    let _ = fs::remove_file(&tmp);
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -42,9 +41,13 @@ pub(crate) fn ensure_dir(dir: &Path, mode: u32) -> io::Result<()> {
     }
 }
 
+/// `.<name>.<pid>.<n>.tmp`: unique per writer, so two writers of the same
+/// file (two `put`s of the same object) never share a temporary file.
 fn tmp_of(path: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut name = std::ffi::OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
-    name.push(".tmp");
+    name.push(format!(".{}.{n}.tmp", std::process::id()));
     path.with_file_name(name)
 }
