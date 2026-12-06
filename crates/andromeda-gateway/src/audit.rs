@@ -267,6 +267,9 @@ pub struct RequestAudit {
     pub first_byte_ms: Option<u64>,
     pub total_ms: Option<u64>,
     pub upstream_request_id: Option<String>,
+    /// Who made the request: the harness, but for a probe its caller
+    /// (T05 §4.10, #210 review).
+    pub principal: Option<Principal>,
 }
 
 /// The JSON name of an outcome.
@@ -328,7 +331,7 @@ impl RequestAudit {
         });
         AuditEntry {
             kind: "model.request",
-            principal: Principal::Harness,
+            principal: self.principal.unwrap_or(Principal::Harness),
             summary,
             data: json!({
                 "request_id": self.request_id,

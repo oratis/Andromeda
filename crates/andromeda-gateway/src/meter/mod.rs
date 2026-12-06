@@ -31,9 +31,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, PoisonError, RwLock};
 use std::time::Duration;
 
-use andromeda_core::{ProviderId, Usage};
+use andromeda_core::{Principal, ProviderId, Usage};
 use chrono::{DateTime, Utc};
 use http::{HeaderValue, Response};
+use serde::Serialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -49,7 +50,7 @@ use crate::token::TokenLabel;
 use crate::upstream::{MakeTap, Outcome, Tap, TappedForward};
 use crate::usage::{Metered, Source, Tokens, UsageTap};
 
-pub use budget::{Budgets, LedgerKey};
+pub use budget::{BudgetReport, Budgets, LedgerKey, ShortTotals};
 use budget::{Counts, InFlight};
 
 /// Mode A's header (§4.7); T05-16 reads it.
@@ -102,6 +103,53 @@ pub trait UsageLedger: Send + Sync + 'static {
 
     /// The use so far under each key, from memory: G12's hot path.
     fn totals(&self, keys: &[LedgerKey]) -> Vec<Usage>;
+
+    /// `GET /v2/usage`'s rows (§4.11.4): model usage in the window,
+    /// grouped as asked (T03's hourly buckets).
+    ///
+    /// # Errors
+    /// When the ledger cannot be read.
+    fn query(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError>;
+}
+
+/// What `GET /v2/usage` groups by (§4.11.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageBy {
+    Provider,
+    Model,
+    Session,
+    Day,
+}
+
+/// One `GET /v2/usage` question (§4.11.4): whole hours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageQuery {
+    pub by: UsageBy,
+    pub since: DateTime<Utc>,
+    pub until: DateTime<Utc>,
+    pub session: Option<andromeda_core::SessionId>,
+}
+
+/// One row of `GET /v2/usage` (§4.11.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct UsageRow {
+    /// The group: `{"provider": …}`, `{"provider", "model"}`,
+    /// `{"session": …}` or `{"day": …}`.
+    pub key: std::collections::BTreeMap<String, String>,
+    pub requests: u64,
+    /// Requests that ended in an error status or another failure. The
+    /// fields below are `None` when the ledger does not record them (T03's
+    /// hourly buckets hold `Usage` only): `null`, never a made-up 0
+    /// (#212 review).
+    pub failed: Option<u64>,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    /// Requests whose usage was estimated (§4.8.1).
+    pub estimated_requests: Option<u64>,
+    pub cost_usd_micros: u64,
 }
 
 /// The current time; tests replace it to cross a day or a month.
@@ -185,6 +233,17 @@ struct Charge {
     in_flight: Option<InFlight>,
     /// The provider's and the global upstream permit (G13).
     permits: [OwnedSemaphorePermit; 2],
+}
+
+/// Whether a probe by `caller` must pass G11 as a route would. Only the
+/// people and the kernel skip it (T05 §4.11.3): an allowlist, so any other
+/// caller is admitted as a route (#210 re-review).
+#[must_use]
+pub fn probe_admits_as_route(caller: Principal) -> bool {
+    !matches!(
+        caller,
+        Principal::Operator | Principal::Host | Principal::Kernel
+    )
 }
 
 impl Metering {
@@ -302,6 +361,26 @@ impl Metering {
         .is_ok()
     }
 
+    /// The global budgets with a limit, their use (the ledger's totals and
+    /// the requests in flight) and when they reset: `GET /v2/usage`'s
+    /// `budgets` (§4.11.4).
+    ///
+    /// # Errors
+    /// [`ShortTotals`] when the ledger answers fewer totals than
+    /// asked.
+    pub fn budget_report(&self, now: DateTime<Utc>) -> Result<Vec<BudgetReport>, ShortTotals> {
+        let budgets = Arc::clone(&self.budgets.read().unwrap_or_else(PoisonError::into_inner));
+        budget::report(&budgets, &self.counts, self.ledger.as_ref(), now)
+    }
+
+    /// `GET /v2/usage`'s rows; only the ledger's reading side is shown.
+    ///
+    /// # Errors
+    /// When the ledger cannot be read.
+    pub fn usage_rows(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
+        self.ledger.query(query)
+    }
+
     /// Whether a ledger failure has closed the gateway.
     #[must_use]
     pub fn ledger_failed(&self) -> bool {
@@ -319,7 +398,24 @@ impl Metering {
             .clone()
     }
 
+    /// A provider probe (T05 §4.11.3, T05-12), metered as an unattributed
+    /// request: budgets (G12), permits (G13), the ledger and the audit as
+    /// for any request, but no route admission (G11), since `keys add`
+    /// and T08's route check probe models no route names yet.
+    pub async fn probe(&self, admitted: Admitted, caller: Principal) -> Response<GatewayBody> {
+        self.meter_as(admitted, Some(caller)).await
+    }
+
     async fn meter(&self, admitted: Admitted) -> Response<GatewayBody> {
+        self.meter_as(admitted, None).await
+    }
+
+    /// `probe` is the caller of a probe; `None` for LISA's requests.
+    async fn meter_as(
+        &self,
+        admitted: Admitted,
+        probe: Option<Principal>,
+    ) -> Response<GatewayBody> {
         self.start_settling();
         self.audit.start();
         let request_id = Uuid::new_v4();
@@ -327,14 +423,14 @@ impl Metering {
         // review): every request past G4 has its `model.request`.
         let mut abandoned = Abandoned {
             audit: Arc::clone(&self.audit),
-            request: Some(audit_of(&admitted, request_id)),
+            request: Some(audit_of(&admitted, request_id, probe)),
         };
-        let admitted_now = self.admit(&admitted).await;
+        let admitted_now = self.admit(&admitted, probe).await;
         abandoned.request = None;
         match admitted_now {
-            Ok(charge) => self.send(admitted, request_id, charge).await,
+            Ok(charge) => self.send(admitted, request_id, charge, probe).await,
             Err(refusal) => {
-                let mut audit = audit_of(&admitted, request_id);
+                let mut audit = audit_of(&admitted, request_id, probe);
                 audit.status = Some(refusal.status);
                 audit.outcome = "refused";
                 audit.error = Some(refusal.code);
@@ -399,8 +495,16 @@ impl Metering {
         });
     }
 
-    /// G10–G13.
-    async fn admit(&self, admitted: &Admitted) -> Result<Charge, Refusal> {
+    /// G10–G13. A probe skips G10 (it is unattributed); G11 (route
+    /// admission) only for the operator, the host and the kernel, whose
+    /// probes (`keys add`, T08's `model.route` check) ask about models no
+    /// route names yet. The harness's probes are admitted like its requests
+    /// (#210 review).
+    async fn admit(
+        &self,
+        admitted: &Admitted,
+        probe: Option<Principal>,
+    ) -> Result<Charge, Refusal> {
         if self.audit.failed() {
             // 503 as for every audited operation (T04 §4.12).
             return Err(Refusal::new(
@@ -418,8 +522,18 @@ impl Metering {
             )
             .with_reason("ledger_unavailable"));
         }
-        let attribution = attribute(admitted)?;
-        admit_model(admitted)?;
+        let attribution = if let Some(caller) = probe {
+            if probe_admits_as_route(caller) {
+                admit_model(admitted)?;
+            }
+            Attribution::Unattributed {
+                label: admitted.token.label,
+            }
+        } else {
+            let attribution = attribute(admitted)?;
+            admit_model(admitted)?;
+            attribution
+        };
         let origin = budget::origin_of(&admitted.token);
         let in_flight = if admitted.target.kind == RouteKind::Auxiliary {
             None
@@ -502,6 +616,7 @@ impl Metering {
         admitted: Admitted,
         request_id: Uuid,
         charge: Charge,
+        probe: Option<Principal>,
     ) -> Response<GatewayBody> {
         let models = Arc::clone(&admitted.models);
         let settle = Settle {
@@ -513,7 +628,7 @@ impl Metering {
             ledger_failed: Arc::clone(&self.ledger_failed),
             clock: Arc::clone(&self.clock),
             audit: Arc::clone(&self.audit),
-            request: audit_of(&admitted, request_id),
+            request: audit_of(&admitted, request_id, probe),
         };
         let make_tap: MakeTap = Box::new(move |request| {
             Box::new(UsageTap::for_request(
@@ -631,8 +746,9 @@ impl Drop for Abandoned {
 }
 
 /// What the audit knows of a request before it is answered.
-fn audit_of(admitted: &Admitted, request_id: Uuid) -> RequestAudit {
+fn audit_of(admitted: &Admitted, request_id: Uuid, probe: Option<Principal>) -> RequestAudit {
     RequestAudit {
+        principal: probe,
         request_id: Some(request_id.to_string()),
         provider: Some(admitted.provider.id.to_string()),
         model: admitted.prepared.model.clone(),
