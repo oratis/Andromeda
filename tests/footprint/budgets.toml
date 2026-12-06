@@ -23,6 +23,11 @@ groups = [
 [startup]
 container_cli_seconds = 5
 
+# 02 §10: the authorization decision per tool call, p99. Judged inside the
+# machine by `andromeda doctor --footprint` from GET /v2/services (F06 §3.10).
+[latency]
+authorize_p99_ms = 5
+
 # G-A3 image budgets (T12 §4.8, T17 §4.5), checked by tests/images/test-layer-budget.sh.
 # Single architecture; the Andromeda layer is the image's last COPY.
 [image.cli]

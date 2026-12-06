@@ -3,7 +3,10 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{
+    Code, DoctorMsg, ExecEnd, ExecMsg, FootprintItem, FootprintNote, KeysMsg, Membership, Msg,
+    OpsMsg, Step, Who, bytes, grouped,
+};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -856,5 +859,82 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("自检     andromedad --check {status}：{output}")
             }
         }
+        DoctorMsg::FootprintSampling { seconds } => format!("正在测量足迹，需要 {seconds} 秒……"),
+        DoctorMsg::FootprintHeader {
+            profile,
+            form,
+            cpus,
+            memory,
+            machine,
+            idle,
+            window_seconds,
+            calibrated,
+        } => {
+            let machine = machine
+                .as_ref()
+                .map(|machine| format!(" · 本机 {machine}"))
+                .unwrap_or_default();
+            let idle = match idle {
+                Some(true) => "空闲 ✔",
+                Some(false) => "当前不空闲，结果仅供参考",
+                None => "空闲 ?",
+            };
+            let window = if *window_seconds == 0 {
+                "单次采样".to_owned()
+            } else {
+                format!("窗口 {window_seconds} s")
+            };
+            let calibrated = if *calibrated {
+                "预算已校准"
+            } else {
+                "预算未校准（目标值，02 §10）"
+            };
+            format!(
+                "足迹自检 · profile {profile} · {form} · 预算限额 {cpus} 核 / {memory}{machine} · {idle} · {window} · {calibrated}"
+            )
+        }
+        DoctorMsg::FootprintColumns => "项\t实测\t预算\t结果".to_owned(),
+        DoctorMsg::FootprintItemName { item } => footprint_item(item),
+        DoctorMsg::FootprintNoteText { note } => footprint_note(note),
+        DoctorMsg::FootprintOver {
+            item,
+            measured,
+            budget,
+        } => format!("{} 实测 {measured}，超出预算（{budget}）", footprint_item(item)),
+        DoctorMsg::FootprintSkipped { item, note } => match note {
+            Some(note) => format!("{} 未判定（{}）", footprint_item(item), footprint_note(note)),
+            None => format!("{} 未判定", footprint_item(item)),
+        },
+        DoctorMsg::FootprintBudgets { error } => {
+            format!("无法读取足迹预算，未做测量：{error}")
+        }
+    }
+}
+
+fn footprint_item(item: &FootprintItem) -> String {
+    match item {
+        FootprintItem::Pss(group) => format!("{group} 组 PSS"),
+        FootprintItem::WorkingSet => "工作集".to_owned(),
+        FootprintItem::IdleCpu => "空闲 CPU".to_owned(),
+        FootprintItem::AuthorizeP99 => "授权判定 p99".to_owned(),
+        FootprintItem::Startup => "启动到可对话".to_owned(),
+    }
+}
+
+fn footprint_note(note: &FootprintNote) -> String {
+    match note {
+        FootprintNote::NeedsRoot => "需要 root".to_owned(),
+        FootprintNote::VmNotMeasured => "虚拟机形态暂不测量".to_owned(),
+        FootprintNote::NotIdle => "当前不空闲".to_owned(),
+        FootprintNote::Settling => "启动后尚未稳定".to_owned(),
+        FootprintNote::NotReported => "andromedad 没有给出".to_owned(),
+        FootprintNote::NoBudget => "budgets.toml 里没有预算".to_owned(),
+        FootprintNote::FewSamples { count } => format!("只有 {count} 次"),
+        FootprintNote::Samples { count } => format!("{} 次", grouped(*count)),
+        FootprintNote::Headroom { bytes: left } => format!("余量 {}", bytes(*left)),
+        FootprintNote::ExcludesRuntime => "不含容器运行时".to_owned(),
+        FootprintNote::IdleUnknown => "无法判断是否空闲".to_owned(),
+        FootprintNote::Restarted => "lisa 之后重启过".to_owned(),
+        FootprintNote::Unreadable { error } => format!("无法读取：{error}"),
     }
 }

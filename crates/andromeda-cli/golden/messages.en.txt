@@ -266,3 +266,30 @@
 [Doctor::OfflineStartupFailure] startup  the last start failed: config_invalid: bad toml.
 [Doctor::OfflineCheck] check    andromedad --check exited 78: andromedad.toml: unknown key
 [Doctor::OfflineCheck] check    andromedad --check did not finish
+[Doctor::FootprintSampling] measuring the footprint for 120 s…
+[Doctor::FootprintHeader] Footprint · profile cli · container · budget limits 2 CPUs / 6.0 GiB · this machine 2.0 GiB · idle ✔ · window 120 s · budgets not calibrated (targets, 02 §10)
+[Doctor::FootprintHeader] Footprint · profile cli · vm · budget limits 1.5 CPUs / 4.0 GiB · not idle: results for reference only · one sample · budgets calibrated
+[Doctor::FootprintHeader] Footprint · profile cli · container · budget limits 2 CPUs / 6.0 GiB · this machine 6.0 GiB · idle ? · window 120 s · budgets calibrated
+[Doctor::FootprintColumns] ITEM	MEASURED	BUDGET	RESULT
+[Doctor::FootprintOver] harness PSS is 402.0 MiB, over its budget (≤ 350.0 MiB)
+[Doctor::FootprintBudgets] the footprint budgets could not be read, so nothing was measured: No such file or directory (os error 2)
+[Doctor::FootprintSkipped] kernel PSS was not judged (needs root)
+[Doctor::FootprintSkipped] start to chat was not judged
+[Doctor::FootprintItemName] kernel PSS
+[Doctor::FootprintItemName] working set
+[Doctor::FootprintItemName] idle CPU
+[Doctor::FootprintItemName] authorization p99
+[Doctor::FootprintItemName] start to chat
+[Doctor::FootprintNoteText] needs root
+[Doctor::FootprintNoteText] not measured in a VM yet
+[Doctor::FootprintNoteText] not idle
+[Doctor::FootprintNoteText] still settling after start
+[Doctor::FootprintNoteText] andromedad does not report it
+[Doctor::FootprintNoteText] no budget in budgets.toml
+[Doctor::FootprintNoteText] only 12 samples
+[Doctor::FootprintNoteText] 9,822 samples
+[Doctor::FootprintNoteText] 5.7 GiB left
+[Doctor::FootprintNoteText] without the container runtime
+[Doctor::FootprintNoteText] idle could not be told
+[Doctor::FootprintNoteText] lisa restarted since
+[Doctor::FootprintNoteText] could not read: /sys/fs/cgroup/memory.peak: No such file or directory
