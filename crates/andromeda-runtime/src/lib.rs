@@ -6,6 +6,7 @@
 
 pub mod audit;
 pub mod chain;
+pub mod sessions;
 mod tasks;
 pub mod usage;
 pub mod volume;
