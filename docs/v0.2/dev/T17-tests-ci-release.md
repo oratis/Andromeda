@@ -90,7 +90,7 @@ tests/
 ├── adversarial/                 # g-s1-tool-isolation.sh、g-s2-gui-approval.sh
 ├── injection/                   # corpus/*.toml、run-corpus.sh
 ├── footprint/                   # budgets.toml、run-footprint.sh、workloads/*.toml
-├── images/                      # T12 §6
+├── images/                      # T12 §6；另有 Containerfile.test（模拟上游 CA 的测试镜像，§4.3）
 ├── manual/                      # 无法自动化的验收清单，例如 g-p2-macos.md
 ├── ci/                          # check_timeout_budget.py、timeout-chains.toml、check_gates_registry.py、list_gates.py、
 │                                # check-pin-freshness.sh、check-toolchain-pins.sh、check-cli-deps.sh、check-advisory-ignores.sh、
@@ -126,6 +126,28 @@ profiles = ["cli"]
 3. 对比 `origin/main` 的版本，`enforced` 不允许从 `true` 变回 `false`（要放宽必须改本脚本，PR 里一眼可见）。
 
 `acceptance.yml` 的矩阵由 `python3 tests/ci/list_gates.py --enforced --workflow acceptance.yml` 生成，不在 YAML 里手写门列表。
+
+实现说明（T17-7）：
+
+- 字段解析在 `tests/ci/gates.py`，未知键、缺字段、`schema` 不是 1、`enforced` 不是布尔值都直接失败；每个门另有 `title` 字段（04 §4 的标题，只给人看）。
+- **拆分的门**（与上例的差别）：§4.11 里一个门由几个脚本、几个 job 或几个里程碑共同完成时（G-A2、G-A3、G-B2、G-D1、G-E2、G-S4），门本身不写 `enforced`/`script`/`workflow`/`job`，而是写两个以上的 `[[gate.part]]`，每部分有 `name`、自己的这四项，可选自己的 `milestone`。
+  - 每部分单独置真、单独检查；只有全部置真，这个门才算强制。这样一个门不会只接上一半就被标为 enforced。
+  - 部分的编号是 `<门>/<name>`（如 `G-S4/direct`）；不拆分的门只有一个部分，编号就是门的编号。`list_gates.py`、`run.sh`、`report.sh` 都用这个编号。
+- `script` 不一定是 shell 脚本：G-E1 指 `images/linux/Containerfile`（由镜像构建本身强制），`G-E2/lisa` 指 LISA 侧的 `conformance/run.mjs`，`G-E2/rust` 与 G-F2 指 Rust 测试文件，G-P2 指手动清单。可执行位只对 `.sh` 检查；“工作流引用它”对所有类型都检查。
+- 第 1 条另外检查：§4 里出现、却不是 `| G-xx |` 表格行的编号（加粗、少了空格）直接失败，免得一行格式不对就漏掉一个门。
+- 第 2 条按部分写的 `job` 检查：只在 `workflow` 里名为 `job` 的那个 job 里找。脚本路径直接出现在该 job 里，或者该 job 运行 `tests/acceptance/run.sh`、且工作流里有 `tests/ci/list_gates.py --enforced --workflow <该工作流> --job <该 job>` 生成矩阵，才算引用。job 被删、矩阵挪到别的 job、矩阵不再按 job 过滤，都会失败。
+- 第 3 条按部分比较：基线上已置真的部分，现在置假或整个不见了（包括连同 04 §4 那一行一起删掉）都失败。
+- 第 3 条的基线由 `guards` job 先 `git fetch --depth=1 origin main` 再运行；本地运行时 `--base` 可换成别的引用。
+  - 基线引用不存在时直接失败（提示先 fetch），不会悄悄跳过。
+  - 基线上既没有 `gates.toml` 也没有 `tests/ci/gates.py`（本文件首次加入时）才跳过第 3 条；基线有 `gates.py` 而没有注册表（注册表被挪走），或者读注册表出错，都失败。
+- `list_gates.py` 默认输出 `gates=[…]`（JSON，直接写进 `$GITHUB_OUTPUT`），`--plain` 每行一个编号；输出的是部分的编号。
+- `tests/acceptance/run.sh --gate <门或部分> --image <镜像> [--arch amd64|arm64] [--report <文件>]`：
+  - 从注册表查出脚本。拆分的门必须写部分的编号，只写门的编号以 2 退出并列出各部分；脚本不存在或不可执行时也以 2 退出。
+  - 报告文件默认是 `reports/<编号>.json`（`/` 换成 `_`），每次运行先清空，上一次的记录不会算进这一次。
+  - 导出 `ANDROMEDA_IMAGE`、`ANDROMEDA_ARCH`、`ANDROMEDA_GATE`（编号）、`ANDROMEDA_REPORT_JSON`，以**子进程**运行脚本，结束后检查报告。
+  - 只有脚本退出 0、且报告里恰好一条记录、是该编号的 `ok`，才算通过（退出 0）。空脚本、提前 `exit 0`、用错编号、多一条记录、有 `fail`、报告里有坏行，都以 1 退出。
+  - 脚本调用了 `report_skip` 时以 3 退出：跳过从来不算通过。
+- 首版所有门都是 `enforced = false`；各门在实现它的 PR（T17-8、T17-10 等）里置真。
 
 ### 4.3 模拟的模型上游
 
@@ -225,7 +247,11 @@ usage = { input_tokens = 180, output_tokens = 9 }
 - T17-7 部署时注意两点：
   - 控制接口没有鉴权。绑在 `0.0.0.0` 会把 `/_mock/reset` 暴露给被测系统；而容器里缺省的 `127.0.0.1:9099` 经 `-p` 映射不出来。应给模拟上游容器另接一个被测系统不在其上的网络，把 `--control` 绑在该网络的地址上再映射到 runner 的回环；或者保持 `127.0.0.1`，经 `docker exec` 访问。
   - T05 §4.6.6 不允许 `public` 服务商连到回环、RFC 1918、CGNAT、文档与基准测试网段，Docker 缺省分配的网段（RFC 1918）会被网关拒绝。`--internal` 网络要用 `docker network create --internal --subnet <公网单播网段>` 指定这些之外的网段；网络没有出口，不会与真实主机通信。
-- `tests/images/Containerfile.test` 与 `--internal` 网络的接线属于 T17-7（`tests/lib/container.sh`）。
+- **接线（T17-7，`tests/lib/container.sh`）**：
+  - 网络：`andromeda_network` 建 `andromeda-test`，`--internal`，子网 `192.88.99.0/24`（原 6to4 中继任播前缀，RFC 7526 已废弃；按 T05 的规则是公网单播，网络没有出口，发往它的流量不会离开 runner）。名字与子网可用 `ANDROMEDA_TEST_NETWORK`、`ANDROMEDA_TEST_SUBNET` 改，子网仍按 T05 的规则检查。
+  - 模拟上游：`andromeda_mock_start` 在该网络上运行 `cargo build --release -p andromeda-mock-upstream` 的产物（`ANDROMEDA_MOCK_BIN`）。基础镜像取 `images/linux/Containerfile` 里按 digest 固定的 `debian-base`，不另立一个要刷新的 pin。网络别名是内置目录里全部 https 服务商的主机名，加 `api.acme.test`。TLS 在 443，控制接口在模拟上游自己的回环 `127.0.0.1:9099`，CA 写到调用方给的路径。
+  - **偏差**：控制接口不映射到 runner 的回环，而是一律经 `docker exec` 在模拟上游容器里访问（`andromeda_mock_control`，bash 的 `/dev/tcp`，HTTP/1.0）。这样它不出现在任何网络上，也不需要第二个网络。
+  - 测试镜像：`andromeda_test_image` 用 `tests/images/Containerfile.test` 在本地构建，构建上下文里只有 CA 一个文件：`FROM <被测镜像>`，把 CA 放进 `/usr/local/share/ca-certificates/` 后 `update-ca-certificates`，网关经 `rustls-native-certs` 读到它。镜像从不推送。
 
 **漂移检测**：`shapes/<族>.json` 记录每种事件类型的字段路径集合。模拟上游的单元测试断言自己渲染出的事件与之一致；
 `providers-live` 从真实响应里提取同样的集合（只取结构，不取内容）并比对，不一致时在任务摘要里报警，由人更新 `shapes/` 与渲染器。
@@ -234,15 +260,38 @@ usage = { input_tokens = 180, output_tokens = 9 }
 
 | 库 | 函数 | 作用 |
 |---|---|---|
-| `tests/lib/container.sh` | `andromeda_start <名> <镜像> [--single-volume] [--network <网络>]` | 以 `budgets.toml` 的 `[limits]` 启动（`--cpus 2 --memory 6g --memory-swap 6g`），两个新卷，等到 `andromeda --quiet whoami` 成功 |
+| `tests/lib/container.sh` | `andromeda_start <名> <镜像> [--single-volume] [--network <网络>]` | 以 `budgets.toml` 的 `[limits]` 启动（`--cpus 2 --memory 6g --memory-swap 6g`），两个新卷，只接在 `--internal` 网络上（或 `none`），等到 `andromeda --quiet whoami` 成功 |
 | | `andromeda_exec <名> [--user root\|lisa\|agent] -- <命令…>` | `docker exec`，失败时打印命令与退出码（`assert.sh` 的风格） |
-| | `andromeda_mock_keys <名>` | 为每家服务商生成 `sk-test-ANDROMEDA-CANARY-<随机>` 形式的假 key，经 `keys add <p> --stdin --no-probe` 录入，并写 `expected-keys.toml` |
-| | `andromeda_collect <名> <目录>` | `docker logs`、`doctor --json`、`audit export`、`logs/`、`/_mock/requests`，无论成败都收集 |
+| | `andromeda_mock_keys <名> <文件>` | 为每家服务商生成 `sk-test-ANDROMEDA-CANARY-<随机>` 形式的假 key，经 `keys add <p> --stdin --no-probe` 录入，并写 `expected-keys.toml` |
+| | `andromeda_collect <名> <目录> [模拟上游容器]` | `docker logs`、`doctor --json`、`audit export`、`logs/`、`/_mock/requests`，无论成败都收集；假 key 只留哈希前缀 |
 | `tests/lib/lisa.sh` | `lisa_turn <名> <提示> [--model <m>]` | 向 LISA 提交一轮对话并等它结束，返回会话 ID（机制见 T11） |
-| `tests/lib/report.sh` | `report_ok <门> [键=值…]`、`report_fail …` | 输出 `ANDROMEDA_TEST_<门>_OK …` 一行，并追加到 `report.json` |
+| `tests/lib/report.sh` | `report_ok <门> [键=值…]`、`report_fail …`、`report_skip <门> reason=…` | 输出 `ANDROMEDA_TEST_<门>_OK …`（`_FAIL`、`_SKIP`）一行，并追加到 `report.json`；跳过不算通过 |
 
 规则：验收脚本**只经 CLI 与 LISA 的公开接口**操作系统，不直接读写状态卷（读取审计用 `andromeda audit`）；
 例外是对抗测试，它们故意以 `agent` 身份直接尝试越界。每个脚本自带超时（`readonly DEADLINE_SECONDS=`），由 §4.7 的检查解析。
+
+实现说明（T17-7）：
+
+- `andromeda_mock_keys <名> <expected-keys 文件>` 多一个参数：文件路径由调用方决定。服务商与主机名从网关的出厂目录 `crates/andromeda-gateway/builtin/providers.toml` 读取，取全部 `https` 服务商（不含没有 `secret` 的 `local`）；`ANDROMEDA_MOCK_PROVIDERS` 可指定子集，写了目录里没有的编号直接失败。写出的文件就是 §4.3 的格式（`schema = 1`，`[keys]` 按主机名）。
+  - 它分成两步，也可以分开调用：`andromeda_mock_keys_file <文件>` 生成假 key 并写文件，`andromeda_mock_keys_enter <名> <文件>` 经 CLI 录入。模拟上游启动时就要读这个文件，而被测容器要等模拟上游的 CA 才能构建，所以通常先写文件、再起模拟上游、最后录入。
+  - 文件以 0600 创建，里面是完整的假 key，**不能放进收集目录**（收集目录每次都上传，§4.12 只允许哈希前缀）。
+- `andromeda_start` 的网络（§4.3 的接线）：
+  - 默认用 `ANDROMEDA_TEST_NETWORK`；`--network` 只接受 `--internal`、子网是公网单播的网络，或 `none`。别的网络（包括 Docker 默认的 bridge、`host`），以及不存在的网络，都在 `docker run` 之前拒绝。
+  - 启动后再查一遍容器实际接入的每个网络，有一个不合格就删掉容器并失败。
+- `andromeda_start` 每一步都失败即停，被 `|| fail` 调用时也一样：`docker run` 失败、同名容器已存在、上次留下的 `<名>-state`/`<名>-workspace` 卷、读不到 `budgets.toml` 的限额，都直接失败，不会去连别的容器，也不会在没有 CPU、内存限制的情况下启动。
+- `andromeda_start` 等待 `whoami` 的上限是 `ANDROMEDA_START_SECONDS`（默认 120 秒）；容器在启动中退出时立即失败并打印 `docker logs`。
+- `andromeda_collect` 的第三个参数是模拟上游**容器的名字**（偏差：原写控制接口的地址，见 §4.3 的接线），给了才经 `docker exec` 取 `/_mock/requests`，并收集它的日志。
+  - 收集完后把目录里每个文件（含二进制文件）中的假 key 换成 `sk-test-ANDROMEDA-CANARY-<sha256:前 8 位>`。替换失败时清空收集目录，只留一个说明文件。
+- 新增的函数：`andromeda_network [网络]`、`andromeda_network_rm`、`andromeda_mock_start <模拟上游> <expected-keys> <CA 文件> [--network] [--scenarios <目录>]`、`andromeda_mock_control <模拟上游> GET|POST </_mock/…>`、`andromeda_mock_stop`、`andromeda_test_image <被测镜像> <CA 文件> <标签>`。用法示例在 `container.sh` 开头的注释里。
+- `lisa_turn` 的机制要等 T11 定下（§10 第 6 条），在那之前调用它以 2 退出并说明原因，用到它的门（G-B1、G-B2、G-C1、G-C2）不能置为强制。
+- `report.sh`：
+  - 附加字段只接受 `键=值`，键是 `[A-Za-z0-9_.-]`；值里不能有换行或回车，免得伪造出另一行 marker。门名只接受 `[A-Za-z0-9_/-]`，部分的编号 `G-D1/mock` 对应 marker `ANDROMEDA_TEST_G_D1_MOCK_OK`。
+  - 写报告失败时 `report_ok`/`report_fail` 以 2 退出，不会只打印 marker 而丢掉记录。
+  - 新增 `report_skip <门> reason=<原因> …`：记一条 `skip`，打印 `ANDROMEDA_TEST_<门>_SKIP`，返回 0；`run.sh` 见到它以 3 退出。
+- 这些库与 `run.sh` 由 `tests/ci/test_acceptance_libs.py` 覆盖：
+  - 容器库用一个有状态的假 `docker`（`tests/ci/fake_docker.py`）；`run.sh` 在临时目录里的最小仓库上运行，不依赖真实的门脚本是否存在。
+  - 子进程只拿到 `PATH`、`HOME`、`TMPDIR` 与测试给的变量，宿主上的 `ANDROMEDA_*` 不会影响结果。
+- `check_gates_registry.py` 由 `tests/ci/test_gates_registry.py` 覆盖。两者都在 `guards` job 的 `unittest discover` 里运行。
 
 ### 4.5 足迹门（G-A1、G-A2）
 
@@ -750,7 +799,7 @@ T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
 | Rust crate | `Cargo.lock` | — | 锁文件 | 启用 Renovate cargo manager，每周一组，**不自动合并**（supply-chain.md 曾刻意不接管，v0.2 依路线图风险 R11 改为接管） |
 | Cargo 依赖 | `Cargo.toml`、`Cargo.lock` | A | 锁文件 | Dependabot 每周检查，变更经过 T17-1 审计 |
 | GitHub Actions | `.github/workflows/*` | A | 三方 SHA / 一方主版本 | Dependabot 每周检查 |
-| CI 工具（cargo-audit、cargo-deny、syft、cosign、oras） | workflow 里的版本字符串 | A | 精确版本 | Renovate 自定义 regex manager |
+| CI 工具（cargo-audit、cargo-deny、syft、cosign、oras）与镜像构建工具（cargo-auditable、cargo-about） | workflow 里的版本字符串；`images/linux/Containerfile` 里 `cargo install --locked <名>@x.y.z` 的版本 | A | 精确版本 | Renovate 自定义 regex manager |
 | runner 上的 qemu、ovmf、systemd-repart | `apt-get install` | C | 记录 | 每次 VM 任务把版本写进证据（补上 supply-chain.md 记录的 Tier C 缺口） |
 | 发布物 | ghcr、GitHub Releases | D | 签名 | §4.10 |
 
@@ -763,10 +812,15 @@ T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
   - 指向 `build-iso.sh` 的 manager 已由 T18 删除。
   - `enabledManagers` 为 `dockerfile`、`cargo`、`custom.regex`。cargo 每周一组，不自动合并。
   - 两个 regex manager：
-    - 一个找 workflow 里 `cargo-audit@x.y.z` 这类写法（`taiki-e/install-action` 的 `tool:` 列表，数据源 crate）；
+    - 一个找 `cargo-audit@x.y.z` 这类写法（数据源 crate）：workflow 里 `taiki-e/install-action` 的 `tool:` 列表，以及
+      `images/linux/Containerfile` 里 `cargo install --locked` 的 cargo-auditable 与（T12-6 起）cargo-about；
     - 一个找紧跟在 `# renovate: datasource=… depName=…` 注释下一行的版本，给 syft、cosign、oras 用，这三个工具引入时照此写注释。
   - 文件模式用 Renovate 现行的 `managerFilePatterns`。
-  - App 安装前这个文件不生效，所以这些配置要到安装后的第一次运行才算真正验证。`tests/ci/test_pins_workflow.py` 只用仓库里的真实行核对两个正则。
+  - 两个 regex manager 都设 `versioningTemplate: "semver"`（#185 review）：这些都是精确版本，而 crate 数据源默认的 cargo 版本规则会把 `0.7.8`
+    读成 `^0.7.8`，自定义 manager 的默认策略又是 `replace`，结果只会提议 0.8.0，永远不提议补丁版本 0.7.9，而安全修复常常只发补丁版本。
+  - App 安装前这个文件不生效，所以这些配置要到安装后的第一次运行才算真正验证。`tests/ci/test_pins_workflow.py` 只用仓库里的真实行核对两个正则：
+    它读 `ci.yml` 与 `images/linux/Containerfile`，要求 Containerfile 里每一行 `cargo install … <名>@x.y.z` 都被 manager 匹配到，
+    以后加一个不在名字列表里的工具（比如 `cargo-cyclonedx`）就会失败。
 - **与 Dependabot 不重复**：表里“Rust crate”一行由 Renovate 接管，“Cargo 依赖”一行由 Dependabot 检查，两者同时生效会对 `Cargo.lock` 开两份 PR。所以安装 Renovate 的同一个改动里，要把仓库变量 `RENOVATE_ACTIVE` 设为 `true`（`pins.yml` 随之不再刷新 digest），并删除 `.github/dependabot.yml` 的 cargo 一项。
 - **`ci.yml` 的 `supply-chain` 作业**恢复 `check-pin-freshness.sh`，用咨询模式：每次提交与夜间都跑，只报告不阻断。`release.yml` 的预检用 `--fail-on unresolvable`（§4.8.5）。
 

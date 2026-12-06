@@ -47,6 +47,9 @@ fn andromeda(socket: &Path, args: &[&str]) -> Output {
         .arg(socket)
         .args(args)
         .env_remove("ANDROMEDA_SOCKET")
+        .env_remove("LC_ALL")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANG")
         .output()
         .unwrap()
 }
@@ -194,7 +197,12 @@ fn raw_v2(status: StatusCode, body: &'static str) -> axum::response::Response {
 
 fn andromeda_env(args: &[&str], socket_env: Option<&Path>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_andromeda"));
-    command.args(args).env_remove("ANDROMEDA_SOCKET");
+    command
+        .args(args)
+        .env_remove("ANDROMEDA_SOCKET")
+        .env_remove("LC_ALL")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANG");
     if let Some(socket) = socket_env {
         command.env("ANDROMEDA_SOCKET", socket);
     }
@@ -414,4 +422,77 @@ fn a_closed_stdout_exits_1_not_101() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
     assert!(text(&output.stderr).contains("could not write to stdout"));
+}
+
+fn andromeda_locale(socket: &Path, args: &[&str], locale: &[(&str, &str)]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_andromeda"))
+        .arg("--socket")
+        .arg(socket)
+        .args(args)
+        .env_remove("ANDROMEDA_SOCKET")
+        .env_remove("LC_ALL")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANG")
+        .envs(locale.iter().copied())
+        .output()
+        .unwrap()
+}
+
+/// T10-4: `--lang zh` or a `zh` locale gives the Chinese catalog, for
+/// local failures and daemon error codes alike; `--json` and the flag
+/// `--lang en` stay English; exit codes do not change with the language.
+#[test]
+fn messages_follow_the_language() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let absent = dir.path().join("absent.sock");
+    let zh = andromeda_locale(&absent, &["--lang", "zh", "whoami"], &[]);
+    assert_eq!(zh.status.code(), Some(3));
+    assert!(
+        text(&zh.stderr).contains("找不到控制接口"),
+        "{}",
+        text(&zh.stderr)
+    );
+    let locale = andromeda_locale(&absent, &["whoami"], &[("LANG", "zh_CN.UTF-8")]);
+    assert!(text(&locale.stderr).contains("找不到控制接口"));
+    let flag_wins = andromeda_locale(
+        &absent,
+        &["--lang", "en", "whoami"],
+        &[("LC_ALL", "zh_CN.UTF-8")],
+    );
+    assert!(text(&flag_wins.stderr).contains("cannot find the control interface"));
+    let json = andromeda_locale(&absent, &["--json", "whoami"], &[("LANG", "zh_CN.UTF-8")]);
+    assert_eq!(json.status.code(), Some(3));
+    let last: Value = serde_json::from_str(text(&json.stderr).lines().last().unwrap()).unwrap();
+    assert!(
+        last["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cannot find the control interface"),
+        "{last}"
+    );
+
+    let server = serve(Router::new().route(
+        "/v2/whoami",
+        get(|| async {
+            v2(
+                StatusCode::NOT_FOUND,
+                json!({"error": "not_found", "message": "no such thing"}),
+            )
+        }),
+    ));
+    let zh = andromeda_locale(&server.path, &["--lang", "zh", "whoami"], &[]);
+    assert_eq!(zh.status.code(), Some(7));
+    let stderr = text(&zh.stderr);
+    assert!(
+        stderr.contains("对象不存在") && stderr.contains("andromedad 原文：no such thing"),
+        "{stderr}"
+    );
+    let en = andromeda_locale(&server.path, &["whoami"], &[]);
+    assert!(
+        text(&en.stderr).contains("No such object: check the id. andromedad said: no such thing"),
+        "{}",
+        text(&en.stderr)
+    );
+    let bad = andromeda_locale(&server.path, &["--lang", "fr", "whoami"], &[]);
+    assert_eq!(bad.status.code(), Some(2), "only zh and en");
 }

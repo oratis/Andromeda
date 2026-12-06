@@ -14,6 +14,7 @@ PREFIX = re.compile(r"/(?:var/(?:lib|db|run)|run|usr/(?:local/)?(?:lib|s?bin)|(?
 EXEMPT = {
     Path("crates/andromeda-core/src/paths.rs"),
     Path("images/linux/Containerfile"),
+    Path("images/linux/config/lisa.sh"),
     Path("images/linux/vm/rootfs/usr/lib/systemd/system/andromedad.service"),
 }
 # This Linux Ring 0 data records the protected install roots themselves.
