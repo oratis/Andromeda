@@ -164,7 +164,9 @@ impl Launch {
         };
         let outcome = read_status(&mut status, &mut child, self.timeout)
             .and_then(|applied| self.check(id, &applied));
-        cleanup(true);
+        // A spec the launcher never took (it carries the environment) goes
+        // too; on success the launcher has already removed it.
+        cleanup(outcome.is_ok());
         match outcome {
             Ok(()) => Ok(child.id()),
             Err(e) => {
@@ -201,16 +203,22 @@ impl Launch {
     fn write_spec(&self, id: SpawnId, path: &Path) -> io::Result<()> {
         let bytes = serde_json::to_vec(&self.spec(id)?).map_err(io::Error::other)?;
         let tmp = path.with_extension("json.tmp");
-        let mut f = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        std::fs::rename(&tmp, path)
+        let written = (|| {
+            let mut f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::rename(&tmp, path)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
     }
 }
 

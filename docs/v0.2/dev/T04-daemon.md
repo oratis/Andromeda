@@ -611,7 +611,9 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
   然后以清空的环境、只有 0/1/2 三个描述符运行 `andromeda-sandbox run --spawn <id>`（启动器进程 `execve` 成为 `andromedad`，PID 即守护进程的）。
   读到 `applied` 并随后 EOF 才算启动，而且 `applied` 必须是这次启动、内核账户的 UID/GID/附加组、`no_new_privs`、没有任何能力，否则视为“启动器做了别的事”，杀掉它。
   `failed`、提前退出、30 秒内没有报告同样杀掉并按启动失败处理（init 的重启与保持规则照常）。FIFO 一律删除，启动器没取走的规格也删除。
-  `nofile` 65536，`oom_score_adj` −800（T06 §4.10）。不是 root 时直接启动 `andromedad`（无特权模式，三个主体同 UID，`andromedad` 自己的账户检查是否接受这种降级属 T06、T07）。
+  `nofile` 65536，`oom_score_adj` −800（T06 §4.10）。规格与 FIFO 放在助手的私有目录，助手启动时会清掉那里残留的规格、FIFO 与 socket；
+  这依赖于只有 init 自己（重）启动助手：init 先等助手的 socket 就绪（在它清场之后）再同步地启动 `andromedad`，两者不会重叠。
+  若有带外启动助手删掉了进行中的规格或 FIFO，启动器以 125 退出、没有 `applied`，init 按失败重试（失败即关闭）。不是 root 时直接启动 `andromedad`（无特权模式，三个主体同 UID，`andromedad` 自己的账户检查是否接受这种降级属 T06、T07）。
   测试：`the_daemon_starts_as_the_kernel_account_through_the_launcher_spec`（账户、附加组、规格通过启动器自己的校验），
   `the_launcher_protocol_accepts_only_this_start_as_the_kernel_account`（Linux：替身启动器的 applied、别的身份、failed、提前退出、超时）。
   容器启动测试随之清掉 `WAITING_DAEMON`，`G-A3/container-start` 改为强制（T17 §4.11）。
