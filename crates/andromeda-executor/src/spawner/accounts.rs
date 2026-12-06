@@ -48,7 +48,16 @@ pub struct Accounts {
     pub kernel: ResolvedAccount,
     pub harness: ResolvedAccount,
     pub tool: ResolvedAccount,
+    /// The group of a spawn's terminal (T06-18): `tty`'s GID when the
+    /// group exists and neither spawnable account is in it, so the slave
+    /// can be `0620` (writable by the group, as `login` leaves it) without
+    /// another identity being able to write to it. `None` otherwise: the
+    /// slave is then `0600` in the target's primary group.
+    pub terminal_group: Option<u32>,
 }
+
+/// The conventional group of terminals.
+pub const TERMINAL_GROUP: &str = "tty";
 
 /// Account names from the deployment configuration (`[accounts]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,10 +229,27 @@ pub fn resolve(
             });
         }
     }
+    // Every GID named `tty`, as for the forbidden groups: one of them
+    // held by a spawnable account under another name still counts.
+    let tty_gids: Vec<u32> = groups
+        .iter()
+        .filter(|g| g.name == TERMINAL_GROUP)
+        .map(|g| g.gid)
+        .collect();
+    let in_tty = [&harness, &tool].iter().any(|account| {
+        std::iter::once(account.gid)
+            .chain(account.groups.iter().copied())
+            .any(|gid| tty_gids.contains(&gid))
+    });
+    let terminal_group = match tty_gids.as_slice() {
+        [gid] if !in_tty && *gid != 0 => Some(*gid),
+        _ => None,
+    };
     Ok(Accounts {
         kernel,
         harness,
         tool,
+        terminal_group,
     })
 }
 
@@ -299,6 +325,47 @@ agent:x:1000:
             }
         );
         assert_eq!(accounts.report().harness.groups, [953]);
+        assert_eq!(accounts.terminal_group, None);
+    }
+
+    /// T06-18: a terminal is group-writable for `tty` only while neither
+    /// spawnable account is in that group, under any spelling of its GID.
+    #[test]
+    fn the_terminal_group_excludes_the_spawnable_accounts() {
+        let with_tty = format!("{GROUP}tty:x:5:\n");
+        let accounts = resolve(&names(), PASSWD, &with_tty).unwrap();
+        assert_eq!(accounts.terminal_group, Some(5));
+        // The kernel account may be in it: it never runs a spawn.
+        let kernel = format!("{GROUP}tty:x:5:andromeda\n");
+        assert_eq!(
+            resolve(&names(), PASSWD, &kernel).unwrap().terminal_group,
+            Some(5)
+        );
+        for group in [
+            format!("{GROUP}tty:x:5:agent\n"),
+            format!("{GROUP}tty:x:5:lisa\n"),
+            format!("{GROUP}tty:x:5:\nterm:x:5:agent\n"),
+            format!("{GROUP}term:x:5:lisa\ntty:x:5:\n"),
+        ] {
+            assert_eq!(
+                resolve(&names(), PASSWD, &group).unwrap().terminal_group,
+                None,
+                "{group}"
+            );
+        }
+        let primary = PASSWD.replace("agent:x:1000:1000", "agent:x:1000:5");
+        assert_eq!(
+            resolve(&names(), &primary, &with_tty)
+                .unwrap()
+                .terminal_group,
+            None
+        );
+        // Two lines named tty: which one devpts uses is not ours to guess.
+        let twice = format!("{GROUP}tty:x:5:\ntty:x:6:\n");
+        assert_eq!(
+            resolve(&names(), PASSWD, &twice).unwrap().terminal_group,
+            None
+        );
     }
 
     #[test]

@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 pub use frame::{
     Direction, Frame, FrameDecoder, FrameError, FrameType, MAX_CONTROL_PAYLOAD, MAX_DATA_PAYLOAD,
-    MAX_FRAME_LEN, ReadFrameError, read_frame, write_frame,
+    MAX_FRAME_LEN, ReadFrameError, StreamMode, read_frame, read_frame_in, write_frame,
 };
 pub use validate::{
     HARD_MAX_MEMORY_BYTES, HARD_MAX_PROCESSES, HARD_MAX_SECONDS, MAX_ENV_BYTES, MAX_ENV_ENTRIES,
@@ -108,9 +108,101 @@ string_enum! {
     pub enum OnDisconnect { Kill => "kill", Detach => "detach" }
 }
 
-string_enum! {
-    /// How a standard stream is connected.
-    pub enum StdioMode { Null => "null", Pipe => "pipe" }
+/// How a standard stream is connected.
+///
+/// `Pty` is the spawn's terminal, not a choice per stream: a plan that
+/// names it names the same terminal for all three streams, and its wire
+/// form `{"pty":{"rows":…,"cols":…}}` replaces the three stream modes
+/// (T06 §4.3.4). On the wire a stream mode is only `"null"` or `"pipe"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StdioMode {
+    Null,
+    Pipe,
+    /// A new pseudo-terminal of this size in character cells; both in
+    /// `1..=`[`MAX_PTY_CELLS`].
+    Pty {
+        rows: u16,
+        cols: u16,
+    },
+}
+
+impl StdioMode {
+    /// The wire spelling of a stream mode; `None` for `Pty`, which only
+    /// exists as a whole plan.
+    #[must_use]
+    pub const fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Null => Some("null"),
+            Self::Pipe => Some("pipe"),
+            Self::Pty { .. } => None,
+        }
+    }
+}
+
+impl Serialize for StdioMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.as_str() {
+            Some(text) => serializer.serialize_str(text),
+            None => Err(serde::ser::Error::custom(
+                "a terminal is a stdio plan, not the mode of one stream",
+            )),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StdioMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "null" => Ok(Self::Null),
+            "pipe" => Ok(Self::Pipe),
+            other => Err(serde::de::Error::unknown_variant(other, &["null", "pipe"])),
+        }
+    }
+}
+
+/// Largest terminal dimension, in rows or columns (T06 §4.3.4).
+pub const MAX_PTY_CELLS: u16 = 4096;
+
+/// A terminal size in character cells: the `pty` of a stdio plan and the
+/// `resize` message. Both values are in `1..=`[`MAX_PTY_CELLS`]; anything
+/// else fails to decode (`invalid_request`, H1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawPtySize")]
+pub struct PtySize {
+    pub rows: u16,
+    pub cols: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPtySize {
+    rows: u16,
+    cols: u16,
+}
+
+/// A terminal size outside `1..=4096`.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("terminal rows and cols must be within 1..={MAX_PTY_CELLS}")]
+pub struct InvalidPtySize;
+
+impl PtySize {
+    /// # Errors
+    /// [`InvalidPtySize`] unless both values are in `1..=4096`.
+    pub const fn new(rows: u16, cols: u16) -> Result<Self, InvalidPtySize> {
+        if rows == 0 || rows > MAX_PTY_CELLS || cols == 0 || cols > MAX_PTY_CELLS {
+            Err(InvalidPtySize)
+        } else {
+            Ok(Self { rows, cols })
+        }
+    }
+}
+
+impl TryFrom<RawPtySize> for PtySize {
+    type Error = InvalidPtySize;
+
+    fn try_from(raw: RawPtySize) -> Result<Self, Self::Error> {
+        Self::new(raw.rows, raw.cols)
+    }
 }
 
 string_enum! {
@@ -320,13 +412,129 @@ pub struct SpawnLimits {
     pub max_processes: Option<u32>,
 }
 
-/// How the three standard streams are connected.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// How the three standard streams are connected: one mode per stream,
+/// `{"stdin":…,"stdout":…,"stderr":…}`, or one terminal for all three,
+/// `{"pty":{"rows":…,"cols":…}}` (T06 §4.3.4, T06-18). In Rust a terminal
+/// is [`StdioMode::Pty`] with the same size in all three fields
+/// ([`StdioPlan::pty`]); any other use of `Pty` cannot be serialized and
+/// fails `validate_shape`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StdioPlan {
     pub stdin: StdioMode,
     pub stdout: StdioMode,
     pub stderr: StdioMode,
+}
+
+impl StdioPlan {
+    /// One new terminal of `size` as standard input, output and error.
+    #[must_use]
+    pub const fn pty(size: PtySize) -> Self {
+        let mode = StdioMode::Pty {
+            rows: size.rows,
+            cols: size.cols,
+        };
+        Self {
+            stdin: mode,
+            stdout: mode,
+            stderr: mode,
+        }
+    }
+
+    /// The terminal's size when the plan is a terminal: the same `Pty` on
+    /// all three streams. `None` for a plan without one, and for an
+    /// inconsistent plan (see [`StdioPlan::is_consistent`]).
+    #[must_use]
+    pub fn terminal(&self) -> Option<PtySize> {
+        match (self.stdin, self.stdout, self.stderr) {
+            (StdioMode::Pty { rows, cols }, out, err) if out == self.stdin && err == self.stdin => {
+                Some(PtySize { rows, cols })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether any stream names a terminal (consistently or not).
+    #[must_use]
+    pub const fn names_pty(&self) -> bool {
+        matches!(self.stdin, StdioMode::Pty { .. })
+            || matches!(self.stdout, StdioMode::Pty { .. })
+            || matches!(self.stderr, StdioMode::Pty { .. })
+    }
+
+    /// Either no stream is a terminal, or all three are the same terminal
+    /// with a size in `1..=4096`.
+    #[must_use]
+    pub fn is_consistent(&self) -> bool {
+        if !self.names_pty() {
+            return true;
+        }
+        self.terminal()
+            .is_some_and(|size| PtySize::new(size.rows, size.cols).is_ok())
+    }
+
+    /// The data frames this plan's process connection carries.
+    #[must_use]
+    pub fn stream_mode(&self) -> StreamMode {
+        if self.names_pty() {
+            StreamMode::Pty
+        } else {
+            StreamMode::Pipe
+        }
+    }
+}
+
+impl Serialize for StdioPlan {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        if let Some(size) = self.terminal() {
+            let mut plan = serializer.serialize_struct("StdioPlan", 1)?;
+            plan.serialize_field("pty", &size)?;
+            return plan.end();
+        }
+        if self.names_pty() {
+            return Err(serde::ser::Error::custom(
+                "a terminal must be standard input, output and error alike",
+            ));
+        }
+        let mut plan = serializer.serialize_struct("StdioPlan", 3)?;
+        plan.serialize_field("stdin", &self.stdin)?;
+        plan.serialize_field("stdout", &self.stdout)?;
+        plan.serialize_field("stderr", &self.stderr)?;
+        plan.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for StdioPlan {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        // Exactly one of the two key sets, nothing else: `{"pty":…,
+        // "stdin":null}` is as malformed as an unknown key.
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let field = |map: &mut serde_json::Map<String, serde_json::Value>, name: &str| {
+            map.remove(name).unwrap_or(serde_json::Value::Null)
+        };
+        match keys.as_slice() {
+            ["pty"] => {
+                let size =
+                    PtySize::deserialize(field(&mut map, "pty")).map_err(D::Error::custom)?;
+                Ok(Self::pty(size))
+            }
+            ["stderr", "stdin", "stdout"] => {
+                let mut mode =
+                    |name| StdioMode::deserialize(field(&mut map, name)).map_err(D::Error::custom);
+                Ok(Self {
+                    stdin: mode("stdin")?,
+                    stdout: mode("stdout")?,
+                    stderr: mode("stderr")?,
+                })
+            }
+            _ => Err(D::Error::custom(
+                "stdio is {\"stdin\",\"stdout\",\"stderr\"} or {\"pty\"}",
+            )),
+        }
+    }
 }
 
 /// Mechanisms that must be enforced. `andromedad` sets every mechanism the
@@ -436,6 +644,9 @@ pub enum ClientMessage {
     /// The root apt channel (§4.4.3), in place of `spawn`.
     Apt(Box<AptRequest>),
     Signal(SignalRequest),
+    /// New size of the terminal of a process connection whose `spawn`
+    /// asked for one (T06-18): `{"type":"resize","rows":…,"cols":…}`.
+    Resize(PtySize),
 }
 
 // ---------------------------------------------------------------------------
@@ -811,6 +1022,7 @@ const CLIENT_TYPES: &[&str] = &[
     "attach",
     "apt",
     "signal",
+    "resize",
 ];
 const HELPER_TYPES: &[&str] = &[
     "hello_ok",
@@ -905,6 +1117,7 @@ impl ClientMessage {
             Self::Attach(_) => "attach",
             Self::Apt(_) => "apt",
             Self::Signal(_) => "signal",
+            Self::Resize(_) => "resize",
         }
     }
 }

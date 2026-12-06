@@ -22,11 +22,10 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::accounts::{self, Accounts};
 use super::caps;
-use super::codec::{read_frame, write_frame};
+use super::codec::{read_frame_in, write_frame};
 use super::config::{EgressFilterMode, SpawnerConfig};
 use super::process::{self, ProcControl, Sink};
 use crate::profile::{PathContext, ProfileSet};
-use crate::proto::Direction;
 use crate::proto::{
     Account, Attached, CapabilitiesUpdate, CapsReport, CgroupReport, ClientMessage,
     EgressFilterReport, ErrorCode, ErrorMessage, Exit, Frame, HelloOk, HelperCapabilities,
@@ -34,6 +33,7 @@ use crate::proto::{
     NamespacesReport, PROTOCOL_VERSION, Role, SeccompReport, SelftestReport, SelftestResult,
     ShapeError, SpawnId, SpawnKind, SpawnRequest, SpawnState,
 };
+use crate::proto::{Direction, StreamMode};
 
 /// This process's own executable, resolved by the kernel at each exec.
 const SELF_EXE: &str = "/proc/self/exe";
@@ -1052,7 +1052,16 @@ pub(super) enum Received {
 }
 
 pub(super) async fn receive(reader: &mut OwnedReadHalf) -> Result<Received, ErrorMessage> {
-    match read_frame(reader, Direction::ToHelper).await {
+    receive_in(reader, StreamMode::Pipe).await
+}
+
+/// [`receive`] on a connection in `mode`: after a `spawn` with a terminal,
+/// `pty` frames instead of the pipe frames (T06 §4.3.1).
+pub(super) async fn receive_in(
+    reader: &mut OwnedReadHalf,
+    mode: StreamMode,
+) -> Result<Received, ErrorMessage> {
+    match read_frame_in(reader, Direction::ToHelper, mode).await {
         Ok(Some(Frame::Control(text))) => ClientMessage::decode(&text)
             .map(Received::Message)
             .map_err(|err| err.to_message()),
@@ -1251,7 +1260,7 @@ async fn process_loop(
 ) {
     // Second frame: spawn, or attach (which may be retried after
     // `not_found` or `already_attached`).
-    let (control, done) = loop {
+    let (control, done, mode) = loop {
         match receive(reader).await {
             Ok(Received::Message(ClientMessage::Spawn(request))) => {
                 let (control, control_rx) = mpsc::channel(8);
@@ -1262,6 +1271,8 @@ async fn process_loop(
                         return;
                     }
                 };
+                // A terminal decides the data frames from here on.
+                let mode = request.stdio.stream_mode();
                 let (done_tx, done) = oneshot::channel();
                 let sink = Sink::new(out.clone(), done_tx);
                 let basis = process::Basis::of(&state.capabilities());
@@ -1273,15 +1284,19 @@ async fn process_loop(
                     control_rx,
                     basis,
                 ));
-                break (control, done);
+                break (control, done, mode);
             }
             Ok(Received::Message(ClientMessage::Apt(request))) => {
                 super::apt::serve(state, *request, reader, out).await;
                 return;
             }
+            // Only detached services can be attached, and a terminal is
+            // never detached (H11): an attached connection is a pipe one.
             Ok(Received::Message(ClientMessage::Attach(attach))) => {
                 match attach_to(state, attach.spawn_id, out).await {
-                    AttachOutcome::Attached(control, done) => break (control, done),
+                    AttachOutcome::Attached(control, done) => {
+                        break (control, done, StreamMode::Pipe);
+                    }
                     AttachOutcome::Finished => return,
                     AttachOutcome::Retry => {}
                 }
@@ -1308,29 +1323,31 @@ async fn process_loop(
     let mut done = done;
     loop {
         let received = tokio::select! {
-            received = receive(reader) => received,
+            received = receive_in(reader, mode) => received,
             _ = &mut done => return,
         };
+        // The decoder already refused data frames of the other mode
+        // (`bad_frame`); `resize` needs a terminal too.
         let message = match received {
             Ok(Received::Message(ClientMessage::Signal(signal))) => {
                 ProcControl::Signal(signal.signal, signal.target)
             }
+            Ok(Received::Message(ClientMessage::Resize(size))) if mode == StreamMode::Pty => {
+                ProcControl::Resize(size)
+            }
             Ok(Received::Frame(Frame::Stdin(bytes))) => ProcControl::Stdin(bytes),
             Ok(Received::Frame(Frame::StdinClose)) => ProcControl::CloseStdin,
+            Ok(Received::Frame(Frame::Pty(bytes))) => ProcControl::Pty(bytes),
             Ok(Received::Closed) => {
                 let _ = control.send(ProcControl::Disconnected).await;
                 return;
             }
             Ok(_) => {
-                reply(
-                    out,
-                    error(
-                        ErrorCode::InvalidRequest,
-                        Some("H1"),
-                        "only signal and stdin may follow spawn",
-                    ),
-                )
-                .await;
+                let message = match mode {
+                    StreamMode::Pipe => "only signal and stdin may follow spawn",
+                    StreamMode::Pty => "only signal, resize and pty input may follow spawn",
+                };
+                reply(out, error(ErrorCode::InvalidRequest, Some("H1"), message)).await;
                 let _ = control.send(ProcControl::Disconnected).await;
                 return;
             }

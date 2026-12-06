@@ -196,15 +196,18 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | `0x03` stderr | 助手 → 客户端 | 原始字节，≤ 64 KiB |
 | `0x04` stdin | 客户端 → 助手 | 原始字节，≤ 64 KiB |
 | `0x05` stdin 关闭 | 客户端 → 助手 | 空 |
+| `0x06` pty | 双向 | 原始字节，≤ 64 KiB：助手 → 客户端是终端的输出，客户端 → 助手是键盘输入（T06-18） |
 
-帧格式错误、未知类型、方向错误：回 `error{code:"bad_frame"}` 并关闭；该连接上的进程按 `on_disconnect` 处理。
+帧格式错误、未知类型、方向错误、模式错误：回 `error{code:"bad_frame"}` 并关闭；该连接上的进程按 `on_disconnect` 处理。
+
+**连接模式。** 进程连接的 `spawn` 要求终端（`stdio` 为 `pty`，§4.3.4）时，这条连接是终端模式：两个方向只有 `0x06` 一种数据帧，`0x02`–`0x05` 都是模式错误；其余连接（控制连接、管道模式的进程连接、`apt`、`attach`）是管道模式，`0x06` 是模式错误。终端从不 `detach`（H11），所以 `attach` 领到的总是管道模式的连接。模式与方向一样在解码器里按帧头的 5 个字节检查，载荷不进缓冲区：`FrameDecoder::new_in(direction, mode)`、`read_frame_in`；`FrameDecoder::new` 与 `read_frame` 是管道模式。`spawn` 之前的帧按管道模式解码。
 
 #### 4.3.2 连接模型
 
 | 连接 | 第二帧起允许的消息 | 生命周期 |
 |---|---|---|
 | 控制连接（`andromedad` 常驻 1 条） | `capabilities`、`list`、`kill_all`、`unblock`、`ping`，任意多次 | 守护进程退出即断 |
-| 进程连接（每个进程 1 条） | 第二帧必须是 `spawn` 或 `attach`，之后只有 `signal`、stdin 帧 | 进程退出、助手发出 `exit` 后由助手关闭。客户端先断开时按 `on_disconnect`：`kill`（执行，默认）立即终止进程树；`detach`（服务）保留进程，此后的输出丢弃但计数，退出状态保留 10 分钟供 `attach` 领取 |
+| 进程连接（每个进程 1 条） | 第二帧必须是 `spawn` 或 `attach`，之后只有 `signal`、stdin 帧；终端模式下是 `signal`、`resize` 与 pty 帧 | 进程退出、助手发出 `exit` 后由助手关闭。客户端先断开时按 `on_disconnect`：`kill`（执行，默认）立即终止进程树（有终端时先挂断终端，§4.12.10）；`detach`（服务）保留进程，此后的输出丢弃但计数，退出状态保留 10 分钟供 `attach` 领取 |
 
 每条连接的第一帧都必须是 `hello`：
 
@@ -268,6 +271,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 - `env` 是最终环境（§4.12.4），助手与启动器不增删。
 - `limits` 不含 `output_bytes`（截断由 `andromedad` 负责）；`wall_seconds` 由 `andromedad` 计时，助手只用它算兜底时间（§4.3.6）。
 - 摘要：双方各自计算 `launch_digest = sha256_hex("andromeda.launch.v1\n" + canonical_json(去掉 type 的请求对象))`。助手在 `spawned` 里回显，启动器在 `applied` 里回显，三者必须相等（§4.12.3）。
+- `stdio` 有两种写法，二者择一：三个流各自的模式 `{"stdin":…,"stdout":…,"stderr":…}`（取值只有 `null`、`pipe`），或一个终端 `{"pty":{"rows":24,"cols":80}}`（T06-18）。终端同时是标准输入、输出与错误，`rows`、`cols` 都在 1–4096，越界、两种键混用或多出键都在解码时按 H1 报 `invalid_request`。Rust 里终端是三个流都为同一个 `StdioMode::Pty { rows, cols }`（`StdioPlan::pty(size)`），不一致的组合序列化不出来，`validate_shape` 也按 H1 拒绝。只用管道的请求线上形状与摘要都不变。
 
 服务（T04 §4.6）用同一请求：`kind = "service"`、`on_disconnect = "detach"`、`label = "service:<名称>"`；LISA 为 `account = "harness"`、`profile = "service-lisa"`。
 
@@ -287,14 +291,14 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | H8 | `cwd`、`write_roots`、`hidden_paths` 是绝对路径，且拼写已是词法归一化形式（不含 `.`、`..`、重复或结尾的分隔符）；`write_roots` 每项落在 `profile.extra_write_under` 之下且不与写拒绝集合相交 | `invalid_request` |
 | H9 | `network` 不宽于 `profile.network.max` | `limit_exceeded` |
 | H10 | `limits` 每项不超过编译期硬上限（与 T02 `[ceiling].exec` 相同：14 400 s、16 GiB、4096 进程） | `limit_exceeded` |
-| H11 | `on_disconnect = "detach"` 只允许 `kind = "service"` | `invalid_request` |
+| H11 | `on_disconnect = "detach"` 只允许 `kind = "service"`，且不带终端：终端随连接结束，之后的 `attach` 也无从得知该用终端模式 | `invalid_request` |
 | H12 | 存活进程 < 256，派生速率 ≤ 50 次/秒 | `too_many_spawns` |
 | H13 | （仅 `apt`）通道可用（§4.4.3） | `package_manager_unavailable` |
 | H14 | （仅 `apt`）操作、软件包名称与 `proxy` 的形状（§4.4.3） | `invalid_request` |
 
-另有一条按 H1 报告的形状检查：`label` 为 1–128 字节、不含空格的可打印 ASCII。H6–H8 的形状部分、H10、H11 与 `label` 检查不依赖档位与账户，实现在 [`proto/validate.rs`](../../../crates/andromeda-executor/src/proto/validate.rs) 的 `SpawnRequest::validate_shape`，助手与启动器共用。
+另有两条按 H1 报告的形状检查：`stdio` 要么没有终端，要么三个流是同一个大小在 1–4096 的终端；`label` 为 1–128 字节、不含空格的可打印 ASCII。H6–H8 的形状部分、H10、H11、`stdio` 与 `label` 检查不依赖档位与账户，实现在 [`proto/validate.rs`](../../../crates/andromeda-executor/src/proto/validate.rs) 的 `SpawnRequest::validate_shape`，助手与启动器共用。
 
-实际检查顺序（`HelperState::admit`）：H2 与 H4 在一次短锁里查（先报 H2），中间插入 H3；然后 H5；然后 `validate_shape` 依次查 H6、H7、H8 的形状、H10、H11、`label`；再由 `check_request` 查 H8 的包含关系与 H9；最后在登记条目的同一把锁里查 H12，并再查一次 H2、H4（防止两次加锁之间状态变化）。与上表唯一的差别是 H10、H11 排在 H8 的包含关系与 H9 之前。
+实际检查顺序（`HelperState::admit`）：H2 与 H4 在一次短锁里查（先报 H2），中间插入 H3；然后 H5；然后 `validate_shape` 依次查 H6、H7、H8 的形状、H10、H11、`stdio`、`label`；再由 `check_request` 查 H8 的包含关系与 H9；最后在登记条目的同一把锁里查 H12，并再查一次 H2、H4（防止两次加锁之间状态变化）。与上表唯一的差别是 H10、H11 排在 H8 的包含关系与 H9 之前。
 
 助手**不做**的事：不解析任何来自 harness 的内容（请求只来自 `andromedad`）；不接受客户端给出的 cgroup 路径、UID、组列表或文件描述符；不提供“按任意 PID 发信号”的接口。
 
@@ -310,6 +314,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | `apt_phase` | ← | `{spawn_id, phase, pid, applied}`：apt 运行的一个阶段已 exec（`update`、`download`、`preflight`、`install`、`remove`） |
 | `apt_done` | ← | apt 运行的最后一条消息：`{spawn_id, outcome, phase, exit_code, signal, …}`，字段见 §4.4.3 |
 | `signal` | → | `{signal, target}`：`signal` ∈ TERM INT HUP QUIT KILL USR1 USR2 STOP CONT WINCH；`target` ∈ `group`（默认：cgroup 内全部进程，无 cgroup 时为进程组）、`process`（只发给主进程） |
+| `resize` | → | `{rows, cols}`，都在 1–4096（越界按 H1 报 `invalid_request`）：只在终端模式的进程连接上，助手对主端 `TIOCSWINSZ`，内核向终端的前台进程组发 `SIGWINCH`；管道模式的连接上按 H1 报 `invalid_request` 并关闭（T06-18） |
 | `attach` / `attached` | → / ← | `{spawn_id}`：领回 `detach` 的进程，成功时回 `{spawn_id, pid, state}`，进程已退出时随后补发保留的 `exit`；已有连接附着时回 `already_attached`，不存在时回 `not_found`（这两种 `error` 之后不关闭连接） |
 | `list` / `list_ok` | → / ← | `{spawns:[{spawn_id, label, kind, account, pid, state, started_at, attached}]}`，供 T04 对账 |
 | `kill_all` / `kill_all_ok` | → / ← | 见 §4.12.8 |
@@ -573,6 +578,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 |---|---|---|
 | P1 | 断言只继承了 0、1、2（在启动器自己打开任何文件之前检查，结果在打开状态 FIFO 后上报）；打开状态 FIFO 写端；读取、校验并删除规格文件；断言 `/proc/self/status` 的 `Threads` 为 1（第 1–3 步的线程级系统调用因此等同进程级；不满足时 `step = "threads"`） | 见上 |
 | P2 | `setsid()` | 新会话与进程组，便于按组发信号；脱离控制终端 |
+| P2a | 仅 `stdio` 为终端时（T06-18）：`ioctl(0, TIOCSCTTY, 0)`，再核对 `tcgetsid(0) == getpid()`；任一不成立以 125 失败关闭（`step = "controlling_tty"`），目标不运行 | 目标在自己的新会话里以自己的从端为控制终端（作业控制、`SIGINT`、挂断时的 `SIGHUP` 才成立）。参数 0 从不抢占别的会话的终端（抢占要参数 1 加 `CAP_SYS_ADMIN`）；fd 0 不是终端、或已是别的会话的控制终端时失败 |
 | P3 | `resolved.cgroup_dir` 非空时，以 `O_WRONLY|O_NOFOLLOW`（不带 `O_CREAT`，文件不存在就失败，绝不新建）打开其 `cgroup.procs` 写入自己的 PID；再读 `/proc/self/cgroup` 确认内核把本进程放进了这个 cgroup，并确认 `memory.max`、`pids.max` 等于助手为该请求写入的值（`memory_bytes` 按页向下取整，即内核保存的值，未给出时为 `max`；`max_processes` 未给出时为默认的 2048，从不为 `max`）。任一不成立都失败关闭（`step = "cgroup"`），**与 `require.cgroup` 无关**：助手已经把这次派生放进这个 cgroup、为它去掉了 `RLIMIT_NPROC`，并通过它限额、计量和终止，留在 cgroup 之外的进程既没有进程数上限也杀不掉（#142 review）。入组成功且两个限额都是数字时 `applied.cgroup` 才为真（`CgroupLimits`） | 在 fork 任何子进程之前入组，没有竞态；`applied.cgroup` 是姿态证据，必须属实 |
 | P4 | 写 `/proc/self/oom_score_adj`，值取 `max(档位值, 当前值)` | 内存紧张时先杀工具进程，保住 `andromedad` 与 LISA。调高不需要特权，调低需要 `CAP_SYS_RESOURCE`；容器或 Kubernetes 可能已经给了更高的分数而不授予这项能力，此时保留更高的继承值，不因此失败（写入本身失败仍以 125 失败关闭） |
 
@@ -721,7 +727,7 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 | 密钥环 | `add_key request_key keyctl` |
 | io_uring | `io_uring_setup io_uring_enter io_uring_register`（可绕过对 `socket` 的过滤） |
 | 句柄 | `open_by_handle_at name_to_handle_at` |
-| 终端注入 | `ioctl(*, TIOCSTI)`、`ioctl(*, TIOCLINUX)` |
+| 终端注入 | `ioctl(*, TIOCSTI)`、`ioctl(*, TIOCLINUX)`、`ioctl(*, TIOCSETD)`（T06-18：换行规程。参数是指针，过滤器无法只放行 `N_TTY`，整条拒绝；别的规程会走到少用的内核代码，`n_gsm` 出过 CVE，且在 `dev.tty.ldisc_autoload = 1` 时按需加载模块。workspace 档位授予 `/dev/ptmx`，不带终端的目标也能自己开一个终端来试，所以与 PTY 功能无关地拒绝） |
 | socket 族 | `socket(AF_PACKET / AF_KEY / AF_VSOCK / AF_BLUETOOTH, …)`。拒绝 `AF_VSOCK` 是为了在 macOS guest 里防止直连宿主 |
 | 追加：`none` 且无包过滤 | `socket`/`socketpair` 只放行 `AF_UNIX`、`AF_NETLINK`，其余族一律拒绝（`seccomp.inet = "deny_all"`） |
 | 追加：`gateway_only` 且无包过滤 | `socket`/`socketpair` 只放行 `AF_UNIX`、`AF_NETLINK`、`AF_INET*`，且拒绝 `socket(AF_INET*, SOCK_DGRAM / SOCK_RAW)`，类型参数按 `0xf` 掩码比较（`deny_dgram_raw`） |
@@ -733,7 +739,7 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 
 能力报告里的 `seccomp.available` 取 `/proc/self/status` 有无 `Seccomp_filters:` 行（只有 `CONFIG_SECCOMP_FILTER` 才有；`Seccomp:` 行在只支持 strict 模式时也有），T06-9 的自检确认能否真正加过滤器。
 
-测试：单元测试用一个小的 BPF 解释器逐条执行编译出的过滤器，覆盖拒绝列表的每一项、每个 `CLONE_NEW*` 掩码（含与 fork、线程标志及高位的组合）、`TIOCSTI`/`TIOCLINUX`、各档位的 socket 族（`deny_all` 下 0–63 每个族）、x32 过滤器（任何架构上都运行）与外来架构。对抗测试（需要 root，[`tests/launcher_linux.rs`](../../../crates/andromeda-executor/tests/launcher_linux.rs)）以原始系统调用探测：基线（不施加）下目标能建 user namespace，施加后 `unshare(CLONE_NEWUSER)` 与 `clone(CLONE_NEWUSER)` 为 `EPERM`、`clone3` 为 `ENOSYS` 而多线程的 python3 照常启动、过滤器数加 `FILTERS`（x86_64 为 3，其余为 2）、x86_64 上 x32 的 `unshare` 被 `SIGSYS` 杀掉；A13：`deny_all` 下 `AF_SMC`、`AF_PACKET`、`AF_VSOCK`、`AF_INET` 都被拒；拒绝列表逐项为 `EPERM`，`TIOCSTI` 为 `EPERM`（A7、A16）；外层过滤器让 `seccomp(2)` 失败时启动器以 125 退出。x32 的端到端检查只在 x86_64 runner 上跑（arm64 没有 x32）。
+测试：单元测试用一个小的 BPF 解释器逐条执行编译出的过滤器，覆盖拒绝列表的每一项、每个 `CLONE_NEW*` 掩码（含与 fork、线程标志及高位的组合）、`TIOCSTI`/`TIOCLINUX`/`TIOCSETD`（标准策略各档位与 apt 通道的策略都拒绝，高位不影响；`TCGETS`、`TIOCGWINSZ`、`TIOCSWINSZ`、`TIOCGETD`、`TIOCSCTTY` 放行）、各档位的 socket 族（`deny_all` 下 0–63 每个族）、x32 过滤器（任何架构上都运行）与外来架构。对抗测试（需要 root，[`tests/launcher_linux.rs`](../../../crates/andromeda-executor/tests/launcher_linux.rs)）以原始系统调用探测：基线（不施加）下目标能建 user namespace，施加后 `unshare(CLONE_NEWUSER)` 与 `clone(CLONE_NEWUSER)` 为 `EPERM`、`clone3` 为 `ENOSYS` 而多线程的 python3 照常启动、过滤器数加 `FILTERS`（x86_64 为 3，其余为 2）、x86_64 上 x32 的 `unshare` 被 `SIGSYS` 杀掉；A13：`deny_all` 下 `AF_SMC`、`AF_PACKET`、`AF_VSOCK`、`AF_INET` 都被拒；拒绝列表逐项为 `EPERM`，`TIOCSTI` 为 `EPERM`（A7、A16）；在目标自己的终端上（`a_terminal_becomes_the_targets_controlling_terminal`），基线下目标能把自己的规程设为 `N_TTY`、`TIOCSTI` 与 `TIOCLINUX` 都不是 `EPERM`，施加后三者都是 `EPERM`；外层过滤器让 `seccomp(2)` 失败时启动器以 125 退出。x32 的端到端检查只在 x86_64 runner 上跑（arm64 没有 x32）。
 
 残余风险：拒绝列表会随新系统调用过时，例如 Linux 6.15 的 `open_tree_attr` 未列入（`libc` 0.2.189 也还没有它的常量）；`AF_INET` 加 `SOCK_PACKET`（类型 10）会被内核转成 packet socket，绕过 `allow` 档位的 `AF_PACKET` 规则，目标没有 `CAP_NET_RAW`，目前无害。
 
@@ -1116,9 +1122,34 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 - harness 只能对 harness 主体发起的执行发信号，对其他执行或不存在的执行一律 404 `not_found`（不泄露存在性）；operator 可对任何执行发信号。
 - 已退出且记录仍在（保留 10 分钟）：`200 {"exec":…,"delivered":false,"state":"exited"}`；更早的：404。
 
-#### 4.12.10 PTY（后续）
+#### 4.12.10 PTY（T06-18）
 
-v0.2 对 `tty: true` 返回 400。预留设计：助手分配一对 pty，从端作为目标的 0、1、2，启动器在 P2 之后 `ioctl(TIOCSCTTY)`；协议增加 `resize{rows, cols}` 控制消息与一种 `pty` 数据帧；seccomp 已拒绝 `TIOCSTI`。
+`/v2/exec` 对 `tty: true` 仍返回 400，直到 `ExecService` 接入终端（只给 operator，harness 保持 `false`）。助手与启动器一侧（不改变任何能力集）：
+
+- **协议**：`spawn` 的 `stdio` 写成 `{"pty":{"rows","cols"}}`（§4.3.4），这条进程连接进入终端模式，只用 `0x06` 帧（§4.3.1）；`resize{rows, cols}` 调整大小（§4.3.6）。终端只与 `on_disconnect = "kill"` 组合（H11）。客户端一侧是 `ProcessControl::Pty`、`ProcessControl::Resize` 与 `ProcessEvent::Pty`；发错模式的帧时客户端自己关闭连接，与助手的处理一样。
+- **分配**：助手自己打开 `/dev/ptmx`（`O_RDWR|O_NOCTTY|O_CLOEXEC`）、`unlockpt`，再用 `ioctl(master, TIOCGPTPEER, O_RDWR|O_NOCTTY|O_CLOEXEC)`（Linux ≥ 4.13）取从端：不按 `/dev/pts/N` 的名字查找，没有名字上的竞态；初始大小经主端 `TIOCSWINSZ` 设置。从端复制成启动器的 0、1、2，助手自己的副本随 `Command` 一起关闭，只留主端；P1 照样只允许 0、1、2。分配失败以 `spawn_failed`、`step = "pty"` 结束。
+- **属主**：从端归目标所有，与 `login` 一样：属主是目标 UID，组 `tty`，模式 `0620`。助手第 7 步之后没有 `CAP_CHOWN`、`CAP_FOWNER`，但有 `CAP_SETUID`、`CAP_SETGID`：它在一个专用线程上把有效（因而也是文件系统）GID、UID 设成 `tty` 与目标，再打开 `/dev/ptmx`；devpts 按打开者的文件系统 UID（挂载没有 `gid=` 时还有 GID）给新从端定属主，作为属主，线程可以 `fchmod`，也可以 `fchown` 到自己所在的组。真实 UID 与保存的 UID 一直是 0，线程做完即结束，没有别的代码以这组身份运行。rustix 没有 `setfsuid`，工作区又禁止 `unsafe`，所以改的是有效 ID 而不是文件系统 ID（实测：Docker 的 devpts `gid=5,mode=620`，属主随打开者）。之后 `fstat` 复核从端是字符设备、属主、组、模式都恰为预期，否则失败关闭（例如 devpts 以 `uid=` 挂载，或模式设不上）。`tty` 组只在存在、且 `harness` 与 `tool` 都不在其中（按 GID 算，别名同样算）时使用；否则从端是目标主组、`0600`（`Accounts::terminal_group`）。
+- **启动器**：P2a（§4.5.2）让从端成为目标会话的控制终端，参数 0 不抢占。
+- **转发**：主端设为非阻塞，读出的输出与管道输出一样以 16 KiB 一块、至多一块等客户端的方式成为 `0x06` 帧；键盘输入由单独的任务写入，队列 4 帧，写满时丢弃这一帧（终端的输入不能像管道那样单独关闭），不阻塞监管循环；`resize` 直接 `TIOCSWINSZ`。主进程退出后照常 KILL 残留成员，再把主端读到 `EIO`（最后一个从端已关闭）为止，至多 2 秒。
+- **客户端断开**：先关闭主端的全部描述符，内核挂断从端，向会话首进程发 `SIGHUP`（与真实终端消失时一样，`trap … HUP` 有机会收尾）；`HANGUP_GRACE`（250 ms）后按组 KILL，与管道模式一样不留下任何进程。
+- **seccomp**：所有策略拒绝 `TIOCSTI`、`TIOCLINUX`、`TIOCSETD`（§4.8）。`TIOCCONS`、参数 1 的 `TIOCSCTTY`（抢占）与 `vhangup` 都要 `CAP_SYS_ADMIN`，目标从不持有，不另加规则。
+
+| 威胁 | 对策 |
+|---|---|
+| `TIOCSTI` 向另一身份的输入注入 | seccomp 拒绝；每次执行一个新终端；目标从不持有 LISA 或操作员终端的描述符，字节由助手转发 |
+| 劫持控制终端 | 每个目标在 P2 新建会话，P2a 只取自己的从端；抢占别的会话的终端要 `CAP_SYS_ADMIN`；助手与 `andromedad` 以 `O_NOCTTY` 打开主端，没有控制终端 |
+| 打开另一身份的 `/dev/pts/N` | workspace 档位的 Landlock 授予 `/dev/pts`，所以唯一的屏障是 DAC：`0620`、组 `tty`，`lisa` 与 `agent` 都不在 `tty` 组（T12 的 `useradd` 只给 `andromeda-ws`），在组里时退回 `0600` |
+| 换行规程走到少用的内核代码 | `TIOCSETD` 被拒 |
+| 客户端离开后的残留 | 关闭主端（`SIGHUP`），宽限后按 cgroup 或进程组 KILL |
+| 助手线程带着目标身份 | 专用线程做完即结束；真实与保存的 UID 始终为 0 |
+
+测试：
+
+- 单元：解码器与编码器的方向、模式检查与 64 KiB 上限（`tests/proto.rs`、`spawner/codec.rs`）；`spawn_pty`、`resize` 的 golden 与摘要锁定，大小 0、4097、负数、字符串、多余键都拒绝，`stdio` 两种写法混用、`stdin` 写成 `pty` 都拒绝，H11 与不一致的 `StdioPlan`；`tty` 组的取舍；seccomp 解释器覆盖两类策略的三个请求；助手的分配函数为自己开一个终端：属主、模式、大小、`O_NOCTTY`、输入输出往返、从端关闭后主端读到结束。
+- 启动器（需要 root）：`a_terminal_becomes_the_targets_controlling_terminal`：0、1、2 是同一个 `/dev/pts` 终端，是本会话的控制终端且在前台，`/proc/self/fd` 只有 0、1、2，大小与请求一致，三个 `ioctl` 的基线与施加后的结果；`a_terminal_that_is_not_the_spawns_own_fails_closed`：fd 0 不是终端、或终端已是另一个会话（`setsid --ctty`）的控制终端时以 125、`controlling_tty` 失败，持有者的终端不受影响。
+- 助手（需要 root）：`terminals_belong_to_their_spawn_and_hang_up_with_it`：上述事实经助手再查一遍，另有从端属主为目标 UID、组 `tty`、`0620`；`resize` 到达时是 `SIGWINCH` 与新大小；键盘输入按原样到达；退出码返回；`agent` 以 `O_RDWR`、`O_WRONLY` 打开 LISA 的终端都是 `EACCES`（不施加 Landlock，只看 DAC），LISA 自己能打开；断开后会话首进程的 `HUP` 陷阱写下标记，进程、cgroup 都不在；终端模式下的 stdin 帧、管道模式下的 pty 帧是 `bad_frame`，管道模式下的 `resize` 与带终端的 `detach` 是 `invalid_request`；结束后助手的每个线程四个 UID、GID 槽位都是 0。
+
+模糊测试（T06-19）落地后，把 `0x06` 帧与 `resize` 加进它的语料。
 
 #### 4.12.11 实现（T06-10）
 
