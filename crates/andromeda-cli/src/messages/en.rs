@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{Code, DoctorMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -270,6 +270,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
         Msg::Keys(message) => keys(message),
         Msg::Ops(message) => ops(message),
+        Msg::Doctor(message) => doctor(message),
     }
 }
 
@@ -306,6 +307,10 @@ fn probe_failed(provider: &str, kind: &str, status: Option<u16>, message: &str) 
         }
         _ => format!("{provider} ✘ the provider answered with an error{http}: {message}"),
     }
+}
+
+fn list(items: &[String]) -> String {
+    items.join(", ")
 }
 
 // One arm per message.
@@ -588,5 +593,311 @@ fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
         (Some(since), None) => format!(" (since {since})"),
         (None, Some(by)) => format!(" (by {by})"),
         (None, None) => String::new(),
+    }
+}
+
+// One arm per message.
+#[allow(clippy::too_many_lines)]
+fn doctor(message: &DoctorMsg) -> String {
+    match message {
+        DoctorMsg::Header {
+            cli,
+            daemon,
+            schema,
+            profile,
+        } => {
+            let mut line = format!("Andromeda {cli}");
+            match daemon {
+                Some(daemon) => {
+                    let _ = write!(line, " · andromedad {daemon}");
+                }
+                None => line.push_str(" · andromedad (version not reported)"),
+            }
+            let _ = write!(line, " · API v{}", crate::client::API_VERSION);
+            if let Some(schema) = schema {
+                let _ = write!(line, " · state volume schema {schema}");
+            }
+            if let Some(profile) = profile {
+                let _ = write!(line, " · profile {profile}");
+            }
+            line
+        }
+        DoctorMsg::HeaderOffline { cli } => {
+            format!("Andromeda {cli} · andromedad is not reachable")
+        }
+        DoctorMsg::DaemonAnswers {
+            version,
+            uptime_seconds,
+        } => match (version, uptime_seconds) {
+            (Some(version), Some(up)) => {
+                format!("andromedad {version} answers (up {})", super::duration(*up))
+            }
+            (Some(version), None) => format!("andromedad {version} answers"),
+            _ => "andromedad answers".to_owned(),
+        },
+        DoctorMsg::DaemonFailed { detail } => {
+            format!("andromedad answered, but not with its health: {detail}")
+        }
+        DoctorMsg::DaemonUnreachable { detail } => detail.clone(),
+        DoctorMsg::ApiVersion { version } => format!("control API v{version}"),
+        DoctorMsg::ApiVersionMismatch { found } => format!(
+            "andromedad speaks control API version {}, this CLI speaks v{}: install matching \
+             versions",
+            found.as_deref().unwrap_or("(none)"),
+            crate::client::API_VERSION
+        ),
+        DoctorMsg::NotServed => "this andromedad does not report it yet".to_owned(),
+        DoctorMsg::NotVisible { principal } => {
+            format!("not shown to the {principal} principal")
+        }
+        DoctorMsg::RequestFailed { detail } => format!("could not be read: {detail}"),
+        DoctorMsg::NotReported => "andromedad did not report it".to_owned(),
+        DoctorMsg::Identity { principal, uid } => {
+            let uid = uid.map(|uid| format!(" (uid {uid})")).unwrap_or_default();
+            if principal == "operator" {
+                format!("operator{uid}")
+            } else {
+                format!("{principal}{uid}: an operator sees more of this report")
+            }
+        }
+        DoctorMsg::PostureMissing => {
+            "andromedad answered without a posture: nothing about isolation can be vouched for"
+                .to_owned()
+        }
+        DoctorMsg::Boundary { boundary, kind } => {
+            if matches!(boundary.as_str(), "container" | "vm" | "jail") {
+                format!("{kind} · boundary {boundary}")
+            } else {
+                format!(
+                    "{kind} · boundary {boundary}: no machine boundary, so commands are refused"
+                )
+            }
+        }
+        DoctorMsg::Separation { value } => {
+            if value == "full" {
+                "principals separated (full)".to_owned()
+            } else {
+                format!("principal separation {value}: the agent's processes are not kept apart")
+            }
+        }
+        DoctorMsg::NoSandbox => "no sandbox backend: commands cannot be confined".to_owned(),
+        DoctorMsg::Sandbox { backend, features } => {
+            if features.is_empty() {
+                format!("{backend} (no features)")
+            } else {
+                format!("{backend}: {}", list(features))
+            }
+        }
+        DoctorMsg::Egress { value } => match value.as_str() {
+            "enforced" => "outbound network enforced".to_owned(),
+            "cooperative" => {
+                "outbound network cooperative: the allowlist is not enforced by the kernel"
+                    .to_owned()
+            }
+            other => format!("outbound network {other}: nothing controls outbound traffic"),
+        },
+        DoctorMsg::LimitsDelegated => "cgroup limits delegated".to_owned(),
+        DoctorMsg::LimitsNotDelegated => {
+            "cgroups not delegated: limits fall back to rlimits".to_owned()
+        }
+        DoctorMsg::Resources {
+            cpu_millis,
+            memory_bytes,
+        } => {
+            let cpu =
+                cpu_millis.map_or_else(|| "CPU unknown".to_owned(), |cpu| format!("CPU {cpu}m"));
+            let memory = memory_bytes.map_or_else(
+                || "memory unknown".to_owned(),
+                |memory| format!("memory {}", super::bytes(memory)),
+            );
+            format!("{cpu} · {memory} (2000m and 5.5 GiB recommended)")
+        }
+        DoctorMsg::PersonalDataHidden => "no personal data visible to tools".to_owned(),
+        DoctorMsg::PersonalDataUnhidden => {
+            "personal data is visible to the agent's tools".to_owned()
+        }
+        DoctorMsg::HarnessSandboxed => "LISA runs sandboxed".to_owned(),
+        DoctorMsg::HarnessUnsandboxed => "LISA runs without a sandbox".to_owned(),
+        DoctorMsg::LisaWebReachable => "tools can reach LISA's web server on the loopback, \
+                                         which LISA trusts as its owner: a tool could approve \
+                                         its own requests (give the container CAP_NET_ADMIN)"
+            .to_owned(),
+        DoctorMsg::LisaWebNotReported => "not reported yet: andromedad does not say whether \
+                                           tools can reach LISA's web server on the loopback"
+            .to_owned(),
+        DoctorMsg::DegradedMissing => {
+            "the posture lists no degradations at all, so this cannot be confirmed".to_owned()
+        }
+        DoctorMsg::HarnessUnknown => {
+            "LISA's isolation is not reported (not running, or not shown to this principal)"
+                .to_owned()
+        }
+        DoctorMsg::ChannelWithdrawn {
+            integrity_unknown,
+            path,
+        } => format!(
+            "the package channel is withdrawn ({}): system files may have changed. Check them, \
+             then delete {path} and restart the helper",
+            if *integrity_unknown {
+                "integrity unknown"
+            } else {
+                "integrity"
+            }
+        ),
+        DoctorMsg::ChannelDetectionOnly => "the root package channel is on, with protected \
+                                            files only detected and restored, not blocked"
+            .to_owned(),
+        DoctorMsg::ChannelReported => "the package channel reports normally".to_owned(),
+        DoctorMsg::ChannelUnknown => "the package channel is not reported (unknown)".to_owned(),
+        DoctorMsg::ServicesUnlisted => "andromedad lists no services, not even LISA".to_owned(),
+        DoctorMsg::NotRecognized { explanation } => explanation.clone(),
+        DoctorMsg::OfflineIdentity {
+            uid,
+            user,
+            operator_group,
+        } => {
+            let user = user
+                .as_deref()
+                .map(|user| format!(" ({user})"))
+                .unwrap_or_default();
+            let group = match *operator_group {
+                "member" => "in the andromeda-operators group",
+                "needs_relogin" => "added to andromeda-operators; log in again to use it",
+                _ => "not in the andromeda-operators group",
+            };
+            format!("caller   uid {uid}{user}, {group}")
+        }
+        DoctorMsg::SandboxReady { backend } => match backend {
+            Some(backend) => format!("{backend} ready"),
+            None => "ready".to_owned(),
+        },
+        DoctorMsg::SandboxUnavailable { state } => {
+            format!("the sandbox is not ready ({state}): commands get sandbox_unavailable")
+        }
+        DoctorMsg::ServicesReady { count } => format!(
+            "{count} {} ready",
+            if *count == 1 { "service" } else { "services" }
+        ),
+        DoctorMsg::ServicesNotReady { services } => format!("not ready: {}", list(services)),
+        DoctorMsg::ServicesFailed { services } => {
+            format!("critical services failed: {}", list(services))
+        }
+        DoctorMsg::SafeMode { service } => match service {
+            Some(service) => format!("in safe mode (because of {service})"),
+            None => "in safe mode".to_owned(),
+        },
+        DoctorMsg::ProvidersOk { providers } => {
+            format!("the last probe passed: {}", list(providers))
+        }
+        DoctorMsg::ProvidersFailed { failed } => format!(
+            "the last probe failed: {}; see `andromeda keys list`",
+            list(failed)
+        ),
+        DoctorMsg::ProvidersNotProbed { providers } => {
+            format!("not probed yet: {}", list(providers))
+        }
+        DoctorMsg::ProvidersNoKey => "no enabled provider has a key: add one with `andromeda \
+                                      keys add <provider>`"
+            .to_owned(),
+        DoctorMsg::Generation {
+            current,
+            good,
+            tainted,
+        } => {
+            let mut line = match good {
+                Some(good) if good == current => format!("{current} (marked good)"),
+                Some(good) => format!("{current} (last known good {good})"),
+                None => format!("{current} (none marked good yet)"),
+            };
+            if *tainted {
+                line.push_str(", awaiting review");
+            }
+            line
+        }
+        DoctorMsg::Approvals {
+            pending,
+            oldest_seconds,
+        } => match (pending, oldest_seconds) {
+            (0, _) => "none pending".to_owned(),
+            (pending, Some(age)) => format!(
+                "{pending} pending, the oldest for {}",
+                super::duration(*age)
+            ),
+            (pending, None) => format!("{pending} pending"),
+        },
+        DoctorMsg::NotStopped => "not in emergency stop".to_owned(),
+        DoctorMsg::Stopped { since, by } => stopped(since.as_deref(), by.as_deref()),
+        DoctorMsg::AuditWritable => "the audit log is writable".to_owned(),
+        DoctorMsg::AuditUnwritable => "the audit log cannot be written: nothing that must be \
+                                       audited can run"
+            .to_owned(),
+        DoctorMsg::Disk { free_bytes } => format!("{} free", super::bytes(*free_bytes)),
+        DoctorMsg::CliPath { path } => path.clone(),
+        DoctorMsg::CliPathOther { path, expected } => {
+            format!("{path}, not {expected}: check it is the installed version")
+        }
+        DoctorMsg::CliPathMissing => "andromeda is not on PATH".to_owned(),
+        DoctorMsg::ProcReadable => "/proc shows other processes".to_owned(),
+        DoctorMsg::ProcHidden => "/proc is mounted with hidepid, so where an approval comes \
+                                  from cannot be checked"
+            .to_owned(),
+        DoctorMsg::NoProc => "no /proc here".to_owned(),
+        DoctorMsg::TerminalPrivate => "this terminal is not writable by its group".to_owned(),
+        DoctorMsg::TerminalGroupWritable => {
+            "other users may write to this terminal: run `mesg n`".to_owned()
+        }
+        DoctorMsg::NoTerminal => "not run from a terminal".to_owned(),
+        DoctorMsg::Summary {
+            total,
+            passed,
+            warned,
+            failed,
+            skipped,
+        } => format!(
+            "{total} checks: {passed} passed, {warned} {}, {failed} failed, {skipped} skipped",
+            if *warned == 1 { "warning" } else { "warnings" }
+        ),
+        DoctorMsg::Unreachable => "andromedad cannot be reached; the report shows what could \
+                                   be checked here"
+            .to_owned(),
+        DoctorMsg::ChecksFailed => "some checks failed; see the report".to_owned(),
+        DoctorMsg::OfflineSocket { path, exists } => {
+            if *exists {
+                format!("socket   {path} exists, but nothing answers on it")
+            } else {
+                format!("socket   {path} does not exist")
+            }
+        }
+        DoctorMsg::OfflineVolume { version, error } => match (version, error) {
+            (Some(version), _) => format!("volume   VERSION {version}"),
+            (None, Some(error)) => format!("volume   VERSION cannot be read: {error}"),
+            (None, None) => "volume   VERSION cannot be read".to_owned(),
+        },
+        DoctorMsg::OfflineStartupFailure {
+            step,
+            code,
+            message,
+            fix,
+        } => {
+            let step = step
+                .map(|step| format!(" at step {step}"))
+                .unwrap_or_default();
+            let fix = fix
+                .as_deref()
+                .map(|fix| format!(" Fix: {fix}"))
+                .unwrap_or_default();
+            format!("startup  the last start failed{step}: {code}: {message}.{fix}")
+        }
+        DoctorMsg::OfflineCheck { exit_code, output } => {
+            let status = exit_code.map_or_else(
+                || "did not finish".to_owned(),
+                |code| format!("exited {code}"),
+            );
+            if output.is_empty() {
+                format!("check    andromedad --check {status}")
+            } else {
+                format!("check    andromedad --check {status}: {output}")
+            }
+        }
     }
 }

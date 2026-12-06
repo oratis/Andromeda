@@ -125,6 +125,9 @@ enum Command {
     },
     /// Lift the emergency stop (asks for a confirmation code; `--yes` skips it).
     Resume,
+    /// Check andromedad, the posture, services, providers and this machine;
+    /// the first stop when something is wrong.
+    Doctor(cmd::doctor::DoctorArgs),
     /// LISA hook entry points (run by LISA's hooks, not by people).
     #[command(hide = true)]
     Gate {
@@ -560,6 +563,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Services { command } => cmd::control::services(&context, &command),
         Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
         Command::Resume => cmd::control::resume(&context),
+        Command::Doctor(args) => cmd::doctor::run(&context, &args),
         Command::Task { command } => run_task(
             cli.connect,
             cli.state_dir,

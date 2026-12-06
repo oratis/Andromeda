@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{Code, DoctorMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -235,6 +235,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
         Msg::Keys(message) => keys(message),
         Msg::Ops(message) => ops(message),
+        Msg::Doctor(message) => doctor(message),
     }
 }
 
@@ -262,6 +263,10 @@ fn probe_failed(provider: &str, kind: &str, status: Option<u16>, message: &str) 
         "disabled" => format!("{provider} ✘ 该服务商未启用；运行 `andromeda setup` 选择它。"),
         _ => format!("{provider} ✘ 服务商返回错误{http}：{message}"),
     }
+}
+
+fn list(items: &[String]) -> String {
+    items.join("、")
 }
 
 // 每条消息一个分支。
@@ -501,5 +506,275 @@ fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
         (Some(since), None) => format!("（自 {since} 起）"),
         (None, Some(by)) => format!("（由 {by} 发起）"),
         (None, None) => String::new(),
+    }
+}
+
+// 每条消息一个分支。
+#[allow(clippy::too_many_lines)]
+fn doctor(message: &DoctorMsg) -> String {
+    match message {
+        DoctorMsg::Header {
+            cli,
+            daemon,
+            schema,
+            profile,
+        } => {
+            let mut line = format!("Andromeda {cli}");
+            match daemon {
+                Some(daemon) => {
+                    let _ = write!(line, " · andromedad {daemon}");
+                }
+                None => line.push_str(" · andromedad（未报告版本）"),
+            }
+            let _ = write!(line, " · API v{}", crate::client::API_VERSION);
+            if let Some(schema) = schema {
+                let _ = write!(line, " · 状态卷 schema {schema}");
+            }
+            if let Some(profile) = profile {
+                let _ = write!(line, " · profile {profile}");
+            }
+            line
+        }
+        DoctorMsg::HeaderOffline { cli } => format!("Andromeda {cli} · 连不上 andromedad"),
+        DoctorMsg::DaemonAnswers {
+            version,
+            uptime_seconds,
+        } => match (version, uptime_seconds) {
+            (Some(version), Some(up)) => {
+                format!(
+                    "andromedad {version} 有应答（已运行 {}）",
+                    super::duration(*up)
+                )
+            }
+            (Some(version), None) => format!("andromedad {version} 有应答"),
+            _ => "andromedad 有应答".to_owned(),
+        },
+        DoctorMsg::DaemonFailed { detail } => {
+            format!("andromedad 有应答，但没有给出健康状态：{detail}")
+        }
+        DoctorMsg::DaemonUnreachable { detail } => format!("连不上 andromedad：{detail}"),
+        DoctorMsg::ApiVersion { version } => format!("控制接口 v{version}"),
+        DoctorMsg::ApiVersionMismatch { found } => format!(
+            "andromedad 使用控制接口版本 {}，本 CLI 使用 v{}：请安装相互匹配的版本",
+            found.as_deref().unwrap_or("（无）"),
+            crate::client::API_VERSION
+        ),
+        DoctorMsg::NotServed => "这个 andromedad 还不报告这一项".to_owned(),
+        DoctorMsg::NotVisible { principal } => format!("不向 {principal} 主体显示"),
+        DoctorMsg::RequestFailed { detail } => format!("无法读取：{detail}"),
+        DoctorMsg::NotReported => "andromedad 没有报告这一项".to_owned(),
+        DoctorMsg::Identity { principal, uid } => {
+            let uid = uid.map(|uid| format!("（uid {uid}）")).unwrap_or_default();
+            if principal == "operator" {
+                format!("主体 operator{uid}")
+            } else {
+                format!("主体 {principal}{uid}：operator 能看到本报告的更多内容")
+            }
+        }
+        DoctorMsg::PostureMissing => "andromedad 的应答里没有姿态：无法为隔离作任何担保".to_owned(),
+        DoctorMsg::Boundary { boundary, kind } => {
+            if matches!(boundary.as_str(), "container" | "vm" | "jail") {
+                format!("{kind} · 边界 {boundary}")
+            } else {
+                format!("{kind} · 边界 {boundary}：没有机器边界，命令执行会被拒绝")
+            }
+        }
+        DoctorMsg::Separation { value } => {
+            if value == "full" {
+                "主体分离（full）".to_owned()
+            } else {
+                format!("主体分离 {value}：agent 的进程没有被隔开")
+            }
+        }
+        DoctorMsg::NoSandbox => "没有沙箱后端：命令无法被约束".to_owned(),
+        DoctorMsg::Sandbox { backend, features } => {
+            if features.is_empty() {
+                format!("{backend}（无特性）")
+            } else {
+                format!("{backend}，特性：{}", list(features))
+            }
+        }
+        DoctorMsg::Egress { value } => match value.as_str() {
+            "enforced" => "出网控制 enforced".to_owned(),
+            "cooperative" => "出网控制 cooperative：允许清单不由内核强制".to_owned(),
+            other => format!("出网控制 {other}：出站流量不受控制"),
+        },
+        DoctorMsg::LimitsDelegated => "cgroup 限额已委派".to_owned(),
+        DoctorMsg::LimitsNotDelegated => "cgroup 未委派：限额退回 rlimit".to_owned(),
+        DoctorMsg::Resources {
+            cpu_millis,
+            memory_bytes,
+        } => {
+            let cpu = cpu_millis.map_or_else(|| "CPU 未知".to_owned(), |cpu| format!("CPU {cpu}m"));
+            let memory = memory_bytes.map_or_else(
+                || "内存未知".to_owned(),
+                |memory| format!("内存 {}", super::bytes(memory)),
+            );
+            format!("{cpu} · {memory}（建议 2000m 与 5.5 GiB）")
+        }
+        DoctorMsg::PersonalDataHidden => "没有对工具可见的个人数据".to_owned(),
+        DoctorMsg::PersonalDataUnhidden => "个人数据对 agent 的工具可见".to_owned(),
+        DoctorMsg::HarnessSandboxed => "LISA 在沙箱中运行".to_owned(),
+        DoctorMsg::HarnessUnsandboxed => "LISA 没有在沙箱中运行".to_owned(),
+        DoctorMsg::LisaWebReachable => {
+            "工具进程能经回环连到 LISA 的 Web 服务，而 LISA 把它当作机主：工具可能批准自己的请求（给容器加 CAP_NET_ADMIN）"
+                .to_owned()
+        }
+        DoctorMsg::LisaWebNotReported => {
+            "尚未报告：andromedad 没有说明工具进程能否经回环连到 LISA 的 Web 服务".to_owned()
+        }
+        DoctorMsg::DegradedMissing => "姿态里没有降级列表，无法确认这一项".to_owned(),
+        DoctorMsg::HarnessUnknown => {
+            "没有报告 LISA 的隔离（未运行，或不向当前主体显示）".to_owned()
+        }
+        DoctorMsg::ChannelWithdrawn {
+            integrity_unknown,
+            path,
+        } => format!(
+            "包管理通道已撤回（{}）：系统文件可能被改动。检查之后删除 {path} 并重启特权助手",
+            if *integrity_unknown {
+                "integrity unknown"
+            } else {
+                "integrity"
+            }
+        ),
+        DoctorMsg::ChannelDetectionOnly => {
+            "root 包管理通道已开启，受保护文件只检测与恢复，不阻止".to_owned()
+        }
+        DoctorMsg::ChannelReported => "包管理通道报告正常".to_owned(),
+        DoctorMsg::ChannelUnknown => "没有包管理通道的报告（未知）".to_owned(),
+        DoctorMsg::ServicesUnlisted => "andromedad 没有列出任何服务，连 LISA 也没有".to_owned(),
+        DoctorMsg::NotRecognized { explanation } => format!("身份未被识别：{explanation}"),
+        DoctorMsg::OfflineIdentity {
+            uid,
+            user,
+            operator_group,
+        } => {
+            let user = user
+                .as_deref()
+                .map(|user| format!("（{user}）"))
+                .unwrap_or_default();
+            let group = match *operator_group {
+                "member" => "在 andromeda-operators 组里",
+                "needs_relogin" => "已加入 andromeda-operators，需重新登录才生效",
+                _ => "不在 andromeda-operators 组里",
+            };
+            format!("调用者   uid {uid}{user}，{group}")
+        }
+        DoctorMsg::SandboxReady { backend } => match backend {
+            Some(backend) => format!("{backend} 就绪"),
+            None => "就绪".to_owned(),
+        },
+        DoctorMsg::SandboxUnavailable { state } => {
+            format!("沙箱未就绪（{state}）：执行类请求会得到 sandbox_unavailable")
+        }
+        DoctorMsg::ServicesReady { count } => format!("{count} 个服务就绪"),
+        DoctorMsg::ServicesNotReady { services } => format!("未就绪：{}", list(services)),
+        DoctorMsg::ServicesFailed { services } => format!("关键服务失败：{}", list(services)),
+        DoctorMsg::SafeMode { service } => match service {
+            Some(service) => format!("处于安全模式（因 {service}）"),
+            None => "处于安全模式".to_owned(),
+        },
+        DoctorMsg::ProvidersOk { providers } => format!("最近一次探测通过：{}", list(providers)),
+        DoctorMsg::ProvidersFailed { failed } => {
+            format!(
+                "最近一次探测失败：{}；见 `andromeda keys list`",
+                list(failed)
+            )
+        }
+        DoctorMsg::ProvidersNotProbed { providers } => {
+            format!("尚未探测：{}", list(providers))
+        }
+        DoctorMsg::ProvidersNoKey => {
+            "没有任何已启用的服务商录入了 key：用 `andromeda keys add <provider>` 添加".to_owned()
+        }
+        DoctorMsg::Generation {
+            current,
+            good,
+            tainted,
+        } => {
+            let mut line = match good {
+                Some(good) if good == current => format!("{current}（已标记良好）"),
+                Some(good) => format!("{current}（最近已知良好 {good}）"),
+                None => format!("{current}（还没有标记良好的代际）"),
+            };
+            if *tainted {
+                line.push_str("，待复核");
+            }
+            line
+        }
+        DoctorMsg::Approvals {
+            pending,
+            oldest_seconds,
+        } => match (pending, oldest_seconds) {
+            (0, _) => "没有待确认事项".to_owned(),
+            (pending, Some(age)) => {
+                format!("{pending} 项待确认，最早的已等 {}", super::duration(*age))
+            }
+            (pending, None) => format!("{pending} 项待确认"),
+        },
+        DoctorMsg::NotStopped => "未处于紧急停止".to_owned(),
+        DoctorMsg::Stopped { since, by } => stopped(since.as_deref(), by.as_deref()),
+        DoctorMsg::AuditWritable => "审计日志可写".to_owned(),
+        DoctorMsg::AuditUnwritable => "审计日志不可写：需要审计的操作都无法进行".to_owned(),
+        DoctorMsg::Disk { free_bytes } => format!("剩余 {}", super::bytes(*free_bytes)),
+        DoctorMsg::CliPath { path } => format!("{path}（已安装的位置）"),
+        DoctorMsg::CliPathOther { path, expected } => {
+            format!("{path}，不是 {expected}：请确认它是已安装的版本")
+        }
+        DoctorMsg::CliPathMissing => "PATH 里没有 andromeda".to_owned(),
+        DoctorMsg::ProcReadable => "/proc 能看到其他进程".to_owned(),
+        DoctorMsg::ProcHidden => "/proc 以 hidepid 挂载，无法核对批准来自哪里".to_owned(),
+        DoctorMsg::NoProc => "这里没有 /proc".to_owned(),
+        DoctorMsg::TerminalPrivate => "当前终端的属组不可写".to_owned(),
+        DoctorMsg::TerminalGroupWritable => "其他用户可以写入当前终端：运行 `mesg n`".to_owned(),
+        DoctorMsg::NoTerminal => "不是在终端里运行".to_owned(),
+        DoctorMsg::Summary {
+            total,
+            passed,
+            warned,
+            failed,
+            skipped,
+        } => {
+            format!("检查 {total} 项：{passed} 通过，{warned} 警告，{failed} 失败，{skipped} 跳过")
+        }
+        DoctorMsg::Unreachable => "连不上 andromedad；报告列出了本地能检查的内容".to_owned(),
+        DoctorMsg::ChecksFailed => "有检查未通过，见报告".to_owned(),
+        DoctorMsg::OfflineSocket { path, exists } => {
+            if *exists {
+                format!("socket   {path} 存在，但没有进程应答")
+            } else {
+                format!("socket   {path} 不存在")
+            }
+        }
+        DoctorMsg::OfflineVolume { version, error } => match (version, error) {
+            (Some(version), _) => format!("状态卷   VERSION {version}"),
+            (None, Some(error)) => format!("状态卷   VERSION 无法读取：{error}"),
+            (None, None) => "状态卷   VERSION 无法读取".to_owned(),
+        },
+        DoctorMsg::OfflineStartupFailure {
+            step,
+            code,
+            message,
+            fix,
+        } => {
+            let step = step
+                .map(|step| format!("（第 {step} 步）"))
+                .unwrap_or_default();
+            let fix = fix
+                .as_deref()
+                .map(|fix| format!(" 处置：{fix}"))
+                .unwrap_or_default();
+            format!("启动     最近一次启动失败{step}：{code}：{message}。{fix}")
+        }
+        DoctorMsg::OfflineCheck { exit_code, output } => {
+            let status =
+                exit_code.map_or_else(|| "未结束".to_owned(), |code| format!("以 {code} 退出"));
+            if output.is_empty() {
+                format!("自检     andromedad --check {status}")
+            } else {
+                format!("自检     andromedad --check {status}：{output}")
+            }
+        }
     }
 }

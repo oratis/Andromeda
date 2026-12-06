@@ -1,10 +1,15 @@
 # Drafts: follow-up comments for the LISA upstream issues
 
-2026-12-05. These are **drafts only** (T11-17). Nothing here has been posted
-upstream: commenting on oratis/LISA is an outward publication and needs the
-user's go-ahead. Each section is ready to paste as a comment on the issue it
-names; the Chinese summary for Andromeda readers is in
-[README.md](./README.md) and [T11](../../../docs/v0.2/dev/T11-lisa-integration.md).
+2026-12-05, **posted 2026-12-06** (T11-17) with the user's go-ahead. Each
+section below is the draft as written; the posted comment is linked under its
+heading. The posted versions differ slightly: each opens with "checked against
+v0.34.0 (016c44c)", "M1 shims" reads "the host's command shims", and "F8
+suggests…" is stated as the plain fact with the `src/web/server.ts:6081` and
+`chat-controls.ts:69` references. The Warden section went to LISA #562 as a
+second comment rather than a new issue. The Chinese summary for Andromeda
+readers is in [README.md](./README.md) and
+[T11](../../../docs/v0.2/dev/T11-lisa-integration.md); upstream replies are
+tracked there.
 
 They record what the M1 implementation (T11-4 to T11-9, #119–#134) found it
 could not verify from the LISA v0.34.0 sources, or found it needs from the
@@ -13,6 +18,8 @@ interface the issues already propose.
 ---
 
 ## L9 · hooks on every surface, fail closed ([LISA #562](https://github.com/oratis/LISA/issues/562))
+
+Posted 2026-12-06: [comment](https://github.com/oratis/LISA/issues/562#issuecomment-7457830004).
 
 While implementing the host side against v0.34.0, four more details of the hook
 contract turned out to matter:
@@ -39,6 +46,8 @@ contract turned out to matter:
 
 ## L2 · execution delegation and child environment ([LISA #555](https://github.com/oratis/LISA/issues/555))
 
+Posted 2026-12-06: [comment](https://github.com/oratis/LISA/issues/555#issuecomment-7457830491).
+
 1. **Absolute program paths.** The M1 shims work only through `PATH`. Tools
    that spawn `/usr/bin/git` (or any absolute path) bypass them. Until
    delegation lands, could spawned helper programs (`git`, `gh`, `npm`, `npx`,
@@ -58,7 +67,9 @@ contract turned out to matter:
    runs it with stdin at EOF. Commands that read stdin interactively will see
    EOF; it would help if the delegated-result format could say so.
 
-## Warden (no issue yet; candidate for a new one or for L9)
+## Warden (posted on LISA #562)
+
+Posted 2026-12-06 as a second comment on [LISA #562](https://github.com/oratis/LISA/issues/562): [comment](https://github.com/oratis/LISA/issues/562#issuecomment-7457830240).
 
 The host imports Warden's record of tainted sessions
 (`$LISA_HOME/warden/tainted.json`) before every authorization in the Web chat.
@@ -78,11 +89,15 @@ Three questions decide whether that import can be trusted:
 
 ## L10 · plugin skills, hot reload, image results ([LISA #563](https://github.com/oratis/LISA/issues/563))
 
+Posted 2026-12-06: [comment](https://github.com/oratis/LISA/issues/563#issuecomment-7457830770).
+
 No new requirement. For the record: the host now treats an MCP result over
 96 KiB as truncated text because the post hook receives the tool result in an
 environment variable (about 128 KiB on Linux). Passing hook payloads on stdin
 (L9) removes that limit as well.
 
 ## L5 · Improve system changes ([LISA #558](https://github.com/oratis/LISA/issues/558))
+
+Posted 2026-12-06: [comment](https://github.com/oratis/LISA/issues/558#issuecomment-7457831003).
 
 No new requirement; T11-16 (the Improve bridge) stays blocked on this issue.
