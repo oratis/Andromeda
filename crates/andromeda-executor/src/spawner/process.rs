@@ -127,7 +127,9 @@ fn resolve(
         groups: account.groups.clone(),
         rlimits: ResolvedRlimits {
             nofile: profile.nofile,
-            // A cgroup limits processes per spawn; without one, per account.
+            // A cgroup limits processes per spawn (its `pids.max` is never
+            // `max`); without one, per account. The launcher fails the spawn
+            // when it cannot join, so no process runs without either.
             nproc: cgroup_dir.is_none().then_some(FALLBACK_NPROC),
             address_space: (profile.memory_fallback == MemoryFallback::RlimitAs)
                 .then_some(request.limits.memory_bytes)
@@ -306,7 +308,19 @@ fn digest_and_cgroup(
     let digest = request
         .launch_digest()
         .map_err(|e| ("spec", e.to_string()))?;
-    let cgroup = state.cgroups.as_ref().and_then(|c| c.create(request).ok());
+    let cgroup = state
+        .cgroups
+        .as_ref()
+        .and_then(|c| match c.create(request) {
+            Ok(dir) => Some(dir),
+            Err(err) => {
+                eprintln!(
+                    "andromeda-sandbox spawner: no cgroup for {}: {err}",
+                    request.spawn_id
+                );
+                None
+            }
+        });
     if request.require.cgroup && cgroup.is_none() {
         return Err((
             "cgroup",
