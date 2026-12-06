@@ -267,11 +267,19 @@ fn a_held_lock_is_an_andromedad_that_does_not_answer() {
         .write(true)
         .open(v.paths.kernel_lock())
         .unwrap();
-    rustix::fs::flock(
+    // Another test's child, forked but not yet exec'd, can hold a copy of
+    // the fixture's lock descriptor for a moment: retry briefly.
+    let mut tries = 0;
+    while rustix::fs::flock(
         &daemon,
         rustix::fs::FlockOperation::NonBlockingLockExclusive,
     )
-    .unwrap();
+    .is_err()
+    {
+        tries += 1;
+        assert!(tries < 200, "the lock stays held");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     for args in [&["status"][..], &["clear-stop", "--without-audit"]] {
         let output = v.rescue(args, true);
         assert_eq!(output.status.code(), Some(3), "{args:?}");
