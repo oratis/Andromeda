@@ -599,7 +599,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 ### 4.8 应用、激活与验证
 
-`POST /v2/changes/{id}/apply`，请求体 `{"expected_digest":"…"}`。全程持有 `generations/.lock`。
+`POST /v2/changes/{id}/apply`，请求体 `{"expected_digest":"…"}`；harness 调用时另带 `"session"`（T08-7 把它记进 `change.applied`；T09 的 `andromeda_change_apply` 发送它），operator 省略。全程持有 `generations/.lock`。
 
 | 步 | 动作 | 失败时 |
 |---|---|---|
@@ -731,6 +731,55 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 （内核无法把一次文件写入归到具体会话，所以从严）。标记不阻止生效，只保证人能看到并一键撤销。
 `POST /v2/generations/{n}/mark-good` 同时清除该标记。
 
+**实现（T08-13）**：[`apply/drift.rs`](../../../crates/andromeda-harness/src/apply/drift.rs)，测试在 [`tests/drift.rs`](../../../crates/andromeda-harness/tests/drift.rs)。计时、10 秒合并、审计、升级与待定变更由守护进程（T04-11）与 T08-7 负责，接法见本节末尾。
+
+- **期望状态**：当前代际的 LISA 域条目；代际里没有的三个常在根文件（`mcp.json`、`channels.json`、`heartbeat.json`）期望是 T11 的占位内容（T11 §4.12：删除用占位内容表达）；`skills/andromeda-*` 期望正是出厂的系统技能（`defaults/lisa-plugin/system-skills/andromeda-*/`，P3 按此物化）。
+  - T08-8 的应用、恢复与 `lisa_mismatches` 用同一条规则：代际删除 `mcp.json` 时写回占位内容，不删文件，`lisa` 因此没有空档在根目录里抢建它。
+- **`scan`**：持锁、只读，与上述期望比对，返回 `Drift { free, protected, view, unnamed, truncated }`。
+  - 只看根目录下 T11 跟踪的五项（三个根文件、`skills/`、`plugins/`），逐项用 T11 的表归类。全程经以 `O_NOFOLLOW` 打开的目录句柄，不跟随任何链接。
+  - **自由**：`skills/<slug>/SKILL.md` 是只有一个名字、不超过 2 MiB 的普通文件或不存在，且内容与清单不同（含新建与删除）。新建的、大小不同的不读，只有可能相同的才读来比对。
+  - **受保护**：其余受跟踪内容与期望不同、是新建的或被删了；内核写的文件属主、权限位不对；超过 2 MiB 的技能正文（收编不了，留着会让磁盘与代际永远对不上，回滚与回退一直 `drift_pending`）。
+  - **受保护，整体上报、删除且不读**：T11 拒收的路径（`tool.js`、`approved.json`、不合规的技能名或插件名），以及 `skills/andromeda-*` 下不是出厂的内容（含 `lisa` 自建的 `skills/andromeda-x` 和指向别处的链接）。T11 §4.12 与 P4：LISA 不会加载被植入的东西。
+  - **受保护，整体上报**：任何受跟踪路径上（自由路径也算）出现符号链接、有第二个名字的文件（硬链接）、特殊文件、该放文件处的目录、该放目录处的其他东西，或内核列不出的目录（`lisa` 关掉了权限，或条目超过 `MAX_SCAN_ENTRIES`）。按那一项整体上报，不看其下；其下的代际文件不算被删。
+  - **不看**：不跟踪的路径（`memory/`、`soul/` 等），以及只有内核能写的 Ring 0 路径（`.home/`、`config.env`、`plugins/andromeda/**`，每次启动由 T11 的 P2、P3 修正）。
+  - **`unnamed`**：不是 UTF-8 的名字（按有损形式列出），T11 不归类，LISA（Node）也按名字打不开；供审计。其中在 `skills/` 或其下任何目录里的，另按原始字节列在 `unnamed_entries`，由 `remove_unnamed(store, layout, entries)` 按原始名字整体删除（不跟随链接；父路径须是普通的、可还原的路径，`skills/` 以外的一律拒绝），否则它们只占预算，足够多时每次扫描都被截断。代际里没有这样的名字，所以删掉总是对的；更深的也删，因为 `lisa` 可以把内核的子目录改名、再在原处建自己的（#250 re-review）。
+  - **规模上限**：每次扫描最多看 `MAX_SCAN_ENTRIES`（16384）个目录条目，另加代际文件数。`skills/<slug>` 及更深的目录按上限本身判断是否过大（不看剩余预算），条目更多的整体上报；这次列目录照样计入预算，所以很多个这样的目录合起来也只花一次扫描的量（#250 re-review：原来剩余预算不足上限时，过大的目录被当作截断，`lisa` 先用空目录耗掉预算，就能把后面的 `skills/zzz/tool.js` 确定性地藏起来）。预算用完时，没看到的部分所在的目录（`skills/`、`plugins/`，或更深的某个目录）列入 `truncated`，未看到的部分不算被删；预算用完之后再遇到的技能目录只看是否为空（读一个名字）。
+    截断的扫描还上报每个代际里没有内容的空 `skills/<slug>`：它们只占预算，`revert` 持锁复查它仍是空的，就删掉它（仍不空就留给下一轮扫描），下一轮扫描就能更进一步。只在截断时上报，平时 `lisa` 刚建好、还没写 `SKILL.md` 的技能目录不受影响；扫描不再截断之后，剩下的空目录不上报。`skills/<slug>/` 之下、代际在其中没有任何内容的目录只可能是漂移，整体上报、不进去看（#250 re-review：空的子目录原来只占预算、从不上报；`revert` 整体删除），所以深层嵌套与挪开后清空的 `.andromeda-removing-*` 目录也都上报在它最上层的那一级。已上报的照常处理，每一轮扫描与还原都有进展。`Drift::looked_at_everything()` 为假（`truncated` 非空）时，守护进程按下面的规则升级；`Drift::is_empty()` 对截断的扫描为假，不会被当作干净（ADR 0007）。大量自由的 `SKILL.md` 目录也能占满预算：它们只能收编（每轮至多 256 个），P4 只把还原算作进展，所以这时 `lisa` 要等运行中的守护进程收编完才能启动，属于失败关闭。
+  - **视图**：`harness` 链接的目标须正是切换时写下的 `harness.d/<名字>`（别处同名的目录不算），指向当前代际已物化的目录；其中每个文件的内容与权限位须等于出厂层 ⊕ 覆盖封存后的结果。
+- **`adopt(store, layout, paths, tainted, now)`**：只接受自由路径，否则整批拒绝。
+  - 持锁逐项重读，只收编仍有不同的：经普通目录到达、只有一个名字、不超过 2 MiB 的普通文件，或它的缺失。权限位记 0644。一次最多收编一个变更的量（256 个路径、8 MiB），其余留给下一轮。
+  - 新代际来源 `drift`、提出者 `harness`。它走与应用相同的第 3、5、7 步，LISA 侧不写，不重启，不验证。应用日志同样留到调用方记下激活、以 `applied.change` 调 `acknowledge` 为止。
+  - `tainted`：自上一次没有自由漂移的扫描以来，**任何时刻**存在过带污点的 harness 会话即为真。只看收编那一刻不够：在 10 秒合并窗口内写完并结束的会话也要算。
+  - 不跑变更检查（T08-6）：技能正文是自由内容、不可执行，按 LISA 写下的原样收编，内嵌的密钥（V7）也照收；待复核标记负责让人看到。
+- **`revert(store, layout, paths)`**：接受受保护路径、自由路径、`skills/<slug>` 本身、T11 拒收的路径和 `skills/andromeda-*` 下的路径；`plugins/andromeda/**`、Ring 0 固定路径、不跟踪的路径和 `skills/`、`plugins/` 本身整批拒绝。持锁逐项重看，只处理仍有不同的。
+  - 文件或链接用同目录改名换回期望内容（常在根文件换回占位内容，出厂系统技能换回出厂内容），或者删除（删的是链接本身）。目录、该放目录处的东西、内核列不出的目录，先整体删除（逐层不跟随链接），再写回期望内容。是可读普通文件、不超过 2 MiB 的自由正文归收编，这里不碰。
+  - 拒收的与非出厂的整体删除、不读，`Reverted.reason` 记原因（T11 的理由，或"只有出厂的系统技能能在 `skills/andromeda-*` 下"）。
+  - 删除不受嵌套深度与条目数限制（暂存到上层的目录最多处理 `MAX_SCAN_ENTRIES` 个，`lisa` 在删除途中不停地嵌套新目录时以失败结束，不会一直持锁；#250 re-review NOTE）：深于 `MAX_DEPTH` 的子目录先移到上层再删，名字分批读取，文件描述符与内存都有上限。清空一个目录最多读 `4 × MAX_SCAN_ENTRIES / 1024` 批（#250 re-review NOTE：`lisa` 不停地加条目时，删除循环不会在存储锁下无限进行），之后按“不空”处理。崩溃留下的 `.andromeda-removing-*` 在 `skills/` 下是 T11 拒收的名字、在 `skills/<slug>/` 下是受保护内容，都由下一轮扫描当漂移删掉；在 `LISA_HOME` 根上它是 T11 的“不跟踪”（`lisa` 自己的状态），扫描不看。
+  - 还原遇到内核清不空的目录（对它关闭的目录、删到最后仍不空的）就失败，记入 `failed`，交给守护进程升级；不像应用的撤销与恢复那样改名到一边（T08-8，#243 re-review），否则改到一边的东西每一轮都是新的漂移。
+  - 返回 `Reverted { found, restored, metadata_only, reason }`。`operation()` 把找到的内容转成待定变更的一项操作（put，或 delete：文件缺失或只剩占位内容）；链接、目录、未读取的内容、只差属主或权限位的、拒收的与非出厂的都不给。`found` 的 `Debug` 只显示大小，不打印内容。
+  - 某项失败时记入 `failed`，其余照做。
+- **`repair_view`**：视图受损时重新物化当前代际并切换链接，删掉受损的副本，保留上一代际的视图。
+- **未完成的应用日志**：`scan`、`adopt`、`revert`、`repair_view` 都拒绝（`RecoveryPending`），先调 `recover`。
+
+**守护进程接线（T04-11）**：
+
+- **启动（T04 第 8 步）**：先 `recover`，再 `ensure_active`；T11 的 P2、P3 之后做 P4：`scan`，处理 `view`、`protected`，把 `unnamed_entries` 交给 `remove_unnamed`，然后按下面的规则处理 `free`。
+  - P4 的 `revert` 或 `remove_unnamed` 有 `failed`（例如 `lisa` 关掉权限的目录），或 `scan` 本身报 `lisa_tree_unsafe`：不启动 `lisa`，服务 `Failed`，原因 `drift_unreverted`，提示 `andromeda rescue fix-perms`。
+  - P4 的扫描被截断（`looked_at_everything()` 为假）时，先还原它上报的、删掉它列出的 `unnamed_entries`，再扫；每一轮都有进展（还原或删除了什么）才继续，最多 8 轮（#250 re-review：只看还原的话，`skills/` 里足够多的非 UTF-8 名字会让每一轮都没有进展，`lisa` 永远起不来）。仍然截断就同样不启动 `lisa`（`drift_unreverted`）：没看到的部分里可能就有植入的 `tool.js`（#250 re-review）。
+- **定时器**：每 `drift.scan_interval_seconds` 秒（默认 30 秒，Android 5 秒，§4.15）调 `scan`。
+  - `RecoveryPending`：调 `recover`（审计同启动时），再扫。
+  - `lisa_tree_unsafe`：`skills/` 或 `plugins/` 不是真实目录，属 T04 预检；告警。
+  - 同一轮按顺序：
+    1. `view` 非空：立即 `repair_view`，审计 `drift.reverted`（视图路径或 `link: true`）。
+    2. `protected` 非空：立即 `revert`。
+       - 每个 `Reverted` 审计 `drift.reverted`（`found`、`restored`、`metadata_only`、`reason`）。
+       - `failed`：审计并告警，姿态降级；下一次启动的 P4 不放行，直到修好。
+       - 收集各项 `operation()`，有则以 `drift.generation` 为基、提出者 `system`、带污点提交一个待定变更（T08-7）。revert 不产生代际。
+    3. `free` 非空：记下首次发现时间，满 10 秒再扫一次，然后 `adopt`，`tainted` 按上文的时间窗口。成功则审计 `drift.adopted`（`applied.generation`、`applied.previous`、`paths`、`tainted`），再 `acknowledge`。`Ok(None)`：已无可收编的。
+    4. `unnamed`：每个路径审计一次，`unnamed_entries` 交给 `remove_unnamed`（结果与还原一样审计，失败同样升级）。`truncated` 非空：照常还原上报的，告警并写进姿态（降级），下一次启动的 P4 按上面的规则处理；只有这一轮有进展（还原或删除了什么）时才立即再扫，否则等定时器，与 P4 的规则一致，不会持锁背靠背地重扫（#250 re-review）。
+- 收编或还原之后，之前以 `drift_pending` 失败的应用可以重试。
+- **Android**：单一 UID，`plugins/andromeda/**` 在两次启动之间只靠权限之外的检查；本期只在启动时由 P3 修正，运行中的检查随 T11 的 M4 工作补上。
+
 ### 4.10 回滚、固定与清理
 
 - `POST /v2/generations/rollback`（operator、host），请求体 `{"to": 15}`：生成第 N+1 代，其清单等于第 15 代的清单，
@@ -740,6 +789,29 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 - `mark-good`：手动标记；或观察期结束且期间没有关键服务进入 `Failed` 时自动标记。
 - 清理：超过 `keep` 个或早于 `keep_days` 的代际被删除，但当前、`good`、被固定的除外；随后对 `objects/` 做一次引用扫描回收。
   审计 `generation.pruned`。
+
+**实现（T08-11）**：[`apply/history.rs`](../../../crates/andromeda-harness/src/apply/history.rs)，测试在 [`tests/apply.rs`](../../../crates/andromeda-harness/tests/apply.rs)。
+
+- **`rollback`** 写出第 N+1 代：覆盖项取目标代际的，出厂层摘要取当前安装的，来源记为 `rollback`，再走与变更相同的第 3–7 步。
+  - 目标所做的覆盖与当前安装的出厂层之间的冲突，按 T08-14 的规则列进 `factory_conflicts`。
+  - 待复核标记从目标代际继承：目标尚未经人复核，回滚后它的内容回来，标记也跟着回来。
+  - LISA 域的预检照样适用，未收编的改动不会被覆盖。
+  - 拒绝的情况：目标就是当前代际，或覆盖与当前代际相同（`nothing_to_roll_back`）；不存在（`generation_unknown`，在锁内判断）；对象与摘要不符的目标不激活。
+  - 和任何应用一样，调用方写完审计后用 `Applied.change` 调用 `acknowledge`。
+- **`mark_good`** 是人通过 `POST /v2/generations/{n}/mark-good` 做的标记：记下 `marked_good_at`，清除待复核标记。
+  - **`mark_observed`** 是观察期结束时守护进程做的标记：同样记时间、移动 `good`，但**保留**待复核标记。只有人能清除它（§4.9）。
+  - 两者都只在被标记的代际比现有 `good` 更新时才移动 `good`，不会后退。
+- **`set_pin`** 用于 `pin` 与 `unpin`。
+- **`observation(store, now, auto_mark_good_after_minutes, started_at)`**：观察期从代际写入的时间与本次守护进程启动的时间中较晚的那个算起，所以关机的时间不算作"没有故障的时间"。阶段为已标记良好、观察到某时、已到期。到期后，没有关键服务进入 `Failed` 时调用 `mark_observed`。
+- **`fallback_at_start(store, layout, safe_mode, now, gate)`**：守护进程发现关键服务失败时调用，并传入 `kernel/safe-mode` 里 `auto_rollback` 的状态（F07 §5.1）。失败的依据是安全模式标记，或同一代际启动 3 次都没完成（F07 §4.1）。
+  - 当前代际未标记良好时，回滚到 `good`，提出者记为 `system`。
+  - **只在不需要人的时候自动回退**（#244 review 第 3 条；owner 决定，协调方 2026-12-06）：要撤销的每一代（`current` 一线上 `good` 之后的各代）都由 LISA、漂移或系统提出（`proposer` 为 `harness` 或 `system`），**并且**回到 `good` 的那个变更（以 `system` 提出的 `rollback_to`，经 T08-5 暂存与分类）是 T02 允许 `system` 不经询问就做的（接缝 `FallbackGate`：守护进程跑 V5–V12 并问策略引擎，除了直接允许都算否）。途中有读不出来的代际（被清理或损坏）也算要人：无法证明它是 harness 的（#244 review NOTE）。否则什么都不改，返回 `NeedsPerson { good, why }`：守护进程留在安全模式，并为人生成一个待处理项，控制台的待处理列表与 `andromeda doctor` 都显示它（`why` 原样给出）。这样自动回退不会撤销人做的收紧，也不会在没人看的情况下放宽策略。
+  - 不再回退的情况（`AlreadyFellBack`）：已经为当前代际回退过，上一次回退失败（F07 §4.3 第 3 步：停在安全模式），或当前代际本身就是回退到 `good` 的结果。守护进程在回退后记下 `attempted_for` 并跑验证。
+  - 回退不动软件包（T10 的救援回滚不碰包，F07 §4.4 软件包不阻止启动）：新代际的 `packages.toml` 是 `good` 的，已装的包留到下一次变更或 `--apply-apt`。回退根本不跑第 4 步（`Packages::Leave`），日志里也没有任何软件包记录：回退的第 5–7 步失败或崩溃时，恢复不会把一份不是 T08-10 产生的报告交给它的撤销（#244 re-review：原来回退返回一份 `{"skipped"}` 报告，以 `packages` 阶段记进日志，T08-10 的严格解析读不了它，每次启动的恢复都会失败）。
+  - 返回 `drift_pending` 时，守护进程先跑漂移扫描（T08-13）再重试。
+  - 出厂的第 1 代从一开始就是 `good`，而且 T08-15 不会清理它。
+- **还没有覆盖的**：
+  - F07 §4.1 的"当前代际不可物化"（对象缺失、摘要不符）需要一种不读当前代际内容的回退：目前 `rollback` 要读当前代际来做 LISA 预检与差异。
 
 ### 4.11 其余端点
 
@@ -780,7 +852,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 `GET /v2/changes?state=<状态>&limit=<n>`：返回变更摘要列表（不含文件内容）。
 `GET /v2/changes/{id}`：返回 §4.5 的 `change` 对象，终态时附 `result`（生成的代际号或失败项）。
-`POST /v2/changes/{id}/withdraw`：仅提出者或 operator；终态返回 409。
+`POST /v2/changes/{id}/withdraw`：仅提出者或 operator；终态返回 409。harness 调用时请求体为 `{"session":"…"}`，T08-7 据此只许提出它的会话撤回；operator 不带请求体。
 
 `GET /v2/generations?limit=<n>&before=<代际号>`：
 
