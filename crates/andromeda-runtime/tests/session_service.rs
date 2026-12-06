@@ -205,6 +205,8 @@ struct Approvals {
     asked: Mutex<Vec<(andromeda_core::ApprovalId, ApprovalRequest)>>,
     status: Mutex<BTreeMap<andromeda_core::ApprovalId, ApprovalStatus>>,
     consumed: Mutex<Vec<andromeda_core::ApprovalId>>,
+    /// The broker refuses new requests (T04's `too_many_pending`).
+    refuse: std::sync::atomic::AtomicBool,
 }
 
 impl Approvals {
@@ -219,6 +221,9 @@ impl Approvals {
 
 impl ApprovalPort for Approvals {
     fn request(&self, req: ApprovalRequest) -> Result<andromeda_core::ApprovalId, String> {
+        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("too_many_pending".into());
+        }
         let id = andromeda_core::ApprovalId::new();
         self.asked.lock().unwrap().push((id, req));
         self.decide(id, ApprovalStatus::Pending);
@@ -1405,6 +1410,7 @@ async fn a_session_closed_in_memory_refuses_calls() {
     );
     assert!(k.svc.open_sessions().contains(&child));
     let call = CallId::new();
+    let mut tries = 0;
     let decision = loop {
         match k
             .svc
@@ -1418,8 +1424,11 @@ async fn a_session_closed_in_memory_refuses_calls() {
         {
             Ok(d) => break d,
             // The writer recovers at its next probe.
-            Err(SessionError::Store(_)) => tokio::time::sleep(Duration::from_millis(20)).await,
-            Err(e) => panic!("{e}"),
+            Err(SessionError::Store(_)) if tries < 250 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("the writer did not recover: {e}"),
         }
     };
     assert_eq!(decision.effect, Effect::Deny);
@@ -1544,6 +1553,200 @@ async fn reservations_must_fit_and_outcomes_are_bounded() {
         .record_outcome(Principal::Harness, id, dirty, now())
         .await
         .unwrap();
+    k.writer.flush().await.unwrap();
+    let stored = fs_read(&k.dirs.open_dir(id).join("events.jsonl"));
+    let outcome = stored
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|l| l["rec"]["type"] == "outcome")
+        .unwrap();
+    assert_eq!(outcome["rec"]["error"], "bad[0m");
+    // Two keys that differ only in control characters would merge after
+    // cleaning: refused rather than silently dropping one value.
+    let other = CallId::new();
+    k.svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(other, json!([execute(&["test"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    let mut keys = report(other, OutcomeStatus::Failed);
+    keys.evidence = vec![andromeda_core::Evidence {
+        kind: "test".into(),
+        summary: "s".into(),
+        attributes: [("k".into(), "1".into()), ("k\u{7}".into(), "2".into())]
+            .into_iter()
+            .collect(),
+    }];
+    assert!(matches!(
+        k.svc
+            .record_outcome(Principal::Harness, id, keys, now())
+            .await,
+        Err(SessionError::BadRequest(_))
+    ));
+    k.stop().await;
+}
+
+/// Re-review (#182): after a writer failure the next request reloads the
+/// session from its log (the writer epoch changed), so a record the
+/// failure cut is not in memory either.
+#[tokio::test]
+async fn a_writer_failure_reloads_the_session_from_its_log() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        k.svc
+            .taint(
+                Principal::Harness,
+                id,
+                vec![web("https://lost.test/")],
+                now()
+            )
+            .await
+            .is_err()
+    );
+    let mut tries = 0;
+    let ack = loop {
+        match k
+            .svc
+            .taint(
+                Principal::Harness,
+                id,
+                vec![web("https://kept.test/")],
+                now(),
+            )
+            .await
+        {
+            Ok(ack) => break ack,
+            Err(SessionError::Store(_)) if tries < 250 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("the writer did not recover: {e}"),
+        }
+    };
+    assert_eq!(ack.sources, 1);
+    let sources = k.view(id).await.taint.sources;
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].reference, "https://kept.test/");
+    k.stop().await;
+}
+
+fn fs_read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// Re-review (#186): an approval broker that refuses a request is a 503
+/// (`SessionError::Approval`) and no decision is written, so the call is
+/// decided again once the broker takes requests.
+#[tokio::test]
+async fn a_refused_approval_request_writes_no_decision() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let call = CallId::new();
+    let req = request(call, json!([network("api.example.com")]));
+    k.approvals
+        .refuse
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        k.svc
+            .authorize(Principal::Harness, id, req.clone(), now())
+            .await,
+        Err(SessionError::Approval(_))
+    ));
+    assert_eq!(k.view(id).await.calls_total, 0);
+    k.approvals
+        .refuse
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let asked = k
+        .svc
+        .authorize(Principal::Harness, id, req, now())
+        .await
+        .unwrap();
+    assert_eq!(asked.effect, Effect::Ask);
+    k.stop().await;
+}
+
+/// Re-review (#186): the executor's lookups are per session: session B
+/// cannot find or start a call that session A authorized; an outcome for
+/// a call that was not allowed is audited as such.
+#[tokio::test]
+async fn lookups_do_not_cross_sessions_and_unallowed_outcomes_are_audited() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let a = k.create(SessionOrigin::Interactive).await.unwrap();
+    let b = k.create(SessionOrigin::Interactive).await.unwrap();
+    let call = CallId::new();
+    let allowed = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            a,
+            request(call, json!([execute(&["test"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed.effect, Effect::Allow, "{:?}", allowed.reasons);
+    assert!(matches!(
+        k.svc.authorized_execute(b, call, now()).await.unwrap(),
+        ExecLookup::NotFound
+    ));
+    assert!(
+        !k.svc
+            .consume_execute(b, call, "exec-1".into(), now())
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        k.svc.authorized_execute(a, call, now()).await.unwrap(),
+        ExecLookup::Found(_)
+    ));
+    // An outcome for a call that was asked about, not allowed.
+    let asked = CallId::new();
+    k.svc
+        .authorize(
+            Principal::Harness,
+            a,
+            request(asked, json!([network("api.example.com")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    let ack = k
+        .svc
+        .record_outcome(
+            Principal::Harness,
+            a,
+            report(asked, OutcomeStatus::Succeeded),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert!(!ack.authorized);
+    k.writer.flush().await.unwrap();
+    let audit = std::fs::read_dir(vol.audit_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl") && !p.ends_with("anchors.jsonl"))
+        .flat_map(|p| {
+            fs_read(&p)
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .find(|r| r["kind"] == "call.outcome" && r["seq"] == ack.audit_seq)
+        .unwrap();
+    assert_eq!(audit["data"]["authorized"], false);
     k.stop().await;
 }
 

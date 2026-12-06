@@ -3,8 +3,8 @@
 //! session's directory moves to `closed/`. A log that fails its chain is
 //! renamed `events.corrupt.jsonl` and moved to `closed/` as evidence.
 //!
-//! Lines are read one at a time and parsed once, so no log is ever held
-//! in memory whole.
+//! Lines are read one at a time (the chain check and the fold each read
+//! the file once), so no log is ever held in memory whole.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -571,7 +571,11 @@ impl SessionDirs {
         let events = dir.join(EVENTS);
         remove_stale_temporaries(&dir)?;
         if !exists(&events)? {
-            // Set aside earlier, or a directory with nothing to check.
+            // Set aside earlier (the marker is there), or, as in `open/`, a
+            // checkpoint whose log is gone: that log was lost.
+            if !exists(&dir.join(CORRUPT))? && exists(&dir.join(CHECKPOINT))? {
+                return Err(corrupt(id, "the log is missing but its checkpoint is not"));
+            }
             return Ok(());
         }
         let opened = read_checkpoint(&dir)
@@ -610,15 +614,18 @@ impl SessionDirs {
             Ok(true)
         })
         .map_err(|e| e.into_store(id, &events))?;
+        // Checked before anything is cut, so a log set aside keeps all of
+        // its records as evidence.
+        if state.is_none_or(|s| s.closed.is_none()) {
+            drop(log);
+            return Err(corrupt(id, "a log in closed/ without a `closed` record"));
+        }
         if kept.seq < end.seq {
             log.truncate_to(&kept).map_err(|e| chain_fault(id, e))?;
             report.session_records_dropped += end.seq - kept.seq;
             trimmed += end.offset - kept.offset;
         }
         drop(log);
-        if state.is_none_or(|s| s.closed.is_none()) {
-            return Err(corrupt(id, "a log in closed/ without a `closed` record"));
-        }
         if trimmed > 0 {
             report.closed_trimmed.push((id, trimmed));
         }
@@ -680,6 +687,8 @@ impl SessionDirs {
         };
         report.sessions_recovered += 1;
         if state.closed.is_some() {
+            // With a checkpoint, later starts check only its late records.
+            self.write_checkpoint(&state, &kept)?;
             self.move_to_closed(id)?;
             report.moved_to_closed.push(id);
             return Ok(None);

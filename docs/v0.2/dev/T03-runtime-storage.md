@@ -655,6 +655,8 @@ pub enum SessionError {
   预留在账本锁内检查会话预算（调用计数 + 账本，含其他未结的预留）与所计授权的预算仍能容下整个上界，容不下返回 `OverBudget`（429 `budget_exhausted`，`dimension = "session"`），什么都不占。
   **`exec_started`**：调用必须是放行的执行，按给出的上界（墙钟、CPU）为会话预留，同样检查预算。
 - **请求跑完为止**：`authorize`、`record_outcome`、`model_call`、`exec_started`、`consume_execute` 也在自己的任务里运行（同 `create`、`close`、`taint`）。
+- **测试的推迟**：§4.9.2 被写者失败截掉的 batched 放行必须重新判定的故障注入测试随 T03-12（§7）；`call` 记录非空 `execute` 字段的字面 golden 随 T03-10 的 DTO golden。
+  已有：批准请求被拒（503、不写判定）、跨会话的执行器查找、`authorized = false` 的 outcome 的审计记录、`executed` 记录的 golden。
 - **执行器的查找**：`authorized_execute(session, call, now) -> ExecLookup::{NotFound, NotAllowed, NoExecute, Found(AuthorizedCall)}`，`AuthorizedCall` 带放行的动作、`constraints`、
   判定时刻、判定时信封的代际与姿态摘要、`consumed_by`、`granted_personal`、`egress_hosts`，`envelope_valid` 要求会话打开且信封此刻有效（已关闭的会话照样能查到，但 `envelope_valid = false`）。
   `consume_execute(session, call, exec, now) -> bool` 在会话锁内写一条同步的 `executed` 记录，同一调用只能成功一次，重启后仍然有效。
@@ -683,7 +685,7 @@ pub enum SessionError {
 | `CallConflict`、`OutcomeConflict` | 409 | `already_exists` |
 | `ClientRefInUse`（同一 `client_ref` 的打开会话 `origin` 或模式不同） | 409 | `already_exists`（`details.reason = "client_ref_in_use"`） |
 | `Approval`（确认代理拒收请求） | 503 | `storage_unavailable`（确认事项写不进去时调用不能放行，按存储不可用处理） |
-| `OverBudget`（预留容不下上界） | 429 | `budget_exhausted`，`details.dimension = "session"` |
+| `OverBudget`（预留容不下上界） | 429 | `budget_exhausted`，`details.dimension = "session"`（放不下的也可能是所计授权的预算；`model_call` 在策略已看到预算用完时返回 `Denied`，T05 两种都按预算用完处理） |
 | `NoTemplate` | 422 | `posture_violation`（T02 §4.14 的约定） |
 | `TooManySessions`、`TooDeep`、`ParentBudget` | 429 | `budget_exhausted`，`details = {"dimension":…,"limit":…}`，`dimension` 为 `"sessions"`、`"subagent_depth"` 或 `"parent_budget"`（暂用，§10 建议专用码） |
 | `Store(WriterFailed / Io / Backpressure / Stopped)` | 503 | `storage_unavailable`（00 §4.4 已登记；T04 §4.12） |
@@ -871,6 +873,8 @@ LISA 钩子            T04 api            SessionService                    T02 
 4. `issue` 返回 `NoTemplate`（如姿态变为 `personal` 而该来源没有模板）→ 以 `resign_failed` 关闭会话，本次判定为 `Deny envelope_stale`。
 5. **子代理的预算与划拨**（Q14 (b)，T02 §4.5）：子代理重签时新信封的会话预算与各复制授权的预算取原信封的值，不取 `envelope_spec` 重新算出的划拨量；
    不写新的 `allocate`，也不结算原划拨。子会话或父会话的授权换了新 ID 时，划拨结算按 `usage_carry` 把原 ID 映射到新 ID（子侧取用量、父侧记退款）。
+   沿用的值再与子代理模板此刻的值取较小者（收紧生效）；重签时才出现、旧子信封里没有对应项的有限预算复制授权不复制。账本的退款记在 `allocate` 行里的原父授权 ID 上，
+   父授权的用量要沿 `usage_carry` 链把原 ID 的账本合计并进来（或给账本加 ID 映射），不能只在重签时拷快照（T02 §4.5）。
 
 #### 4.9.4 过期与清理（`maintain`，每 60 秒）
 
@@ -1033,7 +1037,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | T03-9 | 用量账本：预留与结算、恢复、聚合、`model_call`、`exec_started`、`UsageTicket` | T03-4、T01-5 | M1 | 3 人日 |
 | T03-10 | wire DTO 与 golden 测试（8 个端点）；错误映射 | T03-7、T03-5 | M1 | 3 人日 |
 | T03-11 | 审计查询的主体范围（harness 仅自己的会话）、长轮询 | T03-5 | M1 | 1.5 人日 |
-| T03-12 | 崩溃注入套件、属性测试、并发压测 | T03-4 至 T03-9 | M1 | 4 人日 |
+| T03-12 | 崩溃注入套件、属性测试、并发压测；污点向祖先的传播改为一个多日志事务（现为每个会话一个事务，中途崩溃会让较高的祖先缺这条污点，§4.7.2）并测崩溃点；§4.9.2 被写者失败截掉的 batched 放行必须重新判定的故障注入测试 | T03-4 至 T03-9 | M1 | 4 人日 |
 | T03-13 | 基准：在 M0 测量环境跑并写回 §4.12 | T03-7、T17 的测量环境 | M1 | 1.5 人日 |
 | T03-14 | 导出（NDJSON、CSV）与 viewer 脱敏 | T03-5 | M2 | 2 人日 |
 | T03-15 | 离线接口（T10 rescue、`state export`）：离线追加、验链、隔离 | T03-5 | M2 | 1.5 人日 |
