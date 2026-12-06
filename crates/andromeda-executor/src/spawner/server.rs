@@ -125,7 +125,9 @@ impl HelperState {
     /// the last report: nothing was learned (#157 review).
     pub(super) async fn refresh_capabilities(self: &Arc<Self>) -> HelperCapabilities {
         let _one = self.selftest.lock().await;
-        let Some(next) = super::selftest::run(self, &self.base_capabilities).await else {
+        let previous = self.capabilities().selftest;
+        let Some(next) = super::selftest::run(self, &self.base_capabilities, &previous).await
+        else {
             return self.capabilities();
         };
         let changed = {

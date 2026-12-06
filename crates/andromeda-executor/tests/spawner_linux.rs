@@ -733,19 +733,25 @@ fn the_tool_account_has_no_dns_even_behind_nat() {
     let helper = start_helper(&accounts);
     let caps = run_client(&helper, &accounts, 0, "caps");
     assert_eq!(caps["egress_filter"]["installed"], json!(true), "{caps}");
-    let result = run_client(&helper, &accounts, 0, "dns");
+    let port = resolver.port;
+    let result = run_client(&helper, &accounts, 0, &format!("dns:{port}"));
+    // The resolver's own port too (#157 re-review: Docker's resolver
+    // listens there and only `:53` is NAT'ed), and DNS over TLS.
     assert_eq!(
         result["tool"],
-        json!(
+        json!(format!(
             "tcp:127.0.0.1:53 EHOSTUNREACH\nudp:127.0.0.1:53 send:EPERM\n\
-               tcp:127.0.0.11:53 EHOSTUNREACH\nudp:127.0.0.11:53 send:EPERM\n"
-        ),
-        "resolver on port {}",
-        resolver.port
+             tcp:127.0.0.1:853 EHOSTUNREACH\n\
+             tcp:127.0.0.11:53 EHOSTUNREACH\nudp:127.0.0.11:53 send:EPERM\n\
+             tcp:127.0.0.11:{port} EHOSTUNREACH\nudp:127.0.0.11:{port} send:EPERM\n"
+        )),
     );
     let harness = result["harness"].as_str().unwrap();
     assert!(
-        harness.contains("tcp:127.0.0.11:53 connected\nudp:127.0.0.11:53 answer\n"),
+        harness.contains(&format!(
+            "tcp:127.0.0.11:53 connected\nudp:127.0.0.11:53 answer\n\
+             tcp:127.0.0.11:{port} connected\nudp:127.0.0.11:{port} answer\n"
+        )),
         "{harness}"
     );
     assert!(
@@ -775,6 +781,49 @@ fn a_frozen_account_keeps_the_last_report() {
         result["before"]["selftest"]["tool"]["failed"],
         json!([]),
         "{result}"
+    );
+}
+
+/// The #157 re-review, minor 1: a frozen tool account keeps its last
+/// result, but the harness is still checked. With the table deleted while
+/// the tool account is frozen, the harness's `egress` check withdraws the
+/// claim; it used to be kept for the whole freeze.
+#[test]
+fn a_frozen_tool_account_does_not_skip_the_harness_check() {
+    if std::env::var_os(CLIENT_ENV).is_some() || !rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(accounts) = accounts() else {
+        return;
+    };
+    if !filter_expected() {
+        eprintln!("note: no egress filter here (needs nft and CAP_NET_ADMIN)");
+        return;
+    }
+    let helper = start_helper(&accounts);
+    let caps = run_client(&helper, &accounts, 0, "caps");
+    assert_eq!(caps["egress_filter"]["installed"], json!(true), "{caps}");
+    run_client(&helper, &accounts, 0, "freeze");
+    let deleted = Command::new(andromeda_executor::spawner::pf::NFT)
+        .args(["delete", "table", "inet", "andromeda"])
+        .status()
+        .unwrap();
+    assert!(deleted.success());
+    let refreshed = run_client(&helper, &accounts, 0, "refresh");
+    run_client(&helper, &accounts, 0, "unblock");
+    assert_eq!(
+        refreshed["egress_filter"]["installed"],
+        json!(false),
+        "{refreshed}"
+    );
+    assert_eq!(refreshed["selftest"]["tool"], caps["selftest"]["tool"]);
+    assert!(
+        refreshed["selftest"]["harness"]["failed"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("egress")),
+        "{}",
+        refreshed["selftest"]
     );
 }
 
@@ -1207,7 +1256,18 @@ fn client_scenarios() {
             let after = client.capabilities(true).await.unwrap();
             json!({"before": before, "frozen": frozen, "after": after})
         }),
-        Ok("dns") => runtime.block_on(async {
+        Ok("freeze") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            client.kill_all(&[Account::Tool], true).await.unwrap();
+            json!({})
+        }),
+        Ok("unblock") => runtime.block_on(async {
+            let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
+            client.unblock(&[Account::Tool]).await.unwrap();
+            json!({})
+        }),
+        Ok(mode) if mode.starts_with("dns:") => runtime.block_on(async {
+            let port = &mode["dns:".len()..];
             let client = SpawnerClient::connect(socket, "test/1").await.unwrap();
             let mut out = serde_json::Map::new();
             for (who, account, profile) in [
@@ -1216,7 +1276,15 @@ fn client_scenarios() {
             ] {
                 let mut args = vec!["-c", DNS_PROBE];
                 args.extend(["tcp:127.0.0.1:53", "udp:127.0.0.1:53"]);
+                if account == Account::Tool {
+                    args.push("tcp:127.0.0.1:853");
+                }
                 args.extend(["tcp:127.0.0.11:53", "udp:127.0.0.11:53"]);
+                let (tcp, udp) = (
+                    format!("tcp:127.0.0.11:{port}"),
+                    format!("udp:127.0.0.11:{port}"),
+                );
+                args.extend([tcp.as_str(), udp.as_str()]);
                 let mut probe = request(profile, "python3", &args);
                 probe.account = account;
                 let mut conn = client.spawn(probe).await.unwrap();

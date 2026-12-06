@@ -451,7 +451,7 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 - **不让 Landlock 掩盖 DAC**：生产档位带 `@kernel_private`、`@tool_private` 拒绝集合，施加 Landlock 时 `kernel_dir`、`lisa_home` 打不开可能只是 Landlock 挡住的。UID 分离是第一道防线（§4.11），所以施加过 Landlock 的那一轮之后，再不施加 Landlock 跑一次 `uid`、`kernel_dir`、`lisa_home`、`spawner_sock`，失败一并计入。
 - **报告必须可信**：自检进程 `execve` 之后可以被同身份的进程转储，别的进程能往它的输出里写。所以只接受正常退出、退出码为 0 或 1、且 0 当且仅当报告全部通过的结果；报告里每个检查名至多出现一次，且必须是请求过的，否则整份报告作废，记为 `spawn`。
 - **撤回**：两个身份任一失败都撤回全局能力。`uid`、`kernel_dir`、`lisa_home`、`spawner_sock` 撤回 `uid_separation`；`landlock_write` 撤回 `landlock.fs/net/scopes`，`backend` 改为 `linux-uid`（`landlock.abi` 保留为内核事实）；`seccomp` 撤回 `seccomp.available`；`egress` 与 `dns` 撤回 `egress_filter.installed` 并清空 `verified_at`；`cgroup` 撤回 `cgroup.delegated`（之后的派生不再建 cgroup）。`spawn` 与 `not_run` 什么都没有确认，以上全部撤回（与 `attest` 的处理一致）。
-- **重跑**：`{"type":"capabilities","refresh":true}` 以启动时的报告为基础重跑；结果与上次不同时，向所有控制连接推送 `capabilities_changed`。同一时刻只跑一次自检。自检的派生没有被准入（`kill_all` 之后账户被冻结，H4；活跃派生数或速率到了上限，H12）时，这一轮什么也没学到，保留上一次的报告，不撤回、不推送（#157 review：之前紧急停止期间与高负载下姿态每 60 秒翻转一次）。代价是冻结或满载期间声称可能过时，最多到下一轮准入成功为止；冻结期间该账户本来也起不了新的派生。
+- **重跑**：`{"type":"capabilities","refresh":true}` 以启动时的报告为基础重跑；结果与上次不同时，向所有控制连接推送 `capabilities_changed`。同一时刻只跑一次自检。某个身份的自检派生没有被准入（`kill_all` 之后账户被冻结，H4；活跃派生数或速率到了上限，H12）时，这个身份这一轮什么也没学到，沿用它上一次的结果；另一个身份照常检查（#157 re-review：被冻结的 tool 曾让 harness 的检查也一起跳过，冻结期间删表也不会被发现）。两个都没被准入时保留上一次的报告，不撤回、不推送（#157 review：之前紧急停止期间与高负载下姿态每 60 秒翻转一次）。代价是被冻结身份的结果可能过时，最多到下一轮准入成功为止；冻结期间该账户本来也起不了新的派生。H12 拒绝之后不重试，这一轮的那个身份要等下一分钟。
 - **输出**：`--json` 打印一行 `{"checks":[{"name","ok","detail"}]}`，否则逐行打印；全部通过退出 0，否则退出 1。参数：`--kernel-dir`、`--spawner-sock`（必填），`--lisa-home`、`--probe-dir`、`--seccomp <助手的过滤器数>`、`--egress`、`--dns`（各自开启对应检查）。`seccomp` 检查要求过滤器数至少比助手多 `FILTERS`（x86_64 为 3，其余为 2，§4.8）。
 - **客户端**：`SpawnerClient` 在握手时就订阅推送，第一个 `subscribe()` 拿到握手以来的全部推送，`HelperBackend::new` 因此不会漏掉 `hello_ok` 之后、它订阅之前到达的 `capabilities_changed`。
 
@@ -604,7 +604,8 @@ table inet andromeda {
   chain principals {
     oifname "lo" tcp dport 7777 reject with tcp reset                   # v0.1 TCP 兼容口
     oifname "lo" meta skuid 1000 tcp dport 5757 reject with tcp reset   # 工具不可达 LISA Web（L-R1）
-    oifname "lo" meta skuid 1000 meta l4proto { tcp, udp } ct original proto-dst 53 reject with icmpx admin-prohibited  # 工具没有 DNS（#157）
+    oifname "lo" meta skuid 1000 meta l4proto { tcp, udp } ct original proto-dst { 53, 853 } reject with icmpx admin-prohibited  # 工具没有 DNS（#157）
+    oifname "lo" meta skuid 1000 ip daddr 127.0.0.11 reject with icmpx admin-prohibited  # Docker 的内置解析器，任何端口
     oifname "lo" accept                                                 # 回环：7780 网关与代理、本机开发服务
     meta l4proto tcp reject with tcp reset
     reject with icmpx admin-prohibited
@@ -612,30 +613,33 @@ table inet andromeda {
 }
 ```
 
-**DNS（#157 决定，仓库所有者授权的协调会话按推荐方案确定）。** `oifname "lo" accept` 原本放行回环上的任何端口，包括 Docker 用户自定义网络内置的解析器 `127.0.0.11` 与 systemd-resolved 的 `127.0.0.53`，principal 可以借 DNS 隧道把数据带出去。现在 tool 账户在回环上完全没有 DNS（TCP 与 UDP 的 53 端口），域名一律由出口代理在 `andromedad` 里解析（§4.9.3）。
+**DNS（#157 决定，仓库所有者授权的协调会话按推荐方案确定）。** `oifname "lo" accept` 原本放行回环上的任何端口，包括 Docker 用户自定义网络内置的解析器 `127.0.0.11` 与 systemd-resolved 的 `127.0.0.53`，principal 可以借 DNS 隧道把数据带出去。现在 tool 账户在回环上没有 DNS（TCP 与 UDP 的 53、853 端口，以及 `127.0.0.11` 的任何端口），域名一律由出口代理在 `andromedad` 里解析（§4.9.3）。
 
-- **按连接打开时的端口匹配**：规则用 `ct original proto-dst 53`，不用 `th dport 53`。Docker 的内置解析器在输出钩子的 NAT 规则里（优先级 -100，早于本表的 0）把 `127.0.0.11:53` 改写到一个随机端口，按包上的端口匹配会漏掉它（已在 Docker 里确认）。
+- **按连接打开时的端口匹配**：规则用 `ct original proto-dst`，不用 `th dport`。Docker 的内置解析器在输出钩子的 NAT 规则里（优先级 -100，早于本表的 0）把 `127.0.0.11:53` 改写到一个随机端口，按包上的端口匹配会漏掉它（已在 Docker 里确认）。
+- **`127.0.0.11` 整个地址**（#157 re-review）：Docker 的解析器就在那个随机端口上监听 TCP 与 UDP，NAT 只改写 `:53`，工具直接连那个端口能绕过端口规则。所以 tool 账户对这个地址的任何端口都被拒。
 - **拒绝方式**：`icmpx admin-prohibited`，TCP 的 `connect()` 得到 `EHOSTUNREACH`，UDP 的 `send()` 得到 `EPERM`。这两个结果都不是没有监听的端口或真实解析器能给出的，自检的 `dns` 检查（§4.5.4）因此能确认这条规则在起作用。
 - **与原决定的偏差**：决定是“`deny`（`none`、`gateway_only`）与 `allowlist` 下没有 DNS，`full` 不变”。包过滤只能按账户区分（`meta skuid`），区分不了同一账户的不同执行；按执行区分要靠每次执行的 cgroup（`socket cgroupv2`，未委派时没有）或 seccomp（看不到目标端口），都做不到在所有形态里成立。所以在有 `pf` 时，`full` 执行也没有回环 DNS。影响有限：有 `pf` 时 `full` 本来就只能经代理出网，直连被丢弃，回环 DNS 只对“先自己解析、再经代理连 IP”的程序有用；出厂模板也不授予 `full`。没有 `pf` 时 `full` 不受限制，与原决定一致。
 - **代价（写给用户）**：在 `none`、`gateway_only`、`allowlist`（有 `pf` 时还有 `full`）下，先自己解析域名、再走代理的工具会失败；经 `HTTP(S)_PROXY` 把主机名交给代理的工具（curl、git、pip、npm、cargo、apt）不受影响。
 - **harness 不变**：规则只针对 tool 账户。LISA 自身是否能完全不用 DNS 由 T11 确认后再扩展到 harness。
-- **没有 `pf` 时**：出网本来就只是协作式（§4.9.2），回环 DNS 不受限制；`none` 在只有 seccomp 时是 `deny_all`，`gateway_only` 是 `deny_dgram_raw` 加（ABI ≥ 4 时）只许连 7780，二者自然没有 DNS。
+- **没有 `pf` 时**：出网本来就只是协作式（§4.9.2），回环 DNS 不受限制；`none` 在只有 seccomp 时是 `deny_all`，自然没有 DNS；`gateway_only` 是 `deny_dgram_raw`，UDP 的 DNS 没有，TCP 的 DNS 只在 ABI ≥ 4（只许连 7780）时没有，ABI < 4 时能连回环解析器的 TCP 53（同样是协作式）。
+- **残余风险**（#157 re-review 次要 2）：这条规则只认端口 53、853 与 `127.0.0.11`。别的端口上的回环解析器（dnsmasq、unbound、dnscrypt-proxy 等）不在其内。systemd 主机上还能经 Unix socket 解析：`/run/systemd/resolve/io.systemd.Resolve`（varlink）、D-Bus 的 `resolve1`、nscd。nftables 看不到 Unix socket；Landlock 到 ABI 9（`RESOLVE_UNIX`）才能管连接 Unix socket，在那之前 tool 档位挡不住它们。镜像里没有这些服务（T12），VM 形态上它们是已知缺口。
 
 装载后用 `nft -j list table inet andromeda` 回读并逐条比对；之后每 60 秒复核表是否还在。助手已丢掉 `CAP_NET_ADMIN`，表被删除时无法自行恢复，只推送 `capabilities_changed`，由 `andromedad` 让 T07 重判姿态。
 
 实现（T06-12，[`spawner/pf.rs`](../../../crates/andromeda-executor/src/spawner/pf.rs)）：
 
 - **装载**：第 5 步 `[spawner] egress_filter = "auto"` 且有效能力集含 `CAP_NET_ADMIN` 时，以固定路径 `/usr/sbin/nft`（不查 `PATH`，清空环境）执行 `nft -f -`。脚本以 `table inet andromeda; delete table inet andromeda; table inet andromeda {…}` 在一个事务里整表替换。
-- **回读**：去掉 `metainfo` 与内核分配的 `handle` 后，逐项比对表、两条链（类型、钩子、优先级、策略）与八条规则的表达式（libnftables-json，按 nftables 1.1.3 的输出锁定）。项数不同或任一项不同都算未装载。版本差异导致的不同同样按未装载处理，失败关闭。
+- **回读**：去掉 `metainfo` 与内核分配的 `handle` 后，逐项比对表、两条链（类型、钩子、优先级、策略）与九条规则的表达式（libnftables-json，按 nftables 1.1.3 的输出锁定）。项数不同或任一项不同都算未装载。版本差异导致的不同同样按未装载处理，失败关闭。
 - **报告**：成功时 `egress_filter = {installed: true, mechanism: "nftables", verified_at}`；`nft` 缺失、装载失败或比对不符时只记一行日志，报告为未装载，不影响启动。
 - **复核方式与上文的差异**：第 7 步之后没有 `CAP_NET_ADMIN`，nftables 的查询也要这项能力，所以“每 60 秒复核表”改为每 60 秒重跑自检。只在声称已装载时这样做；其中 `egress` 检查以 tool 与 harness 身份、TTL 1 连接 `192.0.2.1:9`，`dns` 检查以 tool 身份连接 `127.0.0.1:53`。表被删时两者都失败，随后按 §4.5.4 撤回 `egress_filter` 并推送 `capabilities_changed`；自检按启动时的报告解析，所以撤回之后的下一轮仍然失败，声称不会回来（#157 review）。
-- **复核能发现什么**（#157 review 次要 1，取代上文“逐条比对”的说法）：表被删除、输出钩子不再把 principal 跳进 `principals` 链、TCP 的兜底拒绝或 tool 的 DNS 规则被删改，都会被发现。别的改动（例如改掉 7777、5757 的规则，或只放行某个外部地址）发现不了：没有 `CAP_NET_ADMIN` 就无法回读，探测只能覆盖它所测的那两个目标。完整回读需要一个保留 `CAP_NET_ADMIN` 的常驻进程，与 §4.4.2 的能力收窄相冲突，M1 不做。
+- **复核能发现什么**（#157 review 次要 1，取代上文“逐条比对”的说法）：表被删除、输出钩子不再把 principal 跳进 `principals` 链、TCP 的兜底拒绝被删改、tool 的 DNS 规则被删除，都会被发现。别的改动发现不了：例如改掉 7777、5757 的规则，只放行某个外部地址，或者把 DNS 规则改成 `th dport 53`（`127.0.0.1:53` 照样被拒，只有 NAT 后的解析器漏掉，只有启动时的回读能发现）。没有 `CAP_NET_ADMIN` 就无法回读，探测只能覆盖它所测的目标。完整回读需要一个保留 `CAP_NET_ADMIN` 的常驻进程，与 §4.4.2 的能力收窄相冲突，M1 不做。
+- **探测能被什么冒充**（#157 re-review 次要 3）：`egress` 的 reset 除了上文的两种情况，还可能来自用户态的第一跳：rootless Podman 的 pasta 或 slirp4netns 不看 TTL，主机侧连接很快失败时可能自己回 RST（未实测）。`dns` 的“管理性禁止”也可能来自另一张以 ICMP prohibited 拒绝回环 53 的过滤表。
 - **镜像**：需要 T12 把 `nftables` 装进镜像（§4.6）。
 - **测试**：`pf.rs` 的单元测试锁定脚本与回读比对，覆盖缺规则、改端口、多规则、换 UID、空表、非 JSON，以及 DNS 规则按包端口匹配或落到 harness 身份上。[`tests/spawner_linux.rs`](../../../crates/andromeda-executor/tests/spawner_linux.rs) 需要 root；有 `nft` 且有 `CAP_NET_ADMIN` 时过滤表必须装上，装不上是失败而不是跳过（#157 review 次要 3），两者缺一才跳过并注明。覆盖：
   - tool 身份连接 `192.0.2.1:80` 立即被拒，连接本机回环上的监听可以成功；
   - 删除表后连续两次 `capabilities{refresh:true}` 都报告未装载，`selftest.tool.failed` 含 `egress` 与 `dns`；
-  - tool 身份连 `127.0.0.1:53` 与经 NAT 改写的 `127.0.0.11:53`（模拟 Docker 的内置解析器）都被拒，harness 身份能连上同一个解析器（证明 NAT 路径确实可用）；
-  - `kill_all` 冻结 tool 账户后的刷新保留上一次的报告。
+  - tool 身份连 `127.0.0.1:53`、`127.0.0.1:853`、经 NAT 改写的 `127.0.0.11:53`（模拟 Docker 的内置解析器）以及解析器自己的随机端口都被拒，harness 身份能连上同一个解析器的两个端口（证明 NAT 路径确实可用）；
+  - `kill_all` 冻结 tool 账户后的刷新保留上一次的报告；冻结期间删表，harness 的检查照样撤回声称（`a_frozen_tool_account_does_not_skip_the_harness_check`）。
 
 **与姿态的关系**（T07 按握手结果计算）：`egress_filter.installed` 且已回读确认 → `EgressControl::Enforced`；否则出网代理在运行 → `Cooperative`；代理也不在 → `None`。
 

@@ -37,15 +37,23 @@ const MAX_OUTPUT: usize = 64 * 1024;
 const NOT_ADMITTED: [&str; 2] = ["H4", "H12"];
 
 /// Run the selfcheck for both identities against the startup report and
-/// return the report with the selftest applied. `None` when a selfcheck
-/// was not admitted (H4, H12): no new information, so the caller keeps the
-/// last report instead of withdrawing every capability (#157 review).
+/// return the report with the selftest applied. An identity whose
+/// selfcheck was not admitted (H4, H12) learns nothing and keeps its result
+/// from `previous`; the other is checked as usual (#157 re-review: a frozen
+/// tool account used to skip the harness's check too). `None` when
+/// neither was admitted: the caller keeps the last report.
 pub(super) async fn run(
     state: &Arc<HelperState>,
     base: &HelperCapabilities,
+    previous: &SelftestReport,
 ) -> Option<HelperCapabilities> {
-    let tool = identity(state, base, Account::Tool, TOOL_PROFILE).await?;
-    let harness = identity(state, base, Account::Harness, HARNESS_PROFILE).await?;
+    let tool = identity(state, base, Account::Tool, TOOL_PROFILE).await;
+    let harness = identity(state, base, Account::Harness, HARNESS_PROFILE).await;
+    if tool.is_none() && harness.is_none() {
+        return None;
+    }
+    let tool = tool.unwrap_or_else(|| previous.tool.clone());
+    let harness = harness.unwrap_or_else(|| previous.harness.clone());
     let mut caps = base.clone();
     selfcheck::apply(&mut caps, SelftestReport { tool, harness });
     Some(caps)
