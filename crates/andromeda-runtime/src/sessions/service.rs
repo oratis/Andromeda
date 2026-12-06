@@ -2766,6 +2766,7 @@ impl SessionService {
         Some(CallDetails {
             reasons: verdict.reasons.clone(),
             taint_sources: state.taint.sources().to_vec(),
+            taint_dropped: state.taint.dropped(),
             session_origin: state.envelope.origin.clone(),
             envelope_mode: state.envelope.mode,
             confirms_session_grants,

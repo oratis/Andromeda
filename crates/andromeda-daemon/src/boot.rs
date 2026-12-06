@@ -1296,10 +1296,13 @@ impl Booted {
     }
 
     /// One round of maintenance: the sessions' (T03 §4.9.4: expiry, idle
-    /// subagents, retention, the audit and the ledger), then the approvals'
-    /// expiry and retention (F04 §5.2). Each part runs whatever the others
-    /// did; failures are logged. [`Booted::serve`] runs it every
-    /// [`MAINTAIN_EVERY`].
+    /// subagents, retention, the audit and the ledger), then the approvals':
+    /// expiry, the cancellation of what can never be decided or used again
+    /// (`ApprovalBroker::cancel_stale`: the items of sessions no longer
+    /// open, which `session_closed` missed, and calls asked under another
+    /// generation or posture), and retention (F04 §5.2). Each part runs
+    /// whatever the others did; failures are logged. [`Booted::serve`] runs
+    /// it every [`MAINTAIN_EVERY`].
     pub async fn maintain(&self, now: DateTime<Utc>) {
         self.maintainer().run(now).await;
     }
@@ -1308,6 +1311,7 @@ impl Booted {
         Maintainer {
             sessions: self.session_service.clone(),
             approvals: self.approvals.clone(),
+            context: Arc::clone(&self.context),
         }
     }
 
@@ -1422,6 +1426,8 @@ impl Booted {
 struct Maintainer {
     sessions: Option<SessionService>,
     approvals: crate::approvals::ApprovalBroker,
+    /// The generation and posture now in force.
+    context: Arc<crate::kernel::BootContext>,
 }
 
 impl Maintainer {
@@ -1437,6 +1443,23 @@ impl Maintainer {
         }
         if let Err(e) = self.approvals.expire(now, false).await {
             tracing::warn!(error = %e, "overdue approvals could not be expired");
+        }
+        // Which sessions are open is the session service's to say: without
+        // it, nothing is cancelled for that.
+        if let Some(sessions) = &self.sessions {
+            let snap = andromeda_runtime::sessions::KernelContext::snapshot(&*self.context);
+            if let Err(e) = self
+                .approvals
+                .cancel_stale(
+                    |id| sessions.is_open(id),
+                    snap.generation,
+                    &snap.posture_digest,
+                    now,
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "stale approvals could not be cancelled");
+            }
         }
         if let Err(e) = self.approvals.retain(now).await {
             tracing::warn!(error = %e, "finished approvals could not be retained");

@@ -265,6 +265,7 @@ andromeda: 已阻断 bash —— 待确认事项 0b6f2c1e 被操作员拒绝。�
   "details": {
     "reasons": [{"code":"needs_confirmation","message":"出网目标 github.com:443 不在白名单内"}],
     "taint_sources": [{"kind":"web","reference":"https://example.com/post","call":"…","at":"2026-12-03T15:01:12Z"}],
+    "taint_dropped": 0,
     "session_origin": {"origin":"interactive"}, "envelope_mode": "auto", "confirms_session_grants": false,
     "ask_stats": {"window_seconds": 3600, "asked": 3, "denied": 1}},
   "challenge": null
@@ -286,6 +287,7 @@ files, effects, why, taint_sources, ask_stats}`，其中 `files`、`effects`、`
 | `consumed_at` | 批准被一次放行用掉的时间；用掉之后永不再当作 `approved` 交给 T02 |
 | `cancel_cause` | `session_closed`、`change_withdrawn`、`change_superseded`、`replaced`、`generation_changed`、`posture_changed`、`abandoned`（`POST …/cancel`：等待它的一方放弃了，例如 `gate pre` 超时，T04-10 第二部分） |
 | `challenge` | 启用签名批准时为 `{"nonce":"…","expires_at_ms":…}`，否则 `null` |
+| `details.taint_dropped` | 会话没有保留的污点来源个数：会话最多保留 64 个来源（T01 `TaintState`），之后的只计数、不保留，而被丢掉的恰是最新的。非零时界面在来源列表后注明“另有 N 个没有保留”，不能让审批人以为列表是全的（#298 评审，ADR 0007） |
 
 `details` 全部由内核从类型化数据生成；harness 能影响的只有 `summary`、`title`、`rationale` 三个标注为不可信的字段。
 
@@ -405,12 +407,15 @@ sha256 就变，`apply` 的 `expected_digest` 对不上；基础代际变了，�
 
 | 事件 | `principal` | `summary` 示例 | `data` |
 |---|---|---|---|
-| `approval.requested` | 提出者（harness） | `0b6f2c1e execute: git push origin main` | `{"approval","kind","digest_kind","digest","risk","reason_codes","tainted","taint_kinds","scopes","generation","expires_at"}` |
+| `approval.requested` | 提出者（harness） | `0b6f2c1e execute: /usr/bin/git push origin main` | `{"approval","kind","digest_kind","digest","risk","reason_codes","tainted","taint_kinds","taint_dropped","scopes","generation","expires_at"}` |
 | `approval.decided` | operator / host | `0b6f2c1e approve（once）` | `{"approval","decision","scope","digest","surface","uid","listener","signed":null 或 {"approver","key_id"},"note"}` |
 | `approval.expired` | kernel | `0b6f2c1e expired` | `{"approval","created_at","expires_at","late"}` |
 | `approval.cancelled`（待登记） | kernel | `0b6f2c1e cancelled（replaced）` | `{"approval","cause","replaced_by"}` |
 | `approver.added`、`approver.revoked`（待登记，M5） | operator / host | `approver alice-phone` | `{"approver","key_id","label"}` |
 
+`approval.requested` 的摘要写第一个动作的种类与主要目标：程序的完整路径与参数、主机（给了端口才带端口）、文件路径（移动为“源 -> 目标”）、包管理器、操作与包名、键；
+多个动作时加 `(+N more)`。目标至多 120 个字符，截断处以 `…` 标明；控制字符与隐藏或重排文本的字符（双向控制符、零宽字符等，同 §3.2 第 4 条）转义为 `\u{…}`（#298 评审）。
+`taint_kinds` 是各种来源各一次，按出现顺序；会话有没保留的来源时末尾加 `unknown`（它们的种类已无从得知），个数见 `taint_dropped`。
 因批准而放行时，`call.authorized` 的 `data.approval` 指向事项（T03 §4.4.1）；冷却拒绝时其 `reason_codes` 为 `approval_denied`，被拒事项的 ID 写在原因说明里。
 在 `approval.cancelled` 登记进 00 §7 之前，取消写成 `approval.expired` 且 `data.cause` 为取消原因。
 
