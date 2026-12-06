@@ -148,6 +148,7 @@ profiles = ["cli"]
   - 只有脚本退出 0、且报告里恰好一条记录、是该编号的 `ok`，才算通过（退出 0）。空脚本、提前 `exit 0`、用错编号、多一条记录、有 `fail`、报告里有坏行，都以 1 退出。
   - 脚本调用了 `report_skip` 时以 3 退出：跳过从来不算通过。
 - 首版所有门都是 `enforced = false`；各门在实现它的 PR（T17-8、T17-10 等）里置真。
+  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查在 Containerfile 的 `lisa-build` 阶段，构建步骤旁的注释点名它）。T17-8 余下的 G-A1、G-A2、G-D1–G-D3、G-S1 要经 `andromedad` 与 LISA 的整条链路，等对应模块接上后再置真。
 
 ### 4.3 模拟的模型上游
 
