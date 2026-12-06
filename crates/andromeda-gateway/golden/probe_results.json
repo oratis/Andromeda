@@ -1,0 +1,29 @@
+[
+  {
+    "provider": "anthropic",
+    "ok": true,
+    "http_status": 200,
+    "latency_ms": 212,
+    "checked_at": "2026-12-03T15:02:12Z",
+    "model": "claude-a",
+    "model_listed": true,
+    "models_sample": [
+      "claude-a",
+      "claude-b"
+    ],
+    "error": null
+  },
+  {
+    "provider": "openrouter",
+    "ok": false,
+    "http_status": 401,
+    "latency_ms": 80,
+    "checked_at": "2026-12-03T15:02:12Z",
+    "model": null,
+    "model_listed": null,
+    "error": {
+      "kind": "auth_failed",
+      "message": "the provider answered HTTP 401"
+    }
+  }
+]

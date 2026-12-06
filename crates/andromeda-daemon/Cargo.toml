@@ -35,6 +35,9 @@ chrono.workspace = true
 clap.workspace = true
 # The single-instance lock on `kernel/.lock` (startup step 3). Already locked.
 fs4.workspace = true
+# The `/v2/exec` NDJSON body (`src/exec.rs`); already locked through axum
+# and the gateway, so this adds no lockfile entry.
+http-body = "1.0.1"
 # Buffers request bodies under the per-endpoint limit (`src/endpoints.rs`).
 # Already locked through axum, so this adds no lockfile entry.
 http-body-util = "0.1.3"

@@ -68,6 +68,7 @@ fn the_registry_is_locked() {
         ("harness_unsandboxed", Severity::Security),
         ("landlock_abi_limited", Severity::Hint),
         ("landlock_unavailable", Severity::Security),
+        ("lisa_web_loopback_trusted", Severity::Security),
         ("no_machine_boundary", Severity::Security),
         ("no_privileged_helper", Severity::Security),
         ("package_channel_detection_only", Severity::Security),
@@ -143,6 +144,7 @@ const CASES: &[(
             "cgroup_not_delegated",
             "egress_not_enforced",
             "landlock_abi_limited",
+            "lisa_web_loopback_trusted",
         ],
     ),
     // No Landlock at all.
@@ -167,7 +169,11 @@ const CASES: &[(
         PostureKind::Disposable,
         PrincipalSeparation::Degraded,
         EgressControl::Cooperative,
-        &["egress_not_enforced", "no_privileged_helper"],
+        &[
+            "egress_not_enforced",
+            "lisa_web_loopback_trusted",
+            "no_privileged_helper",
+        ],
     ),
     // No helper and no proxy.
     (
@@ -178,7 +184,11 @@ const CASES: &[(
         PostureKind::Disposable,
         PrincipalSeparation::Degraded,
         EgressControl::None,
-        &["egress_uncontrolled", "no_privileged_helper"],
+        &[
+            "egress_uncontrolled",
+            "lisa_web_loopback_trusted",
+            "no_privileged_helper",
+        ],
     ),
     // A personal mount that Landlock hides.
     (
@@ -1376,4 +1386,53 @@ fn a_withdrawn_package_channel_is_a_reason_with_its_cause() {
     )
     .unwrap();
     assert_eq!(facts.withdrawn, Some(PackageChannelWithdrawn::Integrity));
+}
+
+/// T11 §4.11, F02: cooperative or no egress control leaves LISA's
+/// loopback-trusting web server reachable from tools; enforced egress does
+/// not.
+#[test]
+fn unenforced_egress_reports_the_loopback_trusting_lisa() {
+    let enforced = determine(&capable(), &PostureConfig::default(), now());
+    assert!(
+        !enforced
+            .posture
+            .degraded
+            .iter()
+            .any(|r| r.code == "lisa_web_loopback_trusted")
+    );
+    let mut cooperative = capable();
+    if let Some(sandbox) = cooperative.sandbox.as_mut() {
+        sandbox.egress_filter = false;
+    }
+    cooperative.egress_proxy_running = true;
+    let decision = determine(&cooperative, &PostureConfig::default(), now());
+    let codes: Vec<&str> = decision
+        .posture
+        .degraded
+        .iter()
+        .map(|r| r.code.as_str())
+        .collect();
+    assert!(codes.contains(&"egress_not_enforced"), "{codes:?}");
+    assert!(codes.contains(&"lisa_web_loopback_trusted"), "{codes:?}");
+}
+
+/// The constant follows the pinned LISA: v0.34.0 trusts the loopback (F15),
+/// and a pin that passes LD1–LD3 (`desktop_view = true`) must not be
+/// reported as trusting it. Moving the pin fails here until it is
+/// revisited.
+#[test]
+fn loopback_trust_follows_the_pinned_lisa() {
+    let lock: toml::Table = include_str!("../../../integrations/lisa/lisa.lock.toml")
+        .parse()
+        .unwrap();
+    let version = lock["lisa"]["version"].as_str().unwrap();
+    let desktop_view = lock["capabilities"]["desktop_view"].as_bool().unwrap();
+    assert_eq!(
+        version, "0.34.0",
+        "the pinned LISA changed: check whether it still trusts the loopback (T11 §4.11, \
+         §6.1) and update LISA_TRUSTS_LOOPBACK and this test"
+    );
+    // v0.34.0 fails LD1 (`desktop_view = false`) and trusts the loopback.
+    assert_eq!(andromeda_env::decide::LISA_TRUSTS_LOOPBACK, !desktop_view);
 }
