@@ -89,6 +89,11 @@ pub const REGISTRY: &[(&str, Severity, &str)] = &[
         Severity::Security,
         "Kernel, harness and tool accounts are not separate",
     ),
+    (
+        "workspace_looks_like_home",
+        Severity::Security,
+        "The workspace holds a home directory or a host root, so it counts as personal data; mount a project directory instead",
+    ),
 ];
 
 /// The registered entry for `code`.

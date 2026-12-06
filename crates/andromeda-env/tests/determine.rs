@@ -11,7 +11,8 @@ use andromeda_core::{
 };
 use andromeda_env::hostfs::FixtureSys;
 use andromeda_env::linux::mounts::{
-    DECLARED_RULE, NOT_UTF8_RULE, SHARED_FS_RULE, UNKNOWN_BIND_RULE,
+    DECLARED_RULE, NOT_UTF8_RULE, SHARED_FS_RULE, UNKNOWN_BIND_RULE, WORKSPACE_HOME_RULE,
+    declared_unhideable,
 };
 use andromeda_env::overrides::{DeployPosture, HarnessPosture, PostureConfig};
 use andromeda_env::registry::{REGISTRY, Severity, reason};
@@ -74,6 +75,7 @@ fn the_registry_is_locked() {
         ("seccomp_unavailable", Severity::Security),
         ("single_uid_platform", Severity::Security),
         ("uid_separation_unavailable", Severity::Security),
+        ("workspace_looks_like_home", Severity::Security),
     ];
     let actual: Vec<(&str, Severity)> = REGISTRY.iter().map(|(c, s, _)| (*c, *s)).collect();
     assert_eq!(actual, locked);
@@ -656,6 +658,7 @@ fn collect_declared(tree: &Tree, euid: Option<u32>, deploy: &DeployPosture) -> E
             tool_uid: Some(1000),
         },
         ours: vec!["/var/lib/andromeda".into(), "/workspace".into()],
+        workspace: vec!["/workspace".into()],
         arch: "x86_64",
         now: now(),
     };
@@ -985,6 +988,7 @@ fn collect_never_opens_serials_or_machine_ids() {
             tool_uid: None,
         },
         ours: Vec::new(),
+        workspace: Vec::new(),
         arch: "x86_64",
         now: now(),
     };
@@ -1074,4 +1078,158 @@ fn a_mount_point_that_is_not_utf8_is_never_hidden() {
             .contains(&SandboxFeature::PersonalDataHidden)
     );
     assert!(!attested(&p));
+}
+
+/// The workspace on a disk of its own (root `/`).
+const WORKSPACE_DISK_MOUNTS: &str = "36 35 0:30 / / rw - overlay overlay rw\n\
+     30 36 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n\
+     40 36 8:17 / /workspace rw - ext4 /dev/sdb1 rw\n";
+
+/// `-v /home:/workspace` with `/home` on its own partition, or a homed
+/// home at the workspace: the mount looks like ours (root `/`), but it
+/// holds a home. Personal, said so, and the workspace still works: a grant
+/// that covers it unhides it (T06 §4.11), so `PersonalDataHidden` stays.
+#[test]
+fn a_workspace_that_holds_a_home_is_personal_and_says_so() {
+    let home = container(Some(WORKSPACE_DISK_MOUNTS)).file("/workspace/alice/.ssh/id_ed25519", "k");
+    let report = collect_on(&home, Some(950));
+    let found = report.mounts.as_deref().expect("the table is known");
+    let ws = found
+        .iter()
+        .find(|m| m.mount_point == std::path::Path::new("/workspace"))
+        .unwrap();
+    assert_eq!(ws.rule, WORKSPACE_HOME_RULE);
+    let d = determine(&report, &PostureConfig::default(), now());
+    assert_eq!(d.posture.kind, PostureKind::Personal);
+    assert_eq!(d.posture.personal_mounts, [PathBuf::from("/workspace")]);
+    assert_eq!(d.explain.kind_reasons, ["personal_mounts_present"]);
+    assert_eq!(
+        codes(&report, &PostureConfig::default()),
+        ["workspace_looks_like_home"]
+    );
+    let r = &d.posture.degraded[0];
+    assert!(
+        r.message.contains("mount a project directory") && r.message.ends_with("(/workspace)"),
+        "{}",
+        r.message
+    );
+    assert!(
+        d.posture
+            .sandbox_features
+            .contains(&SandboxFeature::PersonalDataHidden)
+    );
+
+    // Waived by the operator (Ring 1): no longer personal, no reason.
+    let waived = declaring(&[], &["/workspace"]);
+    let d = determine(&report, &waived, now());
+    assert_eq!(d.posture.kind, PostureKind::Disposable);
+    assert_eq!(d.posture.degraded, Vec::new());
+    assert_eq!(d.explain.overrides_applied, ["not_personal"]);
+
+    // The same disk holding a project: ours, disposable, nothing to say.
+    let project = container(Some(WORKSPACE_DISK_MOUNTS))
+        .file("/workspace/app/.docker/Dockerfile", "FROM x")
+        .file("/workspace/app/src/main.rs", "x");
+    let report = collect_on(&project, Some(950));
+    let d = determine(&report, &PostureConfig::default(), now());
+    assert_eq!(d.posture.kind, PostureKind::Disposable);
+    assert_eq!(d.posture.degraded, Vec::new());
+}
+
+/// T04 accepts `/srv/photos/` and `/./srv`; the executor accepts only the
+/// normalized spelling, so the posture lists that one.
+#[test]
+fn declared_paths_are_listed_in_the_executor_spelling() {
+    let cfg = declaring(&["/srv/photos/", "/./srv/x", "/srv//y", "/srv/photos"], &[]);
+    let d = determine(&capable(), &cfg, now());
+    assert_eq!(
+        d.posture.personal_mounts,
+        [
+            PathBuf::from("/srv/photos"),
+            PathBuf::from("/srv/x"),
+            PathBuf::from("/srv/y")
+        ]
+    );
+    for path in &d.posture.personal_mounts {
+        let normalized = andromeda_core::normalized_absolute(path).unwrap();
+        assert_eq!(normalized.as_os_str(), path.as_os_str());
+    }
+    // Spelled otherwise, a path cannot be checked or hidden.
+    let tree = Tree::new().dir("/srv/photos");
+    for odd in ["/srv/photos/", "/srv/./photos", "srv/photos"] {
+        assert_eq!(
+            declared_unhideable(&tree.fs(), std::path::Path::new(odd)),
+            Some("is not a normalized absolute path"),
+            "{odd}"
+        );
+    }
+    assert_eq!(
+        declared_unhideable(&tree.fs(), std::path::Path::new("/srv/photos")),
+        None
+    );
+}
+
+/// What T06 cannot open it cannot hide: the actual attestation would lack
+/// `PersonalDataHidden`, so the posture must not claim it (T02 then refuses
+/// L2 up front instead of the executor killing it with a mismatch).
+#[test]
+fn a_declared_path_that_cannot_be_hidden_withholds_personal_data_hidden() {
+    let deploy = |path: &str| DeployPosture {
+        personal_mounts: vec![path.into()],
+        ..DeployPosture::default()
+    };
+    // Present and plain: hidden, nothing degraded.
+    let tree = container(Some(CONTAINER_MOUNTS)).dir("/srv/photos/2024");
+    let report = collect_declared(&tree, Some(950), &deploy("/srv/photos/"));
+    assert_eq!(report.declared_unhideable, Vec::<PathBuf>::new());
+    let d = determine(&report, &declaring(&["/srv/photos/"], &[]), now());
+    assert!(
+        d.posture
+            .sandbox_features
+            .contains(&SandboxFeature::PersonalDataHidden)
+    );
+    assert_eq!(d.posture.degraded, Vec::new());
+
+    // Missing, and Fedora Silverblue's `/home -> var/home` on the way.
+    let missing = container(Some(CONTAINER_MOUNTS));
+    let silverblue = container(Some(CONTAINER_MOUNTS)).dir("/var/home/alice/Photos");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("var/home", silverblue.path().join("home")).unwrap();
+    for (tree, path, why) in [
+        (
+            &missing,
+            "/srv/photos",
+            "does not exist or cannot be checked",
+        ),
+        (
+            &silverblue,
+            "/home/alice/Photos",
+            "has a symlink on the way",
+        ),
+    ] {
+        let report = collect_declared(tree, Some(950), &deploy(path));
+        assert_eq!(report.declared_unhideable, [PathBuf::from(path)], "{path}");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains(&format!("declared personal path {path} {why}"))),
+            "{path}: {:?}",
+            report.notes
+        );
+        assert!(report.digest().is_ok());
+        let d = determine(&report, &declaring(&[path], &[]), now());
+        assert_eq!(d.posture.kind, PostureKind::Personal, "{path}");
+        assert!(
+            !d.posture
+                .sandbox_features
+                .contains(&SandboxFeature::PersonalDataHidden),
+            "{path}"
+        );
+        assert_eq!(
+            codes(&report, &declaring(&[path], &[])),
+            ["personal_data_unhidden"],
+            "{path}"
+        );
+    }
 }

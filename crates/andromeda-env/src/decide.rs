@@ -11,7 +11,7 @@ use andromeda_core::{
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::linux::mounts::{personal_mounts, unhideable};
+use crate::linux::mounts::{WORKSPACE_HOME_RULE, normalized_declared, personal_mounts, unhideable};
 use crate::overrides::PostureConfig;
 use crate::registry::reason;
 use crate::report::{EnvReport, MountFinding, Platform, Signal, Suggests};
@@ -85,10 +85,10 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
     // cannot match the real one, so it can never be hidden (rule M0).
     let unhideable_mounts = found.iter().any(unhideable);
     // Declared paths count whatever the mounts, the waivers or whether the
-    // table is known (T07 §4.3.5).
-    let declared = &cfg.deploy.personal_mounts;
-    let personal: Vec<PathBuf> = personal_mounts(found, declared, &cfg.harness.not_personal);
-    if personal != personal_mounts(found, declared, &[]) {
+    // table is known (T07 §4.3.5), in the spelling the executor accepts.
+    let declared = normalized_declared(&cfg.deploy.personal_mounts);
+    let personal: Vec<PathBuf> = personal_mounts(found, &declared, &cfg.harness.not_personal);
+    if personal != personal_mounts(found, &declared, &[]) {
         overrides.push("not_personal".to_owned());
     }
 
@@ -131,20 +131,19 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
     } else {
         PrincipalSeparation::Degraded
     };
-    let egress_control = if sandbox.is_some_and(|s| s.egress_filter) {
-        EgressControl::Enforced
-    } else if report.egress_proxy_running {
-        EgressControl::Cooperative
-    } else {
-        EgressControl::None
-    };
+    let egress_control = egress_control(report);
     let mut features = sandbox.map(|s| s.features.clone()).unwrap_or_default();
     // Hidden means every personal mount is hidden (T06 §4.11). That cannot
     // be shown with the mounts unknown, with a mount known only by a
-    // replaced path, or for a personal posture that lists no mount (forced,
-    // or no provable boundary): its personal data is somewhere unlisted,
-    // so nothing is known to be hidden. T06 applies the same rule.
-    if mounts_unknown || unhideable_mounts || (kind == PostureKind::Personal && personal.is_empty())
+    // replaced path, with a declared path T06 cannot open (missing, or a
+    // symlink on the way), or for a personal posture that lists no mount
+    // (forced, or no provable boundary): its personal data is somewhere
+    // unlisted, so nothing is known to be hidden. T06 applies the same
+    // rule.
+    if mounts_unknown
+        || unhideable_mounts
+        || !report.declared_unhideable.is_empty()
+        || (kind == PostureKind::Personal && personal.is_empty())
     {
         features.remove(&SandboxFeature::PersonalDataHidden);
     }
@@ -157,6 +156,7 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
         uid_separated,
         egress_control,
     );
+    degraded.extend(workspace_looks_like_home(found, &personal));
     degraded.sort_by(|a, b| a.code.cmp(&b.code));
 
     let wanted = suggests(boundary);
@@ -187,6 +187,31 @@ pub fn determine(report: &EnvReport, cfg: &PostureConfig, now: DateTime<Utc>) ->
             overrides_applied: overrides,
         },
     }
+}
+
+fn egress_control(report: &EnvReport) -> EgressControl {
+    if report.sandbox.as_ref().is_some_and(|s| s.egress_filter) {
+        EgressControl::Enforced
+    } else if report.egress_proxy_running {
+        EgressControl::Cooperative
+    } else {
+        EgressControl::None
+    }
+}
+
+/// A workspace mount that holds a home or a host root (M5h) and that no
+/// `not_personal` waived, named in the detail.
+fn workspace_looks_like_home(
+    found: &[MountFinding],
+    personal: &[PathBuf],
+) -> Option<DegradedReason> {
+    let home_like: Vec<String> = found
+        .iter()
+        .filter(|f| f.rule == WORKSPACE_HOME_RULE && personal.contains(&f.mount_point))
+        .map(|f| f.mount_point.display().to_string())
+        .collect();
+    (!home_like.is_empty())
+        .then(|| reason("workspace_looks_like_home", Some(&home_like.join(", "))))
 }
 
 fn degraded(

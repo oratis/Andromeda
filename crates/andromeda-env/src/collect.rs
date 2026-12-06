@@ -30,6 +30,9 @@ pub struct ProbeContext<'a> {
     pub identity: IdentityFinding,
     /// `ANDROMEDA_HOME` and every spelling of the workspace (rule M5).
     pub ours: Vec<PathBuf>,
+    /// Every spelling of the workspace, also in `ours`: looked into for a
+    /// home or a host root (rule M5h).
+    pub workspace: Vec<PathBuf>,
     pub arch: &'a str,
     pub now: DateTime<Utc>,
 }
@@ -83,14 +86,26 @@ impl EnvProbe for LinuxProbe {
         let identity = confirmed_identity(ctx, &mut notes);
         let resources = cgroup::resources(ctx.fs, ctx.sys, &mut notes);
         let kernel = kernel::kernel(ctx.fs, ctx.sys, &mut notes);
+        let declared = mounts::normalized_declared(&ctx.deploy.personal_mounts);
         let mounts = mounts::mounts(
             ctx.fs,
             &mounts::MountContext {
-                declared_personal: ctx.deploy.personal_mounts.clone(),
+                declared_personal: declared.clone(),
                 ours: ctx.ours.clone(),
+                workspace: ctx.workspace.clone(),
             },
             &mut notes,
         );
+        let mut declared_unhideable = Vec::new();
+        for path in declared {
+            if let Some(why) = mounts::declared_unhideable(ctx.fs, &path) {
+                notes.push(format!(
+                    "declared personal path {} {why}; it cannot be hidden, so personal data is not known to be hidden",
+                    path.display()
+                ));
+                declared_unhideable.push(path);
+            }
+        }
         if let (Some(sandbox), Some(own)) = (ctx.sandbox, kernel.landlock_abi)
             && sandbox.landlock_abi.is_some_and(|helper| helper != own)
         {
@@ -112,6 +127,7 @@ impl EnvProbe for LinuxProbe {
             harness_attestation: ctx.harness_attestation.cloned(),
             egress_proxy_running: ctx.egress_proxy_running,
             mounts,
+            declared_unhideable,
             identity,
             notes,
         }
