@@ -193,6 +193,7 @@ impl super::ExecService {
                     killed: false,
                     stopped: false,
                     apt: true,
+                    input_turn: Arc::default(),
                     tty: false,
                 },
             );

@@ -207,7 +207,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | 连接 | 第二帧起允许的消息 | 生命周期 |
 |---|---|---|
 | 控制连接（`andromedad` 常驻 1 条） | `capabilities`、`list`、`kill_all`、`unblock`、`ping`，任意多次 | 守护进程退出即断 |
-| 进程连接（每个进程 1 条） | 第二帧必须是 `spawn` 或 `attach`，之后只有 `signal`、stdin 帧；终端模式下是 `signal`、`resize` 与 pty 帧 | 进程退出、助手发出 `exit` 后由助手关闭。客户端先断开时按 `on_disconnect`：`kill`（执行，默认）立即终止进程树（有终端时先挂断终端，§4.12.10）；`detach`（服务）保留进程，此后的输出丢弃但计数，退出状态保留 10 分钟供 `attach` 领取 |
+| 进程连接（每个进程 1 条） | 第二帧必须是 `spawn` 或 `attach`，之后只有 `signal`、stdin 帧；终端模式下是 `signal`、`resize`、`hangup` 与 pty 帧 | 进程退出、助手发出 `exit` 后由助手关闭。客户端先断开时按 `on_disconnect`：`kill`（执行，默认）立即终止进程树（有终端时先挂断终端，§4.12.10）；`detach`（服务）保留进程，此后的输出丢弃但计数，退出状态保留 10 分钟供 `attach` 领取 |
 
 每条连接的第一帧都必须是 `hello`：
 
@@ -315,6 +315,7 @@ H5 由 `ProfileSet::get` 与 `Profile::check_request` 实现：后者核对 `acc
 | `apt_done` | ← | apt 运行的最后一条消息：`{spawn_id, outcome, phase, exit_code, signal, …}`，字段见 §4.4.3 |
 | `signal` | → | `{signal, target}`：`signal` ∈ TERM INT HUP QUIT KILL USR1 USR2 STOP CONT WINCH；`target` ∈ `group`（默认：cgroup 内全部进程，无 cgroup 时为进程组）、`process`（只发给主进程） |
 | `resize` | → | `{rows, cols}`，都在 1–4096（越界按 H1 报 `invalid_request`）：只在终端模式的进程连接上，助手对主端 `TIOCSWINSZ`，内核向终端的前台进程组发 `SIGWINCH`；管道模式的连接上按 H1 报 `invalid_request` 并关闭（T06-18） |
+| `hangup` | → | 无字段：只在终端模式的进程连接上，与客户端断开时一样挂断终端（关闭主端，会话首进程收到 `SIGHUP`，`HANGUP_GRACE` 后按组 KILL），但连接保留，之后照常发 `exit`；`andromedad` 在终端的输出用完预算时发出（§4.12.10）。管道模式的连接上按 H1 报 `invalid_request` 并关闭（T06-18） |
 | `pty_written` | ← | `{bytes}`：只在终端模式的进程连接上，按发送顺序答复每个键盘输入帧（`0x06`），表示这一帧的 `bytes` 个字节已经完整写进终端（T06-18）。客户端未得到答复的输入帧至多 4 个（`PTY_INPUT_WINDOW`）；再多一个按 H1 报 `invalid_request`：助手先挂断终端（与客户端断开相同，§4.12.10），再回 `error` 并关闭。目标不读输入时终端的缓冲写满，答复就不来，客户端随之等待；助手从不丢弃输入，信号与 `resize` 不排在输入后面 |
 | `attach` / `attached` | → / ← | `{spawn_id}`：领回 `detach` 的进程，成功时回 `{spawn_id, pid, state}`，进程已退出时随后补发保留的 `exit`；已有连接附着时回 `already_attached`，不存在时回 `not_found`（这两种 `error` 之后不关闭连接） |
 | `list` / `list_ok` | → / ← | `{spawns:[{spawn_id, label, kind, account, pid, state, started_at, attached}]}`，供 T04 对账 |
@@ -1133,12 +1134,13 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 | `stopped` | 紧急停止 | `signal` |
 | `posture_changed` | 出现新的个人数据挂载，重建沙箱（§4.14） | `signal` |
 | `client_disconnected` | HTTP 客户端断开，进程被终止 | `signal` |
+| `output_limit` | 有终端的执行的输出用完 `limits.output_bytes`：终端被挂断，宽限后 KILL（§4.12.10） | 退出码或 `signal` |
 | `spawn_failed` | 启动器某步失败，或摘要不符，或实际证明不包含预测（`error.code = "attestation_mismatch"`、`step = "attestation"`，进程已被 KILL，不发 `started`） | 125 / 126 / 127；`error = {code, step, message}` |
 | `helper_lost` | 助手连接中断 | `null` |
 
 #### 4.12.7 截断与落盘
 
-- `limits.output_bytes` 是 stdout 与 stderr 合计**进入响应**的上限。达到后发一次 `truncated`，之后两路输出分别追加到 `$ANDROMEDA_HOME/cache/exec/<id>/{stdout,stderr}`。目录 0750、文件 0640，属主 `andromeda`、组 `lisa`：harness 与操作员可读，`agent` 读不到其他执行的输出。落盘文件只含截断点之后的部分。有终端的执行只有一路输出，计入同一上限，截断后追加到 `…/<id>/pty`，`truncated.spill` 为 `{"pty": …}`。
+- `limits.output_bytes` 是 stdout 与 stderr 合计**进入响应**的上限。达到后发一次 `truncated`，之后两路输出分别追加到 `$ANDROMEDA_HOME/cache/exec/<id>/{stdout,stderr}`。目录 0750、文件 0640，属主 `andromeda`、组 `lisa`：harness 与操作员可读，`agent` 读不到其他执行的输出。落盘文件只含截断点之后的部分。有终端的执行只有一路输出，计入同一上限，截断后追加到 `…/<id>/pty`，`truncated.spill` 为 `{"pty": …}`；同时挂断终端，以 `output_limit` 结束（§4.12.10）：操作员看不到的终端不再接受输入。
 - 单次执行落盘上限 `spill_max_bytes`（256 MiB），超出部分丢弃并计入 `spill_dropped_bytes`；目录在 `spill_retention_hours`（24 小时）后清理；磁盘写满时停止落盘，不影响进程。
 - 背压：响应写不出去时 `andromedad` 停止读该进程连接，进程最终阻塞在写管道上；每个执行在内存里的输出缓冲 ≤ 1 MiB。实现上，每个执行的循环从不等待客户端：事件先进一个小的待发队列，响应通道有空位时才交出一条；队列里有事件等待时不读进程连接。墙钟、宽限后的 KILL、`/signal` 转发与保活照常运行（发往助手的信号也经队列，在连接有空位时发出）。保活按“上一次交给客户端的时间”计，截断之后进程仍在打印、却没有行发出时照样发保活。客户端保持连接却 `client_stall`（120 秒，与 T10-2 的空闲超时一致）不取走任何事件时，按 `client_disconnected` 结束：断开进程连接，助手杀进程组。响应通道容量 8。
 
@@ -1189,11 +1191,13 @@ action_digest(x) = sha256_hex("andromeda.exec.v2\n" + canonical_json(x))
 ```text
 POST /v2/exec/{id}/stdin    原始字节，≤ 64 KiB（一帧）  → ExecService::input(id, Operator, bytes)
 POST /v2/exec/{id}/resize   {"rows":50,"cols":132}         → ExecService::resize(id, Operator, size)
-← 200 {"exec":…,"delivered":true,"state":"running"}（形状同 /signal）
+← 200 {"exec":…,"delivered":true,"state":"running"}（形状同 /signal；含义见下）
 ```
 
   - 主体不是 operator、执行不存在：404 `not_found`（与 `/signal` 一样不泄露存在性）；执行没有终端、输入超过 64 KiB、大小越界：400 `bad_request`；已退出且记录仍在：`delivered: false`、`state: "exited"`。
   - 与 `/signal` 走同一条队列，在进程连接建立之前到达时排队；驱动循环至多积压 16 条，再多时调用方等待，不丢弃。到助手之后由助手写进主端（§4.3.6 `resize`、`0x06` 帧）。在原始模式下 Ctrl-C 是发给程序的字节，不是 `/signal`。
+  - `/stdin` 的 `delivered: true` 表示助手已把这些字节**完整写进终端**（助手答复 `pty_written`，§4.3.6），不只是交给了助手连接；程序是否已读走不在其内（#202、#204 review）。每个执行同时只有一个 `/stdin` 在途，后来的调用按到达顺序等待，所以发往助手的未答复输入帧至多 1 个，远在助手的窗口（4 帧）之内。程序不读输入、终端缓冲写满时调用一直等待，这就是背压：CLI 在上一个调用返回前不发下一块；`/signal`、`/resize` 与墙钟不排在输入后面。执行先结束、或终端已因输出预算挂断时回 `delivered: false`（此时字节可能已部分写入，但从不乱序、从不被悄悄丢掉）；`/resize`、`/signal` 的 `delivered` 仍表示交给了执行的助手连接。
+  - 输出预算：终端的输出用完 `limits.output_bytes` 时，除了发 `truncated`、之后只落盘（§4.12.7），`andromedad` 立即向助手发 `hangup`（排在已排队的消息之前）：会话首进程收到 `SIGHUP`，`HANGUP_GRACE` 后按组 KILL，`exit.reason` 为 `output_limit`。否则 `ls -R`、`top` 把输出推过预算之后，操作员会对着一个看不见的 shell 继续输入（#204 review）。挂断之后的 `/stdin` 回 `delivered: false`，不再转发。
   - 这两条路由与 `exec -t` 不在本 crate：`andromedad` 的路由表（T04，00 §4.3）与 CLI（T10 §4.6.7）各自接入，接口写在 Track B 的接口说明里。CLI 退出时恢复终端设置并 `tcflush(TCIFLUSH)`，丢弃运行期间终端回应（标题报告、DECRQSS）留下的输入，免得落进用户的 shell。
 
 **助手与启动器一侧**（“只给 operator”由上面的 `andromedad` 强制：助手按它的信任模型，请求只来自 `andromedad`（§4.3.5 末段），对任何账户、任何档位都接受终端请求，不检查是谁要的终端；它保证的是下面的属主与转发，与请求方是谁无关）：
@@ -1218,6 +1222,7 @@ POST /v2/exec/{id}/resize   {"rows":50,"cols":132}         → ExecService::resi
 | 并发的执行按名字打开别人的 `/dev/pts/N`（同一账户也算：operator 的执行与 agent 的工具执行都是 `agent`） | 每个档位的 Landlock 都授予 `/dev/pts`，所以屏障是 DAC：从端归 root、`0600`，从不交给目标账户；`fstat` 复核属主与模式，不符即失败关闭。目标只经继承的 fd 与控制终端（`/dev/tty`）用它。代价是按名字重新打开终端的程序会坏（见上） |
 | 换行规程走到少用的内核代码 | `TIOCSETD` 被拒 |
 | 客户端离开后的残留 | 关闭主端（`SIGHUP`），宽限后按 cgroup 或进程组 KILL |
+| 输出用完预算后操作员对着看不见的终端输入 | `andromedad` 发 `hangup` 挂断终端，以 `output_limit` 结束；之后的 `/stdin` 不再转发 |
 | 键盘输入在途中丢失（粘贴的一大段中间缺一块，shell 执行的命令行与粘贴的不同） | 不丢：客户端窗口 4 帧，每帧完整写进终端后才答复 `pty_written`，目标不读时客户端等待；超出窗口的客户端被拒绝并挂断，而不是丢帧 |
 
 测试：
@@ -1226,7 +1231,9 @@ POST /v2/exec/{id}/resize   {"rows":50,"cols":132}         → ExecService::resi
 - 启动器（需要 root）：`a_terminal_becomes_the_targets_controlling_terminal`：0、1、2 是同一个 `/dev/pts` 终端，是本会话的控制终端且在前台，`/proc/self/fd` 只有 0、1、2，大小与请求一致，三个 `ioctl` 的基线与施加后的结果；`a_terminal_that_is_not_the_spawns_own_fails_closed`：fd 0 不是终端、或终端已是另一个会话（`setsid --ctty`）的控制终端时以 125、`controlling_tty` 失败，持有者的终端不受影响。
 - 助手（需要 root）：`terminals_belong_to_their_spawn_and_hang_up_with_it`：上述事实经助手再查一遍，另有从端属主 UID 0、`0600`（这里的 devpts 是 `mode=620`），按名字打开自己的终端是 `EACCES`；`resize` 到达时是 `SIGWINCH` 与新大小；键盘输入按原样到达；目标经 `/dev/tty` 写出一行、再读入一行；退出码返回；operator 式的终端（`tool` 账户、workspace 档位）与 LISA 的终端都在用时，一个并发的 `tool` 执行在 workspace 档位的 Landlock 域内（要求 Landlock 的环境里断言它已施加）先按名字打开自己新开的终端成功（Landlock 放行 `/dev/pts`），再以 `O_RDONLY`、`O_WRONLY`、`O_RDWR` 打开两者都是 `EACCES`：拒绝来自 DAC；断开后会话首进程的 `HUP` 陷阱写下标记，进程、cgroup 都不在；终端模式下的 stdin 帧、管道模式下的 pty 帧是 `bad_frame`，管道模式下的 `resize` 与带终端的 `detach` 是 `invalid_request`；结束后助手的每个线程四个 UID、GID 槽位都是 0。`terminal_input_waits_and_is_never_dropped`：不读输入的原始模式目标上，逐帧等答复时若干 KiB 之后答复停止，目标仍在运行，此时的 `TERM` 照常送达；不等答复连发 8 个 64 KiB 的帧时第 5 个被拒（`invalid_request:H1`），终端被挂断，进程、cgroup 都不在；晚读的目标收到按满窗口发出的 384 KiB，长度与 SHA-256 一致。
 - 变异核对（Linux 容器）：去掉 `fchmod` 时派生在 `pty` 步失败关闭；同时去掉复核时属主断言失败（`0o620`）；去掉窗口检查时超窗的帧被丢弃、测试等不到拒绝；先答复再写时单元测试发现已答复的字节不在终端里。
-- `ExecService`（脚本化的假后端，`tests/exec_service.rs`）：operator 的终端按请求的大小到达助手，`started.tty`、`pty` 事件、`/resize` 与 `/stdin` 依次到达、`exit.pty_bytes`、`exec.started.tty`、`exec.finished.pty_bytes`；harness 与内核的 `tty` 被拒（harness 记 `exec.rejected`），没有 `tty` 的 `tty_size` 被拒，缺省 24×80；非 operator 调 `/stdin`、`/resize` 是 404，管道执行、超长输入、越界大小是 400，结束后 `delivered: false`；终端输出超出预算时只落盘到 `pty`；`tty_size` 越界不能解码；线上形状的 golden 增加终端的 `started`、`pty`、`truncated`、`exit` 与 `/resize` 请求体。真实助手上 `ExecService` 与 `HelperBackend` 的组合未单独测试：`HelperBackend` 原样转交 `ProcessConnection`，两端分别有测试。
+- `ExecService`（脚本化的假后端，`tests/exec_service.rs`）：operator 的终端按请求的大小到达助手，`started.tty`、`pty` 事件、`/resize` 与 `/stdin` 依次到达、`exit.pty_bytes`、`exec.started.tty`、`exec.finished.pty_bytes`；harness 与内核的 `tty` 被拒（harness 记 `exec.rejected`），没有 `tty` 的 `tty_size` 被拒，缺省 24×80；非 operator 调 `/stdin`、`/resize` 是 404，管道执行、超长输入、越界大小是 400，结束后 `delivered: false`；`/stdin` 在假助手答复 `pty_written` 之后才回 `delivered: true`；不读输入的程序上（`terminal_input_is_answered_once_written`）调用一直等待，第二个调用排在后面、它的字节没有离开 `ExecService`，此时 `/resize` 与 `/signal` 照常送达，结束后两个调用都回 `delivered: false`、`state: "exited"`；终端输出超出预算时只落盘到 `pty`，并且 `hangup` 到达助手，挂断后（程序仍在运行）的 `/stdin` 回 `delivered: false` 且没有转发，`exit.reason` 与 `exec.finished` 都是 `output_limit`；`tty_size` 越界不能解码；线上形状的 golden 增加终端的 `started`、`pty`、`truncated`、`exit` 与 `/resize` 请求体，`hangup` 的 golden 与方向。
+- `ExecService` 经 `HelperBackend` 接真实助手（需要 root，`an_operator_terminal_is_closed_to_concurrent_agent_runs`）：operator 的 `tty: true` 执行（以 `tool` 账户运行）等待输入时，一个并发的 agent 工具执行（经授权的 harness 调用，workspace 档位，要求 Landlock 的环境里断言其证明含 Landlock）按名字打开自己新开的终端成功，以 `O_RDONLY`、`O_WRONLY`、`O_RDWR` 打开 operator 的终端都是 `EACCES`，看到的属主是 UID 0、`0600`；随后 operator 的一行输入 `delivered: true`，程序读到并正常退出。助手一侧的 `hangup`：同一个 `HUP` 陷阱写下标记，`exit` 照常从这条连接回来；管道模式上的 `hangup` 是 `invalid_request`。
+- 变异核对：`/stdin` 改回“交给驱动即算送达”时，不读输入的用例与预算用例都失败；去掉预算处的挂断时预算用例失败。
 
 模糊测试（T06-19）落地后，把 `0x06` 帧与 `resize` 加进它的语料。
 

@@ -107,6 +107,9 @@ pub enum ExitReason {
     Stopped,
     PostureChanged,
     ClientDisconnected,
+    /// A terminal's output used up `limits.output_bytes`: the terminal was
+    /// hung up (T06-18).
+    OutputLimit,
     SpawnFailed,
     HelperLost,
     /// Only in `exec.finished` for executions recovered from the in-flight table.
@@ -276,8 +279,10 @@ pub enum ExecState {
     Exited,
 }
 
-/// The answer of `/signal`, and of `/stdin` and `/resize` (T06-18):
-/// `delivered` means handed to the execution's helper connection.
+/// The answer of `/signal`, `/stdin` and `/resize` (T06-18). For `/signal`
+/// and `/resize`, `delivered` means handed to the execution's helper
+/// connection; for `/stdin`, that the helper wrote every byte to the
+/// terminal (`pty_written`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignalResponse {

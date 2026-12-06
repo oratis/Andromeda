@@ -63,21 +63,42 @@ struct FakeLog {
     /// Terminal input and sizes, in order (T06-18).
     input: Mutex<Vec<u8>>,
     resizes: Mutex<Vec<PtySize>>,
+    /// `hangup` messages received.
+    hangups: AtomicU64,
 }
 
-/// A terminal program: a prompt, then every line of input echoed until
-/// `exit\r`. Signals end it as for the other programs.
+/// How a fake terminal program treats its input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    /// Reads it: every frame is answered `pty_written` and echoed.
+    Reads,
+    /// Never reads it: nothing is ever answered, as when the terminal's
+    /// buffers are full.
+    Deaf,
+}
+
+/// A terminal program: `prompt`, then every line of input echoed until
+/// `exit\r`. Signals end it as for the other programs; a `hangup` is
+/// logged, and the program keeps running until a signal, as one that
+/// ignores `SIGHUP` until the helper's kill.
 async fn terminal(
     id: SpawnId,
     events: &mpsc::Sender<ProcessEvent>,
     control: &mut mpsc::Receiver<ProcessControl>,
     log: &FakeLog,
+    prompt: &[u8],
+    reader: Reader,
 ) {
-    let _ = events.send(ProcessEvent::Pty(b"$ ".to_vec())).await;
+    let _ = events.send(ProcessEvent::Pty(prompt.to_vec())).await;
     loop {
         match control.recv().await {
             Some(ProcessControl::Pty(bytes)) => {
                 log.input.lock().unwrap().extend_from_slice(&bytes);
+                if reader == Reader::Deaf {
+                    continue;
+                }
+                let len = u32::try_from(bytes.len()).unwrap();
+                let _ = events.send(ProcessEvent::PtyWritten(len)).await;
                 if bytes == b"exit\r" {
                     let _ = events.send(exit(id, Some(0), None, false)).await;
                     return;
@@ -85,6 +106,9 @@ async fn terminal(
                 let _ = events.send(ProcessEvent::Pty(bytes)).await;
             }
             Some(ProcessControl::Resize(size)) => log.resizes.lock().unwrap().push(size),
+            Some(ProcessControl::Hangup) => {
+                log.hangups.fetch_add(1, Ordering::SeqCst);
+            }
             Some(ProcessControl::Signal(signal, _)) => {
                 log.signals.lock().unwrap().push(signal);
                 let _ = events
@@ -240,13 +264,12 @@ async fn script(
             let _ = events.send(exit(id, Some(0), None, false)).await;
         }
         "stubborn" => wait_for_signal(id, &events, &mut control, &log, true).await,
-        "term" => terminal(id, &events, &mut control, &log).await,
-        // A terminal that prints past the response budget.
+        "term" => terminal(id, &events, &mut control, &log, b"$ ", Reader::Reads).await,
+        "deaf" => terminal(id, &events, &mut control, &log, b"$ ", Reader::Deaf).await,
+        // A terminal that prints past the response budget at once.
         "termbig" => {
-            for _ in 0..3 {
-                let _ = events.send(ProcessEvent::Pty(vec![b't'; 8])).await;
-            }
-            let _ = events.send(exit(id, Some(0), None, false)).await;
+            let prompt = vec![b't'; 24];
+            terminal(id, &events, &mut control, &log, &prompt, Reader::Reads).await;
         }
         _ => wait_for_signal(id, &events, &mut control, &log, false).await,
     }
@@ -2576,7 +2599,10 @@ async fn only_the_operator_gets_a_terminal() {
     assert_eq!(started, [serde_json::json!(true), serde_json::json!(false)]);
 }
 
-/// A terminal's output past the budget goes to one spill file, `pty`.
+/// A terminal's output past the budget goes to one spill file, `pty`, and
+/// the terminal is hung up there (#204 review): the operator would type
+/// into a terminal they no longer see. Input from then on is not
+/// delivered, and the exit says `output_limit`.
 #[tokio::test]
 async fn terminal_output_spills_to_one_file() {
     let w = world().await;
@@ -2587,7 +2613,35 @@ async fn terminal_output_spills_to_one_file() {
     let mut r = request(action, None);
     r.tty = true;
     let mut stream = w.service.start(ExecOrigin::Operator, r).await.unwrap();
-    let events = collect(&mut stream).await;
+    let id = stream.id;
+    let mut events = Vec::new();
+    loop {
+        let event = next_event(&mut stream).await;
+        let truncated = matches!(event, ExecEvent::Truncated { .. });
+        events.push(event);
+        if truncated {
+            break;
+        }
+    }
+    let log = Arc::clone(&w.backend.log);
+    assert!(eventually(|| log.hangups.load(Ordering::SeqCst) == 1).await);
+    // Hung up but still running (the program ignores SIGHUP until the
+    // helper's kill): the input is refused, not queued.
+    let late = w
+        .service
+        .input(id, Principal::Operator, b"ls\r".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        (late.delivered, late.state),
+        (false, andromeda_executor::api::ExecState::Running)
+    );
+    assert!(w.backend.log.input.lock().unwrap().is_empty());
+    w.service
+        .signal(id, Principal::Operator, Signal::Kill, SignalTarget::Group)
+        .await
+        .unwrap();
+    events.extend(collect(&mut stream).await);
     let shown: String = events
         .iter()
         .filter_map(|e| match e {
@@ -2610,6 +2664,75 @@ async fn terminal_output_spills_to_one_file() {
         (exit.pty_bytes, exit.spill_bytes, exit.truncated),
         (Some(24), 14, true)
     );
+    assert_eq!(exit.reason, ExitReason::OutputLimit);
+    assert_eq!(w.backend.log.hangups.load(Ordering::SeqCst), 1);
+    let finished = w.audit.events.lock().unwrap().clone();
+    let finished = finished.iter().find(|e| e.kind == "exec.finished").unwrap();
+    assert_eq!(finished.data["reason"], "output_limit");
+}
+
+/// `/stdin` answers only once the helper wrote the input to the terminal
+/// (`pty_written`; #202, #204 reviews). For a program that does not read:
+/// the call waits, the next caller waits behind it (one frame unanswered
+/// at a time), while `/resize` and `/signal` still get through; when the
+/// execution ends both calls answer `delivered: false`.
+#[tokio::test]
+async fn terminal_input_is_answered_once_written() {
+    let w = world().await;
+    let mut stream = w
+        .service
+        .start(ExecOrigin::Operator, tty_request(&w, "deaf", None))
+        .await
+        .unwrap();
+    let id = stream.id;
+    while !matches!(next_event(&mut stream).await, ExecEvent::Pty(_)) {}
+    let service = Arc::new(w.service.clone());
+    let typed = |bytes: &'static [u8]| {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move {
+            service
+                .input(id, Principal::Operator, bytes.to_vec())
+                .await
+                .unwrap()
+        })
+    };
+    let first = typed(b"first\r");
+    let log = Arc::clone(&w.backend.log);
+    assert!(eventually(|| *log.input.lock().unwrap() == b"first\r").await);
+    let second = typed(b"second\r");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!first.is_finished() && !second.is_finished());
+    // The second frame never left the service: one is unanswered.
+    assert_eq!(*w.backend.log.input.lock().unwrap(), b"first\r");
+    let size = PtySize::new(40, 120).unwrap();
+    assert!(
+        w.service
+            .resize(id, Principal::Operator, size)
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert!(eventually(|| *log.resizes.lock().unwrap() == [size]).await);
+    assert!(
+        w.service
+            .signal(id, Principal::Operator, Signal::Term, SignalTarget::Group)
+            .await
+            .unwrap()
+            .delivered
+    );
+    let exit = last_exit(&collect(&mut stream).await).clone();
+    assert_eq!(exit.signal.as_deref(), Some("TERM"));
+    for call in [first, second] {
+        let answer = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (answer.delivered, answer.state),
+            (false, andromeda_executor::api::ExecState::Exited)
+        );
+    }
+    assert_eq!(*w.backend.log.input.lock().unwrap(), b"first\r");
 }
 
 /// `tty_size` decodes only with rows and cols in 1..=4096.

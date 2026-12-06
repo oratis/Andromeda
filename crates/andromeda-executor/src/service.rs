@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::api::{
@@ -252,8 +252,11 @@ struct InflightFile {
 #[derive(Debug)]
 enum Control {
     Signal(Signal, SignalTarget),
-    /// Keyboard input for the terminal (T06-18).
-    Input(Vec<u8>),
+    /// Keyboard input for the terminal (T06-18), answered once the helper
+    /// wrote it to the terminal in full (`pty_written`). Dropped
+    /// unanswered when the execution ends first or its terminal was hung
+    /// up.
+    Input(Vec<u8>, oneshot::Sender<()>),
     /// A new terminal size.
     Resize(PtySize),
 }
@@ -275,6 +278,9 @@ struct Running {
     apt: bool,
     /// The execution has a terminal (operator, `tty: true`).
     tty: bool,
+    /// Held by the one `/stdin` call in flight (T06-18): the next waits,
+    /// so input reaches the helper in order and one frame at a time.
+    input_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct Inner {
@@ -809,6 +815,7 @@ impl ExecService {
                     stopped: false,
                     apt: false,
                     tty: tty.is_some(),
+                    input_turn: Arc::default(),
                 },
             );
             Reservation {
@@ -1018,6 +1025,13 @@ impl ExecService {
     /// terminal of an operator execution, at most [`MAX_INPUT_BYTES`]. Only
     /// the operator; anything else is `not_found`, as for `/signal`.
     ///
+    /// Answers once the helper wrote all of `bytes` to the terminal
+    /// (`delivered: true`), which waits while the program does not read
+    /// its input; one call at a time per execution, in arrival order.
+    /// `delivered: false` when the execution ended first, or its terminal
+    /// was hung up for the output budget: the bytes may then be partly
+    /// written, never reordered.
+    ///
     /// # Errors
     /// [`ExecError::NotFound`]; [`ExecError::BadRequest`] when the
     /// execution has no terminal or `bytes` is too long.
@@ -1032,7 +1046,23 @@ impl ExecService {
                 "at most {MAX_INPUT_BYTES} bytes of input per request"
             )));
         }
-        self.terminal_control(id, by, Control::Input(bytes)).await
+        let (control, turn) = match self.terminal(id, by)? {
+            Ok(found) => found,
+            Err(exited) => return Ok(exited),
+        };
+        let _turn = turn.lock().await;
+        let (written, answer) = oneshot::channel();
+        let delivered = match control {
+            Some(control) => {
+                control.send(Control::Input(bytes, written)).await.is_ok() && answer.await.is_ok()
+            }
+            None => false,
+        };
+        Ok(SignalResponse {
+            exec: id,
+            delivered,
+            state: self.state(id),
+        })
     }
 
     /// `POST /v2/exec/{id}/resize` (T06-18): a new size for the terminal of
@@ -1047,37 +1077,12 @@ impl ExecService {
         size: PtySize,
     ) -> Result<SignalResponse, ExecError> {
         PtySize::new(size.rows, size.cols).map_err(|e| ExecError::BadRequest(e.to_string()))?;
-        self.terminal_control(id, by, Control::Resize(size)).await
-    }
-
-    async fn terminal_control(
-        &self,
-        id: ExecId,
-        by: Principal,
-        message: Control,
-    ) -> Result<SignalResponse, ExecError> {
-        let control = {
-            let running = lock(&self.inner.running);
-            let entry = running.get(&id).ok_or(ExecError::NotFound)?;
-            if by != Principal::Operator || entry.principal != Principal::Operator {
-                return Err(ExecError::NotFound);
-            }
-            if !entry.tty {
-                return Err(ExecError::BadRequest(
-                    "the execution has no terminal".into(),
-                ));
-            }
-            if entry.exited {
-                return Ok(SignalResponse {
-                    exec: id,
-                    delivered: false,
-                    state: ExecState::Exited,
-                });
-            }
-            entry.control.clone()
+        let control = match self.terminal(id, by)? {
+            Ok((control, _)) => control,
+            Err(exited) => return Ok(exited),
         };
         let delivered = match control {
-            Some(control) => control.send(message).await.is_ok(),
+            Some(control) => control.send(Control::Resize(size)).await.is_ok(),
             None => false,
         };
         Ok(SignalResponse {
@@ -1085,6 +1090,45 @@ impl ExecService {
             delivered,
             state: ExecState::Running,
         })
+    }
+
+    /// The driver and input turn of a running operator execution with a
+    /// terminal; `Err` carries the answer for one that already exited.
+    #[allow(clippy::type_complexity)]
+    fn terminal(
+        &self,
+        id: ExecId,
+        by: Principal,
+    ) -> Result<
+        Result<(Option<mpsc::Sender<Control>>, Arc<tokio::sync::Mutex<()>>), SignalResponse>,
+        ExecError,
+    > {
+        let running = lock(&self.inner.running);
+        let entry = running.get(&id).ok_or(ExecError::NotFound)?;
+        if by != Principal::Operator || entry.principal != Principal::Operator {
+            return Err(ExecError::NotFound);
+        }
+        if !entry.tty {
+            return Err(ExecError::BadRequest(
+                "the execution has no terminal".into(),
+            ));
+        }
+        if entry.exited {
+            return Ok(Err(SignalResponse {
+                exec: id,
+                delivered: false,
+                state: ExecState::Exited,
+            }));
+        }
+        Ok(Ok((entry.control.clone(), Arc::clone(&entry.input_turn))))
+    }
+
+    /// `exited` once the execution's record says so (or is gone).
+    fn state(&self, id: ExecId) -> ExecState {
+        match lock(&self.inner.running).get(&id) {
+            Some(entry) if !entry.exited => ExecState::Running,
+            _ => ExecState::Exited,
+        }
     }
 
     /// Emergency stop (T06 §4.12.8): mark running executions `stopped`, then
@@ -1283,20 +1327,17 @@ impl Outbox {
 }
 
 /// The exit reason of a process that exited on its own terms.
-fn exit_reason(
-    inner: &Inner,
-    id: ExecId,
-    timed_out: bool,
-    exit: &crate::proto::Exit,
-) -> ExitReason {
+fn exit_reason(inner: &Inner, id: ExecId, flow: &Flow, exit: &crate::proto::Exit) -> ExitReason {
     let (killed, stopped) = lock(&inner.running)
         .get(&id)
         .map(|r| (r.killed, r.stopped))
         .unwrap_or_default();
     if stopped {
         ExitReason::Stopped
-    } else if timed_out || exit.backstop {
+    } else if flow.timed_out || exit.backstop {
         ExitReason::Timeout
+    } else if flow.hangup != Hangup::No {
+        ExitReason::OutputLimit
     } else if exit.oom_kill {
         ExitReason::Oom
     } else if killed {
@@ -1310,6 +1351,16 @@ fn exit_reason(
     }
 }
 
+/// A terminal's hangup for the output budget (T06-18): an operator who
+/// can no longer see the terminal must not go on typing into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hangup {
+    No,
+    /// The budget is used up; `hangup` goes to the helper next.
+    Due,
+    Sent,
+}
+
 /// Mutable state of one execution's loop.
 struct Flow {
     outbox: Outbox,
@@ -1319,6 +1370,10 @@ struct Flow {
     seq: u64,
     pid: u32,
     timed_out: bool,
+    /// The callers of `/stdin` whose input went to the helper, oldest
+    /// first: each `pty_written` answers the oldest.
+    written: VecDeque<oneshot::Sender<()>>,
+    hangup: Hangup,
 }
 
 impl Flow {
@@ -1339,6 +1394,12 @@ impl Flow {
                 streamed_bytes: self.budget.streamed(),
                 spill: self.budget.spill_paths(),
             });
+            // The rest of a terminal's output only goes to the spill
+            // file: the operator types blind from here, so the terminal
+            // is hung up (`output_limit`).
+            if stream == Stream::Pty && self.hangup == Hangup::No {
+                self.hangup = Hangup::Due;
+            }
         }
     }
 }
@@ -1500,10 +1561,15 @@ async fn on_process_event(
         // Only a connection with a terminal carries these (the codec
         // refuses them on any other).
         ProcessEvent::Pty(bytes) => flow.output(Stream::Pty, &bytes, id),
-        ProcessEvent::PtyWritten(_) => {}
+        // The oldest input sent was written in full: its caller hears so.
+        ProcessEvent::PtyWritten(_) => {
+            if let Some(caller) = flow.written.pop_front() {
+                let _ = caller.send(());
+            }
+        }
         ProcessEvent::Exit(exit) => {
             return Some(Outcome {
-                reason: exit_reason(inner, id, flow.timed_out, &exit),
+                reason: exit_reason(inner, id, flow, &exit),
                 exit_code: exit.exit_code,
                 signal: exit.signal.clone(),
                 usage: (
@@ -1641,6 +1707,12 @@ async fn supervise(
                 if let Some(outcome) = on_process_event(inner, job, flow, event, &launch_digest, spawn_started).await {
                     break outcome;
                 }
+                // Ahead of anything queued: the operator no longer sees
+                // what the input would do.
+                if flow.hangup == Hangup::Due {
+                    flow.hangup = Hangup::Sent;
+                    control.push_front(ProcessControl::Hangup);
+                }
             }
             permit = conn.control.reserve(), if !control.is_empty() => match permit {
                 Ok(permit) => {
@@ -1652,13 +1724,21 @@ async fn supervise(
             },
             // Bounded: input waits in the channel (and its sender with it)
             // while the helper connection is busy.
-            Some(message) = signals.recv(), if control.len() < CONTROL_BACKLOG => {
-                control.push_back(match message {
-                    Control::Signal(signal, target) => ProcessControl::Signal(signal, target),
-                    Control::Input(bytes) => ProcessControl::Pty(bytes),
-                    Control::Resize(size) => ProcessControl::Resize(size),
-                });
-            }
+            Some(message) = signals.recv(), if control.len() < CONTROL_BACKLOG => match message {
+                Control::Signal(signal, target) => {
+                    control.push_back(ProcessControl::Signal(signal, target));
+                }
+                // One `/stdin` at a time (`Running::input_turn`), so at
+                // most one frame is unanswered, well within the helper's
+                // window. After the hangup it is answered `false` here.
+                Control::Input(bytes, caller) => {
+                    if flow.hangup == Hangup::No {
+                        flow.written.push_back(caller);
+                        control.push_back(ProcessControl::Pty(bytes));
+                    }
+                }
+                Control::Resize(size) => control.push_back(ProcessControl::Resize(size)),
+            },
             () = &mut wall, if !flow.timed_out => {
                 flow.timed_out = true;
                 control.push_back(ProcessControl::Signal(Signal::Term, SignalTarget::Group));
@@ -1797,6 +1877,8 @@ async fn drive(
         seq: 0,
         pid: 0,
         timed_out: false,
+        written: VecDeque::new(),
+        hangup: Hangup::No,
     };
     flow.outbox.push(ExecEvent::Accepted {
         exec: id,
