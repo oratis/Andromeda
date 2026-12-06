@@ -1,13 +1,21 @@
-//! Host environment probing. Reports omit serial numbers and stable device identifiers.
+//! Host environment probing and the machine posture (T07). Reports omit
+//! serial numbers and stable device identifiers.
+//!
+//! `probe_host` and `HardwareReport` are the v0.1 hardware probe, kept until
+//! `andromeda doctor --probe` (T10) replaces `andromeda hardware probe`; the
+//! posture modules below do not use them.
 
 pub mod footprint;
+mod hardware;
+pub mod hostfs;
+pub mod linux;
 mod probe;
-mod report;
+pub mod report;
 
-pub use probe::{ProbeError, probe_host};
-pub use report::{
+pub use hardware::{
     BootInfo, CpuInfo, DeviceInfo, HardwareIdentity, HardwareReport, MemoryInfo, OsFamily,
 };
+pub use probe::{ProbeError, probe_host};
 
 #[cfg(test)]
 mod report_compatibility {

@@ -1,0 +1,8 @@
+schema = 1
+name = "fault_rate_limited"
+description = "Every request is rate limited"
+
+[[turn]]
+[turn.respond]
+status = 429
+retry_after_seconds = 2

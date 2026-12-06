@@ -1,0 +1,9 @@
+schema = 1
+name = "fault_disconnect"
+description = "The stream breaks after 64 bytes"
+
+[[turn]]
+[turn.respond]
+text = "This answer never finishes because the connection drops."
+fault = "disconnect_after_bytes"
+fault_bytes = 64
