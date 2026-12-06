@@ -106,8 +106,12 @@ impl BrokerConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChangeApprovalRequest {
     pub change: ChangeId,
-    /// The proposing harness session; `None` for the kernel's own changes
-    /// (a drift revert, T08-13). An operator's changes never ask.
+    /// Who proposed it, as `approval.requested` records it: the harness,
+    /// an operator (asked when principal separation is degraded, T02
+    /// §4.10 row 3), or the kernel for its own changes.
+    pub proposer: Principal,
+    /// The proposing harness session; `None` for an operator's changes and
+    /// the kernel's own (a drift revert, T08-13).
     pub session: Option<SessionId>,
     pub base_generation: GenerationId,
     /// The change's `title`: the harness's words, shown as untrusted.
@@ -118,12 +122,13 @@ pub struct ChangeApprovalRequest {
     pub reason_codes: Vec<String>,
     pub tainted: bool,
     /// F04 §5.1's change details (`proposer`, `base_generation`, `title`,
-    /// `rationale`, `classification`, `operations`, `effects`, `why`,
-    /// `taint_sources`); `ask_stats` is added here.
+    /// `rationale`, `classification`, `operations`, `files`, `effects`,
+    /// `warnings`, `why`, `taint_sources`); `ask_stats` is added here.
     pub details: Value,
 }
 
-/// Where `approval.*` records go (the T03 audit log in production).
+/// Where `approval.*` and `change.*` records go (the T03 audit log in
+/// production).
 pub trait ApprovalAudit: Send + Sync + 'static {
     /// Write one record (synced); its sequence.
     ///
@@ -132,13 +137,17 @@ pub trait ApprovalAudit: Send + Sync + 'static {
     fn record(&self, event: AuditEntry) -> PortFuture<'_, Result<u64, String>>;
 }
 
-/// One `approval.*` record.
+/// One `approval.*` or `change.*` record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuditEntry {
     pub kind: &'static str,
     pub principal: Principal,
     pub session: Option<SessionId>,
     pub call: Option<CallId>,
+    /// The change concerned: a change's item, or a `change.*` record.
+    pub change: Option<ChangeId>,
+    /// The generation a change made (`change.applied`).
+    pub generation: Option<GenerationId>,
     pub summary: String,
     pub data: Value,
 }
@@ -149,6 +158,8 @@ impl ApprovalAudit for andromeda_runtime::AuditLog {
             let mut event = andromeda_runtime::AuditEvent::new(e.kind, e.principal, e.summary);
             event.session = e.session;
             event.call = e.call;
+            event.change = e.change;
+            event.generation = e.generation;
             event.data = e.data;
             self.append(event, andromeda_runtime::Durability::Sync, Utc::now())
                 .await
@@ -383,12 +394,12 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<(), String> {
 
 /// A file written in place, but its directory not synced: after a crash
 /// it may be the old one again.
-struct Unsynced(String);
+pub(crate) struct Unsynced(pub(crate) String);
 
 /// Temporary file (0600), fsync, rename, directory fsync. `Err`: nothing
 /// was placed, the old content stands. `Ok(Err(Unsynced))`: the new
 /// content is in place, only the directory fsync failed.
-fn place(dir: &Path, name: &str, bytes: &[u8]) -> Result<Result<(), Unsynced>, String> {
+pub(crate) fn place(dir: &Path, name: &str, bytes: &[u8]) -> Result<Result<(), Unsynced>, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
     let written = fs::OpenOptions::new()
@@ -722,6 +733,8 @@ impl ApprovalBroker {
             principal: Principal::Harness,
             session: item.session,
             call: item.call,
+            change: None,
+            generation: None,
             summary: format!("{} approval requested", item.short()),
             data: json!({"approval": item.id, "kind": item.kind, "digest_kind": item.digest_kind,
                          "digest": item.digest, "risk": item.risk, "reason_codes": item.reason_codes,
@@ -830,6 +843,7 @@ impl ApprovalBroker {
                 message: "too many approvals are waiting for a person".into(),
             });
         }
+        let proposer = req.proposer;
         let mut item = Self::new_change_item(req, expires_at, now);
         if let Some(d) = item.details.as_object_mut() {
             d.insert(
@@ -842,13 +856,11 @@ impl ApprovalBroker {
         }
         let entry = AuditEntry {
             kind: "approval.requested",
-            principal: if item.session.is_some() {
-                Principal::Harness
-            } else {
-                Principal::Kernel
-            },
+            principal: proposer,
             session: item.session,
             call: None,
+            change: item.change,
+            generation: None,
             summary: format!("{} approval requested for a change", item.short()),
             data: json!({"approval": item.id, "kind": item.kind, "change": item.change,
                          "digest_kind": item.digest_kind, "digest": item.digest,
@@ -959,6 +971,8 @@ impl ApprovalBroker {
             principal: d.by.principal,
             session: new.session,
             call: new.call,
+            change: new.change,
+            generation: None,
             summary: format!(
                 "{} {}{}",
                 new.short(),
@@ -997,6 +1011,8 @@ impl ApprovalBroker {
             principal: Principal::Kernel,
             session: new.session,
             call: new.call,
+            change: new.change,
+            generation: None,
             summary: format!("{} cancelled ({cause})", new.short()),
             data: json!({"approval": new.id, "cause": cause, "replaced_by": replaced_by}),
         };
@@ -1071,6 +1087,8 @@ impl ApprovalBroker {
                 principal: Principal::Kernel,
                 session: new.session,
                 call: new.call,
+                change: new.change,
+                generation: None,
                 summary: format!("{} expired", new.short()),
                 data: json!({"approval": new.id, "created_at": new.created_at,
                              "expires_at": new.expires_at, "late": late}),
@@ -1122,6 +1140,28 @@ impl ApprovalBroker {
         Ok(gone)
     }
 
+    /// Set `consumed_at` to `now`, once (F04 §5.2); idempotent. No audit
+    /// record of its own: the record of the use names the approval
+    /// (`call.authorized` for a call; `change.applied`, written first, for
+    /// a change). Under `writes`, like every change: each revision is used
+    /// once, and a cancellation and a consumption never overwrite each
+    /// other.
+    ///
+    /// # Errors
+    /// The item is unknown or could not be stored.
+    pub async fn consume_at(&self, id: ApprovalId, now: DateTime<Utc>) -> Result<(), String> {
+        let _w = self.inner.writes.lock().await;
+        let Some(item) = self.get(id) else {
+            return Err(format!("approval {id} not found"));
+        };
+        if item.state != State::Approved || item.consumed_at.is_some() {
+            return Ok(());
+        }
+        let mut new = item;
+        new.consumed_at = Some(now);
+        self.store(new).map(|_| ())
+    }
+
     /// Wait until `id` is no longer pending, or `max` passes; its item.
     pub async fn wait(&self, id: ApprovalId, max: std::time::Duration) -> Option<Approval> {
         let mut rx = self.rev();
@@ -1150,22 +1190,8 @@ impl ApprovalPort for ApprovalBroker {
         self.get(id).map(|a| a.facts())
     }
 
-    /// Set `consumed_at` once (F04 §5.2); idempotent. No audit record of
-    /// its own: `call.authorized` names the approval. Under `writes`, like
-    /// every change: each revision is used once, and a cancellation and a
-    /// consumption never overwrite each other.
+    /// [`ApprovalBroker::consume_at`] now.
     fn consume(&self, id: ApprovalId) -> PortFuture<'_, Result<(), String>> {
-        Box::pin(async move {
-            let _w = self.inner.writes.lock().await;
-            let Some(item) = self.get(id) else {
-                return Err(format!("approval {id} not found"));
-            };
-            if item.state != State::Approved || item.consumed_at.is_some() {
-                return Ok(());
-            }
-            let mut new = item;
-            new.consumed_at = Some(Utc::now());
-            self.store(new).map(|_| ())
-        })
+        Box::pin(async move { self.consume_at(id, Utc::now()).await })
     }
 }
