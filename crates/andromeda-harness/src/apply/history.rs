@@ -8,13 +8,8 @@
 
 use andromeda_core::{ChangeId, GenerationId};
 use chrono::{DateTime, Duration, Utc};
-use serde_json::json;
 
-use super::{
-    Applied, ApplyError, ApplyLayout, Current, PackageFailure, PackageRun, PackageStep,
-    activate_new,
-};
-use crate::PackageDiff;
+use super::{Applied, ApplyError, ApplyLayout, Current, PackageStep, Packages, activate_new};
 use crate::change::{ChangeRequest, Proposal, Submitter, propose};
 use crate::store::{GenerationStore, Manifest, Meta, Source, StoreError, StoreLock};
 
@@ -57,6 +52,16 @@ pub fn rollback(
     layout: &ApplyLayout,
     rollback: &Rollback<'_>,
     packages: &dyn PackageStep,
+) -> Result<Applied, ApplyError> {
+    rollback_with(store, layout, rollback, Packages::Run(packages))
+}
+
+/// [`rollback`], with the package step or without it (the fallback).
+fn rollback_with(
+    store: &GenerationStore,
+    layout: &ApplyLayout,
+    rollback: &Rollback<'_>,
+    packages: Packages<'_>,
 ) -> Result<Applied, ApplyError> {
     let lock = store.lock()?;
     super::no_journal(layout)?;
@@ -284,30 +289,6 @@ pub trait FallbackGate {
     fn auto_allowed(&self, proposal: &mut Proposal) -> bool;
 }
 
-/// A fallback does not touch packages (T10: a rescue rollback leaves them;
-/// F07 §4.4: packages never stop a start). The new generation's
-/// `packages.toml` is the good one's; what is installed stays until the
-/// next change or `--apply-apt`.
-struct LeavePackages;
-
-impl PackageStep for LeavePackages {
-    fn run(
-        &self,
-        _: &ChangeId,
-        _: GenerationId,
-        _: &PackageDiff,
-        _: &mut dyn FnMut(&PackageRun) -> Result<(), String>,
-    ) -> Result<PackageRun, PackageFailure> {
-        Ok(PackageRun(
-            json!({"skipped": "a fallback leaves the packages as they are"}),
-        ))
-    }
-
-    fn undo(&self, _: &ChangeId, _: GenerationId, _: &PackageRun) -> Result<(), String> {
-        Ok(())
-    }
-}
-
 /// At start (§4.10, F07 §4.1, §4.3): when the daemon found a critical
 /// service failing (`safe_mode`: the safe-mode marker, or three starts of
 /// the same generation that did not finish) and `current` is not marked
@@ -356,7 +337,16 @@ pub fn fallback_at_start(
     // The generations the fallback undoes: `current`'s line back to `good`.
     let mut at = Some(current);
     while let Some(generation) = at.filter(|g| *g > good) {
-        let undone = store.meta(generation)?;
+        // One that cannot be read (pruned, damaged) cannot be shown to be
+        // the harness's: a person decides (#244 review NOTE).
+        let undone = match store.meta(generation) {
+            Ok(meta) => meta,
+            Err(err) => {
+                return needs_person(format!(
+                    "generation {generation} on the way back cannot be read: {err}"
+                ));
+            }
+        };
         if !matches!(undone.proposer.as_str(), "harness" | "system") {
             return needs_person(format!(
                 "generation {generation} was proposed by the {}, and only a person undoes that",
@@ -382,7 +372,13 @@ pub fn fallback_at_start(
             "the change back is not one the system may make without asking (T02)".into(),
         );
     }
-    let applied = rollback(
+    // A fallback does not touch packages (T10: a rescue rollback leaves
+    // them; F07 §4.4: packages never stop a start): the new generation's
+    // `packages.toml` is the good one's, and what is installed stays until
+    // the next change or `--apply-apt`. No package step runs, so the
+    // journal holds no package report for a recovery to undo (#244
+    // re-review).
+    let applied = rollback_with(
         store,
         layout,
         &Rollback {
@@ -390,7 +386,7 @@ pub fn fallback_at_start(
             proposer: "system",
             now,
         },
-        &LeavePackages,
+        Packages::Leave,
     )?;
     Ok(Fallback::RolledBack(Box::new(applied)))
 }

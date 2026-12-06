@@ -1584,13 +1584,41 @@ fn a_fallback_leaves_packages_alone() {
     .unwrap() else {
         panic!("no rollback");
     };
-    acknowledge(&home.layout, &applied.change).unwrap();
     assert_eq!(applied.generation, g(3));
     assert_eq!(
         step.seen.borrow().len(),
         1,
         "only the change ran the package step"
     );
+    // #244 re-review: nothing about packages in the fallback's journal, so a
+    // recovery never hands an undo a report the fallback made up. Taken back
+    // to before the switch (a crash in steps 5–7), recovery undoes nothing.
+    let path = home
+        .layout
+        .changes
+        .join(applied.change.to_string())
+        .join(JOURNAL);
+    let journal: Journal = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(journal.packages, None);
+    assert_eq!(journal.packages_planned, Vec::<String>::new());
+    let mut crashed = journal;
+    crashed.phase = Phase::Aligning;
+    fs::write(&path, serde_json::to_vec(&crashed).unwrap()).unwrap();
+    {
+        let lock = home.store.lock().unwrap();
+        home.store.set_current(&lock, g(2)).unwrap();
+    }
+    let undoing = Recording::default();
+    let done = recover(&home.store, &home.layout, &undoing).unwrap();
+    assert!(matches!(
+        done[0].outcome,
+        Recovery::RolledBack {
+            packages: PackagesBack::NotRun,
+            ..
+        }
+    ));
+    assert_eq!(undoing.undone.borrow().len(), 0);
+    home.assert_untouched(2);
 }
 
 /// #244 review, minor 8 and NOTEs: a rollback to a generation made on an
@@ -1628,4 +1656,36 @@ fn a_rollback_lands_on_the_factory_layer_installed_now() {
     // Generation 2's overlay again: the current one has it already.
     let err = rollback_to(&home, 2).unwrap_err();
     assert_eq!(err.code(), "nothing_to_roll_back", "{err}");
+}
+
+/// #244 review NOTE: a generation on the way back to `good` that cannot be
+/// read (pruned, damaged) cannot be shown to be the harness's: the fallback
+/// is for a person, not an error that skips the pending item.
+#[test]
+fn a_fallback_over_an_unreadable_generation_needs_a_person() {
+    use andromeda_harness::apply::{Fallback, SafeMode, fallback_at_start};
+    let home = two_changes();
+    let meta = fs::read_dir(home.dir.0.join("home/generations"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().ends_with("000002"))
+        .unwrap()
+        .join("meta.json");
+    fs::write(&meta, b"not json").unwrap();
+    let gate = allowing();
+    let outcome = fallback_at_start(
+        &home.store,
+        &home.layout,
+        Some(&SafeMode::default()),
+        Utc::now(),
+        &gate,
+    )
+    .unwrap();
+    let Fallback::NeedsPerson { good, why } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(good, g(1));
+    assert!(why.contains("generation 2"), "{why}");
+    assert!(gate.asked.borrow().is_empty());
+    assert_eq!(home.current(), g(3));
 }

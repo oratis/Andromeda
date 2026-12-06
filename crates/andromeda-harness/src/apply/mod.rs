@@ -331,7 +331,7 @@ pub fn apply(
         request.change,
         &manifest,
         &meta,
-        packages,
+        Packages::Run(packages),
     )
 }
 
@@ -344,6 +344,18 @@ pub(crate) struct Current<'a> {
     pub manifest: &'a Manifest,
 }
 
+/// Whether an activation runs the package step.
+#[derive(Clone, Copy)]
+pub(crate) enum Packages<'a> {
+    /// Step 4 runs the package diff through this step.
+    Run(&'a dyn PackageStep),
+    /// What is installed stays as it is (§4.10: a fallback at start). No
+    /// step 4, and nothing about packages in the journal: a recovery has no
+    /// report to hand to an undo (#244 re-review: the fallback's own report
+    /// went to T08-10's undo, which could not read it).
+    Leave,
+}
+
 /// Steps 3–7 for a new generation whose manifest and meta are made. The
 /// LISA preflight, the package diff and the affected parts come first,
 /// before anything is written; `change` names the journal.
@@ -352,7 +364,7 @@ pub(crate) fn activate_new(
     change: &ChangeId,
     manifest: &Manifest,
     meta: &Meta,
-    packages: &dyn PackageStep,
+    packages: Packages<'_>,
 ) -> Result<Applied, ApplyError> {
     let (store, layout, previous, base) = (from.store, from.layout, from.generation, from.manifest);
     let generation = manifest.generation;
@@ -364,7 +376,10 @@ pub(crate) fn activate_new(
             paths: drifted,
         });
     }
-    let package_diff = package_diff(store, &layout.view, base, manifest)?;
+    let (package_diff, packages) = match packages {
+        Packages::Run(step) => (package_diff(store, &layout.view, base, manifest)?, step),
+        Packages::Leave => (None, &NoPackages as &dyn PackageStep),
+    };
     // Computed before the switch: after it, only the switch itself may fail
     // the apply.
     let affected = affected(store, &layout.view, base, manifest)?;
