@@ -1,0 +1,22 @@
+{
+  "kind": "disposable",
+  "boundary": "container",
+  "principal_separation": "degraded",
+  "egress_control": "cooperative",
+  "sandbox_backend": "none",
+  "sandbox_features": [],
+  "personal_mounts": [],
+  "cpu_limit_millis": 2000,
+  "memory_limit_bytes": 6442450944,
+  "degraded": [
+    {
+      "code": "egress_not_enforced",
+      "message": "Egress control is cooperative only; add CAP_NET_ADMIN for kernel enforcement"
+    },
+    {
+      "code": "no_privileged_helper",
+      "message": "The privileged helper is not connected; commands cannot run"
+    }
+  ],
+  "determined_at": "2026-12-03T15:00:02Z"
+}

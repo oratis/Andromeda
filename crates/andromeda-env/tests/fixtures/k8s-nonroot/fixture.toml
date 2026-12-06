@@ -1,0 +1,24 @@
+# A Kubernetes pod running as non-root: no privileged helper, the egress proxy only.
+landlock_abi = 2
+euid = 950
+egress_proxy_running = true
+host_channel = "none"
+
+[deploy]
+personal_mounts = []
+force_kind = ""
+
+[harness]
+force_kind = ""
+not_personal = []
+assume_boundary = ""
+
+[expect]
+boundary = "container"
+kind = "disposable"
+principal_separation = "degraded"
+egress_control = "cooperative"
+sandbox_backend = "none"
+degraded = ["egress_not_enforced", "no_privileged_helper"]
+cpu_limit_millis = 2000
+memory_limit_bytes = 6442450944

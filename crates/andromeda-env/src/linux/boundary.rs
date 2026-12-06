@@ -100,7 +100,9 @@ fn container_signals(
                 .iter()
                 .rev()
                 .find(|e| e.mount_point == Path::new("/"))
-                && matches!(root.fstype.as_str(), "overlay" | "fuse-overlayfs")
+                // A FUSE filesystem shows as `fuse.<subtype>` in mountinfo:
+                // rootless Podman's fuse-overlayfs is `fuse.fuse-overlayfs`.
+                && matches!(root.fstype.as_str(), "overlay" | "fuse.fuse-overlayfs")
             {
                 out.push(container("overlay_root", &root.fstype, Medium));
             }

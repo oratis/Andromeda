@@ -19,6 +19,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from test_linux_image import dep_v0, elf
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "images/linux/scripts"))
+import auditable  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 IMAGES = ROOT / "tests/images"
 
@@ -34,8 +39,11 @@ checks = load_checks()
 
 
 def tar_of(*entries, pax=None):
-    """A tar archive of (name, data or None for a directory, mode, uid, gid[, link target]);
-    pax maps a name to its PAX records (as `docker export` writes xattrs)."""
+    """A tar archive of (name, data or None for a directory, mode, uid, gid[, link target[, "sym"]]).
+
+    A link target makes a hard link, or a symbolic link when followed by "sym". pax maps a
+    name to its PAX records (as `docker export` writes xattrs).
+    """
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
         for name, data, mode, uid, gid, *link in entries:
@@ -43,7 +51,8 @@ def tar_of(*entries, pax=None):
             info.mode, info.uid, info.gid = mode, uid, gid
             info.pax_headers = dict((pax or {}).get(name, {}))
             if link:
-                info.type, info.linkname = tarfile.LNKTYPE, link[0]
+                info.type = tarfile.SYMTYPE if link[1:] == ["sym"] else tarfile.LNKTYPE
+                info.linkname = link[0]
                 tar.addfile(info)
             elif data is None:
                 info.type = tarfile.DIRTYPE
@@ -408,6 +417,154 @@ class LayerTests(unittest.TestCase):
                 checks.layer_report(tar)
 
 
+LOCK = {"node": {"version": "24.23.0"}, "lisa": {"version": "0.34.0"}}
+DOC = "usr/share/doc"
+NOTICES = DOC + "/andromeda/third-party"
+LISA_DIR = "usr/lib/andromeda/lisa/0.34.0"
+
+
+def andromeda_binary(*extra):
+    return elf([(b".dep-v0", dep_v0(("andromeda-cli", "0.1.0", "local"), ("serde", "1.0.0", "crates.io"),
+                                    ("toml_writer", "1.2.0", "crates.io"), ("syn", "2.0.0", "crates.io", "build"),
+                                    *extra))])
+
+
+def image_files(drop=(), **replace):
+    """A small image filesystem with everything check_sbom() looks at; replace or drop by path."""
+    files = {
+        "var/lib/dpkg/status": b"Package: bash\nStatus: install ok installed\nVersion: 5.2-1\n\n"
+                               b"Package: libfoo1\nStatus: install ok installed\nVersion: 1:2.0-1\n\n"
+                               b"Package: gone\nStatus: deinstall ok config-files\nVersion: 1\n",
+        DOC + "/bash/copyright": b"bash copyright",
+        DOC + "/libfoo1": ("bash", "sym"),                       # a doc directory shared through a link
+        DOC + "/andromeda/LICENSE": b"Apache License 2.0",
+        NOTICES + "/rust.html": b'<li data-crate="serde@1.0.0">serde 1.0.0</li>\n'
+                                b'<li data-crate-unlinked="toml_writer@1.2.0">toml_writer 1.2.0</li>',
+        NOTICES + "/node/LICENSE": b"Node.js licence",
+        "usr/lib/andromeda/node/LICENSE": b"Node.js licence",
+        NOTICES + "/npm.txt": b"# name\tversion\tlicence\tpath\n@oratis/lisa\t0.34.0\tMIT\t.\n"
+                              b"a\t1.0.0\tISC\tnode_modules/a\n",
+        LISA_DIR + "/package.json": b'{"name": "@oratis/lisa", "version": "0.34.0"}',
+        LISA_DIR + "/node_modules/a/package.json": b'{"name": "a", "version": "1.0.0"}',
+        LISA_DIR + "/node_modules/a/lib/package.json": b'{"type": "module"}',
+        "usr/lib/andromeda/lisa/current": ("0.34.0", "sym"),
+        "usr/bin/andromeda": andromeda_binary(),
+        "usr/bin/andromedad": andromeda_binary(),
+        "usr/bin/andromeda-sandbox": andromeda_binary(),
+        "usr/bin/andromeda-tool": b"not one of the checked binaries",
+    }
+    files.update(replace)
+    entries = []
+    for path, content in files.items():
+        if path in drop:
+            continue
+        if isinstance(content, tuple):
+            entries.append((path, None, 0o777, 0, 0, *content))
+        else:
+            entries.append((path, content, 0o755, 0, 0))
+    return tar_of(*entries)
+
+
+def spdx(drop=()):
+    components = [("deb", "bash", "5.2-1"), ("deb", "libfoo1", "1:2.0-1"), ("generic", "node", "24.23.0"),
+                  ("npm", "@oratis/lisa", "0.34.0"), ("npm", "a", "1.0.0"), ("cargo", "andromeda-cli", "0.1.0"),
+                  ("cargo", "serde", "1.0.0"), ("cargo", "toml_writer", "1.2.0"), ("", "no-purl", "1")]
+    return {"spdxVersion": "SPDX-2.3", "packages": [
+        {"name": name, "versionInfo": version,
+         "externalRefs": [{"referenceType": "purl", "referenceLocator": f"pkg:{kind}/x/{name}@{version}"}]
+         if kind else []}
+        for kind, name, version in components if (name, version) not in drop]}
+
+
+class SbomTests(unittest.TestCase):
+    """T12-6: SBOM content and licence notices (T12 §4.13)."""
+
+    def check(self, files=None, document=None, lock=LOCK):
+        facts = checks.image_facts(stream(files or image_files()))
+        return {name: absent for name, (_, absent) in checks.check_sbom(facts, document or spdx(), lock).items()}
+
+    def test_a_complete_image_passes(self):
+        result = self.check()
+        self.assertEqual(result, {name: [] for name in result})
+        self.assertEqual(len(result), 10)
+
+    def test_each_gap_is_named(self):
+        cases = [
+            (dict(document=spdx(drop={("libfoo1", "1:2.0-1")})), "dpkg in SBOM", ["libfoo1 1:2.0-1"]),
+            (dict(document=spdx(drop={("a", "1.0.0")})), "npm in SBOM", ["a 1.0.0"]),
+            (dict(document=spdx(drop={("toml_writer", "1.2.0")})), "Rust in SBOM", ["toml_writer 1.2.0"]),
+            (dict(lock={"node": {"version": "24.1.0"}, "lisa": {"version": "0.34.0"}}), "Node in SBOM",
+             ["node 24.1.0"]),
+            (dict(files=image_files(**{NOTICES + "/rust.html": b'<li data-crate="serde@1.0.0">'})),
+             "Rust notice", ["toml_writer 1.2.0"]),
+            (dict(files=image_files(**{NOTICES + "/npm.txt": b"@oratis/lisa\t0.34.0\tMIT\t.\na\t1.0.0\t\tx\n"})),
+             "npm notice", ["a 1.0.0"]),
+            (dict(files=image_files(drop={DOC + "/bash/copyright"})), "Debian copyright",
+             ["bash: no /usr/share/doc/bash/copyright", "libfoo1: no /usr/share/doc/libfoo1/copyright"]),
+        ]
+        for kwargs, name, absent in cases:
+            with self.subTest(check=name):
+                result = self.check(**kwargs)
+                self.assertEqual(result[name], absent)
+                self.assertEqual([n for n, a in result.items() if a], [name])
+        result = self.check(files=image_files(**{NOTICES + "/node/LICENSE": b"other"}))
+        self.assertEqual([n for n, a in result.items() if a], ["Node notice"])
+        result = self.check(files=image_files(**{"usr/bin/andromeda": elf([(b".text", b"x")])}))
+        self.assertEqual(result["Rust in SBOM"], ["andromeda: no cargo auditable data"])
+        result = self.check(files=image_files(**{LISA_DIR + "/package.json": b'{"name": "@oratis/lisa", '
+                                                                            b'"version": "0.33.0"}'}))
+        self.assertTrue(result["LISA in SBOM"])
+
+    def test_an_unreviewed_crate_cannot_pass_as_not_compiled_in(self):
+        # #183 review: any crate the binaries record used to pass once rust.html
+        # listed it as unlinked, which rust-licenses.py did for every one.
+        files = image_files(**{
+            "usr/bin/andromedad": andromeda_binary(("linked-but-unlisted", "0.3.0", "crates.io")),
+            NOTICES + "/rust.html": b'<li data-crate="serde@1.0.0">serde 1.0.0</li>\n'
+                                    b'<li data-crate-unlinked="toml_writer@1.2.0">toml_writer 1.2.0</li>\n'
+                                    b'<li data-crate-unlinked="linked-but-unlisted@0.3.0">x</li>'})
+        document = spdx()
+        document["packages"].append({"name": "linked-but-unlisted", "versionInfo": "0.3.0", "externalRefs": [
+            {"referenceType": "purl", "referenceLocator": "pkg:cargo/linked-but-unlisted@0.3.0"}]})
+        result = self.check(files=files, document=document)
+        self.assertEqual(result["Rust notice"], ["linked-but-unlisted 0.3.0"])
+        # A reviewed crate outside its series is not reviewed either.
+        files = image_files(**{
+            "usr/bin/andromedad": andromeda_binary(("toml_writer", "2.0.0", "crates.io")),
+            NOTICES + "/rust.html": b'<li data-crate="serde@1.0.0">serde 1.0.0</li>\n'
+                                    b'<li data-crate-unlinked="toml_writer@1.2.0">toml_writer 1.2.0</li>\n'
+                                    b'<li data-crate-unlinked="toml_writer@2.0.0">toml_writer 2.0.0</li>'})
+        document = spdx()
+        document["packages"].append({"name": "toml_writer", "versionInfo": "2.0.0", "externalRefs": [
+            {"referenceType": "purl", "referenceLocator": "pkg:cargo/toml_writer@2.0.0"}]})
+        self.assertEqual(self.check(files=files, document=document)["Rust notice"], ["toml_writer 2.0.0"])
+
+    def test_unknown_npm_licences_and_missing_binaries_fail(self):
+        result = self.check(files=image_files(**{
+            NOTICES + "/npm.txt": b"@oratis/lisa\t0.34.0\tMIT\t.\na\t1.0.0\tUNKNOWN\tnode_modules/a\n"}))
+        self.assertEqual(result["npm notice"], ["a 1.0.0"])
+        result = self.check(files=image_files(drop={"usr/bin/andromedad", "usr/bin/andromeda-sandbox"}))
+        self.assertEqual(result["Rust in SBOM"], ["/usr/bin/andromedad is missing",
+                                                  "/usr/bin/andromeda-sandbox is missing"])
+        self.assertEqual(self.check(files=image_files(drop={"usr/bin/andromeda-init"}))["Rust in SBOM"], [])
+
+    def test_the_reviewed_list_parses(self):
+        reviewed = auditable.unlinked_reviewed(auditable.UNLINKED.read_text())
+        self.assertEqual(reviewed["hashbrown"], "0.17")
+        self.assertTrue(auditable.is_reviewed("toml_writer", "1.2.0+spec-1.1.0", reviewed))
+        self.assertFalse(auditable.is_reviewed("hashbrown", "0.16.1", reviewed))
+        self.assertFalse(auditable.is_reviewed("hashbrown", "0.170.0", reviewed))
+        for text in ["x 1\n", "x 1.2  # patch level\n", "x 1  # a\nx 2  # b\n"]:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                auditable.unlinked_reviewed(text)
+
+    def test_links_resolve_like_the_image(self):
+        links = {"/usr/share/doc/a": "b", "/usr/share/doc/b": "/usr/share/doc/c", "/x": "/x"}
+        self.assertEqual(checks.resolve("/usr/share/doc/a/copyright", links), "/usr/share/doc/c/copyright")
+        with self.assertRaisesRegex(ValueError, "loop"):
+            checks.resolve("/x/y", links)
+
+
 # A stand-in `docker` for the shell scripts: it answers like a booted cli
 # container (or, with FAKE_INIT=absent, like today's image without andromeda-init)
 # and logs every call to $FAKE_DOCKER_STATE/log.
@@ -479,6 +636,9 @@ if command == "cp":
         info.size = len(data)
         tar.addfile(info, io.BytesIO(data))
     sys.stdout.buffer.write(buffer.getvalue())
+    sys.exit(0)
+if command == "export":
+    sys.stdout.buffer.write(open(env("FAKE_EXPORT"), "rb").read())
     sys.exit(0)
 if command == "run":
     if "--detach" in args:
@@ -647,6 +807,26 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("github-token: /opt/app/key (layer 0)", result.stdout)
         self.assertNotIn(token.decode(), result.stdout)
         self.assertIn("image save andromeda:cli-amd64", self.calls())
+
+    def test_sbom_script(self):
+        export, sbom = self.state / "export.tar", self.state / "sbom.spdx.json"
+        export.write_bytes(image_files())
+        for document, code, line in [(spdx(), 0, "ANDROMEDA_TEST_SBOM_OK cargo=3 deb=2 generic=1 npm=2 other=1"),
+                                     (spdx(drop={("bash", "5.2-1")}), 1, "ANDROMEDA_TEST_SBOM_FAILED")]:
+            with self.subTest(code=code):
+                sbom.write_text(json.dumps(document))
+                result = self.run_script("test-sbom.sh", "andromeda:cli-amd64", str(sbom), FAKE_EXPORT=str(export))
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                self.assertIn(line, result.stdout)
+        self.assertIn("      bash 5.2-1", result.stdout)
+        sbom.write_text("{}")
+        result = self.run_script("test-sbom.sh", "andromeda:cli-amd64", str(sbom), FAKE_EXPORT=str(export))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("not an SPDX JSON document", result.stderr)
+        result = self.run_script("test-sbom.sh", "andromeda:cli-amd64", str(self.state / "none.json"))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("SPDX JSON SBOM", result.stderr)
+        self.assertEqual(self.run_script("test-sbom.sh", "andromeda:cli-amd64").returncode, 2)
 
     def test_display_packages(self):
         status = self.state / "status"
