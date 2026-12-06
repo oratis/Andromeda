@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/oratis/Andromeda/schemas/v2/posture.schema.json",
+  "title": "Posture",
+  "description": "andromeda_core::Posture (T01 section 4.10), the machine posture determined by T07. Posture::digest() covers every field except determined_at.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "boundary",
+    "principal_separation",
+    "egress_control",
+    "sandbox_backend",
+    "sandbox_features",
+    "personal_mounts",
+    "degraded",
+    "determined_at"
+  ],
+  "properties": {
+    "kind": { "$ref": "#/$defs/posture_kind" },
+    "boundary": { "$ref": "isolation-attestation.schema.json#/$defs/machine_boundary" },
+    "principal_separation": { "$ref": "#/$defs/principal_separation" },
+    "egress_control": { "$ref": "#/$defs/egress_control" },
+    "sandbox_backend": { "type": "string" },
+    "sandbox_features": {
+      "description": "A set: written sorted and without duplicates.",
+      "type": "array",
+      "items": { "$ref": "isolation-attestation.schema.json#/$defs/sandbox_feature" }
+    },
+    "personal_mounts": {
+      "description": "Host paths of personal data, sorted by T07.",
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "cpu_limit_millis": {
+      "description": "2000 for two cores.",
+      "anyOf": [
+        { "$ref": "common.schema.json#/$defs/u32" },
+        { "type": "null" }
+      ]
+    },
+    "memory_limit_bytes": {
+      "anyOf": [
+        { "$ref": "common.schema.json#/$defs/u64" },
+        { "type": "null" }
+      ]
+    },
+    "degraded": {
+      "description": "Sorted by code by T07.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/degraded_reason" }
+    },
+    "determined_at": {
+      "description": "Must end in Z; this decoder rejects a numeric offset.",
+      "$ref": "common.schema.json#/$defs/timestamp"
+    }
+  },
+  "$defs": {
+    "posture_kind": {
+      "description": "PostureKind.",
+      "enum": ["disposable", "personal"]
+    },
+    "egress_control": {
+      "description": "EgressControl.",
+      "enum": ["enforced", "cooperative", "none"]
+    },
+    "principal_separation": {
+      "description": "PrincipalSeparation.",
+      "enum": ["full", "degraded"]
+    },
+    "degraded_reason": {
+      "description": "DegradedReason: a T07 reason code and a message for the operator.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      }
+    }
+  }
+}

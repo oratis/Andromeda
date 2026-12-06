@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/oratis/Andromeda/schemas/v2/resource.schema.json",
+  "title": "Resource",
+  "description": "andromeda_core::Resource (T01 section 4.5), the scope of a grant, tagged by type. The decoder also normalizes roots and checks host and model patterns.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "root", "access"],
+      "properties": {
+        "type": { "const": "files" },
+        "root": { "$ref": "common.schema.json#/$defs/absolute_path" },
+        "access": { "$ref": "#/$defs/file_access" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "programs", "cwd_roots", "network"],
+      "properties": {
+        "type": { "const": "exec" },
+        "programs": { "$ref": "#/$defs/program_selector" },
+        "cwd_roots": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/absolute_path" }
+        },
+        "network": {
+          "description": "The largest network need the grant allows.",
+          "$ref": "action.schema.json#/$defs/network_need"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "host"],
+      "properties": {
+        "type": { "const": "network" },
+        "host": { "$ref": "#/$defs/host_pattern" },
+        "port": {
+          "description": "When set, a request must name the same port.",
+          "anyOf": [
+            { "$ref": "common.schema.json#/$defs/u16" },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "provider", "models"],
+      "properties": {
+        "type": { "const": "model" },
+        "provider": { "$ref": "common.schema.json#/$defs/provider_id" },
+        "models": {
+          "description": "Exact model names, or a prefix with one trailing '*'.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^*]*\\*?$"
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "name"],
+      "properties": {
+        "type": { "const": "secret" },
+        "name": { "$ref": "common.schema.json#/$defs/secret_name" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "key"],
+      "properties": {
+        "type": { "const": "system_setting" },
+        "key": { "type": "string" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "manager", "names", "operations"],
+      "properties": {
+        "type": { "const": "package" },
+        "manager": { "$ref": "action.schema.json#/$defs/package_manager" },
+        "names": {
+          "description": "Package names, or the single wildcard [\"*\"].",
+          "anyOf": [
+            { "const": ["*"] },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "action.schema.json#/$defs/package_name" }
+            }
+          ]
+        },
+        "operations": { "$ref": "#/$defs/package_operations" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "max_ring", "kinds", "allow_executable"],
+      "properties": {
+        "type": { "const": "harness" },
+        "max_ring": { "$ref": "change-classification.schema.json#/$defs/ring" },
+        "kinds": {
+          "type": "array",
+          "items": { "$ref": "change-classification.schema.json#/$defs/harness_kind" }
+        },
+        "allow_executable": { "type": "boolean" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "service", "operation"],
+      "properties": {
+        "type": { "const": "external_service" },
+        "service": { "type": "string" },
+        "operation": { "type": "string" }
+      }
+    }
+  ],
+  "$defs": {
+    "file_access": {
+      "description": "FileAccess.",
+      "enum": ["read", "write", "read_write"]
+    },
+    "program_selector": {
+      "description": "ProgramSelector: \"any\", or a list of absolute paths and bare names.",
+      "oneOf": [
+        { "const": "any" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["list"],
+          "properties": {
+            "list": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      ]
+    },
+    "host_pattern": {
+      "description": "HostPattern, tagged by match. Hosts are compared case-insensitively without a trailing dot. A suffix starts with a dot and has at least two labels.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["match", "host"],
+          "properties": {
+            "match": { "const": "exact" },
+            "host": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["match", "suffix"],
+          "properties": {
+            "match": { "const": "suffix" },
+            "suffix": { "type": "string", "minLength": 4, "pattern": "^\\." }
+          }
+        }
+      ]
+    },
+    "package_operations": {
+      "description": "PackageOperations: a nonempty set, written in the order install, remove, upgrade.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "action.schema.json#/$defs/package_op" }
+    }
+  }
+}

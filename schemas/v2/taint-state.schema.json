@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/oratis/Andromeda/schemas/v2/taint-state.schema.json",
+  "title": "TaintState",
+  "description": "andromeda_core::TaintState (T01 section 4.11): the retained taint sources of a session, and how many were dropped past the limit. The decoder also rejects two sources with the same kind and reference.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sources", "dropped"],
+  "properties": {
+    "sources": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "taint-source.schema.json" }
+    },
+    "dropped": { "$ref": "common.schema.json#/$defs/u64" }
+  }
+}

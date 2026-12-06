@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/oratis/Andromeda/schemas/v2/audit-record.schema.json",
+  "title": "AuditRecord",
+  "description": "andromeda_core::AuditRecord (T01 section 4.13): one line of the v2 audit log. prev is the SHA-256 of the previous line's raw bytes without its LF; the first record of the chain (seq 1) has 64 zeros.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "seq", "ts", "prev", "kind", "principal", "summary", "data"],
+  "properties": {
+    "v": {
+      "description": "Record format version.",
+      "const": 1
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    },
+    "ts": { "$ref": "common.schema.json#/$defs/timestamp" },
+    "prev": { "$ref": "common.schema.json#/$defs/sha256_hex" },
+    "kind": {
+      "description": "Event name, registered in 00-conventions section 7. A string, not an enum, so older readers accept newer events.",
+      "type": "string",
+      "minLength": 1
+    },
+    "principal": { "$ref": "common.schema.json#/$defs/principal" },
+    "session": {
+      "anyOf": [
+        { "$ref": "common.schema.json#/$defs/uuid_v4" },
+        { "type": "null" }
+      ]
+    },
+    "call": {
+      "anyOf": [
+        { "$ref": "common.schema.json#/$defs/uuid_v4" },
+        { "type": "null" }
+      ]
+    },
+    "change": {
+      "anyOf": [
+        { "$ref": "common.schema.json#/$defs/uuid_v4" },
+        { "type": "null" }
+      ]
+    },
+    "generation": {
+      "anyOf": [
+        { "$ref": "common.schema.json#/$defs/generation_id" },
+        { "type": "null" }
+      ]
+    },
+    "summary": {
+      "description": "Without secrets or model content.",
+      "type": "string",
+      "maxLength": 200
+    },
+    "data": {
+      "description": "Event-specific JSON, defined by the module that owns the event."
+    }
+  },
+  "oneOf": [
+    {
+      "description": "The first record of the chain.",
+      "properties": {
+        "seq": { "const": 1 },
+        "prev": { "const": "0000000000000000000000000000000000000000000000000000000000000000" }
+      }
+    },
+    {
+      "properties": {
+        "seq": { "minimum": 2 }
+      }
+    }
+  ]
+}

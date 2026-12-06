@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/oratis/Andromeda/schemas/v2/change-classification.schema.json",
+  "title": "ChangeClassification",
+  "description": "andromeda_core::ChangeClassification (T01 section 4.12), as carried by a harness_change action. ChangeClassification::validate() also requires the ring to be the innermost ring of the kinds (ring0 accepted as a shape), packages only with the package kind, and each egress entry to be a host or a .suffix.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["ring", "direction", "kinds", "executable", "adds_egress", "adds_secret_refs", "packages"],
+  "properties": {
+    "ring": { "$ref": "#/$defs/ring" },
+    "direction": { "$ref": "#/$defs/change_direction" },
+    "kinds": {
+      "description": "A set: written sorted and without duplicates.",
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/harness_kind" }
+    },
+    "executable": { "type": "boolean" },
+    "adds_egress": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "adds_secret_refs": {
+      "type": "array",
+      "items": { "$ref": "common.schema.json#/$defs/secret_name" }
+    },
+    "packages": {
+      "type": "array",
+      "items": { "$ref": "action.schema.json#/$defs/package_name" }
+    }
+  },
+  "$defs": {
+    "ring": {
+      "description": "Ring.",
+      "enum": ["ring0", "ring1", "ring2"]
+    },
+    "change_direction": {
+      "description": "ChangeDirection.",
+      "enum": ["tighten", "loosen", "neutral"]
+    },
+    "harness_kind": {
+      "description": "HarnessKind.",
+      "enum": [
+        "tool",
+        "skill",
+        "agent",
+        "hook",
+        "memory",
+        "schedule",
+        "channel",
+        "ui_panel",
+        "service",
+        "package",
+        "model_provider",
+        "model_route",
+        "policy_rule",
+        "harness_param",
+        "lisa_config"
+      ]
+    }
+  }
+}

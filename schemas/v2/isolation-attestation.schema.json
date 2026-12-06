@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/oratis/Andromeda/schemas/v2/isolation-attestation.schema.json",
+  "title": "IsolationAttestation",
+  "description": "andromeda_core::IsolationAttestation (T01 section 4.9): the level, features and outer boundary an executor actually provided.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["level", "features", "boundary", "backend"],
+  "properties": {
+    "level": { "$ref": "#/$defs/isolation_level" },
+    "features": {
+      "description": "A set: written sorted and without duplicates.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/sandbox_feature" }
+    },
+    "boundary": { "$ref": "#/$defs/machine_boundary" },
+    "backend": { "type": "string" }
+  },
+  "$defs": {
+    "isolation_level": {
+      "description": "IsolationLevel.",
+      "enum": ["none", "sandbox", "micro_vm", "brokered"]
+    },
+    "machine_boundary": {
+      "description": "MachineBoundary.",
+      "enum": ["container", "vm", "jail", "app_sandbox", "none", "unknown"]
+    },
+    "sandbox_feature": {
+      "description": "SandboxFeature, tagged by feature. jail, capsicum and rctl are FreeBSD features.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feature"],
+          "properties": { "feature": { "const": "uid_separation" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feature"],
+          "properties": { "feature": { "const": "no_new_privs" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feature"],
+          "properties": { "feature": { "const": "rlimits" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feature"],
+          "properties": { "feature": { "const": "cgroup_limits" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feature", "abi"],
+          "properties": {
+            "feature": { "const": "landlock" },
+            "abi": { "$ref": "common.schema.json#/$defs/u8" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feature"],
+          "properties": { "feature": { "const": "seccomp" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feature"],
+          "properties": { "feature": { "const": "user_namespace" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feature"],
+          "properties": { "feature": { "const": "mount_namespace" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feature"],
+          "properties": { "feature": { "const": "network_namespace" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feature"],
+          "properties": { "feature": { "const": "jail" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feature"],
+          "properties": { "feature": { "const": "capsicum" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feature"],
+          "properties": { "feature": { "const": "rctl" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["feature"],
+          "properties": { "feature": { "const": "personal_data_hidden" } }
+        }
+      ]
+    }
+  }
+}

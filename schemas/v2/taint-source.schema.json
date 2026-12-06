@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/oratis/Andromeda/schemas/v2/taint-source.schema.json",
+  "title": "TaintSource",
+  "description": "andromeda_core::TaintSource (T01 section 4.11): one source of untrusted content read by a session. The trust kernel sets at when it records the mark.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "reference", "at"],
+  "properties": {
+    "kind": { "$ref": "#/$defs/taint_kind" },
+    "reference": {
+      "description": "URL, repository address, server name and the like.",
+      "type": "string",
+      "maxLength": 256
+    },
+    "call": {
+      "anyOf": [
+        { "$ref": "common.schema.json#/$defs/uuid_v4" },
+        { "type": "null" }
+      ]
+    },
+    "at": { "$ref": "common.schema.json#/$defs/timestamp" }
+  },
+  "$defs": {
+    "taint_kind": {
+      "description": "TaintKind.",
+      "enum": [
+        "web",
+        "mail",
+        "repository",
+        "third_party_mcp",
+        "channel",
+        "desktop",
+        "file",
+        "unknown"
+      ]
+    }
+  }
+}
