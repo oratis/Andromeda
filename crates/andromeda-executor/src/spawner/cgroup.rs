@@ -289,9 +289,30 @@ impl Cgroups {
             (Account::Tool, SpawnKind::Service) => "services",
             (Account::Tool, SpawnKind::Exec) => "exec",
         };
-        let dir = self.base.join(parent).join(request.spawn_id.to_string());
+        self.create_leaf(parent, request.spawn_id, &request.limits)
+    }
+
+    /// The cgroup of one apt run (T06 §4.4.3), in the execution pool.
+    ///
+    /// # Errors
+    /// As for [`Self::create`].
+    pub fn create_apt(
+        &self,
+        id: crate::proto::SpawnId,
+        limits: &crate::proto::SpawnLimits,
+    ) -> io::Result<PathBuf> {
+        self.create_leaf("exec", id, limits)
+    }
+
+    fn create_leaf(
+        &self,
+        parent: &str,
+        id: crate::proto::SpawnId,
+        limits: &crate::proto::SpawnLimits,
+    ) -> io::Result<PathBuf> {
+        let dir = self.base.join(parent).join(id.to_string());
         fs::create_dir(&dir)?;
-        let (memory, pids) = leaf_limits(request);
+        let (memory, pids) = leaf_limits_for(limits);
         let limited = (|| {
             write_if_present(&dir, "memory.max", &memory)?;
             // Without swap accounting the file is missing and swap is not
@@ -362,6 +383,12 @@ pub fn usage(dir: &Path) -> (ExitUsage, bool) {
             .and_then(|t| t.trim().parse().ok()),
     };
     (usage, stat(&events, "oom_kill").is_some_and(|n| n > 0))
+}
+
+/// Whether any process is still in `dir`.
+#[must_use]
+pub fn populated(dir: &Path) -> bool {
+    events(dir, "populated") == Some(1)
 }
 
 fn events(dir: &Path, key: &str) -> Option<u64> {

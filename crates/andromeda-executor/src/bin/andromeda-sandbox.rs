@@ -10,7 +10,7 @@ use andromeda_core::{Paths, install_layout};
 use andromeda_executor::launcher;
 use andromeda_executor::proto::{PROTOCOL_VERSION, SpawnId};
 
-const USAGE: &str = "usage: andromeda-sandbox spawner [--config <path>] | run --spawn <id> | run --apt <id> | killall <uid> <gid> | selfcheck [--json] --kernel-dir <path> --spawner-sock <path> [--lisa-home <path>] [--probe-dir <path>] [--seccomp <filters>] [--egress] | version";
+const USAGE: &str = "usage: andromeda-sandbox spawner [--config <path>] | run --spawn <id> | run --apt <id> | apt-worker --config <path> | killall <uid> <gid> | selfcheck [--json] --kernel-dir <path> --spawner-sock <path> [--lisa-home <path>] [--probe-dir <path>] [--seccomp <filters>] [--egress] | version";
 
 fn main() -> ExitCode {
     let args: Vec<String> = match std::env::args_os()
@@ -59,6 +59,7 @@ fn main() -> ExitCode {
             Some((args, json)) => selfcheck(&args, json),
             None => usage(),
         },
+        ["apt-worker", "--config", path] => apt_worker(std::path::Path::new(path)),
         ["spawner"] => spawner(None),
         ["spawner", "--config", path] => spawner(Some(std::path::Path::new(path))),
         _ => usage(),
@@ -74,6 +75,17 @@ fn spawner(config: Option<&std::path::Path>) -> ExitCode {
         Some(path) => andromeda_executor::spawner::server::main(&path),
         None => usage(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn apt_worker(config: &std::path::Path) -> ExitCode {
+    andromeda_executor::spawner::apt_worker::main(config)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apt_worker(_config: &std::path::Path) -> ExitCode {
+    eprintln!("andromeda-sandbox: the apt worker is only available on Linux");
+    ExitCode::from(1)
 }
 
 #[cfg(not(target_os = "linux"))]

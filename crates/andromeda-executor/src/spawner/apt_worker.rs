@@ -1,0 +1,1060 @@
+//! The apt worker (T06 §4.4.2, §4.4.3): `andromeda-sandbox apt-worker`.
+//!
+//! The helper starts it before narrowing its own capabilities, with one end
+//! of a socket pair as standard input. The worker keeps the five
+//! package-manager capabilities and `SETPCAP` in its permitted and bounding
+//! sets and raises them to effective only for a snapshot, a check or a
+//! restore. It talks only to the helper, accepts only `run`, `selfcheck`
+//! and `signal`, and runs one apt run at a time, from the snapshot to the
+//! check. Each phase is a launcher in root mode (`run --apt`).
+
+use std::collections::BTreeSet;
+use std::io::ErrorKind;
+use std::os::fd::AsFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{ExitCode, Stdio};
+use std::time::Duration;
+
+use andromeda_core::{Executable, Paths};
+use rustix::fs::{CWD, Mode};
+use tokio::process::Command;
+use tokio::sync::{mpsc, watch};
+
+use super::apt::{FromWorker, ToWorker};
+use super::caps;
+use super::codec::{read_frame, write_frame};
+use super::config::SpawnerConfig;
+use super::process::{self, Launch, Placement};
+use crate::launcher::selfcheck::{self, SelfcheckArgs, SelfcheckReport};
+use crate::package::integrity::{self, Anchors};
+use crate::package::preflight::{self, Protected};
+use crate::package::{
+    self, APT_CAPS, APT_GET, ARCHIVES, AptResolved, AptSpec, DPKG_DEB, POLICY_RC_D, inventory,
+};
+use crate::profile::{DenySet, deny_set};
+use crate::proto::{
+    AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest, Direction, ExitUsage,
+    Frame, IntegrityFinding, PreflightFinding, Signal, SignalTarget, SpawnId, SpawnLimits,
+};
+
+/// The `/etc` anchors whose content a snapshot keeps (T06 §4.4.3).
+pub const ETC_ANCHORS: [&str; 5] = [
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/etc/apt",
+    "/etc/ld.so.preload",
+    "/etc/pam.d",
+];
+/// Changes here are reported, not failed.
+pub const AUDITED: [&str; 2] = ["/etc/ld.so.conf", "/etc/ld.so.conf.d"];
+/// How much of a preflight listing is kept.
+const MAX_LISTING: usize = 16 << 20;
+/// How long the wall-clock backstop waits past `wall_seconds`.
+const BACKSTOP_GRACE: Duration = Duration::from_secs(35);
+/// How long leftovers of a phase may take to die.
+const SETTLE: Duration = Duration::from_secs(5);
+/// The proxy port the selfcheck's plan allows (TCP discard).
+const SELFCHECK_PORT: u16 = 9;
+
+/// Everything the worker resolved from the deployment at startup.
+struct Ctx {
+    paths: Paths,
+    socket: PathBuf,
+    private_dir: PathBuf,
+    apt_root: PathBuf,
+    anchors: Anchors,
+    protected: Protected,
+    exclude: Vec<PathBuf>,
+    exclude_strict: Vec<PathBuf>,
+    inventory_skip: Vec<PathBuf>,
+    /// A change that could not be restored: no more runs until restart.
+    withdrawn: Option<String>,
+}
+
+/// The TMPDIR root of the apt channel: a sibling of the helper's private
+/// directory, root-only, on the same file system, and not inside any tree
+/// a tool can write or any excluded tree.
+#[must_use]
+pub fn apt_root(private_dir: &Path) -> PathBuf {
+    let name = private_dir
+        .file_name()
+        .map_or_else(|| "spawner".into(), |n| n.to_string_lossy().into_owned());
+    private_dir.with_file_name(format!("{name}-apt"))
+}
+
+fn resolve(config: &SpawnerConfig) -> Result<Ctx, String> {
+    let paths = config.paths.clone();
+    let private_dir = paths
+        .spawner_private_dir()
+        .ok_or("this layout has no spawner directory")?
+        .to_owned();
+    let mut workspaces = vec![paths.workspace()];
+    workspaces.extend(paths.workspace_aliases());
+    let binaries: Vec<PathBuf> = [
+        Executable::Andromeda,
+        Executable::Andromedad,
+        Executable::Sandbox,
+        Executable::Init,
+    ]
+    .into_iter()
+    .filter_map(|e| paths.bin(e))
+    .collect();
+    let mut bin_dirs: Vec<PathBuf> = binaries
+        .iter()
+        .filter_map(|b| b.parent().map(Path::to_path_buf))
+        .collect();
+    bin_dirs.sort();
+    bin_dirs.dedup();
+    let config_dir = paths.config_dir().to_owned();
+    let mut restorable: Vec<PathBuf> = ETC_ANCHORS.iter().map(PathBuf::from).collect();
+    restorable.push(config_dir.clone());
+    let mut detect_only = vec![paths.lib_dir().to_owned()];
+    detect_only.extend(binaries);
+    let mut protected_groups = BTreeSet::new();
+    for name in [
+        &config.accounts.kernel,
+        &config.accounts.harness,
+        &config.accounts.tool,
+        &config.accounts.operators_group,
+    ] {
+        protected_groups.insert(name.clone());
+    }
+    let home = paths.home().to_owned();
+    let anchors = Anchors {
+        restorable: restorable.clone(),
+        detect_only,
+        audited: AUDITED.iter().map(PathBuf::from).collect(),
+        state_root: Some(home.clone()),
+        state_recursive: vec![
+            paths.kernel_dir(),
+            paths.generations_dir(),
+            paths.logs_dir(),
+        ],
+        protected_groups,
+    };
+    let mut andromeda = vec![paths.lib_dir().to_owned(), home.clone()];
+    andromeda.extend(workspaces.iter().cloned());
+    let mut exclude = vec![home.clone()];
+    exclude.extend(workspaces.iter().cloned());
+    exclude.extend(
+        deny_set(DenySet::KernelPrivate, &paths)
+            .into_iter()
+            .map(|r| r.path)
+            .filter(|p| *p != config_dir),
+    );
+    exclude.sort();
+    exclude.dedup();
+    let mut inventory_skip = vec![home, PathBuf::from("/var/tmp")];
+    inventory_skip.extend(workspaces);
+    Ok(Ctx {
+        socket: config.socket.clone(),
+        apt_root: apt_root(&private_dir),
+        private_dir,
+        anchors,
+        protected: Protected {
+            anchors: restorable,
+            andromeda,
+            bin_dirs,
+        },
+        exclude,
+        exclude_strict: vec![config_dir],
+        inventory_skip,
+        paths,
+        withdrawn: None,
+    })
+}
+
+/// A root-owned 0700 directory, made if absent, refused if anything else.
+fn private_directory(dir: &Path) -> Result<(), String> {
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(format!("{}: {err}", dir.display())),
+    }
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !meta.is_dir() || meta.uid() != 0 || meta.permissions().mode() & 0o777 != 0o700 {
+        return Err(format!(
+            "{} must be a root-owned directory with mode 0700",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Why the channel cannot run here, if it cannot (T06 §4.4.3, fail closed).
+fn problems() -> Vec<String> {
+    let mut out = Vec::new();
+    for program in [APT_GET, DPKG_DEB] {
+        match std::fs::metadata(program) {
+            Ok(m) if m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0 => {}
+            Ok(_) => out.push(format!(
+                "{program} is not a root-owned file nobody else can write"
+            )),
+            Err(err) => out.push(format!("{program}: {err}")),
+        }
+    }
+    match crate::launcher::landlock::probe_abi() {
+        Some(abi) if abi >= 4 => {}
+        Some(abi) => out.push(format!("Landlock ABI {abi} has no TCP rule (needs 4)")),
+        None => out.push("no Landlock".into()),
+    }
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    if !status.lines().any(|l| l.starts_with("Seccomp:")) {
+        out.push("no seccomp".into());
+    }
+    out
+}
+
+/// Entry point of `andromeda-sandbox apt-worker --config <path>`.
+pub fn main(config_path: &Path) -> ExitCode {
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("andromeda-sandbox apt-worker: must run as root");
+        return ExitCode::from(1);
+    }
+    // First of all: the worker's own narrowing.
+    if let Err(err) = caps::narrow_apt_worker() {
+        eprintln!("andromeda-sandbox apt-worker: capabilities: {err}");
+        return ExitCode::from(1);
+    }
+    let _ = rustix::thread::set_no_new_privs(true);
+    let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+    rustix::process::umask(Mode::from_raw_mode(0o077));
+    let ctx = std::fs::read_to_string(config_path)
+        .map_err(|err| format!("{}: {err}", config_path.display()))
+        .and_then(|text| {
+            let layout = andromeda_core::install_layout().ok_or("no install layout")?;
+            SpawnerConfig::parse(&text, &layout).map_err(|err| err.to_string())
+        })
+        .and_then(|config| resolve(&config));
+    let mut ctx = match ctx {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            eprintln!("andromeda-sandbox apt-worker: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let link = std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .map(std::os::unix::net::UnixStream::from)
+        .and_then(|s| s.set_nonblocking(true).map(|()| s));
+    let link = match link {
+        Ok(link) => link,
+        Err(err) => {
+            eprintln!(
+                "andromeda-sandbox apt-worker: standard input is not the helper's socket: {err}"
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let mut problems = problems();
+    if let Err(err) = private_directory(&ctx.apt_root) {
+        problems.push(err);
+    }
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return ExitCode::from(1);
+    };
+    runtime.block_on(async move {
+        let Ok(link) = tokio::net::UnixStream::from_std(link) else {
+            return ExitCode::from(1);
+        };
+        serve(&mut ctx, link, problems).await;
+        ExitCode::SUCCESS
+    })
+}
+
+/// Messages from the helper, read by their own task so a frame is never
+/// lost to a cancelled read.
+async fn serve(ctx: &mut Ctx, link: tokio::net::UnixStream, problems: Vec<String>) {
+    let (mut reader, mut writer) = link.into_split();
+    let (out, mut out_rx) = mpsc::channel::<Frame>(8);
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = out_rx.recv().await {
+            if write_frame(&mut writer, &frame, Direction::ToClient)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let (inbox_tx, mut inbox) = mpsc::channel::<ToWorker>(8);
+    tokio::spawn(async move {
+        loop {
+            let message = match read_frame(&mut reader, Direction::ToHelper).await {
+                Ok(Some(Frame::Control(text))) => serde_json::from_str::<ToWorker>(&text),
+                _ => break,
+            };
+            let Ok(message) = message else { break };
+            if inbox_tx.send(message).await.is_err() {
+                break;
+            }
+        }
+    });
+    let ready = FromWorker::Ready {
+        problems: problems.clone(),
+    };
+    send(&out, &ready).await;
+    while let Some(message) = inbox.recv().await {
+        match message {
+            ToWorker::Run {
+                request,
+                cgroup_dir,
+            } => {
+                let done = if problems.is_empty() {
+                    run(ctx, &request, cgroup_dir, &mut inbox, &out).await
+                } else {
+                    failed_before_start(&request, problems.join("; "))
+                };
+                if let Some(reason) = &ctx.withdrawn {
+                    send(
+                        &out,
+                        &FromWorker::Withdrawn {
+                            reason: reason.clone(),
+                        },
+                    )
+                    .await;
+                }
+                send(&out, &FromWorker::Done(Box::new(done))).await;
+            }
+            ToWorker::Selfcheck { seccomp_base } => {
+                let result = if problems.is_empty() {
+                    run_selfcheck(ctx, seccomp_base, &mut inbox, &out).await
+                } else {
+                    Err(problems.join("; "))
+                };
+                send(&out, &FromWorker::Selfcheck { result }).await;
+            }
+            ToWorker::Signal { .. } => {}
+        }
+    }
+    drop(out);
+    let _ = writer_task.await;
+}
+
+async fn send(out: &mpsc::Sender<Frame>, message: &FromWorker) {
+    if let Ok(text) = serde_json::to_string(message) {
+        let _ = out.send(Frame::Control(text)).await;
+    }
+}
+
+fn empty_usage() -> ExitUsage {
+    ExitUsage {
+        cpu_user_ms: None,
+        cpu_sys_ms: None,
+        memory_peak_bytes: None,
+    }
+}
+
+fn failed_before_start(request: &AptRequest, error: String) -> AptDone {
+    AptDone {
+        spawn_id: request.spawn_id,
+        outcome: AptOutcome::Failed,
+        phase: None,
+        exit_code: None,
+        signal: None,
+        usage: empty_usage(),
+        oom_kill: false,
+        leftovers_killed: 0,
+        backstop: false,
+        refused: Vec::new(),
+        integrity: Vec::new(),
+        audited: Vec::new(),
+        new_privileged: Vec::new(),
+        error: Some(error),
+    }
+}
+
+/// Raise the worker's effective set for `f`, lower it again after.
+fn raised<T>(f: impl FnOnce() -> T) -> T {
+    let _ = caps::set_effective(caps::APT_WORKER_RAISED);
+    let value = f();
+    let _ = caps::set_effective(rustix::thread::CapabilitySet::empty());
+    value
+}
+
+/// What one run has to remember between phases.
+struct RunState {
+    killed: bool,
+    backstop: bool,
+    failed: bool,
+    phase: Option<AptPhase>,
+    exit_code: Option<i32>,
+    signal: Option<String>,
+    leftovers: u32,
+    refused: Vec<PreflightFinding>,
+    error: Option<String>,
+}
+
+/// One apt run, from the snapshot to the check.
+#[allow(clippy::too_many_lines)] // the phases of §4.4.3 in order, then the check
+async fn run(
+    ctx: &mut Ctx,
+    request: &AptRequest,
+    cgroup_dir: Option<PathBuf>,
+    inbox: &mut mpsc::Receiver<ToWorker>,
+    out: &mpsc::Sender<Frame>,
+) -> AptDone {
+    if let Some(reason) = &ctx.withdrawn {
+        return failed_before_start(request, format!("the channel is withdrawn: {reason}"));
+    }
+    if let Err(err) = request.validate_shape() {
+        return failed_before_start(request, err.to_string());
+    }
+    let tmpdir = ctx.apt_root.join(format!("tmp-{}", request.spawn_id));
+    if let Err(err) = std::fs::DirBuilder::new().mode(0o700).create(&tmpdir) {
+        return failed_before_start(request, format!("{}: {err}", tmpdir.display()));
+    }
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_secs(u64::from(request.limits.wall_seconds))
+        + BACKSTOP_GRACE;
+    let snapshot = raised(|| integrity::snapshot(&ctx.anchors));
+    let snapshot = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&tmpdir);
+            return failed_before_start(request, format!("snapshot: {err}"));
+        }
+    };
+    let roots = inventory::roots();
+    let before = raised(|| inventory::take(&roots, &ctx.inventory_skip));
+    let mut st = RunState {
+        killed: false,
+        backstop: false,
+        failed: false,
+        phase: None,
+        exit_code: None,
+        signal: None,
+        leftovers: 0,
+        refused: Vec::new(),
+        error: None,
+    };
+    let mut policy = None;
+    let mut extra_findings = Vec::new();
+    let phases: &[AptPhase] = match request.operation {
+        AptOperation::Update => &[AptPhase::Update],
+        AptOperation::Install => &[AptPhase::Download, AptPhase::Preflight, AptPhase::Install],
+        AptOperation::Remove => &[AptPhase::Remove],
+    };
+    let launcher = Launcher {
+        ctx,
+        request,
+        cgroup_dir: cgroup_dir.as_deref(),
+        tmpdir: &tmpdir,
+        deadline,
+    };
+    for phase in phases {
+        if st.killed || st.failed || !st.refused.is_empty() {
+            break;
+        }
+        match phase {
+            AptPhase::Download => clear_archives(),
+            AptPhase::Preflight => {
+                preflight_all(&launcher, &mut st, inbox, out).await;
+                continue;
+            }
+            AptPhase::Install | AptPhase::Remove => match PolicyRcD::install() {
+                Ok(installed) => policy = Some(installed),
+                Err(err) => {
+                    st.failed = true;
+                    st.error = Some(format!("{POLICY_RC_D}: {err}"));
+                    break;
+                }
+            },
+            _ => {}
+        }
+        let result = launcher
+            .phase(*phase, None, None, &mut st, inbox, out)
+            .await;
+        if result.is_none() {
+            break;
+        }
+    }
+    if let Some(policy) = policy {
+        extra_findings.extend(policy.finish());
+    }
+    let report = raised(|| snapshot.check_and_restore());
+    let after = raised(|| inventory::take(&roots, &ctx.inventory_skip));
+    let _ = std::fs::remove_dir_all(&tmpdir);
+    let mut integrity = report.findings;
+    integrity.extend(extra_findings);
+    if report.unrestorable {
+        ctx.withdrawn = Some(format!(
+            "a protected path changed and could not be restored in run {}",
+            request.spawn_id
+        ));
+    }
+    let (usage, oom_kill) = cgroup_dir
+        .as_deref()
+        .map_or_else(|| (empty_usage(), false), super::cgroup::usage);
+    let outcome = if !integrity.is_empty() {
+        AptOutcome::Integrity
+    } else if st.killed {
+        AptOutcome::Killed
+    } else if !st.refused.is_empty() {
+        AptOutcome::Refused
+    } else if st.failed {
+        AptOutcome::Failed
+    } else {
+        AptOutcome::Succeeded
+    };
+    AptDone {
+        spawn_id: request.spawn_id,
+        outcome,
+        phase: st.phase,
+        exit_code: st.exit_code,
+        signal: st.signal,
+        usage,
+        oom_kill,
+        leftovers_killed: st.leftovers,
+        backstop: st.backstop,
+        refused: st.refused,
+        integrity,
+        audited: report.audited,
+        new_privileged: after.new_since(&before),
+        error: st.error,
+    }
+}
+
+/// Downloaded archives of earlier runs go first, so that every archive
+/// present after `download` belongs to this run and is preflighted.
+fn clear_archives() {
+    let dir = Path::new(ARCHIVES);
+    for sub in [dir.to_path_buf(), dir.join("partial")] {
+        if let Ok(entries) = std::fs::read_dir(&sub) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e == "deb")
+                    && entry
+                        .file_type()
+                        .is_ok_and(|t| t.is_file() || t.is_symlink())
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+}
+
+/// Every `.deb` in the archive directory, as regular files with apt's
+/// names; anything else there fails the preflight closed.
+fn archives() -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(ARCHIVES).map_err(|e| format!("{ARCHIVES}: {e}"))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(format!(
+                "archive name {} is not UTF-8",
+                name.to_string_lossy()
+            ));
+        };
+        if Path::new(name).extension().is_none_or(|e| e != "deb") {
+            continue;
+        }
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if !kind.is_file() || !package::archive_name(name) {
+            return Err(format!("{name} is not a plain archive"));
+        }
+        out.push(entry.path());
+    }
+    out.sort();
+    Ok(out)
+}
+
+async fn preflight_all(
+    launcher: &Launcher<'_>,
+    st: &mut RunState,
+    inbox: &mut mpsc::Receiver<ToWorker>,
+    out: &mpsc::Sender<Frame>,
+) {
+    let archives = match archives() {
+        Ok(list) if !list.is_empty() => list,
+        Ok(_) => return,
+        Err(err) => {
+            st.failed = true;
+            st.error = Some(format!("preflight: {err}"));
+            return;
+        }
+    };
+    for archive in archives {
+        let mut listing = Vec::new();
+        if launcher
+            .phase(
+                AptPhase::Preflight,
+                Some(&archive),
+                Some(&mut listing),
+                st,
+                inbox,
+                out,
+            )
+            .await
+            .is_none()
+        {
+            return;
+        }
+        let name = archive
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let entries = match preflight::parse(&String::from_utf8_lossy(&listing)) {
+            Ok(entries) => entries,
+            Err(err) => {
+                st.failed = true;
+                st.error = Some(format!("preflight of {name}: {err}"));
+                return;
+            }
+        };
+        let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+        st.refused.extend(preflight::check(
+            &name,
+            &entries,
+            &launcher.ctx.protected,
+            &exists,
+        ));
+    }
+    if !st.refused.is_empty() {
+        st.error = Some(
+            "preflight refused the packages; apply them through packages.toml's [[apt]] at the next start"
+                .into(),
+        );
+    }
+}
+
+/// Launches phases of one run.
+struct Launcher<'a> {
+    ctx: &'a Ctx,
+    request: &'a AptRequest,
+    cgroup_dir: Option<&'a Path>,
+    tmpdir: &'a Path,
+    deadline: tokio::time::Instant,
+}
+
+impl Launcher<'_> {
+    fn spec(&self, phase: AptPhase, archive: Option<&Path>, selfcheck: Vec<String>) -> AptSpec {
+        AptSpec {
+            request: self.request.clone(),
+            phase,
+            resolved: AptResolved {
+                launch_id: SpawnId::new(),
+                cgroup_dir: self.cgroup_dir.map(Path::to_path_buf),
+                tmpdir: self.tmpdir.to_path_buf(),
+                exclude: self.ctx.exclude.clone(),
+                exclude_strict: self.ctx.exclude_strict.clone(),
+                archive: archive.map(Path::to_path_buf),
+                selfcheck,
+            },
+        }
+    }
+
+    /// Run one phase. Returns `None` when the run must stop (the phase
+    /// failed, exited non-zero or was killed); `capture` collects standard
+    /// output instead of forwarding it.
+    async fn phase(
+        &self,
+        phase: AptPhase,
+        archive: Option<&Path>,
+        capture: Option<&mut Vec<u8>>,
+        st: &mut RunState,
+        inbox: &mut mpsc::Receiver<ToWorker>,
+        out: &mpsc::Sender<Frame>,
+    ) -> Option<()> {
+        let spec = self.spec(phase, archive, Vec::new());
+        self.launch(spec, capture, st, inbox, out).await
+    }
+
+    #[allow(clippy::too_many_lines)] // start, status, supervise, settle: one phase
+    async fn launch(
+        &self,
+        spec: AptSpec,
+        mut capture: Option<&mut Vec<u8>>,
+        st: &mut RunState,
+        inbox: &mut mpsc::Receiver<ToWorker>,
+        out: &mpsc::Sender<Frame>,
+    ) -> Option<()> {
+        let phase = spec.phase;
+        st.phase = Some(phase);
+        let id = spec.resolved.launch_id;
+        let spec_path = self.ctx.private_dir.join(package::spec_file_name(&id));
+        let status_path = self
+            .ctx
+            .private_dir
+            .join(crate::launcher::spec::status_file_name(&id));
+        let fail = |st: &mut RunState, message: String| {
+            st.failed = true;
+            st.error = Some(format!("{phase}: {message}"));
+            None
+        };
+        let started = (|| -> Result<_, String> {
+            process::write_spec(&spec_path, &spec).map_err(|e| e.to_string())?;
+            rustix::fs::mkfifoat(CWD, &status_path, Mode::from_raw_mode(0o600))
+                .map_err(|e| e.to_string())?;
+            let status = tokio::net::unix::pipe::OpenOptions::new()
+                .open_receiver(&status_path)
+                .map_err(|e| e.to_string())?;
+            // `/proc/self/exe`: this very binary, whatever happens to its
+            // path while the channel runs.
+            let child = Command::new("/proc/self/exe")
+                .args(["run", "--apt", &id.to_string()])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(false)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            Ok((child, status))
+        })();
+        let (mut child, status) = match started {
+            Ok(started) => started,
+            Err(err) => {
+                process::cleanup(&spec_path, &status_path);
+                return fail(st, err);
+            }
+        };
+        let pid = child.id().unwrap_or(0);
+        let at = Placement {
+            pid,
+            cgroup: self.cgroup_dir.map(Path::to_path_buf),
+        };
+        let (killed_tx, mut killed_rx) = watch::channel(st.killed);
+        let launch = {
+            let reading = process::read_status(&status, &mut child, &mut killed_rx);
+            tokio::pin!(reading);
+            loop {
+                tokio::select! {
+                    launch = &mut reading => break launch,
+                    message = inbox.recv() => match message {
+                        Some(ToWorker::Signal { .. }) | None => {
+                            st.killed = true;
+                            let _ = killed_tx.send(true);
+                        }
+                        Some(_) => {}
+                    },
+                }
+            }
+        };
+        drop(status);
+        process::cleanup(&spec_path, &status_path);
+        let digest = self.request.launch_digest().unwrap_or_default();
+        let applied = match launch {
+            Launch::Applied(applied)
+                if applied.launch_digest == digest
+                    && applied.spawn_id == self.request.spawn_id
+                    && applied.uid == 0
+                    && applied.caps == APT_CAPS =>
+            {
+                applied
+            }
+            Launch::Applied(_) => {
+                self.settle(&at, &mut child, st).await;
+                return fail(st, "the launcher applied something else".into());
+            }
+            Launch::Failed(failure, _) => {
+                self.settle(&at, &mut child, st).await;
+                if st.killed {
+                    return None;
+                }
+                return fail(st, format!("{}: {}", failure.step, failure.message));
+            }
+        };
+        send(
+            out,
+            &FromWorker::Phase(AptPhaseStarted {
+                spawn_id: self.request.spawn_id,
+                phase,
+                pid,
+                applied,
+            }),
+        )
+        .await;
+
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let mut out_buf = vec![0_u8; 16 * 1024];
+        let mut err_buf = vec![0_u8; 16 * 1024];
+        let status = loop {
+            tokio::select! {
+                read = process::read_some(&mut stdout, &mut out_buf) => match read {
+                    Ok(n) if n > 0 => match capture.as_deref_mut() {
+                        Some(buf) if buf.len() < MAX_LISTING => buf.extend_from_slice(&out_buf[..n]),
+                        Some(_) => {}
+                        None => { let _ = out.send(Frame::Stdout(out_buf[..n].to_vec())).await; }
+                    },
+                    _ => stdout = None,
+                },
+                read = process::read_some(&mut stderr, &mut err_buf) => match read {
+                    Ok(n) if n > 0 => { let _ = out.send(Frame::Stderr(err_buf[..n].to_vec())).await; }
+                    _ => stderr = None,
+                },
+                message = inbox.recv() => match message {
+                    Some(ToWorker::Signal { signal }) => {
+                        st.killed = true;
+                        process::deliver(&at, signal, SignalTarget::Group);
+                    }
+                    None => {
+                        st.killed = true;
+                        process::deliver(&at, Signal::Kill, SignalTarget::Group);
+                    }
+                    Some(_) => {}
+                },
+                status = child.wait() => break status,
+                () = tokio::time::sleep_until(self.deadline) => {
+                    st.killed = true;
+                    st.backstop = true;
+                    process::deliver(&at, Signal::Kill, SignalTarget::Group);
+                }
+            }
+        };
+        // Bounded drain of what the pipes still hold.
+        let drain = async {
+            while stdout.is_some() || stderr.is_some() {
+                tokio::select! {
+                    read = process::read_some(&mut stdout, &mut out_buf) => match read {
+                        Ok(n) if n > 0 => match capture.as_deref_mut() {
+                            Some(buf) if buf.len() < MAX_LISTING => buf.extend_from_slice(&out_buf[..n]),
+                            Some(_) => {}
+                            None => { let _ = out.send(Frame::Stdout(out_buf[..n].to_vec())).await; }
+                        },
+                        _ => stdout = None,
+                    },
+                    read = process::read_some(&mut stderr, &mut err_buf) => match read {
+                        Ok(n) if n > 0 => { let _ = out.send(Frame::Stderr(err_buf[..n].to_vec())).await; }
+                        _ => stderr = None,
+                    },
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+        self.settle(&at, &mut child, st).await;
+        match status {
+            Ok(status) => {
+                use std::os::unix::process::ExitStatusExt;
+                st.exit_code = status.code();
+                st.signal = status.signal().map(process::signal_name);
+                if status.success() && !st.killed {
+                    Some(())
+                } else {
+                    st.failed |= !st.killed;
+                    None
+                }
+            }
+            Err(err) => fail(st, err.to_string()),
+        }
+    }
+
+    /// Kill whatever of the phase is left and wait until it is gone: the
+    /// check must not run while anything of the run can still write.
+    async fn settle(&self, at: &Placement, child: &mut tokio::process::Child, st: &mut RunState) {
+        let left = |at: &Placement| match &at.cgroup {
+            Some(dir) => super::cgroup::members(dir).len(),
+            None => process::group_members(at.pid).len(),
+        };
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        let leftovers = left(at);
+        st.leftovers = st
+            .leftovers
+            .saturating_add(u32::try_from(leftovers).unwrap_or(u32::MAX));
+        let deadline = tokio::time::Instant::now() + SETTLE;
+        loop {
+            let busy = match &at.cgroup {
+                Some(dir) => super::cgroup::populated(dir),
+                None => left(at) > 0,
+            };
+            if !busy || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            process::deliver(at, Signal::Kill, SignalTarget::Group);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// The run's `policy-rc.d`: it refuses every service start, so a
+/// maintainer script cannot start a root daemon. A file that was there is
+/// kept and put back.
+struct PolicyRcD {
+    original: Option<(Vec<u8>, u32)>,
+    installed: std::fs::Metadata,
+}
+
+/// The policy hook's content: `exit 101` means "action forbidden".
+const POLICY_SCRIPT: &[u8] =
+    b"#!/bin/sh\n# Installed by the Andromeda apt channel for one run.\nexit 101\n";
+
+impl PolicyRcD {
+    fn install() -> std::io::Result<Self> {
+        let path = Path::new(POLICY_RC_D);
+        let original = match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => Some((std::fs::read(path)?, meta.mode() & 0o7777)),
+            Ok(_) => return Err(std::io::Error::other("is not a regular file")),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        write_root_file(path, POLICY_SCRIPT, 0o755)?;
+        Ok(Self {
+            original,
+            installed: std::fs::symlink_metadata(path)?,
+        })
+    }
+
+    /// Compare with what was installed, then put the original back.
+    fn finish(self) -> Option<IntegrityFinding> {
+        let path = Path::new(POLICY_RC_D);
+        let now = std::fs::symlink_metadata(path).ok();
+        let changed = now.as_ref().is_none_or(|m| {
+            (
+                m.ino(),
+                m.ctime(),
+                m.ctime_nsec(),
+                m.size(),
+                m.mode(),
+                m.uid(),
+            ) != (
+                self.installed.ino(),
+                self.installed.ctime(),
+                self.installed.ctime_nsec(),
+                self.installed.size(),
+                self.installed.mode(),
+                self.installed.uid(),
+            )
+        });
+        let restored = match &self.original {
+            Some((content, mode)) => write_root_file(path, content, *mode).is_ok(),
+            None => match std::fs::remove_file(path) {
+                Ok(()) => true,
+                Err(err) => err.kind() == ErrorKind::NotFound,
+            },
+        };
+        changed.then(|| IntegrityFinding {
+            path: POLICY_RC_D.to_owned(),
+            change: "modified".into(),
+            restored,
+        })
+    }
+}
+
+fn write_root_file(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_extension("andromeda-tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(content)?;
+    drop(file);
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+    std::fs::rename(&tmp, path)
+}
+
+/// The channel's selfcheck: the launcher's root mode with the network plan
+/// running `andromeda-sandbox selfcheck --package-manager`.
+async fn run_selfcheck(
+    ctx: &Ctx,
+    seccomp_base: Option<u32>,
+    inbox: &mut mpsc::Receiver<ToWorker>,
+    out: &mpsc::Sender<Frame>,
+) -> Result<crate::proto::SelftestResult, String> {
+    let request = AptRequest {
+        spawn_id: SpawnId::new(),
+        operation: AptOperation::Update,
+        packages: Vec::new(),
+        proxy: Some(format!("http://selfcheck:probe@127.0.0.1:{SELFCHECK_PORT}")),
+        hidden_paths: Vec::new(),
+        limits: SpawnLimits {
+            wall_seconds: 15,
+            cpu_seconds: Some(5),
+            memory_bytes: Some(256 << 20),
+            max_processes: Some(16),
+        },
+        label: "apt-selfcheck".into(),
+    };
+    let tmpdir = ctx.apt_root.join(format!("tmp-{}", request.spawn_id));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&tmpdir)
+        .map_err(|e| e.to_string())?;
+    // Root with DAC_OVERRIDE could write anywhere DAC says no; only
+    // Landlock refuses a file here.
+    let probe = PathBuf::from(format!("/var/tmp/andromeda-pm-probe-{}", SpawnId::new()));
+    let made = std::fs::DirBuilder::new().mode(0o700).create(&probe);
+    let args = SelfcheckArgs {
+        kernel_dir: ctx.paths.kernel_dir(),
+        spawner_sock: ctx.socket.clone(),
+        lisa_home: None,
+        probe_dir: made.is_ok().then(|| probe.clone()),
+        seccomp: seccomp_base,
+        egress: false,
+        dns: false,
+        package_manager: Some(SELFCHECK_PORT),
+    };
+    let launcher = Launcher {
+        ctx,
+        request: &request,
+        cgroup_dir: None,
+        tmpdir: &tmpdir,
+        deadline: tokio::time::Instant::now() + Duration::from_secs(20),
+    };
+    let spec = launcher.spec(AptPhase::Selfcheck, None, args.to_args());
+    let mut stdout = Vec::new();
+    let mut st = RunState {
+        killed: false,
+        backstop: false,
+        failed: false,
+        phase: None,
+        exit_code: None,
+        signal: None,
+        leftovers: 0,
+        refused: Vec::new(),
+        error: None,
+    };
+    // The selfcheck exits 1 when a check fails; the report says which.
+    let _ = launcher
+        .launch(spec, Some(&mut stdout), &mut st, inbox, out)
+        .await;
+    let _ = std::fs::remove_dir_all(&probe);
+    let _ = std::fs::remove_dir_all(&tmpdir);
+    let requested = args.checks();
+    match serde_json::from_slice::<SelfcheckReport>(&stdout) {
+        Ok(report) => {
+            report.validate(&requested)?;
+            for check in report.checks.iter().filter(|c| !c.ok) {
+                eprintln!(
+                    "andromeda-sandbox apt-worker: selfcheck {}: {}",
+                    check.name, check.detail
+                );
+            }
+            let mut result = report.result(&requested);
+            if made.is_err() {
+                result.ok = false;
+                result.failed.push(selfcheck::LANDLOCK_WRITE.to_owned());
+            }
+            Ok(result)
+        }
+        Err(err) => Err(format!(
+            "the selfcheck did not report: {err}; {}",
+            st.error.unwrap_or_default()
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tmpdir_root_is_a_sibling_outside_the_private_directory() {
+        let private = Path::new("/run/x-sandbox");
+        let root = apt_root(private);
+        assert_eq!(root, Path::new("/run/x-sandbox-apt"));
+        assert!(!root.starts_with(private));
+    }
+}

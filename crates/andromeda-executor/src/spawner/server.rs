@@ -63,6 +63,8 @@ pub struct HelperState {
     pub(super) cgroups: Option<super::cgroup::Cgroups>,
     info: HelperInfo,
     registry: Mutex<Registry>,
+    /// The root apt channel (T06 §4.4.3).
+    pub(super) apt: super::apt::Channel,
 }
 
 #[derive(Default)]
@@ -85,6 +87,8 @@ pub(super) struct Entry {
     pub(super) kill: watch::Sender<bool>,
     pub(super) control: Option<mpsc::Sender<ProcControl>>,
     pub(super) exit: Option<Exit>,
+    /// An apt run (§4.4.3): every `kill_all` kills it, `list` omits it.
+    apt: bool,
 }
 
 impl HelperState {
@@ -126,10 +130,11 @@ impl HelperState {
     pub(super) async fn refresh_capabilities(self: &Arc<Self>) -> HelperCapabilities {
         let _one = self.selftest.lock().await;
         let previous = self.capabilities().selftest;
-        let Some(next) = super::selftest::run(self, &self.base_capabilities, &previous).await
+        let Some(mut next) = super::selftest::run(self, &self.base_capabilities, &previous).await
         else {
             return self.capabilities();
         };
+        super::apt::selftest(self, &mut next).await;
         let changed = {
             let mut current = self
                 .capabilities
@@ -143,6 +148,103 @@ impl HelperState {
             let _ = self.changes.send(next.clone());
         }
         next
+    }
+
+    /// Push the apt channel's current state if it changed the report (the
+    /// channel was withdrawn or its worker lost).
+    pub(super) fn push_capabilities(&self) {
+        let next = {
+            let mut current = self
+                .capabilities
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let report = self.apt.report();
+            if current.root_package_manager == report {
+                return;
+            }
+            current.root_package_manager = report;
+            current.clone()
+        };
+        let _ = self.changes.send(next);
+    }
+
+    /// Admit an `apt` request (§4.4.3) and reserve its id: H2, H4 (any
+    /// frozen account refuses it), H13 (`available`), H14 with H8, H10 and
+    /// the label (`validate_shape`), and H12 (`free`: no other apt run).
+    /// Returns the entry's kill flag.
+    pub(super) fn admit_apt(
+        &self,
+        request: &crate::proto::AptRequest,
+        available: bool,
+        free: bool,
+    ) -> Result<watch::Receiver<bool>, ShapeError> {
+        let shape = |rule, code, message: String| ShapeError {
+            rule,
+            code,
+            message,
+        };
+        let check = |registry: &Registry| {
+            if registry.entries.contains_key(&request.spawn_id) {
+                return Err(shape(
+                    "H2",
+                    ErrorCode::SpawnIdInUse,
+                    format!("spawn {} is in use", request.spawn_id),
+                ));
+            }
+            if !registry.blocked.is_empty() {
+                return Err(shape(
+                    "H4",
+                    ErrorCode::Blocked,
+                    "new spawns are frozen".into(),
+                ));
+            }
+            Ok(())
+        };
+        check(&self.registry())?;
+        if !available {
+            return Err(shape(
+                "H13",
+                ErrorCode::PackageManagerUnavailable,
+                format!(
+                    "the root apt channel is not available (mode {})",
+                    self.apt.mode
+                ),
+            ));
+        }
+        request.validate_shape()?;
+        let mut registry = self.registry();
+        check(&registry)?;
+        let busy = registry.entries.values().any(|e| e.apt && e.exit.is_none());
+        if !free || busy {
+            return Err(shape(
+                "H12",
+                ErrorCode::TooManySpawns,
+                "another apt run is in progress".into(),
+            ));
+        }
+        let kill = watch::Sender::new(false);
+        let receiver = kill.subscribe();
+        registry.entries.insert(
+            request.spawn_id,
+            Entry {
+                label: request.label.clone(),
+                kind: SpawnKind::Exec,
+                account: Account::Tool,
+                pid: 0,
+                started_at: Utc::now(),
+                attached: true,
+                kill,
+                control: None,
+                exit: None,
+                apt: true,
+            },
+        );
+        Ok(receiver)
+    }
+
+    /// Drop an entry that ended without an `exit` to keep.
+    pub(super) fn forget(&self, id: &SpawnId) {
+        self.registry().entries.remove(id);
     }
 
     /// Run H2–H12 and reserve the spawn id. On success the entry exists
@@ -221,6 +323,7 @@ impl HelperState {
                 kill: watch::Sender::new(false),
                 control: Some(control),
                 exit: None,
+                apt: false,
             },
         );
         Ok(profile)
@@ -273,7 +376,7 @@ impl HelperState {
             registry
                 .entries
                 .iter()
-                .filter(|(_, e)| accounts.contains(&e.account) && e.exit.is_none())
+                .filter(|(_, e)| (e.apt || accounts.contains(&e.account)) && e.exit.is_none())
                 .map(|(id, e)| {
                     e.kill.send_replace(true);
                     *id
@@ -357,7 +460,7 @@ impl HelperState {
         let mut spawns: Vec<LiveSpawn> = registry
             .entries
             .iter()
-            .filter(|(_, e)| e.pid != 0)
+            .filter(|(_, e)| e.pid != 0 && !e.apt)
             .map(|(id, e)| LiveSpawn {
                 spawn_id: *id,
                 label: e.label.clone(),
@@ -406,6 +509,7 @@ pub fn main(config_path: &Path) -> ExitCode {
             }
         };
         let state = Arc::new(state);
+        state.apt.open().await;
         // Step 6: the selfcheck needs the spawn path and so the runtime. It
         // runs before the first connection is accepted, under the narrowed
         // capability sets every later spawn inherits.
@@ -581,6 +685,7 @@ fn sweep_at_startup(launcher: &Path, accounts: &Accounts) {
     }
 }
 
+#[allow(clippy::too_many_lines)] // the steps of §4.4.1, one after another
 fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixListener), String> {
     // Step 1: root, and a root-owned configuration nobody else can write.
     if !rustix::process::geteuid().is_root() {
@@ -661,6 +766,11 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     let initial = caps::current().map_err(|err| format!("capget: {err}"))?;
     let egress = install_egress_filter(&config, &accounts, initial.effective);
 
+    // Before step 7: the apt worker takes its capabilities with it
+    // (§4.4.3); the helper narrows exactly as without it.
+    let mode = config.root_package_manager.mode();
+    let apt_worker = super::apt::start(&launcher, config_path, mode, config.force_personal);
+
     // Step 7: narrow the capability sets.
     caps::narrow_for_listen().map_err(|err| format!("narrowing capabilities: {err}"))?;
 
@@ -671,6 +781,10 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
     // The capability report before the selfcheck (step 6, which runs once
     // the runtime is up).
     let mut capabilities = report(&accounts, initial.permitted, resident);
+    capabilities.root_package_manager = crate::proto::PackageManagerReport {
+        mode,
+        available: false,
+    };
     if let Some(cgroups) = &cgroups {
         capabilities.cgroup = cgroups.report();
     }
@@ -700,6 +814,7 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
             cgroups,
             info,
             registry: Mutex::new(Registry::default()),
+            apt: super::apt::Channel::new(mode, apt_worker),
         },
         listener,
     ))
@@ -753,7 +868,7 @@ fn remove_leftovers(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if [".spec.json", ".json.tmp", ".status", ".sock"]
+        if [".spec.json", ".apt.json", ".json.tmp", ".status", ".sock"]
             .iter()
             .any(|suffix| name.ends_with(suffix))
         {
@@ -921,13 +1036,13 @@ fn notify_ready() {
 // Connections
 // ---------------------------------------------------------------------------
 
-enum Received {
+pub(super) enum Received {
     Message(ClientMessage),
     Frame(Frame),
     Closed,
 }
 
-async fn receive(reader: &mut OwnedReadHalf) -> Result<Received, ErrorMessage> {
+pub(super) async fn receive(reader: &mut OwnedReadHalf) -> Result<Received, ErrorMessage> {
     match read_frame(reader, Direction::ToHelper).await {
         Ok(Some(Frame::Control(text))) => ClientMessage::decode(&text)
             .map(Received::Message)
@@ -942,7 +1057,7 @@ async fn receive(reader: &mut OwnedReadHalf) -> Result<Received, ErrorMessage> {
     }
 }
 
-async fn reply(out: &mpsc::Sender<Frame>, message: HelperMessage) -> bool {
+pub(super) async fn reply(out: &mpsc::Sender<Frame>, message: HelperMessage) -> bool {
     match message.to_frame() {
         Ok(frame) => out.send(frame).await.is_ok(),
         Err(_) => false,
@@ -1150,6 +1265,10 @@ async fn process_loop(
                     basis,
                 ));
                 break (control, done);
+            }
+            Ok(Received::Message(ClientMessage::Apt(request))) => {
+                super::apt::serve(state, *request, reader, out).await;
+                return;
             }
             Ok(Received::Message(ClientMessage::Attach(attach))) => {
                 match attach_to(state, attach.spawn_id, out).await {

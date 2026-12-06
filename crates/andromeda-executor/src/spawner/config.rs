@@ -27,6 +27,18 @@ pub enum RootPackageManager {
     Disabled,
 }
 
+impl RootPackageManager {
+    /// The mode the capability report carries.
+    #[must_use]
+    pub const fn mode(self) -> crate::proto::PackageManagerMode {
+        match self {
+            Self::Auto => crate::proto::PackageManagerMode::Auto,
+            Self::Enabled => crate::proto::PackageManagerMode::On,
+            Self::Disabled => crate::proto::PackageManagerMode::Off,
+        }
+    }
+}
+
 /// `[spawner] cgroup_base`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CgroupBase {
@@ -43,6 +55,10 @@ pub struct SpawnerConfig {
     pub egress_filter: EgressFilterMode,
     pub root_package_manager: RootPackageManager,
     pub cgroup_base: CgroupBase,
+    /// `[posture] force_kind = "personal"`: `auto` then offers no apt
+    /// channel (§4.4.3). The section belongs to `andromedad`; only this key
+    /// is read here.
+    pub force_personal: bool,
 }
 
 #[derive(Debug, Error)]
@@ -181,6 +197,12 @@ impl SpawnerConfig {
             }
             other => return Err(invalid(format!("spawner.cgroup_base {other:?}"))),
         };
+        let force_personal = view
+            .rest
+            .get("posture")
+            .and_then(|p| p.get("force_kind"))
+            .and_then(toml::Value::as_str)
+            == Some("personal");
         let a = view.accounts;
         let _ = a.workspace_group;
         Ok(Self {
@@ -195,6 +217,7 @@ impl SpawnerConfig {
             egress_filter,
             root_package_manager,
             cgroup_base,
+            force_personal,
         })
     }
 }
@@ -229,6 +252,27 @@ mod tests {
         assert_eq!(config.paths.home(), std::path::Path::new("/srv/a"));
         assert_eq!(config.socket, config.paths.spawner_socket());
         assert!(config.socket.starts_with("/run/a"), "{:?}", config.socket);
+    }
+
+    /// `[posture] force_kind` is the one key of another section the helper
+    /// reads: `auto` then offers no apt channel (T06 §4.4.3).
+    #[test]
+    fn a_forced_personal_posture_is_seen() {
+        assert!(!parse("schema = 1\n").unwrap().force_personal);
+        assert!(
+            parse("schema = 1\n[posture]\nforce_kind = \"personal\"\nmemory_limit_bytes = 0\n")
+                .unwrap()
+                .force_personal
+        );
+        assert!(
+            !parse("schema = 1\n[posture]\nforce_kind = \"\"\n")
+                .unwrap()
+                .force_personal
+        );
+        assert_eq!(
+            RootPackageManager::Enabled.mode(),
+            crate::proto::PackageManagerMode::On
+        );
     }
 
     #[test]
