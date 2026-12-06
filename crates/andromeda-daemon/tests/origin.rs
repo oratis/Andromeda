@@ -15,7 +15,7 @@ const OPERATOR: u32 = 1001;
 const START: u64 = 777_000;
 
 /// A process in the fake `/proc`: its parent, UIDs, controlling terminal,
-/// cgroup and login UID.
+/// cgroup, login UID and `NoNewPrivs` (`None`: no such line).
 struct Proc<'a> {
     pid: i32,
     ppid: i32,
@@ -24,6 +24,7 @@ struct Proc<'a> {
     tty: u32,
     cgroup: &'a str,
     loginuid: Option<&'a str>,
+    nnp: Option<u8>,
 }
 
 impl Default for Proc<'_> {
@@ -36,6 +37,7 @@ impl Default for Proc<'_> {
             tty: 0,
             cgroup: "0::/user.slice/session-3.scope",
             loginuid: Some("1001"),
+            nnp: Some(0),
         }
     }
 }
@@ -59,10 +61,13 @@ fn write(root: &Path, p: &Proc<'_>) {
         format!("{} (andro meda) x) {}\n", p.pid, fields.join(" ")),
     )
     .unwrap();
+    let nnp = p
+        .nnp
+        .map_or(String::new(), |n| format!("NoNewPrivs:\t{n}\n"));
     fs::write(
         dir.join("status"),
         format!(
-            "Name:\tandromeda\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\n",
+            "Name:\tandromeda\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\n{nnp}",
             p.ppid, p.uid, p.euid, p.euid, p.euid
         ),
     )
@@ -335,9 +340,13 @@ fn the_real_check() {
     let uid = rustix::process::getuid().as_raw();
     let evidence = agent_surface(Some(me), start, &facts(&[uid]));
     if cfg!(target_os = "linux") {
-        // Its own UID, or a login of it (a logged-in machine).
+        // Its own UID, or a login of it (a logged-in machine), or the
+        // `no_new_privs` of a sandboxed runner.
         let evidence = evidence.unwrap();
-        assert!(evidence.contains(&format!("uid {uid}")), "{evidence}");
+        assert!(
+            evidence.contains(&format!("uid {uid}")) || evidence.contains("no_new_privs"),
+            "{evidence}"
+        );
         assert!(start.is_some());
     } else {
         assert!(evidence.unwrap().contains("not available"));
@@ -385,5 +394,86 @@ fn check_2_follows_the_helpers_base() {
         judged("0::/andromeda/exec/x", None),
         None,
         "no base, no evidence"
+    );
+    // The VM unit: the helper's delegated unit cgroup.
+    let unit = Some("/sys/fs/cgroup/system.slice/andromeda-spawner.service");
+    assert!(judged("0::/system.slice/andromeda-spawner.service/exec/1", unit).is_some());
+    assert_eq!(judged("0::/system.slice/sshd.service", unit), None);
+    // A base that is the cgroup root (not delegated, default Docker): not
+    // applicable, whatever the process's cgroup.
+    for root in ["/sys/fs/cgroup", "/sys/fs/cgroup/", "/"] {
+        for cgroup in ["0::/", "0::/user.slice/session-3.scope", "0::/exec/1"] {
+            assert_eq!(judged(cgroup, Some(root)), None, "{root} {cgroup}");
+        }
+    }
+}
+
+/// Check 4a (coordinator, 2026-12-06): a process running with
+/// `no_new_privs`, as every spawn of the helper does, is refused, and so
+/// is one with such an ancestor; reparented to init by `setsid -f`, a
+/// spawn's descendant still has the flag (it is inherited and never
+/// cleared). A status without the field refuses. An operator's shell has
+/// it clear and passes.
+#[test]
+fn check_4a_refuses_no_new_privs() {
+    let judged = |procs: &[Proc<'_>]| {
+        let dir = tempfile::tempdir().unwrap();
+        for p in procs {
+            write(dir.path(), p);
+        }
+        check(dir.path(), &[AGENT])
+    };
+    assert_eq!(judged(&[Proc::default()]), None, "an operator's shell");
+    // A spawn's `setsid -f` grandchild: reparented to init, still flagged.
+    let evidence = judged(&[Proc {
+        nnp: Some(1),
+        ..Proc::default()
+    }])
+    .unwrap();
+    assert!(
+        evidence.contains("process 500 runs with no_new_privs"),
+        "{evidence}"
+    );
+    // An ancestor runs with it.
+    let evidence = judged(&[
+        Proc {
+            ppid: 400,
+            ..Proc::default()
+        },
+        Proc {
+            pid: 400,
+            ppid: 1,
+            nnp: Some(1),
+            ..Proc::default()
+        },
+    ])
+    .unwrap();
+    assert!(
+        evidence.contains("process 400 runs with no_new_privs"),
+        "{evidence}"
+    );
+    // No such line: refused, never assumed clear.
+    let evidence = judged(&[Proc {
+        nnp: None,
+        ..Proc::default()
+    }])
+    .unwrap();
+    assert!(evidence.contains("has no NoNewPrivs"), "{evidence}");
+    let evidence = judged(&[
+        Proc {
+            ppid: 400,
+            ..Proc::default()
+        },
+        Proc {
+            pid: 400,
+            ppid: 1,
+            nnp: None,
+            ..Proc::default()
+        },
+    ])
+    .unwrap();
+    assert!(
+        evidence.contains("/proc/400/status has no NoNewPrivs"),
+        "{evidence}"
     );
 }
