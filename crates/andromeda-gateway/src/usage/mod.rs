@@ -31,9 +31,9 @@ pub enum Source {
     /// The provider answered with an error status: no tokens are charged
     /// (T05 §4.8.1 现状).
     ErrorStatus,
-    /// A 200 stream whose first word was an error event (Anthropic's
+    /// A 200 stream whose first event was an error (Anthropic's
     /// `overloaded_error`, say): nothing was generated, as for an error
-    /// status.
+    /// status. An error after other events is a cut stream instead.
     ErrorEvent,
     /// Nothing reached the provider.
     NotSent,

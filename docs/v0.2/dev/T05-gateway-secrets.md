@@ -795,7 +795,7 @@ pub struct ModelCallContext { pub envelope: Envelope, pub taint: TaintState, pub
   Anthropic 的 `input_tokens` 与 `output_tokens`、OpenAI 的 `prompt_tokens` 与 `completion_tokens` 必须给出；Gemini 省略为 0 的字段，缺失按 0。
   Gemini 的 `toolUsePromptTokenCount` 计入输入（上表没有它）。Anthropic 的 `message_delta` 若带输入侧计数也照读，`null` 不覆盖 `message_start` 的值。
 - **流在最终用量之前断开时**（客户端挂断、上游出错、超时），已读到的计数只是一部分。只有读到收尾事件，用量才算完整：
-  - Anthropic：`message_delta`，并且之前的 `message_start` 给出了 `input_tokens`；
+  - Anthropic：给出 `output_tokens` 的 `message_delta`，并且之前的 `message_start` 给出了 `input_tokens`；
   - OpenAI：带 `usage` 的 chunk，并且其中每个 choice 都有 `finish_reason`（`choices` 为空也算）。所以每块都带累计用量的服务商（vLLM 的 `continuous_usage_stats`），只有最后一块才算完整；
   - Gemini：要求的每个回答（按 `index`）都出现过 `finishReason`，之后再来的用量块照样采纳。
 
@@ -804,10 +804,12 @@ pub struct ModelCallContext { pub envelope: Envelope, pub taint: TaintState, pub
 - **估算的输出上限（#196 复审）**：
   - OpenAI 取 `max_completion_tokens` 与 `max_tokens` 中较大的一个，因为兼容服务商可能只认其中一个；
   - 乘以请求要的回答数：OpenAI 的 `n`、Gemini 的 `generationConfig.candidateCount`，缺省或 0 按 1 算；
+  - Gemini 的字段两种拼法都读（`generationConfig.maxOutputTokens` 与 `generation_config.max_output_tokens`，`candidateCount` 与 `candidate_count`），因为 Google 的 JSON 解析两种都收；同一字段两种拼法都给了时拒绝，免得网关与上游各取一个；
   - 上限写成负数、小数、字符串，或 `generationConfig` 不是对象、有重复键时，G7 以 400 `bad_request`（`reason = "output_limit"`）拒绝，不让请求换个写法就落到默认的 4096。
 - **上游返回错误状态（≥ 300）**时记 `requests = 1`、token 为 0，`source = "error_status"`，不按“抽不到用量”去估算。
   错误响应不会生成输出；如果按估算记，一个 429 就要扣掉 `max_tokens` 那么多，SDK 重试还会翻倍。这与 §4.8.3“发出后失败的请求记 `requests = 1` 与已知 token”一致。
-  200 的流里，在任何用量之前先来一个错误事件（Anthropic 的 `event: error`，如 `overloaded_error`；OpenAI、Gemini 的 `{"error":…}`），同样处理，`source = "error_event"`；有用量之后才出错的，按上面“断开”处理。
+  200 的流里，第一个事件就是错误时（Anthropic 的 `event: error`，如 `overloaded_error`；OpenAI、Gemini 的 `{"error":…}`），同样处理，`source = "error_event"`。
+  在别的事件之后才出错的（vLLM、OpenRouter 会在输出了内容之后发 `{"error":…}`），按上面“断开”处理，按估算记，不是 0（#196 复审）。
 - 什么都没发出（`Outcome::NotSent`，例如 G14 之前密钥被删）时 `source = "not_sent"`，`Metered::chargeable()` 为 false，账本不记。
 - 辅助请求的 `usage` 全为 0（明细照样读出）。估算的用量同样按价格行计费。
 
@@ -833,7 +835,7 @@ token 与金额是事后计量（T02 §4.11）。代价是可能超支，界限�
 
 **估算的界（现状，#196 复审）**：网关只在客户端读取时才从上游取帧。所以客户端读到最后一个内容块就关闭连接时，网关拿不到之后的用量块，按估算记账（§4.8.1 现状）。
 写了输出上限的请求（Anthropic 的 `max_tokens` 是必填的），估算就是这个上限乘以回答数，是真实输出的上界。
-没写上限的 OpenAI、Gemini 请求，估算是每个回答 4096，而真实输出可以到模型自己的上限，所以这种请求每次最多可能少计“模型输出上限 − 4096”个输出 token。
+没写上限的 OpenAI、Gemini 请求，估算是每个回答 4096，而真实输出可以到模型自己的上限，所以这种请求每次最多可能少计 n ×（模型输出上限 − 4096）个输出 token，n 是请求要的回答数（`n`、`candidateCount`）。
 这个差额由日、月预算的余量兜底。若要消除它，可以在路由或服务商上设一个默认的输出上限，由 G7 写进请求，留给以后的工作项。
 
 #### 4.8.4 账本接口（T03 实现）

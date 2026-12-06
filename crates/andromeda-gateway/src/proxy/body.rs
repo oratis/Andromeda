@@ -173,13 +173,14 @@ pub fn prepare(
 /// The output limit — `max_tokens` (Anthropic), the larger of
 /// `max_completion_tokens` and `max_tokens` (`OpenAI`: a compatible
 /// provider may honour either), `generationConfig.maxOutputTokens`
-/// (Gemini) — and the number of answers (`n`,
-/// `generationConfig.candidateCount`).
+/// (Gemini, also spelled `generation_config.max_output_tokens`) — and the
+/// number of answers (`n`, `generationConfig.candidateCount`).
 ///
 /// # Errors
 /// 400 `bad_request` (`output_limit`) for a limit that is not a whole
-/// number ≥ 0, and for a `generationConfig` that is not an object or
-/// repeats a key: the estimate could not be trusted.
+/// number ≥ 0, for a `generationConfig` that is not an object or repeats
+/// a key, and for a Gemini field given in both spellings: the estimate
+/// could not be trusted.
 fn output_limits(
     family: Family,
     members: &[(String, Box<RawValue>)],
@@ -190,12 +191,28 @@ fn output_limits(
             .find(|(key, _)| key == name)
             .map(|(_, raw)| &**raw)
     }
+    fn unreadable(name: &str) -> Refusal {
+        Refusal::bad_request("output_limit", format!("{name} must be a whole number"))
+    }
+    /// Google's JSON parser takes both spellings of a field (#196
+    /// review): read either, refuse both, which could disagree.
+    fn spelled<'a>(
+        members: &'a [(String, Box<RawValue>)],
+        camel: &str,
+        snake: &str,
+    ) -> Result<Option<&'a RawValue>, Refusal> {
+        match (find(members, camel), find(members, snake)) {
+            (Some(_), Some(_)) => Err(Refusal::bad_request(
+                "output_limit",
+                format!("{camel} is given twice, also as {snake}"),
+            )),
+            (camel, snake) => Ok(camel.or(snake)),
+        }
+    }
     let read = |members: &[(String, Box<RawValue>)], name: &str| {
         find(members, name)
             .map_or(Ok(None), |raw| whole_number(raw.get()))
-            .map_err(|()| {
-                Refusal::bad_request("output_limit", format!("{name} must be a whole number"))
-            })
+            .map_err(|()| unreadable(name))
     };
     let (max_output, choices) = match family {
         Family::Anthropic => (read(members, "max_tokens")?, None),
@@ -204,7 +221,7 @@ fn output_limits(
             let completion = read(members, "max_completion_tokens")?;
             (tokens.max(completion), read(members, "n")?)
         }
-        Family::Gemini => match find(members, "generationConfig") {
+        Family::Gemini => match spelled(members, "generationConfig", "generation_config")? {
             Some(raw) if raw.get().trim() != "null" => {
                 let config = top_level(raw.get().as_bytes()).map_err(|_| {
                     Refusal::bad_request(
@@ -212,9 +229,14 @@ fn output_limits(
                         "generationConfig must be an object without repeated keys",
                     )
                 })?;
+                let max = spelled(&config, "maxOutputTokens", "max_output_tokens")?;
+                let count = spelled(&config, "candidateCount", "candidate_count")?;
                 (
-                    read(&config, "maxOutputTokens")?,
-                    read(&config, "candidateCount")?,
+                    max.map_or(Ok(None), |raw| whole_number(raw.get()))
+                        .map_err(|()| unreadable("maxOutputTokens"))?,
+                    count
+                        .map_or(Ok(None), |raw| whole_number(raw.get()))
+                        .map_err(|()| unreadable("candidateCount"))?,
                 )
             }
             _ => (None, None),

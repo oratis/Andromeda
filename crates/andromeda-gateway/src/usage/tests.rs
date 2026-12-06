@@ -733,3 +733,70 @@ fn whole_bodies_count_only_their_top_level_usage() {
         assert_eq!(metered.source, Source::Estimated);
     }
 }
+
+/// #196 re-review: Google's parser takes `snake_case` too; both spellings
+/// are read, and a field in both is refused.
+#[test]
+fn gemini_limits_are_read_in_either_spelling() {
+    let facts = limits(
+        GENERATE,
+        r#"{"generation_config":{"candidate_count":8,"max_output_tokens":65536}}"#,
+    )
+    .unwrap();
+    assert_eq!((facts.max_output, facts.choices), (Some(65536), 8));
+    let mixed = limits(
+        GENERATE,
+        r#"{"generationConfig":{"max_output_tokens":100,"candidateCount":2}}"#,
+    )
+    .unwrap();
+    assert_eq!((mixed.max_output, mixed.choices), (Some(100), 2));
+    for body in [
+        r#"{"generationConfig":{"maxOutputTokens":10,"max_output_tokens":90000}}"#,
+        r#"{"generationConfig":{"candidateCount":1,"candidate_count":8}}"#,
+        r#"{"generationConfig":{},"generation_config":{"maxOutputTokens":9}}"#,
+        r#"{"generation_config":{"max_output_tokens":"9"}}"#,
+    ] {
+        let refusal = limits(GENERATE, body).unwrap_err();
+        assert_eq!(refusal.reason, Some("output_limit"), "{body}");
+    }
+}
+
+/// #196 re-review: an error after content is a cut stream, charged the
+/// estimate, not 0 as an error that comes first is.
+#[test]
+fn an_error_after_content_is_a_cut_stream() {
+    let content = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"many tokens\"},\"finish_reason\":null}]}\n\n";
+    let error = "data: {\"error\":{\"message\":\"upstream reset\"}}\n\n";
+    let late = bytewise(Family::Openai, &format!("{content}{error}"));
+    assert_eq!(
+        (late.tokens.input, late.tokens.output, late.source),
+        (100, 512, Source::Estimated)
+    );
+    let first = bytewise(Family::Openai, error);
+    assert_eq!(first.source, Source::ErrorEvent);
+    let gemini = bytewise(
+        Family::Gemini,
+        "data: {\"candidates\":[{\"index\":0}]}\n\ndata: {\"error\":{\"code\":500}}\n\n",
+    );
+    assert_eq!(gemini.source, Source::Estimated);
+}
+
+/// #196 re-review: Anthropic's closing `message_delta` makes the usage
+/// final only when it gives the output count.
+#[test]
+fn a_delta_without_its_output_count_is_not_final() {
+    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":120,\"output_tokens\":1}}}\n\n";
+    for usage in [r#"{"output_tokens":null}"#, "{}"] {
+        let metered = bytewise(
+            Family::Anthropic,
+            &format!(
+                "{start}event: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{usage}}}\n\n"
+            ),
+        );
+        assert_eq!(
+            (metered.tokens.input, metered.tokens.output, metered.source),
+            (120, 512, Source::Estimated),
+            "{usage}"
+        );
+    }
+}

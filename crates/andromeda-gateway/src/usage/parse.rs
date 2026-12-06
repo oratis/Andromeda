@@ -81,8 +81,10 @@ pub struct Extractor {
     event: Option<String>,
     data: Vec<u8>,
     event_too_long: bool,
-    /// The provider sent an error event.
-    error_event: bool,
+    /// Data events read so far.
+    events: u64,
+    /// The provider sent an error event, after this many data events.
+    error_at: Option<u64>,
     stream: Option<Reported>,
     /// Gemini: the answers (candidate indexes) that have finished.
     finished: BTreeSet<u64>,
@@ -100,7 +102,8 @@ impl Extractor {
             event: None,
             data: Vec::new(),
             event_too_long: false,
-            error_event: false,
+            events: 0,
+            error_at: None,
             stream: None,
             finished: BTreeSet::new(),
         }
@@ -175,6 +178,13 @@ impl Extractor {
         // Comments (`:`), `id:` and `retry:` carry no usage.
     }
 
+    /// The current event is an error: note after how many others.
+    fn error_event(&mut self) {
+        if self.error_at.is_none() {
+            self.error_at = Some(self.events - 1);
+        }
+    }
+
     /// The end of one event.
     fn dispatch(&mut self) {
         let event = self.event.take();
@@ -182,6 +192,7 @@ impl Extractor {
         if std::mem::replace(&mut self.event_too_long, false) || data.is_empty() {
             return;
         }
+        self.events += 1;
         match self.family {
             Family::Anthropic => self.anthropic(event.as_deref(), &data),
             Family::Openai => self.openai(&data),
@@ -191,7 +202,7 @@ impl Extractor {
 
     fn anthropic(&mut self, name: Option<&str>, data: &[u8]) {
         if name == Some("error") {
-            self.error_event = true;
+            self.error_event();
             return;
         }
         let usage_event = matches!(name, Some("message_start" | "message_delta"))
@@ -203,12 +214,15 @@ impl Extractor {
             return;
         };
         if value["type"] == "error" {
-            self.error_event = true;
+            self.error_event();
             return;
         }
         let reported = self.stream.get_or_insert_with(Reported::default);
+        // Final only with its output count (#196 review): a delta whose
+        // usage lacks it leaves `message_start`'s count of 1 standing.
         if anthropic_usage(&value, reported)
             && (name == Some("message_delta") || value["type"] == "message_delta")
+            && has_count(&value["usage"], "output_tokens")
         {
             reported.final_seen = true;
         }
@@ -226,7 +240,7 @@ impl Extractor {
             return;
         };
         if value["error"].is_object() {
-            self.error_event = true;
+            self.error_event();
             return;
         }
         if !value["usage"].is_object() {
@@ -255,7 +269,7 @@ impl Extractor {
             return;
         };
         if value["error"].is_object() {
-            self.error_event = true;
+            self.error_event();
             return;
         }
         if let Some(candidates) = value["candidates"].as_array() {
@@ -304,8 +318,10 @@ impl Extractor {
                         complete,
                     })
                 }
-                // An error before any usage: nothing was generated.
-                None if self.error_event => Some(Found {
+                // An error as the first event: nothing was generated. An
+                // error after content (vLLM and OpenRouter send `OpenAI`
+                // errors mid-stream) is a cut stream: the estimate.
+                None if self.error_at == Some(0) => Some(Found {
                     tokens: Tokens::default(),
                     source: Source::ErrorEvent,
                     complete: true,
