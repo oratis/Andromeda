@@ -655,6 +655,7 @@ notes = []                              # 可选：某条 notes 须包含的文�
 | `k8s-nonroot` | serviceaccount 目录；无助手 | container | disposable | degraded | cooperative | `egress_not_enforced`、`no_privileged_helper` |
 | `podman-rootless` | `.containerenv`、`uid_map` 映射、命名卷在用户家目录下（rootless 卷，§4.3.5）；助手无 `pf` | container | disposable | full | cooperative | `cgroup_not_delegated`、`egress_not_enforced` |
 | `docker-bind-home` | `/workspace` 的 root 为 `/home/alice/code` | container | personal | full | enforced | — |
+| `docker-workspace-home` | `/workspace` 是整盘（root 为 `/`），里面是一组家目录（`alice/.ssh`）：宿主 `/home` 是独立分区时的 `-v /home:/workspace` | container | personal | full | enforced | `workspace_looks_like_home` |
 | `docker-bind-unknown` | `/data` 的 root 为 `/srv/data` | container | personal | full | enforced | — |
 | `docker-bind-unknown-waived` | 同上 + `not_personal = ["/data"]` | container | disposable | full | enforced | — |
 | `kvm-vm` | DMI `QEMU`、virtio、PID 1 systemd、`/boot/efi`（vfat）与状态盘；助手全能力 | vm | disposable | full | enforced | — |

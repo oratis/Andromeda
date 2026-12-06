@@ -33,6 +33,7 @@ const FIXTURES: &[&str] = &[
     "k8s-nonroot",
     "podman-rootless",
     "docker-bind-home",
+    "docker-workspace-home",
     "docker-bind-unknown",
     "docker-bind-unknown-waived",
     "kvm-vm",
@@ -82,6 +83,8 @@ struct Fixture {
     identity: Identity,
     #[serde(default = "default_ours")]
     ours: Vec<PathBuf>,
+    #[serde(default = "default_workspace")]
+    workspace: Vec<PathBuf>,
     /// Omitted: the helper is not connected.
     helper: Option<Helper>,
     deploy: Deploy,
@@ -99,6 +102,10 @@ fn no_channel() -> String {
 
 fn default_ours() -> Vec<PathBuf> {
     vec!["/var/lib/andromeda".into(), "/workspace".into()]
+}
+
+fn default_workspace() -> Vec<PathBuf> {
+    vec!["/workspace".into()]
 }
 
 #[derive(Debug, Deserialize)]
@@ -366,6 +373,7 @@ fn run(name: &str, fixture: &Fixture) -> Outcome {
             tool_uid: fixture.identity.tool,
         },
         ours: fixture.ours.clone(),
+        workspace: fixture.workspace.clone(),
         arch: &fixture.arch,
         now: now(),
     };
