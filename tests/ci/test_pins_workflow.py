@@ -30,11 +30,37 @@ class RenovateTests(unittest.TestCase):
         found = {m["depName"]: m["currentValue"] for m in pattern.finditer(ci)}
         self.assertIn("cargo-audit", found)
         self.assertIn("cargo-deny", found)
+        self.assertIn("/^images/linux/Containerfile$/", manager["managerFilePatterns"])
+        containerfile = "    cargo install --locked cargo-auditable@0.7.8 \\\n && cargo install --locked --features cli cargo-about@0.9.3"
+        self.assertEqual(
+            [(m["depName"], m["currentValue"]) for m in pattern.finditer(containerfile)],
+            [("cargo-auditable", "0.7.8"), ("cargo-about", "0.9.3")],
+        )
         line = "tool: cargo-auditable@0.7.8,cargo-audit@0.23.0"
         self.assertEqual(
             [(m["depName"], m["currentValue"]) for m in pattern.finditer(line)],
             [("cargo-auditable", "0.7.8"), ("cargo-audit", "0.23.0")],
         )
+
+    def test_every_cargo_install_in_the_containerfile_is_found(self):
+        # #185 review: read the real lines, so a tool added to the Containerfile
+        # but not to the manager's list (cargo-cyclonedx, say) fails here.
+        pattern = python_regex(self.managers["Cargo-installed"]["matchStrings"][0])
+        installs = re.findall(r"cargo install\b[^\n&]*?\s([A-Za-z0-9_-]+)@(\d+\.\d+\.\d+)",
+                              (ROOT / "images/linux/Containerfile").read_text())
+        self.assertTrue(installs)
+        found = {(m["depName"], m["currentValue"])
+                 for m in pattern.finditer((ROOT / "images/linux/Containerfile").read_text())}
+        for install in installs:
+            self.assertIn(install, found)
+
+    def test_exact_pins_get_patch_updates(self):
+        # #185 review: without semver versioning the crate datasource reads
+        # `0.7.8` as `^0.7.8` and never proposes 0.7.9, yet `cargo install
+        # x@0.7.8` installs exactly 0.7.8 and security fixes are often patches.
+        for name in ["Cargo-installed", "Tools"]:
+            with self.subTest(manager=name):
+                self.assertEqual(self.managers[name].get("versioningTemplate"), "semver")
 
     def test_annotated_pins_are_found(self):
         manager = self.managers["Tools"]
@@ -55,6 +81,17 @@ class RenovateTests(unittest.TestCase):
         self.assertIn("custom.regex", self.config["enabledManagers"])
         (rule,) = [r for r in self.config["packageRules"] if r.get("matchManagers") == ["cargo"]]
         self.assertIs(rule["automerge"], False)
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_the_job_runs_on_request_in_the_pins_environment(self):
+        # Until the bot App and its secrets exist (the repository owner
+        # creates them), the job runs only on request; its secrets are the
+        # `pins` environment's. Re-enabling the schedule updates this test.
+        text = (ROOT / ".github/workflows/pins.yml").read_text()
+        on = text.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(on.strip(), "workflow_dispatch:")
+        self.assertRegex(text, r"\n    environment: pins\n")
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")
@@ -108,6 +145,8 @@ class OpenPinsPrTests(unittest.TestCase):
         self.assertIn("Debian snapshot 20261201T000000Z → 20261207T000000Z", summary)
         self.assertIn("+ARG DEBIAN_SNAPSHOT=20261207T000000Z", summary)
         self.assertIn("no PR was opened", summary)
+        # Whoever runs it by hand learns where the secrets go.
+        self.assertIn("in the `pins` environment", summary)
         # Nothing was committed or switched.
         head = subprocess.run(["git", "-C", str(self.repo), "branch", "--show-current"],
                               capture_output=True, text=True, check=True).stdout.strip()

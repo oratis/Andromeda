@@ -1,0 +1,6 @@
+# Global configuration of the bundled npm, installed as etc/npmrc under the
+# bundled Node (T12 §4.4). A global install by a user lands in that user's
+# home, never in the read-only Node directory: for agent that is
+# ${agent_home}/.npm-global, whose bin directory is on the executor's PATH
+# (T06 §4.12.4) and on login shells' (andromeda-user-bin.sh).
+prefix=${HOME}/.npm-global

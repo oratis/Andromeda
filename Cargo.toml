@@ -29,6 +29,8 @@ andromeda-env = { version = "0.1.0", path = "crates/andromeda-env" }
 andromeda-policy = { version = "0.1.0", path = "crates/andromeda-policy" }
 andromeda-runtime = { version = "0.1.0", path = "crates/andromeda-runtime" }
 andromeda-daemon = { version = "0.1.0", path = "crates/andromeda-daemon" }
+andromeda-executor = { version = "0.1.0", path = "crates/andromeda-executor" }
+andromeda-gateway = { version = "0.1.0", path = "crates/andromeda-gateway" }
 axum = "0.8.4"
 chrono = { version = "0.4.41", features = ["serde"] }
 clap = { version = "4.5.38", features = ["derive", "env"] }

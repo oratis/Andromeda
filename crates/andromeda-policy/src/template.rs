@@ -6,9 +6,9 @@ use std::{
 };
 
 use andromeda_core::{
-    Budget, ConfirmationPolicy, EgressControl, Envelope, GenerationId, GrantSource, HostPattern,
-    NetworkNeed, PackageManager, PermissionMode, Posture, PostureKind, Principal, ProviderId,
-    Resource, SessionId, SessionOrigin, Usage, grant::valid_model_pattern,
+    Budget, CapabilityId, ConfirmationPolicy, EgressControl, Envelope, GenerationId, GrantSource,
+    HostPattern, NetworkNeed, PackageManager, PermissionMode, Posture, PostureKind, Principal,
+    ProviderId, Resource, SessionId, SessionOrigin, Usage, grant::valid_model_pattern,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
@@ -21,7 +21,10 @@ use crate::rules::{
 /// T03 supplies an open parent whose envelope and nested grant signatures it already verified.
 pub struct ParentFacts<'a> {
     pub envelope: &'a Envelope,
+    /// The parent session's usage, counting what its open children hold (T03 §4.5).
     pub usage: &'a Usage,
+    /// The same for each parent grant with a finite budget; an absent grant has used nothing.
+    pub grant_usage: &'a BTreeMap<CapabilityId, Usage>,
     pub template_budget: &'a Budget,
     /// Current generation from the issuer's policy snapshot.
     pub generation: GenerationId,
@@ -44,6 +47,17 @@ pub struct GrantSpec {
     pub resource: Resource,
     pub confirmation: ConfirmationPolicy,
     pub budget: Option<Budget>,
+    /// A child's copy of a parent grant with a finite budget (Q14 (b)): the
+    /// part of that grant the issuer holds for the child.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allocated_from: Option<GrantAllocation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GrantAllocation {
+    pub parent: CapabilityId,
+    /// The copy's finite budget, zero where it is unlimited.
+    pub usage: Usage,
 }
 
 /// T04 assigns issuer-controlled IDs, session, generation source, validity and signatures.
@@ -53,6 +67,13 @@ pub struct EnvelopeSpec {
     pub grants: Vec<GrantSpec>,
     pub budget: Budget,
     pub expires_at: DateTime<Utc>,
+    /// What a child takes from its parent session's budget (Q14 (b)): its
+    /// own budget where the parent's is finite, zero elsewhere. The issuer
+    /// holds it, with each grant's `allocated_from`, in the T03 ledger in one
+    /// step before the child exists, and settles it when the child closes.
+    /// Zero for a root session.
+    #[serde(skip_serializing_if = "lends_nothing")]
+    pub allocation: Usage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +85,6 @@ pub enum TemplateError {
     InvalidRule,
     InvalidExpiry,
     TooManyGrants,
-    DelegationAccountingRequired,
 }
 
 impl fmt::Display for TemplateError {
@@ -77,13 +97,29 @@ impl fmt::Display for TemplateError {
             Self::InvalidRule => "grant set cannot be issued under this policy",
             Self::InvalidExpiry => "envelope lifetime cannot be represented",
             Self::TooManyGrants => "expanded grant count exceeds the ceiling",
-            Self::DelegationAccountingRequired => {
-                "delegating finite parent allowances requires authoritative accounting"
-            }
         })
     }
 }
 impl std::error::Error for TemplateError {}
+
+fn lends_nothing(u: &Usage) -> bool {
+    *u == Usage::default()
+}
+
+/// `budget` in each dimension where `parent` is finite, zero elsewhere.
+fn held(budget: &Budget, parent: &Budget) -> Usage {
+    let pick = |child: Option<u64>, parent: Option<u64>| parent.and(child).unwrap_or(0);
+    Usage {
+        uses: pick(budget.uses, parent.uses),
+        requests: pick(budget.requests, parent.requests),
+        tokens_in: pick(budget.tokens_in, parent.tokens_in),
+        tokens_out: pick(budget.tokens_out, parent.tokens_out),
+        cost_usd_micros: pick(budget.cost_usd_micros, parent.cost_usd_micros),
+        wall_seconds: pick(budget.wall_seconds, parent.wall_seconds),
+        cpu_seconds: pick(budget.cpu_seconds, parent.cpu_seconds),
+        egress_bytes: pick(budget.egress_bytes, parent.egress_bytes),
+    }
+}
 
 fn expiry(now: DateTime<Utc>, seconds: u64) -> Result<DateTime<Utc>, TemplateError> {
     let span = i64::try_from(seconds)
@@ -158,6 +194,7 @@ impl Grants<'_> {
             resource,
             confirmation,
             budget,
+            allocated_from: None,
         });
         Ok(())
     }
@@ -255,6 +292,7 @@ impl Grants<'_> {
                             },
                             confirmation: ConfirmationPolicy::Never,
                             budget: None,
+                            allocated_from: None,
                         }));
                 }
                 name => {
@@ -305,9 +343,6 @@ fn inherited(
     {
         return Err(TemplateError::InvalidParent);
     }
-    if env.budget != Budget::default() {
-        return Err(TemplateError::DelegationAccountingRequired);
-    }
     let mut expires = env
         .expires_at
         .min(expiry(request.now, policy.ceiling.envelope_ttl_seconds)?);
@@ -341,9 +376,21 @@ fn inherited(
         } else {
             g.confirmation
         };
-        if grants.scoped(g.resource.clone(), floor, g.budget.clone())? {
-            if g.budget.as_ref().is_some_and(|b| b != &Budget::default()) {
-                return Err(TemplateError::DelegationAccountingRequired);
+        // Q14 (b): a finite parent grant lends its copy half of what it has left.
+        let zero = Usage::default();
+        let budget = g
+            .budget
+            .as_ref()
+            .map(|b| b.half_remaining(parent.grant_usage.get(&g.id).unwrap_or(&zero)));
+        if grants.scoped(g.resource.clone(), floor, budget.clone())? {
+            if let (Some(lent), Some(own)) = (&budget, &g.budget)
+                && own != &Budget::default()
+                && let Some(last) = grants.items.last_mut()
+            {
+                last.allocated_from = Some(GrantAllocation {
+                    parent: g.id,
+                    usage: held(lent, own),
+                });
             }
             if let Some(end) = g.expires_at {
                 expires = expires.min(end);
@@ -355,16 +402,18 @@ fn inherited(
         PostureKind::Disposable => ceiling.disposable,
         PostureKind::Personal => ceiling.personal,
     };
+    let budget = env
+        .budget
+        .half_remaining(parent.usage)
+        .intersect(parent.template_budget);
     Ok(EnvelopeSpec {
         mode: env
             .mode
             .stricter(request.requested_mode.unwrap_or(env.mode))
             .stricter(max_mode),
         grants: grants.items,
-        budget: env
-            .budget
-            .half_remaining(parent.usage)
-            .intersect(parent.template_budget),
+        allocation: held(&budget, &env.budget),
+        budget,
         expires_at: expires,
     })
 }
@@ -373,7 +422,7 @@ fn inherited(
 ///
 /// # Errors
 /// Rejects missing templates, ineligible parents, invalid routes and ceiling violations.
-/// A finite parent allowance cannot be duplicated into a new independently charged session.
+/// A child's finite budgets are lent from its parent (`allocation`, `allocated_from`), never duplicated.
 pub fn envelope_spec(
     rules: &RuleSet,
     request: &EnvelopeRequest<'_>,
@@ -423,5 +472,6 @@ pub fn envelope_spec(
         grants: grants.items,
         budget: template.budget.clone(),
         expires_at: expiry(request.now, template.ttl_seconds)?,
+        allocation: Usage::default(),
     })
 }

@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
+
 use andromeda_core::{
-    Budget, ConfirmationPolicy, Envelope, Grant, PackageOp, PermissionMode, Posture, PostureKind,
-    ProviderId, Resource, SessionOrigin, Usage,
+    Budget, CapabilityId, ConfirmationPolicy, Envelope, Grant, PackageOp, PermissionMode, Posture,
+    PostureKind, ProviderId, Resource, SessionOrigin, Usage,
 };
 use andromeda_policy::{
-    EnvelopeRequest, ParentFacts, PathVars, RuleSet, RuleSource, TemplateError, envelope_spec,
+    EnvelopeRequest, GrantAllocation, ParentFacts, PathVars, RuleSet, RuleSource, TemplateError,
+    envelope_spec,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
@@ -324,7 +327,7 @@ fn parent_env(p: &Posture) -> Envelope {
 }
 
 #[test]
-fn child_follows_the_verified_parent_scope_and_does_not_reissue_finite_allowances() {
+fn child_follows_the_verified_parent_scope_and_borrows_finite_allowances() {
     let p = posture(PostureKind::Disposable);
     let origin = SessionOrigin::Subagent {
         parent: SESSION.parse().unwrap(),
@@ -335,6 +338,7 @@ fn child_follows_the_verified_parent_scope_and_does_not_reissue_finite_allowance
         vec!["family-small".into(), "new".into()],
     )];
     let usage = Usage::default();
+    let grant_usage = BTreeMap::new();
     let cap = Budget::default();
     let issue = |source: &Envelope, depth| {
         // T03 verifies the parent and all grants on load. Exercise the same
@@ -352,6 +356,7 @@ fn child_follows_the_verified_parent_scope_and_does_not_reissue_finite_allowance
         let facts = ParentFacts {
             envelope: &env,
             usage: &usage,
+            grant_usage: &grant_usage,
             template_budget: &cap,
             generation: andromeda_core::GenerationId::new(1).unwrap(),
             depth,
@@ -374,20 +379,28 @@ fn child_follows_the_verified_parent_scope_and_does_not_reissue_finite_allowance
     assert!(
         matches!(&child.grants[0].resource,Resource::Model{models,..} if models==&["family-small"])
     );
+    assert_eq!(child.allocation, Usage::default());
+    assert_eq!(child.grants[0].allocated_from, None);
     assert_eq!(issue(&env, 4), Err(TemplateError::TooDeep));
+    // Q14 (b): a finite parent budget is lent, half of what is left, not refused.
     env.budget.tokens_out = Some(100);
-    assert_eq!(
-        issue(&env, 0),
-        Err(TemplateError::DelegationAccountingRequired)
-    );
+    let lent = issue(&env, 0).unwrap();
+    assert_eq!(lent.budget.tokens_out, Some(50));
+    assert_eq!(lent.allocation.tokens_out, 50);
     env.budget = Budget::default();
+    // A parent grant with one use left cannot be spent twice: its copy gets none of it.
     env.grants[0].budget = Some(Budget {
         uses: Some(1),
         ..Budget::default()
     });
+    let lent = issue(&env, 0).unwrap();
+    assert_eq!(lent.grants[0].budget.as_ref().unwrap().uses, Some(0));
     assert_eq!(
-        issue(&env, 0),
-        Err(TemplateError::DelegationAccountingRequired)
+        lent.grants[0].allocated_from,
+        Some(GrantAllocation {
+            parent: env.grants[0].id,
+            usage: Usage::default(),
+        })
     );
     env.grants[0].session = Some(OTHER.parse().unwrap());
     assert_eq!(issue(&env, 0).unwrap().grants, vec![]);
@@ -533,6 +546,14 @@ fn issue_from_spec(
     env
 }
 
+/// What T03 knows about a parent's spending when it asks for a child.
+#[derive(Default)]
+struct Spent {
+    usage: Usage,
+    grants: BTreeMap<CapabilityId, Usage>,
+    template_budget: Budget,
+}
+
 fn child_of(
     rules: &RuleSet,
     parent: &Envelope,
@@ -540,11 +561,20 @@ fn child_of(
     routes: &[(ProviderId, Vec<String>)],
     requested_mode: Option<PermissionMode>,
 ) -> Result<andromeda_policy::EnvelopeSpec, TemplateError> {
+    child_after(rules, parent, p, routes, requested_mode, &Spent::default())
+}
+
+fn child_after(
+    rules: &RuleSet,
+    parent: &Envelope,
+    p: &Posture,
+    routes: &[(ProviderId, Vec<String>)],
+    requested_mode: Option<PermissionMode>,
+    spent: &Spent,
+) -> Result<andromeda_policy::EnvelopeSpec, TemplateError> {
     let origin = SessionOrigin::Subagent {
         parent: parent.session,
     };
-    let usage = Usage::default();
-    let template_budget = Budget::default();
     envelope_spec(
         rules,
         &EnvelopeRequest {
@@ -553,8 +583,9 @@ fn child_of(
             posture: p,
             parent: Some(ParentFacts {
                 envelope: parent,
-                usage: &usage,
-                template_budget: &template_budget,
+                usage: &spent.usage,
+                grant_usage: &spent.grants,
+                template_budget: &spent.template_budget,
                 generation: andromeda_core::GenerationId::new(1).unwrap(),
                 depth: 0,
             }),
@@ -564,10 +595,30 @@ fn child_of(
     )
 }
 
-/// Every factory template carries a finite session budget, so no factory-issued
-/// session can spawn a subagent until shared or allocated accounting exists (T02 §9, Q14).
+/// `budget` where `parent` is finite, zero elsewhere, compared dimension by dimension.
+fn lent_where_finite(budget: &Budget, parent: &Budget) -> serde_json::Value {
+    let budget = serde_json::to_value(budget).unwrap();
+    let parent = serde_json::to_value(parent).unwrap();
+    parent
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| {
+            let held = if v.is_null() {
+                json!(0)
+            } else {
+                budget[k].clone()
+            };
+            (k.clone(), held)
+        })
+        .collect()
+}
+
+/// Every factory template carries a finite session budget. With Q14 (b) a
+/// factory-issued session can spawn a subagent, on half of what it has left
+/// in each finite dimension, held from it (G-A2).
 #[test]
-fn every_factory_issued_parent_refuses_subagent_delegation() {
+fn every_factory_issued_parent_lends_a_child_half_of_its_budget() {
     let rules = rules(BUILTIN, TEMPLATES);
     let routes = [("local".parse().unwrap(), vec!["small".into()])];
     let channel = SessionOrigin::Channel {
@@ -590,11 +641,36 @@ fn every_factory_issued_parent_refuses_subagent_delegation() {
             assert_ne!(spec.budget, Budget::default());
             let parent = issue_from_spec(&spec, origin, &p);
             for mode in [None, Some(PermissionMode::ReadOnly)] {
+                let child = child_of(&rules, &parent, &p, &routes, mode).unwrap();
                 assert_eq!(
-                    child_of(&rules, &parent, &p, &routes, mode),
-                    Err(TemplateError::DelegationAccountingRequired),
+                    child.budget,
+                    spec.budget.half_remaining(&Usage::default()),
                     "{origin:?} {kind:?}"
                 );
+                assert_eq!(
+                    serde_json::to_value(&child.allocation).unwrap(),
+                    lent_where_finite(&child.budget, &spec.budget),
+                    "{origin:?} {kind:?}"
+                );
+                for (copy, original) in child.grants.iter().map(|c| {
+                    let original = parent
+                        .grants
+                        .iter()
+                        .find(|g| Some(g.id) == c.allocated_from.as_ref().map(|a| a.parent));
+                    (c, original)
+                }) {
+                    let lent = copy.budget.as_ref().filter(|b| **b != Budget::default());
+                    assert_eq!(lent.is_some(), original.is_some(), "{origin:?} {kind:?}");
+                    if let (Some(lent), Some(original)) = (lent, original) {
+                        let own = original.budget.as_ref().unwrap();
+                        assert_eq!(lent, &own.half_remaining(&Usage::default()));
+                        assert_eq!(
+                            serde_json::to_value(&copy.allocated_from.as_ref().unwrap().usage)
+                                .unwrap(),
+                            lent_where_finite(lent, own)
+                        );
+                    }
+                }
             }
             checked += 1;
         }
@@ -618,11 +694,13 @@ fn a_parent_is_refused_unless_it_is_current_live_and_for_the_named_session() {
         Err(TemplateError::InvalidParent)
     );
     let usage = Usage::default();
+    let grant_usage = BTreeMap::new();
     let cap = Budget::default();
     let rooted = EnvelopeRequest {
         parent: Some(ParentFacts {
             envelope: &base,
             usage: &usage,
+            grant_usage: &grant_usage,
             template_budget: &cap,
             generation: andromeda_core::GenerationId::new(1).unwrap(),
             depth: 0,
@@ -739,4 +817,104 @@ fn child_grants_are_a_narrowed_subset_of_live_parent_grants() {
             ..
         }
     )));
+}
+
+/// Q14 (b): a child never gets more than half of what its parent has left in
+/// a finite dimension, its parent template caps it further, and only what is
+/// taken from a finite parent budget is held from the parent.
+#[test]
+fn a_child_borrows_at_most_half_of_what_its_parent_has_left() {
+    let p = posture(PostureKind::Disposable);
+    let rules = rules(BUILTIN, TEMPLATES);
+    let mut parent = parent_env(&p);
+    parent.budget = Budget {
+        tokens_out: Some(100),
+        cost_usd_micros: Some(1000),
+        ..Budget::default()
+    };
+    let ten_uses = CapabilityId::new();
+    parent.grants[0].id = ten_uses;
+    parent.grants[0].budget = Some(Budget {
+        uses: Some(10),
+        egress_bytes: Some(4096),
+        ..Budget::default()
+    });
+    let spent = Spent {
+        // What the parent used, counting what earlier children still hold.
+        usage: Usage {
+            tokens_out: 40,
+            cost_usd_micros: 5000,
+            ..Usage::default()
+        },
+        grants: BTreeMap::from([(
+            ten_uses,
+            Usage {
+                uses: 3,
+                ..Usage::default()
+            },
+        )]),
+        template_budget: Budget {
+            tokens_out: Some(1000),
+            wall_seconds: Some(60),
+            ..Budget::default()
+        },
+    };
+    let routes = [("local".parse().unwrap(), vec!["exact".into()])];
+    let child = child_after(&rules, &parent, &p, &routes, None, &spent).unwrap();
+    assert_eq!(
+        child.budget,
+        Budget {
+            tokens_out: Some(30),
+            // Overspent: nothing is left to lend.
+            cost_usd_micros: Some(0),
+            // Unlimited for the parent, capped by its template, held from nobody.
+            wall_seconds: Some(60),
+            ..Budget::default()
+        }
+    );
+    assert_eq!(
+        child.allocation,
+        Usage {
+            tokens_out: 30,
+            ..Usage::default()
+        }
+    );
+    let copy = &child.grants[0];
+    assert_eq!(
+        copy.budget,
+        Some(Budget {
+            uses: Some(3),
+            egress_bytes: Some(2048),
+            ..Budget::default()
+        })
+    );
+    assert_eq!(
+        copy.allocated_from,
+        Some(GrantAllocation {
+            parent: ten_uses,
+            usage: Usage {
+                uses: 3,
+                egress_bytes: 2048,
+                ..Usage::default()
+            },
+        })
+    );
+
+    // A smaller template caps the child below half of what is left.
+    let capped = Spent {
+        template_budget: Budget {
+            tokens_out: Some(20),
+            ..Budget::default()
+        },
+        ..spent
+    };
+    let child = child_after(&rules, &parent, &p, &routes, None, &capped).unwrap();
+    assert_eq!(child.budget.tokens_out, Some(20));
+    assert_eq!(child.allocation.tokens_out, 20);
+
+    // A grant whose budget limits nothing is copied as is and lends nothing.
+    parent.grants[0].budget = Some(Budget::default());
+    let child = child_after(&rules, &parent, &p, &routes, None, &capped).unwrap();
+    assert_eq!(child.grants[0].budget, Some(Budget::default()));
+    assert_eq!(child.grants[0].allocated_from, None);
 }

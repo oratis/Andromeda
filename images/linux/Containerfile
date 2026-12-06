@@ -36,9 +36,11 @@ RUN andromeda-apt-sources snapshot "$DEBIAN_SNAPSHOT"
 FROM docker.io/library/rust:1.100.1-trixie@sha256:b374c4920d0fe1b53f8f6159590c7c9cdfa1ed7e0c1528eee734c82df0e31771 AS rust-builder
 ARG TARGETARCH
 SHELL ["/bin/bash", "-o", "errexit", "-o", "nounset", "-o", "pipefail", "-c"]
-# cargo-auditable embeds each binary's dependency list for the SBOM (T12 §4.13).
+# cargo-auditable embeds each binary's dependency list for the SBOM;
+# cargo-about writes the licence notice of the crates (T12 §4.13).
 RUN --mount=type=cache,id=andromeda-cargo-registry,target=/usr/local/cargo/registry \
-    cargo install --locked cargo-auditable@0.7.8
+    cargo install --locked cargo-auditable@0.7.8 \
+ && cargo install --locked --features cli cargo-about@0.9.3
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
@@ -62,6 +64,13 @@ RUN --mount=type=cache,id=andromeda-cargo-registry,target=/usr/local/cargo/regis
  && cargo auditable build --release --locked "${bins[@]/#/--bin=}" \
  && install -d -m 0755 /out \
  && for bin in "${bins[@]}"; do install -m 0755 "target/release/$bin" /out/; done
+# Licence notice of the third-party crates linked into the binaries in /out
+# (T12 §4.13). A step of its own, so editing the notice does not rebuild Rust;
+# `cargo fetch` refills the registry when the build above came from the cache.
+RUN --mount=type=cache,id=andromeda-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=bind,source=images/linux/scripts,target=/scripts \
+    export RUSTUP_TOOLCHAIN="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" \
+ && python3 /scripts/rust-licenses.py --config /scripts/about.toml --output /out/third-party/rust.html /out/andromeda*
 
 FROM debian-base AS node
 ARG TARGETARCH
@@ -120,10 +129,17 @@ CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]
 # The cli operating-system layers (packages, accounts, Node, LISA). They hold
 # no Andromeda file, so a code change never invalidates them (T12 §4.2).
 FROM debian-base AS os-cli
+# No setuid or setgid program stays in the image (T12 §9 question 7, decided
+# 2026-12-06): the 13 that the base image and openssh-client install lose the
+# bits in this same layer, and the build fails if any is left
+# (tests/images/setuid.allow is empty). Tool processes run with no_new_privs
+# anyway; this closes the path for everything outside the sandbox too.
 RUN --mount=type=bind,source=images/linux/packages/cli.txt,target=/tmp/cli.txt \
     apt-get update \
  && sed -e 's/#.*//' -e '/^[[:space:]]*$/d' /tmp/cli.txt | xargs apt-get install --no-install-recommends -y \
- && apt-get clean && rm -rf /var/lib/apt/lists/*
+ && apt-get clean && rm -rf /var/lib/apt/lists/* \
+ && find / -xdev -type f -perm /6000 -exec chmod u-s,g-s {} + \
+ && test -z "$(find / -xdev -type f -perm /6000 -print -quit)"
 # Accounts (00 §2.2, T12 §4.4). The numbers are defaults a build may move; the
 # code looks accounts up by name only. Every account is created locked (no
 # password); only agent has a shell, the one the executor runs commands with.
@@ -155,13 +171,25 @@ ARG LISA_VERSION
 COPY --from=node /opt/node /usr/lib/andromeda/node
 COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa/${LISA_VERSION}
 COPY --chmod=0755 images/linux/config/lisa.sh /usr/bin/lisa
-# T11's npm shims exec /usr/bin/npm; the bundled npm keeps its global prefix
-# under the read-only /usr/lib/andromeda/node.
-RUN test "$(cd /usr/lib/andromeda/lisa/"$LISA_VERSION" && /usr/lib/andromeda/node/bin/node -p 'require("./package.json").version')" = "$LISA_VERSION" \
+# T11's npm shims exec /usr/bin/npm. The bundled npm's global configuration
+# sends a user's global installs to that user's home, and login shells get the
+# user-level bin directories back on PATH (T12 §4.4); both files come from
+# images/linux/config. The licence notices of Node (its LICENSE covers the
+# bundled npm, OpenSSL, ICU, V8 and the rest) and of LISA's npm packages
+# (npm.txt) live in this layer, next to what they describe (T12 §4.13).
+RUN --mount=type=bind,source=images/linux/config,target=/tmp/config \
+    --mount=type=bind,source=images/linux/scripts/npm-licenses.py,target=/tmp/npm-licenses.py \
+    test "$(cd /usr/lib/andromeda/lisa/"$LISA_VERSION" && /usr/lib/andromeda/node/bin/node -p 'require("./package.json").version')" = "$LISA_VERSION" \
  && ln -s "$LISA_VERSION" /usr/lib/andromeda/lisa/current \
  && ln -s /usr/lib/andromeda/node/bin/node /usr/bin/node \
  && ln -s /usr/lib/andromeda/node/bin/npm /usr/bin/npm \
- && ln -s /usr/lib/andromeda/node/bin/npx /usr/bin/npx
+ && ln -s /usr/lib/andromeda/node/bin/npx /usr/bin/npx \
+ && install -D -m 0644 /tmp/config/npmrc /usr/lib/andromeda/node/etc/npmrc \
+ && install -m 0644 /tmp/config/andromeda-user-bin.sh /etc/profile.d/andromeda-user-bin.sh \
+ && install -d -m 0755 /usr/share/doc/andromeda/third-party/node \
+ && install -m 0644 /usr/lib/andromeda/node/LICENSE /usr/share/doc/andromeda/third-party/node/LICENSE \
+ && python3 /tmp/npm-licenses.py /usr/lib/andromeda/lisa/"$LISA_VERSION" > /usr/share/doc/andromeda/third-party/npm.txt \
+ && chmod 0644 /usr/share/doc/andromeda/third-party/npm.txt
 
 # Every Andromeda file, staged in the 00 §3.1 layout so the final image adds
 # them with one COPY: a code change rebuilds one layer. The filtered context is

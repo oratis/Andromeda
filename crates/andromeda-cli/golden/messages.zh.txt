@@ -1,0 +1,74 @@
+[PrincipalUnknown] andromedad 不认识当前身份 uid=1000(ada)：它不是 root，也不在 andromeda-operators 组里。请管理员运行 `usermod -aG andromeda-operators ada` 后重新登录，或者用 sudo 运行本命令。
+[PrincipalUnknown] andromedad 不认识当前身份 uid=70001：它不是 root，也不在 andromeda-operators 组里。这个 uid 在 /etc/passwd 里没有条目（目录服务账户？）：请管理员把它加进 andromeda-operators 组后重新登录；或者用 sudo 运行本命令。
+[PrincipalUnknown] andromedad 不认识当前身份 uid=1000(ada)。该账户已在 andromeda-operators 组里，但本次登录早于加组：重新登录（或用 `newgrp andromeda-operators` 开一个新会话），或者用 sudo 运行本命令。
+[PrincipalUnknown] andromedad 不认识当前身份 uid=1000(ada)，虽然本进程已在 andromeda-operators 组里。andromedad 会把组成员关系缓存 60 秒：一分钟后再试。仍然不行的话，说明 andromedad 用的账户数据库不是本机的文件，请找管理员。
+[NeedsOperatorTool] 本命令需要操作员。当前进程被识别为 tool（uid=1000(ada)）——智能体的工作身份，按设计不能批准、录入密钥、回滚或停止系统。请以操作员身份在另一个终端、SSH 会话或容器 exec 里运行。
+[NeedsOperatorHarness] 本命令需要操作员。当前进程被识别为 harness（未知的 uid）。LISA 及其子进程可以提议变更、读取自己会话的记录，但不能做决定。
+[OperatorNotAllowed] 操作员不能调用这个端点：它属于别的主体（harness 或宿主应用）。
+[Refused] andromedad 拒绝了来自智能体自己的桌面或终端的请求：操作员的决定必须来自另一个终端、SSH 会话、容器 exec 或宿主应用。依据：pty /dev/pts/3 belongs to uid 1000。
+[Refused] andromedad 拒绝了这个请求（原因：quota）。
+[Refused] andromedad 拒绝了来自智能体自己的桌面或终端的请求：操作员的决定必须来自另一个终端、SSH 会话、容器 exec 或宿主应用。
+[NeedsOperatorOther] host_app 主体（uid=1000(ada)）不能使用本命令。请以操作员身份运行。
+[Ring0Immutable] 这项变更触及信任内核本身，不能走变更流水线；它只随版本发布更新。
+[Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起，由 operator 触发）。恢复：`andromeda resume`
+[Stopped] 系统处于紧急停止状态。恢复：`andromeda resume`
+[Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起）。恢复：`andromeda resume`
+[Stopped] 系统处于紧急停止状态（由 host 触发）。恢复：`andromeda resume`
+[DaemonSaid] andromedad 原文：the call is gone
+[WhoamiLine] operator（uid 0，监听 unix）
+[WhoamiLine] tool
+[WhoamiLine] harness（uid 951）
+[WhoamiLine] viewer（监听 viewer）
+[VersionCli] andromeda 9.9.9（提交 abc1234，aarch64-apple-darwin）
+[VersionDaemon] andromedad 9.9.9
+[VersionDaemonUnreachable] andromedad：连不上
+[VersionDaemonMismatch] andromedad：应答的控制接口版本未知（应答没有版本头），本 CLI 使用版本 2；请安装相互匹配的版本
+[VersionDaemonMismatch] andromedad：应答的控制接口版本为 1，本 CLI 使用版本 2；请安装相互匹配的版本
+[VersionDaemonRefused] andromedad：连得上，但拒绝告知版本（HTTP 403）
+[VersionDaemonFailed] andromedad：连得上，但应答里没有版本
+[HttpFailed] andromedad 拒绝了 POST /v2/exec：HTTP 418 teapot。
+[HttpFailed] andromedad 拒绝了 GET /v2/usage：HTTP 502。
+[SocketMissing] 找不到控制接口 /tmp/t/andromedad.sock：andromedad 没有运行，或 ANDROMEDA_SOCKET 指错了位置。先运行 `andromeda doctor`；守护进程起不来时用 `sudo andromeda rescue`
+[NotListening] socket 文件 /tmp/t/andromedad.sock 存在，但没有进程在监听：andromedad 已退出。查看 andromedad 的日志，或运行 `sudo andromeda rescue`
+[ConnectFailed] 无法连接 /tmp/t/andromedad.sock 上的 andromedad：Permission denied (os error 13)
+[ClosedWithoutAnswer] /tmp/t/andromedad.sock 上的 andromedad 没有应答就关闭了连接，可能刚刚重启。请重试，或运行 `andromeda doctor`
+[StreamInterrupted] 来自 /tmp/t/andromedad.sock 上 andromedad 的流中断了（connection reset）；操作的结果未知，请查审计日志
+[ApiVersionMismatch] CLI 与 andromedad 不匹配：本 CLI（<version>）使用控制接口 v2，而 /tmp/t/andromedad.sock 应答的接口版本为 1。请安装相互匹配的 andromeda 与 andromedad
+[ApiVersionMismatch] CLI 与 andromedad 不匹配：本 CLI（<version>）使用控制接口 v2，而 /tmp/t/andromedad.sock 应答的接口版本未知（应答没有版本头）。请安装相互匹配的 andromeda 与 andromedad
+[UnreadableResponse] andromedad 的应答无法读取：andromedad answered with something that is not JSON
+[InvalidRequest] 请求无法构造：the path must start with /v2/
+[TimedOut] 等待 /tmp/t/andromedad.sock 上的 andromedad 超时（步骤：连接）；守护进程可能过载或卡住了。运行 `andromeda doctor`
+[TransportFailed] 与 /tmp/t/andromedad.sock 上的 andromedad 通信失败（步骤：连接）：Broken pipe (os error 32)
+[TimedOut] 等待 /tmp/t/andromedad.sock 上的 andromedad 超时（步骤：配置连接）；守护进程可能过载或卡住了。运行 `andromeda doctor`
+[TransportFailed] 与 /tmp/t/andromedad.sock 上的 andromedad 通信失败（步骤：配置连接）：Broken pipe (os error 32)
+[TimedOut] 等待 /tmp/t/andromedad.sock 上的 andromedad 超时（步骤：发送请求）；守护进程可能过载或卡住了。运行 `andromeda doctor`
+[TransportFailed] 与 /tmp/t/andromedad.sock 上的 andromedad 通信失败（步骤：发送请求）：Broken pipe (os error 32)
+[TimedOut] 等待 /tmp/t/andromedad.sock 上的 andromedad 超时（步骤：读取应答）；守护进程可能过载或卡住了。运行 `andromeda doctor`
+[TransportFailed] 与 /tmp/t/andromedad.sock 上的 andromedad 通信失败（步骤：读取应答）：Broken pipe (os error 32)
+[TimedOut] 等待 /tmp/t/andromedad.sock 上的 andromedad 超时（步骤：接收完整应答）；守护进程可能过载或卡住了。运行 `andromeda doctor`
+[TransportFailed] 与 /tmp/t/andromedad.sock 上的 andromedad 通信失败（步骤：接收完整应答）：Broken pipe (os error 32)
+[TimedOut] 等待 /tmp/t/andromedad.sock 上的 andromedad 超时（步骤：解析地址）；守护进程可能过载或卡住了。运行 `andromeda doctor`
+[TransportFailed] 与 /tmp/t/andromedad.sock 上的 andromedad 通信失败（步骤：解析地址）：Broken pipe (os error 32)
+[TimedOut] 等待 /tmp/t/andromedad.sock 上的 andromedad 超时（步骤：tunnel to）；守护进程可能过载或卡住了。运行 `andromeda doctor`
+[TransportFailed] 与 /tmp/t/andromedad.sock 上的 andromedad 通信失败（步骤：tunnel to）：Broken pipe (os error 32)
+[Code bad_request] andromedad 认为请求格式不对，拒绝了它。
+[Code exec_not_authorized] 这次执行没有放行判定：先为该调用取得授权。
+[Code host_managed] 本平台的密钥由宿主应用管理：请在宿主应用里添加或删除，不能在 guest 内操作。
+[Code not_found] 对象不存在：请核对 ID。
+[Code already_exists] 已经存在。
+[Code revision_conflict] 对象在此期间已被修改（或已不在待定状态）：重新获取后再试。
+[Code generation_conflict] 系统在此期间已切换到别的代际：先查看当前代际，再重新提议。
+[Code approval_digest_mismatch] 该事项在你查看之后已被修改或替换：请重新打开，按它现在的内容确认。
+[Code invalid_task] 任务不合法。
+[Code invalid_change] 变更未通过校验。
+[Code approval_required] 该操作需要先获批准：用 `andromeda approvals list` 找到它，作出决定后再试。
+[Code secret_missing] 所需的密钥没有录入：用 `andromeda keys add <服务商>` 添加。
+[Code provider_unknown] 没有注册这个服务商。
+[Code posture_violation] 当前的隔离姿态不允许该操作：参见 `andromeda doctor`。
+[Code action_mismatch] 实际要执行的内容与已授权的不一致，所以没有执行。
+[Code authorization_stale] 放行判定已超过执行时限：请重新授权该调用。
+[Code budget_exhausted] 预算已用尽：参见 `andromeda usage`。
+[Code limit_exceeded] 达到了数量上限（会话数、待定事项数等）：先结束或关闭一些。
+[Code sandbox_unavailable] 没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。
+[Code storage_unavailable] 状态卷不可写（磁盘满？），所有需要审计的操作都无法进行：腾出空间后参见 `andromeda doctor`。
+[Code internal_error] andromedad 内部出错：查看它的日志，或运行 `andromeda doctor`。

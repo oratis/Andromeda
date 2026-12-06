@@ -1,0 +1,784 @@
+#![cfg(unix)]
+//! T04-4: the v2 startup and shutdown sequence (T04 §4.3, F07 §3.5).
+//!
+//! Each test runs the real steps against a temporary volume, with the
+//! account database replaced so the test user is the kernel account.
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+
+use andromeda_core::InstallLayout;
+use andromeda_daemon::accounts::{AccountDb, Group, User};
+use andromeda_daemon::boot::{self, BootEnv, Booted, SIGNING_KEY_FILE};
+use andromeda_daemon::config::TrustedOwner;
+use andromeda_daemon::startup::StartupFailure;
+use andromeda_runtime::volume::VolumeStatus;
+use chrono::Utc;
+use serde_json::Value;
+
+const POLICY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../andromeda-policy/builtin");
+const PROVIDERS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../andromeda-gateway/builtin/providers.toml"
+);
+
+struct Db {
+    me: u32,
+}
+
+impl AccountDb for Db {
+    fn users(&self) -> std::io::Result<Vec<User>> {
+        let me = self.me;
+        Ok([
+            ("root", 0),
+            ("andromeda", me),
+            ("lisa", me + 1),
+            ("agent", me + 2),
+            ("alice", me + 3),
+        ]
+        .map(|(n, u)| User {
+            name: n.into(),
+            uid: u,
+            gid: u,
+        })
+        .into())
+    }
+
+    fn groups(&self) -> std::io::Result<Vec<Group>> {
+        Ok(vec![
+            Group {
+                name: "andromeda-operators".into(),
+                gid: self.me + 10,
+                members: vec!["alice".into()],
+            },
+            Group {
+                name: "andromeda-ws".into(),
+                gid: self.me + 11,
+                members: vec![],
+            },
+        ])
+    }
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    config: PathBuf,
+    me: u32,
+}
+
+fn mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+impl Fixture {
+    /// A volume, runtime and library directory under one temporary root,
+    /// with the factory policy where the layout expects it. `None` when the
+    /// test runs as root (the kernel account is never root).
+    fn new() -> Option<Self> {
+        let dir = tempfile::tempdir().unwrap();
+        mode(dir.path(), 0o755);
+        let me = fs::metadata(dir.path()).unwrap().uid();
+        if me == 0 {
+            return None;
+        }
+        let lib = dir.path().join("lib");
+        fs::create_dir_all(lib.join("policy")).unwrap();
+        fs::copy(
+            Path::new(POLICY).join("builtin.toml"),
+            lib.join("policy/builtin.toml"),
+        )
+        .unwrap();
+        fs::create_dir_all(lib.join("providers")).unwrap();
+        fs::copy(PROVIDERS, lib.join("providers/builtin.toml")).unwrap();
+        let defaults = lib.join("defaults/harness/policy");
+        fs::create_dir_all(&defaults).unwrap();
+        for entry in fs::read_dir(Path::new(POLICY).join("defaults")).unwrap() {
+            let path = entry.unwrap().path();
+            fs::copy(&path, defaults.join(path.file_name().unwrap())).unwrap();
+        }
+        let config = dir.path().join("andromedad.toml");
+        let root = dir.path().display();
+        fs::write(
+            &config,
+            format!(
+                "schema = 1\n[paths]\nhome = \"{root}/home\"\nruntime_dir = \"{root}/run\"\n\
+                 lib_dir = \"{root}/lib\"\nworkspace = \"{root}/workspace\"\n"
+            ),
+        )
+        .unwrap();
+        mode(&config, 0o644);
+        Some(Self { dir, config, me })
+    }
+
+    fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+
+    fn kernel(&self) -> PathBuf {
+        self.home().join("kernel")
+    }
+
+    fn control(&self) -> PathBuf {
+        self.dir.path().join("run/andromedad.sock")
+    }
+
+    fn env_as(&self, uid: u32) -> BootEnv {
+        BootEnv {
+            layout: InstallLayout::LinuxFhs,
+            config_owner: TrustedOwner(self.me),
+            accounts: Box::new(Db { me: self.me }),
+            uid,
+            now: Utc::now(),
+        }
+    }
+
+    async fn boot(&self) -> Result<Booted, StartupFailure> {
+        boot::boot(&self.config, self.env_as(self.me)).await
+    }
+
+    /// The audit events of every segment, in order.
+    fn audit(&self) -> Vec<Value> {
+        let dir = self.kernel().join("audit");
+        let mut segments: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.extension().is_some_and(|x| x == "jsonl")
+                    && p.file_name().is_some_and(|n| n != "anchors.jsonl")
+            })
+            .collect();
+        segments.sort();
+        segments
+            .iter()
+            .flat_map(|p| {
+                fs::read_to_string(p)
+                    .unwrap()
+                    .lines()
+                    .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn kinds(&self) -> Vec<String> {
+        self.audit()
+            .iter()
+            .map(|r| r["kind"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    fn failure_file(&self) -> Option<Value> {
+        fs::read_to_string(self.home().join("logs/startup-failure.json"))
+            .ok()
+            .map(|t| serde_json::from_str(&t).unwrap())
+    }
+}
+
+/// One HTTP/1.1 request over the control socket; status and JSON body.
+async fn get(socket: &Path, path: &str) -> (u16, Value) {
+    use std::io::{Read as _, Write as _};
+    let socket = socket.to_owned();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let raw = tokio::task::spawn_blocking(move || {
+        let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        raw
+    })
+    .await
+    .unwrap();
+    let status = raw[9..12].parse().unwrap();
+    let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+    // A chunked body: the JSON object is between the first `{` and last `}`.
+    let json = &body[body.find('{').unwrap()..=body.rfind('}').unwrap()];
+    (status, serde_json::from_str(json).unwrap())
+}
+
+macro_rules! fixture {
+    () => {
+        match Fixture::new() {
+            Some(f) => f,
+            None => return, // running as root: the kernel account can never be root
+        }
+    };
+}
+
+fn assert_failure(
+    result: Result<Booted, StartupFailure>,
+    step: u8,
+    code: &str,
+    exit: u8,
+) -> StartupFailure {
+    let failure = result.expect_err("startup must fail");
+    assert_eq!(
+        (failure.step.number(), failure.code, failure.exit_code),
+        (step, code, exit),
+        "{failure}"
+    );
+    let text = failure.to_string();
+    assert!(
+        text.starts_with(&format!("andromedad: startup failed at step {step} (")),
+        "{text}"
+    );
+    assert!(text.contains("\n  fix: "), "{text}");
+    failure
+}
+
+/// G-T04-4: a first start initializes the volume and the signing key,
+/// writes `daemon.started`, serves the control socket and, on shutdown,
+/// writes `daemon.stopping`; the next start reuses the same key.
+#[tokio::test]
+async fn a_first_start_initializes_serves_and_stops_cleanly() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.volume, VolumeStatus::Initialized { version: 1 });
+    assert!(kernel.key.generated);
+    let key_id = kernel.key.id.clone();
+    let key_file = f.kernel().join("keys").join(SIGNING_KEY_FILE);
+    let meta = fs::metadata(&key_file).unwrap();
+    assert_eq!(meta.mode() & 0o777, 0o600);
+    assert_eq!(meta.len(), 65);
+    let lock = fs::read_to_string(f.kernel().join(".lock")).unwrap();
+    assert_eq!(lock.trim(), std::process::id().to_string());
+    // Factory policy compiled (step 9).
+    assert_ne!(kernel.rules.compiled().template.len(), 0);
+
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(kernel.serve(async {
+        let _ = stopped.await;
+    }));
+    let socket = f.control();
+    for _ in 0..200 {
+        if socket.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(fs::metadata(&socket).unwrap().mode() & 0o777, 0o666);
+    // Created under umask 0077 with its explicit mode, so others reach the socket.
+    assert_eq!(
+        fs::metadata(socket.parent().unwrap()).unwrap().mode() & 0o777,
+        0o755
+    );
+    let (status, who) = get(&socket, "/v2/whoami").await;
+    assert_eq!(status, 200);
+    assert_eq!(who["principal"], "kernel");
+    let (status, health) = get(&socket, "/v2/health").await;
+    assert_eq!(status, 200);
+    // No posture yet (step 7 is pending): never reported as "ok".
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["volume_schema"], 1);
+    // F06 §3.2 keys this build cannot fill yet are present as null.
+    for key in ["build", "image", "disk", "posture", "generation"] {
+        assert!(health[key].is_null(), "{key}");
+    }
+    assert_eq!(health["audit"]["writable"], true);
+    assert!(health["audit"]["tail_seq"].as_u64().unwrap() >= 1);
+    let (status, missing) = get(&socket, "/v2/sessions").await;
+    assert_eq!(status, 404, "{missing}");
+
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    assert_eq!(f.kinds(), ["daemon.started", "daemon.stopping"]);
+    let started = &f.audit()[0]["data"];
+    assert_eq!(started["volume"]["status"], "initialized");
+    assert_eq!(started["signing_key"]["id"], key_id.as_str());
+    assert_eq!(started["signing_key"]["generated"], true);
+    assert_eq!(started["recovered"]["sessions_recovered"], 0);
+    assert_eq!(f.audit()[1]["data"]["reason"], "signal");
+    assert!(f.failure_file().is_none());
+
+    // A restart finds the volume current and keeps the key.
+    let again = f.boot().await.unwrap();
+    assert_eq!(again.volume, VolumeStatus::Current { version: 1 });
+    assert!(!again.key.generated);
+    assert_eq!(again.key.id, key_id);
+    again.stop("test").await;
+    assert_eq!(
+        f.kinds(),
+        [
+            "daemon.started",
+            "daemon.stopping",
+            "daemon.started",
+            "daemon.stopping"
+        ]
+    );
+}
+
+/// Step 3: a second instance on the same volume is refused while the first
+/// holds `kernel/.lock`, and the refusal names the holder's pid.
+#[tokio::test]
+async fn a_second_instance_is_refused_while_the_first_runs() {
+    let f = fixture!();
+    let first = f.boot().await.unwrap();
+    let failure = assert_failure(f.boot().await, 3, "instance_running", 75);
+    assert!(
+        failure
+            .message
+            .contains(&format!("(pid {})", std::process::id())),
+        "{}",
+        failure.message
+    );
+    // The running daemon's volume is not touched: no failure file.
+    assert!(f.failure_file().is_none());
+    first.stop("test").await;
+    // Released with the first instance.
+    f.boot().await.unwrap().stop("test").await;
+}
+
+/// Step 2: never as root, never as an account other than the kernel's.
+#[tokio::test]
+async fn only_the_kernel_account_may_start() {
+    let f = fixture!();
+    assert_failure(
+        boot::boot(&f.config, f.env_as(0)).await,
+        2,
+        "running_as_root",
+        78,
+    );
+    assert_failure(
+        boot::boot(&f.config, f.env_as(f.me + 1)).await,
+        2,
+        "wrong_account",
+        78,
+    );
+    // Nothing was created for a refused account, not even the failure
+    // file: it would belong to the wrong user (#193 review).
+    assert!(!f.home().exists());
+}
+
+/// Steps 3–6: each refusal names its step and code, is written to
+/// `logs/startup-failure.json`, and a good start removes that file.
+#[tokio::test]
+async fn a_bad_volume_is_refused_at_the_step_that_finds_it() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    kernel.stop("test").await;
+    let keys = f.kernel().join("keys");
+
+    // Step 3: kernel/ entries must be private.
+    mode(&keys, 0o755);
+    assert_failure(f.boot().await, 3, "kernel_permissions", 65);
+    assert_eq!(f.failure_file().unwrap()["step"], 3);
+    assert_eq!(
+        fs::metadata(f.home().join("logs")).unwrap().mode() & 0o777,
+        0o750
+    );
+    mode(&keys, 0o700);
+
+    // Step 4: a schema this release does not know.
+    let version = f.home().join("VERSION");
+    let original = fs::read_to_string(&version).unwrap();
+    fs::write(&version, "99\n").unwrap();
+    assert_failure(f.boot().await, 4, "volume_too_new", 65);
+    fs::write(&version, original).unwrap();
+
+    // Step 5: a key file that is not a seed is never replaced.
+    let key_file = keys.join(SIGNING_KEY_FILE);
+    let seed = fs::read_to_string(&key_file).unwrap();
+    fs::write(&key_file, "not a key\n").unwrap();
+    assert_failure(f.boot().await, 5, "signing_key_invalid", 65);
+    assert_eq!(fs::read_to_string(&key_file).unwrap(), "not a key\n");
+    // A key missing from a used volume is a loss, not a first start.
+    fs::remove_file(&key_file).unwrap();
+    let missing = assert_failure(f.boot().await, 5, "signing_key_invalid", 65);
+    assert!(missing.message.contains("missing"), "{}", missing.message);
+    assert!(!key_file.exists());
+    fs::write(&key_file, &seed).unwrap();
+    mode(&key_file, 0o600);
+
+    // Step 6: an edited audit record breaks the chain (refuse by default).
+    let audit_dir = f.kernel().join("audit");
+    let segment = fs::read_dir(&audit_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.extension().is_some_and(|x| x == "jsonl")
+                && p.file_name().is_some_and(|n| n != "anchors.jsonl")
+        })
+        .unwrap();
+    let text = fs::read_to_string(&segment).unwrap();
+    fs::write(
+        &segment,
+        text.replacen("andromedad started", "andromedad startex", 1),
+    )
+    .unwrap();
+    assert_failure(f.boot().await, 6, "audit_chain_broken", 65);
+    fs::write(&segment, text).unwrap();
+
+    // All repaired: the start succeeds and clears the failure file once
+    // the listeners are up.
+    let kernel = f.boot().await.unwrap();
+    assert!(f.failure_file().is_some());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(kernel.serve(async {
+        let _ = stopped.await;
+    }));
+    for _ in 0..200 {
+        if f.control().exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let _ = get(&f.control(), "/v2/whoami").await;
+    assert!(f.failure_file().is_none());
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+}
+
+/// Steps 9 and 12 fail after `daemon.started`: the audit then also has
+/// `daemon.stopping{reason: "startup_failed"}` with the step and code.
+#[tokio::test]
+async fn a_failure_after_daemon_started_is_audited() {
+    let f = fixture!();
+    let builtin = f.dir.path().join("lib/policy/builtin.toml");
+    let good = fs::read_to_string(&builtin).unwrap();
+    fs::write(&builtin, "schema = 1\n[ceiling]\n").unwrap();
+    assert_failure(f.boot().await, 9, "builtin_policy_invalid", 65);
+    let audit = f.audit();
+    assert_eq!(f.kinds(), ["daemon.started", "daemon.stopping"]);
+    let data = &audit[1]["data"];
+    assert_eq!(
+        (&data["reason"], &data["step"], &data["code"]),
+        (
+            &Value::from("startup_failed"),
+            &Value::from(9),
+            &Value::from("builtin_policy_invalid")
+        )
+    );
+    fs::write(&builtin, good).unwrap();
+
+    // Step 12: something that is not a socket at the control path.
+    fs::create_dir_all(f.dir.path().join("run")).unwrap();
+    fs::write(f.control(), "not a socket").unwrap();
+    let kernel = f.boot().await.unwrap();
+    let failure = kernel.serve(async {}).await.unwrap_err();
+    assert_eq!(
+        (failure.step.number(), failure.code, failure.exit_code),
+        (12, "socket_in_use", 75)
+    );
+    assert_eq!(fs::read_to_string(f.control()).unwrap(), "not a socket");
+    assert_eq!(
+        f.kinds().last().map(String::as_str),
+        Some("daemon.stopping")
+    );
+    assert_eq!(f.failure_file().unwrap()["code"], "socket_in_use");
+}
+
+/// Review minor (#193): a crash (no `daemon.stopping`, a torn audit tail,
+/// a reservation never settled) is recovered at the next start and the
+/// counts reach `daemon.started`; a broken ledger stops the start at step 6.
+#[tokio::test]
+async fn a_crash_is_recovered_and_a_broken_ledger_refused() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let ticket = kernel
+        .usage
+        .reserve(
+            andromeda_runtime::Reservation {
+                session: None,
+                grant: None,
+                principal: andromeda_core::Principal::Kernel,
+                source: andromeda_runtime::Source::Model,
+                origin: None,
+                provider: None,
+                model: None,
+                usage: andromeda_core::Usage {
+                    requests: 1,
+                    ..andromeda_core::Usage::default()
+                },
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    // The process dies: nothing settles the ticket or writes `daemon.stopping`.
+    std::mem::forget(ticket);
+    kernel.writer.flush().await.unwrap();
+    drop(kernel);
+    let audit_dir = f.kernel().join("audit");
+    let segment = fs::read_dir(&audit_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.extension().is_some_and(|x| x == "jsonl")
+                && p.file_name().is_some_and(|n| n != "anchors.jsonl")
+        })
+        .unwrap();
+    let mut torn = fs::read(&segment).unwrap();
+    torn.extend_from_slice(b"{\"v\":1,\"seq\":");
+    fs::write(&segment, torn).unwrap();
+
+    let kernel = f.boot().await.unwrap();
+    assert!(kernel.recovered.audit_truncated_bytes > 0);
+    assert_eq!(kernel.recovered.ledger_reserves_settled, 1);
+    kernel.stop("test").await;
+    let started = f
+        .audit()
+        .into_iter()
+        .rev()
+        .find(|r| r["kind"] == "daemon.started")
+        .unwrap();
+    assert_eq!(started["data"]["recovered"]["ledger_reserves_settled"], 1);
+    assert_eq!(
+        f.kinds().iter().filter(|k| *k == "daemon.stopping").count(),
+        1
+    );
+
+    // An edited ledger record: the start stops at step 6.
+    let ledger = f.kernel().join("usage/ledger");
+    let day = fs::read_dir(&ledger)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .unwrap();
+    let text = fs::read_to_string(&day).unwrap();
+    fs::write(&day, text.replacen("\"requests\":1", "\"requests\":2", 1)).unwrap();
+    assert_failure(f.boot().await, 6, "storage_unreadable", 65);
+}
+
+/// Re-review (#193): `keys/` missing entirely on a used volume (a factory
+/// reset or a state import, which never carry keys) gets a new key; a
+/// temporary key directory left by an interrupted start is removed and
+/// never mistaken for `keys/`.
+#[tokio::test]
+async fn a_missing_keys_directory_gets_a_new_key_and_leftovers_go() {
+    let f = fixture!();
+    let first = f.boot().await.unwrap();
+    let old = first.key.id.clone();
+    first.stop("test").await;
+    fs::remove_dir_all(f.kernel().join("keys")).unwrap();
+    // An interrupted start: the key was being written into a temporary
+    // directory that never got renamed.
+    let leftover = f.kernel().join(".keys.0000.tmp");
+    fs::create_dir(&leftover).unwrap();
+    mode(&leftover, 0o700);
+    let again = f.boot().await.unwrap();
+    assert!(again.key.generated);
+    assert_ne!(again.key.id, old);
+    assert!(!leftover.exists());
+    let key_file = f.kernel().join("keys").join(SIGNING_KEY_FILE);
+    assert_eq!(fs::metadata(&key_file).unwrap().mode() & 0o777, 0o600);
+    again.stop("test").await;
+    // The next start keeps it.
+    let third = f.boot().await.unwrap();
+    assert!(!third.key.generated);
+    third.stop("test").await;
+}
+
+/// One request through the control router, as `uid` (an operator is
+/// `me + 3`): the status and the JSON body.
+async fn call(
+    router: &axum::Router,
+    uid: u32,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (u16, Value) {
+    use axum::extract::ConnectInfo;
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_owned()))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(andromeda_daemon::listen::UdsPeer(Some(
+            andromeda_daemon::peer::PeerCred {
+                uid,
+                gid: uid,
+                pid: None,
+            },
+        ))));
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// T05-3 wiring (startup step 10): an operator sets, lists and deletes a
+/// secret; each change is audited first and the value never reaches the
+/// audit log; other principals are refused; a change the audit log cannot
+/// record does not happen (503).
+#[tokio::test]
+async fn secrets_are_managed_by_operators_and_audited_first() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let value = "sk-test-0123456789abcdef";
+    let body = format!("{{\"value\":\"{value}\",\"source\":\"stdin\"}}");
+    let (status, created) = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        &body,
+    )
+    .await;
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(created["created"], true);
+    assert!(!created.to_string().contains(value), "{created}");
+    // A value under an unknown field: 400, and the answer does not echo it.
+    let wrong = format!("{{\"secret\":\"{value}\",\"source\":\"stdin\"}}");
+    let (status, bad) = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        &wrong,
+    )
+    .await;
+    assert_eq!(status, 400, "{bad}");
+    assert!(!bad.to_string().contains(value), "{bad}");
+    let (status, _) = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        &body,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, listed) = call(&router, operator, "GET", "/v2/secrets", "").await;
+    assert_eq!(status, 200);
+    assert!(listed.to_string().contains("anthropic_api_key"), "{listed}");
+    assert!(!listed.to_string().contains(value));
+    // The kernel account, LISA and tools are not human principals.
+    for uid in [f.me, f.me + 1, f.me + 2] {
+        let (status, refused) =
+            call(&router, uid, "PUT", "/v2/secrets/anthropic_api_key", &body).await;
+        assert_eq!(status, 403, "{uid}: {refused}");
+        assert_eq!(call(&router, uid, "GET", "/v2/secrets", "").await.0, 403);
+    }
+    let (status, _) = call(
+        &router,
+        operator,
+        "DELETE",
+        "/v2/secrets/anthropic_api_key",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, missing) = call(
+        &router,
+        operator,
+        "DELETE",
+        "/v2/secrets/anthropic_api_key",
+        "",
+    )
+    .await;
+    assert_eq!(status, 404, "{missing}");
+    kernel.writer.flush().await.unwrap();
+    let records: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"].as_str().is_some_and(|k| k.starts_with("secret.")))
+        .collect();
+    let kinds: Vec<&str> = records
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["secret.set", "secret.set", "secret.deleted"]);
+    assert_eq!(records[0]["data"]["name"], "anthropic_api_key");
+    assert_eq!(records[0]["principal"], "operator");
+    for segment in fs::read_dir(f.kernel().join("audit")).unwrap() {
+        let text = fs::read_to_string(segment.unwrap().path()).unwrap_or_default();
+        assert!(!text.contains(value), "the value reached the audit log");
+    }
+
+    // The audit log fails: the change is refused and does not happen.
+    kernel
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let (status, refused) = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/openai_api_key",
+        &body,
+    )
+    .await;
+    assert_eq!(status, 503, "{refused}");
+    assert_eq!(refused["error"], "storage_unavailable");
+    let (_, listed) = call(&router, operator, "GET", "/v2/secrets", "").await;
+    assert!(!listed.to_string().contains("openai_api_key"), "{listed}");
+    kernel.stop("test").await;
+}
+
+/// Re-review (#200): a DELETE the audit log cannot record does not happen;
+/// a damaged key file stops step 10 with `secrets_unavailable` (65),
+/// `daemon.stopping` and the failure file.
+#[tokio::test]
+async fn an_unaudited_delete_and_a_damaged_store_are_refused() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let operator = f.me + 3;
+    let body = "{\"value\":\"sk-test-kept\",\"source\":\"stdin\"}";
+    let put = call(
+        &router,
+        operator,
+        "PUT",
+        "/v2/secrets/anthropic_api_key",
+        body,
+    )
+    .await;
+    assert_eq!(put.0, 201);
+    kernel
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let (status, refused) = call(
+        &router,
+        operator,
+        "DELETE",
+        "/v2/secrets/anthropic_api_key",
+        "",
+    )
+    .await;
+    assert_eq!(status, 503, "{refused}");
+    let (_, listed) = call(&router, operator, "GET", "/v2/secrets", "").await;
+    assert!(listed.to_string().contains("anthropic_api_key"), "{listed}");
+    kernel.stop("test").await;
+
+    // A key file emptied on disk.
+    let value = f.kernel().join("secrets/values/anthropic_api_key");
+    assert!(value.exists());
+    fs::write(&value, b"").unwrap();
+    assert_failure(f.boot().await, 10, "secrets_unavailable", 65);
+    assert_eq!(f.failure_file().unwrap()["code"], "secrets_unavailable");
+    assert_eq!(
+        f.kinds().last().map(String::as_str),
+        Some("daemon.stopping")
+    );
+}
+
+/// Step 10 refuses a secrets backend this build does not have and a
+/// built-in providers file that does not compile (an image defect).
+#[tokio::test]
+async fn step_ten_refuses_what_it_cannot_serve() {
+    let f = fixture!();
+    let good = fs::read_to_string(&f.config).unwrap();
+    fs::write(&f.config, format!("{good}[secrets]\nbackend = \"host\"\n")).unwrap();
+    assert_failure(f.boot().await, 10, "secrets_config_invalid", 78);
+    fs::write(&f.config, &good).unwrap();
+    let providers = f.dir.path().join("lib/providers/builtin.toml");
+    fs::write(&providers, "this is not toml [").unwrap();
+    assert_failure(f.boot().await, 10, "builtin_providers_invalid", 65);
+    // Both after `daemon.started`: each start also wrote `daemon.stopping`.
+    let kinds = f.kinds();
+    assert_eq!(kinds.iter().filter(|k| *k == "daemon.started").count(), 2);
+    assert_eq!(kinds.iter().filter(|k| *k == "daemon.stopping").count(), 2);
+}

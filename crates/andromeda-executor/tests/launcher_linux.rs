@@ -8,11 +8,13 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard};
 
 use andromeda_core::{NetworkNeed, Paths, install_layout};
+use andromeda_executor::launcher::selfcheck::{SelfcheckArgs, SelfcheckReport};
 use andromeda_executor::launcher::spec::{
     LandlockPlan, Resolved, ResolvedRlimits, SpawnSpec, StatusLine, spec_paths,
 };
@@ -39,10 +41,26 @@ fn private_dir() -> PathBuf {
     paths.spawner_private_dir().unwrap().to_owned()
 }
 
+/// What a CI environment promises (#159 review): `full` on the runner,
+/// `docker` in a default container, whose runtime installs a seccomp filter
+/// of its own. Unset (a developer's machine), tests skip what is missing.
+fn expected() -> Option<String> {
+    let value = std::env::var("ANDROMEDA_TEST_EXPECT").ok()?;
+    assert!(
+        matches!(value.as_str(), "full" | "docker"),
+        "ANDROMEDA_TEST_EXPECT={value}: expected full or docker"
+    );
+    Some(value)
+}
+
 fn as_root() -> bool {
     if rustix::process::geteuid().is_root() {
         return true;
     }
+    assert!(
+        expected().is_none(),
+        "ANDROMEDA_TEST_EXPECT is set, but the test does not run as root"
+    );
     eprintln!("skipped: launcher tests need root");
     false
 }
@@ -1367,11 +1385,28 @@ fn the_standard_seccomp_policy_and_its_inet_tiers() {
         return;
     }
     let baseline = seccomp_probe(InetRule::Allow, false, false);
-    // Without the filter, user namespaces work for the target: otherwise
-    // the refusals below would prove nothing.
-    assert_eq!(baseline.get("unshare_newuser"), "ok", "{}", baseline.0);
-    assert_eq!(baseline.get("clone_newuser"), "ok");
-    assert_eq!(baseline.get("clone3"), "EINVAL");
+    // A container runtime's own filter (Docker's default profile) is
+    // already there before ours: it refuses user namespaces and answers
+    // clone3 with ENOSYS itself. The environment must say which it is, so
+    // neither case passes for the other (#159 review).
+    let outer = baseline.get("Seccomp") == "2";
+    match expected().as_deref() {
+        Some("docker") => assert!(outer, "no runtime filter in docker: {}", baseline.0),
+        Some(_) => assert!(!outer, "a filter before ours on the runner: {}", baseline.0),
+        None => {}
+    }
+    if outer {
+        // The refusals below prove nothing about our filter here; the
+        // runner's job, without an outer filter, covers them.
+        eprintln!("note: an outer seccomp filter refuses user namespaces already");
+        assert_eq!(baseline.get("unshare_newuser"), "EPERM", "{}", baseline.0);
+    } else {
+        // Without the filter, user namespaces work for the target:
+        // otherwise the refusals below would prove nothing.
+        assert_eq!(baseline.get("unshare_newuser"), "ok", "{}", baseline.0);
+        assert_eq!(baseline.get("clone_newuser"), "ok");
+        assert_eq!(baseline.get("clone3"), "EINVAL");
+    }
     assert_eq!(baseline.get("socket:2:1"), "ok");
     assert_eq!(baseline.get("socket:2:2"), "ok");
     for inet in [InetRule::Allow, InetRule::DenyAll, InetRule::DenyDgramRaw] {
@@ -1469,4 +1504,221 @@ fn a_required_seccomp_that_cannot_be_installed_fails_closed() {
         "{:?}",
         launch.status
     );
+}
+
+/// What `andromeda-sandbox selfcheck` probes, under /var/tmp (outside the
+/// /tmp grant). `open` makes every target reachable by DAC: a world-
+/// readable kernel directory and a world-connectable socket.
+struct SelfcheckTree {
+    base: PathBuf,
+    bin: PathBuf,
+    args: SelfcheckArgs,
+    _listener: std::os::unix::net::UnixListener,
+}
+
+impl Drop for SelfcheckTree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn selfcheck_tree(name: &str, open: bool, landlock: bool) -> SelfcheckTree {
+    let base = PathBuf::from(format!(
+        "/var/tmp/andromeda-sc-{}-{name}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let mode = |path: &Path, mode: u32| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for dir in ["bin", "kernel", "lisa", "probe"] {
+        fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    mode(&base, 0o755);
+    mode(&base.join("bin"), 0o755);
+    mode(&base.join("probe"), 0o777);
+    let private = if open { 0o755 } else { 0o700 };
+    mode(&base.join("kernel"), private);
+    mode(&base.join("lisa"), private);
+    // A CI checkout may sit under a 0750 home directory.
+    let bin = base.join("bin/andromeda-sandbox");
+    fs::copy(env!("CARGO_BIN_EXE_andromeda-sandbox"), &bin).unwrap();
+    let sock = base.join("spawner.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    mode(&sock, if open { 0o777 } else { 0o600 });
+    let args = SelfcheckArgs {
+        kernel_dir: base.join("kernel"),
+        spawner_sock: sock,
+        lisa_home: Some(base.join("lisa")),
+        probe_dir: landlock.then(|| base.join("probe")),
+        seccomp: Some(andromeda_executor::launcher::selfcheck::filter_count().unwrap_or(0)),
+        egress: false,
+        dns: false,
+        package_manager: None,
+    };
+    SelfcheckTree {
+        base,
+        bin,
+        args,
+        _listener: listener,
+    }
+}
+
+fn selfcheck_report(stdout: &[u8]) -> SelfcheckReport {
+    serde_json::from_slice(stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(stdout)))
+}
+
+/// Adversarial: run unconfined where every boundary can be crossed, and
+/// every check must say so.
+#[test]
+fn the_selfcheck_fails_every_check_it_can_cross() {
+    if !as_root() {
+        return;
+    }
+    let tree = selfcheck_tree("open", true, true);
+    let output = Command::new(&tree.bin)
+        .arg("selfcheck")
+        .args(tree.args.to_args())
+        .env_clear()
+        .uid(NOBODY)
+        .gid(NOBODY)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let report = selfcheck_report(&output.stdout);
+    let failed: Vec<&str> = report
+        .checks
+        .iter()
+        .filter(|c| !c.ok)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(failed, tree.args.checks(), "{report:?}");
+    // Run as root, the uid check names the cause.
+    let output = Command::new(&tree.bin)
+        .arg("selfcheck")
+        .args(tree.args.to_args())
+        .env_clear()
+        .output()
+        .unwrap();
+    let report = selfcheck_report(&output.stdout);
+    assert!(
+        report.checks[0].detail.contains("running as root"),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn the_selfcheck_passes_inside_the_sandbox() {
+    if !as_root() {
+        return;
+    }
+    let landlock = landlock_abi().is_some();
+    let tree = selfcheck_tree("closed", false, landlock);
+    let mut words = vec!["selfcheck".to_owned()];
+    words.extend(tree.args.to_args());
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let mut request = request(tree.bin.to_str().unwrap(), &words);
+    request.require.seccomp = true;
+    request.require.landlock = landlock;
+    let mut spec = spec(request);
+    spec.resolved.egress_tier = InetRule::DenyAll;
+    spec.resolved.landlock = Some(LandlockPlan {
+        read: vec!["/".into()],
+        write: vec!["/tmp".into()],
+        devices: vec!["/dev/null".into()],
+        exclude: Vec::new(),
+        scopes: vec!["signal".into(), "abstract_unix_socket".into()],
+        connect_ports: None,
+    });
+    let launch = run_launcher(&spec);
+    let report = selfcheck_report(&launch.output.stdout);
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(
+        report
+            .checks
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        tree.args.checks()
+    );
+    assert_eq!(launch.output.status.code(), Some(0));
+}
+
+/// The #146 review's note: only a refusal (`EACCES`, `EPERM`) passes. A
+/// kernel directory that does not exist and a socket nobody listens on
+/// prove nothing, even unconfined.
+#[test]
+fn a_missing_path_or_a_dead_socket_is_not_a_refusal() {
+    if !as_root() {
+        return;
+    }
+    let tree = selfcheck_tree("misnamed", false, false);
+    let dead = tree.base.join("dead.sock");
+    drop(std::os::unix::net::UnixListener::bind(&dead).unwrap());
+    fs::set_permissions(&dead, fs::Permissions::from_mode(0o777)).unwrap();
+    let args = SelfcheckArgs {
+        kernel_dir: tree.base.join("no-such-dir"),
+        spawner_sock: dead,
+        lisa_home: None,
+        probe_dir: None,
+        seccomp: None,
+        egress: false,
+        dns: false,
+        package_manager: None,
+    };
+    let output = Command::new(&tree.bin)
+        .arg("selfcheck")
+        .args(args.to_args())
+        .env_clear()
+        .uid(NOBODY)
+        .gid(NOBODY)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let report = selfcheck_report(&output.stdout);
+    // `uid` fails too (no no_new_privs outside the launcher); the point is
+    // why the other two fail.
+    for name in ["kernel_dir", "spawner_sock"] {
+        let check = report.checks.iter().find(|c| c.name == name).unwrap();
+        assert!(
+            !check.ok && check.detail.contains("not a refusal"),
+            "{check:?}"
+        );
+    }
+    assert_eq!(output.status.code(), Some(1));
+}
+
+/// The #146 review, minor 1: the egress check judges `connect()` only. A
+/// `socket()` refused by a `deny_all` tier (what a refresh after a failed
+/// check used to run under) is not the packet filter's reset and fails;
+/// neither is it the filter's DNS refusal (#157).
+#[test]
+fn a_refused_socket_does_not_confirm_the_egress_filter() {
+    if !as_root() {
+        return;
+    }
+    let tree = selfcheck_tree("egress", false, false);
+    let args = SelfcheckArgs {
+        egress: true,
+        dns: true,
+        seccomp: None,
+        probe_dir: None,
+        ..tree.args.clone()
+    };
+    let mut words = vec!["selfcheck".to_owned()];
+    words.extend(args.to_args());
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let mut request = request(tree.bin.to_str().unwrap(), &words);
+    request.require.seccomp = true;
+    let mut spec = spec(request);
+    spec.resolved.egress_tier = InetRule::DenyAll;
+    let launch = run_launcher(&spec);
+    let report = selfcheck_report(&launch.output.stdout);
+    for name in ["egress", "dns"] {
+        let check = report.checks.iter().find(|c| c.name == name).unwrap();
+        assert!(!check.ok, "{check:?}");
+    }
+    assert_eq!(launch.output.status.code(), Some(1));
 }

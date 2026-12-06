@@ -8,11 +8,19 @@ pub mod codec;
 pub mod config;
 
 #[cfg(target_os = "linux")]
-mod caps;
+mod apt;
+#[cfg(target_os = "linux")]
+pub mod apt_worker;
+#[cfg(target_os = "linux")]
+pub(crate) mod caps;
 #[cfg(target_os = "linux")]
 pub mod cgroup;
 #[cfg(target_os = "linux")]
+pub mod pf;
+#[cfg(target_os = "linux")]
 pub mod process;
+#[cfg(target_os = "linux")]
+mod selftest;
 #[cfg(target_os = "linux")]
 pub mod server;
 

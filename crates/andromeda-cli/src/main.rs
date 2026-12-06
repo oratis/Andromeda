@@ -5,6 +5,8 @@ mod client;
 mod cmd;
 mod failure;
 mod gate;
+#[cfg(test)]
+mod golden;
 mod mcp;
 mod messages;
 mod output;
@@ -48,6 +50,12 @@ struct Cli {
     /// Do not print notes on stderr; errors are still printed.
     #[arg(short, long, global = true)]
     quiet: bool,
+    /// Language of human-readable text: `zh` or `en`. Defaults to the
+    /// locale (`LC_ALL`, `LC_MESSAGES`, `LANG`): Chinese when it starts with
+    /// `zh`, English otherwise. JSON, error codes, commands and flags are
+    /// never translated.
+    #[arg(long, value_name = "zh|en", value_parser = ["zh", "en"], global = true)]
+    lang: Option<String>,
     /// Read and drive the tasks of a running andromedad over its HTTP
     /// API, for example `http://127.0.0.1:7777`.
     ///
@@ -496,7 +504,13 @@ fn main() -> std::process::ExitCode {
     let output = Output {
         json: cli.json,
         quiet: cli.quiet,
-        lang: Lang::En,
+        // JSON output, its error lines included, is never localized (T10
+        // §4.9): a script reads the same text whatever the locale.
+        lang: if cli.json {
+            Lang::En
+        } else {
+            Lang::select(cli.lang.as_deref(), |name| std::env::var(name).ok())
+        },
     };
     match run(cli, output) {
         Ok(()) => std::process::ExitCode::SUCCESS,
