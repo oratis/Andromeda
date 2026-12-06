@@ -360,6 +360,12 @@ enum Closed {
 /// How many names one read of a directory takes while it is emptied.
 const REMOVE_BATCH: usize = 1024;
 
+/// How many reads emptying one directory takes at most: `lisa` adding
+/// entries as fast as they go would otherwise keep the store lock held
+/// for good (#250 re-review NOTE). Past it the directory counts as not
+/// empty (moved aside, or a failure).
+const REMOVE_ROUNDS: usize = 4 * MAX_SCAN_ENTRIES / REMOVE_BATCH;
+
 /// Remove `name` in `parent` and everything below it, never following a
 /// link: a file or a link goes with its name, a directory is emptied
 /// first. `lisa` can nest directories without limit and fill one with
@@ -459,8 +465,7 @@ impl Remover<'_> {
         }
         // Each read starts from the top again: what was removed is gone,
         // and every name either goes, is moved aside, or fails the removal.
-        let mut seen_aside = false;
-        loop {
+        for _ in 0..REMOVE_ROUNDS {
             let (batch, _) = match raw_names(&sub, REMOVE_BATCH) {
                 Ok(read) => read,
                 Err(err) if denied(err) && self.closed == Closed::MoveAside => {
@@ -469,14 +474,13 @@ impl Remover<'_> {
                 }
                 Err(err) => return Err(io_err(path)(err)),
             };
-            // What was moved aside here stays: the directory goes aside too.
+            // What was moved aside here stays (the directory then goes aside
+            // too): it is not taken again.
             let batch: Vec<CString> = batch
                 .into_iter()
                 .filter(|child| {
-                    let aside = self.closed == Closed::MoveAside
-                        && child.to_bytes().starts_with(ASIDE.as_bytes());
-                    seen_aside |= aside;
-                    !aside
+                    self.closed != Closed::MoveAside
+                        || !child.to_bytes().starts_with(ASIDE.as_bytes())
                 })
                 .collect();
             if batch.is_empty() {

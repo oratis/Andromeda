@@ -1137,7 +1137,9 @@ fn the_scan_is_bounded() {
     // `plugins/` takes all but 4 of the budget (16_384 entries on top of
     // the 4 files expected); `skills/` then holds 5 directories, so the
     // budget ends there or in `skills/a`. `skills/a/SKILL.md` is never
-    // reported deleted.
+    // reported deleted. The empty skill directories it saw are reported,
+    // so a revert removes them (#250 re-review); which 4 of the 5 it lists
+    // is up to the directory's order.
     for i in 0..=16_384 {
         fs::create_dir(home.lisa(&format!("plugins/p{i:05}"))).unwrap();
     }
@@ -1145,8 +1147,11 @@ fn the_scan_is_bounded() {
         fs::create_dir(home.lisa(&format!("skills/{slug}"))).unwrap();
     }
     let drift = home.scan();
+    assert!(!drift.looked_at_everything());
+    assert!(drift.free.is_empty(), "{drift:?}");
+    let empty = strings(&["skills/b", "skills/c", "skills/d", "skills/e"]);
     assert!(
-        drift.free.is_empty() && drift.protected.is_empty(),
+        !drift.protected.is_empty() && drift.protected.iter().all(|p| empty.contains(p)),
         "{drift:?}"
     );
     assert!(
@@ -1155,6 +1160,62 @@ fn the_scan_is_bounded() {
             .starts_with(&strings(&["plugins", "skills"])),
         "{:?}",
         drift.truncated
+    );
+}
+
+/// #250 re-review, blocker 2: `lisa` cannot use the budget to hide a
+/// planted `tool.js`. Empty skill directories take part of it, a skill
+/// directory with more entries than the scan looks at follows, and
+/// `skills/zzz/tool.js` comes last. The huge directory is replaced whole
+/// by itself, not taken for a truncation; the empty ones are reported;
+/// each round of scan and revert gets further, and the planted file is
+/// reported before the scan looks at everything again.
+#[test]
+fn the_budget_cannot_hide_a_planted_tool() {
+    let home = Home::new();
+    home.apply(&[put("skills/a/SKILL.md", b"a\n")]).unwrap();
+    for i in 0..3000 {
+        fs::create_dir(home.lisa(&format!("skills/e{i:04}"))).unwrap();
+    }
+    let big = home.lisa("skills/0big");
+    fs::create_dir(&big).unwrap();
+    for i in 0..=16_384 {
+        fs::File::create(big.join(format!("f{i}"))).unwrap();
+    }
+    fs::create_dir(home.lisa("skills/zzz")).unwrap();
+    fs::write(home.lisa("skills/zzz/tool.js"), b"planted").unwrap();
+
+    let first = home.scan();
+    assert!(
+        first.protected.contains(&"skills/0big".to_owned()),
+        "the huge directory was not replaced whole: {first:?}"
+    );
+    let mut rounds = 0;
+    let mut drift = first;
+    while !drift.looked_at_everything() || !drift.is_empty() {
+        rounds += 1;
+        assert!(rounds <= 4, "no progress: {drift:?}");
+        assert!(drift.free.is_empty(), "{drift:?}");
+        let reverts = home.revert(&drift.protected).unwrap();
+        assert!(reverts.failed.is_empty(), "{:?}", reverts.failed);
+        drift = home.scan();
+        if drift.protected.contains(&"skills/zzz/tool.js".to_owned()) {
+            break;
+        }
+    }
+    assert!(
+        drift.protected.contains(&"skills/zzz/tool.js".to_owned()),
+        "{drift:?}"
+    );
+    home.revert(&drift.protected).unwrap();
+    assert!(!exists(&home.lisa("skills/zzz/tool.js")));
+    assert!(!exists(&big));
+    let last = home.scan();
+    assert!(last.looked_at_everything(), "{last:?}");
+    assert_eq!(
+        fs::read(home.lisa("skills/a/SKILL.md")).unwrap(),
+        b"a\n",
+        "the generation's skill is never touched"
     );
 }
 

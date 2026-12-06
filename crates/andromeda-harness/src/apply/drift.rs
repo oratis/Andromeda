@@ -99,11 +99,15 @@ pub struct Drift {
     /// Names that are not UTF-8, shown lossily: no path T11 classifies,
     /// and LISA (Node) cannot open them by name. For the audit only.
     pub unnamed: Vec<String>,
-    /// `skills/` or `plugins/` when the scan's budget ran out in them
-    /// ([`lisa::MAX_SCAN_ENTRIES`] entries on top of the generation's
-    /// files): what lies past it was not looked at, and nothing there
-    /// counts as deleted. What was reported is acted on as usual, so the
-    /// next scans get further; the daemon alerts the operator meanwhile.
+    /// Where the scan's budget ([`lisa::MAX_SCAN_ENTRIES`] entries on top
+    /// of the generation's files) ran out: `skills/`, `plugins/`, or a
+    /// directory below them. What lies past it was not looked at, and
+    /// nothing there counts as deleted. What was reported is acted on as
+    /// usual, so the next scans get further: a truncated scan also reports
+    /// every empty `skills/<slug>` the generation has nothing in, which
+    /// otherwise only use up the budget (#250 re-review). While a scan is
+    /// truncated, `lisa` does not start (P4) and the running daemon
+    /// escalates: what was not looked at may be a planted `tool.js`.
     pub truncated: Vec<String>,
 }
 
@@ -112,6 +116,13 @@ impl Drift {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.free.is_empty() && self.protected.is_empty() && self.view.is_none()
+    }
+
+    /// The scan looked at everything it tracks (`truncated` is empty).
+    /// P4 starts `lisa` only after such a scan (§4.9).
+    #[must_use]
+    pub fn looked_at_everything(&self) -> bool {
+        self.truncated.is_empty()
     }
 }
 
@@ -400,6 +411,7 @@ pub fn scan(store: &GenerationStore, layout: &ApplyLayout) -> Result<Drift, Appl
         truncated: Vec::new(),
         seen: BTreeSet::new(),
         whole: Vec::new(),
+        empty_skills: Vec::new(),
     };
     let root = lisa::open_root(&layout.lisa_home)?;
     for name in ROOT {
@@ -440,12 +452,29 @@ struct Walker<'a> {
     /// Paths accounted for with all below them: reported whole, or past
     /// the budget.
     whole: Vec<String>,
+    /// Empty `skills/<slug>` with nothing of the generation's below:
+    /// reported when the scan is truncated.
+    empty_skills: Vec<String>,
 }
 
 impl Walker<'_> {
     fn children(&mut self, dir: &OwnedFd, path: &str, depth: usize) -> Result<(), LisaError> {
-        let limit = lisa::MAX_SCAN_ENTRIES.min(self.budget);
-        let (names, more) = match lisa::names(dir, path, limit) {
+        let unknown_skill = depth == 2
+            && path.starts_with("skills/")
+            && !lisa::system_skill(path)
+            && below(self.want, path).is_empty();
+        // Below `skills/` and `plugins/`, a directory is listed up to the
+        // maximum whatever is left of the budget, so one with too many
+        // entries is replaced whole by itself (#250 re-review: a budget
+        // used up by empty directories turned a huge one into a truncation,
+        // and hid what came after it). Past the budget, only whether it is
+        // empty is looked at.
+        let limit = match (depth >= 2, self.budget) {
+            (true, 0) => 1,
+            (true, _) => lisa::MAX_SCAN_ENTRIES,
+            (false, budget) => lisa::MAX_SCAN_ENTRIES.min(budget),
+        };
+        let (mut names, more) = match lisa::names(dir, path, limit) {
             Ok(listed) => listed,
             // `skills/` or `plugins/` themselves: T04's preflight keeps
             // them.
@@ -457,18 +486,34 @@ impl Walker<'_> {
                 return Ok(());
             }
         };
-        if more {
-            if depth >= 2 && limit == lisa::MAX_SCAN_ENTRIES {
-                // No skill has that many entries: it is replaced whole.
-                self.report_whole(path);
-                return Ok(());
+        if depth >= 2 && self.budget == 0 {
+            if names.is_empty() && !more && unknown_skill {
+                self.empty_skills.push(path.to_owned());
+            } else {
+                self.truncated.push(path.to_owned());
+                self.whole.push(path.to_owned());
             }
-            // The budget ran out: what was listed is looked at, the rest
-            // not, and nothing below counts as deleted.
+            return Ok(());
+        }
+        if more && depth >= 2 {
+            // No skill has that many entries: it is replaced whole. The
+            // listing counts against the budget all the same, so many of
+            // them cost no more than one scan's worth.
+            self.budget = self.budget.saturating_sub(names.len());
+            self.report_whole(path);
+            return Ok(());
+        }
+        if more || names.len() > self.budget {
+            // The budget ran out: what was listed within it is looked at,
+            // the rest not, and nothing below counts as deleted.
+            names.truncate(self.budget);
             self.truncated.push(path.to_owned());
             self.whole.push(path.to_owned());
         }
         self.budget -= names.len();
+        if names.is_empty() && unknown_skill {
+            self.empty_skills.push(path.to_owned());
+        }
         for name in names {
             match name {
                 Ok(name) => self.visit(dir, &format!("{path}/{name}"), &name, depth + 1)?,
@@ -602,8 +647,14 @@ impl Walker<'_> {
             })
     }
 
-    /// The generation's files not found: deleted.
+    /// The generation's files not found: deleted. A truncated scan reports
+    /// the empty skill directories it saw too.
     fn finish(mut self) -> Walked {
+        if !self.truncated.is_empty() {
+            for path in std::mem::take(&mut self.empty_skills) {
+                self.report_whole(&path);
+            }
+        }
         for path in self.want.keys() {
             if self.accounted(path) {
                 continue;

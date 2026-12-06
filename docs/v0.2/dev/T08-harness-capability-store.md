@@ -599,7 +599,8 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - **受保护，整体上报**：任何受跟踪路径上（自由路径也算）出现符号链接、有第二个名字的文件（硬链接）、特殊文件、该放文件处的目录、该放目录处的其他东西，或内核列不出的目录（`lisa` 关掉了权限，或条目超过 `MAX_SCAN_ENTRIES`）。按那一项整体上报，不看其下；其下的代际文件不算被删。
   - **不看**：不跟踪的路径（`memory/`、`soul/` 等），以及只有内核能写的 Ring 0 路径（`.home/`、`config.env`、`plugins/andromeda/**`，每次启动由 T11 的 P2、P3 修正）。
   - **`unnamed`**：不是 UTF-8 的名字（按有损形式列出），T11 不归类，LISA（Node）也按名字打不开；只供审计。
-  - **规模上限**：每次扫描最多看 `MAX_SCAN_ENTRIES`（16384）个目录条目，另加代际文件数。`skills/<slug>` 之下条目更多的目录整体上报；预算用完时，`skills/` 或 `plugins/` 列入 `truncated`，未看到的部分不算被删。已上报的照常处理，后续扫描逐步推进。
+  - **规模上限**：每次扫描最多看 `MAX_SCAN_ENTRIES`（16384）个目录条目，另加代际文件数。`skills/<slug>` 及更深的目录按上限本身判断是否过大（不看剩余预算），条目更多的整体上报；这次列目录照样计入预算，所以很多个这样的目录合起来也只花一次扫描的量（#250 re-review：原来剩余预算不足上限时，过大的目录被当作截断，`lisa` 先用空目录耗掉预算，就能把后面的 `skills/zzz/tool.js` 确定性地藏起来）。预算用完时，没看到的部分所在的目录（`skills/`、`plugins/`，或更深的某个目录）列入 `truncated`，未看到的部分不算被删；预算用完之后再遇到的技能目录只看是否为空（读一个名字）。
+    截断的扫描还上报每个代际里没有内容的空 `skills/<slug>`：它们只占预算，`revert` 删掉之后，下一轮扫描就能更进一步。只在截断时上报，平时 `lisa` 刚建好、还没写 `SKILL.md` 的技能目录不受影响。已上报的照常处理，每一轮扫描与还原都有进展。`Drift::looked_at_everything()` 为假（`truncated` 非空）时，守护进程按下面的规则升级。
   - **视图**：`harness` 链接的目标须正是切换时写下的 `harness.d/<名字>`（别处同名的目录不算），指向当前代际已物化的目录；其中每个文件的内容与权限位须等于出厂层 ⊕ 覆盖封存后的结果。
 - **`adopt(store, layout, paths, tainted, now)`**：只接受自由路径，否则整批拒绝。
   - 持锁逐项重读，只收编仍有不同的：经普通目录到达、只有一个名字、不超过 2 MiB 的普通文件，或它的缺失。权限位记 0644。一次最多收编一个变更的量（256 个路径、8 MiB），其余留给下一轮。
@@ -609,7 +610,8 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 - **`revert(store, layout, paths)`**：接受受保护路径、自由路径、`skills/<slug>` 本身、T11 拒收的路径和 `skills/andromeda-*` 下的路径；`plugins/andromeda/**`、Ring 0 固定路径、不跟踪的路径和 `skills/`、`plugins/` 本身整批拒绝。持锁逐项重看，只处理仍有不同的。
   - 文件或链接用同目录改名换回期望内容（常在根文件换回占位内容，出厂系统技能换回出厂内容），或者删除（删的是链接本身）。目录、该放目录处的东西、内核列不出的目录，先整体删除（逐层不跟随链接），再写回期望内容。是可读普通文件、不超过 2 MiB 的自由正文归收编，这里不碰。
   - 拒收的与非出厂的整体删除、不读，`Reverted.reason` 记原因（T11 的理由，或"只有出厂的系统技能能在 `skills/andromeda-*` 下"）。
-  - 删除不受嵌套深度与条目数限制：深于 `MAX_DEPTH` 的子目录先移到上层再删，名字分批读取，文件描述符与内存都有上限。崩溃留下的 `.andromeda-removing-*` 由下一轮扫描当漂移删掉。
+  - 删除不受嵌套深度与条目数限制：深于 `MAX_DEPTH` 的子目录先移到上层再删，名字分批读取，文件描述符与内存都有上限。清空一个目录最多读 `4 × MAX_SCAN_ENTRIES / 1024` 批（#250 re-review NOTE：`lisa` 不停地加条目时，删除循环不会在存储锁下无限进行），之后按“不空”处理。崩溃留下的 `.andromeda-removing-*` 在 `skills/` 下是 T11 拒收的名字、在 `skills/<slug>/` 下是受保护内容，都由下一轮扫描当漂移删掉；在 `LISA_HOME` 根上它是 T11 的“不跟踪”（`lisa` 自己的状态），扫描不看。
+  - 还原遇到内核清不空的目录（对它关闭的目录、删到最后仍不空的）就失败，记入 `failed`，交给守护进程升级；不像应用的撤销与恢复那样改名到一边（T08-8，#243 re-review），否则改到一边的东西每一轮都是新的漂移。
   - 返回 `Reverted { found, restored, metadata_only, reason }`。`operation()` 把找到的内容转成待定变更的一项操作（put，或 delete：文件缺失或只剩占位内容）；链接、目录、未读取的内容、只差属主或权限位的、拒收的与非出厂的都不给。`found` 的 `Debug` 只显示大小，不打印内容。
   - 某项失败时记入 `failed`，其余照做。
 - **`repair_view`**：视图受损时重新物化当前代际并切换链接，删掉受损的副本，保留上一代际的视图。
@@ -619,6 +621,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 - **启动（T04 第 8 步）**：先 `recover`，再 `ensure_active`；T11 的 P2、P3 之后做 P4：`scan`，处理 `view`、`protected`，然后按下面的规则处理 `free`。
   - P4 的 `revert` 有 `failed`（例如 `lisa` 关掉权限的目录），或 `scan` 本身报 `lisa_tree_unsafe`：不启动 `lisa`，服务 `Failed`，原因 `drift_unreverted`，提示 `andromeda rescue fix-perms`。
+  - P4 的扫描被截断（`looked_at_everything()` 为假）时，先还原它上报的，再扫；每一轮都有还原才继续，最多 8 轮。仍然截断就同样不启动 `lisa`（`drift_unreverted`）：没看到的部分里可能就有植入的 `tool.js`（#250 re-review）。
 - **定时器**：每 `drift.scan_interval_seconds` 秒（默认 30 秒，Android 5 秒，§4.15）调 `scan`。
   - `RecoveryPending`：调 `recover`（审计同启动时），再扫。
   - `lisa_tree_unsafe`：`skills/` 或 `plugins/` 不是真实目录，属 T04 预检；告警。
@@ -629,7 +632,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
        - `failed`：审计并告警，姿态降级；下一次启动的 P4 不放行，直到修好。
        - 收集各项 `operation()`，有则以 `drift.generation` 为基、提出者 `system`、带污点提交一个待定变更（T08-7）。revert 不产生代际。
     3. `free` 非空：记下首次发现时间，满 10 秒再扫一次，然后 `adopt`，`tainted` 按上文的时间窗口。成功则审计 `drift.adopted`（`applied.generation`、`applied.previous`、`paths`、`tainted`），再 `acknowledge`。`Ok(None)`：已无可收编的。
-    4. `unnamed`：每个路径审计一次。`truncated` 非空：告警并写进姿态。
+    4. `unnamed`：每个路径审计一次。`truncated` 非空：照常还原上报的，告警并写进姿态（降级），下一次启动的 P4 按上面的规则处理；连续截断时下一轮立即再扫，不等定时器。
 - 收编或还原之后，之前以 `drift_pending` 失败的应用可以重试。
 - **Android**：单一 UID，`plugins/andromeda/**` 在两次启动之间只靠权限之外的检查；本期只在启动时由 P3 修正，运行中的检查随 T11 的 M4 工作补上。
 
