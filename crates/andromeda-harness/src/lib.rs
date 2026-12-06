@@ -6,6 +6,7 @@
 pub mod apply;
 pub mod change;
 pub mod manifest;
+pub mod reload;
 pub mod store;
 pub mod view;
 

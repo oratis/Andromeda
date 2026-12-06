@@ -3,6 +3,8 @@
 //! read before approving.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::time::Duration;
 
 use andromeda_core::{ChangeClassification, GenerationId, HarnessKind};
 use serde::Serialize;
@@ -15,6 +17,13 @@ use crate::view::Layout;
 
 /// A text diff over this many bytes is cut, at a line, and marked.
 pub const MAX_DIFF_BYTES: usize = 64 << 10;
+
+/// How long one file's diff may search for the shortest edit script. Past
+/// it, `similar` gives a coarser diff, still correct: two large inputs
+/// with nothing in common would otherwise keep a daemon thread busy for
+/// hours, and any principal that may read a diff could ask for one (#222
+/// review).
+pub const DIFF_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// What one file goes through.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -34,6 +43,32 @@ pub struct FileDiff {
     pub size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<Digest>,
+    /// The mode after a `put`, four octal digits: binary files and new
+    /// files show it too (#222 review).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// The mode before, when the path had content and its mode changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_mode: Option<String>,
+}
+
+/// `GET /v2/generations/{a}/diff/{b}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GenerationDiff {
+    /// Set when the two generations were made against different factory
+    /// layers. Only the one installed now can be read, so `files` shows
+    /// the overlays' part of the step over it, and this says the factory
+    /// layer changed as well (ADR 0007; #222 review).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub factory: Option<FactoryStep>,
+    pub files: Vec<FileDiff>,
+}
+
+/// The factory layers of the two sides of a generation diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FactoryStep {
+    pub from: Digest,
+    pub to: Digest,
 }
 
 /// Package names (`<manager>:<name>`) the change installs and removes.
@@ -66,22 +101,32 @@ pub struct Preview {
 /// Preview `proposal` against the current generation's effective content.
 ///
 /// # Errors
-/// The store, an object or a factory file cannot be read.
+/// The proposal's digest does not match its operations, a mode is not
+/// octal (`invalid_change`); the store, an object (one whose content no
+/// longer matches its digest included) or a factory file cannot be read.
 pub fn preview(
     store: &GenerationStore,
     layout: &Layout,
     proposal: &Proposal,
 ) -> Result<Preview, ChangeError> {
+    // What is shown is what an approval binds to.
+    if proposal.content_digest() != proposal.digest {
+        return Err(ChangeError::Invalid(
+            "the change's digest does not match its operations".into(),
+        ));
+    }
     let current = store.manifest(proposal.base_generation)?;
     let mut files = Vec::new();
     let mut packages = PackageEffects::default();
     for op in &proposal.operations {
         let before = effective(store, layout, &current, op.domain(), op.path())?;
         let after = match op {
-            Operation::Put { sha256, mode, .. } => Some((
-                u32::from_str_radix(mode, 8).unwrap_or(0o644),
-                store.objects().get(sha256)?,
-            )),
+            Operation::Put { sha256, mode, .. } => {
+                let mode = u32::from_str_radix(mode, 8).map_err(|_| {
+                    ChangeError::Invalid(format!("{}: mode {mode:?} is not octal", op.path()))
+                })?;
+                Some((mode, store.objects().get(sha256)?))
+            }
             Operation::Delete { .. } => None,
         };
         if op.domain() == Domain::Andromeda && op.path() == "packages.toml" {
@@ -114,17 +159,23 @@ pub fn preview(
 }
 
 /// `GET /v2/generations/{a}/diff/{b}`: every path either overlay names
-/// whose effective content differs, as in a preview.
+/// whose effective content or mode differs, as in a preview, and whether
+/// the factory layers differ.
 ///
 /// # Errors
-/// A generation, an object or a factory file cannot be read.
+/// A generation does not exist (`not_found`); a generation, an object or
+/// a factory file cannot be read.
 pub fn generation_diff(
     store: &GenerationStore,
     layout: &Layout,
     a: GenerationId,
     b: GenerationId,
-) -> Result<Vec<FileDiff>, ChangeError> {
+) -> Result<GenerationDiff, ChangeError> {
     let (old, new): (Manifest, Manifest) = (store.manifest(a)?, store.manifest(b)?);
+    let factory = (old.factory_digest != new.factory_digest).then(|| FactoryStep {
+        from: old.factory_digest.clone(),
+        to: new.factory_digest.clone(),
+    });
     let paths: BTreeSet<(Domain, String)> = old
         .entries
         .iter()
@@ -139,11 +190,43 @@ pub fn generation_diff(
             files.push(file_diff(domain, &path, before.as_ref(), after.as_ref()));
         }
     }
-    Ok(files)
+    Ok(GenerationDiff { factory, files })
 }
 
 fn is_text(bytes: &[u8]) -> bool {
     !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+}
+
+/// A path as a diff header shows it: quoted as git does when it holds a
+/// control character, a quote or a backslash, so that a path cannot
+/// write lines of its own (a forged hunk) into what an approver reads
+/// (#222 review).
+fn header_path(path: &str) -> String {
+    if !path
+        .chars()
+        .any(|c| c.is_control() || c == '"' || c == '\\')
+    {
+        return path.to_owned();
+    }
+    let mut out = String::from('"');
+    for c in path.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => {
+                let mut bytes = [0; 4];
+                for b in c.encode_utf8(&mut bytes).bytes() {
+                    let _ = write!(out, "\\{b:03o}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn file_diff(
@@ -155,20 +238,27 @@ fn file_diff(
     let op = if after.is_some() { "put" } else { "delete" };
     let old = before.map_or(&[][..], |(_, b)| b.as_slice());
     let new = after.map_or(&[][..], |(_, b)| b.as_slice());
+    let mode = after.map(|(m, _)| format!("{m:04o}"));
+    let old_mode = match (before, after) {
+        (Some((m1, _)), Some((m2, _))) if m1 != m2 => Some(format!("{m1:04o}")),
+        _ => None,
+    };
     if is_text(old) && is_text(new) {
         let old_text = std::str::from_utf8(old).unwrap_or_default();
         let new_text = std::str::from_utf8(new).unwrap_or_default();
         let a = if before.is_some() {
-            format!("a/{path}")
+            header_path(&format!("a/{path}"))
         } else {
             "/dev/null".into()
         };
         let b = if after.is_some() {
-            format!("b/{path}")
+            header_path(&format!("b/{path}"))
         } else {
             "/dev/null".into()
         };
-        let mut diff = TextDiff::from_lines(old_text, new_text)
+        let mut diff = TextDiff::configure()
+            .timeout(DIFF_TIMEOUT)
+            .diff_lines(old_text, new_text)
             .unified_diff()
             .header(&a, &b)
             .to_string();
@@ -177,11 +267,17 @@ fn file_diff(
             // operation is still shown.
             diff = format!("--- {a}\n+++ {b}\n");
         }
-        let mode_changed = matches!((before, after), (Some((m1, _)), Some((m2, _))) if m1 != m2);
-        if mode_changed {
-            let (m1, m2) = (before.map_or(0, |b| b.0), after.map_or(0, |a| a.0));
-            diff = format!("old mode {m1:04o}\nnew mode {m2:04o}\n{diff}");
-        }
+        // The mode, as git shows it: changed, of a new file, of a deleted
+        // one.
+        let modes = match (before, after) {
+            (Some((m1, _)), Some((m2, _))) if m1 != m2 => {
+                format!("old mode {m1:04o}\nnew mode {m2:04o}\n")
+            }
+            (None, Some((m, _))) => format!("new file mode {m:04o}\n"),
+            (Some((m, _)), None) => format!("deleted file mode {m:04o}\n"),
+            _ => String::new(),
+        };
+        diff.insert_str(0, &modes);
         let truncated = diff.len() > MAX_DIFF_BYTES;
         if truncated {
             let mut cut = MAX_DIFF_BYTES;
@@ -201,6 +297,8 @@ fn file_diff(
             truncated,
             size: None,
             sha256: None,
+            mode,
+            old_mode,
         }
     } else {
         FileDiff {
@@ -212,6 +310,8 @@ fn file_diff(
             truncated: false,
             size: after.map(|(_, b)| b.len() as u64),
             sha256: after.map(|(_, b)| Digest::of(b)),
+            mode,
+            old_mode,
         }
     }
 }

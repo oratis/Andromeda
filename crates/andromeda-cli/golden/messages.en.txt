@@ -72,6 +72,109 @@
 [Code sandbox_unavailable] No sandbox backend is available and degrading is not allowed: see `andromeda doctor`.
 [Code storage_unavailable] The state volume cannot be written (a full disk?), so nothing that must be audited can run: free space, then see `andromeda doctor`.
 [Code internal_error] andromedad failed internally: see its log, or run `andromeda doctor`.
+[Keys::OnCommandLine] A key is not accepted on the command line: it would stay in the shell history and the process list. Drop that argument and type the key when asked, or use --stdin or --from-file. Consider removing that line from your shell history.
+[Keys::NeedsInput] No terminal to type the key on: pass it with --stdin or --from-file <PATH>.
+[Keys::Prompt] Anthropic API key (input is not echoed): 
+[Keys::Prompt] API key (input is not echoed): 
+[Keys::Empty] The key is empty.
+[Keys::TooLong] The key is longer than 8192 bytes.
+[Keys::BadByte] The key contains a space or an invisible character (byte 41). Copy it again and retry.
+[Keys::FileExposed] The key file can be read by its group or by others: make it readable by its owner only (chmod 600) and retry.
+[Keys::FileUnreadable] cannot read the key file: No such file or directory (os error 2)
+[Keys::DeleteFile] The key is stored; delete the key file now, it is no longer needed.
+[Keys::BadProvider] The provider argument is not a provider id (lowercase letters, digits and -, starting with a letter, at most 32). If you typed the key there, it was not sent or shown: remove it from your shell history.
+[Keys::BadName] The name is not a key name (lowercase letters, digits and _, starting with a letter, at most 64). If you typed the key there, it was not sent or shown: remove it from your shell history.
+[Keys::ProviderUnverified] andromedad does not list its providers yet, and this is not a provider Andromeda ships: give the key's name with --name to store it anyway.
+[Keys::StdinIsTerminal] --stdin reads a key that is piped or redirected; on a terminal it would show what you type. Leave --stdin out to be asked without echo.
+[Keys::ProviderNotRegistered] This provider is not registered. Registered: anthropic, openai.
+[Keys::ProviderNotRegistered] This provider is not registered. No provider is registered.
+[Keys::ProvidersUnchecked] andromedad does not list its providers yet, so whether anthropic is registered was not checked.
+[Keys::ProvidersUnchecked] andromedad does not list its providers yet, so whether this provider is registered was not checked.
+[Keys::ProviderDisabled] Provider local is not enabled. Run `andromeda setup` and choose it to enable it.
+[Keys::NameNotReferenced] anthropic references anthropic_api_key; --name only stores the key under the name given and does not change the reference (that takes a change to providers.toml).
+[Keys::ProbeSkipped] Not probed: a probe of anthropic tests the key it references, not the one just stored.
+[Keys::ProbeSkipped] Not probed: a probe of the provider tests the key it references, not the one just stored.
+[Keys::ReplacePrompt] anthropic_api_key already exists (set 2026-12-03 15:02 UTC). Replace it? [y/N] 
+[Keys::ReplacePrompt] anthropic_api_key already exists. Replace it? [y/N] 
+[Keys::ExistsNeedsYes] anthropic_api_key already exists. To replace it without a terminal to confirm on, pass --yes.
+[Keys::Cancelled] Cancelled; nothing was changed.
+[Keys::Stored] Stored as anthropic_api_key.
+[Keys::Stored] Replaced anthropic_api_key.
+[Keys::Stored] Stored under the name given with --name.
+[Keys::Stored] Replaced the key under the name given with --name.
+[Keys::ProbePassed] Probing anthropic … passed (HTTP 200, 212 ms)
+[Keys::ProbePassed] Probing anthropic … passed
+[Keys::ProbeUnavailable] andromedad cannot probe providers yet, so the key for anthropic was stored but not checked.
+[Keys::Header] NAME	PROVIDERS	UPDATED	LAST PROBE
+[Keys::CellPassed] passed
+[Keys::CellFailed] failed: HTTP 401
+[Keys::CellFailed] failed: network
+[Keys::CellNotProbed] not probed
+[Keys::CellUnreferenced] — (unreferenced)
+[Keys::Footer] 2 keys. Key values are never shown anywhere.
+[Keys::NotFound] No key has that name. Stored: anthropic_api_key, old_api_key.
+[Keys::NotFound] No key has that name; no key is stored.
+[Keys::RemoveImpact] Will delete anthropic_api_key. Providers left without a key: anthropic; requests to them will fail with secret_missing.
+[Keys::RemoveImpact] Will delete old_api_key. No provider uses it.
+[Keys::RemovePrompt] Deleting cannot be undone (rolling back a generation does not restore keys). Continue? [y/N] 
+[Keys::RemoveNeedsYes] Deleting anthropic_api_key needs a confirmation: pass --yes when there is no terminal to confirm on.
+[Keys::Removed] Deleted anthropic_api_key.
+[Keys::ProbeFailed auth_failed] openrouter ✘ authentication failed (HTTP 401): the key is invalid or revoked. Enter it again with `andromeda keys add openrouter`.
+[Keys::ProbeFailed auth_failed] openrouter ✘ authentication failed: the key is invalid or revoked. Enter it again with `andromeda keys add openrouter`.
+[Keys::ProbeFailed network] openrouter ✘ network error: could not resolve openrouter.ai. Check this machine's DNS and outbound network; the key itself was not checked.
+[Keys::ProbeFailed timeout] openrouter ✘ no answer in time: could not resolve openrouter.ai. The key itself was not checked.
+[Keys::ProbeFailed rate_limited] openrouter ✘ rate limited (HTTP 429): the provider accepted the key but is throttling it now.
+[Keys::ProbeFailed not_found] openrouter ✘ the provider did not find what the probe asked for (HTTP 404): could not resolve openrouter.ai
+[Keys::ProbeFailed secret_missing] openrouter ✘ no key is stored for it.
+[Keys::ProbeFailed disabled] openrouter ✘ the provider is not enabled; run `andromeda setup` to choose it.
+[Keys::ProbeFailed upstream_error] openrouter ✘ the provider answered with an error (HTTP 500): could not resolve openrouter.ai
+[Keys::ProbeFailed something_new] openrouter ✘ the provider answered with an error: could not resolve openrouter.ai
+[Ops::ServicesHeader] NAME	ACCOUNT	STATE	PID	UPTIME	RESTARTS	MEMORY
+[Ops::ServicesFooter] 1 supervised process. Internal components: gateway ready · spawner ready · scheduler ready
+[Ops::Restarting] restarting lisa (starting)
+[Ops::StopOn] Emergency stop is on (since 2026-12-03 15:04 UTC, by operator). Processes running as agent were ended, lisa and the services were stopped, and the model gateway refuses every request.
+[Ops::StopOn] Emergency stop is on. Processes running as agent were ended, lisa and the services were stopped, and the model gateway refuses every request.
+[Ops::StopEffects] Pending approvals can only be denied while stopped. To resume: `andromeda resume`
+[Ops::ReasonDropped] the reason is longer than 256 characters and was not recorded; the stop went through without it
+[Ops::ReasonDropped] andromedad did not take the reason; the stop went through without it
+[Ops::NotStopped] Andromeda is not in emergency stop; nothing to resume.
+[Ops::ResumePrompt] Type K7Q2 to lift the emergency stop, or press Enter to cancel: 
+[Ops::ResumeCancelled] Not resumed; the emergency stop stays on.
+[Ops::ResumeNeedsYes] resuming asks for a confirmation code on a terminal; without one, run `andromeda resume --yes`
+[Ops::Resumed] Emergency stop lifted: lisa and the services start again.
+[Ops::StopIncomplete] The emergency stop is in effect (since 2026-12-03 15:02 UTC, by operator), but not every step finished: kill_agents: 2 processes did not end. Check with `andromeda doctor`; `andromeda stop` can be run again.
+[Ops::StopIncomplete] The emergency stop is in effect, but not every step finished. Check with `andromeda doctor`; `andromeda stop` can be run again.
+[Ops::StopNotOn] The emergency stop is NOT in effect: the state volume cannot be written
+[Ops::StopNotOn] andromedad answered, but says the emergency stop is NOT in effect.
+[Ops::StillStopped] Still in emergency stop (since 2026-12-03 15:02 UTC, by operator): the state volume cannot be written.
+[Ops::StillStopped] Still in emergency stop.
+[Ops::ResumeIncomplete] The emergency stop is lifted, but not every step finished: the lisa service did not start within 30 s. Check with `andromeda services list`.
+[Ops::BadService] That is not a service name; see `andromeda services list`.
+[Exec::NotRun] The command did not run.
+[Exec::Invalid] the command cannot be sent to the executor: invalid or reserved environment variable name or value
+[Exec::Forwarded] sent SIGINT to the command; press Ctrl-C again to kill it
+[Exec::KillSent] sent SIGKILL to the command; press Ctrl-C again to disconnect (the executor then kills whatever is left)
+[Exec::SignalFailed] could not send SIGKILL to the command: connection refused
+[Exec::Truncated] output truncated after 1048576 bytes; the executor kept the rest in /state/cache/exec/3f0c9a1e/stdout and /state/cache/exec/3f0c9a1e/stderr
+[Exec::Truncated] output truncated; the executor kept the rest
+[Exec::SpillDropped] 4096 bytes of output past the executor's spill limit were dropped
+[Exec::SpawnFailed] the command could not be started (not_found at execve): no such program: carg
+[Exec::Interrupted] the exec stream broke off (no data for 120 s); the command's outcome is unknown. Look for exec 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 in the audit log.
+[Exec::Interrupted] the exec stream broke off (connection reset by peer); the command's outcome is unknown.
+[Exec::NoExit] the exec stream ended without an exit event; the command's outcome is unknown. Look for exec 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 in the audit log.
+[Exec::NoExit] the exec stream ended without an exit event; the command's outcome is unknown.
+[Exec::Undecodable] the executor sent output that could not be decoded; the CLI stopped reading, and the command's outcome is unknown. Look for exec 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 in the audit log.
+[Exec::Ended] the command was killed by a signal (SIGSEGV)
+[Exec::Ended] the command reached its time limit and was stopped (SIGTERM)
+[Exec::Ended] the command reached its CPU-time limit (SIGTERM)
+[Exec::Ended] the command ran out of memory and was killed (SIGKILL)
+[Exec::Ended] the command was killed on request (SIGKILL)
+[Exec::Ended] the command was ended by an emergency stop (SIGTERM)
+[Exec::Ended] the command was stopped because a new personal data mount appeared and the sandbox is rebuilt (SIGTERM)
+[Exec::Ended] the executor stopped the command because this client went quiet (SIGTERM)
+[Exec::Ended] the executor lost its sandbox helper; the command's outcome is unknown
+[Exec::Ended] the command ended: rebooted (SIGTERM)
+[Exec::Ended] the command was killed by a signal
 [Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · state volume schema 1 · profile cli
 [Doctor::Header] Andromeda 9.9.9 · andromedad (version not reported) · API v2
 [Doctor::HeaderOffline] Andromeda 9.9.9 · andromedad is not reachable

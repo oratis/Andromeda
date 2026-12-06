@@ -15,8 +15,8 @@ use crate::linux::mounts::{WORKSPACE_HOME_RULE, normalized_declared, personal_mo
 use crate::overrides::PostureConfig;
 use crate::registry::reason;
 use crate::report::{
-    EnvReport, MountFinding, PackageChannelMode, PackageChannelWithdrawn, Platform, Signal,
-    Suggests,
+    EnvReport, MountFinding, PackageChannelAnchors, PackageChannelMode, PackageChannelWithdrawn,
+    Platform, Signal, Suggests,
 };
 
 /// 2 CPUs.
@@ -239,11 +239,17 @@ fn degraded(
                 out.push(reason("uid_separation_unavailable", None));
             }
             // `true` forces the root package channel on even in a personal
-            // posture; until T06-18's mount namespace, anchors such as
-            // /etc/passwd are only detected and restored (T06 §4.4.3).
+            // posture; without T06-18's mount namespace (the helper reports
+            // `anchors = detection`), the anchors are only detected and
+            // restored (T06 §4.4.3). Under the namespace, what stays
+            // detection only (the account files, new names) is put back
+            // before the run returns, and is no policy anchor.
             if kind == PostureKind::Personal
-                && s.package_channel
-                    .is_some_and(|c| c.mode == PackageChannelMode::On && c.available)
+                && s.package_channel.is_some_and(|c| {
+                    c.mode == PackageChannelMode::On
+                        && c.available
+                        && c.anchors == PackageChannelAnchors::Detection
+                })
             {
                 out.push(reason("package_channel_detection_only", None));
             }

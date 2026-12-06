@@ -26,8 +26,8 @@ use andromeda_runtime::sessions::{
 };
 use andromeda_runtime::usage::LEDGER_LOG;
 use andromeda_runtime::{
-    AllocatedFrom, Allocation, AuditLog, AuditSettings, LogId, Reservation, Source, UsageStore,
-    Writer, WriterConfig, open_audit, open_ledger,
+    AllocatedFrom, Allocation, AuditEvent, AuditLog, AuditSettings, Durability, LogId, Reservation,
+    Source, UsageStore, Writer, WriterConfig, open_audit, open_ledger,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
@@ -79,11 +79,21 @@ fn posture() -> Posture {
     .unwrap()
 }
 
-struct Context(Arc<ContextSnapshot>);
+/// The kernel's context; T04 swaps the snapshot (here: the emergency stop).
+struct Context(Mutex<Arc<ContextSnapshot>>);
 
 impl KernelContext for Context {
     fn snapshot(&self) -> Arc<ContextSnapshot> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.0.lock().unwrap())
+    }
+}
+
+impl Context {
+    fn set_stopped(&self, stopped: bool) {
+        let mut snap = self.0.lock().unwrap();
+        let mut next = ContextSnapshot::clone(&snap);
+        next.stopped = stopped;
+        *snap = Arc::new(next);
     }
 }
 
@@ -93,7 +103,7 @@ fn context() -> Arc<Context> {
         json!({"level":"sandbox","features":[],"boundary":"vm","backend":"linux-landlock"}),
     )
     .unwrap();
-    Arc::new(Context(Arc::new(ContextSnapshot {
+    Arc::new(Context(Mutex::new(Arc::new(ContextSnapshot {
         rules: Arc::new(rules()),
         generation: andromeda_core::GenerationId::new(1).unwrap(),
         posture_digest: posture.digest().unwrap(),
@@ -106,7 +116,7 @@ fn context() -> Arc<Context> {
         },
         stopped: false,
         model_routes: Arc::new(vec![("local".parse().unwrap(), vec!["small".into()])]),
-    })))
+    }))))
 }
 
 /// T04's issuer in miniature: T02 `envelope_spec`, issuer IDs, signatures.
@@ -267,10 +277,12 @@ impl ApprovalPort for Approvals {
 /// A running kernel over one volume; `stop` and `run` again restart it.
 struct Kernel {
     svc: SessionService,
+    audit: AuditLog,
     approvals: Arc<Approvals>,
     writer: Writer,
     usage: UsageStore,
     dirs: SessionDirs,
+    ctx: Arc<Context>,
 }
 
 struct Volume {
@@ -338,6 +350,8 @@ impl Volume {
         let dirs = SessionDirs::new(&self.paths);
         let (index, _) = dirs.recover(audit_tail).unwrap();
         let approvals = Arc::new(Approvals::default());
+        let ctx = context();
+        let audit = log.clone();
         let svc = SessionService::start(
             dirs.clone(),
             writer.clone(),
@@ -346,7 +360,7 @@ impl Volume {
             Ports {
                 issuer,
                 approvals: Arc::clone(&approvals) as Arc<dyn ApprovalPort>,
-                ctx: context(),
+                ctx: Arc::clone(&ctx) as Arc<dyn KernelContext>,
                 secrets,
             },
             cfg,
@@ -357,10 +371,12 @@ impl Volume {
         .unwrap();
         Kernel {
             svc,
+            audit,
             approvals,
             writer,
             usage,
             dirs,
+            ctx,
         }
     }
 }
@@ -3660,6 +3676,272 @@ fn session_errors_map_to_their_wire_codes() {
     assert_wire_golden("session_errors.ndjson", &shapes);
 }
 
+// --- T03-11: GET /v2/audit -------------------------------------------------
+
+async fn audit_get(
+    k: &Kernel,
+    by: Principal,
+    query: &str,
+) -> Result<serde_json::Value, (u16, String)> {
+    andromeda_runtime::audit_wire::query(by, query, &k.audit, Some(&k.svc))
+        .await
+        .map_err(|e| (e.status, e.code.to_owned()))
+}
+
+/// T03 §4.4.4, §4.8: the operator sees everything newest first; the
+/// harness only a session it created (403 otherwise, whether the session is
+/// someone else's or does not exist), without `uid` and `peer_pid`; the
+/// viewer gets the whitelist only.
+#[tokio::test]
+async fn the_audit_answers_each_principal_in_its_scope() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let mine = k.create(SessionOrigin::Interactive).await.unwrap();
+    // Created by the kernel: not the harness's.
+    let theirs = k
+        .create_by(Principal::Kernel, SessionOrigin::Interactive)
+        .await
+        .unwrap();
+    k.svc
+        .taint(
+            Principal::Harness,
+            mine,
+            vec![web_taint("https://a.test/")],
+            now(),
+        )
+        .await
+        .unwrap();
+    let mut e = AuditEvent::new("session.tainted", Principal::Harness, "peer detail");
+    e.session = Some(mine);
+    e.data = json!({"uid": 1000, "peer_pid": 42, "total_sources": 1, "origin": "interactive"});
+    k.audit.append(e, Durability::Sync, now()).await.unwrap();
+
+    let all = audit_get(&k, Principal::Operator, "").await.unwrap();
+    let seqs: Vec<u64> = all["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["seq"].as_u64().unwrap())
+        .collect();
+    assert!(
+        seqs.windows(2).all(|w| w[0] > w[1]),
+        "newest first: {seqs:?}"
+    );
+    assert_eq!(all["tail_seq"], json!(seqs[0]));
+    assert_eq!(all["next"], json!(null));
+    assert_eq!(all["scanned_limit_hit"], json!(false));
+
+    // The harness: only with its own session.
+    assert_eq!(
+        audit_get(&k, Principal::Harness, "").await.unwrap_err().0,
+        403
+    );
+    for other in [theirs, SessionId::new()] {
+        let err = audit_get(&k, Principal::Harness, &format!("session={other}")).await;
+        assert_eq!(err.unwrap_err(), (403, "forbidden".into()));
+    }
+    let own = audit_get(&k, Principal::Harness, &format!("session={mine}"))
+        .await
+        .unwrap();
+    let records = own["records"].as_array().unwrap();
+    assert!(records.len() >= 2, "{own}");
+    assert!(records.iter().all(|r| r["session"] == json!(mine)));
+    let peer = records
+        .iter()
+        .find(|r| r["summary"] == json!("peer detail"))
+        .unwrap();
+    assert_eq!(
+        peer["data"],
+        json!({"total_sources": 1, "origin": "interactive"})
+    );
+    assert!(peer.get("prev").is_some());
+
+    // The viewer: whitelisted data keys, no summary, no prev.
+    let seen = audit_get(&k, Principal::Viewer, "kind=session.*")
+        .await
+        .unwrap();
+    for r in seen["records"].as_array().unwrap() {
+        assert_eq!(r["redacted"], json!(true));
+        assert_eq!(r["summary"], json!(null));
+        assert!(r.get("prev").is_none());
+        let data = r["data"].as_object().unwrap();
+        assert!(
+            data.keys()
+                .all(|k| ["origin", "mode", "reason"].contains(&k.as_str())),
+            "{r}"
+        );
+    }
+    assert_eq!(audit_get(&k, Principal::Tool, "").await.unwrap_err().0, 403);
+    k.stop().await;
+}
+
+/// #226 review minors 3 and 4: the viewer gets only the whitelist (a kind
+/// without one gets `{}`; `call.authorized` without `action_kinds`,
+/// `input_digest`, `envelope`), every summary null; kernel and tool are
+/// refused; the harness gets the same 403 for a corrupt session, one
+/// created by the kernel, or none, never a hint that one exists.
+#[tokio::test]
+async fn the_audit_shows_each_principal_only_its_share() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let mut e = AuditEvent::new("call.authorized", Principal::Kernel, "git push");
+    e.data = json!({"effect": "allow", "risk": "l1_read", "reason_codes": [], "tool": "bash",
+                    "action_kinds": ["execute"], "input_digest": "a".repeat(64),
+                    "envelope": "e2a9c3f0-1b2c-4d5e-8f60-718293a4b5c6"});
+    k.audit.append(e, Durability::Sync, now()).await.unwrap();
+    let mut e = AuditEvent::new("daemon.started", Principal::Kernel, "started");
+    e.data = json!({"version": "0.2.0", "pid": 1});
+    k.audit.append(e, Durability::Sync, now()).await.unwrap();
+    let seen = audit_get(&k, Principal::Viewer, "").await.unwrap();
+    let records = seen["records"].as_array().unwrap();
+    assert!(records.iter().all(|r| r["summary"].is_null()), "{seen}");
+    let authorized = records
+        .iter()
+        .find(|r| r["kind"] == "call.authorized")
+        .unwrap();
+    assert_eq!(
+        authorized["data"],
+        json!({"effect": "allow", "risk": "l1_read", "reason_codes": [], "tool": "bash"})
+    );
+    let started = records
+        .iter()
+        .find(|r| r["kind"] == "daemon.started")
+        .unwrap();
+    assert_eq!(started["data"], json!({}));
+    // Before the session service runs: the harness's scope cannot be
+    // checked (503); the operator is answered as usual.
+    let no_sessions = |by: Principal, q: String| {
+        let audit = k.audit.clone();
+        async move {
+            andromeda_runtime::audit_wire::query(by, &q, &audit, None)
+                .await
+                .map_err(|e| (e.status, e.code.to_owned()))
+        }
+    };
+    assert_eq!(
+        no_sessions(Principal::Harness, format!("session={}", SessionId::new()))
+            .await
+            .unwrap_err(),
+        (503, "storage_unavailable".into())
+    );
+    assert!(
+        no_sessions(Principal::Operator, String::new())
+            .await
+            .is_ok()
+    );
+    for refused in [Principal::Kernel, Principal::Tool] {
+        assert_eq!(
+            audit_get(&k, refused, "").await.unwrap_err(),
+            (403, "forbidden".into())
+        );
+    }
+    // A corrupt closed session (its creator unknown), and none at all.
+    let corrupt = SessionId::new();
+    let dir = vol.paths.closed_sessions().join(corrupt.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("events.corrupt.jsonl"), b"x\n").unwrap();
+    for other in [corrupt, SessionId::new()] {
+        assert_eq!(
+            audit_get(&k, Principal::Harness, &format!("session={other}"))
+                .await
+                .unwrap_err(),
+            (403, "forbidden".into())
+        );
+    }
+    k.stop().await;
+}
+
+/// T03 §4.8: ascending pages from `after_seq`; a long poll answers as soon
+/// as a record arrives, and with nothing after its wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_audit_follows_with_after_seq_and_a_long_poll() {
+    let vol = Volume::new();
+    let k = Arc::new(vol.run(Issuer::new(7), SessionConfig::default()).await);
+    k.create(SessionOrigin::Interactive).await.unwrap();
+    let first = audit_get(&k, Principal::Operator, "after_seq=0&limit=1")
+        .await
+        .unwrap();
+    assert_eq!(first["records"].as_array().unwrap().len(), 1);
+    assert_eq!(first["records"][0]["seq"], json!(1));
+    assert_eq!(first["next"], json!({"after_seq": 1}));
+    let tail = first["tail_seq"].as_u64().unwrap();
+    // Nothing new: an empty answer after about the wait.
+    let at = std::time::Instant::now();
+    let none = audit_get(
+        &k,
+        Principal::Operator,
+        &format!("after_seq={tail}&wait_seconds=1"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(none["records"], json!([]));
+    assert!(at.elapsed() >= Duration::from_millis(900));
+    // A record arriving during the wait ends it early.
+    let writer = Arc::clone(&k);
+    let writing = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        writer.create(SessionOrigin::Interactive).await.unwrap();
+    });
+    let at = std::time::Instant::now();
+    let got = audit_get(
+        &k,
+        Principal::Operator,
+        &format!("after_seq={tail}&wait_seconds=10"),
+    )
+    .await
+    .unwrap();
+    assert!(at.elapsed() < Duration::from_secs(5));
+    assert_eq!(got["records"][0]["seq"], json!(tail + 1));
+    assert_eq!(got["records"][0]["kind"], json!("session.created"));
+    // The poll answers once the record is published, which can be before
+    // `create` returns: the writing task still holds its clone until then.
+    writing.await.unwrap();
+    Arc::try_unwrap(k).ok().unwrap().stop().await;
+}
+
+/// T03 §4.8: the query string is strict.
+#[test]
+fn the_audit_query_string_is_strict() {
+    use andromeda_runtime::audit_wire::AuditParams;
+    let ok = AuditParams::parse(
+        "since=2026-12-01T00%3A00%3A00Z&until=2026-12-02T00:00:00Z&kind=call.*&kind=session.created\
+         &principal=harness&limit=1000&after_seq=5&wait_seconds=30",
+    )
+    .unwrap();
+    assert_eq!(ok.kinds, ["call.*", "session.created"]);
+    assert_eq!(ok.limit, 1000);
+    assert_eq!(AuditParams::parse("").unwrap().limit, 100);
+    let many = (0..33)
+        .map(|i| format!("kind=a{}", "x".repeat(i)))
+        .collect::<Vec<_>>()
+        .join("&");
+    assert_eq!(
+        AuditParams::parse(&many).unwrap_err().details.unwrap()["reason"],
+        "too_many_values"
+    );
+    for (bad, reason) in [
+        ("color=red", "unknown_parameter"),
+        ("limit=5&limit=6", "repeated_parameter"),
+        (
+            "since=2026-12-02T00:00:00Z&until=2026-12-01T00:00:00Z",
+            "since_after_until",
+        ),
+        ("limit=0", "invalid_limit"),
+        ("limit=1001", "invalid_limit"),
+        ("after_seq=1&before_seq=9", "cursors_exclusive"),
+        ("wait_seconds=5", "invalid_wait"),
+        ("after_seq=1&wait_seconds=31", "invalid_wait"),
+        ("session=nope", "invalid_value"),
+        ("principal=root", "invalid_value"),
+        ("kind=Call.*", "invalid_value"),
+        ("since=%ZZ", "invalid_encoding"),
+    ] {
+        let e = AuditParams::parse(bad).unwrap_err();
+        assert_eq!((e.status, e.code), (400, "bad_request"), "{bad}");
+        assert_eq!(e.details, Some(json!({"reason": reason})), "{bad}");
+    }
+}
+
 /// Re-review (#208): a Web session lost without any record left to name
 /// its reference still never frees it clean. With its log gone and its
 /// checkpoint left, startup reads the reference from the checkpoint; with
@@ -3808,5 +4090,202 @@ async fn a_corrupt_closed_session_taints_its_link_and_keeps_the_lineage() {
     k.stop().await;
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     assert_eq!(k.dirs.read_link("web:conv_15").unwrap().unwrap(), link);
+    k.stop().await;
+}
+
+/// One `judge_change` with fresh facts for `c` on base generation `base`.
+async fn judge_one(
+    svc: &SessionService,
+    c: &andromeda_core::ChangeClassification,
+    digest: &str,
+    base: u64,
+    session: SessionId,
+) -> Result<andromeda_runtime::sessions::ChangeJudgement, SessionError> {
+    judge_at(svc, c, digest, base, session, now()).await
+}
+
+async fn judge_at(
+    svc: &SessionService,
+    c: &andromeda_core::ChangeClassification,
+    digest: &str,
+    base: u64,
+    session: SessionId,
+    at: DateTime<Utc>,
+) -> Result<andromeda_runtime::sessions::ChangeJudgement, SessionError> {
+    let facts = andromeda_policy::ChangeFacts {
+        id: andromeda_core::ChangeId::new(),
+        content_digest: digest,
+        base_generation: andromeda_core::GenerationId::new(base).unwrap(),
+        classification: c,
+    };
+    svc.judge_change(session, &facts, at).await
+}
+
+/// A clean Ring 1 tightening: allowed in an open, valid session.
+fn clean_ring1() -> andromeda_core::ChangeClassification {
+    serde_json::from_value(
+        json!({"ring":"ring1","direction":"tighten","kinds":["policy_rule"],
+        "executable":false,"adds_egress":[],"adds_secret_refs":[],"packages":[]}),
+    )
+    .unwrap()
+}
+
+/// #277 review minor 2: a change the session would allow is never judged
+/// allowed through a session that cannot decide. Its envelope expired
+/// (still open): a Deny `envelope_expired` verdict, not `NotFound`. An
+/// emergency stop: Deny `stopped`. Closed, whether it has left memory or
+/// is still there (a close that failed after its record was written):
+/// `NotFound`.
+#[tokio::test]
+async fn a_change_is_not_judged_through_an_expired_stopped_or_closed_session() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let ring1 = clean_ring1();
+    let digest = "d".repeat(64);
+    let effect_codes = |j: &andromeda_runtime::sessions::ChangeJudgement| {
+        (
+            j.verdict.effect,
+            j.verdict
+                .reasons
+                .iter()
+                .map(|r| r.code.as_str().to_owned())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let j = judge_one(&k.svc, &ring1, &digest, 1, id).await.unwrap();
+    assert_eq!(j.verdict.effect, Effect::Allow, "the baseline");
+    // Interactive envelopes last 12 hours; nothing has closed it yet.
+    let j = judge_at(&k.svc, &ring1, &digest, 1, id, hours(13))
+        .await
+        .unwrap();
+    assert_eq!(
+        effect_codes(&j),
+        (Effect::Deny, vec!["envelope_expired".to_owned()])
+    );
+    assert!(k.svc.open_sessions().contains(&id));
+    // Emergency stop, then released.
+    k.ctx.set_stopped(true);
+    let j = judge_one(&k.svc, &ring1, &digest, 1, id).await.unwrap();
+    assert_eq!(effect_codes(&j), (Effect::Deny, vec!["stopped".to_owned()]));
+    k.ctx.set_stopped(false);
+    let j = judge_one(&k.svc, &ring1, &digest, 1, id).await.unwrap();
+    assert_eq!(j.verdict.effect, Effect::Allow);
+    // Closed: out of memory.
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    assert!(!k.svc.open_sessions().contains(&id));
+    assert!(matches!(
+        judge_one(&k.svc, &ring1, &digest, 1, id).await,
+        Err(SessionError::NotFound(_))
+    ));
+    // Closed but still in memory: its close failed after `closed` was
+    // written (as in `a_reference_to_a_closed_session_still_in_memory_is_freed`).
+    let parent = k.create(SessionOrigin::Interactive).await.unwrap();
+    let (child, _) = k.create_ref(sub(parent), "lisa:p:subagent").await.unwrap();
+    // Open, it is judged (its own verdict: a subagent has no harness grant).
+    let j = judge_one(&k.svc, &ring1, &digest, 1, child).await.unwrap();
+    assert_eq!(
+        effect_codes(&j),
+        (Effect::Deny, vec!["no_grant".to_owned()])
+    );
+    k.writer
+        .faults()
+        .fail_write_in
+        .store(3, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        k.svc
+            .close(Principal::Harness, child, None, now())
+            .await
+            .is_err()
+    );
+    assert!(k.svc.open_sessions().contains(&child));
+    assert!(matches!(
+        judge_one(&k.svc, &ring1, &digest, 1, child).await,
+        Err(SessionError::NotFound(_))
+    ));
+    // The injected fault failed the writer on purpose; it recovers.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while k.writer.flush().await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the writer recovers");
+    k.stop().await;
+}
+
+/// T08-7: T02 judges a harness change through the proposing session's
+/// envelope and taint, with T08's facts (§4.10 rows): executable content
+/// asks, a clean Ring 1 tightening passes, another base generation is
+/// refused, taint asks. Nothing is asked or recorded in the session; a
+/// session the harness did not create, or none, is `NotFound`.
+#[tokio::test]
+async fn a_change_is_judged_through_the_proposing_session() {
+    use andromeda_core::ChangeClassification;
+    use andromeda_runtime::sessions::ChangeJudgement;
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let class = |ring: &str, kind: &str, executable: bool| -> ChangeClassification {
+        serde_json::from_value(json!({"ring":ring,"direction":"tighten","kinds":[kind],
+            "executable":executable,"adds_egress":[],"adds_secret_refs":[],"packages":[]}))
+        .unwrap()
+    };
+    let exec = class("ring2", "tool", true);
+    let ring1 = class("ring1", "policy_rule", false);
+    let digest = "d".repeat(64);
+    let codes = |j: &ChangeJudgement| {
+        j.verdict
+            .reasons
+            .iter()
+            .map(|r| r.code.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let j = judge_one(&k.svc, &exec, &digest, 1, id).await.unwrap();
+    assert_eq!(j.verdict.effect, Effect::Ask);
+    assert!(
+        codes(&j).contains(&"executable_content".to_owned()),
+        "{:?}",
+        codes(&j)
+    );
+    let j = judge_one(&k.svc, &ring1, &digest, 1, id).await.unwrap();
+    assert_eq!((j.verdict.effect, j.tainted), (Effect::Allow, false));
+    let j = judge_one(&k.svc, &ring1, &digest, 2, id).await.unwrap();
+    assert_eq!(j.verdict.effect, Effect::Deny);
+    assert_eq!(codes(&j), ["generation_conflict"]);
+    k.svc
+        .taint(
+            Principal::Harness,
+            id,
+            vec![web_taint("https://a.test/")],
+            now(),
+        )
+        .await
+        .unwrap();
+    let j = judge_one(&k.svc, &ring1, &digest, 1, id).await.unwrap();
+    assert_eq!(j.verdict.effect, Effect::Ask);
+    assert!(codes(&j).contains(&"tainted_session".to_owned()));
+    assert!(j.tainted);
+    assert_eq!(j.taint_sources.len(), 1);
+    // Nothing asked, nothing recorded.
+    assert_eq!(k.approvals.asked(), 0);
+    let SessionView::Full(view) = k.svc.get(Principal::Harness, id, 20).await.unwrap() else {
+        panic!("corrupt");
+    };
+    assert_eq!(view.recent_calls.len(), 0);
+    // Not the harness's own, or none: one answer.
+    let theirs = k
+        .create_by(Principal::Kernel, SessionOrigin::Interactive)
+        .await
+        .unwrap();
+    for other in [theirs, SessionId::new()] {
+        assert!(matches!(
+            judge_one(&k.svc, &ring1, &digest, 1, other).await,
+            Err(SessionError::NotFound(_))
+        ));
+    }
     k.stop().await;
 }
