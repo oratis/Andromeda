@@ -502,7 +502,7 @@ impl ExecService {
         self.inner
             .backend()
             .capabilities()
-            .is_some_and(|c| c.root_package_manager)
+            .is_some_and(|c| c.root_package_manager.available)
     }
 
     /// Start an execution (T06 §4.12.2).
@@ -1426,6 +1426,16 @@ async fn on_process_event(
                 message,
             ));
         }
+        // An execution's connection never carries apt messages.
+        ProcessEvent::AptPhase(_) | ProcessEvent::AptDone(_) => {
+            return Some(Outcome::failed(
+                ExitReason::SpawnFailed,
+                None,
+                "launch_digest_mismatch",
+                None,
+                "the helper answered a spawn with an apt message".into(),
+            ));
+        }
     }
     None
 }
@@ -1791,6 +1801,7 @@ mod tests {
             }),
             cgroup: false,
             hidden_ok: true,
+            caps: Vec::new(),
         }
     }
 

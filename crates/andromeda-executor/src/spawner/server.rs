@@ -887,10 +887,11 @@ fn report(
             mount: false,
             network: false,
         },
-        root_package_manager: false,
+        root_package_manager: crate::proto::PackageManagerReport::off(),
         selftest: SelftestReport {
             tool: not_run.clone(),
             harness: not_run,
+            package_manager: None,
         },
         limits: HelperLimits {
             max_live_spawns: u32::try_from(MAX_LIVE_SPAWNS).unwrap_or(u32::MAX),

@@ -70,13 +70,21 @@ macro_rules! string_enum {
             }
         }
 
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        impl ::std::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 f.write_str(self.as_str())
             }
         }
     };
 }
+
+mod apt;
+
+pub use apt::{
+    AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest, IntegrityFinding,
+    MAX_APT_PACKAGES, PackageManagerMode, PackageManagerReport, PreflightFinding, PrivilegedFile,
+    debian_package_name, proxy_port,
+};
 
 string_enum! {
     /// Role a connection declares in its `hello`.
@@ -158,6 +166,8 @@ string_enum! {
         TooManySpawns => "too_many_spawns",
         AlreadyAttached => "already_attached",
         NotFound => "not_found",
+        /// The root apt channel is off or not available (H13, §4.4.3).
+        PackageManagerUnavailable => "package_manager_unavailable",
         Internal => "internal",
     }
 }
@@ -423,6 +433,8 @@ pub enum ClientMessage {
     Ping {},
     Spawn(Box<SpawnRequest>),
     Attach(Attach),
+    /// The root apt channel (§4.4.3), in place of `spawn`.
+    Apt(Box<AptRequest>),
     Signal(SignalRequest),
 }
 
@@ -554,6 +566,9 @@ pub struct SelftestResult {
 pub struct SelftestReport {
     pub tool: SelftestResult,
     pub harness: SelftestResult,
+    /// The root apt channel's selfcheck; absent while it is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_manager: Option<SelftestResult>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,7 +595,9 @@ pub struct HelperCapabilities {
     pub cgroup: CgroupReport,
     pub egress_filter: EgressFilterReport,
     pub namespaces: NamespacesReport,
-    pub root_package_manager: bool,
+    /// The root apt channel: its configured mode and whether it can run
+    /// (§4.4.3).
+    pub root_package_manager: PackageManagerReport,
     pub selftest: SelftestReport,
     pub limits: HelperLimits,
 }
@@ -634,6 +651,10 @@ pub struct Applied {
     pub seccomp: Option<AppliedSeccomp>,
     pub cgroup: bool,
     pub hidden_ok: bool,
+    /// Capabilities the target holds, lowercase without `CAP_`: empty for
+    /// every spawn, the package-manager set for an apt phase (§4.4.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caps: Vec<String>,
 }
 
 /// `spawned`: the launcher process exists.
@@ -770,6 +791,8 @@ pub enum HelperMessage {
     SpawnFailed(SpawnFailed),
     Exit(Exit),
     Attached(Attached),
+    AptPhase(AptPhaseStarted),
+    AptDone(Box<AptDone>),
     Error(ErrorMessage),
 }
 
@@ -786,6 +809,7 @@ const CLIENT_TYPES: &[&str] = &[
     "ping",
     "spawn",
     "attach",
+    "apt",
     "signal",
 ];
 const HELPER_TYPES: &[&str] = &[
@@ -801,6 +825,8 @@ const HELPER_TYPES: &[&str] = &[
     "spawn_failed",
     "exit",
     "attached",
+    "apt_phase",
+    "apt_done",
     "error",
 ];
 
@@ -877,6 +903,7 @@ impl ClientMessage {
             Self::Ping {} => "ping",
             Self::Spawn(_) => "spawn",
             Self::Attach(_) => "attach",
+            Self::Apt(_) => "apt",
             Self::Signal(_) => "signal",
         }
     }

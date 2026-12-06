@@ -55,7 +55,14 @@ pub(super) async fn run(
     let tool = tool.unwrap_or_else(|| previous.tool.clone());
     let harness = harness.unwrap_or_else(|| previous.harness.clone());
     let mut caps = base.clone();
-    selfcheck::apply(&mut caps, SelftestReport { tool, harness });
+    selfcheck::apply(
+        &mut caps,
+        SelftestReport {
+            tool,
+            harness,
+            package_manager: None,
+        },
+    );
     Some(caps)
 }
 

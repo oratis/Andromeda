@@ -92,6 +92,7 @@ fn applied(request: &SpawnRequest) -> Applied {
         }),
         cgroup: true,
         hidden_ok: true,
+        caps: Vec::new(),
     }
 }
 

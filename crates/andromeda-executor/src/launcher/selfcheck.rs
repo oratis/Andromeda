@@ -646,6 +646,7 @@ mod tests {
             SelftestReport {
                 tool: result(tool),
                 harness: result(harness),
+                package_manager: None,
             },
         );
         caps
