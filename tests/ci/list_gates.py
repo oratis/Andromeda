@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Print gate ids from tests/acceptance/gates.toml (T17 §4.2).
+"""Print gate part ids from tests/acceptance/gates.toml (T17 §4.2).
 
 `--enforced --workflow acceptance.yml --job gates` prints one line,
-`gates=["G-D2", ...]`, for `>> $GITHUB_OUTPUT`; with `--plain` one id per line.
+`gates=["G-D2", "G-S4/direct", ...]`, for `>> $GITHUB_OUTPUT`; with `--plain`
+one id per line. A gate wired in one place is listed by its id, a part of a
+split gate as `<gate>/<part>`; tests/acceptance/run.sh takes either.
 """
 
 import argparse
@@ -11,16 +13,16 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gates import load  # noqa: E402
+from gates import load, parts  # noqa: E402
 
 
 def select(gates, enforced, workflow, job):
     return [
-        g["id"]
-        for g in gates
-        if (not enforced or g["enforced"])
-        and (workflow is None or g["workflow"] == workflow)
-        and (job is None or g["job"] == job)
+        p["id"]
+        for p in parts(gates)
+        if (not enforced or p["enforced"])
+        and (workflow is None or p["workflow"] == workflow)
+        and (job is None or p["job"] == job)
     ]
 
 

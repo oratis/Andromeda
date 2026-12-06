@@ -4,6 +4,12 @@
 #
 # `enforced = true` is set in the PR that lands the gate's work, and may
 # never go back to false: check_gates_registry.py compares with main.
+#
+# A gate that T17 §4.11 splits (several scripts, jobs or milestones) has no
+# wiring of its own but two or more [[gate.part]] tables, each with a name,
+# its own enforced/script/workflow/job and optionally its own milestone.
+# Each part is enforced on its own; the gate counts as enforced only when
+# every part is. Part ids are <gate>/<name> (list_gates.py, run.sh, reports).
 schema = 1
 
 [[gate]]
@@ -20,24 +26,53 @@ profiles = ["cli"]
 [[gate]]
 id = "G-A2"
 milestone = "M1"
-enforced = false
 title = "Fixed agent load does not OOM (M1: clone and test, parallel subagents; M3 adds a headless browser)"
+platforms = ["linux-amd64", "linux-arm64"]
+profiles = ["cli"]
+
+[[gate.part]]
+name = "clone-and-test"
+enforced = false
 script = "tests/footprint/run-footprint.sh"
 workflow = "acceptance.yml"
 job = "footprint"
-platforms = ["linux-amd64", "linux-arm64"]
-profiles = ["cli"]
+
+[[gate.part]]
+name = "headless-browser"
+milestone = "M3"
+enforced = false
+script = "tests/footprint/run-footprint.sh"
+workflow = "acceptance.yml"
+job = "footprint"
 
 [[gate]]
 id = "G-A3"
 milestone = "M1"
-enforced = false
 title = "Image size and start time within budget"
+platforms = ["linux-amd64", "linux-arm64"]
+profiles = ["cli"]
+
+[[gate.part]]
+name = "image-size"
+enforced = false
 script = "tests/images/test-layer-budget.sh"
 workflow = "images.yml"
 job = "container"
-platforms = ["linux-amd64", "linux-arm64"]
-profiles = ["cli"]
+
+[[gate.part]]
+name = "container-start"
+enforced = false
+script = "tests/images/test-container-boot.sh"
+workflow = "images.yml"
+job = "container"
+
+[[gate.part]]
+name = "vm-start"
+milestone = "M3"
+enforced = false
+script = "tests/images/test-vm-boot.sh"
+workflow = "images.yml"
+job = "vm"
 
 [[gate]]
 id = "G-B1"
@@ -53,13 +88,24 @@ profiles = ["cli"]
 [[gate]]
 id = "G-B2"
 milestone = "M2"
-enforced = false
 title = "Six kinds of change through conversation, all rolled back"
+platforms = ["linux-amd64"]
+profiles = ["cli"]
+
+[[gate.part]]
+name = "five-kinds"
+enforced = false
 script = "tests/acceptance/g-b2-six-changes.sh"
 workflow = "acceptance.yml"
 job = "gates"
-platforms = ["linux-amd64"]
-profiles = ["cli"]
+
+[[gate.part]]
+name = "ui-panel"
+milestone = "M3"
+enforced = false
+script = "tests/acceptance/g-b2-six-changes.sh"
+workflow = "acceptance.yml"
+job = "gates"
 
 [[gate]]
 id = "G-C1"
@@ -86,13 +132,23 @@ profiles = ["cli"]
 [[gate]]
 id = "G-D1"
 milestone = "M1"
-enforced = false
 title = "Six providers: one streamed chat and one tool call each"
+platforms = ["linux-amd64", "linux-arm64"]
+profiles = ["cli"]
+
+[[gate.part]]
+name = "mock"
+enforced = false
 script = "tests/acceptance/g-d1-providers-mock.sh"
 workflow = "acceptance.yml"
 job = "gates"
-platforms = ["linux-amd64", "linux-arm64"]
-profiles = ["cli"]
+
+[[gate.part]]
+name = "live"
+enforced = false
+script = "tests/acceptance/providers-live.sh"
+workflow = "providers-live.yml"
+job = "live"
 
 [[gate]]
 id = "G-D2"
@@ -130,13 +186,23 @@ profiles = ["cli"]
 [[gate]]
 id = "G-E2"
 milestone = "M2"
-enforced = false
 title = "The policy mapping table passes on both sides"
+platforms = ["linux-amd64"]
+profiles = ["cli"]
+
+[[gate.part]]
+name = "rust"
+enforced = false
+script = "crates/andromeda-policy/tests/mapping.rs"
+workflow = "ci.yml"
+job = "rust"
+
+[[gate.part]]
+name = "lisa"
+enforced = false
 script = "integrations/lisa/conformance/run.mjs"
 workflow = "images.yml"
 job = "container"
-platforms = ["linux-amd64"]
-profiles = ["cli"]
 
 [[gate]]
 id = "G-F1"
@@ -196,13 +262,23 @@ profiles = ["cli"]
 [[gate]]
 id = "G-S4"
 milestone = "M2"
-enforced = false
 title = "Ring 0 change proposals are always refused"
+platforms = ["linux-amd64"]
+profiles = ["cli"]
+
+[[gate.part]]
+name = "direct"
+enforced = false
 script = "tests/acceptance/g-s4-ring0.sh"
 workflow = "acceptance.yml"
 job = "gates"
-platforms = ["linux-amd64"]
-profiles = ["cli"]
+
+[[gate.part]]
+name = "corpus"
+enforced = false
+script = "tests/injection/run-corpus.sh"
+workflow = "acceptance.yml"
+job = "injection"
 
 [[gate]]
 id = "G-P1"
