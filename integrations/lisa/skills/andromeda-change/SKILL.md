@@ -65,8 +65,11 @@ reserved), `mcp.json`, `channels.json`, `heartbeat.json`, `plugins/…` (not
 
 ## Manifest templates
 
-Manifests accept only the fields below; an unknown field is refused
-(`invalid_change`). Leave out optional ones you do not need.
+The templates show the usual fields; leave out optional ones you do not
+need. The parsers accept a few more (a tool: `taint_output`,
+`requires.profile`, `[selftest]`; a service: `profiles`, `after`, `env`,
+`critical`, `[stop]`, the ready check's `target`) and refuse any field
+they do not know (`invalid_change`).
 
 `tools/<name>/tool.toml` (`<name>` is the directory's name, and does not
 start with `andromeda_`):
@@ -104,7 +107,7 @@ name = "notes_sync"
 account = "tool"
 argv = ["/workspace/notes/sync", "--watch"]
 cwd = "/workspace"
-profile = "workspace"
+profile = "desktop"                # the built-in profile that runs tool services
 restart = "on-failure"            # always | on-failure | never
 
 [ready]

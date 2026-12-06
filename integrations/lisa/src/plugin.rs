@@ -1081,6 +1081,10 @@ mod tests {
             .collect();
         for (name, content) in SYSTEM_SKILLS {
             for word in content.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                // Whatever follows the MCP prefix must be an offered tool.
+                if let Some(rest) = word.strip_prefix("mcp__andromeda__") {
+                    assert!(offered.contains(&rest), "{name} names {word}");
+                }
                 let tool = word.strip_prefix("mcp__andromeda__").unwrap_or(word);
                 // `andromeda_` alone is the reserved prefix, not a tool.
                 if tool.starts_with("andromeda_") && tool != "andromeda_" {
@@ -1092,6 +1096,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The first TOML block after the line starting with `heading` in the
+    /// skill `name`.
+    fn template(name: &str, heading: &str) -> String {
+        let content = SYSTEM_SKILLS
+            .iter()
+            .find(|(skill, _)| *skill == name)
+            .unwrap()
+            .1;
+        let after = &content[content.find(&format!("\n{heading}")).unwrap()..];
+        let start = after.find("```toml\n").unwrap() + "```toml\n".len();
+        let end = after[start..].find("```").unwrap();
+        after[start..start + end].to_owned()
+    }
+
+    /// The manifest templates the skills give parse with the harness's own
+    /// parsers (V5), and the service template's profile can run a service
+    /// (`desktop`, T04 §4.6; `workspace` allows executions only).
+    #[test]
+    fn system_skill_templates_parse() {
+        use andromeda_harness::{PackagesToml, ServiceManifest, ServiceSource, ToolManifest};
+        let tool = template("andromeda-change", "`tools/<name>/tool.toml`");
+        ToolManifest::parse("repo_digest", &tool).unwrap();
+        let service = template("andromeda-change", "`services/<name>.toml`");
+        let parsed = ServiceManifest::parse(
+            "services/notes_sync.toml",
+            &service,
+            ServiceSource::Generation,
+        )
+        .unwrap();
+        assert!(service.contains("profile = \"desktop\""), "{service}");
+        drop(parsed);
+        let packages = template("andromeda-packages", "## System packages");
+        PackagesToml::parse(&packages).unwrap();
     }
 
     /// The `andromeda …` commands the skills give exist: T10 (or T11, for

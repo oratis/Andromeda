@@ -32,6 +32,8 @@ name = "just"
 
 - Installing a package needs a person's confirmation, unless the policy's
   allowlist covers it; the preview says which.
+- `pip` and `cargo` entries are refused (`manager_unavailable`) when the
+  image has no pip or cargo; the preview says so.
 - Only what changed runs: new entries are installed, removed ones
   uninstalled.
 - `apt` packages may be applied at the machine's next start rather than
