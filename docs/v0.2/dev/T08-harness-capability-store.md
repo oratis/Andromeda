@@ -437,6 +437,25 @@ proposed … approved ─提出者撤回─► withdrawn
 | V12 | Ring 1 的方向：调用 T02 的比较器，对每个受影响的规则给出收紧、放宽或中性 | 不失败，填 `direction` |
 
 归类结果组成 `Action::HarnessChange`，连同会话的信封（含污点状态）交给 T02 判定。
+
+**实现（T08-5，V1–V4）**：[`change/`](../../../crates/andromeda-harness/src/change/mod.rs)，测试在 [`tests/changes.rs`](../../../crates/andromeda-harness/tests/changes.rs)。
+
+- **`propose(store, layout, request, submitter)`**：把请求变成 `Proposal`（内容已暂存进对象库，带初步归类与摘要）。按以下顺序检查：
+  1. 标题与理由的长度；
+  2. 提交者与 `session` 的对应关系：harness 必须给出，operator 必须不给；
+  3. `base_generation` 必须等于 `current`，否则立即返回 `generation_conflict`；
+  4. `operations` 与 `rollback_to` 只能有一个；
+  5. V1 的数量、单文件与总大小，同一路径不得出现两次，一个路径不能既是文件又是目录；
+  6. 模式只能是 0644 或 0755，内容是严格的 base64（拒绝空白与非规范的填充）；
+  7. V2：路径不超过 512 字节，逐段不得为空、`.`、`..`；
+  8. V3、V4：§4.2 的归类表。LISA 自己的状态（`memory/`、`soul/`、`sessions/`、`tasks/`）以 `path_unmapped` 拒绝；`plugins/andromeda/**` 以 `ring0_immutable` 拒绝。
+- **初步归类**：
+  - 环取各路径的最内层；`kinds` 是各路径的类别。
+  - `executable` 在三种情况下为真：路径本身算可执行，模式为 0755，或内容以 `#!` 开头。删除不算。
+  - 其余字段（方向、新增出网、密钥引用、软件包）由 T08-6 的 V8–V12 补全。
+  - 最后用 T01-10 的 `ChangeClassification::validate` 核对。
+- **摘要**：对 `{base_generation, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 取 sha256。T08-6 改动归类后调用 `seal()` 重新计算。
+- **`rollback_to`**：对两代覆盖涉及的每个路径，比较当前代际与目标代际的生效内容。生效内容取覆盖，否则取出厂层的文件；LISA 域没有出厂内容。两者不同就生成一个 put（目标的内容，出厂文件的权限归一为 0644 或 0755）或一个 delete。生成的操作照常归类，所以放宽照样要确认。没有可改的内容时拒绝。
 operator 直接提交的变更按“无污点、人已在场”处理，但 Ring 0 照样拒绝。
 
 ### 4.8 应用、激活与验证
