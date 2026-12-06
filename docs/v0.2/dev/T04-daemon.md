@@ -403,6 +403,7 @@ Stopped ──start──► Starting ──ready──► Ready
 **现状（T04-6 第一部分）**：清单类型在 [`andromeda-harness` 的 `manifest/service.rs`](../../../crates/andromeda-harness/src/manifest/service.rs)（T08 §4.2 的 `services/<name>.toml`），
 监督器在 [`supervisor.rs`](../../../crates/andromeda-daemon/src/supervisor.rs)，测试在 [`tests/supervisor.rs`](../../../crates/andromeda-daemon/tests/supervisor.rs) 与
 [`andromeda-harness/tests/service_manifest.rs`](../../../crates/andromeda-harness/tests/service_manifest.rs)。
+终端事件（`Pty`、`PtyWritten`，T06-18）在服务的连接上是协议错误：先经助手 KILL 该服务的进程组，再以 `Failed` 结束这次运行（按重启策略处理）；事件逐个命名，新增的变体不处理就编译不过。
 
 - **清单**：上面的示例按原样解析；未知键拒绝。代际里的清单名必须等于文件名（`reference_invalid`），不能用 `account = "harness"`；
   `argv[0]` 与 `cwd` 必须是规范化的绝对路径；`account = "tool"` 必须写 `profile`（T06 档位名）；`env` 不能写 `andromedad` 自己设置的变量
@@ -532,6 +533,32 @@ impl ApprovalBroker {
 - **上限**：待定事项超过 `max_pending_approvals` 时，新的请求直接按拒绝处理，原因码 `too_many_pending`。
 - **通知**：状态变化时唤醒在 `wait` 上的调用方；同时把事件推给宿主通道（若有）。
 
+**现状（T04-10 第一部分）**：[`approvals.rs`](../../../crates/andromeda-daemon/src/approvals.rs) 的 `ApprovalBroker`，实现 T03 的 `ApprovalPort`。
+
+- **存储**：`kernel/approvals/`（0700，已存在而对他人可读时拒绝启动，同 `auth.rs`），每项一个 `<id>.json`（0600，临时文件、fsync、改名、目录 fsync），全局修订号在 `rev`。
+  **每次变化先写审计，再写事项与计数，最后才可见**（放进内存、唤醒等待者；评审 #238 阻塞 1，F04 §6.1）：审计写不进去什么都没变，返回 503；
+  审计写成而事项文件没能放到位（改名之前失败）时事项保持原样（审计里可能多一条没生效的记录，反过来的情况不会有），也返回 503；
+  文件已改名到位、只是之后的目录 fsync 失败时，它就是新的事项，内存随之更新（只记警告）。计数器先于事项写，内存里的修订号也随之前进，所以事项写不成也不会有两个事项共用一个修订号（#238 复审次要 2）。启动时修订号取计数与各事项的最大值；
+  没有 `requested_seq` 的事项丢弃，已决定却没有 `decided_seq` 的退回待定并写回磁盘（旧版本或两步之间崩溃留下的）；停机期间过期的转 `expired`（`data.late = true`）。
+- **有效期**：`[approvals] call_ttl_seconds`（`BrokerConfig::with_call_ttl_seconds`，60–3600，部署配置同样校验，`change_ttl_seconds` 600–604 800），不看请求里的 `ttl_seconds`；
+  用检查过溢出的加法。T03 §5 暂放的 `[sessions] call_approval_ttl_seconds`（F04 §11 第 8 条要求删除）随第二部分的接线去掉。
+- **请求**（F04 §3.4、§5.2）：同一 `(session, call)` 的待定事项摘要相同就返回它；摘要不同则把旧的取消（`replaced`）后新建。人拒绝之后 600 秒内，同一会话里动作指纹
+  （`{session, actions, offered_grants}` 的规范化 JSON 的 sha256）相同的请求不再询问，返回拒绝 `approval_denied` 并点名被拒的事项；每会话待定至多 16 个、全局至多
+  `[limits] max_pending_approvals`，超出返回拒绝 `too_many_pending`。范围：未污染且 `offered_grants` 非空时为 `once`、`session`，否则只有 `once`。
+- **决定**（F04 §4.2 第 3、5–10 步）：先查主体（只有 operator 与 host，其余 403，不透露事项是否存在、状态与摘要是否相符），再查紧急停止时不能批准（503 `stopped`）、事项存在、待定且未过期（409 `revision_conflict`，`details.state`）、摘要逐字节相等
+  （409 `approval_digest_mismatch`）、范围在 `scopes` 内且拒绝不带范围、`surface` 与主体相符（operator：`console`、`cli`；host：`macos`、`android`）、备注 ≤ 500 字符。
+  `consume` 只置一次 `consumed_at`（之后 `view` 给 T02 的是 `consumed`），与其他变化一样持写锁（端口的 `consume` 改为异步），修订号不会重复、取消与使用不会互相覆盖；
+  `cancel`、会话关闭（`cancel_session`，原因 `session_closed`，已批准未用的也取消）、`expire`、按 7 天与 1000 条保留（先删结束得早的；同一时刻结束的按请求顺序，不按随机的编号），冷却期内人的拒绝像活跃事项一样保留
+  （否则用大量替换把它挤掉就能让同样的动作再递到人面前）。
+  `wait(id, max)` 在状态离开待定或到时返回（修订号的 `watch` 通道唤醒）。
+- **T03 端口的变化**：`ApprovalPort::request` 改为异步（先写 `approval.requested` 审计再回答），返回 `Requested::{Asked(id), Refused{code, message}}`；
+  会话服务把 `Refused` 变成带该原因码的拒绝判定（不再是 503），不点名事项。
+- **第二部分**：`/v2/approvals` 的四个端点（列表与详情的长轮询、各主体的可见范围、决定与撤销）、F04 §6.2.2 的来源检查、`details` 的完整内容（判定原因文本、污点来源）、
+  变更类事项（随 T08-7）、把关闭会话的钩子与 `maintain` 的定时过期接进 `andromedad`。
+  评审 #238 记下留给第二部分的：`cancel` 带主体、`Decide.stopped` 改由 broker 自己读、`generation_changed` 与 `posture_changed` 两种取消原因、
+  停机期间关闭的会话在启动时补取消、`approval.requested` 的 `taint_kinds` 与内核渲染的摘要、`confirms_session_grants`、文件同步移出异步运行时、按会话隔离可见性的测试。
+  测试：[`tests/approvals.rs`](../../../crates/andromeda-daemon/tests/approvals.rs)。
+
 ### 4.9 紧急停止
 
 `POST /v2/stop-all`（操作员、宿主）：
@@ -610,12 +637,15 @@ VM 形态不使用 `andromeda-init` 的 PID 1 职责，但复用它的两个子�
   按 T06 §4.5.1 的协议：先在 `/run/andromeda-sandbox` 建 0600 的状态 FIFO 并以非阻塞方式打开读端，再写 0600 的规格（临时文件改名），
   然后以清空的环境、只有 0/1/2 三个描述符运行 `andromeda-sandbox run --spawn <id>`（启动器进程 `execve` 成为 `andromedad`，PID 即守护进程的）。
   读到 `applied` 并随后 EOF 才算启动，而且 `applied` 必须是这次启动、内核账户的 UID/GID/附加组、`no_new_privs`、没有任何能力，否则视为“启动器做了别的事”，杀掉它。
+  账户几项是启动器从规格抄来的，主要证明它读的是这份规格；所以还要比对它自己做的事：解析出的程序就是 `andromedad` 的路径、core 为 0、nofile 为 65536 与 init 自己的硬上限中较小者（#278 评审）。
+  `andromedad` 的路径或参数（配置文件路径）不是 UTF-8 时不启动：规格是 JSON，有损的副本会指向别的文件。
   `failed`、提前退出、30 秒内没有报告同样杀掉并按启动失败处理：任何启动错误都按以 125（启动器的失败码）退出计数，照常按 1、2、4、8 秒退避重试，连续 5 次后停止重启（#278 评审：负载高时一次超时不会让 `andromedad` 永远不再运行）。FIFO 一律删除，启动器没取走的规格也删除。
-  `nofile` 65536，`oom_score_adj` −800（T06 §4.10）。规格与 FIFO 放在助手的私有目录，助手启动时会清掉那里残留的规格、FIFO 与 socket；
+  `nofile` 65536，`oom_score_adj` −800（T06 §4.10）。启动期间 PID 1 同步等待启动器（最长 30 秒），这时收到的 TERM 要等这次启动结束才处理；启动器卡住时，docker 默认 10 秒的停止时限会先到（以 137 结束、没有 `daemon.stopping`）。留作后续（#278 评审 NOTE）。规格与 FIFO 放在助手的私有目录，助手启动时会清掉那里残留的规格、FIFO 与 socket；
   这依赖于只有 init 自己（重）启动助手：init 先等助手的 socket 就绪（在它清场之后）再同步地启动 `andromedad`，两者不会重叠。
   若有带外启动助手删掉了进行中的规格或 FIFO，启动器以 125 退出、没有 `applied`，init 按失败重试（失败即关闭）。不是 root 时直接启动 `andromedad`（无特权模式，三个主体同 UID，`andromedad` 自己的账户检查是否接受这种降级属 T06、T07）。
   测试：`the_daemon_starts_as_the_kernel_account_through_the_launcher_spec`（账户、附加组、规格通过启动器自己的校验），
-  `the_launcher_protocol_accepts_only_this_start_as_the_kernel_account`（Linux：替身启动器的 applied、别的身份、failed、提前退出、超时）。
+  `the_launcher_protocol_accepts_only_this_start_as_the_kernel_account`（Linux：替身启动器的 applied、别的身份、附加组、程序、core 或 nofile、failed、提前退出、超时；每种结果之后都不留 FIFO、规格或临时规格；启动器拿到的环境为空、只有 fd 0–2，由替身从 `/proc` 记下），`a_failed_start_is_retried_then_held`（两次失败后启动；一直失败时恰在第 5 次后保持）。
+  容器启动测试另从 `/proc/<pid>/status` 与 `limits` 断言运行中的 `andromedad` 没有任何能力、`no_new_privs`、附加组、core 0、nofile 65536（T12 §6.2）。
   容器启动测试随之清掉 `WAITING_DAEMON`，`G-A3/container-start` 改为强制（T17 §4.11）。
 - **评审 #214 之后**：
   - **apt 通道未定时不装**：助手的 `[spawner] state_dir`（默认 `<home>-sandbox`，`DeploymentConfig::spawner_state_dir` 与助手同一算法）里有 `journal.json`、`held.json` 或 `withdrawn.json`（悬空链接也算）时，

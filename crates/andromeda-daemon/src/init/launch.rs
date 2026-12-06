@@ -95,7 +95,9 @@ pub struct Launch {
     pub dir: PathBuf,
     /// `andromedad`, absolute.
     pub program: PathBuf,
-    pub args: Vec<String>,
+    /// Refused, like `program`, when not UTF-8: the spec is JSON, and a
+    /// lossy copy would name another file.
+    pub args: Vec<std::ffi::OsString>,
     /// The launcher clears the environment and sets exactly this.
     pub env: BTreeMap<String, String>,
     pub account: KernelAccount,
@@ -106,17 +108,26 @@ impl Launch {
     /// The spec for `id` (T06-15's constructor fills in every fixed field).
     ///
     /// # Errors
-    /// A path is not UTF-8.
+    /// The program or an argument is not UTF-8.
     pub fn spec(&self, id: SpawnId) -> io::Result<SpawnSpec> {
         let program = self
             .program
             .to_str()
             .ok_or_else(|| io::Error::other("the andromedad path is not UTF-8"))?
             .to_owned();
+        let args = self
+            .args
+            .iter()
+            .map(|a| {
+                a.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| io::Error::other("an andromedad argument is not UTF-8"))
+            })
+            .collect::<io::Result<_>>()?;
         Ok(SpawnSpec::kernel_daemon(KernelDaemon {
             spawn_id: id,
             program,
-            args: self.args.clone(),
+            args,
             env: self.env.clone(),
             cwd: PathBuf::from("/"),
             uid: self.account.uid,

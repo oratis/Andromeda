@@ -72,7 +72,7 @@ impl BinStarter {
             sandbox: self.sandbox.clone(),
             dir,
             program: self.andromedad.clone(),
-            args: vec!["--config".to_owned(), self.config.display().to_string()],
+            args: vec!["--config".into(), self.config.clone().into_os_string()],
             env,
             account,
             timeout: launch::LAUNCH_TIMEOUT,

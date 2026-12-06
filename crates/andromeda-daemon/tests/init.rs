@@ -1319,6 +1319,13 @@ fn the_daemon_starts_as_the_kernel_account_through_the_launcher_spec() {
     let spec = l.spec(id).unwrap();
     spec.validate(&id).unwrap();
     let json = serde_json::to_value(&spec).unwrap();
+    // #278 review NOTE: an argument that is not UTF-8 is refused, never
+    // passed on as a lossy copy naming another file.
+    let mut odd = l.clone();
+    odd.args.push(std::os::unix::ffi::OsStringExt::from_vec(
+        b"/etc/\xffx.toml".to_vec(),
+    ));
+    assert!(odd.spec(id).is_err());
     assert_eq!(json["request"]["account"], "kernel");
     assert_eq!(json["request"]["profile"], "kernel-daemon");
     assert_eq!(json["request"]["args"][0], "--config");
@@ -1340,12 +1347,14 @@ fn the_daemon_starts_as_the_kernel_account_through_the_launcher_spec() {
 #[allow(clippy::too_many_lines)] // one case after another
 fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
     use andromeda_daemon::init::launch::{self, Launch};
+    /// A change to the `applied` line the stand-in reports.
+    type Edit = fn(&mut serde_json::Value);
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("run");
     std::fs::create_dir(&dir).unwrap();
     let account = launch::kernel_account(&kernel_db(tmp.path()), "andromeda").unwrap();
     // `__ID__` is the spawn id the launcher was given (`run --spawn <id>`).
-    let applied = |edit: fn(&mut serde_json::Value)| {
+    let applied = |edit: Edit| {
         let mut line = serde_json::json!({"stage":"applied","spawn_id":"00000000-0000-4000-8000-000000000000",
             "launch_digest":"x","program_resolved":"/usr/lib/andromeda/andromedad","uid":950,"gid":950,
             "groups":[951,953],"no_new_privs":true,
@@ -1439,7 +1448,7 @@ fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
 
     // Another identity, program or limits: refused, the daemon killed, and
     // the spec it left behind removed.
-    let others: [(&str, fn(&mut serde_json::Value)); 5] = [
+    let others: [(&str, Edit); 5] = [
         ("root", |a| a["uid"] = serde_json::json!(0)),
         ("groups", |a| a["groups"] = serde_json::json!([0, 951, 953])),
         ("program", |a| a["program_resolved"] = "/bin/sh".into()),

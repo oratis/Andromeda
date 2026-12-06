@@ -90,7 +90,7 @@ pub(super) struct Scope {
 pub(super) fn origin_of(token: &TokenMatch) -> Option<&'static str> {
     match token.label {
         TokenLabel::Heartbeat => Some("heartbeat"),
-        TokenLabel::Lisa => None,
+        TokenLabel::Lisa | TokenLabel::Probe => None,
     }
 }
 
@@ -361,4 +361,162 @@ pub(super) fn unpriced(scope: &Scope, provider: &str, model: Option<&str>) -> Re
     )
     .with_reason("unpriced_model")
     .with_details(details)
+}
+
+/// One global budget, for `GET /v2/usage` (§4.11.4).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BudgetReport {
+    /// `day`, `month`, `unattributed_day` or `origin_day`.
+    pub scope: &'static str,
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// The finite limits only.
+    pub limit: BTreeMap<&'static str, u64>,
+    /// Every dimension of T01 `Usage`; requests in flight count in
+    /// `requests`.
+    pub used: BTreeMap<&'static str, u64>,
+    /// The first dimension used up, if any.
+    pub exhausted: Option<&'static str>,
+    pub resets_at: Option<String>,
+}
+
+/// The finite dimensions of `budget`, by JSON name.
+fn finite(budget: &Budget) -> BTreeMap<&'static str, u64> {
+    [
+        ("uses", budget.uses),
+        ("requests", budget.requests),
+        ("tokens_in", budget.tokens_in),
+        ("tokens_out", budget.tokens_out),
+        ("cost_usd_micros", budget.cost_usd_micros),
+        ("wall_seconds", budget.wall_seconds),
+        ("cpu_seconds", budget.cpu_seconds),
+        ("egress_bytes", budget.egress_bytes),
+    ]
+    .into_iter()
+    .filter_map(|(name, limit)| limit.map(|limit| (name, limit)))
+    .collect()
+}
+
+/// The global budgets that have a limit, with their use at `now`.
+/// The ledger gave fewer totals than were asked for (#201's rule: fail
+/// closed, never "nothing used").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortTotals;
+
+/// The budgets' state for `GET /v2/usage`. The in-flight counts are locked
+/// before the ledger is read, as `precheck` does: a request settling in
+/// between is then counted (perhaps twice), never missed (#212 review).
+///
+/// # Errors
+/// [`ShortTotals`] when the ledger answers fewer totals than asked.
+pub(super) fn report(
+    budgets: &Budgets,
+    counts: &Arc<Mutex<Counts>>,
+    ledger: &dyn UsageLedger,
+    now: DateTime<Utc>,
+) -> Result<Vec<BudgetReport>, ShortTotals> {
+    let today = now.date_naive();
+    let day = today.format("%Y-%m-%d").to_string();
+    let (year, month) = (today.year(), today.month());
+    let tomorrow = today
+        .succ_opt()
+        .map(|day| day.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc());
+    let next_month = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1)
+    }
+    .map(|day| day.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc());
+    // (scope, key, origin, in-flight key, ledger key, budget, resets)
+    let mut scopes = vec![
+        (
+            "day",
+            day.clone(),
+            None,
+            Some(CountKey::Day),
+            LedgerKey::Day(today),
+            &budgets.daily,
+            tomorrow,
+        ),
+        (
+            "month",
+            format!("{year:04}-{month:02}"),
+            None,
+            Some(CountKey::Month),
+            LedgerKey::Month { year, month },
+            &budgets.monthly,
+            next_month,
+        ),
+        (
+            "unattributed_day",
+            day.clone(),
+            None,
+            Some(CountKey::UnattributedDay),
+            LedgerKey::UnattributedDay(today),
+            &budgets.unattributed_daily,
+            tomorrow,
+        ),
+    ];
+    for (origin, budget) in &budgets.origin_daily {
+        // The gateway counts in flight only the origin it can tell.
+        let in_flight = (origin == "heartbeat").then_some(CountKey::OriginDay("heartbeat"));
+        scopes.push((
+            "origin_day",
+            day.clone(),
+            Some(origin.clone()),
+            in_flight,
+            LedgerKey::OriginDay(origin.clone(), today),
+            budget,
+            tomorrow,
+        ));
+    }
+    scopes.retain(|scope| *scope.5 != Budget::default());
+    let keys: Vec<LedgerKey> = scopes.iter().map(|scope| scope.4.clone()).collect();
+    let guard = counts.lock().unwrap_or_else(PoisonError::into_inner);
+    let totals = if keys.is_empty() {
+        Vec::new()
+    } else {
+        ledger.totals(&keys)
+    };
+    if totals.len() < keys.len() {
+        return Err(ShortTotals);
+    }
+    Ok(scopes
+        .into_iter()
+        .enumerate()
+        .map(
+            |(index, (scope, key, origin, count, _, budget, resets_at))| {
+                let mut used = totals[index].clone();
+                if let Some(count) = count {
+                    used.requests = used
+                        .requests
+                        .saturating_add(guard.in_flight.get(&count).copied().unwrap_or(0));
+                }
+                BudgetReport {
+                    scope,
+                    key,
+                    origin,
+                    limit: finite(budget),
+                    exhausted: budget
+                        .exhausted_by(&used)
+                        .map(|which| dimension(which, budget, &used).0),
+                    // Every dimension a limit can name, so `exhausted`
+                    // always points at one of these.
+                    used: [
+                        ("uses", used.uses),
+                        ("requests", used.requests),
+                        ("tokens_in", used.tokens_in),
+                        ("tokens_out", used.tokens_out),
+                        ("cost_usd_micros", used.cost_usd_micros),
+                        ("wall_seconds", used.wall_seconds),
+                        ("cpu_seconds", used.cpu_seconds),
+                        ("egress_bytes", used.egress_bytes),
+                    ]
+                    .into(),
+                    resets_at: resets_at.map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+                }
+            },
+        )
+        .collect())
 }
