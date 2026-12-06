@@ -51,21 +51,88 @@ pub const MAX_CONNECTIONS: usize = 256;
 /// exemption.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A UNIX listener with a connection cap and an idle timeout per connection.
+/// The connection budget all listeners of one daemon share (T04 §4.13:
+/// `limits.max_connections` in total), with a cap per peer UID so one local
+/// account cannot hold every slot of the 0666 control socket.
+#[derive(Debug)]
+pub struct ConnLimits {
+    permits: Arc<Semaphore>,
+    per_uid: std::sync::Mutex<std::collections::HashMap<u32, usize>>,
+    per_uid_max: usize,
+    idle: Duration,
+}
+
+impl ConnLimits {
+    /// `total` connections at once, a quarter of them (at least one) per
+    /// peer UID.
+    #[must_use]
+    pub fn new(total: usize, idle: Duration) -> Arc<Self> {
+        Self::with_per_uid(total, (total / 4).max(1), idle)
+    }
+
+    #[must_use]
+    pub fn with_per_uid(total: usize, per_uid_max: usize, idle: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            permits: Arc::new(Semaphore::new(total)),
+            per_uid: std::sync::Mutex::new(std::collections::HashMap::new()),
+            per_uid_max,
+            idle,
+        })
+    }
+
+    fn per_uid(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<u32, usize>> {
+        self.per_uid
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A slot for a connection from `uid`, if both caps allow it.
+    fn admit(self: &Arc<Self>, uid: u32) -> Option<Slot> {
+        let mut counts = self.per_uid();
+        let count = counts.entry(uid).or_default();
+        if *count >= self.per_uid_max {
+            return None;
+        }
+        let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
+        *count += 1;
+        Some(Slot {
+            limits: Arc::clone(self),
+            uid,
+            _permit: permit,
+        })
+    }
+}
+
+/// One admitted connection's place in both caps, given back on drop.
+struct Slot {
+    limits: Arc<ConnLimits>,
+    uid: u32,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut counts = self.limits.per_uid();
+        if let Some(count) = counts.get_mut(&self.uid) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.uid);
+            }
+        }
+    }
+}
+
+/// A UNIX listener under a shared [`ConnLimits`], with an idle timeout per
+/// connection.
 pub struct LimitedListener {
     inner: UnixListener,
-    permits: Arc<Semaphore>,
-    idle: Duration,
+    limits: Arc<ConnLimits>,
 }
 
 impl LimitedListener {
     #[must_use]
-    pub fn new(inner: UnixListener, max: usize, idle: Duration) -> Self {
-        Self {
-            inner,
-            permits: Arc::new(Semaphore::new(max)),
-            idle,
-        }
+    pub fn new(inner: UnixListener, limits: Arc<ConnLimits>) -> Self {
+        Self { inner, limits }
     }
 }
 
@@ -84,18 +151,21 @@ impl axum::serve::Listener for LimitedListener {
                     continue;
                 }
             };
-            if let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() {
+            // A peer whose credentials cannot be read shares one bucket.
+            let uid = stream.peer_cred().map_or(u32::MAX, |c| c.uid());
+            if let Some(slot) = self.limits.admit(uid) {
+                let idle = self.limits.idle;
                 return (
                     LimitedStream {
                         stream,
-                        _permit: permit,
-                        idle: self.idle,
-                        deadline: Box::pin(tokio::time::sleep(self.idle)),
+                        _slot: slot,
+                        idle,
+                        deadline: Box::pin(tokio::time::sleep(idle)),
                     },
                     addr,
                 );
             }
-            tracing::warn!("connection limit reached; closing a new connection");
+            tracing::warn!(uid, "connection limit reached; closing a new connection");
         }
     }
 
@@ -108,7 +178,7 @@ impl axum::serve::Listener for LimitedListener {
 /// fails a read once nothing moved for the idle timeout.
 pub struct LimitedStream {
     stream: UnixStream,
-    _permit: OwnedSemaphorePermit,
+    _slot: Slot,
     idle: Duration,
     deadline: Pin<Box<Sleep>>,
 }
@@ -286,11 +356,26 @@ pub async fn serve_unix(
     router: axum::Router,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let listener = LimitedListener::new(
-        UnixListener::from_std(listener)?,
-        MAX_CONNECTIONS,
-        IDLE_TIMEOUT,
-    );
+    serve_unix_limited(
+        listener,
+        router,
+        shutdown,
+        ConnLimits::new(MAX_CONNECTIONS, IDLE_TIMEOUT),
+    )
+    .await
+}
+
+/// [`serve_unix`] under connection limits shared with other listeners.
+///
+/// # Errors
+/// I/O errors from the runtime.
+pub async fn serve_unix_limited(
+    listener: std::os::unix::net::UnixListener,
+    router: axum::Router,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    limits: Arc<ConnLimits>,
+) -> std::io::Result<()> {
+    let listener = LimitedListener::new(UnixListener::from_std(listener)?, limits);
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<UdsPeer>(),

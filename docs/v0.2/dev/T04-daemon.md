@@ -196,7 +196,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
 `andromedad --config <文件>`（不带 `--check`）执行第 1–6、9、12 步与关闭；第 7、8、10、11、13、14 步随 T07、T08、T05、T04-6、T04-9 接入，
 在那之前 `daemon.started.data.pending_steps` 列出它们，`GET /v2/health` 的 `status` 至多为 `degraded`（没有姿态，内核不能担保隔离）。
 
-- **第 1 步**：`config::load` 之后把进程 umask 设为 `0077`（§4.2；`logs/` 以显式的 0750、运行时目录以 0755 创建），把核心转储大小限制设为 0，
+- **第 1 步**：`config::load` 之后把进程 umask 设为 `0077`（§4.2；`logs/` 以显式的 0750、运行时目录及其缺失的上层目录以 0755 创建；
+  daemon 自建的 `logs/` 的组是内核账户的主组，`andromeda-operators` 组由镜像设好，T12），把核心转储大小限制设为 0，
   Linux 上再设进程不可转储（`PR_SET_DUMPABLE`）；做不到时以 `core_dumps_on`（78）拒绝。
 - **第 2 步**：`accounts::resolve` 与 `check_own_uid`，同 `--check`，另加“自己是 `kernel` 账户且不是 root”。
 - **第 3 步**：首次启动时建卷根（0755）与 `kernel/`（0700）；以 `O_NOFOLLOW` 打开 `kernel/.lock`（0600）并取独占锁，取到后把本进程 pid 写进去；
@@ -204,6 +205,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
 - **第 4 步**：T03 `ensure_volume`，错误码取 `MigrationError::code`。
 - **第 5 步**：内核签名密钥是 `kernel/keys/signing.key`：64 个小写十六进制字符加换行，0600，原子写入（临时文件、fsync、rename、fsync 目录）。
   只在卷刚初始化、或 `keys/` 整个不存在（`factory-reset --level all`、状态导入：F07 §4.4 规定密钥永不导出）时生成（种子 = SHA-256(4 个 v4 UUID)，即工作区现有的 CSPRNG）；
+  新的 `keys/` 先在 `kernel/.keys.<uuid>.tmp/` 里写好密钥再整个改名到位，所以中途被打断的首次启动不会留下一个没有密钥的 `keys/`（下次启动会清掉残留的临时目录）；
   已在用的卷上 `keys/` 还在而密钥文件不见了，按丢失处理，以 `signing_key_invalid`（65）拒绝，不悄悄换钥（换钥会让全部信封失效）。存在但不是 32 字节种子时同样拒绝，**不覆盖**。密钥 ID 按 T01 §4.14。
 - **第 6 步**（T03 §4.9.1）：审计按 §4.4.3 打开校验 → 账本 → 会话日志恢复（以审计尾为界）→ 启动写者 → 结算上次留下的预留 → 迁移日志里待审计的 `volume.migrated` →
   `daemon.started`（同步），`data` 含版本、pid、卷状态、签名密钥 ID 与是否新生成、审计链状态、`recovered{audit_truncated_bytes, ledger_truncated_bytes,
@@ -211,10 +213,12 @@ change_ttl_seconds = 86400              # 变更类（F04）
   账本或会话日志打不开（I/O）为 `storage_unreadable`（65）。
 - **第 9 步**：在 T08 的代际可用之前，规则 = 内置规则（`lib/policy/builtin.toml`）+ 第 1 代所取的出厂默认（`lib/defaults/harness/policy/*.toml`，按文件名排序）。
 - **第 12 步**：绑定控制口与只读口（均 0666，按 §4.4 识别），挂上已有处理函数的端点（目前 `GET /v2/health`、`GET /v2/whoami`），其余端点为 404。
-  每个监听口最多同时 256 个连接（§4.13），超出的连接一接受就关闭；一个连接 30 秒内两个方向都没有字节即关闭（[`listen.rs`](../../../crates/andromeda-daemon/src/listen.rs) 的 `LimitedListener`），
-  将来的长轮询与流式端点需要豁免。`GET /v2/health` 按 F06 §3.2 的键给出，本版填不了的（`build`、`image`、`posture`、`generation`、`approvals`、`disk` 等）为 `null`。
+  全部监听口共用 `limits.max_connections`（默认 256，§4.13）个连接，每个对端 UID 最多占其中四分之一（至少 1），超出的连接一接受就关闭；
+  所以任何一个本地账户都占不满 0666 的控制口，operator 与 LISA 总有名额。一个连接 30 秒内两个方向都没有字节即关闭
+  （[`listen.rs`](../../../crates/andromeda-daemon/src/listen.rs) 的 `ConnLimits` 与 `LimitedListener`）。这个超时也会切断一个 30 秒内不读不写的正在处理的请求
+  （hyper 在处理期间仍读连接以发现客户端挂断），而对方从不读取导致阻塞的写不会超时；等待确认之类的慢端点与长轮询、流式端点落地时都需要豁免。`GET /v2/health` 按 F06 §3.2 的键给出，本版填不了的（`build`、`image`、`posture`、`generation`、`approvals`、`disk` 等）为 `null`。
   绑定成功后删除 `logs/startup-failure.json`（完整的第 14 步尚未接入）。
-- **失败**：取得 `kernel/.lock` 之后的失败写 `logs/startup-failure.json`（F07 §3.5 的形状，0600，尽力而为）。第 1、2 步与锁本身的失败只打到 stderr、不碰状态卷：
+- **失败**：取得 `kernel/.lock` 之后的失败写 `logs/startup-failure.json`（F07 §3.5 的形状，0600，尽力而为），写完才释放锁（同一打开文件的第二个句柄）。第 1、2 步与锁本身的失败只打到 stderr、不碰状态卷：
   以 root 或别的账户误启动不会在卷上留下内核账户无法替换的文件，第二个实例也不会覆盖正在运行的实例的记录。`daemon.started` 之后的失败（第 9、12 步）
   再写 `daemon.stopping{reason:"startup_failed", step, code}`，审计里因此不会有一次没有结束的启动。
 - **关闭**：信号到达后停止接受连接，进行中的请求最多再等 5 秒，然后写 `daemon.stopping{reason:"signal"}`（同步）、flush 并停止写者，最后释放锁。

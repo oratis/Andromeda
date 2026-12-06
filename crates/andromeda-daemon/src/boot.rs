@@ -142,11 +142,22 @@ pub async fn boot(config_path: &Path, env: BootEnv) -> Result<Booted, StartupFai
     accounts::check_own_uid(env.uid, &resolved, &config.accounts.kernel)?;
     // Step 3, first part: from here the volume is ours.
     let lock = lock_volume(&paths)?;
+    // A second handle on the same open file keeps the lock while the
+    // failure is recorded, even after `boot_locked` dropped its own.
+    let held = lock.try_clone().map_err(|e| {
+        StartupFailure::new(
+            Step::StateVolume,
+            "kernel_permissions",
+            format!("cannot hold {}: {e}", paths.kernel_lock().display()),
+            "sudo andromeda rescue fix-perms",
+        )
+    })?;
     let now = env.now;
     let result = boot_locked(&paths, config, resolved, lock, now).await;
     if let Err(failure) = &result {
         record_failure(&paths, failure, Utc::now());
     }
+    drop(held);
     result
 }
 
@@ -388,12 +399,42 @@ fn kernel_key(paths: &Paths, fresh: bool) -> Result<KernelKey, StartupFailure> {
         )
     };
     let io = |p: &Path, e: &std::io::Error| invalid(format!("cannot use {}: {e}", p.display()));
+    remove_key_leftovers(&paths.kernel_dir()).map_err(|e| io(&paths.kernel_dir(), &e))?;
     let keys_existed = match fs::symlink_metadata(&dir) {
         Ok(_) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(io(&dir, &e)),
     };
-    create_dir(&dir, 0o700).map_err(|e| io(&dir, &e))?;
+    if !keys_existed {
+        // `keys/` appears only with its key in it: the key is written into
+        // a temporary directory that is renamed into place, so a start
+        // interrupted in between leaves no `keys/` without a key (which a
+        // later start would have to refuse as a lost key).
+        let seed = random_seed();
+        let tmp = paths
+            .kernel_dir()
+            .join(format!("{KEYS_TMP_PREFIX}{}.tmp", uuid::Uuid::new_v4()));
+        let made = create_dir(&tmp, 0o700)
+            .and_then(|()| {
+                write_private(
+                    &tmp.join(SIGNING_KEY_FILE),
+                    format!("{}\n", encode_hex(&seed)).as_bytes(),
+                )
+            })
+            .and_then(|()| fs::rename(&tmp, &dir))
+            .and_then(|()| File::open(paths.kernel_dir())?.sync_all());
+        if let Err(e) = made {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(io(&dir, &e));
+        }
+        let key = SigningKey::from_bytes(&seed);
+        let id = key_id(&key.verifying_key());
+        return Ok(KernelKey {
+            key,
+            id,
+            generated: true,
+        });
+    }
     let (seed, generated) = match fs::read_to_string(&path) {
         Ok(text) => {
             let hex = text.strip_suffix('\n').unwrap_or(&text);
@@ -405,7 +446,7 @@ fn kernel_key(paths: &Paths, fresh: bool) -> Result<KernelKey, StartupFailure> {
             })?;
             (seed, false)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && (fresh || !keys_existed) => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && fresh => {
             let seed = random_seed();
             let text = format!("{}\n", encode_hex(&seed));
             write_private(&path, text.as_bytes()).map_err(|e| io(&path, &e))?;
@@ -423,6 +464,32 @@ fn kernel_key(paths: &Paths, fresh: bool) -> Result<KernelKey, StartupFailure> {
     let key = SigningKey::from_bytes(&seed);
     let id = key_id(&key.verifying_key());
     Ok(KernelKey { key, id, generated })
+}
+
+/// The prefix of the temporary directory a new `keys/` is built in.
+const KEYS_TMP_PREFIX: &str = ".keys.";
+
+/// Remove temporary key directories an interrupted start left in `kernel/`.
+fn remove_key_leftovers(kernel: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(kernel)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(KEYS_TMP_PREFIX) && name.ends_with(".tmp") {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Create `path` and every missing parent with exactly `mode` (the umask
+/// is 0077, which would make missing parents 0700).
+fn create_dirs(path: &Path, mode: u32) -> std::io::Result<()> {
+    let missing: Vec<&Path> = path.ancestors().take_while(|p| !p.exists()).collect();
+    for dir in missing.into_iter().rev() {
+        create_dir(dir, mode)?;
+    }
+    Ok(())
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -837,20 +904,17 @@ impl Booted {
             limits.request_body_bytes,
             limits.change_body_bytes,
         ));
+        // One budget for all listeners (T04 §4.13), from the configuration.
+        let conn_limits = listen::ConnLimits::new(
+            usize::try_from(limits.max_connections).unwrap_or(usize::MAX),
+            listen::IDLE_TIMEOUT,
+        );
         let mut bound = Vec::new();
         for (kind, path) in self.sockets() {
             let parent = path.parent().map(Path::to_owned);
             let listener = parent
                 .as_deref()
-                .map_or(Ok(()), |dir| {
-                    if dir.exists() {
-                        Ok(())
-                    } else {
-                        fs::create_dir_all(dir).and_then(|()| {
-                            fs::set_permissions(dir, fs::Permissions::from_mode(RUNTIME_MODE))
-                        })
-                    }
-                })
+                .map_or(Ok(()), |dir| create_dirs(dir, RUNTIME_MODE))
                 .map_err(|e| {
                     StartupFailure::new(
                         Step::Listeners,
@@ -875,12 +939,15 @@ impl Booted {
         for (kind, path, listener) in bound {
             let router = self.router(kind, &guard);
             let mut rx = rx.clone();
+            let conn_limits = Arc::clone(&conn_limits);
             tracing::info!(socket = %path.display(), ?kind, "listening");
             servers.spawn(async move {
                 let stop = async move {
                     let _ = rx.wait_for(|s| *s).await;
                 };
-                if let Err(error) = listen::serve_unix(listener, router, stop).await {
+                if let Err(error) =
+                    listen::serve_unix_limited(listener, router, stop, conn_limits).await
+                {
                     tracing::error!(%error, "listener failed");
                 }
             });

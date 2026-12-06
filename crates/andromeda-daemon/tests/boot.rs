@@ -250,6 +250,11 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(fs::metadata(&socket).unwrap().mode() & 0o777, 0o666);
+    // Created under umask 0077 with its explicit mode, so others reach the socket.
+    assert_eq!(
+        fs::metadata(socket.parent().unwrap()).unwrap().mode() & 0o777,
+        0o755
+    );
     let (status, who) = get(&socket, "/v2/whoami").await;
     assert_eq!(status, 200);
     assert_eq!(who["principal"], "kernel");
@@ -350,6 +355,10 @@ async fn a_bad_volume_is_refused_at_the_step_that_finds_it() {
     mode(&keys, 0o755);
     assert_failure(f.boot().await, 3, "kernel_permissions", 65);
     assert_eq!(f.failure_file().unwrap()["step"], 3);
+    assert_eq!(
+        fs::metadata(f.home().join("logs")).unwrap().mode() & 0o777,
+        0o750
+    );
     mode(&keys, 0o700);
 
     // Step 4: a schema this release does not know.
@@ -521,4 +530,33 @@ async fn a_crash_is_recovered_and_a_broken_ledger_refused() {
     let text = fs::read_to_string(&day).unwrap();
     fs::write(&day, text.replacen("\"requests\":1", "\"requests\":2", 1)).unwrap();
     assert_failure(f.boot().await, 6, "storage_unreadable", 65);
+}
+
+/// Re-review (#193): `keys/` missing entirely on a used volume (a factory
+/// reset or a state import, which never carry keys) gets a new key; a
+/// temporary key directory left by an interrupted start is removed and
+/// never mistaken for `keys/`.
+#[tokio::test]
+async fn a_missing_keys_directory_gets_a_new_key_and_leftovers_go() {
+    let f = fixture!();
+    let first = f.boot().await.unwrap();
+    let old = first.key.id.clone();
+    first.stop("test").await;
+    fs::remove_dir_all(f.kernel().join("keys")).unwrap();
+    // An interrupted start: the key was being written into a temporary
+    // directory that never got renamed.
+    let leftover = f.kernel().join(".keys.0000.tmp");
+    fs::create_dir(&leftover).unwrap();
+    mode(&leftover, 0o700);
+    let again = f.boot().await.unwrap();
+    assert!(again.key.generated);
+    assert_ne!(again.key.id, old);
+    assert!(!leftover.exists());
+    let key_file = f.kernel().join("keys").join(SIGNING_KEY_FILE);
+    assert_eq!(fs::metadata(&key_file).unwrap().mode() & 0o777, 0o600);
+    again.stop("test").await;
+    // The next start keeps it.
+    let third = f.boot().await.unwrap();
+    assert!(!third.key.generated);
+    third.stop("test").await;
 }
