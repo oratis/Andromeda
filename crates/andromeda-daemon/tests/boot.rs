@@ -1247,3 +1247,49 @@ async fn the_harness_never_runs_on_an_old_directory() {
     assert!(planted(&kernel));
     kernel.stop("test").await;
 }
+
+/// T04-12 (F07 §4.3): a safe-mode marker found at the start holds its
+/// service for step 13, and `/v2/health` reports `safe_mode` with it
+/// (F06 §3.2: after `stopped` and `audit_unwritable`, before `degraded`);
+/// a marker that cannot be read holds every critical service. Without
+/// one, nothing is held.
+#[tokio::test]
+async fn a_safe_mode_marker_at_start_holds_its_service() {
+    use andromeda_daemon::safe_mode::AtStart;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.held, AtStart::Normal);
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["safe_mode"]["active"], false);
+    kernel.stop("test").await;
+
+    let marker = f.kernel().join("safe-mode");
+    fs::write(
+        &marker,
+        r#"{"v":1,"entered_at":"2026-12-06T12:00:00Z","service":"lisa","reason":"crash_loop",
+            "restarts":5,"window_seconds":300,"last_exit":{"code":1,"signal":null},
+            "generation":1,"good":1,"auto_rollback":null}"#,
+    )
+    .unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.held, AtStart::Held(Some(vec!["lisa".into()])));
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "safe_mode");
+    assert_eq!(health["safe_mode"]["active"], true);
+    assert_eq!(health["safe_mode"]["service"], "lisa");
+    assert_eq!(health["safe_mode"]["since"], "2026-12-06T12:00:00Z");
+    kernel.stop("test").await;
+    assert!(marker.exists(), "the marker survives restarts");
+
+    fs::write(&marker, b"{ cut off").unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.held, AtStart::Held(None));
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "safe_mode");
+    assert!(health["safe_mode"]["service"].is_null());
+    kernel.stop("test").await;
+}

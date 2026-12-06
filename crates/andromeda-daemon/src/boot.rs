@@ -11,7 +11,8 @@
 //! fallback to `good`, recovery, factory updates), 10–11 (gateway and its
 //! token), 13 (supervisor) and 14 (scheduler) come with T07, T08, T05,
 //! T04-6 and T04-9; `daemon.started.data.pending_steps` lists them, so the
-//! audit says what this start did not do.
+//! audit says what this start did not do. After step 8 the safe-mode
+//! marker is read (T04-12): [`Booted::held`] is what step 13 must not start.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -131,6 +132,11 @@ pub struct Booted {
     models: Arc<andromeda_gateway::registry::CompiledModels>,
     pub started_at: DateTime<Utc>,
     pub stopped: Arc<AtomicBool>,
+    /// Safe mode (T04-12, F07 §4.3): the marker as loaded, kept current.
+    pub safe_mode: crate::safe_mode::SafeMode,
+    /// What step 13 must do about the marker found at this start: the
+    /// services it must not start (T04-12).
+    pub held: crate::safe_mode::AtStart,
     /// The executor service (T06), once boot step 7 has connected the
     /// helper. `None` until then: `/v2/exec` answers 503
     /// `sandbox_unavailable`.
@@ -219,10 +225,9 @@ async fn boot_locked(
     // secret store.
     let loaded = activate_generation(paths, now).and_then(|active| {
         let rules = load_rules(paths, active)?;
-        crate::secrets::open(paths, &config)
-            .map(|(store, models)| (active.generation, rules, store, models))
+        crate::secrets::open(paths, &config).map(|(store, models)| (active, rules, store, models))
     });
-    let (generation, rules, secrets, models) = match loaded {
+    let (active, rules, secrets, models) = match loaded {
         Ok(loaded) => loaded,
         Err(failure) => {
             stop(
@@ -235,6 +240,8 @@ async fn boot_locked(
             return Err(failure);
         }
     };
+    let generation = active.generation;
+    let (safe_mode, held) = safe_mode_at_start(paths, &storage, active).await;
     let rules = Arc::new(rules);
     let secrets = Arc::new(secrets);
     let models = Arc::new(models);
@@ -293,6 +300,8 @@ async fn boot_locked(
         session_service: Some(session_service),
         started_at: now,
         stopped,
+        safe_mode,
+        held,
         exec: None,
         _lock: lock,
     })
@@ -896,6 +905,36 @@ struct Active {
     good: Option<GenerationId>,
 }
 
+/// Safe mode at the start (T04-12, F07 §4.3): a marker found now holds
+/// its service at step 13, unless the rollback to `good` it allows
+/// recovers. The rollback comes with T08-11; until then the marker holds.
+/// A marker that cannot be handled holds every critical service.
+async fn safe_mode_at_start(
+    paths: &Paths,
+    storage: &Storage,
+    active: Active,
+) -> (crate::safe_mode::SafeMode, crate::safe_mode::AtStart) {
+    use crate::safe_mode::{AtStart, Generations, NoRollback, SafeMode};
+    let safe_mode = SafeMode::load(
+        paths.safe_mode_file(),
+        Arc::new(storage.audit.clone()) as Arc<dyn crate::supervisor::ServiceAudit>,
+    );
+    let held = safe_mode
+        .at_start(
+            Generations {
+                current: active.generation,
+                good: active.good,
+            },
+            &NoRollback,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "safe mode at start: holding every critical service");
+            AtStart::Held(None)
+        });
+    (safe_mode, held)
+}
+
 /// The operator's fix when the current generation is unusable. This build
 /// never falls back to `good` (T04 §4.3 status), so while a different good
 /// generation may still work the fix is to roll back to it, never a reset
@@ -1074,6 +1113,7 @@ struct HealthState {
     stopped: Arc<AtomicBool>,
     writer: Writer,
     volume_schema: u32,
+    safe_mode: crate::safe_mode::SafeMode,
 }
 
 /// `GET /v2/health` (F06 §3.2), with what this build knows; the parts that
@@ -1082,13 +1122,17 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
     let now = Utc::now();
     let stopped = s.stopped.load(Ordering::SeqCst);
     let writable = s.writer.failure().is_none();
+    let safe_mode = s.safe_mode.health();
+    // F06 §3.2: the first that holds.
     let status = if stopped {
         "stopped"
-    } else if writable {
+    } else if !writable {
+        "audit_unwritable"
+    } else if safe_mode.active {
+        "safe_mode"
+    } else {
         // No posture yet (step 7): the kernel cannot vouch for isolation.
         "degraded"
-    } else {
-        "audit_unwritable"
     };
     let tail = s
         .writer
@@ -1106,7 +1150,7 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
         "build": null,
         "image": null,
         "stopped": {"active": stopped, "since": null, "by": null},
-        "safe_mode": null,
+        "safe_mode": safe_mode,
         "generation": null,
         "approvals": null,
         "posture": null,
@@ -1135,6 +1179,7 @@ impl Booted {
             started_at: self.started_at,
             stopped: Arc::clone(&self.stopped),
             writer: self.writer.clone(),
+            safe_mode: self.safe_mode.clone(),
             volume_schema: match &self.volume {
                 VolumeStatus::Initialized { version } | VolumeStatus::Current { version } => {
                     *version
