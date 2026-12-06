@@ -685,3 +685,51 @@ fn the_view_survives_a_removed_ancestor() {
     let view = harness_view(&store, &layout).unwrap();
     assert_eq!(view.generation, g(3));
 }
+
+/// After cleanup (T08-15) removed a generation's parent, the history of an
+/// item starts at the oldest generation still there.
+#[test]
+fn the_view_survives_pruned_history() {
+    let (_dir, layout, store) = home();
+    ensure_active(&store, &layout, now()).unwrap();
+    for n in 2..=4 {
+        generation(
+            &store,
+            n,
+            vec![put(
+                &store,
+                Domain::Andromeda,
+                "schedules/daily.toml",
+                "same",
+                0o644,
+            )],
+        );
+    }
+    let lock = store.lock().unwrap();
+    let pruned = store
+        .prune(
+            &lock,
+            andromeda_harness::store::Retention {
+                keep: 1,
+                keep_days: 365,
+            },
+            now(),
+            &std::collections::BTreeSet::new(),
+        )
+        .unwrap();
+    drop(lock);
+    assert_eq!(pruned.generations, vec![g(2), g(3)]);
+    ensure_active(&store, &layout, now()).unwrap();
+    let view = harness_view(&store, &layout).unwrap();
+    let schedule = view
+        .components
+        .iter()
+        .find(|c| c.component == "schedules")
+        .unwrap()
+        .items[0]
+        .clone();
+    assert_eq!(
+        (schedule.since_generation, schedule.source),
+        (g(4), "change")
+    );
+}

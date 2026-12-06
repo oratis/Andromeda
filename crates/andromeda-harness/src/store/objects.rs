@@ -28,8 +28,9 @@ impl ObjectStore {
         self.dir.join(fan).join(rest)
     }
 
-    /// Store `bytes`, once: content already there and intact is kept. A
-    /// file at the name whose content does not match is replaced.
+    /// Store `bytes`, once: content already there and intact is kept (its
+    /// modification time renewed). A file at the name whose content does
+    /// not match is replaced.
     ///
     /// # Errors
     /// The object could not be written.
@@ -37,6 +38,11 @@ impl ObjectStore {
         let digest = Digest::of(bytes);
         let path = self.path(&digest);
         if self.get(&digest).is_ok() {
+            // Stored again: it is new to whoever stores it, so cleanup's
+            // grace (T08-15) starts over.
+            fs::File::open(&path)
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+                .map_err(StoreError::io(&path))?;
             return Ok(digest);
         }
         let fan = path.parent().unwrap_or(&self.dir);
