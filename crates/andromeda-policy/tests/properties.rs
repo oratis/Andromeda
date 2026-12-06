@@ -631,9 +631,10 @@ proptest! {
     }
 
     /// P3: without any one of its grants a session decides no call more
-    /// widely, for the sessions of `p3_session` only. Outside them an extra
-    /// grant can make a decision stricter:
-    /// `extra_grants_can_make_a_decision_stricter`.
+    /// widely, for the sessions of `p3_session` only, and not for a call a
+    /// spent grant budget denies. Outside them an extra grant can make a
+    /// decision stricter: `extra_grants_can_make_a_decision_stricter` and
+    /// `a_spent_grant_denies_where_no_grant_asks` (T02 §9 item 15).
     ///
     /// Half the time the grant removed is one an allow was charged to: the
     /// decision then has to choose another grant, or none.
@@ -647,6 +648,8 @@ proptest! {
         let f = build(&s);
         prop_assume!(!f.env.grants.is_empty());
         let was = verdict(&f, &a);
+        // Case (d), by design (§4.7 step 6): a spent budget denies.
+        prop_assume!(!codes(&was).contains(&"budget_exhausted"));
         let charged: Vec<usize> = (0..f.env.grants.len())
             .filter(|k| was.charges.iter().any(|c| c.grant == Some(f.env.grants[*k].id)))
             .collect();
@@ -941,16 +944,15 @@ fn p6_no_approval_turns_a_denial_into_an_allow() {
     );
 }
 
-/// A P3 counterexample inside P3's scope, found by `p3_removing_a_grant_never_widens`
-/// once its calls reached the budgeted grant (T02-8 review; `evaluate` is
-/// unchanged). The first write of the call spends the one use of grant 33,
-/// so the second write is `budget_exhausted` and the call is denied.
-/// Without grant 33 both writes are uncovered and the interactive template
-/// asks (`grant_required`): removing the grant widens Deny to Ask. Ignored
-/// until it is decided; `--ignored` reproduces it.
+/// T02 §9 item 15 (d), by design (§4.7 step 6): a unit whose covering
+/// grants have all spent their budget is denied (`budget_exhausted`), not
+/// asked about as if no grant covered it. So a spent grant is stricter
+/// than none: here the first write spends the one use of the budgeted
+/// pool grant, the second is denied; without that grant both writes are
+/// uncovered and the interactive template asks (`grant_required`). Found
+/// by the P3 deep run (T02-8 review); P3 leaves such calls out.
 #[test]
-#[ignore = "P3 counterexample in evaluate, reported for a decision"]
-fn p3_counterexample_a_spent_grant_denies_where_no_grant_asks() {
+fn a_spent_grant_denies_where_no_grant_asks() {
     let budgeted = pool().into_iter().find(|g| g.budget.is_some()).unwrap();
     for mode in [PermissionMode::Auto, PermissionMode::AskMutating] {
         let mut f = fixture();
@@ -958,6 +960,7 @@ fn p3_counterexample_a_spent_grant_denies_where_no_grant_asks() {
         f.env.grants = vec![budgeted.clone()];
         let call = [write("/workspace/a"), write("/workspace/x.txt")];
         let was = verdict(&f, &call);
+        assert_eq!(was.effect, Effect::Deny, "{mode:?}");
         assert!(
             codes(&was).contains(&"budget_exhausted"),
             "{:?}",
@@ -965,9 +968,8 @@ fn p3_counterexample_a_spent_grant_denies_where_no_grant_asks() {
         );
         f.env.grants.clear();
         let now = verdict(&f, &call);
-        if let Err(e) = not_wider(&was, &now, &f.env.grants) {
-            panic!("{mode:?}: {e}");
-        }
+        assert_eq!(now.effect, Effect::Ask, "{mode:?}");
+        assert!(codes(&now).contains(&"grant_required"), "{:?}", now.reasons);
     }
 }
 
