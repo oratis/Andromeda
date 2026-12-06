@@ -345,10 +345,20 @@ fn code() -> std::io::Result<String> {
     Ok(code)
 }
 
-/// Asks for a fresh code on the terminal; anything but that code, in any
-/// case, cancels. Input typed before the prompt is discarded first, so
-/// keys pressed ahead (or bytes a terminal answered with) cannot count.
+/// `resume`'s confirmation.
 fn confirmed(output: Output) -> Result<bool, CliError> {
+    code_confirmed(output, |code| Msg::Ops(OpsMsg::ResumePrompt { code }))
+}
+
+/// Asks for a fresh code on the terminal with `prompt(code)`; anything but
+/// that code, in any case, cancels. Input typed before the prompt is
+/// discarded first, so keys pressed ahead (or bytes a terminal answered
+/// with) cannot count (F04 §6.2.1, §6.2.3). Shared by `resume` and
+/// `approvals approve`.
+pub(super) fn code_confirmed(
+    output: Output,
+    prompt: impl FnOnce(String) -> Msg,
+) -> Result<bool, CliError> {
     let code =
         code().map_err(|error| CliError::runtime(format!("cannot read /dev/urandom: {error}")))?;
     let _ = rustix::termios::tcflush(
@@ -357,11 +367,7 @@ fn confirmed(output: Output) -> Result<bool, CliError> {
     );
     let mut stderr = std::io::stderr();
     // Even with --quiet: it is what is confirmed.
-    let _ = stderr.write_all(
-        output
-            .render(&Msg::Ops(OpsMsg::ResumePrompt { code: code.clone() }))
-            .as_bytes(),
-    );
+    let _ = stderr.write_all(output.render(&prompt(code.clone())).as_bytes());
     let _ = stderr.flush();
     let line = super::keys::read_stdin(64, true)
         .map_err(|error| CliError::runtime(format!("cannot read the answer: {error}")))?;

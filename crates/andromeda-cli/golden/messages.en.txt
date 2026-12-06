@@ -150,6 +150,52 @@
 [Ops::StillStopped] Still in emergency stop.
 [Ops::ResumeIncomplete] The emergency stop is lifted, but not every step finished: the lisa service did not start within 30 s. Check with `andromeda services list`.
 [Ops::BadService] That is not a service name; see `andromeda services list`.
+[Approvals::BadId] An approval ID, or at least its first 8 characters, is expected.
+[Approvals::NoSuchItem] No approval among the 200 newest starts with that ID.
+[Approvals::Ambiguous] That ID starts 2 approvals; give more of it.
+[Approvals::NoneListed] No approvals (pending).
+[Approvals::ListHeader] ID	KIND	RISK	TAINT	LEFT	SESSION	SUMMARY
+[Approvals::Yes] yes
+[Approvals::No] no
+[Approvals::ListFooter] 2 pending. Details: andromeda approvals show <ID>
+[Approvals::ListFooter] 0 pending. Details: andromeda approvals show <ID>
+[Approvals::WatchHeader] — updated 15:13:30 UTC —
+[Approvals::Title] Approval 0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11 · state pending · 08:41 left
+[Approvals::Title] Approval 0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11 · state approved
+[Approvals::Facts] kind call · risk L3 · session 7979a783 (interactive) · generation 17
+[Approvals::Facts] kind change · risk L2
+[Approvals::Tainted] TAINTED: this session read untrusted content — web https://example.com/post (15:01:12Z)
+[Approvals::Tainted] TAINTED: this session read untrusted content (sources not reported)
+[Approvals::Tainted] TAINTED: this session read untrusted content — web https://example.com/post (15:01:12Z) (and 3 more, not listed)
+[Approvals::Untrusted] The harness says (untrusted): git push origin main
+[Approvals::OperationsTitle] Files the change touches:
+[Approvals::ActionsTitle] Actions the kernel resolved:
+[Approvals::Reasons] Why it asks: needs_confirmation: github.com:443 is not on the allowlist
+[Approvals::Scopes] Scopes offered: once | session
+[Approvals::Tool] Tool: bash
+[Approvals::SessionGrants] --scope session would also allow, for the rest of this session: {"host":{"host":"github.com","match":"exact"},"port":443,"type":"network"}
+[Approvals::ConfirmsGrants] Approving also confirms this session's grants: later calls under them are not asked.
+[Approvals::Binds] Also bound by the digest: {"call":"7979a783-3202-4c37-81e0-5504bb5f6051","generation":17}
+[Approvals::Digest] Digest: sha256 9f2c41d7a0e35b1c…b7e1
+[Approvals::AskStats] This session was asked 3 times in the last 60 minutes, 1 denied.
+[Approvals::NotPending] This approval is no longer pending (it is expired); nothing was sent.
+[Approvals::NotThisDigest] The digest given is not this approval's; nothing was sent.
+[Approvals::DigestDiffers] The approval's digest does not match its actions as this CLI computes them; nothing was sent. Report this.
+[Approvals::CannotVerify] This CLI cannot check a change's digest yet, so it does not approve changes; approve it in the console. Denying works here.
+[Approvals::Approved] Approved (once). Audit seq 48231.
+[Approvals::Approved] Approved (session).
+[Approvals::Denied] Denied. Audit seq 48232.
+[Approvals::Denied] Denied.
+[Approvals::Replaced] The approval changed after it was shown (andromedad has another digest for it); look at it again.
+[Approvals::AgentSurface] andromedad refused: this terminal belongs to the agent's desktop (controlling tty /dev/pts/3 owned by agent). Decide from an operator's own terminal.
+[Approvals::NeedsDigest] Without a terminal, approve and deny need the whole ID and --digest (`andromeda approvals show --json <ID>` shows both); --yes does not stand in for them.
+[Approvals::HarnessContext] approve does not run where ANDROMEDA_SESSION is set: that is the harness's context, and andromedad refuses it too. Approve from an operator's terminal.
+[Approvals::ScopeNotOffered] That scope is not offered; this approval offers: once.
+[Approvals::CodePrompt] This session read untrusted content. Type K7Q2 to approve, or press Enter to cancel: 
+[Approvals::CodePrompt] Type K7Q2 to approve, or press Enter to cancel: 
+[Approvals::Cancelled] Nothing was decided.
+[Approvals::ReasonTooLong] The reason is longer than 500 characters.
+[Approvals::DenyPrompt] Press Enter to deny, or Ctrl-D to cancel: 
 [Exec::NotRun] The command did not run.
 [Exec::Invalid] the command cannot be sent to the executor: invalid or reserved environment variable name or value
 [Exec::Forwarded] sent SIGINT to the command; press Ctrl-C again to kill it
