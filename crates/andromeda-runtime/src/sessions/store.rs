@@ -101,6 +101,28 @@ pub fn op(id: SessionId, rec: SessionRec, ts: DateTime<Utc>) -> Append {
     })
 }
 
+/// The writer step for one record that follows its audit record in the
+/// same transaction: the record carries that audit record's sequence.
+#[must_use]
+pub fn op_after_audit(id: SessionId, rec: SessionRec, ts: DateTime<Utc>) -> Append {
+    Append::new(log_id(id), move |ctx| {
+        let audit = ctx
+            .earlier
+            .iter()
+            .rev()
+            .find(|a| a.log.0 == crate::audit::AUDIT_LOG)
+            .ok_or("no audit record precedes this session record")?;
+        serde_json::to_vec(&SessionLine {
+            v: 1,
+            seq: ctx.seq,
+            ts,
+            prev: ctx.prev.to_owned(),
+            rec: rec.with_audit_seq(audit.seq),
+        })
+        .map_err(|e| e.to_string())
+    })
+}
+
 /// `checkpoint.json` (T03 §4.3.3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

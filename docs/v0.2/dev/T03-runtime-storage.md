@@ -544,6 +544,25 @@ pub enum SessionError {
 `ApprovalRequest` 的字段与 T04 `NewApproval` 一一对应：`session`、`call`、`summary`（harness 的原文，界面标为“来自 agent 的说明”）、`details = {subject, actions_rendered}`、
 `digest`（T02 `Verdict.approval` 的摘要）、`risk`、`taint`、`ttl_seconds`（默认 900，§5）。
 
+**现状（T03-7 第一部分）**：[`sessions/service.rs`](../../../crates/andromeda-runtime/src/sessions/service.rs) 与 [`sessions/ports.rs`](../../../crates/andromeda-runtime/src/sessions/ports.rs)，
+测试在 [`tests/session_service.rs`](../../../crates/andromeda-runtime/tests/session_service.rs)（真实的卷、写者、审计与账本，签发器走 T02 `envelope_spec`）。
+`authorize`、`record_outcome`、`model_call`、`exec_started` 与执行器的 `CallStore` 适配随第二部分。与上文接口的差别：
+
+- `EnvelopeIssuer::issue` 返回 `Issued { envelope, allocation, lendings }`：子代理从父会话与各父授权划走的量（Q14 (b)）。`lendings` 把 T02 的 `GrantSpec.allocated_from` 对上签发器分配的子授权 ID，
+  只有签发器知道这个对应。`IssueRequest.parent` 为 `ParentUsage { envelope, usage, grant_usage, depth }`（父方用量含打开的子会话占着的划拨）。`verify_envelope` 返回 `bool`；`sign_grants` 随 T03-16。
+- `SessionService::start(dirs, writer, audit, usage, issuer, ctx, cfg, index, now)` 取代 `new(storage, …)`，在 `SessionDirs::recover` 与 `UsageStore::recover` 之后调用，
+  并按 §4.5 对账：子会话已不打开的划拨，已关闭的按其实际用量、损坏的按划拨量、从未存在的按账本里的量结算（`reconciled`）。各方法多一个 `now` 参数，便于测试。
+- **创建子代理**：父会话必须打开且由 harness 创建，请求方也必须是 harness；父会话在签发与划拨之间一直锁着，所以父方用量在两者之间不会变。
+  `allocate_if` 的检查再确认一次父会话与各父授权此刻仍够（调用计数 + 账本），不够返回 `ParentBudget`（429 `budget_exhausted`，`dimension = "parent_budget"`）。
+  划拨成功后才建目录、写 `opened`；写入失败时立即按 0 退回划拨（退不成的由下次启动对账）。子会话继承父会话的污点来源。会话上限把正在创建的会话也算进去。
+- **关闭**：先按深度从深到浅关闭全部打开的子孙（`parent_closed`，由 kernel 关闭），每个子代理关闭后按实际用量结算它的划拨，父方只承担用掉的部分；
+  再关闭本会话。关闭后立即写检查点、释放写者日志并把目录移到 `closed/`（§4.9.4 第 2 步只剩处理崩溃留下的目录）；之后到达的 `tainted` 经 `reopen_closed` 追加。
+  重复关闭返回原关闭信息（`cascade` 记在 `ClosedInfo` 里），`audit_seq` 为空。
+- **污点**：写入全部提交的来源（同步），已关闭的会话也接受；向上追加到每个仍打开的祖先（`via_child`）。
+- **载入**：首次使用或写者 epoch 变化后载入；epoch 变化时写者仍持有日志，用只校验的 `read_open` 重读。信封验签失败或授权超过 256 条时写 `session.closed{reason:"corrupt"}`、
+  `mark_corrupt`，之后 `GET` 返回 `SessionView::Corrupt { id }`。`children` 取自打开会话的索引，已关闭的子会话不列出。
+- **留给 T03-8**：重签带 `usage_carry` 时，子代理授权的新 ID 要接上它的划拨（结算时按搬移后的授权取用量）；`maintain` 的过期关闭用 `close(Principal::Kernel, …)`（原因 `expired`）。
+
 #### 4.7.3 错误到 HTTP 的映射
 
 | 错误 | HTTP | 码 |
@@ -553,7 +572,7 @@ pub enum SessionError {
 | `NotFound`、`CallNotFound`、`ParentUnavailable` | 404 | `not_found`（`details.reason` 区分） |
 | `CallConflict`、`OutcomeConflict` | 409 | `already_exists` |
 | `NoTemplate` | 422 | `posture_violation`（T02 §4.14 的约定） |
-| `TooManySessions`、`TooDeep` | 429 | `budget_exhausted`，`details = {"dimension":…,"limit":…}`，`dimension` 为 `"sessions"` 或 `"subagent_depth"`（暂用，§10 建议专用码） |
+| `TooManySessions`、`TooDeep`、`ParentBudget` | 429 | `budget_exhausted`，`details = {"dimension":…,"limit":…}`，`dimension` 为 `"sessions"`、`"subagent_depth"` 或 `"parent_budget"`（暂用，§10 建议专用码） |
 | `Store(WriterFailed / Io / Backpressure / Stopped)` | 503 | `storage_unavailable`（00 §4.4 已登记；T04 §4.12） |
 
 #### 4.7.4 离线接口（T10）

@@ -85,6 +85,8 @@ pub struct ClosedInfo {
     pub by: Principal,
     pub at: DateTime<Utc>,
     pub message: Option<String>,
+    /// Descendants closed with it (repeated by an idempotent close).
+    pub cascade: Vec<SessionId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +221,7 @@ impl SessionState {
                     by: c.by,
                     at,
                     message: c.message.clone(),
+                    cascade: c.cascade.clone(),
                 });
             }
         }

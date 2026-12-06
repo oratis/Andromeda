@@ -152,6 +152,20 @@ impl SessionRec {
             Self::Closed(r) => r.audit_seq,
         }
     }
+
+    /// The same record carrying `seq` as its audit record's sequence.
+    #[must_use]
+    pub fn with_audit_seq(mut self, seq: u64) -> Self {
+        match &mut self {
+            Self::Opened(r) => r.audit_seq = seq,
+            Self::Call(r) => r.decision.audit_seq = seq,
+            Self::Outcome(r) => r.audit_seq = seq,
+            Self::Tainted(r) => r.audit_seq = seq,
+            Self::Resigned(r) => r.audit_seq = seq,
+            Self::Closed(r) => r.audit_seq = seq,
+        }
+        self
+    }
 }
 
 /// One line of `events.jsonl`.
