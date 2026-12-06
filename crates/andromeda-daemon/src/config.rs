@@ -4,7 +4,7 @@
 //! never part of a generation, and a conversation cannot change it. Every
 //! table rejects unknown keys. Sections owned by other modules are carried as
 //! raw tables and validated by their owners when they are wired in (T05 for
-//! `[secrets]` and `[gateway]`, T06 for `[executor]`).
+//! `[secrets]`, at step 10, and `[gateway]`, here; T06 for `[executor]`).
 
 use std::fs::File;
 use std::io::Read as _;
@@ -543,6 +543,20 @@ impl DeploymentConfig {
         loopback("listen.gateway", &self.listen.gateway)
     }
 
+    /// `[gateway]` (T05 §4.6), checked: unknown keys, zero limits, a body
+    /// larger than the body memory, inconsistent timeouts.
+    ///
+    /// # Errors
+    /// The first violated rule, naming the key. Never after
+    /// [`DeploymentConfig::validate`] has succeeded.
+    pub fn gateway_settings(&self) -> Result<andromeda_gateway::GatewayConfig, String> {
+        let settings: andromeda_gateway::GatewayConfig = toml::Value::Table(self.gateway.clone())
+            .try_into()
+            .map_err(|e: toml::de::Error| format!("[gateway]: {}", e.message().trim()))?;
+        settings.validate().map_err(|e| format!("[gateway]: {e}"))?;
+        Ok(settings)
+    }
+
     /// The v0.1 TCP task listener, off unless explicitly configured.
     ///
     /// # Errors
@@ -570,6 +584,7 @@ impl DeploymentConfig {
         let paths = Paths::resolve(layout, &self.paths_config()).map_err(|e| e.to_string())?;
 
         self.validate_listeners(&paths)?;
+        self.gateway_settings()?;
         self.validate_posture()?;
         self.validate_numbers()?;
         self.validate_retention()?;

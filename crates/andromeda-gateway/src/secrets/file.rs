@@ -4,7 +4,9 @@
 //! kernel/secrets/                0700
 //! ├── meta/<name>.json           0600  metadata, never the value
 //! ├── values/<name>              0600  the raw value bytes, no newline
-//! └── gateway_tokens.json        0600  token hashes (T05-6)
+//! ├── gateway_tokens.json        0600  token hashes (T05-6)
+//! └── lisa_web_token             0600  LISA's web token, kept by andromedad
+//!                                      (T11 §4.2.3); not a secret of this store
 //! ```
 //!
 //! Metadata and value live in separate files so that listing, probing and

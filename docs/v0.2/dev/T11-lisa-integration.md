@@ -666,7 +666,8 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 现状（T11-10 的姿态部分，[`andromeda-env` 的 `decide.rs`](../../../crates/andromeda-env/src/decide.rs)）：`egress_control` 不是 `enforced` 时（协作式或没有，F02：没有 `NET_ADMIN`），
 T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA_TRUSTS_LOOPBACK` 为真。这个常量对应固定的 LISA：v0.34.0 信任回环（F15）。测试读 `lisa.lock.toml`，
 固定版本一变就失败，要求重新判断；`desktop_view = true`（满足 LD1–LD3）时常量必须为假。`andromeda doctor` 据此标红随 T10-6 的姿态检查（#245）。
-`lisa_web_token` 的首次生成在 `andromedad` 的启动序列里，随 Track A 的边界说明之后接入。
+`lisa_web_token` 由 `andromedad` 在第一次拉起 `lisa` 之前生成（T04 §4.3 第 11 步现状）：`kernel/secrets/lisa_web_token`，64 个小写十六进制字符，0600，重启后不变，损坏时不覆盖而是拒绝那次启动。
+它不在 T05 的密钥库里，所以会话记录的密钥扫描（T03 §4.13）不覆盖它。
 
 **M1 出口要求（Q3，2026-12-04 已确认）。** 验收目标是本次发布的 Linux CLI 镜像。G-S1 必须提供下列至少一条实测证据。
 
