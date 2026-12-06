@@ -971,6 +971,103 @@ fn a_reissue_continues_the_grants_for_the_same_resources() {
     assert_eq!(model.continues, None);
 }
 
+/// T03 §4.9.3 step 2: a re-issue continues a grant whose resource the
+/// posture or the model routes narrowed (`scoped` rewrites an exec grant's
+/// network and a model grant's selectors), so an automatic tightening does
+/// not start a budgeted grant's usage again; a resource made wider starts
+/// a new grant, since a confirmation of the old one does not cover it.
+#[test]
+fn a_reissue_continues_a_grant_the_posture_or_the_routes_narrowed() {
+    let text = TEMPLATES
+        .replacen(
+            "schema = 1",
+            r#"
+schema = 1
+[grant_set.exec_full]
+resources = [{type="exec", programs="any", cwd_roots=["${workspace}"], network="full"}]
+budget = {uses=5}
+"#,
+            1,
+        )
+        .replace(r#""harness_all"]"#, r#""harness_all", "exec_full"]"#);
+    let rules = rules(BUILTIN, &text);
+    let origin = SessionOrigin::Interactive;
+    let (disposable, personal) = (
+        posture(PostureKind::Disposable),
+        posture(PostureKind::Personal),
+    );
+    let both = [("local".parse().unwrap(), vec!["big".into(), "small".into()])];
+    let one = [("local".parse().unwrap(), vec!["small".into()])];
+    let exec = |spec: &andromeda_policy::EnvelopeSpec| {
+        spec.grants
+            .iter()
+            .find(|g| g.budget.as_ref().and_then(|b| b.uses) == Some(5))
+            .cloned()
+            .unwrap()
+    };
+    let model = |spec: &andromeda_policy::EnvelopeSpec| {
+        spec.grants
+            .iter()
+            .find(|g| matches!(g.resource, Resource::Model { .. }))
+            .cloned()
+            .unwrap()
+    };
+    let id_of = |env: &Envelope, spec: &andromeda_policy::GrantSpec| {
+        env.grants
+            .iter()
+            .find(|g| g.resource == spec.resource)
+            .unwrap()
+            .id
+    };
+    let first = envelope_spec(&rules, &request(&origin, &disposable, &both)).unwrap();
+    assert!(matches!(
+        exec(&first).resource,
+        Resource::Exec {
+            network: andromeda_core::NetworkNeed::Full,
+            ..
+        }
+    ));
+    let old = issue_from_spec(&first, &origin, &disposable);
+
+    // Personal: the exec ceiling is `allowlist`; one model route is gone.
+    let narrowed = envelope_spec(
+        &rules,
+        &EnvelopeRequest {
+            replaces: Some(&old),
+            ..request(&origin, &personal, &one)
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        exec(&narrowed).resource,
+        Resource::Exec {
+            network: andromeda_core::NetworkNeed::Allowlist,
+            ..
+        }
+    ));
+    assert_eq!(exec(&narrowed).continues, Some(id_of(&old, &exec(&first))));
+    assert!(
+        matches!(&model(&narrowed).resource, Resource::Model { models, .. } if models == &["small"])
+    );
+    assert_eq!(
+        model(&narrowed).continues,
+        Some(id_of(&old, &model(&first)))
+    );
+
+    // And back: wider again, so new grants.
+    let old = issue_from_spec(&narrowed, &origin, &personal);
+    let wider = envelope_spec(
+        &rules,
+        &EnvelopeRequest {
+            replaces: Some(&old),
+            ..request(&origin, &disposable, &both)
+        },
+    )
+    .unwrap();
+    assert_eq!(exec(&wider).continues, None);
+    assert_eq!(model(&wider).continues, None);
+}
+
 /// T03 §4.9.3 step 5 (Q14 (b), T02 §4.5): a subagent's re-issue keeps
 /// what it was lent: its budget and its finite copies' are the replaced
 /// envelope's (no more than the template's or the parent grant's now),

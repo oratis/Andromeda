@@ -291,7 +291,7 @@ pub struct SessionState {
 | `session.created` | `origin`（种类名）、`parent`、`mode`、`envelope`（信封 ID）、`grants`（条数）、`expires_at`、`rules_digest`、`posture_digest`、`client_ref`、`inherited_taint`（条数）、`allocation`（子代理从父会话划走的量，Q14 (b)） |
 | `session.tainted` | `sources[]`、`via_child`、`total_sources`、`dropped` |
 | `session.closed` | `reason`、`by`、`cascade[]` |
-| `session.resigned`（待注册，§10） | `reason`、`old_envelope`、`new_envelope`、`grants`（条数）；另加重签时的 `generation` 与 `posture_digest` |
+| `session.resigned` | `reason`、`old_envelope`、`new_envelope`、`grants`（条数）；另加重签时的 `generation` 与 `posture_digest` |
 | `call.authorized` | `effect`、`risk`、`reason_codes[]`、`tool`、`action_kinds[]`、`envelope`、`input_digest`、`approval`、`durability` |
 | `call.outcome` | `status`、`authorized`、`duration_ms`、`exit_code`、`evidence_count`、`output_bytes` |
 | `volume.migrated` | 见 §4.2 |
@@ -1006,6 +1006,8 @@ LISA 钩子            T04 api            SessionService                    T02 
 2. **用量随授权迁移**：对每条新的 `Generation` 来源授权，若旧信封里有 `resource` 规范化 JSON 相同的授权，则把其 `grant_usage` 与 `confirmed` 转过去，
    记入 `usage_carry`。否则一次自动生效的 Ring 2 变更就能触发重签、清零按授权计的预算。
    **实现与此不同（T03-8 第三部分）**：新授权直接沿用旧授权的 ID（T02 `GrantSpec.continues`，签发器重新签名），用量、确认、账本行与划拨都留在原 ID 上，`usage_carry` 写空表。
+   “相同”放宽为“相同或更窄”：先配 `resource` 相同的旧授权，再配被姿态或路由收窄的（exec 授权的网络上限变窄、模型授权的选择器变少，其余字段相同），
+   否则姿态 kind 变化收窄 `exec_max_network`、或代际去掉一条模型路由，都会让该授权换新 ID、用量清零。更宽的资源换新 ID：旧的确认不覆盖它（#308 评审）。
    这样运行中的预留（模型调用、执行的上界）结算到同一 ID，划拨的退款也不需要沿映射链合计。
 3. 追加 `resigned`（同步），写 `session.resigned`。
 4. `issue` 返回 `NoTemplate`（如姿态变为 `personal` 而该来源没有模板）→ 以 `resign_failed` 关闭会话，本次判定为 `Deny envelope_stale`。
@@ -1019,13 +1021,23 @@ LISA 钩子            T04 api            SessionService                    T02 
 
 - **触发**：`authorize` 第 ② 步，以及 `model_call`（与上文不同：否则只做模型调用的会话在代际变化后每次都被拒 `envelope_stale`，直到下一次工具调用）。此刻无效的信封（未生效或已过期）不重签，T02 照旧判 `envelope_expired`。
 - **签发**：`IssueRequest.replaces` 为旧信封，`requested_mode` 为旧信封的模式，`not_after` 为旧的到期时间，`carry_grants` 为旧信封里来源为 `Approval` / `Operator` 且未过期的授权。
-  T02 `EnvelopeRequest.replaces` 让 `envelope_spec` 为每条授权标出它接续的旧 `Generation` 授权（`GrantSpec.continues`，同一资源，每条旧授权至多接续一次），签发器沿用其 ID。
+  T02 `EnvelopeRequest.replaces` 让 `envelope_spec` 为每条授权标出它接续的旧 `Generation` 授权（`GrantSpec.continues`，同一资源或被姿态、路由收窄的资源，每条旧授权至多接续一次），签发器沿用其 ID。
 - **子代理**：先把父会话（必要时连同更上层）重签为当前，再签子代理，所以 T02 对父信封“须为当前代际与姿态”的检查照常成立。锁只向上取：持子会话的锁再取父会话的锁，没有任何路径持父锁再等子锁。
   T02 对重签的子代理：会话预算取旧信封的值与父模板此刻的值的较小者；旧子信封里有限的复制授权保留旧预算，并与父授权此刻的预算取较小者；旧子信封里没有或不限额、此刻有限的复制授权不复制；
   `allocation` 为零、`allocated_from` 为空，不写新的 `allocate`。
 - **失败**：`NoTemplate`、`TooDeep` → 本次 `Deny envelope_stale`（只写审计），会话连同子孙以 `resign_failed` 关闭（`model_call` 同样关闭并拒绝）；
-  父会话不可用（`InvalidParent`，例如正在关闭）→ 只拒绝，不关闭（父会话的关闭会级联）；签名失败 → 503。
+  子代理先调用、而父会话（或更上层）自己的重签被拒时，关闭的是被拒的那个祖先（`resign_failed`），在放开全部会话锁之后关闭，级联到发起调用的子代理（#308 评审：
+  原先只拒绝子代理，祖先要等它自己的下一次调用、闲置关闭或到期才关闭，子代理在此之前每次调用都被拒）；
+  父会话已不打开或此刻无效（`InvalidParent`，例如正在关闭或已到期）→ 只拒绝，不关闭（父会话的关闭会级联）；签名失败 → 503。
 - **记录**：`resigned` 同步写入，审计 `session.resigned`（§4.4.1）。`GET` 仍不触发重签，只显示 `envelope_current`。
+  重签可能让信封更早到期（代际缩短了模板的 TTL），内存索引里 `maintain` 读的到期时间随之更新，会话在新的到期时间被关闭（#308 评审）。
+- **已放行的调用不受重签影响**：① 的重放在 ② 之前返回存下的 Allow；执行器查询已放行的 `Execute` 时也不看信封是否已重签，只拿到判定时的 `generation` 与 `posture_digest`。
+  所以姿态收紧拦不住已放行、还没开始的 `Execute`（重签之前即如此）。
+- **测试**：除上文的测试外，#308 评审补了对抗性测试：子代理先调用而根会话不能重签（`a_subagent_calling_first_closes_the_root_that_cannot_be_reissued`）；
+  收紧生效（模板去掉授权、预算变小、姿态 kind 由 disposable 变为 personal，`a_reissue_takes_what_the_generation_or_posture_tightens`）；
+  污点保留、旧信封下批准的审批过时（`a_reissue_keeps_the_taint_and_an_earlier_approval_goes_stale`）；重启后重签的信封验签通过、确认仍有效
+  （`a_reissued_envelope_loads_after_a_restart_with_its_confirmations`）；到期时间提前后按新时间关闭（`maintain_expires_a_session_at_its_reissued_end`）；
+  T02 的收窄沿用（`templates.rs` 的 `a_reissue_continues_a_grant_the_posture_or_the_routes_narrowed`）。G1 的崩溃测试与性质测试 P7 随 T03-12（§7）。
 
 #### 4.9.4 过期与清理（`maintain`，每 60 秒）
 

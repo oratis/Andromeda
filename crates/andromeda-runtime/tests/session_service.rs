@@ -44,6 +44,29 @@ fn rules() -> RuleSet {
 
 /// The factory rules, less the envelope template for `(origin, posture)`.
 fn rules_without(template: Option<(&str, &str)>) -> RuleSet {
+    rules_edited(|name, text| {
+        let Some((origin, posture)) = template else {
+            return text;
+        };
+        let blocks: Vec<&str> = text.split("\n[[template]]").collect();
+        let kept: Vec<&str> = blocks
+            .iter()
+            .filter(|b| {
+                !(b.contains(&format!("origin = \"{origin}\""))
+                    && b.contains(&format!("posture = \"{posture}\"")))
+            })
+            .copied()
+            .collect();
+        if name == "40-templates.toml" {
+            assert_eq!(kept.len() + 1, blocks.len(), "one template dropped");
+        }
+        kept.join("\n[[template]]")
+    })
+}
+
+/// The factory rules, each file's text passed through `edit(name, text)`:
+/// what a new generation changes.
+fn rules_edited(edit: impl Fn(&str, String) -> String) -> RuleSet {
     let vars = PathVars {
         andromeda_home: "/vol".into(),
         workspace: "/workspace".into(),
@@ -59,25 +82,7 @@ fn rules_without(template: Option<(&str, &str)>) -> RuleSet {
         "50-confirm.toml",
     ]
     .iter()
-    .map(|n| {
-        let mut text = read(&format!("defaults/{n}"));
-        if let Some((origin, posture)) = template {
-            let blocks: Vec<&str> = text.split("\n[[template]]").collect();
-            let kept: Vec<&str> = blocks
-                .iter()
-                .filter(|b| {
-                    !(b.contains(&format!("origin = \"{origin}\""))
-                        && b.contains(&format!("posture = \"{posture}\"")))
-                })
-                .copied()
-                .collect();
-            if *n == "40-templates.toml" {
-                assert_eq!(kept.len() + 1, blocks.len(), "one template dropped");
-            }
-            text = kept.join("\n[[template]]");
-        }
-        ((*n).to_owned(), text)
-    })
+    .map(|n| ((*n).to_owned(), edit(n, read(&format!("defaults/{n}")))))
     .collect();
     let builtin = read("builtin.toml");
     let sources: Vec<RuleSource<'_>> = texts
@@ -93,6 +98,27 @@ fn rules_without(template: Option<(&str, &str)>) -> RuleSet {
         &vars,
     )
     .unwrap()
+}
+
+/// The interactive template under a disposable posture, edited by `f`
+/// (the first template in `40-templates.toml`).
+fn interactive_disposable(f: impl Fn(&str) -> String) -> RuleSet {
+    rules_edited(|name, text| {
+        if name != "40-templates.toml" {
+            return text;
+        }
+        let mut blocks: Vec<String> = text.split("\n[[template]]").map(str::to_owned).collect();
+        let at = blocks
+            .iter()
+            .position(|b| {
+                b.contains(r#"origin = "interactive""#) && b.contains(r#"posture = "disposable""#)
+            })
+            .unwrap();
+        let edited = f(&blocks[at]);
+        assert_ne!(edited, blocks[at], "the edit changes the template");
+        blocks[at] = edited;
+        blocks.join("\n[[template]]")
+    })
 }
 
 fn posture(kind: &str) -> Posture {
@@ -157,6 +183,9 @@ struct Issuer {
     ring: Keyring,
     /// `sign_grants` fails (a signing failure).
     fail_sign: std::sync::atomic::AtomicBool,
+    /// A resource each new root session also gets from the operator (a
+    /// grant a re-issue carries as signed, T03 §4.9.3).
+    operator: Option<serde_json::Value>,
 }
 
 impl Issuer {
@@ -168,7 +197,14 @@ impl Issuer {
             key,
             ring,
             fail_sign: std::sync::atomic::AtomicBool::new(false),
+            operator: None,
         })
+    }
+
+    fn with_operator_grant(seed: u8, resource: serde_json::Value) -> Arc<Self> {
+        let mut issuer = Arc::into_inner(Self::new(seed)).unwrap();
+        issuer.operator = Some(resource);
+        Arc::new(issuer)
     }
 }
 
@@ -226,6 +262,20 @@ impl EnvelopeIssuer for Issuer {
             })
             .collect();
         grants.extend(req.carry_grants.iter().cloned());
+        if let Some(resource) = self
+            .operator
+            .as_ref()
+            .filter(|_| req.replaces.is_none() && req.parent.is_none())
+        {
+            let mut grant: Grant = serde_json::from_value(json!({
+                "id": CapabilityId::new(), "resource": resource, "issued_to": "harness",
+                "session": req.session, "issued_at": req.now, "expires_at": null,
+                "confirmation": "never", "budget": null, "source": {"from":"operator"},
+                "signature": placeholder}))
+            .unwrap();
+            grant.signature = sign(&self.key, &grant).unwrap();
+            grants.push(grant);
+        }
         let expires_at = req
             .not_after
             .map_or(spec.expires_at, |n| spec.expires_at.min(n));
@@ -4453,6 +4503,354 @@ async fn a_subagent_is_reissued_after_its_parent_and_keeps_its_share() {
     let strict = k.view(strict).await;
     assert!(strict.envelope_current);
     assert_eq!(strict.mode, andromeda_core::PermissionMode::ReadOnly);
+    k.stop().await;
+}
+
+/// The posture of `kind` in the snapshot (a posture change).
+fn set_posture(s: &mut ContextSnapshot, kind: &str) {
+    let p = posture(kind);
+    s.posture_digest = p.digest().unwrap();
+    s.posture = Arc::new(p);
+}
+
+/// Review of #308 (T03 §4.9.3 step 4): a subagent that calls first after
+/// a generation removed its root's template finds its root's re-issue
+/// refused: the root is closed `resign_failed` and the close cascades to
+/// the subagent, which is refused `envelope_stale`. Before, only the
+/// subagent was refused, at every call, while the root stayed open. A
+/// subagent's model call does the same.
+#[tokio::test]
+async fn a_subagent_calling_first_closes_the_root_that_cannot_be_reissued() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let root = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(root)).await.unwrap();
+    let grandchild = k.create(sub(child)).await.unwrap();
+    let other = k.create(SessionOrigin::Interactive).await.unwrap();
+    let other_child = k.create(sub(other)).await.unwrap();
+    k.ctx.change(|s| {
+        s.generation = generation(2);
+        s.rules = Arc::new(rules_without(Some(("interactive", "disposable"))));
+    });
+    let d = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            grandchild,
+            request(CallId::new(), json!([execute(&["test"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (d.effect, codes(&d)),
+        (Effect::Deny, vec!["envelope_stale".to_owned()])
+    );
+    let closed = k.view(root).await.closed.unwrap();
+    assert_eq!(closed.reason, CloseReason::ResignFailed);
+    assert_eq!(
+        closed.cascade.iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([&child, &grandchild])
+    );
+    for id in [child, grandchild] {
+        assert_eq!(
+            k.view(id).await.closed.unwrap().reason,
+            CloseReason::ParentClosed
+        );
+    }
+    // Refused before anything was re-issued on the way up.
+    for id in [root, child, grandchild] {
+        assert_eq!(
+            resigned(&k, &vol, id).await,
+            Vec::<serde_json::Value>::new()
+        );
+    }
+
+    let refused = k
+        .svc
+        .model_call(
+            other_child,
+            &"local".parse().unwrap(),
+            "small",
+            Usage::default(),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(refused, ModelCallGrant::Denied(_)), "{refused:?}");
+    assert_eq!(
+        k.view(other).await.closed.unwrap().reason,
+        CloseReason::ResignFailed
+    );
+    assert_eq!(
+        k.view(other_child).await.closed.unwrap().reason,
+        CloseReason::ParentClosed
+    );
+    k.stop().await;
+}
+
+/// Review of #308 (T03 §4.9.3, 00 §8): a re-issue takes what the new
+/// generation or posture tightens. A grant the template dropped is gone,
+/// a smaller template budget refuses the next call, and a posture kind
+/// from disposable to personal gives the stricter mode and the narrower
+/// exec grant (which keeps its ID: it narrows the old one, T02 `continued`).
+#[tokio::test]
+async fn a_reissue_takes_what_the_generation_or_posture_tightens() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let ask = |id: SessionId| {
+        k.svc.authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), json!([execute(&["test"], "allowlist")])),
+            now(),
+        )
+    };
+    let is_exec = |g: &Grant| matches!(g.resource, andromeda_core::Resource::Exec { .. });
+    let mut ids = vec![];
+    for _ in 0..3 {
+        let id = k.create(SessionOrigin::Interactive).await.unwrap();
+        let d = ask(id).await.unwrap();
+        assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+        ids.push(id);
+    }
+    let [dropped, spent, personal] = ids[..] else {
+        unreachable!()
+    };
+    let exec_before = k
+        .view(personal)
+        .await
+        .envelope
+        .grants
+        .into_iter()
+        .find(|g| is_exec(g))
+        .unwrap();
+
+    // Generation 2: the template no longer grants `exec_workspace`.
+    k.ctx.change(|s| {
+        s.generation = generation(2);
+        s.rules = Arc::new(interactive_disposable(|t| {
+            t.replace(r#""exec_workspace", "#, "")
+        }));
+    });
+    let d = ask(dropped).await.unwrap();
+    assert_eq!(d.effect, Effect::Ask, "{:?}", d.reasons);
+    let v = k.view(dropped).await;
+    assert!(v.envelope_current);
+    assert!(!v.envelope.grants.iter().any(is_exec), "{:?}", v.envelope);
+
+    // Generation 3: a budget of one use, which the session has spent.
+    k.ctx.change(|s| {
+        s.generation = generation(3);
+        s.rules = Arc::new(interactive_disposable(|t| {
+            t.replacen("uses = 20000", "uses = 1", 1)
+        }));
+    });
+    let d = ask(spent).await.unwrap();
+    assert_eq!(
+        (d.effect, codes(&d)),
+        (Effect::Deny, vec!["budget_exhausted".to_owned()])
+    );
+    assert_eq!(k.view(spent).await.budget.uses, Some(1));
+
+    // The posture becomes personal: its template asks before mutating and
+    // lets exec reach the gateway only.
+    k.ctx.change(|s| set_posture(s, "personal"));
+    let d = ask(personal).await.unwrap();
+    assert_ne!(d.effect, Effect::Allow);
+    for code in ["mode_ask_mutating", "grant_required"] {
+        assert!(codes(&d).contains(&code.to_owned()), "{:?}", codes(&d));
+    }
+    let v = k.view(personal).await;
+    assert!(v.envelope_current);
+    assert_eq!(v.mode, andromeda_core::PermissionMode::AskMutating);
+    let exec: Vec<&Grant> = v.envelope.grants.iter().filter(|g| is_exec(g)).collect();
+    assert_eq!(exec.len(), 1);
+    assert!(matches!(
+        exec[0].resource,
+        andromeda_core::Resource::Exec {
+            network: andromeda_core::NetworkNeed::GatewayOnly,
+            ..
+        }
+    ));
+    assert_eq!(exec[0].id, exec_before.id, "narrowed: the same grant");
+    k.stop().await;
+}
+
+/// Review of #308 (00 §8): a re-issue never drops the taint, and an
+/// approval given under the old envelope is stale after it (its digest
+/// names the envelope, generation and posture, F04 §5.3): the retried
+/// call is asked again with a new item, `approval_stale`, and does not run
+/// on the old approval (F04-A10's pattern).
+#[tokio::test]
+async fn a_reissue_keeps_the_taint_and_an_earlier_approval_goes_stale() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let tainted = k.create(SessionOrigin::Interactive).await.unwrap();
+    taint_at(&k, tainted, "https://a.test/", now()).await;
+    let taint = k.view(tainted).await.taint;
+    assert_eq!(taint.sources.len(), 1);
+    let asked = k.create(SessionOrigin::Interactive).await.unwrap();
+    let call = CallId::new();
+    let req = || request(call, json!([network("api.example.com")]));
+    let first = k
+        .svc
+        .authorize(Principal::Harness, asked, req(), now())
+        .await
+        .unwrap();
+    assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
+    let approval = first.approval.unwrap();
+    k.approvals.decide(approval, ApprovalStatus::Approved);
+
+    k.ctx.change(|s| s.generation = generation(2));
+    let d = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            tainted,
+            request(CallId::new(), json!([execute(&["test"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    assert_eq!(resigned(&k, &vol, tainted).await.len(), 1);
+    let v = k.view(tainted).await;
+    assert!(v.envelope_current);
+    assert_eq!(v.taint, taint);
+
+    let again = k
+        .svc
+        .authorize(Principal::Harness, asked, req(), now())
+        .await
+        .unwrap();
+    assert_eq!(resigned(&k, &vol, asked).await.len(), 1);
+    assert_eq!(again.effect, Effect::Ask, "{:?}", again.reasons);
+    assert!(
+        codes(&again).contains(&"approval_stale".to_owned()),
+        "{:?}",
+        codes(&again)
+    );
+    assert_ne!(again.approval, Some(approval));
+    assert_eq!(k.approvals.asked(), 2);
+    assert_eq!(*k.approvals.consumed.lock().unwrap(), []);
+    k.stop().await;
+}
+
+/// Review of #308 (00 §8): a re-issued envelope, with grants that kept
+/// their IDs and the operator's grant carried as signed, passes the
+/// signature check a load does after a restart; the `once_per_session`
+/// confirmation given before the re-issue still holds, so the call is not
+/// asked again, and the session is not re-issued again.
+#[tokio::test]
+async fn a_reissued_envelope_loads_after_a_restart_with_its_confirmations() {
+    let vol = Volume {
+        posture: "personal",
+        ..Volume::new()
+    };
+    let issuer = || {
+        Issuer::with_operator_grant(
+            7,
+            json!({"type":"network","host":{"match":"exact","host":"ops.example.net"},"port":443}),
+        )
+    };
+    let k = vol.run(issuer(), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let operator = k
+        .view(id)
+        .await
+        .envelope
+        .grants
+        .iter()
+        .find(|g| g.source == andromeda_core::GrantSource::Operator)
+        .unwrap()
+        .id;
+    let github = |call| request(call, json!([network("github.com")]));
+    let call = CallId::new();
+    let first = k
+        .svc
+        .authorize(Principal::Harness, id, github(call), now())
+        .await
+        .unwrap();
+    assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
+    k.approvals
+        .decide(first.approval.unwrap(), ApprovalStatus::Approved);
+    let approved = k
+        .svc
+        .authorize(Principal::Harness, id, github(call), now())
+        .await
+        .unwrap();
+    assert_eq!(approved.effect, Effect::Allow, "{:?}", approved.reasons);
+    let before = k.view(id).await;
+    k.ctx.change(|s| s.generation = generation(2));
+    let d = k
+        .svc
+        .authorize(Principal::Harness, id, github(CallId::new()), now())
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    let after = k.view(id).await;
+    assert_ne!(after.envelope.id, before.envelope.id);
+    assert_eq!(grant_ids(&after), grant_ids(&before));
+    assert!(
+        after
+            .envelope
+            .grants
+            .iter()
+            .any(|g| g.id == operator && g.source == andromeda_core::GrantSource::Operator)
+    );
+    k.stop().await;
+
+    let k = vol.run(issuer(), SessionConfig::default()).await;
+    k.ctx.change(|s| s.generation = generation(2));
+    let loaded = k.view(id).await;
+    assert_eq!(loaded.envelope, after.envelope);
+    assert!(loaded.envelope_current);
+    let d = k
+        .svc
+        .authorize(Principal::Harness, id, github(CallId::new()), now())
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    assert_eq!(k.approvals.asked(), 0, "still confirmed: not asked again");
+    assert_eq!(resigned(&k, &vol, id).await.len(), 1, "not re-issued again");
+    k.stop().await;
+}
+
+/// Review of #308: a re-issue that ends the envelope sooner (a generation
+/// shortened the template's lifetime) moves the end `maintain` reads, so
+/// the session is closed `expired` then, not at the old end 12 hours on.
+#[tokio::test]
+async fn maintain_expires_a_session_at_its_reissued_end() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.ctx.change(|s| {
+        s.generation = generation(2);
+        s.rules = Arc::new(interactive_disposable(|t| {
+            t.replacen("ttl_seconds = 43200", "ttl_seconds = 600", 1)
+        }));
+    });
+    let d = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), json!([execute(&["test"], "none")])),
+            minutes(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    assert_eq!(k.view(id).await.envelope.expires_at, minutes(11));
+    let report = k.svc.maintain(minutes(10)).await.unwrap();
+    assert!(!report.expired.contains(&id), "{report:?}");
+    let report = k.svc.maintain(minutes(12)).await.unwrap();
+    assert!(report.expired.contains(&id), "{report:?}");
+    assert_eq!(
+        k.view(id).await.closed.unwrap().reason,
+        CloseReason::Expired
+    );
     k.stop().await;
 }
 
