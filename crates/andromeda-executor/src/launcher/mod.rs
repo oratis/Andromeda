@@ -11,6 +11,8 @@ pub mod spec;
 
 #[cfg(target_os = "linux")]
 pub mod landlock;
+#[cfg(target_os = "linux")]
+pub mod seccomp;
 
 #[cfg(target_os = "linux")]
 mod linux;

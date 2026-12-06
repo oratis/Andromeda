@@ -296,7 +296,6 @@ fn required_mechanisms_that_cannot_be_applied_fail_closed() {
     }
     for (landlock, seccomp, cgroup, step) in [
         (true, false, false, "landlock"),
-        (false, true, false, "seccomp"),
         (false, false, true, "cgroup"),
     ] {
         let mut request = request("true", &[]);
@@ -1166,14 +1165,14 @@ c "$P2" other"#;
     assert!(applied.landlock.net);
 }
 
-/// Installs a seccomp filter that makes `landlock_create_ruleset` (444 on
-/// `x86_64` and `aarch64`) fail with `ENOSYS`, as on a kernel without
-/// Landlock, then runs the launcher.
-const NO_LANDLOCK: &str = r#"
+/// Installs a seccomp filter that makes system call `argv[1]` fail with
+/// `ENOSYS`, as on a kernel without it, then runs `argv[2..]` (the
+/// launcher).
+const DENY_SYSCALL: &str = r#"
 import ctypes, os, struct, sys
 libc = ctypes.CDLL(None, use_errno=True)
 ins = lambda code, jt, jf, k: struct.pack("HBBI", code, jt, jf, k)
-prog = (ins(0x20, 0, 0, 0) + ins(0x15, 0, 1, 444)
+prog = (ins(0x20, 0, 0, 0) + ins(0x15, 0, 1, int(sys.argv[1]))
         + ins(0x06, 0, 0, 0x00050000 | 38) + ins(0x06, 0, 0, 0x7fff0000))
 buf = ctypes.create_string_buffer(prog, len(prog))
 class Fprog(ctypes.Structure):
@@ -1181,7 +1180,7 @@ class Fprog(ctypes.Structure):
 fprog = Fprog(len(prog) // 8, ctypes.addressof(buf))
 if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.prctl(22, 2, ctypes.byref(fprog), 0, 0) != 0:
     sys.exit("seccomp: %d" % ctypes.get_errno())
-os.execv(sys.argv[1], sys.argv[1:])
+os.execv(sys.argv[2], sys.argv[2:])
 "#;
 
 /// The #138 review, minor 3: `require.landlock` on a kernel where
@@ -1205,7 +1204,12 @@ fn a_required_landlock_on_a_kernel_without_it_fails_closed() {
     });
     let launch = {
         let _guard = serialized();
-        launch_locked(&spec, write_private, &["python3", "-c", NO_LANDLOCK])
+        // landlock_create_ruleset is 444 on x86_64 and aarch64.
+        launch_locked(
+            &spec,
+            write_private,
+            &["python3", "-c", DENY_SYSCALL, "444"],
+        )
     };
     assert_eq!(
         launch.output.status.code(),
@@ -1217,6 +1221,223 @@ fn a_required_landlock_on_a_kernel_without_it_fails_closed() {
     assert!(
         matches!(&launch.status[..], [StatusLine::Failed(f)]
             if f.step == "landlock" && f.message.contains("NotEnforced")),
+        "{:?}",
+        launch.status
+    );
+}
+
+/// Runs as the target and tries what the standard policy refuses, with the
+/// raw system calls (no tool in between that could fail for another
+/// reason). Every line is `<probe>:<result>`, the result `ok` or the errno
+/// name.
+const SECCOMP_PROBE: &str = r#"
+import ctypes, errno, os, subprocess, sys, threading
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+def res(r):
+    return "ok" if r >= 0 else errno.errorcode.get(ctypes.get_errno(), str(ctypes.get_errno()))
+def call(nr, *args):
+    ctypes.set_errno(0)
+    return res(libc.syscall(ctypes.c_long(nr), *[ctypes.c_long(a) for a in args]))
+env = os.environ
+for line in open("/proc/self/status"):
+    if line.startswith(("Seccomp:", "Seccomp_filters:")):
+        print(line.replace("\t", "").replace(" ", "").strip())
+# clone first: after unshare this process is itself in a new namespace.
+ctypes.set_errno(0)
+pid = libc.syscall(ctypes.c_long(int(env["NR_CLONE"])), ctypes.c_long(0x10000000 | 17), 0, 0, 0, 0)
+if pid == 0:
+    os._exit(0)
+if pid > 0:
+    os.waitpid(pid, 0)
+print("clone_newuser:" + res(pid))
+print("unshare_newuser:" + call(int(env["NR_UNSHARE"]), 0x10000000))
+print("clone3:" + call(435, 0, 0))
+done = []
+t = threading.Thread(target=lambda: done.append(1))
+t.start()
+t.join()
+print("thread:" + ("ok" if done else "failed"))
+ctypes.set_errno(0)
+print("tiocsti:" + res(libc.ioctl(0, 0x5412, ctypes.c_char_p(b"x"))))
+for family, kind in [(1, 1), (16, 2), (2, 1), (2, 2), (10, 1), (10, 2), (17, 3), (40, 1), (43, 1), (21, 5), (33, 2)]:
+    ctypes.set_errno(0)
+    print("socket:%d:%d:%s" % (family, kind, res(libc.socket(family, kind, 0))))
+for nr in filter(None, env.get("DENIED", "").split(",")):
+    print("denied:%s:%s" % (nr, call(int(nr), 0, 0, 0, 0, 0, 0)))
+if env.get("X32"):
+    code = "import ctypes; ctypes.CDLL(None).syscall(0x40000000 | 272, 0x10000000); print('alive')"
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    print("x32_unshare:" + ("killed_by_sigsys" if r.returncode == -31 else "returned:" + r.stdout.strip()))
+"#;
+
+struct Probe(String);
+
+impl Probe {
+    fn get(&self, name: &str) -> &str {
+        self.0
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+            .unwrap_or_else(|| panic!("no {name} in\n{}", self.0))
+    }
+
+    fn filters(&self) -> u32 {
+        self.get("Seccomp_filters").parse().unwrap()
+    }
+}
+
+fn seccomp_probe(inet: InetRule, require: bool, denied: bool) -> Probe {
+    use andromeda_executor::launcher::seccomp;
+    let mut request = request("python3", &["-c", SECCOMP_PROBE]);
+    for (name, nr) in [
+        ("NR_UNSHARE", libc::SYS_unshare),
+        ("NR_CLONE", libc::SYS_clone),
+    ] {
+        request.env.insert(name.into(), nr.to_string());
+    }
+    if denied {
+        let list: Vec<String> = seccomp::DENIED.iter().map(i64::to_string).collect();
+        request.env.insert("DENIED".into(), list.join(","));
+    }
+    if cfg!(target_arch = "x86_64") {
+        request.env.insert("X32".into(), "1".into());
+    }
+    request.require.seccomp = require;
+    let mut spec = spec(request);
+    spec.resolved.egress_tier = inet;
+    let launch = run_launcher(&spec);
+    assert!(
+        launch.output.status.success(),
+        "{:?} {}",
+        launch.status,
+        String::from_utf8_lossy(&launch.output.stderr)
+    );
+    if require {
+        let [StatusLine::Applied(applied)] = launch.status.as_slice() else {
+            panic!("{:?}", launch.status)
+        };
+        assert_eq!(
+            applied
+                .seccomp
+                .as_ref()
+                .map(|s| (s.policy.as_str(), s.inet)),
+            Some(("standard", inet))
+        );
+    }
+    Probe(stdout(&launch))
+}
+
+/// The #139 review, minors (a), (b), (d) and blocker 1: against a baseline
+/// that shows user namespaces would work here, the policy refuses
+/// `unshare(CLONE_NEWUSER)` and `clone(CLONE_NEWUSER)`, answers `clone3`
+/// with `ENOSYS` while threads still start (glibc falls back to `clone`),
+/// installs its filters, and on `x86_64` kills an x32 `unshare`.
+#[test]
+fn the_standard_seccomp_policy_and_its_inet_tiers() {
+    use andromeda_executor::launcher::seccomp::FILTERS;
+    if !as_root() {
+        return;
+    }
+    let baseline = seccomp_probe(InetRule::Allow, false, false);
+    // Without the filter, user namespaces work for the target: otherwise
+    // the refusals below would prove nothing.
+    assert_eq!(baseline.get("unshare_newuser"), "ok", "{}", baseline.0);
+    assert_eq!(baseline.get("clone_newuser"), "ok");
+    assert_eq!(baseline.get("clone3"), "EINVAL");
+    assert_eq!(baseline.get("socket:2:1"), "ok");
+    assert_eq!(baseline.get("socket:2:2"), "ok");
+    for inet in [InetRule::Allow, InetRule::DenyAll, InetRule::DenyDgramRaw] {
+        let probe = seccomp_probe(inet, true, false);
+        assert_eq!(probe.get("Seccomp"), "2");
+        assert_eq!(probe.filters(), baseline.filters() + FILTERS);
+        assert_eq!(probe.get("unshare_newuser"), "EPERM");
+        assert_eq!(probe.get("clone_newuser"), "EPERM");
+        assert_eq!(probe.get("clone3"), "ENOSYS");
+        assert_eq!(probe.get("thread"), "ok");
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(probe.get("x32_unshare"), "killed_by_sigsys");
+        }
+        let (tcp, udp) = (probe.get("socket:2:1"), probe.get("socket:2:2"));
+        let want = match inet {
+            InetRule::Allow => ("ok", "ok"),
+            InetRule::DenyAll => ("EPERM", "EPERM"),
+            InetRule::DenyDgramRaw => ("ok", "EPERM"),
+        };
+        assert_eq!((tcp, udp), want, "{inet:?}");
+    }
+}
+
+/// A13 (T06 §6) and the #139 review, blocker 2: under `deny_all` only
+/// `AF_UNIX` and `AF_NETLINK` sockets can be created; `AF_SMC`, whose TCP
+/// fallback seccomp never sees, is refused like `AF_PACKET`, `AF_VSOCK`
+/// and `AF_INET`. `deny_dgram_raw` is an allowlist too.
+#[test]
+fn only_local_socket_families_survive_deny_all() {
+    if !as_root() {
+        return;
+    }
+    let deny_all = seccomp_probe(InetRule::DenyAll, true, false);
+    assert_eq!(deny_all.get("socket:1:1"), "ok");
+    assert_eq!(deny_all.get("socket:16:2"), "ok");
+    for family in ["2:1", "2:2", "10:1", "17:3", "40:1", "43:1", "21:5", "33:2"] {
+        assert_eq!(
+            deny_all.get(&format!("socket:{family}")),
+            "EPERM",
+            "{family}"
+        );
+    }
+    let dgram = seccomp_probe(InetRule::DenyDgramRaw, true, false);
+    for family in ["17:3", "40:1", "43:1", "21:5", "33:2", "2:2", "10:2"] {
+        assert_eq!(dgram.get(&format!("socket:{family}")), "EPERM", "{family}");
+    }
+    assert_eq!(dgram.get("socket:2:1"), "ok");
+}
+
+/// The #139 review, minor (c): every call of the deny list (A7's `ptrace`
+/// and `process_vm_readv`, `io_uring_*`, `bpf`, `keyctl`, `mount`, …)
+/// returns `EPERM`, and so does `TIOCSTI` (A16).
+#[test]
+fn every_denied_call_is_refused_with_eperm() {
+    if !as_root() {
+        return;
+    }
+    let baseline = seccomp_probe(InetRule::Allow, false, false);
+    assert_eq!(baseline.get("tiocsti"), "ENOTTY");
+    let probe = seccomp_probe(InetRule::Allow, true, true);
+    assert_eq!(probe.get("tiocsti"), "EPERM");
+    for nr in andromeda_executor::launcher::seccomp::DENIED {
+        assert_eq!(probe.get(&format!("denied:{nr}")), "EPERM", "{nr}");
+    }
+}
+
+/// The #139 review, minor (e): a required seccomp that cannot be installed
+/// (here an outer filter makes `seccomp(2)` fail) exits 125 at step
+/// `seccomp` and never runs the target.
+#[test]
+fn a_required_seccomp_that_cannot_be_installed_fails_closed() {
+    if !as_root() {
+        return;
+    }
+    let mut request = request("sh", &["-c", "echo ran"]);
+    request.require.seccomp = true;
+    let launch = {
+        let _guard = serialized();
+        let nr = libc::SYS_seccomp.to_string();
+        launch_locked(
+            &spec(request),
+            write_private,
+            &["python3", "-c", DENY_SYSCALL, &nr],
+        )
+    };
+    assert_eq!(
+        launch.output.status.code(),
+        Some(125),
+        "{:?}",
+        launch.status
+    );
+    assert_eq!(stdout(&launch), "");
+    assert!(
+        matches!(&launch.status[..], [StatusLine::Failed(f)] if f.step == "seccomp"),
         "{:?}",
         launch.status
     );
