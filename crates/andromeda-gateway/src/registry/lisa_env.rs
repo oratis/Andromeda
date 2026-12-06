@@ -312,6 +312,41 @@ mod tests {
         }
     }
 
+    /// T11 §4.2.3 takes this environment as given: the gateway's set and
+    /// unset variables fit the `lisa` service's own environment (none
+    /// replaces a fixed variable, none is one LISA must never see), with
+    /// routes and without.
+    #[test]
+    fn the_environment_fits_the_lisa_service() {
+        let paths = andromeda_core::paths::Paths::for_layout(
+            &andromeda_core::paths::InstallLayout::LinuxFhs,
+        )
+        .unwrap();
+        let web_token = "0123456789abcdef".repeat(4);
+        for routes in [
+            "[routes]\nchat = { provider = \"anthropic\", model = \"claude-strong-1\" }\n\
+             triage = { provider = \"anthropic\", model = \"claude-small-1\" }\n\
+             [fallback]\nstrong = [{ provider = \"openai\", model = \"gpt-5\" }]\n",
+            "",
+        ] {
+            let env = LisaModelEnv::build(&models(routes), &gateway());
+            let set: Vec<(String, String)> = env
+                .resolve(TOKEN)
+                .pairs()
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect();
+            let service =
+                andromeda_lisa::launch::environment(&paths, &set, env.unset(), &web_token)
+                    .unwrap_or_else(|error| panic!("{routes:?}: {error}"));
+            for (key, value) in &set {
+                assert_eq!(service.get(key), Some(value), "{key}");
+            }
+            for key in env.unset() {
+                assert!(!service.contains_key(*key), "{key}");
+            }
+        }
+    }
+
     /// T05 §6 Golden: `LisaModelEnv`, with the token as a placeholder.
     #[test]
     fn the_environment_shape_is_locked() {

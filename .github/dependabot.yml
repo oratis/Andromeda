@@ -4,6 +4,11 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+  # The cargo-fuzz crate's own lockfile (T06-19); CI checks it --locked.
+  - package-ecosystem: cargo
+    directory: "/crates/andromeda-executor/fuzz"
+    schedule:
+      interval: weekly
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

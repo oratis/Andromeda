@@ -13,11 +13,30 @@ image="rust:1.100.1-trixie@sha256:b374c4920d0fe1b53f8f6159590c7c9cdfa1ed7e0c1528
 summary=$(mktemp)
 trap 'rm -f "$summary"' EXIT
 status=0
-docker run --rm \
+# T06-18: with ANDROMEDA_DOCKER_SYS_ADMIN=1 the container gets
+# CAP_SYS_ADMIN and no AppArmor profile (Docker's own denies mount), so the
+# apt channel's anchors are read-only in a mount namespace; without it,
+# the way most users run the image, they stay detection only. With
+# ANDROMEDA_DOCKER_SYS_ADMIN=fallback it gets CAP_SYS_ADMIN under Docker's
+# default AppArmor profile: the namespace selfcheck fails, the worker drops
+# CAP_SYS_ADMIN and the anchors stay detection only (#262 review). The
+# tests assert which.
+extra=()
+anchors=detection
+sys_admin=0
+case ${ANDROMEDA_DOCKER_SYS_ADMIN:-0} in
+  1) extra=(--cap-add SYS_ADMIN --security-opt apparmor=unconfined); anchors=read_only; sys_admin=1 ;;
+  fallback) extra=(--cap-add SYS_ADMIN); sys_admin=1 ;;
+  0) ;;
+  *) echo "ANDROMEDA_DOCKER_SYS_ADMIN=${ANDROMEDA_DOCKER_SYS_ADMIN}: expected 0, 1 or fallback" >&2; exit 2 ;;
+esac
+docker run --rm "${extra[@]}" \
   -v "$PWD":/src -w /src \
   -v "$summary":/summary \
   -e CARGO_PROFILE_DEV_DEBUG=0 \
   -e CARGO_TERM_COLOR=always \
+  -e ANDROMEDA_TEST_ANCHORS="$anchors" \
+  -e ANDROMEDA_TEST_SYS_ADMIN="$sys_admin" \
   "$image" bash -euo pipefail -c '
     for account in andromeda-test-kernel andromeda-test-harness andromeda-test-tool; do
       useradd --system --no-create-home --shell /usr/sbin/nologin "$account"

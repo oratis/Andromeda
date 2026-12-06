@@ -93,14 +93,21 @@ pub(super) fn through_executor(
             (session, call, action)
         }
         Some(value) => {
-            // The gate authorized the same argv in another directory.
+            // The gate authorized the same argv in another directory. The
+            // session is the claim's: never swapped here.
             let session = parse::<SessionId>(&value, "session");
-            self_authorize(client, session, command, cwd, "[unclaimed cwd] ")
+            self_authorize(client, session, None, command, cwd, "[unclaimed cwd] ")
         }
         None => {
             let session =
                 fallback_session(client).unwrap_or_else(|line| gate::fail(REFUSED, &line));
-            self_authorize(client, session, command, cwd, "[unhooked] ")
+            // A fallback session mapped from a client_ref is renewed once
+            // when it expired (T03-8); ANDROMEDA_SESSION is never swapped.
+            let renew = || fallback_session(client);
+            let renew = andromeda_session()
+                .is_none()
+                .then_some(&renew as &dyn Fn() -> Result<SessionId, String>);
+            self_authorize(client, session, renew, command, cwd, "[unhooked] ")
         }
     };
     run(client, session, call, &action)
@@ -170,12 +177,12 @@ fn to_value(action: &Action) -> Value {
 fn self_authorize(
     client: &Client,
     session: SessionId,
+    renew: Option<&dyn Fn() -> Result<SessionId, String>>,
     command: &Command,
     cwd: &Path,
     prefix: &str,
 ) -> (SessionId, CallId, Value) {
     let action = command.action(cwd).unwrap_or_else(|reason| refuse(&reason));
-    let call = CallId::new();
     // A bash command is described by its text; a program shim by its real
     // program and its argv, quoted as a shell would need it, so the human
     // sees exactly which words run and the digest cannot be shared by two
@@ -195,28 +202,22 @@ fn self_authorize(
             json!({"argv": argv}),
         ),
     };
-    let summary: String = format!("{prefix}{tool}: {text}")
+    let summary: String = crate::output::flatten(&format!("{prefix}{tool}: {text}"))
         .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                c
-            }
-        })
         .take(200)
         .collect();
     let request = CallRequest {
-        call,
+        call: CallId::new(),
         tool,
         actions: vec![action.clone()],
         summary,
         input_digest: gate::input_digest(&input),
     };
     let socket = std::path::PathBuf::from(client.target());
-    gate::authorize(client, &socket, session, &request, None)
-        .unwrap_or_else(|line| gate::fail(REFUSED, &line));
-    (session, call, to_value(&action))
+    let (session, request, _) =
+        gate::authorize_renewing(client, &socket, session, renew, request, None)
+            .unwrap_or_else(|line| gate::fail(REFUSED, &line));
+    (session, request.call, to_value(&action))
 }
 
 /// Streams the execution, forwarding output; exits with the command's code.
@@ -271,7 +272,9 @@ fn run(client: &Client, session: SessionId, call: CallId, action: &Value) -> ! {
                             .get(key)
                             .and_then(Value::as_str)
                             .map(|text| {
-                                text.chars().filter(|c| !c.is_control()).collect::<String>()
+                                text.chars()
+                                    .filter(|c| crate::output::shown_plainly(*c))
+                                    .collect::<String>()
                             })
                             .unwrap_or_default()
                     };
@@ -306,7 +309,10 @@ fn exec_refused(error: &crate::client::ClientError) -> String {
     match error {
         crate::client::ClientError::Http(failure) => {
             let clean = |text: &str| -> String {
-                text.chars().filter(|c| !c.is_control()).take(300).collect()
+                text.chars()
+                    .filter(|c| crate::output::shown_plainly(*c))
+                    .take(300)
+                    .collect()
             };
             format!(
                 "[andromeda] lisa-shim refused: the executor refused the command ({}): {}. Not \
@@ -320,7 +326,7 @@ fn exec_refused(error: &crate::client::ClientError) -> String {
 }
 
 /// Bytes of a `stdout`/`stderr` event: `data` (UTF-8) or `data_b64`.
-fn chunk(event: &Value) -> Option<Vec<u8>> {
+pub(crate) fn chunk(event: &Value) -> Option<Vec<u8>> {
     if let Some(text) = event.get("data").and_then(Value::as_str) {
         return Some(text.as_bytes().to_vec());
     }
@@ -330,7 +336,7 @@ fn chunk(event: &Value) -> Option<Vec<u8>> {
 /// The shell convention: the exit code (0–255), or 128 + the signal's
 /// number on this host (the executor runs on the same host). Anything else
 /// is 125, "outcome unknown".
-fn exit_code(event: &Value) -> i32 {
+pub(crate) fn exit_code(event: &Value) -> i32 {
     use signal_hook::consts as sig;
     if let Some(code) = event.get("exit_code").and_then(Value::as_i64) {
         return u8::try_from(code).map_or(125, i32::from);
