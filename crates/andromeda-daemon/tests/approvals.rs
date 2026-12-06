@@ -927,7 +927,9 @@ async fn cancellation_covers_approved_items_and_pending_ones_only() {
         .unwrap();
     // `cancel` refuses it: it is not pending.
     assert_eq!(
-        b.cancel(approved, "operator", now()).await.unwrap_err(),
+        b.cancel(approved, "operator", Principal::Operator, now())
+            .await
+            .unwrap_err(),
         ApprovalError::NotPending("approved")
     );
     let pending = asked(
@@ -961,11 +963,40 @@ async fn cancellation_covers_approved_items_and_pending_ones_only() {
         .unwrap(),
     );
     assert_eq!(
-        b.cancel(other, "operator", now()).await.unwrap().state,
+        b.cancel(other, "operator", Principal::Operator, now())
+            .await
+            .unwrap()
+            .state,
         State::Cancelled
     );
+    // #287 review: the record names who cancelled, not the kernel.
+    let last = audit.records.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        (last.kind, last.principal),
+        ("approval.cancelled", Principal::Operator)
+    );
+    // An item past its time is expired, not cancelled.
+    let late = asked(
+        b.request(
+            request(SessionId::new(), CallId::new(), &["d"], false),
+            now(),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        b.cancel(
+            late,
+            "operator",
+            Principal::Host,
+            now() + TimeDelta::hours(1)
+        )
+        .await,
+        Err(ApprovalError::NotPending("expired"))
+    );
     assert!(matches!(
-        b.cancel(ApprovalId::new(), "operator", now()).await,
+        b.cancel(ApprovalId::new(), "operator", Principal::Operator, now())
+            .await,
         Err(ApprovalError::NotFound(_))
     ));
 }
@@ -998,4 +1029,43 @@ async fn an_approvals_directory_open_to_others_is_refused() {
         .await
         .is_ok()
     );
+}
+
+/// #287 review: the broker reads the emergency stop itself, under its write
+/// lock, so an approval that waited for the lock does not land after a
+/// stop began, whatever the handler read before; a denial still does.
+#[tokio::test]
+async fn an_approval_that_waited_out_a_stop_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let flag = Arc::new(AtomicBool::new(false));
+    let b = ApprovalBroker::open(
+        BrokerConfig::new(tmp.path().join("approvals"), 256).with_stop_flag(Arc::clone(&flag)),
+        Arc::clone(&audit) as Arc<dyn ApprovalAudit>,
+        now(),
+    )
+    .await
+    .unwrap();
+    let id = asked(
+        b.request(
+            request(SessionId::new(), CallId::new(), &["a"], false),
+            now(),
+        )
+        .await
+        .unwrap(),
+    );
+    let digest = b.get(id).unwrap().digest;
+    flag.store(true, Ordering::SeqCst);
+    // The handler saw no stop (`Decide.stopped` is false).
+    assert_eq!(
+        b.decide(id, decide(Decision::Approve, &digest, None), now())
+            .await,
+        Err(ApprovalError::Stopped)
+    );
+    assert_eq!(b.get(id).unwrap().state, State::Pending);
+    let denied = b
+        .decide(id, decide(Decision::Deny, &digest, None), now())
+        .await
+        .unwrap();
+    assert_eq!(denied.state, State::Denied);
 }

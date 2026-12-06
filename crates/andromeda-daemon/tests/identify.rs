@@ -81,6 +81,7 @@ fn cred(uid: u32) -> PeerCred {
         uid,
         gid: uid,
         pid: Some(42),
+        pid_start: None,
     }
 }
 
@@ -532,6 +533,7 @@ fn the_peer_gid_never_makes_an_operator() {
         uid: 1003,
         gid: OPERATORS,
         pid: None,
+        pid_start: None,
     };
     assert_eq!(
         identify(ListenerKind::Control, Some(&as_group), &a),

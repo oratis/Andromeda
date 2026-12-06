@@ -76,6 +76,8 @@ struct Fixture {
     theirs: SessionId,
     stopped: Arc<AtomicBool>,
     origin: approvals_api::OriginCheck,
+    /// How often ownership was asked.
+    owns_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Fixture {
@@ -94,7 +96,8 @@ impl Fixture {
             mine: SessionId::new(),
             theirs: SessionId::new(),
             stopped: Arc::new(AtomicBool::new(false)),
-            origin: |_, _| None,
+            origin: |_, _, _| None,
+            owns_calls: Arc::default(),
         }
     }
 
@@ -110,9 +113,13 @@ impl Fixture {
 
     fn state(&self) -> ApprovalsState {
         let mine = self.mine;
+        let calls = Arc::clone(&self.owns_calls);
         ApprovalsState {
             broker: self.broker.clone(),
-            owns: Arc::new(move |id| id == mine),
+            owns: Arc::new(move |id| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                id == mine
+            }),
             stopped: Arc::clone(&self.stopped),
             agents: vec![951, 1000],
             origin: self.origin,
@@ -155,6 +162,7 @@ fn caller(principal: Principal, listener: ListenerKind) -> Caller {
         uid: Some(1001),
         listener,
         pid: Some(4242),
+        pid_start: None,
     }
 }
 
@@ -332,9 +340,17 @@ async fn the_list_filters_pages_and_counts() {
         )
         .await;
     assert_eq!(ids(&list), std::slice::from_ref(&other));
-    // The harness counts only its own.
-    let (_, list) = f.call(Principal::Harness, "GET", "/v2/approvals", "").await;
+    // The harness counts only its own; whose a session is, is asked once
+    // per session and request (#287 review), not once per item.
+    let before = f.owns_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let (_, list) = f
+        .call(Principal::Harness, "GET", "/v2/approvals?state=all", "")
+        .await;
     assert_eq!(list["counts"]["pending"], 4);
+    assert_eq!(
+        f.owns_calls.load(std::sync::atomic::Ordering::SeqCst) - before,
+        2
+    );
 
     // Pages of two, newest first, until no cursor.
     let mut seen = Vec::new();
@@ -524,7 +540,7 @@ async fn decisions_follow_the_steps_of_f04() {
     // From the agent's surface: refused with the evidence, and the item
     // stays pending. The host, and the operator on another listener, are
     // not checked.
-    f.origin = |pid, agents| {
+    f.origin = |pid, _, agents| {
         (pid == Some(4242) && agents == [951, 1000])
             .then(|| "controlling tty /dev/pts/3 owned by uid 1000".into())
     };
@@ -559,7 +575,7 @@ async fn decisions_follow_the_steps_of_f04() {
     assert_eq!(reply["approval"]["decided_by"]["principal"], "host");
     assert_eq!(reply["approval"]["decided_by"]["listener"], "host");
     // Decided: a second decision conflicts.
-    f.origin = |_, _| None;
+    f.origin = |_, _, _| None;
     let (status, reply) = f
         .call(Principal::Operator, "POST", &path, &approve(&digest))
         .await;
@@ -631,4 +647,122 @@ async fn cancellation_is_for_the_waiting_side() {
         (status, reply["error"].as_str()),
         (409, Some("revision_conflict"))
     );
+}
+
+/// #287 review: until `maintain` runs on a timer, an item past its time is
+/// expired before anyone is shown it: never listed or counted as pending,
+/// never cancelled, and its long poll ends as expired.
+#[tokio::test]
+async fn overdue_items_are_expired_not_pending() {
+    let f = Fixture::new().await;
+    let req = request(f.mine, &["push"]);
+    let id = match f
+        .broker
+        .request(req, Utc::now() - chrono::TimeDelta::hours(1))
+        .await
+        .unwrap()
+    {
+        Requested::Asked(id) => id.to_string(),
+        other @ Requested::Refused { .. } => panic!("{other:?}"),
+    };
+    let (_, list) = f
+        .call(Principal::Operator, "GET", "/v2/approvals", "")
+        .await;
+    assert_eq!(list["approvals"], json!([]));
+    assert_eq!(list["counts"]["pending"], 0);
+    let (_, list) = f
+        .call(
+            Principal::Operator,
+            "GET",
+            "/v2/approvals?state=expired",
+            "",
+        )
+        .await;
+    assert_eq!(ids(&list), std::slice::from_ref(&id));
+    let (status, reply) = f
+        .call(
+            Principal::Harness,
+            "POST",
+            &format!("/v2/approvals/{id}/cancel"),
+            "{}",
+        )
+        .await;
+    assert_eq!(
+        (status, reply["details"]["state"].as_str()),
+        (409, Some("expired"))
+    );
+    let at = std::time::Instant::now();
+    let (_, item) = f
+        .call(
+            Principal::Operator,
+            "GET",
+            &format!("/v2/approvals/{id}?wait_seconds=5"),
+            "",
+        )
+        .await;
+    assert_eq!(item["approval"]["state"], "expired");
+    assert!(at.elapsed() < Duration::from_secs(2));
+}
+
+/// 00 §8: every wire shape has its golden (#287 review). One decided item
+/// as each audience sees it, alone and in a list, and the list's envelope
+/// (ids and times replaced, as they differ on every run).
+#[tokio::test]
+async fn the_wire_shapes_are_golden() {
+    use andromeda_daemon::approvals::Approval;
+    use andromeda_daemon::approvals_api::{Audience, render};
+    let item: Approval = serde_json::from_value(json!({
+        "id": "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11", "rev": 52, "kind": "call", "state": "approved",
+        "session": "7979a783-3202-4c37-81e0-5504bb5f6049", "call": "c41d0e77-5b1a-4a8e-9f63-2b7f1d0a9e45",
+        "change": null, "generation": 17, "summary": "git push origin main",
+        "risk": "l3_external_side_effect", "reason_codes": ["needs_confirmation"], "tainted": true,
+        "scopes": ["once"], "digest_kind": "call_subject", "digest": "9".repeat(64),
+        "created_at": "2026-12-03T15:12:11Z", "expires_at": "2026-12-03T15:22:11Z",
+        "decided_at": "2026-12-03T15:13:02Z",
+        "decided_by": {"principal": "operator", "surface": "cli", "uid": 1001, "listener": "control"},
+        "decision": "approve", "scope": "once", "note": "looks right",
+        "consumed_at": null, "cancel_cause": null,
+        "audit": {"requested_seq": 48229, "decided_seq": 48231},
+        "subject": {"session": "7979a783-3202-4c37-81e0-5504bb5f6049",
+                    "actions": [{"kind": "execute", "program": "/usr/bin/git"},
+                                {"kind": "network_request"}, {"kind": "execute"}]},
+        "details": {"reasons": ["needs_confirmation"]}, "challenge": null
+    }))
+    .unwrap();
+    let views = json!({
+        "operator": render(&item, Audience::Full, false),
+        "operator_list_item": render(&item, Audience::Full, true),
+        "harness": render(&item, Audience::Harness, false),
+        "harness_list_item": render(&item, Audience::Harness, true),
+        "viewer": render(&item, Audience::Viewer, false),
+    });
+
+    let f = Fixture::new().await;
+    f.ask(f.mine, &["push"]).await;
+    let (_, mut envelope) = f
+        .call(Principal::Operator, "GET", "/v2/approvals", "")
+        .await;
+    for item in envelope["approvals"].as_array_mut().unwrap() {
+        for (key, placeholder) in [
+            ("id", "<id>"),
+            ("session", "<session>"),
+            ("call", "<call>"),
+            ("digest", "<digest>"),
+            ("created_at", "<time>"),
+            ("expires_at", "<time>"),
+        ] {
+            item[key] = json!(placeholder);
+        }
+    }
+    let golden = json!({"views": views, "list": envelope});
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/golden/approvals_api.json"
+    );
+    if std::env::var_os("ANDROMEDA_UPDATE_GOLDEN").is_some() {
+        std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_string_pretty(&golden).unwrap() + "\n").unwrap();
+    }
+    let expected: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(golden, expected);
 }

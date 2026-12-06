@@ -349,6 +349,7 @@ impl SessionsStart<'_> {
             self.paths.approvals_dir(),
             usize::try_from(c.limits.max_pending_approvals).unwrap_or(usize::MAX),
         )
+        .with_stop_flag(Arc::clone(self.stopped))
         .with_call_ttl_seconds(c.approvals.call_ttl_seconds)
         .map_err(|e| fail("the approval broker", e))?;
         let audit: Arc<dyn ApprovalAudit> = Arc::new(self.storage.audit.clone());

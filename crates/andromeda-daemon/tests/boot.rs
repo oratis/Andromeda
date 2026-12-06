@@ -600,6 +600,7 @@ async fn call(
                 uid,
                 gid: uid,
                 pid: None,
+                pid_start: None,
             },
         ))));
     let response = router.clone().oneshot(request).await.unwrap();
@@ -1274,7 +1275,7 @@ async fn approvals_are_served_and_decisions_check_their_origin() {
     assert_eq!(status, 403, "{refused}");
     assert_eq!(refused["details"]["reason"], "agent_surface");
     assert_eq!(refused["details"]["evidence"], "the peer's PID is unknown");
-    kernel.origin_check = |_, _| None;
+    kernel.origin_check = |_, _, _| None;
     let router = kernel.control_router();
     let (status, _) = call(&router, operator, "POST", &decide, &body).await;
     assert_eq!(status, 404);

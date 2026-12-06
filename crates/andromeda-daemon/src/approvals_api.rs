@@ -22,6 +22,7 @@
 //!   out (body `{}`); the harness for its own sessions, operator and host
 //!   for any. The cause is `abandoned`.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -55,9 +56,10 @@ pub const MAX_NOTE_CHARS: usize = 500;
 /// The cause of `POST …/cancel` (F04 §5.1's `cancel_cause`).
 pub const CANCEL_CAUSE: &str = "abandoned";
 
-/// The origin check: why a decision from this peer PID is refused, given
-/// the UIDs of `lisa` and `agent`.
-pub type OriginCheck = fn(Option<i32>, &[u32]) -> Option<String>;
+/// The origin check: why a decision from this peer (its PID and that
+/// process's start time at accept) is refused, given the UIDs of `lisa`
+/// and `agent`.
+pub type OriginCheck = fn(Option<i32>, Option<u64>, &[u32]) -> Option<String>;
 
 /// Whether the harness created a session (`SessionService::harness_owns`;
 /// nothing before the session service runs).
@@ -294,16 +296,45 @@ pub fn render(a: &Approval, audience: Audience, list: bool) -> Value {
 }
 
 impl ApprovalsState {
-    /// Whether `audience` may see `a` at all.
-    fn visible(&self, a: &Approval, audience: Audience) -> bool {
+    /// Of `sessions`, those the harness created. `harness_owns` reads a
+    /// closed session's log from disk: once per session and request, off
+    /// the async threads (#287 review).
+    async fn owned(&self, sessions: BTreeSet<SessionId>) -> BTreeSet<SessionId> {
+        let owns = Arc::clone(&self.owns);
+        tokio::task::spawn_blocking(move || sessions.into_iter().filter(|id| owns(*id)).collect())
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Of `items`, those `audience` may see at all.
+    async fn visible(&self, items: Vec<Approval>, audience: Audience) -> Vec<Approval> {
         match audience {
-            Audience::Full | Audience::Viewer => true,
-            Audience::Harness => self.owns(a.session),
+            Audience::Full | Audience::Viewer => items,
+            Audience::Harness => {
+                let owned = self
+                    .owned(items.iter().filter_map(|a| a.session).collect())
+                    .await;
+                items
+                    .into_iter()
+                    .filter(|a| a.session.is_some_and(|s| owned.contains(&s)))
+                    .collect()
+            }
         }
     }
 
-    fn owns(&self, session: Option<SessionId>) -> bool {
-        session.is_some_and(|id| (self.owns)(id))
+    /// `id`, if `audience` may see it.
+    async fn visible_one(&self, id: &str, audience: Audience) -> Option<Approval> {
+        let item = self.broker.get(id.parse::<ApprovalId>().ok()?)?;
+        self.visible(vec![item], audience).await.pop()
+    }
+
+    /// Pending items past their time are expired before anyone is shown
+    /// them, until `maintain` runs on a timer (#287 review): never listed,
+    /// counted or cancelled as pending.
+    async fn settle(&self) {
+        if let Err(e) = self.broker.expire(Utc::now(), false).await {
+            tracing::warn!(error = %e, "overdue approvals could not be expired");
+        }
     }
 }
 
@@ -352,7 +383,10 @@ pub async fn list(
         Ok(q) => q,
         Err(m) => return bad_request(m),
     };
-    if audience == Audience::Harness && q.session.is_some() && !s.owns(q.session) {
+    if audience == Audience::Harness
+        && let Some(id) = q.session
+        && s.owned(BTreeSet::from([id])).await.is_empty()
+    {
         return error(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -367,12 +401,12 @@ pub async fn list(
             let _ = tokio::time::timeout(q.wait, rx.changed()).await;
         }
     }
+    s.settle().await;
     let rev = *rx.borrow();
     let mut shown: Vec<Approval> = s
-        .broker
-        .all()
+        .visible(s.broker.all(), audience)
+        .await
         .into_iter()
-        .filter(|a| s.visible(a, audience))
         .filter(|a| q.kind.as_ref().is_none_or(|k| *k == a.kind))
         .filter(|a| q.session.is_none_or(|id| a.session == Some(id)))
         .collect();
@@ -414,19 +448,19 @@ pub async fn get(
         Ok(w) => w,
         Err(m) => return bad_request(m),
     };
-    let Some(item) = id
-        .parse::<ApprovalId>()
-        .ok()
-        .and_then(|id| s.broker.get(id))
-        .filter(|a| s.visible(a, audience))
-    else {
+    s.settle().await;
+    let Some(mut item) = s.visible_one(&id, audience).await else {
         return not_found(&id);
     };
-    let item = if item.state == ItemState::Pending && !wait.is_zero() {
-        s.broker.wait(item.id, wait).await.unwrap_or(item)
-    } else {
-        item
-    };
+    if item.state == ItemState::Pending && !wait.is_zero() {
+        // At most until it expires; then it is expired, not pending.
+        let left = (item.expires_at - Utc::now()).to_std().unwrap_or_default();
+        item = s.broker.wait(item.id, wait.min(left)).await.unwrap_or(item);
+        if item.state == ItemState::Pending && Utc::now() >= item.expires_at {
+            s.settle().await;
+            item = s.broker.get(item.id).unwrap_or(item);
+        }
+    }
     Json(json!({"approval": render(&item, audience, false)})).into_response()
 }
 
@@ -484,7 +518,7 @@ pub async fn decide(
     // Step 4.
     if caller.principal == Principal::Operator
         && caller.listener == ListenerKind::Control
-        && let Some(evidence) = (s.origin)(caller.pid, &s.agents)
+        && let Some(evidence) = (s.origin)(caller.pid, caller.pid_start, &s.agents)
     {
         tracing::warn!(pid = ?caller.pid, %evidence, "a decision from the agent's surface was refused");
         return error(
@@ -534,15 +568,15 @@ pub async fn cancel(
     if !empty {
         return bad_request("the body must be {}");
     }
-    let Some(item) = id
-        .parse::<ApprovalId>()
-        .ok()
-        .and_then(|id| s.broker.get(id))
-        .filter(|a| s.visible(a, audience))
-    else {
+    s.settle().await;
+    let Some(item) = s.visible_one(&id, audience).await else {
         return not_found(&id);
     };
-    match s.broker.cancel(item.id, CANCEL_CAUSE, Utc::now()).await {
+    match s
+        .broker
+        .cancel(item.id, CANCEL_CAUSE, caller.principal, Utc::now())
+        .await
+    {
         Ok(a) => Json(json!({"approval": render(&a, audience, false)})).into_response(),
         Err(e) => refused(&e),
     }

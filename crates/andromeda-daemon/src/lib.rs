@@ -19,6 +19,7 @@ pub mod init;
 pub mod kernel;
 #[cfg(unix)]
 pub mod listen;
+#[cfg(unix)]
 pub mod origin;
 #[cfg(unix)]
 pub mod peer;

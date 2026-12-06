@@ -1,6 +1,286 @@
-//! The origin check of a decision (F04 §6.2.2).
+#![cfg(unix)]
+//! The origin check of a decision (F04 §6.2.2), over a fake `/proc` and
+//! `/dev/pts` so every check, and every way of failing closed, is tested on
+//! any platform (#287 review).
 
-use andromeda_daemon::origin::{agent_surface, pts_number};
+use std::fs;
+use std::path::Path;
+
+use andromeda_daemon::origin::{MAX_ANCESTORS, Roots, agent_surface, agent_surface_in, pts_number};
+
+const AGENT: u32 = 1000;
+const OPERATOR: u32 = 1001;
+const START: u64 = 777_000;
+
+/// A process in the fake `/proc`: its parent, UIDs, controlling terminal,
+/// cgroup and login UID.
+struct Proc<'a> {
+    pid: i32,
+    ppid: i32,
+    uid: u32,
+    euid: u32,
+    tty: u32,
+    cgroup: &'a str,
+    loginuid: Option<&'a str>,
+}
+
+impl Default for Proc<'_> {
+    fn default() -> Self {
+        Self {
+            pid: 500,
+            ppid: 1,
+            uid: OPERATOR,
+            euid: OPERATOR,
+            tty: 0,
+            cgroup: "0::/user.slice/session-3.scope",
+            loginuid: Some("1001"),
+        }
+    }
+}
+
+fn write(root: &Path, p: &Proc<'_>) {
+    let dir = root.join("proc").join(p.pid.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    // Fields 3–22; the command holds a space and a parenthesis.
+    let mut fields = vec![
+        "S".to_owned(),
+        p.ppid.to_string(),
+        "1".into(),
+        "1".into(),
+        p.tty.to_string(),
+    ];
+    fields.extend((8..=21).map(|_| "0".to_owned()));
+    fields.push(START.to_string());
+    fields.extend((23..=30).map(|_| "0".to_owned()));
+    fs::write(
+        dir.join("stat"),
+        format!("{} (andro meda) x) {}\n", p.pid, fields.join(" ")),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("status"),
+        format!(
+            "Name:\tandromeda\nPPid:\t{}\nUid:\t{}\t{}\t{}\t{}\n",
+            p.ppid, p.uid, p.euid, p.euid, p.euid
+        ),
+    )
+    .unwrap();
+    fs::write(dir.join("cgroup"), format!("{}\n", p.cgroup)).unwrap();
+    if let Some(login) = p.loginuid {
+        fs::write(dir.join("loginuid"), login).unwrap();
+    }
+}
+
+fn roots(root: &Path) -> Roots {
+    fs::create_dir_all(root.join("pts")).unwrap();
+    Roots {
+        proc: root.join("proc"),
+        pts: root.join("pts"),
+    }
+}
+
+fn check(root: &Path, agents: &[u32]) -> Option<String> {
+    agent_surface_in(&roots(root), Some(500), Some(START), agents)
+}
+
+/// The operator's own shell passes; each check refuses what it is for.
+#[test]
+fn each_check_refuses_what_it_is_for() {
+    // A clean operator process under PID 1.
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), &Proc::default());
+    assert_eq!(check(dir.path(), &[AGENT]), None);
+
+    // 2. In the helper's cgroup subtree, whatever else.
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        &Proc {
+            cgroup: "0::/andromeda/agent/x",
+            ..Proc::default()
+        },
+    );
+    assert!(
+        check(dir.path(), &[AGENT])
+            .unwrap()
+            .contains("privileged helper")
+    );
+
+    // 3. A login of the agent's, kept across su and setsid.
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        &Proc {
+            loginuid: Some("1000"),
+            ..Proc::default()
+        },
+    );
+    assert!(
+        check(dir.path(), &[AGENT])
+            .unwrap()
+            .contains("login of uid 1000")
+    );
+    // No login at all (4294967295) is no one's.
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        &Proc {
+            loginuid: Some("4294967295"),
+            ..Proc::default()
+        },
+    );
+    assert_eq!(check(dir.path(), &[AGENT]), None);
+    // A kernel without login UIDs: the check is skipped.
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        &Proc {
+            loginuid: None,
+            ..Proc::default()
+        },
+    );
+    assert_eq!(check(dir.path(), &[AGENT]), None);
+
+    // 4. An ancestor two levels up runs as the agent (effective UID only).
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        &Proc {
+            ppid: 400,
+            ..Proc::default()
+        },
+    );
+    write(
+        dir.path(),
+        &Proc {
+            pid: 400,
+            ppid: 300,
+            uid: 0,
+            euid: 0,
+            ..Proc::default()
+        },
+    );
+    write(
+        dir.path(),
+        &Proc {
+            pid: 300,
+            ppid: 1,
+            uid: OPERATOR,
+            euid: AGENT,
+            ..Proc::default()
+        },
+    );
+    assert!(
+        check(dir.path(), &[AGENT])
+            .unwrap()
+            .contains("process 300 runs as uid 1000")
+    );
+
+    // 5. The controlling terminal /dev/pts/3 belongs to the agent (here the
+    // test's own UID stands in for the agent's).
+    let me = rustix::process::geteuid().as_raw();
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        &Proc {
+            tty: (136 << 8) | 3,
+            ..Proc::default()
+        },
+    );
+    let r = roots(dir.path());
+    fs::write(r.pts.join("3"), b"").unwrap();
+    let evidence = agent_surface_in(&r, Some(500), Some(START), &[me]).unwrap();
+    assert!(
+        evidence.contains("controlling tty /dev/pts/3 owned by uid"),
+        "{evidence}"
+    );
+    assert_eq!(agent_surface_in(&r, Some(500), Some(START), &[AGENT]), None);
+}
+
+/// What cannot be shown is refused: an unknown PID, a PID another process
+/// now holds, an unreadable entry, a parent that cannot be read, a deeper
+/// ancestry than the walk goes, a terminal that cannot be looked at.
+#[test]
+fn what_cannot_be_shown_is_refused() {
+    for pid in [None, Some(0), Some(-5)] {
+        assert!(agent_surface(pid, Some(START), &[]).is_some(), "{pid:?}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), &Proc::default());
+    let r = roots(dir.path());
+    // Reused: another start time than at accept, or none taken.
+    for start in [Some(START + 1), None] {
+        let evidence = agent_surface_in(&r, Some(500), start, &[AGENT]).unwrap();
+        assert!(
+            evidence.contains("not the one that connected"),
+            "{evidence}"
+        );
+    }
+    // Gone.
+    assert!(agent_surface_in(&r, Some(501), Some(START), &[AGENT]).is_some());
+
+    for missing in ["status", "cgroup"] {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), &Proc::default());
+        fs::remove_file(dir.path().join("proc/500").join(missing)).unwrap();
+        assert!(check(dir.path(), &[AGENT]).is_some(), "{missing}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        &Proc {
+            loginuid: Some("nobody"),
+            ..Proc::default()
+        },
+    );
+    assert!(check(dir.path(), &[AGENT]).is_some());
+
+    // A parent that cannot be read.
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        &Proc {
+            ppid: 400,
+            ..Proc::default()
+        },
+    );
+    assert!(
+        check(dir.path(), &[AGENT])
+            .unwrap()
+            .contains("/proc/400 cannot be read")
+    );
+
+    // An ancestry deeper than the walk: refused, not allowed.
+    let dir = tempfile::tempdir().unwrap();
+    let depth = i32::try_from(MAX_ANCESTORS).unwrap() + 2;
+    for n in 0..depth {
+        let pid = 500 - n;
+        write(
+            dir.path(),
+            &Proc {
+                pid,
+                ppid: pid - 1,
+                ..Proc::default()
+            },
+        );
+    }
+    assert!(check(dir.path(), &[AGENT]).unwrap().contains("ancestors"));
+
+    // A pty whose device cannot be looked at.
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        &Proc {
+            tty: (136 << 8) | 9,
+            ..Proc::default()
+        },
+    );
+    assert!(
+        check(dir.path(), &[AGENT])
+            .unwrap()
+            .contains("/dev/pts/9 cannot be read")
+    );
+}
 
 /// `tty_nr` to `/dev/pts/N`: Unix 98 pty majors 136–143, the minor split
 /// across the low and high bits; any other terminal is not a pty.
@@ -8,42 +288,25 @@ use andromeda_daemon::origin::{agent_surface, pts_number};
 fn pty_numbers_decode() {
     assert_eq!(pts_number((136 << 8) | 3), Some(3));
     assert_eq!(pts_number((137 << 8) | 5), Some(261));
-    // Minor 300: 44 in the low byte, 256 in the high bits.
     assert_eq!(pts_number((136 << 8) | 0x2c | (0x100 << 12)), Some(300));
     assert_eq!(pts_number((4 << 8) | 1), None, "/dev/tty1");
     assert_eq!(pts_number(0), None, "no terminal");
 }
 
-/// What cannot be shown is refused: no PID, or one that is not a process.
+/// The real check on Linux: this test's own process, judged with its own
+/// UID as the agent's, is refused; elsewhere every decision is.
 #[test]
-fn an_unknown_peer_is_refused() {
-    for pid in [None, Some(0), Some(-5)] {
-        assert!(agent_surface(pid, &[]).is_some(), "{pid:?}");
-    }
-    assert!(agent_surface(Some(i32::MAX), &[]).is_some());
-}
-
-/// Linux: a process running as one of the agents' UIDs (here this test's
-/// own UID stands in) is refused, with the evidence; the same process is
-/// accepted when its UID is no agent's.
-#[cfg(target_os = "linux")]
-#[test]
-fn an_agent_process_is_refused() {
+fn the_real_check() {
     let me = i32::try_from(std::process::id()).unwrap();
+    let start = andromeda_daemon::origin::start_time(Some(me));
     let uid = rustix::process::getuid().as_raw();
-    let evidence = agent_surface(Some(me), &[uid]).expect("refused");
-    assert!(
-        evidence.contains(&format!("runs as uid {uid}")),
-        "{evidence}"
-    );
-    assert_eq!(agent_surface(Some(me), &[u32::MAX - 7]), None);
-}
-
-/// Elsewhere the check cannot be made, so it refuses.
-#[cfg(not(target_os = "linux"))]
-#[test]
-fn elsewhere_every_decision_is_refused() {
-    let me = i32::try_from(std::process::id()).unwrap();
-    let evidence = agent_surface(Some(me), &[]).expect("refused");
-    assert!(evidence.contains("not available"), "{evidence}");
+    let evidence = agent_surface(Some(me), start, &[uid]);
+    if cfg!(target_os = "linux") {
+        // Its own UID, or a login of it (a logged-in machine).
+        let evidence = evidence.unwrap();
+        assert!(evidence.contains(&format!("uid {uid}")), "{evidence}");
+        assert!(start.is_some());
+    } else {
+        assert!(evidence.unwrap().contains("not available"));
+    }
 }

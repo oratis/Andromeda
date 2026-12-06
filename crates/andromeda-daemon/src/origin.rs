@@ -1,59 +1,161 @@
 //! The kernel's origin check (F04 §6.2.2): an `operator` deciding over the
 //! control socket must not be a process the agent's desktop reaches. The
 //! CLI checks this too, but a client can be bypassed; this runs on the
-//! peer PID taken when the connection was accepted (T04 §4.4).
+//! peer PID taken when the connection was accepted (T04 §4.4), and on that
+//! process only: its start time, also taken at accept, must still match,
+//! so a reused PID is refused rather than judged.
 //!
-//! Linux, in order; the first that hits refuses:
-//! 1. no PID, or `/proc/<pid>` unreadable (`hidepid`): the origin cannot be
-//!    shown, so no decision;
+//! In order; the first that hits refuses, and so does anything that cannot
+//! be read (#287 review: what cannot be shown is never allowed):
+//! 1. no PID, `/proc/<pid>` unreadable (`hidepid`), or another process now
+//!    holds the PID;
 //! 2. the process is in the privileged helper's cgroup subtree
 //!    (`/andromeda/…`, T06 §4.10.1): an operator's process is never spawned
-//!    by the helper, and cgroups survive reparenting;
-//! 3. walking `PPid` up to PID 1 (at most 64 steps), an ancestor whose real
-//!    or effective UID is `lisa` or `agent`;
-//! 4. the controlling terminal is `/dev/pts/N` owned by `lisa` or `agent`:
-//!    after `su` the terminal stays, which catches a reparented process 3
-//!    misses.
+//!    by the helper, and cgroups survive `setsid` and reparenting;
+//! 3. its login UID (`/proc/<pid>/loginuid`, set by PAM at login and kept
+//!    across `su`, `setsid` and reparenting) is `lisa`'s or `agent`'s: a
+//!    desktop the agent logged into. A kernel without it skips this one;
+//! 4. walking `PPid` up to PID 1, an ancestor whose real or effective UID is
+//!    `lisa` or `agent`; an ancestry deeper than [`MAX_ANCESTORS`] refuses;
+//! 5. the controlling terminal is `/dev/pts/N` owned by `lisa` or `agent`.
 //!
-//! Elsewhere the check cannot be made, and so refuses (F04 §8 item 4).
+//! What remains (F04 §6.2.2): a process the agent started with `setsid`
+//! after an operator's `su` in the agent's terminal, on a desktop without
+//! a login UID and outside the helper's cgroups. Agent processes spawned
+//! by the helper run with `no_new_privs`, so `su` does not work in them.
+//!
+//! Elsewhere than Linux the check cannot be made, and so refuses.
 
-/// How far up the parent chain the check walks.
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+
+/// How far up the parent chain the check walks; deeper refuses.
 pub const MAX_ANCESTORS: usize = 64;
 
-/// Why a decision from `pid` is refused, as `details.evidence`; `None` when
-/// none of the checks hit. `agents`: the UIDs of `lisa` and `agent`.
+/// The login UID of a process no login set.
+const NO_LOGIN: u32 = u32::MAX;
+
+/// Where the check reads from: `/proc` and `/dev/pts` (tests point
+/// elsewhere).
+#[derive(Debug, Clone)]
+pub struct Roots {
+    pub proc: PathBuf,
+    pub pts: PathBuf,
+}
+
+impl Roots {
+    #[must_use]
+    pub fn system() -> Self {
+        Self {
+            proc: PathBuf::from("/proc"),
+            pts: PathBuf::from("/dev/pts"),
+        }
+    }
+}
+
+/// The start time of `pid` (`/proc/<pid>/stat` field 22, clock ticks since
+/// boot), taken when its connection is accepted; `None` elsewhere than
+/// Linux or when it cannot be read.
 #[must_use]
-pub fn agent_surface(pid: Option<i32>, agents: &[u32]) -> Option<String> {
+pub fn start_time(pid: Option<i32>) -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let pid = pid.filter(|p| *p > 0)?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat_field(&stat, 22)
+}
+
+/// Why a decision from `pid` (started at `start`) is refused, as
+/// `details.evidence`; `None` when none of the checks hit. `agents`: the
+/// UIDs of `lisa` and `agent`.
+#[must_use]
+pub fn agent_surface(pid: Option<i32>, start: Option<u64>, agents: &[u32]) -> Option<String> {
+    if pid.is_none_or(|p| p <= 0) {
+        return Some("the peer's PID is unknown".into());
+    }
+    if cfg!(target_os = "linux") {
+        agent_surface_in(&Roots::system(), pid, start, agents)
+    } else {
+        Some("the origin check is not available on this platform".into())
+    }
+}
+
+/// [`agent_surface`] over `roots`.
+#[must_use]
+pub fn agent_surface_in(
+    roots: &Roots,
+    pid: Option<i32>,
+    start: Option<u64>,
+    agents: &[u32],
+) -> Option<String> {
     let Some(pid) = pid.filter(|p| *p > 0) else {
         return Some("the peer's PID is unknown".into());
     };
-    check(pid, agents)
-}
-
-#[cfg(target_os = "linux")]
-fn check(pid: i32, agents: &[u32]) -> Option<String> {
-    use std::os::unix::fs::MetadataExt as _;
-    let status = |pid: i32| std::fs::read_to_string(format!("/proc/{pid}/status")).ok();
+    let dir = roots.proc.join(pid.to_string());
     // 1.
-    let Some(first) = status(pid) else {
+    let Ok(stat_line) = std::fs::read_to_string(dir.join("stat")) else {
         return Some(format!("/proc/{pid} cannot be read"));
     };
+    match (start, stat_field(&stat_line, 22)) {
+        (Some(at_accept), Some(now)) if at_accept == now => {}
+        _ => return Some(format!("process {pid} is not the one that connected")),
+    }
+    let Ok(status) = std::fs::read_to_string(dir.join("status")) else {
+        return Some(format!("/proc/{pid}/status cannot be read"));
+    };
     // 2.
-    match std::fs::read_to_string(format!("/proc/{pid}/cgroup")) {
-        Ok(cgroups) => {
-            if let Some(path) = cgroups
-                .lines()
-                .filter_map(|l| l.splitn(3, ':').nth(2))
-                .find(|p| *p == "/andromeda" || p.starts_with("/andromeda/"))
-            {
-                return Some(format!("cgroup {path} belongs to the privileged helper"));
-            }
-        }
-        Err(_) => return Some(format!("/proc/{pid}/cgroup cannot be read")),
+    let Ok(cgroups) = std::fs::read_to_string(dir.join("cgroup")) else {
+        return Some(format!("/proc/{pid}/cgroup cannot be read"));
+    };
+    if let Some(path) = cgroups
+        .lines()
+        .filter_map(|l| l.splitn(3, ':').nth(2))
+        .find(|p| *p == "/andromeda" || p.starts_with("/andromeda/"))
+    {
+        return Some(format!("cgroup {path} belongs to the privileged helper"));
     }
     // 3.
-    let mut current = (pid, first);
-    for _ in 0..MAX_ANCESTORS {
+    match std::fs::read_to_string(dir.join("loginuid")) {
+        Ok(text) => match text.trim().parse::<u32>() {
+            Ok(uid) if uid != NO_LOGIN && agents.contains(&uid) => {
+                return Some(format!("process {pid} belongs to a login of uid {uid}"));
+            }
+            Ok(_) => {}
+            Err(_) => return Some(format!("/proc/{pid}/loginuid does not parse")),
+        },
+        // No audit support in this kernel: nothing to read.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Some(format!("/proc/{pid}/loginuid cannot be read")),
+    }
+    // 4.
+    if let Some(refusal) = ancestors(&roots.proc, pid, status, agents) {
+        return Some(refusal);
+    }
+    // 5.
+    let Some(tty) = stat_field(&stat_line, 7) else {
+        return Some(format!("/proc/{pid}/stat does not parse"));
+    };
+    if let Some(n) = u32::try_from(tty).ok().and_then(pts_number) {
+        let path = roots.pts.join(n.to_string());
+        match std::fs::metadata(&path) {
+            Ok(meta) if agents.contains(&meta.uid()) => {
+                return Some(format!(
+                    "controlling tty /dev/pts/{n} owned by uid {}",
+                    meta.uid()
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => return Some(format!("controlling tty /dev/pts/{n} cannot be read")),
+        }
+    }
+    None
+}
+
+/// Check 4, from `pid` (whose status is `status`) up to PID 1.
+fn ancestors(proc: &Path, pid: i32, status: String, agents: &[u32]) -> Option<String> {
+    let mut current = (pid, status);
+    for _ in 0..=MAX_ANCESTORS {
         let (at, text) = &current;
         if let Some(uid) = field(text, "Uid:")
             .into_iter()
@@ -62,49 +164,33 @@ fn check(pid: i32, agents: &[u32]) -> Option<String> {
         {
             return Some(format!("process {at} runs as uid {uid}"));
         }
-        match field(text, "PPid:").first() {
-            Some(&parent) if parent > 1 => {
-                let parent = i32::try_from(parent).ok()?;
-                let Some(text) = status(parent) else {
-                    return Some(format!("/proc/{parent} cannot be read"));
-                };
-                current = (parent, text);
-            }
+        let parent = match field(text, "PPid:").first() {
             // PID 1, or outside this PID namespace (0): the walk ends.
-            _ => break,
-        }
+            Some(&p) if p <= 1 => return None,
+            Some(&p) => p,
+            None => return Some(format!("/proc/{at}/status has no PPid")),
+        };
+        let Ok(parent) = i32::try_from(parent) else {
+            return Some(format!("process {at} has parent {parent}"));
+        };
+        let Ok(text) = std::fs::read_to_string(proc.join(parent.to_string()).join("status")) else {
+            return Some(format!("/proc/{parent} cannot be read"));
+        };
+        current = (parent, text);
     }
-    // 4.
-    let tty = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| {
-            // After the command in parentheses: state, ppid, pgrp, session,
-            // tty_nr.
-            let rest = &stat[stat.rfind(')')? + 1..];
-            rest.split_whitespace().nth(4)?.parse::<u32>().ok()
-        });
-    if let Some(n) = tty.and_then(pts_number) {
-        let path = format!("/dev/pts/{n}");
-        if let Ok(meta) = std::fs::metadata(&path)
-            && agents.contains(&meta.uid())
-        {
-            return Some(format!(
-                "controlling tty {path} owned by uid {}",
-                meta.uid()
-            ));
-        }
-    }
-    None
+    Some(format!(
+        "process {pid} has more than {MAX_ANCESTORS} ancestors"
+    ))
 }
 
-#[cfg(not(target_os = "linux"))]
-#[allow(clippy::unnecessary_wraps)] // the Linux check's signature
-fn check(_pid: i32, _agents: &[u32]) -> Option<String> {
-    Some("the origin check is not available on this platform".into())
+/// Field `n` (1-based, as `proc(5)` numbers them) of a `/proc/<pid>/stat`
+/// line; the command name in parentheses may hold spaces.
+fn stat_field(stat: &str, n: usize) -> Option<u64> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(n.checked_sub(3)?)?.parse().ok()
 }
 
 /// The numbers after `name` in a `/proc/<pid>/status` line.
-#[cfg(target_os = "linux")]
 fn field(status: &str, name: &str) -> Vec<u32> {
     status
         .lines()
