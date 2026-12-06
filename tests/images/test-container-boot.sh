@@ -742,8 +742,6 @@ import json, sys
 # (T07-10), posture.lisa_web skips until T07 reports its code (T11-10).
 PENDING_SKIPS = {
     "posture": "T07-10:posture-not-served",
-    "sandbox": "T04-6:services-not-served",
-    "services": "T04-6:services-not-served",
     "providers": "T05-13:providers-not-served",
     "generation": "T04-3:health-generation-null",
     "approvals": "T04-3:health-approvals-null",
