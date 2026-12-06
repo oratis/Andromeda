@@ -250,7 +250,13 @@ async fn boot_locked(
     let loaded = activate_generation(paths, now).and_then(|active| {
         let budgets = generation_budgets(paths, active)?;
         let rules = load_rules(paths, active)?;
-        crate::secrets::open(paths, &config, now)
+        let invalid = |message: String| generation_unusable(active, &message);
+        let layer = crate::secrets::ModelLayer {
+            overlay: generation_file(paths, active, "models/providers.toml")?,
+            routes: generation_file(paths, active, "models/routes.toml")?,
+            invalid: &invalid,
+        };
+        crate::secrets::open(paths, &config, now, &layer)
             .map(|(store, models, tokens)| (active, rules, budgets, store, models, tokens))
     });
     let (active, rules, budgets, secrets, models, tokens) = match loaded {
@@ -272,6 +278,17 @@ async fn boot_locked(
     let secrets = Arc::new(secrets);
     let models = Arc::new(models);
     let stopped = Arc::new(AtomicBool::new(paths.stopped_file().exists()));
+    // Step 10: `[secrets] import_dir`, each imported key audited.
+    if let Err(failure) = crate::secrets::import(&config, &secrets, &storage.audit, now).await {
+        stop(
+            &storage.writer,
+            &storage.audit,
+            "startup_failed",
+            Some(&failure),
+        )
+        .await;
+        return Err(failure);
+    }
     // Step 10: the model gateway's listener and pipeline. Step 11 is its
     // part of every start of `lisa` (`gateway::LisaTokens`).
     let gateway = crate::gateway::ModelGateway::start(crate::gateway::StepTen {
@@ -1071,10 +1088,37 @@ fn activate_generation(paths: &Paths, now: DateTime<Utc>) -> Result<Active, Star
     Ok(Active { generation, good })
 }
 
-/// Step 9: the built-in rules and the active generation's `policy/*.toml`
-/// (read through the `harness` link step 8 set; none is fine). Rules that
-/// fail only with the generation's files are the generation's
-/// (`generation_policy_invalid`, naming it), never an image defect.
+/// Step 8's refusal of the active generation for one of its files.
+fn generation_unusable(active: Active, message: &str) -> StartupFailure {
+    StartupFailure::new(
+        Step::Generation,
+        "no_usable_generation",
+        format!("generation {} (current): {message}", active.generation),
+        unusable_generation_fix(
+            Some(active.generation),
+            active.good,
+            "an image defect (T12) if the file is the factory default; otherwise drop the \
+             overlay with `sudo andromeda rescue factory-reset --level harness`",
+        ),
+    )
+}
+
+/// A file of the active generation's view, `None` when absent.
+fn generation_file(
+    paths: &Paths,
+    active: Active,
+    relative: &str,
+) -> Result<Option<String>, StartupFailure> {
+    match fs::read_to_string(paths.harness_view().join(relative)) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(generation_unusable(
+            active,
+            &format!("cannot read {relative}: {e}"),
+        )),
+    }
+}
+
 /// Step 8: the current generation's `[budget]` for the gateway (F05 §3.2;
 /// none without a `harness.toml`). One that does not validate refuses the
 /// start: the gateway never runs without the budgets the generation sets.
@@ -1097,6 +1141,10 @@ fn generation_budgets(
     })
 }
 
+/// Step 9: the built-in rules and the active generation's `policy/*.toml`
+/// (read through the `harness` link step 8 set; none is fine). Rules that
+/// fail only with the generation's files are the generation's
+/// (`generation_policy_invalid`, naming it), never an image defect.
 fn load_rules(paths: &Paths, active: Active) -> Result<RuleSet, StartupFailure> {
     let policy_dir = paths.harness_view().join("policy");
     let builtin_path = paths.builtin_policy();
@@ -1423,6 +1471,12 @@ impl Booted {
         shutdown.await;
         tracing::info!("shutting down");
         let _ = tx.send(true);
+        // The gateway stops accepting with the control sockets, at once;
+        // its requests in flight run on while the services stop.
+        if let Some(gateway) = gateway {
+            gateway.abort();
+            let _ = gateway.await;
+        }
         if tokio::time::timeout(SHUTDOWN_GRACE, async {
             while servers.join_next().await.is_some() {}
         })
@@ -1432,16 +1486,13 @@ impl Booted {
             tracing::warn!("requests still running after the grace period; closing them");
             servers.abort_all();
         }
-        // The gateway stops accepting with the control sockets; its
-        // requests in flight run on while the services stop.
-        if let Some(gateway) = gateway {
-            gateway.abort();
-            let _ = gateway.await;
-        }
         // TERM, then KILL after each service's grace (T04 §4.3, shutdown).
         if let Some(supervisor) = &self.supervisor {
             supervisor.stop_all().await;
         }
+        // LISA is stopped: its token goes with it (T05 §4.12 keeps it only
+        // across a crash), and LISA gets a new one at its next start.
+        self.model_gateway.revoke_lisa().await;
         self.model_gateway.drain().await;
         stop(&self.writer, &self.audit, "signal", None).await;
         Ok(())

@@ -266,6 +266,9 @@ impl UsageLedger for KernelLedger {
     }
 }
 
+/// The longest window `usage_rows` walks, day by day.
+pub const MAX_USAGE_DAYS: i64 = 400;
+
 /// `GET /v2/usage`'s rows from T03's hourly buckets (T05 §4.8.4): model
 /// requests whose hour starts in `since..until`. The buckets hold `Usage`
 /// only, so `failed`, the cache counts and `estimated_requests` stay
@@ -279,6 +282,11 @@ fn usage_rows(store: &UsageStore, query: &UsageQuery) -> Result<Vec<UsageRow>, L
     let mut rows: BTreeMap<BTreeMap<String, String>, UsageRow> = BTreeMap::new();
     let last = query.until.date_naive();
     let mut day = query.since.date_naive();
+    if (last - day).num_days() > MAX_USAGE_DAYS {
+        return Err(LedgerError(format!(
+            "a usage window is at most {MAX_USAGE_DAYS} days"
+        )));
+    }
     while day <= last {
         for (key, used) in store.day(day).hours {
             let Some(start) = day.and_hms_opt(u32::from(key.hour), 0, 0) else {
@@ -449,7 +457,7 @@ pub fn web_token(path: &Path) -> Result<String, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let seed = crate::boot::random_seed();
             let token = hex(&seed);
-            crate::boot::write_private(path, format!("{token}\n").as_bytes())
+            write_new(path, format!("{token}\n").as_bytes())
                 .map_err(|e| format!("cannot create {shown}: {e}"))?;
             return Ok(token);
         }
@@ -474,6 +482,31 @@ pub fn web_token(path: &Path) -> Result<String, String> {
     }
 }
 
+/// `bytes` into the new file `path`, atomically: a temporary file named as
+/// the secret store's own (`.tmp-…`, removed by its recovery after a
+/// crash, so no copy of the token is left behind), synced, renamed, and the
+/// directory synced.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = dir.join(format!(".tmp-{}", Uuid::new_v4()));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        std::fs::File::open(dir)?.sync_all()
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -482,6 +515,38 @@ fn hex(bytes: &[u8]) -> String {
         out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
     }
     out
+}
+
+/// How often a revocation is tried before it is reported (T05 §4.6.2:
+/// revoked in memory at once; a write that keeps failing would let a
+/// restart bring the token back).
+const REVOKE_TRIES: [std::time::Duration; 3] = [
+    std::time::Duration::ZERO,
+    std::time::Duration::from_millis(100),
+    std::time::Duration::from_millis(500),
+];
+
+/// `revoke` with retries; the last error when every try failed, logged as
+/// not persisted. Blocking (the token file is written and synced).
+fn revoke_persisted(
+    what: &str,
+    revoke: impl Fn() -> Result<(), andromeda_gateway::SecretError>,
+) -> Result<(), String> {
+    let mut last = String::new();
+    for wait in REVOKE_TRIES {
+        std::thread::sleep(wait);
+        match revoke() {
+            Ok(()) => return Ok(()),
+            Err(error) => last = error.to_string(),
+        }
+    }
+    tracing::error!(
+        error = %last,
+        what,
+        "a gateway token revocation is not persisted: it holds in memory, but a restart would \
+         bring the token back"
+    );
+    Err(last)
 }
 
 /// Step 11 for steps 13 and 14: LISA's environment for its next start,
@@ -616,10 +681,12 @@ impl RunEnvSource for LisaTokens {
                 .remove(&token);
             self.metering.forget_token(token);
             let tokens = Arc::clone(&self.tokens);
-            tokio::task::spawn_blocking(move || tokens.revoke(token))
-                .await
-                .map_err(|e| format!("revoking the run's gateway token: {e}"))?
-                .map_err(|e| format!("cannot revoke the run's gateway token: {e}"))
+            tokio::task::spawn_blocking(move || {
+                revoke_persisted("a scheduled run's token", || tokens.revoke(token))
+            })
+            .await
+            .map_err(|e| format!("revoking the run's gateway token: {e}"))?
+            .map_err(|e| format!("cannot revoke the run's gateway token: {e}"))
         })
     }
 }
@@ -761,10 +828,14 @@ impl ModelGateway {
         });
         // A start during an emergency stop: refused at G3, every token
         // revoked again in case the stop's own revocation was not written.
-        if step.stopped.load(Ordering::SeqCst)
-            && let Err(error) = gateway.set_stopped(true)
-        {
-            tracing::error!(%error, "could not revoke the gateway tokens for the emergency stop");
+        if step.stopped.load(Ordering::SeqCst) && gateway.set_stopped(true).is_err() {
+            let retried = Arc::clone(&tokens);
+            let _ = tokio::task::spawn_blocking(move || {
+                revoke_persisted("every token, for the emergency stop", || {
+                    retried.revoke_all()
+                })
+            })
+            .await;
         }
         let lisa = Arc::new(LisaTokens {
             tokens: Arc::clone(&tokens),
@@ -800,6 +871,18 @@ impl ModelGateway {
                 tracing::error!(%error, "the model gateway stopped");
             }
         }))
+    }
+
+    /// After a planned shutdown stopped `lisa`: its token goes too (T05
+    /// §4.12 keeps it only across a crash); retried, logged if it stays.
+    pub async fn revoke_lisa(&self) {
+        let tokens = Arc::clone(&self.tokens);
+        let _ = tokio::task::spawn_blocking(move || {
+            revoke_persisted("LISA's token, at shutdown", || {
+                tokens.revoke_label(TokenLabel::Lisa)
+            })
+        })
+        .await;
     }
 
     /// For a planned shutdown (T05 §4.8.4, §4.10): finished requests into

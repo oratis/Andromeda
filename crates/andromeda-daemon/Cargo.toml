@@ -72,8 +72,13 @@ uuid.workspace = true
 zeroize = "1.9.0"
 
 [dev-dependencies]
+# The scripted providers (T17), so a request goes through the gateway as
+# boot wires it, to TLS on a mock (tests/gateway.rs). Path crate and the
+# same tokio-rustls as the gateway: no package added.
+andromeda-mock-upstream = { version = "0.1.0", path = "../../tests/mock-upstream" }
 chrono.workspace = true
 tempfile = "3.20.0"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tower = { version = "0.5.2", features = ["util"] }
 
 [lints]

@@ -250,13 +250,17 @@ change_ttl_seconds = 86400              # 变更类（F04）
   只允许 operator 与 host（端点表）。`PUT`、`DELETE` 在阻塞线程里运行，审计回调同步写入 `secret.set` / `secret.deleted`，**先于**改动、在密钥库的写锁内；
   审计写不进去即 503 `storage_unavailable`，什么都不改。任何层都不记请求体。`PUT` 请求体的清零只是尽力而为：处理函数自己的副本用后清零，
   访问层与 hyper 的缓冲没有；真正的控制是第 1 步设的不可转储与无核心转储。密钥库的恢复报告（删掉的临时文件、孤立的值与元数据、被忽略的文件）只记名字与路径。
-  `--check` 也检查 `[secrets]`；设了 `import_dir` 时启动告警一次（导入还没接）。
+  `--check` 也检查 `[secrets]`。
+  **`[secrets] import_dir`**（T05 §4.2.2，编排平台注入的密钥）：在打开密钥库之后导入（`secrets::import`）。每导入一项写一条同步的 `secret.set`（`source` 为 `import`，`set_by` 为 `kernel`），
+  值没变的不再写；跳过的项与写不进去的项只按名字与路径记日志。目录列不出来、或某项的审计写不进去，以 `secrets_unavailable`（65）拒绝启动（#315 评审：此前只告警）。
+  **模型层**：注册表是内置的服务商表加当前代际的 `harness/models/providers.toml`（覆盖）与 `harness/models/routes.toml`（路由），文件在第 8 步读。
+  先单独编译内置表：不过是 `builtin_providers_invalid`（镜像缺陷）；加上代际的层不过是第 8 步的 `no_usable_generation`（65），说明点名 `models/`。没有路由时每个模型请求都被拒（`no_routes`，T05 §4.5）。
 - **第 10 步（模型网关与出网代理，T04-4 第四部分）**：[`gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs)。
   - **配置**：`[gateway]` 在第 1 步与 `--check` 里校验（未知键、为 0 的上限、请求体大于内存额度、超时不一致：`config_invalid`，78）。
     打开密钥库时一并载入网关令牌的哈希（`kernel/secrets/gateway_tokens.json`）：读不了是 `secrets_unavailable`（65）；文件损坏则丢弃全部令牌并告警，LISA 下次启动时拿新令牌（T05 §4.12）。
   - **监听**：第 10 步自己绑定 `[listen] gateway`。绑定不上即 `gateway_bind`（69），失败文件与 `daemon.stopping` 同上。
-    `Booted::serve` 在控制 socket 绑定之后、第 13 步拉起 LISA 之前开始接受连接。关闭时它与控制 socket 一起停止接受，进行中的请求继续；
-    服务停完后先等计量把已完成的请求记进账本、再等审计队列写完（各最多 2 秒），然后写 `daemon.stopping`。
+    `Booted::serve` 在控制 socket 绑定之后、第 13 步拉起 LISA 之前开始接受连接。关闭时它在控制 socket 停止接受的同时立即停止接受（不等 5 秒宽限，#315 评审），进行中的请求继续；
+    服务停完后作废 LISA 的令牌（LISA 已停，下次启动再签；T05 §4.12 只在崩溃时保留），先等计量把已完成的请求记进账本、再等审计队列写完（各最多 2 秒），然后写 `daemon.stopping`。
   - **请求管线**：`Upstream`（系统根证书或 `[gateway] ca_bundle`；一张都载不进来时记错误，之后每个上游请求都失败）外面包 `Metering`。
     - 账本是 T03 的 `UsageStore`（`KernelLedger`）：`record_model` 即 `UsageStore::record`，`totals` 按同名的键；
       `GET /v2/usage` 的行由按小时桶聚合，只算模型来源，T03 不记的字段（失败数、缓存 token、估算请求数）为 `null`；按会话不从小时桶回答，返回错误。
@@ -265,17 +269,21 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **出网代理**：不是 origin-form 的请求（`CONNECT`、绝对 URI）交给 T06 的出网代理（`EgressHandoff`）。它的策略是 T02 的 `decide_egress` 与 `denied_address`（`RulesEgress`，用第 9 步的规则）。
     凭据表是 `Booted.model_gateway.egress_credentials`，第 7 步签发 `exec-*`、`svc-*`、`harness-*` 时写入；在那之前为空，代理一律回 407。
   - **紧急停止**：处于紧急停止时，网关在启动时就停住（G3 返回 503 `stopped`），并再次作废全部令牌。
+  - **作废写不进去时**（T05 §4.6.2）：令牌在内存里立即作废；写盘失败时间隔 0、100、500 毫秒重试三次，仍失败则记错误日志（重启会让它复活）。
+    适用于紧急停止时的启动、`end_run` 与关闭时作废 LISA 的令牌。审计记录还缺一个登记的事件类型（T03 的 `EVENT_KINDS`），待定。
   - **没有接的部分（都从严）**：
     - A 模式（会话归属，`Metering::with_sessions`，T05-16）：模型请求都记为无归属，内核上下文的 `brokers.gateway` 仍为假。
     - `EgressGrant::Live`（按当前代际与活着的信封逐次判定）：一律以 `live_grant_pending` 拒绝，随第 7 步签发凭据时接入。
-    - 代际切换时的 `set_models` 与 `set_budgets`（T04-11）；网关的注册表是第 10 步编译的内置注册表（代际的覆盖与路由随 T08）。
+    - 代际切换时的 `set_models` 与 `set_budgets`（T04-11）：网关用启动时第 10 步编译的注册表与第 8 步读的预算。
     - 运行时的紧急停止端点：接上时要调用 `model_gateway.gateway.set_stopped`。
     - 探测、`/v2/models/*` 与 `/v2/usage` 端点（T05-12、T05-13）还没有路由。
 - **第 11 步（LISA 的网关令牌）**：第 13 步每次拉起 `lisa` 之前调用 `gateway.lisa.for_next_start()`（`LisaTokens`）。
   - **令牌**：作废 LISA 之前的令牌，再签一个新的（绑定 harness 账户的 UID，无有效期、无自身预算）。
     用它解析 T05 的 `LisaModelEnv`：其中只有指向本网关的地址与令牌，从不含服务商密钥。
   - **web 令牌**：附上内核密钥 `lisa_web_token`，即 `kernel/secrets/lisa_web_token`：64 个小写十六进制字符加换行，0600，首次使用时原子写入，重启后不变。
-    内容不对时不覆盖，那次启动被拒；删掉后会重新生成。它不在 T05 的密钥库里，所以会话记录的密钥扫描（T03 §4.13）不覆盖它。
+    内容不对时不覆盖，那次启动被拒；删掉后会重新生成。创建时的临时文件名是密钥库自己的 `.tmp-…`，中途崩溃由密钥库的恢复删掉，不留副本。
+    **放在文件里而不进 T05 的密钥库**（#315 评审要求记下决定）：库里的值只在网关 crate 内经 `expose()` 读出（T05 §4.2 列出了全部调用点），守护进程要读它就得加一条读出路径；
+    库的端点还会列出它、允许 operator `PUT`/`DELETE` 它（T11 §12 第 14 行的“保留名”尚未实现）。代价是会话记录的密钥扫描（T03 §4.13）不覆盖它，作为后续项。T04 的使用方（Track A）同意此做法。
   - **出错**：只拒绝那一次 `lisa` 的启动，从不拒绝内核启动（F07 §3.5 第 11 步没有失败码）。紧急停止期间不签。`LisaEnv` 的 `Debug` 只列变量名。
   - **定时运行（第 14 步，T04-9 用）**：`gateway_start.runs`（`RunEnvSource`，同样由 `LisaTokens` 实现）给每次定时运行签一个自己的 `heartbeat` 令牌：
     绑定 harness 账户的 UID，带清单的 `[budget]`（在会话预算之上，计在内存里），以运行的墙钟时间为有效期（为 0 拒绝），并记下这次运行的会话
@@ -290,6 +298,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - 代际预算到达网关；记一条用量后，预算报告与按模型、按天的行都看得到。
     - 第 13 步用第 11 步的环境拉起 `lisa`。
     - 定时运行：各自的 `heartbeat` 令牌（预算、到期、会话、结束即作废、与 LISA 的令牌互不影响、紧急停止与无墙钟时间时不签）。
+    - 一次成功的请求：经启动时接好的网关、对着 `tests/mock-upstream` 的 TLS 模拟服务商（经 `[gateway] ca_bundle` 信任），返回 200，服务商收到存下的密钥，网关令牌没有外泄，用量进了 T03 账本，审计有 `status` 为 200 的 `model.request`。
+    - `import_dir`：导入并审计，值不变不重复，目录缺失拒绝启动。
+    - 代际路由到达网关；路由不能编译时第 8 步拒绝。计划内关闭作废 LISA 的令牌；作废写不进去时报错、内存里仍已作废；按天的用量窗口有上限（400 天）。
 - **会话服务（T04-4 第二部分）**：第 10 步打开密钥库之后建好 `Booted.session_service`（每次成功启动都是 `Some`）、`Booted.approvals`（`kernel/approvals/` 的确认代理，T04-10）与 `Booted.context`。
   它的密钥扫描要用第 10 步的密钥库，所以算作第 10 步的末尾（T03 §4.9.1 写的“第 9 步后”）。起不来（确认代理、内核上下文或会话服务）以 `sessions_unavailable`（第 10 步，65，F07 §3.5）拒绝启动，
   同样写 `startup-failure.json` 与 `daemon.stopping`（评审 #273：此前报成第 6 步的 `storage_unreadable`，而失败发生在第 10 步之后）。端口（[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs)）：

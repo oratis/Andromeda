@@ -425,6 +425,11 @@ async fn the_generations_budgets_and_t03s_ledger_meter_the_gateway() {
     };
     assert_eq!(ledger.query(&earlier).unwrap(), Vec::new());
     assert!(ledger.query(&ask(UsageBy::Session)).is_err());
+    let years = UsageQuery {
+        since: hour - chrono::Duration::days(800),
+        ..ask(UsageBy::Day)
+    };
+    assert!(ledger.query(&years).is_err(), "the day walk is bounded");
     kernel.stop("test").await;
 
     let view = f.home().join("harness/harness.toml");
@@ -585,5 +590,272 @@ async fn each_scheduled_run_gets_a_heartbeat_token_of_its_own() {
         .await
         .unwrap_err();
     assert!(refusal.contains("emergency stop"), "{refusal}");
+    kernel.stop("test").await;
+}
+
+/// Step 10: `[secrets] import_dir` (T05 §4.2.2) is imported at the start,
+/// each imported key with its `secret.set` (source `import`, set by the
+/// kernel); the same value again changes nothing; a directory that cannot
+/// be listed refuses the start (`secrets_unavailable`).
+#[tokio::test]
+async fn step_10_imports_the_injected_keys() {
+    let f = fixture!();
+    let import = f.dir.path().join("import");
+    fs::create_dir_all(&import).unwrap();
+    fs::write(import.join("anthropic_api_key"), "sk-ant-imported\n").unwrap();
+    let good = fs::read_to_string(&f.config).unwrap();
+    fs::write(
+        &f.config,
+        format!("{good}[secrets]\nimport_dir = \"{}\"\n", import.display()),
+    )
+    .unwrap();
+    f.boot().await.unwrap().stop("test").await;
+    let set: Vec<serde_json::Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "secret.set")
+        .collect();
+    assert_eq!(set.len(), 1, "{set:?}");
+    assert_eq!(set[0]["data"]["name"], "anthropic_api_key");
+    assert_eq!(set[0]["data"]["source"], "import");
+    assert_eq!(set[0]["data"]["set_by"], "kernel");
+    assert_eq!(set[0]["principal"], "kernel");
+    assert!(
+        f.kernel()
+            .join("secrets/meta/anthropic_api_key.json")
+            .exists()
+    );
+
+    f.boot().await.unwrap().stop("test").await;
+    let again = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "secret.set")
+        .count();
+    assert_eq!(again, 1, "an unchanged value is not set again");
+
+    fs::remove_dir_all(&import).unwrap();
+    let failure = refused(f.boot().await, 10, "secrets_unavailable", 65);
+    assert!(failure.message.contains("import_dir"), "{failure}");
+}
+
+/// A planned shutdown stops `lisa`, so LISA's token is revoked with it
+/// (T05 §4.12 keeps it only across a crash).
+#[tokio::test]
+async fn a_planned_shutdown_revokes_lisas_token() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let token =
+        env(&kernel.gateway_start.lisa.for_next_start().await.unwrap())["ANTHROPIC_API_KEY"]
+            .clone();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(kernel.serve(async {
+        let _ = stopped.await;
+    }));
+    wait_for(&f.control()).await;
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert!(
+        kernel
+            .model_gateway
+            .tokens
+            .verify(token.as_bytes(), Utc::now())
+            .is_none()
+    );
+    kernel.stop("test").await;
+}
+
+/// Routes for the mock: the chat route, and the mock's models allowed.
+const ROUTES: &str = "schema = 1\n[routes]\nchat = { provider = \"anthropic\", model = \"claude-mock-smoke\" }\n\
+                      [[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-mock-*\"]\n";
+
+/// The generation's model layer reaches the gateway: without routes every
+/// model request is refused (`no_routes`), with them LISA's environment
+/// names the routed model; routes that do not compile refuse the start at
+/// step 8, naming the file.
+#[tokio::test]
+async fn the_generations_routes_reach_the_gateway() {
+    let f = fixture!();
+    let models = f.dir.path().join("lib/defaults/harness/models");
+    fs::create_dir_all(&models).unwrap();
+    fs::write(models.join("routes.toml"), ROUTES).unwrap();
+    let kernel = f.boot().await.unwrap();
+    let lisa = env(&kernel.gateway_start.lisa.for_next_start().await.unwrap());
+    assert!(
+        lisa.values()
+            .any(|value| value.contains("claude-mock-smoke")),
+        "{:?}",
+        lisa.keys().collect::<Vec<_>>()
+    );
+    kernel.stop("test").await;
+    let view = f.home().join("harness/models/routes.toml");
+    let _ = fs::set_permissions(&view, fs::Permissions::from_mode(0o600));
+    fs::write(&view, "schema = 1\n[routes]\nchat = 7\n").unwrap();
+    let failure = refused(f.boot().await, 8, "no_usable_generation", 65);
+    assert!(failure.message.contains("models/"), "{failure}");
+}
+
+/// One model request that succeeds, through the gateway as boot wired it:
+/// the token checked, the stored provider key put on the request to a TLS
+/// upstream (the mock, trusted through `[gateway] ca_bundle`), the answer
+/// relayed, the use in T03's ledger and a `model.request` in the audit log.
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one request: mock, registry, key, kernel, checks")]
+async fn a_model_request_reaches_the_provider_with_its_key() {
+    use andromeda_mock_upstream::{Mock, scenario, serve, tls, upstream};
+    let f = fixture!();
+    let pki = tls::generate(&["localhost"]).unwrap();
+    let ca = f.dir.path().join("ca.pem");
+    fs::write(&ca, &pki.ca_pem).unwrap();
+    let key = "sk-ant-provider-key-for-the-mock";
+    let scenarios = scenario::load_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/mock-upstream/scenarios"),
+    )
+    .unwrap();
+    let mock = Mock::new(
+        scenarios,
+        Mock::parse_keys(&format!("schema = 1\n[keys]\n\"localhost\" = \"{key}\"\n")).unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = upstream(std::sync::Arc::clone(&mock));
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::clone(&pki.server));
+    tokio::spawn(async move { match serve::tls(listener, app, acceptor).await {} });
+    // The registry's anthropic entry points at the mock (a local network).
+    let providers = f.dir.path().join("lib/providers/builtin.toml");
+    let shipped = fs::read_to_string(&providers).unwrap();
+    let pointed = shipped.replacen(
+        "base_url = \"https://api.anthropic.com\"",
+        &format!("base_url = \"https://localhost:{port}\"\nnetwork = \"local\""),
+        1,
+    );
+    assert_ne!(pointed, shipped);
+    fs::write(&providers, pointed).unwrap();
+    let good = fs::read_to_string(&f.config).unwrap();
+    fs::write(
+        &f.config,
+        format!("{good}[gateway]\nca_bundle = \"{}\"\n", ca.display()),
+    )
+    .unwrap();
+    // Generation 1's routes (T08's models/ layer), from the factory layer.
+    let models = f.dir.path().join("lib/defaults/harness/models");
+    fs::create_dir_all(&models).unwrap();
+    fs::write(models.join("routes.toml"), ROUTES).unwrap();
+    f.boot().await.unwrap().stop("test").await;
+    assert!(f.home().join("harness/models/routes.toml").exists());
+    {
+        let (backend, _) = FileBackend::open(&f.kernel().join("secrets")).unwrap();
+        let store = SecretStore::open(Box::new(backend)).unwrap();
+        store
+            .put(
+                SecretName::new("anthropic_api_key").unwrap(),
+                SecretValue::new(key.as_bytes().to_vec()).unwrap(),
+                Principal::Operator,
+                SecretSource::Stdin,
+                Utc::now(),
+            )
+            .unwrap();
+    }
+    let kernel = f.boot().await.unwrap();
+    let addr = kernel.model_gateway.addr;
+    let usage = kernel.usage.clone();
+    // Bound to this test's own uid, so the peer check passes on Linux.
+    let token = kernel
+        .model_gateway
+        .tokens
+        .issue(TokenLabel::Lisa, Some(f.me), None, None, Utc::now())
+        .unwrap()
+        .value()
+        .to_owned();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(kernel.serve(async {
+        let _ = stopped.await;
+    }));
+    wait_for(&f.control()).await;
+    let body = r#"{"model":"claude-mock-smoke","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}"#;
+    let reply = exchange(
+        addr,
+        format!(
+            "POST /anthropic/v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: {token}\r\n\
+             anthropic-version: 2023-06-01\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(reply.contains("pong"), "{reply}");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let auth = requests[0].auth.as_ref().unwrap();
+    assert!(auth.ok, "the provider got its stored key: {auth:?}");
+    assert!(
+        requests[0].gateway_token_hits.is_empty(),
+        "the gateway token stays home"
+    );
+    for _ in 0..200 {
+        let day = usage.day(Utc::now().date_naive());
+        if day
+            .by_source
+            .get(&andromeda_runtime::usage::Source::Model)
+            .is_some_and(|u| u.requests >= 1)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let day = usage.day(Utc::now().date_naive());
+    let model = &day.by_source[&andromeda_runtime::usage::Source::Model];
+    assert_eq!(
+        (model.requests, model.tokens_in, model.tokens_out),
+        (1, 5, 1)
+    );
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    let request = f
+        .audit()
+        .into_iter()
+        .find(|r| r["kind"] == "model.request" && r["data"]["provider"] == "anthropic")
+        .expect("a model.request for the provider");
+    assert_eq!(request["data"]["status"], 200, "{request}");
+}
+
+/// T05 §4.6.2: a revocation that cannot be written is retried, then
+/// reported; the token is revoked in memory regardless.
+#[tokio::test]
+async fn an_unwritable_revocation_is_reported_and_holds_in_memory() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let session: andromeda_core::SessionId =
+        "7979a783-3202-4c37-81e0-5504bb5f6049".parse().unwrap();
+    let run = kernel
+        .gateway_start
+        .runs
+        .for_run(session, None, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let token = run
+        .set
+        .iter()
+        .find(|(k, _)| k == "ANTHROPIC_API_KEY")
+        .unwrap()
+        .1
+        .clone();
+    let secrets = f.kernel().join("secrets");
+    fs::set_permissions(&secrets, fs::Permissions::from_mode(0o500)).unwrap();
+    let ended = kernel.gateway_start.runs.end_run(run.token).await;
+    fs::set_permissions(&secrets, fs::Permissions::from_mode(0o700)).unwrap();
+    if ended.is_ok() {
+        eprintln!("skipped: this user writes into a read-only directory (root)");
+        kernel.stop("test").await;
+        return;
+    }
+    assert!(ended.unwrap_err().contains("cannot revoke"));
+    let tokens = &kernel.model_gateway.tokens;
+    assert!(
+        tokens.verify(token.as_bytes(), Utc::now()).is_none(),
+        "in memory"
+    );
     kernel.stop("test").await;
 }
