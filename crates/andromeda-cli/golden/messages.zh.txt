@@ -133,7 +133,7 @@
 [Doctor::PostureDegraded] 降级       egress_not_enforced、cgroup_not_delegated
 [Doctor::PostureDegraded] 降级       无
 [Doctor::PostureDegraded] 降级       未知
-[Doctor::PostureUnknown] 姿态       未知（见 posture 检查）
+[Doctor::PostureUnknown] 姿态       未知（见下面的检查）
 [Doctor::Boundary] disposable · 边界 container
 [Doctor::Boundary] personal · 边界 none：没有机器边界，命令执行会被拒绝
 [Doctor::Separation] 主体分离（full）

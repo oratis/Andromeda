@@ -411,7 +411,8 @@ pub(crate) enum DoctorMsg {
         codes: Option<Vec<String>>,
     },
     /// In place of the block when the body has no posture (not served,
-    /// refused, malformed): the `posture` check says why.
+    /// refused, malformed, or no answer at all): the checks below say why,
+    /// `posture` among them only when the daemon answered (#296 re-review).
     PostureUnknown,
     Header {
         cli: String,

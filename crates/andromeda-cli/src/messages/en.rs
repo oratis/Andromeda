@@ -505,7 +505,7 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::PostureDegraded { codes } => {
             format!("Degraded   {}", list_or_none(codes.as_deref()))
         }
-        DoctorMsg::PostureUnknown => "Posture    unknown (see the posture check)".to_owned(),
+        DoctorMsg::PostureUnknown => "Posture    unknown (see the checks below)".to_owned(),
         DoctorMsg::Header {
             cli,
             daemon,

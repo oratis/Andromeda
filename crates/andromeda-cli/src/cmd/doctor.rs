@@ -1110,7 +1110,8 @@ fn report(
 
 /// The posture block (T07 §4.10, T07-11): six lines from the body of
 /// `GET /v2/posture`, before the checks; one line saying the posture is
-/// unknown when the body has none (the `posture` check says why). A value
+/// unknown when the body has none (the checks below say why: `posture`
+/// when the daemon answered, else `daemon`, `api_version` or `identity`). A value
 /// the body lacks, or carries in a shape that cannot be read, is shown as
 /// unknown, never as none (ADR 0007): a list with one unreadable entry is
 /// unknown as a whole. The limits' sources and the host's `MemTotal` come
@@ -1490,11 +1491,11 @@ mod tests {
         }
         assert_eq!(
             render(&Value::Null, crate::messages::Lang::En),
-            ["Posture    unknown (see the posture check)"]
+            ["Posture    unknown (see the checks below)"]
         );
         assert_eq!(
             render(&Value::Null, crate::messages::Lang::Zh),
-            ["姿态       未知（见 posture 检查）"]
+            ["姿态       未知（见下面的检查）"]
         );
     }
 

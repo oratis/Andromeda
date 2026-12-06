@@ -133,7 +133,7 @@
 [Doctor::PostureDegraded] Degraded   egress_not_enforced, cgroup_not_delegated
 [Doctor::PostureDegraded] Degraded   none
 [Doctor::PostureDegraded] Degraded   unknown
-[Doctor::PostureUnknown] Posture    unknown (see the posture check)
+[Doctor::PostureUnknown] Posture    unknown (see the checks below)
 [Doctor::Boundary] disposable · boundary container
 [Doctor::Boundary] personal · boundary none: no machine boundary, so commands are refused
 [Doctor::Separation] principals separated (full)

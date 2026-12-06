@@ -465,7 +465,7 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::PostureDegraded { codes } => {
             format!("降级       {}", list_or_none(codes.as_deref()))
         }
-        DoctorMsg::PostureUnknown => "姿态       未知（见 posture 检查）".to_owned(),
+        DoctorMsg::PostureUnknown => "姿态       未知（见下面的检查）".to_owned(),
         DoctorMsg::Header {
             cli,
             daemon,

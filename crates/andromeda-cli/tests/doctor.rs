@@ -296,7 +296,7 @@ fn what_andromedad_does_not_report_yet_is_skipped() {
     let stdout = text(&human.stdout);
     assert_eq!(
         stdout.lines().nth(1),
-        Some("Posture    unknown (see the posture check)"),
+        Some("Posture    unknown (see the checks below)"),
         "{stdout}"
     );
 }
