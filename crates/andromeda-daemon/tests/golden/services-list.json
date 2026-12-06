@@ -1,0 +1,31 @@
+{
+  "components": [],
+  "cpu_interval_ms": null,
+  "groups": [],
+  "latency": null,
+  "limits": null,
+  "sampled_at": "<now>",
+  "services": [
+    {
+      "account": "tool",
+      "cpu_millis": null,
+      "cpu_seconds": null,
+      "critical": false,
+      "detail": null,
+      "last_exit": null,
+      "log": "logs/web.log",
+      "memory_bytes": null,
+      "memory_source": null,
+      "name": "web",
+      "next_restart_in_ms": null,
+      "pid": 42,
+      "ready_at": "<time>",
+      "restarts_in_window": 0,
+      "source": "generation",
+      "started_at": "<time>",
+      "state": "ready",
+      "uptime_seconds": "<seconds>",
+      "window_seconds": 60
+    }
+  ]
+}

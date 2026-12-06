@@ -434,7 +434,14 @@ Stopped ──start──► Starting ──ready──► Ready
 - **与上文的差别**：
   - `on_disconnect` 暂为 `kill`（T06 §4.3.4 对服务写的是 `detach`）：在 `andromedad` 重启后经 `list`/`attach` 重新接管已有服务之前，`detach` 会让每次重启多出一份进程。接管随第二部分。
   - 服务不受墙钟限制：请求的 `wall_seconds` 取助手的上限 14400（助手只对执行类进程设兜底）。
-  - `GET /v2/services` 的 CPU、内存字段随 cgroup 读取（F06 §3.3）；`POST /v2/services/{name}/restart` 的处理函数、代际清单的载入与内置 `lisa` 清单（T11）随第二部分与 T04-4 第二部分。
+  - `GET /v2/services` 的 CPU、内存字段随 cgroup 读取（F06 §3.3）；代际清单的载入与内置 `lisa` 清单（T11）随第二部分与 T04-4 第二部分。
+  - 现状（Track C，[`services.rs`](../../../crates/andromeda-daemon/src/services.rs)）：`GET /v2/services` 与 `POST /v2/services/{name}/restart` 已挂上端点表的两行。
+    监督器由启动序列第 13 步启动（尚未接入），`Booted.supervisor` 在此之前为 `None`，两个端点都答 503 `sandbox_unavailable`。
+    列表按 F06 §3.3 的形状给出监督器知道的字段，运行中的服务另给 `uptime_seconds`；`memory_bytes`、`memory_source`、`cpu_seconds`、`cpu_millis`、`cpu_interval_ms`、`limits`、`latency` 暂为 `null`，
+    `components`、`groups` 暂为空，随 cgroup 读取与其他部件的状态补上。重启是人的操作：请求先以调用者的主体同步写一条 `service.restart_requested{service}`（00 §7，#266 评审后新增的事件类型），再交给监督器；
+    重启本身只有监督器写的那一条 `service.restarted{reason:"operator"}`（评审前路由另写一条 `service.restarted{reason:"requested"}`，每次重启出现两条，已改）。
+    写不进审计时答 503 `storage_unavailable` 且不重启；名字不存在时答 404 且不写审计；监督器已不再接受命令（正在停止）时答 503 `sandbox_unavailable`；请求体只能为空或 `{}`。
+    列表另有监督器的 `detail`（F06 §3.3）。两种应答的完整形状锁在 `crates/andromeda-daemon/tests/golden/services-*.json`。
 
 #### 代际激活后的重载
 

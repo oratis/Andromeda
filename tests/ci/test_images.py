@@ -687,7 +687,7 @@ class SbomTests(unittest.TestCase):
 # The doctor checks a running container still skips, in the order the run
 # reports them (sorted), each a pending step with its reason (#245).
 DOCTOR_PENDING = ",".join("DOCTOR_" + name for name in
-                          ["APPROVALS", "DISK", "GENERATION", "POSTURE", "PROVIDERS", "SANDBOX", "SERVICES"])
+                          ["APPROVALS", "DISK", "GENERATION", "POSTURE", "PROVIDERS"])
 
 FAKE_DOCKER = r'''#!PYTHON
 import io, json, os, sys, tarfile
@@ -899,7 +899,9 @@ if command == "exec":
             if doctor == "started_and_failed":
                 offline["startup_failure"] = {"step": 5, "code": "x"}
             say(json.dumps({"health": None, "offline": offline, "checks": checks[:1]}) + "\n", 3)
-        pending = ["posture", "sandbox", "services", "generation", "approvals", "disk", "operator_tty"]
+        # GET /v2/services is served (#266): its two checks answer.
+        checks += [{"name": name, "status": "pass", "message": ""} for name in ("services", "sandbox")]
+        pending = ["posture", "generation", "approvals", "disk", "operator_tty"]
         if doctor == "providers_served":
             # Served: a fresh container has no key, so it fails.
             checks.append({"name": "providers", "status": "fail", "message": ""})
