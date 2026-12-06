@@ -129,3 +129,94 @@
 [Keys::ProbeFailed disabled] openrouter ✘ the provider is not enabled; run `andromeda setup` to choose it.
 [Keys::ProbeFailed upstream_error] openrouter ✘ the provider answered with an error (HTTP 500): could not resolve openrouter.ai
 [Keys::ProbeFailed something_new] openrouter ✘ the provider answered with an error: could not resolve openrouter.ai
+[Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · state volume schema 1 · profile cli
+[Doctor::Header] Andromeda 9.9.9 · andromedad (version not reported) · API v2
+[Doctor::HeaderOffline] Andromeda 9.9.9 · andromedad is not reachable
+[Doctor::DaemonAnswers] andromedad 9.9.9 answers (up 2h 13m)
+[Doctor::DaemonAnswers] andromedad answers
+[Doctor::DaemonFailed] andromedad answered, but not with its health: andromedad refused GET /v2/health: HTTP 500.
+[Doctor::DaemonUnreachable] cannot find the control interface /tmp/t/andromedad.sock
+[Doctor::ApiVersion] control API v2
+[Doctor::ApiVersionMismatch] andromedad speaks control API version 1, this CLI speaks v2: install matching versions
+[Doctor::ApiVersionMismatch] andromedad speaks control API version (none), this CLI speaks v2: install matching versions
+[Doctor::NotServed] this andromedad does not report it yet
+[Doctor::NotVisible] not shown to the harness principal
+[Doctor::RequestFailed] could not be read: andromedad refused GET /v2/services: HTTP 500.
+[Doctor::NotReported] andromedad did not report it
+[Doctor::Identity] operator (uid 1001)
+[Doctor::Identity] harness: an operator sees more of this report
+[Doctor::PostureMissing] andromedad answered without a posture: nothing about isolation can be vouched for
+[Doctor::Boundary] disposable · boundary container
+[Doctor::Boundary] personal · boundary none: no machine boundary, so commands are refused
+[Doctor::Separation] principals separated (full)
+[Doctor::Separation] principal separation degraded: the agent's processes are not kept apart
+[Doctor::NoSandbox] no sandbox backend: commands cannot be confined
+[Doctor::Sandbox] linux-landlock: uid_separation, landlock, seccomp
+[Doctor::Egress] outbound network enforced
+[Doctor::Egress] outbound network cooperative: the allowlist is not enforced by the kernel
+[Doctor::Egress] outbound network none: nothing controls outbound traffic
+[Doctor::LimitsDelegated] cgroup limits delegated
+[Doctor::LimitsNotDelegated] cgroups not delegated: limits fall back to rlimits
+[Doctor::Resources] CPU 2000m · memory 6.0 GiB (2000m and 5.5 GiB recommended)
+[Doctor::Resources] CPU unknown · memory unknown (2000m and 5.5 GiB recommended)
+[Doctor::PersonalDataHidden] no personal data visible to tools
+[Doctor::PersonalDataUnhidden] personal data is visible to the agent's tools
+[Doctor::HarnessSandboxed] LISA runs sandboxed
+[Doctor::HarnessUnsandboxed] LISA runs without a sandbox
+[Doctor::HarnessUnknown] LISA's isolation is not reported (not running, or not shown to this principal)
+[Doctor::LisaWebReachable] tools can reach LISA's web server on the loopback, which LISA trusts as its owner: a tool could approve its own requests (give the container CAP_NET_ADMIN)
+[Doctor::LisaWebNotReported] not reported yet: andromedad does not say whether tools can reach LISA's web server on the loopback
+[Doctor::DegradedMissing] the posture lists no degradations at all, so this cannot be confirmed
+[Doctor::ChannelWithdrawn] the package channel is withdrawn (integrity unknown): system files may have changed. Check them, then delete /tmp/t-sandbox/withdrawn.json and restart the helper
+[Doctor::ChannelWithdrawn] the package channel is withdrawn (integrity): system files may have changed. Check them, then delete /tmp/t-sandbox/withdrawn.json and restart the helper
+[Doctor::ChannelDetectionOnly] the root package channel is on, with protected files only detected and restored, not blocked
+[Doctor::ChannelReported] the package channel reports normally
+[Doctor::ChannelUnknown] the package channel is not reported (unknown)
+[Doctor::ServicesUnlisted] andromedad lists no services, not even LISA
+[Doctor::NotRecognized] andromedad does not recognize the current identity
+[Doctor::OfflineIdentity] caller   uid 1000 (ada), not in the andromeda-operators group
+[Doctor::OfflineIdentity] caller   uid 1000, added to andromeda-operators; log in again to use it
+[Doctor::OfflineIdentity] caller   uid 0 (root), in the andromeda-operators group
+[Doctor::SandboxReady] linux-landlock ready
+[Doctor::SandboxReady] ready
+[Doctor::SandboxUnavailable] the sandbox is not ready (unknown): commands get sandbox_unavailable
+[Doctor::ServicesReady] 3 services ready
+[Doctor::ServicesNotReady] not ready: notes backoff
+[Doctor::ServicesFailed] critical services failed: lisa
+[Doctor::SafeMode] in safe mode (because of lisa)
+[Doctor::SafeMode] in safe mode
+[Doctor::ProvidersOk] the last probe passed: anthropic
+[Doctor::ProvidersFailed] the last probe failed: openrouter; see `andromeda keys list`
+[Doctor::ProvidersNotProbed] not probed yet: anthropic, openai
+[Doctor::ProvidersNoKey] no enabled provider has a key: add one with `andromeda keys add <provider>`
+[Doctor::Generation] 17 (marked good)
+[Doctor::Generation] 17 (last known good 15), awaiting review
+[Doctor::Generation] 1 (none marked good yet)
+[Doctor::Approvals] none pending
+[Doctor::Approvals] 2 pending, the oldest for 5m 1s
+[Doctor::NotStopped] not in emergency stop
+[Doctor::Stopped] The system is in emergency stop (since 2026-12-04T10:00:00Z, triggered by operator). Resume it with `andromeda resume`.
+[Doctor::Stopped] The system is in emergency stop. Resume it with `andromeda resume`.
+[Doctor::AuditWritable] the audit log is writable
+[Doctor::AuditUnwritable] the audit log cannot be written: nothing that must be audited can run
+[Doctor::Disk] 41.2 GiB free
+[Doctor::CliPath] /opt/andromeda/bin/andromeda
+[Doctor::CliPathOther] /home/ada/.cargo/bin/andromeda, not /opt/andromeda/bin/andromeda: check it is the installed version
+[Doctor::CliPathMissing] andromeda is not on PATH
+[Doctor::ProcReadable] /proc shows other processes
+[Doctor::ProcHidden] /proc is mounted with hidepid, so where an approval comes from cannot be checked
+[Doctor::NoProc] no /proc here
+[Doctor::TerminalPrivate] this terminal is not writable by its group
+[Doctor::TerminalGroupWritable] other users may write to this terminal: run `mesg n`
+[Doctor::NoTerminal] not run from a terminal
+[Doctor::Summary] 15 checks: 11 passed, 1 warning, 1 failed, 2 skipped
+[Doctor::Unreachable] andromedad cannot be reached; the report shows what could be checked here
+[Doctor::ChecksFailed] some checks failed; see the report
+[Doctor::OfflineSocket] socket   /tmp/t/andromedad.sock does not exist
+[Doctor::OfflineSocket] socket   /tmp/t/andromedad.sock exists, but nothing answers on it
+[Doctor::OfflineVolume] volume   VERSION 1
+[Doctor::OfflineVolume] volume   VERSION cannot be read: No such file or directory (os error 2)
+[Doctor::OfflineStartupFailure] startup  the last start failed at step 7: secrets_unavailable: cannot open the secret store. Fix: sudo andromeda rescue fix-perms
+[Doctor::OfflineStartupFailure] startup  the last start failed: config_invalid: bad toml.
+[Doctor::OfflineCheck] check    andromedad --check exited 78: andromedad.toml: unknown key
+[Doctor::OfflineCheck] check    andromedad --check did not finish

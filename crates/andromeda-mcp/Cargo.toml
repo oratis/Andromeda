@@ -11,6 +11,9 @@ rust-version.workspace = true
 # Ids, and `canonical_json` + `hex` for the input digest the gate computes too
 # (T09 §4.3, T11 §4.5.2).
 andromeda-core.workspace = true
+# RFC 3339 checks of the usage tool's times (T09 §4.5.4); already locked
+# through andromeda-core and the CLI.
+chrono.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
