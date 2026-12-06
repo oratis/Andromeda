@@ -79,6 +79,8 @@ jobs:
       ANDROMEDA_TEST_PREFIX: ci-${{ matrix.profile }}-${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false   # the job holds packages: write; the token stays out of .git/config
       - name: Create the buildx builder
         run: |
           mkdir -p out/reports out/digest
