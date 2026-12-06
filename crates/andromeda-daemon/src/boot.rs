@@ -11,7 +11,10 @@
 //! fallback to `good`, recovery, factory updates), 10–11 (gateway and its
 //! token), 13 (supervisor) and 14 (scheduler) come with T07, T08, T05,
 //! T04-6 and T04-9; `daemon.started.data.pending_steps` lists them, so the
-//! audit says what this start did not do.
+//! audit says what this start did not do. After step 8, before step 9,
+//! the safe-mode marker is read (T04-12): [`Booted::held`] is what step 13
+//! must not start, and after a rollback it made, step 13 calls
+//! `SafeMode::lisa_ready` once LISA is ready.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -136,6 +139,13 @@ pub struct Booted {
     pub stopped: Arc<AtomicBool>,
     /// T04-8: `stop-all` and `resume`, over `kernel/stopped`.
     pub emergency: Arc<crate::stop::EmergencyStop>,
+    /// Safe mode (T04-12, F07 §4.3): the marker as loaded, kept current.
+    pub safe_mode: crate::safe_mode::SafeMode,
+    /// What step 13 must do about the marker found at this start: the
+    /// services it must not start (T04-12). After `Recovered`, step 13
+    /// calls `safe_mode.lisa_ready()` once LISA is ready: that ends safe
+    /// mode (F07 §4.3 step 2, `lisa.health`).
+    pub held: crate::safe_mode::AtStart,
     /// The executor service (T06), once boot step 7 has connected the
     /// helper. `None` until then: `/v2/exec` answers 503
     /// `sandbox_unavailable`.
@@ -164,6 +174,22 @@ impl std::fmt::Debug for Booted {
 /// # Errors
 /// The first failing step.
 pub async fn boot(config_path: &Path, env: BootEnv) -> Result<Booted, StartupFailure> {
+    boot_with(config_path, env, &crate::safe_mode::NoRollback).await
+}
+
+/// [`boot`] with the rollback that safe mode's decision at the start may
+/// make (F07 §4.3 step 2): T08-11's once #244 is wired, [`NoRollback`]
+/// until then; tests give their own.
+///
+/// [`NoRollback`]: crate::safe_mode::NoRollback
+///
+/// # Errors
+/// As [`boot`].
+pub async fn boot_with(
+    config_path: &Path,
+    env: BootEnv,
+    rollback: &dyn crate::safe_mode::Rollback,
+) -> Result<Booted, StartupFailure> {
     let LoadedConfig { paths, config, .. } =
         config::load(config_path, env.config_owner, &env.layout)?;
     // Step 1 (rest): files are private unless created with explicit modes
@@ -186,7 +212,7 @@ pub async fn boot(config_path: &Path, env: BootEnv) -> Result<Booted, StartupFai
         )
     })?;
     let now = env.now;
-    let result = boot_locked(&paths, config, resolved, lock, now).await;
+    let result = boot_locked(&paths, config, resolved, lock, now, rollback).await;
     if let Err(failure) = &result {
         record_failure(&paths, failure, Utc::now());
     }
@@ -194,12 +220,14 @@ pub async fn boot(config_path: &Path, env: BootEnv) -> Result<Booted, StartupFai
     result
 }
 
+#[allow(clippy::too_many_lines)] // T04 §4.3's steps, in order
 async fn boot_locked(
     paths: &Paths,
     config: DeploymentConfig,
     resolved: ResolvedAccounts,
     lock: File,
     now: DateTime<Utc>,
+    rollback: &dyn crate::safe_mode::Rollback,
 ) -> Result<Booted, StartupFailure> {
     crate::check::state_volume(
         paths.home(),
@@ -220,14 +248,20 @@ async fn boot_locked(
         storage: &storage,
     };
     write_started(&started, now).await?;
-    // Step 8 (the active generation), step 9 (its rules), then step 10's
-    // secret store.
-    let loaded = activate_generation(paths, now).and_then(|active| {
+    // Step 8 (the active generation), then safe mode's decision at the
+    // start, whose rollback to `good` makes a new current generation: so
+    // before step 9, and the rules are those of the generation that runs
+    // (#311 review minor 1). Then step 9 (its rules) and step 10's secret
+    // store.
+    let loaded = async {
+        let active = activate_generation(paths, now)?;
+        let (safe_mode, held, active) = safe_mode_at_start(paths, &storage, active, rollback).await;
         let rules = load_rules(paths, active)?;
         crate::secrets::open(paths, &config)
-            .map(|(store, models)| (active.generation, rules, store, models))
-    });
-    let (generation, rules, secrets, models) = match loaded {
+            .map(|(store, models)| (active, safe_mode, held, rules, store, models))
+    }
+    .await;
+    let (active, safe_mode, held, rules, secrets, models) = match loaded {
         Ok(loaded) => loaded,
         Err(failure) => {
             stop(
@@ -240,6 +274,7 @@ async fn boot_locked(
             return Err(failure);
         }
     };
+    let generation = active.generation;
     let rules = Arc::new(rules);
     let secrets = Arc::new(secrets);
     let models = Arc::new(models);
@@ -305,6 +340,8 @@ async fn boot_locked(
         started_at: now,
         emergency,
         stopped,
+        safe_mode,
+        held,
         exec: None,
         _lock: lock,
     })
@@ -908,6 +945,57 @@ struct Active {
     good: Option<GenerationId>,
 }
 
+/// Safe mode at the start (T04-12, F07 §4.3), after step 8 and before
+/// step 9: a marker found now holds its services at step 13, unless the
+/// rollback to `good` it allows is made, and then the generation steps
+/// 9–14 run is the new current one (returned). A marker that cannot be
+/// handled holds every critical service; without the store's facts no
+/// rollback is decided.
+async fn safe_mode_at_start(
+    paths: &Paths,
+    storage: &Storage,
+    active: Active,
+    rollback: &dyn crate::safe_mode::Rollback,
+) -> (
+    crate::safe_mode::SafeMode,
+    crate::safe_mode::AtStart,
+    Active,
+) {
+    use andromeda_harness::store::GenerationStore;
+
+    use crate::safe_mode::{AtStart, Generations, NoRollback, SafeMode};
+    let safe_mode = SafeMode::load(
+        paths.safe_mode_file(),
+        Arc::new(storage.audit.clone()) as Arc<dyn crate::supervisor::ServiceAudit>,
+    );
+    let store = GenerationStore::open(&paths.generations_dir()).ok();
+    let generations = store.as_ref().and_then(|s| Generations::read(s).ok());
+    let decided = if let Some(generations) = generations {
+        safe_mode.at_start(generations, rollback).await
+    } else {
+        let generations = Generations {
+            current: active.generation,
+            good: active.good,
+            rolled_back_to: None,
+        };
+        safe_mode.at_start(generations, &NoRollback).await
+    };
+    let held = decided.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "safe mode at start: holding every critical service");
+        AtStart::Held(None)
+    });
+    let now_active = store
+        .and_then(|s| s.pointers().ok())
+        .and_then(|p| {
+            Some(Active {
+                generation: p.current?,
+                good: p.good,
+            })
+        })
+        .unwrap_or(active);
+    (safe_mode, held, now_active)
+}
+
 /// The operator's fix when the current generation is unusable. This build
 /// never falls back to `good` (T04 §4.3 status), so while a different good
 /// generation may still work the fix is to roll back to it, never a reset
@@ -1102,6 +1190,7 @@ struct HealthState {
     stop: Arc<crate::stop::EmergencyStop>,
     writer: Writer,
     volume_schema: u32,
+    safe_mode: crate::safe_mode::SafeMode,
 }
 
 /// `GET /v2/health` (F06 §3.2), with what this build knows; the parts that
@@ -1111,13 +1200,17 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
     let stop = s.stop.view();
     let stopped = stop.stopped;
     let writable = s.writer.failure().is_none();
+    let safe_mode = s.safe_mode.health();
+    // F06 §3.2: the first that holds.
     let status = if stopped {
         "stopped"
-    } else if writable {
+    } else if !writable {
+        "audit_unwritable"
+    } else if safe_mode.active {
+        "safe_mode"
+    } else {
         // No posture yet (step 7): the kernel cannot vouch for isolation.
         "degraded"
-    } else {
-        "audit_unwritable"
     };
     let tail = s
         .writer
@@ -1135,7 +1228,7 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
         "build": null,
         "image": null,
         "stopped": {"active": stopped, "since": stop.since, "by": stop.by},
-        "safe_mode": null,
+        "safe_mode": safe_mode,
         "generation": null,
         "approvals": null,
         "posture": null,
@@ -1164,6 +1257,7 @@ impl Booted {
             started_at: self.started_at,
             stop: Arc::clone(&self.emergency),
             writer: self.writer.clone(),
+            safe_mode: self.safe_mode.clone(),
             volume_schema: match &self.volume {
                 VolumeStatus::Initialized { version } | VolumeStatus::Current { version } => {
                     *version

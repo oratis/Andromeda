@@ -2143,3 +2143,179 @@ async fn the_harness_never_runs_on_an_old_directory() {
     assert!(planted(&kernel));
     kernel.stop("test").await;
 }
+
+/// `GET /v2/health`'s `safe_mode` for `case` (#311 review NOTE: F06 §3.2's
+/// shape, locked by a golden).
+fn health_golden(case: &str) -> Value {
+    let golden: Value = serde_json::from_str(
+        &fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/health_safe_mode.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    golden[case].clone()
+}
+
+/// T04-12 (F07 §4.3): a safe-mode marker found at the start holds its
+/// service for step 13, and `/v2/health` reports `safe_mode` with it
+/// (F06 §3.2: after `stopped` and `audit_unwritable`, before `degraded`);
+/// a marker that cannot be read holds every critical service. Without
+/// one, nothing is held.
+#[tokio::test]
+async fn a_safe_mode_marker_at_start_holds_its_service() {
+    use andromeda_daemon::safe_mode::AtStart;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.held, AtStart::Normal);
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["safe_mode"], health_golden("inactive"));
+    kernel.stop("test").await;
+
+    let marker = f.kernel().join("safe-mode");
+    fs::write(
+        &marker,
+        r#"{"v":1,"entered_at":"2026-12-06T12:00:00Z","service":"lisa","reason":"crash_loop",
+            "restarts":5,"window_seconds":300,"last_exit":{"code":1,"signal":null},
+            "generation":1,"good":1,"auto_rollback":null}"#,
+    )
+    .unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.held, AtStart::Held(Some(vec!["lisa".into()])));
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "safe_mode");
+    assert_eq!(health["safe_mode"], health_golden("marker"));
+    kernel.stop("test").await;
+    assert!(marker.exists(), "the marker survives restarts");
+
+    fs::write(&marker, b"{ cut off").unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.held, AtStart::Held(None));
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "safe_mode");
+    assert_eq!(health["safe_mode"], health_golden("unreadable"));
+    kernel.stop("test").await;
+}
+
+/// A rollback to generation 1 as T08-11's makes one at the start: a new
+/// generation (source `rollback`) with generation 1's content, made
+/// current and materialized.
+struct ToGood {
+    paths: andromeda_core::Paths,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl andromeda_daemon::safe_mode::Rollback for ToGood {
+    fn roll_back(
+        &self,
+        to: andromeda_core::GenerationId,
+        _: andromeda_daemon::safe_mode::Earlier,
+    ) -> andromeda_daemon::supervisor::BoxFut<
+        '_,
+        Result<andromeda_daemon::safe_mode::Outcome, String>,
+    > {
+        use andromeda_core::GenerationId;
+        use andromeda_harness::store::{GenerationStore, Manifest, Meta, Source};
+        use andromeda_harness::view::{Layout, switch_to};
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let store = GenerationStore::open(&self.paths.generations_dir()).unwrap();
+        let lock = store.lock().unwrap();
+        let current = store.pointers().unwrap().current.unwrap();
+        let generation = GenerationId::new(current.get() + 1).unwrap();
+        let target = store.manifest(to).unwrap();
+        store
+            .write(
+                &lock,
+                &Manifest {
+                    generation,
+                    factory_digest: target.factory_digest,
+                    entries: target.entries,
+                },
+                &Meta {
+                    generation,
+                    parent: Some(current),
+                    created_at: Utc::now(),
+                    source: Source::Rollback { to },
+                    proposer: "system".into(),
+                    session: None,
+                    tainted: false,
+                    classification: None,
+                    title: format!("roll back to generation {to}"),
+                    verify: None,
+                    factory_conflicts: Vec::new(),
+                    marked_good_at: None,
+                },
+            )
+            .unwrap();
+        store.set_current(&lock, generation).unwrap();
+        switch_to(&store, &lock, &Layout::of(&self.paths), generation).unwrap();
+        Box::pin(async move {
+            Ok(andromeda_daemon::safe_mode::Outcome::Verified {
+                generation,
+                lisa_health: true,
+            })
+        })
+    }
+}
+
+/// #311 review minor 1: the start's rollback comes before step 9, so the
+/// kernel runs the rules of the generation it rolled back to, never those
+/// of the one it left (here generation 2, whose policy does not even
+/// compile); and it does not end safe mode at step 8: the marker stays
+/// until step 13 reports LISA ready (`lisa_ready`). Adversarial: loading
+/// the rules before the rollback fails this start at step 9; deleting the
+/// marker at the start fails the health checks.
+#[tokio::test]
+async fn a_rollback_at_the_start_comes_before_the_rules() {
+    use andromeda_daemon::safe_mode::{AtStart, OnDisk, RollbackResult, load};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    write_generation(&f.home(), 2, "policy/99.toml", "this is not toml [");
+    let marker = f.kernel().join("safe-mode");
+    fs::write(
+        &marker,
+        r#"{"v":1,"entered_at":"2026-12-06T12:00:00Z","service":"lisa","services":["lisa"],
+            "reason":"crash_loop","restarts":5,"window_seconds":300,
+            "last_exit":{"code":1,"signal":null},"generation":2,"good":1,"auto_rollback":null}"#,
+    )
+    .unwrap();
+    let rollback = ToGood {
+        paths,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let kernel = boot::boot_with(&f.config, f.env_as(f.me), &rollback)
+        .await
+        .unwrap();
+    assert_eq!(rollback.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(kernel.held, AtStart::Recovered);
+    let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    assert_eq!(snapshot.generation.get(), 3, "the rules are generation 3's");
+    let OnDisk::Present(m) = load(&marker) else {
+        panic!("the marker stays until lisa.health passes")
+    };
+    let attempt = m.auto_rollback.unwrap();
+    assert_eq!(
+        (attempt.attempted_for, attempt.result, attempt.generation),
+        (2, RollbackResult::RolledBack, Some(3))
+    );
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "safe_mode");
+    // Step 13: LISA is ready.
+    assert!(kernel.safe_mode.lisa_ready().await.unwrap());
+    assert!(!marker.exists());
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(
+        f.kinds().last().map(String::as_str),
+        Some("safe_mode.cleared")
+    );
+    kernel.stop("test").await;
+}

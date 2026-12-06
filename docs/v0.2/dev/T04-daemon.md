@@ -220,7 +220,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **偏差：不尝试 `good`**（评审 #274）。本节的表与 F07 §4.1 要求当前代际不可物化时回退到 `good`（按协调方的决定，结果应是有条件回退，或安全模式加待处理项）；
     本版直接拒绝启动。为此失败的说明点名当前代际，`good` 存在且不是当前代际时修复提示是回滚到它（`rescue rollback --last-good`），**不**给 F07 §3.5 这一行的
     `factory-reset` 或 `restore-backup`；只有 `good` 就是当前代际（或没有 `good`）时才给（测试 `a_damaged_current_generation_points_at_good_not_at_a_reset`，当前代际缺对象）。
-  - **还没有的部分**（所以 `pending_steps` 仍含 8）：启动计数（`kernel/boot.json`，F07 §4.1）与连续失败后的回退（T08-11）、`kernel/safe-mode` 的检查（F07 §4.3）、
+  - **还没有的部分**（所以 `pending_steps` 仍含 8）：启动计数（`kernel/boot.json`，F07 §4.1）与连续失败后的回退（T08-11）、`kernel/safe-mode` 所允许的回滚（F07 §4.3；标记本身在第 8 步之后、第 9 步之前已检查，见 T04-12 的现状）、
     启动时的应用日志恢复（T08-8，#243 的 `recover()` 必须插在 `ensure_active` 之前：在任何东西读 LISA 域或视图之前）、出厂层更新（T08-14）。
     激活也还没有审计记录：`daemon.started` 写在第 8 步之前，首次启动写第 1 代、出厂层变了重新物化视图，审计里都看不到。
   - **#219（T08-14）的 `Started`**：第 8 步取 `.current`。`unverified_update` 为真时应跑验证（T08 §4.8、T08-9），`overlay_dropped` 有值时应通知 operator。
@@ -464,7 +464,7 @@ Stopped ──start──► Starting ──ready──► Ready
   启动序列第 13 步（随 T04-4 第二部分接入）会换成知道姿态、助手能力与 LISA 环境（T11）的构造器。审计经 `ServiceAudit`（生产中是 T03 审计日志，`Batched`）。
 - **已实现的规则**：就绪探测在程序启动后开始，超时内未就绪则停止并按失败重试；就绪前以 0 退出且不是 `always` 的转 `Stopped`（`detail = "exited 0"`）；
   `never` 任何退出都停；`on-failure` 退出码 0 停、其余重启；退避取 `restart_backoff_ms`，就绪满 60 秒后归零；`crash_loop_window_seconds` 内已重启
-  `crash_loop_max_restarts` 次后再失败即 `Failed`，`critical` 的服务此时经 `critical_failures()` 通知（安全模式随 T04-12）；操作员 `restart` 从 `Failed` 以新的窗口重来。
+  `crash_loop_max_restarts` 次后再失败即 `Failed`。`critical` 的服务此时先在自己的任务里运行 `Supervisor::start` 的 `on_critical`（`OnCritical`，安全模式的第 1 步：写标记），再写这一条带 `safe_mode: true` 的 `service.exited`，然后经 `critical_failures()` 通知（`CriticalFailure`：服务、窗口内重启次数、窗口秒数、最后一次退出、原因；安全模式见下面 T04-12 的现状）；操作员 `restart` 从 `Failed` 以新的窗口重来。
   助手的拒绝保留错误码：`blocked`（紧急停止冻结了账户）让服务停在 `Stopped` 并写明原因，不算崩溃、不通知安全模式，`restart`（恢复，T04-8）后再启动；
   `too_many_spawns` 与助手连不上按最长的退避重试，不计入崩溃窗口；其他拒绝算失败。
   停止：清单的停止信号，等 `grace_seconds`，再 `KILL`，最多再等 5 秒。`stop_all` 按启动顺序的逆序逐个停止。派生被拒或连接断开按失败处理。
@@ -477,6 +477,25 @@ Stopped ──start──► Starting ──ready──► Ready
   - `on_disconnect` 暂为 `kill`（T06 §4.3.4 对服务写的是 `detach`）：在 `andromedad` 重启后经 `list`/`attach` 重新接管已有服务之前，`detach` 会让每次重启多出一份进程。接管随第二部分。
   - 服务不受墙钟限制：请求的 `wall_seconds` 取助手的上限 14400（助手只对执行类进程设兜底）。
   - `GET /v2/services` 的 CPU、内存字段随 cgroup 读取（F06 §3.3）；`POST /v2/services/{name}/restart` 的处理函数、代际清单的载入与内置 `lisa` 清单（T11）随第二部分与 T04-4 第二部分。
+
+**现状（T04-12 第一部分：安全模式）**：[`safe_mode.rs`](../../../crates/andromeda-daemon/src/safe_mode.rs)，测试在 [`tests/safe_mode.rs`](../../../crates/andromeda-daemon/tests/safe_mode.rs)、
+`tests/supervisor.rs` 的 `a_critical_crash_loop_enters_safe_mode`、`the_marker_holds_a_service_before_its_failure_is_audited` 与 `tests/boot.rs` 的 `a_safe_mode_marker_at_start_holds_its_service`、`a_rollback_at_the_start_comes_before_the_rules`；
+标记与 `health.safe_mode` 的 golden 在 [`tests/golden/`](../../../crates/andromeda-daemon/tests/golden/safe_mode.json)。按 F07 §4.3、§5.1（与它们的差别见 F07 §4.3、§5.1 的现状）：
+
+- **进入，第 1 步**（`SafeMode::mark`；`Entry` 作为 `OnCritical` 交给 `Supervisor::start`）：在失败服务自己的任务里、它的 `service.exited{safe_mode: true}` 之前，写 `kernel/safe-mode`（0600，临时文件、fsync、改名、fsync 目录）并审计 `safe_mode.entered`，
+  不经 `critical_failures()` 这样会丢消息（`Lagged`、还没有接收方）的通道。写不进去时内存里照样处于安全模式。已有标记时把服务加进 `services`，不覆盖；标记读不了时不动它（它已拉住所有关键服务）。
+- **进入，第 2 步**（`SafeMode::roll_back`，`Entry` 另起一个任务做：回滚要经监督器重启服务，不能等在失败服务的任务上）：`rollback_target` 要求 `good` 存在且不是当前代际、当前代际不是回滚到 `good` 的结果（来源 `rollback`、`to = good`，同 #244 的 `AlreadyFellBack`）、
+  且标记里没有为当前代际试过。先把这次尝试写进标记（`result = started`）再调 `Rollback` 端口，中途崩溃也只算一次；端口拿到的 `Earlier`（`attempted_for`、`failed`）是写入之前的，正是 #244 的 `SafeMode`，所以不会让它对这次尝试本身回答 `AlreadyFellBack`。
+  端口的回答（`Outcome`）对应 #244 的 `Fallback` 加验证：`Verified`（`lisa_health` 为真时删除标记并审计 `safe_mode.cleared{how: "rolled_back"}`，否则记 `rolled_back` 等 `lisa_ready`）、`Failed`（记新代际号与失败的检查）、
+  `NeedsPerson {good, why}`（什么都没改；记 `needs_person` 与 `why`，即给人的待处理项，`SafeMode::marker()` 可读）、`NotMade`（`AlreadyFellBack` 等，记为 `failed`）。#244 的条件见 F07 §4.3 的现状。
+- **启动时**（第 8 步之后、第 9 步之前，`boot_with` 的 `rollback`，生产中 `boot` 用 `NoRollback`）：有标记且第 2 步的条件成立时回滚，然后重新读当前代际，第 9 步的规则是回滚后代际的。
+  回滚做成不等于结束：LISA 还没运行，标记保留（`rolled_back`），`Booted.held` 为 `AtStart::Recovered`，第 13 步在 `lisa` 就绪后调用 `safe_mode.lisa_ready()` 才删除；在那之前重启，仍是 `Recovered`、不再回滚。
+  否则第 13 步不得拉起标记拉住的全部服务（`AtStart::Held(Some(services))`）。发现 `started` 说明回滚中途停了，记为 `failed`（`interrupted`）。标记读不了（损坏、版本不认识、未知字段）时按处于安全模式处理，所有关键服务都不拉起，也不据此回滚（fail closed）。
+- **退出**：`SafeMode::clear(service, critical)`（`services restart <名>` 调用）放开该服务，最后一个放开时删除标记并审计 `safe_mode.cleared{how: "restarted"}`；标记读不了时只有关键服务的重启能清除。`rescue clear-safe-mode` 只删文件（T10）。
+- **串行**：第 2 步、启动时的决定、`clear` 与 `lisa_ready` 经同一把异步锁串行，回滚期间的 `services restart` 等它结束；标记的每次改动（第 1 步也在内）在一把不跨 `.await` 的锁下读改写，内存与文件一起改。
+- **`GET /v2/health`**：`safe_mode` 为 `{active, since, service}`（`service` 是仍被拉住的第一个服务），状态按 F06 §3.2 的顺序排在 `stopped`、`audit_unwritable` 之后、`degraded` 之前；处理时不读文件，用内存里的状态。
+- **还没接上的**：生产中的回滚是 `NoRollback`（T08-11 的 `fallback_at_start` 在 #244，未合并；它是同步的，返回 `drift_pending` 时要先跑漂移扫描再试，适配器的事）。它不算一次尝试，所以有了真正的回滚后，同一代际仍会试一次。
+  监督器本身还没有在启动时运行（第 13 步待做），所以 `Entry` 还没有生产调用方，`Booted.held` 与 `lisa_ready` 也还没有；`services restart` 端点、待处理列表与调度器暂停随第 13 步、T04-9 与控制台。
 
 #### 代际激活后的重载
 
@@ -844,7 +863,7 @@ v0.1 的 `andromeda-taskd` 在 macOS arm64 上实测空闲约 7.7 MB，可作为
 | T04-9 | 调度器 | T04-6、T11 | M2 | 3 人日 |
 | T04-10 | 确认代理内部机制 | T03、F04 的对象定义 | M2 | 4 人日 |
 | T04-11 | 代际激活后的重载对接 | T08 | M2 | 2 人日 |
-| T04-12 | 安全模式 | T04-6、T08 | M2 | 2 人日 |
+| T04-12 | 安全模式（第一部分已做：标记、进入与退出、启动时的决定、健康状态、回滚端口（对应 #244 的 `NeedsPerson` 与 `AlreadyFellBack`）；回滚随 T08-11，接线随第 13 步） | T04-6、T08 | M2 | 2 人日 |
 | T04-13 | 只读接口与脱敏 DTO | T04-3 | M3 | 2 人日 |
 | T04-14 | vsock 宿主通道 | T14 的协议 | M3 | 3 人日 |
 | T04-15 | 令牌式主体识别（Android） | T16 | M4 | 2 人日 |
