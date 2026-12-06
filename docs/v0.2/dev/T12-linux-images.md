@@ -685,6 +685,11 @@ Delegate=yes                                 # cgroup 子树，用于逐进程�
 KillMode=control-group                       # 助手停止时它派生的全部进程一并终止
 Restart=on-failure
 RestartSec=1s
+# 助手与它派生的全部进程共同的系统调用下限（见下文；T06-19 的评估）
+SystemCallArchitectures=native
+SystemCallFilter=~keyctl add_key request_key io_uring_setup io_uring_enter io_uring_register userfaultfd bpf
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=~AF_VSOCK AF_BLUETOOTH AF_PACKET AF_KEY
 
 [Install]
 WantedBy=multi-user.target
@@ -693,6 +698,22 @@ WantedBy=multi-user.target
 能力集取 T06 列出的“常驻”与“仅启动期”两组的并集，助手启动后自行丢掉后者；`CAP_SETPCAP` 用于收窄自身的能力集。
 它的子进程就是 LISA 与全部 agent 负载，systemd 的文件系统隔离会被子进程继承，所以这里**刻意不加** `ProtectSystem`、`PrivateTmp`、
 `PrivateDevices` 一类指令：子进程的限制由沙箱启动器逐个施加，不能在单元层面一刀切（否则 `/workspace` 不可写、桌面打不开 `/dev/dri`）。
+
+**系统调用与地址族的下限。** 依据：T06-19 的评估（#199），由仓库所有者授权的协调会话决定（2026-12-06）。助手与 apt 工作进程本身不加进程内的 seccomp 过滤，T06-18 落地后再评估。
+这个单元里另加一个便宜的下限，它对助手及其派生的一切都生效（LISA、agent 负载、apt 通道），因为系统调用过滤会被继承：
+- **`SystemCallArchitectures=native`**：拒绝本机 ABI 以外的系统调用（x86-64 上的 x32 与 32 位兼容层）。启动器对工具的过滤本来就这样做。
+- **`SystemCallFilter=~…`**：拒绝内核密钥环（`keyctl`、`add_key`、`request_key`）、`io_uring_*`、`userfaultfd` 与 `bpf`。
+  - systemd 不接受通配符，所以三个 `io_uring_*` 分别列出。
+  - 这些都是常见的内核漏洞入口，沙箱里的工具与助手都不需要。
+- **`SystemCallErrorNumber=EPERM`**：被拒的调用返回 `EPERM`，而不是用缺省的 `SIGSYS` 杀掉进程。Node（libuv）与 liburing 会先试 `io_uring_setup`，失败后退回普通读写；用 `SIGSYS` 时 LISA 会崩溃。
+- **`RestrictAddressFamilies=~AF_VSOCK AF_BLUETOOTH AF_PACKET AF_KEY`**：工具与助手都不需要这些地址族，启动器对工具也已经拒绝 `AF_PACKET` 与 `AF_VSOCK`（T06 的 A13）。
+  macOS guest 的 vsock 通道走 `andromedad.service`，由它的 drop-in 加上 `AF_VSOCK`，不受这个单元影响。
+- **刻意不加 `RestrictNamespaces` 与 `@mount`**：T06-18 的 apt 挂载命名空间（等仓库所有者决定）要在这个单元之下调 `unshare(CLONE_NEWNS | CLONE_NEWPID)` 与 `mount`，加了就做不成。
+- **只管 VM**：这些指令只在 VM 的 systemd 单元里。容器形态的下限由运行时的 seccomp 配置决定（Docker 的默认配置已覆盖其中大部分），不在 T12 的范围。
+- **测试**：单元文件落地时（T12-10），§6.3 的 `ci-verify` 在助手之下以工具身份断言：
+  - `io_uring_setup` 与 `keyctl` 返回 `EPERM`；
+  - `socket(AF_PACKET)` 与 `socket(AF_VSOCK)` 被拒；
+  - LISA 照常启动。
 
 **其余单元与文件**：
 
