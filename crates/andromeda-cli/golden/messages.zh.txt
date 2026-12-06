@@ -136,3 +136,8 @@
 [Ops::ResumeCancelled] 未恢复，紧急停止仍然有效。
 [Ops::ResumeNeedsYes] 恢复需要在终端里输入确认码；没有终端时运行 `andromeda resume --yes`
 [Ops::Resumed] 紧急停止已解除：lisa 与常驻服务重新启动。
+[Audit::NoRecords] 没有匹配的审计记录
+[Audit::More] 还有更多匹配的记录；用 --after-seq 48236 继续
+[Audit::More] 还有更早的匹配记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页
+[Audit::ScanLimitHit] andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录
+[Audit::Reconnecting] andromedad 没有应答；5 秒后重试

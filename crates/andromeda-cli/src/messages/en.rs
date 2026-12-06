@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{AuditMsg, Code, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -270,6 +270,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
         Msg::Keys(message) => keys(message),
         Msg::Ops(message) => ops(message),
+        Msg::Audit(message) => audit(message),
     }
 }
 
@@ -507,5 +508,26 @@ fn ops(message: &OpsMsg) -> String {
                                    without one, run `andromeda resume --yes`"
             .to_owned(),
         OpsMsg::Resumed => "Emergency stop lifted: lisa and the services start again.".to_owned(),
+    }
+}
+
+fn audit(message: &AuditMsg) -> String {
+    match message {
+        AuditMsg::NoRecords => "no audit records match".to_owned(),
+        AuditMsg::More {
+            after_seq: Some(seq),
+        } => format!("more records match; continue with --after-seq {seq}"),
+        AuditMsg::More { after_seq: None } => {
+            "older records match too; narrow with --since and --until, or page oldest first \
+             with --after-seq or --reverse"
+                .to_owned()
+        }
+        AuditMsg::ScanLimitHit => {
+            "andromedad stopped at its scan limit; the records shown may not be all that match"
+                .to_owned()
+        }
+        AuditMsg::Reconnecting { seconds } => {
+            format!("andromedad did not answer; trying again in {seconds} s")
+        }
     }
 }

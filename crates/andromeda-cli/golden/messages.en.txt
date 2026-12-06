@@ -136,3 +136,8 @@
 [Ops::ResumeCancelled] Not resumed; the emergency stop stays on.
 [Ops::ResumeNeedsYes] resuming asks for a confirmation code on a terminal; without one, run `andromeda resume --yes`
 [Ops::Resumed] Emergency stop lifted: lisa and the services start again.
+[Audit::NoRecords] no audit records match
+[Audit::More] more records match; continue with --after-seq 48236
+[Audit::More] older records match too; narrow with --since and --until, or page oldest first with --after-seq or --reverse
+[Audit::ScanLimitHit] andromedad stopped at its scan limit; the records shown may not be all that match
+[Audit::Reconnecting] andromedad did not answer; trying again in 5 s

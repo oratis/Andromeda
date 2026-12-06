@@ -272,6 +272,22 @@ pub(crate) enum Msg {
     Keys(KeysMsg),
     /// `andromeda services`, `stop` and `resume` (T10 §4.6.6).
     Ops(OpsMsg),
+    /// `andromeda audit tail|query` (T10 §4.6.5).
+    Audit(AuditMsg),
+}
+
+/// The notes of `andromeda audit tail|query`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AuditMsg {
+    /// The query matched nothing.
+    NoRecords,
+    /// More records match than were shown: ascending pages go on with
+    /// `--after-seq`, a newest-first page has older records behind it.
+    More { after_seq: Option<u64> },
+    /// The daemon stopped scanning at its limit (F06 §3.4).
+    ScanLimitHit,
+    /// `tail -f`: andromedad did not answer; the next try is after this.
+    Reconnecting { seconds: u64 },
 }
 
 /// The lines of `andromeda services`, `stop` and `resume`. Every text that
@@ -481,6 +497,12 @@ mod tests {
                 OpsMsg::ResumeNeedsYes => "Ops::ResumeNeedsYes",
                 OpsMsg::Resumed => "Ops::Resumed",
             },
+            Msg::Audit(audit) => match audit {
+                AuditMsg::NoRecords => "Audit::NoRecords",
+                AuditMsg::More { .. } => "Audit::More",
+                AuditMsg::ScanLimitHit => "Audit::ScanLimitHit",
+                AuditMsg::Reconnecting { .. } => "Audit::Reconnecting",
+            },
         }
     }
 
@@ -526,7 +548,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 75] = [
+    const VARIANTS: [&str; 79] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -602,6 +624,10 @@ mod tests {
         "Ops::ResumeCancelled",
         "Ops::ResumeNeedsYes",
         "Ops::Resumed",
+        "Audit::NoRecords",
+        "Audit::More",
+        "Audit::ScanLimitHit",
+        "Audit::Reconnecting",
     ];
 
     /// One sample of every variant and every branch inside one: each
@@ -805,6 +831,19 @@ mod tests {
             ]
             .into_iter()
             .map(Msg::Ops),
+        );
+        samples.extend(
+            [
+                AuditMsg::NoRecords,
+                AuditMsg::More {
+                    after_seq: Some(48236),
+                },
+                AuditMsg::More { after_seq: None },
+                AuditMsg::ScanLimitHit,
+                AuditMsg::Reconnecting { seconds: 5 },
+            ]
+            .into_iter()
+            .map(Msg::Audit),
         );
         samples
     }
