@@ -883,7 +883,7 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
 | T02-6 | 出网、`PackageChange`、`ModelCall` 规则与 `evaluate_model_call` | T02-5 | M1 | 2 人日 |
 | T02-7 | `ApprovalSubject`、确认摘要、重放校验 | T02-5 | M1 | 1.5 人日 |
 | T02-8 | 属性测试 P1–P8、P10 与对抗测试；`criterion` 基准 | T02-5、T02-6、T02-7 | M1 | 3 人日 |
-| T02-9 | 污点规则（第 8 步）与 `taint_floor` | T02-5、T01-9 | M2 | 1.5 人日 |
+| T02-9 | 污点规则（第 8 步）与 `taint_floor`（**已完成**：随 T02-5 提前实现，#113；§4.7 现状，测试 `a_tainted_session_confirms_the_sensitive_actions` 与性质 P5） | T02-5、T01-9 | M2 | 1.5 人日 |
 | T02-10 | `HarnessChange` 判定表、`ChangeFacts` 核对 | T02-9、T01-10 | M2 | 2 人日 |
 | T02-11 | `rules_direction` 与属性测试 P9 | T02-2 | M2 | 3 人日 |
 | T02-12 | Warden 映射表、`tests/policy-mapping.toml` 与 Rust 侧一致性测试 | T02-6、T02-9、T11 的对接验证 | M2 | 2 人日 |
