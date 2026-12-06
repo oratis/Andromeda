@@ -94,8 +94,10 @@ string_enum! {
 string_enum! {
     /// Which configured account a process runs as. The helper resolves the
     /// role to a UID from the deployment configuration; requests never carry
-    /// numeric identities.
-    pub enum Account { Tool => "tool", Harness => "harness" }
+    /// numeric identities. `kernel` names the `andromeda` account and is
+    /// valid only in the spec `andromeda-init` writes to start `andromedad`
+    /// (T04 §4.11 step 5, T06-15); the helper refuses it (H3).
+    pub enum Account { Tool => "tool", Harness => "harness", Kernel => "kernel" }
 }
 
 string_enum! {
@@ -367,6 +369,11 @@ impl ProfileName {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The reserved `kernel-daemon` name (not a profile file).
+    pub(crate) fn kernel_daemon() -> Self {
+        Self(crate::profile::builtin::KERNEL_DAEMON.to_owned())
     }
 }
 

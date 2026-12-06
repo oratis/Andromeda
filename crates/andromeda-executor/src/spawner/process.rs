@@ -153,13 +153,14 @@ fn resolve(
     profile: &Profile,
     cgroup_dir: Option<PathBuf>,
     basis: Basis,
-) -> Resolved {
-    let account = state.accounts.spawnable(request.account);
+) -> Option<Resolved> {
+    // `None` only for the kernel account, which H3 refused already.
+    let account = state.accounts.spawnable(request.account)?;
     // The same predicate as `andromedad`'s claim (`in_effect`): an
     // installed filter that was not read back does not stand in for the
     // seccomp tier or ports.
     let packet_filter = basis.packet_filter;
-    Resolved {
+    Some(Resolved {
         uid: account.uid,
         gid: account.gid,
         groups: account.groups.clone(),
@@ -174,7 +175,7 @@ fn resolve(
                 .flatten(),
         },
         cgroup_dir,
-        oom_score_adj: profile.oom_score_adj,
+        oom_score_adj: Some(profile.oom_score_adj),
         egress_tier: egress_tier(request.network, packet_filter),
         landlock: Some(LandlockPlan {
             read: profile.read.clone(),
@@ -191,7 +192,7 @@ fn resolve(
                 && !packet_filter)
                 .then(|| vec![GATEWAY_PORT]),
         }),
-    }
+    })
 }
 
 pub(super) fn write_spec<T: serde::Serialize>(path: &Path, spec: &T) -> std::io::Result<()> {
@@ -410,10 +411,16 @@ pub(super) async fn supervise(
         finish_sink(sink, HelperMessage::SpawnFailed(failed("killed", message))).await;
         return;
     }
-    let spec = SpawnSpec {
-        resolved: resolve(&state, &request, &profile, cgroup.clone(), basis),
-        request,
+    let Some(resolved) = resolve(&state, &request, &profile, cgroup.clone(), basis) else {
+        if let Some(dir) = &cgroup {
+            super::cgroup::remove(dir).await;
+        }
+        state.finish(id, &dummy_exit(id), false);
+        let message = "the kernel account cannot be spawned".to_owned();
+        finish_sink(sink, HelperMessage::SpawnFailed(failed("account", message))).await;
+        return;
     };
+    let spec = SpawnSpec { request, resolved };
     // A terminal (T06-18), root's and 0600, before anything else of the
     // launch exists: a failure leaves nothing to clean up but the cgroup.
     let terminal = match spec.request.stdio.terminal() {
