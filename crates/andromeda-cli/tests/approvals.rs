@@ -7,6 +7,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,10 @@ type Seen = Vec<(String, Option<Value>)>;
 struct Daemon {
     answers: Arc<Mutex<Answers>>,
     seen: Arc<Mutex<Seen>>,
+    /// The CLI's PID, when a test records it (`andromeda_recorded`).
+    client: Arc<AtomicU32>,
+    /// The client's `NoNewPrivs` when each decision arrived.
+    client_no_new_privs: Arc<Mutex<Vec<Option<bool>>>>,
 }
 
 impl Daemon {
@@ -84,6 +89,9 @@ fn handle(mut stream: UnixStream, daemon: &Daemon) {
     let mut body = vec![0_u8; length];
     reader.read_exact(&mut body).unwrap();
     let body = (!body.is_empty()).then(|| serde_json::from_slice(&body).unwrap());
+    if request.ends_with("/decide") {
+        record_client(daemon);
+    }
     daemon.seen.lock().unwrap().push((request.clone(), body));
     let (status, text) = {
         let mut answers = daemon.answers.lock().unwrap();
@@ -106,6 +114,33 @@ fn handle(mut stream: UnixStream, daemon: &Daemon) {
         "HTTP/1.1 {status} X\r\nX-Andromeda-API-Version: 2\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
         text.len()
     );
+}
+
+/// `NoNewPrivs` of `pid` (`self`: this process); `None` without `/proc`.
+fn no_new_privs_of(pid: &str) -> Option<bool> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("NoNewPrivs:"))
+        .map(|value| value.trim() != "0")
+}
+
+/// For a recorded client: its `NoNewPrivs` as the decision arrives, read
+/// while it waits for the answer (as andromedad's origin check does).
+fn record_client(daemon: &Daemon) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut pid = daemon.client.load(Ordering::SeqCst);
+    while pid == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        pid = daemon.client.load(Ordering::SeqCst);
+    }
+    if pid != 0 {
+        daemon
+            .client_no_new_privs
+            .lock()
+            .unwrap()
+            .push(no_new_privs_of(&pid.to_string()));
+    }
 }
 
 struct Server {
@@ -652,6 +687,26 @@ fn refusals_say_what_happened() {
             "belongs to the agent's desktop (controlling tty /dev/pts/3 owned by agent)",
         ),
         (
+            403,
+            json!({"error": "forbidden", "message": "x",
+                   "details": {"reason": "agent_surface",
+                               "evidence": "process 77 runs with no_new_privs, as every spawn of the privileged helper does"}}),
+            4,
+            "this shell runs with no_new_privs, as every process the agent starts does, so no \
+             decision is taken from it (process 77 runs with no_new_privs, as every spawn of the \
+             privileged helper does). Usual causes: a container started with --security-opt \
+             no-new-privileges (its docker exec shells inherit it), or a terminal launched from \
+             a systemd unit with NoNewPrivileges=. Approve from a shell without it.",
+        ),
+        (
+            403,
+            json!({"error": "forbidden", "message": "x",
+                   "details": {"reason": "agent_surface",
+                               "evidence": "/proc/77/status has no NoNewPrivs"}}),
+            4,
+            "this shell runs with no_new_privs",
+        ),
+        (
             409,
             json!({"error": "approval_digest_mismatch", "message": "x"}),
             6,
@@ -900,4 +955,91 @@ fn unreported_taint_sources_are_named() {
         "{}",
         text(&output.stdout)
     );
+}
+
+/// The CLI as [`andromeda`] runs it, recorded as the daemon's client, and
+/// started from a thread with `no_new_privs` when asked, as from a shell
+/// in a container started with `--security-opt no-new-privileges`.
+#[cfg(target_os = "linux")]
+fn andromeda_recorded(server: &Server, args: &[&str], no_new_privs: bool) -> Output {
+    let socket = server.path.clone();
+    let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+    let client = Arc::clone(&server.daemon.client);
+    std::thread::spawn(move || {
+        if no_new_privs {
+            rustix::thread::set_no_new_privs(true).unwrap();
+        }
+        let child = Command::new(env!("CARGO_BIN_EXE_andromeda"))
+            .arg("--socket")
+            .arg(&socket)
+            .args(&args)
+            .env_remove("LC_ALL")
+            .env_remove("LC_MESSAGES")
+            .env_remove("LANG")
+            .env_remove("ANDROMEDA_SESSION")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        client.store(child.id(), Ordering::SeqCst);
+        child.wait_with_output().unwrap()
+    })
+    .join()
+    .unwrap()
+}
+
+/// F04 §6.2.2 check 5: andromedad refuses decisions from processes with
+/// `no_new_privs`, so the CLI must never set it on itself. While its
+/// decision is in flight, the CLI's own status says `NoNewPrivs: 0`. The
+/// record is not vacuous: a CLI started with the flag shows it, and its
+/// refusal names the cause even when the evidence is another one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_decision_through_the_cli_never_sets_no_new_privs() {
+    if no_new_privs_of("self") != Some(false) {
+        eprintln!("skipped: this test process runs with no_new_privs or has no /proc");
+        return;
+    }
+    let full = digest(&subject());
+    let args = ["approvals", "approve", ID, "--digest", &full];
+    let server = serve(daemon_with(&item()));
+    let output = andromeda_recorded(&server, &args, false);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        *server.daemon.client_no_new_privs.lock().unwrap(),
+        [Some(false)]
+    );
+
+    let server = serve(
+        Daemon::default()
+            .answer(
+                &format!("GET /v2/approvals/{ID}"),
+                200,
+                &json!({"approval": item()}),
+            )
+            .answer(
+                &format!("POST /v2/approvals/{ID}/decide"),
+                403,
+                &json!({"error": "forbidden", "message": "x",
+                        "details": {"reason": "agent_surface",
+                                    "evidence": "controlling tty /dev/pts/3 owned by agent"}}),
+            ),
+    );
+    let output = andromeda_recorded(&server, &args, true);
+    assert_eq!(
+        *server.daemon.client_no_new_privs.lock().unwrap(),
+        [Some(true)]
+    );
+    assert_eq!(output.status.code(), Some(4));
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("this shell runs with no_new_privs"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("--security-opt no-new-privileges"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("NoNewPrivileges="), "{stderr}");
 }

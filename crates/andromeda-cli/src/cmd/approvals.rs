@@ -811,12 +811,24 @@ fn decision_failed(output: Output, client: &Client, error: &ClientError) -> CliE
             },
         )),
         (409, Some("approval_digest_mismatch")) => Some((exit::CONFLICT, ApprovalsMsg::Replaced)),
-        (403, _) if details["reason"] == "agent_surface" => Some((
-            exit::PRINCIPAL,
-            ApprovalsMsg::AgentSurface {
-                evidence: sanitize_line(details["evidence"].as_str().unwrap_or("")),
-            },
-        )),
+        (403, _) if details["reason"] == "agent_surface" => {
+            let evidence = sanitize_line(details["evidence"].as_str().unwrap_or(""));
+            // F04 §6.2.2 check 5: this shell has the flag every agent
+            // process has, so the cause is its own environment.
+            let no_new_privs = matches!(
+                crate::privs::chain(),
+                crate::privs::Chain::Set | crate::privs::Chain::Unknown
+            ) || evidence.contains("no_new_privs")
+                || evidence.contains("NoNewPrivs");
+            Some((
+                exit::PRINCIPAL,
+                if no_new_privs {
+                    ApprovalsMsg::AgentSurfaceNoNewPrivs { evidence }
+                } else {
+                    ApprovalsMsg::AgentSurface { evidence }
+                },
+            ))
+        }
         _ => None,
     };
     match message {

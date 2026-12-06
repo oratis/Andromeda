@@ -368,6 +368,11 @@ pub(crate) enum ApprovalsMsg {
     AgentSurface {
         evidence: String,
     },
+    /// The refusal is `no_new_privs` (F04 §6.2.2 check 5): this shell has
+    /// the flag the agent's processes have.
+    AgentSurfaceNoNewPrivs {
+        evidence: String,
+    },
     NeedsDigest,
     HarnessContext,
     ScopeNotOffered {
@@ -786,6 +791,9 @@ pub(crate) enum DoctorMsg {
     ProcReadable,
     ProcHidden,
     NoProc,
+    NoNewPrivsClear,
+    NoNewPrivsSet,
+    NoNewPrivsUnknown,
     TerminalPrivate,
     TerminalGroupWritable,
     NoTerminal,
@@ -954,6 +962,7 @@ mod tests {
                 ApprovalsMsg::Denied { .. } => "Approvals::Denied",
                 ApprovalsMsg::Replaced => "Approvals::Replaced",
                 ApprovalsMsg::AgentSurface { .. } => "Approvals::AgentSurface",
+                ApprovalsMsg::AgentSurfaceNoNewPrivs { .. } => "Approvals::AgentSurfaceNoNewPrivs",
                 ApprovalsMsg::NeedsDigest => "Approvals::NeedsDigest",
                 ApprovalsMsg::HarnessContext => "Approvals::HarnessContext",
                 ApprovalsMsg::ScopeNotOffered { .. } => "Approvals::ScopeNotOffered",
@@ -1099,7 +1108,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 120] = [
+    const VARIANTS: [&str; 121] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -1211,6 +1220,7 @@ mod tests {
         "Approvals::Denied",
         "Approvals::Replaced",
         "Approvals::AgentSurface",
+        "Approvals::AgentSurfaceNoNewPrivs",
         "Approvals::NeedsDigest",
         "Approvals::HarnessContext",
         "Approvals::ScopeNotOffered",
@@ -1560,6 +1570,11 @@ mod tests {
                 ApprovalsMsg::AgentSurface {
                     evidence: "controlling tty /dev/pts/3 owned by agent".into(),
                 },
+                ApprovalsMsg::AgentSurfaceNoNewPrivs {
+                    evidence: "process 4242 runs with no_new_privs, as every spawn of the \
+                               privileged helper does"
+                        .into(),
+                },
                 ApprovalsMsg::NeedsDigest,
                 ApprovalsMsg::HarnessContext,
                 ApprovalsMsg::ScopeNotOffered {
@@ -1785,6 +1800,9 @@ mod tests {
             DoctorMsg::ProcReadable => "ProcReadable",
             DoctorMsg::ProcHidden => "ProcHidden",
             DoctorMsg::NoProc => "NoProc",
+            DoctorMsg::NoNewPrivsClear => "NoNewPrivsClear",
+            DoctorMsg::NoNewPrivsSet => "NoNewPrivsSet",
+            DoctorMsg::NoNewPrivsUnknown => "NoNewPrivsUnknown",
             DoctorMsg::TerminalPrivate => "TerminalPrivate",
             DoctorMsg::TerminalGroupWritable => "TerminalGroupWritable",
             DoctorMsg::NoTerminal => "NoTerminal",
@@ -1798,7 +1816,7 @@ mod tests {
         }
     }
 
-    const DOCTOR_VARIANTS: usize = 69;
+    const DOCTOR_VARIANTS: usize = 72;
 
     #[allow(clippy::too_many_lines)] // One literal per sample.
     fn doctor_samples() -> Vec<DoctorMsg> {
@@ -2009,6 +2027,9 @@ mod tests {
             DoctorMsg::ProcReadable,
             DoctorMsg::ProcHidden,
             DoctorMsg::NoProc,
+            DoctorMsg::NoNewPrivsClear,
+            DoctorMsg::NoNewPrivsSet,
+            DoctorMsg::NoNewPrivsUnknown,
             DoctorMsg::TerminalPrivate,
             DoctorMsg::TerminalGroupWritable,
             DoctorMsg::NoTerminal,

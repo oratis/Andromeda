@@ -55,8 +55,9 @@ signal-hook = "0.4"
 andromeda-daemon.workspace = true
 axum.workspace = true
 # A pseudo-terminal for the `keys add` echo test (T10-5) and `exec`'s
-# exit-time input flush (T10-8).
-rustix = { version = "1.1.6", features = ["fs", "process", "pty", "termios"] }
+# exit-time input flush (T10-8); `thread`: a test thread sets
+# `no_new_privs` to start the CLI as a hardened shell would (F04 §6.2.2).
+rustix = { version = "1.1.6", features = ["fs", "process", "pty", "termios", "thread"] }
 tempfile = "3.20.0"
 tokio.workspace = true
 

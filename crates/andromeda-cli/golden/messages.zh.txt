@@ -188,6 +188,7 @@
 [Approvals::Denied] 已拒绝。
 [Approvals::Replaced] 该事项在显示之后变了（andromedad 记的摘要不同）；请重新查看。
 [Approvals::AgentSurface] andromedad 拒绝了：这个终端属于 agent 的桌面（controlling tty /dev/pts/3 owned by agent）。请在操作员自己的终端里决定。
+[Approvals::AgentSurfaceNoNewPrivs] andromedad 拒绝了：当前 shell 带着 no_new_privs，与 agent 起的每个进程一样，所以不接受从这里做出的决定（process 4242 runs with no_new_privs, as every spawn of the privileged helper does）。常见原因：容器以 --security-opt no-new-privileges 启动（docker exec 进来的 shell 会继承），或终端是从带 NoNewPrivileges= 的 systemd 单元里起的。请换一个不带它的 shell 来批准。
 [Approvals::NeedsDigest] 没有终端时，approve 与 deny 必须给出完整 ID 与 --digest（`andromeda approvals show --json <ID>` 里都有）；--yes 不能代替。
 [Approvals::HarnessContext] 设置了 ANDROMEDA_SESSION 的环境里不运行 approve：那是 harness 的上下文，andromedad 同样会拒绝。请在操作员的终端里批准。
 [Approvals::ScopeNotOffered] 没有提供这个范围；该事项提供：once。
@@ -298,6 +299,9 @@
 [Doctor::ProcReadable] /proc 能看到其他进程
 [Doctor::ProcHidden] /proc 以 hidepid 挂载，无法核对批准来自哪里
 [Doctor::NoProc] 这里没有 /proc
+[Doctor::NoNewPrivsClear] 当前 shell 没有 no_new_privs
+[Doctor::NoNewPrivsSet] 当前 shell 带着 no_new_privs，与 agent 的进程一样：andromedad 会拒绝从这里做出的每个批准决定（失败关闭）。常见原因：容器以 --security-opt no-new-privileges 启动（docker exec 进来的 shell 会继承），或终端是从带 NoNewPrivileges= 的 systemd 单元里起的。请换一个不带它的 shell 来批准
+[Doctor::NoNewPrivsUnknown] 读不到当前 shell 或其某个上级进程的 NoNewPrivs：andromedad 会拒绝从这里做出的每个批准决定
 [Doctor::TerminalPrivate] 当前终端的属组不可写
 [Doctor::TerminalGroupWritable] 其他用户可以写入当前终端：运行 `mesg n`
 [Doctor::NoTerminal] 不是在终端里运行

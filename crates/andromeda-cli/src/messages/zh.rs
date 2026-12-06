@@ -685,6 +685,12 @@ fn approvals(message: &ApprovalsMsg) -> String {
         ApprovalsMsg::AgentSurface { evidence } => format!(
             "andromedad 拒绝了：这个终端属于 agent 的桌面（{evidence}）。请在操作员自己的终端里决定。"
         ),
+        ApprovalsMsg::AgentSurfaceNoNewPrivs { evidence } => format!(
+            "andromedad 拒绝了：当前 shell 带着 no_new_privs，与 agent 起的每个进程一样，所以不接受从这里\
+             做出的决定（{evidence}）。常见原因：容器以 --security-opt no-new-privileges 启动（docker \
+             exec 进来的 shell 会继承），或终端是从带 NoNewPrivileges= 的 systemd 单元里起的。请换一个\
+             不带它的 shell 来批准。"
+        ),
         ApprovalsMsg::NeedsDigest => "没有终端时，approve 与 deny 必须给出完整 ID 与 --digest\
                                       （`andromeda approvals show --json <ID>` 里都有）；--yes 不能代替。"
             .to_owned(),
@@ -925,6 +931,16 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::ProcReadable => "/proc 能看到其他进程".to_owned(),
         DoctorMsg::ProcHidden => "/proc 以 hidepid 挂载，无法核对批准来自哪里".to_owned(),
         DoctorMsg::NoProc => "这里没有 /proc".to_owned(),
+        DoctorMsg::NoNewPrivsClear => "当前 shell 没有 no_new_privs".to_owned(),
+        DoctorMsg::NoNewPrivsSet => "当前 shell 带着 no_new_privs，与 agent 的进程一样：andromedad \
+                                     会拒绝从这里做出的每个批准决定（失败关闭）。常见原因：容器以 \
+                                     --security-opt no-new-privileges 启动（docker exec 进来的 shell \
+                                     会继承），或终端是从带 NoNewPrivileges= 的 systemd 单元里起的。\
+                                     请换一个不带它的 shell 来批准"
+            .to_owned(),
+        DoctorMsg::NoNewPrivsUnknown => "读不到当前 shell 或其某个上级进程的 NoNewPrivs：andromedad 会拒绝\
+                                         从这里做出的每个批准决定"
+            .to_owned(),
         DoctorMsg::TerminalPrivate => "当前终端的属组不可写".to_owned(),
         DoctorMsg::TerminalGroupWritable => "其他用户可以写入当前终端：运行 `mesg n`".to_owned(),
         DoctorMsg::NoTerminal => "不是在终端里运行".to_owned(),

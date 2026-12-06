@@ -794,6 +794,13 @@ fn approvals(message: &ApprovalsMsg) -> String {
             "andromedad refused: this terminal belongs to the agent's desktop ({evidence}). \
              Decide from an operator's own terminal."
         ),
+        ApprovalsMsg::AgentSurfaceNoNewPrivs { evidence } => format!(
+            "andromedad refused: this shell runs with no_new_privs, as every process the agent \
+             starts does, so no decision is taken from it ({evidence}). Usual causes: a \
+             container started with --security-opt no-new-privileges (its docker exec shells \
+             inherit it), or a terminal launched from a systemd unit with NoNewPrivileges=. \
+             Approve from a shell without it."
+        ),
         ApprovalsMsg::NeedsDigest => "Without a terminal, approve and deny need the whole ID \
                                       and --digest (`andromeda approvals show --json <ID>` shows \
                                       both); --yes does not stand in for them."
@@ -1068,6 +1075,18 @@ fn doctor(message: &DoctorMsg) -> String {
                                   from cannot be checked"
             .to_owned(),
         DoctorMsg::NoProc => "no /proc here".to_owned(),
+        DoctorMsg::NoNewPrivsClear => "this shell does not run with no_new_privs".to_owned(),
+        DoctorMsg::NoNewPrivsSet => "this shell runs with no_new_privs, as the agent's \
+                                     processes do: andromedad refuses every approval decision \
+                                     from it (fail closed). Usual causes: a container started \
+                                     with --security-opt no-new-privileges (its docker exec \
+                                     shells inherit it), or a terminal launched from a systemd \
+                                     unit with NoNewPrivileges=. Approve from a shell without it"
+            .to_owned(),
+        DoctorMsg::NoNewPrivsUnknown => "NoNewPrivs cannot be read for this shell or one of its \
+                                         parents: andromedad refuses every approval decision \
+                                         from it"
+            .to_owned(),
         DoctorMsg::TerminalPrivate => "this terminal is not writable by its group".to_owned(),
         DoctorMsg::TerminalGroupWritable => {
             "other users may write to this terminal: run `mesg n`".to_owned()
