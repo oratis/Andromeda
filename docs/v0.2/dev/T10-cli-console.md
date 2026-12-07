@@ -317,19 +317,41 @@ andromeda whoami
 ```console
 $ andromeda doctor
 Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile cli
-身份       operator（uid 1001 alice，经组 andromeda-operators）
 姿态       disposable · 边界 container · 主体分离 full · 出网控制 enforced
-沙箱       linux-landlock：landlock(abi 4)、seccomp、uid_separation、no_new_privs、rlimits
-限额       CPU 2000m · 内存 6.0 GiB
-代际       17（最近已知良好 15）
-服务       lisa ready · gateway ready · spawner ready
-模型       anthropic ✔ · openrouter ✘ HTTP 401
-待确认     2 项
-紧急停止   未启用 · 安全模式 否
-
-检查 9 项：8 通过，1 警告，0 失败
-  ! 服务商 openrouter 探测失败。运行 andromeda keys test openrouter
+边界依据   PID 1 为 andromeda-init（高）· /.dockerenv（高）· overlay 根（中）
+沙箱       linux-landlock：uid_separation、no_new_privs、rlimits、cgroup_limits、landlock(abi 6)、seccomp、personal_data_hidden
+限额       CPU 2000m（cgroup v2）· 内存 6.0 GiB（cgroup v2；宿主 MemTotal 31.3 GiB）
+个人数据   无
+降级       无
+✔ daemon                        andromedad 0.2.0 有应答（已运行 2h 13m）
+✔ api_version                   控制接口 v2
+✔ identity                      主体 operator（uid 1001）
+✔ posture.boundary              disposable · 边界 container
+✔ posture.principal_separation  主体分离（full）
+✔ posture.sandbox               linux-landlock，特性：uid_separation、no_new_privs、rlimits、cgroup_limits、landlock、seccomp、personal_data_hidden
+✔ posture.egress                出网控制 enforced
+✔ posture.limits                cgroup 限额已委派
+✔ posture.resources             CPU 2000m · 内存 6.0 GiB（建议 2000m 与 5.5 GiB）
+✔ posture.personal_data         没有对工具可见的个人数据
+✔ posture.harness               LISA 在沙箱中运行
+- posture.lisa_web              尚未报告：andromedad 没有说明工具进程能否经回环连到 LISA 的 Web 服务
+✔ posture.package_channel       包管理通道报告正常
+✔ sandbox                       linux-landlock 就绪
+✔ services                      1 个服务就绪
+✔ providers                     最近一次探测通过：anthropic
+✔ generation                    3（已标记良好）
+✔ approvals                     没有待确认事项
+✔ stopped                       未处于紧急停止
+✔ audit                         审计日志可写
+✔ disk                          剩余 41.2 GiB
+✔ cli_path                      /usr/bin/andromeda（已安装的位置）
+✔ approval_provenance           /proc 能看到其他进程
+✔ operator_tty                  当前终端的属组不可写
+检查 24 项：23 通过，0 警告，0 失败，1 跳过
 ```
+
+姿态块是 T07 §4.10 的 6 行（这里是它的示例 (a)，能力完整的容器）。拿不到姿态时（端点没有应答、401、版本不匹配）这 6 行换成一行
+`姿态       未知（见下面的检查）`，英文 `Posture    unknown (see the checks below)`；body 里缺失或读不了的值显示“未知”/“unknown”，不显示“无”（ADR 0007）。
 
 - 退出码：全部通过或只有警告为 0；有失败项为 8；`--strict` 把警告也算失败。
 - 连不上守护进程时仍然输出本地能查到的内容（socket 是否存在、当前 UID 与组、二进制版本、状态卷 `VERSION`），
@@ -341,8 +363,8 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 现状（T10-6，[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs)）：`doctor [--strict]` 已实现，检查项与判定按 F06 §3.1 的表，姿态部分按 T07 §4.10 拆成十项 `posture.*`（第十项 `posture.lisa_web` 随 T11-10；T07 报告它的码之前为 skip，姿态里没有 `degraded` 列表时它与 `posture.personal_data` 失败）
 （`daemon`、`api_version`、`identity`、`posture.boundary`、`posture.principal_separation`、`posture.sandbox`、`posture.egress`、`posture.limits`、`posture.resources`、`posture.personal_data`、`posture.harness`、`posture.lisa_web`、`posture.package_channel`、
 `sandbox`、`services`、`providers`、`generation`、`approvals`、`stopped`、`audit`、`disk`、`cli_path`、`approval_provenance`、`operator_tty`，各为 `pass`、`warn`、`fail`、`skip`）。与上文不同或补充之处（含 #245 评审后）：
-- **人读输出**：首行是版本行（`Andromeda <版本> · andromedad <版本> · API v2 · 状态卷 schema <n> · profile <p>`），之后每项一行（`✔`、`!`、`✘`、`-` 加名称与说明），最后一行是各状态的计数，
-  不是上面示例里的分节排版，也不是 T07 §4.10 的 6 行姿态块（姿态以十项检查的说明呈现，T07-11 的块式排版留待以后）；名称不翻译，说明随 `--lang`。
+- **人读输出**：首行是版本行（`Andromeda <版本> · andromedad <版本> · API v2 · 状态卷 schema <n> · profile <p>`），之后是 T07 §4.10 的 6 行姿态块（T07-11，#296），
+  再之后每项一行（`✔`、`!`、`✘`、`-` 加名称与说明，名称按最长的对齐），最后一行是各状态的计数，即上面的示例；名称不翻译，说明随 `--lang`。
 - **姿态**（T07 §4.10）：没有边界（`none`、`unknown`）、主体分离降级、`sandbox_backend` 为 `none`、出网不受控（`none`）、个人数据对工具可见（`personal_data_unhidden`）、
   harness 未在沙箱中（`harness_unsandboxed`）、包管理通道撤回（`package_channel_withdrawn`）都是 `fail`；撤回按 #187/#188 显示为“integrity unknown”或“integrity”，并给出 `withdrawn.json` 的位置
   （状态卷的同级目录 `<home>-sandbox`）。`GET /v2/posture` 应答了却没有 `posture` 对象时是一项 `posture` 的 `fail`，不是通过。没有报告（另一主体看不到 `report`）时 `posture.harness` 与 `posture.package_channel` 为 `warn`（未知）。

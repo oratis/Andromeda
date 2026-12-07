@@ -525,10 +525,65 @@ impl ExecEnd {
     }
 }
 
+/// One boundary signal the posture rests on (T07 §4.3.1), for the
+/// posture block. Daemon text, sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BasisSignal {
+    pub(crate) id: String,
+    pub(crate) observed: String,
+    /// `high`, `medium` or `low`.
+    pub(crate) reliability: String,
+}
+
 /// The lines and check messages of `andromeda doctor`. Daemon text is
 /// sanitized by the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DoctorMsg {
+    /// The posture block (T07 §4.10), six lines: the posture itself. In
+    /// every line, `None` is a value the body did not carry, or carried in
+    /// a shape that cannot be read, and is shown as unknown, never as none
+    /// (ADR 0007).
+    PostureLine {
+        kind: Option<String>,
+        boundary: Option<String>,
+        separation: Option<String>,
+        egress: Option<String>,
+    },
+    /// The signals the boundary rests on (at most three), and the
+    /// overrides applied.
+    PostureBasis {
+        signals: Option<Vec<BasisSignal>>,
+        overrides: Option<Vec<String>>,
+    },
+    /// The sandbox backend and its features (`landlock(abi 6)`).
+    PostureSandbox {
+        backend: Option<String>,
+        features: Option<Vec<String>>,
+    },
+    /// The limits, with their sources and the host's `MemTotal` when the
+    /// report shows them (operator, host). A source the report gives as
+    /// `unknown` is shown as such; `None` is one the principal cannot see.
+    PostureLimits {
+        cpu_millis: Option<u64>,
+        cpu_source: Option<String>,
+        memory_bytes: Option<u64>,
+        memory_source: Option<String>,
+        host_memory_bytes: Option<u64>,
+    },
+    /// The personal mounts, and whether they are hidden from tools
+    /// (`None`: the sandbox features are unknown).
+    PosturePersonal {
+        mounts: Option<Vec<String>>,
+        hidden: Option<bool>,
+    },
+    /// The degraded reasons' codes.
+    PostureDegraded {
+        codes: Option<Vec<String>>,
+    },
+    /// In place of the block when the body has no posture (not served,
+    /// refused, malformed, or no answer at all): the checks below say why,
+    /// `posture` among them only when the daemon answered (#296 re-review).
+    PostureUnknown,
     Header {
         cli: String,
         daemon: Option<String>,
@@ -1418,6 +1473,13 @@ mod tests {
     /// The doctor variant's name, for the coverage test.
     fn doctor_variant(message: &DoctorMsg) -> &'static str {
         match message {
+            DoctorMsg::PostureLine { .. } => "PostureLine",
+            DoctorMsg::PostureBasis { .. } => "PostureBasis",
+            DoctorMsg::PostureSandbox { .. } => "PostureSandbox",
+            DoctorMsg::PostureLimits { .. } => "PostureLimits",
+            DoctorMsg::PosturePersonal { .. } => "PosturePersonal",
+            DoctorMsg::PostureDegraded { .. } => "PostureDegraded",
+            DoctorMsg::PostureUnknown => "PostureUnknown",
             DoctorMsg::Header { .. } => "Header",
             DoctorMsg::HeaderOffline { .. } => "HeaderOffline",
             DoctorMsg::DaemonAnswers { .. } => "DaemonAnswers",
@@ -1490,7 +1552,7 @@ mod tests {
         }
     }
 
-    const DOCTOR_VARIANTS: usize = 69;
+    const DOCTOR_VARIANTS: usize = 76;
 
     #[allow(clippy::too_many_lines)] // One literal per sample.
     fn doctor_samples() -> Vec<DoctorMsg> {
@@ -1549,6 +1611,118 @@ mod tests {
                 uid: None,
             },
             DoctorMsg::PostureMissing,
+            DoctorMsg::PostureLine {
+                kind: Some("disposable".into()),
+                boundary: Some("container".into()),
+                separation: Some("full".into()),
+                egress: Some("cooperative".into()),
+            },
+            DoctorMsg::PostureLine {
+                kind: None,
+                boundary: Some("vm".into()),
+                separation: None,
+                egress: None,
+            },
+            DoctorMsg::PostureBasis {
+                signals: Some(vec![
+                    BasisSignal {
+                        id: "pid1_andromeda_init".into(),
+                        observed: "andromeda-init".into(),
+                        reliability: "high".into(),
+                    },
+                    BasisSignal {
+                        id: "dockerenv".into(),
+                        observed: "/.dockerenv".into(),
+                        reliability: "high".into(),
+                    },
+                    BasisSignal {
+                        id: "overlay_root".into(),
+                        observed: "overlay".into(),
+                        reliability: "medium".into(),
+                    },
+                ]),
+                overrides: Some(vec![]),
+            },
+            DoctorMsg::PostureBasis {
+                signals: Some(vec![BasisSignal {
+                    id: "host_channel_vsock".into(),
+                    observed: "host_channel.kind = vsock".into(),
+                    reliability: "high".into(),
+                }]),
+                overrides: Some(vec!["assume_boundary".into()]),
+            },
+            DoctorMsg::PostureBasis {
+                signals: Some(vec![]),
+                overrides: None,
+            },
+            DoctorMsg::PostureBasis {
+                signals: None,
+                overrides: Some(vec![]),
+            },
+            DoctorMsg::PostureSandbox {
+                backend: Some("linux-landlock".into()),
+                features: Some(vec![
+                    "uid_separation".into(),
+                    "landlock(abi 2)".into(),
+                    "seccomp".into(),
+                ]),
+            },
+            DoctorMsg::PostureSandbox {
+                backend: Some("none".into()),
+                features: Some(vec![]),
+            },
+            DoctorMsg::PostureSandbox {
+                backend: None,
+                features: None,
+            },
+            DoctorMsg::PostureLimits {
+                cpu_millis: Some(2000),
+                cpu_source: Some("cgroup_v2".into()),
+                memory_bytes: Some(6_442_450_944),
+                memory_source: Some("cgroup_v2".into()),
+                host_memory_bytes: Some(16_750_372_864),
+            },
+            DoctorMsg::PostureLimits {
+                cpu_millis: None,
+                cpu_source: None,
+                memory_bytes: Some(6_442_450_944),
+                memory_source: None,
+                host_memory_bytes: None,
+            },
+            DoctorMsg::PostureLimits {
+                cpu_millis: Some(2000),
+                cpu_source: Some("unknown".into()),
+                memory_bytes: None,
+                memory_source: Some("unknown".into()),
+                host_memory_bytes: None,
+            },
+            DoctorMsg::PosturePersonal {
+                mounts: Some(vec![]),
+                hidden: Some(true),
+            },
+            DoctorMsg::PosturePersonal {
+                mounts: Some(vec!["/home/alice".into(), "/mnt/host/Projects".into()]),
+                hidden: Some(false),
+            },
+            DoctorMsg::PosturePersonal {
+                mounts: Some(vec!["/mnt/host/Projects".into()]),
+                hidden: None,
+            },
+            DoctorMsg::PosturePersonal {
+                mounts: None,
+                hidden: Some(true),
+            },
+            DoctorMsg::PostureDegraded {
+                codes: Some(vec![
+                    "egress_not_enforced".into(),
+                    "cgroup_not_delegated".into(),
+                ]),
+            },
+            DoctorMsg::PostureDegraded {
+                codes: Some(vec![]),
+            },
+            DoctorMsg::PostureDegraded { codes: None },
+            DoctorMsg::PostureUnknown,
             DoctorMsg::Boundary {
                 boundary: "container".into(),
                 kind: "disposable".into(),
