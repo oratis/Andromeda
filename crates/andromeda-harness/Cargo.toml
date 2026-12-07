@@ -9,6 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 andromeda-core.workspace = true
+# T08-10 runs package changes through the executor (`package_apply::ExecRunner`).
+andromeda-executor.workspace = true
 # T11's table of LISA_HOME paths: the one classification of the LISA domain
 # (also its built-in `lisa` service facts, for tests/service_manifest.rs).
 andromeda-lisa.workspace = true
@@ -22,6 +24,9 @@ similar.workspace = true
 thiserror.workspace = true
 # Same version and features as andromeda-policy and the daemon: no new lockfile entry.
 toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 
 [lints]
 workspace = true
