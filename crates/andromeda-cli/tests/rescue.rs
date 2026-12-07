@@ -799,3 +799,90 @@ fn as_root_fix_perms_changes_owners_by_descriptor_only() {
     let status = v.rescue(&["status"], false);
     assert_eq!(status.status.code(), Some(0), "{}", text(&status.stderr));
 }
+
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the signature `Options::available` takes"
+)]
+fn plenty(_: &Path) -> std::io::Result<u64> {
+    Ok(u64::MAX)
+}
+
+/// 1 → 2 for the tests: rewrites a usage file and adds one.
+fn usage_v2(
+    ctx: &andromeda_runtime::volume::MigrationCtx<'_>,
+) -> Result<andromeda_runtime::volume::Prepared, String> {
+    let old = fs::read(ctx.home.join("kernel/usage/aggregates.json")).map_err(|e| e.to_string())?;
+    let mut new = b"v2:".to_vec();
+    new.extend(old);
+    let target = ctx.work.join("kernel/usage/aggregates.json");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(target, new).unwrap();
+    Ok(andromeda_runtime::volume::Prepared { remove: Vec::new() })
+}
+
+static UPGRADE: [andromeda_runtime::volume::Migration; 1] =
+    [andromeda_runtime::volume::Migration {
+        from: 1,
+        name: "usage-v2",
+        touches: &["kernel/usage"],
+        prepare: usage_v2,
+    }];
+
+/// The volume migrated 1 → 2 by a newer release, its backup kept.
+fn migrated(v: &Volume) {
+    use andromeda_runtime::volume::{Faults, Options, ensure_volume_with};
+    fs::write(v.paths.version_file(), "1\n").unwrap();
+    let usage = v.paths.kernel_dir().join("usage");
+    fs::create_dir_all(&usage).unwrap();
+    fs::write(usage.join("aggregates.json"), r#"{"days":1}"#).unwrap();
+    let options = Options {
+        migrations: &UPGRADE,
+        current: 2,
+        available: &plenty,
+        faults: Faults::default(),
+    };
+    ensure_volume_with(&v.paths, chrono::Utc::now(), &options).unwrap();
+    assert_eq!(fs::read_to_string(v.paths.version_file()).unwrap(), "2\n");
+    // As andromedad (the kernel account) would have left it.
+    v.kernel_owned();
+}
+
+/// `restore-backup` (F07 §4.5) lists the backup, needs `--yes` without a
+/// terminal, appends `rescue.invoked` with `VERSION` and the target, and
+/// undoes the migration: VERSION 1, the old file back. With nothing to
+/// undo, exit 4.
+#[test]
+fn restore_backup_undoes_a_migration_audited_first() {
+    let v = volume();
+    fs::write(v.paths.version_file(), "1\n").unwrap();
+    v.kernel_owned();
+    let nothing = v.rescue(&["restore-backup", "--yes"], true);
+    assert_eq!(nothing.status.code(), Some(4), "{}", text(&nothing.stderr));
+    assert!(text(&nothing.stderr).contains("state export"));
+
+    migrated(&v);
+    let before = v.records().len();
+    let unasked = v.rescue(&["restore-backup"], true);
+    assert_eq!(unasked.status.code(), Some(6), "{}", text(&unasked.stderr));
+    assert!(text(&unasked.stdout).contains("Backup: schema 1 → 2 (usage-v2)"));
+    assert_eq!(v.records().len(), before);
+
+    let output = v.rescue(&["restore-backup", "--yes"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Restored: schema 2 → 1"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert!(text(&output.stdout).contains("supports schema 1"));
+    assert_eq!(fs::read_to_string(v.paths.version_file()).unwrap(), "1\n");
+    assert_eq!(
+        fs::read_to_string(v.paths.kernel_dir().join("usage/aggregates.json")).unwrap(),
+        r#"{"days":1}"#
+    );
+    let last = v.records().last().unwrap().clone();
+    assert_eq!(last["data"]["action"], "restore_backup");
+    assert_eq!(last["data"]["args"]["version"], 2);
+    assert_eq!(last["data"]["args"]["target"], 1);
+}

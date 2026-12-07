@@ -412,10 +412,19 @@ fn unaudited(
 
 /// `rescue.invoked`'s `data` (T10 §4.8 rules).
 pub(super) fn invoked_data(action: &str, invoked: Invoked) -> Value {
+    invoked_data_with(action, invoked, &json!({}))
+}
+
+/// [`invoked_data`] with more `args` (a restore's `VERSION` and target).
+fn invoked_data_with(action: &str, invoked: Invoked, extra: &Value) -> Value {
+    let mut args = json!({"without_audit": invoked.without_audit});
+    if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+        args.extend(extra.clone());
+    }
     json!({
         "mode": "direct",
         "action": action,
-        "args": {"without_audit": invoked.without_audit},
+        "args": args,
         "uid": invoked.uid,
         "sudo_user": std::env::var("SUDO_USER").ok().map(|user| sanitize_line(&user)),
     })
@@ -457,7 +466,18 @@ fn audited(
     action: &str,
     invoked: Invoked,
 ) -> Result<(), CliError> {
-    let data = invoked_data(action, invoked);
+    audited_with(output, lock, action, invoked, &json!({}))
+}
+
+/// [`audited`] with more `args` in the record.
+pub(super) fn audited_with(
+    output: Output,
+    lock: &VolumeLock,
+    action: &str,
+    invoked: Invoked,
+    extra: &Value,
+) -> Result<(), CliError> {
+    let data = invoked_data_with(action, invoked, extra);
     let Err(error) = append_invoked(lock, action, &data) else {
         return Ok(());
     };

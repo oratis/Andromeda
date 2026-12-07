@@ -1057,6 +1057,42 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::PermsOnline => "andromedad is running, so kernel/ passed its own check: \
                                    nothing to fix while it runs."
             .to_owned(),
+        RescueMsg::BackupListed {
+            from,
+            to,
+            migration,
+            committed,
+            by,
+            files,
+        } => format!(
+            "Backup: schema {from} → {to} ({migration}), committed {}, by {by}, {files} files",
+            committed.as_deref().unwrap_or("not yet (unfinished)")
+        ),
+        RescueMsg::BackupUnfinished { from, to, phase } => format!(
+            "An unfinished migration {from} → {to} (stopped in {phase}): the undo restores it \
+             first"
+        ),
+        RescueMsg::NoBackups => "There is no migration to undo: it was never migrated, or the \
+                                 backup is older than 7 days. Only a `state export` made \
+                                 before the upgrade can help now."
+            .to_owned(),
+        RescueMsg::RestorePrompt { version, target } => {
+            format!("Undo schema {version} back to {target}? Type restore to go on: ")
+        }
+        RescueMsg::RestoreNeedsYes => "Without a terminal, restore-backup needs --yes.".to_owned(),
+        RescueMsg::Restored { from, to, undone } => format!(
+            "Restored: schema {from} → {to} ({undone} steps undone; what they created is kept \
+             in kernel/migrations/undone/)."
+        ),
+        RescueMsg::RestoreNext { schema } => format!(
+            "Start with an image that supports schema {schema}: a newer image migrates again."
+        ),
+        RescueMsg::RestoreOnline => "restore-backup works only with andromedad stopped (direct \
+                                     mode): stop it, then run it again."
+            .to_owned(),
+        RescueMsg::RestoreFailed { code, error } => {
+            format!("The restore did not happen ({code}): {error}")
+        }
         RescueMsg::SafeModeUnknown => "andromedad's health answer does not say whether it is in \
                                        safe mode, so nothing was changed: see `andromeda rescue \
                                        status`, or stop andromedad and run `andromeda rescue \

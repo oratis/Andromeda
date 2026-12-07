@@ -894,7 +894,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 
 **现状（T10-17 第一部分，[`cmd/rescue/`](../../../crates/andromeda-cli/src/cmd/rescue/mod.rs)，依赖 T03-15 的 `audit_offline`）**：
 - **已有的步骤**：`rescue status [--json]`、`rescue audit-verify`、`rescue clear-stop [--without-audit]`、`rescue clear-safe-mode [--without-audit]`；不带子命令等于 `status`。
-  `fix-perms` 见下面第二部分；`rollback`、`reset-routes`、`restore-backup`、`factory-reset` 与交互菜单随后续部分。
+  `fix-perms` 与 `restore-backup` 见下面第二部分；`rollback`、`reset-routes`、`factory-reset` 与交互菜单随后续部分。
 - **模式判定**按上面的顺序：
   - 不是 root 时只有经 socket 的 `status`；守护进程不应答时也拒绝（退出 4）。
   - `GET /v2/health` 2 秒内有应答 → 在线模式：`status` 显示健康状态的一行，`clear-stop` 即 `andromeda resume`，
@@ -965,6 +965,23 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 在线模式什么都不做；
   - root 下（容器）把 root 留下的文件交还内核账户，而链接指向的 root 文件属主不变；`rescue.invoked` 的 `uid` 是 0（启动者）；
     `kernel/` 本身归 root 时不带 `--without-audit` 拒绝、什么都不改，带上则修好它，`logs/rescue.log` 归内核账户，之后 `status` 又能以内核账户运行。
+
+**现状（T10-17 第二部分之二：`rescue restore-backup [<NAME>] [--without-audit]`，[`cmd/rescue/restore.rs`](../../../crates/andromeda-cli/src/cmd/rescue/restore.rs)）**：
+- **条件**：只在直接模式（在线时退出 6，请先停掉 andromedad；没有锁文件时拒绝），在模式判定时取得的 `VolumeLock` 下、经 `VolumeLock::as_owner` 以内核账户运行（同第一部分）。
+- **流程**按 F07 §4.5：
+  1. 列出 `migrations/backup/*/manifest.json`（`from → to`、迁移名、提交时间、创建它的版本、文件数）与未完成的迁移（journal 停在 `prepare`、`commit` 或 `undo`）；
+     两者都没有时说明只能用升级前的 `state export`，退出 4。
+  2. `NAME` 缺省为 `VERSION − 1`。
+  3. 有终端时要求输入 `restore`，没有终端时需要 `--yes`（退出 6）。
+  4. 追加 `rescue.invoked`（`action` 为 `restore_backup`，`args` 带当前 `VERSION` 与目标）。
+  5. 调 T03 的 `restore_backup`：它逐级校验后才动手，中断后重跑同一命令即可。
+  6. 打印下一步：用支持该 schema 的镜像启动，用更新的镜像启动会再次迁移。
+- **偏差**：F07 的第 2 步校验在第 3 步确认之前；这里校验在 `restore_backup` 里、审计之后，所以被拒的还原也有一条 `rescue.invoked`，什么都不改。
+- **测试** `restore_backup_undoes_a_migration_audited_first`：用一个测试迁移把卷从 1 迁到 2，然后：
+  - 没有终端时要 `--yes`；
+  - 先审计再还原，`VERSION` 回到 1、旧文件回到原位；
+  - 没有可撤销的时退出 4。
+  root 下（容器作业）卷与备份都交给内核账户 `nobody`，还原以它运行。本版没有出货的迁移（`MIGRATIONS` 为空），所以实际卷上暂时没有可撤销的。
 
 ### 4.9 消息目录
 
