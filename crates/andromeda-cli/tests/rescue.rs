@@ -629,3 +629,173 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+fn mode_of(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// `fix-perms` lists what it would change; without a terminal it needs
+/// `--yes`; with it, `rescue.invoked` first, then `kernel/` back to 0700
+/// directories and 0600 files (narrower kept); again: nothing to fix.
+#[test]
+fn fix_perms_lists_then_fixes_audited_first() {
+    let v = volume();
+    let approvals = v.paths.kernel_dir().join("approvals");
+    fs::create_dir_all(&approvals).unwrap();
+    fs::set_permissions(&approvals, fs::Permissions::from_mode(0o755)).unwrap();
+    let file = approvals.join("a.json");
+    fs::write(&file, "{}").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    let narrow = approvals.join("b.json");
+    fs::write(&narrow, "{}").unwrap();
+    fs::set_permissions(&narrow, fs::Permissions::from_mode(0o400)).unwrap();
+    // Owners as they should be (root's files are the root test's).
+    v.kernel_owned();
+    let before = v.records().len();
+
+    let dry = v.rescue(&["fix-perms", "--dry-run"], true);
+    assert_eq!(dry.status.code(), Some(0), "{}", text(&dry.stderr));
+    let stdout = text(&dry.stdout);
+    assert!(stdout.contains("approvals: 0755 → 0700"), "{stdout}");
+    assert!(stdout.contains("a.json: 0644 → 0600"), "{stdout}");
+    assert!(!stdout.contains("b.json"), "narrower is kept: {stdout}");
+    assert_eq!(mode_of(&file), 0o644, "a dry run changes nothing");
+
+    let unasked = v.rescue(&["fix-perms"], true);
+    assert_eq!(unasked.status.code(), Some(6), "{}", text(&unasked.stderr));
+    assert!(text(&unasked.stderr).contains("--yes"));
+    assert_eq!(mode_of(&file), 0o644);
+    assert_eq!(v.records().len(), before);
+
+    let fixed = v.rescue(&["fix-perms", "--yes"], true);
+    assert_eq!(fixed.status.code(), Some(0), "{}", text(&fixed.stderr));
+    assert!(
+        text(&fixed.stdout).contains(" changes made"),
+        "{}",
+        text(&fixed.stdout)
+    );
+    assert_eq!(mode_of(&approvals), 0o700);
+    assert_eq!(mode_of(&file), 0o600);
+    assert_eq!(mode_of(&narrow), 0o400);
+    let records = v.records();
+    assert_eq!(records.len(), before + 1);
+    assert_eq!(records.last().unwrap()["data"]["action"], "fix-perms");
+
+    let again = v.rescue(&["fix-perms", "--yes"], true);
+    assert!(
+        text(&again.stdout).contains("nothing to fix"),
+        "{}",
+        text(&again.stdout)
+    );
+    assert_eq!(v.records().len(), before + 1);
+}
+
+/// Links and anything but files and directories are reported, never
+/// followed and never opened (a FIFO would hang an open).
+#[test]
+fn fix_perms_never_follows_or_opens_the_rest() {
+    let v = volume();
+    let outside = v.dir.path().join("outside");
+    fs::write(&outside, "x").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink(&outside, v.paths.kernel_dir().join("link")).unwrap();
+    let fifo = v.paths.kernel_dir().join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let started = std::time::Instant::now();
+    let output = v.rescue(&["fix-perms", "--yes"], true);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("link: a symbolic link"), "{stdout}");
+    assert!(
+        stdout.contains("fifo: not a regular file or directory"),
+        "{stdout}"
+    );
+    assert_eq!(mode_of(&outside), 0o644, "never through the link");
+}
+
+/// Online there is nothing to fix: andromedad running means its own
+/// check passed.
+#[test]
+fn fix_perms_online_has_nothing_to_do() {
+    let v = volume();
+    let socket = v.dir.path().join("andromedad.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let body = r#"{"status":"degraded"}"#;
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nX-Andromeda-API-Version: 2\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let output = rescue_on(&socket, &v.config, &["fix-perms", "--yes"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).contains("nothing to fix while it runs"));
+}
+
+/// As root: a file root left in `kernel/` goes back to the kernel account,
+/// while the target of a link planted there keeps its owner (the change
+/// never goes through the link). With `kernel/` itself root's, the audit
+/// log cannot be written as the kernel account: refused, and
+/// `--without-audit` fixes it, its record in a `logs/rescue.log` that is
+/// the kernel account's. Runs only as root (the container job).
+#[test]
+fn as_root_fix_perms_changes_owners_by_descriptor_only() {
+    if !is_root() {
+        eprintln!("skipped: needs root");
+        return;
+    }
+    let v = volume();
+    let uid = |path: &Path| fs::symlink_metadata(path).unwrap().uid();
+    let stray = v.paths.kernel_dir().join("stray");
+    fs::write(&stray, "root's").unwrap();
+    let target = v.dir.path().join("root-file");
+    fs::write(&target, "x").unwrap();
+    std::os::unix::fs::symlink(&target, v.paths.kernel_dir().join("link")).unwrap();
+    let output = v.rescue(&["fix-perms", "--yes"], false);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(uid(&stray), KERNEL.0);
+    assert_eq!(mode_of(&stray), 0o600);
+    assert_eq!(uid(&target), 0, "the link's target is untouched");
+    let records = v.records();
+    let last = records.last().unwrap();
+    assert_eq!(last["data"]["action"], "fix-perms");
+    assert_eq!(last["data"]["uid"], 0, "who started it");
+
+    std::os::unix::fs::lchown(v.paths.kernel_dir(), Some(0), Some(0)).unwrap();
+    let refused = v.rescue(&["fix-perms", "--yes"], false);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused.stderr));
+    assert!(text(&refused.stderr).contains("--without-audit"));
+    assert_eq!(uid(&v.paths.kernel_dir()), 0, "nothing changed");
+    assert_eq!(v.records().len(), records.len());
+    let fixed = v.rescue(&["fix-perms", "--yes", "--without-audit"], false);
+    assert_eq!(fixed.status.code(), Some(0), "{}", text(&fixed.stderr));
+    assert_eq!(uid(&v.paths.kernel_dir()), KERNEL.0);
+    let log = v.paths.logs_dir().join("rescue.log");
+    assert_eq!(uid(&log), KERNEL.0);
+    let line: Value =
+        serde_json::from_str(fs::read_to_string(&log).unwrap().lines().last().unwrap()).unwrap();
+    assert_eq!(line["data"]["action"], "fix-perms");
+    assert!(
+        line["audit_error"].as_str().unwrap().contains("root"),
+        "{line}"
+    );
+    // andromedad's account can work on it again.
+    let status = v.rescue(&["status"], false);
+    assert_eq!(status.status.code(), Some(0), "{}", text(&status.stderr));
+}

@@ -1036,6 +1036,27 @@ fn rescue(message: &RescueMsg) -> String {
                                          andromedad and run `andromeda rescue clear-safe-mode` \
                                          in direct mode."
             .to_owned(),
+        RescueMsg::PermsOwner { path, from, to } => {
+            format!("  owner  {path}: uid {from} → {to}")
+        }
+        RescueMsg::PermsMode { path, from, to } => {
+            format!("  mode   {path}: {from:04o} → {to:04o}")
+        }
+        RescueMsg::PermsRefused { path, why } => {
+            format!("  left   {path}: {why}; remove it by hand if it does not belong")
+        }
+        RescueMsg::PermsNothing => "kernel/'s owners and modes are as andromedad expects: \
+                                    nothing to fix."
+            .to_owned(),
+        RescueMsg::PermsPrompt { count } => format!("Make these {count} changes? [y/N] "),
+        RescueMsg::PermsNeedsYes => "Without a terminal, fix-perms needs --yes (or --dry-run \
+                                     to list the changes only)."
+            .to_owned(),
+        RescueMsg::PermsCancelled => "Nothing was changed.".to_owned(),
+        RescueMsg::PermsApplied { count } => format!("{count} changes made."),
+        RescueMsg::PermsOnline => "andromedad is running, so kernel/ passed its own check: \
+                                   nothing to fix while it runs."
+            .to_owned(),
         RescueMsg::SafeModeUnknown => "andromedad's health answer does not say whether it is in \
                                        safe mode, so nothing was changed: see `andromeda rescue \
                                        status`, or stop andromedad and run `andromeda rescue \

@@ -308,8 +308,8 @@ pub(super) fn audit_verify(output: Output, paths: &Paths) -> Result<(), CliError
 pub(super) struct Invoked {
     /// The real uid rescue was started as (the step runs as the kernel
     /// account, so its own uid would say nothing).
-    uid: u32,
-    without_audit: bool,
+    pub(super) uid: u32,
+    pub(super) without_audit: bool,
 }
 
 impl Invoked {

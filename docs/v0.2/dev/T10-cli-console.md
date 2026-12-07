@@ -873,7 +873,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 | `rescue status [--json]` | 读 `VERSION`、`generations/{current,good}`、`kernel/stopped` 与 `kernel/stopped.resuming`（任一存在即为紧急停止）、安全模式标记、`kernel/` 权限、磁盘余量、日志尾部、最后 20 条审计；运行 `andromedad --check` | 读各 GET 端点 | 否 |
 | `rescue rollback (--last-good \| --to <N>)` | T08 离线回滚：生成来源为 `rollback` 的新代际、物化、对齐 LISA 域、切换指针。**不跑验证，不动软件包**，留待下次启动 | `POST /v2/generations/rollback` | 是 |
 | `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更并应用 | 是 |
-| `rescue fix-perms [--dry-run]` | 按 [00 §3.3](./00-conventions.md) 的表逐项比对属主与权限，先列出将要做的修改，确认后执行 | 不适用（守护进程在跑说明权限没问题） | 是 |
+| `rescue fix-perms [--dry-run]` | 按 [00 §3.3](./00-conventions.md) 的表逐项比对 `kernel/` 的属主与权限，先列出将要做的修改，确认后执行（现状见下） | 不适用（守护进程在跑说明权限没问题） | 是 |
 | `rescue audit-verify` | 直接读 `kernel/audit/` 校验（F06 §3.5） | 等同 `audit verify` | 否 |
 | `rescue clear-stop` | 删除 `kernel/stopped` 与 `kernel/stopped.resuming`（两者都在或只剩一个都删；中途断开时重跑即可） | `POST /v2/resume` | 是 |
 | `rescue clear-safe-mode` | 删除安全模式标记（F07 §5.1） | 重启标记扣住的那个服务（`/v2/health` 的 `safe_mode.service`；#311 只在重启它时结束安全模式） | 是 |
@@ -894,7 +894,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 
 **现状（T10-17 第一部分，[`cmd/rescue/`](../../../crates/andromeda-cli/src/cmd/rescue/mod.rs)，依赖 T03-15 的 `audit_offline`）**：
 - **已有的步骤**：`rescue status [--json]`、`rescue audit-verify`、`rescue clear-stop [--without-audit]`、`rescue clear-safe-mode [--without-audit]`；不带子命令等于 `status`。
-  `rollback`、`reset-routes`、`fix-perms`、`restore-backup`、`factory-reset` 与交互菜单随后续部分。
+  `fix-perms` 见下面第二部分；`rollback`、`reset-routes`、`restore-backup`、`factory-reset` 与交互菜单随后续部分。
 - **模式判定**按上面的顺序：
   - 不是 root 时只有经 socket 的 `status`；守护进程不应答时也拒绝（退出 4）。
   - `GET /v2/health` 2 秒内有应答 → 在线模式：`status` 显示健康状态的一行，`clear-stop` 即 `andromeda resume`，
@@ -947,6 +947,24 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 读取状态卷里的小文件（`VERSION`、代际指针、标记、`startup-failure.json`）与写 `logs/rescue.log` 仍不跟随链接、只认普通文件：
     链接会把别处的内容当成卷上的显示出来，FIFO 会让 `status` 卡住。测试 `links_in_the_volume_are_not_followed`、`what_cannot_be_read_is_not_taken_as_absent`。
 - **已知缺口**：直接模式的审计设置除 `on_broken_chain` 外用缺省值（分段大小、时长），不读部署配置的 `[audit]`。
+
+**现状（T10-17 第二部分之一：`rescue fix-perms [--dry-run] [--without-audit]`，[`cmd/rescue/perms.rs`](../../../crates/andromeda-cli/src/cmd/rescue/perms.rs)）**：
+- **改什么**：把 `kernel/` 恢复成 `andromedad` 启动第 3 步接受的样子：每一项属内核账户（`[accounts] kernel`），目录至多 0700、文件至多 0600，更严的保持不变。
+  符号链接、FIFO、socket、设备只报告（“不动”，请手工删除不该在的），从不跟随、也从不打开。在线模式下没有要修的（守护进程在跑说明它自己的检查通过了）。
+- **唯一仍以 root 运行的步骤**（要改属主），所以**不按路径到达任何东西**：
+  - 卷根与 `kernel/` 以 `O_NOFOLLOW|O_DIRECTORY` 打开；
+  - 遍历时每一项都相对父目录的描述符：先 `fstatat(AT_SYMLINK_NOFOLLOW)` 读类型（设备不会被打开），再以 `O_NOFOLLOW` 打开，核对打开的 inode 与列出时的一致；
+  - 改动一律经这个描述符（`fchown`、`fchmod`）。列出之后被换成链接的项在打开时被拒（“检查期间变了”）。
+- **流程**：先列出全部改动（`--dry-run` 到此为止）；没有终端时需要 `--yes`（退出 6），有终端时询问 `[y/N]`；
+  然后经 `VolumeLock::as_owner`（锁由模式判定时取得，持有到退出）以内核账户追加 `rescue.invoked`（`action` 为 `fix-perms`），主线程保持 root 才动手。
+  审计写不进去时（属主坏了正是常见原因：`kernel/` 归 root 时 `as_owner` 直接拒绝）用 `--without-audit`：`logs/rescue.log` 经描述符到达，交给内核账户，记录里附上写不进去的原因。
+  没有锁文件时拒绝（与其他改动状态的步骤一样）。
+- **测试**（`tests/rescue.rs`）：
+  - 先列出、无终端要 `--yes`、确认后先审计再改，重跑没有要修的；
+  - 链接与 FIFO 只报告、不跟随、不打开（不会卡住）；
+  - 在线模式什么都不做；
+  - root 下（容器）把 root 留下的文件交还内核账户，而链接指向的 root 文件属主不变；`rescue.invoked` 的 `uid` 是 0（启动者）；
+    `kernel/` 本身归 root 时不带 `--without-audit` 拒绝、什么都不改，带上则修好它，`logs/rescue.log` 归内核账户，之后 `status` 又能以内核账户运行。
 
 ### 4.9 消息目录
 

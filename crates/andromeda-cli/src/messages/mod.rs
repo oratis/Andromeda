@@ -319,6 +319,30 @@ pub(crate) enum RescueMsg {
         account: String,
     },
     SafeModeNoService,
+    PermsOwner {
+        path: String,
+        from: u32,
+        to: String,
+    },
+    PermsMode {
+        path: String,
+        from: u32,
+        to: u32,
+    },
+    PermsRefused {
+        path: String,
+        why: String,
+    },
+    PermsNothing,
+    PermsPrompt {
+        count: usize,
+    },
+    PermsNeedsYes,
+    PermsCancelled,
+    PermsApplied {
+        count: usize,
+    },
+    PermsOnline,
     SafeModeUnknown,
     Volume {
         version: Option<String>,
@@ -1880,6 +1904,15 @@ mod tests {
             RescueMsg::UnknownAccount { .. } => "UnknownAccount",
             RescueMsg::RootAccount { .. } => "RootAccount",
             RescueMsg::SafeModeNoService => "SafeModeNoService",
+            RescueMsg::PermsOwner { .. } => "PermsOwner",
+            RescueMsg::PermsMode { .. } => "PermsMode",
+            RescueMsg::PermsRefused { .. } => "PermsRefused",
+            RescueMsg::PermsNothing => "PermsNothing",
+            RescueMsg::PermsPrompt { .. } => "PermsPrompt",
+            RescueMsg::PermsNeedsYes => "PermsNeedsYes",
+            RescueMsg::PermsCancelled => "PermsCancelled",
+            RescueMsg::PermsApplied { .. } => "PermsApplied",
+            RescueMsg::PermsOnline => "PermsOnline",
             RescueMsg::SafeModeUnknown => "SafeModeUnknown",
             RescueMsg::Volume { .. } => "Volume",
             RescueMsg::Generations { .. } => "Generations",
@@ -1903,7 +1936,7 @@ mod tests {
         }
     }
 
-    const RESCUE_VARIANTS: usize = 29;
+    const RESCUE_VARIANTS: usize = 38;
 
     #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
     fn rescue_samples() -> Vec<RescueMsg> {
@@ -1945,6 +1978,26 @@ mod tests {
                 account: text("root"),
             },
             RescueMsg::SafeModeNoService,
+            RescueMsg::PermsOwner {
+                path: text("/srv/andromeda/kernel/secrets/values/anthropic_api_key"),
+                from: 0,
+                to: text("andromeda"),
+            },
+            RescueMsg::PermsMode {
+                path: text("/srv/andromeda/kernel/audit"),
+                from: 0o755,
+                to: 0o700,
+            },
+            RescueMsg::PermsRefused {
+                path: text("/srv/andromeda/kernel/approvals/x"),
+                why: text("a symbolic link"),
+            },
+            RescueMsg::PermsNothing,
+            RescueMsg::PermsPrompt { count: 3 },
+            RescueMsg::PermsNeedsYes,
+            RescueMsg::PermsCancelled,
+            RescueMsg::PermsApplied { count: 3 },
+            RescueMsg::PermsOnline,
             RescueMsg::SafeModeUnknown,
             RescueMsg::Volume {
                 version: Some(text("2")),
