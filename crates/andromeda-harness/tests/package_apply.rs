@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use andromeda_core::{ChangeId, GenerationId, PackageManager};
 use andromeda_executor::api::{ExitError, ExitReason};
 use andromeda_executor::proto::{AptOperation, AptOutcome};
-use andromeda_executor::service::AptDiff;
+use andromeda_executor::service::{AptDiff, AptPurpose};
 use andromeda_harness::package_apply::{
     ApplyReport, Approval, AptChannel, AptJob, ExecJob, FailureReason, Found, Package, PackagePlan,
     PackageRunner, PlanError, Presence, Purpose, RunOutcome, RunStatus, Step, Tail, UndoReport,
@@ -623,6 +623,7 @@ async fn steps_run_in_the_documented_order() {
         remove: s(&["jq"]),
         change: "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10".into(),
         generation: 18,
+        purpose: AptPurpose::Apply,
     };
     let apt = |operation, packages: &[&str]| {
         Call::Apt(AptJob {
@@ -892,14 +893,16 @@ async fn undo_removes_only_new_installs_in_reverse_order() {
     assert!(
         matches!(&calls[1], Call::Exec(j) if j.purpose == Purpose::Remove && j.argv.last().unwrap() == "left-pad")
     );
-    // apt: one run per package, approved as exactly that removal.
+    // apt: one run per package, carrying the change as approved, marked as
+    // an undo (#225 NOTE: it was audited as an approved removal).
     let Call::Apt(job) = &calls[2] else {
         panic!("apt remove")
     };
     assert_eq!(job.operation, AptOperation::Remove);
     assert_eq!(job.packages, s(&["ripgrep"]));
-    assert_eq!(job.approved.remove, s(&["ripgrep"]));
-    assert_eq!(job.approved.install, Vec::<String>::new());
+    assert_eq!(job.approved.purpose, AptPurpose::Undo);
+    assert_eq!(job.approved.install, s(&["ripgrep", "curl"]));
+    assert_eq!(job.approved.remove, s(&["jq"]));
     assert_eq!(
         (job.approved.change.as_str(), job.approved.generation),
         ("3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10", 18)
@@ -926,7 +929,7 @@ async fn undo_goes_on_past_failures_and_reports_each() {
         Call::Exec(j) if j.purpose == Purpose::Remove && j.argv.last().unwrap() == "requests" => {
             Some(exited(2, "", "Permission denied\n"))
         }
-        Call::Apt(j) if j.operation == AptOperation::Remove && j.approved.install.is_empty() => {
+        Call::Apt(j) if j.approved.purpose == AptPurpose::Undo => {
             Some(apt_done(AptOutcome::IntegrityUnknown))
         }
         _ => None,
