@@ -1159,7 +1159,25 @@ impl Booted {
         self.router(ListenerKind::Control, &guard)
     }
 
+    /// The endpoint rows this kernel serves (the rest answer 404): what a
+    /// test walks to check that every row open to `viewer` has a redactor
+    /// (coordinator, 2026-12-06).
+    #[must_use]
+    pub fn mounted(&self) -> Vec<&'static endpoints::Endpoint> {
+        self.routes().into_iter().map(|(e, _)| e).collect()
+    }
+
     fn router(&self, listener: ListenerKind, guard: &Arc<Guard>) -> axum::Router {
+        let entries = self.routes();
+        let identifier = Arc::new(Identifier {
+            listener,
+            accounts: Arc::clone(&self.accounts),
+        });
+        endpoints::router(entries, identifier, guard)
+    }
+
+    /// Each served row with its handler.
+    fn routes(&self) -> Vec<(&'static endpoints::Endpoint, MethodRouter)> {
         let health_state = HealthState {
             started_at: self.started_at,
             stop: Arc::clone(&self.emergency),
@@ -1180,7 +1198,7 @@ impl Booted {
         let exec = crate::exec::ExecState {
             exec: self.exec.clone(),
         };
-        let entries: Vec<(&'static endpoints::Endpoint, MethodRouter)> = ENDPOINTS
+        ENDPOINTS
             .iter()
             .filter_map(|e| {
                 let method = e.method();
@@ -1212,12 +1230,7 @@ impl Booted {
                 };
                 Some((e, route))
             })
-            .collect();
-        let identifier = Arc::new(Identifier {
-            listener,
-            accounts: Arc::clone(&self.accounts),
-        });
-        endpoints::router(entries, identifier, guard)
+            .collect()
     }
 
     /// The listeners step 12 binds: the control socket (0666, security
