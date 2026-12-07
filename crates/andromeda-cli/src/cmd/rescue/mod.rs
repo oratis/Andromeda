@@ -11,15 +11,23 @@
 //!    andromedad never started on this volume; rescue does not create the
 //!    lock file (as root it would keep andromedad from opening it).
 //!
-//! Before it opens anything on the volume, rescue becomes the kernel
-//! account (`[accounts] kernel`): the volume's directories are that
-//! account's, and root working there by path could be led anywhere by a
-//! link (#319 review). `andromedad --check` (status) runs as root first.
-//! The lock is held until exit.
+//! Direct mode takes `kernel/.lock` as root with T03-15's
+//! `VolumeLock` and holds it until exit; everything it then does on the
+//! volume runs through `VolumeLock::as_owner`, on a thread that dropped
+//! to `kernel/`'s owner, the kernel account, for good (#319 review): the
+//! volume's directories are that account's, and root working there by
+//! path could be led anywhere by a link. `andromedad --check` (status) runs
+//! as root, before. Where there is no lock to go through (online
+//! `audit-verify`, a volume without a lock file) the reads run the same
+//! way as `[accounts] kernel`. A kernel account that is root is refused.
 //!
-//! Part 1 has `status`, `audit-verify`, `clear-stop` and
-//! `clear-safe-mode`; `rollback`, `reset-routes`, `fix-perms`,
-//! `restore-backup`, `factory-reset` and the menu come later (T10-17).
+//! `rescue fix-perms` is the one step that stays root (it changes owners,
+//! by descriptor only), with its `rescue.invoked` still written as the
+//! kernel account.
+//!
+//! Parts 1 and 2 have `status`, `audit-verify`, `clear-stop`,
+//! `clear-safe-mode`, `fix-perms` and `restore-backup`; `rollback`,
+//! `reset-routes`, `factory-reset` and the menu come later (T10-17).
 //! Every step that changes the volume first appends `rescue.invoked` to
 //! the audit log through T03's offline interface; when that cannot be
 //! written the step is not taken, unless `--without-audit` (then the
@@ -113,62 +121,75 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             RescueCommand::RestoreBackup(_) => {
                 Err(failed(output, exit::CONFLICT, RescueMsg::RestoreOnline))
             }
+            // andromedad holds the lock; the chain is read only.
             RescueCommand::AuditVerify => {
                 let volume = volume(output)?;
-                become_kernel(output, &volume.account)?;
-                direct::audit_verify(output, &volume.paths)
+                as_account(output, &volume.account, || {
+                    direct::audit_verify(output, &volume.paths)
+                })
             }
         };
     }
     let volume = volume(output)?;
-    // The one step that stays root: it changes owners, by descriptor only.
-    if let RescueCommand::FixPerms(fix) = command {
-        return perms::fix(
-            output,
-            &volume.paths,
-            &volume.account,
-            fix.dry_run,
-            fix.audited.without_audit,
-            context.yes,
-        );
-    }
-    // As root, before rescue becomes the kernel account.
+    // As root, before anything on the volume is touched.
     let check = matches!(command, RescueCommand::Status)
         .then(|| crate::cmd::doctor::andromedad_check(&volume.paths))
         .flatten();
-    become_kernel(output, &volume.account)?;
-    let paths = &volume.paths;
-    // Held until exit; a step that changes the volume hands it to its
-    // audited lock (T03-15's `OfflineAudit`), which holds it until exit.
-    let lock = direct::probe(output, paths)?;
-    match command {
-        RescueCommand::Status => direct::status(output, paths, lock.is_some(), check),
-        RescueCommand::AuditVerify => direct::audit_verify(output, paths),
-        RescueCommand::ClearStop(audited) => {
-            drop(lock);
-            direct::clear(output, paths, direct::Target::Stop, audited.without_audit)
-        }
-        RescueCommand::ClearSafeMode(audited) => {
-            drop(lock);
-            direct::clear(
-                output,
-                paths,
-                direct::Target::SafeMode,
-                audited.without_audit,
-            )
-        }
-        RescueCommand::RestoreBackup(args) => {
-            drop(lock);
-            restore::restore(
-                output,
-                paths,
-                args.target,
-                args.audited.without_audit,
-                context.yes,
-            )
-        }
-        RescueCommand::FixPerms(_) => unreachable!("handled above"),
+    let invoker = rustix::process::getuid().as_raw();
+    // Held until exit.
+    let Some(lock) = direct::probe(output, &volume.paths)? else {
+        // Never started here: read only, and nothing is changed.
+        return match command {
+            RescueCommand::Status => as_account(output, &volume.account, || {
+                direct::status(output, &volume.paths, false, check)
+            }),
+            RescueCommand::AuditVerify => as_account(output, &volume.account, || {
+                direct::audit_verify(output, &volume.paths)
+            }),
+            RescueCommand::ClearStop(_)
+            | RescueCommand::ClearSafeMode(_)
+            | RescueCommand::FixPerms(_)
+            | RescueCommand::RestoreBackup(_) => Err(direct::no_lock_file(output, &volume.paths)),
+        };
+    };
+    // The one step that stays root: it changes owners, by descriptor only;
+    // its `rescue.invoked` is written as the kernel account.
+    if let RescueCommand::FixPerms(fix) = command {
+        return perms::fix(
+            output,
+            &lock,
+            &volume.account,
+            fix.dry_run,
+            direct::Invoked::new(invoker, fix.audited.without_audit),
+            context.yes,
+        );
     }
+    let step = || match command {
+        RescueCommand::Status => direct::status(output, lock.paths(), true, check),
+        RescueCommand::AuditVerify => direct::audit_verify(output, lock.paths()),
+        RescueCommand::ClearStop(audited) => direct::clear(
+            output,
+            &lock,
+            direct::Target::Stop,
+            direct::Invoked::new(invoker, audited.without_audit),
+        ),
+        RescueCommand::ClearSafeMode(audited) => direct::clear(
+            output,
+            &lock,
+            direct::Target::SafeMode,
+            direct::Invoked::new(invoker, audited.without_audit),
+        ),
+        RescueCommand::RestoreBackup(args) => restore::restore(
+            output,
+            &lock,
+            args.target,
+            direct::Invoked::new(invoker, args.audited.without_audit),
+            context.yes,
+        ),
+        RescueCommand::FixPerms(_) => unreachable!("handled above, as root"),
+    };
+    lock.as_owner(step)
+        .map_err(|error| cannot_switch(output, &volume.account, &error))?
 }
 
 /// The account rescue works on the volume as.
@@ -178,45 +199,65 @@ struct Account {
     gid: u32,
 }
 
-/// Rescue works on the state volume as the kernel account, never as root
-/// (#319 review): the volume's directories are the kernel account's, and
-/// root acting there by path could be led anywhere by a link. Done before
-/// anything on the volume is opened; the process is single-threaded here,
-/// so the switch (per thread on Linux) holds for all of it.
-fn become_kernel(output: Output, account: &Account) -> Result<(), CliError> {
+/// Run `f` as `account` where no `VolumeLock` does it (online
+/// `audit-verify`, a volume without a lock file): here when this thread is
+/// that account already, else on a scoped thread that first drops its
+/// supplementary groups, group and user to the account's for good, as
+/// `VolumeLock::as_owner` does (Linux only). This thread stays as it is.
+fn as_account<T: Send>(
+    output: Output,
+    account: &Account,
+    f: impl FnOnce() -> Result<T, CliError> + Send,
+) -> Result<T, CliError> {
     if rustix::process::geteuid().as_raw() == account.uid {
-        return Ok(());
+        return f();
     }
-    let refused = |error: String| {
-        failed(
-            output,
-            exit::RUNTIME,
-            RescueMsg::CannotSwitch {
-                account: sanitize_line(&account.name),
-                error: sanitize_line(&error),
-            },
-        )
-    };
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::fs::{Gid, Uid};
-        let (uid, gid) = (Uid::from_raw(account.uid), Gid::from_raw(account.gid));
-        rustix::thread::set_thread_groups(&[gid])
-            .and_then(|()| rustix::thread::set_thread_res_gid(gid, gid, gid))
-            .and_then(|()| rustix::thread::set_thread_res_uid(uid, uid, uid))
-            .map_err(|e| refused(e.to_string()))?;
-        if rustix::process::geteuid().as_raw() != account.uid {
-            return Err(refused("the switch did not hold".to_owned()));
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err(refused(format!(
+    on_dropped_thread(account, f).map_err(|error| cannot_switch(output, account, &error))?
+}
+
+#[cfg(target_os = "linux")]
+fn on_dropped_thread<T: Send>(
+    account: &Account,
+    f: impl FnOnce() -> T + Send,
+) -> std::io::Result<T> {
+    use rustix::thread::{Gid, Uid};
+    let (uid, gid) = (Uid::from_raw(account.uid), Gid::from_raw(account.gid));
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || -> std::io::Result<T> {
+                rustix::thread::set_thread_groups(&[])?;
+                rustix::thread::set_thread_res_gid(gid, gid, gid)?;
+                rustix::thread::set_thread_res_uid(uid, uid, uid)?;
+                Ok(f())
+            })
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn on_dropped_thread<T: Send>(
+    account: &Account,
+    _: impl FnOnce() -> T + Send,
+) -> std::io::Result<T> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
             "direct mode needs Linux to become uid {} gid {}",
             account.uid, account.gid
-        )))
-    }
+        ),
+    ))
+}
+
+fn cannot_switch(output: Output, account: &Account, error: &std::io::Error) -> CliError {
+    failed(
+        output,
+        exit::RUNTIME,
+        RescueMsg::CannotSwitch {
+            account: sanitize_line(&account.name),
+            error: sanitize_line(&error.to_string()),
+        },
+    )
 }
 
 /// Whether this process is root. Debug builds let the tests stand in for
@@ -273,14 +314,28 @@ fn volume(output: Output) -> Result<Volume, CliError> {
             },
         )
     })?;
+    // andromedad never runs as root (T03-15's `VolumeLock` refuses a
+    // root-owned `kernel/` the same way): root here would skip the drop.
+    if account.uid == 0 {
+        return Err(failed(
+            output,
+            exit::RUNTIME,
+            RescueMsg::RootAccount {
+                account: sanitize_line(&name),
+            },
+        ));
+    }
     Ok(Volume { paths, account })
 }
 
 /// `name`'s uid and primary gid from `/etc/passwd`. Debug builds standing
-/// in for root (`ANDROMEDA_TEST_RESCUE_AS_ROOT`) are the account themselves.
+/// in for root (`ANDROMEDA_TEST_RESCUE_AS_ROOT`, not root themselves) are
+/// the account themselves.
 fn account(name: &str) -> Option<Account> {
     #[cfg(debug_assertions)]
-    if std::env::var_os("ANDROMEDA_TEST_RESCUE_AS_ROOT").is_some_and(|v| v == "1") {
+    if std::env::var_os("ANDROMEDA_TEST_RESCUE_AS_ROOT").is_some_and(|v| v == "1")
+        && !rustix::process::geteuid().is_root()
+    {
         return Some(Account {
             name: name.to_owned(),
             uid: rustix::process::geteuid().as_raw(),

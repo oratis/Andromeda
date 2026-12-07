@@ -1,7 +1,8 @@
 //! `rescue restore-backup [<NAME>]` (F07 §4.5; T10-17 part 2): undo
 //! committed migrations down to schema `NAME` (default `VERSION − 1`),
-//! from T03's `kernel/migrations/backup/<from>/`, in direct mode only and
-//! as the kernel account (rescue's direct mode, #319).
+//! from T03's `kernel/migrations/backup/<from>/`, in direct mode only:
+//! under the `VolumeLock` rescue holds and as the kernel account
+//! (`VolumeLock::as_owner`, #319).
 //!
 //! F07 §4.5's steps: list the backups and any migration left unfinished
 //! (none of either: only a pre-upgrade `state export` can help, exit 4);
@@ -14,6 +15,7 @@
 use std::io::{IsTerminal as _, Write as _};
 
 use andromeda_core::paths::Paths;
+use andromeda_runtime::audit_offline::VolumeLock;
 use andromeda_runtime::volume::{self, Journal};
 use chrono::Utc;
 use serde_json::json;
@@ -31,13 +33,15 @@ fn unfinished(paths: &Paths) -> Option<Journal> {
     (phase == "prepare" || phase == "commit" || phase == "undo").then_some(journal)
 }
 
+/// As the kernel account, under `lock`.
 pub(super) fn restore(
     output: Output,
-    paths: &Paths,
+    lock: &VolumeLock,
     target: Option<u32>,
-    without_audit: bool,
+    invoked: direct::Invoked,
     yes: bool,
 ) -> Result<(), CliError> {
+    let paths = lock.paths();
     let refused = |code: &str, error: String| {
         failed(
             output,
@@ -79,11 +83,11 @@ pub(super) fn restore(
     if !yes && !confirmed(output, version, target)? {
         return Err(failed(output, exit::RUNTIME, RescueMsg::PermsCancelled));
     }
-    let _held = direct::audited_with(
+    direct::audited_with(
         output,
-        paths,
+        lock,
         "restore_backup",
-        without_audit,
+        invoked,
         &json!({"version": version, "target": target}),
     )?;
     let restored = volume::restore_backup(paths, target, Utc::now())

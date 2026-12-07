@@ -1026,6 +1026,11 @@ fn rescue(message: &RescueMsg) -> String {
             "the kernel account {account} ([accounts] kernel) is not in /etc/passwd: rescue \
              works on the state volume as that account, never as root"
         ),
+        RescueMsg::RootAccount { account } => format!(
+            "the kernel account {account} ([accounts] kernel) is root, but andromedad never runs \
+             as root and rescue works on the state volume as that account, never as root: set \
+             [accounts] kernel to the account andromedad runs as"
+        ),
         RescueMsg::SafeModeNoService => "Safe mode is on, but andromedad does not say which \
                                          service it holds (its marker cannot be read): stop \
                                          andromedad and run `andromeda rescue clear-safe-mode` \
@@ -1088,6 +1093,11 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::RestoreFailed { code, error } => {
             format!("The restore did not happen ({code}): {error}")
         }
+        RescueMsg::SafeModeUnknown => "andromedad's health answer does not say whether it is in \
+                                       safe mode, so nothing was changed: see `andromeda rescue \
+                                       status`, or stop andromedad and run `andromeda rescue \
+                                       clear-safe-mode` in direct mode."
+            .to_owned(),
         RescueMsg::LockUnreadable { path, error } => format!("cannot take {path}: {error}"),
         RescueMsg::Config { path, error } => {
             format!("cannot tell where the state volume is from {path}: {error}")

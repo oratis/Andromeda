@@ -894,21 +894,26 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 
 **现状（T10-17 第一部分，[`cmd/rescue/`](../../../crates/andromeda-cli/src/cmd/rescue/mod.rs)，依赖 T03-15 的 `audit_offline`）**：
 - **已有的步骤**：`rescue status [--json]`、`rescue audit-verify`、`rescue clear-stop [--without-audit]`、`rescue clear-safe-mode [--without-audit]`；不带子命令等于 `status`。
-  `rollback`、`reset-routes`、`fix-perms`、`restore-backup`、`factory-reset` 与交互菜单随后续部分。
+  `fix-perms` 与 `restore-backup` 见下面第二部分；`rollback`、`reset-routes`、`factory-reset` 与交互菜单随后续部分。
 - **模式判定**按上面的顺序：
   - 不是 root 时只有经 socket 的 `status`；守护进程不应答时也拒绝（退出 4）。
   - `GET /v2/health` 2 秒内有应答 → 在线模式：`status` 显示健康状态的一行，`clear-stop` 即 `andromeda resume`，
-    `clear-safe-mode` 重启健康状态里 `safe_mode.service` 点名的服务（不在安全模式时什么都不做；开着却说不出服务时让操作员在直接模式里清除）。
-  - 没有应答 → 非阻塞地取 `kernel/.lock`：
+    `clear-safe-mode` 重启健康状态里 `safe_mode.service` 点名的服务（不在安全模式时什么都不做；开着却说不出服务时让操作员在直接模式里清除；
+    健康状态根本没说是否在安全模式时不当作“没有可清除的”，拒绝并什么都不改，退出 1）。
+  - 没有应答 → 以 root 经 T03-15 的 `VolumeLock::take` 非阻塞地取 `kernel/.lock`（不跟随链接，取到后写入自己的 pid）：
     - 被占 → 打印锁文件里的 pid，退出 3，没有强行继续的开关；
-    - 锁文件不存在 → 仍是直接模式，但改动状态的步骤拒绝，**不创建**它（以 root 创建的锁文件 `andromedad` 打不开，起不来）。
+    - 锁文件不存在 → 仍是直接模式，`status` 与 `audit-verify` 照常只读，改动状态的步骤拒绝，**不创建**它（以 root 创建的锁文件 `andromedad` 打不开，起不来）。
 - **状态卷的位置**取部署配置（`ANDROMEDA_CONFIG`，否则安装布局的 `andromedad.toml`）的 `[paths]`，没有文件时用布局缺省值；配置里只读 `[paths]` 与 `[accounts] kernel`。
-- **以内核账户操作状态卷，从不以 root**（#319 评审）：选定直接模式之后（在线的 `audit-verify` 也一样）、打开状态卷上任何东西之前，
-  rescue 切换为 `[accounts] kernel`（缺省 `andromeda`，uid 与主组取自 `/etc/passwd`）：`setgroups`、`setresgid`、`setresuid`，再核对 `geteuid`。
-  状态卷的目录归内核账户，root 在那里按路径操作会被它放的链接引到任何地方；切换之后，链接最多只能把 rescue 引到这个账户本来就能写的地方。
-  账户找不到或切换失败即拒绝直接模式；非 Linux 同样拒绝。只有 `status` 的 `andromedad --check` 仍以 root 运行，且在切换之前。
-  测试 `as_root_rescue_works_as_the_kernel_account`（只在 root 下运行：卷属 `nobody`、`logs/` 换成指向 root 目录的链接，什么都写不进去）。
-- **锁**：`probe` 取到的锁一直持有到退出；改动状态的步骤把它交给自己的 `OfflineAudit`（两者不能同时持有），由后者持有到退出，只在交接的一瞬放开。
+- **以内核账户操作状态卷，从不以 root**（#319 评审）：状态卷的目录归内核账户，root 在那里按路径操作会被它放的链接引到任何地方。
+  - 有锁时，状态卷上的每一步都经 `VolumeLock::as_owner` 运行：在一个先放弃附加组、再把组与用户永久降到 `kernel/` 属主（内核账户）的作用域线程上，
+    主线程保持 root（Linux 的凭据按线程；非 Linux 的 root 拒绝）。`OfflineAudit` 也只认这个账户。
+  - 没有锁可借时（在线的 `audit-verify`、没有锁文件的卷），只读的那几步以同样的方式降到 `[accounts] kernel`（缺省 `andromeda`，uid 与主组取自 `/etc/passwd`）。
+  - `[accounts] kernel` 是 root 时拒绝（否则等于不降权）；`kernel/` 归 root 时 `VolumeLock` 拒绝，报错指向 `rescue fix-perms`（`andromedad` 从不以 root 运行）。
+  - 只有锁本身与 `status` 的 `andromedad --check` 以 root 进行，且在降权之前。
+  - 链接最多只能把 rescue 引到这个账户本来就能写的地方。测试 `as_root_rescue_works_as_the_kernel_account`（只在 root 下运行）：
+    卷属 `nobody`，活动审计分段换成指向 root 文件（末尾没有换行，以 root 打开会被当成残尾截掉）的链接，`logs/` 换成指向 root 目录的链接，
+    `clear-stop` 带不带 `--without-audit` 都什么也写不进去、root 的文件原样；`kernel/` 归 root 与 `[accounts] kernel = "root"` 都被拒绝。
+- **锁**：`VolumeLock` 一直持有到退出；改动状态的步骤在它之下经 `OfflineAudit::open(&lock, …)` 追加 `rescue.invoked`，不再交接。
   没有锁文件时标题写“从没在这里启动过：没有锁”。
 - **`status`（直接模式，只读）**：
   - `VERSION` 与剩余空间；
@@ -919,24 +924,28 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - `logs/startup-failure.json`；
   - 最近 20 条审计记录（最新两个分段各自的最后 1 MiB，不跟随链接、只读普通文件）；
   - 以 root 运行时另有 `andromedad --check`（与 `doctor` 的离线分支共用）。
-- **`audit-verify`**：两种模式都直接读 `kernel/audit/`（T03 `verify_all`，只读，守护进程在写时也安全）；完整 → 退出 0，不完整 → 退出 8。
+- **`audit-verify`**：两种模式都以内核账户直接读 `kernel/audit/`（T03 `verify_all`，只读，守护进程在写时也安全）；完整 → 退出 0，不完整 → 退出 8。
 - **`rescue.invoked`**：
   - 改动前经 `OfflineAudit` 追加并同步，`data` 为 `{"mode":"direct","action":…,"args":{"without_audit":…},"uid":…,"sudo_user":…}`，打开审计时对断链一律拒绝、不隔离。
+    `uid` 是启动 rescue 的真实 uid（降权之前取得，容器里是 0），不是执行这一步的内核账户。
   - 写不进去时那一步不做（退出 1）。
   - `--without-audit` 照样做：在锁下进行，并把同样的记录（附上写不进去的原因）追加到 `logs/rescue.log`。
   - 没有可清除的时候什么都不写。
-- **测试**：[`tests/rescue.rs`](../../../crates/andromeda-cli/tests/rescue.rs)，在临时状态卷上，debug 构建以 `ANDROMEDA_TEST_RESCUE_AS_ROOT=1` 代替 root。覆盖：
+- **测试**：[`tests/rescue.rs`](../../../crates/andromeda-cli/tests/rescue.rs)，在临时状态卷上，debug 构建以 `ANDROMEDA_TEST_RESCUE_AS_ROOT=1` 代替 root（本身是 root 时不起作用）。
+  CI 的 `executor-docker` 作业经 [`run-root-tests-docker.sh`](../../../tests/ci/run-root-tests-docker.sh) 在默认容器里以 root 再跑一遍（连同 T03-15 的 `audit_offline` 测试），
+  这时卷交给 `nobody`、配置写 `[accounts] kernel = "nobody"`，rescue 真的以 root 启动、以 `nobody` 操作。覆盖：
   - 直接模式的 `status` 与 `--json`；
   - 清除前先审计，链仍通过校验，重跑时什么都不写；
   - 审计写不进去时拒绝，`--without-audit` 写 `rescue.log`；
   - `audit-verify` 的完整与被改；
   - 锁被占（报出 pid）；
   - 锁文件缺失时不创建；
-  - 非 root 只能经守护进程看 `status`。
+  - 非 root 只能经守护进程看 `status`；
+  - 在线 `clear-safe-mode` 重启扣住的服务，健康状态不说是否在安全模式时拒绝。
 - **属主与链接**：
-  - 以 root 运行时，`audit/` 下新建或改动的文件由 T03-15 的 `OfflineAudit` 交还给 `kernel/` 的属主（#302）；
-    `logs/rescue.log` 由 rescue 以 `O_NOFOLLOW` 打开、只写普通文件，并 `fchown` 给 `kernel/` 的属主，所以 rescue 之后 `andromedad` 不会碰到打不开的文件。
-  - 读取状态卷里的小文件（`VERSION`、代际指针、标记、`startup-failure.json`）同样不跟随链接：rescue 是 root，而这些目录归内核账户。测试 `links_in_the_volume_are_not_followed`。
+  - 状态卷上新建的文件（`audit/` 下的、`logs/rescue.log`）都由内核账户创建，所以 rescue 之后 `andromedad` 不会碰到打不开的文件。
+  - 读取状态卷里的小文件（`VERSION`、代际指针、标记、`startup-failure.json`）与写 `logs/rescue.log` 仍不跟随链接、只认普通文件：
+    链接会把别处的内容当成卷上的显示出来，FIFO 会让 `status` 卡住。测试 `links_in_the_volume_are_not_followed`、`what_cannot_be_read_is_not_taken_as_absent`。
 - **已知缺口**：直接模式的审计设置除 `on_broken_chain` 外用缺省值（分段大小、时长），不读部署配置的 `[audit]`。
 
 **现状（T10-17 第二部分之一：`rescue fix-perms [--dry-run] [--without-audit]`，[`cmd/rescue/perms.rs`](../../../crates/andromeda-cli/src/cmd/rescue/perms.rs)）**：
@@ -947,16 +956,18 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 遍历时每一项都相对父目录的描述符：先 `fstatat(AT_SYMLINK_NOFOLLOW)` 读类型（设备不会被打开），再以 `O_NOFOLLOW` 打开，核对打开的 inode 与列出时的一致；
   - 改动一律经这个描述符（`fchown`、`fchmod`）。列出之后被换成链接的项在打开时被拒（“检查期间变了”）。
 - **流程**：先列出全部改动（`--dry-run` 到此为止）；没有终端时需要 `--yes`（退出 6），有终端时询问 `[y/N]`；
-  然后由一个切换为内核账户的线程追加 `rescue.invoked`（`action` 为 `fix-perms`），这个 root 线程才动手。
-  审计写不进去时（属主坏了正是常见原因）用 `--without-audit`：锁与 `logs/rescue.log` 都经描述符到达，日志交给内核账户。
+  然后经 `VolumeLock::as_owner`（锁由模式判定时取得，持有到退出）以内核账户追加 `rescue.invoked`（`action` 为 `fix-perms`），主线程保持 root 才动手。
+  审计写不进去时（属主坏了正是常见原因：`kernel/` 归 root 时 `as_owner` 直接拒绝）用 `--without-audit`：`logs/rescue.log` 经描述符到达，交给内核账户，记录里附上写不进去的原因。
+  没有锁文件时拒绝（与其他改动状态的步骤一样）。
 - **测试**（`tests/rescue.rs`）：
   - 先列出、无终端要 `--yes`、确认后先审计再改，重跑没有要修的；
   - 链接与 FIFO 只报告、不跟随、不打开（不会卡住）；
   - 在线模式什么都不做；
-  - root 下（容器）把 root 留下的文件交还内核账户，而链接指向的 root 文件属主不变。
+  - root 下（容器）把 root 留下的文件交还内核账户，而链接指向的 root 文件属主不变；`rescue.invoked` 的 `uid` 是 0（启动者）；
+    `kernel/` 本身归 root 时不带 `--without-audit` 拒绝、什么都不改，带上则修好它，`logs/rescue.log` 归内核账户，之后 `status` 又能以内核账户运行。
 
 **现状（T10-17 第二部分之二：`rescue restore-backup [<NAME>] [--without-audit]`，[`cmd/rescue/restore.rs`](../../../crates/andromeda-cli/src/cmd/rescue/restore.rs)）**：
-- **条件**：只在直接模式（在线时退出 6，请先停掉 andromedad），以内核账户运行（同第一部分）。
+- **条件**：只在直接模式（在线时退出 6，请先停掉 andromedad；没有锁文件时拒绝），在模式判定时取得的 `VolumeLock` 下、经 `VolumeLock::as_owner` 以内核账户运行（同第一部分）。
 - **流程**按 F07 §4.5：
   1. 列出 `migrations/backup/*/manifest.json`（`from → to`、迁移名、提交时间、创建它的版本、文件数）与未完成的迁移（journal 停在 `prepare`、`commit` 或 `undo`）；
      两者都没有时说明只能用升级前的 `state export`，退出 4。
@@ -970,7 +981,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 没有终端时要 `--yes`；
   - 先审计再还原，`VERSION` 回到 1、旧文件回到原位；
   - 没有可撤销的时退出 4。
-  本版没有出货的迁移（`MIGRATIONS` 为空），所以实际卷上暂时没有可撤销的。
+  root 下（容器作业）卷与备份都交给内核账户 `nobody`，还原以它运行。本版没有出货的迁移（`MIGRATIONS` 为空），所以实际卷上暂时没有可撤销的。
 
 ### 4.9 消息目录
 

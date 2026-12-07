@@ -315,6 +315,9 @@ pub(crate) enum RescueMsg {
     UnknownAccount {
         account: String,
     },
+    RootAccount {
+        account: String,
+    },
     SafeModeNoService,
     PermsOwner {
         path: String,
@@ -372,6 +375,7 @@ pub(crate) enum RescueMsg {
         code: String,
         error: String,
     },
+    SafeModeUnknown,
     Volume {
         version: Option<String>,
         free: Option<u64>,
@@ -1930,6 +1934,7 @@ mod tests {
             RescueMsg::Header { .. } => "Header",
             RescueMsg::CannotSwitch { .. } => "CannotSwitch",
             RescueMsg::UnknownAccount { .. } => "UnknownAccount",
+            RescueMsg::RootAccount { .. } => "RootAccount",
             RescueMsg::SafeModeNoService => "SafeModeNoService",
             RescueMsg::PermsOwner { .. } => "PermsOwner",
             RescueMsg::PermsMode { .. } => "PermsMode",
@@ -1949,6 +1954,7 @@ mod tests {
             RescueMsg::RestoreNext { .. } => "RestoreNext",
             RescueMsg::RestoreOnline => "RestoreOnline",
             RescueMsg::RestoreFailed { .. } => "RestoreFailed",
+            RescueMsg::SafeModeUnknown => "SafeModeUnknown",
             RescueMsg::Volume { .. } => "Volume",
             RescueMsg::Generations { .. } => "Generations",
             RescueMsg::Stopped { .. } => "Stopped",
@@ -1971,7 +1977,7 @@ mod tests {
         }
     }
 
-    const RESCUE_VARIANTS: usize = 45;
+    const RESCUE_VARIANTS: usize = 47;
 
     #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
     fn rescue_samples() -> Vec<RescueMsg> {
@@ -2008,6 +2014,9 @@ mod tests {
             },
             RescueMsg::UnknownAccount {
                 account: text("andromeda"),
+            },
+            RescueMsg::RootAccount {
+                account: text("root"),
             },
             RescueMsg::SafeModeNoService,
             RescueMsg::PermsOwner {
@@ -2068,6 +2077,7 @@ mod tests {
                 code: text("restore_refused"),
                 error: text("backup/1/sessions.json does not match its manifest"),
             },
+            RescueMsg::SafeModeUnknown,
             RescueMsg::Volume {
                 version: Some(text("2")),
                 free: Some(44_236_340_838),

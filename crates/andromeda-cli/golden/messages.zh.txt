@@ -275,6 +275,7 @@
 [Rescue::Header] Andromeda rescue · 在线模式（andromedad 在 /tmp/t/andromedad.sock 应答）
 [Rescue::CannotSwitch] rescue 以内核账户 andromeda 而不是 root 操作状态卷，但切换不到这个账户：Operation not permitted (os error 1)
 [Rescue::UnknownAccount] 内核账户 andromeda（[accounts] kernel）不在 /etc/passwd 里：rescue 以这个账户而不是 root 操作状态卷
+[Rescue::RootAccount] 内核账户 root（[accounts] kernel）是 root，但 andromedad 从不以 root 运行，rescue 也只以这个账户而不是 root 操作状态卷：请把 [accounts] kernel 设为 andromedad 运行所用的账户
 [Rescue::SafeModeNoService] 安全模式开着，但 andromedad 没有说出扣住的是哪个服务（标记读不了）：请停掉 andromedad，在直接模式下运行 `andromeda rescue clear-safe-mode`。
 [Rescue::PermsOwner]   属主  /srv/andromeda/kernel/secrets/values/anthropic_api_key：uid 0 → andromeda
 [Rescue::PermsMode]   权限  /srv/andromeda/kernel/audit：0755 → 0700
@@ -295,6 +296,7 @@
 [Rescue::RestoreNext] 请用支持 schema 1 的镜像启动：用更新的镜像启动会再次迁移。
 [Rescue::RestoreOnline] restore-backup 只在 andromedad 停止时（直接模式）可用：请先停掉它再运行。
 [Rescue::RestoreFailed] 没有还原（restore_refused）：backup/1/sessions.json does not match its manifest
+[Rescue::SafeModeUnknown] andromedad 的健康状态没有说是否处于安全模式，所以什么都没改：请看 `andromeda rescue status`，或停掉 andromedad，在直接模式下运行 `andromeda rescue clear-safe-mode`。
 [Rescue::Volume] 状态卷 schema 2 · 剩余空间 41.2 GiB
 [Rescue::Volume] 状态卷 schema 未知 · 剩余空间 未知
 [Rescue::Generations] 当前代际 17 · 最近已知良好 15

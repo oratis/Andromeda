@@ -1,7 +1,9 @@
 //! Direct mode (T10 §4.8): andromedad is not running and rescue works on
-//! the state volume itself, through T03's offline interfaces.
+//! the state volume itself, through T03's offline interfaces. Everything
+//! here runs as the kernel account (`VolumeLock::as_owner`, or the
+//! module's `as_account` without a lock), never as root.
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
@@ -9,7 +11,7 @@ use std::path::{Path, PathBuf};
 use andromeda_core::Principal;
 use andromeda_core::paths::Paths;
 use andromeda_runtime::audit::verify_all;
-use andromeda_runtime::audit_offline::OfflineAudit;
+use andromeda_runtime::audit_offline::{LockError, OfflineAudit, VolumeLock};
 use andromeda_runtime::{AuditError, AuditEvent, AuditSettings, OnBrokenChain};
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -29,47 +31,16 @@ pub(super) enum Target {
     SafeMode,
 }
 
-/// `kernel/.lock`, taken without waiting and never created.
-enum Lock {
-    Taken(File),
-    Held(String),
-    Missing(PathBuf),
-}
-
-fn take_lock(paths: &Paths) -> Result<Lock, std::io::Error> {
-    let path = paths.kernel_lock();
-    let file = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-        .open(&path)
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Lock::Missing(path));
-        }
-        Err(error) => return Err(error),
-    };
-    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Lock::Taken(file)),
-        Err(rustix::io::Errno::WOULDBLOCK) => {
-            let mut holder = String::new();
-            let _ = (&file).take(64).read_to_string(&mut holder);
-            Ok(Lock::Held(holder.trim().to_owned()))
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Step 3 of the mode decision: the lock is free (direct mode; it is
-/// returned, to hold until exit) or held by an andromedad that does not
-/// answer. A missing lock file is direct mode too (`None`): nothing runs
-/// on this volume; steps that change it say so.
-pub(super) fn probe(output: Output, paths: &Paths) -> Result<Option<File>, CliError> {
-    match take_lock(paths) {
-        Ok(Lock::Taken(file)) => Ok(Some(file)),
-        Ok(Lock::Missing(_)) => Ok(None),
-        Ok(Lock::Held(pid)) => Err(hung(output, &pid)),
+/// Step 3 of the mode decision, as root: `kernel/.lock` taken without
+/// waiting (direct mode; returned, to hold until exit), or held by an
+/// andromedad that does not answer. A missing lock file is direct mode too
+/// (`None`): andromedad never ran on this volume, and nothing is changed.
+/// T03-15's [`VolumeLock`] never creates it.
+pub(super) fn probe(output: Output, paths: &Paths) -> Result<Option<VolumeLock>, CliError> {
+    match VolumeLock::take(paths) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(LockError::Missing { .. }) => Ok(None),
+        Err(LockError::Held { holder, .. }) => Err(hung(output, holder)),
         Err(error) => Err(failed(
             output,
             exit::RUNTIME,
@@ -81,12 +52,23 @@ pub(super) fn probe(output: Output, paths: &Paths) -> Result<Option<File>, CliEr
     }
 }
 
-pub(super) fn hung(output: Output, pid: &str) -> CliError {
+fn hung(output: Output, holder: Option<u32>) -> CliError {
     failed(
         output,
         exit::UNREACHABLE,
         RescueMsg::Hung {
-            pid: sanitize_line(pid),
+            pid: holder.map(|pid| pid.to_string()).unwrap_or_default(),
+        },
+    )
+}
+
+/// A step that changes the volume without a lock file to hold.
+pub(super) fn no_lock_file(output: Output, paths: &Paths) -> CliError {
+    failed(
+        output,
+        exit::RUNTIME,
+        RescueMsg::NoLockFile {
+            path: sanitize_line(&paths.kernel_lock().display().to_string()),
         },
     )
 }
@@ -99,8 +81,9 @@ fn stopped_files(paths: &Paths) -> [PathBuf; 2] {
     [stopped, resuming]
 }
 
-/// A small file of the volume, never through a link (rescue runs as root
-/// in directories the kernel account controls), at most 64 KiB.
+/// A small file of the volume, at most 64 KiB, never through a link or
+/// from anything but a regular file: a FIFO planted there would hang
+/// `status`, and a link would show another file as the volume's.
 fn read_small(path: &Path) -> Option<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
@@ -320,14 +303,30 @@ pub(super) fn audit_verify(output: Output, paths: &Paths) -> Result<(), CliError
     }
 }
 
+/// Who invoked a step that changes the volume, and how.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Invoked {
+    /// The real uid rescue was started as (the step runs as the kernel
+    /// account, so its own uid would say nothing).
+    pub(super) uid: u32,
+    pub(super) without_audit: bool,
+}
+
+impl Invoked {
+    pub(super) fn new(uid: u32, without_audit: bool) -> Self {
+        Self { uid, without_audit }
+    }
+}
+
 /// `rescue clear-stop` and `rescue clear-safe-mode`: `rescue.invoked`
-/// first, then the files.
+/// first, then the files. As the kernel account, under `lock`.
 pub(super) fn clear(
     output: Output,
-    paths: &Paths,
+    lock: &VolumeLock,
     target: Target,
-    without_audit: bool,
+    invoked: Invoked,
 ) -> Result<(), CliError> {
+    let paths = lock.paths();
     let files: Vec<PathBuf> = match target {
         Target::Stop => stopped_files(paths).into(),
         Target::SafeMode => vec![paths.safe_mode_file()],
@@ -342,7 +341,7 @@ pub(super) fn clear(
     {
         return output.line(&Msg::Rescue(RescueMsg::NothingToClear { target: shown }));
     }
-    let _held = audited(output, paths, action, without_audit)?;
+    audited(output, lock, action, invoked)?;
     for path in &files {
         match std::fs::remove_file(path) {
             Ok(()) => {}
@@ -363,11 +362,10 @@ pub(super) fn clear(
     output.line(&Msg::Rescue(RescueMsg::NextStep))
 }
 
-/// Appends `line` to `logs/rescue.log`: never through a link or into
-/// anything but a regular file (rescue is root in a directory the kernel
-/// account controls), and handed back to `kernel/`'s owner, as the
-/// offline audit log hands back what it writes (T03-15).
-fn write_log(paths: &Paths, log: &Path, line: &str) -> std::io::Result<()> {
+/// Appends `line` to `logs/rescue.log`, as the kernel account: never
+/// through a link or into anything but a regular file (a FIFO would hang
+/// the step), created the kernel account's.
+fn write_log(log: &Path, line: &str) -> std::io::Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -381,12 +379,6 @@ fn write_log(paths: &Paths, log: &Path, line: &str) -> std::io::Result<()> {
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    let kernel = std::fs::symlink_metadata(paths.kernel_dir())?;
-    rustix::fs::fchown(
-        &file,
-        Some(rustix::fs::Uid::from_raw(kernel.uid())),
-        Some(rustix::fs::Gid::from_raw(kernel.gid())),
-    )?;
     file.write_all(line.as_bytes())?;
     file.sync_all()
 }
@@ -398,36 +390,11 @@ fn unaudited(
     paths: &Paths,
     data: &Value,
     error: &AuditError,
-) -> Result<Held, CliError> {
-    let lock_path = paths.kernel_lock();
-    let now = Utc::now();
-    let lock = match take_lock(paths) {
-        Ok(Lock::Taken(file)) => file,
-        Ok(Lock::Held(pid)) => return Err(hung(output, &pid)),
-        Ok(Lock::Missing(path)) => {
-            return Err(failed(
-                output,
-                exit::RUNTIME,
-                RescueMsg::NoLockFile {
-                    path: sanitize_line(&path.display().to_string()),
-                },
-            ));
-        }
-        Err(error) => {
-            return Err(failed(
-                output,
-                exit::RUNTIME,
-                RescueMsg::LockUnreadable {
-                    path: sanitize_line(&lock_path.display().to_string()),
-                    error: sanitize_line(&error.to_string()),
-                },
-            ));
-        }
-    };
+) -> Result<(), CliError> {
     let log = paths.logs_dir().join("rescue.log");
-    let line = json!({"ts": now, "kind": "rescue.invoked", "principal": "operator",
+    let line = json!({"ts": Utc::now(), "kind": "rescue.invoked", "principal": "operator",
                       "data": data, "audit_error": error.to_string()});
-    write_log(paths, &log, &format!("{line}\n")).map_err(|e| {
+    write_log(&log, &format!("{line}\n")).map_err(|e| {
         failed(
             output,
             exit::RUNTIME,
@@ -440,24 +407,17 @@ fn unaudited(
     output.note(&Msg::Rescue(RescueMsg::WithoutAudit {
         log: sanitize_line(&log.display().to_string()),
     }));
-    Ok(Held::Lock { _lock: lock })
+    Ok(())
 }
 
-/// What holds the volume while a step runs: the offline audit log (the
-/// lock is its), or the lock alone (`--without-audit`).
-pub(super) enum Held {
-    Audit { _audit: Box<OfflineAudit> },
-    Lock { _lock: File },
-}
-
-/// `rescue.invoked`'s `data` (T10 §4.8).
-pub(super) fn invoked_data(action: &str, without_audit: bool) -> Value {
-    invoked_data_with(action, without_audit, &json!({}))
+/// `rescue.invoked`'s `data` (T10 §4.8 rules).
+pub(super) fn invoked_data(action: &str, invoked: Invoked) -> Value {
+    invoked_data_with(action, invoked, &json!({}))
 }
 
 /// [`invoked_data`] with more `args` (a restore's `VERSION` and target).
-pub(super) fn invoked_data_with(action: &str, without_audit: bool, extra: &Value) -> Value {
-    let mut args = json!({"without_audit": without_audit});
+fn invoked_data_with(action: &str, invoked: Invoked, extra: &Value) -> Value {
+    let mut args = json!({"without_audit": invoked.without_audit});
     if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
         args.extend(extra.clone());
     }
@@ -465,23 +425,19 @@ pub(super) fn invoked_data_with(action: &str, without_audit: bool, extra: &Value
         "mode": "direct",
         "action": action,
         "args": args,
-        "uid": rustix::process::getuid().as_raw(),
+        "uid": invoked.uid,
         "sudo_user": std::env::var("SUDO_USER").ok().map(|user| sanitize_line(&user)),
     })
 }
 
-/// Opens the audit log (taking the lock) and appends `rescue.invoked`,
-/// synced; the open log holds the lock until dropped. A broken chain is
-/// refused, never quarantined here: that is `audit-verify`'s business.
-///
-/// # Errors
-/// The log cannot be opened (the lock held: `WouldBlock`; missing:
-/// `NotFound`) or the record cannot be written.
+/// Append `rescue.invoked` with `data` and sync it, through T03-15's
+/// `OfflineAudit` under `lock`; as the kernel account (`OfflineAudit`
+/// refuses any other).
 pub(super) fn append_invoked(
-    paths: &Paths,
+    lock: &VolumeLock,
     action: &str,
     data: &Value,
-) -> Result<Box<OfflineAudit>, AuditError> {
+) -> Result<(), AuditError> {
     let now = Utc::now();
     let mut event = AuditEvent::new(
         "rescue.invoked",
@@ -489,67 +445,43 @@ pub(super) fn append_invoked(
         format!("rescue {action}"),
     );
     event.data = data.clone();
+    // Refuse a broken chain rather than quarantine it here: that is
+    // `audit-verify`'s business.
     let settings = AuditSettings {
         on_broken_chain: OnBrokenChain::Refuse,
         ..AuditSettings::default()
     };
-    let mut audit = OfflineAudit::open(paths, &settings, now)?;
-    audit.append(event, now)?;
-    Ok(Box::new(audit))
+    OfflineAudit::open(lock, &settings, now)?
+        .append(event, now)
+        .map(drop)
 }
 
-/// `rescue.invoked` (T10 §4.8 rules): appended and synced before the step.
-/// When it cannot be: refused, or with `--without-audit` written to
-/// `logs/rescue.log` and the step goes on under the lock alone.
+/// `rescue.invoked` (T10 §4.8 rules): appended and synced before the step,
+/// as the kernel account. When it cannot be: refused, or with
+/// `--without-audit` written to `logs/rescue.log` and the step goes on
+/// under the lock alone.
 fn audited(
     output: Output,
-    paths: &Paths,
+    lock: &VolumeLock,
     action: &str,
-    without_audit: bool,
-) -> Result<Held, CliError> {
-    audited_with(output, paths, action, without_audit, &json!({}))
+    invoked: Invoked,
+) -> Result<(), CliError> {
+    audited_with(output, lock, action, invoked, &json!({}))
 }
 
 /// [`audited`] with more `args` in the record.
 pub(super) fn audited_with(
     output: Output,
-    paths: &Paths,
+    lock: &VolumeLock,
     action: &str,
-    without_audit: bool,
+    invoked: Invoked,
     extra: &Value,
-) -> Result<Held, CliError> {
-    let lock_path = paths.kernel_lock();
-    if !lock_path.exists() {
-        return Err(failed(
-            output,
-            exit::RUNTIME,
-            RescueMsg::NoLockFile {
-                path: sanitize_line(&lock_path.display().to_string()),
-            },
-        ));
-    }
-    let data = invoked_data_with(action, without_audit, extra);
-    let error = match append_invoked(paths, action, &data) {
-        Ok(audit) => return Ok(Held::Audit { _audit: audit }),
-        Err(AuditError::Io { source, .. }) if source.kind() == std::io::ErrorKind::WouldBlock => {
-            let pid = read_small(&lock_path)
-                .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
-                .unwrap_or_default();
-            return Err(hung(output, &pid));
-        }
-        // Gone since the check above: never created (T03-15).
-        Err(AuditError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Err(failed(
-                output,
-                exit::RUNTIME,
-                RescueMsg::NoLockFile {
-                    path: sanitize_line(&lock_path.display().to_string()),
-                },
-            ));
-        }
-        Err(error) => error,
+) -> Result<(), CliError> {
+    let data = invoked_data_with(action, invoked, extra);
+    let Err(error) = append_invoked(lock, action, &data) else {
+        return Ok(());
     };
-    if !without_audit {
+    if !invoked.without_audit {
         return Err(failed(
             output,
             exit::RUNTIME,
@@ -558,5 +490,5 @@ pub(super) fn audited_with(
             },
         ));
     }
-    unaudited(output, paths, &data, &error)
+    unaudited(output, lock.paths(), &data, &error)
 }
