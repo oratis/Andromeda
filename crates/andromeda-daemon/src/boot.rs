@@ -19,14 +19,16 @@
 //! The steps still pending, and who brings each (coordinator,
 //! 2026-12-06); `daemon.started.data.pending_steps` lists them, so the
 //! audit says what this start did not do:
-//! - the rest of 8, the boot counter, the fallback to `good`, recovery
+//! - the rest of 8, the boot counter and its fallback to `good`, recovery
 //!   and factory updates: Track B (the T08 stack).
 //!
 //! The executor service over the helper (T06-10) is not a step of its
 //! own: `/v2/exec` answers `sandbox_unavailable` until it is wired. After
-//! step 8, before step 9, the safe-mode marker is read (T04-12):
-//! [`Booted::held`] is what step 13 must not start, and after a rollback
-//! it made, step 13 calls `SafeMode::lisa_ready` once LISA is ready.
+//! step 8, before step 9, the safe-mode marker is read (T04-12), and the
+//! rollback to `good` it allows is T08-11's fallback
+//! ([`crate::fallback`]): [`Booted::held`] is what step 13 must not start,
+//! and after a rollback it made, step 13 calls `SafeMode::lisa_ready` once
+//! LISA is ready.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -211,21 +213,30 @@ impl std::fmt::Debug for Booted {
 /// # Errors
 /// The first failing step.
 pub async fn boot(config_path: &Path, env: BootEnv) -> Result<Booted, StartupFailure> {
-    boot_with(config_path, env, &crate::safe_mode::NoRollback).await
+    let gate = Arc::new(crate::fallback::AskFirst);
+    boot_with(config_path, env, StartRollback::Fallback(gate)).await
+}
+
+/// How safe mode's decision at the start rolls back to `good` when its
+/// marker allows it (F07 §4.3 step 2, T04-12).
+pub enum StartRollback<'a> {
+    /// T08-11's fallback ([`crate::fallback::FallbackToGood`]) over this
+    /// volume and audit log, with this gate; [`boot`] gives
+    /// [`crate::fallback::AskFirst`].
+    Fallback(crate::fallback::Gate),
+    /// A rollback of the caller's (tests).
+    With(&'a dyn crate::safe_mode::Rollback),
 }
 
 /// [`boot`] with the rollback that safe mode's decision at the start may
-/// make (F07 §4.3 step 2): T08-11's once #244 is wired, [`NoRollback`]
-/// until then; tests give their own.
-///
-/// [`NoRollback`]: crate::safe_mode::NoRollback
+/// make (F07 §4.3 step 2); tests give their own gate or rollback.
 ///
 /// # Errors
 /// As [`boot`].
 pub async fn boot_with(
     config_path: &Path,
     env: BootEnv,
-    rollback: &dyn crate::safe_mode::Rollback,
+    rollback: StartRollback<'_>,
 ) -> Result<Booted, StartupFailure> {
     let LoadedConfig { paths, config, .. } =
         config::load(config_path, env.config_owner, &env.layout)?;
@@ -264,7 +275,7 @@ async fn boot_locked(
     resolved: ResolvedAccounts,
     lock: File,
     now: DateTime<Utc>,
-    rollback: &dyn crate::safe_mode::Rollback,
+    rollback: StartRollback<'_>,
 ) -> Result<Booted, StartupFailure> {
     crate::check::state_volume(
         paths.home(),
@@ -1164,7 +1175,7 @@ async fn safe_mode_at_start(
     paths: &Paths,
     storage: &Storage,
     active: Active,
-    rollback: &dyn crate::safe_mode::Rollback,
+    rollback: StartRollback<'_>,
 ) -> (
     crate::safe_mode::SafeMode,
     crate::safe_mode::AtStart,
@@ -1177,6 +1188,15 @@ async fn safe_mode_at_start(
         paths.safe_mode_file(),
         Arc::new(storage.audit.clone()) as Arc<dyn crate::supervisor::ServiceAudit>,
     );
+    let fallback;
+    let rollback: &dyn crate::safe_mode::Rollback = match rollback {
+        StartRollback::With(rollback) => rollback,
+        StartRollback::Fallback(gate) => {
+            fallback =
+                crate::fallback::FallbackToGood::new(paths.clone(), storage.audit.clone(), gate);
+            &fallback
+        }
+    };
     let store = GenerationStore::open(&paths.generations_dir()).ok();
     let generations = store.as_ref().and_then(|s| Generations::read(s).ok());
     let decided = if let Some(generations) = generations {
@@ -1843,6 +1863,10 @@ impl Booted {
             },
             hidden: Arc::clone(&hidden),
             audit: Arc::new(self.audit.clone()) as Arc<dyn crate::supervisor::ServiceAudit>,
+            // The running kernel does not roll back (T04-12): until T04-11
+            // part 2's reload ports it cannot take a new generation's rules
+            // and services while it runs. Nothing is recorded as tried, so
+            // the next start makes the rollback, before step 9.
             on_critical: Some(Arc::new(crate::safe_mode::Entry::new(
                 self.safe_mode.clone(),
                 Arc::new(move || generations_now(&paths, fallback)),

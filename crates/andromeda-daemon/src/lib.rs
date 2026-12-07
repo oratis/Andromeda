@@ -14,6 +14,7 @@ pub mod config;
 #[cfg(unix)]
 pub mod endpoints;
 pub mod exec;
+pub mod fallback;
 pub mod gateway;
 pub mod init;
 pub mod kernel;

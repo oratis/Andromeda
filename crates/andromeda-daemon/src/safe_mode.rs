@@ -13,7 +13,9 @@
 //!    the rollback to it, a good one exists, and no automatic rollback was
 //!    tried for this generation yet ([`rollback_target`]), the kernel
 //!    rolls back to it and verifies the result ([`Rollback`], T08-11's
-//!    `fallback_at_start`). The marker is deleted (`safe_mode.cleared`,
+//!    `fallback_at_start` through [`crate::fallback::FallbackToGood`] at
+//!    the start; the running kernel leaves it to the next start, with
+//!    [`NoRollback`]). The marker is deleted (`safe_mode.cleared`,
 //!    `how = "rolled_back"`) once `lisa.health` passes: by the rollback's
 //!    own verification while the kernel runs, or at the start once step 13
 //!    has started LISA again ([`SafeMode::lisa_ready`]);
@@ -314,8 +316,11 @@ pub trait Rollback: Send + Sync + 'static {
     fn roll_back(&self, to: GenerationId, earlier: Earlier) -> BoxFut<'_, Result<Outcome, String>>;
 }
 
-/// Until T08-11's rollback is wired (#244): every automatic rollback is
-/// refused, and safe mode stays, which is the safe side.
+/// No automatic rollback, and none recorded as tried: the running
+/// kernel's (step 13), until T04-11 part 2's reload ports let it take a
+/// new generation while it runs. The next start makes the rollback, before
+/// step 9 ([`crate::fallback::FallbackToGood`]); safe mode stays until
+/// then, which is the safe side.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoRollback;
 
@@ -325,7 +330,7 @@ impl Rollback for NoRollback {
     }
 
     fn roll_back(&self, _to: GenerationId, _: Earlier) -> BoxFut<'_, Result<Outcome, String>> {
-        Box::pin(async { Err("automatic rollback is not available in this build (T08-11)".into()) })
+        Box::pin(async { Err("this kernel does not roll back while it runs (T04-11)".into()) })
     }
 }
 

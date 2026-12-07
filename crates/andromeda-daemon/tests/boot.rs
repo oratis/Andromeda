@@ -2361,9 +2361,13 @@ async fn a_rollback_at_the_start_comes_before_the_rules() {
         paths,
         calls: std::sync::atomic::AtomicUsize::new(0),
     };
-    let kernel = boot::boot_with(&f.config, f.env_as(f.me), &rollback)
-        .await
-        .unwrap();
+    let kernel = boot::boot_with(
+        &f.config,
+        f.env_as(f.me),
+        boot::StartRollback::With(&rollback),
+    )
+    .await
+    .unwrap();
     assert_eq!(rollback.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(kernel.held, AtStart::Recovered);
     let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
@@ -2388,6 +2392,459 @@ async fn a_rollback_at_the_start_comes_before_the_rules() {
         f.kinds().last().map(String::as_str),
         Some("safe_mode.cleared")
     );
+    kernel.stop("test").await;
+}
+
+/// T08-11's gate for the start's fallback (T08 §4.10): answers as told,
+/// and counts what it was asked.
+#[derive(Default)]
+struct Gate {
+    allow: bool,
+    asked: std::sync::Mutex<Vec<andromeda_harness::change::Proposal>>,
+}
+
+impl Gate {
+    fn allowing() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            allow: true,
+            ..Self::default()
+        })
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.lock().unwrap().len()
+    }
+}
+
+impl andromeda_harness::apply::FallbackGate for Gate {
+    fn auto_allowed(&self, proposal: &mut andromeda_harness::change::Proposal) -> bool {
+        assert_eq!(
+            proposal.proposer,
+            andromeda_harness::change::Submitter::System
+        );
+        self.asked.lock().unwrap().push(proposal.clone());
+        self.allow
+    }
+}
+
+/// T08's side of a test volume: the generation store, and where an apply
+/// writes, with `LISA_HOME` as `andromeda-init` and T11's preflight leave
+/// it.
+struct Store {
+    store: andromeda_harness::store::GenerationStore,
+    layout: andromeda_harness::apply::ApplyLayout,
+}
+
+impl Store {
+    fn of(f: &Fixture, paths: &andromeda_core::Paths) -> Self {
+        let lisa = paths.lisa_home();
+        fs::create_dir_all(&lisa).unwrap();
+        let gid = fs::metadata(&lisa).unwrap().gid();
+        andromeda_lisa::prepare_lisa_home(
+            &lisa,
+            &andromeda_lisa::Owners {
+                kernel_uid: f.me,
+                kernel_gid: gid,
+                harness_gid: gid,
+            },
+        )
+        .unwrap();
+        let groups = andromeda_harness::apply::Groups {
+            kernel: fs::metadata(paths.kernel_dir()).unwrap().gid(),
+            harness: gid,
+        };
+        Self {
+            store: andromeda_harness::store::GenerationStore::open(&paths.generations_dir())
+                .unwrap(),
+            layout: andromeda_harness::apply::ApplyLayout::of(paths, groups),
+        }
+    }
+
+    /// Apply `operations` on the current generation as `who` proposes them
+    /// (T08-5, T08-8), acknowledged as the daemon does once it has recorded
+    /// the activation. The generation it made.
+    fn change(&self, who: andromeda_harness::change::Submitter, operations: &[Value]) -> u64 {
+        use andromeda_harness::apply::{NoPackages, Request, acknowledge, apply};
+        use andromeda_harness::change::{ChangeRequest, Submitter, propose};
+        let mut request = serde_json::json!({
+            "base_generation": self.current(),
+            "title": "a change",
+            "rationale": "asked for",
+            "operations": operations,
+        });
+        if who == Submitter::Harness {
+            request["session"] = serde_json::json!(andromeda_core::SessionId::new());
+        }
+        let request: ChangeRequest = serde_json::from_value(request).unwrap();
+        let proposal = propose(&self.store, &self.layout.view, &request, who).unwrap();
+        let change = andromeda_core::ChangeId::new();
+        let applied = apply(
+            &self.store,
+            &self.layout,
+            &Request {
+                change: &change,
+                proposal: &proposal,
+                expected_digest: &proposal.digest,
+                tainted: false,
+                now: Utc::now(),
+            },
+            &NoPackages,
+        )
+        .unwrap();
+        acknowledge(&self.layout, &change).unwrap();
+        applied.generation.get()
+    }
+
+    fn current(&self) -> u64 {
+        self.store.pointers().unwrap().current.unwrap().get()
+    }
+
+    fn meta(&self, n: u64) -> andromeda_harness::store::Meta {
+        self.store
+            .meta(andromeda_core::GenerationId::new(n).unwrap())
+            .unwrap()
+    }
+
+    /// Apply journals left in `kernel/changes`: activations not acknowledged.
+    fn journals(&self) -> usize {
+        fs::read_dir(&self.layout.changes).map_or(0, |d| {
+            d.filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .join(andromeda_harness::apply::JOURNAL)
+                    .exists()
+            })
+            .count()
+        })
+    }
+}
+
+/// A `put` of `content` in a change request (T08 §4.5).
+fn put(domain: &str, path: &str, content: &[u8]) -> Value {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for chunk in content.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                b64.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                b64.push('=');
+            }
+        }
+    }
+    serde_json::json!({"op": "put", "domain": domain, "path": path, "mode": "0644", "content_b64": b64})
+}
+
+/// `lisa` crash-looped on `generation`; no rollback tried yet.
+fn crash_loop_marker(f: &Fixture, generation: u64) {
+    fs::write(
+        f.kernel().join("safe-mode"),
+        format!(
+            r#"{{"v":1,"entered_at":"2026-12-06T12:00:00Z","service":"lisa","services":["lisa"],
+                "reason":"crash_loop","restarts":5,"window_seconds":300,
+                "last_exit":{{"code":1,"signal":null}},"generation":{generation},"good":1,
+                "auto_rollback":null}}"#
+        ),
+    )
+    .unwrap();
+}
+
+fn safe_mode_marker(f: &Fixture) -> andromeda_daemon::safe_mode::Marker {
+    match andromeda_daemon::safe_mode::load(&f.kernel().join("safe-mode")) {
+        andromeda_daemon::safe_mode::OnDisk::Present(m) => *m,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// [`boot::boot`] with T08-11's fallback and `gate` in place of
+/// production's `AskFirst`.
+async fn boot_with_gate(f: &Fixture, gate: &std::sync::Arc<Gate>) -> Booted {
+    let gate = std::sync::Arc::clone(gate) as andromeda_daemon::fallback::Gate;
+    boot::boot_with(
+        &f.config,
+        f.env_as(f.me),
+        boot::StartRollback::Fallback(gate),
+    )
+    .await
+    .unwrap()
+}
+
+/// The audit record of `kind`, the last one.
+fn last_record(f: &Fixture, kind: &str) -> Value {
+    f.audit()
+        .into_iter()
+        .rev()
+        .find(|r| r["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind}"))
+}
+
+/// T04-12 part 2 (F07 §4.3 step 2, T08-11's `fallback_at_start`): `lisa`
+/// crash-looped on generation 2, the harness's, and generation 1 is good.
+/// The start falls back through T08-11 before step 9: generation 3 has
+/// generation 1's content (source `rollback`, proposed by the system),
+/// LISA's files included, and the rules are generation 3's (generation
+/// 2's do not compile). `generation.rolled_back` is audited and the
+/// journal acknowledged. Nothing has checked `lisa.health` yet, so the
+/// marker stays (`rolled_back`) until LISA is ready.
+///
+/// Then `lisa` crash-loops on generation 3, the fallback itself: no
+/// second fallback, from safe mode or from T08-11 asked directly
+/// (`NotMade`, nothing written, the gate not asked).
+///
+/// Adversarial: an adapter that skips the record or the acknowledgement
+/// leaves no `generation.rolled_back` or a journal; one that takes
+/// `AlreadyFellBack` for anything but `NotMade` fails the direct call.
+#[tokio::test]
+async fn a_crash_loop_on_a_harness_generation_falls_back_to_good_at_the_start() {
+    use andromeda_daemon::fallback::FallbackToGood;
+    use andromeda_daemon::safe_mode::{AtStart, Earlier, Outcome, Rollback, RollbackResult};
+    use andromeda_harness::change::Submitter;
+    use andromeda_harness::store::Source;
+    let g = |n| andromeda_core::GenerationId::new(n).unwrap();
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let s = Store::of(&f, &paths);
+    let generation = s.change(
+        Submitter::Harness,
+        &[
+            put("lisa", "skills/a/SKILL.md", b"two\n"),
+            put("andromeda", "policy/99.toml", b"this is not toml ["),
+        ],
+    );
+    assert_eq!(generation, 2);
+    let skill = paths.lisa_home().join("skills/a/SKILL.md");
+    assert_eq!(fs::read(&skill).unwrap(), b"two\n");
+    crash_loop_marker(&f, 2);
+
+    let gate = Gate::allowing();
+    let kernel = boot_with_gate(&f, &gate).await;
+    assert_eq!(kernel.held, AtStart::Recovered);
+    assert_eq!(gate.asked(), 1);
+    assert_eq!(s.current(), 3);
+    let meta = s.meta(3);
+    assert_eq!(
+        (meta.source, meta.proposer.as_str()),
+        (Source::Rollback { to: g(1) }, "system")
+    );
+    assert!(!skill.exists(), "generation 1 has no skill a");
+    let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    assert_eq!(snapshot.generation.get(), 3, "the rules are generation 3's");
+    let attempt = safe_mode_marker(&f).auto_rollback.unwrap();
+    assert_eq!(
+        (
+            attempt.attempted_for,
+            attempt.to,
+            attempt.result,
+            attempt.generation
+        ),
+        (2, 1, RollbackResult::RolledBack, Some(3))
+    );
+    let record = last_record(&f, "generation.rolled_back");
+    assert_eq!(record["generation"], 3);
+    assert_eq!(
+        (
+            &record["data"]["previous"],
+            &record["data"]["to"],
+            &record["data"]["reason"]
+        ),
+        (&Value::from(2), &Value::from(1), &Value::from("safe_mode"))
+    );
+    assert_eq!(s.journals(), 0, "acknowledged once audited");
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "safe_mode");
+    assert!(kernel.safe_mode.lisa_ready().await.unwrap());
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "degraded");
+    kernel.stop("test").await;
+
+    // `lisa` crash-loops on generation 3, the fallback to good.
+    crash_loop_marker(&f, 3);
+    let gate = Gate::allowing();
+    let kernel = boot_with_gate(&f, &gate).await;
+    assert_eq!(kernel.held, AtStart::Held(Some(vec!["lisa".into()])));
+    assert_eq!(s.current(), 3);
+    assert_eq!(gate.asked(), 0);
+    let fallback = FallbackToGood::new(
+        paths.clone(),
+        kernel.audit.clone(),
+        std::sync::Arc::clone(&gate) as andromeda_daemon::fallback::Gate,
+    );
+    let outcome = fallback.roll_back(g(1), Earlier::default()).await.unwrap();
+    assert!(matches!(outcome, Outcome::NotMade(_)), "{outcome:?}");
+    assert_eq!((s.current(), gate.asked()), (3, 0));
+    kernel.stop("test").await;
+}
+
+/// T04-12 part 2 (T08 §4.10, owner's decision via the coordinator): a
+/// fallback that needs a person changes nothing, `lisa` stays held, and
+/// the marker says why (`needs_person` with T08-11's `why`: the pending
+/// item). Production's start (`boot::boot`) asks with `AskFirst`: no
+/// change back is made unasked while V5–V12 and T02 cannot judge it.
+/// What the marker said before (`Earlier`) reaches T08-11: for the same
+/// generation again, or after a failed fallback, it makes nothing even
+/// when the gate allows. With a gate that allows, a generation the
+/// operator proposed on the way back still needs a person.
+///
+/// Adversarial: `boot` without T08-11 (`NoRollback`) records no attempt;
+/// `NeedsPerson` taken for `NotMade` loses the why; an adapter that drops
+/// `Earlier` makes the fallback.
+#[tokio::test]
+async fn a_fallback_that_needs_a_person_holds_lisa_and_says_why() {
+    use andromeda_daemon::fallback::FallbackToGood;
+    use andromeda_daemon::safe_mode::{AtStart, Earlier, Outcome, Rollback, RollbackResult};
+    use andromeda_harness::change::Submitter;
+    let g = |n| andromeda_core::GenerationId::new(n).unwrap();
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let s = Store::of(&f, &paths);
+    s.change(
+        Submitter::Harness,
+        &[put("lisa", "skills/a/SKILL.md", b"two\n")],
+    );
+    crash_loop_marker(&f, 2);
+
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.held, AtStart::Held(Some(vec!["lisa".into()])));
+    assert_eq!(s.current(), 2);
+    let attempt = safe_mode_marker(&f).auto_rollback.unwrap();
+    assert_eq!(
+        (
+            attempt.attempted_for,
+            attempt.to,
+            attempt.result,
+            attempt.generation
+        ),
+        (2, 1, RollbackResult::NeedsPerson, None)
+    );
+    let why = attempt.why.unwrap();
+    assert!(why.contains("without asking"), "{why}");
+    let router = kernel.control_router();
+    let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(health["status"], "safe_mode");
+    let gate = Gate::allowing();
+    let fallback = FallbackToGood::new(
+        paths.clone(),
+        kernel.audit.clone(),
+        std::sync::Arc::clone(&gate) as andromeda_daemon::fallback::Gate,
+    );
+    for earlier in [
+        Earlier {
+            attempted_for: Some(g(2)),
+            failed: false,
+        },
+        Earlier {
+            attempted_for: Some(g(1)),
+            failed: true,
+        },
+    ] {
+        let outcome = fallback.roll_back(g(1), earlier).await.unwrap();
+        assert!(matches!(outcome, Outcome::NotMade(_)), "{outcome:?}");
+    }
+    assert_eq!((s.current(), gate.asked()), (2, 0));
+    kernel.stop("test").await;
+
+    // An operator's generation on the way back.
+    s.change(
+        Submitter::Operator,
+        &[put("lisa", "skills/b/SKILL.md", b"by a person\n")],
+    );
+    crash_loop_marker(&f, 3);
+    let gate = Gate::allowing();
+    let kernel = boot_with_gate(&f, &gate).await;
+    assert_eq!(kernel.held, AtStart::Held(Some(vec!["lisa".into()])));
+    assert_eq!((s.current(), gate.asked()), (3, 0));
+    let attempt = safe_mode_marker(&f).auto_rollback.unwrap();
+    assert_eq!(attempt.result, RollbackResult::NeedsPerson);
+    let why = attempt.why.unwrap();
+    assert!(
+        why.contains("generation 3") && why.contains("operator"),
+        "{why}"
+    );
+    kernel.stop("test").await;
+}
+
+/// T04-12 part 2: T08-11 does not write over what LISA wrote and no scan
+/// has handled (`drift_pending`), so the drift scan runs first (T08-13).
+/// LISA's skill text is taken in as generation 3 (source `drift`, the
+/// harness's, tainted: nobody can tell here which sessions ran), audited
+/// (`drift.adopted`) and acknowledged; then T08-11 is asked again and
+/// falls back, as generation 4.
+///
+/// Adversarial: without the scan the fallback is not made (`failed`);
+/// an adoption not tainted, or not audited first, fails here.
+#[tokio::test]
+async fn a_fallback_takes_in_lisas_skill_text_first() {
+    use andromeda_daemon::safe_mode::{AtStart, RollbackResult};
+    use andromeda_harness::change::Submitter;
+    use andromeda_harness::store::Source;
+    let g = |n| andromeda_core::GenerationId::new(n).unwrap();
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let s = Store::of(&f, &paths);
+    s.change(
+        Submitter::Harness,
+        &[put("lisa", "skills/a/SKILL.md", b"two\n")],
+    );
+    let skill = paths.lisa_home().join("skills/a/SKILL.md");
+    fs::write(&skill, b"three, by lisa\n").unwrap();
+    crash_loop_marker(&f, 2);
+
+    let gate = Gate::allowing();
+    let kernel = boot_with_gate(&f, &gate).await;
+    assert_eq!(kernel.held, AtStart::Recovered);
+    assert_eq!(s.current(), 4);
+    let adopted = s.meta(3);
+    assert_eq!(
+        (adopted.source, adopted.proposer.as_str(), adopted.tainted),
+        (Source::Drift {}, "harness", true)
+    );
+    let entry = s
+        .store
+        .manifest(g(3))
+        .unwrap()
+        .entries
+        .into_iter()
+        .find(|e| e.path == "skills/a/SKILL.md")
+        .unwrap();
+    assert!(
+        matches!(entry.op, andromeda_harness::store::EntryOp::Put { size, .. } if size == 15),
+        "{entry:?}"
+    );
+    assert_eq!(s.meta(4).source, Source::Rollback { to: g(1) });
+    assert!(!skill.exists());
+    let kinds = f.kinds();
+    let at = |kind: &str| kinds.iter().rposition(|k| k == kind).unwrap();
+    assert!(at("drift.adopted") < at("generation.rolled_back"));
+    let record = last_record(&f, "drift.adopted");
+    assert_eq!(record["generation"], 3);
+    assert_eq!(
+        record["data"]["paths"],
+        serde_json::json!(["skills/a/SKILL.md"])
+    );
+    assert_eq!(record["data"]["tainted"], true);
+    assert_eq!(
+        last_record(&f, "generation.rolled_back")["data"]["previous"],
+        3
+    );
+    assert_eq!(s.journals(), 0);
+    let attempt = safe_mode_marker(&f).auto_rollback.unwrap();
+    assert_eq!(
+        (attempt.attempted_for, attempt.result, attempt.generation),
+        (2, RollbackResult::RolledBack, Some(4))
+    );
+    assert_eq!(gate.asked(), 2, "asked again after the scan");
     kernel.stop("test").await;
 }
 
