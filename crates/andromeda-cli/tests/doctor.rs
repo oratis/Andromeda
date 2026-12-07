@@ -240,6 +240,22 @@ fn a_healthy_system_passes_and_reports_json() {
         line("✔ daemon ").ends_with("  andromedad 0.2.0 answers (up 1m 0s)"),
         "{stdout}"
     );
+    // The posture block (T07 §4.10) follows the header, before the checks.
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        lines[1]
+            .starts_with("Posture    disposable · boundary container · principal separation full"),
+        "{stdout}"
+    );
+    assert_eq!(
+        lines[2..7]
+            .iter()
+            .map(|l| l.split_whitespace().next().unwrap())
+            .collect::<Vec<_>>(),
+        ["Boundary", "Sandbox", "Limits", "Personal", "Degraded"],
+        "{stdout}"
+    );
+    assert!(lines[7].starts_with("✔ "), "{stdout}");
     line("! cli_path ");
     assert!(stdout.ends_with("skipped\n"), "{stdout}");
 }
@@ -274,6 +290,15 @@ fn what_andromedad_does_not_report_yet_is_skipped() {
     assert_eq!(line["exit_code"], 8);
     // The report is still printed: it is the answer.
     assert!(serde_json::from_slice::<Value>(&strict.stdout).is_ok());
+    // Without a posture the human output still has its place, saying it
+    // is unknown (ADR 0007; the posture check says why).
+    let human = doctor(&server.path, path.path(), &["doctor"]);
+    let stdout = text(&human.stdout);
+    assert_eq!(
+        stdout.lines().nth(1),
+        Some("Posture    unknown (see the checks below)"),
+        "{stdout}"
+    );
 }
 
 /// F06 §3.1: a failed check exits 8, with the report.

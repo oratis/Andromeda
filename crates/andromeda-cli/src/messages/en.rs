@@ -2,7 +2,9 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{
+    BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who,
+};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -402,6 +404,60 @@ fn list(items: &[String]) -> String {
     items.join(", ")
 }
 
+/// How the posture block names a boundary signal (T07 §4.3.1).
+fn signal(signal: &BasisSignal) -> String {
+    let observed = &signal.observed;
+    let what = match signal.id.as_str() {
+        "pid1_andromeda_init" => "PID 1 is andromeda-init".to_owned(),
+        "dockerenv" | "containerenv" => observed.clone(),
+        "k8s_serviceaccount" => "a Kubernetes service account".to_owned(),
+        "userns_mapped" => "a mapped user namespace".to_owned(),
+        "overlay_root" => format!("the root is {observed}"),
+        "cgroupns_root" => "a cgroup namespace root".to_owned(),
+        // Declared by the deployment configuration, corroborated by a
+        // virtio device (T07 §4.3.1).
+        "host_channel_vsock" => {
+            return format!(
+                "the vsock host channel ({}, declared by the deployment configuration)",
+                signal.reliability
+            );
+        }
+        "dmi_vm_vendor" | "dmi_physical" => format!("DMI: {observed}"),
+        "xen_hypervisor" => format!("hypervisor {observed}"),
+        "virtio_bus" => "a virtio bus".to_owned(),
+        "dt_virt" => format!("device tree: {observed}"),
+        "cpuinfo_hypervisor" => "the hypervisor CPU flag".to_owned(),
+        other => other.to_owned(),
+    };
+    format!("{what} ({})", signal.reliability)
+}
+
+/// A limit's source, as the posture block shows it.
+fn source(source: &str) -> String {
+    match source {
+        "cgroup_v2" => "cgroup v2".to_owned(),
+        "cgroup_v1" => "cgroup v1".to_owned(),
+        "meminfo" => "MemTotal".to_owned(),
+        "online_cpus" => "online CPUs".to_owned(),
+        "unknown" => "source unknown".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// A list the posture block shows: unknown when missing or unreadable,
+/// `none` when empty.
+fn list_or_none(items: Option<&[String]>) -> String {
+    match items {
+        None => "unknown".to_owned(),
+        Some([]) => "none".to_owned(),
+        Some(items) => items.join(", "),
+    }
+}
+
+fn or_unknown(value: Option<&str>) -> &str {
+    value.unwrap_or("unknown")
+}
+
 // One arm per message.
 #[allow(clippy::too_many_lines)]
 fn keys(message: &KeysMsg) -> String {
@@ -689,6 +745,89 @@ fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
 #[allow(clippy::too_many_lines)]
 fn doctor(message: &DoctorMsg) -> String {
     match message {
+        DoctorMsg::PostureLine {
+            kind,
+            boundary,
+            separation,
+            egress,
+        } => format!(
+            "Posture    {} · boundary {} · principal separation {} · egress control {}",
+            or_unknown(kind.as_deref()),
+            or_unknown(boundary.as_deref()),
+            or_unknown(separation.as_deref()),
+            or_unknown(egress.as_deref())
+        ),
+        DoctorMsg::PostureBasis { signals, overrides } => {
+            let mut line = format!(
+                "Boundary   {}",
+                match signals.as_deref() {
+                    None => "signals unknown".to_owned(),
+                    Some([]) => "no signal".to_owned(),
+                    Some(signals) => signals.iter().map(signal).collect::<Vec<_>>().join(" · "),
+                }
+            );
+            match overrides.as_deref() {
+                None => line.push_str("; overrides unknown"),
+                Some([]) => {}
+                Some(overrides) => {
+                    let _ = write!(line, "; overridden: {}", overrides.join(", "));
+                }
+            }
+            line
+        }
+        DoctorMsg::PostureSandbox { backend, features } => format!(
+            "Sandbox    {}: {}",
+            or_unknown(backend.as_deref()),
+            list_or_none(features.as_deref())
+        ),
+        DoctorMsg::PostureLimits {
+            cpu_millis,
+            cpu_source,
+            memory_bytes,
+            memory_source,
+            host_memory_bytes,
+        } => {
+            let mut line = match cpu_millis {
+                Some(millis) => format!("Limits     CPU {millis}m"),
+                None => "Limits     CPU unknown".to_owned(),
+            };
+            if let Some(from) = cpu_source {
+                let _ = write!(line, " ({})", source(from));
+            }
+            match memory_bytes {
+                Some(bytes) => {
+                    let _ = write!(line, " · memory {}", gib(*bytes));
+                }
+                None => line.push_str(" · memory unknown"),
+            }
+            let mut notes = Vec::new();
+            if let Some(from) = memory_source {
+                notes.push(source(from));
+            }
+            if let Some(host) = host_memory_bytes {
+                notes.push(format!("host MemTotal {}", gib(*host)));
+            }
+            if !notes.is_empty() {
+                let _ = write!(line, " ({})", notes.join("; "));
+            }
+            line
+        }
+        DoctorMsg::PosturePersonal { mounts, hidden } => match mounts.as_deref() {
+            None | Some([]) => format!("Personal   {}", list_or_none(mounts.as_deref())),
+            Some(mounts) => format!(
+                "Personal   {} ({})",
+                mounts.join(", "),
+                match hidden {
+                    Some(true) => "hidden from tools",
+                    Some(false) => "not hidden from tools",
+                    None => "whether hidden from tools is unknown",
+                }
+            ),
+        },
+        DoctorMsg::PostureDegraded { codes } => {
+            format!("Degraded   {}", list_or_none(codes.as_deref()))
+        }
+        DoctorMsg::PostureUnknown => "Posture    unknown (see the checks below)".to_owned(),
         DoctorMsg::Header {
             cli,
             daemon,
@@ -989,4 +1128,11 @@ fn doctor(message: &DoctorMsg) -> String {
             }
         }
     }
+}
+
+/// GiB with one decimal, as the posture block shows memory.
+fn gib(bytes: u64) -> String {
+    #[allow(clippy::cast_precision_loss, reason = "a display value, one decimal")]
+    let gib = bytes as f64 / f64::from(1u32 << 30);
+    format!("{gib:.1} GiB")
 }

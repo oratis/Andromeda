@@ -1,0 +1,58 @@
+{
+  "created_at": "2026-12-03T15:00:00Z",
+  "decision": {
+    "approval": "<approval>",
+    "effect": "ask",
+    "reasons": [
+      {
+        "code": "executable_content",
+        "message": "the change has executable content"
+      }
+    ]
+  },
+  "id": "<change>",
+  "proposal": {
+    "base_generation": 1,
+    "classification": {
+      "adds_egress": [],
+      "adds_secret_refs": [],
+      "direction": "neutral",
+      "executable": true,
+      "kinds": [
+        "tool"
+      ],
+      "packages": [],
+      "ring": "ring2"
+    },
+    "digest": "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e",
+    "operations": [
+      {
+        "domain": "andromeda",
+        "mode": "0644",
+        "op": "put",
+        "path": "tools/x/tool.toml",
+        "sha256": "326d096d838975cbff477ffd8c6deb2d0f5510348a4f64b97dad3ca8b360d338",
+        "size": 37
+      }
+    ],
+    "proposer": "harness",
+    "rationale": "asked for",
+    "rollback_to": null,
+    "session": "7979a783-3202-4c37-81e0-5504bb5f6049",
+    "title": "add a tool"
+  },
+  "state": "awaiting_approval",
+  "tainted": true,
+  "updated_at": "2026-12-03T15:00:00Z",
+  "validation": {
+    "findings": [
+      {
+        "code": "package_next_start",
+        "message": "applies at the next start: apt jq; the channel is off",
+        "path": "packages.toml",
+        "severity": "warning"
+      }
+    ],
+    "ok": true
+  }
+}

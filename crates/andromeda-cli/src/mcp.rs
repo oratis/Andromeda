@@ -81,6 +81,19 @@ impl ControlApi for SocketApi {
             .map_err(|error| api_error(&error))
     }
 
+    /// [`Client::send_within`]: the answer may be silent until `deadline`.
+    fn request_within(
+        &self,
+        method: andromeda_mcp::Method,
+        path: &str,
+        body: Option<&Value>,
+        deadline: std::time::Duration,
+    ) -> Result<Value, ApiError> {
+        self.client
+            .send_within(self::method(method), path, body, deadline)
+            .map_err(|error| api_error(&error))
+    }
+
     /// The client's NDJSON reader (T10-2): a stream silent for 120 s, cut
     /// off, or ending inside a line yields an error as its last item.
     fn stream(

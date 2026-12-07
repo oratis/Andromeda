@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 use super::{COMMIT, Context, VERSION};
 use crate::client::{API_VERSION, Client, ClientError, Method};
 use crate::failure::{CliError, exit, local_message};
-use crate::messages::{DoctorMsg, Membership, Msg};
+use crate::messages::{BasisSignal, DoctorMsg, Membership, Msg};
 use crate::output::{Output, sanitize_line};
 
 #[derive(Debug, clap::Args)]
@@ -1101,8 +1101,102 @@ fn report(
         schema: health["volume_schema"].as_u64(),
         profile: text(&health["image"]["profile"]),
     }))?;
+    for line in posture_block(bodies.get("posture").unwrap_or(&Value::Null)) {
+        output.line(&Msg::Doctor(line))?;
+    }
     print_checks(output, checks)?;
     finish(status, output)
+}
+
+/// The posture block (T07 §4.10, T07-11): six lines from the body of
+/// `GET /v2/posture`, before the checks; one line saying the posture is
+/// unknown when the body has none (the checks below say why: `posture`
+/// when the daemon answered, else `daemon`, `api_version` or `identity`). A value
+/// the body lacks, or carries in a shape that cannot be read, is shown as
+/// unknown, never as none (ADR 0007): a list with one unreadable entry is
+/// unknown as a whole. The limits' sources and the host's `MemTotal` come
+/// from the report, which only the operator and the host see.
+fn posture_block(body: &Value) -> Vec<DoctorMsg> {
+    let posture = &body["posture"];
+    if !posture.is_object() {
+        return vec![DoctorMsg::PostureUnknown];
+    }
+    let words =
+        |value: &Value| -> Option<Vec<String>> { value.as_array()?.iter().map(text).collect() };
+    let features: Option<Vec<String>> = posture["sandbox_features"].as_array().and_then(|items| {
+        items
+            .iter()
+            .map(|f| {
+                let name = text(&f["feature"])?;
+                Some(match f["abi"].as_u64() {
+                    Some(abi) => format!("{name}(abi {abi})"),
+                    None => name,
+                })
+            })
+            .collect()
+    });
+    let explain = &body["explain"];
+    // The three most reliable, in the daemon's order among equals.
+    let signals = explain["boundary_signals"].as_array().and_then(|items| {
+        let mut signals: Vec<BasisSignal> = items
+            .iter()
+            .map(|s| {
+                Some(BasisSignal {
+                    id: text(&s["id"])?,
+                    observed: text(&s["observed"])?,
+                    reliability: text(&s["reliability"])?,
+                })
+            })
+            .collect::<Option<_>>()?;
+        let rank = |s: &BasisSignal| match s.reliability.as_str() {
+            "high" => 0,
+            "medium" => 1,
+            "low" => 2,
+            _ => 3,
+        };
+        signals.sort_by_key(rank);
+        signals.truncate(3);
+        Some(signals)
+    });
+    let resources = &body["report"]["resources"];
+    let memory = posture["memory_limit_bytes"].as_u64();
+    let hidden = features
+        .as_ref()
+        .map(|f| f.iter().any(|f| f == "personal_data_hidden"));
+    vec![
+        DoctorMsg::PostureLine {
+            kind: text(&posture["kind"]),
+            boundary: text(&posture["boundary"]),
+            separation: text(&posture["principal_separation"]),
+            egress: text(&posture["egress_control"]),
+        },
+        DoctorMsg::PostureBasis {
+            signals,
+            overrides: words(&explain["overrides_applied"]),
+        },
+        DoctorMsg::PostureSandbox {
+            backend: text(&posture["sandbox_backend"]),
+            features,
+        },
+        DoctorMsg::PostureLimits {
+            cpu_millis: posture["cpu_limit_millis"].as_u64(),
+            cpu_source: text(&resources["cpu_source"]),
+            memory_bytes: memory,
+            memory_source: text(&resources["memory_source"]),
+            host_memory_bytes: resources["memory_total_bytes"]
+                .as_u64()
+                .filter(|total| Some(*total) != memory),
+        },
+        DoctorMsg::PosturePersonal {
+            mounts: words(&posture["personal_mounts"]),
+            hidden,
+        },
+        DoctorMsg::PostureDegraded {
+            codes: posture["degraded"]
+                .as_array()
+                .and_then(|items| items.iter().map(|r| text(&r["code"])).collect()),
+        },
+    ]
 }
 
 /// The offline branch (F06-A13): exit 3, with what can be found locally.
@@ -1188,6 +1282,222 @@ fn offline_lines(facts: &Offline) -> Vec<DoctorMsg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render(body: &Value, lang: crate::messages::Lang) -> Vec<String> {
+        posture_block(body)
+            .into_iter()
+            .map(|m| Msg::Doctor(m).render(lang))
+            .collect()
+    }
+
+    fn features(landlock_abi: u64, cgroup: bool) -> Value {
+        let mut features = vec![
+            json!({"feature": "uid_separation"}),
+            json!({"feature": "no_new_privs"}),
+            json!({"feature": "rlimits"}),
+        ];
+        if cgroup {
+            features.push(json!({"feature": "cgroup_limits"}));
+        }
+        features.extend([
+            json!({"feature": "landlock", "abi": landlock_abi}),
+            json!({"feature": "seccomp"}),
+            json!({"feature": "personal_data_hidden"}),
+        ]);
+        Value::Array(features)
+    }
+
+    /// T07 §4.10's example (b): a restricted container, as the operator
+    /// sees it (with the report).
+    fn example_b() -> Value {
+        json!({
+            "posture": {
+                "kind": "disposable", "boundary": "container", "principal_separation": "full",
+                "egress_control": "cooperative", "sandbox_backend": "linux-landlock",
+                "sandbox_features": features(2, false),
+                "personal_mounts": [], "cpu_limit_millis": 2000, "memory_limit_bytes": 6_442_450_944_u64,
+                "degraded": [{"code": "egress_not_enforced", "message": "x"},
+                    {"code": "cgroup_not_delegated", "message": "x"},
+                    {"code": "landlock_abi_limited", "message": "x"}],
+                "determined_at": "2026-12-03T15:00:02Z"},
+            "digest": "5b9e",
+            "explain": {"kind_reasons": [], "overrides_applied": [], "boundary_signals": [
+                {"id": "pid1_andromeda_init", "observed": "andromeda-init", "suggests": "container", "reliability": "high"},
+                {"id": "dockerenv", "observed": "/.dockerenv", "suggests": "container", "reliability": "high"}]},
+            "report": {"resources": {"cpu_source": "cgroup_v2", "memory_source": "cgroup_v2",
+                "memory_total_bytes": 16_750_372_454_u64}}
+        })
+    }
+
+    /// T07 §4.10's three examples, line for line as the operator sees them
+    /// (with the report).
+    #[test]
+    fn the_posture_block_reads_as_t07_shows_it() {
+        // (a) A capable container.
+        let mut a = example_b();
+        a["posture"]["egress_control"] = json!("enforced");
+        a["posture"]["sandbox_features"] = features(6, true);
+        a["posture"]["degraded"] = json!([]);
+        a["explain"]["boundary_signals"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "overlay_root", "observed": "overlay", "suggests": "container", "reliability": "medium"}));
+        a["report"]["resources"]["memory_total_bytes"] = json!(33_608_000_000_u64);
+        assert_eq!(
+            render(&a, crate::messages::Lang::Zh),
+            [
+                "姿态       disposable · 边界 container · 主体分离 full · 出网控制 enforced",
+                "边界依据   PID 1 为 andromeda-init（高）· /.dockerenv（高）· overlay 根（中）",
+                "沙箱       linux-landlock：uid_separation、no_new_privs、rlimits、cgroup_limits、landlock(abi 6)、seccomp、personal_data_hidden",
+                "限额       CPU 2000m（cgroup v2）· 内存 6.0 GiB（cgroup v2；宿主 MemTotal 31.3 GiB）",
+                "个人数据   无",
+                "降级       无",
+            ]
+        );
+        // (b) A restricted container platform.
+        assert_eq!(
+            render(&example_b(), crate::messages::Lang::Zh),
+            [
+                "姿态       disposable · 边界 container · 主体分离 full · 出网控制 cooperative",
+                "边界依据   PID 1 为 andromeda-init（高）· /.dockerenv（高）",
+                "沙箱       linux-landlock：uid_separation、no_new_privs、rlimits、landlock(abi 2)、seccomp、personal_data_hidden",
+                "限额       CPU 2000m（cgroup v2）· 内存 6.0 GiB（cgroup v2；宿主 MemTotal 15.6 GiB）",
+                "个人数据   无",
+                "降级       egress_not_enforced、cgroup_not_delegated、landlock_abi_limited",
+            ]
+        );
+        // (c) A macOS guest with a shared folder.
+        let c = json!({
+            "posture": {
+                "kind": "personal", "boundary": "vm", "principal_separation": "full",
+                "egress_control": "enforced", "sandbox_backend": "linux-landlock",
+                "sandbox_features": features(6, true),
+                "personal_mounts": ["/mnt/host/Projects"], "cpu_limit_millis": 2000,
+                "memory_limit_bytes": 6_227_702_579_u64, "degraded": [],
+                "determined_at": "2026-12-03T15:00:02Z"},
+            "digest": "77aa",
+            "explain": {"kind_reasons": ["personal_mounts_present"], "overrides_applied": [], "boundary_signals": [
+                {"id": "host_channel_vsock", "observed": "host_channel.kind = vsock", "suggests": "vm", "reliability": "high"},
+                {"id": "virtio_bus", "observed": "/sys/bus/virtio", "suggests": "vm", "reliability": "medium"}]},
+            "report": {"resources": {"cpu_source": "online_cpus", "memory_source": "meminfo",
+                "memory_total_bytes": 6_227_702_579_u64}}
+        });
+        assert_eq!(
+            render(&c, crate::messages::Lang::Zh),
+            [
+                "姿态       personal · 边界 vm · 主体分离 full · 出网控制 enforced",
+                "边界依据   宿主通道 vsock（高，部署配置声明）· virtio 总线（中）",
+                "沙箱       linux-landlock：uid_separation、no_new_privs、rlimits、cgroup_limits、landlock(abi 6)、seccomp、personal_data_hidden",
+                "限额       CPU 2000m（在线 CPU）· 内存 5.8 GiB（MemTotal）",
+                "个人数据   /mnt/host/Projects（已对工具隐藏）",
+                "降级       无",
+            ]
+        );
+    }
+
+    /// Without the report (any other principal): no sources, no host
+    /// memory; a source the report gives as unknown says so. At most three
+    /// signals, the most reliable; daemon text is sanitized.
+    #[test]
+    fn the_posture_block_shows_what_the_principal_sees() {
+        let mut other = example_b();
+        other.as_object_mut().unwrap().remove("report");
+        other["posture"]["personal_mounts"] = json!(["/home/alice"]);
+        let lines = render(&other, crate::messages::Lang::En);
+        assert_eq!(lines[3], "Limits     CPU 2000m · memory 6.0 GiB");
+        assert_eq!(lines[4], "Personal   /home/alice (hidden from tools)");
+        let mut unknown = example_b();
+        unknown["report"]["resources"] =
+            json!({"cpu_source": "unknown", "memory_source": "unknown"});
+        assert_eq!(
+            render(&unknown, crate::messages::Lang::En)[3],
+            "Limits     CPU 2000m (source unknown) · memory 6.0 GiB (source unknown)"
+        );
+        let mut many = example_b();
+        many["explain"]["boundary_signals"] = json!([
+            {"id": "virtio_bus", "observed": "low one", "reliability": "low"},
+            {"id": "overlay_root", "observed": "overlay", "reliability": "medium"},
+            {"id": "dockerenv", "observed": "/.dockerenv\u{1b}[2J", "reliability": "high"},
+            {"id": "userns_mapped", "observed": "x", "reliability": "medium"},
+            {"id": "pid1_andromeda_init", "observed": "andromeda-init", "reliability": "high"}]);
+        let DoctorMsg::PostureBasis {
+            signals: Some(signals),
+            ..
+        } = &posture_block(&many)[1]
+        else {
+            panic!("no basis line")
+        };
+        let ids: Vec<&str> = signals.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["dockerenv", "pid1_andromeda_init", "overlay_root"]);
+        assert!(
+            !signals[0].observed.contains('\u{1b}'),
+            "{:?}",
+            signals[0].observed
+        );
+    }
+
+    /// ADR 0007: what the body lacks, or carries in a shape that cannot be
+    /// read, is unknown, never none (#296 review); no posture at all is one
+    /// line saying so.
+    #[test]
+    fn the_posture_block_says_unknown_never_none() {
+        let bare = json!({"posture": {}});
+        assert_eq!(
+            render(&bare, crate::messages::Lang::En),
+            [
+                "Posture    unknown · boundary unknown · principal separation unknown · egress control unknown",
+                "Boundary   signals unknown; overrides unknown",
+                "Sandbox    unknown: unknown",
+                "Limits     CPU unknown · memory unknown",
+                "Personal   unknown",
+                "Degraded   unknown",
+            ]
+        );
+        let zh = render(&bare, crate::messages::Lang::Zh);
+        assert_eq!(
+            zh[0],
+            "姿态       未知 · 边界 未知 · 主体分离 未知 · 出网控制 未知"
+        );
+        assert_eq!(zh[4], "个人数据   未知");
+        assert_eq!(zh[5], "降级       未知");
+        // One unreadable entry makes the whole list unknown.
+        let mut malformed = example_b();
+        malformed["posture"]["personal_mounts"] = json!([1, "/home/alice"]);
+        malformed["posture"]["degraded"] = json!([{"code": "egress_not_enforced"}, {"code": 3}]);
+        malformed["posture"]["sandbox_features"] = json!([{"feature": "seccomp"}, {"abi": 2}]);
+        malformed["explain"]["boundary_signals"] =
+            json!([{"id": "dockerenv", "reliability": "high"}]);
+        malformed["explain"]["overrides_applied"] = json!("assume_boundary");
+        let lines = render(&malformed, crate::messages::Lang::En);
+        assert_eq!(lines[1], "Boundary   signals unknown; overrides unknown");
+        assert_eq!(lines[2], "Sandbox    linux-landlock: unknown");
+        assert_eq!(lines[4], "Personal   unknown");
+        assert_eq!(lines[5], "Degraded   unknown");
+        // Mounts known, features not: whether they are hidden is unknown.
+        let mut hidden = example_b();
+        hidden["posture"]["personal_mounts"] = json!(["/home/alice"]);
+        hidden["posture"]["sandbox_features"] = Value::Null;
+        assert_eq!(
+            render(&hidden, crate::messages::Lang::En)[4],
+            "Personal   /home/alice (whether hidden from tools is unknown)"
+        );
+        // No posture: one line, in place of the block.
+        for body in [
+            json!({"posture": null}),
+            Value::Null,
+            json!({"posture": "x"}),
+        ] {
+            assert_eq!(posture_block(&body), [DoctorMsg::PostureUnknown]);
+        }
+        assert_eq!(
+            render(&Value::Null, crate::messages::Lang::En),
+            ["Posture    unknown (see the checks below)"]
+        );
+        assert_eq!(
+            render(&Value::Null, crate::messages::Lang::Zh),
+            ["姿态       未知（见下面的检查）"]
+        );
+    }
 
     fn statuses(checks: &[Check]) -> Vec<(&'static str, Status)> {
         checks

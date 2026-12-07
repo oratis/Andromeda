@@ -944,12 +944,7 @@ fn activate_generation(paths: &Paths, now: DateTime<Utc>) -> Result<Active, Star
             CHECK.into(),
         )
     })?;
-    // #219 (T08-14, open) returns a `Started` here. Whichever merges second
-    // takes `.current` and also handles `unverified_update` (run the
-    // verification, T08-9) and `overlay_dropped` (tell the operator), or a
-    // factory update that dropped the overlay runs unnoticed (T04 §4.3,
-    // step 8).
-    let generation = ensure_active(&store, &Layout::of(paths), now).map_err(|e| {
+    let started = ensure_active(&store, &Layout::of(paths), now).map_err(|e| {
         let pointers = store.pointers().ok();
         let current = pointers.as_ref().and_then(|p| p.current);
         let good = pointers.as_ref().and_then(|p| p.good);
@@ -963,8 +958,29 @@ fn activate_generation(paths: &Paths, now: DateTime<Utc>) -> Result<Active, Star
         );
         fail(message, unusable_generation_fix(current, good, &otherwise))
     })?;
+    // A new factory layer (T08-14). Until the reload ports run the
+    // verification at start (T04-11 part 2, T08-9), an unverified update
+    // and a dropped overlay are only logged, on every start until the
+    // generation has a verification result (`Started` derives both from
+    // the store each time).
+    if let Some(reason) = &started.overlay_dropped {
+        tracing::warn!(
+            generation = %started.current,
+            %reason,
+            "the new factory layer could not carry the overlay: it was dropped; roll back to keep it"
+        );
+    }
+    if started.unverified_update {
+        tracing::warn!(
+            generation = %started.current,
+            "the current generation is a factory update without a verification result (T08-9)"
+        );
+    }
     let good = store.pointers().ok().and_then(|p| p.good);
-    Ok(Active { generation, good })
+    Ok(Active {
+        generation: started.current,
+        good,
+    })
 }
 
 /// Step 9: the built-in rules and the active generation's `policy/*.toml`
@@ -1143,7 +1159,25 @@ impl Booted {
         self.router(ListenerKind::Control, &guard)
     }
 
+    /// The endpoint rows this kernel serves (the rest answer 404): what a
+    /// test walks to check that every row open to `viewer` has a redactor
+    /// (coordinator, 2026-12-06).
+    #[must_use]
+    pub fn mounted(&self) -> Vec<&'static endpoints::Endpoint> {
+        self.routes().into_iter().map(|(e, _)| e).collect()
+    }
+
     fn router(&self, listener: ListenerKind, guard: &Arc<Guard>) -> axum::Router {
+        let entries = self.routes();
+        let identifier = Arc::new(Identifier {
+            listener,
+            accounts: Arc::clone(&self.accounts),
+        });
+        endpoints::router(entries, identifier, guard)
+    }
+
+    /// Each served row with its handler.
+    fn routes(&self) -> Vec<(&'static endpoints::Endpoint, MethodRouter)> {
         let health_state = HealthState {
             started_at: self.started_at,
             stop: Arc::clone(&self.emergency),
@@ -1164,7 +1198,7 @@ impl Booted {
         let exec = crate::exec::ExecState {
             exec: self.exec.clone(),
         };
-        let entries: Vec<(&'static endpoints::Endpoint, MethodRouter)> = ENDPOINTS
+        ENDPOINTS
             .iter()
             .filter_map(|e| {
                 let method = e.method();
@@ -1196,12 +1230,7 @@ impl Booted {
                 };
                 Some((e, route))
             })
-            .collect();
-        let identifier = Arc::new(Identifier {
-            listener,
-            accounts: Arc::clone(&self.accounts),
-        });
-        endpoints::router(entries, identifier, guard)
+            .collect()
     }
 
     /// The listeners step 12 binds: the control socket (0666, security

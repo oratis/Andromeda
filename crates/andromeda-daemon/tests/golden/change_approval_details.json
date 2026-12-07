@@ -1,0 +1,71 @@
+{
+  "ask_stats": {
+    "asked": 1,
+    "denied": 0,
+    "window_seconds": 3600
+  },
+  "base_generation": 1,
+  "classification": {
+    "adds_egress": [],
+    "adds_secret_refs": [],
+    "direction": "neutral",
+    "executable": true,
+    "kinds": [
+      "tool"
+    ],
+    "packages": [],
+    "ring": "ring2"
+  },
+  "effects": {
+    "new_egress": [],
+    "new_secret_refs": [],
+    "packages": {
+      "install": [],
+      "remove": []
+    },
+    "restarts": []
+  },
+  "files": [
+    {
+      "diff": "new file mode 0644\n--- /dev/null\n+++ b/tools/x/tool.toml\n@@ -0,0 +1,3 @@\n+[tool]\n+name = \"x\"\n+summary = \"does x\"\n",
+      "domain": "andromeda",
+      "is_text": true,
+      "mode": "0644",
+      "op": "put",
+      "path": "tools/x/tool.toml"
+    }
+  ],
+  "operations": [
+    {
+      "domain": "andromeda",
+      "mode": "0644",
+      "op": "put",
+      "path": "tools/x/tool.toml",
+      "sha256": "326d096d838975cbff477ffd8c6deb2d0f5510348a4f64b97dad3ca8b360d338",
+      "size": 37
+    }
+  ],
+  "proposer": "harness",
+  "rationale": "asked for",
+  "taint_sources": [
+    {
+      "kind": "web",
+      "reference": "https://example.com"
+    }
+  ],
+  "title": "add a tool",
+  "warnings": [
+    {
+      "code": "package_next_start",
+      "message": "applies at the next start: apt jq; the channel is off",
+      "path": "packages.toml",
+      "severity": "warning"
+    }
+  ],
+  "why": [
+    {
+      "code": "executable_content",
+      "message": "the change has executable content"
+    }
+  ]
+}

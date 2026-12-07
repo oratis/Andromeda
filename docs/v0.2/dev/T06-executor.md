@@ -380,6 +380,8 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
 
 > **仓库所有者批准（2026-12-05）**：建一个窄的 root 通道，只运行固定程序与固定参数模板，不构成任意 root 派生。`[spawner] allow_root_package_manager` 为三态：`"auto"`（默认）在姿态为 `disposable` 时开启、为 `personal` 时关闭；`true` 强制开启（个人姿态也开，T06-18 落地前带降级原因）；`false` 关闭。开启时 apt 包即时安装（满足 G-C1），仍然每次需要人批准（T02 `20-packages.toml` 出厂 `confirmation = "always"`）。
 > 关闭或不可用时，`packages.toml` 的 `[[apt]]` 由 `andromeda-init`（容器）或镜像内的一次性 systemd 单元（VM）在**下次启动时**应用；npm、pip、cargo 始终走 `package-install` 档位，以 `agent` 身份装到 `${agent_home}`。
+>
+> 校验时（T08-6 的 V11，协调方 2026-12-06）：通道不能运行（`privileged_executor()` 不成立）时 apt 变更照常接受，审批详情写明“下次启动时生效”；npm、pip、cargo 只在运行中的镜像里没有该程序时拒绝（`manager_unavailable`）。v0.2 的 `cli` 镜像只带 npm，pip、cargo 要先经 apt 装上 `python3-pip`、`cargo`（T12）。
 > 本节取代 2026-12-03 架构师决定里的“备选”方案，差异见本节末。
 
 **为什么不是“Landlock 禁写这些文件”。** Landlock 只能授予，不能在已授予的树里拒绝单个文件，而创建、删除、改名只看父目录的权限：dpkg 要在 `/etc`、`/usr/bin` 里建文件，这些目录就必须有目录级写权，其下的每个名字随之可写。Docker 实测（内核 6.8，ABI 4）：`/etc` 按子项展开、扣除 `passwd`、`apt`、`ld.so.*` 等之后，`apt-get install jq` 在 libc-bin 的触发器里失败（`ldconfig` 写 `/etc/ld.so.cache~` 再改名，`EACCES`），dpkg 留下半配置的 libc-bin；给 `/etc` 目录级写权后安装成功。所以原方案里 `/etc/passwd`、`/etc/shadow`、`/etc/sudoers*`、`/etc/apt/*`、`/usr/bin/andromeda*` 的“禁写”改为**检测加恢复**（下文“完整性检查”）。环境授予 `CAP_SYS_ADMIN` 时，T06-18 的挂载命名空间（只读绑定）在此之上阻止，见下一段。
@@ -546,7 +548,8 @@ T02 的 `PackageChange` 与 T08 §4.8 第 4 步要求在运行时安装系统软
   - 账户文件任一违规时，四个文件一起恢复。
 - **出网**：凭据 `apt-<id>`，授权 `EgressGrant::HostsOnPorts`。代理自己先查端口与主机（不符即 403 `port_not_granted` 或 `host_not_granted`，计入 `denied`；#187 review：主机此前只交给 `andromedad`），再由 `andromedad` 的 `EgressPolicy` 判定（`deny_host` 等）。代理 URL 只接受 `127.0.0.1`（H14；此前也接受 `[::1]`）。`AptRequest` 的 `Debug` 不打印代理凭据。
 - **`ExecService::apt(&AptRun) -> AptStream`**（[`service/apt.rs`](../../../crates/andromeda-executor/src/service/apt.rs)）：
-  - 参数：`AptRun { operation, packages, approved: AptDiff { install, remove, change, generation }, egress: PackageEgress { hosts, ports }, wall_seconds }`。`change` 是人批准的 T08 变更、`generation` 是它所属的代际；`install`、`remove` 不带 `change` 是 400，两条审计记录都带 `approval: {change, generation}`，每次 root 安装都能追溯到批准（#187 review）。
+  - 参数：`AptRun { operation, packages, approved: AptDiff { install, remove, change, generation, purpose }, egress: PackageEgress { hosts, ports }, wall_seconds }`。`change` 是人批准的 T08 变更、`generation` 是它所属的代际；`install`、`remove` 不带 `change` 是 400，两条审计记录都带 `approval: {change, generation, purpose}`，每次 root 安装都能追溯到批准（#187 review）。
+    `purpose` 为 `apply`（缺省）时名称必须恰好是变更的安装或卸载名单；为 `undo` 时是 T08 撤销一次应用（#225 NOTE：之前审计里看起来像一次已批准的卸载）：只能是 `remove`，名称至少一个、各一次，且都在变更的安装名单里，否则 400。
   - 门控按 `privileged_executor` 的规则：`auto` 在个人姿态下是 422 `posture_violation`，通道不可用（或需要网络而没有代理）是 503 `package_manager_unavailable`；名称不恰好等于批准的同一操作的名称是 400。同一时刻只有一个 apt 运行。
   - 隐藏路径取姿态的个人数据挂载。
   - 每个阶段的 `applied` 都要核对：请求的摘要、UID 0、五个能力、`no_new_privs`、Landlock 完全施加且带网络规则、`package-manager` 策略；不符即结束运行（`attestation_mismatch`）。
@@ -977,7 +980,7 @@ table inet andromeda {
 - 执行结束时读 `memory.events` 的 `oom_kill`、`memory.peak`、`cpu.stat`，再写 `cgroup.kill`（没有此文件时先写 `cgroup.freeze` 再逐个 KILL），等 `cgroup.events` 出现 `populated 0` 后删除目录。
 - 执行池上限 = `min(4.5 GiB, 内存限额 − 1.5 GiB)`（`cli`）或 `min(4 GiB, 内存限额 − 2 GiB)`（`gui`），内存限额取 T07 的 `memory_limit_bytes`；部署配置可显式覆盖（§5）。
 
-实现（T06-7）：[`spawner/cgroup.rs`](../../../crates/andromeda-executor/src/spawner/cgroup.rs)。助手在启动第 5 步（收窄能力集之前）接管子树：`cgroup_base = "auto"` 时取自己的 cgroup（`/proc/self/cgroup` 的 `0::` 行，挂载点从 mountinfo 找 `cgroup2`），否则取配置的绝对路径（须在 cgroup2 挂载点之下，不存在则创建；含 `..` 的路径在解析配置时即被拒绝）；`<base>` 不得是 cgroup2 的根（根 cgroup 不受“无内部进程”规则约束，下面的 `EBUSY` 检查在那里永远不会触发，助手会把整棵树建在宿主的所有进程旁边）；核对 `cgroup.controllers` 含 `cpu memory pids`，建 `supervisor/` 并把自己移进去，再对 `<base>` 写 `+cpu +memory +pids`（`<base>` 下若还有别的进程，内核以 `EBUSY` 拒绝，助手即判为未委派）；最后建 `lisa/`、`exec/`、`services/` 并写上表的限额，删除上一个实例（例如崩溃后）留下的 `<spawn_id>/` 叶子（先杀其中的进程）。执行池的内存取 `<base>` 祖先链的 `memory.max` 与 `MemTotal` 的较小者代入 §4.10.1 的 `cli` 公式，报告的 `exec_pool_memory_max_bytes` 是写入后从内核读回的值（按页取整）。任一步失败都只让 cgroup 不可用，能力报告 `cgroup.delegated = false`，单次执行退回 rlimit，原因写入日志。
+实现（T06-7）：[`spawner/cgroup.rs`](../../../crates/andromeda-executor/src/spawner/cgroup.rs)。助手在启动第 5 步（收窄能力集之前）接管子树：`cgroup_base = "auto"` 时取自己的 cgroup（`/proc/self/cgroup` 的 `0::` 行，挂载点从 mountinfo 找 `cgroup2`），否则取配置的绝对路径（须在 cgroup2 挂载点之下，不存在则创建；含 `..` 的路径在解析配置时即被拒绝）；`<base>` 不得是 cgroup2 的根（根 cgroup 不受“无内部进程”规则约束，下面的 `EBUSY` 检查在那里永远不会触发，助手会把整棵树建在宿主的所有进程旁边）；核对 `cgroup.controllers` 含 `cpu memory pids`，建 `supervisor/` 并把自己移进去，再对 `<base>` 写 `+cpu +memory +pids`（`<base>` 下若还有别的进程，内核以 `EBUSY` 拒绝，助手即判为未委派）；最后建 `lisa/`、`exec/`、`services/` 并写上表的限额，删除上一个实例（例如崩溃后）留下的 `<spawn_id>/` 叶子（先杀其中的进程）。执行池的内存取 `<base>` 祖先链的 `memory.max` 与 `MemTotal` 的较小者代入 §4.10.1 的 `cli` 公式，报告的 `exec_pool_memory_max_bytes` 是写入后从内核读回的值（按页取整）。任一步失败都只让 cgroup 不可用，能力报告 `cgroup.delegated = false`，单次执行退回 rlimit，原因写入日志。这时 `cgroup.base` 如实给出助手自己的 cgroup（派生都留在那里，与那里启动的其他进程无从区分；默认容器里就是 cgroup 命名空间的根 `/sys/fs/cgroup`），不是派生的根：读它的一方（F04 §6.2.2 的来源检查，#287）只在 `delegated` 为真时把它当作派生子树的根（#305）。
 
 - **只接受 root 所有、他人不可写的树（#142 review）。** 启动器以 root 入组，但第 7 步之后没有 `CAP_DAC_OVERRIDE`（§4.4.2），而 cgroup v2 移动进程要求写者对源与目标的共同祖先（即 `<base>`）的 `cgroup.procs` 有写权限。所以 `<base>`、其 `cgroup.procs` 与助手建的各目录必须属 root、属主可写、组与其他不可写；否则判为未委派（失败关闭）。非 root 所有的委派（例如 systemd 交给非特权用户的子树、cgroupfs 属主不是 0 的部署）因此不再报告为已委派。这也挡住了另一种情形：`<base>` 的非 root 属主可以在叶子旁边 `mkdir`，再把叶子里的进程挪过去。入组是否真的可行由 T06-9 的自检确认：自检的派生在已委派时要求 cgroup，入组失败即撤回 `cgroup.delegated`。
 - **入组失败总是致命的。** 见 §4.5.2 P3。助手只有在入组确认之后才会走到 `started`，所以 `Placement.cgroup` 与实际所在的 cgroup 一致，组 KILL、残留计数与 `usage` 都作用在进程真正所在的地方。
@@ -985,7 +988,7 @@ table inet andromeda {
 - `signal` 的 `group` 目标改为 cgroup 内的全部进程（`KILL` 用 `cgroup.kill`），主进程退出后的残留进程按 cgroup 成员计数并清除，`exit.usage` 取 `cpu.stat` 的 `user_usec`、`system_usec` 与 `memory.peak`，`oom_kill` 取 `memory.events`；随后等到 `populated 0` 再删除目录：每轮先杀再等至多 2 秒，至多三轮，仍删不掉时记录原因（`populated` 与剩余进程数）。没有 `cgroup.kill` 的内核（5.2–5.13）先写 `cgroup.freeze`，等 `cgroup.events` 出现 `frozen 1`（至多 0.5 秒；冻结过程中 fork 出的子进程这时已在成员表里），再逐个 KILL 并解冻。助手的 umask 为 0077，所以这些目录只有 root 能进入。
 - `kill_all`（§4.12.8）在 T06-8 落地之前回答“not available in this helper build”；cgroup 投递的是单次派生的信号与 KILL。
 
-验证：默认 Docker 容器的 `/sys/fs/cgroup` 只读，助手报告未委派并按 rlimit 运行，此时要求 cgroup 的派生以 `step = "cgroup"` 失败；在特权、`--cgroupns=host` 的容器与 CI 的 ubuntu runner（以 root 运行，`cgroup_base` 指向测试自建的 `/sys/fs/cgroup/andromeda-test-<pid>`）上，测试确认：进程在自己的 cgroup 里、退出后目录被删除；`pids.max = 4` 时 fork 失败；`memory.max = 64 MiB` 时 `dd bs=256M` 被 OOM 杀死并报告 `oom_kill`；用 `setsid` 脱离进程组的后代仍随执行结束被杀（之后不再存活）并计入 `leftovers_killed`；`usage` 有值；`tool` 身份不能写自己叶子的 `cgroup.procs`、`memory.max`、`pids.max`，不能把自己挪到父目录、`<base>` 或根 cgroup，不能在叶子下建目录。启动器测试：入组失败（叶子不存在）时无论是否要求 cgroup 都以 125 失败、目标不运行；限额与请求不符同样失败；不是页大小整数倍的 `memory_bytes` 按内核取整后的值比较；没有内存限额时照常入组但 `applied.cgroup` 为假。CI 的 root 运行设置 `ANDROMEDA_REQUIRE_CGROUP=1`，那里缺少委派会让测试失败而不是跳过。
+验证：默认 Docker 容器的 `/sys/fs/cgroup` 只读，助手报告未委派并按 rlimit 运行，此时要求 cgroup 的派生以 `step = "cgroup"` 失败；在特权、`--cgroupns=host` 的容器与 CI 的 ubuntu runner（以 root 运行，`cgroup_base` 指向测试自建的 `/sys/fs/cgroup/andromeda-test-<pid>`）上，测试确认：进程在自己的 cgroup 里、退出后目录被删除；`pids.max = 4` 时 fork 失败；`memory.max = 64 MiB` 时 `dd bs=256M` 被 OOM 杀死并报告 `oom_kill`；用 `setsid` 脱离进程组的后代仍随执行结束被杀（之后不再存活）并计入 `leftovers_killed`；`usage` 有值；`tool` 身份不能写自己叶子的 `cgroup.procs`、`memory.max`、`pids.max`，不能把自己挪到父目录、`<base>` 或根 cgroup，不能在叶子下建目录。启动器测试：入组失败（叶子不存在）时无论是否要求 cgroup 都以 125 失败、目标不运行；限额与请求不符同样失败；不是页大小整数倍的 `memory_bytes` 按内核取整后的值比较；没有内存限额时照常入组但 `applied.cgroup` 为假。CI 的 root 运行设置 `ANDROMEDA_REQUIRE_CGROUP=1`，那里缺少委派会让测试失败而不是跳过。#305 之后，同一个测试在默认 Docker 与委派 cgroup 两种环境里都确认：六个出厂档位（`workspace`、`readonly`、`network-none`、`package-install`、`desktop`、`service-lisa`）的派生及其 `setsid` 后代都在预期的 cgroup 里（委派时为 `<base>/<池>/<spawn_id>`，否则为助手自己的 cgroup，报告的 `base` 正是它），并且 `/proc/self/status` 的 `NoNewPrivs` 都是 1；apt 通道安装阶段的维护脚本同样是 1。F04 §6.2.2 的来源检查（[`origin.rs`](../../../crates/andromeda-executor/src/origin.rs)，与 `andromedad` 共用）对真实派生运行：派生本身、它 `setsid -f` 出去的孙进程、被重新挂接的孤儿进程都被拒绝，助手之外启动的普通进程放行；委派时 cgroup（检查 2）先命中；未委派时没有 cgroup 证据，命中的是检查 4 的 `no_new_privs`。不给代理 UID、也不给 base 时，`no_new_privs` 单独就足以拒绝：派生继承它、清除不了，所以这一条在每种 v0.2.0 部署里都成立。
 
 #### 4.10.2 回退（未委派时）
 
@@ -1411,7 +1414,7 @@ impl ExecService {
 - 环境变量只记名字，不记值；参数只记前 1 KiB 的预览与摘要，完整动作在 T03 的会话事件日志里。
 - `tty`：执行是否有终端（§4.12.10）；有终端时 `exec.finished` 另带 `pty_bytes`。键盘输入不进审计。
 - 被 §4.12.3 拒绝的请求记 `exec.rejected`（§10 #5 已在 00 采纳）。
-- apt 通道的运行（§4.4.3）同样记 `exec.started`、`exec.finished`，主体为 `kernel`，另带 `kind = "apt"`、操作、名称；`exec.finished` 带结果、预检拒绝、完整性发现、新的 setuid 与文件能力、出网计数。
+- apt 通道的运行（§4.4.3）同样记 `exec.started`、`exec.finished`，主体为 `kernel`，另带 `kind = "apt"`、操作、名称与 `approval: {change, generation, purpose}`（`purpose` 为 `apply` 或 `undo`，#289）；`exec.finished` 带结果、预检拒绝、完整性发现、新的 setuid 与文件能力、出网计数。
 - 在途表 `$ANDROMEDA_HOME/kernel/exec/inflight.json`（§10 #7）：`exec.started` 之后加入、`exec.finished` 之后移除，原子重写。守护进程启动时对表里残留的每一项补写 `exec.finished`，`reason = "orphaned"`。
 
 ### 4.16 并发、持久化与性能预算
