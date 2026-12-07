@@ -265,6 +265,7 @@ andromeda: 已阻断 bash —— 待确认事项 0b6f2c1e 被操作员拒绝。�
   "details": {
     "reasons": [{"code":"needs_confirmation","message":"出网目标 github.com:443 不在白名单内"}],
     "taint_sources": [{"kind":"web","reference":"https://example.com/post","call":"…","at":"2026-12-03T15:01:12Z"}],
+    "taint_dropped": 0,
     "session_origin": {"origin":"interactive"}, "envelope_mode": "auto", "confirms_session_grants": false,
     "ask_stats": {"window_seconds": 3600, "asked": 3, "denied": 1}},
   "challenge": null
@@ -286,6 +287,7 @@ files, effects, why, taint_sources, ask_stats}`，其中 `files`、`effects`、`
 | `consumed_at` | 批准被一次放行用掉的时间；用掉之后永不再当作 `approved` 交给 T02 |
 | `cancel_cause` | `session_closed`、`change_withdrawn`、`change_superseded`、`replaced`、`generation_changed`、`posture_changed`、`abandoned`（`POST …/cancel`：等待它的一方放弃了，例如 `gate pre` 超时，T04-10 第二部分） |
 | `challenge` | 启用签名批准时为 `{"nonce":"…","expires_at_ms":…}`，否则 `null` |
+| `details.taint_dropped` | 会话没有保留的污点来源个数：会话最多保留 64 个来源（T01 `TaintState`），之后的只计数、不保留，而被丢掉的恰是最新的。非零时界面在来源列表后注明“另有 N 个没有保留”，不能让审批人以为列表是全的（#298 评审，ADR 0007） |
 
 `details` 全部由内核从类型化数据生成；harness 能影响的只有 `summary`、`title`、`rationale` 三个标注为不可信的字段。
 
@@ -405,12 +407,15 @@ sha256 就变，`apply` 的 `expected_digest` 对不上；基础代际变了，�
 
 | 事件 | `principal` | `summary` 示例 | `data` |
 |---|---|---|---|
-| `approval.requested` | 提出者（harness） | `0b6f2c1e execute: git push origin main` | `{"approval","kind","digest_kind","digest","risk","reason_codes","tainted","taint_kinds","scopes","generation","expires_at"}` |
+| `approval.requested` | 提出者（harness） | `0b6f2c1e execute: /usr/bin/git push origin main` | `{"approval","kind","digest_kind","digest","risk","reason_codes","tainted","taint_kinds","taint_dropped","scopes","generation","expires_at"}` |
 | `approval.decided` | operator / host | `0b6f2c1e approve（once）` | `{"approval","decision","scope","digest","surface","uid","listener","signed":null 或 {"approver","key_id"},"note"}` |
 | `approval.expired` | kernel | `0b6f2c1e expired` | `{"approval","created_at","expires_at","late"}` |
 | `approval.cancelled`（待登记） | kernel | `0b6f2c1e cancelled（replaced）` | `{"approval","cause","replaced_by"}` |
 | `approver.added`、`approver.revoked`（待登记，M5） | operator / host | `approver alice-phone` | `{"approver","key_id","label"}` |
 
+`approval.requested` 的摘要写第一个动作的种类与主要目标：程序的完整路径与参数、主机（给了端口才带端口）、文件路径（移动为“源 -> 目标”）、包管理器、操作与包名、键；
+多个动作时加 `(+N more)`。目标至多 120 个字符，截断处以 `…` 标明；控制字符与隐藏或重排文本的字符（双向控制符、零宽字符等，同 §3.2 第 4 条）转义为 `\u{…}`（#298 评审）。
+`taint_kinds` 是各种来源各一次，按出现顺序；会话有没保留的来源时末尾加 `unknown`（它们的种类已无从得知），个数见 `taint_dropped`。
 因批准而放行时，`call.authorized` 的 `data.approval` 指向事项（T03 §4.4.1）；冷却拒绝时其 `reason_codes` 为 `approval_denied`，被拒事项的 ID 写在原因说明里。
 在 `approval.cancelled` 登记进 00 §7 之前，取消写成 `approval.expired` 且 `data.cause` 为取消原因。
 
@@ -468,30 +473,35 @@ T10 的 console 在客户端检查 `ANDROMEDA_SESSION` 与祖先进程；客户�
 
 | 序 | 检查（Linux） | 命中即拒 |
 |---|---|---|
-| 1 | 取不到 PID，或 `/proc/<pid>` 不可读（如 `hidepid`） | 是：无法证明来源时不允许批准；`doctor` 对此给出失败项 |
+| 1 | 取不到 PID，或 `/proc/<pid>` 不可读（如 `hidepid`），或该 PID 已不是接入时的那个进程（启动时间不符） | 是：无法证明来源时不允许批准；`doctor` 对此给出失败项 |
 | 2 | `/proc/<pid>/cgroup` 位于特权助手为派生建的 cgroup 内：严格在助手握手报告的 `capabilities.cgroup.base`（T06 §4.10.1，去掉 `/sys/fs/cgroup` 前缀）之下，又不是助手自己的 `<base>/supervisor`，逐级比较路径分量（`/andromeda-x` 不在 `/andromeda` 之下）；操作员的进程从不由特权助手派生 | 是。cgroup 归属随 fork 继承，进程被重新挂到 init 下也不变。**没有委派 cgroup 时这一条不适用**：助手报告的基是 cgroup 根（默认 Docker 容器即如此），派生与 `docker exec` 进来的 shell 同在 `/`；基为 cgroup 根时这一条从不命中，也不算作保护（#305，协调方 2026-12-06） |
-| 3 | 沿 `/proc/<pid>/status` 的 `PPid` 上溯至 PID 1（最多 64 层），任一祖先的真实或有效 UID 是 `lisa` 或 `agent` | 是 |
-| 4 | `/proc/<pid>/stat` 的控制终端是 `/dev/pts/N` 且该设备属主是 `lisa` 或 `agent`（桌面里的终端模拟器以 `agent` 身份分配 pty） | 是。`su` 之后控制终端不变，所以这一条能抓住检查 3 漏掉的重新挂接 |
-| 5 | 该进程或第 3 条上溯途经的任一祖先的 `/proc/<pid>/status` 里 `NoNewPrivs: 1`（协调方，2026-12-06） | 是；没有这一行也拒绝。特权助手的每个派生都带 `no_new_privs`（T06 §4.5.2），它随 fork 继承、设上就清不掉，`setsid -f`、重新挂到 init 下都不变；操作员的 shell 默认没有。操作员自己的环境设了它时（如以 `--security-opt no-new-privileges` 启动的容器里 `docker exec` 进来的 shell、带 `NoNewPrivileges=` 的 systemd 单元里起的终端），从那里来的批准一律被拒（fail closed），`doctor` 须说明原因（T10） |
+| 3 | `/proc/<pid>/loginuid`（PAM 登录时设置，`su`、`setsid`、重新挂接都不变）是 `lisa` 或 `agent`：agent 登录的桌面（#287 评审后加） | 是。内核没有这个文件时跳过；未设置（`4294967295`）不属于任何人。例外是 root：持有 `CAP_AUDIT_CONTROL` 的进程可以改写自己的 `loginuid`（除非内核设了 `loginuid` 不可变），所以 `su` 成 root 之后这一条不再可靠 |
+| 4 | 沿 `/proc/<pid>/status` 的 `PPid` 上溯至 PID 1（最多 64 层），该进程本身与途经的每个祖先依次查：(a) `NoNewPrivs: 1`（协调方，2026-12-06）；(b) 真实或有效 UID 是 `lisa` 或 `agent` | (a) 是；没有这一行也拒绝。特权助手的每个派生都带 `no_new_privs`（T06 §4.5.2），它随 fork 继承、设上就清不掉，`setsid -f`、重新挂到 init 下都不变；操作员的 shell 默认没有。操作员自己的环境设了它时（如以 `--security-opt no-new-privileges` 启动的容器里 `docker exec` 进来的 shell、`allowPrivilegeEscalation: false` 的 pod 里 `kubectl exec` 进来的 shell、带 `NoNewPrivileges=` 的 systemd 单元里起的终端），从那里来的批准一律被拒（fail closed）：拒绝的证据点明这两种来源，`doctor` 的 `approval_provenance` 对此判失败（F06 §3.1）。(b) 是 |
+| 5 | `/proc/<pid>/stat` 的控制终端是 `/dev/pts/N` 且该设备属主是 `lisa` 或 `agent`（桌面里的终端模拟器以 `agent` 身份分配 pty） | 是。`su` 之后控制终端不变，所以这一条能抓住第 4 条 (b) 漏掉的重新挂接 |
 
 各检查在 v0.2.0 的各部署形态里是否成立（“无证据”指这一条在那里从不命中，不能算作保护）：
 
 | 检查 | 默认 Docker 容器（cgroup 未委派） | VM 形态（systemd 单元，`Delegate=yes`） | 委派了 cgroup 的容器（特权或可写的 cgroup 命名空间） |
 |---|---|---|---|
 | 1 PID 与启动时间 | 成立 | 成立 | 成立 |
-| 2 cgroup | 不适用：基为 cgroup 根 | 成立：基为助手单元的 cgroup（`/system.slice/…`） | 成立 |
-| 登录 UID（现状一段） | 无证据：容器里没有 PAM 登录，`loginuid` 都未设置 | 对 agent 无证据：派生继承服务未设置的值；只在 agent 自己登录的桌面（`gui`，v0.3）起作用 | 同默认容器 |
-| 3 祖先 UID | 成立，但进程经 `setsid -f` 挂到 init 下后查不到 | 同左 | 同左 |
-| 4 控制终端 | 对助手分配的终端无证据（属主 root，T06）；只对以 agent 身份分配的终端（`gui`）起作用 | 同左 | 同左 |
-| 5 `no_new_privs` | 成立 | 成立 | 成立 |
+| 2 cgroup | 不适用：基为 cgroup 根 | 启动第 7 步接入握手起成立：基为助手单元的 cgroup（`/system.slice/…`）；在那之前无证据 | 第 7 步起成立 |
+| 3 登录 UID | 无证据：容器里没有 PAM 登录，`loginuid` 都未设置 | 对 agent 无证据：派生继承服务未设置的值；只在 agent 自己登录的桌面（`gui`，v0.3）起作用 | 同默认容器 |
+| 4 (a) `no_new_privs` | 成立 | 成立 | 成立 |
+| 4 (b) 祖先 UID | 成立，但进程经 `setsid -f` 挂到 init 下后查不到 | 同左 | 同左 |
+| 5 控制终端 | 对助手分配的终端无证据（属主 root，T06）；只对以 agent 身份分配的终端（`gui`）起作用 | 同左 | 同左 |
 
-第 5 条是每种部署里都成立的后盾：即使镜像的 setuid 清理哪天回退、或操作员挂载进一个 setuid 程序，agent 进程树里的任何进程也带着这个标志。
+第 2 条的基只来自启动第 7 步的握手：`andromedad` 只在 `HelloOk.capabilities.cgroup.delegated` 为真时把 `capabilities.cgroup.base` 填进 `OriginFacts.cgroup_base`；未委派时助手报告的是它自己的 cgroup（T06 §4.10.1），不是派生的根，所以留空（T04 §4.3 第 7 步）。
 
-拒绝返回 403 `forbidden`，`details` 为 `{"reason":"agent_surface","evidence":"controlling tty /dev/pts/3 owned by agent"}`，并在 `andromedad.log` 记一条警告。
+第 4 条 (a) 是每种部署里都成立的后盾：即使镜像的 setuid 清理哪天回退、或操作员挂载进一个 setuid 程序，agent 进程树里的任何进程也带着这个标志。
+Kubernetes 与默认 Docker 容器同列（`kubectl exec` 进来的进程 `PPid` 为 0，§7）；但 pod 设了 `allowPrivilegeEscalation: false`（T12 §4.6）时，`kubectl exec` 进来的进程也带 `no_new_privs`，经控制 socket 的批准一律被第 4 条 (a) 拒绝（fail closed）：要在这样的 pod 里经 `kubectl exec` 批准，就不能设它。
+
+拒绝返回 403 `forbidden`，`details` 为 `{"reason":"agent_surface","evidence":"controlling tty /dev/pts/3 owned by uid 1000"}`，并在 `andromedad.log` 记一条警告。
 连接接入时记下对端 PID 与它的启动时间，检查在决定时做，先核对 PID 仍是接入时的那个进程（启动时间不符即拒绝），所以 PID 被复用不会让另一个进程顶替。这是纵深防御：根本保证仍是 agent 无法成为操作员（§6.2 第 1–3 行）。
 FreeBSD 上 `LOCAL_PEERCRED` 能否给出 PID、以及等价的祖先与控制终端查询，**待核实**（T15）。
-现状（T04-10 第二部分）：[`origin.rs`](../../../crates/andromeda-daemon/src/origin.rs)。连接接入时记下对端 PID 与该进程的启动时间（`/proc/<pid>/stat` 第 22 项），决定时先核对仍是同一进程，PID 已被别的进程占用即拒绝（#287 评审）。随后依次：第 2 条按助手握手报告的 cgroup 基（`OriginFacts.cgroup_base`，只在握手报告已委派时给出；握手接入启动第 7 步之前为空；基为 cgroup 根时不适用）；**另加登录 UID**：`/proc/<pid>/loginuid`（PAM 登录时设置，`su`、`setsid`、重新挂接都不变）是 `lisa` 或 `agent` 即拒绝，内核没有这个文件时跳过；例外是 root：持有 `CAP_AUDIT_CONTROL` 的进程可以改写自己的 `loginuid`（除非内核设了 `loginuid` 不可变），所以 `su` 成 root 之后这一条不再可靠；再沿祖先链对每个进程先查第 5 条、再查第 3 条；第 4 条按 `tty_nr` 换算 `/dev/pts/N`。**查不清一律拒绝**：读不了的 `/proc` 条目、读不了的父进程、没有 `NoNewPrivs` 一行、超过 64 层的祖先、看不了的 pty 设备都拒绝。PID 1 与本 PID 命名空间之外的进程结束上溯、不读。其他平台一律拒绝。只对经控制 socket 而来的 `operator` 做；`host` 与宿主通道不做。
-**残余缺口：v0.2.0 接受（协调方，2026-12-06）；gui 发布前必须关闭**（T13 §9 第 6 条，v0.3 的发布阻塞项）。`setsid -f` 使进程脱离控制终端并挂到 PID 1 下，第 3、4 条因此查不到（#287 评审）。这种情形的前提是操作员在 agent 的终端里 `su`，v0.2.0 里做不到：容器镜像里没有任何 setuid 或 setgid 程序（T12 §9 问题 7，构建时检查），助手的每个派生都带 `no_new_privs`，所以 agent 的进程树里不会出现操作员身份的进程，它们经控制 socket 而来只会按主体被拒（403）；桌面终端是 `gui`/T13，v0.2.0 不发布。而这个 `no_new_privs` 现在也由第 5 条在内核里强制检查，不只是镜像的性质：上表里它是各部署都成立的一条。**更正（#305，2026-12-06）**：先前写的“cgroup 与登录 UID 两条都成立”不对，见上表：默认 Docker 容器里两条都给不出证据，VM 形态里只有 cgroup 一条成立。仍查不到的是：有了能 `su` 的桌面终端之后（`gui`），进程不在助手的 cgroup 里、桌面也没有 `pam_loginuid`、而操作员在 agent 的终端里 `su` 成一个不带 `no_new_privs` 的会话后被注入 `setsid -f …`。
+现状（T04-10 第二部分）：判断函数在 [`andromeda_executor::origin`](../../../crates/andromeda-executor/src/origin.rs)，与特权助手放在一起，助手自己的测试对真实派生跑它（#305）；
+`andromedad` 的 [`origin.rs`](../../../crates/andromeda-daemon/src/origin.rs) 只 re-export 它，再加上 `agent_surface`：Linux 上读真实的 `/proc`，其他平台拒绝，第 4 条 (a) 的证据补上操作员环境这一来源。只有一份（#287 NOTE）。连接接入时记下对端 PID 与该进程的启动时间（`/proc/<pid>/stat` 第 22 项），决定时先核对仍是同一进程，PID 已被别的进程占用即拒绝（#287 评审）。随后依次：第 2 条按助手握手报告的 cgroup 基（`OriginFacts.cgroup_base`，只在握手报告已委派时给出；握手接入启动第 7 步之前为空；基为 cgroup 根时不适用）；第 3 条登录 UID；再沿祖先链对每个进程先查第 4 条 (a)、再查 (b)；第 5 条按 `tty_nr` 换算 `/dev/pts/N`。编号与 `origin.rs` 一致（#287 评审后统一）。测试：executor 的 [`tests/origin.rs`](../../../crates/andromeda-executor/tests/origin.rs) 在假的 `/proc` 上覆盖每一条与每一种查不清即拒绝，[`tests/spawner_linux.rs`](../../../crates/andromeda-executor/tests/spawner_linux.rs) 对助手的真实派生（派生本身、`setsid -f` 的孙进程、孤儿进程）跑它（#305）；
+`andromedad` 的 [`tests/origin.rs`](../../../crates/andromeda-daemon/tests/origin.rs) 覆盖 `agent_surface`，并在 Linux 上对活进程跑它：带 `no_new_privs` 启动、经 `setsid -f` 脱离会话并被重新挂接的孙进程被拒，不带它启动的进程放行。**查不清一律拒绝**：读不了的 `/proc` 条目、读不了的父进程、没有 `NoNewPrivs` 一行、超过 64 层的祖先、看不了的 pty 设备都拒绝。PID 1 与本 PID 命名空间之外的进程结束上溯、不读。其他平台一律拒绝。只对经控制 socket 而来的 `operator` 做；`host` 与宿主通道不做。
+**残余缺口：v0.2.0 接受（协调方，2026-12-06）；gui 发布前必须关闭**（T13 §9 第 6 条，v0.3 的发布阻塞项）。`setsid -f` 使进程脱离控制终端并挂到 PID 1 下，第 4 条 (b) 与第 5 条因此查不到（#287 评审）。这种情形的前提是操作员在 agent 的终端里 `su`，v0.2.0 里做不到：容器镜像里没有任何 setuid 或 setgid 程序（T12 §9 问题 7，构建时检查），助手的每个派生都带 `no_new_privs`，所以 agent 的进程树里不会出现操作员身份的进程，它们经控制 socket 而来只会按主体被拒（403）；桌面终端是 `gui`/T13，v0.2.0 不发布。而这个 `no_new_privs` 现在也由第 4 条 (a) 在内核里强制检查，不只是镜像的性质：上表里它是各部署都成立的一条。**更正（#305，2026-12-06）**：先前写的“cgroup 与登录 UID 两条都成立”不对，见上表：默认 Docker 容器里两条都给不出证据，VM 形态里只有 cgroup 一条成立。仍查不到的是：有了能 `su` 的桌面终端之后（`gui`），进程不在助手的 cgroup 里、桌面也没有 `pam_loginuid`、而操作员在 agent 的终端里 `su` 成一个不带 `no_new_privs` 的会话后被注入 `setsid -f …`。
 
 #### 6.2.3 误触与确认码
 
@@ -585,5 +595,5 @@ FreeBSD 上 `LOCAL_PEERCRED` 能否给出 PID、以及等价的祖先与控制�
 | 10 | T01 | 定义 `ApprovalKind`、`ApprovalState`（含 `Cancelled`）、`ApprovalScope`、`ApprovalSurface`；T02 的 `ApprovalStatus` 改用 `ApprovalState`，且 T03 不把 `cancelled` 或已用掉的事项交给 T02 | §5.2 |
 | 11 | 目标架构 §6.4 | 把 T11 的上游改动 L9（被信号杀死、超时、非 0 非 2 退出的 Pre 钩子一律阻断）列入 §6.4 的上游改动表 | T11 §4.5.3 |
 | 12 | T12 | 镜像默认 `mesg n`；不给 `write`、`wall` 设 setgid（或不安装）；VM 形态设 `dev.tty.legacy_tiocsti = 0` | §6.2.1 |
-| 13 | T06 | 公开 `<base>` 下派生目录的命名规则（能区分 `lisa`、`agent` 与各被监督服务；`<base>` 取自握手），供来源检查（§6.2.2）与 F06 的资源统计共用；没有委派 cgroup 时来源检查只剩第 3、4 条（与登录 UID） | §6.2.2 |
+| 13 | T06 | 公开 `<base>` 下派生目录的命名规则（能区分 `lisa`、`agent` 与各被监督服务；`<base>` 取自握手），供来源检查（§6.2.2）与 F06 的资源统计共用；没有委派 cgroup 时来源检查只剩第 3–5 条 | §6.2.2 |
 | 14 | T02 §4.12 | 注明变更管线的待确认事项绑定 T08 §4.5 的变更摘要，`ApprovalSubject.change_digest` 只在 `HarnessChange` 经 `/authorize` 出现时使用 | §5.3 |
