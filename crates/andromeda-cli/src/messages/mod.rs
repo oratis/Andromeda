@@ -315,6 +315,9 @@ pub(crate) enum RescueMsg {
     UnknownAccount {
         account: String,
     },
+    RootAccount {
+        account: String,
+    },
     SafeModeNoService,
     PermsOwner {
         path: String,
@@ -340,6 +343,7 @@ pub(crate) enum RescueMsg {
         count: usize,
     },
     PermsOnline,
+    SafeModeUnknown,
     Volume {
         version: Option<String>,
         free: Option<u64>,
@@ -1898,6 +1902,7 @@ mod tests {
             RescueMsg::Header { .. } => "Header",
             RescueMsg::CannotSwitch { .. } => "CannotSwitch",
             RescueMsg::UnknownAccount { .. } => "UnknownAccount",
+            RescueMsg::RootAccount { .. } => "RootAccount",
             RescueMsg::SafeModeNoService => "SafeModeNoService",
             RescueMsg::PermsOwner { .. } => "PermsOwner",
             RescueMsg::PermsMode { .. } => "PermsMode",
@@ -1908,6 +1913,7 @@ mod tests {
             RescueMsg::PermsCancelled => "PermsCancelled",
             RescueMsg::PermsApplied { .. } => "PermsApplied",
             RescueMsg::PermsOnline => "PermsOnline",
+            RescueMsg::SafeModeUnknown => "SafeModeUnknown",
             RescueMsg::Volume { .. } => "Volume",
             RescueMsg::Generations { .. } => "Generations",
             RescueMsg::Stopped { .. } => "Stopped",
@@ -1930,7 +1936,7 @@ mod tests {
         }
     }
 
-    const RESCUE_VARIANTS: usize = 36;
+    const RESCUE_VARIANTS: usize = 38;
 
     #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
     fn rescue_samples() -> Vec<RescueMsg> {
@@ -1968,6 +1974,9 @@ mod tests {
             RescueMsg::UnknownAccount {
                 account: text("andromeda"),
             },
+            RescueMsg::RootAccount {
+                account: text("root"),
+            },
             RescueMsg::SafeModeNoService,
             RescueMsg::PermsOwner {
                 path: text("/srv/andromeda/kernel/secrets/values/anthropic_api_key"),
@@ -1989,6 +1998,7 @@ mod tests {
             RescueMsg::PermsCancelled,
             RescueMsg::PermsApplied { count: 3 },
             RescueMsg::PermsOnline,
+            RescueMsg::SafeModeUnknown,
             RescueMsg::Volume {
                 version: Some(text("2")),
                 free: Some(44_236_340_838),

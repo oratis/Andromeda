@@ -275,6 +275,7 @@
 [Rescue::Header] Andromeda rescue · online mode (andromedad answers on /tmp/t/andromedad.sock)
 [Rescue::CannotSwitch] rescue works on the state volume as the kernel account andromeda, never as root, and cannot become it: Operation not permitted (os error 1)
 [Rescue::UnknownAccount] the kernel account andromeda ([accounts] kernel) is not in /etc/passwd: rescue works on the state volume as that account, never as root
+[Rescue::RootAccount] the kernel account root ([accounts] kernel) is root, but andromedad never runs as root and rescue works on the state volume as that account, never as root: set [accounts] kernel to the account andromedad runs as
 [Rescue::SafeModeNoService] Safe mode is on, but andromedad does not say which service it holds (its marker cannot be read): stop andromedad and run `andromeda rescue clear-safe-mode` in direct mode.
 [Rescue::PermsOwner]   owner  /srv/andromeda/kernel/secrets/values/anthropic_api_key: uid 0 → andromeda
 [Rescue::PermsMode]   mode   /srv/andromeda/kernel/audit: 0755 → 0700
@@ -285,6 +286,7 @@
 [Rescue::PermsCancelled] Nothing was changed.
 [Rescue::PermsApplied] 3 changes made.
 [Rescue::PermsOnline] andromedad is running, so kernel/ passed its own check: nothing to fix while it runs.
+[Rescue::SafeModeUnknown] andromedad's health answer does not say whether it is in safe mode, so nothing was changed: see `andromeda rescue status`, or stop andromedad and run `andromeda rescue clear-safe-mode` in direct mode.
 [Rescue::Volume] State volume schema 2 · 41.2 GiB free
 [Rescue::Volume] State volume schema unknown · unknown free
 [Rescue::Generations] Current generation 17 · last known good 15

@@ -745,17 +745,29 @@ pub enum SessionError {
 `AuditLog::open_offline(home)`、`OfflineAudit::append(ev)`（每条同步 fsync）、`verify`、`quarantine_from(seq)`；`SessionStore::list_offline(home)`。
 `open_offline` 以非阻塞方式取 `kernel/.lock`，取不到（守护进程在运行）即返回 `StoreError::Io`（`WouldBlock`）。T10 rescue 写 `rescue.invoked` 用的就是 `OfflineAudit::append`，链保持连续。
 
-**现状（T03-15）**：[`audit_offline.rs`](../../../crates/andromeda-runtime/src/audit_offline.rs)。与上文的出入：入口是 `OfflineAudit::open(paths, settings, now)`（取 `Paths`，不是只取 home，锁与审计目录都从它来），
-错误是 `AuditError::Io`（`WouldBlock`，消息里带持锁者的 PID）；会话清单是函数 `audit_offline::list_sessions(paths)`，不是 `SessionStore` 的方法。
-- **打开**：以非阻塞方式取 `kernel/.lock`（与守护进程启动第 3 步同一把锁；是符号链接即拒绝；不存在时拒绝，错误为 `NotFound`，从不创建：以 root 运行的工具会把它建成 root 的 0600 文件，内核账户的守护进程下次启动第 3 步就打不开，#319），持有到句柄释放；再按启动第 6 步打开审计（补完中断的隔离或清理、修复残尾）。
-  链断裂时按 `settings.on_broken_chain`：默认 `refuse` 返回 `ChainBroken`、不改任何文件，`rescue audit-verify` 由此只读定位。
+**现状（T03-15，含 #302 评审的修改）**：[`audit_offline.rs`](../../../crates/andromeda-runtime/src/audit_offline.rs)。与上文的出入：锁是单独的守卫 `VolumeLock`，日志在它之下打开：`OfflineAudit::open(&lock, settings, now)`（`Paths` 也从守卫来）；
+取锁失败是 `LockError`（`Held` 带持锁者写下的 PID，`Missing`，`Io`），不是 `StoreError::Io`；会话清单是函数 `audit_offline::list_sessions(paths)`，不是 `SessionStore` 的方法。
+- **锁**：`VolumeLock::take(paths)` 只取一次，持有到守卫释放（T10 §4.8 直接模式持锁直到退出）。rescue 在判断模式时取到它，之后把同一个守卫交给 `OfflineAudit::open`，不再为日志另开一次 `flock`（同一进程里第二次 `flock` 会被自己挡住）。
+  与守护进程启动第 3 步同一把锁（fs4 的 `flock`，非阻塞）：先不跟随链接地打开 `kernel/`，再在这个目录里不跟随链接地打开 `.lock`，必须是普通文件。被占用返回 `Held`，消息说是 andromedad 或另一个 rescue、`state export` 在运行；
+  不存在返回 `Missing`，从不创建（以 root 运行的工具会把它建成 root 的 0600 文件，内核账户的守护进程下次启动第 3 步就打不开，#319）。取到后像守护进程一样写入本进程的 PID（只写进内核账户自己、只有一个名字的文件），守护进程或下一个工具报出的就是真正的持有者，不是上一个守护进程留下、可能已被复用的 PID。
+- **以内核账户操作**：`kernel/` 下的目录都由内核账户控制（00 §3.3），root 在里面按路径操作，就会被它换上的链接引到别处（截断 root 的文件、往 root 的目录里移文件、把 root 的文件交给它）。所以对卷的一切操作都以 `kernel/` 的属主进行，不再事后按路径 `lchown`：
+  `VolumeLock::as_owner(f)` 在调用线程已是该账户时直接运行 `f`；调用线程是 root（rescue）时，在新线程上先降到该账户（setgroups、setresgid、setresuid，只改这一个线程，仅 Linux）再运行 `f`，调用线程仍是 root。
+  `OfflineAudit` 的每次调用都检查当前线程的有效 uid 是 `kernel/` 的属主，否则返回 `PermissionDenied`、不碰任何文件；`kernel/` 属于 root 时（守护进程从不以 root 运行）一律拒绝，先 `rescue fix-perms`。写出的文件因此本来就属于内核账户。rescue 的其他直接模式步骤同样应在 `as_owner` 里做（T10，Track C）。
+- **打开**：按启动第 6 步打开审计：先截掉 `anchors.jsonl` 不完整的末行、补完中断的隔离或清理、修复残尾，再按 `settings.on_broken_chain` 处理断裂。修复的结果由 `recovery()`（截掉的残尾，对应 `daemon.started.data.recovered.audit_truncated_bytes`）与 `pruned_leftovers()` 给出：下次启动看到的已是干净的日志，由调用方记下（rescue 记进 `rescue.invoked` 的 `data`）。
+  默认 `refuse` 下链断裂返回 `ChainBroken`，断裂处的字节不动；但上面的崩溃修复这时可能已经做了，不是“不改任何文件”。只读定位用 `audit::verify_all`（不取锁，守护进程运行时也安全），`rescue audit-verify` 用的是它，不是 `open`。
 - **追加**：`append(event, ts)` 与在线写同一份记录（共用 `record_line`），每条同步 fsync，链保持连续；首次追加前删掉 `head.json`，下次启动走到真正的链尾。守护进程之后的启动照常续号。
 - **校验**：`verify()` 即 `verify_all`（只读）。
-- **隔离**：`quarantine_from(seq)`（`rescue audit-verify --quarantine`，§10 第 8 条）：从坏记录所在分段起隔离；`seq` 恰是某段首条时连前一段一起（交界两侧都不可信，§4.4.3）；
-  写隔离锚点、移入 `audit/quarantine/<ts>/`、在最后一条合格记录之后以不复用的序号开新段，与 `on_broken_chain = "quarantine"` 走同一段代码。`seq` 不在日志里时拒绝、什么都不移。
+- **隔离**：怎么隔离取决于谁能发现断裂（§4.4.3）。
+  - 打开就能发现的（当前段里 `head.json` 之后的部分，没有 `head.json` 时是整段；段交界；`head.json` 记得的记录已不在）：`refuse` 下拿不到句柄。以 `on_broken_chain = "quarantine"` 打开即隔离，隔离锚点先于任何移动写进 `anchors.jsonl`，状态为 `Quarantined { this_start: true }`。
+    断链没有可信的链尾，`rescue.invoked` 写不到隔离之前：按 T10 §4.8 属于“审计写不进去”，要 `--without-audit`（先写 `logs/rescue.log`），隔离后再把 `rescue.invoked` 作为新段的第一条追加。
+  - 只有全量校验发现的（已封存分段内部，当前段里 `head.json` 之前的部分）：`refuse` 下能打开，先追加 `rescue.invoked`，再以 `verify` 报出的 `first_bad_seq` 调 `quarantine_from`。当前段总在被移走之列，刚写的 `rescue.invoked` 随它进 `quarantine/<ts>/`（仍在盘上），隔离后再追加一条记下结果。
+  - `quarantine_from(seq)`（`rescue audit-verify --quarantine`，§10 第 8 条）：从坏记录所在分段起隔离；`seq` 恰是某段首条时连前一段一起（交界两侧都不可信）；
+    写隔离锚点、移入 `audit/quarantine/<ts>/`、在最后一条合格记录之后以不复用的序号开新段，与 `on_broken_chain = "quarantine"` 走同一段代码。`seq` 不在日志里时拒绝、什么都不移。
+  - 两种做法之后，守护进程下次启动都报 `Quarantined { this_start: false }`，姿态带 `audit_chain_broken`，直到全量校验通过。
 - **会话清单**：`list_sessions(paths)` 只读目录名，给出每个会话是打开、关闭还是已作为损坏隔开。
-- **属主**：打开、追加与隔离在 `audit/` 下写出的文件和目录（新段、锚点、`quarantine/`），在调用返回前交给 `kernel/` 的属主与组（只改不属于它的，符号链接改链接本身）。所以以 root 运行的 `rescue` 不会留下内核账户打不开的文件，不必事后 `fix-perms`（#319）。
-  测试：`tests/audit_offline.rs`（锁挡住守护进程运行时的离线工具；锁文件不存在时拒绝且不创建；以 root 运行时写出的一切归内核账户（需要 root，在 Linux 容器里跑）；离线追加接续链、守护进程随后启动链完整并续号；段内与交界处的隔离、不复用序号、跨隔离验链；会话清单）。
+  测试：`tests/audit_offline.rs`（锁只取一次、日志在它之下打开，被占用时报出持有者写下的 PID，取到后写入自己的 PID；锁文件不存在时拒绝且不创建；`.lock` 或 `kernel/` 是链接、`.lock` 不是普通文件时拒绝；离线追加接续链、守护进程随后启动链完整并续号；
+  残尾修复并报出；打开就能发现的断裂在 `refuse` 下报错且字节不变、以 `quarantine` 打开即隔离；已封存分段内部的断裂先写 `rescue.invoked` 再隔离、跨隔离验链、守护进程随后报 `Quarantined { this_start: false }`；段内与交界处的隔离、不复用序号；会话清单）。
+  以 root 运行时（Linux 容器）所有测试都按 rescue 的方式走：卷属于内核账户（4242:4343），root 取锁，在降权的线程上操作。只在 root 下跑的四个：写出的一切归内核账户；root 自己打开日志被拒且不改任何东西，`kernel/` 属于 root 时谁都被拒；当前段换成指向 root 文件的链接时什么都碰不到；`quarantine/` 换成指向 root 目录的链接时什么都移不进去、属主不变。
 
 ### 4.8 HTTP 接口
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The second environment of T06 §6 (T06-14): the root-only executor tests in
 # a default, unprivileged Docker container, the way most users run the
-# image. Compared with the runner itself there is no CAP_NET_ADMIN (no
+# image; in the default container also the state volume's root tests. Compared with the runner itself there is no CAP_NET_ADMIN (no
 # egress filter), cgroups are read-only (rlimit fallback) and the container
 # runtime's own seccomp profile applies. The tests skip or narrow what such
 # an environment cannot do and say so.
@@ -24,10 +24,14 @@ status=0
 extra=()
 anchors=detection
 sys_admin=0
+# The state volume's root tests (T03-15's offline audit log and T10-17's
+# rescue, #319 review) need no capability: they run once, in the default
+# container, the way most users run the image.
+volume=0
 case ${ANDROMEDA_DOCKER_SYS_ADMIN:-0} in
   1) extra=(--cap-add SYS_ADMIN --security-opt apparmor=unconfined); anchors=read_only; sys_admin=1 ;;
   fallback) extra=(--cap-add SYS_ADMIN); sys_admin=1 ;;
-  0) ;;
+  0) volume=1 ;;
   *) echo "ANDROMEDA_DOCKER_SYS_ADMIN=${ANDROMEDA_DOCKER_SYS_ADMIN}: expected 0, 1 or fallback" >&2; exit 2 ;;
 esac
 docker run --rm "${extra[@]}" \
@@ -37,6 +41,7 @@ docker run --rm "${extra[@]}" \
   -e CARGO_TERM_COLOR=always \
   -e ANDROMEDA_TEST_ANCHORS="$anchors" \
   -e ANDROMEDA_TEST_SYS_ADMIN="$sys_admin" \
+  -e ANDROMEDA_TEST_VOLUME="$volume" \
   "$image" bash -euo pipefail -c '
     for account in andromeda-test-kernel andromeda-test-harness andromeda-test-tool; do
       useradd --system --no-create-home --shell /usr/sbin/nologin "$account"
@@ -51,7 +56,16 @@ docker run --rm "${extra[@]}" \
     export ANDROMEDA_REQUIRE_LANDLOCK=1
     # Debian with apt: the root apt channel tests (T06-17) must run here.
     export ANDROMEDA_REQUIRE_APT=1
-    cargo test -p andromeda-executor --locked -- --test-threads=1
+    failed=0
+    cargo test -p andromeda-executor --locked -- --test-threads=1 || failed=1
+    if [[ $ANDROMEDA_TEST_VOLUME == 1 ]]; then
+      # As root, with the volume handed to nobody: the lock taken as root,
+      # everything on the volume done as that account, and links it could
+      # plant reaching nothing root owns.
+      cargo test -p andromeda-runtime --locked --test audit_offline || failed=1
+      cargo test -p andromeda-cli --locked --test rescue || failed=1
+    fi
+    exit "$failed"
   ' || status=$?
 echo "asserted groups:"
 cat "$summary"

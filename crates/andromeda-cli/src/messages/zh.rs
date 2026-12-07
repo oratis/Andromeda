@@ -893,6 +893,10 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::UnknownAccount { account } => format!(
             "内核账户 {account}（[accounts] kernel）不在 /etc/passwd 里：rescue 以这个账户而不是 root 操作状态卷"
         ),
+        RescueMsg::RootAccount { account } => format!(
+            "内核账户 {account}（[accounts] kernel）是 root，但 andromedad 从不以 root 运行，rescue \
+             也只以这个账户而不是 root 操作状态卷：请把 [accounts] kernel 设为 andromedad 运行所用的账户"
+        ),
         RescueMsg::SafeModeNoService => "安全模式开着，但 andromedad 没有说出扣住的是哪个服务（标记读不了）：\
                                          请停掉 andromedad，在直接模式下运行 `andromeda rescue clear-safe-mode`。"
             .to_owned(),
@@ -917,6 +921,10 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::PermsOnline => {
             "andromedad 在运行，说明 kernel/ 通过了它自己的检查：运行期间没有要修的。".to_owned()
         }
+        RescueMsg::SafeModeUnknown => "andromedad 的健康状态没有说是否处于安全模式，所以什么都没改：\
+                                       请看 `andromeda rescue status`，或停掉 andromedad，在直接模式下运行 \
+                                       `andromeda rescue clear-safe-mode`。"
+            .to_owned(),
         RescueMsg::LockUnreadable { path, error } => format!("无法取得 {path}：{error}"),
         RescueMsg::Config { path, error } => format!("无法从 {path} 得知状态卷的位置：{error}"),
         RescueMsg::Header {

@@ -10,21 +10,22 @@
 //! (`O_NOFOLLOW`; its type read first with `fstatat`, so a device is never
 //! opened; the opened inode compared with it), and every change goes
 //! through that descriptor (`fchown`, `fchmod`). An entry swapped for a
-//! link after the listing is refused at the open. `rescue.invoked` is
-//! appended by a thread that has become the kernel account; with
-//! `--without-audit`, the lock and `logs/rescue.log` are reached by
-//! descriptor too.
+//! link after the listing is refused at the open. The lock is T03-15's
+//! `VolumeLock`, taken by `run`. `rescue.invoked` is appended through
+//! `VolumeLock::as_owner`, as the kernel account (a root-owned `kernel/`,
+//! which that refuses, needs `--without-audit`); with `--without-audit`,
+//! `logs/rescue.log` is reached by descriptor too.
 
 use std::fs::File;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use andromeda_core::paths::Paths;
+use andromeda_runtime::audit_offline::VolumeLock;
 use chrono::Utc;
 use rustix::fs::{
-    AtFlags, Dir, FileType, FlockOperation, Gid, Mode, OFlags, Uid, fchmod, fchown, flock, fstat,
-    openat, statat,
+    AtFlags, Dir, FileType, Gid, Mode, OFlags, Uid, fchmod, fchown, fstat, openat, statat,
 };
 use serde_json::json;
 
@@ -190,47 +191,20 @@ fn open_child(
     Ok(Some((opened, directory)))
 }
 
-/// `kernel/.lock` by descriptor: `Ok(None)` when there is none.
-fn lock(kernel: &OwnedFd) -> std::io::Result<Result<Option<File>, String>> {
-    let fd = match openat(
-        kernel,
-        ".lock",
-        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(Ok(None)),
-        Err(error) => return Err(error.into()),
-    };
-    match flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Ok(Some(File::from(fd)))),
-        Err(rustix::io::Errno::WOULDBLOCK) => {
-            let mut pid = String::new();
-            let _ = File::from(fd).take(64).read_to_string(&mut pid);
-            Ok(Err(pid.trim().to_owned()))
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// `--without-audit` for fix-perms: the lock and `logs/rescue.log`
-/// reached by descriptor (the kernel account may not be able to, which is
-/// why fix-perms runs), the log handed to the kernel account.
-fn unaudited(
-    home: &OwnedFd,
-    kernel: &OwnedFd,
-    account: &Account,
-    line: &str,
-) -> std::io::Result<Result<Option<File>, String>> {
-    let held = match lock(kernel)? {
-        Ok(held) => held,
-        Err(pid) => return Ok(Err(pid)),
-    };
+/// `--without-audit` for fix-perms: `logs/rescue.log` reached by
+/// descriptor (the kernel account may not be able to, which is why
+/// fix-perms runs), handed to the kernel account.
+fn unaudited(home: &OwnedFd, account: &Account, line: &str) -> std::io::Result<()> {
     let logs = openat(home, "logs", dir_flags(), Mode::empty())?;
     let log = openat(
         &logs,
         "rescue.log",
-        OFlags::WRONLY | OFlags::CREATE | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::WRONLY
+            | OFlags::CREATE
+            | OFlags::APPEND
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC,
         Mode::RUSR | Mode::WUSR | Mode::RGRP,
     )?;
     if FileType::from_raw_mode(fstat(&log)?.st_mode) != FileType::RegularFile {
@@ -243,14 +217,7 @@ fn unaudited(
     )?;
     let mut file = File::from(log);
     file.write_all(line.as_bytes())?;
-    file.sync_all()?;
-    Ok(Ok(held))
-}
-
-/// Holds the volume while the changes are made.
-enum Held {
-    Audit { _held: direct::Held },
-    Lock { _lock: Option<File> },
+    file.sync_all()
 }
 
 fn io_failed(output: Output, path: &Path, error: &std::io::Error) -> CliError {
@@ -265,19 +232,18 @@ fn io_failed(output: Output, path: &Path, error: &std::io::Error) -> CliError {
 }
 
 /// `rescue fix-perms [--dry-run] [--without-audit]` in direct mode.
+/// As root, under `lock` (held until exit).
 pub(super) fn fix(
     output: Output,
-    paths: &Paths,
+    lock: &VolumeLock,
     account: &Account,
     dry_run: bool,
-    without_audit: bool,
+    invoked: direct::Invoked,
     yes: bool,
 ) -> Result<(), CliError> {
+    let paths = lock.paths();
     let kernel_path = paths.kernel_dir();
     let (home, kernel) = open_kernel(paths).map_err(|e| io_failed(output, &kernel_path, &e))?;
-    if let Err(pid) = lock(&kernel).map_err(|e| io_failed(output, &paths.kernel_lock(), &e))? {
-        return Err(direct::hung(output, &pid));
-    }
     let plan = walk(&kernel, &kernel_path, account, false)
         .map_err(|e| io_failed(output, &kernel_path, &e))?;
     let shown = |path: &Path| sanitize_line(&path.display().to_string());
@@ -314,40 +280,28 @@ pub(super) fn fix(
     }
     // `rescue.invoked`, written as the kernel account (a thread of its own:
     // this one stays root for the changes).
-    let data = direct::invoked_data("fix-perms", without_audit);
-    let audited = std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                super::become_kernel(output, account)?;
-                direct::append_invoked(paths, "fix-perms", &data)
-                    .map_err(|e| sanitize_line(&e.to_string()))
-                    .map_err(|error| {
-                        failed(output, exit::RUNTIME, RescueMsg::AuditRefused { error })
-                    })
-            })
-            .join()
-    })
-    .map_err(|_| CliError::runtime("the audit thread failed".to_owned()))?;
-    let _held = match audited {
-        Ok(audit) => Held::Audit {
-            _held: direct::Held::Audit { _audit: audit },
-        },
-        Err(refused) if !without_audit => return Err(refused),
-        Err(_) => {
-            let line = json!({"ts": Utc::now(), "kind": "rescue.invoked", "principal": "operator",
-                              "data": data, "audit_error": "not written (see the step's output)"});
-            let log = paths.logs_dir().join("rescue.log");
-            match unaudited(&home, &kernel, account, &format!("{line}\n"))
-                .map_err(|e| io_failed(output, &log, &e))?
-            {
-                Ok(lock) => {
-                    output.note(&Msg::Rescue(RescueMsg::WithoutAudit { log: shown(&log) }));
-                    Held::Lock { _lock: lock }
-                }
-                Err(pid) => return Err(direct::hung(output, &pid)),
-            }
-        }
+    let data = direct::invoked_data("fix-perms", invoked);
+    let audited = match lock.as_owner(|| direct::append_invoked(lock, "fix-perms", &data)) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(error) => Err(error.to_string()),
     };
+    if let Err(error) = audited {
+        if !invoked.without_audit {
+            return Err(failed(
+                output,
+                exit::RUNTIME,
+                RescueMsg::AuditRefused {
+                    error: sanitize_line(&error),
+                },
+            ));
+        }
+        let line = json!({"ts": Utc::now(), "kind": "rescue.invoked", "principal": "operator",
+                          "data": data, "audit_error": error});
+        let log = paths.logs_dir().join("rescue.log");
+        unaudited(&home, account, &format!("{line}\n")).map_err(|e| io_failed(output, &log, &e))?;
+        output.note(&Msg::Rescue(RescueMsg::WithoutAudit { log: shown(&log) }));
+    }
     let applied = walk(&kernel, &kernel_path, account, true)
         .map_err(|e| io_failed(output, &kernel_path, &e))?;
     let done = applied
