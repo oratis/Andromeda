@@ -39,17 +39,28 @@ pub(super) fn status(context: &Context) -> Result<(), CliError> {
 
 /// `rescue clear-safe-mode` online: restart the service the marker holds
 /// (#311 ends safe mode only on a restart of that service), as andromedad
-/// reports it in `/v2/health`; not in safe mode, nothing to clear.
+/// reports it in `/v2/health`; not in safe mode, nothing to clear. An
+/// answer that does not say is not taken as "not in safe mode".
 pub(super) fn clear_safe_mode(context: &Context) -> Result<(), CliError> {
     use crate::messages::RescueTarget;
     let output = context.output;
     let client = context.client();
     let health = context.request(&client, Method::Get, "/v2/health", None)?;
     let safe_mode = &health["safe_mode"];
-    if safe_mode["active"] != Value::Bool(true) {
-        return output.line(&Msg::Rescue(RescueMsg::NothingToClear {
-            target: RescueTarget::SafeMode,
-        }));
+    match safe_mode["active"].as_bool() {
+        Some(true) => {}
+        Some(false) => {
+            return output.line(&Msg::Rescue(RescueMsg::NothingToClear {
+                target: RescueTarget::SafeMode,
+            }));
+        }
+        None => {
+            return Err(super::failed(
+                output,
+                crate::failure::exit::RUNTIME,
+                RescueMsg::SafeModeUnknown,
+            ));
+        }
     }
     let Some(service) = safe_mode["service"].as_str() else {
         return Err(super::failed(
