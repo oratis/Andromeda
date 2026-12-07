@@ -97,6 +97,8 @@ fn visit(
             )?;
         }
     }
+    // `st_mode` is u16 on macOS, u32 on Linux.
+    #[allow(clippy::useless_conversion, reason = "the width differs by platform")]
     let mode = u32::from(stat.st_mode) & 0o7777;
     let allowed = if dir { 0o700 } else { 0o600 };
     if mode & !allowed != 0 {
@@ -107,6 +109,7 @@ fn visit(
             to,
         });
         if apply {
+            #[allow(clippy::useless_conversion, reason = "the width differs by platform")]
             let raw = to
                 .try_into()
                 .map_err(|_| std::io::Error::other("mode out of range"))?;
