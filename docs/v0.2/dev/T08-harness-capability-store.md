@@ -643,7 +643,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 软件包的安装无法原子回滚：验证失败回滚时，对本次新增的包尽力卸载，卸载失败记入审计并提示操作员。
 
-**实现（T08-10）**：[`src/package_apply/`](../../../crates/andromeda-harness/src/package_apply/mod.rs)，测试在 [`tests/package_apply.rs`](../../../crates/andromeda-harness/tests/package_apply.rs)。
+**实现（T08-10）**：[`src/package_apply/`](../../../crates/andromeda-harness/src/package_apply/mod.rs)，测试在 [`tests/package_apply.rs`](../../../crates/andromeda-harness/tests/package_apply.rs)（假的执行器）与 [`tests/package_apply_service.rs`](../../../crates/andromeda-harness/tests/package_apply_service.rs)（#225 NOTE：`ExecRunner` 驱动真实的 `ExecService`，只把助手换成脚本：一次应用及其撤销，每条命令行都是内核发起、`package-install` 档位、工具账户、在其家目录、安装才有网络，apt 运行带批准，每次运行都有审计记录，报告里的记录指向各自的 `exec.finished`）。
 
 - **计划**：`PackagePlan::new(差异, Approval { change, generation }, 工具账户的家目录, 已归 Andromeda 的 apt 包)` 按 T08-2 的规则把每个条目再查一遍（差异不一定来自解析过的清单），另外拒绝：同一身份出现两次（含同时装与卸）；apt 安装带 `version`（root 通道只按名字装，T06 §4.4.3）；不符合 Debian 名称规则（至少两个字符）的 apt 名称；`pkg`（要 root，v0.2 没有 pkg 通道，T15）与 `other`；一次超过 256 个 apt 名称。错误码都是 `manifest_invalid`。`PackagePlan::validate(差异)` 只做这些检查，供 T08-6 在 V11 提前拒绝。计划可序列化（`deny_unknown_fields`），随报告写进日志。
 - **只卸 Andromeda 装的 apt 包**：一个变更先声明了镜像自带的包（`nftables`、`ca-certificates`、`curl`），安装什么也不做；之后某次变更或回滚去掉这一行时，root 通道本会 `apt-get -y remove nftables`，连同反向依赖一起卸掉助手的出网过滤所依赖的 `/usr/sbin/nft`。所以计划只执行调用方给的“已归 Andromeda 的 apt 包”里的卸载：即此前某次应用安装前查询为不存在、并由它装上的包。其余的 apt 卸载不执行，也不让计划失败（#225 re-review：拒绝会让这一行再也去不掉，反向差异要去掉它的回滚、启动回退的分类都会失败）：变更只改清单，包留在系统上，列在计划与报告的 `left_installed` 里，审批详情与结果里写明。`owned_after(旧集合, 报告)` 给出应用之后的集合（加上本次新装的 apt 包，去掉本次卸掉的），T08-8 把它与新代际一起保存，下次交给 `PackagePlan::new`。npm、pip、cargo 的包都在工具账户自己的家目录里，卸载不需要这项检查。
