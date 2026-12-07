@@ -64,13 +64,17 @@ event history and accepts `--events` to select a larger window.
 ### Inspect the environment
 
 ```sh
-cargo run --locked --bin andromeda -- hardware probe
+cargo run --locked --bin andromeda -- doctor --probe
 ```
 
-The probe reports OS family, CPU, memory and available boot and device
-information. Missing observations are represented explicitly. The output
-omits serial numbers. The v0.1 hardware certification and profile migration
-tools are available from the desktop archive.
+With andromedad running, `doctor --probe` prints the environment report
+andromedad collected (operator and host only): the boundary, mounts,
+cgroup limits, kernel facts and the sandbox's facts as its privileged
+helper reports them. Missing observations are explicit nulls. The report
+omits serial numbers and stable device identifiers. `andromeda doctor`
+without `--probe` runs the checks. `hardware probe` now points here; the
+v0.1 hardware certification and profile migration tools are available
+from the desktop archive.
 
 ## Implementation status
 

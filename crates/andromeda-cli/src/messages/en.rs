@@ -736,6 +736,21 @@ fn doctor(message: &DoctorMsg) -> String {
             crate::client::API_VERSION
         ),
         DoctorMsg::NotServed => "this andromedad does not report it yet".to_owned(),
+        DoctorMsg::ProbeUnreachable { detail } => format!(
+            "andromedad does not answer ({detail}). The environment report is collected by \
+             andromedad, with its privileged helper's sandbox facts and the deployment's posture; \
+             `andromeda doctor` shows what can be checked without it."
+        ),
+        DoctorMsg::ProbeNotServed => "this andromedad does not serve GET /v2/posture yet, so it \
+                                      has no environment report to show"
+            .to_owned(),
+        DoctorMsg::ProbeHidden { principal } => format!(
+            "only the operator and the host see the environment report (its mount roots can name \
+             host users); you are the {principal} principal"
+        ),
+        DoctorMsg::ProbeNotCollected => "andromedad has no environment report yet: its posture \
+                                         stays pending until startup step 7 collects one"
+            .to_owned(),
         DoctorMsg::NotVisible { principal } => {
             format!("not shown to the {principal} principal")
         }

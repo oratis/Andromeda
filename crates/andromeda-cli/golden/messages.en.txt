@@ -175,6 +175,10 @@
 [Exec::Ended] the executor lost its sandbox helper; the command's outcome is unknown
 [Exec::Ended] the command ended: rebooted (SIGTERM)
 [Exec::Ended] the command was killed by a signal
+[Doctor::ProbeUnreachable] andromedad does not answer (cannot connect to /srv/andromeda/andromedad.sock). The environment report is collected by andromedad, with its privileged helper's sandbox facts and the deployment's posture; `andromeda doctor` shows what can be checked without it.
+[Doctor::ProbeNotServed] this andromedad does not serve GET /v2/posture yet, so it has no environment report to show
+[Doctor::ProbeHidden] only the operator and the host see the environment report (its mount roots can name host users); you are the agent principal
+[Doctor::ProbeNotCollected] andromedad has no environment report yet: its posture stays pending until startup step 7 collects one
 [Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · state volume schema 1 · profile cli
 [Doctor::Header] Andromeda 9.9.9 · andromedad (version not reported) · API v2
 [Doctor::HeaderOffline] Andromeda 9.9.9 · andromedad is not reachable

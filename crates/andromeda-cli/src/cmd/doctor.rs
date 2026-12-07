@@ -33,6 +33,10 @@ pub(crate) struct DoctorArgs {
     /// Count warnings as failures (exit 8).
     #[arg(long)]
     strict: bool,
+    /// Print T07's environment report as andromedad collected it (operator
+    /// and host only) instead of the checks; replaces `hardware probe`.
+    #[arg(long, conflicts_with = "strict")]
+    probe: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -926,8 +930,60 @@ fn finish(status: u8, output: Output) -> Result<(), CliError> {
     })
 }
 
+/// `andromeda doctor --probe` (T10 §4.6.2): T07's environment report as
+/// andromedad collected it, the `report` of `GET /v2/posture` (T07 §4.9),
+/// printed whole. Only the operator and the host see it (mount roots can
+/// name host users). It needs andromedad: the report carries the
+/// privileged helper's sandbox facts and the deployment's posture, which
+/// the CLI alone does not have.
+fn probe(context: &Context) -> Result<(), CliError> {
+    let output = context.output;
+    let client = context.client();
+    let refused = |exit: u8, message: DoctorMsg| CliError {
+        exit,
+        code: None,
+        message: output.render(&Msg::Doctor(message)),
+        causes: Vec::new(),
+    };
+    let body = match client.send(Method::Get, "/v2/posture", None) {
+        Ok(body) => body,
+        Err(error) if error.may_be_restart() => {
+            return Err(refused(
+                exit::UNREACHABLE,
+                DoctorMsg::ProbeUnreachable {
+                    detail: sanitize_line(&output.render(&local_message(&error))),
+                },
+            ));
+        }
+        Err(error) if error.status() == Some(404) => {
+            return Err(refused(exit::RUNTIME, DoctorMsg::ProbeNotServed));
+        }
+        Err(error) => return Err(CliError::from_client(&error, &client, output)),
+    };
+    if let Some(report) = body.get("report").filter(|report| report.is_object()) {
+        return Output::data(report);
+    }
+    // Not this caller's to see, or not collected yet.
+    let principal = match client.send(Method::Get, "/v2/whoami", None) {
+        Ok(whoami) => text(&whoami["principal"]),
+        Err(_) => None,
+    };
+    match principal.as_deref() {
+        Some("operator" | "host") => Err(refused(exit::RUNTIME, DoctorMsg::ProbeNotCollected)),
+        other => Err(refused(
+            exit::PRINCIPAL,
+            DoctorMsg::ProbeHidden {
+                principal: other.unwrap_or("unknown").to_owned(),
+            },
+        )),
+    }
+}
+
 /// `andromeda doctor`.
 pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> {
+    if args.probe {
+        return probe(context);
+    }
     let output = context.output;
     let client = context.client();
     let health = match client.send(Method::Get, "/v2/health", None) {

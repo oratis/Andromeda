@@ -13,7 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 andromeda-core.workspace = true
-andromeda-env.workspace = true
 # The MCP server of T09 (`andromeda mcp serve`, T10-10). It has no transport,
 # HTTP or async dependency (serde_json, andromeda-core, sha2), so the CLI
 # gains none (tests/ci/check-cli-deps.sh).

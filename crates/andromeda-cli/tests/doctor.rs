@@ -463,3 +463,68 @@ fn every_daemon_string_is_sanitized() {
     assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
     assert!(stdout.contains("x\\x1b[2Jy"), "{stdout}");
 }
+
+/// `doctor --probe` (T10 §4.6.2): the operator gets T07's environment
+/// report whole, as andromedad collected it, and nothing else; `--json`
+/// the same document.
+#[test]
+fn probe_prints_the_operators_environment_report() {
+    let server = serve(complete());
+    let path = bin();
+    for args in [&["doctor", "--probe"][..], &["--json", "doctor", "--probe"]] {
+        let output = doctor(&server.path, path.path(), args);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report, posture()["report"], "{args:?}");
+    }
+}
+
+/// The report can name host users in mount roots: another principal does
+/// not get it (exit 4); for the operator, a posture with no report yet
+/// is not an empty report (exit 1); nor is an andromedad without the
+/// route (exit 1). Without andromedad there is no report at all (exit 3):
+/// the CLI alone lacks the helper's sandbox facts. `--strict` belongs to
+/// the checks.
+#[test]
+fn probe_refuses_what_it_cannot_show() {
+    let path = bin();
+    let mut routes = complete();
+    routes[1].2 = json!({"principal": "agent", "uid": 1002, "listener": "control"});
+    routes[2].2 = json!({"posture": posture()["posture"].clone()});
+    let server = serve(routes);
+    let output = doctor(&server.path, path.path(), &["doctor", "--probe"]);
+    assert_eq!(output.status.code(), Some(4), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("only the operator and the host"));
+    assert!(text(&output.stderr).contains("agent"));
+    assert_eq!(text(&output.stdout), "");
+
+    let mut routes = complete();
+    routes[2].2 = json!({"posture": posture()["posture"].clone(), "report": null});
+    let server = serve(routes);
+    let output = doctor(&server.path, path.path(), &["doctor", "--probe"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("no environment report yet"));
+    assert_eq!(text(&output.stdout), "");
+
+    let server = serve(today());
+    let output = doctor(&server.path, path.path(), &["doctor", "--probe"]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("does not serve GET /v2/posture"));
+
+    let nowhere = tempfile::TempDir::new().unwrap();
+    let output = doctor(
+        &nowhere.path().join("andromedad.sock"),
+        path.path(),
+        &["doctor", "--probe"],
+    );
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("andromedad does not answer"));
+    assert_eq!(text(&output.stdout), "", "no report of the CLI's own");
+
+    let output = doctor(
+        &server.path,
+        path.path(),
+        &["doctor", "--probe", "--strict"],
+    );
+    assert_eq!(output.status.code(), Some(2));
+}
