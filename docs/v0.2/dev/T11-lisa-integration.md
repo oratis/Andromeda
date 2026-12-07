@@ -853,7 +853,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-15 | `andromeda mcp wrap` 与 `mcp.json` 校验规则 | T06 stdin 流、T08-6 | M2 | 3 人日 |
 | T11-16 | Improve 桥接（依赖 L5） | L5 | M2 | 2 人日 |
 | T11-17 | 上游 issue L1–L10 撰写与跟进；L1/L2/L9 落地后切到 `full` 档与终态路由；L8 落地后为单会话进程设 `LISA_MODEL_EXTRA_HEADERS`、为 `serve --web` 打开上下文头 | — | M0–M2 | 3 人日 |
-| T11-18 | FreeBSD 与 Android 的启动差异 | T15、T16 | M4 | 3 人日 |
+| T11-18 | FreeBSD 与 Android 的启动差异。现状：方案 A 下属 v0.4，不在 v0.2.0 | T15、T16 | M4 | 3 人日 |
 
 合计约 47 人日。
 

@@ -1368,8 +1368,8 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
 | T05-14 | 代际重载、`lisa_env` 摘要、`models_direction` | T05-5、T08-9 | M2 | 2 人日 |
 | T05-15 | 模拟上游、契约测试（G-D1）、金丝雀（G-D2）、新增服务商（G-D3）、对抗与基准、体积实测 | T05-1 至 T05-13、T11 启动规格 | M1 | 5 人日 |
 | T05-16 | A 模式：`X-Andromeda-Session`、`SessionLookup`、`evaluate_model_call` 接入（从 T05-10 移来）、`require_session` | T05-10、T02-6、T11 的 L8 | M2 | 1.5 人日 |
-| T05-17 | `host` 后端 | T04-14、T14 | M3 | 2 人日 |
-| T05-18 | `android_keystore` 后端 | T16 | M4 | 2 人日 |
+| T05-17 | `host` 后端。现状：方案 A 下属 v0.3（macOS 应用），不在 v0.2.0 | T04-14、T14 | M3 | 2 人日 |
+| T05-18 | `android_keystore` 后端。现状：方案 A 下属 v0.4（Android），不在 v0.2.0 | T16 | M4 | 2 人日 |
 
 合计约 45 人日。
 
