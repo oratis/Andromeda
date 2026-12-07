@@ -146,7 +146,7 @@ enum Command {
         #[command(subcommand)]
         command: TaskCommand,
     },
-    /// Probe the current machine.
+    #[command(hide = true)]
     Hardware {
         #[command(subcommand)]
         command: HardwareCommand,
@@ -268,8 +268,8 @@ impl From<CliOutcomeStatus> for OutcomeStatus {
 
 #[derive(Debug, Subcommand)]
 enum HardwareCommand {
-    /// Print a privacy-conscious hardware report.
-    Probe,
+    #[command(hide = true)]
+    Probe(ArchivedArgs),
     #[command(hide = true)]
     Diagnose(ArchivedArgs),
     #[command(hide = true)]
@@ -288,13 +288,30 @@ struct ArchivedArgs {
 }
 
 fn archived(command: &str, output: Output) -> ! {
-    let message = format!(
-        "andromeda {command} was archived with the v0.1 desktop line; see the legacy/desktop branch."
-    );
+    placeholder(
+        format!(
+            "andromeda {command} was archived with the v0.1 desktop line; see the legacy/desktop branch."
+        ),
+        "archived",
+        output,
+    )
+}
+
+/// A v0.1 command with a v0.2 successor (T10 §4.6.10): says which.
+fn replaced(command: &str, successor: &str, output: Output) -> ! {
+    placeholder(
+        format!("andromeda {command} was replaced by andromeda {successor}."),
+        "replaced",
+        output,
+    )
+}
+
+/// A removed command's hidden placeholder: the message, exit 2.
+fn placeholder(message: String, code: &str, output: Output) -> ! {
     if output.json {
         output.fail(&CliError {
             exit: 2,
-            code: Some("archived".to_owned()),
+            code: Some(code.to_owned()),
             message,
             causes: Vec::new(),
         });
@@ -611,9 +628,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
             Ok(explained) => *explained,
             Err(other) => CliError::from_error(other.as_ref()),
         }),
-        Command::Hardware { command } => {
-            handle_hardware(&command, output).map_err(|error| CliError::from_error(error.as_ref()))
-        }
+        Command::Hardware { command } => handle_hardware(&command, output),
         Command::Migration {
             command: MigrationCommand::Scan(_),
         } => archived("migration scan", output),
@@ -700,18 +715,14 @@ impl TaskApi for SocketTasks {
     }
 }
 
-fn handle_hardware(
-    command: &HardwareCommand,
-    output: Output,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn handle_hardware(command: &HardwareCommand, output: Output) -> ! {
     match command {
-        HardwareCommand::Probe => print_json(&andromeda_env::probe_host()?)?,
+        HardwareCommand::Probe(_) => replaced("hardware probe", "doctor --probe", output),
         HardwareCommand::Check(_) => archived("hardware check", output),
         HardwareCommand::Diagnose(_) => archived("hardware diagnose", output),
         HardwareCommand::Keygen(_) => archived("hardware keygen", output),
         HardwareCommand::Sign(_) => archived("hardware sign", output),
     }
-    Ok(())
 }
 
 fn handle_task(

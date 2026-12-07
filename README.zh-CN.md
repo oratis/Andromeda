@@ -48,10 +48,10 @@ cargo run --locked --bin andromeda -- \
 ### 探测环境
 
 ```sh
-cargo run --locked --bin andromeda -- hardware probe
+cargo run --locked --bin andromeda -- doctor --probe
 ```
 
-探测输出包含操作系统家族、CPU、内存及可获取的引导和设备信息。缺失的观测值会显式标注，报告省略序列号。v0.1 的硬件认证与资料迁移工具可在桌面归档中查阅。
+andromedad 运行时，`doctor --probe` 输出它采集的环境报告（只给 operator 与 host）：边界、挂载、cgroup 限额、内核事实，以及特权助手报告的沙箱事实。缺失的观测值显式为 null，报告省略序列号与稳定的设备标识。不带 `--probe` 的 `andromeda doctor` 运行各项检查。`hardware probe` 现在指向这里；v0.1 的硬件认证与资料迁移工具可在桌面归档中查阅。
 
 ## 实现状态
 

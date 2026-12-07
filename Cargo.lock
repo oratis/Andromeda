@@ -35,7 +35,6 @@ version = "0.1.0"
 dependencies = [
  "andromeda-core",
  "andromeda-daemon",
- "andromeda-env",
  "andromeda-mcp",
  "andromeda-policy",
  "andromeda-runtime",
