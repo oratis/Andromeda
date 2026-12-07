@@ -101,8 +101,10 @@ section!(
 );
 
 section!(
-    /// Listeners. Absent sockets take the layout's path; an empty `viewer` or
-    /// `legacy_tasks_tcp` switches that listener off.
+    /// Listeners. An absent `control` takes the layout's path. The
+    /// read-only `viewer` listener is off unless `viewer` names its socket
+    /// (v0.2.0, coordinator 2026-12-06: it is 0666 and unauthenticated); an
+    /// empty `viewer` or `legacy_tasks_tcp` is off too.
     Listen {
         control: Option<PathBuf> = None,
         viewer: Option<String> = None,
@@ -502,12 +504,12 @@ impl DeploymentConfig {
             .unwrap_or_else(|| paths.control_socket())
     }
 
-    /// Read-only viewer socket; `None` when switched off with an empty string.
+    /// Read-only viewer socket: off (`None`) unless `listen.viewer` names
+    /// it (v0.2.0, coordinator 2026-12-06).
     #[must_use]
-    pub fn viewer_socket(&self, paths: &Paths) -> Option<PathBuf> {
+    pub fn viewer_socket(&self, _paths: &Paths) -> Option<PathBuf> {
         match self.listen.viewer.as_deref() {
-            None => Some(paths.viewer_socket()),
-            Some("") => None,
+            None | Some("") => None,
             Some(path) => Some(PathBuf::from(path)),
         }
     }
