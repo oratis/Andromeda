@@ -3,7 +3,10 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{
+    Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget,
+    Step, Who,
+};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -237,6 +240,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::Ops(message) => ops(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
+        Msg::Rescue(message) => rescue(message),
     }
 }
 
@@ -856,5 +860,159 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("自检     andromedad --check {status}：{output}")
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_lines, reason = "one arm per catalog variant")]
+fn rescue(message: &RescueMsg) -> String {
+    let or_unknown =
+        |value: Option<u64>| value.map_or_else(|| "未知".to_owned(), |v| v.to_string());
+    let yes_no = |value: Option<bool>| match value {
+        Some(true) => "是",
+        Some(false) => "否",
+        None => "未知",
+    };
+    match message {
+        RescueMsg::NeedsRoot => {
+            "除 `andromeda rescue status`（经 andromedad 读取）外，rescue 都需要 \
+                                 root：请用 sudo 运行"
+                .to_owned()
+        }
+        RescueMsg::Hung { pid } => format!(
+            "andromedad（或另一个 rescue）持有状态卷{}，而 andromedad 不应答。请先停掉它（重启容器，或 \
+             `systemctl stop andromedad`），再运行 rescue；rescue 从不绕过正在运行的 andromedad。",
+            if pid.is_empty() {
+                String::new()
+            } else {
+                format!("（pid {pid}）")
+            }
+        ),
+        RescueMsg::CannotSwitch { account, error } => format!(
+            "rescue 以内核账户 {account} 而不是 root 操作状态卷，但切换不到这个账户：{error}"
+        ),
+        RescueMsg::UnknownAccount { account } => format!(
+            "内核账户 {account}（[accounts] kernel）不在 /etc/passwd 里：rescue 以这个账户而不是 root 操作状态卷"
+        ),
+        RescueMsg::RootAccount { account } => format!(
+            "内核账户 {account}（[accounts] kernel）是 root，但 andromedad 从不以 root 运行，rescue \
+             也只以这个账户而不是 root 操作状态卷：请把 [accounts] kernel 设为 andromedad 运行所用的账户"
+        ),
+        RescueMsg::SafeModeNoService => "安全模式开着，但 andromedad 没有说出扣住的是哪个服务（标记读不了）：\
+                                         请停掉 andromedad，在直接模式下运行 `andromeda rescue clear-safe-mode`。"
+            .to_owned(),
+        RescueMsg::SafeModeUnknown => "andromedad 的健康状态没有说是否处于安全模式，所以什么都没改：\
+                                       请看 `andromeda rescue status`，或停掉 andromedad，在直接模式下运行 \
+                                       `andromeda rescue clear-safe-mode`。"
+            .to_owned(),
+        RescueMsg::LockUnreadable { path, error } => format!("无法取得 {path}：{error}"),
+        RescueMsg::Config { path, error } => format!("无法从 {path} 得知状态卷的位置：{error}"),
+        RescueMsg::Header {
+            direct: true,
+            locked: true,
+            home,
+        } => format!("Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁）· {home}"),
+        RescueMsg::Header {
+            direct: true,
+            locked: false,
+            home,
+        } => format!("Andromeda rescue · 直接模式（andromedad 从没在这里启动过：没有锁）· {home}"),
+        RescueMsg::Header {
+            direct: false,
+            home,
+            ..
+        } => {
+            format!("Andromeda rescue · 在线模式（andromedad 在 {home} 应答）")
+        }
+        RescueMsg::Volume { version, free } => format!(
+            "状态卷 schema {} · 剩余空间 {}",
+            version.as_deref().unwrap_or("未知"),
+            free.map_or_else(|| "未知".to_owned(), super::bytes)
+        ),
+        RescueMsg::Generations { current, good } => format!(
+            "当前代际 {} · 最近已知良好 {}",
+            or_unknown(*current),
+            good.map_or_else(|| "无".to_owned(), |g| g.to_string())
+        ),
+        RescueMsg::Stopped { active } => {
+            format!("紧急停止：{}", if *active { "是" } else { "否" })
+        }
+        RescueMsg::SafeMode {
+            active: true,
+            service: Some(service),
+        } => {
+            format!("安全模式：是（扣住 {service}）")
+        }
+        RescueMsg::SafeMode { active, .. } => {
+            format!("安全模式：{}", if *active { "是" } else { "否" })
+        }
+        RescueMsg::KernelDir { owner, mode } => format!(
+            "kernel/：属主 uid {}，权限 {}",
+            owner.map_or_else(|| "未知".to_owned(), |o| o.to_string()),
+            mode.map_or_else(|| "未知".to_owned(), |m| format!("{m:04o}"))
+        ),
+        RescueMsg::StartupFailure {
+            step,
+            code,
+            message,
+        } => {
+            format!(
+                "最近一次启动失败：第 {} 步 {code}：{message}",
+                or_unknown(*step)
+            )
+        }
+        RescueMsg::NoStartupFailure => "没有记录启动失败".to_owned(),
+        RescueMsg::AuditRecord { seq, ts, kind } => format!("  审计 #{seq} {ts} {kind}"),
+        RescueMsg::AuditUnreadable { error } => format!("读不了审计日志：{error}"),
+        RescueMsg::AuditIntact {
+            first,
+            last,
+            segments,
+            bridges,
+        } => {
+            format!("审计哈希链完整：记录 {first}–{last}，{segments} 个分段，{bridges} 处隔离桥接")
+        }
+        RescueMsg::AuditBroken { error } => {
+            format!("审计哈希链校验不通过：{error}。什么都没有改动。")
+        }
+        RescueMsg::NothingToClear {
+            target: RescueTarget::Stop,
+        } => "没有需要清除的紧急停止。".to_owned(),
+        RescueMsg::NothingToClear {
+            target: RescueTarget::SafeMode,
+        } => "没有需要清除的安全模式标记。".to_owned(),
+        RescueMsg::Cleared {
+            target: RescueTarget::Stop,
+        } => "紧急停止已清除（删除了 kernel/stopped 与 kernel/stopped.resuming）。".to_owned(),
+        RescueMsg::Cleared {
+            target: RescueTarget::SafeMode,
+        } => "安全模式已清除（标记已删除）。".to_owned(),
+        RescueMsg::FileFailed { path, error } => format!("无法改动 {path}：{error}"),
+        RescueMsg::NoLockFile { path } => format!(
+            "{path} 不存在：andromedad 从没在这个状态卷上启动过。rescue 不创建它（属 root 的锁文件\
+             会让 andromedad 起不来）。"
+        ),
+        RescueMsg::AuditRefused { error } => format!(
+            "rescue.invoked 写不进审计日志（{error}），所以什么都没有改动。--without-audit 会照样继续，\
+             并把这条记录写到 logs/rescue.log。"
+        ),
+        RescueMsg::WithoutAudit { log } => format!("没有审计：记录写到了 {log}。"),
+        RescueMsg::NextStep => {
+            "rescue 不负责拉起 andromedad：重启容器（或让 andromeda-init 重新拉起）；\
+                                VM 上运行 `systemctl start andromedad`。"
+                .to_owned()
+        }
+        RescueMsg::Online {
+            status,
+            generation,
+            stopped,
+            safe_mode,
+            tail_seq,
+        } => format!(
+            "andromedad {status} · 代际 {} · 紧急停止 {} · 安全模式 {} · 审计尾 {}",
+            or_unknown(*generation),
+            yes_no(*stopped),
+            yes_no(*safe_mode),
+            tail_seq.map_or_else(|| "未知".to_owned(), |seq| format!("#{seq}"))
+        ),
     }
 }

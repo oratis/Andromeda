@@ -757,12 +757,7 @@ fn offline_facts(socket: &Path) -> Offline {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter(Value::is_object);
-    let andromedad_check = rustix::process::geteuid()
-        .is_root()
-        .then(|| paths.bin(Executable::Andromedad))
-        .flatten()
-        .filter(|binary| binary.is_file())
-        .map(|binary| run_check(&binary));
+    let andromedad_check = andromedad_check(&paths);
     let who = crate::failure::local_who();
     let uid = who.uid.unwrap_or(u32::MAX);
     let membership = crate::failure::operator_membership(uid, who.user.as_deref());
@@ -781,6 +776,17 @@ fn offline_facts(socket: &Path) -> Offline {
         startup_failure,
         andromedad_check,
     }
+}
+
+/// As root, `andromedad --check` from the layout's binary (`rescue status`
+/// reports it too); `None` otherwise.
+pub(crate) fn andromedad_check(paths: &Paths) -> Option<Value> {
+    rustix::process::geteuid()
+        .is_root()
+        .then(|| paths.bin(Executable::Andromedad))
+        .flatten()
+        .filter(|binary| binary.is_file())
+        .map(|binary| run_check(&binary))
 }
 
 /// Most bytes of `andromedad --check`'s output kept, stdout and stderr

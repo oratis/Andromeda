@@ -1546,7 +1546,7 @@ G-S1 对抗用例（经 `andromeda exec` 或 harness 已授权的执行发起，
 **两种环境，各自声明**（#159 review）：
 
 - **runner**：CI 的 `rust` 作业经 [`run-root-tests.sh`](../../../tests/ci/run-root-tests.sh) 以 root 直接运行，设 `ANDROMEDA_TEST_EXPECT=full`：Landlock、seccomp（前面没有别的过滤器）、cgroup 委派、`nft` 与 `CAP_NET_ADMIN` 都必须在。
-- **Docker**：`executor-docker` 作业经 [`run-root-tests-docker.sh`](../../../tests/ci/run-root-tests-docker.sh) 在默认的非特权容器里再跑一遍全部 root 测试，设 `ANDROMEDA_TEST_EXPECT=docker`：Landlock 与我们的 seccomp 必须在，容器运行时自己的 seccomp 过滤器必须在我们的之前（它已经拒绝了用户命名空间，并对 `clone3` 回 `ENOSYS`，所以 seccomp 测试在这里不把这两项算作我们的功劳），没有出网过滤，cgroup 只读。镜像按摘要固定，`check-toolchain-pins.sh` 检查它用的是锁定的 Rust 版本且带摘要；checkout 不把令牌留在 `.git/config` 里（`persist-credentials: false`），因为检出目录以 root 身份挂进了容器。
+- **Docker**：`executor-docker` 作业经 [`run-root-tests-docker.sh`](../../../tests/ci/run-root-tests-docker.sh) 在默认的非特权容器里再跑一遍全部 root 测试（默认容器里另跑状态卷的 root 测试：T03-15 的 `audit_offline` 与 T10-17 的 `rescue`），设 `ANDROMEDA_TEST_EXPECT=docker`：Landlock 与我们的 seccomp 必须在，容器运行时自己的 seccomp 过滤器必须在我们的之前（它已经拒绝了用户命名空间，并对 `clone3` 回 `ENOSYS`，所以 seccomp 测试在这里不把这两项算作我们的功劳），没有出网过滤，cgroup 只读。镜像按摘要固定，`check-toolchain-pins.sh` 检查它用的是锁定的 Rust 版本且带摘要；checkout 不把令牌留在 `.git/config` 里（`persist-credentials: false`），因为检出目录以 root 身份挂进了容器。
 - **与预期不符即失败**：设了 `ANDROMEDA_TEST_EXPECT` 时，不是 root、缺少测试账户、某个机制与预期不符，都是失败而不是跳过。不设（开发机上）时缺什么跳过什么，并注明。
 - **摘要**：测试框架会吞掉通过的测试的输出，所以对抗测试把“断言了哪些组”（`dac`、`seccomp`、`landlock`、`pf`，以及生成用例数）写进 `ANDROMEDA_TEST_SUMMARY`，两个脚本在运行后打印它，并写进作业的摘要页。
 
