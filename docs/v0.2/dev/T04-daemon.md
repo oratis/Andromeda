@@ -178,7 +178,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
 | 4 | 读 `VERSION`，需要时执行迁移（T03） | 迁移失败则保留原状并拒绝启动 |
 | 5 | 载入内核签名密钥；首次启动时生成（T01 §4.14） | — |
 | 6 | 打开审计日志并校验尾部哈希链（T03），写 `daemon.started` | 链损坏：按 T03 的规则处理 |
-| 7 | 连接特权助手并握手，取得它实际具备的能力（T06）；再做环境探测，结合握手结果判定姿态（T07），写 `posture.determined` | 助手连不上：仍可启动，姿态记为降级，一切执行类请求返回 `sandbox_unavailable` |
+| 7 | 连接特权助手并握手，取得它实际具备的能力（T06）；再做环境探测，结合握手结果判定姿态（T07），写 `posture.determined`；握手报告 `cgroup.delegated` 为真时，把 `cgroup.base` 交给批准的来源检查（`OriginFacts.cgroup_base`，F04 §6.2.2 第 2 条），未委派时不交（那时的 `base` 是助手自己的 cgroup，不是派生的根） | 助手连不上：仍可启动，姿态记为降级，一切执行类请求返回 `sandbox_unavailable` |
 | 8 | 更新启动计数（F07 §4.1）；载入当前代际；首次启动时由出厂脚手架创建第 1 代；当前代际不可用、或同一代际连续启动失败达到阈值时，回退到最近的良好代际（T08、F07） | 没有任何可用代际 |
 | 9 | 载入策略：内置规则加当前代际的规则（T02） | 规则不可解析则按步骤 8 回退 |
 | 10 | 打开密钥库，启动模型网关监听（T05） | 端口被占用 |
@@ -223,9 +223,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **还没有的部分**（所以 `pending_steps` 仍含 8）：启动计数（`kernel/boot.json`，F07 §4.1）与连续失败后的回退（T08-11）、`kernel/safe-mode` 的检查（F07 §4.3）、
     启动时的应用日志恢复（T08-8，#243 的 `recover()` 必须插在 `ensure_active` 之前：在任何东西读 LISA 域或视图之前）、出厂层更新（T08-14）。
     激活也还没有审计记录：`daemon.started` 写在第 8 步之前，首次启动写第 1 代、出厂层变了重新物化视图，审计里都看不到。
-  - **与 #219（T08-14，未合并）的接口冲突**：#219 把 `ensure_active` 的返回值改成 `Started {current, factory_update, unverified_update, overlay_dropped}`，
-    本节与 #219 后合并的那个在 `activate_generation` 处编译不过，由它改接。改接时第 8 步不能只取 `.current`：`unverified_update` 为真时要跑验证（T08 §4.8、T08-9），
-    `overlay_dropped` 有值时要通知 operator；否则一次丢掉了用户 overlay 的出厂层更新会在没人知道的情况下照常运行。代码在调用处留了同样的注释。
+  - **#219（T08-14）的 `Started`**：第 8 步取 `.current`。`unverified_update` 为真时应跑验证（T08 §4.8、T08-9），`overlay_dropped` 有值时应通知 operator。
+    验证要等重载端口接上（T04-11 第二部分），在那之前两者只在每次启动时写警告日志（`Started` 每次都从存储重新得出，所以不会因一次失败的启动而漏掉）；
+    验证与审计记录仍是第 8 步的待办，所以 `pending_steps` 仍含 8。
 - **第 9 步**：规则 = 内置规则（`lib/policy/builtin.toml`）+ 当前代际的 `policy/*.toml`（经第 8 步的 `harness` 链接读，按文件名排序；没有这个目录就只用内置规则）。
   第 1 代就是出厂默认，所以首次启动的规则与此前相同；会话服务的内核上下文用这个代际号。
   编译失败时先单独编译内置规则：单独也失败才是 `builtin_policy_invalid`（镜像缺陷）；否则是当前代际的 `generation_policy_invalid`（65，F07 §3.5），说明点名代际与文件，
@@ -259,10 +259,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
     `a_session_service_that_cannot_start_refuses_the_start`：第 10 步、`sessions_unavailable`，失败文件与 `daemon.stopping` 一致。
   - **还没接上的**（评审 #273 的 NOTE；都要等会话端点或 `maintain` 接上才有影响）：
     - `/v2/sessions/*` 还没有处理函数（#268），仍是 404；
-    - `maintain`（过期关闭、闲置关闭、按保留期删除）与确认代理的 `expire`、`retain` 都没有定时调用方（随 T04-10 第二部分，§4.8）：过期的待定事项一直计入
-      `max_pending_approvals` 直到重启，Web 根会话的过期关闭（#205）也不运行；
-    - 会话关闭不通知确认代理（`ApprovalPort` 还没有 `cancel_session`），启动时也不补取消停机期间关闭的会话的事项（T04-10 第二部分）；生产中目前没有东西关闭会话，所以不会积压；
-    - `[sessions] call_approval_ttl_seconds` 仍传给会话服务，但确认代理不看请求里的 TTL，这个键没有作用；随 T04-10 第二部分删去（§4.8）。
+    - ~~`maintain` 与确认代理的 `expire`、`retain` 没有定时调用方~~：T04-10 第二部分 b 起服务期间每 60 秒跑一次（`Booted::maintain`，§4.8）；
+    - ~~会话关闭不通知确认代理~~：第二部分 b 起每次关闭都经 `ApprovalPort::session_closed` 通知，启动时与每分钟的维护补取消停机期间或通知失败时漏下的（§4.8）；
+    - `[sessions] call_approval_ttl_seconds` 仍传给会话服务，但确认代理不看请求里的 TTL，这个键没有作用；随 T04-10 第二部分 c 删去（§4.8）。
 - **第 12 步**：绑定控制口与只读口（均 0666，按 §4.4 识别），挂上已有处理函数的端点（目前 `GET /v2/health`、`GET /v2/whoami` 与第 10 步的三个密钥端点），其余端点为 404。
   全部监听口共用 `limits.max_connections`（默认 256，§4.13）个连接，每个对端 UID 最多占其中四分之一（至少 1），超出的连接一接受就关闭；
   所以任何一个本地账户都占不满 0666 的控制口，operator 与 LISA 总有名额。一个连接 30 秒内两个方向都没有字节即关闭
@@ -588,7 +587,7 @@ impl ApprovalBroker {
   文件已改名到位、只是之后的目录 fsync 失败时，它就是新的事项，内存随之更新（只记警告）。计数器先于事项写，内存里的修订号也随之前进，所以事项写不成也不会有两个事项共用一个修订号（#238 复审次要 2）。启动时修订号取计数与各事项的最大值；
   没有 `requested_seq` 的事项丢弃，已决定却没有 `decided_seq` 的退回待定并写回磁盘（旧版本或两步之间崩溃留下的）；停机期间过期的转 `expired`（`data.late = true`）。
 - **有效期**：`[approvals] call_ttl_seconds`（`BrokerConfig::with_call_ttl_seconds`，60–3600，部署配置同样校验，`change_ttl_seconds` 600–604 800），不看请求里的 `ttl_seconds`；
-  用检查过溢出的加法。T03 §5 暂放的 `[sessions] call_approval_ttl_seconds`（F04 §11 第 8 条要求删除）随第二部分的接线去掉。
+  用检查过溢出的加法。T03 §5 暂放的 `[sessions] call_approval_ttl_seconds`（F04 §11 第 8 条要求删除）还在，随第二部分 c 删去（见下）。
 - **请求**（F04 §3.4、§5.2）：同一 `(session, call)` 的待定事项摘要相同就返回它；摘要不同则把旧的取消（`replaced`）后新建。人拒绝之后 600 秒内，同一会话里动作指纹
   （`{session, actions, offered_grants}` 的规范化 JSON 的 sha256）相同的请求不再询问，返回拒绝 `approval_denied` 并点名被拒的事项；每会话待定至多 16 个、全局至多
   `[limits] max_pending_approvals`，超出返回拒绝 `too_many_pending`。范围：未污染且 `offered_grants` 非空时为 `once`、`session`，否则只有 `once`。
@@ -604,7 +603,7 @@ impl ApprovalBroker {
   变更类事项（随 T08-7）、把关闭会话的钩子与 `maintain` 的定时过期接进 `andromedad`。
   评审 #238 记下留给第二部分的：`cancel` 带主体、broker 自己读停止标志、按会话隔离可见性的测试随 #287 完成；两种取消原因、停机期间关闭的会话的补取消、`taint_kinds` 与内核渲染的摘要、`confirms_session_grants` 随第二部分 b 完成；文件同步移出异步运行时仍待做。
   测试：[`tests/approvals.rs`](../../../crates/andromeda-daemon/tests/approvals.rs)。
-- **现状（第二部分 a）**：四个端点挂上了（[`approvals_api.rs`](../../../crates/andromeda-daemon/src/approvals_api.rs)），F04 §6.2.2 的来源检查在 [`origin.rs`](../../../crates/andromeda-daemon/src/origin.rs)。
+- **现状（第二部分 a）**：四个端点挂上了（[`approvals_api.rs`](../../../crates/andromeda-daemon/src/approvals_api.rs)），F04 §6.2.2 的来源检查：判断函数在 [`andromeda_executor::origin`](../../../crates/andromeda-executor/src/origin.rs)（#305），[`origin.rs`](../../../crates/andromeda-daemon/src/origin.rs) 只 re-export 它，再加上 `agent_surface`（只有一份，#287 NOTE）。
   - **可见范围**按 F04 §5.4：operator、host 全部；harness 只看自己创建的会话里的事项（`SessionService::harness_owns`；会话服务未启动时什么也看不到），去掉 `decided_by.uid` 与 `listener`；
     viewer 只有 ID、种类、状态、风险、污点、`action_kinds`、会话 ID 前 8 位、修订号与时间；tool 403。看不到的事项按不存在处理（404）；harness 用别人的 `session` 过滤列表是 403。
     列表去掉 `subject`、`details`、`challenge`、`note`，operator 的列表也不带 `decided_by.uid`，另加 `action_kinds`。
@@ -613,21 +612,30 @@ impl ApprovalBroker {
     `decided_by.listener` 记监听口。`Booted.origin_check` 默认是真实的检查，测试（请求不带 PID）替换它。
   - **撤销**：`POST …/cancel` 的请求体为 `{}` 或空，harness 只能撤自己会话的，operator、host 任意；原因记 `abandoned`（F04 §5.1）。
   - **评审 #287 之后**：来源检查核对 PID 的启动时间、加登录 UID、查不清一律拒绝（F04 §6.2.2 现状）；harness 的归属每个会话每次请求只查一次，在阻塞线程上（`harness_owns` 读已关闭会话的日志）；列表、详情、撤销前先把过了时限的待定事项置为 `expired`（`maintain` 的定时器接上之前），详情的长轮询最多等到过期；`approval.cancelled` 记撤销者为主体，过期的事项不能撤销；broker 在写锁内自己再读紧急停止标志（`BrokerConfig::with_stop_flag`），等锁期间停止开始的批准也会被拒；各主体视图与列表外层有 golden（`tests/golden/approvals_api.json`）。
-  - **#305 之后**：来源检查第 2 条不再认固定的 `/andromeda`，改按助手握手报告的 cgroup 基（`OriginFacts.cgroup_base`，严格在其下、不是 `<base>/supervisor`，逐级比较分量）；握手接入启动第 7 步之前为空，这一条跳过。没有委派 cgroup 时这一条给不出证据，F04 §6.2.2 的残余缺口说明随之更正。
+  - **#305 之后**：来源检查第 2 条不再认固定的 `/andromeda`，改按助手握手报告的 cgroup 基（`OriginFacts.cgroup_base`，严格在其下、不是 `<base>/supervisor`，逐级比较分量）；握手接入启动第 7 步之前为空，这一条跳过；第 7 步接入时只在 `cgroup.delegated` 为真时填它（§4.3 第 7 步，#287 评审后写明）。没有委派 cgroup 时这一条给不出证据，F04 §6.2.2 的残余缺口说明随之更正。
   - **协调方 2026-12-06**：基为 cgroup 根时第 2 条不适用；新增 `no_new_privs` 一条：该进程或上溯途经的祖先 `NoNewPrivs: 1`（或没有这一行）即拒绝，是各部署都成立的一条（F04 §6.2.2 的部署表）。
+  测试：[`tests/approvals_api.rs`](../../../crates/andromeda-daemon/tests/approvals_api.rs)（可见范围、过滤与翻页、严格的参数、长轮询、决定的各步、撤销）、
+  [`tests/origin.rs`](../../../crates/andromeda-daemon/tests/origin.rs)（`agent_surface` 本身；仅 Linux 的一组对活进程跑它：带 `no_new_privs` 启动的进程经 `setsid -f` 脱离会话、被重新挂接的孙进程被拒，不带它启动的进程放行；#287 复审。
+  每一条检查与每一种查不清即拒绝在 executor 的 `tests/origin.rs`，对助手真实派生的在 `tests/spawner_linux.rs`，#305）、
+  `tests/boot.rs` 的 `approvals_are_served_and_decisions_check_their_origin`。
 - **现状（第二部分 b）**：
   - **`details`**：会话服务在询问时带上内核的说明（`CallDetails`）：T02 的原因及文本、会话的污点来源、来源（`session_origin`）、信封的模式，以及批准后是否确认本会话的 `once_per_session` 授权
     （按 T02 的口径：假设这次批准已用掉再判定一次，看 `newly_confirmed` 是否非空）；broker 存为 `details` 并加 `ask_stats`。全部来自类型化数据，harness 的话只有 `summary`。
-  - **`approval.requested`**：摘要由内核从主体渲染（`0b6f2c1e execute: git push origin main`），不再用 harness 的话；`data` 加 `taint_kinds`（各类来源各一次）。
-  - **会话关闭**：会话服务每关闭一个会话（含级联与到期），记录落盘后经 `ApprovalPort::session_closed` 通知 broker，取消它仍在等待或已批准未用的事项（`session_closed`）；失败只记日志，下次启动补上。
+    会话最多保留 64 个污点来源，之后的只计数：`details.taint_dropped` 给出没有保留的个数（#298 评审：被丢掉的恰是最新的来源，不能让列表看起来是全的）。
+  - **`approval.requested`**：摘要由内核从主体渲染（`0b6f2c1e execute: /usr/bin/git push origin main`），不再用 harness 的话：程序的完整路径、给了端口才带端口、每种动作的主要目标、
+    截断处以 `…` 标明、控制字符与隐藏或重排文本的字符转义（F04 §5.7，#298 评审）；`data` 加 `taint_kinds`（各类来源各一次，有没保留的来源时末尾加 `unknown`）与 `taint_dropped`。
+  - **会话关闭**：会话服务每关闭一个会话（含级联与到期），记录落盘后经 `ApprovalPort::session_closed` 通知 broker，取消它仍在等待或已批准未用的事项（`session_closed`）；
+    这是端口的必需方法，没有什么都不做的默认实现（#298 评审）。失败只记日志，下一轮定时维护（见下）或下次启动补上。
   - **启动时补齐**：broker 与会话服务都起来后，先把过了时限的待定事项置为 `expired`（标为启动时发现），再取消已不可能被决定或使用的事项：会话已不在打开状态的（停机期间关闭）记 `session_closed`，
     在别的代际或姿态下询问的调用记 `generation_changed`、`posture_changed`（它们的摘要再也对不上）。失败只记日志。运行中代际或姿态变化时的同一调用随 T04-11 第二部分与 T07 接上（`ApprovalBroker::cancel_stale`）。
-  - **定时维护**：服务期间每 60 秒（`MAINTAIN_EVERY`）跑一次 `Booted::maintain`：会话的 `maintain`（T03 §4.9.4），再是确认事项的过期与保留；各部分互不影响，失败记日志。
-  - 未做（第二部分 c）：变更类事项的决定推进变更（T08-7 第二部分）、文件同步移出异步运行时。
-  测试：`tests/approvals.rs` 的 `an_item_carries_the_kernels_account`、`stale_items_are_cancelled_with_their_cause`；`andromeda-runtime` 的 `an_asked_call_carries_the_kernels_account`、
-  `closing_a_session_ends_its_approvals`；`tests/boot.rs` 的 `approvals_are_caught_up_by_maintenance_and_at_start`。
-  测试：[`tests/approvals_api.rs`](../../../crates/andromeda-daemon/tests/approvals_api.rs)（可见范围、过滤与翻页、严格的参数、长轮询、决定的各步、撤销）、
-  [`tests/origin.rs`](../../../crates/andromeda-daemon/tests/origin.rs)、`tests/boot.rs` 的 `approvals_are_served_and_decisions_check_their_origin`。
+  - **定时维护**：服务期间每 60 秒（`MAINTAIN_EVERY`）跑一次 `Booted::maintain`：会话的 `maintain`（T03 §4.9.4），再是确认事项的过期、`cancel_stale`（会话已不在打开状态的，
+    即 `session_closed` 没能取消的，以及别的代际或姿态下的调用；#298 评审：不必等到下次启动）与保留；各部分互不影响，失败记日志。会话服务没起来时不做 `cancel_stale`（不知道哪些会话打开）。
+    清理重复跑什么都不改、不多写审计；决定与过期竞争时只有一个生效、只写一条审计（都在 broker 的写锁内，有测试）。
+  - 未做（第二部分 c）：变更类事项的决定推进变更（T08-7 第二部分）、文件同步移出异步运行时、删去 `[sessions] call_approval_ttl_seconds`（F04 §11 第 8 条；它仍传给会话服务，broker 不看）。
+  测试：`tests/approvals.rs` 的 `an_item_carries_the_kernels_account`、`taint_sources_not_kept_are_counted_not_left_out`、`the_requested_summary_says_what_is_asked`、
+  `stale_items_are_cancelled_with_their_cause`、`cleanups_record_each_change_once`、`a_decision_racing_expiry_is_recorded_once`；`tests/approvals_api.rs` 的 golden 用 broker 实际生成的事项（`details` 的真实形状）；
+  `andromeda-runtime` 的 `an_asked_call_carries_the_kernels_account`、`an_ask_says_how_many_taint_sources_were_not_kept`、`closing_a_session_ends_its_approvals`（级联关闭与内核让会话到期）；
+  `tests/boot.rs` 的 `approvals_are_caught_up_by_maintenance_and_at_start`（定时维护让过期的过期、取消会话不在的；停机期间留下的在下次启动取消；会话仍打开、代际与姿态未变的事项活过维护与重启）。
 
 ### 4.9 紧急停止
 

@@ -972,12 +972,7 @@ fn activate_generation(paths: &Paths, now: DateTime<Utc>) -> Result<Active, Star
             CHECK.into(),
         )
     })?;
-    // #219 (T08-14, open) returns a `Started` here. Whichever merges second
-    // takes `.current` and also handles `unverified_update` (run the
-    // verification, T08-9) and `overlay_dropped` (tell the operator), or a
-    // factory update that dropped the overlay runs unnoticed (T04 §4.3,
-    // step 8).
-    let generation = ensure_active(&store, &Layout::of(paths), now).map_err(|e| {
+    let started = ensure_active(&store, &Layout::of(paths), now).map_err(|e| {
         let pointers = store.pointers().ok();
         let current = pointers.as_ref().and_then(|p| p.current);
         let good = pointers.as_ref().and_then(|p| p.good);
@@ -991,8 +986,29 @@ fn activate_generation(paths: &Paths, now: DateTime<Utc>) -> Result<Active, Star
         );
         fail(message, unusable_generation_fix(current, good, &otherwise))
     })?;
+    // A new factory layer (T08-14). Until the reload ports run the
+    // verification at start (T04-11 part 2, T08-9), an unverified update
+    // and a dropped overlay are only logged, on every start until the
+    // generation has a verification result (`Started` derives both from
+    // the store each time).
+    if let Some(reason) = &started.overlay_dropped {
+        tracing::warn!(
+            generation = %started.current,
+            %reason,
+            "the new factory layer could not carry the overlay: it was dropped; roll back to keep it"
+        );
+    }
+    if started.unverified_update {
+        tracing::warn!(
+            generation = %started.current,
+            "the current generation is a factory update without a verification result (T08-9)"
+        );
+    }
     let good = store.pointers().ok().and_then(|p| p.good);
-    Ok(Active { generation, good })
+    Ok(Active {
+        generation: started.current,
+        good,
+    })
 }
 
 /// Step 9: the built-in rules and the active generation's `policy/*.toml`
@@ -1201,8 +1217,12 @@ impl Booted {
             stopped: Arc::clone(&self.stopped),
             origin_facts: crate::origin::OriginFacts {
                 agents: vec![self.accounts.harness, self.accounts.tool],
-                // From the helper's handshake once startup step 7 holds it
-                // (T06 §4.10.1); until then check 2 has no evidence.
+                // Startup step 7 must set this from the helper's handshake,
+                // `HelloOk.capabilities.cgroup.base` (T06 §4.10.1), and only
+                // when its `cgroup.delegated` is true: an undelegated helper
+                // reports its own cgroup, which is no spawn's (T04 §4.3 step
+                // 7, F04 §6.2.2). Until step 7 holds the handshake, check 2
+                // has no evidence.
                 cgroup_base: None,
             },
             origin: self.origin_check,
@@ -1276,10 +1296,13 @@ impl Booted {
     }
 
     /// One round of maintenance: the sessions' (T03 §4.9.4: expiry, idle
-    /// subagents, retention, the audit and the ledger), then the approvals'
-    /// expiry and retention (F04 §5.2). Each part runs whatever the others
-    /// did; failures are logged. [`Booted::serve`] runs it every
-    /// [`MAINTAIN_EVERY`].
+    /// subagents, retention, the audit and the ledger), then the approvals':
+    /// expiry, the cancellation of what can never be decided or used again
+    /// (`ApprovalBroker::cancel_stale`: the items of sessions no longer
+    /// open, which `session_closed` missed, and calls asked under another
+    /// generation or posture), and retention (F04 §5.2). Each part runs
+    /// whatever the others did; failures are logged. [`Booted::serve`] runs
+    /// it every [`MAINTAIN_EVERY`].
     pub async fn maintain(&self, now: DateTime<Utc>) {
         self.maintainer().run(now).await;
     }
@@ -1288,6 +1311,7 @@ impl Booted {
         Maintainer {
             sessions: self.session_service.clone(),
             approvals: self.approvals.clone(),
+            context: Arc::clone(&self.context),
         }
     }
 
@@ -1402,6 +1426,8 @@ impl Booted {
 struct Maintainer {
     sessions: Option<SessionService>,
     approvals: crate::approvals::ApprovalBroker,
+    /// The generation and posture now in force.
+    context: Arc<crate::kernel::BootContext>,
 }
 
 impl Maintainer {
@@ -1417,6 +1443,23 @@ impl Maintainer {
         }
         if let Err(e) = self.approvals.expire(now, false).await {
             tracing::warn!(error = %e, "overdue approvals could not be expired");
+        }
+        // Which sessions are open is the session service's to say: without
+        // it, nothing is cancelled for that.
+        if let Some(sessions) = &self.sessions {
+            let snap = andromeda_runtime::sessions::KernelContext::snapshot(&*self.context);
+            if let Err(e) = self
+                .approvals
+                .cancel_stale(
+                    |id| sessions.is_open(id),
+                    snap.generation,
+                    &snap.posture_digest,
+                    now,
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "stale approvals could not be cancelled");
+            }
         }
         if let Err(e) = self.approvals.retain(now).await {
             tracing::warn!(error = %e, "finished approvals could not be retained");

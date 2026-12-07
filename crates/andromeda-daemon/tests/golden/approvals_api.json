@@ -47,8 +47,8 @@
   "views": {
     "harness": {
       "audit": {
-        "decided_seq": 48231,
-        "requested_seq": 48229
+        "decided_seq": 2,
+        "requested_seq": 1
       },
       "call": "c41d0e77-5b1a-4a8e-9f63-2b7f1d0a9e45",
       "cancel_cause": null,
@@ -63,21 +63,43 @@
       },
       "decision": "approve",
       "details": {
+        "ask_stats": {
+          "asked": 1,
+          "denied": 0,
+          "window_seconds": 3600
+        },
+        "confirms_session_grants": true,
+        "envelope_mode": "auto",
         "reasons": [
-          "needs_confirmation"
+          {
+            "code": "needs_confirmation",
+            "message": "github.com:443 is not on the allowlist"
+          }
+        ],
+        "session_origin": {
+          "origin": "interactive"
+        },
+        "taint_dropped": 2,
+        "taint_sources": [
+          {
+            "at": "2026-12-03T15:01:12Z",
+            "call": "a1d0e77c-5b1a-4a8e-9f63-2b7f1d0a9e45",
+            "kind": "web",
+            "reference": "https://example.com/post"
+          }
         ]
       },
-      "digest": "9999999999999999999999999999999999999999999999999999999999999999",
+      "digest": "afd7fa5912c718c5823a1e89bc12f3054425e5d0e8b929f2b5474b5c93352683",
       "digest_kind": "call_subject",
       "expires_at": "2026-12-03T15:22:11Z",
       "generation": 17,
-      "id": "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11",
+      "id": "<id>",
       "kind": "call",
       "note": "looks right",
       "reason_codes": [
         "needs_confirmation"
       ],
-      "rev": 52,
+      "rev": 2,
       "risk": "l3_external_side_effect",
       "scope": "once",
       "scopes": [
@@ -88,17 +110,46 @@
       "subject": {
         "actions": [
           {
+            "args": [
+              "push",
+              "origin",
+              "main"
+            ],
+            "cwd": "/workspace/repo",
+            "env": {
+              "mode": "minimal"
+            },
             "kind": "execute",
-            "program": "/usr/bin/git"
+            "limits": {
+              "cpu_seconds": null,
+              "max_processes": null,
+              "memory_bytes": null,
+              "output_bytes": 1048576,
+              "wall_seconds": 120
+            },
+            "network": "allowlist",
+            "program": "/usr/bin/git",
+            "write_roots": []
           },
           {
-            "kind": "network_request"
-          },
-          {
-            "kind": "execute"
+            "host": "github.com",
+            "kind": "network_request",
+            "port": 443
           }
         ],
-        "session": "7979a783-3202-4c37-81e0-5504bb5f6049"
+        "call": "c41d0e77-5b1a-4a8e-9f63-2b7f1d0a9e45",
+        "change_digest": null,
+        "envelope": "e2a9c3f0-1b2c-4d5e-8f60-718293a4b5c6",
+        "generation": 17,
+        "input_digest": "5555555555555555555555555555555555555555555555555555555555555555",
+        "offered_grants": [],
+        "posture_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "reason_codes": [
+          "needs_confirmation"
+        ],
+        "session": "7979a783-3202-4c37-81e0-5504bb5f6049",
+        "tainted": true,
+        "tool": "bash"
       },
       "summary": "git push origin main",
       "tainted": true
@@ -109,8 +160,8 @@
         "network_request"
       ],
       "audit": {
-        "decided_seq": 48231,
-        "requested_seq": 48229
+        "decided_seq": 2,
+        "requested_seq": 1
       },
       "call": "c41d0e77-5b1a-4a8e-9f63-2b7f1d0a9e45",
       "cancel_cause": null,
@@ -123,16 +174,16 @@
         "surface": "cli"
       },
       "decision": "approve",
-      "digest": "9999999999999999999999999999999999999999999999999999999999999999",
+      "digest": "afd7fa5912c718c5823a1e89bc12f3054425e5d0e8b929f2b5474b5c93352683",
       "digest_kind": "call_subject",
       "expires_at": "2026-12-03T15:22:11Z",
       "generation": 17,
-      "id": "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11",
+      "id": "<id>",
       "kind": "call",
       "reason_codes": [
         "needs_confirmation"
       ],
-      "rev": 52,
+      "rev": 2,
       "risk": "l3_external_side_effect",
       "scope": "once",
       "scopes": [
@@ -145,8 +196,8 @@
     },
     "operator": {
       "audit": {
-        "decided_seq": 48231,
-        "requested_seq": 48229
+        "decided_seq": 2,
+        "requested_seq": 1
       },
       "call": "c41d0e77-5b1a-4a8e-9f63-2b7f1d0a9e45",
       "cancel_cause": null,
@@ -163,21 +214,43 @@
       },
       "decision": "approve",
       "details": {
+        "ask_stats": {
+          "asked": 1,
+          "denied": 0,
+          "window_seconds": 3600
+        },
+        "confirms_session_grants": true,
+        "envelope_mode": "auto",
         "reasons": [
-          "needs_confirmation"
+          {
+            "code": "needs_confirmation",
+            "message": "github.com:443 is not on the allowlist"
+          }
+        ],
+        "session_origin": {
+          "origin": "interactive"
+        },
+        "taint_dropped": 2,
+        "taint_sources": [
+          {
+            "at": "2026-12-03T15:01:12Z",
+            "call": "a1d0e77c-5b1a-4a8e-9f63-2b7f1d0a9e45",
+            "kind": "web",
+            "reference": "https://example.com/post"
+          }
         ]
       },
-      "digest": "9999999999999999999999999999999999999999999999999999999999999999",
+      "digest": "afd7fa5912c718c5823a1e89bc12f3054425e5d0e8b929f2b5474b5c93352683",
       "digest_kind": "call_subject",
       "expires_at": "2026-12-03T15:22:11Z",
       "generation": 17,
-      "id": "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11",
+      "id": "<id>",
       "kind": "call",
       "note": "looks right",
       "reason_codes": [
         "needs_confirmation"
       ],
-      "rev": 52,
+      "rev": 2,
       "risk": "l3_external_side_effect",
       "scope": "once",
       "scopes": [
@@ -188,17 +261,46 @@
       "subject": {
         "actions": [
           {
+            "args": [
+              "push",
+              "origin",
+              "main"
+            ],
+            "cwd": "/workspace/repo",
+            "env": {
+              "mode": "minimal"
+            },
             "kind": "execute",
-            "program": "/usr/bin/git"
+            "limits": {
+              "cpu_seconds": null,
+              "max_processes": null,
+              "memory_bytes": null,
+              "output_bytes": 1048576,
+              "wall_seconds": 120
+            },
+            "network": "allowlist",
+            "program": "/usr/bin/git",
+            "write_roots": []
           },
           {
-            "kind": "network_request"
-          },
-          {
-            "kind": "execute"
+            "host": "github.com",
+            "kind": "network_request",
+            "port": 443
           }
         ],
-        "session": "7979a783-3202-4c37-81e0-5504bb5f6049"
+        "call": "c41d0e77-5b1a-4a8e-9f63-2b7f1d0a9e45",
+        "change_digest": null,
+        "envelope": "e2a9c3f0-1b2c-4d5e-8f60-718293a4b5c6",
+        "generation": 17,
+        "input_digest": "5555555555555555555555555555555555555555555555555555555555555555",
+        "offered_grants": [],
+        "posture_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "reason_codes": [
+          "needs_confirmation"
+        ],
+        "session": "7979a783-3202-4c37-81e0-5504bb5f6049",
+        "tainted": true,
+        "tool": "bash"
       },
       "summary": "git push origin main",
       "tainted": true
@@ -209,8 +311,8 @@
         "network_request"
       ],
       "audit": {
-        "decided_seq": 48231,
-        "requested_seq": 48229
+        "decided_seq": 2,
+        "requested_seq": 1
       },
       "call": "c41d0e77-5b1a-4a8e-9f63-2b7f1d0a9e45",
       "cancel_cause": null,
@@ -224,16 +326,16 @@
         "surface": "cli"
       },
       "decision": "approve",
-      "digest": "9999999999999999999999999999999999999999999999999999999999999999",
+      "digest": "afd7fa5912c718c5823a1e89bc12f3054425e5d0e8b929f2b5474b5c93352683",
       "digest_kind": "call_subject",
       "expires_at": "2026-12-03T15:22:11Z",
       "generation": 17,
-      "id": "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11",
+      "id": "<id>",
       "kind": "call",
       "reason_codes": [
         "needs_confirmation"
       ],
-      "rev": 52,
+      "rev": 2,
       "risk": "l3_external_side_effect",
       "scope": "once",
       "scopes": [
@@ -253,9 +355,9 @@
       "created_at": "2026-12-03T15:12:11Z",
       "decided_at": "2026-12-03T15:13:02Z",
       "expires_at": "2026-12-03T15:22:11Z",
-      "id": "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11",
+      "id": "<id>",
       "kind": "call",
-      "rev": 52,
+      "rev": 2,
       "risk": "l3_external_side_effect",
       "session": "7979a783",
       "state": "approved",

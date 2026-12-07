@@ -2218,6 +2218,7 @@ fn approval_request(
         details: andromeda_runtime::sessions::CallDetails {
             reasons: vec![],
             taint_sources: vec![],
+            taint_dropped: 0,
             session_origin: andromeda_core::SessionOrigin::Interactive,
             envelope_mode: andromeda_core::PermissionMode::Auto,
             confirms_session_grants: false,
@@ -2225,55 +2226,76 @@ fn approval_request(
     }
 }
 
-/// T04-10 part 2b: what can no longer be decided is caught up with. A
-/// pending item past its time is expired by the minute's maintenance
-/// (`Booted::maintain`); one whose session is not open when the kernel
-/// starts again (it closed while the kernel was down) is cancelled as
-/// `session_closed`.
+/// T04-10 part 2b: what can no longer be decided is caught up with, and
+/// nothing else is. The minute's maintenance (`Booted::maintain`) expires
+/// a pending item past its time and cancels, as `session_closed`, one whose
+/// session is not open (#298 review: not only at the next start); an item
+/// left for the next start (a session closed while the kernel was down) is
+/// cancelled then. An item of a session still open, under the same
+/// generation and posture, outlives both maintenance and a restart (#298
+/// review: a bug there would cancel every approval at every start).
 #[tokio::test]
 async fn approvals_are_caught_up_by_maintenance_and_at_start() {
-    use andromeda_runtime::sessions::Requested;
+    use andromeda_core::{Principal, SessionOrigin};
+    use andromeda_daemon::approvals::State;
+    use andromeda_runtime::sessions::{CreateSession, Requested, SessionView};
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
     let asked = |r: Requested| match r {
         Requested::Asked(id) => id,
         other @ Requested::Refused { .. } => panic!("{other:?}"),
     };
-    let overdue = asked(
-        kernel
-            .approvals
-            .request(
-                approval_request(&kernel, andromeda_core::SessionId::new()),
-                Utc::now() - chrono::TimeDelta::hours(1),
-            )
-            .await
-            .unwrap(),
-    );
-    let orphan = asked(
-        kernel
-            .approvals
-            .request(
-                approval_request(&kernel, andromeda_core::SessionId::new()),
-                Utc::now(),
-            )
-            .await
-            .unwrap(),
-    );
+    let created = kernel
+        .session_service
+        .clone()
+        .unwrap()
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin: SessionOrigin::Interactive,
+                requested_mode: None,
+                client_ref: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let SessionView::Full(view) = created.view else {
+        panic!("not a full view");
+    };
+    let open = view.id;
+    let ask = |session, at| {
+        let (kernel, request) = (&kernel, approval_request(&kernel, session));
+        async move { asked(kernel.approvals.request(request, at).await.unwrap()) }
+    };
+    let overdue = ask(open, Utc::now() - chrono::TimeDelta::hours(1)).await;
+    let orphan = ask(andromeda_core::SessionId::new(), Utc::now()).await;
+    let current = ask(open, Utc::now()).await;
     kernel.maintain(Utc::now()).await;
-    let state = |k: &Booted, id| k.approvals.get(id).unwrap();
+    let item = |k: &Booted, id| k.approvals.get(id).unwrap();
+    assert_eq!(item(&kernel, overdue).state, State::Expired);
+    assert_eq!(item(&kernel, orphan).state, State::Cancelled);
     assert_eq!(
-        state(&kernel, overdue).state,
-        andromeda_daemon::approvals::State::Expired
+        item(&kernel, orphan).cancel_cause.as_deref(),
+        Some("session_closed")
     );
-    assert_eq!(
-        state(&kernel, orphan).state,
-        andromeda_daemon::approvals::State::Pending
-    );
+    assert_eq!(item(&kernel, current).state, State::Pending);
+    // Asked again, the orphan's like is left for the next start.
+    let left = ask(andromeda_core::SessionId::new(), Utc::now()).await;
     kernel.stop("test").await;
 
     let kernel = f.boot().await.unwrap();
-    let item = state(&kernel, orphan);
-    assert_eq!(item.state, andromeda_daemon::approvals::State::Cancelled);
-    assert_eq!(item.cancel_cause.as_deref(), Some("session_closed"));
+    assert_eq!(item(&kernel, left).state, State::Cancelled);
+    assert_eq!(
+        item(&kernel, left).cancel_cause.as_deref(),
+        Some("session_closed")
+    );
+    assert_eq!(
+        item(&kernel, current).state,
+        State::Pending,
+        "its session is open, its generation and posture unchanged"
+    );
+    kernel.maintain(Utc::now()).await;
+    assert_eq!(item(&kernel, current).state, State::Pending);
     kernel.stop("test").await;
 }

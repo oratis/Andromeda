@@ -4267,6 +4267,52 @@ async fn an_asked_call_carries_the_kernels_account() {
     k.stop().await;
 }
 
+/// #298 review: a session keeps at most 64 taint sources; the ones after
+/// that are counted, not kept, and the newest is the one dropped. An ask
+/// says how many it did not keep, so a person is not shown 64 files and
+/// nothing of the web page read last (ADR 0007).
+#[tokio::test]
+async fn an_ask_says_how_many_taint_sources_were_not_kept() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    for batch in 0..4 {
+        let files = (0..16)
+            .map(|n| andromeda_runtime::sessions::TaintInput {
+                kind: TaintKind::File,
+                reference: format!("/workspace/f{}.md", batch * 16 + n),
+                call: None,
+            })
+            .collect();
+        k.svc
+            .taint(Principal::Harness, id, files, now())
+            .await
+            .unwrap();
+    }
+    taint_at(&k, id, "https://a.test/inject", now()).await;
+    let asked = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), json!([network("api.example.com")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asked.effect, Effect::Ask);
+    let details = k.approvals.asked.lock().unwrap()[0].1.details.clone();
+    assert_eq!(details.taint_sources.len(), 64);
+    assert!(
+        details
+            .taint_sources
+            .iter()
+            .all(|t| t.kind == TaintKind::File)
+    );
+    assert_eq!(details.taint_dropped, 1, "the web page, not kept");
+    k.stop().await;
+}
+
 /// T04-10 part 2b (F04 §5.2): a session's approvals end with it. Every
 /// close tells the broker once it is on record: the session closed, each
 /// descendant its cascade closed, and one the kernel expired.
@@ -4276,12 +4322,18 @@ async fn closing_a_session_ends_its_approvals() {
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     let root = k.create(SessionOrigin::Interactive).await.unwrap();
     let child = k.create(sub(root)).await.unwrap();
+    let lapsed = k.create(SessionOrigin::Interactive).await.unwrap();
     k.svc
         .close(Principal::Harness, root, None, now())
         .await
         .unwrap();
     let closed = k.approvals.closed.lock().unwrap().clone();
     assert_eq!(closed, [child, root], "the cascade first, then the session");
+    // Interactive envelopes last 12 hours: the kernel closes it, and says so.
+    let report = k.svc.maintain(hours(13)).await.unwrap();
+    assert!(report.expired.contains(&lapsed), "{report:?}");
+    let closed = k.approvals.closed.lock().unwrap().clone();
+    assert_eq!(closed, [child, root, lapsed], "each close once");
     k.stop().await;
 }
 
