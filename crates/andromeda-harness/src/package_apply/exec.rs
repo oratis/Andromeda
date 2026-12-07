@@ -227,7 +227,7 @@ async fn collect_exec(mut stream: ExecStream) -> RunOutcome {
 mod tests {
     use andromeda_executor::api::{ExitEvent, ExitReason};
     use andromeda_executor::proto::{AptOperation, AptOutcome, IntegrityFinding, PreflightFinding};
-    use andromeda_executor::service::AptDiff;
+    use andromeda_executor::service::{AptDiff, AptPurpose};
     use tokio::sync::mpsc;
 
     use super::super::{FailureReason, classify};
@@ -326,6 +326,7 @@ mod tests {
                 remove: Vec::new(),
                 change: "c".into(),
                 generation: 7,
+                purpose: AptPurpose::Apply,
             },
         };
         let run = apt_run(&job, &config());

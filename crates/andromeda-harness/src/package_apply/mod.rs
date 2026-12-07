@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use andromeda_core::{ChangeId, GenerationId, PackageManager, PackageOp};
 use andromeda_executor::api::{ExitError, ExitReason};
 use andromeda_executor::proto::{AptOperation, AptOutcome, MAX_APT_PACKAGES, debian_package_name};
-use andromeda_executor::service::AptDiff;
+use andromeda_executor::service::{AptDiff, AptPurpose};
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::packages::{PackageDiff, PackageEntry, check_entry, identity, manager_name};
@@ -196,7 +196,8 @@ impl Step {
 pub struct AptJob {
     pub operation: AptOperation,
     /// Empty for `update`; otherwise exactly `approved.install` or
-    /// `approved.remove`.
+    /// `approved.remove`, or, for an undo (`approved.purpose` is `undo`),
+    /// some of `approved.install`.
     pub packages: Vec<String>,
     pub approved: AptDiff,
 }
@@ -671,6 +672,7 @@ impl PackagePlan {
             remove: Self::apt_names(&self.removes),
             change: self.approval.change.to_string(),
             generation: self.approval.generation.get(),
+            purpose: AptPurpose::Apply,
         }
     }
 
@@ -1081,9 +1083,11 @@ pub async fn undo<R: PackageRunner>(report: &ApplyReport, runner: &R) -> UndoRep
             let job = AptJob {
                 operation: AptOperation::Remove,
                 packages: names.clone(),
+                // The change as approved, marked as undone: the audit
+                // record says so, and the executor allows only what the
+                // change installed (#225 NOTE).
                 approved: AptDiff {
-                    install: Vec::new(),
-                    remove: names.clone(),
+                    purpose: AptPurpose::Undo,
                     ..plan.apt_diff()
                 },
             };
