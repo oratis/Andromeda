@@ -563,6 +563,11 @@ FreeBSD 上 `LOCAL_PEERCRED` 能否给出 PID、以及等价的祖先与控制�
 5. 签名批准是否进入 v0.2.0，以及签名端用哪一个（T16 应用、LISA 原生客户端、CLI 软件密钥 `andromeda approvals sign --key-file`）。
 6. Android 上 host 的决定是否强制叠加 BiometricPrompt，以弥补单 UID 的降级。
 7. 重复拒绝冷却的 600 秒与“5 次批准后建议规则”的阈值，需要 M2 用真实会话校准。
+8. **按会话批准让同一会话里其他的批准过时**（#309 评审，T03 §4.9.2）。追加授权的重签换了信封 ID，而摘要包含信封 ID（§5.3）：先前询问、尚未使用的另一项批准
+   得到 `approval_stale`，以 `replaced` 取消并重新询问，与 §3.4 相违；`gate pre` 每遇到一次也算一次重登（§4.1，至多两次）。
+   **已决定（协调会话，2026-12-06）：v0.2.0 接受为已知限制**，摘要绑定的内容不变。条件是重新询问的事项说明原因：调用没变、信封其间只因追加授权而重签时，
+   `approval_stale` 的说明是“another approval in this session changed the session's grants”，判定与新事项的 `details.reasons`（§5.1）都带它（T03-16 已实现）。
+   v0.2 之后的选项：摘要不再绑定信封 ID，只绑定与本次调用相关的授权（bind only the call-relevant grants）。
 
 ## 11. 对共享约定的修改建议
 

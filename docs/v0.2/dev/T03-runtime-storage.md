@@ -997,10 +997,19 @@ LISA 钩子            T04 api            SessionService                    T02 
   否则按占位姿态重签会永久收窄会话的模式（之后的重签从不放宽），还会把姿态变化并进 `approval_grants`（#309 评审）。
 - **已知限制：按会话批准会让同一会话里其他的批准过时**（#309 评审）。追加授权的重签换了信封 ID，而审批摘要包含信封 ID（F04 §5.3）：
   同一会话里先前询问、尚未使用的另一项批准在此之后得到 `approval_stale`，以 `replaced` 取消并重新询问。代际变化的重签本来也会这样，但很少见；
-  这个在交互中每次用会话范围都会发生，与 F04 §3.4（审批疲劳）相违。要保留这些事项，需要改摘要绑定的内容（F04 §5.3、T02），留待协调。
+  这个在交互中每次用会话范围都会发生，与 F04 §3.4（审批疲劳）相违。
+  **已决定（协调会话，2026-12-06）：v0.2.0 接受这一限制**，摘要绑定的内容（F04 §5.3、T02）不变，锁定它的测试保留；条件是重新询问的事项说明原因（下一条）。
+  v0.2 之后的选项：摘要不再绑定信封 ID，只绑定与本次调用相关的授权（bind only the call-relevant grants），追加与本调用无关的授权就不会让它过时（F04 §10 第 8 条）。
+- **重新询问时说明原因**（上一条的条件）：调用没变（`request_digest` 与上次判定时相同），而上次判定时的信封此后只被 `approval_grants` 重签替换过时，
+  `approval_stale` 的说明是“another approval in this session changed the session's grants”，判定与新事项的 `details.reasons`（F04 §5.1）都带它；
+  原因码不变，`gate pre` 仍据它重登（F04 §4.1）。调用变了、或其间有代际或姿态重签（它们本身也让批准过时）时，仍是 T02 的“the call changed since it was approved”。
+  为此 `CallEntry` 另记判定时的信封 ID，会话状态另记上次代际或姿态重签以来被 `approval_grants` 重签替换掉的信封（`replaced_for_grants`，代际或姿态重签时清空）。
+  两者都由日志折叠得出（日志记录不变），存进检查点；旧检查点里没有，缺省为空，只少了这句说明。
 - **测试**：`an_approval_for_the_session_adds_its_grants`、`an_approval_used_before_a_stop_is_settled_at_start`；#309 评审补了
   `grants_owed_at_start_are_added_under_the_sessions_own_posture`（启动时姿态不同、授权还没加上）、`grants_a_refused_reissue_did_not_add_stay_owed`、
-  `a_session_approval_makes_the_sessions_other_approvals_stale`（锁定上面的已知限制）、`a_web_sessions_successor_has_none_of_its_grants`（#205：继任会话只继承污点，不继承授权）。
+  `a_session_approval_makes_the_sessions_other_approvals_stale`（锁定上面的已知限制）、`a_web_sessions_successor_has_none_of_its_grants`（#205：继任会话只继承污点，不继承授权）；
+  说明原因的 `an_approval_a_session_approval_made_stale_is_asked_again_saying_why`（已批准与仍待定的两种，判定与新事项的 `details`）与
+  `an_approval_stale_for_another_reason_says_the_call_changed`（调用变了；授权之后又有代际重签）。
 
 第 ⑦ 步在落盘应答之前更新内存是安全的：写者按入队顺序写，同一会话的后续请求看到的状态，崩溃时会与之一起丢失或一起保留。
 写入失败时写者进入失败态、拒绝全部后续写入（§4.10），并把失败事务连同排在它后面已应答的 `Batched` 记录一起截掉；探测成功后写者会在进程内恢复，

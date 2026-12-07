@@ -174,6 +174,10 @@ pub struct CreateSession {
 /// still counts as work in flight for the idle close.
 pub const EXEC_OUTCOME_GRACE_SECONDS: i64 = 60;
 
+/// What `approval_stale` says when another approval's grants for the
+/// session, not the call, made the approval stale (T03 §4.9.2).
+const GRANTS_CHANGED: &str = "another approval in this session changed the session's grants";
+
 /// [`SessionService::judge_change`]'s answer.
 #[derive(Debug, Clone)]
 pub struct ChangeJudgement {
@@ -2878,7 +2882,17 @@ impl SessionService {
             facts.as_ref(),
             now,
         );
-        let verdict = evaluate(&snap.rules, &state.envelope, &req, &ectx);
+        let mut verdict = evaluate(&snap.rules, &state.envelope, &req, &ectx);
+        // The call is unchanged and only another approval's grants for the
+        // session replaced the envelope its approval was asked under: the
+        // new item says so (T03 §4.9.2, a known limit of v0.2.0).
+        if Self::stale_for_grants(state, req.call, &digest) {
+            for r in &mut verdict.reasons {
+                if r.code == ReasonCode::ApprovalStale.as_str() {
+                    GRANTS_CHANGED.clone_into(&mut r.message);
+                }
+            }
+        }
         let approved = verdict.effect == Effect::Allow
             && verdict
                 .reasons
@@ -2946,6 +2960,19 @@ impl SessionService {
                 .await;
         }
         Ok(decision)
+    }
+
+    /// The call's earlier decision was for this same request, under an
+    /// envelope replaced since only by `approval_grants` re-issues: an
+    /// approval asked then is stale because another approval added the
+    /// session's grants, not because the call changed.
+    fn stale_for_grants(state: &SessionState, call: CallId, digest: &str) -> bool {
+        state.recent.get(call).is_some_and(|prior| {
+            prior.request_digest == digest
+                && prior
+                    .envelope
+                    .is_some_and(|e| state.replaced_for_grants.contains(&e))
+        })
     }
 
     /// What the approval `id` would add for the rest of the session: the

@@ -5162,11 +5162,12 @@ async fn grants_a_refused_reissue_did_not_add_stay_owed() {
     k.stop().await;
 }
 
-/// Review of #309, a known limit (T03 §4.9.2 现状): adding a session
-/// approval's grants re-issues the envelope, and every approval's digest
-/// names the envelope (F04 §5.3). Another approval of the same session,
-/// asked before it, is stale after it: its call is asked again with a
-/// new item (`approval_stale`).
+/// Review of #309, a known limit accepted for v0.2.0 (the coordinator,
+/// 2026-12-06; T03 §4.9.2 现状): adding a session approval's grants
+/// re-issues the envelope, and every approval's digest names the envelope
+/// (F04 §5.3). Another approval of the same session, asked before it, is
+/// stale after it: its call is asked again with a new item
+/// (`approval_stale`).
 #[tokio::test]
 async fn a_session_approval_makes_the_sessions_other_approvals_stale() {
     let vol = Volume::new();
@@ -5197,6 +5198,178 @@ async fn a_session_approval_makes_the_sessions_other_approvals_stale() {
     );
     assert_ne!(again.approval, Some(first_b));
     assert_eq!(k.approvals.asked(), 3);
+    k.stop().await;
+}
+
+/// What `approval_stale` says when a session approval, not the call,
+/// made an approval stale (T03 §4.9.2).
+const GRANTS_CHANGED: &str = "another approval in this session changed the session's grants";
+/// What it says otherwise (T02).
+const CALL_CHANGED: &str = "the call changed since it was approved";
+
+/// The messages of a decision's `approval_stale` reasons.
+fn stale_messages(d: &andromeda_core::Decision) -> Vec<String> {
+    d.reasons
+        .iter()
+        .filter(|r| r.code == "approval_stale")
+        .map(|r| r.message.clone())
+        .collect()
+}
+
+/// The coordinator's condition for accepting the limit above for v0.2.0
+/// (2026-12-06, T03 §4.9.2): the item asked again says why. A call asked
+/// before another call's approval for the session was used, and sent
+/// again unchanged, is asked again with `approval_stale` saying another
+/// approval in this session changed the session's grants: in its
+/// decision and in the new item's details (F04 §5.1), whether its own
+/// approval was approved or still pending. Approved, the new item allows
+/// the call.
+#[tokio::test]
+async fn an_approval_a_session_approval_made_stale_is_asked_again_saying_why() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let ask = |call, host: &str| {
+        k.svc.authorize(
+            Principal::Harness,
+            id,
+            request(call, json!([network(host)])),
+            now(),
+        )
+    };
+    // One approved for the session; one approved once and one still
+    // pending, both asked before the first is used.
+    let (granting, approved, pending) = (CallId::new(), CallId::new(), CallId::new());
+    let for_session = ask(granting, "a.example.com")
+        .await
+        .unwrap()
+        .approval
+        .unwrap();
+    let first_approved = ask(approved, "b.example.com")
+        .await
+        .unwrap()
+        .approval
+        .unwrap();
+    let first_pending = ask(pending, "c.example.com")
+        .await
+        .unwrap()
+        .approval
+        .unwrap();
+    k.approvals.decide(for_session, ApprovalStatus::Approved);
+    k.approvals
+        .session_scoped
+        .lock()
+        .unwrap()
+        .insert(for_session);
+    k.approvals.decide(first_approved, ApprovalStatus::Approved);
+    assert_eq!(
+        ask(granting, "a.example.com").await.unwrap().effect,
+        Effect::Allow
+    );
+    let audit = resigned(&k, &vol, id).await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["data"]["reason"], "approval_grants");
+
+    for (call, host, first) in [
+        (approved, "b.example.com", first_approved),
+        (pending, "c.example.com", first_pending),
+    ] {
+        let again = ask(call, host).await.unwrap();
+        assert_eq!(again.effect, Effect::Ask, "{:?}", again.reasons);
+        assert_eq!(stale_messages(&again), [GRANTS_CHANGED]);
+        let item = again.approval.unwrap();
+        assert_ne!(item, first);
+        let asked = k.approvals.asked.lock().unwrap();
+        let (last, req) = asked.last().unwrap();
+        assert_eq!(*last, item);
+        assert_eq!(req.call, call);
+        assert_eq!(req.details.reasons, again.reasons);
+        assert!(
+            req.details
+                .reasons
+                .iter()
+                .any(|r| r.code == "approval_stale" && r.message == GRANTS_CHANGED),
+            "{:?}",
+            req.details.reasons
+        );
+    }
+    assert_eq!(k.approvals.asked(), 5);
+
+    let item = ask(approved, "b.example.com")
+        .await
+        .unwrap()
+        .approval
+        .unwrap();
+    k.approvals.decide(item, ApprovalStatus::Approved);
+    let d = ask(approved, "b.example.com").await.unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    k.stop().await;
+}
+
+/// The other side: `approval_stale` says the call changed when it did,
+/// even after a session approval's grants were added, and when a
+/// generation change re-issued the envelope after them.
+#[tokio::test]
+async fn an_approval_stale_for_another_reason_says_the_call_changed() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let ask = |call, host: &str| {
+        k.svc.authorize(
+            Principal::Harness,
+            id,
+            request(call, json!([network(host)])),
+            now(),
+        )
+    };
+    // One for the session, and two asked before it is used.
+    let (grants, changed, regenerated) = (CallId::new(), CallId::new(), CallId::new());
+    let for_session = ask(grants, "a.example.com")
+        .await
+        .unwrap()
+        .approval
+        .unwrap();
+    let first = ask(changed, "b.example.com")
+        .await
+        .unwrap()
+        .approval
+        .unwrap();
+    let other = ask(regenerated, "c.example.com")
+        .await
+        .unwrap()
+        .approval
+        .unwrap();
+    k.approvals.decide(for_session, ApprovalStatus::Approved);
+    k.approvals
+        .session_scoped
+        .lock()
+        .unwrap()
+        .insert(for_session);
+    k.approvals.decide(first, ApprovalStatus::Approved);
+    k.approvals.decide(other, ApprovalStatus::Approved);
+    assert_eq!(
+        ask(grants, "a.example.com").await.unwrap().effect,
+        Effect::Allow
+    );
+    assert_eq!(resigned(&k, &vol, id).await.len(), 1);
+
+    // The same call, another host.
+    let d = ask(changed, "d.example.com").await.unwrap();
+    assert_eq!(d.effect, Effect::Ask, "{:?}", d.reasons);
+    assert_eq!(stale_messages(&d), [CALL_CHANGED]);
+
+    // Unchanged, but the generation changed after the grants were added.
+    k.ctx.change(|s| s.generation = generation(2));
+    let d = ask(regenerated, "c.example.com").await.unwrap();
+    assert_eq!(d.effect, Effect::Ask, "{:?}", d.reasons);
+    let audit = resigned(&k, &vol, id).await;
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[1]["data"]["reason"], "generation");
+    assert_eq!(stale_messages(&d), [CALL_CHANGED]);
+    {
+        let asked = k.approvals.asked.lock().unwrap();
+        assert_eq!(asked.last().unwrap().1.details.reasons, d.reasons);
+    }
     k.stop().await;
 }
 
