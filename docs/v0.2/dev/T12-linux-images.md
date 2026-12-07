@@ -368,7 +368,7 @@ exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.j
 `/usr/lib/andromeda/**` 整体属于 Ring 0（T08 §4.2），Node 与 LISA 的升级只能换镜像，与 03 §2.5 一致。
 内置 Node 的全局配置 `/usr/lib/andromeda/node/etc/npmrc`（来自 `config/npmrc`）把全局前缀设为 `${HOME}/.npm-global`，
 所以 `agent` 的 `npm i -g` 落在 `${agent_home}/.npm-global`，不再去写只读的 `/usr/lib/andromeda/node`（#167 review：此前没有任何地方设置前缀，
-`npm i -g` 以 `EACCES` 失败）。agent 的用户级 npm、pip、cargo 安装都落在 `${agent_home}` 下（T06 §4.2 的 `package-install` 档位、§4.12.4 的 `PATH`）。
+`npm i -g` 以 `EACCES` 失败）。agent 的用户级 npm、pip、cargo 安装都落在 `${agent_home}` 下（T06 §4.2 的 `package-install` 档位、§4.12.4 的 `PATH`）。v0.2 的 `cli` 镜像只带 npm（随 Node）；pip 与 cargo 不在镜像里，用前先经一次 apt 变更装上 `python3-pip` 或 `cargo`，在那之前写了它们的变更在校验时以 `manager_unavailable` 拒绝（T08 §4.7 V11，协调方 2026-12-06）。
 Debian 的 `/etc/profile` 会为非 root 的登录 shell 重置 `PATH`，而复合命令以 `bash -lc` 运行（T11 §4.8.1）；
 `/etc/profile.d/andromeda-user-bin.sh`（来自 `config/andromeda-user-bin.sh`）把 `~/.local/bin`、`~/.npm-global/bin`、`~/.cargo/bin`
 按 T06 最小环境的顺序放回 `PATH` 前面。两者由 `test_linux_image.py` 检查：安装位置、前缀，以及以非 root 身份执行片段后的 `PATH` 与执行器的一致。
@@ -442,7 +442,7 @@ docker exec -it andromeda andromeda setup
 
 Kubernetes 的要点：`terminationGracePeriodSeconds: 45`；`runAsUser: 0`（`andromeda-init` 必须是 root）；
 **不要设 `fsGroup`**（它会递归改写状态卷的属主，破坏 `kernel/` 的 0700）；`readOnlyRootFilesystem: false`（§4.12 的 apt 包在启动时装进根文件系统）；
-`allowPrivilegeEscalation: false` 可以用（no_new_privs 不妨碍 root 向下降权，与 T06 是否冲突待核实）；存活探针 `exec: ["/usr/bin/andromeda", "--quiet", "whoami"]`；镜像按 digest 引用。
+`allowPrivilegeEscalation: false` 可以用（no_new_privs 不妨碍 root 向下降权，与 T06 是否冲突待核实），但设了它时 `kubectl exec` 进来的进程也带 `no_new_privs`，从那里来的批准一律被来源检查拒绝（F04 §6.2.2 第 4 条 (a)）；存活探针 `exec: ["/usr/bin/andromeda", "--quiet", "whoami"]`；镜像按 digest 引用。
 
 ### 4.7 多架构构建
 
@@ -1161,7 +1161,6 @@ ANDROMEDA_VM_E2E_OK
 | 缺口 | 所属 | 现在镜像里是什么 |
 |---|---|---|
 | `/usr/bin/andromeda-init` | T04-7 | 没有该文件；不放占位程序 |
-| `/usr/lib/andromeda/defaults/harness/**`（`crates/andromeda-harness/defaults/`） | T08-1 | 只有 T02 的五个出厂策略文件（`defaults/harness/policy/`） |
 | `andromeda lisa-shim` 子命令 | T11-9 | 七个垫片已装，调用时以用法错误退出（失败即拒绝，不会落到真实程序） |
 | `andromeda completions`（bash、zsh、fish） | T10-19 | 没有补全文件 |
 

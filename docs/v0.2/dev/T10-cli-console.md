@@ -359,6 +359,7 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   全部失败 → `fail`，部分失败或尚未探测 → `warn`（F06 写“没有任何 ok 的服务商”为 `fail`；全都尚未探测时这里是 `warn`）；`approval_provenance` 读 `/proc/self/mountinfo`，`/proc` 以 `hidepid`（非 0）挂载时 `fail`，没有 `/proc`（macOS）时 `skip`；
   `cli_path` 的期望路径取自安装布局（`Paths::bin(Andromeda)`）；离线信息与 `cli_path` 用安装布局的缺省路径，不读部署配置的 `[paths]` 覆盖。
 - **未实现**：`--probe`（T07 的探测需要守护进程才有的上下文：特权助手的沙箱事实与部署姿态，待 `GET /v2/posture` 的 `report` 接入后由它给出；随 T07-10 之后的 T10-6 后续）与 `--footprint`（M2，F06 §3.10），`hardware probe` 暂留。
+  `approval_provenance` 还不读 `/proc/self/status` 的 `NoNewPrivs`：为 1 时（操作员环境设了 no-new-privileges）应判失败，因为从这里来的批准都会被内核的来源检查拒绝（F06 §3.1，F04 §6.2.2 第 4 条 (a)；#287 复审后加，T10-6 的后续）。
 - 测试：`tests/doctor.rs`（真实二进制 + UNIX socket 上的模拟 `andromedad`：健康、今天的 `andromedad`、失败、姿态降级与撤回、401、其他主体、守护进程各处字符串的净化、离线），
   单元测试覆盖每项的判定（T07 §4.10 每一行失败条件各一例）。容器启动测试的 `DOCTOR` 随本项改为硬检查（T12 §6.2）。
 

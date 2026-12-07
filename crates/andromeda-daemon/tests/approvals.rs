@@ -1083,6 +1083,8 @@ async fn an_approval_that_waited_out_a_stop_is_refused() {
 struct CallDetailsJson {
     reasons: Vec<andromeda_core::Reason>,
     taint_sources: Vec<andromeda_core::TaintSource>,
+    #[serde(default)]
+    taint_dropped: u64,
     session_origin: andromeda_core::SessionOrigin,
     envelope_mode: andromeda_core::PermissionMode,
 }
@@ -1092,6 +1094,7 @@ impl CallDetailsJson {
         andromeda_runtime::sessions::CallDetails {
             reasons: self.reasons,
             taint_sources: self.taint_sources,
+            taint_dropped: self.taint_dropped,
             session_origin: self.session_origin,
             envelope_mode: self.envelope_mode,
             confirms_session_grants: false,
@@ -1157,9 +1160,127 @@ async fn an_item_carries_the_kernels_account() {
     let short: String = id.to_string().chars().take(8).collect();
     assert_eq!(
         record.summary,
-        format!("{short} execute: git push origin main")
+        format!("{short} execute: /usr/bin/git push origin main")
     );
     assert_eq!(record.data["taint_kinds"], json!(["web", "file"]));
+    assert_eq!(d["taint_dropped"], 0);
+    assert_eq!(record.data["taint_dropped"], 0);
+}
+
+/// #298 review: a session keeps 64 taint sources and only counts the rest
+/// (the newest). The item says how many were not kept, and the audit
+/// record's kinds end with `unknown` for them: 64 files and a web page
+/// read last is never recorded as `["file"]` alone (ADR 0007).
+#[tokio::test]
+async fn taint_sources_not_kept_are_counted_not_left_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let mut req = request(SessionId::new(), CallId::new(), &["push"], true);
+    req.details.taint_sources = (0..64)
+        .map(|n| {
+            let file = format!("/workspace/f{n}.md");
+            let source = json!({"kind": "file", "reference": file, "call": null,
+                                "at": "2026-12-03T15:01:12Z"});
+            serde_json::from_value(source).unwrap()
+        })
+        .collect();
+    req.details.taint_dropped = 1;
+    let id = asked(b.request(req, now()).await.unwrap());
+    let d = b.get(id).unwrap().details;
+    assert_eq!(d["taint_sources"].as_array().unwrap().len(), 64);
+    assert_eq!(d["taint_dropped"], 1);
+    let record = audit.records.lock().unwrap().last().unwrap().clone();
+    assert_eq!(record.data["taint_kinds"], json!(["file", "unknown"]));
+    assert_eq!(record.data["taint_dropped"], 1);
+}
+
+/// #298 review: `approval.requested` says what is asked, in the kernel's
+/// words, and cannot be made to say something else: the program's full
+/// path, the host without an invented port, each kind's own target, an
+/// explicit `…` where it is cut, and nothing that hides or reorders text.
+#[tokio::test]
+async fn the_requested_summary_says_what_is_asked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let execute = |program: &str, args: &[String]| {
+        json!({"kind":"execute","program":program,"args":args,
+            "cwd":"/workspace/repo","env":{"mode":"minimal"},"network":"allowlist","write_roots":[],
+            "limits":{"wall_seconds":120,"cpu_seconds":null,"memory_bytes":null,"max_processes":null,
+                      "output_bytes":1_048_576}})
+    };
+    let long = "a".repeat(200);
+    let cases = [
+        (
+            vec![execute(
+                "/workspace/.bin/git",
+                &["push".into(), "origin".into()],
+            )],
+            "execute: /workspace/.bin/git push origin".to_owned(),
+        ),
+        (
+            vec![json!({"kind": "network_request", "host": "example.com", "port": null})],
+            "network_request: example.com".to_owned(),
+        ),
+        (
+            vec![json!({"kind": "network_request", "host": "example.com", "port": 8443})],
+            "network_request: example.com:8443".to_owned(),
+        ),
+        (
+            vec![json!({"kind": "delete_file", "path": "/workspace/.env"})],
+            "delete_file: /workspace/.env".to_owned(),
+        ),
+        (
+            vec![
+                json!({"kind": "move_file", "source": "/workspace/a", "destination": "/workspace/b"}),
+            ],
+            "move_file: /workspace/a -> /workspace/b".to_owned(),
+        ),
+        (
+            vec![
+                json!({"kind": "package_change", "manager": "apt", "operation": "install",
+                        "packages": ["curl", "jq"]}),
+            ],
+            "package_change: apt install curl jq".to_owned(),
+        ),
+        (
+            vec![execute(
+                "/usr/bin/cp",
+                &[
+                    "\u{202e}gnp.exe".into(),
+                    "zero\u{200b}width\u{1b}[2J".into(),
+                ],
+            )],
+            "execute: /usr/bin/cp \\u{202e}gnp.exe zero\\u{200b}width\\u{1b}[2J".to_owned(),
+        ),
+        (
+            vec![
+                json!({"kind": "read_file", "path": "/workspace/a"}),
+                json!({"kind": "network_request", "host": "example.com", "port": 443}),
+            ],
+            "read_file: /workspace/a (+1 more)".to_owned(),
+        ),
+        (
+            vec![execute("/usr/bin/echo", std::slice::from_ref(&long))],
+            format!(
+                "execute: /usr/bin/echo {}…",
+                &long[..120 - "/usr/bin/echo ".len()]
+            ),
+        ),
+    ];
+    for (actions, said) in cases {
+        let mut req = request(SessionId::new(), CallId::new(), &[], false);
+        req.subject.actions = actions
+            .into_iter()
+            .map(|a| serde_json::from_value(a).unwrap())
+            .collect();
+        req.digest = approval_digest(&req.subject);
+        let id = asked(b.request(req, now()).await.unwrap());
+        let short: String = id.to_string().chars().take(8).collect();
+        let record = audit.records.lock().unwrap().last().unwrap().clone();
+        assert_eq!(record.summary, format!("{short} {said}"));
+    }
 }
 
 /// T04-10 part 2b (F04 §5.1): at start, what can never be decided or used
@@ -1260,4 +1381,100 @@ async fn session_scope_and_unused_approvals_are_reported() {
     b.consume(once).await.unwrap();
     assert_eq!(b.approved_unused(), [(session, s, c1)]);
     assert!(!b.for_session(ApprovalId::new()));
+}
+
+/// #298 review: cleaning up twice changes nothing the second time and
+/// records nothing more. Each item that ends gets one record: expired once,
+/// cancelled once, however often expiry, the session's close and the
+/// catch-up run.
+#[tokio::test]
+async fn cleanups_record_each_change_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let (open, closed) = (SessionId::new(), SessionId::new());
+    let overdue = asked(
+        b.request(
+            request(open, CallId::new(), &["a"], false),
+            now() - TimeDelta::hours(1),
+        )
+        .await
+        .unwrap(),
+    );
+    let of_closed = asked(
+        b.request(request(closed, CallId::new(), &["b"], false), now())
+            .await
+            .unwrap(),
+    );
+    let current = asked(
+        b.request(request(open, CallId::new(), &["c"], false), now())
+            .await
+            .unwrap(),
+    );
+    let generation = serde_json::from_value(json!(17)).unwrap();
+    for round in 0..2 {
+        let expired = b.expire(now(), false).await.unwrap();
+        let cancelled = b.cancel_session(closed, now()).await.unwrap();
+        let stale = b
+            .cancel_stale(|s| s == open, generation, &"a".repeat(64), now())
+            .await
+            .unwrap();
+        if round == 0 {
+            assert_eq!((expired, cancelled), (vec![overdue], vec![of_closed]));
+        } else {
+            assert_eq!((expired, cancelled), (vec![], vec![]), "nothing left");
+        }
+        assert_eq!(stale, vec![]);
+    }
+    let count = |kind| audit.kinds().iter().filter(|k| **k == kind).count();
+    assert_eq!(count("approval.expired"), 1);
+    assert_eq!(count("approval.cancelled"), 1);
+    assert_eq!(b.get(current).unwrap().state, State::Pending);
+}
+
+/// #298 review: a decision and the expiry racing for the same item make
+/// one change and one record. Either the decision lands while the item is
+/// still in time (`approval.decided`, and expiry finds nothing), or the
+/// expiry does (`approval.expired`, and the decision is refused as
+/// `expired`); never both, never neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_racing_expiry_is_recorded_once() {
+    for _ in 0..50 {
+        let tmp = tempfile::tempdir().unwrap();
+        let audit = Arc::new(Audit::default());
+        let b = broker(tmp.path(), &audit).await;
+        let id = asked(
+            b.request(
+                request(SessionId::new(), CallId::new(), &["a"], false),
+                now(),
+            )
+            .await
+            .unwrap(),
+        );
+        let item = b.get(id).unwrap();
+        let (deciding, expiring) = (b.clone(), b.clone());
+        let in_time = item.expires_at - TimeDelta::seconds(1);
+        let digest = item.digest.clone();
+        let decided = tokio::spawn(async move {
+            deciding
+                .decide(id, decide(Decision::Approve, &digest, None), in_time)
+                .await
+        });
+        let expired = tokio::spawn(async move { expiring.expire(item.expires_at, false).await });
+        let (decided, expired) = (decided.await.unwrap(), expired.await.unwrap().unwrap());
+        let after: Vec<&str> = audit.kinds().into_iter().skip(1).collect();
+        match decided {
+            Ok(_) => {
+                assert_eq!(after, ["approval.decided"]);
+                assert_eq!(expired, vec![]);
+                assert_eq!(b.get(id).unwrap().state, State::Approved);
+            }
+            Err(e) => {
+                assert!(matches!(e, ApprovalError::NotPending("expired")), "{e:?}");
+                assert_eq!(after, ["approval.expired"]);
+                assert_eq!(expired, vec![id]);
+                assert_eq!(b.get(id).unwrap().state, State::Expired);
+            }
+        }
+    }
 }

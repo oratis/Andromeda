@@ -13,6 +13,7 @@
 //! change kind (with T08-7).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -263,8 +264,13 @@ impl Approval {
     }
 
     /// What the audit record says was asked, rendered by the kernel from
-    /// the subject (F04 §7: `0b6f2c1e execute: git push origin main`), never
-    /// the harness's summary.
+    /// the subject (F04 §5.7: `0b6f2c1e execute: /usr/bin/git push origin
+    /// main`), never the harness's summary. The first action's main target:
+    /// the program's full path and its arguments, the host (and port when
+    /// one is given), the path, the package, the key; at most
+    /// [`SUMMARY_CHARS`] characters and then `…`, so a cut is never hidden;
+    /// controls and characters that hide or reorder text escaped (F04 §3.2
+    /// item 4; #298 review).
     fn rendered(&self) -> String {
         let actions = self
             .subject
@@ -277,39 +283,114 @@ impl Approval {
             return format!("{} {}", self.short(), self.kind);
         };
         let kind = first["kind"].as_str().unwrap_or("action");
-        let what = match kind {
-            "execute" => {
-                let program = first["program"].as_str().unwrap_or("");
-                let name = program.rsplit('/').next().unwrap_or(program);
-                std::iter::once(name)
-                    .chain(
-                        first["args"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str),
-                    )
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }
-            "network_request" => format!(
-                "{}:{}",
-                first["host"].as_str().unwrap_or("?"),
-                first["port"].as_u64().unwrap_or(0)
-            ),
-            other => other.to_owned(),
-        };
-        // One line of printable text, bounded.
-        let mut what: String = what
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .take(120)
-            .collect();
-        if actions.len() > 1 {
-            what = format!("{what} (+{} more)", actions.len() - 1);
+        let what = target(kind, first);
+        let mut line = format!("{} {}", self.short(), shown(kind, SUMMARY_CHARS));
+        if !what.is_empty() {
+            line.push_str(": ");
+            line.push_str(&shown(&what, SUMMARY_CHARS));
         }
-        format!("{} {kind}: {what}", self.short())
+        if actions.len() > 1 {
+            let _ = write!(line, " (+{} more)", actions.len() - 1);
+        }
+        line
     }
+}
+
+/// How much of an action an `approval.requested` summary shows.
+const SUMMARY_CHARS: usize = 120;
+
+/// The main target of one action of a subject, as text (`kind` is its
+/// `kind`): what a person would need to see to know what is asked.
+fn target(kind: &str, action: &Value) -> String {
+    let word = |key: &str| match &action[key] {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    let words = |key: &str| -> Vec<String> {
+        action[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+            .collect()
+    };
+    match kind {
+        "execute" => std::iter::once(word("program"))
+            .chain(words("args"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        "network_request" => match action["port"].as_u64() {
+            Some(port) => format!("{}:{port}", word("host")),
+            None => word("host"),
+        },
+        "move_file" => format!("{} -> {}", word("source"), word("destination")),
+        "package_change" => std::iter::once(word("manager"))
+            .chain(std::iter::once(word("operation")))
+            .chain(words("packages"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        "model_call" => format!("{} {}", word("provider"), word("model")),
+        "system_change" => word("key"),
+        "harness_change" => word("change"),
+        "external_call" => format!("{} {}", word("service"), word("operation")),
+        // inspect, read_file, write_file, create_directory, delete_file,
+        // parse_untrusted_content; reason has nothing more.
+        _ => word("path"),
+    }
+}
+
+/// `text` on one line, at most `max` characters of it, then `…` if there
+/// was more. Controls and characters that hide or reorder text become
+/// visible escapes (`\u{202e}`), counted as the characters they show.
+fn shown(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    for c in text.chars() {
+        let piece = if c.is_control() || hides(c) {
+            format!("\\u{{{:x}}}", u32::from(c))
+        } else {
+            c.to_string()
+        };
+        let n = piece.chars().count();
+        if count + n > max {
+            out.push('…');
+            return out;
+        }
+        count += n;
+        out.push_str(&piece);
+    }
+    out
+}
+
+/// Characters that hide or reorder text (the console's set, T10 §4.4
+/// item 7): bidirectional controls, zero-width and invisible formatting
+/// characters, tag characters, variation selectors, Hangul fillers, line
+/// and paragraph separators.
+fn hides(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x202a..=0x202e
+            | 0x2066..=0x2069
+            | 0x200b..=0x200f
+            | 0x061c
+            | 0x2060..=0x2064
+            | 0xfeff
+            | 0x00ad
+            | 0x180e
+            | 0x034f
+            | 0x17b4
+            | 0x17b5
+            | 0x2028
+            | 0x2029
+            | 0xfe00..=0xfe0f
+            | 0xe0100..=0xe01ef
+            | 0xe0000..=0xe007f
+            | 0x115f
+            | 0x1160
+            | 0x3164
+            | 0xffa0
+    )
 }
 
 /// Why a decision or cancellation was refused (F04 §4.2).
@@ -623,6 +704,7 @@ impl ApprovalBroker {
                 .map(|r| json!({"code": r.code, "message": r.message}))
                 .collect::<Vec<_>>(),
             "taint_sources": d.taint_sources,
+            "taint_dropped": d.taint_dropped,
             "session_origin": d.session_origin,
             "envelope_mode": d.envelope_mode,
             "confirms_session_grants": d.confirms_session_grants,
@@ -743,13 +825,17 @@ impl ApprovalBroker {
         }
         item.details["ask_stats"] =
             json!({"window_seconds": 3600, "asked": asked_hour + 1, "denied": denied_hour});
-        // Each kind once, in the order the sources came.
+        // Each kind once, in the order the sources came; sources the
+        // session did not keep are of a kind no one knows any more, so
+        // they show as `unknown` rather than not at all (#298 review).
+        let taint_dropped = item.details["taint_dropped"].as_u64().unwrap_or(0);
         let mut taint_kinds: Vec<Value> = Vec::new();
         for kind in item.details["taint_sources"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|t| t.get("kind"))
+            .chain((taint_dropped > 0).then_some(&json!("unknown")))
         {
             if !taint_kinds.contains(kind) {
                 taint_kinds.push(kind.clone());
@@ -763,7 +849,8 @@ impl ApprovalBroker {
             summary: item.rendered(),
             data: json!({"approval": item.id, "kind": item.kind, "digest_kind": item.digest_kind,
                          "digest": item.digest, "risk": item.risk, "reason_codes": item.reason_codes,
-                         "tainted": item.tainted, "taint_kinds": taint_kinds, "scopes": item.scopes,
+                         "tainted": item.tainted, "taint_kinds": taint_kinds,
+                         "taint_dropped": taint_dropped, "scopes": item.scopes,
                          "generation": item.generation, "expires_at": item.expires_at}),
         };
         let done = self.commit(item, entry, Seq::Requested).await?;
@@ -1120,10 +1207,7 @@ impl ApprovalPort for ApprovalBroker {
             .is_some_and(|a| a.state == State::Approved && a.scope == Some(Scope::Session))
     }
 
-    /// Set `consumed_at` once (F04 §5.2); idempotent. No audit record of
-    /// its own: `call.authorized` names the approval. Under `writes`, like
-    /// every change: each revision is used once, and a cancellation and a
-    /// consumption never overwrite each other.
+    /// The session's live items are cancelled as `session_closed`.
     fn session_closed(&self, session: SessionId) -> PortFuture<'_, Result<(), String>> {
         Box::pin(async move {
             ApprovalBroker::cancel_session(self, session, Utc::now())
@@ -1132,6 +1216,10 @@ impl ApprovalPort for ApprovalBroker {
         })
     }
 
+    /// Set `consumed_at` once (F04 §5.2); idempotent. No audit record of
+    /// its own: `call.authorized` names the approval. Under `writes`, like
+    /// every change: each revision is used once, and a cancellation and a
+    /// consumption never overwrite each other.
     fn consume(&self, id: ApprovalId) -> PortFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let _w = self.inner.writes.lock().await;
