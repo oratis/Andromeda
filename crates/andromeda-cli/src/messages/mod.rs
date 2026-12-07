@@ -340,6 +340,38 @@ pub(crate) enum RescueMsg {
         count: usize,
     },
     PermsOnline,
+    BackupListed {
+        from: u32,
+        to: u32,
+        migration: String,
+        committed: Option<String>,
+        by: String,
+        files: usize,
+    },
+    BackupUnfinished {
+        from: u32,
+        to: u32,
+        phase: String,
+    },
+    NoBackups,
+    RestorePrompt {
+        version: u32,
+        target: u32,
+    },
+    RestoreNeedsYes,
+    Restored {
+        from: u32,
+        to: u32,
+        undone: usize,
+    },
+    RestoreNext {
+        schema: u32,
+    },
+    RestoreOnline,
+    RestoreFailed {
+        code: String,
+        error: String,
+    },
     Volume {
         version: Option<String>,
         free: Option<u64>,
@@ -1908,6 +1940,15 @@ mod tests {
             RescueMsg::PermsCancelled => "PermsCancelled",
             RescueMsg::PermsApplied { .. } => "PermsApplied",
             RescueMsg::PermsOnline => "PermsOnline",
+            RescueMsg::BackupListed { .. } => "BackupListed",
+            RescueMsg::BackupUnfinished { .. } => "BackupUnfinished",
+            RescueMsg::NoBackups => "NoBackups",
+            RescueMsg::RestorePrompt { .. } => "RestorePrompt",
+            RescueMsg::RestoreNeedsYes => "RestoreNeedsYes",
+            RescueMsg::Restored { .. } => "Restored",
+            RescueMsg::RestoreNext { .. } => "RestoreNext",
+            RescueMsg::RestoreOnline => "RestoreOnline",
+            RescueMsg::RestoreFailed { .. } => "RestoreFailed",
             RescueMsg::Volume { .. } => "Volume",
             RescueMsg::Generations { .. } => "Generations",
             RescueMsg::Stopped { .. } => "Stopped",
@@ -1930,7 +1971,7 @@ mod tests {
         }
     }
 
-    const RESCUE_VARIANTS: usize = 36;
+    const RESCUE_VARIANTS: usize = 45;
 
     #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
     fn rescue_samples() -> Vec<RescueMsg> {
@@ -1989,6 +2030,44 @@ mod tests {
             RescueMsg::PermsCancelled,
             RescueMsg::PermsApplied { count: 3 },
             RescueMsg::PermsOnline,
+            RescueMsg::BackupListed {
+                from: 1,
+                to: 2,
+                migration: text("sessions_v2"),
+                committed: Some(text("2026-12-03 15:02 UTC")),
+                by: text("0.3.0"),
+                files: 12,
+            },
+            RescueMsg::BackupListed {
+                from: 1,
+                to: 2,
+                migration: text("sessions_v2"),
+                committed: None,
+                by: text("0.3.0"),
+                files: 0,
+            },
+            RescueMsg::BackupUnfinished {
+                from: 1,
+                to: 2,
+                phase: text("commit"),
+            },
+            RescueMsg::NoBackups,
+            RescueMsg::RestorePrompt {
+                version: 2,
+                target: 1,
+            },
+            RescueMsg::RestoreNeedsYes,
+            RescueMsg::Restored {
+                from: 2,
+                to: 1,
+                undone: 1,
+            },
+            RescueMsg::RestoreNext { schema: 1 },
+            RescueMsg::RestoreOnline,
+            RescueMsg::RestoreFailed {
+                code: text("restore_refused"),
+                error: text("backup/1/sessions.json does not match its manifest"),
+            },
             RescueMsg::Volume {
                 version: Some(text("2")),
                 free: Some(44_236_340_838),

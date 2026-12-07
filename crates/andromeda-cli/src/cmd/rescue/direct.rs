@@ -452,10 +452,19 @@ pub(super) enum Held {
 
 /// `rescue.invoked`'s `data` (T10 §4.8).
 pub(super) fn invoked_data(action: &str, without_audit: bool) -> Value {
+    invoked_data_with(action, without_audit, &json!({}))
+}
+
+/// [`invoked_data`] with more `args` (a restore's `VERSION` and target).
+pub(super) fn invoked_data_with(action: &str, without_audit: bool, extra: &Value) -> Value {
+    let mut args = json!({"without_audit": without_audit});
+    if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+        args.extend(extra.clone());
+    }
     json!({
         "mode": "direct",
         "action": action,
-        "args": {"without_audit": without_audit},
+        "args": args,
         "uid": rustix::process::getuid().as_raw(),
         "sudo_user": std::env::var("SUDO_USER").ok().map(|user| sanitize_line(&user)),
     })
@@ -498,6 +507,17 @@ fn audited(
     action: &str,
     without_audit: bool,
 ) -> Result<Held, CliError> {
+    audited_with(output, paths, action, without_audit, &json!({}))
+}
+
+/// [`audited`] with more `args` in the record.
+pub(super) fn audited_with(
+    output: Output,
+    paths: &Paths,
+    action: &str,
+    without_audit: bool,
+    extra: &Value,
+) -> Result<Held, CliError> {
     let lock_path = paths.kernel_lock();
     if !lock_path.exists() {
         return Err(failed(
@@ -508,7 +528,7 @@ fn audited(
             },
         ));
     }
-    let data = invoked_data(action, without_audit);
+    let data = invoked_data_with(action, without_audit, extra);
     let error = match append_invoked(paths, action, &data) {
         Ok(audit) => return Ok(Held::Audit { _audit: audit }),
         Err(AuditError::Io { source, .. }) if source.kind() == std::io::ErrorKind::WouldBlock => {

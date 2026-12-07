@@ -28,6 +28,7 @@
 mod direct;
 mod online;
 mod perms;
+mod restore;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -57,6 +58,18 @@ pub(crate) enum RescueCommand {
     /// Put `kernel/`'s owners and modes back to what andromedad accepts
     /// (00 §3.3): lists the changes, then asks (`--yes` skips).
     FixPerms(FixPerms),
+    /// Undo committed migrations down to schema NAME (default VERSION − 1),
+    /// from the pre-migration backup (F07 §4.5; direct mode only).
+    RestoreBackup(RestoreBackup),
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct RestoreBackup {
+    /// The schema to go back to.
+    #[arg(value_name = "NAME")]
+    target: Option<u32>,
+    #[command(flatten)]
+    audited: Audited,
 }
 
 #[derive(Debug, clap::Args)]
@@ -97,6 +110,9 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             RescueCommand::ClearSafeMode(_) => online::clear_safe_mode(context),
             // andromedad running means its own check passed (T10 §4.8).
             RescueCommand::FixPerms(_) => output.line(&Msg::Rescue(RescueMsg::PermsOnline)),
+            RescueCommand::RestoreBackup(_) => {
+                Err(failed(output, exit::CONFLICT, RescueMsg::RestoreOnline))
+            }
             RescueCommand::AuditVerify => {
                 let volume = volume(output)?;
                 become_kernel(output, &volume.account)?;
@@ -139,6 +155,16 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
                 paths,
                 direct::Target::SafeMode,
                 audited.without_audit,
+            )
+        }
+        RescueCommand::RestoreBackup(args) => {
+            drop(lock);
+            restore::restore(
+                output,
+                paths,
+                args.target,
+                args.audited.without_audit,
+                context.yes,
             )
         }
         RescueCommand::FixPerms(_) => unreachable!("handled above"),

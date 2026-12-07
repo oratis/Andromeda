@@ -285,6 +285,16 @@
 [Rescue::PermsCancelled] Nothing was changed.
 [Rescue::PermsApplied] 3 changes made.
 [Rescue::PermsOnline] andromedad is running, so kernel/ passed its own check: nothing to fix while it runs.
+[Rescue::BackupListed] Backup: schema 1 → 2 (sessions_v2), committed 2026-12-03 15:02 UTC, by 0.3.0, 12 files
+[Rescue::BackupListed] Backup: schema 1 → 2 (sessions_v2), committed not yet (unfinished), by 0.3.0, 0 files
+[Rescue::BackupUnfinished] An unfinished migration 1 → 2 (stopped in commit): the undo restores it first
+[Rescue::NoBackups] There is no migration to undo: it was never migrated, or the backup is older than 7 days. Only a `state export` made before the upgrade can help now.
+[Rescue::RestorePrompt] Undo schema 2 back to 1? Type restore to go on: 
+[Rescue::RestoreNeedsYes] Without a terminal, restore-backup needs --yes.
+[Rescue::Restored] Restored: schema 2 → 1 (1 steps undone; what they created is kept in kernel/migrations/undone/).
+[Rescue::RestoreNext] Start with an image that supports schema 1: a newer image migrates again.
+[Rescue::RestoreOnline] restore-backup works only with andromedad stopped (direct mode): stop it, then run it again.
+[Rescue::RestoreFailed] The restore did not happen (restore_refused): backup/1/sessions.json does not match its manifest
 [Rescue::Volume] State volume schema 2 · 41.2 GiB free
 [Rescue::Volume] State volume schema unknown · unknown free
 [Rescue::Generations] Current generation 17 · last known good 15

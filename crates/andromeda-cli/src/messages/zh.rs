@@ -917,6 +917,37 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::PermsOnline => {
             "andromedad 在运行，说明 kernel/ 通过了它自己的检查：运行期间没有要修的。".to_owned()
         }
+        RescueMsg::BackupListed {
+            from,
+            to,
+            migration,
+            committed,
+            by,
+            files,
+        } => format!(
+            "备份：schema {from} → {to}（{migration}），提交于 {}，由 {by} 创建，{files} 个文件",
+            committed.as_deref().unwrap_or("尚未提交（未完成）")
+        ),
+        RescueMsg::BackupUnfinished { from, to, phase } => {
+            format!("有一次未完成的迁移 {from} → {to}（停在 {phase}）：撤销会先还原它")
+        }
+        RescueMsg::NoBackups => "没有可撤销的迁移：从未迁移过，或备份已超过 7 天。现在只能用升级前做的 \
+                                 `state export`。"
+            .to_owned(),
+        RescueMsg::RestorePrompt { version, target } => {
+            format!("把 schema {version} 撤销回 {target}？输入 restore 继续：")
+        }
+        RescueMsg::RestoreNeedsYes => "没有终端时，restore-backup 需要 --yes。".to_owned(),
+        RescueMsg::Restored { from, to, undone } => format!(
+            "已还原：schema {from} → {to}（撤销了 {undone} 级；它们新建的文件留在 kernel/migrations/undone/）。"
+        ),
+        RescueMsg::RestoreNext { schema } => {
+            format!("请用支持 schema {schema} 的镜像启动：用更新的镜像启动会再次迁移。")
+        }
+        RescueMsg::RestoreOnline => {
+            "restore-backup 只在 andromedad 停止时（直接模式）可用：请先停掉它再运行。".to_owned()
+        }
+        RescueMsg::RestoreFailed { code, error } => format!("没有还原（{code}）：{error}"),
         RescueMsg::LockUnreadable { path, error } => format!("无法取得 {path}：{error}"),
         RescueMsg::Config { path, error } => format!("无法从 {path} 得知状态卷的位置：{error}"),
         RescueMsg::Header {
