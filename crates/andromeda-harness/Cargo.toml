@@ -9,11 +9,12 @@ rust-version.workspace = true
 
 [dependencies]
 andromeda-core.workspace = true
-# T11's table of LISA_HOME paths: the one classification of the LISA domain.
+# T11's table of LISA_HOME paths: the one classification of the LISA domain
+# (also its built-in `lisa` service facts, for tests/service_manifest.rs).
 andromeda-lisa.workspace = true
 chrono.workspace = true
 fs4.workspace = true
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -21,11 +22,6 @@ similar.workspace = true
 thiserror.workspace = true
 # Same version and features as andromeda-policy and the daemon: no new lockfile entry.
 toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }
-
-[dev-dependencies]
-# T11's built-in `lisa` service facts, checked against this crate's manifest
-# rules (tests/service_manifest.rs).
-andromeda-lisa = { version = "0.1.0", path = "../../integrations/lisa" }
 
 [lints]
 workspace = true
