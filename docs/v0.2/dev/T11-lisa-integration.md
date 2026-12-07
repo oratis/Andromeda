@@ -184,7 +184,7 @@ grace_seconds = 10
 |---|---|---|
 | P1 | `/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/package.json` 的 `version` 与 `lisa.lock.toml` 一致；`node --version` 与 T12 固定值一致 | 服务 `Failed`，审计 `service.exited` 附原因 |
 | P2 | §4.12 的结构目录与 Ring 0 条目属主、模式正确；不正确且是 `andromeda` 所有的就修正，否则拒绝启动 | 同上 |
-| P3 | 重新物化 Ring 0 条目：`plugins/andromeda/**`（按 `hook_profile` 选 `hooks.json`）、`skills/andromeda-*/**`、`config.env`、`.home/`；内容与出厂不同即覆盖并记 `drift.reverted` | — |
+| P3 | 重新物化 Ring 0 条目：`plugins/andromeda/**`（按 `hook_profile` 选 `hooks.json`）、`skills/andromeda-*/**`、`config.env`、`.home/`；内容与出厂不同即覆盖并记 `drift.reverted`。`skills/andromeda-*/**` 物化为 §4.12 表的属主与权限（`andromeda:andromeda`，目录 0755、文件 0644）：T08-13 的漂移扫描按此比对，不一致就每次启动都报漂移（#250 review NOTE） | — |
 | P4 | 对 LISA 域受保护路径同步做一次漂移检查（T08 §4.9），保证 LISA 启动时不会加载被植入的插件、`mcp.json` 或 `tool.js` | — |
 | P5 | 就绪后：`GET /healthz` 为 200；使用令牌访问 `/api/client-capabilities`，响应头 `X-Lisa-API-Version` 等于锁文件值（v0.34.0 实测为 1） | 不等即停止服务并标 `Failed` |
 | P6 | `/etc/andromeda/desktop.toml` 的 `lisa_view = "on"` 时复核 LD1–LD3（§6.1）：无令牌回环请求 `GET /api/client-capabilities` 得 `canApprove: false`，无令牌请求机主级端点得 401 | 写降级原因 `lisa_view_mismatch`；T13 据 `canApprove` 自行拒绝显示 LISA 视图 |
