@@ -207,7 +207,7 @@ jobs:
           pattern: digest-*
           path: out/merge-digests
           merge-multiple: true
-      - uses: actions/cache@v5
+      - uses: actions/cache@v6
         with:
           path: out/sources/files
           key: debian-sources-${{ hashFiles('out/dpkg/*.status') }}
