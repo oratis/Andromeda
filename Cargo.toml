@@ -51,7 +51,7 @@ criterion = { version = "0.8.2", default-features = false, features = ["cargo_be
 andromeda-lisa = { version = "0.1.0", path = "integrations/lisa" }
 
 # Unified diffs for harness change previews (T08-12).
-similar = { version = "2.7.0", default-features = false, features = ["text"] }
+similar = { version = "3.2.1", default-features = false, features = ["text"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
