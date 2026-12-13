@@ -344,6 +344,10 @@ pub struct Boot {
     /// Stop (as if killed) after step 6 settled the ledger and before it
     /// audits a finished migration (§6 M4, the step after `VERSION`).
     pub die_before_migration_audit: bool,
+    /// The group commit waits an hour for `Batched` records instead of a
+    /// millisecond: only a `Sync` transaction syncs them, so a power cut
+    /// (`fault::arm_power_loss`) can find them unsynced.
+    pub lazy_sync: bool,
 }
 
 impl Default for Boot {
@@ -355,6 +359,7 @@ impl Default for Boot {
             audit: AuditSettings::default(),
             release: None,
             die_before_migration_audit: false,
+            lazy_sync: false,
         }
     }
 }
@@ -439,7 +444,11 @@ impl Kernel {
             .map_err(failed("the session logs"))?;
         let mut wcfg = WriterConfig::new(paths.home().to_owned());
         wcfg.probe_min_free_bytes = 0;
-        wcfg.max_delay = Duration::from_millis(1);
+        wcfg.max_delay = if boot.lazy_sync {
+            Duration::from_secs(3600)
+        } else {
+            Duration::from_millis(1)
+        };
         let writer = Writer::start(
             wcfg,
             vec![
@@ -552,6 +561,16 @@ pub fn run_tests(call: CallId) -> CallRequest {
           "env":{"mode":"minimal"},"network":"none","write_roots":[],
           "limits":{"wall_seconds":60,"cpu_seconds":null,"memory_bytes":null,
           "max_processes":null,"output_bytes":1024}}]),
+    )
+}
+
+/// A request to a listed host (the factory egress list): allowed at L3, so
+/// written synced, and charged to the session (`uses`).
+#[must_use]
+pub fn fetch(call: CallId) -> CallRequest {
+    request(
+        call,
+        &json!([{"kind":"network_request","host":"github.com","port":443}]),
     )
 }
 

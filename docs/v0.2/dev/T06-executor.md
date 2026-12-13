@@ -876,7 +876,7 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 实现（T06-11，[`egress/`](../../../crates/andromeda-executor/src/egress/mod.rs)）：
 
 - **共用监听口**：本 crate 不开监听。T05 的监听器读到请求行后调用 `egress::route(line)`：`CONNECT` 或带 `http://`、`https://` 的绝对 URI 归出网代理，其余归模型网关。归代理的连接连同已读到的字节与它在监听器上的名额交给 `EgressProxy::handle(stream, read, slot)`（下面“与 T05 监听器的关系”）。
-- **凭据**：`CredentialTable` 只在内存里，口令为 32 字节的十六进制：三个 v4 UUID（各 122 位来自操作系统的随机数）经 SHA-256 得到，确实是 256 位（#158 review：此前两个 UUID 只有 244 位）。比较与时间无关，`CredentialTable` 与 `ProxyUrl` 的 `Debug` 输出都不含口令。`ExecService` 为 `allowlist` 与 `full` 的执行签发 `exec-<id>`：授权的 `allowlist` 取 `AuthorizedExecute.egress_hosts`（T03 存下的信封 `Network` 授权快照）；operator 的 `allowlist` 每次请求按当前代际判定（`EgressGrant::Live`）；`full` 放行任意主机。凭据在启动失败与执行结束时作废，计数写进 `exec.finished.egress`；执行的凭据由 `Job` 持有，`Job` 被丢弃（包括 panic 展开）时同样作废（#158 review）。`exec.started.network.allow_hosts` 是快照里的主机数，`full` 与按当前代际判定时为 `null`，没有凭据时为 0。`svc-*` 与 `harness-*` 由 T04 在派生服务与 LISA 时以同一个表签发。
+- **凭据**：`CredentialTable` 只在内存里，口令为 32 字节的十六进制：三个 v4 UUID（各 122 位来自操作系统的随机数）经 SHA-256 得到，确实是 256 位（#158 review：此前两个 UUID 只有 244 位）。比较与时间无关，`CredentialTable` 与 `ProxyUrl` 的 `Debug` 输出都不含口令。`ExecService` 为 `allowlist` 与 `full` 的执行签发 `exec-<id>`：授权的 `allowlist` 取 `AuthorizedExecute.egress_hosts`（T03 存下的信封 `Network` 授权快照）；operator 的 `allowlist` 每次请求按当前代际判定（`EgressGrant::Live`）；`full` 放行任意主机。凭据在启动失败与执行结束时作废，计数写进 `exec.finished.egress`；执行的凭据由 `Job` 持有，`Job` 被丢弃（包括 panic 展开）时同样作废（#158 review）。`exec.started.network.allow_hosts` 是快照里的主机数，`full` 与按当前代际判定时为 `null`，没有凭据时为 0。`svc-*` 与 `harness-*` 由 T04 在派生服务与 LISA 时以同一个表签发（出网接线第二部分，见 §4.12.11 的"还没有的"）。
 - **判定**：主机归一化、`deny_host` 与授权匹配由 `andromedad` 实现的 `EgressPolicy` 完成（用 T02 的 `hosts.rs`），本 crate 不依赖 T02。代理先把 IP 字面量换成规范写法（`::ffff:a.b.c.d` → `a.b.c.d`）再交给 `decide`。授权条目本身是 IP 字面量时，`Decision::Allow { literal }` 带上它，只有这个地址可以落在禁止的网段里。`EgressPolicy::deny_address(addr, port)` 对每个解析结果（同样规范化）判 `deny_host`，`andromedad` 用 T02 的 `denied_address` 实现（#158 review：此前解析结果从不对照 `deny_host`，`evil.example` 的 A 记录、`CONNECT 3405803783:443` 这种 `getaddrinfo` 认而 Rust 不认的数字写法、`[::ffff:a.b.c.d]` 都能绕过）。
 - **地址与 DNS**：解析在 `andromedad` 内完成，先判 `deny_host`（`rule` 为命中的规则），再判禁止网段（`rule = "forbidden_address"`），只连接检查过的地址。禁止网段与 T05 的 `is_public_unicast` 相同，[`egress/addr.rs`](../../../crates/andromeda-executor/src/egress/addr.rs) 是一份拷贝（本 crate 不依赖网关），[`tests/egress_addr_parity.rs`](../../../crates/andromeda-executor/tests/egress_addr_parity.rs) 要求两个文件里这几个判断的源码逐字相同，另把网关的源文件编进测试、逐个样本比对两边（#158 re-review：只比样本时，一边新加的网段发现不了）。云元数据地址即使授权条目是这个字面量也拒绝。
 - **超时**：请求头 10 秒（它在认证之前读）；解析 10 秒，超时回 504；隧道两个方向都 300 秒没有数据即关闭。隧道里的每次写也受空闲超时与作废约束（#158 re-review：写在 `select!` 的处理体里，窗口为 0 的对端能让它永远卡住，作废也唤不醒，描述符随之泄漏）。拿到租约之后、进入隧道之前的写同样如此：回给客户端的 200 或拒绝、转给上游的请求头、请求头之后已读到的字节；连接上游的过程也随作废结束。否则一个接受连接却从不读的上游能让租约一直占着 256 个名额之一，直到 `andromedad` 重启（#158 第二次 re-review）。期限集中在 `egress::Timeouts`，`EgressProxy::with_timeouts` 只供测试缩短。
@@ -1302,6 +1302,20 @@ POST /v2/exec/{id}/resize   {"rows":50,"cols":132}         → ExecService::resi
 - **后端**：`HelperBackend` 在控制连接断开后不再报告能力，新请求得到 503 `sandbox_unavailable`；能力推送丢失（lagged）时继续监听。T04 重连后用 `ExecService::replace_backend` 换上新的后端，进行中的执行保留原连接。`spawn` 最多等待 `spawn_timeout`（30 秒）。
 - **路径**：`cwd` 与 `write_roots` 在 `andromedad` 里解析符号链接，但路径可以尚不存在，工具进程可能在启动器打开它之前放一个符号链接进去；启动器打开写授予时不跟随符号链接（§4.7，T06-4），挡住这一点。
 
+**在 `andromedad` 里接入**（协调方 2026-12-12：Track B；[`crates/andromeda-daemon/src/executor.rs`](../../../crates/andromeda-daemon/src/executor.rs)，测试在 [`tests/executor.rs`](../../../crates/andromeda-daemon/tests/executor.rs)）：
+- **何时打开**：启动第 7 步之后紧接着打开，填进 `Booted.exec`（Track C 的 `/v2/exec` 路由经 `ExecPort` 用它）与 `Booted.executor`（内核自己的运行：T08 的软件包步骤与 `packages.present`，经 `ExecRunner`）。助手连没连上都打开：没连上时每次运行都是 `sandbox_unavailable`。打不开（目录建不成、审计拒绝写在途表的残留项）时记日志，执行一律被拒，内核照常运行；`GET /v2/health` 的 `executor.open` 为 `false`，`status` 至多为 `degraded`（F06 §3.2，#349 复审）。
+- **后端 `LinkBackend`**：每次调用都从第 7 步的 `HelperLink` 取当前连接（与停止钩子一样），重连不用换后端。能力取连接的握手。spawn 要求的是三者的并集，与第 13 步的服务一样（#320、#349 复审）：链路的下限（`HelperLink::floor`，这条链路上任何一次握手报告过的机制）、这次连接的握手、最新的报告。只拿最新的报告核对：它缺其中任何一项时（推送报低，或重连到更弱的助手），能力答"无"，执行一律 503 `sandbox_unavailable`，已经建好的 spawn 在送出前被拒，绝不以更少的机制运行；助手后来多报了握手时没有的机制，照常运行。有对抗测试。`subscribe` 从不取连接的控制事件（`maintain` 必须第一个订阅，#313）。
+- **上下文 `KernelExec`**：取内核上下文的快照，包括停止标志、姿态与摘要、代际，以及当前代际的 `[exec]`（缺省档位、`max`）与内置 `[ceiling]`（`exec`、按姿态的 `exec_max_network`）。没有 `[exec]` 时缺省档位是出厂的 `workspace`，上限取天花板。
+- **审计 `ExecAudit`**：写进 T03 的审计日志，同步落盘。
+- **新的个人挂载**（§4.14，#349 复审）：`kill_on_new_mounts` 订阅姿态变化，立即调 `ExecService::posture_changed`。沙箱决定时没有见过某个当前挂载的执行（每个执行记着决定它时姿态里的挂载）会被杀掉进程组，退出原因记 `posture_changed`。只列出已知挂载的重新评估什么都不杀，apt 通道不受影响。姿态服务先把新姿态放进上下文、再发出变化，所以登记执行时再核对一次：检查期间出现了新挂载的请求答 422 `posture_violation`，不会在扫描之后漏登记。执行不等挂载表稳定，因为等待期间它可以读新挂载；服务的重启要等（`MOUNT_SETTLE`）。
+- **紧急停止**：停止钩子的 `kill_all{tool}` 经 `ExecService::kill_all`。它先把在跑的执行标成 `stopped` 再请助手杀，所以记录是 `stopped` 而不是 `signaled`（§4.12.8，#349 复审）。
+- **还没有的**：
+  - **出网代理已接上（出网接线第一部分，协调方 2026-12-13）**：`andromedad` 把第 10 步监听口后面那个代理的凭据表交给执行器（`executor::Parts::egress`，`ExecService::egress` 可读），`allowlist` 与 `full` 的执行拿到指向 `127.0.0.1:7780` 的 `exec-*` 凭据。`EgressGrant::Live` 由 `RulesEgress` 按当时的规则判定：operator 与内核自己的执行（软件包安装、自检）以及 `svc-*` 只放行当前代际 `[[egress]]` 里不需确认的条目（T02 `generation_egress_hosts`），`deny_host` 与禁止网段照样在前。姿态随之知道代理在跑（`posture::Inputs::egress_proxy_running`）：没有包过滤时 `egress_control` 是 `cooperative` 而不是 `none`，T02 不再把 `allowlist` 的执行当作无约束而拒绝。测试在 `tests/gateway.rs`。
+  - 还没有的（第二、三部分）：`svc-*` 与 `harness-*` 在派生服务与 LISA 时签发、退出时作废（经监督器）；`harness-*` 的 `Live`（当前代际清单声明的主机，加上存活 harness 信封里批准的 `Network` 授权）在那之前答 `live_grant_pending`；代际工具的执行按清单的 `requires.network` 拿主机快照、执行封存的程序（`tool_by_program`，等 #386）；`Budget.egress_bytes` 的字节上限（`set_byte_limit`）还没按会话设置；
+  - 部署配置的 `[executor]` 段（§5）还不解析，用它的缺省值；
+  - 落盘文件的组取 `LISA_HOME` 的组，没有时只属内核；
+  - 新个人挂载时只杀各执行的进程组：在没有 cgroup 委派的主机上，`setsid` 脱离了进程组的后代能活下来（助手在执行退出时按 cgroup 清理剩余进程，没有 cgroup 就清不到）。规范原来的 `kill_all{tool}` 按账户扫进程，能杀到它们，但会连带结束 `tool` 的服务。待定：没有 cgroup 委派时补一次 `kill_all{tool, block_new: false}`，监督器再按新的 `hidden_paths` 重启服务（#349 复审）。
+
 测试：[`tests/exec_service.rs`](../../../crates/andromeda-executor/tests/exec_service.rs)，用脚本化的假后端覆盖 A14、A15 与 §4.12 的各条失败路径。另有：
 - 客户端不读时墙钟仍然生效，卡住超过 `client_stall` 后被断开；
 - 截断后仍发保活，宽限期后发 KILL，关闭响应即关闭进程连接；
@@ -1377,7 +1391,7 @@ impl ExecService {
 | 某档位校验失败 | 该档位不可用，用到它的请求 503 `sandbox_unavailable`，`details.profile` |
 | 自检某项失败 | 对应特征记为不可用（例如 Landlock 声称可用但 `landlock_write` 没被拒），能力报告与姿态如实反映 |
 | `require.*` 为真而启动器该步失败 | `spawn_failed`、退出码 125，**不降级重试** |
-| 姿态变化：出现新的个人数据挂载 | 全部 `tool` 执行写 `posture_changed` 并 `kill_all{block_new:false}`；监督器重启 `tool` 的服务，按新的 `hidden_paths` 重建沙箱（`lisa` 的 `service-lisa` 档位不隐藏个人挂载，不重启；T04 §4.3 第 13 步，#320） |
+| 姿态变化：出现新的个人数据挂载 | 沙箱决定时没见过该挂载的 `tool` 执行写 `posture_changed`，逐个杀掉进程组（`ExecService::posture_changed`）。不用 `kill_all{tool}`，因为它会连带结束 `tool` 的服务；监督器重启 `tool` 的服务，按新的 `hidden_paths` 重建沙箱（`lisa` 的 `service-lisa` 档位不隐藏个人挂载，不重启；T04 §4.3 第 13 步，#320） |
 | 出网过滤表被删除 | `capabilities_changed` → T07 把 `EgressControl` 重判为 `Cooperative`；已运行的执行不受影响 |
 | 授权核对失败 | 422 / 409（§4.12.3），并写审计（§4.15） |
 | 审计写入失败 | 按 T04 §4.12：拒绝新执行（503），在途执行继续到结束 |
@@ -1547,7 +1561,7 @@ G-S1 对抗用例（经 `andromeda exec` 或 harness 已授权的执行发起，
 **两种环境，各自声明**（#159 review）：
 
 - **runner**：CI 的 `rust` 作业经 [`run-root-tests.sh`](../../../tests/ci/run-root-tests.sh) 以 root 直接运行，设 `ANDROMEDA_TEST_EXPECT=full`：Landlock、seccomp（前面没有别的过滤器）、cgroup 委派、`nft` 与 `CAP_NET_ADMIN` 都必须在。
-- **Docker**：`executor-docker` 作业经 [`run-root-tests-docker.sh`](../../../tests/ci/run-root-tests-docker.sh) 在默认的非特权容器里再跑一遍全部 root 测试，设 `ANDROMEDA_TEST_EXPECT=docker`：Landlock 与我们的 seccomp 必须在，容器运行时自己的 seccomp 过滤器必须在我们的之前（它已经拒绝了用户命名空间，并对 `clone3` 回 `ENOSYS`，所以 seccomp 测试在这里不把这两项算作我们的功劳），没有出网过滤，cgroup 只读。镜像按摘要固定，`check-toolchain-pins.sh` 检查它用的是锁定的 Rust 版本且带摘要；checkout 不把令牌留在 `.git/config` 里（`persist-credentials: false`），因为检出目录以 root 身份挂进了容器。
+- **Docker**：`executor-docker` 作业经 [`run-root-tests-docker.sh`](../../../tests/ci/run-root-tests-docker.sh) 在默认的非特权容器里再跑一遍全部 root 测试（默认容器里另跑状态卷的 root 测试：T03-15 的 `audit_offline` 与 T10-17 的 `rescue`），设 `ANDROMEDA_TEST_EXPECT=docker`：Landlock 与我们的 seccomp 必须在，容器运行时自己的 seccomp 过滤器必须在我们的之前（它已经拒绝了用户命名空间，并对 `clone3` 回 `ENOSYS`，所以 seccomp 测试在这里不把这两项算作我们的功劳），没有出网过滤，cgroup 只读。镜像按摘要固定，`check-toolchain-pins.sh` 检查它用的是锁定的 Rust 版本且带摘要；checkout 不把令牌留在 `.git/config` 里（`persist-credentials: false`），因为检出目录以 root 身份挂进了容器。
 - **与预期不符即失败**：设了 `ANDROMEDA_TEST_EXPECT` 时，不是 root、缺少测试账户、某个机制与预期不符，都是失败而不是跳过。不设（开发机上）时缺什么跳过什么，并注明。
 - **摘要**：测试框架会吞掉通过的测试的输出，所以对抗测试把“断言了哪些组”（`dac`、`seccomp`、`landlock`、`pf`，以及生成用例数）写进 `ANDROMEDA_TEST_SUMMARY`，两个脚本在运行后打印它，并写进作业的摘要页。
 
