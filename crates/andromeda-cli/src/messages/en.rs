@@ -724,16 +724,14 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::SetupNeedsApproval {
             change,
             reasons,
-            withdrawn,
+            approval,
             stored,
             enabling,
         } => {
-            let state = if *withdrawn {
-                "it was withdrawn"
-            } else {
-                "it could not be withdrawn and waits for an approval, but approving it applies \
-                 nothing"
-            };
+            let approve = approval.as_ref().map_or_else(
+                || "the change's approval (`andromeda approvals list` shows it)".to_owned(),
+                |approval| format!("it with `andromeda approvals approve {approval}`"),
+            );
             let why = enabling.as_ref().map_or_else(String::new, |provider| {
                 format!(
                     " Enabling {provider} is a Ring 1 loosening, which T02 lets through without \
@@ -741,13 +739,14 @@ fn keys(message: &KeysMsg) -> String {
                 )
             });
             let kept = if *stored {
-                "The key is stored; the routes are unchanged."
+                "The key is stored; the routes change once the change is applied."
             } else {
-                "The routes are unchanged."
+                "The routes change once the change is applied."
             };
             format!(
-                "andromedad asks for an approval of change {change} ({reasons}), which this CLI \
-                 does not give a change yet: {state}.{why} {kept}"
+                "andromedad asks for an approval of change {change} ({reasons}); the change is left \
+                 waiting.{why} Approve {approve}, then apply it with `andromeda change apply \
+                 {change}`. {kept}"
             )
         }
         KeysMsg::SetupRefused {
@@ -841,8 +840,8 @@ fn keys(message: &KeysMsg) -> String {
             format!("  {index}) {display:<24} {id}{hint}")
         }
         KeysMsg::WizardEnableNeedsApproval { separation } => format!(
-            "With principal separation {separation}, enabling a provider needs an approval, which \
-             setup cannot give yet: a change that enables one is withdrawn (exit 5)."
+            "With principal separation {separation}, enabling a provider needs an approval: setup \
+             leaves that change waiting and says how to approve and apply it (exit 6)."
         ),
         KeysMsg::WizardKeepsKey { name } => format!("{name} is kept as it is."),
         KeysMsg::WizardKeyNotDeleted { name } => {
@@ -2030,19 +2029,17 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::RoutesOnlineNeedsApproval {
             change,
             reasons,
-            withdrawn,
+            approval,
         } => {
-            let state = if *withdrawn {
-                "it was withdrawn"
-            } else {
-                "it could not be withdrawn and waits for an approval, but approving it applies \
-                 nothing"
-            };
+            let approve = approval.as_ref().map_or_else(
+                || "the change's approval (`andromeda approvals list` shows it)".to_owned(),
+                |approval| format!("it with `andromeda approvals approve {approval}`"),
+            );
             format!(
-                "andromedad asks for an approval of change {change} ({reasons}), which this CLI \
-                 does not give a change yet (it cannot check a change's digest): {state}. Nothing \
-                 was applied. To reset the routes, stop andromedad (restart the container, or \
-                 `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`."
+                "andromedad asks for an approval of change {change} ({reasons}); the change is left \
+                 waiting and nothing was applied. Approve {approve}, then apply it with \
+                 `andromeda change apply {change}`. Or stop andromedad (restart the container, or \
+                 `systemctl stop andromedad`) and run `sudo andromeda rescue reset-routes`."
             )
         }
         RescueMsg::RoutesOnlineUnclear {

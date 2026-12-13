@@ -289,14 +289,14 @@ fn approved(output: Output, submitted: Submitted) -> Result<(String, String), Cl
         Submitted::NeedsApproval {
             id,
             reasons,
-            withdrawn,
+            approval,
         } => Err(failed(
             output,
-            exit::POLICY,
+            exit::CONFLICT,
             RescueMsg::RoutesOnlineNeedsApproval {
                 change: id,
                 reasons,
-                withdrawn,
+                approval,
             },
         )),
         Submitted::Refused {

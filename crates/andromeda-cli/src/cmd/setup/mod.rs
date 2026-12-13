@@ -795,18 +795,18 @@ fn approved(
         Submitted::NeedsApproval {
             id,
             reasons,
-            withdrawn,
+            approval,
         } => {
             let message = KeysMsg::SetupNeedsApproval {
                 change: id.clone(),
                 reasons,
-                withdrawn,
+                approval,
                 stored: choice.stored,
                 enabling: choice.enable.then(|| choice.provider.to_string()),
             };
             Err(NotWritten::new(
                 Some(id),
-                failed(output, exit::POLICY, &message),
+                failed(output, exit::CONFLICT, &message),
             ))
         }
         Submitted::Refused {

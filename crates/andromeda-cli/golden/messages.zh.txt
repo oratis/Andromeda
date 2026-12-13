@@ -145,9 +145,9 @@
 [Keys::SetupModelNotListed] claude-mock-x 不在 anthropic 返回的模型列表中：key 已保存，路由不变（激活时的 model.route 验证会失败）。
 [Keys::SetupRoutesKept] 已有路由，没给 --model：只录入了 key，路由不变。
 [Keys::SetupActivated] 已激活代际 2（变更 0b6f2c1e）：chat · plan · execute · triage · summarize → anthropic claude-mock-x。验证通过。
-[Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更：已撤回它。key 已保存，路由不变。
-[Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更：没能撤回，它在等待批准，但批准它什么都不会应用。key 已保存，路由不变。
-[Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（ring1_loosen），这个 CLI 还不能批准变更：已撤回它。启用 local 是 Ring 1 的放宽，只有主体分离为 full 时 T02 才不问就允许。路由不变。
+[Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress）；变更留着等待批准。请用 `andromeda approvals approve 7d1e` 批准它，再用 `andromeda change apply 0b6f2c1e` 应用它。key 已保存；变更应用之后路由才改变。
+[Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress）；变更留着等待批准。请批准该变更的审批项（`andromeda approvals list` 可以看到），再用 `andromeda change apply 0b6f2c1e` 应用它。key 已保存；变更应用之后路由才改变。
+[Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（ring1_loosen）；变更留着等待批准。启用 local 是 Ring 1 的放宽，只有主体分离为 full 时 T02 才不问就允许。请用 `andromeda approvals approve 7d1e` 批准它，再用 `andromeda change apply 0b6f2c1e` 应用它。变更应用之后路由才改变。
 [Keys::SetupRefused] andromedad 拒绝了变更 0b6f2c1e（manifest_invalid）：key 已保存，路由不变。
 [Keys::SetupRefused] andromedad 拒绝了变更 0b6f2c1e（manifest_invalid）：路由不变。
 [Keys::SetupRolledBack] 变更 0b6f2c1e 已回滚：新代际没有通过验证（model.route failed）。key 已保存，路由保持原样。
@@ -168,7 +168,7 @@
 [Keys::WizardStep] 第 1 步 / 共 4 步  选择服务商（之后可用 andromeda keys add 继续添加）
 [Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   当前未启用；在第 3 步设为默认服务商时，第 4 步一并启用
 [Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   当前未启用；录入 key 不会启用它（菜单 2 设为默认时一并启用）
-[Keys::WizardEnableNeedsApproval] 主体分离为 degraded 时，启用服务商需要批准，而 setup 还不能给：启用服务商的变更会被撤回（退出码 5）。
+[Keys::WizardEnableNeedsApproval] 主体分离为 degraded 时，启用服务商需要批准：setup 让这个变更留着等待批准，并说明如何批准与应用（退出码 6）。
 [Keys::WizardKeepsKey] anthropic_api_key 保持不变。
 [Keys::WizardKeyNotDeleted] andromedad 没有删除 anthropic_api_key：它仍然保存着。
 [Keys::WizardChooseProviders] 输入编号，多个用逗号分隔: 
@@ -456,8 +456,8 @@
 [Rescue::RoutesOnlineUnclear] andromedad 关于变更 0b6f2c1e 的应答里没有 change.digest：什么都没有应用；`andromeda rescue status` 显示当前代际。
 [Rescue::RoutesOnlineUnclear] andromedad 对变更的应答里没有 change.id：不知道它是否已提交，什么都没有应用。
 [Rescue::RoutesOnlineUnclear] andromedad 的应答里没有 current：什么都没有提交。
-[Rescue::RoutesOnlineNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更（它无法核对变更的摘要）：已撤回它。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。
-[Rescue::RoutesOnlineNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更（它无法核对变更的摘要）：没能撤回，它在等待批准，但批准它什么都不会应用。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。
+[Rescue::RoutesOnlineNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress）；变更留着等待批准，什么都还没有应用。请用 `andromeda approvals approve 7d1e` 批准它，再用 `andromeda change apply 0b6f2c1e` 应用它。或者停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。
+[Rescue::RoutesOnlineNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress）；变更留着等待批准，什么都还没有应用。请批准该变更的审批项（`andromeda approvals list` 可以看到），再用 `andromeda change apply 0b6f2c1e` 应用它。或者停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。
 [Rescue::RoutesOnlineMoved] 生效中的视图是代际 17，andromedad 的当前代际是 18：有代际正在激活。什么都没有提交；请再运行一次。
 [Rescue::RoutesPinned] 在线完成：这两个文件保留着等于今天出厂内容的覆盖，所以之后镜像更新若改了它们，仍保留这份内容（记作出厂更新的冲突项）。停掉 andromedad 后运行 `andromeda rescue reset-routes` 则会去掉覆盖。
 [Rescue::ChangesNotServed] 这个 andromedad 还不提供 /v2/changes：什么都没有改动。

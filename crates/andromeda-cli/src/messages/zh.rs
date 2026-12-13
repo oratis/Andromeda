@@ -625,21 +625,24 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::SetupNeedsApproval {
             change,
             reasons,
-            withdrawn,
+            approval,
             stored,
             enabling,
         } => {
-            let state = if *withdrawn {
-                "已撤回它"
-            } else {
-                "没能撤回，它在等待批准，但批准它什么都不会应用"
-            };
+            let approve = approval.as_ref().map_or_else(
+                || "批准该变更的审批项（`andromeda approvals list` 可以看到）".to_owned(),
+                |approval| format!("用 `andromeda approvals approve {approval}` 批准它"),
+            );
             let why = enabling.as_ref().map_or_else(String::new, |provider| {
                 format!("启用 {provider} 是 Ring 1 的放宽，只有主体分离为 full 时 T02 才不问就允许。")
             });
-            let kept = if *stored { "key 已保存，路由不变。" } else { "路由不变。" };
+            let kept = if *stored {
+                "key 已保存；变更应用之后路由才改变。"
+            } else {
+                "变更应用之后路由才改变。"
+            };
             format!(
-                "andromedad 要求批准变更 {change}（{reasons}），这个 CLI 还不能批准变更：{state}。{why}{kept}"
+                "andromedad 要求批准变更 {change}（{reasons}）；变更留着等待批准。{why}请{approve}，再用 `andromeda change apply {change}` 应用它。{kept}"
             )
         }
         KeysMsg::SetupRefused {
@@ -714,7 +717,7 @@ fn keys(message: &KeysMsg) -> String {
             format!("  {index}) {display:<24} {id}{hint}")
         }
         KeysMsg::WizardEnableNeedsApproval { separation } => format!(
-            "主体分离为 {separation} 时，启用服务商需要批准，而 setup 还不能给：启用服务商的变更会被撤回（退出码 5）。"
+            "主体分离为 {separation} 时，启用服务商需要批准：setup 让这个变更留着等待批准，并说明如何批准与应用（退出码 6）。"
         ),
         KeysMsg::WizardKeepsKey { name } => format!("{name} 保持不变。"),
         KeysMsg::WizardKeyNotDeleted { name } => {
@@ -1737,15 +1740,14 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::RoutesOnlineNeedsApproval {
             change,
             reasons,
-            withdrawn,
+            approval,
         } => {
-            let state = if *withdrawn {
-                "已撤回它"
-            } else {
-                "没能撤回，它在等待批准，但批准它什么都不会应用"
-            };
+            let approve = approval.as_ref().map_or_else(
+                || "批准该变更的审批项（`andromeda approvals list` 可以看到）".to_owned(),
+                |approval| format!("用 `andromeda approvals approve {approval}` 批准它"),
+            );
             format!(
-                "andromedad 要求批准变更 {change}（{reasons}），这个 CLI 还不能批准变更（它无法核对变更的摘要）：{state}。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。"
+                "andromedad 要求批准变更 {change}（{reasons}）；变更留着等待批准，什么都还没有应用。请{approve}，再用 `andromeda change apply {change}` 应用它。或者停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。"
             )
         }
         RescueMsg::RoutesOnlineUnclear {

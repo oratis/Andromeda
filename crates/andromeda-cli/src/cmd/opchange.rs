@@ -5,10 +5,11 @@
 //!
 //! - **Approved** (T02 §4.10 row 3: full principal separation): applied
 //!   with the digest andromedad gave (`expected_digest`).
-//! - **T02 asks**: the approval is T10 §4.6.3's, which this CLI does not
-//!   give a change yet (`approvals approve` checks a change's digest only
-//!   from release item 35 on); approving it in the console would apply
-//!   nothing and a rerun would submit another, so the change is withdrawn.
+//! - **T02 asks**: the change is left waiting for its approval (T10
+//!   §4.6.3; release item 35 lets `approvals approve` approve a change,
+//!   checked as the console checks it). Nothing applies it on its own, so
+//!   each command names the approval to approve and the change to apply
+//!   then (`andromeda change apply`), and exits 6 without waiting.
 //! - **Rejected**: T02's deny or a policy code is exit 5; a validation
 //!   refusal (`decision` null) is exit 1, as 422 `invalid_change` is (T10
 //!   §4.4); a stale base (`generation_conflict`) is no refusal of the
@@ -36,11 +37,12 @@ pub(crate) enum Submitted {
         id: String,
         digest: String,
     },
-    /// T02 asks; the change was withdrawn, or could not be.
+    /// T02 asks; the change waits for the approval `approval` (the
+    /// decision's, when andromedad gave one).
     NeedsApproval {
         id: String,
         reasons: String,
-        withdrawn: bool,
+        approval: Option<String>,
     },
     /// Rejected at submission: `policy` when T02 denied it or its code is
     /// a policy code.
@@ -125,14 +127,11 @@ pub(crate) fn submit(client: &Client, body: &Value) -> Result<(Value, Submitted)
     };
     let submitted = match change["state"].as_str() {
         Some("approved") => Submitted::Approved { id, digest },
-        Some("awaiting_approval") => {
-            let withdrawn = withdraw(client, &id);
-            Submitted::NeedsApproval {
-                id,
-                reasons: reasons(change).join(", "),
-                withdrawn,
-            }
-        }
+        Some("awaiting_approval") => Submitted::NeedsApproval {
+            id,
+            reasons: reasons(change).join(", "),
+            approval: text(&change["decision"]["approval"]).filter(|approval| whole(approval)),
+        },
         Some("rejected") => {
             let mut why = reasons(change);
             if why.is_empty()
@@ -163,6 +162,15 @@ pub(crate) fn submit(client: &Client, body: &Value) -> Result<(Value, Submitted)
         },
     };
     Ok((proposed, submitted))
+}
+
+/// An id printed in a command to run: one token, nothing a terminal or a
+/// shell would read as more.
+fn whole(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// `POST /v2/changes/{id}/withdraw`: whether andromedad says the change

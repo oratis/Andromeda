@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 const KEY: &str = "sk-test-0123456789abcdef";
 const CHANGE: &str = "0b6f2c1e-7a2d-4c3b-9e1f-5a6b7c8d9e0f";
+const APPROVAL: &str = "7d1e4b2a-9c3f-4e5d-8a1b-2c3d4e5f6a7b";
 
 type Log = Arc<Mutex<Vec<(String, Option<Value>)>>>;
 
@@ -555,28 +556,41 @@ fn a_failed_probe_or_a_refused_change_leaves_the_routes() {
     );
     assert_eq!(sent(&log, "POST /v2/changes"), Vec::<Option<Value>>::new());
 
+    // T02 asks: the change is left waiting (release item 35), the
+    // approval and the change to apply named, exit 6; nothing withdrawn,
+    // decided or applied.
     let ask = json!({"change": {"id": CHANGE, "state": "awaiting_approval", "digest": "ab".repeat(32),
-        "decision": {"effect": "ask", "reasons": [{"code": "adds_egress"}], "approval": "x"}}});
-    let withdraw = format!("POST /v2/changes/{CHANGE}/withdraw");
-    let (output, log) = run(
-        "ask",
-        vec![
-            (
-                withdraw.as_str(),
-                vec![(200, json!({"change": {"id": CHANGE, "state": "withdrawn"}}))],
-            ),
-            ("POST /v2/changes", vec![(201, ask)]),
-        ],
-    );
-    assert_eq!(output.status.code(), Some(5), "{}", text(&output.stderr));
+        "decision": {"effect": "ask", "reasons": [{"code": "adds_egress"}], "approval": APPROVAL}}});
+    let (output, log) = run("ask", vec![("POST /v2/changes", vec![(201, ask)])]);
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    let err = text(&output.stderr);
+    for part in [
+        format!("`andromeda approvals approve {APPROVAL}`"),
+        format!("`andromeda change apply {CHANGE}`"),
+        "The key is stored".to_owned(),
+    ] {
+        assert!(err.contains(&part), "{part}: {err}");
+    }
+    let requests: Vec<String> = log.lock().unwrap().iter().map(|(l, _)| l.clone()).collect();
     assert!(
-        text(&output.stderr).contains("it was withdrawn"),
+        !requests
+            .iter()
+            .any(|r| r.contains("/withdraw") || r.contains("/decide") || r.contains("/apply")),
+        "{requests:?}"
+    );
+
+    // An approval andromedad did not name (ADR 0007: none is made up).
+    let unnamed = json!({"change": {"id": CHANGE, "state": "awaiting_approval",
+        "digest": "ab".repeat(32), "decision": {"effect": "ask", "reasons": [], "approval": "x y"}}});
+    let (output, _) = run(
+        "ask-unnamed",
+        vec![("POST /v2/changes", vec![(201, unnamed)])],
+    );
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("`andromeda approvals list` shows it"),
         "{}",
         text(&output.stderr)
-    );
-    assert_eq!(
-        sent(&log, &format!("POST /v2/changes/{CHANGE}/apply")),
-        Vec::<Option<Value>>::new()
     );
 
     let apply = format!("POST /v2/changes/{CHANGE}/apply");
@@ -1429,18 +1443,18 @@ fn the_wizard_refuses_to_enable_what_the_view_shows_in_the_way() {
 }
 
 /// #435 review: without full principal separation, enabling is a Ring 1
-/// loosening T02 asks about. Step 1 says so; the change is withdrawn
-/// (exit 5), and the message names the enabling, not a key never stored.
+/// loosening T02 asks about. Step 1 says so; the change is left waiting
+/// (release item 35) with the approval and the apply to run, exit 6, and
+/// the message names the enabling, not a key never stored.
 #[test]
-fn enabling_without_full_separation_is_said_and_withdrawn() {
+fn enabling_without_full_separation_is_said_and_left_waiting() {
     let dir = tempfile::tempdir().unwrap();
     let awaiting = (
         201,
         json!({"change": {"id": CHANGE, "state": "awaiting_approval",
         "digest": "ab".repeat(32), "decision": {"effect": "ask",
-        "reasons": [{"code": "ring1_loosen", "message": "x"}]}}}),
+        "reasons": [{"code": "ring1_loosen", "message": "x"}], "approval": APPROVAL}}}),
     );
-    let withdraw_route = format!("POST /v2/changes/{CHANGE}/withdraw");
     let (code, shown, log) = enable_local(
         dir.path(),
         "degraded",
@@ -1454,14 +1468,10 @@ fn enabling_without_full_separation_is_said_and_withdrawn() {
                 "egress_control": "enforced"}}),
                 )],
             ),
-            (
-                withdraw_route.as_str(),
-                vec![(200, json!({"change": {"id": CHANGE, "state": "withdrawn"}}))],
-            ),
             ("POST /v2/changes HTTP", vec![awaiting]),
         ],
     );
-    assert_eq!(code, Some(5), "{shown}");
+    assert_eq!(code, Some(6), "{shown}");
     assert!(
         shown.contains("With principal separation degraded, enabling a provider needs an approval"),
         "{shown}"
@@ -1470,9 +1480,20 @@ fn enabling_without_full_separation_is_said_and_withdrawn() {
         shown.contains("Enabling local is a Ring 1 loosening"),
         "{shown}"
     );
-    assert!(shown.contains("it was withdrawn"), "{shown}");
+    assert!(
+        shown.contains(&format!("`andromeda approvals approve {APPROVAL}`")),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("`andromeda change apply {CHANGE}`")),
+        "{shown}"
+    );
     assert!(!shown.contains("The key is stored"), "{shown}");
-    assert!(!requested(&log).iter().any(|l| l.contains("/apply")));
+    assert!(
+        !requested(&log)
+            .iter()
+            .any(|l| l.contains("/apply") || l.contains("/withdraw"))
+    );
 }
 
 /// F01-A15 on a terminal too: under the emergency stop the wizard asks

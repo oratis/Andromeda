@@ -2503,21 +2503,20 @@ fn reset_routes_online_submits_and_applies() {
     assert_eq!(fs::read_to_string(&secret).unwrap(), "sk-test-not-real\n");
 }
 
-/// T02 asking (coordinator, 2026-12-13): the approval is T10 §4.6.3's,
-/// which this CLI does not give a change (`approvals approve` cannot check
-/// a change's digest). Nothing is decided or applied and `--yes` approves
-/// nothing; the change is withdrawn, since approving it in the console
-/// would apply nothing and a rerun would submit another; the output names
-/// it with T02's reasons and the offline form; exit 5 (T10 §4.4). A
-/// withdrawal refused says the change waits and that approving it applies
-/// nothing.
+/// T02 asks (principal separation degraded, or the change loosens
+/// something): release item 35 lets `approvals approve` approve a change,
+/// so the change is left waiting, never withdrawn, decided or applied
+/// here; the output names T02's reasons, the approval to approve and the
+/// change to apply then, and the offline form; exit 6 (T10, rescue).
+/// `--yes` approves nothing. An approval andromedad did not name is not
+/// made up: `approvals list` shows it.
 #[test]
-fn reset_routes_online_withdraws_a_change_that_needs_an_approval() {
+fn reset_routes_online_leaves_a_change_that_needs_an_approval_waiting() {
     let v = volume();
     three_generations(&v);
-    let ask = json!({"effect": "ask", "reasons": [{"code": "adds_egress", "message": "x"}],
-                     "approval": APPROVAL});
-    let run = |name: &str, withdraw: (u16, String)| {
+    let run = |name: &str, approval: Value| {
+        let ask = json!({"effect": "ask", "reasons": [{"code": "adds_egress", "message": "x"}],
+                         "approval": approval});
         let socket = v.dir.path().join(format!("{name}.sock"));
         let seen = andromedad_script(
             &socket,
@@ -2526,10 +2525,6 @@ fn reset_routes_online_withdraws_a_change_that_needs_an_approval() {
                 (
                     "GET /v2/generations".to_owned(),
                     vec![(200, r#"{"current":3}"#.to_owned())],
-                ),
-                (
-                    format!("POST /v2/changes/{CHANGE}/withdraw"),
-                    vec![withdraw],
                 ),
                 (
                     "POST /v2/changes".to_owned(),
@@ -2542,45 +2537,31 @@ fn reset_routes_online_withdraws_a_change_that_needs_an_approval() {
         (output, requests)
     };
 
-    let withdrawn = json!({"change": {"id": CHANGE, "state": "withdrawn"}}).to_string();
-    let (output, requests) = run("withdrawn", (200, withdrawn));
-    assert_eq!(output.status.code(), Some(5), "{}", text(&output.stderr));
+    let (output, requests) = run("named", json!(APPROVAL));
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
     let err = text(&output.stderr);
     for part in [
-        &format!("approval of change {CHANGE} (adds_egress)"),
-        "it was withdrawn. Nothing was applied",
-        "then run `sudo andromeda rescue reset-routes`",
+        format!("approval of change {CHANGE} (adds_egress)"),
+        "left waiting and nothing was applied".to_owned(),
+        format!("`andromeda approvals approve {APPROVAL}`"),
+        format!("`andromeda change apply {CHANGE}`"),
+        "run `sudo andromeda rescue reset-routes`".to_owned(),
     ] {
-        assert!(err.contains(part), "{part}: {err}");
+        assert!(err.contains(&part), "{part}: {err}");
     }
-    assert!(
-        requests
-            .iter()
-            .any(|r| r.starts_with(&format!("POST /v2/changes/{CHANGE}/withdraw"))),
-        "{requests:?}"
-    );
     assert!(
         !requests
             .iter()
-            .any(|r| r.contains("/decide") || r.contains("/apply")),
+            .any(|r| r.contains("/withdraw") || r.contains("/decide") || r.contains("/apply")),
         "{requests:?}"
     );
 
-    let final_state = error("change_final", "the change is final", None);
-    let (output, requests) = run("not-withdrawn", (409, final_state));
-    assert_eq!(output.status.code(), Some(5), "{}", text(&output.stderr));
-    let err = text(&output.stderr);
+    let (output, _) = run("unnamed", Value::Null);
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
     assert!(
-        err.contains(
-            "could not be withdrawn and waits for an approval, but approving it applies nothing"
-        ),
-        "{err}"
-    );
-    assert!(
-        !requests
-            .iter()
-            .any(|r| r.contains("/decide") || r.contains("/apply")),
-        "{requests:?}"
+        text(&output.stderr).contains("`andromeda approvals list` shows it"),
+        "{}",
+        text(&output.stderr)
     );
 }
 
