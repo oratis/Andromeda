@@ -1,7 +1,7 @@
 # LISA Warden 映射的共用测试文件（T02 §4.13，验收门 G-E2）。T02、T11、T17 共用。
 #   Rust 侧：cargo test -p andromeda-policy --test mapping（T02-12）；
 #            andromeda-cli 的 gate 翻译测试对每个用例运行 translate(tool, input, cwd)，结果必须等于 actions。
-#   LISA 侧：integrations/lisa/conformance/（T11-14）。
+#   LISA 侧：integrations/lisa/conformance/run.mjs（T11-14），CI 的 ci.yml / lisa-compat 用固定版本的 LISA 跑。
 #
 # 类别是 LISA 的十一个（src/warden/types.ts），Track C 按固定提交的 classify.ts 核对过每个工具的类别（T02 §4.13）。
 # 这里模拟的是 Warden 本身，不含 LISA Web 聊天那一层权限（T11 F8）：Web 聊天里还会多一道 LISA 自己的询问。

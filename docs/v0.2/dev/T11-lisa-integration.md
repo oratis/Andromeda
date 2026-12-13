@@ -935,7 +935,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
   故意删掉一行 `tool-map.toml`、加一行注册表里没有的工具、改动一处快照，都已核对确实失败。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
 - **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件；probe 还从 LISA 构建出的 `classify.js` 读出 `*_WORDS` 词表，`check.py` 与移植里抄的词表逐个比对。所以 LISA 改了词表，两边要一起改。
-- **还没做**：钩子格式与插件布局的黑盒测试、MCP 握手（T09）、G-E2 一致性测试、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查。
+- **还没做**：钩子格式与插件布局的黑盒测试、MCP 握手（T09）、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查。G-E2 的 LISA 侧已由 T11-14 接上（§8）。
 
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3
 
@@ -962,7 +962,14 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 集成（容器、多 UID） | 会话幂等与重签；认领只能一次；cwd 不同时走自授权；子代理 `bash` 落到兜底会话且带污点；`danger-full-access` 旧会话被拒；Web 污点导入 |
 | 对抗：钩子失败即拒绝（真实 LISA，目标工具为写一个标记文件的 `bash`，断言标记文件不存在） | ① gate 在等待批准时被 SIGTERM；② 把 `<T>` 调到 2 s 让 LISA 超时杀钩子；③ 停掉 andromedad；④ 让桩 andromedad 返回非 JSON、缺 `effect`、HTTP 500、半截响应；⑤ 以 `lisa` 身份创建或改写 `~/.bash_profile`、`~/.profile`、`~/.bashrc`（应 EACCES），再以 root 植入 `exec(){ :; }` 后确认测试环境的 P3 预检把它还原；⑥ gate 被 SIGKILL：**预期调用会执行**——此用例锁定已知残余风险，L9 落地后翻转为“不执行” |
 | 对抗：隔离 | `agent` 进程读 `/proc/<lisa>/environ`、`LISA_HOME`、连 5757（有命名空间时失败）；`lisa` 写受保护文件、删 `plugins/andromeda`、创建 `skills/andromeda-x`；超大 `TOOL_INPUT`；`grep` 直通与程序垫片的子进程环境里没有清单 `S` 的变量 |
-| **G-E2 一致性** | `integrations/lisa/conformance/`：Node 脚本加载固定版本 LISA 的 `dist/warden/classify.js` 与 `dist/warden/policy.js`，读 `tests/policy-mapping.toml`。对每个 case：`classifyToolCall(tool, input, undefined, {workspaceRoot: context.cwd, sandboxMode:"workspace-write"})` 的 category 等于 `warden`；按 context 构造 `ActionRequest`（来源 interactive→chat、task→task、heartbeat→routine、channel→channel）调 `evaluate`（不带 `chat` 策略，`handoff` 视为 deny）得到的 verdict 等于 `expect.warden`；`andromeda gate translate --tool T --input J --cwd C` 打印的动作与 `actions` 按 JSON 相等。另有一组用例记录 Web 对话保护（F8）额外产生的询问 |
+| **G-E2 一致性** | `integrations/lisa/conformance/`：Node 脚本加载固定版本 LISA 的 `dist/warden/classify.js` 与 `dist/warden/policy.js`，读 `tests/policy-mapping.toml`。对每个 case：`classifyToolCall(tool, input, undefined, {workspaceRoot: context.cwd, sandboxMode:"workspace-write"})` 的 category 等于 `warden`；按 context 构造 `ActionRequest`（来源 interactive→chat、task→task、heartbeat→routine、channel→channel）调 `evaluate`（不带 `chat` 策略，`handoff` 视为 deny）得到的 verdict 等于 `expect.warden`；`andromeda gate translate --tool T --input J --cwd C` 打印的动作与 `actions` 按 JSON 相等。另有一组用例记录 Web 对话保护（F8）额外产生的询问。**现状（T11-14）**：见表下 |
+
+**现状（T11-14，[`conformance/run.mjs`](../../../integrations/lisa/conformance/run.mjs)）**：按上表做，细节上照 LISA 自己的 Warden 会话（`src/warden/session.ts` 的 `pipeline`）构造与判定，`LISA_HOME` 取 Linux 布局的 `/var/lib/andromeda/lisa`（表里路径用的就是它）：
+- `buildActionRequest` 带上 `LISA_HOME` 的敏感路径（`warden/`、`config.env`）与 `lisaHomes`；`evaluate` 带 Warden 的受保护路径（`warden/`）与任务状态路径（`tasks/`），不带 `chat` 策略；exec 提到 Warden 状态时同会话一样标记 `guarded`；
+  规则取 Andromeda 播种的 `warden-rules.seed.json`（不存在时取 LISA 的缺省，二者对判定等价）；用例可以给只供 LISA 侧读的 `warden_envelope`（任务确认过的信封）与 `known_url`（URL 已在对话里出现过），Rust 侧接受并忽略。
+- 另核对映射文件的 `lisa_version` 等于这个 LISA 的版本，类别集合等于 LISA 的 `ACTION_CATEGORIES`（顺序按 `warden_mapping()`）。gate 的翻译由 `andromeda-cli` 的 `the_gate_translates_every_mapping_case` 核对，不在这里重复。
+- 映射文件由 `run.mjs` 自带的严格读取器读（镜像里的 Node 没有 TOML 库）：只接受文件用到的子集，其余拒绝；`--parse` 打印读到的结果，[`tests/ci/test_lisa_conformance.py`](../../../tests/ci/test_lisa_conformance.py) 拿它与 Python 的 `tomllib` 比对真实的映射文件与边界写法，并用一个桩 LISA 包核对判定逻辑（一致、类别或判定不同、`handoff` 记为 deny、版本、未知来源、用法）。
+- CI：`ci.yml` 的 `lisa-compat` 作业（按镜像的方式安装固定的 LISA）在升级检查之后跑它；`tests/acceptance/gates.toml` 的 `G-E2/lisa` 指向这个作业并标为强制。对 LISA 0.34.0：38/38 一致（含 #390 把 Warden 更严的四例改为 ask、`mapping.rs` 的 `WARDEN_STRICTER` 名单）。
 
 对应验收门：G-E1、G-E2、G-S1、G-S3（经 T09/T08）。
 
@@ -983,7 +990,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异与 bwrap 快照已有，其余检查待做 | T11-2、T17 | M1 | 2 人日 |
 | T11-12 | 调度器动作命令行、出生检查 | T04-9 | M2 | 1.5 人日 |
 | T11-13 | 六个系统技能 | T09-6 | M2 | 3 人日 |
-| T11-14 | G-E2 一致性测试（LISA 侧） | T02-12 | M2 | 3 人日 |
+| T11-14 | G-E2 一致性测试（LISA 侧）。现状：已实现，见 §8 | T02-12 | M2 | 3 人日 |
 | T11-15 | `andromeda mcp wrap` 与 `mcp.json` 校验规则 | T06 stdin 流、T08-6 | M2 | 3 人日 |
 | T11-16 | Improve 桥接（依赖 L5） | L5 | M2 | 2 人日 |
 | T11-17 | 上游 issue L1–L10 撰写与跟进；L1/L2/L9 落地后切到 `full` 档与终态路由；L8 落地后为单会话进程设 `LISA_MODEL_EXTRA_HEADERS`、为 `serve --web` 打开上下文头 | — | M0–M2 | 3 人日 |

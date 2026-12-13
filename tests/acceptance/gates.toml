@@ -199,10 +199,10 @@ job = "rust"
 
 [[gate.part]]
 name = "lisa"
-enforced = false
+enforced = true
 script = "integrations/lisa/conformance/run.mjs"
-workflow = "images.yml"
-job = "container"
+workflow = "ci.yml"
+job = "lisa-compat"
 
 [[gate]]
 id = "G-F1"

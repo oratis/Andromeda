@@ -633,7 +633,7 @@ jobs:
       - run: images/linux/build.sh --target ${{ matrix.profile }} --arch ${{ matrix.arch }} --cache registry --output <PR: load，随后 docker save 成 out/image.tar | main: push-digest:ghcr.io/oratis/andromeda，随后 docker pull>
       - run: tests/images/test-layer-budget.sh image
       - run: tests/images/test-display-packages.sh       # 仅 cli（G-F1）
-      - run: >-                                           # 仅 cli：G-E2 的 LISA 侧，用镜像里的 Node 与固定版本的 LISA（T11 §8）
+      - run: >-                                           # 仅 cli：G-E2 的 LISA 侧，用镜像里的 Node 与固定版本的 LISA（T11 §8）；实际接在 ci.yml 的 lisa-compat（T11-14）
           docker run --rm --entrypoint /usr/lib/andromeda/node/bin/node -v "$PWD:/repo:ro" <镜像引用>
           /repo/integrations/lisa/conformance/run.mjs --lisa /usr/lib/andromeda/lisa/current --mapping /repo/tests/policy-mapping.toml
       - run: tests/images/test-sbom.sh
@@ -690,7 +690,7 @@ fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需
 
 - **签名**：`merge` 不做 cosign 签名，也不申请 `id-token: write`。[README](./README.md#7-需要你决定的问题) 的 Q9 已决定（仓库所有者，2026-12-06：“全部按照推荐进行”）：签名权限（`id-token: write`、`attestations: write`）只给 `release.yml` 的 `release` job（§4.10），验证命令固定的也是 `release.yml` 在标签上的身份，所以 `sha-` 标签不带签名。`merge` 与 `container` 的 `packages: write` 只用来推 `sha-` 标签与层缓存。
   SBOM 证明（`cosign attest --type spdxjson`，把各架构的 SBOM 附到对应 digest 上）同样只在发布时做，见 §4.10；`images.yml` 里 SBOM 只作为 `evidence-<profile>-<arch>` 工件上传。`merge` 末尾的注释已随 T17-14 改为指向这一决定。
-- **跳过的步骤**：没有 G-E2 的 LISA 侧一致性步骤，因为 `integrations/lisa/conformance/run.mjs` 与 `tests/policy-mapping.toml` 在本分支上都还不存在，由 T17-10 接上。
+- **跳过的步骤**：没有 G-E2 的 LISA 侧一致性步骤：它后来接在 `ci.yml` 的 `lisa-compat` 作业里（T11-14，用按镜像方式安装的同一个固定 LISA 与 Node），不在 `images.yml`。
   `test-sbom.sh` 已由 T12-6 与 T17-12 加入，见下文 T17-12 的现状。
 - **启动测试**：镜像里还没有 `andromeda-init`（T04-7）时，`test-container-boot.sh` 以 77 退出。工作流把 77 显示为一条 notice，并在 step summary 里写一行，job 不失败；其他非零退出码照常失败。
   这一判断由脚本在镜像里查找 `/usr/bin/andromeda-init` 得出，工作流里不写这个路径（`check_layout_paths.py`）。
@@ -1166,7 +1166,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-D2 | 假 key 的标记搜不到 | `g-d2-key-canary.sh` | `acceptance.yml` / `gates` | M1 |
 | G-D3 | 新增 OpenAI 兼容服务商只改 `providers.toml` | `g-d3-add-compat-provider.sh`：M1 用测试镜像覆盖出厂 `models/providers.toml` 加入 `acme`；M2 起改为 `andromeda change propose`；另有网关 crate 的集成测试 | 同上 | M1 |
 | G-E1 | 上游 LISA 固定版本、无私有补丁 | Containerfile 的 `lisa-build` 阶段：tag 与 commit 相符、`git diff --exit-code`（检查内容由 T11-2 维护，T12 §4.2） | `images.yml` / `container` | M1 起 |
-| G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（在构建出的 `cli` 镜像里） | `ci.yml` / `rust`；`images.yml` / `container` | M2 |
+| G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（按镜像方式安装的固定 LISA，T11-14） | `ci.yml` / `rust`；`ci.yml` / `lisa-compat` | M2 |
 | G-F1 | `cli` 不含显示相关包 | `tests/images/test-display-packages.sh` | `images.yml` / `container` | M1 |
 | G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`cargo test -p andromeda-cli`） | `ci.yml` / `rust` | cli 部分 M2（v0.2.0）；图形界面与 `--viewer` 部分 M3 |
 | G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（等 LISA 在镜像里运行与 T11-10）、`executor`（另等 #349）、`lisa`（等 `lisa_turn`）三部分，都还没强制（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
