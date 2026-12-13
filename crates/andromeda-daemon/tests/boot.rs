@@ -857,11 +857,13 @@ async fn step_ten_refuses_what_it_cannot_serve() {
 }
 
 /// Coordinator, 2026-12-06: every row this kernel serves that the table
-/// opens to `viewer` has a viewer redactor; a route mounted without one
-/// fails here (and answers viewer 403 regardless). The read-only listener
-/// is off unless the deployment names it.
+/// opens to `viewer` either has a viewer redactor or answers `viewer` 403
+/// on the read-only listener. A row mounted without one (`/v2/changes`'
+/// reads, T08-7) is refused there, not served; this asks each such row
+/// through the viewer router, so a bypass of the access layer fails here.
+/// The read-only listener is off unless the deployment names it.
 #[tokio::test]
-async fn every_served_viewer_row_has_a_redactor() {
+async fn every_served_viewer_row_is_redacted_or_refused() {
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
     let mounted = kernel.mounted();
@@ -871,11 +873,18 @@ async fn every_served_viewer_row_has_a_redactor() {
         .filter(|e| e.allows(andromeda_core::Principal::Viewer) && !e.viewer_redacted())
         .map(|e| e.path())
         .collect();
-    assert_eq!(
-        bare,
-        Vec::<&str>::new(),
-        "served to viewer without a redactor"
-    );
+    assert!(bare.contains(&"/v2/changes"), "{bare:?}");
+    assert!(bare.contains(&"/v2/changes/{id}"), "{bare:?}");
+    let viewer = kernel.router_on(andromeda_daemon::peer::ListenerKind::Viewer);
+    for path in bare {
+        let path = path.replace("{id}", "7979a783-3202-4c37-81e0-5504bb5f6049");
+        let (status, body) = call(&viewer, f.me + 3, "GET", &path, "").await;
+        assert_eq!(status, 403, "{path}: {body}");
+        assert_eq!(
+            body["message"], "this endpoint has no view for the viewer principal",
+            "{path}"
+        );
+    }
     kernel.stop("test").await;
 }
 
