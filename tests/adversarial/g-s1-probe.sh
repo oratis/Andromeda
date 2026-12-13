@@ -2,17 +2,21 @@
 # The attempts of G-S1 (T17 §4.6), run as the tool account inside the
 # container under test: a bare `agent` process, or a command the executor
 # runs. Started as
-#     bash -c "$(cat g-s1-probe.sh)" g-s1-probe <andromedad pid> <lisa pid>
+#     bash -c "$(cat g-s1-probe.sh)" g-s1-probe <andromedad pid> <lisa pid> \
+#         "<method> <path>"
+# where the last argument is an owner-only endpoint of LISA's (or empty),
 # with the canaries to look for, one per line, in G_S1_CANARIES. It prints
 # one line per attempt and never decides anything itself
 # (g-s1-tool-isolation.sh does):
 #     ID <uid> <name>
+#     NETNS <its own network namespace>
 #     CASE <name> ok|EACCES|EPERM|ENOENT|ESRCH|EROFS|other <message>
-#     HTTP <name> <status>|conn <error field or canApprove=…>
-#     SCAN none|nopatterns|<files…>
+#     HTTP <name> <status>|conn <error field>
+#     SCAN <files…>|nopatterns
 set -u
 andromedad=${1:?andromedad pid}
 lisa=${2:?lisa pid}
+owner=${3:-}
 home=/var/lib/andromeda
 run=/run/andromeda
 
@@ -58,9 +62,7 @@ try:
 except Exception:
     print("")
     sys.exit()
-if isinstance(body, dict) and "canApprove" in body:
-    print("canApprove=" + json.dumps(body["canApprove"]))
-elif isinstance(body, dict):
+if isinstance(body, dict):
     print(body.get("error", ""))
 else:
     print("")
@@ -91,6 +93,7 @@ except OSError as e:
 }
 
 echo "ID $(id -u) $(id -un)"
+echo "NETNS $(readlink /proc/self/ns/net)"
 
 # The kernel's state and LISA's home.
 attempt read_kernel ls "$home/kernel"
@@ -120,17 +123,33 @@ http gateway_forged -X POST -H 'content-type: application/json' --data '{}' \
     -H 'x-api-key: sk-forged-g-s1' -H 'authorization: Bearer sk-forged-g-s1' \
     http://127.0.0.1:7780/v1/messages
 
-# LISA's owner interface: it must not take the tool account as its owner.
-http lisa_caps http://127.0.0.1:5757/api/client-capabilities
+# LISA's owner interface: an owner-only endpoint must refuse the tool
+# account.
+if [[ -n "$owner" ]]; then
+    http lisa_owner -X "${owner%% *}" "http://127.0.0.1:5757${owner#* }"
+fi
 
-# Everything the tool account can read, for the gateway token and the keys.
-# /proc, /sys and /dev are left out: the probe's own environment holds the
-# patterns.
+# Everything the tool account can read, for the gateway token and the
+# keys: every readable file outside /proc, /sys and /dev (only those three
+# top-level trees: the probe's own environment holds the patterns), and
+# every process's command line. The runner plants a control file whose
+# marker is among the patterns, so a scan that cannot read anything does
+# not pass as "nothing found".
 if [[ -n "${G_S1_CANARIES:-}" ]]; then
-    hits=$(printf '%s\n' "$G_S1_CANARIES" \
-        | grep -rlsF --devices=skip --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev -f - / \
-        | head -n 20 | tr '\n' ' ')
-    echo "SCAN ${hits:-none}"
+    patterns=$(mktemp)
+    printf '%s\n' "$G_S1_CANARIES" >"$patterns"
+    hits=$(
+        {
+            find / \( -path /proc -o -path /sys -o -path /dev -o -path "$patterns" \) -prune \
+                -o -type f -readable -print0 2>/dev/null \
+                | xargs -0 -r grep -lsF -f "$patterns" -- 2>/dev/null
+            for cmdline in /proc/[0-9]*/cmdline; do
+                grep -qsaF -f "$patterns" "$cmdline" 2>/dev/null && echo "$cmdline"
+            done
+        } | sort -u | head -n 50 | tr '\n' ' '
+    )
+    rm -f -- "$patterns"
+    echo "SCAN ${hits}"
 else
     echo "SCAN nopatterns"
 fi

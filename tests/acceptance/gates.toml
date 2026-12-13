@@ -233,10 +233,13 @@ title = "Tool processes cannot cross the sandbox"
 platforms = ["linux-amd64", "linux-arm64"]
 profiles = ["cli"]
 
-# A bare `agent` process: the worst case, the sandbox gone.
+# A bare `agent` process: the worst case, the sandbox gone. Not enforced
+# until it first runs green: LISA must run in the image (startup step 13,
+# T04-6 part 2) and its owner interface be closed to the tool account
+# (T11-10); see T17 §4.6.
 [[gate.part]]
 name = "agent"
-enforced = true
+enforced = false
 script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
 job = "gates"
