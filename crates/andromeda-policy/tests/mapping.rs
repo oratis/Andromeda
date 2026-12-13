@@ -1,8 +1,9 @@
 //! The Rust side of the shared Warden mapping file `tests/policy-mapping.toml`
 //! (T02 §4.13, gate G-E2). Each case runs through `evaluate` with an
 //! envelope the factory rules issue for its context, so the expected
-//! verdicts are checked against the evaluator, not restated, and
-//! Andromeda must be at least as strict as Warden. The category records
+//! verdicts are checked against the evaluator, not restated. Andromeda is
+//! at least as strict as Warden except in the cases `WARDEN_STRICTER` lists
+//! with their reasons (`combined` still takes the stricter). The category records
 //! must equal `warden_mapping()`, their risks must be T01's, and the file
 //! must cover what §4.13 asks for. (That the gate really translates each
 //! case's tool into its actions is `andromeda-cli`'s test.)
@@ -224,11 +225,14 @@ const WARDEN_STRICTER: &[(&str, &str)] = &[
     ),
     (
         "exec_in_a_tainted_session",
-        "02 §6.3: sandboxed exec is allowed in disposable; Warden's tainted floor asks",
+        "T02 §4.7 taint_floor covers only network = full executions, so sandboxed exec stays \
+         allowed in a tainted session (02 §6.3 exec row); Warden's tainted floor asks",
     ),
     (
         "web_fetch_on_the_allowlist_in_a_tainted_session",
-        "an allowlisted host is a grant; Warden asks for a chosen destination the conversation has not shown",
+        "02 §6.3 network row allows a host on the allowlist, and T02 §4.7 taint_floor covers a \
+         NetworkRequest only when its grant's source is not Generation; Warden asks for a chosen \
+         destination the conversation has not shown (isTaintedEgress)",
     ),
 ];
 

@@ -4,6 +4,7 @@
 #   LISA 侧：integrations/lisa/conformance/（T11-14）。
 #
 # 类别是 LISA 的十一个（src/warden/types.ts），Track C 按固定提交的 classify.ts 核对过每个工具的类别（T02 §4.13）。
+# 这里模拟的是 Warden 本身，不含 LISA Web 聊天那一层权限（T11 F8）：Web 聊天里还会多一道 LISA 自己的询问。
 #
 # [[category]]：每个类别恰好一条，与 andromeda_policy::warden_mapping() 逐项相等（同序）。
 #   actions    该类别的工具经 T11 的 gate 翻译后可能成为的动作种类（T11 §4.6）；有几项是 T11 的翻译而不是 Warden 的本意，见 T02 §4.13。
@@ -15,7 +16,8 @@
 #   tool、input LISA 侧的工具名与入参；context.cwd 是调用的工作目录（LISA 的 workspaceRoot、gate 的 --cwd）。
 #   actions    gate 把 tool + input 翻译成的 T01 动作，按 JSON 比较。TOML 没有 null：省略的可选字段就是 null。
 #   expect     andromeda：出厂规则按 context 签发的信封下 evaluate 的判定；risk 为其风险等级（省略 = null）；reasons 为其原因码集合。
-#              三者由 Rust 侧对真实的 evaluate 检查，不是转述；Andromeda 必须至少和 Warden 一样严。
+#              三者由 Rust 侧对真实的 evaluate 检查，不是转述；Andromeda 比 Warden 宽的用例只能是
+#              tests/mapping.rs 的 WARDEN_STRICTER 逐条列出、写明理由的那些（合成判定仍取较严的）。
 #              warden：Warden 在 Andromeda 种下的 rules.json（#388：categories 为空，bash 在 chat 与 task 来源自动）下的判定；
 #              Track C 按 LISA 016c44cf 的 classify 与 evaluate 核对（2026-12-13）。工作区内的 write/edit/apply_patch 算有沙箱
 #              （chat 未带污点即放行），删除、工作区外的写入、bash 以外的执行（含 task）询问；带污点的运行与 channel 类来源是底线。
