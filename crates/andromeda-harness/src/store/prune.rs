@@ -104,6 +104,9 @@ impl GenerationStore {
         self.remove_leftovers(&mut pruned);
         pruned.generations.sort();
         pruned.generations.dedup();
+        if let Err(err) = self.prune_factory_indexes() {
+            pruned.failures.push(format!("factory listings: {err}"));
+        }
         match self.collect_objects(live, now) {
             Ok((objects, bytes)) => {
                 pruned.objects = objects;
@@ -114,6 +117,26 @@ impl GenerationStore {
                 .push(format!("objects not collected: {err}")),
         }
         Ok(pruned)
+    }
+
+    /// Remove a generation that was written but never became current: an
+    /// apply that stopped before its switch (T08 §4.8 steps 3–6). Refuses
+    /// the current, good and pinned generations and any not newer than
+    /// `current`.
+    ///
+    /// # Errors
+    /// The generation is protected or the removal failed.
+    pub fn discard(&self, _lock: &StoreLock, generation: GenerationId) -> Result<(), StoreError> {
+        let pointers = self.pointers()?;
+        if pointers.current.is_some_and(|c| generation <= c)
+            || pointers.good == Some(generation)
+            || pointers.pinned.contains(&generation)
+        {
+            return Err(StoreError::Invalid(format!(
+                "generation {generation} is not an unused new generation"
+            )));
+        }
+        self.remove_generation(generation)
     }
 
     /// Rename the generation away (it is gone from then on), then remove

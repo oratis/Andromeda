@@ -100,6 +100,30 @@ pub const APT_WORKER_RAISED: CapabilitySet = CapabilitySet::CHOWN
 /// the mount namespace's setup; the narrowing to the five removes it there.
 pub const APT_WORKER_NAMESPACE: CapabilitySet = CapabilitySet::SYS_ADMIN;
 
+/// The helper's first act when the environment grants `CAP_SYS_ADMIN`: it
+/// leaves the effective set at once. The helper never uses it; it keeps it
+/// in its permitted and bounding sets only so that the apt worker it starts
+/// before step 7 can (T06-18 D1 (a)), and step 7 removes it from those too
+/// (#262 review: steps 1–6 ran with it effective).
+///
+/// # Errors
+/// `capget` or `capset` failed.
+pub fn lower_namespace() -> io::Result<()> {
+    let held = capabilities(None)?;
+    if !held.effective.contains(APT_WORKER_NAMESPACE) {
+        return Ok(());
+    }
+    set_capabilities(
+        None,
+        CapabilitySets {
+            effective: held.effective.difference(APT_WORKER_NAMESPACE),
+            permitted: held.permitted,
+            inheritable: held.inheritable,
+        },
+    )?;
+    Ok(())
+}
+
 /// The worker's narrowing, before anything else it does: the bounding set
 /// to [`APT_WORKER`] (`SETPCAP` is kept, so it goes last only in the
 /// launcher) and, when held, [`APT_WORKER_NAMESPACE`]; permitted the same,
@@ -220,6 +244,32 @@ pub fn drop_startup_only() -> io::Result<CapabilitySet> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    /// The helper drops `SYS_ADMIN` from its effective set at once, and keeps
+    /// it where the worker inherits it from (#262 review). Needs root with
+    /// `SYS_ADMIN` effective; capability sets are per thread, so the test
+    /// lowers a thread of its own.
+    #[test]
+    fn the_helper_lowers_sys_admin_at_once_and_keeps_it_for_the_worker() {
+        let held = capabilities(None).unwrap();
+        if !rustix::process::geteuid().is_root() || !held.effective.contains(APT_WORKER_NAMESPACE) {
+            eprintln!("skipped: needs root with CAP_SYS_ADMIN effective");
+            return;
+        }
+        std::thread::spawn(|| {
+            lower_namespace().unwrap();
+            let after = capabilities(None).unwrap();
+            assert!(!after.effective.contains(CapabilitySet::SYS_ADMIN));
+            assert!(after.permitted.contains(CapabilitySet::SYS_ADMIN));
+            assert!(capability_is_in_bounding_set(CapabilitySet::SYS_ADMIN).unwrap());
+            // Everything else stays effective; a second call changes nothing.
+            assert!(after.effective.contains(CapabilitySet::SETPCAP));
+            lower_namespace().unwrap();
+            assert_eq!(capabilities(None).unwrap(), after);
+        })
+        .join()
+        .unwrap();
+    }
 
     /// The fallback of T06-18 (#262 review, blocker 1): a worker that kept
     /// `SYS_ADMIN` can drop it from its bounding and permitted sets after
