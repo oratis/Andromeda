@@ -1285,6 +1285,53 @@ fn doctor(message: &DoctorMsg) -> String {
             }
             line
         }
+        DoctorMsg::McpServersNone => "no third-party MCP server is configured for LISA".to_owned(),
+        DoctorMsg::McpServersUnreported { plugins } => format!(
+            "andromedad did not say whether {} configure(s) MCP servers (an andromedad from \
+             before `mcp_servers`)",
+            plugins.join(", ")
+        ),
+        DoctorMsg::McpServersUnsandboxed {
+            servers,
+            unnamed,
+            unreported,
+        } => {
+            let mut line = if servers.is_empty() {
+                String::from("LISA has third-party MCP configuration")
+            } else {
+                format!(
+                    "{} third-party MCP server(s): {}",
+                    servers.len(),
+                    servers.join(", ")
+                )
+            };
+            if !unnamed.is_empty() {
+                let _ = write!(
+                    line,
+                    "{} {} (servers not named here)",
+                    if servers.is_empty() {
+                        " in"
+                    } else {
+                        "; also in"
+                    },
+                    unnamed.join(", ")
+                );
+            }
+            if !unreported.is_empty() {
+                let _ = write!(
+                    line,
+                    "; andromedad did not say about {}",
+                    unreported.join(", ")
+                );
+            }
+            line.push_str(
+                ". In this version they are not sandboxed by the executor: a local server runs \
+                 as LISA's own child with LISA's privileges, network and environment, the model \
+                 gateway token and LISA_WEB_TOKEN included, until `andromeda mcp wrap` (v0.2.x); \
+                 their results taint the session",
+            );
+            line
+        }
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,

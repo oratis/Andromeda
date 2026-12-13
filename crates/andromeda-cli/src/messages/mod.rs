@@ -1164,6 +1164,21 @@ pub(crate) enum DoctorMsg {
         good: Option<u64>,
         tainted: bool,
     },
+    /// `mcp_servers`: no third-party MCP server is configured for LISA.
+    McpServersNone,
+    /// Third-party MCP servers (`name` or `name (plugin p)`) and the
+    /// configurations whose servers are not named, by path: not sandboxed
+    /// by the executor in v0.2.0 (T11-15, `mcp wrap`, is v0.2.x).
+    McpServersUnsandboxed {
+        servers: Vec<String>,
+        unnamed: Vec<String>,
+        /// Plugins the answer does not say about.
+        unreported: Vec<String>,
+    },
+    /// Plugins andromedad does not say about, and nothing else to warn of.
+    McpServersUnreported {
+        plugins: Vec<String>,
+    },
     Approvals {
         pending: u64,
         oldest_seconds: Option<u64>,
@@ -2311,6 +2326,9 @@ mod tests {
             DoctorMsg::ProvidersNotProbed { .. } => "ProvidersNotProbed",
             DoctorMsg::ProvidersNoKey => "ProvidersNoKey",
             DoctorMsg::Generation { .. } => "Generation",
+            DoctorMsg::McpServersNone => "McpServersNone",
+            DoctorMsg::McpServersUnsandboxed { .. } => "McpServersUnsandboxed",
+            DoctorMsg::McpServersUnreported { .. } => "McpServersUnreported",
             DoctorMsg::Approvals { .. } => "Approvals",
             DoctorMsg::NotStopped => "NotStopped",
             DoctorMsg::Stopped { .. } => "Stopped",
@@ -2374,6 +2392,9 @@ mod tests {
         "LimitsNotDelegated",
         "LisaWebNotReported",
         "LisaWebReachable",
+        "McpServersNone",
+        "McpServersUnreported",
+        "McpServersUnsandboxed",
         "NoNewPrivsClear",
         "NoNewPrivsSet",
         "NoNewPrivsUnknown",
@@ -2719,6 +2740,25 @@ mod tests {
             DoctorMsg::Approvals {
                 pending: 2,
                 oldest_seconds: Some(301),
+            },
+            DoctorMsg::McpServersNone,
+            DoctorMsg::McpServersUnsandboxed {
+                servers: vec!["github".into(), "notes-db (plugin notes)".into()],
+                unnamed: vec![],
+                unreported: vec![],
+            },
+            DoctorMsg::McpServersUnsandboxed {
+                servers: vec!["github".into()],
+                unnamed: vec!["plugins/broken".into()],
+                unreported: vec!["plugins/old".into()],
+            },
+            DoctorMsg::McpServersUnsandboxed {
+                servers: vec![],
+                unnamed: vec!["mcp.json".into()],
+                unreported: vec![],
+            },
+            DoctorMsg::McpServersUnreported {
+                plugins: vec!["plugins/notes".into(), "plugins/quiet".into()],
             },
             DoctorMsg::NotStopped,
             DoctorMsg::Stopped {

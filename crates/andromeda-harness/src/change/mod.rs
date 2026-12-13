@@ -25,6 +25,7 @@ pub use preview::{
 pub(crate) use propose::effective as effective_content;
 pub use propose::{ChangeError, Operation, Proposal, Submitter, effective_operations, propose};
 pub use table::{Category, PathClass, PathError, classify_path};
+pub(crate) use validate::mcp_servers;
 pub use validate::{
     AfterOrder, ChannelHosts, ChannelUrls, Finding, ImagePackageManagers, MAX_PACKAGES,
     MAX_SCHEDULES, MAX_SERVICES, MAX_TOOLS, ModelFacts, ModelRegistry, ModelsText,

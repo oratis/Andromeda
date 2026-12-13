@@ -41,6 +41,7 @@
 | `sandbox` | `GET /v2/services` 的 `spawner` | `ready` | — | 不可用：执行类请求会得到 `sandbox_unavailable` |
 | `services` | `GET /v2/services` | 全部 `ready` | 非关键服务 `backoff`、`failed` | 关键服务 `failed`，或处于安全模式 |
 | `providers` | `GET /v2/models/providers` 的 `last_probe`（T05） | 全部 `ok` | 部分失败 | 没有任何 `ok` 的服务商 |
+| `mcp_servers` | `GET /v2/harness` 条目的 `mcp_servers`（T08） | 没有第三方 MCP 服务器 | 列出它们：v0.2.0 里不在执行器的沙箱中（T11-15 推迟到 v0.2.x，T11 §4.4.4） | — |
 | `generation` | `health.generation` | 当前代际已标记良好 | 未标记良好，或带“待复核” | — |
 | `approvals` | `health.approvals` | 没有超过有效期一半的待定事项 | 有（F04 §6.1） | — |
 | `stopped` | `health.stopped` | 未停止 | 紧急停止中 | — |
