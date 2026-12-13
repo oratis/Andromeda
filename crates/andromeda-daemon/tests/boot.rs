@@ -242,6 +242,7 @@ fn assert_failure(
 /// writes `daemon.started`, serves the control socket and, on shutdown,
 /// writes `daemon.stopping`; the next start reuses the same key.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one first start, served, stopped and restarted
 async fn a_first_start_initializes_serves_and_stops_cleanly() {
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
@@ -279,7 +280,7 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(who["principal"], "kernel");
     let (status, health) = get(&socket, "/v2/health").await;
     assert_eq!(status, 200);
-    // No executor service yet (T06-10): never reported as "ok".
+    // Steps not run yet (`PENDING_STEPS`): never reported as "ok".
     assert_eq!(health["status"], "degraded");
     assert_eq!(health["volume_schema"], 1);
     // F06 §3.2 keys this build cannot fill yet are present as null.
@@ -304,9 +305,10 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
 
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
-    // Step 7 records the posture it determined (T07 §4.8). Step 13 ran:
-    // no LISA is installed here, so P1 fails it (`service.exited`), and it
-    // never starts.
+    // Step 8 wrote generation 1, and says so (F07 §4.1, T04 §4.3); step 7
+    // records the posture it determined (T07 §4.8). Step 13 ran: no LISA
+    // is installed here, so P1 fails it (`service.exited`), and it never
+    // starts.
     let lifecycle = || -> Vec<Value> {
         f.audit()
             .into_iter()
@@ -327,16 +329,22 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     let records = lifecycle();
     assert_eq!(
         kinds(&records),
-        ["daemon.started", "posture.determined", "daemon.stopping"]
+        [
+            "daemon.started",
+            "generation.activated",
+            "posture.determined",
+            "daemon.stopping"
+        ]
     );
+    assert_eq!(records[1]["data"]["source"], "factory");
     assert!(!f.kinds().iter().any(|k| k == "service.started"));
     let started = &records[0]["data"];
     assert_eq!(started["volume"]["status"], "initialized");
     assert_eq!(started["signing_key"]["id"], key_id.as_str());
     assert_eq!(started["signing_key"]["generated"], true);
     assert_eq!(started["recovered"]["sessions_recovered"], 0);
-    assert_eq!(records[1]["data"]["trigger"], "startup");
-    assert_eq!(records[2]["data"]["reason"], "signal");
+    assert_eq!(records[2]["data"]["trigger"], "startup");
+    assert_eq!(records[3]["data"]["reason"], "signal");
     assert!(f.failure_file().is_none());
 
     // A restart finds the volume current and keeps the key.
@@ -349,6 +357,7 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
         kinds(&lifecycle()),
         [
             "daemon.started",
+            "generation.activated",
             "posture.determined",
             "daemon.stopping",
             "daemon.started",
@@ -489,8 +498,11 @@ async fn a_failure_after_daemon_started_is_audited() {
     fs::write(&builtin, "schema = 1\n[ceiling]\n").unwrap();
     assert_failure(f.boot().await, 9, "builtin_policy_invalid", 65);
     let audit = f.audit();
-    assert_eq!(f.kinds(), ["daemon.started", "daemon.stopping"]);
-    let data = &audit[1]["data"];
+    assert_eq!(
+        f.kinds(),
+        ["daemon.started", "generation.activated", "daemon.stopping"]
+    );
+    let data = &audit[2]["data"];
     assert_eq!(
         (&data["reason"], &data["step"], &data["code"]),
         (
