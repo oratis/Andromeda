@@ -705,22 +705,11 @@ mod tests {
         assert!(TABLE.len() > 60, "{}", TABLE.len());
         for (name, row) in TABLE.iter() {
             assert!(name.parse::<andromeda_core::ItemName>().is_ok(), "{name}");
+            // One list of Warden's categories: T02's (`warden_mapping`).
             assert!(
-                // Warden's categories (LISA `src/warden/types.ts`).
-                [
-                    "read",
-                    "self",
-                    "draft",
-                    "write",
-                    "exec",
-                    "network",
-                    "send",
-                    "publish",
-                    "purchase",
-                    "delete",
-                    "credential",
-                ]
-                .contains(&row.warden.as_str()),
+                andromeda_policy::warden_mapping()
+                    .iter()
+                    .any(|m| m.warden == row.warden),
                 "{name}: {}",
                 row.warden
             );
@@ -1215,5 +1204,141 @@ mod tests {
                 assert!(row.field.is_some(), "{name}: needs a field");
             }
         }
+    }
+
+    /// An input of one field.
+    fn one(field: &str, value: &str) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert(field.to_owned(), Value::from(value));
+        Value::Object(map)
+    }
+
+    /// The actions of a call as they will be after L2: a spawning tool that
+    /// M1 refuses before translating is translated all the same.
+    fn translated(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
+        match actions(tool, input, cwd) {
+            Err(_) if row(tool).is_some_and(|r| r.m1 == M1::Deny) => {
+                from_row(tool, row(tool).unwrap(), input, cwd)
+            }
+            other => other,
+        }
+    }
+
+    /// Rows whose translation is known not to fit their Warden category
+    /// yet, and why. Each must still fail, so closing a gap fails here
+    /// until the row leaves this list. Empty since #369: `github` reads for
+    /// Warden's six read actions.
+    const KNOWN_GAPS: [(&str, &str); 0] = [];
+
+    /// T02 §4.13 and this table agree (#344 review): every row names one of
+    /// Warden's categories, and what the gate translates the tool into is
+    /// an action that category admits. Each row is translated with an input
+    /// of the row's own category (an `apply_patch` without a delete,
+    /// `github`'s read action, `takoapi`'s `discover`); the categories that
+    /// follow the input are the mapping file's cases.
+    #[test]
+    fn every_tool_translates_into_actions_its_warden_category_admits() {
+        let (_temp, cwd) = cwd();
+        for (name, row) in TABLE.iter() {
+            let category = andromeda_policy::warden_mapping()
+                .iter()
+                .find(|m| m.warden == row.warden)
+                .unwrap_or_else(|| panic!("{name}: {} is not a Warden category", row.warden));
+            let field = row.field.as_deref().unwrap_or("path");
+            let inputs = match row.translate {
+                Kind::Bash => vec![json!({"command": "cargo test"})],
+                Kind::ReadFile | Kind::WriteFile => vec![one(field, "a.txt")],
+                Kind::Inspect | Kind::Reason | Kind::NetworkFixed | Kind::ExecuteProgram => {
+                    vec![json!({})]
+                }
+                Kind::ApplyPatch => vec![one(
+                    field,
+                    "*** Begin Patch\n*** Add File: a.txt\n+x\n*** Update File: b.txt\n\
+                     *** Move to: c.txt\n*** End Patch\n",
+                )],
+                Kind::NetworkUrl => vec![one(field, "https://example.org/x")],
+                Kind::Takoapi => vec![json!({"action": "discover"})],
+                Kind::Github => vec![json!({"action": "issue_list"})],
+                Kind::Scheduled => vec![json!({"action": "list"}), json!({"action": "add"})],
+                Kind::McpConfig => vec![json!({"action": "add"})],
+            };
+            let gap = KNOWN_GAPS.iter().find(|(tool, _)| tool == name);
+            let mut fits = true;
+            for input in inputs {
+                let actions = translated(name, &input, &cwd)
+                    .unwrap_or_else(|e| panic!("{name} {input}: {e:?}"));
+                fits &= actions.iter().all(|action| category.admits(action));
+                assert!(
+                    fits || gap.is_some(),
+                    "{name} {input}: {} is not all {} actions",
+                    json_of(&actions),
+                    row.warden
+                );
+            }
+            assert!(
+                !(fits && gap.is_some()),
+                "{name} fits its category now: remove it from KNOWN_GAPS"
+            );
+        }
+    }
+
+    /// The paths of an action as the gate spells them on this host: the
+    /// mapping file uses the Linux layout's, and macOS spells `/var` as
+    /// `/private/var`.
+    fn host_spelling(mut value: Value) -> Value {
+        match &mut value {
+            Value::Object(map) => {
+                for (key, item) in map.iter_mut() {
+                    *item = match (key.as_str(), item.take()) {
+                        ("path" | "source" | "destination" | "cwd", Value::String(path)) => {
+                            Value::String(
+                                canon(Path::new(&path))
+                                    .map_or(path, |p| p.to_string_lossy().into_owned()),
+                            )
+                        }
+                        (_, other) => host_spelling(other),
+                    };
+                }
+            }
+            Value::Array(items) => {
+                for item in items.iter_mut() {
+                    *item = host_spelling(item.take());
+                }
+            }
+            _ => {}
+        }
+        value
+    }
+
+    /// The cases of the shared mapping file (T02 §4.13,
+    /// `tests/policy-mapping.toml`) are what the gate really emits (#344
+    /// review): each case's tool and input translate into its `actions`.
+    /// A `pending` case must still translate otherwise, so closing the gap
+    /// fails here until the mark goes.
+    #[test]
+    fn the_gate_translates_every_mapping_case() {
+        let file =
+            andromeda_policy::mapping::load(include_str!("../../../../tests/policy-mapping.toml"))
+                .unwrap();
+        let mut failures = Vec::new();
+        for case in &file.case {
+            let want = host_spelling(serde_json::to_value(&case.actions).unwrap());
+            let got = translated(&case.tool, &case.input, &case.context.cwd).map(|a| json_of(&a));
+            match (&case.pending, got) {
+                (_, Err(e)) => failures.push(format!("{}: refused {e:?}", case.id)),
+                (None, Ok(got)) if got != want => {
+                    failures.push(format!(
+                        "{}: the gate gives {got}, the file {want}",
+                        case.id
+                    ));
+                }
+                (Some(why), Ok(got)) if got == want => failures.push(format!(
+                    "{}: the gate gives the file's actions now; remove pending ({why})",
+                    case.id
+                )),
+                _ => {}
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 }

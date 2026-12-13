@@ -21,7 +21,12 @@ andromeda-mcp.workspace = true
 andromeda-policy.workspace = true
 andromeda-runtime.workspace = true
 chrono.workspace = true
-clap.workspace = true
+# `string`: the completions rebuild the command without its hidden entry
+# points, with names that are not `'static` (no extra crate).
+clap = { workspace = true, features = ["string"] }
+# `andromeda completions bash|zsh|fish` (T10 §4.6.11, T10-19): the version
+# the owner approved for download (coordinator, 2026-12-12), pinned.
+clap_complete = "=4.6.12"
 # Safe wrappers for getuid (the 401 explanation, T10 §4.3) and terminal echo
 # control (`keys add`, T10-5). Already in the lockfile through tempfile.
 rustix = { version = "1.1.6", features = ["fs", "process", "termios"] }

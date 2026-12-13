@@ -13,7 +13,9 @@
 //!    the rollback to it, a good one exists, and no automatic rollback was
 //!    tried for this generation yet ([`rollback_target`]), the kernel
 //!    rolls back to it and verifies the result ([`Rollback`], T08-11's
-//!    `fallback_at_start`). The marker is deleted (`safe_mode.cleared`,
+//!    `fallback_at_start` through [`crate::fallback::FallbackToGood`] at
+//!    the start; the running kernel leaves it to the next start, with
+//!    [`NoRollback`]). The marker is deleted (`safe_mode.cleared`,
 //!    `how = "rolled_back"`) once `lisa.health` passes: by the rollback's
 //!    own verification while the kernel runs, or at the start once step 13
 //!    has started LISA again ([`SafeMode::lisa_ready`]);
@@ -314,8 +316,11 @@ pub trait Rollback: Send + Sync + 'static {
     fn roll_back(&self, to: GenerationId, earlier: Earlier) -> BoxFut<'_, Result<Outcome, String>>;
 }
 
-/// Until T08-11's rollback is wired (#244): every automatic rollback is
-/// refused, and safe mode stays, which is the safe side.
+/// No automatic rollback, and none recorded as tried: the running
+/// kernel's (step 13), until T04-11 part 2's reload ports let it take a
+/// new generation while it runs. The next start makes the rollback, before
+/// step 9 ([`crate::fallback::FallbackToGood`]); safe mode stays until
+/// then, which is the safe side.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoRollback;
 
@@ -325,7 +330,7 @@ impl Rollback for NoRollback {
     }
 
     fn roll_back(&self, _to: GenerationId, _: Earlier) -> BoxFut<'_, Result<Outcome, String>> {
-        Box::pin(async { Err("automatic rollback is not available in this build (T08-11)".into()) })
+        Box::pin(async { Err("this kernel does not roll back while it runs (T04-11)".into()) })
     }
 }
 
@@ -349,6 +354,74 @@ pub struct HealthView {
     pub active: bool,
     pub since: Option<DateTime<Utc>>,
     pub service: Option<String>,
+    /// The pending item for a person (#244's decision, #336 review
+    /// blocker): T08-11 answered that going back to `good` needs one.
+    /// `None` otherwise.
+    pub needs_person: Option<NeedsPersonView>,
+}
+
+/// A rollback that waits for a person: from `generation` (the one safe
+/// mode tried to leave, `auto_rollback.attempted_for`) to `to` (`good`),
+/// and T08-11's `why`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NeedsPersonView {
+    pub generation: u64,
+    pub to: u64,
+    pub why: Option<String>,
+}
+
+impl HealthView {
+    /// Without a pending item whose rollback has been made: `to` is
+    /// current already (`rescue rollback --to <good>` without
+    /// `clear-safe-mode`; #336 re-review). Safe mode stays until the marker
+    /// is cleared, but nobody is told to roll back again.
+    #[must_use]
+    pub fn as_of(mut self, current: GenerationId) -> Self {
+        if self
+            .needs_person
+            .as_ref()
+            .is_some_and(|p| p.to == current.get())
+        {
+            self.needs_person = None;
+        }
+        self
+    }
+
+    /// What `viewer` and `tool` see: an allowlist, copied field by field
+    /// (the coordinator's rule for what viewer reads, #266; #336
+    /// re-review). T08-11's `why` is never copied: it is free text, an
+    /// error may carry a path, and F06 §3.7 gives `viewer` no reasons.
+    #[must_use]
+    pub fn for_viewer(&self) -> ViewerHealth {
+        ViewerHealth {
+            active: self.active,
+            since: self.since,
+            service: self.service.clone(),
+            needs_person: self.needs_person.as_ref().map(|p| ViewerNeedsPerson {
+                generation: p.generation,
+                to: p.to,
+                why: (),
+            }),
+        }
+    }
+}
+
+/// [`HealthView`] for `viewer` and `tool` ([`HealthView::for_viewer`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ViewerHealth {
+    pub active: bool,
+    pub since: Option<DateTime<Utc>>,
+    pub service: Option<String>,
+    pub needs_person: Option<ViewerNeedsPerson>,
+}
+
+/// [`NeedsPersonView`] without the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ViewerNeedsPerson {
+    pub generation: u64,
+    pub to: u64,
+    /// Always `null`: the key stays, so the shape is the one the others see.
+    pub why: (),
 }
 
 /// What the start does about a marker it finds (F07 §4.3, last line).
@@ -431,16 +504,27 @@ impl SafeMode {
                 active: false,
                 since: None,
                 service: None,
+                needs_person: None,
             },
             OnDisk::Present(m) => HealthView {
                 active: true,
                 since: Some(m.entered_at),
                 service: m.held().into_iter().next(),
+                needs_person: m
+                    .auto_rollback
+                    .as_ref()
+                    .filter(|a| a.result == RollbackResult::NeedsPerson)
+                    .map(|a| NeedsPersonView {
+                        generation: a.attempted_for,
+                        to: a.to,
+                        why: a.why.clone(),
+                    }),
             },
             OnDisk::Unreadable(_) => HealthView {
                 active: true,
                 since: None,
                 service: None,
+                needs_person: None,
             },
         }
     }
@@ -778,23 +862,31 @@ impl SafeMode {
 
     /// The kernel settled after its boot loop (`start_recovery`, F07
     /// §4.1): `service` (`andromedad`) is released as [`Self::clear`]
-    /// does, audited `safe_mode.cleared{how: "settled"}`. Two markers stay:
-    /// one whose automatic rollback is made but still waits for
-    /// `lisa.health`, left to [`Self::lisa_ready`] (F07 §4.3 step 2), and
-    /// one whose fallback needs a person: its pending item must not vanish
-    /// while the generation that looped stays current (#244, #345 review).
-    /// One with no attempt (a build that cannot roll back) or a fallback
-    /// that was not made or failed is released. `false` when nothing was.
+    /// does, audited `safe_mode.cleared{how: "settled"}`. Three markers
+    /// stay: one whose automatic rollback is made but still waits for
+    /// `lisa.health`, left to [`Self::lisa_ready`] (F07 §4.3 step 2); one
+    /// whose fallback needs a person: its pending item must not vanish
+    /// while the generation that looped stays current (#244, #345 review);
+    /// and one whose fallback wrote a generation that then failed its
+    /// checks or was interrupted (F07 §4.3 step 3, stay in safe mode). One
+    /// with no attempt (a build that cannot roll back) or a fallback that
+    /// wrote nothing (`NotMade`) is released. `false` when nothing was.
     ///
     /// # Errors
     /// As [`Self::clear`].
     pub async fn settled(&self, service: &str) -> Result<bool, String> {
         let waiting = matches!(
             self.marker().and_then(|m| m.auto_rollback),
-            Some(AutoRollback {
-                result: RollbackResult::RolledBack | RollbackResult::NeedsPerson,
-                ..
-            })
+            Some(
+                AutoRollback {
+                    result: RollbackResult::RolledBack | RollbackResult::NeedsPerson,
+                    ..
+                } | AutoRollback {
+                    result: RollbackResult::Failed,
+                    generation: Some(_),
+                    ..
+                }
+            )
         );
         if waiting {
             return Ok(false);

@@ -230,7 +230,7 @@ andromedad 先在内部创建会话（来源见下）并写入污点 `unknown: t
 | `lisa_heartbeat` | `N heartbeat run`；清单带 `task` 时追加任务名 | `ANDROMEDA_LISA_SURFACE=heartbeat` | `heartbeat` |
 | `lisa_prompt` | `N --approval auto --no-idle --no-reflect "<前缀>\n<prompt>"`，前缀固定为 `[Andromeda 日程 <name>]`，保证不等于子命令名、不以 `--` 开头（F23） | `ANDROMEDA_LISA_SURFACE=prompt` | `heartbeat`（`task` 需要 T01 改动，见 §12） |
 
-墙钟上限取所生成信封的 `wall_seconds`（心跳模板 1800 s，T02 表 A）；超时由 andromedad 经特权助手终止进程组。
+墙钟上限取会话预算与日程清单 `[budget]` 的 `wall_seconds` 中较小的正值，不超过 14 400 秒；两者都没有正值时取 1800 秒（`DEFAULT_WALL_SECONDS`，T04 §4.7）。信封的 `wall_seconds` 限定的是会话里执行命令的时长，个人姿态下心跳模板的 0 表示会话不可执行命令，不是 LISA 进程的上限。超时由 andromedad 经特权助手终止进程组。
 `lisa heartbeat run` 自带运行锁与“主动模式”开关（`src/heartbeat/runner.ts:79-101`），重复触发会被 LISA 自己跳过。
 通道（M2 起）：每个启用的通道一个被监督服务 `N serve --channels <name>`，`ANDROMEDA_LISA_SURFACE=channel`，会话来源 `channel{name}`，由 andromedad 在服务启动时创建并经 `ANDROMEDA_SESSION` 传入。
 
@@ -982,7 +982,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 8 | T04 §4.2 | 部署配置增加 `[lisa] hook_profile`；`andromedad --check` 校验 §4.4.2 的 `<W>`、`<T>` 不变量；T04 §4.7 `lisa_prompt` 的来源暂限 `heartbeat` |
 | 9 | T08 §4.2 | LISA 域表增加：`skills/andromeda-*/**` 为 Ring 0；`skills/*/tool.js`、`approved.json` 拒绝；`config.env`、`.home/` 不进代际；占位文件常在；`mcp.json` stdio 必须经 `mcp wrap`；`${VAR}` 不得引用保留变量 |
 | 10 | T08 §4.8 | 重载表按本文结论改：`Tool`（经 MCP 暴露）需重启 `lisa`（客户端不处理 `list_changed`，F7）；`Channel` 只重启对应通道服务；`Schedule`（`heartbeat.json`）不重启；`Hook`、`LisaConfig` 重启 `lisa` |
-| 11 | T02 | `builtin.toml` 增加 `[[deny_tool]]`（Ring 0，Ring 1 可追加），出厂含 `lisa_unconfined_spawn`；增加 harness 对 `${lisa_home}` 受保护文件的只拒写规则；§4.13 的 `read` 类可映射到 `Reason`；`policy-mapping.toml` 的 `bash` 用例改为 `input = {command = "cargo test"}`、新增 `context.cwd`、`limits` 中未请求的维度为 null、`network` 为 `allowlist` |
+| 11 | T02 | `builtin.toml` 增加 `[[deny_tool]]`（Ring 0，Ring 1 可追加），出厂含 `lisa_unconfined_spawn`；增加 harness 对 `${lisa_home}` 受保护文件的只拒写规则；§4.13 的 `read` 类可映射到 `Reason`；`policy-mapping.toml` 的 `bash` 用例改为 `input = {command = "cargo test"}`、新增 `context.cwd`、`limits` 中未请求的维度为 null、`network` 为 `allowlist`。**后两项已随 T02-12（#344）做好**：见 [`tests/policy-mapping.toml`](../../../tests/policy-mapping.toml) 与 T02 §4.13 现状（`read` 可映射到 `Reason`、`Execute`、`NetworkRequest`）；`[[deny_tool]]` 与受保护文件的拒写未做 |
 | 12 | T05 §4.7 | A 模式另接受 `X-Lisa-Session`（加 `X-Lisa-Parent-Session`、`X-Lisa-Purpose`），按会话 `client_ref` 解析：多会话的 `serve --web` 不知道 Andromeda 的 `SessionId`，只能发 LISA 自己的对话 ID；`X-Andromeda-Session` 的直接形式留给单会话进程（L8 接口 a） |
 | 13 | T05 §4.5.4 与 T06 | **冲突**：T05 要求 LISA 环境不含任何代理变量，而 T06 若对 `lisa` 只能做协作式出网控制，就需要代理变量让 `web_fetch` 走代理。须二选一：协作式出网对 `lisa` 改用透明方式，或 T05 放宽为“允许 `HTTPS_PROXY`，`NO_PROXY` 必须覆盖回环” |
 | 14 | T05 | 网关令牌按 `sock_diag` 取得的对端 UID 绑定主体（LISA 的 `read /proc/self/environ` 可把令牌读进模型上下文，§4.9）；保留密钥名 `lisa_web_token`；§4.5.3 的待核实项已核：`@` 别名在本地 edition 不影响功能，只影响 LISA 自己的费用估算（F25） |
