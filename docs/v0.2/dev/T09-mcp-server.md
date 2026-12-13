@@ -416,8 +416,12 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 
 **现状（T09-7）**：gate 与 `andromeda mcp serve` 用同一个函数 [`andromeda_harness::tool_call`](../../../crates/andromeda-harness/src/tool_call.rs) 经 `harness` 链接读当前代际的工具。与上文不同或补充之处：
 - **输入是最后一个参数**，不是 stdin：T06 的 `/v2/exec` 在 v0.2 只收 `stdin: "none"`（T06 §4.12.6）。`args` = `entry.argv[1..]` 加调用参数的规范 JSON（`canonical_json`，与 `input_digest` 同一函数），
-  至多 64 KiB（动作的参数总共 128 KiB）。输入因此在策略判定的动作里，审批也看得到；工具作者从 `argv` 的最后一项读输入（T08 §4.3）。
+  至多 64 KiB（Linux 单个参数 128 KiB，动作的参数合计也是 128 KiB），gate 与本服务器都在发出之前拒绝更大的。输入因此在策略判定的动作里，`action_mismatch` 绑定它，审批也看得到；工具作者从 `argv` 的最后一项读输入，不要指望其中有秘密（T08 §4.3，协调方 2026-12-13 采纳）。
+  输入不在新的地方记录：自授权的 `summary` 与动作本身照 harness 文本的既有规则进入审计与审批（截断，T04-5 的已存密钥匹配），本服务器的 stderr 只写跳过的工具与原因。
 - **程序路径**是 `$ANDROMEDA_HOME/harness/tools/<name>/<argv[0]>` 按字面规范化（去掉 `./`，不解析链接），正是 T02-15 的工具授权写的那条路径（T02 §4.5，#386）；执行器对绝对程序原样 `execve`。
+  `$ANDROMEDA_HOME` 与 gate 其余部分一样取自安装布局（`Paths::for_layout`，绝对路径），不取钩子的环境；守护进程的家目录若被配置成别处，路径对不上授权，调用按未覆盖判定（失败关闭）。
+- **授权**：出厂模板的 `exec_workspace` 是 `programs = "any"`、`cwd_roots = [工作区, /tmp]`，所以无论 #386 是否合入，代际工具的调用都由这条授权覆盖，与 `andromeda_exec` 运行同一程序得到的判定相同，不多给什么
+  （`write_roots` 仍要文件授权覆盖，`exec_rule`、风险与姿态上限照常）。模板限制 `programs` 时，#386 之前它不被覆盖。
   `write_roots` 取 `requires.files` 中 `write` 与 `read_write` 的根（与 `tool.selftest` 相同），`${workspace}` 替换为工作区。
 - **gate**（`translate.rs`）：`mcp__andromeda__<name>` 不是 §4.5.1 的工具时，先看当前代际有没有这个工具：有就译成它的 `Execute`；清单不合格或输入过大则本地拒绝（`invalid_tool_input`），
   不再当作别的服务器的调用；没有这个工具才照旧是 `ExternalCall{mcp.andromeda, …}`。污点按清单的 `taint_output`（没有就不打）；读不出清单或不是代际工具时照旧按 `unknown` 打（T11 §4.10）。

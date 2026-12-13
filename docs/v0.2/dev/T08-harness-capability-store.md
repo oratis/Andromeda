@@ -190,8 +190,10 @@ timeout_seconds = 10
 `requires.secrets` 里的名称符合 `SecretName`（密钥不存在只给警告，不拒绝）；`${workspace}` 是唯一允许的变量。
 
 工具被调用时，信任内核按 `requires` 生成授权、按 `limits` 生成约束。工具自己在运行时拿不到清单之外的东西。
-**输入**：LISA 调用 `expose_to_harness` 的命令工具时，参数对象的规范 JSON 作为最后一个参数传入，排在 `entry.argv[1..]` 之后（v0.2 的执行接口不转发 stdin，T09 §4.6 现状），至多 64 KiB；
-工作目录是工作区，环境是最小环境。以上例：`repo-digest --json '{"path":"/workspace/app"}'`。`selftest.argv` 原样运行，不带输入。
+**输入**（协调方 2026-12-13）：LISA 调用 `expose_to_harness` 的命令工具时，参数对象的规范 JSON 作为**最后一个参数**传入，排在 `entry.argv[1..]` 之后，**从不经 stdin**（v0.2 的执行接口不转发 stdin，T09 §4.6 现状）。
+输入因此是被授权动作的一部分：判定、`action_mismatch` 的比对与审批都覆盖它。工作目录是工作区，环境是最小环境。以上例：`repo-digest --json '{"path":"/workspace/app"}'`。`selftest.argv` 原样运行，不带输入。
+- **至多 64 KiB**，gate 与 `andromeda mcp serve` 都在发出之前拒绝更大的输入（报错，不截断）：Linux 单个参数至多 128 KiB（`MAX_ARG_STRLEN`），动作的全部参数合计也至多 128 KiB，64 KiB 给 `entry.argv` 留出余地。
+- **不要指望输入里有秘密**：参数对同一账户的其他进程可见（`/proc/<pid>/cmdline`）。需要密钥的工具在 v0.2.0 本来就得不到授权（T02 §4.5），密钥不该经输入传递。
 
 #### `packages.toml`
 

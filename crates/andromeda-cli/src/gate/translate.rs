@@ -1244,6 +1244,12 @@ mod tests {
         let (code, message) = andromeda_mcp("repo_digest", &input, &cwd, &broken).unwrap_err();
         assert_eq!(code, "invalid_tool_input");
         assert!(message.contains("repo_digest"), "{message}");
+        // An input over 64 KiB is refused with a reason, never cut
+        // (coordinator, 2026-12-13: Linux's 128 KiB per argument).
+        let large = json!({"text": "x".repeat(andromeda_harness::tool_call::INPUT_BYTES)});
+        let (code, message) = andromeda_mcp("repo_digest", &large, &cwd, &paths).unwrap_err();
+        assert_eq!(code, "invalid_tool_input");
+        assert!(message.contains("larger than 65536 bytes"), "{message}");
     }
 
     /// Every tool of the `andromeda` server reads as an ordinary `write` to
