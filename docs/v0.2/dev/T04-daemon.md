@@ -195,9 +195,11 @@ change_ttl_seconds = 86400              # 变更类（F04）
 会话与信封留在磁盘上，重启后继续有效（姿态摘要变了的信封需要重签，见 T03）。
 
 **现状（T04-4 第一至第三部分）**：[`boot.rs`](../../../crates/andromeda-daemon/src/boot.rs)，测试在 [`tests/boot.rs`](../../../crates/andromeda-daemon/tests/boot.rs)。
-`andromedad --config <文件>`（不带 `--check`）执行第 1–6、9、12 步、第 8 步的激活当前代际、第 10 步的密钥库部分、会话服务与关闭；
-第 7 步、第 8 步的其余部分（启动计数、回退、恢复，见下）、第 10、11、13、14 步随 T07、T08、T05、T04-6、T04-9 接入，
-在那之前 `daemon.started.data.pending_steps` 列出它们（所以仍含 8），`GET /v2/health` 的 `status` 至多为 `degraded`（没有姿态，内核不能担保隔离）。
+`andromedad --config <文件>`（不带 `--check`）执行第 1–7、9、12 步、第 8 步的激活当前代际、第 10 步的密钥库部分、会话服务与关闭。
+第 7 步（连接特权助手取握手、判定并记录姿态，T07 §4.8）放在会话服务之后，因为姿态要放进会话服务判定所用的内核上下文；
+它的输出是 `Booted.helper`（`HelperLink`：当前的助手控制连接，断开与重连时更新，`connected()` 是就绪信号）、`Booted.posture`（`PostureState`，`changes()` 给出每次生效的姿态）和内核上下文里的姿态与摘要，见 [`posture.rs`](../../../crates/andromeda-daemon/src/posture.rs)。
+第 8 步的其余部分（启动计数、回退、恢复，见下）、第 10、11、13、14 步随 T08、T05、T04-6、T04-9 接入，
+在那之前 `daemon.started.data.pending_steps` 列出它们（所以仍含 8），`GET /v2/health` 的 `status` 至多为 `degraded`（执行器服务还没接入，`/v2/exec` 仍答 `sandbox_unavailable`）。
 
 - **第 1 步**：`config::load` 之后把进程 umask 设为 `0077`（§4.2；`logs/` 以显式的 0750、运行时目录及其缺失的上层目录以 0755 创建；
   daemon 自建的 `logs/` 的组是内核账户的主组，`andromeda-operators` 组由镜像设好，T12），把核心转储大小限制设为 0，
@@ -251,9 +253,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **密钥扫描**：`StoredSecrets`，即 T05 密钥库的 `scan`（8 字节以上的值的原文、base64、hex），用的是 `/v2/secrets` 端点写的同一个实时密钥库，启动后新存的密钥立即生效；
     T04-5 的“落盘前替换”一项（§7）因此在生产中生效（T03 §4.13）。测试 `the_session_service_scans_with_the_stored_secrets`：经端点存下的密钥出现在会话的 `client_ref` 里时创建被拒（400），
     什么都不写，下次启动照旧；换回 `NoSecrets` 时这个测试失败（#218 的漏洞正是生产中用 `NoSecrets`）。
-  - **内核上下文**（`BootContext`，代际或姿态变化时整体替换，紧急停止标志实时读取）。第 7、8 步还没到的部分一律从严：
-    - 姿态 = `pending_posture`：个人、无边界、主体分离降级、出网不受控，`degraded` 含 `posture_pending`；
-    - 隔离证明为 `none`（没有助手连接）：需要隔离的执行一律拒绝（`posture_violation`，有测试；隔离时同一调用只是询问）；
+  - **内核上下文**（`BootContext`，代际或姿态变化时整体替换，紧急停止标志实时读取）。先从严，第 7 步之后换成判定的结果：
+    - 姿态：启动时为 `pending_posture`（个人、无边界、主体分离降级、出网不受控，`degraded` 含 `posture_pending`），第 7 步换成判定并记录的姿态与摘要（T07 §4.8），之后姿态变化时再换；
+    - 隔离证明：执行器的证明由第 7 步按助手握手对默认档位预测（没有助手时为 `none`，需要隔离的执行一律拒绝，`posture_violation`，有测试；隔离时同一调用只是询问）；harness 的证明在 LISA 运行之前为 `none`；
     - 网关与特权执行器都不算在运行；
     - 代际为第 8 步激活的当前代际，规则是第 9 步按它编译的（第 1 代即出厂默认）。
   - 测试：`the_session_service_starts_with_the_kernel`：创建会话、信封与授权的签名能用内核公钥验证、执行被以 `posture_violation` 拒绝、重启后会话仍在；
@@ -643,6 +645,8 @@ impl ApprovalBroker {
 - **第二部分**：`/v2/approvals` 的四个端点（列表与详情的长轮询、各主体的可见范围、决定与撤销）、F04 §6.2.2 的来源检查、`details` 的完整内容（判定原因文本、污点来源）、
   变更类事项（随 T08-7）、把关闭会话的钩子与 `maintain` 的定时过期接进 `andromedad`。
   评审 #238 记下留给第二部分的：`cancel` 带主体、broker 自己读停止标志、按会话隔离可见性的测试随 #287 完成；两种取消原因、停机期间关闭的会话的补取消、`taint_kinds` 与内核渲染的摘要、`confirms_session_grants` 随第二部分 b 完成；文件同步移出异步运行时仍待做。
+  `details.confirms_for_session`（F04 §3.3）已随 #254 做好：取自 `ApprovalRequest.confirms`，即 T02 §9 第 12 条的确认键经 `ConfirmKey::describe` 写成的文字，
+  没有时为空数组（`the_item_names_what_it_confirms_for_the_session`）。
   测试：[`tests/approvals.rs`](../../../crates/andromeda-daemon/tests/approvals.rs)。
 - **现状（第二部分 a）**：四个端点挂上了（[`approvals_api.rs`](../../../crates/andromeda-daemon/src/approvals_api.rs)），F04 §6.2.2 的来源检查：判断函数在 [`andromeda_executor::origin`](../../../crates/andromeda-executor/src/origin.rs)（#305），[`origin.rs`](../../../crates/andromeda-daemon/src/origin.rs) 只 re-export 它，再加上 `agent_surface`（只有一份，#287 NOTE）。
   - **可见范围**按 F04 §5.4：operator、host 全部；harness 只看自己创建的会话里的事项（`SessionService::harness_owns`；会话服务未启动时什么也看不到），去掉 `decided_by.uid` 与 `listener`；
@@ -667,7 +671,7 @@ impl ApprovalBroker {
     截断处以 `…` 标明、控制字符与隐藏或重排文本的字符转义（F04 §5.7，#298 评审）；`data` 加 `taint_kinds`（各类来源各一次，有没保留的来源时末尾加 `unknown`）与 `taint_dropped`。
   - **会话关闭**：会话服务每关闭一个会话（含级联与到期），记录落盘后经 `ApprovalPort::session_closed` 通知 broker，取消它仍在等待或已批准未用的事项（`session_closed`）；
     这是端口的必需方法，没有什么都不做的默认实现（#298 评审）。失败只记日志，下一轮定时维护（见下）或下次启动补上。
-  - **启动时补齐**：broker 与会话服务都起来后，先把过了时限的待定事项置为 `expired`（标为启动时发现），再取消已不可能被决定或使用的事项：会话已不在打开状态的（停机期间关闭）记 `session_closed`，
+  - **启动时补齐**：broker 与会话服务都起来、第 7 步定出姿态之后（在此之前上下文里是临时姿态，按它比对会把每个事项都当成 `posture_changed`），先把过了时限的待定事项置为 `expired`（标为启动时发现），再取消已不可能被决定或使用的事项：会话已不在打开状态的（停机期间关闭）记 `session_closed`，
     在别的代际或姿态下询问的调用记 `generation_changed`、`posture_changed`（它们的摘要再也对不上）。失败只记日志。运行中代际或姿态变化时的同一调用随 T04-11 第二部分与 T07 接上（`ApprovalBroker::cancel_stale`）。
   - **定时维护**：服务期间每 60 秒（`MAINTAIN_EVERY`）跑一次 `Booted::maintain`：会话的 `maintain`（T03 §4.9.4），再是确认事项的过期、`cancel_stale`（会话已不在打开状态的，
     即 `session_closed` 没能取消的，以及别的代际或姿态下的调用；#298 评审：不必等到下次启动）与保留；各部分互不影响，失败记日志。会话服务没起来时不做 `cancel_stale`（不知道哪些会话打开）。

@@ -65,6 +65,7 @@ fn request(session: SessionId, args: &[&str]) -> ApprovalRequest {
         risk: Some(RiskLevel::L3ExternalSideEffect),
         tainted: false,
         ttl_seconds: 600,
+        confirms: vec![],
         details: serde_json::from_value::<CallDetailsJson>(serde_json::json!({
             "reasons": [{"code": "needs_confirmation", "message": "github.com:443 is not on the allowlist"}],
             "taint_sources": [],

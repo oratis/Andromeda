@@ -68,6 +68,7 @@
           "denied": 0,
           "window_seconds": 3600
         },
+        "confirms_for_session": [],
         "confirms_session_grants": true,
         "envelope_mode": "auto",
         "reasons": [
@@ -219,6 +220,7 @@
           "denied": 0,
           "window_seconds": 3600
         },
+        "confirms_for_session": [],
         "confirms_session_grants": true,
         "envelope_mode": "auto",
         "reasons": [

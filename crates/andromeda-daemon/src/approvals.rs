@@ -763,6 +763,9 @@ impl ApprovalBroker {
             "session_origin": d.session_origin,
             "envelope_mode": d.envelope_mode,
             "confirms_session_grants": d.confirms_session_grants,
+            // What the person also confirms for the rest of the session (F04
+            // §3.3; T02 §9 item 12's keys, as `ConfirmKey::describe` words them).
+            "confirms_for_session": req.confirms,
         });
         Ok(Approval {
             id: ApprovalId::new(),
