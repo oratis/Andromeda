@@ -2835,6 +2835,17 @@ impl SessionService {
                 issued.envelope.expires_at, old.expires_at
             )));
         }
+        // Nor loosens its mode: the old mode was requested, and the issuer
+        // may only make it stricter (a posture can); one that ignored
+        // `requested_mode` is an issuer fault, refused the same way (#364
+        // review).
+        let mode = issued.envelope.mode;
+        if mode.stricter(old.mode) != mode {
+            return Err(SessionError::Issue(format!(
+                "the re-issued envelope's mode {mode:?} is looser than the replaced one's {:?}",
+                old.mode
+            )));
+        }
         let mut event =
             AuditEvent::new("session.resigned", Principal::Kernel, "envelope re-issued");
         event.session = Some(state.id);

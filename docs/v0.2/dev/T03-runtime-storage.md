@@ -236,6 +236,8 @@ pub struct SessionState {
 它在会话锁内取状态与写者给出的该日志 head，`state.seq ≠ head.seq` 时拒绝写入，所以检查点里的状态与 head 指的是同一条记录（原设计让写者线程写，改为这种绑定，写者不必理解会话状态）。
 只有 `v = 1`、`session` 与 `state.id` 都是本会话、`state.seq = through_seq`、`through_*` 指向日志里以该 seq 与哈希结尾的那一行时才从检查点续放；之后每行必须是下一个 seq 且能折叠进去。
 任何一条不满足（损坏、过时、状态落后或超前、续放出错），都丢弃检查点从头重放。
+检查点与日志不符只是缓存未命中，不是损坏的证据：日志最后一条记录被改，检查点的 `through_hash` 不再对上，载入就丢掉检查点、从头重放，而链看不出这一条
+（后面没有记录给它作哈希）。所以改最后一条记录发现不了，与每个读者、与 `verify_session_logs` 一样（#364 评审）。关闭会话的日志在读取时总是从创世起整条验链（§4.9.1）。
 
 #### 4.3.4 会话状态机
 
@@ -976,7 +978,9 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 再就地改名为 `events.corrupt.jsonl`、删检查点。此后它与启动时被搁置的日志一样：`GET` 返回 `Corrupt` 视图，authorize、关闭、迟到的污点与结果、执行器查询都按不存在处理，
 不再每次读取都答 503 `storage_unavailable`。读取在该会话的 closed 日志锁下进行，两个并发读取只搁置、只审计一次。实现为 `sessions/service.rs` 的 `read_closed`（`get`、关闭已关闭的会话、
 `deny_closed`、迟到的污点与结果、`authorized_execute`、启动时的划拨对账都经它读），`SessionDirs::set_aside_closed` 与 `closed_web_ref`；`harness_owns`（同步、只答是否）与向上传播污点时跳过的已关闭祖先照旧只读，
-读不了即视为不属于 harness、或传播到此为止。测试：`tests/session_service.rs` 的 `a_closed_log_that_fails_its_chain_when_read_is_set_aside`，§6 P3 的卷级测试对关闭的日志断言每次读取都是 `Corrupt`。
+读不了即视为不属于 harness、或传播到此为止。测试：`tests/session_service.rs` 的 `a_closed_log_that_fails_its_chain_when_read_is_set_aside`，
+`other_reads_of_a_changed_closed_log_find_it_corrupt`（#364 评审：对已关闭会话的结果上报、执行器查询与启动时的划拨对账各自读到被改的日志时就地搁置，前两者按不存在作答，对账按整个划拨计入，而不是按被改的日志算出的用量），
+§6 P3 的卷级测试对关闭的日志断言每次读取都是 `Corrupt`。
 
 #### 4.9.2 一次授权
 
@@ -1074,6 +1078,8 @@ LISA 钩子            T04 api            SessionService                    T02 
   `allocation` 为零、`allocated_from` 为空，不写新的 `allocate`。
 - **不延长（T03-12 加固）**：签发器返回的信封若晚于旧信封到期（T04 的签发器没有遵守 `not_after`），`resign` 拒绝它：不写 `resigned`、不写审计、旧信封留在原处，
   本次调用（或 `model_call`）答 `Issue`（500 `internal_error`），不判定；签发器恢复正常后下一次调用照常重签。测试 `a_reissue_that_would_end_later_is_refused`（签发器忽略 `not_after`）。
+- **不放宽模式（#364 评审）**：重签请求的是旧信封的模式，签发器只能让它更严（姿态可以）；返回的模式比旧的宽（`PermissionMode::stricter` 判断，签发器没有遵守 `requested_mode`）时同样拒绝、答 `Issue`，
+  什么都不写、旧信封留在原处。测试 `a_reissue_that_would_loosen_the_mode_is_refused`（`ask_mutating` 的会话、忽略 `requested_mode` 的签发器给回模板的 `auto`）。
 - **失败**：`NoTemplate`、`TooDeep` → 本次 `Deny envelope_stale`（只写审计），会话连同子孙以 `resign_failed` 关闭（`model_call` 同样关闭并拒绝）；
   子代理先调用、而父会话（或更上层）自己的重签被拒时，关闭的是被拒的那个祖先（`resign_failed`），在放开全部会话锁之后关闭，级联到发起调用的子代理（#308 评审：
   原先只拒绝子代理，祖先要等它自己的下一次调用、闲置关闭或到期才关闭，子代理在此之前每次调用都被拒）；
