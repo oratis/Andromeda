@@ -184,7 +184,7 @@ grace_seconds = 10
 |---|---|---|
 | P1 | `/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/package.json` 的 `version` 与 `lisa.lock.toml` 一致；`node --version` 与 T12 固定值一致 | 服务 `Failed`，审计 `service.exited` 附原因 |
 | P2 | §4.12 的结构目录与 Ring 0 条目属主、模式正确；不正确且是 `andromeda` 所有的就修正，否则拒绝启动 | 同上 |
-| P3 | 重新物化 Ring 0 条目：`plugins/andromeda/**`（按 `hook_profile` 选 `hooks.json`）、`skills/andromeda-*/**`、`config.env`、`.home/`；内容与出厂不同即覆盖并记 `drift.reverted` | — |
+| P3 | 重新物化 Ring 0 条目：`plugins/andromeda/**`（按 `hook_profile` 选 `hooks.json`）、`skills/andromeda-*/**`、`config.env`、`.home/`；内容与出厂不同即覆盖并记 `drift.reverted`。`skills/andromeda-*/**` 物化为 §4.12 表的属主与权限（`andromeda:andromeda`，目录 0755、文件 0644）：T08-13 的漂移扫描按此比对，不一致就每次启动都报漂移（#250 review NOTE） | — |
 | P4 | 对 LISA 域受保护路径同步做一次漂移检查（T08 §4.9），保证 LISA 启动时不会加载被植入的插件、`mcp.json` 或 `tool.js` | — |
 | P5 | 就绪后：`GET /healthz` 为 200；使用令牌访问 `/api/client-capabilities`，响应头 `X-Lisa-API-Version` 等于锁文件值（v0.34.0 实测为 1） | 不等即停止服务并标 `Failed` |
 | P6 | `/etc/andromeda/desktop.toml` 的 `lisa_view = "on"` 时复核 LD1–LD3（§6.1）：无令牌回环请求 `GET /api/client-capabilities` 得 `canApprove: false`，无令牌请求机主级端点得 401 | 写降级原因 `lisa_view_mismatch`；T13 据 `canApprove` 自行拒绝显示 LISA 视图 |
@@ -218,6 +218,38 @@ andromedad 先在内部创建会话（来源见下）并写入污点 `unknown: t
 墙钟上限取所生成信封的 `wall_seconds`（心跳模板 1800 s，T02 表 A）；超时由 andromedad 经特权助手终止进程组。
 `lisa heartbeat run` 自带运行锁与“主动模式”开关（`src/heartbeat/runner.ts:79-101`），重复触发会被 LISA 自己跳过。
 通道（M2 起）：每个启用的通道一个被监督服务 `N serve --channels <name>`，`ANDROMEDA_LISA_SURFACE=channel`，会话来源 `channel{name}`，由 andromedad 在服务启动时创建并经 `ANDROMEDA_SESSION` 传入。
+
+现状（T11-12 的库部分，[`integrations/lisa/src/schedule.rs`](../../../integrations/lisa/src/schedule.rs)）：与 T11-3 一样只给出决定，不派生进程。
+- 接口：
+  - `schedule::Action::{Heartbeat{task}, Prompt{schedule, prompt}}`；
+  - `validate(动作)`、`argv`、`cwd`、`environment(paths, 模型变量, unset, &SessionId, 动作)`、`born(paths)`；
+  - `Action::origin()`（两种都是 `SessionOrigin::Heartbeat`）、`Action::surface()`（`heartbeat`、`prompt`）、`Action::taint_reference()`（`taint-untracked:<表面>`）、`TOKEN_LABEL = "heartbeat"`。
+- 会话来源由库固定为 `Heartbeat`，不交给调用方：
+  - heartbeat 令牌只能绑定 `Heartbeat` 来源的会话（#216）；
+  - 日程运行是自驱的，应当拿到 T02 §4.5 的自驱模板；
+  - T04 §4.7 的清单 `origin` 字段暂不生效。
+- `validate` 做与 `argv` 相同的检查，供加载清单的一方（T04-9、T08）在加载时就拒绝，而不是每次触发都跳过。
+- 何时触发、建会话并写初始污点、签发与吊销每次运行的令牌、经特权助手派生、墙钟上限、关闭会话、`state.json` 都归 T04-9；分工见共享笔记里与 Track A 商定的接口。
+- 环境与服务共用 §4.2.3 的固定变量（`launch::assemble`），另加 `ANDROMEDA_SESSION` 与 `ANDROMEDA_LISA_SURFACE`；没有 `LISA_WEB_TOKEN`、`LISA_PORT`（这些运行不提供 Web 服务），
+  模型变量设置它们即拒绝。禁止列表由服务的 `launch::NEVER` 去掉 `ANDROMEDA_SESSION`（单会话进程需要它，这里设置）得到，服务的列表一变，这里随之变。
+  会话参数是 `SessionId`，不是任意字符串。
+- 拒绝而跳过本次运行的情况：
+  - 心跳任务名为空、超过 128 个字符、以 `-` 开头或含控制字符；
+  - 日程名超出 1–64 个字符或含字母、数字、`-`、`_`、`.` 以外的字符（前缀要能装下它）；
+  - 提示为空或含 NUL；
+  - 提示连同前缀超过单个参数的上限 131071 字节（Linux 的 `MAX_ARG_STRLEN`，T11-1 测得）。
+- `born`：`soul/seed.json` 是普通文件才算已出生（符号链接不算）；读不到时返回错误，调度器按未出生处理并记日志。
+- 要知道的后果（#297 review）：
+  - **`--approval auto` 关掉了 LISA 自己的审批层**：LISA 的 `cli.ts` 里显式参数优先于 `LISA_APPROVAL=warden`，Warden 也只在 serve-web 下工作。
+    所以对日程提示，管控只剩 Andromeda 的 PreToolUse 闸门（§4.5）和自驱来源的授权模板（T02 §4.5），这也是来源要固定为 `Heartbeat` 的原因。
+  - **提示在命令行里可见**：除非 `/proc` 以 `hidepid` 挂载，其他 UID 能在 `/proc/<pid>/cmdline` 里看到提示原文。日程提示不应写入秘密。
+  - **E2BIG**：单个参数的检查是对的；但特权助手若把 `RLIMIT_STACK` 设得很小，派生仍可能以 E2BIG 失败，T04-9 应按跳过并记日志处理。
+- 测试（`schedule.rs`）：
+  - 命令行：两种命令行；提示的前缀使任何提示都不会被当成子命令或参数；
+  - 拒绝：各种拒绝，提示正好在单参数上限时接受、多一个字节即拒绝；`validate` 与 `argv` 的结论一致；
+  - 来源：两种运行都是 `Heartbeat`；
+  - 环境：与服务的固定变量一致且不含 Web 变量；服务禁止列表里的每一项在这里都被拒绝；模型变量改不了会话与表面；
+  - 出生判定：缺失、符号链接、普通文件。
 
 ### 4.4 `andromeda` 插件
 
@@ -853,7 +885,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-15 | `andromeda mcp wrap` 与 `mcp.json` 校验规则 | T06 stdin 流、T08-6 | M2 | 3 人日 |
 | T11-16 | Improve 桥接（依赖 L5） | L5 | M2 | 2 人日 |
 | T11-17 | 上游 issue L1–L10 撰写与跟进；L1/L2/L9 落地后切到 `full` 档与终态路由；L8 落地后为单会话进程设 `LISA_MODEL_EXTRA_HEADERS`、为 `serve --web` 打开上下文头 | — | M0–M2 | 3 人日 |
-| T11-18 | FreeBSD 与 Android 的启动差异 | T15、T16 | M4 | 3 人日 |
+| T11-18 | FreeBSD 与 Android 的启动差异。现状：方案 A 下属 v0.4，不在 v0.2.0 | T15、T16 | M4 | 3 人日 |
 
 合计约 47 人日。
 

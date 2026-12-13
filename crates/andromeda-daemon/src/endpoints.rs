@@ -118,7 +118,39 @@ impl Endpoint {
     pub fn allows(&self, principal: Principal) -> bool {
         self.principals.contains(&principal)
     }
+
+    /// Whether a handler cuts this row's answer down for `viewer`
+    /// ([`VIEWER_REDACTORS`]). A row that admits `viewer` without one
+    /// answers it 403 (coordinator, 2026-12-06).
+    #[must_use]
+    pub fn viewer_redacted(&self) -> bool {
+        VIEWER_REDACTORS.iter().any(|(path, _)| *path == self.path)
+    }
 }
+
+/// The rows whose handler shows `viewer` only what it may see, and where
+/// (coordinator, 2026-12-06). The table admitting `viewer` is not enough:
+/// a row without an entry here answers `viewer` 403, so a new read-only
+/// route cannot leak to the unauthenticated listener by being mounted.
+pub const VIEWER_REDACTORS: &[(&str, &str)] = &[
+    (
+        "/v2/health",
+        "health: the kernel's state, versions and counts, no session data",
+    ),
+    ("/v2/whoami", "whoami: the caller's own identity"),
+    (
+        "/v2/audit",
+        "audit_wire::query: F06's allowlist for viewer (T03-11)",
+    ),
+    (
+        "/v2/approvals",
+        "approvals_api::render: F04 §5.4's outline (T04-10)",
+    ),
+    (
+        "/v2/approvals/{id}",
+        "approvals_api::render: F04 §5.4's outline (T04-10)",
+    ),
+];
 
 use Principal::{Harness, Host, Kernel, Operator, Tool, Viewer};
 
@@ -165,6 +197,9 @@ table! {
     GET    "/v2/approvals/{id}"                  APPROVAL_READERS Allow  None;
     POST   "/v2/approvals/{id}/decide"           HUMAN            Allow  Default;
     POST   "/v2/approvals/{id}/cancel"           SESSION_READERS  Allow  Default;
+    // Signed approvals (F04 §3.7, T10-21): deferred to v0.4 with T16
+    // (coordinator, 2026-12-06); these four rows stay as 00 §4.3 has them
+    // and are not mounted in v0.2.0.
     POST   "/v2/approvals/{id}/signed-decide"    SESSION_READERS  Reject Default;
     GET    "/v2/approvers"                       HUMAN            Allow  None;
     POST   "/v2/approvers"                       HUMAN            Reject Default;
@@ -403,6 +438,16 @@ async fn access(
                 "the {} principal may not call this endpoint",
                 principal_name(caller.principal)
             ),
+            None,
+        );
+    }
+    // No redactor, no viewer, whatever the table says (coordinator,
+    // 2026-12-06).
+    if caller.principal == Principal::Viewer && !endpoint.viewer_redacted() {
+        return error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "this endpoint has no view for the viewer principal",
             None,
         );
     }
