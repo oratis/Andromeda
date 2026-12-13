@@ -661,8 +661,8 @@ async fn step_10_imports_the_injected_keys() {
     assert!(failure.message.contains("import_dir"), "{failure}");
 }
 
-/// A planned shutdown stops `lisa`, so LISA's token is revoked with it
-/// (T05 §4.12 keeps it only across a crash).
+/// A planned shutdown stops `lisa`, so LISA's token is revoked with it, on
+/// disk before the next start (whose own revocation would hide it).
 #[tokio::test]
 async fn a_planned_shutdown_revokes_lisas_token() {
     let f = fixture!();
@@ -677,14 +677,62 @@ async fn a_planned_shutdown_revokes_lisas_token() {
     wait_for(&f.control()).await;
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
-    let kernel = f.boot().await.unwrap();
+    // The token file as the shutdown left it, read without booting.
+    let (backend, _) = FileBackend::open(&f.kernel().join("secrets")).unwrap();
+    let (tokens, _) = andromeda_gateway::TokenStore::open(&backend, Utc::now()).unwrap();
     assert!(
-        kernel
-            .model_gateway
-            .tokens
-            .verify(token.as_bytes(), Utc::now())
-            .is_none()
+        tokens.verify(token.as_bytes(), Utc::now()).is_none(),
+        "revoked on disk at shutdown"
     );
+}
+
+/// The emergency stop reaches the gateway through step 13's own hooks
+/// (`KernelStopHooks::gateway`, #315 re-review): once the stop returns, no
+/// token is live and LISA's next start is refused as a wait.
+#[tokio::test]
+async fn the_emergency_stop_reaches_the_gateway_through_the_kernels_hooks() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = std::sync::Arc::new(Installed);
+    let launch = std::sync::Arc::new(Recorder::default());
+    kernel.start_services_with(Some(std::sync::Arc::clone(&launch) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    for _ in 0..400 {
+        if !launch.0.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let tokens = &kernel.model_gateway.tokens;
+    assert!(tokens.live(Utc::now()) >= 1, "LISA got its token");
+    // A run's token: stopping `lisa` revokes LISA's own (`revoke`), so only
+    // the gateway hook can revoke this one.
+    let session: andromeda_core::SessionId =
+        "7979a783-3202-4c37-81e0-5504bb5f6049".parse().unwrap();
+    let run = kernel
+        .gateway_start
+        .runs
+        .for_run(session, None, Duration::from_secs(600))
+        .await
+        .unwrap();
+    let run_token: BTreeMap<String, String> = run.set.iter().cloned().collect();
+    kernel.emergency.set_hook_timeout(Duration::from_secs(5));
+    let _ = kernel
+        .emergency
+        .stop(Principal::Operator, Some("test".into()), Utc::now())
+        .await;
+    assert!(
+        tokens
+            .verify(run_token["ANTHROPIC_API_KEY"].as_bytes(), Utc::now())
+            .is_none(),
+        "the run's token went with the stop"
+    );
+    assert_eq!(tokens.live(Utc::now()), 0);
+    assert!(matches!(
+        kernel.gateway_start.lisa.for_next_start().await,
+        Err(LisaEnvError::Unavailable(_))
+    ));
+    supervisor.stop_all().await;
     kernel.stop("test").await;
 }
 

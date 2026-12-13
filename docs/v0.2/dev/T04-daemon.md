@@ -326,6 +326,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - 紧急停止：令牌被作废，也不签新的（以 `Unavailable` 拒绝）；`web_token` 损坏时是 `Broken`。
     - `lisas_token_goes_when_lisa_ends`：`revoke` 只作废 LISA 最近的令牌，运行的令牌不动；重复调用、没签过时调用都成功。
     - `the_stop_switch_revokes_every_token_until_the_resume`：停止开关作废 LISA 与运行的令牌，恢复之前都不签；恢复后 LISA 拿到新令牌。
+    - `the_emergency_stop_reaches_the_gateway_through_the_kernels_hooks`：经第 13 步装上的 `KernelStopHooks` 走一次紧急停止，运行的令牌（停 `lisa` 时不会被 `revoke` 作废的那种）也作废了；钩子换成空操作时这个测试失败。
+    - `a_planned_shutdown_revokes_lisas_token`：关闭之后、下次启动之前直接读令牌文件，LISA 的令牌已作废（下次启动的作废会掩盖它）。
     - `no_token_issued_around_a_stop_outlives_it`：签发与停止并发 20 轮，开关返回后签出的令牌都已作废，被拒的都是 `Unavailable`。
     - `a_broken_token_source_is_a_counted_failure_and_a_missing_one_a_wait`：`KernelRequests` 把 `Broken` 映射为 `Refused`、`Unavailable` 映射为 `Unavailable`。
     - `serve` 之后：无令牌的模型请求 401；`CONNECT` 无凭据 407，`Live` 授权与 `deny_host` 地址 403；停止后不再接受连接，拒绝记进了审计。

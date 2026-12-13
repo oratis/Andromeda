@@ -23,11 +23,9 @@ use zeroize::Zeroizing;
 
 use super::{MAX_SECRET_BYTES, SecretError, SecretSource, SecretStore, SecretValue};
 
-/// What the import did. The daemon writes one `secret.set` audit record per
-/// entry of `imported` (with `source = "import"`) and logs `skipped` and
-/// `failed`. The report is always complete: a store error on one file is
-/// recorded in `failed` and the import continues, so no imported secret is
-/// ever left without its audit record.
+/// What [`import_dir`] did (tests only: the daemon plans, records, then
+/// stores each secret, [`plan_import`]).
+#[cfg(test)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportReport {
     /// Secrets stored by this import, and whether each was new.
@@ -149,13 +147,14 @@ pub fn plan_import(store: &SecretStore, dir: &Path) -> Result<ImportPlan, Secret
     Ok(plan)
 }
 
-/// Imports every eligible file in `dir` into `store`, unaudited: the
-/// daemon uses [`plan_import`] and writes each record first.
+/// Imports every eligible file in `dir` into `store`, unaudited (tests
+/// only: the daemon uses [`plan_import`] and writes each record first).
 ///
 /// # Errors
 /// Returns [`SecretError::Io`] only when `dir` cannot be resolved or listed,
 /// before anything is imported. Unusable entries are skipped and write
 /// failures recorded in the report instead.
+#[cfg(test)]
 pub fn import_dir(
     store: &SecretStore,
     dir: &Path,

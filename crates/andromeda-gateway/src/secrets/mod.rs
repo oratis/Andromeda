@@ -8,7 +8,8 @@
 //!   FreeBSD backend; `host` and `android_keystore` arrive in M3/M4.
 //! - [`SecretStore`]: the in-memory view the gateway and the control endpoints
 //!   use, loaded once at startup and updated on every write.
-//! - [`import_dir`]: the startup import of orchestrator-mounted files.
+//! - [`plan_import`]: the startup import of orchestrator-mounted files,
+//!   planned so the daemon audits each secret before storing it.
 
 pub mod api;
 mod backend;
@@ -21,7 +22,7 @@ mod value;
 pub use backend::SecretBackend;
 pub(crate) use file::atomic_write;
 pub use file::{FileBackend, RecoveryReport};
-pub use import::{ImportPlan, ImportReport, Pending, import_dir, plan_import};
+pub use import::{ImportPlan, Pending, plan_import};
 pub use meta::{ProbeErrorKind, ProbeErrorRecord, ProbeRecord, SecretMeta, SecretSource};
 pub use store::{Audited, PutOutcome, SecretIndex, SecretStore};
 pub use value::{InvalidSecretValue, MAX_SECRET_BYTES, SecretValue};

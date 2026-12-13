@@ -194,8 +194,9 @@ pub trait SecretBackend: Send + Sync {
 （兼容 Kubernetes 的 `..data` 布局）：值不同或不存在则导入，`source = "import"`，写 `secret.set`。
 现状（T05-2，[`secrets/import.rs`](../../../crates/andromeda-gateway/src/secrets/import.rs)）：挂载文件通常以换行结尾而值不能含换行，导入时去掉**一个**结尾的 `\n` 或 `\r\n`；
 其余不合规的值、目录、指向目录外的链接都跳过，`ImportReport.skipped` 只记路径与原因，不记值；导入的 `set_by` 记为 `kernel`；
-`secret.set` 由 T04 按 `ImportReport.imported` 逐条写入（本库不直接写审计）。某个文件写入失败时记入 `ImportReport.failed` 并继续处理其余文件，报告总是完整的，
-已导入的密钥不会漏掉审计；大于 8194 字节的文件不读入、直接跳过。`host` 后端落地时（T05-17）须拒绝或忽略导入。
+先审计后存值（#315 评审）：本库的 `plan_import` 只给出要存的条目（`Pending`：名称、是否新建）与跳过的条目，什么都不存；
+T04 逐条先写 `secret.set` 并同步，再 `Pending::store`。记录写不进去时那一条与之后的都不存、拒绝启动；记录写了却存不进去时也拒绝启动，下次启动重新导入。
+不经审计的 `import_dir` 只留给本库的测试。大于 8194 字节的文件不读入、直接跳过。`host` 后端落地时（T05-17）须拒绝或忽略导入。
 **不支持环境变量注入**：edition 2024 下 `std::env::remove_var` 是 unsafe，`andromedad` 无法把读过的变量从自己的环境里清掉，
 而值留在 `/proc/<pid>/environ` 里违背本模块的前提。这与 [02 §7.3](../02-target-architecture.md) 的说法不同，见 §10。
 
