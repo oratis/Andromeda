@@ -385,10 +385,12 @@ compressed_bytes = 943718400
 max_layers = 22
 
 [authorize]
-p99_ms = 5                              # 逐次授权判定，T02 的 criterion 基准在同一约束下测
+p99_ms = 5                              # 逐次授权判定，判法见 T03 §4.12（随卷而变，取 5 次托管运行的中位数）
 
 [[calibration]]                         # M0 起追加：date、run_url、arch、profile、各项观测值
 ```
+
+`[authorize]` 不按单次运行判：T03 §4.12 写明这个数随卷而变（写者轮流同步约 33 个脏日志，`Batched` 的 p99 取决于磁盘），以 `m0-footprint.yml` 的 bench 作业（T03-13，`repeats = 5`）在同一 2 CPU / 6 GiB 约束下 5 次托管运行的中位数为准。T17 不另定方法，数值与判法以 T03 §4.12 为准（Track A，#377 review）。
 
 **失败输出**（示例格式，数字是示意）：
 
