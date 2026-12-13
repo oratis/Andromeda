@@ -129,18 +129,7 @@ impl Volume {
     /// a hold, the lock still naming this process, is waited out, briefly;
     /// any other holder fails at once.
     fn offline<T: Send>(&self, f: impl FnOnce(&VolumeLock) -> T + Send) -> T {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let lock = loop {
-            match VolumeLock::take(&self.paths) {
-                Ok(lock) => break lock,
-                Err(LockError::Held {
-                    holder: Some(pid), ..
-                }) if pid == std::process::id() && std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(error) => panic!("{error}"),
-            }
-        };
+        let lock = take_waiting(&self.paths);
         lock.as_owner(|| f(&lock)).unwrap()
     }
 
@@ -180,7 +169,7 @@ impl Volume {
 fn offline_waits_only_for_its_own_lingering_hold() {
     use std::time::{Duration, Instant};
     let v = volume();
-    let held = VolumeLock::take(&v.paths).unwrap();
+    let held = take_waiting(&v.paths);
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
         drop(held);
@@ -188,7 +177,7 @@ fn offline_waits_only_for_its_own_lingering_hold() {
     v.offline(|_| ());
     release.join().unwrap();
 
-    let held = VolumeLock::take(&v.paths).unwrap();
+    let held = take_waiting(&v.paths);
     // Another process's pid in the file; the flock stays this hold's.
     fs::write(v.paths.kernel_lock(), "1\n").unwrap();
     let started = Instant::now();
@@ -196,6 +185,26 @@ fn offline_waits_only_for_its_own_lingering_hold() {
     assert!(refused.is_err(), "held by pid 1: refused");
     assert!(started.elapsed() < Duration::from_secs(1), "at once");
     drop(held);
+}
+
+/// `kernel/.lock`, taken as [`Volume::offline`] takes it: a hold that still
+/// names this process (a child forked as this process dropped its last
+/// hold keeps the descriptor until its exec) is waited out, at most 5 s;
+/// any other holder fails at once. Every take of the volume lock in these
+/// tests goes through here, since every one can follow a drop (#415).
+fn take_waiting(paths: &Paths) -> VolumeLock {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match VolumeLock::take(paths) {
+            Ok(lock) => return lock,
+            Err(LockError::Held {
+                holder: Some(pid), ..
+            }) if pid == std::process::id() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
 }
 
 fn resuming(paths: &Paths) -> PathBuf {
