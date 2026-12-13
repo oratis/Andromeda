@@ -349,9 +349,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
         还没验证的出厂层更新或变更代际就永远不会验证。所以 `drift::adoption_held` 在生效的代际（当前代际，或在它上面只有漂移收编时的下面那一代）`needs_start_verify()` 时扣住收编（`verify_pending`），
         P4 与运行中的扫描都一样：受保护的漂移照常还原，技能正文留着，扣住审计一次（§4.6“漂移扫描的接线”）。这里记下的结果通过后收编恢复；
         出厂层更新失败时它留在当前（下一条），收编继续扣住（`current_unverified`，#385 的 `failed_in_force` 不论来源，失败即关闭）。
-        测试 `drift_is_adopted_only_after_the_start_verifies_an_image_update`（P4 不收编、验证记下结果、收编恢复）、`drift_is_never_adopted_over_a_factory_update_that_failed`、
+        测试 `drift_is_adopted_only_after_the_start_verifies_an_image_update`（P4 不收编、验证记下结果、收编恢复；health 的 `generation.current_verified` 先 `null` 后 `true`）、`drift_is_never_adopted_over_a_factory_update_that_failed`、
         `the_hold_looks_through_drift_adoptions_to_the_generation_in_force`。
-      - **出厂层更新失败不回滚**：回滚用的是当前镜像的出厂层（F07 §3），回到它的父代际只会再做出相同的内容（`factory_digest` 不变，还可能把失败的覆盖带回来）。失败记录写进 `meta.json`，就是给人的待处理项（T04-12），内核上下文指向它；健康检查里看得到它要等 Track A 的 #385（`current_verified`），在那之前只有日志与 `meta.json`。变更代际在启动时 `Unrecovered`（回滚不成）也一样：不另建待处理项、不改变更记录（仍是 `applied`、`verified: false`，不产生 #378 那样的新项），给人的就是 `meta.json` 里的失败记录。
+      - **出厂层更新失败不回滚**：回滚用的是当前镜像的出厂层（F07 §3），回到它的父代际只会再做出相同的内容（`factory_digest` 不变，还可能把失败的覆盖带回来）。失败记录写进 `meta.json`，就是给人的待处理项（T04-12），内核上下文指向它；健康检查里也看得到：`generation.current_verified` 为 `false` 时健康为 `degraded`（#385）；漂移的采纳也因它暂停（`failed_in_force`，`current_unverified`）。变更代际在启动时 `Unrecovered`（回滚不成）也一样：不另建待处理项、不改变更记录（仍是 `applied`、`verified: false`，不产生 #378 那样的新项），给人的就是 `meta.json` 里的失败记录。
         - **人能做的**：覆盖在新出厂层上出问题时（例如一个操作员加的工具的自检、一个变更带来的服务）：
           - 今天就能做的：在带覆盖的当前代际上提交一个修正的变更（改掉出问题的那部分），经人批准后应用，新代际照常验证；
           - `sudo andromeda rescue factory-reset --level harness` 回到只有出厂层的代际（回滚到第 1 代，底层函数在 `tests/step8.rs` 有测试；CLI 入口随 #373 落地），再把修正作为变更重新应用。**不要**回滚到带覆盖的那一代：那样保留新的 `factory_digest`，把失败的覆盖原样带回来，而且不在启动时验证（回滚的结果不验证）；

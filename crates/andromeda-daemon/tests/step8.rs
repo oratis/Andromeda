@@ -1568,6 +1568,14 @@ fn audit_data(f: &Fixture, kind: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// `GET /v2/health`'s `generation` (F06 §3.2, #385) and `status`, as an
+/// operator sees them.
+async fn health(f: &Fixture, router: &axum::Router) -> (serde_json::Value, serde_json::Value) {
+    let (status, body) = support::call(router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(status, 200, "{body}");
+    (body["generation"].clone(), body["status"].clone())
+}
+
 /// Release item 17: P4 (step 13) runs before the start's verification
 /// (after steps 13 and 14), which checks the current generation only. Over
 /// an image update not verified yet (an unverified factory update), free
@@ -1575,12 +1583,16 @@ fn audit_data(f: &Fixture, kind: &str) -> Vec<serde_json::Value> {
 /// the update never verified. The hold is recorded (`verify_pending`).
 /// `verify_at_start` then records the update's result, and adoption
 /// resumes: the skill text becomes a drift generation on top of the
-/// verified update.
+/// verified update. Health reflects the result both ways (#385): the
+/// update's `current_verified` is `null` while it waits, `true` once the
+/// start's verification passed.
 #[tokio::test]
 async fn drift_is_adopted_only_after_the_start_verifies_an_image_update() {
     use andromeda_daemon::drift::DriftGuard;
+    use andromeda_daemon::health_generation::GENERATION_TTL;
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
     let paths = kernel.paths.clone();
     lisa_installed(&paths);
     let guard = DriftGuard::new(
@@ -1596,6 +1608,9 @@ async fn drift_is_adopted_only_after_the_start_verifies_an_image_update() {
     apply::acknowledge(&layout(&paths), &change).unwrap();
     set_source(&paths, 2, Source::FactoryUpdate {}, None);
     assert!(store(&paths).meta(g(2)).unwrap().needs_start_verify());
+    // The kernel names the update throughout, as one started on it does:
+    // a verification that passes names nothing new.
+    kernel.context.set_generation(g(2), None);
     // Free drift: skill text.
     let skill = paths.lisa_home().join("skills/notes");
     fs::create_dir_all(&skill).unwrap();
@@ -1614,6 +1629,13 @@ async fn drift_is_adopted_only_after_the_start_verifies_an_image_update() {
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(held[0]["code"], "verify_pending");
     assert_eq!(held[0]["generation"], 2);
+    let (generation, _) = health(&f, &router).await;
+    assert_eq!(generation["current"], 2, "{generation}");
+    assert_eq!(
+        generation["current_verified"],
+        serde_json::Value::Null,
+        "not verified yet: {generation}"
+    );
 
     let audit = Audit::default();
     let (parts, _) = fake(Vec::new());
@@ -1625,6 +1647,26 @@ async fn drift_is_adopted_only_after_the_start_verifies_an_image_update() {
         store(&paths).meta(g(2)).unwrap().verify.unwrap().ok,
         "recorded"
     );
+    // The health object is re-read once its TTL is over (#385): the pass
+    // shows within it, with the kernel naming the same generation.
+    let deadline = std::time::Instant::now() + GENERATION_TTL * 5;
+    loop {
+        let (generation, _) = health(&f, &router).await;
+        assert_eq!(generation["current"], 2, "{generation}");
+        if generation["current_verified"] == true {
+            break;
+        }
+        assert_eq!(
+            generation["current_verified"],
+            serde_json::Value::Null,
+            "{generation}"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "health never showed the pass: {generation}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 
     guard.before_lisa().await.unwrap();
     let adopted = audit_data(&f, "drift.adopted");
@@ -1670,12 +1712,14 @@ async fn the_hold_looks_through_drift_adoptions_to_the_generation_in_force() {
 /// the start recorded a failure stays current, for a person; free drift is
 /// not adopted on top of it (`current_unverified`: #385's `failed_in_force`
 /// holds a failed generation of any source), scan after scan, the hold
-/// recorded once.
+/// recorded once. Health shows the failure (#385): `current_verified:
+/// false`, `degraded`.
 #[tokio::test]
 async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
     use andromeda_daemon::drift::DriftGuard;
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
     let paths = kernel.paths.clone();
     lisa_installed(&paths);
     let guard = DriftGuard::new(
@@ -1711,5 +1755,9 @@ async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
     assert_eq!(held.len(), 1, "recorded once: {held:?}");
     assert_eq!(held[0]["code"], "current_unverified");
     assert_eq!(held[0]["generation"], 2);
+    let (generation, status) = health(&f, &router).await;
+    assert_eq!(generation["current"], 2, "{generation}");
+    assert_eq!(generation["current_verified"], false, "{generation}");
+    assert_eq!(status, "degraded");
     kernel.stop("test").await;
 }
