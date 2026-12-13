@@ -78,6 +78,12 @@ pub trait CheckPorts: Send + Sync {
     fn route_key_stored(&self) -> bool;
     /// Run `check`, giving up after `limit`.
     fn run(&self, check: Check, limit: Duration) -> PortFuture<'_, Result<(), String>>;
+    /// The checks that passed without running, and why: a service a
+    /// reload kept parked (held by safe mode, or parked by an emergency
+    /// stop) has no run to verify (#340 re-review).
+    fn not_run(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// `harness.toml`'s `[verify]`.
@@ -109,6 +115,23 @@ pub struct Verification {
     pub failures: Vec<(String, String)>,
     /// Step 8 restarted (or tried to restart) `lisa`.
     pub lisa_restarted: bool,
+    /// Checks that passed without running ([`CheckPorts::not_run`]):
+    /// recorded "not run (parked)", so they are never read as a pass of
+    /// their own.
+    pub not_run: Vec<(String, String)>,
+}
+
+impl Verification {
+    /// Whether `lisa.health` ran and passed. A `lisa` kept parked passes
+    /// the verification (the change is not rolled back for it) but is not
+    /// healthy: a fallback must ask this, never `result.ok`, before it
+    /// counts LISA as healthy (ADR 0007, #340 re-review).
+    #[must_use]
+    pub fn lisa_healthy(&self) -> bool {
+        let name = Check::LisaHealth.name();
+        self.result.checks.iter().any(|c| c.name == name && c.ok)
+            && !self.not_run.iter().any(|(n, _)| *n == name)
+    }
 }
 
 /// Steps 8 and 9 for `a`, under the store's lock (§4.8: the whole apply
@@ -149,6 +172,7 @@ pub async fn reload_and_verify(
             .filter_map(|o| Some((o.name.clone(), o.failure.clone()?)))
             .collect(),
         lisa_restarted,
+        not_run: ports.not_run(),
     }
 }
 

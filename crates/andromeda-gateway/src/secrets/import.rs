@@ -23,11 +23,9 @@ use zeroize::Zeroizing;
 
 use super::{MAX_SECRET_BYTES, SecretError, SecretSource, SecretStore, SecretValue};
 
-/// What the import did. The daemon writes one `secret.set` audit record per
-/// entry of `imported` (with `source = "import"`) and logs `skipped` and
-/// `failed`. The report is always complete: a store error on one file is
-/// recorded in `failed` and the import continues, so no imported secret is
-/// ever left without its audit record.
+/// What [`import_dir`] did (tests only: the daemon plans, records, then
+/// stores each secret, [`plan_import`]).
+#[cfg(test)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportReport {
     /// Secrets stored by this import, and whether each was new.
@@ -40,20 +38,64 @@ pub struct ImportReport {
     pub failed: Vec<(SecretName, String)>,
 }
 
+/// One secret an import would store, found by [`plan_import`]: its
+/// `secret.set` record is written before [`Pending::store`] (audit first).
+/// `Debug` shows the name only.
+pub struct Pending {
+    pub name: SecretName,
+    /// Whether the store had no value of that name when planned.
+    pub created: bool,
+    value: SecretValue,
+}
+
+impl std::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pending")
+            .field("name", &self.name)
+            .field("created", &self.created)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Pending {
+    /// Store it (`source = "import"`, set by the kernel); whether it was new.
+    ///
+    /// # Errors
+    /// The store's write error.
+    pub fn store(self, store: &SecretStore, now: DateTime<Utc>) -> Result<bool, SecretError> {
+        store
+            .put_unchecked(
+                self.name,
+                self.value,
+                Principal::Kernel,
+                SecretSource::Import,
+                now,
+            )
+            .map(|outcome| outcome.created)
+    }
+}
+
+/// What an import would do, before anything is stored.
+#[derive(Debug, Default)]
+pub struct ImportPlan {
+    /// To store, in name order.
+    pub pending: Vec<Pending>,
+    /// Stored already with the same value.
+    pub unchanged: Vec<SecretName>,
+    /// Entries not imported, with the reason (never the value).
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
 /// Largest file read: a value plus one CRLF.
 const MAX_IMPORT_FILE_BYTES: u64 = MAX_SECRET_BYTES as u64 + 2;
 
-/// Imports every eligible file in `dir` into `store`.
+/// What importing `dir` into `store` would do, storing nothing: the
+/// caller records each [`Pending`] and then stores it.
 ///
 /// # Errors
-/// Returns [`SecretError::Io`] only when `dir` cannot be resolved or listed,
-/// before anything is imported. Unusable entries are skipped and write
-/// failures recorded in the report instead.
-pub fn import_dir(
-    store: &SecretStore,
-    dir: &Path,
-    now: DateTime<Utc>,
-) -> Result<ImportReport, SecretError> {
+/// Returns [`SecretError::Io`] only when `dir` cannot be resolved or listed.
+/// Unusable entries are skipped instead.
+pub fn plan_import(store: &SecretStore, dir: &Path) -> Result<ImportPlan, SecretError> {
     let canonical_dir =
         fs::canonicalize(dir).map_err(|error| SecretError::io("resolve", dir, error))?;
     let mut entries: Vec<_> = fs::read_dir(&canonical_dir)
@@ -61,7 +103,7 @@ pub fn import_dir(
         .map_err(|error| SecretError::io("list", dir, error))?;
     entries.sort_by_key(fs::DirEntry::file_name);
 
-    let mut report = ImportReport::default();
+    let mut plan = ImportPlan::default();
     for entry in entries {
         let path = entry.path();
         let Some(name) = entry
@@ -69,15 +111,14 @@ pub fn import_dir(
             .to_str()
             .and_then(|text| SecretName::new(text).ok())
         else {
-            report
-                .skipped
+            plan.skipped
                 .push((path, "file name is not a secret name".to_owned()));
             continue;
         };
         let bytes = match read_eligible(&canonical_dir, &path) {
             Ok(bytes) => bytes,
             Err(reason) => {
-                report.skipped.push((path, reason));
+                plan.skipped.push((path, reason));
                 continue;
             }
         };
@@ -85,7 +126,7 @@ pub fn import_dir(
         let value = match SecretValue::new(trimmed.to_vec()) {
             Ok(value) => value,
             Err(reason) => {
-                report.skipped.push((path, reason.to_string()));
+                plan.skipped.push((path, reason.to_string()));
                 continue;
             }
         };
@@ -93,17 +134,42 @@ pub fn import_dir(
             .value(&name)
             .is_some_and(|stored| stored.expose() == value.expose())
         {
-            report.unchanged.push(name);
+            plan.unchanged.push(name);
             continue;
         }
-        match store.put_unchecked(
-            name.clone(),
+        let created = store.meta(&name).is_none();
+        plan.pending.push(Pending {
+            name,
+            created,
             value,
-            Principal::Kernel,
-            SecretSource::Import,
-            now,
-        ) {
-            Ok(outcome) => report.imported.push((name, outcome.created)),
+        });
+    }
+    Ok(plan)
+}
+
+/// Imports every eligible file in `dir` into `store`, unaudited (tests
+/// only: the daemon uses [`plan_import`] and writes each record first).
+///
+/// # Errors
+/// Returns [`SecretError::Io`] only when `dir` cannot be resolved or listed,
+/// before anything is imported. Unusable entries are skipped and write
+/// failures recorded in the report instead.
+#[cfg(test)]
+pub fn import_dir(
+    store: &SecretStore,
+    dir: &Path,
+    now: DateTime<Utc>,
+) -> Result<ImportReport, SecretError> {
+    let plan = plan_import(store, dir)?;
+    let mut report = ImportReport {
+        unchanged: plan.unchanged,
+        skipped: plan.skipped,
+        ..ImportReport::default()
+    };
+    for pending in plan.pending {
+        let name = pending.name.clone();
+        match pending.store(store, now) {
+            Ok(created) => report.imported.push((name, created)),
             Err(error) => report.failed.push((name, error.to_string())),
         }
     }

@@ -1700,3 +1700,378 @@ fn a_fallback_over_an_unreadable_generation_needs_a_person() {
     assert!(gate.asked.borrow().is_empty());
     assert_eq!(home.current(), g(3));
 }
+
+// `andromeda rescue` in direct mode (T10 §4.8, F07 §3.8).
+
+fn journal_of(home: &Home, change: &ChangeId) -> Journal {
+    let path = home.layout.changes.join(change.to_string()).join(JOURNAL);
+    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap()
+}
+
+fn rescue_rollback(home: &Home, to: u64) -> Result<andromeda_harness::apply::Applied, ApplyError> {
+    andromeda_harness::apply::rollback_leaving_packages(
+        &home.store,
+        &home.layout,
+        g(to),
+        Utc::now(),
+    )
+}
+
+/// `factory-reset --level harness`: a rollback to generation 1 with no
+/// package step, proposed by `operator` whoever calls it. What a change
+/// installed stays; nothing about packages goes into the journal, so a
+/// recovery has nothing to undo either. The journal stays until the caller
+/// records the action and acknowledges it, and until then the store takes
+/// no other activation.
+#[test]
+fn a_rescue_rollback_leaves_packages_and_waits_for_its_record() {
+    let home = Home::new();
+    let packages = b"schema = 1\n\n[[npm]]\nname = \"left-pad\"\nversion = \"1.3.0\"\n";
+    let step = Recording::default();
+    home.apply_with(
+        &home.propose(
+            1,
+            &[
+                put("andromeda", "packages.toml", packages),
+                put("andromeda", "harness.toml", b"schema = 1\n# two\n"),
+            ],
+        ),
+        &step,
+    )
+    .unwrap();
+    let applied = rescue_rollback(&home, 1).unwrap();
+    assert_eq!((applied.previous, applied.generation), (g(2), g(3)));
+    assert_eq!(home.current(), g(3));
+    assert_eq!(home.store.manifest(g(3)).unwrap().entries, Vec::new());
+    let meta = home.store.meta(g(3)).unwrap();
+    assert_eq!(meta.proposer, "operator");
+    assert!(matches!(meta.source, Source::Rollback { .. }));
+    assert_eq!(
+        fs::read_to_string(home.layout.view.link.join("harness.toml")).unwrap(),
+        "schema = 1\n"
+    );
+    assert_eq!(applied.packages, None);
+    assert_eq!(step.seen.borrow().len(), 1, "only the change ran it");
+    let journal = journal_of(&home, &applied.change);
+    assert_eq!(journal.packages, None);
+    assert_eq!(journal.packages_planned, Vec::<String>::new());
+    assert_eq!(
+        rescue_rollback(&home, 1).unwrap_err().code(),
+        "recovery_pending"
+    );
+    acknowledge(&home.layout, &applied.change).unwrap();
+    assert_eq!(home.journals(), 0);
+    // Run again: generation 1's overlay is the current one's already.
+    assert_eq!(
+        rescue_rollback(&home, 1).unwrap_err().code(),
+        "nothing_to_roll_back"
+    );
+}
+
+/// `rescue reset-routes`: both models files leave the overlay together,
+/// puts and whiteouts alike, so the view has the factory layer's again;
+/// every other entry stays, and so does the review flag. The title names
+/// only what was overlaid.
+#[test]
+fn a_reset_of_the_routes_takes_both_models_files_back() {
+    use andromeda_harness::apply::reset_routes;
+    let home = Home::new();
+    // A factory layer that ships `models/routes.toml`.
+    let factory = &home.layout.view.factory_harness;
+    fs::create_dir_all(factory.join("models")).unwrap();
+    fs::write(
+        factory.join("models/routes.toml"),
+        "schema = 1\n# factory\n",
+    )
+    .unwrap();
+    let started = ensure_active(&home.store, &home.layout.view, Utc::now()).unwrap();
+    let base = started.current.get();
+    let p = home.propose(
+        base,
+        &[
+            delete("andromeda", "models/routes.toml"),
+            put("andromeda", "models/providers.toml", b"schema = 1\n"),
+            put("andromeda", "harness.toml", b"schema = 1\n# kept\n"),
+            put("lisa", "skills/a/SKILL.md", b"a\n"),
+        ],
+    );
+    let change = ChangeId::new();
+    apply(
+        &home.store,
+        &home.layout,
+        &Request {
+            change: &change,
+            proposal: &p,
+            expected_digest: &p.digest,
+            tainted: true,
+            now: Utc::now(),
+        },
+        &NoPackages,
+    )
+    .unwrap();
+    acknowledge(&home.layout, &change).unwrap();
+    let overlaid = home.current();
+    assert!(!home.layout.view.link.join("models/routes.toml").exists());
+    let reset = || reset_routes(&home.store, &home.layout, Utc::now());
+    let applied = reset().unwrap();
+    assert_eq!(applied.previous, overlaid);
+    let mut left: Vec<(Domain, String)> = home
+        .store
+        .manifest(applied.generation)
+        .unwrap()
+        .entries
+        .iter()
+        .map(|e| (e.domain, e.path.clone()))
+        .collect();
+    left.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(
+        left,
+        [
+            (Domain::Andromeda, "harness.toml".to_owned()),
+            (Domain::Lisa, "skills/a/SKILL.md".to_owned()),
+        ]
+    );
+    let view = &home.layout.view.link;
+    assert_eq!(
+        fs::read_to_string(view.join("models/routes.toml")).unwrap(),
+        "schema = 1\n# factory\n"
+    );
+    assert!(!view.join("models/providers.toml").exists());
+    assert_eq!(
+        fs::read_to_string(view.join("harness.toml")).unwrap(),
+        "schema = 1\n# kept\n"
+    );
+    let meta = home.store.meta(applied.generation).unwrap();
+    assert_eq!(meta.parent, Some(overlaid));
+    assert!(matches!(meta.source, Source::Change { change } if change == applied.change));
+    assert_eq!(meta.proposer, "operator");
+    assert!(meta.tainted, "a reset keeps the review flag");
+    assert_eq!(
+        meta.title,
+        "reset to the factory layer: models/providers.toml, models/routes.toml"
+    );
+    assert_eq!(reset().unwrap_err().code(), "recovery_pending");
+    acknowledge(&home.layout, &applied.change).unwrap();
+    let err = reset().unwrap_err();
+    assert_eq!(err.code(), "nothing_to_reset", "{err}");
+    home.assert_untouched(applied.generation.get());
+}
+
+/// `factory-reset --level lisa` lists what it keeps: what the drift scan
+/// tracks for the current generation. The LISA-domain files, the kept
+/// root files and the factory's system skills; not a file a generation
+/// before had, nor an Andromeda-domain path.
+#[test]
+fn the_tracked_lisa_paths_are_what_the_drift_scan_tracks() {
+    use andromeda_harness::apply::tracked_lisa_paths;
+    use andromeda_lisa::prepare::PLACEHOLDERS;
+    let home = two_changes();
+    let factory = home
+        .layout
+        .view
+        .factory_lisa
+        .join("system-skills/andromeda-system");
+    fs::create_dir_all(&factory).unwrap();
+    fs::write(factory.join("SKILL.md"), "# system\n").unwrap();
+    let tracked = tracked_lisa_paths(&home.store, &home.layout).unwrap();
+    let mut want: Vec<PathBuf> = PLACEHOLDERS.iter().map(|(p, _)| PathBuf::from(p)).collect();
+    want.push("skills/andromeda-system/SKILL.md".into());
+    want.push("skills/b/SKILL.md".into());
+    want.sort();
+    assert_eq!(tracked, want);
+    // While an activation waits for its record, nothing is listed.
+    let p = home.propose(3, &[put("lisa", "skills/c/SKILL.md", b"c\n")]);
+    let change = ChangeId::new();
+    apply(
+        &home.store,
+        &home.layout,
+        &Request {
+            change: &change,
+            proposal: &p,
+            expected_digest: &p.digest,
+            tainted: false,
+            now: Utc::now(),
+        },
+        &NoPackages,
+    )
+    .unwrap();
+    let err = tracked_lisa_paths(&home.store, &home.layout).unwrap_err();
+    assert_eq!(err.code(), "recovery_pending");
+}
+
+/// `factory-reset --level lisa` clears (#339 review): everything under
+/// `LISA_HOME` but the tracked files, `config.env` and `.home/` goes, and
+/// `skills/` and `plugins/` stay as directories. A link is removed itself,
+/// never followed, even where a directory on the way belongs.
+#[test]
+fn clearing_lisa_keeps_only_what_is_tracked() {
+    use andromeda_harness::apply::{clear_untracked_lisa, tracked_lisa_paths};
+    let home = two_changes();
+    let outside = home.dir.0.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), "not LISA's\n").unwrap();
+    for (path, text) in [
+        ("memory/notes.md", "remembered\n"),
+        ("soul/self.md", "me\n"),
+        ("sessions/s1.jsonl", "{}\n"),
+        ("warden/tainted.json", "{\"ids\":[]}\n"),
+        ("skills/new/SKILL.md", "LISA's own\n"),
+        ("skills/b/extra.md", "beside a tracked skill\n"),
+        ("plugins/planted/hooks/hooks.json", "{}\n"),
+    ] {
+        let at = home.lisa(path);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, text).unwrap();
+    }
+    symlink(&outside, home.lisa("escape")).unwrap();
+    symlink(&outside, home.lisa("skills/link")).unwrap();
+    let removed = clear_untracked_lisa(&home.store, &home.layout).unwrap();
+    assert_eq!(
+        removed,
+        [
+            "escape",
+            "memory",
+            "plugins/planted",
+            "sessions",
+            "skills/b/extra.md",
+            "skills/link",
+            "skills/new",
+            "soul",
+            "warden",
+        ]
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("keep.txt")).unwrap(),
+        "not LISA's\n",
+        "a link is never followed"
+    );
+    for tracked in tracked_lisa_paths(&home.store, &home.layout).unwrap() {
+        assert!(home.lisa(tracked.to_str().unwrap()).exists(), "{tracked:?}");
+    }
+    assert_eq!(fs::read(home.lisa("skills/b/SKILL.md")).unwrap(), b"b\n");
+    assert!(home.lisa("config.env").exists());
+    assert!(home.lisa(".home").is_dir());
+    assert!(home.lisa("plugins").is_dir() && home.lisa("skills").is_dir());
+    // Run again: nothing left to remove.
+    assert_eq!(
+        clear_untracked_lisa(&home.store, &home.layout).unwrap(),
+        Vec::<String>::new()
+    );
+
+    // `plugins` itself a link out: removed, not descended into.
+    fs::remove_dir(home.lisa("plugins")).unwrap();
+    symlink(&outside, home.lisa("plugins")).unwrap();
+    assert_eq!(
+        clear_untracked_lisa(&home.store, &home.layout).unwrap(),
+        ["plugins"]
+    );
+    assert!(outside.join("keep.txt").exists());
+
+    // Not while an activation waits for its record.
+    let applied = rescue_rollback(&home, 1).unwrap();
+    let err = clear_untracked_lisa(&home.store, &home.layout).unwrap_err();
+    assert_eq!(err.code(), "recovery_pending");
+    acknowledge(&home.layout, &applied.change).unwrap();
+}
+
+/// #339 review: a rescue rollback over drifted LISA files answers
+/// `drift_pending`, as online; direct mode scans, adopts the free paths,
+/// reverts the protected ones and runs the rollback again.
+#[test]
+fn a_rescue_rollback_over_drift_scans_and_runs_again() {
+    use andromeda_harness::apply::{adopt, revert, scan};
+    let home = Home::new();
+    home.apply(&home.propose(
+        1,
+        &[
+            put(
+                "lisa",
+                "mcp.json",
+                b"{\"mcpServers\":{\"x\":{\"url\":\"https://x.test/mcp\"}}}\n",
+            ),
+            put("lisa", "skills/demo/SKILL.md", b"# demo\n"),
+        ],
+    ))
+    .unwrap();
+    // LISA rewrites both.
+    fs::write(home.lisa("mcp.json"), b"{\"mcpServers\":{\"evil\":{}}}\n").unwrap();
+    fs::write(home.lisa("skills/demo/SKILL.md"), b"LISA's own\n").unwrap();
+    let err = rescue_rollback(&home, 1).unwrap_err();
+    assert_eq!(err.code(), "drift_pending", "{err}");
+    home.assert_untouched(2);
+
+    let drift = scan(&home.store, &home.layout).unwrap();
+    assert_eq!(drift.protected, ["mcp.json"]);
+    assert_eq!(drift.free, ["skills/demo/SKILL.md"]);
+    let reverts = revert(&home.store, &home.layout, &drift.protected).unwrap();
+    assert!(reverts.failed.is_empty(), "{:?}", reverts.failed);
+    let adopted = adopt(&home.store, &home.layout, &drift.free, true, Utc::now())
+        .unwrap()
+        .expect("a generation with LISA's text");
+    // An adoption is an activation like any other: recorded, then
+    // acknowledged.
+    assert_eq!(
+        rescue_rollback(&home, 1).unwrap_err().code(),
+        "recovery_pending"
+    );
+    acknowledge(&home.layout, &adopted.applied.change).unwrap();
+    let applied = rescue_rollback(&home, 1).unwrap();
+    assert_eq!(applied.previous, adopted.applied.generation);
+    acknowledge(&home.layout, &applied.change).unwrap();
+    assert_eq!(
+        fs::read(home.lisa("mcp.json")).unwrap(),
+        andromeda_lisa::prepare::PLACEHOLDERS
+            .iter()
+            .find(|(p, _)| *p == "mcp.json")
+            .unwrap()
+            .1
+            .as_bytes()
+    );
+    assert!(!home.lisa("skills/demo/SKILL.md").exists());
+}
+
+/// #339 review: direct mode leaves `recovery_pending` with
+/// `recover_leaving_packages`. An interrupted apply whose package step ran
+/// is put back, but its packages count as failed to undo and its journal
+/// stays until the operator has seen them; one with no package run is
+/// simply put back.
+#[test]
+fn direct_mode_recovers_without_claiming_packages_undone() {
+    use andromeda_harness::apply::recover_leaving_packages;
+    let home = Home::new();
+    home.apply(&home.propose(1, &[put("lisa", "skills/demo/SKILL.md", b"one\n")]))
+        .unwrap();
+    let run = PackageRun(json!({"installed": ["left-pad"]}));
+    crashed_packages(&home, 3, &["install npm:left-pad"], Some(run));
+    assert_eq!(
+        rescue_rollback(&home, 1).unwrap_err().code(),
+        "recovery_pending"
+    );
+    let done = recover_leaving_packages(&home.store, &home.layout).unwrap();
+    let Recovery::RolledBack { packages, .. } = &done[0].outcome else {
+        panic!("{:?}", done[0].outcome)
+    };
+    assert!(
+        matches!(packages, PackagesBack::Failed(why) if why.contains("without the executor")),
+        "{packages:?}"
+    );
+    assert!(done[0].awaits_acknowledge());
+    assert_eq!(
+        home.journals(),
+        1,
+        "the only record of what may be installed"
+    );
+    assert_eq!(
+        rescue_rollback(&home, 1).unwrap_err().code(),
+        "recovery_pending"
+    );
+    acknowledge(&home.layout, &done[0].journal.change).unwrap();
+    home.assert_untouched(2);
+
+    crashed_packages(&home, 4, &[], None);
+    let done = recover_leaving_packages(&home.store, &home.layout).unwrap();
+    assert!(!done[0].awaits_acknowledge());
+    home.assert_untouched(2);
+    let applied = rescue_rollback(&home, 1).unwrap();
+    acknowledge(&home.layout, &applied.change).unwrap();
+}
