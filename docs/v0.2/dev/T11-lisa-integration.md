@@ -912,7 +912,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
     改名工具、给本地服务器的结果加围栏，在 LISA 副本上也都已核对确实失败。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
 - **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件；probe 还从 LISA 构建出的 `classify.js` 读出 `*_WORDS` 词表，`check.py` 与移植里抄的词表逐个比对。所以 LISA 改了词表，两边要一起改。
-- **还没做**：MCP 握手（T09）、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查（G-E2 一致性测试见 T11-14）。
+- **还没做**：T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查（G-E2 一致性测试见 T11-14）。
 
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3
 

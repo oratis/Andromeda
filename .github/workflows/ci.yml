@@ -151,6 +151,7 @@ jobs:
       # T11 §6, T11-11: the MCP handshake (T09) between this LISA's own MCP
       # client and the andromeda server, replayed from the server's goldens.
       - name: MCP handshake (T11 §6)
+        if: ${{ !cancelled() }}
         run: >-
           "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/mcp.mjs
           --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
