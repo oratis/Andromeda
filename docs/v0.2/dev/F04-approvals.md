@@ -46,7 +46,7 @@ CLI 与 TUI 的布局和按键（[T10](./T10-cli-console.md)）；宿主应用�
 | CLI | operator | 查看、批准、拒绝；`--watch` 跟随 | `andromeda approvals list\|show\|approve\|deny` | T10 §4.6.3 | M2 |
 | macOS 宿主对话框 | host | 查看、批准、拒绝 | 宿主应用的通知 → 原生面板（VM 之外） | T14 | M3 |
 | Android 对话框 | host（令牌，降级） | 查看、批准、拒绝 | 应用通知 → 原生 Activity | T16 | M4 |
-| 已登记设备 | 设备私钥（经任意信使送达） | 批准、拒绝 `kind = call` 的事项 | §3.7 | 本文、T10-21 | M5（提案） |
+| 已登记设备 | 设备私钥（经任意信使送达） | 批准、拒绝 `kind = call` 的事项 | §3.7 | 本文、T10-21 | 推迟到 v0.4（§10 第 5 条） |
 | 桌面内只读视图 | viewer | **只看**，没有任何决定控件 | Console 面板、`andromeda console --viewer` | T13、T10 | M3 |
 
 所有能做决定的界面共用同一组展示规则：
@@ -109,7 +109,9 @@ CLI 与 TUI 的布局和按键（[T10](./T10-cli-console.md)）；宿主应用�
 内核里没有任何“凭一段文本批准”的路径。随插件提供的系统技能（T11）要求 LISA 在通知里写明“请在 console 或宿主应用里处理，回复本消息无效”。
 §3.7 的签名批准不改变这一点：那里的批准权来自设备私钥，通道只是搬运签名的信使。
 
-### 3.7 已登记设备的签名批准（M5，提案）
+### 3.7 已登记设备的签名批准（M5，提案；推迟到 v0.4）
+
+> **推迟**（协调者，2026-12-06）：v0.2.0 不做签名批准，本节随 T16 移到 v0.4，理由见 §10 第 5 条。T10-21、`/v2/approvers` 与 `signed-decide` 一并推迟。
 
 目标：给云上的边缘机提供一个不依赖 SSH 的带外批准方式（目标架构 §8.4 第 4 条）。设备（手机等）持有 Ed25519 私钥，公钥由操作员登记；
 设备对“这个事项、这个摘要、这个决定”签名，签名经任意信使（宿主应用、LISA 通道、操作员手工）送回内核验证。
@@ -274,7 +276,8 @@ andromeda: 已阻断 bash —— 待确认事项 0b6f2c1e 被操作员拒绝。�
 
 `kind = change` 时的差异：`call`、`subject` 为 `null`，`change` 为变更 ID，`digest_kind = "change"`，`scopes` 恒为 `["once"]`，
 `summary` 是变更的 `title`；`details` 为 `{proposer, base_generation, title, rationale, classification, operations:[{op,domain,path,mode,sha256,size}],
-files, effects, why, taint_sources, ask_stats}`，其中 `files`、`effects`、`why` 与 T08 §4.11 预览的同名字段相同（文本差异超过 64 KiB 截断）。
+files, effects, warnings, why, taint_sources, ask_stats}`，其中 `files`、`effects`、`why` 与 T08 §4.11 预览的同名字段相同（文本差异超过 64 KiB 截断），
+`warnings` 是 T08 §4.5 `validation` 的发现（如 `package_next_start`：软件包下次启动才装）。
 
 | 字段 | 说明 |
 |---|---|
@@ -285,7 +288,7 @@ files, effects, why, taint_sources, ask_stats}`，其中 `files`、`effects`、`
 | `decided_by` | `{"principal":"operator","surface":"console","uid":1001,"listener":"control"}`；签名决定时另有 `"approver":"alice-phone","key_id":"…"`，`principal` 记信使主体 |
 | `note` | 决定人的备注，≤ 500 字符，原样回传给 harness |
 | `consumed_at` | 批准被一次放行用掉的时间；用掉之后永不再当作 `approved` 交给 T02 |
-| `cancel_cause` | `session_closed`、`change_withdrawn`、`change_superseded`、`replaced`、`generation_changed`、`posture_changed`、`abandoned`（`POST …/cancel`：等待它的一方放弃了，例如 `gate pre` 超时，T04-10 第二部分） |
+| `cancel_cause` | `session_closed`、`change_withdrawn`、`change_superseded`、`change_rejected`（提交中途崩溃留下的变更被拒，T08 §4.6）、`replaced`、`generation_changed`、`posture_changed`、`abandoned`（`POST …/cancel`：等待它的一方放弃了，例如 `gate pre` 超时，T04-10 第二部分） |
 | `challenge` | 启用签名批准时为 `{"nonce":"…","expires_at_ms":…}`，否则 `null` |
 | `details.taint_dropped` | 会话没有保留的污点来源个数：会话最多保留 64 个来源（T01 `TaintState`），之后的只计数、不保留，而被丢掉的恰是最新的。非零时界面在来源列表后注明“另有 N 个没有保留”，不能让审批人以为列表是全的（#298 评审，ADR 0007） |
 
@@ -301,7 +304,7 @@ files, effects, why, taint_sources, ask_stats}`，其中 `files`、`effects`、`
 | `pending` → `approved` / `denied` | §4.2 | `approval.decided` |
 | `pending` → `expired` | 到期（单调时钟 + 启动时墙钟基准，T04 §4.12） | `approval.expired` |
 | `pending` / `approved`（未用）→ `cancelled` | 会话关闭；变更被撤回或被取代（T08 §4.6）；同一 `(session, call)` 按新摘要重新登记（`replaced`）；代际或姿态变化使 `subject.generation` / `posture_digest` 不再是当前值 | `approval.cancelled`（§11 第 5 条） |
-| `approved` → 置 `consumed_at` | T03 写放行判定时 | 体现在 `call.authorized` 的 `data.approval` |
+| `approved` → 置 `consumed_at` | T03 写放行判定时；变更在新代际生效后，或应用后回滚（`rolled_back`，T08-7） | 体现在 `call.authorized` 的 `data.approval`；变更为 `change.applied` 或 `change.rejected`（`rolled_back`）的 `data.approval`（先写记录再置） |
 
 不变量：每个 `(session, call)` 至多一个未终结或未用掉的事项；每个变更至多一个；终态与 `consumed_at` 不可逆；
 `denied`、`expired`、`cancelled` 都等同拒绝。终态事项保留 7 天或最近 1000 个，之后删除文件。
@@ -407,7 +410,7 @@ sha256 就变，`apply` 的 `expected_digest` 对不上；基础代际变了，�
 
 | 事件 | `principal` | `summary` 示例 | `data` |
 |---|---|---|---|
-| `approval.requested` | 提出者（harness） | `0b6f2c1e execute: /usr/bin/git push origin main` | `{"approval","kind","digest_kind","digest","risk","reason_codes","tainted","taint_kinds","taint_dropped","scopes","generation","expires_at"}` |
+| `approval.requested` | 提出者（harness；变更类另有 operator 与 kernel，T08 §4.6） | `0b6f2c1e execute: /usr/bin/git push origin main` | `{"approval","kind","digest_kind","digest","risk","reason_codes","tainted","taint_kinds","taint_dropped","scopes","generation","expires_at"}` |
 | `approval.decided` | operator / host | `0b6f2c1e approve（once）` | `{"approval","decision","scope","digest","surface","uid","listener","signed":null 或 {"approver","key_id"},"note"}` |
 | `approval.expired` | kernel | `0b6f2c1e expired` | `{"approval","created_at","expires_at","late"}` |
 | `approval.cancelled`（待登记） | kernel | `0b6f2c1e cancelled（replaced）` | `{"approval","cause","replaced_by"}` |
@@ -571,6 +574,8 @@ FreeBSD 上 `LOCAL_PEERCRED` 能否给出 PID、以及等价的祖先与控制�
 3. `gui` profile 的云机上，人只能经 SSH 或已登记设备批准。远程桌面里不能批是 G-S2 的要求，但体验上是否需要一个专用的、不经 agent 桌面的网页审批入口，留待 M3 评估。
 4. 来源检查在取不到 PID 时一律拒绝，是否会挡住合法的平台（FreeBSD、某些容器的 `hidepid`）。
 5. 签名批准是否进入 v0.2.0，以及签名端用哪一个（T16 应用、LISA 原生客户端、CLI 软件密钥 `andromeda approvals sign --key-file`）。
+   **已决定（协调者，2026-12-06）：不进入 v0.2.0。** 方案 A 的范围里没有可用的签名端：T16 应用在 v0.4，LISA 原生客户端待核实，
+   只有 CLI 软件密钥则等于新增一条授权路径，背后却没有真正带外的设备。随 T16 移到 v0.4；T10-21、`/v2/approvers`、`signed-decide` 一并推迟。
 6. Android 上 host 的决定是否强制叠加 BiometricPrompt，以弥补单 UID 的降级。
 7. 重复拒绝冷却的 600 秒与“5 次批准后建议规则”的阈值，需要 M2 用真实会话校准。
 
@@ -580,7 +585,7 @@ FreeBSD 上 `LOCAL_PEERCRED` 能否给出 PID、以及等价的祖先与控制�
 |---|---|---|---|
 | 1 | 00 §4.3 | `GET /v2/approvals`、`GET /v2/approvals/{id}` 注明支持 `wait_seconds` 长轮询与 `since_rev`（同 T10 §10 第 1 条） | §5.4 |
 | 2 | 00 §4.3 | 增加 `POST /v2/approvals/{id}/cancel`（harness 仅自己会话、operator、host）：`gate pre` 超时或回合被取消时撤掉事项，免得人去批一个已无人等待的请求 | 无此端点时等待过期 |
-| 3 | 00 §4.3 | 已登记设备（T10-21 依赖本条）：`GET /v2/approvers`、`POST /v2/approvers`、`POST /v2/approvers/{id}/revoke`（operator、host）；`POST /v2/approvals/{id}/signed-decide`（operator、host、harness 仅自己会话：签名才是凭据，调用方只是信使） | §3.7、§5.5，M5 |
+| 3 | 00 §4.3 | 已登记设备（T10-21 依赖本条）：`GET /v2/approvers`、`POST /v2/approvers`、`POST /v2/approvers/{id}/revoke`（operator、host）；`POST /v2/approvals/{id}/signed-decide`（operator、host、harness 仅自己会话：签名才是凭据，调用方只是信使）。推迟到 v0.4（§10 第 5 条） | §3.7、§5.5，M5 |
 | 4 | 00 §4.4 | 把 409 `revision_conflict` 的含义扩为“资源已被并发修改或不在可操作的状态”，覆盖“事项已不是 pending”；或新增 `approval_not_pending` | 409 `revision_conflict` + `details.state` |
 | 5 | 00 §7 | 登记 `approval.cancelled`、`approver.added`、`approver.revoked` | 取消暂记为 `approval.expired` + `data.cause` |
 | 6 | 00 §3.3 | `kernel/approvals/rev`（修订号计数）、`kernel/approvers.json` | §5.6 |
