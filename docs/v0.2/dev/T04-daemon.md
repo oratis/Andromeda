@@ -337,7 +337,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
       - 第 12 步绑不上套接字（`socket_in_use`）退回本次的计数；
       - 其他启动被拒，除非是代际自己的原因（第 8 步，或 `generation_policy_invalid`），也退回本次的计数（F07-A6）。
     - **还没有的**（所以 `pending_steps` 仍含 8）：
-      - 启动时对未验证的当前代际重新验证（T08 §4.8 第 9 步；#340 的 T04 :678 写的是"结果为空就回滚"，与本条不一致，已请 Track A 对齐）；
+      - 启动时对未验证的当前代际重新验证（T08 §4.8 第 9 步）；
       - 生产中的回滚端口还是 `NoRollback`：安全模式会进入，但回退等 #336 接上 T08-11；
       - 当前代际不可物化时回退到 `good`（F07 §4.1 第 4 行；T08 §4.10 的已知缺口：回滚要读当前代际）。本版仍按上文拒绝启动并提示回滚；
       - 出厂层更新的验证（`unverified_update`）要等重载端口在启动时运行（#340）。在那之前每次启动写警告。
@@ -730,7 +730,10 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
   - **重载不启动停住待人的服务**（#340 的后续）：安全模式拉住的服务（`failed`，`HELD_DETAIL`）只由操作员的重启启动（F07 §3.3），紧急停止停住的服务只随恢复回来（§4.9）。
     重载替换它（`install`）或像重启 `lisa` 那样重启它（`restart_and_wait`，原因 `generation_activated`）时只装上新清单，它照旧停着、说明不变（`Installed::Parked`）；紧急停止生效期间，任何停着的服务都这样留着，说明改为停止的（`STOPPED_DETAIL`），新增的服务登记为停住的 `stopped`。
     之后操作员的重启或恢复按新清单启动它：恢复除了停止时记下的服务，也启动此时带停止说明的服务（`KernelStopHooks::resume`）。重载不清除安全模式的标记（清除仍只经 `services restart` 的 `SafeMode::clear`）。
-    这样留着的服务没有可验证的运行，`service.ready` 与 `lisa.health` 对它算通过，变更不因它回滚；它的新清单在下次启动时才经受检验（启动失败照常计入崩溃循环）。
+    这样留着的服务没有可验证的运行，`service.ready` 与 `lisa.health` 对它算通过，变更不因它回滚，但记为“not run (parked)”（`Verification::not_run`）；它的新清单在下次启动时才经受检验（启动失败照常计入崩溃循环）。
+    回退判断 LISA 是否健康只能问 `Verification::lisa_healthy`（`lisa.health` 真的跑过且通过），不能看整体是否通过：否则 #336 接上运行中的 T08-11 之后，恢复时被扣住的 `lisa` 会在仍停着时清除安全模式（ADR 0007，#340 复审）。
+    **已知限制，只限运行中的扣住**：上面只认得启动或恢复时登记的扣住（`HELD_DETAIL`）。运行中因崩溃循环转为 `failed` 的 `lisa`（说明 `crash loop: …`）不算停放，系统的漂移重载仍会重启它，而且不清除标记。
+    这里不放宽判断：运行中的回退正需要那次重启（运行中的回滚仍是 `NoRollback`，见上）。
     测试：`tests/supervisor.rs` 的 `a_reload_leaves_a_held_service_held`、`a_reload_leaves_a_stop_parked_service_for_the_resume`，`tests/boot.rs` 的 `a_reload_during_a_stop_leaves_its_services_for_the_resume`，`tests/activation.rs` 的 `a_service_the_reload_keeps_parked_passes_service_ready`。
 - **调用处**（`settle(&Settle, &dyn Parts, &Applied, now)`，在 T08-8 的 `apply` 或 T08-11 的 `rollback` 之后、调用方写完 `generation.activated` 之后调用）：
   1. 取 `generations/.lock`（阻塞的部分不在异步线程上），由 `Applied` 填 `Activation`（`Affected` 的各项；`changed_tools` 比较两代，出厂层不同时取新代际的全部工具；声明了自检的改变的工具；本次装上的包，apt 推迟到下次启动时不算），`Limits` 取新代际 `harness.toml` 的 `[verify]`；

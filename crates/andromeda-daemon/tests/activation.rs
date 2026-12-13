@@ -674,16 +674,51 @@ async fn a_service_the_reload_keeps_parked_passes_service_ready() {
     })
     .await;
     let parts = KernelParts::new(k.paths.clone(), k.context(), Some(Arc::clone(&sup)), None);
-    parts
-        .for_generation(g(2))
+    let checks = parts.for_generation(g(2));
+    checks
         .run(Check::ServiceReady("held".into()), Duration::from_secs(5))
         .await
         .unwrap();
-    parts
-        .for_generation(g(2))
+    checks
         .run(Check::LisaHealth, Duration::from_secs(5))
         .await
         .unwrap();
+    // Passed, but recorded as not run (#340 re-review): never read as a
+    // run of their own.
+    let parked = "not run (parked)".to_owned();
+    assert_eq!(
+        andromeda_daemon::reload::CheckPorts::not_run(&checks),
+        vec![
+            (Check::ServiceReady("held".into()).name(), parked.clone()),
+            (Check::LisaHealth.name(), parked),
+        ]
+    );
 
     sup.stop_all().await;
+}
+
+/// A `lisa` kept parked passes `lisa.health` without running: the
+/// verification passes, but `lisa_healthy` is false, so a fallback that
+/// asks it never counts a parked LISA as healthy (ADR 0007, #340
+/// re-review).
+#[test]
+fn a_parked_lisa_is_never_counted_healthy() {
+    use andromeda_harness::store::{VerifyCheck, VerifyResult};
+    let passed = |not_run: Vec<(String, String)>| andromeda_daemon::reload::Verification {
+        result: VerifyResult {
+            ok: true,
+            checks: vec![VerifyCheck {
+                name: Check::LisaHealth.name(),
+                ok: true,
+                ms: 0,
+            }],
+        },
+        failures: Vec::new(),
+        lisa_restarted: false,
+        not_run,
+    };
+    assert!(passed(Vec::new()).lisa_healthy());
+    let parked = passed(vec![(Check::LisaHealth.name(), "not run (parked)".into())]);
+    assert!(parked.result.ok, "the change is not rolled back for it");
+    assert!(!parked.lisa_healthy());
 }
