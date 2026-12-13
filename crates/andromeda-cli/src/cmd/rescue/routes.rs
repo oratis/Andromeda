@@ -31,21 +31,18 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::{exit, failed};
 use crate::client::{Client, ClientError, Method};
+use crate::cmd::opchange::{self, Applied, SubmitError, Submitted};
 use crate::failure::CliError;
 use crate::messages::{Msg, RescueMsg};
 use crate::output::{Output, sanitize_line};
 
 /// The two files reset together (T08 V5 compiles them as a pair).
 pub(super) const FILES: [&str; 2] = ["models/providers.toml", "models/routes.toml"];
-
-/// How long the apply may take: activation, reloads and verification.
-const APPLY_DEADLINE: Duration = Duration::from_secs(15 * 60);
 
 /// One file's part of the change.
 #[derive(Debug, PartialEq, Eq)]
@@ -75,34 +72,11 @@ impl Reset {
                 content,
             } => json!({
                 "op": "put", "domain": "andromeda", "path": path, "mode": mode,
-                "content_b64": base64(content),
+                "content_b64": opchange::base64(content),
             }),
             Self::Delete { path } => json!({"op": "delete", "domain": "andromeda", "path": path}),
         }
     }
-}
-
-/// Standard base64 with padding (RFC 4648 §4), for `content_b64`: the CLI
-/// has no base64 crate, and andromeda-core deliberately keeps none.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
-            if i <= chunk.len() {
-                out.push(char::from(ALPHABET[((n >> shift) & 63) as usize]));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
 }
 
 /// The most of one model file read: far above any routes file, and a
@@ -272,34 +246,17 @@ pub(super) fn online(context: &super::Context) -> Result<(), CliError> {
         "rationale": "The operator reset the model routes to the factory's (rescue reset-routes).",
         "operations": resets.iter().map(Reset::operation).collect::<Vec<_>>(),
     });
-    let proposed = client
-        .send(Method::Post, "/v2/changes", Some(&body))
-        .map_err(|e| not_served(output, &client, &e))?;
-    let change = &proposed["change"];
-    let id = text(&change["id"]).ok_or_else(|| unclear(output, "change.id", None))?;
-    let change_digest =
-        text(&change["digest"]).ok_or_else(|| unclear(output, "change.digest", Some(&id)))?;
-    // What T02 decided is the change's state (changes.rs `submit`).
-    match change["state"].as_str() {
-        Some("approved") => {}
-        // T02 asks (degraded principal separation, or what loosens): the
-        // approval is T10 §4.6.3's (coordinator, 2026-12-13), which this
-        // CLI does not give a change yet (`approvals approve` cannot check
-        // a change's digest). Approving it in the console would apply
-        // nothing and a rerun would submit another, so it is withdrawn.
-        // `--yes` approves nothing.
-        Some("awaiting_approval") => {
-            let reasons = change["decision"]["reasons"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|r| r["code"].as_str())
-                .map(sanitize_line)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let withdrawn = client
-                .send(Method::Post, &format!("/v2/changes/{id}/withdraw"), None)
-                .is_ok_and(|w| w["change"]["state"] == "withdrawn");
+    let (proposed, submitted) = opchange::submit(&client, &body).map_err(|error| match error {
+        SubmitError::Unclear { field, change } => unclear(output, field, change.as_deref()),
+        SubmitError::Client(error) => not_served(output, &client, &error),
+    })?;
+    let (id, digest) = match submitted {
+        Submitted::Approved { id, digest } => (id, digest),
+        Submitted::NeedsApproval {
+            id,
+            reasons,
+            withdrawn,
+        } => {
             return Err(failed(
                 output,
                 exit::POLICY,
@@ -310,21 +267,30 @@ pub(super) fn online(context: &super::Context) -> Result<(), CliError> {
                 },
             ));
         }
-        Some("rejected") => return Err(refused(output, change, &id)),
-        other => {
-            return Err(unknown(
+        Submitted::Refused {
+            id,
+            reasons,
+            policy,
+        } => {
+            return Err(failed(
                 output,
-                &id,
-                &format!(
-                    "andromedad answered state {}",
-                    sanitize_line(other.unwrap_or("(none)"))
-                ),
+                if policy { exit::POLICY } else { exit::RUNTIME },
+                RescueMsg::RoutesOnlineRefused {
+                    change: id,
+                    reasons,
+                },
             ));
         }
-    }
-    let applied = apply(output, &client, &id, &change_digest)?;
-    let outcome = outcome(output, &id, &applied["change"]);
-    if output.json {
+        Submitted::Unknown { id, why } => return Err(unknown(output, &id, &why)),
+    };
+    let (applied, outcome) = opchange::apply(&client, &id, &digest);
+    let outcome = match outcome {
+        Ok(applied) => said(output, &id, applied),
+        Err(error) => Err(CliError::from_client(&error, &client, output)),
+    };
+    if output.json
+        && let Some(applied) = applied
+    {
         let all = json!({"proposed": proposed, "applied": applied});
         Output::raw(format!("{all}\n").as_bytes())?;
         return outcome.map(|_| ());
@@ -335,11 +301,6 @@ pub(super) fn online(context: &super::Context) -> Result<(), CliError> {
         change: id,
     }))?;
     output.line(&Msg::Rescue(RescueMsg::RoutesPinned))
-}
-
-/// A string field, sanitized, when it is one and not empty.
-fn text(value: &Value) -> Option<String> {
-    value.as_str().filter(|v| !v.is_empty()).map(sanitize_line)
 }
 
 /// A 404 from `GET /v2/generations` or `POST /v2/changes` is a daemon
@@ -376,104 +337,32 @@ fn unknown(output: Output, change: &str, why: &str) -> CliError {
     )
 }
 
-/// Rejected at submission (state `rejected`): T02's deny, or a policy code
-/// (failure.rs), is exit 5; a validation refusal (`decision` null) is exit
-/// 1, as 422 `invalid_change` is (T10 §4.4). The reasons are T02's codes,
-/// else the result's code.
-fn refused(output: Output, change: &Value, id: &str) -> CliError {
-    let mut reasons: Vec<String> = change["decision"]["reasons"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r["code"].as_str())
-        .map(sanitize_line)
-        .collect();
-    if reasons.is_empty()
-        && let Some(code) = text(&change["result"]["code"])
-    {
-        reasons.push(code);
-    }
-    // T10 §4.4: denied by policy is 5; a validation refusal is what the
-    // same code would be over HTTP (422 `invalid_change` is 1).
-    let policy = change["decision"]["effect"] == "deny"
-        || reasons.iter().any(|r| crate::failure::is_policy_code(r));
-    let exit = if policy { exit::POLICY } else { exit::RUNTIME };
-    failed(
-        output,
-        exit,
-        RescueMsg::RoutesOnlineRefused {
-            change: id.to_owned(),
-            reasons: reasons.join(", "),
-        },
-    )
-}
-
-/// `POST /v2/changes/{id}/apply`, the change being `approved` (it does
-/// not go back to awaiting an approval).
-fn apply(output: Output, client: &Client, id: &str, digest: &str) -> Result<Value, CliError> {
-    let path = format!("/v2/changes/{id}/apply");
-    let body = json!({"expected_digest": digest});
-    client
-        .send_within(Method::Post, &path, Some(&body), APPLY_DEADLINE)
-        .map_err(|e| apply_failed(output, client, id, &e))
-}
-
-/// What andromedad answered when the apply did not succeed (changes.rs
-/// `ChangeError::wire`): a verification that failed is rolled back (422
-/// `invalid_change`, `details.reason: verification_failed`); another
-/// generation activated meanwhile supersedes the change (409
-/// `generation_conflict`); andromedad's other refusals are its own words;
-/// no answer at all leaves the outcome unknown, the change named.
-fn apply_failed(output: Output, client: &Client, id: &str, error: &ClientError) -> CliError {
-    let ClientError::Http(failure) = error else {
-        return unknown(output, id, &error.to_string());
-    };
-    let reason = failure.details.as_ref().map(|d| &d["reason"]);
-    match (failure.status, failure.code.as_deref()) {
-        (422, Some("invalid_change")) if reason.is_some_and(|r| r == "verification_failed") => {
-            failed(
-                output,
-                exit::CHECK_FAILED,
-                RescueMsg::RoutesOnlineRolledBack {
-                    change: id.to_owned(),
-                    reason: sanitize_line(failure.message.as_deref().unwrap_or("")),
-                },
-            )
-        }
-        (409, Some("generation_conflict")) => failed(
-            output,
-            exit::CONFLICT,
-            RescueMsg::RoutesOnlineSuperseded {
-                change: id.to_owned(),
-            },
-        ),
-        _ => CliError::from_client(error, client, output),
-    }
-}
-
-/// The applied change's outcome: the generation it made current, or why
-/// that is not a success. `applied` with `result.verified: false` is a
-/// generation that failed its verification and could not be rolled back
-/// (`verification_unrecovered`): it needs a person (coordinator,
-/// 2026-12-13). Any other state is not known to be anything.
-fn outcome(output: Output, id: &str, after: &Value) -> Result<Option<u64>, CliError> {
-    let generation = after["result"]["generation"].as_u64();
-    match after["state"].as_str() {
-        Some("applied") if after["result"]["verified"] == false => Err(failed(
+/// What became of the applied change, said (opchange's module doc): the
+/// generation it made current, or why that is not a success.
+fn said(output: Output, id: &str, applied: Applied) -> Result<Option<u64>, CliError> {
+    let change = id.to_owned();
+    match applied {
+        Applied::Verified { generation } => Ok(generation),
+        Applied::Unverified { generation, code } => Err(failed(
             output,
             exit::CHECK_FAILED,
             RescueMsg::RoutesOnlineUnverified {
                 generation,
-                change: id.to_owned(),
-                code: text(&after["result"]["code"]).unwrap_or_default(),
+                change,
+                code,
             },
         )),
-        Some("applied") => Ok(generation),
-        other => Err(unknown(
+        Applied::RolledBack { reason } => Err(failed(
             output,
-            id,
-            &format!("andromedad answered state {}", other.unwrap_or("none")),
+            exit::CHECK_FAILED,
+            RescueMsg::RoutesOnlineRolledBack { change, reason },
         )),
+        Applied::Superseded => Err(failed(
+            output,
+            exit::CONFLICT,
+            RescueMsg::RoutesOnlineSuperseded { change },
+        )),
+        Applied::Unknown { why } => Err(unknown(output, id, &why)),
     }
 }
 
@@ -530,21 +419,6 @@ mod tests {
     }
 
     /// RFC 4648 §10's test vectors.
-    #[test]
-    fn base64_is_rfc_4648() {
-        for (plain, encoded) in [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foob", "Zm9vYg=="),
-            ("fooba", "Zm9vYmE="),
-            ("foobar", "Zm9vYmFy"),
-        ] {
-            assert_eq!(base64(plain.as_bytes()), encoded, "{plain}");
-        }
-    }
-
     /// Each file becomes the factory's: a put where it differs (content or
     /// mode) or is missing, a delete where the factory has none; nothing
     /// where it is already equal.
