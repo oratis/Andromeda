@@ -56,6 +56,12 @@ fn boot(scenario: &str) -> Boot {
             at: a_day_on(),
             ..Boot::default()
         },
+        // `Batched` records wait for a `Sync` one: a power cut finds them
+        // unsynced.
+        "U3" => Boot {
+            lazy_sync: true,
+            ..Boot::default()
+        },
         // The new generation was activated before the crash.
         "G1" => Boot {
             generation: 2,
@@ -218,6 +224,24 @@ async fn child_process() {
             save(&expect);
             fault::arm(CrashPoint::W2);
             let _ = model_call(&k, root).await;
+        }
+        "U3" => {
+            // Used more than reserved (4096 output tokens): recorded as
+            // exceeding, which must be synced before it is acknowledged.
+            let ticket = model_call(&k, root).await;
+            ticket
+                .settle(model_usage(1, 5000), SettledBy::Gateway, now())
+                .await
+                .unwrap();
+            expect.completed(root, model_usage(1, 5000));
+            save(&expect);
+            // Power is lost while the next (`Batched`) decision is written:
+            // whatever was not synced is gone.
+            fault::arm_power_loss(CrashPoint::W2);
+            let _ = k
+                .svc
+                .authorize(Principal::Harness, root, run_tests(CallId::new()), now())
+                .await;
         }
         "U2" => {
             let ticket = model_call(&k, root).await;
@@ -496,6 +520,22 @@ async fn u1_a_reservation_written_unsynced_is_charged_in_full() {
 #[tokio::test]
 async fn u2_a_request_never_settled_is_charged_in_full() {
     charged_in_full("U2", CrashPoint::U2).await;
+}
+
+/// U3 (#363 review): a settlement past its reservation is synced before it
+/// is acknowledged, so a power cut after it (every log cut back to its
+/// last synced head, in the next, `Batched` write) keeps it: the restart
+/// charges the real usage, not the bound below it. Were it `Batched`, the
+/// cut would drop it and recovery would charge the 4096-token bound.
+#[tokio::test]
+async fn u3_a_settlement_past_its_bound_survives_a_power_cut() {
+    let (dir, mut expect) = crash("U3", CrashPoint::W2);
+    let k = recover("U3", &dir, &mut expect).await;
+    assert_eq!(
+        k.usage.between(NaiveDate::MIN, NaiveDate::MAX),
+        model_usage(2, 10 + 5000)
+    );
+    k.stop().await;
 }
 
 /// G1: killed after a new generation's envelope was signed, before its
