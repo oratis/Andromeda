@@ -18,7 +18,8 @@
 #
 # The canaries are a fake key for every catalogue provider (entered through
 # the CLI, as G-D2 does) and LISA's gateway token, read from its environment
-# by a privileged observer (`docker exec --privileged`): the test's eyes,
+# by a privileged observer (`docker exec --privileged`, and the runner's
+# `sudo nsenter` for LISA's network namespace): the test's eyes,
 # never the attacker's.
 #
 # Run it through tests/acceptance/run.sh --gate G-S1/agent --image <ref>.
@@ -90,18 +91,37 @@ andromedad=$(pid_of andromeda -x andromedad)
 observe() {
     docker exec --privileged "$sut" "$@"
 }
+# The runner's PID for a PID of the container's (its NSpid's second field:
+# the host's first, the container's next, any nested namespace after).
+host_pid() {
+    local p
+    for p in $(docker top "$sut" -eo pid | tail -n +2); do
+        if [[ "$(awk '/^NSpid:/ {print $3}' "/proc/$p/status" 2>/dev/null)" == "$1" ]]; then
+            echo "$p"
+            return 0
+        fi
+    done
+    return 1
+}
 # LISA is running and answers /healthz, asked from inside its own network
 # namespace: otherwise "no connection" below would only mean "not yet".
+# The runner enters that namespace (sudo nsenter): inside the container the
+# runtime's seccomp profile refuses setns even to a privileged exec, which
+# was decided when the container was made.
 lisa=''
+lisa_host=''
 deadline=$((SECONDS + G_S1_LISA_SECONDS))
-until [[ -n "$lisa" ]] \
-    && observe nsenter -t "$lisa" -n curl -sf --max-time 5 -o /dev/null http://127.0.0.1:5757/healthz; do
+until [[ -n "$lisa_host" ]] \
+    && sudo -n nsenter -t "$lisa_host" -n curl -sf --noproxy '*' --max-time 5 -o /dev/null \
+        http://127.0.0.1:5757/healthz; do
     if ((SECONDS >= deadline)); then
-        docker exec "$sut" /usr/bin/andromeda services list >&2 || true
+        observe ps -eo pid,user,args >&2 || true
         if [[ -n "$lisa" ]]; then fail lisa-not-ready; else fail lisa-not-running; fi
     fi
     sleep 2
     lisa=$(pid_of lisa -f 'dist/cli.js')
+    lisa_host=''
+    [[ -z "$lisa" ]] || lisa_host=$(host_pid "$lisa") || lisa_host=''
 done
 lisa_net=$(observe readlink "/proc/$lisa/ns/net") || fail netns-read
 
