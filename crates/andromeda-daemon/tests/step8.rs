@@ -1665,3 +1665,50 @@ async fn the_hold_looks_through_drift_adoptions_to_the_generation_in_force() {
     set_verify(&paths, 2, true);
     assert_eq!(adoption_held(&store(&paths)).unwrap(), None);
 }
+
+/// Release item 17 (fail closed): a factory update whose verification at
+/// the start recorded a failure stays current, for a person; free drift is
+/// not adopted on top of it (`verify_failed`), scan after scan, the hold
+/// recorded once.
+#[tokio::test]
+async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
+    use andromeda_daemon::drift::DriftGuard;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    lisa_installed(&paths);
+    let guard = DriftGuard::new(
+        paths.clone(),
+        kernel.audit.clone(),
+        std::sync::Arc::clone(&kernel.context),
+        600,
+        std::sync::Arc::new(NoProposals),
+    );
+    guard.before_lisa().await.unwrap();
+    let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
+    apply::acknowledge(&layout(&paths), &change).unwrap();
+    set_source(&paths, 2, Source::FactoryUpdate {}, None);
+    let audit = Audit::default();
+    let (parts, _) = fake(vec!["lisa.health"]);
+    let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .expect("verified at the start");
+    assert!(matches!(done, Verified::FactoryUpdateFailed(_)), "{done:?}");
+    let skill = paths.lisa_home().join("skills/notes");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "# notes\n").unwrap();
+
+    for _ in 0..2 {
+        guard.before_lisa().await.unwrap();
+        assert!(audit_data(&f, "drift.adopted").is_empty(), "never adopted");
+        assert_eq!(current(&paths), g(2), "the failed update stays current");
+    }
+    let held: Vec<_> = audit_data(&f, "drift.reverted")
+        .into_iter()
+        .filter(|r| r["held"] == "adoption")
+        .collect();
+    assert_eq!(held.len(), 1, "recorded once: {held:?}");
+    assert_eq!(held[0]["code"], "verify_failed");
+    assert_eq!(held[0]["generation"], 2);
+    kernel.stop("test").await;
+}

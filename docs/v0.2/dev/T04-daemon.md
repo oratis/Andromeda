@@ -347,8 +347,10 @@ change_ttl_seconds = 86400              # 变更类（F04）
       - `policy.load` 用真实的重载（重新编译这一代的规则并生效，即第 9 步做过的），不是假答；当前代际在存储锁下重新确认（仍是当前、仍未验证）后才开始检查，锁一直持有到结果写下，并发的激活不会让结果记到别的代际上（#395 评审）。
       - **漂移收编等启动时的验证**（发布项 17）：LISA 预检 P4（#372）在第 13 步拉起 `lisa` 之前收编自由漂移，比这里的验证（第 13、14 步之后）早；收编出的漂移代际会成为当前代际，而这里只验证当前代际，
         还没验证的出厂层更新或变更代际就永远不会验证。所以 `drift::adoption_held` 在生效的代际（当前代际，或在它上面只有漂移收编时的下面那一代）`needs_start_verify()` 时扣住收编（`verify_pending`），
-        P4 与运行中的扫描都一样：受保护的漂移照常还原，技能正文留着，扣住审计一次（§4.6“漂移扫描的接线”）。这里记下结果后（通过或失败）收编恢复。
-        测试 `drift_is_adopted_only_after_the_start_verifies_an_image_update`（P4 不收编、验证记下结果、收编恢复）、`the_hold_looks_through_drift_adoptions_to_the_generation_in_force`。
+        P4 与运行中的扫描都一样：受保护的漂移照常还原，技能正文留着，扣住审计一次（§4.6“漂移扫描的接线”）。这里记下的结果通过后收编恢复；
+        出厂层更新失败时它留在当前（下一条），收编继续扣住（`verify_failed`，失败即关闭）。
+        测试 `drift_is_adopted_only_after_the_start_verifies_an_image_update`（P4 不收编、验证记下结果、收编恢复）、`drift_is_never_adopted_over_a_factory_update_that_failed`、
+        `the_hold_looks_through_drift_adoptions_to_the_generation_in_force`。
       - **出厂层更新失败不回滚**：回滚用的是当前镜像的出厂层（F07 §3），回到它的父代际只会再做出相同的内容（`factory_digest` 不变，还可能把失败的覆盖带回来）。失败记录写进 `meta.json`，就是给人的待处理项（T04-12），内核上下文指向它；健康检查里看得到它要等 Track A 的 #385（`current_verified`），在那之前只有日志与 `meta.json`。变更代际在启动时 `Unrecovered`（回滚不成）也一样：不另建待处理项、不改变更记录（仍是 `applied`、`verified: false`，不产生 #378 那样的新项），给人的就是 `meta.json` 里的失败记录。
         - **人能做的**：覆盖在新出厂层上出问题时（例如一个操作员加的工具的自检、一个变更带来的服务）：
           - 今天就能做的：在带覆盖的当前代际上提交一个修正的变更（改掉出问题的那部分），经人批准后应用，新代际照常验证；
@@ -822,11 +824,17 @@ T08 §4.9 的守护进程一侧与 T11 §4.2.4 的 P2–P4，在 [`drift.rs`](..
   - 扫描跑不了时怎么办由 `drift::scan_failure(code, before_lisa)` 一处决定（`ScanFailure::{Wait, Escalate, Retry}`），P4 与定时扫描都用它（测试 `a_scan_that_cannot_run_is_waited_for_escalated_or_retried`）。
   - **收编的闸门**（#372 复审阻塞 1）：“漂移能不能收编进当前代际”只由 `drift::adoption_held` 一处回答。验证失败的变更在生效（它本身是当前代际，或在它上面只有漂移收编的代际，`failed_in_force`）时不收编：
     收编出的代际（来源 `Drift`）会把它盖住，之后的启动就不会再回滚它（#345 的 `failed_current` 只认 `Source::Change`）。它保持当前，等人回滚或批准修正：守护进程运行中不自动回滚（§4.6），health 上的显示随协调方的后续工作（`generation.current_verified`）。
-    生效的代际还没在启动时验证（`needs_start_verify`：变更或出厂层更新的代际，没有验证结果）时也不收编（发布项 17，§4.3 第 8 步）：第 13 步的 P4 早于启动时的验证，收编出的漂移代际会让它不再验证；验证记下结果后恢复。
-    还原照做。被扣住的技能正文审计 `drift.reverted{held: "adoption", code, generation, paths}`，`code` 为 `current_unverified`（验证失败的变更，`generation` 是它）或 `verify_pending`（等启动时的验证，`generation` 是等的那一代），
-    只在扣住开始或原因变化时写一次，不是每次扫描都写；扣住不算升级。
+    生效的代际还没在启动时验证（`needs_start_verify`：变更或出厂层更新的代际，没有验证结果）时也不收编（发布项 17，§4.3 第 8 步）：第 13 步的 P4 早于启动时的验证，收编出的漂移代际会让它不再验证；验证通过后恢复。
+    启动时验证失败的出厂层更新同样不收编（失败即关闭）：它不回滚、留在当前等人处理（§4.3 第 8 步），收编出的漂移代际会把它盖住。
+    还原照做。被扣住的技能正文审计 `drift.reverted{held: "adoption", code, generation, paths}`，`code` 为 `current_unverified`（验证失败的变更）、`verify_failed`（验证失败的出厂层更新）
+    或 `verify_pending`（等启动时的验证），`generation` 是那一代；只在扣住开始或原因变化时写一次，不是每次扫描都写；扣住不算升级。
+    这不改变 health：验证失败的当前代际照样是 `degraded`（T04-16 的 `generation.current_verified: false`）。
+    **一直扣住的情形**（接受为失败即关闭，协调方 2026-12-13）：一个漂移代际已经在还没验证的代际上面时，启动时的验证只看当前代际（漂移代际，不验证），所以下面那一代永远等不到验证，扣住不会自己结束。
+    会出现在：第 8 步补完一次中断的收编（中断前已写了日志，`an_interrupted_adoption_is_caught_up_as_one`），或卷来自本项之前的版本（那时 P4 会在没验证的出厂层更新上收编）。
+    看得到的：审计里一条 `drift.reverted{held: "adoption", code: "verify_pending", generation: <下面那一代>}`（只写一次）；技能正文一直留在 `LISA_HOME` 里没有收编；health 不因此变成 `degraded`（当前的漂移代际没有验证结果）。
+    人怎么出来：停掉 `andromedad`，`sudo andromeda rescue rollback --to <那条记录的 generation>`（或 `--last-good`、`sudo andromeda rescue factory-reset --level harness`）。rescue 的回滚做出一个新的当前代际，
+    来源是回滚，启动时不再验证（rescue 会说明），扣住随之结束，回滚本身会先收编自由漂移（T08 §4.10）。让启动时的验证穿过漂移代际属于 #395 的代码，协调方与 Track B 另议。
     还原有失败的那一轮也不收编（P4 那一轮直接拒绝启动；定时扫描先看失败）。
-    记下的缺口：启动时验证失败的出厂层更新不扣（`failed_in_force` 只认变更），收编会盖住它；要扣的话在 `adoption_held` 里同样加一行。
     测试 `p4_never_adopts_over_a_failed_change`、`a_pass_never_adopts_over_a_failed_change_and_records_the_hold_once`、`a_pass_never_adopts_in_a_round_where_a_revert_failed`。
   - **收编之后内核报的代际**（#372 复审阻塞 2）：收编确认之后调用 `BootContext::set_generation(收编出的代际, None)`（规则不变：只有技能正文变了）。
     否则 T08-5 要求变更以存储的当前代际为基，而 `KernelJudge` 与策略比的是内核上下文里的代际，收编之后所有变更都以 `generation_conflict` 失败，直到重启（`a_change_after_an_adoption_is_not_a_generation_conflict`）。
