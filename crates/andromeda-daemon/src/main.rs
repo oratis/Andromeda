@@ -137,7 +137,11 @@ async fn v2(args: &Args) -> std::process::ExitCode {
             now: chrono::Utc::now(),
         };
         let result = match andromeda_daemon::boot::boot(&config, env).await {
-            Ok(kernel) => kernel.serve(shutdown_signal()).await,
+            Ok(mut kernel) => {
+                // Step 14 tells systemd it is ready (T12: `Type=notify`).
+                kernel.notify_socket = std::env::var_os("NOTIFY_SOCKET");
+                kernel.serve(shutdown_signal()).await
+            }
             Err(failure) => Err(failure),
         };
         return match result {
