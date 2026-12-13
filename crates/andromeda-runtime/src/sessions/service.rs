@@ -37,7 +37,7 @@ use super::record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
     RecordDurability, ResignReason, ResignedRec, SessionLine, SessionRec, TaintedRec,
 };
-use super::state::{ClosedInfo, RECENT_CALLS, SessionState, merge_taint};
+use super::state::{CallEntry, ClosedInfo, RECENT_CALLS, SessionState, merge_taint};
 use super::store::{
     IndexEntry, RefLink, SessionDirs, SessionStoreError, log_id, op, op_after_audit,
 };
@@ -693,6 +693,18 @@ fn valid_client_ref(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
+/// A call `older` holds is one the log has (the set is exact): a log with
+/// no record for it is corrupt, never a new call (#367 review).
+fn older_found(
+    id: SessionId,
+    found: Result<Option<CallEntry>, SessionStoreError>,
+) -> Result<CallEntry, SessionStoreError> {
+    found?.ok_or_else(|| SessionStoreError::Corrupt {
+        id,
+        reason: "a call that left the window has no record in the log".into(),
+    })
+}
+
 fn line(seq: u64, ts: DateTime<Utc>, rec: SessionRec) -> SessionLine {
     SessionLine {
         v: 1,
@@ -902,11 +914,11 @@ impl SessionService {
             let actual = if i.dirs.is_corrupt(a.child) {
                 a.usage.clone()
             } else {
-                match i.dirs.load_closed(a.child) {
-                    Ok(state) => self.spent_from(&state, a),
-                    Err(SessionStoreError::NotFound(_)) => self.ledger_part(a),
-                    Err(SessionStoreError::Corrupt { .. }) => a.usage.clone(),
-                    Err(e) => return Err(e.into()),
+                match self.read_closed(a.child).await? {
+                    Some(state) => self.spent_from(&state, a),
+                    // Set aside just now: corrupt, so the whole share.
+                    None if i.dirs.is_corrupt(a.child) => a.usage.clone(),
+                    None => self.ledger_part(a),
                 }
             };
             i.usage
@@ -1011,7 +1023,7 @@ impl SessionService {
                 if let Some(r) = web
                     && !i.dirs.closed_dir(id).exists()
                 {
-                    self.link_unreadable(&r, id).await?;
+                    self.link_unreadable(&r, id, true).await?;
                 }
                 self.open().remove(id);
                 return Err(SessionError::NotFound(id));
@@ -1034,9 +1046,9 @@ impl SessionService {
         Ok(())
     }
 
-    /// Keep a bad log as evidence, close the session and report it gone.
-    async fn set_aside(&self, id: SessionId, reason: &str) -> SessionError {
-        let i = &self.inner;
+    /// `session.closed{reason:"corrupt"}`: a session's log or envelope
+    /// failed a check (T03 §4.3.4).
+    fn corrupt_event(id: SessionId, reason: &str) -> AuditEvent {
         let mut event = AuditEvent::new(
             "session.closed",
             Principal::Kernel,
@@ -1049,6 +1061,13 @@ impl SessionService {
             "cascade": [],
             "detail": reason,
         });
+        event
+    }
+
+    /// Keep a bad log as evidence, close the session and report it gone.
+    async fn set_aside(&self, id: SessionId, reason: &str) -> SessionError {
+        let i = &self.inner;
+        let event = Self::corrupt_event(id, reason);
         if let Err(e) = i.audit.append(event, Durability::Sync, Utc::now()).await {
             return e.into();
         }
@@ -1059,7 +1078,7 @@ impl SessionService {
             .slot(id)
             .and_then(|(_, e)| e.parent.is_none().then_some(e.client_ref).flatten());
         if let Some(r) = web
-            && let Err(e) = self.link_unreadable(&r, id).await
+            && let Err(e) = self.link_unreadable(&r, id, true).await
         {
             return e;
         }
@@ -1850,8 +1869,8 @@ impl SessionService {
         if self.inner.dirs.is_corrupt(id) {
             return Ok(SessionView::Corrupt { id });
         }
-        match self.inner.dirs.load_closed(id) {
-            Ok(state) => {
+        match self.read_closed(id).await? {
+            Some(state) => {
                 Self::may_see(by, state.created_by)?;
                 let mut view = self.view(&state, calls);
                 if let (SessionView::Full(v), Some(r)) = (&mut view, web_ref(&state)) {
@@ -1867,8 +1886,9 @@ impl SessionService {
                 }
                 Ok(view)
             }
-            Err(SessionStoreError::NotFound(_)) => Err(SessionError::NotFound(id)),
-            Err(e) => Err(e.into()),
+            // Set aside just now (its log failed the check).
+            None if self.inner.dirs.is_corrupt(id) => Ok(SessionView::Corrupt { id }),
+            None => Err(SessionError::NotFound(id)),
         }
     }
 
@@ -1911,7 +1931,7 @@ impl SessionService {
             _ => return Err(SessionError::Forbidden),
         };
         let Some((_, index)) = self.slot(id) else {
-            return self.closed_ack(by, id);
+            return self.closed_ack(by, id).await;
         };
         Self::may_see(by, index.created_by)?;
         if by == Principal::Harness && index.created_by != Principal::Harness {
@@ -1941,7 +1961,7 @@ impl SessionService {
                 Ok(Some(ack)) => return Ok(ack),
                 // A child registered after the last pass: close it first.
                 Ok(None) => {}
-                Err(SessionError::NotFound(_)) => return self.closed_ack(by, id),
+                Err(SessionError::NotFound(_)) => return self.closed_ack(by, id).await,
                 Err(e) => return Err(e),
             }
         }
@@ -2062,23 +2082,21 @@ impl SessionService {
     }
 
     /// The answer for a session that is already closed.
-    fn closed_ack(&self, by: Principal, id: SessionId) -> Result<CloseAck, SessionError> {
-        match self.inner.dirs.load_closed(id) {
-            Ok(state) => {
-                Self::may_see(by, state.created_by)?;
-                let c = state.closed.ok_or(SessionError::NotFound(id))?;
-                Ok(CloseAck {
-                    session: id,
-                    closed_at: c.at,
-                    closed_by: c.by,
-                    reason: c.reason,
-                    cascade: c.cascade,
-                    audit_seq: None,
-                })
-            }
-            Err(SessionStoreError::NotFound(_)) => Err(SessionError::NotFound(id)),
-            Err(e) => Err(e.into()),
-        }
+    async fn closed_ack(&self, by: Principal, id: SessionId) -> Result<CloseAck, SessionError> {
+        let state = self
+            .read_closed(id)
+            .await?
+            .ok_or(SessionError::NotFound(id))?;
+        Self::may_see(by, state.created_by)?;
+        let c = state.closed.ok_or(SessionError::NotFound(id))?;
+        Ok(CloseAck {
+            session: id,
+            closed_at: c.at,
+            closed_by: c.by,
+            reason: c.reason,
+            cascade: c.cascade,
+            audit_seq: None,
+        })
     }
 
     /// Close one session that has no open child, checked under its lock
@@ -2508,16 +2526,23 @@ impl SessionService {
         result
     }
 
-    /// The link of an open Web session whose log failed a check or is
-    /// gone: an `unknown` source naming it, merged into whatever the link
-    /// held; the next session continues from it.
-    async fn link_unreadable(&self, client_ref: &str, id: SessionId) -> Result<(), SessionError> {
+    /// The link of a Web session whose log failed a check or is gone: an
+    /// `unknown` source naming it, merged into whatever the link held. An
+    /// open session (`holder`) was the newest under its reference, so the
+    /// next session continues from it; a closed one only adds the source
+    /// (`SessionDirs::link_unknown`).
+    async fn link_unreadable(
+        &self,
+        client_ref: &str,
+        id: SessionId,
+        holder: bool,
+    ) -> Result<(), SessionError> {
         let lock = self.link_lock(client_ref);
         let result = {
             let _held = lock.lock().await;
             self.inner
                 .dirs
-                .link_unknown(client_ref, id, true, Utc::now())
+                .link_unknown(client_ref, id, holder, Utc::now())
         };
         self.release_link_lock(client_ref, lock);
         result.map_err(SessionError::from)
@@ -2630,10 +2655,8 @@ impl SessionService {
         let result = async {
             let _held = lock.lock().await;
             let i = &self.inner;
-            let mut state = match i.dirs.load_closed(id) {
-                Ok(state) => state,
-                Err(SessionStoreError::NotFound(_)) => return Err(SessionError::NotFound(id)),
-                Err(e) => return Err(e.into()),
+            let Some(mut state) = self.read_closed_locked(id).await? else {
+                return Err(SessionError::NotFound(id));
             };
             Self::may_see(by, state.created_by)?;
             self.add_closed_log(id).await?;
@@ -2656,6 +2679,115 @@ impl SessionService {
         .await;
         self.release_closed_lock(id, lock);
         result
+    }
+
+    /// A closed session's state from `closed/`, its chain verified from
+    /// genesis; `None` when there is none to read. A log that fails the
+    /// check (startup checks a closed log only from its close checkpoint,
+    /// T03 §4.9.1) is handled as a corrupt open log is (§4.3.4):
+    /// `session.closed{reason:"corrupt"}` audited, a Web session's link
+    /// given an `unknown` source, the log set aside in place. It then reads
+    /// as one set aside at startup: `None` here, the `Corrupt` view to
+    /// `GET`, never a storage error on every read. The caller holds the
+    /// session's closed-log lock.
+    async fn read_closed_locked(
+        &self,
+        id: SessionId,
+    ) -> Result<Option<SessionState>, SessionError> {
+        let i = &self.inner;
+        let reason = match i.dirs.load_closed(id) {
+            Ok(state) => return Ok(Some(state)),
+            Err(SessionStoreError::NotFound(_)) => return Ok(None),
+            Err(SessionStoreError::Corrupt { reason, .. }) => reason,
+            Err(e) => return Err(e.into()),
+        };
+        self.set_aside_closed(id, &reason).await?;
+        Ok(None)
+    }
+
+    /// A closed session's log failed a check when read: audited, a Web
+    /// session's link given an `unknown` source, the log set aside in
+    /// place. The caller holds the session's closed-log lock.
+    async fn set_aside_closed(&self, id: SessionId, reason: &str) -> Result<(), SessionError> {
+        let i = &self.inner;
+        let event = Self::corrupt_event(id, reason);
+        i.audit.append(event, Durability::Sync, Utc::now()).await?;
+        if let Some(r) = i.dirs.closed_web_ref(id) {
+            self.link_unreadable(&r, id, false).await?;
+        }
+        i.dirs.set_aside_closed(id)?;
+        Ok(())
+    }
+
+    /// `call`'s entry in an open session: in memory, or, for a call the
+    /// window dropped (`RecentCalls::is_older`), read from its log (the
+    /// cold path, T03 §4.7.2). Any other ID is a call the session never
+    /// had, known without reading anything, so a new call costs what it
+    /// did before. A log that fails the check on the cold path is handled
+    /// as at load (§4.3.4): the writer lets go of it, the session leaves
+    /// memory and is set aside (audited, a Web link given an `unknown`
+    /// source), and the caller gets `NotFound`.
+    async fn open_call(
+        &self,
+        id: SessionId,
+        live: &mut Option<Live>,
+        call: CallId,
+    ) -> Result<Option<CallEntry>, SessionError> {
+        let state = &live.as_ref().ok_or(SessionError::NotFound(id))?.state;
+        let recent = &state.recent;
+        if let Some(entry) = recent.get(call) {
+            return Ok(Some(entry.clone()));
+        }
+        if !recent.is_older(call) {
+            return Ok(None);
+        }
+        match older_found(id, self.inner.dirs.find_call(id, call, state.seq)) {
+            Ok(found) => Ok(Some(found)),
+            Err(SessionStoreError::Corrupt { reason, .. }) => {
+                self.inner.writer.remove_log(log_id(id)).await?;
+                *live = None;
+                Err(self.set_aside(id, &reason).await)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The same for a closed session read from `closed/` (`state`), under
+    /// the caller's closed-log lock; a log that fails the check is set
+    /// aside as a read does, and the session is `NotFound`.
+    async fn closed_call(
+        &self,
+        id: SessionId,
+        state: &SessionState,
+        call: CallId,
+    ) -> Result<Option<CallEntry>, SessionError> {
+        if let Some(entry) = state.recent.get(call) {
+            return Ok(Some(entry.clone()));
+        }
+        if !state.recent.is_older(call) {
+            return Ok(None);
+        }
+        match older_found(id, self.inner.dirs.find_call(id, call, state.seq)) {
+            Ok(found) => Ok(Some(found)),
+            Err(SessionStoreError::Corrupt { reason, .. }) => {
+                self.set_aside_closed(id, &reason).await?;
+                Err(SessionError::NotFound(id))
+            }
+            Err(SessionStoreError::NotFound(_)) => Err(SessionError::NotFound(id)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// [`Self::read_closed_locked`] under the closed-log lock, so two
+    /// reads of a log that fails its check set it aside (and audit it) once.
+    async fn read_closed(&self, id: SessionId) -> Result<Option<SessionState>, SessionError> {
+        let lock = self.closed_lock(id);
+        let read = {
+            let _held = lock.lock().await;
+            self.read_closed_locked(id).await
+        };
+        self.release_closed_lock(id, lock);
+        read
     }
 
     /// Give the writer the log of the closed session `id` for a late
@@ -2774,6 +2906,26 @@ impl SessionService {
                 }));
             }
         };
+        // A re-issue never extends the session (step 1): an issuer that
+        // ignored `not_after` is an issuer fault. Fail closed: nothing is
+        // stored, the call is not decided, the old envelope stays.
+        if issued.envelope.expires_at > old.expires_at {
+            return Err(SessionError::Issue(format!(
+                "the re-issued envelope ends at {}, after the replaced one's {}",
+                issued.envelope.expires_at, old.expires_at
+            )));
+        }
+        // Nor loosens its mode: the old mode was requested, and the issuer
+        // may only make it stricter (a posture can); one that ignored
+        // `requested_mode` is an issuer fault, refused the same way (#364
+        // review).
+        let mode = issued.envelope.mode;
+        if mode.stricter(old.mode) != mode {
+            return Err(SessionError::Issue(format!(
+                "the re-issued envelope's mode {mode:?} is looser than the replaced one's {:?}",
+                old.mode
+            )));
+        }
         let mut event =
             AuditEvent::new("session.resigned", Principal::Kernel, "envelope re-issued");
         event.session = Some(state.id);
@@ -3002,16 +3154,26 @@ impl SessionService {
             }
             Err(e) => return Err(e),
         }
-        let live = guard.as_mut().ok_or(SessionError::NotFound(id))?;
-        let state = &mut live.state;
         // Closed but still in memory (a close that failed after its record
         // was written): refused like any closed session, never decided.
-        if state.closed.is_some() {
+        if guard.as_ref().is_some_and(|l| l.state.closed.is_some()) {
             return self.deny_closed_audited(id, &req, now).await;
         }
+        // In memory, or on the cold path for a call the window dropped.
+        let prior = match self.open_call(id, &mut guard, req.call).await {
+            Ok(prior) => prior,
+            // Its log failed the check on the cold path: set aside.
+            Err(SessionError::NotFound(_)) => {
+                drop(guard);
+                return self.deny_closed(id, &req, now).await;
+            }
+            Err(e) => return Err(e),
+        };
+        let live = guard.as_mut().ok_or(SessionError::NotFound(id))?;
+        let state = &mut live.state;
         let digest = request_digest(&req);
         let mut prior_approval = None;
-        if let Some(prior) = state.recent.get(req.call) {
+        if let Some(prior) = &prior {
             match prior.decision.effect {
                 Effect::Allow if prior.request_digest == digest => {
                     return Ok(prior.decision.clone());
@@ -3053,7 +3215,7 @@ impl SessionService {
         // The call is unchanged and only another approval's grants for the
         // session replaced the envelope its approval was asked under: the
         // new item says so (T03 §4.9.2, a known limit of v0.2.0).
-        if Self::stale_for_grants(state, req.call, &digest) {
+        if Self::stale_for_grants(state, prior.as_ref(), &digest) {
             for r in &mut verdict.reasons {
                 if r.code == ReasonCode::ApprovalStale.as_str() {
                     GRANTS_CHANGED.clone_into(&mut r.message);
@@ -3133,8 +3295,8 @@ impl SessionService {
     /// envelope replaced since only by `approval_grants` re-issues: an
     /// approval asked then is stale because another approval added the
     /// session's grants, not because the call changed.
-    fn stale_for_grants(state: &SessionState, call: CallId, digest: &str) -> bool {
-        state.recent.get(call).is_some_and(|prior| {
+    fn stale_for_grants(state: &SessionState, prior: Option<&CallEntry>, digest: &str) -> bool {
+        prior.is_some_and(|prior| {
             prior.request_digest == digest
                 && prior
                     .envelope
@@ -3324,13 +3486,15 @@ impl SessionService {
                 Err(SessionError::NotFound(_)) => continue,
                 Err(e) => return Err(e),
             }
+            let entry = match self.open_call(id, &mut guard, call).await {
+                Ok(Some(entry)) => entry,
+                Ok(None) | Err(SessionError::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
             let Some(live) = guard.as_mut() else {
                 continue;
             };
             let state = &mut live.state;
-            let Some(entry) = state.recent.get(call) else {
-                continue;
-            };
             if state.closed.is_some()
                 || entry.decision.effect != Effect::Allow
                 || entry.used_approval != Some(approval)
@@ -3546,10 +3710,8 @@ impl SessionService {
         req: &CallRequest,
         now: DateTime<Utc>,
     ) -> Result<Decision, SessionError> {
-        let state = match self.inner.dirs.load_closed(id) {
-            Ok(state) => state,
-            Err(SessionStoreError::NotFound(_)) => return Err(SessionError::NotFound(id)),
-            Err(e) => return Err(e.into()),
+        let Some(state) = self.read_closed(id).await? else {
+            return Err(SessionError::NotFound(id));
         };
         if state.created_by != Principal::Harness {
             return Err(SessionError::NotFound(id));
@@ -3617,8 +3779,9 @@ impl SessionService {
     /// (`authorized = false`, synced). A closed session still takes it.
     ///
     /// # Errors
-    /// `Forbidden`, `BadRequest`, `NotFound`, `CallNotFound` (calls older
-    /// than the ones kept in memory too), `OutcomeConflict`, storage failures.
+    /// `Forbidden`, `BadRequest`, `NotFound`, `CallNotFound` (a call the
+    /// session never had; older calls are found on disk, T03 §4.7.2),
+    /// `OutcomeConflict`, storage failures.
     pub async fn record_outcome(
         &self,
         by: Principal,
@@ -3680,8 +3843,12 @@ impl SessionService {
             let mut guard = slot.lock().await;
             match self.ready(id, &mut guard).await {
                 Ok(()) => {
+                    let entry = self
+                        .open_call(id, &mut guard, report.call)
+                        .await?
+                        .ok_or(SessionError::CallNotFound(report.call))?;
                     let live = guard.as_mut().ok_or(SessionError::NotFound(id))?;
-                    return self.outcome_into(&mut live.state, report, now).await;
+                    return self.outcome_into(&mut live.state, entry, report, now).await;
                 }
                 // Closed while this request waited: the closed log takes it.
                 Err(SessionError::NotFound(_)) => {}
@@ -3692,16 +3859,18 @@ impl SessionService {
         let recorded = async {
             let _held = lock.lock().await;
             let i = &self.inner;
-            let mut state = match i.dirs.load_closed(id) {
-                Ok(state) => state,
-                Err(SessionStoreError::NotFound(_)) => return Err(SessionError::NotFound(id)),
-                Err(e) => return Err(e.into()),
+            let Some(mut state) = self.read_closed_locked(id).await? else {
+                return Err(SessionError::NotFound(id));
             };
             if state.created_by != Principal::Harness {
                 return Err(SessionError::NotFound(id));
             }
+            let entry = self
+                .closed_call(id, &state, report.call)
+                .await?
+                .ok_or(SessionError::CallNotFound(report.call))?;
             self.add_closed_log(id).await?;
-            let recorded = self.outcome_into(&mut state, report, now).await;
+            let recorded = self.outcome_into(&mut state, entry, report, now).await;
             i.writer.remove_log(log_id(id)).await?;
             recorded
         }
@@ -3710,18 +3879,16 @@ impl SessionService {
         recorded
     }
 
+    /// Record `report` for the call whose entry is `entry` (in memory or
+    /// from the cold path).
     async fn outcome_into(
         &self,
         state: &mut SessionState,
+        entry: CallEntry,
         report: OutcomeReport,
         now: DateTime<Utc>,
     ) -> Result<OutcomeAck, SessionError> {
         let call = report.call;
-        let entry = state
-            .recent
-            .get(call)
-            .cloned()
-            .ok_or(SessionError::CallNotFound(call))?;
         let rec = OutcomeRec {
             call,
             status: report.status,
@@ -3932,13 +4099,14 @@ impl SessionService {
         let (slot, _) = self.slot(id).ok_or(SessionError::NotFound(id))?;
         let mut guard = slot.lock().await;
         self.ready(id, &mut guard).await?;
-        let state = &guard.as_ref().ok_or(SessionError::NotFound(id))?.state;
-        if state.closed.is_some() {
+        if guard.as_ref().is_none_or(|l| l.state.closed.is_some()) {
             return Err(SessionError::NotFound(id));
         }
-        if state.recent.get(call).is_none_or(|c| c.execute.is_none()) {
+        let entry = self.open_call(id, &mut guard, call).await?;
+        if entry.is_none_or(|c| c.execute.is_none()) {
             return Err(SessionError::CallNotFound(call));
         }
+        let state = &guard.as_ref().ok_or(SessionError::NotFound(id))?.state;
         self.reserve_within(
             state,
             Reservation {
@@ -3956,8 +4124,13 @@ impl SessionService {
         .await
     }
 
-    fn lookup(state: &SessionState, call: CallId, open: bool, now: DateTime<Utc>) -> ExecLookup {
-        let Some(entry) = state.recent.get(call) else {
+    fn lookup(
+        state: &SessionState,
+        entry: Option<&CallEntry>,
+        open: bool,
+        now: DateTime<Utc>,
+    ) -> ExecLookup {
+        let Some(entry) = entry else {
             return ExecLookup::NotFound;
         };
         if entry.decision.effect != Effect::Allow {
@@ -3994,16 +4167,27 @@ impl SessionService {
         now: DateTime<Utc>,
     ) -> Result<ExecLookup, SessionError> {
         let Some((slot, _)) = self.slot(id) else {
-            return match self.inner.dirs.load_closed(id) {
-                Ok(state) => Ok(Self::lookup(&state, call, false, now)),
-                Err(SessionStoreError::NotFound(_)) => Ok(ExecLookup::NotFound),
-                Err(e) => Err(e.into()),
-            };
+            let lock = self.closed_lock(id);
+            let found = async {
+                let _held = lock.lock().await;
+                let Some(state) = self.read_closed_locked(id).await? else {
+                    return Ok(ExecLookup::NotFound);
+                };
+                Ok(match self.closed_call(id, &state, call).await {
+                    Ok(entry) => Self::lookup(&state, entry.as_ref(), false, now),
+                    Err(SessionError::NotFound(_)) => ExecLookup::NotFound,
+                    Err(e) => return Err(e),
+                })
+            }
+            .await;
+            self.release_closed_lock(id, lock);
+            return found;
         };
         let mut guard = slot.lock().await;
         self.ready(id, &mut guard).await?;
+        let entry = self.open_call(id, &mut guard, call).await?;
         let state = &guard.as_ref().ok_or(SessionError::NotFound(id))?.state;
-        Ok(Self::lookup(state, call, true, now))
+        Ok(Self::lookup(state, entry.as_ref(), true, now))
     }
 
     /// Mark an allowed `Execute` started, at most once (synced before the
@@ -4038,14 +4222,21 @@ impl SessionService {
             Err(SessionError::NotFound(_)) => return Ok(false),
             Err(e) => return Err(e),
         }
-        let state = &mut guard.as_mut().ok_or(SessionError::NotFound(id))?.state;
-        let runnable = state.closed.is_none()
-            && state.recent.get(call).is_some_and(|c| {
-                c.decision.effect == Effect::Allow && c.execute.is_some() && c.consumed_by.is_none()
-            });
+        if guard.as_ref().is_none_or(|l| l.state.closed.is_some()) {
+            return Ok(false);
+        }
+        let entry = match self.open_call(id, &mut guard, call).await {
+            Ok(entry) => entry,
+            Err(SessionError::NotFound(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let runnable = entry.is_some_and(|c| {
+            c.decision.effect == Effect::Allow && c.execute.is_some() && c.consumed_by.is_none()
+        });
         if !runnable {
             return Ok(false);
         }
+        let state = &mut guard.as_mut().ok_or(SessionError::NotFound(id))?.state;
         let rec = SessionRec::Executed(ExecutedRec { call, exec });
         let ack = self
             .inner

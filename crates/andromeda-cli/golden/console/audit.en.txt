@@ -1,0 +1,12 @@
+ Andromeda console · operator alice · generation 17 · disposable/full/enforced · ● running   15:21:44Z
+ 1 Pending ?  2 Tasks  [3 Audit]  4 Budget  5 Generations  6 Services  7 Stop   ? help  q quit
+ Following ● · filter none
+ ▸ 48236   15:21:07Z  harness   call.authorized      7979a783  execute: cargo test → allow
+   48231   15:20:52Z  operator  approval.decided     7979a783  0b6f2c1e approve (once)
+
+
+
+
+
+
+ f follow on/off   / filter   Enter record   g/G first/last
