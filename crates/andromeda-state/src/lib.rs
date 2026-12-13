@@ -167,6 +167,10 @@ pub enum LisaClass {
     /// `channels.json`, `heartbeat.json`) since changed, and no generation
     /// tracks it.
     Settings,
+    /// What andromedad's start writes under `plugins/andromeda/` (and the
+    /// system skills) no longer as it renders it: a file changed, added or
+    /// missing.
+    Plugins,
     /// Anything else no generation tracks.
     Other,
 }
@@ -184,6 +188,7 @@ impl LisaClass {
             Self::OtherCredentials => "other_credentials",
             Self::WardenRules => "warden_rules",
             Self::Settings => "settings",
+            Self::Plugins => "plugins",
             Self::Other => "other",
         }
     }

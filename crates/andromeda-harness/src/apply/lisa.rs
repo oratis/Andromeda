@@ -1021,7 +1021,8 @@ pub(crate) fn remove_untracked(
 /// What [`remove_untracked`] would remove, removing nothing (the same
 /// walk): every entry it would remove, a removed directory and everything
 /// in it, each with whether it is a directory, sorted. A directory that
-/// cannot be listed is one entry. At most [`MAX_SCAN_ENTRIES`] entries.
+/// cannot be opened is an error, never taken for an empty one. At most
+/// [`MAX_SCAN_ENTRIES`] entries.
 pub(crate) fn untracked(
     root: &Path,
     keep: &[String],
@@ -1058,7 +1059,9 @@ fn list_tree(
         return Ok(());
     }
     found.push((path.to_owned(), true));
-    let Ok(Some(sub)) = open_dir_at(dir, name, path) else {
+    // A directory that cannot be opened is not taken for an empty one.
+    let Some(sub) = open_dir_at(dir, name, path)? else {
+        // Gone meanwhile.
         return Ok(());
     };
     let (entries, more) = names(&sub, path, MAX_SCAN_ENTRIES)?;

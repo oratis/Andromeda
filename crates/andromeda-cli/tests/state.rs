@@ -517,7 +517,7 @@ fn an_import_cut_short_is_resumed_first() {
     };
     {
         let (lock, _) = import::lock_volume(&target.paths, &accounts).unwrap();
-        import::check_target(&lock).unwrap();
+        import::check_target(&lock, &target_settings()).unwrap();
         let staged = import::stage(
             &lock,
             &accounts,
@@ -546,5 +546,37 @@ fn an_import_cut_short_is_resumed_first() {
     assert_eq!(
         fs::read_to_string(target.paths.lisa_home().join("memory/notes.md")).unwrap(),
         "milk\n"
+    );
+}
+
+/// What the target check renders andromedad's start with: the defaults.
+fn target_settings() -> andromeda_state::import::TargetSettings {
+    andromeda_state::import::TargetSettings {
+        call_ttl_seconds: andromeda_state::import::DEFAULT_CALL_TTL_SECONDS,
+        andromeda_version: "0.2.0".into(),
+    }
+}
+
+/// #424 round 2: not knowing whether an import is pending is never "none":
+/// a home that cannot be listed refuses before anything, never going on as
+/// if nothing were pending.
+#[test]
+fn an_unreadable_home_is_not_taken_for_no_import_pending() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if skip_as_root() {
+        return;
+    }
+    let source = volume(true);
+    let archive = exported(&source);
+    let target = volume(true);
+    let home = target.paths.home().to_owned();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = target.state(&["import", archive.to_str().unwrap(), "--yes"], true);
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("cannot tell whether an import is pending"),
+        "{}",
+        text(&out.stderr)
     );
 }

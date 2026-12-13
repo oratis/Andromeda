@@ -176,7 +176,7 @@ pub fn resume(lock: &VolumeLock, accounts: &Accounts) -> Result<Resumed, StateEr
         return Ok(Resumed::Nothing);
     };
     if name.ends_with(DONE_SUFFIX) {
-        remove(&home, &name)?;
+        remove(&home, &name).map_err(|e| leftover(lock, &name, &e))?;
         return Ok(Resumed::Cleaned(name));
     }
     let staging = fsx::open_dir_at(home.as_fd(), &name).map_err(StateError::io(&name))?;
@@ -245,51 +245,55 @@ fn read_journal(staging: &OwnedFd, path: &Path) -> Result<Option<Journal>, State
         .map_err(|e| unreadable(&e))
 }
 
-/// `state.imported`'s seq for this import, if the live audit log's last
-/// record is it (the lock is held and andromedad cannot start while the
-/// staging is there, so nothing comes after it). A torn last line is not a
-/// record.
+/// `state.imported`'s seq for this import, if its latest record in the
+/// live audit log is the import itself (not its rollback), found by the
+/// import's id wherever it is in the chain. A torn line is not a record.
 fn recorded(lock: &VolumeLock, export_id: uuid::Uuid) -> Result<Option<u64>, StateError> {
-    Ok(last_record(lock)?.and_then(|record| {
-        let ours = record["kind"] == "state.imported"
-            && record["data"]["export_id"] == export_id.to_string()
-            && record["data"].get("outcome").is_none();
-        ours.then(|| record["seq"].as_u64()).flatten()
+    Ok(latest_record(lock, export_id)?.and_then(|record| {
+        record["data"]
+            .get("outcome")
+            .is_none()
+            .then(|| record["seq"].as_u64())
+            .flatten()
     }))
 }
 
-/// The live audit log's last record is this import's rollback.
+/// This import's latest record in the live audit log is its rollback.
 fn rollback_recorded(lock: &VolumeLock, export_id: uuid::Uuid) -> Result<bool, StateError> {
-    Ok(last_record(lock)?.is_some_and(|record| {
-        record["kind"] == "state.imported"
-            && record["data"]["export_id"] == export_id.to_string()
-            && record["data"]["outcome"] == "rolled_back"
-    }))
+    Ok(latest_record(lock, export_id)?
+        .is_some_and(|record| record["data"]["outcome"] == "rolled_back"))
 }
 
-/// The live audit log's last whole record, read as the kernel account.
-fn last_record(lock: &VolumeLock) -> Result<Option<serde_json::Value>, StateError> {
+/// The latest `state.imported` record naming `export_id` in the live
+/// audit log, newest segment and line first, read as the kernel account.
+fn latest_record(
+    lock: &VolumeLock,
+    export_id: uuid::Uuid,
+) -> Result<Option<serde_json::Value>, StateError> {
     let dir = lock.paths().audit_dir();
-    let last = lock
-        .as_owner(|| -> Result<Option<serde_json::Value>, String> {
-            let segments = match andromeda_runtime::audit::list_segments(&dir) {
-                Ok(s) => s,
-                Err(_) if !dir.exists() => return Ok(None),
-                Err(e) => return Err(e.to_string()),
-            };
-            let Some((_, path)) = segments.last() else {
-                return Ok(None);
-            };
+    let id = export_id.to_string();
+    lock.as_owner(|| -> Result<Option<serde_json::Value>, String> {
+        let segments = match andromeda_runtime::audit::list_segments(&dir) {
+            Ok(s) => s,
+            Err(_) if !dir.exists() => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        for (_, path) in segments.iter().rev() {
             let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-            Ok(bytes
+            let found = bytes
                 .split(|c| *c == b'\n')
                 .rev()
                 .filter(|l| !l.is_empty())
-                .find_map(|l| serde_json::from_slice::<serde_json::Value>(l).ok()))
-        })
-        .map_err(|e| StateError::Refused(format!("cannot work as the kernel account: {e}")))?
-        .map_err(|e| StateError::Refused(format!("the audit log: {e}")))?;
-    Ok(last)
+                .filter_map(|l| serde_json::from_slice::<serde_json::Value>(l).ok())
+                .find(|r| r["kind"] == "state.imported" && r["data"]["export_id"] == id.as_str());
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    })
+    .map_err(|e| StateError::Refused(format!("cannot work as the kernel account: {e}")))?
+    .map_err(|e| StateError::Refused(format!("the audit log: {e}")))
 }
 
 fn write_journal(
@@ -319,6 +323,20 @@ fn kernel_owner(accounts: &Accounts) -> (u32, u32) {
     (accounts.kernel.uid, accounts.kernel.gid)
 }
 
+/// `[approvals] call_ttl_seconds` when unset: the daemon's default.
+pub use andromeda_lisa::DEFAULT_CALL_TTL_SECONDS;
+
+/// The deployment's settings the target check needs to render what
+/// andromedad's start writes into `lisa/` (P3), as the daemon does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetSettings {
+    /// `[approvals] call_ttl_seconds` (default
+    /// `andromeda_lisa::DEFAULT_CALL_TTL_SECONDS`): the hook timings.
+    pub call_ttl_seconds: u64,
+    /// This release: the plugin names the version that rendered it.
+    pub andromeda_version: String,
+}
+
 /// What the target volume is, when an import may replace it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -339,7 +357,7 @@ pub struct Target {
 /// # Errors
 /// [`StateError::LisaInUse`]: what is there, by class and count; I/O.
 pub fn refuse_configured_lisa(paths: &Paths) -> Result<(), StateError> {
-    let found = lisa_leftovers(paths, None)?;
+    let found = lisa_leftovers(paths, None, &[])?;
     if found.is_empty() {
         Ok(())
     } else {
@@ -363,6 +381,7 @@ pub fn refuse_configured_lisa(paths: &Paths) -> Result<(), StateError> {
 fn lisa_leftovers(
     paths: &Paths,
     tracked: Option<&[String]>,
+    p3: &[(String, Vec<u8>)],
 ) -> Result<Vec<(LisaClass, u64)>, StateError> {
     let home = fsx::open_dir(paths.home()).map_err(StateError::io(&paths.home().display()))?;
     let lisa = match fsx::open_dir_at(home.as_fd(), "lisa") {
@@ -370,7 +389,11 @@ fn lisa_leftovers(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(StateError::io(&paths.lisa_home().display())(e)),
     };
-    let found = andromeda_harness::apply::untracked_lisa(&paths.lisa_home(), tracked.unwrap_or(&[]))
+    // Before the lock nothing is tracked yet: skills/ and plugins/ (where
+    // the tracked and P3's files live, and no named class) are kept whole,
+    // so the walk's bound counts only what could be named.
+    let whole = ["skills".to_owned(), "plugins".to_owned()];
+    let found = andromeda_harness::apply::untracked_lisa(&paths.lisa_home(), tracked.unwrap_or(&whole))
         .map_err(|e| {
             StateError::Target(format!(
                 "the target's lisa/ cannot be looked through ({e}); run `sudo andromeda rescue factory-reset --level lisa` first"
@@ -378,7 +401,39 @@ fn lisa_leftovers(
         })?;
     let seeds = andromeda_lisa::seed_files();
     let mut counts: BTreeMap<LisaClass, u64> = BTreeMap::new();
+    // P3's plugin tree: absent, or exactly what andromedad's start renders.
+    let in_plugin = |rel: &str| {
+        rel == andromeda_lisa::layout::ANDROMEDA_PLUGIN
+            || rel
+                .strip_prefix(andromeda_lisa::layout::ANDROMEDA_PLUGIN)
+                .is_some_and(|r| r.starts_with('/'))
+    };
+    if tracked.is_some() && found.iter().any(|(p, _)| in_plugin(p)) {
+        let missing = p3
+            .iter()
+            .filter(|(p, _)| in_plugin(p) && !found.iter().any(|(f, _)| f == p))
+            .count() as u64;
+        let files = found.iter().filter(|(p, dir)| !dir && in_plugin(p)).count();
+        if missing > 0 || files == 0 {
+            *counts.entry(LisaClass::Plugins).or_default() += missing.max(1);
+        }
+    }
     for (rel, is_dir) in &found {
+        if *is_dir && in_plugin(rel) {
+            continue;
+        }
+        if let Some((_, want)) = p3.iter().find(|(p, _)| p == rel)
+            && !is_dir
+        {
+            if !same_bytes_at(&lisa, rel, want) {
+                *counts.entry(LisaClass::Plugins).or_default() += 1;
+            }
+            continue;
+        }
+        if !is_dir && in_plugin(rel) {
+            *counts.entry(LisaClass::Plugins).or_default() += 1;
+            continue;
+        }
         if *is_dir {
             let below = found.iter().any(|(p, _)| {
                 p.strip_prefix(rel.as_str())
@@ -445,7 +500,7 @@ fn same_bytes(dir: &OwnedFd, name: &str, want: &[u8]) -> bool {
 /// # Errors
 /// [`StateError::Target`] for a volume with history,
 /// [`StateError::LisaInUse`] for a `lisa/` in use; I/O.
-pub fn check_target(lock: &VolumeLock) -> Result<Target, StateError> {
+pub fn check_target(lock: &VolumeLock, settings: &TargetSettings) -> Result<Target, StateError> {
     let paths = lock.paths();
     refuse_pending(lock)?;
     let version = andromeda_runtime::volume::read_version(paths)
@@ -500,7 +555,7 @@ pub fn check_target(lock: &VolumeLock) -> Result<Target, StateError> {
             return Err(history("task records"));
         }
     }
-    check_lisa(lock, store_present)?;
+    check_lisa(lock, store_present, settings)?;
     let has_audit =
         andromeda_runtime::audit::list_segments(&paths.audit_dir()).is_ok_and(|s| !s.is_empty());
     Ok(Target {
@@ -512,15 +567,32 @@ pub fn check_target(lock: &VolumeLock) -> Result<Target, StateError> {
 /// [`lisa_leftovers`] with the tracked paths: the current generation's
 /// (read as the kernel account), none without a store. They are read only
 /// when `lisa/` holds more than a reset or a fresh start leaves.
-fn check_lisa(lock: &VolumeLock, store_present: bool) -> Result<(), StateError> {
+fn check_lisa(
+    lock: &VolumeLock,
+    store_present: bool,
+    settings: &TargetSettings,
+) -> Result<(), StateError> {
     let paths = lock.paths();
-    let named = lisa_leftovers(paths, None)?;
+    let named = lisa_leftovers(paths, None, &[])?;
     if !named.is_empty() {
         return Err(StateError::LisaInUse(named));
     }
+    // What P3 writes on every start (the plugin and the system skills),
+    // rendered only when its tree is there; with no store, no start ran,
+    // and the tree must be absent.
+    let p3 = if store_present
+        && paths
+            .lisa_home()
+            .join(andromeda_lisa::layout::ANDROMEDA_PLUGIN)
+            .exists()
+    {
+        p3_files(paths, settings)?
+    } else {
+        Vec::new()
+    };
     // What a reset or a fresh start leaves needs no tracked paths; they are
     // read only when something else is there.
-    let untracked = lisa_leftovers(paths, Some(&[]))?;
+    let untracked = lisa_leftovers(paths, Some(&[]), &p3)?;
     if untracked.is_empty() {
         return Ok(());
     }
@@ -550,12 +622,38 @@ fn check_lisa(lock: &VolumeLock, store_present: bool) -> Result<(), StateError> 
     } else {
         Vec::new()
     };
-    let found = lisa_leftovers(paths, Some(&tracked))?;
+    let found = lisa_leftovers(paths, Some(&tracked), &p3)?;
     if found.is_empty() {
         Ok(())
     } else {
         Err(StateError::LisaInUse(found))
     }
+}
+
+/// What andromedad's start writes into `lisa/` after `prepare_lisa_home`
+/// (P3, `DriftGuard::before_lisa` through `andromeda_lisa::p3`), by the
+/// same code: `andromeda_lisa::p3_files`, with the inputs the daemon gives
+/// P3 (the hook profile's default, the timing from `[approvals]
+/// call_ttl_seconds`, the paths, this release). Paths relative to
+/// `LISA_HOME`.
+fn p3_files(
+    paths: &Paths,
+    settings: &TargetSettings,
+) -> Result<Vec<(String, Vec<u8>)>, StateError> {
+    let cannot = |e: &dyn std::fmt::Display| {
+        StateError::Target(format!(
+            "cannot render what andromedad's start writes into lisa/ ({e}), to compare the target's with it"
+        ))
+    };
+    let timing = andromeda_lisa::HookTiming::from_call_ttl(settings.call_ttl_seconds)
+        .map_err(|e| cannot(&e))?;
+    andromeda_lisa::p3_files(
+        paths,
+        andromeda_lisa::HookProfile::default(),
+        timing,
+        &settings.andromeda_version,
+    )
+    .map_err(|e| cannot(&e))
 }
 
 /// A store holding only the factory generation, current and good.
@@ -1139,6 +1237,9 @@ pub enum Interrupt {
     /// journal says rolling back, before anything is undone (a crash
     /// there): [`resume`] finishes the rollback and records it.
     FailBeforeRollback(usize),
+    /// Fail at this step, roll back and record it, then stop before the
+    /// staging is removed: [`resume`] removes it without a second record.
+    RollbackRecorded(usize),
 }
 
 /// [`go_live`] cut short where `at` says (`fault-injection`, tests).
@@ -1429,6 +1530,9 @@ enum Placing {
     Stopped(usize),
     /// A move failed: to be undone.
     Failed(StateError),
+    /// Every tree is in place and the staging renamed `….done`, but the
+    /// leftovers could not be removed: the import is done, nothing to undo.
+    Leftover(String, StateError),
 }
 
 /// [`place`], and on a failed move every step undone and the rollback
@@ -1446,6 +1550,7 @@ fn finish(
         Err(Placing::Stopped(n)) => Err(StateError::Refused(format!(
             "stopped after {n} steps (a test)"
         ))),
+        Err(Placing::Leftover(done, error)) => Err(leftover(lock, &done, &error)),
         Err(Placing::Failed(error)) => {
             let staging = fsx::open_dir_at(home.as_fd(), name).map_err(StateError::io(&name))?;
             let mut rolling = journal.clone();
@@ -1459,6 +1564,11 @@ fn finish(
             }
             roll_back(accounts, home, name, &rolling)?;
             let noted = record_rollback(lock, &rolling);
+            if matches!(at, Some(Interrupt::RollbackRecorded(_))) {
+                return Err(StateError::Refused(
+                    "stopped after the rollback's record (a test)".into(),
+                ));
+            }
             remove(home, name)?;
             Err(StateError::Refused(format!(
                 "the import could not be put in place ({error}); every step was undone and the target is as it was{}",
@@ -1549,7 +1659,10 @@ fn place(
             fsx::rename_at(to.as_fd(), &step.live.1, old.as_fd(), &aside)
                 .map_err(io_at(&step.live.1))?;
         }
-        if at == Some(Interrupt::Fail(done)) || at == Some(Interrupt::FailBeforeRollback(done)) {
+        if at == Some(Interrupt::Fail(done))
+            || at == Some(Interrupt::FailBeforeRollback(done))
+            || at == Some(Interrupt::RollbackRecorded(done))
+        {
             return Err(failed(StateError::Refused(format!(
                 "a move failed at step {done} (a test)"
             ))));
@@ -1563,7 +1676,21 @@ fn place(
     fsx::rename_at(home.as_fd(), name, home.as_fd(), &done)
         .map_err(|e| failed(StateError::io(&name)(e)))?;
     fsx::sync(home.as_fd()).map_err(|e| failed(StateError::io(&name)(e)))?;
-    remove(home, &done).map_err(failed)
+    // Past the rename the import is done: a removal that stops (a mount
+    // inside, an I/O error) leaves only leftovers, never a rollback.
+    remove(home, &done).map_err(|e| Placing::Leftover(done.clone(), e))
+}
+
+/// The import is in place, but `done` (its renamed staging) could not be
+/// removed: said as such, with what to do. andromedad refuses to start
+/// while it is there; `state import --resume` removes it once the cause is
+/// gone.
+fn leftover(lock: &VolumeLock, done: &str, error: &StateError) -> StateError {
+    StateError::Refused(format!(
+        "the import is in place, but its leftovers in {} could not be removed ({error}); \
+         clear the cause (a mount inside it, for one), then run `sudo andromeda state import --resume`",
+        lock.paths().home().join(done).display()
+    ))
 }
 
 /// Undo every planned step, last first: a tree that was moved in goes back

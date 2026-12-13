@@ -1576,6 +1576,7 @@ fn lisa_class(class: &str) -> &str {
         "other_credentials" => "其他凭据",
         "warden_rules" => "Warden 规则",
         "settings" => "设置",
+        "plugins" => "andromedad 的插件与系统技能",
         "other" => "其他文件",
         other => other,
     }

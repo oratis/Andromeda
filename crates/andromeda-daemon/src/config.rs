@@ -192,7 +192,7 @@ section!(Limits {
 });
 
 section!(Approvals {
-    call_ttl_seconds: u64 = 600,
+    call_ttl_seconds: u64 = andromeda_lisa::DEFAULT_CALL_TTL_SECONDS,
     change_ttl_seconds: u64 = 86_400,
 });
 

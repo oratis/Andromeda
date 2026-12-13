@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use andromeda_core::paths::Paths;
 use andromeda_runtime::audit_offline::{LockError, VolumeLock};
 use andromeda_state::export::{Audited, ExportOptions, ExportSummary};
-use andromeda_state::import::{self, ImportOptions, Resumed};
+use andromeda_state::import::{self, ImportOptions, Resumed, TargetSettings};
 use andromeda_state::{Accounts, Id, Kind, StateError};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
@@ -88,16 +88,18 @@ pub(crate) fn run(context: &Context, command: &StateCommand) -> Result<(), CliEr
     if !as_root() {
         return Err(failed(output, exit::PRINCIPAL, StateMsg::NeedsRoot));
     }
-    let (paths, accounts) = volume(output)?;
+    let (paths, accounts, settings) = volume(output)?;
     match command {
         StateCommand::Export(args) => export(output, &paths, &accounts, args),
-        StateCommand::Import(args) => import(context, &paths, &accounts, args),
+        StateCommand::Import(args) => import(context, &paths, &accounts, &settings, args),
     }
 }
 
-/// The volume's paths and the accounts files are owned by
-/// (`[accounts] kernel`, `harness`, `tool`, `workspace_group`).
-fn volume(output: Output) -> Result<(Paths, Accounts), CliError> {
+/// The volume's paths, the accounts files are owned by (`[accounts]
+/// kernel`, `harness`, `tool`, `workspace_group`), and what the target
+/// check needs to render andromedad's start (`[approvals]
+/// call_ttl_seconds`, this release).
+fn volume(output: Output) -> Result<(Paths, Accounts, TargetSettings), CliError> {
     let (paths, table) = deployment(output)?;
     let name = |key: &str, default: &str| {
         table
@@ -129,6 +131,15 @@ fn volume(output: Output) -> Result<(Paths, Accounts), CliError> {
             },
         )
     })?;
+    let settings = TargetSettings {
+        call_ttl_seconds: table
+            .get("approvals")
+            .and_then(|a| a.get("call_ttl_seconds"))
+            .and_then(toml::Value::as_integer)
+            .and_then(|n| u64::try_from(n).ok())
+            .unwrap_or(import::DEFAULT_CALL_TTL_SECONDS),
+        andromeda_version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
     Ok((
         paths,
         Accounts {
@@ -137,6 +148,7 @@ fn volume(output: Output) -> Result<(Paths, Accounts), CliError> {
             tool,
             workspace_gid,
         },
+        settings,
     ))
 }
 
@@ -471,6 +483,7 @@ fn import(
     context: &Context,
     paths: &Paths,
     accounts: &Accounts,
+    settings: &TargetSettings,
     args: &ImportArgs,
 ) -> Result<(), CliError> {
     let output = context.output;
@@ -536,7 +549,7 @@ fn import(
             },
         ));
     }
-    let target = import::check_target(&lock).map_err(|e| explained(output, &e))?;
+    let target = import::check_target(&lock, settings).map_err(|e| explained(output, &e))?;
     let (uid, sudo_user) = invoker();
     let options = ImportOptions {
         without_audit: args.without_audit,
@@ -589,14 +602,27 @@ fn import(
 /// store, accounts, memory), which `--yes` does not override (the
 /// coordinator's ruling).
 fn target_before_the_lock(output: Output, paths: &Paths) -> Result<(), CliError> {
-    if let Ok(Some(staging)) = andromeda_runtime::volume::import_pending(paths) {
-        return Err(failed(
-            output,
-            exit::CONFLICT,
-            StateMsg::ResumeFirst {
-                staging: sanitize_line(&staging.display().to_string()),
-            },
-        ));
+    // Whether one is pending, not knowing is never "none" (#424 re-review).
+    match andromeda_runtime::volume::import_pending(paths) {
+        Ok(None) => {}
+        Ok(Some(staging)) => {
+            return Err(failed(
+                output,
+                exit::CONFLICT,
+                StateMsg::ResumeFirst {
+                    staging: sanitize_line(&staging.display().to_string()),
+                },
+            ));
+        }
+        Err(e) => {
+            return Err(failed(
+                output,
+                exit::RUNTIME,
+                StateMsg::Io {
+                    error: sanitize_line(&format!("cannot tell whether an import is pending: {e}")),
+                },
+            ));
+        }
     }
     import::refuse_configured_lisa(paths).map_err(|e| explained(output, &e))
 }

@@ -2454,6 +2454,7 @@ mod tests {
                     (text("warden_rules"), 1),
                     (text("memory"), 12),
                     (text("settings"), 1),
+                    (text("plugins"), 2),
                 ],
             },
             StateMsg::UnknownGroup {

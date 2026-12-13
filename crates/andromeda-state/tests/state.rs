@@ -228,7 +228,7 @@ fn exported(v: &Vol, options: &ExportOptions) -> (Vec<u8>, ExportSummary) {
 fn import_into(v: &Vol, archive: &[u8]) -> Result<ImportSummary, StateError> {
     let (lock, _) = import::lock_volume(&v.paths, &accounts())?;
     import::resume(&lock, &accounts())?;
-    import::check_target(&lock)?;
+    import::check_target(&lock, &target_settings())?;
     let staged = import::stage(&lock, &accounts(), &mut &archive[..], &import_options())?;
     import::go_live(&lock, &accounts(), staged, &import_options())
 }
@@ -678,7 +678,7 @@ fn a_staged_import_blocks_andromedad_until_a_rerun_rolls_it_back() {
     let target = empty_volume();
     let (lock, created) = import::lock_volume(&target.paths, &accounts()).unwrap();
     assert!(created);
-    import::check_target(&lock).unwrap();
+    import::check_target(&lock, &target_settings()).unwrap();
     let staged = import::stage(&lock, &accounts(), &mut &archive[..], &import_options()).unwrap();
     assert!(import::staging_dir(&target.paths, &staged).exists());
     drop(staged);
@@ -759,7 +759,7 @@ fn an_import_stopped_while_going_live_is_finished_by_a_rerun() {
     let target = empty_volume();
     {
         let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
-        import::check_target(&lock).unwrap();
+        import::check_target(&lock, &target_settings()).unwrap();
         let staged =
             import::stage(&lock, &accounts(), &mut &archive[..], &import_options()).unwrap();
         let stopped = import::go_live_interrupted(
@@ -862,7 +862,7 @@ fn state_of(v: &Vol) -> BTreeMap<String, Vec<u8>> {
 fn staged(target: &Vol, archive: &[u8]) -> (VolumeLock, import::Staged) {
     let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
     import::resume(&lock, &accounts()).unwrap();
-    import::check_target(&lock).unwrap();
+    import::check_target(&lock, &target_settings()).unwrap();
     let staged = import::stage(&lock, &accounts(), &mut &archive[..], &import_options()).unwrap();
     (lock, staged)
 }
@@ -1060,7 +1060,7 @@ fn a_lisa_in_use_is_refused_with_nothing_touched() {
 
     let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
     assert!(matches!(
-        import::check_target(&lock),
+        import::check_target(&lock, &target_settings()),
         Err(StateError::LisaInUse(_))
     ));
 }
@@ -1077,12 +1077,12 @@ fn any_untracked_lisa_file_disqualifies_the_target() {
     write(&lisa.join(".home/.profile"), "x\n", 0o600);
     {
         let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
-        import::check_target(&lock).unwrap();
+        import::check_target(&lock, &target_settings()).unwrap();
     }
     write(&lisa.join("SOUL.md"), "me\n", 0o600);
     import::refuse_configured_lisa(&target.paths).unwrap();
     let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
-    let error = import::check_target(&lock).unwrap_err();
+    let error = import::check_target(&lock, &target_settings()).unwrap_err();
     assert!(
         matches!(&error, StateError::LisaInUse(c) if c == &vec![(andromeda_state::LisaClass::Other, 1)]),
         "{error}"
@@ -1224,12 +1224,48 @@ fn the_workspace_is_never_writable_by_others() {
 /// (`andromeda_lisa::prepare_lisa_home`), the tests' user standing for
 /// both accounts.
 fn first_start(v: &Vol) {
+    install_image(v);
     let owners = andromeda_lisa::Owners {
         kernel_uid: rustix::process::getuid().as_raw(),
         kernel_gid: rustix::process::getgid().as_raw(),
         harness_gid: rustix::process::getgid().as_raw(),
     };
-    andromeda_lisa::prepare_lisa_home(&v.paths.lisa_home(), &owners).unwrap();
+    // `DriftGuard::before_lisa`'s order: P2, then P3 (the plugin, then the
+    // system skills), with the daemon's inputs.
+    let lisa = v.paths.lisa_home();
+    andromeda_lisa::prepare_lisa_home(&lisa, &owners).unwrap();
+    let timing =
+        andromeda_lisa::HookTiming::from_call_ttl(target_settings().call_ttl_seconds).unwrap();
+    andromeda_lisa::p3(
+        &lisa,
+        &v.paths,
+        andromeda_lisa::HookProfile::default(),
+        timing,
+        &target_settings().andromeda_version,
+        &owners,
+    )
+    .unwrap();
+}
+
+/// What the image installs for LISA (`stage-andromeda.sh`): the plugin
+/// templates and the system skills, under `defaults/lisa-plugin/`.
+fn install_image(v: &Vol) {
+    fn copy(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+    let lisa = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations/lisa");
+    let defaults = v.paths.defaults_lisa_plugin();
+    copy(&lisa.join("plugin"), &defaults);
+    copy(&lisa.join("skills"), &defaults.join("system-skills"));
 }
 
 /// The coordinator's ruling (#424): what andromedad's first start seeds
@@ -1249,8 +1285,8 @@ fn a_started_but_untouched_volume_imports() {
 
 /// A seeded file counts only byte-equal to what the first start writes:
 /// Warden rules changed since are user state (refused before the lock,
-/// named), and so is a changed placeholder no generation tracks (refused
-/// under the lock, where the tracked paths are known).
+/// named). A placeholder is tracked once a store exists; with none, a
+/// changed one is user state too (refused under the lock).
 #[test]
 fn an_edited_seed_file_is_refused_by_name() {
     let target = fresh_volume();
@@ -1271,10 +1307,25 @@ fn an_edited_seed_file_is_refused_by_name() {
         "{error}"
     );
 
-    // With no store (so no generation tracks it, and no tracked paths
-    // need reading).
-    let target = empty_volume();
+    // Once a store exists, the placeholders are tracked (their content is
+    // a generation's), so a changed one is no reason to refuse.
+    let target = fresh_volume();
     first_start(&target);
+    let mcp = target.paths.lisa_home().join("mcp.json");
+    write(&mcp, "{\"mcpServers\":{\"mine\":{}}}\n", 0o640);
+    {
+        let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
+        import::check_target(&lock, &target_settings()).unwrap();
+    }
+    // With no store nothing tracks it: P2's placeholder, changed, is user
+    // state (refused under the lock, where that is known).
+    let target = empty_volume();
+    let owners = andromeda_lisa::Owners {
+        kernel_uid: rustix::process::getuid().as_raw(),
+        kernel_gid: rustix::process::getgid().as_raw(),
+        harness_gid: rustix::process::getgid().as_raw(),
+    };
+    andromeda_lisa::prepare_lisa_home(&target.paths.lisa_home(), &owners).unwrap();
     write(
         &target.paths.lisa_home().join("mcp.json"),
         "{\"mcpServers\":{\"mine\":{}}}\n",
@@ -1282,7 +1333,7 @@ fn an_edited_seed_file_is_refused_by_name() {
     );
     import::refuse_configured_lisa(&target.paths).unwrap();
     let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
-    let error = import::check_target(&lock).unwrap_err();
+    let error = import::check_target(&lock, &target_settings()).unwrap_err();
     assert!(
         matches!(&error, StateError::LisaInUse(c) if c == &vec![(andromeda_state::LisaClass::Settings, 1)]),
         "{error}"
@@ -1380,7 +1431,7 @@ fn a_lisa_cleared_by_the_reset_qualifies() {
     {
         let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
         assert!(matches!(
-            import::check_target(&lock),
+            import::check_target(&lock, &target_settings()),
             Err(StateError::LisaInUse(_))
         ));
     }
@@ -1396,5 +1447,128 @@ fn a_lisa_cleared_by_the_reset_qualifies() {
     andromeda_harness::apply::clear_untracked_lisa(&store, &layout).unwrap();
     assert!(lisa.join("skills").join(&skill).join("SKILL.md").exists());
     let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
-    import::check_target(&lock).unwrap();
+    import::check_target(&lock, &target_settings()).unwrap();
+}
+
+/// What the target check renders andromedad's start with: the defaults.
+fn target_settings() -> andromeda_state::import::TargetSettings {
+    andromeda_state::import::TargetSettings {
+        call_ttl_seconds: andromeda_state::import::DEFAULT_CALL_TTL_SECONDS,
+        andromeda_version: "0.2.0".into(),
+    }
+}
+
+/// #424 round 2: a real start's P3 output (the plugin under
+/// `plugins/andromeda/`, rendered from the installed templates, and the
+/// system skills) is what andromedad writes, compared byte for byte with
+/// `andromeda_lisa::p3_files`: a file changed, added or missing there is
+/// user state, refused as `plugins` with the reset pointer.
+#[test]
+fn a_changed_plugin_tree_is_refused() {
+    let refused = |edit: &dyn Fn(&Path)| {
+        let target = fresh_volume();
+        first_start(&target);
+        edit(&target.paths.lisa_home().join("plugins/andromeda"));
+        import::refuse_configured_lisa(&target.paths).unwrap();
+        let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
+        import::check_target(&lock, &target_settings()).unwrap_err()
+    };
+    for error in [
+        refused(&|plugin| {
+            let mcp = plugin.join(".mcp.json");
+            let text = fs::read_to_string(&mcp)
+                .unwrap()
+                .replacen('{', "{\"mine\":1,", 1);
+            write(&mcp, &text, 0o640);
+        }),
+        refused(&|plugin| fs::remove_file(plugin.join("hooks/hooks.json")).unwrap()),
+        refused(&|plugin| write(&plugin.join("extra.json"), "{}", 0o640)),
+    ] {
+        assert!(
+            matches!(&error, StateError::LisaInUse(c) if c == &vec![(andromeda_state::LisaClass::Plugins, 1)]),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("factory-reset --level lisa"),
+            "{error}"
+        );
+    }
+    // Rendered for another release (another version in the plugin), the
+    // same tree is not this release's start.
+    let target = fresh_volume();
+    first_start(&target);
+    let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
+    let other = andromeda_state::import::TargetSettings {
+        andromeda_version: "0.2.99".into(),
+        ..target_settings()
+    };
+    assert!(matches!(
+        import::check_target(&lock, &other),
+        Err(StateError::LisaInUse(_))
+    ));
+}
+
+/// #424 round 2: a rollback cut short after its record is finished without
+/// a second record (the record is found by the import's id).
+#[test]
+fn a_rollback_already_recorded_is_not_recorded_again() {
+    let source = used_volume();
+    let (archive, _) = exported(&source, &export_options());
+    let target = fresh_volume();
+    let before = state_of(&target);
+    let (lock, staged) = staged(&target, &archive);
+    let stopped = import::go_live_interrupted(
+        &lock,
+        &accounts(),
+        staged,
+        &import_options(),
+        import::Interrupt::RollbackRecorded(3),
+    );
+    assert!(stopped.is_err());
+    assert_eq!(
+        imported_records(&target.paths).len(),
+        2,
+        "recorded once already"
+    );
+    // Not the chain's last record any more: found by the import's id.
+    {
+        let mut log = OfflineAudit::open(&lock, &AuditSettings::default(), now()).unwrap();
+        log.append(
+            AuditEvent::new("daemon.started", andromeda_core::Principal::Kernel, "later"),
+            now(),
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        import::resume(&lock, &accounts()).unwrap(),
+        Resumed::RolledBack(_)
+    ));
+    drop(lock);
+    assert_eq!(state_of(&target), before);
+    assert_nothing_pending(&target);
+    let imported = imported_records(&target.paths);
+    assert_eq!(imported.len(), 2, "{imported:?}");
+    assert_eq!(imported[1]["data"]["outcome"], "rolled_back");
+}
+
+/// #424 round 2: a directory in lisa/ the walk cannot open is an error,
+/// never taken for an empty one. Not as root (root opens it).
+#[test]
+fn a_lisa_directory_that_cannot_be_opened_is_not_taken_for_empty() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let target = fresh_volume();
+    let closed = target.paths.lisa_home().join("memory");
+    mkdir(&closed, 0o700);
+    write(&closed.join("notes.md"), "milk\n", 0o600);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let error = import::refuse_configured_lisa(&target.paths);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = error.unwrap_err();
+    assert!(
+        error.to_string().contains("cannot be looked through"),
+        "{error}"
+    );
 }

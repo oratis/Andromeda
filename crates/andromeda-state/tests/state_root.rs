@@ -260,7 +260,7 @@ fn exported(a: &Accounts) -> Vec<u8> {
 /// `kernel/` were made.
 fn imported(a: &Accounts, target: &Vol, archive: &[u8]) -> (bool, String) {
     let (lock, created) = locked(|| import::lock_volume(&target.paths, a));
-    import::check_target(&lock).unwrap();
+    import::check_target(&lock, &target_settings()).unwrap();
     let staged = import::stage(&lock, a, &mut &archive[..], &options().1).unwrap();
     let id = staged.info.export_id.to_string();
     import::go_live(&lock, a, staged, &options().1).unwrap();
@@ -434,7 +434,7 @@ impl Drop for Mounted {
 /// and nothing staged left.
 fn refused_before_going_live(a: &Accounts, target: &Vol, archive: &[u8]) -> StateError {
     let (lock, _) = locked(|| import::lock_volume(&target.paths, a));
-    import::check_target(&lock).unwrap();
+    import::check_target(&lock, &target_settings()).unwrap();
     let staged = import::stage(&lock, a, &mut &archive[..], &options().1).unwrap();
     let error = import::go_live(&lock, a, staged, &options().1).unwrap_err();
     drop(lock);
@@ -522,4 +522,12 @@ fn a_mount_inside_a_staging_is_never_emptied() {
         fs::read_to_string(inside.join("theirs.txt")).unwrap(),
         "not ours\n"
     );
+}
+
+/// What the target check renders andromedad's start with: the defaults.
+fn target_settings() -> andromeda_state::import::TargetSettings {
+    andromeda_state::import::TargetSettings {
+        call_ttl_seconds: andromeda_state::import::DEFAULT_CALL_TTL_SECONDS,
+        andromeda_version: "0.2.0".into(),
+    }
 }

@@ -1815,6 +1815,7 @@ fn lisa_class(class: &str) -> &str {
         "other_credentials" => "other credentials",
         "warden_rules" => "the Warden rules",
         "settings" => "settings",
+        "plugins" => "andromedad's plugin and system skills",
         "other" => "other files",
         other => other,
     }

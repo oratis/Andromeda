@@ -26,8 +26,8 @@ pub use layout::{
     Account, Category, Classification, Ownership, PathError, Restart, classify, valid_skill_slug,
 };
 pub use plugin::{
-    HookProfile, HookTiming, MaterializeReport, PluginError, PluginFile, PluginTemplates,
-    SYSTEM_SKILLS, materialize, materialize_skills, render,
+    DEFAULT_CALL_TTL_SECONDS, HookProfile, HookTiming, MaterializeReport, PluginError, PluginFile,
+    PluginTemplates, SYSTEM_SKILLS, materialize, materialize_skills, p3, p3_files, render,
 };
 pub use prepare::{
     Owners, PrepareError, PrepareReport, SEED_DIRS, Seeded, prepare_lisa_home, seed_files,

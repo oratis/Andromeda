@@ -196,19 +196,8 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             context.yes,
         );
     }
-    // A factory reset while an import is cut short would clear what the
-    // import already put in place (its lisa/, #424 re-review): refused,
-    // pointing to `state import --resume`. A guard only.
-    if matches!(command, RescueCommand::FactoryReset(_))
-        && let Ok(Some(staging)) = andromeda_runtime::volume::import_pending(lock.paths())
-    {
-        return Err(failed(
-            output,
-            exit::CONFLICT,
-            RescueMsg::ResetImportPending {
-                staging: sanitize_line(&staging.display().to_string()),
-            },
-        ));
+    if matches!(command, RescueCommand::FactoryReset(_)) {
+        no_import_pending(output, lock.paths())?;
     }
     // The capability store: as the kernel account with the harness
     // account's group, which only root can give (`store::run`).
@@ -269,6 +258,25 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
     };
     lock.as_owner(step)
         .map_err(|error| cannot_switch(output, &volume.account, &error))?
+}
+
+/// A factory reset while an import is cut short would clear what the
+/// import already put in place (its lisa/, #424 re-review): refused,
+/// pointing to `state import --resume`. A guard only. Not knowing whether
+/// one is pending is never "none".
+fn no_import_pending(output: Output, paths: &Paths) -> Result<(), CliError> {
+    let pending = andromeda_runtime::volume::import_pending(paths)
+        .map_err(|e| CliError::runtime(format!("cannot tell whether an import is pending: {e}")))?;
+    match pending {
+        Some(staging) => Err(failed(
+            output,
+            exit::CONFLICT,
+            RescueMsg::ResetImportPending {
+                staging: sanitize_line(&staging.display().to_string()),
+            },
+        )),
+        None => Ok(()),
+    }
 }
 
 /// No lock file: andromedad never started on this volume. Read only, and

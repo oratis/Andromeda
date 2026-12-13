@@ -503,7 +503,7 @@
 [State::AuditArchive] 导出包里的审计日志单独放在 kernel/audit/imported/5e0c
 [State::ReenterKeys] 需要重新录入的密钥：anthropic_api_key, openrouter_api_key（andromeda keys add）
 [State::NewSigningKey] andromedad 下次启动时生成新的签名密钥
-[State::LisaInUse] 目标卷的 lisa/ 正在使用（设备 1 · Warden 存储 4 · Warden 规则 1 · 记忆 12 · 设置 1）；它只能有 `sudo andromeda rescue factory-reset --level lisa` 留下的内容（--yes 不能越过这一条）
+[State::LisaInUse] 目标卷的 lisa/ 正在使用（设备 1 · Warden 存储 4 · Warden 规则 1 · 记忆 12 · 设置 1 · andromedad 的插件与系统技能 2）；它只能有 `sudo andromeda rescue factory-reset --level lisa` 留下的内容（--yes 不能越过这一条）
 [State::UnknownGroup] [accounts] workspace_group 指定的 andromeda-ws 在本机不是一个组
 [State::NothingToResume] 没有中断的导入：无需继续
 [State::FinishedEarlier] 之前的一次导入（.import-5e0c）已完成，现在卷上就是它；这个导出包没有导入
