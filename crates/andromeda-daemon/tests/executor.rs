@@ -1017,6 +1017,7 @@ async fn the_selftest_runner_reads_the_executions_end() {
             ours: Vec::new(),
             workspace: Vec::new(),
             host_channel_vsock: false,
+            egress_proxy_running: false,
             profile: Err("not needed".into()),
             fs: Arc::new(andromeda_env::hostfs::FixtureFs::new(root.path())),
             sys: Arc::new(andromeda_env::hostfs::RealSys),
