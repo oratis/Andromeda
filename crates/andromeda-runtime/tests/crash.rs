@@ -60,7 +60,7 @@ fn boot(scenario: &str) -> Boot {
         },
         // `Batched` records wait for a `Sync` one: a power cut finds them
         // unsynced.
-        "U3" => Boot {
+        "U3" | "U4" => Boot {
             lazy_sync: true,
             ..Boot::default()
         },
@@ -188,6 +188,31 @@ async fn model_call(k: &Kernel, id: SessionId) -> andromeda_runtime::UsageTicket
     }
 }
 
+/// U4's workload: usage metered after the fact (the gateway's record of a
+/// chargeable model call, `record_model`), with no reservation behind it,
+/// so it must be synced before it is acknowledged; then power is lost in
+/// the next (`Batched`) write.
+async fn record_then_lose_power(k: &Kernel, root: SessionId, expect: &mut Expect, saved: &Path) {
+    let charge = andromeda_runtime::usage::Reservation {
+        session: Some(root),
+        grant: None,
+        principal: Principal::Harness,
+        source: andromeda_runtime::usage::Source::Model,
+        origin: Some("interactive".into()),
+        provider: Some("local".parse().unwrap()),
+        model: Some("small".into()),
+        usage: model_usage(1, 700),
+    };
+    k.usage.record(charge, now()).await.unwrap();
+    expect.completed(root, model_usage(1, 700));
+    expect.save(saved);
+    fault::arm_power_loss(CrashPoint::W2);
+    let _ = k
+        .svc
+        .authorize(Principal::Harness, root, run_tests(CallId::new()), now())
+        .await;
+}
+
 /// Not a test of its own: the child process of [`crash`]. Without its
 /// environment it returns at once.
 #[tokio::test]
@@ -276,6 +301,7 @@ async fn child_process() {
                 .authorize(Principal::Harness, root, run_tests(CallId::new()), now())
                 .await;
         }
+        "U4" => record_then_lose_power(&k, root, &mut expect, &dir.join(EXPECT)).await,
         "U2" => {
             let ticket = model_call(&k, root).await;
             // The request went out and used this much.
@@ -569,6 +595,22 @@ async fn u3_a_settlement_past_its_bound_survives_a_power_cut() {
     assert_eq!(
         k.usage.between(NaiveDate::MIN, NaiveDate::MAX),
         model_usage(2, 10 + 5000)
+    );
+    k.stop().await;
+}
+
+/// U4 (#363 re-review): usage metered after the fact (`record()`, the
+/// gateway's `record_model` for every chargeable model call) is synced
+/// before it is acknowledged, so a power cut in the next, `Batched` write
+/// keeps it: the restart counts the 700 recorded tokens. Were it
+/// `Batched`, the cut would drop it and the ledger would under-count.
+#[tokio::test]
+async fn u4_usage_recorded_after_the_fact_survives_a_power_cut() {
+    let (dir, mut expect) = crash("U4", CrashPoint::W2);
+    let k = recover("U4", &dir, &mut expect).await;
+    assert_eq!(
+        k.usage.between(NaiveDate::MIN, NaiveDate::MAX),
+        model_usage(2, 10 + 700)
     );
     k.stop().await;
 }
