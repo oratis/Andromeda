@@ -910,9 +910,15 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
   - 结果（F7）：工具的文本原样、不加围栏地到达 LISA；拒绝（`isError`）以原文抛出，所以 `[andromeda:<码>]` 按服务器写的样子到达模型。
   - 现状：固定的 LISA 带的 MCP SDK 1.32.2 询问 `2025-11-25`；服务器不讲这个版本，按 `negotiate` 应答最新的 `2025-06-18`，SDK 仍支持它，所以能连上。SDK 不再接受 `2025-06-18` 与 `2025-03-26` 时，这项检查会以 SDK 的原话失败（“Server's protocol version is not supported”）。
     改名工具、给本地服务器的结果加围栏，在 LISA 副本上也都已核对确实失败。
+- **模型变量**（F24、F25，T05 §4.5.2–§4.5.4；[`models.mjs`](../../../integrations/lisa/conformance/upgrade/models.mjs)，`lisa-compat` 在 MCP 检查之后跑它）：环境取网关的 golden [`lisa_model_env.json`](../../../crates/andromeda-gateway/golden/lisa_model_env.json)——`set` 的每个变量（基址指向本地的模拟网关、令牌是测试值），`unset` 的一个都不留。
+  - 两档（F24）：LISA 的 `resolveRoute` 把 chat、plan、execute 交给 `LISA_MODEL`，把 triage、classify、summarize、watch 交给按原样采用的 `LISA_MODEL_SMALL`（`source = configured`，不是自动选的小模型、也不是退回 strong 档），网关给出的每一族名字都核对（`claude-*`、`gemini-*`、`gpt-*`/`o3`、`@<服务商>/<模型>`）。
+  - 名字去哪里（T05 §4.5.3、F25）：每种名字经 LISA 自己的 provider 发一次请求，模拟网关记下路径、凭据头与请求里的模型：`claude-*` → `/anthropic/v1/messages`，`x-api-key`；`gemini-*` → `/gemini/v1beta/models/<模型>:streamGenerateContent?alt=sse`，`x-goog-api-key`；
+    `gpt-*`、`o3-*` 与 `@<服务商>/<模型>` → `/compat/_auto/chat/completions`（即 `LISA_BASE_URL`，不是 `OPENAI_BASE_URL`），`Authorization: Bearer`，别名在请求体里原样不变；令牌只出现在该出现的头里。T05 §4.5.4 写的“SDK 在其后拼 `/v1/messages`（待核实）”由此核实。
+  - 计价（F25）：别名在 LISA 的价格表里没有行，按兜底费率估算，与任何未知模型相同。
+  - 在 LISA 副本上故意改动三处（summarize 改到 strong 档、`LISA_BASE_URL` 不再接住未知名字、别名不再算有凭据），检查都失败。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
 - **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件；probe 还从 LISA 构建出的 `classify.js` 读出 `*_WORDS` 词表，`check.py` 与移植里抄的词表逐个比对。所以 LISA 改了词表，两边要一起改。
-- **还没做**：T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查（G-E2 一致性测试见 T11-14）。
+- **还没做**：§6.1 的 LD 检查（G-E2 一致性测试见 T11-14）。
 
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3
 
@@ -957,7 +963,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-8 | 污点导入与钩子侧污点 | T11-6 | M1 | 1.5 人日 |
 | T11-9 | `bwrap` 垫片、程序垫片、认领、自授权、兜底会话 | T06 `/v2/exec`、认领端点 | M1 | 5 人日 |
 | T11-10 | Web 服务加固、`lisa_web_token`、姿态降级原因 | T05、T07 | M1 | 1.5 人日 |
-| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异、bwrap 快照、插件布局与钩子语义、MCP 握手已有；F24/F25 与 §6.1 的 LD 检查待做（G-E2 见 T11-14） | T11-2、T17 | M1 | 2 人日 |
+| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异、bwrap 快照、插件布局与钩子语义、MCP 握手、模型变量（F24/F25）已有；§6.1 的 LD 检查待做（G-E2 见 T11-14） | T11-2、T17 | M1 | 2 人日 |
 | T11-12 | 调度器动作命令行、出生检查 | T04-9 | M2 | 1.5 人日 |
 | T11-13 | 六个系统技能 | T09-6 | M2 | 3 人日 |
 | T11-14 | G-E2 一致性测试（LISA 侧） | T02-12 | M2 | 3 人日 |

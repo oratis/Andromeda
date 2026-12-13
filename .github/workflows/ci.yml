@@ -155,6 +155,13 @@ jobs:
         run: >-
           "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/mcp.mjs
           --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # T11 §6, T11-11: the gateway's LisaModelEnv against this LISA's own
+      # router and providers (F24's two tiers, F25's aliases).
+      - name: Model variables (T11 §6)
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/models.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
       - name: Upgrade checks (T11 §6)
         # Every check reports, whichever failed first.
         if: ${{ !cancelled() }}
