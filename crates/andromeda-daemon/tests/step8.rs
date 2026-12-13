@@ -353,6 +353,10 @@ struct ToGood {
     calls: AtomicUsize,
     earlier: Mutex<Vec<(GenerationId, Earlier)>>,
     needs_person: bool,
+    /// The rollback is written, but its verification fails.
+    fails_checks: bool,
+    /// T08-11 makes nothing and needs no person (`NotMade`).
+    makes_nothing: bool,
 }
 
 impl ToGood {
@@ -362,6 +366,22 @@ impl ToGood {
             calls: AtomicUsize::new(0),
             earlier: Mutex::new(Vec::new()),
             needs_person,
+            fails_checks: false,
+            makes_nothing: false,
+        }
+    }
+
+    fn failing(paths: &Paths) -> Self {
+        Self {
+            fails_checks: true,
+            ..Self::new(paths, false)
+        }
+    }
+
+    fn making_nothing(paths: &Paths) -> Self {
+        Self {
+            makes_nothing: true,
+            ..Self::new(paths, false)
         }
     }
 }
@@ -370,6 +390,9 @@ impl Rollback for ToGood {
     fn roll_back(&self, to: GenerationId, earlier: Earlier) -> BoxFut<'_, Result<Outcome, String>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.earlier.lock().unwrap().push((to, earlier));
+        if self.makes_nothing {
+            return Box::pin(async { Ok(Outcome::NotMade("already fell back".into())) });
+        }
         if self.needs_person {
             return Box::pin(async move {
                 Ok(Outcome::NeedsPerson {
@@ -409,10 +432,18 @@ impl Rollback for ToGood {
             .unwrap();
         store.set_current(&lock, generation).unwrap();
         switch_to(&store, &lock, &Layout::of(&self.paths), generation).unwrap();
+        let fails = self.fails_checks;
         Box::pin(async move {
-            Ok(Outcome::Verified {
-                generation,
-                lisa_health: false,
+            Ok(if fails {
+                Outcome::Failed {
+                    generation,
+                    failed_checks: vec!["policy.load".into()],
+                }
+            } else {
+                Outcome::Verified {
+                    generation,
+                    lisa_health: false,
+                }
             })
         })
     }
@@ -604,6 +635,72 @@ async fn a_boot_loop_that_needs_a_person_stays_in_safe_mode() {
     assert_eq!(count(&paths).attempts, 1);
 }
 
+/// F07 §4.3 step 3 (#345 review): a fallback that wrote its rollback, which
+/// then failed its checks, stays in safe mode when the kernel settles: the
+/// failed generation is what runs now. Adversarial: releasing every
+/// `failed` attempt ends safe mode over a rollback nobody verified. A
+/// fallback that wrote nothing is still released
+/// (`a_boot_loops_safe_mode_ends_once_the_kernel_settles`).
+#[tokio::test]
+async fn a_fallback_whose_rollback_fails_its_checks_stays_in_safe_mode() {
+    let f = fixture!();
+    let paths = started(&f).await;
+    generation_two(&paths);
+    set_count(&paths, 2, FALLBACK_AFTER);
+    let failing = ToGood::failing(&paths);
+    let kernel = boot::boot_with(&f.config, f.env_as(f.me), &failing)
+        .await
+        .unwrap();
+    assert!(kernel.safe_mode.health().active);
+    let attempt = marker(&paths).auto_rollback.unwrap();
+    assert_eq!(
+        (attempt.result, attempt.generation),
+        (RollbackResult::Failed, Some(3))
+    );
+    settle_later(
+        paths.clone(),
+        kernel.safe_mode.clone(),
+        std::time::Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert!(kernel.safe_mode.health().active, "safe mode stays");
+    assert!(matches!(load(&paths.safe_mode_file()), OnDisk::Present(_)));
+    kernel.stop("test").await;
+    assert_eq!(records(&f, "safe_mode.cleared").len(), 0);
+}
+
+/// A fallback that wrote nothing (`NotMade`, recorded `failed` with no
+/// generation) is released when the kernel settles, as with no attempt at
+/// all: the boot-loop blocker of #345 stays fixed. Adversarial: keeping
+/// every `failed` attempt leaves this safe mode for good.
+#[tokio::test]
+async fn a_fallback_that_made_nothing_is_released_when_the_kernel_settles() {
+    let f = fixture!();
+    let paths = started(&f).await;
+    generation_two(&paths);
+    set_count(&paths, 2, FALLBACK_AFTER);
+    let nothing = ToGood::making_nothing(&paths);
+    let kernel = boot::boot_with(&f.config, f.env_as(f.me), &nothing)
+        .await
+        .unwrap();
+    let attempt = marker(&paths).auto_rollback.unwrap();
+    assert_eq!(
+        (attempt.result, attempt.generation),
+        (RollbackResult::Failed, None)
+    );
+    settle_later(
+        paths.clone(),
+        kernel.safe_mode.clone(),
+        std::time::Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert!(!kernel.safe_mode.health().active);
+    assert!(matches!(load(&paths.safe_mode_file()), OnDisk::Absent));
+    kernel.stop("test").await;
+}
+
 /// A boot loop of the good generation itself has nothing to fall back to:
 /// no safe mode (F07 §4.1's condition), only the log.
 #[tokio::test]
@@ -742,7 +839,13 @@ async fn a_boot_loops_safe_mode_ends_once_the_kernel_settles() {
     let paths = started(&f).await;
     generation_two(&paths);
     set_count(&paths, 2, FALLBACK_AFTER);
-    let kernel = f.boot().await.unwrap();
+    // A build that cannot roll back makes no attempt, so settling ends
+    // safe mode. Production's start port is #336's `FallbackToGood`, whose
+    // `AskFirst` answer needs a person: that marker stays until one acts
+    // (tests/boot.rs `a_boot_loop_reaches_the_fallback_through_the_start_port`).
+    let kernel = boot::boot_with(&f.config, f.env_as(f.me), &NoRollback)
+        .await
+        .unwrap();
     assert_eq!(marker(&paths).service, KERNEL_SERVICE);
     // Safe mode carries the loop now: the count starts again.
     assert_eq!(count(&paths).attempts, 0);
@@ -764,7 +867,9 @@ async fn a_boot_loops_safe_mode_ends_once_the_kernel_settles() {
 
     // Again, and this time `lisa` fails within the window.
     set_count(&paths, 2, FALLBACK_AFTER);
-    let kernel = f.boot().await.unwrap();
+    let kernel = boot::boot_with(&f.config, f.env_as(f.me), &NoRollback)
+        .await
+        .unwrap();
     let window = settle_later(
         paths.clone(),
         kernel.safe_mode.clone(),
