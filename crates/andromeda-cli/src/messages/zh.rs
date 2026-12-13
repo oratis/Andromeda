@@ -970,6 +970,7 @@ fn doctor(message: &DoctorMsg) -> String {
             current,
             good,
             tainted,
+            unverified_yet,
         } => {
             let mut line = match good {
                 Some(good) if good == current => format!("{current}（已标记良好）"),
@@ -979,8 +980,41 @@ fn doctor(message: &DoctorMsg) -> String {
             if *tainted {
                 line.push_str("，待复核");
             }
+            if *unverified_yet {
+                line.push_str("，尚未验证");
+            }
             line
         }
+        DoctorMsg::GenerationUnverified { current } => format!(
+            "当前代际 {current} 没通过验证，回滚也失败了：需要人来回滚（`andromeda gen rollback --last-good`），或批准一个修好它的变更"
+        ),
+        DoctorMsg::DriftEscalated {
+            since,
+            unreverted,
+            truncated,
+        } => format!(
+            "LISA 的文件{}一直在变更流水线之外被改动：{unreverted} 个路径没能还原，{truncated} 次扫描中途截断。审计日志里的 drift.reverted 记录点名了它们；找出并停掉一直写它们的东西",
+            since
+                .as_deref()
+                .map(|since| format!("自 {since} 起"))
+                .unwrap_or_default()
+        ),
+        DoctorMsg::DriftNotVerified => {
+            "还没有完成过一次漂移扫描：andromedad 刚启动，或扫描一直失败（查看它的日志）".to_owned()
+        }
+        DoctorMsg::DriftStale {
+            since,
+            interval_seconds,
+            assumed,
+        } => format!(
+            "漂移扫描自 {since} 起就没有更新：超过两个扫描周期（{interval_seconds} 秒{}）没有完成过扫描；查看 andromedad 的日志",
+            if *assumed {
+                "，缺省值：andromedad 没有报告它的周期"
+            } else {
+                ""
+            }
+        ),
+        DoctorMsg::DriftChecked { at } => format!("最近一次扫描 {at}"),
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,

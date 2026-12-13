@@ -271,6 +271,14 @@
 [Doctor::Generation] 17 (marked good)
 [Doctor::Generation] 17 (last known good 15), awaiting review
 [Doctor::Generation] 1 (none marked good yet)
+[Doctor::Generation] 18 (last known good 17), not verified yet
+[Doctor::GenerationUnverified] current generation 18 failed verification and its rollback failed too: a person must roll back (`andromeda gen rollback --last-good`) or approve a change that fixes it
+[Doctor::DriftEscalated] LISA's files keep changing outside the change pipeline since 2026-12-13T10:00:00Z: 2 path(s) could not be put back, 1 scan(s) were cut short. The drift.reverted records in the audit log name them; stop what keeps writing them
+[Doctor::DriftEscalated] LISA's files keep changing outside the change pipeline: 0 path(s) could not be put back, 0 scan(s) were cut short. The drift.reverted records in the audit log name them; stop what keeps writing them
+[Doctor::DriftNotVerified] no drift scan has completed yet: andromedad started recently, or its scans fail (see its log)
+[Doctor::DriftStale] drift scan stale since 2026-12-13T10:00:00Z: none completed for over two scan periods (30s); see andromedad's log
+[Doctor::DriftStale] drift scan stale since 2026-12-13T10:00:00Z: none completed for over two scan periods (30s, the default: andromedad does not report its period); see andromedad's log
+[Doctor::DriftChecked] last scan 2026-12-13T10:00:00Z
 [Doctor::Approvals] none pending
 [Doctor::Approvals] 2 pending, the oldest for 5m 1s
 [Doctor::NotStopped] not in emergency stop
