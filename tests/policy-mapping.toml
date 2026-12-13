@@ -193,7 +193,7 @@ expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_ext
 id = "draft_is_reasoning"
 warden = "draft"
 tool = "social_compose"
-input = { text = "v0.2 is out" }
+input = { action = "new_draft", draft = { text = "v0.2 is out" } }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "reason" }]
 expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l0_reasoning", reasons = [] }
@@ -260,7 +260,7 @@ expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l0
 id = "takoapi_call_asks"
 warden = "network"
 tool = "takoapi"
-input = { action = "call", agent = "weather" }
+input = { action = "call", slug = "weather", text = "forecast for Berlin" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "network_request", host = "takoapi.com" }]
 expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required"] }

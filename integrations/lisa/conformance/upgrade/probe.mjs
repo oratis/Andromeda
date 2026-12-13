@@ -95,6 +95,16 @@ async function probe() {
     defaultModel: "probe",
   });
   const unregistered = [task.name].sort();
+  // Each tool's inputs and their JSON types, for the gate's allowlist
+  // (tool-inputs.json, T11-11): unknown keys and wrong types are refused.
+  const inputTypes = {};
+  for (const tool of [...registry, task]) {
+    inputTypes[tool.name] = Object.fromEntries(
+      Object.entries(tool.inputSchema?.properties ?? {})
+        .map(([key, schema]) => [key, typeof schema?.type === "string" ? schema.type : "unknown"])
+        .sort(([a], [b]) => (a < b ? -1 : 1)),
+    );
+  }
 
   // The deployed spec, and the shapes the shim must still read or refuse.
   const workspace = defaultSandboxSpec({ cwd: "/workspace/repo" });
@@ -236,6 +246,7 @@ async function probe() {
     warden_names: wardenNames,
     warden_words: wardenWords,
     input_fields: inputFields,
+    input_types: Object.fromEntries(Object.entries(inputTypes).sort(([a], [b]) => (a < b ? -1 : 1))),
     path_targets: pathTargets,
     chat_workspace: chatWorkspace,
     apply_patch: applyPatch,
