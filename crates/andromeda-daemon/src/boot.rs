@@ -385,6 +385,7 @@ async fn boot_locked(
         key: &key,
         rules: &rules,
         secrets: &secrets,
+        kernel_values: &model_gateway.kernel_values,
         models: &models,
         stopped: &stopped,
         generation,
@@ -570,6 +571,8 @@ struct SessionsStart<'a> {
     key: &'a KernelKey,
     rules: &'a Arc<RuleSet>,
     secrets: &'a Arc<andromeda_gateway::SecretStore>,
+    /// `lisa_web_token`, kept outside the store, scanned all the same.
+    kernel_values: &'a Arc<crate::gateway::KernelValues>,
     models: &'a Arc<andromeda_gateway::registry::CompiledModels>,
     stopped: &'a Arc<AtomicBool>,
     generation: GenerationId,
@@ -626,7 +629,10 @@ impl SessionsStart<'_> {
             issuer: Arc::new(KernelIssuer::new(self.key.key.clone())),
             approvals: Arc::new(broker.clone()),
             ctx: Arc::clone(&context) as Arc<dyn andromeda_runtime::sessions::KernelContext>,
-            secrets: Arc::new(StoredSecrets(Arc::clone(self.secrets))),
+            secrets: Arc::new(StoredSecrets {
+                store: Arc::clone(self.secrets),
+                kernel: Arc::clone(self.kernel_values),
+            }),
         };
         let cfg = SessionConfig {
             max_sessions: usize::try_from(c.limits.max_sessions).unwrap_or(usize::MAX),

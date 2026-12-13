@@ -133,6 +133,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 10 | `gateway_bind` | 69 | `cannot listen on 127.0.0.1:7780: address in use` | 找出占用端口的进程 |
 | 10 | `secrets_config_invalid` | 78 | `[secrets]: <错误>`，或 `[secrets] backend = "host" is not available in this build` | 改正部署配置的 `[secrets]` 段 |
 | 10 | `secrets_unavailable` | 65 | `cannot open the secret store /var/lib/andromeda/kernel/secrets: <错误>` | `sudo andromeda rescue fix-perms`；文件损坏时从备份恢复 `kernel/secrets/` |
+| 10 | `secrets_unavailable` | 65 | `/var/lib/andromeda/kernel/secrets/lisa_web_token is not 64 lowercase hex characters; remove it and a new one is created`，或 `… has other names (hard links)`、`… is a symbolic link`、`… is not a regular file`（T05 §9 第 8 条） | 删除 `kernel/secrets/lisa_web_token`（有硬链接时连同它的其他名字），LISA 下次启动时重新生成；属主或权限不对（第 3 步通常已先拦下）时 `sudo andromeda rescue fix-perms` |
 | 10 | `builtin_providers_invalid` | 65 | `/usr/lib/andromeda/providers/builtin.toml does not compile: <错误>` | 镜像缺陷（T12） |
 | 10 | `sessions_unavailable` | 65 | `cannot start the session service: <错误>`（或 `the approval broker`、`the kernel context`）。会话服务在第 10 步打开密钥库之后启动（它的密钥扫描要用密钥库，T04 §4.3 现状） | `andromeda rescue status`；腾出空间或修好 `kernel/approvals/`、`kernel/sessions/` 的权限后再启动 |
 | 12 | `socket_in_use` | 75 | `/run/andromeda/andromedad.sock is in use by another process` | 同 `instance_running` |
