@@ -374,7 +374,7 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 
 现状（T10-6，[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs)）：`doctor [--strict]` 已实现，检查项与判定按 F06 §3.1 的表，姿态部分按 T07 §4.10 拆成十项 `posture.*`（第十项 `posture.lisa_web` 随 T11-10；T07 报告它的码之前为 skip，姿态里没有 `degraded` 列表时它与 `posture.personal_data` 失败）
 （`daemon`、`api_version`、`identity`、`posture.boundary`、`posture.principal_separation`、`posture.sandbox`、`posture.egress`、`posture.limits`、`posture.resources`、`posture.personal_data`、`posture.harness`、`posture.lisa_web`、`posture.package_channel`、
-`sandbox`、`services`、`providers`、`generation`、`approvals`、`stopped`、`audit`、`disk`、`cli_path`、`approval_provenance`、`operator_tty`，各为 `pass`、`warn`、`fail`、`skip`）。与上文不同或补充之处（含 #245 评审后）：
+`sandbox`、`services`、`providers`、`generation`、`approvals`、`stopped`、`audit`、`disk`、`cli_path`、`approval_provenance`、`approval_no_new_privs`、`operator_tty`，各为 `pass`、`warn`、`fail`、`skip`）。与上文不同或补充之处（含 #245 评审后）：
 - **人读输出**：首行是版本行（`Andromeda <版本> · andromedad <版本> · API v2 · 状态卷 schema <n> · profile <p>`），之后是 T07 §4.10 的 6 行姿态块（T07-11，#296），
   再之后每项一行（`✔`、`!`、`✘`、`-` 加名称与说明，名称按最长的对齐），最后一行是各状态的计数，即上面的示例；名称不翻译，说明随 `--lang`。
 - **姿态**（T07 §4.10）：没有边界（`none`、`unknown`）、主体分离降级、`sandbox_backend` 为 `none`、出网不受控（`none`）、个人数据对工具可见（`personal_data_unhidden`）、
@@ -388,9 +388,12 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   报告就是回答：退出码为 8 或 3 时照样输出到 stdout，stderr 的最后一行仍是规则 3 的错误行。
 - **离线分支**（退出码 3，F06-A13）：人读输出与 JSON 的 `offline` 给出当前的 UID、用户名与 `andromeda-operators` 组的情况（`member`、`needs_relogin`、`not_member`）、socket 路径与是否存在、
   状态卷 `VERSION`（读不到时给原因）、`logs/startup-failure.json`（有就原样给出，人读输出经过净化）；以 root 运行时再跑 `andromedad --check`（至多 10 秒；两路输出合计至多 4 KiB，
-  在线程里读，孙进程占着管道也不会让 doctor 超时）并转述。`cli_path`、`approval_provenance`、`operator_tty` 在两个分支都做。
+  在线程里读，孙进程占着管道也不会让 doctor 超时）并转述。`cli_path`、`approval_provenance`、`approval_no_new_privs`、`operator_tty` 在两个分支都做。
 - **判定细节**：`approvals` 在最早的待定事项等了 300 秒（默认 10 分钟有效期的一半；不读部署配置里的实际有效期）以上时警告；`providers` 只看已启用且已录入 key 的服务商：没有 → `fail`，全部最近一次探测通过 → `pass`，
   全部失败 → `fail`，部分失败或尚未探测 → `warn`（F06 写“没有任何 ok 的服务商”为 `fail`；全都尚未探测时这里是 `warn`）；`approval_provenance` 读 `/proc/self/mountinfo`，`/proc` 以 `hidepid`（非 0）挂载时 `fail`，没有 `/proc`（macOS）时 `skip`；
+  `approval_no_new_privs` 按 andromedad 的来源检查（#287）那样读本进程与沿 `PPid` 上溯的各级上级进程（至多 64 层，PID 1 与命名空间外的不读）的 `NoNewPrivs`（F04 §6.2.2 第 4(a) 条：andromedad 拒绝来自带 `no_new_privs` 的进程的每个批准决定，agent 起的每个进程都带它）：
+  为 0 时 `pass`；为 1 时 `warn`（不是 `fail`，其他功能照常），说明从这个 shell 做出的每个批准决定都会被拒（失败关闭），点名常见原因（以 `--security-opt no-new-privileges` 启动的容器，`docker exec` 进来的 shell 会继承；
+  从带 `NoNewPrivileges=` 的 systemd 单元里起的终端），并让操作员换一个不带它的 shell 批准；读不到、没有这一行或层数过深时也是 `warn`（“未知”，andromedad 同样拒绝）；只有根本没有 `/proc` 时 `skip`（#318 评审）。CLI 自己从不设置这个标志（`src/privs.rs`；测试见下）；
   `cli_path` 的期望路径取自安装布局（`Paths::bin(Andromeda)`）；离线信息与 `cli_path` 用安装布局的缺省路径，不读部署配置的 `[paths]` 覆盖。
 - **未实现**：`--probe`（T07 的探测需要守护进程才有的上下文：特权助手的沙箱事实与部署姿态，待 `GET /v2/posture` 的 `report` 接入后由它给出；随 T07-10 之后的 T10-6 后续）与 `--footprint`（M2，F06 §3.10），`hardware probe` 暂留。
 - 测试：`tests/doctor.rs`（真实二进制 + UNIX socket 上的模拟 `andromedad`：健康、今天的 `andromedad`、失败、姿态降级与撤回、401、其他主体、守护进程各处字符串的净化、离线），
@@ -431,18 +434,59 @@ $ andromeda approvals approve 0b6f2c1e --scope once
 种类 call · 风险 L3 · 会话 7979a783（interactive）· 代际 17
 污点 是 —— web https://example.com/post（15:01:12Z）
 
-harness 自述（不可信）  git push origin main
+工具            bash
 内核解析出的动作
   1  execute   /usr/bin/git push origin main
-               cwd /workspace/repo · env minimal · network allowlist · 限时 120 s
+               cwd /workspace/repo · network allowlist
+               env minimal
+               limits output_bytes 1048576 · wall_seconds 120
   2  network   github.com:443
+选 --scope session 时本会话内还将允许  {"host":{"host":"github.com","match":"exact"},"port":443,"type":"network"}
+摘要还绑定了    {"call":"c41d0e77-…","change_digest":null,"envelope":"e2a90000-…","generation":17,"input_digest":"5555…","posture_digest":"aaaa…","session":"7979a783-…"}
+harness 自述（不可信）  git push origin main
 需要确认的原因  needs_confirmation：出网目标 github.com:443 不在白名单内
-可选范围        once | session（本会话内允许访问 github.com:443）
+可选范围        once | session
 摘要            sha256 9f2c41d7a0e35b1c…b7e1
 
 该会话读入过不可信内容。输入确认码 K7Q2 批准，直接回车取消: K7Q2
 已批准（once）。审计序号 48231。
 ```
+
+现状（T10-12，[`cmd/approvals.rs`](../../../crates/andromeda-cli/src/cmd/approvals.rs)）：
+
+- `list` 发 `GET /v2/approvals?state=…[&session=…]`，表格列为 ID 前 8 位、种类、风险（`l3_…` 写成 `L3`）、污点、剩余（待确认的按 `expires_at` 算，一小时内 `08:41`，以上 `23:58h`；其他状态写状态名）、
+  会话前 8 位、摘要（转义，截到 60 字符），末行是 `counts.pending`。`--session` 要完整 ID。`--watch` 先取一次，再以响应的 `rev` 做 `since_rev` 长轮询；`rev` 变了就带时间戳重印，
+  出现新的待确认事项（按 ID 比较，不按数量：一个被处理、一个新到时数量不变也响，#280 评审后）时向 stderr 响铃；没变化又立即返回时至少隔 1 秒再问；守护进程重启时按 1、2、5、10 秒重试。`--json` 原样输出（`--watch` 时每次变化一行）。
+- `show` 按 F04 §3.2 第 1 条的次序：标题与剩余时间、种类与风险与会话（来源）与代际、**污点来源在前**（以核对过的 `subject.tainted` 为准；带污点而守护进程没给来源时写“来源未报告”；
+  `details.taint_dropped` 大于 0 时写“另有 N 个来源未列出”，否则一份被截断的列表会被当成完整的，#298 的服务端字段）、
+  然后是摘要绑定的全部内容：工具（`subject.tool`）、内核解析出的动作——`execute` 写程序与参数（空参数、含空格或引号等的参数按 JSON 加引号，`["push origin"]` 不会看成两个参数），
+  其后各行为 cwd 与 network、env 模式、**每个环境变量一行**（`NAME=值`）、每个 `write_roots`、全部非空的 limit，动作里本 CLI 不认识的字段以规范化 JSON 列出；
+  cwd、环境变量的值与写入根同参数一样，异常时加引号（`/repo · network none` 不会看成多出的字段）；
+  `network_request` 写主机与端口；其他种类写规范化 JSON——`--scope session` 会加的授权（`subject.offered_grants`，只在可选范围里有 `session` 时列出，带污点的会话没有这一项）、`details.confirms_for_session`（#254：批准同时为本会话确认的各项，按 `andromedad` 的措辞每项一行；`[]` 不显示，没有这个列表时写“未知”而不是当作没有，ADR 0007），
+  主题里其余字段（`call`、`envelope`、`input_digest`、代际、姿态摘要……）以规范化 JSON 列为“摘要还绑定了”，以后新增的字段也不会漏显示；
+  **最后**才是 harness 自述，标为不可信（变更事项先列 `details.operations`，再列自述与理由）。显示哪一种按 `digest_kind` 决定（与本地核对一致），不按 `kind`；确认码提示里的污点提醒也以核对过的主题为准。之后是原因、可选范围、摘要前 16 位与后 4 位、本会话最近一小时的询问与拒绝次数。所有守护进程文本都转义（#280 评审后）。
+- ID 可给完整 ID，或至少前 8 个字符（§4.4 第 6 条）：在最近 200 个事项（`state=all`）里唯一匹配才用，没有匹配退出 7，多个匹配退出 2。
+- 决定之前本地核对（F04 §3.2 第 5 条）：事项必须是 `pending`（否则退出 6）；给了 `--digest` 必须与事项的一致（退出 6）；调用事项按 F04 §5.3 从 `subject` 重算摘要
+  （`sha256("andromeda.approval.v2\n" + canonical_json(subject))`，与 `andromeda_policy::approval_digest` 对同一主题相同，有测试），不符即退出 1、不发送。
+  变更的摘要（T08 §4.5）本 CLI 还算不出，所以**不在这里批准变更**（退出 1，提示到 console 批准）；拒绝变更照常发送它显示的摘要。`--scope` 必须在事项的 `scopes` 里（退出 2）。
+- 交互式批准：打印与 `show` 相同的详情，**一律写到 stderr**、紧挨提示（stdout 被重定向时也看得到要批准的内容，#280 评审后），清掉已键入的输入后提示 4 位确认码（与 `resume` 同一个生成器与提示函数，F04 §6.2.3），带污点时前面加一句提醒；
+  输入别的（含提前键入的）即取消，退出 1。拒绝打印详情后要一次回车，输入结束（Ctrl-D）取消。没有终端时两者都必须给完整 ID 与 `--digest`（退出 2），`--yes` 不能代替。
+- 决定请求为 `{"decision","digest","scope"（仅批准）,"surface":"cli","note"}`，`--reason` 即 `note`（至多 500 字符，否则退出 2）。成功打印“已批准（once）。审计序号 N。”；
+  409 `revision_conflict` 说明事项已不是待确认（退出 6），`approval_digest_mismatch` 说明事项在显示后变了（退出 6；§4.10 写的是重新获取后再问一次，这里没有做，请重新运行），403 `agent_surface` 说明这是 agent 桌面的终端并附上证据（退出 4）；本进程带 `no_new_privs`、或证据说的是 `no_new_privs` 时，改为说明当前 shell 带着这个标志、
+  常见原因（同 `doctor` 的 `approval_no_new_privs`）以及换一个不带它的 shell 来批准（退出 4）。
+- 设置了 `ANDROMEDA_SESSION` 时 `approve` 不运行（退出 4，什么都不发）。
+- 测试：[`tests/approvals.rs`](../../../crates/andromeda-cli/tests/approvals.rs)，脚本化守护进程 + 伪终端：
+  - 列表与 `show`：列表转义；`show` 的次序与短 ID；
+  - 批准：确认码批准与回传内容；详情在终端（stderr）上、在确认码之前，stdout 只有结果；输错与提前键入；
+  - 拒绝：交互式拒绝（回车拒绝，Ctrl-D 取消且不发送）；
+  - 无终端与不发送：无终端时要求完整 ID 与摘要；五种不发送的情形（动作被改过、摘要不符、已不待定、范围未提供、harness 上下文）；变更只拒不批；
+  - 守护进程的拒绝：`revision_conflict`、`agent_surface`、`approval_digest_mismatch`（退出 6）、503 `stopped`（退出 9）；
+  - `--watch`：长轮询；数量不变、只换了 ID 时也响铃；同一 `rev` 立即返回时与守护进程不应答（重启）时都不会紧密循环；
+  - 对抗性：“摘要绑定的每个字段都显示”（环境变量、写入根、各项 limit、工具、会话授权、不认识的字段、转义）；“来源未报告”；`show` 对 cwd、污点引用、原因、参数里的控制字符与双向标记的转义与加引号、未列出的来源数、没有 `session` 范围时不列会话授权。
+- 尚未（#280 评审的 NOTE）：`surface` 固定为 `cli`（打包进 macOS 应用时 broker 只收 `macos`，v0.3）；确认码没有 bracketed paste 的取消（F04 §6.2.1，`resume` 同样）；
+  `list` 不带 `--watch` 时只取守护进程缺省的 50 条，不跟 `next_before_rev` 翻页；`--watch` 在守护进程不在时静默重试；
+  值的长度没有上限：一个很大的环境变量值会把污点、工具、程序几行滚出屏幕（截断会藏起绑定的内容，所以没有截断），可以考虑在提示旁再给一行动作摘要。
+- 尚未：`andromedad` 的 `/v2/approvals` 路由随 T04-10 第 2 部分（Track A，#273 之后）；在那之前对真守护进程得到 404（退出 7）。
 
 #### 4.6.4 `gen`、`harness`、`change`
 
@@ -492,7 +536,7 @@ andromeda usage [--by provider|model|session|day] [--since <TIME>] [--session <I
 andromeda audit tail [-n <N>] [-f]
 andromeda audit query [--since <TIME>] [--until <TIME>] [--kind <GLOB>]… [--principal <P>]
                       [--session <ID>] [--call <ID>] [--change <ID>] [--generation <N>]
-                      [--after-seq <N>] [--limit <N>] [--reverse]
+                      [--after-seq <N> | --before-seq <N>] [--limit <N>] [--reverse]
 andromeda audit verify [--from-seq <N>] [--to-seq <N>] [--file <PATH>]
 andromeda audit export <PATH|-> [--format ndjson|csv] [--since <TIME>] [--until <TIME>] [--kind <GLOB>]…
 ```
@@ -512,6 +556,24 @@ $ andromeda audit verify
   ✔ 序号连续   ✔ 哈希链完整   ✔ 链尾与守护进程一致
 通过
 ```
+
+现状（T10-11 的 `audit tail|query`，[`cmd/audit.rs`](../../../crates/andromeda-cli/src/cmd/audit.rs)；`verify`、`export` 属于 T10-14，`usage` 另提）：
+
+- 请求按 F06 §3.4 的对照表：`tail -n N`（默认 20，1–1000）不带游标、`limit=N`，倒过来打印，最新的在最后；`tail -f` 从应答的 `tail_seq` 起循环 `after_seq=n`，
+  长轮询 25 秒，`n` 取 `next.after_seq`（没有时取本批最大的 `seq`）。连不上或连接在应答前关闭（守护进程重启）当作无变化，按 1、2、5、此后每 10 秒退避重试，`after_seq` 不变，
+  所以不漏记录（测试里守护进程丢掉一次长轮询，重试仍带原来的 `after_seq`）；其他错误照常退出。
+- `query` 不带游标时按守护进程的降序打印；`--before-seq N` 接着降序翻页（#261 评审后新增）；`--after-seq N` 升序；`--reverse` 发 `after_seq=0`；三者两两互斥。
+  每个过滤值都百分号编码进查询串（`--principal 'x&limit=1000'` 加不出参数）。`--session`、`--call`、`--change` 按 F06 §3.4 精确匹配，所以只收完整的 36 字符 ID（大小写不限，发送小写）；
+  列表里显示的 8 个字符是用法错误并说明要完整 ID（`--json` 里有），不会悄悄查不到（#261 评审后）。
+  `--since`、`--until` 接受 RFC 3339 或 `30s`、`15m`、`2h`、`3d`（多了秒），一律换算成 UTC 的 RFC 3339 再发；RFC 3339 的小数秒保留（`until` 不含端点，丢掉会漏记录）；
+  单位按字符切分，`15分` 是用法错误而不是崩溃（#261 评审后）。只取一页，翻页按 #226 定稿的 `next`：
+  升序时 `next.after_seq` 是读到的最后一条（不论是否匹配），所以只在整页（`--limit`，缺省 100）或 `scanned_limit_hit` 时提示用它继续；
+  降序时 `next.before_seq` 只在可能还有更多时出现，提示用 `--before-seq` 继续；提示都写“可能还有”并提醒保持同样的过滤条件。`scanned_limit_hit` 另有提示；`next` 为 `null` 时不给游标。
+  没有匹配时 stdout 为空并提示。提示受 `-q` 压制。`tail -f` 的一次轮询立即返回且没有记录时，至少隔 1 秒再问（守护进程不理 `wait_seconds` 时不至于空转）。
+- 每条一行：序号、时间、主体、事件、调用（没有时为会话，再没有为变更）的前 8 位、摘要；有 `data.effect` 时接在摘要后面（`→ allow`）。时间写成 `2026-12-03 15:21:07Z`：
+  比上面示例多了日期（审计跨天，§4.4 第 5 条），比 §4.4 的 `HH:MM UTC` 多了秒。每个字段先过 `sanitize_line`，摘要里的转义序列显示为 `\x1b`。
+- `--json`：`query` 与不跟随的 `tail` 原样输出响应体；`tail -f` 输出 NDJSON，每行一条记录。
+- 尚未：`andromedad` 的路由还没有接上 `/v2/audit`，对真守护进程今天得到 404（退出 7）。
 
 #### 4.6.6 `services`、`stop`、`resume`、`session`
 
@@ -886,7 +948,7 @@ TUI 放在 cargo feature `console` 之后（默认开启），空间敏感的平
         └─ 拿不到 → andromedad 进程还在但不应答：打印 pid 文件里的 PID，提示先停掉它。不提供强行继续的开关
 ```
 
-直接模式以 root 取得状态卷锁，再以内核账户读写状态卷（`kernel/` 是 `0700 andromeda`，root 在内核账户控制的目录里按路径操作会被链接引走；只有 `fix-perms` 与 `factory-reset` 以 root 经描述符操作，见下面的现状）。它链接 T03 与 T08 的离线接口，不重新实现存储格式。
+直接模式以 root 取得状态卷锁，再以内核账户读写状态卷（`kernel/` 是 `0700 andromeda`，root 在内核账户控制的目录里按路径操作会被链接引走；只有 `fix-perms` 与 `factory-reset --level all` 以 root 经描述符操作，见下面的现状）。能力存储上的步骤（`rollback`、`reset-routes`、`factory-reset --level harness|lisa`）在一个先设好补充组再降为内核账户的线程上运行，补充组只有 `harness` 账户的组（`VolumeLock::as_owner_with_groups`），因为对齐与清理 LISA 树要改组、删 `lisa` 的文件；T08 的离线入口以 root 调用会失败即拒绝。它链接 T03 与 T08 的离线接口，不重新实现存储格式。
 
 ```text
 # andromeda rescue
@@ -914,7 +976,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 |---|---|---|---|
 | `rescue status [--json]` | 读 `VERSION`、`generations/{current,good}`、`kernel/stopped` 与 `kernel/stopped.resuming`（任一存在即为紧急停止）、安全模式标记、`kernel/` 权限、磁盘余量、日志尾部、最后 20 条审计；运行 `andromedad --check` | 读各 GET 端点 | 否 |
 | `rescue rollback (--last-good \| --to <N>)` | T08 离线回滚：生成来源为 `rollback` 的新代际、物化、对齐 LISA 域、切换指针。**不跑验证，不动软件包**，留待下次启动 | `POST /v2/generations/rollback` | 是 |
-| `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更并应用 | 是 |
+| `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更并应用（**待实现**，负责 Track C，T10-17 后续：目前在线时拒绝、退出 6，见第三部分现状） | 是 |
 | `rescue fix-perms [--dry-run]` | 按 [00 §3.3](./00-conventions.md) 的表逐项比对 `kernel/` 的属主与权限，先列出将要做的修改，确认后执行（现状见下） | 不适用（守护进程在跑说明权限没问题） | 是 |
 | `rescue audit-verify` | 直接读 `kernel/audit/` 校验（F06 §3.5） | 等同 `audit verify` | 否 |
 | `rescue clear-stop` | 删除 `kernel/stopped` 与 `kernel/stopped.resuming`（两者都在或只剩一个都删；中途断开时重跑即可） | `POST /v2/resume` | 是 |
@@ -936,7 +998,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 
 **现状（T10-17 第一部分，[`cmd/rescue/`](../../../crates/andromeda-cli/src/cmd/rescue/mod.rs)，依赖 T03-15 的 `audit_offline`）**：
 - **已有的步骤**：`rescue status [--json]`、`rescue audit-verify`、`rescue clear-stop [--without-audit]`、`rescue clear-safe-mode [--without-audit]`；不带子命令等于 `status`。
-  `fix-perms`、`restore-backup` 与 `factory-reset` 见下面第二部分；`rollback`、`reset-routes`、直接模式的 `factory-reset --level harness|lisa`（等 T08 的离线入口）与交互菜单随后续部分。
+  `fix-perms`、`restore-backup` 与 `factory-reset` 见下面第二部分，`rollback`、`reset-routes` 与直接模式的 `factory-reset --level harness|lisa` 见第三部分；交互菜单随后续部分。
 - **模式判定**按上面的顺序：
   - 不是 root 时只有经 socket 的 `status`；守护进程不应答时也拒绝（退出 4）。
   - `GET /v2/health` 2 秒内有应答 → 在线模式：`status` 显示健康状态的一行，`clear-stop` 即 `andromeda resume`，
@@ -1052,11 +1114,11 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
     随后从卷根的描述符以不跟随链接的方式打开 `workspace` 清空，链接保留。**从不按路径解析**：`$ANDROMEDA_HOME` 属内核账户，它能把 `workspace` 换成指向 `/etc` 的链接（#342 复审）；
     指向别处的链接、被换掉的 `$ANDROMEDA_HOME/workspace`、别人可能放的链接、另设 `cache/` 处的链接（属 root 的也一样）都不跟随，列为留下并附原因；这些原因在确认提示之前就列出。
     `rescue.invoked` 的 `args.delete` 与屏幕上列出的是找到的真正位置。Linux 以外没有挂载信息可依，root 运行 `all` 时以 `ResetNeedsLinux` 拒绝（FreeBSD 的做法由 T15 提供）。卷内的链接（`harness`、被换成链接的 `lisa/`）删掉链接本身，从不碰它指向的东西。
-- **`harness`**：在线时 `[y/N]`（或 `--yes`）后 `POST /v2/generations/rollback {"to": 1}`（守护进程还没有这条路由时回 404，说明后退出 7，`ResetRollbackNotServed`）；直接模式与 **`lisa`**（只在直接模式）等 T08 的离线入口（Track B：`rollback_leaving_packages`、`clear_untracked_lisa`），
-  在那之前以 `ResetDirectPending` 拒绝、什么都不改。在线时 `lisa` 与 `all` 退出 6。`--keep-workspace` 与 `all` 以外的级别同用时提示后忽略。
+- **`harness`**：在线时 `[y/N]`（或 `--yes`）后 `POST /v2/generations/rollback {"to": 1}`（守护进程还没有这条路由时回 404，说明后退出 7，`ResetRollbackNotServed`）；直接模式是回滚到第 1 代，**`lisa`** 只在直接模式，两者见第三部分。
+  在线时 `lisa` 与 `all` 退出 6。`--keep-workspace` 与 `all` 以外的级别同用时提示后忽略。
 - **测试**（`tests/rescue.rs`）：`factory_reset_all_leaves_the_audit_log_and_version`（无终端要 `--yes`；先审计再清空；只剩审计、`.lock`、`VERSION` 与 `rescue.log`；链仍通过；重跑删除 0 项）、
   `factory_reset_keeps_the_workspace_and_never_follows_a_link`（`--keep-workspace`；`generations/` 与 `logs/` 里指向卷外的链接被删除而目标不动）、
-  `factory_reset_levels_where_they_can_run`（直接模式的 `harness`、`lisa` 拒绝；在线 `all` 退出 6，`harness` 发出请求体为 `{"to":1}` 的回滚）、
+  `factory_reset_levels_online`（在线 `all` 退出 6，`harness` 发出请求体为 `{"to":1}` 的回滚）、
   `factory_reset_empties_the_real_workspace_behind_its_link`（单卷布局：真正的工作区连同 `.home/` 与点文件清空，链接保留）、
   `factory_reset_trusts_nothing_it_meets`（审计写不进去时拒绝；`kernel/x/audit` 不算保留的 `kernel/audit`；换成链接的 `lisa` 删链接不删目标；FIFO 与 socket 不打开就删）、
   `factory_reset_follows_the_workspace_link_only_to_its_place`（指向别处的链接、被换成指向 `/etc` 的 `$ANDROMEDA_HOME/workspace` 都留下、退出 1，目标原样，其余照清、`kernel/` 最后）、
@@ -1064,6 +1126,45 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   `factory_reset_without_audit_keeps_its_record`（审计拒绝时 `--without-audit` 照做，记录写进保留的 `logs/rescue.log`）、
   `factory_reset_harness_online_needs_the_rollback_route`（在线遇 404 什么都不改，退出 7）；单元测试 `a_mount_point_is_known_or_unknown_never_guessed`、`a_directory_nothing_can_place_is_left`（说不清是不是挂载点的目录不进入、留下）、
   `factory_reset_leaves_a_bind_mount_alone`（同一文件系统上的绑定挂载不进入、列为留下、退出 1，挂载的目录原样；需要 root 与 `CAP_SYS_ADMIN`，由 `run-root-tests-docker.sh` 的 `ANDROMEDA_DOCKER_SYS_ADMIN=1` 作业运行；把挂载判断换成“永远不是”时它失败）。
+
+**现状（T10-17 第三部分，[`cmd/rescue/store.rs`](../../../crates/andromeda-cli/src/cmd/rescue/store.rs)，依赖 T08 的 `apply::rescue`）**：能力存储上的步骤。
+- **命令**：`rescue rollback (--last-good | --to <N>)`（两者恰好给一个，`--to` 至少为 1）、`rescue reset-routes`，以及直接模式的 `factory-reset --level harness`（回滚到第 1 代）与 `--level lisa`；都可加 `--without-audit`。
+- **直接模式**：先以 root 不跟随链接读出 `kernel/` 与 `LISA_HOME` 的组，此后都在以内核账户、补充组只有 `LISA_HOME` 的组的线程上进行（见上）。
+  - 先列出将要做的并确认：`rollback` 与 `reset-routes` 是 `[y/N]`（提示里给出当前代际与目标），`harness` 同在线，`lisa` 要输入 `lisa`（提示里给出保留的受跟踪路径数）；没有终端时需要 `--yes`（退出 6）。
+    `--last-good` 读 `generations/good`，没有时退出 6，什么都不做，连 `rescue.invoked` 也不写；`--to N` 的代际不存在（从未生成或已清理）时同样在提示与审计之前拒绝，退出 7。目标在确认前读一次，之后用的就是它。
+  - 然后 `rescue.invoked`（`action` 为 `rollback`、`reset_routes` 或 `factory_reset`，`args` 带 `to` 或 `level`），规则同其他步骤。
+  - 再调用 T08 的离线入口：`rollback_leaving_packages`、`reset_routes`、`clear_untracked_lisa`。回滚遇到 LISA 在流水线外改过的文件（`drift_pending`）时，先 `scan`，
+    按 T08 §4.9 的顺序**先**把受保护的内容 `revert` 回去，每个路径记一条 `drift.reverted`（`path`、`found` 只记类型、权限位、大小与名称数，从不记内容；`restored`、`metadata_only`、`reason`）；
+    还原不了的路径同样每个记一条 `drift.reverted`（`restored: false`、`error`、`code`），然后停下、说出来、退出 1，**不再采纳**（先采纳再还原失败，会让一个有污点的漂移代际成为当前，#373 评审）；没有剩下时再把自由的技能文本 `adopt` 进来（标记有污点：是 LISA 写的），记 `drift.adopted` 后确认它的日志；然后再回滚一次（只再一次）。
+    **直接模式丢掉植入的内容**：在线时被还原的受保护内容会包成一个待定变更（T08 §4.9），直接模式没有变更服务，`drift.reverted` 只记它的类型、权限位、大小与名称数，内容本身不再留下。
+  - 新代际先记审计（回滚记 `generation.rolled_back`，`data` 带 `to`、`previous`、`packages_left: null`（之前的软件包步骤装了什么留着，直接模式说不出，记 `null` 而不是“没有”，与 `andromedad` 一致）、`verified: false`；
+    `reset-routes` 记 `generation.activated`，`reason` 为 `rescue_reset_routes`、`verified: false`；主体 `operator`），**再**确认它的日志。
+    记录写不进去时日志留着、退出 1：存储不接受别的生效，`andromedad` 下次启动时补记（标为 `recovered`）。
+  - **`--level lisa`**：T08 的 `clear_untracked_lisa` 以内核账户删掉它能删的；`lisa` 自己的目录（`memory/`、`soul/`、`sessions/`、`tasks/`，属 `lisa`、对内核账户关闭）它删不了，就在所在目录里改名为 `.andromeda-removing-aside-*`。
+    rescue 随后以 root、只经描述符删掉这些（与 `all` 的删除相同：不跟随链接、不进入别的文件系统或挂载点），只在 `LISA_HOME` 本身、`skills/`、`plugins/` 与通向受跟踪路径的那些目录里找（只有它们属内核账户，挪开的东西只可能在那里），逐级从 `LISA_HOME` 的描述符不跟随链接地打开；
+    打不开的（不存在的除外：链接、不是目录、关闭的）列为留下并附原因，不当作没有。
+    删不掉的逐条说出“没有删除”与原因、退出 1，不报“已删除”（#373 评审，ADR 0007）；重跑会再删一次留下的。
+  - 结果：没有可回滚、没有可重置的（`nothing_to_roll_back`、`nothing_to_reset`）照实说、退出 0；中断的生效（`recovery_pending`）不在这里恢复，说明先启动一次 `andromedad`、什么都不改
+    （`andromedad` 第 8 步恢复不了的日志在这里也是死路：要等 T08 给出不靠守护进程的恢复）；其余拒绝说出 T08 的错误码。
+    生成新代际的步骤最后说明没有跑软件包步骤、也没有验证，下次启动同样不验证（T08 §4.10 尚未覆盖的一项），起来后用 `andromeda doctor` 检查；`kernel/safe-mode` 还在时另说一句：安全模式仍开着，确认后用 `rescue clear-safe-mode` 清除（回滚不结束安全模式，F07 §3.3）。
+- **在线模式**：`rollback` 先 `GET /v2/generations?limit=1` 取 `current` 与 `good`（`--last-good` 用后者），`[y/N]` 后 `POST /v2/generations/rollback {"to": N}`，由守护进程照常验证；
+  404 按错误码区分：`generation_unknown` 说没有这个代际，其余说守护进程还没有这条路由，都什么都不改、退出 7。
+  `reset-routes` 在线时**目前**拒绝（退出 6）：应提交等价的变更（`andromeda change propose`），或停掉守护进程再做；在线提交并应用、经 `model.route` 验证（F07 §3.4、F07-A7）是待实现项，负责 Track C。
+- **测试**（`tests/rescue.rs`，在真实的能力存储上：出厂层、按 T11 预检布置的 `LISA_HOME`、第 1 代，再经 T08 的提议与生效得到第 2、3 代）：
+  `rollback_activates_an_earlier_generation_recorded_first`（先 `rescue.invoked` 后 `generation.rolled_back`；第 4 代的视图等于第 1 代；日志已确认；链仍通过；再跑一次没有可回滚的）、
+  `rollback_last_good_and_its_refusals`（没有 `good` 时退出 6、不写审计；缺目标、`--to 0`、两者同给都是用法错误；`--last-good` 回到第 2 代的内容）、
+  `an_unrecorded_activation_leaves_its_journal`（审计日志对内核账户关闭时新代际生效、日志留着、退出 1，`rescue.invoked` 进了 `rescue.log`）、
+  `reset_routes_puts_the_factory_routes_back`（模型文件回到出厂层，其余保留；`generation.activated`；再跑没有可重置的；在线退出 6）、
+  `factory_reset_harness_and_lisa_in_direct_mode`（无终端无 `--yes` 拒绝；`lisa` 删掉未跟踪的 `memory/`、保留受跟踪的技能，`--keep-workspace` 提示后忽略；`harness` 回到第 1 代）、
+  `a_rollback_over_drifted_skill_text_takes_it_in_first`（`drift.adopted` 的代际标记有污点，然后回滚）、
+  `a_rollback_over_changed_protected_content_puts_it_back_first`（`drift.reverted`，LISA 改的 `mcp.json` 不会留下）、
+  `rollback_online_posts_the_target`（`--last-good` 取 `good`，请求体 `{"to": 15}`）、
+  `rollback_online_tells_an_unknown_generation_from_a_missing_route`（404 的 `generation_unknown` 与其他 404 各自的说明）、
+  `rollback_to_an_unknown_generation_is_refused_first`（退出 7，不写审计）、`a_rollback_says_when_safe_mode_stays_on`、
+  `factory_reset_lisa_says_what_it_could_not_remove`（非 root：关闭的目录留下、被点名、退出 1，不报“已删除”）；只在 root 下运行的
+  `as_root_factory_reset_lisa_removes_lisas_own_directories`（属另一个 uid、`0700` 的 `memory/`、`soul/` 删掉，不留任何 `.andromeda-removing-*`，重跑删除 0 项）与
+  `as_root_the_harness_group_must_be_the_kernel_accounts`（`LISA_HOME` 属内核账户不在的组 100 时，什么都不做就拒绝，连 `rescue.invoked` 也不写）。
+  以 root 运行时（`run-root-tests-docker.sh`）状态卷属 `nobody`，同样的测试走真正的降权与补充组。
 
 ### 4.9 消息目录
 
@@ -1079,7 +1180,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 守护进程不可达、连接失败、超时、传输中断、无应答、流中断、版本不符、应答不可读、请求无法构造这些本地失败也走目录（`failure::local_message`）；
     `ClientError` 的 `Display` 仍是英文，只给 `gate`（写给模型的固定英文，T11 §4.5.3）与日志用。
   - T10-4 评审后：消息里让用户运行的命令一律写在反引号里；测试从两种语言的全部样例里取出每个 `andromeda <命令>`，对照 clap 的命令树，
-    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `approvals` T10-12、`rescue` T10-17、`usage` T10-11、`setup` T10-5），
+    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `rescue` T10-17、`usage` T10-11、`setup` T10-5），
     命令落地时测试会要求把它从列表里删掉；`approval_required` 的说明改为 `andromeda approvals list`（T10 §4.6.3 的合法形式）。
   - golden 框架：`crates/andromeda-cli/golden/`，`UPDATE_GOLDEN=1` 时重写（`src/golden.rs`）；两种语言的全部消息各锁定为一个文件，每个变体与其中每个分支至少一个样例
     （变体名由一个穷尽匹配给出，缺样例时测试点名）；版本号在 golden 里写作 `<version>`。

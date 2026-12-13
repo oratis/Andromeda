@@ -54,6 +54,9 @@ pub struct IssueRequest<'a> {
     pub not_after: Option<DateTime<Utc>>,
     /// `Approval` and `Operator` grants kept by a re-issue.
     pub carry_grants: &'a [Grant],
+    /// The envelope a re-issue replaces (T03 §4.9.3): its grants for the
+    /// same resources keep their IDs, and a subagent keeps its budgets.
+    pub replaces: Option<&'a Envelope>,
     pub now: DateTime<Utc>,
 }
 
@@ -114,6 +117,24 @@ pub struct ApprovalRequest {
     /// person's words (F04 §3.3; T02 `ConfirmKey::describe`): empty when it
     /// asks every time.
     pub confirms: Vec<String>,
+    /// The kernel's account of why (F04 §5.1 `details`).
+    pub details: CallDetails,
+}
+
+/// Why a call is asked, all from typed kernel data (F04 §5.1 `details`):
+/// nothing here is the harness's words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallDetails {
+    /// T02's reasons, codes and texts, in order.
+    pub reasons: Vec<andromeda_core::Reason>,
+    /// Where the session's taint came from: the sources it kept.
+    pub taint_sources: Vec<andromeda_core::TaintSource>,
+    /// How many more sources tainted the session than it kept (a session
+    /// keeps at most 64, T01 `TaintState`): never silently left out, as
+    /// the newest are the ones dropped (#298 review, ADR 0007).
+    pub taint_dropped: u64,
+    pub session_origin: andromeda_core::SessionOrigin,
+    pub envelope_mode: andromeda_core::PermissionMode,
 }
 
 /// A boxed future, for the async methods of the ports.
@@ -148,6 +169,16 @@ pub trait ApprovalPort: Send + Sync + 'static {
     /// # Errors
     /// The broker cannot record it now.
     fn consume(&self, id: ApprovalId) -> PortFuture<'_, Result<(), String>>;
+
+    /// `session` is closed: its items still waiting or approved and unused
+    /// are cancelled (F04 §5.2 `session_closed`). Called after the close is
+    /// on record; a failure is logged, and the next minute's maintenance
+    /// (or the next start) catches up. No default: a broker that forgot it
+    /// would cancel nothing, silently (#298 review).
+    ///
+    /// # Errors
+    /// The broker cannot record it now.
+    fn session_closed(&self, session: SessionId) -> PortFuture<'_, Result<(), String>>;
 }
 
 /// The stored secret values (T05 `SecretStore::scan`): the harness's text

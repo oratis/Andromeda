@@ -85,6 +85,9 @@ impl Home {
         let factory = dir.0.join("lib/defaults/harness");
         fs::create_dir_all(&factory).unwrap();
         fs::write(factory.join("harness.toml"), "schema = 1\n").unwrap();
+        // An install ships the factory's system skills (none here): without
+        // the directory every scan refuses (`system_skills_missing`).
+        fs::create_dir_all(dir.0.join("lib/defaults/lisa-plugin/system-skills")).unwrap();
         let view = Layout {
             factory_harness: factory,
             factory_lisa: dir.0.join("lib/defaults/lisa-plugin"),
