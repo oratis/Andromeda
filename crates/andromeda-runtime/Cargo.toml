@@ -39,5 +39,10 @@ fault-injection = []
 andromeda-runtime = { workspace = true, features = ["fault-injection"] }
 tempfile = "3.20.0"
 
+# T03-13: the T03 §4.12 budget, run by the M0 measurement workflow.
+[[bench]]
+name = "runtime"
+harness = false
+
 [lints]
 workspace = true
