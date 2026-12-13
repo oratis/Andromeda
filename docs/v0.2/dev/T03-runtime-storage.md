@@ -745,6 +745,34 @@ pub enum SessionError {
 `AuditLog::open_offline(home)`、`OfflineAudit::append(ev)`（每条同步 fsync）、`verify`、`quarantine_from(seq)`；`SessionStore::list_offline(home)`。
 `open_offline` 以非阻塞方式取 `kernel/.lock`，取不到（守护进程在运行）即返回 `StoreError::Io`（`WouldBlock`）。T10 rescue 写 `rescue.invoked` 用的就是 `OfflineAudit::append`，链保持连续。
 
+**现状（T03-15，含 #302 评审的修改）**：[`audit_offline.rs`](../../../crates/andromeda-runtime/src/audit_offline.rs)。与上文的出入：锁是单独的守卫 `VolumeLock`，日志在它之下打开：`OfflineAudit::open(&lock, settings, now)`（`Paths` 也从守卫来）；
+取锁失败是 `LockError`（`Held` 带持锁者写下的 PID，`Missing`，`Io`），不是 `StoreError::Io`；会话清单是函数 `audit_offline::list_sessions(paths)`，不是 `SessionStore` 的方法。
+- **锁**：`VolumeLock::take(paths)` 只取一次，持有到守卫释放（T10 §4.8 直接模式持锁直到退出）。rescue 在判断模式时取到它，之后把同一个守卫交给 `OfflineAudit::open`，不再为日志另开一次 `flock`（同一进程里第二次 `flock` 会被自己挡住）。
+  与守护进程启动第 3 步同一把锁（fs4 的 `flock`，非阻塞）：先不跟随链接地打开 `kernel/`，再在这个目录里不跟随链接地打开 `.lock`，必须是普通文件。被占用返回 `Held`，消息说是 andromedad 或另一个 rescue、`state export` 在运行；
+  不存在返回 `Missing`，从不创建（以 root 运行的工具会把它建成 root 的 0600 文件，内核账户的守护进程下次启动第 3 步就打不开，#319）。取到后像守护进程一样写入本进程的 PID（只写进内核账户自己、只有一个名字的文件），守护进程或下一个工具报出的就是真正的持有者，不是上一个守护进程留下、可能已被复用的 PID。
+- **以内核账户操作**：`kernel/` 下的目录都由内核账户控制（00 §3.3），root 在里面按路径操作，就会被它换上的链接引到别处（截断 root 的文件、往 root 的目录里移文件、把 root 的文件交给它）。所以对卷的一切操作都以 `kernel/` 的属主进行，不再事后按路径 `lchown`：
+  `VolumeLock::as_owner(f)` 在调用线程已是该账户时直接运行 `f`；调用线程是 root（rescue）时，在新线程上先降到该账户（setgroups、setresgid、setresuid，只改这一个线程，仅 Linux）再运行 `f`，调用线程仍是 root。
+  `OfflineAudit` 的每次调用都检查当前线程的有效 uid 是 `kernel/` 的属主，否则返回 `PermissionDenied`、不碰任何文件；`kernel/` 属于 root 时（守护进程从不以 root 运行）一律拒绝，先 `rescue fix-perms`。写出的文件因此本来就属于内核账户。rescue 的其他直接模式步骤同样应在 `as_owner` 里做（T10，Track C）。
+  要写 LISA 域文件的步骤（T08-11 的回滚、`reset-routes`、harness/lisa 的出厂重置，#339）用 `as_owner_with_groups(groups, f)`：
+  调用方只传配置的 harness 账户的组。只给内核账户所属的组：它自己的组，或 `/etc/group` 里列出它的组（00 §2.2 的 `lisa`、`andromeda-ws`；#343 评审）。
+  root 的新线程恰好设成这些附加组再降权（降权之后没有能力、回不到 root）；调用线程已是内核账户时不能改组，所列的组它必须已经有。不满足时 `PermissionDenied`、`f` 不运行。
+  组 0 一律不给；`kernel/` 的属组是 0 时 `as_owner` 与它都拒绝（降权后的线程会留着组 0），先 `rescue fix-perms`。
+- **打开**：按启动第 6 步打开审计：先截掉 `anchors.jsonl` 不完整的末行、补完中断的隔离或清理、修复残尾，再按 `settings.on_broken_chain` 处理断裂。修复的结果由 `recovery()`（截掉的残尾，对应 `daemon.started.data.recovered.audit_truncated_bytes`）与 `pruned_leftovers()` 给出：下次启动看到的已是干净的日志，由调用方记下（rescue 记进 `rescue.invoked` 的 `data`）。
+  默认 `refuse` 下链断裂返回 `ChainBroken`，断裂处的字节不动；但上面的崩溃修复这时可能已经做了，不是“不改任何文件”。只读定位用 `audit::verify_all`（不取锁，守护进程运行时也安全），`rescue audit-verify` 用的是它，不是 `open`。
+- **追加**：`append(event, ts)` 与在线写同一份记录（共用 `record_line`），每条同步 fsync，链保持连续；首次追加前删掉 `head.json`，下次启动走到真正的链尾。守护进程之后的启动照常续号。
+- **校验**：`verify()` 即 `verify_all`（只读）。
+- **隔离**：怎么隔离取决于谁能发现断裂（§4.4.3）。
+  - 打开就能发现的（当前段里 `head.json` 之后的部分，没有 `head.json` 时是整段；段交界；`head.json` 记得的记录已不在）：`refuse` 下拿不到句柄。以 `on_broken_chain = "quarantine"` 打开即隔离，隔离锚点先于任何移动写进 `anchors.jsonl`，状态为 `Quarantined { this_start: true }`。
+    断链没有可信的链尾，`rescue.invoked` 写不到隔离之前：按 T10 §4.8 属于“审计写不进去”，要 `--without-audit`（先写 `logs/rescue.log`），隔离后再把 `rescue.invoked` 作为新段的第一条追加。
+  - 只有全量校验发现的（已封存分段内部，当前段里 `head.json` 之前的部分）：`refuse` 下能打开，先追加 `rescue.invoked`，再以 `verify` 报出的 `first_bad_seq` 调 `quarantine_from`。当前段总在被移走之列，刚写的 `rescue.invoked` 随它进 `quarantine/<ts>/`（仍在盘上），隔离后再追加一条记下结果。
+  - `quarantine_from(seq)`（`rescue audit-verify --quarantine`，§10 第 8 条）：从坏记录所在分段起隔离；`seq` 恰是某段首条时连前一段一起（交界两侧都不可信）；
+    写隔离锚点、移入 `audit/quarantine/<ts>/`、在最后一条合格记录之后以不复用的序号开新段，与 `on_broken_chain = "quarantine"` 走同一段代码。`seq` 不在日志里时拒绝、什么都不移。
+  - 两种做法之后，守护进程下次启动都报 `Quarantined { this_start: false }`，姿态带 `audit_chain_broken`，直到全量校验通过。
+- **会话清单**：`list_sessions(paths)` 只读目录名，给出每个会话是打开、关闭还是已作为损坏隔开。
+  测试：`tests/audit_offline.rs`（锁只取一次、日志在它之下打开，被占用时报出持有者写下的 PID，取到后写入自己的 PID；锁文件不存在时拒绝且不创建；`.lock` 或 `kernel/` 是链接、`.lock` 不是普通文件时拒绝；离线追加接续链、守护进程随后启动链完整并续号；
+  残尾修复并报出；打开就能发现的断裂在 `refuse` 下报错且字节不变、以 `quarantine` 打开即隔离；已封存分段内部的断裂先写 `rescue.invoked` 再隔离、跨隔离验链、守护进程随后报 `Quarantined { this_start: false }`；段内与交界处的隔离、不复用序号；会话清单）。
+  以 root 运行时（Linux 容器）所有测试都按 rescue 的方式走：卷属于内核账户（4242:4343），root 取锁，在降权的线程上操作。CI 经 `tests/ci/run-root-tests.sh` 以 root 跑这组测试（#302 评审）。只在 root 下跑的四个：写出的一切归内核账户；root 自己打开日志被拒且不改任何东西，`kernel/` 属于 root 时谁都被拒；当前段换成指向 root 文件的链接时什么都碰不到；`quarantine/` 换成指向 root 目录的链接时什么都移不进去、属主不变。
+
 ### 4.8 HTTP 接口
 
 主体与路径以 [00 §4.3](./00-conventions.md) 为准；中间件（识别主体、403、紧急停止 503、请求体 1 MiB 上限）在 T04。下面只写请求体、响应体和本模块产生的错误。
@@ -900,7 +928,7 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 - **升序的页**：读到末尾时 `next` 给出读过的最后一条（匹配与否都算），带过滤条件的跟随者因此不会反复读同一批不匹配的记录（#226 评审阻塞 2）。
 - **新→旧的游标超过链尾**：`before_seq` 封顶到链尾 + 1，从链尾开始分页；不封顶时扫描窗口落在所有记录之上，整段被当作已扫过而悄悄跳过（#226 复审次要 1）。
 - **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`）。会话服务只有这一步要用：`query` 接受 `Option<&SessionService>`，
-  会话服务还没启动时 harness 得到 503 `storage_unavailable`，其余主体照常作答（Track C 的接线先接 operator）。
+  会话服务还没启动时 harness 得到 503 `storage_unavailable`，其余主体照常作答（`andromedad` 在第 10 步末尾建好会话服务后传入，见下面路由一段）。
   别人的、不存在的、损坏的、读不出的都是同一个 403，不透露会话是否存在（#226 评审次要 3：此前对损坏的会话不经归属检查就放行）；`data` 去掉 `uid`、`peer_pid`。
 - viewer 按 §4.4.4 的白名单（默认拒绝）脱敏。GET 这一半随本项落地，导出与其 CSV 仍随 T03-14。
 - **长轮询**：`AuditLog::wait_after(seq, deadline)` 等到链尾越过 `seq` 或到时，不轮询：写者每写完一批记录就递增一个 `watch` 计数（`Writer::written`），
@@ -940,6 +968,10 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
   `an_unreadable_line_ends_the_export_without_its_end_line`（已封存段末行换成非 JSON、只有 `seq`、校验不过、缺 LF、超长五种情形，NDJSON、CSV、带 `kinds` 都以错误结束、没有结束行）、
   `an_export_across_a_quarantine_does_not_claim_to_verify`；`audit_export.rs` 单元测试 `every_formula_lead_is_defused`（六种前导字符）、`the_reading_stops_when_the_receiver_goes`。
   并发导出的个数与客户端不读时的超时尚未设上限（只有 operator、host 能导出），留给 T04 的响应体接线。
+
+**现状（`andromedad` 接线，Track C，[`audit_api.rs`](../../../crates/andromeda-daemon/src/audit_api.rs)）**：两条路由已挂上端点表的两行，分别把调用者的主体与原始查询串、请求体交给上面的
+`audit_wire::query` 与 `audit_export::export`，按 `WireError` 的状态码、错误码、说明与 `details` 回答。导出按块流式输出，某块出错就在那里结束响应体（没有末行，客户端知道导出不完整）。
+查询把 `Booted.session_service.as_ref()` 交给 `audit_wire::query`：会话服务在第 10 步末尾建好，harness 只能读自己创建的会话（别的会话与不带 `session=` 都是同一个 403，测试 `operators_query_and_the_harness_reads_only_its_sessions`）；没有会话服务的内核里只有 harness 被拒（503 `storage_unavailable`），operator、host 与 viewer 照常得到应答。导出不需要会话服务。
 
 ### 4.9 关键流程
 
@@ -1118,7 +1150,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
   逐项试过并走遍卷上的文件。
   **局限**：整段替换只认得 T05 扫描器认得的写法，密钥被拆进两个字段或做了 URL 编码时发现不了（T05 扫描器的局限）。v1 `/v1/tasks` 已存的任务记录（计划里的动作与 `env`）
   不在本项范围内，既不脱敏也不迁移。**生产中已生效**（T04-4 第二部分）：`andromedad` 把 `SecretStore::scan` 的适配器 `StoredSecrets`
-  （[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs)）交给会话服务，扫的是 `/v2/secrets` 端点写的同一个实时密钥库；`NoSecrets` 只用于测试。
+  （[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs)）交给会话服务，扫的是 `/v2/secrets` 端点写的同一个实时密钥库，另加内核放在库外的密钥值（`lisa_web_token`，T05 §9 第 8 条，同样的写法）；`NoSecrets` 只用于测试。
   andromeda-daemon 的测试 `the_session_service_scans_with_the_stored_secrets` 锁定这一点（评审 #273）：经端点存下的密钥出现在 `client_ref` 里时创建以 400 拒绝、什么都不写，
   下次启动照旧；生产退回 `NoSecrets` 时它失败。
 - 每条记录一行：serde_json 会转义换行，测试断言序列化结果不含裸 `\n`，杜绝日志注入伪造记录。
