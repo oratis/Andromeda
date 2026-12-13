@@ -64,7 +64,7 @@
   "volume_schema": 1,
   "started_at": "2026-12-03T13:08:02Z", "uptime_seconds": 7980,
   "stopped": {"active": false, "since": null, "by": null},
-  "safe_mode": {"active": false, "since": null, "service": null},
+  "safe_mode": {"active": false, "since": null, "service": null, "needs_person": null},
   "generation": {"current": 17, "good": 15, "current_tainted": true},
   "approvals": {"pending": 2, "oldest_pending_age_seconds": 79},
   "posture": {"kind": "disposable", "boundary": "container", "principal_separation": "full",
@@ -83,6 +83,9 @@
   `escalated` 在还原或删除失败、视图修不好、扫描截断、出厂的系统技能缺失（`system_skills_missing`）时置位（`lisa` 启动前的 P4 遇到 `lisa_tree_unsafe` 也置位），`since` 是这一段升级里第一次的时间，之后失败的扫描不改它；
   **只有**一次看到全部、什么都没失败的扫描（定时扫描或 P4）清除它，待定的还原变更被批准、拒绝或撤回都不影响它（那是还原找到的内容的去留，不是树的状态）。
   扫描因其他原因跑不了（存储读不了、有未确认的应用日志）既不置位也不清除。所以原因还在就一直是 `degraded`，原因消失后下一次扫描（每 `[drift] scan_interval_seconds`）就清除，不会卡住，也不会在同一原因下来回跳。
+- 现状（T04-12，#336 review）：`safe_mode` 多一个 `needs_person`：安全模式要人回滚时（F07 §4.3，T08-11 的 `NeedsPerson`）为
+  `{"generation": 17, "to": 15, "why": "…"}`（从哪一代回到哪一代、T08-11 给人的说明），否则为 `null`。`why` 是自由文本，可能带路径，viewer 与 tool 得到 `null`（§3.7；按白名单逐字段构造，不是去掉字段）；`to` 已是当前代际时（`rescue rollback` 之后还没 `clear-safe-mode`）不再报这一项，安全模式本身保留，
+  这是"响应体对所有主体相同"唯一的例外。doctor 的 `services` 一项据此给出要执行的命令（T10）。
 - `audit.tail_seq`、`audit.tail_hash` 是内存中的链尾（T03 `AuditLog::tail`），供在线校验对比（§3.5）。
 
 ### 3.3 `GET /v2/services`

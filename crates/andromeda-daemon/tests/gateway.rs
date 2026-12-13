@@ -358,6 +358,61 @@ async fn the_kernel_serves_the_gateway_and_the_egress_proxy() {
     assert!(request.is_some() && request < stopping, "{kinds:?}");
 }
 
+/// A `deny_host` that a reload puts in force (T04-11) holds at the egress
+/// proxy step 10 built, for the next connection: the proxy decides with
+/// the kernel context's rules, not a copy taken at the start (#340
+/// review: a tightening would go unenforced until a restart).
+#[tokio::test]
+async fn a_reloaded_deny_host_holds_at_the_egress_proxy() {
+    use andromeda_daemon::reload::ReloadPorts as _;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let addr = kernel.model_gateway.addr;
+    let granted = kernel.model_gateway.egress_credentials.issue(
+        CredentialKind::Exec,
+        SpawnId::new(),
+        EgressGrant::Hosts(vec!["blocked.test".into()]),
+        addr,
+    );
+    // The next generation's view: the current policy and one more file.
+    let link = kernel.paths.harness_view();
+    let next = f.dir.path().join("next-view");
+    fs::create_dir_all(next.join("policy")).unwrap();
+    for entry in fs::read_dir(link.join("policy")).unwrap() {
+        let path = entry.unwrap().path();
+        fs::copy(&path, next.join("policy").join(path.file_name().unwrap())).unwrap();
+    }
+    fs::write(
+        next.join("policy/90-deny.toml"),
+        "schema = 1\n\n[[deny_host]]\nid = \"t04_11_deny\"\nhosts = [\"blocked.test\"]\n",
+    )
+    .unwrap();
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&next, &link).unwrap();
+    let parts = kernel.kernel_parts();
+    let generation = andromeda_core::GenerationId::new(2).unwrap();
+    parts.for_generation(generation).policy().await.unwrap();
+
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(kernel.serve(async {
+        let _ = stopped.await;
+    }));
+    wait_for(&f.control()).await;
+    let reply = exchange(
+        addr,
+        format!(
+            "CONNECT blocked.test:443 HTTP/1.1\r\nHost: blocked.test:443\r\n\
+             Proxy-Authorization: Basic {}\r\n\r\n",
+            basic(&granted.0)
+        ),
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    assert!(reply.contains("t04_11_deny"), "{reply}");
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+}
+
 /// `[gateway]` is checked at step 1, so `--check` and the start refuse
 /// what the gateway cannot run with (an unknown key, a zero limit).
 #[tokio::test]
