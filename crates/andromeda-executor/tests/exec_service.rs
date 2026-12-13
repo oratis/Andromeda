@@ -3630,3 +3630,56 @@ async fn an_operators_run_is_never_taken_for_a_tools() {
     assert_eq!(spawned.program, ENTRY);
     assert!(tools.asked.lock().unwrap().is_empty());
 }
+
+/// Egress wiring part 2 (coordinator's condition, 2026-12-13): LISA's own
+/// `harness-*` variables never reach an execution. Its environment is
+/// built from the request alone, never inherited from the caller, and a
+/// request naming any `*_PROXY` variable (LISA handing its credential on)
+/// is refused; the only proxy variables an execution gets are its own
+/// `exec-*` credential's.
+#[tokio::test]
+async fn lisas_proxy_variables_never_reach_an_execution() {
+    for name in ["HTTPS_PROXY", "http_proxy", "ALL_PROXY"] {
+        let w = world().await;
+        let mut action = execute(&w, "echo", &["hi"]);
+        if let Action::Execute { env, .. } = &mut action {
+            *env = EnvPolicy::Explicit {
+                vars: std::collections::BTreeMap::from([(
+                    name.to_owned(),
+                    "http://harness-x:secret@127.0.0.1:7780".to_owned(),
+                )]),
+            };
+        }
+        let refused = w
+            .service
+            .start(ExecOrigin::Operator, request(action, None))
+            .await
+            .err();
+        assert!(
+            matches!(&refused, Some(ExecError::BadRequest(why)) if why.contains(name)),
+            "{name}: {refused:?}"
+        );
+        assert!(w.backend.spawned.lock().unwrap().is_empty(), "{name}");
+    }
+    // Without a credential of its own, no proxy variable at all.
+    let w = world().await;
+    let mut stream = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &[]), None),
+        )
+        .await
+        .unwrap();
+    collect(&mut stream).await;
+    let spawned = w.backend.spawned.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        !spawned
+            .env
+            .keys()
+            .any(|k| !k.eq_ignore_ascii_case("NO_PROXY")
+                && k.to_ascii_uppercase().ends_with("_PROXY")),
+        "{:?}",
+        spawned.env
+    );
+}
