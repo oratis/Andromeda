@@ -165,9 +165,13 @@ pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Actio
         }
         from_row(tool, row, input, cwd)?
     } else {
+        // A tool the table does not list (a plugin, an executable skill, a
+        // newer builtin): Warden's reading of its name is the operation, so
+        // `purchase` and `credential` stay `human_only`; the service keeps
+        // the tool apart from every other (a grant names one service).
         vec![Action::ExternalCall {
-            service: "lisa".to_owned(),
-            operation: tool.to_owned(),
+            service: format!("lisa.{tool}"),
+            operation: super::warden::category(tool).to_owned(),
         }]
     };
     for action in &actions {
@@ -232,7 +236,12 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
             let action = input.get("action").and_then(Value::as_str).unwrap_or("");
             vec![Action::ExternalCall {
                 service: "github".to_owned(),
-                operation: if read_like(action) { "read" } else { "publish" }.to_owned(),
+                operation: if GITHUB_READS.contains(&action) {
+                    "read"
+                } else {
+                    "publish"
+                }
+                .to_owned(),
             }]
         }
         Kind::ExecuteProgram | Kind::Scheduled => vec![execute_program(row, tool, &folded()?)],
@@ -360,10 +369,20 @@ fn andromeda_mcp(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, R
     Ok(vec![action])
 }
 
+/// The `github` actions Warden counts as reads (`GITHUB_READ_ACTIONS`,
+/// `classify.ts`); any other action, an unknown one included, publishes.
+const GITHUB_READS: &[&str] = &[
+    "issue_list",
+    "issue_view",
+    "pr_view",
+    "run_list",
+    "run_view",
+    "release_list",
+];
+
 /// Third-party MCP tools: `mcp__<server>__<tool>` becomes
-/// `ExternalCall{service: "mcp.<server>", operation: <category>}`. The
-/// category follows the tool name, like Warden's name-based inference
-/// (`classify.ts`; the exact word list is to be verified, T11-14).
+/// `ExternalCall{service: "mcp.<server>", operation: <category>}`, the
+/// category Warden's name reading gives the tool ([`super::warden`]).
 fn other_mcp(rest: &str) -> Result<Vec<Action>, Refusal> {
     let (server, tool) = rest
         .split_once("__")
@@ -376,28 +395,8 @@ fn other_mcp(rest: &str) -> Result<Vec<Action>, Refusal> {
         })?;
     Ok(vec![Action::ExternalCall {
         service: format!("mcp.{server}"),
-        operation: if read_like(tool) { "read" } else { "write" }.to_owned(),
+        operation: super::warden::category(tool).to_owned(),
     }])
-}
-
-/// `get`, `get_x` and `getX` (and the other read verbs) read; anything else
-/// writes. The verb is compared without case; the camelCase boundary is
-/// checked on the original name.
-fn read_like(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        "get", "list", "read", "search", "fetch", "query", "describe", "show", "find", "view",
-        "status",
-    ]
-    .iter()
-    .any(|verb| {
-        lower == *verb
-            || lower.starts_with(&format!("{verb}_"))
-            || lower.starts_with(verb)
-                && name
-                    .get(verb.len()..)
-                    .is_some_and(|rest| rest.starts_with(char::is_uppercase))
-    })
 }
 
 fn limits(wall_seconds: u32) -> ExecLimits {
@@ -944,14 +943,23 @@ mod tests {
             .is_err()
         );
 
-        assert_eq!(
-            json_of(&actions("mcp__files__read_file", &json!({}), &cwd).unwrap()),
-            json!([{"kind": "external_call", "service": "mcp.files", "operation": "read"}])
-        );
-        assert_eq!(
-            json_of(&actions("mcp__slack__post_message", &json!({}), &cwd).unwrap()),
-            json!([{"kind": "external_call", "service": "mcp.slack", "operation": "write"}])
-        );
+        // Warden's categories, so T02's `human_only` operations are the ones
+        // Warden names (#344 review); without the annotations the gate never
+        // sees, a read-sounding name is a write, as Warden reads it.
+        for (tool, service, operation) in [
+            ("mcp__vault__read_secret", "mcp.vault", "credential"),
+            ("mcp__shop__checkout_cart", "mcp.shop", "purchase"),
+            ("mcp__mail__send_email", "mcp.mail", "send"),
+            ("mcp__slack__post_message", "mcp.slack", "publish"),
+            ("mcp__files__delete_file", "mcp.files", "delete"),
+            ("mcp__files__read_file", "mcp.files", "write"),
+        ] {
+            assert_eq!(
+                json_of(&actions(tool, &json!({}), &cwd).unwrap()),
+                json!([{"kind": "external_call", "service": service, "operation": operation}]),
+                "{tool}"
+            );
+        }
         assert!(actions("mcp__nodelimiter", &json!({}), &cwd).is_err());
     }
 
@@ -974,7 +982,13 @@ mod tests {
         }
         assert_eq!(
             json_of(&actions("brand_new_tool", &json!({}), &cwd).unwrap()),
-            json!([{"kind": "external_call", "service": "lisa", "operation": "brand_new_tool"}])
+            json!([{"kind": "external_call", "service": "lisa.brand_new_tool", "operation": "write"}])
+        );
+        // An unlisted tool whose name buys something is a purchase, so
+        // T02's `human_only` holds for it (#344 review).
+        assert_eq!(
+            json_of(&actions("checkout", &json!({}), &cwd).unwrap()),
+            json!([{"kind": "external_call", "service": "lisa.checkout", "operation": "purchase"}])
         );
         let mcp_list = json_of(&actions("mcp", &json!({"action": "list"}), &cwd).unwrap());
         assert_eq!(mcp_list[0]["kind"], "inspect");
@@ -1134,17 +1148,35 @@ mod tests {
         );
         assert_eq!(
             json_of(&actions("mcp__andromeda__delete_everything", &json!({}), &root).unwrap()),
-            json!([{"kind": "external_call", "service": "mcp.andromeda", "operation": "write"}])
+            json!([{"kind": "external_call", "service": "mcp.andromeda", "operation": "delete"}])
         );
     }
 
+    /// `github` reads only for Warden's six read actions (#344 review): a
+    /// read-sounding action outside them publishes, as Warden says.
     #[test]
-    fn camel_case_read_verbs_are_read() {
-        assert!(read_like("getUser"));
-        assert!(read_like("list_repos"));
-        assert!(read_like("SEARCH"));
-        assert!(!read_like("getaway"));
-        assert!(!read_like("delete_repo"));
+    fn github_reads_are_wardens_read_actions() {
+        let (_temp, cwd) = cwd();
+        for (action, operation) in [
+            ("issue_list", "read"),
+            ("release_list", "read"),
+            ("list_issues", "publish"),
+            ("create_release", "publish"),
+            ("", "publish"),
+        ] {
+            let translated = super::from_row(
+                "github",
+                row("github").unwrap(),
+                &json!({"action": action}),
+                &cwd,
+            )
+            .unwrap();
+            assert_eq!(
+                json_of(&translated),
+                json!([{"kind": "external_call", "service": "github", "operation": operation}]),
+                "{action:?}"
+            );
+        }
     }
 
     /// Every row has what its translation needs.
@@ -1182,13 +1214,10 @@ mod tests {
     }
 
     /// Rows whose translation is known not to fit their Warden category
-    /// yet, and why (Track C, T11 §4.6; #369 closes it). Each must still
-    /// fail, so closing the gap fails here until the row leaves this list.
-    const KNOWN_GAPS: [(&str, &str); 1] = [(
-        "github",
-        "read_like knows leading verbs only, so Warden's read actions \
-         (issue_list, issue_view, pr_view, run_list, run_view, release_list) become publish",
-    )];
+    /// yet, and why. Each must still fail, so closing a gap fails here
+    /// until the row leaves this list. Empty since #369: `github` reads for
+    /// Warden's six read actions.
+    const KNOWN_GAPS: [(&str, &str); 0] = [];
 
     /// T02 §4.13 and this table agree (#344 review): every row names one of
     /// Warden's categories, and what the gate translates the tool into is

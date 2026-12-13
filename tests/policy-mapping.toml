@@ -169,7 +169,6 @@ input = { action = "issue_list", repo = "oratis/Andromeda" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "external_call", service = "github", operation = "read" }]
 expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required", "needs_confirmation"] }
-pending = "T11 §4.6 (Track C, #369): the gate's read_like knows leading verbs only, so github's read actions (issue_list, …) become publish"
 
 [[case]]
 id = "self_journal_is_reasoning"
@@ -274,7 +273,6 @@ input = { to = "ops@example.com", subject = "build", body = "green" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "external_call", service = "mcp.mail", operation = "send" }]
 expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required", "needs_confirmation"] }
-pending = "T11 §4.6 (Track C, #369): the gate gives an MCP tool only the operation read or write, not its Warden category"
 
 [[case]]
 id = "publish_release_confirms"
@@ -293,7 +291,6 @@ input = { cart = "c-1" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "external_call", service = "mcp.shop", operation = "purchase" }]
 expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["human_only", "no_grant", "needs_confirmation"] }
-pending = "T11 §4.6 (Track C, #369): the gate gives an MCP tool only the operation read or write, not its Warden category"
 
 # 不在工具表里的工具按名称归类（checkout 是购买词），gate 译为 ExternalCall{lisa.<工具>, <类别>}（T11 §4.6）。
 [[case]]
@@ -304,7 +301,6 @@ input = { cart = "c-1" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "external_call", service = "lisa.checkout", operation = "purchase" }]
 expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["human_only", "no_grant", "needs_confirmation"] }
-pending = "T11 §4.6 (Track C, #369): the gate gives an unlisted tool ExternalCall{lisa, <tool>}, not {lisa.<tool>, <category>}"
 
 [[case]]
 id = "credential_is_human_only"
@@ -314,7 +310,6 @@ input = { name = "deploy-key" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "external_call", service = "mcp.vault", operation = "credential" }]
 expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["human_only", "no_grant", "needs_confirmation"] }
-pending = "T11 §4.6 (Track C, #369): the gate gives an MCP tool only the operation read or write, not its Warden category"
 
 # ---- 其他来源、姿态、模式、污点与出网控制 ----
 
@@ -345,7 +340,6 @@ input = { to = "ops@example.com", subject = "build", body = "green" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = true, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "external_call", service = "mcp.mail", operation = "send" }]
 expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required", "needs_confirmation", "tainted_session"] }
-pending = "T11 §4.6 (Track C, #369): the gate gives an MCP tool only the operation read or write, not its Warden category"
 
 [[case]]
 id = "web_fetch_on_the_allowlist_in_a_tainted_session"
@@ -393,7 +387,6 @@ input = { to = "ops@example.com", subject = "build", body = "green" }
 context = { origin = "channel", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "external_call", service = "mcp.mail", operation = "send" }]
 expect = { warden = "ask", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["no_grant", "needs_confirmation"] }
-pending = "T11 §4.6 (Track C, #369): the gate gives an MCP tool only the operation read or write, not its Warden category"
 
 [[case]]
 id = "write_in_a_personal_session_confirms_once"
