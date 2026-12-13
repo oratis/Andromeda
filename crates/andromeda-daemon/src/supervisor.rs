@@ -323,11 +323,87 @@ impl ServiceAudit for AuditLog {
     }
 }
 
-/// Builds the spawn request for a service (the boot sequence supplies one
-/// that knows the posture, the helper's capabilities and LISA's
-/// environment, T11).
+/// Why a spawn request could not be built for one attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestError {
+    /// Something the request needs is not there yet (the model gateway for
+    /// LISA's environment): retried at the longest backoff, not counted as
+    /// a crash, like an unreachable helper.
+    Unavailable(String),
+    /// The request would be wrong (an environment T11 refuses): a failed
+    /// attempt, counted toward the crash loop.
+    Refused(String),
+    /// It cannot succeed as things are installed (T11 §4.2.4 P1: not the
+    /// locked LISA or Node): `failed` at once with the reason, no retries,
+    /// until an operator restarts it. Not a crash loop, so not safe mode.
+    Fatal(String),
+}
+
+/// Builds the spawn request for each start of a service (the boot sequence
+/// supplies one that knows the posture and LISA's environment, T11, which
+/// is new for every start).
 pub trait ServiceRequests: Send + Sync + 'static {
-    fn request(&self, service: &ServiceManifest, spawn_id: SpawnId) -> SpawnRequest;
+    /// # Errors
+    /// The request cannot be built for this attempt.
+    fn request(
+        &self,
+        service: &ServiceManifest,
+        spawn_id: SpawnId,
+    ) -> BoxFut<'_, Result<SpawnRequest, RequestError>>;
+
+    /// An attempt of `service` ended, however (exited, stopped, failed, or
+    /// never spawned after its request was built): what the request issued
+    /// for it can go (T11 §4.2.2: LISA's gateway token is revoked when LISA
+    /// stops). Best effort, and called when nothing was issued too.
+    fn ended(&self, _service: &ServiceManifest) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+
+    /// Whether an emergency stop is in force now (T04 §4.9): an attempt
+    /// that ends meanwhile is the stop's doing, not a crash. Its
+    /// `kill_all{tool}` comes before the services are stopped, and it
+    /// reaches the generation's tool services too (#320 re-review).
+    fn stopping(&self) -> bool {
+        false
+    }
+}
+
+/// Why step 13 registers a service without starting it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parked {
+    /// Safe mode holds it (F07 §3.3): listed `failed`, started only by an
+    /// operator's restart.
+    Held,
+    /// An emergency stop is in force (T04 §4.9): listed `stopped`, started
+    /// by the resume.
+    Stopped,
+}
+
+/// [`ServiceStatus::detail`] of a service safe mode holds.
+pub const HELD_DETAIL: &str = "held by safe mode: an operator's restart starts it";
+/// How [`ServiceStatus::detail`] begins while a service waits for one it
+/// comes `after` (its state is `stopped` meanwhile).
+pub const WAITING_PREFIX: &str = "waiting for ";
+/// [`ServiceStatus::detail`] of a service parked by an emergency stop, or
+/// one whose attempt ended while a stop was in force.
+pub const STOPPED_DETAIL: &str = "an emergency stop is in force";
+/// How [`ServiceStatus::detail`] begins for a service the helper would not
+/// spawn because a `kill_all` blocked its account.
+pub const BLOCKED_PREFIX: &str = "blocked by an emergency stop: ";
+
+/// Whether an emergency stop's resume starts `status`'s service again: it
+/// runs or would run. Not when it failed; when stopped, only if it waits
+/// for a service it comes after (#314 re-review), or an emergency stop
+/// ended or blocked it (#320 re-review).
+#[must_use]
+pub fn resumable(status: &ServiceStatus) -> bool {
+    match status.state {
+        ServiceState::Failed => false,
+        ServiceState::Stopped => status.detail.as_deref().is_some_and(|d| {
+            d.starts_with(WAITING_PREFIX) || d == STOPPED_DETAIL || d.starts_with(BLOCKED_PREFIX)
+        }),
+        _ => true,
+    }
 }
 
 /// The plain request of T06 §4.3.4 for a service: `kind = service`,
@@ -348,7 +424,20 @@ pub struct BasicRequests {
 const SERVICE_WALL_SECONDS: u32 = 14_400;
 
 impl ServiceRequests for BasicRequests {
-    fn request(&self, service: &ServiceManifest, spawn_id: SpawnId) -> SpawnRequest {
+    fn request(
+        &self,
+        service: &ServiceManifest,
+        spawn_id: SpawnId,
+    ) -> BoxFut<'_, Result<SpawnRequest, RequestError>> {
+        let request = self.plain(service, spawn_id);
+        Box::pin(async move { Ok(request) })
+    }
+}
+
+impl BasicRequests {
+    /// The request T06 §4.3.4 describes for `service`.
+    #[must_use]
+    pub fn plain(&self, service: &ServiceManifest, spawn_id: SpawnId) -> SpawnRequest {
         let (account, default_profile) = match service.account {
             ServiceAccount::Harness => (Account::Harness, "service-lisa"),
             ServiceAccount::Tool => (Account::Tool, "desktop"),
@@ -457,8 +546,13 @@ pub struct ServiceStatus {
 }
 
 enum Command {
-    Restart,
+    /// Start it again now; the reason goes in `service.restarted`.
+    Restart(&'static str),
     Stop(oneshot::Sender<()>),
+    /// A parked service safe mode holds now: listed `failed` with
+    /// [`HELD_DETAIL`] (the resume, #314 re-review). Nothing for one that
+    /// runs.
+    Hold,
 }
 
 struct Shared {
@@ -470,6 +564,9 @@ struct Shared {
     commands: BTreeMap<String, mpsc::Sender<Command>>,
     order: Vec<String>,
     critical: broadcast::Sender<CriticalFailure>,
+    /// Made before any service task runs, so the first listener misses
+    /// nothing (#314 review).
+    first_critical: StdMutex<Option<broadcast::Receiver<CriticalFailure>>>,
     on_critical: Option<Arc<dyn OnCritical>>,
 }
 
@@ -505,6 +602,11 @@ struct Service {
     /// Why this service is never started (a probe that would read a
     /// kernel directory).
     refused: Option<String>,
+    /// Registered but not started until a restart.
+    parked: Option<Parked>,
+    /// The reason of the uncounted wait in progress: a wait audits
+    /// `service.restarted` once per reason, not every backoff (#320 review).
+    last_wait: Option<String>,
 }
 
 /// A run in which the program started.
@@ -535,9 +637,11 @@ enum End {
         ran: Option<Ran>,
         ack: oneshot::Sender<()>,
     },
-    Restart(Option<Ran>),
+    Restart(Option<Ran>, &'static str),
     /// An audit record could not be written; the program was stopped.
     AuditFailed(Option<Ran>),
+    /// The request can never succeed as installed ([`RequestError::Fatal`]).
+    Fatal(String),
 }
 
 /// What to do after an attempt.
@@ -576,6 +680,37 @@ impl Supervisor {
         logs_dir: &Path,
         on_critical: Option<Arc<dyn OnCritical>>,
     ) -> Result<Self, ManifestError> {
+        Self::start_parked(
+            services,
+            deployment_profile,
+            launch,
+            requests,
+            audit,
+            cfg,
+            logs_dir,
+            &BTreeMap::new(),
+            on_critical,
+        )
+    }
+
+    /// [`Supervisor::start`], with the services in `parked` registered but
+    /// not started (step 13: safe mode's held services, everything during
+    /// an emergency stop). A restart starts one.
+    ///
+    /// # Errors
+    /// As [`Supervisor::start`].
+    #[allow(clippy::too_many_arguments)] // `start`'s, and what is parked
+    pub fn start_parked(
+        services: Vec<ServiceManifest>,
+        deployment_profile: &str,
+        launch: &Arc<dyn Launch>,
+        requests: &Arc<dyn ServiceRequests>,
+        audit: &Arc<dyn ServiceAudit>,
+        cfg: &SupervisorConfig,
+        logs_dir: &Path,
+        parked: &BTreeMap<String, Parked>,
+        on_critical: Option<Arc<dyn OnCritical>>,
+    ) -> Result<Self, ManifestError> {
         // Validated as a whole, then filtered, so a dependency that only
         // exists under another profile is not an error here.
         start_order(&services)?;
@@ -591,7 +726,7 @@ impl Supervisor {
             .into_iter()
             .map(|s| (s.name.as_str().to_owned(), s))
             .collect();
-        let (critical, _) = broadcast::channel(16);
+        let (critical, first_critical) = broadcast::channel(16);
         let mut commands = BTreeMap::new();
         let mut receivers = BTreeMap::new();
         let mut states = BTreeMap::new();
@@ -613,6 +748,7 @@ impl Supervisor {
             commands,
             order: order.clone(),
             critical,
+            first_critical: StdMutex::new(Some(first_critical)),
             on_critical,
         });
         for name in &order {
@@ -640,6 +776,8 @@ impl Supervisor {
                 commands: receivers.remove(name).unwrap_or_else(|| unreachable!()),
                 shared: Arc::clone(&shared),
                 refused,
+                parked: parked.get(name.as_str()).copied(),
+                last_wait: None,
             };
             tokio::spawn(service.run());
         }
@@ -676,29 +814,91 @@ impl Supervisor {
     /// or blocked service with a fresh crash window). `None` for an unknown
     /// service.
     pub async fn restart(&self, name: &str) -> Option<ServiceState> {
+        self.restart_because(name, "operator").await
+    }
+
+    /// Start a service again now for `reason` (`service.restarted`'s
+    /// `reason`): `"operator"` for the API, `"posture_changed"` when new
+    /// personal mounts need new sandboxes (T06 §4.14).
+    pub async fn restart_because(&self, name: &str, reason: &'static str) -> Option<ServiceState> {
         let tx = self.shared.commands.get(name)?;
-        tx.send(Command::Restart).await.ok()?;
+        tx.send(Command::Restart(reason)).await.ok()?;
         Some(ServiceState::Starting)
     }
 
-    /// Stop every service, in reverse start order, each with its own stop
-    /// signal and grace period.
+    /// Stop every service at once, each with its own stop signal and grace
+    /// period: the emergency stop's (T04 §4.9). The slowest bounds the
+    /// whole, not their sum (#314 re-review: the stop hook has 60 s, and
+    /// `lisa`, started first, used to stop last). The daemon's own shutdown
+    /// keeps the order ([`Supervisor::shutdown`]).
     pub async fn stop_all(&self) {
+        let mut stopping: Vec<oneshot::Receiver<()>> = Vec::new();
         for name in self.shared.order.iter().rev() {
             if let Some(tx) = self.shared.commands.get(name) {
                 let (ack, done) = oneshot::channel();
                 if tx.send(Command::Stop(ack)).await.is_ok() {
-                    let _ = done.await;
+                    stopping.push(done);
                 }
             }
         }
+        for done in stopping {
+            let _ = done.await;
+        }
+    }
+
+    /// Stop every service in reverse start order, one after the other, each
+    /// with its own stop signal and grace period: the daemon's shutdown
+    /// (T04 §4.6). A service that comes `after` another does not lose it
+    /// during its own grace (#320 re-review).
+    ///
+    /// Within `limit` in all, since the sum of the graces can exceed what
+    /// init gives the daemon (T12 §4.6: 30 s after TERM, and
+    /// `daemon.stopping` comes after this). Past it, the services not yet
+    /// stopped are all asked at once and not waited for: when the daemon
+    /// exits, the helper kills what is left (their `on_disconnect` is
+    /// `kill`). Returns whether every service stopped in time.
+    pub async fn shutdown(&self, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        let order: Vec<&String> = self.shared.order.iter().rev().collect();
+        for (i, name) in order.iter().enumerate() {
+            let Some(tx) = self.shared.commands.get(*name) else {
+                continue;
+            };
+            let (ack, done) = oneshot::channel();
+            if tx.send(Command::Stop(ack)).await.is_err() {
+                continue;
+            }
+            if tokio::time::timeout_at(deadline, done).await.is_err() {
+                for rest in &order[i + 1..] {
+                    if let Some(tx) = self.shared.commands.get(*rest) {
+                        let (ack, _) = oneshot::channel();
+                        let _ = tx.try_send(Command::Stop(ack));
+                    }
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A parked service that safe mode holds now: listed `failed` with
+    /// [`HELD_DETAIL`]. `None` for an unknown service.
+    pub async fn hold(&self, name: &str) -> Option<()> {
+        let tx = self.shared.commands.get(name)?;
+        tx.send(Command::Hold).await.ok()
     }
 
     /// Critical services that reached `Failed` (T04-12), after safe mode's
     /// step 1 (`on_critical`) recorded each.
     #[must_use]
     pub fn critical_failures(&self) -> broadcast::Receiver<CriticalFailure> {
-        self.shared.critical.subscribe()
+        // The first listener gets the receiver made before any task ran.
+        self.shared
+            .first_critical
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| self.shared.critical.subscribe())
     }
 }
 
@@ -854,11 +1054,25 @@ impl Service {
         }
         let mut window: VecDeque<Instant> = VecDeque::new();
         let mut step = 0usize;
-        let mut next = Next::Start;
+        let mut next = match self.parked.take() {
+            None => Next::Start,
+            Some(Parked::Held) => {
+                self.set(ServiceState::Failed, |s| {
+                    s.detail = Some(HELD_DETAIL.into());
+                });
+                Next::Park
+            }
+            Some(Parked::Stopped) => {
+                self.set(ServiceState::Stopped, |s| {
+                    s.detail = Some(STOPPED_DETAIL.into());
+                });
+                Next::Park
+            }
+        };
         loop {
             if matches!(next, Next::Park) {
                 match self.commands.recv().await {
-                    Some(Command::Restart) => {
+                    Some(Command::Restart(_)) => {
                         window.clear();
                         self.publish(&window);
                         step = 0;
@@ -870,13 +1084,23 @@ impl Service {
                         let _ = ack.send(());
                         continue;
                     }
+                    Some(Command::Hold) => {
+                        self.set(ServiceState::Failed, |s| {
+                            s.detail = Some(HELD_DETAIL.into());
+                        });
+                        continue;
+                    }
                     None => return,
                 }
             }
             match self.wait_for_deps().await {
                 DepWait::Ready => {}
                 DepWait::Stop(ack) => {
-                    self.set(ServiceState::Stopped, |s| s.pid = None);
+                    // No longer waiting: the detail must not say so.
+                    self.set(ServiceState::Stopped, |s| {
+                        s.pid = None;
+                        s.detail = None;
+                    });
                     let _ = ack.send(());
                     next = Next::Park;
                     continue;
@@ -898,7 +1122,7 @@ impl Service {
             else {
                 return DepWait::Ready;
             };
-            let waiting = format!("waiting for {}", self.deps[i].0);
+            let waiting = format!("{WAITING_PREFIX}{}", self.deps[i].0);
             self.set(ServiceState::Stopped, |s| {
                 s.detail = Some(waiting);
                 s.next_restart_in_ms = None;
@@ -916,7 +1140,7 @@ impl Service {
                 }
                 cmd = commands.recv() => match cmd {
                     Some(Command::Stop(ack)) => return DepWait::Stop(ack),
-                    Some(Command::Restart) | None => {}
+                    Some(Command::Restart(_) | Command::Hold) | None => {}
                 }
             }
         }
@@ -930,10 +1154,20 @@ impl Service {
             s.next_restart_in_ms = None;
             s.detail = None;
         });
-        let request = self.requests.request(&self.spec, SpawnId::new());
+        let request = match self.requests.request(&self.spec, SpawnId::new()).await {
+            Ok(request) => request,
+            Err(RequestError::Unavailable(why)) => return End::Unavailable(why),
+            Err(RequestError::Refused(why)) => {
+                return End::Failed {
+                    ran: None,
+                    error: format!("the request was refused: {why}"),
+                };
+            }
+            Err(RequestError::Fatal(why)) => return End::Fatal(why),
+        };
         let mut process = match self.launch.spawn(request).await {
             Ok(p) => p,
-            Err(e) => return End::Unavailable(e),
+            Err(e) => return End::Unavailable(format!("the helper is unavailable: {e}")),
         };
         let timeout = Duration::from_secs(u64::from(self.spec.ready.timeout_seconds));
         let start_deadline = Instant::now() + timeout;
@@ -949,6 +1183,7 @@ impl Service {
             tokio::select! {
                 event = process.events.recv() => match event {
                     Some(ServiceEvent::Started { pid }) => {
+                        self.last_wait = None;
                         started = true;
                         self.set(ServiceState::Starting, |s| s.pid = pid);
                         if self.audit("service.started", json!({"pid": pid})).await.is_err() {
@@ -992,12 +1227,12 @@ impl Service {
                         let exit = self.stop_process(&mut process).await;
                         return End::Stopped { ran: started.then(|| ran(exit, ready_since)), ack };
                     }
-                    Some(Command::Restart) => {
+                    Some(Command::Restart(reason)) => {
                         self.set(ServiceState::Stopping, |_| {});
                         let exit = self.stop_process(&mut process).await;
-                        return End::Restart(started.then(|| ran(exit, ready_since)));
+                        return End::Restart(started.then(|| ran(exit, ready_since)), reason);
                     }
-                    None => {}
+                    Some(Command::Hold) | None => {}
                 }
             }
         }
@@ -1064,6 +1299,22 @@ impl Service {
         self.audit("service.exited", data).await
     }
 
+    /// [`RequestError::Fatal`]: `failed` at once, audited, not retried.
+    async fn fatal(&mut self, reason: String) -> Next {
+        let audited = self
+            .audit(
+                "service.exited",
+                json!({"started": false, "next": "failed", "detail": reason}),
+            )
+            .await;
+        self.set(ServiceState::Failed, |s| s.detail = Some(reason));
+        if audited.is_ok() {
+            Next::Park
+        } else {
+            self.audit_down()
+        }
+    }
+
     /// Park after an audit failure: never run unaudited.
     fn audit_down(&self) -> Next {
         self.set(ServiceState::Failed, |s| {
@@ -1076,7 +1327,13 @@ impl Service {
     /// Decide what follows an attempt (T04 §4.6), writing exactly one
     /// `service.exited` for a run that started.
     async fn after(&mut self, end: End, window: &mut VecDeque<Instant>, step: &mut usize) -> Next {
+        self.requests.ended(&self.spec).await;
+        let end = match self.stops(end) {
+            Ok(end) => end,
+            Err(ran) => return self.ended_by_stop(ran.as_ref()).await,
+        };
         let (ran, reason) = match end {
+            End::Fatal(reason) => return self.fatal(reason).await,
             End::Stopped { ran, ack } => {
                 let audited = match &ran {
                     Some(r) => self.exited(r, "stopped").await,
@@ -1090,7 +1347,7 @@ impl Service {
                     self.audit_down()
                 };
             }
-            End::Restart(ran) => {
+            End::Restart(ran, reason) => {
                 if let Some(r) = &ran
                     && self.exited(r, "restart").await.is_err()
                 {
@@ -1099,7 +1356,7 @@ impl Service {
                 let restarted = self
                     .audit(
                         "service.restarted",
-                        json!({"reason": "operator", "backoff_ms": 0}),
+                        json!({"reason": reason, "backoff_ms": 0}),
                     )
                     .await;
                 return if restarted.is_ok() {
@@ -1118,7 +1375,7 @@ impl Service {
                 // An emergency stop froze the account: not a crash. Resume
                 // (T04-8) or an operator restart starts it again.
                 self.set(ServiceState::Stopped, |s| {
-                    s.detail = Some(format!("blocked by an emergency stop: {message}"));
+                    s.detail = Some(format!("{BLOCKED_PREFIX}{message}"));
                 });
                 return Next::Park;
             }
@@ -1128,9 +1385,7 @@ impl Service {
                     .await;
             }
             End::Unavailable(error) => {
-                return self
-                    .retry_uncounted(format!("the helper is unavailable: {error}"))
-                    .await;
+                return self.retry_uncounted(error).await;
             }
             End::Refused { code, message } => (None, format!("refused ({code}): {message}")),
             End::Failed { ran, error } => (ran, error),
@@ -1168,7 +1423,45 @@ impl Service {
                 (Some(ran), how)
             }
         };
+        if self.requests.stopping() {
+            return self.ended_by_stop(ran.as_ref()).await;
+        }
         self.counted_failure(ran, reason, window, step).await
+    }
+
+    /// `end` itself when no emergency stop is in force; otherwise, for an
+    /// exit or a failure, the run it ended: that is the stop's, whatever the
+    /// restart policy would make of it (#320 re-review: a `never` service
+    /// took the `done` branch, parked without the stop's detail, and the
+    /// resume left it stopped).
+    fn stops(&self, end: End) -> Result<End, Option<Ran>> {
+        if !self.requests.stopping() {
+            return Ok(end);
+        }
+        match end {
+            End::Exited(ran) | End::NotReady(ran) => Err(Some(ran)),
+            End::Failed { ran, .. } => Err(ran),
+            other => Ok(other),
+        }
+    }
+
+    /// An attempt that ended while an emergency stop is in force: the
+    /// stop's doing (its `kill_all{tool}` reaches the generation's tool
+    /// services before it stops them), not a crash. Audited `stopped` and
+    /// parked for the resume ([`resumable`]; #320 re-review: counted, it
+    /// could fail a service at its limit and put the kernel in safe mode).
+    async fn ended_by_stop(&self, ran: Option<&Ran>) -> Next {
+        if let Some(r) = ran
+            && self.exited(r, "stopped").await.is_err()
+        {
+            return self.audit_down();
+        }
+        self.set(ServiceState::Stopped, |s| {
+            s.pid = None;
+            s.next_restart_in_ms = None;
+            s.detail = Some(STOPPED_DETAIL.into());
+        });
+        Next::Park
     }
 
     /// A failure that counts toward the crash loop: back off and retry, or
@@ -1244,7 +1537,8 @@ impl Service {
         self.publish(window);
         let delay = self.cfg.backoff(*step);
         *step += 1;
-        self.backoff(delay, reason, window.len()).await
+        self.last_wait = None;
+        self.backoff(delay, reason, window.len(), true).await
     }
 
     /// The helper is unreachable or busy: retry at the longest backoff,
@@ -1256,23 +1550,32 @@ impl Service {
             .status()
             .get(&self.name)
             .map_or(0, |s| s.restarts_in_window);
-        self.backoff(delay, reason, restarts).await
+        let audit = self.last_wait.as_deref() != Some(reason.as_str());
+        self.last_wait = Some(reason.clone());
+        self.backoff(delay, reason, restarts, audit).await
     }
 
-    async fn backoff(&mut self, delay: Duration, reason: String, restarts: usize) -> Next {
+    async fn backoff(
+        &mut self,
+        delay: Duration,
+        reason: String,
+        restarts: usize,
+        audit: bool,
+    ) -> Next {
         let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
         self.set(ServiceState::Backoff, |s| {
             s.restarts_in_window = restarts;
             s.next_restart_in_ms = Some(ms);
             s.detail = Some(reason.clone());
         });
-        if self
-            .audit(
-                "service.restarted",
-                json!({"reason": reason, "backoff_ms": ms, "restarts_in_window": restarts}),
-            )
-            .await
-            .is_err()
+        if audit
+            && self
+                .audit(
+                    "service.restarted",
+                    json!({"reason": reason, "backoff_ms": ms, "restarts_in_window": restarts}),
+                )
+                .await
+                .is_err()
         {
             return self.audit_down();
         }
@@ -1284,7 +1587,14 @@ impl Service {
                     let _ = ack.send(());
                     Next::Park
                 }
-                Some(Command::Restart) | None => Next::Start,
+                Some(Command::Hold) => {
+                    self.set(ServiceState::Failed, |s| {
+                        s.next_restart_in_ms = None;
+                        s.detail = Some(HELD_DETAIL.into());
+                    });
+                    Next::Park
+                }
+                Some(Command::Restart(_)) | None => Next::Start,
             }
         }
     }

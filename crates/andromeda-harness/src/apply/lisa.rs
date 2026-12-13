@@ -21,6 +21,7 @@
 //!   that cannot be reached is already absent. These never fail because of
 //!   what `lisa` did, so a failed apply can always be put back.
 
+use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
@@ -992,6 +993,92 @@ pub(crate) fn empty_dir(dir: &OwnedFd, name: &str, path: &str) -> bool {
         Ok(Some(sub)) => matches!(raw_names(&sub, 1), Ok((names, false)) if names.is_empty()),
         _ => false,
     }
+}
+
+/// Rescue's clearing of `LISA_HOME` (F07 §3.8): remove everything under
+/// `root` but the paths in `keep` (relative to it; each kept whole,
+/// whatever it is now) and the directories on the way to them, which are
+/// descended into, never removed; so are the directories in `structure`.
+/// Through descriptors only, never through a link, with [`remove_tree`]
+/// and [`Closed::MoveAside`]: a directory `lisa` closed is moved aside in
+/// the kernel's directory that holds it. Returns the top of each removed
+/// subtree, sorted.
+pub(crate) fn remove_untracked(
+    root: &Path,
+    keep: &[String],
+    structure: &[&str],
+) -> Result<Vec<String>, LisaError> {
+    let keep: BTreeSet<&str> = keep.iter().map(String::as_str).collect();
+    let mut on_way: BTreeSet<String> = structure.iter().map(|s| (*s).to_owned()).collect();
+    for path in &keep {
+        let mut at = 0;
+        while let Some(slash) = path[at..].find('/') {
+            on_way.insert(path[..at + slash].to_owned());
+            at += slash + 1;
+        }
+    }
+    let top = open_root(root)?;
+    let mut removed = Vec::new();
+    clear_below(&top, "", &keep, &on_way, &mut removed, 0)?;
+    removed.sort();
+    Ok(removed)
+}
+
+fn clear_below(
+    dir: &OwnedFd,
+    prefix: &str,
+    keep: &BTreeSet<&str>,
+    on_way: &BTreeSet<String>,
+    removed: &mut Vec<String>,
+    depth: usize,
+) -> Result<(), LisaError> {
+    let shown = if prefix.is_empty() { "." } else { prefix };
+    if depth >= MAX_DEPTH {
+        return Err(LisaError::Unsafe {
+            path: shown.to_owned(),
+            why: "is nested too deep to clear".into(),
+        });
+    }
+    let (entries, more) = names(dir, shown, MAX_SCAN_ENTRIES)?;
+    if more {
+        return Err(LisaError::Unsafe {
+            path: shown.to_owned(),
+            why: format!("has more than {MAX_SCAN_ENTRIES} entries"),
+        });
+    }
+    for entry in entries {
+        let (raw, name) = match entry {
+            Ok(name) => (
+                CString::new(name.as_bytes()).map_err(|_| LisaError::Unsafe {
+                    path: format!("{prefix}/{name}"),
+                    why: "has a NUL in its name".into(),
+                })?,
+                name,
+            ),
+            // Not UTF-8: no path T11 classifies, so never kept.
+            Err(raw) => {
+                let name = raw.to_string_lossy().into_owned();
+                (raw, name)
+            }
+        };
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if keep.contains(path.as_str()) {
+            continue;
+        }
+        if on_way.contains(&path) && matches!(stat_at(dir, &name, &path)?, Node::Directory) {
+            if let Some(sub) = open_dir_at(dir, &name, &path)? {
+                clear_below(&sub, &path, keep, on_way, removed, depth + 1)?;
+            }
+            continue;
+        }
+        remove_tree(dir, &raw, &path, Closed::MoveAside)?;
+        removed.push(path);
+    }
+    Ok(())
 }
 
 /// Remove the directory `name` in `dir` only if it is empty at that
