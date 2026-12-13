@@ -288,13 +288,18 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
 
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
-    assert_eq!(f.kinds(), ["daemon.started", "daemon.stopping"]);
+    // Step 8 wrote generation 1, and says so (F07 §4.1, T04 §4.3).
+    assert_eq!(
+        f.kinds(),
+        ["daemon.started", "generation.activated", "daemon.stopping"]
+    );
+    assert_eq!(f.audit()[1]["data"]["source"], "factory");
     let started = &f.audit()[0]["data"];
     assert_eq!(started["volume"]["status"], "initialized");
     assert_eq!(started["signing_key"]["id"], key_id.as_str());
     assert_eq!(started["signing_key"]["generated"], true);
     assert_eq!(started["recovered"]["sessions_recovered"], 0);
-    assert_eq!(f.audit()[1]["data"]["reason"], "signal");
+    assert_eq!(f.audit()[2]["data"]["reason"], "signal");
     assert!(f.failure_file().is_none());
 
     // A restart finds the volume current and keeps the key.
@@ -307,6 +312,7 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
         f.kinds(),
         [
             "daemon.started",
+            "generation.activated",
             "daemon.stopping",
             "daemon.started",
             "daemon.stopping"
@@ -445,8 +451,11 @@ async fn a_failure_after_daemon_started_is_audited() {
     fs::write(&builtin, "schema = 1\n[ceiling]\n").unwrap();
     assert_failure(f.boot().await, 9, "builtin_policy_invalid", 65);
     let audit = f.audit();
-    assert_eq!(f.kinds(), ["daemon.started", "daemon.stopping"]);
-    let data = &audit[1]["data"];
+    assert_eq!(
+        f.kinds(),
+        ["daemon.started", "generation.activated", "daemon.stopping"]
+    );
+    let data = &audit[2]["data"];
     assert_eq!(
         (&data["reason"], &data["step"], &data["code"]),
         (

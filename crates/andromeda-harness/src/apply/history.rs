@@ -56,6 +56,35 @@ pub fn rollback(
     rollback_with(store, layout, rollback, Packages::Run(packages))
 }
 
+/// The start's rollback of an activation that was never verified, or
+/// whose verification failed (F07 §4.1, T08 §4.8 step 9): back to `to`
+/// (the generation it replaced), proposed by `system`. No package step:
+/// startup step 8 runs before the executor (step 7 and after), so what the
+/// change installed stays until its packages are next aligned; nothing is
+/// verified here either, the rest of the start does that. The journal
+/// stays for [`super::acknowledge`] once `generation.rolled_back` is
+/// recorded.
+///
+/// # Errors
+/// As [`rollback`].
+pub fn rollback_unverified(
+    store: &GenerationStore,
+    layout: &ApplyLayout,
+    to: GenerationId,
+    now: DateTime<Utc>,
+) -> Result<Applied, ApplyError> {
+    rollback_with(
+        store,
+        layout,
+        &Rollback {
+            to,
+            proposer: "system",
+            now,
+        },
+        Packages::Leave,
+    )
+}
+
 /// [`rollback`], with the package step or without it (the fallback).
 fn rollback_with(
     store: &GenerationStore,

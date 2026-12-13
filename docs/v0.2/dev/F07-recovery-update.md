@@ -216,6 +216,13 @@ current 不可物化（对象缺失、摘要不符） → 回退到 good；good 
 
 于是只有崩溃（panic、信号）和代际相关的失败会累计启动次数，端口被占之类的问题不会让系统莫名回滚。
 
+现状（T08，Track B）：andromedad 第 8 步按上面的顺序实现（[`start_recovery.rs`](../../../crates/andromeda-daemon/src/start_recovery.rs)，细节见 T04 §4.3 第 8 步的现状）。与上文的差别：
+- **回退的方式**：`attempts ≥ 3` 时的回退经启动的回滚端口，即安全模式用的同一个 T08-11 回退及其门槛（#336；门槛在有真正的 T02 判定之前一律要人）。每个代际只试一次，结果记进 `boot.json` 的 `fallback`。
+- **清零的起点**：第 13、14 步还没有，所以从第 12 步开始服务算起，60 秒内不在安全模式即清零。
+- **优雅停止**：在清零之前优雅停止（TERM）也退回本次计数。它既不是崩溃，也与代际无关。
+- **先恢复**：被打断的应用先恢复。没有验证结果或验证失败的激活由 `system` 回滚，不跑软件包步骤，执行器在第 8 步时还没起来。
+- **没做到的**：当前代际不可物化时回退到 `good` 还没有（仍拒绝启动并提示回滚）。
+
 ### 4.2 迁移
 
 T03 §4.2 的 `ensure_volume`，从操作员角度展开：
@@ -430,7 +437,7 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 
 | 文件 | 所属 | 内容 |
 |---|---|---|
-| `kernel/boot.json` | 本文、T04 | `{"v":1,"generation":17,"attempts":1,"last_attempt_at":"…"}`（§4.1） |
+| `kernel/boot.json` | 本文、T04 | `{"v":1,"generation":17,"attempts":1,"last_attempt_at":"…"}`（§4.1）；回退试过时加 `"fallback":{"attempted_for":17,"to":15,"result":"rolled_back\|failed\|needs_person\|not_made\|started","generation":18,"why":"…"}` |
 | `kernel/packages/state.json` | T12 §4.12 提议、T08 | 上一次重放时的 `build_id` 与结果（§4.4） |
 | `kernel/migrations/journal.json`、`work/<to>/`、`backup/<from>/` | T03 §4.2 | 迁移进度、暂存与被替换的原文件 |
 | `kernel/migrations/backup/<from>/manifest.json` | 本文向 T03 提议 | 撤销迁移所需的清单，见下 |

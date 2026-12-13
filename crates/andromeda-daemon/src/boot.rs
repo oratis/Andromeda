@@ -1,17 +1,19 @@
 //! The v2 startup and shutdown sequence (T04 §4.3, T04-4).
 //!
-//! [`boot`] runs steps 1–6, 8 (activating the current generation), 9,
-//! step 10's secret store and the session service, and [`Booted::serve`]
-//! step 12 and the shutdown. Every refusal is a [`StartupFailure`] in the
+//! [`boot`] runs steps 1–6, 8, 9, step 10's secret store and the session
+//! service, and [`Booted::serve`] step 12 and the shutdown. Every refusal is a [`StartupFailure`] in the
 //! F07 §3.5 shape, also written to `logs/startup-failure.json` once the
 //! layout is known. There is no path that continues in a weaker
 //! configuration.
 //!
-//! Steps 7 (helper and posture), the rest of 8 (the boot counter, the
-//! fallback to `good`, recovery, factory updates), 10–11 (gateway and its
-//! token), 13 (supervisor) and 14 (scheduler) come with T07, T08, T05,
-//! T04-6 and T04-9; `daemon.started.data.pending_steps` lists them, so the
-//! audit says what this start did not do. After step 8, before step 9,
+//! Step 8 is F07 §4.1's: an interrupted apply recovered before anything
+//! reads the LISA tree or the view, the current generation activated (the
+//! first, or a factory update, audited as `generation.activated`), and
+//! the boot counter, which falls back to `good` after repeated failed
+//! starts ([`crate::start_recovery`]). Steps 7 (helper and posture),
+//! 10–11 (gateway and its token), 13 (supervisor) and 14 (scheduler) come
+//! with T07, T05, T04-6 and T04-9; `daemon.started.data.pending_steps`
+//! lists them, so the audit says what this start did not do. After step 8, before step 9,
 //! the safe-mode marker is read (T04-12): [`Booted::held`] is what step 13
 //! must not start, and after a rollback it made, step 13 calls
 //! `SafeMode::lisa_ready` once LISA is ready.
@@ -55,7 +57,7 @@ use crate::startup::{StartupFailure, Step};
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// The steps this build does not run yet.
-pub const PENDING_STEPS: [u8; 6] = [7, 8, 10, 11, 13, 14];
+pub const PENDING_STEPS: [u8; 5] = [7, 10, 11, 13, 14];
 
 /// The file under `kernel/keys/` that holds the kernel's Ed25519 seed.
 pub const SIGNING_KEY_FILE: &str = "signing.key";
@@ -215,6 +217,11 @@ pub async fn boot_with(
     let result = boot_locked(&paths, config, resolved, lock, now, rollback).await;
     if let Err(failure) = &result {
         record_failure(&paths, failure, Utc::now());
+        // F07 §4.1: a refusal the generation is not to blame for takes back
+        // this start's attempt (a no-op when step 8 never counted it).
+        if !crate::start_recovery::counts(failure) {
+            crate::start_recovery::forgive(&paths, now);
+        }
     }
     drop(held);
     result
@@ -254,7 +261,25 @@ async fn boot_locked(
     // (#311 review minor 1). Then step 9 (its rules) and step 10's secret
     // store.
     let loaded = async {
-        let active = activate_generation(paths, now)?;
+        // F07 §4.1, in order: an interrupted apply before anything reads
+        // the LISA tree or the view; the current generation; the boot
+        // counter, whose fallback makes a new current generation.
+        crate::start_recovery::recover(paths, &storage.audit, now).await?;
+        let (active, activated) = activate_generation(paths, now)?;
+        if let Some(activated) = activated {
+            record_activation(&storage.audit, &activated, now).await?;
+        }
+        let current =
+            crate::start_recovery::count(paths, active.generation, active.good, rollback, now)
+                .await;
+        let active = if current == active.generation {
+            active
+        } else {
+            reread_active(paths).unwrap_or(Active {
+                generation: current,
+                good: active.good,
+            })
+        };
         let (safe_mode, held, active) = safe_mode_at_start(paths, &storage, active, rollback).await;
         let rules = load_rules(paths, active)?;
         crate::secrets::open(paths, &config)
@@ -570,7 +595,7 @@ fn volume_failure(e: &MigrationError) -> StartupFailure {
 
 /// Write a private file atomically: a 0600 temporary file, synced, renamed
 /// over the target, then the directory synced.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let written = (|| {
@@ -771,7 +796,7 @@ fn storage_failure(what: &str, e: &dyn std::fmt::Display) -> StartupFailure {
     )
 }
 
-fn audit_failure(e: &AuditError) -> StartupFailure {
+pub(crate) fn audit_failure(e: &AuditError) -> StartupFailure {
     match e {
         AuditError::ChainBroken { .. } => StartupFailure::new(
             Step::Audit,
@@ -1019,7 +1044,10 @@ fn unusable_generation_fix(
 /// materialized current generation of this image's factory layer. A
 /// failure refuses the start: the harness never runs on whatever the old
 /// directory holds. No fallback to `good` yet (T04 §4.3 status).
-fn activate_generation(paths: &Paths, now: DateTime<Utc>) -> Result<Active, StartupFailure> {
+fn activate_generation(
+    paths: &Paths,
+    now: DateTime<Utc>,
+) -> Result<(Active, Option<Activated>), StartupFailure> {
     use andromeda_harness::store::GenerationStore;
     use andromeda_harness::view::{Layout, ensure_active};
     const CHECK: &str = "check generations/ and harness.d/ on the state volume (T08 §4.4)";
@@ -1032,6 +1060,7 @@ fn activate_generation(paths: &Paths, now: DateTime<Utc>) -> Result<Active, Star
             CHECK.into(),
         )
     })?;
+    let first = store.pointers().ok().and_then(|p| p.current).is_none();
     let started = ensure_active(&store, &Layout::of(paths), now).map_err(|e| {
         let pointers = store.pointers().ok();
         let current = pointers.as_ref().and_then(|p| p.current);
@@ -1065,9 +1094,78 @@ fn activate_generation(paths: &Paths, now: DateTime<Utc>) -> Result<Active, Star
         );
     }
     let good = store.pointers().ok().and_then(|p| p.good);
-    Ok(Active {
-        generation: started.current,
-        good,
+    let activated = if first {
+        Some(Activated {
+            generation: started.current,
+            previous: None,
+            source: "factory",
+            overlay_dropped: None,
+        })
+    } else {
+        started.factory_update.as_ref().map(|update| Activated {
+            generation: update.generation,
+            previous: store.meta(update.generation).ok().and_then(|m| m.parent),
+            source: "factory_update",
+            overlay_dropped: update.overlay_dropped.clone(),
+        })
+    };
+    Ok((
+        Active {
+            generation: started.current,
+            good,
+        },
+        activated,
+    ))
+}
+
+/// A generation step 8 made current itself: generation 1 on the first
+/// start, or a factory update (T08-14).
+#[derive(Debug, Clone)]
+struct Activated {
+    generation: GenerationId,
+    previous: Option<GenerationId>,
+    source: &'static str,
+    overlay_dropped: Option<String>,
+}
+
+/// `generation.activated` for what step 8 made current (T04 §4.3 status:
+/// the audit used not to show either). A dropped overlay is in the record,
+/// the operator's notice besides the log.
+async fn record_activation(
+    audit: &AuditLog,
+    activated: &Activated,
+    now: DateTime<Utc>,
+) -> Result<(), StartupFailure> {
+    let generation = activated.generation;
+    let summary = match (activated.source, &activated.overlay_dropped) {
+        ("factory", _) => format!("generation {generation}: the factory layer, on the first start"),
+        (_, Some(_)) => format!(
+            "generation {generation}: a new factory layer, without the overlay (it did not pass the check)"
+        ),
+        _ => format!("generation {generation}: a new factory layer"),
+    };
+    let mut event = AuditEvent::new("generation.activated", Principal::Kernel, summary);
+    event.generation = Some(generation);
+    event.data = json!({
+        "generation": generation,
+        "previous": activated.previous,
+        "source": activated.source,
+        "overlay_dropped": activated.overlay_dropped,
+    });
+    audit
+        .append(event, Durability::Sync, now)
+        .await
+        .map(|_| ())
+        .map_err(|e| audit_failure(&e))
+}
+
+/// The store's current and good generations now.
+fn reread_active(paths: &Paths) -> Option<Active> {
+    let store = andromeda_harness::store::GenerationStore::open(&paths.generations_dir()).ok()?;
+    let pointers = store.pointers().ok()?;
+    Some(Active {
+        generation: pointers.current?,
+        good: pointers.good,
     })
 }
 
@@ -1411,8 +1509,26 @@ impl Booted {
                 }
             });
         }
+        // F07 §4.1: serving a while without safe mode settles this start
+        // (steps 13 and 14 are not run yet, so it is timed from here).
+        let settle = {
+            let paths = self.paths.clone();
+            let safe_mode = self.safe_mode.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(crate::start_recovery::SETTLED_AFTER).await;
+                if !safe_mode.health().active {
+                    crate::start_recovery::settled(&paths);
+                }
+            })
+        };
         shutdown.await;
         tracing::info!("shutting down");
+        // A graceful stop before the start settled is not the generation's
+        // failure: this start's attempt is taken back.
+        if !settle.is_finished() {
+            settle.abort();
+            crate::start_recovery::forgive(&self.paths, self.started_at);
+        }
         let _ = tx.send(true);
         if tokio::time::timeout(SHUTDOWN_GRACE, async {
             while servers.join_next().await.is_some() {}

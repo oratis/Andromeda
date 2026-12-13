@@ -23,6 +23,7 @@ pub mod peer;
 pub mod reload;
 pub mod safe_mode;
 pub mod secrets;
+pub mod start_recovery;
 pub mod startup;
 pub mod stop;
 pub mod supervisor;

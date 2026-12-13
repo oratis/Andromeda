@@ -221,12 +221,23 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **偏差：不尝试 `good`**（评审 #274）。本节的表与 F07 §4.1 要求当前代际不可物化时回退到 `good`（按协调方的决定，结果应是有条件回退，或安全模式加待处理项）；
     本版直接拒绝启动。为此失败的说明点名当前代际，`good` 存在且不是当前代际时修复提示是回滚到它（`rescue rollback --last-good`），**不**给 F07 §3.5 这一行的
     `factory-reset` 或 `restore-backup`；只有 `good` 就是当前代际（或没有 `good`）时才给（测试 `a_damaged_current_generation_points_at_good_not_at_a_reset`，当前代际缺对象）。
-  - **还没有的部分**（所以 `pending_steps` 仍含 8）：启动计数（`kernel/boot.json`，F07 §4.1）与连续失败后的回退（T08-11）、`kernel/safe-mode` 所允许的回滚（F07 §4.3；标记本身在第 8 步之后、第 9 步之前已检查，见 T04-12 的现状）、
-    启动时的应用日志恢复（T08-8，#243 的 `recover()` 必须插在 `ensure_active` 之前：在任何东西读 LISA 域或视图之前）、出厂层更新（T08-14）。
-    激活也还没有审计记录：`daemon.started` 写在第 8 步之前，首次启动写第 1 代、出厂层变了重新物化视图，审计里都看不到。
-  - **#219（T08-14）的 `Started`**：第 8 步取 `.current`。`unverified_update` 为真时应跑验证（T08 §4.8、T08-9），`overlay_dropped` 有值时应通知 operator。
-    验证要等重载端口接上（T04-11 第二部分），在那之前两者只在每次启动时写警告日志（`Started` 每次都从存储重新得出，所以不会因一次失败的启动而漏掉）；
-    验证与审计记录仍是第 8 步的待办，所以 `pending_steps` 仍含 8。
+  - **第 8 步的其余部分（T08，Track B，协调方 2026-12-06、2026-12-12）**：按 F07 §4.1 的顺序实现在 [`start_recovery.rs`](../../../crates/andromeda-daemon/src/start_recovery.rs)，测试在 [`tests/step8.rs`](../../../crates/andromeda-daemon/tests/step8.rs)。`pending_steps` 不再含 8。
+    - **先恢复**（`ensure_active` 之前，在任何东西读 LISA 树或视图之前）：T08-8 的 `recover`。这时执行器还没起来（第 7 步在后），所以软件包步骤的撤销一律失败：被打断的应用照常回滚，但跑过软件包步骤的保留日志，等执行器能撤销时再处理（随 ExecService 接入）。
+    - **切换了但没确认的激活**（T04-11 第二部分的 `settle` 中途崩溃）：
+      - 已验证通过的，或本身就是回滚产生的代际：只确认日志（回滚的记录若没写成，补写 `generation.rolled_back`，带 `recovered: true`）；
+      - 没有验证结果的：补写 `generation.activated`（`recovered: true`、`verified: false`），先把验证记为失败（检查名 `interrupted`），再确认日志，然后由 `system` 回滚到它替换掉的代际（T08-11 的 `rollback_unverified`，不跑软件包步骤），审计 `generation.rolled_back`（`reason: unverified_at_start`）后确认回滚的日志。
+    - **当前代际的验证记录为失败、回滚还没做**：不论有没有日志都回滚到它的父代际（`reason: verification_failed`）。回滚产生的代际永不回滚。LISA 的写入挡住回滚（`drift_pending`）时不拒绝启动，失败记录留到下次启动再试。
+    - **激活的审计**：首次启动写第 1 代、出厂层更新写新代际，各记一条 `generation.activated`（`source` 为 `factory` 或 `factory_update`）。覆盖层被丢弃时带 `overlay_dropped`，这条记录就是给 operator 的通知（另有日志）。
+    - **启动计数**（`kernel/boot.json`，0600，原子写）：每次启动在激活当前代际之后计一次。同一代际已有 3 次没稳定、且 `good` 存在而不是当前代际时，经启动的回滚端口回退到 `good`（与安全模式同一个端口，即 #336 的 T08-11 回退及其门槛），回退在第 9 步之前，第 9 步起跑回退后的代际。
+      - 尝试先写进计数文件再调端口，每个代际只试一次。`NeedsPerson`、`NotMade`、失败都记下结果与原因。
+      - 端口不可用（生产中的 `NoRollback`，直到 #336 合并）时不试、不记，只写日志。
+    - **清零与退回**：
+      - 运行 60 秒且不在安全模式就清零（第 13、14 步还没有，所以从第 12 步算起）；
+      - 优雅停止发生在清零之前，退回本次的计数；
+      - 启动被拒时，除非是代际自己的原因（第 8 步，或 `generation_policy_invalid`），退回本次的计数（F07-A6）。
+    - **还没有的**：
+      - 当前代际不可物化时回退到 `good`（F07 §4.1 第 4 行；T08 §4.10 的已知缺口：回滚要读当前代际）。本版仍按上文拒绝启动并提示回滚；
+      - 出厂层更新的验证（`unverified_update`）要等重载端口在启动时运行（#340）。在那之前每次启动写警告。
 - **第 9 步**：规则 = 内置规则（`lib/policy/builtin.toml`）+ 当前代际的 `policy/*.toml`（经第 8 步的 `harness` 链接读，按文件名排序；没有这个目录就只用内置规则）。
   第 1 代就是出厂默认，所以首次启动的规则与此前相同；会话服务的内核上下文用这个代际号。
   编译失败时先单独编译内置规则：单独也失败才是 `builtin_policy_invalid`（镜像缺陷）；否则是当前代际的 `generation_policy_invalid`（65，F07 §3.5），说明点名代际与文件，
