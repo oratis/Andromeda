@@ -217,7 +217,7 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 | 5 | 被策略拒绝或需要先获批准：403 `ring0_immutable`、422 `approval_required`、`posture_violation`、等待的批准被拒绝或过期 |
 | 6 | 冲突：409 的各个码 |
 | 7 | 不存在：404 |
-| 8 | 检查未通过：`doctor` 有失败项、`audit verify` 链损坏、`keys test` 探测失败 |
+| 8 | 检查未通过：`doctor` 有失败项、`audit verify` 链损坏、`keys test` 探测失败、`rescue reset-routes` 在线应用的新代际没有通过验证（已回滚，或没能回滚、需要人处理） |
 | 9 | 系统处于紧急停止，或预算用尽（429） |
 | — | `exec` 透传子进程退出码；自身的失败用 125（连接或内部）、126（被拒绝）、127（程序不存在）、128+n（被信号 n 终止） |
 
@@ -1156,12 +1156,13 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - `[y/N]`（或 `--yes`，提示里列出文件与当前代际）后 `POST /v2/changes`（`base_generation` 为上面的 `current`：之后又有代际生效时，应用的比较并交换以 `generation_conflict` 拒绝，不会按别的内容重置）。
   - T02 的决定看 201 应答里变更的 `state`（`changes.rs` 的 `submit`）：
     - `approved`：接着应用；
-    - `awaiting_approval`（主体分离降级，或放宽了什么）：批准走 §4.6.3 的流程（协调方 2026-12-13），而那个流程**不在本 CLI 批准变更**（变更的摘要含守护进程的分类，CLI 核对不了，见 `approvals approve`）。所以说出变更 id 与 T02 的原因码，变更留在待批准状态交给 console，什么都不应用、退出 6；`--yes` 不批准任何东西；
-    - `rejected`：`decision.effect` 为 `deny` 时退出 5，否则（`decision` 为空，如校验失败）退出 6；原因码取 `decision.reasons`，没有时取 `result.code`；不应用；
+    - `awaiting_approval`（主体分离降级，或放宽了什么）：批准走 §4.6.3 的流程（协调方 2026-12-13），而那个流程**还不在本 CLI 批准变更**（变更的摘要含守护进程的分类，CLI 核对不了，见 `approvals approve`；在 CLI 批准变更是后续工作）。
+      在 console 批准它什么都不会应用（没有自动应用，也还没有 `change apply`），重跑又会提交一个新变更，所以 `POST /v2/changes/{id}/withdraw` 撤回它；
+      说出变更 id、T02 的原因码与是否撤回（没能撤回时说它在等待批准、但批准它什么都不应用），并指向直接模式：停掉 andromedad，再 `sudo andromeda rescue reset-routes`；什么都不应用、退出 5（§4.4 第 5 行）。`--yes` 不批准任何东西；
+    - `rejected`：`decision.effect` 为 `deny` 或原因码是策略码（`failure.rs`）时退出 5；否则（`decision` 为空，如校验失败）退出 1，与 422 `invalid_change` 相同；原因码取 `decision.reasons`，没有时取 `result.code`；不应用；
     - 其他状态说结果不知道、点名变更、退出 1。
     应答缺 `current`、`id` 或 `digest` 时说出缺了哪项（有变更 id 时点名它）、退出 1。
-  - 然后 `POST /v2/changes/{id}/apply {"expected_digest"}`（时限 15 分钟：激活、重载与验证，`model.route` 在内，F07-A7）。
-    422 `approval_required` 说明批准还没同步进变更（下一次同步，至多 30 秒的维护周期）：每秒查一次 `GET /v2/changes/{id}`，至多等 40 秒，再应用一次。结果按 ADR 0007 照实说：
+  - 然后（变更已是 `approved`，不会再回到待批准）`POST /v2/changes/{id}/apply {"expected_digest"}`（时限 15 分钟：激活、重载与验证，`model.route` 在内，F07-A7）。结果按 ADR 0007 照实说：
     - 200 `applied`：给出新代际，退出 0；`result.verified` 为 `false`（验证失败且没能回滚，`verification_unrecovered`）时说“已应用但验证失败，需要人来处理”，退出 8；
     - 422 `invalid_change` 且 `details.reason` 为 `verification_failed`：验证失败、已回滚，路由保持原样，退出 8；
     - 409 `generation_conflict`：等待期间别的代际生效、没有应用，退出 6；
@@ -1177,9 +1178,9 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   `an_unrecorded_activation_leaves_its_journal`（审计日志对内核账户关闭时新代际生效、日志留着、退出 1，`rescue.invoked` 进了 `rescue.log`）、
   `reset_routes_puts_the_factory_routes_back`（模型文件回到出厂层，其余保留；`generation.activated`；再跑没有可重置的；在线读同一视图、什么都不提交）、
   `reset_routes_online_submits_and_applies`（只 `put` 不同的那个文件，内容是出厂层的字节；T02 允许时不经批准直接应用，应用带 `expected_digest`；输出新代际与覆盖留着的说明；把提交的操作交给存储本身在孪生卷上提议并生效，模型文件与出厂层逐字节相同、其余与密钥不变）、
-  `reset_routes_online_leaves_an_ask_to_the_console_and_waits_out_a_sync`（`awaiting_approval` 时点名变更与原因码、退出 6，`--yes` 下也不发 `decide`、不应用；应用遇到 422 `approval_required` 时查变更状态、再应用一次）、
+  `reset_routes_online_withdraws_a_change_that_needs_an_approval`（`awaiting_approval` 时撤回变更、点名变更与原因码并指向直接模式、退出 5，`--yes` 下也不发 `decide`、不应用；撤回被拒时说批准它什么都不应用）、
   `reset_routes_online_says_what_became_of_the_change`（都用守护进程真实的应答形状：`verified: false` 退出 8，`--json` 也是 8、stdout 一个对象；422 `verification_failed` 说已回滚、退出 8；409 `generation_conflict` 退出 6；连接断开说结果不知道并点名变更）、
-  `reset_routes_online_refusals_and_nothing_to_do`（201 `rejected` 不应用，`decision` 为空退出 6、`deny` 退出 5；缺 `current` 什么都不提交；已等于出厂层时不提交）、
+  `reset_routes_online_refusals_and_nothing_to_do`（201 `rejected` 不应用，校验失败退出 1，`deny` 或策略码退出 5；缺 `current` 什么都不提交；已等于出厂层时不提交）、
   `reset_routes_online_reads_only_the_current_generations_view`（`harness` 链接是另一代的视图时退出 6、什么都不提交）；单元测试 `resets_make_the_files_the_factorys`、`view_name_is_the_current_generations`（别的代际、`harness.d` 之外、不直接在里面的目标都拒绝）、`view_files_trust_nothing_they_meet`（链接的文件、`models/` 或视图本身，FIFO 不阻塞，目录，超过 1 MiB，都拒绝；去掉 `O_NOFOLLOW` 时它失败）、`base64_is_rfc_4648`、
   `factory_reset_harness_and_lisa_in_direct_mode`（无终端无 `--yes` 拒绝；`lisa` 删掉未跟踪的 `memory/`、保留受跟踪的技能，`--keep-workspace` 提示后忽略；`harness` 回到第 1 代）、
   `a_rollback_over_drifted_skill_text_takes_it_in_first`（`drift.adopted` 的代际标记有污点，然后回滚）、

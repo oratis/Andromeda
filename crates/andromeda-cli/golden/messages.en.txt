@@ -374,7 +374,7 @@
 [Rescue::RollbackAlready] That generation's content is already active: nothing to roll back.
 [Rescue::LisaRemoved] Removed: memory/notes.md
 [Rescue::LisaCleared] 3 paths removed from LISA_HOME; what generations track stayed.
-[Rescue::RoutesOnlinePrompt] andromedad is running: a change will make models/providers.toml, models/routes.toml the factory's in a new generation (the current one is 17), verified as for any activation; should andromedad ask for an approval, it is given with a confirmation code. Continue? [y/N] 
+[Rescue::RoutesOnlinePrompt] andromedad is running: a change will make models/providers.toml, models/routes.toml the factory's in a new generation (the current one is 17), verified as for any activation; should andromedad ask for an approval, the change is withdrawn and nothing is applied. Continue? [y/N] 
 [Rescue::RoutesOnlineRefused] andromedad refused change 0b6f2c1e (ring0_immutable): the model routes are unchanged.
 [Rescue::RoutesOnlineApplied] Generation 18 is active (change 0b6f2c1e): the model routes are the factory's again, and the generation passed its verification.
 [Rescue::RoutesOnlineRolledBack] Change 0b6f2c1e was rolled back: the new generation failed its verification (model.route failed). The model routes are as they were.
@@ -383,7 +383,8 @@
 [Rescue::RoutesOnlineUnverified] Generation 18 (change 0b6f2c1e) was applied, but its verification failed and it could not be rolled back (verification_unrecovered): it needs a person. Run `andromeda doctor`.
 [Rescue::RoutesOnlineUnclear] andromedad's answer about change 0b6f2c1e did not carry change.digest: nothing was applied; `andromeda rescue status` shows the current generation.
 [Rescue::RoutesOnlineUnclear] andromedad's answer did not carry current: nothing was submitted.
-[Rescue::RoutesOnlineNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress). This CLI does not approve changes yet (it cannot check a change's digest): the change is left awaiting approval, for the console. Nothing was applied.
+[Rescue::RoutesOnlineNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet (it cannot check a change's digest): it was withdrawn. Nothing was applied. To reset the routes, stop andromedad (restart the container, or `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`.
+[Rescue::RoutesOnlineNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet (it cannot check a change's digest): it could not be withdrawn and waits for an approval, but approving it applies nothing. Nothing was applied. To reset the routes, stop andromedad (restart the container, or `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`.
 [Rescue::RoutesOnlineMoved] The active view is generation 17, andromedad's current one is 18: a generation is being activated. Nothing was submitted; run the command again.
 [Rescue::RoutesPinned] Done online: the two files keep an overlay equal to today's factory content, so a later image update that changes them keeps this content (listed as a factory-update conflict). With andromedad stopped, `andromeda rescue reset-routes` removes the overlay instead.
 [Rescue::ChangesNotServed] This andromedad does not serve /v2/changes yet: nothing was changed.

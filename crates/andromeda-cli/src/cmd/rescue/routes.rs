@@ -12,12 +12,15 @@
 //!   then, T02 allowing it, `POST /v2/changes/{id}/apply`; andromedad
 //!   verifies the generation as for any activation (`model.route`
 //!   included, F07-A7). Where T02 asks, the approval is T10 §4.6.3's, which
-//!   this CLI does not give a change (it cannot check a change's digest):
-//!   the change is left awaiting approval, named, and nothing is applied.
-//! - **Outcomes** (ADR 0007): applied (exit 0); applied but unverified and
-//!   not rolled back (exit 8, "needs a person"); rolled back after a failed
-//!   verification (exit 8); superseded by another generation (exit 6);
-//!   refused (deny 5, else 6); no answer (exit 1, the change named).
+//!   this CLI does not give a change yet (it cannot check a change's
+//!   digest): the change is withdrawn (an approval in the console would
+//!   apply nothing, and a rerun would submit another), and the output
+//!   names the offline form.
+//! - **Outcomes** (ADR 0007; exits per T10 §4.4): applied (0); approval
+//!   needed or denied by policy (5); superseded by another generation
+//!   (409, 6); applied but unverified and not rolled back, or rolled back
+//!   after a failed verification (8); refused by validation, or no answer
+//!   (1, the change named).
 //! - **Unlike the offline form**: T08's `reset_routes` drops the two
 //!   overlay entries; a change can only put or delete, so the entries stay,
 //!   equal to today's factory content. A later image update that changes
@@ -224,11 +227,6 @@ fn resets(current: [Option<File>; 2], factory: &Path) -> Result<Vec<Reset>, Stri
     Ok(out)
 }
 
-/// How long the apply waits for an approval to reach its change: the
-/// decision is synced into the change at andromedad's next sync, at most
-/// its 30 s maintenance period (release item 34 syncs at once).
-const SYNC_WAIT: Duration = Duration::from_secs(40);
-
 /// The operator's change, submitted and applied (module doc).
 pub(super) fn online(context: &super::Context) -> Result<(), CliError> {
     let output = context.output;
@@ -285,10 +283,11 @@ pub(super) fn online(context: &super::Context) -> Result<(), CliError> {
     match change["state"].as_str() {
         Some("approved") => {}
         // T02 asks (degraded principal separation, or what loosens): the
-        // approval is T10 §4.6.3's (coordinator, 2026-12-13), and that flow
-        // does not approve a change from this CLI, which cannot check a
-        // change's digest (`approvals approve`'s `CannotVerify`): the
-        // change waits, named, for the console. `--yes` approves nothing.
+        // approval is T10 §4.6.3's (coordinator, 2026-12-13), which this
+        // CLI does not give a change yet (`approvals approve` cannot check
+        // a change's digest). Approving it in the console would apply
+        // nothing and a rerun would submit another, so it is withdrawn.
+        // `--yes` approves nothing.
         Some("awaiting_approval") => {
             let reasons = change["decision"]["reasons"]
                 .as_array()
@@ -298,12 +297,16 @@ pub(super) fn online(context: &super::Context) -> Result<(), CliError> {
                 .map(sanitize_line)
                 .collect::<Vec<_>>()
                 .join(", ");
+            let withdrawn = client
+                .send(Method::Post, &format!("/v2/changes/{id}/withdraw"), None)
+                .is_ok_and(|w| w["change"]["state"] == "withdrawn");
             return Err(failed(
                 output,
-                exit::CONFLICT,
+                exit::POLICY,
                 RescueMsg::RoutesOnlineNeedsApproval {
                     change: id,
                     reasons,
+                    withdrawn,
                 },
             ));
         }
@@ -373,10 +376,10 @@ fn unknown(output: Output, change: &str, why: &str) -> CliError {
     )
 }
 
-/// Rejected at submission (state `rejected`): T02's deny is exit 5, as
-/// any policy refusal (failure.rs); a validation or a broker refusal
-/// (`decision` null, or `ask` without an approval) is exit 6. The reasons
-/// are T02's codes, else the result's code.
+/// Rejected at submission (state `rejected`): T02's deny, or a policy code
+/// (failure.rs), is exit 5; a validation refusal (`decision` null) is exit
+/// 1, as 422 `invalid_change` is (T10 §4.4). The reasons are T02's codes,
+/// else the result's code.
 fn refused(output: Output, change: &Value, id: &str) -> CliError {
     let mut reasons: Vec<String> = change["decision"]["reasons"]
         .as_array()
@@ -390,11 +393,11 @@ fn refused(output: Output, change: &Value, id: &str) -> CliError {
     {
         reasons.push(code);
     }
-    let exit = if change["decision"]["effect"] == "deny" {
-        exit::POLICY
-    } else {
-        exit::CONFLICT
-    };
+    // T10 §4.4: denied by policy is 5; a validation refusal is what the
+    // same code would be over HTTP (422 `invalid_change` is 1).
+    let policy = change["decision"]["effect"] == "deny"
+        || reasons.iter().any(|r| crate::failure::is_policy_code(r));
+    let exit = if policy { exit::POLICY } else { exit::RUNTIME };
     failed(
         output,
         exit,
@@ -405,33 +408,14 @@ fn refused(output: Output, change: &Value, id: &str) -> CliError {
     )
 }
 
-/// `POST /v2/changes/{id}/apply`. An approval not yet in the change (422
-/// `approval_required`: the decision reaches it at the next sync) is
-/// waited for, at most [`SYNC_WAIT`], and the apply sent once more.
+/// `POST /v2/changes/{id}/apply`, the change being `approved` (it does
+/// not go back to awaiting an approval).
 fn apply(output: Output, client: &Client, id: &str, digest: &str) -> Result<Value, CliError> {
     let path = format!("/v2/changes/{id}/apply");
     let body = json!({"expected_digest": digest});
-    let send = || client.send_within(Method::Post, &path, Some(&body), APPLY_DEADLINE);
-    let answer = match send() {
-        Err(e) if e.status() == Some(422) && e.code() == Some("approval_required") => {
-            let deadline = std::time::Instant::now() + SYNC_WAIT;
-            loop {
-                let state = client
-                    .send(Method::Get, &format!("/v2/changes/{id}"), None)
-                    .ok()
-                    .and_then(|c| c["change"]["state"].as_str().map(str::to_owned));
-                if state.as_deref() != Some("awaiting_approval")
-                    || std::time::Instant::now() >= deadline
-                {
-                    break;
-                }
-                std::thread::sleep(Duration::from_secs(1));
-            }
-            send()
-        }
-        answer => answer,
-    };
-    answer.map_err(|e| apply_failed(output, client, id, &e))
+    client
+        .send_within(Method::Post, &path, Some(&body), APPLY_DEADLINE)
+        .map_err(|e| apply_failed(output, client, id, &e))
 }
 
 /// What andromedad answered when the apply did not succeed (changes.rs

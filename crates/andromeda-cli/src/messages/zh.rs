@@ -1490,7 +1490,7 @@ fn rescue(message: &RescueMsg) -> String {
             format!("已从 LISA_HOME 删除 {count} 个路径；受代际跟踪的保留。")
         }
         RescueMsg::RoutesOnlinePrompt { current, files } => format!(
-            "andromedad 在运行：将经一次变更在新代际里把 {files} 换成出厂的内容（当前是 {}），并像对待任何一次生效那样验证；andromedad 要求批准时，用确认码批准。继续？[y/N] ",
+            "andromedad 在运行：将经一次变更在新代际里把 {files} 换成出厂的内容（当前是 {}），并像对待任何一次生效那样验证；andromedad 要求批准时撤回变更，什么都不应用。继续？[y/N] ",
             or_unknown(*current)
         ),
         RescueMsg::RoutesOnlineRefused { change, reasons } => {
@@ -1517,9 +1517,20 @@ fn rescue(message: &RescueMsg) -> String {
             "代际 {}（变更 {change}）已应用，但没有通过验证，也没能回滚（{code}）：需要人来处理。请运行 `andromeda doctor`。",
             or_unknown(*generation)
         ),
-        RescueMsg::RoutesOnlineNeedsApproval { change, reasons } => format!(
-            "andromedad 要求批准变更 {change}（{reasons}）。这个 CLI 还不批准变更（它无法核对变更的摘要）：变更留在待批准状态，交给 console。什么都没有应用。"
-        ),
+        RescueMsg::RoutesOnlineNeedsApproval {
+            change,
+            reasons,
+            withdrawn,
+        } => {
+            let state = if *withdrawn {
+                "已撤回它"
+            } else {
+                "没能撤回，它在等待批准，但批准它什么都不会应用"
+            };
+            format!(
+                "andromedad 要求批准变更 {change}（{reasons}），这个 CLI 还不能批准变更（它无法核对变更的摘要）：{state}。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。"
+            )
+        }
         RescueMsg::RoutesOnlineUnclear { field, change } => match change {
             Some(change) => format!(
                 "andromedad 关于变更 {change} 的应答里没有 {field}：什么都没有应用；`andromeda rescue status` 显示当前代际。"

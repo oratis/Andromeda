@@ -1727,7 +1727,7 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::RoutesOnlinePrompt { current, files } => format!(
             "andromedad is running: a change will make {files} the factory's in a new generation \
              (the current one is {}), verified as for any activation; should andromedad ask for an \
-             approval, it is given with a confirmation code. Continue? [y/N] ",
+             approval, the change is withdrawn and nothing is applied. Continue? [y/N] ",
             or_unknown(*current)
         ),
         RescueMsg::RoutesOnlineRefused { change, reasons } => format!(
@@ -1759,11 +1759,24 @@ fn rescue(message: &RescueMsg) -> String {
              not be rolled back ({code}): it needs a person. Run `andromeda doctor`.",
             or_unknown(*generation)
         ),
-        RescueMsg::RoutesOnlineNeedsApproval { change, reasons } => format!(
-            "andromedad asks for an approval of change {change} ({reasons}). This CLI does not \
-             approve changes yet (it cannot check a change's digest): the change is left awaiting \
-             approval, for the console. Nothing was applied."
-        ),
+        RescueMsg::RoutesOnlineNeedsApproval {
+            change,
+            reasons,
+            withdrawn,
+        } => {
+            let state = if *withdrawn {
+                "it was withdrawn"
+            } else {
+                "it could not be withdrawn and waits for an approval, but approving it applies \
+                 nothing"
+            };
+            format!(
+                "andromedad asks for an approval of change {change} ({reasons}), which this CLI \
+                 does not give a change yet (it cannot check a change's digest): {state}. Nothing \
+                 was applied. To reset the routes, stop andromedad (restart the container, or \
+                 `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`."
+            )
+        }
         RescueMsg::RoutesOnlineUnclear { field, change } => match change {
             Some(change) => format!(
                 "andromedad's answer about change {change} did not carry {field}: nothing was \

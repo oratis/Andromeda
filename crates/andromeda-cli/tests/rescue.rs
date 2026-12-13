@@ -2504,45 +2504,61 @@ fn reset_routes_online_submits_and_applies() {
 }
 
 /// T02 asking (coordinator, 2026-12-13): the approval is T10 §4.6.3's,
-/// and that flow does not approve a change from the CLI (`approvals
-/// approve` cannot check a change's digest): the change waits for the
-/// console, named with T02's reasons; nothing is decided or applied, and
-/// `--yes` approves nothing. An apply that meets 422 `approval_required`
-/// (the decision not yet synced into the change) waits for the sync and is
-/// sent once more.
+/// which this CLI does not give a change (`approvals approve` cannot check
+/// a change's digest). Nothing is decided or applied and `--yes` approves
+/// nothing; the change is withdrawn, since approving it in the console
+/// would apply nothing and a rerun would submit another; the output names
+/// it with T02's reasons and the offline form; exit 5 (T10 §4.4). A
+/// withdrawal refused says the change waits and that approving it applies
+/// nothing.
 #[test]
-fn reset_routes_online_leaves_an_ask_to_the_console_and_waits_out_a_sync() {
+fn reset_routes_online_withdraws_a_change_that_needs_an_approval() {
     let v = volume();
     three_generations(&v);
     let ask = json!({"effect": "ask", "reasons": [{"code": "adds_egress", "message": "x"}],
                      "approval": APPROVAL});
-    let socket = v.dir.path().join("ask.sock");
-    let seen = andromedad_script(
-        &socket,
-        ONLINE_HEALTH,
-        vec![
-            (
-                "GET /v2/generations".to_owned(),
-                vec![(200, r#"{"current":3}"#.to_owned())],
-            ),
-            (
-                "POST /v2/changes".to_owned(),
-                vec![(201, submitted("awaiting_approval", &ask, &Value::Null))],
-            ),
-        ],
-    );
-    let output = rescue_on(&socket, &v.config, &["--yes", "reset-routes"], true);
-    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    let run = |name: &str, withdraw: (u16, String)| {
+        let socket = v.dir.path().join(format!("{name}.sock"));
+        let seen = andromedad_script(
+            &socket,
+            ONLINE_HEALTH,
+            vec![
+                (
+                    "GET /v2/generations".to_owned(),
+                    vec![(200, r#"{"current":3}"#.to_owned())],
+                ),
+                (
+                    format!("POST /v2/changes/{CHANGE}/withdraw"),
+                    vec![withdraw],
+                ),
+                (
+                    "POST /v2/changes".to_owned(),
+                    vec![(201, submitted("awaiting_approval", &ask, &Value::Null))],
+                ),
+            ],
+        );
+        let output = rescue_on(&socket, &v.config, &["--yes", "reset-routes"], true);
+        let requests = seen.lock().unwrap().clone();
+        (output, requests)
+    };
+
+    let withdrawn = json!({"change": {"id": CHANGE, "state": "withdrawn"}}).to_string();
+    let (output, requests) = run("withdrawn", (200, withdrawn));
+    assert_eq!(output.status.code(), Some(5), "{}", text(&output.stderr));
     let err = text(&output.stderr);
+    for part in [
+        &format!("approval of change {CHANGE} (adds_egress)"),
+        "it was withdrawn. Nothing was applied",
+        "then run `sudo andromeda rescue reset-routes`",
+    ] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
     assert!(
-        err.contains(&format!("approval of change {CHANGE} (adds_egress)")),
-        "{err}"
+        requests
+            .iter()
+            .any(|r| r.starts_with(&format!("POST /v2/changes/{CHANGE}/withdraw"))),
+        "{requests:?}"
     );
-    assert!(
-        err.contains("left awaiting approval, for the console"),
-        "{err}"
-    );
-    let requests = seen.lock().unwrap().clone();
     assert!(
         !requests
             .iter()
@@ -2550,53 +2566,20 @@ fn reset_routes_online_leaves_an_ask_to_the_console_and_waits_out_a_sync() {
         "{requests:?}"
     );
 
-    let allow = json!({"effect": "allow", "reasons": [], "approval": null});
-    let socket = v.dir.path().join("sync.sock");
-    let seen = andromedad_script(
-        &socket,
-        ONLINE_HEALTH,
-        vec![
-            (
-                "GET /v2/generations".to_owned(),
-                vec![(200, r#"{"current":3}"#.to_owned())],
-            ),
-            (
-                format!("POST /v2/changes/{CHANGE}/apply"),
-                vec![
-                    (422, error("approval_required", "awaiting_approval", None)),
-                    (200, applied(None)),
-                ],
-            ),
-            (
-                format!("GET /v2/changes/{CHANGE}"),
-                vec![(
-                    200,
-                    json!({"change": {"id": CHANGE, "state": "approved"}}).to_string(),
-                )],
-            ),
-            (
-                "POST /v2/changes".to_owned(),
-                vec![(201, submitted("approved", &allow, &Value::Null))],
-            ),
-        ],
-    );
-    let output = rescue_on(&socket, &v.config, &["--yes", "reset-routes"], true);
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let final_state = error("change_final", "the change is final", None);
+    let (output, requests) = run("not-withdrawn", (409, final_state));
+    assert_eq!(output.status.code(), Some(5), "{}", text(&output.stderr));
+    let err = text(&output.stderr);
     assert!(
-        text(&output.stdout).contains("Generation 4 is active"),
-        "{}",
-        text(&output.stdout)
-    );
-    let requests = seen.lock().unwrap().clone();
-    assert_eq!(
-        requests.iter().filter(|r| r.contains("/apply")).count(),
-        2,
-        "{requests:?}"
+        err.contains(
+            "could not be withdrawn and waits for an approval, but approving it applies nothing"
+        ),
+        "{err}"
     );
     assert!(
-        requests
+        !requests
             .iter()
-            .any(|r| r.starts_with(&format!("GET /v2/changes/{CHANGE}"))),
+            .any(|r| r.contains("/decide") || r.contains("/apply")),
         "{requests:?}"
     );
 }
@@ -2730,9 +2713,10 @@ fn reset_routes_online_says_what_became_of_the_change() {
     );
 }
 
-/// Rejected at submission is a refusal, nothing applied (deny 5, else 6);
-/// an answer without `current` submits nothing; model files already the
-/// factory's submit nothing, and say so.
+/// Rejected at submission is a refusal, nothing applied, with T10 §4.4's
+/// exits: T02's deny, or a policy code, 5; a validation refusal 1 (as 422
+/// `invalid_change`); an answer without `current` submits nothing; model
+/// files already the factory's submit nothing, and say so.
 #[test]
 fn reset_routes_online_refusals_and_nothing_to_do() {
     let v = volume();
@@ -2755,7 +2739,7 @@ fn reset_routes_online_refusals_and_nothing_to_do() {
         current,
         &["--yes", "reset-routes"],
     );
-    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     assert!(
         text(&out.stderr).contains(&format!("refused change {CHANGE} (validation_failed)")),
         "{}",
@@ -2771,6 +2755,15 @@ fn reset_routes_online_refusals_and_nothing_to_do() {
             201,
             submitted("rejected", &deny, &json!({"code": "ring0_immutable"})),
         ),
+        current,
+        &["--yes", "reset-routes"],
+    );
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
+    let ring0 = json!({"code": "ring0_immutable", "message": "x"});
+    let (out, _) = run(
+        "ring0",
+        (200, applied(None)),
+        (201, submitted("rejected", &Value::Null, &ring0)),
         current,
         &["--yes", "reset-routes"],
     );

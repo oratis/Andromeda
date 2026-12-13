@@ -574,10 +574,12 @@ pub(crate) enum RescueMsg {
         field: String,
         change: Option<String>,
     },
-    /// T02 asks for an approval, which this CLI cannot give a change.
+    /// T02 asks for an approval, which this CLI cannot give a change; the
+    /// change is withdrawn (or could not be).
     RoutesOnlineNeedsApproval {
         change: String,
         reasons: String,
+        withdrawn: bool,
     },
     RoutesOnlineMoved {
         view: Option<u64>,
@@ -3135,6 +3137,12 @@ mod tests {
             RescueMsg::RoutesOnlineNeedsApproval {
                 change: text("0b6f2c1e"),
                 reasons: text("adds_egress"),
+                withdrawn: true,
+            },
+            RescueMsg::RoutesOnlineNeedsApproval {
+                change: text("0b6f2c1e"),
+                reasons: text("adds_egress"),
+                withdrawn: false,
             },
             RescueMsg::RoutesOnlineMoved {
                 view: Some(17),
