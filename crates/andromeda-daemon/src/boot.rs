@@ -192,6 +192,10 @@ pub struct Booted {
     /// T08-7's `ChangeService` to settle their records once it is open
     /// (`ChangeService::recovered`, Track A).
     pub recovered_changes: Vec<crate::start_recovery::RecoveredChange>,
+    /// The generation step 8 made current itself at this start (the first
+    /// generation, or a factory update), audited as `generation.activated`;
+    /// `None` when it activated an existing one.
+    pub activated: Option<Activation>,
     /// Step 11 for step 13: LISA's environment, with a gateway token
     /// rotated before each of its starts (`gateway::LisaTokens`).
     pub gateway_start: crate::gateway::GatewayStart,
@@ -385,8 +389,8 @@ async fn boot_locked(
         // counter, whose fallback makes a new current generation.
         let recovered_changes = crate::start_recovery::recover(paths, &storage.audit, now).await?;
         let (active, activated) = activate_generation(paths, now)?;
-        if let Some(activated) = activated {
-            record_activation(&storage.audit, &activated, now).await?;
+        if let Some(activated) = &activated {
+            record_activation(&storage.audit, activated, now).await?;
         }
         // A boot loop enters safe mode here; the decision below falls back.
         crate::start_recovery::count(paths, active.generation, &storage.audit, rollback, now)
@@ -411,24 +415,35 @@ async fn boot_locked(
                 models,
                 tokens,
                 recovered_changes,
+                activated,
             )
         })
     }
     .await;
-    let (active, safe_mode, held, rules, budgets, secrets, models, tokens, recovered_changes) =
-        match loaded {
-            Ok(loaded) => loaded,
-            Err(failure) => {
-                stop(
-                    &storage.writer,
-                    &storage.audit,
-                    "startup_failed",
-                    Some(&failure),
-                )
-                .await;
-                return Err(failure);
-            }
-        };
+    let (
+        active,
+        safe_mode,
+        held,
+        rules,
+        budgets,
+        secrets,
+        models,
+        tokens,
+        recovered_changes,
+        activated,
+    ) = match loaded {
+        Ok(loaded) => loaded,
+        Err(failure) => {
+            stop(
+                &storage.writer,
+                &storage.audit,
+                "startup_failed",
+                Some(&failure),
+            )
+            .await;
+            return Err(failure);
+        }
+    };
     let generation = active.generation;
     let rules = Arc::new(rules);
     let secrets = Arc::new(secrets);
@@ -614,6 +629,7 @@ async fn boot_locked(
         safe_mode,
         held,
         recovered_changes,
+        activated,
         gateway_start: crate::gateway::GatewayStart {
             lisa: Arc::clone(&model_gateway.lisa) as Arc<dyn crate::gateway::LisaEnvSource>,
             runs: Arc::clone(&model_gateway.lisa) as Arc<dyn crate::gateway::RunEnvSource>,
@@ -1509,7 +1525,7 @@ fn unusable_generation_fix(
 fn activate_generation(
     paths: &Paths,
     now: DateTime<Utc>,
-) -> Result<(Active, Option<Activated>), StartupFailure> {
+) -> Result<(Active, Option<Activation>), StartupFailure> {
     use andromeda_harness::store::GenerationStore;
     use andromeda_harness::view::{Layout, ensure_active};
     const CHECK: &str = "check generations/ and harness.d/ on the state volume (T08 §4.4)";
@@ -1555,20 +1571,36 @@ fn activate_generation(
             "the current generation is a factory update without a verification result (T08-9)"
         );
     }
+    // Release item 30: overlay files the new factory layer also changed
+    // keep the overlay's content (T08 §4.1); said here, in the audit
+    // record and on the activation, never only in the generation's meta.
+    if let Some(update) = started
+        .factory_update
+        .as_ref()
+        .filter(|u| u.overlay_dropped.is_none() && !u.conflicts.is_empty())
+    {
+        tracing::warn!(
+            generation = %update.generation,
+            conflicts = update.conflicts.len(),
+            "the overlay keeps its own content in files the new factory layer also changed"
+        );
+    }
     let good = store.pointers().ok().and_then(|p| p.good);
     let activated = if first {
-        Some(Activated {
+        Some(Activation {
             generation: started.current,
             previous: None,
             source: "factory",
             overlay_dropped: None,
+            conflicts: Vec::new(),
         })
     } else {
-        started.factory_update.as_ref().map(|update| Activated {
+        started.factory_update.as_ref().map(|update| Activation {
             generation: update.generation,
             previous: store.meta(update.generation).ok().and_then(|m| m.parent),
             source: "factory_update",
             overlay_dropped: update.overlay_dropped.clone(),
+            conflicts: update.conflicts.clone(),
         })
     };
     Ok((
@@ -1582,27 +1614,43 @@ fn activate_generation(
 
 /// A generation step 8 made current itself: generation 1 on the first
 /// start, or a factory update (T08-14).
-#[derive(Debug, Clone)]
-struct Activated {
-    generation: GenerationId,
-    previous: Option<GenerationId>,
-    source: &'static str,
-    overlay_dropped: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Activation {
+    pub generation: GenerationId,
+    pub previous: Option<GenerationId>,
+    /// `factory` or `factory_update`.
+    pub source: &'static str,
+    /// Why a factory update dropped the overlay (it did not pass the check
+    /// on the new factory layer), if it did.
+    pub overlay_dropped: Option<String>,
+    /// A factory update's overlay entries (`<domain>:<path>`) whose path
+    /// the new factory layer also changed: the overlay keeps its own
+    /// content there (T08 §4.1, release item 30). With `overlay_dropped`,
+    /// every overlay entry, all of them dropped. Sorted; empty otherwise.
+    pub conflicts: Vec<String>,
 }
+
+/// How many conflicts `generation.activated` lists by path; the rest are
+/// counted (`conflicts_unlisted`).
+pub const CONFLICTS_LISTED: usize = 32;
 
 /// `generation.activated` for what step 8 made current (T04 §4.3 status:
 /// the audit used not to show either). A dropped overlay is in the record,
 /// the operator's notice besides the log.
 async fn record_activation(
     audit: &AuditLog,
-    activated: &Activated,
+    activated: &Activation,
     now: DateTime<Utc>,
 ) -> Result<(), StartupFailure> {
     let generation = activated.generation;
+    let conflicts = activated.conflicts.len();
     let summary = match (activated.source, &activated.overlay_dropped) {
         ("factory", _) => format!("generation {generation}: the factory layer, on the first start"),
         (_, Some(_)) => format!(
             "generation {generation}: a new factory layer, without the overlay (it did not pass the check)"
+        ),
+        _ if conflicts > 0 => format!(
+            "generation {generation}: a new factory layer; the overlay keeps its own content in {conflicts} file(s) it also changed"
         ),
         _ => format!("generation {generation}: a new factory layer"),
     };
@@ -1613,6 +1661,9 @@ async fn record_activation(
         "previous": activated.previous,
         "source": activated.source,
         "overlay_dropped": activated.overlay_dropped,
+        "conflicts": conflicts,
+        "conflict_paths": activated.conflicts.iter().take(CONFLICTS_LISTED).collect::<Vec<_>>(),
+        "conflicts_unlisted": conflicts.saturating_sub(CONFLICTS_LISTED),
     });
     audit
         .append(event, Durability::Sync, now)

@@ -4207,3 +4207,163 @@ async fn a_boot_loop_reaches_the_fallback_through_the_start_port() {
         (&serde_json::json!(KERNEL_SERVICE), &serde_json::json!(1))
     );
 }
+
+/// The last `generation.activated` record so far.
+fn last_activation(f: &Fixture) -> Value {
+    f.audit()
+        .into_iter()
+        .rfind(|r| r["kind"] == "generation.activated")
+        .expect("a generation.activated record")
+}
+
+/// Release item 30 (ADR 0007): at a factory update the overlay keeps its
+/// own content in files the new factory layer also changed. That is said
+/// in the start's `generation.activated` record (the count, the paths, how
+/// many more) and on the activation result, not only in the new
+/// generation's metadata; a file the update did not touch is no conflict.
+#[tokio::test]
+async fn a_factory_update_names_the_files_the_overlay_keeps() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.activated.as_ref().unwrap().source, "factory");
+    kernel.stop("test").await;
+    let first = last_activation(&f);
+    assert_eq!(
+        (
+            &first["data"]["conflicts"],
+            &first["data"]["conflict_paths"],
+            &first["data"]["conflicts_unlisted"]
+        ),
+        (
+            &serde_json::json!(0),
+            &serde_json::json!([]),
+            &serde_json::json!(0)
+        ),
+        "the first start: none"
+    );
+    let factory = f.dir.path().join("lib/defaults/harness/policy");
+    let confirm = fs::read_to_string(factory.join("50-confirm.toml")).unwrap();
+    write_generation(
+        &f.home(),
+        2,
+        "policy/50-confirm.toml",
+        &format!("{confirm}\n# pinned by the operator\n"),
+    );
+    // The new image's factory layer changes that file, and another.
+    fs::write(
+        factory.join("50-confirm.toml"),
+        format!("{confirm}\n# a newer factory version\n"),
+    )
+    .unwrap();
+    let egress = fs::read_to_string(factory.join("10-egress.toml")).unwrap();
+    fs::write(
+        factory.join("10-egress.toml"),
+        format!("{egress}\n# newer too\n"),
+    )
+    .unwrap();
+
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel
+        .activated
+        .clone()
+        .expect("a factory update at this start");
+    assert_eq!(activation.source, "factory_update");
+    assert_eq!(activation.overlay_dropped, None);
+    assert_eq!(activation.conflicts, ["andromeda:policy/50-confirm.toml"]);
+    // A viewer sees the counts, never the paths (F06 §3.7).
+    let (status, viewed) = call(
+        &kernel.viewer_router(),
+        f.me + 3,
+        "GET",
+        "/v2/audit?kind=generation.activated&limit=1",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{viewed}");
+    let shown = &viewed["records"][0]["data"];
+    assert_eq!(shown["conflicts"], 1, "{viewed}");
+    assert_eq!(shown["conflicts_unlisted"], 0);
+    assert!(shown.get("conflict_paths").is_none(), "{viewed}");
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["source"], "factory_update");
+    assert_eq!(record["data"]["conflicts"], 1);
+    assert_eq!(
+        record["data"]["conflict_paths"],
+        serde_json::json!(["andromeda:policy/50-confirm.toml"])
+    );
+    assert_eq!(record["data"]["conflicts_unlisted"], 0);
+    assert!(
+        record["summary"].as_str().unwrap().contains("in 1 file(s)"),
+        "{record}"
+    );
+}
+
+/// The same with a factory update that changes only files the overlay does
+/// not hold: no conflicts, in the record (`0`, `[]`, `0`) and on the result.
+#[tokio::test]
+async fn a_factory_update_without_conflicts_names_none() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    let factory = f.dir.path().join("lib/defaults/harness/policy");
+    let confirm = fs::read_to_string(factory.join("50-confirm.toml")).unwrap();
+    write_generation(
+        &f.home(),
+        2,
+        "policy/50-confirm.toml",
+        &format!("{confirm}\n# pinned by the operator\n"),
+    );
+    let egress = fs::read_to_string(factory.join("10-egress.toml")).unwrap();
+    fs::write(
+        factory.join("10-egress.toml"),
+        format!("{egress}\n# newer\n"),
+    )
+    .unwrap();
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel
+        .activated
+        .clone()
+        .expect("a factory update at this start");
+    assert_eq!(activation.source, "factory_update");
+    assert_eq!(activation.conflicts, Vec::<String>::new());
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["conflicts"], 0);
+    assert_eq!(record["data"]["conflict_paths"], serde_json::json!([]));
+    assert_eq!(record["data"]["conflicts_unlisted"], 0);
+}
+
+/// Many conflicts: the record lists the first 32 paths (sorted) and counts
+/// the rest; the activation result has them all.
+#[tokio::test]
+async fn a_factory_update_lists_at_most_32_conflicts_and_counts_the_rest() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    let names: Vec<String> = (0..40).map(|i| format!("notes/f{i:02}.txt")).collect();
+    let files: Vec<(&str, &str)> = names
+        .iter()
+        .map(|n| (n.as_str(), "the overlay's\n"))
+        .collect();
+    write_generation_files(&f.home(), 2, &files);
+    let notes = f.dir.path().join("lib/defaults/harness/notes");
+    fs::create_dir_all(&notes).unwrap();
+    for i in 0..40 {
+        fs::write(notes.join(format!("f{i:02}.txt")), "the factory's\n").unwrap();
+    }
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel
+        .activated
+        .clone()
+        .expect("a factory update at this start");
+    assert_eq!(activation.conflicts.len(), 40);
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["conflicts"], 40);
+    let listed: Vec<String> = names
+        .iter()
+        .take(32)
+        .map(|n| format!("andromeda:{n}"))
+        .collect();
+    assert_eq!(record["data"]["conflict_paths"], serde_json::json!(listed));
+    assert_eq!(record["data"]["conflicts_unlisted"], 8);
+}

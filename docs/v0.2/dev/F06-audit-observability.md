@@ -242,6 +242,7 @@ CSV 会被电子表格打开：以 `=`、`+`、`-`、`@`、制表符、回车开
 | `model.request` | `provider`、`model`、`status`、`tokens_in`、`tokens_out` |
 | `exec.*` | `exit_code`、`duration_ms`、`profile` |
 | `approval.*`、`change.*`、`generation.*` | `kind`、`decision`、`generation`、`ring`、`direction` |
+| `generation.activated` | 同上一行，另加出厂层升级冲突项的两个数 `conflicts`、`conflicts_unlisted`（`conflict_paths` 是路径，不给，T08 发布项 30） |
 | `secret.*` | `name` |
 
 原则：viewer 是图形桌面里的面板，`agent` 也读得到，所以没有命令行、路径、主机、URL、备注、标题、理由与污点来源；白名单默认拒绝，新事件不登记就什么都不给。

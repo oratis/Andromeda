@@ -247,6 +247,16 @@ fn viewer_keys(kind: &str) -> &'static [&'static str] {
         ("call.authorized", _) => &["effect", "risk", "reason_codes", "tool"],
         ("call.outcome", _) => &["status", "duration_ms"],
         ("model.request", _) => &["provider", "model", "status", "tokens_in", "tokens_out"],
+        // A factory update's conflicts: the counts, never the paths.
+        ("generation.activated", _) => &[
+            "kind",
+            "decision",
+            "generation",
+            "ring",
+            "direction",
+            "conflicts",
+            "conflicts_unlisted",
+        ],
         (_, "session") => &["origin", "mode", "reason"],
         (_, "exec") => &["exit_code", "duration_ms", "profile"],
         (_, "approval" | "change" | "generation") => {
