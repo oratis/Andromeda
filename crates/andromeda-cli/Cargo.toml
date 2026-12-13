@@ -68,7 +68,8 @@ andromeda-lisa.workspace = true
 axum.workspace = true
 # A pseudo-terminal for the `keys add` echo test (T10-5) and `exec`'s
 # exit-time input flush (T10-8).
-rustix = { version = "1.1.6", features = ["fs", "process", "pty", "termios"] }
+# `net`: tests make a socket file that is bound but never listens.
+rustix = { version = "1.1.6", features = ["fs", "net", "process", "pty", "termios"] }
 tempfile = "3.20.0"
 tokio.workspace = true
 
