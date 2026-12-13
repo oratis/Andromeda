@@ -1,0 +1,36 @@
+{
+  "base_generation": 1,
+  "classification": {
+    "adds_egress": [],
+    "adds_secret_refs": [],
+    "direction": "neutral",
+    "executable": false,
+    "kinds": [
+      "skill",
+      "schedule"
+    ],
+    "packages": [],
+    "ring": "ring2"
+  },
+  "digest": "df5b6fc94e9dd411cbc231cd42101a8c9cff5ac54c4308fc1162f11f6d0bd0d0",
+  "operations": [
+    {
+      "domain": "andromeda",
+      "mode": "0644",
+      "op": "put",
+      "path": "schedules/daily.toml",
+      "sha256": "da93db77ebb07776dbd095f79fe28cbf4d42340c27bc33547ed7eeb2d3c93ea1",
+      "size": 11
+    },
+    {
+      "domain": "lisa",
+      "op": "delete",
+      "path": "skills/old/SKILL.md"
+    }
+  ],
+  "proposer": "harness",
+  "rationale": "asked for",
+  "rollback_to": null,
+  "session": "4f2a9c1e-8b3d-4e6f-9a0b-1c2d3e4f5a6b",
+  "title": "add a schedule"
+}

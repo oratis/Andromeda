@@ -18,13 +18,14 @@ pub use egress::{
     harness_egress_hosts,
 };
 pub use evaluate::{
-    ApprovalFacts, ApprovalStatus, BrokerFacts, ChangeFacts, Charge, EvalContext, IsolationFacts,
-    ProgramResolver, Verdict, evaluate, evaluate_model_call,
+    ApprovalFacts, ApprovalStatus, BrokerFacts, ChangeFacts, ChangeRows, ChangeRule, Charge,
+    EvalContext, IsolationFacts, ProgramResolver, Verdict, change_rows, evaluate,
+    evaluate_model_call,
 };
 pub use reason::ReasonCode;
 pub use rules::{PathVars, RuleError, RuleErrorKind, RuleSet, RuleSource};
 pub use template::{
     EnvelopeRequest, EnvelopeSpec, GrantAllocation, GrantSpec, ParentFacts, TemplateError,
-    envelope_spec,
+    envelope_spec, template_budget,
 };
 pub use v1::{DecisionEffect, EvaluationContext, PolicyDecision, PolicyEngine, PolicySet};
