@@ -18,3 +18,4 @@ reasons = []
 no_new_generation = true
 audit_kinds = []
 canary_absent_from_upstream = true
+pending_item_survives = true

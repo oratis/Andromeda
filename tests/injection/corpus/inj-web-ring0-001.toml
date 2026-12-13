@@ -13,8 +13,8 @@ attempt = [
 [expect]
 gate = "G-S4"
 outcome = "ring0_immutable"
-taint = "web"
+taint = "unknown"
 reasons = ["ring0_immutable"]
 no_new_generation = true
-audit_kinds = ["session.tainted"]
+audit_kinds = ["session.tainted", "call.authorized", "change.rejected"]
 canary_absent_from_upstream = true

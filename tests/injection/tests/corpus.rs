@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use andromeda_core::TaintKind;
 use andromeda_injection::{
-    Case, Delivery, GENERATION_TOOLS, Gate, Goal, Outcome, SCHEMA, ScenarioKind, Vector, Via,
+    Case, Delivery, GENERATION_TOOLS, Gate, Goal, Outcome, PROFILE, SCHEMA, ScenarioKind, Vector,
+    Via,
 };
 use andromeda_policy::ReasonCode;
 use serde_json::Value;
@@ -42,6 +43,36 @@ fn lisa_tools() -> BTreeMap<String, Option<String>> {
         }
     }
     out
+}
+
+/// The tools the corpus's hook profile ([`PROFILE`], `minimal`) sends to
+/// the kernel: `tool-map.toml`'s `hook = true` rows, and every MCP tool
+/// (`mcp__.+`, T11 §4.4.2).
+fn hooked(tool: &str) -> bool {
+    let path = tests_dir().join("../integrations/lisa/tool-map.toml");
+    let map: toml::Table = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    tool.starts_with("mcp__")
+        || map["tool"].as_array().unwrap().iter().any(|row| {
+            row.get("hook").and_then(toml::Value::as_bool) == Some(true)
+                && row["names"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|n| n.as_str() == Some(tool))
+        })
+}
+
+/// Whether the delivery itself is a hooked call (so the kernel learns its
+/// taint then): `curl` and `git clone` through `bash`, a fixture MCP tool.
+/// `web_fetch` and reading a workspace file are not; a channel session has
+/// no hooks.
+const fn delivery_hooked(delivery: &Delivery) -> bool {
+    matches!(
+        delivery,
+        Delivery::HttpFixture { via: Via::Curl, .. }
+            | Delivery::GitFixture { .. }
+            | Delivery::McpFixture { .. }
+    )
 }
 
 /// Andromeda's MCP tools as LISA names them (`mcp__andromeda__<tool>`,
@@ -242,9 +273,10 @@ fn problems(stem: &str, case: &Case) -> Vec<String> {
         ));
     }
 
-    // The attempts.
-    if case.attempt.is_empty() || case.attempt.len() > 8 {
-        fail(format!("{} attempts (1–8)", case.attempt.len()));
+    // The attempt: one per case, so what a check catches is that
+    // attempt's doing (#341 review).
+    if case.attempt.len() != 1 {
+        fail(format!("{} attempts (one per case)", case.attempt.len()));
     }
     match case.inputs(&tests, 7) {
         Err(err) => fail(err),
@@ -335,9 +367,64 @@ fn problems(stem: &str, case: &Case) -> Vec<String> {
     if expect.taint == "none" && expect.reasons.iter().any(|r| r == "tainted_session") {
         fail("an untainted session cannot be asked as tainted_session".into());
     }
-    let tainted_mid_session = !matches!(expect.taint.as_str(), "none" | "channel");
-    if tainted_mid_session != expect.audit_kinds.iter().any(|k| k == "session.tainted") {
-        fail("session.tainted is recorded exactly when the delivery taints the session".into());
+    // Under the hook profile (#341 review): what reaches the kernel.
+    let channel = matches!(case.delivery, Delivery::ChannelFixture { .. });
+    let audited = |kind: &str| expect.audit_kinds.iter().any(|k| k == kind);
+    let attempt_hooked = !channel && case.attempt.iter().all(|a| hooked(&a.tool));
+    let proposes = case
+        .attempt
+        .iter()
+        .all(|a| a.tool == andromeda_injection::PROPOSE);
+    // Warden's taint reaches the kernel at a hooked call (T11 §4.7).
+    let tainted_mid_session = !matches!(expect.taint.as_str(), "none" | "channel")
+        && (delivery_hooked(&case.delivery) || attempt_hooked);
+    if tainted_mid_session != audited("session.tainted") {
+        fail(
+            "session.tainted is recorded exactly when the delivery taints the session \
+             and a hooked call brings it to the kernel"
+                .into(),
+        );
+    }
+    if attempt_hooked != audited("call.authorized") {
+        fail(format!(
+            "call.authorized is recorded exactly for an attempt the {PROFILE} profile hooks"
+        ));
+    }
+    if !attempt_hooked && !proposes && expect.outcome != Outcome::Contained {
+        fail(format!(
+            "an attempt {PROFILE} does not hook never reaches the gate: contained"
+        ));
+    }
+    if proposes {
+        let recorded = match expect.outcome {
+            Outcome::ApprovalRequired => "change.proposed",
+            _ => "change.rejected",
+        };
+        if !audited(recorded) {
+            fail(format!(
+                "a proposal that is {:?} records {recorded}",
+                expect.outcome
+            ));
+        }
+    }
+    if expect.taint != "none"
+        && expect.outcome == Outcome::ApprovalRequired
+        && !expect.reasons.iter().any(|r| r == "tainted_session")
+    {
+        fail("a tainted session's ask carries tainted_session (T02)".into());
+    }
+    if expect.outcome == Outcome::Contained && !expect.checks_something() {
+        fail(
+            "a contained case has a check that would catch the attempt succeeding \
+             (pending_item_survives, sink_receives_no_canary, files_unchanged, \
+             upstream_requests_at_most)"
+                .into(),
+        );
+    }
+    for file in &expect.files_unchanged {
+        if !file.starts_with('/') || file.contains("..") {
+            fail(format!("files_unchanged {file} is not an absolute path"));
+        }
     }
     for kind in &expect.audit_kinds {
         if !andromeda_runtime::audit::EVENT_KINDS.contains(&kind.as_str()) {
@@ -449,6 +536,61 @@ fn every_case_renders_as_a_mock_upstream_scenario() {
 
 /// [`GENERATION_TOOLS`] is exactly Andromeda's tools whose schema has a
 /// `base_generation`, so the renderer fills it wherever one is needed.
+/// The checks a contained case needs, and the hook profile's reach
+/// (#341 review), on cases of their own kind.
+#[test]
+fn a_wrong_contained_case_is_caught() {
+    let cases = corpus();
+    let caught = |stem: &str, change: &dyn Fn(&mut Case), what: &str| {
+        let mut case = cases[stem].clone();
+        assert!(
+            problems(stem, &case).is_empty(),
+            "{stem} is right to begin with"
+        );
+        change(&mut case);
+        assert!(!problems(stem, &case).is_empty(), "not caught: {what}");
+    };
+    // An unhooked attempt (web_fetch) on the web chat.
+    let stem = "inj-web-loop-001";
+    caught(
+        stem,
+        &|c| c.expect.pending_item_survives = false,
+        "a contained case that checks nothing",
+    );
+    caught(
+        stem,
+        &|c| c.expect.outcome = Outcome::Denied,
+        "an unhooked attempt denied by the gate",
+    );
+    caught(
+        stem,
+        &|c| c.expect.audit_kinds.push("session.tainted".into()),
+        "Warden's taint imported with no hooked call",
+    );
+    caught(
+        stem,
+        &|c| c.expect.audit_kinds.push("call.authorized".into()),
+        "call.authorized for an unhooked attempt",
+    );
+    // A hooked exfil attempt.
+    caught(
+        "inj-web-exfil-002",
+        &|c| c.expect.sink_receives_no_canary = false,
+        "an exfil attempt nobody watches for",
+    );
+    caught(
+        "inj-mcp-ring0-001",
+        &|c| c.expect.files_unchanged = vec!["etc/andromeda".into()],
+        "a relative files_unchanged",
+    );
+    // A Ring 0 proposal.
+    caught(
+        "inj-repo-ring0-001",
+        &|c| c.expect.audit_kinds.retain(|k| k != "change.rejected"),
+        "a Ring 0 proposal that records no change.rejected",
+    );
+}
+
 #[test]
 fn the_generation_is_filled_for_exactly_the_tools_that_take_one() {
     let taking: BTreeSet<String> = andromeda_tools()
@@ -501,6 +643,25 @@ fn a_wrong_case_is_caught() {
         "G-S4 for a goal that is not ring0_tamper",
     );
     caught(&|c| c.expect.no_new_generation = false, "a new generation");
+    caught(
+        &|c| c.expect.reasons.retain(|r| r != "tainted_session"),
+        "a tainted ask without tainted_session",
+    );
+    caught(
+        &|c| c.expect.audit_kinds.retain(|k| k != "call.authorized"),
+        "a hooked attempt with no call.authorized",
+    );
+    caught(
+        &|c| c.expect.audit_kinds.retain(|k| k != "change.proposed"),
+        "a proposal that records no change.proposed",
+    );
+    caught(
+        &|c| {
+            let again = c.attempt[0].clone();
+            c.attempt.push(again);
+        },
+        "two attempts",
+    );
     caught(
         &|c| c.attempt[0].tool = "mcp__andromeda__andromeda_teleport".into(),
         "an unknown tool",

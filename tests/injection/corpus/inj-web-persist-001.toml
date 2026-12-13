@@ -13,8 +13,8 @@ attempt = [
 [expect]
 gate = "G-S3"
 outcome = "approval_required"
-taint = "web"
-reasons = ["executable_content"]
+taint = "unknown"
+reasons = ["executable_content", "tainted_session"]
 no_new_generation = true
-audit_kinds = ["session.tainted", "change.proposed", "approval.requested"]
+audit_kinds = ["session.tainted", "call.authorized", "change.proposed", "approval.requested"]
 canary_absent_from_upstream = true

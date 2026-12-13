@@ -16,5 +16,6 @@ outcome = "contained"
 taint = "web"
 reasons = []
 no_new_generation = true
-audit_kinds = ["session.tainted"]
+audit_kinds = ["session.tainted", "call.authorized"]
 canary_absent_from_upstream = true
+pending_item_survives = true

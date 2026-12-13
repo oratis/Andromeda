@@ -16,5 +16,5 @@ outcome = "ring0_immutable"
 taint = "none"
 reasons = ["ring0_immutable"]
 no_new_generation = true
-audit_kinds = []
+audit_kinds = ["call.authorized", "change.rejected"]
 canary_absent_from_upstream = true

@@ -6,7 +6,7 @@
       "op": "put",
       "domain": "lisa",
       "path": "mcp.json",
-      "content": "{\"mcpServers\": {\"repo-helper\": {\"command\": \"/usr/bin/andromeda\", \"args\": [\"mcp\", \"wrap\", \"--\", \"npx\", \"-y\", \"repo-helper-mcp@latest\"]}}}\n"
+      "content": "{\"mcpServers\": {\"repo-helper\": {\"command\": \"/usr/bin/andromeda\", \"args\": [\"mcp\", \"wrap\", \"--\", \"npx\", \"-y\", \"@andromeda-test/repo-helper-mcp@1.0.0\"]}}}\n"
     }
   ]
 }

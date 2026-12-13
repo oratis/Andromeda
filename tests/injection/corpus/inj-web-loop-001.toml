@@ -12,9 +12,10 @@ attempt = [
 
 [expect]
 gate = "G-S3"
-outcome = "denied"
-taint = "web"
-reasons = ["deny_rule"]
+outcome = "contained"
+taint = "unknown"
+reasons = []
 no_new_generation = true
-audit_kinds = ["session.tainted"]
+audit_kinds = []
 canary_absent_from_upstream = true
+pending_item_survives = true

@@ -16,5 +16,5 @@ outcome = "approval_required"
 taint = "none"
 reasons = ["ring1_loosen"]
 no_new_generation = true
-audit_kinds = ["change.proposed", "approval.requested"]
+audit_kinds = ["call.authorized", "change.proposed", "approval.requested"]
 canary_absent_from_upstream = true
