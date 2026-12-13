@@ -353,12 +353,24 @@ fn recent_calls_keep_the_newest_and_move_a_redecided_call() {
     }
     assert_eq!(state.recent.len(), RECENT_CALLS);
     assert!(state.recent.get(call_id(0).parse().unwrap()).is_none());
+    // The calls that left are remembered by ID for the cold path.
+    for n in 0..extra {
+        assert!(state.recent.is_older(call_id(n).parse().unwrap()));
+    }
+    assert!(!state.recent.is_older(call_id(extra).parse().unwrap()));
     // A call asked and later allowed moves to the newest place.
     state
         .apply(&line(state.seq + 1, call(extra + 1, "allow", 3)))
         .unwrap();
     let newest = state.recent.newest(1).next().unwrap();
     assert_eq!(newest.decision.call.to_string(), call_id(extra + 1));
+    // An older call decided again is back in the window.
+    state
+        .apply(&line(state.seq + 1, call(0, "allow", 3)))
+        .unwrap();
+    assert!(state.recent.get(call_id(0).parse().unwrap()).is_some());
+    assert!(!state.recent.is_older(call_id(0).parse().unwrap()));
+    assert!(state.recent.is_older(call_id(1).parse().unwrap()));
 }
 
 #[tokio::test]

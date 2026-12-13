@@ -26,7 +26,8 @@ pub use service::{
     SessionView, StoreError, TaintAck, TaintInput, TaintView, request_digest,
 };
 pub use state::{
-    CallEntry, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState, merge_taint, with_dropped,
+    CallEntry, CallTrail, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState, merge_taint,
+    with_dropped,
 };
 pub use store::{
     ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, RefLink, SessionCache, SessionDirs,

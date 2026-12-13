@@ -279,11 +279,13 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(who["principal"], "kernel");
     let (status, health) = get(&socket, "/v2/health").await;
     assert_eq!(status, 200);
-    // Steps not run yet (`PENDING_STEPS`): never reported as "ok".
-    assert_eq!(health["status"], "degraded");
+    // No startup step pending (`PENDING_STEPS` is empty) and the executor open: "ok".
+    assert_eq!(health["status"], "ok");
     assert_eq!(health["volume_schema"], 1);
     // F06 §3.2 keys this build cannot fill yet are present as null.
-    for key in ["build", "image", "disk", "generation"] {
+    // T04-12: the first start's generation, the factory's (F06 §3.2).
+    assert_eq!(health["generation"]["current"], 1, "{health}");
+    for key in ["build", "image", "disk"] {
         assert!(health[key].is_null(), "{key}");
     }
     // Step 7's posture, summarized (F06 §3.2).
@@ -2668,7 +2670,7 @@ async fn a_safe_mode_marker_at_start_holds_its_service() {
     assert_eq!(kernel.held, AtStart::Normal);
     let router = kernel.control_router();
     let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
-    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["status"], "ok");
     assert_eq!(health["safe_mode"], health_golden("inactive"));
     kernel.stop("test").await;
 
@@ -2813,7 +2815,7 @@ async fn a_rollback_at_the_start_comes_before_the_rules() {
     assert!(kernel.safe_mode.lisa_ready().await.unwrap());
     assert!(!marker.exists());
     let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
-    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["status"], "ok");
     assert_eq!(
         f.kinds().last().map(String::as_str),
         Some("safe_mode.cleared")
@@ -3100,7 +3102,7 @@ async fn a_crash_loop_on_a_harness_generation_falls_back_to_good_at_the_start() 
     assert_eq!(health["status"], "safe_mode");
     assert!(kernel.safe_mode.lisa_ready().await.unwrap());
     let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
-    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["status"], "ok");
     kernel.stop("test").await;
 
     // `lisa` crash-loops on generation 3, the fallback to good.
@@ -4580,4 +4582,319 @@ async fn a_boot_loop_reaches_the_fallback_through_the_start_port() {
         ),
         (&serde_json::json!(KERNEL_SERVICE), &serde_json::json!(1))
     );
+}
+
+/// F06 §3.2's `status` (T04-12): the first that holds, and a current
+/// generation whose verification failed makes it `degraded`; one not
+/// verified yet does not, nor one verified.
+#[test]
+fn health_status_degrades_only_for_a_failed_verification() {
+    use andromeda_daemon::health_generation::{StatusFacts, status};
+    let fine = StatusFacts {
+        audit_writable: true,
+        executor_open: true,
+        ..StatusFacts::default()
+    };
+    let with = |verified| StatusFacts {
+        current_verified: verified,
+        ..fine
+    };
+    assert_eq!(status(&with(None)), "ok", "not verified yet: not degraded");
+    assert_eq!(status(&with(Some(true))), "ok");
+    assert_eq!(status(&with(Some(false))), "degraded");
+    // The precedence: stopped, audit_unwritable, safe_mode, degraded.
+    let failed = with(Some(false));
+    assert_eq!(
+        status(&StatusFacts {
+            safe_mode: true,
+            ..failed
+        }),
+        "safe_mode"
+    );
+    assert_eq!(
+        status(&StatusFacts {
+            audit_writable: false,
+            safe_mode: true,
+            ..failed
+        }),
+        "audit_unwritable"
+    );
+    assert_eq!(
+        status(&StatusFacts {
+            stopped: true,
+            audit_writable: false,
+            ..failed
+        }),
+        "stopped"
+    );
+    for degraded in [
+        StatusFacts {
+            steps_pending: true,
+            ..fine
+        },
+        StatusFacts {
+            executor_open: false,
+            ..fine
+        },
+        StatusFacts {
+            drift_escalated: true,
+            ..fine
+        },
+    ] {
+        assert_eq!(status(&degraded), "degraded", "{degraded:?}");
+    }
+}
+
+/// `GET /v2/health`'s `generation` for `case` (F06 §3.2, pinned).
+fn generation_golden(case: &str) -> Value {
+    let golden: Value = serde_json::from_str(
+        &fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/health_generation.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    golden[case].clone()
+}
+
+/// A generation on top of the current one, made current, with `verify`
+/// as its recorded verification; the kernel then names it, as an
+/// activation does once its verification is recorded.
+fn next_generation(f: &Fixture, kernel: &Booted, n: u64, verify: Option<bool>) {
+    use andromeda_harness::store::{GenerationStore, VerifyCheck, VerifyResult};
+    write_generation_files(&f.home(), n, &[]);
+    let store = GenerationStore::open(&f.home().join("generations")).unwrap();
+    let g = andromeda_core::GenerationId::new(n).unwrap();
+    if let Some(ok) = verify {
+        let lock = store.lock().unwrap();
+        let mut meta = store.meta(g).unwrap();
+        meta.verify = Some(VerifyResult {
+            ok,
+            checks: vec![VerifyCheck {
+                name: "policy.load".into(),
+                ok,
+                ms: 3,
+            }],
+        });
+        store.update_meta(&lock, &meta).unwrap();
+    }
+    kernel.context.set_generation(g, None);
+}
+
+/// F06 §3.2's `generation` (T04-12): the current generation, `good`, the
+/// review flag and the recorded verification, as numbers and flags, the
+/// same for a viewer; `current_verified: false` while a failed generation
+/// is current (which makes the status `degraded`), cleared when another
+/// generation becomes current.
+#[tokio::test]
+async fn health_reports_the_generation_and_whether_it_verified() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let health = |uid| call(&router, uid, "GET", "/v2/health", "");
+
+    next_generation(&f, &kernel, 2, None);
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(
+        body["generation"],
+        generation_golden("unverified"),
+        "{body}"
+    );
+
+    next_generation(&f, &kernel, 3, Some(true));
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(body["generation"], generation_golden("verified"), "{body}");
+
+    next_generation(&f, &kernel, 4, Some(false));
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(body["generation"], generation_golden("failed"), "{body}");
+    assert_eq!(body["status"], "degraded");
+    // The tool account gets the same object, as a viewer does: it holds no
+    // free text (F06 §3.7).
+    let (_, tool) = health(f.me + 2).await;
+    assert_eq!(tool["generation"], body["generation"]);
+
+    // Another generation current (a person's rollback, say): cleared.
+    next_generation(&f, &kernel, 5, None);
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(body["generation"]["current"], 5);
+    assert_eq!(
+        body["generation"]["current_verified"],
+        Value::Null,
+        "{body}"
+    );
+    kernel.stop("test").await;
+}
+
+/// A store that cannot be read gives `generation: null`, never an error.
+#[tokio::test]
+async fn health_answers_without_the_generation_store() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    // The `current` pointer unreadable as a number.
+    let current = f.home().join("generations/current");
+    let kept = fs::read(&current).unwrap();
+    fs::write(&current, "not a number\n").unwrap();
+    let (status, body) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    fs::write(&current, kept).unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["generation"], Value::Null, "{body}");
+    kernel.stop("test").await;
+}
+
+/// A generation `n` on top of the current one with `source`, made current,
+/// its recorded verification `verify`; the kernel then names it.
+fn generation_from(
+    f: &Fixture,
+    kernel: &Booted,
+    n: u64,
+    source: andromeda_harness::store::Source,
+    verify: Option<bool>,
+) {
+    use andromeda_harness::store::{GenerationStore, Manifest, Meta, VerifyCheck, VerifyResult};
+    let g = |n| andromeda_core::GenerationId::new(n).unwrap();
+    let store = GenerationStore::open(&f.home().join("generations")).unwrap();
+    let lock = store.lock().unwrap();
+    let manifest = Manifest {
+        generation: g(n),
+        factory_digest: store.manifest(g(1)).unwrap().factory_digest,
+        entries: Vec::new(),
+    };
+    let meta = Meta {
+        generation: g(n),
+        parent: Some(g(n - 1)),
+        created_at: Utc::now(),
+        source,
+        proposer: "system".into(),
+        session: None,
+        tainted: false,
+        classification: None,
+        title: format!("generation {n}"),
+        verify: verify.map(|ok| VerifyResult {
+            ok,
+            checks: vec![VerifyCheck {
+                name: "policy.load".into(),
+                ok,
+                ms: 3,
+            }],
+        }),
+        factory_conflicts: Vec::new(),
+        marked_good_at: None,
+    };
+    store.write(&lock, &manifest, &meta).unwrap();
+    store.set_current(&lock, g(n)).unwrap();
+    drop(lock);
+    kernel.context.set_generation(g(n), None);
+}
+
+/// T04-16 (a v0.2.0 release blocker): any current generation whose
+/// recorded verification failed degrades the status, whatever its
+/// source: a rollback's own failed verification (`settle` records it
+/// through the same `verify()`), and a drift adoption made on top of a
+/// failed generation of any source (an adoption verifies nothing; the
+/// failed one is still in force; #385 review: a failed rollback or factory
+/// update under an adoption too). A later generation that is not failed
+/// clears it.
+#[tokio::test]
+async fn any_failed_current_generation_degrades_whatever_its_source() {
+    use andromeda_daemon::health_generation::{StatusFacts, status};
+    use andromeda_harness::store::Source;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let reported = || async {
+        let (_, body) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+        let verified = body["generation"]["current_verified"].as_bool();
+        let facts = StatusFacts {
+            audit_writable: true,
+            executor_open: true,
+            current_verified: verified,
+            ..StatusFacts::default()
+        };
+        (body["generation"].clone(), status(&facts))
+    };
+    let one = andromeda_core::GenerationId::new(1).unwrap();
+
+    generation_from(&f, &kernel, 2, Source::Rollback { to: one }, Some(false));
+    let (generation, degraded) = reported().await;
+    assert_eq!(generation["current"], 2);
+    assert_eq!(generation["current_verified"], false, "a failed rollback");
+    assert_eq!(degraded, "degraded");
+
+    let change = andromeda_core::ChangeId::new();
+    generation_from(&f, &kernel, 3, Source::Change { change }, Some(false));
+    generation_from(&f, &kernel, 4, Source::Drift {}, None);
+    let (generation, degraded) = reported().await;
+    assert_eq!(generation["current"], 4);
+    assert_eq!(
+        generation["current_verified"], false,
+        "a drift adoption over a failed change"
+    );
+    assert_eq!(degraded, "degraded");
+
+    generation_from(&f, &kernel, 5, Source::Rollback { to: one }, None);
+    let (generation, ok) = reported().await;
+    assert_eq!(generation["current_verified"], Value::Null, "cleared");
+    assert_eq!(ok, "ok");
+
+    for (n, source) in [
+        (6, Source::Rollback { to: one }),
+        (8, Source::FactoryUpdate {}),
+    ] {
+        let what = format!("a drift adoption over a failed {source:?}");
+        generation_from(&f, &kernel, n, source, Some(false));
+        generation_from(&f, &kernel, n + 1, Source::Drift {}, None);
+        let (generation, degraded) = reported().await;
+        assert_eq!(generation["current"], n + 1);
+        assert_eq!(generation["current_verified"], false, "{what}");
+        assert_eq!(degraded, "degraded", "{what}");
+    }
+
+    generation_from(&f, &kernel, 10, Source::Change { change }, None);
+    let (generation, ok) = reported().await;
+    assert_eq!(generation["current_verified"], Value::Null, "cleared again");
+    assert_eq!(ok, "ok");
+    kernel.stop("test").await;
+}
+
+/// #385 review: the object is re-read once its TTL is over even when the
+/// kernel names the same generation: a verification recorded for the
+/// generation already named shows after the TTL, not only at the next
+/// generation change.
+#[tokio::test]
+async fn the_generation_object_is_reread_after_its_ttl() {
+    use andromeda_daemon::health_generation::GenerationView;
+    use andromeda_harness::store::{GenerationStore, Source, VerifyCheck, VerifyResult};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let ttl = std::time::Duration::from_millis(600);
+    let view = GenerationView::new(kernel.paths.clone(), std::sync::Arc::clone(&kernel.context))
+        .with_ttl(ttl);
+    let change = andromeda_core::ChangeId::new();
+    generation_from(&f, &kernel, 2, Source::Change { change }, None);
+    let verified = || async { view.get().await.unwrap().current_verified };
+    assert_eq!(verified().await, None, "not verified yet");
+    let store = GenerationStore::open(&f.home().join("generations")).unwrap();
+    let lock = store.lock().unwrap();
+    let two = andromeda_core::GenerationId::new(2).unwrap();
+    let mut meta = store.meta(two).unwrap();
+    meta.verify = Some(VerifyResult {
+        ok: false,
+        checks: vec![VerifyCheck {
+            name: "policy.load".into(),
+            ok: false,
+            ms: 3,
+        }],
+    });
+    store.update_meta(&lock, &meta).unwrap();
+    drop(lock);
+    tokio::time::sleep(ttl + std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        verified().await,
+        Some(false),
+        "re-read after the TTL, the same generation named"
+    );
+    kernel.stop("test").await;
 }
