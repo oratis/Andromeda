@@ -550,17 +550,26 @@ impl KernelValues {
 struct WebTokenFault {
     why: String,
     io: Option<std::io::Error>,
+    /// What the operator does about it (F07 §3.5's `fix`).
+    fix: &'static str,
 }
 
+/// Owner or mode: what `rescue fix-perms` puts right.
+const FIX_PERMS: &str = "sudo andromeda rescue fix-perms";
+/// Anything else about the file: it is made anew when missing.
+const FIX_REMOVE: &str = "remove kernel/secrets/lisa_web_token; a new one is created at LISA's \
+                          next start";
+
 impl WebTokenFault {
-    fn mismatch(why: String) -> Self {
-        Self { why, io: None }
+    fn mismatch(why: String, fix: &'static str) -> Self {
+        Self { why, io: None, fix }
     }
 
     fn io(what: &str, error: std::io::Error) -> Self {
         Self {
             why: format!("{what}: {error}"),
             io: Some(error),
+            fix: FIX_PERMS,
         }
     }
 
@@ -584,7 +593,7 @@ fn read_web_token(path: &Path) -> Result<Option<zeroize::Zeroizing<String>>, Web
     let dir_path = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
         .file_name()
-        .ok_or_else(|| WebTokenFault::mismatch(format!("{shown} names no file")))?;
+        .ok_or_else(|| WebTokenFault::mismatch(format!("{shown} names no file"), FIX_REMOVE))?;
     let euid = rustix::process::geteuid().as_raw();
     #[allow(
         clippy::useless_conversion,
@@ -601,12 +610,15 @@ fn read_web_token(path: &Path) -> Result<Option<zeroize::Zeroizing<String>>, Web
         WebTokenFault::io(&format!("cannot inspect {}", dir_path.display()), e.into())
     })?;
     if held.st_uid != euid || mode_of(&held) & 0o077 != 0 {
-        return Err(WebTokenFault::mismatch(format!(
-            "{} must be the kernel account's (uid {euid}) and 0700, is uid {} mode {:04o}",
-            dir_path.display(),
-            held.st_uid,
-            mode_of(&held)
-        )));
+        return Err(WebTokenFault::mismatch(
+            format!(
+                "{} must be the kernel account's (uid {euid}) and 0700, is uid {} mode {:04o}",
+                dir_path.display(),
+                held.st_uid,
+                mode_of(&held)
+            ),
+            FIX_PERMS,
+        ));
     }
     let fd = match rustix::fs::openat(
         &dir,
@@ -617,30 +629,41 @@ fn read_web_token(path: &Path) -> Result<Option<zeroize::Zeroizing<String>>, Web
         Ok(fd) => fd,
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(rustix::io::Errno::LOOP) => {
-            return Err(WebTokenFault::mismatch(format!(
-                "{shown} is a symbolic link"
-            )));
+            return Err(WebTokenFault::mismatch(
+                format!("{shown} is a symbolic link"),
+                FIX_REMOVE,
+            ));
         }
         Err(e) => return Err(WebTokenFault::io(&format!("cannot open {shown}"), e.into())),
     };
     let st = rustix::fs::fstat(&fd)
         .map_err(|e| WebTokenFault::io(&format!("cannot inspect {shown}"), e.into()))?;
     let problem = if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-        Some("is not a regular file".to_owned())
+        Some(("is not a regular file".to_owned(), FIX_REMOVE))
     } else if st.st_uid != euid {
-        Some(format!(
-            "is owned by uid {}, not the kernel account (uid {euid})",
-            st.st_uid
+        Some((
+            format!(
+                "is owned by uid {}, not the kernel account (uid {euid})",
+                st.st_uid
+            ),
+            FIX_PERMS,
         ))
     } else if mode_of(&st) & !0o600 != 0 {
-        Some(format!("is mode {:04o}, must be 0600", mode_of(&st)))
+        Some((
+            format!("is mode {:04o}, must be 0600", mode_of(&st)),
+            FIX_PERMS,
+        ))
     } else if st.st_nlink != 1 {
-        Some("has other names (hard links)".to_owned())
+        Some((
+            "has other names (hard links)".to_owned(),
+            "remove kernel/secrets/lisa_web_token and every other name it has (`find <volume> \
+             -samefile kernel/secrets/lisa_web_token`); a new one is created at LISA's next start",
+        ))
     } else {
         None
     };
-    if let Some(problem) = problem {
-        return Err(WebTokenFault::mismatch(format!("{shown} {problem}")));
+    if let Some((problem, fix)) = problem {
+        return Err(WebTokenFault::mismatch(format!("{shown} {problem}"), fix));
     }
     let mut text = zeroize::Zeroizing::new(String::new());
     std::fs::File::from(fd)
@@ -655,9 +678,12 @@ fn read_web_token(path: &Path) -> Result<Option<zeroize::Zeroizing<String>>, Web
     {
         Ok(Some(zeroize::Zeroizing::new(token.to_owned())))
     } else {
-        Err(WebTokenFault::mismatch(format!(
-            "{shown} is not 64 lowercase hex characters; remove it and a new one is created"
-        )))
+        Err(WebTokenFault::mismatch(
+            format!(
+                "{shown} is not 64 lowercase hex characters; remove it and a new one is created"
+            ),
+            FIX_REMOVE,
+        ))
     }
 }
 
@@ -697,8 +723,7 @@ fn load_web_token(path: &Path, values: &KernelValues) -> Result<(), StartupFailu
             Step::Gateway,
             "secrets_unavailable",
             fault.why,
-            "sudo andromeda rescue fix-perms; a damaged token: remove \
-             kernel/secrets/lisa_web_token, a new one is created at LISA's next start",
+            fault.fix,
         )),
     }
 }

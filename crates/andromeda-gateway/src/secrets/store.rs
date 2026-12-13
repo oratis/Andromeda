@@ -378,11 +378,6 @@ fn principal_name(principal: Principal) -> &'static str {
     }
 }
 
-/// The forms of `value` that [`SecretStore::scan`] looks for: itself, hex in
-/// both cases, and base64 at each of the three offsets a value can start at
-/// inside a larger encoding (`base64("user:" + key)` starts it at byte 5).
-/// For an offset, the characters that mix in the preceding bytes, and the
-/// last group that mixes in following ones, are left out.
 /// Whether `value` appears in `haystack` the way [`SecretStore::scan`]
 /// looks for stored values: literally, as hex (either case) or inside
 /// base64, and only for values of 8 bytes or more. For secrets the kernel
@@ -395,6 +390,11 @@ pub fn appears_in(haystack: &[u8], value: &[u8]) -> bool {
             .any(|needle| memchr::memmem::find(haystack, needle).is_some())
 }
 
+/// The forms of `value` that [`SecretStore::scan`] looks for: itself, hex in
+/// both cases, and base64 at each of the three offsets a value can start at
+/// inside a larger encoding (`base64("user:" + key)` starts it at byte 5).
+/// For an offset, the characters that mix in the preceding bytes, and the
+/// last group that mixes in following ones, are left out.
 fn encodings(value: &[u8]) -> Vec<zeroize::Zeroizing<Vec<u8>>> {
     let hex = |upper: bool| {
         let digits: &[u8; 16] = if upper {

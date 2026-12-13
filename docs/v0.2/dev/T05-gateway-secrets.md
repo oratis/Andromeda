@@ -1402,9 +1402,10 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
    2. **失败关闭的载入检查**：第 10 步经描述符读它：`kernel/secrets` 不跟随链接打开，属内核账户、0700 或更严；文件不跟随链接打开，是普通文件、属内核账户、0600 或更严、没有别的名字（硬链接）、
       内容是 64 个小写十六进制字符。任一不符即按 F07 §3.5 的形状拒绝启动（`secrets_unavailable`，65）；属主、链接与权限第 3 步（`kernel_permissions`）已先拦下，与 `kernel/` 下每个文件一样。
       每次拉起 `lisa` 时读它也走同样的检查（不符为 `Broken`）。测试 `a_web_token_that_is_not_the_kernels_refuses_the_start`、`step_11_issues_a_new_lisa_token_for_every_start`。
-   3. **备份、还原与 rescue 与 `kernel/secrets/` 下的其他文件一样**：`state export` 永不包含 `kernel/secrets/`（F07 §4.x 的表）；`rescue fix-perms` 遍历整个 `kernel/`，
+   3. **备份、还原与 rescue 与 `kernel/secrets/` 下的其他文件一样**：`state export` 永不包含 `kernel/secrets/`（F07 §5.3 的表）；`rescue fix-perms` 遍历整个 `kernel/`，
       它的属主与权限随之修复；`rescue factory-reset --level all` 清空 `kernel/` 除 `audit/` 与 `.lock` 外的一切，它在其中；`restore-backup` 只动迁移碰过的文件；rescue 从不读取或显示它（与其他密钥一样）。
    4. 本条即记录。
+   **v0.2 之后**：把它移进本库需要三件事一起做：实现保留名（T11 §12 第 14 行，端点不列出、不允许 `PUT`/`DELETE`）、给守护进程一条只读的读出路径、迁移现有文件。v0.2 不做。
 
 ## 10. 对共享约定的修改建议
 
