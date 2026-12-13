@@ -94,36 +94,6 @@ const SHAPES: &[Shape] = &[
         what: "a PyPI token",
     },
     Shape {
-        prefix: b"xoxb-",
-        min: 20,
-        tail: word,
-        what: "a Slack token",
-    },
-    Shape {
-        prefix: b"xoxp-",
-        min: 20,
-        tail: word,
-        what: "a Slack token",
-    },
-    Shape {
-        prefix: b"xoxa-",
-        min: 20,
-        tail: word,
-        what: "a Slack token",
-    },
-    Shape {
-        prefix: b"xoxr-",
-        min: 20,
-        tail: word,
-        what: "a Slack token",
-    },
-    Shape {
-        prefix: b"xoxs-",
-        min: 20,
-        tail: word,
-        what: "a Slack token",
-    },
-    Shape {
         prefix: b"xapp-",
         min: 20,
         tail: word,
@@ -209,6 +179,24 @@ const SHAPES: &[Shape] = &[
     },
 ];
 
+/// Slack's `xox?-` tokens (`b`, `p`, `a`, `r`, `s`), then at least
+/// [`SLACK_MIN`] `word` bytes. The shared `xox`, the type letters and the
+/// `-` are kept apart and checked in code: as `Shape` prefixes they ran
+/// together in the binary into an `xox[abposr]-…` sequence, which the
+/// image's secret scan (`image_checks.py`, `slack-token`) reports (#347).
+const SLACK: &[u8] = b"xox";
+const SLACK_TYPES: &[u8] = b"bpars";
+const SLACK_MIN: usize = 20;
+
+fn slack(at: &[u8]) -> bool {
+    match at.strip_prefix(SLACK) {
+        Some([kind, b'-', tail @ ..]) => {
+            SLACK_TYPES.contains(kind) && tail.iter().take_while(|b| word(**b)).count() >= SLACK_MIN
+        }
+        _ => false,
+    }
+}
+
 /// What `bytes` holds that looks like a credential: the first private-key
 /// header or key prefix found, described without its value.
 pub(crate) fn embedded(bytes: &[u8]) -> Option<&'static str> {
@@ -263,6 +251,9 @@ fn key_prefix(bytes: &[u8]) -> Option<&'static str> {
                 return Some(shape.what);
             }
         }
+        if slack(&bytes[i..]) {
+            return Some("a Slack token");
+        }
     }
     None
 }
@@ -309,6 +300,10 @@ mod tests {
             "AKIAIOSFODNN7EXAMPLE",
             "AIzaSyA-abcdefghijklmnopqrstuvwxyz012345",
             "xoxb-1234567890-abcdefghijkl",
+            "xoxp-1234567890-abcdefghijkl",
+            "xoxa-1234567890-abcdefghijkl",
+            "xoxr-1234567890-abcdefghijkl",
+            "token = xoxs-1234567890-abcdefghijkl",
             "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz",
         ] {
             assert!(embedded(found.as_bytes()).is_some(), "{found}");
@@ -323,6 +318,10 @@ mod tests {
             "AKIA is the prefix of an AWS key",
             "the sk- prefix",
             "risk-abcdefghijklmnopqrstuvwxyz0123456789abcdef",
+            "xoxb1234567890-abcdefghijkl",
+            "xoxz-1234567890-abcdefghijkl",
+            "xoxb-short",
+            "abxoxb-1234567890-abcdefghijkl",
         ] {
             assert_eq!(embedded(clean.as_bytes()), None, "{clean}");
         }

@@ -1,0 +1,62 @@
+{
+  "change": {
+    "base_generation": 1,
+    "classification": {
+      "adds_egress": [],
+      "adds_secret_refs": [],
+      "direction": "neutral",
+      "executable": true,
+      "kinds": [
+        "service"
+      ],
+      "packages": [],
+      "ring": "ring2"
+    },
+    "created_at": "<time>",
+    "decision": {
+      "approval": "<approval>",
+      "effect": "ask",
+      "reasons": [
+        {
+          "code": "mode_ask_mutating",
+          "message": "the session asks before changes"
+        },
+        {
+          "code": "executable_content",
+          "message": "the change adds executable content"
+        },
+        {
+          "code": "needs_confirmation",
+          "message": "this action needs a person's confirmation"
+        }
+      ]
+    },
+    "digest": "<digest>",
+    "id": "<change>",
+    "operations": [
+      {
+        "domain": "andromeda",
+        "mode": "0644",
+        "op": "put",
+        "path": "services/web.toml",
+        "sha256": "<sha256>",
+        "size": 104
+      }
+    ],
+    "proposer": "harness",
+    "rationale": "asked for",
+    "restarts": [
+      "service:web"
+    ],
+    "rollback_to": null,
+    "session": "<session>",
+    "state": "awaiting_approval",
+    "tainted": false,
+    "title": "a change",
+    "updated_at": "<time>",
+    "validation": {
+      "findings": [],
+      "ok": true
+    }
+  }
+}
