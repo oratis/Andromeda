@@ -23,3 +23,17 @@ stages = [
   { name = "container boot test", parse = { file = "tests/images/test-container-boot.sh", var = "BOOT_DEADLINE_SECONDS" } },
   { name = "evidence upload", assume_minutes = 1, observed = "Initial allowance; reports only." },
 ]
+
+[[chain]]
+name = "release image (release.yml#images)"
+outer = { workflow = ".github/workflows/release.yml", job = "images" }
+stages = [
+  { name = "checkout and builder", assume_minutes = 2, observed = "As images.yml#container; the BuildKit image pull dominates." },
+  { name = "cold build to the OCI archive", assume_minutes = 30, observed = "No registry cache in a release, so the cold-build allowance of images.yml#container (about 1.5 minutes on colima arm64 on 2026-12-05). Calibrate from the first release runs." },
+  { name = "second export, loaded into Docker", assume_minutes = 4, observed = "Initial allowance: every step hits the builder's own cache; the time is the docker load of about 1 GB unpacked." },
+  { name = "archive check against the loaded image", assume_minutes = 1, observed = "Initial allowance: hashing about 330 MB of blobs (T12 §4.8) and one docker image inspect." },
+  { name = "layer budget, display packages, setuid and secret scans", assume_minutes = 3, observed = "As images.yml#container: about 20 seconds in total locally on 2026-12-05." },
+  { name = "syft install, SBOM and its checks", assume_minutes = 3, observed = "As images.yml#container: syft 8 s and test-sbom.sh 8 s locally on 2026-12-05." },
+  { name = "container boot test", parse = { file = "tests/images/test-container-boot.sh", var = "BOOT_DEADLINE_SECONDS" } },
+  { name = "archive, SBOM and evidence uploads", assume_minutes = 5, observed = "Initial allowance for the archive of about 330 MB compressed (T12 §4.8) plus reports." },
+]

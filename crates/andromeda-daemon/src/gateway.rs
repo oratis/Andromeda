@@ -87,14 +87,72 @@ impl std::fmt::Debug for LisaEnv {
     }
 }
 
+/// Why [`LisaEnvSource::for_next_start`] gave no environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LisaEnvError {
+    /// A wait (no gateway, an emergency stop, a full disk): that start
+    /// waits at the longest backoff and is not counted as a crash.
+    Unavailable(String),
+    /// Something that will not fix itself (a corrupt `lisa_web_token`, a
+    /// token file the kernel account cannot write): a counted failure,
+    /// which for `lisa` ends in `failed` and safe mode.
+    Broken(String),
+}
+
+impl std::fmt::Display for LisaEnvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(why) | Self::Broken(why) => f.write_str(why),
+        }
+    }
+}
+
+impl LisaEnvError {
+    /// An I/O error: a wait when it may pass by itself (space, a busy or
+    /// interrupted call), broken otherwise (permissions, a damaged file).
+    fn io(error: &std::io::Error, what: String) -> Self {
+        use std::io::ErrorKind as K;
+        match error.kind() {
+            K::StorageFull
+            | K::QuotaExceeded
+            | K::Interrupted
+            | K::WouldBlock
+            | K::TimedOut
+            | K::ResourceBusy => Self::Unavailable(what),
+            _ => Self::Broken(what),
+        }
+    }
+
+    /// A token store error, as [`LisaEnvError::io`] for its I/O.
+    fn secret(error: &andromeda_gateway::SecretError, what: &str) -> Self {
+        let shown = format!("{what}: {error}");
+        match error {
+            andromeda_gateway::SecretError::Io { source, .. } => Self::io(source, shown),
+            _ => Self::Broken(shown),
+        }
+    }
+}
+
 /// Steps 10–11's part for step 13.
 pub trait LisaEnvSource: Send + Sync + 'static {
     /// Before **every** start of `lisa`: a new gateway token (the previous
     /// one revoked) and the model environment resolved with it.
     ///
     /// # Errors
-    /// The gateway cannot issue one now: that start waits (not a crash).
-    fn for_next_start(&self) -> BoxFut<'_, Result<LisaEnv, String>>;
+    /// [`LisaEnvError::Unavailable`]: the gateway cannot issue one now and
+    /// that start waits (not a crash). [`LisaEnvError::Broken`]: it never
+    /// will as things are (a counted failure).
+    fn for_next_start(&self) -> BoxFut<'_, Result<LisaEnv, LisaEnvError>>;
+
+    /// LISA stopped, failed or is held (T11 §4.2.2): revoke the token the
+    /// last [`LisaEnvSource::for_next_start`] issued. Idempotent; called
+    /// after every attempt, also when none was issued.
+    ///
+    /// # Errors
+    /// The revocation could not be recorded.
+    fn revoke(&self) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// One scheduled run's model environment (T04 §4.7, T11 §4.3): LISA's
@@ -149,8 +207,12 @@ pub trait RunEnvSource: Send + Sync + 'static {
 pub struct NoGateway;
 
 impl LisaEnvSource for NoGateway {
-    fn for_next_start(&self) -> BoxFut<'_, Result<LisaEnv, String>> {
-        Box::pin(async { Err("the model gateway is not started (steps 10–11)".into()) })
+    fn for_next_start(&self) -> BoxFut<'_, Result<LisaEnv, LisaEnvError>> {
+        Box::pin(async {
+            Err(LisaEnvError::Unavailable(
+                "the model gateway is not started (steps 10–11)".into(),
+            ))
+        })
     }
 }
 
@@ -444,9 +506,10 @@ pub fn generation_budgets(paths: &Paths) -> Result<Budgets, String> {
 /// `kernel/secrets/lisa_web_token`, created on first use (T11 §4.2.3).
 ///
 /// # Errors
-/// The file cannot be read or written, or does not hold a token: it is
-/// never replaced, so a damaged one refuses LISA's start until removed.
-pub fn web_token(path: &Path) -> Result<String, String> {
+/// The file cannot be read or written ([`LisaEnvError::io`]), or does not
+/// hold a token ([`LisaEnvError::Broken`]): it is never replaced, so a
+/// damaged one refuses LISA's start until removed.
+pub fn web_token(path: &Path) -> Result<String, LisaEnvError> {
     let shown = path.display();
     let mut file = match std::fs::OpenOptions::new()
         .read(true)
@@ -458,16 +521,16 @@ pub fn web_token(path: &Path) -> Result<String, String> {
             let seed = crate::boot::random_seed();
             let token = hex(&seed);
             write_new(path, format!("{token}\n").as_bytes())
-                .map_err(|e| format!("cannot create {shown}: {e}"))?;
+                .map_err(|e| LisaEnvError::io(&e, format!("cannot create {shown}: {e}")))?;
             return Ok(token);
         }
-        Err(e) => return Err(format!("cannot read {shown}: {e}")),
+        Err(e) => return Err(LisaEnvError::io(&e, format!("cannot read {shown}: {e}"))),
     };
     let mut text = String::new();
     file.by_ref()
         .take(128)
         .read_to_string(&mut text)
-        .map_err(|e| format!("cannot read {shown}: {e}"))?;
+        .map_err(|e| LisaEnvError::io(&e, format!("cannot read {shown}: {e}")))?;
     let token = text.strip_suffix('\n').unwrap_or(&text);
     if token.len() == 64
         && token
@@ -476,9 +539,9 @@ pub fn web_token(path: &Path) -> Result<String, String> {
     {
         Ok(token.to_owned())
     } else {
-        Err(format!(
+        Err(LisaEnvError::Broken(format!(
             "{shown} is not 64 lowercase hex characters; remove it and a new one is created"
-        ))
+        )))
     }
 }
 
@@ -564,9 +627,14 @@ pub struct LisaTokens {
     /// (T05-16) refuses any other ([`LisaTokens::run_session`]); until it
     /// is wired every request is unattributed.
     runs: std::sync::Mutex<BTreeMap<Uuid, SessionId>>,
-    /// One start at a time: the web token is created once, and a revoke
-    /// is never interleaved with another start's issue.
+    /// One issue or revocation at a time: the web token is created once, a
+    /// revoke is never interleaved with a start's issue, and the stop
+    /// ([`GatewayStop`]) waits for a token being issued before it revokes
+    /// every token, so none outlives it.
     turn: tokio::sync::Mutex<()>,
+    /// The LISA token the last [`LisaEnvSource::for_next_start`] issued,
+    /// until [`LisaEnvSource::revoke`].
+    last: std::sync::Mutex<Option<Uuid>>,
 }
 
 impl LisaTokens {
@@ -589,30 +657,67 @@ impl std::fmt::Debug for LisaTokens {
     }
 }
 
+/// The emergency stop's refusal: a wait, not a failure (the resume starts
+/// LISA).
+fn stopped_now(what: &str) -> LisaEnvError {
+    LisaEnvError::Unavailable(format!("the emergency stop is in force: {what}"))
+}
+
+impl LisaTokens {
+    /// Revoke `token`, retried; blocking.
+    async fn revoke_one(&self, token: Uuid, what: &'static str) -> Result<(), String> {
+        let tokens = Arc::clone(&self.tokens);
+        tokio::task::spawn_blocking(move || revoke_persisted(what, || tokens.revoke(token)))
+            .await
+            .map_err(|e| format!("revoking {what}: {e}"))?
+            .map_err(|e| format!("cannot revoke {what}: {e}"))
+    }
+}
+
 impl LisaEnvSource for LisaTokens {
-    fn for_next_start(&self) -> BoxFut<'_, Result<LisaEnv, String>> {
+    fn for_next_start(&self) -> BoxFut<'_, Result<LisaEnv, LisaEnvError>> {
         Box::pin(async move {
             let _turn = self.turn.lock().await;
             // The stop revoked every token (T05 §4.9): none is issued
             // until it is cleared.
             if self.stopped.load(Ordering::SeqCst) {
-                return Err("the emergency stop is in force: LISA gets no gateway token".into());
+                return Err(stopped_now("LISA gets no gateway token"));
             }
             let tokens = Arc::clone(&self.tokens);
             let path = self.web_token.clone();
             let uid = self.harness_uid;
             let (web_token, token) = tokio::task::spawn_blocking(move || {
                 let web_token = web_token(&path)?;
-                tokens
-                    .revoke_label(TokenLabel::Lisa)
-                    .map_err(|e| format!("cannot revoke LISA's previous gateway token: {e}"))?;
+                tokens.revoke_label(TokenLabel::Lisa).map_err(|e| {
+                    LisaEnvError::secret(&e, "cannot revoke LISA's previous gateway token")
+                })?;
                 let token = tokens
                     .issue(TokenLabel::Lisa, Some(uid), None, None, Utc::now())
-                    .map_err(|e| format!("cannot issue LISA's gateway token: {e}"))?;
-                Ok::<_, String>((web_token, token))
+                    .map_err(|e| match &e {
+                        andromeda_gateway::TokenError::Store(store) => {
+                            LisaEnvError::secret(store, "cannot issue LISA's gateway token")
+                        }
+                        other => LisaEnvError::Broken(format!(
+                            "cannot issue LISA's gateway token: {other}"
+                        )),
+                    })?;
+                Ok::<_, LisaEnvError>((web_token, token))
             })
             .await
-            .map_err(|e| format!("issuing LISA's gateway token: {e}"))??;
+            .map_err(|e| LisaEnvError::Broken(format!("issuing LISA's gateway token: {e}")))??;
+            // A stop that came meanwhile set the flag first and waits for
+            // this turn to revoke every token: this one must not be handed
+            // out (#315, for #314's stop hook).
+            if self.stopped.load(Ordering::SeqCst) {
+                let _ = self
+                    .revoke_one(token.id(), "LISA's token, issued as the stop came")
+                    .await;
+                return Err(stopped_now("LISA gets no gateway token"));
+            }
+            *self
+                .last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token.id());
             let env = LisaModelEnv::build(&self.models, &self.deploy);
             let resolved = env.resolve(token.value());
             Ok(LisaEnv {
@@ -625,6 +730,23 @@ impl LisaEnvSource for LisaTokens {
             })
         })
     }
+
+    /// T11 §4.2.2: the token the last start got goes when LISA stops,
+    /// fails or is held. Nothing outstanding: nothing to do.
+    fn revoke(&self) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move {
+            let _turn = self.turn.lock().await;
+            let last = self
+                .last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            match last {
+                Some(token) => self.revoke_one(token, "LISA's token, as LISA ended").await,
+                None => Ok(()),
+            }
+        })
+    }
 }
 
 impl RunEnvSource for LisaTokens {
@@ -635,6 +757,7 @@ impl RunEnvSource for LisaTokens {
         ttl: Duration,
     ) -> BoxFut<'_, Result<RunEnv, String>> {
         Box::pin(async move {
+            let _turn = self.turn.lock().await;
             if self.stopped.load(Ordering::SeqCst) {
                 return Err("the emergency stop is in force: no run gets a gateway token".into());
             }
@@ -656,6 +779,13 @@ impl RunEnvSource for LisaTokens {
             })
             .await
             .map_err(|e| format!("issuing the run's gateway token: {e}"))??;
+            // As for LISA's: a stop that came meanwhile gets this one too.
+            if self.stopped.load(Ordering::SeqCst) {
+                let _ = self
+                    .revoke_one(token.id(), "a run's token, issued as the stop came")
+                    .await;
+                return Err("the emergency stop is in force: no run gets a gateway token".into());
+            }
             self.runs
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -688,6 +818,53 @@ impl RunEnvSource for LisaTokens {
             .map_err(|e| format!("revoking the run's gateway token: {e}"))?
             .map_err(|e| format!("cannot revoke the run's gateway token: {e}"))
         })
+    }
+}
+
+/// The gateway's part of the emergency stop (T04 §4.9 step 4, T05 §4.9),
+/// for `stop::StopHooks::gateway`: cheap to clone.
+#[derive(Clone)]
+pub struct GatewayStop {
+    gateway: Arc<Gateway>,
+    lisa: Arc<LisaTokens>,
+}
+
+impl std::fmt::Debug for GatewayStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayStop").finish_non_exhaustive()
+    }
+}
+
+impl GatewayStop {
+    /// `true`: new requests refused at G3 (503 `stopped`), the exchanges
+    /// in flight ended, and every gateway token revoked (in memory at once,
+    /// the write retried). It waits for a LISA or run token being issued
+    /// first, and those re-check the stop after issuing, so no token
+    /// outlives it. Set the stop's flag (the one step 10 was given) before
+    /// calling it. `false` (the resume): only the switch is cleared; LISA
+    /// gets a new token when it starts.
+    ///
+    /// # Errors
+    /// The revocation could not be written after its retries; the stop
+    /// holds anyway, in memory.
+    pub async fn set_stopped(&self, stopped: bool) -> Result<(), String> {
+        let _turn = self.lisa.turn.lock().await;
+        if stopped {
+            self.lisa
+                .last
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+        }
+        let gateway = Arc::clone(&self.gateway);
+        tokio::task::spawn_blocking(move || {
+            revoke_persisted("every token, for the emergency stop", || {
+                gateway.set_stopped(stopped)
+            })
+        })
+        .await
+        .map_err(|e| format!("the gateway's stop: {e}"))?
+        .map_err(|e| format!("the emergency stop's token revocation is not written: {e}"))
     }
 }
 
@@ -860,6 +1037,7 @@ impl ModelGateway {
             metering: Arc::clone(&metering),
             runs: std::sync::Mutex::new(BTreeMap::new()),
             turn: tokio::sync::Mutex::new(()),
+            last: std::sync::Mutex::new(None),
         });
         Ok(Self {
             gateway,
@@ -884,6 +1062,15 @@ impl ModelGateway {
                 tracing::error!(%error, "the model gateway stopped");
             }
         }))
+    }
+
+    /// The emergency stop's switch for the stop's hooks (T04 §4.9 step 4).
+    #[must_use]
+    pub fn stop_switch(&self) -> GatewayStop {
+        GatewayStop {
+            gateway: Arc::clone(&self.gateway),
+            lisa: Arc::clone(&self.lisa),
+        }
     }
 
     /// After a planned shutdown stopped `lisa`: its token goes too (T05
