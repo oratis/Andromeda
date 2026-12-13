@@ -9,10 +9,12 @@
 //! of every start of `lisa`: a new token, the previous one revoked
 //! (`gateway::LisaTokens`, step 13's `LisaEnvSource`). [`Booted::serve`]
 //! runs step 12, serves the gateway, runs step 13 (the supervisor,
-//! [`Booted::start_services`], spawning through the helper link) and
-//! step 14 (the scheduler, [`Booted::start_scheduler`], only with step
-//! 13's supervisor; the pid file; `READY=1` to `$NOTIFY_SOCKET`,
-//! [`crate::ready`]), keeps the helper link and the posture current, and
+//! [`Booted::start_services`], spawning through the helper link; each
+//! start of `lisa` after T11 §4.2.4's P1–P4, P2–P4 being T04-11's
+//! [`crate::drift`]) and step 14 (the scheduler, [`Booted::start_scheduler`],
+//! only with step 13's supervisor, each run after the same preflight; the
+//! pid file; `READY=1` to `$NOTIFY_SOCKET`, [`crate::ready`]), scans for
+//! drift (T08 §4.9), keeps the helper link and the posture current, and
 //! shuts down within init's 30 s ([`SERVICES_SHUTDOWN`] has the budget).
 //! Every refusal is a [`StartupFailure`] in the F07 §3.5 shape, also
 //! written to `logs/startup-failure.json` once the layout is known. There
@@ -198,9 +200,16 @@ pub struct Booted {
     /// Step 10: the model gateway and the egress proxy on `[listen]
     /// gateway`, bound by [`boot`] and served by [`Booted::serve`].
     pub model_gateway: crate::gateway::ModelGateway,
-    /// T11 §4.2.4's checks before each start of `lisa` (P1; tests that
-    /// have no LISA installed put their own).
+    /// T11 §4.2.4's checks before each start of `lisa`: P1, then P2–P4
+    /// through [`Booted::drift`] (`drift::KernelPreflight`; tests that have
+    /// no LISA installed put their own).
     pub lisa_preflight: Arc<dyn crate::start::LisaPreflight>,
+    /// T04-11: LISA's preflight P2–P4 and the drift scan while serving
+    /// (T08 §4.9, T11 §4.2.4).
+    pub drift: Arc<crate::drift::DriftGuard>,
+    /// `[drift] scan_interval_seconds` of the generation in force at the
+    /// start (the reload after an activation is T04-11 part 2's).
+    pub drift_interval: Duration,
     /// What each of step 13's spawns hid (T06 §4.14).
     pub hidden_at_spawn: Arc<crate::start::HiddenAtSpawn>,
     /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
@@ -586,6 +595,19 @@ async fn boot_locked(
         .await,
     )
     .await?;
+    // T04-11: P2–P4 before each start of `lisa`, and the drift scan.
+    let drift = Arc::new(crate::drift::DriftGuard::new(
+        paths.clone(),
+        storage.audit.clone(),
+        Arc::clone(&context),
+        config.approvals.call_ttl_seconds,
+        // What a revert finds goes to a person as the kernel's own
+        // pending change (T08 §4.9, T08-7).
+        Arc::new(crate::drift::ChangeProposals {
+            changes: changes.clone(),
+            audit: storage.audit.clone(),
+        }),
+    ));
     Ok(Booted {
         paths: paths.clone(),
         config,
@@ -625,7 +647,12 @@ async fn boot_locked(
             runs: Arc::clone(&model_gateway.lisa) as Arc<dyn crate::gateway::RunEnvSource>,
         },
         model_gateway,
-        lisa_preflight: Arc::new(crate::start::InstalledLisa),
+        lisa_preflight: Arc::new(crate::drift::KernelPreflight {
+            installed: Arc::new(crate::start::InstalledLisa),
+            home: Arc::clone(&drift),
+        }),
+        drift_interval: crate::drift::interval(paths),
+        drift,
         hidden_at_spawn: Arc::default(),
         supervisor: None,
         scheduler: None,
@@ -1883,6 +1910,10 @@ struct HealthState {
     /// Whether the executor service opened (T06-10): one that did not is
     /// its own reason in the health body (#349 review).
     executor_open: bool,
+    /// A drift escalation (T08 §4.9) makes the status at most `degraded`.
+    drift: Arc<crate::drift::DriftGuard>,
+    /// The drift scan's effective interval (`drift.interval_seconds`).
+    drift_interval: Duration,
 }
 
 /// The posture in force as `GET /v2/health` summarizes it (F06 §3.2).
@@ -1919,6 +1950,7 @@ async fn health(
     } else {
         json!(safe_mode)
     };
+    let drift = s.drift.escalation();
     // F06 §3.2: the first that holds.
     let status = if stopped {
         "stopped"
@@ -1928,11 +1960,12 @@ async fn health(
         "safe_mode"
     } else {
         // At most `degraded` while a startup step is not run
-        // (`PENDING_STEPS`, also listed in `daemon.started`) or the
-        // executor service did not open (#349 review).
+        // (`PENDING_STEPS`, also listed in `daemon.started`), the
+        // executor service did not open (#349 review), or drift is
+        // escalated (T08 §4.9).
         #[allow(clippy::const_is_empty)] // empty once every step runs
         let pending = !PENDING_STEPS.is_empty();
-        if pending || !s.executor_open {
+        if pending || !s.executor_open || drift.is_some() {
             "degraded"
         } else {
             "ok"
@@ -1959,6 +1992,18 @@ async fn health(
         "approvals": null,
         "posture": posture_summary(&s.context),
         "executor": {"open": s.executor_open},
+        // Counts only: the body is the same for every principal (F06 §3.2).
+        "drift": {
+            "escalated": drift.is_some(),
+            "since": drift.as_ref().map(|d| d.since),
+            "unreverted": drift.as_ref().map_or(0, |d| d.unreverted.len()),
+            "truncated": drift.as_ref().map_or(0, |d| d.truncated.len()),
+            // ADR 0007: clean only as of the last completed scan; `null`
+            // before the first (F06 §3.2).
+            "checked_at": s.drift.checked_at(),
+            // The effective `drift.scan_interval_seconds` (T08 §4.9).
+            "interval_seconds": s.drift_interval.as_secs(),
+        },
         "audit": {"tail_seq": tail.as_ref().map(|t| t.seq), "tail_hash": tail.map(|t| t.hash),
                   "writable": writable},
         "disk": null,
@@ -2023,6 +2068,8 @@ impl Booted {
             writer: self.writer.clone(),
             safe_mode: self.safe_mode.clone(),
             executor_open: self.executor.is_some(),
+            drift: Arc::clone(&self.drift),
+            drift_interval: self.drift_interval,
             volume_schema: match &self.volume {
                 VolumeStatus::Initialized { version } | VolumeStatus::Current { version } => {
                     *version
@@ -2206,6 +2253,8 @@ impl Booted {
         self.parts = Some(Arc::new(self.kernel_parts()));
         let pid_file = self.write_pid_file();
         let (tx, rx) = tokio::sync::watch::channel(false);
+        // T04-11: the drift scan while serving (T08 §4.9).
+        let drift = Arc::clone(&self.drift).watch(self.drift_interval, rx.clone());
         let mut servers = tokio::task::JoinSet::new();
         for (kind, path, listener) in bound {
             let router = self.router(kind, &guard);
@@ -2251,8 +2300,24 @@ impl Booted {
             tracing::error!("the posture task panicked; the posture was not kept current");
         }
         // The same for the changes' upkeep (#347 review).
-        self.shut_down(gateway, upkeep, servers, pid_file).await;
+        self.shut_down(gateway, upkeep, servers, (drift, pid_file))
+            .await;
         Ok(())
+    }
+
+    /// The drift scan at shutdown (T04-11, #372 review): the pass in
+    /// progress finishes (its reverts audited, their proposals handed
+    /// over), then the proposals on their way, all within `limit`; what is
+    /// still running then is cut short, and a proposal cut short is
+    /// audited. An adoption cut short is caught up by the next start's
+    /// step 8.
+    async fn stop_drift(&self, mut pass: tokio::task::JoinHandle<()>, limit: Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        if tokio::time::timeout_at(deadline, &mut pass).await.is_err() {
+            tracing::warn!("the drift scan's pass did not finish in time: cut short");
+            pass.abort();
+        }
+        self.drift.finish(deadline).await;
     }
 
     /// The shutdown after the listeners stopped accepting (T04 §4.3),
@@ -2262,7 +2327,7 @@ impl Booted {
         gateway: Option<tokio::task::JoinHandle<()>>,
         upkeep: tokio::task::JoinHandle<()>,
         mut servers: tokio::task::JoinSet<()>,
-        pid_file: bool,
+        (drift, pid_file): (tokio::task::JoinHandle<()>, bool),
     ) {
         // The gateway stops accepting with the control sockets, at once;
         // its requests in flight run on while the services stop.
@@ -2285,7 +2350,13 @@ impl Booted {
                 servers.abort_all();
             }
         };
-        tokio::join!(self.stop_scheduler(SCHEDULER_SHUTDOWN), requests);
+        // The drift scan's pass and proposals finish alongside, within the
+        // same 5 s.
+        tokio::join!(
+            self.stop_scheduler(SCHEDULER_SHUTDOWN),
+            requests,
+            self.stop_drift(drift, SHUTDOWN_GRACE)
+        );
         // TERM, then KILL after each service's grace, in reverse start
         // order (T04 §4.6, shutdown), within SERVICES_SHUTDOWN.
         if let Some(supervisor) = &self.supervisor
@@ -2489,6 +2560,11 @@ impl Booted {
                 Arc::new(move || Arc::clone(&context.snapshot().posture))
             },
             hidden: Arc::clone(&hidden),
+            // The proxy behind step 10's listener: `lisa`'s `harness-*`.
+            egress: Some(andromeda_executor::EgressConfig {
+                credentials: Arc::clone(&self.model_gateway.egress_credentials),
+                listen: self.model_gateway.addr,
+            }),
             audit: Arc::new(self.audit.clone()) as Arc<dyn crate::supervisor::ServiceAudit>,
             // The running kernel does not roll back (T04-12): until T04-11
             // part 2's reload ports it cannot take a new generation's rules
