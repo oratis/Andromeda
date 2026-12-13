@@ -2,14 +2,19 @@
 // installed LISA package. Prints JSON on stdout:
 //   {"api_version", "api_header", "sandbox": {mode, allowNetwork},
 //    "tools": [sorted registry names], "unregistered": [sorted names],
-//    "bwrap": {case: argv}}
+//    "bwrap": {case: argv}, "warden_names": {"mcp": {name: category},
+//    "unknown": {name: category}}, "warden_words": {SET_NAME: [words]}}
 // usage: node probe.mjs <path to node_modules/@oratis/lisa>
 //
 // The sandbox settings are LISA's own: the environment is the deployed one
 // (integrations/lisa/src/launch.rs sets LISA_SANDBOX_MODE=workspace-write
 // and never sets LISA_SANDBOX_NETWORK), and the spec comes from LISA's
 // `defaultSandboxSpec`, so a changed default shows up in the snapshot.
-// The grep argv comes from LISA's grep tool itself.
+// The grep argv comes from LISA's grep tool itself. Warden's categories
+// for the names in warden-names.json come from LISA's own classifier: the
+// gate's port of its name reading (crates/andromeda-cli/src/gate/warden.rs)
+// is tested against the same file. The vocabularies the port copies are
+// read from LISA's classify.js as they are, for check.py to compare.
 //
 // Everything that would make the bwrap argv differ between hosts is fixed
 // here: a scratch home with LISA's protected `warden` directory, TMPDIR, a
@@ -18,8 +23,10 @@
 // The scratch directory, and its real path where they differ, are written
 // as `<home>` and `<tmp>`; it is removed on exit.
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const lisa = process.argv[2];
@@ -59,6 +66,7 @@ async function probe() {
   const { resolveSandboxMode } = await load("dist/sandbox/mode.js");
   const { grepTool } = await load("dist/tools/grep.js");
   const { createTaskTool } = await load("dist/tools/task.js");
+  const { classifyToolCall } = await load("dist/warden/classify.js");
 
   // A renamed LISA_SANDBOX_MODE would leave new sessions unconfined (LISA
   // would not call bwrap, so the shim would not see the call): stop here.
@@ -125,6 +133,57 @@ async function probe() {
     }
     bwrap[name] = kept;
   }
+  // An MCP tool with no annotations (the gate never sees them) and a tool
+  // the table does not list, each with an empty input.
+  const names = JSON.parse(readFileSync(new URL("warden-names.json", import.meta.url), "utf8"));
+  const classifyCtx = { workspaceRoot: "/workspace/repo", sandboxMode: "workspace-write" };
+  const category = (tool) => classifyToolCall(tool, {}, undefined, classifyCtx).category;
+  const wardenNames = { mcp: {}, unknown: {} };
+  for (const name of Object.keys(names.mcp)) wardenNames.mcp[name] = category(`mcp__server__${name}`);
+  for (const name of Object.keys(names.unknown)) wardenNames.unknown[name] = category(name);
+  // The `*_WORDS` sets the port copies, as LISA's built classify.js has them.
+  const classifyJs = readFileSync(path.join(lisa, "dist/warden/classify.js"), "utf8");
+  const wardenWords = {};
+  for (const name of ["CREDENTIAL_WORDS", "MEASURE_WORDS", "PURCHASE_WORDS", "DELETE_WORDS", "SEND_WORDS", "PUBLISH_WORDS"]) {
+    const set = classifyJs.match(new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)\\]\\)`));
+    if (!set) throw new Error(`classify.js no longer declares ${name} as a Set literal`);
+    wardenWords[name] = [...set[1].matchAll(/"([^"]*)"/g)].map((m) => m[1]).sort();
+  }
+  // T11 §9 #13 (way 1): a model call with the proxy variables set, through
+  // LISA's own bootstrap (lisa-proxy-call.json). One stand-in listener plays
+  // the gateway's shared 7780, the proxy URL and the base URL both on it, as
+  // deployed; it records what arrives and answers as the gateway would.
+  // Last: the bootstrap installs a process-wide dispatcher.
+  const { configureProxyFromEnv, proxyAwareFetch } = await load("dist/proxy-bootstrap.js");
+  const arrived = { lines: [], connect: false, proxyAuthorization: false };
+  const listener = http.createServer((req, res) => {
+    arrived.lines.push(`${req.method} ${req.url} HTTP/${req.httpVersion}`);
+    arrived.proxyAuthorization ||= "proxy-authorization" in req.headers;
+    res.setHeader("content-type", "application/json");
+    res.end("{}");
+  });
+  listener.on("connect", (_req, socket) => {
+    arrived.connect = true;
+    socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+  });
+  await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve));
+  const port = listener.address().port;
+  process.env.HTTPS_PROXY = `http://harness-probe:pw@127.0.0.1:${port}`;
+  process.env.HTTP_PROXY = process.env.HTTPS_PROXY;
+  process.env.NO_PROXY = "127.0.0.1,localhost,::1";
+  configureProxyFromEnv();
+  const answered = await proxyAwareFetch(`http://127.0.0.1:${port}/anthropic/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": "agw_probe" },
+    body: "{}",
+  });
+  await answered.text();
+  await new Promise((resolve) => listener.close(resolve));
+  const proxyCall = {
+    lines: arrived.lines.map((line) => line.replaceAll(String(port), "<port>")),
+    connect: arrived.connect,
+    proxy_authorization: arrived.proxyAuthorization,
+  };
   const result = {
     api_version: LISA_API_VERSION,
     api_header: LISA_API_VERSION_HEADER,
@@ -132,6 +191,9 @@ async function probe() {
     tools,
     unregistered,
     bwrap,
+    warden_names: wardenNames,
+    warden_words: wardenWords,
+    proxy_call: proxyCall,
   };
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 }
