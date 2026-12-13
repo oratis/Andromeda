@@ -40,11 +40,14 @@ pub use drift::{
 };
 pub use history::{
     Fallback, FallbackGate, Observation, Rollback, SafeMode, fallback_at_start, mark_good,
-    mark_observed, observation, rollback, rollback_leaving_packages, set_pin,
+    mark_observed, observation, rollback, set_pin,
 };
 pub use journal::{JOURNAL, Journal, PackageRun, Phase};
 pub use lisa::{Groups, LisaError};
-pub use rescue::{reset_to_factory, tracked_lisa_paths};
+pub use rescue::{
+    clear_untracked_lisa, recover_leaving_packages, reset_routes, rollback_leaving_packages,
+    tracked_lisa_paths,
+};
 
 use crate::change::{ChangeError, Operation, Proposal, classify_path};
 use crate::store::{
@@ -129,6 +132,9 @@ pub struct PackageFailure {
 }
 
 /// For a deployment without a package channel: any package change fails.
+/// Not for recovering a journal a real package step wrote: its undo
+/// reports nothing left behind; direct mode has
+/// [`recover_leaving_packages`] (#339 review).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoPackages;
 
@@ -226,8 +232,8 @@ pub enum ApplyError {
     UnknownGeneration(GenerationId),
     #[error("generation {0} is current already")]
     NothingToRollBack(GenerationId),
-    /// [`reset_to_factory`]: the overlay has none of the paths.
-    #[error("generation {0} overlays none of these paths: they have the factory content already")]
+    /// [`reset_routes`]: the overlay has neither models file.
+    #[error("generation {0} overlays no models file: they have the factory content already")]
     NothingToReset(GenerationId),
     #[error(transparent)]
     Lisa(#[from] LisaError),
