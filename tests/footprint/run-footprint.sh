@@ -14,7 +14,8 @@
 #   G-A2/clone-and-test    pending: a LISA turn that clones a fixture repository
 #                          and runs its tests needs lisa_turn (#414) and the
 #                          fixture server (#419).
-#   G-A2/headless-browser  pending: M3, with the gui image's browser.
+#   G-A2/headless-browser  pending: T17-11 (the M3 gates; the gui image's
+#                          browser, v0.3), not a v0.2.0 gate.
 # measure-daemon.py needs root on the native Docker host (sudo) and the
 # sampler (ANDROMEDA_FOOTPRINT_SAMPLER, default target/release/andromeda-testtools;
 # cargo build -p andromeda-testtools --release).
@@ -59,7 +60,8 @@ case "$gate" in
             "needs=lisa_turn (#414) and the fixture server (#419)"
         ;;
     G-A2/headless-browser)
-        report_skip "$gate" reason=pending "arch=${arch}" milestone=M3 "needs=the gui image's browser"
+        report_skip "$gate" reason=pending "arch=${arch}" milestone=M3 task=T17-11 \
+            "needs=the gui image's browser (v0.3)"
         ;;
     *)
         echo "run-footprint.sh: no footprint gate ${gate}" >&2
