@@ -91,6 +91,9 @@ pub const SCHEDULER_SHUTDOWN: Duration = Duration::from_secs(5);
 /// 4 s), then `daemon.stopping`: at most about 25 s.
 pub const SERVICES_SHUTDOWN: Duration = Duration::from_secs(15);
 
+/// How often [`Booted::maintain`] runs while serving (T03 §4.9.4).
+pub const MAINTAIN_EVERY: Duration = Duration::from_secs(60);
+
 /// The steps this build does not run yet (owners in the module doc).
 pub const PENDING_STEPS: [u8; 1] = [8];
 
@@ -169,6 +172,10 @@ pub struct Booted {
     /// The applier `/v2/changes/{id}/apply` uses: not wired until the
     /// production applier is put in (`applier.set(…)`, T08-7 part 2).
     pub applier: crate::change_routes::ApplierSlot,
+    /// The origin check of a decision (F04 §6.2.2):
+    /// [`crate::origin::agent_surface`]. Tests, whose requests carry no
+    /// peer PID, replace it.
+    pub origin_check: crate::approvals_api::OriginCheck,
     /// Step 10: the secret store and the providers registry (T05). Not
     /// public: the store's unaudited `put`/`delete` are reached only
     /// through the audited endpoints.
@@ -513,6 +520,7 @@ async fn boot_locked(
         secrets: &secrets,
         kernel_values: &model_gateway.kernel_values,
         context: &context,
+        stopped: &stopped,
     };
     let (approvals, context, session_service) =
         stopping_on_failure(&storage, sessions.start(now).await).await?;
@@ -524,6 +532,7 @@ async fn boot_locked(
         posture_step(paths, &config, &resolved, &context, &storage, now).await,
     )
     .await?;
+    catch_up_approvals(&approvals, &session_service, &context, now).await;
     let helper = crate::posture::HelperLink::new(helper);
     // The executor service over the link (T06-10): it serves `/v2/exec`
     // and the kernel's own runs whether or not the helper is connected yet
@@ -608,6 +617,7 @@ async fn boot_locked(
         session_service: Some(session_service),
         changes,
         applier,
+        origin_check: crate::origin::agent_surface,
         started_at: now,
         emergency,
         stopped,
@@ -762,6 +772,8 @@ struct SessionsStart<'a> {
     /// `lisa_web_token`, kept outside the store, scanned all the same.
     kernel_values: &'a Arc<crate::gateway::KernelValues>,
     context: &'a Arc<crate::kernel::BootContext>,
+    /// The emergency stop's flag, which the approval broker reads itself.
+    stopped: &'a Arc<AtomicBool>,
 }
 
 /// A part of the session service that cannot be started. Started at the
@@ -798,6 +810,7 @@ impl SessionsStart<'_> {
             self.paths.approvals_dir(),
             usize::try_from(c.limits.max_pending_approvals).unwrap_or(usize::MAX),
         )
+        .with_stop_flag(Arc::clone(self.stopped))
         .with_call_ttl_seconds(c.approvals.call_ttl_seconds)
         .map_err(|e| fail("the approval broker", e))?;
         let audit: Arc<dyn ApprovalAudit> = Arc::new(self.storage.audit.clone());
@@ -926,6 +939,60 @@ impl ChangesStart<'_> {
             staging: Arc::default(),
         })
     }
+}
+
+/// Approvals that allowed their call before the kernel stopped, not yet
+/// marked used (T03-16), are settled first, so they are neither expired
+/// nor cancelled as stale. Then the items that cannot be decided any more
+/// (T04-10 part 2b): those past their time, those of sessions closed while
+/// the kernel was down, and calls asked under another generation or
+/// posture. They could never be used again, so a failure here is logged,
+/// not fatal. It runs after step 7: before it the context holds a
+/// provisional posture, under which every item would look stale.
+async fn catch_up_approvals(
+    broker: &crate::approvals::ApprovalBroker,
+    service: &SessionService,
+    context: &crate::kernel::BootContext,
+    now: DateTime<Utc>,
+) {
+    match service
+        .settle_approvals(broker.approved_unused(), now)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "approvals used before the stop were settled"),
+        Err(e) => tracing::warn!(error = %e, "used approvals could not be settled at start"),
+    }
+    if let Err(e) = broker.expire(now, true).await {
+        tracing::warn!(error = %e, "overdue approvals could not be expired at start");
+    }
+    let snap = andromeda_runtime::sessions::KernelContext::snapshot(context);
+    if let Err(e) = broker
+        .cancel_stale(
+            |id| service.is_open(id),
+            snap.generation,
+            &snap.posture_digest,
+            now,
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "stale approvals could not be cancelled at start");
+    }
+}
+
+/// The `/v2/approvals` routes (F04 §5).
+fn approvals_route(
+    path: &str,
+    state: &crate::approvals_api::ApprovalsState,
+) -> Option<MethodRouter> {
+    use crate::approvals_api::{cancel, decide, list};
+    Some(match path {
+        "/v2/approvals" => get(list).with_state(state.clone()),
+        "/v2/approvals/{id}" => get(crate::approvals_api::get).with_state(state.clone()),
+        "/v2/approvals/{id}/decide" => axum::routing::post(decide).with_state(state.clone()),
+        "/v2/approvals/{id}/cancel" => axum::routing::post(cancel).with_state(state.clone()),
+        _ => return None,
+    })
 }
 
 /// Best effort: `logs/startup-failure.json` (F07 §3.5).
@@ -2005,6 +2072,31 @@ impl Booted {
     }
 
     /// Each served row with its handler.
+    /// What `/v2/approvals` needs (F04 §5).
+    fn approvals_state(&self) -> crate::approvals_api::ApprovalsState {
+        crate::approvals_api::ApprovalsState {
+            broker: self.approvals.clone(),
+            owns: {
+                let sessions = self.session_service.clone();
+                Arc::new(move |id| sessions.as_ref().is_some_and(|s| s.harness_owns(id)))
+            },
+            stopped: Arc::clone(&self.stopped),
+            origin_facts: crate::origin::OriginFacts {
+                agents: vec![self.accounts.harness, self.accounts.tool],
+                // From the helper's handshake, `HelloOk.capabilities.cgroup.
+                // base` (T06 §4.10.1), only when `cgroup.delegated` is true:
+                // an undelegated helper reports its own cgroup, which is no
+                // spawn's (T04 §4.3 step 7, F04 §6.2.2). Read at each
+                // decision from step 7's link (the connection current then),
+                // never copied here once: the link reconnects, and a new
+                // handshake may report another base (#287 re-review). Until
+                // step 7's link is in `Booted`, check 2 has no evidence.
+                cgroup_base: None,
+            },
+            origin: self.origin_check,
+        }
+    }
+
     fn routes(&self) -> Vec<(&'static endpoints::Endpoint, MethodRouter)> {
         let health_state = HealthState {
             started_at: self.started_at,
@@ -2034,6 +2126,7 @@ impl Booted {
             exec: self.exec.clone(),
         };
         let changes = self.changes.clone();
+        let approvals = self.approvals_state();
         ENDPOINTS
             .iter()
             .filter_map(|e| {
@@ -2058,6 +2151,9 @@ impl Booted {
                     (_, "/v2/audit") => get(crate::audit_api::query).with_state(audit.clone()),
                     (_, "/v2/audit/export") => {
                         axum::routing::post(crate::audit_api::export).with_state(audit.clone())
+                    }
+                    (_, path) if path.starts_with("/v2/approvals") => {
+                        approvals_route(path, &approvals)?
                     }
                     (_, "/v2/stop-all") => axum::routing::post(crate::stop::stop_all)
                         .with_state(Arc::clone(&self.emergency)),
@@ -2109,6 +2205,26 @@ impl Booted {
             out.push((ListenerKind::Viewer, viewer));
         }
         out
+    }
+
+    /// One round of maintenance: the sessions' (T03 §4.9.4: expiry, idle
+    /// subagents, retention, the audit and the ledger), then the approvals':
+    /// expiry, the cancellation of what can never be decided or used again
+    /// (`ApprovalBroker::cancel_stale`: the items of sessions no longer
+    /// open, which `session_closed` missed, and calls asked under another
+    /// generation or posture), and retention (F04 §5.2). Each part runs
+    /// whatever the others did; failures are logged. [`Booted::serve`] runs
+    /// it every [`MAINTAIN_EVERY`].
+    pub async fn maintain(&self, now: DateTime<Utc>) {
+        self.maintainer().run(now).await;
+    }
+
+    fn maintainer(&self) -> Maintainer {
+        Maintainer {
+            sessions: self.session_service.clone(),
+            approvals: self.approvals.clone(),
+            context: Arc::clone(&self.context),
+        }
     }
 
     /// Stop without serving: write `daemon.stopping` and stop the writer.
@@ -2197,6 +2313,8 @@ impl Booted {
         let pid_file = self.write_pid_file();
         let (tx, rx) = tokio::sync::watch::channel(false);
         let mut servers = tokio::task::JoinSet::new();
+        // Maintenance every minute until the stop (T03 §4.9.4, F04 §5.2).
+        servers.spawn(self.maintainer().every_minute(rx.clone()));
         for (kind, path, listener) in bound {
             let router = self.router(kind, &guard);
             let mut rx = rx.clone();
@@ -2524,6 +2642,69 @@ impl Booted {
             Services::Failed(e) => {
                 tracing::error!(error = %e, "step 13 started no service");
             }
+        }
+    }
+}
+
+/// What [`Booted::maintain`] works on, cheap to move to its task.
+struct Maintainer {
+    sessions: Option<SessionService>,
+    approvals: crate::approvals::ApprovalBroker,
+    /// The generation and posture now in force.
+    context: Arc<crate::kernel::BootContext>,
+}
+
+impl Maintainer {
+    /// [`Self::run`] every [`MAINTAIN_EVERY`], the first a minute after
+    /// start, until `stop` turns true.
+    async fn every_minute(self, mut stop: tokio::sync::watch::Receiver<bool>) {
+        let stop = async move {
+            let _ = stop.wait_for(|s| *s).await;
+        };
+        tokio::pin!(stop);
+        let mut tick = tokio::time::interval(MAINTAIN_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                () = &mut stop => break,
+                _ = tick.tick() => self.run(Utc::now()).await,
+            }
+        }
+    }
+
+    async fn run(&self, now: DateTime<Utc>) {
+        if let Some(sessions) = &self.sessions {
+            match sessions.maintain(now).await {
+                Ok(report) if !report.failed.is_empty() => {
+                    tracing::warn!(failed = ?report.failed, "session maintenance did not complete");
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "session maintenance did not run"),
+            }
+        }
+        if let Err(e) = self.approvals.expire(now, false).await {
+            tracing::warn!(error = %e, "overdue approvals could not be expired");
+        }
+        // Which sessions are open is the session service's to say: without
+        // it, nothing is cancelled for that.
+        if let Some(sessions) = &self.sessions {
+            let snap = andromeda_runtime::sessions::KernelContext::snapshot(&*self.context);
+            if let Err(e) = self
+                .approvals
+                .cancel_stale(
+                    |id| sessions.is_open(id),
+                    snap.generation,
+                    &snap.posture_digest,
+                    now,
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "stale approvals could not be cancelled");
+            }
+        }
+        if let Err(e) = self.approvals.retain(now).await {
+            tracing::warn!(error = %e, "finished approvals could not be retained");
         }
     }
 }

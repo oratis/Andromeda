@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use andromeda_core::{
-    Budget, CallId, CallRequest, CapabilityId, Decision, Envelope, EnvelopeId, Grant,
-    InstallLayout, Keyring, Paths, PathsConfig, Posture, Principal, SessionId, SessionOrigin,
-    SigningKey, sign, verify,
+    ApprovalId, Budget, CallId, CallRequest, CapabilityId, Decision, Envelope, EnvelopeId, Grant,
+    InstallLayout, Keyring, Paths, PathsConfig, Posture, Principal, Resource, SessionId,
+    SessionOrigin, SigningKey, sign, verify,
 };
 use andromeda_policy::{
     ApprovalFacts, ApprovalStatus, BrokerFacts, EnvelopeRequest, ParentFacts, PathVars, RuleSet,
@@ -241,6 +241,7 @@ impl EnvelopeIssuer for Issuer {
                     depth: p.depth,
                 }),
                 model_routes: &req.ctx.model_routes,
+                replaces: req.replaces,
                 now: req.now,
             },
         )
@@ -272,6 +273,29 @@ impl EnvelopeIssuer for Issuer {
             allocation: spec.allocation,
             lendings: vec![],
         })
+    }
+
+    fn sign_grants(
+        &self,
+        session: SessionId,
+        approval: ApprovalId,
+        resources: &[Resource],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Grant>, IssueError> {
+        Ok(resources
+            .iter()
+            .map(|r| {
+                let mut grant: Grant = serde_json::from_value(json!({
+                    "id": CapabilityId::new(), "resource": r, "issued_to": "harness",
+                    "session": session, "issued_at": now, "expires_at": null,
+                    "confirmation": "never", "budget": null,
+                    "source": {"from": "approval", "approval": approval},
+                    "signature": {"key_id":"pending","sig":"00".repeat(64)}}))
+                .expect("a grant");
+                grant.signature = sign(&self.key, &grant).expect("a signature");
+                grant
+            })
+            .collect())
     }
 
     fn verify_envelope(&self, env: &Envelope) -> bool {
@@ -315,6 +339,10 @@ impl ApprovalPort for Approvals {
     }
 
     fn consume(&self, _id: andromeda_core::ApprovalId) -> PortFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn session_closed(&self, _session: SessionId) -> PortFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
 }

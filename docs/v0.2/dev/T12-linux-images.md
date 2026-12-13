@@ -442,7 +442,7 @@ docker exec -it andromeda andromeda setup
 
 Kubernetes 的要点：`terminationGracePeriodSeconds: 45`；`runAsUser: 0`（`andromeda-init` 必须是 root）；
 **不要设 `fsGroup`**（它会递归改写状态卷的属主，破坏 `kernel/` 的 0700）；`readOnlyRootFilesystem: false`（§4.12 的 apt 包在启动时装进根文件系统）；
-`allowPrivilegeEscalation: false` 可以用（no_new_privs 不妨碍 root 向下降权，与 T06 是否冲突待核实）；存活探针 `exec: ["/usr/bin/andromeda", "--quiet", "whoami"]`；镜像按 digest 引用。
+`allowPrivilegeEscalation: false` 可以用（no_new_privs 不妨碍 root 向下降权，与 T06 是否冲突待核实），但设了它时 `kubectl exec` 进来的进程也带 `no_new_privs`，从那里来的批准一律被来源检查拒绝（F04 §6.2.2 第 4 条 (a)）；存活探针 `exec: ["/usr/bin/andromeda", "--quiet", "whoami"]`；镜像按 digest 引用。
 
 ### 4.7 多架构构建
 
