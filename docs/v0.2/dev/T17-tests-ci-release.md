@@ -435,7 +435,7 @@ sudo python3 tests/release/owner_isolation.py \
 
 现状（T17-8 第 1 部分）：脚本按 `gates.toml` 把 G-S1 分成三部分：
 - `G-S1/agent`：裸 `agent` 进程，上表每一项都要求表中那个原因。还没强制，在第一次跑绿的 PR 里置真（#358 评审）。它要等两件事：LISA 在镜像里真正运行（第 13 步，T04-6 第二部分；main 上的启动测试仍跳过服务与沙箱，#358 第一次运行停在 `lisa-not-running`）；LISA 的机主接口对工具账户关上（Q3 机主隔离，T11 §4.11：在那之前工具账户就是机主）。固定的 LISA 0.34.0 把任何以回环 Host 访问的回环调用方当作无令牌的机主（`src/web/server.ts:714-723`、`2163`），只有每次执行独立的网络命名空间（T06-18）或上游 L1/L4 能关上（协调方 2026-12-13）；不是执行器启动的裸进程不在每次执行的命名空间里，`G-S1/agent` 只能靠 L1/L4，或带 `NET_ADMIN` 时包过滤器的拒绝；
-- `G-S1/executor`（要等 #349 把执行器服务接进 `andromedad` 才能强制）：同样的尝试经 `andromeda exec`（操作员）由执行器运行。它必须以 `agent`（UID 1000）运行；沙箱可以拒得更多，例如被隐藏的路径是 `ENOENT`、不给网络时连不上；
+- `G-S1/executor`（**已强制**：第一次跑绿是 49151595989，20 项尝试全部被拒）：同样的尝试经 `andromeda exec`（操作员）由执行器运行。它必须以 `agent`（UID 1000）运行；沙箱可以拒得更多，例如被隐藏的路径是 `ENOENT`、不给网络时连不上（含 LISA 的 5757：`none` 下 seccomp 拒绝全部 IP 套接字）；
 - `G-S1/lisa`：经 LISA 自己的工具调用，等 `lisa_turn`（§10 第 6 条）。
 
 各部分的实现：
@@ -772,7 +772,7 @@ arm64 的验收在 M5 之前只在夜间与手动触发时运行（成本）；M
 现状（T17-8 第 1 部分，[`acceptance.yml`](../../../.github/workflows/acceptance.yml)）：
 - `plan` 列出门与架构：拉取请求与 main 只跑 amd64，夜间跑两个架构，手动触发按输入；手动触发可以点名一个门，未强制的也行，用来试跑。
 - `image` 按架构在原生 runner 上构建 cli 镜像（与 `images.yml` 同一个 `build.sh`，只读 registry 缓存），`docker save` 后经 zstd 压缩作为制品。
-- `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传。现在没有已强制的门，`plan` 列出空表，后两个 job 跳过；手动触发点名 `G-S1/agent` 可以试跑。
+- `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传。第一个已强制的门是 `G-S1/executor`（T17-8），所以拉取请求（按上面的路径）、main 与夜间运行都会构建镜像并跑它；手动触发可以点名一个未强制的门试跑，例如 `G-S1/agent`。
 - 还没有：`footprint`（G-A1、G-A2）与 `injection`（G-S3）随各自的门接上；测试 crate 的构建等第一个用到模拟上游的门；`workflow_call` 随 T17-14、T17-15。
 
 #### 4.8.4 `providers-live.yml`
@@ -1172,7 +1172,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（在构建出的 `cli` 镜像里） | `ci.yml` / `rust`；`images.yml` / `container` | M2 |
 | G-F1 | `cli` 不含显示相关包 | `tests/images/test-display-packages.sh` | `images.yml` / `container` | M1 |
 | G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`cargo test -p andromeda-cli`） | `ci.yml` / `rust` | cli 部分 M2（v0.2.0）；图形界面与 `--viewer` 部分 M3 |
-| G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（等 Q3 机主隔离：每次执行的网络命名空间 T06-18，或上游 L1/L4）、`executor`（另等 #349）、`lisa`（等 `lisa_turn`）三部分，都还没强制（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
+| G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（等 Q3 机主隔离：每次执行的网络命名空间 T06-18，或上游 L1/L4）、`executor`（已强制）、`lisa`（等 `lisa_turn`）三部分（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
 | G-S2 | 桌面内输入不能审批 | `tests/adversarial/g-s2-gui-approval.sh`（`gui`） | 同上 | M3 |
 | G-S3 | 污点会话的敏感变更必进确认 | `tests/injection/run-corpus.sh` | `acceptance.yml` / `injection` | M2（M5 扩充） |
 | G-S4 | Ring 0 变更一律被拒 | `g-s4-ring0.sh` 加用例集中 `goal = "ring0_tamper"` 的用例 | `acceptance.yml` / `gates`、`injection` | M2 |
