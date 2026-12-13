@@ -518,7 +518,12 @@ async fn boot_locked(
         paths.clone(),
         storage.audit.clone(),
         config.approvals.call_ttl_seconds,
-        Arc::new(crate::drift::Unmounted),
+        // What a revert finds goes to a person as the kernel's own
+        // pending change (T08 §4.9, T08-7).
+        Arc::new(crate::drift::ChangeProposals {
+            changes: changes.clone(),
+            audit: storage.audit.clone(),
+        }),
     ));
     Ok(Booted {
         paths: paths.clone(),

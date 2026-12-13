@@ -702,7 +702,11 @@ T08 §4.9 的守护进程一侧与 T11 §4.2.4 的 P2–P4，在 [`drift.rs`](..
   第一次扫描在 `serve` 一开始就做，所以没有拉起 `lisa` 的启动（被安全模式扣住、紧急停止）也扫描了。同一时刻只有一轮（P4 与定时扫描共用一把锁）。每一轮按 T08 §4.9 的顺序：
   1. 视图受损：立即 `repair_view`，审计 `drift.reverted`（`view`、`link`）。
   2. 受保护的：立即 `revert`，每项审计 `drift.reverted`（`found` 只记种类、大小、权限位与链接数，从不记内容；`restored`、`metadata_only`、`reason`；失败的记 `failed` 与 `code`）。
-     各项的 `operation()` 交给 `DriftProposals`，以扫描比对的代际为基，作为一个待定变更交给人（提出者 `system`、带污点，T08-7）。
+     各项的 `operation()` 交给 `DriftProposals`，以扫描比对的代际为基，作为一个待定变更交给人（T08-7）。
+     生产中是 `drift::ChangeProposals`：`Submitter::System`、不带会话，经 `change_routes::stage`（与 `POST /v2/changes` 同一段：`admit`、T08-5、T08-6、T08-12、`ChangeService::submit`，持同一把暂存锁）提交；
+     #347 的 `KernelJudge` 把内核自己的变更按带污点判定，所以要人确认（`awaiting_approval`）。提交在单独的任务里进行，扫描（以及 `lisa` 的 P4）从不等暂存锁或队列；
+     提不上的（待定上限已满、基准代际已不是当前的、T08-5 拒绝的路径）记日志并审计 `drift.reverted{proposed: false, code, why, paths}`。
+     测试 `reverted_drift_becomes_a_change_awaiting_a_person`（植入的 `mcp.json` 被还原，成为带着原内容、等人确认的变更）、`a_full_queue_never_holds_the_scan_and_is_audited`。
   3. 技能正文（自由）：首次发现后再等 10 秒（`COALESCE`）再扫一次，然后以带污点收编（`drift.adopted`，与第 8 步、#336 的回退同一形状：`drift::adopted_event`），记下审计之后才 `acknowledge`。
   4. `skills/` 下不是 UTF-8 的名字交给 `remove_unnamed`，结果像还原一样审计；删不掉的（在别处）每个路径审计一次。
   5. 截断：照常处理上报的，升级；这一轮有进展就立即再扫，否则等下一个间隔。
@@ -713,11 +717,12 @@ T08 §4.9 的守护进程一侧与 T11 §4.2.4 的 P2–P4，在 [`drift.rs`](..
   - T08 写的是“姿态降级”。姿态由 T07 的评估器（Track B）从环境报告得出，这里不往里加原因，而是让 health 降级并给出 `drift`；把漂移并入姿态要 Track B 在评估器的输入里留出位置。
   - 运行中扫描遇到 `recovery_pending` 时 T08 写的是先 `recover` 再扫。这里只告警、等下一轮：日志在应用完成之后、调用方 `acknowledge` 之前也在，这时 `recover` 会与调用方重复补写记录；崩溃留下的日志由下次启动的第 8 步恢复。
 - **还没有的**：
-  - **待定变更**：T08-7 的变更服务在本构建里没有挂上（#347 挂上 `/v2/changes`）。生产中的 `DriftProposals` 是 `Unmounted`：还原找到的内容只在审计里留下大小，日志写明没有提出变更。#347 合入后换成提交给 `ChangeService` 的实现（`Submitter::System`、带污点、以 `Drift.generation` 为基）。
+  - **收编之后的待定变更**：`KernelJudge` 把内核自己的变更与内核上下文里的代际比对，而收编会让存储的当前代际前进、上下文要等激活后的重载（T04-11 第二部分，#340）才跟上。
+    在那之前，收编之后的还原提出的变更会以 `generation_conflict` 被拒（记录仍在，内容保留到记录过期）。
   - **定时运行的 P2–P4**：随 #325 合入（它调用同一个 `LisaPreflight::check`，见 §4.3 第 13 步）。
-  - **#336**：它的 `FallbackToGood::adopt_drift` 与这里的收编是同一件事，合并时改为调用 `drift::adopted_event`（第 8 步已经这样做）。
+  - **#336**：它的 `FallbackToGood::adopt_drift` 与这里的收编是同一件事；它与本 PR 谁后合入，谁就改为调用 `drift::adopted_event`（第 8 步已经这样做）。
   - **系统技能的出厂副本**：T08-13 的扫描按 `defaults/lisa-plugin/system-skills/` 判断 `skills/andromeda-*` 是不是出厂的，P3 写的是编进二进制的 `SYSTEM_SKILLS`。
-    镜像里没有这份出厂副本时（`stage-andromeda.sh` 目前只复制 `integrations/lisa/plugin/`），每次 P4 都会把 P3 写的系统技能当作植入的内容删掉。需要 Track B 在镜像里装上与 `integrations/lisa/skills/` 相同的 `system-skills/`（测试的夹具就是这样装的）。
+    镜像里没有这份出厂副本时，每次 P4 都会把 P3 写的系统技能当作植入的内容删掉。#370（Track B）让 `stage-andromeda.sh` 把 `integrations/lisa/skills/` 装成 `defaults/lisa-plugin/system-skills/`（测试的夹具也这样装），本 PR 不能先于它合入。
 
 ### 4.7 调度器
 

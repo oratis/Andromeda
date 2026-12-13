@@ -552,6 +552,15 @@ impl std::fmt::Debug for ChangesState {
     }
 }
 
+impl ChangesState {
+    /// The staging lock, held from `admit` to the record (tests hold it to
+    /// show who waits for it and who does not).
+    #[must_use]
+    pub fn staging(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.staging)
+    }
+}
+
 fn bad_request(message: impl Into<String>) -> Response {
     error(StatusCode::BAD_REQUEST, "bad_request", message, None)
 }
@@ -758,13 +767,29 @@ pub async fn submit(
     task.await.unwrap_or_else(|e| blocking_failed(&e))
 }
 
-/// [`submit`] from `admit` on, under the staging lock: before T08-5 stages
-/// anything, `admit` (T08 §4.14: no room, nothing written); the lock is
-/// held until the change is recorded, so what `admit` let in is counted
-/// before the next is asked.
-async fn staged(s: &ChangesState, request: ChangeRequest, submitter: Submitter) -> Response {
+/// What staging a change came to ([`stage`]).
+pub(crate) enum Staged {
+    Recorded(Box<ChangeRecord>),
+    /// `admit` or `ChangeService::submit` refused it (the pending cap, …).
+    Refused(ChangeError),
+    /// T08-5, T08-6 or T08-12 refused or failed.
+    Invalid(ProposeError),
+    Failed(tokio::task::JoinError),
+}
+
+/// From `admit` to the record, under the staging lock the caller holds:
+/// before T08-5 stages anything, `admit` (T08 §4.14: no room, nothing
+/// written); the lock is held until the change is recorded, so what
+/// `admit` let in is counted before the next is asked. Used by
+/// [`submit`] and by the drift scan's proposals (`drift::ChangeProposals`,
+/// T08 §4.9).
+pub(crate) async fn stage(
+    s: &ChangesState,
+    request: ChangeRequest,
+    submitter: Submitter,
+) -> Staged {
     if let Err(e) = s.service.admit(submitter, Utc::now()) {
-        return change_error(&e);
+        return Staged::Refused(e);
     }
     let (store, layout, checks) = (s.store.clone(), s.layout.clone(), Arc::clone(&s.checks));
     let made = tokio::task::spawn_blocking(move || {
@@ -797,8 +822,8 @@ async fn staged(s: &ChangesState, request: ChangeRequest, submitter: Submitter) 
     .await;
     let (proposal, validation, preview) = match made {
         Ok(Ok(made)) => made,
-        Ok(Err(e)) => return propose_error(&e),
-        Err(e) => return blocking_failed(&e),
+        Ok(Err(e)) => return Staged::Invalid(e),
+        Err(e) => return Staged::Failed(e),
     };
     let recorded = s
         .service
@@ -806,12 +831,22 @@ async fn staged(s: &ChangesState, request: ChangeRequest, submitter: Submitter) 
         .await;
     synced(s).await;
     match recorded {
-        Ok(rec) => (
+        Ok(rec) => Staged::Recorded(Box::new(rec)),
+        Err(e) => Staged::Refused(e),
+    }
+}
+
+/// [`submit`]'s answer for what [`stage`] came to.
+async fn staged(s: &ChangesState, request: ChangeRequest, submitter: Submitter) -> Response {
+    match stage(s, request, submitter).await {
+        Staged::Recorded(rec) => (
             StatusCode::CREATED,
             Json(json!({"change": change_view(&rec)})),
         )
             .into_response(),
-        Err(e) => change_error(&e),
+        Staged::Refused(e) => change_error(&e),
+        Staged::Invalid(e) => propose_error(&e),
+        Staged::Failed(e) => blocking_failed(&e),
     }
 }
 

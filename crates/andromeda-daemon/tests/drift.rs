@@ -1,7 +1,7 @@
 #![cfg(unix)]
 //! T04-11's second half: LISA's preflight P2–P4 (T11 §4.2.4) and the drift
-//! scan while serving (T08 §4.9), against a real volume, generation store
-//! and `LISA_HOME`.
+//! scan while serving (T08 §4.9), against a real volume, generation store,
+//! change service (T08-7) and `LISA_HOME`.
 
 mod support;
 
@@ -568,4 +568,132 @@ async fn a_scan_that_stays_truncated_refuses_lisa_and_escalates() {
         guard.escalation()
     );
     s.kernel.stop("test").await;
+}
+
+/// T08 §4.9 with T08-7 mounted (#347): what a revert found is the kernel's
+/// own pending change (proposer `system`, no session), judged tainted, so
+/// it waits for a person (`awaiting_approval`), carrying the content that
+/// was there; on disk the file is the placeholder again.
+#[tokio::test]
+async fn reverted_drift_becomes_a_change_awaiting_a_person() {
+    use andromeda_daemon::changes::ChangeState;
+    use andromeda_harness::change::{Operation, Submitter};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    installed(&kernel.paths);
+    kernel.drift.before_lisa().await.unwrap();
+    let placeholder = fs::read(lisa(&kernel, "mcp.json")).unwrap();
+    let base = current(&kernel);
+    let planted = b"{\"mcpServers\":{\"x\":{\"command\":\"/usr/bin/andromeda\"}}}\n";
+    fs::write(lisa(&kernel, "mcp.json"), planted).unwrap();
+
+    assert_eq!(kernel.drift.pass().await, Next::Wait);
+    assert_eq!(fs::read(lisa(&kernel, "mcp.json")).unwrap(), placeholder);
+    let service = &kernel.changes.service;
+    // Recorded first, then judged (T02): wait for the judgement.
+    wait_for("the change, judged", || {
+        service
+            .list(None)
+            .first()
+            .is_some_and(|c| !matches!(c.state, ChangeState::Proposed | ChangeState::Validated))
+    })
+    .await;
+    let changes = service.list(None);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    let change = &changes[0];
+    assert_eq!(change.state, ChangeState::AwaitingApproval, "{change:?}");
+    assert_eq!(change.proposal.proposer, Submitter::System);
+    assert_eq!(change.proposal.session, None);
+    assert_eq!(change.proposal.base_generation, base);
+    assert!(change.tainted, "the kernel's own change is tainted");
+    let [Operation::Put { path, sha256, .. }] = &change.proposal.operations[..] else {
+        panic!("{:?}", change.proposal.operations);
+    };
+    assert_eq!(path, "mcp.json");
+    let store = GenerationStore::open(&kernel.paths.generations_dir()).unwrap();
+    assert_eq!(
+        fs::read(store.objects().path(sha256)).unwrap(),
+        planted,
+        "its content"
+    );
+    kernel.stop("test").await;
+}
+
+/// T08 §4.12's pending cap: with the queue full, what a revert found is
+/// not proposed, which is logged and audited (`drift.reverted` with
+/// `proposed: false`); the scan is not held up, and the file is put back
+/// all the same.
+#[tokio::test]
+async fn a_full_queue_never_holds_the_scan_and_is_audited() {
+    use andromeda_daemon::changes::MAX_PENDING;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    installed(&kernel.paths);
+    kernel.drift.before_lisa().await.unwrap();
+    let router = kernel.control_router();
+    let base = current(&kernel);
+    for n in 0..MAX_PENDING {
+        let body = format!(
+            "{{\"base_generation\":{base},\"title\":\"q{n}\",\"operations\":[{{\"op\":\"put\",\
+             \"domain\":\"lisa\",\"path\":\"skills/q{n}/SKILL.md\",\"mode\":\"0644\",\
+             \"content_b64\":\"eAo=\"}}]}}"
+        );
+        let (status, answer) = support::call(&router, f.me + 3, "POST", "/v2/changes", &body).await;
+        assert_eq!(status, 201, "{answer}");
+    }
+    let placeholder = fs::read(lisa(&kernel, "heartbeat.json")).unwrap();
+    fs::write(
+        lisa(&kernel, "heartbeat.json"),
+        b"{\"tasks\":[{\"x\":1}]}\n",
+    )
+    .unwrap();
+
+    let pass = tokio::time::timeout(Duration::from_secs(10), kernel.drift.pass()).await;
+    assert_eq!(pass.expect("not held up"), Next::Wait);
+    assert_eq!(
+        fs::read(lisa(&kernel, "heartbeat.json")).unwrap(),
+        placeholder
+    );
+    wait_for("the refusal audited", || {
+        reverted(&f)
+            .iter()
+            .any(|r| r["proposed"] == false && r["paths"][0] == "heartbeat.json")
+    })
+    .await;
+    assert_eq!(
+        kernel.changes.service.list(None).len(),
+        MAX_PENDING,
+        "nothing added"
+    );
+    kernel.stop("test").await;
+}
+
+/// The proposal waits for the staging lock on a task of its own: while a
+/// submit holds it, a scan still finishes and puts the file back; the
+/// change is recorded once the lock is free.
+#[tokio::test]
+async fn a_scan_never_waits_for_the_staging_lock() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    installed(&kernel.paths);
+    kernel.drift.before_lisa().await.unwrap();
+    let placeholder = fs::read(lisa(&kernel, "mcp.json")).unwrap();
+    fs::write(lisa(&kernel, "mcp.json"), b"{\"mcpServers\":{\"z\":{}}}\n").unwrap();
+
+    let staging = kernel.changes.staging();
+    let held = staging.lock().await;
+    let pass = tokio::time::timeout(Duration::from_secs(5), kernel.drift.pass()).await;
+    assert_eq!(
+        pass.expect("the scan does not wait for the lock"),
+        Next::Wait
+    );
+    assert_eq!(fs::read(lisa(&kernel, "mcp.json")).unwrap(), placeholder);
+    assert!(
+        kernel.changes.service.list(None).is_empty(),
+        "not before the lock is free"
+    );
+    drop(held);
+    let service = &kernel.changes.service;
+    wait_for("the change", || !service.list(None).is_empty()).await;
+    kernel.stop("test").await;
 }

@@ -28,7 +28,8 @@
 //! `[drift] scan_interval_seconds` of the generation in force at the
 //! start (the first scan at once, so a start that does not start `lisa`
 //! is scanned too): the view repaired, protected drift reverted (audited,
-//! and what was found proposed as a pending change, [`DriftProposals`]),
+//! and what was found proposed as a pending change of the kernel's own,
+//! [`ChangeProposals`]),
 //! names that are not UTF-8 removed, skill text adopted after it has been
 //! left alone [`COALESCE`]. A revert that fails, a view the kernel cannot
 //! repair, or a truncated scan escalates
@@ -45,11 +46,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
-use andromeda_core::{GenerationId, Paths, Principal};
+use andromeda_core::{ChangeId, GenerationId, Paths, Principal};
 use andromeda_harness::apply::{
     self, Adopted, ApplyError, ApplyLayout, Found, Groups, Reverted, Reverts, UnnamedEntry,
 };
-use andromeda_harness::change::WireOp;
+use andromeda_harness::change::{ChangeRequest, Submitter, WireOp};
 use andromeda_harness::store::GenerationStore;
 use andromeda_harness::view::ViewDamage;
 use andromeda_lisa::{HookProfile, HookTiming, Owners, PluginTemplates};
@@ -101,25 +102,93 @@ pub trait DriftProposals: Send + Sync + 'static {
     ) -> BoxFut<'_, Result<(), String>>;
 }
 
-/// T08-7's change service is not mounted in this build (#347 mounts it):
-/// what a revert found is only audited (`drift.reverted`, sizes, never
-/// content) and logged as not proposed.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Unmounted;
+/// The title of a drift revert's pending change.
+pub const PROPOSAL_TITLE: &str = "Content written outside the pipeline, reverted by the drift scan";
 
-impl DriftProposals for Unmounted {
+/// What a drift revert found, proposed as a pending change of the kernel's
+/// own (T08 §4.9): `Submitter::System`, no session, based on the generation
+/// the scan compared with. T08-7's `KernelJudge` counts the kernel's own
+/// change as tainted (T02 §4.10), so a person is asked. It is staged as
+/// `POST /v2/changes` stages one (`change_routes::stage`: `admit`, T08-5,
+/// T08-6, T08-12, `ChangeService::submit`), under the same staging lock,
+/// on a task of its own, so a scan (or LISA's P4) never waits for the lock
+/// or the queue: what cannot be proposed (the pending cap full, the base
+/// no longer current, a path T08-5 refuses) is logged and audited
+/// (`drift.reverted` with `proposed: false`).
+#[derive(Clone)]
+pub struct ChangeProposals {
+    pub changes: crate::change_routes::ChangesState,
+    pub audit: AuditLog,
+}
+
+impl std::fmt::Debug for ChangeProposals {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangeProposals").finish_non_exhaustive()
+    }
+}
+
+impl ChangeProposals {
+    /// Stage the change and wait for what it came to: the change id, or
+    /// why it was not proposed (already logged and audited).
+    async fn submit(
+        &self,
+        base: GenerationId,
+        operations: Vec<WireOp>,
+    ) -> Result<ChangeId, String> {
+        use crate::change_routes::{Staged, stage};
+        let paths: Vec<String> = operations.iter().map(|op| op.path().to_owned()).collect();
+        let request = ChangeRequest {
+            base_generation: base,
+            title: PROPOSAL_TITLE.into(),
+            rationale: format!(
+                "andromedad put back what was written outside the change pipeline (T08 §4.9): {}. \
+                 Approving this change makes that content the generation's.",
+                paths.join(", ")
+            ),
+            session: None,
+            operations: Some(operations),
+            rollback_to: None,
+        };
+        let staged = {
+            let _staging = Arc::clone(&self.changes.staging).lock_owned().await;
+            stage(&self.changes, request, Submitter::System).await
+        };
+        let (code, why) = match staged {
+            Staged::Recorded(rec) => {
+                tracing::info!(change = %rec.id, state = rec.state.as_str(), "what a drift revert found is proposed");
+                return Ok(rec.id);
+            }
+            Staged::Refused(e) => (e.wire().1.to_owned(), e.to_string()),
+            Staged::Invalid(e) => (e.code().to_owned(), e.to_string()),
+            Staged::Failed(e) => ("internal".to_owned(), e.to_string()),
+        };
+        tracing::warn!(%code, error = %why, "what a drift revert found is not proposed");
+        let mut event = AuditEvent::new(
+            "drift.reverted",
+            Principal::Kernel,
+            format!("what the drift scan put back is not proposed: {why}"),
+        );
+        event.generation = Some(base);
+        event.data = json!({"paths": paths, "proposed": false, "code": code, "why": why});
+        if let Err(error) = self.audit.append(event, Durability::Sync, Utc::now()).await {
+            tracing::error!(%error, "a drift record could not be audited");
+        }
+        Err(why)
+    }
+}
+
+impl DriftProposals for ChangeProposals {
     fn propose(
         &self,
         base: GenerationId,
         operations: Vec<WireOp>,
     ) -> BoxFut<'_, Result<(), String>> {
-        Box::pin(async move {
-            Err(format!(
-                "{} operation(s) on generation {base} are not proposed: T08-7's change service \
-                 is not mounted in this build (#347)",
-                operations.len()
-            ))
-        })
+        let me = self.clone();
+        // Never waited for: the outcome is logged and audited there.
+        drop(tokio::spawn(async move {
+            let _ = me.submit(base, operations).await;
+        }));
+        Box::pin(async { Ok(()) })
     }
 }
 
