@@ -107,14 +107,16 @@ pub(crate) struct RollbackTo {
 }
 
 impl RollbackTo {
-    fn target(&self) -> store::Target {
-        match self
-            .to
-            .and_then(|n| andromeda_core::GenerationId::new(n).ok())
-        {
-            Some(to) => store::Target::To(to),
-            None => store::Target::LastGood,
+    /// The target clap's group guarantees; never a silent `--last-good`
+    /// (#373 review): without one, a usage error.
+    fn target(&self, output: Output) -> Result<store::Target, CliError> {
+        if self.last_good {
+            return Ok(store::Target::LastGood);
         }
+        self.to
+            .and_then(|n| andromeda_core::GenerationId::new(n).ok())
+            .map(store::Target::To)
+            .ok_or_else(|| failed(output, exit::USAGE, RescueMsg::RollbackNeedsTarget))
     }
 }
 
@@ -196,7 +198,7 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
     }
     // The capability store: as the kernel account with the harness
     // account's group, which only root can give (`store::run`).
-    if let Some((step, audited)) = store_step(command) {
+    if let Some((step, audited)) = store_step(output, command)? {
         if let RescueCommand::FactoryReset(args) = command {
             keep_ignored(output, args);
         }
@@ -297,7 +299,7 @@ fn online_step(context: &Context, command: &RescueCommand) -> Result<(), CliErro
             keep_ignored(output, args);
             reset::online(context, args.level)
         }
-        RescueCommand::Rollback(args) => reset::online_rollback(context, args.to.target()),
+        RescueCommand::Rollback(args) => reset::online_rollback(context, args.to.target(output)?),
         RescueCommand::ResetRoutes(_) => {
             Err(failed(output, exit::CONFLICT, RescueMsg::ResetRoutesOnline))
         }
@@ -312,11 +314,15 @@ fn online_step(context: &Context, command: &RescueCommand) -> Result<(), CliErro
 }
 
 /// The step on the capability store `command` is in direct mode, if any.
-fn store_step(command: &RescueCommand) -> Option<(store::Step, &Audited)> {
-    match command {
-        RescueCommand::Rollback(args) => {
-            Some((store::Step::Rollback(args.to.target()), &args.audited))
-        }
+fn store_step(
+    output: Output,
+    command: &RescueCommand,
+) -> Result<Option<(store::Step, &Audited)>, CliError> {
+    Ok(match command {
+        RescueCommand::Rollback(args) => Some((
+            store::Step::Rollback(args.to.target(output)?),
+            &args.audited,
+        )),
         RescueCommand::ResetRoutes(audited) => Some((store::Step::ResetRoutes, audited)),
         RescueCommand::FactoryReset(args) => match args.level {
             reset::Level::Harness => Some((store::Step::FactoryHarness, &args.audited)),
@@ -324,7 +330,7 @@ fn store_step(command: &RescueCommand) -> Option<(store::Step, &Audited)> {
             reset::Level::All => None,
         },
         _ => None,
-    }
+    })
 }
 
 /// F07 §3.8: `--keep-workspace` means something only with `--level all`.

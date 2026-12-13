@@ -30,9 +30,10 @@
 //! or a reset has nothing to do and says so (F07 §6).
 
 use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 
 use andromeda_core::{ChangeId, GenerationId, Principal};
-use andromeda_harness::apply::{self, Applied, ApplyError, ApplyLayout, Groups};
+use andromeda_harness::apply::{self, Applied, ApplyError, ApplyLayout, Found, Groups};
 use andromeda_harness::store::GenerationStore;
 use andromeda_runtime::audit_offline::{OfflineAudit, VolumeLock};
 use andromeda_runtime::{AuditEvent, AuditSettings, OnBrokenChain};
@@ -76,10 +77,20 @@ impl Step {
 
 /// What the step came to.
 enum Outcome {
-    RolledBack { generation: u64, to: u64 },
-    RoutesReset { generation: u64 },
+    RolledBack {
+        generation: u64,
+        to: u64,
+    },
+    RoutesReset {
+        generation: u64,
+    },
     Nothing,
-    Cleared(Vec<String>),
+    /// `--level lisa`: what T08 removed or moved aside, and the kernel
+    /// account's directories it may have moved something aside in.
+    Cleared {
+        removed: Vec<String>,
+        dirs: Vec<PathBuf>,
+    },
 }
 
 fn store_failed(output: Output, error: &ApplyError) -> CliError {
@@ -161,6 +172,20 @@ pub(super) fn run(
                         .good
                         .ok_or_else(|| failed(output, exit::CONFLICT, RescueMsg::NoGood))?,
                 };
+                // Before the question names it (#373 review).
+                if !store
+                    .list()
+                    .map_err(|e| io_failed(output, &e))?
+                    .contains(&to)
+                {
+                    return Err(failed(
+                        output,
+                        exit::NOT_FOUND,
+                        RescueMsg::GenerationUnknown {
+                            generation: to.get(),
+                        },
+                    ));
+                }
                 let prompt = RescueMsg::RollbackPrompt {
                     current,
                     to: to.get(),
@@ -185,16 +210,26 @@ pub(super) fn run(
             Err(failed(output, exit::RUNTIME, RescueMsg::PermsCancelled))
         }
     })?;
-    as_owner(output, lock, groups, || {
+    let (outcome, safe_mode) = as_owner(output, lock, groups, || {
         step_as_owner(output, lock, step, target, invoked, groups)
-    })
+    })?;
+    // `lisa`'s own directories T08 moved aside: removed here, as root by
+    // descriptor (#373 review). Not on the kernel account's thread.
+    let parked = match &outcome {
+        Outcome::Cleared { dirs, .. } => {
+            Some(reset::remove_parked(&lock.paths().lisa_home(), dirs))
+        }
+        _ => None,
+    };
+    tell(output, step, &outcome, parked.as_ref(), safe_mode)
 }
 
 fn open(output: Output, lock: &VolumeLock) -> Result<GenerationStore, CliError> {
     GenerationStore::open(&lock.paths().generations_dir()).map_err(|e| io_failed(output, &e))
 }
 
-/// The step itself, as the kernel account with the harness group.
+/// The step itself, as the kernel account with the harness group; with
+/// whether safe mode is still on (`kernel/safe-mode`).
 fn step_as_owner(
     output: Output,
     lock: &VolumeLock,
@@ -202,7 +237,7 @@ fn step_as_owner(
     target: Option<GenerationId>,
     invoked: direct::Invoked,
     groups: Groups,
-) -> Result<(), CliError> {
+) -> Result<(Outcome, bool), CliError> {
     let extra = match step {
         Step::Rollback(_) => json!({"to": target}),
         Step::FactoryHarness => json!({"level": "harness", "to": target}),
@@ -225,15 +260,38 @@ fn step_as_owner(
             Err(error) if error.code() == "nothing_to_reset" => Outcome::Nothing,
             Err(error) => return Err(store_failed(output, &error)),
         },
-        (Step::ClearLisa, _) => Outcome::Cleared(
-            apply::clear_untracked_lisa(&store, &layout).map_err(|e| store_failed(output, &e))?,
-        ),
+        (Step::ClearLisa, _) => {
+            let removed = apply::clear_untracked_lisa(&store, &layout)
+                .map_err(|e| store_failed(output, &e))?;
+            let tracked =
+                apply::tracked_lisa_paths(&store, &layout).map_err(|e| store_failed(output, &e))?;
+            Outcome::Cleared {
+                removed,
+                dirs: ways_to(&tracked, &lock.paths().lisa_home()),
+            }
+        }
         // A rollback's target is read before it is confirmed.
         (Step::Rollback(_) | Step::FactoryHarness, None) => {
             return Err(failed(output, exit::RUNTIME, RescueMsg::NoGood));
         }
     };
-    tell(output, step, &outcome)
+    let safe_mode = std::fs::symlink_metadata(lock.paths().safe_mode_file()).is_ok();
+    Ok((outcome, safe_mode))
+}
+
+/// The directories on the way to `tracked` (relative to `lisa_home`): the
+/// kernel account's, where T08 can have moved something aside.
+fn ways_to(tracked: &[PathBuf], lisa_home: &Path) -> Vec<PathBuf> {
+    let mut dirs = std::collections::BTreeSet::new();
+    for path in tracked {
+        let path = path.strip_prefix(lisa_home).unwrap_or(path);
+        for dir in path.ancestors().skip(1) {
+            if !dir.as_os_str().is_empty() {
+                dirs.insert(dir.to_path_buf());
+            }
+        }
+    }
+    dirs.into_iter().collect()
 }
 
 /// A rollback; over drifted LISA files, the drift settled first and the
@@ -267,7 +325,10 @@ fn rollback(
                             "to": to,
                             "proposer": "operator",
                             "reason": "rescue",
-                            "packages_left": true,
+                            // What earlier package steps installed stays;
+                            // direct mode cannot say what that is.
+                            "packages_left": null,
+                            "verified": false,
                             "warnings": applied.warnings,
                         }),
                     },
@@ -289,8 +350,12 @@ fn rollback(
 }
 
 /// What LISA changed outside the pipeline, before a rollback can go over
-/// it: free skill text taken in (tainted: LISA wrote it), protected content
-/// put back; each recorded; the adoption acknowledged.
+/// it, in T08 §4.9's order: protected content put back first, each path
+/// recorded as `drift.reverted`; only when nothing is left unreverted, the
+/// free skill text taken in (tainted: LISA wrote it), recorded as
+/// `drift.adopted` and its journal acknowledged (#373 review: adopting
+/// first could leave a tainted drift generation current when a revert then
+/// fails).
 fn settle_drift(
     output: Output,
     lock: &VolumeLock,
@@ -298,6 +363,56 @@ fn settle_drift(
     layout: &ApplyLayout,
 ) -> Result<(), CliError> {
     let drift = apply::scan(store, layout).map_err(|e| store_failed(output, &e))?;
+    if !drift.protected.is_empty() {
+        let reverts =
+            apply::revert(store, layout, &drift.protected).map_err(|e| store_failed(output, &e))?;
+        let current = drift.generation;
+        for reverted in &reverts.reverted {
+            append(
+                lock,
+                Record {
+                    kind: "drift.reverted",
+                    summary: format!(
+                        "{} put back to generation {current} (rescue)",
+                        reverted.path
+                    ),
+                    generation: current,
+                    change: None,
+                    data: json!({
+                        "generation": current,
+                        "path": reverted.path,
+                        "found": found(&reverted.found),
+                        "restored": reverted.restored,
+                        "metadata_only": reverted.metadata_only,
+                        "reason": reverted.reason,
+                    }),
+                },
+            )
+            .map_err(|error| {
+                failed(
+                    output,
+                    exit::RUNTIME,
+                    RescueMsg::DriftNotRecorded {
+                        error: sanitize_line(&error),
+                    },
+                )
+            })?;
+        }
+        output.line(&Msg::Rescue(RescueMsg::DriftReverted {
+            count: reverts.reverted.len(),
+        }))?;
+        if let Some((path, error)) = reverts.failed.first() {
+            return Err(failed(
+                output,
+                exit::RUNTIME,
+                RescueMsg::DriftUnreverted {
+                    path: sanitize_line(path),
+                    error: sanitize_line(&error.to_string()),
+                    more: reverts.failed.len() - 1,
+                },
+            ));
+        }
+    }
     if !drift.free.is_empty()
         && let Some(adopted) = apply::adopt(store, layout, &drift.free, true, Utc::now())
             .map_err(|e| store_failed(output, &e))?
@@ -326,55 +441,22 @@ fn settle_drift(
             count: adopted.paths.len(),
         }))?;
     }
-    if drift.protected.is_empty() {
-        return Ok(());
-    }
-    let reverts =
-        apply::revert(store, layout, &drift.protected).map_err(|e| store_failed(output, &e))?;
-    let current = drift.generation;
-    let paths: Vec<&str> = reverts.reverted.iter().map(|r| r.path.as_str()).collect();
-    let left: Vec<Value> = reverts
-        .failed
-        .iter()
-        .map(|(path, error)| json!({"path": path, "error": error.to_string()}))
-        .collect();
-    append(
-        lock,
-        Record {
-            kind: "drift.reverted",
-            summary: format!(
-                "{} paths put back to generation {current} (rescue)",
-                paths.len()
-            ),
-            generation: current,
-            change: None,
-            data: json!({"generation": current, "paths": paths, "failed": left}),
-        },
-    )
-    .map_err(|error| {
-        failed(
-            output,
-            exit::RUNTIME,
-            RescueMsg::NotRecorded {
-                error: sanitize_line(&error),
-            },
-        )
-    })?;
-    output.line(&Msg::Rescue(RescueMsg::DriftReverted {
-        count: paths.len(),
-    }))?;
-    if let Some((path, error)) = reverts.failed.first() {
-        return Err(failed(
-            output,
-            exit::RUNTIME,
-            RescueMsg::DriftUnreverted {
-                path: sanitize_line(path),
-                error: sanitize_line(&error.to_string()),
-                more: reverts.failed.len() - 1,
-            },
-        ));
-    }
     Ok(())
+}
+
+/// What sat on a reverted path, for its `drift.reverted` record: never the
+/// content `lisa` planted, only its kind, mode, size and names (as T08's
+/// own `Debug` shows it).
+fn found(found: &Found) -> Value {
+    match found {
+        Found::Absent => json!({"kind": "absent"}),
+        Found::File {
+            mode, size, links, ..
+        } => json!({"kind": "file", "mode": format!("{mode:o}"), "size": size, "links": links}),
+        Found::Link { target } => json!({"kind": "link", "target": target}),
+        Found::Directory => json!({"kind": "directory"}),
+        Found::Other => json!({"kind": "other"}),
+    }
 }
 
 /// A new generation that is not a rollback (`reset-routes`): recorded as
@@ -402,6 +484,8 @@ fn activated(
                 "previous": applied.previous,
                 "proposer": "operator",
                 "reason": "rescue_reset_routes",
+                // Direct mode verifies nothing (T08 §4.10).
+                "verified": false,
                 "warnings": applied.warnings,
             }),
         },
@@ -457,8 +541,18 @@ fn record_then_acknowledge(
     apply::acknowledge(layout, change).map_err(|e| store_failed(output, &e))
 }
 
-fn tell(output: Output, step: Step, outcome: &Outcome) -> Result<(), CliError> {
+fn tell(
+    output: Output,
+    step: Step,
+    outcome: &Outcome,
+    parked: Option<&reset::Parked>,
+    safe_mode: bool,
+) -> Result<(), CliError> {
     let line = |message: RescueMsg| output.line(&Msg::Rescue(message));
+    let made = matches!(
+        outcome,
+        Outcome::RolledBack { .. } | Outcome::RoutesReset { .. }
+    );
     match outcome {
         Outcome::RolledBack { generation, to } => {
             line(RescueMsg::RolledBack {
@@ -477,7 +571,23 @@ fn tell(output: Output, step: Step, outcome: &Outcome) -> Result<(), CliError> {
             Step::ResetRoutes => RescueMsg::RoutesAlready,
             _ => RescueMsg::RollbackAlready,
         })?,
-        Outcome::Cleared(removed) => {
+        Outcome::Cleared { removed, .. } => {
+            let left = parked.map_or(&[][..], |p| p.left.as_slice());
+            if !left.is_empty() {
+                // Not "removed": what stays is said, and the exit is 1
+                // (#373 review; ADR 0007).
+                for (path, why) in left {
+                    line(RescueMsg::LisaLeft {
+                        path: sanitize_line(&path.display().to_string()),
+                        why: sanitize_line(why),
+                    })?;
+                }
+                return Err(failed(
+                    output,
+                    exit::RUNTIME,
+                    RescueMsg::LisaNotCleared { left: left.len() },
+                ));
+            }
             for path in removed {
                 line(RescueMsg::LisaRemoved {
                     path: sanitize_line(path),
@@ -487,6 +597,11 @@ fn tell(output: Output, step: Step, outcome: &Outcome) -> Result<(), CliError> {
                 count: removed.len(),
             })?;
         }
+    }
+    // The rollback does not end safe mode (F07 §3.3): the next start would
+    // hold the service again unless it is cleared (#373 review).
+    if made && safe_mode {
+        line(RescueMsg::SafeModeStays)?;
     }
     line(RescueMsg::NextStep)
 }

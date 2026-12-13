@@ -305,8 +305,8 @@
 [Rescue::NoGood] No generation is marked good (generations/good is missing): name one with --to <N>.
 [Rescue::StoreRecoveryPending] An earlier apply was interrupted; andromedad finishes it at its next start. Start andromedad once, then run this again. Nothing was changed.
 [Rescue::StoreRefused] The capability store refused this (not_found): generation 40 does not exist
-[Rescue::DriftAdopted] LISA had changed 2 skill files: generation 18 takes them in, marked tainted (LISA wrote them).
-[Rescue::DriftReverted] 1 protected paths LISA had changed are put back.
+[Rescue::DriftAdopted] Skill files LISA had changed, taken in by generation 18 and marked tainted (LISA wrote them): 2.
+[Rescue::DriftReverted] Protected paths LISA had changed, put back: 1.
 [Rescue::DriftUnreverted] tools/web.toml could not be put back (permission denied), nor 1 more: the rollback did not run.
 [Rescue::NotRecorded] Its audit record could not be written (disk full). What was done stays; a new generation's journal stays too, and andromedad records it at its next start (marked recovered).
 [Rescue::RolledBack] Generation 18 is active, with generation 15's content.
@@ -320,6 +320,12 @@
 [Rescue::RollbackDone] Generation 18 is active; andromedad verifies it as for any activation.
 [Rescue::RollbackOnlinePrompt] A new generation will have generation 15's content (the current one is 17); andromedad verifies it as for any activation. Continue? [y/N] 
 [Rescue::RollbackNotServed] This andromedad does not serve POST /v2/generations/rollback yet: nothing was changed. Stop it and run `rescue rollback` in direct mode.
+[Rescue::GenerationUnknown] There is no generation 40 (never made, or pruned): see `andromeda rescue status` for the current and good ones. Nothing was changed.
+[Rescue::DriftNotRecorded] drift.reverted could not be written (disk full): what LISA changed is put back, but the rollback did not run.
+[Rescue::LisaLeft] Not removed: /srv/andromeda/lisa/.andromeda-removing-aside-7-0 (cannot be opened: permission denied)
+[Rescue::LisaNotCleared] 1 of LISA's paths could not be removed (listed above): LISA_HOME is not back to its factory state. Run this again as root, or remove them by hand.
+[Rescue::SafeModeStays] Safe mode is still on (kernel/safe-mode): when andromedad starts it holds the service it names again. Once this generation is what you want, clear it with `andromeda rescue clear-safe-mode`.
+[Rescue::RollbackNeedsTarget] rescue rollback needs --last-good or --to <N>, N at least 1.
 [Rescue::ResetEmpties]   empty  /srv/andromeda/generations
 [Rescue::ResetKeeps] Kept: the audit log, kernel/.lock, VERSION and logs/rescue.log. The next start is a first start: a new kernel signing key, generation 1, an empty lisa/; the audit chain goes on.
 [Rescue::ResetKeeps] Kept: the audit log, kernel/.lock, VERSION and logs/rescue.log, and the workspace. The next start is a first start: a new kernel signing key, generation 1, an empty lisa/; the audit chain goes on.

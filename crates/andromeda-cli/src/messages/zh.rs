@@ -1342,6 +1342,22 @@ fn rescue(message: &RescueMsg) -> String {
             "代际 {} 已激活；andromedad 像对待任何一次生效那样验证它。",
             or_unknown(*generation)
         ),
+        RescueMsg::GenerationUnknown { generation } => format!(
+            "没有代际 {generation}（从未生成，或已被清理）：当前与良好的代际见 `andromeda rescue status`。什么都没有改动。"
+        ),
+        RescueMsg::DriftNotRecorded { error } => format!(
+            "drift.reverted 写不进审计日志（{error}）：LISA 改过的内容已还原，但回滚没有执行。"
+        ),
+        RescueMsg::LisaLeft { path, why } => format!("没有删除：{path}（{why}）"),
+        RescueMsg::LisaNotCleared { left } => format!(
+            "LISA 的 {left} 个路径删不掉（见上）：LISA_HOME 还没有回到出厂状态。以 root 重新运行，或手工删除它们。"
+        ),
+        RescueMsg::SafeModeStays => {
+            "安全模式仍然开着（kernel/safe-mode）：andromedad 启动后仍会扣住它点名的服务。确认这个代际是你要的之后，用 `andromeda rescue clear-safe-mode` 清除。".to_owned()
+        }
+        RescueMsg::RollbackNeedsTarget => {
+            "rescue rollback 需要 --last-good 或 --to <N>（N 至少为 1）。".to_owned()
+        }
         RescueMsg::RollbackNotServed => {
             "这个 andromedad 还不提供 POST /v2/generations/rollback：什么都没改。停掉它，在直接模式里运行 `rescue rollback`。".to_owned()
         }

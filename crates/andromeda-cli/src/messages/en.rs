@@ -1495,11 +1495,11 @@ fn rescue(message: &RescueMsg) -> String {
             format!("The capability store refused this ({code}): {error}")
         }
         RescueMsg::DriftAdopted { generation, count } => format!(
-            "LISA had changed {count} skill files: generation {generation} takes them in, marked \
-             tainted (LISA wrote them)."
+            "Skill files LISA had changed, taken in by generation {generation} and marked \
+             tainted (LISA wrote them): {count}."
         ),
         RescueMsg::DriftReverted { count } => {
-            format!("{count} protected paths LISA had changed are put back.")
+            format!("Protected paths LISA had changed, put back: {count}.")
         }
         RescueMsg::DriftUnreverted { path, error, more } => format!(
             "{path} could not be put back ({error}){}: the rollback did not run.",
@@ -1550,6 +1550,21 @@ fn rescue(message: &RescueMsg) -> String {
             "Generation {} is active; andromedad verifies it as for any activation.",
             or_unknown(*generation)
         ),
+        RescueMsg::GenerationUnknown { generation } => format!(
+            "There is no generation {generation} (never made, or pruned): see `andromeda rescue status` for the current and good ones. Nothing was changed."
+        ),
+        RescueMsg::DriftNotRecorded { error } => format!(
+            "drift.reverted could not be written ({error}): what LISA changed is put back, but the rollback did not run."
+        ),
+        RescueMsg::LisaLeft { path, why } => format!("Not removed: {path} ({why})"),
+        RescueMsg::LisaNotCleared { left } => format!(
+            "{left} of LISA's paths could not be removed (listed above): LISA_HOME is not back to its factory state. Run this again as root, or remove them by hand."
+        ),
+        RescueMsg::SafeModeStays => "Safe mode is still on (kernel/safe-mode): when andromedad starts it holds the service it names again. Once this generation is what you want, clear it with `andromeda rescue clear-safe-mode`."
+            .to_owned(),
+        RescueMsg::RollbackNeedsTarget => {
+            "rescue rollback needs --last-good or --to <N>, N at least 1.".to_owned()
+        }
         RescueMsg::RollbackNotServed => {
             "This andromedad does not serve POST /v2/generations/rollback \
                                           yet: nothing was changed. Stop it and run `rescue \

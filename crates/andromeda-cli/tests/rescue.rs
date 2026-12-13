@@ -1608,6 +1608,29 @@ fn three_generations(v: &Volume) {
     );
 }
 
+/// Every entry under `dir` named like T08's parked and moved-aside
+/// entries (`.andromeda-removing-*`), not following links.
+fn parked_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".andromeda-removing-")
+        {
+            found.push(path.clone());
+        }
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            found.extend(parked_under(&path));
+        }
+    }
+    found
+}
+
 impl Volume {
     fn pointer(&self, name: &str) -> Option<u64> {
         fs::read_to_string(self.paths.generations_dir().join(name))
@@ -1678,7 +1701,8 @@ fn rollback_activates_an_earlier_generation_recorded_first() {
     assert_eq!(rolled["generation"], 4);
     assert_eq!(rolled["data"]["to"], 1);
     assert_eq!(rolled["data"]["previous"], 3);
-    assert_eq!(rolled["data"]["packages_left"], true);
+    assert_eq!(rolled["data"]["packages_left"], Value::Null, "not known");
+    assert_eq!(rolled["data"]["verified"], false);
     assert_eq!(v.journals(), 0, "acknowledged once recorded");
     assert!(verify_all(&v.paths.audit_dir()).is_ok());
 
@@ -1789,6 +1813,7 @@ fn reset_routes_puts_the_factory_routes_back() {
     assert_eq!(v.view("services/web.toml").as_deref(), Some("schema = 1\n"));
     assert_eq!(v.kinds(), ["rescue.invoked", "generation.activated"]);
     assert_eq!(v.records()[4]["data"]["reason"], "rescue_reset_routes");
+    assert_eq!(v.records()[4]["data"]["verified"], false);
     assert_eq!(v.journals(), 0);
     let again = v.rescue(&["--yes", "reset-routes"], true);
     assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr));
@@ -1843,6 +1868,7 @@ fn factory_reset_harness_and_lisa_in_direct_mode() {
         "{}",
         text(&lisa.stdout)
     );
+    assert_eq!(parked_under(&v.paths.lisa_home()), Vec::<PathBuf>::new());
 
     let harness = v.rescue(&["--yes", "factory-reset", "--level", "harness"], true);
     assert_eq!(harness.status.code(), Some(0), "{}", text(&harness.stderr));
@@ -1876,7 +1902,7 @@ fn a_rollback_over_drifted_skill_text_takes_it_in_first() {
     let output = v.rescue(&["--yes", "rollback", "--to", "1"], true);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert!(
-        text(&output.stdout).contains("LISA had changed 1 skill files"),
+        text(&output.stdout).contains("Skill files LISA had changed"),
         "{}",
         text(&output.stdout)
     );
@@ -1910,7 +1936,7 @@ fn a_rollback_over_changed_protected_content_puts_it_back_first() {
     let output = v.rescue(&["--yes", "rollback", "--to", "1"], true);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert!(
-        text(&output.stdout).contains("1 protected paths LISA had changed are put back"),
+        text(&output.stdout).contains("Protected paths LISA had changed, put back: 1"),
         "{}",
         text(&output.stdout)
     );
@@ -1919,7 +1945,12 @@ fn a_rollback_over_changed_protected_content_puts_it_back_first() {
         ["rescue.invoked", "drift.reverted", "generation.rolled_back"]
     );
     let records = v.records();
-    assert_eq!(records[4]["data"]["paths"], json!(["mcp.json"]));
+    // One record per path, with what was found (never its content).
+    assert_eq!(records[4]["data"]["path"], "mcp.json");
+    assert_eq!(records[4]["data"]["found"]["kind"], "file");
+    assert_eq!(records[4]["data"]["restored"], true);
+    assert_eq!(records[4]["data"]["metadata_only"], false);
+    assert!(records[4]["data"]["found"].get("content").is_none());
     assert_eq!(records[5]["data"]["to"], 1);
     assert!(
         !fs::read_to_string(&mcp)
@@ -1960,4 +1991,177 @@ fn rollback_online_posts_the_target() {
         .unwrap_or_else(|| panic!("{requests:?}"));
     let body: Value = serde_json::from_str(rollback.rsplit(' ').next().unwrap()).unwrap();
     assert_eq!(body, json!({"to": 15}));
+}
+
+/// `--level lisa` removes `lisa`'s own directories the kernel account
+/// cannot (owned by another uid, closed to it): T08 moves them aside, and
+/// rescue removes what it moved aside as root by descriptor. Nothing of
+/// LISA's state stays, under any name (#373 review). Runs only as root.
+#[test]
+fn as_root_factory_reset_lisa_removes_lisas_own_directories() {
+    if !needs_root() {
+        return;
+    }
+    let v = volume();
+    three_generations(&v);
+    let lisa = v.paths.lisa_home();
+    for dir in ["memory", "soul"] {
+        let path = lisa.join(dir);
+        fs::create_dir_all(path.join("deep")).unwrap();
+        fs::write(path.join("deep/notes.md"), "remember\n").unwrap();
+        for owned in [path.join("deep/notes.md"), path.join("deep"), path.clone()] {
+            std::os::unix::fs::lchown(&owned, Some(4242), Some(4242)).unwrap();
+        }
+        fs::set_permissions(path.join("deep"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let output = v.rescue(&["--yes", "factory-reset", "--level", "lisa"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(!lisa.join("memory").exists());
+    assert!(!lisa.join("soul").exists());
+    assert_eq!(
+        parked_under(&lisa),
+        Vec::<PathBuf>::new(),
+        "nothing moved aside stays"
+    );
+    assert!(lisa.join("skills/demo/SKILL.md").exists(), "tracked");
+    let again = v.rescue(&["--yes", "factory-reset", "--level", "lisa"], true);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr));
+    assert!(
+        text(&again.stdout).contains("0 paths removed"),
+        "{}",
+        text(&again.stdout)
+    );
+}
+
+/// What cannot be removed is said, with exit 1, never reported as removed:
+/// here (not root) a directory closed to the account rescue runs as stays,
+/// moved aside, and is named (#373 review).
+#[test]
+fn factory_reset_lisa_says_what_it_could_not_remove() {
+    if is_root() {
+        return;
+    }
+    let v = volume();
+    three_generations(&v);
+    let lisa = v.paths.lisa_home();
+    let closed = lisa.join("memory/closed");
+    fs::create_dir_all(&closed).unwrap();
+    fs::write(closed.join("notes.md"), "remember\n").unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o300)).unwrap();
+    let output = v.rescue(&["--yes", "factory-reset", "--level", "lisa"], true);
+    let left = parked_under(&lisa);
+    for path in &left {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("could not be removed"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(
+        text(&output.stdout).contains("Not removed:"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert!(
+        !text(&output.stdout).contains("Removed: memory"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert!(!left.is_empty(), "the closed directory stays, moved aside");
+}
+
+/// The step runs with `LISA_HOME`'s group as its supplementary group, and
+/// only one the kernel account belongs to: with `LISA_HOME` in a group it
+/// is not in (here `users`, gid 100), rescue refuses before anything is
+/// done, `rescue.invoked` included (#373 review). Runs only as root.
+#[test]
+fn as_root_the_harness_group_must_be_the_kernel_accounts() {
+    if !needs_root() {
+        return;
+    }
+    let v = volume();
+    three_generations(&v);
+    std::os::unix::fs::lchown(v.paths.lisa_home(), None, Some(100)).unwrap();
+    let output = v.rescue(&["--yes", "rollback", "--to", "1"], true);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("group 100"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(v.kinds(), Vec::<String>::new());
+    assert_eq!(v.pointer("current"), Some(3));
+}
+
+/// A generation that does not exist is refused before the question and
+/// before `rescue.invoked` (#373 review).
+#[test]
+fn rollback_to_an_unknown_generation_is_refused_first() {
+    let v = volume();
+    three_generations(&v);
+    let output = v.rescue(&["--yes", "rollback", "--to", "40"], true);
+    assert_eq!(output.status.code(), Some(7), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("no generation 40"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(v.kinds(), Vec::<String>::new());
+}
+
+/// Rolled back with the safe-mode marker present, rescue says safe mode
+/// stays on and how to clear it (#373 review; F07 §3.3).
+#[test]
+fn a_rollback_says_when_safe_mode_stays_on() {
+    let v = volume();
+    three_generations(&v);
+    fs::write(v.paths.safe_mode_file(), "{\"service\":\"lisa\"}").unwrap();
+    v.kernel_owned();
+    let output = v.rescue(&["--yes", "rollback", "--to", "1"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("rescue clear-safe-mode"),
+        "{}",
+        text(&output.stdout)
+    );
+}
+
+/// Online, a 404 is told apart by its code: T08's `generation_unknown`
+/// names the target; any other 404 is a daemon without the route.
+#[test]
+fn rollback_online_tells_an_unknown_generation_from_a_missing_route() {
+    for (code, says) in [
+        ("generation_unknown", "There is no generation 40"),
+        ("not_found", "does not serve POST /v2/generations/rollback"),
+    ] {
+        let v = volume();
+        let socket = v.dir.path().join("andromedad.sock");
+        let body: &'static str =
+            Box::leak(format!(r#"{{"error":"{code}","message":"x"}}"#).into_boxed_str());
+        let _seen = andromedad_posting(
+            &socket,
+            r#"{"status":"ok","stopped":{"active":false},"current":17,"good":15}"#,
+            (404, body),
+        );
+        let output = rescue_on(
+            &socket,
+            &v.config,
+            &["--yes", "rollback", "--to", "40"],
+            true,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(7),
+            "{code}: {}",
+            text(&output.stderr)
+        );
+        assert!(
+            text(&output.stderr).contains(says),
+            "{code}: {}",
+            text(&output.stderr)
+        );
+    }
 }
