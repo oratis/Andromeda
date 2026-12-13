@@ -1,0 +1,17 @@
+{
+  "changes": [
+    {
+      "base_generation": 1,
+      "created_at": "<time>",
+      "digest": "<digest>",
+      "effect": "ask",
+      "finished_at": null,
+      "id": "<change>",
+      "proposer": "harness",
+      "session": "<session>",
+      "state": "awaiting_approval",
+      "title": "a change",
+      "updated_at": "<time>"
+    }
+  ]
+}
