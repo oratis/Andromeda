@@ -1374,3 +1374,269 @@ fn the_link_file_is_golden() {
     fs::rename(&path, dir.join(format!("{}.json", hex(b"other")))).unwrap();
     assert!(v.dirs.read_link("other").is_err());
 }
+
+// T03-19 (release item 21): `verify_session_logs`, every session log end to
+// end on demand (`audit verify --sessions`).
+
+fn sid(n: u32) -> String {
+    format!("7979a783-3202-4c37-81e0-5504bb5f{n:04x}")
+}
+
+/// A session with `records`, moved to `closed/` (its last record `closed`).
+async fn written_closed(v: &Volume, w: &Writer, id: &str, records: Vec<SessionRec>) {
+    written(v, w, id, records).await;
+    let id: SessionId = id.parse().unwrap();
+    w.remove_log(log_id(id)).await.unwrap();
+    v.dirs.move_to_closed(id).unwrap();
+}
+
+fn checked(v: &Volume) -> andromeda_runtime::sessions::SessionsVerifyReport {
+    andromeda_runtime::sessions::verify_session_logs(&v.paths).unwrap()
+}
+
+/// An intact volume: every open and closed session counted with its
+/// records, nothing broken.
+#[tokio::test]
+async fn verifying_an_intact_volume_counts_every_session_and_record() {
+    let v = volume();
+    let w = writer(&v);
+    let (first, second, third) = (sid(1), sid(2), sid(3));
+    written(
+        &v,
+        &w,
+        &first,
+        vec![
+            opened(&first, None, 1),
+            call(1, "allow", 2),
+            call(2, "allow", 3),
+            tainted(4),
+        ],
+    )
+    .await;
+    written(
+        &v,
+        &w,
+        &second,
+        vec![opened(&second, Some(&first), 5), call(3, "allow", 6)],
+    )
+    .await;
+    written_closed(
+        &v,
+        &w,
+        &third,
+        vec![opened(&third, None, 7), call(4, "allow", 8), closed(9)],
+    )
+    .await;
+    w.shutdown().unwrap();
+    let report = checked(&v);
+    assert_eq!((report.sessions, report.records), (3, 9));
+    assert!(report.intact);
+    assert_eq!(report.broken, vec![]);
+    // An empty volume is intact too.
+    let empty = volume();
+    let report = checked(&empty);
+    assert_eq!(
+        (report.sessions, report.records, report.intact),
+        (0, 0, true)
+    );
+}
+
+/// Each way a log can fail is reported by session with its own code, in
+/// `open/` and in `closed/`, and nothing is skipped: a session set aside
+/// earlier is reported as such. The report holds IDs, counts and codes:
+/// no path and no record content.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one session per code
+async fn verifying_names_each_broken_log_with_its_code() {
+    use andromeda_runtime::sessions::BrokenLogCode as Code;
+    let v = volume();
+    let w = writer(&v);
+    let ids: Vec<String> = (10..19).map(sid).collect();
+    let basic = |id: &str, from: u64| {
+        vec![
+            opened(id, None, from),
+            call(1, "allow", from + 1),
+            call(2, "allow", from + 2),
+            tainted(from + 3),
+        ]
+    };
+    let mut audit = 1;
+    for id in &ids[..7] {
+        written(&v, &w, id, basic(id, audit)).await;
+        audit += 4;
+    }
+    // A second `opened` chains, but cannot fold.
+    written(
+        &v,
+        &w,
+        &ids[7],
+        vec![opened(&ids[7], None, 90), opened(&ids[7], None, 91)],
+    )
+    .await;
+    // A closed session.
+    written_closed(
+        &v,
+        &w,
+        &ids[8],
+        vec![opened(&ids[8], None, 95), call(5, "allow", 96), closed(97)],
+    )
+    .await;
+    checkpoint_now(&v, &w, &ids[5]).await;
+    w.shutdown().unwrap();
+    let lines = |id: &str| -> Vec<String> {
+        fs::read_to_string(events(&v, id))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let rewrite = |id: &str, lines: &[String]| {
+        fs::write(events(&v, id), lines.join("\n") + "\n").unwrap();
+    };
+    // ids[0] (open): an earlier record's content changed, still JSON.
+    let mut l = lines(&ids[0]);
+    l[0] = l[0].replacen("\"lisa-1\"", "\"lisa-2\"", 1);
+    rewrite(&ids[0], &l);
+    // ids[1]: a record removed from the middle.
+    let mut l = lines(&ids[1]);
+    l.remove(1);
+    rewrite(&ids[1], &l);
+    // ids[2]: a line that is not JSON, followed by records.
+    let mut l = lines(&ids[2]);
+    l[1] = l[1].replacen('{', "<", 1);
+    rewrite(&ids[2], &l);
+    // ids[3]: a JSON object that is no chain record, in the middle.
+    let mut l = lines(&ids[3]);
+    l.insert(1, r#"{"note":"inserted"}"#.to_owned());
+    rewrite(&ids[3], &l);
+    // ids[4]: set aside as corrupt earlier.
+    v.dirs.mark_corrupt(ids[4].parse().unwrap()).unwrap();
+    // ids[5]: the log is gone, its checkpoint is not.
+    fs::remove_file(events(&v, &ids[5])).unwrap();
+    // ids[6]: unreadable (unless running as root).
+    let unreadable = events(&v, &ids[6]);
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let as_root = fs::read(&unreadable).is_ok();
+    // ids[8] (closed): an earlier record's content changed.
+    let closed_log = v
+        .dirs
+        .closed_dir(ids[8].parse().unwrap())
+        .join("events.jsonl");
+    let text = fs::read_to_string(&closed_log).unwrap();
+    fs::write(&closed_log, text.replacen("\"lisa-1\"", "\"lisa-2\"", 1)).unwrap();
+
+    let report = checked(&v);
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut want = vec![
+        (ids[0].clone(), Code::ChainBreak),
+        (ids[1].clone(), Code::SeqGap),
+        (ids[2].clone(), Code::UnreadableLine),
+        (ids[3].clone(), Code::InvalidRecord),
+        (ids[4].clone(), Code::SetAside),
+        (ids[5].clone(), Code::MissingLog),
+        (ids[6].clone(), Code::Unreadable),
+        (ids[7].clone(), Code::FoldError),
+        (ids[8].clone(), Code::ChainBreak),
+    ];
+    if as_root {
+        want.retain(|(_, code)| *code != Code::Unreadable);
+    }
+    let got: Vec<(String, Code)> = report
+        .broken
+        .iter()
+        .map(|b| (b.session.to_string(), b.code))
+        .collect();
+    assert_eq!(got, want);
+    assert!(!report.intact);
+    assert_eq!(report.sessions, 9);
+    // Records before each break: 1 + 1 + 1 + 1 (open, broken at seq 2),
+    // 4 for the unreadable one if root reads it, 2 for the fold error, 1 in
+    // the closed one; none for the set-aside and the missing log.
+    assert_eq!(
+        report.records,
+        if as_root { 4 + 4 + 2 + 1 } else { 4 + 2 + 1 }
+    );
+    // IDs, counts and codes only.
+    let wire = serde_json::to_value(&report).unwrap();
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(keys(&wire), ["broken", "intact", "records", "sessions"]);
+    assert_eq!(keys(&wire["broken"][0]), ["code", "session"]);
+    assert_eq!(wire["broken"][1]["code"], "seq_gap");
+    let text = wire.to_string();
+    for leak in [
+        v.paths.home().to_str().unwrap(),
+        "events",
+        "jsonl",
+        "lisa",
+        "/",
+    ] {
+        assert!(!text.contains(leak), "{leak} in {text}");
+    }
+}
+
+/// A log being appended while it is verified is never reported broken:
+/// a record cut off mid-line is a write in progress, walked up to the
+/// last complete record as every reader does; and with the writer
+/// appending throughout, every report is intact and its count only grows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_log_being_written_is_not_reported_broken() {
+    let v = volume();
+    let w = writer(&v);
+    let id = sid(30);
+    written(&v, &w, &id, vec![opened(&id, None, 1), call(1, "allow", 2)]).await;
+    // Half of the next record, as a write in progress leaves it.
+    let path = events(&v, &id);
+    let next = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    {
+        use std::io::Write as _;
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let partial = next.replacen("\"seq\":2", "\"seq\":3", 1);
+        file.write_all(&partial.as_bytes()[..partial.len() / 2])
+            .unwrap();
+    }
+    let report = checked(&v);
+    assert!(report.intact, "{report:?}");
+    assert_eq!(report.records, 2);
+    // Back to whole records, then the writer appends while a thread verifies.
+    let text = fs::read_to_string(&path).unwrap();
+    let whole = text.rsplit_once('\n').unwrap().0.to_owned() + "\n";
+    fs::write(&path, whole).unwrap();
+    // The file ends where the writer's head is again.
+    let sid_parsed: SessionId = id.parse().unwrap();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let verifier = {
+        let paths = v.paths.clone();
+        let done = std::sync::Arc::clone(&done);
+        std::thread::spawn(move || {
+            let mut reports = Vec::new();
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                reports.push(andromeda_runtime::sessions::verify_session_logs(&paths).unwrap());
+            }
+            reports
+        })
+    };
+    for n in 2..400_u32 {
+        w.write(Txn {
+            appends: vec![op(sid_parsed, call(n, "allow", u64::from(n) + 1), now())],
+            durability: Durability::Batched,
+        })
+        .await
+        .unwrap();
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let reports = verifier.join().unwrap();
+    w.shutdown().unwrap();
+    assert_ne!(reports.len(), 0);
+    let mut last = 0;
+    for report in &reports {
+        assert!(report.intact, "{report:?}");
+        assert!(report.records >= last);
+        last = report.records;
+    }
+    assert_eq!(checked(&v).records, 400);
+}

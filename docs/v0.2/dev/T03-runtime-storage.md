@@ -278,6 +278,35 @@ pub struct SessionState {
 - **留给 T03-7**：载入会话时验信封签名与 `grants.len() ≤ 256`（§4.3.4）；恢复只比较 `audit_seq` 与审计 tail，核对该 seq 上的审计记录确是对应的调用或会话事件由 T03-7 做；
   污点的 `dropped` 由折叠时逐条 `record` 重新算出（`TaintedRec.dropped_total` 只作记录），所以 T03-7 写 `tainted` 时要写入全部提交的来源（含超过 64 条而被丢弃的），折叠才能还原同一个计数。
 
+#### 4.3.5 按需校验全部会话日志（T03-19，发布项 21）
+
+`andromeda_runtime::sessions::verify_session_logs(&paths) -> Result<SessionsVerifyReport, SessionStoreError>`，供 `audit verify --sessions`（在线与 `rescue audit-verify`，CLI 由 Track C 加）
+与 `audit::verify_all` 一样直接读卷：只读，andromedad 写着时也安全，不经守护进程，没有新的端点。它把卷上每个会话的日志（`open/` 与 `closed/`）从头到尾查一遍：
+链从创世起按启动恢复与每次完整读取用的同一个检查走（`chain::verify` 加 `valid_line`），再像完整读取那样把校验过的记录折叠成会话状态；`closed/` 下的日志必须有 `closed` 记录。
+
+- **报告**：`{"sessions": N, "records": N, "intact": bool, "broken": [{"session": "<id>", "code": "<code>"}]}`，按会话 ID 排序；只有 ID、计数与代码，没有路径，也没有记录内容。
+  `records` 是校验通过的记录数（坏日志里算到出问题之前）。代码是稳定的：
+
+| 代码 | 意思 |
+|---|---|
+| `chain_break` | 某条记录的 `prev` 不是上一条的哈希（前面某条的内容被改过） |
+| `seq_gap` | 某条记录的 `seq` 不是下一个（记录缺了、重复或换了顺序） |
+| `invalid_record` | 一行接得上链却不是会话记录，或是一个根本不是链记录的 JSON 对象 |
+| `unreadable_line` | 一行不是 JSON，后面还有记录（所以不是还在写的那一行） |
+| `fold_error` | 记录接得上链却折叠不成会话（第二条 `opened`、`closed` 之后出现 `tainted`、`outcome` 以外的记录等），或 `closed/` 下的日志没有 `closed` 记录 |
+| `missing_log` | 检查点在，日志不在 |
+| `set_aside` | 之前已按损坏搁置（启动时或读取时），只留 `events.corrupt.jsonl` 作证据，不再读 |
+| `unreadable` | 日志读不了（I/O 错误，如权限） |
+
+- **写着的日志不算坏**：每个日志只走到开始走时的最后一条完整记录，写到一半的那一行算撕裂的尾部，与每个读者一样（`chain::verify` 现在只读开始时文件里已有的字节，
+  走的途中追加的记录不读：此前文件在走的途中变长会让头部越过开始时的长度，计算撕裂尾部的长度时下溢，`audit::verify_all` 校验活动分段时同样可能遇到）。
+  会话在校验中从 `open/` 移到 `closed/` 时在新位置读；目录在校验中消失（已关闭的会话被保留期删除）的不再存在，不计；还没有日志的目录（正在创建）算完好、0 条。
+- **什么都不悄悄跳过**：已搁置的会话报 `set_aside`，丢了日志的报 `missing_log`，读不了的报 `unreadable`，不中止整次校验；只有列不出 `open/` 或 `closed/` 本身时返回错误。
+- **它证明不了什么**：与审计链一样，链挡不住能重写整条日志的人（00 §7）；最后一条记录被改了链看不出（后面没有记录给它作哈希），与每个读者一样。
+- 测试（`tests/sessions.rs`）：`verifying_an_intact_volume_counts_every_session_and_record`（打开的与已关闭的会话都计入，条数正确，`intact` 为真；空卷同样完好）、
+  `verifying_names_each_broken_log_with_its_code`（打开的日志改了内容、删了一条、插了非 JSON 行、插了非链对象，已搁置、丢了日志、读不了、折叠不成，以及已关闭的日志改了内容，
+  逐个报会话与代码；报告只有 ID、计数与代码，没有路径或内容）、`a_log_being_written_is_not_reported_broken`（写到一半的记录不算坏；写者一路追加时每次报告都完好、计数只增）。
+
 ### 4.4 审计日志
 
 #### 4.4.1 记录与写入
@@ -1214,8 +1243,9 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | T03-14 | 导出（NDJSON、CSV）与 viewer 脱敏 | T03-5 | M2 | 2 人日 |
 | T03-15 | 离线接口（T10 rescue、`state export`）：离线追加、验链、隔离 | T03-5 | M2 | 1.5 人日 |
 | T03-16 | 按会话追加批准的授权、启动时的 consume 对账 | T03-8、T04-10 | M2 | 1.5 人日 |
+| T03-19 | 发布项 21：按需校验全部会话日志（`verify_session_logs`，§4.3.5），供 `audit verify --sessions`（CLI 由 Track C 加）；发布项 18 让窗口外查找不再顺带发现坏日志，这是按需发现的途径。**已做**（§4.3.5） | T03-3、T03-12 | v0.2.0 | 1 人日 |
 
-合计约 44 人日。
+合计约 45 人日。
 
 ## 8. 完成定义
 

@@ -556,7 +556,10 @@ fn scan(
     let len = file.metadata().map_err(io_error(path))?.len();
     file.seek(SeekFrom::Start(from.offset))
         .map_err(io_error(path))?;
-    let mut reader = BufReader::new(&mut *file);
+    // Only the bytes there when the walk began: a record appended while it
+    // runs (`verify` beside the writer) is not walked, and the head never
+    // passes `len` (a partial line at that boundary is a torn tail).
+    let mut reader = BufReader::new((&mut *file).take(len.saturating_sub(from.offset)));
     let mut head = from.clone();
     let mut offset = from.offset;
     let mut buf = Vec::new();

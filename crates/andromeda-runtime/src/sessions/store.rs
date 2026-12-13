@@ -1103,6 +1103,187 @@ fn session_ids(dir: &Path) -> Result<Vec<SessionId>, SessionStoreError> {
     Ok(ids)
 }
 
+/// What [`verify_session_logs`] found: every session log on the volume
+/// (open and closed) checked end to end. No paths and no record content:
+/// sessions by ID, problems by stable code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionsVerifyReport {
+    /// Sessions found, set-aside ones included.
+    pub sessions: u64,
+    /// Records verified: every record of an intact log, and those before
+    /// the problem in a broken one.
+    pub records: u64,
+    /// No session is broken.
+    pub intact: bool,
+    /// The sessions whose logs failed, by ID.
+    pub broken: Vec<BrokenSession>,
+}
+
+/// One session whose log failed [`verify_session_logs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BrokenSession {
+    pub session: SessionId,
+    pub code: BrokenLogCode,
+}
+
+/// Why a session log failed (stable codes, T03 §4.3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrokenLogCode {
+    /// A record's `prev` is not the hash of the record before it.
+    ChainBreak,
+    /// A record's `seq` is not the next one: records missing, repeated or
+    /// out of order.
+    SeqGap,
+    /// A line continues the chain but is not a session record, or is a JSON
+    /// object that is no chain record at all.
+    InvalidRecord,
+    /// A line that is not JSON, with records after it (so not a write
+    /// still in progress).
+    UnreadableLine,
+    /// The records chain but do not fold into a session (e.g. a second
+    /// `opened`, a record after `closed` other than `tainted` or
+    /// `outcome`), or a log in `closed/` has no `closed` record.
+    FoldError,
+    /// The session's checkpoint is there and its log is not.
+    MissingLog,
+    /// Set aside as corrupt earlier (at startup or on a read): its log is
+    /// kept as `events.corrupt.jsonl` evidence and not read again.
+    SetAside,
+    /// The log could not be read (an I/O error, e.g. permissions).
+    Unreadable,
+}
+
+/// T03 §4.3.5: verify every session log on the volume, open and closed,
+/// end to end and on demand (`audit verify --sessions`): the chain from
+/// genesis with the check startup recovery and every full read use, then
+/// the fold a full read does. Read-only, so safe while andromedad writes:
+/// each log is walked up to its last complete record when the walk began,
+/// so a record being appended is not a problem (it is a torn tail, as for
+/// every reader). Nothing is skipped silently: a session set aside as
+/// corrupt is reported as such; a session directory that disappears while
+/// this runs (closed sessions deleted by retention) no longer exists and
+/// is not counted; one with no log yet (being created) is intact with no
+/// records. The chain cannot tell a changed last record (no record after
+/// it hashes it), as for every reader.
+///
+/// # Errors
+/// I/O errors listing `open/` or `closed/`. A session's own log that
+/// cannot be read is reported (`unreadable`), not returned.
+pub fn verify_session_logs(paths: &Paths) -> Result<SessionsVerifyReport, SessionStoreError> {
+    let dirs = SessionDirs::new(paths);
+    let mut ids: BTreeSet<SessionId> = session_ids(&dirs.open)?.into_iter().collect();
+    ids.extend(session_ids(&dirs.closed)?);
+    let mut report = SessionsVerifyReport {
+        sessions: 0,
+        records: 0,
+        intact: true,
+        broken: Vec::new(),
+    };
+    for id in ids {
+        let Some((records, problem)) = dirs.verify_one(id) else {
+            continue;
+        };
+        report.sessions += 1;
+        report.records += records;
+        if let Some(code) = problem {
+            report.broken.push(BrokenSession { session: id, code });
+        }
+    }
+    report.intact = report.broken.is_empty();
+    Ok(report)
+}
+
+impl SessionDirs {
+    /// One session for [`verify_session_logs`], wherever it is now (a close
+    /// moves it from `open/` to `closed/`): the records verified and the
+    /// problem, if any; `None` when it is gone.
+    fn verify_one(&self, id: SessionId) -> Option<(u64, Option<BrokenLogCode>)> {
+        let places = [(self.open_dir(id), false), (self.closed_dir(id), true)];
+        for (dir, closed) in &places {
+            match fs::symlink_metadata(dir.join(EVENTS)) {
+                Ok(_) => return Some(verify_log(&dir.join(EVENTS), *closed)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Some((0, Some(BrokenLogCode::Unreadable))),
+            }
+        }
+        let found = |name: &str| places.iter().any(|(dir, _)| dir.join(name).exists());
+        if found(CORRUPT) {
+            return Some((0, Some(BrokenLogCode::SetAside)));
+        }
+        if found(CHECKPOINT) {
+            return Some((0, Some(BrokenLogCode::MissingLog)));
+        }
+        places
+            .iter()
+            .any(|(dir, _)| dir.exists())
+            .then_some((0, None))
+    }
+}
+
+/// One log: the chain from genesis, then the fold up to the verified head.
+fn verify_log(events: &Path, closed: bool) -> (u64, Option<BrokenLogCode>) {
+    let head = match chain::verify(events, &ChainStart::genesis(), valid_line) {
+        Ok((head, _)) => head,
+        Err(ChainError::Broken {
+            offset,
+            expected_seq,
+            ..
+        }) => {
+            let code = break_code(events, offset, expected_seq);
+            return (expected_seq.saturating_sub(1), Some(code));
+        }
+        Err(_) => return (0, Some(BrokenLogCode::Unreadable)),
+    };
+    let mut state = None;
+    match each_line(events, 0, head.offset, |line, _| {
+        step(&mut state, &line)?;
+        Ok(true)
+    }) {
+        Ok(()) => {}
+        Err(LineError::Io(_)) => return (head.seq, Some(BrokenLogCode::Unreadable)),
+        Err(LineError::Bad(_)) => return (head.seq, Some(BrokenLogCode::FoldError)),
+    }
+    // A log in closed/ was moved there after its `closed` record; one in
+    // open/ with no record yet is a session being created.
+    if closed && state.is_none_or(|s: SessionState| s.closed.is_none()) {
+        return (head.seq, Some(BrokenLogCode::FoldError));
+    }
+    (head.seq, None)
+}
+
+/// The code for the line where the chain broke (at byte `offset`, where
+/// record `expected_seq` should be).
+fn break_code(events: &Path, offset: u64, expected_seq: u64) -> BrokenLogCode {
+    #[derive(Deserialize)]
+    struct Link {
+        seq: u64,
+        #[allow(dead_code)]
+        prev: String,
+    }
+    let mut line = Vec::new();
+    let read = File::open(events).and_then(|mut file| {
+        file.seek(SeekFrom::Start(offset))?;
+        let limit = u64::try_from(chain::MAX_RECORD_BYTES + 1).unwrap_or(u64::MAX);
+        BufReader::new(file)
+            .take(limit)
+            .read_until(b'\n', &mut line)
+    });
+    if read.is_err() {
+        return BrokenLogCode::Unreadable;
+    }
+    let line = line.strip_suffix(b"\n").unwrap_or(&line);
+    match serde_json::from_slice::<Link>(line) {
+        Ok(record) if record.seq != expected_seq => BrokenLogCode::SeqGap,
+        Ok(_) if !valid_line(line) => BrokenLogCode::InvalidRecord,
+        Ok(_) => BrokenLogCode::ChainBreak,
+        Err(_) if serde_json::from_slice::<serde_json::Value>(line).is_ok() => {
+            BrokenLogCode::InvalidRecord
+        }
+        Err(_) => BrokenLogCode::UnreadableLine,
+    }
+}
+
 fn read_checkpoint(dir: &Path) -> Option<Checkpoint> {
     serde_json::from_slice(&fs::read(dir.join(CHECKPOINT)).ok()?).ok()
 }

@@ -29,6 +29,7 @@ pub use state::{
     CallEntry, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState, merge_taint, with_dropped,
 };
 pub use store::{
-    ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, RefLink, SessionCache, SessionDirs,
-    SessionStoreError, children_of, log_id, op, op_after_audit,
+    BrokenLogCode, BrokenSession, ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, RefLink,
+    SessionCache, SessionDirs, SessionStoreError, SessionsVerifyReport, children_of, log_id, op,
+    op_after_audit, verify_session_logs,
 };
