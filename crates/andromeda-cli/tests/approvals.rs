@@ -724,11 +724,12 @@ fn a_change_is_approved_once_its_record_and_preview_agree() {
 /// whose record or preview does not agree with the item, is never approved
 /// and no decision is sent; one no longer awaiting approval is a conflict.
 #[test]
+#[allow(clippy::too_many_lines)] // One case per part that must agree.
 fn a_change_that_does_not_check_out_is_not_approved() {
     type Alter = fn(&mut Value, &mut Value, &mut Value);
     let (item, record, preview) = real_change();
     let digest = item["digest"].as_str().unwrap().to_owned();
-    let cases: [(&str, Alter, i32, &str); 8] = [
+    let cases: [(&str, Alter, i32, &str); 14] = [
         (
             "details",
             |i, _, _| i["details"]["operations"][0]["path"] = json!("models/other.toml"),
@@ -770,6 +771,43 @@ fn a_change_that_does_not_check_out_is_not_approved() {
             |_, _, p| p["files"][0]["mode"] = json!("0755"),
             1,
             "(preview.files: andromeda:models/routes.toml)",
+        ),
+        (
+            "domain",
+            |_, _, p| p["files"][0]["domain"] = json!("lisa"),
+            1,
+            "(preview.files: andromeda:models/routes.toml)",
+        ),
+        (
+            "path",
+            |_, _, p| p["files"][2]["path"] = json!("skills/other/SKILL.md"),
+            1,
+            "(preview.files: lisa:skills/日记 été/SKILL.md)",
+        ),
+        (
+            "op",
+            |_, _, p| p["files"][2]["op"] = json!("put"),
+            1,
+            "(preview.files: lisa:skills/日记 été/SKILL.md)",
+        ),
+        (
+            "order",
+            |_, _, p| p["files"].as_array_mut().unwrap().swap(0, 1),
+            1,
+            "(preview.files: andromeda:models/routes.toml)",
+        ),
+        (
+            "binary size",
+            |_, _, p| p["files"][1]["size"] = json!(25),
+            1,
+            "(preview.files: andromeda:services/web.toml)",
+        ),
+        (
+            // Drawn as binary, so checked as binary: never skipped.
+            "is_text null",
+            |_, _, p| p["files"][1]["is_text"] = Value::Null,
+            1,
+            "(preview.files: andromeda:services/web.toml)",
         ),
         (
             "missing file",

@@ -393,6 +393,7 @@
 [Console::ChangeClassification] Classification (bound by the digest): {"direction":"neutral","executable":true,"ring":"ring2"}
 [Console::ChangeEffects] Effects: {"restarts":["lisa"]}
 [Console::ChangeWarning] Warning: {"code":"secret_missing","severity":"warning"}
+[Console::DiffsByDaemon] The files below are as andromedad draws them; the digest binds each file's content by its sha256.
 [Console::PasteCancelled]  A paste cancels the prompt: type the code
 [Console::NoCode]  No confirmation code could be made: nothing can be approved
 [Console::MesgFailed]  Other users can still write to this terminal (mesg n failed: Operation not permitted (os error 1))

@@ -462,6 +462,113 @@ fn a_change_that_did_not_check_out_is_never_approved() {
     assert_eq!(body["decision"], "deny");
 }
 
+/// A daemon that answers `GET /v2/changes/…` with `record` and `POST
+/// /v2/changes/…/preview` with `preview`, every connection; its socket.
+fn change_daemon(record: Value, preview: Value) -> (tempfile::TempDir, std::path::PathBuf) {
+    use std::io::{Read as _, Write as _};
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("andromedad.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head);
+            let body = if head.starts_with("POST /v2/changes/") && head.contains("/preview ") {
+                json!(preview).to_string()
+            } else if head.starts_with("GET /v2/changes/") {
+                json!({"change": record}).to_string()
+            } else {
+                r#"{"error":"not_found","message":"no route"}"#.to_owned()
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nX-Andromeda-API-Version: 2\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (dir, path)
+}
+
+/// Release item 35 (#428 review): opening a pending change goes through
+/// the console's own open path (`console::opened`), which checks it
+/// against andromedad's record and a fresh preview. Agreeing, the preview
+/// is shown and the change can be approved; with the details' digest
+/// intact but the preview disagreeing, it cannot, whatever is typed.
+#[test]
+fn opening_a_change_checks_it_against_andromedads_record_and_preview() {
+    let proposal = proposal();
+    let id = "9a9a0000-0000-4000-8000-000000000000";
+    let mut item = change();
+    item["change"] = json!(id);
+    let details = &item["details"];
+    let record = json!({"id": id, "state": "awaiting_approval",
+        "base_generation": details["base_generation"], "proposer": details["proposer"],
+        "operations": details["operations"], "classification": details["classification"],
+        "digest": proposal.digest.as_str()});
+    let files: Vec<Value> = details["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|op| match op["op"].as_str() {
+            Some("put") if op["path"] == "tools/repo_digest/repo-digest" => json!({
+                "domain": op["domain"], "path": op["path"], "op": "put", "is_text": false,
+                "size": op["size"], "sha256": op["sha256"], "mode": op["mode"]}),
+            Some("put") => json!({"domain": op["domain"], "path": op["path"], "op": "put",
+                "is_text": true, "mode": op["mode"], "diff": "+fresh preview line\n"}),
+            _ => json!({"domain": op["domain"], "path": op["path"], "op": "delete",
+                "is_text": true, "diff": "-gone\n"}),
+        })
+        .collect();
+    let preview = json!({"change": id, "digest": proposal.digest.as_str(),
+        "files": files, "effects": details["effects"]});
+    let open_through = |preview: Value| {
+        let (dir, socket) = change_daemon(record.clone(), preview);
+        let client = crate::client::Client::unix(&socket);
+        let mut app = app();
+        super::opened(&client, output(), &mut app, item.clone());
+        drop(dir);
+        let View::Detail(detail) = &mut app.view else {
+            panic!("opened");
+        };
+        detail.fit(500, 120, Utc::now());
+        read_through(&mut app);
+        app
+    };
+
+    let mut app = open_through(preview.clone());
+    assert_eq!(detail(&app).unverified, None);
+    assert!(
+        detail(&app)
+            .lines
+            .iter()
+            .any(|line| line == "+fresh preview line"),
+        "the fresh preview is shown: {:?}",
+        detail(&app).lines
+    );
+    press(&mut app, &[KeyCode::Char('a')]);
+    typed(&mut app, "KQTW");
+    let commands = press(&mut app, &[KeyCode::Enter]);
+    let [Command::Decide { body, .. }] = commands.as_slice() else {
+        panic!("{commands:?} {:?}", app.status)
+    };
+    assert_eq!(body["decision"], "approve");
+    assert_eq!(body["digest"], proposal.digest.as_str());
+
+    let mut disagreeing = preview;
+    disagreeing["files"][0]["sha256"] = json!("e".repeat(64));
+    let mut app = open_through(disagreeing);
+    assert!(detail(&app).unverified.is_some());
+    press(&mut app, &[KeyCode::Char('a')]);
+    typed(&mut app, "KQTW");
+    assert_eq!(press(&mut app, &[KeyCode::Enter]), NONE);
+    assert!(matches!(app.status, Some(ConsoleMsg::Refused { .. })));
+}
+
 /// Space marks, `D` denies the marked ones with the digests the list
 /// shows; nothing in the list approves (F04 §3.4: no batch approval).
 #[test]

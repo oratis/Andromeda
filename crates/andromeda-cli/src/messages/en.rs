@@ -2210,6 +2210,9 @@ fn console_act(message: &ConsoleMsg) -> String {
         }
         ConsoleMsg::ChangeEffects { text } => format!("Effects: {text}"),
         ConsoleMsg::ChangeWarning { text } => format!("Warning: {text}"),
+        ConsoleMsg::DiffsByDaemon => "The files below are as andromedad draws them; the digest \
+                                      binds each file's content by its sha256."
+            .to_owned(),
         ConsoleMsg::PasteCancelled => " A paste cancels the prompt: type the code".to_owned(),
         ConsoleMsg::MesgFailed { error } => {
             format!(" Other users can still write to this terminal (mesg n failed: {error})")

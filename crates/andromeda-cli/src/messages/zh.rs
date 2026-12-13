@@ -1948,6 +1948,9 @@ fn console_act(message: &ConsoleMsg) -> String {
         ConsoleMsg::ChangeClassification { text } => format!("归类（计入摘要）：{text}"),
         ConsoleMsg::ChangeEffects { text } => format!("影响：{text}"),
         ConsoleMsg::ChangeWarning { text } => format!("警告：{text}"),
+        ConsoleMsg::DiffsByDaemon => {
+            "下面的文件差异由 andromedad 绘出；摘要按 sha256 绑定每个文件的内容。".to_owned()
+        }
         ConsoleMsg::PasteCancelled => " 粘贴会取消提示：请手动输入确认码".to_owned(),
         ConsoleMsg::NoCode => " 无法生成确认码：不能批准".to_owned(),
         ConsoleMsg::MesgFailed { error } => {

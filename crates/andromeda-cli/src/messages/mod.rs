@@ -875,6 +875,9 @@ pub(crate) enum ConsoleMsg {
     ChangeWarning {
         text: String,
     },
+    /// Before a change's files: the diffs are andromedad's; the digest
+    /// binds each file's content.
+    DiffsByDaemon,
     PasteCancelled,
     NoCode,
     MesgFailed {
@@ -1730,6 +1733,7 @@ mod tests {
             ConsoleMsg::ChangeClassification { .. } => "Console::ChangeClassification",
             ConsoleMsg::ChangeEffects { .. } => "Console::ChangeEffects",
             ConsoleMsg::ChangeWarning { .. } => "Console::ChangeWarning",
+            ConsoleMsg::DiffsByDaemon => "Console::DiffsByDaemon",
             ConsoleMsg::PasteCancelled => "Console::PasteCancelled",
             ConsoleMsg::NoCode => "Console::NoCode",
             ConsoleMsg::MesgFailed { .. } => "Console::MesgFailed",
@@ -2038,6 +2042,7 @@ mod tests {
         "Console::DetailKeys",
         "Console::DetailMore",
         "Console::DiffNone",
+        "Console::DiffsByDaemon",
         "Console::DumbTerminal",
         "Console::FileBinary",
         "Console::FileHeader",
@@ -2733,6 +2738,7 @@ mod tests {
                 ConsoleMsg::ChangeWarning {
                     text: r#"{"code":"secret_missing","severity":"warning"}"#.into(),
                 },
+                ConsoleMsg::DiffsByDaemon,
                 ConsoleMsg::PasteCancelled,
                 ConsoleMsg::NoCode,
                 ConsoleMsg::MesgFailed {

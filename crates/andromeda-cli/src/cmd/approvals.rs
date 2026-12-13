@@ -712,6 +712,12 @@ pub(crate) fn change_lines(output: Output, details: &Value) -> (Vec<String>, Vec
             text: json(warning),
         }));
     }
+    if details["files"]
+        .as_array()
+        .is_some_and(|files| !files.is_empty())
+    {
+        lines.push(render(ConsoleMsg::DiffsByDaemon));
+    }
     let mut files = Vec::new();
     for file in details["files"].as_array().into_iter().flatten() {
         files.push(lines.len());
@@ -886,7 +892,10 @@ pub(crate) fn live_change(
         return Err(differs("change"));
     };
     let id = percent_encode(id);
-    let record = request(Method::Get, &format!("/v2/changes/{id}"))?["change"].take();
+    let record = request(Method::Get, &format!("/v2/changes/{id}"))?
+        .get("change")
+        .cloned()
+        .unwrap_or_default();
     if record["state"] != "awaiting_approval" {
         return Err(failed(
             output,
@@ -913,11 +922,16 @@ pub(crate) fn live_change(
     for (file, op) in files.iter().zip(operations) {
         let same = |key: &str| file[key] == op[key];
         let put = op["op"] == "put";
-        if !same("domain")
+        // What is shown as binary (anything but `is_text: true`) is checked
+        // as binary; a flag that is not a boolean is not read at all (#428
+        // review, ADR 0007).
+        let binary = file["is_text"] != true;
+        if !file["is_text"].is_boolean()
+            || !same("domain")
             || !same("path")
             || !same("op")
             || (put && !same("mode"))
-            || (put && file["is_text"] == false && !(same("sha256") && same("size")))
+            || (put && binary && !(same("sha256") && same("size")))
         {
             return Err(differs(&format!(
                 "preview.files: {}:{}",
