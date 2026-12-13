@@ -155,6 +155,32 @@ class GatesRegistryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "does not run"):
                     check(self.root)
 
+    def test_a_local_composite_action_counts_for_its_job(self):
+        """#260: images.yml's container job runs the image checks through
+        .github/actions/image-checks, shared with release.yml."""
+        self.scripts("tests/acceptance/g.sh", "tests/acceptance/g-s4.sh", "tests/injection/run-corpus.sh")
+        self.write(gate("G-A1"), gate("G-D2", enforced=True), s4())
+        action = self.root / ".github/actions/checks/action.yml"
+        action.parent.mkdir(parents=True)
+        using = "jobs:\n  gates:\n    steps:\n      - uses: ./.github/actions/checks\n"
+        self.workflow.write_text(using)
+        runs = "runs:\n  using: composite\n  steps:\n    - shell: bash\n      run: tests/acceptance/g.sh\n"
+        action.write_text(runs)
+        check(self.root)
+        self.assertFalse(refers(using, "acceptance.yml", "gates", "tests/acceptance/g.sh"))
+        broken = {
+            "the action does not run it": (using, runs.replace("g.sh", "other.sh")),
+            "only in a comment of the action": (using, runs.replace("run: tests/acceptance/g.sh", "run: echo\n# tests/acceptance/g.sh")),
+            "another job uses the action": (using.replace("  gates:", "  other:"), runs),
+            "no such action": (using.replace("actions/checks", "actions/gone"), runs),
+        }
+        for name, (workflow, text) in broken.items():
+            with self.subTest(name):
+                self.workflow.write_text(workflow)
+                action.write_text(text)
+                with self.assertRaisesRegex(ValueError, "does not run"):
+                    check(self.root)
+
     def test_job_blocks(self):
         self.assertIn("run-corpus.sh", job_block(ACCEPTANCE, "injection"))
         self.assertNotIn("run-corpus.sh", job_block(ACCEPTANCE, "gates"))
