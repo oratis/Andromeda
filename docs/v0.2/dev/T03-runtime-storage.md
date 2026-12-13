@@ -753,6 +753,10 @@ pub enum SessionError {
 - **以内核账户操作**：`kernel/` 下的目录都由内核账户控制（00 §3.3），root 在里面按路径操作，就会被它换上的链接引到别处（截断 root 的文件、往 root 的目录里移文件、把 root 的文件交给它）。所以对卷的一切操作都以 `kernel/` 的属主进行，不再事后按路径 `lchown`：
   `VolumeLock::as_owner(f)` 在调用线程已是该账户时直接运行 `f`；调用线程是 root（rescue）时，在新线程上先降到该账户（setgroups、setresgid、setresuid，只改这一个线程，仅 Linux）再运行 `f`，调用线程仍是 root。
   `OfflineAudit` 的每次调用都检查当前线程的有效 uid 是 `kernel/` 的属主，否则返回 `PermissionDenied`、不碰任何文件；`kernel/` 属于 root 时（守护进程从不以 root 运行）一律拒绝，先 `rescue fix-perms`。写出的文件因此本来就属于内核账户。rescue 的其他直接模式步骤同样应在 `as_owner` 里做（T10，Track C）。
+  要写 LISA 域文件的步骤（T08-11 的回滚、`reset-routes`、harness/lisa 的出厂重置，#339）用 `as_owner_with_groups(groups, f)`：
+  调用方只传配置的 harness 账户的组。只给内核账户所属的组：它自己的组，或 `/etc/group` 里列出它的组（00 §2.2 的 `lisa`、`andromeda-ws`；#343 评审）。
+  root 的新线程恰好设成这些附加组再降权（降权之后没有能力、回不到 root）；调用线程已是内核账户时不能改组，所列的组它必须已经有。不满足时 `PermissionDenied`、`f` 不运行。
+  组 0 一律不给；`kernel/` 的属组是 0 时 `as_owner` 与它都拒绝（降权后的线程会留着组 0），先 `rescue fix-perms`。
 - **打开**：按启动第 6 步打开审计：先截掉 `anchors.jsonl` 不完整的末行、补完中断的隔离或清理、修复残尾，再按 `settings.on_broken_chain` 处理断裂。修复的结果由 `recovery()`（截掉的残尾，对应 `daemon.started.data.recovered.audit_truncated_bytes`）与 `pruned_leftovers()` 给出：下次启动看到的已是干净的日志，由调用方记下（rescue 记进 `rescue.invoked` 的 `data`）。
   默认 `refuse` 下链断裂返回 `ChainBroken`，断裂处的字节不动；但上面的崩溃修复这时可能已经做了，不是“不改任何文件”。只读定位用 `audit::verify_all`（不取锁，守护进程运行时也安全），`rescue audit-verify` 用的是它，不是 `open`。
 - **追加**：`append(event, ts)` 与在线写同一份记录（共用 `record_line`），每条同步 fsync，链保持连续；首次追加前删掉 `head.json`，下次启动走到真正的链尾。守护进程之后的启动照常续号。
@@ -924,7 +928,7 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 - **升序的页**：读到末尾时 `next` 给出读过的最后一条（匹配与否都算），带过滤条件的跟随者因此不会反复读同一批不匹配的记录（#226 评审阻塞 2）。
 - **新→旧的游标超过链尾**：`before_seq` 封顶到链尾 + 1，从链尾开始分页；不封顶时扫描窗口落在所有记录之上，整段被当作已扫过而悄悄跳过（#226 复审次要 1）。
 - **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`）。会话服务只有这一步要用：`query` 接受 `Option<&SessionService>`，
-  会话服务还没启动时 harness 得到 503 `storage_unavailable`，其余主体照常作答（Track C 的接线先接 operator）。
+  会话服务还没启动时 harness 得到 503 `storage_unavailable`，其余主体照常作答（`andromedad` 在第 10 步末尾建好会话服务后传入，见下面路由一段）。
   别人的、不存在的、损坏的、读不出的都是同一个 403，不透露会话是否存在（#226 评审次要 3：此前对损坏的会话不经归属检查就放行）；`data` 去掉 `uid`、`peer_pid`。
 - viewer 按 §4.4.4 的白名单（默认拒绝）脱敏。GET 这一半随本项落地，导出与其 CSV 仍随 T03-14。
 - **长轮询**：`AuditLog::wait_after(seq, deadline)` 等到链尾越过 `seq` 或到时，不轮询：写者每写完一批记录就递增一个 `watch` 计数（`Writer::written`），
@@ -964,6 +968,10 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
   `an_unreadable_line_ends_the_export_without_its_end_line`（已封存段末行换成非 JSON、只有 `seq`、校验不过、缺 LF、超长五种情形，NDJSON、CSV、带 `kinds` 都以错误结束、没有结束行）、
   `an_export_across_a_quarantine_does_not_claim_to_verify`；`audit_export.rs` 单元测试 `every_formula_lead_is_defused`（六种前导字符）、`the_reading_stops_when_the_receiver_goes`。
   并发导出的个数与客户端不读时的超时尚未设上限（只有 operator、host 能导出），留给 T04 的响应体接线。
+
+**现状（`andromedad` 接线，Track C，[`audit_api.rs`](../../../crates/andromeda-daemon/src/audit_api.rs)）**：两条路由已挂上端点表的两行，分别把调用者的主体与原始查询串、请求体交给上面的
+`audit_wire::query` 与 `audit_export::export`，按 `WireError` 的状态码、错误码、说明与 `details` 回答。导出按块流式输出，某块出错就在那里结束响应体（没有末行，客户端知道导出不完整）。
+查询把 `Booted.session_service.as_ref()` 交给 `audit_wire::query`：会话服务在第 10 步末尾建好，harness 只能读自己创建的会话（别的会话与不带 `session=` 都是同一个 403，测试 `operators_query_and_the_harness_reads_only_its_sessions`）；没有会话服务的内核里只有 harness 被拒（503 `storage_unavailable`），operator、host 与 viewer 照常得到应答。导出不需要会话服务。
 
 ### 4.9 关键流程
 

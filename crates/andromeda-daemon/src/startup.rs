@@ -86,6 +86,7 @@ const CODES: &[(&str, Step, u8)] = &[
     ("posture_config_invalid", Step::Posture, exit::CONFIG),
     ("posture_unrecordable", Step::Posture, exit::DATA),
     ("no_usable_generation", Step::Generation, exit::DATA),
+    ("boot_count_unwritable", Step::Generation, exit::DATA),
     ("builtin_policy_invalid", Step::Policy, exit::DATA),
     ("generation_policy_invalid", Step::Policy, exit::DATA),
     ("gateway_bind", Step::Gateway, exit::UNAVAILABLE),
