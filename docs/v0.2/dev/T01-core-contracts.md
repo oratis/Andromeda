@@ -597,8 +597,12 @@ pub fn verify<T: Signable>(ring: &Keyring, value: &T, sig: &CapabilitySignature)
     -> SignatureStatus;
 ```
 
-`CapabilitySignature { key_id: String, sig: SignatureHex }`：`sig` 在线上与 `Display`、`Debug` 里都是收到的十六进制文本原样；签名产生的规范形式（128 个小写十六进制字符）
-在内存里存成 64 字节，其他文本原样存着，验签照旧判为格式错（T03-17：会话的信封每条授权一个签名）。
+`CapabilitySignature { key_id: String, sig: SignatureHex }`（T03-17：会话的信封每条授权一个签名）。**内存里的形式不改变线上的任何字节，大写也一样**：
+旧的 `sig` 是普通 `String`，收任何 JSON 字符串；新的收同样的字符串，在线上、`Display` 与 `Debug` 里原样交回。签名产生的规范形式（128 个小写十六进制字符）在内存里存成 64 字节，
+其他文本（大写、首尾空白、长度不对、不是十六进制）原样存着。验签照旧：十六进制解码不分大小写、忽略首尾空白，所以**同一个签名写成小写或大写都能验过**；
+不是十六进制或不是 64 字节判为格式错。因此同一个签名有不止一种文本，含它的授权或信封的 JSON（以及签名字节、摘要）随文本而不同：
+不要把信封 JSON 的摘要当作某个签名唯一的标识。这与旧的 `String` 字段一样，不是新行为。测试：`tests/v2_signing.rs` 的 `an_uppercase_signature_reads_back_byte_identical_and_verifies_either_way`
+（大写的信封签名与授权签名原样读回、签名字节就是收到的文本的，小写与大写都验过），`v1/capability.rs` 的 `signature_hex_reads_back_exactly`。
 
 - v1 的 [`canonical_signing_bytes`](../../../crates/andromeda-core/src/capability_signing.rs) 已使用固定域前缀 `b"andromeda-capability-v1\n"`（末字节为 LF）。前缀后直接拼接类型化 `Capability` 移除顶层 `signature` 后的规范 JSON 字节。签发和验签都保留该字节序列，历史签名继续可验。
 - 信任内核的签名密钥种子由 T04 在首次启动时生成并存入 `kernel/keys/`。本 crate 的签名接口使用调用方传入的密钥。

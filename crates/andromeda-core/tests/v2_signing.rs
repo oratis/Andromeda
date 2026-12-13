@@ -202,3 +202,58 @@ fn signatures_cannot_cross_domains_even_when_payloads_are_identical() {
         SignatureStatus::Invalid { .. }
     ));
 }
+
+/// T03-17 (#398 architecture review): `sig` became `SignatureHex`, which
+/// holds the canonical form as bytes and any other text as received. The
+/// old field was a plain `String`, so it took any JSON string; the new one
+/// takes the same and gives it back unchanged. An envelope whose own
+/// signature and whose grant's signature are upper case serializes back
+/// byte for byte, and its signing bytes (and so any digest of them) are
+/// those of the text it came with. Hex decoding ignores case, now as
+/// before, so the same signature verifies written either way: two texts of
+/// one signature, two envelope digests.
+#[test]
+fn an_uppercase_signature_reads_back_byte_identical_and_verifies_either_way() {
+    use andromeda_core::encoding::canonical_json;
+    let (key, ring) = issuer();
+    let mut child = grant(&["install"]);
+    child.signature = sign(&key, &child).unwrap();
+    let mut env = envelope(&child);
+    env.signature = sign(&key, &env).unwrap();
+    let lower = serde_json::to_string(&env).unwrap();
+    let upper_sig = |s: &CapabilitySignature| s.sig.to_string().to_uppercase();
+    let upper = lower
+        .replace(&env.signature.sig.to_string(), &upper_sig(&env.signature))
+        .replace(
+            &child.signature.sig.to_string(),
+            &upper_sig(&child.signature),
+        );
+    assert_ne!(upper, lower);
+    let parsed: Envelope = serde_json::from_str(&upper).unwrap();
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), upper);
+    assert_eq!(
+        serde_json::to_value(&parsed).unwrap(),
+        serde_json::from_str::<Value>(&upper).unwrap()
+    );
+    // The signing bytes are the received document's, without its signature.
+    let mut document: Value = serde_json::from_str(&upper).unwrap();
+    document.as_object_mut().unwrap().remove("signature");
+    let mut expected = b"andromeda.envelope.v2\n".to_vec();
+    expected.extend_from_slice(canonical_json::to_string(&document).as_bytes());
+    assert_eq!(signing_bytes(&parsed).unwrap(), expected);
+    assert_ne!(
+        signing_bytes(&parsed).unwrap(),
+        signing_bytes(&env).unwrap()
+    );
+    // One signature, either case: the grant's and the envelope's verify.
+    let upper_grant = &parsed.grants[0];
+    assert!(verify(&ring, upper_grant, &upper_grant.signature).is_verified());
+    assert!(verify(&ring, &child, &child.signature).is_verified());
+    let shouted = CapabilitySignature {
+        key_id: env.signature.key_id.clone(),
+        sig: upper_sig(&env.signature).into(),
+    };
+    assert_ne!(shouted, env.signature);
+    assert!(verify(&ring, &env, &shouted).is_verified());
+    assert!(verify(&ring, &env, &env.signature).is_verified());
+}
