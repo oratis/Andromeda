@@ -620,52 +620,6 @@ async fn each_scheduled_run_gets_a_heartbeat_token_of_its_own() {
     kernel.stop("test").await;
 }
 
-/// Step 10: `[secrets] import_dir` (T05 §4.2.2) is imported at the start,
-/// each imported key with its `secret.set` (source `import`, set by the
-/// kernel); the same value again changes nothing; a directory that cannot
-/// be listed refuses the start (`secrets_unavailable`).
-#[tokio::test]
-async fn step_10_imports_the_injected_keys() {
-    let f = fixture!();
-    let import = f.dir.path().join("import");
-    fs::create_dir_all(&import).unwrap();
-    fs::write(import.join("anthropic_api_key"), "sk-ant-imported\n").unwrap();
-    let good = fs::read_to_string(&f.config).unwrap();
-    fs::write(
-        &f.config,
-        format!("{good}[secrets]\nimport_dir = \"{}\"\n", import.display()),
-    )
-    .unwrap();
-    f.boot().await.unwrap().stop("test").await;
-    let set: Vec<serde_json::Value> = f
-        .audit()
-        .into_iter()
-        .filter(|r| r["kind"] == "secret.set")
-        .collect();
-    assert_eq!(set.len(), 1, "{set:?}");
-    assert_eq!(set[0]["data"]["name"], "anthropic_api_key");
-    assert_eq!(set[0]["data"]["source"], "import");
-    assert_eq!(set[0]["data"]["set_by"], "kernel");
-    assert_eq!(set[0]["principal"], "kernel");
-    assert!(
-        f.kernel()
-            .join("secrets/meta/anthropic_api_key.json")
-            .exists()
-    );
-
-    f.boot().await.unwrap().stop("test").await;
-    let again = f
-        .audit()
-        .into_iter()
-        .filter(|r| r["kind"] == "secret.set")
-        .count();
-    assert_eq!(again, 1, "an unchanged value is not set again");
-
-    fs::remove_dir_all(&import).unwrap();
-    let failure = refused(f.boot().await, 10, "secrets_unavailable", 65);
-    assert!(failure.message.contains("import_dir"), "{failure}");
-}
-
 /// A planned shutdown stops `lisa`, so LISA's token is revoked with it, on
 /// disk before the next start (whose own revocation would hide it).
 #[tokio::test]

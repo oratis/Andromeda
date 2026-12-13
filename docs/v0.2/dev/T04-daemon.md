@@ -189,19 +189,32 @@ change_ttl_seconds = 86400              # 变更类（F04）
 | 14 | 启动调度器；写 pid 文件；若有 `NOTIFY_SOCKET` 则通知就绪 | — |
 
 处于紧急停止状态（`kernel/stopped` 存在）时，步骤 13、14 跳过，进程保持可被操作员连接。
+（实现与此的出入：第 14 步照常启动调度器，停止期间每次触发都跳过并记下，所以恢复时调度器不用再启动，见 §4.7 的现状。）
 
 **关闭**（收到 SIGTERM 或 SIGINT）：停止接受新连接 → 停调度器 → 让进行中的请求在 5 秒内结束 →
 经特权助手向被管进程发 TERM，等待 `stop_grace_seconds` 后 KILL → 写 `daemon.stopping` 并 fsync → 退出。
 会话与信封留在磁盘上，重启后继续有效（姿态摘要变了的信封需要重签，见 T03）。
 
+关闭的时间预算：init 在 TERM 之后只给 30 秒（T12 §4.6，systemd 单元的 `TimeoutStopSec=30`），所以各段都有上限（`boot.rs` 的常量）：
+
+| 段 | 上限 | 说明 |
+|---|---|---|
+| 停调度器 | 5 秒（`SCHEDULER_SHUTDOWN`） | 与下一段**同时**进行：不再触发，在跑的运行收到 `KILL`，撤令牌、关会话；还剩 1 秒（`scheduler::ABANDON_WAIT`）时仍没结束的运行被放弃，由调度器自己撤它们的令牌、关会话、记 `killed`，进程在守护进程断开时由助手杀掉（`kind = exec`，断开即杀） |
+| 进行中的请求 | 5 秒（`SHUTDOWN_GRACE`） | 到时中止 |
+| 被管服务 | 15 秒（`SERVICES_SHUTDOWN`） | 按启动顺序的逆序，见 §4.6 |
+| LISA 的令牌、网关排空 | 约 0.6 秒加至多 2 × 2 秒（`gateway::DRAIN_LIMIT`） | 吊销的重试、用量与审计的排空 |
+| 删 pid 文件、写 `daemon.stopping` | — | |
+
+合计约 25 秒，在 30 秒之内（#325 复审：调度器原来在请求之前单独等 15 秒，加上服务的 15 秒就超了）。
+
 **现状（T04-4 第一至第四部分）**：[`boot.rs`](../../../crates/andromeda-daemon/src/boot.rs)，测试在 [`tests/boot.rs`](../../../crates/andromeda-daemon/tests/boot.rs)，第 10–11 步的在 [`tests/gateway.rs`](../../../crates/andromeda-daemon/tests/gateway.rs)。
-`andromedad --config <文件>`（不带 `--check`）执行第 1–7、9、10、12 步、第 8 步的激活当前代际（及读它的预算）、会话服务、第 11 步（每次拉起 `lisa` 之前）、第 13 步与关闭。
+`andromedad --config <文件>`（不带 `--check`）执行第 1–7、9、10、12 步、第 8 步的激活当前代际（及读它的预算）、会话服务、第 11 步（每次拉起 `lisa` 之前）、第 13、14 步（调度器、pid 文件、`READY=1`，见下）与关闭。
 第 7 步（连接特权助手取握手、判定并记录姿态，T07 §4.8）放在会话服务之后，因为姿态要放进会话服务判定所用的内核上下文；
 它的输出是 `Booted.helper`（`HelperLink`：当前的助手控制连接，断开与重连时更新，`connected()` 是就绪信号）、`Booted.posture`（`PostureState`，`changes()` 给出每次生效的姿态）和内核上下文里的姿态与摘要，见 [`posture.rs`](../../../crates/andromeda-daemon/src/posture.rs)。
-第 13 步在 `serve` 里运行（见下），经第 7 步的链接派生：
-第 7 步交给第 13 步的是 Track B 的助手链接（`posture::HelperLink`，会重连；第 13 步每次派生都从它取当时的客户端），第 10–11 步交的是 [`gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `GatewayStart`，由 `LisaTokens`（`LisaEnvSource`）填（`NoGateway` 只留给测试）。
-各待做步骤的负责方（协调方，2026-12-06）：第 8 步的其余部分（启动计数、回退、恢复、出厂层更新）Track B 的 T08 系列；第 14 步（调度器）Track A（T04-9）。
-其余各步（8、14）在 `daemon.started.data.pending_steps` 里列出（所以仍含 8），`GET /v2/health` 的 `status` 在 `PENDING_STEPS` 非空时至多为 `degraded`。执行器服务在第 7 步之后紧接着打开（T06-10，[`executor.rs`](../../../crates/andromeda-daemon/src/executor.rs)），没有连上助手时 `/v2/exec` 答 `sandbox_unavailable`。执行器服务打不开时不拒绝启动，`/v2/exec` 答 `sandbox_unavailable`，健康检查的 `executor.open` 为 `false`、`status` 至多为 `degraded`（#349 复审）。
+其余步骤（第 8 步的其余部分）在 `daemon.started.data.pending_steps` 里列出（`[8]`），`GET /v2/health` 的 `status` 在 `PENDING_STEPS` 非空时至多为 `degraded`。执行器服务在第 7 步之后紧接着打开（T06-10，[`executor.rs`](../../../crates/andromeda-daemon/src/executor.rs)），没有连上助手时 `/v2/exec` 答 `sandbox_unavailable`。执行器服务打不开时不拒绝启动，`/v2/exec` 答 `sandbox_unavailable`，健康检查的 `executor.open` 为 `false`、`status` 至多为 `degraded`（#349 复审）。
+待做部分的负责方（协调方，2026-12-06）：第 8 步的其余部分（启动计数、回退、恢复、出厂层更新）Track B 的 T08 系列。
+第 7 步交给第 13 步的是 Track B 的助手链接（`posture::HelperLink`，会重连；第 13 步每次派生都从它取当时的客户端），
+第 10–11 步交的是 [`gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `GatewayStart`，由 `LisaTokens`（`LisaEnvSource`）填（`NoGateway` 只留给测试）。
 
 - **第 13 步**（T04-6 第二部分）：在 `serve` 里、控制 socket 绑定之后（LISA 要连它）运行，监督器存进 `Booted.supervisor`。
   它是 Track C 的 `/v2/services` 路由要读的字段，那些路由接上之前，doctor 报 `services-not-served`。
@@ -238,7 +251,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - 网关的开关是 `model_gateway.stop_switch()`（`GatewayStop`，可克隆）：`set_stopped(true)` 在停止的标志置位之后调用，先等 `LisaTokens` 正在签的令牌签完（同一把 `turn` 锁），
       再在 G3 拒绝新请求、切断在途的交换、作废全部令牌（内存里立即生效，写盘重试）；`set_stopped(false)`（恢复）只清开关。
       `for_next_start` 与 `for_run` 也持这把锁，签完后再看一次标志，置位了就作废刚签的令牌并以 `Unavailable` 拒绝，所以没有令牌活过停止。
-      `KernelStopHooks::gateway` 调用它（#315）；钩子只在第 13 步建好监督器时装上；助手没连上时第 13 步不派生，也就没有 LISA 与定时运行，不会签出令牌。
+      `KernelStopHooks::gateway` 调用它（#315）；钩子只在第 13 步建好监督器时装上；助手没连上时第 13 步不派生，也就没有 LISA 与定时运行，不会签出令牌：
+      第 13 步没有建成监督器（`Services::Failed`，或测试里没有助手）时第 14 步不启动调度器（`Booted::start_scheduler_with`，#325 复审补充），
+      所以不会有停止撤不掉的运行令牌（测试 `no_schedule_runs_without_step_13s_supervisor`）。
   - **要求**（`Requirements`，fail closed，T06 §4.14，#320 评审）：经链接的每次派生要求三者之并（`start::require_reported`）：
     - 请求建好时的要求，即第 13 步的下限：助手当时的报告，没有报告时是 Landlock 与 seccomp；
     - 本次连接握手时报告的全部机制（`HelperLink::handshake()`，对这次连接固定不变）；
@@ -261,6 +276,19 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **没有做**：
     - P5（就绪后的 API 版本），随 Track C 的 T11 接线；
     - 服务在 `andromedad` 重启后的重新接管（`on_disconnect` 仍为 `kill`）：v0.3 的后续工作，见 §4.6 的“与上文的差别”。
+
+- **第 14 步**（T04-9 第二部分）：在第 13 步之后，三件事都做（#325 复审阻塞 1）。
+  - **调度器**：`Booted::start_scheduler`，只在第 13 步建好监督器之后（上一条）；做什么见 §4.7 的现状。
+  - **pid 文件**：调度器启动后写 `Paths::pid_file()`（运行时目录下的 `andromedad.pid`），内容是本进程的 pid 加换行，0644（不受 umask 影响），
+    先写临时文件再改名，所以 doctor 的离线分支（F06 §4、T10 §4.8）读到的总是完整的一行；持着单实例锁，所以原来留下的文件是陈旧的，直接替换。
+    关闭时在写 `daemon.stopping` 之前删除（只删仍是本进程 pid 的文件）。写不成（例如那里是个目录）只记日志，启动照常（本步没有自己的失败）。
+  - **就绪通知**：监听开始服务之后向 `$NOTIFY_SOCKET` 发一个数据报 `READY=1`，只发一次（T12 的单元是 `Type=notify`）。
+    变量由 `main` 读进 `Booted::notify_socket`；没有或为空时什么都不发。绝对路径或 `@名字`（抽象地址，只在 Linux 上有）；套接字不阻塞，发不出去只记日志。
+    见 [`ready.rs`](../../../crates/andromeda-daemon/src/ready.rs)。
+  - **测试**：`tests/boot.rs` 的 `step_14_writes_the_pid_file_and_notifies_readiness_once`（陈旧的 pid 文件被替换、0644、`READY=1` 恰好一次、关闭时删除）、
+    `step_14_goes_on_without_its_pid_file_or_notify_socket`（失败注入：pid 文件的位置是目录、`$NOTIFY_SOCKET` 没人听，照常服务与关闭）、
+    `notify_socket_forms`（未设或为空不发、相对路径拒绝、Linux 上抽象地址收得到，其他系统上报不支持）；
+    `tests/scheduler.rs` 的 `step_14_runs_the_generations_schedules_with_real_tokens`（代际里的 `harness/schedules/`、真实的 `LisaTokens`、坏清单被拒）与 `no_schedule_runs_without_step_13s_supervisor`。
 
 - **第 1 步**：`config::load` 之后把进程 umask 设为 `0077`（§4.2；`logs/` 以显式的 0750、运行时目录及其缺失的上层目录以 0755 创建；
   daemon 自建的 `logs/` 的组是内核账户的主组，`andromeda-operators` 组由镜像设好，T12），把核心转储大小限制设为 0，
@@ -422,7 +450,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
   所以任何一个本地账户都占不满 0666 的控制口，operator 与 LISA 总有名额。一个连接 30 秒内两个方向都没有字节即关闭
   （[`listen.rs`](../../../crates/andromeda-daemon/src/listen.rs) 的 `ConnLimits` 与 `LimitedListener`）。这个超时也会切断一个 30 秒内不读不写的正在处理的请求
   （hyper 在处理期间仍读连接以发现客户端挂断），而对方从不读取导致阻塞的写不会超时；等待确认之类的慢端点与长轮询、流式端点落地时都需要豁免。`GET /v2/health` 按 F06 §3.2 的键给出，本版填不了的（`build`、`image`、`posture`、`generation`、`approvals`、`disk` 等）为 `null`。
-  绑定成功后删除 `logs/startup-failure.json`（完整的第 14 步尚未接入）。
+  绑定成功后删除 `logs/startup-failure.json`。
 - **失败**：取得 `kernel/.lock` 之后的失败写 `logs/startup-failure.json`（F07 §3.5 的形状，0600，尽力而为），写完才释放锁（同一打开文件的第二个句柄）。第 1、2 步与锁本身的失败只打到 stderr、不碰状态卷：
   以 root 或别的账户误启动不会在卷上留下内核账户无法替换的文件，第二个实例也不会覆盖正在运行的实例的记录。`daemon.started` 之后的失败（第 8、9、10、12 步）
   再写 `daemon.stopping{reason:"startup_failed", step, code}`，审计里因此不会有一次没有结束的启动。
@@ -666,7 +694,8 @@ Stopped ──start──► Starting ──ready──► Ready
   - `NeedsPerson` 的待处理项（`why`、`to`）目前只在标记里（`SafeMode::marker()`），`health.safe_mode` 仍是 `{active, since, service}`，doctor 也只读它；#244 决定要求的“控制台与 doctor 上的待处理项”要在回滚能回答 `NeedsPerson` 时一起接上。
   - 运行中验证通过的回滚（以及启动后的 `lisa_ready`）删除整个标记：回滚期间另一个关键服务失败、被加进 `services` 时，它也会被一并抹掉。生产中两条路都还走不到（运行中是 `NoRollback`，启动时 #336 的门槛先一律 `NeedsPerson`）；能验证的回滚接上时，要改为只放开尝试时就在标记里的服务。
   第 13 步把 `Entry` 交给监督器（`ServicesStart.on_critical`），把 `Booted.held` 里的服务登记为 `failed`（不拉起），`AtStart::Recovered` 时等 `lisa` 就绪后调用 `lisa_ready()`；
-  紧急停止的恢复看的是当时的标记（它拉住的全部服务），不是启动时的副本。`services restart` 端点、待处理列表与调度器暂停随 Track C 的 `/v2/services`、T04-9 与控制台。
+  紧急停止的恢复看的是当时的标记（它拉住的全部服务），不是启动时的副本。`services restart` 端点与待处理列表随 Track C 的 `/v2/services` 与控制台。
+  调度器暂停已随 T04-9 第二部分接上：安全模式生效（`safe_mode.health().active`）时到期的运行被跳过，见 §4.7。
 
 #### 代际激活后的重载
 
@@ -746,7 +775,7 @@ requests = 20
 
 | `action.kind` | 做什么 | 产生的会话来源 |
 |---|---|---|
-| `lisa_heartbeat` | 经特权助手以 `lisa` 身份运行一次 LISA 的心跳命令（命令行见 T11 §4.3） | `Heartbeat` |
+| `lisa_heartbeat` | 经特权助手以 `harness` 账户（LISA 的进程身份，00 §2.2）运行一次 LISA 的心跳命令（命令行见 T11 §4.3） | `Heartbeat` |
 | `lisa_prompt` | 向 LISA 提交一条固定提示（`prompt` 字段；提交方式见 T11 §4.3） | `Heartbeat`。清单里写 `origin`（顶层或 `[action]` 里）在加载时被拒绝：日程运行是自驱的，用的是 heartbeat 令牌（只能绑定 `Heartbeat` 会话，#216）；`Task` 还需要任务引用与 T01 的改动（T11 §4.3、§12）。库里由 T11-12 的 `Action::origin` 固定 |
 
 **调度器本身不派生命令。** 早期草稿里的 `exec` 动作已删除：它要求信封签给 `kernel` 主体，与 T01“信封只签给 harness”的不变量冲突，
@@ -755,7 +784,7 @@ requests = 20
 规则：
 
 - 错过的触发**不补跑**，等下一个时间点。
-- 紧急停止期间全部跳过。
+- 紧急停止期间全部跳过；安全模式生效期间同样全部跳过（调度器暂停，F07 §4.3 第 3 步）。安全模式只挡住新的运行：进入安全模式时已在跑的运行照常跑完或到墙钟上限，不会被它杀掉（紧急停止才会）。
 - 同名日程上一轮还在跑且 `skip_if_running = true` 时跳过，并记一条日志。
 - 自驱类会话的授权模板比交互式更窄（T02 §4.5）。日程清单不含可执行内容，新增日程是不需确认的 Ring 2 变更（T08 §4.2）。
 - 上次运行时间存 `kernel/scheduler/state.json`。
@@ -766,17 +795,51 @@ requests = 20
 - `[budget]` 只接受：
   - `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros`：F05 §3.3 的模型维度，计在本次运行的 `heartbeat` 令牌上；
   - `wall_seconds`：本次运行的墙钟上限，1 到 14 400 秒（`MAX_RUN_WALL_SECONDS`，助手对一个进程的上限），0 或越界在加载时拒绝；
-    运行时取它与会话预算的 `wall_seconds` 中较小的正值（由第二部分执行）。它不是会话累计，也不经网关计；F05 §3.3 已随本 PR 写明（#316 复审）。
+    运行时取它与会话预算的 `wall_seconds` 中较小的正值，再不超过 14 400 秒（会话预算可以更大；`scheduler::wall_seconds`）。它不是会话累计，也不经网关计；F05 §3.3 已随本 PR 写明（#316 复审）。
 - cron 为 5 段、UTC：`*`、数字、区间 `a-b`、步长 `*/n` 与 `a-b/n`、它们的列表；星期 0–6（0 与 7 都是星期日），不认名字。
   - 两个日期字段都受限时任一满足即可，有一个不受限时只看另一个。
   - 只有恰好写成 `*` 的日期字段才算不受限，`*/2` 也算受限。这与 Vixie cron 不同：它把以 `*` 开头的字段都当作不受限，所以 `0 0 */2 * 1` 在那里是“奇数日且是周一”，这里是“奇数日或周一”（#316 review）。
   - 相邻两次运行的最短间隔是精确值，最多一年：分、时每个匹配日都一样，匹配日按天扫一个 400 年周期（146,097 天，正好是整周）。只看几年会漏掉，例如 `0 0 29 2 6` 要到 2004 年才有相隔一天的两次（2 月 28 日周六、29 日周日）。
 - `every` 为一个数加一个单位（`s`、`m`、`h`、`d`），从 Unix 纪元起算，所以重启不会让它漂移。
 
-**现状（T04-9 第一部分）**：清单与 cron 在 [`andromeda-harness` 的 `manifest/schedule.rs`](../../../crates/andromeda-harness/src/manifest/schedule.rs)（`ScheduleManifest`、`Cron::next_after`、`shortest_gap`），
-加载在 [`scheduler.rs`](../../../crates/andromeda-daemon/src/scheduler.rs)（`load`：解析并以 T11-12 的 `validate` 检查，拒绝的文件连同原因留下），测试在 `andromeda-harness/tests/schedule_manifest.rs` 与 `tests/scheduler.rs`。
-第二部分是运行：建会话（`Heartbeat`，初始 `unknown` 污点）、经第 10–11 步签 `heartbeat` 令牌（`RunEnvSource`，已向 Track C 提出）、经第 7 步的助手链接以 `harness` 身份派生、到墙钟上限杀进程组、
-结束后关会话、撤令牌、写 `kernel/scheduler/state.json`，以及第 14 步。
+**现状（T04-9 第一、二部分）**：清单与 cron 在 [`andromeda-harness` 的 `manifest/schedule.rs`](../../../crates/andromeda-harness/src/manifest/schedule.rs)（`ScheduleManifest`、`Cron::next_after`、`shortest_gap`），
+加载与运行在 [`scheduler.rs`](../../../crates/andromeda-daemon/src/scheduler.rs)，测试在 `andromeda-harness/tests/schedule_manifest.rs` 与 `tests/scheduler.rs`。
+- **加载**（第一部分）：`load` 解析并以 T11-12 的 `validate` 检查，拒绝的文件连同原因留下（`Scheduler::refused`）。清单在启动时读一次；代际激活后的重载随 T04-11 第二部分。
+- **第 14 步**：`serve` 在第 13 步之后调用 `Booted::start_scheduler`（只在第 13 步建好监督器时，§4.3 第 13 步；之后写 pid 文件、发 `READY=1`，§4.3 第 14 步）。每个启用的日程一个等待任务，每次运行一个任务（`Scheduler`）。
+  - **时间**：下一个时间点（cron 或 `every`，UTC）加抖动。抖动是日程名与时间点的散列，取 0 到 `jitter_seconds`，所以同时到期的日程会错开，重启也不会挪动某次运行。
+  - **不补跑**：启动时从“现在之后”的第一个时间点算起；醒得比该运行的时间晚 60 秒以上（机器休眠、时钟跳变）记为 `missed` 并跳到现在之后。
+    时钟通过 `Clock` 读取，生产中每 60 秒至少看一次墙钟。
+  - **一次运行**（`Runner::run_once`，T11 §4.3）：
+    - 跳过，什么都不建：正在关闭、紧急停止期间、安全模式生效（`safe_mode.health().active`；F07 §4.3 第 3 步，#325 复审阻塞 2：`lisa` 因坏包崩溃循环被扣住时，不再每个间隔拉起同一个 LISA）、
+      LISA 未出生（`schedule::born`；读不到也算未出生）、T11 §4.2.4 的预检 P1 不过（`InstalledLisa`，与第 13 步每次拉起 `lisa` 前跑的是同一个，#325 复审次要 3）；
+      同名日程上一轮还在跑且 `skip_if_running` 时同样跳过。跳过照其他跳过一样记录：`state.json` 里的 `skipped` 与原因，加一条日志（日程运行没有审计种类，见下）。
+    - 会话：以 `harness` 主体建 `Heartbeat` 会话（LISA 以 harness 运行，只能用 harness 建的会话），写入污点 `unknown: taint-untracked:<surface>`。
+    - 令牌：经 `RunEnvSource::for_run` 签 `heartbeat` 令牌，绑定该会话，预算是清单的 `[budget]`，有效期为墙钟上限加 60 秒（所以超时先由杀进程结束，而不是令牌）。签不到时跳过。
+    - 派生：经第 7 步的助手链接以 `harness`、`kind = exec`（助手自己的兜底计时也生效）、只连网关派生 `schedule::argv` 与 `schedule::environment`，输出写 `logs/schedule-<名>.log`。
+    - 停止与关闭（#325 复审次要 1、2）：派生之前再查一次停止标志与关闭信号，置位了就不派生（`skipped`）；派生返回之后再查一次，置位了就自己杀掉这次运行。
+      停止的 `kill_harness` 可能在这个进程出现之前就跑完了，所以这一查不能省；关闭信号是在 `wait_until` 之后订阅的，在那之间到达的关闭只有这样才看得到。
+      停止杀掉的运行（停止期间以信号结束、没有退出码，即 `kill_harness` 的 `KILL`），以及派生时撞上停止、被自己杀掉的运行，记为 `stopped`，不记为 `ran`。
+      停止的网关钩子（`GatewayStop`，#315）在 `kill_harness` 之前就作废全部令牌，运行中的这次也在内。
+    - 超时：到墙钟上限经助手向进程组发 `KILL`。墙钟上限取会话预算与清单 `[budget]` 里 `wall_seconds` 中较小的那个。
+    - 收尾：无论结果如何都撤令牌（`end_run`）、关会话。运行持有的会话与令牌同时记在 `Scheduler` 里，直到它自己交还，所以关闭放弃的运行也能被收尾（见“关闭”）。
+    - 结果分类：助手不可达、派生因紧急停止被拦（`blocked`）、助手报 E2BIG（T11 §4.3）算跳过；其他拒绝与失败算失败。
+  - **状态**：每个日程最后一次的结果（`ran`、`killed`、`stopped`、`skipped`、`failed`、`missed`，附到期时间、开始时间、退出码、原因、会话）存 `kernel/scheduler/state.json`（0600，目录 0700，整体替换）。
+    写文件与 fsync 在 `spawn_blocking` 里做，不在运行时线程上、也不持 std 的锁；一把 tokio 锁让写入依次进行，每次写的是轮到它时的状态，所以后写的不会比先写的旧（#325 复审 NOTE）。
+    只记最近一次的到期时间：与它相同的到期时间不再跑（重启、或时钟回拨不超过一个间隔时），但时钟回拨超过一个间隔时，更早的到期时间可能再跑一次（#325 复审 NOTE；已知限制）。
+    文件读不了时从空开始。`Scheduler::status()` 给出每个日程的下次时间、在跑的数目与最后一次的结果，供以后的端点用。结束的运行任务在下一次派生时以 `try_join_next` 回收，不留到关闭。
+  - **关闭**：`serve` 在停止接受连接之后调用 `Scheduler::stop(SCHEDULER_SHUTDOWN)`，与请求的 5 秒宽限同时进行（§4.3 的时间预算）：不再触发；在跑的运行被杀掉，令牌撤销，会话关闭。
+    剩 1 秒时仍没结束的运行被放弃：调度器自己撤它们的令牌、关会话，记 `killed`（“abandoned at shutdown”）。测试 `a_run_abandoned_at_shutdown_still_gives_back_its_token_and_session`。
+  - **测试**（#325 复审）：`safe_mode_pauses_the_scheduler`、`a_lisa_that_fails_preflight_is_never_run`、`a_stop_or_shutdown_during_the_runs_setup_spawns_nothing`、
+    `a_run_spawned_as_a_stop_comes_is_killed_and_recorded_stopped`、`a_stop_mid_run_revokes_its_token_and_is_recorded_stopped`、`step_14_runs_the_generations_schedules_with_real_tokens`（经第 13 步装上的 `KernelStopHooks`，运行中途的停止作废该次运行的真实令牌）。
+- **与上文、T11 §4.3 的出入**：
+  - 紧急停止期间调度器照常运行，每次触发都记为跳过（而不是跳过第 14 步），所以恢复时不需要重新启动它。
+  - T11 §4.3 说墙钟上限取信封的 `wall_seconds`（心跳模板 1800 秒），但在个人姿态下心跳模板的 `wall_seconds` 是 0，意思是会话不可执行命令，并不限定 LISA 自己的进程能跑多久。
+    所以这里 0 不算上限；会话与清单都没有正的上限时用 1800 秒。Track C（T11 §4.3 的负责方）2026-12-13 同意这一读法，T11 §4.3 随本 PR 改写（#325 复审 NOTE）。
+  - 没有为日程运行定义审计种类：会话自己的创建与关闭记录、`state.json` 与日志就是它的记录。
+- **已知限制**（#325 复审 NOTE）：
+  - 没有全局的并发上限：`skip_if_running = false` 的日程（默认是 `true`），或多个日程同时到期，可能让多个 LISA 进程重叠，只受助手的 `max_live_spawns` 限制。
+  - `born()` 依赖目录权限：它要内核账户能搜索 `$LISA_HOME/soul`。LISA 若以 0700 建这个目录，每次运行都会因“判断不了是否出生”而被跳过（记 `skipped` 与原因，不会静默）；还没有对照镜像核对。
+  - “只记最近一次的到期时间”，见上面的“状态”。
 
 ### 4.8 确认代理（内部机制）
 
@@ -911,13 +974,13 @@ impl ApprovalBroker {
   - 第 5 步失败或超时返回 503 `sandbox_unavailable`（已恢复，但服务没回来）。改名后的文件删不掉返回 503 `storage_unavailable`（已恢复，但重启会回到停止）。
   - 恢复只结束它读到的那次停止：执行期间进来的新停止保留，新停止的钩子在恢复的钩子之后运行。
   - 未处于停止时 `resume` 返回当前状态，不写审计。
-- **接线**：`StopHooks` 有五个钩子：`gateway(stopped)`、`kill_agents`、`stop_services`（监督器）、`kill_harness`、`resume`（`unblock` 与第 13、14 步）。
+- **接线**：`StopHooks` 有五个钩子：`gateway(stopped)`、`kill_agents`、`stop_services`（监督器）、`kill_harness`、`resume`（`unblock` 与第 13 步；调度器从不停止，停止期间每次触发都跳过）。
   第 13 步建好监督器后装上生产实现 `start::KernelStopHooks`（§4.3 第 13 步）。经助手的部分随第 7 步的链接：
   代理的执行以 tool 账户运行（00 §2.2），所以 `kill_agents` 是 `kill_all{tool, block_new}`，`kill_harness` 是 `kill_all{harness}`，恢复时先 `unblock{tool}`。
   `kill_agents` 结束的 tool 服务不算崩溃（§4.6），`stop_services` 记下它们，恢复时拉起。
-  **还没接上的只剩网关的开关**（#315，第 10–11 步）：在它之前 T04-8 不算完成，F07-A16 的“停止期间没有模型请求”还达不到。
+  网关的开关也已接上（#315：`KernelStopHooks::gateway` 调 `GatewayStop::set_stopped`），钩子在第 13 步建好监督器时装上。
   在动作发生的那一刻检查标志的还有：执行与 apt（目前只在准备时检查一次，之后靠助手的派生冻结，所以依赖 `kill_agents` 成功），
-  以及审批的决定与使用、变更的应用、调度器，它们合入时各自接上。
+  以及审批的决定与使用、变更的应用，它们合入时各自接上。调度器已接上：每次运行开始时、派生之前、派生返回之后各查一次（之后的那次查到就杀掉这次运行），见 §4.7。
 - **阻塞 I/O**：标志文件的写、改名与目录 fsync 在 `spawn_blocking` 里执行。
 - 测试：`tests/boot.rs` 的 `an_emergency_stop_holds_until_an_operator_resumes`（含钩子顺序）、`an_unwritable_audit_log_never_blocks_a_stop_or_lets_a_resume_through`（含补写 `stop_all`）、
   `a_stop_that_could_not_kill_is_not_reported_done`、`a_repeated_stop_writes_the_flag_the_first_could_not`、`a_failed_resume_never_forgets_the_stop`

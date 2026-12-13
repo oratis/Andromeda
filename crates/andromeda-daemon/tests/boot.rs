@@ -3337,3 +3337,137 @@ fn a_spawn_requires_what_the_helper_reports() {
     );
     assert!(missing(all, &handshake).is_empty(), "all reported");
 }
+
+/// Serves `kernel` until the returned sender is used; waits for the
+/// control socket.
+async fn serving(
+    f: &Fixture,
+    kernel: Booted,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), StartupFailure>>,
+) {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(kernel.serve(async {
+        let _ = stopped.await;
+    }));
+    for _ in 0..200 {
+        if f.control().exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    (stop, served)
+}
+
+/// Startup step 14's other two parts (T04 §4.3, #325 review blocker 1):
+/// once the scheduler has started, the pid file (`Paths::pid_file`, the
+/// process's pid, 0644 for doctor's offline branch; a stale one replaced),
+/// then `READY=1` to `$NOTIFY_SOCKET` as one datagram, sent once; the pid
+/// file is removed at shutdown.
+#[tokio::test]
+async fn step_14_writes_the_pid_file_and_notifies_readiness_once() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    let pid_file = kernel.paths.pid_file();
+    assert_eq!(pid_file, f.dir.path().join("run/andromedad.pid"));
+    fs::create_dir_all(pid_file.parent().unwrap()).unwrap();
+    fs::write(&pid_file, "999999\n").unwrap();
+    let notify = f.dir.path().join("notify.sock");
+    let listener = std::os::unix::net::UnixDatagram::bind(&notify).unwrap();
+    listener
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    kernel.notify_socket = Some(notify.into_os_string());
+    let (stop, served) = serving(&f, kernel).await;
+    let (listener, ready) = tokio::task::spawn_blocking(move || {
+        let mut buf = [0_u8; 64];
+        let n = listener.recv(&mut buf).expect("READY=1 sent");
+        (listener, buf[..n].to_vec())
+    })
+    .await
+    .unwrap();
+    assert_eq!(ready, b"READY=1");
+    // Written before it: this process's pid, readable by an operator.
+    assert_eq!(
+        fs::read_to_string(&pid_file).unwrap(),
+        format!("{}\n", std::process::id())
+    );
+    assert_eq!(fs::metadata(&pid_file).unwrap().mode() & 0o777, 0o644);
+    let (status, _) = get(&f.control(), "/v2/health").await;
+    assert_eq!(status, 200);
+
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    assert!(!pid_file.exists(), "removed at shutdown");
+    listener.set_nonblocking(true).unwrap();
+    let mut buf = [0_u8; 64];
+    assert_eq!(
+        listener.recv(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "READY=1 is sent once"
+    );
+}
+
+/// Step 14 has no failure of its own (T04 §4.3's table; the failure
+/// injection of T04 §8): a pid file that cannot be written (a directory
+/// where it goes) and a `$NOTIFY_SOCKET` nobody listens on are logged, and
+/// the kernel serves and shuts down as ever, leaving what was there.
+#[tokio::test]
+async fn step_14_goes_on_without_its_pid_file_or_notify_socket() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    let pid_file = kernel.paths.pid_file();
+    fs::create_dir_all(pid_file.join("in-the-way")).unwrap();
+    kernel.notify_socket = Some(f.dir.path().join("nobody.sock").into_os_string());
+    let (stop, served) = serving(&f, kernel).await;
+    let (status, health) = get(&f.control(), "/v2/health").await;
+    assert_eq!(status, 200, "{health}");
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    assert!(pid_file.join("in-the-way").is_dir(), "left as it was");
+    assert_eq!(
+        f.kinds().last().map(String::as_str),
+        Some("daemon.stopping")
+    );
+}
+
+/// `$NOTIFY_SOCKET` as `sd_notify` reads it: unset or empty, nothing is
+/// sent; a path that is not absolute is refused; `@name` is an abstract
+/// address, which only Linux has.
+#[test]
+fn notify_socket_forms() {
+    use andromeda_daemon::ready::notify_ready;
+    use std::ffi::OsStr;
+    assert!(!notify_ready(None).unwrap(), "unset: nothing sent");
+    assert!(
+        !notify_ready(Some(OsStr::new(""))).unwrap(),
+        "empty: nothing sent"
+    );
+    assert_eq!(
+        notify_ready(Some(OsStr::new("relative.sock")))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    let name = format!("andromeda-test-{}", uuid::Uuid::new_v4());
+    let target = format!("@{name}");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::linux::net::SocketAddrExt as _;
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let listener = std::os::unix::net::UnixDatagram::bind_addr(&addr).unwrap();
+        listener
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        assert!(notify_ready(Some(OsStr::new(&target))).unwrap());
+        let mut buf = [0_u8; 64];
+        let n = listener.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1");
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(
+        notify_ready(Some(OsStr::new(&target))).unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}

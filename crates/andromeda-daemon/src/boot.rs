@@ -11,11 +11,14 @@
 //! runs step 12, serves the gateway, runs step 13 (the supervisor,
 //! [`Booted::start_services`], spawning through the helper link; each
 //! start of `lisa` after T11 §4.2.4's P1–P4, P2–P4 being T04-11's
-//! [`crate::drift`]), scans for drift (T08 §4.9), keeps the helper link
-//! and the posture current, and shuts down. Every refusal
-//! is a [`StartupFailure`] in the F07 §3.5 shape, also written to
-//! `logs/startup-failure.json` once the layout is known. There is no path
-//! that continues in a weaker configuration.
+//! [`crate::drift`]) and step 14 (the scheduler, [`Booted::start_scheduler`],
+//! only with step 13's supervisor, each run after the same preflight; the
+//! pid file; `READY=1` to `$NOTIFY_SOCKET`, [`crate::ready`]), scans for
+//! drift (T08 §4.9), keeps the helper link and the posture current, and
+//! shuts down within init's 30 s ([`SERVICES_SHUTDOWN`] has the budget).
+//! Every refusal is a [`StartupFailure`] in the F07 §3.5 shape, also
+//! written to `logs/startup-failure.json` once the layout is known. There
+//! is no path that continues in a weaker configuration.
 //!
 //! Step 8 follows F07 §4.1 ([`crate::start_recovery`]): an interrupted
 //! apply recovered before anything reads the LISA tree or the view, the
@@ -28,8 +31,7 @@
 //! audit says what this start did not do:
 //! - the rest of 8, the fallback when the current generation cannot be
 //!   materialized and verifying a factory update at the start (T04-11's
-//!   reload ports): Track B (the T08 stack);
-//! - 14, the scheduler: Track A (T04-9).
+//!   reload ports): Track B (the T08 stack).
 //!
 //! After step 8, before step 9, the safe-mode marker is read (T04-12):
 //! [`Booted::held`] is what step 13 must not start, and after a rollback
@@ -75,13 +77,22 @@ use crate::startup::{StartupFailure, Step};
 
 /// How long requests in flight may take once shutdown starts (T04 §4.3).
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-/// How long the shutdown waits for the services, in all (T04 §4.6). Init
-/// gives the daemon 30 s after TERM (T12 §4.6): 5 s for the requests, this,
-/// and the rest for the scheduler's runs and `daemon.stopping`.
+/// How long the shutdown gives the scheduler (T04-9): its runs killed,
+/// their tokens revoked and sessions closed, and what is still running
+/// then given back by the scheduler itself. It runs alongside the
+/// requests' [`SHUTDOWN_GRACE`], not after it.
+pub const SCHEDULER_SHUTDOWN: Duration = Duration::from_secs(5);
+/// How long the shutdown waits for the services, in all (T04 §4.6).
+///
+/// Init gives the daemon 30 s after TERM (T12 §4.6; `TimeoutStopSec=30`).
+/// The shutdown keeps to it: the scheduler and the requests together
+/// (5 s), then the services (this), then LISA's token revoked (its retries
+/// take 0.6 s) and the gateway drained (`gateway::DRAIN_LIMIT` twice,
+/// 4 s), then `daemon.stopping`: at most about 25 s.
 pub const SERVICES_SHUTDOWN: Duration = Duration::from_secs(15);
 
 /// The steps this build does not run yet (owners in the module doc).
-pub const PENDING_STEPS: [u8; 2] = [8, 14];
+pub const PENDING_STEPS: [u8; 1] = [8];
 
 /// The file under `kernel/keys/` that holds the kernel's Ed25519 seed.
 pub const SIGNING_KEY_FILE: &str = "signing.key";
@@ -200,8 +211,17 @@ pub struct Booted {
     /// What each of step 13's spawns hid (T06 §4.14).
     pub hidden_at_spawn: Arc<crate::start::HiddenAtSpawn>,
     /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
-    /// with no helper or during an emergency stop (T04-6 part 2).
+    /// before that, or when step 13 could not build one. During an
+    /// emergency stop it exists, with every service registered `stopped`
+    /// (T04-6 part 2).
     pub supervisor: Option<Arc<crate::supervisor::Supervisor>>,
+    /// Step 14's scheduler, once [`Booted::serve`] has run it (T04-9);
+    /// `None` when step 13 started no supervisor.
+    pub scheduler: Option<Arc<crate::scheduler::Scheduler>>,
+    /// `$NOTIFY_SOCKET` as the process found it (`main` sets it): step 14
+    /// sends `READY=1` there once (T12's unit is `Type=notify`). `None`:
+    /// nothing is sent.
+    pub notify_socket: Option<std::ffi::OsString>,
     /// The generation active at this start (step 8).
     pub generation: GenerationId,
     /// The executor service (T06-10, [`crate::executor`]) over step 7's
@@ -572,6 +592,8 @@ async fn boot_locked(
         drift,
         hidden_at_spawn: Arc::default(),
         supervisor: None,
+        scheduler: None,
+        notify_socket: None,
         generation,
         exec: exec
             .clone()
@@ -2056,8 +2078,12 @@ impl Booted {
         // Step 10's listener is served from here on, before step 13
         // starts LISA, whose model requests go through it.
         let gateway = self.model_gateway.serve();
-        // Step 13, once the control socket is bound (LISA connects to it).
+        // Step 13, once the control socket is bound (LISA connects to it),
+        // then step 14: the scheduler and the pid file, and READY=1 once
+        // the listeners serve.
         self.start_services();
+        self.start_scheduler();
+        let pid_file = self.write_pid_file();
         let (tx, rx) = tokio::sync::watch::channel(false);
         // T04-11: the drift scan while serving (T08 §4.9).
         let drift = Arc::clone(&self.drift).watch(self.drift_interval, rx.clone());
@@ -2092,6 +2118,7 @@ impl Booted {
                 },
             ))
         };
+        self.notify_ready();
         let upkeep = self.change_upkeep(&rx);
         shutdown.await;
         tracing::info!("shutting down");
@@ -2100,12 +2127,6 @@ impl Booted {
         // A pass in progress is not waited for: an adoption it leaves
         // unacknowledged is caught up by the next start's step 8.
         drift.abort();
-        // The gateway stops accepting with the control sockets, at once;
-        // its requests in flight run on while the services stop.
-        if let Some(gateway) = gateway {
-            gateway.abort();
-            let _ = gateway.await;
-        }
         // A panic would have stopped the posture from being kept current
         // without a word (#313 review).
         if let Err(err) = maintain.await
@@ -2115,15 +2136,38 @@ impl Booted {
         }
         // The same for the changes' upkeep (#347 review).
         upkeep_joined(upkeep).await;
-        if tokio::time::timeout(SHUTDOWN_GRACE, async {
-            while servers.join_next().await.is_some() {}
-        })
-        .await
-        .is_err()
-        {
-            tracing::warn!("requests still running after the grace period; closing them");
-            servers.abort_all();
+        self.shut_down(gateway, servers, pid_file).await;
+        Ok(())
+    }
+
+    /// The shutdown after the listeners stopped accepting (T04 §4.3),
+    /// within init's 30 s ([`SERVICES_SHUTDOWN`] has the budget).
+    async fn shut_down(
+        &self,
+        gateway: Option<tokio::task::JoinHandle<()>>,
+        mut servers: tokio::task::JoinSet<()>,
+        pid_file: bool,
+    ) {
+        // The gateway stops accepting with the control sockets, at once;
+        // its requests in flight run on while the services stop.
+        if let Some(gateway) = gateway {
+            gateway.abort();
+            let _ = gateway.await;
         }
+        // The scheduler stops (no new run, its runs killed and given back)
+        // while the requests in flight get their grace: both within 5 s.
+        let requests = async {
+            if tokio::time::timeout(SHUTDOWN_GRACE, async {
+                while servers.join_next().await.is_some() {}
+            })
+            .await
+            .is_err()
+            {
+                tracing::warn!("requests still running after the grace period; closing them");
+                servers.abort_all();
+            }
+        };
+        tokio::join!(self.stop_scheduler(SCHEDULER_SHUTDOWN), requests);
         // TERM, then KILL after each service's grace, in reverse start
         // order (T04 §4.6, shutdown), within SERVICES_SHUTDOWN.
         if let Some(supervisor) = &self.supervisor
@@ -2138,8 +2182,47 @@ impl Booted {
         // revoke it anyway), and LISA gets a new one at its next start.
         self.model_gateway.revoke_lisa().await;
         self.model_gateway.drain().await;
+        if pid_file {
+            Self::remove_pid_file(&self.paths.pid_file());
+        }
         stop(&self.writer, &self.audit, "signal", None).await;
-        Ok(())
+    }
+
+    /// Step 14: `Paths::pid_file()`, for doctor's offline branch (F06 §4,
+    /// T10 §4.8) once the scheduler has started. One that cannot be written
+    /// is logged; the start goes on (step 14 has no failure of its own).
+    /// `true` when written, so the shutdown removes it.
+    fn write_pid_file(&self) -> bool {
+        let path = self.paths.pid_file();
+        let written = path
+            .parent()
+            .map_or(Ok(()), |dir| create_dirs(dir, RUNTIME_MODE))
+            .and_then(|()| crate::ready::write_pid_file(&path, std::process::id()));
+        match written {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "the pid file could not be written");
+                false
+            }
+        }
+    }
+
+    /// At shutdown, before `daemon.stopping`: the pid file goes if it is
+    /// still this process's.
+    fn remove_pid_file(path: &Path) {
+        if let Err(error) = crate::ready::remove_pid_file(path, std::process::id()) {
+            tracing::warn!(%error, path = %path.display(), "the pid file could not be removed");
+        }
+    }
+
+    /// Step 14's last part: `READY=1` to `$NOTIFY_SOCKET`, once, after the
+    /// scheduler, the pid file and the listeners. Nothing when unset.
+    fn notify_ready(&self) {
+        match crate::ready::notify_ready(self.notify_socket.as_deref()) {
+            Ok(true) => tracing::info!("READY=1 sent to $NOTIFY_SOCKET"),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "READY=1 could not be sent to $NOTIFY_SOCKET"),
+        }
     }
 
     /// T08-7: the changes follow the broker and are retained while the
@@ -2169,22 +2252,90 @@ impl Booted {
         self.start_services_with(Some(link));
     }
 
-    /// [`Booted::start_services`] spawning through `launch` (tests give a
-    /// helper of their own).
-    pub fn start_services_with(&mut self, launch: Option<Arc<dyn crate::supervisor::Launch>>) {
-        use crate::start::{Services, ServicesStart, start_services};
-        // Every mechanism the helper reports it has; without a helper yet,
-        // Landlock and seccomp. Through the link, each spawn requires what
-        // the helper connected at that moment reports instead.
-        let hidden = Arc::clone(&self.hidden_at_spawn);
-        let reqs = self.helper.handshake().map_or(
+    /// Every mechanism the helper reports it has; without a helper yet,
+    /// Landlock and seccomp. Through the link, each spawn requires what the
+    /// helper connected at that moment reports instead.
+    fn requirements(&self) -> andromeda_executor::proto::Requirements {
+        self.helper.handshake().map_or(
             andromeda_executor::proto::Requirements {
                 landlock: true,
                 seccomp: true,
                 cgroup: false,
             },
             |caps| crate::start::requirements(&caps),
-        );
+        )
+    }
+
+    /// Shutdown: no new scheduled run; those running are killed, their
+    /// tokens revoked and their sessions closed, within `limit`.
+    async fn stop_scheduler(&self, limit: Duration) {
+        if let Some(scheduler) = &self.scheduler {
+            scheduler.stop(limit).await;
+        }
+    }
+
+    /// Startup step 14 (T04-9): the current generation's schedules, each
+    /// run spawned through step 7's helper link with a token from steps
+    /// 10–11. It runs during an emergency stop too, skipping every run
+    /// while the stop lasts, so a resume needs nothing from it; likewise
+    /// while safe mode is active. Only after step 13 started its
+    /// supervisor, whose start installs the stop's hooks (the gateway's
+    /// revokes every run token): without them no schedule runs (#325
+    /// review), so no run token is ever issued that a stop could not
+    /// revoke.
+    pub fn start_scheduler(&mut self) {
+        let link = Arc::new(self.helper.clone()) as Arc<dyn crate::supervisor::Launch>;
+        self.start_scheduler_with(link, Arc::new(crate::scheduler::SystemClock));
+    }
+
+    /// [`Booted::start_scheduler`] with a helper and a clock of the
+    /// caller's (tests).
+    pub fn start_scheduler_with(
+        &mut self,
+        launch: Arc<dyn crate::supervisor::Launch>,
+        clock: Arc<dyn crate::scheduler::Clock>,
+    ) {
+        if self.supervisor.is_none() {
+            tracing::error!(
+                "step 13 started no supervisor, so the emergency stop's hooks are not installed: \
+                 step 14 runs no schedule"
+            );
+            return;
+        }
+        let Some(sessions) = self.session_service.clone() else {
+            tracing::error!("no session service: step 14 runs no schedule");
+            return;
+        };
+        let loaded = crate::scheduler::load(&self.paths);
+        let cfg =
+            crate::supervisor::SupervisorConfig::from_config(&self.config.supervisor, &self.paths);
+        let runner = crate::scheduler::Runner {
+            paths: self.paths.clone(),
+            sessions,
+            runs: Arc::clone(&self.gateway_start.runs),
+            launch,
+            stopped: Arc::clone(&self.stopped),
+            safe_mode: self.safe_mode.clone(),
+            preflight: Arc::clone(&self.lisa_preflight),
+            basic: crate::supervisor::BasicRequests {
+                path: "/usr/local/bin:/usr/bin:/bin".into(),
+                network: andromeda_core::NetworkNeed::GatewayOnly,
+                require: self.requirements(),
+            },
+            logs_dir: self.paths.logs_dir(),
+            log_max_bytes: cfg.log_max_bytes,
+            log_keep: cfg.log_keep,
+            clock,
+        };
+        self.scheduler = Some(crate::scheduler::Scheduler::start(runner, loaded));
+    }
+
+    /// [`Booted::start_services`] spawning through `launch` (tests give a
+    /// helper of their own).
+    pub fn start_services_with(&mut self, launch: Option<Arc<dyn crate::supervisor::Launch>>) {
+        use crate::start::{Services, ServicesStart, start_services};
+        let hidden = Arc::clone(&self.hidden_at_spawn);
+        let reqs = self.requirements();
         let paths = self.paths.clone();
         let fallback = self.generation;
         let logs = self.paths.logs_dir();
