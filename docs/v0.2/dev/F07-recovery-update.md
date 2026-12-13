@@ -125,6 +125,8 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 6 | `audit_unwritable` | 65 | `cannot append to the audit log: No space left on device` | 腾出空间 |
 | 6 | `audit_chain_broken` | 65 | `audit chain broken at seq 31877 (segment kernel/audit/00000000000000000001.jsonl)` | `sudo andromeda rescue audit-verify` 定位；隔离按 T03 §4.4.3（`[audit] on_broken_chain = "quarantine"` 时不会失败，而是隔离后以降级姿态继续） |
 | 6 | `storage_unreadable` | 65 | `cannot open the session logs: <错误>`（或 `the usage ledger`、`the migration journal`、`the storage writer`） | `andromeda rescue status`；腾出空间或修好权限后再启动 |
+| 7 | `posture_config_invalid` | 78 | `[posture] force_kind: only "" or "personal" (an override can only tighten the kind), found "disposable"`（第 1 步的配置校验已拒绝这种值，这里只是兜底） | 改部署配置的 `[posture]` |
+| 7 | `posture_unrecordable` | 65 | `cannot record the posture: the audit log refused posture.determined: <错误>`（或环境报告收集不了、摘要算不出）。第 7 步在会话服务之后执行（T04 §4.3） | 腾出空间；`andromeda doctor` 看姿态 |
 | 8 | `no_usable_generation` | 65 | `no usable generation: current 17 is corrupt (object 77ab… missing) and good 15 cannot be materialized` | `rescue factory-reset --level harness` 或 `restore-backup`（回退到 `good` 接上之前，`good` 不是当前代际时 `good` 没有试过，提示的是 `rescue rollback --last-good`，T04 §4.3 现状） |
 | 9 | `builtin_policy_invalid` | 65 | `built-in policy /usr/lib/andromeda/policy/builtin.toml does not compile: <错误>` | 镜像缺陷 |
 | 9 | `generation_policy_invalid` | 65 | `generation 17 (current): its policy does not compile with the built-in rules: <文件与错误>`（内置规则单独能编译，加上当前代际的 `policy/*.toml` 才失败；读不了这个目录也是）。T04 §4.3 要求此时按第 8 步回退，回退接上之前拒绝启动 | `good` 不是当前代际时：`rescue rollback --last-good`；否则出厂默认有误是镜像缺陷，overlay 有误用 `rescue factory-reset --level harness` |

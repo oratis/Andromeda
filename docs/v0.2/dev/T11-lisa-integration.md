@@ -227,7 +227,7 @@ andromedad 先在内部创建会话（来源见下）并写入污点 `unknown: t
 - 会话来源由库固定为 `Heartbeat`，不交给调用方：
   - heartbeat 令牌只能绑定 `Heartbeat` 来源的会话（#216）；
   - 日程运行是自驱的，应当拿到 T02 §4.5 的自驱模板；
-  - T04 §4.7 的清单 `origin` 字段暂不生效。
+  - T04 §4.7 的清单不接受 `origin` 字段：顶层或 `[action]` 里写了都在加载时拒绝（#316）。
 - `validate` 做与 `argv` 相同的检查，供加载清单的一方（T04-9、T08）在加载时就拒绝，而不是每次触发都跳过。
 - 何时触发、建会话并写初始污点、签发与吊销每次运行的令牌、经特权助手派生、墙钟上限、关闭会话、`state.json` 都归 T04-9；分工见共享笔记里与 Track A 商定的接口。
 - 环境与服务共用 §4.2.3 的固定变量（`launch::assemble`），另加 `ANDROMEDA_SESSION` 与 `ANDROMEDA_LISA_SURFACE`；没有 `LISA_WEB_TOKEN`、`LISA_PORT`（这些运行不提供 Web 服务），

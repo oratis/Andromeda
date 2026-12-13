@@ -20,8 +20,10 @@ pub mod kernel;
 pub mod listen;
 #[cfg(unix)]
 pub mod peer;
+pub mod posture;
 pub mod reload;
 pub mod safe_mode;
+pub mod scheduler;
 pub mod secrets;
 pub mod start_recovery;
 pub mod startup;
