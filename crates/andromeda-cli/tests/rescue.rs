@@ -25,6 +25,21 @@ fn is_root() -> bool {
     rustix::process::geteuid().is_root()
 }
 
+/// A root-only test: skipped when not root, unless the job says it must
+/// run (`ANDROMEDA_TEST_EXPECT`, set by the root test scripts), then a
+/// failure rather than a silent skip.
+fn needs_root() -> bool {
+    if is_root() {
+        return true;
+    }
+    assert!(
+        std::env::var_os("ANDROMEDA_TEST_EXPECT").is_none(),
+        "this root-only test must run as root here"
+    );
+    eprintln!("skipped: needs root");
+    false
+}
+
 struct Volume {
     dir: tempfile::TempDir,
     config: PathBuf,
@@ -528,8 +543,7 @@ fn online_clear_safe_mode_restarts_the_held_service() {
 /// container job).
 #[test]
 fn as_root_rescue_works_as_the_kernel_account() {
-    if !is_root() {
-        eprintln!("skipped: needs root");
+    if !needs_root() {
         return;
     }
     let v = volume();
@@ -628,4 +642,29 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Opening the log for `rescue.invoked` repairs a torn tail as startup
+/// step 6 would; the next start sees a clean log, so the record says what
+/// was cut (T03 §4.7.4, #319 re-review): `data.recovered`.
+#[test]
+fn a_torn_tail_rescue_cuts_is_recorded() {
+    let v = volume();
+    v.stop();
+    let (_, active) = list_segments(&v.paths.audit_dir()).unwrap().pop().unwrap();
+    let torn = b"{\"seq\":4,\"ts\":\"2026";
+    let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
+    file.write_all(torn).unwrap();
+    drop(file);
+    let output = v.rescue(&["clear-stop"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let records = v.records();
+    let last = records.last().unwrap();
+    assert_eq!(last["kind"], "rescue.invoked");
+    assert_eq!(
+        last["data"]["recovered"]["audit_truncated_bytes"],
+        torn.len()
+    );
+    assert_eq!(last["data"]["recovered"]["audit_pruned_leftovers"], 0);
+    verify_all(&v.paths.audit_dir()).unwrap();
 }

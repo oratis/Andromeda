@@ -866,7 +866,7 @@ TUI 放在 cargo feature `console` 之后（默认开启），空间敏感的平
         └─ 拿不到 → andromedad 进程还在但不应答：打印 pid 文件里的 PID，提示先停掉它。不提供强行继续的开关
 ```
 
-直接模式以 root 直接读写状态卷，因为 `kernel/` 是 `0700 andromeda`。它链接 T03 与 T08 的离线接口，不重新实现存储格式。
+直接模式以 root 取得状态卷锁，再以内核账户读写状态卷（`kernel/` 是 `0700 andromeda`，root 在内核账户控制的目录里按路径操作会被链接引走；只有 `fix-perms` 与 `factory-reset` 以 root 经描述符操作，见下面的现状）。它链接 T03 与 T08 的离线接口，不重新实现存储格式。
 
 ```text
 # andromeda rescue
@@ -929,7 +929,8 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 - **以内核账户操作状态卷，从不以 root**（#319 评审）：状态卷的目录归内核账户，root 在那里按路径操作会被它放的链接引到任何地方。
   - 有锁时，状态卷上的每一步都经 `VolumeLock::as_owner` 运行：在一个先放弃附加组、再把组与用户永久降到 `kernel/` 属主（内核账户）的作用域线程上，
     主线程保持 root（Linux 的凭据按线程；非 Linux 的 root 拒绝）。`OfflineAudit` 也只认这个账户。
-  - 没有锁可借时（在线的 `audit-verify`、没有锁文件的卷），只读的那几步以同样的方式降到 `[accounts] kernel`（缺省 `andromeda`，uid 与主组取自 `/etc/passwd`）。
+  - 没有锁可借时（在线的 `audit-verify`、没有锁文件或没有 `kernel/` 的卷），只读的那几步以同样的方式降到 `[accounts] kernel`（缺省 `andromeda`，uid 与主组取自 `/etc/passwd`）。
+    两者的目标可能不同：`as_owner` 降到 `kernel/` 的属主，这里降到配置的账户；二者不一致说明属主坏了，那是 `fix-perms` 的事，只读的这几步照样只能读那个账户读得到的。
   - `[accounts] kernel` 是 root 时拒绝（否则等于不降权）；`kernel/` 归 root 时 `VolumeLock` 拒绝，报错指向 `rescue fix-perms`（`andromedad` 从不以 root 运行）。
   - 只有锁本身与 `status` 的 `andromedad --check` 以 root 进行，且在降权之前。
   - 链接最多只能把 rescue 引到这个账户本来就能写的地方。测试 `as_root_rescue_works_as_the_kernel_account`（只在 root 下运行）：
@@ -950,6 +951,8 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 - **`rescue.invoked`**：
   - 改动前经 `OfflineAudit` 追加并同步，`data` 为 `{"mode":"direct","action":…,"args":{"without_audit":…},"uid":…,"sudo_user":…}`，打开审计时对断链一律拒绝、不隔离。
     `uid` 是启动 rescue 的真实 uid（降权之前取得，容器里是 0），不是执行这一步的内核账户。
+    打开审计时按启动第 6 步修复的东西记进 `data.recovered`（`audit_truncated_bytes` 与 `audit_pruned_leftovers`，T03 §4.7.4）：下次启动看到的已是干净的日志，只有这里留下记录；
+    `--without-audit` 时同样写进 `logs/rescue.log`。测试 `a_torn_tail_rescue_cuts_is_recorded`。
   - 写不进去时那一步不做（退出 1）。
   - `--without-audit` 照样做：在锁下进行，并把同样的记录（附上写不进去的原因）追加到 `logs/rescue.log`。
   - 没有可清除的时候什么都不写。
