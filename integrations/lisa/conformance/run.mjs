@@ -6,7 +6,7 @@
 // LISA itself, so the file cannot drift from what LISA really decides.
 //
 //   node run.mjs --lisa <node_modules/@oratis/lisa> --mapping <policy-mapping.toml>
-//                [--rules <rules.json>]
+//                [--rules <rules.json> | --rules defaults]
 //   node run.mjs --parse <file.toml>   (prints the file as this reader reads
 //                it, as JSON: tests/ci/test_lisa_conformance.py compares it
 //                with Python's tomllib)
@@ -20,8 +20,10 @@
 //   interactive→chat, task→task, heartbeat→routine, channel→channel; the
 //   case's taint; `known_url` when the URL already appeared in the
 //   conversation), judged by `evaluate` with the rules Andromeda seeds
-//   (`--rules`, else integrations/lisa/warden-rules.seed.json when present,
-//   else LISA's defaults), no grants, the case's `warden_envelope` (a
+//   (integrations/lisa/warden-rules.seed.json, or the file `--rules`
+//   names; `--rules defaults` for LISA's own defaults; a missing file, or
+//   one that is not Warden rules, is bad usage and never LISA's defaults
+//   in its place), no grants, the case's `warden_envelope` (a
 //   task's confirmed envelope) if any, Warden's protected and task-state
 //   paths, and no Web chat policy, gives `expect.warden` ("handoff" counts as
 //   deny). The Web chat's extra asks (F8) are not this table's.
@@ -29,9 +31,10 @@
 // exactly LISA's ACTION_CATEGORIES, each once (the file keeps
 // andromeda_policy::warden_mapping()'s order, not LISA's).
 //
-// One line per case (`ok` or `FAIL` with what differed), then a count.
-// Exit 0 when every case agrees, 1 when one does not, 2 on bad usage or a
-// file this reader does not accept.
+// One line per case (`ok` or `FAIL` with what differed), then a count of
+// the cases and the two file checks. Exit 0 when every case agrees, 1 when
+// one does not, 2 on bad usage, a file this reader does not accept, or a
+// mapping file without any [[case]] (nothing checked is not a pass).
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -41,7 +44,9 @@ const ORIGINS = { interactive: "chat", task: "task", heartbeat: "routine", chann
 
 function usage(message) {
   console.error(`run.mjs: ${message}`);
-  console.error("usage: node run.mjs --lisa <node_modules/@oratis/lisa> --mapping <policy-mapping.toml> [--rules <rules.json>]");
+  console.error(
+    "usage: node run.mjs --lisa <node_modules/@oratis/lisa> --mapping <policy-mapping.toml> [--rules <rules.json> | --rules defaults]",
+  );
   process.exit(2);
 }
 
@@ -60,6 +65,32 @@ function args(argv) {
   }
   if (!out.lisa || !out.mapping) usage("--lisa and --mapping are required");
   return out;
+}
+
+// The keys LISA's rules file has (src/warden/rules.ts `parseRules`): a
+// JSON object with any other key is some other file, not rules.
+const RULES_KEYS = ["version", "categories", "tools", "targets", "trustedMcpServers", "origins", "updatedAt"];
+
+// The rules to judge with: `defaults` is LISA's own; any other value is a
+// file that must exist and be Warden rules, or this is bad usage (#425
+// review: a typo must not silently judge with LISA's defaults).
+function readRules(file, parseRules, defaultRules) {
+  if (file === "defaults") return { rules: defaultRules(), from: "LISA's defaults" };
+  if (!existsSync(file)) usage(`no rules file at ${file}`);
+  let value;
+  try {
+    value = JSON.parse(readFileSync(file, "utf8"));
+  } catch (error) {
+    usage(`${file}: ${error.message}`);
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) usage(`${file}: not Warden rules (not a JSON object)`);
+  const unknown = Object.keys(value).filter((key) => !RULES_KEYS.includes(key));
+  if (unknown.length > 0) usage(`${file}: not Warden rules (unknown keys ${unknown.join(", ")})`);
+  try {
+    return { rules: parseRules(value), from: file };
+  } catch (error) {
+    usage(`${file}: ${error.message}`);
+  }
 }
 
 function readMapping(file) {
@@ -254,9 +285,13 @@ async function main() {
   const pkg = JSON.parse(readFileSync(path.join(opts.lisa, "package.json"), "utf8"));
 
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const seed = opts.rules ?? path.join(here, "..", "warden-rules.seed.json");
-  const rules = existsSync(seed) ? parseRules(JSON.parse(readFileSync(seed, "utf8"))) : defaultRules();
-  const rulesFrom = existsSync(seed) ? seed : "LISA's defaults";
+  const { rules, from: rulesFrom } = readRules(
+    opts.rules ?? path.join(here, "..", "warden-rules.seed.json"),
+    parseRules,
+    defaultRules,
+  );
+  const cases = mapping.case ?? [];
+  if (!Array.isArray(cases) || cases.length === 0) usage(`${opts.mapping}: no [[case]] to check`);
 
   const failures = [];
   const note = (ok, id, why) => {
@@ -281,7 +316,7 @@ async function main() {
   const taskStatePaths = [path.join(LISA_HOME, "tasks")];
   const sensitivePaths = [path.join(LISA_HOME, "warden"), path.join(LISA_HOME, "config.env")];
 
-  for (const c of mapping.case ?? []) {
+  for (const c of cases) {
     const ctx = c.context ?? {};
     const origin = ORIGINS[ctx.origin];
     if (!origin) {
@@ -320,8 +355,10 @@ async function main() {
     }
     note(wrong.length === 0, c.id, wrong.join("; "));
   }
-  const total = (mapping.case ?? []).length + 2;
-  console.log(`${total - failures.length}/${total} agree (rules: ${rulesFrom}; LISA ${pkg.version})`);
+  const total = cases.length + 2;
+  console.log(
+    `${total - failures.length}/${total} agree (${cases.length} cases and 2 file checks; rules: ${rulesFrom}; LISA ${pkg.version})`,
+  );
   process.exit(failures.length === 0 ? 0 : 1);
 }
 

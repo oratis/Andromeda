@@ -175,6 +175,48 @@ class Judging(unittest.TestCase):
         self.assertEqual(node("--lisa", str(self.lisa)).returncode, 2)
         self.assertEqual(node("--parse", str(MAPPING), "--lisa", "x").returncode, 2)
 
+    def test_rules_that_are_missing_or_not_rules_are_2_never_defaults(self):
+        mapping = self.dir / "mapping.toml"
+        mapping.write_text(HEAD.replace("{version}", "0.34.0") + case("a", "interactive", "write", "ask", "write", "ask"))
+        base = ("--lisa", str(self.lisa), "--mapping", str(mapping))
+        not_json = self.dir / "not.json"
+        not_json.write_text("[[case]]\n")
+        other = self.dir / "other.json"
+        other.write_text(json.dumps({"tools": {}, "name": "@oratis/lisa"}))
+        listed = self.dir / "list.json"
+        listed.write_text("[]")
+        for rules, says in [
+            (self.dir / "missing.json", "no rules file at"),
+            (not_json, "not.json:"),
+            (other, "unknown keys name"),
+            (listed, "not a JSON object"),
+        ]:
+            done = node(*base, "--rules", str(rules))
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertIn(says, done.stderr)
+            self.assertNotIn("agree", done.stdout)
+        # Asked for by name, LISA's defaults judge.
+        done = node(*base, "--rules", "defaults")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("rules: LISA's defaults", done.stdout)
+        # No --rules and no seed next to the script: bad usage too.
+        alone = self.dir / "alone" / "conformance"
+        alone.mkdir(parents=True)
+        shutil.copy(RUN, alone / "run.mjs")
+        done = subprocess.run([NODE, str(alone / "run.mjs"), *base], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("no rules file at", done.stderr)
+
+    def test_a_file_without_cases_is_2_not_a_pass(self):
+        done = self.run_with("")
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertIn("no [[case]] to check", done.stderr)
+        self.assertNotIn("agree", done.stdout)
+
+    def test_the_count_names_cases_and_file_checks(self):
+        done = self.run_with(case("a", "interactive", "write", "ask", "write", "ask"))
+        self.assertIn("3/3 agree (1 cases and 2 file checks; rules: ", done.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

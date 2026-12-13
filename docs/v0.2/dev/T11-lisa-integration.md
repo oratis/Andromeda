@@ -968,10 +968,10 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 
 **现状（T11-14，[`conformance/run.mjs`](../../../integrations/lisa/conformance/run.mjs)）**：按上表做，细节上照 LISA 自己的 Warden 会话（`src/warden/session.ts` 的 `pipeline`）构造与判定，`LISA_HOME` 取 Linux 布局的 `/var/lib/andromeda/lisa`（表里路径用的就是它）：
 - `buildActionRequest` 带上 `LISA_HOME` 的敏感路径（`warden/`、`config.env`）与 `lisaHomes`；`evaluate` 带 Warden 的受保护路径（`warden/`）与任务状态路径（`tasks/`），不带 `chat` 策略；exec 提到 Warden 状态时同会话一样标记 `guarded`；
-  规则取 Andromeda 播种的 `warden-rules.seed.json`（不存在时取 LISA 的缺省，二者对判定等价）；用例可以给只供 LISA 侧读的 `warden_envelope`（任务确认过的信封）与 `known_url`（URL 已在对话里出现过），Rust 侧接受并忽略。
-- 另核对映射文件的 `lisa_version` 等于这个 LISA 的版本，类别集合等于 LISA 的 `ACTION_CATEGORIES`（顺序按 `warden_mapping()`）。gate 的翻译由 `andromeda-cli` 的 `the_gate_translates_every_mapping_case` 核对，不在这里重复。
-- 映射文件由 `run.mjs` 自带的严格读取器读（镜像里的 Node 没有 TOML 库）：只接受文件用到的子集，其余拒绝；`--parse` 打印读到的结果，[`tests/ci/test_lisa_conformance.py`](../../../tests/ci/test_lisa_conformance.py) 拿它与 Python 的 `tomllib` 比对真实的映射文件与边界写法，并用一个桩 LISA 包核对判定逻辑（一致、类别或判定不同、`handoff` 记为 deny、版本、未知来源、用法）。
-- CI：`ci.yml` 的 `lisa-compat` 作业（按镜像的方式安装固定的 LISA）在升级检查之后跑它；`tests/acceptance/gates.toml` 的 `G-E2/lisa` 指向这个作业并标为强制。对 LISA 0.34.0：38/38 一致（含 #390 把 Warden 更严的四例改为 ask、`mapping.rs` 的 `WARDEN_STRICTER` 名单）。
+  规则取 Andromeda 播种的 `warden-rules.seed.json` 或 `--rules` 指定的文件；`--rules defaults` 才用 LISA 自己的缺省（对这些用例二者判定相同）。文件不存在、不是 JSON、不是 JSON 对象，或带规则文件没有的键（别的文件），都是用法错误、退出 2，**不会悄悄换成缺省**（#425 评审）；用例可以给只供 LISA 侧读的 `warden_envelope`（任务确认过的信封）与 `known_url`（URL 已在对话里出现过），Rust 侧接受并忽略。
+- 另核对映射文件的 `lisa_version` 等于这个 LISA 的版本，类别集合等于 LISA 的 `ACTION_CATEGORIES`（顺序按 `warden_mapping()`）。映射文件一个 `[[case]]` 都没有时退出 2（什么都没核对不算通过）；末行写明用例数与两项文件检查。gate 的翻译由 `andromeda-cli` 的 `the_gate_translates_every_mapping_case` 核对，不在这里重复。
+- 映射文件由 `run.mjs` 自带的严格读取器读（镜像里的 Node 没有 TOML 库）：只接受文件用到的子集，其余拒绝；`--parse` 打印读到的结果，[`tests/ci/test_lisa_conformance.py`](../../../tests/ci/test_lisa_conformance.py) 拿它与 Python 的 `tomllib` 比对真实的映射文件与边界写法，并用一个桩 LISA 包核对判定逻辑（一致、类别或判定不同、`handoff` 记为 deny、版本、未知来源、用法、规则文件缺失或不是规则、没有用例、计数行）。
+- CI：`ci.yml` 的 `lisa-compat` 作业（按镜像的方式安装固定的 LISA）在升级检查之后跑它；`tests/acceptance/gates.toml` 的 `G-E2/lisa` 指向这个作业并标为强制。对 LISA 0.34.0：38/38 一致（36 个用例加两项文件检查，播种规则与 LISA 缺省下都是；含 #390 把 Warden 更严的四例改为 ask、`mapping.rs` 的 `WARDEN_STRICTER` 名单）。
 
 对应验收门：G-E1、G-E2、G-S1、G-S3（经 T09/T08）。
 
