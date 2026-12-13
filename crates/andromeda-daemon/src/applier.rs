@@ -204,14 +204,31 @@ impl KernelApplier {
             // A rollback runs the package step backwards.
             packages,
             audit: Arc::new(self.audit.clone()),
-            // apt waits for the next start while the channel is closed.
-            apt_deferred: self.packages.as_ref().is_some_and(|p| {
-                p.channel() == andromeda_harness::package_apply::AptChannel::Closed
-            }),
+            // apt waits for the next start when the run deferred it: read
+            // from the run's own report, not asked of the channel again,
+            // which may have changed since (#380 review).
+            apt_deferred: applied
+                .packages
+                .as_ref()
+                .is_some_and(|(_, run)| deferred_apt(run)),
         };
         let settled = activation::settle(&settle, &*parts, &applied, now).await;
         answer(settled, activated, &*parts)
     }
+}
+
+/// Whether the package run deferred an apt step to the next start, by its
+/// report. One that cannot be read is taken as not deferred: the apt
+/// installs are then checked as present, and fail verification, the safe
+/// side.
+fn deferred_apt(run: &andromeda_harness::apply::PackageRun) -> bool {
+    use andromeda_harness::package_apply::{ApplyReport, Step};
+    serde_json::from_value::<ApplyReport>(run.0.clone()).is_ok_and(|report| {
+        report
+            .deferred
+            .iter()
+            .any(|s| matches!(s, Step::Apt { .. }))
+    })
 }
 
 /// The change service's answer for how the activation settled (T08-9).
@@ -393,6 +410,28 @@ mod tests {
 
     use super::*;
     use crate::reload::Verification;
+
+    /// Settle checks apt installs as present unless the run's own report
+    /// deferred them.
+    #[test]
+    fn apt_is_deferred_when_the_report_says_so() {
+        use andromeda_harness::apply::PackageRun;
+        use andromeda_harness::package_apply::{ApplyReport, Step};
+        let run = |report: &ApplyReport| PackageRun(serde_json::to_value(report).unwrap());
+        let apt = Step::Apt {
+            operation: andromeda_executor::proto::AptOperation::Install,
+            packages: vec!["ripgrep".into()],
+        };
+        let deferred = ApplyReport {
+            deferred: vec![apt],
+            ..ApplyReport::default()
+        };
+        assert!(deferred_apt(&run(&deferred)));
+        assert!(!deferred_apt(&run(&ApplyReport::default())));
+        assert!(!deferred_apt(&PackageRun(
+            serde_json::json!({"unknown": 1})
+        )));
+    }
 
     /// Records what the context was told is current.
     #[derive(Default)]

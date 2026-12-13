@@ -105,11 +105,7 @@ impl ExecPackages {
             .exec
             .package_channel()
             .is_some_and(|report| report.withdrawn.is_some());
-        if self.exec.privileged_executor() && self.proxy && !withdrawn {
-            AptChannel::Available
-        } else {
-            AptChannel::Closed
-        }
+        channel_from(self.exec.privileged_executor(), self.proxy, withdrawn)
     }
 
     fn home(&self) -> PathBuf {
@@ -206,6 +202,22 @@ impl ExecPackages {
             .map_err(|e| e.to_string())?
             .current
             .ok_or_else(|| "no current generation".to_owned())
+    }
+}
+
+/// The apt channel from what the executor reports: withdrawn after an
+/// integrity failure is [`AptChannel::Withdrawn`] whatever else holds, so
+/// the apply fails at its first apt step rather than deferring it to a
+/// start that would not run it either (#380 review); otherwise available
+/// only with the root executor and the egress proxy, closed (deferred to
+/// the next start) without either.
+const fn channel_from(privileged: bool, proxy: bool, withdrawn: bool) -> AptChannel {
+    if withdrawn {
+        AptChannel::Withdrawn
+    } else if privileged && proxy {
+        AptChannel::Available
+    } else {
+        AptChannel::Closed
     }
 }
 
@@ -385,6 +397,25 @@ mod tests {
         assert_eq!(owned_at(&owned, 3, &mut all).unwrap(), names(&["a", "x"]));
         let mut none = |_: u64| Ok(false);
         assert!(owned_at(&owned, 3, &mut none).unwrap().is_empty());
+    }
+
+    /// A withdrawn channel is reported as withdrawn, never as closed (which
+    /// would defer the apt steps and let the change apply): with or without
+    /// the root executor and the proxy.
+    #[test]
+    fn a_withdrawn_channel_is_withdrawn() {
+        for privileged in [false, true] {
+            for proxy in [false, true] {
+                assert_eq!(
+                    channel_from(privileged, proxy, true),
+                    AptChannel::Withdrawn,
+                    "{privileged} {proxy}"
+                );
+            }
+        }
+        assert_eq!(channel_from(true, true, false), AptChannel::Available);
+        assert_eq!(channel_from(true, false, false), AptChannel::Closed);
+        assert_eq!(channel_from(false, true, false), AptChannel::Closed);
     }
 
     /// Writing a record drops those of discarded generations, never the
