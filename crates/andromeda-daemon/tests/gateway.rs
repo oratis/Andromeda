@@ -231,21 +231,26 @@ async fn step_11_issues_a_new_lisa_token_for_every_start() {
     assert!(tokens.verify(token_b.as_bytes(), Utc::now()).is_none());
     kernel.stop("test").await;
 
-    fs::write(&web, "not a token\n").unwrap();
+    // Damaged while the kernel runs: LISA's next start is a counted
+    // failure (it will not fix itself), the file left as it is.
     let kernel = f.boot().await.unwrap();
+    fs::write(&web, "not a token\n").unwrap();
     let refusal = kernel
         .gateway_start
         .lisa
         .for_next_start()
         .await
         .unwrap_err();
-    // Damaged, it will not fix itself: a counted failure (#315, for #314).
     assert!(
         matches!(&refusal, LisaEnvError::Broken(why) if why.contains("lisa_web_token")),
         "{refusal:?}"
     );
     assert_eq!(fs::read_to_string(&web).unwrap(), "not a token\n");
     kernel.stop("test").await;
+    // Damaged at the start: step 10 refuses it (T05 §9 item 8).
+    let failure = refused(f.boot().await, 10, "secrets_unavailable", 65);
+    assert!(failure.message.contains("lisa_web_token"), "{failure}");
+    assert_eq!(fs::read_to_string(&web).unwrap(), "not a token\n");
 }
 
 /// During an emergency stop the gateway revokes every token at the start
@@ -921,6 +926,104 @@ async fn a_broken_token_source_is_a_counted_failure_and_a_missing_one_a_wait() {
         waiting.err()
     );
     kernel.stop("test").await;
+}
+
+/// Standard base64 with padding (no crate for one test).
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// `lisa_web_token` lives outside the T05 store but is scanned like a
+/// stored secret (T05 §9 item 8, condition 1): a session whose
+/// `client_ref` carries it, literally or base64-encoded, is refused (400,
+/// nothing written), both after LISA's first start created it and after
+/// the next start loaded it at step 10.
+#[tokio::test]
+async fn the_web_token_is_scanned_like_a_stored_secret() {
+    use andromeda_core::SessionOrigin;
+    use andromeda_runtime::sessions::{CreateSession, SessionError};
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    let web = kernel
+        .gateway_start
+        .lisa
+        .for_next_start()
+        .await
+        .unwrap()
+        .web_token;
+    let create = |client_ref: String| CreateSession {
+        origin: SessionOrigin::Interactive,
+        requested_mode: None,
+        client_ref: Some(client_ref),
+    };
+    let encoded = base64(web.as_bytes());
+    for start in ["the start that created it", "the next start"] {
+        let svc = kernel.session_service.clone().unwrap();
+        for carried in [format!("ref:{web}"), format!("ref:{encoded}")] {
+            let refused = svc
+                .create(Principal::Harness, create(carried), Utc::now())
+                .await
+                .map(|c| c.new)
+                .expect_err(start);
+            assert!(
+                matches!(&refused, SessionError::BadRequest(m) if m.contains("lisa_web_token")),
+                "{start}: {refused}"
+            );
+        }
+        drop(svc);
+        kernel.stop("test").await;
+        kernel = f.boot().await.unwrap();
+    }
+    kernel.stop("test").await;
+}
+
+/// Step 10 loads `lisa_web_token` only as the kernel's own file (T05 §9
+/// item 8, condition 2): one with another name (a hard link) refuses the
+/// start in F07's shape, as do a link and a looser mode (step 3 refuses
+/// those first, as for every file under `kernel/`).
+#[tokio::test]
+async fn a_web_token_that_is_not_the_kernels_refuses_the_start() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    kernel.gateway_start.lisa.for_next_start().await.unwrap();
+    kernel.stop("test").await;
+    let web = f.kernel().join("secrets/lisa_web_token");
+    let other = f.kernel().join("secrets/other_name");
+    fs::hard_link(&web, &other).unwrap();
+    let failure = refused(f.boot().await, 10, "secrets_unavailable", 65);
+    assert!(failure.message.contains("hard links"), "{failure}");
+    fs::remove_file(&other).unwrap();
+
+    fs::set_permissions(&web, fs::Permissions::from_mode(0o644)).unwrap();
+    let failure = refused(f.boot().await, 3, "kernel_permissions", 65);
+    assert!(failure.message.contains("lisa_web_token"), "{failure}");
+    fs::set_permissions(&web, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let real = f.dir.path().join("elsewhere");
+    fs::rename(&web, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &web).unwrap();
+    let failure = refused(f.boot().await, 3, "kernel_permissions", 65);
+    assert!(failure.message.contains("symbolic link"), "{failure}");
+    fs::remove_file(&web).unwrap();
+    fs::rename(&real, &web).unwrap();
+    f.boot().await.unwrap().stop("test").await;
 }
 
 /// Routes for the mock: the chat route, and the mock's models allowed.

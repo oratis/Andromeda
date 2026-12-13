@@ -287,13 +287,7 @@ impl SecretStore {
             .collect();
         values
             .into_iter()
-            .filter(|(_, value)| {
-                let value = value.expose();
-                value.len() >= 8
-                    && encodings(value)
-                        .iter()
-                        .any(|needle| memchr::memmem::find(haystack, needle).is_some())
-            })
+            .filter(|(_, value)| appears_in(haystack, value.expose()))
             .map(|(name, _)| name)
             .collect()
     }
@@ -389,6 +383,18 @@ fn principal_name(principal: Principal) -> &'static str {
 /// inside a larger encoding (`base64("user:" + key)` starts it at byte 5).
 /// For an offset, the characters that mix in the preceding bytes, and the
 /// last group that mixes in following ones, are left out.
+/// Whether `value` appears in `haystack` the way [`SecretStore::scan`]
+/// looks for stored values: literally, as hex (either case) or inside
+/// base64, and only for values of 8 bytes or more. For secrets the kernel
+/// keeps outside the store (`lisa_web_token`, T05 §9).
+#[must_use]
+pub fn appears_in(haystack: &[u8], value: &[u8]) -> bool {
+    value.len() >= 8
+        && encodings(value)
+            .iter()
+            .any(|needle| memchr::memmem::find(haystack, needle).is_some())
+}
+
 fn encodings(value: &[u8]) -> Vec<zeroize::Zeroizing<Vec<u8>>> {
     let hex = |upper: bool| {
         let digits: &[u8; 16] = if upper {
