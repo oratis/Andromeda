@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
+use serde_json::Value;
+
 use super::app::Polled;
 use crate::client::{Client, Method};
 
@@ -44,19 +46,60 @@ fn health_loop(socket: &PathBuf, tx: &Sender<Polled>) {
     }
 }
 
-/// One request for the pending list: its answer, a 404 (not served), or
-/// the connection lost.
+/// How many items one page of the pending list holds (F04 §5.4's most).
+const PAGE: u32 = 200;
+
+/// The most pages read for one answer; pending items are capped at 256,
+/// so two are enough, and the rest is said to be incomplete.
+const MOST_PAGES: usize = 16;
+
+/// The whole pending list: the page `path` asks for, then the older pages
+/// (`before_rev`) until there are none, merged into one answer. Anything
+/// failing midway is the connection lost, never a shorter list; a list
+/// cut at [`MOST_PAGES`] says `"complete": false` (#348 review).
 fn pending(client: &Client, path: &str) -> Polled {
-    match client.send(Method::Get, path, None) {
-        Ok(answer) => Polled::Pending(answer),
-        Err(error) if error.status() == Some(404) => Polled::NotServed,
-        Err(_) => Polled::Lost,
+    pending_with(
+        |path| client.send(Method::Get, path, None).map_err(|e| e.status()),
+        path,
+    )
+}
+
+/// [`pending`] over `get`, which answers a path or fails with the HTTP
+/// status (`None`: no answer at all).
+pub(crate) fn pending_with(
+    mut get: impl FnMut(&str) -> Result<Value, Option<u16>>,
+    path: &str,
+) -> Polled {
+    let mut answer = match get(path) {
+        Ok(answer) => answer,
+        Err(Some(404)) => return Polled::NotServed,
+        Err(_) => return Polled::PendingLost,
+    };
+    let mut next = answer["next_before_rev"].as_u64();
+    let mut pages = 1;
+    while let Some(before) = next {
+        if pages == MOST_PAGES {
+            answer["complete"] = Value::Bool(false);
+            break;
+        }
+        let Ok(page) = get(&format!(
+            "/v2/approvals?state=pending&limit={PAGE}&before_rev={before}"
+        )) else {
+            return Polled::PendingLost;
+        };
+        let older = page["approvals"].as_array().cloned().unwrap_or_default();
+        if let Some(items) = answer["approvals"].as_array_mut() {
+            items.extend(older);
+        }
+        next = page["next_before_rev"].as_u64();
+        pages += 1;
     }
+    Polled::Pending(answer)
 }
 
 /// The pending list now, without waiting (`r`).
 pub(crate) fn pending_now(client: &Client) -> Polled {
-    pending(client, "/v2/approvals?state=pending")
+    pending(client, &format!("/v2/approvals?state=pending&limit={PAGE}"))
 }
 
 /// `GET /v2/approvals?state=pending`, then long polls on its `rev`: the
@@ -67,8 +110,10 @@ fn pending_loop(socket: &PathBuf, tx: &Sender<Polled>) {
     let mut failures: usize = 0;
     loop {
         let path = rev.map_or_else(
-            || "/v2/approvals?state=pending".to_owned(),
-            |rev| format!("/v2/approvals?state=pending&since_rev={rev}&wait_seconds=25"),
+            || format!("/v2/approvals?state=pending&limit={PAGE}"),
+            |rev| {
+                format!("/v2/approvals?state=pending&limit={PAGE}&since_rev={rev}&wait_seconds=25")
+            },
         );
         let polled = pending(&client, &path);
         let idle = match &polled {

@@ -1167,15 +1167,28 @@ fn console(message: &ConsoleMsg) -> String {
         ConsoleMsg::DetailMore { from, to, total } => {
             format!("── 第 {from}–{to} 行，共 {total} 行 · PgDn 继续 ──")
         }
-        ConsoleMsg::DetailKeys { can_approve, files } => format!(
+        ConsoleMsg::DetailKeys {
+            can_approve,
+            files,
+            session,
+        } => format!(
             " {}   d 拒绝   x 原始 JSON{}   Esc 返回",
-            if *can_approve {
-                "a 批准一次   s 本会话内允许"
-            } else {
-                "（读到末尾后才能批准）"
+            match (can_approve, session) {
+                (true, true) => "a 批准一次   s 本会话内允许",
+                (true, false) => "a 批准一次",
+                (false, _) => "（逐页翻完后才能批准）",
             },
             if *files { "   Tab 切换文件" } else { "" }
         ),
+        ConsoleMsg::ChangeBase {
+            proposer,
+            base_generation,
+        } => format!("提出者 {proposer}，基于第 {base_generation} 代"),
+        ConsoleMsg::ChangeClassification { text } => format!("归类（计入摘要）：{text}"),
+        ConsoleMsg::ChangeEffects { text } => format!("影响：{text}"),
+        ConsoleMsg::ChangeWarning { text } => format!("警告：{text}"),
+        ConsoleMsg::PasteCancelled => " 粘贴会取消提示：请手动输入确认码".to_owned(),
+        ConsoleMsg::NoCode => " 无法生成确认码：不能批准".to_owned(),
         ConsoleMsg::ApprovePrompt { .. }
         | ConsoleMsg::DenyPrompt
         | ConsoleMsg::DenyMarkedPrompt { .. }
@@ -1186,7 +1199,7 @@ fn console(message: &ConsoleMsg) -> String {
             format!(" 已拒绝 {denied} 项；{refused} 项没有拒绝")
         }
         ConsoleMsg::NothingMarked => " 先用 Space 标记事项".to_owned(),
-        ConsoleMsg::ReadToTheEnd => " 先读到末尾（PgDn、G）才能批准".to_owned(),
+        ConsoleMsg::ReadToTheEnd => " 先逐页翻完（PgDn）才能批准".to_owned(),
         ConsoleMsg::ScopeNotOffered { scope } => format!(" 这个事项不提供 {scope} 范围"),
         ConsoleMsg::Refused { reason } => format!(" 没有做：{reason}"),
         ConsoleMsg::Help => "   1–7 Tab：切换屏 · j k ↑ ↓ g G PgUp PgDn：移动 · Enter Esc：详情、返回 · \

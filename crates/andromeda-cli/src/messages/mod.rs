@@ -536,7 +536,23 @@ pub(crate) enum ConsoleMsg {
     DetailKeys {
         can_approve: bool,
         files: bool,
+        session: bool,
     },
+    ChangeBase {
+        proposer: String,
+        base_generation: String,
+    },
+    ChangeClassification {
+        text: String,
+    },
+    ChangeEffects {
+        text: String,
+    },
+    ChangeWarning {
+        text: String,
+    },
+    PasteCancelled,
+    NoCode,
     ApprovePrompt {
         scope: String,
         code: String,
@@ -1191,6 +1207,12 @@ mod tests {
             ConsoleMsg::DetailEnd => "Console::DetailEnd",
             ConsoleMsg::DetailMore { .. } => "Console::DetailMore",
             ConsoleMsg::DetailKeys { .. } => "Console::DetailKeys",
+            ConsoleMsg::ChangeBase { .. } => "Console::ChangeBase",
+            ConsoleMsg::ChangeClassification { .. } => "Console::ChangeClassification",
+            ConsoleMsg::ChangeEffects { .. } => "Console::ChangeEffects",
+            ConsoleMsg::ChangeWarning { .. } => "Console::ChangeWarning",
+            ConsoleMsg::PasteCancelled => "Console::PasteCancelled",
+            ConsoleMsg::NoCode => "Console::NoCode",
             ConsoleMsg::ApprovePrompt { .. } => "Console::ApprovePrompt",
             ConsoleMsg::DenyPrompt => "Console::DenyPrompt",
             ConsoleMsg::DenyMarkedPrompt { .. } => "Console::DenyMarkedPrompt",
@@ -1339,7 +1361,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 156] = [
+    const VARIANTS: [&str; 162] = [
         "Console::NotOperator",
         "Console::NotTerminal",
         "Console::DumbTerminal",
@@ -1361,6 +1383,12 @@ mod tests {
         "Console::DetailEnd",
         "Console::DetailMore",
         "Console::DetailKeys",
+        "Console::ChangeBase",
+        "Console::ChangeClassification",
+        "Console::ChangeEffects",
+        "Console::ChangeWarning",
+        "Console::PasteCancelled",
+        "Console::NoCode",
         "Console::ApprovePrompt",
         "Console::DenyPrompt",
         "Console::DenyMarkedPrompt",
@@ -1969,10 +1997,12 @@ mod tests {
                 ConsoleMsg::DetailKeys {
                     can_approve: true,
                     files: false,
+                    session: true,
                 },
                 ConsoleMsg::DetailKeys {
                     can_approve: false,
                     files: true,
+                    session: false,
                 },
                 ConsoleMsg::ApprovePrompt {
                     scope: "once".into(),
@@ -1981,6 +2011,21 @@ mod tests {
                     tainted: true,
                 },
                 ConsoleMsg::DenyPrompt,
+                ConsoleMsg::ChangeBase {
+                    proposer: "\"harness\"".into(),
+                    base_generation: "17".into(),
+                },
+                ConsoleMsg::ChangeClassification {
+                    text: r#"{"direction":"neutral","executable":true,"ring":"ring2"}"#.into(),
+                },
+                ConsoleMsg::ChangeEffects {
+                    text: r#"{"restarts":["lisa"]}"#.into(),
+                },
+                ConsoleMsg::ChangeWarning {
+                    text: r#"{"code":"secret_missing","severity":"warning"}"#.into(),
+                },
+                ConsoleMsg::PasteCancelled,
+                ConsoleMsg::NoCode,
                 ConsoleMsg::DenyMarkedPrompt { count: 3 },
                 ConsoleMsg::FilterPrompt {
                     typed: "git".into(),

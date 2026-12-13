@@ -20,6 +20,7 @@ mod poll;
 mod ui;
 
 use std::io::IsTerminal as _;
+use std::os::fd::AsFd as _;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -80,9 +81,23 @@ fn agent_accounts() -> Vec<(String, u32)> {
 /// A process up the parent chain running as one of `accounts`: its pid
 /// and account. Linux only; at most 64 steps.
 fn agent_ancestor(accounts: &[(String, u32)]) -> Option<(u32, String)> {
-    let mut pid = std::process::id();
+    agent_ancestor_from(accounts, std::process::id(), |pid| {
+        std::fs::read_to_string(format!("/proc/{pid}/status")).ok()
+    })
+}
+
+/// [`agent_ancestor`] from `pid` up, reading each `/proc/<pid>/status`
+/// through `status_of`. The real uid (the `Uid:` line's first field) is
+/// what counts; a status that cannot be read ends the walk (the kernel's
+/// check, F04 §6.2.2, is the gate; this one keeps people from approving in
+/// the agent's own terminal).
+pub(crate) fn agent_ancestor_from(
+    accounts: &[(String, u32)],
+    mut pid: u32,
+    status_of: impl Fn(u32) -> Option<String>,
+) -> Option<(u32, String)> {
     for _ in 0..64 {
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let status = status_of(pid)?;
         let field = |key: &str| {
             status
                 .lines()
@@ -155,17 +170,91 @@ fn preflight(context: &Context) -> Result<String, CliError> {
         ))
 }
 
-/// The terminal back as it was, whatever happens (a panic included).
+/// The terminal's mode before the console took group and other write
+/// away (`mesg n`), to give back.
+static TTY_MODE: std::sync::Mutex<Option<rustix::fs::RawMode>> = std::sync::Mutex::new(None);
+
+/// The terminal back as it was: raw mode off, the main screen, the cursor,
+/// bracketed paste off, its write permission. Safe to call more than once
+/// (the panic hook, a signal and the guard may all get here).
+fn restore_terminal() {
+    let _ = terminal::disable_raw_mode();
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        event::DisableBracketedPaste,
+        terminal::LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
+    if let Some(mode) = TTY_MODE.lock().ok().and_then(|mut saved| saved.take()) {
+        let _ = rustix::fs::fchmod(
+            std::io::stdin().as_fd(),
+            rustix::fs::Mode::from_raw_mode(mode),
+        );
+    }
+}
+
+/// [`restore_terminal`] whatever happens: on drop, and before a panic's
+/// message is printed (so it lands on the main screen) or a SIGTERM,
+/// SIGHUP or SIGINT ends the process (#348 review).
 struct Restore;
+
+impl Restore {
+    fn install() -> Result<Self, CliError> {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            previous(info);
+        }));
+        let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP])
+            .map_err(|error| CliError::runtime(format!("cannot handle signals: {error}")))?;
+        std::thread::Builder::new()
+            .name("console-signals".to_owned())
+            .spawn(move || {
+                if let Some(signal) = signals.forever().next() {
+                    restore_terminal();
+                    std::process::exit(128 + signal);
+                }
+            })
+            .map_err(|error| CliError::runtime(format!("cannot handle signals: {error}")))?;
+        Ok(Self)
+    }
+}
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        let _ = terminal::disable_raw_mode();
-        let _ = crossterm::execute!(
-            std::io::stdout(),
-            terminal::LeaveAlternateScreen,
-            crossterm::cursor::Show
-        );
+        restore_terminal();
+    }
+}
+
+/// `mesg n` for the console's run (F04 §6.2.1): nobody else may write to
+/// this terminal (`write`, `wall`) and make it answer into the input.
+fn mesg_n() {
+    let stdin = std::io::stdin();
+    if let Ok(stat) = rustix::fs::fstat(stdin.as_fd()) {
+        let mode = stat.st_mode & 0o7777;
+        if mode & 0o022 != 0
+            && rustix::fs::fchmod(
+                stdin.as_fd(),
+                rustix::fs::Mode::from_raw_mode(mode & !0o022),
+            )
+            .is_ok()
+            && let Ok(mut saved) = TTY_MODE.lock()
+        {
+            *saved = Some(mode);
+        }
+    }
+}
+
+/// What was typed ahead goes before a code prompt (F04 §6.2.1): the
+/// terminal's queue (`tcflush`) and crossterm's.
+fn drop_typed_ahead() {
+    let _ = rustix::termios::tcflush(
+        std::io::stdin().as_fd(),
+        rustix::termios::QueueSelector::IFlush,
+    );
+    while event::poll(Duration::ZERO).unwrap_or(false) {
+        let _ = event::read();
     }
 }
 
@@ -174,11 +263,18 @@ pub(crate) fn run(context: &Context) -> Result<(), CliError> {
     let operator = preflight(context)?;
     let output = context.output;
     let io = |e: std::io::Error| CliError::runtime(format!("the terminal: {e}"));
+    let restore = Restore::install()?;
+    mesg_n();
     terminal::enable_raw_mode().map_err(io)?;
-    let restore = Restore;
-    crossterm::execute!(std::io::stdout(), terminal::EnterAlternateScreen).map_err(io)?;
+    crossterm::execute!(
+        std::io::stdout(),
+        terminal::EnterAlternateScreen,
+        event::EnableBracketedPaste
+    )
+    .map_err(io)?;
     let mut screen = Terminal::new(CrosstermBackend::new(std::io::stdout())).map_err(io)?;
-    let codes = Box::new(|| crate::cmd::control::code().unwrap_or_else(|_| "ZZZZ".to_owned()));
+    // No code, no approval: never a fixed one (#348 review).
+    let codes = Box::new(|| crate::cmd::control::code().ok());
     let mut app = App::new(output, operator, codes);
     let (tx, rx) = mpsc::channel();
     poll::start(&context.socket, &tx);
@@ -189,42 +285,52 @@ pub(crate) fn run(context: &Context) -> Result<(), CliError> {
         screen
             .draw(|frame| ui::draw(frame, &mut app, now))
             .map_err(io)?;
-        if event::poll(Duration::from_secs(1)).map_err(io)?
-            && let Event::Key(key) = event::read().map_err(io)?
-            && key.kind == KeyEventKind::Press
-        {
-            let mut outcomes = Vec::new();
-            for command in app.on_key(key) {
-                match command {
-                    Command::Quit => {
+        if event::poll(Duration::from_secs(1)).map_err(io)? {
+            match event::read().map_err(io)? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if run_keys(&client, output, &mut app, key) {
                         drop(screen);
                         drop(restore);
                         return Ok(());
                     }
-                    Command::Open { id } => {
-                        match client.send(Method::Get, &approvals::item_path(&id), None) {
-                            Ok(answer) => app.opened(answer["approval"].clone(), Utc::now()),
-                            Err(error) => app.failed(failure_text(output, &client, &error)),
-                        }
-                    }
-                    Command::Refresh => app.on_polled(poll::pending_now(&client)),
-                    Command::Handled => handled(&client, &mut app),
-                    Command::Decide { id, body } => {
-                        outcomes.push(decide(&client, output, &id, &body));
-                    }
                 }
+                Event::Paste(_) => app.on_paste(),
+                _ => {}
             }
-            if !outcomes.is_empty() {
-                app.decided(outcomes);
-                if app.handled.is_some() {
-                    handled(&client, &mut app);
-                }
+            if std::mem::take(&mut app.flush_input) {
+                drop_typed_ahead();
             }
         }
         while let Ok(polled) = rx.try_recv() {
             app.on_polled(polled);
         }
     }
+}
+
+/// A key's commands, run; whether to quit.
+fn run_keys(client: &Client, output: Output, app: &mut App, key: event::KeyEvent) -> bool {
+    let mut outcomes = Vec::new();
+    for command in app.on_key(key) {
+        match command {
+            Command::Quit => return true,
+            Command::Open { id } => {
+                match client.send(Method::Get, &approvals::item_path(&id), None) {
+                    Ok(answer) => app.opened(answer["approval"].clone(), Utc::now()),
+                    Err(error) => app.failed(failure_text(output, client, &error)),
+                }
+            }
+            Command::Refresh => app.on_polled(poll::pending_now(client)),
+            Command::Handled => handled(client, app),
+            Command::Decide { id, body } => outcomes.push(decide(client, output, &id, &body)),
+        }
+    }
+    if !outcomes.is_empty() {
+        app.decided(outcomes);
+        if app.handled.is_some() {
+            handled(client, app);
+        }
+    }
+    false
 }
 
 /// The handled section's items (`h`).

@@ -1322,15 +1322,32 @@ fn console(message: &ConsoleMsg) -> String {
         ConsoleMsg::DetailMore { from, to, total } => {
             format!("── lines {from}–{to} of {total} · PgDn for more ──")
         }
-        ConsoleMsg::DetailKeys { can_approve, files } => format!(
+        ConsoleMsg::DetailKeys {
+            can_approve,
+            files,
+            session,
+        } => format!(
             " {}   d deny   x raw JSON{}   Esc back",
-            if *can_approve {
-                "a approve once   s allow for this session"
-            } else {
-                "(read to the end before approving)"
+            match (can_approve, session) {
+                (true, true) => "a approve once   s allow for this session",
+                (true, false) => "a approve once",
+                (false, _) => "(page through all of it before approving)",
             },
             if *files { "   Tab next file" } else { "" }
         ),
+        ConsoleMsg::ChangeBase {
+            proposer,
+            base_generation,
+        } => format!("Proposed by {proposer}, on generation {base_generation}"),
+        ConsoleMsg::ChangeClassification { text } => {
+            format!("Classification (bound by the digest): {text}")
+        }
+        ConsoleMsg::ChangeEffects { text } => format!("Effects: {text}"),
+        ConsoleMsg::ChangeWarning { text } => format!("Warning: {text}"),
+        ConsoleMsg::PasteCancelled => " A paste cancels the prompt: type the code".to_owned(),
+        ConsoleMsg::NoCode => {
+            " No confirmation code could be made: nothing can be approved".to_owned()
+        }
         ConsoleMsg::ApprovePrompt { .. }
         | ConsoleMsg::DenyPrompt
         | ConsoleMsg::DenyMarkedPrompt { .. }
@@ -1342,7 +1359,7 @@ fn console(message: &ConsoleMsg) -> String {
         }
         ConsoleMsg::NothingMarked => " Mark items with Space first".to_owned(),
         ConsoleMsg::ReadToTheEnd => {
-            " Read it to the end first (PgDn, G): only then can it be approved".to_owned()
+            " Page through all of it first (PgDn): only then can it be approved".to_owned()
         }
         ConsoleMsg::ScopeNotOffered { scope } => {
             format!(" This item does not offer the {scope} scope")

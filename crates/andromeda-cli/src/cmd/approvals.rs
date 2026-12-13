@@ -623,9 +623,14 @@ fn body_lines(output: Output, item: &Value) -> Vec<String> {
     lines
 }
 
-/// Why it asks: the kernel's reasons with their messages, else the codes.
+/// Why it asks: the kernel's reasons with their messages (a call's
+/// `details.reasons`, a change's `details.why`, changes.rs), else the codes.
 fn reasons_of(item: &Value) -> Vec<String> {
-    item["details"]["reasons"].as_array().map_or_else(
+    let details = &item["details"];
+    let reasons = details["reasons"]
+        .as_array()
+        .or_else(|| details["why"].as_array());
+    reasons.map_or_else(
         || {
             item["reason_codes"]
                 .as_array()

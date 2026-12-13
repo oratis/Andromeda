@@ -361,16 +361,22 @@
 [Console::DetailEnd] ── end ──
 [Console::DetailMore] ── lines 1–9 of 31 · PgDn for more ──
 [Console::DetailKeys]  a approve once   s allow for this session   d deny   x raw JSON   Esc back
-[Console::DetailKeys]  (read to the end before approving)   d deny   x raw JSON   Tab next file   Esc back
+[Console::DetailKeys]  (page through all of it before approving)   d deny   x raw JSON   Tab next file   Esc back
 [Console::ApprovePrompt]  The session is tainted. Approve (once): type KQTW and Enter, Esc cancels: KQ
 [Console::DenyPrompt]  Deny: Enter denies, Esc cancels
+[Console::ChangeBase] Proposed by "harness", on generation 17
+[Console::ChangeClassification] Classification (bound by the digest): {"direction":"neutral","executable":true,"ring":"ring2"}
+[Console::ChangeEffects] Effects: {"restarts":["lisa"]}
+[Console::ChangeWarning] Warning: {"code":"secret_missing","severity":"warning"}
+[Console::PasteCancelled]  A paste cancels the prompt: type the code
+[Console::NoCode]  No confirmation code could be made: nothing can be approved
 [Console::DenyMarkedPrompt]  Deny the 3 marked: Enter denies them, Esc cancels
 [Console::FilterPrompt]  Filter (Enter applies, Esc clears): git
 [Console::Approved]  Approved (session), audit #48231
 [Console::Denied]  Denied
 [Console::BatchDenied]  Denied 2; 1 not denied
 [Console::NothingMarked]  Mark items with Space first
-[Console::ReadToTheEnd]  Read it to the end first (PgDn, G): only then can it be approved
+[Console::ReadToTheEnd]  Page through all of it first (PgDn): only then can it be approved
 [Console::ScopeNotOffered]  This item does not offer the session scope
 [Console::Refused]  Not done: the item is no longer pending (approved)
 [Console::Help]    1–7 Tab: screens · j k ↑ ↓ g G PgUp PgDn: move · Enter Esc: open, back · a s d: approve once, for the session, deny · Space D: mark, deny marked (there is no batch approval) · / filter · h handled · x raw JSON · r refresh · q quit · any key closes this

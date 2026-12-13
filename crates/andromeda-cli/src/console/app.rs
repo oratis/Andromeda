@@ -23,8 +23,11 @@ pub(crate) enum Polled {
     Pending(Value),
     /// `/v2/approvals` answered 404: this andromedad does not serve it.
     NotServed,
-    /// A request failed to reach andromedad; the thread backs off.
+    /// The health request failed to reach andromedad; the thread backs off.
     Lost,
+    /// The pending list's request failed; only its own answer clears this,
+    /// so a good health answer does not make the top bar flicker.
+    PendingLost,
 }
 
 /// What the event loop must do for a key.
@@ -71,97 +74,205 @@ pub(crate) enum ListPrompt {
     Filter { typed: String },
 }
 
-/// One item open in full.
+/// One item open in full. What it says is rebuilt at every draw (the
+/// countdown is live) and wrapped to the body's width, so nothing runs off
+/// the edge; approving needs every wrapped row to have been on screen
+/// (T10 §4.7; F04 §3.2 rules 1 and 3: every file of a change paged
+/// through, not jumped over; #348 review).
 #[derive(Debug, Clone)]
 pub(crate) struct Detail {
     pub(crate) id: String,
     pub(crate) item: Value,
-    /// The item as a person reads it.
+    output: Output,
+    /// The item as a person reads it, one entry per line.
     pub(crate) lines: Vec<String>,
     /// Where each file of a change starts in `lines` (`Tab`).
     pub(crate) files: Vec<usize>,
-    /// The raw JSON instead (`x`), when shown.
-    pub(crate) raw: Option<Vec<String>>,
-    /// The first line shown.
+    /// The raw JSON is shown instead (`x`).
+    pub(crate) raw: bool,
+    /// What is drawn: `lines`, or the raw JSON, wrapped to `width`.
+    pub(crate) rows: Vec<String>,
+    /// Where each entry of `lines` starts among its wrapped rows.
+    starts: Vec<usize>,
+    /// Which wrapped rows of `lines` have been on screen.
+    seen: Vec<bool>,
+    pub(crate) width: usize,
+    /// The first row shown.
     pub(crate) top: usize,
-    /// How many lines the body shows (set when drawn).
+    /// How many rows the body shows (set when drawn).
     pub(crate) height: usize,
-    /// The last line of `lines` has been on screen: only then may it be
-    /// approved (T10 §4.7, F04 §3.4). The raw JSON does not count.
-    pub(crate) seen_end: bool,
     pub(crate) prompt: Option<Prompt>,
+}
+
+/// `line` cut into rows of at most `width` columns. Every character but
+/// ASCII counts as two: a row may come out narrower than the screen, never
+/// wider, so nothing is cut off at the edge (#348 review).
+pub(crate) fn wrap(line: &str, width: usize) -> Vec<String> {
+    let width = width.max(2);
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut used = 0;
+    for c in line.chars() {
+        let columns = if c.is_ascii() { 1 } else { 2 };
+        if used + columns > width {
+            rows.push(std::mem::take(&mut row));
+            used = 0;
+        }
+        row.push(c);
+        used += columns;
+    }
+    rows.push(row);
+    rows
+}
+
+/// Every line wrapped, and where each starts among the rows.
+fn wrap_all(lines: &[String], width: usize) -> (Vec<String>, Vec<usize>) {
+    let mut rows = Vec::new();
+    let mut starts = Vec::with_capacity(lines.len());
+    for line in lines {
+        starts.push(rows.len());
+        rows.extend(wrap(line, width));
+    }
+    (rows, starts)
+}
+
+/// The item's lines: `approvals show`'s, then for a change what its digest
+/// binds and what it would do, then each file (F04 §3.2, §5.1).
+fn body(output: Output, item: &Value, now: DateTime<Utc>) -> (Vec<String>, Vec<usize>) {
+    let render = |message: ConsoleMsg| output.render(&Msg::Console(message));
+    let mut lines = approvals::show_lines(output, item, now);
+    let mut files = Vec::new();
+    if item["digest_kind"] == "change" {
+        let details = &item["details"];
+        let json = |value: &Value| sanitize_line(&canonical_json::to_string(value));
+        lines.push(render(ConsoleMsg::ChangeBase {
+            proposer: json(&details["proposer"]),
+            base_generation: json(&details["base_generation"]),
+        }));
+        lines.push(render(ConsoleMsg::ChangeClassification {
+            text: json(&details["classification"]),
+        }));
+        lines.push(render(ConsoleMsg::ChangeEffects {
+            text: json(&details["effects"]),
+        }));
+        for warning in details["warnings"].as_array().into_iter().flatten() {
+            lines.push(render(ConsoleMsg::ChangeWarning {
+                text: json(warning),
+            }));
+        }
+        for file in details["files"].as_array().into_iter().flatten() {
+            files.push(lines.len());
+            lines.extend(file_lines(output, file));
+        }
+    }
+    (lines, files)
 }
 
 impl Detail {
     pub(crate) fn new(output: Output, item: Value, now: DateTime<Utc>) -> Self {
-        let mut lines = approvals::show_lines(output, &item, now);
-        let mut files = Vec::new();
-        if item["digest_kind"] == "change" {
-            for file in item["details"]["files"].as_array().into_iter().flatten() {
-                files.push(lines.len());
-                lines.extend(file_lines(output, file));
-            }
-        }
+        let (lines, files) = body(output, &item, now);
         Self {
             id: item["id"].as_str().unwrap_or_default().to_owned(),
             item,
+            output,
             lines,
             files,
-            raw: None,
+            raw: false,
+            rows: Vec::new(),
+            starts: Vec::new(),
+            seen: Vec::new(),
+            width: 0,
             top: 0,
-            height: 0,
-            seen_end: false,
+            height: 1,
             prompt: None,
         }
     }
 
-    /// What the body shows now.
-    pub(crate) fn shown(&self) -> &[String] {
-        self.raw.as_deref().unwrap_or(&self.lines)
+    /// Every row of the item has been on screen: only then may it be
+    /// approved. The raw JSON does not count.
+    pub(crate) fn read_all(&self) -> bool {
+        !self.seen.is_empty() && self.seen.iter().all(|seen| *seen)
     }
 
-    /// The body is `height` lines tall: note whether the end shows.
-    pub(crate) fn fit(&mut self, height: usize) {
+    /// The rows where the change's files start (`Tab` goes there).
+    pub(crate) fn file_rows(&self) -> Vec<usize> {
+        self.files
+            .iter()
+            .filter_map(|&line| self.starts.get(line).copied())
+            .collect()
+    }
+
+    /// The body is `height` rows by `width` columns at `now`: rebuild,
+    /// wrap, and note which rows show. A new width wraps differently, so
+    /// what was read before counts no more.
+    pub(crate) fn fit(&mut self, height: usize, width: usize, now: DateTime<Utc>) {
         self.height = height.max(1);
-        let total = self.shown().len();
-        self.top = self.top.min(total.saturating_sub(self.height));
-        if self.raw.is_none() && self.top + self.height >= total {
-            self.seen_end = true;
+        (self.lines, self.files) = body(self.output, &self.item, now);
+        let width = width.max(8);
+        let (rows, starts) = wrap_all(&self.lines, width);
+        if width == self.width {
+            self.seen.resize(rows.len(), false);
+        } else {
+            self.seen = vec![false; rows.len()];
+            self.width = width;
+        }
+        self.starts = starts;
+        self.rows = if self.raw {
+            wrap_all(&self.raw_lines(), width).0
+        } else {
+            rows
+        };
+        self.view();
+    }
+
+    fn raw_lines(&self) -> Vec<String> {
+        serde_json::to_string_pretty(&self.item)
+            .unwrap_or_default()
+            .lines()
+            .map(sanitize_line)
+            .collect()
+    }
+
+    /// `top` kept in range; the rows on screen noted as read.
+    fn view(&mut self) {
+        self.top = self.top.min(self.rows.len().saturating_sub(self.height));
+        if !self.raw {
+            let end = (self.top + self.height).min(self.seen.len());
+            for seen in &mut self.seen[self.top.min(end)..end] {
+                *seen = true;
+            }
         }
     }
 
     fn scroll(&mut self, by: isize) {
         self.top = self.top.saturating_add_signed(by);
-        self.fit(self.height);
+        self.view();
     }
 
-    /// `Tab`: to the next file's first line, round to the first.
+    /// `Tab`: to the next file's first row, round to the first.
     fn next_file(&mut self) {
-        if self.raw.is_some() || self.files.is_empty() {
+        let starts = self.file_rows();
+        if self.raw || starts.is_empty() {
             return;
         }
-        self.top = self
-            .files
+        self.top = starts
             .iter()
             .copied()
             .find(|&start| start > self.top)
-            .unwrap_or(self.files[0]);
-        self.fit(self.height);
+            .unwrap_or(starts[0]);
+        self.view();
     }
 
     fn toggle_raw(&mut self) {
-        self.raw = match self.raw {
-            Some(_) => None,
-            None => Some(
-                serde_json::to_string_pretty(&self.item)
-                    .unwrap_or_default()
-                    .lines()
-                    .map(sanitize_line)
-                    .collect(),
-            ),
+        self.raw = !self.raw;
+        let lines = if self.raw {
+            self.raw_lines()
+        } else {
+            self.lines.clone()
         };
+        self.rows = wrap_all(&lines, self.width.max(8)).0;
         self.top = 0;
-        self.fit(self.height);
+        self.view();
     }
 }
 
@@ -226,6 +337,15 @@ pub(crate) fn change_digest(details: &Value) -> Option<String> {
     )))
 }
 
+/// Which polling threads cannot reach andromedad; each clears only its
+/// own, so one thread's good answer does not hide another's failures (the
+/// top bar would flicker; #348 review).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Lost {
+    pub(crate) health: bool,
+    pub(crate) pending: bool,
+}
+
 /// Which screen the body shows.
 #[derive(Debug, Clone)]
 pub(crate) enum View {
@@ -240,7 +360,8 @@ pub(crate) struct App {
     /// 1–7 (T10 §4.7's tabs).
     pub(crate) tab: usize,
     pub(crate) health: Option<Value>,
-    pub(crate) lost: bool,
+    /// Which polling threads cannot reach andromedad.
+    pub(crate) lost: Lost,
     /// `None` until the first answer; empty when nothing is pending.
     pub(crate) pending: Option<Vec<Value>>,
     pub(crate) served: bool,
@@ -257,22 +378,29 @@ pub(crate) struct App {
     pub(crate) view: View,
     /// The last outcome or refusal, shown above the keys.
     pub(crate) status: Option<ConsoleMsg>,
-    /// Where confirmation codes come from (random; fixed in tests).
-    codes: Box<dyn FnMut() -> String + Send>,
+    /// How many are pending: the answer's `counts.pending`, else the
+    /// list's length.
+    pub(crate) pending_count: Option<usize>,
+    /// A code prompt just opened: what was typed ahead is to be dropped
+    /// (F04 §6.2.1).
+    pub(crate) flush_input: bool,
+    /// Where confirmation codes come from (random; fixed in tests); `None`
+    /// when none can be made, and then nothing is approved (fail closed).
+    codes: Box<dyn FnMut() -> Option<String> + Send>,
 }
 
 impl App {
     pub(crate) fn new(
         output: Output,
         operator: String,
-        codes: Box<dyn FnMut() -> String + Send>,
+        codes: Box<dyn FnMut() -> Option<String> + Send>,
     ) -> Self {
         Self {
             output,
             operator,
             tab: 1,
             health: None,
-            lost: false,
+            lost: Lost::default(),
             pending: None,
             served: true,
             selected: 0,
@@ -283,7 +411,21 @@ impl App {
             help: false,
             view: View::List,
             status: None,
+            pending_count: None,
+            flush_input: false,
             codes,
+        }
+    }
+
+    /// A paste (bracketed) cancels any prompt: a code is typed, not pasted
+    /// (F04 §6.2.1).
+    pub(crate) fn on_paste(&mut self) {
+        let mut cancelled = self.list_prompt.take().is_some();
+        if let View::Detail(detail) = &mut self.view {
+            cancelled |= detail.prompt.take().is_some();
+        }
+        if cancelled {
+            self.status = Some(ConsoleMsg::PasteCancelled);
         }
     }
 
@@ -293,7 +435,7 @@ impl App {
 
     /// The top bar's state.
     pub(crate) fn state(&self) -> ConsoleState {
-        if self.lost {
+        if self.lost.health || self.lost.pending {
             ConsoleState::Lost
         } else if self
             .health
@@ -326,11 +468,11 @@ impl App {
     pub(crate) fn on_polled(&mut self, polled: Polled) {
         match polled {
             Polled::Health(health) => {
-                self.lost = false;
+                self.lost.health = false;
                 self.health = Some(health);
             }
             Polled::Pending(answer) => {
-                self.lost = false;
+                self.lost.pending = false;
                 self.served = true;
                 let items = approvals::items(&answer);
                 // Marks only for what is still pending.
@@ -338,20 +480,29 @@ impl App {
                     .retain(|id| items.iter().any(|item| item["id"] == id.as_str()));
                 // An open item that is no longer pending stays readable;
                 // its state is refreshed so a decision is refused here.
+                // Only a complete list says an item is gone (#348 review).
                 if let View::Detail(detail) = &mut self.view
+                    && answer["complete"] != false
                     && !items.iter().any(|item| item["id"] == detail.item["id"])
                 {
                     detail.item["state"] = json!("decided");
                     detail.prompt = None;
                 }
+                self.pending_count = answer["counts"]["pending"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .or(Some(items.len()));
                 self.pending = Some(items);
                 self.selected = self.selected.min(self.visible().len().saturating_sub(1));
             }
             Polled::NotServed => {
+                self.lost.pending = false;
+                self.pending_count = Some(0);
                 self.served = false;
                 self.pending = Some(Vec::new());
             }
-            Polled::Lost => self.lost = true,
+            Polled::Lost => self.lost.health = true,
+            Polled::PendingLost => self.lost.pending = true,
         }
     }
 
@@ -576,7 +727,7 @@ impl App {
             KeyCode::PageUp => detail.scroll(-page),
             KeyCode::Char('g') | KeyCode::Home => {
                 detail.top = 0;
-                detail.fit(detail.height);
+                detail.view();
             }
             KeyCode::Char('G') | KeyCode::End => detail.scroll(isize::MAX / 2),
             KeyCode::Tab => detail.next_file(),
@@ -595,7 +746,7 @@ impl App {
     /// `a` or `s`: only after the whole item has been on screen, and only
     /// for a scope the item offers; then a code to type.
     fn start_approve(&mut self, detail: &mut Detail, scope: &str) {
-        if !detail.seen_end {
+        if !detail.read_all() {
             self.status = Some(ConsoleMsg::ReadToTheEnd);
             return;
         }
@@ -608,10 +759,15 @@ impl App {
             });
             return;
         }
+        let Some(code) = (self.codes)() else {
+            self.status = Some(ConsoleMsg::NoCode);
+            return;
+        };
         self.status = None;
+        self.flush_input = true;
         detail.prompt = Some(Prompt::Approve {
             scope: scope.to_owned(),
-            code: (self.codes)(),
+            code,
             typed: String::new(),
         });
     }

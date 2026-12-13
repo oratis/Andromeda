@@ -49,7 +49,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &mut App, now: DateTime<Utc>) {
         Paragraph::new(bar).style(Style::default().add_modifier(Modifier::REVERSED)),
         top,
     );
-    let count = app.pending.as_ref().map(Vec::len);
+    let count = app.pending_count;
     frame.render_widget(
         Paragraph::new(app.render(ConsoleMsg::Tabs {
             pending: count,
@@ -68,7 +68,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &mut App, now: DateTime<Utc>) {
     let (lines, footer) = match (&mut app.view, app.tab) {
         (View::Detail(detail), 1) => {
             // The position line comes out of the body's height.
-            detail.fit(height.saturating_sub(1));
+            detail.fit(height.saturating_sub(1), usize::from(body.width), now);
             let detail = detail.clone();
             (shown(app, &detail), detail_keys(&detail))
         }
@@ -192,7 +192,7 @@ fn list(app: &App, now: DateTime<Utc>) -> Vec<String> {
 
 /// The visible part of an open item, and where it is.
 fn shown(app: &App, detail: &Detail) -> Vec<String> {
-    let all = detail.shown();
+    let all = &detail.rows;
     let end = (detail.top + detail.height).min(all.len());
     let mut lines: Vec<String> = all[detail.top.min(end)..end].to_vec();
     lines.push(app.render(if end >= all.len() {
@@ -209,7 +209,10 @@ fn shown(app: &App, detail: &Detail) -> Vec<String> {
 
 fn detail_keys(detail: &Detail) -> ConsoleMsg {
     ConsoleMsg::DetailKeys {
-        can_approve: detail.seen_end,
+        can_approve: detail.read_all(),
         files: !detail.files.is_empty(),
+        session: detail.item["scopes"]
+            .as_array()
+            .is_some_and(|scopes| scopes.iter().any(|s| s == "session")),
     }
 }
