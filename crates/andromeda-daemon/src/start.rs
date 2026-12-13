@@ -3,7 +3,8 @@
 //! Owners of the startup steps still pending (coordinator, 2026-12-06):
 //! - step 7 (the helper and the posture): Track B, T07. Its helper link
 //!   (`posture::HelperLink`, which reconnects) is what step 13 spawns
-//!   through; until it lands, step 13 has nothing to spawn with;
+//!   through (`impl Launch for HelperLink`), and its posture changes
+//!   restart the services when personal mounts appear (T06 §4.14);
 //! - the rest of step 8 (the boot counter, the fallback, recovery,
 //!   factory updates): Track B's T08 stack;
 //! - steps 10–11 (the model gateway and LISA's token): Track C, T05,
@@ -21,12 +22,12 @@
 //! what an emergency stop and its resume do to the services (T04-8).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use andromeda_core::{NetworkNeed, Paths};
-use andromeda_executor::proto::{HelperCapabilities, Requirements, SpawnId, SpawnRequest};
+use andromeda_executor::proto::{Account, HelperCapabilities, Requirements, SpawnId, SpawnRequest};
 use andromeda_harness::{ServiceAccount, ServiceManifest, ServiceSource};
 use andromeda_lisa::launch;
 
@@ -35,8 +36,48 @@ use crate::safe_mode::{AtStart, SafeMode};
 use crate::stop::{HookFuture, StopHooks};
 use crate::supervisor::{
     BasicRequests, BoxFut, Launch, OnCritical, Parked, RequestError, STOPPED_DETAIL, ServiceAudit,
-    ServiceRequests, ServiceState, Supervisor, SupervisorConfig, WAITING_PREFIX,
+    ServiceRequests, ServiceState, Supervisor, SupervisorConfig,
 };
+
+/// Step 13 spawns through step 7's link: whichever helper client is
+/// connected at that moment. While none is, the spawn answers that the
+/// helper is unavailable, which the supervisor waits out (the longest
+/// backoff, not a crash), so the services come up when the helper
+/// connects or comes back.
+///
+/// Fail closed (T06 §4.14; #320 review): a spawn requires everything the
+/// request was built with (step 13's floor), everything this connection's
+/// handshake reported and everything the helper reports now
+/// ([`require_reported`]). A push, or a selftest a process broke, can
+/// only add to that. When the helper no longer reports one of them, the
+/// spawn waits, with the mechanisms named ([`missing`]), instead of
+/// running without it.
+impl Launch for crate::posture::HelperLink {
+    fn spawn(
+        &self,
+        mut request: SpawnRequest,
+    ) -> BoxFut<'_, Result<crate::supervisor::ServiceProcess, String>> {
+        let client = self.current();
+        // The connection's own handshake is its floor; the latest report
+        // (pushes included) only adds, and says what is missing now.
+        let handshake = self.handshake();
+        let now = self.reported();
+        request.require = require_reported(request.require, handshake.as_deref(), now.as_deref());
+        let lacking = now.as_deref().map(|caps| missing(request.require, caps));
+        Box::pin(async move {
+            let Some(client) = client else {
+                return Err("no privileged helper is connected".into());
+            };
+            if let Some(lacking) = lacking.filter(|l| !l.is_empty()) {
+                return Err(format!(
+                    "the helper no longer reports {} (required): waiting for it",
+                    lacking.join(", ")
+                ));
+            }
+            Launch::spawn(&*client, request).await
+        })
+    }
+}
 
 /// The built-in `lisa` service (T11 §4.2.2): `serve --web` from the
 /// installed package, in the workspace, critical, ready when
@@ -111,6 +152,70 @@ pub fn requirements(caps: &HelperCapabilities) -> Requirements {
     }
 }
 
+/// What a spawn through the link requires: `built` (what the request was
+/// built with: step 13's floor) and every mechanism the connection's
+/// `handshake` or its `current` report has. Never less than any of them.
+#[must_use]
+pub fn require_reported(
+    built: Requirements,
+    handshake: Option<&HelperCapabilities>,
+    current: Option<&HelperCapabilities>,
+) -> Requirements {
+    [handshake, current]
+        .into_iter()
+        .flatten()
+        .map(requirements)
+        .fold(built, |a, b| Requirements {
+            landlock: a.landlock || b.landlock,
+            seccomp: a.seccomp || b.seccomp,
+            cgroup: a.cgroup || b.cgroup,
+        })
+}
+
+/// The mechanisms `require` needs that the helper's report `caps` lacks.
+#[must_use]
+pub fn missing(require: Requirements, caps: &HelperCapabilities) -> Vec<&'static str> {
+    let have = requirements(caps);
+    [
+        (require.landlock && !have.landlock, "landlock"),
+        (require.seccomp && !have.seccomp, "seccomp"),
+        (require.cgroup && !have.cgroup, "cgroup"),
+    ]
+    .into_iter()
+    .filter_map(|(lacks, name)| lacks.then_some(name))
+    .collect()
+}
+
+/// What each service's last spawn hid (T06 §4.14): the personal mounts in
+/// its `hidden_paths`. [`restart_on_new_mounts`] restarts a running
+/// service whose last spawn did not hide every personal mount there is
+/// now.
+#[derive(Debug, Default)]
+pub struct HiddenAtSpawn(StdMutex<BTreeMap<String, BTreeSet<PathBuf>>>);
+
+impl HiddenAtSpawn {
+    fn record(&self, service: &str, hidden: &[PathBuf]) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(service.to_owned(), hidden.iter().cloned().collect());
+    }
+
+    /// What `service`'s last spawn hid; nothing before its first.
+    #[must_use]
+    pub fn of(&self, service: &str) -> BTreeSet<PathBuf> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(service)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// The posture in force, as the kernel context has it.
+pub type CurrentPosture = Arc<dyn Fn() -> Arc<andromeda_core::Posture> + Send + Sync>;
+
 /// T11 §4.2.4's checks before each start of `lisa` that `andromedad` can
 /// make (P1 now; P2–P4 are T08's drift checks and come with them).
 pub trait LisaPreflight: Send + Sync + 'static {
@@ -165,6 +270,10 @@ pub struct KernelRequests {
     pub preflight: Arc<dyn LisaPreflight>,
     /// The emergency stop's flag.
     pub stopped: Arc<AtomicBool>,
+    /// The posture each request is built under.
+    pub posture: CurrentPosture,
+    /// What each spawn hid, for [`restart_on_new_mounts`].
+    pub hidden: Arc<HiddenAtSpawn>,
 }
 
 /// The built-in `lisa`: only it may run as the harness account.
@@ -182,10 +291,23 @@ impl ServiceRequests for KernelRequests {
     ) -> BoxFut<'_, Result<SpawnRequest, RequestError>> {
         let mut request = self.basic.plain(service, spawn_id);
         let lisa = is_lisa(service);
+        let name = service.name.as_str().to_owned();
+        let tool = service.account == ServiceAccount::Tool;
         Box::pin(async move {
             if self.stopped.load(Ordering::SeqCst) {
                 return Err(RequestError::Unavailable(STOPPED_DETAIL.into()));
             }
+            // T06 §4.11, §4.14: a tool service never sees personal data.
+            // Every tool profile hides personal mounts (the executor
+            // refuses one that does not), and a service has no grant that
+            // could unhide one, so it hides them all. `lisa`'s profile
+            // (`service-lisa`) does not hide them: nothing to hide there.
+            if tool {
+                request
+                    .hidden_paths
+                    .clone_from(&(self.posture)().personal_mounts);
+            }
+            self.hidden.record(&name, &request.hidden_paths);
             if !lisa {
                 request.network = NetworkNeed::None;
                 return Ok(request);
@@ -216,6 +338,64 @@ impl ServiceRequests for KernelRequests {
             }
         })
     }
+    /// The kernel's stop flag: set before the stop's hooks run, cleared by
+    /// the resume before it starts anything.
+    fn stopping(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+}
+
+/// How long the mount watcher lets a burst of posture changes settle
+/// before it restarts anything.
+pub const MOUNT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// T06 §4.14 (step 13): when the posture has personal mounts that a
+/// running tool service's last spawn did not hide ([`HiddenAtSpawn`]), that
+/// service is restarted, its new spawn hiding them, audited
+/// `service.restarted{reason: "posture_changed"}`. What counts is the
+/// mounts there are, not the change's `new_personal_mounts`, so a
+/// re-evaluation that lists every mount as new (after an audit failure)
+/// restarts nothing, and a mount that comes and goes restarts a service at
+/// most once. Changes are let `settle` before acting. `lisa` (whose
+/// profile does not hide personal mounts) and services that are failed
+/// or stopped are left as they are.
+#[must_use = "the watcher runs until the posture's sender is dropped; abort it to stop it sooner"]
+pub fn restart_on_new_mounts(
+    mut changes: tokio::sync::watch::Receiver<Option<crate::posture::PostureChange>>,
+    supervisor: Arc<Supervisor>,
+    hidden: Arc<HiddenAtSpawn>,
+    settle: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    // The posture in force at the start is what the first spawns hide.
+    changes.borrow_and_update();
+    tokio::spawn(async move {
+        while changes.changed().await.is_ok() {
+            loop {
+                tokio::select! {
+                    more = changes.changed() => if more.is_err() { return },
+                    () = tokio::time::sleep(settle) => break,
+                }
+            }
+            let mounts: BTreeSet<PathBuf> = changes
+                .borrow_and_update()
+                .as_ref()
+                .map(|c| c.posture.personal_mounts.iter().cloned().collect())
+                .unwrap_or_default();
+            for service in supervisor.status() {
+                let running = matches!(service.state, ServiceState::Ready | ServiceState::Starting);
+                if service.account != "tool" || !running {
+                    continue;
+                }
+                let unhidden = mounts.difference(&hidden.of(&service.name)).count();
+                if unhidden > 0 {
+                    tracing::info!(service = %service.name, unhidden, "personal mounts it does not hide: restarting");
+                    let _ = supervisor
+                        .restart_because(&service.name, "posture_changed")
+                        .await;
+                }
+            }
+        }
+    })
 }
 
 /// What step 13 starts from.
@@ -228,6 +408,10 @@ pub struct ServicesStart<'a> {
     pub requirements: Requirements,
     pub lisa: Arc<dyn LisaEnvSource>,
     pub preflight: Arc<dyn LisaPreflight>,
+    /// The posture each request is built under.
+    pub posture: CurrentPosture,
+    /// What each spawn hid.
+    pub hidden: Arc<HiddenAtSpawn>,
     pub audit: Arc<dyn ServiceAudit>,
     /// Safe mode's step 1, run by a failing critical service's own task
     /// before its failure is audited (T04-12, F07 §4.3).
@@ -312,6 +496,8 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
         lisa: Arc::clone(&s.lisa),
         preflight: Arc::clone(&s.preflight),
         stopped: Arc::clone(&s.stopped),
+        posture: Arc::clone(&s.posture),
+        hidden: Arc::clone(&s.hidden),
     });
     let start = |services: Vec<ServiceManifest>| {
         let parked = parked(&services);
@@ -348,6 +534,8 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
 pub struct KernelStopHooks {
     supervisor: Arc<Supervisor>,
     safe_mode: SafeMode,
+    /// Step 7's link: `kill_all` and `unblock` (T06 §4.12.8).
+    helper: Option<crate::posture::HelperLink>,
     /// What the stop stopped, and what step 13 registered stopped during
     /// one: what the resume starts again.
     stopped: StdMutex<BTreeSet<String>>,
@@ -370,8 +558,32 @@ impl KernelStopHooks {
         Self {
             supervisor,
             safe_mode,
+            helper: None,
             stopped: StdMutex::new(stopped),
         }
+    }
+
+    /// The helper's `kill_all` and `unblock` go through `link`.
+    #[must_use]
+    pub fn with_helper(mut self, link: crate::posture::HelperLink) -> Self {
+        self.helper = Some(link);
+        self
+    }
+
+    /// `kill_all` of `accounts` through the helper connected now. With no
+    /// link, nothing was ever spawned through one here: 0.
+    async fn kill(&self, accounts: &[Account], block_new: bool) -> Result<u64, String> {
+        let Some(link) = &self.helper else {
+            return Ok(0);
+        };
+        let client = link
+            .current()
+            .ok_or("no privileged helper is connected: nothing could be killed")?;
+        let ok = client
+            .kill_all(accounts, block_new)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(u64::from(ok.killed_spawns) + u64::from(ok.swept_pids.unwrap_or(0)))
     }
 
     fn stopped(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
@@ -384,43 +596,60 @@ impl StopHooks for KernelStopHooks {
         Box::pin(async { Ok(()) })
     }
 
+    /// `kill_all{account: tool, block_new: true}` (T06 §4.12.8): agent
+    /// executions run as the tool account (00 §2.2), and so do the
+    /// generation's tool services: the supervisor counts their exits as
+    /// the stop's, not crashes (`KernelRequests::stopping`), and the next
+    /// hook remembers them for the resume.
     fn kill_agents(&self) -> HookFuture<'_, Result<u64, String>> {
-        Box::pin(async { Ok(0) })
+        Box::pin(self.kill(&[Account::Tool], true))
     }
 
     /// Every service that runs or would run is stopped (TERM, then KILL
     /// after its grace) and remembered for the resume.
     fn stop_services(&self) -> HookFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            // What runs or would run: not failed, and not stopped unless it
-            // only waits for a service it comes after (#314 re-review).
-            let running = self
+            // What runs or would run, including what the stop's
+            // `kill_all{tool}` already ended (`supervisor::resumable`).
+            let names: Vec<String> = self
                 .supervisor
                 .status()
                 .into_iter()
-                .filter(|s| match s.state {
-                    ServiceState::Failed => false,
-                    ServiceState::Stopped => s
-                        .detail
-                        .as_deref()
-                        .is_some_and(|d| d.starts_with(WAITING_PREFIX)),
-                    _ => true,
-                });
-            let names: Vec<String> = running.map(|s| s.name).collect();
+                .filter(crate::supervisor::resumable)
+                .map(|s| s.name)
+                .collect();
             self.stopped().extend(names);
             self.supervisor.stop_all().await;
             Ok(())
         })
     }
 
+    /// Once `lisa` stopped: `kill_all{account: harness}`, for LISA's hooks
+    /// and MCP children (T06 §4.12.8). New harness spawns wait for the
+    /// resume anyway (step 13's requests and the scheduler check the flag).
     fn kill_harness(&self) -> HookFuture<'_, Result<u64, String>> {
-        Box::pin(async { Ok(0) })
+        Box::pin(self.kill(&[Account::Harness], false))
     }
 
     /// Step 13 again for what the stop stopped, never a critical service
     /// safe mode holds now (F07 §6), whatever it held at the start.
     fn resume(&self) -> HookFuture<'_, Result<(), String>> {
         Box::pin(async move {
+            // Lift the spawn block first (T06 §4.12.8).
+            let unblocked = match self
+                .helper
+                .as_ref()
+                .map(crate::posture::HelperLink::current)
+            {
+                None => Ok(()),
+                Some(None) => {
+                    Err("no privileged helper is connected: agents stay blocked".to_owned())
+                }
+                Some(Some(client)) => client
+                    .unblock(&[Account::Tool])
+                    .await
+                    .map_err(|e| e.to_string()),
+            };
             let names = std::mem::take(&mut *self.stopped());
             let critical: BTreeSet<String> = self
                 .supervisor
@@ -449,9 +678,9 @@ impl StopHooks for KernelStopHooks {
                     self.supervisor.hold(&name).await;
                     continue;
                 }
-                self.supervisor.restart(&name).await;
+                self.supervisor.restart_because(&name, "resumed").await;
             }
-            Ok(())
+            unblocked
         })
     }
 }

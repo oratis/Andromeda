@@ -292,18 +292,39 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
 
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
-    // Step 7 records the posture it determined (T07 §4.8).
+    // Step 7 records the posture it determined (T07 §4.8). Step 13 ran:
+    // no LISA is installed here, so P1 fails it (`service.exited`), and it
+    // never starts.
+    let lifecycle = || -> Vec<Value> {
+        f.audit()
+            .into_iter()
+            .filter(|r| {
+                !r["kind"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("service.")
+            })
+            .collect()
+    };
+    let kinds = |records: &[Value]| -> Vec<String> {
+        records
+            .iter()
+            .map(|r| r["kind"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let records = lifecycle();
     assert_eq!(
-        f.kinds(),
+        kinds(&records),
         ["daemon.started", "posture.determined", "daemon.stopping"]
     );
-    let started = &f.audit()[0]["data"];
+    assert!(!f.kinds().iter().any(|k| k == "service.started"));
+    let started = &records[0]["data"];
     assert_eq!(started["volume"]["status"], "initialized");
     assert_eq!(started["signing_key"]["id"], key_id.as_str());
     assert_eq!(started["signing_key"]["generated"], true);
     assert_eq!(started["recovered"]["sessions_recovered"], 0);
-    assert_eq!(f.audit()[1]["data"]["trigger"], "startup");
-    assert_eq!(f.audit()[2]["data"]["reason"], "signal");
+    assert_eq!(records[1]["data"]["trigger"], "startup");
+    assert_eq!(records[2]["data"]["reason"], "signal");
     assert!(f.failure_file().is_none());
 
     // A restart finds the volume current and keeps the key.
@@ -313,7 +334,7 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(again.key.id, key_id);
     again.stop("test").await;
     assert_eq!(
-        f.kinds(),
+        kinds(&lifecycle()),
         [
             "daemon.started",
             "posture.determined",
@@ -2546,19 +2567,53 @@ async fn step_13_starts_lisa_with_a_new_environment_for_each_start() {
     kernel.stop("test").await;
 }
 
-/// Step 13 starts nothing without a helper (step 7). During an emergency
-/// stop (T04 §4.3) every service is registered `stopped` and the resume
-/// starts it; a service safe mode holds (T04-12) is registered `failed`,
-/// never started, and an operator's restart starts it (F07 §3.3, F07-A3).
-/// A service that comes after a held one keeps its place in the set.
+/// Step 13 spawns through step 7's link: with no helper connected, `lisa`
+/// waits for one (the longest backoff, not counted toward a crash loop),
+/// and the wait is audited once, not at every backoff.
+#[tokio::test]
+async fn step_13_waits_for_a_helper() {
+    use andromeda_daemon::supervisor::ServiceState;
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    assert!(kernel.helper.current().is_none());
+    kernel.lisa_preflight = passes();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
+    // Waits come every 10 ms here; they are audited once per reason.
+    kernel.config.supervisor.restart_backoff_ms = vec![10];
+    kernel.start_services();
+    let supervisor = kernel.supervisor.clone().expect("the supervisor runs");
+    let waiting = || {
+        supervisor.status().into_iter().find(|s| {
+            s.name == "lisa"
+                && s.state == ServiceState::Backoff
+                && s.detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("no privileged helper is connected"))
+        })
+    };
+    wait_until("lisa waits for the helper", || waiting().is_some()).await;
+    assert_eq!(waiting().unwrap().restarts_in_window, 0, "not a crash");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let waits = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "service.restarted")
+        .count();
+    assert_eq!(waits, 1, "one record for the wait, not one per backoff");
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// During an emergency stop (T04 §4.3) every service is registered
+/// `stopped` and the resume starts it; a service safe mode holds (T04-12)
+/// is registered `failed`, never started, and an operator's restart starts
+/// it (F07 §3.3, F07-A3). A service that comes after a held one keeps its
+/// place in the set.
 #[tokio::test]
 async fn step_13_registers_what_a_stop_or_safe_mode_holds() {
     use andromeda_daemon::supervisor::{HELD_DETAIL, STOPPED_DETAIL, ServiceState};
     let f = fixture!();
-    let mut kernel = f.boot().await.unwrap();
-    kernel.start_services();
-    assert!(kernel.supervisor.is_none(), "no helper");
-    kernel.stop("test").await;
+    f.boot().await.unwrap().stop("test").await;
     write_generation_files(
         &f.home(),
         2,
@@ -2598,11 +2653,10 @@ async fn step_13_registers_what_a_stop_or_safe_mode_holds() {
         helper.spawned().is_empty(),
         "a restart waits for the resume"
     );
-    kernel
+    let _ = kernel
         .emergency
         .resume(andromeda_core::Principal::Operator, chrono::Utc::now())
-        .await
-        .unwrap();
+        .await;
     wait_until("the resume starts them", || !helper.spawned().is_empty()).await;
     supervisor.stop_all().await;
     kernel.stop("test").await;
@@ -2686,11 +2740,17 @@ async fn a_stop_stops_the_services_and_the_resume_starts_them_unless_held() {
     .await;
 
     let now = chrono::Utc::now();
-    kernel
+    // No helper is connected here (the test's helper only spawns): the
+    // stop takes effect but cannot say the agents were killed.
+    let stopped = kernel
         .emergency
         .stop(Principal::Operator, Some("test".into()), now)
-        .await
-        .unwrap();
+        .await;
+    let Err(andromeda_daemon::stop::StopError::Incomplete { failures, .. }) = stopped else {
+        panic!("{stopped:?}")
+    };
+    assert!(failures.get("kill_agents").is_some(), "{failures}");
+    assert!(kernel.stopped.load(std::sync::atomic::Ordering::SeqCst));
     wait_until("both stopped", || {
         state("lisa") == ServiceState::Stopped && state("web") == ServiceState::Stopped
     })
@@ -2699,29 +2759,20 @@ async fn a_stop_stops_the_services_and_the_resume_starts_them_unless_held() {
     assert!(revoked() >= 1, "LISA's token goes with LISA (T11 §4.2.2)");
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!((spawned("service:lisa"), spawned("service:web")), (1, 1));
-    kernel
-        .emergency
-        .resume(Principal::Operator, now)
-        .await
-        .unwrap();
+    let _ = kernel.emergency.resume(Principal::Operator, now).await;
     wait_until("both again", || {
         spawned("service:lisa") == 2 && spawned("service:web") == 2
     })
     .await;
 
     // Safe mode entered for lisa while stopped: the resume leaves it.
-    kernel
+    let _ = kernel
         .emergency
         .stop(Principal::Operator, Some("again".into()), now)
-        .await
-        .unwrap();
+        .await;
     wait_until("stopped again", || state("lisa") == ServiceState::Stopped).await;
     enter_safe_mode_for_lisa(&kernel, now).await;
-    kernel
-        .emergency
-        .resume(Principal::Operator, now)
-        .await
-        .unwrap();
+    let _ = kernel.emergency.resume(Principal::Operator, now).await;
     wait_until("web again", || spawned("service:web") == 3).await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(
@@ -2801,6 +2852,53 @@ async fn a_service_waiting_on_its_dependency_comes_back_after_a_resume() {
     wait_until("api waits again", || api().starts_with(WAITING_PREFIX)).await;
     assert_ne!(api(), STOPPED_DETAIL);
     supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// #320 re-review: the supervisor asks the kernel's requests whether an
+/// emergency stop is in force (an exit then is the stop's, not a crash:
+/// its `kill_all{tool}` ends the generation's tool services before it
+/// stops them). They answer with the stop's own flag.
+#[tokio::test]
+async fn the_kernels_requests_answer_with_the_stops_flag() {
+    use andromeda_daemon::supervisor::ServiceRequests as _;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let requests = andromeda_daemon::start::KernelRequests {
+        basic: andromeda_daemon::supervisor::BasicRequests {
+            path: "/usr/bin".into(),
+            network: andromeda_core::NetworkNeed::None,
+            require: andromeda_executor::proto::Requirements {
+                landlock: false,
+                seccomp: false,
+                cgroup: false,
+            },
+        },
+        paths: kernel.paths.clone(),
+        lisa: tokens(&[]),
+        preflight: passes(),
+        stopped: std::sync::Arc::clone(&kernel.stopped),
+        posture: std::sync::Arc::new(|| {
+            std::sync::Arc::new(andromeda_daemon::kernel::pending_posture(chrono::Utc::now()))
+        }),
+        hidden: std::sync::Arc::default(),
+    };
+    assert!(!requests.stopping());
+    let now = chrono::Utc::now();
+    let _ = kernel
+        .emergency
+        .stop(
+            andromeda_core::Principal::Operator,
+            Some("test".into()),
+            now,
+        )
+        .await;
+    assert!(requests.stopping());
+    let _ = kernel
+        .emergency
+        .resume(andromeda_core::Principal::Operator, now)
+        .await;
+    assert!(!requests.stopping());
     kernel.stop("test").await;
 }
 
@@ -2992,4 +3090,177 @@ async fn step_13_starts_the_generations_services() {
     assert_eq!(names.len(), 2, "{names:?}");
     kernel.supervisor.as_ref().unwrap().stop_all().await;
     kernel.stop("test").await;
+}
+
+/// T06 §4.14: a tool service hides every personal mount there is when it
+/// spawns; when the posture has one that a running tool service's spawn did
+/// not hide, that service is restarted (`posture_changed`) and its new
+/// spawn hides it. `lisa` (its profile hides nothing) is left running; a
+/// change that brings no unhidden mount (a re-evaluation listing every
+/// mount as new, a mount that went and came back) restarts nothing; a
+/// stopped service stays stopped.
+#[tokio::test]
+async fn personal_mounts_are_hidden_and_new_ones_restart_tool_services() {
+    use andromeda_daemon::posture::PostureChange;
+    use andromeda_runtime::sessions::KernelContext as _;
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[(
+            "services/web.toml",
+            "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
+             cwd = \"/workspace\"\nprofile = \"desktop\"\n",
+        )],
+    );
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
+    let helper = StepHelper::new(60_000);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let spawns = |label: &str| -> Vec<andromeda_executor::proto::SpawnRequest> {
+        helper
+            .spawned()
+            .into_iter()
+            .filter(|s| s.label == label)
+            .collect()
+    };
+    wait_until("both", || {
+        spawns("service:lisa").len() == 1 && spawns("service:web").len() == 1
+    })
+    .await;
+    assert!(
+        spawns("service:web")[0].hidden_paths.is_empty(),
+        "no personal mount yet"
+    );
+
+    // The posture moves to one with a personal mount (as step 7 does it:
+    // the context first, then the change).
+    let mounted = |paths: &[&str]| {
+        let mut snapshot = (*kernel.context.snapshot()).clone();
+        let mut posture = (*snapshot.posture).clone();
+        posture.personal_mounts = paths.iter().map(std::path::PathBuf::from).collect();
+        snapshot.posture = std::sync::Arc::new(posture);
+        let posture = std::sync::Arc::clone(&snapshot.posture);
+        kernel.context.replace(snapshot);
+        Some(PostureChange {
+            posture,
+            digest: "d".into(),
+            new_personal_mounts: paths.iter().map(std::path::PathBuf::from).collect(),
+        })
+    };
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let watcher = andromeda_daemon::start::restart_on_new_mounts(
+        rx,
+        std::sync::Arc::clone(&supervisor),
+        std::sync::Arc::clone(&kernel.hidden_at_spawn),
+        std::time::Duration::from_millis(20),
+    );
+    tx.send_replace(mounted(&["/home/user"]));
+    wait_until("web again", || spawns("service:web").len() == 2).await;
+    assert_eq!(
+        spawns("service:web")[1].hidden_paths,
+        [std::path::PathBuf::from("/home/user")],
+        "the new spawn hides it"
+    );
+    assert_eq!(
+        spawns("service:lisa").len(),
+        1,
+        "lisa's profile hides nothing"
+    );
+    let restarts = || {
+        f.audit()
+            .into_iter()
+            .filter(|r| {
+                r["kind"] == "service.restarted" && r["data"]["reason"] == "posture_changed"
+            })
+            .count()
+    };
+    assert_eq!(restarts(), 1);
+
+    // Every mount listed as new again, the mount gone and back: nothing.
+    tx.send_replace(mounted(&["/home/user"]));
+    tx.send_replace(mounted(&[]));
+    tx.send_replace(mounted(&["/home/user"]));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(spawns("service:web").len(), 2, "already hidden");
+    assert_eq!(restarts(), 1);
+
+    // Stopped services stay stopped.
+    supervisor.stop_all().await;
+    let spawned = helper.spawned().len();
+    tx.send_replace(mounted(&["/home/user", "/home/other"]));
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        helper.spawned().len(),
+        spawned,
+        "a stopped service stays so"
+    );
+    watcher.abort();
+    kernel.stop("test").await;
+}
+
+/// Each spawn requires every isolation mechanism the helper reports, and
+/// nothing it does not have.
+#[test]
+fn a_spawn_requires_what_the_helper_reports() {
+    use andromeda_daemon::start::{missing, require_reported};
+    use andromeda_executor::proto::{HelloOk, Requirements};
+    let mut wire: Value = serde_json::from_str(include_str!(
+        "../../andromeda-executor/tests/golden/hello_ok.json"
+    ))
+    .unwrap();
+    wire.as_object_mut().unwrap().remove("type");
+    let hello: HelloOk = serde_json::from_value(wire).unwrap();
+    let mut caps = *hello.capabilities.unwrap();
+    caps.landlock.fs = true;
+    caps.seccomp.available = true;
+    caps.cgroup.delegated = true;
+    let all = Requirements {
+        landlock: true,
+        seccomp: true,
+        cgroup: true,
+    };
+    assert_eq!(andromeda_daemon::start::requirements(&caps), all);
+    caps.landlock.fs = false;
+    caps.seccomp.available = false;
+    caps.cgroup.delegated = false;
+    let none = Requirements {
+        landlock: false,
+        seccomp: false,
+        cgroup: false,
+    };
+    assert_eq!(andromeda_daemon::start::requirements(&caps), none);
+
+    // Through the link (#320 review: fail closed): never less than step
+    // 13's floor, the handshake or the current report; a push that
+    // withdraws everything takes nothing away, and the spawn waits for
+    // what is no longer reported.
+    let some = Requirements {
+        landlock: true,
+        seccomp: true,
+        cgroup: false,
+    };
+    let mut withdrawn = caps.clone();
+    withdrawn.landlock.fs = false;
+    withdrawn.seccomp.available = false;
+    withdrawn.cgroup.delegated = false;
+    let mut handshake = caps.clone();
+    handshake.landlock.fs = true;
+    handshake.seccomp.available = true;
+    handshake.cgroup.delegated = true;
+    assert_eq!(
+        require_reported(some, Some(&handshake), Some(&withdrawn)),
+        all
+    );
+    assert_eq!(require_reported(none, None, Some(&withdrawn)), none);
+    assert_eq!(require_reported(some, None, None), some);
+    assert_eq!(
+        missing(all, &withdrawn),
+        ["landlock", "seccomp", "cgroup"],
+        "the spawn waits for them"
+    );
+    assert!(missing(all, &handshake).is_empty(), "all reported");
 }
