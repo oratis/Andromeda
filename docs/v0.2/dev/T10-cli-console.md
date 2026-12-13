@@ -267,7 +267,7 @@ andromeda keys test [<PROVIDER>]
 - `--from-file` 拒绝组或其他用户可读的文件，并提示用完删除。
 - 向导的步骤与文案在 F01；本文只定参数。`--non-interactive` 用于镜像初始化与 CI。
 
-现状（T10-5，[`cmd/keys.rs`](../../../crates/andromeda-cli/src/cmd/keys.rs)）：`keys add`、`keys list`、`keys rm` 已实现；`keys test` 与 `setup` 仍待做（`keys test` 等 `POST /v2/models/probe` 接入 `andromedad`）。与上文不同或补充之处：
+现状（T10-5，[`cmd/keys.rs`](../../../crates/andromeda-cli/src/cmd/keys.rs)）：`keys add`、`keys list`、`keys rm`、`keys test` 已实现；`setup` 仍待做（第 4 步写路由要用 T08 的变更管线，F01 §8 第 1 条）。与上文不同或补充之处：
 - **`--yes`**：按 T10 §4.4 是全局参数（`andromeda --yes keys rm x` 与 `keys rm x --yes` 等价，#235 评审后改）。替换已有 key、删除 key 在终端上先问 `[y/N]`；没有终端（或用 `--stdin`、`--from-file`）时必须带 `--yes`，否则退出码 6。回答“否”或输入结束：`已取消`，退出码 1。
 - **密钥名**：`--name`；否则取 `GET /v2/models/providers` 里该服务商引用的 `secret`；拿不到服务商列表时才用 `<ID 中 - 换成 _>_api_key`。服务商 ID 与密钥名先在本地按 `ProviderId`、`SecretName` 校验（退出码 2），所以 `keys rm ../health` 之类不会发出任何请求。
 - **参数里的值一概不回显**（#235 评审后）：服务商 ID、`--name`、`keys rm` 的名称、`--from-file` 的路径不合法或读不了时，错误信息不引用这个值（它可能是放错位置的 key）；未注册的服务商也不引用。
@@ -285,7 +285,18 @@ andromeda keys test [<PROVIDER>]
 - **服务商列表与探测尚未接入时**（`andromedad` 对 `GET /v2/models/providers`、`POST /v2/models/probe` 回 404）：在 stderr 说明“未核对是否注册”“已保存但未验证”，不算失败。
   列表可用时，未注册的服务商退出码 7 并列出已注册的；服务商未启用、`--name` 与服务商引用的名称不同时给出提示。探测失败 key 保留，按 T05 §4.11.3 的失败类别给出说明，退出码 8。
 - **`--json`**：`keys list` 原样输出 `GET /v2/secrets` 的应答体；`keys rm` 原样输出 `DELETE` 的应答体；`keys add` 输出 `{"stored": <PUT 应答体>, "probe": <探测应答体或 null>}`，探测失败时照样输出，再以退出码 8 结束。
-- 测试（`tests/keys.rs`，真实二进制 + UNIX socket 上的模拟 `andromedad`）：参数里的 key 拒绝且不出现在任何输出（F01-A4）；在伪终端里输入的 key 不回显、之后回显恢复；名称先校验再进路径；替换与删除的确认；`--from-file` 的权限；探测失败退出码 8。
+- **`keys test [<PROVIDER>]`**（T10-5 第二部分）：不给服务商时测试 `GET /v2/secrets` 里已存 key 所服务的全部服务商（按 ID 排序，不被引用的 key 不算）；给了服务商时，它要先在
+  `GET /v2/models/providers` 的列表里（列表不可用时必须是出厂注册表里的 ID），否则退出码 7（列表里没有）或 2（无法核实），且不回显、不发送这个参数——它可能是放错位置的 key。
+  每个服务商发一次 `POST /v2/models/probe`，带上路由用的模型（`GET /v2/models/routes` 里该服务商 `chat` 的路由，没有则取第一条；路由不可用时不带）。
+  每个服务商在 stdout 输出一行：通过为 `anthropic ✔ passed (HTTP 200, 201 ms) · <model> is in the model list`，失败沿用 `keys add` 的失败说明。
+  key 可用但路由用的模型不在服务商列表里（`model_listed: false`）也算未通过：T08 的 `model.route` 验证同样会失败。全部测完后，有未通过的在 stderr 说明 `1 of 2 providers did not pass.`，退出码 8。
+  没有已存 key 的服务商、探测端点尚未接入（404）时退出码 7，不发探测；给定的服务商 `andromedad` 不知道（探测回 422 `provider_unknown`）时也是退出码 7。
+  不给服务商时逐个测完：未启用的服务商（探测结果 `error.kind` 为 `disabled`）输出 `local – not enabled; its key was not tested`，不算未通过、也不计入总数；
+  某个服务商的探测被 `andromedad` 拒绝（422、400、5xx）时输出一行点名该服务商的说明，计为未通过，接着测后面的服务商；拒绝调用者本身（401/403）或连不上 `andromedad` 时立即结束。
+  `--json` 输出 `{"results":[探测应答体…]}`，被拒的那一项为 `{"provider", "ok": false, "error": {"code", "message"}}`，退出码同上。
+- 测试（`tests/keys.rs`，真实二进制 + UNIX socket 上的模拟 `andromedad`）：参数里的 key 拒绝且不出现在任何输出（F01-A4）；在伪终端里输入的 key 不回显、之后回显恢复；名称先校验再进路径；替换与删除的确认；`--from-file` 的权限；探测失败退出码 8；
+  `keys test` 的服务商选择、按路由带模型、模型不在列表、退出码 7 的三种情形、`--json`，以及形如 key 的参数（本身也是合法的服务商 ID）不被探测、不被显示；
+  测全部服务商时未启用的只提示、被拒的探测不打断后面的服务商且 `--json` 保留全部结果，点名的未启用服务商仍退出码 8，403 立即结束。
 
 ```console
 $ andromeda keys add anthropic
