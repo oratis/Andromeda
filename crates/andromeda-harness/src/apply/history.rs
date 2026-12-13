@@ -57,7 +57,7 @@ pub fn rollback(
 }
 
 /// [`rollback`], with the package step or without it (the fallback).
-fn rollback_with(
+pub(super) fn rollback_with(
     store: &GenerationStore,
     layout: &ApplyLayout,
     rollback: &Rollback<'_>,
