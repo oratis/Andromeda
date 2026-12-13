@@ -781,8 +781,10 @@ pub async fn settle(
         );
     }
     // Without its activation record, or without its result, the journal
-    // stays: the next start reports the rollback to record it, and sees
-    // that it was never verified (#340 review).
+    // stays: the next start reports the rollback, to record it. A
+    // rollback whose own verification a crash cut short (after the failed
+    // change was acknowledged) is not verified again at start yet: #345
+    // lists that as missing from step 8.
     if recorded.is_ok() && kept {
         acknowledge_logged(&s.layout, &back).await;
     }

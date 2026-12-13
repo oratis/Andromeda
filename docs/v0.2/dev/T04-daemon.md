@@ -678,7 +678,7 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
 
 **现状（T04-11 第一部分，随 T08-9）**：重载与验证的执行在 [`reload.rs`](../../../crates/andromeda-daemon/src/reload.rs)：`reload_and_verify(activation, selftests, &dyn ReloadPorts, &dyn CheckPorts, Limits)`，
 按 T08 §4.8 的表依次通知各部件（监督器先停删除的、再重启改变的、后启动新增的），再跑验证，返回写进 `meta.json` 的结果与失败原因；`Limits::of` 取 `harness.toml` 的 `[verify]`。
-第二部分须守住的顺序（#282 评审）：只有验证通过之后才调用 T08-8 的 `acknowledge`（或把 `verifying` 持久化），否则在第 8、9 步之间崩溃会让第 N+1 代一直是当前代际、没验证过也不会回滚；`service.ready` 的端口对本部署的 profile 不运行的服务、以 0 退出表示不适用的服务算通过。
+第二部分须守住的顺序（#282 评审）：只有验证通过之后才调用 T08-8 的 `acknowledge`（或把 `verifying` 持久化），否则在第 8、9 步之间崩溃会让第 N+1 代一直是当前代际，启动时也看不出它没验证过（有日志时，启动时的恢复把它记为 `verified: false`，见下文“所以崩溃时”）；`service.ready` 的端口对本部署的 profile 不运行的服务、以 0 退出表示不适用的服务算通过。
 
 **现状（T04-11 第二部分）**：[`activation.rs`](../../../crates/andromeda-daemon/src/activation.rs)，测试在 [`tests/activation.rs`](../../../crates/andromeda-daemon/tests/activation.rs)（端口）与 [`tests/settle.rs`](../../../crates/andromeda-daemon/tests/settle.rs)（调用处，每一步的失败注入），
 监督器与调度器的部分在 `tests/supervisor.rs`（`a_reload_changes_the_services_while_running`、`a_service_waits_for_one_a_reload_adds_later`、`swapping_after_between_two_services_is_no_cycle`、`restart_and_wait_answers_after_the_old_run_stopped`）与 `tests/scheduler.rs`（`a_reload_runs_the_new_schedules_from_now`），
@@ -707,7 +707,9 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
      对回滚同样重载与验证并记下结果；回滚的审计记录与验证结果都写下之后才 `acknowledge` 回滚的日志，否则日志留给下次启动（#340 评审）（`Settled::RolledBack`，回滚自己验证失败时只记日志，不再回滚）；
      回滚用 T08-11 的 `rollback_if_current`：在它拿到的锁下核对当前代际仍是失败的那一代，否则什么都不改（`Settled::Superseded`）：从记下结果到回滚之间锁是空着的，期间抢先生效的运维回滚或别的变更不会被悄悄撤掉（#340 评审）；
   5. 失败的结果记不下，日志删不掉，或回滚被拒：新代际留着（`Settled::Unrecovered`），记不下时日志也留着。
-  - 所以崩溃时：第 8、9 步中途崩溃留下日志且 `verify` 为空；回滚之前崩溃留下 `verify.ok == false` 的当前代际。启动时的恢复（第 8 步的其余部分，Track B）据此回滚到 `journal.from` 的内容，来源是 `rollback` 的代际不再回滚。
+  - 所以崩溃时：第 8、9 步中途崩溃留下日志且 `verify` 为空；回滚之前崩溃留下 `verify.ok == false` 的当前代际。启动时的恢复（第 8 步的其余部分，Track B 的 #345）据此区分：
+    被打断、没有验证结果的激活留作当前代际（审计 `generation.activated`，`verified: false`），只有记下了失败的才回滚到 `journal.from` 的内容（T08 §4.8 第 9 步，F07 §4.1 第 1 行），来源是 `rollback` 的代际不再回滚。
+    失败的变更已 `acknowledge` 之后、回滚自己的验证被崩溃打断时，启动时还不会再验证这次回滚：#345 把它列为第 8 步还缺的部分。
 - **别的部分的端口**一律失败并写明缺什么（`activation::missing`），而不是默认通过，所以需要它们的变更会被回滚：网关（Track C：`ModelGateway` 要保存 `GatewayDeploy` 与 LISA 启动时环境的摘要、`LisaTokens` 按新模型构造环境，才能调用 T05-14 的 `reload`；出网代理的规则已跟随内核上下文）、
   工具列表变更通知（T09：MCP 服务器是 LISA 的子进程，内核没有通道，也还不提供代际的工具）、界面面板（T13，T08-16 推迟到 v0.3）、通道服务（T11 M2，本构建不运行）、`model.route`（Track C 的连通性探测）、`tool.selftest`（T09）、`packages.present`（T08-10，Track B）。
   `route_key_stored` 在 Track C 接上之前回答“已录入”：不知道不能成为跳过 `model.route` 的理由。
