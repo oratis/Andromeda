@@ -181,6 +181,16 @@ fn context(kind: &str) -> Arc<Context> {
 struct Issuer {
     key: SigningKey,
     ring: Keyring,
+    /// `sign_grants` fails (a signing failure).
+    fail_sign: std::sync::atomic::AtomicBool,
+    /// A re-issue is refused (`NoTemplate`).
+    refuse_reissue: std::sync::atomic::AtomicBool,
+    /// A faulty issuer: `not_after` is ignored, so a re-issue gets the
+    /// template's whole lifetime from now.
+    ignore_not_after: std::sync::atomic::AtomicBool,
+    /// A faulty issuer: `requested_mode` is ignored, so a re-issue gets the
+    /// template's mode.
+    ignore_requested_mode: std::sync::atomic::AtomicBool,
     /// A resource each new root session also gets from the operator (a
     /// grant a re-issue carries as signed, T03 §4.9.3).
     operator: Option<serde_json::Value>,
@@ -194,6 +204,10 @@ impl Issuer {
         Arc::new(Self {
             key,
             ring,
+            fail_sign: std::sync::atomic::AtomicBool::new(false),
+            refuse_reissue: std::sync::atomic::AtomicBool::new(false),
+            ignore_not_after: std::sync::atomic::AtomicBool::new(false),
+            ignore_requested_mode: std::sync::atomic::AtomicBool::new(false),
             operator: None,
         })
     }
@@ -207,6 +221,13 @@ impl Issuer {
 
 impl EnvelopeIssuer for Issuer {
     fn issue(&self, req: &IssueRequest<'_>) -> Result<Issued, IssueError> {
+        if req.replaces.is_some()
+            && self
+                .refuse_reissue
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(IssueError::NoTemplate);
+        }
         let unlimited = Budget::default();
         let parent = req.parent.map(|p| ParentFacts {
             envelope: p.envelope,
@@ -220,7 +241,11 @@ impl EnvelopeIssuer for Issuer {
             &req.ctx.rules,
             &EnvelopeRequest {
                 origin: req.origin,
-                requested_mode: req.requested_mode,
+                requested_mode: req.requested_mode.filter(|_| {
+                    !self
+                        .ignore_requested_mode
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                }),
                 posture: &req.ctx.posture,
                 parent,
                 model_routes: &req.ctx.model_routes,
@@ -275,6 +300,11 @@ impl EnvelopeIssuer for Issuer {
         }
         let expires_at = req
             .not_after
+            .filter(|_| {
+                !self
+                    .ignore_not_after
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            })
             .map_or(spec.expires_at, |n| spec.expires_at.min(n));
         let mut envelope: Envelope = serde_json::from_value(json!({
             "id": EnvelopeId::new(), "session": req.session, "issued_to": "harness",
@@ -288,6 +318,32 @@ impl EnvelopeIssuer for Issuer {
             allocation: spec.allocation,
             lendings,
         })
+    }
+
+    fn sign_grants(
+        &self,
+        session: SessionId,
+        approval: andromeda_core::ApprovalId,
+        resources: &[andromeda_core::Resource],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Grant>, IssueError> {
+        if self.fail_sign.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(IssueError::Other("the key is unavailable".into()));
+        }
+        Ok(resources
+            .iter()
+            .map(|r| {
+                let mut g: Grant = serde_json::from_value(json!({
+                    "id": CapabilityId::new(), "resource": r, "issued_to": "harness",
+                    "session": session, "issued_at": now, "expires_at": null,
+                    "confirmation": "never", "budget": null,
+                    "source": {"from": "approval", "approval": approval},
+                    "signature": {"key_id":"pending","sig":"00".repeat(64)}}))
+                .unwrap();
+                g.signature = sign(&self.key, &g).unwrap();
+                g
+            })
+            .collect())
     }
 
     fn verify_envelope(&self, env: &Envelope) -> bool {
@@ -312,6 +368,8 @@ struct Approvals {
     cooldown: std::sync::atomic::AtomicBool,
     /// Sessions the service reported closed, in order.
     closed: Mutex<Vec<SessionId>>,
+    /// Approved for the rest of the session (`scope = session`).
+    session_scoped: Mutex<BTreeSet<andromeda_core::ApprovalId>>,
 }
 
 impl Approvals {
@@ -354,6 +412,10 @@ impl ApprovalPort for Approvals {
         })
     }
 
+    fn for_session(&self, id: andromeda_core::ApprovalId) -> bool {
+        self.session_scoped.lock().unwrap().contains(&id)
+    }
+
     fn view(&self, id: andromeda_core::ApprovalId) -> Option<ApprovalFacts> {
         let asked = self.asked.lock().unwrap();
         let (_, req) = asked.iter().find(|(a, _)| *a == id)?;
@@ -390,6 +452,8 @@ struct Volume {
     paths: Paths,
     /// The posture's kind: `disposable` unless a test needs another.
     posture: &'static str,
+    /// The free space the writer's probe needs to come back (0: any).
+    probe_min_free: u64,
 }
 
 impl Volume {
@@ -406,6 +470,7 @@ impl Volume {
             dir,
             paths,
             posture: "disposable",
+            probe_min_free: 0,
         }
     }
 
@@ -433,7 +498,7 @@ impl Volume {
         let audit_tail = audit.log.head().seq;
         let (ledger_log, ledger) = open_ledger(&self.ledger_dir(), now()).unwrap().into_parts();
         let mut wcfg = WriterConfig::new(self.dir.path().to_owned());
-        wcfg.probe_min_free_bytes = 0;
+        wcfg.probe_min_free_bytes = self.probe_min_free;
         wcfg.max_delay = Duration::from_millis(1);
         wcfg.probe_every = Duration::from_millis(20);
         let writer = Writer::start(
@@ -941,6 +1006,174 @@ async fn an_envelope_that_does_not_verify_closes_the_session_as_corrupt() {
         SessionView::Corrupt { id }
     );
     assert!(k.dirs.is_corrupt(id));
+    k.stop().await;
+}
+
+/// Startup checks a closed log only from its close checkpoint (T03
+/// §4.9.1), so a record changed before it is found when the log is read.
+/// That read handles it as a corrupt open log is handled (§4.3.4): the log
+/// is set aside in place, `session.closed{reason:"corrupt"}` is audited
+/// once, the Web session's link gets an `unknown` source naming it, and
+/// every read answers the `Corrupt` view (never a storage error); a call,
+/// a close and a late taint find no session, as for a log set aside at
+/// startup.
+#[tokio::test]
+async fn a_closed_log_that_fails_its_chain_when_read_is_set_aside() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_9", now()).await.unwrap();
+    k.svc
+        .close(Principal::Harness, web, None, now())
+        .await
+        .unwrap();
+    let log = k.dirs.closed_dir(web).join("events.jsonl");
+    k.stop().await;
+    // One digit of the first record's `prev`: still a record, not the
+    // chain's start.
+    let text = fs_read(&log);
+    std::fs::write(&log, text.replacen(r#""prev":"0"#, r#""prev":"1"#, 1)).unwrap();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert!(!k.dirs.is_corrupt(web), "the start did not walk it");
+    for _ in 0..2 {
+        assert_eq!(
+            k.svc.get(Principal::Operator, web, 5).await.unwrap(),
+            SessionView::Corrupt { id: web }
+        );
+    }
+    assert!(k.dirs.is_corrupt(web));
+    k.writer.flush().await.unwrap();
+    let corrupt: Vec<serde_json::Value> = audit_records(&vol)
+        .into_iter()
+        .filter(|r| r["kind"] == "session.closed" && r["data"]["reason"] == "corrupt")
+        .collect();
+    assert_eq!(corrupt.len(), 1, "{corrupt:?}");
+    assert_eq!(corrupt[0]["session"], json!(web));
+    let call = request(CallId::new(), json!([execute(&["test"], "none")]));
+    assert!(matches!(
+        k.svc.authorize(Principal::Harness, web, call, now()).await,
+        Err(SessionError::NotFound(_))
+    ));
+    assert!(matches!(
+        k.svc.close(Principal::Harness, web, None, now()).await,
+        Err(SessionError::NotFound(_))
+    ));
+    assert!(matches!(
+        k.svc
+            .taint(
+                Principal::Harness,
+                web,
+                vec![web_taint("https://late.test/")],
+                now()
+            )
+            .await,
+        Err(SessionError::NotFound(_))
+    ));
+    let (next, new) = create_ref_at(&k, "web:conv_9", now()).await.unwrap();
+    assert!(new);
+    let n = k.view(next).await;
+    assert_eq!(n.predecessor, Some(web));
+    assert!(
+        n.taint
+            .sources
+            .iter()
+            .any(|s| s.kind == TaintKind::Unknown && s.reference.contains(&web.to_string())),
+        "{:?}",
+        n.taint
+    );
+    k.stop().await;
+}
+
+/// #364 review: three more reads of a closed log changed before its close
+/// checkpoint (so found only when read) find it corrupt, never a wrong
+/// answer: an outcome for one of its calls and the executor's lookup of
+/// its allowed `Execute` find no session, and the start's reconciliation of
+/// a share a closed child still held charges the whole share, not what the
+/// changed log says it used. Each read sets its log aside itself.
+#[tokio::test]
+async fn other_reads_of_a_changed_closed_log_find_it_corrupt() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let mut closed = Vec::new();
+    for _ in 0..2 {
+        let id = k.create(SessionOrigin::Interactive).await.unwrap();
+        let call = CallId::new();
+        let d = k
+            .svc
+            .authorize(
+                Principal::Harness,
+                id,
+                request(call, json!([execute(&["test"], "none")])),
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+        k.svc
+            .close(Principal::Harness, id, None, now())
+            .await
+            .unwrap();
+        closed.push((id, call));
+    }
+    let parent = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(parent)).await.unwrap();
+    k.spend(child, 30).await;
+    k.svc
+        .close(Principal::Harness, child, None, now())
+        .await
+        .unwrap();
+    // A share the child held whose release a crash lost.
+    k.usage
+        .allocate_if(
+            vec![Allocation {
+                child,
+                from: AllocatedFrom::Session(parent),
+                usage: tokens(50),
+            }],
+            now(),
+            |_| true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let before = k.view(parent).await.usage.tokens_out;
+    let logs: Vec<PathBuf> = [closed[0].0, closed[1].0, child]
+        .iter()
+        .map(|id| k.dirs.closed_dir(*id).join("events.jsonl"))
+        .collect();
+    k.stop().await;
+    for log in &logs {
+        let text = fs_read(log);
+        std::fs::write(log, text.replacen(r#""prev":"0"#, r#""prev":"1"#, 1)).unwrap();
+    }
+
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    // The start's reconciliation read the child's log: the whole share.
+    assert!(k.dirs.is_corrupt(child));
+    assert_eq!(k.usage.allocations(), vec![]);
+    assert_eq!(k.view(parent).await.usage.tokens_out, before);
+    // An outcome for a call of the first.
+    let (first, call) = closed[0];
+    assert!(!k.dirs.is_corrupt(first));
+    assert!(matches!(
+        k.svc
+            .record_outcome(
+                Principal::Harness,
+                first,
+                report(call, OutcomeStatus::Succeeded),
+                now()
+            )
+            .await,
+        Err(SessionError::NotFound(_))
+    ));
+    assert!(k.dirs.is_corrupt(first));
+    // The executor's lookup of the second's `Execute`.
+    let (second, call) = closed[1];
+    assert!(!k.dirs.is_corrupt(second));
+    assert_eq!(
+        k.svc.authorized_execute(second, call, now()).await.unwrap(),
+        ExecLookup::NotFound
+    );
+    assert!(k.dirs.is_corrupt(second));
     k.stop().await;
 }
 
@@ -5030,6 +5263,128 @@ async fn maintain_expires_a_session_at_its_reissued_end() {
     k.stop().await;
 }
 
+/// T03 §4.9.3 step 1: a re-issue never extends the session, even when the
+/// issuer ignores `not_after` (T04's fault, not the session's). The kernel
+/// fails closed: the call and the model request get an issuer error, no
+/// `resigned` record or `session.resigned` event is written, and the old
+/// envelope stays; once the issuer honours `not_after`, the next call
+/// re-issues it with the old end.
+#[tokio::test]
+async fn a_reissue_that_would_end_later_is_refused() {
+    let vol = Volume::new();
+    let issuer = Issuer::new(7);
+    let k = vol.run(Arc::clone(&issuer), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let before = k.view(id).await;
+    issuer
+        .ignore_not_after
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    k.ctx.change(|s| s.generation = generation(2));
+    let tests = || request(CallId::new(), json!([execute(&["test"], "none")]));
+    let refused = k
+        .svc
+        .authorize(Principal::Harness, id, tests(), hours(1))
+        .await;
+    assert!(
+        matches!(refused, Err(SessionError::Issue(_))),
+        "{refused:?}"
+    );
+    let bound = Usage {
+        requests: 1,
+        ..Usage::default()
+    };
+    let model = k
+        .svc
+        .model_call(id, &"local".parse().unwrap(), "small", bound, hours(1))
+        .await;
+    assert!(matches!(model, Err(SessionError::Issue(_))), "{model:?}");
+    let after = k.view(id).await;
+    assert_eq!(after.envelope, before.envelope, "the old envelope stays");
+    assert_eq!(after.calls_total, 0);
+    assert!(!after.envelope_current);
+    let log = fs_read(&k.dirs.open_dir(id).join("events.jsonl"));
+    assert!(!log.contains(r#""type":"resigned""#), "{log}");
+    assert_eq!(
+        resigned(&k, &vol, id).await,
+        Vec::<serde_json::Value>::new()
+    );
+
+    issuer
+        .ignore_not_after
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let d = k
+        .svc
+        .authorize(Principal::Harness, id, tests(), hours(1))
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    let reissued = k.view(id).await;
+    assert!(reissued.envelope_current);
+    assert_eq!(reissued.envelope.expires_at, before.envelope.expires_at);
+    assert_eq!(resigned(&k, &vol, id).await.len(), 1);
+    k.stop().await;
+}
+
+/// #364 review: a re-issue never loosens the mode. A session asked
+/// `ask_mutating` (the template's mode is `auto`) re-issued by an issuer
+/// that ignores `requested_mode` gets `auto` back: refused, nothing stored,
+/// the old envelope stays; an issuer that honours it re-issues.
+#[tokio::test]
+async fn a_reissue_that_would_loosen_the_mode_is_refused() {
+    use andromeda_core::PermissionMode;
+    let vol = Volume::new();
+    let issuer = Issuer::new(7);
+    let k = vol.run(Arc::clone(&issuer), SessionConfig::default()).await;
+    let id = full(
+        &k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: Some(PermissionMode::AskMutating),
+                    client_ref: None,
+                },
+                now(),
+            )
+            .await
+            .unwrap()
+            .view,
+    )
+    .id;
+    let before = k.view(id).await;
+    assert_eq!(before.envelope.mode, PermissionMode::AskMutating);
+    issuer
+        .ignore_requested_mode
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    k.ctx.change(|s| s.generation = generation(2));
+    let tests = || request(CallId::new(), json!([execute(&["test"], "none")]));
+    let refused = k
+        .svc
+        .authorize(Principal::Harness, id, tests(), hours(1))
+        .await;
+    assert!(
+        matches!(&refused, Err(SessionError::Issue(e)) if e.contains("looser")),
+        "{refused:?}"
+    );
+    let after = k.view(id).await;
+    assert_eq!(after.envelope, before.envelope, "the old envelope stays");
+    assert_eq!(after.calls_total, 0);
+    assert_eq!(resigned(&k, &vol, id).await.len(), 0);
+    issuer
+        .ignore_requested_mode
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // Decided now (the session asks before changes), under a new envelope.
+    k.svc
+        .authorize(Principal::Harness, id, tests(), hours(1))
+        .await
+        .unwrap();
+    let reissued = k.view(id).await;
+    assert!(reissued.envelope_current);
+    assert_eq!(reissued.envelope.mode, PermissionMode::AskMutating);
+    assert_eq!(resigned(&k, &vol, id).await.len(), 1);
+    k.stop().await;
+}
+
 /// T03 §4.9.3 step 4: when the issuer has no template for the session any
 /// more, the call is refused `envelope_stale` and the session is closed
 /// `resign_failed`, with its descendants; a model call is refused and
@@ -5088,6 +5443,1033 @@ async fn a_session_that_cannot_be_reissued_is_closed() {
         CloseReason::ResignFailed
     );
     k.stop().await;
+}
+
+/// T03-16 (T03 §4.9.2 step ⑨, F04 §3.3): a call approved for the rest of
+/// the session adds what it was offered to the envelope, signed as the
+/// person's (`source = Approval`), by a re-issue (`approval_grants`), after
+/// the call is on record; the same resource is then allowed without
+/// asking, another one still asks, and the grant outlives a later
+/// re-issue. An approval for the call only adds nothing.
+#[tokio::test]
+async fn an_approval_for_the_session_adds_its_grants() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, now());
+    let host = |h: &str| request(CallId::new(), json!([network(h)]));
+    let call = CallId::new();
+    let first = ask(request(call, json!([network("api.example.com")])))
+        .await
+        .unwrap();
+    assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
+    let approval = first.approval.unwrap();
+    let offered = k.approvals.asked.lock().unwrap()[0]
+        .1
+        .subject
+        .offered_grants
+        .clone();
+    assert_eq!(offered.len(), 1, "{offered:?}");
+    k.approvals.decide(approval, ApprovalStatus::Approved);
+    k.approvals.session_scoped.lock().unwrap().insert(approval);
+    let before = k.view(id).await;
+    let allowed = ask(request(call, json!([network("api.example.com")])))
+        .await
+        .unwrap();
+    assert_eq!(allowed.effect, Effect::Allow, "{:?}", allowed.reasons);
+    assert_eq!(*k.approvals.consumed.lock().unwrap(), [approval]);
+    let after = k.view(id).await;
+    let added: Vec<&Grant> = after
+        .envelope
+        .grants
+        .iter()
+        .filter(|g| g.source == andromeda_core::GrantSource::Approval { approval })
+        .collect();
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].resource, offered[0]);
+    assert_eq!(
+        after.envelope.grants.len(),
+        before.envelope.grants.len() + 1
+    );
+    assert_ne!(after.envelope.id, before.envelope.id);
+    let log = fs_read(&k.dirs.open_dir(id).join("events.jsonl"));
+    assert!(
+        log.contains(r#""type":"resigned","reason":"approval_grants""#),
+        "{log}"
+    );
+    // The call record comes first, naming the approval and its grants.
+    let call_at = log.find(r#""used_approval""#).unwrap();
+    assert!(call_at < log.find(r#""approval_grants""#).unwrap());
+    assert_eq!(
+        resigned(&k, &vol, id).await[0]["data"]["reason"],
+        "approval_grants"
+    );
+
+    // The same host again: allowed, not asked; another host still asks.
+    assert_eq!(
+        ask(host("api.example.com")).await.unwrap().effect,
+        Effect::Allow
+    );
+    assert_eq!(k.approvals.asked(), 1);
+    assert_eq!(
+        ask(host("b.example.com")).await.unwrap().effect,
+        Effect::Ask
+    );
+
+    // For the call only: nothing is added, the next call asks again.
+    let once = CallId::new();
+    let asked = ask(request(once, json!([network("c.example.com")])))
+        .await
+        .unwrap();
+    k.approvals
+        .decide(asked.approval.unwrap(), ApprovalStatus::Approved);
+    let grants = k.view(id).await.envelope.grants.len();
+    assert_eq!(
+        ask(request(once, json!([network("c.example.com")])))
+            .await
+            .unwrap()
+            .effect,
+        Effect::Allow
+    );
+    assert_eq!(k.view(id).await.envelope.grants.len(), grants);
+    assert_eq!(
+        ask(host("c.example.com")).await.unwrap().effect,
+        Effect::Ask
+    );
+
+    // A new generation: the person's grant is carried, as signed.
+    k.ctx.change(|s| s.generation = generation(2));
+    assert_eq!(
+        ask(host("api.example.com")).await.unwrap().effect,
+        Effect::Allow
+    );
+    let kept = k.view(id).await;
+    assert_eq!(kept.envelope.generation, generation(2));
+    assert!(kept.envelope.grants.contains(added[0]));
+    k.stop().await;
+}
+
+/// The grants of the person's approvals in `v`'s envelope.
+fn person_grants(v: &andromeda_runtime::sessions::FullView) -> usize {
+    v.envelope
+        .grants
+        .iter()
+        .filter(|g| matches!(g.source, andromeda_core::GrantSource::Approval { .. }))
+        .count()
+}
+
+/// Ask for `host` under `call`, approve it for the rest of the session,
+/// and ask again: allowed. The approval.
+async fn approve_for_session(
+    k: &Kernel,
+    id: SessionId,
+    call: CallId,
+    host: &str,
+) -> andromeda_core::ApprovalId {
+    let req = request(call, json!([network(host)]));
+    let asked = k
+        .svc
+        .authorize(Principal::Harness, id, req.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(asked.effect, Effect::Ask, "{:?}", asked.reasons);
+    let approval = asked.approval.unwrap();
+    k.approvals.decide(approval, ApprovalStatus::Approved);
+    k.approvals.session_scoped.lock().unwrap().insert(approval);
+    let allowed = k
+        .svc
+        .authorize(Principal::Harness, id, req, now())
+        .await
+        .unwrap();
+    assert_eq!(allowed.effect, Effect::Allow, "{:?}", allowed.reasons);
+    approval
+}
+
+/// Review of #309: the start runs under the posture placeholder (until
+/// step 7, T04 §4.2). An approval used before the stop whose grants were
+/// not added is marked used at start, but its grants are not added under
+/// a context the envelope was not issued in: that re-issue would narrow
+/// the session's mode for good, and fold a posture change into an
+/// `approval_grants` re-issue. The session's next call adds them, under
+/// the posture then.
+#[tokio::test]
+async fn grants_owed_at_start_are_added_under_the_sessions_own_posture() {
+    let mut vol = Volume::new();
+    let issuer = Issuer::new(7);
+    issuer
+        .fail_sign
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let k = vol.run(issuer, SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let call = CallId::new();
+    let approval = approve_for_session(&k, id, call, "api.example.com").await;
+    assert_eq!(*k.approvals.consumed.lock().unwrap(), []);
+    assert_eq!(person_grants(&k.view(id).await), 0);
+    k.stop().await;
+
+    // The start's placeholder: not the posture the session runs in.
+    vol.posture = "personal";
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let settled = k
+        .svc
+        .settle_approvals(vec![(approval, id, call)], now())
+        .await
+        .unwrap();
+    assert_eq!(settled, 1);
+    assert_eq!(*k.approvals.consumed.lock().unwrap(), [approval]);
+    let v = k.view(id).await;
+    assert_eq!(person_grants(&v), 0, "not added under the placeholder");
+    assert_eq!(v.mode, andromeda_core::PermissionMode::Auto);
+    assert_eq!(
+        resigned(&k, &vol, id).await,
+        Vec::<serde_json::Value>::new()
+    );
+
+    // Step 7 finds the posture the session was issued under.
+    k.ctx.change(|s| set_posture(s, "disposable"));
+    let d = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), json!([network("api.example.com")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    assert_eq!(k.approvals.asked(), 0, "not asked again");
+    let v = k.view(id).await;
+    assert_eq!(person_grants(&v), 1);
+    assert_eq!(v.mode, andromeda_core::PermissionMode::Auto);
+    let audit = resigned(&k, &vol, id).await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["data"]["reason"], "approval_grants");
+    k.stop().await;
+}
+
+/// Review of #309: when the re-issue that would add a session approval's
+/// grants is refused, the approval is marked used (it allowed its call),
+/// and the grants stay owed by the call's record, not dropped: a later
+/// call adds them.
+#[tokio::test]
+async fn grants_a_refused_reissue_did_not_add_stay_owed() {
+    let vol = Volume::new();
+    let issuer = Issuer::new(7);
+    let k = vol.run(Arc::clone(&issuer), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    issuer
+        .refuse_reissue
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let approval = approve_for_session(&k, id, CallId::new(), "api.example.com").await;
+    assert_eq!(*k.approvals.consumed.lock().unwrap(), [approval]);
+    assert_eq!(person_grants(&k.view(id).await), 0);
+    issuer
+        .refuse_reissue
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let d = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), json!([network("api.example.com")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    assert_eq!(k.approvals.asked(), 1);
+    assert_eq!(person_grants(&k.view(id).await), 1);
+    k.stop().await;
+}
+
+/// Review of #309, a known limit accepted for v0.2.0 (the coordinator,
+/// 2026-12-06; T03 §4.9.2 现状): adding a session approval's grants
+/// re-issues the envelope, and every approval's digest names the envelope
+/// (F04 §5.3). Another approval of the same session, asked before it, is
+/// stale after it: its call is asked again with a new item
+/// (`approval_stale`).
+#[tokio::test]
+async fn a_session_approval_makes_the_sessions_other_approvals_stale() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let ask = |call, host: &str| {
+        k.svc.authorize(
+            Principal::Harness,
+            id,
+            request(call, json!([network(host)])),
+            now(),
+        )
+    };
+    let (a, b) = (CallId::new(), CallId::new());
+    let first_a = ask(a, "a.example.com").await.unwrap().approval.unwrap();
+    let first_b = ask(b, "b.example.com").await.unwrap().approval.unwrap();
+    k.approvals.decide(first_a, ApprovalStatus::Approved);
+    k.approvals.session_scoped.lock().unwrap().insert(first_a);
+    k.approvals.decide(first_b, ApprovalStatus::Approved);
+    assert_eq!(ask(a, "a.example.com").await.unwrap().effect, Effect::Allow);
+    assert_eq!(resigned(&k, &vol, id).await.len(), 1);
+    let again = ask(b, "b.example.com").await.unwrap();
+    assert_eq!(again.effect, Effect::Ask, "{:?}", again.reasons);
+    assert!(
+        codes(&again).contains(&"approval_stale".to_owned()),
+        "{:?}",
+        codes(&again)
+    );
+    assert_ne!(again.approval, Some(first_b));
+    assert_eq!(k.approvals.asked(), 3);
+    k.stop().await;
+}
+
+/// What `approval_stale` says when a session approval, not the call,
+/// made an approval stale (T03 §4.9.2): the exported, stable message that
+/// `gate pre` matches, so this test pins the same value.
+use andromeda_runtime::sessions::GRANTS_CHANGED;
+/// What it says otherwise (T02).
+const CALL_CHANGED: &str = "the call changed since it was approved";
+
+/// The messages of a decision's `approval_stale` reasons.
+fn stale_messages(d: &andromeda_core::Decision) -> Vec<String> {
+    d.reasons
+        .iter()
+        .filter(|r| r.code == "approval_stale")
+        .map(|r| r.message.clone())
+        .collect()
+}
+
+/// The coordinator's condition for accepting the limit above for v0.2.0
+/// (2026-12-06, T03 §4.9.2): the item asked again says why. A call asked
+/// before another call's approval for the session was used, and sent
+/// again unchanged, is asked again with `approval_stale` saying another
+/// approval in this session changed the session's grants: in its
+/// decision and in the new item's details (F04 §5.1), whether its own
+/// approval was approved or still pending. Approved, the new item allows
+/// the call.
+#[tokio::test]
+async fn an_approval_a_session_approval_made_stale_is_asked_again_saying_why() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let ask = |call, host: &str| {
+        k.svc.authorize(
+            Principal::Harness,
+            id,
+            request(call, json!([network(host)])),
+            now(),
+        )
+    };
+    // One approved for the session; one approved once and one still
+    // pending, both asked before the first is used.
+    let (granting, approved, pending) = (CallId::new(), CallId::new(), CallId::new());
+    let for_session = ask(granting, "a.example.com")
+        .await
+        .unwrap()
+        .approval
+        .unwrap();
+    let first_approved = ask(approved, "b.example.com")
+        .await
+        .unwrap()
+        .approval
+        .unwrap();
+    let first_pending = ask(pending, "c.example.com")
+        .await
+        .unwrap()
+        .approval
+        .unwrap();
+    k.approvals.decide(for_session, ApprovalStatus::Approved);
+    k.approvals
+        .session_scoped
+        .lock()
+        .unwrap()
+        .insert(for_session);
+    k.approvals.decide(first_approved, ApprovalStatus::Approved);
+    assert_eq!(
+        ask(granting, "a.example.com").await.unwrap().effect,
+        Effect::Allow
+    );
+    let audit = resigned(&k, &vol, id).await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["data"]["reason"], "approval_grants");
+
+    for (call, host, first) in [
+        (approved, "b.example.com", first_approved),
+        (pending, "c.example.com", first_pending),
+    ] {
+        let again = ask(call, host).await.unwrap();
+        assert_eq!(again.effect, Effect::Ask, "{:?}", again.reasons);
+        assert_eq!(stale_messages(&again), [GRANTS_CHANGED]);
+        let item = again.approval.unwrap();
+        assert_ne!(item, first);
+        let asked = k.approvals.asked.lock().unwrap();
+        let (last, req) = asked.last().unwrap();
+        assert_eq!(*last, item);
+        assert_eq!(req.call, call);
+        assert_eq!(req.details.reasons, again.reasons);
+        assert!(
+            req.details
+                .reasons
+                .iter()
+                .any(|r| r.code == "approval_stale" && r.message == GRANTS_CHANGED),
+            "{:?}",
+            req.details.reasons
+        );
+    }
+    assert_eq!(k.approvals.asked(), 5);
+
+    let item = ask(approved, "b.example.com")
+        .await
+        .unwrap()
+        .approval
+        .unwrap();
+    k.approvals.decide(item, ApprovalStatus::Approved);
+    let d = ask(approved, "b.example.com").await.unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    k.stop().await;
+}
+
+/// The other side: `approval_stale` says the call changed when it did,
+/// even after a session approval's grants were added, and when a
+/// generation change re-issued the envelope after them.
+#[tokio::test]
+async fn an_approval_stale_for_another_reason_says_the_call_changed() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let ask = |call, host: &str| {
+        k.svc.authorize(
+            Principal::Harness,
+            id,
+            request(call, json!([network(host)])),
+            now(),
+        )
+    };
+    // One for the session, and two asked before it is used.
+    let (grants, changed, regenerated) = (CallId::new(), CallId::new(), CallId::new());
+    let for_session = ask(grants, "a.example.com")
+        .await
+        .unwrap()
+        .approval
+        .unwrap();
+    let first = ask(changed, "b.example.com")
+        .await
+        .unwrap()
+        .approval
+        .unwrap();
+    let other = ask(regenerated, "c.example.com")
+        .await
+        .unwrap()
+        .approval
+        .unwrap();
+    k.approvals.decide(for_session, ApprovalStatus::Approved);
+    k.approvals
+        .session_scoped
+        .lock()
+        .unwrap()
+        .insert(for_session);
+    k.approvals.decide(first, ApprovalStatus::Approved);
+    k.approvals.decide(other, ApprovalStatus::Approved);
+    assert_eq!(
+        ask(grants, "a.example.com").await.unwrap().effect,
+        Effect::Allow
+    );
+    assert_eq!(resigned(&k, &vol, id).await.len(), 1);
+
+    // The same call, another host.
+    let d = ask(changed, "d.example.com").await.unwrap();
+    assert_eq!(d.effect, Effect::Ask, "{:?}", d.reasons);
+    assert_eq!(stale_messages(&d), [CALL_CHANGED]);
+
+    // Unchanged, but the generation changed after the grants were added.
+    k.ctx.change(|s| s.generation = generation(2));
+    let d = ask(regenerated, "c.example.com").await.unwrap();
+    assert_eq!(d.effect, Effect::Ask, "{:?}", d.reasons);
+    let audit = resigned(&k, &vol, id).await;
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[1]["data"]["reason"], "generation");
+    assert_eq!(stale_messages(&d), [CALL_CHANGED]);
+    {
+        let asked = k.approvals.asked.lock().unwrap();
+        assert_eq!(asked.last().unwrap().1.details.reasons, d.reasons);
+    }
+    k.stop().await;
+}
+
+/// Review of #309 (#205): a Web session's successor inherits its taint,
+/// never its grants. An untainted Web root gets a person's grant for the
+/// session and expires; the session continuing it under the same
+/// reference has none, and the host is asked again.
+#[tokio::test]
+async fn a_web_sessions_successor_has_none_of_its_grants() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (web, _) = create_ref_at(&k, "web:conv_9", now()).await.unwrap();
+    approve_for_session(&k, web, CallId::new(), "api.example.com").await;
+    assert_eq!(person_grants(&k.view(web).await), 1);
+    assert_eq!(k.view(web).await.taint.sources, []);
+    let report = k.svc.maintain(hours(13)).await.unwrap();
+    assert!(report.expired.contains(&web), "{report:?}");
+    let (next, new) = create_ref_at(&k, "web:conv_9", hours(13)).await.unwrap();
+    assert!(new);
+    let v = k.view(next).await;
+    assert_eq!(v.predecessor, Some(web));
+    assert_eq!(person_grants(&v), 0, "{:?}", v.envelope.grants);
+    let d = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            next,
+            request(CallId::new(), json!([network("api.example.com")])),
+            hours(13),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Ask, "{:?}", d.reasons);
+    k.stop().await;
+}
+
+/// T03-16, at start: an approval that allowed its call but was never
+/// marked used (the kernel stopped, or the grants could not be signed) is
+/// finished from the call's record: the grants it gave for the session
+/// added once, then marked used. An approval the record does not name for
+/// that call, or a call it did not allow, is left alone.
+#[tokio::test]
+async fn an_approval_used_before_a_stop_is_settled_at_start() {
+    let vol = Volume::new();
+    let issuer = Issuer::new(7);
+    issuer
+        .fail_sign
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let k = vol.run(issuer, SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let call = CallId::new();
+    let req = request(call, json!([network("api.example.com")]));
+    let asked = k
+        .svc
+        .authorize(Principal::Harness, id, req.clone(), now())
+        .await
+        .unwrap();
+    let approval = asked.approval.unwrap();
+    k.approvals.decide(approval, ApprovalStatus::Approved);
+    k.approvals.session_scoped.lock().unwrap().insert(approval);
+    let allowed = k
+        .svc
+        .authorize(Principal::Harness, id, req, now())
+        .await
+        .unwrap();
+    assert_eq!(allowed.effect, Effect::Allow);
+    // Not signed: not added, and not marked used.
+    assert_eq!(*k.approvals.consumed.lock().unwrap(), []);
+    let person = |v: &andromeda_runtime::sessions::FullView| {
+        v.envelope
+            .grants
+            .iter()
+            .filter(|g| matches!(g.source, andromeda_core::GrantSource::Approval { .. }))
+            .count()
+    };
+    assert_eq!(person(&k.view(id).await), 0);
+    k.stop().await;
+
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let other = andromeda_core::ApprovalId::new();
+    let settled = k
+        .svc
+        .settle_approvals(
+            vec![
+                (other, id, call),
+                (approval, id, CallId::new()),
+                (approval, id, call),
+            ],
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled, 1);
+    assert_eq!(*k.approvals.consumed.lock().unwrap(), [approval]);
+    assert_eq!(person(&k.view(id).await), 1);
+    // Again (the mark was lost too): the grants are not added twice.
+    k.svc
+        .settle_approvals(vec![(approval, id, call)], now())
+        .await
+        .unwrap();
+    assert_eq!(person(&k.view(id).await), 1);
+    k.stop().await;
+}
+
+/// A grandparent, its subagent and that one's subagent.
+async fn three_generations(k: &Kernel) -> [SessionId; 3] {
+    let g = k.create(SessionOrigin::Interactive).await.unwrap();
+    let p = k.create(sub(g)).await.unwrap();
+    let c = k.create(sub(p)).await.unwrap();
+    [g, p, c]
+}
+
+/// Whether each of `ids` holds a source with `reference`.
+async fn holds(k: &Kernel, ids: &[SessionId], reference: &str) -> Vec<bool> {
+    let mut out = Vec::new();
+    for id in ids {
+        out.push(
+            k.view(*id)
+                .await
+                .taint
+                .sources
+                .iter()
+                .any(|s| s.reference == reference),
+        );
+    }
+    out
+}
+
+/// T03-12: a taint and its propagation to every open ancestor are one
+/// transaction. Whichever of its six record writes fails, none of the
+/// three sessions keeps the source; once the writer recovers, the next
+/// report reaches all three.
+#[tokio::test]
+async fn a_taint_reaches_all_its_ancestors_or_none() {
+    for k_th in 1..=6 {
+        let vol = Volume::new();
+        let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+        let chain = three_generations(&k).await;
+        k.writer
+            .faults()
+            .fail_write_in
+            .store(k_th, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            k.svc
+                .taint(
+                    Principal::Harness,
+                    chain[2],
+                    vec![web("https://lost.test/")],
+                    now()
+                )
+                .await
+                .is_err(),
+            "write {k_th}"
+        );
+        let mut tries = 0;
+        let ack = loop {
+            match k
+                .svc
+                .taint(
+                    Principal::Harness,
+                    chain[2],
+                    vec![web("https://kept.test/")],
+                    now(),
+                )
+                .await
+            {
+                Ok(ack) => break ack,
+                Err(SessionError::Store(_)) if tries < 250 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("the writer did not recover: {e}"),
+            }
+        };
+        assert_eq!(ack.propagated_to, [chain[1], chain[0]]);
+        assert_eq!(
+            holds(&k, &chain, "https://lost.test/").await,
+            [false; 3],
+            "write {k_th}"
+        );
+        assert_eq!(holds(&k, &chain, "https://kept.test/").await, [true; 3]);
+        k.stop().await;
+    }
+}
+
+/// T03-12: killed after any of the propagation's six record writes, the
+/// kernel restarts with a prefix of them, written highest ancestor first:
+/// a session never keeps a source one of its ancestors lost. (A session
+/// record kept without its audit record is dropped at start, T03 §4.9.1.)
+#[tokio::test]
+async fn a_kill_never_leaves_a_taint_below_an_untainted_ancestor() {
+    // Records: grandparent, parent, child, each its audit line first.
+    let kept = [
+        [false, false, false],
+        [true, false, false],
+        [true, false, false],
+        [true, true, false],
+        [true, true, false],
+        [true, true, true],
+    ];
+    for (k_th, want) in (1..=6).zip(kept) {
+        let vol = Volume::new();
+        let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+        let chain = three_generations(&k).await;
+        k.writer
+            .faults()
+            .kill_after_writes
+            .store(k_th, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            k.svc
+                .taint(
+                    Principal::Harness,
+                    chain[2],
+                    vec![web("https://read.test/")],
+                    now()
+                )
+                .await
+                .is_err()
+        );
+        // Killed: nothing is stopped cleanly.
+        drop(k);
+        let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+        assert_eq!(
+            holds(&k, &chain, "https://read.test/").await,
+            want,
+            "killed after write {k_th}"
+        );
+        k.stop().await;
+    }
+}
+
+/// Report `reference` on `id` until the writer is back; the ack.
+async fn taint_when_back(k: &Kernel, id: SessionId, reference: &str) -> TaintAck {
+    let mut tries = 0;
+    loop {
+        match k
+            .svc
+            .taint(Principal::Harness, id, vec![web(reference)], now())
+            .await
+        {
+            Ok(ack) => return ack,
+            Err(SessionError::Store(_)) if tries < 250 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("the writer did not recover: {e}"),
+        }
+    }
+}
+
+/// A root and its subagent, closed.
+async fn closed_child(k: &Kernel) -> [SessionId; 2] {
+    let root = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(root)).await.unwrap();
+    k.svc
+        .close(Principal::Harness, child, None, now())
+        .await
+        .unwrap();
+    assert_eq!(k.view(child).await.state, "closed");
+    [root, child]
+}
+
+/// Review of #310 (T03 §4.7.2): a late taint of a closed subagent is one
+/// transaction with its open ancestors too, its closed log written last.
+/// Whichever of the four record writes fails, neither keeps the source,
+/// and once the writer recovers the next report reaches both; killed
+/// after any of them, a restart never finds the closed subagent with a
+/// source its open parent lost.
+#[tokio::test]
+async fn a_late_taint_of_a_closed_session_reaches_its_ancestors_or_none() {
+    for k_th in 1..=4 {
+        let vol = Volume::new();
+        let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+        let pair = closed_child(&k).await;
+        k.writer
+            .faults()
+            .fail_write_in
+            .store(k_th, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            k.svc
+                .taint(
+                    Principal::Harness,
+                    pair[1],
+                    vec![web("https://lost.test/")],
+                    now()
+                )
+                .await
+                .is_err(),
+            "write {k_th}"
+        );
+        let ack = taint_when_back(&k, pair[1], "https://kept.test/").await;
+        assert_eq!(ack.propagated_to, [pair[0]]);
+        assert_eq!(
+            holds(&k, &pair, "https://lost.test/").await,
+            [false; 2],
+            "write {k_th}"
+        );
+        assert_eq!(holds(&k, &pair, "https://kept.test/").await, [true; 2]);
+        k.stop().await;
+    }
+    // Records: the root, then the closed subagent, each its audit line first.
+    let kept = [[false, false], [true, false], [true, false], [true, true]];
+    for (k_th, want) in (1..=4).zip(kept) {
+        let vol = Volume::new();
+        let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+        let pair = closed_child(&k).await;
+        k.writer
+            .faults()
+            .kill_after_writes
+            .store(k_th, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            k.svc
+                .taint(
+                    Principal::Harness,
+                    pair[1],
+                    vec![web("https://read.test/")],
+                    now()
+                )
+                .await
+                .is_err()
+        );
+        drop(k);
+        let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+        assert_eq!(
+            holds(&k, &pair, "https://read.test/").await,
+            want,
+            "killed after write {k_th}"
+        );
+        k.stop().await;
+    }
+}
+
+/// T03-12 (T03 §4.9.2): an allow written `Batched` and answered, then lost
+/// with the audit record it follows when the next sync fails, is not
+/// replayed from memory: once the writer is back, the same call is decided
+/// again and written again.
+#[tokio::test]
+async fn a_batched_allow_lost_to_a_writer_failure_is_decided_again() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let call = CallId::new();
+    let req = request(call, json!([execute(&["test"], "none")]));
+    let epoch = k.writer.epoch();
+    k.writer
+        .faults()
+        .fail_sync
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = k
+        .svc
+        .authorize(Principal::Harness, id, req.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(first.effect, Effect::Allow, "{:?}", first.reasons);
+    // The batch's sync fails (within the writer's max_delay, or for this
+    // flush). The flush goes through the writer thread, so it answers only
+    // once the failure has cut the logs (the epoch moves before that).
+    assert!(k.writer.flush().await.is_err(), "the sync did not fail");
+    assert!(k.writer.epoch() > epoch);
+    let log = k.dirs.open_dir(id).join("events.jsonl");
+    assert!(
+        !fs_read(&log).contains(&call.to_string()),
+        "the allow is gone with its audit record"
+    );
+    let mut tries = 0;
+    let again = loop {
+        match k
+            .svc
+            .authorize(Principal::Harness, id, req.clone(), now())
+            .await
+        {
+            Ok(d) => break d,
+            Err(SessionError::Store(_)) if tries < 250 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("the writer did not recover: {e}"),
+        }
+    };
+    assert_eq!(again.effect, Effect::Allow);
+    k.writer.flush().await.unwrap();
+    assert!(fs_read(&log).contains(&call.to_string()), "decided again");
+    let decided = audit_records(&vol)
+        .into_iter()
+        .filter(|r| r["kind"] == "call.authorized" && r["call"] == json!(call))
+        .count();
+    assert_eq!(decided, 1, "the lost record is not on disk, the new one is");
+    k.stop().await;
+}
+
+/// T03-12 (T03 §6, concurrency): eight calls at once on one session whose
+/// envelope allows three uses: exactly three are allowed, the rest refused
+/// for the budget; the session lock decides them one at a time.
+#[tokio::test]
+async fn concurrent_calls_never_overspend_a_session() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    k.ctx.change(|s| {
+        s.rules = Arc::new(rules_edited(|name, text| {
+            if name == "40-templates.toml" {
+                text.replacen("budget = { uses = 20000,", "budget = { uses = 3,", 1)
+            } else {
+                text
+            }
+        }));
+    });
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    assert_eq!(k.view(id).await.budget.uses, Some(3));
+    let calls: Vec<_> = (0..8)
+        .map(|_| {
+            let svc = k.svc.clone();
+            tokio::spawn(async move {
+                svc.authorize(
+                    Principal::Harness,
+                    id,
+                    request(CallId::new(), json!([execute(&["test"], "none")])),
+                    now(),
+                )
+                .await
+                .unwrap()
+            })
+        })
+        .collect();
+    let mut allowed = 0;
+    for call in calls {
+        let d = call.await.unwrap();
+        match d.effect {
+            Effect::Allow => allowed += 1,
+            _ => assert!(codes(&d).contains(&"budget_exhausted".to_owned()), "{d:?}"),
+        }
+    }
+    assert_eq!(allowed, 3);
+    assert_eq!(k.view(id).await.usage.uses, 3);
+    k.stop().await;
+}
+
+/// T03-12 (T03 §6, concurrency): 64 sessions created, decided and tainted
+/// at once: the audit log's sequence numbers have no gap and no repeat,
+/// and so does every session's log.
+#[tokio::test]
+async fn sixty_four_concurrent_sessions_leave_gapless_logs() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let runs: Vec<_> = (0..64)
+        .map(|i| {
+            let svc = k.svc.clone();
+            tokio::spawn(async move {
+                let created = svc
+                    .create(
+                        Principal::Harness,
+                        CreateSession {
+                            origin: SessionOrigin::Interactive,
+                            requested_mode: None,
+                            client_ref: None,
+                        },
+                        now(),
+                    )
+                    .await
+                    .unwrap();
+                let id = full(&created.view).id;
+                for _ in 0..2 {
+                    svc.authorize(
+                        Principal::Harness,
+                        id,
+                        request(CallId::new(), json!([execute(&["test"], "none")])),
+                        now(),
+                    )
+                    .await
+                    .unwrap();
+                }
+                svc.taint(
+                    Principal::Harness,
+                    id,
+                    vec![web(&format!("https://{i}.test/"))],
+                    now(),
+                )
+                .await
+                .unwrap();
+                id
+            })
+        })
+        .collect();
+    let mut ids = Vec::new();
+    for run in runs {
+        ids.push(run.await.unwrap());
+    }
+    k.writer.flush().await.unwrap();
+    let mut seqs: Vec<u64> = audit_records(&vol)
+        .iter()
+        .map(|r| r["seq"].as_u64().unwrap())
+        .collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs.len(), 64 * 4, "created, two calls, tainted");
+    assert!(
+        seqs.windows(2).all(|w| w[1] == w[0] + 1),
+        "a gap or a repeat"
+    );
+    for id in ids {
+        let log = fs_read(&k.dirs.open_dir(id).join("events.jsonl"));
+        let seqs: Vec<u64> = log
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["seq"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(seqs, (1..=4).collect::<Vec<_>>(), "{id}");
+    }
+    k.stop().await;
+}
+
+/// T03-12 (T03 §6, concurrency): while the writer is failed (and the disk
+/// stays full, so it does not come back), every request that writes is
+/// refused (503) and reading a session still works.
+#[tokio::test]
+async fn a_failed_writer_refuses_writes_and_still_answers_reads() {
+    let vol = Volume {
+        probe_min_free: 1,
+        ..Volume::new()
+    };
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let faults = k.writer.faults();
+    faults
+        .disk_full
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    faults
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let store = |r: Result<(), SessionError>| matches!(r, Err(SessionError::Store(_)));
+    assert!(store(
+        k.svc
+            .taint(Principal::Harness, id, vec![web("https://a.test/")], now())
+            .await
+            .map(|_| ())
+    ));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(store(
+        k.svc
+            .taint(Principal::Harness, id, vec![web("https://b.test/")], now())
+            .await
+            .map(|_| ())
+    ));
+    assert!(store(
+        k.svc
+            .authorize(
+                Principal::Harness,
+                id,
+                request(CallId::new(), json!([execute(&["test"], "none")])),
+                now(),
+            )
+            .await
+            .map(|_| ())
+    ));
+    assert!(store(
+        k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: None,
+                    client_ref: None,
+                },
+                now(),
+            )
+            .await
+            .map(|_| ())
+    ));
+    assert!(store(
+        k.svc
+            .close(Principal::Harness, id, None, now())
+            .await
+            .map(|_| ())
+    ));
+    let view = k.view(id).await;
+    assert_eq!(view.state, "open");
+    assert_eq!(view.taint.sources.len(), 0);
 }
 
 /// One `judge_change` with fresh facts for `c` on base generation `base`.
@@ -5284,5 +6666,385 @@ async fn a_change_is_judged_through_the_proposing_session() {
             Err(SessionError::NotFound(_))
         ));
     }
+    k.stop().await;
+}
+
+// The cold path (T03 §4.7.2, T03-12): calls older than the 1024 a session
+// keeps in memory are read from its log.
+
+/// `cargo test` with no network: allowed, an `Execute` the executor can run.
+fn run_tests_call() -> CallRequest {
+    request(CallId::new(), json!([execute(&["test"], "none")]))
+}
+
+/// `n` allowed calls on `id`, so as many older ones leave the window.
+async fn fill(k: &Kernel, id: SessionId, n: usize) {
+    for _ in 0..n {
+        let d = k
+            .svc
+            .authorize(Principal::Harness, id, run_tests_call(), now())
+            .await
+            .unwrap();
+        assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    }
+}
+
+/// A session whose first call (returned with its decision) is older than
+/// the window.
+async fn past_the_window(k: &Kernel) -> (SessionId, CallRequest, andromeda_core::Decision) {
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let old = run_tests_call();
+    let decided = k
+        .svc
+        .authorize(Principal::Harness, id, old.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(decided.effect, Effect::Allow, "{:?}", decided.reasons);
+    fill(k, id, andromeda_runtime::sessions::RECENT_CALLS).await;
+    let state = k.svc.state_in_memory(id).await.unwrap();
+    assert!(state.recent.get(old.call).is_none());
+    assert!(state.recent.is_older(old.call));
+    (id, old, decided)
+}
+
+fn session_records(k: &Kernel, id: SessionId, kind: &str) -> usize {
+    fs_read(&k.dirs.open_dir(id).join("events.jsonl"))
+        .lines()
+        .filter(|l| l.contains(&format!(r#""rec":{{"type":"{kind}""#)))
+        .count()
+}
+
+/// An outcome for a call 1025 calls back is found on disk and recorded
+/// once: the same report again (also after a restart) gets the same
+/// answer without a second record, a different one is a conflict. The
+/// executor finds the call there too and may start it once.
+#[tokio::test]
+async fn an_outcome_past_the_window_is_recorded_once() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (id, old, _) = past_the_window(&k).await;
+    let outcome = |r: OutcomeReport| k.svc.record_outcome(Principal::Harness, id, r, now());
+    let ack = outcome(report(old.call, OutcomeStatus::Succeeded))
+        .await
+        .unwrap();
+    assert!(ack.recorded && ack.authorized, "{ack:?}");
+    assert_eq!(
+        outcome(report(old.call, OutcomeStatus::Succeeded))
+            .await
+            .unwrap(),
+        ack
+    );
+    assert!(matches!(
+        outcome(report(old.call, OutcomeStatus::Failed)).await,
+        Err(SessionError::OutcomeConflict(_))
+    ));
+    match k.svc.authorized_execute(id, old.call, now()).await.unwrap() {
+        ExecLookup::Found(found) => assert_eq!(found.consumed_by, None),
+        other => panic!("{other:?}"),
+    }
+    let start = |exec: &str| k.svc.consume_execute(id, old.call, exec.into(), now());
+    assert!(start("exec-1").await.unwrap());
+    assert!(!start("exec-2").await.unwrap(), "started at most once");
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let ack_again = k
+        .svc
+        .record_outcome(
+            Principal::Harness,
+            id,
+            report(old.call, OutcomeStatus::Succeeded),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ack_again, ack);
+    assert!(
+        !k.svc
+            .consume_execute(id, old.call, "exec-3".into(), now())
+            .await
+            .unwrap()
+    );
+    assert_eq!(session_records(&k, id, "outcome"), 1);
+    assert_eq!(session_records(&k, id, "executed"), 1);
+    k.stop().await;
+}
+
+/// A call the session never had is still `CallNotFound` (and unknown to
+/// the executor), answered from memory without reading the log: with a
+/// byte of an early record changed in place, the unknown call does not
+/// notice, while the older call's cold path does and sets the session
+/// aside as a load does (the `Corrupt` view, audited), never a 503.
+#[tokio::test]
+async fn a_call_that_never_was_is_not_found_without_reading_the_log() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (id, old, _) = past_the_window(&k).await;
+    // One hex digit of the first record's `prev`, in place (the writer
+    // holds the file).
+    let log = k.dirs.open_dir(id).join("events.jsonl");
+    let at = fs_read(&log).find(r#""prev":"0"#).unwrap() + r#""prev":""#.len();
+    {
+        use std::io::{Seek as _, SeekFrom, Write as _};
+        let mut file = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
+        file.seek(SeekFrom::Start(at as u64)).unwrap();
+        file.write_all(b"1").unwrap();
+    }
+    let never = CallId::new();
+    assert!(matches!(
+        k.svc
+            .record_outcome(Principal::Harness, id, report(never, OutcomeStatus::Succeeded), now())
+            .await,
+        Err(SessionError::CallNotFound(c)) if c == never
+    ));
+    assert_eq!(
+        k.svc.authorized_execute(id, never, now()).await.unwrap(),
+        ExecLookup::NotFound
+    );
+    assert!(matches!(
+        k.svc.exec_started(id, never, Usage::default(), now()).await,
+        Err(SessionError::CallNotFound(_))
+    ));
+    assert!(k.svc.is_open(id), "nothing read the log");
+    // The older call reads it: set aside, as a corrupt log at load.
+    assert!(matches!(
+        k.svc
+            .record_outcome(
+                Principal::Harness,
+                id,
+                report(old.call, OutcomeStatus::Succeeded),
+                now()
+            )
+            .await,
+        Err(SessionError::NotFound(_))
+    ));
+    assert!(!k.svc.is_open(id));
+    assert_eq!(
+        k.svc.get(Principal::Operator, id, 5).await.unwrap(),
+        SessionView::Corrupt { id }
+    );
+    k.writer.flush().await.unwrap();
+    assert!(
+        audit_records(&vol)
+            .iter()
+            .any(|r| r["kind"] == "session.closed"
+                && r["session"] == json!(id)
+                && r["data"]["reason"] == "corrupt")
+    );
+    k.stop().await;
+}
+
+/// P5's rule past the window: an allowed call sent again 1025 calls later
+/// gets its stored decision, with nothing written or charged (also after a
+/// restart); changed content under its ID is a conflict, not a new call.
+#[tokio::test]
+async fn a_replay_past_the_window_returns_its_decision_without_charging() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (id, old, decided) = past_the_window(&k).await;
+    let before = k.view(id).await;
+    let records = session_records(&k, id, "call");
+    let replay = k
+        .svc
+        .authorize(Principal::Harness, id, old.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(replay, decided);
+    let after = k.view(id).await;
+    assert_eq!(
+        (after.calls_total, &after.usage),
+        (before.calls_total, &before.usage)
+    );
+    assert_eq!(session_records(&k, id, "call"), records, "nothing written");
+    let changed = CallRequest {
+        actions: run_tests_call().actions,
+        summary: "run the tests again".into(),
+        ..old.clone()
+    };
+    assert!(matches!(
+        k.svc
+            .authorize(Principal::Harness, id, changed, now())
+            .await,
+        Err(SessionError::CallConflict(_))
+    ));
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert_eq!(
+        k.svc
+            .authorize(Principal::Harness, id, old, now())
+            .await
+            .unwrap(),
+        decided
+    );
+    assert_eq!(k.view(id).await.calls_total, before.calls_total);
+    assert_eq!(session_records(&k, id, "call"), records);
+    k.stop().await;
+}
+
+/// #367 review: a log cut between an old call's record and its `executed`
+/// is a valid prefix, so it still verifies; but it ends before the
+/// session's state, so the cold path finds it corrupt instead of an
+/// unexecuted call: the executor cannot start the call a second time.
+#[tokio::test]
+async fn a_log_cut_between_an_old_call_and_its_execution_is_corrupt() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let x = run_tests_call();
+    let d = k
+        .svc
+        .authorize(Principal::Harness, id, x.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    assert!(
+        k.svc
+            .consume_execute(id, x.call, "exec-1".into(), now())
+            .await
+            .unwrap()
+    );
+    fill(&k, id, andromeda_runtime::sessions::RECENT_CALLS).await;
+    assert!(
+        k.svc
+            .state_in_memory(id)
+            .await
+            .unwrap()
+            .recent
+            .is_older(x.call)
+    );
+    // Cut right after the call's record: its `executed` and everything
+    // after are gone, and what is left still verifies.
+    let log = k.dirs.open_dir(id).join("events.jsonl");
+    let text = fs_read(&log);
+    let mut keep = 0;
+    for line in text.split_inclusive('\n') {
+        keep += line.len();
+        if line.contains(r#""type":"call""#) && line.contains(&x.call.to_string()) {
+            break;
+        }
+    }
+    assert!(keep < text.len());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&log)
+        .unwrap()
+        .set_len(keep as u64)
+        .unwrap();
+    // Refused (not started), and the log set aside: without the check the
+    // call record without its `executed` would make it runnable again.
+    let again = k
+        .svc
+        .consume_execute(id, x.call, "exec-2".into(), now())
+        .await
+        .unwrap();
+    assert!(!again, "started a second time");
+    assert!(k.dirs.is_corrupt(id));
+    k.stop().await;
+}
+
+/// #367 review: the cold path on a closed session (`closed_call`). A call
+/// that left the window before the close: its outcome is recorded once
+/// (the same report again gets the same answer, a different one a
+/// conflict), and the executor finds it (the closed branch of
+/// `authorized_execute`); a call the session never had is not found. A
+/// closed log changed before its close checkpoint is found when the cold
+/// path reads it, and set aside (`set_aside_closed`): the outcome then
+/// finds no session.
+#[tokio::test]
+async fn the_cold_path_reads_closed_sessions() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (id, old, _) = past_the_window(&k).await;
+    let (other, other_old, _) = past_the_window(&k).await;
+    for s in [id, other] {
+        k.svc
+            .close(Principal::Harness, s, None, now())
+            .await
+            .unwrap();
+    }
+    assert!(!k.svc.is_open(id));
+    let outcome = |s, r: OutcomeReport| k.svc.record_outcome(Principal::Harness, s, r, now());
+    let ack = outcome(id, report(old.call, OutcomeStatus::Succeeded))
+        .await
+        .unwrap();
+    assert!(ack.recorded && ack.authorized, "{ack:?}");
+    assert_eq!(
+        outcome(id, report(old.call, OutcomeStatus::Succeeded))
+            .await
+            .unwrap(),
+        ack
+    );
+    assert!(matches!(
+        outcome(id, report(old.call, OutcomeStatus::Failed)).await,
+        Err(SessionError::OutcomeConflict(_))
+    ));
+    assert!(matches!(
+        k.svc.authorized_execute(id, old.call, now()).await.unwrap(),
+        ExecLookup::Found(_)
+    ));
+    assert_eq!(
+        k.svc
+            .authorized_execute(id, CallId::new(), now())
+            .await
+            .unwrap(),
+        ExecLookup::NotFound
+    );
+    // The other one's log, changed before its close checkpoint.
+    let log = k.dirs.closed_dir(other).join("events.jsonl");
+    k.stop().await;
+    let text = fs_read(&log);
+    std::fs::write(&log, text.replacen(r#""prev":"0"#, r#""prev":"1"#, 1)).unwrap();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert!(!k.dirs.is_corrupt(other));
+    assert!(matches!(
+        k.svc
+            .record_outcome(
+                Principal::Harness,
+                other,
+                report(other_old.call, OutcomeStatus::Succeeded),
+                now()
+            )
+            .await,
+        Err(SessionError::NotFound(_))
+    ));
+    assert!(k.dirs.is_corrupt(other));
+    k.stop().await;
+}
+
+/// #367 review: `older` is exact, so a call it holds is one the log has.
+/// A log rewritten without that call's record (here the record names
+/// another call, and the chain is recomputed after it, so it verifies and
+/// ends where the session is) is corrupt, never a new call.
+#[tokio::test]
+async fn an_old_call_missing_from_a_rewritten_log_is_corrupt() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (id, old, _) = past_the_window(&k).await;
+    let log = k.dirs.open_dir(id).join("events.jsonl");
+    let text = fs_read(&log);
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains(r#""type":"call""#) && l.contains(&old.call.to_string()))
+        .unwrap();
+    lines[at] = lines[at].replace(&old.call.to_string(), &CallId::new().to_string());
+    for i in at + 1..lines.len() {
+        let mut v: serde_json::Value = serde_json::from_str(&lines[i]).unwrap();
+        v["prev"] = json!(andromeda_core::audit::previous_line_hash(
+            lines[i - 1].as_bytes()
+        ));
+        lines[i] = v.to_string();
+    }
+    std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+    let ack = k
+        .svc
+        .record_outcome(
+            Principal::Harness,
+            id,
+            report(old.call, OutcomeStatus::Succeeded),
+            now(),
+        )
+        .await;
+    assert!(matches!(ack, Err(SessionError::NotFound(_))), "{ack:?}");
+    assert!(k.dirs.is_corrupt(id));
     k.stop().await;
 }

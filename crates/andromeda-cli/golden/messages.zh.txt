@@ -9,7 +9,9 @@
 [Refused] andromedad 拒绝了这个请求（原因：quota）。
 [Refused] andromedad 拒绝了来自智能体自己的桌面或终端的请求：操作员的决定必须来自另一个终端、SSH 会话、容器 exec 或宿主应用。
 [ApplyUnavailable] 这个版本的 andromedad 还不能应用变更：变更保持已批准。在装上能应用变更的版本之前，再次应用也没有用。
+[ApplyUnavailable] 这个版本还不能应用对 packages 的变更；变更保持已批准。
 [ApplyUnavailable] 内核的部件还没有就绪：变更保持已批准。稍后再应用一次；参见 `andromeda doctor`。
+[ApplyUnavailable] 内核的部件还没有就绪：变更保持已批准。稍后再应用一次；参见 `andromeda doctor`。不能生效的部分：packages。
 [ApplyUnavailable] 已批准的变更暂时无法生效（原因：something_else），变更保持已批准。
 [ApplyUnavailable] 已批准的变更暂时无法生效，变更保持已批准。
 [NeedsOperatorOther] host_app 主体（uid=1000(ada)）不能使用本命令。请以操作员身份运行。

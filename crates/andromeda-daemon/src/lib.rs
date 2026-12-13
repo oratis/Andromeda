@@ -3,6 +3,7 @@
 #[cfg(unix)]
 pub mod accounts;
 pub mod activation;
+pub mod applier;
 pub mod approvals;
 #[cfg(unix)]
 pub mod approvals_api;
@@ -23,6 +24,7 @@ pub mod exec;
 pub mod executor;
 pub mod fallback;
 pub mod gateway;
+pub mod health_generation;
 pub mod init;
 pub mod kernel;
 #[cfg(unix)]

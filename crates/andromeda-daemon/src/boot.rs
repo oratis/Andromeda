@@ -217,6 +217,8 @@ pub struct Booted {
     /// `[drift] scan_interval_seconds` of the generation in force at the
     /// start (the reload after an activation is T04-11 part 2's).
     pub drift_interval: Duration,
+    /// `GET /v2/health`'s `generation` (F06 §3.2, T04-12).
+    generation_view: Arc<crate::health_generation::GenerationView>,
     /// What each of step 13's spawns hid (T06 §4.14).
     pub hidden_at_spawn: Arc<crate::start::HiddenAtSpawn>,
     /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
@@ -231,6 +233,9 @@ pub struct Booted {
     /// [`Booted::serve`] has run steps 13 and 14: T08-7's `Applier` hands
     /// it to `activation::settle`.
     pub parts: Option<Arc<crate::activation::KernelParts>>,
+    /// The same parts, for the production applier ([`Booted::set_parts`]):
+    /// until set it answers `components_not_ready`.
+    pub parts_cell: crate::applier::PartsCell,
     /// `$NOTIFY_SOCKET` as the process found it (`main` sets it): step 14
     /// sends `READY=1` there once (T12's unit is `Type=notify`). `None`:
     /// nothing is sent.
@@ -579,7 +584,15 @@ async fn boot_locked(
     // T08-7: the change service over `kernel/changes`, judged through the
     // proposer's session (and the posture step 7 just put in force),
     // applying through the kernel's slot.
+    // The production applier (T08-7 part 2), answering
+    // `components_not_ready` until `serve` has the parts it reloads.
     let applier = crate::change_routes::ApplierSlot::default();
+    let parts_cell = crate::applier::PartsCell::default();
+    applier.set(Arc::new(crate::applier::KernelApplier::new(
+        paths.clone(),
+        storage.audit.clone(),
+        parts_cell.clone(),
+    )));
     let changes = stopping_on_failure(
         &storage,
         ChangesStart {
@@ -604,6 +617,11 @@ async fn boot_locked(
         .await,
     )
     .await?;
+    // F06 §3.2's `generation` for `GET /v2/health` (T04-12).
+    let generation_view = Arc::new(crate::health_generation::GenerationView::new(
+        paths.clone(),
+        Arc::clone(&context),
+    ));
     // T04-11: P2–P4 before each start of `lisa`, and the drift scan.
     let drift = Arc::new(crate::drift::DriftGuard::new(
         paths.clone(),
@@ -663,10 +681,12 @@ async fn boot_locked(
         }),
         drift_interval: crate::drift::interval(paths),
         drift,
+        generation_view,
         hidden_at_spawn: Arc::default(),
         supervisor: None,
         scheduler: None,
         parts: None,
+        parts_cell,
         notify_socket: None,
         generation,
         exec: exec
@@ -890,18 +910,28 @@ impl SessionsStart<'_> {
     }
 }
 
-/// Items that cannot be decided any more (T04-10 part 2b): those past
-/// their time, those of sessions closed while the kernel was down, and
-/// calls asked under another generation or posture. They could never be
-/// used again, so a failure here is logged, not fatal. It runs after step
-/// 7: before it the context holds a provisional posture, under which every
-/// item would look stale.
+/// Approvals that allowed their call before the kernel stopped, not yet
+/// marked used (T03-16), are settled first, so they are neither expired
+/// nor cancelled as stale. Then the items that cannot be decided any more
+/// (T04-10 part 2b): those past their time, those of sessions closed while
+/// the kernel was down, and calls asked under another generation or
+/// posture. They could never be used again, so a failure here is logged,
+/// not fatal. It runs after step 7: before it the context holds a
+/// provisional posture, under which every item would look stale.
 async fn catch_up_approvals(
     broker: &crate::approvals::ApprovalBroker,
     service: &SessionService,
     context: &crate::kernel::BootContext,
     now: DateTime<Utc>,
 ) {
+    match service
+        .settle_approvals(broker.approved_unused(), now)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "approvals used before the stop were settled"),
+        Err(e) => tracing::warn!(error = %e, "used approvals could not be settled at start"),
+    }
     if let Err(e) = broker.expire(now, true).await {
         tracing::warn!(error = %e, "overdue approvals could not be expired at start");
     }
@@ -1971,6 +2001,9 @@ struct HealthState {
     drift: Arc<crate::drift::DriftGuard>,
     /// The drift scan's effective interval (`drift.interval_seconds`).
     drift_interval: Duration,
+    /// F06 §3.2's `generation` (T04-12): a failed verification of the
+    /// current generation makes the status `degraded`.
+    generation: Arc<crate::health_generation::GenerationView>,
 }
 
 /// The posture in force as `GET /v2/health` summarizes it (F06 §3.2).
@@ -2008,26 +2041,23 @@ async fn health(
         json!(safe_mode)
     };
     let drift = s.drift.escalation();
-    // F06 §3.2: the first that holds.
-    let status = if stopped {
-        "stopped"
-    } else if !writable {
-        "audit_unwritable"
-    } else if in_safe_mode {
-        "safe_mode"
-    } else {
-        // At most `degraded` while a startup step is not run
-        // (`PENDING_STEPS`, also listed in `daemon.started`), the
-        // executor service did not open (#349 review), or drift is
-        // escalated (T08 §4.9).
-        #[allow(clippy::const_is_empty)] // empty once every step runs
-        let pending = !PENDING_STEPS.is_empty();
-        if pending || !s.executor_open || drift.is_some() {
-            "degraded"
-        } else {
-            "ok"
-        }
-    };
+    // Numbers and flags only: the same for every principal (F06 §3.7).
+    let generation = s.generation.get().await;
+    // F06 §3.2: the first that holds. At most `degraded` while a startup
+    // step is not run (`PENDING_STEPS`, also listed in `daemon.started`),
+    // the executor service did not open (#349 review), drift is escalated
+    // (T08 §4.9), or the current generation failed its verification
+    // (T04-12: a person rolls back or fixes it).
+    #[allow(clippy::const_is_empty)] // empty once every step runs
+    let status = crate::health_generation::status(&crate::health_generation::StatusFacts {
+        stopped,
+        audit_writable: writable,
+        safe_mode: in_safe_mode,
+        steps_pending: !PENDING_STEPS.is_empty(),
+        executor_open: s.executor_open,
+        drift_escalated: drift.is_some(),
+        current_verified: generation.and_then(|g| g.current_verified),
+    });
     let tail = s
         .writer
         .heads()
@@ -2045,7 +2075,7 @@ async fn health(
         "image": null,
         "stopped": {"active": stopped, "since": stop.since, "by": stop.by},
         "safe_mode": safe_mode,
-        "generation": null,
+        "generation": generation,
         "approvals": null,
         "posture": posture_summary(&s.context),
         "executor": {"open": s.executor_open},
@@ -2151,6 +2181,7 @@ impl Booted {
             executor_open: self.executor.is_some(),
             drift: Arc::clone(&self.drift),
             drift_interval: self.drift_interval,
+            generation: Arc::clone(&self.generation_view),
             volume_schema: match &self.volume {
                 VolumeStatus::Initialized { version } | VolumeStatus::Current { version } => {
                     *version
@@ -2355,7 +2386,7 @@ impl Booted {
         // the listeners serve.
         self.start_services();
         self.start_scheduler();
-        self.parts = Some(Arc::new(self.kernel_parts()));
+        self.set_parts(Arc::new(self.kernel_parts()));
         let pid_file = self.write_pid_file();
         let (tx, rx) = tokio::sync::watch::channel(false);
         // T04-11: the drift scan while serving (T08 §4.9).
@@ -2560,6 +2591,14 @@ impl Booted {
             },
             |caps| crate::start::requirements(&caps),
         )
+    }
+
+    /// Steps 13 and 14 are up: activations reload and verify through
+    /// `parts`, the production applier's included (T08-7 part 2).
+    pub fn set_parts(&mut self, parts: Arc<crate::activation::KernelParts>) {
+        self.parts_cell
+            .set(Arc::clone(&parts) as Arc<dyn crate::activation::Parts>);
+        self.parts = Some(parts);
     }
 
     /// The parts an activation reloads (T04-11): the kernel context, and
