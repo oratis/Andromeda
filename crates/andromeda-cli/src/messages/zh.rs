@@ -4,8 +4,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    ApprovalsMsg, AuditMsg, BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership,
-    Msg, OpsMsg, RescueMsg, RescueTarget, Step, Who,
+    ApprovalsMsg, AuditMsg, BasisSignal, Code, ConsoleMsg, ConsoleState, DoctorMsg, ExecEnd,
+    ExecMsg, KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget, Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -265,6 +265,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } => format!("andromedad 的应答无法读取：{detail}"),
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
         Msg::Keys(message) => keys(message),
+        Msg::Console(message) => console(message),
         Msg::Ops(message) => ops(message),
         Msg::Approvals(message) => approvals(message),
         Msg::Audit(message) => audit(message),
@@ -1699,4 +1700,192 @@ fn gib(bytes: u64) -> String {
     #[allow(clippy::cast_precision_loss, reason = "a display value, one decimal")]
     let gib = bytes as f64 / f64::from(1u32 << 30);
     format!("{gib:.1} GiB")
+}
+
+fn console(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::NotOperator { principal } => format!(
+            "console 只给 operator 用；这个账户是 {principal} 主体（见 `andromeda whoami`）"
+        ),
+        ConsoleMsg::NotTerminal => "console 需要 stdin 与 stdout 都是终端".to_owned(),
+        ConsoleMsg::DumbTerminal => "TERM=dumb 时 console 无法绘制".to_owned(),
+        ConsoleMsg::AgentEnvironment { evidence } => {
+            format!("这是 agent 的工作环境（{evidence}），不要在这里做批准")
+        }
+        ConsoleMsg::TopBar { .. } | ConsoleMsg::Tabs { .. } => console_frame(message),
+        ConsoleMsg::ListHeader => {
+            "   ID        种类    风险  污点   剩余     会话      摘要".to_owned()
+        }
+        ConsoleMsg::ListRow { .. } | ConsoleMsg::HandledRow { .. } => console_row(message),
+        ConsoleMsg::ListEmpty => "   没有等人决定的事项。".to_owned(),
+        ConsoleMsg::ListNotServed => "   这个 andromedad 还不提供 /v2/approvals。".to_owned(),
+        ConsoleMsg::ListFilter { filter, shown, total } => {
+            format!("   过滤“{filter}”：{total} 项中的 {shown} 项")
+        }
+        ConsoleMsg::ListKeys => " Enter 详情   d 拒绝   Space 标记   D 拒绝已标记   / 过滤   \
+                                  h 显示已处理   r 刷新   q 退出"
+            .to_owned(),
+        ConsoleMsg::HandledTitle => "   最近处理".to_owned(),
+        ConsoleMsg::HandledNone => "   还没有处理过的事项。".to_owned(),
+        ConsoleMsg::FileHeader { name, op, mode } => format!("── {op} {name} {mode} ──"),
+        ConsoleMsg::FileBinary { size, sha256 } => format!(
+            "   二进制，{} 字节，sha256 {sha256}",
+            size.map_or_else(|| "?".to_owned(), |s| s.to_string())
+        ),
+        ConsoleMsg::FileTruncated => "   （差异超过 64 KiB，在此截断）".to_owned(),
+        ConsoleMsg::DetailEnd => "── 已到末尾 ──".to_owned(),
+        ConsoleMsg::DetailMore { from, to, total } => {
+            format!("── 第 {from}–{to} 行，共 {total} 行 · PgDn 继续 ──")
+        }
+        ConsoleMsg::DetailKeys {
+            can_approve,
+            files,
+            session,
+        } => format!(
+            " {}   d 拒绝   x 原始 JSON{}   Esc 返回",
+            match (can_approve, session) {
+                (true, true) => "a 批准一次   s 本会话内允许",
+                (true, false) => "a 批准一次",
+                (false, _) => "（逐页翻完后才能批准）",
+            },
+            if *files { "   Tab 切换文件" } else { "" }
+        ),
+        ConsoleMsg::ChangeBase {
+            proposer,
+            base_generation,
+        } => format!("提出者 {proposer}，基于第 {base_generation} 代"),
+        ConsoleMsg::ChangeClassification { text } => format!("归类（计入摘要）：{text}"),
+        ConsoleMsg::ChangeEffects { text } => format!("影响：{text}"),
+        ConsoleMsg::ChangeWarning { text } => format!("警告：{text}"),
+        ConsoleMsg::PasteCancelled => " 粘贴会取消提示：请手动输入确认码".to_owned(),
+        ConsoleMsg::NoCode => " 无法生成确认码：不能批准".to_owned(),
+        ConsoleMsg::MesgFailed { error } => {
+            format!(" 其他用户仍能向这个终端写入（mesg n 失败：{error}）")
+        }
+        ConsoleMsg::ApprovePrompt { .. }
+        | ConsoleMsg::DenyPrompt
+        | ConsoleMsg::DenyMarkedPrompt { .. }
+        | ConsoleMsg::FilterPrompt { .. } => console_prompt(message),
+        ConsoleMsg::Approved { scope, seq } => format!(" 已批准（{scope}）{}", audit_seq(*seq)),
+        ConsoleMsg::Denied { seq } => format!(" 已拒绝{}", audit_seq(*seq)),
+        ConsoleMsg::BatchDenied { denied, refused } => {
+            format!(" 已拒绝 {denied} 项；{refused} 项没有拒绝")
+        }
+        ConsoleMsg::NothingMarked => " 先用 Space 标记事项".to_owned(),
+        ConsoleMsg::ReadToTheEnd => " 先逐页翻完（PgDn）才能批准".to_owned(),
+        ConsoleMsg::ScopeNotOffered { scope } => format!(" 这个事项不提供 {scope} 范围"),
+        ConsoleMsg::Refused { reason } => format!(" 没有做：{reason}"),
+        ConsoleMsg::Help => "   1–7 Tab：切换屏 · j k ↑ ↓ g G PgUp PgDn：移动 · Enter Esc：详情、返回 · \
+                             a s d：批准一次、本会话内允许、拒绝 · Space D：标记、拒绝已标记（没有批量批准）· \
+                             / 过滤 · h 已处理 · x 原始 JSON · r 刷新 · q 退出 · 按任意键关闭"
+            .to_owned(),
+        ConsoleMsg::Later { tab } => {
+            format!("   第 {tab} 屏随下一个 console 工作项（T10-16）提供。")
+        }
+    }
+}
+
+fn audit_seq(seq: Option<u64>) -> String {
+    seq.map_or_else(String::new, |s| format!("，审计 #{s}"))
+}
+
+fn console_frame(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::TopBar {
+            operator,
+            generation,
+            posture,
+            state,
+            time,
+        } => format!(
+            " Andromeda console · operator {operator} · 代际 {} · {} · {}   {time}",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string()),
+            posture.as_deref().unwrap_or("姿态 ?"),
+            match state {
+                ConsoleState::Running => "● 运行中",
+                ConsoleState::Stopped => "■ 已停止",
+                ConsoleState::Lost => "连接中断，重试中",
+            }
+        ),
+        ConsoleMsg::Tabs { pending, active } => {
+            let pending = pending.map_or_else(|| "?".to_owned(), |n| n.to_string());
+            let names = [
+                format!("1 待确认 {pending}"),
+                "2 任务".to_owned(),
+                "3 审计".to_owned(),
+                "4 预算".to_owned(),
+                "5 代际".to_owned(),
+                "6 服务".to_owned(),
+                "7 紧急停止".to_owned(),
+            ];
+            format!(" {}   ? 帮助  q 退出", super::tab_row(&names, *active))
+        }
+        _ => String::new(),
+    }
+}
+
+fn console_row(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::ListRow {
+            id,
+            kind,
+            risk,
+            tainted,
+            left,
+            session,
+            summary,
+        } => format!(
+            "{id:<9} {kind:<7} {risk:<5} {:<6} {:<8} {session:<9} {summary}",
+            if *tainted { "是" } else { "否" },
+            left.as_deref().unwrap_or("-")
+        ),
+        ConsoleMsg::HandledRow {
+            id,
+            kind,
+            risk,
+            state,
+            session,
+            summary,
+        } => {
+            let state = match state.as_str() {
+                "approved" => "已批准",
+                "denied" => "已拒绝",
+                "expired" => "已过期",
+                "cancelled" => "已取消",
+                other => other,
+            };
+            format!(
+                "   {id:<9} {kind:<7} {risk:<5} {} {session:<9} {summary}",
+                pad_columns(state, 10)
+            )
+        }
+        _ => String::new(),
+    }
+}
+
+/// `text` padded to `columns` terminal columns: a CJK character takes two.
+fn pad_columns(text: &str, columns: usize) -> String {
+    let wide = |c: char| matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}');
+    let used: usize = text.chars().map(|c| if wide(c) { 2 } else { 1 }).sum();
+    format!("{text}{}", " ".repeat(columns.saturating_sub(used)))
+}
+
+fn console_prompt(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::ApprovePrompt {
+            scope,
+            code,
+            typed,
+            tainted,
+        } => format!(
+            " {}批准（{scope}）：输入 {code} 后回车，Esc 取消：{typed}",
+            if *tainted { "会话带污点。" } else { "" }
+        ),
+        ConsoleMsg::DenyPrompt => " 拒绝：回车拒绝，Esc 取消".to_owned(),
+        ConsoleMsg::DenyMarkedPrompt { count } => {
+            format!(" 拒绝已标记的 {count} 项：回车拒绝，Esc 取消")
+        }
+        ConsoleMsg::FilterPrompt { typed } => format!(" 过滤（回车应用，Esc 清除）：{typed}"),
+        _ => String::new(),
+    }
 }
