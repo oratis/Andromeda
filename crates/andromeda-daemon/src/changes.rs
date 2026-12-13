@@ -47,7 +47,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::approvals::{
-    ApprovalAudit, ApprovalBroker, AuditEntry, ChangeApprovalRequest, State as ItemState, Unsynced,
+    ApprovalAudit, ApprovalBroker, AuditEntry, ChangeApprovalRequest, ChangeFollower,
+    State as ItemState, Unsynced,
 };
 
 /// The record's file inside `kernel/changes/<id>/` (T08-8 keeps
@@ -671,6 +672,21 @@ impl std::fmt::Debug for ChangeService {
     }
 }
 
+/// The broker's [`ChangeFollower`]: each change whose item moved follows
+/// it at once (T08 §4.6). What fails is logged; the periodic follow
+/// (`change_routes::maintain`) tries again.
+impl ChangeFollower for ChangeService {
+    fn items_moved(&self, changes: Vec<ChangeId>, now: DateTime<Utc>) -> PortFuture<'_, ()> {
+        Box::pin(async move {
+            for change in changes {
+                if let Err(e) = self.sync_change(change, now).await {
+                    tracing::warn!(%change, error = %e, "a change could not follow its item");
+                }
+            }
+        })
+    }
+}
+
 impl ChangeService {
     /// Load every `kernel/changes/<id>/change.json`. A directory without
     /// one (an apply journal alone) is not a change of ours; an unreadable
@@ -1036,8 +1052,11 @@ impl ChangeService {
     /// interrupted `submit` left (it holds the write lock throughout, so
     /// nothing else is seen here): it is rejected (`submit_interrupted`)
     /// and an item it made cancelled (`change_rejected`). Idempotent; run
-    /// at start and after every decision and closed session. Returns the
-    /// changes moved.
+    /// at start, every 30 seconds (`change_routes::maintain`) and after
+    /// every change request; the broker has one change follow at once when
+    /// it decides, cancels or expires its item or closes its session
+    /// ([`ChangeFollower`], [`Self::sync_change`]), and `apply` follows
+    /// its change before looking at its state. Returns the changes moved.
     ///
     /// # Errors
     /// A record could not be stored or audited, or an item cancelled.
@@ -1051,37 +1070,61 @@ impl ChangeService {
             .cloned()
             .collect();
         let mut moved = Vec::new();
-        for mut rec in open {
+        for rec in open {
             let id = rec.id;
-            if matches!(rec.state, ChangeState::Proposed | ChangeState::Validated) {
-                self.broker
-                    .cancel_change(id, "change_rejected", now)
-                    .await
-                    .map_err(ChangeError::Unavailable)?;
-                rec.result = Some(json!({"code": "submit_interrupted"}));
-                self.end(rec, ChangeState::Rejected, None, now).await?;
+            if self.follow_locked(rec, now).await?.1 {
                 moved.push(id);
-                continue;
             }
-            // Allowed by T02: no item to follow.
-            let Some(approval) = rec.decision.as_ref().and_then(|d| d.approval) else {
-                continue;
-            };
-            let state = match self.grant(id, approval) {
-                Grant::Granted { .. } if rec.state == ChangeState::AwaitingApproval => {
-                    self.advance(rec, ChangeState::Approved, now)?;
-                    moved.push(id);
-                    continue;
-                }
-                Grant::Pending | Grant::Granted { .. } => continue,
-                Grant::Gone(state) => state,
-                Grant::Foreign => "foreign",
-            };
-            rec.result = Some(not_granted(approval, state));
-            self.end(rec, ChangeState::Rejected, None, now).await?;
-            moved.push(id);
         }
         Ok(moved)
+    }
+
+    /// [`Self::sync`] for one change: whether it moved. A change not
+    /// pending, or unknown, is left as it is.
+    ///
+    /// # Errors
+    /// As [`Self::sync`].
+    pub async fn sync_change(&self, id: ChangeId, now: DateTime<Utc>) -> Result<bool, ChangeError> {
+        let _w = self.writes.lock().await;
+        match self.get(id) {
+            Some(rec) => Ok(self.follow_locked(rec, now).await?.1),
+            None => Ok(false),
+        }
+    }
+
+    /// One record's step of [`Self::sync`], the write lock held: the
+    /// record as it now stands, and whether it moved.
+    async fn follow_locked(
+        &self,
+        mut rec: ChangeRecord,
+        now: DateTime<Utc>,
+    ) -> Result<(ChangeRecord, bool), ChangeError> {
+        if !rec.state.pending() {
+            return Ok((rec, false));
+        }
+        let id = rec.id;
+        if matches!(rec.state, ChangeState::Proposed | ChangeState::Validated) {
+            self.broker
+                .cancel_change(id, "change_rejected", now)
+                .await
+                .map_err(ChangeError::Unavailable)?;
+            rec.result = Some(json!({"code": "submit_interrupted"}));
+            return Ok((self.end(rec, ChangeState::Rejected, None, now).await?, true));
+        }
+        // Allowed by T02: no item to follow.
+        let Some(approval) = rec.decision.as_ref().and_then(|d| d.approval) else {
+            return Ok((rec, false));
+        };
+        let state = match self.grant(id, approval) {
+            Grant::Granted { .. } if rec.state == ChangeState::AwaitingApproval => {
+                return Ok((self.advance(rec, ChangeState::Approved, now)?, true));
+            }
+            Grant::Pending | Grant::Granted { .. } => return Ok((rec, false)),
+            Grant::Gone(state) => state,
+            Grant::Foreign => "foreign",
+        };
+        rec.result = Some(not_granted(approval, state));
+        Ok((self.end(rec, ChangeState::Rejected, None, now).await?, true))
     }
 
     /// `POST /v2/changes/{id}/withdraw` (T08 §4.11): by the proposing
@@ -1193,6 +1236,10 @@ impl ChangeService {
             {
                 return Err(ChangeError::Forbidden);
             }
+            // Its item first (#409 review): a decision taken anywhere (this
+            // socket or another, rescue, or the periodic follow not yet
+            // run) is the change's state before it is looked at.
+            let (rec, _) = self.follow_locked(rec, now).await?;
             match rec.state {
                 ChangeState::Approved => {}
                 s if s.terminal() => return Err(ChangeError::Finished(s.as_str())),

@@ -561,6 +561,9 @@ pub struct ChangesState {
     /// burst that all passed `admit` would stage its content and then be
     /// refused for the full queue, with no record to count it by.
     pub(crate) staging: Arc<tokio::sync::Mutex<()>>,
+    /// The broker's [`crate::approvals::ChangeFollower`], which it holds
+    /// only weakly: kept alive with the routes.
+    pub(crate) _follower: Arc<dyn crate::approvals::ChangeFollower>,
 }
 
 impl std::fmt::Debug for ChangesState {

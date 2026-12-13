@@ -477,7 +477,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
     以及与 §4.11 预览相同的 `files`（文本差异）与 `effects`（重启、新出网、新密钥引用、软件包），`why` 是 T02 的原因，`taint_sources`；另有 `warnings`，即 T08-6 的全部发现，
     其中 V11 的 `package_next_start`（apt 通道关闭或不可用时下次启动才装）让批准的人看得到“下次启动生效”。格式由 golden 锁定（[`tests/golden/change_approval_details.json`](../../../crates/andromeda-daemon/tests/golden/change_approval_details.json)）。
   - 事项的 `approval.requested` 以提出者为主体：operator 的变更在主体分离降级时也会询问（T02 §4.10 第 3 行条件不满足），记为 operator 而不是 kernel。
-- **跟随代理**（`sync`，F04 §4.2 第 10 步；启动时、每次决定后与每次会话关闭后运行，可重复）：
+- **跟随代理**（`sync`，F04 §4.2 第 10 步；启动时、每次决定后、每次会话关闭后与每次应用之前运行，可重复）：
   - `awaiting_approval` 的事项已批准转 `approved`；
   - `awaiting_approval` 或 `approved` 的事项被拒、过期、被取消（会话关闭会取消已批准未用的，F04 §5.2）、已用掉、已删除，或不是本变更自己的变更类事项，都转 `rejected`，`result.state` 记下原因（`foreign` 为后者）；
   - `proposed`、`validated` 是提交中途崩溃（或存不下结果）留下的：转 `rejected`（`result.code` 为 `submit_interrupted`，提出者重新提交），它可能已登记的事项一并取消（`change_rejected`）。
@@ -518,7 +518,13 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
     不带 `activated` 的 `verification_unrecovered` 被拒绝（500，ADR 0007：没有代际号的 `applied` 说得比知道的少），变更留在 `applying`，由下次启动第 8 步的恢复收尾（下）。
     `Settled::Superseded` 由生产 `Applier` 报为 `generation_conflict`，转 `superseded`（已有）。部件未就绪（`components_not_ready`）与 `not_wired` 同答 503 `apply_unavailable`，变更退回 `approved`、可稍后重试。
     Track B 的生产 `Applier` 接上之后，生产构建不会再答 `not_wired`，只剩 `components_not_ready`（第 13、14 步之前）。
-  - **跟随代理**：启动时、每个变更请求之后、以及运行期间每 30 秒（`change_routes::maintain`）调用 `sync`；`retain` 每天一次（启动时先一次）。`/v2/approvals` 还没挂（#287）：它的 `decide` 之后、会话关闭之后应当调用 `Booted.changes.service.sync(now)`，在那之前由每 30 秒一次的跟随补上。
+  - **跟随代理**：启动时、每个变更请求之后、以及运行期间每 30 秒（`change_routes::maintain`）调用 `sync`；`retain` 每天一次（启动时先一次）。
+    确认代理移动变更类事项时当场推进它的变更（#409 评审）：`decide`、`cancel`、`cancel_session`（会话关闭，F04 §5.2）、`cancel_stale`（关闭时漏掉的）与 `expire`
+    写完之后、回答调用方之前告诉 `ChangeFollower`（变更服务，启动第 10 步末尾登记，代理只持弱引用），后者对每个涉及的变更调用 `sync_change`（只跟随这一个）。
+    所以批准之后立即 `POST /v2/changes/{id}/apply` 得 200，拒绝之后立即应用得 409 `revision_conflict`，会话关闭返回时它的变更已是 `rejected`。
+    变更服务自己对事项做的（`cancel_change`、`consume_at`）不通知：那时它持着自己的锁。
+    `apply` 也在看变更状态之前先跟随它的事项（同一把锁下），别的途径作出的决定（另一个 socket、救援、跟随失败）照样算数；两处有意重叠，各有测试与变异检查。
+    跟随失败只记日志，由每 30 秒一次的跟随补上。
   - **启动时收尾**（`ChangeService::recovered(change, Recovered, now)`，接缝给 #345 的第 8 步恢复）：`Recovered` 的变体与字段就是 #345 的 `ChangeOutcome`：
     `Activated { generation, previous, verified }` 转 `applied`（未验证时 `result.verified: false`），由 kernel 写 `change.applied`、用掉事项、按激活取代旧基础上的待定变更；
     `RolledBack { failures }` 转 `rolled_back`，事项算用过；`NotActivated` 退回 `approved`，事项不用。服务不认识的变更 ID（回滚与收编漂移的日志也会列出）、不在 `applying`/`verifying` 的变更跳过（debug 日志）。
@@ -951,7 +957,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 **现状（T08-7 第二部分 a）**：这几行与预览、应用都已挂上（`change_routes.rs`）。列表 `{"changes":[…]}` 按新到旧，摘要含 `id`、`state`、`base_generation`、`digest`、`title`、`proposer`、`session`、`effect` 与时间，`limit` 默认 50、最多 500，`state` 不认识或 `limit` 越界为 400；
 单个变更与提交的回答相同（§4.5，`restarts` 取记录里提交时存下的）。预览的 `requires_confirmation` 为判定是否询问，`why` 为判定的原因。
 列表与预览的格式由 golden 锁定（[`tests/golden/change_list.json`](../../../crates/andromeda-daemon/tests/golden/change_list.json)、[`change_preview.json`](../../../crates/andromeda-daemon/tests/golden/change_preview.json)）。
-读接口不写任何东西：不跟随确认代理（那是每 30 秒一次与每个写请求之后的事），所以人刚批准的事项最多 30 秒后才在读到的状态里出现，直到 #287 的 `decide` 自己调用 `sync`。
+读接口不写任何东西：不跟随确认代理。人作出的决定在 `decide` 回答之前就推进了变更（上文“跟随代理”），所以决定之后的读取已是新状态；只有跟随失败时才要等每 30 秒一次的跟随。
 harness 应用时必须带它自己未关闭的会话，而且只能应用它自己在这个会话里提出的变更，与撤回相同（#347 评审的 NOTE；否则会话 B 会以自己的名义用掉会话 A 的批准）；operator 不带会话，可以应用任何变更。
 读接口对 `viewer` 开放（00 §4.3），但没有登记脱敏器，所以中间件对 `viewer` 一律 403（`tests/boot.rs` 的 `every_served_viewer_row_is_redacted_or_refused` 逐行实测）。
 

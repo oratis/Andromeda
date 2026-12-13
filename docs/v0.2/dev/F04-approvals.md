@@ -222,7 +222,7 @@ andromeda: 已阻断 bash —— 待确认事项 0b6f2c1e 被操作员拒绝。�
 | 7 | `digest` 与事项存储值逐字节相等 | 409 `approval_digest_mismatch` |
 | 8 | `scope` 在 `scopes` 内；`deny` 时不得带 `scope`；`surface` 与主体相符 | 400 `bad_request` |
 | 9 | 取事项锁，原子写入新状态与 `rev`，fsync | 500 `internal_error`（状态不变） |
-| 10 | 写审计 `approval.decided`；`kind = change` 时推进变更状态（T08）；唤醒等待者 | 审计写不进去 → 回滚第 9 步并返回 503（T04 §4.12） |
+| 10 | 写审计 `approval.decided`；`kind = change` 时推进变更状态（T08 §4.6，在回答之前）；唤醒等待者 | 审计写不进去 → 回滚第 9 步并返回 503（T04 §4.12） |
 
 ### 4.3 宿主应用
 
