@@ -20,7 +20,7 @@ use andromeda_harness::store::GenerationStore;
 use andromeda_harness::view::{Layout, ensure_active};
 use andromeda_lisa::{Owners, prepare_lisa_home};
 use andromeda_runtime::audit::{AuditEvent, AuditSettings, list_segments, verify_all};
-use andromeda_runtime::audit_offline::{OfflineAudit, VolumeLock};
+use andromeda_runtime::audit_offline::{LockError, OfflineAudit, VolumeLock};
 use serde_json::{Value, json};
 
 /// The kernel account when the tests run as root: `nobody`.
@@ -83,6 +83,9 @@ fn volume() -> Volume {
     fs::create_dir_all(paths.audit_dir()).unwrap();
     fs::create_dir_all(paths.logs_dir()).unwrap();
     fs::create_dir_all(paths.generations_dir()).unwrap();
+    // The image's factory system skills (T08-13): a store without them is
+    // refused (`system_skills_missing`), as an install would be.
+    fs::create_dir_all(paths.lib_dir().join("defaults/lisa-plugin/system-skills")).unwrap();
     fs::set_permissions(paths.kernel_dir(), fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(paths.kernel_lock(), "").unwrap();
     fs::write(paths.generations_dir().join("current"), "3\n").unwrap();
@@ -117,8 +120,27 @@ impl Volume {
     }
 
     /// Work on the volume offline as the kernel account, rescue's way.
+    ///
+    /// Taken again right after this process dropped its last hold, while
+    /// the other tests of this binary spawn processes: a child forked in
+    /// that moment holds a copy of the dropped descriptor, and with it the
+    /// flock, until its exec closes it (`O_CLOEXEC`). That is the hold
+    /// #376's macOS run met (`Held`, naming this process's pid). Only such
+    /// a hold, the lock still naming this process, is waited out, briefly;
+    /// any other holder fails at once.
     fn offline<T: Send>(&self, f: impl FnOnce(&VolumeLock) -> T + Send) -> T {
-        let lock = VolumeLock::take(&self.paths).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let lock = loop {
+            match VolumeLock::take(&self.paths) {
+                Ok(lock) => break lock,
+                Err(LockError::Held {
+                    holder: Some(pid), ..
+                }) if pid == std::process::id() && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
         lock.as_owner(|| f(&lock)).unwrap()
     }
 
@@ -149,6 +171,31 @@ impl Volume {
         fs::write(self.paths.stopped_file(), "{}").unwrap();
         fs::write(resuming(&self.paths), "{}").unwrap();
     }
+}
+
+/// `offline` waits out only a hold that still names this process (a
+/// child forked as the last hold was dropped keeps the descriptor until
+/// its exec); a hold naming any other process fails at once.
+#[test]
+fn offline_waits_only_for_its_own_lingering_hold() {
+    use std::time::{Duration, Instant};
+    let v = volume();
+    let held = VolumeLock::take(&v.paths).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+    });
+    v.offline(|_| ());
+    release.join().unwrap();
+
+    let held = VolumeLock::take(&v.paths).unwrap();
+    // Another process's pid in the file; the flock stays this hold's.
+    fs::write(v.paths.kernel_lock(), "1\n").unwrap();
+    let started = Instant::now();
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.offline(|_| ())));
+    assert!(refused.is_err(), "held by pid 1: refused");
+    assert!(started.elapsed() < Duration::from_secs(1), "at once");
+    drop(held);
 }
 
 fn resuming(paths: &Paths) -> PathBuf {

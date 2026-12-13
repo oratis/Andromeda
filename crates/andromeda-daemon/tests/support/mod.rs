@@ -101,6 +101,9 @@ impl Fixture {
         .unwrap();
         fs::create_dir_all(lib.join("providers")).unwrap();
         fs::copy(PROVIDERS, lib.join("providers/builtin.toml")).unwrap();
+        // The factory's system skills, as an install ships them (none here):
+        // without the directory every drift scan refuses.
+        fs::create_dir_all(lib.join("defaults/lisa-plugin/system-skills")).unwrap();
         let defaults = lib.join("defaults/harness/policy");
         fs::create_dir_all(&defaults).unwrap();
         for entry in fs::read_dir(Path::new(POLICY).join("defaults")).unwrap() {
