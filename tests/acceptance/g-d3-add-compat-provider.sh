@@ -53,7 +53,7 @@ cleanup() {
     andromeda_stop "$sut"
     andromeda_mock_stop "$mock"
     docker image rm -f "$tag" "$tag-ca" >/dev/null 2>&1 || true
-    andromeda_network_rm
+    andromeda_network_rm "$ANDROMEDA_TEST_NETWORK"
     rm -rf -- "$private"
 }
 trap cleanup EXIT
@@ -63,7 +63,7 @@ fail() {
     exit 1
 }
 
-andromeda_network || fail network
+andromeda_network "$ANDROMEDA_TEST_NETWORK" || fail network
 
 # The keys the mock expects: a canary for every catalogue provider, and
 # acme's under its own header.
@@ -86,7 +86,8 @@ ARG BASE
 FROM \${BASE}
 COPY --chmod=0644 providers.toml $FACTORY_PROVIDERS
 EOF
-docker build --quiet --build-arg "BASE=$tag-ca" -t "$tag" "$context" >/dev/null || fail acme-image
+docker build --quiet -f "$context/Containerfile" --build-arg "BASE=$tag-ca" -t "$tag" "$context" \
+    >/dev/null || fail acme-image
 
 andromeda_start "$sut" "$tag" || fail start
 
@@ -97,11 +98,13 @@ docker exec "$sut" /usr/bin/andromeda keys test acme || fail "keys-test-exited-$
 
 # 2. What the mock saw.
 andromeda_mock_control "$mock" GET /_mock/requests >"$private/requests.json" || fail mock-requests
-if verdict=$(python3 - "$private/requests.json" "$ACME_HOST" "$acme_key" <<'PY'
-import hashlib, json, sys
+# The key's hash prefix, computed from stdin: the key itself is never on a
+# command line `ps` shows.
+prefix=$(printf '%s' "$acme_key" | sha256sum | cut -c1-8)
+if verdict=$(python3 - "$private/requests.json" "$ACME_HOST" "$prefix" <<'PY'
+import json, sys
 
-requests, host, key = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
-prefix = hashlib.sha256(key.encode()).hexdigest()[:8]
+requests, host, prefix = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
 acme = [r for r in requests if r.get("host") == host]
 if not acme:
     print(f"no-request-to-{host} seen={len(requests)}")

@@ -164,7 +164,7 @@ profiles = ["cli"]
 [[gate]]
 id = "G-D3"
 milestone = "M1"
-enforced = true
+enforced = false
 title = "Adding an OpenAI-compatible provider only changes providers.toml"
 script = "tests/acceptance/g-d3-add-compat-provider.sh"
 workflow = "acceptance.yml"
