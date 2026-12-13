@@ -21,12 +21,13 @@
 //!   that cannot be reached is already absent. These never fail because of
 //!   what `lisa` did, so a failed apply can always be put back.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
-use andromeda_lisa::layout::{Account, Category, classify};
+use andromeda_lisa::layout::{Account, Category, SYSTEM_SKILL_PREFIX, classify, segments};
+use andromeda_lisa::prepare::PLACEHOLDERS;
 use rustix::fs::{AtFlags, CWD, FileType, Gid, Mode, OFlags};
 use rustix::io::Errno;
 
@@ -51,6 +52,39 @@ impl Groups {
             Account::Harness => self.harness,
         }
     }
+}
+
+/// The mode bits a placeholder is given, as for any file that is not
+/// executable (T11's table gives the root files 0640).
+pub(crate) const PLACEHOLDER_MODE: u32 = 0o644;
+
+/// T11's placeholder for a root file the kernel keeps (`mcp.json`,
+/// `channels.json`, `heartbeat.json`). T11 §4.12: these files always
+/// exist, so `lisa` can never create one in the root it may write to; a
+/// generation without one holds the placeholder there, and deleting one
+/// writes the placeholder instead of removing the file.
+pub(crate) fn placeholder(path: &str) -> Option<&'static [u8]> {
+    PLACEHOLDERS
+        .iter()
+        .find(|(name, _)| *name == path)
+        .map(|(_, text)| text.as_bytes())
+}
+
+/// What a generation's content for `path` (or its absence) means on disk:
+/// absence of a kept root file is its placeholder.
+pub(crate) fn on_disk(path: &str, content: Option<(u32, Vec<u8>)>) -> Option<(u32, Vec<u8>)> {
+    content.or_else(|| placeholder(path).map(|text| (PLACEHOLDER_MODE, text.to_vec())))
+}
+
+/// A path under the Ring 0 skill prefix, `skills/andromeda-*` and below
+/// (T11 §4.12: anything there that is not the factory's is removed by the
+/// drift scan). Never `plugins/andromeda/**`.
+pub(crate) fn system_skill(path: &str) -> bool {
+    let mut parts = path.split('/');
+    parts.next() == Some("skills")
+        && parts
+            .next()
+            .is_some_and(|slug| slug.starts_with(SYSTEM_SKILL_PREFIX))
 }
 
 /// One tracked path and its content on either side of a switch: mode bits
@@ -176,7 +210,7 @@ enum WalkMode {
     Repair(Groups),
 }
 
-fn open_root(root: &Path) -> Result<OwnedFd, LisaError> {
+pub(crate) fn open_root(root: &Path) -> Result<OwnedFd, LisaError> {
     rustix::fs::openat(CWD, root, DIR_FLAGS, Mode::empty()).map_err(|err| LisaError::Io {
         path: root.display().to_string(),
         source: err.into(),
@@ -300,66 +334,197 @@ fn make_dir(
 }
 
 /// Remove whatever is at `name` in `parent`, never following a link: a
-/// file or a link is unlinked, a directory of the kernel account's emptied
-/// the same way first. What the kernel account cannot empty (a directory
-/// `lisa` owns or closed to it, or one that does not end up empty) is not
-/// recursed into but moved aside within `parent` ([`move_aside`]): the
-/// name is free either way (#243 re-review).
+/// file or a link is unlinked, a directory emptied the same way first
+/// ([`remove_tree`]). What the kernel account cannot empty is moved aside
+/// instead ([`move_aside`], #243 re-review): the name is free either way.
 fn remove_entry(parent: &OwnedFd, name: &str, path: &str) -> Result<(), LisaError> {
-    match rustix::fs::openat(parent, name, DIR_FLAGS, Mode::empty()) {
-        Ok(dir) => {
-            let owner = rustix::fs::fstat(&dir).map_err(io_err(path))?.st_uid;
-            if owner != rustix::process::geteuid().as_raw() {
-                drop(dir);
-                return move_aside(parent, name, path);
+    let name = CString::new(name).map_err(|_| LisaError::Unsafe {
+        path: path.to_owned(),
+        why: "has a NUL byte".into(),
+    })?;
+    remove_tree(parent, &name, path, Closed::MoveAside)
+}
+
+/// What [`remove_tree`] does with a directory the kernel account cannot
+/// empty.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Closed {
+    /// Move it aside (the apply's undo and recovery, which must free the
+    /// name: #243 re-review).
+    MoveAside,
+    /// Fail (a drift revert: what is moved aside would be drift again, so
+    /// the failure is what the daemon escalates, §4.9).
+    Fail,
+}
+
+/// How many names one read of a directory takes while it is emptied.
+const REMOVE_BATCH: usize = 1024;
+
+/// How many reads emptying one directory takes at most: `lisa` adding
+/// entries as fast as they go would otherwise keep the store lock held
+/// for good (#250 re-review NOTE). Past it the directory counts as not
+/// empty (moved aside, or a failure).
+const REMOVE_ROUNDS: usize = 4 * MAX_SCAN_ENTRIES / REMOVE_BATCH;
+
+/// Remove `name` in `parent` and everything below it, never following a
+/// link: a file or a link goes with its name, a directory is emptied
+/// first. `lisa` can nest directories without limit and fill one with
+/// millions of entries, so neither costs more than a bound here:
+/// - a directory [`MAX_DEPTH`] levels below `name` is moved up into
+///   `parent` under a temporary name and emptied from there, so the
+///   descriptors and stack frames held stay below [`MAX_DEPTH`];
+/// - names are read [`REMOVE_BATCH`] at a time, raw (a name that is not
+///   UTF-8 is removed like any other).
+///
+/// With [`Closed::MoveAside`], a directory the kernel account does not own
+/// or cannot list (`lisa` closed it: 0700, 0000), or one that is not empty
+/// at the end (`lisa` added an entry meanwhile, or something below was
+/// moved aside), is not recursed into but moved aside in the directory that
+/// holds it, which is the kernel account's ([`move_aside`], #243 re-review:
+/// recursing into one failed with `EACCES`, and every undo and recovery
+/// after it). With [`Closed::Fail`] that is an error.
+///
+/// A temporary name left by a crash (`.andromeda-removing-*`) is drift the
+/// next scan reports.
+fn remove_tree(parent: &OwnedFd, name: &CStr, path: &str, closed: Closed) -> Result<(), LisaError> {
+    let mut remover = Remover {
+        top: parent,
+        parked: Vec::new(),
+        count: 0,
+        closed,
+    };
+    remover.remove(parent, name, path, 0)?;
+    // A bound on the parked directories too: `lisa` nesting new ones into
+    // them as fast as they go would otherwise keep the lock held (#250
+    // re-review NOTE).
+    for _ in 0..MAX_SCAN_ENTRIES {
+        let Some(parked) = remover.parked.pop() else {
+            return Ok(());
+        };
+        remover.remove(parent, &parked, path, 0)?;
+    }
+    if remover.parked.is_empty() {
+        return Ok(());
+    }
+    Err(LisaError::Unsafe {
+        path: path.to_owned(),
+        why: "keeps growing while it is removed".into(),
+    })
+}
+
+struct Remover<'a> {
+    top: &'a OwnedFd,
+    /// Directories moved up into `top`, still to be removed.
+    parked: Vec<CString>,
+    count: u64,
+    closed: Closed,
+}
+
+impl Remover<'_> {
+    fn remove(
+        &mut self,
+        dir: &OwnedFd,
+        name: &CStr,
+        path: &str,
+        depth: usize,
+    ) -> Result<(), LisaError> {
+        // A link or a file goes with its name; only a directory is entered.
+        match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => return Ok(()),
+            // A directory: Linux says EISDIR, macOS and the BSDs EPERM.
+            Err(Errno::ISDIR | Errno::PERM) => {}
+            Err(err) => return Err(io_err(path)(err)),
+        }
+        if depth >= MAX_DEPTH {
+            let parked = CString::new(format!(
+                ".andromeda-removing-{}-{}",
+                std::process::id(),
+                self.count
+            ))
+            .unwrap_or_default();
+            self.count += 1;
+            return match rustix::fs::renameat(dir, name, self.top, parked.as_c_str()) {
+                Ok(()) => {
+                    self.parked.push(parked);
+                    Ok(())
+                }
+                Err(Errno::NOENT) => Ok(()),
+                Err(err) => Err(io_err(path)(err)),
+            };
+        }
+        let sub = match rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(()),
+            // Replaced by a link or a file meanwhile: that goes, unfollowed.
+            Err(err) if blocked(err) => {
+                return match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+                    Ok(()) | Err(Errno::NOENT) => Ok(()),
+                    Err(err) => Err(io_err(path)(err)),
+                };
             }
-            let mut names = Vec::new();
-            let listing = match rustix::fs::Dir::read_from(&dir) {
-                Ok(listing) => listing,
-                Err(err) if denied(err) => {
-                    drop(dir);
-                    return move_aside(parent, name, path);
+            Err(err) if denied(err) && self.closed == Closed::MoveAside => {
+                return move_aside(dir, name, path);
+            }
+            Err(err) => return Err(io_err(path)(err)),
+        };
+        // Only the kernel account's own directory is entered.
+        if self.closed == Closed::MoveAside
+            && rustix::fs::fstat(&sub).map_err(io_err(path))?.st_uid
+                != rustix::process::geteuid().as_raw()
+        {
+            drop(sub);
+            return move_aside(dir, name, path);
+        }
+        // Each read starts from the top again: what was removed is gone,
+        // and every name either goes, is moved aside, or fails the removal.
+        for _ in 0..REMOVE_ROUNDS {
+            let (batch, _) = match raw_names(&sub, REMOVE_BATCH) {
+                Ok(read) => read,
+                Err(err) if denied(err) && self.closed == Closed::MoveAside => {
+                    drop(sub);
+                    return move_aside(dir, name, path);
                 }
                 Err(err) => return Err(io_err(path)(err)),
             };
-            for entry in listing {
-                let entry = entry.map_err(io_err(path))?;
-                let entry_name: &CStr = entry.file_name();
-                let entry_name = entry_name.to_string_lossy().into_owned();
-                if entry_name != "." && entry_name != ".." {
-                    names.push(entry_name);
-                }
+            // What was moved aside here stays (the directory then goes aside
+            // too): it is not taken again.
+            let batch: Vec<CString> = batch
+                .into_iter()
+                .filter(|child| {
+                    self.closed != Closed::MoveAside
+                        || !child.to_bytes().starts_with(ASIDE.as_bytes())
+                })
+                .collect();
+            if batch.is_empty() {
+                break;
             }
-            for entry_name in names {
-                remove_entry(&dir, &entry_name, &format!("{path}/{entry_name}"))?;
-            }
-            drop(dir);
-            match rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR) {
-                Ok(()) | Err(Errno::NOENT) => Ok(()),
-                // Something was moved aside in it, or `lisa` added an entry
-                // meanwhile: the whole directory goes aside.
-                Err(Errno::NOTEMPTY | Errno::EXIST) => move_aside(parent, name, path),
-                Err(err) => Err(io_err(path)(err)),
+            for child in batch {
+                let shown = format!("{path}/{}", child.to_string_lossy());
+                self.remove(&sub, &child, &shown, depth + 1)?;
             }
         }
-        Err(Errno::NOENT) => Ok(()),
-        Err(err) if blocked(err) => match rustix::fs::unlinkat(parent, name, AtFlags::empty()) {
+        drop(sub);
+        match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
             Ok(()) | Err(Errno::NOENT) => Ok(()),
+            // Not empty: something was moved aside in it, or `lisa` added
+            // an entry meanwhile. The whole directory goes aside.
+            Err(Errno::NOTEMPTY | Errno::EXIST) if self.closed == Closed::MoveAside => {
+                move_aside(dir, name, path)
+            }
             Err(err) => Err(io_err(path)(err)),
-        },
-        Err(err) if denied(err) => move_aside(parent, name, path),
-        Err(err) => Err(io_err(path)(err)),
+        }
     }
 }
 
 /// Where [`move_aside`] puts what it moves: a name T11 does not track, so
-/// the drift scan (T08-13) reports it.
-const ASIDE: &str = ".andromeda-removing-";
+/// the drift scan (T08-13) reports it; apart from the names
+/// [`remove_tree`] parks directories under while it removes them.
+const ASIDE: &str = ".andromeda-removing-aside-";
 
 /// Move `name` out of the way within `parent`, a directory of the kernel
 /// account's, which may rename anything in it, under a fresh [`ASIDE`]
 /// name. Nothing is replaced: a name taken is skipped.
-fn move_aside(parent: &OwnedFd, name: &str, path: &str) -> Result<(), LisaError> {
+fn move_aside(parent: &OwnedFd, name: &CStr, path: &str) -> Result<(), LisaError> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     for _ in 0..64 {
         let aside = format!(
@@ -539,6 +704,25 @@ pub(crate) type Target = (String, Option<(u32, Vec<u8>)>);
 
 /// Make each path hold its target, repairing (recovery). Removals first.
 pub(crate) fn align(root: &Path, groups: Groups, targets: &[Target]) -> Result<(), LisaError> {
+    for (path, _) in targets {
+        check_tracked(path)?;
+    }
+    write_targets(root, groups, targets)
+}
+
+/// As [`align`], for a revert of drift: generation content, and the
+/// factory's system skills under `skills/andromeda-*` (T11 §4.12; the
+/// drift scan puts them back between starts, where P3 does at a start).
+pub(crate) fn restore(root: &Path, groups: Groups, targets: &[Target]) -> Result<(), LisaError> {
+    for (path, _) in targets {
+        if !system_skill(path) {
+            check_tracked(path)?;
+        }
+    }
+    write_targets(root, groups, targets)
+}
+
+fn write_targets(root: &Path, groups: Groups, targets: &[Target]) -> Result<(), LisaError> {
     let mut ordered: Vec<&Target> = targets.iter().collect();
     ordered.sort_by(|a, b| match (&a.1, &b.1) {
         (None, Some(_)) => std::cmp::Ordering::Less,
@@ -547,7 +731,6 @@ pub(crate) fn align(root: &Path, groups: Groups, targets: &[Target]) -> Result<(
         (Some(_), Some(_)) => a.0.cmp(&b.0),
     });
     for (path, want) in ordered {
-        check_tracked(path)?;
         set(root, groups, path, want.as_ref())?;
     }
     Ok(())
@@ -577,6 +760,11 @@ fn file_mode(path: &str, manifest_mode: u32) -> (u32, Option<Account>) {
         (base & 0o444) >> 2
     };
     (base | exec, ownership.map(|o| o.group))
+}
+
+/// The mode bits [`align`] gives `path` for a generation's `manifest_mode`.
+pub(crate) fn expected_mode(path: &str, manifest_mode: u32) -> u32 {
+    file_mode(path, manifest_mode).0
 }
 
 fn put(root: &Path, groups: Groups, path: &str, bits: u32, bytes: &[u8]) -> Result<(), LisaError> {
@@ -628,8 +816,12 @@ fn remove(root: &Path, path: &str) -> Result<(), LisaError> {
     };
     remove_entry(walk.parent(), walk.name(), path)?;
     rustix::fs::fsync(walk.parent()).map_err(io_err(path))?;
-    // Empty directories of the content go too; the root, `skills/` and
-    // `plugins/` stay (T04's LISA preflight keeps them).
+    remove_empty_parents(&walk)
+}
+
+/// Empty directories of the content go too; the root, `skills/` and
+/// `plugins/` stay (T04's LISA preflight keeps them).
+fn remove_empty_parents(walk: &Walk) -> Result<(), LisaError> {
     for depth in (1..walk.segments.len().saturating_sub(1)).rev() {
         let segment = walk.segments[depth].as_str();
         match rustix::fs::unlinkat(&walk.dirs[depth], segment, AtFlags::REMOVEDIR) {
@@ -639,4 +831,375 @@ fn remove(root: &Path, path: &str) -> Result<(), LisaError> {
         }
     }
     Ok(())
+}
+
+// The drift scan (T08-13).
+
+/// How deep, in segments below `LISA_HOME`, the drift scan descends: a
+/// directory at this depth is reported whole. Removal holds at most as
+/// many levels at once ([`remove_tree`]). `lisa` can nest directories
+/// without limit, and each level costs a descriptor and a stack frame.
+pub(crate) const MAX_DEPTH: usize = 32;
+
+/// How many directory entries one drift scan looks at, on top of the
+/// files of the generation: `lisa` can create entries without limit, and
+/// the scan holds the store's lock. A directory below `skills/<slug>`
+/// with more is reported whole; past the budget, nothing more is looked
+/// at.
+pub(crate) const MAX_SCAN_ENTRIES: usize = 16_384;
+
+/// A regular file's owner, permission bits, size and number of names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStat {
+    pub mode: u32,
+    pub uid: u32,
+    pub size: u64,
+    pub links: u64,
+}
+
+/// What sits at a path, seen without following a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Node {
+    Absent,
+    File(FileStat),
+    Link,
+    Directory,
+    /// A FIFO, socket or device.
+    Other,
+}
+
+#[allow(clippy::useless_conversion)] // the stat field types differ by platform
+fn node_of(stat: &rustix::fs::Stat) -> Node {
+    match FileType::from_raw_mode(stat.st_mode) {
+        FileType::RegularFile => Node::File(FileStat {
+            mode: u32::from(stat.st_mode) & 0o7777,
+            uid: stat.st_uid,
+            size: u64::try_from(stat.st_size).unwrap_or(0),
+            links: u64::from(stat.st_nlink),
+        }),
+        FileType::Directory => Node::Directory,
+        FileType::Symlink => Node::Link,
+        _ => Node::Other,
+    }
+}
+
+/// Where a path's directory stands.
+pub(crate) enum Parent {
+    /// A directory on the way does not exist: neither does the path.
+    Missing,
+    /// A directory on the way is a link or not a directory. The scan
+    /// reports that directory itself; nothing below it is looked at.
+    Blocked,
+    /// The directory holding the path, opened without following links,
+    /// and the path's last name.
+    Open(OwnedFd, String),
+}
+
+pub(crate) fn parent(root: &Path, path: &str) -> Result<Parent, LisaError> {
+    match walk(root, path, WalkMode::Look) {
+        Ok(Reach::Missing) => Ok(Parent::Missing),
+        Ok(Reach::Blocked) | Err(LisaError::Unsafe { .. }) => Ok(Parent::Blocked),
+        Ok(Reach::Reached(mut walk)) => {
+            let name = walk.segments.pop().unwrap_or_default();
+            let dir = walk.dirs.pop().ok_or_else(|| LisaError::Unsafe {
+                path: path.to_owned(),
+                why: "has no directory".into(),
+            })?;
+            Ok(Parent::Open(dir, name))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// What `name` in `dir` is, without following it.
+pub(crate) fn stat_at(dir: &OwnedFd, name: &str, path: &str) -> Result<Node, LisaError> {
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(node_of(&stat)),
+        Err(Errno::NOENT) => Ok(Node::Absent),
+        Err(err) => Err(io_err(path)(err)),
+    }
+}
+
+/// Whether `name` in `dir` is a directory whose entries can all be read
+/// within `limit`: one `lisa` closed to the kernel, or filled past the
+/// limit, is not.
+pub(crate) fn listable(dir: &OwnedFd, name: &str, path: &str, limit: usize) -> bool {
+    match open_dir_at(dir, name, path) {
+        Ok(Some(sub)) => matches!(raw_names(&sub, limit), Ok((_, false))),
+        _ => false,
+    }
+}
+
+/// `name` in `dir` opened as a directory, never through a link; `None`
+/// when it is gone.
+pub(crate) fn open_dir_at(
+    dir: &OwnedFd,
+    name: &str,
+    path: &str,
+) -> Result<Option<OwnedFd>, LisaError> {
+    match rustix::fs::openat(dir, name, DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(Errno::LOOP | Errno::NOTDIR) => Err(LisaError::Unsafe {
+            path: path.to_owned(),
+            why: "is a symbolic link or a file where a directory belongs".into(),
+        }),
+        Err(err) => Err(io_err(path)(err)),
+    }
+}
+
+/// At most `limit` names in `dir`, without `.` and `..`, from its start
+/// (a fresh descriptor each time); and whether there are more.
+fn raw_names(dir: &OwnedFd, limit: usize) -> Result<(Vec<CString>, bool), Errno> {
+    let mut stream = rustix::fs::Dir::read_from(dir)?;
+    let mut out = Vec::new();
+    while let Some(entry) = stream.read() {
+        let name = entry?.file_name().to_owned();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        if out.len() == limit {
+            return Ok((out, true));
+        }
+        out.push(name);
+    }
+    Ok((out, false))
+}
+
+/// At most `limit` names in `dir`, sorted, without `.` and `..`, and
+/// whether there are more. A name that is not UTF-8 (so not a path T11
+/// classifies) comes as `Err`, as its bytes.
+pub(crate) fn names(
+    dir: &OwnedFd,
+    path: &str,
+    limit: usize,
+) -> Result<(Vec<Result<String, CString>>, bool), LisaError> {
+    let (raw, more) = raw_names(dir, limit).map_err(io_err(path))?;
+    let mut out: Vec<Result<String, CString>> = raw
+        .into_iter()
+        .map(|name| {
+            name.into_string()
+                .map_err(std::ffi::IntoStringError::into_cstring)
+        })
+        .collect();
+    out.sort();
+    Ok((out, more))
+}
+
+/// Whether `name` in `dir` is a directory with nothing in it.
+pub(crate) fn empty_dir(dir: &OwnedFd, name: &str, path: &str) -> bool {
+    match open_dir_at(dir, name, path) {
+        Ok(Some(sub)) => matches!(raw_names(&sub, 1), Ok((names, false)) if names.is_empty()),
+        _ => false,
+    }
+}
+
+/// Remove the directory `name` in `dir` only if it is empty at that
+/// moment: `unlinkat(REMOVEDIR)` refuses one with anything in it, so what
+/// `lisa` writes between a check and the removal is not lost (#250
+/// re-review). `false`: not empty, not a directory, or gone; left to the
+/// next scan.
+pub(crate) fn remove_empty_dir(dir: &OwnedFd, name: &str, path: &str) -> Result<bool, LisaError> {
+    match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
+        Ok(()) => {
+            rustix::fs::fsync(dir).map_err(io_err(path))?;
+            Ok(true)
+        }
+        Err(Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR | Errno::NOENT) => Ok(false),
+        Err(err) => Err(io_err(path)(err)),
+    }
+}
+
+/// Remove the entry `name` (raw bytes: a name that is not UTF-8) in the
+/// directory `parent` of `LISA_HOME` (`skills` or a directory below it), and
+/// all below it, never following a link (#250 re-review: such names only
+/// took the scan's budget, and nothing removed them).
+pub(crate) fn remove_raw(root: &Path, parent: &str, name: &CStr) -> Result<bool, LisaError> {
+    if parent != "skills" {
+        if !parent.starts_with("skills/") {
+            return Err(LisaError::Unsafe {
+                path: parent.to_owned(),
+                why: "only skills/ and what is below it are cleared of names that are not UTF-8"
+                    .into(),
+            });
+        }
+        // Plain segments only (no `.`, `..` or empty ones), a tracked path.
+        check_revertable(parent)?;
+    }
+    let shown = format!("{parent}/{}", name.to_string_lossy());
+    let Reach::Reached(walk) = walk(root, &format!("{parent}/x"), WalkMode::Look)? else {
+        return Ok(false);
+    };
+    let dir = walk.parent();
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => return Ok(false),
+        Err(err) => return Err(io_err(&shown)(err)),
+        Ok(_) => {}
+    }
+    remove_tree(dir, name, &shown, Closed::Fail)?;
+    rustix::fs::fsync(dir).map_err(io_err(&shown))?;
+    Ok(true)
+}
+
+/// A regular file's content, or why it was not read.
+pub(crate) enum Content {
+    Bytes(FileStat, Vec<u8>),
+    /// Over the limit: not read.
+    TooLarge(FileStat),
+    /// Not a regular file with a single name: never read. A second name
+    /// may be a file outside `LISA_HOME` that `lisa` linked here.
+    Not(Node),
+}
+
+/// Read `name` in `dir`, opened without following a link, if it is a
+/// regular file with one name and at most `limit` bytes.
+pub(crate) fn read_at(
+    dir: &OwnedFd,
+    name: &str,
+    path: &str,
+    limit: u64,
+) -> Result<Content, LisaError> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let fd = match rustix::fs::openat(dir, name, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(Content::Not(Node::Absent)),
+        Err(Errno::LOOP) => return Ok(Content::Not(Node::Link)),
+        Err(err) => return Err(io_err(path)(err)),
+    };
+    let node = node_of(&rustix::fs::fstat(&fd).map_err(io_err(path))?);
+    let stat = match node {
+        Node::File(stat) if stat.links == 1 => stat,
+        other => return Ok(Content::Not(other)),
+    };
+    if stat.size > limit {
+        return Ok(Content::TooLarge(stat));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(stat.size).unwrap_or(0));
+    std::fs::File::from(fd)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| LisaError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+        return Ok(Content::TooLarge(stat));
+    }
+    Ok(Content::Bytes(stat, bytes))
+}
+
+/// The target a link names (read from the link, never followed), for the
+/// audit; empty when it cannot be read.
+pub(crate) fn link_target(dir: &OwnedFd, name: &str) -> String {
+    rustix::fs::readlinkat(dir, name, Vec::new())
+        .map(|target| target.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// A path the scan can have found: relative, no empty, `.` or `..` segment
+/// (so no trailing slash), no NUL. Unlike a change's paths, any other
+/// byte a name on disk may hold is allowed, so that a strange name `lisa`
+/// chose can still be reverted.
+fn plain(path: &str) -> Result<Vec<&str>, LisaError> {
+    let bad = path.is_empty()
+        || path.contains('\0')
+        || path
+            .split('/')
+            .any(|segment| matches!(segment, "" | "." | ".."));
+    if bad {
+        return Err(LisaError::Unsafe {
+            path: path.to_owned(),
+            why: "not a plain relative path".into(),
+        });
+    }
+    segments(Path::new(path)).map_err(|err| LisaError::Unsafe {
+        path: path.to_owned(),
+        why: err.to_string(),
+    })
+}
+
+/// Only free content (`skills/<slug>/SKILL.md`) is adopted.
+pub(crate) fn check_free(path: &str) -> Result<(), LisaError> {
+    plain(path)?;
+    match classify(Path::new(path)).map(|c| c.category) {
+        Ok(Category::Free) => Ok(()),
+        Ok(category) => Err(LisaError::NotTracked {
+            path: path.to_owned(),
+            category,
+        }),
+        Err(err) => Err(LisaError::Unsafe {
+            path: path.to_owned(),
+            why: err.to_string(),
+        }),
+    }
+}
+
+/// What a revert may remove or replace: generation content, a skill's own
+/// directory (`skills/<slug>`), what T11 refuses (`tool.js`,
+/// `approved.json`, a refused name: removed, T11 §4.2.4 P4) and anything
+/// under the Ring 0 skill prefix `skills/andromeda-*` (T11 §4.12: what is
+/// not the factory's is removed). Never `LISA_HOME`, `skills/` or
+/// `plugins/` themselves, `plugins/andromeda/**`, a Ring 0 fixed path or
+/// an untracked one.
+pub(crate) fn check_revertable(path: &str) -> Result<(), LisaError> {
+    let parts = plain(path)?;
+    let category = classify(Path::new(path))
+        .map_err(|err| LisaError::Unsafe {
+            path: path.to_owned(),
+            why: err.to_string(),
+        })?
+        .category;
+    match (category, parts.as_slice()) {
+        (Category::Protected | Category::Free | Category::Denied, _)
+        | (Category::Structural, ["skills", _]) => Ok(()),
+        (Category::Immutable, _) if system_skill(path) => Ok(()),
+        (category, _) => Err(LisaError::NotTracked {
+            path: path.to_owned(),
+            category,
+        }),
+    }
+}
+
+/// Remove whatever is at `path`: a file, a link (never what it names), or
+/// a directory and everything below it, each level opened without
+/// following a link. Then the directories left empty below `skills/` and
+/// `plugins/`.
+pub(crate) fn remove_any(root: &Path, path: &str) -> Result<(), LisaError> {
+    check_revertable(path)?;
+    let Reach::Reached(walk) = walk(root, path, WalkMode::Look)? else {
+        return Ok(());
+    };
+    let name = CString::new(walk.name()).map_err(|_| LisaError::Unsafe {
+        path: path.to_owned(),
+        why: "has a NUL byte".into(),
+    })?;
+    remove_tree(walk.parent(), &name, path, Closed::Fail)?;
+    rustix::fs::fsync(walk.parent()).map_err(io_err(path))?;
+    remove_empty_parents(&walk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #250 re-review: an empty skill directory goes only while it is
+    /// empty. One `lisa` wrote into after the check stays with what it
+    /// holds; something else, or nothing, under the name is left alone.
+    #[test]
+    fn an_empty_directory_goes_only_while_empty() {
+        let root = std::env::temp_dir().join(format!("andromeda-empty-dir-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("full")).unwrap();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::write(root.join("full/SKILL.md"), b"x").unwrap();
+        std::fs::write(root.join("file"), b"x").unwrap();
+        let dir = open_root(&root).unwrap();
+        assert!(!remove_empty_dir(&dir, "full", "skills/full").unwrap());
+        assert!(root.join("full/SKILL.md").exists());
+        assert!(!remove_empty_dir(&dir, "file", "skills/file").unwrap());
+        assert!(root.join("file").exists());
+        assert!(!remove_empty_dir(&dir, "gone", "skills/gone").unwrap());
+        assert!(remove_empty_dir(&dir, "empty", "skills/empty").unwrap());
+        assert!(!root.join("empty").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

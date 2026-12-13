@@ -24,7 +24,7 @@ use crate::output::{Chunk, Utf8Splitter};
 use crate::package::{APT_CAPS, SECCOMP_POLICY};
 use crate::proto::{
     AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest, HelperCapabilities,
-    LandlockStatus, PackageManagerMode, Signal, SignalTarget, SpawnLimits,
+    LandlockStatus, PackageManagerMode, PackageManagerReport, Signal, SignalTarget, SpawnLimits,
 };
 use crate::spawner::{ProcessControl, ProcessEvent};
 use crate::store::AuditEvent;
@@ -39,6 +39,27 @@ pub struct AptDiff {
     /// approval (#187 review). Required for `install` and `remove`.
     pub change: String,
     pub generation: u64,
+    /// Whether the run carries the change out or undoes it (#225 NOTE: an
+    /// undo's removal was audited as an approved removal).
+    pub purpose: AptPurpose,
+}
+
+/// What an apt run does with its approved change; in the audit record's
+/// `approval.purpose`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AptPurpose {
+    /// Carries the change out: the names are exactly its installs or its
+    /// removals.
+    #[default]
+    Apply,
+    /// Undoes an apply of the change: removes names listed among the
+    /// change's installs (`AptDiff::install`), and installs nothing. The
+    /// executor checks the names against that list only; what the apply
+    /// actually installed is the caller's to know (T08-10's undo), and apt
+    /// still takes the reverse dependencies of what it removes (#289
+    /// review).
+    Undo,
 }
 
 /// T02's `os_packages` entry of the current generation.
@@ -127,6 +148,17 @@ fn output(exec: ExecId, seq: u64, chunk: Chunk) -> OutputEvent {
 }
 
 impl super::ExecService {
+    /// The helper's report on the root apt channel, while it is connected:
+    /// a caller tells a withdrawn channel from a closed one by it (both are
+    /// `PackageManagerUnavailable` to [`apt`](Self::apt)).
+    #[must_use]
+    pub fn package_channel(&self) -> Option<PackageManagerReport> {
+        self.inner
+            .backend()
+            .capabilities()
+            .map(|c| c.root_package_manager)
+    }
+
     /// T02's `BrokerFacts.privileged_executor` (T06 §4.4.3).
     #[must_use]
     pub fn privileged_executor(&self) -> bool {
@@ -238,6 +270,7 @@ impl super::ExecService {
         }
         let approval = serde_json::json!({
             "change": run.approved.change, "generation": run.approved.generation,
+            "purpose": run.approved.purpose,
         });
         tokio::spawn(drive(Arc::clone(inner), request, approval, tx, signal_rx));
         Ok(AptStream { id, events: rx })
@@ -252,18 +285,33 @@ impl super::ExecService {
 }
 
 /// The names are exactly the approved change's, and an install or remove
-/// names that change.
+/// names that change. An undo is a removal of some of the change's
+/// installs, named once each.
 fn check_approval(run: &AptRun) -> Result<(), ExecError> {
-    let wanted = match run.operation {
-        AptOperation::Update => BTreeSet::new(),
-        AptOperation::Install => names(&run.approved.install),
-        AptOperation::Remove => names(&run.approved.remove),
-    };
     if run.operation != AptOperation::Update && run.approved.change.is_empty() {
         return Err(ExecError::BadRequest(
             "an install or remove names the approved change it carries out".into(),
         ));
     }
+    if run.approved.purpose == AptPurpose::Undo {
+        let installed = names(&run.approved.install);
+        let packages = names(&run.packages);
+        if run.operation != AptOperation::Remove
+            || packages.is_empty()
+            || packages.len() != run.packages.len()
+            || !packages.is_subset(&installed)
+        {
+            return Err(ExecError::BadRequest(
+                "an undo removes only packages its approved change installed".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let wanted = match run.operation {
+        AptOperation::Update => BTreeSet::new(),
+        AptOperation::Install => names(&run.approved.install),
+        AptOperation::Remove => names(&run.approved.remove),
+    };
     if names(&run.packages) != wanted || run.packages.len() != wanted.len() {
         return Err(ExecError::BadRequest(
             "the package names are not exactly the approved packages.toml change".into(),
