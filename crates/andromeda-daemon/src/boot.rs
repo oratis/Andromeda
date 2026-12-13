@@ -1634,28 +1634,12 @@ impl Booted {
         stop(&self.writer, &self.audit, reason, None).await;
     }
 
-    /// Step 12, then serve until `shutdown` resolves; then stop accepting,
-    /// give requests in flight [`SHUTDOWN_GRACE`], write `daemon.stopping`
-    /// and stop the writer.
-    ///
-    /// # Errors
-    /// `socket_in_use` when a listener cannot be bound (after
-    /// `daemon.stopping` is written).
-    pub async fn serve(
-        mut self,
-        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> Result<(), StartupFailure> {
-        let limits = &self.config.limits;
-        let guard = Arc::new(Guard::new(
-            Arc::clone(&self.stopped),
-            limits.request_body_bytes,
-            limits.change_body_bytes,
-        ));
-        // One budget for all listeners (T04 §4.13), from the configuration.
-        let conn_limits = listen::ConnLimits::new(
-            usize::try_from(limits.max_connections).unwrap_or(usize::MAX),
-            listen::IDLE_TIMEOUT,
-        );
+    /// Step 12's sockets, all bound; at the first that cannot be, the
+    /// start is refused (recorded and audited).
+    async fn bind_sockets(
+        &self,
+    ) -> Result<Vec<(ListenerKind, PathBuf, std::os::unix::net::UnixListener)>, StartupFailure>
+    {
         let mut bound = Vec::new();
         for (kind, path) in self.sockets() {
             let parent = path.parent().map(Path::to_owned);
@@ -1680,6 +1664,32 @@ impl Booted {
                 }
             }
         }
+        Ok(bound)
+    }
+
+    /// Step 12, then serve until `shutdown` resolves; then stop accepting,
+    /// give requests in flight [`SHUTDOWN_GRACE`], write `daemon.stopping`
+    /// and stop the writer.
+    ///
+    /// # Errors
+    /// `socket_in_use` when a listener cannot be bound (after
+    /// `daemon.stopping` is written).
+    pub async fn serve(
+        mut self,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<(), StartupFailure> {
+        let limits = &self.config.limits;
+        let guard = Arc::new(Guard::new(
+            Arc::clone(&self.stopped),
+            limits.request_body_bytes,
+            limits.change_body_bytes,
+        ));
+        // One budget for all listeners (T04 §4.13), from the configuration.
+        let conn_limits = listen::ConnLimits::new(
+            usize::try_from(limits.max_connections).unwrap_or(usize::MAX),
+            listen::IDLE_TIMEOUT,
+        );
+        let bound = self.bind_sockets().await?;
         let _ = fs::remove_file(self.paths.logs_dir().join("startup-failure.json"));
         // Step 10's listener is served from here on, before step 13
         // starts LISA, whose model requests go through it.
