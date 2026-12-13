@@ -4,15 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use andromeda_core::{
-    CallId, CapabilityId, Decision, Effect, Envelope, GenerationId, PermissionMode, Principal,
-    SessionId, SessionOrigin, TaintState, Usage,
+    ApprovalId, CallId, CapabilityId, Decision, Effect, Envelope, EnvelopeId, GenerationId,
+    PermissionMode, Principal, Resource, SessionId, SessionOrigin, TaintState, Usage,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::record::{
-    AuthorizedExec, CallRec, CloseReason, ExecutedRec, OpenedRec, OutcomeRec, SessionLine,
-    SessionRec,
+    AuthorizedExec, CallRec, CloseReason, ExecutedRec, OpenedRec, OutcomeRec, ResignReason,
+    SessionLine, SessionRec,
 };
 
 /// How many calls a session keeps in memory for replay and `GET`.
@@ -30,26 +30,81 @@ pub struct CallEntry {
     /// The envelope the call was decided under.
     pub generation: GenerationId,
     pub posture_digest: String,
+    /// Its ID (none in a checkpoint written before T03-16 recorded it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<EnvelopeId>,
     /// The execution that ran this call's `Execute`, once started.
     pub consumed_by: Option<String>,
     /// When that execution started (the `executed` record's time).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed_at: Option<DateTime<Utc>>,
+    /// The approval that allowed the call, and what it gave for the rest of
+    /// the session (the `call` record's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_approval: Option<ApprovalId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_grants: Vec<Resource>,
+}
+
+impl CallEntry {
+    /// The entry of a `call` record folded in at `at` under `envelope`.
+    #[must_use]
+    pub fn decided(call: &CallRec, at: DateTime<Utc>, envelope: &Envelope) -> Self {
+        Self {
+            tool: call.tool.clone(),
+            request_digest: call.request_digest.clone(),
+            decision: call.decision.clone(),
+            at,
+            outcome: None,
+            execute: call.execute.clone(),
+            generation: envelope.generation,
+            posture_digest: envelope.posture_digest.clone(),
+            envelope: Some(envelope.id),
+            consumed_by: None,
+            executed_at: None,
+            used_approval: call.used_approval,
+            session_grants: call.session_grants.clone(),
+        }
+    }
+
+    /// An `executed` record for this call, at `at`.
+    fn executed(&mut self, executed: &ExecutedRec, at: DateTime<Utc>) -> Result<(), String> {
+        if self.decision.effect != Effect::Allow || self.execute.is_none() {
+            return Err("`executed` for a call that may not run".into());
+        }
+        if self.consumed_by.is_some() {
+            return Err("a call executed twice".into());
+        }
+        self.consumed_by = Some(executed.exec.clone());
+        self.executed_at = Some(at);
+        Ok(())
+    }
 }
 
 /// The most recent calls, oldest first; a call decided again (an `Ask`
-/// later allowed) moves to the end.
+/// later allowed) moves to the end. The calls that left the window are
+/// remembered by ID only (`older`): their records are in the log, where
+/// the cold path reads them (T03 §4.7.2); any other ID is a call the
+/// session never had, known without reading anything.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecentCalls {
     order: VecDeque<CallId>,
     entries: BTreeMap<CallId, CallEntry>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    older: BTreeSet<CallId>,
 }
 
 impl RecentCalls {
     #[must_use]
     pub fn get(&self, call: CallId) -> Option<&CallEntry> {
         self.entries.get(&call)
+    }
+
+    /// `call` left the window: its entry is only in the log.
+    #[must_use]
+    pub fn is_older(&self, call: CallId) -> bool {
+        self.older.contains(&call)
     }
 
     #[must_use]
@@ -75,10 +130,13 @@ impl RecentCalls {
         if self.entries.insert(call, entry).is_some() {
             self.order.retain(|c| *c != call);
         }
+        // An older call decided again is back in the window.
+        self.older.remove(&call);
         self.order.push_back(call);
         while self.order.len() > RECENT_CALLS {
             if let Some(old) = self.order.pop_front() {
                 self.entries.remove(&old);
+                self.older.insert(old);
             }
         }
     }
@@ -89,21 +147,59 @@ impl RecentCalls {
         }
     }
 
-    /// A call older than the kept calls cannot be checked here; its
-    /// authorization is stale for the executor anyway (T06 §4.12.3).
+    /// A call older than the kept calls is not checked here: the cold path
+    /// checks it (`CallTrail`), which the service consults before it writes
+    /// `executed` for such a call.
     fn set_executed(&mut self, executed: &ExecutedRec, at: DateTime<Utc>) -> Result<(), String> {
-        let Some(entry) = self.entries.get_mut(&executed.call) else {
-            return Ok(());
-        };
-        if entry.decision.effect != Effect::Allow || entry.execute.is_none() {
-            return Err("`executed` for a call that may not run".into());
+        match self.entries.get_mut(&executed.call) {
+            Some(entry) => entry.executed(executed, at),
+            None => Ok(()),
         }
-        if entry.consumed_by.is_some() {
-            return Err("a call executed twice".into());
+    }
+}
+
+/// One call followed through a whole log (the cold path, T03 §4.7.2): its
+/// entry as `SessionState::recent` would hold it if the window kept every
+/// call. Feed it each line after the state has folded it in.
+#[derive(Debug, Clone)]
+pub struct CallTrail {
+    call: CallId,
+    entry: Option<CallEntry>,
+}
+
+impl CallTrail {
+    #[must_use]
+    pub fn new(call: CallId) -> Self {
+        Self { call, entry: None }
+    }
+
+    /// Follow `line`, which `state` has just folded in.
+    ///
+    /// # Errors
+    /// An `executed` record the call does not allow (as the fold refuses it).
+    pub fn follow(&mut self, state: &SessionState, line: &SessionLine) -> Result<(), String> {
+        match &line.rec {
+            SessionRec::Call(c) if c.decision.call == self.call => {
+                self.entry = Some(CallEntry::decided(c, line.ts, &state.envelope));
+            }
+            SessionRec::Outcome(o) if o.call == self.call => {
+                if let Some(entry) = &mut self.entry {
+                    entry.outcome = Some((**o).clone());
+                }
+            }
+            SessionRec::Executed(e) if e.call == self.call => {
+                if let Some(entry) = &mut self.entry {
+                    entry.executed(e, line.ts)?;
+                }
+            }
+            _ => {}
         }
-        entry.consumed_by = Some(executed.exec.clone());
-        entry.executed_at = Some(at);
         Ok(())
+    }
+
+    #[must_use]
+    pub fn into_entry(self) -> Option<CallEntry> {
+        self.entry
     }
 }
 
@@ -152,6 +248,12 @@ pub struct SessionState {
     pub confirmed: BTreeSet<andromeda_policy::ConfirmKey>,
     pub recent: RecentCalls,
     pub calls_total: u64,
+    /// The envelopes replaced by an `approval_grants` re-issue since the
+    /// last re-issue for a generation or posture (T03-16): an approval
+    /// asked under one of them went stale only because another approval
+    /// added the session's grants since (T03 §4.9.2).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub replaced_for_grants: BTreeSet<EnvelopeId>,
 }
 
 /// `taint` with its `dropped` count set: `TaintState` only counts drops
@@ -231,6 +333,7 @@ impl SessionState {
             confirmed: BTreeSet::new(),
             recent: RecentCalls::default(),
             calls_total: 0,
+            replaced_for_grants: BTreeSet::new(),
         })
     }
 
@@ -281,6 +384,14 @@ impl SessionState {
                         *to = to.saturating_add(&usage);
                     }
                 }
+                match r.reason {
+                    ResignReason::ApprovalGrants => {
+                        self.replaced_for_grants.insert(self.envelope.id);
+                    }
+                    ResignReason::Generation | ResignReason::Posture => {
+                        self.replaced_for_grants.clear();
+                    }
+                }
                 // A grant's keys move with its usage (a grant carried as it is
                 // keeps its ID and its keys); a rule's stay only if the rule
                 // is unchanged (T02 `kept_confirm_rules`).
@@ -326,18 +437,7 @@ impl SessionState {
         self.confirmed.extend(call.newly_confirmed.iter().cloned());
         self.recent.put(
             call.decision.call,
-            CallEntry {
-                tool: call.tool.clone(),
-                request_digest: call.request_digest.clone(),
-                decision: call.decision.clone(),
-                at,
-                outcome: None,
-                execute: call.execute.clone(),
-                generation: self.envelope.generation,
-                posture_digest: self.envelope.posture_digest.clone(),
-                consumed_by: None,
-                executed_at: None,
-            },
+            CallEntry::decided(call, at, &self.envelope),
         );
     }
 }

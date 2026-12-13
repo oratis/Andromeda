@@ -34,13 +34,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use andromeda_core::{Budget, Paths, Principal, SessionId, Usage};
+use andromeda_core::{Budget, GenerationId, HostPattern, Paths, Principal, SessionId, Usage};
 use andromeda_executor::egress::{
-    CredentialTable, Decision, EgressGrant, EgressPolicy, EgressProxy, Holder, Route, route,
+    CredentialKind, CredentialTable, Decision, EgressGrant, EgressPolicy, EgressProxy, Holder,
+    Route, route,
 };
 use andromeda_gateway::audit::{AuditEntry, AuditError, AuditFuture, AuditPipe, GatewayAudit};
 use andromeda_gateway::meter::{
@@ -55,11 +56,14 @@ use andromeda_gateway::upstream::{
 };
 use andromeda_gateway::{GatewayConfig, GatewayDeploy, SecretStore, TokenLabel, TokenStore};
 use andromeda_harness::manifest::harness::{BudgetWindow, HarnessToml};
-use andromeda_policy::{EgressDecision, RuleSet, decide_egress, denied_address};
-use andromeda_runtime::sessions::KernelContext;
+use andromeda_policy::{
+    EgressDecision, RuleSet, decide_egress, denied_address, generation_egress_hosts,
+    harness_egress_hosts,
+};
+use andromeda_runtime::sessions::{ContextSnapshot, KernelContext};
 use andromeda_runtime::usage::{self, Reservation, Source};
 use andromeda_runtime::{AuditEvent, AuditLog, Durability, UsageStore};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -418,32 +422,193 @@ impl GatewayAudit for KernelAudit {
 /// in force in the kernel context at each connection, so a reload's new
 /// `deny_host` holds for the next connection (T04-11, #340 review): a copy
 /// taken at step 10 would let a tightening go silently unenforced.
-pub struct RulesEgress(pub Arc<dyn KernelContext>);
+pub struct RulesEgress {
+    context: Arc<dyn KernelContext>,
+    harness: Option<HarnessEgress>,
+}
 
 impl RulesEgress {
+    /// Without LISA's list: a `harness-*` `Live` grant is refused
+    /// ([`LIVE_GRANT_PENDING`]).
+    #[must_use]
+    pub fn new(context: Arc<dyn KernelContext>) -> Self {
+        Self {
+            context,
+            harness: None,
+        }
+    }
+
+    /// With what LISA's `harness-*` `Live` list is built from.
+    #[must_use]
+    pub fn with_harness(mut self, harness: HarnessEgress) -> Self {
+        self.harness = Some(harness);
+        self
+    }
+
     fn rules(&self) -> Arc<RuleSet> {
-        Arc::clone(&self.0.snapshot().rules)
+        Arc::clone(&self.context.snapshot().rules)
     }
 }
 
-/// The rule a `Live` grant is refused by until step 7 brings what decides
-/// it (the generation's manifests, the posture, the live envelopes).
+/// The `Approval` `Network` grants of the live harness envelopes (T03
+/// `SessionService::approved_network`, #401), the second half of LISA's
+/// `harness-*` list.
+pub trait ApprovedNetwork: Send + Sync {
+    fn approved_network(&self, now: DateTime<Utc>) -> Arc<[(HostPattern, Option<u16>)]>;
+}
+
+/// None yet: until #401's session-service read is wired, LISA's list is
+/// the generation's part alone.
+pub struct NoApproved;
+
+impl ApprovedNetwork for NoApproved {
+    fn approved_network(&self, _: DateTime<Utc>) -> Arc<[(HostPattern, Option<u16>)]> {
+        Arc::from(Vec::new())
+    }
+}
+
+/// What LISA's `harness-*` `Live` list is built from (T06 §4.9.3): T02's
+/// `harness_egress_hosts` over the current generation's manifest hosts
+/// (T08 V9 `generation_hosts`: provider upstreams, channels, tools'
+/// `requires.network`, HTTP MCP servers; read once per generation) and the
+/// posture, plus the live harness envelopes' approved `Network` grants.
+pub struct HarnessEgress {
+    paths: Paths,
+    secrets: Arc<SecretStore>,
+    approved: Arc<dyn ApprovedNetwork>,
+    manifest: Mutex<Option<(GenerationId, Arc<Vec<HostPattern>>)>>,
+}
+
+impl HarnessEgress {
+    #[must_use]
+    pub fn new(
+        paths: Paths,
+        secrets: Arc<SecretStore>,
+        approved: Arc<dyn ApprovedNetwork>,
+    ) -> Self {
+        Self {
+            paths,
+            secrets,
+            approved,
+            manifest: Mutex::new(None),
+        }
+    }
+
+    /// The generation's declared hosts, read once per generation.
+    fn manifest(&self, generation: GenerationId) -> Result<Arc<Vec<HostPattern>>, String> {
+        if let Some((cached, hosts)) =
+            &*self.manifest.lock().unwrap_or_else(PoisonError::into_inner)
+            && *cached == generation
+        {
+            return Ok(Arc::clone(hosts));
+        }
+        let store = andromeda_harness::store::GenerationStore::open(&self.paths.generations_dir())
+            .map_err(|e| e.to_string())?;
+        let builtin = std::fs::read_to_string(self.paths.builtin_providers())
+            .map_err(|e| format!("{}: {e}", self.paths.builtin_providers().display()))?;
+        let models = crate::change_routes::Models {
+            builtin: &builtin,
+            secrets: &self.secrets,
+        };
+        let hosts = Arc::new(
+            andromeda_harness::change::generation_hosts(
+                &store,
+                &andromeda_harness::view::Layout::of(&self.paths),
+                generation,
+                &models,
+                &andromeda_harness::change::ChannelUrls,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        *self.manifest.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((generation, Arc::clone(&hosts)));
+        Ok(hosts)
+    }
+
+    /// LISA's list now, in the allowlist's string form.
+    fn list(&self, snapshot: &ContextSnapshot) -> Result<Vec<String>, String> {
+        let manifest = self.manifest(snapshot.generation)?;
+        let mut hosts = harness_egress_hosts(&snapshot.rules, snapshot.posture.kind, &manifest);
+        for (pattern, port) in self.approved.approved_network(Utc::now()).iter() {
+            if let Some(text) = allowlist_entry(pattern, *port)
+                && !hosts.contains(&text)
+            {
+                hosts.push(text);
+            }
+        }
+        Ok(hosts)
+    }
+}
+
+/// A host pattern in the egress allowlist's string form (T02 `egress`):
+/// `host` or `.suffix`, with `:port` (an IPv6 literal in brackets) when only
+/// that port is allowed.
+fn allowlist_entry(pattern: &HostPattern, port: Option<u16>) -> Option<String> {
+    let wire = serde_json::to_value(pattern).ok()?;
+    let host = wire.get("host").or_else(|| wire.get("suffix"))?.as_str()?;
+    Some(match port {
+        Some(port) if host.contains(':') => format!("[{host}]:{port}"),
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    })
+}
+
+/// The rule a `Live` grant of LISA's (`harness-*`) is refused by when this
+/// kernel has no list for it ([`RulesEgress::new`] alone).
 pub const LIVE_GRANT_PENDING: &str = "live_grant_pending";
 
+/// The rule LISA's `Live` grant is refused by when its generation's hosts
+/// cannot be read (fail closed).
+pub const HARNESS_HOSTS_UNKNOWN: &str = "harness_hosts_unknown";
+
 impl EgressPolicy for RulesEgress {
+    /// T06 §4.9.3's table: a snapshot (`Hosts`, `HostsOnPorts`) as issued;
+    /// `full` any host; `Live` decided now from the rules in force: an
+    /// operator's or the kernel's execution (`exec-*`) and a tool service
+    /// (`svc-*`) reach the current generation's `[[egress]]` entries that
+    /// need no confirmation (T02 `generation_egress_hosts`: nobody can
+    /// confirm a proxied connection). `deny_host` and the forbidden address
+    /// ranges come first in every case.
     fn decide(&self, holder: &Holder, host: &str, port: u16) -> Decision {
+        let snapshot = self.context.snapshot();
+        let rules = Arc::clone(&snapshot.rules);
+        let live;
         let allowed = match &holder.grant {
             EgressGrant::Hosts(hosts) | EgressGrant::HostsOnPorts { hosts, .. } => {
                 Some(hosts.as_slice())
             }
             EgressGrant::Any => None,
-            EgressGrant::Live => {
-                return Decision::Deny {
-                    rule: LIVE_GRANT_PENDING.to_owned(),
-                };
-            }
+            EgressGrant::Live => match holder.kind {
+                CredentialKind::Exec | CredentialKind::Service => {
+                    live = generation_egress_hosts(&rules);
+                    Some(live.as_slice())
+                }
+                CredentialKind::Harness => match self.harness.as_ref().map(|h| h.list(&snapshot)) {
+                    Some(Ok(list)) => {
+                        live = list;
+                        Some(live.as_slice())
+                    }
+                    Some(Err(why)) => {
+                        tracing::warn!(error = %why, "LISA's egress list cannot be read: refused");
+                        return Decision::Deny {
+                            rule: HARNESS_HOSTS_UNKNOWN.to_owned(),
+                        };
+                    }
+                    None => {
+                        return Decision::Deny {
+                            rule: LIVE_GRANT_PENDING.to_owned(),
+                        };
+                    }
+                },
+                // The apt channel's grant is always a snapshot.
+                CredentialKind::Apt => {
+                    return Decision::Deny {
+                        rule: LIVE_GRANT_PENDING.to_owned(),
+                    };
+                }
+            },
         };
-        match decide_egress(&self.rules(), allowed, host, port) {
+        match decide_egress(&rules, allowed, host, port) {
             EgressDecision::Allow { literal } => Decision::Allow { literal },
             EgressDecision::Deny { rule } => Decision::Deny { rule },
         }
@@ -1357,9 +1522,15 @@ impl ModelGateway {
         let egress_credentials = Arc::new(CredentialTable::default());
         let proxy = EgressProxy::new(
             Arc::clone(&egress_credentials),
-            Arc::new(RulesEgress(
-                Arc::clone(step.context) as Arc<dyn KernelContext>
-            )),
+            Arc::new(
+                RulesEgress::new(Arc::clone(step.context) as Arc<dyn KernelContext>).with_harness(
+                    HarnessEgress::new(
+                        step.paths.clone(),
+                        Arc::clone(step.secrets),
+                        Arc::new(NoApproved),
+                    ),
+                ),
+            ),
             Arc::new(andromeda_executor::egress::SystemResolver),
         );
         let tokens = Arc::new(step.tokens);
