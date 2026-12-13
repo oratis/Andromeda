@@ -1,0 +1,51 @@
+{
+  "change": "<change>",
+  "classification": {
+    "adds_egress": [],
+    "adds_secret_refs": [],
+    "direction": "neutral",
+    "executable": true,
+    "kinds": [
+      "service"
+    ],
+    "packages": [],
+    "ring": "ring2"
+  },
+  "digest": "<digest>",
+  "effects": {
+    "new_egress": [],
+    "new_secret_refs": [],
+    "packages": {
+      "install": [],
+      "remove": []
+    },
+    "restarts": [
+      "service:web"
+    ]
+  },
+  "files": [
+    {
+      "diff": "new file mode 0644\n--- /dev/null\n+++ b/services/web.toml\n@@ -0,0 +1,6 @@\n+schema = 1\n+name = \"web\"\n+account = \"tool\"\n+argv = [\"/usr/bin/web\"]\n+cwd = \"/workspace\"\n+profile = \"desktop\"\n",
+      "domain": "andromeda",
+      "is_text": true,
+      "mode": "0644",
+      "op": "put",
+      "path": "services/web.toml"
+    }
+  ],
+  "requires_confirmation": true,
+  "why": [
+    {
+      "code": "mode_ask_mutating",
+      "message": "the session asks before changes"
+    },
+    {
+      "code": "executable_content",
+      "message": "the change adds executable content"
+    },
+    {
+      "code": "needs_confirmation",
+      "message": "this action needs a person's confirmation"
+    }
+  ]
+}
