@@ -120,6 +120,9 @@ fn code(code: Code) -> &'static str {
             "No sandbox backend is available and degrading is not allowed: see `andromeda \
              doctor`."
         }
+        Code::ApplyUnavailable => {
+            "The approved change cannot take effect right now; it stays approved."
+        }
         Code::StorageUnavailable => {
             "The state volume cannot be written (a full disk?), so nothing that must be \
              audited can run: free space, then see `andromeda doctor`."
@@ -185,6 +188,23 @@ pub(super) fn render(message: &Msg) -> String {
             }
             text
         }
+        Msg::ApplyUnavailable { reason } => match reason.as_deref() {
+            Some("not_wired") => "This build of andromedad cannot apply changes yet: the \
+                                  change stays approved. Applying it again will not help until \
+                                  a build that can apply changes is installed."
+                .to_owned(),
+            Some("components_not_ready") => "The kernel's parts are not up yet: the change stays \
+                                             approved. Apply it again shortly; see `andromeda \
+                                             doctor`."
+                .to_owned(),
+            Some(other) => format!(
+                "The approved change cannot take effect right now (reason: {other}); it stays \
+                 approved."
+            ),
+            None => {
+                "The approved change cannot take effect right now; it stays approved.".to_owned()
+            }
+        },
         Msg::NeedsOperatorOther {
             principal,
             who: identity,
@@ -636,6 +656,52 @@ fn keys(message: &KeysMsg) -> String {
              confirm on."
         ),
         KeysMsg::Removed { name } => format!("Deleted {name}."),
+        KeysMsg::KeyWorks {
+            provider,
+            status,
+            latency_ms,
+            model,
+            listed,
+        } => {
+            let details: Vec<String> = status
+                .map(|status| format!("HTTP {status}"))
+                .into_iter()
+                .chain(latency_ms.map(|latency| format!("{latency} ms")))
+                .collect();
+            let details = if details.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", details.join(", "))
+            };
+            let passed = format!("passed{details}");
+            match (model, listed) {
+                (Some(model), Some(false)) => format!(
+                    "{provider} ✘ the key works{details}, but {model}, which the routes use, is \
+                     not in the provider's model list. Choose another model with \
+                     `andromeda setup`."
+                ),
+                (Some(model), Some(true)) => {
+                    format!("{provider} ✔ {passed} · {model} is in the model list")
+                }
+                _ => format!("{provider} ✔ {passed}"),
+            }
+        }
+        KeysMsg::NothingToTest => "No provider has a stored key. Store one with \
+                                   `andromeda keys add <provider>`."
+            .to_owned(),
+        KeysMsg::TestUnavailable => {
+            "andromedad cannot probe providers yet; nothing was tested.".to_owned()
+        }
+        KeysMsg::ProbeRefused { provider, detail } => {
+            format!("{provider} ✘ andromedad refused the probe: {detail}")
+        }
+        KeysMsg::NotEnabled { provider } => {
+            format!("{provider} – not enabled; its key was not tested")
+        }
+        KeysMsg::TestFailed { failed, total } => format!(
+            "{failed} of {total} {} did not pass.",
+            if *total == 1 { "provider" } else { "providers" }
+        ),
     }
 }
 

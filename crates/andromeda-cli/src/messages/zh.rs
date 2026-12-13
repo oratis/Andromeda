@@ -89,6 +89,7 @@ fn code(code: Code) -> &'static str {
         Code::BudgetExhausted => "预算已用尽：参见 `andromeda usage`。",
         Code::LimitExceeded => "达到了数量上限（会话数、待定事项数等）：先结束或关闭一些。",
         Code::SandboxUnavailable => "没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。",
+        Code::ApplyUnavailable => "已批准的变更暂时无法生效，变更保持已批准。",
         Code::StorageUnavailable => {
             "状态卷不可写（磁盘满？），所有需要审计的操作都无法进行：腾出空间后参见 `andromeda doctor`。"
         }
@@ -155,6 +156,18 @@ pub(super) fn render(message: &Msg) -> String {
             }
             text
         }
+        Msg::ApplyUnavailable { reason } => match reason.as_deref() {
+            Some("not_wired") => "这个版本的 andromedad 还不能应用变更：变更保持已批准。\
+                                  在装上能应用变更的版本之前，再次应用也没有用。"
+                .to_owned(),
+            Some("components_not_ready") => {
+                "内核的部件还没有就绪：变更保持已批准。稍后再应用一次；\
+                                             参见 `andromeda doctor`。"
+                    .to_owned()
+            }
+            Some(other) => format!("已批准的变更暂时无法生效（原因：{other}），变更保持已批准。"),
+            None => "已批准的变更暂时无法生效，变更保持已批准。".to_owned(),
+        },
         Msg::NeedsOperatorOther {
             principal,
             who: identity,
@@ -554,6 +567,48 @@ fn keys(message: &KeysMsg) -> String {
             format!("删除 {name} 需要确认：没有可以确认的终端时请带 --yes。")
         }
         KeysMsg::Removed { name } => format!("已删除 {name}。"),
+        KeysMsg::KeyWorks {
+            provider,
+            status,
+            latency_ms,
+            model,
+            listed,
+        } => {
+            let details: Vec<String> = status
+                .map(|status| format!("HTTP {status}"))
+                .into_iter()
+                .chain(latency_ms.map(|latency| format!("{latency} ms")))
+                .collect();
+            let details = if details.is_empty() {
+                String::new()
+            } else {
+                format!("（{}）", details.join("，"))
+            };
+            let passed = format!("通过{details}");
+            match (model, listed) {
+                (Some(model), Some(false)) => format!(
+                    "{provider} ✘ key 可用{details}，但路由使用的 {model} 不在服务商的模型列表中。\
+                     运行 `andromeda setup` 换一个模型。"
+                ),
+                // A full-width bracket already ends `passed`.
+                (Some(model), Some(true)) if details.is_empty() => {
+                    format!("{provider} ✔ {passed} · {model} 在模型列表中")
+                }
+                (Some(model), Some(true)) => format!("{provider} ✔ {passed}· {model} 在模型列表中"),
+                _ => format!("{provider} ✔ {passed}"),
+            }
+        }
+        KeysMsg::NothingToTest => {
+            "没有已录入 key 的服务商。先运行 `andromeda keys add <服务商>`。".to_owned()
+        }
+        KeysMsg::TestUnavailable => "andromedad 还不能探测服务商，没有测试任何 key。".to_owned(),
+        KeysMsg::ProbeRefused { provider, detail } => {
+            format!("{provider} ✘ andromedad 拒绝了探测：{detail}")
+        }
+        KeysMsg::NotEnabled { provider } => format!("{provider} – 未启用，没有测试它的 key"),
+        KeysMsg::TestFailed { failed, total } => {
+            format!("{total} 个服务商中有 {failed} 个未通过。")
+        }
     }
 }
 
