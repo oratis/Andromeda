@@ -1715,6 +1715,9 @@ fn state(message: &StateMsg) -> String {
         StateMsg::UnknownGroup { group } => {
             format!("[accounts] workspace_group 指定的 {group} 在本机不是一个组")
         }
+        StateMsg::CallTtl { error } => {
+            format!("部署配置被拒绝：{error}（andromedad 同样拒绝它）；什么都没有读取或改动")
+        }
         StateMsg::NothingToResume => "没有中断的导入：无需继续".to_owned(),
         StateMsg::FinishedEarlier { staging } => {
             format!("之前的一次导入（{staging}）已完成，现在卷上就是它；这个导出包没有导入")

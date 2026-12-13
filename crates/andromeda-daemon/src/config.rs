@@ -693,27 +693,22 @@ impl DeploymentConfig {
         Ok(())
     }
 
-    /// F04 §3.5: the ranges the approval broker accepts.
+    /// F04 §3.5: the ranges the approval broker accepts. The call TTL's
+    /// check is `andromeda_lisa::check_call_ttl_seconds`, the one
+    /// `andromeda state import` reads the same configuration with (#424
+    /// review).
     fn validate_approval_ttls(&self) -> Result<(), String> {
-        for (field, value, range) in [
-            (
-                "approvals.call_ttl_seconds",
-                self.approvals.call_ttl_seconds,
-                60..=3600,
-            ),
-            (
-                "approvals.change_ttl_seconds",
-                self.approvals.change_ttl_seconds,
-                600..=604_800,
-            ),
-        ] {
-            if !range.contains(&value) {
-                return Err(format!(
-                    "{field} must be within {}–{}, not {value}",
-                    range.start(),
-                    range.end()
-                ));
-            }
+        andromeda_lisa::check_call_ttl_seconds(self.approvals.call_ttl_seconds)?;
+        let (value, range) = (
+            self.approvals.change_ttl_seconds,
+            crate::approvals::CHANGE_TTL_SECONDS,
+        );
+        if !range.contains(&value) {
+            return Err(format!(
+                "approvals.change_ttl_seconds must be within {}–{}, not {value}",
+                range.start(),
+                range.end()
+            ));
         }
         Ok(())
     }

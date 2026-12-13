@@ -517,7 +517,9 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
    Warden 规则种子 `warden/rules.json` 须与写入的逐字节相同；占位文件 `mcp.json`、`channels.json`、`heartbeat.json` 有代际仓之后算受跟踪的，内容归代际，
    没有代际仓时须与写入的逐字节相同）；P3 是 `andromeda_lisa::p3_files`，与守护进程 P3 用的 `andromeda_lisa::p3` 同一份渲染（同样的已安装模板、T11 默认的钩子档、
    `[approvals] call_ttl_seconds` 推出的时限、路径与本程序版本），`plugins/andromeda/` 下的插件与 `skills/` 下的系统技能须逐字节相同，`plugins/andromeda/` 整棵不存在也可以
-   （重置会删掉它），多一个、少一个或内容不同都算用户状态（`plugins` 类）；没有代际仓（从未启动）时 `plugins/andromeda/` 必须不存在。
+   （重置会删掉它），多一个、少一个或内容不同都算用户状态（`plugins` 类）；插件清单的 `version` 不是本程序版本时另说明卷升级时没有重置（同样提示 `factory-reset --level lisa`，#424 评审）；
+   没有代际仓（从未启动）时 `plugins/andromeda/` 必须不存在。P3 的输入（钩子档与时限）取自 `andromeda_lisa::P3Inputs`，守护进程与导入同一处；
+   `call_ttl_seconds` 按守护进程的检查读，不合格的拒绝、不拿默认值顶替。
    什么都不剩才合格（协调方对 #424 的裁定：与 `generations/`、`usage/`、`tasks/` 一样，启动留下的算出厂状态）。这几份清单都不在导入里另写一遍。否则拒绝，提示先做 `all` 级重置。
    `lisa/` 不合格时的拒绝按类给出个数（配对、设备、Warden 存储、Warden 规则、账户、记忆、会话、其他凭据、改过的设置、插件、其他文件），不列文件名，提示 `sudo andromeda rescue factory-reset --level lisa`，`--yes` 也越不过；
    能命名的几类在取锁之前就查（卷上什么都不变，连锁里的 pid 都不写），其余在锁内对照当前代际的跟踪路径再查一遍。
@@ -541,7 +543,8 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
    有中断的导入时，带导出包运行 `state import` 在取锁之前就拒绝并提示先 `--resume`，不查 `lisa/`（那时的 `lisa/` 可能已是导出包的）；`rescue factory-reset` 也拒绝并给出同样的提示，
    免得清掉导入已放好的内容；查不出有没有中断的导入时同样拒绝，不当作没有。暂存目录存在期间守护进程拒绝启动（§3.5 `import_pending`）。
    删除暂存目录时不进入挂载点（另一个文件系统的东西）：遇到就停下报错。全部到位、暂存目录已改名 `….done` 之后才删不掉的，只是残留：如实报告导入已完成、
-   残留在哪里，清掉原因后 `--resume` 再删，不撤回。
+   残留在哪里，清掉原因后 `--resume` 再删，不撤回。改名之后目录同步失败的也不撤回：如实报告导入已到位、最后一步可能经不起崩溃，提示检查磁盘后 `--resume`
+   （崩溃后无论暂存目录是哪个名字，`--resume` 都能完成；在那之前守护进程拒绝启动）。
 4. 审计不并入现有链：放到 `kernel/audit/imported/<export_id>/`（与 T03 的 `quarantine/` 一样不参与链校验），可用 `andromeda audit verify --file` 单独校验；
    空卷上没有现有链时，导入记录 `state.imported` 就是新链的第一条；已有链时继续追加（§11 第 2 条）。
 5. 当前代际的元数据置 `tainted = true`（待复核）：这些能力是在另一台机器上批准的。

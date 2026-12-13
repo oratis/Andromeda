@@ -137,6 +137,54 @@ impl Volume {
     fn reset_lisa(&self) {
         fs::remove_dir_all(self.paths.lisa_home().join("memory")).unwrap();
     }
+
+    /// `[approvals]` in the deployment configuration.
+    fn approvals(&self, section: &str) {
+        let mut text = fs::read_to_string(&self.config).unwrap();
+        text.push_str("[approvals]\n");
+        text.push_str(section);
+        text.push('\n');
+        fs::write(&self.config, text).unwrap();
+    }
+
+    /// What andromedad's start writes into `lisa/` (P2, then P3 with the
+    /// inputs `DriftGuard::new` takes from `call_ttl_seconds`), from the
+    /// templates the image installs.
+    fn p3(&self, call_ttl_seconds: u64) {
+        fn copy(from: &Path, to: &Path) {
+            fs::create_dir_all(to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy(&entry.path(), &target);
+                } else {
+                    fs::copy(entry.path(), &target).unwrap();
+                }
+            }
+        }
+        let lisa = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../integrations/lisa");
+        let defaults = self.paths.defaults_lisa_plugin();
+        copy(&lisa.join("plugin"), &defaults);
+        copy(&lisa.join("skills"), &defaults.join("system-skills"));
+        let owners = andromeda_lisa::Owners {
+            kernel_uid: rustix::process::getuid().as_raw(),
+            kernel_gid: rustix::process::getgid().as_raw(),
+            harness_gid: rustix::process::getgid().as_raw(),
+        };
+        let home = self.paths.lisa_home();
+        andromeda_lisa::prepare_lisa_home(&home, &owners).unwrap();
+        let inputs = andromeda_lisa::P3Inputs::from_deployment(call_ttl_seconds).unwrap();
+        andromeda_lisa::p3(
+            &home,
+            &self.paths,
+            inputs.profile,
+            inputs.timing,
+            env!("CARGO_PKG_VERSION"),
+            &owners,
+        )
+        .unwrap();
+    }
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -550,6 +598,97 @@ fn an_import_cut_short_is_resumed_first() {
 }
 
 /// What the target check renders andromedad's start with: the defaults.
+/// #424 review: `[approvals] call_ttl_seconds` reaches the target check's
+/// rendering. A target whose plugin was rendered with 900 s imports with
+/// 900 in the configuration, and is refused with the default (the hook
+/// timings differ), changing nothing.
+#[test]
+fn a_non_default_call_ttl_reaches_the_rendering() {
+    if skip_as_root() {
+        return;
+    }
+    let source = volume(true);
+    let archive = exported(&source);
+    let target = volume(true);
+    target.reset_lisa();
+    target.p3(900);
+    let out = target.state(&["import", archive.to_str().unwrap(), "--yes"], true);
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("andromedad's plugin"), "{stderr}");
+    assert!(
+        !target.paths.home().join("kernel/audit/imported").exists(),
+        "changed nothing"
+    );
+
+    target.approvals("call_ttl_seconds = 900");
+    let out = target.state(&["import", archive.to_str().unwrap(), "--yes"], true);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        fs::read_to_string(target.paths.lisa_home().join("memory/notes.md")).unwrap(),
+        "milk\n"
+    );
+}
+
+/// #424 review: a `call_ttl_seconds` andromedad refuses (out of range,
+/// negative, not a whole number) is refused as the daemon refuses it,
+/// never replaced by the default, before anything is locked or read; an
+/// export and `--resume`, which render nothing, still run.
+#[test]
+fn an_invalid_call_ttl_is_refused_never_defaulted() {
+    if skip_as_root() {
+        return;
+    }
+    let source = volume(true);
+    let archive = exported(&source);
+    for (section, says) in [
+        (
+            "call_ttl_seconds = 30",
+            "approvals.call_ttl_seconds must be within 60–3600, not 30",
+        ),
+        (
+            "call_ttl_seconds = -600",
+            "approvals.call_ttl_seconds must be within 60–3600, not -600",
+        ),
+        (
+            "call_ttl_seconds = 3601",
+            "approvals.call_ttl_seconds must be within 60–3600, not 3601",
+        ),
+        (
+            "call_ttl_seconds = \"600\"",
+            "approvals.call_ttl_seconds must be a whole number of seconds",
+        ),
+        (
+            "call_ttl_seconds = 600.0",
+            "approvals.call_ttl_seconds must be a whole number of seconds",
+        ),
+    ] {
+        let target = volume(false);
+        target.approvals(section);
+        let out = target.state(&["import", archive.to_str().unwrap(), "--yes"], true);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{section}: {}",
+            text(&out.stderr)
+        );
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains(says), "{section}: {stderr}");
+        assert!(stderr.contains("andromedad refuses it too"), "{stderr}");
+        assert!(
+            !target.paths.kernel_lock().exists(),
+            "{section}: nothing locked"
+        );
+    }
+    source.approvals("call_ttl_seconds = 30");
+    let again = source.dir.path().join("again.tar");
+    let out = source.state(&["export", again.to_str().unwrap()], true);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = source.state(&["import", "--resume"], true);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("nothing to resume"));
+}
+
 fn target_settings() -> andromeda_state::import::TargetSettings {
     andromeda_state::import::TargetSettings {
         call_ttl_seconds: andromeda_state::import::DEFAULT_CALL_TTL_SECONDS,

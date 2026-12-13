@@ -73,6 +73,57 @@ const MAX_CALL_TTL_SECONDS: u64 = 7 * 24 * 3600;
 /// import` renders the plugin with (#424).
 pub const DEFAULT_CALL_TTL_SECONDS: u64 = 600;
 
+/// The `[approvals] call_ttl_seconds` andromedad accepts (F04 §3.5).
+pub const CALL_TTL_SECONDS: std::ops::RangeInclusive<u64> = 60..=3600;
+
+/// `[approvals] call_ttl_seconds` as andromedad accepts it (F04 §3.5): its
+/// configuration check and approval broker take it from here, and so does
+/// `andromeda state import` reading the same configuration (#424 review),
+/// so a TTL the daemon refuses is never rendered.
+///
+/// # Errors
+/// Outside [`CALL_TTL_SECONDS`]: why, naming the field.
+pub fn check_call_ttl_seconds(seconds: u64) -> Result<u64, String> {
+    if CALL_TTL_SECONDS.contains(&seconds) {
+        Ok(seconds)
+    } else {
+        Err(format!(
+            "approvals.call_ttl_seconds must be within {}–{}, not {seconds}",
+            CALL_TTL_SECONDS.start(),
+            CALL_TTL_SECONDS.end()
+        ))
+    }
+}
+
+/// What P3 renders `lisa/` with, from the deployment configuration: T11's
+/// default hook profile until the configuration has `[lisa] hook_profile`
+/// (T11 §12 item 8), and the hook timing from `[approvals]
+/// call_ttl_seconds`. andromedad's P3 (`DriftGuard`) and `andromeda state
+/// import`'s target check both take theirs from here, so the two cannot
+/// render differently (#424 review); `[lisa] hook_profile` belongs here
+/// when it comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct P3Inputs {
+    pub profile: HookProfile,
+    pub timing: HookTiming,
+}
+
+impl P3Inputs {
+    /// The inputs for a deployment whose `[approvals] call_ttl_seconds` is
+    /// `call_ttl_seconds`.
+    ///
+    /// # Errors
+    /// [`PluginError::Timing`] for a TTL andromedad refuses
+    /// ([`check_call_ttl_seconds`]).
+    pub fn from_deployment(call_ttl_seconds: u64) -> Result<Self, PluginError> {
+        let seconds = check_call_ttl_seconds(call_ttl_seconds).map_err(PluginError::Timing)?;
+        Ok(Self {
+            profile: HookProfile::default(),
+            timing: HookTiming::from_call_ttl(seconds)?,
+        })
+    }
+}
+
 impl HookTiming {
     /// `<T> = (ttl + 60) × 1000`, `<W> = ttl + 30` (T11 §4.4.2).
     ///
@@ -862,6 +913,26 @@ mod tests {
             wait_seconds: u64::MAX,
         };
         assert!(overflow.check().is_err());
+    }
+
+    /// #424 review: P3's inputs come from the deployment's TTL only within
+    /// what andromedad accepts (F04 §3.5), with T11's default profile and
+    /// the TTL's own timing; anything else is refused, never clamped.
+    #[test]
+    fn p3_inputs_take_only_a_ttl_andromedad_accepts() {
+        for seconds in [60, 600, 900, 3600] {
+            let inputs = P3Inputs::from_deployment(seconds).unwrap();
+            assert_eq!(inputs.profile, HookProfile::Minimal);
+            assert_eq!(inputs.timing, HookTiming::from_call_ttl(seconds).unwrap());
+        }
+        for seconds in [0, 59, 3601, 7 * 24 * 3600] {
+            let error = P3Inputs::from_deployment(seconds).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!("approvals.call_ttl_seconds must be within 60–3600, not {seconds}")
+            );
+            assert_eq!(check_call_ttl_seconds(seconds).unwrap_err(), error);
+        }
     }
 
     /// 00 §8: the whole rendered output of both profiles, byte for byte.

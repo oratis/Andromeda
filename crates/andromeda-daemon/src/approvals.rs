@@ -56,8 +56,10 @@ pub struct BrokerConfig {
     pub change_ttl: TimeDelta,
 }
 
-/// `[approvals] call_ttl_seconds` bounds (F04 §3.5).
-pub const CALL_TTL_SECONDS: std::ops::RangeInclusive<u64> = 60..=3600;
+/// `[approvals] call_ttl_seconds` bounds (F04 §3.5), kept with
+/// `andromeda_lisa::check_call_ttl_seconds`, which `andromeda state import`
+/// checks the same configuration with (#424 review).
+pub use andromeda_lisa::CALL_TTL_SECONDS;
 
 /// `[approvals] change_ttl_seconds` bounds (F04 §3.5).
 pub const CHANGE_TTL_SECONDS: std::ops::RangeInclusive<u64> = 600..=604_800;
@@ -90,11 +92,7 @@ impl BrokerConfig {
     /// # Errors
     /// Outside 60–3600 seconds.
     pub fn with_call_ttl_seconds(mut self, seconds: u64) -> Result<Self, String> {
-        if !CALL_TTL_SECONDS.contains(&seconds) {
-            return Err(format!(
-                "approvals.call_ttl_seconds must be within 60–3600, not {seconds}"
-            ));
-        }
+        let seconds = andromeda_lisa::check_call_ttl_seconds(seconds)?;
         self.call_ttl = TimeDelta::seconds(i64::try_from(seconds).map_err(|e| e.to_string())?);
         Ok(self)
     }

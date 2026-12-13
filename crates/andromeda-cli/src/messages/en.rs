@@ -1936,6 +1936,9 @@ fn state(message: &StateMsg) -> String {
         StateMsg::UnknownGroup { group } => format!(
             "[accounts] workspace_group names {group}, which is no group on this host"
         ),
+        StateMsg::CallTtl { error } => format!(
+            "the deployment configuration is refused: {error} (andromedad refuses it too); nothing was read or changed"
+        ),
         StateMsg::NothingToResume => "no import was cut short: nothing to resume".to_owned(),
         StateMsg::FinishedEarlier { staging } => format!(
             "an earlier import ({staging}) was finished and is now the volume's; this archive was not imported"

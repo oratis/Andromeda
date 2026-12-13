@@ -88,18 +88,20 @@ pub(crate) fn run(context: &Context, command: &StateCommand) -> Result<(), CliEr
     if !as_root() {
         return Err(failed(output, exit::PRINCIPAL, StateMsg::NeedsRoot));
     }
-    let (paths, accounts, settings) = volume(output)?;
+    let (paths, accounts, call_ttl) = volume(output)?;
     match command {
         StateCommand::Export(args) => export(output, &paths, &accounts, args),
-        StateCommand::Import(args) => import(context, &paths, &accounts, &settings, args),
+        StateCommand::Import(args) => import(context, &paths, &accounts, call_ttl, args),
     }
 }
 
 /// The volume's paths, the accounts files are owned by (`[accounts]
 /// kernel`, `harness`, `tool`, `workspace_group`), and what the target
-/// check needs to render andromedad's start (`[approvals]
-/// call_ttl_seconds`, this release).
-fn volume(output: Output) -> Result<(Paths, Accounts, TargetSettings), CliError> {
+/// check needs to render andromedad's start: `[approvals]
+/// call_ttl_seconds`, checked as andromedad checks it, and refused only by
+/// an import that reads an archive (an export and `--resume` render
+/// nothing).
+fn volume(output: Output) -> Result<(Paths, Accounts, Result<u64, String>), CliError> {
     let (paths, table) = deployment(output)?;
     let name = |key: &str, default: &str| {
         table
@@ -131,15 +133,7 @@ fn volume(output: Output) -> Result<(Paths, Accounts, TargetSettings), CliError>
             },
         )
     })?;
-    let settings = TargetSettings {
-        call_ttl_seconds: table
-            .get("approvals")
-            .and_then(|a| a.get("call_ttl_seconds"))
-            .and_then(toml::Value::as_integer)
-            .and_then(|n| u64::try_from(n).ok())
-            .unwrap_or(import::DEFAULT_CALL_TTL_SECONDS),
-        andromeda_version: env!("CARGO_PKG_VERSION").to_owned(),
-    };
+    let call_ttl = call_ttl_seconds(&table);
     Ok((
         paths,
         Accounts {
@@ -148,8 +142,56 @@ fn volume(output: Output) -> Result<(Paths, Accounts, TargetSettings), CliError>
             tool,
             workspace_gid,
         },
-        settings,
+        call_ttl,
     ))
+}
+
+/// `[approvals] call_ttl_seconds` as andromedad reads it: unset is its
+/// default; anything but a whole number of seconds andromedad accepts is
+/// refused (`import::check_call_ttl_seconds`, the daemon's own check),
+/// never replaced by the default (#424 review).
+fn call_ttl_seconds(table: &toml::Table) -> Result<u64, String> {
+    let Some(value) = table
+        .get("approvals")
+        .and_then(|a| a.get("call_ttl_seconds"))
+    else {
+        return Ok(import::DEFAULT_CALL_TTL_SECONDS);
+    };
+    let Some(seconds) = value.as_integer() else {
+        return Err(format!(
+            "approvals.call_ttl_seconds must be a whole number of seconds, not a {}",
+            value.type_str()
+        ));
+    };
+    let seconds = u64::try_from(seconds).map_err(|_| {
+        format!(
+            "approvals.call_ttl_seconds must be within {}–{}, not {seconds}",
+            import::CALL_TTL_SECONDS.start(),
+            import::CALL_TTL_SECONDS.end()
+        )
+    })?;
+    import::check_call_ttl_seconds(seconds)
+}
+
+/// What the target check renders andromedad's start with: the TTL, or its
+/// refusal, and this release.
+fn target_settings(
+    output: Output,
+    call_ttl: Result<u64, String>,
+) -> Result<TargetSettings, CliError> {
+    let call_ttl_seconds = call_ttl.map_err(|error| {
+        failed(
+            output,
+            exit::RUNTIME,
+            StateMsg::CallTtl {
+                error: sanitize_line(&error),
+            },
+        )
+    })?;
+    Ok(TargetSettings {
+        call_ttl_seconds,
+        andromeda_version: env!("CARGO_PKG_VERSION").to_owned(),
+    })
 }
 
 /// `name`'s gid from `/etc/group`. Debug builds standing in for root
@@ -483,7 +525,7 @@ fn import(
     context: &Context,
     paths: &Paths,
     accounts: &Accounts,
-    settings: &TargetSettings,
+    call_ttl: Result<u64, String>,
     args: &ImportArgs,
 ) -> Result<(), CliError> {
     let output = context.output;
@@ -497,6 +539,8 @@ fn import(
     if let Some(refused) = cannot_confirm(context.yes, from_stdin) {
         return Err(failed(output, exit::CONFLICT, refused));
     }
+    // So is a TTL andromedad refuses: the target check renders with it.
+    let settings = &target_settings(output, call_ttl)?;
     target_before_the_lock(output, paths)?;
     // Before the lock: a missing archive changes nothing on the volume.
     let mut input: Box<dyn Read> = if from_stdin {
