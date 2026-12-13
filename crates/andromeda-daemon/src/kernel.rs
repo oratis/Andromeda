@@ -252,8 +252,12 @@ impl EnvelopeIssuer for KernelIssuer {
 }
 
 /// T03 §4.13's scan for stored secret values in session text, over the
-/// T05 store (literal, base64 and hex forms, T05's own matching).
-pub struct StoredSecrets(pub Arc<andromeda_gateway::SecretStore>);
+/// T05 store (literal, base64 and hex forms, T05's own matching) and the
+/// values the kernel keeps outside it (`lisa_web_token`, T05 §9).
+pub struct StoredSecrets {
+    pub store: Arc<andromeda_gateway::SecretStore>,
+    pub kernel: Arc<crate::gateway::KernelValues>,
+}
 
 impl std::fmt::Debug for StoredSecrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -263,10 +267,13 @@ impl std::fmt::Debug for StoredSecrets {
 
 impl SecretScan for StoredSecrets {
     fn secrets_in(&self, text: &str) -> Vec<String> {
-        self.0
+        let mut names: Vec<String> = self
+            .store
             .scan(text.as_bytes())
             .into_iter()
             .map(|n| n.to_string())
-            .collect()
+            .collect();
+        names.extend(self.kernel.names_in(text.as_bytes()));
+        names
     }
 }
