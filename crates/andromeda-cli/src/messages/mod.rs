@@ -97,12 +97,13 @@ pub(crate) enum Code {
     BudgetExhausted,
     LimitExceeded,
     SandboxUnavailable,
+    ApplyUnavailable,
     StorageUnavailable,
     InternalError,
 }
 
 impl Code {
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::BadRequest,
         Self::ExecNotAuthorized,
         Self::HostManaged,
@@ -122,6 +123,7 @@ impl Code {
         Self::BudgetExhausted,
         Self::LimitExceeded,
         Self::SandboxUnavailable,
+        Self::ApplyUnavailable,
         Self::StorageUnavailable,
         Self::InternalError,
     ];
@@ -148,6 +150,7 @@ impl Code {
             Self::BudgetExhausted => "budget_exhausted",
             Self::LimitExceeded => "limit_exceeded",
             Self::SandboxUnavailable => "sandbox_unavailable",
+            Self::ApplyUnavailable => "apply_unavailable",
             Self::StorageUnavailable => "storage_unavailable",
             Self::InternalError => "internal_error",
         }
@@ -232,6 +235,10 @@ pub(crate) enum Msg {
     VersionDaemonRefused { status: u16 },
     /// `andromeda version` when the daemon answered something else.
     VersionDaemonFailed,
+    /// 503 `apply_unavailable` (00 §4.4, T08): the approved change cannot
+    /// take effect now, by `details.reason` (`not_wired`,
+    /// `components_not_ready`, or another, escaped).
+    ApplyUnavailable { reason: Option<String> },
     /// A daemon error code from 00 §4.4 (the four above excepted).
     Code { code: Code },
     /// A daemon error whose code this CLI does not know, or none.
@@ -276,6 +283,217 @@ pub(crate) enum Msg {
     Exec(ExecMsg),
     /// `andromeda doctor` (T10 §4.6.2, F06 §3.1).
     Doctor(DoctorMsg),
+    /// `andromeda rescue` (T10 §4.8).
+    Rescue(RescueMsg),
+}
+
+/// What `rescue clear-*` clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RescueTarget {
+    Stop,
+    SafeMode,
+}
+
+/// The lines of `andromeda rescue`. Text from the volume or the daemon is
+/// sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RescueMsg {
+    NeedsRoot,
+    Hung {
+        pid: String,
+    },
+    LockUnreadable {
+        path: String,
+        error: String,
+    },
+    Config {
+        path: String,
+        error: String,
+    },
+    Header {
+        direct: bool,
+        locked: bool,
+        home: String,
+    },
+    CannotSwitch {
+        account: String,
+        error: String,
+    },
+    UnknownAccount {
+        account: String,
+    },
+    RootAccount {
+        account: String,
+    },
+    SafeModeNoService,
+    PermsOwner {
+        path: String,
+        from: u32,
+        to: String,
+    },
+    PermsMode {
+        path: String,
+        from: u32,
+        to: u32,
+    },
+    PermsRefused {
+        path: String,
+        why: String,
+    },
+    PermsNothing,
+    PermsPrompt {
+        count: usize,
+    },
+    PermsNeedsYes,
+    PermsCancelled,
+    PermsApplied {
+        count: usize,
+    },
+    PermsOnline,
+    BackupListed {
+        from: u32,
+        to: u32,
+        migration: String,
+        committed: Option<String>,
+        by: String,
+        files: usize,
+    },
+    BackupUnfinished {
+        from: u32,
+        to: u32,
+        phase: String,
+    },
+    NoBackups,
+    RestorePrompt {
+        version: u32,
+        target: u32,
+    },
+    RestoreNeedsYes,
+    Restored {
+        from: u32,
+        to: u32,
+        undone: usize,
+    },
+    RestoreNext {
+        schema: u32,
+    },
+    RestoreOnline,
+    RestoreFailed {
+        code: String,
+        error: String,
+    },
+    ResetEmpties {
+        path: String,
+    },
+    ResetKeeps {
+        keep_workspace: bool,
+    },
+    ResetPrompt,
+    ResetHarnessPrompt,
+    ResetNeedsYes,
+    ResetLeft {
+        path: String,
+        why: String,
+    },
+    ResetDone {
+        removed: usize,
+        left: usize,
+    },
+    ResetDirectPending {
+        level: String,
+    },
+    ResetOnlineOnlyHarness {
+        level: String,
+    },
+    ResetHarnessDone {
+        generation: Option<u64>,
+    },
+    ResetKeepIgnored {
+        level: String,
+    },
+    ResetRollbackNotServed,
+    /// `all` as root off Linux: nothing there tells a mount point apart.
+    #[cfg_attr(
+        all(target_os = "linux", not(test)),
+        expect(
+            dead_code,
+            reason = "refused only off Linux; the catalog's samples build it in tests"
+        )
+    )]
+    ResetNeedsLinux,
+    PermsRefusedLeft {
+        count: usize,
+    },
+    SafeModeUnknown,
+    Volume {
+        version: Option<String>,
+        free: Option<u64>,
+    },
+    Generations {
+        current: Option<u64>,
+        good: Option<u64>,
+    },
+    Stopped {
+        active: bool,
+    },
+    SafeMode {
+        active: bool,
+        service: Option<String>,
+    },
+    KernelDir {
+        owner: Option<u32>,
+        mode: Option<u32>,
+    },
+    StartupFailure {
+        step: Option<u64>,
+        code: String,
+        message: String,
+    },
+    NoStartupFailure,
+    AuditRecord {
+        seq: u64,
+        ts: String,
+        kind: String,
+    },
+    AuditUnreadable {
+        error: String,
+    },
+    AuditIntact {
+        first: u64,
+        last: u64,
+        segments: usize,
+        bridges: usize,
+    },
+    AuditBroken {
+        error: String,
+    },
+    NothingToClear {
+        target: RescueTarget,
+    },
+    Cleared {
+        target: RescueTarget,
+    },
+    FileFailed {
+        path: String,
+        error: String,
+    },
+    NoLockFile {
+        path: String,
+    },
+    AuditRefused {
+        error: String,
+    },
+    WithoutAudit {
+        log: String,
+    },
+    NextStep,
+    Online {
+        status: String,
+        generation: Option<u64>,
+        stopped: Option<bool>,
+        safe_mode: Option<bool>,
+        tail_seq: Option<u64>,
+    },
 }
 
 /// The lines of `andromeda services`, `stop` and `resume`. Every text that
@@ -871,6 +1089,7 @@ mod tests {
             Msg::VersionDaemonMismatch { .. } => "VersionDaemonMismatch",
             Msg::VersionDaemonRefused { .. } => "VersionDaemonRefused",
             Msg::VersionDaemonFailed => "VersionDaemonFailed",
+            Msg::ApplyUnavailable { .. } => "ApplyUnavailable",
             Msg::Code { .. } => "Code",
             Msg::HttpFailed { .. } => "HttpFailed",
             Msg::SocketMissing { .. } => "SocketMissing",
@@ -904,6 +1123,7 @@ mod tests {
             },
             Msg::Exec(_) => "Exec",
             Msg::Doctor(_) => "Doctor",
+            Msg::Rescue(_) => "Rescue",
         }
     }
 
@@ -972,7 +1192,23 @@ mod tests {
         }
     }
 
-    const EXEC_VARIANTS: usize = 12;
+    /// Every `exec` message's name, sorted, so a missing sample is
+    /// reported by name (and two branches adding names rarely touch
+    /// the same line).
+    const EXEC_NAMES: &[&str] = &[
+        "Ended",
+        "Forwarded",
+        "Interrupted",
+        "Invalid",
+        "KillSent",
+        "NoExit",
+        "NotRun",
+        "SignalFailed",
+        "SpawnFailed",
+        "SpillDropped",
+        "Truncated",
+        "Undecodable",
+    ];
 
     /// One sample of every `exec` message and every branch inside one:
     /// each end reason, with and without the optional fields.
@@ -1044,96 +1280,99 @@ mod tests {
         samples
     }
 
-    /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 88] = [
-        "PrincipalUnknown",
-        "NeedsOperatorTool",
-        "NeedsOperatorHarness",
-        "OperatorNotAllowed",
-        "Refused",
-        "NeedsOperatorOther",
-        "Ring0Immutable",
-        "Stopped",
-        "DaemonSaid",
-        "WhoamiLine",
-        "VersionCli",
-        "VersionDaemon",
-        "VersionDaemonUnreachable",
-        "VersionDaemonMismatch",
-        "VersionDaemonRefused",
-        "VersionDaemonFailed",
-        "Code",
-        "HttpFailed",
-        "SocketMissing",
-        "NotListening",
-        "ConnectFailed",
-        "TimedOut",
-        "TransportFailed",
-        "ClosedWithoutAnswer",
-        "StreamInterrupted",
+    /// Every variant name, sorted, so a missing sample is reported by name
+    /// (and two branches adding names rarely touch the same line).
+    const VARIANTS: &[&str] = &[
         "ApiVersionMismatch",
-        "UnreadableResponse",
+        "ApplyUnavailable",
+        "ClosedWithoutAnswer",
+        "Code",
+        "ConnectFailed",
+        "DaemonSaid",
+        "Doctor",
+        "Exec",
+        "HttpFailed",
         "InvalidRequest",
-        "Keys::OnCommandLine",
-        "Keys::NeedsInput",
-        "Keys::Prompt",
-        "Keys::Empty",
-        "Keys::TooLong",
         "Keys::BadByte",
-        "Keys::FileExposed",
-        "Keys::FileUnreadable",
-        "Keys::DeleteFile",
-        "Keys::BadProvider",
         "Keys::BadName",
-        "Keys::ProviderUnverified",
-        "Keys::StdinIsTerminal",
-        "Keys::ProbeSkipped",
-        "Keys::ProviderNotRegistered",
-        "Keys::ProvidersUnchecked",
-        "Keys::ProviderDisabled",
-        "Keys::NameNotReferenced",
-        "Keys::ReplacePrompt",
-        "Keys::ExistsNeedsYes",
+        "Keys::BadProvider",
         "Keys::Cancelled",
-        "Keys::Stored",
-        "Keys::ProbePassed",
-        "Keys::ProbeFailed",
-        "Keys::ProbeUnavailable",
-        "Keys::KeyWorks",
-        "Keys::NothingToTest",
-        "Keys::TestUnavailable",
-        "Keys::TestFailed",
-        "Keys::ProbeRefused",
-        "Keys::NotEnabled",
-        "Keys::Header",
-        "Keys::CellPassed",
         "Keys::CellFailed",
         "Keys::CellNotProbed",
+        "Keys::CellPassed",
         "Keys::CellUnreferenced",
+        "Keys::DeleteFile",
+        "Keys::Empty",
+        "Keys::ExistsNeedsYes",
+        "Keys::FileExposed",
+        "Keys::FileUnreadable",
         "Keys::Footer",
+        "Keys::Header",
+        "Keys::KeyWorks",
+        "Keys::NameNotReferenced",
+        "Keys::NeedsInput",
+        "Keys::NotEnabled",
         "Keys::NotFound",
+        "Keys::NothingToTest",
+        "Keys::OnCommandLine",
+        "Keys::ProbeFailed",
+        "Keys::ProbePassed",
+        "Keys::ProbeRefused",
+        "Keys::ProbeSkipped",
+        "Keys::ProbeUnavailable",
+        "Keys::Prompt",
+        "Keys::ProviderDisabled",
+        "Keys::ProviderNotRegistered",
+        "Keys::ProviderUnverified",
+        "Keys::ProvidersUnchecked",
         "Keys::RemoveImpact",
-        "Keys::RemovePrompt",
         "Keys::RemoveNeedsYes",
+        "Keys::RemovePrompt",
         "Keys::Removed",
-        "Ops::ServicesHeader",
-        "Ops::ServicesFooter",
-        "Ops::Restarting",
-        "Ops::StopOn",
-        "Ops::StopEffects",
-        "Ops::ReasonDropped",
+        "Keys::ReplacePrompt",
+        "Keys::StdinIsTerminal",
+        "Keys::Stored",
+        "Keys::TestFailed",
+        "Keys::TestUnavailable",
+        "Keys::TooLong",
+        "NeedsOperatorHarness",
+        "NeedsOperatorOther",
+        "NeedsOperatorTool",
+        "NotListening",
+        "OperatorNotAllowed",
+        "Ops::BadService",
         "Ops::NotStopped",
-        "Ops::ResumePrompt",
+        "Ops::ReasonDropped",
+        "Ops::Restarting",
         "Ops::ResumeCancelled",
+        "Ops::ResumeIncomplete",
         "Ops::ResumeNeedsYes",
+        "Ops::ResumePrompt",
         "Ops::Resumed",
+        "Ops::ServicesFooter",
+        "Ops::ServicesHeader",
+        "Ops::StillStopped",
+        "Ops::StopEffects",
         "Ops::StopIncomplete",
         "Ops::StopNotOn",
-        "Ops::StillStopped",
-        "Ops::ResumeIncomplete",
-        "Ops::BadService",
-        "Exec",
-        "Doctor",
+        "Ops::StopOn",
+        "PrincipalUnknown",
+        "Refused",
+        "Rescue",
+        "Ring0Immutable",
+        "SocketMissing",
+        "Stopped",
+        "StreamInterrupted",
+        "TimedOut",
+        "TransportFailed",
+        "UnreadableResponse",
+        "VersionCli",
+        "VersionDaemon",
+        "VersionDaemonFailed",
+        "VersionDaemonMismatch",
+        "VersionDaemonRefused",
+        "VersionDaemonUnreachable",
+        "WhoamiLine",
     ];
 
     /// One sample of every variant and every branch inside one: each
@@ -1187,6 +1426,16 @@ mod tests {
                 reason: "agent_surface".into(),
                 evidence: None,
             },
+            Msg::ApplyUnavailable {
+                reason: Some("not_wired".into()),
+            },
+            Msg::ApplyUnavailable {
+                reason: Some("components_not_ready".into()),
+            },
+            Msg::ApplyUnavailable {
+                reason: Some("something_else".into()),
+            },
+            Msg::ApplyUnavailable { reason: None },
             Msg::NeedsOperatorOther {
                 principal: "host_app".into(),
                 who: user(),
@@ -1370,6 +1619,7 @@ mod tests {
         );
         samples.extend(exec_samples().into_iter().map(Msg::Exec));
         samples.extend(doctor_samples().into_iter().map(Msg::Doctor));
+        samples.extend(rescue_samples().into_iter().map(Msg::Rescue));
         samples
     }
 
@@ -1627,7 +1877,87 @@ mod tests {
         }
     }
 
-    const DOCTOR_VARIANTS: usize = 76;
+    /// Every `doctor` message's name, sorted, so a missing sample is
+    /// reported by name (and two branches adding names rarely touch
+    /// the same line).
+    const DOCTOR_NAMES: &[&str] = &[
+        "ApiVersion",
+        "ApiVersionMismatch",
+        "Approvals",
+        "AuditUnwritable",
+        "AuditWritable",
+        "Boundary",
+        "ChannelDetectionOnly",
+        "ChannelReported",
+        "ChannelUnknown",
+        "ChannelWithdrawn",
+        "ChecksFailed",
+        "CliPath",
+        "CliPathMissing",
+        "CliPathOther",
+        "DaemonAnswers",
+        "DaemonFailed",
+        "DaemonUnreachable",
+        "DegradedMissing",
+        "Disk",
+        "Egress",
+        "Generation",
+        "HarnessSandboxed",
+        "HarnessUnknown",
+        "HarnessUnsandboxed",
+        "Header",
+        "HeaderOffline",
+        "Identity",
+        "LimitsDelegated",
+        "LimitsNotDelegated",
+        "LisaWebNotReported",
+        "LisaWebReachable",
+        "NoProc",
+        "NoSandbox",
+        "NoTerminal",
+        "NotRecognized",
+        "NotReported",
+        "NotServed",
+        "NotStopped",
+        "NotVisible",
+        "OfflineCheck",
+        "OfflineIdentity",
+        "OfflineSocket",
+        "OfflineStartupFailure",
+        "OfflineVolume",
+        "PersonalDataHidden",
+        "PersonalDataUnhidden",
+        "PostureBasis",
+        "PostureDegraded",
+        "PostureLimits",
+        "PostureLine",
+        "PostureMissing",
+        "PosturePersonal",
+        "PostureSandbox",
+        "PostureUnknown",
+        "ProcHidden",
+        "ProcReadable",
+        "ProvidersFailed",
+        "ProvidersNoKey",
+        "ProvidersNotProbed",
+        "ProvidersOk",
+        "RequestFailed",
+        "Resources",
+        "SafeMode",
+        "Sandbox",
+        "SandboxReady",
+        "SandboxUnavailable",
+        "Separation",
+        "ServicesFailed",
+        "ServicesNotReady",
+        "ServicesReady",
+        "ServicesUnlisted",
+        "Stopped",
+        "Summary",
+        "TerminalGroupWritable",
+        "TerminalPrivate",
+        "Unreachable",
+    ];
 
     #[allow(clippy::too_many_lines)] // One literal per sample.
     fn doctor_samples() -> Vec<DoctorMsg> {
@@ -2001,10 +2331,396 @@ mod tests {
         ]
     }
 
+    /// The rescue variant's name, for the coverage test.
+    fn rescue_variant(message: &RescueMsg) -> &'static str {
+        match message {
+            RescueMsg::NeedsRoot => "NeedsRoot",
+            RescueMsg::Hung { .. } => "Hung",
+            RescueMsg::LockUnreadable { .. } => "LockUnreadable",
+            RescueMsg::Config { .. } => "Config",
+            RescueMsg::Header { .. } => "Header",
+            RescueMsg::CannotSwitch { .. } => "CannotSwitch",
+            RescueMsg::UnknownAccount { .. } => "UnknownAccount",
+            RescueMsg::RootAccount { .. } => "RootAccount",
+            RescueMsg::SafeModeNoService => "SafeModeNoService",
+            RescueMsg::PermsOwner { .. } => "PermsOwner",
+            RescueMsg::PermsMode { .. } => "PermsMode",
+            RescueMsg::PermsRefused { .. } => "PermsRefused",
+            RescueMsg::PermsNothing => "PermsNothing",
+            RescueMsg::PermsPrompt { .. } => "PermsPrompt",
+            RescueMsg::PermsNeedsYes => "PermsNeedsYes",
+            RescueMsg::PermsCancelled => "PermsCancelled",
+            RescueMsg::PermsApplied { .. } => "PermsApplied",
+            RescueMsg::PermsOnline => "PermsOnline",
+            RescueMsg::BackupListed { .. } => "BackupListed",
+            RescueMsg::BackupUnfinished { .. } => "BackupUnfinished",
+            RescueMsg::NoBackups => "NoBackups",
+            RescueMsg::RestorePrompt { .. } => "RestorePrompt",
+            RescueMsg::RestoreNeedsYes => "RestoreNeedsYes",
+            RescueMsg::Restored { .. } => "Restored",
+            RescueMsg::RestoreNext { .. } => "RestoreNext",
+            RescueMsg::RestoreOnline => "RestoreOnline",
+            RescueMsg::RestoreFailed { .. } => "RestoreFailed",
+            RescueMsg::ResetEmpties { .. } => "ResetEmpties",
+            RescueMsg::ResetKeeps { .. } => "ResetKeeps",
+            RescueMsg::ResetPrompt => "ResetPrompt",
+            RescueMsg::ResetHarnessPrompt => "ResetHarnessPrompt",
+            RescueMsg::ResetNeedsYes => "ResetNeedsYes",
+            RescueMsg::ResetLeft { .. } => "ResetLeft",
+            RescueMsg::ResetDone { .. } => "ResetDone",
+            RescueMsg::ResetDirectPending { .. } => "ResetDirectPending",
+            RescueMsg::ResetOnlineOnlyHarness { .. } => "ResetOnlineOnlyHarness",
+            RescueMsg::ResetHarnessDone { .. } => "ResetHarnessDone",
+            RescueMsg::ResetKeepIgnored { .. } => "ResetKeepIgnored",
+            RescueMsg::ResetRollbackNotServed => "ResetRollbackNotServed",
+            RescueMsg::ResetNeedsLinux => "ResetNeedsLinux",
+            RescueMsg::PermsRefusedLeft { .. } => "PermsRefusedLeft",
+            RescueMsg::SafeModeUnknown => "SafeModeUnknown",
+            RescueMsg::Volume { .. } => "Volume",
+            RescueMsg::Generations { .. } => "Generations",
+            RescueMsg::Stopped { .. } => "Stopped",
+            RescueMsg::SafeMode { .. } => "SafeMode",
+            RescueMsg::KernelDir { .. } => "KernelDir",
+            RescueMsg::StartupFailure { .. } => "StartupFailure",
+            RescueMsg::NoStartupFailure => "NoStartupFailure",
+            RescueMsg::AuditRecord { .. } => "AuditRecord",
+            RescueMsg::AuditUnreadable { .. } => "AuditUnreadable",
+            RescueMsg::AuditIntact { .. } => "AuditIntact",
+            RescueMsg::AuditBroken { .. } => "AuditBroken",
+            RescueMsg::NothingToClear { .. } => "NothingToClear",
+            RescueMsg::Cleared { .. } => "Cleared",
+            RescueMsg::FileFailed { .. } => "FileFailed",
+            RescueMsg::NoLockFile { .. } => "NoLockFile",
+            RescueMsg::AuditRefused { .. } => "AuditRefused",
+            RescueMsg::WithoutAudit { .. } => "WithoutAudit",
+            RescueMsg::NextStep => "NextStep",
+            RescueMsg::Online { .. } => "Online",
+        }
+    }
+
+    /// Every `rescue` message's name, sorted, so a missing sample is
+    /// reported by name (and two branches adding names rarely touch
+    /// the same line).
+    const RESCUE_NAMES: &[&str] = &[
+        "AuditBroken",
+        "AuditIntact",
+        "AuditRecord",
+        "AuditRefused",
+        "AuditUnreadable",
+        "BackupListed",
+        "BackupUnfinished",
+        "CannotSwitch",
+        "Cleared",
+        "Config",
+        "FileFailed",
+        "Generations",
+        "Header",
+        "Hung",
+        "KernelDir",
+        "LockUnreadable",
+        "NeedsRoot",
+        "NextStep",
+        "NoBackups",
+        "NoLockFile",
+        "NoStartupFailure",
+        "NothingToClear",
+        "Online",
+        "PermsApplied",
+        "PermsCancelled",
+        "PermsMode",
+        "PermsNeedsYes",
+        "PermsNothing",
+        "PermsOnline",
+        "PermsOwner",
+        "PermsPrompt",
+        "PermsRefused",
+        "PermsRefusedLeft",
+        "ResetDirectPending",
+        "ResetDone",
+        "ResetEmpties",
+        "ResetHarnessDone",
+        "ResetHarnessPrompt",
+        "ResetKeepIgnored",
+        "ResetKeeps",
+        "ResetLeft",
+        "ResetNeedsLinux",
+        "ResetNeedsYes",
+        "ResetOnlineOnlyHarness",
+        "ResetPrompt",
+        "ResetRollbackNotServed",
+        "RestoreFailed",
+        "RestoreNeedsYes",
+        "RestoreNext",
+        "RestoreOnline",
+        "RestorePrompt",
+        "Restored",
+        "RootAccount",
+        "SafeMode",
+        "SafeModeNoService",
+        "SafeModeUnknown",
+        "StartupFailure",
+        "Stopped",
+        "UnknownAccount",
+        "Volume",
+        "WithoutAudit",
+    ];
+
+    #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
+    fn rescue_samples() -> Vec<RescueMsg> {
+        let text = |s: &str| s.to_owned();
+        vec![
+            RescueMsg::ResetEmpties {
+                path: text("/srv/andromeda/generations"),
+            },
+            RescueMsg::ResetKeeps {
+                keep_workspace: false,
+            },
+            RescueMsg::ResetKeeps {
+                keep_workspace: true,
+            },
+            RescueMsg::ResetPrompt,
+            RescueMsg::ResetHarnessPrompt,
+            RescueMsg::ResetNeedsYes,
+            RescueMsg::ResetLeft {
+                path: text("/srv/workspace/mnt"),
+                why: text("another filesystem or a mount point"),
+            },
+            RescueMsg::ResetDone {
+                removed: 412,
+                left: 0,
+            },
+            RescueMsg::ResetDone {
+                removed: 410,
+                left: 1,
+            },
+            RescueMsg::ResetDirectPending {
+                level: text("lisa"),
+            },
+            RescueMsg::ResetOnlineOnlyHarness { level: text("all") },
+            RescueMsg::ResetHarnessDone {
+                generation: Some(18),
+            },
+            RescueMsg::ResetHarnessDone { generation: None },
+            RescueMsg::ResetKeepIgnored {
+                level: text("harness"),
+            },
+            RescueMsg::ResetRollbackNotServed,
+            RescueMsg::ResetNeedsLinux,
+            RescueMsg::NeedsRoot,
+            RescueMsg::Hung { pid: text("4242") },
+            RescueMsg::LockUnreadable {
+                path: text("/srv/andromeda/kernel/.lock"),
+                error: text("Permission denied (os error 13)"),
+            },
+            RescueMsg::Config {
+                path: text("/srv/andromedad.toml"),
+                error: text("unknown field `hom`"),
+            },
+            RescueMsg::Header {
+                direct: true,
+                locked: true,
+                home: text("/srv/andromeda"),
+            },
+            RescueMsg::Header {
+                direct: true,
+                locked: false,
+                home: text("/srv/andromeda"),
+            },
+            RescueMsg::Header {
+                direct: false,
+                locked: false,
+                home: text("/tmp/t/andromedad.sock"),
+            },
+            RescueMsg::CannotSwitch {
+                account: text("andromeda"),
+                error: text("Operation not permitted (os error 1)"),
+            },
+            RescueMsg::UnknownAccount {
+                account: text("andromeda"),
+            },
+            RescueMsg::RootAccount {
+                account: text("root"),
+            },
+            RescueMsg::SafeModeNoService,
+            RescueMsg::PermsOwner {
+                path: text("/srv/andromeda/kernel/secrets/values/anthropic_api_key"),
+                from: 0,
+                to: text("andromeda"),
+            },
+            RescueMsg::PermsMode {
+                path: text("/srv/andromeda/kernel/audit"),
+                from: 0o755,
+                to: 0o700,
+            },
+            RescueMsg::PermsRefused {
+                path: text("/srv/andromeda/kernel/approvals/x"),
+                why: text("a symbolic link"),
+            },
+            RescueMsg::PermsNothing,
+            RescueMsg::PermsPrompt { count: 3 },
+            RescueMsg::PermsNeedsYes,
+            RescueMsg::PermsCancelled,
+            RescueMsg::PermsApplied { count: 3 },
+            RescueMsg::PermsOnline,
+            RescueMsg::BackupListed {
+                from: 1,
+                to: 2,
+                migration: text("sessions_v2"),
+                committed: Some(text("2026-12-03 15:02 UTC")),
+                by: text("0.3.0"),
+                files: 12,
+            },
+            RescueMsg::BackupListed {
+                from: 1,
+                to: 2,
+                migration: text("sessions_v2"),
+                committed: None,
+                by: text("0.3.0"),
+                files: 0,
+            },
+            RescueMsg::BackupUnfinished {
+                from: 1,
+                to: 2,
+                phase: text("commit"),
+            },
+            RescueMsg::NoBackups,
+            RescueMsg::RestorePrompt {
+                version: 2,
+                target: 1,
+            },
+            RescueMsg::RestoreNeedsYes,
+            RescueMsg::Restored {
+                from: 2,
+                to: 1,
+                undone: 1,
+            },
+            RescueMsg::RestoreNext { schema: 1 },
+            RescueMsg::RestoreOnline,
+            RescueMsg::RestoreFailed {
+                code: text("restore_refused"),
+                error: text("backup/1/sessions.json does not match its manifest"),
+            },
+            RescueMsg::PermsRefusedLeft { count: 2 },
+            RescueMsg::SafeModeUnknown,
+            RescueMsg::Volume {
+                version: Some(text("2")),
+                free: Some(44_236_340_838),
+            },
+            RescueMsg::Volume {
+                version: None,
+                free: None,
+            },
+            RescueMsg::Generations {
+                current: Some(17),
+                good: Some(15),
+            },
+            RescueMsg::Generations {
+                current: None,
+                good: None,
+            },
+            RescueMsg::Stopped { active: true },
+            RescueMsg::Stopped { active: false },
+            RescueMsg::SafeMode {
+                active: true,
+                service: Some(text("lisa")),
+            },
+            RescueMsg::SafeMode {
+                active: true,
+                service: None,
+            },
+            RescueMsg::SafeMode {
+                active: false,
+                service: None,
+            },
+            RescueMsg::KernelDir {
+                owner: Some(999),
+                mode: Some(0o700),
+            },
+            RescueMsg::KernelDir {
+                owner: None,
+                mode: None,
+            },
+            RescueMsg::StartupFailure {
+                step: Some(10),
+                code: text("gateway_bind"),
+                message: text("cannot listen on 127.0.0.1:7780: address in use"),
+            },
+            RescueMsg::StartupFailure {
+                step: None,
+                code: text("?"),
+                message: String::new(),
+            },
+            RescueMsg::NoStartupFailure,
+            RescueMsg::AuditRecord {
+                seq: 48231,
+                ts: text("2026-12-06T12:00:00Z"),
+                kind: text("daemon.stopping"),
+            },
+            RescueMsg::AuditUnreadable {
+                error: text("No such file or directory (os error 2)"),
+            },
+            RescueMsg::AuditIntact {
+                first: 1,
+                last: 48231,
+                segments: 3,
+                bridges: 0,
+            },
+            RescueMsg::AuditBroken {
+                error: text("hash mismatch at seq 812"),
+            },
+            RescueMsg::NothingToClear {
+                target: RescueTarget::Stop,
+            },
+            RescueMsg::NothingToClear {
+                target: RescueTarget::SafeMode,
+            },
+            RescueMsg::Cleared {
+                target: RescueTarget::Stop,
+            },
+            RescueMsg::Cleared {
+                target: RescueTarget::SafeMode,
+            },
+            RescueMsg::FileFailed {
+                path: text("/srv/andromeda/kernel/stopped"),
+                error: text("Read-only file system (os error 30)"),
+            },
+            RescueMsg::NoLockFile {
+                path: text("/srv/andromeda/kernel/.lock"),
+            },
+            RescueMsg::AuditRefused {
+                error: text("the audit chain is broken at seq 812"),
+            },
+            RescueMsg::WithoutAudit {
+                log: text("/srv/andromeda/logs/rescue.log"),
+            },
+            RescueMsg::NextStep,
+            RescueMsg::Online {
+                status: text("degraded"),
+                generation: Some(17),
+                stopped: Some(false),
+                safe_mode: Some(true),
+                tail_seq: Some(48231),
+            },
+            RescueMsg::Online {
+                status: text("stopped"),
+                generation: None,
+                stopped: None,
+                safe_mode: None,
+                tail_seq: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn every_rescue_variant_has_a_sample() {
+        let sampled: BTreeSet<&str> = rescue_samples().iter().map(rescue_variant).collect();
+        assert_eq!(sampled, name_set(RESCUE_NAMES));
+    }
+
     #[test]
     fn every_doctor_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = doctor_samples().iter().map(doctor_variant).collect();
-        assert_eq!(sampled.len(), DOCTOR_VARIANTS, "{sampled:?}");
+        assert_eq!(sampled, name_set(DOCTOR_NAMES));
     }
 
     fn catalog(lang: Lang) -> String {
@@ -2015,6 +2731,7 @@ mod tests {
                 Msg::Keys(KeysMsg::ProbeFailed { kind, .. }) => format!("Keys::ProbeFailed {kind}"),
                 Msg::Exec(exec) => format!("Exec::{}", exec_variant(exec)),
                 Msg::Doctor(doctor) => format!("Doctor::{}", doctor_variant(doctor)),
+                Msg::Rescue(rescue) => format!("Rescue::{}", rescue_variant(rescue)),
                 other => variant(other).to_owned(),
             };
             let _ = writeln!(text, "[{label}] {}", message.render(lang));
@@ -2033,14 +2750,26 @@ mod tests {
     #[test]
     fn every_exec_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = exec_samples().iter().map(exec_variant).collect();
-        assert_eq!(sampled.len(), EXEC_VARIANTS, "{sampled:?}");
+        assert_eq!(sampled, name_set(EXEC_NAMES));
+    }
+
+    /// A list of names as a set; a name listed twice is a mistake.
+    fn name_set(list: &'static [&'static str]) -> BTreeSet<&'static str> {
+        let set: BTreeSet<&str> = list.iter().copied().collect();
+        assert_eq!(set.len(), list.len(), "a name is listed twice");
+        set
+    }
+
+    #[test]
+    #[should_panic(expected = "a name is listed twice")]
+    fn a_name_listed_twice_is_caught() {
+        name_set(&["Stopped", "Refused", "Stopped"]);
     }
 
     #[test]
     fn every_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = samples().iter().map(variant).collect();
-        let all: BTreeSet<&str> = VARIANTS.into_iter().collect();
-        assert_eq!(sampled, all);
+        assert_eq!(sampled, name_set(VARIANTS));
     }
 
     /// The Chinese catalog is Chinese: every message has CJK text, apart
@@ -2253,9 +2982,8 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 4] = [
+    const PLANNED: [(&str, &str); 3] = [
         ("approvals", "T10-12"),
-        ("rescue", "T10-17"),
         ("setup", "T10-5"),
         ("usage", "T10-11"),
     ];

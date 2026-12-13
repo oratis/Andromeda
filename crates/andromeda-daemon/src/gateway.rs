@@ -55,6 +55,7 @@ use andromeda_gateway::upstream::{
 use andromeda_gateway::{GatewayConfig, GatewayDeploy, SecretStore, TokenLabel, TokenStore};
 use andromeda_harness::manifest::harness::{BudgetWindow, HarnessToml};
 use andromeda_policy::{EgressDecision, RuleSet, decide_egress, denied_address};
+use andromeda_runtime::sessions::KernelContext;
 use andromeda_runtime::usage::{self, Reservation, Source};
 use andromeda_runtime::{AuditEvent, AuditLog, Durability, UsageStore};
 use chrono::Utc;
@@ -412,8 +413,17 @@ impl GatewayAudit for KernelAudit {
 }
 
 /// T02's answer for one proxied connection (T06 §4.9.3): `deny_host` of
-/// Ring 0 and Ring 1, then the credential's grant.
-pub struct RulesEgress(pub Arc<RuleSet>);
+/// Ring 0 and Ring 1, then the credential's grant. The rules are the ones
+/// in force in the kernel context at each connection, so a reload's new
+/// `deny_host` holds for the next connection (T04-11, #340 review): a copy
+/// taken at step 10 would let a tightening go silently unenforced.
+pub struct RulesEgress(pub Arc<dyn KernelContext>);
+
+impl RulesEgress {
+    fn rules(&self) -> Arc<RuleSet> {
+        Arc::clone(&self.0.snapshot().rules)
+    }
+}
 
 /// The rule a `Live` grant is refused by until step 7 brings what decides
 /// it (the generation's manifests, the posture, the live envelopes).
@@ -432,14 +442,14 @@ impl EgressPolicy for RulesEgress {
                 };
             }
         };
-        match decide_egress(&self.0, allowed, host, port) {
+        match decide_egress(&self.rules(), allowed, host, port) {
             EgressDecision::Allow { literal } => Decision::Allow { literal },
             EgressDecision::Deny { rule } => Decision::Deny { rule },
         }
     }
 
     fn deny_address(&self, addr: IpAddr, port: u16) -> Option<String> {
-        denied_address(&self.0, addr, port)
+        denied_address(&self.rules(), addr, port)
     }
 }
 
@@ -1083,7 +1093,8 @@ pub struct StepTen<'a> {
     pub tokens: TokenStore,
     /// The current generation's (`generation_budgets`).
     pub budgets: Budgets,
-    pub rules: &'a Arc<RuleSet>,
+    /// The kernel context: the egress proxy decides with its rules.
+    pub context: &'a Arc<crate::kernel::BootContext>,
     pub audit: &'a AuditLog,
     pub usage: &'a UsageStore,
     pub stopped: &'a Arc<AtomicBool>,
@@ -1195,7 +1206,9 @@ impl ModelGateway {
         let egress_credentials = Arc::new(CredentialTable::default());
         let proxy = EgressProxy::new(
             Arc::clone(&egress_credentials),
-            Arc::new(RulesEgress(Arc::clone(step.rules))),
+            Arc::new(RulesEgress(
+                Arc::clone(step.context) as Arc<dyn KernelContext>
+            )),
             Arc::new(andromeda_executor::egress::SystemResolver),
         );
         let tokens = Arc::new(step.tokens);
