@@ -1,10 +1,14 @@
 //! The v2 startup and shutdown sequence (T04 §4.3, T04-4).
 //!
-//! [`boot`] runs steps 1–6, 8 (activating the current generation), 9,
-//! step 10's secret store and the session service, then step 7: the link
-//! to the privileged helper and the posture (T07, [`crate::posture`]; it
-//! goes into the context the session service decides against, so it comes
-//! after it). [`Booted::serve`] runs step 12, step 13 (the supervisor,
+//! [`boot`] runs steps 1–6, 8 (activating the current generation and
+//! reading its budgets), 9, and 10: the secret store, the model gateway
+//! bound on `[listen] gateway` (`gateway::ModelGateway`), and the session
+//! service; then step 7: the link to the privileged helper and the posture
+//! (T07, [`crate::posture`]; it goes into the context the session service
+//! decides against, so it comes after it). Step 11 is the gateway's part of
+//! every start of `lisa`: a new token, the previous one revoked
+//! (`gateway::LisaTokens`, step 13's `LisaEnvSource`). [`Booted::serve`]
+//! runs step 12, serves the gateway, runs step 13 (the supervisor,
 //! [`Booted::start_services`], spawning through the helper link), keeps
 //! the helper link and the posture current, and shuts down. Every refusal
 //! is a [`StartupFailure`] in the F07 §3.5 shape, also written to
@@ -16,8 +20,6 @@
 //! audit says what this start did not do:
 //! - the rest of 8, the boot counter, the fallback to `good`, recovery
 //!   and factory updates: Track B (the T08 stack);
-//! - 10–11, the model gateway and LISA's token: Track C (T05). Until
-//!   then `gateway::NoGateway` stands in, and `lisa` waits for it;
 //! - 14, the scheduler: Track A (T04-9).
 //!
 //! After step 8, before step 9, the safe-mode marker is read (T04-12):
@@ -69,7 +71,7 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 pub const SERVICES_SHUTDOWN: Duration = Duration::from_secs(15);
 
 /// The steps this build does not run yet (owners in the module doc).
-pub const PENDING_STEPS: [u8; 4] = [8, 10, 11, 14];
+pub const PENDING_STEPS: [u8; 2] = [8, 14];
 
 /// The file under `kernel/keys/` that holds the kernel's Ed25519 seed.
 pub const SIGNING_KEY_FILE: &str = "signing.key";
@@ -160,9 +162,12 @@ pub struct Booted {
     /// calls `safe_mode.lisa_ready()` once LISA is ready: that ends safe
     /// mode (F07 §4.3 step 2, `lisa.health`).
     pub held: crate::safe_mode::AtStart,
-    /// Steps 10–11's part for step 13 (Track C, T05): until they land,
-    /// `gateway::NoGateway`.
+    /// Step 11 for step 13: LISA's environment, with a gateway token
+    /// rotated before each of its starts (`gateway::LisaTokens`).
     pub gateway_start: crate::gateway::GatewayStart,
+    /// Step 10: the model gateway and the egress proxy on `[listen]
+    /// gateway`, bound by [`boot`] and served by [`Booted::serve`].
+    pub model_gateway: crate::gateway::ModelGateway,
     /// T11 §4.2.4's checks before each start of `lisa` (P1; tests that
     /// have no LISA installed put their own).
     pub lisa_preflight: Arc<dyn crate::start::LisaPreflight>,
@@ -284,18 +289,28 @@ async fn boot_locked(
     write_started(&started, now).await?;
     // Step 8 (the active generation), then safe mode's decision at the
     // start, whose rollback to `good` makes a new current generation: so
-    // before step 9, and the rules are those of the generation that runs
-    // (#311 review minor 1). Then step 9 (its rules) and step 10's secret
-    // store.
+    // before step 9, and the rules, budgets and models are those of the
+    // generation that runs (#311 review minor 1). Then step 9 (its rules)
+    // and step 10's secret store with the gateway tokens' hashes.
     let loaded = async {
         let active = activate_generation(paths, now)?;
         let (safe_mode, held, active) = safe_mode_at_start(paths, &storage, active, rollback).await;
+        let budgets = generation_budgets(paths, active)?;
         let rules = load_rules(paths, active)?;
-        crate::secrets::open(paths, &config)
-            .map(|(store, models)| (active, safe_mode, held, rules, store, models))
+        let invalid = |message: String| generation_unusable(active, &message);
+        let layer = crate::secrets::ModelLayer {
+            overlay: generation_file(paths, active, "models/providers.toml")?,
+            routes: generation_file(paths, active, "models/routes.toml")?,
+            invalid: &invalid,
+        };
+        crate::secrets::open(paths, &config, now, &layer).map(|(store, models, tokens)| {
+            (
+                active, safe_mode, held, rules, budgets, store, models, tokens,
+            )
+        })
     }
     .await;
-    let (active, safe_mode, held, rules, secrets, models) = match loaded {
+    let (active, safe_mode, held, rules, budgets, secrets, models, tokens) = match loaded {
         Ok(loaded) => loaded,
         Err(failure) => {
             stop(
@@ -319,6 +334,46 @@ async fn boot_locked(
         Arc::clone(&stopped),
         storage.audit.clone(),
     ));
+    // Step 10: `[secrets] import_dir`, each imported key audited.
+    if let Err(failure) = crate::secrets::import(&config, &secrets, &storage.audit, now).await {
+        stop(
+            &storage.writer,
+            &storage.audit,
+            "startup_failed",
+            Some(&failure),
+        )
+        .await;
+        return Err(failure);
+    }
+    // Step 10: the model gateway's listener and pipeline. Step 11 is its
+    // part of every start of `lisa` (`gateway::LisaTokens`).
+    let gateway = crate::gateway::ModelGateway::start(crate::gateway::StepTen {
+        paths,
+        config: &config,
+        secrets: &secrets,
+        models: &models,
+        tokens,
+        budgets,
+        rules: &rules,
+        audit: &storage.audit,
+        usage: &storage.usage,
+        stopped: &stopped,
+        harness_uid: resolved.harness,
+    })
+    .await;
+    let model_gateway = match gateway {
+        Ok(gateway) => gateway,
+        Err(failure) => {
+            stop(
+                &storage.writer,
+                &storage.audit,
+                "startup_failed",
+                Some(&failure),
+            )
+            .await;
+            return Err(failure);
+        }
+    };
     // The end of step 10: the session service, whose secret scan is the
     // store step 10 just opened.
     let sessions = SessionsStart {
@@ -328,6 +383,7 @@ async fn boot_locked(
         key: &key,
         rules: &rules,
         secrets: &secrets,
+        kernel_values: &model_gateway.kernel_values,
         models: &models,
         stopped: &stopped,
         generation,
@@ -373,7 +429,11 @@ async fn boot_locked(
         stopped,
         safe_mode,
         held,
-        gateway_start: crate::gateway::GatewayStart::unavailable(),
+        gateway_start: crate::gateway::GatewayStart {
+            lisa: Arc::clone(&model_gateway.lisa) as Arc<dyn crate::gateway::LisaEnvSource>,
+            runs: Arc::clone(&model_gateway.lisa) as Arc<dyn crate::gateway::RunEnvSource>,
+        },
+        model_gateway,
         lisa_preflight: Arc::new(crate::start::InstalledLisa),
         hidden_at_spawn: Arc::default(),
         supervisor: None,
@@ -508,6 +568,8 @@ struct SessionsStart<'a> {
     key: &'a KernelKey,
     rules: &'a Arc<RuleSet>,
     secrets: &'a Arc<andromeda_gateway::SecretStore>,
+    /// `lisa_web_token`, kept outside the store, scanned all the same.
+    kernel_values: &'a Arc<crate::gateway::KernelValues>,
     models: &'a Arc<andromeda_gateway::registry::CompiledModels>,
     stopped: &'a Arc<AtomicBool>,
     generation: GenerationId,
@@ -564,7 +626,10 @@ impl SessionsStart<'_> {
             issuer: Arc::new(KernelIssuer::new(self.key.key.clone())),
             approvals: Arc::new(broker.clone()),
             ctx: Arc::clone(&context) as Arc<dyn andromeda_runtime::sessions::KernelContext>,
-            secrets: Arc::new(StoredSecrets(Arc::clone(self.secrets))),
+            secrets: Arc::new(StoredSecrets {
+                store: Arc::clone(self.secrets),
+                kernel: Arc::clone(self.kernel_values),
+            }),
         };
         let cfg = SessionConfig {
             max_sessions: usize::try_from(c.limits.max_sessions).unwrap_or(usize::MAX),
@@ -721,7 +786,7 @@ fn volume_failure(e: &MigrationError) -> StartupFailure {
 
 /// Write a private file atomically: a 0600 temporary file, synced, renamed
 /// over the target, then the directory synced.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let written = (|| {
@@ -743,7 +808,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// 32 bytes from the workspace's CSPRNG (`uuid`'s v4 generator, 122 random
 /// bits each), condensed with SHA-256.
-fn random_seed() -> [u8; 32] {
+pub(crate) fn random_seed() -> [u8; 32] {
     let mut hasher = Sha256::new();
     for _ in 0..4 {
         hasher.update(uuid::Uuid::new_v4().as_bytes());
@@ -1222,6 +1287,59 @@ fn activate_generation(paths: &Paths, now: DateTime<Utc>) -> Result<Active, Star
     })
 }
 
+/// Step 8's refusal of the active generation for one of its files.
+fn generation_unusable(active: Active, message: &str) -> StartupFailure {
+    StartupFailure::new(
+        Step::Generation,
+        "no_usable_generation",
+        format!("generation {} (current): {message}", active.generation),
+        unusable_generation_fix(
+            Some(active.generation),
+            active.good,
+            "an image defect (T12) if the file is the factory default; otherwise drop the \
+             overlay with `sudo andromeda rescue factory-reset --level harness`",
+        ),
+    )
+}
+
+/// A file of the active generation's view, `None` when absent.
+fn generation_file(
+    paths: &Paths,
+    active: Active,
+    relative: &str,
+) -> Result<Option<String>, StartupFailure> {
+    match fs::read_to_string(paths.harness_view().join(relative)) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(generation_unusable(
+            active,
+            &format!("cannot read {relative}: {e}"),
+        )),
+    }
+}
+
+/// Step 8: the current generation's `[budget]` for the gateway (F05 §3.2;
+/// none without a `harness.toml`). One that does not validate refuses the
+/// start: the gateway never runs without the budgets the generation sets.
+fn generation_budgets(
+    paths: &Paths,
+    active: Active,
+) -> Result<andromeda_gateway::meter::Budgets, StartupFailure> {
+    crate::gateway::generation_budgets(paths).map_err(|message| {
+        StartupFailure::new(
+            Step::Generation,
+            "no_usable_generation",
+            format!("generation {} (current): {message}", active.generation),
+            unusable_generation_fix(
+                Some(active.generation),
+                active.good,
+                "an image defect (T12) if its harness.toml is the factory default; otherwise \
+                 drop the overlay with `sudo andromeda rescue factory-reset --level harness`",
+            ),
+        )
+    })
+}
+
 /// Step 9: the built-in rules and the active generation's `policy/*.toml`
 /// (read through the `harness` link step 8 set; none is fine). Rules that
 /// fail only with the generation's files are the generation's
@@ -1516,28 +1634,12 @@ impl Booted {
         stop(&self.writer, &self.audit, reason, None).await;
     }
 
-    /// Step 12, then serve until `shutdown` resolves; then stop accepting,
-    /// give requests in flight [`SHUTDOWN_GRACE`], write `daemon.stopping`
-    /// and stop the writer.
-    ///
-    /// # Errors
-    /// `socket_in_use` when a listener cannot be bound (after
-    /// `daemon.stopping` is written).
-    pub async fn serve(
-        mut self,
-        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> Result<(), StartupFailure> {
-        let limits = &self.config.limits;
-        let guard = Arc::new(Guard::new(
-            Arc::clone(&self.stopped),
-            limits.request_body_bytes,
-            limits.change_body_bytes,
-        ));
-        // One budget for all listeners (T04 §4.13), from the configuration.
-        let conn_limits = listen::ConnLimits::new(
-            usize::try_from(limits.max_connections).unwrap_or(usize::MAX),
-            listen::IDLE_TIMEOUT,
-        );
+    /// Step 12's sockets, all bound; at the first that cannot be, the
+    /// start is refused (recorded and audited).
+    async fn bind_sockets(
+        &self,
+    ) -> Result<Vec<(ListenerKind, PathBuf, std::os::unix::net::UnixListener)>, StartupFailure>
+    {
         let mut bound = Vec::new();
         for (kind, path) in self.sockets() {
             let parent = path.parent().map(Path::to_owned);
@@ -1562,7 +1664,36 @@ impl Booted {
                 }
             }
         }
+        Ok(bound)
+    }
+
+    /// Step 12, then serve until `shutdown` resolves; then stop accepting,
+    /// give requests in flight [`SHUTDOWN_GRACE`], write `daemon.stopping`
+    /// and stop the writer.
+    ///
+    /// # Errors
+    /// `socket_in_use` when a listener cannot be bound (after
+    /// `daemon.stopping` is written).
+    pub async fn serve(
+        mut self,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<(), StartupFailure> {
+        let limits = &self.config.limits;
+        let guard = Arc::new(Guard::new(
+            Arc::clone(&self.stopped),
+            limits.request_body_bytes,
+            limits.change_body_bytes,
+        ));
+        // One budget for all listeners (T04 §4.13), from the configuration.
+        let conn_limits = listen::ConnLimits::new(
+            usize::try_from(limits.max_connections).unwrap_or(usize::MAX),
+            listen::IDLE_TIMEOUT,
+        );
+        let bound = self.bind_sockets().await?;
         let _ = fs::remove_file(self.paths.logs_dir().join("startup-failure.json"));
+        // Step 10's listener is served from here on, before step 13
+        // starts LISA, whose model requests go through it.
+        let gateway = self.model_gateway.serve();
         // Step 13, once the control socket is bound (LISA connects to it).
         self.start_services();
         let (tx, rx) = tokio::sync::watch::channel(false);
@@ -1599,6 +1730,12 @@ impl Booted {
         shutdown.await;
         tracing::info!("shutting down");
         let _ = tx.send(true);
+        // The gateway stops accepting with the control sockets, at once;
+        // its requests in flight run on while the services stop.
+        if let Some(gateway) = gateway {
+            gateway.abort();
+            let _ = gateway.await;
+        }
         // A panic would have stopped the posture from being kept current
         // without a word (#313 review).
         if let Err(err) = maintain.await
@@ -1625,6 +1762,10 @@ impl Booted {
                 SERVICES_SHUTDOWN.as_secs()
             );
         }
+        // LISA is stopped: its token goes with it now (the next start would
+        // revoke it anyway), and LISA gets a new one at its next start.
+        self.model_gateway.revoke_lisa().await;
+        self.model_gateway.drain().await;
         stop(&self.writer, &self.audit, "signal", None).await;
         Ok(())
     }
@@ -1697,6 +1838,7 @@ impl Booted {
                     crate::start::KernelStopHooks::new(
                         Arc::clone(&supervisor),
                         self.safe_mode.clone(),
+                        self.model_gateway.stop_switch(),
                         &parked,
                     )
                     .with_helper(self.helper.clone()),
