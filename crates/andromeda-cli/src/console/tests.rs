@@ -7,7 +7,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
 
-use super::app::{App, Command, Polled, Prompt, View, change_digest};
+use super::app::{App, Command, Polled, Prompt, View};
 use crate::cmd::approvals;
 use crate::messages::{ConsoleMsg, ConsoleState, Lang};
 use crate::output::Output;
@@ -351,13 +351,13 @@ fn a_changes_digest_is_the_harness_digest() {
     let proposal = proposal();
     let details = change_details(&proposal);
     assert_eq!(
-        change_digest(&details).as_deref(),
+        approvals::change_digest(&details).as_deref(),
         Some(proposal.digest.as_str())
     );
     let mut resized = details.clone();
     resized["operations"][0]["size"] = json!(1);
     assert_eq!(
-        change_digest(&resized).as_deref(),
+        approvals::change_digest(&resized).as_deref(),
         Some(proposal.digest.as_str())
     );
     for (pointer, value) in [
@@ -373,19 +373,19 @@ fn a_changes_digest_is_the_harness_digest() {
         let mut tampered = details.clone();
         *tampered.pointer_mut(pointer).unwrap() = value;
         assert_ne!(
-            change_digest(&tampered).as_deref(),
+            approvals::change_digest(&tampered).as_deref(),
             Some(proposal.digest.as_str()),
             "{pointer}"
         );
     }
     let mut missing = details;
     missing.as_object_mut().unwrap().remove("classification");
-    assert_eq!(change_digest(&missing), None);
+    assert_eq!(approvals::change_digest(&missing), None);
 }
 
 /// A change shows its files (Tab moves between them) and is approved only
 /// with a digest recomputed from what is shown; altered details are
-/// refused (the CLI sends people here for changes).
+/// refused, as `approvals approve` refuses them.
 #[test]
 fn a_change_is_read_file_by_file_and_approved_on_its_digest() {
     let mut app = app();
@@ -425,6 +425,41 @@ fn a_change_is_read_file_by_file_and_approved_on_its_digest() {
     typed(&mut app, "KQTW");
     assert_eq!(press(&mut app, &[KeyCode::Enter]), NONE);
     assert!(matches!(app.status, Some(ConsoleMsg::Refused { .. })));
+}
+
+/// Release item 35: a change that did not check out against andromedad's
+/// record or preview when opened (`approvals::live_change`) is shown and
+/// may be denied, never approved, whatever is typed.
+#[test]
+fn a_change_that_did_not_check_out_is_never_approved() {
+    let mut app = app();
+    app.opened_unverified(change(), "the preview differs".to_owned(), Utc::now());
+    assert_eq!(
+        app.status,
+        Some(ConsoleMsg::Refused {
+            reason: "the preview differs".to_owned()
+        })
+    );
+    let View::Detail(detail) = &mut app.view else {
+        panic!("opened");
+    };
+    detail.fit(500, 120, Utc::now());
+    read_through(&mut app);
+    press(&mut app, &[KeyCode::Char('a')]);
+    typed(&mut app, "KQTW");
+    assert_eq!(press(&mut app, &[KeyCode::Enter]), NONE);
+    assert_eq!(
+        app.status,
+        Some(ConsoleMsg::Refused {
+            reason: "the preview differs".to_owned()
+        })
+    );
+    press(&mut app, &[KeyCode::Char('d')]);
+    let commands = press(&mut app, &[KeyCode::Enter]);
+    let [Command::Decide { body, .. }] = commands.as_slice() else {
+        panic!("{commands:?} {:?}", app.status)
+    };
+    assert_eq!(body["decision"], "deny");
 }
 
 /// Space marks, `D` denies the marked ones with the digests the list

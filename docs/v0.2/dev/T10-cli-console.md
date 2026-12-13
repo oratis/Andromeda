@@ -468,7 +468,11 @@ harness 自述（不可信）  git push origin main
 - ID 可给完整 ID，或至少前 8 个字符（§4.4 第 6 条）：在最近 200 个事项（`state=all`）里唯一匹配才用，没有匹配退出 7，多个匹配退出 2。
 - 决定之前本地核对（F04 §3.2 第 5 条）：事项必须是 `pending`（否则退出 6）；给了 `--digest` 必须与事项的一致（退出 6）；调用事项按 F04 §5.3 从 `subject` 重算摘要
   （`sha256("andromeda.approval.v2\n" + canonical_json(subject))`，与 `andromeda_policy::approval_digest` 对同一主题相同，有测试），不符即退出 1、不发送。
-  变更的摘要（T08 §4.5）本 CLI 还算不出，所以**不在这里批准变更**（退出 1，提示到 console 批准）；拒绝变更照常发送它显示的摘要。`--scope` 必须在事项的 `scopes` 里（退出 2）。
+  变更（发布事项 35）：摘要按 T08 §4.5 从 `details` 重算，用 harness 自己的 `andromeda_harness::change::DigestInput`（#427，与 `andromedad` 同一个实现，不会漂移），不符即退出 1、不发送。
+  批准变更之前还要 `andromedad` 对这个变更的记录与一次新的预览都与事项一致（`approvals::live_change`）：`GET /v2/changes/{id}` 的变更必须仍是 `awaiting_approval`（否则退出 6），从记录重算的摘要等于事项的，记录的 id 就是事项的 `change`；
+  `POST /v2/changes/{id}/preview` 的 `digest` 等于事项的，`files` 与记录的 `operations` 一一对应、次序相同（domain、path、op 相同，put 的 mode 相同，二进制文件的 size 与 sha256 等于操作的）；任一处不符退出 1，说出哪一处，不发送。
+  文本文件的新内容只以差异给出，它的 sha256 由摘要绑定（`andromedad` 生成预览时按 sha256 从对象库读内容，不符即拒绝）。显示给人看的是这次新的预览：每个文件的差异（或二进制的大小与摘要）、`classification`、`effects`、T08-6 的发现、原因（`details.why`，含 `tool_program_exposed` 关于主机范围的说明）。
+  不认识的 `digest_kind` 仍然只拒不批（退出 1）；拒绝照常发送它显示的摘要。`--scope` 必须在事项的 `scopes` 里（退出 2）。
 - 交互式批准：打印与 `show` 相同的详情，**一律写到 stderr**、紧挨提示（stdout 被重定向时也看得到要批准的内容，#280 评审后），清掉已键入的输入后提示 4 位确认码（与 `resume` 同一个生成器与提示函数，F04 §6.2.3），带污点时前面加一句提醒；
   输入别的（含提前键入的）即取消，退出 1。拒绝打印详情后要一次回车，输入结束（Ctrl-D）取消。没有终端时两者都必须给完整 ID 与 `--digest`（退出 2），`--yes` 不能代替。
 - 决定请求为 `{"decision","digest","scope"（仅批准）,"surface":"cli","note"}`，`--reason` 即 `note`（至多 500 字符，否则退出 2）。成功打印“已批准（once）。审计序号 N。”；
@@ -479,7 +483,10 @@ harness 自述（不可信）  git push origin main
   - 列表与 `show`：列表转义；`show` 的次序与短 ID；
   - 批准：确认码批准与回传内容；详情在终端（stderr）上、在确认码之前，stdout 只有结果；输错与提前键入；
   - 拒绝：交互式拒绝（回车拒绝，Ctrl-D 取消且不发送）；
-  - 无终端与不发送：无终端时要求完整 ID 与摘要；五种不发送的情形（动作被改过、摘要不符、已不待定、范围未提供、harness 上下文）；变更只拒不批；
+  - 无终端与不发送：无终端时要求完整 ID 与摘要；五种不发送的情形（动作被改过、摘要不符、已不待定、范围未提供、harness 上下文）；
+  - 变更（发布事项 35）：以 harness 的金样本（`crates/andromeda-harness/tests/golden/change_digest.json`，从文件读）为事项，`--digest` 与终端确认码两种批准，详情在确认码之前列出预览的每个文件、分类、影响、发现与原因（`a_change_is_approved_once_its_record_and_preview_agree`）；
+    八种不批准、不发送的情形：`details` 被改过、记录不同、记录是另一个变更、变更已撤回（退出 6）、预览摘要不同、二进制 sha256 不同、mode 不同、少一个文件（`a_change_that_does_not_check_out_is_not_approved`，三处变异核对过）；
+    拒绝变更与不认识的摘要种类只拒不批（`changes_are_denied_with_the_digest_shown_and_unknown_kinds_never_approved`）；单元测试 `a_change_digest_is_the_harness_golden_vector`；
   - 守护进程的拒绝：`revision_conflict`、`agent_surface`、`approval_digest_mismatch`（退出 6）、503 `stopped`（退出 9）；
   - `--watch`：长轮询；数量不变、只换了 ID 时也响铃；同一 `rev` 立即返回时与守护进程不应答（重启）时都不会紧密循环；
   - 对抗性：“摘要绑定的每个字段都显示”（环境变量、写入根、各项 limit、工具、会话授权、不认识的字段、转义）；“来源未报告”；`show` 对 cwd、污点引用、原因、参数里的控制字符与双向标记的转义与加引号、未列出的来源数、没有 `session` 范围时不列会话授权。
@@ -950,8 +957,8 @@ TUI 放在 cargo feature `console` 之后（默认开启），空间敏感的平
   - 正文是 `approvals show` 的各行，渲染相同。变更再列出摘要绑定的 `proposer`、`base_generation`、`classification`（规范 JSON 原样，一个字段不漏），以及 `effects`、`warnings`；原因读 `details.why`（变更）或 `details.reasons`（调用）。之后接 `details.files` 里的每个文件：标题、统一差异（或二进制的大小与摘要）、截断标注。`Tab` 跳到下一个文件，`x` 切换原始 JSON。
   - 每次重绘都按当时的时间重建正文，详情里的剩余时间是活的；再按正文宽度换行：非 ASCII 字符按两列计，换出的行只会比屏幕窄、不会被边缘截断。窗口宽度变了，或某一行换出的行数变了（行首位置移动），就重新换行，已读的标记作废。
   - `a` 与 `s` 只在换行后的**每一行**都上过屏之后有效，也就是逐页翻过；`G`、`Tab` 跳过的行不算（F04 §3.2 第 1、3 条：长命令的尾巴、变更的每个文件都要看到）。宽度变了要重新翻，读原始 JSON 不算。还要求事项提供该范围，并输入随机确认码：输错不发送，生成不了码就不能批准，没有固定的后备码。
-  - 发送前在本地核对摘要。调用重算 `call_subject`，与 `approvals approve` 相同。变更按 T08 §4.5 从 `details` 重算（`app::change_digest`），覆盖 `base_generation`、`proposer`、各操作的 op/domain/path（put 再加 mode 与 sha256）和 `classification`，不含 `size`。
-    这个算法与 harness 的 `Proposal::content_digest` 一致，测试直接对照 harness 的实现：CLI 为此新增对 `andromeda-harness` 的 dev 依赖，不在 normal 依赖里。所以 `approvals approve` 不批准的变更，在 console 里能批准（F04 §3.2 第 5 条要求两个界面都重算）。
+  - 发送前在本地核对摘要，与 `approvals approve` 走同一条路（`approvals::checked`）：调用重算 `call_subject`；变更用 harness 自己的 `DigestInput`（#427）从 `details` 重算（F04 §3.2 第 5 条要求两个界面都重算）。
+    打开待确认的变更时，还像 `approvals approve` 一样对照 `andromedad` 的变更记录与一次新的预览（`approvals::live_change`），正文显示的是这次预览；对不上时照样显示并可以拒绝，但不能批准，状态行说明原因（`a_change_that_did_not_check_out_is_never_approved`）。
   - 决定体带 `"surface": "console"`。结果，以及失败时与 `approvals` 相同的说明（`decision_failed`），显示在状态行。事项在别处被决定后，打开的详情变为不可决定；只有翻完全部分页的列表才算数。`s` 只在事项提供会话范围时出现在按键提示里。
 - **终端加固**（F04 §6.2.1）：
   - 运行期间去掉终端设备的组和其他用户写权限（等价于 `mesg n`），退出时恢复。改不了时（例如 `su` 之后终端属于别人）在状态行说明后照常运行，关卡仍是内核一侧的 F04 §6.2.2。
@@ -1221,7 +1228,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 守护进程不可达、连接失败、超时、传输中断、无应答、流中断、版本不符、应答不可读、请求无法构造这些本地失败也走目录（`failure::local_message`）；
     `ClientError` 的 `Display` 仍是英文，只给 `gate`（写给模型的固定英文，T11 §4.5.3）与日志用。
   - T10-4 评审后：消息里让用户运行的命令一律写在反引号里；测试从两种语言的全部样例里取出每个 `andromeda <命令>`，对照 clap 的命令树，
-    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `rescue` T10-17、`usage` T10-11、`setup` T10-5），
+    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `change` T10-13、`usage` T10-11、`setup` T10-5），
     命令落地时测试会要求把它从列表里删掉；`approval_required` 的说明改为 `andromeda approvals list`（T10 §4.6.3 的合法形式）。
   - golden 框架：`crates/andromeda-cli/golden/`，`UPDATE_GOLDEN=1` 时重写（`src/golden.rs`）；两种语言的全部消息各锁定为一个文件，每个变体与其中每个分支至少一个样例
     （变体名由一个穷尽匹配给出，缺样例时测试点名）；版本号在 golden 里写作 `<version>`。

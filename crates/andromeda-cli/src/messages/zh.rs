@@ -790,11 +790,17 @@ fn approvals(message: &ApprovalsMsg) -> String {
         }
         ApprovalsMsg::NotThisDigest => "给出的摘要不是该事项的；没有发出任何决定。".to_owned(),
         ApprovalsMsg::DigestDiffers => {
-            "该事项的摘要与本 CLI 按其动作算出的不符；没有发出任何决定。请报告此问题。".to_owned()
-        }
-        ApprovalsMsg::CannotVerify => {
-            "本 CLI 还不能核对变更的摘要，所以不批准变更；请在 console 里批准。拒绝可以在这里做。"
+            "该事项的摘要与本 CLI 按它绑定的内容算出的不符；没有发出任何决定。请报告此问题。"
                 .to_owned()
+        }
+        ApprovalsMsg::CannotVerify { kind } => {
+            format!("本 CLI 不能核对 {kind} 类的摘要，所以不批准这个事项。拒绝可以在这里做。")
+        }
+        ApprovalsMsg::ChangeDiffers { what } => format!(
+            "andromedad 对这个变更的记录与该事项不符（{what}）；没有发出任何决定。请报告此问题。"
+        ),
+        ApprovalsMsg::ChangeNotAwaiting { state } => {
+            format!("这个变更已不在等待批准（现在是 {state}）；没有发出任何决定。")
         }
         ApprovalsMsg::Approved { scope, seq } => format!("已批准（{scope}）。{}", seq_text(*seq)),
         ApprovalsMsg::Denied { seq } => format!("已拒绝。{}", seq_text(*seq)),

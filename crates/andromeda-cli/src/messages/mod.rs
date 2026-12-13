@@ -655,7 +655,19 @@ pub(crate) enum ApprovalsMsg {
     },
     NotThisDigest,
     DigestDiffers,
-    CannotVerify,
+    /// An item whose digest kind this CLI cannot check: never approved.
+    CannotVerify {
+        kind: String,
+    },
+    /// andromedad's record of a change, or its preview, does not agree
+    /// with the item (release item 35): `what` names which part.
+    ChangeDiffers {
+        what: String,
+    },
+    /// The change the item is for is no longer awaiting approval.
+    ChangeNotAwaiting {
+        state: String,
+    },
     Approved {
         scope: String,
         seq: Option<u64>,
@@ -1663,7 +1675,9 @@ mod tests {
                 ApprovalsMsg::NotPending { .. } => "Approvals::NotPending",
                 ApprovalsMsg::NotThisDigest => "Approvals::NotThisDigest",
                 ApprovalsMsg::DigestDiffers => "Approvals::DigestDiffers",
-                ApprovalsMsg::CannotVerify => "Approvals::CannotVerify",
+                ApprovalsMsg::CannotVerify { .. } => "Approvals::CannotVerify",
+                ApprovalsMsg::ChangeDiffers { .. } => "Approvals::ChangeDiffers",
+                ApprovalsMsg::ChangeNotAwaiting { .. } => "Approvals::ChangeNotAwaiting",
                 ApprovalsMsg::Approved { .. } => "Approvals::Approved",
                 ApprovalsMsg::Denied { .. } => "Approvals::Denied",
                 ApprovalsMsg::Replaced => "Approvals::Replaced",
@@ -1956,6 +1970,8 @@ mod tests {
         "Approvals::Binds",
         "Approvals::Cancelled",
         "Approvals::CannotVerify",
+        "Approvals::ChangeDiffers",
+        "Approvals::ChangeNotAwaiting",
         "Approvals::CodePrompt",
         "Approvals::ConfirmsForSession",
         "Approvals::ConfirmsForSessionKey",
@@ -2512,7 +2528,15 @@ mod tests {
                 },
                 ApprovalsMsg::NotThisDigest,
                 ApprovalsMsg::DigestDiffers,
-                ApprovalsMsg::CannotVerify,
+                ApprovalsMsg::CannotVerify {
+                    kind: "some_future_kind".into(),
+                },
+                ApprovalsMsg::ChangeDiffers {
+                    what: "preview.files: andromeda:tools/repo_digest/tool.toml".into(),
+                },
+                ApprovalsMsg::ChangeNotAwaiting {
+                    state: "withdrawn".into(),
+                },
                 ApprovalsMsg::Approved {
                     scope: "once".into(),
                     seq: Some(48231),

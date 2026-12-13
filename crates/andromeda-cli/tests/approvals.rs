@@ -608,10 +608,219 @@ fn a_decision_is_never_sent_unchecked() {
     assert_eq!(server.daemon.requests(), Vec::<String>::new());
 }
 
-/// A change cannot be verified here yet: never approved, but denied with
-/// the digest shown and the reason as its note.
+/// The harness's golden change (T08 §4.5's vector, #427) as andromedad
+/// serves it: the approval item (changes.rs `approval_request`), the change
+/// record (`GET /v2/changes/{id}`) and its preview (`POST …/preview`).
+/// The record's second put is a binary file in the preview.
+fn real_change() -> (Value, Value, Value) {
+    let golden: Value = serde_json::from_str(include_str!(
+        "../../andromeda-harness/tests/golden/change_digest.json"
+    ))
+    .unwrap();
+    let record = golden["served"].clone();
+    let digest = golden["digest"].clone();
+    let ops = record["operations"].clone();
+    let files = json!([
+        {"domain": "andromeda", "path": "models/routes.toml", "op": "put", "is_text": true,
+         "diff": "--- a/models/routes.toml\n+++ b/models/routes.toml\n@@ -1 +1 @@\n-default = \"local\"\n+default = \"remote-big\"\n",
+         "mode": "0644"},
+        {"domain": "andromeda", "path": "services/web.toml", "op": "put", "is_text": false,
+         "size": ops[1]["size"], "sha256": ops[1]["sha256"], "mode": "0755"},
+        {"domain": "lisa", "path": "skills/日记 été/SKILL.md", "op": "delete", "is_text": true,
+         "diff": "--- a/skills/日记 été/SKILL.md\n+++ /dev/null\n@@ -1 +0,0 @@\n-# journal\n"}
+    ]);
+    let effects = json!({"restarts": ["web"], "new_egress": ["api.example.com", "cdn.example.com"],
+                         "new_secret_refs": ["api_key"], "packages": {"install": ["git", "curl"], "remove": []}});
+    let why = json!([{"code": "tool_program_exposed",
+                      "message": "the service runs a program the host scope can reach"}]);
+    let item = json!({"id": CHANGE, "rev": 53, "kind": "change", "state": "pending", "session": null,
+        "call": null, "change": record["id"], "generation": 7, "summary": record["title"],
+        "risk": "l3_external_side_effect", "reason_codes": ["tool_program_exposed"], "tainted": false,
+        "scopes": ["once"], "digest_kind": "change", "digest": digest,
+        "expires_at": "2099-12-03T15:22:11Z", "subject": null,
+        "details": {"proposer": record["proposer"], "base_generation": record["base_generation"],
+            "title": record["title"], "rationale": record["rationale"],
+            "classification": record["classification"], "operations": ops,
+            "files": [], "effects": {}, "why": why,
+            "warnings": [{"code": "package_next_start", "message": "apt installs at the next start"}],
+            "taint_sources": []}});
+    let preview = json!({"change": record["id"], "digest": digest,
+        "classification": record["classification"], "files": files, "effects": effects,
+        "requires_confirmation": true, "why": why});
+    (item, record, preview)
+}
+
+fn change_daemon(item: &Value, record: &Value, preview: &Value) -> Daemon {
+    let change = record["id"].as_str().unwrap();
+    daemon_with(item)
+        .answer(
+            &format!("GET /v2/changes/{change}"),
+            200,
+            &json!({"change": record}),
+        )
+        .answer(&format!("POST /v2/changes/{change}/preview"), 200, preview)
+}
+
+/// Release item 35: a change is approved here once its digest, recomputed
+/// with the harness's own function from the item's details, is the item's,
+/// and andromedad's record of the change and a fresh preview agree with it.
+/// On a terminal, what is shown before the code is that preview: every
+/// file (a diff, a binary's size and digest), the classification, the
+/// effects, T08-6's findings and why it asks; then the code. Without one,
+/// the whole ID and `--digest`.
 #[test]
-fn changes_are_denied_here_not_approved() {
+fn a_change_is_approved_once_its_record_and_preview_agree() {
+    let (item, record, preview) = real_change();
+    let digest = item["digest"].as_str().unwrap().to_owned();
+    let change = record["id"].as_str().unwrap().to_owned();
+    let server = serve(change_daemon(&item, &record, &preview));
+    let output = andromeda(
+        &server.path,
+        &["approvals", "approve", CHANGE, "--digest", &digest],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout), "Approved (once). Audit seq 48231.\n");
+    assert_eq!(
+        decisions(&server, CHANGE),
+        [Some(
+            json!({"decision": "approve", "digest": digest, "scope": "once", "surface": "cli",
+                   "note": null})
+        )]
+    );
+    let requests = server.daemon.requests();
+    for wanted in [
+        format!("GET /v2/changes/{change}"),
+        format!("POST /v2/changes/{change}/preview"),
+    ] {
+        assert!(requests.contains(&wanted), "{wanted}: {requests:?}");
+    }
+
+    let server = serve(change_daemon(&item, &record, &preview));
+    let mut typing = Typing::start(&server.path, &["approvals", "approve", CHANGE], "");
+    let code = typing.code();
+    let terminal = String::from_utf8_lossy(&typing.text).into_owned();
+    let prompt = terminal.rfind("Type ").unwrap();
+    for shown in [
+        "+default = \"remote-big\"",
+        "binary, 24 bytes",
+        "skills/日记 été/SKILL.md",
+        "\"direction\":\"loosen\"",
+        "\"new_egress\":[\"api.example.com\",\"cdn.example.com\"]",
+        "package_next_start",
+        "tool_program_exposed: the service runs a program the host scope can reach",
+    ] {
+        let at = terminal
+            .find(shown)
+            .unwrap_or_else(|| panic!("{shown}: {terminal}"));
+        assert!(at < prompt, "{shown} after the prompt: {terminal}");
+    }
+    typing.type_line(&code);
+    let output = typing.child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(decisions(&server, CHANGE).len(), 1);
+}
+
+/// Adversarial (release item 35): a change whose details were altered, or
+/// whose record or preview does not agree with the item, is never approved
+/// and no decision is sent; one no longer awaiting approval is a conflict.
+#[test]
+fn a_change_that_does_not_check_out_is_not_approved() {
+    type Alter = fn(&mut Value, &mut Value, &mut Value);
+    let (item, record, preview) = real_change();
+    let digest = item["digest"].as_str().unwrap().to_owned();
+    let cases: [(&str, Alter, i32, &str); 8] = [
+        (
+            "details",
+            |i, _, _| i["details"]["operations"][0]["path"] = json!("models/other.toml"),
+            1,
+            "does not match what it binds",
+        ),
+        (
+            "record",
+            |_, r, _| r["base_generation"] = json!(8),
+            1,
+            "(record)",
+        ),
+        (
+            "another change",
+            |_, r, _| r["id"] = json!("11111111-2222-4333-8444-555555555555"),
+            1,
+            "(record)",
+        ),
+        (
+            "withdrawn",
+            |_, r, _| r["state"] = json!("withdrawn"),
+            6,
+            "no longer awaiting approval (it is withdrawn)",
+        ),
+        (
+            "preview digest",
+            |_, _, p| p["digest"] = json!("d".repeat(64)),
+            1,
+            "(preview.digest)",
+        ),
+        (
+            "binary sha256",
+            |_, _, p| p["files"][1]["sha256"] = json!("e".repeat(64)),
+            1,
+            "(preview.files: andromeda:services/web.toml)",
+        ),
+        (
+            "mode",
+            |_, _, p| p["files"][0]["mode"] = json!("0755"),
+            1,
+            "(preview.files: andromeda:models/routes.toml)",
+        ),
+        (
+            "missing file",
+            |_, _, p| {
+                p["files"].as_array_mut().unwrap().pop();
+            },
+            1,
+            "(preview.files)",
+        ),
+    ];
+    for (name, alter, exit, says) in cases {
+        let (mut item, mut record, mut preview) = (item.clone(), record.clone(), preview.clone());
+        alter(&mut item, &mut record, &mut preview);
+        // The approval item still names the change the record was.
+        let mut daemon = change_daemon(&item, &record, &preview);
+        if name == "another change" {
+            let real = item["change"].as_str().unwrap();
+            daemon = daemon.answer(
+                &format!("GET /v2/changes/{real}"),
+                200,
+                &json!({"change": record}),
+            );
+        }
+        let server = serve(daemon);
+        let output = andromeda(
+            &server.path,
+            &["approvals", "approve", CHANGE, "--digest", &digest],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "{name}: {}",
+            text(&output.stderr)
+        );
+        assert!(
+            text(&output.stderr).contains(says),
+            "{name}: {}",
+            text(&output.stderr)
+        );
+        assert_eq!(
+            decisions(&server, CHANGE),
+            Vec::<Option<Value>>::new(),
+            "{name}"
+        );
+    }
+}
+
+/// A change is denied with the digest it shows and the reason as its note;
+/// an item of a digest kind this CLI does not know is never approved.
+#[test]
+fn changes_are_denied_with_the_digest_shown_and_unknown_kinds_never_approved() {
     let server = serve(
         Daemon::default()
             .answer(
@@ -626,12 +835,6 @@ fn changes_are_denied_here_not_approved() {
             ),
     );
     let digest = "c".repeat(64);
-    let output = andromeda(
-        &server.path,
-        &["approvals", "approve", CHANGE, "--digest", &digest],
-    );
-    assert_eq!(output.status.code(), Some(1));
-    assert!(text(&output.stderr).contains("cannot check a change's digest"));
     let output = andromeda(
         &server.path,
         &[
@@ -666,6 +869,20 @@ fn changes_are_denied_here_not_approved() {
         ],
     );
     assert_eq!(output.status.code(), Some(2));
+    let mut future = change();
+    future["digest_kind"] = json!("some_future_kind");
+    let server = serve(daemon_with(&future));
+    let output = andromeda(
+        &server.path,
+        &["approvals", "approve", CHANGE, "--digest", &digest],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr).contains("cannot check a digest of kind some_future_kind"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(decisions(&server, CHANGE), Vec::<Option<Value>>::new());
 }
 
 /// F04 §4.2's refusals, said plainly: the item changed meanwhile (6), and
