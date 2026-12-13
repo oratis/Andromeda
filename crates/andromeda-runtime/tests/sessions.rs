@@ -644,6 +644,7 @@ fn children_are_grouped_by_parent() {
         client_ref: None,
         active_at: now(),
         calls: None,
+        rewritten: andromeda_runtime::sessions::callindex::Rewritten::default(),
     }];
     assert_eq!(
         children_of(&index)[&parent],

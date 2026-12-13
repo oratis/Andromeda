@@ -346,6 +346,12 @@ pub struct Boot {
     pub die_before_migration_audit: bool,
     /// Records per call-index block (T03 §4.4.6); tests use small ones.
     pub call_block: u64,
+    /// The writer's group-commit delay: long, `Batched` records stay
+    /// unsynced (a writer failure then rolls them back).
+    pub writer_max_delay: Duration,
+    /// The unsynced bytes, and records, after which the writer syncs anyway.
+    pub writer_max_batch_bytes: usize,
+    pub writer_max_records: usize,
 }
 
 impl Default for Boot {
@@ -358,6 +364,9 @@ impl Default for Boot {
             release: None,
             die_before_migration_audit: false,
             call_block: andromeda_runtime::sessions::callindex::CALL_BLOCK,
+            writer_max_delay: Duration::from_millis(1),
+            writer_max_batch_bytes: WriterConfig::new(std::path::PathBuf::new()).max_batch_bytes,
+            writer_max_records: WriterConfig::new(std::path::PathBuf::new()).max_records,
         }
     }
 }
@@ -442,7 +451,9 @@ impl Kernel {
             .map_err(failed("the session logs"))?;
         let mut wcfg = WriterConfig::new(paths.home().to_owned());
         wcfg.probe_min_free_bytes = 0;
-        wcfg.max_delay = Duration::from_millis(1);
+        wcfg.max_delay = boot.writer_max_delay;
+        wcfg.max_batch_bytes = boot.writer_max_batch_bytes;
+        wcfg.max_records = boot.writer_max_records;
         let writer = Writer::start(
             wcfg,
             vec![

@@ -775,6 +775,13 @@ impl SessionService {
                 }
             }
         }
+        // Sidecar blocks startup recovery found mismatched and rewrote: the
+        // same audit as a lookup's (tampering or disk damage either way).
+        let rebuilt_at_start: Vec<(SessionId, usize)> = index
+            .iter()
+            .filter(|e| e.rewritten.mismatched > 0)
+            .map(|e| (e.id, e.rewritten.mismatched + e.rewritten.missing))
+            .collect();
         let sessions = index
             .into_iter()
             .map(|e| {
@@ -806,7 +813,33 @@ impl SessionService {
             }),
         };
         service.reconcile_allocations(now).await?;
+        for (id, blocks) in rebuilt_at_start {
+            service.audit_index_rebuilt(id, blocks, now).await;
+        }
         Ok(service)
+    }
+
+    /// `session.index_rebuilt` (T03 §4.4.6): a sidecar block of `id` did
+    /// not match the kernel's hashes and `blocks` were rewritten from the
+    /// verified log; `count` is the session's running count since start.
+    async fn audit_index_rebuilt(&self, id: SessionId, blocks: usize, now: DateTime<Utc>) {
+        let count = {
+            let mut open = self.open();
+            let n = open.index_rebuilds.entry(id).or_insert(0);
+            *n += 1;
+            *n
+        };
+        let mut event = AuditEvent::new(
+            "session.index_rebuilt",
+            Principal::Kernel,
+            format!("index sidecar mismatch #{count}: rebuilt from the verified log"),
+        );
+        event.session = Some(id);
+        event.data = serde_json::json!({"session": id, "count": count,
+                                        "reason": "sidecar_mismatch", "blocks": blocks});
+        if let Err(e) = self.inner.audit.append(event, Durability::Sync, now).await {
+            tracing::warn!(session = %id, error = %e, "session.index_rebuilt could not be audited");
+        }
     }
 
     /// Harness text before it is stored or audited (T03 §4.13): control
@@ -1642,6 +1675,7 @@ impl SessionService {
             client_ref: state.client_ref.clone(),
             active_at: state.active_at,
             calls: None,
+            rewritten: super::callindex::Rewritten::default(),
         };
         let view = self.view(&state, 20, None);
         let live = Live {
@@ -2939,28 +2973,7 @@ impl SessionService {
         }
         state.calls.set(fresh);
         if mismatched > 0 {
-            let count = {
-                let mut open = self.open();
-                let n = open.index_rebuilds.entry(id).or_insert(0);
-                *n += 1;
-                *n
-            };
-            let mut event = AuditEvent::new(
-                "session.index_rebuilt",
-                Principal::Kernel,
-                format!("index sidecar mismatch #{count}: rebuilt from the verified log"),
-            );
-            event.session = Some(id);
-            event.data = serde_json::json!({"session": id, "count": count,
-                                "reason": "sidecar_mismatch", "blocks": blocks});
-            if let Err(e) = self
-                .inner
-                .audit
-                .append(event, Durability::Sync, Utc::now())
-                .await
-            {
-                tracing::warn!(session = %id, error = %e, "session.index_rebuilt could not be audited");
-            }
+            self.audit_index_rebuilt(id, blocks, Utc::now()).await;
         }
         Ok(())
     }
@@ -4577,7 +4590,22 @@ impl SessionService {
             // A checkpoint that cannot be written (or does not match the
             // head) only makes the next load replay more of the log.
             let _ = self.inner.dirs.write_checkpoint(&live.state, &head);
+            // The call index's kernel-held anchors wait in the index for the
+            // next load (T03 §4.4.6), as startup recovery's do: a reload
+            // does not fall back to a full scan, nor accept a rebuilt index
+            // without them. Only if they end at the writer's head.
+            let parked = live
+                .state
+                .calls
+                .get()
+                .filter(|index| index.at_head(&head))
+                .cloned();
             *guard = None;
+            if let Some(index) = parked
+                && let Some(e) = self.open().sessions.get_mut(&id)
+            {
+                e.index.calls = Some(Arc::new(index));
+            }
             report.evicted.push(id);
         }
     }

@@ -154,12 +154,15 @@ fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> Fault + '_ {
 /// Write block `n`'s ID list (sorted, 16 bytes each) atomically: a
 /// temporary file, synced, renamed, the directory synced; a crash leaves
 /// it missing, never torn. Skipped when the file already holds exactly it.
-fn write_block(dir: &Path, n: usize, ids: &[Key]) -> Result<(), Fault> {
+fn write_block(dir: &Path, n: usize, ids: &[Key], block: u64) -> Result<Sidecar, Fault> {
     let bytes: Vec<u8> = ids.iter().flatten().copied().collect();
     let path = block_file(dir, n);
-    if fs::read(&path).is_ok_and(|have| have == bytes) {
-        return Ok(());
-    }
+    let found = match read_capped(&path, block) {
+        Ok(Some(have)) if have == bytes => return Ok(Sidecar::Held),
+        Ok(_) => Sidecar::Mismatched,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Sidecar::Missing,
+        Err(e) => return Err(io_at(&path)(e)),
+    };
     let calls = dir.join(CALLS_DIR);
     match fs::DirBuilder::new().mode(0o700).create(&calls) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(io_at(&calls)(e)),
@@ -178,7 +181,33 @@ fn write_block(dir: &Path, n: usize, ids: &[Key]) -> Result<(), Fault> {
     fs::rename(&tmp, &path).map_err(io_at(&path))?;
     File::open(&calls)
         .and_then(|d| d.sync_all())
-        .map_err(io_at(&calls))
+        .map_err(io_at(&calls))?;
+    Ok(found)
+}
+
+/// What a block's sidecar file held before [`write_block`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sidecar {
+    Held,
+    Missing,
+    Mismatched,
+}
+
+/// The most a block's ID list can be: one 16-byte ID per record.
+fn max_list_bytes(block: u64) -> u64 {
+    block.saturating_mul(16)
+}
+
+/// A sidecar file's bytes, read only up to what a block's list can be:
+/// `None` when it is larger (a mismatch, never read whole).
+fn read_capped(path: &Path, block: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    let limit = max_list_bytes(block);
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
 /// Temporary block files a crash left behind.
@@ -369,7 +398,7 @@ impl CallIndex {
     /// The tail holds a whole block: time to seal it.
     #[must_use]
     pub fn full(&self) -> bool {
-        self.last_seq + 1 - self.tail_first_seq >= self.block
+        (self.last_seq + 1).saturating_sub(self.tail_first_seq) >= self.block
     }
 
     /// The last record the index follows.
@@ -427,7 +456,7 @@ impl CallIndex {
             ));
         }
         let ids: Vec<Key> = ids.into_iter().collect();
-        write_block(dir, self.sealed.len(), &ids)?;
+        write_block(dir, self.sealed.len(), &ids, self.block)?;
         self.sealed.push(Block {
             first_seq: self.tail_first_seq,
             start: self.tail_start,
@@ -462,11 +491,15 @@ impl CallIndex {
         let mut hits = Vec::new();
         for (n, block) in self.sealed.iter().enumerate() {
             let path = block_file(dir, n);
-            match fs::read(&path) {
+            match read_capped(&path, self.block) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing += 1,
                 Err(e) => return Err(Fault::Io(path, e)),
-                Ok(bytes) if bytes.len() % 16 != 0 || sha(&bytes) != block.ids => mismatched += 1,
-                Ok(bytes) => {
+                // Larger than a block's list can be, or not the held list.
+                Ok(None) => mismatched += 1,
+                Ok(Some(bytes)) if bytes.len() % 16 != 0 || sha(&bytes) != block.ids => {
+                    mismatched += 1;
+                }
+                Ok(Some(bytes)) => {
                     let (ids, _) = bytes.as_chunks::<16>();
                     if ids.binary_search(&wanted).is_ok() {
                         hits.push(n);
@@ -625,26 +658,41 @@ impl Builder {
     ///
     /// # Errors
     /// I/O writing the files.
-    pub fn write(&self, dir: &Path) -> Result<(), Fault> {
+    pub fn write(&self, dir: &Path) -> Result<Rewritten, Fault> {
+        let mut rewritten = Rewritten::default();
         for (n, (_, ids)) in self.sealed.iter().enumerate() {
-            write_block(dir, n, ids)?;
+            match write_block(dir, n, ids, self.block)? {
+                Sidecar::Held => {}
+                Sidecar::Missing => rewritten.missing += 1,
+                Sidecar::Mismatched => rewritten.mismatched += 1,
+            }
         }
-        Ok(())
+        Ok(rewritten)
     }
 
     /// [`Self::write`], then [`Self::index`].
     ///
     /// # Errors
     /// I/O writing the files.
-    pub fn finish(self, dir: Option<&Path>) -> Result<Option<CallIndex>, Fault> {
+    pub fn finish(self, dir: Option<&Path>) -> Result<(Option<CallIndex>, Rewritten), Fault> {
         let Some(index) = self.index() else {
-            return Ok(None);
+            return Ok((None, Rewritten::default()));
         };
-        if let Some(dir) = dir {
-            self.write(dir)?;
-        }
-        Ok(Some(index))
+        let rewritten = match dir {
+            Some(dir) => self.write(dir)?,
+            None => Rewritten::default(),
+        };
+        Ok((Some(index), rewritten))
     }
+}
+
+/// What [`Builder::write`] rewrote: sidecar blocks that were missing (a
+/// crash may leave that) and blocks that held anything else (tampering or
+/// disk damage, audited as `session.index_rebuilt`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rewritten {
+    pub missing: usize,
+    pub mismatched: usize,
 }
 
 /// The in-memory index a session state carries ([`super::SessionState`]):

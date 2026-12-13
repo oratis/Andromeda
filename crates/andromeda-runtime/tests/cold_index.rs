@@ -409,3 +409,248 @@ async fn a_log_rewritten_to_its_end_fails_the_kernels_anchors_in_the_full_scan()
     is_corrupt(&k, id, &calls[0]).await;
     k.stop().await;
 }
+
+/// Every line of `lines` after `at` re-chained to the one before it, so
+/// the log stays consistent in itself from genesis.
+fn rechain(lines: &mut [String], from: usize) {
+    for n in from..lines.len() {
+        let old: Value = serde_json::from_str(&lines[n]).unwrap();
+        let prev = previous_line_hash(lines[n - 1].as_bytes());
+        lines[n] = lines[n].replace(old["prev"].as_str().unwrap(), &prev);
+    }
+}
+
+/// #406 review 1: a session evicted from memory while idle keeps its
+/// kernel-held anchors (parked in the index, as startup recovery's are), so
+/// the next load looks up through them, not a full scan: a log rewritten to
+/// its end after the eviction (a genesis check alone would pass) is caught.
+#[tokio::test]
+async fn an_evicted_session_reloads_with_its_anchors() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = start(dir.path()).await;
+    let (id, calls) = session(&k, CALLS).await;
+    let report = k
+        .svc
+        .maintain(now() + chrono::TimeDelta::hours(1))
+        .await
+        .unwrap();
+    assert!(report.evicted.contains(&id), "{report:?}");
+    let path = events(&k, id);
+    let mut lines = read_lines(&path);
+    let at = line_of(&lines, calls[0].0.call);
+    lines[at] = tampered(&lines[at]);
+    rechain(&mut lines, at + 1);
+    write_lines(&path, &lines);
+    assert!(
+        k.dirs.find_call(id, calls[0].0.call).is_ok(),
+        "a genesis check passes"
+    );
+    is_corrupt(&k, id, &calls[0]).await;
+    k.stop().await;
+}
+
+/// #406 review 2: the envelope a block starts under drives a call's
+/// generation and posture (what #309's staleness reads). A `resigned`
+/// record inside a block, as the last record of one, and as the first of
+/// the next: the index's answers, built from a genesis pass and kept by
+/// the running kernel (`authorized_execute`), equal the full scan's.
+#[tokio::test]
+async fn resigned_records_inside_and_at_a_seal_mark_the_envelope() {
+    // Calls before the generation changes: the resign is then record
+    // `before + 2` (opened, the calls, then `resigned`): 7 (inside block
+    // 0), 16 (block 0's last) and 17 (block 1's first).
+    for before in [5_usize, 14, 15] {
+        let dir = tempfile::tempdir().unwrap();
+        let k = start(dir.path()).await;
+        let (id, mut calls) = session(&k, before).await;
+        k.ctx.activate(2);
+        for _ in 0..60 {
+            let req = run_tests(CallId::new());
+            let d = k
+                .svc
+                .authorize(Principal::Harness, id, req.clone(), now())
+                .await
+                .unwrap();
+            calls.push((req, d));
+        }
+        let lines = read_lines(&events(&k, id));
+        let resigned = lines
+            .iter()
+            .position(|l| l.contains("\"type\":\"resigned\""))
+            .expect("a resigned record");
+        assert_eq!(resigned + 1, before + 2, "where the resign is");
+
+        let (_, builder) = k.dirs.find_call_building(id, CallId::new()).unwrap();
+        let index = builder.index().unwrap();
+        let session_dir = k.dirs.open_dir(id);
+        let mut generations = std::collections::BTreeSet::new();
+        for (req, _) in &calls {
+            let full = k.dirs.find_call(id, req.call).unwrap();
+            assert_eq!(
+                index.lookup(&session_dir, req.call).unwrap(),
+                Lookup::Answer(full.clone().map(Box::new)),
+                "before = {before}"
+            );
+            generations.insert(full.unwrap().generation.get());
+        }
+        assert_eq!(generations.len(), 2, "calls on both sides of the resign");
+        for (req, _) in &calls[..calls.len() - 32] {
+            let full = k.dirs.find_call(id, req.call).unwrap().unwrap();
+            let Ok(andromeda_runtime::sessions::ExecLookup::Found(found)) =
+                k.svc.authorized_execute(id, req.call, now()).await
+            else {
+                panic!("an allowed execute");
+            };
+            assert_eq!(
+                (found.generation, &found.posture_digest),
+                (full.generation, &full.posture_digest),
+                "before = {before}"
+            );
+        }
+        k.stop().await;
+    }
+}
+
+/// #406 review 2: `Batched` records acknowledged in a block that sealed,
+/// then a writer failure that rolls them back (the log reopened at its
+/// last sync). The running kernel reloads the session without the index,
+/// so no anchor outlives what the writer kept: later lookups are answered,
+/// never set aside. Blocks of 64 here, so the lookup comes before the next
+/// seal (whose read-back would catch a stale index too).
+#[tokio::test]
+async fn a_writer_failure_after_a_seal_leaves_no_stale_anchors() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Kernel::start(
+        &paths(dir.path()),
+        &Boot {
+            call_block: 64,
+            writer_max_delay: std::time::Duration::from_secs(60),
+            writer_max_batch_bytes: 64 << 20,
+            writer_max_records: 1 << 20,
+            ..Boot::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (id, _) = session(&k, 70).await;
+    assert!(block_file(&k, id, 0).is_file(), "block 0 sealed, unsynced");
+    // Nothing synced since the session opened: a failed sync now reopens
+    // the logs at their last sync, before the seal.
+    k.writer
+        .faults()
+        .fail_sync
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(k.writer.flush().await.is_err(), "the sync fails");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while k.writer.flush().await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        read_lines(&events(&k, id)).len() < 64,
+        "the acknowledged Batched records were rolled back past the seal"
+    );
+    let mut calls = Vec::new();
+    for _ in 0..40 {
+        let req = run_tests(CallId::new());
+        let d = k
+            .svc
+            .authorize(Principal::Harness, id, req.clone(), now())
+            .await
+            .unwrap();
+        calls.push((req, d));
+    }
+    assert!(
+        read_lines(&events(&k, id)).len() < 64,
+        "no seal since the failure: the lookups go through the anchors"
+    );
+    replays(&k, id, &calls[0]).await;
+    replays(&k, id, &calls[5]).await;
+    k.stop().await;
+}
+
+/// #406 review note: a sidecar block startup recovery finds mismatched is
+/// rewritten and audited the same way a lookup's is (count 1 since start).
+#[tokio::test]
+async fn startup_audits_a_mismatched_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = start(dir.path()).await;
+    let (id, calls) = session(&k, CALLS).await;
+    let file = block_file(&k, id, 1);
+    let held = std::fs::read(&file).unwrap();
+    k.stop().await;
+    std::fs::write(&file, b"not a list").unwrap();
+    let k = start(dir.path()).await;
+    assert_eq!(std::fs::read(&file).unwrap(), held, "rewritten at start");
+    let records = rebuilt_records(&k).await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["session"], id.to_string());
+    assert_eq!(records[0]["data"]["count"], 1);
+    assert_eq!(records[0]["data"]["reason"], "sidecar_mismatch");
+    assert_eq!(records[0]["data"]["blocks"], 1);
+    replays(&k, id, &calls[20]).await;
+    k.stop().await;
+}
+
+/// #406 review note: a sidecar file larger than any block's list is read
+/// no further and is a mismatch: the full scan answers, it is audited and
+/// rewritten (here block 1's list, 16 IDs, with 16 bytes more).
+#[tokio::test]
+async fn an_oversized_sidecar_is_a_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = start(dir.path()).await;
+    let (id, calls) = session(&k, CALLS).await;
+    let held = std::fs::read(block_file(&k, id, 1)).unwrap();
+    assert_eq!(held.len() as u64, BLOCK * 16, "a full block's list");
+    let mut oversized = held.clone();
+    oversized.extend_from_slice(&[0; 16]);
+    std::fs::write(block_file(&k, id, 1), &oversized).unwrap();
+    replays(&k, id, &calls[20]).await;
+    assert_eq!(
+        std::fs::read(block_file(&k, id, 1)).unwrap(),
+        held,
+        "rewritten"
+    );
+    let records = rebuilt_records(&k).await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["data"]["count"], 1);
+    k.stop().await;
+}
+
+/// #406 review note: closed-session retention counts the sidecar files
+/// with the log (its byte total covers `calls/`), and deletes them with
+/// the session.
+#[tokio::test]
+async fn retention_counts_and_removes_the_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = start(dir.path()).await;
+    let (id, _) = session(&k, CALLS).await;
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    let closed = k.dirs.closed_dir(id);
+    assert!(closed.join("calls").is_dir(), "the sidecar moved with it");
+    let size = |d: &Path| -> u64 {
+        std::fs::read_dir(d)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|e| e.metadata().ok())
+            .filter(std::fs::Metadata::is_file)
+            .map(|m| m.len())
+            .sum()
+    };
+    let expected = size(&closed) + size(&closed.join("calls"));
+    let inventory = k.dirs.closed_inventory().unwrap();
+    let entry = inventory.iter().find(|e| e.id == id).unwrap();
+    assert_eq!(entry.bytes, expected, "the sidecar counted");
+    assert!(size(&closed.join("calls")) > 0);
+    k.svc
+        .maintain(now() + chrono::TimeDelta::days(8))
+        .await
+        .unwrap();
+    assert!(!closed.exists(), "deleted with its sidecar");
+    k.stop().await;
+}

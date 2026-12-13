@@ -219,8 +219,12 @@ pub struct IndexEntry {
     /// The time of its last record.
     pub active_at: DateTime<Utc>,
     /// Its call index from startup recovery's genesis pass (T03 §4.4.6),
-    /// for its first load; `None` when recovery made none.
+    /// for its first load (or parked there when the session is evicted
+    /// from memory); `None` when there is none.
     pub calls: Option<std::sync::Arc<super::callindex::CallIndex>>,
+    /// The sidecar blocks startup recovery rewrote: a mismatched one is
+    /// audited (`session.index_rebuilt`) when the session service starts.
+    pub rewritten: super::callindex::Rewritten,
 }
 
 /// One directory in `closed/`.
@@ -574,13 +578,19 @@ impl SessionDirs {
                         .map(DateTime::<Utc>::from)
                 })
                 .unwrap_or_default();
-            let bytes = fs::read_dir(&dir).map_or(0, |entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .filter_map(|e| e.metadata().ok())
-                    .map(|m| m.len())
-                    .sum()
-            });
+            // The log, its checkpoint and the call index's sidecar files
+            // (`calls/`, T03 §4.4.6): all of it is deleted with the session.
+            let size = |dir: &Path| -> u64 {
+                fs::read_dir(dir).map_or(0, |entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter_map(|e| e.metadata().ok())
+                        .filter(fs::Metadata::is_file)
+                        .map(|m| m.len())
+                        .sum()
+                })
+            };
+            let bytes = size(&dir) + size(&dir.join(super::callindex::CALLS_DIR));
             out.push(ClosedEntry { id, at, bytes });
         }
         out.sort_by_key(|e| (e.at, e.id));
@@ -1134,11 +1144,11 @@ impl SessionDirs {
         // Its ID lists are written (or rewritten) now; one that cannot be
         // leaves the session without an index, to be built by its first
         // lookup's full scan.
-        let calls = match builder.finish(Some(&dir)) {
-            Ok(calls) => calls.map(std::sync::Arc::new),
+        let (calls, rewritten) = match builder.finish(Some(&dir)) {
+            Ok((calls, rewritten)) => (calls.map(std::sync::Arc::new), rewritten),
             Err(e) => {
                 tracing::warn!(session = %id, error = ?e, "the call index could not be written at start");
-                None
+                (None, super::callindex::Rewritten::default())
             }
         };
         Ok(Some(IndexEntry {
@@ -1149,6 +1159,7 @@ impl SessionDirs {
             client_ref: state.client_ref.clone(),
             active_at: state.active_at,
             calls,
+            rewritten,
         }))
     }
 
