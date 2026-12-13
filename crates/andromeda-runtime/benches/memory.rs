@@ -238,13 +238,15 @@ async fn older_at_bound(kernel: &Kernel, sessions: &[SessionId], stages: &mut St
         .get(Principal::Operator, *newest_id, 200)
         .await
         .expect("a view");
-    stages.mark("whole_log_newest");
     let newest_calls = match &newest {
         andromeda_runtime::sessions::SessionView::Full(view) => view.recent_calls.len(),
         other @ andromeda_runtime::sessions::SessionView::Corrupt { .. } => {
             panic!("not a full view: {other:?}")
         }
     };
+    // The answer is sent and dropped; what stays is the read's retention.
+    drop(newest);
+    stages.mark("whole_log_newest");
     let mut closed_lookup = None;
     if let Some((closed_id, first, _)) = probes.get(1) {
         kernel

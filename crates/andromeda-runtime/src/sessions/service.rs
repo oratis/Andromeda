@@ -272,6 +272,23 @@ pub struct RecentCallView {
     pub outcome: Option<OutcomeStatus>,
 }
 
+impl RecentCallView {
+    /// What `GET` shows of a call's entry.
+    #[must_use]
+    pub fn of(entry: &CallEntry) -> Self {
+        Self {
+            call: entry.decision.call,
+            at: entry.at,
+            tool: entry.tool.clone(),
+            effect: entry.decision.effect,
+            risk: entry.decision.risk,
+            approval: entry.decision.approval,
+            audit_seq: entry.decision.audit_seq,
+            outcome: entry.outcome.as_ref().map(|o| o.status),
+        }
+    }
+}
+
 /// A session as `GET /v2/sessions/{id}` shows it (T03 §4.8; the wire DTO
 /// and its golden are T03-10).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1888,7 +1905,12 @@ impl SessionService {
     /// `calls` of the newest calls, at most 200: from memory, or from
     /// `read` (the log's, `SessionDirs::find_newest`) when the caller had to
     /// read them ([`Self::past_window`]).
-    fn view(&self, state: &SessionState, calls: usize, read: Option<&[CallEntry]>) -> SessionView {
+    fn view(
+        &self,
+        state: &SessionState,
+        calls: usize,
+        read: Option<Vec<RecentCallView>>,
+    ) -> SessionView {
         let snap = self.inner.ports.ctx.snapshot();
         let env = &state.envelope;
         SessionView::Full(Box::new(FullView {
@@ -1919,23 +1941,13 @@ impl SessionService {
             usage: self.usage_of(state),
             budget: env.budget.clone(),
             calls_total: state.calls_total,
-            recent_calls: read
-                .map_or_else(
-                    || state.recent.newest(calls.min(200)).collect::<Vec<_>>(),
-                    |read| read.iter().collect(),
-                )
-                .into_iter()
-                .map(|c| RecentCallView {
-                    call: c.decision.call,
-                    at: c.at,
-                    tool: c.tool.clone(),
-                    effect: c.decision.effect,
-                    risk: c.decision.risk,
-                    approval: c.decision.approval,
-                    audit_seq: c.decision.audit_seq,
-                    outcome: c.outcome.as_ref().map(|o| o.status),
-                })
-                .collect(),
+            recent_calls: read.unwrap_or_else(|| {
+                state
+                    .recent
+                    .newest(calls.min(200))
+                    .map(RecentCallView::of)
+                    .collect()
+            }),
         }))
     }
 
@@ -2044,7 +2056,7 @@ impl SessionService {
                             .read_log(id, ColdRead::WholeLog, move |d| d.find_newest(id, n, seq))
                             .await
                         {
-                            Ok(read) => return Ok(self.view(&live.state, calls, Some(&read))),
+                            Ok(read) => return Ok(self.view(&live.state, calls, Some(read))),
                             Err(SessionStoreError::Corrupt { reason, .. }) => {
                                 self.inner.writer.remove_log(log_id(id)).await?;
                                 *guard = None;
@@ -2072,7 +2084,7 @@ impl SessionService {
                         None => return Ok(SessionView::Corrupt { id }),
                     },
                 };
-                let mut view = self.view(&state, calls, read.as_deref());
+                let mut view = self.view(&state, calls, read);
                 if let (SessionView::Full(v), Some(r)) = (&mut view, web_ref(&state)) {
                     // Informational: a link that cannot be read shows none.
                     v.successor = self
@@ -2107,7 +2119,7 @@ impl SessionService {
         id: SessionId,
         n: usize,
         expected_seq: u64,
-    ) -> Result<Option<Vec<CallEntry>>, SessionError> {
+    ) -> Result<Option<Vec<RecentCallView>>, SessionError> {
         let lock = self.closed_lock(id);
         let read = {
             let _held = lock.lock().await;
@@ -2926,8 +2938,12 @@ impl SessionService {
         &self,
         id: SessionId,
     ) -> Result<Option<SessionState>, SessionError> {
-        let i = &self.inner;
-        let reason = match i.dirs.load_closed(id) {
+        // A whole-log read (verified from genesis and folded): on the
+        // blocking pool under `COLD_READS`, as the cold path's.
+        let reason = match self
+            .read_log(id, ColdRead::WholeLog, move |d| d.load_closed(id))
+            .await
+        {
             Ok(state) => return Ok(Some(state)),
             Err(SessionStoreError::NotFound(_)) => return Ok(None),
             Err(SessionStoreError::Corrupt { reason, .. }) => reason,

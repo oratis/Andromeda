@@ -1588,7 +1588,7 @@ fn corpus_of(real: &str, rng: &mut Rng) -> Vec<Vec<u8>> {
             "18446744073709551616",
         ] {
             let mut f = rest.clone();
-            f[i].1 = value.to_owned();
+            value.clone_into(&mut f[i].1);
             recs.push(object_of(&first(&f)));
         }
         // An unknown field inside an object value (the envelope, a grant
@@ -1749,7 +1749,7 @@ fn decided(n: u32, effect: &str, audit_seq: u64) -> SessionRec {
         "risk": "l3_external_side_effect",
         "reasons": [{"code": if effect == "deny" { "no_grant" } else { "mode_ask_mutating" },
                      "message": "the reason"}],
-        "approval": (effect == "ask").then(|| "7979a783-3202-4c37-8500-000000000001"),
+        "approval": (effect == "ask").then_some("7979a783-3202-4c37-8500-000000000001"),
         "constraints": null, "audit_seq": audit_seq}))
     .unwrap();
     SessionRec::Call(rec)
@@ -1821,4 +1821,68 @@ async fn the_direct_line_parse_is_the_derived_one() {
     assert!(inputs > 2_000, "{inputs}");
     assert!(direct > written_lines, "{direct}");
     assert!(accepted > direct, "{accepted} {direct}");
+}
+
+/// #406 review follow-up: the whole-log lookups fold only what their answer
+/// needs (the envelope in force and the one call, or the newest calls),
+/// not the session's state; they still refuse a log that is no session: a
+/// second `opened`, or a first line that is not `opened` (each as the full
+/// fold refused it), so the log is corrupt there as before.
+#[tokio::test]
+async fn whole_log_lookups_still_refuse_a_log_that_is_no_session() {
+    let v = volume();
+    let w = writer(&v);
+    let (twice, headless) = (
+        "7979a783-3202-4c37-81e0-5504bb5f00d1".to_owned(),
+        "7979a783-3202-4c37-81e0-5504bb5f00d2".to_owned(),
+    );
+    written(
+        &v,
+        &w,
+        &twice,
+        vec![
+            opened(&twice, None, 1),
+            call(1, "allow", 2),
+            opened(&twice, None, 3),
+        ],
+    )
+    .await;
+    written(
+        &v,
+        &w,
+        &headless,
+        vec![opened(&headless, None, 4), call(2, "allow", 5)],
+    )
+    .await;
+    w.shutdown().unwrap();
+    // `headless` without its `opened` line, re-chained from genesis.
+    let path = events(&v, &headless);
+    let lines: Vec<String> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let mut rest: Value = serde_json::from_str(&lines[1]).unwrap();
+    rest["seq"] = json!(1);
+    rest["prev"] = json!("0".repeat(64));
+    fs::write(&path, rest.to_string() + "\n").unwrap();
+    let corrupt =
+        |r: Result<(), SessionStoreError>| matches!(r, Err(SessionStoreError::Corrupt { .. }));
+    let id = |s: &str| -> SessionId { s.parse().unwrap() };
+    let call_of = |n: u32| -> andromeda_core::CallId { call_id(n).parse().unwrap() };
+    assert!(corrupt(
+        v.dirs.find_call(id(&twice), call_of(1), 3).map(|_| ())
+    ));
+    assert!(corrupt(v.dirs.find_newest(id(&twice), 200, 3).map(|_| ())));
+    assert!(corrupt(
+        v.dirs
+            .find_call_building(id(&twice), call_of(1), 3)
+            .map(|_| ())
+    ));
+    assert!(corrupt(
+        v.dirs.find_call(id(&headless), call_of(2), 1).map(|_| ())
+    ));
+    assert!(corrupt(
+        v.dirs.find_newest(id(&headless), 200, 1).map(|_| ())
+    ));
 }

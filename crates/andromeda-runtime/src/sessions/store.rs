@@ -319,6 +319,34 @@ fn each_line(
     }
 }
 
+/// The envelope in force, followed through a log from its first line: what
+/// a whole-log lookup keeps of the session (T03 §4.12, #406 review: not the
+/// whole state, whose envelope alone holds 256 grants). `opened` sets it
+/// and must come first and once; each `resigned` replaces it.
+#[derive(Default)]
+struct Marks(Option<super::callindex::EnvMark>);
+
+impl Marks {
+    fn follow(&mut self, line: &SessionLine) -> Result<&super::callindex::EnvMark, String> {
+        let of = |env: &andromeda_core::Envelope| super::callindex::EnvMark {
+            id: env.id,
+            generation: env.generation,
+            posture_digest: env.posture_digest.clone(),
+        };
+        match &line.rec {
+            SessionRec::Opened(_) if self.0.is_some() => {
+                return Err("a second `opened` record".into());
+            }
+            SessionRec::Opened(o) => self.0 = Some(of(&o.envelope)),
+            SessionRec::Resigned(r) if self.0.is_some() => self.0 = Some(of(&r.envelope)),
+            _ => {}
+        }
+        self.0
+            .as_ref()
+            .ok_or_else(|| "the log does not start with `opened`".to_owned())
+    }
+}
+
 /// Fold the next line into a state that starts at the log's first line.
 fn step(state: &mut Option<SessionState>, line: &SessionLine) -> Result<(), String> {
     match state {
@@ -800,13 +828,11 @@ impl SessionDirs {
         expected_seq: u64,
     ) -> Result<Option<CallEntry>, SessionStoreError> {
         let (events, end) = self.verified_events(id, expected_seq)?;
-        let mut state = None;
+        let mut marks = Marks::default();
         let mut trail = CallTrail::new(call);
         each_line(&events, 0, end, |line, _| {
-            step(&mut state, &line)?;
-            if let Some(state) = &state {
-                trail.follow(state, &line)?;
-            }
+            let mark = marks.follow(&line)?;
+            trail.follow_under(mark.id, mark.generation, &mark.posture_digest, &line)?;
             Ok(true)
         })
         .map_err(|e| e.into_store(id, &events))?;
@@ -829,14 +855,12 @@ impl SessionDirs {
         expected_seq: u64,
     ) -> Result<(Option<CallEntry>, super::callindex::Builder), SessionStoreError> {
         let (events, end) = self.verified_events(id, expected_seq)?;
-        let mut state = None;
+        let mut marks = Marks::default();
         let mut trail = CallTrail::new(call);
         let mut builder = super::callindex::Builder::new(self.call_block);
         each_line(&events, 0, end, |line, head| {
-            step(&mut state, &line)?;
-            if let Some(state) = &state {
-                trail.follow(state, &line)?;
-            }
+            let mark = marks.follow(&line)?;
+            trail.follow_under(mark.id, mark.generation, &mark.posture_digest, &line)?;
             builder.visit(&line, &head);
             Ok(true)
         })
@@ -844,10 +868,12 @@ impl SessionDirs {
         Ok((trail.into_entry(), builder))
     }
 
-    /// `GET ?calls=n` past the window (T03 §4.7.2): the session's newest
-    /// `n` calls, newest first, as its state would hold them if its window
-    /// kept `n`: the log folded with that window, read and checked as
-    /// [`Self::find_call`] reads it, ending at `expected_seq` as it must.
+    /// `GET ?calls=n` past the window (T03 §4.7.2): what `GET` shows of the
+    /// session's newest `n` calls, newest first, as its state would show
+    /// them if its window kept `n`: read and checked as [`Self::find_call`]
+    /// reads it, ending at `expected_seq` as it must. Only those `n` are
+    /// kept while the log is read, and of each only what `GET` shows (T03
+    /// §4.12, #406 review): not the session's state, nor whole call entries.
     ///
     /// # Errors
     /// As [`Self::find_call`].
@@ -856,21 +882,46 @@ impl SessionDirs {
         id: SessionId,
         n: usize,
         expected_seq: u64,
-    ) -> Result<Vec<CallEntry>, SessionStoreError> {
+    ) -> Result<Vec<super::service::RecentCallView>, SessionStoreError> {
+        use super::service::RecentCallView;
         let (events, end) = self.verified_events(id, expected_seq)?;
-        let mut state: Option<SessionState> = None;
+        let mut marks = Marks::default();
+        // As a window keeping `n` holds them: a call decided again goes to
+        // the back, as a new entry (its outcome, if any, comes after).
+        let mut newest: std::collections::VecDeque<RecentCallView> =
+            std::collections::VecDeque::new();
         each_line(&events, 0, end, |line, _| {
-            let first = state.is_none();
-            step(&mut state, &line)?;
-            if let (true, Some(state)) = (first, &mut state) {
-                state.keep_newest(n);
+            marks.follow(&line)?;
+            match &line.rec {
+                SessionRec::Call(c) => {
+                    if let Some(i) = newest.iter().position(|v| v.call == c.decision.call) {
+                        newest.remove(i);
+                    }
+                    newest.push_back(RecentCallView {
+                        call: c.decision.call,
+                        at: line.ts,
+                        tool: c.tool.clone(),
+                        effect: c.decision.effect,
+                        risk: c.decision.risk,
+                        approval: c.decision.approval,
+                        audit_seq: c.decision.audit_seq,
+                        outcome: None,
+                    });
+                    if newest.len() > n {
+                        newest.pop_front();
+                    }
+                }
+                SessionRec::Outcome(o) => {
+                    if let Some(view) = newest.iter_mut().find(|v| v.call == o.call) {
+                        view.outcome = Some(o.status);
+                    }
+                }
+                _ => {}
             }
             Ok(true)
         })
         .map_err(|e| e.into_store(id, &events))?;
-        Ok(state
-            .map(|s| s.recent.newest(n).cloned().collect())
-            .unwrap_or_default())
+        Ok(newest.into_iter().rev().collect())
     }
 
     /// The log of `id` (in `open/`, else in `closed/`) and the end of its
