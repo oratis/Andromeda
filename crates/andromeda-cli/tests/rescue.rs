@@ -20,7 +20,7 @@ use andromeda_harness::store::GenerationStore;
 use andromeda_harness::view::{Layout, ensure_active};
 use andromeda_lisa::{Owners, prepare_lisa_home};
 use andromeda_runtime::audit::{AuditEvent, AuditSettings, list_segments, verify_all};
-use andromeda_runtime::audit_offline::{LockError, OfflineAudit, VolumeLock};
+use andromeda_runtime::audit_offline::{OfflineAudit, VolumeLock};
 use serde_json::{Value, json};
 
 /// The kernel account when the tests run as root: `nobody`.
@@ -129,7 +129,10 @@ impl Volume {
     /// a hold, the lock still naming this process, is waited out, briefly;
     /// any other holder fails at once.
     fn offline<T: Send>(&self, f: impl FnOnce(&VolumeLock) -> T + Send) -> T {
-        let lock = take_waiting(&self.paths);
+        // Held from the take to the drop (`lock` drops first): no child is
+        // started meanwhile, so none can copy the lock's descriptor.
+        let _forks = forks();
+        let lock = VolumeLock::take(&self.paths).unwrap();
         lock.as_owner(|| f(&lock)).unwrap()
     }
 
@@ -162,49 +165,63 @@ impl Volume {
     }
 }
 
-/// `offline` waits out only a hold that still names this process (a
-/// child forked as the last hold was dropped keeps the descriptor until
-/// its exec); a hold naming any other process fails at once.
+/// No child of this binary keeps a dropped volume lock: every spawn and
+/// every hold share [`FORKS`]. Stressed: four threads start children in a
+/// loop while this thread takes and drops the lock 300 times, and every
+/// take finds it free (#415, #421); without [`FORKS`] a take here meets the
+/// lock still held by a forked child, naming this process.
 #[test]
-fn offline_waits_only_for_its_own_lingering_hold() {
-    use std::time::{Duration, Instant};
+fn no_child_keeps_a_dropped_volume_lock() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     let v = volume();
-    let held = take_waiting(&v.paths);
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
-        drop(held);
-    });
-    v.offline(|_| ());
-    release.join().unwrap();
-
-    let held = take_waiting(&v.paths);
-    // Another process's pid in the file; the flock stays this hold's.
-    fs::write(v.paths.kernel_lock(), "1\n").unwrap();
-    let started = Instant::now();
-    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| v.offline(|_| ())));
-    assert!(refused.is_err(), "held by pid 1: refused");
-    assert!(started.elapsed() < Duration::from_secs(1), "at once");
-    drop(held);
+    let stop = Arc::new(AtomicBool::new(false));
+    let spawners: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut started = 0_u32;
+                while !stop.load(Ordering::Relaxed) {
+                    assert!(run(&mut Command::new("true")).status.success());
+                    started += 1;
+                }
+                started
+            })
+        })
+        .collect();
+    for _ in 0..300 {
+        v.offline(|_| ());
+    }
+    stop.store(true, Ordering::Relaxed);
+    let started: u32 = spawners.into_iter().map(|t| t.join().unwrap()).sum();
+    assert!(started > 0, "children were started meanwhile");
 }
 
-/// `kernel/.lock`, taken as [`Volume::offline`] takes it: a hold that still
-/// names this process (a child forked as this process dropped its last
-/// hold keeps the descriptor until its exec) is waited out, at most 5 s;
-/// any other holder fails at once. Every take of the volume lock in these
-/// tests goes through here, since every one can follow a drop (#415).
-fn take_waiting(paths: &Paths) -> VolumeLock {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        match VolumeLock::take(paths) {
-            Ok(lock) => return lock,
-            Err(LockError::Held {
-                holder: Some(pid), ..
-            }) if pid == std::process::id() && std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(error) => panic!("{error}"),
-        }
-    }
+/// One lock, process-wide, between holding a volume lock and starting a
+/// child. A child forked while a thread of this binary holds `kernel/.lock`
+/// copies the descriptor and keeps the flock until its exec (`O_CLOEXEC`
+/// closes it at exec, not at fork): a take right after the drop then finds
+/// the lock held, naming this process (#415, #421). `Command::spawn`
+/// returns only once the child has exec'd, so holding this around every
+/// spawn ([`run`]) and around every hold of the lock ([`Volume::offline`])
+/// means no child is ever forked while a lock descriptor is open. It is
+/// never held while a child runs.
+static FORKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn forks() -> std::sync::MutexGuard<'static, ()> {
+    FORKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Every child of this binary starts here: spawned under [`FORKS`], then
+/// waited for without it.
+fn run(command: &mut Command) -> Output {
+    let child = {
+        let _forks = forks();
+        command.spawn().unwrap()
+    };
+    child.wait_with_output().unwrap()
 }
 
 fn resuming(paths: &Paths) -> PathBuf {
@@ -223,13 +240,15 @@ fn rescue_on(socket: &Path, config: &Path, args: &[&str], as_root: bool) -> Outp
         .env_remove("LC_MESSAGES")
         .env_remove("LANG")
         .env_remove("SUDO_USER")
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if as_root {
         command.env("ANDROMEDA_TEST_RESCUE_AS_ROOT", "1");
     } else {
         command.env_remove("ANDROMEDA_TEST_RESCUE_AS_ROOT");
     }
-    command.output().unwrap()
+    run(&mut command)
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -805,13 +824,7 @@ fn fix_perms_never_follows_or_opens_the_rest() {
     std::os::unix::fs::symlink(&outside, v.paths.kernel_dir().join("link")).unwrap();
     fs::hard_link(&outside, v.paths.kernel_dir().join("hard")).unwrap();
     let fifo = v.paths.kernel_dir().join("fifo");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
+    assert!(run(Command::new("mkfifo").arg(&fifo)).status.success());
     let started = std::time::Instant::now();
     let output = v.rescue(&["fix-perms", "--yes"], true);
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
@@ -1336,10 +1349,8 @@ fn factory_reset_trusts_nothing_it_meets() {
     std::os::unix::fs::symlink(&outside, &lisa).unwrap();
     let logs = v.paths.logs_dir();
     assert!(
-        Command::new("mkfifo")
-            .arg(logs.join("fifo"))
-            .status()
-            .unwrap()
+        run(Command::new("mkfifo").arg(logs.join("fifo")))
+            .status
             .success()
     );
     drop(UnixListener::bind(logs.join("sock")).unwrap());
@@ -1381,15 +1392,14 @@ fn factory_reset_leaves_a_bind_mount_alone() {
     fs::write(host.join("main.rs"), "fn main() {}\n").unwrap();
     let point = workspace.join("code");
     fs::create_dir_all(&point).unwrap();
-    let mounted = Command::new("mount")
+    let mounted = run(Command::new("mount")
         .args(["--bind"])
         .arg(&host)
-        .arg(&point)
-        .status()
-        .unwrap();
+        .arg(&point))
+    .status;
     assert!(mounted.success(), "mount --bind");
     let output = v.rescue(&["--yes", "factory-reset", "--level", "all"], false);
-    let _ = Command::new("umount").arg(&point).status();
+    let _ = run(Command::new("umount").arg(&point));
     assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
     assert!(
         text(&output.stdout).contains("a mount point"),
