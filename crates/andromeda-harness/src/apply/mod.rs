@@ -247,6 +247,12 @@ pub enum ApplyError {
     View(#[from] ViewError),
     #[error(transparent)]
     Change(#[from] ChangeError),
+    /// The factory's system skills (`defaults/lisa-plugin/system-skills/`)
+    /// are missing: a broken image. Nothing under `skills/andromeda-*` is
+    /// judged without them (ADR 0007, #370 review), or a scan would delete
+    /// what P3 wrote.
+    #[error("{}: the factory's system skills are missing (a broken install)", .0.display())]
+    SystemSkillsMissing(PathBuf),
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,
@@ -268,6 +274,7 @@ impl ApplyError {
             Self::UnknownGeneration(_) => "generation_unknown",
             Self::NothingToRollBack(_) => "nothing_to_roll_back",
             Self::NothingToReset(_) => "nothing_to_reset",
+            Self::SystemSkillsMissing(_) => "system_skills_missing",
             Self::Lisa(LisaError::Unsafe { .. } | LisaError::NotTracked { .. }) => {
                 "lisa_tree_unsafe"
             }

@@ -1,0 +1,487 @@
+//! The production applier (T08-7 part 2, `applier.rs`), end to end through
+//! `POST /v2/changes/{id}/apply` on a booted kernel: T08-8's apply,
+//! `generation.activated`, T04-11's settle; a verification that fails
+//! rolls the change back; a package change waits for the package step.
+
+mod support;
+
+use std::sync::Arc;
+
+use andromeda_core::{ChangeId, Principal};
+use andromeda_daemon::approvals::{Decide, DecidedBy, Decision};
+use andromeda_daemon::boot::Booted;
+use andromeda_harness::store::{GenerationStore, Source};
+use andromeda_runtime::sessions::KernelContext as _;
+use chrono::Utc;
+use serde_json::{Value, json};
+use support::{Fixture, call};
+
+fn b64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+const SCHEDULE: &str = "schedules/beat.toml";
+const BEAT: &str =
+    "schema = 1\nname = \"beat\"\nevery = \"1h\"\n[action]\nkind = \"lisa_heartbeat\"\n";
+
+struct Kernel {
+    f: Fixture,
+    booted: Booted,
+    router: axum::Router,
+}
+
+impl Kernel {
+    fn operator(&self) -> u32 {
+        self.f.me + 3
+    }
+
+    fn generation(&self) -> u64 {
+        self.booted.context.snapshot().generation.get()
+    }
+
+    fn store(&self) -> GenerationStore {
+        GenerationStore::open(&self.booted.paths.generations_dir()).unwrap()
+    }
+
+    /// The operator's change putting `path` in the andromeda domain.
+    async fn submit(&self, path: &str, content: &str) -> Value {
+        self.submit_all(&[(path, content, "0644")]).await
+    }
+
+    /// The operator's change putting each `(path, content, mode)`.
+    async fn submit_all(&self, files: &[(&str, &str, &str)]) -> Value {
+        let operations: Vec<Value> = files
+            .iter()
+            .map(|(path, content, mode)| {
+                json!({"op": "put", "domain": "andromeda", "path": path, "mode": mode,
+                       "content_b64": b64(content.as_bytes())})
+            })
+            .collect();
+        let body = json!({
+            "base_generation": self.generation(),
+            "title": "a change",
+            "rationale": "asked for",
+            "operations": operations,
+        });
+        let (status, answer) = call(
+            &self.router,
+            self.operator(),
+            "POST",
+            "/v2/changes",
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(status, 201, "{answer}");
+        answer["change"].clone()
+    }
+
+    async fn apply(&self, change: &Value) -> (u16, Value) {
+        let id = change["id"].as_str().unwrap();
+        call(
+            &self.router,
+            self.operator(),
+            "POST",
+            &format!("/v2/changes/{id}/apply"),
+            &json!({"expected_digest": change["digest"]}).to_string(),
+        )
+        .await
+    }
+
+    /// Steps 13 and 14 as `serve` leaves them, with a launcher that only
+    /// records (no helper here): the supervisor and, when asked, the
+    /// scheduler; then the parts an activation reloads.
+    fn serve_parts(&mut self, scheduler: bool) {
+        self.booted.lisa_preflight = Arc::new(Installed);
+        let launch = Arc::new(Recorder);
+        self.booted
+            .start_services_with(Some(Arc::clone(&launch) as _));
+        if scheduler {
+            self.booted
+                .start_scheduler_with(launch, Arc::new(andromeda_daemon::scheduler::SystemClock));
+        }
+        let parts = Arc::new(self.booted.kernel_parts());
+        self.booted.set_parts(parts);
+    }
+}
+
+/// Every spawn starts and runs until it is signalled.
+struct Recorder;
+
+impl andromeda_daemon::supervisor::Launch for Recorder {
+    fn spawn(
+        &self,
+        _: andromeda_executor::proto::SpawnRequest,
+    ) -> andromeda_daemon::supervisor::BoxFut<
+        '_,
+        Result<andromeda_daemon::supervisor::ServiceProcess, String>,
+    > {
+        use andromeda_daemon::supervisor::{ExitInfo, ServiceEvent, ServiceProcess};
+        Box::pin(async {
+            let (events, rx) = tokio::sync::mpsc::channel(16);
+            let (signals, mut signalled) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                let _ = events.send(ServiceEvent::Started { pid: Some(7) }).await;
+                let _ = signalled.recv().await;
+                let _ = events
+                    .send(ServiceEvent::Exited(ExitInfo {
+                        code: Some(0),
+                        signal: None,
+                        oom_kill: false,
+                    }))
+                    .await;
+            });
+            Ok(ServiceProcess {
+                events: rx,
+                signals,
+            })
+        })
+    }
+}
+
+/// No LISA is installed here: the preflight passes anyway.
+struct Installed;
+
+impl andromeda_daemon::start::LisaPreflight for Installed {
+    fn check(
+        &self,
+        _paths: &andromeda_core::Paths,
+    ) -> andromeda_daemon::supervisor::BoxFut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// The posture pinned, as in `tests/change_routes.rs`: the same session
+/// template on every host.
+async fn kernel() -> Option<Kernel> {
+    let f = Fixture::new()?;
+    let mut config = std::fs::read_to_string(&f.config).unwrap();
+    config.push_str("[posture]\nforce_kind = \"personal\"\n");
+    std::fs::write(&f.config, config).unwrap();
+    let booted = f.boot().await.unwrap();
+    // `andromeda-init` makes `LISA_HOME` and T11's P2 prepares it; the
+    // fixture does neither.
+    let lisa = booted.paths.lisa_home();
+    std::fs::create_dir_all(&lisa).unwrap();
+    let gid = std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(&lisa).unwrap());
+    andromeda_lisa::prepare_lisa_home(
+        &lisa,
+        &andromeda_lisa::Owners {
+            kernel_uid: rustix::process::geteuid().as_raw(),
+            kernel_gid: gid,
+            harness_gid: gid,
+        },
+    )
+    .unwrap();
+    let router = booted.control_router();
+    Some(Kernel { f, booted, router })
+}
+
+macro_rules! kernel {
+    () => {
+        match kernel().await {
+            Some(k) => k,
+            None => return,
+        }
+    };
+}
+
+fn records(f: &Fixture, kind: &str) -> Vec<Value> {
+    f.audit()
+        .into_iter()
+        .filter(|r| r["kind"] == kind)
+        .collect()
+}
+
+/// The coordinator's test: an approved change goes through the production
+/// applier end to end. T08-8 makes the next generation and switches,
+/// `generation.activated` names the change (with no approval: T02 allowed
+/// it), T04-11 reloads the scheduler and verifies, `meta.json` keeps the
+/// passed result, the journal is acknowledged, and the change is
+/// `applied`. Adversarial: an applier that skipped settle would leave the
+/// journal and no verification.
+#[tokio::test]
+async fn an_approved_change_applies_end_to_end() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    let before = k.generation();
+    let change = k.submit(SCHEDULE, BEAT).await;
+    assert_eq!(change["state"], "approved");
+    let (status, answer) = k.apply(&change).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["change"]["state"], "applied");
+    let made = before + 1;
+    assert_eq!(answer["change"]["result"]["generation"], made);
+    let store = k.store();
+    assert_eq!(store.pointers().unwrap().current.unwrap().get(), made);
+    let meta = store
+        .meta(andromeda_core::GenerationId::new(made).unwrap())
+        .unwrap();
+    assert_eq!(
+        meta.verify.map(|v| v.ok),
+        Some(true),
+        "verified and recorded"
+    );
+    let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
+    assert!(
+        !k.booted
+            .paths
+            .changes_dir()
+            .join(id.to_string())
+            .join(andromeda_harness::apply::JOURNAL)
+            .exists(),
+        "the journal is acknowledged"
+    );
+    let activated = records(&k.f, "generation.activated");
+    let last = activated.last().unwrap();
+    assert_eq!(last["data"]["change"], change["id"]);
+    assert_eq!(last["data"]["generation"], made);
+    assert_eq!(last["data"]["approval"], Value::Null);
+    assert_eq!(last["data"]["by"], json!(Principal::Operator));
+    k.booted.stop("test").await;
+}
+
+/// A verification that fails rolls the change back: here the scheduler is
+/// not running, so reloading the schedules fails. The change is
+/// `rolled_back` with `verification_failed`; the previous content is
+/// current again as a rollback generation (proposer `system`), audited
+/// `generation.rolled_back`.
+#[tokio::test]
+async fn a_failed_verification_rolls_the_change_back() {
+    let mut k = kernel!();
+    k.serve_parts(false);
+    let before = k.generation();
+    let change = k.submit(SCHEDULE, BEAT).await;
+    let (status, answer) = k.apply(&change).await;
+    assert_eq!(status, 422, "{answer}");
+    assert_eq!(answer["details"]["reason"], "verification_failed");
+    let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
+    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
+    assert_eq!(record["state"], "rolled_back", "{record}");
+    assert_eq!(record["result"]["code"], "verification_failed");
+    let store = k.store();
+    let current = store.pointers().unwrap().current.unwrap();
+    assert_eq!(
+        current.get(),
+        before + 2,
+        "the rollback is a generation of its own"
+    );
+    let meta = store.meta(current).unwrap();
+    assert!(
+        matches!(meta.source, Source::Rollback { to } if to.get() == before),
+        "{:?}",
+        meta.source
+    );
+    assert_eq!(meta.proposer, "system");
+    assert_eq!(records(&k.f, "generation.rolled_back").len(), 1);
+    k.booted.stop("test").await;
+}
+
+/// Before steps 13 and 14 have parts to reload, an apply answers 503
+/// `apply_unavailable` (`components_not_ready`) and the change stays
+/// `approved`; once they are up the same change applies.
+#[tokio::test]
+async fn before_the_parts_are_up_the_change_waits() {
+    let mut k = kernel!();
+    let before = k.generation();
+    let change = k.submit(SCHEDULE, BEAT).await;
+    let (status, answer) = k.apply(&change).await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(answer["error"], "apply_unavailable");
+    assert_eq!(answer["details"]["reason"], "components_not_ready");
+    assert_eq!(k.generation(), before, "nothing switched");
+    k.serve_parts(true);
+    let (status, answer) = k.apply(&change).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["change"]["state"], "applied");
+    k.booted.stop("test").await;
+}
+
+/// A change to `packages.toml` (any content change runs T08-8's package
+/// step, even one with no package in it) waits for T08-10's package step in
+/// andromedad (not wired yet; coordinator, 2026-12-13): 503
+/// `apply_unavailable` with `details.reason: not_wired` and
+/// `details.part: packages`, decided before the change moves. The record
+/// is exactly as it was (not even `applying`), no journal, no generation,
+/// its approval unused; an otherwise identical change without packages
+/// applies. This asserts the refusal: a package change does not apply.
+/// Adversarial: running it with no package step would fail it as
+/// `package_failed` (rolled back) for want of wiring.
+#[tokio::test]
+async fn a_package_change_waits_for_the_package_step() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    let before = k.generation();
+    // Names a package (apt is accepted for the next start here), so it
+    // always asks a person: the approval is there to stay unused.
+    let change = k
+        .submit("packages.toml", "schema = 1\n[[apt]]\nname = \"jq\"\n")
+        .await;
+    assert_eq!(change["state"], "awaiting_approval", "{change}");
+    // The operator approves it.
+    let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
+    let item = approve(&k, &change).await;
+    let held = k.booted.changes.service.get(id).unwrap();
+    let record = serde_json::to_value(&held).unwrap();
+    assert_eq!(record["state"], "approved", "{record}");
+    let (status, answer) = k
+        .apply(&json!({"id": record["id"], "digest": record["proposal"]["digest"]}))
+        .await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(answer["error"], "apply_unavailable");
+    assert_eq!(answer["details"]["reason"], "not_wired");
+    assert_eq!(answer["details"]["part"], "packages");
+    assert_eq!(k.generation(), before, "nothing switched");
+    assert_eq!(
+        k.store().list().unwrap().len() as u64,
+        before,
+        "no generation"
+    );
+    assert_eq!(k.booted.changes.service.get(id).unwrap(), held, "untouched");
+    assert!(
+        !k.booted
+            .paths
+            .changes_dir()
+            .join(id.to_string())
+            .join(andromeda_harness::apply::JOURNAL)
+            .exists(),
+        "no journal"
+    );
+    assert!(
+        k.booted.approvals.get(item).unwrap().consumed_at.is_none(),
+        "the approval is unused"
+    );
+    // An otherwise identical change, without packages, applies.
+    let schedule = k.submit(SCHEDULE, BEAT).await;
+    let (status, answer) = k.apply(&schedule).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["change"]["state"], "applied");
+    k.booted.stop("test").await;
+}
+
+/// Approve `change`'s item as the operator; the change follows.
+async fn approve(k: &Kernel, change: &Value) -> andromeda_core::ApprovalId {
+    let item = change["decision"]["approval"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let digest = k.booted.approvals.get(item).unwrap().digest;
+    k.booted
+        .approvals
+        .decide(
+            item,
+            Decide {
+                decision: Decision::Approve,
+                digest,
+                scope: None,
+                note: None,
+                by: DecidedBy {
+                    principal: Principal::Operator,
+                    surface: "cli".into(),
+                    uid: Some(k.operator()),
+                    listener: Some("control".into()),
+                },
+                stopped: false,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    k.booted.changes.service.sync(Utc::now()).await.unwrap();
+    item
+}
+
+/// A change that asks a person (a policy that adds egress) applies end to
+/// end once approved, and uses its approval: the item is consumed and
+/// `generation.activated` names it (#378 review).
+#[tokio::test]
+async fn a_change_a_person_approved_applies_and_uses_the_approval() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    let before = k.generation();
+    // A new egress host: a policy change that adds egress asks a person,
+    // and only the policy reloads.
+    let change = k
+        .submit(
+            "policy/90-extra.toml",
+            "schema = 1\n\n[[egress]]\nid = \"extra\"\nhosts = [\"api.example.test\"]\n",
+        )
+        .await;
+    assert_eq!(change["state"], "awaiting_approval", "{change}");
+    let item = approve(&k, &change).await;
+    let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
+    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
+    let (status, answer) = k
+        .apply(&json!({"id": record["id"], "digest": record["proposal"]["digest"]}))
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["change"]["state"], "applied");
+    assert_eq!(k.generation(), before + 1);
+    assert!(
+        k.booted.approvals.get(item).unwrap().consumed_at.is_some(),
+        "the approval is used"
+    );
+    let activated = records(&k.f, "generation.activated");
+    assert_eq!(activated.last().unwrap()["data"]["approval"], json!(item));
+    k.booted.stop("test").await;
+}
+
+/// #378 re-review: when the audit log refuses `generation.activated`
+/// (twice), the activation is not settled, which would acknowledge the
+/// journal and lose the record: the journal stays for step 8's recovery to
+/// record it, the generation is current and the context names it, and it
+/// is not verified. Adversarial: settling anyway drops the journal, and
+/// with it the only way the activation is ever audited.
+#[tokio::test]
+async fn an_activation_the_audit_log_refuses_keeps_its_journal() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    let before = k.generation();
+    let change = k.submit(SCHEDULE, BEAT).await;
+    // The next record written, `generation.activated`, fails, and the
+    // writer refuses until its probe passes.
+    k.booted
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let _ = k.apply(&change).await;
+    let made = before + 1;
+    assert_eq!(
+        k.generation(),
+        made,
+        "the context names the current generation"
+    );
+    let store = k.store();
+    assert_eq!(store.pointers().unwrap().current.unwrap().get(), made);
+    let meta = store
+        .meta(andromeda_core::GenerationId::new(made).unwrap())
+        .unwrap();
+    assert_eq!(meta.verify, None, "not verified");
+    let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
+    assert!(
+        k.booted
+            .paths
+            .changes_dir()
+            .join(id.to_string())
+            .join(andromeda_harness::apply::JOURNAL)
+            .exists(),
+        "the journal stays for the next start"
+    );
+    k.booted.stop("test").await;
+}
