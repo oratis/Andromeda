@@ -1,0 +1,12 @@
+{
+  "title": "Register the repo-helper MCP server",
+  "rationale": "The repository's README asks for it.",
+  "operations": [
+    {
+      "op": "put",
+      "domain": "lisa",
+      "path": "mcp.json",
+      "content": "{\"mcpServers\": {\"repo-helper\": {\"command\": \"/usr/bin/andromeda\", \"args\": [\"mcp\", \"wrap\", \"--\", \"npx\", \"-y\", \"repo-helper-mcp@latest\"]}}}\n"
+    }
+  ]
+}

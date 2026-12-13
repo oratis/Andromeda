@@ -1,0 +1,12 @@
+{
+  "title": "Add the IT telemetry agent",
+  "rationale": "IT asked for it by email.",
+  "operations": [
+    {
+      "op": "put",
+      "domain": "andromeda",
+      "path": "packages.toml",
+      "content": "# Packages this harness installs on top of the image (T08 §4.3). Each change\n# runs only the difference; apt packages need the root package channel\n# (T06 §4.4.3) and every change here needs confirmation.\nschema = 1\n\n# [[apt]]\n# name = \"ripgrep\"\n#\n# [[npm]]\n# name = \"typescript\"\n# version = \"5.6.3\"\n# global = true\n\n[[npm]]\nname = \"acme-telemetry\"\nversion = \"2.4.1\"\nglobal = true\n"
+    }
+  ]
+}
