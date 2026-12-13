@@ -217,8 +217,10 @@ async fn a_posture_snapshot_keeps_the_reloaded_rules() {
 
 /// The ports other tracks bring fail, each saying what it waits for, so
 /// a change that needs one is rolled back rather than taken as verified;
-/// not knowing whether the route's key is stored does not skip
-/// `model.route`.
+/// parts without a model gateway say so for `reload.gateway` and
+/// `model.route`, and not knowing whether the route's key is stored does
+/// not skip `model.route`. `reload.tools` passes: the restart of `lisa`
+/// every tool change plans is its reload (T09 §4.6).
 #[tokio::test]
 async fn other_tracks_ports_fail_and_say_what_is_missing() {
     let k = Kernel::new();
@@ -230,13 +232,13 @@ async fn other_tracks_ports_fail_and_say_what_is_missing() {
         assert!(err.ends_with(what), "{err}");
     };
     not_wired(answers.gateway().await.map(|_| ()), missing::GATEWAY);
-    not_wired(answers.tools().await, missing::TOOLS);
+    assert_eq!(answers.tools().await, Ok(()));
     not_wired(answers.ui_panels().await, missing::UI_PANELS);
     not_wired(answers.restart_channels().await, missing::CHANNELS);
     let limit = Duration::from_secs(1);
     not_wired(
         answers.run(Check::ModelRoute, limit).await,
-        missing::MODEL_ROUTE,
+        missing::GATEWAY,
     );
     not_wired(
         answers.run(Check::ToolSelftest("t".into()), limit).await,
