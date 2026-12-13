@@ -38,16 +38,24 @@ fn g(n: u64) -> GenerationId {
     GenerationId::new(n).unwrap()
 }
 
-/// The audit log: every record, or none while `fail` is set.
+/// The audit log: every record, or none while `fail` is set; with
+/// `partial`, a kind's records fail after the first few.
 #[derive(Default)]
 struct Audit {
     records: Mutex<Vec<AuditEntry>>,
     fail: AtomicBool,
+    partial: Mutex<Option<(&'static str, usize)>>,
 }
 
 impl Audit {
     fn fail(&self, on: bool) {
         self.fail.store(on, Ordering::SeqCst);
+    }
+
+    /// `kind`'s records fail after the next `n` (a write that fails part
+    /// way through).
+    fn fail_after(&self, kind: &'static str, n: usize) {
+        *self.partial.lock().unwrap() = Some((kind, n));
     }
 
     /// The `change.*` records of `change`, as (kind, state, principal).
@@ -78,6 +86,14 @@ impl ApprovalAudit for Audit {
         Box::pin(async move {
             if self.fail.load(Ordering::SeqCst) {
                 return Err("the audit log is full".into());
+            }
+            if let Some((kind, left)) = self.partial.lock().unwrap().as_mut()
+                && *kind == e.kind
+            {
+                if *left == 0 {
+                    return Err("the audit log is full".into());
+                }
+                *left -= 1;
             }
             let mut r = self.records.lock().unwrap();
             r.push(e);
@@ -2033,4 +2049,35 @@ async fn apply_follows_the_item_before_the_state() {
     let denied = f.changes.get(denied.id).unwrap();
     assert_eq!(denied.result.as_ref().unwrap()["state"], "denied");
     assert_eq!(f.apply.calls.lock().unwrap().len(), 1);
+}
+
+/// #426 review: a closed session's items cancelled before one failed to
+/// be written still move their changes; the error is returned after.
+#[tokio::test]
+async fn a_cancel_cut_short_still_moves_what_it_cancelled() {
+    let f = Fixture::new().await;
+    let follower: Arc<dyn andromeda_daemon::approvals::ChangeFollower> =
+        Arc::new(f.changes.clone());
+    f.broker.follow_changes(Arc::downgrade(&follower));
+    let session = SessionId::new();
+    let mut recs = Vec::new();
+    for content in ["a = 1\n", "b = 1\n"] {
+        f.judge.then(Effect::Ask, false);
+        recs.push(f.submit(session, content).await);
+    }
+    f.audit.fail_after("approval.cancelled", 1);
+    assert!(f.broker.cancel_session(session, now()).await.is_err());
+    let states: Vec<ChangeState> = recs
+        .iter()
+        .map(|r| f.changes.get(r.id).unwrap().state)
+        .collect();
+    assert_eq!(
+        states
+            .iter()
+            .filter(|s| **s == ChangeState::Rejected)
+            .count(),
+        1,
+        "{states:?}"
+    );
+    assert!(states.contains(&ChangeState::AwaitingApproval));
 }

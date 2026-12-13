@@ -1315,16 +1315,19 @@ impl ApprovalBroker {
         session: SessionId,
         now: DateTime<Utc>,
     ) -> Result<Vec<ApprovalId>, String> {
-        let cancelled = self.session_cancelled(session, now).await?;
+        let mut cancelled = Vec::new();
+        let done = self.session_cancelled(session, now, &mut cancelled).await;
+        // Those cancelled before one failed move their changes too.
         self.moved(&cancelled, now).await;
-        Ok(cancelled)
+        done.map(|()| cancelled)
     }
 
     async fn session_cancelled(
         &self,
         session: SessionId,
         now: DateTime<Utc>,
-    ) -> Result<Vec<ApprovalId>, String> {
+        out: &mut Vec<ApprovalId>,
+    ) -> Result<(), String> {
         let _w = self.inner.writes.lock().await;
         let live: Vec<Approval> = self
             .book()
@@ -1333,7 +1336,6 @@ impl ApprovalBroker {
             .filter(|a| a.live() && a.session == Some(session))
             .cloned()
             .collect();
-        let mut out = Vec::new();
         for a in live {
             out.push(
                 self.cancel_inner(a, "session_closed", None, Principal::Kernel, now)
@@ -1341,7 +1343,7 @@ impl ApprovalBroker {
                     .id,
             );
         }
-        Ok(out)
+        Ok(())
     }
 
     /// At start (T04-10 part 2b): the live items of sessions that closed
@@ -1361,11 +1363,12 @@ impl ApprovalBroker {
         posture_digest: &str,
         now: DateTime<Utc>,
     ) -> Result<Vec<ApprovalId>, String> {
-        let cancelled = self
-            .stale_cancelled(is_open, generation, posture_digest, now)
-            .await?;
+        let mut cancelled = Vec::new();
+        let done = self
+            .stale_cancelled(is_open, generation, posture_digest, now, &mut cancelled)
+            .await;
         self.moved(&cancelled, now).await;
-        Ok(cancelled)
+        done.map(|()| cancelled)
     }
 
     async fn stale_cancelled(
@@ -1374,7 +1377,8 @@ impl ApprovalBroker {
         generation: GenerationId,
         posture_digest: &str,
         now: DateTime<Utc>,
-    ) -> Result<Vec<ApprovalId>, String> {
+        out: &mut Vec<ApprovalId>,
+    ) -> Result<(), String> {
         let _w = self.inner.writes.lock().await;
         let live: Vec<(Approval, &'static str)> = self
             .book()
@@ -1397,7 +1401,6 @@ impl ApprovalBroker {
                 Some((a.clone(), cause))
             })
             .collect();
-        let mut out = Vec::new();
         for (a, cause) in live {
             out.push(
                 self.cancel_inner(a, cause, None, Principal::Kernel, now)
@@ -1405,7 +1408,7 @@ impl ApprovalBroker {
                     .id,
             );
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Pending items past their time become `expired`, which is a refusal
@@ -1415,12 +1418,18 @@ impl ApprovalBroker {
     /// # Errors
     /// One could not be stored or audited.
     pub async fn expire(&self, now: DateTime<Utc>, late: bool) -> Result<Vec<ApprovalId>, String> {
-        let expired = self.expired(now, late).await?;
+        let mut expired = Vec::new();
+        let done = self.expired(now, late, &mut expired).await;
         self.moved(&expired, now).await;
-        Ok(expired)
+        done.map(|()| expired)
     }
 
-    async fn expired(&self, now: DateTime<Utc>, late: bool) -> Result<Vec<ApprovalId>, String> {
+    async fn expired(
+        &self,
+        now: DateTime<Utc>,
+        late: bool,
+        out: &mut Vec<ApprovalId>,
+    ) -> Result<(), String> {
         let _w = self.inner.writes.lock().await;
         let due: Vec<Approval> = self
             .book()
@@ -1429,7 +1438,6 @@ impl ApprovalBroker {
             .filter(|a| a.state == State::Pending && a.expires_at <= now)
             .cloned()
             .collect();
-        let mut out = Vec::new();
         for mut new in due {
             new.state = State::Expired;
             let entry = AuditEntry {
@@ -1445,7 +1453,7 @@ impl ApprovalBroker {
             };
             out.push(self.commit(new, entry, Seq::None).await?.id);
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Finished items older than the retention, or beyond the newest

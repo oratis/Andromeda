@@ -1284,3 +1284,66 @@ async fn a_closed_sessions_change_is_rejected_at_once() {
     assert_eq!(change["result"]["state"], "cancelled");
     k.booted.stop("test").await;
 }
+
+/// #426 review: an item that expires (24 hours for a change's, F04 §3.5)
+/// moves its change as the broker expires it: after the kernel's
+/// maintenance round past that time, the change reads `rejected`
+/// (`expired`) with no periodic follow.
+#[tokio::test]
+async fn an_expired_item_rejects_its_change_at_once() {
+    let k = kernel!();
+    let (id, _, _) = k.asking().await;
+    k.booted
+        .maintain(Utc::now() + chrono::TimeDelta::hours(25))
+        .await;
+    let change = k.state(&id).await;
+    assert_eq!(change["state"], "rejected", "{change}");
+    assert_eq!(change["result"]["state"], "expired");
+    k.booted.stop("test").await;
+}
+
+/// An operator's `POST /v2/approvals/{id}/cancel` moves the change before
+/// it answers: `rejected` (`cancelled`).
+#[tokio::test]
+async fn a_cancelled_item_rejects_its_change_at_once() {
+    let k = kernel!();
+    let (id, _, approval) = k.asking().await;
+    let (status, answer) = call(
+        &k.router,
+        k.operator(),
+        "POST",
+        &format!("/v2/approvals/{approval}/cancel"),
+        "{}",
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    let change = k.state(&id).await;
+    assert_eq!(change["state"], "rejected", "{change}");
+    assert_eq!(change["result"]["state"], "cancelled");
+    k.booted.stop("test").await;
+}
+
+/// `cancel_stale` (what a close missed: the items of sessions no longer
+/// open) moves their changes too.
+#[tokio::test]
+async fn a_stale_item_rejects_its_change_at_once() {
+    let k = kernel!();
+    let session = k.session().await;
+    let (_, body) = k
+        .submit(k.harness(), &k.body(Some(session), &[put(SERVICE, WEB)]))
+        .await;
+    assert_eq!(body["change"]["state"], "awaiting_approval", "{body}");
+    let id = body["change"]["id"].as_str().unwrap().to_owned();
+    let snap = k.booted.context.snapshot();
+    let cancelled = k
+        .booted
+        .approvals
+        .cancel_stale(|_| false, snap.generation, &snap.posture_digest, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(cancelled.len(), 1);
+    let change = k.state(&id).await;
+    assert_eq!(change["state"], "rejected", "{change}");
+    assert_eq!(change["result"]["state"], "cancelled");
+    k.booted.stop("test").await;
+}

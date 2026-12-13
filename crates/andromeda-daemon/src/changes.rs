@@ -1236,9 +1236,13 @@ impl ChangeService {
             {
                 return Err(ChangeError::Forbidden);
             }
-            // Its item first (#409 review): a decision taken anywhere (this
-            // socket or another, rescue, or the periodic follow not yet
-            // run) is the change's state before it is looked at.
+            // Its item first (#409 review): what the broker's follower did
+            // not pass on is the change's state before it is looked at: a
+            // follow that failed (logged; the periodic one tries again), no
+            // follower registered (a service opened alone), and a decision
+            // a long-poll waiter saw before the follower moved its change
+            // (the broker wakes waiters as it commits, `send_replace`, and
+            // tells the follower only once its lock is let go).
             let (rec, _) = self.follow_locked(rec, now).await?;
             match rec.state {
                 ChangeState::Approved => {}
@@ -1273,6 +1277,11 @@ impl ChangeService {
                         let rec = self.end(rec, ChangeState::Rejected, None, now).await?;
                         return Err(ChangeError::Finished(rec.state.as_str()));
                     }
+                    // Pending: only a record `approved` while its item still
+                    // waits, i.e. one changed on disk (`follow_locked` moves
+                    // nothing for it). Foreign: `follow_locked` has just
+                    // rejected it (an item's kind and change never change),
+                    // so this is a second guard, kept.
                     Grant::Pending | Grant::Foreign => {
                         return Err(ChangeError::ApprovalRequired(
                             "approved, not by its own item",
