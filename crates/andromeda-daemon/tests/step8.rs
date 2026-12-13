@@ -1514,3 +1514,154 @@ async fn the_start_verifies_policy_load_with_the_real_parts() {
     assert_eq!(policy_load(made).map(|c| c.ok), Some(true), "reset-routes");
     kernel.stop("test").await;
 }
+
+// --- Release item 17: drift adoption waits for the start's verification ------
+
+/// What T12 installs and `andromeda-init` makes, as `tests/drift.rs` sets it
+/// up: the plugin templates and system skills, and `LISA_HOME`.
+fn lisa_installed(paths: &Paths) {
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let factory = paths.defaults_lisa_plugin();
+    copy_tree(
+        std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../integrations/lisa/plugin"
+        )),
+        &factory,
+    );
+    for (name, text) in andromeda_lisa::SYSTEM_SKILLS {
+        let dir = factory.join("system-skills").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), text).unwrap();
+    }
+    fs::create_dir_all(paths.lisa_home()).unwrap();
+}
+
+/// Reverted drift proposed nowhere: there is none here.
+struct NoProposals;
+
+impl andromeda_daemon::drift::DriftProposals for NoProposals {
+    fn propose(
+        &self,
+        _: GenerationId,
+        _: Vec<andromeda_harness::change::WireOp>,
+    ) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn audit_data(f: &Fixture, kind: &str) -> Vec<serde_json::Value> {
+    records(f, kind)
+        .into_iter()
+        .map(|r| r["data"].clone())
+        .collect()
+}
+
+/// Release item 17: P4 (step 13) runs before the start's verification
+/// (after steps 13 and 14), which checks the current generation only. Over
+/// an image update not verified yet (an unverified factory update), free
+/// drift (skill text) is not adopted at P4: an adoption on top would leave
+/// the update never verified. The hold is recorded (`verify_pending`).
+/// `verify_at_start` then records the update's result, and adoption
+/// resumes: the skill text becomes a drift generation on top of the
+/// verified update.
+#[tokio::test]
+async fn drift_is_adopted_only_after_the_start_verifies_an_image_update() {
+    use andromeda_daemon::drift::DriftGuard;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    lisa_installed(&paths);
+    let guard = DriftGuard::new(
+        paths.clone(),
+        kernel.audit.clone(),
+        std::sync::Arc::clone(&kernel.context),
+        600,
+        std::sync::Arc::new(NoProposals),
+    );
+    guard.before_lisa().await.unwrap();
+    // An image update, not verified yet: generation 2, a factory update.
+    let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
+    apply::acknowledge(&layout(&paths), &change).unwrap();
+    set_source(&paths, 2, Source::FactoryUpdate {}, None);
+    assert!(store(&paths).meta(g(2)).unwrap().needs_start_verify());
+    // Free drift: skill text.
+    let skill = paths.lisa_home().join("skills/notes");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "# notes\n").unwrap();
+
+    guard.before_lisa().await.unwrap();
+    assert!(
+        audit_data(&f, "drift.adopted").is_empty(),
+        "not adopted at P4"
+    );
+    assert_eq!(current(&paths), g(2), "the update stays current");
+    let held: Vec<_> = audit_data(&f, "drift.reverted")
+        .into_iter()
+        .filter(|r| r["held"] == "adoption")
+        .collect();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["code"], "verify_pending");
+    assert_eq!(held[0]["generation"], 2);
+
+    let audit = Audit::default();
+    let (parts, _) = fake(Vec::new());
+    let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .expect("the update is verified at the start");
+    assert!(matches!(done, Verified::FactoryUpdate(_)), "{done:?}");
+    assert!(
+        store(&paths).meta(g(2)).unwrap().verify.unwrap().ok,
+        "recorded"
+    );
+
+    guard.before_lisa().await.unwrap();
+    let adopted = audit_data(&f, "drift.adopted");
+    assert_eq!(adopted.len(), 1, "adoption resumes: {adopted:?}");
+    assert_eq!(adopted[0]["previous"], 2);
+    let now = current(&paths);
+    assert_eq!(now, g(3));
+    assert!(matches!(
+        store(&paths).meta(now).unwrap().source,
+        Source::Drift {}
+    ));
+    kernel.stop("test").await;
+}
+
+/// Release item 17: the hold looks through drift adoptions already on top
+/// (made before this build, or caught up by step 8): over generation 3, a
+/// drift adoption on an image update (generation 2) not verified yet, drift
+/// is held for generation 2; once 2's verification is recorded, it is not.
+#[tokio::test]
+async fn the_hold_looks_through_drift_adoptions_to_the_generation_in_force() {
+    use andromeda_daemon::drift::{AdoptionHeld, VERIFY_PENDING, adoption_held};
+    let f = fixture!();
+    let paths = started(&f).await;
+    let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
+    apply::acknowledge(&layout(&paths), &change).unwrap();
+    set_source(&paths, 2, Source::FactoryUpdate {}, None);
+    let change = apply_unacknowledged(&paths, 2, "schema = 1\n# three\n");
+    apply::acknowledge(&layout(&paths), &change).unwrap();
+    set_source(&paths, 3, Source::Drift {}, None);
+    assert_eq!(current(&paths), g(3));
+    assert_eq!(
+        adoption_held(&store(&paths)).unwrap(),
+        Some(AdoptionHeld {
+            code: VERIFY_PENDING,
+            generation: g(2),
+        })
+    );
+    set_verify(&paths, 2, true);
+    assert_eq!(adoption_held(&store(&paths)).unwrap(), None);
+}
