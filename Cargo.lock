@@ -233,6 +233,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "andromeda-pax"
+version = "0.1.0"
+
+[[package]]
 name = "andromeda-policy"
 version = "0.1.0"
 dependencies = [
