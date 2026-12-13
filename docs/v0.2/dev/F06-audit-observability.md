@@ -65,7 +65,7 @@
   "started_at": "2026-12-03T13:08:02Z", "uptime_seconds": 7980,
   "stopped": {"active": false, "since": null, "by": null},
   "safe_mode": {"active": false, "since": null, "service": null, "needs_person": null},
-  "generation": {"current": 17, "good": 15, "current_tainted": true},
+  "generation": {"current": 17, "good": 15, "current_tainted": true, "current_verified": true},
   "approvals": {"pending": 2, "oldest_pending_age_seconds": 79},
   "posture": {"kind": "disposable", "boundary": "container", "principal_separation": "full",
               "egress_control": "enforced", "degraded_count": 0, "digest": "a03c…"},
@@ -79,7 +79,10 @@
 
 - `image` 取自 `/usr/lib/andromeda/image.json`（T12 §4.6），启动时读一次；文件不存在（开发环境）时为 `null`。
 - `status` 取第一个成立的：`stopped`（紧急停止）→ `audit_unwritable`（T03 写者处于失败态）→ `safe_mode`（F07 §5.1 的标记存在）→
-  `degraded`（姿态有降级原因、特权助手断开、执行器服务没有打开（`executor.open = false`，T06-10）、漂移升级（`drift.escalated`：还原失败、扫描截断等，T08 §4.9、T04 §4.6）、或任一非关键服务 `failed`）→ `ok`。
+  `degraded`（姿态有降级原因、特权助手断开、执行器服务没有打开（`executor.open = false`，T06-10）、漂移升级（`drift.escalated`：还原失败、扫描截断等，T08 §4.9、T04 §4.6）、当前代际的验证失败（`generation.current_verified == false`）、或任一非关键服务 `failed`）→ `ok`。
+- `generation`：`current` 是当前代际，`good` 是 `good` 指向的代际（没有时为 `null`），`current_tainted` 是当前代际的待复核标记（T08 §4.9），`current_verified` 是当前代际记录的验证结果（`true`、`false`，还没记录时为 `null`）；只有代际编号与标志，没有变更内容与失败详情，所以 viewer 与 tool 得到同一个对象（§3.7）。存储读不了时为 `null`。
+  `current_verified == false` 让 `status` 为 `degraded`，另一个代际成为当前代际时随之消失；`null`（激活之后、验证记录之前的正常状态）不降级。
+  这是 T04-12 在守护进程运行中的“要人处理”状态：不写安全模式标记，也不自动回滚（T04 §4.6），由人回滚或批准修正。
 - `drift` 只含标志、计数与时间戳（`escalated`、`since`、`unreverted` 与 `truncated` 两个计数、`checked_at`、`interval_seconds`），不含路径、技能名或摘要：health 可读的范围比审计更广，哪些路径还原失败、扫描停在哪里只记在审计（`drift.reverted`）。
   `escalated` 在还原或删除失败、视图修不好、扫描截断、出厂的系统技能缺失（`system_skills_missing`）时置位（`lisa` 启动前的 P4 遇到 `lisa_tree_unsafe` 也置位），`since` 是这一段升级里第一次的时间，之后失败的扫描不改它；
   **只有**一次看到全部、什么都没失败的扫描（定时扫描或 P4）清除它，待定的还原变更被批准、拒绝或撤回都不影响它（那是还原找到的内容的去留，不是树的状态）。

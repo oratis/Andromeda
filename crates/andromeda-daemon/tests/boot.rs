@@ -294,7 +294,9 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(health["status"], "degraded");
     assert_eq!(health["volume_schema"], 1);
     // F06 §3.2 keys this build cannot fill yet are present as null.
-    for key in ["build", "image", "disk", "generation"] {
+    // T04-12: the first start's generation, the factory's (F06 §3.2).
+    assert_eq!(health["generation"]["current"], 1, "{health}");
+    for key in ["build", "image", "disk"] {
         assert!(health[key].is_null(), "{key}");
     }
     // Step 7's posture, summarized (F06 §3.2).
@@ -4206,4 +4208,164 @@ async fn a_boot_loop_reaches_the_fallback_through_the_start_port() {
         ),
         (&serde_json::json!(KERNEL_SERVICE), &serde_json::json!(1))
     );
+}
+
+/// F06 §3.2's `status` (T04-12): the first that holds, and a current
+/// generation whose verification failed makes it `degraded`; one not
+/// verified yet does not, nor one verified.
+#[test]
+fn health_status_degrades_only_for_a_failed_verification() {
+    use andromeda_daemon::health_generation::{StatusFacts, status};
+    let fine = StatusFacts {
+        audit_writable: true,
+        executor_open: true,
+        ..StatusFacts::default()
+    };
+    let with = |verified| StatusFacts {
+        current_verified: verified,
+        ..fine
+    };
+    assert_eq!(status(&with(None)), "ok", "not verified yet: not degraded");
+    assert_eq!(status(&with(Some(true))), "ok");
+    assert_eq!(status(&with(Some(false))), "degraded");
+    // The precedence: stopped, audit_unwritable, safe_mode, degraded.
+    let failed = with(Some(false));
+    assert_eq!(
+        status(&StatusFacts {
+            safe_mode: true,
+            ..failed
+        }),
+        "safe_mode"
+    );
+    assert_eq!(
+        status(&StatusFacts {
+            audit_writable: false,
+            safe_mode: true,
+            ..failed
+        }),
+        "audit_unwritable"
+    );
+    assert_eq!(
+        status(&StatusFacts {
+            stopped: true,
+            audit_writable: false,
+            ..failed
+        }),
+        "stopped"
+    );
+    for degraded in [
+        StatusFacts {
+            steps_pending: true,
+            ..fine
+        },
+        StatusFacts {
+            executor_open: false,
+            ..fine
+        },
+        StatusFacts {
+            drift_escalated: true,
+            ..fine
+        },
+    ] {
+        assert_eq!(status(&degraded), "degraded", "{degraded:?}");
+    }
+}
+
+/// `GET /v2/health`'s `generation` for `case` (F06 §3.2, pinned).
+fn generation_golden(case: &str) -> Value {
+    let golden: Value = serde_json::from_str(
+        &fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/health_generation.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    golden[case].clone()
+}
+
+/// A generation on top of the current one, made current, with `verify`
+/// as its recorded verification; the kernel then names it, as an
+/// activation does once its verification is recorded.
+fn next_generation(f: &Fixture, kernel: &Booted, n: u64, verify: Option<bool>) {
+    use andromeda_harness::store::{GenerationStore, VerifyCheck, VerifyResult};
+    write_generation_files(&f.home(), n, &[]);
+    let store = GenerationStore::open(&f.home().join("generations")).unwrap();
+    let g = andromeda_core::GenerationId::new(n).unwrap();
+    if let Some(ok) = verify {
+        let lock = store.lock().unwrap();
+        let mut meta = store.meta(g).unwrap();
+        meta.verify = Some(VerifyResult {
+            ok,
+            checks: vec![VerifyCheck {
+                name: "policy.load".into(),
+                ok,
+                ms: 3,
+            }],
+        });
+        store.update_meta(&lock, &meta).unwrap();
+    }
+    kernel.context.set_generation(g, None);
+}
+
+/// F06 §3.2's `generation` (T04-12): the current generation, `good`, the
+/// review flag and the recorded verification, as numbers and flags, the
+/// same for a viewer; `current_verified: false` while a failed generation
+/// is current (which makes the status `degraded`), cleared when another
+/// generation becomes current.
+#[tokio::test]
+async fn health_reports_the_generation_and_whether_it_verified() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let health = |uid| call(&router, uid, "GET", "/v2/health", "");
+
+    next_generation(&f, &kernel, 2, None);
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(
+        body["generation"],
+        generation_golden("unverified"),
+        "{body}"
+    );
+
+    next_generation(&f, &kernel, 3, Some(true));
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(body["generation"], generation_golden("verified"), "{body}");
+
+    next_generation(&f, &kernel, 4, Some(false));
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(body["generation"], generation_golden("failed"), "{body}");
+    assert_eq!(body["status"], "degraded");
+    // The tool account gets the same object, as a viewer does: it holds no
+    // free text (F06 §3.7).
+    let (_, tool) = health(f.me + 2).await;
+    assert_eq!(tool["generation"], body["generation"]);
+
+    // Another generation current (a person's rollback, say): cleared.
+    next_generation(&f, &kernel, 5, None);
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(body["generation"]["current"], 5);
+    assert_eq!(
+        body["generation"]["current_verified"],
+        Value::Null,
+        "{body}"
+    );
+    kernel.stop("test").await;
+}
+
+/// A store that cannot be read gives `generation: null`, never an error.
+#[tokio::test]
+async fn health_answers_without_the_generation_store() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    // The `current` pointer unreadable as a number.
+    let current = f.home().join("generations/current");
+    let kept = fs::read(&current).unwrap();
+    fs::write(&current, "not a number\n").unwrap();
+    let (status, body) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    fs::write(&current, kept).unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["generation"], Value::Null, "{body}");
+    kernel.stop("test").await;
 }

@@ -210,6 +210,8 @@ pub struct Booted {
     /// `[drift] scan_interval_seconds` of the generation in force at the
     /// start (the reload after an activation is T04-11 part 2's).
     pub drift_interval: Duration,
+    /// `GET /v2/health`'s `generation` (F06 §3.2, T04-12).
+    generation_view: Arc<crate::health_generation::GenerationView>,
     /// What each of step 13's spawns hid (T06 §4.14).
     pub hidden_at_spawn: Arc<crate::start::HiddenAtSpawn>,
     /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
@@ -589,6 +591,11 @@ async fn boot_locked(
         .await,
     )
     .await?;
+    // F06 §3.2's `generation` for `GET /v2/health` (T04-12).
+    let generation_view = Arc::new(crate::health_generation::GenerationView::new(
+        paths.clone(),
+        Arc::clone(&context),
+    ));
     // T04-11: P2–P4 before each start of `lisa`, and the drift scan.
     let drift = Arc::new(crate::drift::DriftGuard::new(
         paths.clone(),
@@ -647,6 +654,7 @@ async fn boot_locked(
         }),
         drift_interval: crate::drift::interval(paths),
         drift,
+        generation_view,
         hidden_at_spawn: Arc::default(),
         supervisor: None,
         scheduler: None,
@@ -1904,6 +1912,9 @@ struct HealthState {
     drift: Arc<crate::drift::DriftGuard>,
     /// The drift scan's effective interval (`drift.interval_seconds`).
     drift_interval: Duration,
+    /// F06 §3.2's `generation` (T04-12): a failed verification of the
+    /// current generation makes the status `degraded`.
+    generation: Arc<crate::health_generation::GenerationView>,
 }
 
 /// The posture in force as `GET /v2/health` summarizes it (F06 §3.2).
@@ -1941,26 +1952,23 @@ async fn health(
         json!(safe_mode)
     };
     let drift = s.drift.escalation();
-    // F06 §3.2: the first that holds.
-    let status = if stopped {
-        "stopped"
-    } else if !writable {
-        "audit_unwritable"
-    } else if in_safe_mode {
-        "safe_mode"
-    } else {
-        // At most `degraded` while a startup step is not run
-        // (`PENDING_STEPS`, also listed in `daemon.started`), the
-        // executor service did not open (#349 review), or drift is
-        // escalated (T08 §4.9).
-        #[allow(clippy::const_is_empty)] // empty once every step runs
-        let pending = !PENDING_STEPS.is_empty();
-        if pending || !s.executor_open || drift.is_some() {
-            "degraded"
-        } else {
-            "ok"
-        }
-    };
+    // Numbers and flags only: the same for every principal (F06 §3.7).
+    let generation = s.generation.get().await;
+    // F06 §3.2: the first that holds. At most `degraded` while a startup
+    // step is not run (`PENDING_STEPS`, also listed in `daemon.started`),
+    // the executor service did not open (#349 review), drift is escalated
+    // (T08 §4.9), or the current generation failed its verification
+    // (T04-12: a person rolls back or fixes it).
+    #[allow(clippy::const_is_empty)] // empty once every step runs
+    let status = crate::health_generation::status(&crate::health_generation::StatusFacts {
+        stopped,
+        audit_writable: writable,
+        safe_mode: in_safe_mode,
+        steps_pending: !PENDING_STEPS.is_empty(),
+        executor_open: s.executor_open,
+        drift_escalated: drift.is_some(),
+        current_verified: generation.and_then(|g| g.current_verified),
+    });
     let tail = s
         .writer
         .heads()
@@ -1978,7 +1986,7 @@ async fn health(
         "image": null,
         "stopped": {"active": stopped, "since": stop.since, "by": stop.by},
         "safe_mode": safe_mode,
-        "generation": null,
+        "generation": generation,
         "approvals": null,
         "posture": posture_summary(&s.context),
         "executor": {"open": s.executor_open},
@@ -2060,6 +2068,7 @@ impl Booted {
             executor_open: self.executor.is_some(),
             drift: Arc::clone(&self.drift),
             drift_interval: self.drift_interval,
+            generation: Arc::clone(&self.generation_view),
             volume_schema: match &self.volume {
                 VolumeStatus::Initialized { version } | VolumeStatus::Current { version } => {
                     *version

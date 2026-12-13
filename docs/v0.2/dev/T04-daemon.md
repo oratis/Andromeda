@@ -689,6 +689,11 @@ Stopped ──start──► Starting ──ready──► Ready
 - **退出**：`SafeMode::clear(service, critical)`（`services restart <名>` 调用）放开该服务，最后一个放开时删除标记并审计 `safe_mode.cleared{how: "restarted"}`。内核在自己的启动循环之后稳定时，`SafeMode::settled("andromedad")` 同样放开，审计 `how: "settled"`（第 8 步的启动计数，#345）。标记读不了时只有关键服务的重启能清除。`rescue clear-safe-mode` 只删文件（T10）。
 - **串行**：第 2 步、启动时的决定、`clear` 与 `lisa_ready` 经同一把异步锁串行，回滚期间的 `services restart` 等它结束；标记的每次改动（第 1 步也在内）在一把不跨 `.await` 的锁下读改写，内存与文件一起改。
 - **`GET /v2/health`**：`safe_mode` 为 `{active, since, service, needs_person}`（`service` 是仍被拉住的第一个服务），状态按 F06 §3.2 的顺序排在 `stopped`、`audit_unwritable` 之后、`degraded` 之前；处理时不读文件，用内存里的状态。
+- **运行中的“要人处理”：验证失败的当前代际**（T04-12 的后续，协调方作为 F06 的 owner 批准，2026-12-13）：`GET /v2/health` 的 `generation` 为 `{current, good, current_tainted, current_verified}`（F06 §3.2，
+  [`health_generation.rs`](../../../crates/andromeda-daemon/src/health_generation.rs)）。`current_verified == false` 时 `status` 为 `degraded`（顺序仍是 `stopped`、`audit_unwritable`、`safe_mode`、`degraded`），另一个代际成为当前代际时随之消失；
+  `null`（还没记录验证结果）不降级。不写安全模式标记，也不自动回滚（§4.6）：由人回滚或批准修正；漂移扫描在此期间也不收编（`drift::adoption_held`）。
+  对象从存储读，至多每 2 秒一次（`GENERATION_TTL`），内核报的代际变了（`BootContext::set_generation`：激活、回滚、收编）时立即重读；读不了时为 `null`，不报错。
+  测试 `tests/boot.rs` 的 `health_status_degrades_only_for_a_failed_verification`、`health_reports_the_generation_and_whether_it_verified`、`health_answers_without_the_generation_store`，golden 为 `tests/golden/health_generation.json`。
   `needs_person` 是给人的待处理项（#336 review 阻塞）：标记的 `auto_rollback.result = needs_person` 时为 `{generation, to, why}`（`generation` 是 `attempted_for`，`to` 是 `good`，`why` 是 T08-11 的原话），否则为 `null`。
   `why` 是自由文本（错误里可能有路径），viewer 看到的是 `null`（F06 §3.7 不给 viewer 理由文本）；其余主体相同。golden 在 `tests/golden/health_safe_mode.json`（`needs_person`、`needs_person_viewer`）。
   doctor 的显示与建议的命令随 Track C（T10），控制台的待处理列表随控制台。
