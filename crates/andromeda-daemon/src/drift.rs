@@ -1,0 +1,780 @@
+//! T04-11's second half: the drift scan's wiring (T08 §4.9) and LISA's
+//! preflight P2–P4 (T11 §4.2.4), over T08-13's `scan`, `revert`,
+//! `remove_unnamed`, `repair_view`, `adopt` and `acknowledge`
+//! (`andromeda_harness::apply`) and T11's `prepare_lisa_home`,
+//! `materialize` and `materialize_skills` (`andromeda_lisa`).
+//!
+//! [`DriftGuard::before_lisa`] runs before every start of `lisa` (step 13,
+//! through [`KernelPreflight`]); T04-9's scheduled runs (#325) call the
+//! same preflight (`LisaPreflight::check`), so they get it too:
+//! - **P2**: the structure directories and Ring 0 entries made and checked
+//!   (owner, group, mode); one that belongs to someone else refuses the
+//!   start (fatal);
+//! - **P3**: Ring 0 rematerialized: the `andromeda` plugin rendered from
+//!   the installed templates (`hooks.json` by the hook profile), the
+//!   system skills, `config.env` and `.home/`. What differed is put back
+//!   and audited `drift.reverted`; one that cannot be written refuses the
+//!   start (fatal: LISA would run without the gate's hooks);
+//! - **P4**: the drift check. Protected drift and names that are not
+//!   UTF-8 are put back or removed, the view repaired, LISA's skill text
+//!   adopted (tainted). A revert that fails, or a tree the kernel cannot
+//!   walk (`lisa_tree_unsafe`), refuses the start as `drift_unreverted`
+//!   (fatal, `andromeda rescue fix-perms`); a scan that stays truncated
+//!   after a round without progress, or after [`P4_ROUNDS`], too. An
+//!   apply in flight (`recovery_pending`) is a wait; another error of the
+//!   store a counted failure.
+//!
+//! [`DriftGuard::watch`] scans while the daemon serves, every
+//! `[drift] scan_interval_seconds` of the generation in force at the
+//! start (the first scan at once, so a start that does not start `lisa`
+//! is scanned too): the view repaired, protected drift reverted (audited,
+//! and what was found proposed as a pending change, [`DriftProposals`]),
+//! names that are not UTF-8 removed, skill text adopted after it has been
+//! left alone [`COALESCE`]. A revert that fails, a view the kernel cannot
+//! repair, or a truncated scan escalates
+//! ([`Escalation`]: audited, `GET /v2/health` at most `degraded`) until a
+//! scan that looks at everything and fails at nothing. A truncated scan
+//! that made progress is followed by another at once.
+//!
+//! One pass at a time ([`DriftGuard`] holds a lock across a pass); the
+//! harness's calls take the store's lock themselves. Blocking work runs
+//! on blocking threads.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::Duration;
+
+use andromeda_core::{GenerationId, Paths, Principal};
+use andromeda_harness::apply::{
+    self, Adopted, ApplyError, ApplyLayout, Found, Groups, Reverted, Reverts, UnnamedEntry,
+};
+use andromeda_harness::change::WireOp;
+use andromeda_harness::store::GenerationStore;
+use andromeda_harness::view::ViewDamage;
+use andromeda_lisa::{HookProfile, HookTiming, Owners, PluginTemplates};
+use andromeda_runtime::{AuditEvent, AuditLog, Durability};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use crate::supervisor::{BoxFut, RequestError};
+
+/// Skill text is adopted once it has been left alone this long (T08 §4.9:
+/// 10 s of coalescing).
+pub const COALESCE: Duration = Duration::from_secs(10);
+/// P4's rounds while a scan stays truncated (T08 §4.9, #250 re-review).
+pub const P4_ROUNDS: usize = 8;
+/// The reason `lisa` does not start when P4 cannot put the tree back.
+pub const DRIFT_UNREVERTED: &str = "drift_unreverted";
+/// The scan interval when the generation's `harness.toml` cannot be read.
+pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(30);
+/// Skill text a drift scan adopts is tainted: the kernel cannot tell which
+/// sessions wrote it (T08 §4.9; as #336's fallback and step 8 do).
+pub const ADOPTED_TAINTED: bool = true;
+
+/// `[drift] scan_interval_seconds` of the generation in force (its
+/// `harness.toml` in the view); [`DEFAULT_INTERVAL`] when it has none or
+/// it cannot be read (step 8 refuses one that does not validate).
+#[must_use]
+pub fn interval(paths: &Paths) -> Duration {
+    let path = paths.harness_view().join("harness.toml");
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| andromeda_harness::HarnessToml::parse(&text, true).ok())
+        .map_or(DEFAULT_INTERVAL, |(toml, _)| {
+            Duration::from_secs(u64::from(toml.drift.scan_interval_seconds.max(1)))
+        })
+}
+
+/// Where the content a revert found goes: one pending change for a person
+/// (T08-7), based on the generation the scan compared with, proposer
+/// `system`, tainted (T08 §4.9).
+pub trait DriftProposals: Send + Sync + 'static {
+    /// # Errors
+    /// The change could not be submitted.
+    fn propose(
+        &self,
+        base: GenerationId,
+        operations: Vec<WireOp>,
+    ) -> BoxFut<'_, Result<(), String>>;
+}
+
+/// T08-7's change service is not mounted in this build (#347 mounts it):
+/// what a revert found is only audited (`drift.reverted`, sizes, never
+/// content) and logged as not proposed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Unmounted;
+
+impl DriftProposals for Unmounted {
+    fn propose(
+        &self,
+        base: GenerationId,
+        operations: Vec<WireOp>,
+    ) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move {
+            Err(format!(
+                "{} operation(s) on generation {base} are not proposed: T08-7's change service \
+                 is not mounted in this build (#347)",
+                operations.len()
+            ))
+        })
+    }
+}
+
+/// A drift escalation in force (T08 §4.9): what could not be put back or
+/// was not looked at, since when. `GET /v2/health` is at most `degraded`
+/// while there is one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Escalation {
+    pub since: DateTime<Utc>,
+    /// Paths a revert or a removal could not put back, the view, or the
+    /// tree the kernel cannot walk.
+    pub unreverted: Vec<String>,
+    /// Where the last scan's budget ran out.
+    pub truncated: Vec<String>,
+}
+
+/// What a periodic pass asks of the loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// The interval.
+    Wait,
+    /// A truncated scan made progress: scan again at once.
+    Again,
+    /// Skill text waits to be left alone: scan again after this.
+    Coalesce(Duration),
+}
+
+/// One scan and what was done about it, before the skill text.
+struct Round {
+    generation: GenerationId,
+    view: Option<ViewDamage>,
+    view_repair: Option<Result<bool, String>>,
+    reverts: Reverts,
+    removed: Reverts,
+    free: Vec<String>,
+    truncated: Vec<String>,
+    unnamed: Vec<String>,
+    removable: BTreeSet<String>,
+}
+
+impl Round {
+    fn failed(&self) -> Vec<String> {
+        self.reverts
+            .failed
+            .iter()
+            .chain(&self.removed.failed)
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    fn progress(&self) -> bool {
+        !self.reverts.reverted.is_empty() || !self.removed.reverted.is_empty()
+    }
+
+    fn operations(&self) -> Vec<WireOp> {
+        self.reverts
+            .reverted
+            .iter()
+            .filter_map(Reverted::operation)
+            .collect()
+    }
+}
+
+/// The scan and its immediate actions (blocking): the view repaired,
+/// protected drift reverted, names that are not UTF-8 removed.
+fn round(store: &GenerationStore, layout: &ApplyLayout) -> Result<Round, ApplyError> {
+    let drift = apply::scan(store, layout)?;
+    let view_repair = drift
+        .view
+        .as_ref()
+        .map(|_| apply::repair_view(store, layout).map_err(|e| e.to_string()));
+    let reverts = if drift.protected.is_empty() {
+        Reverts::default()
+    } else {
+        apply::revert(store, layout, &drift.protected)?
+    };
+    let removed = if drift.unnamed_entries.is_empty() {
+        Reverts::default()
+    } else {
+        apply::remove_unnamed(store, layout, &drift.unnamed_entries)?
+    };
+    let removable = drift.unnamed_entries.iter().map(shown).collect();
+    Ok(Round {
+        generation: drift.generation,
+        view: drift.view,
+        view_repair,
+        reverts,
+        removed,
+        free: drift.free,
+        truncated: drift.truncated,
+        unnamed: drift.unnamed,
+        removable,
+    })
+}
+
+fn shown(entry: &UnnamedEntry) -> String {
+    format!("{}/{}", entry.parent, String::from_utf8_lossy(&entry.name))
+}
+
+/// What was found on a reverted path, for the audit: never content.
+fn found(found: &Found) -> Value {
+    match found {
+        Found::Absent => json!({"kind": "absent"}),
+        Found::File {
+            mode, size, links, ..
+        } => json!({"kind": "file", "mode": format!("{mode:o}"), "size": size, "links": links}),
+        Found::Link { target } => json!({"kind": "link", "target": target}),
+        Found::Directory => json!({"kind": "directory"}),
+        Found::Other => json!({"kind": "other"}),
+    }
+}
+
+/// `drift.adopted` for an adoption (T08 §4.9), as step 8 and #336's
+/// fallback record it.
+#[must_use]
+pub fn adopted_event(adopted: &Adopted, tainted: bool) -> AuditEvent {
+    let generation = adopted.applied.generation;
+    let mut event = AuditEvent::new(
+        "drift.adopted",
+        Principal::Kernel,
+        format!("generation {generation} takes in LISA's skill text"),
+    );
+    event.generation = Some(generation);
+    event.data = json!({
+        "generation": generation,
+        "previous": adopted.applied.previous,
+        "paths": adopted.paths,
+        "tainted": tainted,
+    });
+    event
+}
+
+/// The owners and groups of the LISA domain: the kernel's account, and
+/// the groups `andromeda-init` gave `kernel/` and `LISA_HOME` (as step 8's
+/// apply layout takes them).
+fn owners(paths: &Paths) -> Result<Owners, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let gid = |p: &Path| {
+        std::fs::metadata(p)
+            .map(|m| m.gid())
+            .map_err(|e| format!("{}: {e}", p.display()))
+    };
+    Ok(Owners {
+        kernel_uid: rustix::process::geteuid().as_raw(),
+        kernel_gid: gid(&paths.kernel_dir())?,
+        harness_gid: gid(&paths.lisa_home())?,
+    })
+}
+
+/// The kernel's drift handling: P2–P4 and the periodic scan.
+pub struct DriftGuard {
+    paths: Paths,
+    timing: Result<HookTiming, String>,
+    profile: HookProfile,
+    audit: AuditLog,
+    proposals: Arc<dyn DriftProposals>,
+    coalesce: Duration,
+    /// One pass at a time.
+    turn: tokio::sync::Mutex<()>,
+    escalation: StdMutex<Option<Escalation>>,
+    /// When skill text was first seen since the last scan without any.
+    first_free: StdMutex<Option<tokio::time::Instant>>,
+    /// Names that are not UTF-8 outside `skills/` already audited.
+    unnamed_seen: StdMutex<BTreeSet<String>>,
+}
+
+impl std::fmt::Debug for DriftGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DriftGuard")
+            .field("lisa_home", &self.paths.lisa_home())
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Why a blocking task did not finish.
+fn joined<T>(r: Result<T, tokio::task::JoinError>) -> Result<T, String> {
+    r.map_err(|e| format!("the drift task did not finish: {e}"))
+}
+
+impl DriftGuard {
+    /// `call_ttl_seconds` is `[approvals]`'s: the plugin's hook timings
+    /// derive from it (T11 §4.4.2). The hook profile is T11's default,
+    /// `minimal`, until the deployment configuration has `[lisa]
+    /// hook_profile` (T11 §12 item 8). What was reverted is proposed
+    /// through `proposals`.
+    #[must_use]
+    pub fn new(
+        paths: Paths,
+        audit: AuditLog,
+        call_ttl_seconds: u64,
+        proposals: Arc<dyn DriftProposals>,
+    ) -> Self {
+        Self {
+            paths,
+            timing: HookTiming::from_call_ttl(call_ttl_seconds).map_err(|e| e.to_string()),
+            profile: HookProfile::default(),
+            audit,
+            proposals,
+            coalesce: COALESCE,
+            turn: tokio::sync::Mutex::new(()),
+            escalation: StdMutex::new(None),
+            first_free: StdMutex::new(None),
+            unnamed_seen: StdMutex::new(BTreeSet::new()),
+        }
+    }
+
+    /// How long skill text must be left alone before it is adopted
+    /// (tests shorten [`COALESCE`]).
+    #[must_use]
+    pub fn with_coalesce(mut self, coalesce: Duration) -> Self {
+        self.coalesce = coalesce;
+        self
+    }
+
+    /// The escalation in force, if any.
+    #[must_use]
+    pub fn escalation(&self) -> Option<Escalation> {
+        lock(&self.escalation).clone()
+    }
+
+    fn escalate(&self, unreverted: Vec<String>, truncated: Vec<String>) {
+        let mut escalation = lock(&self.escalation);
+        let since = escalation.as_ref().map_or_else(Utc::now, |e| e.since);
+        tracing::error!(
+            ?unreverted,
+            ?truncated,
+            "drift the kernel could not put back or did not look at: escalated (T08 §4.9)"
+        );
+        *escalation = Some(Escalation {
+            since,
+            unreverted,
+            truncated,
+        });
+    }
+
+    fn clear(&self) {
+        if lock(&self.escalation).take().is_some() {
+            tracing::info!("the drift escalation is over: a scan looked at everything");
+        }
+    }
+
+    fn layout(&self) -> Result<(ApplyLayout, Owners), String> {
+        let owners = owners(&self.paths)?;
+        let layout = ApplyLayout::of(
+            &self.paths,
+            Groups {
+                kernel: owners.kernel_gid,
+                harness: owners.harness_gid,
+            },
+        );
+        Ok((layout, owners))
+    }
+
+    async fn record(&self, mut event: AuditEvent, generation: Option<GenerationId>) {
+        event.generation = generation;
+        if let Err(error) = self.audit.append(event, Durability::Sync, Utc::now()).await {
+            tracing::error!(%error, "a drift record could not be audited");
+        }
+    }
+
+    async fn reverted(&self, check: &str, generation: Option<GenerationId>, data: Value) {
+        let path = data
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("the view")
+            .to_owned();
+        let mut event = AuditEvent::new(
+            "drift.reverted",
+            Principal::Kernel,
+            format!("{check}: {path} put back"),
+        );
+        let mut data = data;
+        data["check"] = json!(check);
+        event.data = data;
+        self.record(event, generation).await;
+    }
+
+    /// The audit of one round: one `drift.reverted` for each path put back,
+    /// removed or failed, and for a view repaired; names that are not
+    /// UTF-8 and cannot be removed once each.
+    async fn record_round(&self, check: &str, r: &Round) {
+        let g = Some(r.generation);
+        if let (Some(view), Some(repair)) = (&r.view, &r.view_repair) {
+            let data = match repair {
+                Ok(_) => json!({"view": view.paths, "link": view.link}),
+                Err(e) => json!({"view": view.paths, "link": view.link, "failed": e}),
+            };
+            self.reverted(check, g, data).await;
+        }
+        for one in &r.reverts.reverted {
+            let data = json!({
+                "path": one.path, "found": found(&one.found), "restored": one.restored,
+                "metadata_only": one.metadata_only, "reason": one.reason,
+            });
+            self.reverted(check, g, data).await;
+        }
+        for one in &r.removed.reverted {
+            self.reverted(
+                check,
+                g,
+                json!({"path": one.path, "unnamed": true, "restored": false}),
+            )
+            .await;
+        }
+        for (path, error) in r.reverts.failed.iter().chain(&r.removed.failed) {
+            let data = json!({"path": path, "failed": error.to_string(), "code": error.code()});
+            self.reverted(check, g, data).await;
+        }
+        let new: Vec<String> = {
+            let mut seen = lock(&self.unnamed_seen);
+            r.unnamed
+                .iter()
+                .filter(|p| !r.removable.contains(*p) && seen.insert((*p).clone()))
+                .cloned()
+                .collect()
+        };
+        for path in new {
+            self.reverted(
+                check,
+                g,
+                json!({"path": path, "unnamed": true, "removable": false}),
+            )
+            .await;
+        }
+    }
+
+    /// What a revert found, proposed for a person (T08 §4.9).
+    async fn propose(&self, r: &Round) {
+        let operations = r.operations();
+        if operations.is_empty() {
+            return;
+        }
+        if let Err(error) = self.proposals.propose(r.generation, operations).await {
+            tracing::warn!(%error, "what a drift revert found is not proposed");
+        }
+    }
+
+    /// Take in `free` (skill text) as tainted: `drift.adopted`, recorded
+    /// before the adoption's journal is acknowledged (a crash in between is
+    /// caught up by step 8). The generation made, if any.
+    async fn adopt(&self, free: Vec<String>) -> Result<Option<GenerationId>, String> {
+        let (layout, _) = self.layout()?;
+        let store_dir = self.paths.generations_dir();
+        let (adopted, layout) = joined(
+            tokio::task::spawn_blocking(move || {
+                let store = GenerationStore::open(&store_dir).map_err(|e| e.to_string())?;
+                apply::adopt(&store, &layout, &free, ADOPTED_TAINTED, Utc::now())
+                    .map(|a| (a, layout))
+                    .map_err(|e| e.to_string())
+            })
+            .await,
+        )??;
+        let Some(adopted) = adopted else {
+            return Ok(None);
+        };
+        self.audit
+            .append(
+                adopted_event(&adopted, ADOPTED_TAINTED),
+                Durability::Sync,
+                Utc::now(),
+            )
+            .await
+            .map_err(|e| format!("drift.adopted could not be audited (the journal stays): {e}"))?;
+        let change = adopted.applied.change;
+        joined(
+            tokio::task::spawn_blocking(move || {
+                apply::acknowledge(&layout, &change).map_err(|e| e.to_string())
+            })
+            .await,
+        )??;
+        Ok(Some(adopted.applied.generation))
+    }
+
+    async fn scan_round(&self) -> Result<Round, ApplyError> {
+        let (layout, _) = self.layout().map_err(|e| ApplyError::Io {
+            path: self.paths.lisa_home(),
+            source: std::io::Error::other(e),
+        })?;
+        let store_dir = self.paths.generations_dir();
+        tokio::task::spawn_blocking(move || {
+            let store = GenerationStore::open(&store_dir)?;
+            round(&store, &layout)
+        })
+        .await
+        .map_err(|e| ApplyError::Io {
+            path: PathBuf::from("drift"),
+            source: std::io::Error::other(e.to_string()),
+        })?
+    }
+
+    /// T11 §4.2.4's P2–P4, before a start of `lisa` or a scheduled run.
+    ///
+    /// # Errors
+    /// Which check refused, and how (T11 §4.2.4): a wait, a counted
+    /// failure, or fatal; the detail names the check.
+    pub async fn before_lisa(&self) -> Result<(), RequestError> {
+        let _turn = self.turn.lock().await;
+        let owners = self.prepare().await?;
+        self.materialize(owners).await?;
+        self.p4().await
+    }
+
+    /// P2, and the fixed part of P3 (`.home/`, `config.env`, the kept
+    /// root files): `prepare_lisa_home`.
+    async fn prepare(&self) -> Result<Owners, RequestError> {
+        let (_, owners) = self
+            .layout()
+            .map_err(|e| RequestError::Fatal(format!("preflight P2: cannot read {e}")))?;
+        let home = self.paths.lisa_home();
+        let report = joined(
+            tokio::task::spawn_blocking(move || andromeda_lisa::prepare_lisa_home(&home, &owners))
+                .await,
+        )
+        .map_err(|e| RequestError::Refused(format!("preflight P2: {e}")))?
+        .map_err(|e| RequestError::Fatal(format!("preflight P2: {e}")))?;
+        if !report.repaired.is_empty() || !report.created.is_empty() {
+            tracing::info!(created = ?report.created, repaired = ?report.repaired, "preflight P2");
+        }
+        self.record_ring0(&report.reverted).await;
+        Ok(owners)
+    }
+
+    /// P3: the plugin (rendered from the installed templates) and the
+    /// system skills.
+    async fn materialize(&self, owners: Owners) -> Result<(), RequestError> {
+        let p3 = |e: String| RequestError::Fatal(format!("preflight P3: {e}"));
+        let timing = self.timing.clone().map_err(p3)?;
+        let paths = self.paths.clone();
+        let profile = self.profile;
+        let reverted = joined(
+            tokio::task::spawn_blocking(move || {
+                let templates = PluginTemplates::load(&paths.defaults_lisa_plugin())
+                    .map_err(|e| e.to_string())?;
+                let files = andromeda_lisa::render(
+                    &templates,
+                    profile,
+                    timing,
+                    &paths,
+                    env!("CARGO_PKG_VERSION"),
+                )
+                .map_err(|e| e.to_string())?;
+                let home = paths.lisa_home();
+                let plugin = andromeda_lisa::materialize(&home, &files, &owners)
+                    .map_err(|e| e.to_string())?;
+                let skills = andromeda_lisa::materialize_skills(&home, &owners)
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>([plugin.reverted, skills.reverted].concat())
+            })
+            .await,
+        )
+        .and_then(|r| r)
+        .map_err(p3)?;
+        self.record_ring0(&reverted).await;
+        Ok(())
+    }
+
+    /// `drift.reverted` for each Ring 0 entry P2 or P3 put back.
+    async fn record_ring0(&self, reverted: &[PathBuf]) {
+        let home = self.paths.lisa_home();
+        for path in reverted {
+            let shown = path
+                .strip_prefix(&home)
+                .unwrap_or(path)
+                .display()
+                .to_string();
+            self.reverted(
+                "P3",
+                None,
+                json!({"path": shown, "ring0": true, "restored": true}),
+            )
+            .await;
+        }
+    }
+
+    /// P4 (T08 §4.9): rounds while the scan is truncated and each made
+    /// progress, at most [`P4_ROUNDS`].
+    async fn p4(&self) -> Result<(), RequestError> {
+        let unreverted = |what: String| {
+            RequestError::Fatal(format!(
+                "preflight P4 ({DRIFT_UNREVERTED}): {what}; fix it with `andromeda rescue fix-perms`"
+            ))
+        };
+        for _ in 0..P4_ROUNDS {
+            let r = match self.scan_round().await {
+                Ok(r) => r,
+                Err(e) if e.code() == "recovery_pending" => {
+                    return Err(RequestError::Unavailable(format!(
+                        "preflight P4: {e}; waiting for it"
+                    )));
+                }
+                Err(e) if e.code() == "lisa_tree_unsafe" => {
+                    self.escalate(vec![e.to_string()], vec![]);
+                    return Err(unreverted(e.to_string()));
+                }
+                Err(e) => {
+                    return Err(RequestError::Refused(format!(
+                        "preflight P4: the drift check failed: {e}"
+                    )));
+                }
+            };
+            self.record_round("P4", &r).await;
+            self.propose(&r).await;
+            let failed = r.failed();
+            if !failed.is_empty() {
+                self.escalate(failed.clone(), r.truncated.clone());
+                return Err(unreverted(format!(
+                    "could not put back {}",
+                    failed.join(", ")
+                )));
+            }
+            if !r.free.is_empty()
+                && let Err(error) = self.adopt(r.free.clone()).await
+            {
+                tracing::warn!(%error, "LISA's skill text was not adopted before its start");
+            }
+            if r.truncated.is_empty() {
+                self.view_escalation(&r);
+                return Ok(());
+            }
+            if !r.progress() {
+                self.escalate(vec![], r.truncated.clone());
+                return Err(unreverted(format!(
+                    "the scan stops short of {} and puts nothing back",
+                    r.truncated.join(", ")
+                )));
+            }
+        }
+        Err(unreverted(format!(
+            "the scan is still truncated after {P4_ROUNDS} rounds"
+        )))
+    }
+
+    /// A clean scan ends the escalation, unless the view could not be
+    /// repaired.
+    fn view_escalation(&self, r: &Round) {
+        match &r.view_repair {
+            Some(Err(e)) => self.escalate(vec![format!("the view: {e}")], vec![]),
+            _ => self.clear(),
+        }
+    }
+
+    /// One periodic pass (T08 §4.9's timer).
+    pub async fn pass(&self) -> Next {
+        let _turn = self.turn.lock().await;
+        let r = match self.scan_round().await {
+            Ok(r) => r,
+            Err(e) if e.code() == "recovery_pending" => {
+                tracing::warn!(error = %e, "an apply's journal is pending: the drift scan waits");
+                return Next::Wait;
+            }
+            Err(e) if e.code() == "lisa_tree_unsafe" => {
+                // T08 §4.9: P2 keeps `skills/` and `plugins/` (a home not
+                // prepared yet has neither); P4 refuses `lisa` over it.
+                tracing::warn!(error = %e, "LISA's tree is not as P2 leaves it: the drift scan waits");
+                return Next::Wait;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the drift scan failed");
+                return Next::Wait;
+            }
+        };
+        self.record_round("scan", &r).await;
+        self.propose(&r).await;
+        let next = self.coalesced(&r).await;
+        let failed = r.failed();
+        if !failed.is_empty() || !r.truncated.is_empty() {
+            self.escalate(failed, r.truncated.clone());
+            if !r.truncated.is_empty() && r.progress() {
+                return Next::Again;
+            }
+            return next;
+        }
+        self.view_escalation(&r);
+        next
+    }
+
+    /// Skill text: adopted once it has been left alone [`COALESCE`]; until
+    /// then the next scan comes when that is up.
+    async fn coalesced(&self, r: &Round) -> Next {
+        if r.free.is_empty() {
+            *lock(&self.first_free) = None;
+            return Next::Wait;
+        }
+        let now = tokio::time::Instant::now();
+        let first = *lock(&self.first_free).get_or_insert(now);
+        let waited = now.duration_since(first);
+        if waited < self.coalesce {
+            return Next::Coalesce(self.coalesce.saturating_sub(waited));
+        }
+        *lock(&self.first_free) = None;
+        match self.adopt(r.free.clone()).await {
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "LISA's skill text was not adopted"),
+        }
+        Next::Wait
+    }
+
+    /// Scan every `interval` until `shutdown` turns true, the first at once.
+    #[must_use = "the scan runs until the shutdown; abort it to stop it sooner"]
+    pub fn watch(
+        self: Arc<Self>,
+        interval: Duration,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut wait = Duration::ZERO;
+            loop {
+                if *shutdown.borrow() {
+                    return;
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    _ = shutdown.changed() => continue,
+                }
+                wait = match self.pass().await {
+                    Next::Wait => interval,
+                    Next::Again => Duration::ZERO,
+                    Next::Coalesce(left) => left.min(interval),
+                };
+            }
+        })
+    }
+}
+
+/// The preflight `andromedad` runs before each start of `lisa` and each
+/// scheduled run: P1 (`installed`, `start::InstalledLisa` in production),
+/// then P2–P4 ([`DriftGuard::before_lisa`]).
+pub struct KernelPreflight {
+    pub installed: Arc<dyn crate::start::LisaPreflight>,
+    pub home: Arc<DriftGuard>,
+}
+
+impl crate::start::LisaPreflight for KernelPreflight {
+    /// P1–P4 as one reason (what a scheduled run is skipped with).
+    fn check(&self, paths: &Paths) -> BoxFut<'_, Result<(), String>> {
+        let paths = paths.clone();
+        Box::pin(async move {
+            self.before_start(&paths)
+                .await
+                .map_err(|e| crate::start::reason(&e).to_owned())
+        })
+    }
+
+    fn before_start(&self, paths: &Paths) -> BoxFut<'_, Result<(), RequestError>> {
+        let paths = paths.clone();
+        Box::pin(async move {
+            self.installed
+                .check(&paths)
+                .await
+                .map_err(RequestError::Fatal)?;
+            self.home.before_lisa().await
+        })
+    }
+}

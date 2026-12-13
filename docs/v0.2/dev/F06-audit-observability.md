@@ -70,6 +70,7 @@
   "posture": {"kind": "disposable", "boundary": "container", "principal_separation": "full",
               "egress_control": "enforced", "degraded_count": 0, "digest": "a03c…"},
   "executor": {"open": true},
+  "drift": {"escalated": false, "since": null, "unreverted": 0, "truncated": 0},
   "audit": {"tail_seq": 48239, "tail_hash": "c1d9…", "writable": true},
   "disk": {"home_free_bytes": 44236001280, "home_total_bytes": 64424509440}
 }
@@ -77,7 +78,7 @@
 
 - `image` 取自 `/usr/lib/andromeda/image.json`（T12 §4.6），启动时读一次；文件不存在（开发环境）时为 `null`。
 - `status` 取第一个成立的：`stopped`（紧急停止）→ `audit_unwritable`（T03 写者处于失败态）→ `safe_mode`（F07 §5.1 的标记存在）→
-  `degraded`（姿态有降级原因、特权助手断开、执行器服务没有打开（`executor.open = false`，T06-10）、或任一非关键服务 `failed`）→ `ok`。
+  `degraded`（姿态有降级原因、特权助手断开、执行器服务没有打开（`executor.open = false`，T06-10）、漂移升级（`drift.escalated`：还原失败、扫描截断等，T08 §4.9、T04 §4.6）、或任一非关键服务 `failed`）→ `ok`。
 - `audit.tail_seq`、`audit.tail_hash` 是内存中的链尾（T03 `AuditLog::tail`），供在线校验对比（§3.5）。
 
 ### 3.3 `GET /v2/services`

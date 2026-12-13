@@ -9,8 +9,10 @@
 //! of every start of `lisa`: a new token, the previous one revoked
 //! (`gateway::LisaTokens`, step 13's `LisaEnvSource`). [`Booted::serve`]
 //! runs step 12, serves the gateway, runs step 13 (the supervisor,
-//! [`Booted::start_services`], spawning through the helper link), keeps
-//! the helper link and the posture current, and shuts down. Every refusal
+//! [`Booted::start_services`], spawning through the helper link; each
+//! start of `lisa` after T11 §4.2.4's P1–P4, P2–P4 being T04-11's
+//! [`crate::drift`]), scans for drift (T08 §4.9), keeps the helper link
+//! and the posture current, and shuts down. Every refusal
 //! is a [`StartupFailure`] in the F07 §3.5 shape, also written to
 //! `logs/startup-failure.json` once the layout is known. There is no path
 //! that continues in a weaker configuration.
@@ -180,9 +182,16 @@ pub struct Booted {
     /// Step 10: the model gateway and the egress proxy on `[listen]
     /// gateway`, bound by [`boot`] and served by [`Booted::serve`].
     pub model_gateway: crate::gateway::ModelGateway,
-    /// T11 §4.2.4's checks before each start of `lisa` (P1; tests that
-    /// have no LISA installed put their own).
+    /// T11 §4.2.4's checks before each start of `lisa`: P1, then P2–P4
+    /// through [`Booted::drift`] (`drift::KernelPreflight`; tests that have
+    /// no LISA installed put their own).
     pub lisa_preflight: Arc<dyn crate::start::LisaPreflight>,
+    /// T04-11: LISA's preflight P2–P4 and the drift scan while serving
+    /// (T08 §4.9, T11 §4.2.4).
+    pub drift: Arc<crate::drift::DriftGuard>,
+    /// `[drift] scan_interval_seconds` of the generation in force at the
+    /// start (the reload after an activation is T04-11 part 2's).
+    pub drift_interval: Duration,
     /// What each of step 13's spawns hid (T06 §4.14).
     pub hidden_at_spawn: Arc<crate::start::HiddenAtSpawn>,
     /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
@@ -471,6 +480,13 @@ async fn boot_locked(
             (None, None)
         }
     };
+    // T04-11: P2–P4 before each start of `lisa`, and the drift scan.
+    let drift = Arc::new(crate::drift::DriftGuard::new(
+        paths.clone(),
+        storage.audit.clone(),
+        config.approvals.call_ttl_seconds,
+        Arc::new(crate::drift::Unmounted),
+    ));
     Ok(Booted {
         paths: paths.clone(),
         config,
@@ -508,7 +524,12 @@ async fn boot_locked(
             runs: Arc::clone(&model_gateway.lisa) as Arc<dyn crate::gateway::RunEnvSource>,
         },
         model_gateway,
-        lisa_preflight: Arc::new(crate::start::InstalledLisa),
+        lisa_preflight: Arc::new(crate::drift::KernelPreflight {
+            installed: Arc::new(crate::start::InstalledLisa),
+            home: Arc::clone(&drift),
+        }),
+        drift_interval: crate::drift::interval(paths),
+        drift,
         hidden_at_spawn: Arc::default(),
         supervisor: None,
         generation,
@@ -1606,6 +1627,8 @@ struct HealthState {
     /// Whether the executor service opened (T06-10): one that did not is
     /// its own reason in the health body (#349 review).
     executor_open: bool,
+    /// A drift escalation (T08 §4.9) makes the status at most `degraded`.
+    drift: Arc<crate::drift::DriftGuard>,
 }
 
 /// The posture in force as `GET /v2/health` summarizes it (F06 §3.2).
@@ -1628,6 +1651,7 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
     let stopped = stop.stopped;
     let writable = s.writer.failure().is_none();
     let safe_mode = s.safe_mode.health();
+    let drift = s.drift.escalation();
     // F06 §3.2: the first that holds.
     let status = if stopped {
         "stopped"
@@ -1637,11 +1661,12 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
         "safe_mode"
     } else {
         // At most `degraded` while a startup step is not run
-        // (`PENDING_STEPS`, also listed in `daemon.started`) or the
-        // executor service did not open (#349 review).
+        // (`PENDING_STEPS`, also listed in `daemon.started`), the
+        // executor service did not open (#349 review), or drift is
+        // escalated (T08 §4.9).
         #[allow(clippy::const_is_empty)] // empty once every step runs
         let pending = !PENDING_STEPS.is_empty();
-        if pending || !s.executor_open {
+        if pending || !s.executor_open || drift.is_some() {
             "degraded"
         } else {
             "ok"
@@ -1668,6 +1693,13 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
         "approvals": null,
         "posture": posture_summary(&s.context),
         "executor": {"open": s.executor_open},
+        // Counts only: the body is the same for every principal (F06 §3.2).
+        "drift": {
+            "escalated": drift.is_some(),
+            "since": drift.as_ref().map(|d| d.since),
+            "unreverted": drift.as_ref().map_or(0, |d| d.unreverted.len()),
+            "truncated": drift.as_ref().map_or(0, |d| d.truncated.len()),
+        },
         "audit": {"tail_seq": tail.as_ref().map(|t| t.seq), "tail_hash": tail.map(|t| t.hash),
                   "writable": writable},
         "disk": null,
@@ -1714,6 +1746,7 @@ impl Booted {
             writer: self.writer.clone(),
             safe_mode: self.safe_mode.clone(),
             executor_open: self.executor.is_some(),
+            drift: Arc::clone(&self.drift),
             volume_schema: match &self.volume {
                 VolumeStatus::Initialized { version } | VolumeStatus::Current { version } => {
                     *version
@@ -1870,6 +1903,8 @@ impl Booted {
         // Step 13, once the control socket is bound (LISA connects to it).
         self.start_services();
         let (tx, rx) = tokio::sync::watch::channel(false);
+        // T04-11: the drift scan while serving (T08 §4.9).
+        let drift = Arc::clone(&self.drift).watch(self.drift_interval, rx.clone());
         let mut servers = tokio::task::JoinSet::new();
         for (kind, path, listener) in bound {
             let router = self.router(kind, &guard);
@@ -1905,6 +1940,9 @@ impl Booted {
         tracing::info!("shutting down");
         settling.stopped();
         let _ = tx.send(true);
+        // A pass in progress is not waited for: an adoption it leaves
+        // unacknowledged is caught up by the next start's step 8.
+        drift.abort();
         // The gateway stops accepting with the control sockets, at once;
         // its requests in flight run on while the services stop.
         if let Some(gateway) = gateway {
