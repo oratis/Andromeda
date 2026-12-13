@@ -67,7 +67,7 @@ fn call(n: u32, effect: &str, audit_seq: u64) -> SessionRec {
             ChargeRec { grant: Some(grant_id(1).parse().unwrap()), usage: uses(1) },
             ChargeRec { grant: None, usage: uses(1) },
         ],
-        newly_confirmed: vec![grant_id(1).parse().unwrap()],
+        newly_confirmed: vec![grant_key(1, "/workspace/a")],
         decision: serde_json::from_value(json!({"call":call_id(n),"effect":effect,
             "risk":"l1_sandboxed","reasons":[],"approval":null,"constraints":null,"audit_seq":audit_seq}))
         .unwrap(),
@@ -122,8 +122,27 @@ fn resigned(audit_seq: u64) -> SessionRec {
             from: grant_id(1).parse().unwrap(),
             to: grant_id(2).parse().unwrap(),
         }],
+        kept_rules: vec!["mode_ask_mutating".into()],
         audit_seq,
     }))
+}
+
+/// A confirmation under grant `n` (T02 §9 item 12).
+fn grant_key(n: u32, path: &str) -> andromeda_policy::ConfirmKey {
+    andromeda_policy::ConfirmKey {
+        origin: andromeda_policy::ConfirmOrigin::Grant(grant_id(n).parse().unwrap()),
+        kind: "write_file".into(),
+        target: path.into(),
+    }
+}
+
+/// A confirmation under rule `id`.
+fn rule_key(id: &str, path: &str) -> andromeda_policy::ConfirmKey {
+    andromeda_policy::ConfirmKey {
+        origin: andromeda_policy::ConfirmOrigin::Rule(id.into()),
+        kind: "write_file".into(),
+        target: path.into(),
+    }
 }
 
 fn closed(audit_seq: u64) -> SessionRec {
@@ -270,7 +289,7 @@ fn every_record_folds_into_the_state() {
     // The carry moved the grant's usage and confirmation to the new grant.
     let new_grant = grant_id(2).parse().unwrap();
     assert_eq!(state.grant_usage.get(&new_grant), Some(&uses(1)));
-    assert!(state.confirmed.contains(&new_grant));
+    assert!(state.confirmed.contains(&grant_key(2, "/workspace/a")));
     assert!(state.taint.is_tainted());
     assert_eq!(
         state.envelope.id.to_string(),
@@ -951,15 +970,17 @@ fn confirming(n: u32, grant: u32, audit_seq: u64) -> SessionRec {
     let SessionRec::Call(mut c) = call(n, "allow", audit_seq) else {
         unreachable!()
     };
-    c.newly_confirmed = vec![grant_id(grant).parse().unwrap()];
+    c.newly_confirmed = vec![grant_key(grant, "/workspace/a")];
     SessionRec::Call(c)
 }
 
-/// A re-issue moves each confirmation to the new grant and keeps every
-/// other confirmation; a carry from an unconfirmed grant confirms nothing.
+/// A re-issue moves each grant's confirmations to the new grant and keeps
+/// the other grants'; a carry from an unconfirmed grant confirms nothing.
+/// A rule's confirmations stay only for the rules it keeps (T02 §9 item
+/// 12: a rule changed by the new generation asks again).
 #[test]
 fn usage_carry_never_drops_a_confirmation() {
-    let carry = |pairs: &[(u32, u32)]| {
+    let carry = |pairs: &[(u32, u32)], kept: &[&str]| {
         SessionRec::Resigned(Box::new(ResignedRec {
             reason: ResignReason::Generation,
             envelope: serde_json::from_value(envelope(SESSION, 2)).unwrap(),
@@ -970,18 +991,37 @@ fn usage_carry_never_drops_a_confirmation() {
                     to: grant_id(*to).parse().unwrap(),
                 })
                 .collect(),
+            kept_rules: kept.iter().map(|r| (*r).to_owned()).collect(),
             audit_seq: 4,
         }))
+    };
+    let by_rules = |n: u32, audit_seq: u64| {
+        let SessionRec::Call(mut c) = call(n, "allow", audit_seq) else {
+            unreachable!()
+        };
+        c.newly_confirmed = vec![
+            rule_key("mode_ask_mutating", "/workspace/a"),
+            rule_key("git_hooks", "/workspace/.git/hooks/x"),
+        ];
+        SessionRec::Call(c)
     };
     let state = fold(vec![
         opened(SESSION, None, 1),
         confirming(1, 1, 2),
         confirming(2, 5, 3),
-        carry(&[(1, 2), (3, 4)]),
+        by_rules(3, 4),
+        carry(&[(1, 2), (3, 4)], &["mode_ask_mutating"]),
     ])
     .unwrap();
-    let confirmed: Vec<String> = state.confirmed.iter().map(ToString::to_string).collect();
-    assert_eq!(confirmed, [grant_id(2), grant_id(5)]);
+    let confirmed: Vec<_> = state.confirmed.iter().cloned().collect();
+    assert_eq!(
+        confirmed,
+        [
+            grant_key(2, "/workspace/a"),
+            grant_key(5, "/workspace/a"),
+            rule_key("mode_ask_mutating", "/workspace/a"),
+        ]
+    );
 }
 
 /// Minor 5: the six records, a line and a checkpoint keep their documented
@@ -1035,7 +1075,9 @@ async fn records_lines_and_checkpoints_are_golden() {
             json!({"type":"call","tool":"bash","request_digest":format!("{:064x}", 1),
                    "input_digest":"e".repeat(64),"durability":"batched",
                    "charges":[{"grant":grant_id(1),"usage":uses_json(1)},{"grant":null,"usage":uses_json(1)}],
-                   "newly_confirmed":[grant_id(1)],"decision":decision,"execute":null}),
+                   "newly_confirmed":[{"origin":{"grant":grant_id(1)},"kind":"write_file",
+                                       "target":"/workspace/a"}],
+                   "decision":decision,"execute":null}),
         ),
         (
             outcome(1, 3),
@@ -1061,7 +1103,8 @@ async fn records_lines_and_checkpoints_are_golden() {
         (
             resigned(5),
             json!({"type":"resigned","reason":"generation","envelope":env2,
-                   "usage_carry":[{"from":grant_id(1),"to":grant_id(2)}],"audit_seq":5}),
+                   "usage_carry":[{"from":grant_id(1),"to":grant_id(2)}],
+                   "kept_rules":["mode_ask_mutating"],"audit_seq":5}),
         ),
         (
             closed(6),

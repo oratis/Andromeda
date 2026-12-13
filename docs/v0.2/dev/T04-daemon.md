@@ -199,7 +199,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
 `andromedad --config <文件>`（不带 `--check`）执行第 1–7、9、10、12 步、第 8 步的激活当前代际（及读它的预算）、会话服务、第 11 步（每次拉起 `lisa` 之前）、第 13、14 步与关闭。
 第 7 步（连接特权助手取握手、判定并记录姿态，T07 §4.8）放在会话服务之后，因为姿态要放进会话服务判定所用的内核上下文；
 它的输出是 `Booted.helper`（`HelperLink`：当前的助手控制连接，断开与重连时更新，`connected()` 是就绪信号）、`Booted.posture`（`PostureState`，`changes()` 给出每次生效的姿态）和内核上下文里的姿态与摘要，见 [`posture.rs`](../../../crates/andromeda-daemon/src/posture.rs)。
-其余步骤（第 8 步的其余部分）在 `daemon.started.data.pending_steps` 里列出（`[8]`），`GET /v2/health` 的 `status` 至多为 `degraded`（执行器服务还没接入）。
+其余步骤（第 8 步的其余部分）在 `daemon.started.data.pending_steps` 里列出（`[8]`），`GET /v2/health` 的 `status` 至多为 `degraded`（执行器服务还没接入，`/v2/exec` 仍答 `sandbox_unavailable`）。
 待做部分的负责方（协调方，2026-12-06）：第 8 步的其余部分（启动计数、回退、恢复、出厂层更新）Track B 的 T08 系列。
 第 7 步交给第 13 步的是 Track B 的助手链接（`posture::HelperLink`，会重连；第 13 步每次派生都从它取当时的客户端），
 第 10–11 步交的是 [`gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `GatewayStart`，由 `LisaTokens`（`LisaEnvSource`）填（`NoGateway` 只留给测试）。
@@ -594,7 +594,10 @@ Stopped ──start──► Starting ──ready──► Ready
   `crash_loop_max_restarts` 次后再失败即 `Failed`。`critical` 的服务此时先在自己的任务里运行 `Supervisor::start` 的 `on_critical`（`OnCritical`，安全模式的第 1 步：写标记），再写这一条带 `safe_mode: true` 的 `service.exited`，然后经 `critical_failures()` 通知（`CriticalFailure`：服务、窗口内重启次数、窗口秒数、最后一次退出、原因；安全模式见下面 T04-12 的现状）；操作员 `restart` 从 `Failed` 以新的窗口重来。
   助手的拒绝保留错误码：`blocked`（紧急停止冻结了账户）让服务停在 `Stopped` 并写明原因，不算崩溃、不通知安全模式，`restart`（恢复，T04-8）后再启动；
   `too_many_spawns` 与助手连不上按最长的退避重试，不计入崩溃窗口；其他拒绝算失败。
-  停止：清单的停止信号，等 `grace_seconds`，再 `KILL`，最多再等 5 秒。`stop_all` 按启动顺序的逆序逐个停止。派生被拒或连接断开按失败处理。
+  停止：清单的停止信号，等 `grace_seconds`，再 `KILL`，最多再等 5 秒。守护进程关闭时 `shutdown` 按启动顺序的逆序逐个停止，排在别人之后的服务不会在自己的宽限期里失去它；总共至多 15 秒（`SERVICES_SHUTDOWN`；init 在 TERM 后只给 30 秒，T12 §4.6，之后还要写 `daemon.stopping`），超时后其余服务同时收到停止、不再等待，守护进程退出时由助手按 `on_disconnect = kill` 杀掉剩下的；
+  紧急停止的 `stop_all` 同时停全部服务（§4.9），所以期间可能失去依赖，那时一切都在停（#320 复审）。派生被拒或连接断开按失败处理。
+  紧急停止生效期间（内核的停止标志置位，`ServiceRequests::stopping`）结束的运行算停止造成的，不算崩溃：审计 `next: "stopped"`，登记 `stopped`（`STOPPED_DETAIL`），恢复时重新拉起
+  （`supervisor::resumable`）。停止的 `kill_all{tool}` 在停服务之前，也会结束生成的 tool 服务；算作崩溃的话，到了上限的服务会转为 `failed`，关键服务还会让紧急停止把系统带进安全模式（#320 复审）。
 - **日志**：输出写 `logs/<名称>.log`（0640），超过 10 MiB 轮转为 `.1`…`.5`；写不进去只告警，不影响服务。
 - **审计**：每次启动成功（`execve`）写 `service.started{pid}`，同一次运行结束时恰好一条 `service.exited{code, signal, oom_kill, ready, next}`
   （`next` 为 `stopped`、`restart`、`failed`）；从未启动的尝试不写 `exited`，只在重试时写 `service.restarted{reason, backoff_ms, restarts_in_window}`，
@@ -800,7 +803,9 @@ impl ApprovalBroker {
 - **第二部分**：`/v2/approvals` 的四个端点（列表与详情的长轮询、各主体的可见范围、决定与撤销）、F04 §6.2.2 的来源检查、`details` 的完整内容（判定原因文本、污点来源）、
   变更类事项（随 T08-7）、把关闭会话的钩子与 `maintain` 的定时过期接进 `andromedad`。
   评审 #238 记下留给第二部分的：`cancel` 带主体、`Decide.stopped` 改由 broker 自己读、`generation_changed` 与 `posture_changed` 两种取消原因、
-  停机期间关闭的会话在启动时补取消、`approval.requested` 的 `taint_kinds` 与内核渲染的摘要、`confirms_session_grants`、文件同步移出异步运行时、按会话隔离可见性的测试。
+  停机期间关闭的会话在启动时补取消、`approval.requested` 的 `taint_kinds` 与内核渲染的摘要、文件同步移出异步运行时、按会话隔离可见性的测试。
+  `details.confirms_for_session`（F04 §3.3）已随 #254 做好：取自 `ApprovalRequest.confirms`，即 T02 §9 第 12 条的确认键经 `ConfirmKey::describe` 写成的文字，
+  没有时为空数组（`the_item_names_what_it_confirms_for_the_session`）。
   测试：[`tests/approvals.rs`](../../../crates/andromeda-daemon/tests/approvals.rs)。
 
 ### 4.9 紧急停止
@@ -856,8 +861,8 @@ impl ApprovalBroker {
 - **接线**：`StopHooks` 有五个钩子：`gateway(stopped)`、`kill_agents`、`stop_services`（监督器）、`kill_harness`、`resume`（`unblock` 与第 13、14 步）。
   第 13 步建好监督器后装上生产实现 `start::KernelStopHooks`（§4.3 第 13 步）。经助手的部分随第 7 步的链接：
   代理的执行以 tool 账户运行（00 §2.2），所以 `kill_agents` 是 `kill_all{tool, block_new}`，`kill_harness` 是 `kill_all{harness}`，恢复时先 `unblock{tool}`。
-  网关的开关随第 10–11 步接上。
-  **在接上之前，T04-8 不算完成**：T04 §8 的“停止后不剩 `agent` 进程、恢复后服务回来”与 F07-A16 都还达不到。
+  `kill_agents` 结束的 tool 服务不算崩溃（§4.6），`stop_services` 记下它们，恢复时拉起。
+  **还没接上的只剩网关的开关**（#315，第 10–11 步）：在它之前 T04-8 不算完成，F07-A16 的“停止期间没有模型请求”还达不到。
   在动作发生的那一刻检查标志的还有：执行与 apt（目前只在准备时检查一次，之后靠助手的派生冻结，所以依赖 `kill_agents` 成功），
   以及审批的决定与使用、变更的应用、调度器，它们合入时各自接上。
 - **阻塞 I/O**：标志文件的写、改名与目录 fsync 在 `spawn_blocking` 里执行。

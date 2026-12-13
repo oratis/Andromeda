@@ -358,6 +358,14 @@ pub trait ServiceRequests: Send + Sync + 'static {
     fn ended(&self, _service: &ServiceManifest) -> BoxFut<'_, ()> {
         Box::pin(async {})
     }
+
+    /// Whether an emergency stop is in force now (T04 §4.9): an attempt
+    /// that ends meanwhile is the stop's doing, not a crash. Its
+    /// `kill_all{tool}` comes before the services are stopped, and it
+    /// reaches the generation's tool services too (#320 re-review).
+    fn stopping(&self) -> bool {
+        false
+    }
 }
 
 /// Why step 13 registers a service without starting it.
@@ -376,8 +384,27 @@ pub const HELD_DETAIL: &str = "held by safe mode: an operator's restart starts i
 /// How [`ServiceStatus::detail`] begins while a service waits for one it
 /// comes `after` (its state is `stopped` meanwhile).
 pub const WAITING_PREFIX: &str = "waiting for ";
-/// [`ServiceStatus::detail`] of a service parked by an emergency stop.
+/// [`ServiceStatus::detail`] of a service parked by an emergency stop, or
+/// one whose attempt ended while a stop was in force.
 pub const STOPPED_DETAIL: &str = "an emergency stop is in force";
+/// How [`ServiceStatus::detail`] begins for a service the helper would not
+/// spawn because a `kill_all` blocked its account.
+pub const BLOCKED_PREFIX: &str = "blocked by an emergency stop: ";
+
+/// Whether an emergency stop's resume starts `status`'s service again: it
+/// runs or would run. Not when it failed; when stopped, only if it waits
+/// for a service it comes after (#314 re-review), or an emergency stop
+/// ended or blocked it (#320 re-review).
+#[must_use]
+pub fn resumable(status: &ServiceStatus) -> bool {
+    match status.state {
+        ServiceState::Failed => false,
+        ServiceState::Stopped => status.detail.as_deref().is_some_and(|d| {
+            d.starts_with(WAITING_PREFIX) || d == STOPPED_DETAIL || d.starts_with(BLOCKED_PREFIX)
+        }),
+        _ => true,
+    }
+}
 
 /// The plain request of T06 §4.3.4 for a service: `kind = service`,
 /// `label = service:<name>`, the manifest's program, arguments, directory
@@ -799,12 +826,12 @@ impl Supervisor {
         Some(ServiceState::Starting)
     }
 
-    /// Stop every service, in reverse start order, each with its own stop
-    /// signal and grace period.
+    /// Stop every service at once, each with its own stop signal and grace
+    /// period: the emergency stop's (T04 §4.9). The slowest bounds the
+    /// whole, not their sum (#314 re-review: the stop hook has 60 s, and
+    /// `lisa`, started first, used to stop last). The daemon's own shutdown
+    /// keeps the order ([`Supervisor::shutdown`]).
     pub async fn stop_all(&self) {
-        // All at once, each with its own signal and grace: the slowest
-        // bounds the whole, not their sum (#314 re-review: the stop hook
-        // has 60 s, and `lisa`, started first, used to stop last).
         let mut stopping: Vec<oneshot::Receiver<()>> = Vec::new();
         for name in self.shared.order.iter().rev() {
             if let Some(tx) = self.shared.commands.get(name) {
@@ -817,6 +844,41 @@ impl Supervisor {
         for done in stopping {
             let _ = done.await;
         }
+    }
+
+    /// Stop every service in reverse start order, one after the other, each
+    /// with its own stop signal and grace period: the daemon's shutdown
+    /// (T04 §4.6). A service that comes `after` another does not lose it
+    /// during its own grace (#320 re-review).
+    ///
+    /// Within `limit` in all, since the sum of the graces can exceed what
+    /// init gives the daemon (T12 §4.6: 30 s after TERM, and
+    /// `daemon.stopping` comes after this). Past it, the services not yet
+    /// stopped are all asked at once and not waited for: when the daemon
+    /// exits, the helper kills what is left (their `on_disconnect` is
+    /// `kill`). Returns whether every service stopped in time.
+    pub async fn shutdown(&self, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        let order: Vec<&String> = self.shared.order.iter().rev().collect();
+        for (i, name) in order.iter().enumerate() {
+            let Some(tx) = self.shared.commands.get(*name) else {
+                continue;
+            };
+            let (ack, done) = oneshot::channel();
+            if tx.send(Command::Stop(ack)).await.is_err() {
+                continue;
+            }
+            if tokio::time::timeout_at(deadline, done).await.is_err() {
+                for rest in &order[i + 1..] {
+                    if let Some(tx) = self.shared.commands.get(*rest) {
+                        let (ack, _) = oneshot::channel();
+                        let _ = tx.try_send(Command::Stop(ack));
+                    }
+                }
+                return false;
+            }
+        }
+        true
     }
 
     /// A parked service that safe mode holds now: listed `failed` with
@@ -1266,6 +1328,10 @@ impl Service {
     /// `service.exited` for a run that started.
     async fn after(&mut self, end: End, window: &mut VecDeque<Instant>, step: &mut usize) -> Next {
         self.requests.ended(&self.spec).await;
+        let end = match self.stops(end) {
+            Ok(end) => end,
+            Err(ran) => return self.ended_by_stop(ran.as_ref()).await,
+        };
         let (ran, reason) = match end {
             End::Fatal(reason) => return self.fatal(reason).await,
             End::Stopped { ran, ack } => {
@@ -1309,7 +1375,7 @@ impl Service {
                 // An emergency stop froze the account: not a crash. Resume
                 // (T04-8) or an operator restart starts it again.
                 self.set(ServiceState::Stopped, |s| {
-                    s.detail = Some(format!("blocked by an emergency stop: {message}"));
+                    s.detail = Some(format!("{BLOCKED_PREFIX}{message}"));
                 });
                 return Next::Park;
             }
@@ -1357,7 +1423,45 @@ impl Service {
                 (Some(ran), how)
             }
         };
+        if self.requests.stopping() {
+            return self.ended_by_stop(ran.as_ref()).await;
+        }
         self.counted_failure(ran, reason, window, step).await
+    }
+
+    /// `end` itself when no emergency stop is in force; otherwise, for an
+    /// exit or a failure, the run it ended: that is the stop's, whatever the
+    /// restart policy would make of it (#320 re-review: a `never` service
+    /// took the `done` branch, parked without the stop's detail, and the
+    /// resume left it stopped).
+    fn stops(&self, end: End) -> Result<End, Option<Ran>> {
+        if !self.requests.stopping() {
+            return Ok(end);
+        }
+        match end {
+            End::Exited(ran) | End::NotReady(ran) => Err(Some(ran)),
+            End::Failed { ran, .. } => Err(ran),
+            other => Ok(other),
+        }
+    }
+
+    /// An attempt that ended while an emergency stop is in force: the
+    /// stop's doing (its `kill_all{tool}` reaches the generation's tool
+    /// services before it stops them), not a crash. Audited `stopped` and
+    /// parked for the resume ([`resumable`]; #320 re-review: counted, it
+    /// could fail a service at its limit and put the kernel in safe mode).
+    async fn ended_by_stop(&self, ran: Option<&Ran>) -> Next {
+        if let Some(r) = ran
+            && self.exited(r, "stopped").await.is_err()
+        {
+            return self.audit_down();
+        }
+        self.set(ServiceState::Stopped, |s| {
+            s.pid = None;
+            s.next_restart_in_ms = None;
+            s.detail = Some(STOPPED_DETAIL.into());
+        });
+        Next::Park
     }
 
     /// A failure that counts toward the crash loop: back off and retry, or

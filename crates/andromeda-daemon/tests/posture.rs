@@ -40,8 +40,8 @@ fn determined(f: &Fixture) -> Vec<Value> {
 }
 
 /// Startup records the posture (no helper here: no sandbox) and puts it in
-/// the kernel context; `GET /v2/posture` shows it to every principal, the
-/// report only to the operator.
+/// the kernel context; `GET /v2/posture` shows it to every principal let
+/// in, the report only to the operator.
 #[tokio::test]
 async fn startup_determines_the_posture_and_serves_it_by_principal() {
     let f = fixture!();
@@ -286,10 +286,17 @@ enum Cmd {
 }
 
 /// A privileged helper that speaks just enough of the protocol: the
-/// handshake, `pong`, `capabilities_changed`, and closing.
-fn fake_helper(socket: &Path) -> tokio::sync::mpsc::UnboundedSender<Cmd> {
+/// handshake, `pong`, `capabilities_changed`, and closing. The receiver
+/// hears of each connection that ended, from either side.
+fn fake_helper(
+    socket: &Path,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<Cmd>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
     let listener = tokio::net::UnixListener::bind(socket).unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
+    let (ended_tx, ended) = tokio::sync::mpsc::unbounded_channel::<()>();
     tokio::spawn(async move {
         let send = |message: &HelperMessage| {
             message
@@ -304,24 +311,29 @@ fn fake_helper(socket: &Path) -> tokio::sync::mpsc::UnboundedSender<Cmd> {
             let mut decoder = FrameDecoder::new(Direction::ToHelper);
             let mut buf = vec![0_u8; 65536];
             let mut greeted = false;
-            loop {
+            // A write the client no longer reads (it dropped the
+            // connection) ends the connection, as a closed read does.
+            'connection: loop {
                 tokio::select! {
                     n = stream.read(&mut buf) => {
                         let Ok(n) = n else { break };
                         if n == 0 { break; }
                         decoder.push(&buf[..n]);
                         while let Ok(Some(Frame::Control(text))) = decoder.next_frame() {
-                            match ClientMessage::decode(&text) {
+                            let reply = match ClientMessage::decode(&text) {
                                 Ok(ClientMessage::Hello(_)) if !greeted => {
                                     greeted = true;
                                     let mut hello = hello_ok();
                                     hello.capabilities = Some(Box::new(caps.clone()));
-                                    stream.write_all(&send(&HelperMessage::HelloOk(hello))).await.unwrap();
+                                    Some(send(&HelperMessage::HelloOk(hello)))
                                 }
-                                Ok(ClientMessage::Ping {}) => {
-                                    stream.write_all(&send(&HelperMessage::Pong {})).await.unwrap();
-                                }
-                                _ => {}
+                                Ok(ClientMessage::Ping {}) => Some(send(&HelperMessage::Pong {})),
+                                _ => None,
+                            };
+                            if let Some(reply) = reply
+                                && stream.write_all(&reply).await.is_err()
+                            {
+                                break 'connection;
                             }
                         }
                     }
@@ -330,16 +342,19 @@ fn fake_helper(socket: &Path) -> tokio::sync::mpsc::UnboundedSender<Cmd> {
                             let update = HelperMessage::CapabilitiesChanged(
                                 andromeda_executor::proto::CapabilitiesUpdate { capabilities: Box::new(caps) },
                             );
-                            stream.write_all(&send(&update)).await.unwrap();
+                            if stream.write_all(&send(&update)).await.is_err() {
+                                break 'connection;
+                            }
                         }
                         Some(Cmd::Close) | None => break,
                         Some(Cmd::Serve(_)) => {}
                     },
                 }
             }
+            let _ = ended_tx.send(());
         }
     });
-    tx
+    (tx, ended)
 }
 
 fn hello_ok() -> HelloOk {
@@ -372,14 +387,18 @@ fn last_record(f: &Fixture) -> (String, String) {
     )
 }
 
-async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..500 {
+async fn eventually(what: &str, done: impl FnMut() -> bool) {
+    within(Duration::from_secs(10), what, done).await;
+}
+
+async fn within(limit: Duration, what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..limit.as_millis() / 20 {
         if done() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("not within 10 s: {what}");
+    panic!("not within {limit:?}: {what}");
 }
 
 /// T07-9's loop (#313 review, #320 review): a helper that connects, pushes
@@ -396,7 +415,7 @@ async fn maintain_records_each_helper_change_before_publishing_it() {
     let booted = f.boot().await.unwrap();
     let dir = tempfile::tempdir_in("/var/tmp").unwrap();
     let socket = dir.path().join("helper.sock");
-    let helper = fake_helper(&socket);
+    let (helper, _ended) = fake_helper(&socket);
     let link = HelperLink::new(None);
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(maintain(
@@ -532,5 +551,138 @@ async fn maintain_sees_a_new_mount() {
     assert_eq!(last_record(&f).0, "mounts_changed");
     stop.send(()).unwrap();
     task.await.unwrap();
+    booted.stop("test").await;
+}
+
+/// #313 re-review: a record the audit log refuses is tried again at every
+/// look until it is written, with the helper input it carried. Without
+/// that, a lowered report or a lost helper would be forgotten and the
+/// posture would go on claiming the protection it had. Meanwhile nothing
+/// is published: the report stays, and a reconnected client is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)] // one helper's story: push, loss, reconnect
+async fn maintain_tries_a_refused_record_again_until_it_is_written() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let booted = f.boot().await.unwrap();
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+    let socket = dir.path().join("helper.sock");
+    let (helper, mut ended) = fake_helper(&socket);
+    let link = HelperLink::new(None);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(maintain(
+        Arc::clone(&booted.posture),
+        socket.clone(),
+        link.clone(),
+        Intervals {
+            mounts: Duration::from_millis(100),
+            periodic: Duration::from_secs(3600),
+        },
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let faults = booted.writer.faults();
+    // The next record fails, and the writer refuses every later one until
+    // its probe (every 5 s) finds space again.
+    let refuse = || {
+        faults.disk_full.store(true, SeqCst);
+        faults.fail_write_in.store(1, SeqCst);
+    };
+    let allow = || faults.disk_full.store(false, SeqCst);
+    let refused = || {
+        eventually("the record refused", || {
+            faults.fail_write_in.load(SeqCst) == 0
+        })
+    };
+    let digest = || booted.context.snapshot().posture_digest.clone();
+    let recovery = Duration::from_secs(30);
+
+    let mut clients = link.subscribe();
+    helper.send(Cmd::Serve(handshake())).unwrap();
+    clients.wait_for(Option::is_some).await.unwrap();
+    assert_eq!(last_record(&f).0, "helper_connected");
+    let full = digest();
+    let records = determined(&f).len();
+
+    // 1. It pushes less while the audit log refuses: the posture and the
+    // report stay until the record is written, then both go down.
+    let mut reports = link.subscribe_reported();
+    reports.borrow_and_update();
+    refuse();
+    helper.send(Cmd::Push(weaker())).unwrap();
+    refused().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(digest(), full);
+    assert_eq!(link.reported().as_deref(), Some(&handshake()));
+    assert!(!reports.has_changed().unwrap());
+    assert_eq!(determined(&f).len(), records);
+    allow();
+    tokio::time::timeout(
+        recovery,
+        reports.wait_for(|r| r.as_deref() == Some(&weaker())),
+    )
+    .await
+    .expect("the lowered report is recorded and published once it can be")
+    .unwrap();
+    assert_eq!(last_record(&f), ("helper_changed".to_owned(), digest()));
+    let lowered = digest();
+    assert_ne!(lowered, full);
+
+    // 2. It goes away while the audit log refuses: the client is withdrawn
+    // at once, and the loss is recorded once it can be.
+    refuse();
+    helper.send(Cmd::Close).unwrap();
+    clients.wait_for(Option::is_none).await.unwrap();
+    refused().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(digest(), lowered);
+    assert_eq!(last_record(&f).0, "helper_changed");
+    allow();
+    // The record goes first, then the context: wait for both.
+    within(recovery, "helper_lost recorded and in force", || {
+        last_record(&f) == ("helper_lost".to_owned(), digest())
+    })
+    .await;
+    let lost = digest();
+    assert_ne!(lost, lowered);
+
+    // 3. It comes back while the audit log refuses: the client is dropped,
+    // not published, and the next look connects again.
+    refuse();
+    clients.borrow_and_update();
+    helper.send(Cmd::Serve(handshake())).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), ended.recv())
+        .await
+        .expect("the unrecorded client is dropped")
+        .unwrap();
+    assert!(link.current().is_none());
+    assert!(!clients.has_changed().unwrap());
+    assert_eq!(digest(), lost);
+    allow();
+    tokio::time::timeout(recovery, async {
+        loop {
+            helper.send(Cmd::Serve(handshake())).unwrap();
+            tokio::select! {
+                _ = ended.recv() => {}
+                published = clients.wait_for(Option::is_some) => {
+                    published.unwrap();
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("connected once the record is written");
+    assert_eq!(last_record(&f), ("helper_connected".to_owned(), digest()));
+    assert_eq!(digest(), full);
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("maintain stops when told")
+        .unwrap();
     booted.stop("test").await;
 }

@@ -22,11 +22,11 @@
 //! - the rest of 8, the boot counter, the fallback to `good`, recovery
 //!   and factory updates: Track B (the T08 stack).
 //!
-//! The executor service over the helper (T06-10) is not a step of its
-//! own: `/v2/exec` answers `sandbox_unavailable` until it is wired. After
-//! step 8, before step 9, the safe-mode marker is read (T04-12):
+//! After step 8, before step 9, the safe-mode marker is read (T04-12):
 //! [`Booted::held`] is what step 13 must not start, and after a rollback
-//! it made, step 13 calls `SafeMode::lisa_ready` once LISA is ready.
+//! it made, step 13 calls `SafeMode::lisa_ready` once LISA is ready. The
+//! executor service over the helper (T06-10) is not a step of its own:
+//! `/v2/exec` answers `sandbox_unavailable` until it is wired.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -65,6 +65,10 @@ use crate::startup::{StartupFailure, Step};
 
 /// How long requests in flight may take once shutdown starts (T04 §4.3).
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long the shutdown waits for the services, in all (T04 §4.6). Init
+/// gives the daemon 30 s after TERM (T12 §4.6): 5 s for the requests, this,
+/// and the rest for the scheduler's runs and `daemon.stopping`.
+pub const SERVICES_SHUTDOWN: Duration = Duration::from_secs(15);
 
 /// The steps this build does not run yet (owners in the module doc).
 pub const PENDING_STEPS: [u8; 1] = [8];
@@ -1738,9 +1742,15 @@ impl Booted {
             tracing::warn!("requests still running after the grace period; closing them");
             servers.abort_all();
         }
-        // TERM, then KILL after each service's grace (T04 §4.3, shutdown).
-        if let Some(supervisor) = &self.supervisor {
-            supervisor.stop_all().await;
+        // TERM, then KILL after each service's grace, in reverse start
+        // order (T04 §4.6, shutdown), within SERVICES_SHUTDOWN.
+        if let Some(supervisor) = &self.supervisor
+            && !supervisor.shutdown(SERVICES_SHUTDOWN).await
+        {
+            tracing::warn!(
+                "services still stopping after {}s; the helper kills them when the daemon disconnects",
+                SERVICES_SHUTDOWN.as_secs()
+            );
         }
         // LISA is stopped: its token goes with it now (the next start would
         // revoke it anyway), and LISA gets a new one at its next start.

@@ -2883,6 +2883,53 @@ async fn a_service_waiting_on_its_dependency_comes_back_after_a_resume() {
     kernel.stop("test").await;
 }
 
+/// #320 re-review: the supervisor asks the kernel's requests whether an
+/// emergency stop is in force (an exit then is the stop's, not a crash:
+/// its `kill_all{tool}` ends the generation's tool services before it
+/// stops them). They answer with the stop's own flag.
+#[tokio::test]
+async fn the_kernels_requests_answer_with_the_stops_flag() {
+    use andromeda_daemon::supervisor::ServiceRequests as _;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let requests = andromeda_daemon::start::KernelRequests {
+        basic: andromeda_daemon::supervisor::BasicRequests {
+            path: "/usr/bin".into(),
+            network: andromeda_core::NetworkNeed::None,
+            require: andromeda_executor::proto::Requirements {
+                landlock: false,
+                seccomp: false,
+                cgroup: false,
+            },
+        },
+        paths: kernel.paths.clone(),
+        lisa: tokens(&[]),
+        preflight: passes(),
+        stopped: std::sync::Arc::clone(&kernel.stopped),
+        posture: std::sync::Arc::new(|| {
+            std::sync::Arc::new(andromeda_daemon::kernel::pending_posture(chrono::Utc::now()))
+        }),
+        hidden: std::sync::Arc::default(),
+    };
+    assert!(!requests.stopping());
+    let now = chrono::Utc::now();
+    let _ = kernel
+        .emergency
+        .stop(
+            andromeda_core::Principal::Operator,
+            Some("test".into()),
+            now,
+        )
+        .await;
+    assert!(requests.stopping());
+    let _ = kernel
+        .emergency
+        .resume(andromeda_core::Principal::Operator, now)
+        .await;
+    assert!(!requests.stopping());
+    kernel.stop("test").await;
+}
+
 /// Safe mode entered for `lisa` (as its crash loop would), no rollback.
 async fn enter_safe_mode_for_lisa(kernel: &Booted, now: chrono::DateTime<chrono::Utc>) {
     let failure = andromeda_daemon::supervisor::CriticalFailure {
