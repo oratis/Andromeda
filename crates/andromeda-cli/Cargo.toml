@@ -23,6 +23,8 @@ andromeda-harness.workspace = true
 andromeda-mcp.workspace = true
 andromeda-policy.workspace = true
 andromeda-runtime.workspace = true
+# `andromeda state export|import` (T10-18): the volume's archive.
+andromeda-state.workspace = true
 chrono.workspace = true
 # `string`: the completions rebuild the command without its hidden entry
 # points, with names that are not `'static` (no extra crate).

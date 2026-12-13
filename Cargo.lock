@@ -41,6 +41,7 @@ dependencies = [
  "andromeda-mcp",
  "andromeda-policy",
  "andromeda-runtime",
+ "andromeda-state",
  "axum",
  "chrono",
  "clap",

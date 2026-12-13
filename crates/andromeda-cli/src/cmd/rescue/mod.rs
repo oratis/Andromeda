@@ -343,10 +343,10 @@ fn keep_ignored(output: Output, args: &FactoryReset) {
 }
 
 /// The account rescue works on the volume as.
-struct Account {
-    name: String,
-    uid: u32,
-    gid: u32,
+pub(crate) struct Account {
+    pub(crate) name: String,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
 }
 
 /// Run `f` as `account` where no `VolumeLock` does it (online
@@ -412,7 +412,7 @@ fn cannot_switch(output: Output, account: &Account, error: &std::io::Error) -> C
 
 /// Whether this process is root. Debug builds let the tests stand in for
 /// root on a volume they own (`ANDROMEDA_TEST_RESCUE_AS_ROOT=1`).
-fn as_root() -> bool {
+pub(crate) fn as_root() -> bool {
     #[cfg(debug_assertions)]
     if std::env::var_os("ANDROMEDA_TEST_RESCUE_AS_ROOT").is_some_and(|v| v == "1") {
         return true;
@@ -431,6 +431,46 @@ struct Volume {
 /// else the layout's `andromedad.toml`), else the layout's defaults and
 /// `andromeda`. Only those are read. The account comes from `/etc/passwd`.
 fn volume(output: Output) -> Result<Volume, CliError> {
+    let (paths, table) = deployment(output)?;
+    let name = table
+        .get("accounts")
+        .and_then(|a| a.get("kernel"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("andromeda")
+        .to_owned();
+    let account = known_account(output, &name)?;
+    Ok(Volume { paths, account })
+}
+
+/// `name` from `/etc/passwd`; never root (andromedad never runs as root,
+/// and T03-15's `VolumeLock` refuses a root-owned `kernel/` the same way:
+/// root here would skip the drop).
+pub(crate) fn known_account(output: Output, name: &str) -> Result<Account, CliError> {
+    let account = account(name).ok_or_else(|| {
+        failed(
+            output,
+            exit::RUNTIME,
+            RescueMsg::UnknownAccount {
+                account: sanitize_line(name),
+            },
+        )
+    })?;
+    if account.uid == 0 {
+        return Err(failed(
+            output,
+            exit::RUNTIME,
+            RescueMsg::RootAccount {
+                account: sanitize_line(name),
+            },
+        ));
+    }
+    Ok(account)
+}
+
+/// The deployment configuration's resolved `[paths]` and the whole table
+/// (`ANDROMEDA_CONFIG`, else the layout's `andromedad.toml`; none is an
+/// empty table and the layout's defaults), for `rescue` and `state`.
+pub(crate) fn deployment(output: Output) -> Result<(Paths, toml::Table), CliError> {
     let layout = install_layout().unwrap_or(InstallLayout::LinuxFhs);
     let defaults = Paths::for_layout(&layout).map_err(|e| CliError::runtime(e.to_string()))?;
     let file =
@@ -449,33 +489,7 @@ fn volume(output: Output) -> Result<Volume, CliError> {
     };
     let paths = Paths::resolve(&layout, &config)
         .map_err(|e| config_failed(output, &file, &e.to_string()))?;
-    let name = table
-        .get("accounts")
-        .and_then(|a| a.get("kernel"))
-        .and_then(toml::Value::as_str)
-        .unwrap_or("andromeda")
-        .to_owned();
-    let account = account(&name).ok_or_else(|| {
-        failed(
-            output,
-            exit::RUNTIME,
-            RescueMsg::UnknownAccount {
-                account: sanitize_line(&name),
-            },
-        )
-    })?;
-    // andromedad never runs as root (T03-15's `VolumeLock` refuses a
-    // root-owned `kernel/` the same way): root here would skip the drop.
-    if account.uid == 0 {
-        return Err(failed(
-            output,
-            exit::RUNTIME,
-            RescueMsg::RootAccount {
-                account: sanitize_line(&name),
-            },
-        ));
-    }
-    Ok(Volume { paths, account })
+    Ok((paths, table))
 }
 
 /// `name`'s uid and primary gid from `/etc/passwd`. Debug builds standing

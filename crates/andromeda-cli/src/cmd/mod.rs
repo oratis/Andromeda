@@ -8,6 +8,7 @@ pub(crate) mod doctor;
 pub(crate) mod exec;
 pub(crate) mod keys;
 pub(crate) mod rescue;
+pub(crate) mod state;
 
 use std::path::PathBuf;
 

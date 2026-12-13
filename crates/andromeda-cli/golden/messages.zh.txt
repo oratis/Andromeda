@@ -408,3 +408,43 @@
 [Rescue::NextStep] rescue 不负责拉起 andromedad：重启容器（或让 andromeda-init 重新拉起）；VM 上运行 `systemctl start andromedad`。
 [Rescue::Online] andromedad degraded · 代际 17 · 紧急停止 否 · 安全模式 是 · 审计尾 #48231
 [Rescue::Online] andromedad stopped · 代际 未知 · 紧急停止 未知 · 安全模式 未知 · 审计尾 未知
+[State::NeedsRoot] state export 与 state import 需要 root：请用 sudo 运行
+[State::Held] kernel/.lock 被 pid 812 持有：andromedad、rescue 或另一条 state 命令正在运行；请先停掉它
+[State::NeverStarted] andromedad 从未在 /var/lib/andromeda 上启动过：没有可导出的状态
+[State::Locked] andromedad 未运行，已取得状态卷锁（/var/lib/andromeda）
+[State::Locked] andromedad 从未在 /var/lib/andromeda 上启动过：已建好 kernel/ 与它的锁，属主为内核账户
+[State::OutputExists] /backup/a.tar 已存在；请给一个新路径（导出从不覆盖文件）
+[State::OutputInVolume] /var/lib/andromeda/a.tar 在状态卷上；请把导出写到别处
+[State::StdoutJson] --json 不能与 `-` 同用：导出包本身写到 stdout
+[State::ArchiveMissing] /backup/a.tar 不存在
+[State::Exported] 导出：代际 17 个（当前 17）· 审计 48240 条 · LISA 的目录
+[State::Exported] 导出：代际 2 个（当前 无）· 审计日志未包含 · LISA 的目录（含会话） · 工作区
+[State::LeftOut] 不含：密钥、内核签名密钥、会话、待确认事项与变更、工作区、日志
+[State::LeftOut] 不含：密钥、内核签名密钥、会话、待确认事项与变更、日志
+[State::Excluded] 略去：LISA 的密钥库 12 个 · LISA 的会话 2 个 · 锁与中断的写入 1 个
+[State::Written] 已写入 /backup/a.tar：88213504 字节，sha256 4be19c
+[State::WrittenStdout] 已写到 stdout：1024 字节，sha256 4be19c
+[State::Posture] 源机器的姿态是 disposable；只作记录：导入处的姿态由 andromedad 在那里判定
+[State::Posture] 源机器没有记录过姿态
+[State::WorkspaceNotice] 工作区原样导出：里面可能有任何东西，包括凭据
+[State::Unaudited] 审计记录写不进去（disk full）；因为给了 --without-audit，已改写到 logs/rescue.log
+[State::AuditRefused] 审计记录写不进去：disk full；什么都没做（--without-audit 会改写到 logs/rescue.log）
+[State::Refused] 拒绝：lisa/x is a Symlink
+[State::Verify] 校验未通过：the tree digest is 1; EXPORT.json says 2
+[State::Version] 不是本版本能导入的导出包：export format 2 (this release reads 1)
+[State::Target] 这个卷不能接受导入：the target volume has usage records
+[State::Pending] 有未完成的操作：a volume migration is in progress
+[State::Io] 读写失败：No space left on device
+[State::Resumed] 已删除一次尚未生效、被中断的导入（.import-5e0c）
+[State::Resumed] 已完成一次被中断的导入（.import-5e0c）
+[State::Resumed] 已清理一次完成的导入留下的文件（.import-5e0c.done）
+[State::Verified] 校验通过：导出 5e0c（2026-12-03T16:00:00Z，andromeda 0.2.0）· 代际 17 个（当前 17）· 审计 48240 条
+[State::Replaces] 导入会替换这个卷的代际、用量、任务与 LISA 的目录；审计日志保留
+[State::Replaces] 导入会给这个卷建立状态；它还没有任何状态
+[State::Prompt] 输入 `import` 继续：
+[State::NeedsYes] 导入需要确认：请在终端上运行，或加 --yes
+[State::Cancelled] 未导入；暂存的副本已删除
+[State::Imported] 已导入。当前代际 17 已标为“待复核”：它是在另一台机器上批准的
+[State::AuditArchive] 导出包里的审计日志单独放在 kernel/audit/imported/5e0c
+[State::ReenterKeys] 需要重新录入的密钥：anthropic_api_key, openrouter_api_key（andromeda keys add）
+[State::NewSigningKey] andromedad 下次启动时生成新的签名密钥

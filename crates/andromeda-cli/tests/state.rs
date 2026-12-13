@@ -1,0 +1,292 @@
+//! `andromeda state export|import` through the binary (T10 §4.6.9,
+//! T10-18): exit codes, `--json`, the confirmation and the catalog lines.
+//! What an export holds and every refusal of a changed archive are tested
+//! in `andromeda-state`. Debug builds stand in for root with
+//! `ANDROMEDA_TEST_RESCUE_AS_ROOT`, the tests' user being every account;
+//! as real root these are skipped (the accounts would have to exist).
+#![cfg(unix)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use andromeda_core::{InstallLayout, Paths, PathsConfig, Principal};
+use andromeda_harness::store::{Digest, GenerationStore};
+use andromeda_runtime::audit::{AuditEvent, AuditSettings};
+use andromeda_runtime::audit_offline::{OfflineAudit, VolumeLock};
+use andromeda_runtime::chain::{ChainStart, ChainedLog};
+use serde_json::Value;
+
+fn skip_as_root() -> bool {
+    let root = rustix::process::geteuid().is_root();
+    if root {
+        eprintln!("skipped as root: the stand-in accounts are the tests' user");
+    }
+    root
+}
+
+struct Volume {
+    dir: tempfile::TempDir,
+    config: PathBuf,
+    paths: Paths,
+}
+
+/// A volume andromedad has started on (`started`), or an empty home.
+fn volume(started: bool) -> Volume {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().display().to_string();
+    let config = dir.path().join("andromedad.toml");
+    fs::write(
+        &config,
+        format!(
+            "schema = 1\n[paths]\nhome = \"{root}/home\"\nruntime_dir = \"{root}/run\"\n\
+             lib_dir = \"{root}/lib\"\nworkspace = \"{root}/workspace\"\n"
+        ),
+    )
+    .unwrap();
+    let cfg = PathsConfig {
+        home: Some(dir.path().join("home")),
+        runtime_dir: Some(dir.path().join("run")),
+        lib_dir: Some(dir.path().join("lib")),
+        workspace: Some(dir.path().join("workspace")),
+        ..PathsConfig::default()
+    };
+    let paths = Paths::resolve(&InstallLayout::LinuxFhs, &cfg).unwrap();
+    fs::create_dir_all(paths.home()).unwrap();
+    let v = Volume { dir, config, paths };
+    if started {
+        v.start();
+    }
+    v
+}
+
+fn private(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+impl Volume {
+    /// What a first start leaves, with a LISA file.
+    fn start(&self) {
+        let p = &self.paths;
+        fs::write(p.version_file(), "1\n").unwrap();
+        for dir in [
+            p.kernel_dir(),
+            p.audit_dir(),
+            p.usage_dir(),
+            p.tasks_dir(),
+            p.logs_dir(),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+            private(&dir, 0o700);
+        }
+        fs::write(p.kernel_lock(), "").unwrap();
+        private(&p.kernel_lock(), 0o600);
+        ChainedLog::create(
+            &p.usage_dir().join("2026-12-13.jsonl"),
+            &ChainStart::genesis(),
+            andromeda_runtime::usage::valid_line,
+        )
+        .unwrap();
+        fs::create_dir_all(p.lisa_home().join("memory")).unwrap();
+        fs::write(p.lisa_home().join("memory/notes.md"), "milk\n").unwrap();
+        private(&p.lisa_home().join("memory/notes.md"), 0o600);
+        let store = GenerationStore::open(&p.generations_dir()).unwrap();
+        let lock = store.lock().unwrap();
+        store
+            .init_factory(&lock, &Digest::of(b"factory"), chrono::Utc::now())
+            .unwrap();
+        drop(lock);
+        let lock = VolumeLock::take(p).unwrap();
+        let mut audit =
+            OfflineAudit::open(&lock, &AuditSettings::default(), chrono::Utc::now()).unwrap();
+        audit
+            .append(
+                AuditEvent::new("daemon.started", Principal::Kernel, "started"),
+                chrono::Utc::now(),
+            )
+            .unwrap();
+    }
+
+    fn state(&self, args: &[&str], as_root: bool) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_andromeda"));
+        command
+            .arg("--socket")
+            .arg(self.dir.path().join("none.sock"))
+            .arg("--lang")
+            .arg("en")
+            .arg("state")
+            .args(args)
+            .env("ANDROMEDA_CONFIG", &self.config)
+            .env_remove("SUDO_USER")
+            .stdin(Stdio::null());
+        if as_root {
+            command.env("ANDROMEDA_TEST_RESCUE_AS_ROOT", "1");
+        } else {
+            command.env_remove("ANDROMEDA_TEST_RESCUE_AS_ROOT");
+        }
+        command.output().unwrap()
+    }
+
+    fn archive(&self) -> PathBuf {
+        self.dir.path().join("backup.tar")
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn exported(source: &Volume) -> PathBuf {
+    let archive = source.archive();
+    let out = source.state(&["export", archive.to_str().unwrap()], true);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    archive
+}
+
+#[test]
+fn export_and_import_through_the_binary() {
+    if skip_as_root() {
+        return;
+    }
+    let source = volume(true);
+    let archive = source.archive();
+    let out = source.state(&["export", archive.to_str().unwrap()], true);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("andromedad is not running"), "{stdout}");
+    assert!(
+        stdout.contains("Exported: 1 generations (current 1)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Not exported: secrets, the kernel's signing key"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("Written to {}", archive.display())),
+        "{stdout}"
+    );
+    let target = volume(false);
+    let out = target.state(&["import", archive.to_str().unwrap(), "--yes"], true);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("kernel/ and its lock were made"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Verified: export"), "{stdout}");
+    assert!(
+        stdout.contains("Imported. Generation 1 is current"),
+        "{stdout}"
+    );
+    assert!(target.paths.generations_dir().join("current").exists());
+    assert_eq!(
+        fs::read_to_string(target.paths.lisa_home().join("memory/notes.md")).unwrap(),
+        "milk\n"
+    );
+}
+
+#[test]
+fn json_is_one_object_on_stdout() {
+    if skip_as_root() {
+        return;
+    }
+    let source = volume(true);
+    let archive = source.archive();
+    let out = source.state(&["--json", "export", archive.to_str().unwrap()], true);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["archive"], archive.to_str().unwrap());
+    assert_eq!(answer["export"]["format"], "andromeda-state-export");
+    assert_eq!(answer["sha256"].as_str().unwrap().len(), 64);
+    let target = volume(false);
+    let out = target.state(
+        &["--json", "import", archive.to_str().unwrap(), "--yes"],
+        true,
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["imported"], answer["export"]["export_id"]);
+    assert_eq!(answer["audit_seq"], 1);
+}
+
+#[test]
+fn refusals_have_their_exit_codes() {
+    if skip_as_root() {
+        return;
+    }
+    let source = volume(true);
+    let archive = exported(&source);
+    let code = |out: &Output| out.status.code().unwrap();
+    // Not root.
+    assert_eq!(code(&source.state(&["export", "/tmp/x.tar"], false)), 4);
+    // An output that exists is never overwritten.
+    let out = source.state(&["export", archive.to_str().unwrap()], true);
+    assert_eq!(code(&out), 6, "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("never overwrites"));
+    // `-` and --json both want stdout.
+    assert_eq!(code(&source.state(&["--json", "export", "-"], true)), 2);
+    // Nothing to export on a volume andromedad never started.
+    let empty = volume(false);
+    let out = empty.state(&["export", empty.archive().to_str().unwrap()], true);
+    assert_eq!(code(&out), 7, "{}", text(&out.stderr));
+    // No archive.
+    let out = empty.state(&["import", "/nonexistent/backup.tar", "--yes"], true);
+    assert_eq!(code(&out), 7, "{}", text(&out.stderr));
+    assert!(
+        !empty.paths.kernel_dir().exists(),
+        "a missing archive changed the volume"
+    );
+    // A volume with a history (here, a task record).
+    fs::write(
+        source.paths.tasks_dir().join("t.00000000000000000000.json"),
+        "{}",
+    )
+    .unwrap();
+    let out = source.state(&["import", archive.to_str().unwrap(), "--yes"], true);
+    assert_eq!(code(&out), 6, "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("cannot take an import"));
+    // A changed archive.
+    let mut bytes = fs::read(&archive).unwrap();
+    let at = bytes.windows(5).position(|w| w == b"milk\n").unwrap();
+    bytes[at] = b'M';
+    let changed = source.dir.path().join("changed.tar");
+    fs::write(&changed, bytes).unwrap();
+    let target = volume(false);
+    let out = target.state(&["import", changed.to_str().unwrap(), "--yes"], true);
+    assert_eq!(code(&out), 8, "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("verification failed"));
+    // The lock held: andromedad (here, this test) runs.
+    let held = VolumeLock::take(&source.paths).unwrap();
+    let out = source.state(
+        &["export", source.dir.path().join("y.tar").to_str().unwrap()],
+        true,
+    );
+    assert_eq!(code(&out), 6, "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains(&format!("pid {}", std::process::id())),
+        "{}",
+        text(&out.stderr)
+    );
+    drop(held);
+}
+
+#[test]
+fn an_import_without_a_terminal_needs_yes_and_changes_nothing() {
+    if skip_as_root() {
+        return;
+    }
+    let source = volume(true);
+    let archive = exported(&source);
+    let target = volume(false);
+    let out = target.state(&["import", archive.to_str().unwrap()], true);
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("needs a confirmation"));
+    assert!(!target.paths.generations_dir().exists());
+    assert!(
+        andromeda_runtime::volume::import_pending(&target.paths)
+            .unwrap()
+            .is_none()
+    );
+}

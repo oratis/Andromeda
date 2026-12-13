@@ -408,3 +408,43 @@
 [Rescue::NextStep] Rescue does not start andromedad: restart the container (or let andromeda-init start it again); on a VM, `systemctl start andromedad`.
 [Rescue::Online] andromedad degraded · generation 17 · emergency stop no · safe mode yes · audit tail #48231
 [Rescue::Online] andromedad stopped · generation unknown · emergency stop unknown · safe mode unknown · audit tail unknown
+[State::NeedsRoot] state export and state import need root: run them with sudo
+[State::Held] kernel/.lock is held by pid 812: andromedad, rescue or another state command is running; stop it first
+[State::NeverStarted] andromedad has never started on /var/lib/andromeda: there is no state to export
+[State::Locked] andromedad is not running; the state volume's lock is held (/var/lib/andromeda)
+[State::Locked] andromedad never started on /var/lib/andromeda: kernel/ and its lock were made, the kernel account's
+[State::OutputExists] /backup/a.tar exists; give a new path (an export never overwrites a file)
+[State::OutputInVolume] /var/lib/andromeda/a.tar is on the state volume itself; write the export elsewhere
+[State::StdoutJson] --json cannot go with `-`: the archive itself goes to stdout
+[State::ArchiveMissing] /backup/a.tar does not exist
+[State::Exported] Exported: 17 generations (current 17) · audit 48240 records · LISA's home
+[State::Exported] Exported: 2 generations (current none) · audit log left out · LISA's home with its sessions · the workspace
+[State::LeftOut] Not exported: secrets, the kernel's signing key, sessions, pending approvals and changes, the workspace, logs
+[State::LeftOut] Not exported: secrets, the kernel's signing key, sessions, pending approvals and changes, logs
+[State::Excluded] Left out: LISA's secret store 12 · LISA's sessions 2 · locks and interrupted writes 1
+[State::Written] Written to /backup/a.tar: 88213504 bytes, sha256 4be19c
+[State::WrittenStdout] Written to stdout: 1024 bytes, sha256 4be19c
+[State::Posture] The source's posture was disposable; it is only recorded: andromedad determines the posture where the archive is imported
+[State::Posture] No posture was recorded on the source
+[State::WorkspaceNotice] The workspace is exported as it is: it can hold anything, credentials included
+[State::Unaudited] the audit record could not be written (disk full); with --without-audit it went to logs/rescue.log
+[State::AuditRefused] the audit record cannot be written: disk full; nothing was done (--without-audit writes it to logs/rescue.log instead)
+[State::Refused] refused: lisa/x is a Symlink
+[State::Verify] verification failed: the tree digest is 1; EXPORT.json says 2
+[State::Version] not an archive this release can import: export format 2 (this release reads 1)
+[State::Target] this volume cannot take an import: the target volume has usage records
+[State::Pending] a volume migration is in progress
+[State::Io] No space left on device
+[State::Resumed] an interrupted import that had not gone live was removed (.import-5e0c)
+[State::Resumed] an interrupted import was finished (.import-5e0c)
+[State::Resumed] a finished import's leftovers were removed (.import-5e0c.done)
+[State::Verified] Verified: export 5e0c of 2026-12-03T16:00:00Z by andromeda 0.2.0 · 17 generations (current 17) · audit 48240 records
+[State::Replaces] Importing replaces this volume's generations, usage, tasks and LISA's home; its audit log is kept
+[State::Replaces] Importing gives this volume its state; it has none yet
+[State::Prompt] Type `import` to go on: 
+[State::NeedsYes] importing needs a confirmation: run it on a terminal, or give --yes
+[State::Cancelled] not imported; the staged copy was removed
+[State::Imported] Imported. Generation 17 is current and marked pending review: it was approved on another machine
+[State::AuditArchive] The archive's audit log is kept apart in kernel/audit/imported/5e0c
+[State::ReenterKeys] Keys to enter again: anthropic_api_key, openrouter_api_key (andromeda keys add)
+[State::NewSigningKey] andromedad makes a new signing key at its next start

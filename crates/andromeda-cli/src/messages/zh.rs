@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use super::{
     AuditMsg, BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg,
-    RescueMsg, RescueTarget, Step, Who,
+    RescueMsg, RescueTarget, StateMsg, StateResumed, Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -255,6 +255,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
         Msg::Rescue(message) => rescue(message),
+        Msg::State(message) => state(message),
     }
 }
 
@@ -1403,4 +1404,143 @@ fn gib(bytes: u64) -> String {
     #[allow(clippy::cast_precision_loss, reason = "a display value, one decimal")]
     let gib = bytes as f64 / f64::from(1u32 << 30);
     format!("{gib:.1} GiB")
+}
+
+/// 导出时略去的一类文件（`EXPORT.json` 里的名字）。
+fn excluded_class(class: &str) -> &str {
+    match class {
+        "lisa_secret_store" => "LISA 的密钥库",
+        "lisa_pairing" => "LISA 的配对信息",
+        "lisa_accounts" => "LISA 的账户与登录",
+        "lisa_push" => "LISA 的推送登记",
+        "lisa_tokens" => "LISA 连接器的令牌",
+        "lisa_fleet" => "LISA 的设备群身份",
+        "lisa_config" => "LISA 的 config.env",
+        "lisa_sessions" => "LISA 的会话",
+        "audit_quarantine" => "审计隔离区",
+        "scratch" => "锁与中断的写入",
+        "ledger_folded" => "已折叠的账本文件",
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn state(message: &StateMsg) -> String {
+    let count = |n: Option<u64>| n.map_or_else(|| "无".to_owned(), |n| n.to_string());
+    match message {
+        StateMsg::NeedsRoot => "state export 与 state import 需要 root：请用 sudo 运行".to_owned(),
+        StateMsg::Held { pid } => format!(
+            "kernel/.lock 被 {pid} 持有：andromedad、rescue 或另一条 state 命令正在运行；请先停掉它"
+        ),
+        StateMsg::NeverStarted { home } => {
+            format!("andromedad 从未在 {home} 上启动过：没有可导出的状态")
+        }
+        StateMsg::Locked {
+            home,
+            created: false,
+        } => {
+            format!("andromedad 未运行，已取得状态卷锁（{home}）")
+        }
+        StateMsg::Locked {
+            home,
+            created: true,
+        } => format!("andromedad 从未在 {home} 上启动过：已建好 kernel/ 与它的锁，属主为内核账户"),
+        StateMsg::OutputExists { path } => {
+            format!("{path} 已存在；请给一个新路径（导出从不覆盖文件）")
+        }
+        StateMsg::OutputInVolume { path } => {
+            format!("{path} 在状态卷上；请把导出写到别处")
+        }
+        StateMsg::StdoutJson => "--json 不能与 `-` 同用：导出包本身写到 stdout".to_owned(),
+        StateMsg::ArchiveMissing { path } => format!("{path} 不存在"),
+        StateMsg::Exported {
+            generations,
+            current,
+            audit,
+            sessions,
+            workspace,
+        } => format!(
+            "导出：代际 {generations} 个（当前 {}）· {} · LISA 的目录{}{}",
+            count(*current),
+            audit.map_or_else(|| "审计日志未包含".to_owned(), |n| format!("审计 {n} 条")),
+            if *sessions { "（含会话）" } else { "" },
+            if *workspace { " · 工作区" } else { "" },
+        ),
+        StateMsg::LeftOut { workspace } => format!(
+            "不含：密钥、内核签名密钥、会话、待确认事项与变更、{}日志",
+            if *workspace { "" } else { "工作区、" }
+        ),
+        StateMsg::Excluded { counts } => format!(
+            "略去：{}",
+            counts
+                .iter()
+                .map(|(class, n)| format!("{} {n} 个", excluded_class(class)))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ),
+        StateMsg::Written {
+            path,
+            bytes,
+            sha256,
+        } => {
+            format!("已写入 {path}：{bytes} 字节，sha256 {sha256}")
+        }
+        StateMsg::WrittenStdout { bytes, sha256 } => {
+            format!("已写到 stdout：{bytes} 字节，sha256 {sha256}")
+        }
+        StateMsg::Posture {
+            posture: Some(posture),
+        } => format!("源机器的姿态是 {posture}；只作记录：导入处的姿态由 andromedad 在那里判定"),
+        StateMsg::Posture { posture: None } => "源机器没有记录过姿态".to_owned(),
+        StateMsg::WorkspaceNotice => "工作区原样导出：里面可能有任何东西，包括凭据".to_owned(),
+        StateMsg::Unaudited { error } => format!(
+            "审计记录写不进去（{error}）；因为给了 --without-audit，已改写到 logs/rescue.log"
+        ),
+        StateMsg::AuditRefused { error } => format!(
+            "审计记录写不进去：{error}；什么都没做（--without-audit 会改写到 logs/rescue.log）"
+        ),
+        StateMsg::Refused { error } => format!("拒绝：{error}"),
+        StateMsg::Verify { error } => format!("校验未通过：{error}"),
+        StateMsg::Version { error } => format!("不是本版本能导入的导出包：{error}"),
+        StateMsg::Target { error } => format!("这个卷不能接受导入：{error}"),
+        StateMsg::Pending { error } => format!("有未完成的操作：{error}"),
+        StateMsg::Io { error } => format!("读写失败：{error}"),
+        StateMsg::Resumed { what, staging } => match what {
+            StateResumed::RolledBack => {
+                format!("已删除一次尚未生效、被中断的导入（{staging}）")
+            }
+            StateResumed::Finished => format!("已完成一次被中断的导入（{staging}）"),
+            StateResumed::Cleaned => format!("已清理一次完成的导入留下的文件（{staging}）"),
+        },
+        StateMsg::Verified {
+            export_id,
+            created_at,
+            version,
+            generations,
+            current,
+            audit,
+        } => format!(
+            "校验通过：导出 {export_id}（{created_at}，andromeda {version}）· 代际 {generations} 个（当前 {}）· 审计 {} 条",
+            count(*current),
+            count(*audit)
+        ),
+        StateMsg::Replaces {
+            never_started: false,
+        } => "导入会替换这个卷的代际、用量、任务与 LISA 的目录；审计日志保留".to_owned(),
+        StateMsg::Replaces {
+            never_started: true,
+        } => "导入会给这个卷建立状态；它还没有任何状态".to_owned(),
+        StateMsg::Prompt => "输入 `import` 继续：".to_owned(),
+        StateMsg::NeedsYes => "导入需要确认：请在终端上运行，或加 --yes".to_owned(),
+        StateMsg::Cancelled => "未导入；暂存的副本已删除".to_owned(),
+        StateMsg::Imported { current } => format!(
+            "已导入。当前代际 {} 已标为“待复核”：它是在另一台机器上批准的",
+            count(*current)
+        ),
+        StateMsg::AuditArchive { path } => format!("导出包里的审计日志单独放在 {path}"),
+        StateMsg::ReenterKeys { names } => {
+            format!("需要重新录入的密钥：{names}（andromeda keys add）")
+        }
+        StateMsg::NewSigningKey => "andromedad 下次启动时生成新的签名密钥".to_owned(),
+    }
 }
