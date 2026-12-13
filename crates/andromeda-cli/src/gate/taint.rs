@@ -15,7 +15,7 @@ use std::path::Path;
 use andromeda_core::TaintKind;
 use serde_json::{Value, json};
 
-use super::translate::{row, simple_argv};
+use super::translate::{layout_paths, row, simple_argv};
 
 /// `(kind, reference)` of a taint source.
 pub(crate) type Source = (TaintKind, String);
@@ -64,6 +64,16 @@ pub(crate) fn warden_tainted(lisa_home: &Path, session_id: Option<&str>) -> bool
 
 /// The taint source an allowed call creates, if any.
 pub(crate) fn hook_source(tool: &str, input: &Value) -> Option<Source> {
+    hook_source_in(tool, input, &layout_paths())
+}
+
+/// [`hook_source`] with the generation's tools read through `paths`'
+/// `harness` link.
+fn hook_source_in(
+    tool: &str,
+    input: &Value,
+    paths: &andromeda_core::paths::Paths,
+) -> Option<Source> {
     if let Some(rest) = tool.strip_prefix("mcp__andromeda__") {
         if rest == "andromeda_exec" {
             let networked = input.get("network").and_then(Value::as_str) != Some("none");
@@ -71,10 +81,15 @@ pub(crate) fn hook_source(tool: &str, input: &Value) -> Option<Source> {
         }
         // Generation tools reach LISA as `mcp__andromeda__<name>` without
         // the `andromeda_` prefix; Warden trusts the whole server, so the
-        // gate taints them until their `taint_output` declaration is read
-        // from the manifest (T09 §4.6, T11 §4.10).
+        // gate records what the tool's manifest declares in `taint_output`
+        // (T09 §4.6, T11 §4.10). A name the generation has no tool for
+        // (another server reusing the name) or a manifest that cannot be
+        // read is untrusted output.
         if !rest.starts_with("andromeda_") {
-            return Some((TaintKind::Unknown, bounded(tool)));
+            return match andromeda_harness::tool_call::call(paths, rest, input) {
+                Ok(Some(call)) => call.taint.map(|kind| (kind, bounded(tool))),
+                Ok(None) | Err(_) => Some((TaintKind::Unknown, bounded(tool))),
+            };
         }
         return None;
     }
@@ -304,6 +319,34 @@ mod tests {
 
     fn kind_of(tool: &str, input: &Value) -> Option<String> {
         hook_source(tool, input).map(|(kind, _)| name(kind))
+    }
+
+    /// A generation tool taints as its manifest's `taint_output` declares
+    /// (T09 §4.6, T11 §4.10), and one that declares none brings no taint.
+    /// A name the generation has no tool for, or a manifest that does not
+    /// validate, is untrusted output, as before.
+    #[test]
+    fn a_generation_tool_taints_as_its_manifest_declares() {
+        use super::super::translate::{REPO_DIGEST, generation};
+        let tool = "mcp__andromeda__repo_digest";
+        let (_volume, paths) = generation(REPO_DIGEST);
+        assert_eq!(
+            hook_source_in(tool, &json!({}), &paths),
+            Some((TaintKind::Repository, tool.to_owned()))
+        );
+        let (_quiet, quiet) =
+            generation(&REPO_DIGEST.replace("taint_output = \"repository\"\n", ""));
+        assert_eq!(hook_source_in(tool, &json!({}), &quiet), None);
+        let (_broken, broken) = generation(&REPO_DIGEST.replace("[limits]", "[limitz]"));
+        assert_eq!(
+            hook_source_in(tool, &json!({}), &broken),
+            Some((TaintKind::Unknown, tool.to_owned()))
+        );
+        let other = "mcp__andromeda__summarize_inbox";
+        assert_eq!(
+            hook_source_in(other, &json!({}), &paths),
+            Some((TaintKind::Unknown, other.to_owned()))
+        );
     }
 
     #[test]
