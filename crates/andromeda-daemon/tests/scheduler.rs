@@ -16,8 +16,8 @@ use andromeda_core::{SessionOrigin, TaintKind};
 use andromeda_daemon::boot::Booted;
 use andromeda_daemon::gateway::{RunEnv, RunEnvSource};
 use andromeda_daemon::scheduler::{
-    Clock, LastRun, Loaded, Outcome, Runner, Scheduler, State, SystemClock, jitter, load,
-    load_state, save_state, state_path, wall_seconds,
+    Clock, HeldSession, LastRun, Loaded, Outcome, Runner, Scheduler, State, SystemClock, jitter,
+    load, load_state, save_state, state_path, wall_seconds,
 };
 use andromeda_daemon::start::LisaPreflight;
 use andromeda_daemon::stop::{HookFuture, StopHooks};
@@ -907,7 +907,9 @@ fn jitter_and_wall_time() {
     assert_eq!(wall_seconds(&budget(Some(86_400)), None), 14_400);
 }
 
-/// A state file that cannot be read starts afresh.
+/// A state file that cannot be read reads as an empty one (`load_state`
+/// only reads; a start moves it aside first,
+/// `an_unreadable_state_is_moved_aside_at_the_start`).
 #[test]
 fn an_unreadable_state_starts_afresh() {
     let dir = tempfile::tempdir().unwrap();
@@ -1406,6 +1408,308 @@ async fn a_run_the_shutdown_could_not_give_back_is_given_back_at_the_next_start(
         "{last:?}"
     );
     again.stop(Duration::from_secs(5)).await;
+    kernel.stop("test").await;
+}
+
+/// A scheduler for `kernel` with one schedule, "beat", and no run due yet.
+fn beat_scheduler(kernel: &Booted, runs: &Arc<Runs>, helper: &Arc<Helper>) -> Arc<Scheduler> {
+    let clock = TestClock::at("2026-12-06T12:00:30Z");
+    Scheduler::start(
+        runner(kernel, runs, helper, clock as Arc<dyn Clock>),
+        Loaded {
+            schedules: vec![manifest("beat", "", "")],
+            refused: vec![],
+        },
+    )
+}
+
+/// The record for `schedule` once `state.json` notes no session.
+async fn reclaimed(kernel: &Booted, schedule: &str) -> LastRun {
+    wait_for("the notes cleared", || {
+        load_state(&state_path(&kernel.paths)).held.is_empty()
+    })
+    .await;
+    load_state(&state_path(&kernel.paths)).schedules[schedule].clone()
+}
+
+/// #438 review blocker: a close that fails keeps the session's note, and
+/// the next start tries again. Here the shutdown's give-back closes after
+/// the session store stopped: the run is recorded with the failed close
+/// and stays noted; the next start (a new `andromedad` on the same volume)
+/// closes the session and only then forgets the note.
+#[tokio::test]
+async fn a_close_that_fails_keeps_the_note_for_the_next_start() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    born(&kernel);
+    let runs = Arc::new(Runs::default());
+    let helper = Helper::new(Script::Stuck);
+    let clock = TestClock::at("2026-12-06T12:00:30Z");
+    let scheduler = Scheduler::start(
+        runner(
+            &kernel,
+            &runs,
+            &helper,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ),
+        Loaded {
+            schedules: vec![manifest("beat", "", "")],
+            refused: vec![],
+        },
+    );
+    come(&scheduler, &clock, "2026-12-06T12:01:00Z").await;
+    wait_for("the spawn", || helper.spawned().len() == 1).await;
+    let session = runs.issued.lock().unwrap()[0].0;
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    scheduler.stop(Duration::from_secs(2)).await;
+    let last = scheduler.status()[0].last.clone().unwrap();
+    assert!(
+        last.detail
+            .as_deref()
+            .unwrap()
+            .contains("its session could not be closed"),
+        "{last:?}"
+    );
+    assert!(
+        load_state(&state_path(&paths)).held.contains_key(&session),
+        "a failed close keeps the note"
+    );
+
+    let kernel = f.boot().await.unwrap();
+    assert!(view(&kernel, session).await.closed.is_none(), "still open");
+    let again = beat_scheduler(
+        &kernel,
+        &Arc::new(Runs::default()),
+        &Helper::new(Script::Exit(0)),
+    );
+    let last = reclaimed(&kernel, "beat").await;
+    assert_eq!(last.outcome, Outcome::Killed, "{last:?}");
+    assert!(
+        last.detail
+            .as_deref()
+            .unwrap()
+            .contains("closed at this start"),
+        "{last:?}"
+    );
+    assert!(view(&kernel, session).await.closed.is_some(), "closed now");
+    again.stop(Duration::from_secs(5)).await;
+    kernel.stop("test").await;
+}
+
+/// #438 review blocker, a run's own end: a run that ends (here at its wall
+/// time) after the session store stopped cannot close its session. It is
+/// recorded saying so, its note stays, and the next start closes it.
+#[tokio::test]
+async fn a_run_that_cannot_close_its_session_keeps_the_note() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    born(&kernel);
+    let runs = Arc::new(Runs::default());
+    let helper = Helper::new(Script::Hang);
+    let clock = TestClock::at("2026-12-06T12:00:30Z");
+    let scheduler = Scheduler::start(
+        runner(
+            &kernel,
+            &runs,
+            &helper,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ),
+        Loaded {
+            schedules: vec![manifest("beat", "", "[budget]\nwall_seconds = 1\n")],
+            refused: vec![],
+        },
+    );
+    come(&scheduler, &clock, "2026-12-06T12:01:00Z").await;
+    wait_for("the spawn", || helper.spawned().len() == 1).await;
+    let session = runs.issued.lock().unwrap()[0].0;
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let last = last_due(&scheduler, "2026-12-06T12:01:00Z").await;
+    assert_eq!(last.outcome, Outcome::Killed, "{last:?}");
+    assert!(
+        last.detail
+            .as_deref()
+            .unwrap()
+            .contains("its session could not be closed"),
+        "{last:?}"
+    );
+    wait_for("the record on disk", || {
+        load_state(&state_path(&paths))
+            .schedules
+            .contains_key("beat")
+    })
+    .await;
+    assert!(
+        load_state(&state_path(&paths)).held.contains_key(&session),
+        "the note stays"
+    );
+    scheduler.stop(Duration::from_secs(5)).await;
+
+    let kernel = f.boot().await.unwrap();
+    let again = beat_scheduler(
+        &kernel,
+        &Arc::new(Runs::default()),
+        &Helper::new(Script::Exit(0)),
+    );
+    let last = reclaimed(&kernel, "beat").await;
+    assert!(
+        last.detail
+            .as_deref()
+            .unwrap()
+            .contains("closed at this start"),
+        "{last:?}"
+    );
+    assert!(view(&kernel, session).await.closed.is_some());
+    again.stop(Duration::from_secs(5)).await;
+    kernel.stop("test").await;
+}
+
+/// #438 review: a start records only what it knows. A noted session found
+/// already closed had ended before (the give-back closed it, or the run
+/// did), its record lost: `unknown`, with the session's own close message,
+/// not "abandoned". One that is gone is `unknown` too. Both notes go.
+#[tokio::test]
+async fn a_session_found_closed_or_gone_is_recorded_as_unknown() {
+    use andromeda_runtime::sessions::CreateSession;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let sessions = kernel.session_service.clone().unwrap();
+    let created = sessions
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin: SessionOrigin::Heartbeat,
+                requested_mode: None,
+                client_ref: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let SessionView::Full(view) = created.view else {
+        panic!("corrupt");
+    };
+    let closed = view.id;
+    sessions
+        .close(
+            Principal::Kernel,
+            closed,
+            Some("scheduled run of beat: Ran".into()),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let gone = SessionId::new();
+    let path = state_path(&kernel.paths);
+    let noted = |schedule: &str| HeldSession {
+        schedule: schedule.into(),
+        due: t("2026-12-06T12:01:00Z"),
+        at: t("2026-12-06T12:01:01Z"),
+    };
+    let state = State {
+        held: [(closed, noted("beat")), (gone, noted("other"))].into(),
+        ..State::default()
+    };
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    save_state(&path, &state).unwrap();
+
+    let scheduler = beat_scheduler(
+        &kernel,
+        &Arc::new(Runs::default()),
+        &Helper::new(Script::Exit(0)),
+    );
+    let last = reclaimed(&kernel, "beat").await;
+    assert_eq!(last.outcome, Outcome::Unknown, "{last:?}");
+    assert_eq!(last.session, Some(closed));
+    let detail = last.detail.unwrap();
+    assert!(
+        detail.contains("closed before andromedad last stopped"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("the session says: scheduled run of beat: Ran"),
+        "{detail}"
+    );
+    assert!(!detail.contains("abandoned"), "{detail}");
+    let other = load_state(&path).schedules["other"].clone();
+    assert_eq!(other.outcome, Outcome::Unknown, "{other:?}");
+    assert!(other.detail.unwrap().contains("its session is gone"));
+    scheduler.stop(Duration::from_secs(5)).await;
+    kernel.stop("test").await;
+}
+
+/// #438 review: a run whose session `state.json` cannot note does not go
+/// on. With a directory where the atomic write puts its temporary file,
+/// the run fails: nothing is spawned, no token is issued, and its session
+/// is closed.
+#[tokio::test]
+async fn a_run_whose_session_cannot_be_noted_never_runs() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    born(&kernel);
+    let tmp = state_path(&kernel.paths).with_file_name(".state.json.tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    let runs = Arc::new(Runs::default());
+    let helper = Helper::new(Script::Exit(0));
+    let clock = TestClock::at("2026-12-06T12:00:30Z");
+    let scheduler = Scheduler::start(
+        runner(
+            &kernel,
+            &runs,
+            &helper,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ),
+        Loaded {
+            schedules: vec![manifest("beat", "", "")],
+            refused: vec![],
+        },
+    );
+    come(&scheduler, &clock, "2026-12-06T12:01:00Z").await;
+    let last = last_due(&scheduler, "2026-12-06T12:01:00Z").await;
+    assert_eq!(last.outcome, Outcome::Failed, "{last:?}");
+    assert!(
+        last.detail
+            .as_deref()
+            .unwrap()
+            .contains("could not be noted"),
+        "{last:?}"
+    );
+    assert!(helper.spawned().is_empty(), "nothing spawned");
+    assert!(runs.tokens().is_empty(), "no token");
+    assert!(view(&kernel, last.session.unwrap()).await.closed.is_some());
+    scheduler.stop(Duration::from_secs(5)).await;
+    kernel.stop("test").await;
+}
+
+/// #438 review: a `state.json` that cannot be read is moved aside at the
+/// start, not replaced, so what it notes is kept for a person.
+#[tokio::test]
+async fn an_unreadable_state_is_moved_aside_at_the_start() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let path = state_path(&kernel.paths);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "{ not json").unwrap();
+    let scheduler = beat_scheduler(
+        &kernel,
+        &Arc::new(Runs::default()),
+        &Helper::new(Script::Exit(0)),
+    );
+    let aside: Vec<PathBuf> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("state.json.unreadable-")
+        })
+        .collect();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(fs::read_to_string(&aside[0]).unwrap(), "{ not json");
+    assert!(!path.exists(), "nothing written over it");
+    scheduler.stop(Duration::from_secs(5)).await;
     kernel.stop("test").await;
 }
 
