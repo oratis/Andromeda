@@ -279,7 +279,7 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(who["principal"], "kernel");
     let (status, health) = get(&socket, "/v2/health").await;
     assert_eq!(status, 200);
-    // No executor service yet (T06-10): never reported as "ok".
+    // Steps not run yet (`PENDING_STEPS`): never reported as "ok".
     assert_eq!(health["status"], "degraded");
     assert_eq!(health["volume_schema"], 1);
     // F06 §3.2 keys this build cannot fill yet are present as null.

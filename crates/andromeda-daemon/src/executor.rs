@@ -7,9 +7,12 @@
 //! - **The backend** ([`LinkBackend`]) takes the helper's client from the
 //!   link on every call, as the stop hooks do, so a reconnect needs no
 //!   swap; without a helper every call is `sandbox_unavailable`. Its
-//!   capabilities are the connection's handshake, the floor for spawn
-//!   requirements (#313 review): a push lowers the posture, never what a
-//!   spawn must have.
+//!   capabilities are the connection's handshake, and a spawn requires the
+//!   link's floor (every mechanism any handshake on it reported), this
+//!   handshake and the latest report, as step 13's services do (#320,
+//!   #349 review). A helper that lacks one of them, by a push or a
+//!   reconnect to a weaker one, is no sandbox: executions are refused
+//!   (`sandbox_unavailable`), never run with less.
 //! - **The context** ([`KernelExec`]) is the kernel context's snapshot:
 //!   the stop flag, the posture and its digest, the generation, and the
 //!   `[exec]` and `[ceiling]` rules of the generation in force.
@@ -17,6 +20,11 @@
 //!   name the call T02 allowed (`ExecOrigin::Authorized`, checked against
 //!   the session service's calls), an operator's are the operator's, and
 //!   the kernel's own runs are `ExecOrigin::Kernel`.
+//! - **A new personal mount** ([`kill_on_new_mounts`]): every execution
+//!   whose sandbox was decided without it ends `posture_changed` (T06
+//!   §4.14), at once; the services' restart waits for the mount table to
+//!   settle (`start::restart_on_new_mounts`), an execution is not let read
+//!   the mount meanwhile.
 //! - **Not yet**: the egress proxy (T06-11) does not run, so no proxy
 //!   credential is handed out (`egress: None`), and the deployment
 //!   configuration's `[executor]` section (T06 §5) is not parsed: its
@@ -28,8 +36,8 @@ use andromeda_core::{GenerationId, NetworkNeed, Posture, PostureKind};
 use andromeda_executor::backend::{BackendError, BoxFut, SandboxBackend};
 use andromeda_executor::profile::{self, PathContext, ProfileSet};
 use andromeda_executor::proto::{
-    Account, AptRequest, HelperCapabilities, KillAllOk, LiveSpawn, ProfileName, SpawnId,
-    SpawnRequest,
+    Account, AptRequest, HelperCapabilities, KillAllOk, LiveSpawn, ProfileName, Requirements,
+    SpawnId, SpawnRequest,
 };
 use andromeda_executor::spawner::{ControlEvent, ProcessConnection, SpawnerClient};
 use andromeda_executor::store::{
@@ -83,6 +91,26 @@ impl LinkBackend {
     fn client(&self) -> Result<Arc<SpawnerClient>, BackendError> {
         self.link.current().ok_or(BackendError::Unavailable)
     }
+
+    /// What a spawn requires now ([`crate::start::require_reported`] over
+    /// the link's floor and `built`), or `None` when the helper connected
+    /// now lacks some of it.
+    fn required(&self, built: Requirements) -> Option<Requirements> {
+        let handshake = self.link.handshake()?;
+        let reported = self.link.reported();
+        let floor = self.link.floor();
+        let built = Requirements {
+            landlock: built.landlock || floor.landlock,
+            seccomp: built.seccomp || floor.seccomp,
+            cgroup: built.cgroup || floor.cgroup,
+        };
+        let require = crate::start::require_reported(built, Some(&handshake), reported.as_deref());
+        let lacks = [Some(handshake), reported]
+            .into_iter()
+            .flatten()
+            .any(|caps| !crate::start::missing(require, &caps).is_empty());
+        (!lacks).then_some(require)
+    }
 }
 
 impl SandboxBackend for LinkBackend {
@@ -92,12 +120,28 @@ impl SandboxBackend for LinkBackend {
             .map_or_else(|| "none".to_owned(), |caps| caps.backend.clone())
     }
 
+    /// The connection's handshake, or none while the helper lacks part of
+    /// the floor (see the module).
     fn capabilities(&self) -> Option<HelperCapabilities> {
+        self.required(Requirements {
+            landlock: false,
+            seccomp: false,
+            cgroup: false,
+        })?;
         self.link.handshake().map(|caps| (*caps).clone())
     }
 
-    fn spawn(&self, request: SpawnRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
-        Box::pin(async move { Ok(self.client()?.spawn(request).await?) })
+    fn spawn(
+        &self,
+        mut request: SpawnRequest,
+    ) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        Box::pin(async move {
+            let client = self.client()?;
+            request.require = self
+                .required(request.require)
+                .ok_or(BackendError::Unavailable)?;
+            Ok(client.spawn(request).await?)
+        })
     }
 
     fn apt(&self, request: AptRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
@@ -222,6 +266,35 @@ impl AuditSink for ExecAudit {
                 .map_err(|e| StoreError::Unavailable(e.to_string()))
         })
     }
+}
+
+/// T06 §4.14: on each posture with personal mounts, end the executions
+/// whose sandbox was decided without one of them
+/// ([`ExecService::posture_changed`]). Runs until the posture's sender is
+/// dropped (the daemon's life).
+#[must_use = "the watcher runs until the posture's sender is dropped; abort it to stop it sooner"]
+pub fn kill_on_new_mounts(
+    mut changes: tokio::sync::watch::Receiver<Option<crate::posture::PostureChange>>,
+    exec: Arc<ExecService>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let mounts: Vec<std::path::PathBuf> = changes
+                .borrow_and_update()
+                .as_ref()
+                .map(|c| c.posture.personal_mounts.clone())
+                .unwrap_or_default();
+            if !mounts.is_empty() {
+                let killed = exec.posture_changed(&mounts).await;
+                if killed > 0 {
+                    tracing::warn!(killed, "new personal mounts: executions ended (T06 §4.14)");
+                }
+            }
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 /// What the executor service is made of at startup.

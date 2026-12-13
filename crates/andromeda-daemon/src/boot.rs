@@ -420,7 +420,15 @@ async fn boot_locked(
     })
     .await
     {
-        Ok(service) => Some(Arc::new(service)),
+        Ok(service) => {
+            let service = Arc::new(service);
+            // Runs as long as the posture does (the daemon's life).
+            drop(crate::executor::kill_on_new_mounts(
+                posture.changes(),
+                Arc::clone(&service),
+            ));
+            Some(service)
+        }
         Err(error) => {
             tracing::error!(%error, "the executor service could not open: executions are refused");
             None
@@ -1493,6 +1501,9 @@ struct HealthState {
     writer: Writer,
     volume_schema: u32,
     safe_mode: crate::safe_mode::SafeMode,
+    /// Whether the executor service opened (T06-10): one that did not is
+    /// its own reason in the health body (#349 review).
+    executor_open: bool,
 }
 
 /// The posture in force as `GET /v2/health` summarizes it (F06 §3.2).
@@ -1523,9 +1534,16 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
     } else if safe_mode.active {
         "safe_mode"
     } else {
-        // Steps 10–11 and 14 are not run yet: never "ok" (the executor
-        // service runs, but nothing a tool needs besides it does).
-        "degraded"
+        // At most `degraded` while a startup step is not run
+        // (`PENDING_STEPS`, also listed in `daemon.started`) or the
+        // executor service did not open (#349 review).
+        #[allow(clippy::const_is_empty)] // empty once every step runs
+        let pending = !PENDING_STEPS.is_empty();
+        if pending || !s.executor_open {
+            "degraded"
+        } else {
+            "ok"
+        }
     };
     let tail = s
         .writer
@@ -1547,6 +1565,7 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
         "generation": null,
         "approvals": null,
         "posture": posture_summary(&s.context),
+        "executor": {"open": s.executor_open},
         "audit": {"tail_seq": tail.as_ref().map(|t| t.seq), "tail_hash": tail.map(|t| t.hash),
                   "writable": writable},
         "disk": null,
@@ -1592,6 +1611,7 @@ impl Booted {
             stop: Arc::clone(&self.emergency),
             writer: self.writer.clone(),
             safe_mode: self.safe_mode.clone(),
+            executor_open: self.executor.is_some(),
             volume_schema: match &self.volume {
                 VolumeStatus::Initialized { version } | VolumeStatus::Current { version } => {
                     *version
@@ -1872,7 +1892,8 @@ impl Booted {
                         self.model_gateway.stop_switch(),
                         &parked,
                     )
-                    .with_helper(self.helper.clone()),
+                    .with_helper(self.helper.clone())
+                    .with_executor(self.executor.clone()),
                 ));
                 if self.held == crate::safe_mode::AtStart::Recovered {
                     lisa_ready_ends_safe_mode(self.safe_mode.clone(), Arc::clone(&supervisor));

@@ -1303,10 +1303,12 @@ POST /v2/exec/{id}/resize   {"rows":50,"cols":132}         → ExecService::resi
 - **路径**：`cwd` 与 `write_roots` 在 `andromedad` 里解析符号链接，但路径可以尚不存在，工具进程可能在启动器打开它之前放一个符号链接进去；启动器打开写授予时不跟随符号链接（§4.7，T06-4），挡住这一点。
 
 **在 `andromedad` 里接入**（协调方 2026-12-12：Track B；[`crates/andromeda-daemon/src/executor.rs`](../../../crates/andromeda-daemon/src/executor.rs)，测试在 [`tests/executor.rs`](../../../crates/andromeda-daemon/tests/executor.rs)）：
-- **何时打开**：启动第 7 步之后紧接着打开，填进 `Booted.exec`（Track C 的 `/v2/exec` 路由经 `ExecPort` 用它）与 `Booted.executor`（内核自己的运行：T08 的软件包步骤与 `packages.present`，经 `ExecRunner`）。助手连没连上都打开：没连上时每次运行都是 `sandbox_unavailable`。打不开（目录建不成、审计拒绝写在途表的残留项）时记日志，执行一律被拒，内核照常运行。
-- **后端 `LinkBackend`**：每次调用都从第 7 步的 `HelperLink` 取当前连接（与停止钩子一样），重连不用换后端。能力取连接的握手：这是 spawn 要求的下限（#313 评审），推送只能调低姿态，不能调低 spawn 必须具备的东西；有对抗测试。`subscribe` 从不取连接的控制事件（`maintain` 必须第一个订阅，#313）。
+- **何时打开**：启动第 7 步之后紧接着打开，填进 `Booted.exec`（Track C 的 `/v2/exec` 路由经 `ExecPort` 用它）与 `Booted.executor`（内核自己的运行：T08 的软件包步骤与 `packages.present`，经 `ExecRunner`）。助手连没连上都打开：没连上时每次运行都是 `sandbox_unavailable`。打不开（目录建不成、审计拒绝写在途表的残留项）时记日志，执行一律被拒，内核照常运行；`GET /v2/health` 的 `executor.open` 为 `false`，`status` 至多为 `degraded`（F06 §3.2，#349 复审）。
+- **后端 `LinkBackend`**：每次调用都从第 7 步的 `HelperLink` 取当前连接（与停止钩子一样），重连不用换后端。能力取连接的握手。spawn 要求的是三者的并集，与第 13 步的服务一样（#320、#349 复审）：链路的下限（`HelperLink::floor`，这条链路上任何一次握手报告过的机制）、这次连接的握手、最新的报告。当前助手缺其中任何一项时（推送报低，或重连到更弱的助手），能力答"无"，执行一律 503 `sandbox_unavailable`，已经建好的 spawn 在送出前被拒，绝不以更少的机制运行。有对抗测试。`subscribe` 从不取连接的控制事件（`maintain` 必须第一个订阅，#313）。
 - **上下文 `KernelExec`**：取内核上下文的快照，包括停止标志、姿态与摘要、代际，以及当前代际的 `[exec]`（缺省档位、`max`）与内置 `[ceiling]`（`exec`、按姿态的 `exec_max_network`）。没有 `[exec]` 时缺省档位是出厂的 `workspace`，上限取天花板。
 - **审计 `ExecAudit`**：写进 T03 的审计日志，同步落盘。
+- **新的个人挂载**（§4.14，#349 复审）：`kill_on_new_mounts` 订阅姿态变化，立即调 `ExecService::posture_changed`。沙箱决定时没有见过某个当前挂载的执行（每个执行记着决定它时姿态里的挂载）会被杀掉进程组，退出原因记 `posture_changed`。只列出已知挂载的重新评估什么都不杀，apt 通道不受影响。姿态服务先把新姿态放进上下文、再发出变化，所以登记执行时再核对一次：检查期间出现了新挂载的请求答 422 `posture_violation`，不会在扫描之后漏登记。执行不等挂载表稳定，因为等待期间它可以读新挂载；服务的重启要等（`MOUNT_SETTLE`）。
+- **紧急停止**：停止钩子的 `kill_all{tool}` 经 `ExecService::kill_all`。它先把在跑的执行标成 `stopped` 再请助手杀，所以记录是 `stopped` 而不是 `signaled`（§4.12.8，#349 复审）。
 - **还没有的**：
   - 出网代理（T06-11）还没跑，所以不发代理凭据（`egress: None`）；
   - 部署配置的 `[executor]` 段（§5）还不解析，用它的缺省值；
@@ -1387,7 +1389,7 @@ impl ExecService {
 | 某档位校验失败 | 该档位不可用，用到它的请求 503 `sandbox_unavailable`，`details.profile` |
 | 自检某项失败 | 对应特征记为不可用（例如 Landlock 声称可用但 `landlock_write` 没被拒），能力报告与姿态如实反映 |
 | `require.*` 为真而启动器该步失败 | `spawn_failed`、退出码 125，**不降级重试** |
-| 姿态变化：出现新的个人数据挂载 | 全部 `tool` 执行写 `posture_changed` 并 `kill_all{block_new:false}`；监督器重启 `tool` 的服务，按新的 `hidden_paths` 重建沙箱（`lisa` 的 `service-lisa` 档位不隐藏个人挂载，不重启；T04 §4.3 第 13 步，#320） |
+| 姿态变化：出现新的个人数据挂载 | 沙箱决定时没见过该挂载的 `tool` 执行写 `posture_changed`，逐个杀掉进程组（`ExecService::posture_changed`）。不用 `kill_all{tool}`，因为它会连带结束 `tool` 的服务；监督器重启 `tool` 的服务，按新的 `hidden_paths` 重建沙箱（`lisa` 的 `service-lisa` 档位不隐藏个人挂载，不重启；T04 §4.3 第 13 步，#320） |
 | 出网过滤表被删除 | `capabilities_changed` → T07 把 `EgressControl` 重判为 `Cooperative`；已运行的执行不受影响 |
 | 授权核对失败 | 422 / 409（§4.12.3），并写审计（§4.15） |
 | 审计写入失败 | 按 T04 §4.12：拒绝新执行（503），在途执行继续到结束 |

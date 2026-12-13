@@ -14,8 +14,11 @@ use andromeda_daemon::posture::{HelperLink, Intervals, maintain};
 use andromeda_executor::backend::{BackendError, SandboxBackend};
 use andromeda_executor::proto::{
     ClientMessage, Direction, Frame, FrameDecoder, HelloOk, HelperCapabilities, HelperMessage,
+    Signal,
 };
+use andromeda_executor::spawner::{ControlEvent, ProcessConnection, ProcessControl, ProcessEvent};
 use andromeda_runtime::sessions::KernelContext as _;
+use chrono::Utc;
 use serde_json::{Value, json};
 use support::{Fixture, call};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -44,7 +47,6 @@ fn weaker() -> HelperCapabilities {
 }
 
 /// What the fake helper is told to do.
-#[allow(dead_code)] // `Close` is the posture tests'
 enum Cmd {
     /// Take the next connection with this handshake.
     Serve(HelperCapabilities),
@@ -170,6 +172,36 @@ async fn the_service_is_open_after_step_seven() {
     kernel.stop("test").await;
 }
 
+/// An executor service that cannot open does not refuse the start, and is
+/// its own reason in the health body (#349 review): `executor.open` is
+/// false and `/v2/exec` answers the route's "not running".
+#[tokio::test]
+async fn an_executor_that_cannot_open_is_named_in_health() {
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let kernel = f.boot().await.unwrap();
+    // The spill directory cannot be made: its parent is a file.
+    let cache = kernel.paths.cache_dir();
+    kernel.stop("test").await;
+    std::fs::remove_dir_all(&cache).unwrap();
+    std::fs::write(&cache, b"not a directory").unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert!(kernel.executor.is_none() && kernel.exec.is_none());
+    let router = kernel.control_router();
+    let (status, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(status, 200);
+    assert_eq!(health["executor"]["open"], false, "{health}");
+    assert_eq!(health["status"], "degraded");
+    let (status, body) = call(&router, f.me + 3, "POST", "/v2/exec", &operator_body()).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (503, &json!("sandbox_unavailable")),
+        "{body}"
+    );
+    kernel.stop("test").await;
+}
+
 /// Executions a previous instance left in its in-flight table are settled
 /// at the open (`exec.finished`, `orphaned`), through the kernel's audit
 /// log: the service's audit sink is wired.
@@ -226,10 +258,12 @@ async fn the_rules_are_the_generations_exec_and_the_ceiling() {
 }
 
 /// The backend over the link: nothing without a helper; with one, its
-/// capabilities are the connection's handshake even after the helper
-/// pushes less (#313 review: a push lowers the posture, never what a spawn
-/// must have). Adversarial: following the latest report would let a
-/// helper that claims less lower the sandbox every spawn requires.
+/// capabilities are the connection's handshake. A helper that then pushes
+/// less, or a reconnect to a weaker one, is no sandbox until it reports
+/// the floor again (#313, #349 review: never a spawn with less than any
+/// handshake on the link reported). Adversarial: following the latest
+/// report, or the latest handshake, would let a helper that claims less
+/// lower the sandbox every execution gets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_backend_keeps_the_handshake_as_its_floor() {
     let none = LinkBackend::new(HelperLink::new(None));
@@ -274,7 +308,61 @@ async fn the_backend_keeps_the_handshake_as_its_floor() {
         .wait_for(|r| r.as_deref() == Some(&weaker()))
         .await
         .unwrap();
-    assert_eq!(backend.capabilities(), Some(handshake()), "the floor stays");
+    assert_eq!(
+        backend.capabilities(),
+        None,
+        "less than the floor: no sandbox"
+    );
+    assert_eq!(
+        link.floor(),
+        andromeda_daemon::start::requirements(&handshake())
+    );
+    helper.send(Cmd::Push(handshake())).unwrap();
+    reports
+        .wait_for(|r| r.as_deref() == Some(&handshake()))
+        .await
+        .unwrap();
+    assert_eq!(backend.capabilities(), Some(handshake()));
+
+    // A reconnect to a weaker helper: its own handshake is no floor.
+    helper.send(Cmd::Close).unwrap();
+    clients.wait_for(Option::is_none).await.unwrap();
+    helper.send(Cmd::Serve(weaker())).unwrap();
+    clients.wait_for(Option::is_some).await.unwrap();
+    assert_eq!(link.handshake().as_deref(), Some(&weaker()));
+    assert_eq!(
+        backend.capabilities(),
+        None,
+        "a weaker helper is no sandbox"
+    );
+    // A spawn built while the stronger helper was there (or asking for
+    // nothing) is refused before it reaches the weaker one.
+    let Ok(ClientMessage::Spawn(mut request)) = ClientMessage::decode(include_str!(
+        "../../andromeda-executor/tests/golden/spawn.json"
+    )) else {
+        panic!("the golden spawn is a spawn");
+    };
+    request.require = andromeda_executor::proto::Requirements {
+        landlock: false,
+        seccomp: false,
+        cgroup: false,
+    };
+    let spawned = tokio::time::timeout(Duration::from_secs(5), backend.spawn(*request))
+        .await
+        .expect("refused at once, not sent");
+    assert!(matches!(spawned, Err(BackendError::Unavailable)));
+    // The executor over this link refuses rather than runs with less.
+    let exec = booted.executor.as_ref().unwrap();
+    exec.replace_backend(Arc::new(LinkBackend::new(link.clone())));
+    let refused = exec
+        .start(
+            andromeda_executor::ExecOrigin::Operator,
+            serde_json::from_str(&operator_body()).unwrap(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.body().error, "sandbox_unavailable");
 
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), task)
@@ -282,4 +370,368 @@ async fn the_backend_keeps_the_handshake_as_its_floor() {
         .unwrap()
         .unwrap();
     booted.stop("test").await;
+}
+
+/// Plays a helper whose every spawn starts and runs until it is killed,
+/// one by one or by `kill_all`.
+#[derive(Default)]
+struct Holding {
+    live: Arc<std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<ProcessControl>>>>,
+}
+
+fn applied(
+    request: &andromeda_executor::proto::SpawnRequest,
+) -> andromeda_executor::proto::Applied {
+    use andromeda_executor::proto::{
+        Applied, AppliedLandlock, AppliedRlimits, AppliedSeccomp, InetRule, LandlockStatus,
+    };
+    Applied {
+        spawn_id: request.spawn_id,
+        launch_digest: request.launch_digest().unwrap(),
+        program_resolved: format!("/usr/bin/{}", request.program),
+        uid: 1_000_000,
+        gid: 1_000_000,
+        groups: vec![],
+        no_new_privs: true,
+        rlimits: AppliedRlimits {
+            core: 0,
+            nofile: 65536,
+            cpu: None,
+            nproc: None,
+            address_space: None,
+        },
+        landlock: AppliedLandlock {
+            status: LandlockStatus::FullyEnforced,
+            abi: Some(6),
+            rules: 1,
+            net: false,
+            scopes: vec![],
+            skipped: vec![],
+        },
+        seccomp: Some(AppliedSeccomp {
+            policy: "standard".into(),
+            inet: InetRule::DenyAll,
+        }),
+        cgroup: true,
+        hidden_ok: true,
+        caps: Vec::new(),
+        mount_ns: None,
+    }
+}
+
+impl SandboxBackend for Holding {
+    fn name(&self) -> String {
+        handshake().backend
+    }
+    fn capabilities(&self) -> Option<HelperCapabilities> {
+        Some(handshake())
+    }
+    fn spawn(
+        &self,
+        request: andromeda_executor::proto::SpawnRequest,
+    ) -> andromeda_executor::backend::BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        use andromeda_executor::proto::{Exit, ExitUsage, Started};
+        let live = Arc::clone(&self.live);
+        Box::pin(async move {
+            let (events_tx, events) = tokio::sync::mpsc::channel(8);
+            let (control, mut control_rx) = tokio::sync::mpsc::channel(8);
+            // `kill_all` reaches the process as a KILL of its group.
+            let (kill_tx, mut kill_rx) = tokio::sync::mpsc::channel(1);
+            live.lock().unwrap().push(kill_tx);
+            tokio::spawn(async move {
+                let applied = applied(&request);
+                let _ = events_tx
+                    .send(ProcessEvent::Started(Started {
+                        spawn_id: request.spawn_id,
+                        program_resolved: applied.program_resolved.clone(),
+                        launch_digest: applied.launch_digest.clone(),
+                        applied: Box::new(applied),
+                    }))
+                    .await;
+                loop {
+                    let message = tokio::select! {
+                        m = control_rx.recv() => m,
+                        m = kill_rx.recv() => m,
+                    };
+                    let Some(message) = message else { return };
+                    if let ProcessControl::Signal(Signal::Kill, _) = message {
+                        let _ = events_tx
+                            .send(ProcessEvent::Exit(Exit {
+                                spawn_id: request.spawn_id,
+                                exit_code: None,
+                                signal: Some("KILL".into()),
+                                usage: ExitUsage {
+                                    cpu_user_ms: None,
+                                    cpu_sys_ms: None,
+                                    memory_peak_bytes: None,
+                                },
+                                oom_kill: false,
+                                leftovers_killed: 0,
+                                backstop: false,
+                            }))
+                            .await;
+                        return;
+                    }
+                }
+            });
+            Ok(ProcessConnection { events, control })
+        })
+    }
+    fn apt(
+        &self,
+        _: andromeda_executor::proto::AptRequest,
+    ) -> andromeda_executor::backend::BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        Box::pin(async { Err(BackendError::Unavailable) })
+    }
+    fn attach(
+        &self,
+        _: andromeda_executor::proto::SpawnId,
+    ) -> andromeda_executor::backend::BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        Box::pin(async { Err(BackendError::Unavailable) })
+    }
+    fn list(
+        &self,
+    ) -> andromeda_executor::backend::BoxFut<
+        '_,
+        Result<Vec<andromeda_executor::proto::LiveSpawn>, BackendError>,
+    > {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn kill_all(
+        &self,
+        accounts: Vec<andromeda_executor::proto::Account>,
+        blocked: bool,
+    ) -> andromeda_executor::backend::BoxFut<
+        '_,
+        Result<andromeda_executor::proto::KillAllOk, BackendError>,
+    > {
+        let live: Vec<_> = self.live.lock().unwrap().drain(..).collect();
+        Box::pin(async move {
+            let killed_spawns = u32::try_from(live.len()).unwrap();
+            for kill in live {
+                let _ = kill
+                    .send(ProcessControl::Signal(
+                        Signal::Kill,
+                        andromeda_executor::proto::SignalTarget::Group,
+                    ))
+                    .await;
+            }
+            Ok(andromeda_executor::proto::KillAllOk {
+                accounts,
+                killed_spawns,
+                swept_pids: Some(0),
+                remaining: Some(0),
+                blocked,
+            })
+        })
+    }
+    fn unblock(
+        &self,
+        _: Vec<andromeda_executor::proto::Account>,
+    ) -> andromeda_executor::backend::BoxFut<'_, Result<(), BackendError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ControlEvent> {
+        tokio::sync::broadcast::channel(1).1
+    }
+}
+
+/// #349 review, T06 §4.14: a personal mount that appears (the mount table
+/// read again at the mount interval, as `maintain` does) ends a running
+/// execution whose sandbox was decided without it, `posture_changed`,
+/// through the watcher boot starts. Adversarial: without it, `sleep 3000;
+/// cat /mnt/new/*` reads the new mount for its whole wall clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_personal_mount_ends_running_executions() {
+    use andromeda_daemon::posture::{Inputs, PostureState};
+    use andromeda_env::Trigger;
+    use andromeda_executor::ExecOrigin;
+    use andromeda_executor::api::{ExecEvent, ExecRequest, ExitReason};
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let booted = f.boot().await.unwrap();
+    let exec = Arc::clone(booted.executor.as_ref().unwrap());
+    exec.replace_backend(Arc::new(Holding::default()));
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let table = root.path().join("proc/self/mountinfo");
+    std::fs::create_dir_all(table.parent().unwrap()).unwrap();
+    std::fs::write(&table, "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+    let state = Arc::new(PostureState::new(
+        Inputs {
+            deploy: andromeda_env::overrides::DeployPosture::default(),
+            harness_toml: root.path().join("none/harness.toml"),
+            identity: andromeda_env::report::IdentityFinding {
+                kernel_uid: Some(f.me),
+                harness_uid: Some(f.me + 1),
+                tool_uid: Some(f.me + 2),
+            },
+            ours: Vec::new(),
+            workspace: Vec::new(),
+            host_channel_vsock: false,
+            profile: Err("not needed".into()),
+            fs: Arc::new(andromeda_env::hostfs::FixtureFs::new(root.path())),
+            sys: Arc::new(andromeda_env::hostfs::RealSys),
+        },
+        Arc::clone(&booted.context),
+        booted.audit.clone(),
+    ));
+    state
+        .evaluate(Trigger::Startup, Some(Some(handshake())), Utc::now())
+        .await
+        .unwrap();
+    let watcher =
+        andromeda_daemon::executor::kill_on_new_mounts(state.changes(), Arc::clone(&exec));
+
+    let request: ExecRequest = serde_json::from_value(json!({
+        "action": {"kind": "execute", "program": "sleep", "args": ["3000"],
+                   "cwd": booted.paths.workspace(), "env": {"mode": "minimal"},
+                   "network": "none", "write_roots": [],
+                   "limits": {"wall_seconds": 3600, "cpu_seconds": null, "memory_bytes": null,
+                              "max_processes": null, "output_bytes": 1_048_576}},
+        "stdin": "none", "tty": false}))
+    .unwrap();
+    let mut stream = exec.start(ExecOrigin::Operator, request).await.unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(maintain(
+        Arc::clone(&state),
+        root.path().join("no-helper.sock"),
+        HelperLink::new(None),
+        Intervals {
+            mounts: Duration::from_millis(100),
+            periodic: Duration::from_secs(3600),
+        },
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::fs::write(
+        &table,
+        "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:5 /alice /home/alice rw - ext4 /dev/sdb1 rw\n",
+    )
+    .unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = stream.events.recv().await {
+            if let ExecEvent::Exit(exit) = event {
+                return Some(exit);
+            }
+        }
+        None
+    })
+    .await
+    .expect("the execution ends within 10 s")
+    .expect("an exit event");
+    assert_eq!(exit.reason, ExitReason::PostureChanged);
+    watcher.abort();
+    stop.send(()).unwrap();
+    task.await.unwrap();
+    booted.stop("test").await;
+}
+
+/// Records step 13's spawns; each runs until signalled.
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<andromeda_executor::proto::SpawnRequest>>);
+
+impl andromeda_daemon::supervisor::Launch for Recorder {
+    fn spawn(
+        &self,
+        request: andromeda_executor::proto::SpawnRequest,
+    ) -> andromeda_daemon::supervisor::BoxFut<
+        '_,
+        Result<andromeda_daemon::supervisor::ServiceProcess, String>,
+    > {
+        use andromeda_daemon::supervisor::{ExitInfo, ServiceEvent, ServiceProcess};
+        self.0.lock().unwrap().push(request);
+        Box::pin(async {
+            let (events, rx) = tokio::sync::mpsc::channel(16);
+            let (signals, mut signalled) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                let _ = events.send(ServiceEvent::Started { pid: Some(7) }).await;
+                let _ = signalled.recv().await;
+                let _ = events
+                    .send(ServiceEvent::Exited(ExitInfo {
+                        code: Some(0),
+                        signal: None,
+                        oom_kill: false,
+                    }))
+                    .await;
+            });
+            Ok(ServiceProcess {
+                events: rx,
+                signals,
+            })
+        })
+    }
+}
+
+/// No LISA is installed here: the preflight passes anyway.
+struct Installed;
+
+impl andromeda_daemon::start::LisaPreflight for Installed {
+    fn check(
+        &self,
+        _paths: &andromeda_core::Paths,
+    ) -> andromeda_daemon::supervisor::BoxFut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// #349 review, T06 §4.12.8: the emergency stop's `kill_all{tool}` goes
+/// through the executor service, so a running execution ends `stopped`.
+/// Adversarial: through the raw helper client the process dies all the
+/// same, but its record says `signaled`, as if something else had killed
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_emergency_stop_records_executions_stopped() {
+    use andromeda_executor::ExecOrigin;
+    use andromeda_executor::api::{ExecEvent, ExitReason};
+    let Some(f) = Fixture::new() else {
+        return;
+    };
+    let mut kernel = f.boot().await.unwrap();
+    let exec = Arc::clone(kernel.executor.as_ref().unwrap());
+    let holding = Arc::new(Holding::default());
+    exec.replace_backend(Arc::clone(&holding) as _);
+    kernel.lisa_preflight = Arc::new(Installed);
+    kernel.start_services_with(Some(Arc::new(Recorder::default()) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let request = serde_json::from_value(json!({
+        "action": {"kind": "execute", "program": "sleep", "args": ["3000"],
+                   "cwd": kernel.paths.workspace(), "env": {"mode": "minimal"},
+                   "network": "none", "write_roots": [],
+                   "limits": {"wall_seconds": 3600, "cpu_seconds": null, "memory_bytes": null,
+                              "max_processes": null, "output_bytes": 1_048_576}},
+        "stdin": "none", "tty": false}))
+    .unwrap();
+    let mut stream = exec.start(ExecOrigin::Operator, request).await.unwrap();
+    for _ in 0..200 {
+        if !holding.live.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    kernel.emergency.set_hook_timeout(Duration::from_secs(5));
+    let _ = kernel
+        .emergency
+        .stop(
+            andromeda_core::Principal::Operator,
+            Some("test".into()),
+            Utc::now(),
+        )
+        .await;
+    let exit = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(event) = stream.events.recv().await {
+            if let ExecEvent::Exit(exit) = event {
+                return Some(exit);
+            }
+        }
+        None
+    })
+    .await
+    .expect("the execution ends within 10 s")
+    .expect("an exit event");
+    assert_eq!(exit.reason, ExitReason::Stopped);
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
 }
