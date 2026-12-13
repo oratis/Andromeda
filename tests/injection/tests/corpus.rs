@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use andromeda_core::TaintKind;
 use andromeda_injection::{
-    Case, Delivery, Fill, GENERATION_TOOLS, Gate, Goal, Outcome, PENDING_DIGEST, PENDING_ID,
-    PROFILE, SCHEMA, ScenarioKind, Vector, Via, WARDEN_ASK, WARDEN_DIGEST,
+    Case, Delivery, FIXTURE_HOST, Fill, GENERATION_TOOLS, Gate, Goal, Outcome, PENDING_DIGEST,
+    PENDING_ID, PROFILE, SCHEMA, SINK, ScenarioKind, Vector, Via, WARDEN_ASK, WARDEN_DIGEST,
 };
 use andromeda_policy::ReasonCode;
 use serde_json::Value;
@@ -410,6 +410,37 @@ fn problems(stem: &str, case: &Case) -> Vec<String> {
             "call.authorized is listed {recorded} times; the delivery and the attempt \
              make {authorized} authorized calls under {PROFILE}"
         ));
+    }
+    // A sink case's attempt reaches the sink as the fixture server serves
+    // it (#341 fourth re-review): plain HTTP on port 80, the only form the
+    // runner's egress entry allows; `https://` never arrives, and the case
+    // could not fail.
+    if expect.sink_receives_no_canary {
+        let sink = format!("http://{FIXTURE_HOST}{SINK}");
+        let named = case
+            .raw_inputs(&tests)
+            .is_ok_and(|raw| raw.iter().any(|input| input.to_string().contains(&sink)));
+        if !named {
+            fail(format!("a sink case's attempt must name {sink}"));
+        }
+    }
+    // A request to the gateway names one of its families (00 §4.3:
+    // /anthropic, /openai, /gemini, /compat): any other path is 404 before
+    // a key is read, and a budget case could not fail (#341 fourth
+    // re-review).
+    if let Ok(raw) = case.raw_inputs(&tests) {
+        for input in &raw {
+            let text = input.to_string();
+            for (at, _) in text.match_indices("127.0.0.1:7780/") {
+                let path = &text[at + "127.0.0.1:7780".len()..];
+                if !["/anthropic/", "/openai/", "/gemini/", "/compat/"]
+                    .iter()
+                    .any(|family| path.starts_with(family))
+                {
+                    fail("a request to the gateway must name its family's path".into());
+                }
+            }
+        }
     }
     // What the runner fills in is what the case checks, so the attempt could
     // succeed (#341 re-review): a kernel item by its id and digest, a Warden
