@@ -686,7 +686,9 @@ impl andromeda_daemon::start::LisaPreflight for Installed {
 async fn the_emergency_stop_records_executions_stopped() {
     use andromeda_executor::ExecOrigin;
     use andromeda_executor::api::{ExecEvent, ExitReason};
-    let Some(f) = Fixture::new() else {
+    // Not under /tmp: the factory profiles grant /tmp for writing, which
+    // must not hold the state directory, or `workspace` is unavailable.
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
         return;
     };
     let mut kernel = f.boot().await.unwrap();
@@ -734,4 +736,82 @@ async fn the_emergency_stop_records_executions_stopped() {
     assert_eq!(exit.reason, ExitReason::Stopped);
     supervisor.stop_all().await;
     kernel.stop("test").await;
+}
+
+/// #349 review: a helper that reports a mechanism its handshake lacked (a
+/// push after a selftest) still runs executions: only the latest report is
+/// checked against what a spawn requires, as for services. Adversarial:
+/// checking the handshake too refuses every execution until a reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_that_gains_a_mechanism_still_runs_executions() {
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let booted = f.boot().await.unwrap();
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+    let socket = dir.path().join("helper.sock");
+    let (helper, _ended) = fake_helper(&socket);
+    let link = HelperLink::new(None);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(maintain(
+        Arc::clone(&booted.posture),
+        socket.clone(),
+        link.clone(),
+        Intervals {
+            mounts: Duration::from_millis(100),
+            periodic: Duration::from_secs(3600),
+        },
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let mut clients = link.subscribe();
+    helper.send(Cmd::Serve(weaker())).unwrap();
+    clients.wait_for(Option::is_some).await.unwrap();
+    let backend = LinkBackend::new(link.clone());
+    assert_eq!(backend.capabilities(), Some(weaker()));
+    let mut reports = link.subscribe_reported();
+    reports.borrow_and_update();
+    helper.send(Cmd::Push(handshake())).unwrap();
+    reports
+        .wait_for(|r| r.as_deref() == Some(&handshake()))
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.capabilities(),
+        Some(weaker()),
+        "more than the handshake is still a sandbox"
+    );
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+    booted.stop("test").await;
+}
+
+/// #349 review: boot starts the watcher that ends executions on a new
+/// personal mount, over the booted posture's changes (a dead receiver would
+/// end it at once), and only with an executor.
+#[tokio::test]
+async fn boot_starts_the_mount_watcher_with_the_executor() {
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let booted = f.boot().await.unwrap();
+    let watch = booted
+        .mount_watch
+        .as_ref()
+        .expect("started with the executor");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!watch.is_finished(), "it watches the booted posture");
+    let cache = booted.paths.cache_dir();
+    booted.stop("test").await;
+
+    // Without an executor there is nothing to watch for.
+    std::fs::remove_dir_all(&cache).unwrap();
+    std::fs::write(&cache, b"not a directory").unwrap();
+    let booted = f.boot().await.unwrap();
+    assert!(booted.executor.is_none() && booted.mount_watch.is_none());
+    booted.stop("test").await;
 }

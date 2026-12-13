@@ -93,23 +93,26 @@ impl LinkBackend {
     }
 
     /// What a spawn requires now ([`crate::start::require_reported`] over
-    /// the link's floor and `built`), or `None` when the helper connected
-    /// now lacks some of it.
+    /// the link's floor and `built`), or `None` when the helper's latest
+    /// report lacks some of it. Only the latest report is checked, as for
+    /// services (`start.rs`): a helper that gained a mechanism since its
+    /// handshake has it (#349 review).
     fn required(&self, built: Requirements) -> Option<Requirements> {
         let handshake = self.link.handshake()?;
-        let reported = self.link.reported();
+        let reported = self
+            .link
+            .reported()
+            .unwrap_or_else(|| Arc::clone(&handshake));
         let floor = self.link.floor();
         let built = Requirements {
             landlock: built.landlock || floor.landlock,
             seccomp: built.seccomp || floor.seccomp,
             cgroup: built.cgroup || floor.cgroup,
         };
-        let require = crate::start::require_reported(built, Some(&handshake), reported.as_deref());
-        let lacks = [Some(handshake), reported]
-            .into_iter()
-            .flatten()
-            .any(|caps| !crate::start::missing(require, &caps).is_empty());
-        (!lacks).then_some(require)
+        let require = crate::start::require_reported(built, Some(&handshake), Some(&reported));
+        crate::start::missing(require, &reported)
+            .is_empty()
+            .then_some(require)
     }
 }
 

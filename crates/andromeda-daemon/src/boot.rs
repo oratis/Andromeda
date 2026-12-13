@@ -188,6 +188,10 @@ pub struct Booted {
     /// The same service, for the kernel's own runs (T08's package step and
     /// `packages.present`, through `andromeda_harness`'s `ExecRunner`).
     pub executor: Option<Arc<andromeda_executor::ExecService>>,
+    /// The watcher that ends executions when a personal mount appears
+    /// (`executor::kill_on_new_mounts`, T06 §4.14), with the executor: it
+    /// runs as long as the posture's sender does.
+    pub mount_watch: Option<tokio::task::JoinHandle<()>>,
     /// Step 7: the posture in force (T07), behind `GET /v2/posture`, and
     /// kept current while serving.
     pub posture: Arc<crate::posture::PostureState>,
@@ -409,7 +413,7 @@ async fn boot_locked(
     // and the kernel's own runs whether or not the helper is connected yet
     // (without one, every run is `sandbox_unavailable`). One that cannot
     // open leaves executions refused, not the kernel down.
-    let exec = match crate::executor::open(crate::executor::Parts {
+    let (exec, mount_watch) = match crate::executor::open(crate::executor::Parts {
         paths,
         config: &config,
         accounts: &resolved,
@@ -423,15 +427,13 @@ async fn boot_locked(
         Ok(service) => {
             let service = Arc::new(service);
             // Runs as long as the posture does (the daemon's life).
-            drop(crate::executor::kill_on_new_mounts(
-                posture.changes(),
-                Arc::clone(&service),
-            ));
-            Some(service)
+            let watch =
+                crate::executor::kill_on_new_mounts(posture.changes(), Arc::clone(&service));
+            (Some(service), Some(watch))
         }
         Err(error) => {
             tracing::error!(%error, "the executor service could not open: executions are refused");
-            None
+            (None, None)
         }
     };
     Ok(Booted {
@@ -478,6 +480,7 @@ async fn boot_locked(
             .clone()
             .map(|service| service as Arc<dyn crate::exec::ExecPort>),
         executor: exec,
+        mount_watch,
         posture,
         helper,
         _lock: lock,
