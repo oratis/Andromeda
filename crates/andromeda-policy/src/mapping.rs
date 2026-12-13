@@ -64,19 +64,30 @@ static WARDEN_MAPPING: [WardenMapping; 11] = [
         &[R::L0Reasoning, R::L3ExternalSideEffect],
     ),
     row("draft", &[K::Reason], &[R::L0Reasoning]),
+    // `Reason` and `Execute` are T11's translation of Andromeda's own MCP
+    // tools (`mcp__andromeda__*`), which Warden counts as `write`.
     external(
         "write",
         &[
+            K::Reason,
             K::WriteFile,
             K::CreateDirectory,
             K::MoveFile,
+            K::Execute,
             K::ExternalCall,
         ],
-        &[R::L1Sandboxed, R::L3ExternalSideEffect],
+        &[
+            R::L0Reasoning,
+            R::L1Sandboxed,
+            R::L2StrongIsolation,
+            R::L3ExternalSideEffect,
+        ],
     ),
+    // `WriteFile` and `MoveFile`: a patch that deletes is `delete` as a
+    // whole, though it may also add or move files.
     external(
         "delete",
-        &[K::DeleteFile, K::ExternalCall],
+        &[K::WriteFile, K::MoveFile, K::DeleteFile, K::ExternalCall],
         &[R::L1Sandboxed, R::L3ExternalSideEffect],
     ),
     row(

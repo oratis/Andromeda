@@ -734,8 +734,8 @@ pub struct ApprovalSubject {
 | `read` | `read`、`ls`、`grep`、`transcribe`；`web_fetch`、`web_search`、`takoapi discover`（出网）；`memory_search` 等无路径的读；`pr_status`、`npm_info` 等派生工具；`github` 的六个只读动作 | `Inspect`、`ReadFile`、`NetworkRequest`、`ExternalCall { operation: "read" }`；※`Reason`（无路径的读）；※`Execute`（派生工具） | L0–L3 | 读放行；出网白名单内放行、外询问；`Execute` 放行带 `ExecConstraints`；`ExternalCall` 每次确认 |
 | `self` | `memory`、`soul_*` 等；`kb_ingest`（出网） | `Reason`；`NetworkRequest`（只有 `kb_ingest`） | L0 / L3 | `Reason` 放行；`kb_ingest` 白名单外询问 |
 | `draft` | `social_compose`、`task_create`、`task_update`、`watch_create` | `Reason` | L0 | 放行 |
-| `write` | `write`、`edit`、`apply_patch`、`mcp`；名称不含其他类别词的 MCP 与未列出的工具 | `WriteFile`、`CreateDirectory`、`MoveFile`、`ExternalCall { operation: "write" }` | L1 / L3 | 工作区内放行；LISA_HOME 内询问（§9 第 16 条） |
-| `delete` | 含删除的 `apply_patch`；名称含删除词的 MCP | `DeleteFile`、`ExternalCall { operation: "delete" }` | L1 / L3 | 工作区内放行 |
+| `write` | `write`、`edit`、`apply_patch`、`mcp`；名称不含其他类别词的 MCP 与未列出的工具 | `WriteFile`、`CreateDirectory`、`MoveFile`、`ExternalCall { operation: "write" }`；※ `Reason`、`Execute`（Andromeda 自己的 MCP 工具 `mcp__andromeda__*`） | L0–L3 | 工作区内放行；LISA_HOME 内询问（§9 第 16 条） |
+| `delete` | 含删除的 `apply_patch`；名称含删除词的 MCP | `DeleteFile`、`ExternalCall { operation: "delete" }`；※ `WriteFile`、`MoveFile`（同一补丁里的新增与移动） | L1 / L3 | 工作区内放行 |
 | `exec` | `bash`、`run_checks` 等派生工具、`scheduled_dispatch`；`task` | `Execute`；※`Reason`（`task`、`scheduled_dispatch list`） | L0 / L2 | 放行，`Execute` 带 `ExecConstraints` |
 | `network` | `takoapi`（`discover` 之外） | `NetworkRequest` | L3 | 白名单内放行，外询问 |
 | `send` | 名称含发送词的 MCP 与未列出的工具 | `ExternalCall { operation: "send" }` | L3 | 每次确认 |

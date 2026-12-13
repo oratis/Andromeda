@@ -47,13 +47,13 @@ risk = ["l0_reasoning"]
 
 [[category]]
 warden = "write"
-actions = ["write_file", "create_directory", "move_file", "external_call"]
+actions = ["reason", "write_file", "create_directory", "move_file", "execute", "external_call"]
 operation = "write"
-risk = ["l1_sandboxed", "l3_external_side_effect"]
+risk = ["l0_reasoning", "l1_sandboxed", "l2_strong_isolation", "l3_external_side_effect"]
 
 [[category]]
 warden = "delete"
-actions = ["delete_file", "external_call"]
+actions = ["write_file", "move_file", "delete_file", "external_call"]
 operation = "delete"
 risk = ["l1_sandboxed", "l3_external_side_effect"]
 
@@ -225,6 +225,16 @@ tool = "apply_patch"
 input = { patch = "*** Begin Patch\n*** Delete File: old.rs\n*** End Patch\n" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "delete_file", path = "/workspace/app/old.rs" }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }
+
+# 一个补丁里既有新增又有删除：整体是 delete，gate 译为 WriteFile 加 DeleteFile。
+[[case]]
+id = "patch_adding_and_deleting_is_delete"
+warden = "delete"
+tool = "apply_patch"
+input = { patch = "*** Begin Patch\n*** Add File: new.rs\n+fn main() {}\n*** Delete File: old.rs\n*** End Patch\n" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "write_file", path = "/workspace/app/new.rs" }, { kind = "delete_file", path = "/workspace/app/old.rs" }]
 expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }
 
 [[case]]
