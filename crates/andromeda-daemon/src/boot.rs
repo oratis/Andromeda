@@ -571,6 +571,18 @@ async fn boot_locked(
             false,
         ))
     });
+    // An interrupted apply's packages, which step 8 could not undo
+    // without the executor (#380 review): undone now, or left for the
+    // operator, so its journal does not refuse every later apply.
+    if let Some(packages) = &packages {
+        crate::start_recovery::recover_packages(
+            paths,
+            &storage.audit,
+            Arc::clone(packages) as Arc<dyn andromeda_harness::apply::PackageStep + Send + Sync>,
+            now,
+        )
+        .await;
+    }
     applier.set(Arc::new(crate::applier::KernelApplier::new(
         paths.clone(),
         storage.audit.clone(),
