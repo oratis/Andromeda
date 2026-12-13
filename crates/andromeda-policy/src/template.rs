@@ -3,12 +3,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    path::PathBuf,
 };
 
 use andromeda_core::{
     Budget, CapabilityId, ConfirmationPolicy, EgressControl, Envelope, GenerationId, GrantSource,
     HostPattern, NetworkNeed, PackageManager, PermissionMode, Posture, PostureKind, Principal,
-    ProviderId, Resource, SessionId, SessionOrigin, Usage, grant::valid_model_pattern,
+    ProgramSelector, ProviderId, Resource, SessionId, SessionOrigin, Usage,
+    grant::valid_model_pattern,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
@@ -39,7 +41,27 @@ pub struct EnvelopeRequest<'a> {
     pub parent: Option<ParentFacts<'a>>,
     /// Effective model routes from the gateway, never from a harness request.
     pub model_routes: &'a [(ProviderId, Vec<String>)],
+    /// The current generation's exposed command tools (T02 §4.5 "代际工具的
+    /// 授权", T09 §4.6), as the issuer read them from the generation, never
+    /// from a harness request. A subagent copies its parent's grants
+    /// instead; these are not looked at for it.
+    pub tools: &'a [ToolExec],
     pub now: DateTime<Utc>,
+}
+
+/// One command tool the current generation exposes to the harness
+/// (`expose_to_harness = true`, `entry.type = "command"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolExec {
+    pub name: String,
+    /// `$ANDROMEDA_HOME/harness/tools/<name>/<argv[0]>`, absolute.
+    pub program: PathBuf,
+    /// `none` when the manifest's `requires.network` is empty, otherwise
+    /// `allowlist`.
+    pub network: NetworkNeed,
+    /// The manifest's `requires.secrets` is not empty: v0.2.0 grants such a
+    /// tool nothing (no per-program secret channel yet).
+    pub requires_secrets: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -319,6 +341,72 @@ impl Grants<'_> {
     }
 }
 
+impl Grants<'_> {
+    /// T02 §4.5 "代际工具的授权": one `Exec` grant per exposed command tool,
+    /// for exactly its program (`List([path])`), in the workspace, at its
+    /// network level (`none`, or `allowlist` with hosts). Only where one of
+    /// the template's own `Exec` grants (already narrowed by the posture's
+    /// ceiling) covers it: that program (`any`, or a list naming that exact
+    /// path), the workspace inside its `cwd_roots`, that network level or
+    /// higher. So a tool grant never reaches past the template. It takes
+    /// that grant's confirmation (the strictest, should several cover it)
+    /// and goes through [`Grants::scoped`] like any grant (the ring
+    /// ceilings). A tool that needs secrets gets nothing; nothing but
+    /// `Exec` is ever added. Past the grant ceiling the remaining tools get
+    /// no grant (their calls are judged uncovered) rather than failing the
+    /// envelope.
+    fn tools(&mut self, policy: &Compiled, tools: &[ToolExec]) -> Result<(), TemplateError> {
+        let workspace = &policy.paths.workspace;
+        for tool in tools.iter().filter(|t| !t.requires_secrets) {
+            let need = tool.network;
+            if !matches!(need, NetworkNeed::None | NetworkNeed::Allowlist)
+                || !tool.program.is_absolute()
+            {
+                continue;
+            }
+            let Some(program) = tool.program.to_str() else {
+                continue;
+            };
+            let confirmation = self
+                .items
+                .iter()
+                .filter_map(|g| match &g.resource {
+                    Resource::Exec {
+                        programs,
+                        cwd_roots,
+                        network,
+                    } if need.narrower(*network) == need
+                        && cwd_roots.iter().any(|root| workspace.starts_with(root))
+                        && match programs {
+                            ProgramSelector::Any => true,
+                            ProgramSelector::List(list) => list.iter().any(|p| p == program),
+                        } =>
+                    {
+                        Some(g.confirmation)
+                    }
+                    _ => None,
+                })
+                .reduce(ConfirmationPolicy::stricter);
+            let Some(confirmation) = confirmation else {
+                continue;
+            };
+            if self.items.len() >= self.limit {
+                break;
+            }
+            self.scoped(
+                Resource::Exec {
+                    programs: ProgramSelector::List(vec![program.to_owned()]),
+                    cwd_roots: vec![workspace.clone()],
+                    network: need,
+                },
+                confirmation,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 fn inherited(
     policy: &Compiled,
     request: &EnvelopeRequest<'_>,
@@ -491,6 +579,7 @@ pub fn envelope_spec(
         .find(|t| t.origin == origin && t.posture == request.posture.kind)
         .ok_or(TemplateError::NoTemplate)?;
     grants.expand_template(policy, template, request.origin)?;
+    grants.tools(policy, request.tools)?;
     Ok(EnvelopeSpec {
         mode: template
             .mode

@@ -29,7 +29,7 @@ use andromeda_core::{
     sign, verify,
 };
 use andromeda_policy::{
-    BrokerFacts, EnvelopeRequest, ParentFacts, RuleSet, TemplateError, envelope_spec,
+    BrokerFacts, EnvelopeRequest, ParentFacts, RuleSet, TemplateError, ToolExec, envelope_spec,
     template_budget,
 };
 use andromeda_runtime::sessions::{
@@ -152,10 +152,71 @@ impl KernelContext for BootContext {
 }
 
 /// The envelope issuer: T02 `envelope_spec` from the snapshot, envelope
-/// and grants signed with the kernel key (T02 §4.6).
+/// and grants signed with the kernel key (T02 §4.6). With the generation's
+/// exposed command tools (T02 §4.5, T02-15) when it knows the layout.
 pub struct KernelIssuer {
     key: SigningKey,
     ring: Keyring,
+    tools: Option<GenerationTools>,
+}
+
+/// The exposed command tools of a generation, read from the generation
+/// store (T08 §4.3, `tool_exec::exposed_command_tools`) the first time an
+/// envelope is issued for that generation, a session's or T03-8's re-issue
+/// after a generation change, and kept for it.
+struct GenerationTools {
+    paths: andromeda_core::Paths,
+    cache: std::sync::Mutex<Option<(GenerationId, Arc<Vec<ToolExec>>)>>,
+}
+
+impl GenerationTools {
+    /// The tools of `generation`; none when they cannot be read (logged):
+    /// a call to a tool is then judged uncovered (fail closed).
+    fn of(&self, generation: GenerationId) -> Arc<Vec<ToolExec>> {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((g, tools)) = cache.as_ref()
+            && *g == generation
+        {
+            return Arc::clone(tools);
+        }
+        let read = andromeda_harness::store::GenerationStore::open(&self.paths.generations_dir())
+            .map_err(|e| e.to_string())
+            .and_then(|store| {
+                andromeda_harness::tool_exec::exposed_command_tools(
+                    &store,
+                    &andromeda_harness::view::Layout::of(&self.paths),
+                    generation,
+                )
+                .map_err(|e| e.to_string())
+            });
+        let tools = match read {
+            Ok(found) => Arc::new(
+                found
+                    .into_iter()
+                    .map(|f| ToolExec {
+                        name: f.name,
+                        program: f.program,
+                        network: if f.network.is_empty() {
+                            andromeda_core::NetworkNeed::None
+                        } else {
+                            andromeda_core::NetworkNeed::Allowlist
+                        },
+                        requires_secrets: f.requires_secrets,
+                    })
+                    .collect(),
+            ),
+            Err(error) => {
+                tracing::error!(%error, %generation, "the generation's tools cannot be read: no tool grants");
+                // Not kept: the next envelope tries again.
+                return Arc::new(Vec::new());
+            }
+        };
+        *cache = Some((generation, Arc::clone(&tools)));
+        tools
+    }
 }
 
 impl std::fmt::Debug for KernelIssuer {
@@ -169,7 +230,22 @@ impl KernelIssuer {
     pub fn new(key: SigningKey) -> Self {
         let mut ring = Keyring::new();
         ring.insert(key.verifying_key());
-        Self { key, ring }
+        Self {
+            key,
+            ring,
+            tools: None,
+        }
+    }
+
+    /// Envelopes get the exposed command tools of their generation, read
+    /// from the store under `paths` (T02 §4.5).
+    #[must_use]
+    pub fn with_tools(mut self, paths: andromeda_core::Paths) -> Self {
+        self.tools = Some(GenerationTools {
+            paths,
+            cache: std::sync::Mutex::new(None),
+        });
+        self
     }
 
     fn signed<T: andromeda_core::Signable>(
@@ -198,6 +274,12 @@ impl EnvelopeIssuer for KernelIssuer {
             generation: req.ctx.generation,
             depth: p.depth,
         });
+        // The tools of the envelope's own generation: a re-issue after a
+        // generation change gets the new generation's (T03-8).
+        let tools = self
+            .tools
+            .as_ref()
+            .map_or_else(|| Arc::new(Vec::new()), |t| t.of(req.ctx.generation));
         let spec = envelope_spec(
             &req.ctx.rules,
             &EnvelopeRequest {
@@ -206,6 +288,7 @@ impl EnvelopeIssuer for KernelIssuer {
                 posture: &req.ctx.posture,
                 parent,
                 model_routes: &req.ctx.model_routes,
+                tools: &tools,
                 now: req.now,
             },
         )

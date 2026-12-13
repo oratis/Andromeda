@@ -806,7 +806,10 @@ impl SessionsStart<'_> {
             .map_err(|e| fail("the approval broker", e))?;
         let context = Arc::clone(self.context);
         let ports = Ports {
-            issuer: Arc::new(KernelIssuer::new(self.key.key.clone())),
+            // With the generation's command tools (T02 §4.5, T02-15).
+            issuer: Arc::new(
+                KernelIssuer::new(self.key.key.clone()).with_tools(self.paths.clone()),
+            ),
             approvals: Arc::new(broker.clone()),
             ctx: Arc::clone(&context) as Arc<dyn andromeda_runtime::sessions::KernelContext>,
             secrets: Arc::new(StoredSecrets {
