@@ -985,14 +985,23 @@ impl Supervisor {
     /// its first attempt under way: from then on [`Supervisor::status`]
     /// shows the new run.
     ///
-    /// The set is checked for duplicates and cycles; a service it comes
-    /// after that the supervisor does not know yet is waited for (a reload
-    /// adds new services last). Waiting services look again whenever
-    /// services come or go.
+    /// `set` is the whole set `spec` belongs to (the new generation's
+    /// services with `lisa`), and is what is checked (`start_order`: no
+    /// duplicate, no unknown name in `after`, no cycle): the others' old
+    /// manifests are not, since they are being replaced too (#340 review:
+    /// swapping two services' `after` is no cycle). A service `spec`
+    /// comes after that the supervisor does not run yet is waited for (a
+    /// reload starts new services last). Waiting services look again
+    /// whenever services come or go.
     ///
     /// # Errors
-    /// A built-in service (`lisa` is not a generation's), or a cycle.
-    pub async fn install(&self, spec: ServiceManifest) -> Result<Installed, String> {
+    /// A built-in service (`lisa` is not a generation's), `spec` not in
+    /// `set`, or a `set` that fails `start_order`.
+    pub async fn install(
+        &self,
+        spec: ServiceManifest,
+        set: &[ServiceManifest],
+    ) -> Result<Installed, String> {
         enum Plan {
             Replace(mpsc::Sender<Command>),
             Remove,
@@ -1015,17 +1024,15 @@ impl Supervisor {
             {
                 return Err(format!("{name} is a built-in service"));
             }
-            let set: Vec<ServiceManifest> = members
-                .specs
-                .values()
-                .filter(|s| s.name != spec.name)
-                .cloned()
-                .chain([spec.clone()])
-                .collect();
-            start_order(&services_without_absent_deps(&set)).map_err(|e| e.to_string())?;
+            if !set.contains(&spec) {
+                return Err(format!("{name} is not in the set it is installed with"));
+            }
+            start_order(set).map_err(|e| e.to_string())?;
             match (members.running.get(&name).map(|m| m.commands.clone()), here) {
                 (Some(tx), true) => {
                     members.specs.insert(name.clone(), spec.clone());
+                    // Its `after` may have changed: the start order too.
+                    members.reorder();
                     Plan::Replace(tx)
                 }
                 (Some(_), false) => Plan::Remove,

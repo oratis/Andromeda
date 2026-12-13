@@ -1,398 +1,37 @@
 #![cfg(unix)]
-//! T04-11 part 2: the reload after a generation is activated. `settle`
-//! around a real T08-8 apply (the journal acknowledged only after the
-//! verification is recorded, the rollback when it fails), and the
-//! kernel's own ports: the policy engine, the supervisor's services, the
-//! checks, and the ports of other tracks, which fail saying why.
+//! T04-11 part 2: the kernel's own ports for the reload after a generation
+//! is activated: the policy engine (and the egress proxy that decides with
+//! its rules), the supervisor's services, the checks, and the ports of
+//! other tracks, which fail saying why. `settle` is `tests/settle.rs`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use andromeda_core::{
-    ChangeId, GenerationId, InstallLayout, NetworkNeed, Paths, PathsConfig, SessionId,
-};
-use andromeda_daemon::activation::{KernelParts, Parts, Ports, Settle, Settled, missing, settle};
-use andromeda_daemon::approvals::{ApprovalAudit, AuditEntry};
+use andromeda_core::{GenerationId, InstallLayout, NetworkNeed, Paths, PathsConfig};
+use andromeda_daemon::activation::{KernelParts, missing};
+use andromeda_daemon::gateway::RulesEgress;
 use andromeda_daemon::kernel::BootContext;
-use andromeda_daemon::reload::{
-    CheckPorts, GatewayReloaded, PolicyReloaded, PortFuture, ReloadPorts,
-};
+use andromeda_daemon::reload::{CheckPorts, ReloadPorts};
 use andromeda_daemon::supervisor::{
     BasicRequests, BoxFut, ExitInfo, Launch, ServiceAudit, ServiceEvent, ServiceProcess,
     ServiceRequests, ServiceState, Supervisor, SupervisorConfig,
 };
-use andromeda_executor::proto::{Requirements, Signal, SpawnRequest};
-use andromeda_harness::apply::{Applied, ApplyLayout, Groups, JOURNAL, NoPackages, Request, apply};
-use andromeda_harness::change::{ChangeRequest, Proposal, Submitter, propose};
+use andromeda_executor::egress::{CredentialKind, Decision, EgressGrant, EgressPolicy, Holder};
+use andromeda_executor::proto::{Requirements, Signal, SpawnId, SpawnRequest};
 use andromeda_harness::reload::Check;
-use andromeda_harness::store::{GenerationStore, Source};
-use andromeda_harness::view::{Layout, ensure_active};
 use andromeda_harness::{ServiceManifest, ServiceSource};
-use andromeda_lisa::{Owners, prepare_lisa_home};
 use andromeda_policy::{PathVars, RuleSet, RuleSource};
-use andromeda_runtime::sessions::KernelContext as _;
+use andromeda_runtime::sessions::KernelContext;
 use chrono::Utc;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::mpsc;
 
 fn g(n: u64) -> GenerationId {
     GenerationId::new(n).unwrap()
-}
-
-fn b64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0_u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
-}
-
-const WEB: &str = "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
-                   cwd = \"/workspace\"\nprofile = \"desktop\"\n";
-
-// ---- settle, around a real apply ----
-
-/// A started home, as T08-8's tests make it: the factory layer, generation
-/// 1 active, `LISA_HOME` prepared.
-struct Home {
-    _dir: tempfile::TempDir,
-    store: GenerationStore,
-    layout: ApplyLayout,
-}
-
-impl Home {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let factory = root.join("lib/defaults/harness");
-        fs::create_dir_all(&factory).unwrap();
-        fs::write(factory.join("harness.toml"), "schema = 1\n").unwrap();
-        let view = Layout {
-            factory_harness: factory,
-            factory_lisa: root.join("lib/defaults/lisa-plugin"),
-            views: root.join("home/harness.d"),
-            link: root.join("home/harness"),
-        };
-        let lisa = root.join("home/lisa");
-        fs::create_dir_all(&lisa).unwrap();
-        let gid = fs::metadata(&lisa).unwrap().gid();
-        prepare_lisa_home(
-            &lisa,
-            &Owners {
-                kernel_uid: rustix::process::geteuid().as_raw(),
-                kernel_gid: gid,
-                harness_gid: gid,
-            },
-        )
-        .unwrap();
-        fs::create_dir_all(root.join("home/kernel")).unwrap();
-        let store = GenerationStore::open(&root.join("home/generations")).unwrap();
-        ensure_active(&store, &view, Utc::now()).unwrap();
-        let layout = ApplyLayout {
-            view,
-            lisa_home: lisa,
-            changes: root.join("home/kernel/changes"),
-            groups: Groups {
-                kernel: gid,
-                harness: gid,
-            },
-        };
-        Self {
-            _dir: dir,
-            store,
-            layout,
-        }
-    }
-
-    fn propose(&self, base: u64, operations: &[Value]) -> Proposal {
-        let request: ChangeRequest = serde_json::from_value(json!({
-            "base_generation": base,
-            "title": "a change",
-            "rationale": "asked for",
-            "session": SessionId::new(),
-            "operations": operations,
-        }))
-        .unwrap();
-        propose(&self.store, &self.layout.view, &request, Submitter::Harness).unwrap()
-    }
-
-    /// T08-8's apply, the journal left for `settle`.
-    fn apply(&self, operations: &[Value]) -> Applied {
-        let proposal = self.propose(1, operations);
-        let change = ChangeId::new();
-        apply(
-            &self.store,
-            &self.layout,
-            &Request {
-                change: &change,
-                proposal: &proposal,
-                expected_digest: &proposal.digest,
-                tainted: false,
-                now: Utc::now(),
-            },
-            &NoPackages,
-        )
-        .unwrap()
-    }
-
-    fn journals(&self) -> usize {
-        journals(&self.layout.changes)
-    }
-
-    fn settle(&self, audit: &Arc<Audit>) -> Settle {
-        Settle {
-            store: self.store.clone(),
-            layout: self.layout.clone(),
-            packages: Arc::new(NoPackages),
-            audit: Arc::clone(audit) as Arc<dyn ApprovalAudit>,
-            apt_deferred: false,
-        }
-    }
-}
-
-fn journals(changes: &Path) -> usize {
-    fs::read_dir(changes).map_or(0, |d| {
-        d.filter(|e| e.as_ref().unwrap().path().join(JOURNAL).exists())
-            .count()
-    })
-}
-
-fn put(path: &str, content: &str) -> Value {
-    json!({"op": "put", "domain": "andromeda", "path": path, "mode": "0644",
-           "content_b64": b64(content.as_bytes())})
-}
-
-#[derive(Default)]
-struct Audit(Mutex<Vec<AuditEntry>>);
-
-impl ApprovalAudit for Audit {
-    fn record(&self, event: AuditEntry) -> PortFuture<'_, Result<u64, String>> {
-        let mut entries = self.0.lock().unwrap();
-        entries.push(event);
-        let seq = entries.len() as u64;
-        Box::pin(async move { Ok(seq) })
-    }
-}
-
-/// Records each call, with the journals there are when a generation's
-/// ports are made; fails the checks named, for generation 2 only.
-struct FakeParts {
-    changes: PathBuf,
-    fail: BTreeSet<String>,
-    calls: Mutex<Vec<String>>,
-}
-
-impl FakeParts {
-    fn new(changes: &Path, fail: &[&str]) -> Self {
-        Self {
-            changes: changes.to_owned(),
-            fail: fail.iter().map(|s| (*s).to_owned()).collect(),
-            calls: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn call(&self, call: String) {
-        self.calls.lock().unwrap().push(call);
-    }
-
-    fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap().clone()
-    }
-}
-
-struct FakePorts<'a> {
-    parts: &'a FakeParts,
-    generation: GenerationId,
-}
-
-impl FakePorts<'_> {
-    fn ok<T: Send + 'static>(&self, call: String, value: T) -> PortFuture<'_, Result<T, String>> {
-        self.parts.call(call);
-        Box::pin(async move { Ok(value) })
-    }
-}
-
-impl Parts for FakeParts {
-    fn ports(&self, generation: GenerationId) -> Box<dyn Ports + '_> {
-        self.call(format!(
-            "ports {generation} journals={}",
-            journals(&self.changes)
-        ));
-        Box::new(FakePorts {
-            parts: self,
-            generation,
-        })
-    }
-
-    fn settled(&self, generation: GenerationId) {
-        self.call(format!("settled {generation}"));
-    }
-}
-
-impl ReloadPorts for FakePorts<'_> {
-    fn policy(&self) -> PortFuture<'_, Result<PolicyReloaded, String>> {
-        self.ok("policy".into(), PolicyReloaded::default())
-    }
-    fn gateway(&self) -> PortFuture<'_, Result<GatewayReloaded, String>> {
-        self.ok("gateway".into(), GatewayReloaded::default())
-    }
-    fn stop_service(&self, name: String) -> PortFuture<'_, Result<(), String>> {
-        self.ok(format!("stop:{name}"), ())
-    }
-    fn restart_service(&self, name: String) -> PortFuture<'_, Result<(), String>> {
-        self.ok(format!("restart:{name}"), ())
-    }
-    fn start_service(&self, name: String) -> PortFuture<'_, Result<(), String>> {
-        self.ok(format!("start:{name}"), ())
-    }
-    fn schedules(&self) -> PortFuture<'_, Result<(), String>> {
-        self.ok("schedules".into(), ())
-    }
-    fn tools(&self) -> PortFuture<'_, Result<(), String>> {
-        self.ok("tools".into(), ())
-    }
-    fn ui_panels(&self) -> PortFuture<'_, Result<(), String>> {
-        self.ok("ui_panels".into(), ())
-    }
-    fn restart_channels(&self) -> PortFuture<'_, Result<(), String>> {
-        self.ok("channels".into(), ())
-    }
-    fn restart_lisa(&self) -> PortFuture<'_, Result<(), String>> {
-        self.ok("lisa".into(), ())
-    }
-}
-
-impl CheckPorts for FakePorts<'_> {
-    fn route_key_stored(&self) -> bool {
-        false
-    }
-    fn run(&self, check: Check, _limit: Duration) -> PortFuture<'_, Result<(), String>> {
-        let name = check.name();
-        self.parts.call(format!("check {name}"));
-        let fail = self.generation == g(2) && self.parts.fail.contains(&name);
-        Box::pin(async move {
-            if fail {
-                Err(format!("{name}: not ready"))
-            } else {
-                Ok(())
-            }
-        })
-    }
-}
-
-/// #282 review: steps 8 and 9 run with the journal still there, the
-/// result goes into `meta.json`, and only then is the activation
-/// acknowledged and the generation settled.
-#[tokio::test]
-async fn the_journal_stays_until_the_verification_is_recorded() {
-    let home = Home::new();
-    let applied = home.apply(&[put("services/web.toml", WEB)]);
-    assert_eq!(applied.generation, g(2));
-    assert_eq!(home.journals(), 1);
-    let parts = FakeParts::new(&home.layout.changes, &[]);
-    let audit = Arc::new(Audit::default());
-
-    let settled = settle(&home.settle(&audit), &parts, &applied, Utc::now()).await;
-
-    let Settled::Verified(v) = settled else {
-        panic!("{settled:?}");
-    };
-    assert!(v.result.ok);
-    assert_eq!(
-        parts.calls(),
-        [
-            "ports 2 journals=1",
-            "start:web",
-            "check service.ready:web",
-            "settled 2"
-        ]
-    );
-    assert_eq!(home.journals(), 0, "acknowledged once verified");
-    let meta = home.store.meta(g(2)).unwrap();
-    let verify = meta.verify.unwrap();
-    assert!(verify.ok);
-    assert_eq!(verify.checks.len(), 1);
-    assert_eq!(verify.checks[0].name, "service.ready:web");
-    assert_eq!(home.store.pointers().unwrap().current, Some(g(2)));
-    assert!(audit.0.lock().unwrap().is_empty());
-}
-
-/// A failed check rolls back to generation 1's content as generation 3
-/// (T08-11, proposer `system`), audited `generation.rolled_back` with
-/// the failures; generation 2 keeps its failed result, generation 3 is
-/// reloaded and verified in turn; both journals go, each only after its
-/// generation's result was recorded.
-#[tokio::test]
-async fn a_failed_verification_rolls_back_and_settles_that() {
-    let home = Home::new();
-    let applied = home.apply(&[put("services/web.toml", WEB)]);
-    let parts = FakeParts::new(&home.layout.changes, &["service.ready:web"]);
-    let audit = Arc::new(Audit::default());
-
-    let settled = settle(&home.settle(&audit), &parts, &applied, Utc::now()).await;
-
-    let Settled::RolledBack {
-        failed,
-        generation,
-        again,
-    } = settled
-    else {
-        panic!("{settled:?}");
-    };
-    assert_eq!(generation, g(3));
-    assert!(!failed.result.ok);
-    assert_eq!(failed.failures.len(), 1);
-    assert_eq!(failed.failures[0].0, "service.ready:web");
-    assert!(again.result.ok, "{again:?}");
-    assert_eq!(
-        parts.calls(),
-        [
-            "ports 2 journals=1",
-            "start:web",
-            "check service.ready:web",
-            // Generation 2's journal went with its failed result recorded
-            // (T08-11 refuses to run while one is pending); 3's is there.
-            "ports 3 journals=1",
-            "stop:web",
-            "settled 3"
-        ]
-    );
-    assert_eq!(home.journals(), 0);
-    let pointers = home.store.pointers().unwrap();
-    assert_eq!(pointers.current, Some(g(3)));
-    let meta = home.store.meta(g(3)).unwrap();
-    assert_eq!(meta.source, Source::Rollback { to: g(1) });
-    assert_eq!(meta.proposer, "system");
-    assert!(meta.verify.unwrap().ok);
-    assert!(!home.store.meta(g(2)).unwrap().verify.unwrap().ok);
-
-    let entries = audit.0.lock().unwrap();
-    assert_eq!(entries.len(), 1);
-    let e = &entries[0];
-    assert_eq!(e.kind, "generation.rolled_back");
-    assert_eq!(e.change, Some(applied.change));
-    assert_eq!(e.generation, Some(g(3)));
-    assert_eq!(e.data["from"], 2);
-    assert_eq!(e.data["to"], 3);
-    assert_eq!(e.data["content_of"], 1);
-    assert_eq!(e.data["reason"], "verification_failed");
-    assert_eq!(e.data["failures"][0]["check"], "service.ready:web");
 }
 
 // ---- the kernel's ports ----
@@ -528,6 +167,37 @@ async fn the_policy_port_puts_the_new_rules_in_force() {
             .await
             .is_err()
     );
+}
+
+/// The egress proxy's policy decides with the rules in force in the
+/// kernel context: a `deny_host` the policy port reloads refuses the next
+/// connection to that host (#340 review).
+#[tokio::test]
+async fn the_egress_policy_decides_with_the_reloaded_rules() {
+    let k = Kernel::new();
+    let context = k.context();
+    let egress = RulesEgress(Arc::clone(&context) as Arc<dyn KernelContext>);
+    let holder = Holder {
+        user: "exec-1".into(),
+        kind: CredentialKind::Exec,
+        spawn_id: SpawnId::new(),
+        grant: EgressGrant::Hosts(vec!["blocked.test".into()]),
+    };
+    assert!(matches!(
+        egress.decide(&holder, "blocked.test", 443),
+        Decision::Allow { .. }
+    ));
+    fs::write(
+        k.view("policy/90-deny.toml"),
+        "schema = 1\n\n[[deny_host]]\nid = \"t04_11_deny\"\nhosts = [\"blocked.test\"]\n",
+    )
+    .unwrap();
+    let parts = KernelParts::new(k.paths.clone(), Arc::clone(&context), None, None);
+    parts.for_generation(g(2)).policy().await.unwrap();
+    match egress.decide(&holder, "blocked.test", 443) {
+        Decision::Deny { rule } => assert_eq!(rule, "t04_11_deny"),
+        other @ Decision::Allow { .. } => panic!("{other:?}"),
+    }
 }
 
 /// A posture's snapshot, read before a reload and written after it, does
@@ -883,5 +553,80 @@ async fn service_ready_reads_the_new_run() {
         .unwrap_err();
     assert!(err.contains("once failed"), "{err}");
     assert!(err.contains("no such file"), "{err}");
+    sup.stop_all().await;
+}
+
+/// #340 review: a removal is checked with the new set too. A generation
+/// whose services would leave one waiting for the removed one forever is
+/// refused before anything is stopped.
+#[tokio::test]
+async fn a_removal_is_checked_with_the_new_set() {
+    let k = Kernel::new();
+    let helper = Arc::new(Helper::default());
+    let logs = tempfile::tempdir().unwrap();
+    let base = parsed("base", &manifest("base", "/usr/bin/base", ""));
+    let top = parsed(
+        "top",
+        &manifest("top", "/usr/bin/top", "after = [\"base\"]\n"),
+    );
+    let sup = supervisor(vec![base, top], &helper, logs.path());
+    let ready = |name: &str| {
+        sup.status()
+            .iter()
+            .any(|s| s.name == name && s.state == ServiceState::Ready)
+    };
+    wait_for("both ready", || ready("base") && ready("top")).await;
+    // The new generation drops `base` but keeps `top` after it.
+    fs::write(
+        k.view("services/top.toml"),
+        manifest("top", "/usr/bin/top", "after = [\"base\"]\n"),
+    )
+    .unwrap();
+    let parts = KernelParts::new(k.paths.clone(), k.context(), Some(Arc::clone(&sup)), None);
+    let answers = parts.for_generation(g(2));
+    let err = answers.stop_service("base".into()).await.unwrap_err();
+    assert!(err.contains("the generation's services"), "{err}");
+    assert!(!helper.signalled("service:base"), "nothing stopped");
+    assert!(ready("base"));
+    sup.stop_all().await;
+}
+
+/// #340 review: the ports check a service against the new set, not the
+/// others' old manifests: two services swapping their `after` restart.
+#[tokio::test]
+async fn the_ports_check_the_new_set_not_the_old_manifests() {
+    let k = Kernel::new();
+    let helper = Arc::new(Helper::default());
+    let logs = tempfile::tempdir().unwrap();
+    let a = parsed("a", &manifest("a", "/usr/bin/a", ""));
+    let b = parsed("b", &manifest("b", "/usr/bin/b", "after = [\"a\"]\n"));
+    let sup = supervisor(vec![a, b], &helper, logs.path());
+    let ready = |name: &str| {
+        sup.status()
+            .iter()
+            .any(|s| s.name == name && s.state == ServiceState::Ready)
+    };
+    wait_for("both ready", || ready("a") && ready("b")).await;
+    fs::write(
+        k.view("services/a.toml"),
+        manifest("a", "/usr/bin/a-2", "after = [\"b\"]\n"),
+    )
+    .unwrap();
+    fs::write(k.view("services/b.toml"), manifest("b", "/usr/bin/b-2", "")).unwrap();
+    let parts = KernelParts::new(k.paths.clone(), k.context(), Some(Arc::clone(&sup)), None);
+    let answers = parts.for_generation(g(2));
+    answers.restart_service("a".into()).await.unwrap();
+    answers.restart_service("b".into()).await.unwrap();
+    let limit = Duration::from_secs(5);
+    answers
+        .run(Check::ServiceReady("a".into()), limit)
+        .await
+        .unwrap();
+    answers
+        .run(Check::ServiceReady("b".into()), limit)
+        .await
+        .unwrap();
+    assert_eq!(helper.programs("service:a"), ["/usr/bin/a", "/usr/bin/a-2"]);
+    assert_eq!(helper.programs("service:b"), ["/usr/bin/b", "/usr/bin/b-2"]);
     sup.stop_all().await;
 }

@@ -17,8 +17,9 @@
 //!   review): a crash before that leaves the journal and no result, so the
 //!   next start sees an activation that was never verified. A failed
 //!   verification, once recorded, rolls back to the previous generation's
-//!   content (T08-11, proposer `system`), audited
-//!   `generation.rolled_back`, and settles that too.
+//!   content (T08-11, proposer `system`) while the failed generation is
+//!   still current, audited `generation.rolled_back`, and settles that
+//!   too.
 //!
 //! The caller (T08-7 part 2's `Applier`) writes `generation.activated`
 //! before it calls [`settle`], and turns [`Settled`] into the change's
@@ -30,7 +31,9 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use andromeda_core::{GenerationId, PackageManager, Paths, Principal};
-use andromeda_harness::apply::{Applied, ApplyLayout, PackageStep, Rollback, acknowledge};
+use andromeda_harness::apply::{
+    Applied, ApplyError, ApplyLayout, PackageStep, Rollback, acknowledge, rollback_if_current,
+};
 use andromeda_harness::manifest::harness::{Loop, Verify};
 use andromeda_harness::reload::{Activation, Check, changed_tools};
 use andromeda_harness::store::{GenerationStore, VerifyCheck, VerifyResult};
@@ -60,8 +63,8 @@ pub mod missing {
     /// `reload.gateway` (T05, Track C).
     pub const GATEWAY: &str = "the model gateway's reload (T05-14 `andromeda_gateway::reload::reload`) \
         needs `ModelGateway` to keep its `GatewayDeploy` and the digest of the environment LISA \
-        was started with, `LisaTokens` to build LISA's next environment from the new models, and \
-        the egress proxy's rules to follow the kernel context (Track C)";
+        was started with, and `LisaTokens` to build LISA's next environment from the new models \
+        (Track C)";
     /// `reload.tools` (T09).
     pub const TOOLS: &str = "nothing sends `notifications/tools/list_changed`: the MCP server \
         (T09) is LISA's child, with no channel from the kernel, and offers no generation tool yet";
@@ -96,6 +99,38 @@ fn harness_toml(view: &Path) -> Result<(Loop, Verify), String> {
     // Pricing only decides a warning for the change preview.
     let (toml, _) = HarnessToml::parse(&text, true).map_err(|e| format!("harness.toml: {e}"))?;
     Ok((toml.loop_, toml.verify))
+}
+
+/// `harness/services/*.toml` of the generation the `harness` link names,
+/// by file name; unlike step 13's reading, one that does not parse is an
+/// error, not left out.
+fn generation_set(paths: &Paths) -> Result<Vec<ServiceManifest>, String> {
+    let dir = paths.harness_view().join("services");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("harness/services: {e}")),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| format!("harness/services: {e}"))?.path();
+        if path.extension().is_some_and(|x| x == "toml") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
+        .iter()
+        .map(|path| {
+            let shown = format!(
+                "harness/services/{}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            );
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{shown}: {e}"))?;
+            ServiceManifest::parse(&shown, &text, ServiceSource::Generation)
+                .map_err(|e| e.to_string())
+        })
+        .collect()
 }
 
 /// The parts Track A runs, as they are while the kernel serves (step 13's
@@ -237,9 +272,10 @@ pub struct KernelPorts<'a> {
     generation: GenerationId,
     /// This activation's policy reload, for `policy.load`.
     policy: StdMutex<Option<Result<(), String>>>,
-    /// The new generation's services with `lisa`, checked as a whole
-    /// (`start_order`) before the first is started or restarted.
-    services: OnceLock<Result<(), String>>,
+    /// The new generation's services with `lisa`, read and checked as a
+    /// whole (`start_order`) before the first is stopped, started or
+    /// restarted.
+    services: OnceLock<Result<Vec<ServiceManifest>, String>>,
 }
 
 impl KernelPorts<'_> {
@@ -256,21 +292,19 @@ impl KernelPorts<'_> {
         ServiceManifest::parse(&shown, &text, ServiceSource::Generation).map_err(|e| e.to_string())
     }
 
-    /// The new generation's services form a valid set with `lisa`: a
-    /// duplicate, a missing service in `after` or a cycle refuses them
-    /// all (T08-6 refuses such a generation; this is the kernel's own
-    /// check before it starts anything).
-    fn set_is_valid(&self) -> Result<(), String> {
+    /// The new generation's services with `lisa`, when they form a valid
+    /// set: one that does not parse, a duplicate, a missing service in
+    /// `after` or a cycle refuses them all, removals included (T08-6
+    /// refuses such a generation; this is the kernel's own check before it
+    /// changes anything, #340 review).
+    fn new_set(&self) -> Result<Vec<ServiceManifest>, String> {
         self.services
             .get_or_init(|| {
                 let paths = &self.parts.paths;
-                let lisa = crate::start::lisa_manifest(paths)?;
-                let all: Vec<ServiceManifest> = std::iter::once(lisa)
-                    .chain(crate::start::generation_services(paths))
-                    .collect();
-                start_order(&all)
-                    .map(|_| ())
-                    .map_err(|e| format!("the generation's services: {e}"))
+                let mut all = vec![crate::start::lisa_manifest(paths)?];
+                all.extend(generation_set(paths)?);
+                start_order(&all).map_err(|e| format!("the generation's services: {e}"))?;
+                Ok(all)
             })
             .clone()
     }
@@ -278,9 +312,9 @@ impl KernelPorts<'_> {
     /// Start or restart `name` with the new generation's manifest.
     async fn install(&self, name: String) -> Result<(), String> {
         let supervisor = self.parts.supervisor()?;
-        self.set_is_valid()?;
+        let set = self.new_set()?;
         let manifest = self.manifest(&name)?;
-        supervisor.install(manifest).await.map(|_| ())
+        supervisor.install(manifest, &set).await.map(|_| ())
     }
 }
 
@@ -325,9 +359,14 @@ impl ReloadPorts for KernelPorts<'_> {
         not_wired(missing::GATEWAY)
     }
 
-    /// The service is stopped with its stop signal and forgotten.
+    /// The service is stopped with its stop signal and forgotten, once the
+    /// new set is known to be valid.
     fn stop_service(&self, name: String) -> PortFuture<'_, Result<(), String>> {
-        Box::pin(async move { self.parts.supervisor()?.remove(&name).await.map(|_| ()) })
+        Box::pin(async move {
+            let supervisor = self.parts.supervisor()?;
+            self.new_set()?;
+            supervisor.remove(&name).await.map(|_| ())
+        })
     }
 
     /// Stopped as its old manifest says, started with the new one.
@@ -441,6 +480,13 @@ pub enum Settled {
         failed: Verification,
         generation: GenerationId,
         again: Verification,
+    },
+    /// Not verified (recorded), but another activation made `current`
+    /// current after this one's journal went: nothing is rolled back, which
+    /// would undo it (#340 review).
+    Superseded {
+        failed: Verification,
+        current: GenerationId,
     },
     /// Not verified, and no rollback (`why`): the new generation stays
     /// current. When its failed result could not be recorded, its journal
@@ -682,9 +728,11 @@ pub async fn settle(
         );
     }
     let (store, layout, packages) = (s.store.clone(), s.layout.clone(), Arc::clone(&s.packages));
-    let to = applied.previous;
+    let (to, expected) = (applied.previous, applied.generation);
+    // Only while the failed generation is current, checked under the lock
+    // T08-11 takes: the lock was free since the result was recorded.
     let back = tokio::task::spawn_blocking(move || {
-        andromeda_harness::apply::rollback(
+        rollback_if_current(
             &store,
             &layout,
             &Rollback {
@@ -692,12 +740,24 @@ pub async fn settle(
                 proposer: "system",
                 now,
             },
+            expected,
             &*packages,
         )
     })
     .await;
     let back = match back {
         Ok(Ok(back)) => back,
+        Ok(Err(ApplyError::GenerationConflict {
+            current: Some(current),
+            ..
+        })) => {
+            tracing::warn!(
+                generation = %applied.generation,
+                %current,
+                "the failed generation is no longer current: not rolled back"
+            );
+            return Settled::Superseded { failed, current };
+        }
         Ok(Err(e)) => return unrecovered(failed, applied, e.to_string()),
         Err(e) => return unrecovered(failed, applied, e.to_string()),
     };
@@ -709,7 +769,10 @@ pub async fn settle(
     if let Err(error) = &recorded {
         tracing::error!(%error, "generation.rolled_back could not be recorded");
     }
-    let Verified { v: again, .. } = verify(s, parts, &back).await;
+    let Verified {
+        v: again,
+        recorded: kept,
+    } = verify(s, parts, &back).await;
     if !again.result.ok {
         tracing::error!(
             generation = %back.generation,
@@ -717,8 +780,10 @@ pub async fn settle(
             "the rollback failed its verification too; it stays"
         );
     }
-    // Without its record, the start reports the rollback to record it.
-    if recorded.is_ok() {
+    // Without its activation record, or without its result, the journal
+    // stays: the next start reports the rollback to record it, and sees
+    // that it was never verified (#340 review).
+    if recorded.is_ok() && kept {
         acknowledge_logged(&s.layout, &back).await;
     }
     parts.settled(back.generation);

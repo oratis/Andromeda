@@ -1082,7 +1082,8 @@ async fn a_reload_changes_the_services_while_running() {
     assert!(!r.sup.remove("old").await.unwrap(), "nothing left to stop");
 
     assert!(!state(&r, "web").critical);
-    let installed = r.sup.install(service("web", "critical = true\n")).await;
+    let web = service("web", "critical = true\n");
+    let installed = r.sup.install(web.clone(), std::slice::from_ref(&web)).await;
     assert_eq!(installed, Ok(Installed::Restarted));
     assert_eq!(r.fake.signals(), [Signal::Term, Signal::Term]);
     wait_for("web again", || {
@@ -1100,26 +1101,27 @@ async fn a_reload_changes_the_services_while_running() {
         && d["service"] == "web"
         && d["reason"] == "generation_activated"));
 
+    let fresh = service("fresh", "");
     assert_eq!(
-        r.sup.install(service("fresh", "")).await,
+        r.sup
+            .install(fresh.clone(), &[web.clone(), fresh.clone()])
+            .await,
         Ok(Installed::Started)
     );
     wait_for("fresh", || state(&r, "fresh").state == ServiceState::Ready).await;
 
     let gui = "profiles = [\"gui\"]\n";
-    assert_eq!(
-        r.sup.install(service("panel", gui)).await,
-        Ok(Installed::NotHere)
-    );
+    let panel = service("panel", gui);
+    let set = [web.clone(), fresh, panel.clone()];
+    assert_eq!(r.sup.install(panel, &set).await, Ok(Installed::NotHere));
     assert!(matches!(
         r.sup.membership("panel"),
         Membership::OtherProfile
     ));
     assert_eq!(spawns_of(&r, "panel"), 0);
-    assert_eq!(
-        r.sup.install(service("fresh", gui)).await,
-        Ok(Installed::NotHere)
-    );
+    let moved = service("fresh", gui);
+    let set = [web, service("panel", gui), moved.clone()];
+    assert_eq!(r.sup.install(moved, &set).await, Ok(Installed::NotHere));
     assert!(matches!(
         r.sup.membership("fresh"),
         Membership::OtherProfile
@@ -1148,22 +1150,17 @@ async fn a_service_waits_for_one_a_reload_adds_later() {
         &cfg(),
     );
     wait_for("lisa", || state(&r, "lisa").state == ServiceState::Ready).await;
-    assert_eq!(
-        r.sup
-            .install(service("vnc", "after = [\"display\"]\n"))
-            .await,
-        Ok(Installed::Started)
-    );
+    let vnc = service("vnc", "after = [\"display\"]\n");
+    let display = service("display", "");
+    let set = [lisa.clone(), vnc.clone(), display.clone()];
+    assert_eq!(r.sup.install(vnc, &set).await, Ok(Installed::Started));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(spawns_of(&r, "vnc"), 0, "vnc waits for display");
     let vnc = state(&r, "vnc");
     assert_eq!(vnc.state, ServiceState::Stopped);
     assert_eq!(vnc.detail.as_deref(), Some("waiting for display"));
 
-    assert_eq!(
-        r.sup.install(service("display", "")).await,
-        Ok(Installed::Started)
-    );
+    assert_eq!(r.sup.install(display, &set).await, Ok(Installed::Started));
     wait_for("vnc ready", || {
         state(&r, "vnc").state == ServiceState::Ready
     })
@@ -1171,16 +1168,58 @@ async fn a_service_waits_for_one_a_reload_adds_later() {
     let labels: Vec<String> = r.fake.spawned().into_iter().map(|q| q.label).collect();
     assert_eq!(labels, ["service:lisa", "service:display", "service:vnc"]);
 
+    let cyclic = service("display", "after = [\"vnc\"]\n");
+    let set = [
+        lisa.clone(),
+        service("vnc", "after = [\"display\"]\n"),
+        cyclic.clone(),
+    ];
+    let err = r.sup.install(cyclic, &set).await.unwrap_err();
+    assert!(err.contains("cycle"), "{err}");
+    let outside = service("other", "");
+    assert!(
+        r.sup.install(outside, &set).await.is_err(),
+        "not in its set"
+    );
     assert!(
         r.sup
-            .install(service("display", "after = [\"vnc\"]\n"))
+            .install(lisa.clone(), std::slice::from_ref(&lisa))
             .await
-            .unwrap_err()
-            .contains("cycle")
+            .is_err()
     );
-    assert!(r.sup.install(lisa).await.is_err());
     assert!(r.sup.remove("lisa").await.is_err());
     assert_eq!(state(&r, "lisa").state, ServiceState::Ready);
+    r.sup.stop_all().await;
+}
+
+/// The new set is what is checked, not the others' old manifests (#340
+/// review): two services swapping their `after` is no cycle, and each
+/// restarts with its new manifest.
+#[tokio::test]
+async fn swapping_after_between_two_services_is_no_cycle() {
+    let r = start(
+        vec![service("a", ""), service("b", "after = [\"a\"]\n")],
+        Fake::new(Script::Run { stubborn: false }),
+        &cfg(),
+    );
+    wait_for("both", || {
+        state(&r, "a").state == ServiceState::Ready && state(&r, "b").state == ServiceState::Ready
+    })
+    .await;
+    let a = service("a", "after = [\"b\"]\n");
+    let b = service("b", "");
+    let set = [a.clone(), b.clone()];
+    assert_eq!(r.sup.install(a, &set).await, Ok(Installed::Restarted));
+    assert_eq!(r.sup.install(b, &set).await, Ok(Installed::Restarted));
+    wait_for("both again", || {
+        spawns_of(&r, "a") == 2
+            && spawns_of(&r, "b") == 2
+            && state(&r, "a").state == ServiceState::Ready
+            && state(&r, "b").state == ServiceState::Ready
+    })
+    .await;
+    let names: Vec<String> = r.sup.status().into_iter().map(|s| s.name).collect();
+    assert_eq!(names, ["b", "a"], "in the new order");
     r.sup.stop_all().await;
 }
 

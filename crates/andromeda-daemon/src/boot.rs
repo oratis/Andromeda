@@ -347,6 +347,29 @@ async fn boot_locked(
         .await;
         return Err(failure);
     }
+    // The session service's kernel context, made before step 10: the
+    // egress proxy decides with the rules in force there, which a reload
+    // replaces (T04-11, #340 review).
+    let context = match crate::kernel::BootContext::new(
+        Arc::clone(&rules),
+        generation,
+        Arc::clone(&stopped),
+        models.model_routes(),
+        now,
+    ) {
+        Ok(context) => Arc::new(context),
+        Err(e) => {
+            let failure = sessions_unavailable("the kernel context", &e);
+            stop(
+                &storage.writer,
+                &storage.audit,
+                "startup_failed",
+                Some(&failure),
+            )
+            .await;
+            return Err(failure);
+        }
+    };
     // Step 10: the model gateway's listener and pipeline. Step 11 is its
     // part of every start of `lisa` (`gateway::LisaTokens`).
     let gateway = crate::gateway::ModelGateway::start(crate::gateway::StepTen {
@@ -356,7 +379,7 @@ async fn boot_locked(
         models: &models,
         tokens,
         budgets,
-        rules: &rules,
+        context: &context,
         audit: &storage.audit,
         usage: &storage.usage,
         stopped: &stopped,
@@ -383,11 +406,8 @@ async fn boot_locked(
         config: &config,
         storage: &storage,
         key: &key,
-        rules: &rules,
         secrets: &secrets,
-        models: &models,
-        stopped: &stopped,
-        generation,
+        context: &context,
     };
     let (approvals, context, session_service) =
         stopping_on_failure(&storage, sessions.start(now).await).await?;
@@ -569,11 +589,22 @@ struct SessionsStart<'a> {
     config: &'a DeploymentConfig,
     storage: &'a Storage,
     key: &'a KernelKey,
-    rules: &'a Arc<RuleSet>,
     secrets: &'a Arc<andromeda_gateway::SecretStore>,
-    models: &'a Arc<andromeda_gateway::registry::CompiledModels>,
-    stopped: &'a Arc<AtomicBool>,
-    generation: GenerationId,
+    context: &'a Arc<crate::kernel::BootContext>,
+}
+
+/// A part of the session service that cannot be started. Started at the
+/// end of step 10, after the secret store its scan reads: a code of its
+/// own there, so the failure file and `daemon.stopping` name the step it
+/// happened in (#273 review).
+fn sessions_unavailable(what: &str, e: &str) -> StartupFailure {
+    StartupFailure::new(
+        Step::Gateway,
+        "sessions_unavailable",
+        format!("cannot start {what}: {e}"),
+        "run `andromeda rescue status`; free space or fix the permissions of \
+         kernel/approvals and kernel/sessions, then start again",
+    )
 }
 
 impl SessionsStart<'_> {
@@ -589,19 +620,8 @@ impl SessionsStart<'_> {
         StartupFailure,
     > {
         use crate::approvals::{ApprovalAudit, ApprovalBroker, BrokerConfig};
-        use crate::kernel::{BootContext, KernelIssuer, StoredSecrets};
-        // Started at the end of step 10, after the secret store its scan
-        // reads: a code of its own there, so the failure file and
-        // `daemon.stopping` name the step it happened in (#273 review).
-        let fail = |what: &str, e: String| {
-            StartupFailure::new(
-                Step::Gateway,
-                "sessions_unavailable",
-                format!("cannot start {what}: {e}"),
-                "run `andromeda rescue status`; free space or fix the permissions of \
-                 kernel/approvals and kernel/sessions, then start again",
-            )
-        };
+        use crate::kernel::{KernelIssuer, StoredSecrets};
+        let fail = |what: &str, e: String| sessions_unavailable(what, &e);
         let c = self.config;
         let broker_cfg = BrokerConfig::new(
             self.paths.approvals_dir(),
@@ -613,16 +633,7 @@ impl SessionsStart<'_> {
         let broker = ApprovalBroker::open(broker_cfg, audit, now)
             .await
             .map_err(|e| fail("the approval broker", e))?;
-        let context = Arc::new(
-            BootContext::new(
-                Arc::clone(self.rules),
-                self.generation,
-                Arc::clone(self.stopped),
-                self.models.model_routes(),
-                now,
-            )
-            .map_err(|e| fail("the kernel context", e))?,
-        );
+        let context = Arc::clone(self.context);
         let ports = Ports {
             issuer: Arc::new(KernelIssuer::new(self.key.key.clone())),
             approvals: Arc::new(broker.clone()),
