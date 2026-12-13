@@ -1417,11 +1417,13 @@ fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
     // stand-in records the environment it was started with and the
     // descriptors it holds: `ls` exec'd in a subshell, so no descriptor sh
     // keeps for itself (the script, a saved stdout) shows up, only ls's own
-    // directory under /proc.
+    // directory under /proc. It removes its spec (copied to `seen.json`)
+    // before it reports `applied`, as the helper does: removing it after
+    // raced the listing below once `run` had returned (#307's CI).
     let ok = script(&format!(
         "tr '\\0' '\\n' < /proc/$$/environ > \"{d}/env.txt\"\n\
          (exec ls -l /proc/self/fd > \"{d}/fds.txt\")\n\
-         {}\nrm -f \"{d}/$id.spec.json\"\nexec sleep 30",
+         rm -f \"{d}/$id.spec.json\"\n{}\nexec sleep 30",
         write_line(&applied(|_| {})),
         d = dir.display()
     ));
