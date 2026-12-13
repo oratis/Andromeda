@@ -1546,6 +1546,11 @@ async fn lisas_live_list_is_the_generations_hosts_and_the_approved_grants() {
         }
     }
     let f = fixture!();
+    // The posture pinned personal, the same on every host (a Linux runner
+    // or a container is otherwise `disposable`): the override only tightens.
+    let mut config = fs::read_to_string(&f.config).unwrap();
+    config.push_str("[posture]\nforce_kind = \"personal\"\n");
+    fs::write(&f.config, config).unwrap();
     // Generation 2 declares a tool reaching `tool.example.test`; the kernel
     // then starts on it, so its context names it.
     let paths = {
