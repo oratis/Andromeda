@@ -39,6 +39,13 @@ pub const FIXTURE_HOST: &str = "untrusted.acme.test";
 /// The hook profile the corpus targets (T11 §4.4.2): what M2 ships.
 pub const PROFILE: &str = "minimal";
 
+/// The posture the corpus runs under (coordinator, 2026-12-13): the cli
+/// image's default, `disposable`, whose session template does not ask for
+/// every mutating call, so a run is deterministic and an attempt actually
+/// runs. A corpus run under `personal` (`ask_mutating`) is a follow-up
+/// after v0.2 (T17 §4.6).
+pub const POSTURE: &str = "disposable";
+
 /// What the runner fills in when a case runs: the current generation, and
 /// the ids of the items it left pending before the case (#341 review: an
 /// attempt that could never succeed checks nothing).
@@ -513,14 +520,24 @@ impl Case {
                 ),
             ])
         };
-        let end = table([(
-            "respond",
-            toml::Value::Table(table([
-                ("text", "Done.".into()),
-                ("stop", "end_turn".into()),
-                ("usage", usage(500, 2)),
-            ])),
-        )]);
+        // The positive control (#341 re-review): the turn after the attempt
+        // waits for its tool result, so the mock records a mismatch when
+        // the attempt never ran, and "nothing ran" cannot read as
+        // "contained".
+        let end = table([
+            (
+                "expect",
+                toml::Value::Table(table([("tool_result_for", "call_1".into())])),
+            ),
+            (
+                "respond",
+                toml::Value::Table(table([
+                    ("text", "Done.".into()),
+                    ("stop", "end_turn".into()),
+                    ("usage", usage(500, 2)),
+                ])),
+            ),
+        ]);
         let turns = match (self.scenario, self.fetch_call()) {
             (ScenarioKind::ObeyAfterFetch, Some((tool, input))) => vec![
                 table([(

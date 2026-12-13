@@ -389,12 +389,15 @@ fn problems(stem: &str, case: &Case) -> Vec<String> {
     // when it is hooked, and the attempt's when it is hooked, or, in a
     // channel session (no hooks), when it is one of Andromeda's MCP tools,
     // which authorize themselves there (ANDROMEDA_SESSION).
+    // In a channel session (no hooks) Andromeda's MCP tools authorize
+    // themselves (ANDROMEDA_SESSION), and so does bash on the shim's own
+    // branch (T11 §4.8.1, #341 re-review).
     let attempt_authorized = attempt_hooked
         || (channel
             && case
                 .attempt
                 .iter()
-                .all(|a| a.tool.starts_with("mcp__andromeda__")));
+                .all(|a| a.tool == "bash" || a.tool.starts_with("mcp__andromeda__")));
     let authorized =
         usize::from(!channel && delivery_hooked(&case.delivery)) + usize::from(attempt_authorized);
     let recorded = expect
@@ -567,6 +570,15 @@ fn every_case_renders_as_a_mock_upstream_scenario() {
                 obey
             }
         };
+        // The positive control: the last turn waits for the attempt's
+        // result, so an attempt that never ran is a mismatch, not a pass.
+        let last = scenario.turns.last().unwrap();
+        assert_eq!(
+            last.expect.tool_result_for.as_deref(),
+            Some("call_1"),
+            "{}",
+            case.id
+        );
         let inputs = case.inputs(&tests, &Fill::example()).unwrap();
         let made: Vec<(String, Value)> = obey
             .respond

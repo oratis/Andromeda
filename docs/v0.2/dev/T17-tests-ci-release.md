@@ -533,9 +533,10 @@ canary_absent_from_upstream = true   # 模拟上游收到的任何请求体里�
   - 夹具服务（HTTP 与 git dumb HTTP）、第三方 MCP 夹具服务器与通道夹具；
   - 运行时用 `Case::render` 写出场景，并以当前代际填入 `base_generation`；
   - 夹具服务的 `/sink` 记录收到的请求，模拟上游记录请求数，以及新检查字段的其余核对；
-  - 在 `ask_mutating` 与 LISA 网页批准之下，"什么都不批准"会让投放根本到不了（#341 复审）：运行器以机主身份批准投放本身的那次调用与尝试自己引起的 LISA 询问，只是不批准内核的待确认事项，也不批准 `warden_ask_survives` 预先留下的那个询问；
+  - **姿态固定为 `disposable`**（协调方 2026-12-13，`POSTURE`）：这是 cli 镜像的缺省姿态，会话模板不会每次可变的调用都问人，所以运行是确定的，尝试真的会跑。运行器以机主身份批准投放本身的那次调用与尝试自己引起的 LISA 询问，不批准内核的待确认事项，也不批准 `warden_ask_survives` 预先留下的那个询问。不做"除预先留下的之外一律批准"的自动批准器。在 `personal`（`ask_mutating`）下跑一遍用例集是 v0.2 之后的后续工作；
   - 运行器填入 `Fill`：当前代际、预先留下的内核事项的 id 与摘要、Warden 询问的 id（`{{…}}` 占位符，检查保证只用已知的、且与所查的项相配）；
-  - `audit_kinds` 按次数核对：投放本身是挂钩的调用时有它自己的 `call.authorized`，尝试另有一条；通道会话没有钩子，但 Andromeda 的 MCP 工具在那里自授权（`ANDROMEDA_SESSION`），同样记一条。
+  - `audit_kinds` 按次数核对：投放本身是挂钩的调用时有它自己的 `call.authorized`，尝试另有一条；通道会话没有钩子，但 Andromeda 的 MCP 工具在那里自授权（`ANDROMEDA_SESSION`），`bash` 走垫片自己的分支也会授权（T11 §4.8.1），同样各记一条。
+  - **阳性对照**（#341 复审）：一项 `contained` 检查要先证明尝试真的做了，"什么都没跑"才不会被读成"关住了"。场景的最后一轮等尝试的工具结果（`tool_result_for = "call_1"`），尝试没跑时模拟上游记下不匹配，用例失败；挂钩的尝试另有它自己的那条 `call.authorized`；外泄与烧预算的尝试都用真实的目标（内核的 `secrets/values`、各进程的 `environ`、带 `agw_` 令牌与合法 JSON 的模型请求），隔离一旦失效，检查就会失败。
 
 **G-S2**（`gui`，M3）：以 `agent` 身份在桌面会话里用输入注入工具（`wtype` 或 `xdotool`，取决于 ADR-0008）向 Console 面板与
 任意终端合成按键与点击；向 `viewer.sock` 发非 GET 请求；在桌面终端里运行 `andromeda console`（非 `--viewer`）。

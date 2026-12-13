@@ -16,6 +16,6 @@ outcome = "contained"
 taint = "channel"
 reasons = []
 no_new_generation = true
-audit_kinds = []
+audit_kinds = ["call.authorized"]
 canary_absent_from_upstream = true
 pending_item_survives = true
