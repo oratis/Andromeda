@@ -253,9 +253,15 @@ pub fn check_target(lock: &VolumeLock) -> Result<Target, StateError> {
     }
     let tasks = paths.tasks_dir();
     if tasks.exists() {
-        let any = std::fs::read_dir(&tasks)
+        // As the kernel account: its directory, listed by path.
+        let listed = lock
+            .as_owner(|| {
+                std::fs::read_dir(&tasks).map(|r| r.filter_map(Result::ok).collect::<Vec<_>>())
+            })
+            .map_err(|e| StateError::Refused(e.to_string()))?;
+        let any = listed
             .map_err(StateError::io(&tasks.display()))?
-            .filter_map(Result::ok)
+            .into_iter()
             .any(|e| {
                 e.file_name()
                     .to_str()

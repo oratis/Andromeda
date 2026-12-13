@@ -230,8 +230,10 @@ pub(crate) fn refuse_pending(lock: &VolumeLock) -> Result<(), StateError> {
             staging.display()
         )));
     }
+    // As the kernel account: its directory, read by path.
     let journal = paths.migrations_dir().join("journal.json");
-    match std::fs::read(&journal) {
+    let read = on_kernel(lock, || std::fs::read(&journal))?;
+    match read {
         Ok(bytes) => {
             let phase = serde_json::from_slice::<volume::Journal>(&bytes)
                 .map_or(Phase::Unknown, |j| j.phase);
