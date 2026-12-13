@@ -1,9 +1,10 @@
 //! `POST /v2/exec` and `POST /v2/exec/{id}/signal` (T06 §4.12) over
 //! Track B's `ExecService`.
 //!
-//! The service needs the helper connection of boot step 7, which `Booted`
-//! does not hold yet, so `Booted.exec` is an `Option` and both endpoints
-//! answer 503 `sandbox_unavailable` until step 7 sets it. The endpoint
+//! The service runs over boot step 7's helper link ([`crate::executor`]):
+//! `Booted.exec` is set once it opens after step 7, and runs answer 503
+//! `sandbox_unavailable` while no helper is connected; it is `None` only
+//! when the service could not open, with the same answer. The endpoint
 //! table has already decided who may call (`HARNESS_OPERATOR`) and
 //! refuses both during an emergency stop.
 //!

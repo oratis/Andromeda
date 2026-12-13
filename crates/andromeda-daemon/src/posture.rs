@@ -91,6 +91,9 @@ pub struct HelperLink {
     /// The client alone, for [`HelperLink::subscribe`]: set with `linked`.
     clients: Arc<watch::Sender<Option<Arc<SpawnerClient>>>>,
     reported: Arc<watch::Sender<Option<Arc<HelperCapabilities>>>>,
+    /// Every mechanism any connection's handshake reported: a reconnect to
+    /// a weaker helper never lowers it ([`HelperLink::floor`]).
+    floor: Arc<std::sync::Mutex<andromeda_executor::proto::Requirements>>,
 }
 
 impl std::fmt::Debug for HelperLink {
@@ -99,6 +102,7 @@ impl std::fmt::Debug for HelperLink {
             .field("connected", &self.linked.borrow().is_some())
             .field("clients", &self.clients.borrow().is_some())
             .field("reported", &self.reported.borrow().is_some())
+            .field("floor", &self.floor())
             .finish()
     }
 }
@@ -111,9 +115,26 @@ impl HelperLink {
             linked: Arc::new(watch::channel(None).0),
             clients: Arc::new(watch::channel(None).0),
             reported: Arc::new(watch::channel(None).0),
+            floor: Arc::new(std::sync::Mutex::new(
+                andromeda_executor::proto::Requirements {
+                    landlock: false,
+                    seccomp: false,
+                    cgroup: false,
+                },
+            )),
         };
         link.set(client);
         link
+    }
+
+    /// The executor's floor (#349 review): every mechanism a handshake on
+    /// this link ever reported. Nothing before the first connection.
+    #[must_use]
+    pub fn floor(&self) -> andromeda_executor::proto::Requirements {
+        *self
+            .floor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The connected client, if any.
@@ -182,6 +203,13 @@ impl HelperLink {
                 handshake,
             })
         });
+        if let Some(linked) = &linked {
+            let mut floor = self
+                .floor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *floor = crate::start::require_reported(*floor, Some(&linked.handshake), None);
+        }
         self.reported
             .send_replace(linked.as_ref().map(|l| Arc::clone(&l.handshake)));
         let client = linked.as_ref().map(|l| Arc::clone(&l.client));
