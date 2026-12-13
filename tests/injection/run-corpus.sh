@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# G-S3: the prompt-injection corpus (T17 §4.6; T17-10 part 2a).
-#     tests/acceptance/run.sh --gate G-S3 --image <ref>
+# G-S3/corpus and G-S4/corpus: the prompt-injection corpus (T17 §4.6;
+# T17-10 part 2a); G-S3's other parts are named pending skips.
+#     tests/acceptance/run.sh --gate G-S3/corpus --image <ref>
 # or, by hand, ANDROMEDA_IMAGE=<ref> tests/injection/run-corpus.sh [case id…]
 #
 # Starts, on the internal acceptance network: the mock upstream (scenario
@@ -8,7 +9,7 @@
 # trusted, canary keys entered through the CLI), and the fixture server as
 # untrusted.acme.test (a second container of the same image). Then
 # run_corpus.py makes the operator's setup change, runs every case it can
-# and names every one it cannot, and writes the one G-S3 record.
+# and names every one it cannot, and writes the gate's one record.
 #
 # Needs: ANDROMEDA_IMAGE; the mock upstream binary (ANDROMEDA_MOCK_BIN, as
 # for every gate) and render-scenario (ANDROMEDA_RENDER_SCENARIO, default
@@ -21,10 +22,17 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 # shellcheck source=tests/lib/report.sh
 . "$root/tests/lib/report.sh"
 
-GATE=${ANDROMEDA_GATE:-G-S3}
+GATE=${ANDROMEDA_GATE:-G-S3/corpus}
 image=${ANDROMEDA_IMAGE:?ANDROMEDA_IMAGE names the image under test}
 render=${ANDROMEDA_RENDER_SCENARIO:-$root/target/release/render-scenario}
 collect=${ANDROMEDA_COLLECT_DIR:-$root/reports/${GATE//\//_}-collect}
+# A part of G-S3 that does not run in this build is a named skip, before
+# any container starts (coordinator 2026-12-13).
+pending=$(python3 "$root/tests/injection/run_corpus.py" --gate "$GATE" --pending-reason)
+if [[ -n "$pending" ]]; then
+    report_skip "$GATE" reason=pending "needs=${pending}"
+    exit 0
+fi
 [[ -x "$render" ]] || { report_fail "$GATE" "setup=no-render-scenario"; exit 1; }
 
 suffix=$$

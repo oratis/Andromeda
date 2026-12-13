@@ -83,7 +83,7 @@ jobs:
             cat "$GITHUB_OUTPUT"
             exit 0
           fi
-          printf 'injection=%s\ninjection_gate=G-S3\n' "$injection" >> "$GITHUB_OUTPUT"
+          printf 'injection=%s\ninjection_gate=G-S3/corpus\n' "$injection" >> "$GITHUB_OUTPUT"
           if [[ -n "$GATE" ]]; then
             # A named gate must be a part the registry lists for this job.
             python3 tests/ci/list_gates.py --workflow acceptance.yml --job gates --plain | grep -Fxq -- "$GATE" \
@@ -169,13 +169,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # G-S3 (T17 §4.6): the prompt-injection corpus on amd64, through run.sh.
+  # G-S3/corpus (T17 §4.6), or a part a dispatch names: the prompt-injection
+  # corpus on amd64, through run.sh.
   # It needs the mock upstream and render-scenario built from this commit.
   injection:
     needs: [plan, image]
     if: needs.plan.outputs.injection == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 90
     env:
       ARCH: amd64
       GATE: ${{ needs.plan.outputs.injection_gate }}
