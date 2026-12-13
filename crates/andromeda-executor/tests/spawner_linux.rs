@@ -2138,6 +2138,98 @@ fn a_frozen_tool_account_does_not_skip_the_harness_check() {
     );
 }
 
+/// #287, #305: where spawns sit, `no_new_privs` in every factory profile,
+/// and the origin check on live spawns.
+fn assert_placement_and_origin(result: &Value) {
+    // #287, #305: where spawns sit, and `no_new_privs` in every factory
+    // profile. Delegated, every spawn and its `setsid` descendants are in
+    // the spawn's own leaf below the base the helper reports; not
+    // delegated, in the helper's own cgroup, which the report names.
+    let placement = &result["placement"];
+    let delegated = placement["delegated"] == json!(true);
+    let spawns = placement["spawns"].as_array().unwrap();
+    assert_eq!(spawns.len(), 6, "{placement:#}");
+    // Every pool's spawn, `lisa` included, is refused by the origin check
+    // from outside: by its cgroup where delegated, by `no_new_privs` always.
+    let evidence = if delegated {
+        "made for a spawn"
+    } else {
+        "no_new_privs"
+    };
+    for spawn in spawns {
+        assert!(
+            spawn["refused"]
+                .as_str()
+                .is_some_and(|e| e.contains(evidence)),
+            "{placement:#}"
+        );
+        assert!(
+            spawn["bare"]
+                .as_str()
+                .is_some_and(|e| e.contains("no_new_privs")),
+            "{placement:#}"
+        );
+        assert_eq!(spawn["nnp"], "1", "{placement:#}");
+        assert_eq!(spawn["lines"], 2, "{placement:#}");
+        assert_eq!(spawn["where_expected"], true, "{placement:#}");
+        assert_eq!(spawn["below_base"], delegated, "{placement:#}");
+        assert_eq!(spawn["in_helper_cgroup"], !delegated, "{placement:#}");
+    }
+    if !delegated {
+        assert_eq!(
+            placement["base_is_the_helpers_cgroup"], true,
+            "{placement:#}"
+        );
+    }
+    summary(&format!(
+        "cgroup placement: NoNewPrivs 1 in all six factory profiles; {}",
+        if delegated {
+            "every spawn and its setsid descendants in <base>/<pool>/<spawn_id>"
+        } else {
+            "not delegated: spawns stay in the helper's own cgroup, reported as base"
+        }
+    ));
+    // #305: the origin check refuses a spawn, its `setsid -f` grandchild and
+    // an orphan, and accepts a process started outside the helper.
+    let origin = &result["origin"];
+    // Delegated, check 2 (the cgroup) hits first; not delegated, check 4's
+    // `no_new_privs`. With neither agent UIDs nor a base, `no_new_privs`
+    // alone refuses, in every deployment.
+    for who in ["self", "grandchild", "orphan"] {
+        let refused = origin[who]["refused"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{origin:#}"));
+        let expected = if delegated {
+            "made for a spawn"
+        } else {
+            "no_new_privs"
+        };
+        assert!(refused.contains(expected), "{origin:#}");
+        let bare = origin[who]["bare"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{origin:#}"));
+        assert!(bare.contains("no_new_privs"), "{origin:#}");
+    }
+    // Reparented: its parent is no longer the shell that started it.
+    assert_ne!(origin["orphan"]["ppid"], Value::Null, "{origin:#}");
+    assert_ne!(origin["orphan"]["started_by"], Value::Null, "{origin:#}");
+    assert_ne!(
+        origin["orphan"]["ppid"], origin["orphan"]["started_by"],
+        "{origin:#}"
+    );
+    assert_eq!(origin["operator"]["refused"], Value::Null, "{origin:#}");
+    assert_eq!(origin["operator"]["bare"], Value::Null, "{origin:#}");
+    summary(&format!(
+        "origin check: spawn, setsid -f grandchild and orphan (ppid {}) refused ({}; no_new_privs alone without UIDs or base); a process outside the helper accepted",
+        origin["orphan"]["ppid"],
+        if delegated {
+            "by their cgroup"
+        } else {
+            "by no_new_privs"
+        }
+    ));
+}
+
 fn assert_sandbox_results(result: &Value) {
     assert_egress(result);
     // Both identities confirm every claim, Landlock is claimed exactly
@@ -2160,6 +2252,7 @@ fn assert_sandbox_results(result: &Value) {
         result["landlock"],
         json!({"stdout": "tmp:ok\nvar:denied\n", "started": true})
     );
+    assert_placement_and_origin(result);
     let cgroup = &result["cgroup"];
     if let Some(not) = cgroup.get("not_delegated") {
         // CI's root run sets this, so a runner that silently lost the
@@ -2426,6 +2519,219 @@ async fn kill_all_while_starting(client: &SpawnerClient, tool_uid: u32) -> Value
         );
     }
     json!(outcomes)
+}
+
+/// The origin check's facts as `andromedad` feeds them (#287: the base
+/// only when delegated), and none at all: no agent UIDs, no base.
+fn origin_facts(
+    caps: &andromeda_executor::proto::HelperCapabilities,
+) -> (
+    andromeda_executor::origin::OriginFacts,
+    andromeda_executor::origin::OriginFacts,
+) {
+    let cgroup_base = caps
+        .cgroup
+        .base
+        .as_ref()
+        .filter(|_| caps.cgroup.delegated)
+        .map(|b| b.display().to_string());
+    (
+        andromeda_executor::origin::OriginFacts {
+            agents: vec![caps.accounts.harness.uid, caps.accounts.tool.uid],
+            cgroup_base,
+        },
+        andromeda_executor::origin::OriginFacts::default(),
+    )
+}
+
+/// The origin check on a live process, from outside, as `andromedad` runs
+/// it on a peer.
+fn judge(pid: i32, facts: &andromeda_executor::origin::OriginFacts) -> Option<String> {
+    use andromeda_executor::origin::{Roots, agent_surface_in, start_time};
+    agent_surface_in(&Roots::system(), Some(pid), start_time(Some(pid)), facts)
+}
+
+/// Where spawns sit in the cgroup tree (T06 §4.10.1), and that they run
+/// with `no_new_privs` (#305): a spawn of every factory profile prints its
+/// `NoNewPrivs`, its own cgroup and that of a `setsid` descendant.
+/// Delegated: both cgroups are the spawn's leaf `<base>/<pool>/<spawn_id>`
+/// below the base the helper reports (`cgroup.base`, a path under the
+/// cgroup2 mount). Not delegated: both are the helper's own cgroup, the
+/// same as anything else started where the helper runs, and the report
+/// names that cgroup as `base` (`/` in a default container).
+async fn cgroup_placement(client: &SpawnerClient) -> Value {
+    let own = |text: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix("0::"))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let caps = client.hello().capabilities.clone().unwrap();
+    let helper_pid = client.hello().helper.pid;
+    let helper =
+        own(&std::fs::read_to_string(format!("/proc/{helper_pid}/cgroup")).unwrap_or_default());
+    let base = caps.cgroup.base.as_ref().and_then(|b| {
+        b.strip_prefix("/sys/fs/cgroup")
+            .ok()
+            .map(|r| format!("/{}", r.display()))
+    });
+    let (facts, no_facts) = origin_facts(&caps);
+    let mut spawns = Vec::new();
+    for (account, kind, profile, pool) in [
+        (Account::Tool, SpawnKind::Exec, "workspace", "exec"),
+        (Account::Tool, SpawnKind::Exec, "readonly", "exec"),
+        (Account::Tool, SpawnKind::Exec, "network-none", "exec"),
+        (Account::Tool, SpawnKind::Exec, "package-install", "exec"),
+        // Services need a profile that allows them (H5).
+        (Account::Tool, SpawnKind::Service, "desktop", "services"),
+        (Account::Harness, SpawnKind::Service, "service-lisa", "lisa"),
+    ] {
+        let mut placed = request(
+            profile,
+            "sh",
+            &[
+                "-c",
+                "sed -n 's/^NoNewPrivs:[[:space:]]*/nnp:/p' /proc/self/status; sed -n 's/^0:://p' /proc/self/cgroup; setsid sh -c \"sed -n 's/^0:://p' /proc/self/cgroup\"; echo self $$; exec sleep 30",
+            ],
+        );
+        placed.account = account;
+        placed.kind = kind;
+        placed.label = format!("{pool}:placement");
+        let id = placed.spawn_id;
+        let mut conn = client.spawn(placed).await.unwrap();
+        let c = collect(&mut conn, |c| {
+            c.stdout.lines().any(|l| l.starts_with("self "))
+        })
+        .await;
+        // Judged from outside while it runs, as andromedad judges a peer
+        // (#305 re-review: every pool, `lisa` the agent's own).
+        let pid = c
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("self "))
+            .and_then(|p| p.trim().parse::<i32>().ok())
+            .unwrap_or_else(|| panic!("no pid from {profile}: {:?}", c.stdout));
+        let (refused, without_facts) = (judge(pid, &facts), judge(pid, &no_facts));
+        conn.control
+            .send(ProcessControl::Signal(Signal::Kill, SignalTarget::Group))
+            .await
+            .unwrap();
+        collect(&mut conn, |_| false).await;
+        let nnp = c.stdout.lines().find_map(|l| l.strip_prefix("nnp:"));
+        let lines: Vec<String> = c
+            .stdout
+            .lines()
+            .filter(|l| !l.starts_with("nnp:") && !l.starts_with("self "))
+            .map(str::to_owned)
+            .collect();
+        let expected = match &base {
+            Some(b) if caps.cgroup.delegated => format!("{}/{pool}/{id}", b.trim_end_matches('/')),
+            _ => helper.clone(),
+        };
+        let below_base = base.as_ref().is_some_and(|b| {
+            lines
+                .iter()
+                .all(|l| Path::new(l).starts_with(b) && Path::new(l) != Path::new(b))
+        });
+        spawns.push(json!({"profile": profile, "nnp": nnp, "lines": lines.len(),
+            "refused": refused, "bare": without_facts,
+            "where_expected": lines.iter().all(|l| *l == expected),
+            "below_base": below_base,
+            "in_helper_cgroup": lines.iter().all(|l| *l == helper)}));
+    }
+    json!({"delegated": caps.cgroup.delegated, "spawns": spawns,
+           "base_is_the_helpers_cgroup": base.as_deref() == Some(helper.as_str())})
+}
+
+/// The kernel's origin check (F04 §6.2.2, #287) against live spawns
+/// (#305): a spawned process, its `setsid -f` grandchild and an orphan
+/// reparented away from it are refused; a plain process started outside
+/// the helper is accepted. `bare` runs the check with no agent UIDs and
+/// no cgroup base, as in a deployment where neither is evidence: the
+/// spawns are still refused, for their `no_new_privs`, which they inherit
+/// and cannot clear.
+async fn origin_of_spawns(client: &SpawnerClient) -> Value {
+    let caps = client.hello().capabilities.clone().unwrap();
+    let (agents, bare) = origin_facts(&caps);
+    let parent_of = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("PPid:"))
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+            })
+    };
+    let spawn = request(
+        "workspace",
+        "sh",
+        &[
+            "-c",
+            "setsid -f sh -c 'echo grandchild $$; exec sleep 5'; sh -c 'sleep 5 & echo orphan $! $$'; echo self $$; exec sleep 30",
+        ],
+    );
+    let mut conn = client.spawn(spawn).await.unwrap();
+    let labels = ["self", "grandchild", "orphan"];
+    let c = collect(&mut conn, |c| {
+        labels
+            .iter()
+            .all(|l| c.stdout.lines().any(|x| x.starts_with(&format!("{l} "))))
+    })
+    .await;
+    let mut out = serde_json::Map::new();
+    let mut strays = Vec::new();
+    for label in labels {
+        // `<label> <pid>`; the orphan also names the shell it was started
+        // by, which has exited.
+        let fields: Vec<i32> = c
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{label} ")))
+            .map(|rest| {
+                rest.split_whitespace()
+                    .filter_map(|p| p.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pid = *fields
+            .first()
+            .unwrap_or_else(|| panic!("no {label} pid in {:?}", c.stdout));
+        strays.push(pid);
+        out.insert(
+            label.to_owned(),
+            json!({"refused": judge(pid, &agents), "bare": judge(pid, &bare),
+                   "ppid": parent_of(pid), "started_by": fields.get(1)}),
+        );
+    }
+    // A plain process of this client's own, not the helper's.
+    let mut shell = std::process::Command::new("sh")
+        .args(["-c", "exec sleep 5"])
+        .spawn()
+        .unwrap();
+    let pid = i32::try_from(shell.id()).unwrap();
+    out.insert(
+        "operator".to_owned(),
+        json!({"refused": judge(pid, &agents), "bare": judge(pid, &bare)}),
+    );
+    let _ = shell.kill();
+    let _ = shell.wait();
+    conn.control
+        .send(ProcessControl::Signal(Signal::Kill, SignalTarget::Group))
+        .await
+        .unwrap();
+    collect(&mut conn, |_| false).await;
+    // The `setsid` grandchild left the group: it ends by itself within 5 s,
+    // before later scenarios count the tool account's processes.
+    for _ in 0..100 {
+        if strays
+            .iter()
+            .all(|p| !Path::new(&format!("/proc/{p}")).exists())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Value::Object(out)
 }
 
 /// Per-spawn cgroups (T06 §4.10.1), when the helper could take over a
@@ -2827,6 +3133,8 @@ async fn scenarios(socket: &Path) -> Value {
     let kill_all = kill_all_scenario(&client).await;
     let kill_all_starting = kill_all_while_starting(&client, caps.accounts.tool.uid).await;
 
+    let placement = cgroup_placement(&client).await;
+    let origin = origin_of_spawns(&client).await;
     let cgroup = if caps.cgroup.delegated {
         cgroup_scenarios(&client).await
     } else {
@@ -2851,7 +3159,7 @@ async fn scenarios(socket: &Path) -> Value {
         .collect();
     json!({"hello": hello, "echo": echo, "rejected": rejected, "signal": signal,
            "leftovers": leftovers, "stdin": stdin, "disconnect": disconnect,
-           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "kill_all": kill_all, "kernel_control": kernel_control,
+           "detach": detach, "missing": missing, "landlock": landlock, "cgroup": cgroup, "placement": placement, "origin": origin, "kill_all": kill_all, "kernel_control": kernel_control,
            "kill_all_starting": kill_all_starting, "after": after,
            "raw": raw, "flood": flood, "stdin_overflow": stdin_overflow, "rate": rate, "egress": egress,
            "selftest": selftest})
@@ -3772,7 +4080,9 @@ fn local_repository(fixture: &mut AptFixture) {
     let repo = fixture.dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     // A setuid file, and a file capability the postinst writes (SETFCAP).
-    let cap = "#!/usr/bin/python3\nimport os, struct\nos.setxattr('/usr/bin/pm-test-cap', 'security.capability', struct.pack('<IIIII', 0x02000001, 1 << 13, 0, 0, 0))\n";
+    // The postinst also prints its own NoNewPrivs (#305): maintainer
+    // scripts run as root, and must not gain more through a setuid file.
+    let cap = "#!/usr/bin/python3\nimport os, struct\nos.setxattr('/usr/bin/pm-test-cap', 'security.capability', struct.pack('<IIIII', 0x02000001, 1 << 13, 0, 0, 0))\nprint('PM-NNP ' + [l.split(':', 1)[1].strip() for l in open('/proc/self/status') if l.startswith('NoNewPrivs:')][0], flush=True)\n";
     let debs = [
         build_deb(
             &repo,
@@ -4194,6 +4504,12 @@ fn apt_channel_runs_offline_and_holds_its_boundaries() {
         show(1)
     );
     assert_eq!(runs[1]["applied"][2]["seccomp"]["inet"], "deny_all");
+    // #305: the install phase's maintainer script runs with no_new_privs.
+    assert!(
+        runs[1]["stdout"].as_str().unwrap().contains("PM-NNP 1"),
+        "{}",
+        show(1)
+    );
     let new = runs[1]["end"]["new_privileged"].as_array().unwrap();
     assert!(
         new.iter()

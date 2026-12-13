@@ -667,6 +667,46 @@ fn buckets_refill_at_their_rate_and_cap_at_their_burst() {
     assert!(limiter.admit_at(&root, t0));
 }
 
+/// Coordinator, 2026-12-06: a row open to `viewer` without a registered
+/// redactor answers it 403, whatever the table says; with one, it is
+/// served. Every registered redactor names a GET row that admits `viewer`.
+#[tokio::test]
+async fn a_viewer_row_without_a_redactor_answers_403() {
+    let f = fixture_on(ListenerKind::Viewer, RateLimiter::default(), (1024, 4096));
+    // `/v2/services` admits viewer in 00 §4.3 but has no redactor yet.
+    let services = ENDPOINTS
+        .iter()
+        .find(|e| e.path() == "/v2/services")
+        .unwrap();
+    assert!(services.allows(Principal::Viewer) && !services.viewer_redacted());
+    let (status, _, body) = send(&f, None, Method::GET, "/v2/services", Body::empty()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["message"],
+        "this endpoint has no view for the viewer principal"
+    );
+    let (status, _, _) = send(&f, None, Method::GET, "/v2/health", Body::empty()).await;
+    assert_eq!(status, StatusCode::OK);
+    // The operator still reaches it.
+    let operator = fixture();
+    let (status, _, _) = send(
+        &operator,
+        Some(ALICE),
+        Method::GET,
+        "/v2/services",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for (path, _) in endpoints::VIEWER_REDACTORS {
+        let row = ENDPOINTS.iter().find(|e| e.path() == *path);
+        assert!(
+            row.is_some_and(|e| e.allows(Principal::Viewer) && e.method() == Some(Method::GET)),
+            "{path}"
+        );
+    }
+}
+
 #[test]
 fn only_get_rows_admit_the_viewer() {
     for e in ENDPOINTS {
@@ -701,12 +741,16 @@ async fn viewer_and_host_listeners_reach_exactly_their_endpoints() {
                 Body::empty(),
             )
             .await;
-            let expected =
-                if e.allows(who) && (listener != ListenerKind::Viewer || method == Method::GET) {
-                    StatusCode::OK
-                } else {
-                    StatusCode::FORBIDDEN
-                };
+            // Viewer only where a handler redacts for it (coordinator,
+            // 2026-12-06).
+            let expected = if e.allows(who)
+                && (listener != ListenerKind::Viewer || method == Method::GET)
+                && (who != Principal::Viewer || e.viewer_redacted())
+            {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            };
             assert_eq!(status, expected, "{who:?} {method} {}", e.path());
         }
         // HEAD on a GET row is served; anything unsafe on the viewer listener is not.
