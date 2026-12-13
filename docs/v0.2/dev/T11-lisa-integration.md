@@ -396,7 +396,7 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
  0 安装 SIGTERM、SIGINT、SIGHUP 处理（signal-hook，安全接口；具体 API 待核实）：收到即写 TIMEOUT 文案并 exit(2)；
    安装 panic 钩子：exit(2)；起算总期限 deadline0 = 启动时刻 + <W>
  1 解析环境；TOOL_NAME 缺失 → 退出 2
- 2 cwd = canon(CLAUDE_PROJECT_DIR 或进程 cwd)
+ 2 cwd = LISA 运行本次文件工具的目录（hook::lisa_cwd，§4.6 的实现规则）：Web 表面取会话头的 cwd、按 resolveChatWorkspaceRoot 解析，会话头读不出 → 退出 2；其他表面取 CLAUDE_PROJECT_DIR 原样
  3 会话 S（顺序即 T10 §4.6.8 外壳的会话解析，见 §12）：
      --session → ANDROMEDA_SESSION → 由 SESSION_ID 映射：
      POST /v2/sessions {origin, client_ref:"lisa:<SESSION_ID>"}（T03 §4.8；同一 client_ref 返回已有会话，见 §4.5.4）
@@ -529,7 +529,12 @@ M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12
 可选的 `field`/`host`/`port`/`program`、`warden`、`taint`、`hook`、`m1`；表编进 `andromeda` 二进制，`gate translate --tool T --input J --cwd C` 打印翻译结果。
 补充的实现规则：
 - **LISA 文件工具的路径**（`read`、`write`、`edit`、`ls`/`grep` 的 `path`、`apply_patch` 的每个 patch、`transcribe`；#393 评审后的 v0.2.0 阻断修复，协调方 2026-12-13）按 LISA 自己的方式解析：
-  相对 LISA 给的工作目录（`CLAUDE_PROJECT_DIR`，即会话的 cwd，**不**先物理解析）拼接后**按文字合并** `..`，与 `path.resolve`（`capabilities/local.ts`）一致，`l/..` 就是 `l` 所在的目录，不管 `l` 指向哪里。
+  相对 LISA 运行这次文件工具的目录（`hook::lisa_cwd`）拼接后**按文字合并** `..`，与 `path.resolve`（`capabilities/local.ts`）一致，`l/..` 就是 `l` 所在的目录，不管 `l` 指向哪里。
+  这个目录（#394 评审）：CLI 等表面是 `CLAUDE_PROJECT_DIR`（会话的 cwd，`cli.ts:961`），**不**先物理解析；**Web 表面**上 LISA 的服务器不在 `CLAUDE_PROJECT_DIR`（它的 `process.cwd()`，`server.ts:6555`）里运行工具，
+  而在 `resolveChatWorkspaceRoot(会话头的 cwd || process.cwd())`（`server.ts:6446`，`warden/paths.ts:95-118`）里，而且 Web 能打开任何已存的会话（CLI 建的也行）。所以 Web 上 gate 读会话头的 `cwd`，按同一规则解析：
+  不宽时取其真实路径；宽（`/`、家目录、LISA_HOME 或其祖先、相对路径）时取 `LISA_CHAT_WORKSPACE`（启动时设为工作区，gate 从安装布局取，不信钩子的环境），它自己也宽或在 LISA_HOME 内时退回 cwd 的真实路径；
+  会话头读不出或没有会话 id 就拒绝。[`chat-workspace.json`](../../../integrations/lisa/conformance/upgrade/chat-workspace.json) 的 9 个用例由升级检查对照 LISA 016c44cf 的 `resolveChatWorkspaceRoot` 核对，gate 的测试用同一组。
+  路径是否为符号链接读不出（`lstat` 报 NotFound 以外的错）时拒绝，不当作“不是链接”。
   然后像 LISA 的 Warden（`fileMutationTargets`，`classify.ts:288-307`）一样判定两个文件：**目录项**（真实的父目录加最后一级名字，最后一级不跟随：LISA 用临时文件加 `rename` 写、用 `unlink` 删，都作用在目录项上），
   以及目录项是符号链接时它**指向的文件**（读会跟随它）。两者各成一个动作，再折叠工作区别名。最后一级是悬空链接时拒绝。
   此前的规则先跟随链接再处理 `..`（T11-7 评审后为内核解析的路径定的），对 LISA 的 Node 工具是错的：`l -> /workspace/app/x/y/z` 时，`l/../../../var/lib/andromeda/lisa/mcp.json` 被判定为工作区内的写，LISA 实际写到工作区外。
@@ -537,7 +542,7 @@ M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12
 - **内核解析的路径**（`bash` 与执行类工具的 cwd、`andromeda_exec` 的 `cwd`）照旧按 `hook::physical`：逐个分量，已存在的分量先解析符号链接，之后的 `..` 取其真实父目录；尚不存在的分量按原文追加；悬空的符号链接拒绝；最后折叠工作区别名。
 路径超过 4096 字节拒绝；以 `~` 开头的路径拒绝；
 路径字段不是字符串、URL 不是 http(s)、补丁不是 `{path, action}` 的列表等一律本地拒绝（`invalid_tool_input`），不做猜测；`bash` 的超时只读输入的 `timeout_ms`（LISA 的 schema 是 `command`、`timeout_ms`，升级检查核对；LISA 不读的 `timeout` 不算，#393 评审）；
-`apply_patch` 读 LISA 自己的输入 `{"patches": [{path, action, content?, edits?}]}`（`src/tools/apply_patch.ts`），每个 patch 一个动作：`create`、`update` → `WriteFile`，`delete` → `DeleteFile`，相对路径与其他文件工具一样按工作目录解析（这种解析先跟随链接再处理 `..`，与 LISA 按文字的 `path.resolve` 不同，是另一项 v0.2.0 阻断，见下）；
+`apply_patch` 读 LISA 自己的输入 `{"patches": [{path, action, content?, edits?}]}`（`src/tools/apply_patch.ts`），每个 patch 一个动作：`create`、`update` → `WriteFile`，`delete` → `DeleteFile`，路径按 LISA 文件工具的规则解析（见上：按文字合并 `..`，判定目录项与链接目标）；
 缺 `patches`、空列表、某项没有字符串 `path`、`action` 不是这三个之一（LISA 会跳过）都拒绝。此前 gate 读的是 `input.patch` 里的 `*** Add File:` 文本格式，LISA 从不发它，于是每次真实的 `apply_patch` 都被拒绝（失败关闭，但 LISA 的主要编辑工具用不了；协调方 2026-12-13 列为 v0.2.0 阻断项）。
 升级检查（§6）现在核对 `tool-map.toml` 每行读的输入键（`field`，文件类缺省 `path`）确实在 LISA 该工具的 `inputSchema` 里，这样的错位会直接失败；同一检查找出 `transcribe` 读的是 `audio_path` 而不是 `path`，已改。
 [`apply-patch-input.json`](../../../integrations/lisa/conformance/upgrade/apply-patch-input.json) 是一份 LISA 形状的输入：升级检查按 LISA 的 schema 核对它、用 LISA 的分类器分类（`delete`，四个目标），gate 的测试翻译同一份输入、逐个比对动作。升级检查还要求 LISA 的 patch 条目属性正好是 `path`、`action`、`content`、`edits`，`action` 正好是三个值：LISA 新增的键（例如移动）gate 会忽略，所以要在这里失败（#393 评审）。URL 只接受 RFC 3986 的字符（WHATWG 解析会把 `\` 当 `/`、丢掉制表符与换行）。
@@ -698,7 +703,7 @@ LISA 的 `childEnv()` 把 API key、base URL 与 `LISA_WEB_TOKEN` 传给每个�
 |---|---|---|
 | LISA 沙箱（进程内） | `workspace-write`：写入限于会话根（`/workspace` 的 realpath）、`os.tmpdir()`、`/tmp`；读不限（`src/capabilities/sandboxed.ts:89-138`） | LISA 自己的检查，不是 Andromeda 的强制点（T01 §4.8） |
 | DAC（内核强制） | `lisa` 可写：`/workspace`（组 `andromeda-ws`）、LISA_HOME 中 `lisa` 所有或组可写的部分、`/tmp`；不可写：`kernel/`、`generations/`、`harness/`、`/etc`、`/usr`、§4.12 的受保护条目；不可读：`kernel/` | 强制 |
-| 残余风险 | ① `read /proc/self/environ` 可把网关令牌与 `LISA_WEB_TOKEN` 读进上下文（同 UID 无法阻止）→ 依赖 T05 把令牌绑定到对端 UID（§12）与 `post` 改写（仅限被挂钩的工具）；② 检查与写入之间 `agent` 可把工作区内的目录换成符号链接，使 `lisa` 写进 LISA_HOME 的自由文件（记忆、技能正文）；受保护文件不受影响；③ M1 下这些写入不逐次审计 | 记入姿态说明；L2 第二阶段关闭 ②③ |
+| 残余风险 | ① `read /proc/self/environ` 可把网关令牌与 `LISA_WEB_TOKEN` 读进上下文（同 UID 无法阻止）→ 依赖 T05 把令牌绑定到对端 UID（§12）与 `post` 改写（仅限被挂钩的工具）；② 检查与写入之间 `agent` 可把工作区内的目录换成符号链接，使 `lisa` 写进 LISA_HOME 的自由文件（记忆、技能正文）；受保护文件不受影响；③ M1 下这些写入不逐次审计；④ `grep` 的递归搜索与 `ls` 在目录里跟随其中的符号链接：gate 判定的是给出的路径与它最后一级链接的目标，目录树里别处的链接指向的文件不在判定之内（读，不是写；#394 评审） | 记入姿态说明；L2 第二阶段关闭 ②③ |
 
 ### 4.10 污点
 

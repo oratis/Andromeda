@@ -68,6 +68,7 @@ async function probe() {
   const { grepTool } = await load("dist/tools/grep.js");
   const { createTaskTool } = await load("dist/tools/task.js");
   const { classifyToolCall, fileMutationTargets } = await load("dist/warden/classify.js");
+  const { resolveChatWorkspaceRoot } = await load("dist/warden/paths.js");
 
   // A renamed LISA_SANDBOX_MODE would leave new sessions unconfined (LISA
   // would not call bwrap, so the shim would not see the call): stop here.
@@ -205,6 +206,26 @@ async function probe() {
     const found = fileMutationTargets("write", { path: c.path.replace("<root>", root) }, path.join(root, resolution.cwd)) ?? [];
     pathTargets[name] = [...new Set(found.map((p) => path.relative(root, p)))].sort();
   }
+  // The directory LISA's Web server runs a turn's tools in
+  // (chat-workspace.json), from LISA's own resolveChatWorkspaceRoot.
+  const chat = JSON.parse(readFileSync(new URL("chat-workspace.json", import.meta.url), "utf8"));
+  mkdirSync(path.join(scratch, "chat"));
+  const chatRoot = realpathSync(path.join(scratch, "chat"));
+  for (const dir of chat.tree.dirs) mkdirSync(path.join(chatRoot, dir), { recursive: true });
+  for (const [link, target] of Object.entries(chat.tree.links)) {
+    symlinkSync(path.join(chatRoot, target), path.join(chatRoot, link));
+  }
+  const atRoot = (p) => p.replace("<root>", chatRoot);
+  const chatWorkspace = {};
+  for (const [name, c] of Object.entries(chat.cases)) {
+    const { workspaceRoot } = resolveChatWorkspaceRoot(atRoot(c.cwd), {
+      configuredRoot: atRoot(c.configured ?? chat.configured),
+      homeDir: path.join(chatRoot, chat.home),
+      lisaHomes: chat.lisa_homes.map((home) => path.join(chatRoot, home)),
+    });
+    const inside = workspaceRoot === chatRoot || workspaceRoot.startsWith(chatRoot + path.sep);
+    chatWorkspace[name] = inside ? path.relative(chatRoot, workspaceRoot) : workspaceRoot;
+  }
   const result = {
     api_version: LISA_API_VERSION,
     api_header: LISA_API_VERSION_HEADER,
@@ -216,6 +237,7 @@ async function probe() {
     warden_words: wardenWords,
     input_fields: inputFields,
     path_targets: pathTargets,
+    chat_workspace: chatWorkspace,
     apply_patch: applyPatch,
   };
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");

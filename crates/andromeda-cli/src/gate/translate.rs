@@ -1,15 +1,18 @@
 //! Tool call → T01 actions (T11 §4.6), driven by
 //! `integrations/lisa/tool-map.toml`.
 //!
-//! Paths in tool inputs are resolved against the hook's *physical* working
-//! directory, component by component (`hook::physical`: links resolved
-//! before any `..` is applied), and only then are the workspace aliases
-//! folded, so the policy sees the path a write would really reach. Anything
-//! the gate cannot describe precisely is refused locally rather than
-//! guessed.
+//! Paths are resolved the way the code that uses them will (T11 §4.6):
+//! - a LISA file tool's path as LISA does ([`lisa_paths`]): collapsed
+//!   textually against LISA's working directory (`path.resolve`), then the
+//!   directory entry and a final link's target both judged;
+//! - a directory the kernel resolves (a command's cwd) through
+//!   `hook::physical`, links before `..`.
+//!
+//! The workspace aliases are folded last. Anything the gate cannot describe
+//! precisely is refused locally rather than guessed.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use andromeda_core::paths::{InstallLayout, Paths, install_layout};
@@ -17,7 +20,7 @@ use andromeda_core::{Action, EnvPolicy, ExecLimits, NetworkNeed};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::hook::{canon, fold, physical};
+use super::hook::{canon, collapse, fold, physical};
 
 /// The table, compiled in.
 const TOOL_MAP: &str = include_str!("../../../../integrations/lisa/tool-map.toml");
@@ -134,7 +137,9 @@ const ANDROMEDA_QUERY_TOOLS: [&str; 16] = [
 ];
 
 /// The actions of one call, or `(reason code, message)` for a call the gate
-/// refuses locally. `cwd` is the hook's physical working directory.
+/// refuses locally. `cwd` is the directory LISA runs the call's file tools
+/// in, absolute and as LISA spells it (`hook::lisa_cwd`); the translator
+/// resolves it physically only where the kernel will.
 pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
     if tool.parse::<andromeda_core::ItemName>().is_err() {
         return Err(refuse(
@@ -550,24 +555,6 @@ fn reject_tilde(text: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// `path` collapsed as Node's `path.resolve` collapses it: `.` dropped and
-/// `..` removing the component before it (never above `/`), with no link
-/// looked at.
-fn collapse(path: &Path) -> PathBuf {
-    let mut out = PathBuf::from("/");
-    for component in path.components() {
-        match component {
-            Component::RootDir | Component::Prefix(_) => out = PathBuf::from("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(name) => out.push(name),
-        }
-    }
-    out
-}
-
 /// The files a LISA file tool's path touches, as policy paths (v0.2.0
 /// blocker, #393 review).
 ///
@@ -601,7 +588,19 @@ fn lisa_paths(text: &str, cwd: &Path) -> Result<Vec<PathBuf>, Refusal> {
         _ => physical(&written).map_err(invalid)?,
     };
     let mut found = vec![entry.clone()];
-    if std::fs::symlink_metadata(&entry).is_ok_and(|meta| meta.file_type().is_symlink()) {
+    // Whether the entry is a link: a new file is not; anything that cannot
+    // be told (#394 review) is refused rather than taken for "not a link".
+    let link = match std::fs::symlink_metadata(&entry) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(invalid(format!(
+                "cannot tell what {} is: {error}",
+                entry.display()
+            )));
+        }
+    };
+    if link {
         match std::fs::canonicalize(&entry) {
             Ok(target) => found.push(target),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1133,16 +1132,55 @@ mod tests {
                     "write_file",
                 ),
                 ("read", json!({"path": path}), "read_file"),
+                ("transcribe", json!({"audio_path": path}), "read_file"),
+                ("ls", json!({"path": path}), "inspect"),
+                ("grep", json!({"pattern": "x", "path": path}), "inspect"),
                 (
                     "apply_patch",
                     json!({"patches": [{"path": path, "action": "delete"}]}),
                     "delete_file",
+                ),
+                (
+                    "apply_patch",
+                    json!({"patches": [{"path": path, "action": "create", "content": "x"}]}),
+                    "write_file",
+                ),
+                (
+                    "apply_patch",
+                    json!({"patches": [{"path": path, "action": "update", "edits": [
+                        {"old_string": "a", "new_string": "b"}]}]}),
+                    "write_file",
                 ),
             ] {
                 let translated = actions(tool, &input, &cwd).unwrap();
                 assert_eq!(touched(&translated, kind), expected, "{name} via {tool}");
             }
         }
+    }
+
+    /// The spellings `path.resolve` collapses (#394 review): `.`, `//`, a
+    /// trailing `/`, an absolute path with `..`, and `..` past `/`, which
+    /// stays at `/` (then `etc` is the real `/etc`).
+    #[test]
+    fn textual_spellings_collapse_as_path_resolve() {
+        let (_temp, root) = cwd();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        let read = |text: String| {
+            json_of(&actions("read", &json!({"path": text}), &root.join("a")).unwrap())
+        };
+        let one = |path: PathBuf| json!([{"kind": "read_file", "path": path}]);
+        assert_eq!(read(".".to_owned()), one(root.join("a")));
+        assert_eq!(read("b//c".to_owned()), one(root.join("a/b/c")));
+        assert_eq!(read("b/".to_owned()), one(root.join("a/b")));
+        assert_eq!(
+            read(format!("{}/a/b/../../x", root.display())),
+            one(root.join("x"))
+        );
+        let up = "../".repeat(root.components().count() + 3);
+        assert_eq!(
+            read(format!("{up}etc/hosts")),
+            one(std::fs::canonicalize("/etc").unwrap().join("hosts"))
+        );
     }
 
     /// A final link that leads nowhere is refused: what a write through it

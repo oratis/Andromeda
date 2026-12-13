@@ -235,16 +235,14 @@ fn pre(
     let input = env
         .input()
         .unwrap_or_else(|reason| finish(2, &unavailable(&reason)));
-    // LISA's working directory as LISA gives it (`CLAUDE_PROJECT_DIR`, the
-    // session's cwd), not resolved: LISA resolves a file tool's path
-    // textually against it (`path.resolve`), and the translator resolves
-    // links itself where the kernel or the file system will (T11 §4.6).
-    let cwd = env
-        .project_dir
-        .clone()
-        .filter(|dir| dir.is_absolute())
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| finish(2, &unavailable("no working directory")));
+    // The directory LISA runs this call's file tools in, as LISA sets it
+    // (`hook::lisa_cwd`: on the Web the session header's, elsewhere
+    // `CLAUDE_PROJECT_DIR`), not resolved further: LISA resolves a file
+    // tool's path textually against it (`path.resolve`), and the translator
+    // resolves links itself where the kernel or the file system will (T11
+    // §4.6). Unknown on the Web: refused.
+    let cwd = hook::lisa_cwd(env, &hook::lisa_home(), &hook::workspace())
+        .unwrap_or_else(|reason| finish(2, &unavailable(&reason)));
     let session = session_or_exit(client, flag, env, 2);
     // Only a session mapped from LISA's SESSION_ID may be renewed (T03-8);
     // one named by --session or ANDROMEDA_SESSION is never swapped.

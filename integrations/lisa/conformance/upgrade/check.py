@@ -125,6 +125,12 @@ def main():
         if got != case["targets"]:
             failures.append(f"LISA's Warden says {case['path']!r} touches {got}, path-resolution.json "
                             f"says {case['targets']} (T11 §4.6)")
+    chat = json.loads((HERE / "chat-workspace.json").read_text())
+    for name, case in chat["cases"].items():
+        got = probe["chat_workspace"].get(name)
+        if got != case["root"]:
+            failures.append(f"LISA's Web server runs {name}'s tools in {got!r}, chat-workspace.json "
+                            f"says {case['root']!r} (T11 §4.6)")
     patch_case = json.loads((HERE / "apply-patch-input.json").read_text())
     patch = probe["apply_patch"]
     # Both ways (#393 review): a key or action LISA adds that the gate does
