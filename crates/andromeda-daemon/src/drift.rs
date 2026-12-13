@@ -428,33 +428,69 @@ pub struct FailedInForce {
     pub to: Option<GenerationId>,
 }
 
+/// How many generations the walk of [`failed_in_force`] and
+/// [`adoption_held`] reads at most: adoptions are at most one per scan.
+/// A longer chain of drift generations is an error, never "nothing in
+/// force" (ADR 0007, fail closed; #436 review): the hold reads an error as
+/// a hold, and health as `generation: null`.
+pub const DRIFT_WALK_LIMIT: usize = 4096;
+
+/// The error for a chain of drift generations longer than
+/// [`DRIFT_WALK_LIMIT`].
+fn walk_too_long() -> String {
+    format!(
+        "more than {DRIFT_WALK_LIMIT} drift generations on top of each other: the generation in \
+         force is not found"
+    )
+}
+
+/// Where the walk from the current generation down through `Source::Drift`
+/// parents stops: at a generation whose recorded verification failed,
+/// whatever its source, or else at the generation in force (the first that
+/// is not a drift adoption).
+enum Stop {
+    Failed(andromeda_harness::store::Meta),
+    InForce(andromeda_harness::store::Meta),
+}
+
+/// The one walk [`failed_in_force`] and [`adoption_held`] take, with the
+/// current generation; `None` without one.
+///
+/// # Errors
+/// The store cannot be read, or the walk passes [`DRIFT_WALK_LIMIT`].
+fn walk(store: &GenerationStore) -> Result<Option<(GenerationId, Stop)>, String> {
+    let Some(current) = store.pointers().map_err(|e| e.to_string())?.current else {
+        return Ok(None);
+    };
+    let mut generation = current;
+    for _ in 0..DRIFT_WALK_LIMIT {
+        let meta = store.meta(generation).map_err(|e| e.to_string())?;
+        if meta.verify.as_ref().is_some_and(|v| !v.ok) {
+            return Ok(Some((current, Stop::Failed(meta))));
+        }
+        match (&meta.source, meta.parent) {
+            (Source::Drift {}, Some(parent)) => generation = parent,
+            _ => return Ok(Some((current, Stop::InForce(meta)))),
+        }
+    }
+    Err(walk_too_long())
+}
+
 /// [`FailedInForce`] in `store`, if any: from the current generation down
 /// through `Source::Drift` parents to a generation whose recorded
 /// verification failed, whatever its source.
 ///
 /// # Errors
-/// The store cannot be read.
+/// The store cannot be read, or the walk passes [`DRIFT_WALK_LIMIT`].
 pub fn failed_in_force(store: &GenerationStore) -> Result<Option<FailedInForce>, String> {
-    let Some(current) = store.pointers().map_err(|e| e.to_string())?.current else {
-        return Ok(None);
-    };
-    let mut generation = current;
-    // A bound on the walk: adoptions are at most one per scan.
-    for _ in 0..4096 {
-        let meta = store.meta(generation).map_err(|e| e.to_string())?;
-        if meta.verify.as_ref().is_some_and(|v| !v.ok) {
-            return Ok(Some(FailedInForce {
-                current,
-                failed: generation,
-                to: meta.parent,
-            }));
-        }
-        match (&meta.source, meta.parent) {
-            (Source::Drift {}, Some(parent)) => generation = parent,
-            _ => return Ok(None),
-        }
-    }
-    Ok(None)
+    Ok(match walk(store)? {
+        Some((current, Stop::Failed(meta))) => Some(FailedInForce {
+            current,
+            failed: meta.generation,
+            to: meta.parent,
+        }),
+        _ => None,
+    })
 }
 
 /// Why skill text may not be adopted over the current generation now.
@@ -465,23 +501,6 @@ pub struct AdoptionHeld {
     /// The generation that holds it: the failed one, or the one waiting
     /// for its verification.
     pub generation: GenerationId,
-}
-
-/// The generation in force: the current one, or the first below the drift
-/// adoptions made on top of it (as [`failed_in_force`] walks).
-fn in_force(store: &GenerationStore) -> Result<Option<andromeda_harness::store::Meta>, String> {
-    let Some(mut generation) = store.pointers().map_err(|e| e.to_string())?.current else {
-        return Ok(None);
-    };
-    // A bound on the walk: adoptions are at most one per scan.
-    for _ in 0..4096 {
-        let meta = store.meta(generation).map_err(|e| e.to_string())?;
-        match (&meta.source, meta.parent) {
-            (Source::Drift {}, Some(parent)) => generation = parent,
-            _ => return Ok(Some(meta)),
-        }
-    }
-    Ok(None)
 }
 
 /// May drift be adopted over the current generation? The one place that
@@ -499,24 +518,20 @@ fn in_force(store: &GenerationStore) -> Result<Option<andromeda_harness::store::
 /// records a result. `None`: it may.
 ///
 /// # Errors
-/// The store cannot be read.
+/// The store cannot be read, or the generation in force is not found
+/// within [`DRIFT_WALK_LIMIT`]: either holds the adoption (`may_adopt`).
 pub fn adoption_held(store: &GenerationStore) -> Result<Option<AdoptionHeld>, String> {
-    if let Some(f) = failed_in_force(store)? {
-        return Ok(Some(AdoptionHeld {
+    Ok(match walk(store)? {
+        None => None,
+        Some((_, Stop::Failed(meta))) => Some(AdoptionHeld {
             code: CURRENT_UNVERIFIED,
-            generation: f.failed,
-        }));
-    }
-    let Some(meta) = in_force(store)? else {
-        return Ok(None);
-    };
-    if !meta.needs_start_verify() {
-        return Ok(None);
-    }
-    Ok(Some(AdoptionHeld {
-        code: VERIFY_PENDING,
-        generation: meta.generation,
-    }))
+            generation: meta.generation,
+        }),
+        Some((_, Stop::InForce(meta))) => meta.needs_start_verify().then_some(AdoptionHeld {
+            code: VERIFY_PENDING,
+            generation: meta.generation,
+        }),
+    })
 }
 
 /// The owners and groups of the LISA domain: the kernel's account, and
@@ -883,8 +898,10 @@ impl DriftGuard {
     }
 
     /// May the round's skill text be adopted? `false` in a round where a
-    /// revert failed (not called then) or while [`adoption_held`] holds it
-    /// (recorded once, [`DriftGuard::hold`]).
+    /// revert failed (not called then), while [`adoption_held`] holds it
+    /// (recorded once per reason, [`DriftGuard::hold`]), or when it cannot
+    /// say (the store unreadable, the walk past [`DRIFT_WALK_LIMIT`]): fail
+    /// closed.
     async fn may_adopt(&self, check: &str, r: &Round) -> bool {
         match self.adoption().await {
             Ok(None) => {

@@ -1629,13 +1629,14 @@ async fn drift_is_adopted_only_after_the_start_verifies_an_image_update() {
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(held[0]["code"], "verify_pending");
     assert_eq!(held[0]["generation"], 2);
-    let (generation, _) = health(&f, &router).await;
+    let (generation, status) = health(&f, &router).await;
     assert_eq!(generation["current"], 2, "{generation}");
     assert_eq!(
         generation["current_verified"],
         serde_json::Value::Null,
         "not verified yet: {generation}"
     );
+    assert_eq!(status, "ok", "a hold is not degraded");
 
     let audit = Audit::default();
     let (parts, _) = fake(Vec::new());
@@ -1711,9 +1712,10 @@ async fn the_hold_looks_through_drift_adoptions_to_the_generation_in_force() {
 /// Release item 17 (fail closed): a factory update whose verification at
 /// the start recorded a failure stays current, for a person; free drift is
 /// not adopted on top of it (`current_unverified`: #385's `failed_in_force`
-/// holds a failed generation of any source), scan after scan, the hold
-/// recorded once. Health shows the failure (#385): `current_verified:
-/// false`, `degraded`.
+/// holds a failed generation of any source), scan after scan. The hold is
+/// recorded once per reason: `verify_pending` while the update waits, then
+/// `current_unverified` once its verification failed (#436 review).
+/// Health shows the failure (#385): `current_verified: false`, `degraded`.
 #[tokio::test]
 async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
     use andromeda_daemon::drift::DriftGuard;
@@ -1733,15 +1735,16 @@ async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
     let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
     apply::acknowledge(&layout(&paths), &change).unwrap();
     set_source(&paths, 2, Source::FactoryUpdate {}, None);
+    let skill = paths.lisa_home().join("skills/notes");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "# notes\n").unwrap();
+    guard.before_lisa().await.unwrap();
     let audit = Audit::default();
     let (parts, _) = fake(vec!["lisa.health"]);
     let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
         .await
         .expect("verified at the start");
     assert!(matches!(done, Verified::FactoryUpdateFailed(_)), "{done:?}");
-    let skill = paths.lisa_home().join("skills/notes");
-    fs::create_dir_all(&skill).unwrap();
-    fs::write(skill.join("SKILL.md"), "# notes\n").unwrap();
 
     for _ in 0..2 {
         guard.before_lisa().await.unwrap();
@@ -1752,12 +1755,72 @@ async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
         .into_iter()
         .filter(|r| r["held"] == "adoption")
         .collect();
-    assert_eq!(held.len(), 1, "recorded once: {held:?}");
-    assert_eq!(held[0]["code"], "current_unverified");
-    assert_eq!(held[0]["generation"], 2);
+    assert_eq!(held.len(), 2, "once per reason: {held:?}");
+    assert_eq!(held[0]["code"], "verify_pending");
+    assert_eq!(held[1]["code"], "current_unverified");
+    assert!(held.iter().all(|h| h["generation"] == 2), "{held:?}");
     let (generation, status) = health(&f, &router).await;
     assert_eq!(generation["current"], 2, "{generation}");
     assert_eq!(generation["current_verified"], false, "{generation}");
     assert_eq!(status, "degraded");
     kernel.stop("test").await;
+}
+
+/// #436 review: a change's generation waiting for the start's verification
+/// (a recovered activation) holds adoption as an image update does, until
+/// its result is recorded.
+#[tokio::test]
+async fn a_change_waiting_for_the_starts_verification_holds_adoption() {
+    use andromeda_daemon::drift::{AdoptionHeld, VERIFY_PENDING, adoption_held};
+    let f = fixture!();
+    let (paths, _) = unverified_change(&f).await;
+    assert!(matches!(
+        store(&paths).meta(g(2)).unwrap().source,
+        Source::Change { .. }
+    ));
+    assert_eq!(
+        adoption_held(&store(&paths)).unwrap(),
+        Some(AdoptionHeld {
+            code: VERIFY_PENDING,
+            generation: g(2),
+        })
+    );
+    set_verify(&paths, 2, true);
+    assert_eq!(adoption_held(&store(&paths)).unwrap(), None);
+}
+
+/// #436 review (ADR 0007, fail closed): a chain of drift generations longer
+/// than the walks read never reads as "nothing in force", which would
+/// adopt: both walks fail, and a failure holds the adoption (`may_adopt`).
+/// One generation shorter, the walk reaches the factory generation.
+#[tokio::test]
+async fn a_drift_chain_past_the_walk_bound_holds() {
+    use andromeda_daemon::drift::{DRIFT_WALK_LIMIT, adoption_held, failed_in_force};
+    let f = fixture!();
+    let paths = started(&f).await;
+    let dir = paths.generations_dir();
+    let first: Meta =
+        serde_json::from_slice(&fs::read(dir.join("000001/meta.json")).unwrap()).unwrap();
+    let top = DRIFT_WALK_LIMIT as u64 + 1;
+    for n in 2..=top {
+        let mut meta = first.clone();
+        meta.generation = g(n);
+        meta.parent = Some(g(n - 1));
+        meta.source = Source::Drift {};
+        meta.classification = None;
+        meta.verify = None;
+        let at = dir.join(format!("{n:06}"));
+        fs::create_dir(&at).unwrap();
+        fs::write(at.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+    fs::write(dir.join("current"), format!("{top}\n")).unwrap();
+    let error = adoption_held(&store(&paths)).unwrap_err();
+    assert!(
+        error.contains("drift generations on top of each other"),
+        "{error}"
+    );
+    assert!(failed_in_force(&store(&paths)).is_err());
+    fs::write(dir.join("current"), format!("{}\n", top - 1)).unwrap();
+    assert_eq!(adoption_held(&store(&paths)).unwrap(), None);
+    assert_eq!(failed_in_force(&store(&paths)).unwrap(), None);
 }
