@@ -42,7 +42,9 @@ use andromeda_core::{Budget, Paths, Principal, SessionId, Usage};
 use andromeda_executor::egress::{
     CredentialTable, Decision, EgressGrant, EgressPolicy, EgressProxy, Holder, Route, route,
 };
-use andromeda_gateway::audit::{AuditEntry, AuditError, AuditFuture, AuditPipe, GatewayAudit};
+use andromeda_gateway::audit::{
+    AuditEntry, AuditError, AuditFuture, AuditPipe, GatewayAudit, clip,
+};
 use andromeda_gateway::meter::{
     Attribution, Budgets, LedgerError, LedgerFuture, LedgerKey, Metering, ModelUsageRecord,
     UsageBy, UsageLedger, UsageQuery, UsageRow,
@@ -773,10 +775,51 @@ const REVOKE_TRIES: [std::time::Duration; 3] = [
     std::time::Duration::from_millis(500),
 ];
 
-/// `revoke` with retries; the last error when every try failed, logged as
-/// not persisted. Blocking (the token file is written and synced).
+/// Whose revocation was not written: `token.revoke_failed`'s `what`
+/// (T05 §4.6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Revoking {
+    /// Step 10: every LISA and run token (`revoke_at_start`).
+    Start,
+    /// LISA's token: as LISA ended, issued as the stop came, at shutdown.
+    Lisa,
+    /// A scheduled run's token: as the run ended, issued as the stop came.
+    Heartbeat,
+    /// Every token, for the emergency stop.
+    All,
+}
+
+impl Revoking {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Lisa => "lisa",
+            Self::Heartbeat => "heartbeat",
+            Self::All => "all",
+        }
+    }
+
+    const fn tokens(self) -> &'static str {
+        match self {
+            Self::Start => "LISA's and the runs' tokens, at start",
+            Self::Lisa => "LISA's token",
+            Self::Heartbeat => "a scheduled run's token",
+            Self::All => "every token, for the emergency stop",
+        }
+    }
+}
+
+/// `revoke` with retries; the last error when every try failed. That is
+/// logged and recorded as `token.revoke_failed` (T05 §4.6.2): the
+/// revocation holds in memory, and the next start revokes every LISA and
+/// run token again. `id` is the token's record id when one token was
+/// being revoked. The record is queued on the gateway's audit pipe, never
+/// waited for: a revocation does not hang on the audit log. Blocking (the
+/// token file is written and synced).
 fn revoke_persisted(
-    what: &str,
+    audit: &AuditPipe,
+    what: Revoking,
+    id: Option<Uuid>,
     revoke: impl Fn() -> Result<(), andromeda_gateway::SecretError>,
 ) -> Result<(), String> {
     let mut last = String::new();
@@ -789,10 +832,25 @@ fn revoke_persisted(
     }
     tracing::error!(
         error = %last,
-        what,
+        what = what.tokens(),
         "a gateway token revocation is not persisted: it holds in memory, and the next start \
          revokes every LISA and run token again"
     );
+    let mut data = serde_json::json!({"what": what.name(), "error": clip(&last)});
+    if let Some(id) = id {
+        data["id"] = serde_json::json!(id);
+    }
+    audit.send(AuditEntry {
+        kind: "token.revoke_failed",
+        principal: Principal::Kernel,
+        session: None,
+        summary: format!(
+            "the revocation of {} is not written: it holds in memory, and the next start \
+             revokes every LISA and run token again",
+            what.tokens()
+        ),
+        data,
+    });
     Err(last)
 }
 
@@ -803,12 +861,11 @@ fn revoke_persisted(
 /// that was never persisted cannot come back (#315 review, for #321).
 /// `revoke_all`: LISA's and the runs' are the only labels issued (`probe`
 /// never is), and one failed write cannot spare the other label.
-async fn revoke_at_start(tokens: &Arc<TokenStore>) -> Result<(), String> {
+async fn revoke_at_start(tokens: &Arc<TokenStore>, audit: &Arc<AuditPipe>) -> Result<(), String> {
     let revoked = Arc::clone(tokens);
+    let audit = Arc::clone(audit);
     tokio::task::spawn_blocking(move || {
-        revoke_persisted("LISA's and the runs' tokens, at start", || {
-            revoked.revoke_all()
-        })
+        revoke_persisted(&audit, Revoking::Start, None, || revoked.revoke_all())
     })
     .await
     .map_err(|e| format!("revoking at start: {e}"))?
@@ -839,6 +896,8 @@ pub struct LisaTokens {
     last: std::sync::Mutex<Option<Uuid>>,
     /// Where the web token is registered for the session scan.
     values: Arc<KernelValues>,
+    /// Where a revocation that was not written is recorded.
+    audit: Arc<AuditPipe>,
 }
 
 impl LisaTokens {
@@ -869,12 +928,16 @@ fn stopped_now(what: &str) -> LisaEnvError {
 
 impl LisaTokens {
     /// Revoke `token`, retried; blocking.
-    async fn revoke_one(&self, token: Uuid, what: &'static str) -> Result<(), String> {
+    async fn revoke_one(&self, token: Uuid, whose: Revoking) -> Result<(), String> {
         let tokens = Arc::clone(&self.tokens);
-        tokio::task::spawn_blocking(move || revoke_persisted(what, || tokens.revoke(token)))
-            .await
-            .map_err(|e| format!("revoking {what}: {e}"))?
-            .map_err(|e| format!("cannot revoke {what}: {e}"))
+        let audit = Arc::clone(&self.audit);
+        let what = whose.tokens();
+        tokio::task::spawn_blocking(move || {
+            revoke_persisted(&audit, whose, Some(token), || tokens.revoke(token))
+        })
+        .await
+        .map_err(|e| format!("revoking {what}: {e}"))?
+        .map_err(|e| format!("cannot revoke {what}: {e}"))
     }
 }
 
@@ -914,9 +977,7 @@ impl LisaEnvSource for LisaTokens {
             // this turn to revoke every token: this one must not be handed
             // out (#315, for #314's stop hook).
             if self.stopped.load(Ordering::SeqCst) {
-                let _ = self
-                    .revoke_one(token.id(), "LISA's token, issued as the stop came")
-                    .await;
+                let _ = self.revoke_one(token.id(), Revoking::Lisa).await;
                 return Err(stopped_now("LISA gets no gateway token"));
             }
             *self
@@ -947,7 +1008,7 @@ impl LisaEnvSource for LisaTokens {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
             match last {
-                Some(token) => self.revoke_one(token, "LISA's token, as LISA ended").await,
+                Some(token) => self.revoke_one(token, Revoking::Lisa).await,
                 None => Ok(()),
             }
         })
@@ -986,9 +1047,7 @@ impl RunEnvSource for LisaTokens {
             .map_err(|e| format!("issuing the run's gateway token: {e}"))??;
             // As for LISA's: a stop that came meanwhile gets this one too.
             if self.stopped.load(Ordering::SeqCst) {
-                let _ = self
-                    .revoke_one(token.id(), "a run's token, issued as the stop came")
-                    .await;
+                let _ = self.revoke_one(token.id(), Revoking::Heartbeat).await;
                 return Err("the emergency stop is in force: no run gets a gateway token".into());
             }
             self.runs
@@ -1016,8 +1075,11 @@ impl RunEnvSource for LisaTokens {
                 .remove(&token);
             self.metering.forget_token(token);
             let tokens = Arc::clone(&self.tokens);
+            let audit = Arc::clone(&self.audit);
             tokio::task::spawn_blocking(move || {
-                revoke_persisted("a scheduled run's token", || tokens.revoke(token))
+                revoke_persisted(&audit, Revoking::Heartbeat, Some(token), || {
+                    tokens.revoke(token)
+                })
             })
             .await
             .map_err(|e| format!("revoking the run's gateway token: {e}"))?
@@ -1062,10 +1124,9 @@ impl GatewayStop {
                 .take();
         }
         let gateway = Arc::clone(&self.gateway);
+        let audit = Arc::clone(&self.lisa.audit);
         tokio::task::spawn_blocking(move || {
-            revoke_persisted("every token, for the emergency stop", || {
-                gateway.set_stopped(stopped)
-            })
+            revoke_persisted(&audit, Revoking::All, None, || gateway.set_stopped(stopped))
         })
         .await
         .map_err(|e| format!("the gateway's stop: {e}"))?
@@ -1199,7 +1260,10 @@ impl ModelGateway {
             Arc::new(andromeda_executor::egress::SystemResolver),
         );
         let tokens = Arc::new(step.tokens);
-        let _ = revoke_at_start(&tokens).await;
+        // The pipe's writer starts now rather than at the first request, so
+        // a start revocation that is not written is recorded at once.
+        audit.start();
+        let _ = revoke_at_start(&tokens, &audit).await;
         let gateway = Gateway::new(GatewayParts {
             config,
             models: Arc::clone(step.models),
@@ -1215,10 +1279,9 @@ impl ModelGateway {
         // revoked again in case the stop's own revocation was not written.
         if step.stopped.load(Ordering::SeqCst) && gateway.set_stopped(true).is_err() {
             let retried = Arc::clone(&tokens);
+            let pipe = Arc::clone(&audit);
             let _ = tokio::task::spawn_blocking(move || {
-                revoke_persisted("every token, for the emergency stop", || {
-                    retried.revoke_all()
-                })
+                revoke_persisted(&pipe, Revoking::All, None, || retried.revoke_all())
             })
             .await;
         }
@@ -1237,6 +1300,7 @@ impl ModelGateway {
             turn: tokio::sync::Mutex::new(()),
             last: std::sync::Mutex::new(None),
             values: Arc::clone(&kernel_values),
+            audit: Arc::clone(&audit),
         });
         Ok(Self {
             gateway,
@@ -1277,8 +1341,9 @@ impl ModelGateway {
     /// rather than at the next start; retried, logged if it stays.
     pub async fn revoke_lisa(&self) {
         let tokens = Arc::clone(&self.tokens);
+        let audit = Arc::clone(&self.audit);
         let _ = tokio::task::spawn_blocking(move || {
-            revoke_persisted("LISA's token, at shutdown", || {
+            revoke_persisted(&audit, Revoking::Lisa, None, || {
                 tokens.revoke_label(TokenLabel::Lisa)
             })
         })
@@ -1302,7 +1367,112 @@ impl ModelGateway {
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
+    use serde_json::{Value, json};
+
     use super::*;
+
+    /// What the gateway's audit pipe wrote: `(kind, principal, data)`.
+    #[derive(Default)]
+    struct Recorded(std::sync::Mutex<Vec<(&'static str, Principal, Value)>>);
+
+    impl GatewayAudit for Recorded {
+        fn record(&self, entry: AuditEntry) -> AuditFuture<'_> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((entry.kind, entry.principal, entry.data));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn recording() -> (Arc<Recorded>, Arc<AuditPipe>) {
+        let recorded = Arc::new(Recorded::default());
+        let pipe = AuditPipe::new(Arc::clone(&recorded) as Arc<dyn GatewayAudit>);
+        pipe.start();
+        (recorded, pipe)
+    }
+
+    fn unwritable() -> andromeda_gateway::SecretError {
+        andromeda_gateway::SecretError::Io {
+            action: "write",
+            path: "/secrets/tokens.json".into(),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        }
+    }
+
+    /// The record's kind is registered (00 §7, #321): an unknown kind fails
+    /// the append, and a failed write closes the gateway (`AuditPipe`).
+    #[test]
+    fn the_record_kind_is_registered() {
+        assert!(andromeda_runtime::audit::EVENT_KINDS.contains(&"token.revoke_failed"));
+    }
+
+    /// T05 §4.6.2: a revocation every try failed to write is recorded once,
+    /// as the kernel, saying whose it was, the one token's id when there was
+    /// one, and the last error; a revocation one retry wrote, never.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unwritten_revocation_is_recorded_once_saying_whose() {
+        let (recorded, pipe) = recording();
+        let token = Uuid::new_v4();
+        let cases = [
+            (Revoking::Start, None),
+            (Revoking::Lisa, Some(token)),
+            (Revoking::Lisa, None),
+            (Revoking::Heartbeat, Some(token)),
+            (Revoking::All, None),
+        ];
+        for (whose, id) in cases {
+            let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = Arc::clone(&tries);
+            let audit = Arc::clone(&pipe);
+            let result = tokio::task::spawn_blocking(move || {
+                revoke_persisted(&audit, whose, id, || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Err(unwritable())
+                })
+            })
+            .await
+            .unwrap();
+            assert!(result.is_err(), "{whose:?}");
+            assert_eq!(
+                tries.load(Ordering::SeqCst),
+                REVOKE_TRIES.len(),
+                "{whose:?}"
+            );
+        }
+        // Written on the second try: nothing to record.
+        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&tries);
+        let audit = Arc::clone(&pipe);
+        let written = tokio::task::spawn_blocking(move || {
+            revoke_persisted(&audit, Revoking::Lisa, Some(token), || {
+                if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(unwritable())
+                } else {
+                    Ok(())
+                }
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(written, Ok(()));
+        assert!(pipe.drain(Duration::from_secs(5)).await);
+        let recorded = recorded.0.lock().unwrap();
+        assert_eq!(recorded.len(), cases.len(), "{recorded:?}");
+        for ((kind, principal, data), (whose, id)) in recorded.iter().zip(cases) {
+            assert_eq!(*kind, "token.revoke_failed");
+            assert_eq!(*principal, Principal::Kernel);
+            assert_eq!(data["what"], whose.name());
+            assert_eq!(data.get("id"), id.map(|id| json!(id)).as_ref(), "{data}");
+            assert!(
+                data["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("/secrets/tokens.json"),
+                "{data}"
+            );
+        }
+    }
 
     /// The start revocation when the token file cannot be written (#315
     /// review): both LISA's and a run's token are revoked in memory all
@@ -1328,8 +1498,9 @@ mod tests {
             )
             .unwrap();
         let tokens = Arc::new(tokens);
+        let (recorded, pipe) = recording();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let revoked = revoke_at_start(&tokens).await;
+        let revoked = revoke_at_start(&tokens, &pipe).await;
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         if revoked.is_ok() {
             eprintln!("skipped: this user writes into a read-only directory (root)");
@@ -1344,5 +1515,11 @@ mod tests {
             );
         }
         assert_eq!(tokens.live(Utc::now()), 0);
+        // And it is recorded (T05 §4.6.2).
+        assert!(pipe.drain(Duration::from_secs(5)).await);
+        let recorded = recorded.0.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0].0, "token.revoke_failed");
+        assert_eq!(recorded[0].2["what"], "start");
     }
 }
