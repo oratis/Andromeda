@@ -375,6 +375,35 @@ pub(crate) enum RescueMsg {
         code: String,
         error: String,
     },
+    ResetEmpties {
+        path: String,
+    },
+    ResetKeeps {
+        keep_workspace: bool,
+    },
+    ResetPrompt,
+    ResetHarnessPrompt,
+    ResetNeedsYes,
+    ResetLeft {
+        path: String,
+        why: String,
+    },
+    ResetDone {
+        removed: usize,
+        left: usize,
+    },
+    ResetDirectPending {
+        level: String,
+    },
+    ResetOnlineOnlyHarness {
+        level: String,
+    },
+    ResetHarnessDone {
+        generation: Option<u64>,
+    },
+    ResetKeepIgnored {
+        level: String,
+    },
     SafeModeUnknown,
     Volume {
         version: Option<String>,
@@ -1954,6 +1983,17 @@ mod tests {
             RescueMsg::RestoreNext { .. } => "RestoreNext",
             RescueMsg::RestoreOnline => "RestoreOnline",
             RescueMsg::RestoreFailed { .. } => "RestoreFailed",
+            RescueMsg::ResetEmpties { .. } => "ResetEmpties",
+            RescueMsg::ResetKeeps { .. } => "ResetKeeps",
+            RescueMsg::ResetPrompt => "ResetPrompt",
+            RescueMsg::ResetHarnessPrompt => "ResetHarnessPrompt",
+            RescueMsg::ResetNeedsYes => "ResetNeedsYes",
+            RescueMsg::ResetLeft { .. } => "ResetLeft",
+            RescueMsg::ResetDone { .. } => "ResetDone",
+            RescueMsg::ResetDirectPending { .. } => "ResetDirectPending",
+            RescueMsg::ResetOnlineOnlyHarness { .. } => "ResetOnlineOnlyHarness",
+            RescueMsg::ResetHarnessDone { .. } => "ResetHarnessDone",
+            RescueMsg::ResetKeepIgnored { .. } => "ResetKeepIgnored",
             RescueMsg::SafeModeUnknown => "SafeModeUnknown",
             RescueMsg::Volume { .. } => "Volume",
             RescueMsg::Generations { .. } => "Generations",
@@ -1977,12 +2017,47 @@ mod tests {
         }
     }
 
-    const RESCUE_VARIANTS: usize = 47;
+    const RESCUE_VARIANTS: usize = 58;
 
     #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
     fn rescue_samples() -> Vec<RescueMsg> {
         let text = |s: &str| s.to_owned();
         vec![
+            RescueMsg::ResetEmpties {
+                path: text("/srv/andromeda/generations"),
+            },
+            RescueMsg::ResetKeeps {
+                keep_workspace: false,
+            },
+            RescueMsg::ResetKeeps {
+                keep_workspace: true,
+            },
+            RescueMsg::ResetPrompt,
+            RescueMsg::ResetHarnessPrompt,
+            RescueMsg::ResetNeedsYes,
+            RescueMsg::ResetLeft {
+                path: text("/srv/workspace/mnt"),
+                why: text("another filesystem or a mount point"),
+            },
+            RescueMsg::ResetDone {
+                removed: 412,
+                left: 0,
+            },
+            RescueMsg::ResetDone {
+                removed: 410,
+                left: 1,
+            },
+            RescueMsg::ResetDirectPending {
+                level: text("lisa"),
+            },
+            RescueMsg::ResetOnlineOnlyHarness { level: text("all") },
+            RescueMsg::ResetHarnessDone {
+                generation: Some(18),
+            },
+            RescueMsg::ResetHarnessDone { generation: None },
+            RescueMsg::ResetKeepIgnored {
+                level: text("harness"),
+            },
             RescueMsg::NeedsRoot,
             RescueMsg::Hung { pid: text("4242") },
             RescueMsg::LockUnreadable {

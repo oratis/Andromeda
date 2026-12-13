@@ -26,8 +26,10 @@
 //! kernel account.
 //!
 //! Parts 1 and 2 have `status`, `audit-verify`, `clear-stop`,
-//! `clear-safe-mode`, `fix-perms` and `restore-backup`; `rollback`,
-//! `reset-routes`, `factory-reset` and the menu come later (T10-17).
+//! `clear-safe-mode`, `fix-perms`, `restore-backup` and `factory-reset`
+//! (`all` in direct mode, `harness` online); `rollback`, `reset-routes`,
+//! direct `factory-reset --level harness|lisa` (T08's offline entry
+//! points) and the menu come later (T10-17).
 //! Every step that changes the volume first appends `rescue.invoked` to
 //! the audit log through T03's offline interface; when that cannot be
 //! written the step is not taken, unless `--without-audit` (then the
@@ -36,6 +38,7 @@
 mod direct;
 mod online;
 mod perms;
+mod reset;
 mod restore;
 
 use std::path::{Path, PathBuf};
@@ -69,6 +72,21 @@ pub(crate) enum RescueCommand {
     /// Undo committed migrations down to schema NAME (default VERSION − 1),
     /// from the pre-migration backup (F07 §4.5; direct mode only).
     RestoreBackup(RestoreBackup),
+    /// Back to the factory state at a level (F07 §3.8): `harness` (the
+    /// capability overlay), `lisa` (LISA's memory and sessions) or `all`
+    /// (a first start; the audit log stays).
+    FactoryReset(FactoryReset),
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct FactoryReset {
+    #[arg(long, value_enum)]
+    level: reset::Level,
+    /// With `--level all`: keep the workspace.
+    #[arg(long)]
+    keep_workspace: bool,
+    #[command(flatten)]
+    audited: Audited,
 }
 
 #[derive(Debug, clap::Args)]
@@ -121,6 +139,10 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             RescueCommand::RestoreBackup(_) => {
                 Err(failed(output, exit::CONFLICT, RescueMsg::RestoreOnline))
             }
+            RescueCommand::FactoryReset(args) => {
+                keep_ignored(output, args);
+                reset::online(context, args.level)
+            }
             // andromedad holds the lock; the chain is read only.
             RescueCommand::AuditVerify => {
                 let volume = volume(output)?;
@@ -149,7 +171,8 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             RescueCommand::ClearStop(_)
             | RescueCommand::ClearSafeMode(_)
             | RescueCommand::FixPerms(_)
-            | RescueCommand::RestoreBackup(_) => Err(direct::no_lock_file(output, &volume.paths)),
+            | RescueCommand::RestoreBackup(_)
+            | RescueCommand::FactoryReset(_) => Err(direct::no_lock_file(output, &volume.paths)),
         };
     };
     // The one step that stays root: it changes owners, by descriptor only;
@@ -161,6 +184,20 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             &volume.account,
             fix.dry_run,
             direct::Invoked::new(invoker, fix.audited.without_audit),
+            context.yes,
+        );
+    }
+    // Like fix-perms: `all` removes what every account owns, as root by
+    // descriptor only, its `rescue.invoked` written as the kernel account.
+    if let RescueCommand::FactoryReset(args) = command {
+        keep_ignored(output, args);
+        return reset::factory_reset(
+            output,
+            &lock,
+            &volume.account,
+            args.level,
+            args.keep_workspace,
+            direct::Invoked::new(invoker, args.audited.without_audit),
             context.yes,
         );
     }
@@ -186,10 +223,21 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             direct::Invoked::new(invoker, args.audited.without_audit),
             context.yes,
         ),
-        RescueCommand::FixPerms(_) => unreachable!("handled above, as root"),
+        RescueCommand::FixPerms(_) | RescueCommand::FactoryReset(_) => {
+            unreachable!("handled above, as root")
+        }
     };
     lock.as_owner(step)
         .map_err(|error| cannot_switch(output, &volume.account, &error))?
+}
+
+/// F07 §3.8: `--keep-workspace` means something only with `--level all`.
+fn keep_ignored(output: Output, args: &FactoryReset) {
+    if args.keep_workspace && args.level != reset::Level::All {
+        output.note(&Msg::Rescue(RescueMsg::ResetKeepIgnored {
+            level: args.level.name().to_owned(),
+        }));
+    }
 }
 
 /// The account rescue works on the volume as.

@@ -1093,6 +1093,55 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::RestoreFailed { code, error } => {
             format!("The restore did not happen ({code}): {error}")
         }
+        RescueMsg::ResetEmpties { path } => format!("  empty  {path}"),
+        RescueMsg::ResetKeeps { keep_workspace } => format!(
+            "Kept: the audit log, kernel/.lock, VERSION and logs/rescue.log{}. The next start is \
+             a first start: a new kernel signing key, generation 1, an empty lisa/; the audit \
+             chain goes on.",
+            if *keep_workspace {
+                ", and the workspace"
+            } else {
+                ""
+            }
+        ),
+        RescueMsg::ResetPrompt => {
+            "Type factory-reset to delete all of this (anything else cancels): ".to_owned()
+        }
+        RescueMsg::ResetHarnessPrompt => "Make a new generation with the factory content \
+                                          (generation 1's)? Keys, audit, history, LISA's \
+                                          memory and the workspace stay. [y/N] "
+            .to_owned(),
+        RescueMsg::ResetNeedsYes => "Without a terminal, factory-reset needs --yes.".to_owned(),
+        RescueMsg::ResetLeft { path, why } => format!("  left   {path}: {why}"),
+        RescueMsg::ResetDone { removed, left: 0 } => {
+            format!("Factory reset done: {removed} entries removed.")
+        }
+        RescueMsg::ResetDone { removed, left } => format!(
+            "Factory reset done: {removed} entries removed, {left} left (listed above; remove \
+             them by hand if they belong to the volume)."
+        ),
+        RescueMsg::ResetDirectPending { level } => format!(
+            "factory-reset --level {level} in direct mode needs T08's offline generation entry \
+             points, not in this build yet: nothing was changed. With andromedad running, \
+             --level harness works online."
+        ),
+        RescueMsg::ResetOnlineOnlyHarness { level } => format!(
+            "factory-reset --level {level} works only with andromedad stopped (direct mode): stop \
+             it, then run it again."
+        ),
+        RescueMsg::ResetHarnessDone {
+            generation: Some(generation),
+        } => format!(
+            "Generation {generation} has the factory content (generation 1's); andromedad \
+             verifies and activates it."
+        ),
+        RescueMsg::ResetHarnessDone { generation: None } => "A generation with the factory \
+                                                             content (generation 1's) was made; \
+                                                             andromedad verifies and activates it."
+            .to_owned(),
+        RescueMsg::ResetKeepIgnored { level } => {
+            format!("--keep-workspace applies only to --level all; ignored with --level {level}.")
+        }
         RescueMsg::SafeModeUnknown => "andromedad's health answer does not say whether it is in \
                                        safe mode, so nothing was changed: see `andromeda rescue \
                                        status`, or stop andromedad and run `andromeda rescue \

@@ -194,7 +194,7 @@ fn open_child(
 /// `--without-audit` for fix-perms: `logs/rescue.log` reached by
 /// descriptor (the kernel account may not be able to, which is why
 /// fix-perms runs), handed to the kernel account.
-fn unaudited(home: &OwnedFd, account: &Account, line: &str) -> std::io::Result<()> {
+pub(super) fn unaudited(home: &OwnedFd, account: &Account, line: &str) -> std::io::Result<()> {
     let logs = openat(home, "logs", dir_flags(), Mode::empty())?;
     let log = openat(
         &logs,
@@ -220,7 +220,7 @@ fn unaudited(home: &OwnedFd, account: &Account, line: &str) -> std::io::Result<(
     file.sync_all()
 }
 
-fn io_failed(output: Output, path: &Path, error: &std::io::Error) -> CliError {
+pub(super) fn io_failed(output: Output, path: &Path, error: &std::io::Error) -> CliError {
     failed(
         output,
         exit::RUNTIME,
