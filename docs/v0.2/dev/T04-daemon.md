@@ -502,7 +502,10 @@ Stopped ──start──► Starting ──ready──► Ready
 - **退出**：`SafeMode::clear(service, critical)`（`services restart <名>` 调用）放开该服务，最后一个放开时删除标记并审计 `safe_mode.cleared{how: "restarted"}`；标记读不了时只有关键服务的重启能清除。`rescue clear-safe-mode` 只删文件（T10）。
 - **串行**：第 2 步、启动时的决定、`clear` 与 `lisa_ready` 经同一把异步锁串行，回滚期间的 `services restart` 等它结束；标记的每次改动（第 1 步也在内）在一把不跨 `.await` 的锁下读改写，内存与文件一起改。
 - **`GET /v2/health`**：`safe_mode` 为 `{active, since, service}`（`service` 是仍被拉住的第一个服务），状态按 F06 §3.2 的顺序排在 `stopped`、`audit_unwritable` 之后、`degraded` 之前；处理时不读文件，用内存里的状态。
-- **还没接上的**：生产中的回滚是 `NoRollback`（T08-11 的 `fallback_at_start` 在 #244，未合并；它是同步的，返回 `drift_pending` 时要先跑漂移扫描再试，适配器的事）。它不算一次尝试，所以有了真正的回滚后，同一代际仍会试一次。
+- **还没接上的**：本 PR 里生产中的回滚是 `NoRollback`。T08-11 的 `fallback_at_start` 已随 #244 合并，接它的适配层在 #336（它是同步的，返回 `drift_pending` 时要先跑漂移扫描再试，适配层负责）。`NoRollback` 不算一次尝试，所以有了真正的回滚后，同一代际仍会试一次。
+  随适配层一起要落地、本 PR 还没有的（#311 复审）：
+  - `NeedsPerson` 的待处理项（`why`、`to`）目前只在标记里（`SafeMode::marker()`），`health.safe_mode` 仍是 `{active, since, service}`，doctor 也只读它；#244 决定要求的“控制台与 doctor 上的待处理项”要在回滚能回答 `NeedsPerson` 时一起接上。
+  - 运行中验证通过的回滚（以及启动后的 `lisa_ready`）删除整个标记：回滚期间另一个关键服务失败、被加进 `services` 时，它也会被一并抹掉。生产中两条路都还走不到（运行中是 `NoRollback`，启动时 #336 的门槛先一律 `NeedsPerson`）；能验证的回滚接上时，要改为只放开尝试时就在标记里的服务。
   监督器本身还没有在启动时运行（第 13 步待做），所以 `Entry` 还没有生产调用方，`Booted.held` 与 `lisa_ready` 也还没有；`services restart` 端点、待处理列表与调度器暂停随第 13 步、T04-9 与控制台。
 
 #### 代际激活后的重载
