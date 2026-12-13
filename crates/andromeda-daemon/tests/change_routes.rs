@@ -209,6 +209,32 @@ async fn services_are_checked_as_the_supervisor_reads_them() {
     k.booted.stop("test").await;
 }
 
+/// The egress proxy runs with the gateway (#400), and V11 reads the same
+/// fact as the package step (`executor::egress_proxy`): an npm install is
+/// no longer refused at proposal for the proxy (#380 review; coordinator
+/// 2026-12-13). Whether the host has npm is the host's: a refusal, if
+/// any, is for that, never for the proxy. V11's own tests cover the state
+/// without it (refused, the removal still accepted).
+#[tokio::test]
+async fn an_online_install_is_not_refused_for_the_proxy_once_it_runs() {
+    let k = kernel!();
+    let exec = k.booted.executor.as_ref().expect("the executor is open");
+    assert!(andromeda_daemon::executor::egress_proxy(exec));
+    let npm = "schema = 1\n[[npm]]\nname = \"left-pad\"\nversion = \"1.3.0\"\n";
+    let (status, body) = k
+        .submit(k.operator(), &k.body(None, &[put("packages.toml", npm)]))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let findings = body["change"]["validation"]["findings"].as_array().unwrap();
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["message"].as_str().unwrap_or("").contains("egress proxy")),
+        "{body}"
+    );
+    k.booted.stop("test").await;
+}
+
 /// T08 §4.5: the harness names one of its own open sessions. Another ID
 /// (unknown), a closed session, or none is refused before anything is
 /// staged or recorded; an operator names none.
@@ -484,6 +510,10 @@ async fn only_the_proposer_or_an_operator_withdraws() {
 #[tokio::test]
 async fn apply_without_an_applier_is_503_and_moves_nothing() {
     let k = kernel!();
+    // Boot puts the production applier in; this is the slot without one.
+    k.booted.applier.set(std::sync::Arc::new(
+        andromeda_daemon::change_routes::NotWired,
+    ));
     let (_, body) = k
         .submit(k.operator(), &k.body(None, &[put(SCHEDULE, BEAT)]))
         .await;
@@ -1148,4 +1178,202 @@ async fn a_change_cut_short_before_the_switch_is_not_activated() {
         }]
     );
     assert_eq!(rec.state, ChangeState::Approved);
+}
+
+/// A kernel whose operator decides here (the calls carry no PID for the
+/// origin check, F04 §6.2), with an applier in. Nothing follows the broker
+/// periodically: `serve` is not running, so no 30-second follow either.
+async fn deciding_kernel() -> Option<Kernel> {
+    let f = Fixture::new()?;
+    pin_posture(&f);
+    let mut booted = f.boot().await.unwrap();
+    booted.origin_check = |_, _, _| None;
+    booted.applier.set(std::sync::Arc::new(Activates));
+    let router = booted.control_router();
+    Some(Kernel { f, booted, router })
+}
+
+impl Kernel {
+    /// An operator's change that asks a person: its id, digest and item.
+    async fn asking(&self) -> (String, Value, String) {
+        let (status, body) = self
+            .submit(self.operator(), &self.body(None, &[put(SERVICE, WEB)]))
+            .await;
+        assert_eq!(status, 201, "{body}");
+        let change = &body["change"];
+        assert_eq!(change["state"], "awaiting_approval", "{body}");
+        (
+            change["id"].as_str().unwrap().to_owned(),
+            change["digest"].clone(),
+            change["decision"]["approval"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    async fn decide(&self, approval: &str, decision: &str) {
+        let digest = self
+            .booted
+            .approvals
+            .get(approval.parse().unwrap())
+            .unwrap()
+            .digest;
+        let (status, answer) = call(
+            &self.router,
+            self.operator(),
+            "POST",
+            &format!("/v2/approvals/{approval}/decide"),
+            &json!({"decision": decision, "digest": digest, "surface": "cli"}).to_string(),
+        )
+        .await;
+        assert_eq!(status, 200, "{answer}");
+    }
+
+    async fn state(&self, id: &str) -> Value {
+        let (status, body) = call(
+            &self.router,
+            self.operator(),
+            "GET",
+            &format!("/v2/changes/{id}"),
+            "",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        body["change"].clone()
+    }
+
+    async fn apply(&self, id: &str, digest: &Value) -> (u16, Value) {
+        call(
+            &self.router,
+            self.operator(),
+            "POST",
+            &format!("/v2/changes/{id}/apply"),
+            &json!({"expected_digest": digest}).to_string(),
+        )
+        .await
+    }
+}
+
+/// #409 review: approve, then apply at once. The decision moves its
+/// change before `decide` answers (the broker's follower), with no wait
+/// and no periodic follow: it reads `approved`, and the apply is 200.
+#[tokio::test]
+async fn an_approved_change_applies_at_once() {
+    let Some(k) = deciding_kernel().await else {
+        return;
+    };
+    let (id, digest, approval) = k.asking().await;
+    k.decide(&approval, "approve").await;
+    assert_eq!(k.state(&id).await["state"], "approved");
+    let (status, answer) = k.apply(&id, &digest).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["change"]["state"], "applied");
+    k.booted.stop("test").await;
+}
+
+/// Deny, then apply at once: the change is already `rejected` (denied),
+/// and the apply is refused as finished (409 `revision_conflict`), not
+/// 422 `approval_required` as if no one had decided.
+#[tokio::test]
+async fn a_denied_change_is_refused_at_once() {
+    let Some(k) = deciding_kernel().await else {
+        return;
+    };
+    let (id, digest, approval) = k.asking().await;
+    k.decide(&approval, "deny").await;
+    let change = k.state(&id).await;
+    assert_eq!(change["state"], "rejected", "{change}");
+    assert_eq!(change["result"]["code"], "approval_not_granted");
+    assert_eq!(change["result"]["state"], "denied");
+    let (status, answer) = k.apply(&id, &digest).await;
+    assert_eq!(status, 409, "{answer}");
+    assert_eq!(answer["error"], "revision_conflict");
+    k.booted.stop("test").await;
+}
+
+/// A session's close cancels its items (F04 §5.2) and moves their changes
+/// before the close returns: the harness's change in it reads `rejected`
+/// (its item `cancelled`) at once, not at the next periodic follow.
+#[tokio::test]
+async fn a_closed_sessions_change_is_rejected_at_once() {
+    let k = kernel!();
+    let session = k.session().await;
+    let (status, body) = k
+        .submit(k.harness(), &k.body(Some(session), &[put(SERVICE, WEB)]))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["change"]["state"], "awaiting_approval", "{body}");
+    let id = body["change"]["id"].as_str().unwrap().to_owned();
+    k.booted
+        .session_service
+        .as_ref()
+        .unwrap()
+        .close(Principal::Harness, session, None, Utc::now())
+        .await
+        .unwrap();
+    let change = k.state(&id).await;
+    assert_eq!(change["state"], "rejected", "{change}");
+    assert_eq!(change["result"]["state"], "cancelled");
+    k.booted.stop("test").await;
+}
+
+/// #426 review: an item that expires (24 hours for a change's, F04 §3.5)
+/// moves its change as the broker expires it: after the kernel's
+/// maintenance round past that time, the change reads `rejected`
+/// (`expired`) with no periodic follow.
+#[tokio::test]
+async fn an_expired_item_rejects_its_change_at_once() {
+    let k = kernel!();
+    let (id, _, _) = k.asking().await;
+    k.booted
+        .maintain(Utc::now() + chrono::TimeDelta::hours(25))
+        .await;
+    let change = k.state(&id).await;
+    assert_eq!(change["state"], "rejected", "{change}");
+    assert_eq!(change["result"]["state"], "expired");
+    k.booted.stop("test").await;
+}
+
+/// An operator's `POST /v2/approvals/{id}/cancel` moves the change before
+/// it answers: `rejected` (`cancelled`).
+#[tokio::test]
+async fn a_cancelled_item_rejects_its_change_at_once() {
+    let k = kernel!();
+    let (id, _, approval) = k.asking().await;
+    let (status, answer) = call(
+        &k.router,
+        k.operator(),
+        "POST",
+        &format!("/v2/approvals/{approval}/cancel"),
+        "{}",
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    let change = k.state(&id).await;
+    assert_eq!(change["state"], "rejected", "{change}");
+    assert_eq!(change["result"]["state"], "cancelled");
+    k.booted.stop("test").await;
+}
+
+/// `cancel_stale` (what a close missed: the items of sessions no longer
+/// open) moves their changes too.
+#[tokio::test]
+async fn a_stale_item_rejects_its_change_at_once() {
+    let k = kernel!();
+    let session = k.session().await;
+    let (_, body) = k
+        .submit(k.harness(), &k.body(Some(session), &[put(SERVICE, WEB)]))
+        .await;
+    assert_eq!(body["change"]["state"], "awaiting_approval", "{body}");
+    let id = body["change"]["id"].as_str().unwrap().to_owned();
+    let snap = k.booted.context.snapshot();
+    let cancelled = k
+        .booted
+        .approvals
+        .cancel_stale(|_| false, snap.generation, &snap.posture_digest, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(cancelled.len(), 1);
+    let change = k.state(&id).await;
+    assert_eq!(change["state"], "rejected", "{change}");
+    assert_eq!(change["result"]["state"], "cancelled");
+    k.booted.stop("test").await;
 }

@@ -237,8 +237,13 @@ pub(crate) enum Msg {
     VersionDaemonFailed,
     /// 503 `apply_unavailable` (00 §4.4, T08): the approved change cannot
     /// take effect now, by `details.reason` (`not_wired`,
-    /// `components_not_ready`, or another, escaped).
-    ApplyUnavailable { reason: Option<String> },
+    /// `components_not_ready`, or another, escaped), naming
+    /// `details.part` when the daemon gives it (`packages`: the part of the
+    /// change that cannot apply yet; coordinator, 2026-12-13).
+    ApplyUnavailable {
+        reason: Option<String>,
+        part: Option<String>,
+    },
     /// A daemon error code from 00 §4.4 (the four above excepted).
     Code { code: Code },
     /// A daemon error whose code this CLI does not know, or none.
@@ -539,7 +544,60 @@ pub(crate) enum RescueMsg {
     LisaCleared {
         count: usize,
     },
-    ResetRoutesOnline,
+    /// Online `reset-routes` (form A): the change to confirm.
+    RoutesOnlinePrompt {
+        current: Option<u64>,
+        files: String,
+    },
+    RoutesOnlineRefused {
+        change: String,
+        reasons: String,
+    },
+    RoutesOnlineApplied {
+        generation: Option<u64>,
+        change: String,
+    },
+    /// The verification failed and the generation was rolled back.
+    RoutesOnlineRolledBack {
+        change: String,
+        reason: String,
+    },
+    /// Another generation was activated while the change waited.
+    RoutesOnlineSuperseded {
+        change: String,
+    },
+    /// Submitted, but what became of it is not known.
+    RoutesOnlineUnknown {
+        change: String,
+        why: String,
+    },
+    /// Applied, but its verification failed and could not be rolled back.
+    RoutesOnlineUnverified {
+        generation: Option<u64>,
+        change: String,
+        code: String,
+    },
+    RoutesOnlineUnclear {
+        field: String,
+        change: Option<String>,
+        /// POST /v2/changes answered (without the field), so a change may
+        /// exist.
+        submitted: bool,
+    },
+    /// T02 asks for an approval, which this CLI cannot give a change; the
+    /// change is withdrawn (or could not be).
+    RoutesOnlineNeedsApproval {
+        change: String,
+        reasons: String,
+        withdrawn: bool,
+    },
+    RoutesOnlineMoved {
+        view: Option<u64>,
+        current: u64,
+    },
+    /// The online form keeps the overlay entries, equal to the factory's.
+    RoutesPinned,
+    ChangesNotServed,
     RollbackOnlinePrompt {
         current: Option<u64>,
         to: u64,
@@ -1048,6 +1106,75 @@ pub(crate) enum KeysMsg {
     },
     Removed {
         name: String,
+    },
+    /// `setup --key-file` names a file another user owns (F01 §3.4).
+    FileNotOwned,
+    /// `setup` without `--non-interactive`: the wizard is T10-5 part 2.
+    SetupWizardLater,
+    /// `setup --non-interactive` without `--provider` and `--key-file`.
+    SetupNeedsFlags,
+    /// The emergency stop is in force: nothing is written (F01-A15).
+    SetupStopped,
+    /// andromedad does not serve what setup needs: `what` names it.
+    SetupNotServed {
+        what: String,
+        /// The key was stored already.
+        stored: bool,
+    },
+    SetupNotEnabled {
+        provider: String,
+    },
+    /// No `--model`, no routes yet, and the registry suggests none.
+    SetupNeedsModel {
+        provider: String,
+    },
+    /// LISA could not route this model to the provider (T05 §4.5.3).
+    SetupUnroutable {
+        provider: String,
+        prefix: String,
+    },
+    SetupModelNotListed {
+        provider: String,
+        model: String,
+    },
+    /// Routes exist and no `--model`: only the key was stored.
+    SetupRoutesKept,
+    SetupActivated {
+        generation: Option<u64>,
+        provider: String,
+        model: String,
+        change: String,
+    },
+    SetupNeedsApproval {
+        change: String,
+        reasons: String,
+        withdrawn: bool,
+    },
+    SetupRefused {
+        change: String,
+        reasons: String,
+    },
+    SetupRolledBack {
+        change: String,
+        reason: String,
+    },
+    SetupSuperseded {
+        change: String,
+    },
+    SetupUnverified {
+        generation: Option<u64>,
+        change: String,
+        code: String,
+    },
+    SetupUnknown {
+        change: String,
+        why: String,
+    },
+    SetupUnclear {
+        field: String,
+        change: Option<String>,
+        /// The key was stored already.
+        stored: bool,
     },
 }
 
@@ -1631,6 +1758,24 @@ mod tests {
             KeysMsg::RemovePrompt => "Keys::RemovePrompt",
             KeysMsg::RemoveNeedsYes { .. } => "Keys::RemoveNeedsYes",
             KeysMsg::Removed { .. } => "Keys::Removed",
+            KeysMsg::FileNotOwned => "Keys::FileNotOwned",
+            KeysMsg::SetupWizardLater => "Keys::SetupWizardLater",
+            KeysMsg::SetupNeedsFlags => "Keys::SetupNeedsFlags",
+            KeysMsg::SetupStopped => "Keys::SetupStopped",
+            KeysMsg::SetupNotServed { .. } => "Keys::SetupNotServed",
+            KeysMsg::SetupNotEnabled { .. } => "Keys::SetupNotEnabled",
+            KeysMsg::SetupNeedsModel { .. } => "Keys::SetupNeedsModel",
+            KeysMsg::SetupUnroutable { .. } => "Keys::SetupUnroutable",
+            KeysMsg::SetupModelNotListed { .. } => "Keys::SetupModelNotListed",
+            KeysMsg::SetupRoutesKept => "Keys::SetupRoutesKept",
+            KeysMsg::SetupActivated { .. } => "Keys::SetupActivated",
+            KeysMsg::SetupNeedsApproval { .. } => "Keys::SetupNeedsApproval",
+            KeysMsg::SetupRefused { .. } => "Keys::SetupRefused",
+            KeysMsg::SetupRolledBack { .. } => "Keys::SetupRolledBack",
+            KeysMsg::SetupSuperseded { .. } => "Keys::SetupSuperseded",
+            KeysMsg::SetupUnverified { .. } => "Keys::SetupUnverified",
+            KeysMsg::SetupUnknown { .. } => "Keys::SetupUnknown",
+            KeysMsg::SetupUnclear { .. } => "Keys::SetupUnclear",
         }
     }
 
@@ -1851,6 +1996,7 @@ mod tests {
         "Keys::Empty",
         "Keys::ExistsNeedsYes",
         "Keys::FileExposed",
+        "Keys::FileNotOwned",
         "Keys::FileUnreadable",
         "Keys::Footer",
         "Keys::Header",
@@ -1876,6 +2022,23 @@ mod tests {
         "Keys::RemovePrompt",
         "Keys::Removed",
         "Keys::ReplacePrompt",
+        "Keys::SetupActivated",
+        "Keys::SetupModelNotListed",
+        "Keys::SetupNeedsApproval",
+        "Keys::SetupNeedsFlags",
+        "Keys::SetupNeedsModel",
+        "Keys::SetupNotEnabled",
+        "Keys::SetupNotServed",
+        "Keys::SetupRefused",
+        "Keys::SetupRolledBack",
+        "Keys::SetupRoutesKept",
+        "Keys::SetupStopped",
+        "Keys::SetupSuperseded",
+        "Keys::SetupUnclear",
+        "Keys::SetupUnknown",
+        "Keys::SetupUnroutable",
+        "Keys::SetupUnverified",
+        "Keys::SetupWizardLater",
         "Keys::StdinIsTerminal",
         "Keys::Stored",
         "Keys::TestFailed",
@@ -1974,14 +2137,28 @@ mod tests {
             },
             Msg::ApplyUnavailable {
                 reason: Some("not_wired".into()),
+                part: None,
+            },
+            Msg::ApplyUnavailable {
+                reason: Some("not_wired".into()),
+                part: Some("packages".into()),
             },
             Msg::ApplyUnavailable {
                 reason: Some("components_not_ready".into()),
+                part: None,
+            },
+            Msg::ApplyUnavailable {
+                reason: Some("components_not_ready".into()),
+                part: Some("packages".into()),
             },
             Msg::ApplyUnavailable {
                 reason: Some("something_else".into()),
+                part: None,
             },
-            Msg::ApplyUnavailable { reason: None },
+            Msg::ApplyUnavailable {
+                reason: None,
+                part: None,
+            },
             Msg::NeedsOperatorOther {
                 principal: "host_app".into(),
                 who: user(),
@@ -2639,6 +2816,84 @@ mod tests {
             KeysMsg::Removed {
                 name: "anthropic_api_key".into(),
             },
+            KeysMsg::FileNotOwned,
+            KeysMsg::SetupWizardLater,
+            KeysMsg::SetupNeedsFlags,
+            KeysMsg::SetupStopped,
+            KeysMsg::SetupNotServed {
+                what: "GET /v2/models/routes".into(),
+                stored: false,
+            },
+            KeysMsg::SetupNotServed {
+                what: "POST /v2/changes".into(),
+                stored: true,
+            },
+            KeysMsg::SetupNotEnabled {
+                provider: "local".into(),
+            },
+            KeysMsg::SetupNeedsModel {
+                provider: "anthropic".into(),
+            },
+            KeysMsg::SetupUnroutable {
+                provider: "anthropic".into(),
+                prefix: "claude-".into(),
+            },
+            KeysMsg::SetupModelNotListed {
+                provider: "anthropic".into(),
+                model: "claude-mock-x".into(),
+            },
+            KeysMsg::SetupRoutesKept,
+            KeysMsg::SetupActivated {
+                generation: Some(2),
+                provider: "anthropic".into(),
+                model: "claude-mock-x".into(),
+                change: "0b6f2c1e".into(),
+            },
+            KeysMsg::SetupNeedsApproval {
+                change: "0b6f2c1e".into(),
+                reasons: "adds_egress".into(),
+                withdrawn: true,
+            },
+            KeysMsg::SetupNeedsApproval {
+                change: "0b6f2c1e".into(),
+                reasons: "adds_egress".into(),
+                withdrawn: false,
+            },
+            KeysMsg::SetupRefused {
+                change: "0b6f2c1e".into(),
+                reasons: "manifest_invalid".into(),
+            },
+            KeysMsg::SetupRolledBack {
+                change: "0b6f2c1e".into(),
+                reason: "model.route failed".into(),
+            },
+            KeysMsg::SetupSuperseded {
+                change: "0b6f2c1e".into(),
+            },
+            KeysMsg::SetupUnverified {
+                generation: Some(2),
+                change: "0b6f2c1e".into(),
+                code: "verification_unrecovered".into(),
+            },
+            KeysMsg::SetupUnknown {
+                change: "0b6f2c1e".into(),
+                why: "the connection closed".into(),
+            },
+            KeysMsg::SetupUnclear {
+                field: "change.digest".into(),
+                change: Some("0b6f2c1e".into()),
+                stored: true,
+            },
+            KeysMsg::SetupUnclear {
+                field: "change.id".into(),
+                change: None,
+                stored: true,
+            },
+            KeysMsg::SetupUnclear {
+                field: "generation".into(),
+                change: None,
+                stored: false,
+            },
         ];
         for (kind, status) in [
             ("auth_failed", Some(401)),
@@ -3286,7 +3541,18 @@ mod tests {
             RescueMsg::RollbackAlready => "RollbackAlready",
             RescueMsg::LisaRemoved { .. } => "LisaRemoved",
             RescueMsg::LisaCleared { .. } => "LisaCleared",
-            RescueMsg::ResetRoutesOnline => "ResetRoutesOnline",
+            RescueMsg::RoutesOnlinePrompt { .. } => "RoutesOnlinePrompt",
+            RescueMsg::RoutesOnlineRefused { .. } => "RoutesOnlineRefused",
+            RescueMsg::RoutesOnlineApplied { .. } => "RoutesOnlineApplied",
+            RescueMsg::RoutesOnlineRolledBack { .. } => "RoutesOnlineRolledBack",
+            RescueMsg::RoutesOnlineSuperseded { .. } => "RoutesOnlineSuperseded",
+            RescueMsg::RoutesOnlineUnknown { .. } => "RoutesOnlineUnknown",
+            RescueMsg::RoutesOnlineUnverified { .. } => "RoutesOnlineUnverified",
+            RescueMsg::RoutesOnlineUnclear { .. } => "RoutesOnlineUnclear",
+            RescueMsg::RoutesOnlineNeedsApproval { .. } => "RoutesOnlineNeedsApproval",
+            RescueMsg::RoutesOnlineMoved { .. } => "RoutesOnlineMoved",
+            RescueMsg::RoutesPinned => "RoutesPinned",
+            RescueMsg::ChangesNotServed => "ChangesNotServed",
             RescueMsg::RollbackDone { .. } => "RollbackDone",
             RescueMsg::RollbackOnlinePrompt { .. } => "RollbackOnlinePrompt",
             RescueMsg::RollbackNotServed => "RollbackNotServed",
@@ -3312,6 +3578,7 @@ mod tests {
         "BackupListed",
         "BackupUnfinished",
         "CannotSwitch",
+        "ChangesNotServed",
         "Cleared",
         "Config",
         "DriftAdopted",
@@ -3361,7 +3628,6 @@ mod tests {
         "ResetOnlineOnlyHarness",
         "ResetPrompt",
         "ResetRollbackNotServed",
-        "ResetRoutesOnline",
         "ResetRoutesPrompt",
         "RestoreFailed",
         "RestoreNeedsYes",
@@ -3378,6 +3644,17 @@ mod tests {
         "RolledBack",
         "RootAccount",
         "RoutesAlready",
+        "RoutesOnlineApplied",
+        "RoutesOnlineMoved",
+        "RoutesOnlineNeedsApproval",
+        "RoutesOnlinePrompt",
+        "RoutesOnlineRefused",
+        "RoutesOnlineRolledBack",
+        "RoutesOnlineSuperseded",
+        "RoutesOnlineUnclear",
+        "RoutesOnlineUnknown",
+        "RoutesOnlineUnverified",
+        "RoutesPinned",
         "RoutesReset",
         "SafeMode",
         "SafeModeNoService",
@@ -3434,7 +3711,65 @@ mod tests {
                 path: text("memory/notes.md"),
             },
             RescueMsg::LisaCleared { count: 3 },
-            RescueMsg::ResetRoutesOnline,
+            RescueMsg::RoutesOnlinePrompt {
+                current: Some(17),
+                files: text("models/providers.toml, models/routes.toml"),
+            },
+            RescueMsg::RoutesOnlineRefused {
+                change: text("0b6f2c1e"),
+                reasons: text("ring0_immutable"),
+            },
+            RescueMsg::RoutesOnlineApplied {
+                generation: Some(18),
+                change: text("0b6f2c1e"),
+            },
+            RescueMsg::RoutesOnlineRolledBack {
+                change: text("0b6f2c1e"),
+                reason: text("model.route failed"),
+            },
+            RescueMsg::RoutesOnlineSuperseded {
+                change: text("0b6f2c1e"),
+            },
+            RescueMsg::RoutesOnlineUnknown {
+                change: text("0b6f2c1e"),
+                why: text("the connection closed"),
+            },
+            RescueMsg::RoutesOnlineUnverified {
+                generation: Some(18),
+                change: text("0b6f2c1e"),
+                code: text("verification_unrecovered"),
+            },
+            RescueMsg::RoutesOnlineUnclear {
+                field: text("change.digest"),
+                change: Some(text("0b6f2c1e")),
+                submitted: true,
+            },
+            RescueMsg::RoutesOnlineUnclear {
+                field: text("change.id"),
+                change: None,
+                submitted: true,
+            },
+            RescueMsg::RoutesOnlineUnclear {
+                field: text("current"),
+                change: None,
+                submitted: false,
+            },
+            RescueMsg::RoutesOnlineNeedsApproval {
+                change: text("0b6f2c1e"),
+                reasons: text("adds_egress"),
+                withdrawn: true,
+            },
+            RescueMsg::RoutesOnlineNeedsApproval {
+                change: text("0b6f2c1e"),
+                reasons: text("adds_egress"),
+                withdrawn: false,
+            },
+            RescueMsg::RoutesOnlineMoved {
+                view: Some(17),
+                current: 18,
+            },
+            RescueMsg::RoutesPinned,
+            RescueMsg::ChangesNotServed,
             RescueMsg::RollbackDone {
                 generation: Some(18),
             },
@@ -3969,11 +4304,7 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 3] = [
-        ("change", "T10-13"),
-        ("setup", "T10-5"),
-        ("usage", "T10-11"),
-    ];
+    const PLANNED: [(&str, &str); 2] = [("change", "T10-13"), ("usage", "T10-11")];
 
     /// #179 review: every `andromeda <command>` a message tells the user to
     /// run (always in backticks) exists in the CLI, or is listed in

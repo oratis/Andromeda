@@ -110,6 +110,9 @@ enum Command {
         #[arg(value_enum)]
         shell: cmd::completions::Shell,
     },
+    /// First configuration: a provider's key, then the default model
+    /// (operator).
+    Setup(cmd::setup::SetupArgs),
     /// Store, list and delete the providers' API keys (operator).
     Keys {
         #[command(subcommand)]
@@ -622,6 +625,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
         Command::Completions { shell } => cmd::completions::run(&Cli::command(), shell),
+        Command::Setup(args) => cmd::setup::run(&context, &args),
         Command::Keys { command } => cmd::keys::run(&context, &command),
         Command::Services { command } => cmd::control::services(&context, &command),
         Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
