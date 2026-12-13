@@ -24,7 +24,9 @@
 //! own: `/v2/exec` answers `sandbox_unavailable` until it is wired. After
 //! step 8, before step 9, the safe-mode marker is read (T04-12):
 //! [`Booted::held`] is what step 13 must not start, and after a rollback
-//! it made, step 13 calls `SafeMode::lisa_ready` once LISA is ready.
+//! it made, step 13 calls `SafeMode::lisa_ready` once LISA is ready. The
+//! executor service over the helper (T06-10) is not a step of its own:
+//! `/v2/exec` answers `sandbox_unavailable` until it is wired.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};

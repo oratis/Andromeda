@@ -12,7 +12,10 @@
 //! so envelopes and approvals of the old one go stale by themselves
 //! (T02 step 0, T03 §4.12). A posture is put in force only once its record
 //! is written, and what the helper link publishes (a reconnected client,
-//! a lowered report) only once the posture it leads to is recorded.
+//! a lowered report) only once the posture it leads to is recorded. A
+//! refused record is tried again at every later look, with the helper
+//! input it carried, until it is written (#313 re-review): a lost helper or
+//! a lowered report is never forgotten while the audit log refuses.
 //!
 //! Not here yet: ending tool executions and restarting services for new
 //! personal mounts (T06 §4.14) waits for the executor service in this
@@ -78,9 +81,15 @@ struct Linked {
 /// [`maintain`] must be the first to subscribe to a new client's control
 /// events: `SpawnerClient::subscribe` hands the pushes received since the
 /// handshake to its first caller only.
+///
+/// A helper whose handshake reports no capabilities is not linked: nothing
+/// can be predicted or required for it, so spawns stay refused (fail
+/// closed). [`maintain`] connects again at the mount interval.
 #[derive(Clone)]
 pub struct HelperLink {
     linked: Arc<watch::Sender<Option<Linked>>>,
+    /// The client alone, for [`HelperLink::subscribe`]: set with `linked`.
+    clients: Arc<watch::Sender<Option<Arc<SpawnerClient>>>>,
     reported: Arc<watch::Sender<Option<Arc<HelperCapabilities>>>>,
 }
 
@@ -88,6 +97,7 @@ impl std::fmt::Debug for HelperLink {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HelperLink")
             .field("connected", &self.linked.borrow().is_some())
+            .field("clients", &self.clients.borrow().is_some())
             .field("reported", &self.reported.borrow().is_some())
             .finish()
     }
@@ -99,6 +109,7 @@ impl HelperLink {
     pub fn new(client: Option<SpawnerClient>) -> Self {
         let link = Self {
             linked: Arc::new(watch::channel(None).0),
+            clients: Arc::new(watch::channel(None).0),
             reported: Arc::new(watch::channel(None).0),
         };
         link.set(client);
@@ -130,23 +141,12 @@ impl HelperLink {
     }
 
     /// Every change of the connected client: a new one after a reconnect,
-    /// `None` when the helper went away.
+    /// `None` when the helper went away. The receiver starts at the current
+    /// client and sees every change after it (#313 re-review: no change can
+    /// fall between reading the start and subscribing).
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<Option<Arc<SpawnerClient>>> {
-        let (tx, rx) = watch::channel(self.current());
-        let mut linked = self.linked.subscribe();
-        tokio::spawn(async move {
-            while linked.changed().await.is_ok() {
-                let client = linked
-                    .borrow_and_update()
-                    .as_ref()
-                    .map(|l| Arc::clone(&l.client));
-                if tx.send(client).is_err() {
-                    return;
-                }
-            }
-        });
-        rx
+        self.clients.subscribe()
     }
 
     /// Every change of the latest report.
@@ -170,7 +170,8 @@ impl HelperLink {
         }
     }
 
-    /// A new connection (with its handshake's report) or none. The report
+    /// A new connection (with its handshake's report) or none; a client
+    /// whose handshake reports no capabilities counts as none. The report
     /// goes first, so whoever sees the new client also sees what it
     /// reported.
     fn set(&self, client: Option<SpawnerClient>) {
@@ -183,7 +184,9 @@ impl HelperLink {
         });
         self.reported
             .send_replace(linked.as_ref().map(|l| Arc::clone(&l.handshake)));
+        let client = linked.as_ref().map(|l| Arc::clone(&l.client));
         self.linked.send_replace(linked);
+        self.clients.send_replace(client);
     }
 
     fn set_reported(&self, caps: HelperCapabilities) {
@@ -312,7 +315,8 @@ impl PostureState {
     /// The decision is made on a copy, kept only once its record is
     /// written: a refused record leaves the posture in force, the
     /// evaluator, the helper's capabilities and the kernel context as they
-    /// were (#313 review).
+    /// were (#313 review). The caller passes the same input again later
+    /// ([`maintain`] does at every look), or the helper input is lost.
     ///
     /// # Errors
     /// The report cannot be collected, the posture or the report cannot be
@@ -596,7 +600,13 @@ pub fn handshake_capabilities(client: &SpawnerClient) -> Option<HelperCapabiliti
 /// (#313 review, #320 review): a reconnected client, or a lowered report,
 /// becomes visible to spawners only once the posture it brings is in
 /// force. A client whose posture cannot be recorded is not published; the
-/// next look tries again. A lost helper is unpublished first.
+/// next look connects again. A lost helper is unpublished first.
+///
+/// A refused record is kept with the helper input it carried and passed
+/// again at every mount and periodic look until it is written (#313
+/// re-review): otherwise the evaluator would go on with the capabilities
+/// of a helper that is gone, or that reports less, and the posture would
+/// claim more protection than there is. Newer helper input replaces it.
 pub async fn maintain(
     state: Arc<PostureState>,
     socket: PathBuf,
@@ -612,9 +622,11 @@ pub async fn maintain(
     mounts.tick().await;
     periodic.tick().await;
     let mut events = helper.current().map(|client| client.subscribe());
+    // The last evaluation the audit log refused, to pass again.
+    let mut unrecorded: Option<Look> = None;
     tokio::pin!(stop);
     loop {
-        let (trigger, caps) = tokio::select! {
+        let look = tokio::select! {
             () = &mut stop => return,
             _ = mounts.tick() => {
                 if helper.current().is_none() {
@@ -627,6 +639,7 @@ pub async fn maintain(
                         let subscribed = client.subscribe();
                         match state.evaluate(Trigger::HelperConnected, Some(caps), Utc::now()).await {
                             Ok(_) => {
+                                unrecorded = None;
                                 events = Some(subscribed);
                                 helper.set(Some(client));
                             }
@@ -638,21 +651,21 @@ pub async fn maintain(
                         continue;
                     }
                 }
-                if !state.mounts_changed().await {
-                    continue;
+                let changed = state.mounts_changed().await;
+                match unrecorded.take() {
+                    Some(look) => look,
+                    None if changed => Look { trigger: Trigger::MountsChanged, helper: Helper::AsRecorded },
+                    None => continue,
                 }
-                (Trigger::MountsChanged, None)
             }
-            _ = periodic.tick() => (Trigger::Periodic, None),
+            _ = periodic.tick() => unrecorded
+                .take()
+                .unwrap_or(Look { trigger: Trigger::Periodic, helper: Helper::AsRecorded }),
             event = next_event(events.as_mut()) => match event {
-                Event::Pushed(caps) => {
-                    if state.evaluate(Trigger::HelperChanged, Some(Some((*caps).clone())), Utc::now()).await.is_ok() {
-                        helper.set_reported(*caps);
-                    } else {
-                        tracing::error!("the helper's new capabilities could not be recorded");
-                    }
-                    continue;
-                }
+                Event::Pushed(caps) => Look {
+                    trigger: Trigger::HelperChanged,
+                    helper: Helper::Reports(caps),
+                },
                 Event::Missed => {
                     // Pushes were dropped: ask for the capabilities again.
                     let fresh = match helper.current() {
@@ -660,22 +673,57 @@ pub async fn maintain(
                         None => None,
                     };
                     let Some(caps) = fresh else { continue };
-                    if state.evaluate(Trigger::HelperChanged, Some(Some(caps.clone())), Utc::now()).await.is_ok() {
-                        helper.set_reported(caps);
-                    }
-                    continue;
+                    Look { trigger: Trigger::HelperChanged, helper: Helper::Reports(Box::new(caps)) }
                 }
                 Event::Lost => {
                     events = None;
                     helper.set(None);
-                    (Trigger::HelperLost, Some(None))
+                    Look { trigger: Trigger::HelperLost, helper: Helper::Gone }
                 }
             },
         };
-        if let Err(err) = state.evaluate(trigger, caps, Utc::now()).await {
-            tracing::error!(%err, ?trigger, "the posture could not be determined again");
+        let input = match &look.helper {
+            Helper::AsRecorded => None,
+            Helper::Gone => Some(None),
+            Helper::Reports(caps) => Some(Some((**caps).clone())),
+        };
+        match state.evaluate(look.trigger, input, Utc::now()).await {
+            Ok(_) => {
+                unrecorded = None;
+                // Recorded: a lowered report may be published now.
+                if let Helper::Reports(caps) = look.helper
+                    && helper.current().is_some()
+                {
+                    helper.set_reported(*caps);
+                }
+            }
+            Err(err) => {
+                tracing::error!(
+                    %err,
+                    trigger = ?look.trigger,
+                    "the posture could not be determined again; trying again at the next look"
+                );
+                unrecorded = Some(look);
+            }
         }
     }
+}
+
+/// One evaluation for [`maintain`]: what led to it and the helper input it
+/// carries.
+struct Look {
+    trigger: Trigger,
+    helper: Helper,
+}
+
+/// The helper's capabilities a [`Look`] goes by.
+enum Helper {
+    /// As last recorded.
+    AsRecorded,
+    /// The helper went away.
+    Gone,
+    /// What it reports now.
+    Reports(Box<HelperCapabilities>),
 }
 
 enum Event {
@@ -699,8 +747,9 @@ async fn next_event(events: Option<&mut tokio::sync::broadcast::Receiver<Control
     }
 }
 
-/// `GET /v2/posture` (T07 §4.9): every principal sees the posture, its
-/// digest and why; only `operator` and `host` see the report. Startup
+/// `GET /v2/posture` (T07 §4.9): every principal the endpoint registry
+/// lets in (all but `viewer`, which has no redactor yet, 00 §4.3) sees the
+/// posture, its digest and why; only `operator` and `host` see the report. Startup
 /// determines it before anything is served, so there is always one.
 pub async fn get(
     State(state): State<Arc<PostureState>>,

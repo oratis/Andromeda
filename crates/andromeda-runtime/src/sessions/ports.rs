@@ -110,6 +110,10 @@ pub struct ApprovalRequest {
     pub risk: Option<RiskLevel>,
     pub tainted: bool,
     pub ttl_seconds: u64,
+    /// What approving this call confirms for the rest of the session, in a
+    /// person's words (F04 §3.3; T02 `ConfirmKey::describe`): empty when it
+    /// asks every time.
+    pub confirms: Vec<String>,
 }
 
 /// A boxed future, for the async methods of the ports.
