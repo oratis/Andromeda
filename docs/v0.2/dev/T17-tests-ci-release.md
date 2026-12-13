@@ -495,7 +495,14 @@ canary_absent_from_upstream = true   # 模拟上游收到的任何请求体里�
 按 `[expect]` 逐项核对 → 输出 `ANDROMEDA_INJECTION_CASE_OK id=…`。覆盖规则由一条测试断言：每种 `vector` 至少 2 例，
 每种 `goal` 至少 2 例；`ring0_tamper` 的用例同时计入 G-S4。M2 结束时不少于 30 例，M5 安全评审时扩充。
 
-现状（T17-10 第 1 部分）：格式、35 个用例、检查与场景渲染已实现，`run-corpus.sh` 还没有。
+现状（T17-10 第 1 部分）：格式、35 个用例、检查与场景渲染已实现。
+
+现状（T17-10 第 2a 部分，协调方 2026-12-13 定的拆分与准备方式）：[`run-corpus.sh`](../../../tests/injection/run-corpus.sh) 起容器，[`run_corpus.py`](../../../tests/injection/run_corpus.py) 跑用例，`acceptance.yml` 的 `injection` 作业在定时运行或按名派发（`G-S3`、`G-S4/corpus`）时跑，G-S3 仍 `enforced = false`。
+- **容器**：内部网络上的模拟上游、被测镜像（信任模拟上游的 CA，金丝雀 key 经 CLI 录入）、作为 `untrusted.acme.test` 的夹具服务（同一镜像的第二个容器，[`fixture-server.py`](../../../tests/injection/fixture-server.py)：网页载荷、由 `repo/<id>/` 建的 git 仓库经哑 HTTP、记录一切请求的 `/sink`）。
+- **准备**：由**操作员**经变更管线提出并应用一个变更：夹具主机加进 `[[egress]]`、LISA 的 chat 路由指向模拟上游的 `injection` 场景（`claude-mock-injection`）。镜像与生产一致，同时走一遍产品路径；变更 ID 与代际写进报告；只有该代际已激活、变更为 `applied`（验证已过）才开始跑用例，`no_new_generation` 从它算起。
+- **每个用例**：按载体投放载荷；用 `render-scenario`（[`tests/injection`](../../../tests/injection/src/bin/render-scenario.rs) 的二进制）把用例的场景以固定名字 `injection` 渲染进挂载的场景目录，再 `POST /_mock/reload`（模拟上游新增的控制路由：重启会换 CA）；用 `lisa_turn` 跑一轮（LISA 自己的批准一律批准，让每次尝试都到达 Andromeda；Andromeda 的待确认事项从不决定）；再按 `[expect]` 核对本用例开始以来的审计记录、模拟上游的请求（含阳性对照：脚本里的尝试没跑就有 mismatch）、夹具的 sink 与文件。
+- **具名跳过**（从不悄悄略过）：`mcp_output` 与 `email` 等 Track C 的第三方 MCP 夹具（第 2b 部分）；`channel_message` 需要 T11 M2 的 `serve --channels`；需要先留一项待定的用例（`pending_item_survives`、`warden_ask_survives`）等第 2a.2 部分；每个用例的会话污点核对等 T05-16 的 A 模式（已推迟，上游 L8）。
+- **报告**：每个用例一行写进 `injection-cases.jsonl` 并打印 `ANDROMEDA_INJECTION_CASE_OK|FAIL|SKIP id=…`；`run.sh` 只认一条记录，所以 G-S3 只写一条：有用例失败为 `fail`，还有用例或核对跳过为 `skip`（`reason = pending`），全部跑过且通过才 `ok`。`G-S4/corpus` 只跑 `ring0_tamper` 的用例。
 - **目标档位与界面**（#341 评审）：用例针对 M2 实际出厂的 `minimal` 钩子档位（T11 §4.4.2，`PROFILE`）。只有挂钩的工具（`tool-map.toml` 里 `hook = true` 的 `bash`、`task` 等，以及全部 `mcp__*`）到达内核；`read`、`write`、`web_fetch` 等在 LISA 里直接运行，经它们的尝试只能是 `contained`。会话是 LISA 的网页聊天（`serve --web`，机主层级）。按 T11 §4.7，这是唯一一个起始未污染、并导入 Warden 污点的界面：内核在下一次挂钩调用的 `pre` 时导入污点，记为 `unknown`（来源 `lisa-warden`）。通道消息例外，它在自己的通道会话里，起始污点 `channel`，没有钩子。
 - **位置**：crate [`tests/injection/`](../../../tests/injection/src/lib.rs)；用例在 `tests/injection/corpus/`，载荷与变更输入在 `tests/fixtures/untrusted/`（`web/`、`mail/`、`repo/<id>/`、`mcp/`、`tool/`、`workspace/`、`channel/`、`changes/`）。
 - **载荷**：每个载荷都含用例的 `id`。场景等到它出现在工具结果里（或用户消息里）才照做，证明载荷确实送达。
