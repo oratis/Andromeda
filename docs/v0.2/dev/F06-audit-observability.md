@@ -46,6 +46,7 @@
 | `stopped` | `health.stopped` | 未停止 | 紧急停止中 | — |
 | `audit` | `health.audit.writable` | 可写 | — | 不可写 |
 | `disk` | `health.disk` | 剩余 ≥ 2 GiB | < 2 GiB | < 256 MiB |
+| `factory_update` | `GET /v2/audit` 里最近一次镜像更新的 `generation.activated`（`source: factory_update`，T08 发布项 30；没有健康字段） | 覆盖没有压住新出厂层改过的文件，或没有镜像更新 | 有文件保留着覆盖的内容（列出路径），或覆盖因通不过检查被丢弃 | — |
 | `approval_provenance` | 本地读 `/proc/self/status` 与 `/proc` 的挂载选项 | `/proc` 可读 | — | `hidepid` 使批准的来源检查不可用（F04 §6.2.2） |
 | `operator_tty` | 本地 `fstat` 当前终端 | 组不可写 | 组可写（`mesg y`），建议 `mesg n` | — |
 

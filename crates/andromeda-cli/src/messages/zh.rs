@@ -418,6 +418,11 @@ fn list_or_none(items: Option<&[String]>) -> String {
     }
 }
 
+/// A number, or "未知".
+fn known(value: Option<u64>) -> String {
+    value.map_or_else(|| "未知".to_owned(), |v| v.to_string())
+}
+
 fn or_unknown(value: Option<&str>) -> &str {
     value.unwrap_or("未知")
 }
@@ -982,6 +987,52 @@ fn doctor(message: &DoctorMsg) -> String {
                 line.push_str("，待复核");
             }
             line
+        }
+        DoctorMsg::FactoryPinned {
+            generation,
+            count,
+            paths,
+            unlisted,
+        } => {
+            let more = if *unlisted == 0 {
+                String::new()
+            } else {
+                format!(" 等，另有 {unlisted} 个")
+            };
+            format!(
+                "镜像更新（代际 {}）之后，{count} 个文件保留着覆盖的内容，没有用较新的出厂版本：{}{more}；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）",
+                known(*generation),
+                paths.join("、")
+            )
+        }
+        DoctorMsg::FactoryCounted { generation, count } => format!(
+            "镜像更新（代际 {}）碰到 {count} 个覆盖也设置了的文件：operator 的 `andromeda doctor` 会列出它们，并说明覆盖是否保留",
+            known(*generation)
+        ),
+        DoctorMsg::FactoryOverlayDropped {
+            generation,
+            previous,
+            count,
+            reason,
+        } => {
+            let files = count.map_or_else(String::new, |n| format!("（{n} 个文件）"));
+            let why = reason.as_ref().map_or_else(String::new, |r| format!("：{r}"));
+            format!(
+                "镜像更新（代际 {}）丢弃了覆盖{files}，它在新的出厂层上没有通过检查{why}；这些文件现在是出厂的内容。覆盖仍在代际 {} 里：修好失败的原因后可以回滚过去",
+                known(*generation),
+                known(*previous)
+            )
+        }
+        DoctorMsg::FactoryKept { generation } => format!(
+            "最近的出厂层（代际 {}）没有在它改过的文件上保留覆盖",
+            known(*generation)
+        ),
+        DoctorMsg::FactoryNoUpdate => "没有记录到镜像更新".to_owned(),
+        DoctorMsg::FactoryNotRecent { looked } => {
+            format!("最近 {looked} 次代际激活里没有镜像更新；更早的没有读")
+        }
+        DoctorMsg::FactoryNotRecorded => {
+            "这个 andromedad 不记录镜像更新保留了什么".to_owned()
         }
         DoctorMsg::Approvals {
             pending,

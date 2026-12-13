@@ -67,6 +67,11 @@ const DISK_FAIL_BYTES: u64 = 256 << 20;
 const APPROVAL_WARN_SECONDS: u64 = 300;
 /// How long `andromedad --check` may take in the offline branch.
 const CHECK_SECONDS: u64 = 10;
+/// `factory_update` reads `generation.activated` newest first, this many
+/// pages of [`ACTIVATIONS_PER_PAGE`] (the audit query's most), looking for
+/// the latest image update.
+const ACTIVATION_PAGES: u64 = 5;
+const ACTIVATIONS_PER_PAGE: u64 = 1000;
 
 /// What a request to andromedad gave.
 enum Answer {
@@ -623,6 +628,110 @@ fn from_health(health: &Value) -> Vec<Check> {
     vec![generation, approvals, stopped, audit, disk]
 }
 
+/// `factory_update` (release item 30, F06 §3.1): what the latest image
+/// update did with the overlay, from its `generation.activated` record
+/// (`GET /v2/audit`, newest first; there is no health field).
+///
+/// - The operator's records carry `source`: the first `factory_update` is
+///   the one; reaching `factory` (the first start) means there was none.
+/// - A viewer's carry only `generation`, `conflicts` and
+///   `conflicts_unlisted` (F06 §3.7): the first record with `conflicts`
+///   (only the activations a start makes have it) is the latest factory
+///   layer, and only the count can be said.
+fn factory_update(client: &Client, output: Output, principal: &str) -> Check {
+    const NAME: &str = "factory_update";
+    let mut cursor = None;
+    for _ in 0..ACTIVATION_PAGES {
+        let path = format!(
+            "/v2/audit?kind=generation.activated&limit={ACTIVATIONS_PER_PAGE}{}",
+            cursor.map_or_else(String::new, |before| format!("&before_seq={before}"))
+        );
+        let body = match ask(client, output, &path) {
+            Answer::Body(body) => body,
+            other => {
+                return unanswered(NAME, &other, principal)
+                    .unwrap_or_else(|| check(NAME, Status::Skip, DoctorMsg::NotReported));
+            }
+        };
+        for record in body["records"].as_array().into_iter().flatten() {
+            let data = &record["data"];
+            match data["source"].as_str() {
+                Some("factory_update") => return factory_conflicts(NAME, data),
+                Some("factory") => return check(NAME, Status::Pass, DoctorMsg::FactoryNoUpdate),
+                None if data["conflicts"].is_u64() => return factory_conflicts(NAME, data),
+                Some(_) | None => {}
+            }
+        }
+        cursor = body["next"]["before_seq"].as_u64();
+        if cursor.is_none() {
+            return check(NAME, Status::Pass, DoctorMsg::FactoryNoUpdate);
+        }
+    }
+    check(
+        NAME,
+        Status::Skip,
+        DoctorMsg::FactoryNotRecent {
+            looked: ACTIVATION_PAGES * ACTIVATIONS_PER_PAGE,
+        },
+    )
+}
+
+/// One image update's `generation.activated` data, as [`factory_update`]
+/// found it. A dropped overlay is said as such: its `conflicts` are every
+/// overlay entry, none of them kept.
+fn factory_conflicts(name: &'static str, data: &Value) -> Check {
+    let generation = data["generation"].as_u64();
+    let count = data["conflicts"].as_u64();
+    let viewer = data.get("source").is_none();
+    if !viewer && !data["overlay_dropped"].is_null() {
+        return check(
+            name,
+            Status::Warn,
+            DoctorMsg::FactoryOverlayDropped {
+                generation,
+                previous: data["previous"].as_u64(),
+                count,
+                reason: text(&data["overlay_dropped"]),
+            },
+        );
+    }
+    let Some(count) = count else {
+        return check(name, Status::Skip, DoctorMsg::FactoryNotRecorded);
+    };
+    if count == 0 {
+        return check(name, Status::Pass, DoctorMsg::FactoryKept { generation });
+    }
+    if viewer {
+        return check(
+            name,
+            Status::Warn,
+            DoctorMsg::FactoryCounted { generation, count },
+        );
+    }
+    let paths = data["conflict_paths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(text)
+        .collect::<Vec<_>>();
+    let listed = u64::try_from(paths.len()).unwrap_or(u64::MAX);
+    // What the record counts beyond its list, or beyond what it listed.
+    let unlisted = data["conflicts_unlisted"]
+        .as_u64()
+        .unwrap_or(0)
+        .max(count.saturating_sub(listed));
+    check(
+        name,
+        Status::Warn,
+        DoctorMsg::FactoryPinned {
+            generation,
+            count,
+            paths,
+            unlisted,
+        },
+    )
+}
+
 /// `cli_path`: where `andromeda` resolves on `PATH`, against the install
 /// layout's `expected` (T10 §4.12).
 fn cli_path(path: Option<&std::ffi::OsStr>, expected: &Path) -> Check {
@@ -967,6 +1076,7 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     checks.extend(services(&services_answer, &principal, &health));
     checks.push(providers(&providers_answer, &principal));
     checks.extend(from_health(&health));
+    checks.push(factory_update(&client, output, &principal));
     checks.extend(local_checks());
     let mut bodies = Map::new();
     for (key, answer) in [

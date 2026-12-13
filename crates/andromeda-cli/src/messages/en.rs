@@ -476,6 +476,11 @@ fn list_or_none(items: Option<&[String]>) -> String {
     }
 }
 
+/// A number, or "unknown".
+fn known(value: Option<u64>) -> String {
+    value.map_or_else(|| "unknown".to_owned(), |v| v.to_string())
+}
+
 fn or_unknown(value: Option<&str>) -> &str {
     value.unwrap_or("unknown")
 }
@@ -1109,6 +1114,60 @@ fn doctor(message: &DoctorMsg) -> String {
                 line.push_str(", awaiting review");
             }
             line
+        }
+        DoctorMsg::FactoryPinned {
+            generation,
+            count,
+            paths,
+            unlisted,
+        } => {
+            let more = if *unlisted == 0 {
+                String::new()
+            } else {
+                format!(" and {unlisted} more")
+            };
+            format!(
+                "after the image update (generation {}), {count} file(s) keep the overlay's content \
+                 over the newer factory version: {}{more}; review them against the new defaults \
+                 (`andromeda rescue reset-routes` takes the factory's model routes)",
+                known(*generation),
+                paths.join(", ")
+            )
+        }
+        DoctorMsg::FactoryCounted { generation, count } => format!(
+            "the image update (generation {}) met {count} file(s) the overlay also sets: the \
+             operator's `andromeda doctor` names them and says whether the overlay kept them",
+            known(*generation)
+        ),
+        DoctorMsg::FactoryOverlayDropped {
+            generation,
+            previous,
+            count,
+            reason,
+        } => {
+            let files = count.map_or_else(String::new, |n| format!(" ({n} file(s))"));
+            let why = reason
+                .as_ref()
+                .map_or_else(String::new, |r| format!(": {r}"));
+            format!(
+                "the image update (generation {}) dropped the overlay{files}, which did not pass \
+                 the check on the new factory layer{why}; those files are the factory's now. The \
+                 overlay is still in generation {}: once what failed is fixed, roll back to it",
+                known(*generation),
+                known(*previous)
+            )
+        }
+        DoctorMsg::FactoryKept { generation } => format!(
+            "the latest factory layer (generation {}) kept no overlay over a file it changed",
+            known(*generation)
+        ),
+        DoctorMsg::FactoryNoUpdate => "no image update recorded".to_owned(),
+        DoctorMsg::FactoryNotRecent { looked } => format!(
+            "no image update among the latest {looked} generation activations; older ones were \
+             not read"
+        ),
+        DoctorMsg::FactoryNotRecorded => {
+            "this andromedad does not record what an image update kept".to_owned()
         }
         DoctorMsg::Approvals {
             pending,

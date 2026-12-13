@@ -1029,6 +1029,41 @@ pub(crate) enum DoctorMsg {
         good: Option<u64>,
         tainted: bool,
     },
+    /// `factory_update` (release item 30): the latest image update kept
+    /// the overlay's content in `count` files it also changed.
+    FactoryPinned {
+        generation: Option<u64>,
+        count: u64,
+        paths: Vec<String>,
+        unlisted: u64,
+    },
+    /// The same counted for a principal shown neither the paths nor
+    /// whether the overlay was kept or dropped (a viewer).
+    FactoryCounted {
+        generation: Option<u64>,
+        count: u64,
+    },
+    /// The image update dropped the overlay: it did not pass the check on
+    /// the new factory layer, so every overlay file is the factory's.
+    FactoryOverlayDropped {
+        generation: Option<u64>,
+        previous: Option<u64>,
+        count: Option<u64>,
+        reason: Option<String>,
+    },
+    /// The latest factory layer activated kept no overlay over a file it
+    /// changed.
+    FactoryKept {
+        generation: Option<u64>,
+    },
+    FactoryNoUpdate,
+    /// Not among the latest `looked` generation activations.
+    FactoryNotRecent {
+        looked: u64,
+    },
+    /// The image update's record does not say what it kept (an
+    /// andromedad before release item 30).
+    FactoryNotRecorded,
     Approvals {
         pending: u64,
         oldest_seconds: Option<u64>,
@@ -1922,6 +1957,13 @@ mod tests {
             DoctorMsg::ProvidersNotProbed { .. } => "ProvidersNotProbed",
             DoctorMsg::ProvidersNoKey => "ProvidersNoKey",
             DoctorMsg::Generation { .. } => "Generation",
+            DoctorMsg::FactoryPinned { .. } => "FactoryPinned",
+            DoctorMsg::FactoryCounted { .. } => "FactoryCounted",
+            DoctorMsg::FactoryOverlayDropped { .. } => "FactoryOverlayDropped",
+            DoctorMsg::FactoryKept { .. } => "FactoryKept",
+            DoctorMsg::FactoryNoUpdate => "FactoryNoUpdate",
+            DoctorMsg::FactoryNotRecent { .. } => "FactoryNotRecent",
+            DoctorMsg::FactoryNotRecorded => "FactoryNotRecorded",
             DoctorMsg::Approvals { .. } => "Approvals",
             DoctorMsg::NotStopped => "NotStopped",
             DoctorMsg::Stopped { .. } => "Stopped",
@@ -1971,6 +2013,13 @@ mod tests {
         "DegradedMissing",
         "Disk",
         "Egress",
+        "FactoryCounted",
+        "FactoryKept",
+        "FactoryNoUpdate",
+        "FactoryNotRecent",
+        "FactoryNotRecorded",
+        "FactoryOverlayDropped",
+        "FactoryPinned",
         "Generation",
         "HarnessSandboxed",
         "HarnessUnknown",
@@ -2325,6 +2374,43 @@ mod tests {
                 pending: 2,
                 oldest_seconds: Some(301),
             },
+            DoctorMsg::FactoryPinned {
+                generation: Some(7),
+                count: 34,
+                paths: vec![
+                    "andromeda:models/routes.toml".into(),
+                    "lisa:skills/demo/SKILL.md".into(),
+                ],
+                unlisted: 2,
+            },
+            DoctorMsg::FactoryPinned {
+                generation: Some(7),
+                count: 1,
+                paths: vec!["andromeda:models/routes.toml".into()],
+                unlisted: 0,
+            },
+            DoctorMsg::FactoryCounted {
+                generation: Some(7),
+                count: 3,
+            },
+            DoctorMsg::FactoryOverlayDropped {
+                generation: Some(7),
+                previous: Some(6),
+                count: Some(5),
+                reason: Some("harness.toml: unknown key `loop.max`".into()),
+            },
+            DoctorMsg::FactoryOverlayDropped {
+                generation: None,
+                previous: None,
+                count: None,
+                reason: None,
+            },
+            DoctorMsg::FactoryKept {
+                generation: Some(7),
+            },
+            DoctorMsg::FactoryNoUpdate,
+            DoctorMsg::FactoryNotRecent { looked: 5000 },
+            DoctorMsg::FactoryNotRecorded,
             DoctorMsg::NotStopped,
             DoctorMsg::Stopped {
                 since: Some("2026-12-04T10:00:00Z".into()),
