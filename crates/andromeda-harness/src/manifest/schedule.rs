@@ -190,6 +190,10 @@ impl ScheduleManifest {
     }
 }
 
+/// The longest a scheduled run's `[budget] wall_seconds` may be: the
+/// privileged helper's limit for one process (T06 `ExecLimits`).
+pub const MAX_RUN_WALL_SECONDS: u64 = 14_400;
+
 /// A run's `[budget]` may limit what the gateway counts on its token
 /// (F05 §3.3) and its wall time; `uses`, `cpu_seconds` and `egress_bytes`
 /// are refused, so a limit is never accepted and then not applied.
@@ -203,8 +207,20 @@ fn run_budget(file: &str, budget: &Budget) -> Result<(), ManifestError> {
         tokens_in: _,
         tokens_out: _,
         cost_usd_micros: _,
-        wall_seconds: _,
+        wall_seconds,
     } = budget;
+    // The run's wall-time cap (F05 §3.3), within what the helper accepts
+    // for one process; not a session total, and 0 is no cap at all.
+    if let Some(w) = wall_seconds
+        && !(1..=MAX_RUN_WALL_SECONDS).contains(w)
+    {
+        return Err(ManifestError::new(
+            file,
+            format!(
+                "budget.wall_seconds: a run's wall time is 1 to {MAX_RUN_WALL_SECONDS} seconds, not {w}"
+            ),
+        ));
+    }
     for (key, limit) in [
         ("uses", uses),
         ("cpu_seconds", cpu_seconds),

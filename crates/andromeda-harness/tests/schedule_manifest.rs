@@ -301,6 +301,12 @@ fn a_schedules_budget_has_only_what_a_run_counts() {
         ),
         (Some(1), Some(2), Some(3), Some(4), Some(600))
     );
+    // #316 re-review: a run's wall time is 1..=14400 s (F05 §3.3).
+    for wall in [0, 14_401] {
+        let error = with(&format!("wall_seconds = {wall}")).unwrap_err();
+        assert!(error.contains("budget.wall_seconds"), "{wall}: {error}");
+    }
+    assert!(with("wall_seconds = 14400").is_ok());
     for key in ["uses", "cpu_seconds", "egress_bytes"] {
         for value in [0, 100] {
             let error = with(&format!("requests = 5\n{key} = {value}")).unwrap_err();
