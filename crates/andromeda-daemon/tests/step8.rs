@@ -839,7 +839,13 @@ async fn a_boot_loops_safe_mode_ends_once_the_kernel_settles() {
     let paths = started(&f).await;
     generation_two(&paths);
     set_count(&paths, 2, FALLBACK_AFTER);
-    let kernel = f.boot().await.unwrap();
+    // A build that cannot roll back makes no attempt, so settling ends
+    // safe mode. Production's start port is #336's `FallbackToGood`, whose
+    // `AskFirst` answer needs a person: that marker stays until one acts
+    // (tests/boot.rs `a_boot_loop_reaches_the_fallback_through_the_start_port`).
+    let kernel = boot::boot_with(&f.config, f.env_as(f.me), &NoRollback)
+        .await
+        .unwrap();
     assert_eq!(marker(&paths).service, KERNEL_SERVICE);
     // Safe mode carries the loop now: the count starts again.
     assert_eq!(count(&paths).attempts, 0);
@@ -861,7 +867,9 @@ async fn a_boot_loops_safe_mode_ends_once_the_kernel_settles() {
 
     // Again, and this time `lisa` fails within the window.
     set_count(&paths, 2, FALLBACK_AFTER);
-    let kernel = f.boot().await.unwrap();
+    let kernel = boot::boot_with(&f.config, f.env_as(f.me), &NoRollback)
+        .await
+        .unwrap();
     let window = settle_later(
         paths.clone(),
         kernel.safe_mode.clone(),
