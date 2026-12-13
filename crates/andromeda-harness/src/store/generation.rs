@@ -281,3 +281,22 @@ pub struct Meta {
     pub factory_conflicts: Vec<String>,
     pub marked_good_at: Option<DateTime<Utc>>,
 }
+
+impl Meta {
+    /// Whether a start verifies this generation while it is current (T08
+    /// §4.8 step 9 at the start, T04 §4.3 step 8; Track A's T04-12 answer,
+    /// 2026-12-13): it has no verification result, and it is a change's or
+    /// a factory update's. Generation 1 (the factory layer alone) is not;
+    /// nor is a rollback's or a fallback's, which is never verified again
+    /// at the start (undoing the way back would only go round), nor a drift
+    /// adoption's.
+    #[must_use]
+    pub fn needs_start_verify(&self) -> bool {
+        self.verify.is_none()
+            && self.generation.get() != 1
+            && matches!(
+                self.source,
+                Source::Change { .. } | Source::FactoryUpdate {}
+            )
+    }
+}

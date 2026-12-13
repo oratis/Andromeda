@@ -872,6 +872,7 @@ pub fn adopt(
             layout,
             generation: previous,
             manifest: &base,
+            damaged: false,
         },
         &ChangeId::new(),
         &manifest,

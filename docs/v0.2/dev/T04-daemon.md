@@ -211,8 +211,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
 `andromedad --config <文件>`（不带 `--check`）执行第 1–7、9、10、12 步、第 8 步的激活当前代际（及读它的预算）、会话服务、第 11 步（每次拉起 `lisa` 之前）、第 13、14 步（调度器、pid 文件、`READY=1`，见下）与关闭。
 第 7 步（连接特权助手取握手、判定并记录姿态，T07 §4.8）放在会话服务之后，因为姿态要放进会话服务判定所用的内核上下文；
 它的输出是 `Booted.helper`（`HelperLink`：当前的助手控制连接，断开与重连时更新，`connected()` 是就绪信号）、`Booted.posture`（`PostureState`，`changes()` 给出每次生效的姿态）和内核上下文里的姿态与摘要，见 [`posture.rs`](../../../crates/andromeda-daemon/src/posture.rs)。
-其余步骤（第 8 步的其余部分）在 `daemon.started.data.pending_steps` 里列出（`[8]`），`GET /v2/health` 的 `status` 在 `PENDING_STEPS` 非空时至多为 `degraded`。执行器服务在第 7 步之后紧接着打开（T06-10，[`executor.rs`](../../../crates/andromeda-daemon/src/executor.rs)），没有连上助手时 `/v2/exec` 答 `sandbox_unavailable`。执行器服务打不开时不拒绝启动，`/v2/exec` 答 `sandbox_unavailable`，健康检查的 `executor.open` 为 `false`、`status` 至多为 `degraded`（#349 复审）。
-待做部分的负责方（协调方，2026-12-06）：第 8 步的其余部分（启动计数、回退、恢复、出厂层更新）Track B 的 T08 系列。
+`daemon.started.data.pending_steps` 现在为空（第 8 步的其余部分已做，协调方 2026-12-13）；`GET /v2/health` 的 `status` 在 `PENDING_STEPS` 非空时至多为 `degraded`。执行器服务在第 7 步之后紧接着打开（T06-10，[`executor.rs`](../../../crates/andromeda-daemon/src/executor.rs)），没有连上助手时 `/v2/exec` 答 `sandbox_unavailable`。执行器服务打不开时不拒绝启动，`/v2/exec` 答 `sandbox_unavailable`，健康检查的 `executor.open` 为 `false`、`status` 至多为 `degraded`（#349 复审）。
+第 8 步的其余部分（启动计数、回退、恢复、出厂层更新、启动时的验证）由 Track B 的 T08 系列完成（协调方，2026-12-06、2026-12-13）。
 第 7 步交给第 13 步的是 Track B 的助手链接（`posture::HelperLink`，会重连；第 13 步每次派生都从它取当时的客户端），
 第 10–11 步交的是 [`gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `GatewayStart`，由 `LisaTokens`（`LisaEnvSource`）填（`NoGateway` 只留给测试）。
 
@@ -307,7 +307,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **偏差：不尝试 `good`**（评审 #274）。本节的表与 F07 §4.1 要求当前代际不可物化时回退到 `good`（按协调方的决定，结果应是有条件回退，或安全模式加待处理项）；
     本版直接拒绝启动。为此失败的说明点名当前代际，`good` 存在且不是当前代际时修复提示是回滚到它（`rescue rollback --last-good`），**不**给 F07 §3.5 这一行的
     `factory-reset` 或 `restore-backup`；只有 `good` 就是当前代际（或没有 `good`）时才给（测试 `a_damaged_current_generation_points_at_good_not_at_a_reset`，当前代际缺对象）。
-  - **第 8 步的其余部分（T08，Track B，协调方 2026-12-06、2026-12-12；#345 评审后）**：按 F07 §4.1 的顺序实现在 [`start_recovery.rs`](../../../crates/andromeda-daemon/src/start_recovery.rs)，测试在 [`tests/step8.rs`](../../../crates/andromeda-daemon/tests/step8.rs)。`pending_steps` 仍含 8，原因见本条最后的"还没有的"。
+  - **第 8 步的其余部分（T08，Track B，协调方 2026-12-06、2026-12-12；#345 评审后）**：按 F07 §4.1 的顺序实现在 [`start_recovery.rs`](../../../crates/andromeda-daemon/src/start_recovery.rs)，测试在 [`tests/step8.rs`](../../../crates/andromeda-daemon/tests/step8.rs)。`pending_steps` 已不含 8；本条最后的"还没有的"是记下的缺口，不是待做的步骤。
     - **先恢复**（`ensure_active` 之前，在任何东西读 LISA 树或视图之前）：T08-8 的 `recover`，把 LISA 域还原到 `current`。这时执行器还没起来（第 7 步在后），软件包步骤的撤销一律失败：被打断的应用照常回滚，跑过软件包步骤的保留日志，等执行器能撤销时再处理（随 ExecService 接入）。
     - **切换了但没确认的激活**（例如 T04-11 第二部分的 `settle` 中途崩溃）保持 `current`（F07 §4.1）。先补写它的制造者在确认前本该写的记录，再确认日志：
       - 回滚产生的代际：补写 `generation.rolled_back`；
@@ -336,11 +336,16 @@ change_ttl_seconds = 86400              # 变更类（F04）
       - 在那之前优雅停止，退回本次的计数；
       - 第 12 步绑不上套接字（`socket_in_use`）退回本次的计数；
       - 其他启动被拒，除非是代际自己的原因（第 8 步，或 `generation_policy_invalid`），也退回本次的计数（F07-A6）。
-    - **还没有的**（所以 `pending_steps` 仍含 8）：
-      - 启动时对未验证的当前代际重新验证（T08 §4.8 第 9 步）；
+    - **启动时的验证**（T08 §4.8 第 9 步，Track A 的 T04-12 回答，协调方 2026-12-13）：内核开始服务之后（第 13、14 步之后，LISA 与各服务刚按这一代拉起），当前代际没有验证结果、来源是变更或出厂层更新、又不是第 1 代时（`Meta::needs_start_verify`），后台跑一次与激活相同的检查：`policy.load`、这一代每个服务的 `service.ready`、`lisa.health`、相对父代际变了的工具的 `tool.selftest`，模型可能变了且录入了 key 时的 `model.route`。什么都不重载（每个部件已经跑着这一代），结果写进 `meta.json`。实现在 [`activation.rs`](../../../crates/andromeda-daemon/src/activation.rs) 的 `verify_at_start`，由 `serve` 调用，测试在 `tests/step8.rs`。
+      - 变更的代际按 `settle` 收尾：失败时在它仍是当前时回滚到它替换掉的代际（`rollback_if_current`，提出者 `system`，审计 `generation.rolled_back`），变更记录随之转 `rolled_back`；回滚不成时保持当前、内核上下文指向它，失败记录是给人的待处理项。
+      - **出厂层更新失败不回滚**：回滚用的是当前镜像的出厂层（F07 §3），回到它的父代际只会再做出相同的内容。失败记录写进 `meta.json`，就是给人的待处理项（T04-12），内核上下文指向它。
+      - 安全模式拉住服务时不跑（它们的 `service.ready` 会因被拉住而失败，与代际无关）；停止时还在跑的验证被打断，结果没写下，下次启动再验。回滚产生的代际、回退、漂移采纳都不在启动时验证。
+      - 回滚这里不跑软件包步骤（`NoPackages`）：执行器的软件包步骤随 T08-10（#380）接上。
+    - **下次启动回滚的变更记录**：运行中验证失败、没回滚成的变更是 `applied`（`verified: false`）；下次启动第 8 步的 `failed_current` 回滚它的代际时，`ChangeService::recovered` 把这条记录转 `rolled_back`（`result` 保留它做出的代际，`rolled_back_at: "start"`，内核审计 `change.rejected`）。这是"终态不再变"唯一的例外，只对未验证的 `applied`；验证过的 `applied` 从不在恢复时变动。这一轮的列表因崩溃丢了时，`settle_stuck` 也会按存储的回答处理这样的记录。
+    - **记下的缺口**（不是待做的步骤，`pending_steps` 为空）：
       - 启动时的回滚端口是 #336 的 `FallbackToGood`，启动计数进入的安全模式（`start_recovery::count`）与紧接着的安全模式决定共用这一个端口；生产闸门是 `AskFirst`，所以回退都要人（见 T04-12 的现状）；
-      - 当前代际不可物化时回退到 `good`（F07 §4.1 第 4 行；T08 §4.10 的已知缺口：回滚要读当前代际）。本版仍按上文拒绝启动并提示回滚；
-      - 出厂层更新的验证（`unverified_update`）要等重载端口在启动时运行（#340）。在那之前每次启动写警告。
+      - 当前代际不可物化时**自动**回退到 `good`（F07 §4.1 第 4 行）留到 v0.3：本版拒绝启动并提示 `rescue rollback --last-good`，这次回滚不读损坏的当前代际，`tests/step8.rs` 证明这条回路能走通（T08 §4.10）。自动回退要经 #244 的门（生产是 `AskFirst`），回退之前也没有可用的视图让启动继续；
+      - 启动时的验证依赖 #340 B 部分的检查端口：`tool.selftest`、`model.route` 与 `packages.present` 还没有接上的检查会失败，出厂层更新会因此记为验证失败（不回滚，给人的待处理项）。
 - **第 9 步**：规则 = 内置规则（`lib/policy/builtin.toml`）+ 当前代际的 `policy/*.toml`（经第 8 步的 `harness` 链接读，按文件名排序；没有这个目录就只用内置规则）。
   第 1 代就是出厂默认，所以首次启动的规则与此前相同；会话服务的内核上下文用这个代际号。
   编译失败时先单独编译内置规则：单独也失败才是 `builtin_policy_invalid`（镜像缺陷）；否则是当前代际的 `generation_policy_invalid`（65，F07 §3.5），说明点名代际与文件，

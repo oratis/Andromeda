@@ -290,8 +290,8 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(who["principal"], "kernel");
     let (status, health) = get(&socket, "/v2/health").await;
     assert_eq!(status, 200);
-    // Steps not run yet (`PENDING_STEPS`): never reported as "ok".
-    assert_eq!(health["status"], "degraded");
+    // No startup step pending (`PENDING_STEPS` is empty) and the executor open: "ok".
+    assert_eq!(health["status"], "ok");
     assert_eq!(health["volume_schema"], 1);
     // F06 §3.2 keys this build cannot fill yet are present as null.
     for key in ["build", "image", "disk", "generation"] {
@@ -2296,7 +2296,7 @@ async fn a_safe_mode_marker_at_start_holds_its_service() {
     assert_eq!(kernel.held, AtStart::Normal);
     let router = kernel.control_router();
     let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
-    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["status"], "ok");
     assert_eq!(health["safe_mode"], health_golden("inactive"));
     kernel.stop("test").await;
 
@@ -2441,7 +2441,7 @@ async fn a_rollback_at_the_start_comes_before_the_rules() {
     assert!(kernel.safe_mode.lisa_ready().await.unwrap());
     assert!(!marker.exists());
     let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
-    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["status"], "ok");
     assert_eq!(
         f.kinds().last().map(String::as_str),
         Some("safe_mode.cleared")
@@ -2728,7 +2728,7 @@ async fn a_crash_loop_on_a_harness_generation_falls_back_to_good_at_the_start() 
     assert_eq!(health["status"], "safe_mode");
     assert!(kernel.safe_mode.lisa_ready().await.unwrap());
     let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
-    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["status"], "ok");
     kernel.stop("test").await;
 
     // `lisa` crash-loops on generation 3, the fallback to good.
