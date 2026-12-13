@@ -394,8 +394,10 @@ pub fn warden_mapping() -> &'static [WardenMapping];                       // §
 工作区在其 `cwd_roots` 之内、`network` 不低于工具所需、**没有预算**（工具的授权不带预算，挂在有预算的模板授权下会比那份预算活得久，#386 评审）。
 模板授权的 `programs` 不必列出该工具（T02 所有者，#382）：工具的程序已随它的工具变更批准，补上模板清单里没有的正是工具授权的用处；工具授权只覆盖它自己的确切路径。
 确认策略取那条授权的（几条都满足时取最严的），再照常经环与姿态的上限。
-工具变更的审批详情列出确切的程序路径与这条含义：变更判定（[`change_routes.rs`](../../../crates/andromeda-daemon/src/change_routes.rs) 的 `tool_program_reasons`）为提案里每个放入的、暴露给 harness 的命令工具加一条原因 `tool_program_exposed`，
-路径与授权里的逐字节相同（同一个 `tool_exec::exposed_program`）；它出现在变更记录与 T08 §4.11 预览的 `why` 里，不改变效果（含可执行内容的工具变更本来就询问）。
+工具变更的审批详情列出确切的程序路径与这条含义：变更判定（[`change_routes.rs`](../../../crates/andromeda-daemon/src/change_routes.rs) 的 `tool_program_reasons`）为提案放入了 `tools/<名字>/` 下任何文件（清单、程序或旁边的文件）、
+且结果（基础代际的工具，提案放入 `tool.toml` 时用提案的）是暴露给 harness 的命令工具的每个工具加一条原因 `tool_program_exposed`（§4.8 已登记，`ReasonCode::detail`：审批详情，不决定效果），
+路径与授权里的逐字节相同（同一个 `tool_exec::exposed_program`）；它出现在变更记录与 T08 §4.11 预览的 `why` 里，只随询问或放行出现：被拒的变更不带它，被拒变更的 `result` 取最后一个效果为拒绝的原因（#386 第五轮）。
+清单读不出（提案里的或基础代际的）时判定失败（`policy_unavailable`，ADR 0007），不静默省略这条详情。
 超过授权数上限时其余工具不加授权（调用按未覆盖判定），不让整份信封失败。`tools` 为空时结果与原来逐字节相同（golden 不变）。
 工具由守护进程的签发方（[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs) 的 `KernelIssuer::with_tools`）按信封所属代际从它的封存视图读出（`andromeda_harness::tool_exec::exposed_command_tools`，按代际 ID 缓存）；
 读不出（含该代际没有保留的视图）时记错误日志、不加工具授权（失败关闭）。代际变化后的重签用新快照的代际，所以已删除工具的授权消失、新工具的出现。T08 §4.3 的 `tool_by_program` 在同一模块；它的 `ToolExecFacts` 另有 `argv`（清单的 `entry.argv` 原样）与 `sealed_program`（该代际自己的封存视图 `harness.d/<视图>/tools/<名字>/<argv[0]>` 里的同一文件：按这些事实执行的一方执行它，不经此刻可能已指向别的代际的 `harness` 链接；清单本身也从这个视图读，事实与要执行的文件出自一处，不受此后替换的出厂层影响；该代际没有保留视图时返回错误，#386 评审）。
@@ -558,6 +560,7 @@ evaluate(rules, env, req, ctx):
 | `tainted_session` | Ask | 污点会话的敏感动作 |
 | `ring1_loosen`、`executable_content`、`adds_egress`、`adds_secret_ref`、`adds_package` | Ask | `HarnessChange` 的各类需确认情形（§4.10） |
 | `egress_not_enforced` | Ask | 出网控制不是内核级强制，白名单外出网逐次确认 |
+| `tool_program_exposed` | Ask | 审批详情，不决定效果（`ReasonCode::detail`）：放入 `tools/<名字>/` 下任何文件、且结果（基础代际加提案）是暴露给 harness 的命令工具的变更，说明 harness 会话将能执行的确切程序路径（§4.5 代际工具的授权）。只随询问或放行出现，不随拒绝出现，也从不作为被拒变更的 `result` |
 | `approval_pending`、`approval_stale` | Ask | 待确认事项尚未决定；或内容已变、旧批准不适用 |
 | `approved`、`confirmed_this_session`、`operator_proposed` | Allow | 说明放行依据，放行时可选 |
 

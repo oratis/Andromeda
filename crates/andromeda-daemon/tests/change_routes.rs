@@ -1187,12 +1187,7 @@ fn exposed_programs(change: &Value) -> Vec<String> {
 async fn a_tool_change_names_the_program_sessions_may_run() {
     let k = kernel!();
     let tools = k.booted.paths.harness_view().join("tools");
-    let message = |path: &std::path::Path| {
-        format!(
-            "harness 会话可以执行 {}（代际工具，T02 §4.5），即使会话的 Exec 模板限定了 programs",
-            path.display()
-        )
-    };
+    let message = |path: &std::path::Path| exposed_message(path);
     let mut submitted = Vec::new();
     for ops in [
         vec![
@@ -1270,5 +1265,215 @@ async fn a_tool_change_names_the_program_sessions_may_run() {
                 && r["message"] == message(&tools.join("notes/bin/run"))),
         "{preview}"
     );
+    k.booted.stop("test").await;
+}
+
+/// The `tool_program_exposed` message for `program`.
+fn exposed_message(program: &std::path::Path) -> String {
+    format!(
+        "harness sessions will be able to run {} (a generation tool, T02 §4.5), even where the session's Exec template restricts programs",
+        program.display()
+    )
+}
+
+/// A kernel whose factory layer has an exposed command tool, `notes`
+/// (`./bin/run`), so a change can touch its files without its manifest.
+async fn kernel_with_tool() -> Option<Kernel> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new()?;
+    pin_posture(&f);
+    let tool = f.dir.path().join("lib/defaults/harness/tools/notes");
+    std::fs::create_dir_all(tool.join("bin")).unwrap();
+    std::fs::write(
+        tool.join("tool.toml"),
+        tool_toml("notes", "command", "./bin/run", true),
+    )
+    .unwrap();
+    std::fs::write(tool.join("bin/run"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(tool.join("bin/run"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let booted = f.boot().await.unwrap();
+    let router = booted.control_router();
+    Some(Kernel { f, booted, router })
+}
+
+/// #386 round 5: the approval detail is for a person approving. A change
+/// T02 denies (here a session in `read_only` mode) records its own code as
+/// its result, and carries no `tool_program_exposed`.
+#[tokio::test]
+async fn a_denied_tool_change_records_its_own_code() {
+    let k = kernel!();
+    let sessions = k.booted.session_service.as_ref().unwrap();
+    let created = sessions
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin: SessionOrigin::Interactive,
+                requested_mode: Some(andromeda_core::PermissionMode::ReadOnly),
+                client_ref: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let SessionView::Full(view) = created.view else {
+        panic!("corrupt")
+    };
+    let ops = [
+        put(
+            "tools/notes/tool.toml",
+            &tool_toml("notes", "command", "./bin/run", true),
+        ),
+        put_program("tools/notes/bin/run"),
+    ];
+    let (status, body) = k.submit(k.harness(), &k.body(Some(view.id), &ops)).await;
+    assert_eq!(status, 201, "{body}");
+    let change = &body["change"];
+    assert_eq!(change["state"], "rejected", "{body}");
+    assert_eq!(change["decision"]["effect"], "deny");
+    assert_eq!(change["result"]["code"], "mode_read_only", "{body}");
+    assert_eq!(exposed_programs(change), Vec::<String>::new());
+    k.booted.stop("test").await;
+}
+
+/// #386 round 5: changing an exposed tool counts, not only its manifest: a
+/// change that puts anything under `tools/notes/` (its program, a file
+/// beside it) names the program, from the base generation's manifest.
+#[tokio::test]
+async fn a_change_to_an_exposed_tools_files_names_its_program() {
+    let Some(k) = kernel_with_tool().await else {
+        return;
+    };
+    let program = k.booted.paths.harness_view().join("tools/notes/bin/run");
+    for ops in [
+        vec![put_program("tools/notes/bin/run")],
+        vec![put("tools/notes/README", "notes\n")],
+    ] {
+        let (status, body) = k.submit(k.operator(), &k.body(None, &ops)).await;
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(
+            exposed_programs(&body["change"]),
+            [exposed_message(&program)],
+            "{ops:?}"
+        );
+    }
+    k.booted.stop("test").await;
+}
+
+/// ADR 0007: a manifest that cannot be read while judging does not drop the
+/// approval detail silently; the judgement fails (`policy_unavailable`).
+#[tokio::test]
+async fn a_tool_manifest_that_cannot_be_read_fails_the_judgement() {
+    let Some(k) = kernel_with_tool().await else {
+        return;
+    };
+    let judge = KernelJudge {
+        sessions: k.booted.session_service.clone().unwrap(),
+        context: std::sync::Arc::clone(&k.booted.context),
+        store: k.booted.changes.store.clone(),
+        layout: k.booted.changes.layout.clone(),
+    };
+    let proposal = |ops: &[Value]| {
+        let request: ChangeRequest = serde_json::from_str(&k.body(None, ops)).unwrap();
+        propose(
+            &k.booted.changes.store,
+            &k.booted.changes.layout,
+            &request,
+            Submitter::Operator,
+        )
+        .unwrap()
+    };
+    // The proposal's own manifest gone from the object store.
+    let own = proposal(&[
+        put(
+            "tools/fresh/tool.toml",
+            &tool_toml("fresh", "command", "run", true),
+        ),
+        put_program("tools/fresh/run"),
+    ]);
+    let manifest = own
+        .operations
+        .iter()
+        .find_map(|op| match op {
+            andromeda_harness::change::Operation::Put { path, sha256, .. }
+                if path == "tools/fresh/tool.toml" =>
+            {
+                Some(sha256.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    std::fs::remove_file(k.booted.changes.store.objects().path(&manifest)).unwrap();
+    let failed = judge.judge(ChangeId::new(), &own).await;
+    assert!(failed.is_err(), "{failed:?}");
+    // The base generation's manifest unreadable (its view's copy broken).
+    let program_only = proposal(&[put_program("tools/notes/bin/run")]);
+    let view_manifest = k.booted.paths.harness_view().join("tools/notes/tool.toml");
+    let _ = std::process::Command::new("chmod")
+        .arg("u+w")
+        .arg(view_manifest.parent().unwrap())
+        .arg(&view_manifest)
+        .status();
+    std::fs::write(&view_manifest, "not toml [").unwrap();
+    let failed = judge.judge(ChangeId::new(), &program_only).await;
+    assert!(failed.is_err(), "{failed:?}");
+    let (status, body) = k
+        .submit(
+            k.operator(),
+            &k.body(None, &[put_program("tools/notes/bin/run")]),
+        )
+        .await;
+    assert_eq!(status, 503, "{body}");
+    let recorded = k.booted.changes.service.list(None);
+    let rejected = recorded
+        .iter()
+        .find(|r| r.state == ChangeState::Rejected)
+        .expect("the change is recorded, rejected");
+    assert_eq!(
+        rejected.result.as_ref().unwrap()["code"],
+        "policy_unavailable",
+        "{rejected:?}"
+    );
+    k.booted.stop("test").await;
+}
+
+/// 00 §8: a judged tool change carrying `tool_program_exposed`, as the
+/// wire shows it (the volume's path written `<home>`).
+#[tokio::test]
+async fn a_judged_tool_change_is_golden() {
+    let k = kernel!();
+    let (_, submitted) = k
+        .submit(
+            k.operator(),
+            &k.body(
+                None,
+                &[
+                    put(
+                        "tools/notes/tool.toml",
+                        &tool_toml("notes", "command", "./bin/run", true),
+                    ),
+                    put_program("tools/notes/bin/run"),
+                ],
+            ),
+        )
+        .await;
+    let change = &submitted["change"];
+    let mut names = vec![
+        ("<change>", change["id"].as_str().unwrap().to_owned()),
+        ("<digest>", change["digest"].as_str().unwrap().to_owned()),
+    ];
+    for (n, op) in change["operations"].as_array().unwrap().iter().enumerate() {
+        names.push((
+            ["<sha256-0>", "<sha256-1>"][n],
+            op["sha256"].as_str().unwrap().to_owned(),
+        ));
+    }
+    if let Some(approval) = change["decision"]["approval"].as_str() {
+        names.push(("<approval>", approval.to_owned()));
+    }
+    let home = k.booted.paths.home().display().to_string();
+    let text = serde_json::to_string(&normalized(submitted.clone(), &names))
+        .unwrap()
+        .replace(&home, "<home>");
+    golden("change_tool.json", &serde_json::from_str(&text).unwrap());
     k.booted.stop("test").await;
 }

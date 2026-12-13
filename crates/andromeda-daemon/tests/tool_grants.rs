@@ -265,3 +265,83 @@ async fn a_generation_whose_tools_cannot_be_read_gets_no_tool_grants_until_they_
     );
     kernel.stop("test").await;
 }
+
+fn b64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// #386 round 5: the program a person approves is the program the grant
+/// names and the one `tool_by_program` answers for: the same bytes.
+#[tokio::test]
+async fn the_approved_program_is_the_granted_one_byte_for_byte() {
+    use andromeda_harness::change::{ChangeRequest, Submitter, propose};
+    use std::os::unix::ffi::OsStrExt as _;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let text = tool("notes", "", "");
+    generation(&kernel, 2, &[("notes", text.clone())], &[]);
+    let issuer = KernelIssuer::new(kernel.key.key.clone()).with_tools(kernel.paths.clone());
+    let mut ctx = (*kernel.context.snapshot()).clone();
+    ctx.generation = g(2);
+    let envelope = issuer
+        .issue(&IssueRequest {
+            ctx: &ctx,
+            session: SessionId::new(),
+            origin: &SessionOrigin::Interactive,
+            requested_mode: None,
+            parent: None,
+            created_at: Utc::now(),
+            not_after: None,
+            carry_grants: &[],
+            now: Utc::now(),
+        })
+        .unwrap();
+    let granted: Vec<String> = tool_programs(&envelope.envelope).into_iter().collect();
+    assert_eq!(granted.len(), 1, "{granted:?}");
+    let granted = &granted[0];
+
+    let store = GenerationStore::open(&kernel.paths.generations_dir()).unwrap();
+    let layout = andromeda_harness::view::Layout::of(&kernel.paths);
+    let facts =
+        andromeda_harness::tool_exec::tool_by_program(&store, &layout, g(2), Path::new(granted))
+            .unwrap()
+            .expect("a generation tool");
+    assert_eq!(facts.program.as_os_str().as_bytes(), granted.as_bytes());
+
+    let request: ChangeRequest = serde_json::from_value(serde_json::json!({
+        "base_generation": 2, "title": "a change", "rationale": "asked for",
+        "operations": [
+            {"op": "put", "domain": "andromeda", "path": "tools/notes/tool.toml",
+             "mode": "0644", "content_b64": b64(text.as_bytes())},
+            {"op": "put", "domain": "andromeda", "path": "tools/notes/run",
+             "mode": "0755", "content_b64": b64(b"#!/bin/sh\nexit 0\n")},
+        ],
+    }))
+    .unwrap();
+    let proposal = propose(&store, &layout, &request, Submitter::Operator).unwrap();
+    let reasons =
+        andromeda_daemon::change_routes::tool_program_reasons(&store, &layout, &proposal).unwrap();
+    assert_eq!(reasons.len(), 1);
+    assert_eq!(
+        reasons[0].message,
+        format!(
+            "harness sessions will be able to run {granted} (a generation tool, T02 §4.5), even where the session's Exec template restricts programs"
+        )
+    );
+    kernel.stop("test").await;
+}
