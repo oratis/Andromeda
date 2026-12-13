@@ -977,7 +977,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 - **改什么**：把 `kernel/` 恢复成 `andromedad` 启动第 3 步接受的样子：每一项属内核账户（`[accounts] kernel`），目录至多 0700、文件至多 0600，更严的保持不变。
   符号链接、FIFO、socket、设备以及**有别的名字的普通文件（硬链接，`st_nlink ≠ 1`）**只报告（“不动”，请手工删除不该在的），从不跟随、从不打开、也从不改属主与权限：
   `ln /etc/shadow kernel/x`（`protected_hardlinks` 关闭时，或卷与 `/etc` 同一文件系统）不会让 root 把它交给内核账户（#323 评审）。在线模式下没有要修的（守护进程在跑说明它自己的检查通过了）。
-  留下了这类项时退出 1 并说明（`PermsRefusedLeft`）：第 3 步照样拒绝它们，不再报“没有要修的”。
+  留下了这类项时退出 1 并说明（`PermsRefusedLeft`），不再报“没有要修的”：第 3 步拒绝链接与特殊文件；它不查链接数（`cp -al` 这类快照会留下硬链接），有别的名字的文件留给操作员判断。
 - **唯一仍以 root 运行的步骤**（要改属主），所以**不按路径到达任何东西**：
   - 卷根与 `kernel/` 以 `O_NOFOLLOW|O_DIRECTORY` 打开；
   - 遍历时每一项都相对父目录的描述符：先 `fstatat(AT_SYMLINK_NOFOLLOW)` 读类型（设备不会被打开），再以 `O_NOFOLLOW` 打开，核对打开的 inode 与列出时的一致；

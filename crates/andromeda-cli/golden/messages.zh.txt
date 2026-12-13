@@ -306,7 +306,7 @@
 [Rescue::PermsCancelled] 什么都没有改动。
 [Rescue::PermsApplied] 已做 3 处改动。
 [Rescue::PermsOnline] andromedad 在运行，说明 kernel/ 通过了它自己的检查：运行期间没有要修的。
-[Rescue::PermsRefusedLeft] 有 2 项保持原样（见上）：andromedad 启动第 3 步照样会拒绝它们。不该在的请手工删除，再运行一次 fix-perms。
+[Rescue::PermsRefusedLeft] 有 2 项保持原样（见上）。请逐项查看，不该在的手工删除，再运行一次 fix-perms：andromedad 启动第 3 步会拒绝链接与特殊文件，而有别的名字的文件不只属于内核。
 [Rescue::SafeModeUnknown] andromedad 的健康状态没有说是否处于安全模式，所以什么都没改：请看 `andromeda rescue status`，或停掉 andromedad，在直接模式下运行 `andromeda rescue clear-safe-mode`。
 [Rescue::Volume] 状态卷 schema 2 · 剩余空间 41.2 GiB
 [Rescue::Volume] 状态卷 schema 未知 · 剩余空间 未知

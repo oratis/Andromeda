@@ -1192,9 +1192,10 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::PermsCancelled => "Nothing was changed.".to_owned(),
         RescueMsg::PermsApplied { count } => format!("{count} changes made."),
         RescueMsg::PermsRefusedLeft { count } => format!(
-            "{count} entries were left as they are (listed above): andromedad's startup step 3 \
-             refuses them all the same. Remove them by hand if they do not belong, then run \
-             fix-perms again."
+            "{count} entries were left as they are (listed above). Look at them and remove them \
+             by hand if they do not belong, then run fix-perms again: andromedad's startup step 3 \
+             refuses links and special files, and a file with other names is not the kernel's \
+             alone."
         ),
         RescueMsg::PermsOnline => "andromedad is running, so kernel/ passed its own check: \
                                    nothing to fix while it runs."
