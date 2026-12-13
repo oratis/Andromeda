@@ -156,18 +156,26 @@ pub(super) fn render(message: &Msg) -> String {
             }
             text
         }
-        Msg::ApplyUnavailable { reason } => match reason.as_deref() {
-            Some("not_wired") => "这个版本的 andromedad 还不能应用变更：变更保持已批准。\
+        Msg::ApplyUnavailable { reason, part } => {
+            let base = match reason.as_deref() {
+                Some("not_wired") => "这个版本的 andromedad 还不能应用变更：变更保持已批准。\
                                   在装上能应用变更的版本之前，再次应用也没有用。"
-                .to_owned(),
-            Some("components_not_ready") => {
-                "内核的部件还没有就绪：变更保持已批准。稍后再应用一次；\
+                    .to_owned(),
+                Some("components_not_ready") => {
+                    "内核的部件还没有就绪：变更保持已批准。稍后再应用一次；\
                                              参见 `andromeda doctor`。"
-                    .to_owned()
+                        .to_owned()
+                }
+                Some(other) => {
+                    format!("已批准的变更暂时无法生效（原因：{other}），变更保持已批准。")
+                }
+                None => "已批准的变更暂时无法生效，变更保持已批准。".to_owned(),
+            };
+            match part {
+                Some(part) => format!("{base}不能生效的部分：{part}。"),
+                None => base,
             }
-            Some(other) => format!("已批准的变更暂时无法生效（原因：{other}），变更保持已批准。"),
-            None => "已批准的变更暂时无法生效，变更保持已批准。".to_owned(),
-        },
+        }
         Msg::NeedsOperatorOther {
             principal,
             who: identity,

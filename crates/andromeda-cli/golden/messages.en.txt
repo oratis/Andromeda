@@ -9,6 +9,7 @@
 [Refused] andromedad refused this request (reason: quota).
 [Refused] andromedad refused this from the agent's own desktop or terminal: an operator decision must come from a separate terminal, an SSH session, a container exec or the host app.
 [ApplyUnavailable] This build of andromedad cannot apply changes yet: the change stays approved. Applying it again will not help until a build that can apply changes is installed.
+[ApplyUnavailable] This build of andromedad cannot apply changes yet: the change stays approved. Applying it again will not help until a build that can apply changes is installed. The part that cannot take effect: packages.
 [ApplyUnavailable] The kernel's parts are not up yet: the change stays approved. Apply it again shortly; see `andromeda doctor`.
 [ApplyUnavailable] The approved change cannot take effect right now (reason: something_else); it stays approved.
 [ApplyUnavailable] The approved change cannot take effect right now; it stays approved.

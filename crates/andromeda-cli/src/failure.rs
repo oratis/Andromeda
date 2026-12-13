@@ -228,7 +228,10 @@ fn explain(error: &ClientError, client: &Client) -> Option<Msg> {
             since: detail("since"),
             by: detail("by"),
         },
-        (503, Some("apply_unavailable")) => Msg::ApplyUnavailable { reason },
+        (503, Some("apply_unavailable")) => Msg::ApplyUnavailable {
+            reason,
+            part: detail("part"),
+        },
         (403, Some("forbidden") | None) if reason.is_some() => Msg::Refused {
             reason: reason.unwrap_or_default(),
             evidence: detail("evidence"),
@@ -513,6 +516,29 @@ mod tests {
         );
         let none = explain(None);
         assert!(none.message.contains("stays approved"), "{}", none.message);
+        // `details.part` is named when given, escaped like the reason.
+        let with_part = ClientError::Http(Box::new(HttpFailure {
+            target: "/x".into(),
+            request: "POST /v2/changes/c/apply".into(),
+            status: 503,
+            code: Some("apply_unavailable".into()),
+            message: Some("cannot apply now".into()),
+            details: Some(json!({"reason": "not_wired", "part": "packages\u{7}"})),
+        }));
+        let shown = CliError::from_client(&with_part, &client, Output::default());
+        assert!(
+            shown.message.contains("cannot apply changes yet"),
+            "{}",
+            shown.message
+        );
+        assert!(
+            shown
+                .message
+                .contains("part that cannot take effect: packages\\x07"),
+            "{}",
+            shown.message
+        );
+        assert!(!none.message.contains("part"), "{}", none.message);
     }
 
     /// F04 §4.2 step 4, §6.2.2: the daemon's reason replaces the generic
