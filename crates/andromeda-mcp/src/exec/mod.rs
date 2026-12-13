@@ -828,7 +828,7 @@ fn authorize(
             Ok(())
         }
         Effect::Ask => {
-            context.remember_call(session, input, call);
+            context.remember_call(session, launch.tool, input, call);
             let approval = decision
                 .approval
                 .map_or_else(|| "unknown".to_owned(), |id| id.to_string());
@@ -927,7 +927,7 @@ fn launch(
     let (session, call, own) = match context.resolve_session(launch.tool, input)? {
         Resolution::Claimed { session, call } => (session, call, false),
         Resolution::Configured { session } => {
-            let call = context.call_for(session, input);
+            let call = context.call_for(session, launch.tool, input);
             authorize(context, launch, session, call, &action, input)?;
             (session, call, true)
         }
@@ -949,7 +949,7 @@ fn launch(
     // input is a new call, never the replay of an allowed one.
     let unsent = matches!(&opened, Err(error) if error.code == crate::protocol::UNREACHABLE);
     if own && !unsent {
-        context.forget_call(session, input);
+        context.forget_call(session, launch.tool, input);
     }
     let mut frames = opened?;
     let first = frames

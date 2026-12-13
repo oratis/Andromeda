@@ -193,7 +193,9 @@ timeout_seconds = 10
 **输入**（协调方 2026-12-13）：LISA 调用 `expose_to_harness` 的命令工具时，参数对象的规范 JSON 作为**最后一个参数**传入，排在 `entry.argv[1..]` 之后，**从不经 stdin**（v0.2 的执行接口不转发 stdin，T09 §4.6 现状）。
 输入因此是被授权动作的一部分：判定、`action_mismatch` 的比对与审批都覆盖它。工作目录是工作区，环境是最小环境。以上例：`repo-digest --json '{"path":"/workspace/app"}'`。`selftest.argv` 原样运行，不带输入。
 - **至多 64 KiB**，gate 与 `andromeda mcp serve` 都在发出之前拒绝更大的输入（报错，不截断）：Linux 单个参数至多 128 KiB（`MAX_ARG_STRLEN`），动作的全部参数合计也至多 128 KiB，64 KiB 给 `entry.argv` 留出余地。
-- **不要指望输入里有秘密**：参数对同一账户的其他进程可见（`/proc/<pid>/cmdline`）。需要密钥的工具在 v0.2.0 本来就得不到授权（T02 §4.5），密钥不该经输入传递。
+- **不要指望输入里有秘密**：参数对同一账户的其他进程可见（`/proc/<pid>/cmdline`），密钥不该经输入传递。
+- **v0.2.0 不提供需要密钥的工具**（`requires.secrets` 非空）：`mcp serve` 不列出，gate 拒绝调用（#392 评审：出厂的 `programs = "any"` 本会覆盖它，运行时却拿不到密钥）。
+- **名字**：至多 48 个字符（调用名 `mcp__andromeda__<name>` 是至多 64 个字符的 `ItemName`）；Warden 必须把名字读作普通的 `write`，含 `withdraw`、`delete`、`send` 这类词的名字 LISA 不会让它不经询问运行，`mcp serve` 不列出。
 
 #### `packages.toml`
 

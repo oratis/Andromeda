@@ -218,6 +218,11 @@ fn generation_tools_are_listed_and_called_by_name() {
     );
     let called: Value = serde_json::from_str(&answers[1]).unwrap();
     assert_eq!(called["result"]["content"][0]["text"], "summarize_inbox");
+    // The entry as the model reads it, locked (#392 review).
+    crate::golden::assert_golden(
+        "harness-tool-listed.json",
+        &format!("{}\n", serde_json::to_string_pretty(digest).unwrap()),
+    );
 }
 
 /// T09 §6: the whole `tools/list` answer, descriptions and schemas

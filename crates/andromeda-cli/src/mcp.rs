@@ -163,12 +163,28 @@ fn tool_taint(name: &str, input: &Value, call: CallId) -> Option<Value> {
 }
 
 /// The current generation's tools for `tools/list` (T09 §4.6), read through
-/// `paths`' `harness` link, and a line for each one left out. They are read
-/// once per process, so their names and descriptions live as long as it.
+/// `paths`' `harness` link, and a line for each one left out. A tool whose
+/// name Warden reads as anything but a plain write is left out too: LISA
+/// would hand every call to the person (`purchase`, `credential`) or ask
+/// each time (#392 review), so the tool could not serve its purpose. They
+/// are read once per process, so their names and descriptions live as long
+/// as it.
 fn harness_tools(paths: &Paths) -> (Vec<Tool>, Vec<String>) {
-    let (listed, skipped) = andromeda_harness::tool_call::listed(paths);
+    let (listed, mut skipped) = andromeda_harness::tool_call::listed(paths);
     let tools = listed
         .into_iter()
+        .filter(|tool| {
+            let category = crate::gate::warden::category(&tool.name);
+            let plain = category == "write";
+            if !plain {
+                skipped.push(format!(
+                    "tools/{}: Warden reads the name as {category}, not as a plain write, so \
+                     LISA would not let it run unasked; rename the tool",
+                    tool.name
+                ));
+            }
+            plain
+        })
         .map(|tool| {
             andromeda_mcp::exec::harness_tool(
                 Box::leak(tool.name.into_boxed_str()),
@@ -422,6 +438,24 @@ mod tests {
         assert!(skipped[0].starts_with("tools/repo_digest:"), "{skipped:?}");
         let refused = tool_action("delete_everything", &serde_json::json!({})).unwrap_err();
         assert!(refused.contains("not a tool"), "{refused}");
+    }
+
+    /// #392 review: a tool whose name Warden reads as anything but a plain
+    /// write (`withdraw` is a purchase word) is left out with a line: LISA
+    /// would never let it run unasked.
+    #[test]
+    fn a_tool_warden_would_not_run_unasked_is_left_out() {
+        let manifest = translate::REPO_DIGEST.replace("repo_digest", "withdraw_cache");
+        let (_volume, paths) = translate::generation(&manifest);
+        let tools = paths.harness_view().join("tools");
+        std::fs::rename(tools.join("repo_digest"), tools.join("withdraw_cache")).unwrap();
+        let (offered, skipped) = harness_tools(&paths);
+        assert!(offered.is_empty());
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(
+            skipped[0].starts_with("tools/withdraw_cache: Warden reads the name as purchase"),
+            "{skipped:?}"
+        );
     }
 
     /// T09 §4.9: only "nothing was sent" is retryable.

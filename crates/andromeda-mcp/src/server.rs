@@ -142,41 +142,51 @@ impl<'a> CallContext<'a> {
         }
     }
 
-    /// The call a self-authorizing tool uses for `arguments` in `session`:
-    /// the remembered one if the same input got `ask` within
-    /// [`crate::CALL_REUSE`], so a retry finds its approval (T09 §4.3);
-    /// otherwise a new one.
+    /// The call a self-authorizing `tool` uses for `arguments` in
+    /// `session`: the remembered one if the same tool got `ask` for the same
+    /// input within [`crate::CALL_REUSE`], so a retry finds its approval
+    /// (T09 §4.3); otherwise a new one. Keyed by tool too: two generation
+    /// tools called with `{}` must not take each other's call (#392 review).
     #[must_use]
     pub fn call_for(
         &self,
         session: andromeda_core::SessionId,
+        tool: &str,
         arguments: &Value,
     ) -> andromeda_core::CallId {
-        self.calls
-            .call_for(session, &crate::input_digest(arguments), Instant::now())
+        self.calls.call_for(
+            session,
+            tool,
+            &crate::input_digest(arguments),
+            Instant::now(),
+        )
     }
 
-    /// Remembers `call` for `arguments` in `session`: the kernel answered
-    /// `ask`, so the model's retry of the same input must send it again.
-    /// Never for an allowed call, whose stored Allow would be replayed.
+    /// Remembers `call` for `tool` and `arguments` in `session`: the kernel
+    /// answered `ask`, so the model's retry of the same input must send it
+    /// again. Never for an allowed call, whose stored Allow would be
+    /// replayed.
     pub fn remember_call(
         &self,
         session: andromeda_core::SessionId,
+        tool: &str,
         arguments: &Value,
         call: andromeda_core::CallId,
     ) {
         self.calls.remember(
             session,
+            tool,
             &crate::input_digest(arguments),
             call,
             Instant::now(),
         );
     }
 
-    /// Forgets the call for `arguments` in `session` once it has run: the
-    /// next identical input is a new call.
-    pub fn forget_call(&self, session: andromeda_core::SessionId, arguments: &Value) {
-        self.calls.forget(session, &crate::input_digest(arguments));
+    /// Forgets the call for `tool` and `arguments` in `session` once it has
+    /// run: the next identical input is a new call.
+    pub fn forget_call(&self, session: andromeda_core::SessionId, tool: &str, arguments: &Value) {
+        self.calls
+            .forget(session, tool, &crate::input_digest(arguments));
     }
 
     /// Sends one control request for a tool. A daemon that could not be

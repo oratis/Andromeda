@@ -9,7 +9,10 @@
 //!
 //! - **Which tools**: `expose_to_harness = true` and `entry.type =
 //!   "command"`, with a manifest that validates (T08 §4.3). Its name never
-//!   has the `andromeda_` prefix of T09's own tools.
+//!   has the `andromeda_` prefix of T09's own tools. Left out of the
+//!   listing, each with a line: a name longer than [`NAME_CHARS`] (the gate
+//!   could not name the call), and a tool whose manifest needs secrets,
+//!   which v0.2.0 does not give a tool (#392 review; [`call`] refuses it).
 //! - **The program** is `$ANDROMEDA_HOME/harness/tools/<name>/<argv[0]>`,
 //!   lexically normalized and not resolved: exactly the path T02-15's tool
 //!   grant names (T02 §4.5).
@@ -39,6 +42,12 @@ pub const SCHEMA_BYTES: usize = 64 * 1024;
 /// Largest input, as canonical JSON: well inside the action's 128 KiB of
 /// arguments.
 pub const INPUT_BYTES: usize = 64 * 1024;
+/// Longest tool name: the gate names the call `mcp__andromeda__<name>`, an
+/// `ItemName` of at most 64 characters.
+pub const NAME_CHARS: usize = 64 - "mcp__andromeda__".len();
+
+/// Why a tool that needs secrets is neither listed nor called.
+const NEEDS_SECRETS: &str = "needs secrets, which v0.2.0 does not give a harness tool";
 
 /// A tool for `tools/list`.
 #[derive(Debug, Clone, PartialEq)]
@@ -131,10 +140,23 @@ fn input_schema(dir: &Path, tool: &ToolManifest) -> Result<Value, String> {
 }
 
 /// Every exposed command tool of the current generation, by name, and a
-/// line for each entry skipped (a manifest or schema that does not pass),
-/// for stderr (T09 §4.6). No `tools/` directory lists nothing.
+/// line for each entry skipped (a manifest or schema that does not pass, a
+/// name too long, a tool that needs secrets), for stderr (T09 §4.6). A
+/// generation without `tools/` lists nothing, quietly; a `harness` link
+/// that is missing or leads nowhere lists nothing with a line, rather than
+/// reading as "no tools" (ADR 0007).
 #[must_use]
 pub fn listed(paths: &Paths) -> (Vec<Listed>, Vec<String>) {
+    let link = paths.harness_view();
+    if let Err(e) = std::fs::metadata(&link) {
+        return (
+            Vec::new(),
+            vec![format!(
+                "{}: no generation behind the harness link ({e}); no harness tool is offered",
+                link.display()
+            )],
+        );
+    }
     let dir = tools_dir(paths);
     let mut names: Vec<String> = match std::fs::read_dir(&dir) {
         Ok(entries) => entries
@@ -156,6 +178,17 @@ pub fn listed(paths: &Paths) -> (Vec<Listed>, Vec<String>) {
                 continue;
             }
         };
+        if name.chars().count() > NAME_CHARS {
+            skipped.push(format!(
+                "tools/{name}: the name is longer than {NAME_CHARS} characters, so the gate \
+                 cannot name its call mcp__andromeda__<name>"
+            ));
+            continue;
+        }
+        if !tool.requires.secrets.is_empty() {
+            skipped.push(format!("tools/{name}: {NEEDS_SECRETS}"));
+            continue;
+        }
         match input_schema(&dir.join(&name), &tool) {
             Ok(input_schema) => tools.push(Listed {
                 description: format!("{DESCRIPTION_PREFIX}{}", tool.description)
@@ -175,12 +208,16 @@ pub fn listed(paths: &Paths) -> (Vec<Listed>, Vec<String>) {
 /// the current generation has no such tool.
 ///
 /// # Errors
-/// The tool's manifest cannot be read or does not validate, or the input
-/// is not an object or is larger than [`INPUT_BYTES`].
+/// The tool's manifest cannot be read or does not validate, the tool needs
+/// secrets, or the input is not an object or is larger than
+/// [`INPUT_BYTES`].
 pub fn call(paths: &Paths, name: &str, arguments: &Value) -> Result<Option<Call>, String> {
     let Some(tool) = manifest(paths, name)? else {
         return Ok(None);
     };
+    if !tool.requires.secrets.is_empty() {
+        return Err(format!("tools/{name} {NEEDS_SECRETS}"));
+    }
     if !arguments.is_object() {
         return Err("the input must be an object".to_owned());
     }

@@ -292,3 +292,93 @@ fn the_listing_has_each_exposed_tool_with_its_schema() {
     fs::remove_dir(paths.harness_view().join("tools")).unwrap();
     assert_eq!(listed(&paths), (Vec::new(), Vec::new()));
 }
+
+/// #392 review: a name longer than `NAME_CHARS` is left out (the gate could
+/// not name its call `mcp__andromeda__<name>` within 64 characters), and so
+/// is a tool that needs secrets, which v0.2.0 does not give a harness tool;
+/// the gate refuses a call of one.
+#[test]
+fn tools_the_gate_could_not_name_or_that_need_secrets_are_left_out() {
+    use andromeda_harness::tool_call::NAME_CHARS;
+    let dir = Dir::new();
+    let long = "a".repeat(NAME_CHARS + 1);
+    let fits = "b".repeat(NAME_CHARS);
+    let secret = named(
+        "uses_a_key",
+        &TOOL.replace("secrets = []", "secrets = [\"github_token\"]"),
+    );
+    let paths = volume(
+        &dir,
+        &[
+            (&long, &named(&long, TOOL), Some(SCHEMA)),
+            (&fits, &named(&fits, TOOL), Some(SCHEMA)),
+            ("uses_a_key", &secret, Some(SCHEMA)),
+        ],
+    );
+    let (tools, skipped) = listed(&paths);
+    assert_eq!(
+        tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        [fits.as_str()]
+    );
+    let skipped = skipped.join("\n");
+    assert!(
+        skipped.contains(&format!(
+            "tools/{long}: the name is longer than {NAME_CHARS}"
+        )),
+        "{skipped}"
+    );
+    assert!(
+        skipped.contains("tools/uses_a_key: needs secrets"),
+        "{skipped}"
+    );
+    let refused = call(&paths, "uses_a_key", &json!({})).unwrap_err();
+    assert!(refused.contains("needs secrets"), "{refused}");
+}
+
+/// The listing reads the generation the `harness` link names, nothing else:
+/// a tool only in a newer view is not listed. A link that is missing or
+/// leads nowhere, or a `tools` that cannot be read, lists nothing with a
+/// line, never a silent "no tools" (#392 review, ADR 0007).
+#[test]
+fn the_listing_follows_the_link_and_says_when_it_cannot() {
+    let dir = Dir::new();
+    let paths = volume(&dir, &[("repo_digest", TOOL, Some(SCHEMA))]);
+    let newer = dir.0.join("home/harness.d/8/tools/newer_tool");
+    fs::create_dir_all(newer.join("schema")).unwrap();
+    fs::write(newer.join("tool.toml"), named("newer_tool", TOOL)).unwrap();
+    fs::write(newer.join("schema/input.json"), SCHEMA).unwrap();
+    let (tools, skipped) = listed(&paths);
+    assert_eq!(
+        tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        ["repo_digest"]
+    );
+    assert!(skipped.is_empty(), "{skipped:?}");
+
+    // Dangling, then missing.
+    let link = paths.harness_view();
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(dir.0.join("home/harness.d/9"), &link).unwrap();
+    let (tools, skipped) = listed(&paths);
+    assert_eq!(tools, Vec::new());
+    assert!(
+        skipped[0].contains("no generation behind the harness link"),
+        "{skipped:?}"
+    );
+    fs::remove_file(&link).unwrap();
+    let (tools, skipped) = listed(&paths);
+    assert_eq!(tools, Vec::new());
+    assert!(
+        skipped[0].contains("no generation behind the harness link"),
+        "{skipped:?}"
+    );
+
+    // `tools` that is not a directory cannot be read: said, not silent.
+    let view = dir.0.join("home/harness.d/10");
+    fs::create_dir_all(&view).unwrap();
+    fs::write(view.join("tools"), "not a directory").unwrap();
+    std::os::unix::fs::symlink(&view, &link).unwrap();
+    let (tools, skipped) = listed(&paths);
+    assert_eq!(tools, Vec::new());
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains("tools"), "{skipped:?}");
+}

@@ -244,11 +244,11 @@ fn taint(input: &Value, call: CallId) -> Option<Value> {
 /// tool's program with the input as its last argument; only `repo_digest`
 /// is a tool.
 fn tool_action(name: &str, input: &Value) -> Result<Action, String> {
-    if name != "repo_digest" {
+    if !matches!(name, "repo_digest" | "list_todos") {
         return Err(format!("{name} is not a tool of the current generation"));
     }
     Ok(Action::Execute {
-        program: "/srv/andromeda-home/harness/tools/repo_digest/repo-digest".into(),
+        program: format!("/srv/andromeda-home/harness/tools/{name}/run"),
         args: vec![
             "--json".into(),
             andromeda_core::encoding::canonical_json::to_string(input),
@@ -1749,4 +1749,32 @@ fn a_harness_tool_the_gate_does_not_know_runs_nothing() {
             .any(|p| p == "/v2/exec" || p.ends_with("/claim")),
         "{asked:?}"
     );
+}
+
+/// #392 review: a remembered call belongs to its tool. `repo_digest` asked
+/// for `{}`; `list_todos` called with `{}` gets a call of its own, so it
+/// cannot use (or spend) the other tool's approval, and `repo_digest`'s
+/// retry still finds its own.
+#[test]
+fn two_harness_tools_with_the_same_input_keep_their_own_calls() {
+    let daemon = Daemon {
+        claim: json!({"session": SESSION, "call": null}),
+        decisions: Mutex::new([ask(), allow(), allow()].into()),
+        ..Daemon::default()
+    };
+    finished(&daemon, "", 0);
+    finished(&daemon, "", 0);
+    let server = Server::new(daemon, Some(SESSION));
+    let asked = server.call_harness("repo_digest", &json!({}));
+    assert_eq!(asked["isError"], true);
+    let other = server.call_harness("list_todos", &json!({}));
+    assert_eq!(other["isError"], false, "{}", text(&other));
+    let retried = server.call_harness("repo_digest", &json!({}));
+    assert_eq!(retried["isError"], false, "{}", text(&retried));
+    let requests = server
+        .daemon
+        .bodies(&format!("/v2/sessions/{SESSION}/authorize"));
+    assert_eq!(requests[1]["tool"], "mcp__andromeda__list_todos");
+    assert_ne!(requests[1]["call"], requests[0]["call"]);
+    assert_eq!(requests[2]["call"], requests[0]["call"]);
 }
