@@ -225,7 +225,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - 安全模式扣住的关键服务登记为 `failed`（`HELD_DETAIL`，F07 §3.3），只有操作员重启才拉起（F07-A3），排在它之后的服务照常留在集合里等它。
     - 处于紧急停止时，每个服务都登记为 `stopped`，恢复时由钩子拉起。
   - **安全模式**：它的 `watch` 盯住关键服务的失败。`critical_failures()` 的第一个接收端在任何服务任务运行之前就建好，所以订阅之前发生的失败也不会丢。
-  - **请求**：由 `KernelRequests` 构造。代际里的服务按 T06 §4.3.4，没有网络；`lisa` 只有网关网络，环境按 T11 §4.2.3 **每次启动重建**，所用的令牌由第 11 步每次新签（`LisaEnvSource::for_next_start`）。
+  - **请求**：由 `KernelRequests` 构造。代际里的服务按 T06 §4.3.4，没有网络（v0.2.0 不给 `svc-*`：没有包过滤时 `allowlist` 只是协作式，会比没有网络更宽，留到 v0.3，见 T06 §4.12.11）；`lisa` 只有网关网络，环境按 T11 §4.2.3 **每次启动重建**，所用的令牌由第 11 步每次新签（`LisaEnvSource::for_next_start`），另加这次派生自己的 `harness-*` 出网凭据（`HTTPS_PROXY`、`HTTP_PROXY`，`NO_PROXY` 覆盖回环；尝试结束即作废，T06 §4.9.3）。
     `ServiceRequests` 因此改为异步、可失败：
     - 网关不在、或处于紧急停止（`Unavailable`）时按助手不可用处理：最长退避，不计入崩溃窗口，所以紧急停止期间操作员的重启也只是等到恢复。
       第 11 步的 `for_next_start` 给出类型化的 `LisaEnvError`：`Unavailable`（没有网关、紧急停止、磁盘满这类会自己过去的）映射为这里的 `Unavailable`；
@@ -778,7 +778,9 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
   v1 任务接口的规则（`TaskService::with_rules`）仍是启动时的（v0.2 里没有东西信任 v1 的任务）；漂移扫描的接线（本行的另一半）未做。
 - **已知的限制**（#340 评审的 NOTE，未改）：
   - 在 Track C 接上网关与工具端口之前，`HarnessParam`、模型、`Tool`、`Channel` 的变更都会因这些端口失败而回滚：失败关闭是安全的，但也挡住了工具的自我修改（F03）。
-  - `Unrecovered`、`Superseded` 与回滚自己验证失败都不进入安全模式，也不建待处理项；一个在就绪前挂住的 `lisa` 不会崩溃循环，也就触发不了安全模式（F07 §3.2）。升级由调用方处理。
+  - `Unrecovered`、`Superseded` 与回滚自己验证失败都不进入安全模式，也不另建待处理项：待处理项就是当前代际自己失败的验证记录，不论来源（含回滚产生的代际）。
+    健康状态把它显示为 `generation.current_verified = false` 与 `degraded`，见 **T04-16（v0.2.0 发布阻塞**，协调方 2026-12-13）；落地之前 `generation` 为 `null`，doctor 跳过这项检查，这个待处理项看不见。
+    另外：一个在就绪前挂住的 `lisa` 不会崩溃循环，也就触发不了安全模式（F07 §3.2）。升级由调用方处理。
   - ADR 0007（缺失的观测要显式表示）：`KernelParts::new` 读不了当前的 `[loop]` 时取默认值，应当记为未知、下一次策略重载当作已变化；`all_tools` 读不了 `tools/` 时得到空集合，于是出厂层更新后一个自检都不跑。
   - `settle` 在 `restart_lisa` 期间持有 `generations/.lock`：等 LISA 的预检 P2–P4 也拿这把锁时会死锁，届时预检要在锁外做，或由 `settle` 把锁交给它。
   - 运行中安全模式的回滚端口仍是 `NoRollback`（第 13 步的 `Entry`；启动时是 #336 的 `FallbackToGood`）：#311 与 #336 的潜在问题（运行中回滚无条件删标记；`Verified{lisa_health: false}` 留下没人结束的 `rolled_back`）因此仍在休眠，运行中换成能回滚的端口（可以用本节的端口验证）时必须先修掉。
@@ -964,7 +966,10 @@ impl ApprovalBroker {
     `decided_by.listener` 记监听口。`Booted.origin_check` 默认是真实的检查，测试（请求不带 PID）替换它。
   - **撤销**：`POST …/cancel` 的请求体为 `{}` 或空，harness 只能撤自己会话的，operator、host 任意；原因记 `abandoned`（F04 §5.1）。
   - **评审 #287 之后**：来源检查核对 PID 的启动时间、加登录 UID、查不清一律拒绝（F04 §6.2.2 现状）；harness 的归属每个会话每次请求只查一次，在阻塞线程上（`harness_owns` 读已关闭会话的日志）；列表、详情、撤销前先把过了时限的待定事项置为 `expired`（`maintain` 的定时器接上之前），详情的长轮询最多等到过期；`approval.cancelled` 记撤销者为主体，过期的事项不能撤销；broker 在写锁内自己再读紧急停止标志（`BrokerConfig::with_stop_flag`），等锁期间停止开始的批准也会被拒；各主体视图与列表外层有 golden（`tests/golden/approvals_api.json`）。
-  - **#305 之后**：来源检查第 2 条不再认固定的 `/andromeda`，改按助手握手报告的 cgroup 基（`OriginFacts.cgroup_base`，严格在其下、不是 `<base>/supervisor`，逐级比较分量）；握手接入启动第 7 步之前为空，这一条跳过；第 7 步接入时只在 `cgroup.delegated` 为真时填它（§4.3 第 7 步，#287 评审后写明）。没有委派 cgroup 时这一条给不出证据，F04 §6.2.2 的残余缺口说明随之更正。
+  - **#305 之后**：来源检查第 2 条不再认固定的 `/andromeda`，改按助手握手报告的 cgroup 基（`OriginFacts.cgroup_base`，严格在其下、不是 `<base>/supervisor`，逐级比较分量）；握手接入启动第 7 步之前为空，这一条跳过；第 7 步接入时只在 `cgroup.delegated` 为真时填它（§4.3 第 7 步，#287 评审后写明）。
+    **#287 再评审后接上**：`ApprovalsState.cgroup_base` 在每次决定时读第 7 步链接（`Booted.helper`）当时那条连接的握手（`approvals_api::delegated_cgroup_base`：委派时为 `cgroup.base`，否则或没有助手时为空），
+    不在启动时抄一份。测试：`tests/approval_origin.rs`（经 `boot` 与一个假助手：委派时决定被拿着这个基检查，未委派或没有助手时第 2 条没有证据）、
+    `tests/approvals_api.rs` 的 `check_2_gets_the_helpers_cgroup_base_at_each_decision`（同一个路由，基在两次决定之间变了，检查拿到的是决定时的）与 `only_a_delegated_helpers_cgroup_base_is_evidence`。没有委派 cgroup 时这一条给不出证据，F04 §6.2.2 的残余缺口说明随之更正。
   - **协调方 2026-12-06**：基为 cgroup 根时第 2 条不适用；新增 `no_new_privs` 一条：该进程或上溯途经的祖先 `NoNewPrivs: 1`（或没有这一行）即拒绝，是各部署都成立的一条（F04 §6.2.2 的部署表）。
   测试：[`tests/approvals_api.rs`](../../../crates/andromeda-daemon/tests/approvals_api.rs)（可见范围、过滤与翻页、严格的参数、长轮询、决定的各步、撤销）、
   [`tests/origin.rs`](../../../crates/andromeda-daemon/tests/origin.rs)（`agent_surface` 本身；仅 Linux 的一组对活进程跑它：带 `no_new_privs` 启动的进程经 `setsid -f` 脱离会话、被重新挂接的孙进程被拒，不带它启动的进程放行；#287 复审。
@@ -1236,6 +1241,7 @@ v0.1 的 `andromeda-taskd` 在 macOS arm64 上实测空闲约 7.7 MB，可作为
 | T04-13 | 只读接口与脱敏 DTO（v0.3） | T04-3 | M3 | 2 人日 |
 | T04-14 | vsock 宿主通道（v0.3） | T14 的协议 | M3 | 3 人日 |
 | T04-15 | 令牌式主体识别（Android，v0.4） | T16 | M4 | 2 人日 |
+| T04-16 | **v0.2.0 发布阻塞**（协调方 2026-12-13）：健康状态的 `generation` 对象（F06 §3.2 的 `current`、`good`、`current_tainted`）加 `current_verified`（`true`/`false`/`null`）；当前代际的验证失败（任何来源，含回滚产生的代际）时 `status` 为 `degraded`，另一代成为当前时清除。这是 #378 运行中“需要人”的待处理项的可见面（T04-12，§4.6） | T04-12、T08-9 | M2 | 1 人日 |
 
 T04-13 推迟后（协调方决定，2026-12-06）：只读监听口 v0.2.0 默认关闭；对 `viewer` 开放的行必须登记脱敏器，没有登记的行中间件对 `viewer` 一律返回 403，并有测试遍历内核实际挂上的行（#300，§4.5 的说明）。
 
