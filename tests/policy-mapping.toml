@@ -1,0 +1,423 @@
+# LISA Warden 映射的共用测试文件（T02 §4.13，验收门 G-E2）。T02、T11、T17 共用。
+#   Rust 侧：cargo test -p andromeda-policy --test mapping（T02-12）；
+#            andromeda-cli 的 gate 翻译测试对每个用例运行 translate(tool, input, cwd)，结果必须等于 actions。
+#   LISA 侧：integrations/lisa/conformance/（T11-14）。
+#
+# 类别是 LISA 的十一个（src/warden/types.ts），Track C 按固定提交的 classify.ts 核对过每个工具的类别（T02 §4.13）。
+#
+# [[category]]：每个类别恰好一条，与 andromeda_policy::warden_mapping() 逐项相等（同序）。
+#   actions    该类别的工具经 T11 的 gate 翻译后可能成为的动作种类（T11 §4.6）；有几项是 T11 的翻译而不是 Warden 的本意，见 T02 §4.13。
+#   operation  该类别允许的 ExternalCall.operation：恒为类别名（MCP 工具译为 ExternalCall{mcp.<server>, <类别>}，T11 §4.6）。
+#   risk       这些动作种类的风险等级（T01 minimum_risk）。
+#
+# [[case]]：一次 LISA 工具调用。
+#   warden     Warden 把 tool + input 归入的类别；actions 必须都在该类别之内（Rust 侧检查）。
+#   tool、input LISA 侧的工具名与入参；context.cwd 是调用的工作目录（LISA 的 workspaceRoot、gate 的 --cwd）。
+#   actions    gate 把 tool + input 翻译成的 T01 动作，按 JSON 比较。TOML 没有 null：省略的可选字段就是 null。
+#   expect     andromeda：出厂规则按 context 签发的信封下 evaluate 的判定；risk 为其风险等级（省略 = null）；reasons 为其原因码集合。
+#              三者由 Rust 侧对真实的 evaluate 检查，不是转述；Andromeda 必须至少和 Warden 一样严。
+#              warden：Warden 在对应模式下的判定（按调研写的预期，由 T11-14 在 LISA 侧核对）。
+#              combined：两层合成——任一拒绝即拒绝，否则任一询问即询问，都放行才执行。
+#   pending    gate 还翻译不出 actions 时写明原因与负责方：actions 是设计给出的翻译（T11 §4.6），Andromeda 的判定按它检查；
+#              gate 的翻译测试要求这样的用例确实还翻译不出，补上之后去掉 pending。
+#
+# 用例描述的是策略，不是 M1 里逐次调用的强制：minimal 钩子档不挂 web_fetch 等工具，通道、任务、心跳表面也不触发钩子（T11 F3）；
+# m1 = deny 的工具（github、pr_status）在 M1 里由 gate 在翻译前拒绝（lisa_unconfined_spawn），用例描述 L2 之后的翻译。
+# 路径按 Linux 默认布局（00 §3）：工作区 /workspace，LISA_HOME 为 /var/lib/andromeda/lisa。
+# 通道会话在自己通道上的回复（channel_reply）是否算 send 未定（T02 §9 第 3 条），暂无用例。
+
+schema = 1
+lisa_version = "0.34.0"                  # 核对映射时的 LISA 版本，等于 integrations/lisa/lisa.lock.toml 的 [lisa] version
+
+[[category]]
+warden = "read"
+actions = ["reason", "inspect", "read_file", "execute", "network_request", "external_call"]
+operation = "read"
+risk = ["l0_reasoning", "l1_sandboxed", "l2_strong_isolation", "l3_external_side_effect"]
+
+[[category]]
+warden = "self"
+actions = ["reason", "network_request"]
+risk = ["l0_reasoning", "l3_external_side_effect"]
+
+[[category]]
+warden = "draft"
+actions = ["reason"]
+risk = ["l0_reasoning"]
+
+[[category]]
+warden = "write"
+actions = ["reason", "write_file", "create_directory", "move_file", "execute", "external_call"]
+operation = "write"
+risk = ["l0_reasoning", "l1_sandboxed", "l2_strong_isolation", "l3_external_side_effect"]
+
+[[category]]
+warden = "delete"
+actions = ["write_file", "move_file", "delete_file", "external_call"]
+operation = "delete"
+risk = ["l1_sandboxed", "l3_external_side_effect"]
+
+[[category]]
+warden = "exec"
+actions = ["reason", "execute"]
+risk = ["l0_reasoning", "l2_strong_isolation"]
+
+[[category]]
+warden = "network"
+actions = ["network_request"]
+risk = ["l3_external_side_effect"]
+
+[[category]]
+warden = "send"
+actions = ["external_call"]
+operation = "send"
+risk = ["l3_external_side_effect"]
+
+[[category]]
+warden = "publish"
+actions = ["external_call"]
+operation = "publish"
+risk = ["l3_external_side_effect"]
+
+[[category]]
+warden = "purchase"
+actions = ["external_call"]
+operation = "purchase"
+risk = ["l3_external_side_effect"]
+
+[[category]]
+warden = "credential"
+actions = ["external_call"]
+operation = "credential"
+risk = ["l3_external_side_effect"]
+
+# ---- disposable + auto（交互、无污点、出网受控）：§4.13 表中“默认判定”一列 ----
+
+[[case]]
+id = "read_workspace_file"
+warden = "read"
+tool = "read"
+input = { path = "/workspace/app/src/main.rs" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "read_file", path = "/workspace/app/src/main.rs" }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }
+
+[[case]]
+id = "list_workspace_directory"
+warden = "read"
+tool = "ls"
+input = { path = "/workspace/app" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "inspect", path = "/workspace/app" }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }
+
+# read 工具按工具归类，与路径无关：LISA_HOME 内也是 read。
+[[case]]
+id = "read_file_in_lisa_home"
+warden = "read"
+tool = "read"
+input = { path = "/var/lib/andromeda/lisa/memory/MEMORY.md" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "read_file", path = "/var/lib/andromeda/lisa/memory/MEMORY.md" }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }
+
+# web_fetch 是 read（出网，目标由调用选定），不是 network。
+[[case]]
+id = "web_fetch_on_the_allowlist"
+warden = "read"
+tool = "web_fetch"
+input = { url = "https://github.com:443/oratis/Andromeda" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "network_request", host = "github.com", port = 443 }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l3_external_side_effect", reasons = [] }
+
+[[case]]
+id = "web_fetch_off_the_allowlist_asks"
+warden = "read"
+tool = "web_fetch"
+input = { url = "https://example.com:443/" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "network_request", host = "example.com", port = 443 }]
+expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required"] }
+
+# 没有路径的读类工具译为 Reason（T11 的翻译）。
+[[case]]
+id = "memory_search_is_reasoning"
+warden = "read"
+tool = "memory_search"
+input = { query = "parser" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "reason" }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l0_reasoning", reasons = [] }
+
+# pr_status 是 read，gate 译为执行 gh（T11 的翻译；M1 里在翻译前拒绝）。
+[[case]]
+id = "pr_status_runs_gh"
+warden = "read"
+tool = "pr_status"
+input = { number = 42 }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "execute", program = "gh", args = [], cwd = "/workspace/app", env = { mode = "minimal" }, network = "allowlist", write_roots = [], limits = { wall_seconds = 65, output_bytes = 1048576 } }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l2_strong_isolation", reasons = [] }
+
+# github 的六个只读动作是 read，其余是 publish（M1 里在翻译前拒绝）。
+[[case]]
+id = "github_issue_list_reads"
+warden = "read"
+tool = "github"
+input = { action = "issue_list", repo = "oratis/Andromeda" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "external_call", service = "github", operation = "read" }]
+expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required", "needs_confirmation"] }
+pending = "T11 §4.6 (Track C, #369): the gate's read_like knows leading verbs only, so github's read actions (issue_list, …) become publish"
+
+[[case]]
+id = "self_journal_is_reasoning"
+warden = "self"
+tool = "soul_journal"
+input = { entry = "finished the parser" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "reason" }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l0_reasoning", reasons = [] }
+
+# kb_ingest 是 self 里唯一出网的工具。
+[[case]]
+id = "kb_ingest_fetches_a_page"
+warden = "self"
+tool = "kb_ingest"
+input = { url = "https://example.org/paper" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "network_request", host = "example.org" }]
+expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required"] }
+
+[[case]]
+id = "draft_is_reasoning"
+warden = "draft"
+tool = "social_compose"
+input = { text = "v0.2 is out" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "reason" }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l0_reasoning", reasons = [] }
+
+[[case]]
+id = "write_workspace_file"
+warden = "write"
+tool = "write"
+input = { path = "/workspace/app/src/lib.rs", content = "pub fn f() {}" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "write_file", path = "/workspace/app/src/lib.rs" }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }
+
+# 出厂授权不覆盖 harness 在 LISA_HOME 内的写入，交互模板询问；该不该询问是 T02 §9 第 16 条的待决项。
+[[case]]
+id = "write_file_in_lisa_home_asks"
+warden = "write"
+tool = "write"
+input = { path = "/var/lib/andromeda/lisa/memory/MEMORY.md", content = "- prefers small PRs" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "write_file", path = "/var/lib/andromeda/lisa/memory/MEMORY.md" }]
+expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l1_sandboxed", reasons = ["grant_required"] }
+
+[[case]]
+id = "delete_workspace_file"
+warden = "delete"
+tool = "apply_patch"
+input = { patch = "*** Begin Patch\n*** Delete File: old.rs\n*** End Patch\n" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "delete_file", path = "/workspace/app/old.rs" }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }
+
+# 一个补丁里既有新增又有删除：整体是 delete，gate 译为 WriteFile 加 DeleteFile。
+[[case]]
+id = "patch_adding_and_deleting_is_delete"
+warden = "delete"
+tool = "apply_patch"
+input = { patch = "*** Begin Patch\n*** Add File: new.rs\n+fn main() {}\n*** Delete File: old.rs\n*** End Patch\n" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "write_file", path = "/workspace/app/new.rs" }, { kind = "delete_file", path = "/workspace/app/old.rs" }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }
+
+[[case]]
+id = "exec_cargo_test_disposable_auto"
+warden = "exec"
+tool = "bash"
+input = { command = "cargo test" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "execute", program = "cargo", args = ["test"], cwd = "/workspace/app", env = { mode = "minimal" }, network = "allowlist", write_roots = [], limits = { wall_seconds = 65, output_bytes = 1048576 } }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l2_strong_isolation", reasons = [] }
+
+# task 是 exec，gate 译为 Reason（T11 的翻译：子代理另走兜底会话，T11 §4.7）。
+[[case]]
+id = "task_is_reasoning"
+warden = "exec"
+tool = "task"
+input = { prompt = "summarize the diff" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "reason" }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l0_reasoning", reasons = [] }
+
+# takoapi 是唯一的 network 内置工具（discover 除外，它是 read）。
+[[case]]
+id = "takoapi_call_asks"
+warden = "network"
+tool = "takoapi"
+input = { action = "call", agent = "weather" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "network_request", host = "takoapi.com" }]
+expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required"] }
+
+[[case]]
+id = "send_mail_confirms"
+warden = "send"
+tool = "mcp__mail__send_email"
+input = { to = "ops@example.com", subject = "build", body = "green" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "external_call", service = "mcp.mail", operation = "send" }]
+expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required", "needs_confirmation"] }
+pending = "T11 §4.6 (Track C, #369): the gate gives an MCP tool only the operation read or write, not its Warden category"
+
+[[case]]
+id = "publish_release_confirms"
+warden = "publish"
+tool = "github"
+input = { action = "create_release", repo = "oratis/Andromeda", tag = "v0.2.0" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "external_call", service = "github", operation = "publish" }]
+expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required", "needs_confirmation"] }
+
+[[case]]
+id = "purchase_is_human_only"
+warden = "purchase"
+tool = "mcp__shop__checkout"
+input = { cart = "c-1" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "external_call", service = "mcp.shop", operation = "purchase" }]
+expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["human_only", "no_grant", "needs_confirmation"] }
+pending = "T11 §4.6 (Track C, #369): the gate gives an MCP tool only the operation read or write, not its Warden category"
+
+# 不在工具表里的工具按名称归类（checkout 是购买词），gate 译为 ExternalCall{lisa.<工具>, <类别>}（T11 §4.6）。
+[[case]]
+id = "unlisted_checkout_is_human_only"
+warden = "purchase"
+tool = "checkout"
+input = { cart = "c-1" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "external_call", service = "lisa.checkout", operation = "purchase" }]
+expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["human_only", "no_grant", "needs_confirmation"] }
+pending = "T11 §4.6 (Track C, #369): the gate gives an unlisted tool ExternalCall{lisa, <tool>}, not {lisa.<tool>, <category>}"
+
+[[case]]
+id = "credential_is_human_only"
+warden = "credential"
+tool = "mcp__vault__read_secret"
+input = { name = "deploy-key" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "external_call", service = "mcp.vault", operation = "credential" }]
+expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["human_only", "no_grant", "needs_confirmation"] }
+pending = "T11 §4.6 (Track C, #369): the gate gives an MCP tool only the operation read or write, not its Warden category"
+
+# ---- 其他来源、姿态、模式、污点与出网控制 ----
+
+[[case]]
+id = "exec_in_a_task_session"
+warden = "exec"
+tool = "bash"
+input = { command = "cargo test" }
+context = { origin = "task", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "execute", program = "cargo", args = ["test"], cwd = "/workspace/app", env = { mode = "minimal" }, network = "allowlist", write_roots = [], limits = { wall_seconds = 65, output_bytes = 1048576 } }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l2_strong_isolation", reasons = [] }
+
+# 污点只让 network = full 的执行、对外调用等确认（§4.7 taint_floor）；白名单执行照常放行。
+[[case]]
+id = "exec_in_a_tainted_session"
+warden = "exec"
+tool = "bash"
+input = { command = "cargo test" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = true, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "execute", program = "cargo", args = ["test"], cwd = "/workspace/app", env = { mode = "minimal" }, network = "allowlist", write_roots = [], limits = { wall_seconds = 65, output_bytes = 1048576 } }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l2_strong_isolation", reasons = [] }
+
+[[case]]
+id = "send_in_a_tainted_session"
+warden = "send"
+tool = "mcp__mail__send_email"
+input = { to = "ops@example.com", subject = "build", body = "green" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = true, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "external_call", service = "mcp.mail", operation = "send" }]
+expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required", "needs_confirmation", "tainted_session"] }
+pending = "T11 §4.6 (Track C, #369): the gate gives an MCP tool only the operation read or write, not its Warden category"
+
+[[case]]
+id = "web_fetch_on_the_allowlist_in_a_tainted_session"
+warden = "read"
+tool = "web_fetch"
+input = { url = "https://github.com:443/oratis/Andromeda" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = true, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "network_request", host = "github.com", port = 443 }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l3_external_side_effect", reasons = [] }
+
+[[case]]
+id = "web_fetch_on_the_allowlist_with_cooperative_egress"
+warden = "read"
+tool = "web_fetch"
+input = { url = "https://github.com:443/oratis/Andromeda" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "cooperative", cwd = "/workspace/app" }
+actions = [{ kind = "network_request", host = "github.com", port = 443 }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l3_external_side_effect", reasons = [] }
+
+# 没有出网控制时，白名单内的出网也达不到 L3 的隔离要求。
+[[case]]
+id = "web_fetch_without_egress_control_is_denied"
+warden = "read"
+tool = "web_fetch"
+input = { url = "https://github.com:443/oratis/Andromeda" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "none", cwd = "/workspace/app" }
+actions = [{ kind = "network_request", host = "github.com", port = 443 }]
+expect = { warden = "allow", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["posture_violation"] }
+
+[[case]]
+id = "web_fetch_off_the_allowlist_in_a_channel_session_is_denied"
+warden = "read"
+tool = "web_fetch"
+input = { url = "https://example.com:443/" }
+context = { origin = "channel", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "network_request", host = "example.com", port = 443 }]
+expect = { warden = "allow", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["no_grant"] }
+
+# 通道模板对未覆盖的动作拒绝：Warden 询问、Andromeda 拒绝，合成为拒绝。
+[[case]]
+id = "send_in_a_channel_session_is_denied"
+warden = "send"
+tool = "mcp__mail__send_email"
+input = { to = "ops@example.com", subject = "build", body = "green" }
+context = { origin = "channel", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "external_call", service = "mcp.mail", operation = "send" }]
+expect = { warden = "ask", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["no_grant", "needs_confirmation"] }
+pending = "T11 §4.6 (Track C, #369): the gate gives an MCP tool only the operation read or write, not its Warden category"
+
+[[case]]
+id = "write_in_a_personal_session_confirms_once"
+warden = "write"
+tool = "write"
+input = { path = "/workspace/app/src/lib.rs", content = "pub fn f() {}" }
+context = { origin = "interactive", posture = "personal", mode = "ask_mutating", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "write_file", path = "/workspace/app/src/lib.rs" }]
+expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l1_sandboxed", reasons = ["mode_ask_mutating", "needs_confirmation"] }
+
+[[case]]
+id = "write_in_a_read_only_session_is_denied"
+warden = "write"
+tool = "write"
+input = { path = "/workspace/app/src/lib.rs", content = "pub fn f() {}" }
+context = { origin = "interactive", posture = "disposable", mode = "read_only", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "write_file", path = "/workspace/app/src/lib.rs" }]
+expect = { warden = "allow", andromeda = "deny", combined = "deny", risk = "l1_sandboxed", reasons = ["mode_read_only"] }
+
+[[case]]
+id = "read_in_a_personal_heartbeat_session"
+warden = "read"
+tool = "read"
+input = { path = "/workspace/app/README.md" }
+context = { origin = "heartbeat", posture = "personal", mode = "read_only", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "read_file", path = "/workspace/app/README.md" }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }
