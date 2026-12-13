@@ -119,7 +119,9 @@ def measure(args, report):
         # Which processes ran, and what the supervisor says of its services
         # (a group missing from the cgroup is a process that never started).
         for key, argv in (("container_ps", ["ps", "-eo", "pid=,ppid=,uid=,args="]),
-                          ("services_list", ["andromeda", "services", "list"])):
+                          ("doctor", ["andromeda", "doctor"]),
+                          ("service_logs", ["sh", "-c", f"ls -laR {HOME}/logs; tail -n 30 {HOME}/logs/*.log "
+                                            f"{HOME}/logs/*/*.log 2>/dev/null"])):
             seen = subprocess.run(["docker", "exec", name, *argv], capture_output=True,
                                   text=True, timeout=30)
             report[key] = (seen.stdout + seen.stderr)[-4000:]
