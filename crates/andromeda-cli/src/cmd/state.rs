@@ -190,6 +190,11 @@ fn export(
     if to_stdout && output.json {
         return Err(failed(output, exit::USAGE, StateMsg::StdoutJson));
     }
+    // As tar does: the archive is binary, never written onto a terminal.
+    // Decided before the lock is taken (Track C's review).
+    if to_stdout && std::io::stdout().is_terminal() {
+        return Err(failed(output, exit::USAGE, StateMsg::StdoutTerminal));
+    }
     let home = sanitize_line(&paths.home().display().to_string());
     let lock = match VolumeLock::take(paths) {
         Ok(lock) => lock,
@@ -441,6 +446,12 @@ fn import(
 ) -> Result<(), CliError> {
     let output = context.output;
     let from_stdin = args.path == "-";
+    // An import that could only be refused at the confirmation is refused
+    // now, before anything is locked, resumed (which may finish or roll
+    // back an earlier import) or read (Track C's review).
+    if let Some(refused) = cannot_confirm(context.yes, from_stdin) {
+        return Err(failed(output, exit::CONFLICT, refused));
+    }
     // Before the lock: a missing archive changes nothing on the volume.
     let mut input: Box<dyn Read> = if from_stdin {
         Box::new(std::io::stdin().lock())
@@ -588,14 +599,28 @@ fn report_import(
     say(StateMsg::NewSigningKey)
 }
 
-/// The word `import` typed on the terminal; `--yes` skips it. Without a
-/// terminal (or with the archive on stdin) and without `--yes`: refused.
+/// Why the confirmation could not be asked for: the archive is on stdin,
+/// or stdin is no terminal, and `--yes` was not given.
+fn cannot_confirm(yes: bool, from_stdin: bool) -> Option<StateMsg> {
+    if yes {
+        None
+    } else if from_stdin {
+        Some(StateMsg::NeedsYesStdin)
+    } else if !std::io::stdin().is_terminal() {
+        Some(StateMsg::NeedsYes)
+    } else {
+        None
+    }
+}
+
+/// The word `import` typed on the terminal; `--yes` skips it. Whether it
+/// can be asked was decided before anything was done ([`cannot_confirm`]).
 fn confirmed(output: Output, yes: bool, from_stdin: bool) -> Result<bool, CliError> {
     if yes {
         return Ok(true);
     }
-    if from_stdin || !std::io::stdin().is_terminal() {
-        return Err(failed(output, exit::CONFLICT, StateMsg::NeedsYes));
+    if let Some(refused) = cannot_confirm(yes, from_stdin) {
+        return Err(failed(output, exit::CONFLICT, refused));
     }
     let mut stderr = std::io::stderr();
     let _ = stderr.write_all(output.render(&Msg::State(StateMsg::Prompt)).as_bytes());

@@ -684,8 +684,10 @@ andromedad 未运行，已取得状态卷锁。
 
 **现状（T10-18，Track A）**：[`cmd/state.rs`](../../../crates/andromeda-cli/src/cmd/state.rs) 在 [`andromeda-state`](../../../crates/andromeda-state/src/lib.rs) 之上，归档层是自己的严格 pax（[`andromeda-pax`](../../../crates/andromeda-pax/src/lib.rs)，不引入 `tar`）。
 - 命令：`state export <PATH|-> [--include sessions] [--include workspace] [--no-audit] [--without-audit]`、`state import <PATH|-> [--without-audit]`。
-  导出写到 PATH 旁的新文件再改名到位，失败时删掉，从不覆盖已有文件，不写到状态卷上；`-` 时导出包写到 stdout、摘要写到 stderr，不能与 `--json` 同用。
-  导入要求输入 `import` 确认（`--yes` 跳过）；没有终端或导出包来自 stdin、又没有 `--yes` 时以 6 拒绝；拒绝或取消都删掉暂存副本。
+  导出写到 PATH 旁的新文件再改名到位，失败时删掉，从不覆盖已有文件，不写到状态卷上；`-` 时导出包写到 stdout、摘要写到 stderr，不能与 `--json` 同用，
+  stdout 是终端时像 tar 一样拒绝（2，取锁之前）。
+  导入要求输入 `import` 确认（`--yes` 跳过）；没有终端或导出包来自 stdin、又没有 `--yes` 时以 6 拒绝，而且在取锁、续做先前的导入与读导出包之前就拒绝
+  （导出包来自 stdin 时提示只能加 `--yes`）；有终端时先校验、显示，再询问，取消则删掉暂存副本。
 - 内容、校验与导入规则见 [F07 §5.3](./F07-recovery-update.md)：导出按描述符读、从不跟随链接；`state.exported` 与 `state.imported` 先写（`--without-audit` 时改写到 `logs/rescue.log`）；
   导入全程持有 `kernel/.lock`，暂存、全部校验通过后才追加审计、按 journal 到位，中途中断时重跑完成或撤销，暂存期间守护进程以 `import_pending` 拒绝启动；导入的当前代际置“待复核”。
 - **密钥**：v0.2 永不导出 `kernel/secrets/`、`kernel/keys/`，也永不导出 LISA 的凭据与配对文件（T11 §4.12.1 的清单，`lisa/` 与每个 `users/*/` 下，没有包含它们的选项），

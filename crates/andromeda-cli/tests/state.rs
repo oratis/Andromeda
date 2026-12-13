@@ -272,6 +272,37 @@ fn refusals_have_their_exit_codes() {
     drop(held);
 }
 
+/// Marks that show whether a run touched the volume: a leftover staging
+/// directory (a resume would roll it back), and a pid in `kernel/.lock`
+/// that no one wrote (taking the lock writes the taker's pid).
+fn sentinels(v: &Volume) {
+    fs::create_dir(v.paths.home().join(".import-leftover")).unwrap();
+    fs::write(v.paths.kernel_lock(), "4242\n").unwrap();
+}
+
+fn untouched(v: &Volume) {
+    assert!(
+        v.paths.home().join(".import-leftover").exists(),
+        "resumed: the leftover staging was rolled back"
+    );
+    assert_eq!(
+        fs::read_to_string(v.paths.kernel_lock()).unwrap(),
+        "4242\n",
+        "the lock was taken"
+    );
+    let stagings: Vec<String> = fs::read_dir(v.paths.home())
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with(".import-") && n != ".import-leftover")
+        .collect();
+    assert!(stagings.is_empty(), "staged: {stagings:?}");
+    let store = GenerationStore::open(&v.paths.generations_dir()).unwrap();
+    assert_eq!(store.list().unwrap().len(), 1, "imported");
+}
+
+/// Track C's review: an import that could only be refused at the
+/// confirmation (no terminal, no --yes) is refused before anything: no
+/// lock taken, no resume, nothing staged.
 #[test]
 fn an_import_without_a_terminal_needs_yes_and_changes_nothing() {
     if skip_as_root() {
@@ -279,14 +310,95 @@ fn an_import_without_a_terminal_needs_yes_and_changes_nothing() {
     }
     let source = volume(true);
     let archive = exported(&source);
-    let target = volume(false);
+    let target = volume(true);
+    sentinels(&target);
     let out = target.state(&["import", archive.to_str().unwrap()], true);
     assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
-    assert!(text(&out.stderr).contains("needs a confirmation"));
-    assert!(!target.paths.generations_dir().exists());
     assert!(
-        andromeda_runtime::volume::import_pending(&target.paths)
-            .unwrap()
-            .is_none()
+        text(&out.stderr).contains("needs a confirmation"),
+        "{}",
+        text(&out.stderr)
+    );
+    untouched(&target);
+}
+
+/// The same with the archive on stdin, whose message says only --yes can
+/// help (there is no terminal to ask on).
+#[test]
+fn an_import_from_stdin_without_yes_is_refused_before_anything() {
+    if skip_as_root() {
+        return;
+    }
+    let source = volume(true);
+    let archive = exported(&source);
+    let target = volume(true);
+    sentinels(&target);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_andromeda"));
+    let out = command
+        .arg("--socket")
+        .arg(target.dir.path().join("none.sock"))
+        .args(["--lang", "en", "state", "import", "-"])
+        .env("ANDROMEDA_CONFIG", &target.config)
+        .env("ANDROMEDA_TEST_RESCUE_AS_ROOT", "1")
+        .stdin(fs::File::open(&archive).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("archive on stdin"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(text(&out.stderr).contains("--yes"), "{}", text(&out.stderr));
+    untouched(&target);
+}
+
+/// Track C's review: as tar does, an archive is never written onto a
+/// terminal; refused as a usage error before the lock is taken.
+#[test]
+fn an_export_to_a_terminal_is_refused() {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    if skip_as_root() {
+        return;
+    }
+    let source = volume(true);
+    fs::write(source.paths.kernel_lock(), "4242\n").unwrap();
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let name = ptsname(&master, Vec::new()).unwrap();
+    let slave = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(name.to_str().unwrap())
+        .unwrap();
+    // Drained, so an export that did write to the terminal would finish
+    // (and fail the assertion) rather than block on a full pty.
+    let mut terminal = fs::File::from(master);
+    std::thread::spawn(move || {
+        let mut buf = vec![0_u8; 1 << 16];
+        while matches!(std::io::Read::read(&mut terminal, &mut buf), Ok(n) if n > 0) {}
+    });
+    let out = Command::new(env!("CARGO_BIN_EXE_andromeda"))
+        .arg("--socket")
+        .arg(source.dir.path().join("none.sock"))
+        .args(["--lang", "en", "state", "export", "-"])
+        .env("ANDROMEDA_CONFIG", &source.config)
+        .env("ANDROMEDA_TEST_RESCUE_AS_ROOT", "1")
+        .stdin(Stdio::null())
+        .stdout(slave)
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("refusing to write archive contents to a terminal"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(source.paths.kernel_lock()).unwrap(),
+        "4242\n",
+        "the lock was taken"
     );
 }

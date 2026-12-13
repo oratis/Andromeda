@@ -1665,6 +1665,9 @@ fn state(message: &StateMsg) -> String {
         StateMsg::OutputInVolume { path } => {
             format!("{path} is on the state volume itself; write the export elsewhere")
         }
+        StateMsg::StdoutTerminal => {
+            "refusing to write archive contents to a terminal: give a path, or redirect stdout".to_owned()
+        }
         StateMsg::StdoutJson => "--json cannot go with `-`: the archive itself goes to stdout".to_owned(),
         StateMsg::ArchiveMissing { path } => format!("{path} does not exist"),
         StateMsg::Exported { generations, current, audit, sessions, workspace } => format!(
@@ -1731,6 +1734,9 @@ fn state(message: &StateMsg) -> String {
         StateMsg::Prompt => "Type `import` to go on: ".to_owned(),
         StateMsg::NeedsYes => {
             "importing needs a confirmation: run it on a terminal, or give --yes".to_owned()
+        }
+        StateMsg::NeedsYesStdin => {
+            "with the archive on stdin there is no terminal to ask on: add --yes".to_owned()
         }
         StateMsg::Cancelled => "not imported; the staged copy was removed".to_owned(),
         StateMsg::Imported { current } => format!(

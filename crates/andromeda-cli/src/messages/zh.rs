@@ -1451,6 +1451,9 @@ fn state(message: &StateMsg) -> String {
         StateMsg::OutputInVolume { path } => {
             format!("{path} 在状态卷上；请把导出写到别处")
         }
+        StateMsg::StdoutTerminal => {
+            "拒绝把导出包的内容写到终端：请给一个路径，或把 stdout 重定向".to_owned()
+        }
         StateMsg::StdoutJson => "--json 不能与 `-` 同用：导出包本身写到 stdout".to_owned(),
         StateMsg::ArchiveMissing { path } => format!("{path} 不存在"),
         StateMsg::Exported {
@@ -1532,6 +1535,7 @@ fn state(message: &StateMsg) -> String {
         } => "导入会给这个卷建立状态；它还没有任何状态".to_owned(),
         StateMsg::Prompt => "输入 `import` 继续：".to_owned(),
         StateMsg::NeedsYes => "导入需要确认：请在终端上运行，或加 --yes".to_owned(),
+        StateMsg::NeedsYesStdin => "导出包来自 stdin 时没有终端可以确认：请加 --yes".to_owned(),
         StateMsg::Cancelled => "未导入；暂存的副本已删除".to_owned(),
         StateMsg::Imported { current } => format!(
             "已导入。当前代际 {} 已标为“待复核”：它是在另一台机器上批准的",

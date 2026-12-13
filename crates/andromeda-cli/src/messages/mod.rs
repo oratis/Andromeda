@@ -323,6 +323,7 @@ pub(crate) enum StateMsg {
         path: String,
     },
     StdoutJson,
+    StdoutTerminal,
     ArchiveMissing {
         path: String,
     },
@@ -393,6 +394,7 @@ pub(crate) enum StateMsg {
     },
     Prompt,
     NeedsYes,
+    NeedsYesStdin,
     Cancelled,
     Imported {
         current: Option<u64>,
@@ -1873,6 +1875,7 @@ mod tests {
             StateMsg::OutputExists { .. } => "OutputExists",
             StateMsg::OutputInVolume { .. } => "OutputInVolume",
             StateMsg::StdoutJson => "StdoutJson",
+            StateMsg::StdoutTerminal => "StdoutTerminal",
             StateMsg::ArchiveMissing { .. } => "ArchiveMissing",
             StateMsg::Exported { .. } => "Exported",
             StateMsg::LeftOut { .. } => "LeftOut",
@@ -1894,6 +1897,7 @@ mod tests {
             StateMsg::Replaces { .. } => "Replaces",
             StateMsg::Prompt => "Prompt",
             StateMsg::NeedsYes => "NeedsYes",
+            StateMsg::NeedsYesStdin => "NeedsYesStdin",
             StateMsg::Cancelled => "Cancelled",
             StateMsg::Imported { .. } => "Imported",
             StateMsg::AuditArchive { .. } => "AuditArchive",
@@ -1910,6 +1914,7 @@ mod tests {
         "OutputExists",
         "OutputInVolume",
         "StdoutJson",
+        "StdoutTerminal",
         "ArchiveMissing",
         "Exported",
         "LeftOut",
@@ -1931,6 +1936,7 @@ mod tests {
         "Replaces",
         "Prompt",
         "NeedsYes",
+        "NeedsYesStdin",
         "Cancelled",
         "Imported",
         "AuditArchive",
@@ -1964,6 +1970,7 @@ mod tests {
                 path: text("/tmp/t/home/a.tar"),
             },
             StateMsg::StdoutJson,
+            StateMsg::StdoutTerminal,
             StateMsg::ArchiveMissing {
                 path: text("/backup/a.tar"),
             },
@@ -2056,6 +2063,7 @@ mod tests {
             },
             StateMsg::Prompt,
             StateMsg::NeedsYes,
+            StateMsg::NeedsYesStdin,
             StateMsg::Cancelled,
             StateMsg::Imported { current: Some(17) },
             StateMsg::AuditArchive {

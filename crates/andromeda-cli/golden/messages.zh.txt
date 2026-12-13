@@ -416,6 +416,7 @@
 [State::OutputExists] /backup/a.tar 已存在；请给一个新路径（导出从不覆盖文件）
 [State::OutputInVolume] /tmp/t/home/a.tar 在状态卷上；请把导出写到别处
 [State::StdoutJson] --json 不能与 `-` 同用：导出包本身写到 stdout
+[State::StdoutTerminal] 拒绝把导出包的内容写到终端：请给一个路径，或把 stdout 重定向
 [State::ArchiveMissing] /backup/a.tar 不存在
 [State::Exported] 导出：代际 17 个（当前 17）· 审计 48240 条 · LISA 的目录
 [State::Exported] 导出：代际 2 个（当前 无）· 审计日志未包含 · LISA 的目录（含会话） · 工作区
@@ -443,6 +444,7 @@
 [State::Replaces] 导入会给这个卷建立状态；它还没有任何状态
 [State::Prompt] 输入 `import` 继续：
 [State::NeedsYes] 导入需要确认：请在终端上运行，或加 --yes
+[State::NeedsYesStdin] 导出包来自 stdin 时没有终端可以确认：请加 --yes
 [State::Cancelled] 未导入；暂存的副本已删除
 [State::Imported] 已导入。当前代际 17 已标为“待复核”：它是在另一台机器上批准的
 [State::AuditArchive] 导出包里的审计日志单独放在 kernel/audit/imported/5e0c

@@ -416,6 +416,7 @@
 [State::OutputExists] /backup/a.tar exists; give a new path (an export never overwrites a file)
 [State::OutputInVolume] /tmp/t/home/a.tar is on the state volume itself; write the export elsewhere
 [State::StdoutJson] --json cannot go with `-`: the archive itself goes to stdout
+[State::StdoutTerminal] refusing to write archive contents to a terminal: give a path, or redirect stdout
 [State::ArchiveMissing] /backup/a.tar does not exist
 [State::Exported] Exported: 17 generations (current 17) · audit 48240 records · LISA's home
 [State::Exported] Exported: 2 generations (current none) · audit log left out · LISA's home with its sessions · the workspace
@@ -443,6 +444,7 @@
 [State::Replaces] Importing gives this volume its state; it has none yet
 [State::Prompt] Type `import` to go on: 
 [State::NeedsYes] importing needs a confirmation: run it on a terminal, or give --yes
+[State::NeedsYesStdin] with the archive on stdin there is no terminal to ask on: add --yes
 [State::Cancelled] not imported; the staged copy was removed
 [State::Imported] Imported. Generation 17 is current and marked pending review: it was approved on another machine
 [State::AuditArchive] The archive's audit log is kept apart in kernel/audit/imported/5e0c
