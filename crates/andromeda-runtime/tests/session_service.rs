@@ -188,6 +188,9 @@ struct Issuer {
     /// A faulty issuer: `not_after` is ignored, so a re-issue gets the
     /// template's whole lifetime from now.
     ignore_not_after: std::sync::atomic::AtomicBool,
+    /// A faulty issuer: `requested_mode` is ignored, so a re-issue gets the
+    /// template's mode.
+    ignore_requested_mode: std::sync::atomic::AtomicBool,
     /// A resource each new root session also gets from the operator (a
     /// grant a re-issue carries as signed, T03 §4.9.3).
     operator: Option<serde_json::Value>,
@@ -204,6 +207,7 @@ impl Issuer {
             fail_sign: std::sync::atomic::AtomicBool::new(false),
             refuse_reissue: std::sync::atomic::AtomicBool::new(false),
             ignore_not_after: std::sync::atomic::AtomicBool::new(false),
+            ignore_requested_mode: std::sync::atomic::AtomicBool::new(false),
             operator: None,
         })
     }
@@ -237,7 +241,11 @@ impl EnvelopeIssuer for Issuer {
             &req.ctx.rules,
             &EnvelopeRequest {
                 origin: req.origin,
-                requested_mode: req.requested_mode,
+                requested_mode: req.requested_mode.filter(|_| {
+                    !self
+                        .ignore_requested_mode
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                }),
                 posture: &req.ctx.posture,
                 parent,
                 model_routes: &req.ctx.model_routes,
@@ -1072,6 +1080,100 @@ async fn a_closed_log_that_fails_its_chain_when_read_is_set_aside() {
         "{:?}",
         n.taint
     );
+    k.stop().await;
+}
+
+/// #364 review: three more reads of a closed log changed before its close
+/// checkpoint (so found only when read) find it corrupt, never a wrong
+/// answer: an outcome for one of its calls and the executor's lookup of
+/// its allowed `Execute` find no session, and the start's reconciliation of
+/// a share a closed child still held charges the whole share, not what the
+/// changed log says it used. Each read sets its log aside itself.
+#[tokio::test]
+async fn other_reads_of_a_changed_closed_log_find_it_corrupt() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let mut closed = Vec::new();
+    for _ in 0..2 {
+        let id = k.create(SessionOrigin::Interactive).await.unwrap();
+        let call = CallId::new();
+        let d = k
+            .svc
+            .authorize(
+                Principal::Harness,
+                id,
+                request(call, json!([execute(&["test"], "none")])),
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+        k.svc
+            .close(Principal::Harness, id, None, now())
+            .await
+            .unwrap();
+        closed.push((id, call));
+    }
+    let parent = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(parent)).await.unwrap();
+    k.spend(child, 30).await;
+    k.svc
+        .close(Principal::Harness, child, None, now())
+        .await
+        .unwrap();
+    // A share the child held whose release a crash lost.
+    k.usage
+        .allocate_if(
+            vec![Allocation {
+                child,
+                from: AllocatedFrom::Session(parent),
+                usage: tokens(50),
+            }],
+            now(),
+            |_| true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let before = k.view(parent).await.usage.tokens_out;
+    let logs: Vec<PathBuf> = [closed[0].0, closed[1].0, child]
+        .iter()
+        .map(|id| k.dirs.closed_dir(*id).join("events.jsonl"))
+        .collect();
+    k.stop().await;
+    for log in &logs {
+        let text = fs_read(log);
+        std::fs::write(log, text.replacen(r#""prev":"0"#, r#""prev":"1"#, 1)).unwrap();
+    }
+
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    // The start's reconciliation read the child's log: the whole share.
+    assert!(k.dirs.is_corrupt(child));
+    assert_eq!(k.usage.allocations(), vec![]);
+    assert_eq!(k.view(parent).await.usage.tokens_out, before);
+    // An outcome for a call of the first.
+    let (first, call) = closed[0];
+    assert!(!k.dirs.is_corrupt(first));
+    assert!(matches!(
+        k.svc
+            .record_outcome(
+                Principal::Harness,
+                first,
+                report(call, OutcomeStatus::Succeeded),
+                now()
+            )
+            .await,
+        Err(SessionError::NotFound(_))
+    ));
+    assert!(k.dirs.is_corrupt(first));
+    // The executor's lookup of the second's `Execute`.
+    let (second, call) = closed[1];
+    assert!(!k.dirs.is_corrupt(second));
+    assert_eq!(
+        k.svc.authorized_execute(second, call, now()).await.unwrap(),
+        ExecLookup::NotFound
+    );
+    assert!(k.dirs.is_corrupt(second));
     k.stop().await;
 }
 
@@ -5219,6 +5321,66 @@ async fn a_reissue_that_would_end_later_is_refused() {
     let reissued = k.view(id).await;
     assert!(reissued.envelope_current);
     assert_eq!(reissued.envelope.expires_at, before.envelope.expires_at);
+    assert_eq!(resigned(&k, &vol, id).await.len(), 1);
+    k.stop().await;
+}
+
+/// #364 review: a re-issue never loosens the mode. A session asked
+/// `ask_mutating` (the template's mode is `auto`) re-issued by an issuer
+/// that ignores `requested_mode` gets `auto` back: refused, nothing stored,
+/// the old envelope stays; an issuer that honours it re-issues.
+#[tokio::test]
+async fn a_reissue_that_would_loosen_the_mode_is_refused() {
+    use andromeda_core::PermissionMode;
+    let vol = Volume::new();
+    let issuer = Issuer::new(7);
+    let k = vol.run(Arc::clone(&issuer), SessionConfig::default()).await;
+    let id = full(
+        &k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: Some(PermissionMode::AskMutating),
+                    client_ref: None,
+                },
+                now(),
+            )
+            .await
+            .unwrap()
+            .view,
+    )
+    .id;
+    let before = k.view(id).await;
+    assert_eq!(before.envelope.mode, PermissionMode::AskMutating);
+    issuer
+        .ignore_requested_mode
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    k.ctx.change(|s| s.generation = generation(2));
+    let tests = || request(CallId::new(), json!([execute(&["test"], "none")]));
+    let refused = k
+        .svc
+        .authorize(Principal::Harness, id, tests(), hours(1))
+        .await;
+    assert!(
+        matches!(&refused, Err(SessionError::Issue(e)) if e.contains("looser")),
+        "{refused:?}"
+    );
+    let after = k.view(id).await;
+    assert_eq!(after.envelope, before.envelope, "the old envelope stays");
+    assert_eq!(after.calls_total, 0);
+    assert_eq!(resigned(&k, &vol, id).await.len(), 0);
+    issuer
+        .ignore_requested_mode
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // Decided now (the session asks before changes), under a new envelope.
+    k.svc
+        .authorize(Principal::Harness, id, tests(), hours(1))
+        .await
+        .unwrap();
+    let reissued = k.view(id).await;
+    assert!(reissued.envelope_current);
+    assert_eq!(reissued.envelope.mode, PermissionMode::AskMutating);
     assert_eq!(resigned(&k, &vol, id).await.len(), 1);
     k.stop().await;
 }

@@ -28,7 +28,9 @@ use andromeda_runtime::volume::{
 use andromeda_runtime::{AuditEvent, AuditSettings, Durability, SettledBy};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use support::invariants::{self, Expect};
-use support::kernel::{Boot, Kernel, Release, model_usage, now, paths, reach_out, run_tests};
+use support::kernel::{
+    Boot, Kernel, Release, fetch, model_usage, now, paths, reach_out, run_tests,
+};
 
 /// The point the child process runs to, and its directory.
 const POINT: &str = "ANDROMEDA_CRASH_POINT";
@@ -56,6 +58,12 @@ fn boot(scenario: &str) -> Boot {
             at: a_day_on(),
             ..Boot::default()
         },
+        // `Batched` records wait for a `Sync` one: a power cut finds them
+        // unsynced.
+        "U3" => Boot {
+            lazy_sync: true,
+            ..Boot::default()
+        },
         // The new generation was activated before the crash.
         "G1" => Boot {
             generation: 2,
@@ -65,22 +73,43 @@ fn boot(scenario: &str) -> Boot {
     }
 }
 
-fn crash_point(name: &str) -> CrashPoint {
-    match name {
-        "W1" => CrashPoint::W1,
-        "W2" => CrashPoint::W2,
-        "W3" => CrashPoint::W3,
-        "W4" => CrashPoint::W4,
-        "C1" => CrashPoint::C1,
-        "C2" => CrashPoint::C2,
-        "S1" => CrashPoint::S1,
-        "A1" => CrashPoint::A1,
-        "A2" => CrashPoint::A2,
-        "P1" => CrashPoint::P1,
-        "U2" => CrashPoint::U2,
-        "G1" => CrashPoint::G1,
-        other => panic!("no crash point {other}"),
+/// Each crash point's name in the scenarios. No `_`: a point added to
+/// `CrashPoint` does not compile until the suite names it (#353 review).
+fn name(point: CrashPoint) -> &'static str {
+    match point {
+        CrashPoint::W1 => "W1",
+        CrashPoint::W2 => "W2",
+        CrashPoint::W3 => "W3",
+        CrashPoint::W4 => "W4",
+        CrashPoint::C1 => "C1",
+        CrashPoint::C2 => "C2",
+        CrashPoint::S1 => "S1",
+        CrashPoint::A1 => "A1",
+        CrashPoint::A2 => "A2",
+        CrashPoint::P1 => "P1",
+        CrashPoint::U2 => "U2",
+        CrashPoint::G1 => "G1",
     }
+}
+
+fn crash_point(scenario: &str) -> CrashPoint {
+    [
+        CrashPoint::W1,
+        CrashPoint::W2,
+        CrashPoint::W3,
+        CrashPoint::W4,
+        CrashPoint::C1,
+        CrashPoint::C2,
+        CrashPoint::S1,
+        CrashPoint::A1,
+        CrashPoint::A2,
+        CrashPoint::P1,
+        CrashPoint::U2,
+        CrashPoint::G1,
+    ]
+    .into_iter()
+    .find(|point| name(*point) == scenario)
+    .unwrap_or_else(|| panic!("no crash point {scenario}"))
 }
 
 fn web(reference: &str) -> TaintInput {
@@ -92,8 +121,10 @@ fn web(reference: &str) -> TaintInput {
 }
 
 /// A root and its subagent, each with a `Batched` allow and a `Sync`
-/// question (or refusal), the subagent tainted (up to the root), and a
-/// model request reserved and settled on the root. Returns the two.
+/// question (or refusal), a charged `Sync` allow on the root (so I4's
+/// charge half has a charge to find, #353 review), the subagent tainted (up
+/// to the root), and a model request reserved and settled on the root.
+/// Returns the two.
 async fn workload(k: &Kernel, expect: &mut Expect) -> [SessionId; 2] {
     let root = k.create(SessionOrigin::Interactive).await;
     let child = k.create(SessionOrigin::Subagent { parent: root }).await;
@@ -115,6 +146,14 @@ async fn workload(k: &Kernel, expect: &mut Expect) -> [SessionId; 2] {
         assert_ne!(asked.effect, Effect::Allow, "{:?}", asked.reasons);
         expect.answered(id, &asked);
     }
+    let fetched = k
+        .svc
+        .authorize(Principal::Harness, root, fetch(CallId::new()), now())
+        .await
+        .unwrap();
+    assert_eq!(fetched.effect, Effect::Allow, "{:?}", fetched.reasons);
+    assert!(fetched.risk >= Some(andromeda_core::RiskLevel::L3ExternalSideEffect));
+    expect.answered(root, &fetched);
     k.svc
         .taint(
             Principal::Harness,
@@ -218,6 +257,24 @@ async fn child_process() {
             save(&expect);
             fault::arm(CrashPoint::W2);
             let _ = model_call(&k, root).await;
+        }
+        "U3" => {
+            // Used more than reserved (4096 output tokens): recorded as
+            // exceeding, which must be synced before it is acknowledged.
+            let ticket = model_call(&k, root).await;
+            ticket
+                .settle(model_usage(1, 5000), SettledBy::Gateway, now())
+                .await
+                .unwrap();
+            expect.completed(root, model_usage(1, 5000));
+            save(&expect);
+            // Power is lost while the next (`Batched`) decision is written:
+            // whatever was not synced is gone.
+            fault::arm_power_loss(CrashPoint::W2);
+            let _ = k
+                .svc
+                .authorize(Principal::Harness, root, run_tests(CallId::new()), now())
+                .await;
         }
         "U2" => {
             let ticket = model_call(&k, root).await;
@@ -340,6 +397,7 @@ async fn w1_audit_record_written_session_record_not() {
     let k = Kernel::start(&paths(&dir.path().join("home")), &boot("W1"))
         .await
         .unwrap();
+    invariants::check(&k, &expect).await;
     let root = expect.sessions[0];
     assert_eq!(audited_calls(&k, root), calls_in_log(&k, root) + 1);
     k.stop().await;
@@ -361,6 +419,7 @@ async fn w2_to_w4_written_decisions_survive_unanswered() {
         let k = Kernel::start(&paths(&dir.path().join("home")), &boot(scenario))
             .await
             .unwrap();
+        invariants::check(&k, &expect).await;
         let root = expect.sessions[0];
         assert_eq!(
             audited_calls(&k, root),
@@ -369,8 +428,8 @@ async fn w2_to_w4_written_decisions_survive_unanswered() {
         );
         assert_eq!(
             calls_in_log(&k, root),
-            3,
-            "{scenario}: the third decision is kept"
+            4,
+            "{scenario}: the workload's three and the one cut short are kept"
         );
         k.stop().await;
         recover(scenario, &dir, &mut expect).await.stop().await;
@@ -498,6 +557,22 @@ async fn u2_a_request_never_settled_is_charged_in_full() {
     charged_in_full("U2", CrashPoint::U2).await;
 }
 
+/// U3 (#363 review): a settlement past its reservation is synced before it
+/// is acknowledged, so a power cut after it (every log cut back to its
+/// last synced head, in the next, `Batched` write) keeps it: the restart
+/// charges the real usage, not the bound below it. Were it `Batched`, the
+/// cut would drop it and recovery would charge the 4096-token bound.
+#[tokio::test]
+async fn u3_a_settlement_past_its_bound_survives_a_power_cut() {
+    let (dir, mut expect) = crash("U3", CrashPoint::W2);
+    let k = recover("U3", &dir, &mut expect).await;
+    assert_eq!(
+        k.usage.between(NaiveDate::MIN, NaiveDate::MAX),
+        model_usage(2, 10 + 5000)
+    );
+    k.stop().await;
+}
+
 /// G1: killed after a new generation's envelope was signed, before its
 /// `resigned` record. The restart has the old envelope, which the next
 /// call re-issues, and the session keeps its usage and calls.
@@ -507,6 +582,7 @@ async fn g1_a_reissue_cut_short_is_issued_again() {
     let k = Kernel::start(&paths(&dir.path().join("home")), &boot("G1"))
         .await
         .unwrap();
+    invariants::check(&k, &expect).await;
     let root = expect.sessions[0];
     let before = k.view(root).await;
     assert!(!before.envelope_current);
@@ -518,6 +594,39 @@ async fn g1_a_reissue_cut_short_is_issued_again() {
     assert_eq!(after.envelope.generation, GenerationId::new(2).unwrap());
     assert_eq!(after.calls_total, before.calls_total + 1);
     assert_eq!(after.usage, before.usage);
+    k.stop().await;
+}
+
+/// The I3 check itself (#353 review): `executed` is the one record that
+/// names no audit record. A session record rewritten to `audit_seq` 0
+/// (still JSON, and the chain still holds: no record follows it) is
+/// caught after the restart.
+#[tokio::test]
+async fn i3_catches_a_record_that_names_no_audit_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = paths(&dir.path().join("home"));
+    let k = Kernel::start(&paths, &Boot::default()).await.unwrap();
+    let mut expect = Expect::new(&[CURRENT_VOLUME_VERSION]);
+    let [root, _] = workload(&k, &mut expect).await;
+    invariants::check(&k, &expect).await;
+    let log = k.dirs.open_dir(root).join("events.jsonl");
+    k.stop().await;
+    let text = std::fs::read_to_string(&log).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let last = lines.last_mut().unwrap();
+    let at = last.rfind("\"audit_seq\":").unwrap() + "\"audit_seq\":".len();
+    let digits = last[at..].chars().take_while(char::is_ascii_digit).count();
+    assert_ne!(&last[at..at + digits], "0");
+    last.replace_range(at..at + digits, "0");
+    std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+    let k = Kernel::start(&paths, &Boot::default()).await.unwrap();
+    let found = invariants::violations(&k, &expect).await;
+    assert!(
+        found
+            .iter()
+            .any(|f| f.starts_with("I3:") && f.contains("audit_seq 0")),
+        "{found:?}"
+    );
     k.stop().await;
 }
 

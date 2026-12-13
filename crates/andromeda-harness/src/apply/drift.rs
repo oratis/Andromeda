@@ -299,6 +299,17 @@ impl Want {
     }
 }
 
+/// The paths of `LISA_HOME` that `manifest` tracks, as [`tracked`] sees
+/// them (rescue, F07 §3.8).
+pub(super) fn tracked_paths(
+    manifest: &Manifest,
+    factory_lisa: &Path,
+) -> Result<Vec<String>, ApplyError> {
+    Ok(tracked(manifest, &system_skills(factory_lisa)?)
+        .into_keys()
+        .collect())
+}
+
 fn tracked(manifest: &Manifest, system: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Want> {
     let mut want: BTreeMap<String, Want> = manifest
         .entries

@@ -9,7 +9,7 @@
 //! volume's own crash points (`volume::Faults`), which stop the step in
 //! place.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// The points of T03 §6 that are not the volume's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,11 +48,26 @@ pub enum CrashPoint {
 }
 
 static ARMED: AtomicU8 = AtomicU8::new(0);
+static POWER_LOSS: AtomicBool = AtomicBool::new(false);
 
 /// Abort the process when the code next reaches `point`. Only for a test
 /// child process whose files the parent then recovers.
 pub fn arm(point: CrashPoint) {
     ARMED.store(point as u8, Ordering::SeqCst);
+}
+
+/// [`arm`], as a power loss rather than a kill: at W2 the writer first cuts
+/// every log back to its last synced head (what was written and not synced
+/// is lost, as the page cache is after a power cut), then aborts. A kill
+/// cannot tell synced writes from unsynced ones; this can (T03 §6).
+pub fn arm_power_loss(point: CrashPoint) {
+    POWER_LOSS.store(true, Ordering::SeqCst);
+    arm(point);
+}
+
+/// Whether `point` is armed as a power loss.
+pub(crate) fn power_loss_at(point: CrashPoint) -> bool {
+    POWER_LOSS.load(Ordering::SeqCst) && ARMED.load(Ordering::SeqCst) == point as u8
 }
 
 /// Called at each point (through `crash_point!`).

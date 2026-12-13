@@ -236,6 +236,8 @@ pub struct SessionState {
 它在会话锁内取状态与写者给出的该日志 head，`state.seq ≠ head.seq` 时拒绝写入，所以检查点里的状态与 head 指的是同一条记录（原设计让写者线程写，改为这种绑定，写者不必理解会话状态）。
 只有 `v = 1`、`session` 与 `state.id` 都是本会话、`state.seq = through_seq`、`through_*` 指向日志里以该 seq 与哈希结尾的那一行时才从检查点续放；之后每行必须是下一个 seq 且能折叠进去。
 任何一条不满足（损坏、过时、状态落后或超前、续放出错），都丢弃检查点从头重放。
+检查点与日志不符只是缓存未命中，不是损坏的证据：日志最后一条记录被改，检查点的 `through_hash` 不再对上，载入就丢掉检查点、从头重放，而链看不出这一条
+（后面没有记录给它作哈希）。所以改最后一条记录发现不了，与每个读者、与 `verify_session_logs` 一样（#364 评审）。关闭会话的日志在读取时总是从创世起整条验链（§4.9.1）。
 
 #### 4.3.4 会话状态机
 
@@ -769,6 +771,34 @@ pub enum SessionError {
 `AuditLog::open_offline(home)`、`OfflineAudit::append(ev)`（每条同步 fsync）、`verify`、`quarantine_from(seq)`；`SessionStore::list_offline(home)`。
 `open_offline` 以非阻塞方式取 `kernel/.lock`，取不到（守护进程在运行）即返回 `StoreError::Io`（`WouldBlock`）。T10 rescue 写 `rescue.invoked` 用的就是 `OfflineAudit::append`，链保持连续。
 
+**现状（T03-15，含 #302 评审的修改）**：[`audit_offline.rs`](../../../crates/andromeda-runtime/src/audit_offline.rs)。与上文的出入：锁是单独的守卫 `VolumeLock`，日志在它之下打开：`OfflineAudit::open(&lock, settings, now)`（`Paths` 也从守卫来）；
+取锁失败是 `LockError`（`Held` 带持锁者写下的 PID，`Missing`，`Io`），不是 `StoreError::Io`；会话清单是函数 `audit_offline::list_sessions(paths)`，不是 `SessionStore` 的方法。
+- **锁**：`VolumeLock::take(paths)` 只取一次，持有到守卫释放（T10 §4.8 直接模式持锁直到退出）。rescue 在判断模式时取到它，之后把同一个守卫交给 `OfflineAudit::open`，不再为日志另开一次 `flock`（同一进程里第二次 `flock` 会被自己挡住）。
+  与守护进程启动第 3 步同一把锁（fs4 的 `flock`，非阻塞）：先不跟随链接地打开 `kernel/`，再在这个目录里不跟随链接地打开 `.lock`，必须是普通文件。被占用返回 `Held`，消息说是 andromedad 或另一个 rescue、`state export` 在运行；
+  不存在返回 `Missing`，从不创建（以 root 运行的工具会把它建成 root 的 0600 文件，内核账户的守护进程下次启动第 3 步就打不开，#319）。取到后像守护进程一样写入本进程的 PID（只写进内核账户自己、只有一个名字的文件），守护进程或下一个工具报出的就是真正的持有者，不是上一个守护进程留下、可能已被复用的 PID。
+- **以内核账户操作**：`kernel/` 下的目录都由内核账户控制（00 §3.3），root 在里面按路径操作，就会被它换上的链接引到别处（截断 root 的文件、往 root 的目录里移文件、把 root 的文件交给它）。所以对卷的一切操作都以 `kernel/` 的属主进行，不再事后按路径 `lchown`：
+  `VolumeLock::as_owner(f)` 在调用线程已是该账户时直接运行 `f`；调用线程是 root（rescue）时，在新线程上先降到该账户（setgroups、setresgid、setresuid，只改这一个线程，仅 Linux）再运行 `f`，调用线程仍是 root。
+  `OfflineAudit` 的每次调用都检查当前线程的有效 uid 是 `kernel/` 的属主，否则返回 `PermissionDenied`、不碰任何文件；`kernel/` 属于 root 时（守护进程从不以 root 运行）一律拒绝，先 `rescue fix-perms`。写出的文件因此本来就属于内核账户。rescue 的其他直接模式步骤同样应在 `as_owner` 里做（T10，Track C）。
+  要写 LISA 域文件的步骤（T08-11 的回滚、`reset-routes`、harness/lisa 的出厂重置，#339）用 `as_owner_with_groups(groups, f)`：
+  调用方只传配置的 harness 账户的组。只给内核账户所属的组：它自己的组，或 `/etc/group` 里列出它的组（00 §2.2 的 `lisa`、`andromeda-ws`；#343 评审）。
+  root 的新线程恰好设成这些附加组再降权（降权之后没有能力、回不到 root）；调用线程已是内核账户时不能改组，所列的组它必须已经有。不满足时 `PermissionDenied`、`f` 不运行。
+  组 0 一律不给；`kernel/` 的属组是 0 时 `as_owner` 与它都拒绝（降权后的线程会留着组 0），先 `rescue fix-perms`。
+- **打开**：按启动第 6 步打开审计：先截掉 `anchors.jsonl` 不完整的末行、补完中断的隔离或清理、修复残尾，再按 `settings.on_broken_chain` 处理断裂。修复的结果由 `recovery()`（截掉的残尾，对应 `daemon.started.data.recovered.audit_truncated_bytes`）与 `pruned_leftovers()` 给出：下次启动看到的已是干净的日志，由调用方记下（rescue 记进 `rescue.invoked` 的 `data`）。
+  默认 `refuse` 下链断裂返回 `ChainBroken`，断裂处的字节不动；但上面的崩溃修复这时可能已经做了，不是“不改任何文件”。只读定位用 `audit::verify_all`（不取锁，守护进程运行时也安全），`rescue audit-verify` 用的是它，不是 `open`。
+- **追加**：`append(event, ts)` 与在线写同一份记录（共用 `record_line`），每条同步 fsync，链保持连续；首次追加前删掉 `head.json`，下次启动走到真正的链尾。守护进程之后的启动照常续号。
+- **校验**：`verify()` 即 `verify_all`（只读）。
+- **隔离**：怎么隔离取决于谁能发现断裂（§4.4.3）。
+  - 打开就能发现的（当前段里 `head.json` 之后的部分，没有 `head.json` 时是整段；段交界；`head.json` 记得的记录已不在）：`refuse` 下拿不到句柄。以 `on_broken_chain = "quarantine"` 打开即隔离，隔离锚点先于任何移动写进 `anchors.jsonl`，状态为 `Quarantined { this_start: true }`。
+    断链没有可信的链尾，`rescue.invoked` 写不到隔离之前：按 T10 §4.8 属于“审计写不进去”，要 `--without-audit`（先写 `logs/rescue.log`），隔离后再把 `rescue.invoked` 作为新段的第一条追加。
+  - 只有全量校验发现的（已封存分段内部，当前段里 `head.json` 之前的部分）：`refuse` 下能打开，先追加 `rescue.invoked`，再以 `verify` 报出的 `first_bad_seq` 调 `quarantine_from`。当前段总在被移走之列，刚写的 `rescue.invoked` 随它进 `quarantine/<ts>/`（仍在盘上），隔离后再追加一条记下结果。
+  - `quarantine_from(seq)`（`rescue audit-verify --quarantine`，§10 第 8 条）：从坏记录所在分段起隔离；`seq` 恰是某段首条时连前一段一起（交界两侧都不可信）；
+    写隔离锚点、移入 `audit/quarantine/<ts>/`、在最后一条合格记录之后以不复用的序号开新段，与 `on_broken_chain = "quarantine"` 走同一段代码。`seq` 不在日志里时拒绝、什么都不移。
+  - 两种做法之后，守护进程下次启动都报 `Quarantined { this_start: false }`，姿态带 `audit_chain_broken`，直到全量校验通过。
+- **会话清单**：`list_sessions(paths)` 只读目录名，给出每个会话是打开、关闭还是已作为损坏隔开。
+  测试：`tests/audit_offline.rs`（锁只取一次、日志在它之下打开，被占用时报出持有者写下的 PID，取到后写入自己的 PID；锁文件不存在时拒绝且不创建；`.lock` 或 `kernel/` 是链接、`.lock` 不是普通文件时拒绝；离线追加接续链、守护进程随后启动链完整并续号；
+  残尾修复并报出；打开就能发现的断裂在 `refuse` 下报错且字节不变、以 `quarantine` 打开即隔离；已封存分段内部的断裂先写 `rescue.invoked` 再隔离、跨隔离验链、守护进程随后报 `Quarantined { this_start: false }`；段内与交界处的隔离、不复用序号；会话清单）。
+  以 root 运行时（Linux 容器）所有测试都按 rescue 的方式走：卷属于内核账户（4242:4343），root 取锁，在降权的线程上操作。CI 经 `tests/ci/run-root-tests.sh` 以 root 跑这组测试（#302 评审）。只在 root 下跑的四个：写出的一切归内核账户；root 自己打开日志被拒且不改任何东西，`kernel/` 属于 root 时谁都被拒；当前段换成指向 root 文件的链接时什么都碰不到；`quarantine/` 换成指向 root 目录的链接时什么都移不进去、属主不变。
+
 ### 4.8 HTTP 接口
 
 主体与路径以 [00 §4.3](./00-conventions.md) 为准；中间件（识别主体、403、紧急停止 503、请求体 1 MiB 上限）在 T04。下面只写请求体、响应体和本模块产生的错误。
@@ -924,7 +954,7 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 - **升序的页**：读到末尾时 `next` 给出读过的最后一条（匹配与否都算），带过滤条件的跟随者因此不会反复读同一批不匹配的记录（#226 评审阻塞 2）。
 - **新→旧的游标超过链尾**：`before_seq` 封顶到链尾 + 1，从链尾开始分页；不封顶时扫描窗口落在所有记录之上，整段被当作已扫过而悄悄跳过（#226 复审次要 1）。
 - **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`）。会话服务只有这一步要用：`query` 接受 `Option<&SessionService>`，
-  会话服务还没启动时 harness 得到 503 `storage_unavailable`，其余主体照常作答（Track C 的接线先接 operator）。
+  会话服务还没启动时 harness 得到 503 `storage_unavailable`，其余主体照常作答（`andromedad` 在第 10 步末尾建好会话服务后传入，见下面路由一段）。
   别人的、不存在的、损坏的、读不出的都是同一个 403，不透露会话是否存在（#226 评审次要 3：此前对损坏的会话不经归属检查就放行）；`data` 去掉 `uid`、`peer_pid`。
 - viewer 按 §4.4.4 的白名单（默认拒绝）脱敏。GET 这一半随本项落地，导出与其 CSV 仍随 T03-14。
 - **长轮询**：`AuditLog::wait_after(seq, deadline)` 等到链尾越过 `seq` 或到时，不轮询：写者每写完一批记录就递增一个 `watch` 计数（`Writer::written`），
@@ -965,6 +995,10 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
   `an_export_across_a_quarantine_does_not_claim_to_verify`；`audit_export.rs` 单元测试 `every_formula_lead_is_defused`（六种前导字符）、`the_reading_stops_when_the_receiver_goes`。
   并发导出的个数与客户端不读时的超时尚未设上限（只有 operator、host 能导出），留给 T04 的响应体接线。
 
+**现状（`andromedad` 接线，Track C，[`audit_api.rs`](../../../crates/andromeda-daemon/src/audit_api.rs)）**：两条路由已挂上端点表的两行，分别把调用者的主体与原始查询串、请求体交给上面的
+`audit_wire::query` 与 `audit_export::export`，按 `WireError` 的状态码、错误码、说明与 `details` 回答。导出按块流式输出，某块出错就在那里结束响应体（没有末行，客户端知道导出不完整）。
+查询把 `Booted.session_service.as_ref()` 交给 `audit_wire::query`：会话服务在第 10 步末尾建好，harness 只能读自己创建的会话（别的会话与不带 `session=` 都是同一个 403，测试 `operators_query_and_the_harness_reads_only_its_sessions`）；没有会话服务的内核里只有 harness 被拒（503 `storage_unavailable`），operator、host 与 viewer 照常得到应答。导出不需要会话服务。
+
 ### 4.9 关键流程
 
 #### 4.9.1 启动（T04 第 4、6、9 步）
@@ -991,7 +1025,9 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 再就地改名为 `events.corrupt.jsonl`、删检查点。此后它与启动时被搁置的日志一样：`GET` 返回 `Corrupt` 视图，authorize、关闭、迟到的污点与结果、执行器查询都按不存在处理，
 不再每次读取都答 503 `storage_unavailable`。读取在该会话的 closed 日志锁下进行，两个并发读取只搁置、只审计一次。实现为 `sessions/service.rs` 的 `read_closed`（`get`、关闭已关闭的会话、
 `deny_closed`、迟到的污点与结果、`authorized_execute`、启动时的划拨对账都经它读），`SessionDirs::set_aside_closed` 与 `closed_web_ref`；`harness_owns`（同步、只答是否）与向上传播污点时跳过的已关闭祖先照旧只读，
-读不了即视为不属于 harness、或传播到此为止。测试：`tests/session_service.rs` 的 `a_closed_log_that_fails_its_chain_when_read_is_set_aside`，§6 P3 的卷级测试对关闭的日志断言每次读取都是 `Corrupt`。
+读不了即视为不属于 harness、或传播到此为止。测试：`tests/session_service.rs` 的 `a_closed_log_that_fails_its_chain_when_read_is_set_aside`，
+`other_reads_of_a_changed_closed_log_find_it_corrupt`（#364 评审：对已关闭会话的结果上报、执行器查询与启动时的划拨对账各自读到被改的日志时就地搁置，前两者按不存在作答，对账按整个划拨计入，而不是按被改的日志算出的用量），
+§6 P3 的卷级测试对关闭的日志断言每次读取都是 `Corrupt`。
 
 #### 4.9.2 一次授权
 
@@ -1089,6 +1125,8 @@ LISA 钩子            T04 api            SessionService                    T02 
   `allocation` 为零、`allocated_from` 为空，不写新的 `allocate`。
 - **不延长（T03-12 加固）**：签发器返回的信封若晚于旧信封到期（T04 的签发器没有遵守 `not_after`），`resign` 拒绝它：不写 `resigned`、不写审计、旧信封留在原处，
   本次调用（或 `model_call`）答 `Issue`（500 `internal_error`），不判定；签发器恢复正常后下一次调用照常重签。测试 `a_reissue_that_would_end_later_is_refused`（签发器忽略 `not_after`）。
+- **不放宽模式（#364 评审）**：重签请求的是旧信封的模式，签发器只能让它更严（姿态可以）；返回的模式比旧的宽（`PermissionMode::stricter` 判断，签发器没有遵守 `requested_mode`）时同样拒绝、答 `Issue`，
+  什么都不写、旧信封留在原处。测试 `a_reissue_that_would_loosen_the_mode_is_refused`（`ask_mutating` 的会话、忽略 `requested_mode` 的签发器给回模板的 `auto`）。
 - **失败**：`NoTemplate`、`TooDeep` → 本次 `Deny envelope_stale`（只写审计），会话连同子孙以 `resign_failed` 关闭（`model_call` 同样关闭并拒绝）；
   子代理先调用、而父会话（或更上层）自己的重签被拒时，关闭的是被拒的那个祖先（`resign_failed`），在放开全部会话锁之后关闭，级联到发起调用的子代理（#308 评审：
   原先只拒绝子代理，祖先要等它自己的下一次调用、闲置关闭或到期才关闭，子代理在此之前每次调用都被拒）；
@@ -1141,8 +1179,11 @@ T02 的 `evaluate` 是纯 CPU 计算，在请求所在的工作线程内联执�
 
 | 等级 | 记录 |
 |---|---|
-| `Sync` | `Deny`、`Ask`；风险为 L3 或含 `HarnessChange` 的放行；因批准而放行；`opened`、`tainted`、`resigned`、`closed`；L3、变更类或 `authorized = false` 的结果；账本 `reserve`；其他模块的审计事件默认全部同步 |
-| `Batched` | 风险 ≤ L2 且无批准的放行；其余结果；账本 `settle`；审计事件 `exec.started`、`exec.finished`、`model.request` |
+| `Sync` | `Deny`、`Ask`；风险为 L3 或含 `HarnessChange` 的放行；因批准而放行；`opened`、`tainted`、`resigned`、`closed`；L3、变更类或 `authorized = false` 的结果；账本 `reserve`；账本中超出预留的 `settle`（`exceeded_reservation`）与 `record`（事后计量、没有预留的用量）；其他模块的审计事件默认全部同步 |
+| `Batched` | 风险 ≤ L2 且无批准的放行；其余结果；账本中不超出预留的 `settle`；审计事件 `exec.started`、`exec.finished`、`model.request` |
+
+账本的结算分两种（#363 评审，T03 负责人决定）：不超出预留的结算断电丢了也无妨，恢复按整个上界计入，不会少于实际用量；超出预留的结算丢了，恢复会按上界计入、低于实际用量，
+而账本绝不能少计，所以它与 `record` 一样同步写入，确认之前已落盘。这两种都少见。
 
 **组提交**：写者每轮取一批（≤ 64 条或 256 KiB），按序写入各文件；批内有 `Sync` 项、或最早一条未落盘的 `Batched` 记录已等待 10 ms、或未落盘条数 ≥ 64 时，
 对本批涉及的文件并发执行 `sync_data`（两个辅助线程；同一文件系统日志常把并发的 fdatasync 合成一次提交，**待实测**），然后应答全部 `Sync` 项。
@@ -1220,7 +1261,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
   逐项试过并走遍卷上的文件。
   **局限**：整段替换只认得 T05 扫描器认得的写法，密钥被拆进两个字段或做了 URL 编码时发现不了（T05 扫描器的局限）。v1 `/v1/tasks` 已存的任务记录（计划里的动作与 `env`）
   不在本项范围内，既不脱敏也不迁移。**生产中已生效**（T04-4 第二部分）：`andromedad` 把 `SecretStore::scan` 的适配器 `StoredSecrets`
-  （[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs)）交给会话服务，扫的是 `/v2/secrets` 端点写的同一个实时密钥库；`NoSecrets` 只用于测试。
+  （[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs)）交给会话服务，扫的是 `/v2/secrets` 端点写的同一个实时密钥库，另加内核放在库外的密钥值（`lisa_web_token`，T05 §9 第 8 条，同样的写法）；`NoSecrets` 只用于测试。
   andromeda-daemon 的测试 `the_session_service_scans_with_the_stored_secrets` 锁定这一点（评审 #273）：经端点存下的密钥出现在 `client_ref` 里时创建以 400 拒绝、什么都不写，
   下次启动照旧；生产退回 `NoSecrets` 时它失败。
 - 每条记录一行：serde_json 会转义换行，测试断言序列化结果不含裸 `\n`，杜绝日志注入伪造记录。
@@ -1264,23 +1305,28 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 
 **现状（T03-12 第二部分）**：故障注入走 `andromeda-runtime` 的 `fault-injection` 特性，默认关闭：写者的 `Faults` 与 `Writer::faults()`、`ChainedLog` 的部分写入与同步失败钩子、
 卷的 `Faults`/`Options`/`ensure_volume_with`/`restore_backup_with`，以及 [`fault.rs`](../../../crates/andromeda-runtime/src/fault.rs) 的命名崩溃点，生产构建一个都不编译（`crash_point!` 连条件一起展开为空）。
-本 crate 以开启该特性的 dev-dependency 依赖自身，andromeda-daemon 的测试同样以 dev-dependency 开启，所以 CI 的 `cargo test --workspace` 与 `cargo clippy --all-targets` 照常编译并运行这些测试。
+本 crate 以开启该特性的 dev-dependency 依赖自身，andromeda-daemon 与 andromeda-cli 的测试同样以 dev-dependency 开启（CLI 的 `tests/rescue.rs` 用卷的这些钩子），所以 CI 的 `cargo test --workspace` 与 `cargo clippy --all-targets` 照常编译并运行这些测试；
+CI 另对不带该特性的库跑一遍 `cargo clippy -p andromeda-runtime --lib -- -D warnings`，生产构建的那份也得过 lint。
 [`tests/crash.rs`](../../../crates/andromeda-runtime/tests/crash.rs) 对“崩溃注入（kill）”一行的每个点各有测试：W1–W4、C1、C2、S1、A1、A2、P1、U1、U2、G1 按本表做法由子进程（测试二进制自身，只跑 `child_process`）
-建卷、跑一段工作负载（根会话与子代理各有 `Batched` 放行与 `Sync` 询问、污点上传、一次预留并结算的模型请求）、`fault::arm` 后在点上 `abort()`，父进程确认它死于 SIGABRT 且停在该点，
-再在留下的文件上按 `andromedad` 的启动第 4、6 步重启并检查 I1–I7，然后再判定一次调用并再查一遍；U1 是账本 `reserve` 事务里的 W2。M1–M4 用卷自己的崩溃点（原地停下、不做任何收尾），
+建卷、跑一段工作负载（根会话与子代理各有 `Batched` 放行与 `Sync` 询问，根会话另有一次计费的 `Sync` 放行（列表内主机的 L3 请求，让 I4 的计费一半有东西可查），污点上传、一次预留并结算的模型请求）、`fault::arm` 后在点上 `abort()`，父进程确认它死于 SIGABRT 且停在该点，
+再在留下的文件上按 `andromedad` 的启动第 4、6 步重启：崩溃后的第一个内核就检查 I1–I7（W1、W2–W4、G1 先在它上面做各自的断言），停下再干净地重启、判定一次调用并再查一遍；U1 是账本 `reserve` 事务里的 W2。
+崩溃点名的对应是对 `CrashPoint` 的穷尽匹配（没有 `_`），新增的点不给名字就编译不过。M1–M4 用卷自己的崩溃点（原地停下、不做任何收尾），
 在进程内跑：先以模式 1 使用卷，再由带 1 → 2 迁移的版本启动并停在 prepare 中（暂存后、写首份清单时）、commit 的每次改名前、`VERSION` 写前、`VERSION` 写后与启动补审计 `volume.migrated` 之前，
 断言 `VERSION` 为 1 或 2，同一版本再启动完成迁移、I1–I7 成立、迁移的文件可读且 `volume.migrated` 恰好一条。I1–I7 写成可复用的检查
 [`tests/support/invariants.rs`](../../../crates/andromeda-runtime/tests/support/invariants.rs)（`check`、`violations`，第三部分的属性测试沿用），工作负载在崩溃前记下的 `Expect`（已应答的 `Sync` 判定、已知实际用量的请求、`VERSION` 可取的值）由子进程写进文件：
-I1 两份日志都有该判定（审计里被保留期删掉的除外），I2 `verify_all`，I3 每条会话记录的 `audit_seq` 指向种类、会话与 `call` 都相符的审计记录（锚点以前的除外），I4 会话用量覆盖已应答 `Sync` 判定的会话计费且 `calls_total` 不少于其条数，
+I1 两份日志都有该判定（审计里被保留期删掉的除外），I2 `verify_all`，I3 每条会话记录的 `audit_seq` 指向种类、会话与 `call` 都相符的审计记录（锚点以前的除外；只有 `executed` 没有自己的审计记录，`audit_seq` 为 0，其他记录为 0 即违反，
+`i3_catches_a_record_that_names_no_audit_record` 把一条记录改成 0 后重启，I3 报出），I4 会话用量覆盖已应答 `Sync` 判定的会话计费且 `calls_total` 不少于其条数，
 I5 账本按日总量与按会话用量（减去为子代理持有的划拨）覆盖已完成请求的实际用量，I6 `kernel/` 下无宽于 0600/0700 的项，I7 `VERSION` 为允许值。各点另有自己的断言：W1 只留审计行，W2–W4 写下的判定两边都在，
 C1 临时文件被清掉、C2 后状态与日志一致，S1 关闭被完成（目录移到 `closed/`、划拨归还），A1/A2 链在旧段或空的新段上继续，P1 锚点覆盖的段被删掉，U1/U2 未结算的预留按整个上界计入，G1 重启后仍是旧信封、下一次调用重签且用量不变。
 新增的注入点：W1–W4（写者）、C1/C2（`write_checkpoint`）、S1（`close_one` 移目录前）、A1/A2（写者 `replace`）、P1（`prune` 写锚点后）、U2（`settle_id` 写结算前）、G1（`resign` 写记录前），以及卷的 `crash_before_version`（M3）。
+**限制**：以 `abort()` 杀进程看不到同步的先后：未同步的写入仍在内核的页缓存里，杀掉的进程在 W2、W3、W4 留下的文件逐字节相同，
+三个点只证明“写下的都不丢”，分不出哪份日志已落盘；要分开它们得模拟断电（把每个日志截回写者最后同步的头部）：W2 上有了（`fault::arm_power_loss`，见下面第三部分的 U3），W3、W4 没有。
 “崩溃注入（断电近似）”一行在 `ChainedLog` 层由 T03-3 的截断、补零与翻转测试覆盖，第三部分的 P2、P3 再以随机记录与卷上的日志覆盖。内存里最近 1024 次以前的调用的冷路径扫盘见 §4.7.2。
 
 **现状（T03-12 第三部分）**：属性测试 P1–P7 在 [`tests/properties.rs`](../../../crates/andromeda-runtime/tests/properties.rs)，用 `proptest`（dev-dependency）。每条性质默认 48–256 个用例、固定种子、不写失败文件，
 所以 CI 的 `cargo test --workspace --locked` 照常运行且失败原样重现；`PROPTEST_CASES=<n> PROPTEST_RNG_SEED=<n>` 跑更多、别的用例。P1 与 P2、P3 的卷级测试共用一个随机操作序列：
 建根会话（可为 `ask_mutating`）与子代理，放行、询问、拒绝的调用，重放，批准后重发，结果，污点，预留并结算的模型请求，关闭，过几分钟（或 13 小时）后 `maintain`，新代际，姿态变化，重启。
-- **P1** `p1_the_fold_of_every_log_is_the_state_in_memory`：每一步之后，每个会话日志从创世的折叠等于服务持有的状态（内存里的；被逐出或重启后未载入的取载入结果，即检查点加其后的记录；关闭的取 `load_closed`），
+- **P1** `p1_the_fold_of_every_log_is_the_state_in_memory`（根会话可挂在两个 Web 对话之一的 `client_ref` 下：引用被占时拒绝，否则成为该引用下最后关闭的会话的继任，带它的污点）：每一步之后，每个会话日志从创世的折叠等于服务持有的状态（内存里的；被逐出或重启后未载入的取载入结果，即检查点加其后的记录；关闭的取 `load_closed`），
   折叠与逐条读记录的结果一致（seq、信封、调用数与计费、每个调用的最后判定与其后有无结果、污点来源、关闭原因、确认键及重签保留的键），每个应答都在日志里（放行与询问的判定、污点及其传到的祖先、关闭及级联、记下的结果）。
   内存状态由 `fault-injection` 下的测试钩子 `SessionService::state_in_memory` 读出（不载入、不写）。
 - **P2** `p2_a_chained_log_cut_anywhere_reopens_to_its_prefix`：随机记录的 `ChainedLog` 在任一字节截断，其后可有补零或半条正在写的记录，打开后恰为截断点之前的完整记录、文件截到那里、能继续追加；
@@ -1293,13 +1339,22 @@ C1 临时文件被清掉、C2 后状态与日志一致，S1 关闭被完成（�
   `summary` 为 `null`、无 `prev`、`redacted: true`、只有记录本身的字段；`data` 只含 §4.4.4 白名单的键（测试按本文的表另写一份，不取被测代码的）且值不变，白名单内的键也不被藏掉。
 - **P5** `p5_a_replayed_call_gets_its_decision_and_is_charged_once`：一个会话上随机的调用在批准、逐出、重启、新代际之间重发：已放行的拿回原判定，审计与账本的链头、会话日志与状态都不动；
   其余重新判定，只有此刻放行才计费，且恰为其 `call` 记录的计费；最后每个调用至多一条放行记录，会话用量等于这些记录的计费之和。
-- **P6** `p6_recovered_usage_covers_what_was_used`：两个会话上随机的预留（上界与真实用量）、结算与崩溃（不结算、不 flush；一部分再丢掉账本最后一次同步之后的任意一段，近似断电），
-  每次重启后 I5 成立（账本按会话、按日覆盖真实用量），没有留下未结算的预留，计入的不超过预留上界之和。
+  **限制**：每个用例至多 20 步，重放是一次一个地顺序发出，没有并发的重放（同一调用同时发两次由会话锁串行，本性质不覆盖）。
+- **P6** `p6_recovered_usage_covers_what_was_used`：两个会话上随机的预留（上界与真实用量，真实用量为上界的 0–150%，超过 100% 即超出预留）、结算与崩溃（不结算、不 flush；一部分再丢掉账本最后一次同步之后的任意一段，近似断电；
+  每次预留与每次超出预留的结算都同步，所以截断不越过它们），每次重启后 I5 成立（账本按会话、按日覆盖真实用量），没有留下未结算的预留，计入的不超过每个请求的上界（超出的按真实用量）之和。
+  超出上界却在崩溃前没结算的请求只能按上界计入（账本从没得知更多，即 U2），P6 对它只要求上界。
 - **P7** `p7_a_reissue_keeps_usage_and_confirmations_and_never_extends`：personal 姿态的会话与子代理确认并计费授权（出网授权的每会话一次确认、写文件的模式确认），其间新代际与姿态变化触发重签。
-  跨任一操作，授权的用量（会话里与账本里）不减；重签保留旧信封里每条未过期授权的 ID、授权来源的确认键、同一代际内的规则键与跨代际的模式键，模式不放宽，到期时间不延后；没有重签时确认只增不减。
+  跨任一操作，授权的用量（会话里与账本里）不减；重签保留旧信封里每条未过期授权的 ID、授权来源的确认键、同一代际内的规则键与跨代际的模式键，模式不放宽，到期时间不延后；没有重签时确认只增不减；
+  重签失败（会话以 `resign_failed` 关闭）不再被跳过，而是判为失败。**限制**：每次重签用的是同一套规则，姿态只在 personal 之内变（CPU 上限），没有触发 `approval_grants` 重签，
+  所以 P7 生成的重签从不放宽什么，“不放宽”一半只在不放宽的输入上成立；放宽的规则变化、跨种类的姿态变化与按会话批准的重签由 T02 与 `session_service.rs` 的定向测试覆盖。
 - **变异检查**（改坏代码、见到最小反例、从备份恢复）：折叠跳过 `tainted`（P1）；检查点丢掉 `grant_usage`（P1）；撕裂的尾部不截掉（两条 P2）；启动恢复把尾部撕裂的会话当作不存在（P2 卷级）；
   扫描不查 `prev`（两条 P3）；启动时打开会话的日志只从检查点验链（P3 卷级）；`load_closed` 不验链（P3 卷级）；viewer 白名单按前缀匹配（P4）；已放行的重放重新判定（P5）；
   恢复按 0 结算遗留的预留（P6）；重签不带旧的到期时间、不带 `replaces`（授权换新 ID）、丢掉授权来源的确认键（P7）。
+- **U3**（#363 评审）`u3_a_settlement_past_its_bound_survives_a_power_cut`（`tests/crash.rs`）：超出预留的结算之后断电：`fault::arm_power_loss(W2)` 让写者在下一次（`Batched`）写入的 W2 先把每个日志截回最后一次同步的头部、再中止，
+  于是没同步的写入都没了，断电的近似（`Boot.lazy_sync` 让 `Batched` 记录只随 `Sync` 记录同步）。重启后账本按真实用量计入，不按低于它的上界；把这条结算改回 `Batched` 时它被截掉，I5 报出。
+  这个断电方式目前只在 W2 上有（§6 现状第二部分的限制：W2–W4 只以杀进程测，分不出同步先后）。
+- **P3 与 P7 找到的两处**：关闭会话的日志在关闭检查点以前被改，启动只从那个检查点验链而放过，读取时每次都答 503；重签信任签发器遵守 `not_after`。
+  两处都在 #364（`v0.2/T03-12-hardening`）修了：读取时按损坏搁置（§4.9.1），重签检查到期时间（§4.9.3），P3 的卷级测试在那里收紧为每次读取都答 `Corrupt`。
 
 对应验收门：G-C2（崩溃与故障下可恢复、每次变更有审计）、G-D2（会话与审计中无密钥）、G-S1 间接（审计可见工具越权），以及 02 §10 的授权延迟预算。
 
@@ -1343,6 +1398,8 @@ C1 临时文件被清掉、C2 后状态与日志一致，S1 关闭被完成（�
 4. 子代理污点向上传播到全部祖先是本文的从严选择；T01 只规定了创建时向下继承。
 5. 模型请求输入 token 的上界取请求体字节数，是否对全部服务商成立待 T05 核实；不成立时“不少计”要换别的上界。
 6. 关闭会话的日志保留 7 天：日志里只有摘要与元数据，不含内容，但仍可还原工具使用的时间线。是否需要更短或可配置为 0。
+7. `restore_backup` 没有只校验、不改动的入口，T10 的 `rescue restore-backup` 因此只能在确认与 `rescue.invoked` 之后校验（F07 §4.5 的现状偏差，#326）。
+   建议加 `check_restore(paths, target) -> Result<Plan, MigrationError>`，与 `restore_backup` 做同样的检查。
 
 ## 10. 对共享约定的修改建议
 
