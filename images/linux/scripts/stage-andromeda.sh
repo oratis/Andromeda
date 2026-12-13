@@ -153,9 +153,12 @@ tree "$src/integrations/lisa/plugin" "$libdir/defaults/lisa-plugin"
 skills=$src/integrations/lisa/skills
 entries=$(cd "$skills" && find . -mindepth 1 -maxdepth 1 -print)
 [ -n "$entries" ] || die "$skills: no system skills"
+# One entry per line, never globbed: a name with a space or a `*` is one
+# entry, refused below.
 old_ifs=$IFS
 IFS='
 '
+set -f
 for entry in $entries; do
     IFS=$old_ifs
     name=${entry#./}
@@ -163,11 +166,15 @@ for entry in $entries; do
         andromeda-*) ;;
         *) die "$skills/$name: system skills are folders named andromeda-* (T11 §4.4.5)" ;;
     esac
-    [ -d "$skills/$name" ] && [ ! -L "$skills/$name" ] || die "$skills/$name: a system skill is a folder"
+    if ! { [ -d "$skills/$name" ] && [ ! -L "$skills/$name" ]; }; then
+        die "$skills/$name: a system skill is a folder"
+    fi
     inside=$(cd "$skills/$name" && find . -mindepth 1 -print)
-    [ "$inside" = ./SKILL.md ] && [ -f "$skills/$name/SKILL.md" ] && [ ! -L "$skills/$name/SKILL.md" ] \
-        || die "$skills/$name: a system skill holds exactly one regular SKILL.md, as P3 writes it"
+    if ! { [ "$inside" = ./SKILL.md ] && [ -f "$skills/$name/SKILL.md" ] && [ ! -L "$skills/$name/SKILL.md" ]; }; then
+        die "$skills/$name: a system skill holds exactly one regular SKILL.md, as P3 writes it"
+    fi
 done
+set +f
 IFS=$old_ifs
 tree "$skills" "$libdir/defaults/lisa-plugin/system-skills"
 
