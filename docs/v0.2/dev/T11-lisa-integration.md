@@ -538,7 +538,8 @@ M1 拒绝的原生 spawn 工具在表里写 `execute_program`（程序名为 `gi
 第三方 `mcp__<server>__<t>` 与表里没有的工具，操作名都是 Warden 对工具名的类别（[`gate/warden.rs`](../../../crates/andromeda-cli/src/gate/warden.rs) 移植 `classify.ts` 的 `nameTokens` 与 `categoryFromName`，词表照抄）：`credential`、`purchase`、`delete`、`send`、`publish`，推断不出时为 `write`。于是 T02 的 `human_only`（`purchase`、`credential`）与授权永不覆盖这两种操作的规则，作用在 Warden 认定的那些调用上（#344 评审）。gate 看不到 MCP 工具的 annotations（钩子只带名称与输入）：没有 `readOnlyHint`，名称像只读的工具也是 `write`（Warden 带着提示可能说 `read`）；没有 `destructiveHint`，Warden 会把 `read`/`write` 改成 `delete` 的地方 gate 说 `write`。后者是 gate 唯一不更严的地方，但 T02 对 `ExternalCall` 的 `delete` 与 `write` 处理相同（都要确认，都不是 `human_only`，授权都可覆盖），判定不变。未知工具的服务名带上工具名（`lisa.<工具名>`），一次授权只覆盖这一个工具。移植与 LISA 自己的分类器对同一份 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 比对（每个词表的每个词至少一个名称），词表本身也与 LISA 构建出的 `classify.js` 比对（§6）；`mcp__andromeda__andromeda_exec`
 按 T09 §4.5.1 的公式生成 `Execute`，只认 T09 §4.5.3 的输入（多余的键、`argv` 与 `command` 同时给或都不给、`timeout_seconds` 不在 1–3600、`network`/`env` 类型不对都拒绝）；
 T09 §4.5.1 封闭列表里的其余 `andromeda` 工具为 `Reason`，不在列表里的 `mcp__andromeda__<名>`（例如用户自配的同名服务器）按第三方工具处理。表里 `hook = true` 的工具集合等于 §4.4.2 的 `minimal` 匹配列表（测试锁定）。
-尚未做的（启用 `full` 档之前必须补上，T11-11）：其余工具按行声明带类型的输入白名单，未知键与类型不符一律拒绝；钩子测试改为解析随仓库提供的 `hooks.minimal.json` 的 matcher（含 `mcp__.+`），检查每个 `hook = false` 的行都匹配不上（#120 合并后）。
+尚未做的（启用 `full` 档之前必须补上，T11-11）：其余工具按行声明带类型的输入白名单，未知键与类型不符一律拒绝。
+钩子测试已改为解析随仓库提供的 `hooks.minimal.json` 的 matcher（T11-11）：`pre` 与 `post` 的 matcher 相同，`hook = true` 的行都匹配、`hook = false` 的行都匹配不上，任何 `mcp__<服务器>__<工具>` 都匹配；matcher 不是 `^(名字|…|前缀.+)$` 的形状时测试失败，不会被跳过（`the_shipped_minimal_matcher_hooks_exactly_the_hook_rows`）。
 
 ### 4.7 会话生命周期映射
 

@@ -752,6 +752,77 @@ mod tests {
         assert_eq!(hooked, documented);
     }
 
+    /// The alternatives of a shipped matcher `^(a|b|…|prefix.+)$`: each a
+    /// tool name, or a prefix followed by `.+` (`Err` for any other shape,
+    /// so a matcher this test cannot read fails rather than passes).
+    fn alternatives(matcher: &str) -> Result<Vec<String>, String> {
+        let inner = matcher
+            .strip_prefix("^(")
+            .and_then(|rest| rest.strip_suffix(")$"))
+            .ok_or_else(|| format!("{matcher:?} is not ^(…)$"))?;
+        inner
+            .split('|')
+            .map(|alternative| {
+                let literal = alternative.strip_suffix(".+").unwrap_or(alternative);
+                if literal.is_empty()
+                    || !literal
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                {
+                    return Err(format!("{alternative:?} is not a tool name or a prefix.+"));
+                }
+                Ok(alternative.to_owned())
+            })
+            .collect()
+    }
+
+    /// Whether a tool name matches one of `alternatives`, as the anchored
+    /// regular expression does.
+    fn matched(alternatives: &[String], name: &str) -> bool {
+        alternatives
+            .iter()
+            .any(|alternative| match alternative.strip_suffix(".+") {
+                Some(prefix) => name.len() > prefix.len() && name.starts_with(prefix),
+                None => alternative == name,
+            })
+    }
+
+    /// T11-11: the `minimal` profile the plugin ships
+    /// (`plugin/hooks/hooks.minimal.json`) hooks exactly the rows marked
+    /// `hook = true`, and no `hook = false` row; `pre` and `post` use the
+    /// same matcher, and every MCP tool (`mcp__.+`, Andromeda's own and
+    /// third-party servers alike) is hooked.
+    #[test]
+    fn the_shipped_minimal_matcher_hooks_exactly_the_hook_rows() {
+        let shipped: Value = serde_json::from_str(include_str!(
+            "../../../../integrations/lisa/plugin/hooks/hooks.minimal.json"
+        ))
+        .unwrap();
+        let matcher = |event: &str| {
+            let groups = shipped["hooks"][event].as_array().unwrap();
+            assert_eq!(groups.len(), 1, "{event}: one matcher group");
+            alternatives(groups[0]["matcher"].as_str().unwrap()).unwrap()
+        };
+        let pre = matcher("PreToolUse");
+        assert_eq!(matcher("PostToolUse"), pre);
+        for (name, row) in TABLE.iter() {
+            assert_eq!(matched(&pre, name), row.hook, "{name}: hook = {}", row.hook);
+        }
+        for name in [
+            "mcp__andromeda__andromeda_exec",
+            "mcp__andromeda__repo_digest_v2",
+            "mcp__github__create_issue",
+        ] {
+            assert!(matched(&pre, name), "{name}");
+        }
+        for name in ["mcp__", "mcpx", "bash2", "Bash"] {
+            assert!(!matched(&pre, name), "{name}");
+        }
+        // The reader refuses a shape it does not know.
+        assert!(alternatives("^(bash|.*)$").is_err());
+        assert!(alternatives("bash|task").is_err());
+    }
+
     #[test]
     fn simple_commands_become_argv_and_everything_else_runs_in_bash() {
         for (command, argv) in [
