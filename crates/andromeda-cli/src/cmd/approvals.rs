@@ -570,8 +570,19 @@ fn body_lines(output: Output, item: &Value) -> Vec<String> {
         if !grants.is_empty() && session_offered {
             lines.push(render(ApprovalsMsg::SessionGrants { grants }));
         }
-        if details["confirms_session_grants"] == true {
-            lines.push(render(ApprovalsMsg::ConfirmsGrants));
+        // #254: a list of keys in andromedad's words; [] is "nothing more",
+        // an answer without the list is unknown (ADR 0007).
+        match details["confirms_for_session"].as_array() {
+            Some(keys) if keys.is_empty() => {}
+            Some(keys) => {
+                lines.push(render(ApprovalsMsg::ConfirmsForSession));
+                for key in keys {
+                    lines.push(render(ApprovalsMsg::ConfirmsForSessionKey {
+                        key: key.as_str().map_or_else(|| "?".to_owned(), sanitize_line),
+                    }));
+                }
+            }
+            None => lines.push(render(ApprovalsMsg::ConfirmsForSessionUnknown)),
         }
         // What else the digest binds, so nothing bound goes unseen.
         if let Some(other) = rest(

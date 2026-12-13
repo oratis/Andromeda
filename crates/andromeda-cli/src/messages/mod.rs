@@ -326,8 +326,15 @@ pub(crate) enum ApprovalsMsg {
     SessionGrants {
         grants: Vec<String>,
     },
-    /// Approving confirms the session's grants (F04 §3.3).
-    ConfirmsGrants,
+    /// What approving also confirms for the rest of the session (F04 §3.3,
+    /// `details.confirms_for_session`, #254): the title, then one line per
+    /// key as andromedad words it.
+    ConfirmsForSession,
+    ConfirmsForSessionKey {
+        key: String,
+    },
+    /// The answer does not say (unknown, never "nothing").
+    ConfirmsForSessionUnknown,
     /// The rest of what the digest binds, canonical JSON.
     Binds {
         text: String,
@@ -997,7 +1004,9 @@ mod tests {
                 ApprovalsMsg::Scopes { .. } => "Approvals::Scopes",
                 ApprovalsMsg::Tool { .. } => "Approvals::Tool",
                 ApprovalsMsg::SessionGrants { .. } => "Approvals::SessionGrants",
-                ApprovalsMsg::ConfirmsGrants => "Approvals::ConfirmsGrants",
+                ApprovalsMsg::ConfirmsForSession => "Approvals::ConfirmsForSession",
+                ApprovalsMsg::ConfirmsForSessionKey { .. } => "Approvals::ConfirmsForSessionKey",
+                ApprovalsMsg::ConfirmsForSessionUnknown => "Approvals::ConfirmsForSessionUnknown",
                 ApprovalsMsg::Binds { .. } => "Approvals::Binds",
                 ApprovalsMsg::Digest { .. } => "Approvals::Digest",
                 ApprovalsMsg::AskStats { .. } => "Approvals::AskStats",
@@ -1154,7 +1163,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 120] = [
+    const VARIANTS: [&str; 122] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -1254,7 +1263,9 @@ mod tests {
         "Approvals::Scopes",
         "Approvals::Tool",
         "Approvals::SessionGrants",
-        "Approvals::ConfirmsGrants",
+        "Approvals::ConfirmsForSession",
+        "Approvals::ConfirmsForSessionKey",
+        "Approvals::ConfirmsForSessionUnknown",
         "Approvals::Binds",
         "Approvals::Digest",
         "Approvals::AskStats",
@@ -1583,7 +1594,11 @@ mod tests {
                             .into(),
                     ],
                 },
-                ApprovalsMsg::ConfirmsGrants,
+                ApprovalsMsg::ConfirmsForSession,
+                ApprovalsMsg::ConfirmsForSessionKey {
+                    key: "program /usr/bin/git (rule mode_ask_mutating)".into(),
+                },
+                ApprovalsMsg::ConfirmsForSessionUnknown,
                 ApprovalsMsg::Binds {
                     text: "{\"call\":\"7979a783-3202-4c37-81e0-5504bb5f6051\",\"generation\":17}".into(),
                 },
@@ -2286,7 +2301,10 @@ mod tests {
             // Only names and numbers in both languages.
             let same_in_both = matches!(
                 message,
-                Msg::VersionDaemon { .. } | Msg::WhoamiLine { listener: None, .. }
+                Msg::VersionDaemon { .. }
+                    | Msg::WhoamiLine { listener: None, .. }
+                    // andromedad's own wording of a key, under a translated title.
+                    | Msg::Approvals(ApprovalsMsg::ConfirmsForSessionKey { .. })
             );
             assert!(cjk(&zh) || same_in_both, "untranslated: {zh}");
             assert!(!zh.contains('\n'), "one line: {zh:?}");

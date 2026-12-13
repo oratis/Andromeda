@@ -174,7 +174,9 @@
 [Approvals::Scopes] 可选范围        once | session
 [Approvals::Tool] 工具            bash
 [Approvals::SessionGrants] 选 --scope session 时本会话内还将允许  {"host":{"host":"github.com","match":"exact"},"port":443,"type":"network"}
-[Approvals::ConfirmsGrants] 批准同时确认本会话的授权：之后在这些授权下的调用不再询问。
+[Approvals::ConfirmsForSession] 批准同时为本会话确认下列各项（之后同样的调用不再询问）：
+[Approvals::ConfirmsForSessionKey]   - program /usr/bin/git (rule mode_ask_mutating)
+[Approvals::ConfirmsForSessionUnknown] 批准是否还为本会话确认了别的：未知（andromedad 没有说）
 [Approvals::Binds] 摘要还绑定了    {"call":"7979a783-3202-4c37-81e0-5504bb5f6051","generation":17}
 [Approvals::Digest] 摘要            sha256 9f2c41d7a0e35b1c…b7e1
 [Approvals::AskStats] 本会话最近 60 分钟内被询问 3 次，拒绝 1 次。
