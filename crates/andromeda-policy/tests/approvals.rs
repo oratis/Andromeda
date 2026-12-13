@@ -389,7 +389,14 @@ fn approving_a_once_per_session_ask_confirms_its_grants_for_the_session() {
     let mut f = decided(f, &digest, ApprovalStatus::Approved);
     let v = f.one(net("example.org", Some(443)));
     assert_eq!(v.effect, Effect::Allow);
-    assert_eq!(v.newly_confirmed, [once(100).id]);
+    assert_eq!(
+        v.newly_confirmed,
+        [grant_key(
+            once(100).id,
+            "network_request",
+            "example.org:443"
+        )]
+    );
     // Recorded by the caller, the next call passes without a question.
     f.confirmed.extend(v.newly_confirmed);
     f.approval = None;
@@ -413,7 +420,7 @@ fn approving_a_once_per_session_ask_confirms_its_grants_for_the_session() {
     let f = decided(f, &digest, ApprovalStatus::Approved);
     assert_eq!(
         f.one(write("/workspace/a")).newly_confirmed,
-        [f.env.grants[0].id]
+        [rule_key("mode_ask_mutating", "write_file", "/workspace/a")]
     );
 }
 
