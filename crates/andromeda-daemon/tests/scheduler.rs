@@ -865,9 +865,14 @@ async fn a_reload_runs_the_new_schedules_from_now() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(helper.spawned().len(), 1, "beat no longer runs");
     wait_for("its record", || scheduler.status()[0].last.is_some()).await;
-    let state = load_state(&state_path(&kernel.paths));
-    assert!(state.schedules.contains_key("other"));
-    assert!(!state.schedules.contains_key("beat"));
+    // The record is in memory before its write (`Scheduler::record`): wait
+    // for it on disk, as the other tests do.
+    let on_disk = || load_state(&state_path(&kernel.paths));
+    wait_for("its record on disk", || {
+        on_disk().schedules.contains_key("other")
+    })
+    .await;
+    assert!(!on_disk().schedules.contains_key("beat"));
 
     scheduler.stop(Duration::from_secs(5)).await;
     assert!(

@@ -331,7 +331,7 @@ fn failed(output: Output, exit: u8, message: OpsMsg) -> CliError {
 const ALPHABET: &[u8; 26] = b"ACDEFGHJKMNPQRTUVWXY234679";
 
 /// A fresh confirmation code from `/dev/urandom`, without modulo bias.
-fn code() -> std::io::Result<String> {
+pub(crate) fn code() -> std::io::Result<String> {
     let mut random = std::fs::File::open("/dev/urandom")?;
     let mut code = String::with_capacity(4);
     let mut byte = [0_u8; 1];
