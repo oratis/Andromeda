@@ -767,7 +767,7 @@ pub enum SessionError {
 - **会话清单**：`list_sessions(paths)` 只读目录名，给出每个会话是打开、关闭还是已作为损坏隔开。
   测试：`tests/audit_offline.rs`（锁只取一次、日志在它之下打开，被占用时报出持有者写下的 PID，取到后写入自己的 PID；锁文件不存在时拒绝且不创建；`.lock` 或 `kernel/` 是链接、`.lock` 不是普通文件时拒绝；离线追加接续链、守护进程随后启动链完整并续号；
   残尾修复并报出；打开就能发现的断裂在 `refuse` 下报错且字节不变、以 `quarantine` 打开即隔离；已封存分段内部的断裂先写 `rescue.invoked` 再隔离、跨隔离验链、守护进程随后报 `Quarantined { this_start: false }`；段内与交界处的隔离、不复用序号；会话清单）。
-  以 root 运行时（Linux 容器）所有测试都按 rescue 的方式走：卷属于内核账户（4242:4343），root 取锁，在降权的线程上操作。只在 root 下跑的四个：写出的一切归内核账户；root 自己打开日志被拒且不改任何东西，`kernel/` 属于 root 时谁都被拒；当前段换成指向 root 文件的链接时什么都碰不到；`quarantine/` 换成指向 root 目录的链接时什么都移不进去、属主不变。
+  以 root 运行时（Linux 容器）所有测试都按 rescue 的方式走：卷属于内核账户（4242:4343），root 取锁，在降权的线程上操作。CI 经 `tests/ci/run-root-tests.sh` 以 root 跑这组测试（#302 评审）。只在 root 下跑的四个：写出的一切归内核账户；root 自己打开日志被拒且不改任何东西，`kernel/` 属于 root 时谁都被拒；当前段换成指向 root 文件的链接时什么都碰不到；`quarantine/` 换成指向 root 目录的链接时什么都移不进去、属主不变。
 
 ### 4.8 HTTP 接口
 
