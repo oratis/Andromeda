@@ -420,7 +420,7 @@ pub(super) fn invoked_data(action: &str, invoked: Invoked) -> Value {
 }
 
 /// [`invoked_data`] with more `args` (a restore's `VERSION` and target).
-fn invoked_data_with(action: &str, invoked: Invoked, extra: &Value) -> Value {
+pub(super) fn invoked_data_with(action: &str, invoked: Invoked, extra: &Value) -> Value {
     let mut args = json!({"without_audit": invoked.without_audit});
     if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
         args.extend(extra.clone());

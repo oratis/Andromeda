@@ -1153,6 +1153,40 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::RestoreFailed { code, error } => format!(
             "还原没有完成（{code}）：{error}。被拒绝的还原什么都没改；做到一半停下的，再运行同一条命令即从停下处继续。"
         ),
+        RescueMsg::ResetEmpties { path } => format!("  清空  {path}"),
+        RescueMsg::ResetKeeps { keep_workspace } => format!(
+            "保留：审计、kernel/.lock、VERSION 与 logs/rescue.log{}。下次启动等同首次启动：生成新的内核签名密钥、第 1 代、空的 lisa/，审计链接着原链。",
+            if *keep_workspace { "，以及工作区" } else { "" }
+        ),
+        RescueMsg::ResetPrompt => "输入 factory-reset 删除以上全部（输入别的即取消）：".to_owned(),
+        RescueMsg::ResetHarnessPrompt => {
+            "生成一个内容等于出厂（第 1 代）的新代际？密钥、审计、历史、LISA 的记忆与工作区都保留。[y/N] ".to_owned()
+        }
+        RescueMsg::ResetNeedsYes => "没有终端时，factory-reset 需要 --yes。".to_owned(),
+        RescueMsg::ResetLeft { path, why } => format!("  留下  {path}：{why}"),
+        RescueMsg::ResetDone { removed, left: 0 } => format!("出厂重置完成：删除了 {removed} 项。"),
+        RescueMsg::ResetDone { removed, left } => format!(
+            "出厂重置完成：删除了 {removed} 项，留下 {left} 项（见上；属于状态卷的请手工删除）。"
+        ),
+        RescueMsg::ResetDirectPending { level } => format!(
+            "直接模式下的 factory-reset --level {level} 需要 T08 的离线代际接口，本版还没有：什么都没改。andromedad 运行时可以在线做 --level harness。"
+        ),
+        RescueMsg::ResetOnlineOnlyHarness { level } => {
+            format!("factory-reset --level {level} 只在 andromedad 停止时（直接模式）可用：请先停掉它再运行。")
+        }
+        RescueMsg::ResetHarnessDone {
+            generation: Some(generation),
+        } => format!("第 {generation} 代的内容等于出厂（第 1 代）；andromedad 验证后生效。"),
+        RescueMsg::ResetHarnessDone { generation: None } => {
+            "已生成一个内容等于出厂（第 1 代）的代际；andromedad 验证后生效。".to_owned()
+        }
+        RescueMsg::ResetNeedsLinux => "factory-reset --level all 只在 Linux 上以 root 运行：在别的系统上这里分不出挂载点与目录，挂进来的宿主文件可能被清空（FreeBSD 的做法由 T15 提供）".to_owned(),
+        RescueMsg::ResetRollbackNotServed => {
+            "这个 andromedad 还不提供 POST /v2/generations/rollback（T08-11 的路由）：什么都没改。待直接模式可用后，停掉它再运行 `factory-reset --level harness`。".to_owned()
+        }
+        RescueMsg::ResetKeepIgnored { level } => {
+            format!("--keep-workspace 只对 --level all 有意义；与 --level {level} 同用时忽略。")
+        }
         RescueMsg::SafeModeUnknown => "andromedad 的健康状态没有说是否处于安全模式，所以什么都没改：\
                                        请看 `andromeda rescue status`，或停掉 andromedad，在直接模式下运行 \
                                        `andromeda rescue clear-safe-mode`。"

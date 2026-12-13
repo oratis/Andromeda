@@ -299,6 +299,22 @@
 [Doctor::OfflineStartupFailure] startup  the last start failed: config_invalid: bad toml.
 [Doctor::OfflineCheck] check    andromedad --check exited 78: andromedad.toml: unknown key
 [Doctor::OfflineCheck] check    andromedad --check did not finish
+[Rescue::ResetEmpties]   empty  /srv/andromeda/generations
+[Rescue::ResetKeeps] Kept: the audit log, kernel/.lock, VERSION and logs/rescue.log. The next start is a first start: a new kernel signing key, generation 1, an empty lisa/; the audit chain goes on.
+[Rescue::ResetKeeps] Kept: the audit log, kernel/.lock, VERSION and logs/rescue.log, and the workspace. The next start is a first start: a new kernel signing key, generation 1, an empty lisa/; the audit chain goes on.
+[Rescue::ResetPrompt] Type factory-reset to delete all of this (anything else cancels): 
+[Rescue::ResetHarnessPrompt] Make a new generation with the factory content (generation 1's)? Keys, audit, history, LISA's memory and the workspace stay. [y/N] 
+[Rescue::ResetNeedsYes] Without a terminal, factory-reset needs --yes.
+[Rescue::ResetLeft]   left   /srv/workspace/mnt: another filesystem or a mount point
+[Rescue::ResetDone] Factory reset done: 412 entries removed.
+[Rescue::ResetDone] Factory reset done: 410 entries removed, 1 left (listed above; remove them by hand if they belong to the volume).
+[Rescue::ResetDirectPending] factory-reset --level lisa in direct mode needs T08's offline generation entry points, not in this build yet: nothing was changed. With andromedad running, --level harness works online.
+[Rescue::ResetOnlineOnlyHarness] factory-reset --level all works only with andromedad stopped (direct mode): stop it, then run it again.
+[Rescue::ResetHarnessDone] Generation 18 has the factory content (generation 1's); andromedad verifies and activates it.
+[Rescue::ResetHarnessDone] A generation with the factory content (generation 1's) was made; andromedad verifies and activates it.
+[Rescue::ResetKeepIgnored] --keep-workspace applies only to --level all; ignored with --level harness.
+[Rescue::ResetRollbackNotServed] This andromedad does not serve POST /v2/generations/rollback yet (T08-11's route): nothing was changed. Stop it and run `factory-reset --level harness` in direct mode once that is available.
+[Rescue::ResetNeedsLinux] factory-reset --level all runs as root only on Linux: elsewhere nothing here tells a mount point from a directory, so a host's files mounted in could be emptied (T15 brings FreeBSD's way)
 [Rescue::NeedsRoot] rescue needs root for everything but `andromeda rescue status` (read through andromedad): run it with sudo
 [Rescue::Hung] andromedad (or another rescue) holds the state volume (pid 4242) but andromedad does not answer. Stop it first (restart the container, or `systemctl stop andromedad`), then run rescue again; rescue never works past a running andromedad.
 [Rescue::LockUnreadable] cannot take /srv/andromeda/kernel/.lock: Permission denied (os error 13)
