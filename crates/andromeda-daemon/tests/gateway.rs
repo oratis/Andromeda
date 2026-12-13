@@ -1471,11 +1471,11 @@ async fn lisa_gets_a_harness_credential_for_each_start_and_loses_it_at_the_end()
     kernel.stop("test").await;
 }
 
-/// Through the real proxy behind step 10's listener: LISA's credential
-/// reaches nothing on the loopback (CONNECT and absolute URIs to
-/// `127.0.0.1:7780`, `localhost:7780`, `[::1]:7780` are refused 403:
-/// `deny_host` comes before LISA's list), and once its attempt ends the
-/// same credential is a 407.
+/// Through the real listener and proxy behind step 10: LISA's credential
+/// reaches nothing on the loopback (CONNECT to `127.0.0.1:7780`,
+/// `localhost:7780` and `[::1]:7780`, and an absolute URI to another
+/// loopback service, are refused 403), and once its attempt ends the same
+/// credential is a 407.
 #[tokio::test]
 async fn lisas_credential_reaches_no_loopback_and_is_void_after_its_end() {
     use andromeda_daemon::supervisor::ServiceRequests as _;
@@ -1495,10 +1495,11 @@ async fn lisas_credential_reaches_no_loopback_and_is_void_after_its_end() {
         ("CONNECT 127.0.0.1:7780 HTTP/1.1", "127.0.0.1:7780"),
         ("CONNECT localhost:7780 HTTP/1.1", "localhost:7780"),
         ("CONNECT [::1]:7780 HTTP/1.1", "[::1]:7780"),
-        (
-            "GET http://127.0.0.1:7780/anthropic/v1/models HTTP/1.1",
-            "127.0.0.1:7780",
-        ),
+        // Another loopback service in absolute form (LISA's web, 5757).
+        // The gateway's own origin in absolute form is not here: it is
+        // served as a gateway request (#403), which is how LISA 016c44cf,
+        // ignoring NO_PROXY, reaches its models.
+        ("GET http://127.0.0.1:5757/ HTTP/1.1", "127.0.0.1:5757"),
     ] {
         let reply = exchange(
             addr,
