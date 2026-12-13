@@ -12,11 +12,14 @@
 //!   registration) and materializes it into `plugins/andromeda/` (P3).
 //! - [`launch`]: the built-in `lisa` service's command line and
 //!   environment, and preflight P1 and P5 (T11 §4.2.2–§4.2.4).
+//! - [`schedule`]: the scheduler's `lisa_heartbeat` and `lisa_prompt`
+//!   runs: command line, environment, birth check (T11 §4.3).
 
 pub mod launch;
 pub mod layout;
 pub mod plugin;
 pub mod prepare;
+pub mod schedule;
 
 pub use layout::{
     Account, Category, Classification, Ownership, PathError, Restart, classify, valid_skill_slug,
