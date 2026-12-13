@@ -43,10 +43,16 @@ fn mcp_serve_speaks_json_rpc_on_stdout_and_ends_with_stdin() {
         r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#,
     ]);
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(
-        String::from_utf8_lossy(&output.stderr),
-        "",
-        "nothing but protocol"
+    // No state volume here: the one line `mcp serve` must give when the
+    // `harness` link is missing (no harness tool offered, ADR 0007, T09-7)
+    // is all stderr may hold; anything else is not protocol.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.lines().all(|line| {
+            line.starts_with("andromeda mcp serve: warning: a harness tool is not offered: ")
+                && line.contains("no generation behind the harness link")
+        }),
+        "nothing but protocol: {stderr}"
     );
     let lines: Vec<Value> = String::from_utf8(output.stdout)
         .unwrap()
