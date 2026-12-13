@@ -71,14 +71,24 @@ fn mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// A loopback port nothing listens on now: each kernel's gateway gets its
-/// own (`[listen] gateway` refuses port 0), so tests run in parallel.
+/// A loopback port nothing listens on now, for a kernel's `[listen]
+/// gateway` (which refuses port 0), so tests run in parallel. Taken below
+/// the ephemeral ranges (Linux from 32768, macOS from 49152): a port the
+/// system hands out for `bind(0)` elsewhere in a test (a mock upstream)
+/// is never this one between picking it and the kernel binding it, which
+/// a port picked with `bind(0)` and released could be (#348's CI). Each
+/// process starts at its own offset; within one, no port is given twice.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let offset = std::process::id() % 4000 * 3;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = u16::try_from(20_000 + (offset + n) % 12_000).expect("below 32000");
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 impl Fixture {
@@ -242,6 +252,7 @@ fn assert_failure(
 /// writes `daemon.started`, serves the control socket and, on shutdown,
 /// writes `daemon.stopping`; the next start reuses the same key.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one first start, served, stopped and restarted
 async fn a_first_start_initializes_serves_and_stops_cleanly() {
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
@@ -279,7 +290,7 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(who["principal"], "kernel");
     let (status, health) = get(&socket, "/v2/health").await;
     assert_eq!(status, 200);
-    // No executor service yet (T06-10): never reported as "ok".
+    // Steps not run yet (`PENDING_STEPS`): never reported as "ok".
     assert_eq!(health["status"], "degraded");
     assert_eq!(health["volume_schema"], 1);
     // F06 §3.2 keys this build cannot fill yet are present as null.
@@ -304,9 +315,10 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
 
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
-    // Step 7 records the posture it determined (T07 §4.8). Step 13 ran:
-    // no LISA is installed here, so P1 fails it (`service.exited`), and it
-    // never starts.
+    // Step 8 wrote generation 1, and says so (F07 §4.1, T04 §4.3); step 7
+    // records the posture it determined (T07 §4.8). Step 13 ran: no LISA
+    // is installed here, so P1 fails it (`service.exited`), and it never
+    // starts.
     let lifecycle = || -> Vec<Value> {
         f.audit()
             .into_iter()
@@ -327,16 +339,22 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     let records = lifecycle();
     assert_eq!(
         kinds(&records),
-        ["daemon.started", "posture.determined", "daemon.stopping"]
+        [
+            "daemon.started",
+            "generation.activated",
+            "posture.determined",
+            "daemon.stopping"
+        ]
     );
+    assert_eq!(records[1]["data"]["source"], "factory");
     assert!(!f.kinds().iter().any(|k| k == "service.started"));
     let started = &records[0]["data"];
     assert_eq!(started["volume"]["status"], "initialized");
     assert_eq!(started["signing_key"]["id"], key_id.as_str());
     assert_eq!(started["signing_key"]["generated"], true);
     assert_eq!(started["recovered"]["sessions_recovered"], 0);
-    assert_eq!(records[1]["data"]["trigger"], "startup");
-    assert_eq!(records[2]["data"]["reason"], "signal");
+    assert_eq!(records[2]["data"]["trigger"], "startup");
+    assert_eq!(records[3]["data"]["reason"], "signal");
     assert!(f.failure_file().is_none());
 
     // A restart finds the volume current and keeps the key.
@@ -349,6 +367,7 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
         kinds(&lifecycle()),
         [
             "daemon.started",
+            "generation.activated",
             "posture.determined",
             "daemon.stopping",
             "daemon.started",
@@ -489,8 +508,11 @@ async fn a_failure_after_daemon_started_is_audited() {
     fs::write(&builtin, "schema = 1\n[ceiling]\n").unwrap();
     assert_failure(f.boot().await, 9, "builtin_policy_invalid", 65);
     let audit = f.audit();
-    assert_eq!(f.kinds(), ["daemon.started", "daemon.stopping"]);
-    let data = &audit[1]["data"];
+    assert_eq!(
+        f.kinds(),
+        ["daemon.started", "generation.activated", "daemon.stopping"]
+    );
+    let data = &audit[2]["data"];
     assert_eq!(
         (&data["reason"], &data["step"], &data["code"]),
         (
@@ -835,11 +857,13 @@ async fn step_ten_refuses_what_it_cannot_serve() {
 }
 
 /// Coordinator, 2026-12-06: every row this kernel serves that the table
-/// opens to `viewer` has a viewer redactor; a route mounted without one
-/// fails here (and answers viewer 403 regardless). The read-only listener
-/// is off unless the deployment names it.
+/// opens to `viewer` either has a viewer redactor or answers `viewer` 403
+/// on the read-only listener. A row mounted without one (`/v2/changes`'
+/// reads, T08-7) is refused there, not served; this asks each such row
+/// through the viewer router, so a bypass of the access layer fails here.
+/// The read-only listener is off unless the deployment names it.
 #[tokio::test]
-async fn every_served_viewer_row_has_a_redactor() {
+async fn every_served_viewer_row_is_redacted_or_refused() {
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
     let mounted = kernel.mounted();
@@ -849,11 +873,18 @@ async fn every_served_viewer_row_has_a_redactor() {
         .filter(|e| e.allows(andromeda_core::Principal::Viewer) && !e.viewer_redacted())
         .map(|e| e.path())
         .collect();
-    assert_eq!(
-        bare,
-        Vec::<&str>::new(),
-        "served to viewer without a redactor"
-    );
+    assert!(bare.contains(&"/v2/changes"), "{bare:?}");
+    assert!(bare.contains(&"/v2/changes/{id}"), "{bare:?}");
+    let viewer = kernel.router_on(andromeda_daemon::peer::ListenerKind::Viewer);
+    for path in bare {
+        let path = path.replace("{id}", "7979a783-3202-4c37-81e0-5504bb5f6049");
+        let (status, body) = call(&viewer, f.me + 3, "GET", &path, "").await;
+        assert_eq!(status, 403, "{path}: {body}");
+        assert_eq!(
+            body["message"], "this endpoint has no view for the viewer principal",
+            "{path}"
+        );
+    }
     kernel.stop("test").await;
 }
 

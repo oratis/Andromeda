@@ -41,6 +41,7 @@
     "session": "7979a783-3202-4c37-81e0-5504bb5f6049",
     "title": "add a tool"
   },
+  "restarts": [],
   "state": "awaiting_approval",
   "tainted": true,
   "updated_at": "2026-12-03T15:00:00Z",

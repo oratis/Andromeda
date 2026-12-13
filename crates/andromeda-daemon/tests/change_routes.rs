@@ -1,0 +1,1147 @@
+#![cfg(unix)]
+//! T08-7 part 2a: `/v2/changes` mounted on a booted kernel (T08 §4.5,
+//! §4.6, §4.11): submit through T08-5, T08-6, T08-12 and T02, the
+//! harness's session rule, the limits, the reads, withdraw, apply with no
+//! applier (503, the change untouched), the viewer refused, and the judge
+//! for the three kinds of proposer.
+
+mod support;
+
+use andromeda_core::{ChangeId, GenerationId, Principal, SessionId, SessionOrigin, TaintKind};
+use andromeda_daemon::boot::Booted;
+use andromeda_daemon::change_routes::KernelJudge;
+use andromeda_daemon::changes::{
+    Activated, Applier, ApplyFailure, ApprovedChange, ChangeJudge as _, ChangeState, Effect,
+};
+use andromeda_harness::change::{ChangeRequest, Submitter, propose};
+use andromeda_runtime::sessions::PortFuture;
+use andromeda_runtime::sessions::{CreateSession, KernelContext as _, SessionView, TaintInput};
+use chrono::Utc;
+use serde_json::{Value, json};
+use support::{Fixture, call};
+
+fn b64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A Ring 2 change with nothing to confirm (T02 §4.10 row 9).
+const SCHEDULE: &str = "schedules/beat.toml";
+const BEAT: &str =
+    "schema = 1\nname = \"beat\"\nevery = \"1h\"\n[action]\nkind = \"lisa_heartbeat\"\n";
+/// A Ring 2 change with executable content (row 7: asks).
+const SERVICE: &str = "services/web.toml";
+const WEB: &str = "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
+                   cwd = \"/workspace\"\nprofile = \"desktop\"\n";
+
+fn put(path: &str, content: &str) -> Value {
+    json!({"op": "put", "domain": "andromeda", "path": path, "mode": "0644",
+           "content_b64": b64(content.as_bytes())})
+}
+
+struct Kernel {
+    f: Fixture,
+    booted: Booted,
+    router: axum::Router,
+}
+
+impl Kernel {
+    fn operator(&self) -> u32 {
+        self.f.me + 3
+    }
+
+    fn harness(&self) -> u32 {
+        self.f.me + 1
+    }
+
+    fn generation(&self) -> u64 {
+        self.booted.context.snapshot().generation.get()
+    }
+
+    fn body(&self, session: Option<SessionId>, ops: &[Value]) -> String {
+        let mut b = json!({
+            "base_generation": self.generation(),
+            "title": "a change",
+            "rationale": "asked for",
+            "operations": ops,
+        });
+        if let Some(s) = session {
+            b["session"] = json!(s);
+        }
+        b.to_string()
+    }
+
+    async fn submit(&self, uid: u32, body: &str) -> (u16, Value) {
+        call(&self.router, uid, "POST", "/v2/changes", body).await
+    }
+
+    async fn session(&self) -> SessionId {
+        let sessions = self.booted.session_service.as_ref().unwrap();
+        let created = sessions
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: None,
+                    client_ref: None,
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        match created.view {
+            SessionView::Full(view) => view.id,
+            SessionView::Corrupt { .. } => panic!("corrupt"),
+        }
+    }
+}
+
+async fn kernel() -> Option<Kernel> {
+    let f = Fixture::new()?;
+    pin_posture(&f);
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    Some(Kernel {
+        f,
+        booted: kernel,
+        router,
+    })
+}
+
+/// The posture the kernel decides with, the same on every host (#347
+/// re-review): its kind picks the session template, whose mode is in the
+/// decisions (`mode_ask_mutating`). Left to the host, a Linux runner or a
+/// container is `disposable` (template mode `auto`) and a Mac `personal`
+/// (`ask_mutating`). The override can only tighten, so `personal`
+/// everywhere; without a helper the principals are `degraded` everywhere.
+fn pin_posture(f: &Fixture) {
+    let mut config = std::fs::read_to_string(&f.config).unwrap();
+    config.push_str("[posture]\nforce_kind = \"personal\"\n");
+    std::fs::write(&f.config, config).unwrap();
+}
+
+macro_rules! kernel {
+    () => {
+        match kernel().await {
+            Some(k) => k,
+            None => return,
+        }
+    };
+}
+
+/// An operator's change goes through T08-5, T08-6, T08-12 and T02: 201
+/// with the §4.5 object. Ring 2 with nothing to confirm is `approved`
+/// (row 9); executable content asks a person (`awaiting_approval`, with
+/// its item), as the operator is not separate from the harness here (no
+/// posture yet, so not row 3). `change.proposed` is audited.
+#[tokio::test]
+async fn an_operators_change_is_judged_and_recorded() {
+    let k = kernel!();
+    let (status, body) = k
+        .submit(k.operator(), &k.body(None, &[put(SCHEDULE, BEAT)]))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let change = &body["change"];
+    assert_eq!(change["state"], "approved", "{body}");
+    assert_eq!(change["proposer"], "operator");
+    assert_eq!(change["tainted"], false);
+    assert_eq!(change["validation"]["ok"], true);
+    assert_eq!(change["decision"]["effect"], "allow");
+    assert!(change["digest"].as_str().is_some_and(|d| !d.is_empty()));
+    assert!(change["restarts"].is_array());
+    assert_eq!(change["base_generation"], k.generation());
+
+    let (status, body) = k
+        .submit(k.operator(), &k.body(None, &[put(SERVICE, WEB)]))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let change = &body["change"];
+    assert_eq!(change["state"], "awaiting_approval", "{body}");
+    assert_eq!(change["decision"]["effect"], "ask");
+    let approval = change["decision"]["approval"].as_str().unwrap();
+    let item = k.booted.approvals.get(approval.parse().unwrap()).unwrap();
+    assert_eq!(item.kind, "change");
+    assert!(
+        k.f.kinds()
+            .iter()
+            .filter(|kind| *kind == "change.proposed")
+            .count()
+            >= 2,
+        "{:?}",
+        k.f.kinds()
+    );
+    k.booted.stop("test").await;
+}
+
+/// T08-6's service checks are T04's own (V5, V6): a service may come
+/// after the built-in `lisa`; one after a service that does not exist is
+/// rejected (`reference_invalid`), recorded as such.
+#[tokio::test]
+async fn services_are_checked_as_the_supervisor_reads_them() {
+    let k = kernel!();
+    let after_lisa = format!("{WEB}after = [\"lisa\"]\n");
+    let (status, body) = k
+        .submit(k.operator(), &k.body(None, &[put(SERVICE, &after_lisa)]))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["change"]["validation"]["ok"], true, "{body}");
+    let dangling = format!("{WEB}after = [\"nobody\"]\n");
+    let (status, body) = k
+        .submit(k.operator(), &k.body(None, &[put(SERVICE, &dangling)]))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["change"]["state"], "rejected", "{body}");
+    assert_eq!(body["change"]["validation"]["ok"], false);
+    k.booted.stop("test").await;
+}
+
+/// T08 §4.5: the harness names one of its own open sessions. Another ID
+/// (unknown), a closed session, or none is refused before anything is
+/// staged or recorded; an operator names none.
+#[tokio::test]
+async fn the_harness_names_its_own_open_session() {
+    let k = kernel!();
+    let ops = [put(SCHEDULE, BEAT)];
+    let (status, body) = k
+        .submit(k.harness(), &k.body(Some(SessionId::new()), &ops))
+        .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (403, Some("forbidden")),
+        "{body}"
+    );
+    let (status, body) = k.submit(k.harness(), &k.body(None, &ops)).await;
+    assert_eq!(status, 400, "{body}");
+    let closed = k.session().await;
+    k.booted
+        .session_service
+        .as_ref()
+        .unwrap()
+        .close(Principal::Harness, closed, None, Utc::now())
+        .await
+        .unwrap();
+    let (status, body) = k.submit(k.harness(), &k.body(Some(closed), &ops)).await;
+    assert_eq!(status, 403, "{body}");
+    let own = k.session().await;
+    let (status, body) = k.submit(k.operator(), &k.body(Some(own), &ops)).await;
+    assert_eq!(status, 400, "an operator names no session: {body}");
+    assert!(
+        k.booted.changes.service.list(None).is_empty(),
+        "nothing recorded"
+    );
+
+    let (status, body) = k.submit(k.harness(), &k.body(Some(own), &ops)).await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["change"]["session"], json!(own));
+    assert_eq!(body["change"]["proposer"], "harness");
+    k.booted.stop("test").await;
+}
+
+/// T08 §4.5's limits, each refused with its code: the body over
+/// `change_body_bytes` (400), more than 256 operations, a file over 2 MiB,
+/// a mode other than 0644 or 0755, a path that leaves its domain, a path
+/// twice, an empty title, a long rationale (422 `invalid_change`); both
+/// operations and `rollback_to`, unknown fields (400); a stale base (409).
+#[tokio::test]
+async fn the_limits_are_refused_with_their_codes() {
+    let k = kernel!();
+    let op = k.operator();
+    let many: Vec<Value> = (0..257)
+        .map(|n| put(&format!("schedules/s{n}.toml"), BEAT))
+        .collect();
+    let big = "x".repeat((2 << 20) + 1);
+    let mut cases: Vec<(String, u16, &str)> = vec![
+        (k.body(None, &many), 422, "invalid_change"),
+        (k.body(None, &[put(SCHEDULE, &big)]), 422, "invalid_change"),
+        (
+            k.body(
+                None,
+                &[
+                    json!({"op": "put", "domain": "andromeda", "path": SCHEDULE, "mode": "0600",
+                         "content_b64": b64(BEAT.as_bytes())}),
+                ],
+            ),
+            422,
+            "invalid_change",
+        ),
+        (
+            k.body(None, &[put("schedules/../harness.toml", BEAT)]),
+            422,
+            "invalid_change",
+        ),
+        (
+            k.body(None, &[put(SCHEDULE, BEAT), put(SCHEDULE, BEAT)]),
+            422,
+            "invalid_change",
+        ),
+    ];
+    let mut untitled: Value = serde_json::from_str(&k.body(None, &[put(SCHEDULE, BEAT)])).unwrap();
+    untitled["title"] = json!("");
+    cases.push((untitled.to_string(), 422, "invalid_change"));
+    let mut wordy = untitled.clone();
+    wordy["title"] = json!("t");
+    wordy["rationale"] = json!("r".repeat(2001));
+    cases.push((wordy.to_string(), 422, "invalid_change"));
+    let mut both = untitled.clone();
+    both["title"] = json!("t");
+    both["rollback_to"] = json!(1);
+    cases.push((both.to_string(), 400, "bad_request"));
+    let mut unknown = untitled.clone();
+    unknown["title"] = json!("t");
+    unknown["surprise"] = json!(true);
+    cases.push((unknown.to_string(), 400, "bad_request"));
+    let mut stale = untitled.clone();
+    stale["title"] = json!("t");
+    stale["base_generation"] = json!(k.generation() + 5);
+    cases.push((stale.to_string(), 409, "generation_conflict"));
+    for (body, status, code) in &cases {
+        let (got, answer) = k.submit(op, body).await;
+        assert_eq!(
+            (got, answer["error"].as_str()),
+            (*status, Some(*code)),
+            "{answer}"
+        );
+    }
+    // Over the row's body limit (8 MiB): refused before the handler.
+    let huge = "y".repeat(9 << 20);
+    let (got, answer) = k.submit(op, &k.body(None, &[put(SCHEDULE, &huge)])).await;
+    assert_eq!(got, 400, "{answer}");
+    assert_eq!(answer["details"]["reason"], "body_too_large");
+    assert_eq!(k.booted.changes.service.list(None).len(), 0);
+    k.booted.stop("test").await;
+}
+
+/// The reads: a list of summaries (newest first, `state` and `limit`),
+/// one change, its preview with the decision's `why`; an unknown or
+/// malformed id.
+#[tokio::test]
+async fn the_reads() {
+    let k = kernel!();
+    let session = k.session().await;
+    let (_, first) = k
+        .submit(k.harness(), &k.body(Some(session), &[put(SCHEDULE, BEAT)]))
+        .await;
+    let (_, second) = k
+        .submit(k.operator(), &k.body(None, &[put(SERVICE, WEB)]))
+        .await;
+    let first = first["change"]["id"].as_str().unwrap().to_owned();
+    let second = second["change"]["id"].as_str().unwrap().to_owned();
+
+    let (status, list) = call(&k.router, k.operator(), "GET", "/v2/changes", "").await;
+    assert_eq!(status, 200, "{list}");
+    let ids: Vec<&str> = list["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [second.as_str(), first.as_str()]);
+    assert!(list["changes"][0].get("validation").is_none(), "a summary");
+    let (_, list) = call(
+        &k.router,
+        k.harness(),
+        "GET",
+        "/v2/changes?state=awaiting_approval&limit=1",
+        "",
+    )
+    .await;
+    assert_eq!(list["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(list["changes"][0]["id"], json!(second));
+    for bad in [
+        "/v2/changes?state=nope",
+        "/v2/changes?limit=0",
+        "/v2/changes?limit=501",
+    ] {
+        let (status, _) = call(&k.router, k.operator(), "GET", bad, "").await;
+        assert_eq!(status, 400, "{bad}");
+    }
+
+    let (status, one) = call(
+        &k.router,
+        k.harness(),
+        "GET",
+        &format!("/v2/changes/{second}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{one}");
+    assert_eq!(one["change"]["state"], "awaiting_approval");
+    assert!(one["change"]["restarts"].is_array());
+    let (status, _) = call(
+        &k.router,
+        k.operator(),
+        "GET",
+        &format!("/v2/changes/{}", ChangeId::new()),
+        "",
+    )
+    .await;
+    assert_eq!(status, 404);
+    let (status, _) = call(&k.router, k.operator(), "GET", "/v2/changes/nope", "").await;
+    assert_eq!(status, 400);
+
+    let (status, preview) = call(
+        &k.router,
+        k.operator(),
+        "POST",
+        &format!("/v2/changes/{second}/preview"),
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["requires_confirmation"], true);
+    assert_eq!(preview["why"][0]["code"], "executable_content");
+    assert_eq!(preview["files"][0]["path"], SERVICE);
+
+    k.booted.stop("test").await;
+}
+
+/// Withdraw: the proposing session or an operator; another session of
+/// the harness is refused; a final change is 409.
+#[tokio::test]
+async fn only_the_proposer_or_an_operator_withdraws() {
+    let k = kernel!();
+    let session = k.session().await;
+    let (_, first) = k
+        .submit(k.harness(), &k.body(Some(session), &[put(SCHEDULE, BEAT)]))
+        .await;
+    let (_, second) = k
+        .submit(k.operator(), &k.body(None, &[put(SERVICE, WEB)]))
+        .await;
+    let first = first["change"]["id"].as_str().unwrap().to_owned();
+    let second = second["change"]["id"].as_str().unwrap().to_owned();
+    // The harness cannot withdraw an operator's change.
+    let (status, body) = call(
+        &k.router,
+        k.harness(),
+        "POST",
+        &format!("/v2/changes/{second}/withdraw"),
+        &json!({"session": session}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    // Another open session of the harness is not the proposer.
+    let other = k.session().await;
+    let (status, body) = call(
+        &k.router,
+        k.harness(),
+        "POST",
+        &format!("/v2/changes/{first}/withdraw"),
+        &json!({"session": other}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    let (status, body) = call(
+        &k.router,
+        k.harness(),
+        "POST",
+        &format!("/v2/changes/{first}/withdraw"),
+        &json!({"session": session}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["change"]["state"], "withdrawn");
+    let (status, body) = call(
+        &k.router,
+        k.operator(),
+        "POST",
+        &format!("/v2/changes/{second}/withdraw"),
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["change"]["state"], "withdrawn");
+    assert!(body["change"].get("result").is_some(), "final: a result");
+    let (status, body) = call(
+        &k.router,
+        k.operator(),
+        "POST",
+        &format!("/v2/changes/{second}/withdraw"),
+        "",
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    k.booted.stop("test").await;
+}
+
+/// The coordinator's guard 1: with no production applier, an apply of an
+/// approved change answers 503 and nothing moves: the record is as it
+/// was (not even `applying`), nothing is audited as applied or rolled
+/// back. The harness's apply names its own session.
+#[tokio::test]
+async fn apply_without_an_applier_is_503_and_moves_nothing() {
+    let k = kernel!();
+    let (_, body) = k
+        .submit(k.operator(), &k.body(None, &[put(SCHEDULE, BEAT)]))
+        .await;
+    let id = body["change"]["id"].as_str().unwrap().to_owned();
+    let digest = body["change"]["digest"].as_str().unwrap().to_owned();
+    assert_eq!(body["change"]["state"], "approved");
+    let before = k.booted.changes.service.get(id.parse().unwrap()).unwrap();
+    let kinds_before = k.f.kinds().len();
+
+    let (status, answer) = call(
+        &k.router,
+        k.operator(),
+        "POST",
+        &format!("/v2/changes/{id}/apply"),
+        &json!({"expected_digest": digest}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(answer["error"], "apply_unavailable");
+    assert_eq!(answer["details"]["reason"], "not_wired");
+    let after = k.booted.changes.service.get(id.parse().unwrap()).unwrap();
+    assert_eq!(after, before, "untouched");
+    let kinds = k.f.kinds();
+    assert!(
+        !kinds[kinds_before..]
+            .iter()
+            .any(|kind| kind == "change.applied" || kind == "change.rejected"),
+        "{kinds:?}"
+    );
+
+    // The harness: its own session, or none at all.
+    let (status, _) = call(
+        &k.router,
+        k.harness(),
+        "POST",
+        &format!("/v2/changes/{id}/apply"),
+        &json!({"expected_digest": digest, "session": SessionId::new()}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 403);
+    // Its own open session, but the operator's change: not its to apply.
+    let session = k.session().await;
+    let (status, _) = call(
+        &k.router,
+        k.harness(),
+        "POST",
+        &format!("/v2/changes/{id}/apply"),
+        &json!({"expected_digest": digest, "session": session}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(
+        k.booted.changes.service.get(id.parse().unwrap()).unwrap(),
+        before
+    );
+    k.booted.stop("test").await;
+}
+
+/// No redactor, no viewer: the read rows answer `viewer` 403 on the
+/// read-only listener, whatever the table admits.
+#[tokio::test]
+async fn the_viewer_is_refused() {
+    let k = kernel!();
+    let viewer = k
+        .booted
+        .router_on(andromeda_daemon::peer::ListenerKind::Viewer);
+    for path in [
+        "/v2/changes".to_owned(),
+        format!("/v2/changes/{}", ChangeId::new()),
+    ] {
+        let (status, body) = call(&viewer, k.f.me + 3, "GET", &path, "").await;
+        assert_eq!(status, 403, "{path}: {body}");
+    }
+    k.booted.stop("test").await;
+}
+
+/// T02 through the proposer (T02 §4.10, §4.12): the harness's change is
+/// judged in its session, with the session's taint; an operator's is the
+/// table, untainted; the kernel's own (a drift revert) is the table as
+/// tainted. A harness proposal whose session is not open is denied.
+#[tokio::test]
+async fn the_judge_follows_the_proposer() {
+    let k = kernel!();
+    let sessions = k.booted.session_service.clone().unwrap();
+    let judge = KernelJudge {
+        sessions: sessions.clone(),
+        context: std::sync::Arc::clone(&k.booted.context),
+    };
+    let proposal = |submitter: Submitter, session: Option<SessionId>| {
+        let request: ChangeRequest =
+            serde_json::from_str(&k.body(session, &[put(SCHEDULE, BEAT)])).unwrap();
+        propose(
+            &k.booted.changes.store,
+            &k.booted.changes.layout,
+            &request,
+            submitter,
+        )
+        .unwrap()
+    };
+
+    let session = k.session().await;
+    sessions
+        .taint(
+            Principal::Harness,
+            session,
+            vec![TaintInput {
+                kind: TaintKind::Web,
+                reference: "https://example.com/".into(),
+                call: None,
+            }],
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let harness = judge
+        .judge(
+            ChangeId::new(),
+            &proposal(Submitter::Harness, Some(session)),
+        )
+        .await
+        .unwrap();
+    assert!(harness.tainted, "the session's taint");
+    assert_ne!(harness.taint_sources.len(), 0);
+
+    let operator = judge
+        .judge(ChangeId::new(), &proposal(Submitter::Operator, None))
+        .await
+        .unwrap();
+    assert!(!operator.tainted);
+    assert_eq!(operator.effect, Effect::Allow);
+
+    let system = judge
+        .judge(ChangeId::new(), &proposal(Submitter::System, None))
+        .await
+        .unwrap();
+    assert!(system.tainted, "the kernel's own change counts as tainted");
+
+    sessions
+        .close(Principal::Harness, session, None, Utc::now())
+        .await
+        .unwrap();
+    let closed = judge
+        .judge(
+            ChangeId::new(),
+            &proposal(Submitter::Harness, Some(session)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(closed.effect, Effect::Deny);
+    assert_eq!(closed.reasons[0].code, "session_closed");
+    k.booted.stop("test").await;
+}
+
+/// #347 review: a session the harness did not create (the kernel's, open)
+/// is refused with the very answer an unknown one gets: the 403 does not
+/// tell them apart.
+#[tokio::test]
+async fn a_session_the_harness_did_not_create_is_refused_alike() {
+    let k = kernel!();
+    let sessions = k.booted.session_service.as_ref().unwrap();
+    let created = sessions
+        .create(
+            Principal::Kernel,
+            CreateSession {
+                origin: SessionOrigin::Heartbeat,
+                requested_mode: None,
+                client_ref: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let SessionView::Full(view) = created.view else {
+        panic!("corrupt");
+    };
+    assert!(view.closed.is_none(), "open");
+    let ops = [put(SCHEDULE, BEAT)];
+    let theirs = k.submit(k.harness(), &k.body(Some(view.id), &ops)).await;
+    let unknown = k
+        .submit(k.harness(), &k.body(Some(SessionId::new()), &ops))
+        .await;
+    assert_eq!(theirs.0, 403, "{}", theirs.1);
+    assert_eq!(theirs, unknown);
+    k.booted.stop("test").await;
+}
+
+/// Ring 0 is refused with its own code (00 §4.4): 403 `ring0_immutable`.
+#[tokio::test]
+async fn ring0_is_refused_with_its_code() {
+    let k = kernel!();
+    let op = json!({"op": "put", "domain": "lisa", "path": "config.env", "mode": "0644",
+                    "content_b64": b64(b"A=1\n")});
+    let (status, body) = k.submit(k.operator(), &k.body(None, &[op])).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (403, Some("ring0_immutable")),
+        "{body}"
+    );
+    k.booted.stop("test").await;
+}
+
+/// Activates the change as T08-8 would: the next generation.
+struct Activates;
+
+impl Applier for Activates {
+    fn apply<'a>(
+        &'a self,
+        change: &'a ApprovedChange,
+        _: chrono::DateTime<Utc>,
+    ) -> PortFuture<'a, Result<Activated, ApplyFailure>> {
+        let previous = change.proposal().base_generation;
+        Box::pin(async move {
+            Ok(Activated {
+                generation: GenerationId::new(previous.get() + 1).unwrap(),
+                previous,
+            })
+        })
+    }
+}
+
+/// Guard 1's other half: once an applier is put in the kernel's slot, the
+/// same approved change goes through on the retry (200, `applied`). The
+/// harness applies only what it proposed, in the proposing session
+/// (#347 review NOTE, as for withdraw): another of its sessions, or an
+/// operator's change, is refused.
+#[tokio::test]
+async fn the_retry_goes_through_once_an_applier_is_in() {
+    let k = kernel!();
+    let (_, body) = k
+        .submit(k.operator(), &k.body(None, &[put(SCHEDULE, BEAT)]))
+        .await;
+    assert_eq!(body["change"]["state"], "approved");
+    let id = body["change"]["id"].as_str().unwrap().to_owned();
+    let path = format!("/v2/changes/{id}/apply");
+    let apply = json!({"expected_digest": body["change"]["digest"]}).to_string();
+    let (status, _) = call(&k.router, k.operator(), "POST", &path, &apply).await;
+    assert_eq!(status, 503, "not wired yet");
+
+    k.booted.applier.set(std::sync::Arc::new(Activates));
+    let session = k.session().await;
+    let other_beat = BEAT.replace("beat", "other");
+    let (_, theirs) = k
+        .submit(
+            k.harness(),
+            &k.body(Some(session), &[put("schedules/other.toml", &other_beat)]),
+        )
+        .await;
+    let theirs_path = format!(
+        "/v2/changes/{}/apply",
+        theirs["change"]["id"].as_str().unwrap()
+    );
+    let by = |session: SessionId, digest: &Value| {
+        json!({"expected_digest": digest, "session": session}).to_string()
+    };
+    let other = k.session().await;
+    let (status, answer) = call(
+        &k.router,
+        k.harness(),
+        "POST",
+        &theirs_path,
+        &by(other, &theirs["change"]["digest"]),
+    )
+    .await;
+    assert_eq!(status, 403, "another session of the harness: {answer}");
+    let (status, answer) = call(
+        &k.router,
+        k.harness(),
+        "POST",
+        &path,
+        &by(session, &body["change"]["digest"]),
+    )
+    .await;
+    assert_eq!(status, 403, "the operator's change: {answer}");
+
+    let (status, answer) = call(&k.router, k.operator(), "POST", &path, &apply).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["change"]["state"], "applied");
+    assert_eq!(answer["change"]["result"]["generation"], k.generation() + 1);
+    k.booted.stop("test").await;
+}
+
+fn objects(k: &Kernel) -> usize {
+    fn count(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |d| {
+            d.flatten()
+                .map(|e| {
+                    let p = e.path();
+                    if p.is_dir() { count(&p) } else { 1 }
+                })
+                .sum()
+        })
+    }
+    count(&k.booted.paths.generations_dir().join("objects"))
+}
+
+/// T08 §4.12, §4.14: past 64 waiting changes a new one is refused (429)
+/// before its content is staged: `objects/` does not grow.
+#[tokio::test]
+async fn a_full_queue_stages_nothing() {
+    let k = kernel!();
+    for n in 0..64 {
+        let web = WEB.replace("\"web\"", &format!("\"w{n}\""));
+        let path = format!("services/w{n}.toml");
+        let (status, body) = k
+            .submit(k.operator(), &k.body(None, &[put(&path, &web)]))
+            .await;
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["change"]["state"], "awaiting_approval");
+    }
+    let before = objects(&k);
+    let fresh = put("schedules/new.toml", "schema = 1\n# new content\n");
+    let (status, body) = k.submit(k.operator(), &k.body(None, &[fresh])).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (429, Some("limit_exceeded")),
+        "{body}"
+    );
+    assert_eq!(objects(&k), before, "nothing staged");
+    k.booted.stop("test").await;
+}
+
+/// #347 re-review: a burst of submits at 63 waiting changes stages only
+/// what `admit` lets in. Without one submit at a time, all four pass
+/// `admit`, stage their content, and three are then refused for the full
+/// queue with nothing recorded, so the cap never counts their bytes.
+#[tokio::test]
+async fn a_burst_at_the_limit_stages_only_what_is_admitted() {
+    let k = kernel!();
+    let change = |n: usize| {
+        let web = WEB.replace("\"web\"", &format!("\"w{n}\""));
+        k.body(None, &[put(&format!("services/w{n}.toml"), &web)])
+    };
+    for n in 0..62 {
+        let (status, body) = k.submit(k.operator(), &change(n)).await;
+        assert_eq!(status, 201, "{body}");
+    }
+    // What one change stages.
+    let before = objects(&k);
+    let (status, body) = k.submit(k.operator(), &change(62)).await;
+    assert_eq!(status, 201, "{body}");
+    let one = objects(&k) - before;
+    assert!(one > 0);
+    let before = objects(&k);
+    let b: Vec<String> = (100..104).map(change).collect();
+    let (u, r) = (k.operator(), &k.router);
+    let (a0, a1, a2, a3) = tokio::join!(
+        call(r, u, "POST", "/v2/changes", &b[0]),
+        call(r, u, "POST", "/v2/changes", &b[1]),
+        call(r, u, "POST", "/v2/changes", &b[2]),
+        call(r, u, "POST", "/v2/changes", &b[3]),
+    );
+    let answers = [a0, a1, a2, a3];
+    let created = answers.iter().filter(|(s, _)| *s == 201).count();
+    let refused = answers.iter().filter(|(s, _)| *s == 429).count();
+    assert_eq!((created, refused), (1, 3), "{answers:?}");
+    assert_eq!(
+        objects(&k) - before,
+        one,
+        "only the admitted change is staged"
+    );
+    k.booted.stop("test").await;
+}
+
+/// Every string that is a known value, or a time, by its name.
+fn normalized(v: Value, names: &[(&str, String)]) -> Value {
+    match v {
+        Value::String(s) => {
+            if let Some((name, _)) = names.iter().find(|(_, value)| *value == s) {
+                json!(name)
+            } else if chrono::DateTime::parse_from_rfc3339(&s).is_ok() {
+                json!("<time>")
+            } else {
+                Value::String(s)
+            }
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(|x| normalized(x, names)).collect()),
+        Value::Object(o) => Value::Object(
+            o.into_iter()
+                .map(|(k, x)| (k, normalized(x, names)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn golden(name: &str, value: &Value) {
+    let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
+    if std::env::var_os("ANDROMEDA_UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, serde_json::to_string_pretty(value).unwrap() + "\n").unwrap();
+    }
+    let want: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(value, &want, "{name}");
+}
+
+/// 00 §8: the wire shapes #303 parses are locked: the `change` object
+/// (with `operations`, no content), the list body and its summaries, and
+/// the preview body.
+#[tokio::test]
+async fn the_wire_shapes_are_golden() {
+    let k = kernel!();
+    let session = k.session().await;
+    let (_, submitted) = k
+        .submit(k.harness(), &k.body(Some(session), &[put(SERVICE, WEB)]))
+        .await;
+    let change = &submitted["change"];
+    let id = change["id"].as_str().unwrap().to_owned();
+    let mut names = vec![
+        ("<change>", id.clone()),
+        ("<session>", session.to_string()),
+        ("<digest>", change["digest"].as_str().unwrap().to_owned()),
+        (
+            "<sha256>",
+            change["operations"][0]["sha256"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ),
+    ];
+    if let Some(approval) = change["decision"]["approval"].as_str() {
+        names.push(("<approval>", approval.to_owned()));
+    }
+    golden("change.json", &normalized(submitted.clone(), &names));
+    let (_, list) = call(&k.router, k.operator(), "GET", "/v2/changes", "").await;
+    golden("change_list.json", &normalized(list, &names));
+    let path = format!("/v2/changes/{id}/preview");
+    let (_, preview) = call(&k.router, k.operator(), "POST", &path, "").await;
+    golden("change_preview.json", &normalized(preview, &names));
+    k.booted.stop("test").await;
+}
+
+/// #347 re-review: a submit whose request is dropped while its content is
+/// being staged (the client went away, the connection idled out) runs to
+/// the end in its own task: the change is recorded, so what it staged is
+/// counted, and the staging lock is released only then.
+#[tokio::test]
+async fn a_dropped_submit_still_records_what_it_staged() {
+    let k = kernel!();
+    // About 5.7 MB in three files: staging takes long enough to be cut.
+    let filler = |n: u32| format!("{n} {}\n", "x".repeat(1_900_000));
+    let body = json!({
+        "base_generation": k.generation(),
+        "title": "dropped mid-stage",
+        "rationale": "asked for",
+        "operations": (0..3)
+            .map(|n| put(&format!("ui/panel/part{n}.txt"), &filler(n)))
+            .collect::<Vec<_>>(),
+    })
+    .to_string();
+    let before = objects(&k);
+    let (router, uid) = (k.router.clone(), k.operator());
+    let request =
+        tokio::spawn(async move { call(&router, uid, "POST", "/v2/changes", &body).await });
+    for _ in 0..2000 {
+        if objects(&k) > before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert!(objects(&k) > before, "staging began");
+    request.abort();
+    assert!(
+        request.await.is_err_and(|e| e.is_cancelled()),
+        "dropped before it answered"
+    );
+    let recorded = || {
+        k.booted
+            .changes
+            .service
+            .list(None)
+            .into_iter()
+            .any(|r| r.proposal.title == "dropped mid-stage")
+    };
+    for _ in 0..500 {
+        if recorded() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(recorded(), "what it staged is recorded, and counted");
+    k.booted.stop("test").await;
+}
+
+/// An apply a crash cut short (#345's seam). With `activate`, T08-8's
+/// apply makes the change's generation current; its journal is then
+/// acknowledged (`acknowledged`, as step 8 of a start before a later crash
+/// would have) or left, at `phase`. Either way the applier then reports
+/// `verification_unrecovered` without the generation, which the service
+/// refuses: the record stays `applying`, as after a crash.
+struct CutShort {
+    paths: andromeda_core::Paths,
+    activate: bool,
+    acknowledged: bool,
+    phase: Option<andromeda_harness::apply::Phase>,
+}
+
+impl Applier for CutShort {
+    fn apply<'a>(
+        &'a self,
+        change: &'a ApprovedChange,
+        now: chrono::DateTime<Utc>,
+    ) -> PortFuture<'a, Result<Activated, ApplyFailure>> {
+        use andromeda_harness::apply::{self, ApplyLayout, Groups, JOURNAL, Journal, NoPackages};
+        use std::os::unix::fs::MetadataExt as _;
+        Box::pin(async move {
+            if self.activate {
+                let paths = &self.paths;
+                let store =
+                    andromeda_harness::store::GenerationStore::open(&paths.generations_dir())
+                        .unwrap();
+                let gid = |p: &std::path::Path| std::fs::metadata(p).unwrap().gid();
+                let layout = ApplyLayout::of(
+                    paths,
+                    Groups {
+                        kernel: gid(&paths.kernel_dir()),
+                        harness: gid(&paths.lisa_home()),
+                    },
+                );
+                let id = change.change();
+                apply::apply(
+                    &store,
+                    &layout,
+                    &apply::Request {
+                        change: &id,
+                        proposal: change.proposal(),
+                        expected_digest: change.digest(),
+                        tainted: change.tainted(),
+                        now,
+                    },
+                    &NoPackages,
+                )
+                .unwrap();
+                if self.acknowledged {
+                    apply::acknowledge(&layout, &id).unwrap();
+                } else if let Some(phase) = self.phase {
+                    // Cut short before the switch: the journal says so, and
+                    // the previous generation is still the one in force.
+                    let path = paths.changes_dir().join(id.to_string()).join(JOURNAL);
+                    let mut journal: Journal =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    journal.phase = phase;
+                    std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+                    let lock = store.lock().unwrap();
+                    let previous = change.proposal().base_generation;
+                    store.set_current(&lock, previous).unwrap();
+                    andromeda_harness::view::switch_to(
+                        &store,
+                        &lock,
+                        &andromeda_harness::view::Layout::of(paths),
+                        previous,
+                    )
+                    .unwrap();
+                }
+            }
+            Err(ApplyFailure {
+                code: andromeda_daemon::changes::VERIFICATION_UNRECOVERED.into(),
+                message: "cut short".into(),
+                activated: None,
+            })
+        })
+    }
+}
+
+/// An operator's change left `applying` by `cut`, the kernel stopped, and
+/// the next start: what that start made of the change.
+async fn cut_short(
+    activate: bool,
+    acknowledged: bool,
+    phase: Option<andromeda_harness::apply::Phase>,
+) -> Option<(
+    andromeda_daemon::changes::ChangeRecord,
+    Vec<andromeda_daemon::start_recovery::RecoveredChange>,
+)> {
+    let k = kernel().await?;
+    let paths = k.booted.paths.clone();
+    // `andromeda-init` makes `LISA_HOME` (T11 P2); the fixture does not.
+    std::fs::create_dir_all(paths.lisa_home()).unwrap();
+    let (_, body) = k
+        .submit(k.operator(), &k.body(None, &[put(SCHEDULE, BEAT)]))
+        .await;
+    assert_eq!(body["change"]["state"], "approved", "{body}");
+    let id: ChangeId = body["change"]["id"].as_str().unwrap().parse().unwrap();
+    k.booted.applier.set(std::sync::Arc::new(CutShort {
+        paths,
+        activate,
+        acknowledged,
+        phase,
+    }));
+    let apply = json!({"expected_digest": body["change"]["digest"]}).to_string();
+    let (status, answer) = call(
+        &k.router,
+        k.operator(),
+        "POST",
+        &format!("/v2/changes/{id}/apply"),
+        &apply,
+    )
+    .await;
+    assert_eq!(status, 500, "{answer}");
+    assert_eq!(
+        k.booted.changes.service.get(id).unwrap().state,
+        ChangeState::Applying
+    );
+    let Kernel { f, booted, .. } = k;
+    booted.stop("test").await;
+    let again = f.boot().await.unwrap();
+    let rec = again.changes.service.get(id).unwrap();
+    let recovered = again.recovered_changes.clone();
+    again.stop("test").await;
+    Some((rec, recovered))
+}
+
+/// #345's seam: a change whose generation a crash left current, its
+/// journal already acknowledged (step 8 of an earlier start), is settled
+/// from the store at the next start: `applied`, unverified.
+#[tokio::test]
+async fn a_change_a_crash_left_applying_is_applied_at_the_next_start() {
+    let Some((rec, recovered)) = cut_short(true, true, None).await else {
+        return;
+    };
+    assert_eq!(recovered, [], "no journal: the store says it");
+    assert_eq!(rec.state, ChangeState::Applied);
+    let result = rec.result.unwrap();
+    assert_eq!(
+        (
+            &result["generation"],
+            &result["previous"],
+            &result["verified"]
+        ),
+        (&json!(2), &json!(1), &json!(false))
+    );
+}
+
+/// #345's seam: a change the store names no generation for is not known
+/// to be anything, so it stays `applying` (never back to `approved`: it
+/// could have been activated and would be applied twice, ADR 0007).
+#[tokio::test]
+async fn a_change_the_store_names_nothing_for_stays_applying() {
+    let Some((rec, recovered)) = cut_short(false, false, None).await else {
+        return;
+    };
+    assert_eq!(recovered, []);
+    assert_eq!(rec.state, ChangeState::Applying);
+}
+
+/// #345's seam: step 8's own outcome for a journal cut short before the
+/// switch (undone): the change is `approved` again, for the retry.
+#[tokio::test]
+async fn a_change_cut_short_before_the_switch_is_not_activated() {
+    let Some((rec, recovered)) =
+        cut_short(true, false, Some(andromeda_harness::apply::Phase::Written)).await
+    else {
+        return;
+    };
+    assert_eq!(
+        recovered,
+        [andromeda_daemon::start_recovery::RecoveredChange {
+            change: rec.id,
+            outcome: andromeda_daemon::start_recovery::ChangeOutcome::NotActivated,
+        }]
+    );
+    assert_eq!(rec.state, ChangeState::Approved);
+}
