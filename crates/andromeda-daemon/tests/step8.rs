@@ -1047,7 +1047,7 @@ async fn the_kernel_looks_a_tool_up_by_its_entry() {
         [entry]\ntype = \"command\"\nargv = [\"run.sh\", \"--quiet\"]\n\n[input]\nschema = \"schema/input.json\"\n\n\
         [requires]\nprofile = \"workspace\"\nnetwork = [\"api.example.test\", \".cdn.example.test\"]\n\n\
         [limits]\nwall_seconds = 60\nmemory_bytes = 268435456\noutput_bytes = 1048576\n";
-    apply_ops(
+    let first = apply_ops(
         &paths,
         1,
         &json!([
@@ -1061,7 +1061,8 @@ async fn the_kernel_looks_a_tool_up_by_its_entry() {
     );
     let lookup = andromeda_daemon::executor::KernelTools::new(paths.clone());
     let entry = paths.harness_view().join("tools/hello/run.sh");
-    let found = lookup.tool(&entry).unwrap().unwrap();
+    let found = lookup.tool(&entry, g(2)).unwrap().unwrap();
+    assert_eq!(found.cwd, paths.workspace());
     let mut hosts = found.hosts.clone();
     hosts.sort();
     assert_eq!(hosts, [".cdn.example.test", "api.example.test"]);
@@ -1078,6 +1079,22 @@ async fn the_kernel_looks_a_tool_up_by_its_entry() {
         paths.harness_view().join("tools/hello/schema/input.json"),
         paths.workspace().join("run.sh"),
     ] {
-        assert_eq!(lookup.tool(&other).unwrap(), None, "{}", other.display());
+        assert_eq!(
+            lookup.tool(&other, g(2)).unwrap(),
+            None,
+            "{}",
+            other.display()
+        );
     }
+    apply::acknowledge(&layout(&paths), &first).unwrap();
+    // The generation the execution was authorized in, not the store's
+    // current one (#402 review): generation 3 drops the tool; looked up in
+    // 2 it is still 2's, in 3 it is none.
+    apply_ops(
+        &paths,
+        2,
+        &json!([{"op": "delete", "domain": "andromeda", "path": "tools/hello/tool.toml"}]),
+    );
+    assert_eq!(lookup.tool(&entry, g(2)).unwrap(), Some(found));
+    assert_eq!(lookup.tool(&entry, g(3)).unwrap(), None);
 }

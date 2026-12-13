@@ -336,20 +336,23 @@ impl KernelTools {
 }
 
 impl andromeda_executor::ToolLookup for KernelTools {
+    /// In the generation the execution was authorized in (#402 review:
+    /// the store's current one may already be the next, during its
+    /// verification). Only a program under `harness/tools/` opens the store:
+    /// any other execution (`/usr/bin/git`) is not a tool, without I/O.
     fn tool(
         &self,
         program: &std::path::Path,
+        generation: GenerationId,
     ) -> Result<Option<andromeda_executor::ToolExec>, String> {
+        if !program.starts_with(self.paths.harness_view().join("tools")) {
+            return Ok(None);
+        }
         let store = andromeda_harness::store::GenerationStore::open(&self.paths.generations_dir())
             .map_err(|e| e.to_string())?;
-        let current = store
-            .pointers()
-            .map_err(|e| e.to_string())?
-            .current
-            .ok_or("no current generation")?;
         let layout = andromeda_harness::view::Layout::of(&self.paths);
         let Some(facts) =
-            andromeda_harness::tool_exec::tool_by_program(&store, &layout, current, program)
+            andromeda_harness::tool_exec::tool_by_program(&store, &layout, generation, program)
                 .map_err(|e| e.to_string())?
         else {
             return Ok(None);
@@ -358,6 +361,8 @@ impl andromeda_executor::ToolLookup for KernelTools {
             hosts: facts.network.iter().filter_map(allowlist_entry).collect(),
             sealed_program: facts.sealed_program,
             argv: facts.argv,
+            // T09's tool_call runs a tool in the workspace.
+            cwd: self.paths.workspace(),
         }))
     }
 }
@@ -414,6 +419,9 @@ pub async fn open(parts: Parts<'_>) -> Result<ExecService, String> {
         kernel_uid: parts.accounts.kernel,
         egress: parts.egress,
         tools: Some(Arc::new(KernelTools::new(paths.clone()))),
+        // The system temporary directory: a tool's own run gets a private
+        // HOME there (#402).
+        tool_run_homes: std::env::temp_dir(),
     };
     let profiles = ProfileSet::from_texts(
         profile::builtin::FACTORY,

@@ -574,6 +574,7 @@ async fn world_custom(
         kernel_uid: 950,
         egress: None,
         tools: None,
+        tool_run_homes: std::env::temp_dir(),
     };
     let mut config = config;
     edit(&mut config);
@@ -1010,6 +1011,7 @@ fn config_like(w: &World) -> ExecConfig {
         kernel_uid: 950,
         egress: None,
         tools: None,
+        tool_run_homes: std::env::temp_dir(),
     }
 }
 
@@ -3414,14 +3416,23 @@ struct FakeTools {
     program: String,
     broken: bool,
     asked: std::sync::Mutex<Vec<String>>,
+    /// The generation each lookup named.
+    generations: std::sync::Mutex<Vec<GenerationId>>,
+    /// The working directory a tool's own run uses (the workspace).
+    cwd: std::sync::Mutex<PathBuf>,
 }
 
 impl andromeda_executor::ToolLookup for FakeTools {
-    fn tool(&self, program: &Path) -> Result<Option<andromeda_executor::ToolExec>, String> {
+    fn tool(
+        &self,
+        program: &Path,
+        generation: GenerationId,
+    ) -> Result<Option<andromeda_executor::ToolExec>, String> {
         self.asked
             .lock()
             .unwrap()
             .push(program.to_string_lossy().into_owned());
+        self.generations.lock().unwrap().push(generation);
         if self.broken {
             return Err("tool.toml does not parse".into());
         }
@@ -3432,6 +3443,7 @@ impl andromeda_executor::ToolLookup for FakeTools {
                 // for any program it does not script.
                 sealed_program: PathBuf::from("/home/harness.d/000002/tools/hello/run"),
                 argv: vec!["run".into(), "--quiet".into()],
+                cwd: self.cwd.lock().unwrap().clone(),
             }),
         )
     }
@@ -3475,7 +3487,33 @@ async fn tool_run_with(
     ),
     ExecError,
 > {
+    tool_run_shaped(tools, program, args, origin_operator, need, |_| {}, |_| {})
+        .await
+        .map(|(spawned, grant, _)| (spawned, grant))
+}
+
+/// As [`tool_run_with`]; the tool's working directory is the action's as
+/// built, then `shape` may change the action (its environment, its
+/// working directory) before it is authorized, and `config` the service's.
+/// Also returns the world, still alive.
+async fn tool_run_shaped(
+    tools: Arc<FakeTools>,
+    program: &str,
+    args: &[&str],
+    origin_operator: bool,
+    need: NetworkNeed,
+    shape: impl FnOnce(&mut Action),
+    config: impl FnOnce(&mut ExecConfig) + Send + 'static,
+) -> Result<
+    (
+        andromeda_executor::proto::SpawnRequest,
+        Option<andromeda_executor::egress::EgressGrant>,
+        World,
+    ),
+    ExecError,
+> {
     use andromeda_executor::egress::CredentialTable;
+    let fake = Arc::clone(&tools);
     let table = Arc::new(CredentialTable::default());
     let shared = Arc::clone(&table);
     let lookup: Arc<dyn andromeda_executor::ToolLookup> = tools;
@@ -3485,12 +3523,15 @@ async fn tool_run_with(
             listen: "127.0.0.1:7780".parse().unwrap(),
         });
         c.tools = Some(lookup);
+        config(c);
     })
     .await;
     let mut action = execute(&w, program, args);
-    if let Action::Execute { network, .. } = &mut action {
+    if let Action::Execute { network, cwd, .. } = &mut action {
         *network = need;
+        fake.cwd.lock().unwrap().clone_from(cwd);
     }
+    shape(&mut action);
     let (origin, call) = if origin_operator {
         (ExecOrigin::Operator, None)
     } else {
@@ -3526,7 +3567,7 @@ async fn tool_run_with(
         .await
         .unwrap();
     collect(&mut stream).await;
-    Ok((spawned, grant))
+    Ok((spawned, grant, w))
 }
 
 const ENTRY: &str = "/home/harness/tools/hello/run";
@@ -3536,6 +3577,8 @@ fn fake_tools(broken: bool) -> Arc<FakeTools> {
         program: ENTRY.into(),
         broken,
         asked: std::sync::Mutex::new(Vec::new()),
+        generations: std::sync::Mutex::new(Vec::new()),
+        cwd: std::sync::Mutex::new(PathBuf::new()),
     })
 }
 
@@ -3562,7 +3605,9 @@ async fn a_tools_own_run_gets_its_manifests_hosts_and_runs_its_sealed_file() {
 
 /// Adversarial: the tool's program with other arguments (one more, one
 /// fewer, a different flag) is not the tool's run: the envelope's hosts
-/// only, and the program as authorized. Otherwise any arguments to an
+/// only, and the shared tool home. It still runs the sealed copy (#402
+/// review: any run of the entry, so a generation switch cannot swap the
+/// program under any authorization). Otherwise any arguments to an
 /// interpreter-like entry would carry the tool's hosts.
 #[tokio::test]
 async fn the_tools_program_with_other_arguments_gets_no_tool_hosts() {
@@ -3573,13 +3618,152 @@ async fn the_tools_program_with_other_arguments_gets_no_tool_hosts() {
         &["--loud", "{}"][..],
     ] {
         let (spawned, grant) = tool_run(fake_tools(false), ENTRY, args, false).await;
-        assert_eq!(spawned.program, ENTRY, "{args:?}");
+        assert_eq!(
+            spawned.program, "/home/harness.d/000002/tools/hello/run",
+            "{args:?}"
+        );
         assert_eq!(
             grant,
             Some(EgressGrant::Hosts(vec!["registry.npmjs.org".into()])),
             "{args:?}"
         );
+        assert!(!spawned.env.contains_key("PYTHONNOUSERSITE"), "{args:?}");
     }
+}
+
+/// A change to an action before it is authorized.
+type ActionShape = Box<dyn FnOnce(&mut Action)>;
+
+/// Adversarial (#402 review): the tool's exact program and arguments with
+/// an environment of the caller's (`PYTHONPATH`, `NODE_OPTIONS`: the
+/// caller's code would run inside the tool), or another working
+/// directory, is not the tool's run: no manifest hosts, no private home.
+#[tokio::test]
+async fn the_tools_arguments_with_another_env_or_cwd_get_no_tool_hosts() {
+    use andromeda_executor::egress::EgressGrant;
+    let explicit = |name: &str, value: &str| EnvPolicy::Explicit {
+        vars: std::collections::BTreeMap::from([(name.to_owned(), value.to_owned())]),
+    };
+    let shapes: Vec<(&str, ActionShape)> = vec![
+        (
+            "PYTHONPATH",
+            Box::new(move |a: &mut Action| {
+                if let Action::Execute { env, .. } = a {
+                    *env = explicit("PYTHONPATH", "/workspace/x");
+                }
+            }),
+        ),
+        (
+            "NODE_OPTIONS",
+            Box::new(move |a: &mut Action| {
+                if let Action::Execute { env, .. } = a {
+                    *env = explicit("NODE_OPTIONS", "--require /workspace/x.js");
+                }
+            }),
+        ),
+        (
+            "cwd",
+            Box::new(|a: &mut Action| {
+                if let Action::Execute { cwd, .. } = a {
+                    cwd.push("elsewhere");
+                }
+            }),
+        ),
+    ];
+    for (what, shape) in shapes {
+        let (spawned, grant, _w) = tool_run_shaped(
+            fake_tools(false),
+            ENTRY,
+            &["--quiet", "{}"],
+            false,
+            NetworkNeed::Allowlist,
+            shape,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            grant,
+            Some(EgressGrant::Hosts(vec!["registry.npmjs.org".into()])),
+            "{what}"
+        );
+        assert!(!spawned.env.contains_key("PYTHONNOUSERSITE"), "{what}");
+    }
+}
+
+/// A tool's own run (coordinator 2026-12-13, #402): a private, empty HOME
+/// the kernel created (read-only to the tool) and removes when the run
+/// ends; no user site, none of the interpreter variables. And the lookup
+/// names the generation the execution was authorized in. Adversarial,
+/// with a real Python: a module planted in the shared tool home's user site
+/// is not imported under the run's environment.
+#[tokio::test]
+async fn a_tools_own_run_gets_a_private_home_and_no_user_site() {
+    let tools = fake_tools(false);
+    let (spawned, _grant, w) = tool_run_shaped(
+        Arc::clone(&tools),
+        ENTRY,
+        &["--quiet", "{}"],
+        false,
+        NetworkNeed::Allowlist,
+        |_| {},
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let home = PathBuf::from(&spawned.env["HOME"]);
+    assert!(home.starts_with(std::env::temp_dir()), "{home:?}");
+    assert!(
+        home.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("andromeda-tool-home-")
+    );
+    assert!(!home.exists(), "removed when the run ended");
+    assert_eq!(
+        spawned.env.get("PYTHONNOUSERSITE").map(String::as_str),
+        Some("1")
+    );
+    for name in andromeda_executor::service::TOOL_RUN_UNSET {
+        assert!(!spawned.env.contains_key(name), "{name}");
+    }
+    assert!(
+        !spawned.env["PATH"].contains("/ws/.home"),
+        "{}",
+        spawned.env["PATH"]
+    );
+    assert_eq!(*tools.generations.lock().unwrap(), [w.ctx.generation()]);
+
+    // A planted user-site module in the shared tool home is not imported.
+    let shared = w.root.join("ws/.home");
+    let probe = std::process::Command::new("python3")
+        .args(["-c", "import site, sys; print(site.getusersitepackages())"])
+        .env_clear()
+        .env("HOME", &shared)
+        .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+        .output();
+    let Ok(probe) = probe else { return };
+    let site = PathBuf::from(String::from_utf8_lossy(&probe.stdout).trim());
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("andromeda_planted.py"), "PLANTED = True\n").unwrap();
+    let run = |env: &std::collections::BTreeMap<String, String>| {
+        std::process::Command::new("python3")
+            .args(["-c", "import andromeda_planted"])
+            .env_clear()
+            .envs(env)
+            .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+            .current_dir("/")
+            .status()
+            .unwrap()
+            .success()
+    };
+    let mut shared_env = std::collections::BTreeMap::new();
+    shared_env.insert("HOME".to_owned(), shared.display().to_string());
+    assert!(
+        run(&shared_env),
+        "the control: the planted module imports with the shared home"
+    );
+    assert!(!run(&spawned.env), "a tool run does not import it");
 }
 
 /// A manifest that cannot be read refuses the run (fail closed, #402

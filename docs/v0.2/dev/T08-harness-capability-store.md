@@ -199,7 +199,7 @@ timeout_seconds = 10
   `profile` 与 `limits` 照清单，`requires_secrets` 表示 `requires.secrets` 非空；否则返回 `None`。只读这一个工具的 `tool.toml`，不缓存。
 - 只按这一代的清单判断，不信调用里的任何字段。`program` 先按字面规范化（含 `..` 或不是绝对路径即 `None`，不跟随符号链接），再与 `$ANDROMEDA_HOME/harness/tools/<名字>/<argv[0]>` 逐字节比较。
 - T06 给代际工具的 `allowlist` 执行建代理快照时用它：`network` 的主机再受姿态与 Ring 0 约束，不从调用里取；返回 `None`（不是代际工具）时照旧用信封的 `Network` 授权。
-- 实现随 T02-15（守护进程签发信封时已在读这些清单）；读不了清单时返回错误，T06 按失败关闭处理（不发出网凭据）。
+- 实现随 T02-15（守护进程签发信封时已在读这些清单）；读不了清单时返回错误，T06 按失败关闭处理：拒绝这次执行（`tool_unreadable`，既不执行链接路径，也不发凭据）。
 
 #### `packages.toml`
 
@@ -249,7 +249,7 @@ global = true
   这些规则只挡住已知会被包管理器另作解释的写法；T08-10 仍须按包管理器自己构造 argv（名字与版本分开传，加 `--` 等），不能把字符串原样拼进命令。
 - **留给 T08-6**（已在 T08-6 完成，见 §4.7）：档位名是否属于 harness 可用的档位（接缝 `tool_profiles`）；argv 的大小上限（core 的 `MAX_ARGV_BYTES`）；清单数量的上限（`packages.toml` 至多 1024 项，工具、服务、日程各至多 256、64、64 个）。`diff` 按身份建表比较，单文件 2 MiB 的上限也限住了它的规模。
 
-**工具的出网（T02-15 与出网接线第三部分，协调方 2026-12-13）**：[`tool_exec::tool_by_program`](../../../crates/andromeda-harness/src/tool_exec.rs)（#386）已实现并接入。`andromedad` 的 `KernelTools`（[`executor.rs`](../../../crates/andromeda-daemon/src/executor.rs)）对授权的 `allowlist` 执行，以当前代际与执行的程序调用它：是一个暴露的命令工具的入口、参数恰好是 `argv[1..]` 加一个输入参数时，`requires.network` 的主机并入这次执行的出网快照，执行的是该代际封存视图里的入口文件；主机只来自清单，从不来自调用；`deny_host` 与禁止网段照样在前；清单读不了时不发凭据（T06 §4.12.11）。
+**工具的出网（T02-15 与出网接线第三部分，协调方 2026-12-13）**：[`tool_exec::tool_by_program`](../../../crates/andromeda-harness/src/tool_exec.rs)（#386）已实现并接入。`andromedad` 的 `KernelTools`（[`executor.rs`](../../../crates/andromeda-daemon/src/executor.rs)）对授权的执行，以**授权时的代际**与执行的程序调用它：程序是一个暴露的命令工具的入口时，执行的总是该代际封存视图里的入口文件；只有工具自己的运行（参数恰好是 `argv[1..]` 加一个输入参数、环境 `Minimal`、工作目录是工作区）在 `allowlist` 时把 `requires.network` 的主机并入出网快照，并得到私有的空 HOME、没有 user site 与解释器变量；主机只来自清单，从不来自调用；`deny_host` 与禁止网段照样在前；清单读不了时拒绝这次执行（T06 §4.12.11）。这种按工具限定主机是合作式的，不是对同账户代码的边界（T06 §4.12，协调方 2026-12-13）。
 
 ### 4.4 磁盘布局
 

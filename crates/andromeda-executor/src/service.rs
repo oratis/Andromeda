@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use andromeda_core::encoding::{canonical_json, hex};
 use andromeda_core::{
-    Action, CallId, EnvPolicy, ExecLimits, IsolationAttestation, NetworkNeed, Posture, PostureKind,
-    Principal, SessionId,
+    Action, CallId, EnvPolicy, ExecLimits, GenerationId, IsolationAttestation, NetworkNeed,
+    Posture, PostureKind, Principal, SessionId,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -82,6 +82,10 @@ pub struct ExecConfig {
     /// Whether a program is a generation tool's entry, for that tool's own
     /// runs (T06 §4.9.3, T02-15); `None`: no execution is one.
     pub tools: Option<Arc<dyn ToolLookup>>,
+    /// Where a tool's own run gets its private, empty `HOME` (`/tmp`): a
+    /// directory the kernel creates for the run, read-only to the tool, and
+    /// removes when the run ends (coordinator 2026-12-13, #402).
+    pub tool_run_homes: PathBuf,
 }
 
 /// A generation tool's entry, as its execution needs it (T06 §4.9.3;
@@ -97,10 +101,13 @@ pub struct ToolExec {
     pub sealed_program: PathBuf,
     /// The manifest's `entry.argv` as written (`argv[0]` first).
     pub argv: Vec<String>,
+    /// The working directory a tool's own run uses (the workspace, as T09's
+    /// `tool_call` runs it).
+    pub cwd: PathBuf,
 }
 
-/// Looks a program up among the current generation's exposed command
-/// tools. `andromedad` implements it over T08's `tool_by_program`; the
+/// Looks a program up among a generation's exposed command tools (the one
+/// the execution was authorized in). `andromedad` implements it over T08's `tool_by_program`; the
 /// program is the one the authorized action names, never a host from the
 /// call.
 pub trait ToolLookup: Send + Sync {
@@ -109,7 +116,7 @@ pub trait ToolLookup: Send + Sync {
     /// # Errors
     /// The manifest cannot be read: the run is refused (fail closed:
     /// neither the link path nor a credential).
-    fn tool(&self, program: &Path) -> Result<Option<ToolExec>, String>;
+    fn tool(&self, program: &Path, generation: GenerationId) -> Result<Option<ToolExec>, String>;
 }
 
 impl std::fmt::Debug for dyn ToolLookup {
@@ -119,11 +126,52 @@ impl std::fmt::Debug for dyn ToolLookup {
 }
 
 /// A tool's own run (T09 §4.6, #392): its `argv[1..]`, then the input as
-/// one last argument. Nothing else counts as the tool's run.
-fn tool_args(manifest: &[String], given: &[String]) -> bool {
+/// one last argument; the minimal environment and the workspace as its
+/// working directory, as `tool_call` runs it (#402 review: otherwise any
+/// call could borrow the tool's hosts through `PYTHONPATH` or
+/// `NODE_OPTIONS`). Nothing else counts as the tool's run.
+fn tool_run(tool: &ToolExec, given: &[String], env: &EnvPolicy, cwd: &Path) -> bool {
+    let manifest = &tool.argv;
     !manifest.is_empty()
         && given.len() == manifest.len()
         && given[..manifest.len() - 1] == manifest[1..]
+        && matches!(env, EnvPolicy::Minimal)
+        && cwd == tool.cwd
+}
+
+/// Interpreter variables a tool's own run never gets (coordinator
+/// 2026-12-13, #402): ways for same-account code to run inside it.
+pub const TOOL_RUN_UNSET: [&str; 9] = [
+    "PYTHONPATH",
+    "NODE_PATH",
+    "NODE_OPTIONS",
+    "PERL5LIB",
+    "RUBYLIB",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "BASH_ENV",
+    "ENV",
+];
+
+/// A tool run's private `HOME`: created empty and read-only to the tool
+/// (mode 0555, the kernel's), so nothing planted in the shared tool home
+/// (a user site, `~/.local/bin`) is read; removed when the job ends or is
+/// dropped.
+struct RunHome(PathBuf);
+
+impl RunHome {
+    fn create(parent: &Path, id: ExecId) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let path = parent.join(format!("andromeda-tool-home-{id}"));
+        std::fs::DirBuilder::new().mode(0o555).create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for RunHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
 }
 
 /// Where executions with `allowlist` or `full` get their proxy credential.
@@ -394,6 +442,9 @@ struct Job {
     allow_hosts: Option<usize>,
     /// The terminal's first size, for an execution with one (T06-18).
     tty: Option<PtySize>,
+    /// A tool's own run's private `HOME`, removed with the job.
+    #[expect(dead_code, reason = "held for its Drop: the HOME goes with the job")]
+    run_home: Option<RunHome>,
 }
 
 /// A proxy credential issued by `prepare`; revoked on drop, so a request
@@ -733,105 +784,109 @@ impl ExecService {
         };
 
         // Authorization (§4.12.3) or operator limits (§4.12.2 step 5).
-        let (action, profile_name, limits, network, write_roots, granted, hosts) = match origin {
-            ExecOrigin::Authorized { session, call } => {
-                if request.profile.is_some() {
-                    return Err(ExecError::BadRequest(
-                        "harness executions cannot name a profile".into(),
-                    ));
-                }
-                let stored = match inner.calls.authorized_execute(*session, *call).await? {
-                    CallLookup::Found(stored) => stored,
-                    CallLookup::NotFound => {
-                        return Err(ExecError::NotAuthorized {
-                            why: "call_not_found",
+        let (action, profile_name, limits, network, write_roots, granted, hosts, generation) =
+            match origin {
+                ExecOrigin::Authorized { session, call } => {
+                    if request.profile.is_some() {
+                        return Err(ExecError::BadRequest(
+                            "harness executions cannot name a profile".into(),
+                        ));
+                    }
+                    let stored = match inner.calls.authorized_execute(*session, *call).await? {
+                        CallLookup::Found(stored) => stored,
+                        CallLookup::NotFound => {
+                            return Err(ExecError::NotAuthorized {
+                                why: "call_not_found",
+                            });
+                        }
+                        CallLookup::NotAllowed => {
+                            return Err(ExecError::NotAuthorized {
+                                why: "call_not_allowed",
+                            });
+                        }
+                        CallLookup::NoExecute => {
+                            return Err(ExecError::NotAuthorized { why: "no_execute" });
+                        }
+                    };
+                    let digest = |a: &Action| {
+                        action_digest(a).map_err(|e| ExecError::BadRequest(e.to_string()))
+                    };
+                    if digest(&request.action)? != digest(&stored.action)? {
+                        return Err(ExecError::ActionMismatch);
+                    }
+                    if inner.ctx.now() - stored.decided_at > inner.config.authorization_ttl {
+                        return Err(ExecError::AuthorizationStale {
+                            why: "authorization_stale",
                         });
                     }
-                    CallLookup::NotAllowed => {
-                        return Err(ExecError::NotAuthorized {
-                            why: "call_not_allowed",
+                    if !stored.envelope_valid
+                        || stored.generation != inner.ctx.generation()
+                        || stored.posture_digest != posture_digest
+                    {
+                        return Err(ExecError::AuthorizationStale {
+                            why: "envelope_stale",
                         });
                     }
-                    CallLookup::NoExecute => {
-                        return Err(ExecError::NotAuthorized { why: "no_execute" });
+                    if stored.consumed_by.is_some() {
+                        return Err(ExecError::AlreadyExecuted);
                     }
-                };
-                let digest =
-                    |a: &Action| action_digest(a).map_err(|e| ExecError::BadRequest(e.to_string()));
-                if digest(&request.action)? != digest(&stored.action)? {
-                    return Err(ExecError::ActionMismatch);
+                    let c = &stored.constraints;
+                    let profile = ProfileName::new(c.profile.clone()).map_err(|_| {
+                        ExecError::SandboxUnavailable {
+                            profile: c.profile.clone(),
+                        }
+                    })?;
+                    (
+                        stored.action.clone(),
+                        profile,
+                        c.limits.clone(),
+                        c.network,
+                        c.write_roots.clone(),
+                        stored.granted_personal.clone(),
+                        Some(stored.egress_hosts.clone()),
+                        Some(stored.generation),
+                    )
                 }
-                if inner.ctx.now() - stored.decided_at > inner.config.authorization_ttl {
-                    return Err(ExecError::AuthorizationStale {
-                        why: "authorization_stale",
-                    });
+                ExecOrigin::Operator | ExecOrigin::Kernel => {
+                    let Action::Execute {
+                        limits,
+                        network,
+                        write_roots,
+                        ..
+                    } = &request.action
+                    else {
+                        unreachable!("checked above");
+                    };
+                    let cap = |p: &PolicyLimits, q: &PolicyLimits| PolicyLimits {
+                        wall_seconds: p.wall_seconds.min(q.wall_seconds),
+                        memory_bytes: p.memory_bytes.min(q.memory_bytes),
+                        max_processes: p.max_processes.min(q.max_processes),
+                        output_bytes: p.output_bytes.min(q.output_bytes),
+                    };
+                    let max = cap(&rules.max, &rules.ceiling);
+                    let limits = ExecLimits {
+                        wall_seconds: limits.wall_seconds.min(max.wall_seconds),
+                        cpu_seconds: limits.cpu_seconds.map(|s| s.min(max.wall_seconds)),
+                        memory_bytes: Some(min_opt(limits.memory_bytes, max.memory_bytes)),
+                        max_processes: Some(min_opt(limits.max_processes, max.max_processes)),
+                        output_bytes: limits.output_bytes.min(max.output_bytes),
+                    };
+                    let profile = request
+                        .profile
+                        .clone()
+                        .unwrap_or_else(|| rules.default_profile.clone());
+                    (
+                        request.action.clone(),
+                        profile,
+                        limits,
+                        network.narrower(rules.max_network),
+                        write_roots.clone(),
+                        Vec::new(),
+                        None,
+                        None,
+                    )
                 }
-                if !stored.envelope_valid
-                    || stored.generation != inner.ctx.generation()
-                    || stored.posture_digest != posture_digest
-                {
-                    return Err(ExecError::AuthorizationStale {
-                        why: "envelope_stale",
-                    });
-                }
-                if stored.consumed_by.is_some() {
-                    return Err(ExecError::AlreadyExecuted);
-                }
-                let c = &stored.constraints;
-                let profile = ProfileName::new(c.profile.clone()).map_err(|_| {
-                    ExecError::SandboxUnavailable {
-                        profile: c.profile.clone(),
-                    }
-                })?;
-                (
-                    stored.action.clone(),
-                    profile,
-                    c.limits.clone(),
-                    c.network,
-                    c.write_roots.clone(),
-                    stored.granted_personal.clone(),
-                    Some(stored.egress_hosts.clone()),
-                )
-            }
-            ExecOrigin::Operator | ExecOrigin::Kernel => {
-                let Action::Execute {
-                    limits,
-                    network,
-                    write_roots,
-                    ..
-                } = &request.action
-                else {
-                    unreachable!("checked above");
-                };
-                let cap = |p: &PolicyLimits, q: &PolicyLimits| PolicyLimits {
-                    wall_seconds: p.wall_seconds.min(q.wall_seconds),
-                    memory_bytes: p.memory_bytes.min(q.memory_bytes),
-                    max_processes: p.max_processes.min(q.max_processes),
-                    output_bytes: p.output_bytes.min(q.output_bytes),
-                };
-                let max = cap(&rules.max, &rules.ceiling);
-                let limits = ExecLimits {
-                    wall_seconds: limits.wall_seconds.min(max.wall_seconds),
-                    cpu_seconds: limits.cpu_seconds.map(|s| s.min(max.wall_seconds)),
-                    memory_bytes: Some(min_opt(limits.memory_bytes, max.memory_bytes)),
-                    max_processes: Some(min_opt(limits.max_processes, max.max_processes)),
-                    output_bytes: limits.output_bytes.min(max.output_bytes),
-                };
-                let profile = request
-                    .profile
-                    .clone()
-                    .unwrap_or_else(|| rules.default_profile.clone());
-                (
-                    request.action.clone(),
-                    profile,
-                    limits,
-                    network.narrower(rules.max_network),
-                    write_roots.clone(),
-                    Vec::new(),
-                    None,
-                )
-            }
-        };
+            };
         let Action::Execute {
             program,
             args,
@@ -845,25 +900,32 @@ impl ExecService {
             ));
         };
 
-        // A generation tool's own run (T06 §4.9.3, T02-15, #402 review):
-        // whatever its network, the file run is its generation's sealed
-        // copy, not the link path, so a generation switch cannot swap the
-        // program under the authorization; for an `allowlist` run the
-        // hosts its manifest declares join the envelope's. Only an
-        // authorized run with exactly the tool's arguments; the program is
-        // the authorized action's. A manifest that cannot be read refuses
-        // the run (fail closed): never the link path, never a credential.
+        // A generation tool's entry (T06 §4.9.3, T02-15, #402 review): any
+        // authorized run of it runs the sealed copy in the generation it
+        // was authorized in, never the link path, so a generation switch
+        // cannot swap the program under the authorization. Only the tool's
+        // own run (its arguments, the minimal environment, the workspace)
+        // gets the hosts its manifest declares, for `allowlist`, and a
+        // private empty HOME without the interpreter variables. A manifest
+        // that cannot be read refuses the run (fail closed): never the link
+        // path, never a credential.
         let mut hosts = hosts;
         let mut run_program = program.clone();
-        if let (ExecOrigin::Authorized { .. }, Some(tools)) = (origin, &inner.config.tools) {
-            match tools.tool(Path::new(program)) {
-                Ok(Some(tool)) if tool_args(&tool.argv, args) => {
-                    let Ok(sealed) = tool.sealed_program.into_os_string().into_string() else {
+        let mut own_run = false;
+        if let (ExecOrigin::Authorized { .. }, Some(tools), Some(generation)) =
+            (origin, &inner.config.tools, generation)
+        {
+            match tools.tool(Path::new(program), generation) {
+                Ok(Some(tool)) => {
+                    let Ok(sealed) = tool.sealed_program.clone().into_os_string().into_string()
+                    else {
                         return Err(ExecError::NotAuthorized {
                             why: "tool_unreadable",
                         });
                     };
-                    if network == NetworkNeed::Allowlist
+                    own_run = tool_run(&tool, args, env, cwd);
+                    if own_run
+                        && network == NetworkNeed::Allowlist
                         && let Some(hosts) = hosts.as_mut()
                     {
                         for host in tool.hosts {
@@ -874,7 +936,7 @@ impl ExecService {
                     }
                     run_program = sealed;
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(_) => {
                     return Err(ExecError::NotAuthorized {
                         why: "tool_unreadable",
@@ -1025,14 +1087,23 @@ impl ExecService {
             _ => None,
         };
 
-        // Environment (§4.12.2 step 7).
+        // Environment (§4.12.2 step 7). A tool's own run: its private HOME,
+        // no user site, none of the interpreter variables.
+        let run_home = if own_run {
+            Some(
+                RunHome::create(&inner.config.tool_run_homes, id)
+                    .map_err(|e| ExecError::BadRequest(format!("the tool run's home: {e}")))?,
+            )
+        } else {
+            None
+        };
         let exec_text = id.to_string();
-        let env_vars = envbuild::build(
+        let mut env_vars = envbuild::build(
             env,
             network,
             &EnvContext {
                 account: &inner.config.tool_account,
-                home: &inner.config.tool_home,
+                home: run_home.as_ref().map_or(&inner.config.tool_home, |h| &h.0),
                 exec_id: &exec_text,
                 control_socket: &inner.config.control_socket,
                 profile_env: &profile.env_set,
@@ -1040,6 +1111,12 @@ impl ExecService {
             },
         )
         .map_err(|e| ExecError::BadRequest(e.to_string()))?;
+        if own_run {
+            for name in TOOL_RUN_UNSET {
+                env_vars.remove(name);
+            }
+            env_vars.insert("PYTHONNOUSERSITE".into(), "1".into());
+        }
 
         let request = SpawnRequest {
             spawn_id: id,
@@ -1093,6 +1170,7 @@ impl ExecService {
             proxy,
             allow_hosts,
             tty,
+            run_home,
             id,
             principal,
             session,

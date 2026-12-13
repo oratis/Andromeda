@@ -531,6 +531,7 @@ async fn world(present: &[&str]) -> World {
             listen: "127.0.0.1:7780".parse().unwrap(),
         }),
         tools: None,
+        tool_run_homes: std::env::temp_dir(),
     };
     let service = ExecService::open(
         helper.clone(),
