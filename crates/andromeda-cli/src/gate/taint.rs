@@ -275,7 +275,10 @@ fn reference_of(tool: &str, input: &Value) -> String {
 
 /// At most 256 characters (T01 `TaintSource.reference`).
 fn bounded(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).take(256).collect()
+    text.chars()
+        .filter(|c| crate::output::shown_plainly(*c))
+        .take(256)
+        .collect()
 }
 
 /// The `POST /v2/sessions/{id}/taint` body.
