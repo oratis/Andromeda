@@ -4,6 +4,11 @@
 //! [`FallbackToGood`] is the [`Rollback`] the start's decision uses
 //! (`boot::boot`, after step 8 and before step 9, so steps 9–14 run the
 //! generation it makes):
+//! - First, before anything is written: would the start take `good`? Its
+//!   overlay on the factory layer installed now (what the fallback would
+//!   make) is materialized and checked as steps 8–10 check the current
+//!   generation (`boot::startable`). If not, nothing is made (`NotMade`,
+//!   with the reason): every start would fail at step 9 on it.
 //! - T08-11 decides for itself (T08 §4.10), with what the marker said
 //!   before this attempt ([`Earlier`], its `SafeMode`): `good` exists and
 //!   is not current, current is not marked good, no fallback was made for
@@ -21,12 +26,14 @@
 //!   start's P4 (T11) or a person handles it.
 //! - A rollback made is audited (`generation.rolled_back`) before its
 //!   journal is acknowledged; when the record cannot be written the
-//!   journal stays, for T08-8's recovery to report, and the rollback has
-//!   happened all the same. Its verification is the start itself: nothing
-//!   runs yet, so of T08 §4.8 step 9's checks only `lisa.health` applies,
-//!   and step 13 gives it once LISA is ready (`SafeMode::lisa_ready`).
-//!   So it answers `Verified { lisa_health: false }`; the marker stays
-//!   until then.
+//!   journal stays, and the rollback has happened all the same. Only
+//!   T08-8's recovery at the start can then write the record and remove
+//!   the journal, and this build does not run it yet (step 8's pending
+//!   part): one of the preconditions for a gate that allows (T04 §4.6).
+//!   Nothing runs yet, so of T08 §4.8 step 9's checks only `lisa.health`
+//!   is left after the check above, and step 13 gives it once LISA is
+//!   ready (`SafeMode::lisa_ready`). So it answers `Verified {
+//!   lisa_health: false }`; the marker stays until then.
 //! - `NeedsPerson` is passed on with its `why`; `AlreadyFellBack`, `NoGood`
 //!   and `CurrentIsGood` are `NotMade`.
 //!
@@ -40,9 +47,12 @@
 //! T02's judgement of a change of the system's. Neither is wired in this
 //! build (the daemon's V5–V12 ports come with T08-7 part 2), so production
 //! uses [`AskFirst`]: every fallback T08-11 would make needs a person,
-//! with T08-11's `why`, and the marker holds the services until then.
+//! with T08-11's `why` (shown in `/v2/health`'s `safe_mode.needs_person`),
+//! and the marker holds the services until then. That answer is recorded
+//! as the attempt for the generation, though T02 was never asked: fail
+//! safe, but a build with a real gate will not try that generation again.
 
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -143,7 +153,17 @@ impl FallbackToGood {
         .await
     }
 
-    async fn roll_back_now(&self, earlier: Earlier) -> Result<Outcome, String> {
+    async fn roll_back_now(&self, to: GenerationId, earlier: Earlier) -> Result<Outcome, String> {
+        // Before anything is written: a `good` the start would refuse is not
+        // gone back to (#336 review minor 1). Steps 8–10 would stop every
+        // start on it, and `unusable_generation_fix` would point at the
+        // generation that is already current.
+        let paths = self.paths.clone();
+        if let Err(why) = self.blocking(move |v| startable(v, &paths, to)).await?? {
+            return Ok(Outcome::NotMade(format!(
+                "generation {to} would not start with this image: {why}"
+            )));
+        }
         let made = match self.fallback(earlier).await? {
             Err(err) if err.code() == "drift_pending" => {
                 tracing::warn!(error = %err, "the fallback found LISA's writes unscanned: the drift scan runs first");
@@ -265,16 +285,49 @@ impl FallbackToGood {
 }
 
 impl Rollback for FallbackToGood {
-    /// `to` is safe mode's target, read under the same lock as the store's
-    /// `good`; T08-11 reads `good` again itself and the outcome names what
-    /// it made.
-    fn roll_back(
-        &self,
-        _to: GenerationId,
-        earlier: Earlier,
-    ) -> BoxFut<'_, Result<Outcome, String>> {
-        Box::pin(self.roll_back_now(earlier))
+    /// `to` is safe mode's target, the store's `good` read under the same
+    /// lock; it is what the start is checked against. T08-11 reads `good`
+    /// again itself and the outcome names what it made.
+    fn roll_back(&self, to: GenerationId, earlier: Earlier) -> BoxFut<'_, Result<Outcome, String>> {
+        Box::pin(self.roll_back_now(to, earlier))
     }
+}
+
+/// Whether the start would take `good` on the factory layer installed now,
+/// as T08-11's fallback lays it out (its overlay on that layer): its view is
+/// materialized beside the others, checked as steps 8–10 would check it
+/// (`boot::startable`), and removed. A crash in between leaves it for
+/// T08's next prune of `harness.d/`. The outer `Err`: it could not be
+/// checked.
+fn startable(v: &Volume, paths: &Paths, good: GenerationId) -> Result<Result<(), String>, String> {
+    let name = {
+        let lock = v.store.lock().map_err(|e| e.to_string())?;
+        andromeda_harness::view::materialize(&v.store, &lock, &v.layout.view, good)
+            .map_err(|e| format!("generation {good} cannot be materialized: {e}"))?
+    };
+    let view = v.layout.view.views.join(&name);
+    let checked = crate::boot::startable(paths, &view, good);
+    if let Err(error) = remove_view(&view) {
+        tracing::warn!(%error, view = %view.display(), "the view checked before the fallback could not be removed");
+    }
+    Ok(checked)
+}
+
+/// Remove a sealed view (directories 0555): each directory writable again
+/// first, never following a link.
+fn remove_view(view: &Path) -> std::io::Result<()> {
+    fn open_up(dir: &Path) -> std::io::Result<()> {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                open_up(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+    open_up(view)?;
+    std::fs::remove_dir_all(view)
 }
 
 /// What T08-11 answered: a rollback, with the generation it went back to,

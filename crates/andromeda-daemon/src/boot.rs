@@ -1300,6 +1300,48 @@ fn activate_generation(paths: &Paths, now: DateTime<Utc>) -> Result<Active, Star
     })
 }
 
+/// What steps 8–10 refuse in a generation, checked on its view at `view`
+/// before it is made current (T04-12: the fallback at the start, #336
+/// review minor 1): its `harness.toml` (step 8's budgets), its rules with
+/// the built-in ones (step 9), and its model files on the built-in
+/// registry (step 10; a key not stored only warns, so none are needed).
+/// `Err` is the first refusal.
+pub(crate) fn startable(
+    paths: &Paths,
+    view: &Path,
+    generation: GenerationId,
+) -> Result<(), String> {
+    let read = |relative: &str| match fs::read_to_string(view.join(relative)) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {relative}: {e}")),
+    };
+    if let Some(text) = read("harness.toml")? {
+        andromeda_harness::HarnessToml::parse(&text, true)
+            .map_err(|e| format!("harness.toml: {e}"))?;
+    }
+    rules_of(
+        paths,
+        view,
+        Active {
+            generation,
+            good: None,
+        },
+    )
+    .map_err(|f| f.message)?;
+    let builtin = paths.builtin_providers();
+    let builtin = fs::read_to_string(&builtin)
+        .map_err(|e| format!("cannot read {}: {e}", builtin.display()))?;
+    andromeda_gateway::registry::compile_models(
+        &builtin,
+        read("models/providers.toml")?.as_deref(),
+        read("models/routes.toml")?.as_deref(),
+        &andromeda_gateway::SecretIndex::default(),
+    )
+    .map(drop)
+    .map_err(|e| format!("models/: {e}"))
+}
+
 /// Step 8's refusal of the active generation for one of its files.
 fn generation_unusable(active: Active, message: &str) -> StartupFailure {
     StartupFailure::new(
@@ -1358,7 +1400,12 @@ fn generation_budgets(
 /// fail only with the generation's files are the generation's
 /// (`generation_policy_invalid`, naming it), never an image defect.
 fn load_rules(paths: &Paths, active: Active) -> Result<RuleSet, StartupFailure> {
-    let policy_dir = paths.harness_view().join("policy");
+    rules_of(paths, &paths.harness_view(), active)
+}
+
+/// [`load_rules`] for the view at `view`.
+fn rules_of(paths: &Paths, view: &Path, active: Active) -> Result<RuleSet, StartupFailure> {
+    let policy_dir = view.join("policy");
     let builtin_path = paths.builtin_policy();
     let invalid = |message: String| {
         StartupFailure::new(
@@ -1491,12 +1538,21 @@ fn posture_summary(context: &crate::kernel::BootContext) -> Value {
 
 /// `GET /v2/health` (F06 §3.2), with what this build knows; the parts that
 /// come with later steps are `null`.
-async fn health(State(s): State<HealthState>) -> Json<Value> {
+async fn health(
+    State(s): State<HealthState>,
+    axum::Extension(caller): axum::Extension<crate::listen::Caller>,
+) -> Json<Value> {
     let now = Utc::now();
     let stop = s.stop.view();
     let stopped = stop.stopped;
     let writable = s.writer.failure().is_none();
     let safe_mode = s.safe_mode.health();
+    // The pending item's `why` is free text: not for `viewer` (F06 §3.7).
+    let safe_mode = if caller.principal == Principal::Viewer {
+        safe_mode.for_viewer()
+    } else {
+        safe_mode
+    };
     // F06 §3.2: the first that holds.
     let status = if stopped {
         "stopped"
@@ -1547,6 +1603,18 @@ impl Booted {
             limits.change_body_bytes,
         ));
         self.router(ListenerKind::Control, &guard)
+    }
+
+    /// [`Booted::control_router`] for the read-only listener
+    /// (`viewer.sock`): every caller is `viewer`.
+    pub fn viewer_router(&self) -> axum::Router {
+        let limits = &self.config.limits;
+        let guard = Arc::new(Guard::new(
+            Arc::clone(&self.stopped),
+            limits.request_body_bytes,
+            limits.change_body_bytes,
+        ));
+        self.router(ListenerKind::Viewer, &guard)
     }
 
     /// The endpoint rows this kernel serves (the rest answer 404): what a

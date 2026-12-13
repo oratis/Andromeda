@@ -2563,6 +2563,25 @@ fn put(domain: &str, path: &str, content: &[u8]) -> Value {
     serde_json::json!({"op": "put", "domain": domain, "path": path, "mode": "0644", "content_b64": b64})
 }
 
+/// A `delete` in a change request (T08 §4.5).
+fn delete(domain: &str, path: &str) -> Value {
+    serde_json::json!({"op": "delete", "domain": domain, "path": path})
+}
+
+/// The `data` the fallback writes into its audit records (00 §8):
+/// `tests/golden/fallback_audit.json`, by kind.
+fn audit_golden(kind: &str) -> Value {
+    let golden: Value = serde_json::from_str(
+        &fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/fallback_audit.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    golden[kind].clone()
+}
+
 /// `lisa` crash-looped on `generation`; no rollback tried yet.
 fn crash_loop_marker(f: &Fixture, generation: u64) {
     fs::write(
@@ -2671,14 +2690,7 @@ async fn a_crash_loop_on_a_harness_generation_falls_back_to_good_at_the_start() 
     );
     let record = last_record(&f, "generation.rolled_back");
     assert_eq!(record["generation"], 3);
-    assert_eq!(
-        (
-            &record["data"]["previous"],
-            &record["data"]["to"],
-            &record["data"]["reason"]
-        ),
-        (&Value::from(2), &Value::from(1), &Value::from("safe_mode"))
-    );
+    assert_eq!(record["data"], audit_golden("generation.rolled_back"));
     assert_eq!(s.journals(), 0, "acknowledged once audited");
     let router = kernel.control_router();
     let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
@@ -2751,9 +2763,15 @@ async fn a_fallback_that_needs_a_person_holds_lisa_and_says_why() {
     );
     let why = attempt.why.unwrap();
     assert!(why.contains("without asking"), "{why}");
+    // The pending item, in `/v2/health` (#336 review blocker): with T08-11's
+    // why for the operator, without it for `viewer` (F06 §3.7).
     let router = kernel.control_router();
     let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
     assert_eq!(health["status"], "safe_mode");
+    assert_eq!(health["safe_mode"], health_golden("needs_person"));
+    let (_, viewed) = call(&kernel.viewer_router(), f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(viewed["status"], "safe_mode");
+    assert_eq!(viewed["safe_mode"], health_golden("needs_person_viewer"));
     let gate = Gate::allowing();
     let fallback = FallbackToGood::new(
         paths.clone(),
@@ -2852,11 +2870,7 @@ async fn a_fallback_takes_in_lisas_skill_text_first() {
     assert!(at("drift.adopted") < at("generation.rolled_back"));
     let record = last_record(&f, "drift.adopted");
     assert_eq!(record["generation"], 3);
-    assert_eq!(
-        record["data"]["paths"],
-        serde_json::json!(["skills/a/SKILL.md"])
-    );
-    assert_eq!(record["data"]["tainted"], true);
+    assert_eq!(record["data"], audit_golden("drift.adopted"));
     assert_eq!(
         last_record(&f, "generation.rolled_back")["data"]["previous"],
         3
@@ -2868,6 +2882,111 @@ async fn a_fallback_takes_in_lisas_skill_text_first() {
         (2, RollbackResult::RolledBack, Some(4))
     );
     assert_eq!(gate.asked(), 2, "asked again after the scan");
+    kernel.stop("test").await;
+}
+
+/// #336 review minor 1: the start would refuse `good` (here its rules do
+/// not compile; in life, an image whose built-in rules or factory layer
+/// changed under its overlay), so the fallback is not made: nothing is
+/// written, T08-11 is not asked, the marker says why (`failed`), and the
+/// start goes on with the current generation, holding `lisa`. Adversarial:
+/// without the check the fallback makes generation 4 with those rules and
+/// this start fails at step 9, as would every start after it.
+#[tokio::test]
+async fn a_good_generation_the_start_would_refuse_is_not_gone_back_to() {
+    use andromeda_daemon::safe_mode::{AtStart, RollbackResult};
+    use andromeda_harness::change::Submitter;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let s = Store::of(&f, &paths);
+    s.change(
+        Submitter::Harness,
+        &[put("andromeda", "policy/99.toml", b"this is not toml [")],
+    );
+    andromeda_harness::apply::mark_good(
+        &s.store,
+        andromeda_core::GenerationId::new(2).unwrap(),
+        Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(
+        s.change(Submitter::Harness, &[delete("andromeda", "policy/99.toml")]),
+        3
+    );
+    crash_loop_marker(&f, 3);
+    let views = || {
+        fs::read_dir(paths.harness_views_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+
+    let gate = Gate::allowing();
+    let kernel = boot_with_gate(&f, &gate).await;
+    assert_eq!(kernel.held, AtStart::Held(Some(vec!["lisa".into()])));
+    assert_eq!((s.current(), gate.asked()), (3, 0));
+    let attempt = safe_mode_marker(&f).auto_rollback.unwrap();
+    assert_eq!(
+        (attempt.attempted_for, attempt.to, attempt.result),
+        (3, 2, RollbackResult::Failed)
+    );
+    assert!(
+        attempt.failed_checks[0].contains("generation 2 would not start")
+            && attempt.failed_checks[0].contains("policy"),
+        "{:?}",
+        attempt.failed_checks
+    );
+    // Generation 2's view, made for the check, is gone: only the current one.
+    let left = views();
+    assert!(left.iter().all(|n| n.starts_with("000003")), "{left:?}");
+    kernel.stop("test").await;
+}
+
+/// Tripwire (#336 review NOTE): the running kernel does not roll back. A
+/// crash loop under step 13 on a generation that is not good records no
+/// attempt (`safe_mode.entered{rollback: null}`), and the next start
+/// decides. When T04-11 part 2 gives step 13 a real rollback this fails:
+/// first fix #311's two latent bugs (T04-11 in T04 §7): a verified running
+/// rollback deletes the whole marker, even with another service in it; and
+/// a running `Verified { lisa_health: false }` leaves `rolled_back` with
+/// nothing to end it (`lisa_ready` is only called after a start).
+#[tokio::test]
+async fn the_running_kernel_does_not_roll_back_yet() {
+    use andromeda_harness::change::Submitter;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let s = Store::of(&f, &paths);
+    s.change(
+        Submitter::Harness,
+        &[put("lisa", "skills/a/SKILL.md", b"two\n")],
+    );
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    kernel.config.supervisor.crash_loop_max_restarts = 2;
+    kernel.config.supervisor.restart_backoff_ms = vec![10];
+    let helper = StepHelper::new(5);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    wait_until("safe_mode.entered", || {
+        f.kinds().iter().any(|k| k == "safe_mode.entered")
+    })
+    .await;
+    let entered = last_record(&f, "safe_mode.entered");
+    assert_eq!(
+        (&entered["data"]["generation"], &entered["data"]["good"]),
+        (&Value::from(2), &Value::from(1))
+    );
+    assert_eq!(entered["data"]["rollback"], Value::Null);
+    kernel.supervisor.as_ref().unwrap().stop_all().await;
+    assert_eq!(safe_mode_marker(&f).auto_rollback, None);
+    assert_eq!(s.current(), 2);
     kernel.stop("test").await;
 }
 

@@ -351,6 +351,33 @@ pub struct HealthView {
     pub active: bool,
     pub since: Option<DateTime<Utc>>,
     pub service: Option<String>,
+    /// The pending item for a person (#244's decision, #336 review
+    /// blocker): T08-11 answered that going back to `good` needs one.
+    /// `None` otherwise.
+    pub needs_person: Option<NeedsPersonView>,
+}
+
+/// A rollback that waits for a person: from `generation` (the one safe
+/// mode tried to leave, `auto_rollback.attempted_for`) to `to` (`good`),
+/// and T08-11's `why`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NeedsPersonView {
+    pub generation: u64,
+    pub to: u64,
+    /// `None` for `viewer` ([`HealthView::for_viewer`]).
+    pub why: Option<String>,
+}
+
+impl HealthView {
+    /// What `viewer` sees: no `why`. It is free text (an error may carry a
+    /// path), and F06 §3.7 gives `viewer` no reasons.
+    #[must_use]
+    pub fn for_viewer(mut self) -> Self {
+        if let Some(pending) = &mut self.needs_person {
+            pending.why = None;
+        }
+        self
+    }
 }
 
 /// What the start does about a marker it finds (F07 §4.3, last line).
@@ -433,16 +460,27 @@ impl SafeMode {
                 active: false,
                 since: None,
                 service: None,
+                needs_person: None,
             },
             OnDisk::Present(m) => HealthView {
                 active: true,
                 since: Some(m.entered_at),
                 service: m.held().into_iter().next(),
+                needs_person: m
+                    .auto_rollback
+                    .as_ref()
+                    .filter(|a| a.result == RollbackResult::NeedsPerson)
+                    .map(|a| NeedsPersonView {
+                        generation: a.attempted_for,
+                        to: a.to,
+                        why: a.why.clone(),
+                    }),
             },
             OnDisk::Unreadable(_) => HealthView {
                 active: true,
                 since: None,
                 service: None,
+                needs_person: None,
             },
         }
     }

@@ -261,9 +261,13 @@ v <  CURRENT → 预检：可用空间 ≥ 2 × 待迁移数据量，否则 insu
 - **回滚**是 T08-11 的 `fallback_at_start`（#244），经 T04-12 第二部分的适配器（`FallbackToGood`），**只在启动时做**（第 9 步之前）。
   运行中的内核不回滚，也不记为尝试过，留给下一次启动：T04-11 第二部分的重载端口之前，它接不住新代际的规则、服务与日程，回滚到它底下只会让它继续执行刚离开的那一代。它自己的条件（T08 §4.10）：
   - 只在不需要人时回退：要撤销的每一代都由 harness 或 system 提出，且回到 `good` 的变更是 T02 允许 `system` 不经询问就做的。否则什么都不改，回答 `NeedsPerson {good, why}`：
-    停在安全模式，标记记下 `result = needs_person` 与 `why`，这就是给人的待处理项（控制台的待处理列表与 `doctor` 显示）。
+    停在安全模式，标记记下 `result = needs_person` 与 `why`，这就是给人的待处理项。它在 `GET /v2/health` 的 `safe_mode.needs_person`（`{generation, to, why}`，viewer 看不到 `why`；F06 §3.2 的现状）。
+    `doctor` 的显示随 Track C（T10），控制台的待处理列表随控制台；在它们接上之前，看得到它的只有 `/v2/health` 与 0600 的标记文件。
   - **偏差：生产中的闸门从不放行**（`AskFirst`）。"T02 允许"要对回到 `good` 的变更跑 V5–V12 再问 T02，两样在守护进程里都还没接上（T08-7 第二部分），除了直接允许都算否；
-    所以生产中 T08-11 本会做的回退都回答 `NeedsPerson`（`why` 是它的原话），由人回滚（`rescue rollback --last-good`）。
+    所以生产中 T08-11 本会做的回退都回答 `NeedsPerson`（`why` 是它的原话），由人回滚（`rescue rollback --last-good`）。协调方已接受 v0.2.0 以此过渡（2026-12-12），条件见 T04 §4.6 的 T04-12 现状。
+    这次 `NeedsPerson` 也记下 `attempted_for`，可 T02 没被问过：升级到有真正闸门的构建后，留下的标记仍挡住对该代际的回退（fail safe），要人处理。
+    换掉 `AskFirst` 的前提：启动时的应用日志恢复已接上（T04 §4.3 第 8 步的待办），闸门跑 V5–V12 并问 T02，审计失败与中途崩溃的路径有测试（T04 §4.6）。
+  - 问 T08-11 之前，先按第 8–10 步检查启动能否接受叠在现装出厂层上的 `good`（规则、`harness.toml`、模型文件）；不能就不回退（记为 `failed`，说明原因），免得之后每次启动都在第 9 步失败。
   - 不再回退（`AlreadyFellBack`）：已为 `current` 回退过、上一次回退失败，或 `current` 本身就是回退到 `good` 的结果。回退不动软件包。
   - 返回 `drift_pending`（LISA 写了扫描还没处理的受跟踪内容）时先跑漂移扫描：LISA 的技能正文按 T08-13 收编（带污点），再问一次；其他漂移不在这里还原，挡在路上就不回退（记为 `failed`），由启动时的 P4 或人处理。
   - 做成后先审计 `generation.rolled_back`，再确认应用日志（`acknowledge`）。
