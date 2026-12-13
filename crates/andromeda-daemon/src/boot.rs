@@ -1213,12 +1213,14 @@ impl Booted {
             stopped: Arc::clone(&self.stopped),
             origin_facts: crate::origin::OriginFacts {
                 agents: vec![self.accounts.harness, self.accounts.tool],
-                // Startup step 7 must set this from the helper's handshake,
-                // `HelloOk.capabilities.cgroup.base` (T06 §4.10.1), and only
-                // when its `cgroup.delegated` is true: an undelegated helper
-                // reports its own cgroup, which is no spawn's (T04 §4.3 step
-                // 7, F04 §6.2.2). Until step 7 holds the handshake, check 2
-                // has no evidence.
+                // From the helper's handshake, `HelloOk.capabilities.cgroup.
+                // base` (T06 §4.10.1), only when `cgroup.delegated` is true:
+                // an undelegated helper reports its own cgroup, which is no
+                // spawn's (T04 §4.3 step 7, F04 §6.2.2). Read at each
+                // decision from step 7's link (the connection current then),
+                // never copied here once: the link reconnects, and a new
+                // handshake may report another base (#287 re-review). Until
+                // step 7's link is in `Booted`, check 2 has no evidence.
                 cgroup_base: None,
             },
             origin: self.origin_check,
