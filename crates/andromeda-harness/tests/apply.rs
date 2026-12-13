@@ -1700,3 +1700,185 @@ fn a_fallback_over_an_unreadable_generation_needs_a_person() {
     assert!(gate.asked.borrow().is_empty());
     assert_eq!(home.current(), g(3));
 }
+
+// `andromeda rescue` in direct mode (T10 §4.8, F07 §3.8).
+
+fn journal_of(home: &Home, change: &ChangeId) -> Journal {
+    let path = home.layout.changes.join(change.to_string()).join(JOURNAL);
+    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap()
+}
+
+/// `factory-reset --level harness`: a rollback to generation 1 with no
+/// package step. What a change installed stays; nothing about packages
+/// goes into the journal, so a recovery has nothing to undo either. The
+/// journal stays until the caller records the action and acknowledges it,
+/// and until then the store takes no other activation.
+#[test]
+fn a_rescue_rollback_leaves_packages_and_waits_for_its_record() {
+    use andromeda_harness::apply::{Rollback, rollback_leaving_packages};
+    let home = Home::new();
+    let packages = b"schema = 1\n\n[[npm]]\nname = \"left-pad\"\nversion = \"1.3.0\"\n";
+    let step = Recording::default();
+    home.apply_with(
+        &home.propose(
+            1,
+            &[
+                put("andromeda", "packages.toml", packages),
+                put("andromeda", "harness.toml", b"schema = 1\n# two\n"),
+            ],
+        ),
+        &step,
+    )
+    .unwrap();
+    let to_factory = || {
+        rollback_leaving_packages(
+            &home.store,
+            &home.layout,
+            &Rollback {
+                to: g(1),
+                proposer: "operator",
+                now: Utc::now(),
+            },
+        )
+    };
+    let applied = to_factory().unwrap();
+    assert_eq!((applied.previous, applied.generation), (g(2), g(3)));
+    assert_eq!(home.current(), g(3));
+    assert_eq!(home.store.manifest(g(3)).unwrap().entries, Vec::new());
+    assert_eq!(
+        fs::read_to_string(home.layout.view.link.join("harness.toml")).unwrap(),
+        "schema = 1\n"
+    );
+    assert_eq!(applied.packages, None);
+    assert_eq!(step.seen.borrow().len(), 1, "only the change ran it");
+    let journal = journal_of(&home, &applied.change);
+    assert_eq!(journal.packages, None);
+    assert_eq!(journal.packages_planned, Vec::<String>::new());
+    assert_eq!(to_factory().unwrap_err().code(), "recovery_pending");
+    acknowledge(&home.layout, &applied.change).unwrap();
+    assert_eq!(home.journals(), 0);
+    // Generation 1's overlay is the current one's already.
+    assert_eq!(to_factory().unwrap_err().code(), "nothing_to_roll_back");
+}
+
+/// `rescue reset-routes`: the overlay without the Andromeda-domain entries
+/// at the paths, puts and whiteouts alike, so the view has the factory
+/// layer's files again. A LISA-domain entry at a path of the same name
+/// stays, and so does the review flag.
+#[test]
+fn a_reset_to_factory_drops_those_paths_from_the_overlay() {
+    use andromeda_harness::apply::reset_to_factory;
+    let home = Home::new();
+    // A whiteout over the factory layer's harness.toml.
+    home.apply(&home.propose(1, &[delete("andromeda", "harness.toml")]))
+        .unwrap();
+    let p = home.propose(
+        2,
+        &[
+            put("andromeda", "models/routes.toml", b"schema = 1\n"),
+            put("andromeda", "models/providers.toml", b"schema = 1\n"),
+            put("lisa", "skills/a/SKILL.md", b"a\n"),
+        ],
+    );
+    let change = ChangeId::new();
+    apply(
+        &home.store,
+        &home.layout,
+        &Request {
+            change: &change,
+            proposal: &p,
+            expected_digest: &p.digest,
+            tainted: true,
+            now: Utc::now(),
+        },
+        &NoPackages,
+    )
+    .unwrap();
+    acknowledge(&home.layout, &change).unwrap();
+    assert!(!home.layout.view.link.join("harness.toml").exists());
+    let paths = [
+        "harness.toml",
+        "models/routes.toml",
+        "skills/a/SKILL.md",
+        "packages.toml",
+    ];
+    let reset = || reset_to_factory(&home.store, &home.layout, &paths, "operator", Utc::now());
+    let applied = reset().unwrap();
+    assert_eq!((applied.previous, applied.generation), (g(3), g(4)));
+    assert_eq!(home.current(), g(4));
+    let manifest = home.store.manifest(g(4)).unwrap();
+    let mut left: Vec<(Domain, String)> = manifest
+        .entries
+        .iter()
+        .map(|e| (e.domain, e.path.clone()))
+        .collect();
+    left.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(
+        left,
+        [
+            (Domain::Andromeda, "models/providers.toml".to_owned()),
+            (Domain::Lisa, "skills/a/SKILL.md".to_owned()),
+        ]
+    );
+    assert_eq!(
+        fs::read_to_string(home.layout.view.link.join("harness.toml")).unwrap(),
+        "schema = 1\n"
+    );
+    assert!(!home.layout.view.link.join("models/routes.toml").exists());
+    assert_eq!(fs::read(home.lisa("skills/a/SKILL.md")).unwrap(), b"a\n");
+    let meta = home.store.meta(g(4)).unwrap();
+    assert_eq!(meta.parent, Some(g(3)));
+    assert!(matches!(meta.source, Source::Change { change } if change == applied.change));
+    assert_eq!(meta.proposer, "operator");
+    assert!(meta.tainted, "a reset keeps the review flag");
+    assert!(meta.title.contains("models/routes.toml"), "{}", meta.title);
+    assert_eq!(applied.packages, None);
+    assert_eq!(reset().unwrap_err().code(), "recovery_pending");
+    acknowledge(&home.layout, &applied.change).unwrap();
+    // None of the paths is in the overlay any more.
+    let err = reset().unwrap_err();
+    assert_eq!(err.code(), "nothing_to_reset", "{err}");
+    home.assert_untouched(4);
+}
+
+/// `factory-reset --level lisa`: what the drift scan tracks in `LISA_HOME`
+/// for the current generation. The LISA-domain files, the kept root
+/// files and the factory's system skills; not a file a generation before
+/// had, nor an Andromeda-domain path.
+#[test]
+fn the_tracked_lisa_paths_are_what_the_drift_scan_tracks() {
+    use andromeda_harness::apply::tracked_lisa_paths;
+    use andromeda_lisa::prepare::PLACEHOLDERS;
+    let home = two_changes();
+    let factory = home
+        .layout
+        .view
+        .factory_lisa
+        .join("system-skills/andromeda-system");
+    fs::create_dir_all(&factory).unwrap();
+    fs::write(factory.join("SKILL.md"), "# system\n").unwrap();
+    let tracked = tracked_lisa_paths(&home.store, &home.layout).unwrap();
+    let mut want: Vec<PathBuf> = PLACEHOLDERS.iter().map(|(p, _)| PathBuf::from(p)).collect();
+    want.push("skills/andromeda-system/SKILL.md".into());
+    want.push("skills/b/SKILL.md".into());
+    want.sort();
+    assert_eq!(tracked, want);
+    // While an activation waits for its record, nothing is listed.
+    let p = home.propose(3, &[put("lisa", "skills/c/SKILL.md", b"c\n")]);
+    let change = ChangeId::new();
+    apply(
+        &home.store,
+        &home.layout,
+        &Request {
+            change: &change,
+            proposal: &p,
+            expected_digest: &p.digest,
+            tainted: false,
+            now: Utc::now(),
+        },
+        &NoPackages,
+    )
+    .unwrap();
+    let err = tracked_lisa_paths(&home.store, &home.layout).unwrap_err();
+    assert_eq!(err.code(), "recovery_pending");
+}

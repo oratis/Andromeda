@@ -56,6 +56,21 @@ pub fn rollback(
     rollback_with(store, layout, rollback, Packages::Run(packages))
 }
 
+/// [`rollback`] for `andromeda rescue` in direct mode (T10 §4.8, F07
+/// §3.8): no daemon and no executor, so no package step. What is installed
+/// stays as it is and nothing is verified; the next start does that.
+/// `factory-reset --level harness` is a rollback to generation 1.
+///
+/// # Errors
+/// As [`rollback`].
+pub fn rollback_leaving_packages(
+    store: &GenerationStore,
+    layout: &ApplyLayout,
+    rollback: &Rollback<'_>,
+) -> Result<Applied, ApplyError> {
+    rollback_with(store, layout, rollback, Packages::Leave)
+}
+
 /// [`rollback`], with the package step or without it (the fallback).
 fn rollback_with(
     store: &GenerationStore,

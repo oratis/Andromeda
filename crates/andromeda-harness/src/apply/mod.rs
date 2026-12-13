@@ -26,6 +26,7 @@ mod drift;
 mod history;
 mod journal;
 mod lisa;
+mod rescue;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -39,10 +40,11 @@ pub use drift::{
 };
 pub use history::{
     Fallback, FallbackGate, Observation, Rollback, SafeMode, fallback_at_start, mark_good,
-    mark_observed, observation, rollback, set_pin,
+    mark_observed, observation, rollback, rollback_leaving_packages, set_pin,
 };
 pub use journal::{JOURNAL, Journal, PackageRun, Phase};
 pub use lisa::{Groups, LisaError};
+pub use rescue::{reset_to_factory, tracked_lisa_paths};
 
 use crate::change::{ChangeError, Operation, Proposal, classify_path};
 use crate::store::{
@@ -224,6 +226,9 @@ pub enum ApplyError {
     UnknownGeneration(GenerationId),
     #[error("generation {0} is current already")]
     NothingToRollBack(GenerationId),
+    /// [`reset_to_factory`]: the overlay has none of the paths.
+    #[error("generation {0} overlays none of these paths: they have the factory content already")]
+    NothingToReset(GenerationId),
     #[error(transparent)]
     Lisa(#[from] LisaError),
     /// Undoing a failed step failed too. The journal stays, and
@@ -256,6 +261,7 @@ impl ApplyError {
             Self::Packages(_) => "package_failed",
             Self::UnknownGeneration(_) => "generation_unknown",
             Self::NothingToRollBack(_) => "nothing_to_roll_back",
+            Self::NothingToReset(_) => "nothing_to_reset",
             Self::Lisa(LisaError::Unsafe { .. } | LisaError::NotTracked { .. }) => {
                 "lisa_tree_unsafe"
             }

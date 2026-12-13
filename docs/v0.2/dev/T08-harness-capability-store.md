@@ -842,6 +842,11 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - 回退不动软件包（T10 的救援回滚不碰包，F07 §4.4 软件包不阻止启动）：新代际的 `packages.toml` 是 `good` 的，已装的包留到下一次变更或 `--apply-apt`。回退根本不跑第 4 步（`Packages::Leave`），日志里也没有任何软件包记录：回退的第 5–7 步失败或崩溃时，恢复不会把一份不是 T08-10 产生的报告交给它的撤销（#244 re-review：原来回退返回一份 `{"skipped"}` 报告，以 `packages` 阶段记进日志，T08-10 的严格解析读不了它，每次启动的恢复都会失败）。
   - 返回 `drift_pending` 时，守护进程先跑漂移扫描（T08-13）再重试。
   - 出厂的第 1 代从一开始就是 `good`，而且 T08-15 不会清理它。
+- **`andromeda rescue` 的直接模式**（T10 §4.8、F07 §3.8；Track C 的要求）：没有守护进程，也没有执行器，所以三个入口都不跑第 4 步（`Packages::Leave`）、不做验证，已装的包原样留着，下一次启动再对齐、再验证。三个入口都先拿存储锁，日志未处理时拒绝（`recovery_pending`）。实现在 [`apply/rescue.rs`](../../../crates/andromeda-harness/src/apply/rescue.rs) 与 `history.rs`。
+  - **`rollback_leaving_packages(store, layout, &Rollback)`**：同 `rollback`，只是不跑软件包步骤。`factory-reset --level harness` 就是回滚到第 1 代。
+  - **`reset_to_factory(store, layout, paths, proposer, now)`** 用于 `rescue reset-routes`（F07 §3.1）：写出第 N+1 代，覆盖项是当前代际的去掉 `paths` 处的 Andromeda 域条目（写入与 `whiteout` 都去掉），这些路径于是回到出厂层的内容。来源记为 `change`，和在线模式提交的操作者变更一样（T10 §4.8）；它的 `ChangeId` 没有对应的变更记录，因为直接模式没有变更服务。待复核标记沿用当前代际的：剩下的覆盖还是同样的内容。`paths` 都不在覆盖里时拒绝（`nothing_to_reset`）。
+  - **`tracked_lisa_paths(store, layout)`** 用于 `factory-reset --level lisa`：当前代际在 `LISA_HOME` 里跟踪的路径（相对 `LISA_HOME`），与漂移扫描（§4.9）看到的一致：LISA 域的文件、保留根文件的占位内容、出厂的系统技能。其余的都可以删，下一次启动会把这些对齐回来。
+  - 和任何应用一样，前两个入口的日志留到调用方写完审计（直接模式写离线审计，T03-15）再用 `Applied.change` 调用 `acknowledge`；在那之前存储不接受下一次激活。
 - **还没有覆盖的**：
   - F07 §4.1 的"当前代际不可物化"（对象缺失、摘要不符）需要一种不读当前代际内容的回退：目前 `rollback` 要读当前代际来做 LISA 预检与差异。
 
