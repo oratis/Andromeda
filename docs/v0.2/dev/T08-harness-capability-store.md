@@ -885,6 +885,8 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - **`reset_routes(store, layout, now)`** 用于 `rescue reset-routes`（F07 §3.1）：写出第 N+1 代，覆盖项是当前代际的去掉 `models/providers.toml` 与 `models/routes.toml` 两处的 Andromeda 域条目（写入与 `whiteout` 都去掉），两个文件一起回到出厂层的内容。V5 把两者当一对编译，只重置一个可能留下编译不过的代际，所以不接受任意路径。
     - 来源记为 `change`，和在线模式提交的操作者变更一样（T10 §4.8）；它的 `ChangeId` 没有对应的变更记录，读来源的一方（T08-7）要容忍记录不存在。
     - 待复核标记沿用当前代际的：剩下的覆盖还是同样的内容。标题只列实际被重置的文件。两处都不在覆盖里时拒绝（`nothing_to_reset`）。
+    - **在线的 `rescue reset-routes` 不走这里**（T10 §4.8）：它经 `/v2/changes` 提交写入出厂内容（出厂层没有的删除）的变更，变更只有 `put`/`delete`，所以两处覆盖条目留着、等于当时的出厂内容，之后的出厂更新按 T08-14 覆盖优先、列为冲突项。
+      **后续（v0.2.0 之后）**：给变更加一个去掉覆盖条目的 `revert` 操作（Ring 判定同 `delete`，应用时从覆盖里去掉该条目，摘要覆盖它），在线的 `reset-routes` 改用它，与这里一致。
   - **`tracked_lisa_paths(store, layout)`**：当前代际在 `LISA_HOME` 里跟踪的路径（相对 `LISA_HOME`），与漂移扫描（§4.9）看到的一致：LISA 域的文件、保留根文件的占位内容、出厂的系统技能。用于显示 `--level lisa` 保留什么。
   - **`clear_untracked_lisa(store, layout)`** 用于 `factory-reset --level lisa`：删掉 `LISA_HOME` 下除跟踪的路径、`config.env` 与 `.home/`（andromedad 每次启动 `lisa` 前重写的固定文件）以及通往它们的目录之外的一切；`skills/`、`plugins/` 作为目录保留。记忆、SOUL、会话、任务和 LISA 自己的 Warden 状态都删掉；下次启动重新播种 `warden/`，并按当前代际对齐跟踪的文件。
     - 全程经目录描述符、不跟随链接（§4.8 的删除器）：链接只删它自己；`lisa` 对内核账户关闭的目录移到 `.andromeda-removing-aside-*`（下次漂移扫描会报告）。返回每棵被删子树的顶层路径。中断后重跑即可（有测试，含指向外部的链接）。

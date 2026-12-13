@@ -1331,8 +1331,39 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::LisaCleared { count } => {
             format!("已从 LISA_HOME 删除 {count} 个路径；受代际跟踪的保留。")
         }
-        RescueMsg::ResetRoutesOnline => {
-            "andromedad 在运行：经变更重置路由（`andromeda change propose`），或停掉 andromedad 后再运行 `rescue reset-routes`。".to_owned()
+        RescueMsg::RoutesOnlinePrompt { current, files } => format!(
+            "andromedad 在运行：将经一次变更在新代际里把 {files} 换成出厂的内容（当前是 {}），由你在这里批准，并像对待任何一次生效那样验证。继续？[y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::RoutesOnlineRefused { change, reasons } => {
+            format!("andromedad 拒绝了变更 {change}（{reasons}）：模型路由没有改动。")
+        }
+        RescueMsg::RoutesOnlineApplied { generation, change } => format!(
+            "代际 {} 已激活（变更 {change}）：模型路由回到出厂的内容，代际通过了验证。",
+            or_unknown(*generation)
+        ),
+        RescueMsg::RoutesOnlineEnded {
+            change,
+            state,
+            reason,
+        } => format!(
+            "变更 {change} 以 {state} 结束{}：模型路由没有改动。",
+            if reason.is_empty() {
+                String::new()
+            } else {
+                format!("（{reason}）")
+            }
+        ),
+        RescueMsg::RoutesOnlineUnclear { field } => format!(
+            "andromedad 对这次变更的应答里没有 {field}：什么都没有应用；已提交的内容见 `andromeda change list`。"
+        ),
+        RescueMsg::RoutesOnlineMoved { view, current } => format!(
+            "生效中的视图是代际 {}，andromedad 的当前代际是 {current}：有代际正在激活。什么都没有提交；请再运行一次。",
+            or_unknown(*view)
+        ),
+        RescueMsg::RoutesPinned => "在线完成：这两个文件保留着等于今天出厂内容的覆盖，所以之后镜像更新若改了它们，仍保留这份内容（记作出厂更新的冲突项）。停掉 andromedad 后运行 `andromeda rescue reset-routes` 则会去掉覆盖。".to_owned(),
+        RescueMsg::ChangesNotServed => {
+            "这个 andromedad 还不提供 /v2/changes：什么都没有改动。".to_owned()
         }
         RescueMsg::RollbackOnlinePrompt { current, to } => format!(
             "将生成一个新代际，内容等于代际 {to}（当前是 {}）；andromedad 像对待任何一次生效那样验证它。继续？[y/N] ",

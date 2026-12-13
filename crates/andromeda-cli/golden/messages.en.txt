@@ -316,7 +316,14 @@
 [Rescue::RollbackAlready] That generation's content is already active: nothing to roll back.
 [Rescue::LisaRemoved] Removed: memory/notes.md
 [Rescue::LisaCleared] 3 paths removed from LISA_HOME; what generations track stayed.
-[Rescue::ResetRoutesOnline] andromedad is running: reset the routes through a change (`andromeda change propose`), or stop andromedad and run `rescue reset-routes` again.
+[Rescue::RoutesOnlinePrompt] andromedad is running: a change will make models/providers.toml, models/routes.toml the factory's in a new generation (the current one is 17), approved here as you and verified as for any activation. Continue? [y/N] 
+[Rescue::RoutesOnlineRefused] andromedad refused change 0b6f2c1e (ring0_immutable): the model routes are unchanged.
+[Rescue::RoutesOnlineApplied] Generation 18 is active (change 0b6f2c1e): the model routes are the factory's again, and the generation passed its verification.
+[Rescue::RoutesOnlineEnded] Change 0b6f2c1e ended rolled_back (model.route failed): the model routes are unchanged.
+[Rescue::RoutesOnlineUnclear] andromedad's answer to the change did not carry change.digest: nothing was applied; see `andromeda change list` for what was submitted.
+[Rescue::RoutesOnlineMoved] The active view is generation 17, andromedad's current one is 18: a generation is being activated. Nothing was submitted; run the command again.
+[Rescue::RoutesPinned] Done online: the two files keep an overlay equal to today's factory content, so a later image update that changes them keeps this content (listed as a factory-update conflict). With andromedad stopped, `andromeda rescue reset-routes` removes the overlay instead.
+[Rescue::ChangesNotServed] This andromedad does not serve /v2/changes yet: nothing was changed.
 [Rescue::RollbackDone] Generation 18 is active; andromedad verifies it as for any activation.
 [Rescue::RollbackOnlinePrompt] A new generation will have generation 15's content (the current one is 17); andromedad verifies it as for any activation. Continue? [y/N] 
 [Rescue::RollbackNotServed] This andromedad does not serve POST /v2/generations/rollback yet: nothing was changed. Stop it and run `rescue rollback` in direct mode.

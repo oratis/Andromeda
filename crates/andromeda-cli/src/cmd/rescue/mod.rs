@@ -42,6 +42,7 @@ mod online;
 mod perms;
 mod reset;
 mod restore;
+mod routes;
 mod store;
 
 use std::path::{Path, PathBuf};
@@ -300,9 +301,7 @@ fn online_step(context: &Context, command: &RescueCommand) -> Result<(), CliErro
             reset::online(context, args.level)
         }
         RescueCommand::Rollback(args) => reset::online_rollback(context, args.to.target(output)?),
-        RescueCommand::ResetRoutes(_) => {
-            Err(failed(output, exit::CONFLICT, RescueMsg::ResetRoutesOnline))
-        }
+        RescueCommand::ResetRoutes(_) => routes::online(context),
         // andromedad holds the lock; the chain is read only.
         RescueCommand::AuditVerify => {
             let volume = volume(output)?;

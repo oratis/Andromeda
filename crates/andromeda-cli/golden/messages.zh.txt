@@ -316,7 +316,14 @@
 [Rescue::RollbackAlready] 那个代际的内容已经在生效：没有可回滚的。
 [Rescue::LisaRemoved] 已删除：memory/notes.md
 [Rescue::LisaCleared] 已从 LISA_HOME 删除 3 个路径；受代际跟踪的保留。
-[Rescue::ResetRoutesOnline] andromedad 在运行：经变更重置路由（`andromeda change propose`），或停掉 andromedad 后再运行 `rescue reset-routes`。
+[Rescue::RoutesOnlinePrompt] andromedad 在运行：将经一次变更在新代际里把 models/providers.toml, models/routes.toml 换成出厂的内容（当前是 17），由你在这里批准，并像对待任何一次生效那样验证。继续？[y/N] 
+[Rescue::RoutesOnlineRefused] andromedad 拒绝了变更 0b6f2c1e（ring0_immutable）：模型路由没有改动。
+[Rescue::RoutesOnlineApplied] 代际 18 已激活（变更 0b6f2c1e）：模型路由回到出厂的内容，代际通过了验证。
+[Rescue::RoutesOnlineEnded] 变更 0b6f2c1e 以 rolled_back 结束（model.route failed）：模型路由没有改动。
+[Rescue::RoutesOnlineUnclear] andromedad 对这次变更的应答里没有 change.digest：什么都没有应用；已提交的内容见 `andromeda change list`。
+[Rescue::RoutesOnlineMoved] 生效中的视图是代际 17，andromedad 的当前代际是 18：有代际正在激活。什么都没有提交；请再运行一次。
+[Rescue::RoutesPinned] 在线完成：这两个文件保留着等于今天出厂内容的覆盖，所以之后镜像更新若改了它们，仍保留这份内容（记作出厂更新的冲突项）。停掉 andromedad 后运行 `andromeda rescue reset-routes` 则会去掉覆盖。
+[Rescue::ChangesNotServed] 这个 andromedad 还不提供 /v2/changes：什么都没有改动。
 [Rescue::RollbackDone] 代际 18 已激活；andromedad 像对待任何一次生效那样验证它。
 [Rescue::RollbackOnlinePrompt] 将生成一个新代际，内容等于代际 15（当前是 17）；andromedad 像对待任何一次生效那样验证它。继续？[y/N] 
 [Rescue::RollbackNotServed] 这个 andromedad 还不提供 POST /v2/generations/rollback：什么都没改。停掉它，在直接模式里运行 `rescue rollback`。

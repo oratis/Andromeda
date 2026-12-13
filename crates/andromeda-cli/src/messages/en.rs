@@ -1537,10 +1537,50 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::LisaCleared { count } => {
             format!("{count} paths removed from LISA_HOME; what generations track stayed.")
         }
-        RescueMsg::ResetRoutesOnline => "andromedad is running: reset the routes through a change \
-                                          (`andromeda change propose`), or stop andromedad and run \
-                                          `rescue reset-routes` again."
+        RescueMsg::RoutesOnlinePrompt { current, files } => format!(
+            "andromedad is running: a change will make {files} the factory's in a new generation \
+             (the current one is {}), approved here as you and verified as for any activation. \
+             Continue? [y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::RoutesOnlineRefused { change, reasons } => format!(
+            "andromedad refused change {change} ({reasons}): the model routes are unchanged."
+        ),
+        RescueMsg::RoutesOnlineApplied { generation, change } => format!(
+            "Generation {} is active (change {change}): the model routes are the factory's again, \
+             and the generation passed its verification.",
+            or_unknown(*generation)
+        ),
+        RescueMsg::RoutesOnlineEnded {
+            change,
+            state,
+            reason,
+        } => format!(
+            "Change {change} ended {state}{}: the model routes are unchanged.",
+            if reason.is_empty() {
+                String::new()
+            } else {
+                format!(" ({reason})")
+            }
+        ),
+        RescueMsg::RoutesOnlineUnclear { field } => format!(
+            "andromedad's answer to the change did not carry {field}: nothing was applied; see \
+             `andromeda change list` for what was submitted."
+        ),
+        RescueMsg::RoutesOnlineMoved { view, current } => format!(
+            "The active view is generation {}, andromedad's current one is {current}: a \
+             generation is being activated. Nothing was submitted; run the command again.",
+            or_unknown(*view)
+        ),
+        RescueMsg::RoutesPinned => "Done online: the two files keep an overlay equal to today's \
+                                     factory content, so a later image update that changes them keeps \
+                                     this content (listed as a factory-update conflict). With \
+                                     andromedad stopped, `andromeda rescue reset-routes` removes the \
+                                     overlay instead."
             .to_owned(),
+        RescueMsg::ChangesNotServed => {
+            "This andromedad does not serve /v2/changes yet: nothing was changed.".to_owned()
+        }
         RescueMsg::RollbackOnlinePrompt { current, to } => format!(
             "A new generation will have generation {to}'s content (the current one is {}); \
              andromedad verifies it as for any activation. Continue? [y/N] ",
