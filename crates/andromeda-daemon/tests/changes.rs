@@ -18,7 +18,7 @@ use andromeda_daemon::approvals::{
 };
 use andromeda_daemon::changes::{
     Activated, Applier, ApplyFailure, ApprovedChange, Caller, ChangeError, ChangeJudge,
-    ChangeRecord, ChangeService, ChangeState, Effect, Judgement, MAX_PENDING, Reason,
+    ChangeRecord, ChangeService, ChangeState, Effect, Judgement, MAX_PENDING, Reason, Recovered,
 };
 use andromeda_harness::change::{
     ChangeRequest, Finding, Operation, Preview, Proposal, Severity, Submitter, Validation, preview,
@@ -163,6 +163,8 @@ struct Apply {
     calls: Mutex<Vec<Seen>>,
     fail: Mutex<VecDeque<&'static str>>,
     during: Mutex<Option<Hook>>,
+    /// No production applier (the kernel's slot before it is put in).
+    unwired: AtomicBool,
 }
 
 impl Apply {
@@ -172,6 +174,10 @@ impl Apply {
 }
 
 impl Applier for Apply {
+    fn wired(&self) -> bool {
+        !self.unwired.load(Ordering::SeqCst)
+    }
+
     fn apply<'a>(
         &'a self,
         change: &'a ApprovedChange,
@@ -188,13 +194,26 @@ impl Applier for Apply {
             if let Some(hook) = self.during.lock().unwrap().take() {
                 hook();
             }
+            let previous = change.proposal().base_generation;
             if let Some(code) = self.fail.lock().unwrap().pop_front() {
+                // T08-9's unrecovered verification names the generation
+                // that stays current.
+                let activated = (code == "verification_unrecovered").then(|| Activated {
+                    generation: GenerationId::new(previous.get() + 1).unwrap(),
+                    previous,
+                });
+                // The same code without the generation it made current.
+                let code = if code == "verification_unrecovered, no generation" {
+                    "verification_unrecovered"
+                } else {
+                    code
+                };
                 return Err(ApplyFailure {
                     code: code.into(),
                     message: format!("{code} (stand-in)"),
+                    activated,
                 });
             }
-            let previous = change.proposal().base_generation;
             Ok(Activated {
                 generation: GenerationId::new(previous.get() + 1).unwrap(),
                 previous,
@@ -1568,4 +1587,406 @@ fn the_transition_matrix_is_pinned() {
             "{from:?}"
         );
     }
+}
+
+/// T08-9 through the applier (T08-7 part 2a): a verification that failed
+/// and was rolled back makes the change `rolled_back`, its approval used
+/// (422 `invalid_change`, the reason `verification_failed`). One that
+/// failed and could not be rolled back leaves its generation current: the
+/// change is `applied`, its result marked `verified: false` with the
+/// generation and why, and older changes on the old base are superseded.
+#[tokio::test]
+async fn verification_outcomes_reach_the_change() {
+    let f = Fixture::new().await;
+    f.judge.then(Effect::Ask, false);
+    let session = SessionId::new();
+    let rec = f.submit(session, "a = 1\n").await;
+    let x = approval_of(&rec);
+    f.approve(x).await;
+    f.changes.sync(now()).await.unwrap();
+    f.apply
+        .fail
+        .lock()
+        .unwrap()
+        .push_back("verification_failed");
+    let err = f
+        .changes
+        .apply(rec.id, &digest_of(&rec), Caller::Harness(session), now())
+        .await
+        .unwrap_err();
+    assert_eq!(err.wire(), (422, "invalid_change"));
+    let rolled = f.changes.get(rec.id).unwrap();
+    assert_eq!(rolled.state, ChangeState::RolledBack);
+    assert_eq!(
+        rolled.result.as_ref().unwrap()["code"],
+        "verification_failed"
+    );
+    assert!(f.broker.get(x).unwrap().consumed_at.is_some(), "used");
+
+    let rec = f.submit(SessionId::new(), "b = 2\n").await;
+    let older = f.submit(SessionId::new(), "c = 3\n").await;
+    f.apply
+        .fail
+        .lock()
+        .unwrap()
+        .push_back("verification_unrecovered");
+    let applied = f
+        .changes
+        .apply(rec.id, &digest_of(&rec), Caller::Operator, now())
+        .await
+        .unwrap();
+    assert_eq!(applied.state, ChangeState::Applied);
+    let result = applied.result.as_ref().unwrap();
+    assert_eq!(result["verified"], false);
+    assert_eq!(result["code"], "verification_unrecovered");
+    assert_eq!(result["generation"], 2);
+    assert_eq!(f.on_disk(rec.id).state, ChangeState::Applied);
+    assert_eq!(f.audit.last("change.applied").change, Some(rec.id));
+    assert_eq!(
+        f.changes.get(older.id).unwrap().state,
+        ChangeState::Superseded,
+        "its generation is current"
+    );
+}
+
+/// The coordinator's guard 1: an applier that is not wired is asked before
+/// anything moves. The approved change stays as it was (not `applying`,
+/// on disk and in memory), the applier is never called, its item is
+/// neither examined nor used, and nothing is audited; 503
+/// `apply_unavailable` (`details.reason` `not_wired`).
+#[tokio::test]
+async fn an_unwired_applier_moves_nothing() {
+    let f = Fixture::new().await;
+    f.judge.then(Effect::Ask, false);
+    let session = SessionId::new();
+    let rec = f.submit(session, "a = 1\n").await;
+    let x = approval_of(&rec);
+    f.approve(x).await;
+    f.changes.sync(now()).await.unwrap();
+    let before = f.changes.get(rec.id).unwrap();
+    assert_eq!(before.state, ChangeState::Approved);
+    let audited = f.audit.records.lock().unwrap().len();
+    f.apply.unwired.store(true, Ordering::SeqCst);
+    let later = now() + TimeDelta::seconds(5);
+    let err = f
+        .changes
+        .apply(rec.id, &digest_of(&rec), Caller::Harness(session), later)
+        .await
+        .unwrap_err();
+    assert_eq!(err.wire(), (503, "apply_unavailable"));
+    assert!(
+        matches!(&err, ChangeError::Apply { code, .. } if code == "not_wired"),
+        "{err:?}"
+    );
+    assert_eq!(f.changes.get(rec.id).unwrap(), before);
+    assert_eq!(f.on_disk(rec.id), before);
+    assert!(f.apply.calls.lock().unwrap().is_empty());
+    assert_eq!(f.broker.get(x).unwrap().consumed_at, None);
+    assert_eq!(f.audit.records.lock().unwrap().len(), audited);
+    // `components_not_ready` (the parts not up yet) is the same answer.
+    assert_eq!(
+        ChangeError::Apply {
+            code: "components_not_ready".into(),
+            message: String::new(),
+        }
+        .wire(),
+        (503, "apply_unavailable")
+    );
+}
+
+/// The second half of 00 §4.4's `apply_unavailable` row (coordinator,
+/// 2026-12-12): a wired applier that answers `components_not_ready` (the
+/// kernel's parts not up yet) puts the change back to `approved`, its item
+/// unused, and a second apply goes through.
+#[tokio::test]
+async fn components_not_ready_leaves_the_change_approved_to_retry() {
+    let f = Fixture::new().await;
+    f.judge.then(Effect::Ask, false);
+    let session = SessionId::new();
+    let rec = f.submit(session, "a = 1\n").await;
+    let x = approval_of(&rec);
+    f.approve(x).await;
+    f.changes.sync(now()).await.unwrap();
+    f.apply
+        .fail
+        .lock()
+        .unwrap()
+        .push_back("components_not_ready");
+    let err = f
+        .changes
+        .apply(rec.id, &digest_of(&rec), Caller::Harness(session), now())
+        .await
+        .unwrap_err();
+    assert_eq!(err.wire(), (503, "apply_unavailable"));
+    assert_eq!(f.changes.get(rec.id).unwrap().state, ChangeState::Approved);
+    assert_eq!(f.on_disk(rec.id).state, ChangeState::Approved);
+    assert_eq!(f.broker.get(x).unwrap().consumed_at, None);
+    let done = f
+        .changes
+        .apply(rec.id, &digest_of(&rec), Caller::Harness(session), now())
+        .await
+        .unwrap();
+    assert_eq!(done.state, ChangeState::Applied);
+    assert!(f.broker.get(x).unwrap().consumed_at.is_some());
+}
+
+/// #347 review NOTE: `verification_unrecovered` without the generation it
+/// made current is refused (500, ADR 0007): the change stays `applying`,
+/// for step 8's recovery to settle, and nothing is recorded as applied.
+#[tokio::test]
+async fn an_unverified_activation_without_its_generation_is_refused() {
+    let f = Fixture::new().await;
+    let rec = f.submit(SessionId::new(), "a = 1\n").await;
+    f.apply
+        .fail
+        .lock()
+        .unwrap()
+        .push_back("verification_unrecovered, no generation");
+    let err = f
+        .changes
+        .apply(rec.id, &digest_of(&rec), Caller::Operator, now())
+        .await
+        .unwrap_err();
+    assert_eq!(err.wire(), (500, "internal_error"));
+    assert_eq!(f.changes.get(rec.id).unwrap().state, ChangeState::Applying);
+    assert_eq!(f.on_disk(rec.id).state, ChangeState::Applying);
+    assert!(
+        !f.audit
+            .of(rec.id)
+            .iter()
+            .any(|(k, _, _)| *k == "change.applied"),
+        "{:?}",
+        f.audit.of(rec.id)
+    );
+}
+
+/// A change left `applying` by a crash, for `recovered`: approved by a
+/// person, its apply interrupted after it entered `applying`.
+async fn left_applying(f: &Fixture) -> (ChangeRecord, ApprovalId) {
+    f.judge.then(Effect::Ask, false);
+    let session = SessionId::new();
+    let rec = f
+        .submit(session, &format!("a = {}\n", SessionId::new()))
+        .await;
+    let x = approval_of(&rec);
+    f.approve(x).await;
+    f.changes.sync(now()).await.unwrap();
+    f.apply
+        .fail
+        .lock()
+        .unwrap()
+        .push_back("verification_unrecovered, no generation");
+    f.changes
+        .apply(rec.id, &digest_of(&rec), Caller::Harness(session), now())
+        .await
+        .unwrap_err();
+    // As the next start finds it.
+    let reopened = f.reopen();
+    assert_eq!(reopened.get(rec.id).unwrap().state, ChangeState::Applying);
+    (rec, x)
+}
+
+/// Step 8's outcomes (#345) settle what a crash left `applying`: an
+/// activation (verified or not) is `applied`, by the kernel, its approval
+/// used and older changes superseded; a recorded failure is
+/// `rolled_back`, its approval used; one never activated is `approved`
+/// again, its item unused. Ids of other journals (rollbacks, adoptions)
+/// and changes not being applied are skipped.
+#[tokio::test]
+async fn recovery_settles_what_a_crash_left_applying() {
+    let f = Fixture::new().await;
+    let (rec, x) = left_applying(&f).await;
+    let older = f.submit(SessionId::new(), "older = 1\n").await;
+    let settled = f
+        .changes
+        .recovered(
+            rec.id,
+            Recovered::Activated {
+                generation: g(2),
+                previous: g(1),
+                verified: false,
+            },
+            now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.state, ChangeState::Applied);
+    let result = settled.result.as_ref().unwrap();
+    assert_eq!(
+        (result["generation"].clone(), result["verified"].clone()),
+        (json!(2), json!(false))
+    );
+    assert_eq!(f.on_disk(rec.id).state, ChangeState::Applied);
+    let applied = f.audit.last("change.applied");
+    assert_eq!(
+        (applied.change, applied.principal),
+        (Some(rec.id), Principal::Kernel)
+    );
+    assert!(f.broker.get(x).unwrap().consumed_at.is_some());
+    assert_eq!(
+        f.changes.get(older.id).unwrap().state,
+        ChangeState::Superseded
+    );
+
+    let (rec, x) = left_applying(&f).await;
+    let settled = f
+        .changes
+        .recovered(
+            rec.id,
+            Recovered::Activated {
+                generation: g(3),
+                previous: g(2),
+                verified: true,
+            },
+            now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.result.as_ref().unwrap().get("verified"), None);
+    assert!(f.broker.get(x).unwrap().consumed_at.is_some());
+
+    let (rec, x) = left_applying(&f).await;
+    let settled = f
+        .changes
+        .recovered(
+            rec.id,
+            Recovered::RolledBack {
+                failures: vec!["service.ready:web".into()],
+            },
+            now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.state, ChangeState::RolledBack);
+    assert_eq!(
+        settled.result.as_ref().unwrap()["failures"][0],
+        "service.ready:web"
+    );
+    assert!(f.broker.get(x).unwrap().consumed_at.is_some());
+
+    let (rec, x) = left_applying(&f).await;
+    let settled = f
+        .changes
+        .recovered(rec.id, Recovered::NotActivated, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.state, ChangeState::Approved);
+    assert_eq!(f.broker.get(x).unwrap().consumed_at, None, "for the retry");
+}
+
+/// Ids of other journals (a rollback's, an adoption's) and changes not
+/// being applied are skipped by `recovered`: nothing moves.
+#[tokio::test]
+async fn recovery_skips_what_is_not_being_applied() {
+    let f = Fixture::new().await;
+    let (rec, _) = left_applying(&f).await;
+    f.changes
+        .recovered(rec.id, Recovered::NotActivated, now())
+        .await
+        .unwrap();
+    assert_eq!(
+        f.changes
+            .recovered(ChangeId::new(), Recovered::NotActivated, now())
+            .await
+            .unwrap(),
+        None
+    );
+    let before = f.changes.get(rec.id).unwrap();
+    assert_eq!(
+        f.changes
+            .recovered(
+                rec.id,
+                Recovered::Activated {
+                    generation: g(9),
+                    previous: g(8),
+                    verified: true
+                },
+                now()
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(f.changes.get(rec.id).unwrap(), before);
+}
+
+/// T08 §4.14: the content kept of changes that did not take effect is
+/// capped: past it `admit` refuses (429) before anything is staged; once
+/// those records are retained away there is room again.
+#[tokio::test]
+async fn refused_content_is_capped() {
+    let f = Fixture::new().await;
+    let changes = f.reopen().with_refused_cap(16);
+    changes.admit(Submitter::Harness, now()).unwrap();
+    for n in 0..3 {
+        f.judge.then(Effect::Deny, false);
+        let p = f.proposal_by(Some(SessionId::new()), &format!("refused_{n} = 1\n"));
+        let preview = f.preview(&p);
+        let rec = changes.submit(p, &ok(), &preview, now()).await.unwrap();
+        assert_eq!(rec.state, ChangeState::Rejected);
+    }
+    let err = changes.admit(Submitter::Harness, now()).unwrap_err();
+    assert_eq!(err.wire(), (429, "limit_exceeded"));
+    assert!(matches!(err, ChangeError::TooMuchRefused(..)), "{err:?}");
+    // The operator is not locked out by what the harness filled.
+    changes.admit(Submitter::Operator, now()).unwrap();
+    // Past the keep they no longer count.
+    let later = now() + TimeDelta::days(8);
+    changes.admit(Submitter::Harness, later).unwrap();
+}
+
+/// The boot seam (#345): step 8's per-change outcomes are handed over in
+/// one list right after the service opens; ids it does not know (other
+/// journals) are skipped and the rest settled.
+#[tokio::test]
+async fn the_boot_seam_settles_each_outcome() {
+    let f = Fixture::new().await;
+    let (rec, _) = left_applying(&f).await;
+    andromeda_daemon::change_routes::settle_recovered(
+        &f.changes,
+        vec![
+            (ChangeId::new(), Recovered::NotActivated),
+            (rec.id, Recovered::NotActivated),
+        ],
+        now(),
+    )
+    .await;
+    assert_eq!(f.changes.get(rec.id).unwrap().state, ChangeState::Approved);
+}
+
+/// #345 review: what a crash left being applied is settled from the store
+/// (`outcome_of`), for every such change and only those; one it cannot
+/// tell about stays.
+#[tokio::test]
+async fn changes_still_being_applied_are_settled_from_the_store() {
+    let f = Fixture::new().await;
+    let (told, _) = left_applying(&f).await;
+    let (untold, _) = left_applying(&f).await;
+    f.judge.then(Effect::Allow, false);
+    let other = f.submit(SessionId::new(), "b = 1\n").await;
+    let asked = std::sync::Mutex::new(Vec::new());
+    andromeda_daemon::change_routes::settle_stuck(
+        &f.changes,
+        |id| {
+            asked.lock().unwrap().push(id);
+            (id == told.id).then_some(Recovered::NotActivated)
+        },
+        now(),
+    )
+    .await;
+    assert_eq!(f.changes.get(told.id).unwrap().state, ChangeState::Approved);
+    assert_eq!(
+        f.changes.get(untold.id).unwrap().state,
+        ChangeState::Applying
+    );
+    let asked = asked.into_inner().unwrap();
+    assert!(
+        !asked.contains(&other.id),
+        "only changes being applied are asked about"
+    );
+    assert_eq!(asked.len(), 2);
 }

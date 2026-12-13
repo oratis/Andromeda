@@ -1099,7 +1099,20 @@ fn v12_gives_the_ring1_direction() {
                 b"schema = 1\n[loop]\ncompact = false\n"
             )]
         ),
-        ChangeDirection::Neutral
+        ChangeDirection::Loosen,
+        "turning compaction off burns more budget per turn"
+    );
+    assert_eq!(
+        direction(
+            &w,
+            vec![put(
+                "harness.toml",
+                "0644",
+                b"schema = 1\n[loop]\nmax_iterations = 10000\n"
+            )]
+        ),
+        ChangeDirection::Loosen,
+        "a higher loop limit is wider (T02 §4.10)"
     );
     // T02 decides the policy layer.
     let rule = put("policy/50-confirm.toml", "0644", b"confirm\n");
