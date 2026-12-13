@@ -434,6 +434,14 @@ async fn a_bad_volume_is_refused_at_the_step_that_finds_it() {
     assert_failure(f.boot().await, 4, "volume_too_new", 65);
     fs::write(&version, original).unwrap();
 
+    // Step 4: an import in progress or interrupted (T10-18): its staging
+    // directory holds a journal, and only `state import` finishes it.
+    let staging = f.home().join(".import-5e0c");
+    fs::create_dir(&staging).unwrap();
+    let pending = assert_failure(f.boot().await, 4, "import_pending", 65);
+    assert!(pending.fix.contains("state import"), "{}", pending.fix);
+    fs::remove_dir(&staging).unwrap();
+
     // Step 5: a key file that is not a seed is never replaced.
     let key_file = keys.join(SIGNING_KEY_FILE);
     let seed = fs::read_to_string(&key_file).unwrap();

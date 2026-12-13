@@ -742,6 +742,7 @@ fn the_failure_code_table_is_pinned() {
         ("volume_version_invalid", 4, 65),
         ("volume_unversioned", 4, 65),
         ("volume_too_new", 4, 65),
+        ("import_pending", 4, 65),
         ("insufficient_space", 4, 65),
         ("migration_failed", 4, 65),
         ("signing_key_invalid", 5, 65),

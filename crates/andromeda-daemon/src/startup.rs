@@ -77,6 +77,7 @@ const CODES: &[(&str, Step, u8)] = &[
     ("volume_version_invalid", Step::VolumeVersion, exit::DATA),
     ("volume_unversioned", Step::VolumeVersion, exit::DATA),
     ("volume_too_new", Step::VolumeVersion, exit::DATA),
+    ("import_pending", Step::VolumeVersion, exit::DATA),
     ("insufficient_space", Step::VolumeVersion, exit::DATA),
     ("migration_failed", Step::VolumeVersion, exit::DATA),
     ("signing_key_invalid", Step::SigningKey, exit::DATA),
