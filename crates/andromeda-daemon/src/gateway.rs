@@ -47,6 +47,7 @@ use andromeda_gateway::meter::{
     Attribution, Budgets, LedgerError, LedgerFuture, LedgerKey, Metering, ModelUsageRecord,
     UsageBy, UsageLedger, UsageQuery, UsageRow,
 };
+use andromeda_gateway::probe::Prober;
 use andromeda_gateway::proxy::{ConnectionSlot, Forward, Gateway, GatewayParts, Handoff};
 use andromeda_gateway::registry::{CompiledModels, LisaModelEnv};
 use andromeda_gateway::upstream::{
@@ -828,8 +829,15 @@ async fn revoke_at_start(tokens: &Arc<TokenStore>) -> Result<(), String> {
 /// and each scheduled run's.
 pub struct LisaTokens {
     tokens: Arc<TokenStore>,
-    models: Arc<CompiledModels>,
+    /// The registry of the generation in force: LISA's and each run's
+    /// environment is built from what the gateway serves now, so a reload
+    /// (T05-14) reaches the next start.
+    gateway: Arc<Gateway>,
     deploy: GatewayDeploy,
+    /// The digest of the model environment the last LISA start was given
+    /// (T05 §4.5.4): a reload that changes it restarts `lisa`; `None`
+    /// before LISA was first started.
+    started: std::sync::Mutex<Option<String>>,
     harness_uid: u32,
     web_token: PathBuf,
     stopped: Arc<AtomicBool>,
@@ -933,7 +941,11 @@ impl LisaEnvSource for LisaTokens {
                 .last
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token.id());
-            let env = LisaModelEnv::build(&self.models, &self.deploy);
+            let env = LisaModelEnv::build(&self.gateway.models(), &self.deploy);
+            *self
+                .started
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(env.digest().to_owned());
             let resolved = env.resolve(token.value());
             Ok(LisaEnv {
                 set: resolved
@@ -1005,7 +1017,7 @@ impl RunEnvSource for LisaTokens {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(token.id(), session);
-            let env = LisaModelEnv::build(&self.models, &self.deploy);
+            let env = LisaModelEnv::build(&self.gateway.models(), &self.deploy);
             let resolved = env.resolve(token.value());
             Ok(RunEnv {
                 set: resolved
@@ -1117,8 +1129,138 @@ pub struct ModelGateway {
     pub lisa: Arc<LisaTokens>,
     /// The secrets kept outside the T05 store, for the session scan.
     pub kernel_values: Arc<KernelValues>,
+    /// What an activation reloads and checks here (T04-11).
+    ports: Arc<GatewayPorts>,
     audit: Arc<AuditPipe>,
     listener: Option<TcpListener>,
+}
+
+/// The model gateway's part of an activation (T04-11, T05-14):
+/// `reload.gateway` installs the new generation's providers, routes and
+/// budgets; `model.route` probes its default route.
+pub struct GatewayPorts {
+    gateway: Arc<Gateway>,
+    metering: Arc<Metering>,
+    secrets: Arc<SecretStore>,
+    lisa: Arc<LisaTokens>,
+    prober: Prober,
+}
+
+impl std::fmt::Debug for GatewayPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayPorts").finish_non_exhaustive()
+    }
+}
+
+impl GatewayPorts {
+    /// `reload.gateway`: the providers and routes of the generation the
+    /// `harness` link names, compiled against the factory's providers and
+    /// the keys stored now (as step 10 compiles them), and its `[budget]`,
+    /// go into the gateway (T05-14 `reload`): new requests take them,
+    /// those in flight finish on the old ones. Returns whether LISA's model
+    /// environment changed against the one it was last started with: then
+    /// `lisa` restarts. Before LISA's first start there is nothing to
+    /// restart: that start takes the new environment. Blocking (reads the
+    /// generation's files).
+    ///
+    /// # Errors
+    /// The new generation's models or budgets do not compile; nothing is
+    /// installed then.
+    pub fn reload(&self, paths: &Paths) -> Result<bool, String> {
+        let builtin = paths.builtin_providers();
+        let builtin = std::fs::read_to_string(&builtin)
+            .map_err(|e| format!("cannot read {}: {e}", builtin.display()))?;
+        let view = paths.harness_view();
+        let read = |name: &str| match std::fs::read_to_string(view.join(name)) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("cannot read {name}: {e}")),
+        };
+        let (models, findings) = andromeda_gateway::registry::compile_models(
+            &builtin,
+            read("models/providers.toml")?.as_deref(),
+            read("models/routes.toml")?.as_deref(),
+            &self.secrets.index(),
+        )
+        .map_err(|e| format!("models/: {e}"))?;
+        for finding in &findings {
+            tracing::warn!(?finding, "model routes");
+        }
+        let budgets = generation_budgets(paths)?;
+        let started = self
+            .lisa
+            .started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let outcome = andromeda_gateway::reload::reload(
+            &self.gateway,
+            &self.metering,
+            &self.lisa.deploy,
+            started.as_deref().unwrap_or_default(),
+            models,
+            budgets,
+        );
+        Ok(started.is_some() && outcome.lisa_env_changed)
+    }
+
+    /// Whether `model.route` has something to probe: the default (`chat`)
+    /// route's provider needs no key, or its key is stored (T08 §4.8).
+    #[must_use]
+    pub fn route_key_stored(&self) -> bool {
+        let models = self.gateway.models();
+        let Some(route) = models.routes().strong() else {
+            return false;
+        };
+        models
+            .providers()
+            .get(&route.provider)
+            .is_some_and(|provider| {
+                provider
+                    .secret
+                    .as_ref()
+                    .is_none_or(|name| self.secrets.meta(name).is_some())
+            })
+    }
+
+    /// `model.route`: the default route's provider answers for its model
+    /// (T05 §4.11.3, `ProbeResult::route_ok`), probed as the kernel.
+    ///
+    /// # Errors
+    /// No default route, the probe refused, or the provider did not answer
+    /// as `route_ok` needs; why.
+    pub async fn check_route(&self) -> Result<(), String> {
+        let models = self.gateway.models();
+        let route = models
+            .routes()
+            .strong()
+            .ok_or("the generation routes no default (chat) model")?
+            .clone();
+        let result = self
+            .prober
+            .probe(
+                &models,
+                &route.provider,
+                Some(&route.model),
+                Principal::Kernel,
+                Utc::now(),
+            )
+            .await
+            .map_err(|e| format!("probing {}: {e:?}", route.provider.as_str()))?;
+        if result.route_ok() {
+            return Ok(());
+        }
+        let why = match (&result.error, result.model_listed) {
+            (Some(error), _) => format!("{error:?}"),
+            (None, Some(false)) => format!("the provider does not list {}", route.model),
+            (None, _) => format!("HTTP {:?}", result.http_status),
+        };
+        Err(format!(
+            "{}/{} did not answer: {why}",
+            route.provider.as_str(),
+            route.model
+        ))
+    }
 }
 
 impl std::fmt::Debug for ModelGateway {
@@ -1240,8 +1382,9 @@ impl ModelGateway {
         load_web_token(&web_token, &kernel_values)?;
         let lisa = Arc::new(LisaTokens {
             tokens: Arc::clone(&tokens),
-            models: Arc::clone(step.models),
+            gateway: Arc::clone(&gateway),
             deploy,
+            started: std::sync::Mutex::new(None),
             harness_uid: step.harness_uid,
             web_token,
             stopped: Arc::clone(step.stopped),
@@ -1251,6 +1394,13 @@ impl ModelGateway {
             last: std::sync::Mutex::new(None),
             values: Arc::clone(&kernel_values),
         });
+        let ports = Arc::new(GatewayPorts {
+            gateway: Arc::clone(&gateway),
+            metering: Arc::clone(&metering),
+            secrets: Arc::clone(step.secrets),
+            lisa: Arc::clone(&lisa),
+            prober: Prober::new(Arc::clone(&metering), Arc::clone(step.secrets)),
+        });
         Ok(Self {
             gateway,
             addr,
@@ -1259,9 +1409,17 @@ impl ModelGateway {
             egress_credentials,
             lisa,
             kernel_values,
+            ports,
             audit,
             listener: Some(listener),
         })
+    }
+
+    /// The gateway's part of an activation (T04-11's `reload.gateway`
+    /// and `model.route`).
+    #[must_use]
+    pub fn ports(&self) -> Arc<GatewayPorts> {
+        Arc::clone(&self.ports)
     }
 
     /// Start accepting on the listener step 10 bound; `None` once it was

@@ -200,7 +200,9 @@ impl Gateway {
         *self.models.write().unwrap_or_else(PoisonError::into_inner) = models;
     }
 
-    fn models(&self) -> Arc<CompiledModels> {
+    /// The registry new requests take (the last [`Gateway::set_models`]).
+    #[must_use]
+    pub fn models(&self) -> Arc<CompiledModels> {
         Arc::clone(&self.models.read().unwrap_or_else(PoisonError::into_inner))
     }
 

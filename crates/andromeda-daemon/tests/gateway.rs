@@ -20,6 +20,7 @@ use andromeda_daemon::boot::Booted;
 use andromeda_daemon::gateway::KernelLedger;
 use andromeda_daemon::gateway::LisaEnv;
 use andromeda_daemon::gateway::LisaEnvError;
+use andromeda_daemon::reload::{CheckPorts, ReloadPorts};
 use andromeda_daemon::startup::StartupFailure;
 use andromeda_executor::egress::{CredentialKind, EgressGrant};
 use andromeda_executor::proto::SpawnId;
@@ -27,6 +28,7 @@ use andromeda_gateway::meter::{Attribution, ModelUsageRecord, UsageBy, UsageLedg
 use andromeda_gateway::upstream::Outcome;
 use andromeda_gateway::usage::{Source, Tokens};
 use andromeda_gateway::{FileBackend, SecretSource, SecretStore, SecretValue, TokenLabel};
+use andromeda_harness::reload::Check;
 use chrono::{DurationRound as _, Utc};
 use support::Fixture;
 
@@ -1273,5 +1275,288 @@ async fn a_restart_revokes_every_lisa_and_run_token() {
         "the run's"
     );
     assert_eq!(tokens.live(Utc::now()), 0);
+    kernel.stop("test").await;
+}
+
+// ── T04-11's ports into the gateway (T05-14): `reload.gateway`, `model.route` ──
+
+/// Point the `harness` link at a view of the next generation whose
+/// `models/routes.toml` is `routes` (and `harness.toml`, when given).
+fn next_generation(f: &support::Fixture, home: &Path, routes: &str, harness: Option<&str>) {
+    let link = home.join("harness");
+    let next = f.dir.path().join(format!(
+        "next-view-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(next.join("models")).unwrap();
+    fs::write(next.join("models/routes.toml"), routes).unwrap();
+    if let Some(harness) = harness {
+        fs::write(next.join("harness.toml"), harness).unwrap();
+    }
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&next, &link).unwrap();
+}
+
+/// Routes to another of the mock's models.
+const OTHER_ROUTES: &str = "schema = 1\n[routes]\nchat = { provider = \"anthropic\", model = \"claude-mock-other\" }\n\
+                            [[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-mock-*\"]\n";
+
+/// `reload.gateway` (T04-11, T05-14): the next generation's routes are
+/// what the gateway serves and what LISA's next start is given, and the
+/// change of LISA's model environment against the one it was last started
+/// with restarts `lisa`. Before LISA's first start there is nothing to
+/// restart. Routes that do not compile are refused, and the gateway keeps
+/// serving the ones it had.
+#[tokio::test]
+async fn reload_gateway_installs_the_next_generations_models() {
+    let f = fixture!();
+    let models = f.dir.path().join("lib/defaults/harness/models");
+    fs::create_dir_all(&models).unwrap();
+    fs::write(models.join("routes.toml"), ROUTES).unwrap();
+    let kernel = f.boot().await.unwrap();
+    let served = || {
+        kernel
+            .model_gateway
+            .gateway
+            .models()
+            .routes()
+            .strong()
+            .map(|r| r.model.clone())
+    };
+    assert_eq!(served().as_deref(), Some("claude-mock-smoke"));
+    let generation = andromeda_core::GenerationId::new(2).unwrap();
+    let parts = kernel.kernel_parts();
+
+    // LISA never started: nothing to restart, the routes installed.
+    next_generation(&f, &f.home(), OTHER_ROUTES, None);
+    let reloaded = parts.for_generation(generation).gateway().await.unwrap();
+    assert!(!reloaded.lisa_args_changed);
+    assert_eq!(served().as_deref(), Some("claude-mock-other"));
+
+    // LISA started with these routes; the next generation changes them:
+    // `lisa` restarts, and its next start names the new model.
+    let started = env(&kernel.gateway_start.lisa.for_next_start().await.unwrap());
+    assert!(started.values().any(|v| v.contains("claude-mock-other")));
+    next_generation(&f, &f.home(), ROUTES, None);
+    let reloaded = parts.for_generation(generation).gateway().await.unwrap();
+    assert!(reloaded.lisa_args_changed);
+    let next = env(&kernel.gateway_start.lisa.for_next_start().await.unwrap());
+    assert!(
+        next.values().any(|v| v.contains("claude-mock-smoke")),
+        "{next:?}"
+    );
+    // The same routes again: nothing for LISA to restart for.
+    let reloaded = parts.for_generation(generation).gateway().await.unwrap();
+    assert!(!reloaded.lisa_args_changed);
+
+    // Routes that do not compile: refused, nothing installed.
+    next_generation(&f, &f.home(), "schema = 1\n[routes]\nchat = 7\n", None);
+    let refused = parts
+        .for_generation(generation)
+        .gateway()
+        .await
+        .unwrap_err();
+    assert!(refused.contains("models/"), "{refused}");
+    assert_eq!(served().as_deref(), Some("claude-mock-smoke"));
+    // A `harness.toml` that does not validate refuses the budgets the same
+    // way, before anything is installed.
+    next_generation(
+        &f,
+        &f.home(),
+        OTHER_ROUTES,
+        Some("schema = 1\n[budget]\nnot_a_field = 1\n"),
+    );
+    let refused = parts
+        .for_generation(generation)
+        .gateway()
+        .await
+        .unwrap_err();
+    assert!(refused.contains("harness.toml"), "{refused}");
+    assert_eq!(served().as_deref(), Some("claude-mock-smoke"));
+    kernel.stop("test").await;
+}
+
+/// `model.route` (T08 §4.8, T05 §4.11.3): the default route's provider is
+/// probed as the kernel and must list the routed model; one it does not
+/// list fails the check. Without the provider's key there is nothing to
+/// probe (`route_key_stored`), so the check is not planned.
+#[tokio::test]
+async fn model_route_probes_the_default_route() {
+    use andromeda_mock_upstream::{Mock, scenario, serve, tls, upstream};
+    let f = fixture!();
+    let pki = tls::generate(&["localhost"]).unwrap();
+    let ca = f.dir.path().join("ca.pem");
+    fs::write(&ca, &pki.ca_pem).unwrap();
+    let key = "sk-openai-provider-key-for-the-mock";
+    let scenarios = scenario::load_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/mock-upstream/scenarios"),
+    )
+    .unwrap();
+    let mock = Mock::new(
+        scenarios,
+        Mock::parse_keys(&format!("schema = 1\n[keys]\n\"localhost\" = \"{key}\"\n")).unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = upstream(std::sync::Arc::clone(&mock));
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::clone(&pki.server));
+    tokio::spawn(async move { match serve::tls(listener, app, acceptor).await {} });
+    let providers = f.dir.path().join("lib/providers/builtin.toml");
+    let shipped = fs::read_to_string(&providers).unwrap();
+    fs::write(
+        &providers,
+        shipped.replacen(
+            "base_url = \"https://api.openai.com/v1\"",
+            &format!("base_url = \"https://localhost:{port}/v1\"\nnetwork = \"local\""),
+            1,
+        ),
+    )
+    .unwrap();
+    let good = fs::read_to_string(&f.config).unwrap();
+    fs::write(
+        &f.config,
+        format!("{good}[gateway]\nca_bundle = \"{}\"\n", ca.display()),
+    )
+    .unwrap();
+    let models = f.dir.path().join("lib/defaults/harness/models");
+    fs::create_dir_all(&models).unwrap();
+    // The OpenAI family: the mock tells it by its host, `localhost`.
+    fs::write(
+        models.join("routes.toml"),
+        "schema = 1\n[routes]\nchat = { provider = \"openai\", model = \"gpt-mock-smoke\" }\n\
+         [[allow]]\nprovider = \"openai\"\nmodels = [\"gpt-mock-*\"]\n",
+    )
+    .unwrap();
+    // No key yet: nothing to probe.
+    let kernel = f.boot().await.unwrap();
+    let generation = andromeda_core::GenerationId::new(2).unwrap();
+    assert!(
+        !kernel
+            .kernel_parts()
+            .for_generation(generation)
+            .route_key_stored()
+    );
+    kernel.stop("test").await;
+    {
+        let (backend, _) = FileBackend::open(&f.kernel().join("secrets")).unwrap();
+        let store = SecretStore::open(Box::new(backend)).unwrap();
+        store
+            .put(
+                SecretName::new("openai_api_key").unwrap(),
+                SecretValue::new(key.as_bytes().to_vec()).unwrap(),
+                Principal::Operator,
+                SecretSource::Stdin,
+                Utc::now(),
+            )
+            .unwrap();
+    }
+    let kernel = f.boot().await.unwrap();
+    let kernel_parts = kernel.kernel_parts();
+    let answers = kernel_parts.for_generation(generation);
+    assert!(answers.route_key_stored());
+    let limit = Duration::from_secs(10);
+    let listed = answers.run(Check::ModelRoute, limit).await;
+    let unlisted = {
+        next_generation(
+            &f,
+            &f.home(),
+            "schema = 1\n[routes]\nchat = { provider = \"openai\", model = \"gpt-not-served\" }\n\
+             [[allow]]\nprovider = \"openai\"\nmodels = [\"gpt-*\"]\n",
+            None,
+        );
+        kernel_parts
+            .for_generation(generation)
+            .gateway()
+            .await
+            .unwrap();
+        kernel_parts
+            .for_generation(generation)
+            .run(Check::ModelRoute, limit)
+            .await
+    };
+    kernel.stop("test").await;
+    assert_eq!(listed, Ok(()), "the mock lists gpt-mock-smoke");
+    let refused = unlisted.unwrap_err();
+    assert!(refused.contains("gpt-not-served"), "{refused}");
+}
+
+/// A `harness.toml` and model change reloads and verifies through the
+/// kernel's own ports, the way T08-7's applier settles an activation (steps
+/// 8 and 9, `reload_and_verify`): the rules reload, the gateway takes the
+/// new routes and budgets, `policy.load` passes, and the activation is
+/// verified, where `reload.gateway` used to roll every such change back.
+#[tokio::test]
+async fn a_harness_and_model_change_reloads_and_verifies() {
+    use andromeda_core::HarnessKind;
+    use andromeda_harness::reload::Activation;
+    let f = fixture!();
+    let models = f.dir.path().join("lib/defaults/harness/models");
+    fs::create_dir_all(&models).unwrap();
+    fs::write(models.join("routes.toml"), ROUTES).unwrap();
+    let kernel = f.boot().await.unwrap();
+    // The next generation: the current policy, other routes, a budget.
+    let link = kernel.paths.harness_view();
+    let next = f.dir.path().join("next-generation");
+    fs::create_dir_all(next.join("policy")).unwrap();
+    for entry in fs::read_dir(link.join("policy")).unwrap() {
+        let path = entry.unwrap().path();
+        fs::copy(&path, next.join("policy").join(path.file_name().unwrap())).unwrap();
+    }
+    fs::create_dir_all(next.join("models")).unwrap();
+    fs::write(next.join("models/routes.toml"), OTHER_ROUTES).unwrap();
+    fs::write(
+        next.join("harness.toml"),
+        "schema = 1\n[budget.daily]\nrequests = 1000\n",
+    )
+    .unwrap();
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&next, &link).unwrap();
+    let store_dir = tempfile::tempdir().unwrap();
+    let store =
+        andromeda_harness::store::GenerationStore::open(&store_dir.path().join("g")).unwrap();
+    let lock = store.lock().unwrap();
+    let activation = Activation {
+        kinds: [HarnessKind::HarnessParam, HarnessKind::ModelRoute]
+            .into_iter()
+            .collect(),
+        ..Activation::default()
+    };
+    let kernel_parts = kernel.kernel_parts();
+    let answers = kernel_parts.for_generation(andromeda_core::GenerationId::new(2).unwrap());
+    let verified = andromeda_daemon::reload::reload_and_verify(
+        &lock,
+        &activation,
+        &std::collections::BTreeSet::new(),
+        &answers,
+        &answers,
+        andromeda_daemon::reload::Limits {
+            total: Duration::from_secs(30),
+            lisa_health: Duration::from_secs(10),
+        },
+    )
+    .await;
+    assert!(verified.result.ok, "{:?}", verified.failures);
+    assert!(verified.failures.is_empty(), "{:?}", verified.failures);
+    assert!(
+        verified
+            .result
+            .checks
+            .iter()
+            .any(|c| c.name == "policy.load" && c.ok)
+    );
+    assert_eq!(
+        kernel
+            .model_gateway
+            .gateway
+            .models()
+            .routes()
+            .strong()
+            .map(|r| r.model.clone())
+            .as_deref(),
+        Some("claude-mock-other")
+    );
     kernel.stop("test").await;
 }

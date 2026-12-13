@@ -772,13 +772,17 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
   - 所以崩溃时：第 8、9 步中途崩溃留下日志且 `verify` 为空；回滚之前崩溃留下 `verify.ok == false` 的当前代际。启动时的恢复（第 8 步的其余部分，Track B 的 #345）据此区分：
     被打断、没有验证结果的激活留作当前代际（审计 `generation.activated`，`verified: false`），只有记下了失败的才回滚到 `journal.from` 的内容（T08 §4.8 第 9 步，F07 §4.1 第 1 行），来源是 `rollback` 的代际不再回滚。
     失败的变更已 `acknowledge` 之后、回滚自己的验证被崩溃打断时，启动时还不会再验证这次回滚：#345 把它列为第 8 步还缺的部分。
-- **别的部分的端口**一律失败并写明缺什么（`activation::missing`），而不是默认通过，所以需要它们的变更会被回滚：网关（Track C：`ModelGateway` 要保存 `GatewayDeploy` 与 LISA 启动时环境的摘要、`LisaTokens` 按新模型构造环境，才能调用 T05-14 的 `reload`；出网代理的规则已跟随内核上下文）、
-  工具列表变更通知（T09：MCP 服务器是 LISA 的子进程，内核没有通道，也还不提供代际的工具）、界面面板（T13，T08-16 推迟到 v0.3）、通道服务（T11 M2，本构建不运行）、`model.route`（Track C 的连通性探测）、`tool.selftest`（T09）、`packages.present`（T08-10，Track B）。
-  `route_key_stored` 在 Track C 接上之前回答“已录入”：不知道不能成为跳过 `model.route` 的理由。
+- **网关的端口**（T05-14，Track C）：`reload.gateway` 由第 10 步的 `GatewayPorts`（`KernelParts::with_gateway`）把新代际的服务商、路由（出厂服务商加代际的 `models/`，按当前已录入的 key 编译，与第 10 步相同）与 `[budget]` 交给网关：新请求立即用上，在途请求在原代际上完成；
+  编译不过的不装进去、这一步失败。`LisaTokens` 按网关当前的注册表构造 LISA 与每次运行的环境，并记下上一次给 LISA 启动的环境摘要：摘要变了才重启 `lisa`，LISA 还没启动过时不必重启（它下一次启动就拿新环境）。
+  `model.route` 由网关的 `Prober` 以内核主体探测缺省（`chat`）路由的服务商，模型须在其列表里（`ProbeResult::route_ok`）；`route_key_stored` 看缺省路由的服务商是否不需要 key 或 key 已录入。没有网关的 `KernelParts`（部分测试）对这两项写明缺网关。
+- **工具的端口**：`reload.tools` 没有东西要发：MCP 服务器（T09）是 LISA 的子进程，启动时读代际的工具（T09 §4.6；LISA 不处理 `list_changed`，T11 §12 第 10 条），而每个 `Tool` 变更都重启 `lisa`（`ReloadPlan`），这次重启就是它的重载。
+- **别的部分的端口**一律失败并写明缺什么（`activation::missing`），而不是默认通过，所以需要它们的变更会被回滚：界面面板（T13，T08-16 推迟到 v0.3）、通道服务（T11 M2，本构建不运行）、
+  `tool.selftest`（经执行器运行工具的自检，Track C 接 Track B 的执行接口，待做）、`packages.present`（T08-10，Track B）。
 - **还没接上的**：生产用的 `Applier`（T08-7 第二部分，Track B）在 `apply` 与写下 `generation.activated` 之后调用 `settle`，把 `Settled::RolledBack` 映射成 `rolled_back`（`ChangeService::failed` 目前把未知的失败码退回 `approved`，需要为验证失败加一个转 `rolled_back` 的码），`Settled::Superseded` 同样不是 `applied`；
   v1 任务接口的规则（`TaskService::with_rules`）仍是启动时的（v0.2 里没有东西信任 v1 的任务）；漂移扫描的接线（本行的另一半）未做。
 - **已知的限制**（#340 评审的 NOTE，未改）：
-  - 在 Track C 接上网关与工具端口之前，`HarnessParam`、模型、`Tool`、`Channel` 的变更都会因这些端口失败而回滚：失败关闭是安全的，但也挡住了工具的自我修改（F03）。
+  - `HarnessParam` 与模型的变更现在可以生效并通过验证（测试 `a_harness_and_model_change_reloads_and_verifies`）。`Tool` 变更：声明了自检的工具因 `tool.selftest` 未接而回滚；没有自检的可以生效，但 LISA 还看不到代际的工具（T09-7 未做：经 MCP 暴露并调用代际工具，以及清单的 `requires` 如何变成授权，T09 §9 第 2 条，待 T02/T08 决定）。
+    `Channel` 的变更因本构建不运行通道服务而回滚。
   - `Unrecovered`、`Superseded` 与回滚自己验证失败都不进入安全模式，也不建待处理项；一个在就绪前挂住的 `lisa` 不会崩溃循环，也就触发不了安全模式（F07 §3.2）。升级由调用方处理。
   - ADR 0007（缺失的观测要显式表示）：`KernelParts::new` 读不了当前的 `[loop]` 时取默认值，应当记为未知、下一次策略重载当作已变化；`all_tools` 读不了 `tools/` 时得到空集合，于是出厂层更新后一个自检都不跑。
   - `settle` 在 `restart_lisa` 期间持有 `generations/.lock`：等 LISA 的预检 P2–P4 也拿这把锁时会死锁，届时预检要在锁外做，或由 `settle` 把锁交给它。
