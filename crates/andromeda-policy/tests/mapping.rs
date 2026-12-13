@@ -479,8 +479,13 @@ fn the_loader_refuses_malformed_files() {
             MAPPING.replacen("origin = \"task\"", "origin = \"subagent\"", 1),
         ),
         (
+            // No case is pending since #369: one is given an empty reason.
             "empty pending",
-            MAPPING.replacen("pending = \"T11", "pending = \" \" # \"T11", 1),
+            MAPPING.replacen(
+                "id = \"list_workspace_directory\"",
+                "id = \"list_workspace_directory\"\npending = \" \"",
+                1,
+            ),
         ),
         (
             "missing expect",
