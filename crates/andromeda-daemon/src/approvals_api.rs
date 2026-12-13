@@ -61,6 +61,40 @@ pub const CANCEL_CAUSE: &str = "abandoned";
 /// the helper's cgroup base.
 pub type OriginCheck = fn(Option<i32>, Option<u64>, &crate::origin::OriginFacts) -> Option<String>;
 
+/// The base of the helper's spawn cgroups for check 2 (F04 §6.2.2), read
+/// at each decision: `boot` reads step 7's link, the connection current
+/// then ([`delegated_cgroup_base`] of its handshake). `None` gives check 2
+/// no evidence.
+pub type CgroupBase = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// Check 2's evidence from a helper's handshake: `HelloOk.capabilities.
+/// cgroup.base` only when `cgroup.delegated` is true. An undelegated
+/// helper reports its own cgroup, which is no spawn's (T06 §4.10.1, T04
+/// §4.3 step 7, F04 §6.2.2); no handshake, no base.
+#[must_use]
+pub fn delegated_cgroup_base(
+    handshake: Option<&andromeda_executor::proto::HelperCapabilities>,
+) -> Option<String> {
+    let cgroup = &handshake?.cgroup;
+    if !cgroup.delegated {
+        return None;
+    }
+    cgroup
+        .base
+        .as_ref()
+        .map(|base| base.to_string_lossy().into_owned())
+}
+
+/// What the origin check compares the caller with, now: the agents' UIDs
+/// and the helper's cgroup base as step 7's link reports it at this
+/// decision.
+fn origin_facts(s: &ApprovalsState) -> crate::origin::OriginFacts {
+    crate::origin::OriginFacts {
+        agents: s.agents.clone(),
+        cgroup_base: (s.cgroup_base)(),
+    }
+}
+
 /// Whether the harness created a session (`SessionService::harness_owns`;
 /// nothing before the session service runs).
 pub type Owns = Arc<dyn Fn(SessionId) -> bool + Send + Sync>;
@@ -71,8 +105,11 @@ pub struct ApprovalsState {
     pub broker: ApprovalBroker,
     pub owns: Owns,
     pub stopped: Arc<AtomicBool>,
-    /// `lisa`'s and `agent`'s UIDs, and the helper's cgroup base.
-    pub origin_facts: crate::origin::OriginFacts,
+    /// `lisa`'s and `agent`'s UIDs.
+    pub agents: Vec<u32>,
+    /// The helper's cgroup base, read at each decision (not once: the link
+    /// reconnects, and a new handshake may report another base).
+    pub cgroup_base: CgroupBase,
     pub origin: OriginCheck,
 }
 
@@ -518,7 +555,7 @@ pub async fn decide(
     // Step 4.
     if caller.principal == Principal::Operator
         && caller.listener == ListenerKind::Control
-        && let Some(evidence) = (s.origin)(caller.pid, caller.pid_start, &s.origin_facts)
+        && let Some(evidence) = (s.origin)(caller.pid, caller.pid_start, &origin_facts(&s))
     {
         tracing::warn!(pid = ?caller.pid, %evidence, "a decision from the agent's surface was refused");
         return error(

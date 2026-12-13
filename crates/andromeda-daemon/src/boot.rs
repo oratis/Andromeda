@@ -2091,17 +2091,16 @@ impl Booted {
                 Arc::new(move |id| sessions.as_ref().is_some_and(|s| s.harness_owns(id)))
             },
             stopped: Arc::clone(&self.stopped),
-            origin_facts: crate::origin::OriginFacts {
-                agents: vec![self.accounts.harness, self.accounts.tool],
-                // From the helper's handshake, `HelloOk.capabilities.cgroup.
-                // base` (T06 §4.10.1), only when `cgroup.delegated` is true:
-                // an undelegated helper reports its own cgroup, which is no
-                // spawn's (T04 §4.3 step 7, F04 §6.2.2). Read at each
-                // decision from step 7's link (the connection current then),
-                // never copied here once: the link reconnects, and a new
-                // handshake may report another base (#287 re-review). Until
-                // step 7's link is in `Booted`, check 2 has no evidence.
-                cgroup_base: None,
+            agents: vec![self.accounts.harness, self.accounts.tool],
+            // Check 2's base, from step 7's link at each decision (the
+            // connection current then), never copied here once: the link
+            // reconnects, and a new handshake may report another base
+            // (#287 re-review). Only a delegated helper's base counts.
+            cgroup_base: {
+                let helper = self.helper.clone();
+                Arc::new(move || {
+                    crate::approvals_api::delegated_cgroup_base(helper.handshake().as_deref())
+                })
             },
             origin: self.origin_check,
         }
@@ -2607,6 +2606,11 @@ impl Booted {
                 Arc::new(move || Arc::clone(&context.snapshot().posture))
             },
             hidden: Arc::clone(&hidden),
+            // The proxy behind step 10's listener: `lisa`'s `harness-*`.
+            egress: Some(andromeda_executor::EgressConfig {
+                credentials: Arc::clone(&self.model_gateway.egress_credentials),
+                listen: self.model_gateway.addr,
+            }),
             audit: Arc::new(self.audit.clone()) as Arc<dyn crate::supervisor::ServiceAudit>,
             // The running kernel does not roll back (T04-12): until T04-11
             // part 2's reload ports it cannot take a new generation's rules

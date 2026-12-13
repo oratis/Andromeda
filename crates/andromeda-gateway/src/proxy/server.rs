@@ -29,6 +29,7 @@ use super::body::{Prepared, check_content_type, prepare};
 use super::handoff::{
     ConnectionSlot, FirstLine, Handoff, Rewind, origin_form, read_first_line, trim_line,
 };
+use super::own_origin::{Absolute, Class, OwnOrigin};
 use super::refusal::Refusal;
 use super::route::{ProviderRef, RouteKind, Target, family_of, parse_target, provider};
 use crate::audit::{AuditPipe, RequestAudit};
@@ -261,7 +262,33 @@ impl Gateway {
             }
             _ => return,
         };
-        let line = trim_line(&line);
+        // The gateway's own origin in absolute form (LISA's proxy agent, T11
+        // §9 #13) is the gateway's, in origin form; another loopback
+        // destination is refused here, never handed to the proxy.
+        let own = OwnOrigin::of(local);
+        let (read, line) = match own.classify(trim_line(&line)) {
+            Class::Own(origin) => {
+                let ending: &[u8] = if line.ends_with(b"\r\n") {
+                    b"\r\n"
+                } else {
+                    b"\n"
+                };
+                let mut rewritten = origin.clone();
+                rewritten.extend_from_slice(ending);
+                rewritten.extend_from_slice(&read[line.len()..]);
+                (rewritten, origin)
+            }
+            Class::Refused => {
+                self.audit.unauthenticated();
+                let _ = stream.write_all(&plain_403(LOOPBACK_REFUSED)).await;
+                return;
+            }
+            Class::Other => {
+                let trimmed = trim_line(&line).to_vec();
+                (read, trimmed)
+            }
+        };
+        let line = line.as_slice();
         if let Some(handoff) = &self.handoff
             && handoff.claims(line)
         {
@@ -293,7 +320,7 @@ impl Gateway {
         let gateway = Arc::clone(&self);
         let service = service_fn(move |request| {
             let gateway = Arc::clone(&gateway);
-            async move { Ok::<_, Infallible>(gateway.handle(request, remote, peer).await) }
+            async move { Ok::<_, Infallible>(gateway.handle(request, remote, peer, own).await) }
         });
         let _ = http1::Builder::new()
             .timer(TokioTimer::new())
@@ -308,6 +335,7 @@ impl Gateway {
         request: Request<Incoming>,
         remote: SocketAddr,
         peer: Peer,
+        own: OwnOrigin,
     ) -> Response<GatewayBody> {
         // A client that leaves after G4 while its body is read or waits for
         // memory quota is audited too (#203 review).
@@ -317,7 +345,12 @@ impl Gateway {
         };
         let mut family = None;
         let admitted = self
-            .admit(request, remote, peer, &mut abandoned.seen, &mut family)
+            .admit(
+                request,
+                (remote, peer, own),
+                &mut abandoned.seen,
+                &mut family,
+            )
             .await;
         let seen = abandoned.seen.take();
         match admitted {
@@ -354,17 +387,12 @@ impl Gateway {
     async fn admit(
         &self,
         request: Request<Incoming>,
-        remote: SocketAddr,
-        peer: Peer,
+        (remote, peer, own): (SocketAddr, Peer, OwnOrigin),
         seen: &mut Option<RequestAudit>,
         family: &mut Option<Family>,
     ) -> Result<Admitted, Refusal> {
         let (mut parts, body) = request.into_parts();
-        // A later request on a kept-alive connection is parsed by hyper:
-        // it must be origin-form too.
-        if parts.uri.scheme().is_some() || parts.uri.authority().is_some() {
-            return Err(Refusal::bad_request("target", "not a gateway request"));
-        }
+        own_target(own, &mut parts)?;
         let models = self.models();
         let path_and_query = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
         // G2 and G5 together: the route whitelist is public (T05 §4.6.4),
@@ -618,6 +646,39 @@ fn platform_peer() -> Option<Arc<dyn PeerUid>> {
 #[cfg(not(target_os = "linux"))]
 fn platform_peer() -> Option<Arc<dyn PeerUid>> {
     None
+}
+
+/// A later request on a kept-alive connection is parsed by hyper: it must
+/// be origin form, or this listener's own origin in absolute form (LISA's
+/// proxy agent sends every request that way, T11 §9 #13); another loopback
+/// destination is refused, anything else is not the gateway's. The proxy
+/// credential LISA's agent adds is dropped: never the gateway's, never
+/// read, never forwarded (the gateway token decides).
+fn own_target(own: OwnOrigin, parts: &mut hyper::http::request::Parts) -> Result<(), Refusal> {
+    match own.request(&parts.uri) {
+        None | Some(Absolute::Own) => {}
+        Some(Absolute::Refused) => return Err(Refusal::new(403, "forbidden", LOOPBACK_REFUSED)),
+        Some(Absolute::Other) => {
+            return Err(Refusal::bad_request("target", "not a gateway request"));
+        }
+    }
+    parts.headers.remove(hyper::header::PROXY_AUTHORIZATION);
+    Ok(())
+}
+
+/// Why a loopback destination other than the gateway's own origin is
+/// refused on the shared listener (`own_origin`).
+const LOOPBACK_REFUSED: &str =
+    "a local destination other than the gateway is not served through this listener";
+
+fn plain_403(reason: &str) -> Vec<u8> {
+    let body = Refusal::new(403, "forbidden", reason).body().to_string();
+    format!(
+        "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
 }
 
 fn plain_400(reason: &str) -> Vec<u8> {
