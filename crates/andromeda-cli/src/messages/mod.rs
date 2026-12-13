@@ -667,6 +667,11 @@ pub(crate) enum ApprovalsMsg {
     AgentSurface {
         evidence: String,
     },
+    /// The refusal is `no_new_privs` (F04 §6.2.2 check 4(a)): this shell has
+    /// the flag the agent's processes have.
+    AgentSurfaceNoNewPrivs {
+        evidence: String,
+    },
     NeedsDigest,
     HarnessContext,
     ScopeNotOffered {
@@ -1339,6 +1344,9 @@ pub(crate) enum DoctorMsg {
     ProcReadable,
     ProcHidden,
     NoProc,
+    NoNewPrivsClear,
+    NoNewPrivsSet,
+    NoNewPrivsUnknown,
     TerminalPrivate,
     TerminalGroupWritable,
     NoTerminal,
@@ -1512,6 +1520,7 @@ mod tests {
                 ApprovalsMsg::Denied { .. } => "Approvals::Denied",
                 ApprovalsMsg::Replaced => "Approvals::Replaced",
                 ApprovalsMsg::AgentSurface { .. } => "Approvals::AgentSurface",
+                ApprovalsMsg::AgentSurfaceNoNewPrivs { .. } => "Approvals::AgentSurfaceNoNewPrivs",
                 ApprovalsMsg::NeedsDigest => "Approvals::NeedsDigest",
                 ApprovalsMsg::HarnessContext => "Approvals::HarnessContext",
                 ApprovalsMsg::ScopeNotOffered { .. } => "Approvals::ScopeNotOffered",
@@ -1738,6 +1747,7 @@ mod tests {
         "ApplyUnavailable",
         "Approvals::ActionsTitle",
         "Approvals::AgentSurface",
+        "Approvals::AgentSurfaceNoNewPrivs",
         "Approvals::Ambiguous",
         "Approvals::Approved",
         "Approvals::AskStats",
@@ -2263,6 +2273,11 @@ mod tests {
                 ApprovalsMsg::AgentSurface {
                     evidence: "controlling tty /dev/pts/3 owned by agent".into(),
                 },
+                ApprovalsMsg::AgentSurfaceNoNewPrivs {
+                    evidence: "process 4242 runs with no_new_privs, as every spawn of the \
+                               privileged helper does"
+                        .into(),
+                },
                 ApprovalsMsg::NeedsDigest,
                 ApprovalsMsg::HarnessContext,
                 ApprovalsMsg::ScopeNotOffered {
@@ -2716,6 +2731,9 @@ mod tests {
             DoctorMsg::ProcReadable => "ProcReadable",
             DoctorMsg::ProcHidden => "ProcHidden",
             DoctorMsg::NoProc => "NoProc",
+            DoctorMsg::NoNewPrivsClear => "NoNewPrivsClear",
+            DoctorMsg::NoNewPrivsSet => "NoNewPrivsSet",
+            DoctorMsg::NoNewPrivsUnknown => "NoNewPrivsUnknown",
             DoctorMsg::TerminalPrivate => "TerminalPrivate",
             DoctorMsg::TerminalGroupWritable => "TerminalGroupWritable",
             DoctorMsg::NoTerminal => "NoTerminal",
@@ -2764,6 +2782,9 @@ mod tests {
         "LimitsNotDelegated",
         "LisaWebNotReported",
         "LisaWebReachable",
+        "NoNewPrivsClear",
+        "NoNewPrivsSet",
+        "NoNewPrivsUnknown",
         "NoProc",
         "NoSandbox",
         "NoTerminal",
@@ -3132,6 +3153,9 @@ mod tests {
             DoctorMsg::ProcReadable,
             DoctorMsg::ProcHidden,
             DoctorMsg::NoProc,
+            DoctorMsg::NoNewPrivsClear,
+            DoctorMsg::NoNewPrivsSet,
+            DoctorMsg::NoNewPrivsUnknown,
             DoctorMsg::TerminalPrivate,
             DoctorMsg::TerminalGroupWritable,
             DoctorMsg::NoTerminal,

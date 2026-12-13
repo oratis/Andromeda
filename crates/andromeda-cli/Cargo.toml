@@ -79,10 +79,16 @@ andromeda-daemon.workspace = true
 # rescue's store steps (T10-17) are tested on a real capability store, laid
 # out as andromedad's preflight lays out LISA_HOME.
 andromeda-lisa.workspace = true
+# The rescue tests build volumes through the runtime's fault hooks
+# (`volume::{Faults, Options, ensure_volume_with}`), which are compiled only
+# with `fault-injection` (T03-12). Test builds only: the shipped CLI keeps
+# the plain dependency above.
+andromeda-runtime = { workspace = true, features = ["fault-injection"] }
 axum.workspace = true
 # A pseudo-terminal for the `keys add` echo test (T10-5) and `exec`'s
-# exit-time input flush (T10-8).
-rustix = { version = "1.1.6", features = ["fs", "process", "pty", "termios"] }
+# exit-time input flush (T10-8); `thread`: a test thread sets
+# `no_new_privs` to start the CLI as a hardened shell would (F04 §6.2.2).
+rustix = { version = "1.1.6", features = ["fs", "process", "pty", "termios", "thread"] }
 tempfile = "3.20.0"
 tokio.workspace = true
 

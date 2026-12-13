@@ -71,29 +71,44 @@ pub struct Migration {
 /// v0.2.0 ships no migration; the first will be 1 → 2.
 pub static MIGRATIONS: &[Migration] = &[];
 
-/// Crash points for tests: each stops as if the process died there. They
-/// are compiled in; moving them behind the `fault-injection` feature is
-/// T03-12.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Faults {
-    /// After this many renames of a commit or an undo.
-    pub crash_after_renames: Option<usize>,
-    /// After `VERSION` is written, before the journal records the step.
-    pub crash_after_version: bool,
-    /// After `prepare` staged its files, before the manifest is written.
-    pub crash_in_prepare: bool,
-    /// While the first manifest is written: its temporary file exists.
-    pub crash_writing_manifest: bool,
-}
-
 pub type Available<'a> = &'a dyn Fn(&Path) -> io::Result<u64>;
 
-pub struct Options<'a> {
-    pub migrations: &'a [Migration],
-    pub current: u32,
-    /// Free bytes on the volume holding the given path.
-    pub available: Available<'a>,
-    pub faults: Faults,
+#[cfg(feature = "fault-injection")]
+pub use self::injection::{Faults, Options};
+#[cfg(not(feature = "fault-injection"))]
+use self::injection::{Faults, Options};
+
+/// What a start runs with. Public, with [`ensure_volume_with`] and
+/// [`restore_backup_with`], only under the `fault-injection` feature (T03
+/// §6): a production build always runs this release's migrations with no
+/// crash point set.
+mod injection {
+    use super::{Available, Migration};
+
+    /// Crash points for tests: each stops as if the process died there,
+    /// leaving every file as it is (§6 M1–M4).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    #[allow(clippy::struct_excessive_bools, clippy::struct_field_names)] // a flag per point
+    pub struct Faults {
+        /// After this many renames of a commit or an undo (M2).
+        pub crash_after_renames: Option<usize>,
+        /// After the commit and its manifest, before `VERSION` is written (M3).
+        pub crash_before_version: bool,
+        /// After `VERSION` is written, before the journal records the step (M4).
+        pub crash_after_version: bool,
+        /// After `prepare` staged its files, before the manifest is written (M1).
+        pub crash_in_prepare: bool,
+        /// While the first manifest is written: its temporary file exists (M1).
+        pub crash_writing_manifest: bool,
+    }
+
+    pub struct Options<'a> {
+        pub migrations: &'a [Migration],
+        pub current: u32,
+        /// Free bytes on the volume holding the given path.
+        pub available: Available<'a>,
+        pub faults: Faults,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -842,7 +857,7 @@ impl Renamer {
 /// See [`MigrationError::code`]. `VERSION` keeps its old value on any error.
 pub fn ensure_volume(paths: &Paths, now: DateTime<Utc>) -> Result<VolumeStatus, MigrationError> {
     let available = |path: &Path| fs4::available_space(path);
-    ensure_volume_with(
+    ensure(
         paths,
         now,
         &Options {
@@ -855,11 +870,20 @@ pub fn ensure_volume(paths: &Paths, now: DateTime<Utc>) -> Result<VolumeStatus, 
 }
 
 /// [`ensure_volume`] with an explicit migration list, target schema, free
-/// space probe and crash points.
+/// space probe and crash points (`fault-injection` only).
 ///
 /// # Errors
 /// See [`MigrationError::code`].
+#[cfg(feature = "fault-injection")]
 pub fn ensure_volume_with(
+    paths: &Paths,
+    now: DateTime<Utc>,
+    options: &Options<'_>,
+) -> Result<VolumeStatus, MigrationError> {
+    ensure(paths, now, options)
+}
+
+fn ensure(
     paths: &Paths,
     now: DateTime<Utc>,
     options: &Options<'_>,
@@ -1008,6 +1032,9 @@ fn run_step(
     if manifest.committed_at.is_none() {
         manifest.committed_at = Some(now);
         write_json(&manifest_path(&backup), &manifest)?;
+    }
+    if options.faults.crash_before_version {
+        return Err(crash(&layout.version));
     }
     write_version(layout, to)?;
     if options.faults.crash_after_version {
@@ -1353,15 +1380,25 @@ pub fn restore_backup(
     target: u32,
     now: DateTime<Utc>,
 ) -> Result<Restored, MigrationError> {
-    restore_backup_with(paths, target, now, Faults::default())
+    restore(paths, target, now, Faults::default())
 }
 
-/// [`restore_backup`] with crash points.
+/// [`restore_backup`] with crash points (`fault-injection` only).
 ///
 /// # Errors
 /// See [`restore_backup`].
-#[allow(clippy::too_many_lines)] // the F07 §4.5 steps in order
+#[cfg(feature = "fault-injection")]
 pub fn restore_backup_with(
+    paths: &Paths,
+    target: u32,
+    now: DateTime<Utc>,
+    faults: Faults,
+) -> Result<Restored, MigrationError> {
+    restore(paths, target, now, faults)
+}
+
+#[allow(clippy::too_many_lines)] // the F07 §4.5 steps in order
+fn restore(
     paths: &Paths,
     target: u32,
     now: DateTime<Utc>,

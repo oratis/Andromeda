@@ -507,8 +507,10 @@ impl SessionDirs {
             let _ = fs::remove_file(&tmp);
             return Err(SessionStoreError::Io { path: tmp, source });
         }
+        crash_point!(C1);
         let path = dir.join(CHECKPOINT);
         fs::rename(&tmp, &path).map_err(io(&path))?;
+        crash_point!(C2);
         sync_dir(&dir)
     }
 
