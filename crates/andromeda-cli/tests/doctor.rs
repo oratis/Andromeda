@@ -140,7 +140,7 @@ fn complete() -> Vec<(&'static str, StatusCode, Value)> {
             audit_page(
                 vec![activated(
                     40,
-                    json!({"generation": 3, "previous": 2, "source": "factory_update",
+                    json!({"generation": 3, "previous": 2, "source": "factory_update", "overlay": "kept",
                        "overlay_dropped": null, "conflicts": 0, "conflict_paths": [],
                        "conflicts_unlisted": 0}),
                 )],
@@ -521,7 +521,7 @@ fn every_daemon_string_is_sanitized() {
                 *body = audit_page(
                     vec![activated(
                         9,
-                        json!({"generation": 3, "source": "factory_update",
+                        json!({"generation": 3, "source": "factory_update", "overlay": "kept",
                                "overlay_dropped": null, "conflicts": 1,
                                "conflict_paths": [evil], "conflicts_unlisted": 0}),
                     )],
@@ -622,8 +622,8 @@ fn factory_update_names_the_files_the_overlay_kept() {
             vec![activated(
                 80,
                 json!({"generation": 8, "previous": 7, "source": "factory_update",
-                       "overlay_dropped": "harness.toml: unknown key", "conflicts": 5,
-                       "conflict_paths": ["andromeda:harness.toml"], "conflicts_unlisted": 0}),
+                       "overlay": "dropped", "overlay_dropped": "harness.toml: unknown key",
+                       "conflicts": 0, "conflict_paths": [], "conflicts_unlisted": 0}),
             )],
             None,
         ),
@@ -631,7 +631,7 @@ fn factory_update_names_the_files_the_overlay_kept() {
     let (status, message, _) = factory_check(&server);
     assert_eq!(status, "warn", "{message}");
     assert!(
-        message.contains("dropped the overlay (5 file(s))")
+        message.contains("dropped the overlay")
             && message.contains("harness.toml: unknown key")
             && message.contains("still in generation 7"),
         "{message}"
@@ -658,7 +658,7 @@ fn factory_update_without_kept_files() {
                 activated(20, json!({"generation": 2, "source": "change"})),
                 activated(
                     1,
-                    json!({"generation": 1, "source": "factory", "overlay_dropped": null,
+                    json!({"generation": 1, "source": "factory", "overlay": "kept", "overlay_dropped": null,
                            "conflicts": 0, "conflict_paths": [], "conflicts_unlisted": 0}),
                 ),
             ],
@@ -669,8 +669,8 @@ fn factory_update_without_kept_files() {
         (
             vec![activated(
                 80,
-                json!({"generation": 8, "source": "factory_update", "overlay_dropped": null,
-                       "conflicts": 0, "conflict_paths": [], "conflicts_unlisted": 0}),
+                json!({"generation": 8, "source": "factory_update", "overlay": "kept",
+                       "overlay_dropped": null, "conflicts": 0, "conflict_paths": [], "conflicts_unlisted": 0}),
             )],
             "pass",
             "(generation 8) kept no overlay over a file it changed",
@@ -693,29 +693,50 @@ fn factory_update_without_kept_files() {
     }
 }
 
-/// A viewer's records carry only the counts (F06 §3.7): doctor warns
-/// with the count, names no path, and says the operator's doctor does.
+/// A viewer's records carry `source`, `overlay` and the counts, never
+/// the paths or the reason (F06 §3.7, #410): doctor warns with the count,
+/// names no path, and says the operator's doctor does; a dropped overlay
+/// is said as dropped, without its reason.
 #[test]
 fn factory_update_for_a_viewer_is_the_count_only() {
-    let mut routes = with_audit(
-        StatusCode::OK,
-        audit_page(
-            vec![
-                json!({"seq": 90, "kind": "generation.activated", "summary": null,
-                       "redacted": true, "data": {"generation": 9, "kind": "change"}}),
-                json!({"seq": 80, "kind": "generation.activated", "summary": null,
-                       "redacted": true,
-                       "data": {"generation": 8, "conflicts": 3, "conflicts_unlisted": 0}}),
-            ],
-            None,
-        ),
-    );
-    for (path, _, body) in &mut routes {
-        if *path == "/v2/whoami" {
-            body["principal"] = json!("viewer");
+    let viewer = |update: Value| {
+        let mut routes = with_audit(
+            StatusCode::OK,
+            audit_page(
+                vec![
+                    json!({"seq": 90, "kind": "generation.activated", "summary": null,
+                           "redacted": true, "data": {"generation": 9, "kind": "change"}}),
+                    json!({"seq": 80, "kind": "generation.activated", "summary": null,
+                           "redacted": true, "data": update}),
+                ],
+                None,
+            ),
+        );
+        for (path, _, body) in &mut routes {
+            if *path == "/v2/whoami" {
+                body["principal"] = json!("viewer");
+            }
         }
-    }
-    let server = serve(routes);
+        serve(routes)
+    };
+    let server = viewer(
+        json!({"generation": 8, "source": "factory_update", "overlay": "dropped",
+                               "conflicts": 0, "conflicts_unlisted": 0}),
+    );
+    let (status, message, _) = factory_check(&server);
+    assert_eq!(status, "warn", "{message}");
+    assert!(
+        message.contains(
+            "dropped the overlay, which did not pass the check on the new factory layer;"
+        ),
+        "no reason for a viewer: {message}"
+    );
+    assert!(message.contains("an earlier generation"), "{message}");
+
+    let server = viewer(
+        json!({"generation": 8, "source": "factory_update", "overlay": "kept",
+                               "conflicts": 3, "conflicts_unlisted": 0}),
+    );
     let (status, message, _) = factory_check(&server);
     assert_eq!(status, "warn", "{message}");
     assert!(
@@ -754,7 +775,7 @@ fn factory_update_pages_back_for_the_latest_image_update() {
                             audit_page(
                                 vec![activated(
                                     12,
-                                    json!({"generation": 5, "source": "factory_update",
+                                    json!({"generation": 5, "source": "factory_update", "overlay": "kept",
                                        "overlay_dropped": null, "conflicts": 1,
                                        "conflict_paths": ["andromeda:models/routes.toml"],
                                        "conflicts_unlisted": 0}),

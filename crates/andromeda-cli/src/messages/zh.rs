@@ -1006,21 +1006,19 @@ fn doctor(message: &DoctorMsg) -> String {
             )
         }
         DoctorMsg::FactoryCounted { generation, count } => format!(
-            "镜像更新（代际 {}）碰到 {count} 个覆盖也设置了的文件：operator 的 `andromeda doctor` 会列出它们，并说明覆盖是否保留",
+            "镜像更新（代际 {}）之后，{count} 个文件保留着覆盖的内容，没有用较新的出厂版本；operator 的 `andromeda doctor` 会列出它们",
             known(*generation)
         ),
         DoctorMsg::FactoryOverlayDropped {
             generation,
             previous,
-            count,
             reason,
         } => {
-            let files = count.map_or_else(String::new, |n| format!("（{n} 个文件）"));
             let why = reason.as_ref().map_or_else(String::new, |r| format!("：{r}"));
+            let earlier = previous.map_or_else(|| "更早的代际".to_owned(), |p| format!("代际 {p}"));
             format!(
-                "镜像更新（代际 {}）丢弃了覆盖{files}，它在新的出厂层上没有通过检查{why}；这些文件现在是出厂的内容。覆盖仍在代际 {} 里：修好失败的原因后可以回滚过去",
-                known(*generation),
-                known(*previous)
+                "镜像更新（代际 {}）丢弃了覆盖，它在新的出厂层上没有通过检查{why}；覆盖的文件现在都是出厂的内容。覆盖仍在{earlier}里：修好失败的原因后可以回滚过去",
+                known(*generation)
             )
         }
         DoctorMsg::FactoryKept { generation } => format!(

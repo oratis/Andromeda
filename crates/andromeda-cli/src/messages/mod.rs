@@ -1037,8 +1037,7 @@ pub(crate) enum DoctorMsg {
         paths: Vec<String>,
         unlisted: u64,
     },
-    /// The same counted for a principal shown neither the paths nor
-    /// whether the overlay was kept or dropped (a viewer).
+    /// The same counted, for a principal not shown the paths (a viewer).
     FactoryCounted {
         generation: Option<u64>,
         count: u64,
@@ -1048,7 +1047,7 @@ pub(crate) enum DoctorMsg {
     FactoryOverlayDropped {
         generation: Option<u64>,
         previous: Option<u64>,
-        count: Option<u64>,
+        /// The operator's only.
         reason: Option<String>,
     },
     /// The latest factory layer activated kept no overlay over a file it
@@ -2396,13 +2395,11 @@ mod tests {
             DoctorMsg::FactoryOverlayDropped {
                 generation: Some(7),
                 previous: Some(6),
-                count: Some(5),
                 reason: Some("harness.toml: unknown key `loop.max`".into()),
             },
             DoctorMsg::FactoryOverlayDropped {
-                generation: None,
+                generation: Some(7),
                 previous: None,
-                count: None,
                 reason: None,
             },
             DoctorMsg::FactoryKept {

@@ -1135,26 +1135,27 @@ fn doctor(message: &DoctorMsg) -> String {
             )
         }
         DoctorMsg::FactoryCounted { generation, count } => format!(
-            "the image update (generation {}) met {count} file(s) the overlay also sets: the \
-             operator's `andromeda doctor` names them and says whether the overlay kept them",
+            "after the image update (generation {}), {count} file(s) keep the overlay's content \
+             over the newer factory version; the operator's `andromeda doctor` names them",
             known(*generation)
         ),
         DoctorMsg::FactoryOverlayDropped {
             generation,
             previous,
-            count,
             reason,
         } => {
-            let files = count.map_or_else(String::new, |n| format!(" ({n} file(s))"));
             let why = reason
                 .as_ref()
                 .map_or_else(String::new, |r| format!(": {r}"));
+            let earlier = previous.map_or_else(
+                || "an earlier generation".to_owned(),
+                |p| format!("generation {p}"),
+            );
             format!(
-                "the image update (generation {}) dropped the overlay{files}, which did not pass \
-                 the check on the new factory layer{why}; those files are the factory's now. The \
-                 overlay is still in generation {}: once what failed is fixed, roll back to it",
-                known(*generation),
-                known(*previous)
+                "the image update (generation {}) dropped the overlay, which did not pass the \
+                 check on the new factory layer{why}; every overlay file is the factory's now. \
+                 The overlay is still in {earlier}: once what failed is fixed, roll back to it",
+                known(*generation)
             )
         }
         DoctorMsg::FactoryKept { generation } => format!(

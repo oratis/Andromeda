@@ -630,14 +630,11 @@ fn from_health(health: &Value) -> Vec<Check> {
 
 /// `factory_update` (release item 30, F06 §3.1): what the latest image
 /// update did with the overlay, from its `generation.activated` record
-/// (`GET /v2/audit`, newest first; there is no health field).
-///
-/// - The operator's records carry `source`: the first `factory_update` is
-///   the one; reaching `factory` (the first start) means there was none.
-/// - A viewer's carry only `generation`, `conflicts` and
-///   `conflicts_unlisted` (F06 §3.7): the first record with `conflicts`
-///   (only the activations a start makes have it) is the latest factory
-///   layer, and only the count can be said.
+/// (`GET /v2/audit`, newest first; there is no health field). Only the
+/// activations a start makes carry `source`, for every principal: the
+/// first `factory_update` is the one; reaching `factory` (the first start)
+/// means there was none. Other activations (changes, rollbacks, recovery,
+/// rescue) are passed over.
 fn factory_update(client: &Client, output: Output, principal: &str) -> Check {
     const NAME: &str = "factory_update";
     let mut cursor = None;
@@ -658,8 +655,7 @@ fn factory_update(client: &Client, output: Output, principal: &str) -> Check {
             match data["source"].as_str() {
                 Some("factory_update") => return factory_conflicts(NAME, data),
                 Some("factory") => return check(NAME, Status::Pass, DoctorMsg::FactoryNoUpdate),
-                None if data["conflicts"].is_u64() => return factory_conflicts(NAME, data),
-                Some(_) | None => {}
+                _ => {}
             }
         }
         cursor = body["next"]["before_seq"].as_u64();
@@ -677,49 +673,43 @@ fn factory_update(client: &Client, output: Output, principal: &str) -> Check {
 }
 
 /// One image update's `generation.activated` data, as [`factory_update`]
-/// found it. A dropped overlay is said as such: its `conflicts` are every
-/// overlay entry, none of them kept.
+/// found it (#410): `overlay` is `kept` or `dropped`; `conflicts` counts
+/// the overlay files that kept their content over a changed factory file
+/// (0 when dropped). `conflict_paths` and the `overlay_dropped` reason are
+/// the operator's only: without them only the count is said.
 fn factory_conflicts(name: &'static str, data: &Value) -> Check {
     let generation = data["generation"].as_u64();
-    let count = data["conflicts"].as_u64();
-    let viewer = data.get("source").is_none();
-    if !viewer && !data["overlay_dropped"].is_null() {
+    if data["overlay"] == "dropped" || !data["overlay_dropped"].is_null() {
         return check(
             name,
             Status::Warn,
             DoctorMsg::FactoryOverlayDropped {
                 generation,
                 previous: data["previous"].as_u64(),
-                count,
                 reason: text(&data["overlay_dropped"]),
             },
         );
     }
-    let Some(count) = count else {
+    let Some(count) = data["conflicts"].as_u64() else {
         return check(name, Status::Skip, DoctorMsg::FactoryNotRecorded);
     };
     if count == 0 {
         return check(name, Status::Pass, DoctorMsg::FactoryKept { generation });
     }
-    if viewer {
+    let Some(listed) = data.get("conflict_paths").and_then(Value::as_array) else {
         return check(
             name,
             Status::Warn,
             DoctorMsg::FactoryCounted { generation, count },
         );
-    }
-    let paths = data["conflict_paths"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(text)
-        .collect::<Vec<_>>();
-    let listed = u64::try_from(paths.len()).unwrap_or(u64::MAX);
+    };
+    let paths = listed.iter().filter_map(text).collect::<Vec<_>>();
+    let shown = u64::try_from(paths.len()).unwrap_or(u64::MAX);
     // What the record counts beyond its list, or beyond what it listed.
     let unlisted = data["conflicts_unlisted"]
         .as_u64()
         .unwrap_or(0)
-        .max(count.saturating_sub(listed));
+        .max(count.saturating_sub(shown));
     check(
         name,
         Status::Warn,

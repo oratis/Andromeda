@@ -392,12 +392,11 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 - **判定细节**：`approvals` 在最早的待定事项等了 300 秒（默认 10 分钟有效期的一半；不读部署配置里的实际有效期）以上时警告；`providers` 只看已启用且已录入 key 的服务商：没有 → `fail`，全部最近一次探测通过 → `pass`，
   全部失败 → `fail`，部分失败或尚未探测 → `warn`（F06 写“没有任何 ok 的服务商”为 `fail`；全都尚未探测时这里是 `warn`）；`approval_provenance` 读 `/proc/self/mountinfo`，`/proc` 以 `hidepid`（非 0）挂载时 `fail`，没有 `/proc`（macOS）时 `skip`；
   `cli_path` 的期望路径取自安装布局（`Paths::bin(Andromeda)`）；离线信息与 `cli_path` 用安装布局的缺省路径，不读部署配置的 `[paths]` 覆盖。
-- **`factory_update`**（T08 发布项 30，Track A 的 #410 给记录加上 `conflicts`、`conflict_paths`（前 32 个）、`conflicts_unlisted`）：从 `GET /v2/audit?kind=generation.activated&limit=1000` 起新到旧读，沿 `next.before_seq` 至多 5 页。
-  - operator 的记录带 `source`：第一条 `factory_update` 就是最近一次镜像更新；先遇到 `factory`（首次启动）或读完都没有时 `pass`（没有镜像更新），5 页读完还没找到时 `skip`（更早的没有读）。
-  - 那条记录 `overlay_dropped` 不为空时 `warn`，说覆盖在新出厂层上没有通过检查、被丢弃（文件数与原因），这些文件现在是出厂的内容，覆盖还在上一代里，修好后可以回滚过去；此时的 `conflicts` 是全部被丢弃的条目，**不**说成“保留”。
-  - 否则 `conflicts > 0` 时 `warn`，列出路径（多出列表的说“另有 N 个”），请对照新的出厂内容检查，模型路由可用 `rescue reset-routes` 取回；为 0 时 `pass`；记录里没有 `conflicts`（#410 之前的守护进程）时 `skip`。
-  - viewer 的记录只有 `generation`、`conflicts`、`conflicts_unlisted`（F06 §3.7，没有 `source`，`summary` 为空）：取第一条带 `conflicts` 的（只有启动时生成的激活有它），有冲突时只说个数，并说明 operator 的 `doctor` 会列出路径、说明覆盖是保留还是被丢弃（viewer 分不出两者，已告知 Track A）。
-  - 测试：`factory_update_names_the_files_the_overlay_kept`（34 个、列出 32 个另有 2 个；丢弃的覆盖不说成保留）、`factory_update_without_kept_files`（#410 之前的记录 `skip`；只有首次启动或没有记录时 `pass`；冲突为 0 时 `pass`；404、403 为 `skip`）、`factory_update_for_a_viewer_is_the_count_only`、`factory_update_pages_back_for_the_latest_image_update`（第二页带 `before_seq`；5 页上限后 `skip`），以及 `every_daemon_string_is_sanitized` 里的路径。
+- **`factory_update`**（T08 发布项 30，Track A 的 #410 给启动时生成的 `generation.activated` 加上 `overlay`（`kept` 或 `dropped`）、`conflicts`、`conflict_paths`（前 32 个）、`conflicts_unlisted`）：从 `GET /v2/audit?kind=generation.activated&limit=1000` 起新到旧读，沿 `next.before_seq` 至多 5 页。
+  - 只有启动时生成的激活带 `source`（对所有主体可见）：第一条 `factory_update` 就是最近一次镜像更新，其余激活（变更、回滚、恢复、rescue）跳过；先遇到 `factory`（首次启动）或读完都没有时 `pass`（没有镜像更新），5 页读完还没找到时 `skip`（更早的没有读）。
+  - `overlay` 为 `dropped`（或 operator 才看得到的 `overlay_dropped` 原因不为空）时 `warn`：覆盖在新出厂层上没有通过检查、被丢弃，覆盖的文件现在都是出厂的内容，覆盖还在上一代里，修好后可以回滚过去；operator 另看到原因。
+  - 否则 `conflicts > 0` 时 `warn`：operator 列出路径（多出列表的说“另有 N 个”），请对照新的出厂内容检查，模型路由可用 `rescue reset-routes` 取回；没有 `conflict_paths` 的主体（viewer，F06 §3.7）只说个数，并说明 operator 的 `doctor` 会列出路径。为 0 时 `pass`；记录里没有 `conflicts`（#410 之前的守护进程）时 `skip`。
+  - 测试：`factory_update_names_the_files_the_overlay_kept`（34 个、列出 32 个另有 2 个；丢弃的覆盖不说成保留）、`factory_update_without_kept_files`（#410 之前的记录 `skip`；只有首次启动或没有记录时 `pass`；冲突为 0 时 `pass`；404、403 为 `skip`）、`factory_update_for_a_viewer_is_the_count_only`（丢弃时不带原因；保留时只有个数、不出现路径）、`factory_update_pages_back_for_the_latest_image_update`（第二页带 `before_seq`；5 页上限后 `skip`），以及 `every_daemon_string_is_sanitized` 里的路径。
 - **未实现**：`--probe`（T07 的探测需要守护进程才有的上下文：特权助手的沙箱事实与部署姿态，待 `GET /v2/posture` 的 `report` 接入后由它给出；随 T07-10 之后的 T10-6 后续）与 `--footprint`（M2，F06 §3.10），`hardware probe` 暂留。
 - 测试：`tests/doctor.rs`（真实二进制 + UNIX socket 上的模拟 `andromedad`：健康、今天的 `andromedad`、失败、姿态降级与撤回、401、其他主体、守护进程各处字符串的净化、离线），
   单元测试覆盖每项的判定（T07 §4.10 每一行失败条件各一例）。容器启动测试的 `DOCTOR` 随本项改为硬检查（T12 §6.2）。

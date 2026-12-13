@@ -275,9 +275,9 @@
 [Doctor::Approvals] 2 pending, the oldest for 5m 1s
 [Doctor::FactoryPinned] after the image update (generation 7), 34 file(s) keep the overlay's content over the newer factory version: andromeda:models/routes.toml, lisa:skills/demo/SKILL.md and 2 more; review them against the new defaults (`andromeda rescue reset-routes` takes the factory's model routes)
 [Doctor::FactoryPinned] after the image update (generation 7), 1 file(s) keep the overlay's content over the newer factory version: andromeda:models/routes.toml; review them against the new defaults (`andromeda rescue reset-routes` takes the factory's model routes)
-[Doctor::FactoryCounted] the image update (generation 7) met 3 file(s) the overlay also sets: the operator's `andromeda doctor` names them and says whether the overlay kept them
-[Doctor::FactoryOverlayDropped] the image update (generation 7) dropped the overlay (5 file(s)), which did not pass the check on the new factory layer: harness.toml: unknown key `loop.max`; those files are the factory's now. The overlay is still in generation 6: once what failed is fixed, roll back to it
-[Doctor::FactoryOverlayDropped] the image update (generation unknown) dropped the overlay, which did not pass the check on the new factory layer; those files are the factory's now. The overlay is still in generation unknown: once what failed is fixed, roll back to it
+[Doctor::FactoryCounted] after the image update (generation 7), 3 file(s) keep the overlay's content over the newer factory version; the operator's `andromeda doctor` names them
+[Doctor::FactoryOverlayDropped] the image update (generation 7) dropped the overlay, which did not pass the check on the new factory layer: harness.toml: unknown key `loop.max`; every overlay file is the factory's now. The overlay is still in generation 6: once what failed is fixed, roll back to it
+[Doctor::FactoryOverlayDropped] the image update (generation 7) dropped the overlay, which did not pass the check on the new factory layer; every overlay file is the factory's now. The overlay is still in an earlier generation: once what failed is fixed, roll back to it
 [Doctor::FactoryKept] the latest factory layer (generation 7) kept no overlay over a file it changed
 [Doctor::FactoryNoUpdate] no image update recorded
 [Doctor::FactoryNotRecent] no image update among the latest 5000 generation activations; older ones were not read
