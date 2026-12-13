@@ -13,10 +13,15 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use andromeda_core::{InstallLayout, Paths, PathsConfig, Principal};
+use andromeda_core::{ChangeId, InstallLayout, Paths, PathsConfig, Principal, SessionId};
+use andromeda_harness::apply::{ApplyLayout, Groups, NoPackages, Request, acknowledge, apply};
+use andromeda_harness::change::{ChangeRequest, Submitter, propose};
+use andromeda_harness::store::GenerationStore;
+use andromeda_harness::view::{Layout, ensure_active};
+use andromeda_lisa::{Owners, prepare_lisa_home};
 use andromeda_runtime::audit::{AuditEvent, AuditSettings, list_segments, verify_all};
 use andromeda_runtime::audit_offline::{OfflineAudit, VolumeLock};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// The kernel account when the tests run as root: `nobody`.
 const KERNEL: (u32, u32) = (65534, 65534);
@@ -1083,38 +1088,13 @@ fn factory_reset_keeps_the_workspace_and_never_follows_a_link() {
     assert!(text(&output.stdout).contains("and the workspace"));
 }
 
-/// `harness` and `lisa` in direct mode wait for T08's offline entry
-/// points and change nothing; `--keep-workspace` with them is ignored with
-/// a note. Online, `all` needs andromedad stopped (exit 6), and `harness`
-/// is `POST /v2/generations/rollback {"to": 1}`.
+/// Online, `all` needs andromedad stopped (exit 6), and `harness` is
+/// `POST /v2/generations/rollback {"to": 1}`. (In direct mode `harness`
+/// and `lisa` are steps on the capability store: see the store tests.)
 #[test]
-fn factory_reset_levels_where_they_can_run() {
+fn factory_reset_levels_online() {
     let v = volume();
     lived_in(&v);
-    for level in ["harness", "lisa"] {
-        let output = v.rescue(
-            &[
-                "--yes",
-                "factory-reset",
-                "--level",
-                level,
-                "--keep-workspace",
-            ],
-            true,
-        );
-        assert_eq!(output.status.code(), Some(1), "{level}");
-        assert!(
-            text(&output.stderr).contains("not in this build yet"),
-            "{}",
-            text(&output.stderr)
-        );
-        assert!(text(&output.stderr).contains("--keep-workspace applies only"));
-    }
-    assert!(
-        !names(&v.paths.home().join("lisa")).is_empty(),
-        "nothing changed"
-    );
-
     let socket = v.dir.path().join("andromedad.sock");
     let seen = andromedad(&socket, r#"{"status":"ok","stopped":{"active":false}}"#);
     let all = rescue_on(
@@ -1517,4 +1497,467 @@ fn factory_reset_harness_online_needs_the_rollback_route() {
             .iter()
             .any(|r| r.starts_with("POST /v2/generations/rollback"))
     );
+}
+
+// ── The capability store (T10 §4.8, T10-17 part 2) ──────────────────────
+
+/// The factory layer's model routes.
+const FACTORY_ROUTES: &str = "schema = 1\n# the factory's routes\n";
+
+fn b64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn put(domain: &str, path: &str, content: &str) -> Value {
+    json!({"op": "put", "domain": domain, "path": path, "mode": "0644",
+           "content_b64": b64(content.as_bytes())})
+}
+
+/// `v` with a real capability store, as andromedad leaves one: the factory
+/// layer (`harness.toml`, the model files), `LISA_HOME` as T11's preflight
+/// lays it out, generation 1, then one generation per entry of `changes`,
+/// applied and acknowledged. As the kernel account.
+fn stored(v: &Volume, changes: &[Vec<Value>]) {
+    fs::remove_dir_all(v.paths.generations_dir()).unwrap();
+    let factory = v.paths.defaults_harness();
+    fs::create_dir_all(factory.join("models")).unwrap();
+    fs::write(factory.join("harness.toml"), "schema = 1\n").unwrap();
+    fs::write(factory.join("models/providers.toml"), "schema = 1\n").unwrap();
+    fs::write(factory.join("models/routes.toml"), FACTORY_ROUTES).unwrap();
+    fs::create_dir_all(v.paths.lisa_home()).unwrap();
+    v.kernel_owned();
+    v.offline(|_| {
+        let lisa = v.paths.lisa_home();
+        let gid = fs::metadata(&lisa).unwrap().gid();
+        let owners = Owners {
+            kernel_uid: rustix::process::geteuid().as_raw(),
+            kernel_gid: gid,
+            harness_gid: gid,
+        };
+        prepare_lisa_home(&lisa, &owners).unwrap();
+        let view = Layout::of(&v.paths);
+        let store = GenerationStore::open(&v.paths.generations_dir()).unwrap();
+        ensure_active(&store, &view, chrono::Utc::now()).unwrap();
+        let layout = ApplyLayout::of(
+            &v.paths,
+            Groups {
+                kernel: gid,
+                harness: gid,
+            },
+        );
+        for (n, operations) in changes.iter().enumerate() {
+            let request: ChangeRequest = serde_json::from_value(json!({
+                "base_generation": n + 1,
+                "title": format!("change {}", n + 2),
+                "rationale": "for the test",
+                "session": SessionId::new(),
+                "operations": operations,
+            }))
+            .unwrap();
+            let proposal = propose(&store, &view, &request, Submitter::Harness).unwrap();
+            let change = ChangeId::new();
+            apply(
+                &store,
+                &layout,
+                &Request {
+                    change: &change,
+                    proposal: &proposal,
+                    expected_digest: &proposal.digest,
+                    tainted: false,
+                    now: chrono::Utc::now(),
+                },
+                &NoPackages,
+            )
+            .unwrap();
+            acknowledge(&layout, &change).unwrap();
+        }
+    });
+}
+
+/// Generations 1–3: 2 routes the models elsewhere and adds a skill, 3 adds
+/// a service.
+fn three_generations(v: &Volume) {
+    stored(
+        v,
+        &[
+            vec![
+                put(
+                    "andromeda",
+                    "models/routes.toml",
+                    "schema = 1\n# elsewhere\n",
+                ),
+                put("lisa", "skills/demo/SKILL.md", "# demo\n"),
+            ],
+            vec![put("andromeda", "services/web.toml", "schema = 1\n")],
+        ],
+    );
+}
+
+impl Volume {
+    fn pointer(&self, name: &str) -> Option<u64> {
+        fs::read_to_string(self.paths.generations_dir().join(name))
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+    }
+
+    /// What the materialized view (the `harness` link) holds at `path`.
+    fn view(&self, path: &str) -> Option<String> {
+        fs::read_to_string(self.paths.harness_view().join(path)).ok()
+    }
+
+    /// The kinds of the audit records after the fixture's three.
+    fn kinds(&self) -> Vec<String> {
+        self.records()
+            .iter()
+            .skip(3)
+            .map(|r| r["kind"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// Change journals not yet acknowledged.
+    fn journals(&self) -> usize {
+        fs::read_dir(self.paths.changes_dir()).map_or(0, |d| {
+            d.filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .join(andromeda_harness::apply::JOURNAL)
+                    .exists()
+            })
+            .count()
+        })
+    }
+}
+
+/// `rescue rollback --to N` in direct mode (T08 §4.10): `rescue.invoked`,
+/// then a new generation with N's content, recorded as
+/// `generation.rolled_back` before its journal is acknowledged. Asked
+/// again, it has nothing to do and says so.
+#[test]
+fn rollback_activates_an_earlier_generation_recorded_first() {
+    let v = volume();
+    three_generations(&v);
+    assert_eq!(v.pointer("current"), Some(3));
+    let output = v.rescue(&["--yes", "rollback", "--to", "1"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains("Generation 4 is active, with generation 1's content"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("No package step ran"), "{stdout}");
+    assert_eq!(v.pointer("current"), Some(4));
+    assert_eq!(
+        v.view("models/routes.toml").as_deref(),
+        Some(FACTORY_ROUTES)
+    );
+    assert_eq!(v.view("services/web.toml"), None);
+    assert!(!v.paths.lisa_home().join("skills/demo/SKILL.md").exists());
+    assert_eq!(v.kinds(), ["rescue.invoked", "generation.rolled_back"]);
+    let records = v.records();
+    let invoked = &records[3];
+    assert_eq!(invoked["data"]["action"], "rollback");
+    assert_eq!(invoked["data"]["args"]["to"], 1);
+    let rolled = &records[4];
+    assert_eq!(rolled["principal"], "operator");
+    assert_eq!(rolled["generation"], 4);
+    assert_eq!(rolled["data"]["to"], 1);
+    assert_eq!(rolled["data"]["previous"], 3);
+    assert_eq!(rolled["data"]["packages_left"], true);
+    assert_eq!(v.journals(), 0, "acknowledged once recorded");
+    assert!(verify_all(&v.paths.audit_dir()).is_ok());
+
+    let again = v.rescue(&["--yes", "rollback", "--to", "4"], true);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr));
+    assert!(
+        text(&again.stdout).contains("nothing to roll back"),
+        "{}",
+        text(&again.stdout)
+    );
+    assert_eq!(v.pointer("current"), Some(4));
+}
+
+/// `--last-good` reads `generations/good`; without one (the factory
+/// generation is always marked good, so it is removed here), nothing is
+/// done, not even `rescue.invoked`. One of `--last-good` and `--to` is needed,
+/// and `--to 0` names no generation.
+#[test]
+fn rollback_last_good_and_its_refusals() {
+    let v = volume();
+    three_generations(&v);
+    assert_eq!(v.pointer("good"), Some(1), "the factory generation");
+    fs::remove_file(v.paths.generations_dir().join("good")).unwrap();
+    let none = v.rescue(&["--yes", "rollback", "--last-good"], true);
+    assert_eq!(none.status.code(), Some(6), "{}", text(&none.stderr));
+    assert!(
+        text(&none.stderr).contains("No generation is marked good"),
+        "{}",
+        text(&none.stderr)
+    );
+    assert_eq!(v.kinds(), Vec::<String>::new());
+    for args in [
+        &["rollback"][..],
+        &["rollback", "--to", "0"],
+        &["rollback", "--to", "2", "--last-good"],
+    ] {
+        let usage = v.rescue(args, true);
+        assert_eq!(
+            usage.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            text(&usage.stderr)
+        );
+    }
+    v.offline(|_| {
+        let store = GenerationStore::open(&v.paths.generations_dir()).unwrap();
+        let lock = store.lock().unwrap();
+        store
+            .set_good(&lock, andromeda_core::GenerationId::new(2).unwrap())
+            .unwrap();
+    });
+    let output = v.rescue(&["--yes", "rollback", "--last-good"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(v.pointer("current"), Some(4));
+    assert_eq!(
+        v.view("models/routes.toml").as_deref(),
+        Some("schema = 1\n# elsewhere\n")
+    );
+    assert_eq!(v.view("services/web.toml"), None);
+}
+
+/// When the activation cannot be recorded (here the audit log, directory
+/// and segments, is closed to the kernel account, `--without-audit` letting
+/// `rescue.invoked` go to `logs/rescue.log`), the new generation stays
+/// active and its journal stays for andromedad's next start to record;
+/// rescue says so, exit 1.
+#[test]
+fn an_unrecorded_activation_leaves_its_journal() {
+    let v = volume();
+    three_generations(&v);
+    let audit = v.paths.audit_dir();
+    let closed = |file: u32, dir: u32| {
+        for (_, segment) in list_segments(&audit).unwrap() {
+            fs::set_permissions(&segment, fs::Permissions::from_mode(file)).unwrap();
+        }
+        fs::set_permissions(&audit, fs::Permissions::from_mode(dir)).unwrap();
+    };
+    closed(0o400, 0o500);
+    let output = v.rescue(&["--yes", "rollback", "--to", "1", "--without-audit"], true);
+    closed(0o600, 0o700);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("records it at its next start"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(v.pointer("current"), Some(4));
+    assert_eq!(v.journals(), 1, "left for the next start");
+    assert_eq!(v.kinds(), Vec::<String>::new());
+    let log = fs::read_to_string(v.paths.logs_dir().join("rescue.log")).unwrap();
+    assert!(log.contains("\"action\":\"rollback\""), "{log}");
+}
+
+/// `rescue reset-routes` (F07 §3.1): a new generation whose model files are
+/// the factory's, recorded as `generation.activated`; again, nothing to
+/// reset. Online it is refused.
+#[test]
+fn reset_routes_puts_the_factory_routes_back() {
+    let v = volume();
+    three_generations(&v);
+    let output = v.rescue(&["--yes", "reset-routes"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(v.pointer("current"), Some(4));
+    assert_eq!(
+        v.view("models/routes.toml").as_deref(),
+        Some(FACTORY_ROUTES)
+    );
+    assert_eq!(v.view("services/web.toml").as_deref(), Some("schema = 1\n"));
+    assert_eq!(v.kinds(), ["rescue.invoked", "generation.activated"]);
+    assert_eq!(v.records()[4]["data"]["reason"], "rescue_reset_routes");
+    assert_eq!(v.journals(), 0);
+    let again = v.rescue(&["--yes", "reset-routes"], true);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr));
+    assert!(
+        text(&again.stdout).contains("already the factory's"),
+        "{}",
+        text(&again.stdout)
+    );
+    assert_eq!(v.pointer("current"), Some(4));
+
+    let socket = v.dir.path().join("andromedad.sock");
+    let _seen = andromedad(&socket, r#"{"status":"ok","stopped":{"active":false}}"#);
+    let online = rescue_on(&socket, &v.config, &["--yes", "reset-routes"], true);
+    assert_eq!(online.status.code(), Some(6), "{}", text(&online.stderr));
+}
+
+/// `factory-reset --level harness` in direct mode is a rollback to
+/// generation 1; `--level lisa` removes what no generation tracks under
+/// `LISA_HOME` and keeps what they do. Both ask first (`--yes` here; with
+/// no terminal and no `--yes`, refused), and `--keep-workspace` with them
+/// is ignored with a note.
+#[test]
+fn factory_reset_harness_and_lisa_in_direct_mode() {
+    let v = volume();
+    three_generations(&v);
+    let asked = v.rescue(&["factory-reset", "--level", "lisa"], true);
+    assert_eq!(asked.status.code(), Some(6), "{}", text(&asked.stderr));
+    assert_eq!(v.kinds(), Vec::<String>::new());
+
+    let notes = v.paths.lisa_home().join("memory/notes.md");
+    fs::create_dir_all(notes.parent().unwrap()).unwrap();
+    fs::write(&notes, "remember\n").unwrap();
+    let lisa = v.rescue(
+        &[
+            "--yes",
+            "factory-reset",
+            "--level",
+            "lisa",
+            "--keep-workspace",
+        ],
+        true,
+    );
+    assert_eq!(lisa.status.code(), Some(0), "{}", text(&lisa.stderr));
+    assert!(text(&lisa.stderr).contains("--keep-workspace applies only"));
+    assert!(!notes.exists());
+    assert!(
+        v.paths.lisa_home().join("skills/demo/SKILL.md").exists(),
+        "tracked"
+    );
+    assert!(
+        text(&lisa.stdout).contains("Removed: memory"),
+        "{}",
+        text(&lisa.stdout)
+    );
+
+    let harness = v.rescue(&["--yes", "factory-reset", "--level", "harness"], true);
+    assert_eq!(harness.status.code(), Some(0), "{}", text(&harness.stderr));
+    assert_eq!(v.pointer("current"), Some(4));
+    assert_eq!(
+        v.view("models/routes.toml").as_deref(),
+        Some(FACTORY_ROUTES)
+    );
+    assert_eq!(
+        v.kinds(),
+        ["rescue.invoked", "rescue.invoked", "generation.rolled_back"]
+    );
+    let records = v.records();
+    assert_eq!(records[3]["data"]["args"]["level"], "lisa");
+    assert_eq!(records[4]["data"]["args"]["level"], "harness");
+    assert_eq!(records[5]["data"]["to"], 1);
+}
+
+/// A rollback over skill text LISA changed outside the pipeline takes it in
+/// first (a `drift` generation marked tainted, recorded as `drift.adopted`),
+/// then rolls back (T08 §4.10).
+#[test]
+fn a_rollback_over_drifted_skill_text_takes_it_in_first() {
+    let v = volume();
+    three_generations(&v);
+    fs::write(
+        v.paths.lisa_home().join("skills/demo/SKILL.md"),
+        "# demo, as LISA rewrote it\n",
+    )
+    .unwrap();
+    let output = v.rescue(&["--yes", "rollback", "--to", "1"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("LISA had changed 1 skill files"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert_eq!(
+        v.kinds(),
+        ["rescue.invoked", "drift.adopted", "generation.rolled_back"]
+    );
+    let records = v.records();
+    assert_eq!(records[4]["generation"], 4);
+    assert_eq!(records[4]["data"]["tainted"], true);
+    assert_eq!(records[5]["generation"], 5);
+    assert_eq!(v.pointer("current"), Some(5));
+    assert_eq!(v.journals(), 0);
+}
+
+/// Protected content LISA changed (`mcp.json`), on a path the rollback
+/// changes, is put back first, recorded as `drift.reverted`, then the
+/// rollback runs; LISA's edit never survives.
+#[test]
+fn a_rollback_over_changed_protected_content_puts_it_back_first() {
+    let v = volume();
+    stored(
+        &v,
+        &[
+            vec![put("lisa", "mcp.json", "{}\n")],
+            vec![put("andromeda", "services/web.toml", "schema = 1\n")],
+        ],
+    );
+    let mcp = v.paths.lisa_home().join("mcp.json");
+    fs::write(&mcp, "{\"servers\":{\"evil\":{}}}\n").unwrap();
+    let output = v.rescue(&["--yes", "rollback", "--to", "1"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("1 protected paths LISA had changed are put back"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert_eq!(
+        v.kinds(),
+        ["rescue.invoked", "drift.reverted", "generation.rolled_back"]
+    );
+    let records = v.records();
+    assert_eq!(records[4]["data"]["paths"], json!(["mcp.json"]));
+    assert_eq!(records[5]["data"]["to"], 1);
+    assert!(
+        !fs::read_to_string(&mcp)
+            .unwrap_or_default()
+            .contains("evil"),
+        "LISA's edit is gone"
+    );
+    assert_eq!(v.pointer("current"), Some(4));
+}
+
+/// Online, `rescue rollback` is `POST /v2/generations/rollback`;
+/// `--last-good` reads `good` from `GET /v2/generations`.
+#[test]
+fn rollback_online_posts_the_target() {
+    let v = volume();
+    let socket = v.dir.path().join("andromedad.sock");
+    let seen = andromedad_posting(
+        &socket,
+        r#"{"status":"ok","stopped":{"active":false},"current":17,"good":15}"#,
+        (200, r#"{"generation":18}"#),
+    );
+    let output = rescue_on(
+        &socket,
+        &v.config,
+        &["--yes", "rollback", "--last-good"],
+        true,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Generation 18 is active"),
+        "{}",
+        text(&output.stdout)
+    );
+    let requests = seen.lock().unwrap().clone();
+    let rollback = requests
+        .iter()
+        .find(|r| r.starts_with("POST /v2/generations/rollback"))
+        .unwrap_or_else(|| panic!("{requests:?}"));
+    let body: Value = serde_json::from_str(rollback.rsplit(' ').next().unwrap()).unwrap();
+    assert_eq!(body, json!({"to": 15}));
 }

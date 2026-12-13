@@ -504,7 +504,12 @@ fn reset_place(place: &Place, walk: &mut Walk<'_>) {
 
 /// F07 §3.8's confirmation: `word` typed on the terminal after `prompt`;
 /// without one, `--yes`.
-fn confirmed(output: Output, prompt: RescueMsg, word: &str, yes: bool) -> Result<bool, CliError> {
+pub(super) fn confirmed(
+    output: Output,
+    prompt: RescueMsg,
+    word: &str,
+    yes: bool,
+) -> Result<bool, CliError> {
     if yes {
         return Ok(true);
     }
@@ -533,15 +538,9 @@ pub(super) fn factory_reset(
     invoked: direct::Invoked,
     yes: bool,
 ) -> Result<(), CliError> {
-    if level != Level::All {
-        return Err(failed(
-            output,
-            exit::RUNTIME,
-            RescueMsg::ResetDirectPending {
-                level: level.name().to_owned(),
-            },
-        ));
-    }
+    // `harness` and `lisa` are steps on the capability store
+    // (`store::run`); only `all` comes here.
+    debug_assert_eq!(level, Level::All);
     // Off Linux nothing tells a mount point (a nullfs or bind mount) from a
     // directory, and root would empty a host's files through one.
     #[cfg(not(target_os = "linux"))]
@@ -644,7 +643,6 @@ pub(super) fn factory_reset(
 /// through `POST /v2/generations/rollback {"to": 1}`; `[y/N]` first. The
 /// other levels need andromedad stopped.
 pub(super) fn online(context: &super::Context, level: Level) -> Result<(), CliError> {
-    use crate::client::Method;
     let output = context.output;
     if level != Level::Harness {
         return Err(failed(
@@ -655,12 +653,64 @@ pub(super) fn online(context: &super::Context, level: Level) -> Result<(), CliEr
             },
         ));
     }
-    let yes = context.yes;
-    if !confirmed(output, RescueMsg::ResetHarnessPrompt, "y", yes)? {
+    if !confirmed(output, RescueMsg::ResetHarnessPrompt, "y", context.yes)? {
         return Err(failed(output, exit::RUNTIME, RescueMsg::PermsCancelled));
     }
+    post_rollback(context, 1, |made| RescueMsg::ResetHarnessDone {
+        generation: made,
+    })
+}
+
+/// `rescue rollback` online (T10 §4.8): `POST /v2/generations/rollback`
+/// after `[y/N]`, andromedad verifying the generation as for any
+/// activation. `--last-good` and the question read `GET /v2/generations`.
+pub(super) fn online_rollback(
+    context: &super::Context,
+    target: super::store::Target,
+) -> Result<(), CliError> {
+    use crate::client::Method;
+    let output = context.output;
     let client = context.client();
-    let body = json!({"to": 1});
+    let listed = match client.send(Method::Get, "/v2/generations?limit=1", None) {
+        Ok(listed) => listed,
+        Err(error) if error.status() == Some(404) => {
+            return Err(failed(
+                output,
+                exit::NOT_FOUND,
+                RescueMsg::RollbackNotServed,
+            ));
+        }
+        Err(error) => return Err(CliError::from_client(&error, &client, output)),
+    };
+    let to = match target {
+        super::store::Target::To(to) => to.get(),
+        super::store::Target::LastGood => listed["good"]
+            .as_u64()
+            .ok_or_else(|| failed(output, exit::CONFLICT, RescueMsg::NoGood))?,
+    };
+    let prompt = RescueMsg::RollbackOnlinePrompt {
+        current: listed["current"].as_u64(),
+        to,
+    };
+    if !confirmed(output, prompt, "y", context.yes)? {
+        return Err(failed(output, exit::RUNTIME, RescueMsg::PermsCancelled));
+    }
+    post_rollback(context, to, |made| RescueMsg::RollbackDone {
+        generation: made,
+    })
+}
+
+/// `POST /v2/generations/rollback {"to": to}`; `done` says what came of
+/// it. A daemon without the route answers 404: nothing changed.
+fn post_rollback(
+    context: &super::Context,
+    to: u64,
+    done: impl FnOnce(Option<u64>) -> RescueMsg,
+) -> Result<(), CliError> {
+    use crate::client::Method;
+    let output = context.output;
+    let client = context.client();
+    let body = json!({"to": to});
     if output.json {
         return match client.send_raw(Method::Post, "/v2/generations/rollback", Some(&body)) {
             Ok(answer) => Output::raw(&answer),
@@ -687,9 +737,7 @@ pub(super) fn online(context: &super::Context, level: Level) -> Result<(), CliEr
         .as_u64()
         .or_else(|| answer["meta"]["generation"].as_u64())
         .or_else(|| answer["current"].as_u64());
-    output.line(&Msg::Rescue(RescueMsg::ResetHarnessDone {
-        generation: made,
-    }))
+    output.line(&Msg::Rescue(done(made)))
 }
 
 #[cfg(test)]

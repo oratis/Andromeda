@@ -392,9 +392,6 @@ pub(crate) enum RescueMsg {
         removed: usize,
         left: usize,
     },
-    ResetDirectPending {
-        level: String,
-    },
     ResetOnlineOnlyHarness {
         level: String,
     },
@@ -480,6 +477,64 @@ pub(crate) enum RescueMsg {
         log: String,
     },
     NextStep,
+    /// Rescue part 2 (T10 §4.8): the capability store in direct mode, and
+    /// `rescue rollback` online.
+    RollbackPrompt {
+        current: Option<u64>,
+        to: u64,
+    },
+    ResetRoutesPrompt {
+        current: Option<u64>,
+    },
+    LisaPrompt {
+        kept: usize,
+    },
+    NoGood,
+    StoreRecoveryPending,
+    StoreRefused {
+        code: String,
+        error: String,
+    },
+    DriftAdopted {
+        generation: u64,
+        count: usize,
+    },
+    DriftReverted {
+        count: usize,
+    },
+    DriftUnreverted {
+        path: String,
+        error: String,
+        more: usize,
+    },
+    NotRecorded {
+        error: String,
+    },
+    RolledBack {
+        generation: u64,
+        to: u64,
+    },
+    StoreLeaves,
+    RoutesReset {
+        generation: u64,
+    },
+    RoutesAlready,
+    RollbackAlready,
+    LisaRemoved {
+        path: String,
+    },
+    LisaCleared {
+        count: usize,
+    },
+    ResetRoutesOnline,
+    RollbackOnlinePrompt {
+        current: Option<u64>,
+        to: u64,
+    },
+    RollbackDone {
+        generation: Option<u64>,
+    },
+    RollbackNotServed,
     Online {
         status: String,
         generation: Option<u64>,
@@ -2349,7 +2404,6 @@ mod tests {
             RescueMsg::ResetNeedsYes => "ResetNeedsYes",
             RescueMsg::ResetLeft { .. } => "ResetLeft",
             RescueMsg::ResetDone { .. } => "ResetDone",
-            RescueMsg::ResetDirectPending { .. } => "ResetDirectPending",
             RescueMsg::ResetOnlineOnlyHarness { .. } => "ResetOnlineOnlyHarness",
             RescueMsg::ResetHarnessDone { .. } => "ResetHarnessDone",
             RescueMsg::ResetKeepIgnored { .. } => "ResetKeepIgnored",
@@ -2375,6 +2429,27 @@ mod tests {
             RescueMsg::AuditRefused { .. } => "AuditRefused",
             RescueMsg::WithoutAudit { .. } => "WithoutAudit",
             RescueMsg::NextStep => "NextStep",
+            RescueMsg::RollbackPrompt { .. } => "RollbackPrompt",
+            RescueMsg::ResetRoutesPrompt { .. } => "ResetRoutesPrompt",
+            RescueMsg::LisaPrompt { .. } => "LisaPrompt",
+            RescueMsg::NoGood => "NoGood",
+            RescueMsg::StoreRecoveryPending => "StoreRecoveryPending",
+            RescueMsg::StoreRefused { .. } => "StoreRefused",
+            RescueMsg::DriftAdopted { .. } => "DriftAdopted",
+            RescueMsg::DriftReverted { .. } => "DriftReverted",
+            RescueMsg::DriftUnreverted { .. } => "DriftUnreverted",
+            RescueMsg::NotRecorded { .. } => "NotRecorded",
+            RescueMsg::RolledBack { .. } => "RolledBack",
+            RescueMsg::StoreLeaves => "StoreLeaves",
+            RescueMsg::RoutesReset { .. } => "RoutesReset",
+            RescueMsg::RoutesAlready => "RoutesAlready",
+            RescueMsg::RollbackAlready => "RollbackAlready",
+            RescueMsg::LisaRemoved { .. } => "LisaRemoved",
+            RescueMsg::LisaCleared { .. } => "LisaCleared",
+            RescueMsg::ResetRoutesOnline => "ResetRoutesOnline",
+            RescueMsg::RollbackDone { .. } => "RollbackDone",
+            RescueMsg::RollbackOnlinePrompt { .. } => "RollbackOnlinePrompt",
+            RescueMsg::RollbackNotServed => "RollbackNotServed",
             RescueMsg::Online { .. } => "Online",
         }
     }
@@ -2393,17 +2468,25 @@ mod tests {
         "CannotSwitch",
         "Cleared",
         "Config",
+        "DriftAdopted",
+        "DriftReverted",
+        "DriftUnreverted",
         "FileFailed",
         "Generations",
         "Header",
         "Hung",
         "KernelDir",
+        "LisaCleared",
+        "LisaPrompt",
+        "LisaRemoved",
         "LockUnreadable",
         "NeedsRoot",
         "NextStep",
         "NoBackups",
+        "NoGood",
         "NoLockFile",
         "NoStartupFailure",
+        "NotRecorded",
         "NothingToClear",
         "Online",
         "PermsApplied",
@@ -2416,7 +2499,6 @@ mod tests {
         "PermsPrompt",
         "PermsRefused",
         "PermsRefusedLeft",
-        "ResetDirectPending",
         "ResetDone",
         "ResetEmpties",
         "ResetHarnessDone",
@@ -2429,18 +2511,31 @@ mod tests {
         "ResetOnlineOnlyHarness",
         "ResetPrompt",
         "ResetRollbackNotServed",
+        "ResetRoutesOnline",
+        "ResetRoutesPrompt",
         "RestoreFailed",
         "RestoreNeedsYes",
         "RestoreNext",
         "RestoreOnline",
         "RestorePrompt",
         "Restored",
+        "RollbackAlready",
+        "RollbackDone",
+        "RollbackOnlinePrompt",
+        "RollbackNotServed",
+        "RollbackPrompt",
+        "RolledBack",
         "RootAccount",
+        "RoutesAlready",
+        "RoutesReset",
         "SafeMode",
         "SafeModeNoService",
         "SafeModeUnknown",
         "StartupFailure",
         "Stopped",
+        "StoreLeaves",
+        "StoreRecoveryPending",
+        "StoreRefused",
         "UnknownAccount",
         "Volume",
         "WithoutAudit",
@@ -2450,6 +2545,52 @@ mod tests {
     fn rescue_samples() -> Vec<RescueMsg> {
         let text = |s: &str| s.to_owned();
         vec![
+            RescueMsg::RollbackPrompt {
+                current: Some(17),
+                to: 15,
+            },
+            RescueMsg::ResetRoutesPrompt { current: Some(17) },
+            RescueMsg::LisaPrompt { kept: 12 },
+            RescueMsg::NoGood,
+            RescueMsg::StoreRecoveryPending,
+            RescueMsg::StoreRefused {
+                code: text("not_found"),
+                error: text("generation 40 does not exist"),
+            },
+            RescueMsg::DriftAdopted {
+                generation: 18,
+                count: 2,
+            },
+            RescueMsg::DriftReverted { count: 1 },
+            RescueMsg::DriftUnreverted {
+                path: text("tools/web.toml"),
+                error: text("permission denied"),
+                more: 1,
+            },
+            RescueMsg::NotRecorded {
+                error: text("disk full"),
+            },
+            RescueMsg::RolledBack {
+                generation: 18,
+                to: 15,
+            },
+            RescueMsg::StoreLeaves,
+            RescueMsg::RoutesReset { generation: 18 },
+            RescueMsg::RoutesAlready,
+            RescueMsg::RollbackAlready,
+            RescueMsg::LisaRemoved {
+                path: text("memory/notes.md"),
+            },
+            RescueMsg::LisaCleared { count: 3 },
+            RescueMsg::ResetRoutesOnline,
+            RescueMsg::RollbackDone {
+                generation: Some(18),
+            },
+            RescueMsg::RollbackOnlinePrompt {
+                current: Some(17),
+                to: 15,
+            },
+            RescueMsg::RollbackNotServed,
             RescueMsg::ResetEmpties {
                 path: text("/srv/andromeda/generations"),
             },
@@ -2473,9 +2614,6 @@ mod tests {
             RescueMsg::ResetDone {
                 removed: 410,
                 left: 1,
-            },
-            RescueMsg::ResetDirectPending {
-                level: text("lisa"),
             },
             RescueMsg::ResetOnlineOnlyHarness { level: text("all") },
             RescueMsg::ResetHarnessDone {
@@ -2963,8 +3101,9 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 3] = [
+    const PLANNED: [(&str, &str); 4] = [
         ("approvals", "T10-12"),
+        ("change", "T10-13"),
         ("setup", "T10-5"),
         ("usage", "T10-11"),
     ];
