@@ -360,8 +360,22 @@ mod tests {
                 command: "ls".into()
             })
         );
-        assert!(
-            matches!(call("grep"), Ok(BwrapCall::Grep { chdir: Some(dir), .. }) if dir == "/workspace/repo")
+        // LISA's grep tool's own argv: its target resolved against the cwd.
+        assert_eq!(
+            call("grep"),
+            Ok(BwrapCall::Grep {
+                args: [
+                    "-RnE",
+                    "--exclude-dir=node_modules",
+                    "--exclude-dir=.git",
+                    "-e",
+                    "TODO",
+                    "/workspace/repo/src",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+                chdir: Some("/workspace/repo".into()),
+            })
         );
         assert_eq!(
             call("no_network_bash"),

@@ -49,7 +49,7 @@
     "--exclude-dir=.git",
     "-e",
     "TODO",
-    "src"
+    "/workspace/repo/src"
   ],
   "read_only_bash": [
     "bwrap",

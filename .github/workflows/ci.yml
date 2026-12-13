@@ -121,7 +121,10 @@ jobs:
     # --ignore-scripts, on the Node lisa.lock.toml pins), against what
     # Andromeda relies on: its version and X-Lisa-API-Version, a
     # tool-map.toml row for every registry tool, and the bwrap argv the
-    # shim is tested against. An upgrade of LISA has to pass it.
+    # shim is tested against. An upgrade of LISA has to pass it. Not in the
+    # nightly run: the pinned LISA does not change between pushes (T17
+    # §4.8.1, where the nightly runs supply-chain and audit).
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
