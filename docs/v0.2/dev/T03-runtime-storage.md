@@ -667,6 +667,13 @@ pub enum SessionError {
   `consume_execute(session, call, exec, now) -> bool` 在会话锁内写一条同步的 `executed` 记录，同一调用只能成功一次，重启后仍然有效。
   `andromedad` 的 [`calls.rs`](../../../crates/andromeda-daemon/src/calls.rs) 用它们实现执行器的 `CallStore`（T06 §4.12.3）；执行器的 `AuthorizedExecute` 加上 `egress_hosts`（T06 #158）后由适配器一并传过去。
 
+**变更的判定（T08-7 第二部分 a）**：`SessionService::judge_change(session, &ChangeFacts, now) -> ChangeJudgement { verdict, tainted, taint_sources }`。
+以提出变更的会话的信封、模式、授权与污点，带上 T08 给的变更事实（从不取请求自报的），调用 T02 `evaluate` 判定 `HarnessChange`。
+不发起确认、不在会话里记任何东西：变更管线经 `change` 类事项问人，并有自己的记录。不是 harness 自己的会话、已关闭（无论已移出内存，还是关闭写下 `closed` 后失败、仍在内存里）或不存在，一律 `NotFound`。
+仍打开但信封已过期的会话不是 `NotFound`，而是得到 Deny 判定（`envelope_expired`）；紧急停止期间同样是 Deny（`stopped`）。两者都失败关闭，只是形式不同（#277 评审 NOTE）。
+测试 `a_change_is_judged_through_the_proposing_session`（可执行内容询问、干净的 Ring 1 收紧放行、基础代际不同则拒、污点询问、不问人不记录）、
+`a_change_is_not_judged_through_an_expired_stopped_or_closed_session`（#277 评审次要 2：过期、紧急停止、关闭后移出内存、关闭失败仍在内存四种情形）。
+
 **现状（T03-7 后续：`client_ref` 与闲置关闭）**：同一文件，测试同上。
 
 - **`create` 按 `client_ref` 幂等**（§4.8，T11 §12 第 3 条）：返回 `Created { view, new }`（`new = false` 时 T04 答 200）。打开会话的 `client_ref` 记在内存表里，启动时由索引（`IndexEntry.client_ref`）重建；
@@ -677,8 +684,8 @@ pub enum SessionError {
 - **`close_idle(now)`**：按 §4.5 关闭闲置的子代理会话，返回各自的 `CloseAck`。`SessionState.active_at` 是最后一条记录的时刻（检查点里也有），
   `IndexEntry.active_at` 由启动恢复填入、之后每次追加记录时更新，所以选候选不必载入会话；真正关闭前在会话锁内复查（新记录、进行中的工作、打开的子会话）。
   进行中的工作取自内存里的最近调用（`executed` 而无结果）与账本里该会话未结的预留（`UsageStore::has_open_reservation`）。
-  `maintain` 第 1a 步调用它（T03-8 第一部分）；`maintain` 由 T04 每 60 秒调用，在 T04-4 第二部分把会话服务接进 `andromedad` 之前没有调用方，
-  所以 Track C 的要求 (c) 到那时才在运行时生效（子会话的划拨靠闲置关闭或父会话到期关闭时的级联退回）。
+  `maintain` 第 1a 步调用它（T03-8 第一部分）；`maintain` 由 T04 每 60 秒调用。T04-4 第二部分已把会话服务接进 `andromedad`，但没有接定时调用（随 T04-10 第二部分，T04 §4.8），
+  所以 `maintain` 至今仍没有调用方，Track C 的要求 (c) 到那时才在运行时生效（子会话的划拨靠闲置关闭或父会话到期关闭时的级联退回）。
   部署配置 `[sessions] subagent_idle_close_seconds`（0 关闭）已加进 `andromedad` 的配置解析。
 
 **现状（T03-8 第一部分：`maintain`）**：[`sessions/service.rs`](../../../crates/andromeda-runtime/src/sessions/service.rs)、
@@ -893,7 +900,7 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 - **升序的页**：读到末尾时 `next` 给出读过的最后一条（匹配与否都算），带过滤条件的跟随者因此不会反复读同一批不匹配的记录（#226 评审阻塞 2）。
 - **新→旧的游标超过链尾**：`before_seq` 封顶到链尾 + 1，从链尾开始分页；不封顶时扫描窗口落在所有记录之上，整段被当作已扫过而悄悄跳过（#226 复审次要 1）。
 - **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`）。会话服务只有这一步要用：`query` 接受 `Option<&SessionService>`，
-  会话服务还没启动时 harness 得到 503 `storage_unavailable`，其余主体照常作答（Track C 的接线先接 operator）。
+  会话服务还没启动时 harness 得到 503 `storage_unavailable`，其余主体照常作答（`andromedad` 在第 10 步末尾建好会话服务后传入，见下面路由一段）。
   别人的、不存在的、损坏的、读不出的都是同一个 403，不透露会话是否存在（#226 评审次要 3：此前对损坏的会话不经归属检查就放行）；`data` 去掉 `uid`、`peer_pid`。
 - viewer 按 §4.4.4 的白名单（默认拒绝）脱敏。GET 这一半随本项落地，导出与其 CSV 仍随 T03-14。
 - **长轮询**：`AuditLog::wait_after(seq, deadline)` 等到链尾越过 `seq` 或到时，不轮询：写者每写完一批记录就递增一个 `watch` 计数（`Writer::written`），
@@ -936,7 +943,7 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 
 **现状（`andromedad` 接线，Track C，[`audit_api.rs`](../../../crates/andromeda-daemon/src/audit_api.rs)）**：两条路由已挂上端点表的两行，分别把调用者的主体与原始查询串、请求体交给上面的
 `audit_wire::query` 与 `audit_export::export`，按 `WireError` 的状态码、错误码、说明与 `details` 回答。导出按块流式输出，某块出错就在那里结束响应体（没有末行，客户端知道导出不完整）。
-查询把 `Booted.session_service.as_ref()` 交给 `audit_wire::query`；会话服务接入启动序列之前它为 `None`，此时只有 harness 被拒（503 `storage_unavailable`，无法核对它的会话归属），operator、host 与 viewer 照常得到应答。导出不需要会话服务。
+查询把 `Booted.session_service.as_ref()` 交给 `audit_wire::query`：会话服务在第 10 步末尾建好，harness 只能读自己创建的会话（别的会话与不带 `session=` 都是同一个 403，测试 `operators_query_and_the_harness_reads_only_its_sessions`）；没有会话服务的内核里只有 harness 被拒（503 `storage_unavailable`），operator、host 与 viewer 照常得到应答。导出不需要会话服务。
 
 ### 4.9 关键流程
 
@@ -1114,8 +1121,10 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
   替换会改掉记录里“请求的是什么”或弄坏查找键；拒绝之后由 LISA 改用按引用传密钥。测试 `stored_secrets_in_actions_and_identifiers_are_refused`
   逐项试过并走遍卷上的文件。
   **局限**：整段替换只认得 T05 扫描器认得的写法，密钥被拆进两个字段或做了 URL 编码时发现不了（T05 扫描器的局限）。v1 `/v1/tasks` 已存的任务记录（计划里的动作与 `env`）
-  不在本项范围内，既不脱敏也不迁移。**生产中尚未生效**：`andromedad` 接入会话服务时才把 `SecretStore::scan` 的适配器交给它（随 T04-4 第二部分，依赖 #200 的密钥库）；
-  在此之前会话服务用的是 `NoSecrets`。
+  不在本项范围内，既不脱敏也不迁移。**生产中已生效**（T04-4 第二部分）：`andromedad` 把 `SecretStore::scan` 的适配器 `StoredSecrets`
+  （[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs)）交给会话服务，扫的是 `/v2/secrets` 端点写的同一个实时密钥库；`NoSecrets` 只用于测试。
+  andromeda-daemon 的测试 `the_session_service_scans_with_the_stored_secrets` 锁定这一点（评审 #273）：经端点存下的密钥出现在 `client_ref` 里时创建以 400 拒绝、什么都不写，
+  下次启动照旧；生产退回 `NoSecrets` 时它失败。
 - 每条记录一行：serde_json 会转义换行，测试断言序列化结果不含裸 `\n`，杜绝日志注入伪造记录。
 - 哈希链不防 root 与 `andromeda` 账户；导出带 `anchor_prev` 与末行 sha256，可在机外存档比对（v0.2 不做远程锚定）。
 - 其余已在正文：输入上界（§4.8）、验签前查条数（§4.3.4）、文件权限（§4.2）、默认拒绝的脱敏（§4.4.4）、重签不放宽（§4.9.3）、未放行调用的结果照样留证（§4.8）。

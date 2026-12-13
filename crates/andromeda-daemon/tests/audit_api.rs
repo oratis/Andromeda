@@ -52,14 +52,17 @@ async fn raw(
     (status, kind, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// T03 §4.8: an operator's query is answered now, newest first with the
-/// tail; without the session service in `Booted` the harness's scope
-/// cannot be checked, so the harness alone is refused, and reads nothing.
+/// T03 §4.8: an operator's query is answered, newest first with the tail.
+/// The harness reads only the audit of a session it created (the session
+/// service `Booted` now holds checks that): without `session=` or with any
+/// other session it gets the same 403, never a hint that it exists.
 #[tokio::test]
-async fn operators_query_and_the_harness_waits_for_the_session_service() {
+async fn operators_query_and_the_harness_reads_only_its_sessions() {
+    use andromeda_core::{Principal, SessionOrigin};
+    use andromeda_runtime::sessions::CreateSession;
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
-    assert!(kernel.session_service.is_none());
+    assert!(kernel.session_service.is_some());
     let router = kernel.control_router();
     let (status, body) = call(&router, f.me + 3, "GET", "/v2/audit?limit=2", "").await;
     assert_eq!(status, 200, "{body}");
@@ -88,21 +91,58 @@ async fn operators_query_and_the_harness_waits_for_the_session_service() {
         (403, Some("forbidden")),
         "{body}"
     );
-    let session = andromeda_core::SessionId::default();
+    let unknown = andromeda_core::SessionId::default();
     let (status, body) = call(
         &router,
         lisa,
         "GET",
-        &format!("/v2/audit?session={session}"),
+        &format!("/v2/audit?session={unknown}"),
         "",
     )
     .await;
     assert_eq!(
         (status, body["error"].as_str()),
-        (503, Some("storage_unavailable")),
+        (403, Some("forbidden")),
         "{body}"
     );
     assert!(body.get("records").is_none());
+    let created = kernel
+        .session_service
+        .clone()
+        .unwrap()
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin: SessionOrigin::Interactive,
+                requested_mode: None,
+                client_ref: None,
+            },
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    kernel.writer.flush().await.unwrap();
+    let andromeda_runtime::sessions::SessionView::Full(view) = created.view else {
+        panic!("a new session is readable");
+    };
+    let own = view.id;
+    let (status, body) = call(
+        &router,
+        lisa,
+        "GET",
+        &format!("/v2/audit?session={own}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["session"] == own.to_string()),
+        "{body}"
+    );
 }
 
 /// T03 §4.8: an operator's export streams the runtime's NDJSON, from the

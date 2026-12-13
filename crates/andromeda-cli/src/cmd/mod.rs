@@ -1,8 +1,10 @@
 //! v2 commands (T10 §4.5). One function per command; each returns a
 //! [`CliError`] carrying its exit code.
 
+pub(crate) mod control;
 pub(crate) mod doctor;
 pub(crate) mod exec;
+pub(crate) mod keys;
 
 use std::path::PathBuf;
 
@@ -18,6 +20,8 @@ use crate::output::{Output, sanitize_line};
 pub(crate) struct Context {
     pub(crate) output: Output,
     pub(crate) socket: PathBuf,
+    /// The global `--yes` (T10 §4.4): confirmations answered yes.
+    pub(crate) yes: bool,
 }
 
 impl Context {
@@ -35,6 +39,19 @@ impl Context {
     ) -> Result<Value, CliError> {
         client
             .send(method, path, body)
+            .map_err(|error| CliError::from_client(&error, client, self.output))
+    }
+
+    /// `send_bytes`, with failures turned into explained [`CliError`]s.
+    pub(crate) fn request_bytes(
+        &self,
+        client: &Client,
+        method: Method,
+        path: &str,
+        body: &[u8],
+    ) -> Result<Value, CliError> {
+        client
+            .send_bytes(method, path, body)
             .map_err(|error| CliError::from_client(&error, client, self.output))
     }
 

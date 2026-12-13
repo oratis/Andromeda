@@ -5,10 +5,11 @@
 //! redacted; export for operator and host only), pages, `tail_seq`, the
 //! long poll, the `audit.exported` record and the export format.
 //!
-//! - The query's harness scope needs the session service, which `Booted`
-//!   does not hold yet (`Booted.session_service` is `None` until boot
-//!   wires it). Without it `audit_wire::query` refuses only the harness
-//!   (503 `storage_unavailable`); operator, host and viewer are answered.
+//! - The query's harness scope needs the session service, which boot
+//!   builds at the end of step 10 (`Booted.session_service`): the harness
+//!   reads only sessions it created. Without it (a kernel built without
+//!   one) `audit_wire::query` refuses only the harness (503
+//!   `storage_unavailable`); operator, host and viewer are answered.
 //! - The export is streamed as the runtime produces it; a chunk that
 //!   failed ends the body there, and the missing end line tells the client
 //!   the export is incomplete.

@@ -14,10 +14,11 @@
 //! a mount and PID namespace, T06-18) or stay `detection` only.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::Duration;
 
@@ -779,10 +780,11 @@ async fn run(
         return failed_before_start(request, err.to_string());
     }
     let anchors = ctx.anchor_mode.unwrap_or_default();
-    // A bind covers a path, not a file: another name of an anchor's file
-    // would be a writable alias (T06-18).
+    // A bind covers a path, not a file: another name of an anchor's file,
+    // or a link in an anchor to a path outside them, would be a writable
+    // alias (T06-18).
     if anchors == AnchorMode::ReadOnly
-        && let Some(why) = raised(|| hard_linked_anchor(&ctx.read_only))
+        && let Some(why) = raised(|| anchor_alias(&ctx.read_only))
     {
         return failed_before_start(request, format!("integrity: {why}"));
     }
@@ -1076,15 +1078,25 @@ fn conclude(
     report
 }
 
-/// Downloaded archives of earlier runs go first, so that every archive
-/// present after `download` belongs to this run and is preflighted.
-/// Why a read-only anchor cannot be trusted to its bind, if it cannot: a
-/// regular file below it with more than one name, or a part that cannot be
-/// checked (an unreadable entry, or a tree deeper than [`ANCHOR_DEPTH`]).
-/// Links are not followed. Fails closed (#262 review: read errors and
-/// deep trees used to pass).
-fn hard_linked_anchor(own: &[PathBuf]) -> Option<String> {
-    fn walk(path: &Path, depth: usize) -> Option<String> {
+/// Why a read-only anchor cannot be trusted to its bind, if it cannot
+/// (T06-18): a writable alias of a path below it, or a part that cannot be
+/// checked. An alias is a regular file below it with more than one name (a
+/// hard link), or a symbolic link below it that leads out of the bound
+/// anchors: `/etc/apt/trusted.gpg.d/x.gpg` to `/usr/share/keyrings/x.gpg`
+/// would let a run replace a key apt trusts. A part that cannot be checked
+/// is an unreadable entry, or a tree deeper than [`ANCHOR_DEPTH`]. Fails
+/// closed (#262 review: read errors and deep trees used to pass).
+fn anchor_alias(own: &[PathBuf]) -> Option<String> {
+    let anchors: Vec<PathBuf> = READ_ONLY_ANCHORS
+        .iter()
+        .map(PathBuf::from)
+        .chain(own.iter().cloned())
+        .collect();
+    anchor_alias_in(&anchors)
+}
+
+fn anchor_alias_in(anchors: &[PathBuf]) -> Option<String> {
+    fn walk(path: &Path, depth: usize, bound: &[&Path]) -> Option<String> {
         let meta = match std::fs::symlink_metadata(path) {
             Ok(meta) => meta,
             // An anchor that does not exist is not bound; an entry gone
@@ -1092,6 +1104,20 @@ fn hard_linked_anchor(own: &[PathBuf]) -> Option<String> {
             Err(err) if err.kind() == ErrorKind::NotFound => return None,
             Err(err) => return Some(format!("{} cannot be checked: {err}", path.display())),
         };
+        if meta.file_type().is_symlink() {
+            if depth == 0 {
+                return Some(format!(
+                    "the anchor {} is a symbolic link (a bind would follow it)",
+                    path.display()
+                ));
+            }
+            return link_leaves(path, bound).map(|why| {
+                format!(
+                    "{} is a symbolic link that {why}, which the read-only bind does not cover",
+                    path.display()
+                )
+            });
+        }
         if meta.is_file() && meta.nlink() > 1 {
             return Some(format!(
                 "{} has another name (a hard link), which the read-only bind does not cover",
@@ -1113,19 +1139,116 @@ fn hard_linked_anchor(own: &[PathBuf]) -> Option<String> {
             Err(err) => return Some(format!("{} cannot be checked: {err}", path.display())),
         };
         entries.sort();
-        entries.iter().find_map(|e| walk(e, depth + 1))
+        entries.iter().find_map(|e| walk(e, depth + 1, bound))
     }
-    package::READ_ONLY_ANCHORS
+    // Only an anchor that exists is bound: a link into one that does not
+    // leads to a path the run can create.
+    let bound: Vec<&Path> = anchors
         .iter()
-        .map(PathBuf::from)
-        .chain(own.iter().cloned())
-        .find_map(|p| walk(&p, 0))
+        .map(PathBuf::as_path)
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink()))
+        .collect();
+    anchors.iter().find_map(|p| walk(p, 0, &bound))
 }
 
-/// How deep [`hard_linked_anchor`] walks an anchor; a deeper tree refuses
-/// the run. `/etc/apt` and the deployment's directories are a few levels.
+/// Why the symbolic link `link`, below a bound anchor, is not confined to
+/// the bound anchors, if it is not. It is followed as the kernel would,
+/// and checked at every step: each path it passes through is in a bound
+/// anchor, where nothing changes during a run, or above one that the run
+/// cannot rename (the anchors' own premise: the host reads them by those
+/// paths), and is not a link outside the anchors; where it ends is in a
+/// bound anchor. A run cannot rename `/` or what is in it (`/` is not
+/// writable); deeper directories above an anchor (`/usr/lib`) it can (T06
+/// §4.4.3), so a link passes through one only if it is below it itself and
+/// shares that weakness already (#291 review: a link from `/etc/apt/x`
+/// into the kernel's install root below `/usr/lib` made the `/etc` anchor
+/// as weak as `/usr`'s).
+/// Links are followed, `link` included, at most [`LINK_HOPS`] of them.
+fn link_leaves(link: &Path, bound: &[&Path]) -> Option<String> {
+    enum Step {
+        Root,
+        Parent,
+        Name(OsString),
+    }
+    /// `target`'s steps onto `left`, the first on top.
+    fn push(target: &Path, left: &mut Vec<Step>) {
+        let mut steps: Vec<Step> = target
+            .components()
+            .filter_map(|c| match c {
+                Component::RootDir => Some(Step::Root),
+                Component::ParentDir => Some(Step::Parent),
+                Component::Normal(name) => Some(Step::Name(name.to_owned())),
+                Component::CurDir | Component::Prefix(_) => None,
+            })
+            .collect();
+        steps.reverse();
+        left.extend(steps);
+    }
+    let inside = |p: &Path| bound.iter().any(|a| p.starts_with(a));
+    let fixed = |p: &Path| p.parent().is_none_or(|up| up == Path::new("/")) || link.starts_with(p);
+    let above = |p: &Path| fixed(p) && bound.iter().any(|a| a.starts_with(p));
+    let mut at = link.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let mut left = Vec::new();
+    match std::fs::read_link(link) {
+        Ok(target) => push(&target, &mut left),
+        Err(err) => return Some(format!("cannot be read: {err}")),
+    }
+    let mut hops = 1;
+    while let Some(step) = left.pop() {
+        match step {
+            Step::Root => at = PathBuf::from("/"),
+            Step::Parent => {
+                at.pop();
+            }
+            Step::Name(name) => at.push(name),
+        }
+        if !inside(&at) && !above(&at) {
+            return Some(format!(
+                "leads through {}, outside the read-only anchors",
+                at.display()
+            ));
+        }
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if !inside(&at) {
+                    return Some(format!(
+                        "leads through the symbolic link {}, outside the read-only anchors",
+                        at.display()
+                    ));
+                }
+                hops += 1;
+                if hops > LINK_HOPS {
+                    return Some("does not resolve (too many links)".into());
+                }
+                match std::fs::read_link(&at) {
+                    Ok(next) => push(&next, &mut left),
+                    Err(err) => {
+                        return Some(format!("cannot be followed at {}: {err}", at.display()));
+                    }
+                }
+                at.pop();
+            }
+            Ok(_) => {}
+            // Nothing can be made there: a missing path in an anchor stays
+            // missing, and above one the walk goes on only into an anchor.
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Some(format!("cannot be followed at {}: {err}", at.display()));
+            }
+        }
+    }
+    (!inside(&at)).then(|| format!("leads to {}, outside the read-only anchors", at.display()))
+}
+
+/// How many links [`link_leaves`] follows, as the kernel's `MAXSYMLINKS`.
+const LINK_HOPS: usize = 40;
+
+/// How deep [`anchor_alias`] walks an anchor; a deeper tree refuses the
+/// run. `/etc/apt` and the deployment's directories are a few levels.
 const ANCHOR_DEPTH: usize = 32;
 
+/// Downloaded archives of earlier runs go first, so that every archive
+/// present after `download` belongs to this run and is preflighted.
 fn clear_archives() {
     let dir = Path::new(ARCHIVES);
     for sub in [dir.to_path_buf(), dir.join("partial")] {
@@ -1943,6 +2066,184 @@ mod tests {
         );
         assert!(j.pending().is_none());
         assert_eq!(j.held().unwrap().unwrap().run, run);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Anchors in a fresh directory: `a` (with `a/sub` and `a/file`), `b`
+    /// and `deep/c` bound, `missing` not there, `real/inner` bound by way of
+    /// the link `via` (`via/inner`); `other` outside them. `deep` stands for
+    /// `/usr/lib`: above an anchor, and a run could rename it.
+    fn link_fixture() -> (PathBuf, Vec<PathBuf>) {
+        let base = std::env::temp_dir().join(format!("andromeda-links-{}", SpawnId::new()));
+        for dir in ["a/sub", "b", "other", "real/inner", "deep/c"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        // The temporary directory's own path may pass through a link (macOS).
+        let base = base.canonicalize().unwrap();
+        std::fs::write(base.join("a/file"), "x").unwrap();
+        std::fs::write(base.join("other/file"), "x").unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("via")).unwrap();
+        let anchors = ["a", "b", "missing", "via/inner", "deep/c"]
+            .map(|a| base.join(a))
+            .to_vec();
+        (base, anchors)
+    }
+
+    /// What [`anchor_alias_in`] finds with `links` (name in `a`, target)
+    /// added.
+    fn with_links(base: &Path, anchors: &[PathBuf], links: &[(&str, String)]) -> Option<String> {
+        for (name, target) in links {
+            std::os::unix::fs::symlink(target, base.join("a").join(name)).unwrap();
+        }
+        let found = anchor_alias_in(anchors);
+        for (name, _) in links {
+            std::fs::remove_file(base.join("a").join(name)).unwrap();
+        }
+        found
+    }
+
+    #[test]
+    fn a_link_in_an_anchor_may_lead_only_into_the_bound_anchors() {
+        let (base, anchors) = link_fixture();
+        let at = |p: &str| base.join(p).display().to_string();
+        assert_eq!(anchor_alias_in(&anchors), None);
+        for (name, target) in [
+            ("absolute", at("a/file")),
+            ("relative", "file".into()),
+            ("down-and-up", "sub/../file".into()),
+            ("a-directory", "sub".into()),
+            ("missing-inside", "nothing".into()),
+            ("another-anchor", at("b/x")),
+            ("above-and-into-another", "../b/x".into()),
+        ] {
+            assert_eq!(
+                with_links(&base, &anchors, &[(name, target.clone())]),
+                None,
+                "{name} -> {target}"
+            );
+        }
+        // A link in an anchor is followed: one to another confined link is
+        // confined.
+        assert_eq!(
+            with_links(
+                &base,
+                &anchors,
+                &[("hop", "sub".into()), ("through-hop", "hop/../file".into())]
+            ),
+            None
+        );
+        for (links, why) in [
+            (
+                vec![("out", at("other/file"))],
+                format!(
+                    "{} is a symbolic link that leads through {}, outside the read-only anchors",
+                    at("a/out"),
+                    at("other")
+                ),
+            ),
+            (
+                vec![("out", "../other/file".into())],
+                format!("leads through {}, outside", at("other")),
+            ),
+            // Out and back in: `other` could change during the run.
+            (
+                vec![("out", format!("{}/../a/file", at("other")))],
+                format!("leads through {}, outside", at("other")),
+            ),
+            // An anchor that is not there is not bound.
+            (
+                vec![("out", at("missing/x"))],
+                format!("leads through {}, outside", at("missing")),
+            ),
+            (
+                vec![("out", "/etc/passwd".into())],
+                "leads through /etc, outside".into(),
+            ),
+            // Through a link in an anchor to a path outside them.
+            (
+                vec![("chain", "sub2/file".into()), ("sub2", at("other"))],
+                format!(
+                    "{} is a symbolic link that leads through {}",
+                    at("a/chain"),
+                    at("other")
+                ),
+            ),
+            // Through a directory above an anchor that a run could rename,
+            // from an anchor not below it (#291 review): `/etc/apt/x` to
+            // `/usr/lib/andromeda/x`.
+            (
+                vec![("out", at("deep/c/x"))],
+                format!("leads through {}, outside", at("deep")),
+            ),
+            (
+                vec![("out", at("via/inner/x"))],
+                format!("leads through {}, outside", at("via")),
+            ),
+            (
+                vec![("l1", "l2".into()), ("l2", "l1".into())],
+                format!(
+                    "{} is a symbolic link that does not resolve (too many links)",
+                    at("a/l1")
+                ),
+            ),
+        ] {
+            let found = with_links(&base, &anchors, &links);
+            assert!(
+                found.as_deref().is_some_and(|f| f.contains(&why)),
+                "{links:?}: {found:?}, not {why}"
+            );
+        }
+        // An anchor that is itself a link, and a hard link, are refused as
+        // before.
+        std::os::unix::fs::symlink(base.join("b"), base.join("c")).unwrap();
+        let found = anchor_alias_in(&[base.join("c")]);
+        assert!(
+            found.is_some_and(|f| f.contains("the anchor") && f.contains("is a symbolic link"))
+        );
+        std::fs::hard_link(base.join("a/file"), base.join("other/alias")).unwrap();
+        let found = anchor_alias_in(&anchors);
+        assert!(found.is_some_and(|f| f.contains("has another name (a hard link)")));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// #291 review: a link passes through a directory above an anchor that
+    /// a run could rename only from below it; a link above an anchor is
+    /// refused; 40 links at most, the first one counted.
+    #[test]
+    fn links_cross_renameable_directories_only_from_below_and_end_at_40() {
+        let (base, anchors) = link_fixture();
+        let at = |p: &str| base.join(p).display().to_string();
+        // A link below such a directory may pass through it: it shares that
+        // weakness already. Unless the directory is a link itself.
+        std::os::unix::fs::symlink(base.join("deep/c/x"), base.join("deep/c/y")).unwrap();
+        assert_eq!(anchor_alias_in(&anchors), None);
+        std::fs::remove_file(base.join("deep/c/y")).unwrap();
+        std::os::unix::fs::symlink(base.join("via/inner/x"), base.join("via/inner/y")).unwrap();
+        let found = anchor_alias_in(&anchors);
+        assert!(
+            found.as_deref().is_some_and(|f| f.contains(&format!(
+                "leads through the symbolic link {}, outside",
+                at("via")
+            ))),
+            "{found:?}"
+        );
+        std::fs::remove_file(base.join("via/inner/y")).unwrap();
+        // 40 links at most, the first one counted (#291 review NOTE): a
+        // chain of 40 resolves, one of 41 does not.
+        let chain = |n: usize| -> Option<String> {
+            for i in 1..n {
+                std::os::unix::fs::symlink(format!("h{}", i + 1), base.join(format!("a/h{i}")))
+                    .unwrap();
+            }
+            std::os::unix::fs::symlink("file", base.join(format!("a/h{n}"))).unwrap();
+            let found = anchor_alias_in(&anchors);
+            for i in 1..=n {
+                std::fs::remove_file(base.join(format!("a/h{i}"))).unwrap();
+            }
+            found
+        };
+        assert_eq!(chain(40), None);
+        assert!(chain(41).is_some_and(|f| f.contains("too many links")));
         let _ = std::fs::remove_dir_all(base);
     }
 }

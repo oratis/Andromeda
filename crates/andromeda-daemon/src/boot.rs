@@ -1,27 +1,35 @@
 //! The v2 startup and shutdown sequence (T04 §4.3, T04-4).
 //!
-//! [`boot`] runs steps 1–6 and 9 and [`Booted::serve`] step 12 and the
-//! shutdown. Every refusal is a [`StartupFailure`] in the F07 §3.5 shape,
-//! also written to `logs/startup-failure.json` once the layout is known.
-//! There is no path that continues in a weaker configuration.
+//! [`boot`] runs steps 1–6, 8 (activating the current generation), 9,
+//! step 10's secret store and the session service, and [`Booted::serve`]
+//! step 12 and the shutdown. Every refusal is a [`StartupFailure`] in the
+//! F07 §3.5 shape, also written to `logs/startup-failure.json` once the
+//! layout is known. There is no path that continues in a weaker
+//! configuration.
 //!
-//! Steps 7 (helper and posture), 8 (generations), 10–11 (gateway and its
+//! Steps 7 (helper and posture), the rest of 8 (the boot counter, the
+//! fallback to `good`, recovery, factory updates), 10–11 (gateway and its
 //! token), 13 (supervisor) and 14 (scheduler) come with T07, T08, T05,
 //! T04-6 and T04-9; `daemon.started.data.pending_steps` lists them, so the
-//! audit says what this start did not do.
+//! audit says what this start did not do. After step 8, before step 9,
+//! the safe-mode marker is read (T04-12): [`Booted::held`] is what step 13
+//! must not start, and after a rollback it made, step 13 calls
+//! `SafeMode::lisa_ready` once LISA is ready.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use andromeda_core::{InstallLayout, Paths, Principal, SigningKey, key_id};
+use andromeda_core::{GenerationId, InstallLayout, Paths, Principal, SigningKey, key_id};
 use andromeda_policy::{PathVars, PolicyEngine, RuleSet, RuleSource};
 use andromeda_runtime::audit::AUDIT_LOG;
-use andromeda_runtime::sessions::{IndexEntry, RecoveryReport, SessionDirs};
+use andromeda_runtime::sessions::{
+    IndexEntry, Ports, RecoveryReport, SessionConfig, SessionDirs, SessionService,
+};
 use andromeda_runtime::usage::LEDGER_LOG;
 use andromeda_runtime::volume::{self, MigrationError, VolumeStatus};
 use andromeda_runtime::{
@@ -109,17 +117,35 @@ pub struct Booted {
     /// The v0.1 task API (`/v1/tasks…`, T04-5) over `kernel/tasks/`, with
     /// the v1 policy derived from `rules` (T03 §4.6).
     pub tasks: TaskService,
+    /// T04-10: the approval broker over `kernel/approvals/` (also the
+    /// session service's approval port).
+    pub approvals: crate::approvals::ApprovalBroker,
+    /// The session service's kernel context (T04-4 part 2): replaced as
+    /// steps 7 and 8 land.
+    pub context: Arc<crate::kernel::BootContext>,
+    /// The session service (T03 §4.7, T04-4 part 2). `Some` after every
+    /// start that returns; an `Option` so routes can be built in tests
+    /// before it.
+    pub session_service: Option<SessionService>,
     /// Step 10: the secret store and the providers registry (T05). Not
     /// public: the store's unaudited `put`/`delete` are reached only
     /// through the audited endpoints.
     secrets: Arc<andromeda_gateway::SecretStore>,
     models: Arc<andromeda_gateway::registry::CompiledModels>,
     pub started_at: DateTime<Utc>,
+    /// The emergency-stop flag the guard reads (and the scheduler, once
+    /// wired). The gateway is told by the stop's hooks instead, and starts
+    /// stopped when this is set at start (T05 §4.9).
     pub stopped: Arc<AtomicBool>,
-    /// The session service (T03-7), for the harness's audit scope. `None`
-    /// until boot builds it: `GET /v2/audit` then refuses only the harness
-    /// (503 `storage_unavailable`); the other callers query as usual.
-    pub session_service: Option<andromeda_runtime::sessions::SessionService>,
+    /// T04-8: `stop-all` and `resume`, over `kernel/stopped`.
+    pub emergency: Arc<crate::stop::EmergencyStop>,
+    /// Safe mode (T04-12, F07 §4.3): the marker as loaded, kept current.
+    pub safe_mode: crate::safe_mode::SafeMode,
+    /// What step 13 must do about the marker found at this start: the
+    /// services it must not start (T04-12). After `Recovered`, step 13
+    /// calls `safe_mode.lisa_ready()` once LISA is ready: that ends safe
+    /// mode (F07 §4.3 step 2, `lisa.health`).
+    pub held: crate::safe_mode::AtStart,
     /// The executor service (T06), once boot step 7 has connected the
     /// helper. `None` until then: `/v2/exec` answers 503
     /// `sandbox_unavailable`.
@@ -148,6 +174,22 @@ impl std::fmt::Debug for Booted {
 /// # Errors
 /// The first failing step.
 pub async fn boot(config_path: &Path, env: BootEnv) -> Result<Booted, StartupFailure> {
+    boot_with(config_path, env, &crate::safe_mode::NoRollback).await
+}
+
+/// [`boot`] with the rollback that safe mode's decision at the start may
+/// make (F07 §4.3 step 2): T08-11's once #244 is wired, [`NoRollback`]
+/// until then; tests give their own.
+///
+/// [`NoRollback`]: crate::safe_mode::NoRollback
+///
+/// # Errors
+/// As [`boot`].
+pub async fn boot_with(
+    config_path: &Path,
+    env: BootEnv,
+    rollback: &dyn crate::safe_mode::Rollback,
+) -> Result<Booted, StartupFailure> {
     let LoadedConfig { paths, config, .. } =
         config::load(config_path, env.config_owner, &env.layout)?;
     // Step 1 (rest): files are private unless created with explicit modes
@@ -170,7 +212,7 @@ pub async fn boot(config_path: &Path, env: BootEnv) -> Result<Booted, StartupFai
         )
     })?;
     let now = env.now;
-    let result = boot_locked(&paths, config, resolved, lock, now).await;
+    let result = boot_locked(&paths, config, resolved, lock, now, rollback).await;
     if let Err(failure) = &result {
         record_failure(&paths, failure, Utc::now());
     }
@@ -178,12 +220,14 @@ pub async fn boot(config_path: &Path, env: BootEnv) -> Result<Booted, StartupFai
     result
 }
 
+#[allow(clippy::too_many_lines)] // T04 §4.3's steps, in order
 async fn boot_locked(
     paths: &Paths,
     config: DeploymentConfig,
     resolved: ResolvedAccounts,
     lock: File,
     now: DateTime<Utc>,
+    rollback: &dyn crate::safe_mode::Rollback,
 ) -> Result<Booted, StartupFailure> {
     crate::check::state_volume(
         paths.home(),
@@ -204,12 +248,58 @@ async fn boot_locked(
         storage: &storage,
     };
     write_started(&started, now).await?;
-    // Step 9, then step 10's secret store.
-    let loaded = load_rules(paths).and_then(|rules| {
-        crate::secrets::open(paths, &config).map(|(store, models)| (rules, store, models))
-    });
-    let (rules, secrets, models) = match loaded {
+    // Step 8 (the active generation), then safe mode's decision at the
+    // start, whose rollback to `good` makes a new current generation: so
+    // before step 9, and the rules are those of the generation that runs
+    // (#311 review minor 1). Then step 9 (its rules) and step 10's secret
+    // store.
+    let loaded = async {
+        let active = activate_generation(paths, now)?;
+        let (safe_mode, held, active) = safe_mode_at_start(paths, &storage, active, rollback).await;
+        let rules = load_rules(paths, active)?;
+        crate::secrets::open(paths, &config)
+            .map(|(store, models)| (active, safe_mode, held, rules, store, models))
+    }
+    .await;
+    let (active, safe_mode, held, rules, secrets, models) = match loaded {
         Ok(loaded) => loaded,
+        Err(failure) => {
+            stop(
+                &storage.writer,
+                &storage.audit,
+                "startup_failed",
+                Some(&failure),
+            )
+            .await;
+            return Err(failure);
+        }
+    };
+    let generation = active.generation;
+    let rules = Arc::new(rules);
+    let secrets = Arc::new(secrets);
+    let models = Arc::new(models);
+    // The stop lasts across restarts (T04 §4.9): `kernel/stopped` sets the flag.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let emergency = Arc::new(crate::stop::EmergencyStop::load(
+        &paths.stopped_file(),
+        Arc::clone(&stopped),
+        storage.audit.clone(),
+    ));
+    // The end of step 10: the session service, whose secret scan is the
+    // store step 10 just opened.
+    let sessions = SessionsStart {
+        paths,
+        config: &config,
+        storage: &storage,
+        key: &key,
+        rules: &rules,
+        secrets: &secrets,
+        models: &models,
+        stopped: &stopped,
+        generation,
+    };
+    let (approvals, context, session_service) = match sessions.start(now).await {
+        Ok(started) => started,
         Err(failure) => {
             stop(
                 &storage.writer,
@@ -241,15 +331,114 @@ async fn boot_locked(
             CapabilityAdmission::unsigned_for_development(),
         )
         .with_rules(&rules),
-        rules: Arc::new(rules),
-        secrets: Arc::new(secrets),
-        models: Arc::new(models),
+        rules,
+        secrets,
+        models,
+        approvals,
+        context,
+        session_service: Some(session_service),
         started_at: now,
-        stopped: Arc::new(AtomicBool::new(paths.stopped_file().exists())),
-        session_service: None,
+        emergency,
+        stopped,
+        safe_mode,
+        held,
         exec: None,
         _lock: lock,
     })
+}
+
+/// What the session service is made of (T04-4 part 2, T03 §4.7.2): the
+/// approval broker over `kernel/approvals/`, the kernel context, the
+/// issuer with the kernel key, and the secret scan over the T05 store.
+struct SessionsStart<'a> {
+    paths: &'a Paths,
+    config: &'a DeploymentConfig,
+    storage: &'a Storage,
+    key: &'a KernelKey,
+    rules: &'a Arc<RuleSet>,
+    secrets: &'a Arc<andromeda_gateway::SecretStore>,
+    models: &'a Arc<andromeda_gateway::registry::CompiledModels>,
+    stopped: &'a Arc<AtomicBool>,
+    generation: GenerationId,
+}
+
+impl SessionsStart<'_> {
+    async fn start(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<
+        (
+            crate::approvals::ApprovalBroker,
+            Arc<crate::kernel::BootContext>,
+            SessionService,
+        ),
+        StartupFailure,
+    > {
+        use crate::approvals::{ApprovalAudit, ApprovalBroker, BrokerConfig};
+        use crate::kernel::{BootContext, KernelIssuer, StoredSecrets};
+        // Started at the end of step 10, after the secret store its scan
+        // reads: a code of its own there, so the failure file and
+        // `daemon.stopping` name the step it happened in (#273 review).
+        let fail = |what: &str, e: String| {
+            StartupFailure::new(
+                Step::Gateway,
+                "sessions_unavailable",
+                format!("cannot start {what}: {e}"),
+                "run `andromeda rescue status`; free space or fix the permissions of \
+                 kernel/approvals and kernel/sessions, then start again",
+            )
+        };
+        let c = self.config;
+        let broker_cfg = BrokerConfig::new(
+            self.paths.approvals_dir(),
+            usize::try_from(c.limits.max_pending_approvals).unwrap_or(usize::MAX),
+        )
+        .with_call_ttl_seconds(c.approvals.call_ttl_seconds)
+        .map_err(|e| fail("the approval broker", e))?;
+        let audit: Arc<dyn ApprovalAudit> = Arc::new(self.storage.audit.clone());
+        let broker = ApprovalBroker::open(broker_cfg, audit, now)
+            .await
+            .map_err(|e| fail("the approval broker", e))?;
+        let context = Arc::new(
+            BootContext::new(
+                Arc::clone(self.rules),
+                self.generation,
+                Arc::clone(self.stopped),
+                self.models.model_routes(),
+                now,
+            )
+            .map_err(|e| fail("the kernel context", e))?,
+        );
+        let ports = Ports {
+            issuer: Arc::new(KernelIssuer::new(self.key.key.clone())),
+            approvals: Arc::new(broker.clone()),
+            ctx: Arc::clone(&context) as Arc<dyn andromeda_runtime::sessions::KernelContext>,
+            secrets: Arc::new(StoredSecrets(Arc::clone(self.secrets))),
+        };
+        let cfg = SessionConfig {
+            max_sessions: usize::try_from(c.limits.max_sessions).unwrap_or(usize::MAX),
+            call_approval_ttl_seconds: c.sessions.call_approval_ttl_seconds,
+            subagent_idle_close_seconds: c.sessions.subagent_idle_close_seconds,
+            idle_evict_seconds: c.sessions.idle_evict_seconds,
+            retain_closed_days: c.sessions.retain_closed_days,
+            retain_closed_max_bytes: c.sessions.retain_closed_max_bytes,
+            raw_retain_days: c.usage.raw_retain_days,
+            aggregate_retain_days: c.usage.aggregate_retain_days,
+        };
+        let service = SessionService::start(
+            self.storage.sessions.clone(),
+            self.storage.writer.clone(),
+            self.storage.audit.clone(),
+            self.storage.usage.clone(),
+            ports,
+            cfg,
+            self.storage.index.clone(),
+            now,
+        )
+        .await
+        .map_err(|e| fail("the session service", e.to_string()))?;
+        Ok((broker, context, service))
+    }
 }
 
 /// Best effort: `logs/startup-failure.json` (F07 §3.5).
@@ -748,9 +937,146 @@ async fn write_started(s: &Started<'_>, now: DateTime<Utc>) -> Result<(), Startu
         .map_err(|e| audit_failure(&e))
 }
 
-/// Step 9 until generations exist (T08): the built-in rules and the
-/// factory defaults that generation 1 is made from.
-fn load_rules(paths: &Paths) -> Result<RuleSet, StartupFailure> {
+/// What step 8 activated: the current generation, and the good one as the
+/// store had it then (`None` when there is none or it cannot be read).
+#[derive(Debug, Clone, Copy)]
+struct Active {
+    generation: GenerationId,
+    good: Option<GenerationId>,
+}
+
+/// Safe mode at the start (T04-12, F07 §4.3), after step 8 and before
+/// step 9: a marker found now holds its services at step 13, unless the
+/// rollback to `good` it allows is made, and then the generation steps
+/// 9–14 run is the new current one (returned). A marker that cannot be
+/// handled holds every critical service; without the store's facts no
+/// rollback is decided.
+async fn safe_mode_at_start(
+    paths: &Paths,
+    storage: &Storage,
+    active: Active,
+    rollback: &dyn crate::safe_mode::Rollback,
+) -> (
+    crate::safe_mode::SafeMode,
+    crate::safe_mode::AtStart,
+    Active,
+) {
+    use andromeda_harness::store::GenerationStore;
+
+    use crate::safe_mode::{AtStart, Generations, NoRollback, SafeMode};
+    let safe_mode = SafeMode::load(
+        paths.safe_mode_file(),
+        Arc::new(storage.audit.clone()) as Arc<dyn crate::supervisor::ServiceAudit>,
+    );
+    let store = GenerationStore::open(&paths.generations_dir()).ok();
+    let generations = store.as_ref().and_then(|s| Generations::read(s).ok());
+    let decided = if let Some(generations) = generations {
+        safe_mode.at_start(generations, rollback).await
+    } else {
+        let generations = Generations {
+            current: active.generation,
+            good: active.good,
+            rolled_back_to: None,
+        };
+        safe_mode.at_start(generations, &NoRollback).await
+    };
+    let held = decided.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "safe mode at start: holding every critical service");
+        AtStart::Held(None)
+    });
+    let now_active = store
+        .and_then(|s| s.pointers().ok())
+        .and_then(|p| {
+            Some(Active {
+                generation: p.current?,
+                good: p.good,
+            })
+        })
+        .unwrap_or(active);
+    (safe_mode, held, now_active)
+}
+
+/// The operator's fix when the current generation is unusable. This build
+/// never falls back to `good` (T04 §4.3 status), so while a different good
+/// generation may still work the fix is to roll back to it, never a reset
+/// or a restore (#274 review); `otherwise` when there is no such one.
+fn unusable_generation_fix(
+    current: Option<GenerationId>,
+    good: Option<GenerationId>,
+    otherwise: &str,
+) -> String {
+    match (current, good) {
+        (Some(current), Some(good)) if current != good => format!(
+            "generation {good} (good) was not tried, this build does not fall back: roll back \
+             to it with `sudo andromeda rescue rollback --last-good`, then start again"
+        ),
+        _ => otherwise.to_owned(),
+    }
+}
+
+/// Step 8 (T08 §4.4, T08-3/T08-4): the generation store, written with
+/// generation 1 on the first start, and the `harness` link pointing at the
+/// materialized current generation of this image's factory layer. A
+/// failure refuses the start: the harness never runs on whatever the old
+/// directory holds. No fallback to `good` yet (T04 §4.3 status).
+fn activate_generation(paths: &Paths, now: DateTime<Utc>) -> Result<Active, StartupFailure> {
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, ensure_active};
+    const CHECK: &str = "check generations/ and harness.d/ on the state volume (T08 §4.4)";
+    let fail = |message: String, fix: String| {
+        StartupFailure::new(Step::Generation, "no_usable_generation", message, fix)
+    };
+    let store = GenerationStore::open(&paths.generations_dir()).map_err(|e| {
+        fail(
+            format!("{}: {e}", paths.generations_dir().display()),
+            CHECK.into(),
+        )
+    })?;
+    let started = ensure_active(&store, &Layout::of(paths), now).map_err(|e| {
+        let pointers = store.pointers().ok();
+        let current = pointers.as_ref().and_then(|p| p.current);
+        let good = pointers.as_ref().and_then(|p| p.good);
+        let message = match current {
+            Some(current) => format!("generation {current} (current) cannot be activated: {e}"),
+            None => e.to_string(),
+        };
+        let otherwise = format!(
+            "{CHECK}; if the generation itself is damaged, \
+             `sudo andromeda rescue factory-reset --level harness` or `restore-backup`"
+        );
+        fail(message, unusable_generation_fix(current, good, &otherwise))
+    })?;
+    // A new factory layer (T08-14). Until the reload ports run the
+    // verification at start (T04-11 part 2, T08-9), an unverified update
+    // and a dropped overlay are only logged, on every start until the
+    // generation has a verification result (`Started` derives both from
+    // the store each time).
+    if let Some(reason) = &started.overlay_dropped {
+        tracing::warn!(
+            generation = %started.current,
+            %reason,
+            "the new factory layer could not carry the overlay: it was dropped; roll back to keep it"
+        );
+    }
+    if started.unverified_update {
+        tracing::warn!(
+            generation = %started.current,
+            "the current generation is a factory update without a verification result (T08-9)"
+        );
+    }
+    let good = store.pointers().ok().and_then(|p| p.good);
+    Ok(Active {
+        generation: started.current,
+        good,
+    })
+}
+
+/// Step 9: the built-in rules and the active generation's `policy/*.toml`
+/// (read through the `harness` link step 8 set; none is fine). Rules that
+/// fail only with the generation's files are the generation's
+/// (`generation_policy_invalid`, naming it), never an image defect.
+fn load_rules(paths: &Paths, active: Active) -> Result<RuleSet, StartupFailure> {
+    let policy_dir = paths.harness_view().join("policy");
     let builtin_path = paths.builtin_policy();
     let invalid = |message: String| {
         StartupFailure::new(
@@ -760,21 +1086,43 @@ fn load_rules(paths: &Paths) -> Result<RuleSet, StartupFailure> {
             "image defect (T12)",
         )
     };
+    let current = active.generation;
+    // T04 §4.3 says step 9 falls back as step 8 does; this build does not.
+    let generation_invalid = |message: String| {
+        StartupFailure::new(
+            Step::Policy,
+            "generation_policy_invalid",
+            format!("generation {current} (current): {message}"),
+            unusable_generation_fix(
+                Some(current),
+                active.good,
+                "an image defect (T12) if its policy/ is the factory defaults; otherwise \
+                 drop the overlay with `sudo andromeda rescue factory-reset --level harness`",
+            ),
+        )
+    };
     let builtin = fs::read_to_string(&builtin_path)
         .map_err(|e| invalid(format!("cannot read {}: {e}", builtin_path.display())))?;
-    let defaults_dir = paths.defaults_policy();
-    let mut files: Vec<PathBuf> = fs::read_dir(&defaults_dir)
-        .map_err(|e| invalid(format!("cannot read {}: {e}", defaults_dir.display())))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
-        .collect();
+    let mut files: Vec<PathBuf> = match fs::read_dir(&policy_dir) {
+        Ok(entries) => entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(generation_invalid(format!(
+                "cannot read {}: {e}",
+                policy_dir.display()
+            )));
+        }
+    };
     files.sort();
     let texts = files
         .iter()
         .map(|p| {
             fs::read_to_string(p)
                 .map(|t| (p.display().to_string(), t))
-                .map_err(|e| invalid(format!("cannot read {}: {e}", p.display())))
+                .map_err(|e| generation_invalid(format!("cannot read {}: {e}", p.display())))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let generation: Vec<RuleSource<'_>> = texts
@@ -793,15 +1141,26 @@ fn load_rules(paths: &Paths) -> Result<RuleSet, StartupFailure> {
             .collect(),
     };
     let name = builtin_path.display().to_string();
-    RuleSet::compile(
-        RuleSource {
-            name: &name,
-            text: &builtin,
-        },
-        &generation,
-        &vars,
-    )
-    .map_err(|e| invalid(format!("{} does not compile: {e}", builtin_path.display())))
+    let compile = |generation: &[RuleSource<'_>]| {
+        RuleSet::compile(
+            RuleSource {
+                name: &name,
+                text: &builtin,
+            },
+            generation,
+            &vars,
+        )
+    };
+    compile(&generation).map_err(|e| match compile(&[]) {
+        // The image is to blame only when its rules fail on their own.
+        Err(alone) => invalid(format!(
+            "{} does not compile: {alone}",
+            builtin_path.display()
+        )),
+        Ok(_) => generation_invalid(format!(
+            "its policy does not compile with the built-in rules: {e}"
+        )),
+    })
 }
 
 /// Write `daemon.stopping` (synced), then flush and stop the writer.
@@ -828,24 +1187,30 @@ async fn stop(writer: &Writer, audit: &AuditLog, reason: &str, failure: Option<&
 #[derive(Clone)]
 struct HealthState {
     started_at: DateTime<Utc>,
-    stopped: Arc<AtomicBool>,
+    stop: Arc<crate::stop::EmergencyStop>,
     writer: Writer,
     volume_schema: u32,
+    safe_mode: crate::safe_mode::SafeMode,
 }
 
 /// `GET /v2/health` (F06 §3.2), with what this build knows; the parts that
 /// come with later steps are `null`.
 async fn health(State(s): State<HealthState>) -> Json<Value> {
     let now = Utc::now();
-    let stopped = s.stopped.load(Ordering::SeqCst);
+    let stop = s.stop.view();
+    let stopped = stop.stopped;
     let writable = s.writer.failure().is_none();
+    let safe_mode = s.safe_mode.health();
+    // F06 §3.2: the first that holds.
     let status = if stopped {
         "stopped"
-    } else if writable {
+    } else if !writable {
+        "audit_unwritable"
+    } else if safe_mode.active {
+        "safe_mode"
+    } else {
         // No posture yet (step 7): the kernel cannot vouch for isolation.
         "degraded"
-    } else {
-        "audit_unwritable"
     };
     let tail = s
         .writer
@@ -862,8 +1227,8 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
         "uptime_seconds": (now - s.started_at).num_seconds().max(0),
         "build": null,
         "image": null,
-        "stopped": {"active": stopped, "since": null, "by": null},
-        "safe_mode": null,
+        "stopped": {"active": stopped, "since": stop.since, "by": stop.by},
+        "safe_mode": safe_mode,
         "generation": null,
         "approvals": null,
         "posture": null,
@@ -887,11 +1252,30 @@ impl Booted {
         self.router(ListenerKind::Control, &guard)
     }
 
+    /// The endpoint rows this kernel serves (the rest answer 404): what a
+    /// test walks to check that every row open to `viewer` has a redactor
+    /// (coordinator, 2026-12-06).
+    #[must_use]
+    pub fn mounted(&self) -> Vec<&'static endpoints::Endpoint> {
+        self.routes().into_iter().map(|(e, _)| e).collect()
+    }
+
     fn router(&self, listener: ListenerKind, guard: &Arc<Guard>) -> axum::Router {
+        let entries = self.routes();
+        let identifier = Arc::new(Identifier {
+            listener,
+            accounts: Arc::clone(&self.accounts),
+        });
+        endpoints::router(entries, identifier, guard)
+    }
+
+    /// Each served row with its handler.
+    fn routes(&self) -> Vec<(&'static endpoints::Endpoint, MethodRouter)> {
         let health_state = HealthState {
             started_at: self.started_at,
-            stopped: Arc::clone(&self.stopped),
+            stop: Arc::clone(&self.emergency),
             writer: self.writer.clone(),
+            safe_mode: self.safe_mode.clone(),
             volume_schema: match &self.volume {
                 VolumeStatus::Initialized { version } | VolumeStatus::Current { version } => {
                     *version
@@ -912,7 +1296,7 @@ impl Booted {
         let exec = crate::exec::ExecState {
             exec: self.exec.clone(),
         };
-        let entries: Vec<(&'static endpoints::Endpoint, MethodRouter)> = ENDPOINTS
+        ENDPOINTS
             .iter()
             .filter_map(|e| {
                 let method = e.method();
@@ -934,6 +1318,10 @@ impl Booted {
                     (_, "/v2/audit/export") => {
                         axum::routing::post(crate::audit_api::export).with_state(audit.clone())
                     }
+                    (_, "/v2/stop-all") => axum::routing::post(crate::stop::stop_all)
+                        .with_state(Arc::clone(&self.emergency)),
+                    (_, "/v2/resume") => axum::routing::post(crate::stop::resume)
+                        .with_state(Arc::clone(&self.emergency)),
                     (Some(m), "/v2/secrets/{name}") if m == axum::http::Method::PUT => {
                         axum::routing::put(crate::secrets::put).with_state(secrets.clone())
                     }
@@ -944,12 +1332,7 @@ impl Booted {
                 };
                 Some((e, route))
             })
-            .collect();
-        let identifier = Arc::new(Identifier {
-            listener,
-            accounts: Arc::clone(&self.accounts),
-        });
-        endpoints::router(entries, identifier, guard)
+            .collect()
     }
 
     /// The listeners step 12 binds: the control socket (0666, security
