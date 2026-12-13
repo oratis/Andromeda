@@ -16,9 +16,15 @@ use crate::launcher::spec::SpawnSpec;
 use crate::package::accounts::{AccountFiles, Rules};
 use crate::package::preflight::{self, Protected};
 use crate::package::{AptSpec, launch_plan};
-use crate::proto::{ClientMessage, Direction, Frame, FrameDecoder, HelperMessage, ReadFrameError};
+use crate::proto::{
+    CLIENT_TYPES, ClientMessage, Direction, Frame, FrameDecoder, HELPER_TYPES, HelperMessage,
+    ReadFrameError, StreamMode,
+};
 
 const DIRECTIONS: [Direction; 2] = [Direction::ToHelper, Direction::ToClient];
+/// A connection's two stream modes: pipes, and a terminal (`0x06` frames,
+/// T06-18). The helper reads each with the mode its spawn chose.
+const MODES: [StreamMode; 2] = [StreamMode::Pipe, StreamMode::Pty];
 
 /// How a frame reader saw a stream: the frames up to the first error,
 /// and whether the stream then ended cleanly between frames.
@@ -28,27 +34,59 @@ struct Reading {
     clean: bool,
 }
 
-/// The three frame readers on one stream, in both directions: the
+/// The three frame readers on one stream, in both directions and both
+/// stream modes (pipes, and a terminal's, which the helper uses for a PTY
+/// connection; #271 review: the terminal mode had no coverage): the
 /// incremental decoder fed all at once and in pieces whose size the input
-/// picks, the blocking `proto::read_frame` and the helper's async
-/// `spawner::codec::read_frame`. All see the same frames and agree on a
-/// clean end, and every frame encodes back to the bytes it came from.
+/// picks, the blocking `proto::read_frame_in` and the helper's async
+/// `spawner::codec::read_frame_in`. All see the same frames and agree on a
+/// clean end, every frame is one the mode allows, and every frame encodes
+/// back to the bytes it came from.
 pub fn frames(data: &[u8]) {
-    for direction in DIRECTIONS {
-        let whole = decode(direction, &[data]);
+    let _ = frames_read(data);
+}
+
+/// [`frames`], returning the frame types it read: the smoke test checks
+/// that the seeds reach every one, `0x06` included.
+#[must_use]
+pub fn frames_read(data: &[u8]) -> BTreeSet<u8> {
+    let mut seen = BTreeSet::new();
+    for mode in MODES {
+        for direction in DIRECTIONS {
+            seen.extend(frames_in(data, direction, mode));
+        }
+    }
+    seen
+}
+
+fn frames_in(data: &[u8], direction: Direction, mode: StreamMode) -> Vec<u8> {
+    {
+        let whole = decode(direction, mode, &[data]);
         let step = usize::from(data.first().copied().unwrap_or(1)).max(1);
         let pieces: Vec<&[u8]> = data.chunks(step).collect();
         assert_eq!(
-            decode(direction, &pieces),
+            decode(direction, mode, &pieces),
             whole,
             "chunking changed the frames"
         );
-        assert_eq!(read_blocking(direction, data), whole, "proto::read_frame");
-        assert_eq!(read_async(direction, data), whole, "codec::read_frame");
+        assert_eq!(
+            read_blocking(direction, mode, data),
+            whole,
+            "proto::read_frame_in"
+        );
+        assert_eq!(
+            read_async(direction, mode, data),
+            whole,
+            "codec::read_frame_in"
+        );
         let mut offset = 0;
         for frame in &whole.frames {
+            assert!(
+                frame.frame_type().allowed_in(mode),
+                "a frame the mode does not allow was read"
+            );
             let bytes = frame
-                .encode(direction)
+                .encode_in(direction, mode)
                 .expect("a decoded frame encodes again");
             assert_eq!(
                 data.get(offset..offset + bytes.len()),
@@ -58,11 +96,12 @@ pub fn frames(data: &[u8]) {
             offset += bytes.len();
         }
         assert_eq!(whole.clean, offset == data.len(), "a clean end is the end");
+        whole.frames.iter().map(|f| f.frame_type() as u8).collect()
     }
 }
 
-fn decode(direction: Direction, pieces: &[&[u8]]) -> Reading {
-    let mut decoder = FrameDecoder::new(direction);
+fn decode(direction: Direction, mode: StreamMode, pieces: &[&[u8]]) -> Reading {
+    let mut decoder = FrameDecoder::new_in(direction, mode);
     let mut frames = Vec::new();
     for piece in pieces {
         decoder.push(piece);
@@ -83,10 +122,10 @@ fn decode(direction: Direction, pieces: &[&[u8]]) -> Reading {
     Reading { frames, clean }
 }
 
-fn read_blocking(direction: Direction, mut data: &[u8]) -> Reading {
+fn read_blocking(direction: Direction, mode: StreamMode, mut data: &[u8]) -> Reading {
     let mut frames = Vec::new();
     loop {
-        match crate::proto::read_frame(&mut data, direction) {
+        match crate::proto::read_frame_in(&mut data, direction, mode) {
             Ok(Some(frame)) => frames.push(frame),
             Ok(None) => {
                 return Reading {
@@ -107,13 +146,15 @@ fn read_blocking(direction: Direction, mut data: &[u8]) -> Reading {
 
 /// A byte slice is always ready, so the future finishes on its first poll;
 /// a `Pending` here would be a reader that waits for nothing.
-fn read_async(direction: Direction, mut data: &[u8]) -> Reading {
+fn read_async(direction: Direction, mode: StreamMode, mut data: &[u8]) -> Reading {
     let mut frames = Vec::new();
     let mut cx = Context::from_waker(Waker::noop());
     loop {
-        let read = pin!(crate::spawner::codec::read_frame(&mut data, direction));
+        let read = pin!(crate::spawner::codec::read_frame_in(
+            &mut data, direction, mode
+        ));
         let Poll::Ready(result) = read.poll(&mut cx) else {
-            panic!("codec::read_frame waited on a ready reader");
+            panic!("codec::read_frame_in waited on a ready reader");
         };
         match result {
             Ok(Some(frame)) => frames.push(frame),
@@ -296,18 +337,83 @@ pub fn all(data: &[u8]) {
     selfcheck_args(data);
 }
 
-const GOLDENS: [&str; 10] = [
-    include_str!("../tests/golden/apt.json"),
-    include_str!("../tests/golden/apt_done.json"),
-    include_str!("../tests/golden/apt_phase.json"),
-    include_str!("../tests/golden/exec_wire.ndjson"),
-    include_str!("../tests/golden/exit.json"),
-    include_str!("../tests/golden/hello.json"),
-    include_str!("../tests/golden/hello_ok.json"),
-    include_str!("../tests/golden/kill_all_ok.json"),
-    include_str!("../tests/golden/spawn.json"),
-    include_str!("../tests/golden/started.json"),
+/// Every golden file of `tests/golden`, by name (the smoke test checks none
+/// is missing).
+const GOLDENS: [(&str, &str); 15] = [
+    ("apt.json", include_str!("../tests/golden/apt.json")),
+    (
+        "apt_done.json",
+        include_str!("../tests/golden/apt_done.json"),
+    ),
+    (
+        "apt_phase.json",
+        include_str!("../tests/golden/apt_phase.json"),
+    ),
+    (
+        "exec_wire.ndjson",
+        include_str!("../tests/golden/exec_wire.ndjson"),
+    ),
+    ("exit.json", include_str!("../tests/golden/exit.json")),
+    ("hangup.json", include_str!("../tests/golden/hangup.json")),
+    ("hello.json", include_str!("../tests/golden/hello.json")),
+    (
+        "hello_ok.json",
+        include_str!("../tests/golden/hello_ok.json"),
+    ),
+    (
+        "kernel_daemon_spec.json",
+        include_str!("../tests/golden/kernel_daemon_spec.json"),
+    ),
+    (
+        "kill_all_ok.json",
+        include_str!("../tests/golden/kill_all_ok.json"),
+    ),
+    (
+        "pty_written.json",
+        include_str!("../tests/golden/pty_written.json"),
+    ),
+    ("resize.json", include_str!("../tests/golden/resize.json")),
+    ("spawn.json", include_str!("../tests/golden/spawn.json")),
+    (
+        "spawn_pty.json",
+        include_str!("../tests/golden/spawn_pty.json"),
+    ),
+    ("started.json", include_str!("../tests/golden/started.json")),
 ];
+
+/// The entry points whose parser takes `data` whole: `messages` (a client
+/// or a helper message) and `specs` (a spawn or an apt spec). The smoke test
+/// checks that each golden file reaches the entry point it seeds (#271
+/// review).
+#[must_use]
+pub fn read_by(data: &[u8]) -> BTreeSet<&'static str> {
+    let mut read = BTreeSet::new();
+    if let Ok(text) = std::str::from_utf8(data)
+        && (ClientMessage::decode(text).is_ok() || HelperMessage::decode(text).is_ok())
+    {
+        read.insert("messages");
+    }
+    if serde_json::from_slice::<SpawnSpec>(data).is_ok()
+        || serde_json::from_slice::<AptSpec>(data).is_ok()
+    {
+        read.insert("specs");
+    }
+    read
+}
+
+/// The names of the golden files the seeds hold.
+#[must_use]
+pub fn golden_names() -> Vec<&'static str> {
+    GOLDENS.iter().map(|(name, _)| *name).collect()
+}
+
+fn golden(name: &str) -> &'static str {
+    GOLDENS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, text)| *text)
+        .expect("a golden file the seeds hold")
+}
 
 /// A golden request without its `type`, as a spec file carries it.
 fn request(golden: &str) -> Value {
@@ -320,7 +426,7 @@ fn request(golden: &str) -> Value {
 
 fn apt_spec(phase: &str, archive: Option<&str>) -> Value {
     json!({
-        "request": request(GOLDENS[0]),
+        "request": request(golden("apt.json")),
         "phase": phase,
         "resolved": {
             "launch_id": "6c1f2b9e-0a3d-4e5f-8a7b-9c0d1e2f3a4b",
@@ -335,24 +441,92 @@ fn apt_spec(phase: &str, archive: Option<&str>) -> Value {
 }
 
 /// Valid inputs for every entry point: the golden files, each as a
-/// control frame and all of them as one stream, the data frames, a spawn
-/// and an apt spec, proxy heads, a listing, account files and selfcheck
+/// control frame and all of them as one stream, the data frames (a
+/// terminal's both ways too), a spawn spec with pipes and one with a
+/// terminal, apt specs, proxy heads, a listing, account files and selfcheck
 /// arguments. The smoke test mutates these; `examples/fuzz_seeds.rs`
 /// writes them as the cargo-fuzz corpus.
 #[must_use]
 pub fn seeds() -> Vec<Vec<u8>> {
-    let mut seeds: Vec<Vec<u8>> = GOLDENS.iter().map(|g| g.as_bytes().to_vec()).collect();
+    let mut seeds: Vec<Vec<u8>> = GOLDENS.iter().map(|(_, g)| g.as_bytes().to_vec()).collect();
+    seeds.extend(message_seeds().into_iter().map(String::into_bytes));
     seeds.extend(frame_seeds());
     seeds.extend(spec_seeds());
     seeds.extend(text_seeds().into_iter().map(String::into_bytes));
     seeds
 }
 
+/// The message types no golden file shows, one message of each (#271
+/// NOTE: `list`, `attach`, `signal`, `unblock`, `ping` and most of the
+/// helper's answers had no seed). `capabilities_ok` and
+/// `capabilities_changed` carry `hello_ok.json`'s capabilities.
+fn message_seeds() -> Vec<String> {
+    let id = "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10";
+    let hello_ok: Value =
+        serde_json::from_str(golden("hello_ok.json")).expect("a golden file is JSON");
+    let capabilities = &hello_ok["capabilities"];
+    [
+        json!({"type": "capabilities", "refresh": true}),
+        json!({"type": "list"}),
+        json!({"type": "kill_all", "accounts": ["tool", "harness"], "block_new": true}),
+        json!({"type": "unblock", "accounts": ["tool"]}),
+        json!({"type": "ping"}),
+        json!({"type": "attach", "spawn_id": id}),
+        json!({"type": "signal", "signal": "WINCH", "target": "process"}),
+        json!({"type": "capabilities_ok", "capabilities": capabilities}),
+        json!({"type": "capabilities_changed", "capabilities": capabilities}),
+        json!({"type": "pong"}),
+        json!({"type": "ok"}),
+        json!({"type": "list_ok", "spawns": [{
+            "spawn_id": id, "label": "service:lisa", "kind": "service", "account": "harness",
+            "pid": 9, "state": "running", "started_at": "2026-12-03T15:00:02Z", "attached": false,
+        }]}),
+        json!({"type": "spawned", "spawn_id": id, "pid": 4242,
+               "cgroup": "/sys/fs/cgroup/andromeda/exec/x", "launch_digest": "ab"}),
+        json!({"type": "spawn_failed", "spawn_id": id, "step": "chdir", "errno": 2,
+               "message": "no such directory", "exit_code": 125}),
+        json!({"type": "attached", "spawn_id": id, "pid": 9, "state": "exited"}),
+        json!({"type": "error", "code": "profile_unknown", "rule": "H5", "message": "no profile"}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect()
+}
+
+/// The protocol's message types, both ways, that no seed decodes to; the
+/// smoke test wants none (#271 NOTE).
+#[must_use]
+pub fn unseeded_message_types() -> Vec<&'static str> {
+    let mut seen = BTreeSet::new();
+    for seed in seeds() {
+        let Ok(text) = std::str::from_utf8(&seed) else {
+            continue;
+        };
+        let value = ClientMessage::decode(text)
+            .ok()
+            .and_then(|m| serde_json::to_value(m).ok())
+            .or_else(|| {
+                HelperMessage::decode(text)
+                    .ok()
+                    .and_then(|m| serde_json::to_value(m).ok())
+            });
+        if let Some(kind) = value.as_ref().and_then(|v| v["type"].as_str()) {
+            seen.insert(kind.to_owned());
+        }
+    }
+    CLIENT_TYPES
+        .iter()
+        .chain(HELPER_TYPES)
+        .copied()
+        .filter(|kind| !seen.contains(*kind))
+        .collect()
+}
+
 /// Every golden message compact and as a control frame, the data frames,
 /// and one stream to the helper with all of them.
 fn frame_seeds() -> Vec<Vec<u8>> {
     let mut texts: Vec<String> = Vec::new();
-    for golden in GOLDENS {
+    for (_, golden) in GOLDENS {
         if golden.starts_with("{\"event\"") {
             texts.extend(golden.lines().map(str::to_owned));
         }
@@ -360,6 +534,7 @@ fn frame_seeds() -> Vec<Vec<u8>> {
             texts.push(value.to_string());
         }
     }
+    texts.extend(message_seeds());
     let mut seeds = Vec::new();
     let mut stream = Vec::new();
     for text in texts {
@@ -375,6 +550,15 @@ fn frame_seeds() -> Vec<Vec<u8>> {
         (Frame::StdinClose, Direction::ToHelper),
         (Frame::Stdout(b"output\n".to_vec()), Direction::ToClient),
         (Frame::Stderr(Vec::new()), Direction::ToClient),
+        // A terminal's keyboard input and screen (T06-18).
+        (
+            Frame::Pty(b"ls -l\r\x03\x1b[A".to_vec()),
+            Direction::ToHelper,
+        ),
+        (
+            Frame::Pty(b"\x1b[1;32m$ \x1b[0m".to_vec()),
+            Direction::ToClient,
+        ),
     ] {
         let bytes = frame.encode(direction).expect("a data frame encodes");
         if direction == Direction::ToHelper {
@@ -386,31 +570,35 @@ fn frame_seeds() -> Vec<Vec<u8>> {
     seeds
 }
 
-/// A spawn spec and an apt spec for three phases, all valid.
+/// A spawn spec with pipes, one with a terminal, and an apt spec for three
+/// phases, all valid.
 fn spec_seeds() -> Vec<Vec<u8>> {
-    let spawn = json!({
-        "request": request(GOLDENS[8]),
-        "resolved": {
-            "uid": 1000,
-            "gid": 1000,
-            "groups": [953],
-            "cgroup_dir": "/sys/fs/cgroup/andromeda/exec/3f0c9a1e",
-            "rlimits": {"nofile": 65536, "nproc": null, "as": null},
-            "oom_score_adj": 1000,
-            "egress_tier": "deny_all",
-            "landlock": {
-                "read": ["/usr", "/etc"],
-                "write": ["/workspace/app"],
-                "devices": ["/dev/null"],
-                "exclude": ["/workspace/.git"],
-                "scopes": ["signal"],
-                "connect_ports": [7780],
+    let spawn = |golden_name| {
+        json!({
+            "request": request(golden(golden_name)),
+            "resolved": {
+                "uid": 1000,
+                "gid": 1000,
+                "groups": [953],
+                "cgroup_dir": "/sys/fs/cgroup/andromeda/exec/3f0c9a1e",
+                "rlimits": {"nofile": 65536, "nproc": null, "as": null},
+                "oom_score_adj": 1000,
+                "egress_tier": "deny_all",
+                "landlock": {
+                    "read": ["/usr", "/etc"],
+                    "write": ["/workspace/app"],
+                    "devices": ["/dev/null"],
+                    "exclude": ["/workspace/.git"],
+                    "scopes": ["signal"],
+                    "connect_ports": [7780],
+                },
             },
-        },
-    });
+        })
+    };
     let archive = "/var/cache/apt/archives/jq_1.7.1-6_arm64.deb";
     [
-        spawn,
+        spawn("spawn.json"),
+        spawn("spawn_pty.json"),
         apt_spec("download", None),
         apt_spec("preflight", Some(archive)),
         apt_spec("install", None),
