@@ -18,6 +18,8 @@
 #              三者由 Rust 侧对真实的 evaluate 检查，不是转述；Andromeda 必须至少和 Warden 一样严。
 #              warden：Warden 在对应模式下的判定（按调研写的预期，由 T11-14 在 LISA 侧核对）。
 #              combined：两层合成——任一拒绝即拒绝，否则任一询问即询问，都放行才执行。
+#   warden_envelope、known_url  只给 LISA 侧（T11-14 的 run.mjs）的上下文，Andromeda 的判定不读：任务确认过的信封（Warden 的 TaskEnvelope），
+#              URL 已在对话里出现过（Warden 的 isKnownUrl）。省略即没有信封、URL 没出现过。
 #   pending    gate 还翻译不出 actions 时写明原因与负责方：actions 是设计给出的翻译（T11 §4.6），Andromeda 的判定按它检查；
 #              gate 的翻译测试要求这样的用例确实还翻译不出，补上之后去掉 pending。
 #
@@ -414,3 +416,26 @@ input = { path = "/workspace/app/README.md" }
 context = { origin = "heartbeat", posture = "personal", mode = "read_only", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "read_file", path = "/workspace/app/README.md" }]
 expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }
+
+# 上两条 Warden 询问的情形，在 LISA 侧给出放行所需的上下文后各一条（T11-14）：
+# 任务会话里，任务确认过的信封覆盖 exec 时 Warden 预先批准（`preapproved`，policy.ts envelopeCovers）。
+[[case]]
+id = "exec_in_a_task_session_its_envelope_covers"
+warden = "exec"
+tool = "bash"
+input = { command = "cargo test" }
+context = { origin = "task", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+warden_envelope = { categories = ["exec"] }
+actions = [{ kind = "execute", program = "cargo", args = ["test"], cwd = "/workspace/app", env = { mode = "minimal" }, network = "allowlist", write_roots = [], limits = { wall_seconds = 65, output_bytes = 1048576 } }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l2_strong_isolation", reasons = [] }
+
+# 带污点的会话里，对话里已经出现过的 URL 不是模型自拟的去处（policy.ts isTaintedEgress 只拦没出现过的）：Warden 放行。
+[[case]]
+id = "web_fetch_on_the_allowlist_in_a_tainted_session_to_a_url_already_seen"
+warden = "read"
+tool = "web_fetch"
+input = { url = "https://github.com:443/oratis/Andromeda" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = true, egress_control = "enforced", cwd = "/workspace/app" }
+known_url = true
+actions = [{ kind = "network_request", host = "github.com", port = 443 }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l3_external_side_effect", reasons = [] }

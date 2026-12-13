@@ -18,9 +18,11 @@
 //   sandboxMode: "workspace-write"})` gives the case's `warden` category;
 // - the request `buildActionRequest` makes for the case's context (origin
 //   interactive→chat, task→task, heartbeat→routine, channel→channel; the
-//   case's taint), judged by `evaluate` with the rules Andromeda seeds
+//   case's taint; `known_url` when the URL already appeared in the
+//   conversation), judged by `evaluate` with the rules Andromeda seeds
 //   (`--rules`, else integrations/lisa/warden-rules.seed.json when present,
-//   else LISA's defaults), no grants, Warden's protected and task-state
+//   else LISA's defaults), no grants, the case's `warden_envelope` (a
+//   task's confirmed envelope) if any, Warden's protected and task-state
 //   paths, and no Web chat policy, gives `expect.warden` ("handoff" counts as
 //   deny). The Web chat's extra asks (F8) are not this table's.
 // Also: the file's `lisa_version` is this LISA's, and its categories are
@@ -300,12 +302,15 @@ async function main() {
       trustedMcpServers: rules.trustedMcpServers,
       sensitivePaths,
       lisaHomes: [LISA_HOME],
-      isKnownUrl: () => false,
+      // The case says when the URL already appeared in the conversation.
+      isKnownUrl: () => c.known_url === true,
     });
     if (req.category === "exec" && mentionsWardenState(c.input, [...protectedPaths, ...taskStatePaths])) {
       req.guarded = true;
     }
-    const result = evaluate(req, { rules, grants: [], protectedPaths, taskStatePaths });
+    // A task's confirmed envelope, when the case gives one.
+    const envelope = c.warden_envelope;
+    const result = evaluate(req, { rules, grants: [], envelope, protectedPaths, taskStatePaths });
     const decided = result.verdict;
     const verdict = decided === "handoff" ? "deny" : decided;
     const wrong = [];
