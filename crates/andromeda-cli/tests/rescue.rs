@@ -83,6 +83,9 @@ fn volume() -> Volume {
     fs::create_dir_all(paths.audit_dir()).unwrap();
     fs::create_dir_all(paths.logs_dir()).unwrap();
     fs::create_dir_all(paths.generations_dir()).unwrap();
+    // The image's factory system skills (T08-13): a store without them is
+    // refused (`system_skills_missing`), as an install would be.
+    fs::create_dir_all(paths.lib_dir().join("defaults/lisa-plugin/system-skills")).unwrap();
     fs::set_permissions(paths.kernel_dir(), fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(paths.kernel_lock(), "").unwrap();
     fs::write(paths.generations_dir().join("current"), "3\n").unwrap();
