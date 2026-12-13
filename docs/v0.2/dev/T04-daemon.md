@@ -201,7 +201,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
 第 13 步在 `serve` 里运行（见下），经第 7 步的链接派生：
 第 7 步交给第 13 步的是 Track B 的助手链接（`posture::HelperLink`，会重连；第 13 步每次派生都从它取当时的客户端），第 10–11 步交的是 [`gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `GatewayStart`，由 `LisaTokens`（`LisaEnvSource`）填（`NoGateway` 只留给测试）。
 各待做步骤的负责方（协调方，2026-12-06）：第 8 步的其余部分（启动计数、回退、恢复、出厂层更新）Track B 的 T08 系列；第 14 步（调度器）Track A（T04-9）。
-其余各步（8、14）在 `daemon.started.data.pending_steps` 里列出（所以仍含 8），`GET /v2/health` 的 `status` 至多为 `degraded`（执行器服务还没接入，`/v2/exec` 仍答 `sandbox_unavailable`）。
+其余各步（8、14）在 `daemon.started.data.pending_steps` 里列出（所以仍含 8），`GET /v2/health` 的 `status` 在 `PENDING_STEPS` 非空时至多为 `degraded`。执行器服务在第 7 步之后紧接着打开（T06-10，[`executor.rs`](../../../crates/andromeda-daemon/src/executor.rs)），没有连上助手时 `/v2/exec` 答 `sandbox_unavailable`。执行器服务打不开时不拒绝启动，`/v2/exec` 答 `sandbox_unavailable`，健康检查的 `executor.open` 为 `false`、`status` 至多为 `degraded`（#349 复审）。
 
 - **第 13 步**（T04-6 第二部分）：在 `serve` 里、控制 socket 绑定之后（LISA 要连它）运行，监督器存进 `Booted.supervisor`。
   它是 Track C 的 `/v2/services` 路由要读的字段，那些路由接上之前，doctor 报 `services-not-served`。
@@ -292,7 +292,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - **启动时的两种回滚，按这个顺序，不要再接第三种**（与 Track A 商定）：
       1. 第 8 步的恢复只回滚验证记录为失败的变更，回到它替换掉的代际（T08 §4.8 第 9 步，`settle` 本该做的）。没有验证结果的不回滚。
       2. 第 8 步之后，安全模式的标记（启动计数造成的也在内）经有门槛的回滚端口回退到 `good`（#336 的 `FallbackToGood`）。
-      - 计数进入安全模式时用的服务名 `andromedad` 不是监督器的服务，第 13 步没有可拉住的。安全模式保持到以下任一发生：内核稳定（`SafeMode::settled` 放开它，审计 `safe_mode.cleared{how: "settled"}`）；回退做成后的 `lisa_ready`；`rescue clear-safe-mode`。稳定不放开两种标记：回退还在等 `lisa.health` 的，要人的（它的待处理项不能在循环的代际仍是当前时消失，#244）。没有尝试（不能回滚的构建）或回退没做成、失败的，稳定时放开。`health.safe_mode.service` 显示 `andromedad`。
+      - 计数进入安全模式时用的服务名 `andromedad` 不是监督器的服务，第 13 步没有可拉住的。安全模式保持到以下任一发生：内核稳定（`SafeMode::settled` 放开它，审计 `safe_mode.cleared{how: "settled"}`）；回退做成后的 `lisa_ready`；`rescue clear-safe-mode`。稳定不放开三种标记：回退还在等 `lisa.health` 的；要人的（它的待处理项不能在循环的代际仍是当前时消失，#244）；回退写出了代际、但它的验证失败或被打断的（F07 §4.3 第 3 步，停在安全模式）。没有尝试（不能回滚的构建）或回退什么都没写（`NotMade`）的，稳定时放开。`health.safe_mode.service` 显示 `andromedad`。
     - **交给变更服务的结果**：每个被处理的日志带一个结果（`Activated{generation, previous, verified}`、`RolledBack{failures}`、`NotActivated`），放在 `Booted.recovered_changes`。变更服务在第 10 步末尾才打开，由它（Track A 的 `ChangeService::recovered`）把卡在 `applying` 或 `verifying` 的记录收尾；不是变更的日志（回滚、采纳）它忽略。
       - `start_recovery::outcome_of(store, change)` 从存储得出同样的结果：找出来源记着这次变更的代际，看它的验证结果，以及失败后是否跟着回滚。失败后跟着的回滚可能隔着一次漂移采纳，按父代际一路找过去。这样第 8 步之后的启动失败或崩溃不会丢掉变更的结果，变更服务随时都能问（#345 复审次要 2）。`rollback_to` 例外：回滚的代际只记去向，存储说不出它的结果，`outcome_of` 答 `Unknown`，它的结果只在第 8 步的 `recovered_changes` 里。
       - 回滚产生的代际（人提的 `rollback_to` 也是变更记录）、漂移采纳都按它自己的验证结果报告，不假定通过；回滚被 LISA 的写入挡住时报告为仍是当前、未验证，不报告为已回滚（复审次要 1）。

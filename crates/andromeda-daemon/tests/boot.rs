@@ -71,14 +71,24 @@ fn mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// A loopback port nothing listens on now: each kernel's gateway gets its
-/// own (`[listen] gateway` refuses port 0), so tests run in parallel.
+/// A loopback port nothing listens on now, for a kernel's `[listen]
+/// gateway` (which refuses port 0), so tests run in parallel. Taken below
+/// the ephemeral ranges (Linux from 32768, macOS from 49152): a port the
+/// system hands out for `bind(0)` elsewhere in a test (a mock upstream)
+/// is never this one between picking it and the kernel binding it, which
+/// a port picked with `bind(0)` and released could be (#348's CI). Each
+/// process starts at its own offset; within one, no port is given twice.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let offset = std::process::id() % 4000 * 3;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = u16::try_from(20_000 + (offset + n) % 12_000).expect("below 32000");
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 impl Fixture {
@@ -280,7 +290,7 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(who["principal"], "kernel");
     let (status, health) = get(&socket, "/v2/health").await;
     assert_eq!(status, 200);
-    // No executor service yet (T06-10): never reported as "ok".
+    // Steps not run yet (`PENDING_STEPS`): never reported as "ok".
     assert_eq!(health["status"], "degraded");
     assert_eq!(health["volume_schema"], 1);
     // F06 §3.2 keys this build cannot fill yet are present as null.
