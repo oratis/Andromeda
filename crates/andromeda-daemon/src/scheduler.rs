@@ -186,7 +186,10 @@ pub fn jitter(name: &str, due: DateTime<Utc>, max: u64) -> u64 {
 }
 
 /// The wall time of one run: the smaller of the session's budget and the
-/// manifest's `[budget]`, [`DEFAULT_WALL_SECONDS`] when neither sets one.
+/// manifest's `[budget]`, [`DEFAULT_WALL_SECONDS`] when neither sets one,
+/// and never more than the helper's limit for one process
+/// ([`andromeda_harness::manifest::schedule::MAX_RUN_WALL_SECONDS`]; the manifest's is checked
+/// at load, a session's budget may be larger).
 /// A limit of 0 is not one here: in the session's budget it means the
 /// session may not execute (T02 table A, a personal posture), which says
 /// nothing of how long LISA's own process may run.
@@ -198,6 +201,7 @@ pub fn wall_seconds(session: &Budget, manifest: Option<&Budget>) -> u64 {
         .filter(|w| *w > 0)
         .min()
         .unwrap_or(DEFAULT_WALL_SECONDS)
+        .min(andromeda_harness::manifest::schedule::MAX_RUN_WALL_SECONDS)
 }
 
 /// How a run ended.
