@@ -2154,6 +2154,7 @@ impl SessionService {
         }
         let head = i.writer.remove_log(log_id(id)).await?;
         i.dirs.write_checkpoint(state, &head)?;
+        crash_point!(S1);
         i.dirs.move_to_closed(id)?;
         let closed = state.closed.clone().ok_or(SessionError::NotFound(id))?;
         *guard = None;
@@ -2800,6 +2801,7 @@ impl SessionService {
             kept_rules,
             audit_seq: 0,
         }));
+        crash_point!(G1);
         self.append(state, event, rec, Durability::Sync, now)
             .await?;
         Ok(Ok(()))

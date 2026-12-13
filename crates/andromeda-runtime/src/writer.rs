@@ -25,7 +25,9 @@
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "fault-injection")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -163,9 +165,10 @@ impl WriterConfig {
     }
 }
 
-/// Fault injection points for crash and failure tests. Both write faults go
-/// through [`ChainedLog`]'s own hooks, so the log is poisoned exactly as a
-/// real I/O error would leave it.
+/// Fault injection points for crash and failure tests (`fault-injection`
+/// only, T03 §6). Both write faults go through [`ChainedLog`]'s own hooks,
+/// so the log is poisoned exactly as a real I/O error would leave it.
+#[cfg(feature = "fault-injection")]
 #[derive(Debug, Default)]
 pub struct Faults {
     /// The n-th record write from now (1 = the next one) writes half its
@@ -258,6 +261,7 @@ pub struct Writer {
     tx: SyncSender<Command>,
     failed: Failure,
     epoch: Arc<AtomicU64>,
+    #[cfg(feature = "fault-injection")]
     faults: Arc<Faults>,
     stats: Arc<Stats>,
     enqueue_wait: Duration,
@@ -297,6 +301,7 @@ impl Writer {
         let (tx, rx) = std::sync::mpsc::sync_channel(cfg.queue.max(1));
         let failed: Failure = Arc::new(Mutex::new(None));
         let epoch = Arc::new(AtomicU64::new(0));
+        #[cfg(feature = "fault-injection")]
         let faults = Arc::new(Faults::default());
         let stats = Arc::new(Stats::default());
         let enqueue_wait = cfg.enqueue_wait;
@@ -314,9 +319,11 @@ impl Writer {
             cfg,
             failed: Arc::clone(&failed),
             epoch: Arc::clone(&epoch),
+            #[cfg(feature = "fault-injection")]
             faults: Arc::clone(&faults),
             stats: Arc::clone(&stats),
             dirty: Vec::new(),
+            #[cfg(feature = "fault-injection")]
             killed: false,
             journal: Vec::new(),
             txn_mark: 0,
@@ -338,6 +345,7 @@ impl Writer {
             tx,
             failed,
             epoch,
+            #[cfg(feature = "fault-injection")]
             faults,
             stats,
             enqueue_wait,
@@ -356,6 +364,8 @@ impl Writer {
         self.written.subscribe()
     }
 
+    /// The fault injection points (`fault-injection` only).
+    #[cfg(feature = "fault-injection")]
     #[must_use]
     pub fn faults(&self) -> &Faults {
         &self.faults
@@ -529,6 +539,7 @@ fn lower(cut: &mut BTreeMap<LogId, ChainHead>, id: &LogId, head: &ChainHead) {
 }
 
 /// Whether an `n`-th-from-now fault fires on this call.
+#[cfg(feature = "fault-injection")]
 fn fires(counter: &AtomicU64) -> bool {
     match counter.load(Ordering::SeqCst) {
         0 => false,
@@ -550,12 +561,14 @@ struct State {
     cfg: WriterConfig,
     failed: Failure,
     epoch: Arc<AtomicU64>,
+    #[cfg(feature = "fault-injection")]
     faults: Arc<Faults>,
     stats: Arc<Stats>,
     /// Logs written since their last sync, in the order of their first write
     /// (the audit line comes first in a transaction, so it is synced first).
     dirty: Vec<LogId>,
     /// `kill_after_writes` fired: the thread ends without another step.
+    #[cfg(feature = "fault-injection")]
     killed: bool,
     /// Every record written since the last complete sync, in write order,
     /// with its log's head just before it and whether an audit record
@@ -575,6 +588,18 @@ struct State {
 }
 
 impl State {
+    /// `kill_after_writes` fired.
+    #[cfg(feature = "fault-injection")]
+    fn killed(&self) -> bool {
+        self.killed
+    }
+
+    #[cfg(not(feature = "fault-injection"))]
+    #[allow(clippy::unused_self)]
+    const fn killed(&self) -> bool {
+        false
+    }
+
     fn is_failed(&self) -> Option<String> {
         self.failed
             .lock()
@@ -600,6 +625,7 @@ impl State {
 
     fn run(&mut self, rx: &Receiver<Command>) {
         while let Ok(first) = self.next_command(rx) {
+            #[cfg(feature = "fault-injection")]
             drop(
                 self.faults
                     .pause
@@ -623,7 +649,7 @@ impl State {
             if self.batch_records > 0 {
                 self.written.send_modify(|n| *n = n.wrapping_add(1));
             }
-            if self.killed {
+            if self.killed() {
                 return;
             }
             if stop {
@@ -646,6 +672,7 @@ impl State {
 
     /// Handle one command; `true` for `Stop`.
     fn dispatch(&mut self, command: Command) -> bool {
+        #[cfg(feature = "fault-injection")]
         assert!(
             !self.faults.panic.swap(false, Ordering::SeqCst),
             "injected writer panic"
@@ -654,7 +681,7 @@ impl State {
             Command::Stop => return true,
             Command::Write(txn, reply) => {
                 self.write(txn, reply);
-                return self.killed;
+                return self.killed();
             }
             Command::Add(id, log, reply) => {
                 let _ = reply.send(self.add(id, *log));
@@ -702,6 +729,7 @@ impl State {
 
     fn replace(&mut self, id: &LogId, make: MakeLog) -> Result<ChainHead, WriterError> {
         let head = self.sync_one(id)?;
+        crash_point!(A1);
         let mut log = match catch_unwind(AssertUnwindSafe(|| make(&head))) {
             Ok(Ok(log)) => log,
             Ok(Err(e)) => return Err(WriterError::Rejected(e.to_string())),
@@ -711,6 +739,7 @@ impl State {
             .map_err(|e| WriterError::Rejected(format!("cannot sync the new log: {e}")))?;
         self.synced.insert(id.clone(), log.head().clone());
         self.logs.insert(id.clone(), log);
+        crash_point!(A2);
         Ok(head)
     }
 
@@ -729,6 +758,8 @@ impl State {
         Ok(self.logs[id].head().clone())
     }
 
+    // Its crash point peeks at the next record (`fault-injection`).
+    #[cfg_attr(not(feature = "fault-injection"), allow(clippy::while_let_on_iterator))]
     fn write(&mut self, txn: Txn, reply: AckSender) {
         if let Some(f) = self.is_failed() {
             let _ = reply.send(Err(WriterError::Failed(f)));
@@ -745,7 +776,8 @@ impl State {
         let mut after_audit = false;
         let mut assigned: Vec<Assigned> = Vec::with_capacity(txn.appends.len());
         let mut bytes = 0;
-        for append in txn.appends {
+        let mut appends = txn.appends.into_iter().peekable();
+        while let Some(append) = appends.next() {
             let log = self.logs.get_mut(&append.log).expect("checked above");
             if !before.contains_key(&append.log) {
                 before.insert(append.log.clone(), log.head().clone());
@@ -763,6 +795,7 @@ impl State {
                 Ok(Err(reason)) => return self.reject(&before, reply, reason),
                 Err(_) => return self.reject(&before, reply, "the record builder panicked".into()),
             };
+            #[cfg(feature = "fault-injection")]
             if fires(&self.faults.fail_write_in) {
                 log.inject_partial_write();
             }
@@ -778,11 +811,13 @@ impl State {
                         seq: head.seq,
                         hash: head.hash,
                     });
+                    #[cfg(feature = "fault-injection")]
                     if fires(&self.faults.kill_after_writes) {
                         // Killed: the reply is dropped, nothing else runs.
                         self.killed = true;
                         return;
                     }
+                    crash_point!(W1 if append.log == audit && appends.peek().is_some());
                 }
                 Ok(Err(ChainError::Rejected { reason, .. })) => {
                     return self.reject(&before, reply, reason);
@@ -797,6 +832,7 @@ impl State {
                 }
             }
         }
+        crash_point!(W2);
         let records = assigned.len();
         self.stats
             .records
@@ -849,14 +885,18 @@ impl State {
         }
     }
 
+    // Its crash point peeks at the next log (`fault-injection`).
+    #[cfg_attr(not(feature = "fault-injection"), allow(clippy::while_let_on_iterator))]
     fn sync_all(&mut self) {
         if self.is_failed().is_some() {
             return;
         }
-        for id in std::mem::take(&mut self.dirty) {
+        let mut dirty = std::mem::take(&mut self.dirty).into_iter().peekable();
+        while let Some(id) = dirty.next() {
             let Some(log) = self.logs.get_mut(&id) else {
                 continue;
             };
+            #[cfg(feature = "fault-injection")]
             if self.faults.fail_sync.swap(false, Ordering::SeqCst) {
                 log.inject_sync_failure();
             }
@@ -864,6 +904,7 @@ impl State {
             self.stats.syncs.fetch_add(1, Ordering::Relaxed);
             match result {
                 Ok(()) => {
+                    crash_point!(W3 if id.0 == crate::audit::AUDIT_LOG && dirty.peek().is_some());
                     self.synced.insert(id, log.head().clone());
                 }
                 Err(e) => {
@@ -872,6 +913,7 @@ impl State {
                 }
             }
         }
+        crash_point!(W4);
         self.journal.clear();
         for w in self.waiting.drain(..) {
             let _ = w.reply.send(Ok(Ack {
@@ -960,6 +1002,7 @@ impl State {
                 self.stats.syncs.fetch_add(1, Ordering::Relaxed);
                 // `fail_sync` is the next sync of a log with unsynced
                 // records, this one too.
+                #[cfg(feature = "fault-injection")]
                 if self.faults.fail_sync.swap(false, Ordering::SeqCst) {
                     log.inject_sync_failure();
                 }
@@ -1040,7 +1083,11 @@ impl State {
             return;
         }
         self.last_probe = Some(Instant::now());
-        let free = if self.faults.disk_full.load(Ordering::SeqCst) {
+        #[cfg(feature = "fault-injection")]
+        let full = self.faults.disk_full.load(Ordering::SeqCst);
+        #[cfg(not(feature = "fault-injection"))]
+        let full = false;
+        let free = if full {
             0
         } else {
             fs4::available_space(&self.cfg.probe_path).unwrap_or(0)
