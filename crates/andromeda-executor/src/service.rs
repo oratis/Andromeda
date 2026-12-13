@@ -79,6 +79,51 @@ pub struct ExecConfig {
     /// The egress proxy's credentials and where it listens; `None` while
     /// no proxy runs (no proxy variables are injected then).
     pub egress: Option<EgressConfig>,
+    /// Whether a program is a generation tool's entry, for that tool's own
+    /// runs (T06 §4.9.3, T02-15); `None`: no execution is one.
+    pub tools: Option<Arc<dyn ToolLookup>>,
+}
+
+/// A generation tool's entry, as its execution's egress needs it (T06
+/// §4.9.3; T02-15 grants the program, not the network): the hosts its
+/// manifest declares, the file to run, and the arguments it is run with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolExec {
+    /// `requires.network`, in the egress allowlist's string form.
+    pub hosts: Vec<String>,
+    /// The same entry inside its generation's sealed view: what runs, so
+    /// the hosts and the file come from the same generation whatever the
+    /// `harness` link names by then.
+    pub sealed_program: PathBuf,
+    /// The manifest's `entry.argv` as written (`argv[0]` first).
+    pub argv: Vec<String>,
+}
+
+/// Looks a program up among the current generation's exposed command
+/// tools. `andromedad` implements it over T08's `tool_by_program`; the
+/// program is the one the authorized action names, never a host from the
+/// call.
+pub trait ToolLookup: Send + Sync {
+    /// `Ok(None)`: not a tool's entry.
+    ///
+    /// # Errors
+    /// The manifest cannot be read: the execution gets no egress
+    /// credential (fail closed).
+    fn tool(&self, program: &Path) -> Result<Option<ToolExec>, String>;
+}
+
+impl std::fmt::Debug for dyn ToolLookup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ToolLookup")
+    }
+}
+
+/// A tool's own run (T09 §4.6, #392): its `argv[1..]`, then the input as
+/// one last argument. Nothing else counts as the tool's run.
+fn tool_args(manifest: &[String], given: &[String]) -> bool {
+    !manifest.is_empty()
+        && given.len() == manifest.len()
+        && given[..manifest.len() - 1] == manifest[1..]
 }
 
 /// Where executions with `allowlist` or `full` get their proxy credential.
@@ -800,6 +845,42 @@ impl ExecService {
             ));
         };
 
+        // A generation tool's own run (T06 §4.9.3, T02-15): the hosts its
+        // manifest declares join the envelope's, and the file run is its
+        // generation's sealed copy, not the link path. Only an authorized
+        // `allowlist` run, with exactly the tool's arguments; the program
+        // is the authorized action's. A manifest that cannot be read gets
+        // no credential at all (fail closed).
+        let mut hosts = hosts;
+        let mut run_program = program.clone();
+        let mut egress_closed = false;
+        if let (ExecOrigin::Authorized { .. }, NetworkNeed::Allowlist, Some(tools)) =
+            (origin, network, &inner.config.tools)
+        {
+            match tools.tool(Path::new(program)) {
+                Ok(Some(tool)) if tool_args(&tool.argv, args) => {
+                    match tool.sealed_program.into_os_string().into_string() {
+                        Ok(sealed) => {
+                            if let Some(hosts) = hosts.as_mut() {
+                                for host in tool.hosts {
+                                    if !hosts.contains(&host) {
+                                        hosts.push(host);
+                                    }
+                                }
+                            }
+                            run_program = sealed;
+                        }
+                        // Not a path this request can carry: no credential.
+                        Err(_) => egress_closed = true,
+                    }
+                }
+                Ok(_) => {}
+                // The manifest cannot be read: no credential (`exec.started`
+                // shows `allow_hosts: 0`).
+                Err(_) => egress_closed = true,
+            }
+        }
+
         // Sandbox and profile (§4.12.2 step 2).
         let unavailable = || ExecError::SandboxUnavailable {
             profile: profile_name.to_string(),
@@ -921,7 +1002,7 @@ impl ExecService {
         // an operator's is decided live from the current generation.
         let mut allow_hosts = Some(0);
         let proxy = match (&inner.config.egress, network) {
-            (Some(egress), NetworkNeed::Allowlist | NetworkNeed::Full) => {
+            (Some(egress), NetworkNeed::Allowlist | NetworkNeed::Full) if !egress_closed => {
                 let grant = match (network, hosts) {
                     (NetworkNeed::Full, _) => EgressGrant::Any,
                     (_, Some(hosts)) => EgressGrant::Hosts(hosts),
@@ -963,7 +1044,7 @@ impl ExecService {
             kind: SpawnKind::Exec,
             account: Account::Tool,
             profile: profile_name.clone(),
-            program: program.clone(),
+            program: run_program.clone(),
             args: args.clone(),
             env: env_vars,
             cwd,

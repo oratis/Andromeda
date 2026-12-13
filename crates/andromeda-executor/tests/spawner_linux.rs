@@ -1262,6 +1262,7 @@ async fn exec_pty_scenario(socket: &Path) -> Value {
         tool_home: "/tmp".into(),
         kernel_uid: rustix::process::geteuid().as_raw(),
         egress: None,
+        tools: None,
     };
     let service = ExecService::open(
         backend,

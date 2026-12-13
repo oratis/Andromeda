@@ -239,6 +239,8 @@ global = true
   这些规则只挡住已知会被包管理器另作解释的写法；T08-10 仍须按包管理器自己构造 argv（名字与版本分开传，加 `--` 等），不能把字符串原样拼进命令。
 - **留给 T08-6**（已在 T08-6 完成，见 §4.7）：档位名是否属于 harness 可用的档位（接缝 `tool_profiles`）；argv 的大小上限（core 的 `MAX_ARGV_BYTES`）；清单数量的上限（`packages.toml` 至多 1024 项，工具、服务、日程各至多 256、64、64 个）。`diff` 按身份建表比较，单文件 2 MiB 的上限也限住了它的规模。
 
+**工具的出网（T02-15 与出网接线第三部分，协调方 2026-12-13）**：[`tool_exec::tool_by_program`](../../../crates/andromeda-harness/src/tool_exec.rs)（#386）已实现并接入。`andromedad` 的 `KernelTools`（[`executor.rs`](../../../crates/andromeda-daemon/src/executor.rs)）对授权的 `allowlist` 执行，以当前代际与执行的程序调用它：是一个暴露的命令工具的入口、参数恰好是 `argv[1..]` 加一个输入参数时，`requires.network` 的主机并入这次执行的出网快照，执行的是该代际封存视图里的入口文件；主机只来自清单，从不来自调用；`deny_host` 与禁止网段照样在前；清单读不了时不发凭据（T06 §4.12.11）。
+
 ### 4.4 磁盘布局
 
 ```text

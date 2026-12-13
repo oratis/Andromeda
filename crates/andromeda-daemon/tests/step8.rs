@@ -1029,3 +1029,55 @@ async fn free_drift_is_adopted_and_the_rollback_still_found() {
         }
     );
 }
+
+// --- egress: a generation tool's facts for its runs (T06 §4.9.3) --------------
+
+/// `andromedad`'s tool lookup (egress wiring part 3): the link path of a
+/// current generation's exposed command tool gives its manifest's hosts in
+/// the allowlist's form, the entry inside the generation's sealed view, and
+/// its argv; any other path is not a tool. Adversarial: a sealed path
+/// outside `harness.d`, or hosts not the manifest's, would let a run reach
+/// what no person approved.
+#[tokio::test]
+async fn the_kernel_looks_a_tool_up_by_its_entry() {
+    use andromeda_executor::ToolLookup as _;
+    let f = fixture!();
+    let paths = started(&f).await;
+    let tool = "schema = 1\nname = \"hello\"\ndescription = \"Say hello\"\nexpose_to_harness = true\n\n\
+        [entry]\ntype = \"command\"\nargv = [\"run.sh\", \"--quiet\"]\n\n[input]\nschema = \"schema/input.json\"\n\n\
+        [requires]\nprofile = \"workspace\"\nnetwork = [\"api.example.test\", \".cdn.example.test\"]\n\n\
+        [limits]\nwall_seconds = 60\nmemory_bytes = 268435456\noutput_bytes = 1048576\n";
+    apply_ops(
+        &paths,
+        1,
+        &json!([
+            {"op": "put", "domain": "andromeda", "path": "tools/hello/tool.toml", "mode": "0644",
+             "content_b64": b64(tool.as_bytes())},
+            {"op": "put", "domain": "andromeda", "path": "tools/hello/run.sh", "mode": "0755",
+             "content_b64": b64(b"#!/bin/sh\necho hello\n")},
+            {"op": "put", "domain": "andromeda", "path": "tools/hello/schema/input.json", "mode": "0644",
+             "content_b64": b64(b"{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}\n")},
+        ]),
+    );
+    let lookup = andromeda_daemon::executor::KernelTools::new(paths.clone());
+    let entry = paths.harness_view().join("tools/hello/run.sh");
+    let found = lookup.tool(&entry).unwrap().unwrap();
+    let mut hosts = found.hosts.clone();
+    hosts.sort();
+    assert_eq!(hosts, [".cdn.example.test", "api.example.test"]);
+    assert_eq!(found.argv, ["run.sh", "--quiet"]);
+    assert!(
+        found.sealed_program.starts_with(paths.harness_views_dir()),
+        "{}",
+        found.sealed_program.display()
+    );
+    assert!(found.sealed_program.ends_with("tools/hello/run.sh"));
+    assert!(found.sealed_program.is_file());
+    // Not a tool's entry: another file of it, a path elsewhere.
+    for other in [
+        paths.harness_view().join("tools/hello/schema/input.json"),
+        paths.workspace().join("run.sh"),
+    ] {
+        assert_eq!(lookup.tool(&other).unwrap(), None, "{}", other.display());
+    }
+}

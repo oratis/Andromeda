@@ -573,6 +573,7 @@ async fn world_custom(
         tool_home: root.join("ws/.home"),
         kernel_uid: 950,
         egress: None,
+        tools: None,
     };
     let mut config = config;
     edit(&mut config);
@@ -1008,6 +1009,7 @@ fn config_like(w: &World) -> ExecConfig {
         tool_home: w.root.join("ws/.home"),
         kernel_uid: 950,
         egress: None,
+        tools: None,
     }
 }
 
@@ -3404,4 +3406,178 @@ mod apt {
         assert_eq!(exit.error.as_ref().unwrap().code, "attestation_mismatch");
         assert!(!got.iter().any(|e| matches!(e, AptEvent::Phase { .. })));
     }
+}
+
+/// A fake `ToolLookup`: `program` is the tool's entry; `broken` makes
+/// every lookup an error (an unreadable manifest).
+struct FakeTools {
+    program: String,
+    broken: bool,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+impl andromeda_executor::ToolLookup for FakeTools {
+    fn tool(&self, program: &Path) -> Result<Option<andromeda_executor::ToolExec>, String> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push(program.to_string_lossy().into_owned());
+        if self.broken {
+            return Err("tool.toml does not parse".into());
+        }
+        Ok(
+            (program == Path::new(&self.program)).then(|| andromeda_executor::ToolExec {
+                hosts: vec!["api.example.test".into(), ".cdn.example.test".into()],
+                // Sealed copy of the entry; the fake backend runs `sleep`-like
+                // for any program it does not script.
+                sealed_program: PathBuf::from("/home/harness.d/000002/tools/hello/run"),
+                argv: vec!["run".into(), "--quiet".into()],
+            }),
+        )
+    }
+}
+
+/// One authorized `allowlist` execution of `program args` under a world
+/// with `tools`; what was spawned, and the grant its credential holds
+/// (`None`: no credential).
+async fn tool_run(
+    tools: Arc<FakeTools>,
+    program: &str,
+    args: &[&str],
+    origin_operator: bool,
+) -> (
+    andromeda_executor::proto::SpawnRequest,
+    Option<andromeda_executor::egress::EgressGrant>,
+) {
+    use andromeda_executor::egress::CredentialTable;
+    let table = Arc::new(CredentialTable::default());
+    let shared = Arc::clone(&table);
+    let lookup: Arc<dyn andromeda_executor::ToolLookup> = tools;
+    let w = world_custom(8, None, move |c| {
+        c.egress = Some(andromeda_executor::service::EgressConfig {
+            credentials: shared,
+            listen: "127.0.0.1:7780".parse().unwrap(),
+        });
+        c.tools = Some(lookup);
+    })
+    .await;
+    let mut action = execute(&w, program, args);
+    if let Action::Execute { network, .. } = &mut action {
+        *network = NetworkNeed::Allowlist;
+    }
+    let (origin, call) = if origin_operator {
+        (ExecOrigin::Operator, None)
+    } else {
+        let ids = authorize(&w, &action, Utc::now());
+        (
+            ExecOrigin::Authorized {
+                session: ids.0,
+                call: ids.1,
+            },
+            Some(ids),
+        )
+    };
+    let mut stream = w
+        .service
+        .start(origin, request(action, call))
+        .await
+        .unwrap();
+    while !matches!(stream.events.recv().await, Some(ExecEvent::Started { .. })) {}
+    let spawned = w.backend.spawned.lock().unwrap().last().cloned().unwrap();
+    let grant = spawned.env.get("HTTPS_PROXY").map(|url| {
+        let rest = url.strip_prefix("http://").unwrap();
+        let (user, rest) = rest.split_once(':').unwrap();
+        let (password, _) = rest.split_once('@').unwrap();
+        table.authenticate(user, password).unwrap().grant
+    });
+    w.service
+        .signal(
+            spawned.spawn_id,
+            if origin_operator {
+                Principal::Operator
+            } else {
+                Principal::Harness
+            },
+            Signal::Term,
+            SignalTarget::Group,
+        )
+        .await
+        .unwrap();
+    collect(&mut stream).await;
+    (spawned, grant)
+}
+
+const ENTRY: &str = "/home/harness/tools/hello/run";
+
+fn fake_tools(broken: bool) -> Arc<FakeTools> {
+    Arc::new(FakeTools {
+        program: ENTRY.into(),
+        broken,
+        asked: std::sync::Mutex::new(Vec::new()),
+    })
+}
+
+/// A generation tool's own run (T06 §4.9.3, T02-15: the envelope grants
+/// the program, not its hosts): exactly its `argv[1..]` plus the input as
+/// the last argument gets the manifest's hosts with the envelope's, and the
+/// sealed copy of its entry is what runs.
+#[tokio::test]
+async fn a_tools_own_run_gets_its_manifests_hosts_and_runs_its_sealed_file() {
+    use andromeda_executor::egress::EgressGrant;
+    let (spawned, grant) =
+        tool_run(fake_tools(false), ENTRY, &["--quiet", "{\"q\":1}"], false).await;
+    assert_eq!(spawned.program, "/home/harness.d/000002/tools/hello/run");
+    assert_eq!(spawned.args, ["--quiet", "{\"q\":1}"]);
+    assert_eq!(
+        grant,
+        Some(EgressGrant::Hosts(vec![
+            "registry.npmjs.org".into(),
+            "api.example.test".into(),
+            ".cdn.example.test".into(),
+        ]))
+    );
+}
+
+/// Adversarial: the tool's program with other arguments (one more, one
+/// fewer, a different flag) is not the tool's run: the envelope's hosts
+/// only, and the program as authorized. Otherwise any arguments to an
+/// interpreter-like entry would carry the tool's hosts.
+#[tokio::test]
+async fn the_tools_program_with_other_arguments_gets_no_tool_hosts() {
+    use andromeda_executor::egress::EgressGrant;
+    for args in [
+        &["--quiet"][..],
+        &["--quiet", "{}", "extra"][..],
+        &["--loud", "{}"][..],
+    ] {
+        let (spawned, grant) = tool_run(fake_tools(false), ENTRY, args, false).await;
+        assert_eq!(spawned.program, ENTRY, "{args:?}");
+        assert_eq!(
+            grant,
+            Some(EgressGrant::Hosts(vec!["registry.npmjs.org".into()])),
+            "{args:?}"
+        );
+    }
+}
+
+/// A manifest that cannot be read: the run gets no egress credential at
+/// all (fail closed), not the envelope's hosts either.
+#[tokio::test]
+async fn a_tool_whose_manifest_cannot_be_read_gets_no_credential() {
+    let (spawned, grant) = tool_run(fake_tools(true), ENTRY, &["--quiet", "{}"], false).await;
+    assert_eq!(grant, None);
+    assert!(!spawned.env.contains_key("HTTPS_PROXY"));
+    assert_eq!(spawned.program, ENTRY);
+}
+
+/// Only an authorized run is looked up: an operator's `allowlist` stays
+/// decided live, whatever program it names.
+#[tokio::test]
+async fn an_operators_run_is_never_taken_for_a_tools() {
+    use andromeda_executor::egress::EgressGrant;
+    let tools = fake_tools(false);
+    let (spawned, grant) = tool_run(Arc::clone(&tools), ENTRY, &["--quiet", "{}"], true).await;
+    assert_eq!(grant, Some(EgressGrant::Live));
+    assert_eq!(spawned.program, ENTRY);
+    assert!(tools.asked.lock().unwrap().is_empty());
 }
