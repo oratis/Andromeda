@@ -1241,6 +1241,8 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
    已知限制（#281 re-review）：最早保留的记录恰好是隔离的恢复点时（第一个分段被隔离，after_seq 为 0；或隔离正好落在清理边界上；或 `--from-seq` 落在隔离的空隙里），
    #272 按 `r > first.seq` 判断，首行会说可以校验；客户端见起点大于 1，就去找一条不存在的 `audit.pruned`，报 `anchor_unconfirmed`，而服务端的 `verify_all` 接受这种跨越。
    很少见；上面的恢复点落地时一并解决。
+8. `restore_backup` 没有只校验、不改动的入口，T10 的 `rescue restore-backup` 因此只能在确认与 `rescue.invoked` 之后校验（F07 §4.5 的现状偏差，#326）。
+   建议加 `check_restore(paths, target) -> Result<Plan, MigrationError>`，与 `restore_backup` 做同样的检查。
 
 ## 10. 对共享约定的修改建议
 
