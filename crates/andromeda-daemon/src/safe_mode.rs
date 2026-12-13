@@ -778,10 +778,13 @@ impl SafeMode {
 
     /// The kernel settled after its boot loop (`start_recovery`, F07
     /// §4.1): `service` (`andromedad`) is released as [`Self::clear`]
-    /// does, audited `safe_mode.cleared{how: "settled"}`. A marker whose
-    /// automatic rollback is made but still waits for `lisa.health` is
-    /// left to [`Self::lisa_ready`] (F07 §4.3 step 2, #345 review). `false`
-    /// when nothing was released.
+    /// does, audited `safe_mode.cleared{how: "settled"}`. Two markers stay:
+    /// one whose automatic rollback is made but still waits for
+    /// `lisa.health`, left to [`Self::lisa_ready`] (F07 §4.3 step 2), and
+    /// one whose fallback needs a person: its pending item must not vanish
+    /// while the generation that looped stays current (#244, #345 review).
+    /// One with no attempt (a build that cannot roll back) or a fallback
+    /// that was not made or failed is released. `false` when nothing was.
     ///
     /// # Errors
     /// As [`Self::clear`].
@@ -789,7 +792,7 @@ impl SafeMode {
         let waiting = matches!(
             self.marker().and_then(|m| m.auto_rollback),
             Some(AutoRollback {
-                result: RollbackResult::RolledBack,
+                result: RollbackResult::RolledBack | RollbackResult::NeedsPerson,
                 ..
             })
         );

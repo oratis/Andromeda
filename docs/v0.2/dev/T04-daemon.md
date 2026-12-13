@@ -288,13 +288,13 @@ change_ttl_seconds = 86400              # 变更类（F04）
       - 都带 `recovered: true`，记录可能重复一次。
     - **不经 #244 的门槛就不回滚**（#345 评审次要 1）：没有验证结果的变更不回滚。启动本身会跑验证所查的东西，稳定不下来的代际由启动计数接住。
     - **只回滚验证记录为失败的变更**：这是 T08 §4.8 第 9 步的回滚，被打断的 `settle` 没来得及做。由 `system` 回滚到它替换掉的代际（不论有没有日志），审计 `generation.rolled_back`（`reason: verification_failed`），这次变更跑过的软件包写进 `packages_left`。回滚产生的代际永不回滚。
-      - LISA 的写入挡住回滚（`drift_pending`）时，先扫描、把自由类漂移按带污点采纳（`drift.adopted`），再试一次；仍挡住就不拒绝启动，失败记录留到下次。
+      - LISA 的写入挡住回滚（`drift_pending`）时先扫描。漂移全是自由类时，按带污点采纳（`drift.adopted`）再试一次。有受保护的漂移时不采纳：采纳会让漂移代际盖过失败的代际，之后的启动就不会再回滚它（#345 复审）。仍挡住就不拒绝启动，失败的变更保持当前、失败记录留到下次。
     - **启动时的两种回滚，按这个顺序，不要再接第三种**（与 Track A 商定）：
       1. 第 8 步的恢复只回滚验证记录为失败的变更，回到它替换掉的代际（T08 §4.8 第 9 步，`settle` 本该做的）。没有验证结果的不回滚。
       2. 第 8 步之后，安全模式的标记（启动计数造成的也在内）经有门槛的回滚端口回退到 `good`（#336 的 `FallbackToGood`）。
-      - 计数进入安全模式时用的服务名 `andromedad` 不是监督器的服务，第 13 步没有可拉住的。安全模式保持到以下任一发生：内核稳定（`SafeMode::settled` 放开它，审计 `safe_mode.cleared{how: "settled"}`）；回退做成后的 `lisa_ready`（回退还在等 `lisa.health` 时，稳定不放开它）；`rescue clear-safe-mode`。`health.safe_mode.service` 显示 `andromedad`。
+      - 计数进入安全模式时用的服务名 `andromedad` 不是监督器的服务，第 13 步没有可拉住的。安全模式保持到以下任一发生：内核稳定（`SafeMode::settled` 放开它，审计 `safe_mode.cleared{how: "settled"}`）；回退做成后的 `lisa_ready`；`rescue clear-safe-mode`。稳定不放开两种标记：回退还在等 `lisa.health` 的，要人的（它的待处理项不能在循环的代际仍是当前时消失，#244）。没有尝试（不能回滚的构建）或回退没做成、失败的，稳定时放开。`health.safe_mode.service` 显示 `andromedad`。
     - **交给变更服务的结果**：每个被处理的日志带一个结果（`Activated{generation, previous, verified}`、`RolledBack{failures}`、`NotActivated`），放在 `Booted.recovered_changes`。变更服务在第 10 步末尾才打开，由它（Track A 的 `ChangeService::recovered`）把卡在 `applying` 或 `verifying` 的记录收尾；不是变更的日志（回滚、采纳）它忽略。
-      - `start_recovery::outcome_of(store, change)` 从存储得出同样的结果：找出来源记着这次变更的代际，看它的验证结果，以及失败后是否跟着回滚。这样第 8 步之后的启动失败或崩溃不会丢掉结果，变更服务随时都能问（#345 复审次要 2）。
+      - `start_recovery::outcome_of(store, change)` 从存储得出同样的结果：找出来源记着这次变更的代际，看它的验证结果，以及失败后是否跟着回滚。失败后跟着的回滚可能隔着一次漂移采纳，按父代际一路找过去。这样第 8 步之后的启动失败或崩溃不会丢掉变更的结果，变更服务随时都能问（#345 复审次要 2）。`rollback_to` 例外：回滚的代际只记去向，存储说不出它的结果，`outcome_of` 答 `Unknown`，它的结果只在第 8 步的 `recovered_changes` 里。
       - 回滚产生的代际（人提的 `rollback_to` 也是变更记录）、漂移采纳都按它自己的验证结果报告，不假定通过；回滚被 LISA 的写入挡住时报告为仍是当前、未验证，不报告为已回滚（复审次要 1）。
       - 没有日志时，变更的软件包步骤装了什么不知道，`packages_left` 记 `null`，不记空（ADR 0007，复审次要 4）。
     - **激活的审计**：首次启动写第 1 代、出厂层更新写新代际，各记一条 `generation.activated`（`source` 为 `factory` 或 `factory_update`）。覆盖层被丢弃时带 `overlay_dropped`，这条记录就是给 operator 的通知（另有日志）。

@@ -208,12 +208,12 @@ pub fn outcome_of(
     store: &GenerationStore,
     change: ChangeId,
 ) -> Result<ChangeOutcome, andromeda_harness::store::StoreError> {
-    let mut metas = Vec::new();
+    let mut metas = std::collections::BTreeMap::new();
     for generation in store.list()? {
-        metas.push(store.meta(generation)?);
+        metas.insert(generation, store.meta(generation)?);
     }
     let Some(made) = metas
-        .iter()
+        .values()
         .find(|m| matches!(m.source, Source::Change { change: c } if c == change))
     else {
         return Ok(ChangeOutcome::Unknown);
@@ -221,8 +221,26 @@ pub fn outcome_of(
     let previous = made.parent.unwrap_or(made.generation);
     Ok(match &made.verify {
         Some(verify) if !verify.ok => {
-            let rolled_back = metas.iter().any(|m| {
-                matches!(m.source, Source::Rollback { .. }) && m.parent == Some(made.generation)
+            // The rollback that followed it, possibly after a drift
+            // adoption made on the way (its parent is the adoption, whose
+            // parent is the failed generation; #345 review).
+            let rolled_back = metas.values().any(|m| {
+                if !matches!(m.source, Source::Rollback { .. }) {
+                    return false;
+                }
+                let mut parent = m.parent;
+                while let Some(p) = parent {
+                    if p == made.generation {
+                        return true;
+                    }
+                    match metas.get(&p) {
+                        Some(meta) if matches!(meta.source, Source::Drift {}) => {
+                            parent = meta.parent;
+                        }
+                        _ => return false,
+                    }
+                }
+                false
             });
             if rolled_back {
                 ChangeOutcome::RolledBack {

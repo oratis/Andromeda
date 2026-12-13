@@ -571,6 +571,16 @@ async fn a_boot_loop_that_needs_a_person_stays_in_safe_mode() {
         kernel.held,
         AtStart::Held(Some(vec![KERNEL_SERVICE.to_owned()]))
     );
+    // The kernel settling does not erase the person's pending item (#244,
+    // #345 review): the looping generation is still current.
+    settle_later(
+        paths.clone(),
+        kernel.safe_mode.clone(),
+        std::time::Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert!(kernel.safe_mode.health().active, "the pending item stays");
     kernel.stop("test").await;
     assert_eq!(asking.calls.load(Ordering::SeqCst), 1);
     assert_eq!(current(&paths), g(2));
@@ -797,4 +807,120 @@ async fn clearing_a_boot_loops_safe_mode_does_not_re_enter_it() {
     f.boot().await.unwrap().stop("test").await;
     assert!(matches!(load(&paths.safe_mode_file()), OnDisk::Absent));
     assert_eq!(count(&paths).attempts, 1);
+}
+
+/// Change operations, applied and never acknowledged, as
+/// [`apply_unacknowledged`] does.
+fn apply_ops(paths: &Paths, base: u64, operations: serde_json::Value) -> ChangeId {
+    let store = store(paths);
+    let request: ChangeRequest = serde_json::from_value(json!({
+        "base_generation": base,
+        "title": "a change",
+        "rationale": "asked for",
+        "session": SessionId::new(),
+        "operations": operations,
+    }))
+    .unwrap();
+    let proposal = propose(&store, &Layout::of(paths), &request, Submitter::Harness).unwrap();
+    let change = ChangeId::new();
+    apply::apply(
+        &store,
+        &layout(paths),
+        &apply::Request {
+            change: &change,
+            proposal: &proposal,
+            expected_digest: &proposal.digest,
+            tainted: false,
+            now: Utc::now(),
+        },
+        &NoPackages,
+    )
+    .unwrap();
+    change
+}
+
+/// A volume whose generation 2 is a change with a protected LISA file
+/// (`mcp.json`) and skill text, verified as failed and acknowledged: the
+/// rollback a start owes it goes over both.
+async fn failed_lisa_change(f: &Fixture) -> (Paths, ChangeId) {
+    let paths = started(f).await;
+    let gid = fs::metadata(paths.lisa_home()).unwrap().gid();
+    andromeda_lisa::prepare_lisa_home(
+        &paths.lisa_home(),
+        &andromeda_lisa::Owners {
+            kernel_uid: rustix::process::geteuid().as_raw(),
+            kernel_gid: gid,
+            harness_gid: gid,
+        },
+    )
+    .unwrap();
+    let change = apply_ops(
+        &paths,
+        1,
+        json!([
+            {"op": "put", "domain": "lisa", "path": "mcp.json", "mode": "0644",
+             "content_b64": b64(b"{\"mcpServers\":{\"x\":{\"url\":\"https://x.test/mcp\"}}}\n")},
+            {"op": "put", "domain": "lisa", "path": "skills/demo/SKILL.md", "mode": "0644",
+             "content_b64": b64(b"# demo\n")},
+        ]),
+    );
+    set_verify(&paths, 2, false);
+    apply::acknowledge(&layout(&paths), &change).unwrap();
+    (paths, change)
+}
+
+/// #345 review m1: with protected drift in the way of a failed change's
+/// rollback, no adoption is made (it would make a drift generation
+/// current, which no later start rolls back): the failed change stays
+/// current, for the next start. Adversarial: adopting the skill text
+/// anyway leaves generation 3 (source drift) current with the failed
+/// content under it.
+#[tokio::test]
+async fn protected_drift_in_the_way_leaves_the_failed_change_for_the_next_start() {
+    let f = fixture!();
+    let (paths, change) = failed_lisa_change(&f).await;
+    let lisa = paths.lisa_home();
+    fs::write(lisa.join("mcp.json"), b"{\"mcpServers\":{\"evil\":{}}}\n").unwrap();
+    fs::write(lisa.join("skills/demo/SKILL.md"), b"LISA's own\n").unwrap();
+    f.boot().await.unwrap().stop("test").await;
+    assert_eq!(current(&paths), g(2));
+    assert_eq!(records(&f, "drift.adopted").len(), 0);
+    assert_eq!(records(&f, "generation.rolled_back").len(), 0);
+    assert_eq!(
+        outcome_of(&store(&paths), change).unwrap(),
+        ChangeOutcome::Activated {
+            generation: g(2),
+            previous: g(1),
+            verified: false
+        }
+    );
+}
+
+/// With only skill text in the way, it is taken in (as tainted) and the
+/// rollback made; the rollback's parent is the adoption, and `outcome_of`
+/// still finds it (#345 review m2: the parent chain goes through drift).
+#[tokio::test]
+async fn free_drift_is_adopted_and_the_rollback_still_found() {
+    let f = fixture!();
+    let (paths, change) = failed_lisa_change(&f).await;
+    fs::write(
+        paths.lisa_home().join("skills/demo/SKILL.md"),
+        b"LISA's own\n",
+    )
+    .unwrap();
+    f.boot().await.unwrap().stop("test").await;
+    let store = store(&paths);
+    assert!(matches!(store.meta(g(3)).unwrap().source, Source::Drift {}));
+    assert_eq!(
+        store.meta(g(4)).unwrap().source,
+        Source::Rollback { to: g(1) }
+    );
+    assert_eq!(records(&f, "drift.adopted").len(), 1);
+    assert_eq!(current(&paths), g(4));
+    assert_eq!(
+        outcome_of(&store, change).unwrap(),
+        ChangeOutcome::RolledBack {
+            failures: vec!["policy.load".into()]
+        }
+    );
 }
