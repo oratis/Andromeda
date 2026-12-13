@@ -168,6 +168,7 @@ name = "andromeda-harness"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-executor",
  "andromeda-lisa",
  "chrono",
  "fs4",
@@ -177,6 +178,7 @@ dependencies = [
  "sha2",
  "similar",
  "thiserror",
+ "tokio",
  "toml",
 ]
 
