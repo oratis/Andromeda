@@ -726,7 +726,7 @@ fork 的 PR 只读。apt 层随 `DEBIAN_SNAPSHOT` 失效（T12 §4.7），不需
   得到的是一个从没测过启动时间、却是绿色的强制 gate（与下文 `G-D1/live` 的问题相同）。因此 `tests/ci/test_images.py` 检查：脚本里的 `WAITING_DAEMON` 不为空时，这一部分不能是 enforced。
   它应当在清掉 `WAITING_DAEMON` 的那个 PR 里改为 enforced。T04-7 后续（init 经启动器启动 `andromedad`）就是那个 PR：`WAITING_DAEMON` 已清空，这一部分已是 enforced；
   `test_a_waiting_step_that_has_landed_fails` 改在一份恢复了 `WAITING_DAEMON=T06-15` 的脚本副本上跑，等待机制仍有测试，留给下一个要等的步骤。
-- **触发路径**：在大纲的列表上补了实际进入镜像或影响判定的文件：`rust-toolchain.toml`、`.dockerignore`、`tests/mock-upstream/**`、`tests/tools/**`
+- **触发路径**：在大纲的列表上补了实际进入镜像或影响判定的文件：`rust-toolchain.toml`、`.dockerignore`、`tests/mock-upstream/**`、`tests/tools/**`、`tests/injection/**`
   （workspace 成员，构建要用）、`tests/footprint/budgets.toml`、`tests/footprint/image_size.py`。`pull_request` 与 `push` 各写一遍完整列表，不用 YAML 锚点。
   `workflow_dispatch` 暂不带 `vm` 输入，因为还没有 `vm` job。
 - **写权限的范围**：登录、推送与写缓存还要求 `github.repository == 'oratis/Andromeda'`，所以 fork 上的 main 与夜间运行只构建和测试，不尝试写入。

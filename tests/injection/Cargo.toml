@@ -16,7 +16,7 @@ toml = { version = "1.1.2", default-features = false, features = ["display", "pa
 [dev-dependencies]
 andromeda-core.workspace = true
 andromeda-mcp.workspace = true
-andromeda-mock-upstream = { path = "../mock-upstream" }
+andromeda-mock-upstream = { version = "0.1.0", path = "../mock-upstream" }
 andromeda-policy.workspace = true
 andromeda-runtime.workspace = true
 
