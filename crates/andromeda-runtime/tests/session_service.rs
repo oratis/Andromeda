@@ -188,6 +188,9 @@ struct Issuer {
     /// A faulty issuer: `not_after` is ignored, so a re-issue gets the
     /// template's whole lifetime from now.
     ignore_not_after: std::sync::atomic::AtomicBool,
+    /// A faulty issuer: `requested_mode` is ignored, so a re-issue gets the
+    /// template's mode.
+    ignore_requested_mode: std::sync::atomic::AtomicBool,
     /// A resource each new root session also gets from the operator (a
     /// grant a re-issue carries as signed, T03 §4.9.3).
     operator: Option<serde_json::Value>,
@@ -204,6 +207,7 @@ impl Issuer {
             fail_sign: std::sync::atomic::AtomicBool::new(false),
             refuse_reissue: std::sync::atomic::AtomicBool::new(false),
             ignore_not_after: std::sync::atomic::AtomicBool::new(false),
+            ignore_requested_mode: std::sync::atomic::AtomicBool::new(false),
             operator: None,
         })
     }
@@ -237,7 +241,11 @@ impl EnvelopeIssuer for Issuer {
             &req.ctx.rules,
             &EnvelopeRequest {
                 origin: req.origin,
-                requested_mode: req.requested_mode,
+                requested_mode: req.requested_mode.filter(|_| {
+                    !self
+                        .ignore_requested_mode
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                }),
                 posture: &req.ctx.posture,
                 parent,
                 model_routes: &req.ctx.model_routes,
@@ -1081,6 +1089,100 @@ async fn a_closed_log_that_fails_its_chain_when_read_is_set_aside() {
         "{:?}",
         n.taint
     );
+    k.stop().await;
+}
+
+/// #364 review: three more reads of a closed log changed before its close
+/// checkpoint (so found only when read) find it corrupt, never a wrong
+/// answer: an outcome for one of its calls and the executor's lookup of
+/// its allowed `Execute` find no session, and the start's reconciliation of
+/// a share a closed child still held charges the whole share, not what the
+/// changed log says it used. Each read sets its log aside itself.
+#[tokio::test]
+async fn other_reads_of_a_changed_closed_log_find_it_corrupt() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let mut closed = Vec::new();
+    for _ in 0..2 {
+        let id = k.create(SessionOrigin::Interactive).await.unwrap();
+        let call = CallId::new();
+        let d = k
+            .svc
+            .authorize(
+                Principal::Harness,
+                id,
+                request(call, json!([execute(&["test"], "none")])),
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+        k.svc
+            .close(Principal::Harness, id, None, now())
+            .await
+            .unwrap();
+        closed.push((id, call));
+    }
+    let parent = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(parent)).await.unwrap();
+    k.spend(child, 30).await;
+    k.svc
+        .close(Principal::Harness, child, None, now())
+        .await
+        .unwrap();
+    // A share the child held whose release a crash lost.
+    k.usage
+        .allocate_if(
+            vec![Allocation {
+                child,
+                from: AllocatedFrom::Session(parent),
+                usage: tokens(50),
+            }],
+            now(),
+            |_| true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let before = k.view(parent).await.usage.tokens_out;
+    let logs: Vec<PathBuf> = [closed[0].0, closed[1].0, child]
+        .iter()
+        .map(|id| k.dirs.closed_dir(*id).join("events.jsonl"))
+        .collect();
+    k.stop().await;
+    for log in &logs {
+        let text = fs_read(log);
+        std::fs::write(log, text.replacen(r#""prev":"0"#, r#""prev":"1"#, 1)).unwrap();
+    }
+
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    // The start's reconciliation read the child's log: the whole share.
+    assert!(k.dirs.is_corrupt(child));
+    assert_eq!(k.usage.allocations(), vec![]);
+    assert_eq!(k.view(parent).await.usage.tokens_out, before);
+    // An outcome for a call of the first.
+    let (first, call) = closed[0];
+    assert!(!k.dirs.is_corrupt(first));
+    assert!(matches!(
+        k.svc
+            .record_outcome(
+                Principal::Harness,
+                first,
+                report(call, OutcomeStatus::Succeeded),
+                now()
+            )
+            .await,
+        Err(SessionError::NotFound(_))
+    ));
+    assert!(k.dirs.is_corrupt(first));
+    // The executor's lookup of the second's `Execute`.
+    let (second, call) = closed[1];
+    assert!(!k.dirs.is_corrupt(second));
+    assert_eq!(
+        k.svc.authorized_execute(second, call, now()).await.unwrap(),
+        ExecLookup::NotFound
+    );
+    assert!(k.dirs.is_corrupt(second));
     k.stop().await;
 }
 
@@ -5232,6 +5334,66 @@ async fn a_reissue_that_would_end_later_is_refused() {
     k.stop().await;
 }
 
+/// #364 review: a re-issue never loosens the mode. A session asked
+/// `ask_mutating` (the template's mode is `auto`) re-issued by an issuer
+/// that ignores `requested_mode` gets `auto` back: refused, nothing stored,
+/// the old envelope stays; an issuer that honours it re-issues.
+#[tokio::test]
+async fn a_reissue_that_would_loosen_the_mode_is_refused() {
+    use andromeda_core::PermissionMode;
+    let vol = Volume::new();
+    let issuer = Issuer::new(7);
+    let k = vol.run(Arc::clone(&issuer), SessionConfig::default()).await;
+    let id = full(
+        &k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: Some(PermissionMode::AskMutating),
+                    client_ref: None,
+                },
+                now(),
+            )
+            .await
+            .unwrap()
+            .view,
+    )
+    .id;
+    let before = k.view(id).await;
+    assert_eq!(before.envelope.mode, PermissionMode::AskMutating);
+    issuer
+        .ignore_requested_mode
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    k.ctx.change(|s| s.generation = generation(2));
+    let tests = || request(CallId::new(), json!([execute(&["test"], "none")]));
+    let refused = k
+        .svc
+        .authorize(Principal::Harness, id, tests(), hours(1))
+        .await;
+    assert!(
+        matches!(&refused, Err(SessionError::Issue(e)) if e.contains("looser")),
+        "{refused:?}"
+    );
+    let after = k.view(id).await;
+    assert_eq!(after.envelope, before.envelope, "the old envelope stays");
+    assert_eq!(after.calls_total, 0);
+    assert_eq!(resigned(&k, &vol, id).await.len(), 0);
+    issuer
+        .ignore_requested_mode
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // Decided now (the session asks before changes), under a new envelope.
+    k.svc
+        .authorize(Principal::Harness, id, tests(), hours(1))
+        .await
+        .unwrap();
+    let reissued = k.view(id).await;
+    assert!(reissued.envelope_current);
+    assert_eq!(reissued.envelope.mode, PermissionMode::AskMutating);
+    assert_eq!(resigned(&k, &vol, id).await.len(), 1);
+    k.stop().await;
+}
+
 /// T03 §4.9.3 step 4: when the issuer has no template for the session any
 /// more, the call is refused `envelope_stale` and the session is closed
 /// `resign_failed`, with its descendants; a model call is refused and
@@ -6951,5 +7113,190 @@ async fn at_the_uses_budget_an_old_call_is_found_and_a_stranger_stays_unknown() 
             Err(SessionError::CallNotFound(c)) if c == stranger
         ));
     }
+    k.stop().await;
+}
+
+/// #367 review: a log cut between an old call's record and its `executed`
+/// is a valid prefix, so it still verifies; but it ends before the
+/// session's state, so the cold path finds it corrupt instead of an
+/// unexecuted call: the executor cannot start the call a second time.
+#[tokio::test]
+async fn a_log_cut_between_an_old_call_and_its_execution_is_corrupt() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let x = run_tests_call();
+    let d = k
+        .svc
+        .authorize(Principal::Harness, id, x.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    assert!(
+        k.svc
+            .consume_execute(id, x.call, "exec-1".into(), now())
+            .await
+            .unwrap()
+    );
+    // Reported, so it is not pinned (an execution in flight would be) and
+    // leaves the window; the cut below takes its outcome too.
+    k.svc
+        .record_outcome(
+            Principal::Harness,
+            id,
+            report(x.call, OutcomeStatus::Succeeded),
+            now(),
+        )
+        .await
+        .unwrap();
+    fill(&k, id, andromeda_runtime::sessions::RECENT_CALLS).await;
+    assert!(
+        k.svc
+            .state_in_memory(id)
+            .await
+            .unwrap()
+            .recent
+            .may_be_older(x.call)
+    );
+    // Cut right after the call's record: its `executed` and everything
+    // after are gone, and what is left still verifies.
+    let log = k.dirs.open_dir(id).join("events.jsonl");
+    let text = fs_read(&log);
+    let mut keep = 0;
+    for line in text.split_inclusive('\n') {
+        keep += line.len();
+        if line.contains(r#""type":"call""#) && line.contains(&x.call.to_string()) {
+            break;
+        }
+    }
+    assert!(keep < text.len());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&log)
+        .unwrap()
+        .set_len(keep as u64)
+        .unwrap();
+    // Refused (not started), and the log set aside: without the check the
+    // call record without its `executed` would make it runnable again.
+    let again = k
+        .svc
+        .consume_execute(id, x.call, "exec-2".into(), now())
+        .await
+        .unwrap();
+    assert!(!again, "started a second time");
+    assert!(k.dirs.is_corrupt(id));
+    k.stop().await;
+}
+
+/// #367 review: the cold path on a closed session (`closed_call`). A call
+/// that left the window before the close: its outcome is recorded once
+/// (the same report again gets the same answer, a different one a
+/// conflict), and the executor finds it (the closed branch of
+/// `authorized_execute`); a call the session never had is not found. A
+/// closed log changed before its close checkpoint is found when the cold
+/// path reads it, and set aside (`set_aside_closed`): the outcome then
+/// finds no session.
+#[tokio::test]
+async fn the_cold_path_reads_closed_sessions() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (id, old, _) = past_the_window(&k).await;
+    let (other, other_old, _) = past_the_window(&k).await;
+    for s in [id, other] {
+        k.svc
+            .close(Principal::Harness, s, None, now())
+            .await
+            .unwrap();
+    }
+    assert!(!k.svc.is_open(id));
+    let outcome = |s, r: OutcomeReport| k.svc.record_outcome(Principal::Harness, s, r, now());
+    let ack = outcome(id, report(old.call, OutcomeStatus::Succeeded))
+        .await
+        .unwrap();
+    assert!(ack.recorded && ack.authorized, "{ack:?}");
+    assert_eq!(
+        outcome(id, report(old.call, OutcomeStatus::Succeeded))
+            .await
+            .unwrap(),
+        ack
+    );
+    assert!(matches!(
+        outcome(id, report(old.call, OutcomeStatus::Failed)).await,
+        Err(SessionError::OutcomeConflict(_))
+    ));
+    assert!(matches!(
+        k.svc.authorized_execute(id, old.call, now()).await.unwrap(),
+        ExecLookup::Found(_)
+    ));
+    assert_eq!(
+        k.svc
+            .authorized_execute(id, CallId::new(), now())
+            .await
+            .unwrap(),
+        ExecLookup::NotFound
+    );
+    // The other one's log, changed before its close checkpoint.
+    let log = k.dirs.closed_dir(other).join("events.jsonl");
+    k.stop().await;
+    let text = fs_read(&log);
+    std::fs::write(&log, text.replacen(r#""prev":"0"#, r#""prev":"1"#, 1)).unwrap();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert!(!k.dirs.is_corrupt(other));
+    assert!(matches!(
+        k.svc
+            .record_outcome(
+                Principal::Harness,
+                other,
+                report(other_old.call, OutcomeStatus::Succeeded),
+                now()
+            )
+            .await,
+        Err(SessionError::NotFound(_))
+    ));
+    assert!(k.dirs.is_corrupt(other));
+    k.stop().await;
+}
+
+/// #367 review, as it stands with the filter (T03-17 step 2): a log
+/// rewritten without an old call's record (the record names another call
+/// and the chain is recomputed after it, so it verifies and still ends
+/// where the session is) cannot be told from a filter false positive, and
+/// no reader can find a recomputed chain (§4.3.3). The call is unknown:
+/// refused (`CallNotFound`), never decided or run as one the log has.
+#[tokio::test]
+async fn an_old_call_missing_from_a_rewritten_log_is_unknown() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (id, old, _) = past_the_window(&k).await;
+    let log = k.dirs.open_dir(id).join("events.jsonl");
+    let text = fs_read(&log);
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains(r#""type":"call""#) && l.contains(&old.call.to_string()))
+        .unwrap();
+    lines[at] = lines[at].replace(&old.call.to_string(), &CallId::new().to_string());
+    for i in at + 1..lines.len() {
+        let mut v: serde_json::Value = serde_json::from_str(&lines[i]).unwrap();
+        v["prev"] = json!(andromeda_core::audit::previous_line_hash(
+            lines[i - 1].as_bytes()
+        ));
+        lines[i] = v.to_string();
+    }
+    std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+    let ack = k
+        .svc
+        .record_outcome(
+            Principal::Harness,
+            id,
+            report(old.call, OutcomeStatus::Succeeded),
+            now(),
+        )
+        .await;
+    assert!(
+        matches!(ack, Err(SessionError::CallNotFound(c)) if c == old.call),
+        "{ack:?}"
+    );
+    assert!(!k.dirs.is_corrupt(id));
     k.stop().await;
 }

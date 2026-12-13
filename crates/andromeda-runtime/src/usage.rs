@@ -916,7 +916,10 @@ impl UsageStore {
 
     /// Record usage metered after the fact (T05 §4.8.4 `record_model`). It
     /// counts in memory at once and stays counted even if the write fails,
-    /// because the usage already happened; the write is `Batched`.
+    /// because the usage already happened. No reservation stands behind it,
+    /// so a lost line would leave the ledger under the real usage, which it
+    /// must never be: the write is `Sync` (#363 review; such records are
+    /// rare).
     ///
     /// # Errors
     /// Writer failures (the gateway then refuses new requests, T05 §4.8.4).
@@ -931,7 +934,7 @@ impl UsageStore {
                     .writer
                     .write(Txn {
                         appends: vec![line_for(rec, at)],
-                        durability: Durability::Batched,
+                        durability: Durability::Sync,
                     })
                     .await
                     .map(|_| ())
@@ -974,12 +977,27 @@ impl UsageStore {
             },
         };
         crash_point!(U2 if !allocation);
+        // A settlement within its bound may be lost to a power cut: recovery
+        // then charges the whole bound, never less than was used. One past
+        // its bound may not, or recovery would charge the bound, below the
+        // real usage (#363 review): it is written `Sync`.
+        let exceeded = matches!(
+            rec,
+            LedgerRec::Settle {
+                exceeded_reservation: true,
+                ..
+            }
+        );
         let written = match self.roll_day(now).await {
             Ok(()) => self
                 .writer
                 .write(Txn {
                     appends: vec![line_for(rec.clone(), now)],
-                    durability: Durability::Batched,
+                    durability: if exceeded {
+                        Durability::Sync
+                    } else {
+                        Durability::Batched
+                    },
                 })
                 .await
                 .map(|_| ())

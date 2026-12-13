@@ -167,15 +167,15 @@ pub struct Booted {
     /// start that returns; an `Option` so routes can be built in tests
     /// before it.
     pub session_service: Option<SessionService>,
+    /// The origin check of a decision (F04 §6.2.2):
+    /// [`crate::origin::agent_surface`]. Tests, whose requests carry no
+    /// peer PID, replace it.
+    pub origin_check: crate::approvals_api::OriginCheck,
     /// T08-7: the change service and what `/v2/changes` needs.
     pub changes: crate::change_routes::ChangesState,
     /// The applier `/v2/changes/{id}/apply` uses: not wired until the
     /// production applier is put in (`applier.set(…)`, T08-7 part 2).
     pub applier: crate::change_routes::ApplierSlot,
-    /// The origin check of a decision (F04 §6.2.2):
-    /// [`crate::origin::agent_surface`]. Tests, whose requests carry no
-    /// peer PID, replace it.
-    pub origin_check: crate::approvals_api::OriginCheck,
     /// Step 10: the secret store and the providers registry (T05). Not
     /// public: the store's unaudited `put`/`delete` are reached only
     /// through the audited endpoints.
@@ -621,9 +621,9 @@ async fn boot_locked(
         approvals,
         context,
         session_service: Some(session_service),
+        origin_check: crate::origin::agent_surface,
         changes,
         applier,
-        origin_check: crate::origin::agent_surface,
         started_at: now,
         emergency,
         stopped,
@@ -863,6 +863,45 @@ impl SessionsStart<'_> {
     }
 }
 
+/// Approvals that allowed their call before the kernel stopped, not yet
+/// marked used (T03-16), are settled first, so they are neither expired
+/// nor cancelled as stale. Then the items that cannot be decided any more
+/// (T04-10 part 2b): those past their time, those of sessions closed while
+/// the kernel was down, and calls asked under another generation or
+/// posture. They could never be used again, so a failure here is logged,
+/// not fatal. It runs after step 7: before it the context holds a
+/// provisional posture, under which every item would look stale.
+async fn catch_up_approvals(
+    broker: &crate::approvals::ApprovalBroker,
+    service: &SessionService,
+    context: &crate::kernel::BootContext,
+    now: DateTime<Utc>,
+) {
+    match service
+        .settle_approvals(broker.approved_unused(), now)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "approvals used before the stop were settled"),
+        Err(e) => tracing::warn!(error = %e, "used approvals could not be settled at start"),
+    }
+    if let Err(e) = broker.expire(now, true).await {
+        tracing::warn!(error = %e, "overdue approvals could not be expired at start");
+    }
+    let snap = andromeda_runtime::sessions::KernelContext::snapshot(context);
+    if let Err(e) = broker
+        .cancel_stale(
+            |id| service.is_open(id),
+            snap.generation,
+            &snap.posture_digest,
+            now,
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "stale approvals could not be cancelled at start");
+    }
+}
+
 /// The changes' upkeep at shutdown: a panic, which stopped the changes
 /// from following the broker, is logged, never swallowed (#347 review).
 async fn upkeep_joined(upkeep: tokio::task::JoinHandle<()>) {
@@ -948,45 +987,6 @@ impl ChangesStart<'_> {
             checks: Arc::new(checks),
             staging: Arc::default(),
         })
-    }
-}
-
-/// Approvals that allowed their call before the kernel stopped, not yet
-/// marked used (T03-16), are settled first, so they are neither expired
-/// nor cancelled as stale. Then the items that cannot be decided any more
-/// (T04-10 part 2b): those past their time, those of sessions closed while
-/// the kernel was down, and calls asked under another generation or
-/// posture. They could never be used again, so a failure here is logged,
-/// not fatal. It runs after step 7: before it the context holds a
-/// provisional posture, under which every item would look stale.
-async fn catch_up_approvals(
-    broker: &crate::approvals::ApprovalBroker,
-    service: &SessionService,
-    context: &crate::kernel::BootContext,
-    now: DateTime<Utc>,
-) {
-    match service
-        .settle_approvals(broker.approved_unused(), now)
-        .await
-    {
-        Ok(0) => {}
-        Ok(n) => tracing::info!(count = n, "approvals used before the stop were settled"),
-        Err(e) => tracing::warn!(error = %e, "used approvals could not be settled at start"),
-    }
-    if let Err(e) = broker.expire(now, true).await {
-        tracing::warn!(error = %e, "overdue approvals could not be expired at start");
-    }
-    let snap = andromeda_runtime::sessions::KernelContext::snapshot(context);
-    if let Err(e) = broker
-        .cancel_stale(
-            |id| service.is_open(id),
-            snap.generation,
-            &snap.posture_digest,
-            now,
-        )
-        .await
-    {
-        tracing::warn!(error = %e, "stale approvals could not be cancelled at start");
     }
 }
 
@@ -2135,8 +2135,8 @@ impl Booted {
         let exec = crate::exec::ExecState {
             exec: self.exec.clone(),
         };
-        let changes = self.changes.clone();
         let approvals = self.approvals_state();
+        let changes = self.changes.clone();
         ENDPOINTS
             .iter()
             .filter_map(|e| {
@@ -2158,12 +2158,12 @@ impl Booted {
                         .find(|(p, _)| *p == path)
                         .map(|(_, r)| r.clone())?,
                     (_, "/v2/secrets") => get(crate::secrets::list).with_state(secrets.clone()),
+                    (_, path) if path.starts_with("/v2/approvals") => {
+                        approvals_route(path, &approvals)?
+                    }
                     (_, "/v2/audit") => get(crate::audit_api::query).with_state(audit.clone()),
                     (_, "/v2/audit/export") => {
                         axum::routing::post(crate::audit_api::export).with_state(audit.clone())
-                    }
-                    (_, path) if path.starts_with("/v2/approvals") => {
-                        approvals_route(path, &approvals)?
                     }
                     (_, "/v2/stop-all") => axum::routing::post(crate::stop::stop_all)
                         .with_state(Arc::clone(&self.emergency)),

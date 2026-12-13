@@ -759,12 +759,20 @@ impl SessionDirs {
     /// # Errors
     /// [`SessionStoreError::NotFound`] without a log, I/O errors, and
     /// [`SessionStoreError::Corrupt`] for a log that fails the check.
+    ///
+    /// `expected_seq` is the seq of the session's state (in memory, or
+    /// read from `closed/` under the caller's lock): the log must end
+    /// there. One that ends anywhere else, a valid prefix included, is
+    /// [`SessionStoreError::Corrupt`]: cut between a call's record and its
+    /// `executed`, it would still verify and let the call run again (#367
+    /// review).
     pub fn find_call(
         &self,
         id: SessionId,
         call: CallId,
+        expected_seq: u64,
     ) -> Result<Option<CallEntry>, SessionStoreError> {
-        let (events, end) = self.verified_events(id)?;
+        let (events, end) = self.verified_events(id, expected_seq)?;
         let mut state = None;
         let mut trail = CallTrail::new(call);
         each_line(&events, 0, end, |line, _| {
@@ -781,7 +789,7 @@ impl SessionDirs {
     /// `GET ?calls=n` past the window (T03 §4.7.2): the session's newest
     /// `n` calls, newest first, as its state would hold them if its window
     /// kept `n`: the log folded with that window, read and checked as
-    /// [`Self::find_call`] reads it.
+    /// [`Self::find_call`] reads it, ending at `expected_seq` as it must.
     ///
     /// # Errors
     /// As [`Self::find_call`].
@@ -789,8 +797,9 @@ impl SessionDirs {
         &self,
         id: SessionId,
         n: usize,
+        expected_seq: u64,
     ) -> Result<Vec<CallEntry>, SessionStoreError> {
-        let (events, end) = self.verified_events(id)?;
+        let (events, end) = self.verified_events(id, expected_seq)?;
         let mut state: Option<SessionState> = None;
         each_line(&events, 0, end, |line, _| {
             let first = state.is_none();
@@ -807,8 +816,16 @@ impl SessionDirs {
     }
 
     /// The log of `id` (in `open/`, else in `closed/`) and the end of its
-    /// chain, verified from genesis.
-    fn verified_events(&self, id: SessionId) -> Result<(PathBuf, u64), SessionStoreError> {
+    /// chain, verified from genesis; [`SessionStoreError::Corrupt`] unless
+    /// the chain ends at `expected_seq`, the seq of the session's state.
+    /// With the filter of calls that left the window, "maybe, and the log
+    /// says no" means a new call: true only of a log read to its real head
+    /// (#367, #398 review).
+    fn verified_events(
+        &self,
+        id: SessionId,
+        expected_seq: u64,
+    ) -> Result<(PathBuf, u64), SessionStoreError> {
         let open = self.open_dir(id).join(EVENTS);
         let events = if exists(&open)? {
             open
@@ -820,6 +837,15 @@ impl SessionDirs {
         }
         let (head, _) = chain::verify(&events, &ChainStart::genesis(), valid_line)
             .map_err(|e| chain_fault(id, e))?;
+        if head.seq != expected_seq {
+            return Err(corrupt(
+                id,
+                format!(
+                    "the log ends at seq {}, the session is at seq {expected_seq}",
+                    head.seq
+                ),
+            ));
+        }
         Ok((events, head.offset))
     }
 

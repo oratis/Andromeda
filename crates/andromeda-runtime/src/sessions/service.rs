@@ -1862,7 +1862,7 @@ impl SessionService {
                             return Ok(self.view(&live.state, calls, None));
                         };
                         // Under the session's lock: nothing is appended.
-                        match self.inner.dirs.find_newest(id, n) {
+                        match self.inner.dirs.find_newest(id, n, live.state.seq) {
                             Ok(read) => return Ok(self.view(&live.state, calls, Some(&read))),
                             Err(SessionStoreError::Corrupt { reason, .. }) => {
                                 self.inner.writer.remove_log(log_id(id)).await?;
@@ -1886,7 +1886,7 @@ impl SessionService {
                 Self::may_see(by, state.created_by)?;
                 let read = match Self::past_window(&state, calls) {
                     None => None,
-                    Some(n) => match self.closed_newest(id, n).await? {
+                    Some(n) => match self.closed_newest(id, n, state.seq).await? {
                         Some(read) => Some(read),
                         None => return Ok(SessionView::Corrupt { id }),
                     },
@@ -1925,11 +1925,12 @@ impl SessionService {
         &self,
         id: SessionId,
         n: usize,
+        expected_seq: u64,
     ) -> Result<Option<Vec<CallEntry>>, SessionError> {
         let lock = self.closed_lock(id);
         let read = {
             let _held = lock.lock().await;
-            match self.inner.dirs.find_newest(id, n) {
+            match self.inner.dirs.find_newest(id, n, expected_seq) {
                 Ok(read) => Ok(Some(read)),
                 Err(SessionStoreError::Corrupt { reason, .. }) => {
                     self.set_aside_closed(id, &reason).await.map(|()| None)
@@ -2779,18 +2780,17 @@ impl SessionService {
         live: &mut Option<Live>,
         call: CallId,
     ) -> Result<Option<CallEntry>, SessionError> {
-        let recent = &live
-            .as_ref()
-            .ok_or(SessionError::NotFound(id))?
-            .state
-            .recent;
+        let state = &live.as_ref().ok_or(SessionError::NotFound(id))?.state;
+        let recent = &state.recent;
         if let Some(entry) = recent.get(call) {
             return Ok(Some(entry.clone()));
         }
         if !recent.may_be_older(call) {
             return Ok(None);
         }
-        match self.inner.dirs.find_call(id, call) {
+        // The filter may hold a call the session never had (a false
+        // positive): the log, read to the session's own seq, decides.
+        match self.inner.dirs.find_call(id, call, state.seq) {
             Ok(found) => Ok(found),
             Err(SessionStoreError::Corrupt { reason, .. }) => {
                 self.inner.writer.remove_log(log_id(id)).await?;
@@ -2816,7 +2816,7 @@ impl SessionService {
         if !state.recent.may_be_older(call) {
             return Ok(None);
         }
-        match self.inner.dirs.find_call(id, call) {
+        match self.inner.dirs.find_call(id, call, state.seq) {
             Ok(found) => Ok(found),
             Err(SessionStoreError::Corrupt { reason, .. }) => {
                 self.set_aside_closed(id, &reason).await?;
@@ -2962,6 +2962,17 @@ impl SessionService {
             return Err(SessionError::Issue(format!(
                 "the re-issued envelope ends at {}, after the replaced one's {}",
                 issued.envelope.expires_at, old.expires_at
+            )));
+        }
+        // Nor loosens its mode: the old mode was requested, and the issuer
+        // may only make it stricter (a posture can); one that ignored
+        // `requested_mode` is an issuer fault, refused the same way (#364
+        // review).
+        let mode = issued.envelope.mode;
+        if mode.stricter(old.mode) != mode {
+            return Err(SessionError::Issue(format!(
+                "the re-issued envelope's mode {mode:?} is looser than the replaced one's {:?}",
+                old.mode
             )));
         }
         let mut event =
