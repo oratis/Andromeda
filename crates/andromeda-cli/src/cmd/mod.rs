@@ -7,6 +7,7 @@ pub(crate) mod doctor;
 pub(crate) mod exec;
 mod footprint;
 pub(crate) mod keys;
+pub(crate) mod rescue;
 
 use std::path::PathBuf;
 
