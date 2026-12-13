@@ -169,6 +169,11 @@ fn open_child(
     let seen = statat(fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
     let directory = match FileType::from_raw_mode(seen.st_mode) {
         FileType::Directory => true,
+        // Another name for a file elsewhere (`ln /etc/shadow kernel/x`):
+        // never chowned or chmodded by root (#323 review).
+        FileType::RegularFile if seen.st_nlink != 1 => {
+            return refuse(fixes, "has other names (hard links)");
+        }
         FileType::RegularFile => false,
         FileType::Symlink => return refuse(fixes, "a symbolic link"),
         _ => return refuse(fixes, "not a regular file or directory"),
@@ -188,6 +193,9 @@ fn open_child(
     if now.st_dev != seen.st_dev || now.st_ino != seen.st_ino {
         return refuse(fixes, "changed while it was checked");
     }
+    if !directory && now.st_nlink != 1 {
+        return refuse(fixes, "has other names (hard links)");
+    }
     Ok(Some((opened, directory)))
 }
 
@@ -196,25 +204,46 @@ fn open_child(
 /// fix-perms runs), handed to the kernel account.
 fn unaudited(home: &OwnedFd, account: &Account, line: &str) -> std::io::Result<()> {
     let logs = openat(home, "logs", dir_flags(), Mode::empty())?;
-    let log = openat(
-        &logs,
-        "rescue.log",
-        OFlags::WRONLY
-            | OFlags::CREATE
-            | OFlags::APPEND
-            | OFlags::NOFOLLOW
-            | OFlags::NONBLOCK
-            | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR | Mode::RGRP,
-    )?;
-    if FileType::from_raw_mode(fstat(&log)?.st_mode) != FileType::RegularFile {
+    let flags =
+        OFlags::WRONLY | OFlags::APPEND | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    // An existing log must be the kernel account's own file with no other
+    // name; a new one is created exclusively (#323 review: a hard link to
+    // a file of root's is never written to or handed over).
+    let (log, created) = match openat(&logs, "rescue.log", flags, Mode::empty()) {
+        Ok(log) => (log, false),
+        Err(rustix::io::Errno::NOENT) => (
+            openat(
+                &logs,
+                "rescue.log",
+                flags | OFlags::CREATE | OFlags::EXCL,
+                Mode::RUSR | Mode::WUSR | Mode::RGRP,
+            )?,
+            true,
+        ),
+        Err(error) => return Err(error.into()),
+    };
+    let st = fstat(&log)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return Err(std::io::Error::other("rescue.log is not a regular file"));
     }
-    fchown(
-        &log,
-        Some(Uid::from_raw(account.uid)),
-        Some(Gid::from_raw(account.gid)),
-    )?;
+    if st.st_nlink != 1 {
+        return Err(std::io::Error::other(
+            "rescue.log has other names (hard links)",
+        ));
+    }
+    if !created && st.st_uid != account.uid {
+        return Err(std::io::Error::other(format!(
+            "rescue.log belongs to uid {}, not the kernel account (uid {})",
+            st.st_uid, account.uid
+        )));
+    }
+    if created {
+        fchown(
+            &log,
+            Some(Uid::from_raw(account.uid)),
+            Some(Gid::from_raw(account.gid)),
+        )?;
+    }
     let mut file = File::from(log);
     file.write_all(line.as_bytes())?;
     file.sync_all()
@@ -269,6 +298,15 @@ pub(super) fn fix(
         .iter()
         .filter(|fix| !matches!(fix, Fix::Refused { .. }))
         .count();
+    let refused = plan.len() - changes;
+    if changes == 0 && refused > 0 {
+        // Step 3 refuses them all the same: not "nothing to fix" (#323).
+        return Err(failed(
+            output,
+            exit::RUNTIME,
+            RescueMsg::PermsRefusedLeft { count: refused },
+        ));
+    }
     if changes == 0 {
         return output.line(&Msg::Rescue(RescueMsg::PermsNothing));
     }
@@ -280,8 +318,8 @@ pub(super) fn fix(
     }
     // `rescue.invoked`, written as the kernel account (a thread of its own:
     // this one stays root for the changes).
-    let data = direct::invoked_data("fix-perms", invoked);
-    let audited = match lock.as_owner(|| direct::append_invoked(lock, "fix-perms", &data)) {
+    let mut data = direct::invoked_data("fix-perms", invoked);
+    let audited = match lock.as_owner(|| direct::append_invoked(lock, "fix-perms", &mut data)) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(error.to_string()),
         Err(error) => Err(error.to_string()),
@@ -309,6 +347,14 @@ pub(super) fn fix(
         .filter(|fix| !matches!(fix, Fix::Refused { .. }))
         .count();
     output.line(&Msg::Rescue(RescueMsg::PermsApplied { count: done }))?;
+    let left = applied.len() - done;
+    if left > 0 {
+        return Err(failed(
+            output,
+            exit::RUNTIME,
+            RescueMsg::PermsRefusedLeft { count: left },
+        ));
+    }
     output.line(&Msg::Rescue(RescueMsg::NextStep))
 }
 

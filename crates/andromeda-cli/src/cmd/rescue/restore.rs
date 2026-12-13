@@ -25,12 +25,28 @@ use crate::failure::{CliError, exit};
 use crate::messages::{Msg, RescueMsg};
 use crate::output::{Output, sanitize_line};
 
-/// A migration left in `prepare` or `commit` (its journal), if any.
-fn unfinished(paths: &Paths) -> Option<Journal> {
-    let text = std::fs::read_to_string(paths.migrations_dir().join("journal.json")).ok()?;
-    let journal: Journal = serde_json::from_str(&text).ok()?;
-    let phase = journal.phase.to_string();
-    (phase == "prepare" || phase == "commit" || phase == "undo").then_some(journal)
+/// A migration left in `prepare`, `commit` or `undo` (its journal), if
+/// any. A journal that cannot be read, does not parse or names a phase
+/// this release does not know (a newer one wrote it) is not "none" (ADR
+/// 0007): the restore is refused, with why (#326 review).
+fn unfinished(paths: &Paths) -> Result<Option<Journal>, String> {
+    use andromeda_runtime::volume::Phase;
+    let path = paths.migrations_dir().join("journal.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let journal: Journal = serde_json::from_str(&text)
+        .map_err(|e| format!("{} does not parse: {e}", path.display()))?;
+    match journal.phase {
+        Phase::Prepare | Phase::Commit | Phase::Undo => Ok(Some(journal)),
+        Phase::DonePendingAudit => Ok(None),
+        Phase::Unknown => Err(format!(
+            "{} names a phase this release does not know (a newer release wrote it)",
+            path.display()
+        )),
+    }
 }
 
 /// As the kernel account, under `lock`.
@@ -56,7 +72,7 @@ pub(super) fn restore(
         .map_err(|e| refused(e.code(), e.to_string()))?
         .ok_or_else(|| refused("volume_unversioned", "VERSION is missing".to_owned()))?;
     let backups = volume::list_backups(paths).map_err(|e| refused(e.code(), e.to_string()))?;
-    let left = unfinished(paths);
+    let left = unfinished(paths).map_err(|why| refused("journal_unreadable", why))?;
     if backups.is_empty() && left.is_none() {
         return Err(failed(output, exit::PRINCIPAL, RescueMsg::NoBackups));
     }
