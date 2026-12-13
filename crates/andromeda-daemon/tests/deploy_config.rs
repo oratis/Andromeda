@@ -751,6 +751,7 @@ fn the_failure_code_table_is_pinned() {
         ("posture_config_invalid", 7, 78),
         ("posture_unrecordable", 7, 65),
         ("no_usable_generation", 8, 65),
+        ("boot_count_unwritable", 8, 65),
         ("builtin_policy_invalid", 9, 65),
         ("generation_policy_invalid", 9, 65),
         ("gateway_bind", 10, 69),
