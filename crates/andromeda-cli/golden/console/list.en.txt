@@ -1,0 +1,12 @@
+ Andromeda console · operator alice · generation 17 · disposable/full/enforced · ● running   15:21:4
+ [1 Pending 2]  2 Tasks  3 Audit  4 Budget  5 Generations  6 Services  7 Stop   ? help  q quit
+   ID        KIND    RISK  TAINT  LEFT     SESSION   SUMMARY
+ ▸ 0b6f2c1e  call    L3    no     09:00    7979a783  git push origin main
+   5d21aa07  change  L3    no     09:00    -         repo_digest
+
+
+
+
+
+
+ Enter details   d deny   Space mark   D deny marked   / filter   h handled   r refresh   q quit

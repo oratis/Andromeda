@@ -1,0 +1,40 @@
+ Andromeda console · operator alice · generation 17 · disposable/full/enforced ·
+ [1 Pending 2]  2 Tasks  3 Audit  4 Budget  5 Generations  6 Services  7 Stop
+Approval 5d21aa07-3b0e-4c11-9d22-0e1f2a3b4c5d · state pending · 09:00 left
+kind change · risk L3
+Files the change touches:
+  put     andromeda:tools/repo_digest/repo-digest (20480 B)
+  put     andromeda:tools/repo_digest/tool.toml (612 B)
+  delete  lisa:skills/old/SKILL.md
+The harness says (untrusted): repo_digest
+The harness says (untrusted): asked for
+Why it asks: executable_content: the change adds executable content
+Scopes offered: once
+Digest: sha256 f4c4c0c891ba8257…494f
+Proposed by "harness", on generation 17
+Classification (bound by the digest): {"adds_egress":["github.com:443"],"adds_se
+cret_refs":[],"direction":"neutral","executable":true,"kinds":["tool"],"packages
+":[],"ring":"ring2"}
+Effects: {"new_egress":[],"new_secret_refs":[],"packages":{"install":[],"remove"
+:[]},"restarts":["lisa"]}
+Warning: {"code":"secret_missing","message":"github_token is not stored yet","pa
+th":"tools/repo_digest/tool.toml","severity":"warning"}
+── put andromeda:tools/repo_digest/tool.toml 0644 ──
+new file mode 0644
+--- /dev/null
++++ b/tools/repo_digest/tool.toml
++line 0
++line 1
++line 2
++line 3
++line 4
++line 5
++line 6
++line 7
++line 8
++line 9
++line 10
++line 11
+── lines 1–35 of 55 · PgDn for more ──
+
+ (page through all of it before approving)   d deny   x raw JSON   Tab next file

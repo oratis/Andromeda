@@ -209,6 +209,32 @@ async fn services_are_checked_as_the_supervisor_reads_them() {
     k.booted.stop("test").await;
 }
 
+/// The egress proxy runs with the gateway (#400), and V11 reads the same
+/// fact as the package step (`executor::egress_proxy`): an npm install is
+/// no longer refused at proposal for the proxy (#380 review; coordinator
+/// 2026-12-13). Whether the host has npm is the host's: a refusal, if
+/// any, is for that, never for the proxy. V11's own tests cover the state
+/// without it (refused, the removal still accepted).
+#[tokio::test]
+async fn an_online_install_is_not_refused_for_the_proxy_once_it_runs() {
+    let k = kernel!();
+    let exec = k.booted.executor.as_ref().expect("the executor is open");
+    assert!(andromeda_daemon::executor::egress_proxy(exec));
+    let npm = "schema = 1\n[[npm]]\nname = \"left-pad\"\nversion = \"1.3.0\"\n";
+    let (status, body) = k
+        .submit(k.operator(), &k.body(None, &[put("packages.toml", npm)]))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let findings = body["change"]["validation"]["findings"].as_array().unwrap();
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["message"].as_str().unwrap_or("").contains("egress proxy")),
+        "{body}"
+    );
+    k.booted.stop("test").await;
+}
+
 /// T08 §4.5: the harness names one of its own open sessions. Another ID
 /// (unknown), a closed session, or none is refused before anything is
 /// staged or recorded; an operator names none.

@@ -941,6 +941,13 @@ impl Scheduler {
                 tracing::warn!(schedule = name, outcome = ?last.outcome, detail = ?last.detail, "scheduled run");
             }
         }
+        // In memory, then on disk: `status()` can show a run a moment
+        // before `state.json` has it. The order loses nothing the file
+        // would keep: the file is read only at a start (`Scheduler::start`),
+        // and a crash before the write loses the record from memory too,
+        // in either order (the state only says what ran last; the run's
+        // session and audit are its record). Memory first is what lets each
+        // write carry every record made before its turn (`writes`).
         lock(&self.state).schedules.insert(name.to_owned(), last);
         // The file is written and synced on a blocking thread, never under
         // the std lock (#325 review NOTE).

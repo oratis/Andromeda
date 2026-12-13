@@ -219,7 +219,8 @@ global = true
 
 **何时生效、何时拒绝（协调方，2026-12-06；依据 owner 于 2026-12-05 批准的 T06 §4.4.3）**：
 - **apt**：root 软件包通道能运行时（T06 的 `privileged_executor()`：通道可用，且 mode 为 `on`，或 mode 为 `auto` 且姿态为 disposable）随变更执行；通道关着或不可用时**接受，推迟到下次启动**（容器里由 `andromeda-init`、VM 上由一次性的 systemd 单元安装 `[[apt]]`），审批详情写明“下次启动时生效”。跨过 apt 新增的 `rollback_to` 同样推迟，不拒绝。
-- **npm、pip、cargo**：照 T06 走 `package-install` 档位。只有运行中的镜像里没有该管理器的程序时，V11 才拒绝（`manager_unavailable`），这是镜像事实，不是策略。v0.2 的 `cli` 镜像只带 npm；要用 pip 或 cargo，先用一次 apt 变更装上 `python3-pip` 或 `cargo`（T12）。
+- **npm、pip、cargo**：照 T06 走 `package-install` 档位。运行中的镜像里没有该管理器的程序时，V11 拒绝（`manager_unavailable`），这是镜像事实，不是策略。v0.2 的 `cli` 镜像只带 npm；要用 pip 或 cargo，先用一次 apt 变更装上 `python3-pip` 或 `cargo`（T12）。
+  **安装还需要出网代理**（协调方 2026-12-13，#380 review）：安装要经 T06-11 的出网代理取得白名单网络。代理没有运行时（`ExecConfig.egress` 为 `None`；#400 起 boot 按模型网关的监听设置它，网关在运行代理就在），V11 在提议时就拒绝安装（`manager_unavailable`，"npm installs need the egress proxy, which is not running here"），不让人批准一个注定在包步骤里失败的变更；删除离线运行，照常接受。这个事实只有一处：`andromedad` 的 `executor::egress_proxy(执行器)`（`ExecService::egress().is_some()`），包步骤（`ExecPackages`）和 V11（`KernelChecks`）都读它，代理接上时两边一起放开。
 - **`pkg`、`other`**：本平台没有通道，拒绝（`manager_unavailable`）。
 
 #### 现状（T08-2）
@@ -526,7 +527,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
     `verification_unrecovered`（验证失败且回滚不成）转 `applied`：那一代就是当前代际，所以变更确实生效了，`result` 记 `verified: false`、失败原因与 `ApplyFailure.activated` 给出的新旧代际，照常写 `change.applied`、用掉事项、取代旧基础上的待定变更；`apply` 返回 200。
     不带 `activated` 的 `verification_unrecovered` 被拒绝（500，ADR 0007：没有代际号的 `applied` 说得比知道的少），变更留在 `applying`，由下次启动第 8 步的恢复收尾（下）。
     `Settled::Superseded` 由生产 `Applier` 报为 `generation_conflict`，转 `superseded`（已有）。部件未就绪（`components_not_ready`）与 `not_wired` 同答 503 `apply_unavailable`，变更退回 `approved`、可稍后重试。
-    Track B 的生产 `Applier` 接上之后，生产构建只对改 `packages.toml` 的变更答 `not_wired`（`details.part: "packages"`；在变更进入 `applying` 之前判定，变更原样停在 `approved`，没有日志、没有代际、事项不用），直到 andromedad 的软件包步骤（#380）合并为止（协调方 2026-12-13）；其余只剩 `components_not_ready`（第 13、14 步之前）。
+    Track B 的生产 `Applier` 接上之后，生产构建只在执行器服务打不开、因而没有软件包步骤时，对改 `packages.toml` 的变更答 `not_wired`（`details.part: "packages"`；在变更进入 `applying` 之前判定，变更原样停在 `approved`，没有日志、没有代际、事项不用；协调方 2026-12-13）；其余只剩 `components_not_ready`（第 13、14 步之前）。
   - **生产 `Applier`（T08-7 第二部分，[`applier.rs`](../../../crates/andromeda-daemon/src/applier.rs)，测试在 [`tests/applier.rs`](../../../crates/andromeda-daemon/tests/applier.rs)）**：启动时由 `applier.set(…)` 放进槽里。对一个 `ApprovedChange` 依次做三件事：
     1. 在 `spawn_blocking` 里跑 T08-8 的 `apply`；
     2. 同步写 `generation.activated`（带变更、所用事项、调用方、污点、`source: "change"`）。试两次仍写不进去时不 `settle`（`settle` 会确认日志，记录就永远丢了）：日志保留，内核上下文指向这一代但不重载，下次启动之前之后的 `apply` 都答 `recovery_pending`；答 `verification_unrecovered` 并带上代际，变更转 `applied`（未验证），下次启动补记（#345）；
@@ -570,7 +571,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
 | V8 | 可执行内容检测：模式 0755、以 `#!` 开头、工具入口、服务的命令、带 `command` 动作的界面项、HTML 面板、插件与 MCP 服务器配置 | 不失败，置 `executable` |
 | V9 | 出网检测：服务商上游主机、通道、工具的 `requires.network`、HTTP 类 MCP 服务器，与当前代际比对出新增项 | 不失败，填 `adds_egress` |
 | V10 | 密钥引用检测：与当前代际比对出新增项 | 不失败，填 `adds_secret_refs` |
-| V11 | 软件包差异；镜像里没有的管理器；apt 通道执行不了的写法 | 填 `packages`；没有该管理器时 `manager_unavailable`；apt 带版本号、名字不合 Debian 规则、一次超过 256 个名字时 `manifest_invalid`；apt 推迟到下次启动时给 `package_next_start` 警告；要卸的 apt 包不是 Andromeda 装的不是失败：只去掉清单里的这一行，包留在系统上（#225 re-review） |
+| V11 | 软件包差异；镜像里没有的管理器；apt 通道执行不了的写法 | 填 `packages`；没有该管理器时 `manager_unavailable`；出网代理没有运行时，npm、pip、cargo 的安装（不含删除）也是 `manager_unavailable`；apt 带版本号、名字不合 Debian 规则、一次超过 256 个名字时 `manifest_invalid`；apt 推迟到下次启动时给 `package_next_start` 警告；要卸的 apt 包不是 Andromeda 装的不是失败：只去掉清单里的这一行，包留在系统上（#225 re-review） |
 | V12 | Ring 1 的方向：调用 T02 的比较器，对每个受影响的规则给出收紧、放宽或中性 | 不失败，填 `direction` |
 
 归类结果组成 `Action::HarnessChange`，连同会话的信封（含污点状态）交给 T02 判定。
@@ -652,7 +653,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   - `services: ServiceManifests`：默认 `AfterOrder`，只做 V5、V6 点名的部分：`schema = 1`，名称等于文件名且不是保留名，`account = "tool"`，`after` 只指向本代际的服务或 `lisa`，不成环。#197 合入后换成 `ServiceManifest::parse` 加 `start_order`。
   - **andromedad 的实现（T08-7 第二部分 a，`change_routes::KernelChecks`）**：密钥为 T05 的实时密钥库；模型为 `compile_models`（出厂服务商文件）、`upstream_hosts`（取源站的主机）、服务商的密钥名与 `models_direction`；
     策略为 `RuleSet::compile`（出厂规则与路径变量）与 `rules_direction`，两边任一编译不过按放宽；档位为出厂档位里除 `package-install`、`service-lisa` 之外的；服务为 `ServiceManifest::parse` 加 `start_order`（连同内置 `lisa`，可以排在它之后）；
-    通道为 `ChannelUrls`；软件包为 `ImagePackageManagers::probe`，apt 通道在 T06 的 `privileged_executor()` 接进来之前按关闭算（apt 下次启动生效，V11 的警告随之）；`pricing_enabled` 取出厂价格表。
+    通道为 `ChannelUrls`；软件包为 `ImagePackageManagers::probe`：apt 通道取 T06 的 `privileged_executor()` 且出网代理在运行（否则 apt 下次启动生效，V11 的警告随之），npm、pip、cargo 的安装取出网代理在运行（`executor::egress_proxy()`，与包步骤同一事实）；`pricing_enabled` 取出厂价格表。
   - `channels: ChannelHosts`：默认 `ChannelUrls`，取通道配置里每个 URL 的主机；没有 URL 的通道拒绝，因为新增通道必须记入 `adds_egress`，而 T02 对没有任何标记的 Ring 2 变更直接放行。T11 给出通道表后替换。
   - `pricing_enabled`：成本预算的警告用。
 - **留给后续**：
@@ -677,7 +678,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 | 6 | 写日志 `kernel/changes/<id>/apply.journal`；按清单把 LISA 域的受跟踪文件对齐到第 N+1 代 | 按日志还原到第 N 代 |
 | 7 | 原子替换 `harness` 符号链接；原子写 `current = N+1`；审计 `generation.activated` | — |
 | 8 | 按受影响部件通知重载（下表） | 记入验证结果 |
-| 9 | 验证（下表），总时限取 `verify.total_timeout_seconds` | 回滚到第 N 代，审计 `generation.rolled_back`，变更转 `rolled_back` 并附失败项 |
+| 9 | 验证（下表），总时限取 `verify.total_timeout_seconds` | 回滚到第 N 代，审计 `generation.rolled_back`，变更转 `rolled_back` 并附失败项（被打断的应用在启动时回滚、包留给运维时，`reason` 为 `interrupted_apply`，见 T08-10 的接线） |
 | 10 | 变更转 `applied`；启动“观察期”，到时自动标记良好 | — |
 
 **重载通知**：
@@ -735,8 +736,15 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - npm、pip、cargo 按工具账户的 `PATH` 查找程序：它们本来就以该账户、在它的沙箱里、带它的环境运行，该账户能改的东西只影响它自己的家目录。dpkg-query 例外，用绝对路径：它的结果决定撤销时是否请 root 通道卸载，不能运行该账户可写目录里的程序（`PATH` 以 `~/.local/bin` 等开头）。
 - **`packages.present`**：`check_present(报告)` 对报告里计划的每个待装的包跑同一个查询，都必须“存在”，推迟到下次启动的 apt 安装除外（#225 re-review：通道关闭时加的 `[[apt]]` 否则会让验证失败、变更被回滚，“下次启动时生效”永远等不到）；查询失败或读不懂算不通过。只看在不在，不比对版本。查询都经执行器、离线（`purpose = query`）。
 - **真实执行器**：`ExecRunner::new(&ExecService, RunnerConfig { home, install_limits, quick_limits, apt_wall_seconds, egress })`，实现在本 crate 里（`andromeda-harness` 依赖 `andromeda-executor` 不成环）。apt 走 `ExecService::apt`；命令行走 `ExecService::start(ExecOrigin::Kernel, …)`，档位 `package-install`，工作目录为家目录，环境 `minimal`；安装用 `allowlist` 网络，卸载与查询不出网。
-- **接线（T08-8，#243）**：#243 的 `PackageStep` 在第 4 步调用 `apply_recorded`，把每次记录写进日志，在第 9 步验证失败时调用 `undo`，并保存 `owned_after` 的结果；`packages.present` 由 T08-9 接入验证表。#243 的 `PackageStep::run` 为此加一个记录回调。适配层（守护进程）只需在两边之间搬运序列化的 `ApplyReport`：#243 的 `undo(change, generation, run)` 把 `run` 读回 `ApplyReport`、核对计划的 `Approval`，再调用 `undo(报告, 执行者)`。
-- **启动时回退（§4.10）**：自动回退不经人批准，所以它不跑任何包步骤，也不卸包（T02：卸载一律要确认）。T12 §4.12 的 `andromeda-init --apply-apt` 可能已在回退之前为坏代际装上了新的 `[[apt]]` 包：回退后这些包留在系统上（多出来的包不影响 `packages.present`），它们记在坏代际的“已归 Andromeda 的 apt 包”里，回退保留这份集合，之后经批准的变更可以卸掉它们。
+- **接线（T08-8，#243）**：#243 的 `PackageStep` 在第 4 步调用 `apply_recorded`，把每次记录写进日志，在第 9 步验证失败时调用 `undo`，并保存 `owned_after` 的结果；`packages.present` 由 T08-9 接入验证表，`andromedad` 的端口经包步骤（`ExecPackages`，`PresentProbe`）对新增的包跑 `check_present`（#380 review；没有执行器时仍回答“未接线”）。#243 的 `PackageStep::run` 为此加一个记录回调。适配层（守护进程）只需在两边之间搬运序列化的 `ApplyReport`：#243 的 `undo(change, generation, run)` 把 `run` 读回 `ApplyReport`、核对计划的 `Approval`，再调用 `undo(报告, 执行者)`。
+- **andromedad 里的软件包步骤（[`packages.rs`](../../../crates/andromeda-daemon/src/packages.rs)，测试在 [`tests/packages.rs`](../../../crates/andromeda-daemon/tests/packages.rs)）**：`ExecPackages` 实现 `PackageStep`，生产 `Applier` 用它跑变更与回滚（`settle` 的回滚同一个步骤反向跑）。
+  - **跑**：按差异、工具账户的家目录与当前代际拥有的 apt 包建计划，在 T08-8 的阻塞线程上用运行时句柄驱动 `apply_recorded`，每次报告写进日志。没有失败时，把 `owned_after` 的结果随新代际记在 `kernel/packages/owned-apt.json`（`{v, generations}`，0600，原子写）；记不下就按失败处理，由 T08-8 撤销（不知道归谁的 apt 包以后永远不会卸）。没有记录的代际按"不拥有任何 apt 包"处理，apt 卸载因此留在系统上（安全的一侧）。
+  - **apt 通道**（T06 §4.4.3）：通道关闭、不可用、或出网代理没运行时，apt 步骤推迟到下次启动由 `andromeda-init --apply-apt` 安装，npm、pip、cargo 照常；通道被撤回时第一次 apt 步骤就失败。`Settle.apt_deferred` 取自这次运行自己的报告（`deferred` 里有 apt 步骤），不在运行之后再问一次通道（#380 review）。
+  - **推迟的 apt 包不归 Andromeda**（#380 review，与代码一致）：下次启动由 `andromeda-init --apply-apt` 装上的包不记进“已归 Andromeda 的 apt 包”（`init` 不写这份记录，推迟的包也不算本次新装的）。之后的变更去掉这一行时，只去掉清单里的这一行，包留在系统上，和不是 Andromeda 装的包一样；要卸由运维来做。下次启动也不删任何 apt 包。V11 的 `package_next_start` 警告这样告诉批准的人。由 `init` 记下归属、让之后的变更能卸掉它们，留到 v0.3。
+  - **出网代理**（T06-11）随模型网关运行（#400，`ExecConfig.egress`）。没有它时：V11 在提议时就拒绝 npm、pip、cargo 的安装（见 §V11）；包步骤自己也再挡一次（回滚等不经 V11 的路径），什么都不跑就失败并说明原因，不在中途以网络错误失败；卸载与查询不出网，照常；settle 的回滚要重装变更删掉的 npm、pip、cargo 包时也会失败，以 `Unrecovered` 收场（#380 review）。
+  - **撤销**：把运行读回 `ApplyReport`，核对计划的 `Approval` 是这个变更与代际的，再调 `undo`；返回不确定的与卸载失败的包，交给操作员。
+  - 限额：安装与 apt 每次 900 秒，卸载与查询 60 秒，输出 1 MiB，再受 T02 `[exec].max` 约束。
+- **启动时回退（§4.10）**：自动回退不经人批准，所以它不跑任何包步骤，也不卸包（T02：卸载一律要确认）。T12 §4.12 的 `andromeda-init --apply-apt` 可能已在回退之前为坏代际装上了新的 `[[apt]]` 包：回退后这些包留在系统上（多出来的包不影响 `packages.present`）。它们不记进“已归 Andromeda 的 apt 包”（见上文“推迟的 apt 包不归 Andromeda”），之后的变更也卸不掉，由运维处理（#380 review 改正了此前“之后经批准的变更可以卸掉它们”的说法）。
 - **审计**：撤销带正向变更的 `AptDiff`，`purpose: undo`（#225 NOTE；正向为 `apply`）。执行器只允许撤销卸掉该变更安装名单里列出的包（名称各一次、至少一个，操作必须是 `remove`）；它不知道应用实际装了什么，只卸本次新装的由 T08-10 的撤销负责，apt 也照常连带卸掉依赖它们的包（#289 review），两条审计记录的 `approval` 写成 `{change, generation, purpose: "undo"}`，不会再看起来像一次已批准的卸载（T06 §4.4.3）。
 
 **现状（T08-9）**：第 8、9 步的计划与检查的选择在 [`reload.rs`](../../../crates/andromeda-harness/src/reload.rs)（纯函数），执行在 `andromedad` 的 [`reload.rs`](../../../crates/andromeda-daemon/src/reload.rs)（经端口，T04-11）。
@@ -755,7 +763,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   测试：`tests/reload.rs`（harness：重载表逐类、只跑有关的检查、只改预算不探测路由、结果汇总与 golden、工具比较含只改模式）与 `andromeda-daemon` 的 `tests/reload.rs`
   （顺序、失败的重载、启动参数或 `[loop]` 变化重启 `lisa`、重启失败仍查健康、自检、共用期限、期限后的重载不启动）。
   T04-11 第二部分已接上内核这边：策略、监督器、`lisa`、调度器的端口与 `policy.load`、`service.ready`、`lisa.health`，以及 `andromedad` 的 `activation::settle`（填 `Activation`、跑第 8、9 步、写 `meta.json` 的 `verify`、通过才 `acknowledge`、失败则回滚并对回滚再验证）；
-  网关与工具的端口、`model.route`（#383）与 `tool.selftest`（经内核的执行器，T04 §4.6）已接上；面板、通道与 `packages.present` 的端口失败并写明缺什么。生产用的 `Applier` 调用 `settle` 的方式见 T04 §4.6 的现状。
+  网关与工具的端口、`model.route`（#383）与 `tool.selftest`（经内核的执行器，T04 §4.6）已接上，`packages.present` 经包步骤接上（#380）；面板与通道的端口失败并写明缺什么。生产用的 `Applier` 调用 `settle` 的方式见 T04 §4.6 的现状。
 
 **崩溃恢复**：守护进程启动时若发现未完成的 `apply.journal`，按日志把 LISA 域还原到 `current` 指向的代际；
 随后对两个域各做一次“对齐到清单”的检查。不变量是：**磁盘上受跟踪的内容始终等于 `current` 那一代的清单**。
@@ -776,7 +784,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - 格式见 [`tests/golden/apply_journal.json`](../../../crates/andromeda-harness/tests/golden/apply_journal.json)。
   - 切换成功后日志保留，直到调用方写完审计 `generation.activated` 并调用 `acknowledge`。这样切换后、审计前崩溃，启动时仍能补写审计。
 - **第 4 步**：经 `PackageStep` 接口调用 T08-10。
-  `PackageStep::run` 带一个记录回调：T08-10 的 `apply_recorded` 在第一次安装之前（带计划与安装前的查询结果）、每一次运行之前（这次运行记为 `running`）与之后调用它，本步骤把报告写进日志（#225 review、#243 re-review）。第 4 步中途崩溃时，日志里已有查询结果、已执行的步骤与正在执行的那一次，恢复照常撤销；记录写不进去，包步骤就在下一次运行之前停下。
+  `PackageStep::run` 带一个记录回调：T08-10 的 `apply_recorded` 在第一次安装之前（带计划与安装前的查询结果）、每一次运行之前（这次运行记为 `running`）与之后调用它，本步骤把报告写进日志（#225 review、#243 re-review）。第 4 步中途崩溃时，日志里已有查询结果、已执行的步骤与正在执行的那一次。启动第 8 步时执行器还没起来，撤销失败、日志保留；执行器打开后 `andromedad` 用真正的包步骤再恢复一次（`start_recovery::recover_packages`，#380 review）：撤销成功即清掉日志，失败或说不清的包审计为 `generation.rolled_back`（`reason: "interrupted_apply"`、`packages_left`）交给运维，再确认日志；每次启动一次，助手没连上时直接交给运维；记录写不进去，包步骤就在下一次运行之前停下。
   - `run(change, generation, diff, record)` 返回 T08-10 的报告（失败时带上已做部分的报告）。
   - `undo(change, generation, report)` 只卸掉这次新装的，返回它原样留给操作员的包：失败的那一次运行，或记录时正在执行的那一次（可能装了一半，T08-10 的 `uncertain`）。应用失败时它们写进失败原因。
   - T08-10 的执行是异步的，守护进程用阻塞调用桥接；整个应用期间持有存储锁，这是 §4.8 本来的要求。
