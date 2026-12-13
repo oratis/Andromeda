@@ -10,6 +10,7 @@ mod golden;
 mod mcp;
 mod messages;
 mod output;
+mod privs;
 mod shim;
 mod taskd;
 
@@ -126,6 +127,11 @@ enum Command {
     },
     /// Lift the emergency stop (asks for a confirmation code; `--yes` skips it).
     Resume,
+    /// What asks a person: list, show, approve or deny it (operator).
+    Approvals {
+        #[command(subcommand)]
+        command: cmd::approvals::ApprovalsCommand,
+    },
     /// Read the audit log: the newest records, or a filtered query.
     Audit {
         #[command(subcommand)]
@@ -619,6 +625,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Keys { command } => cmd::keys::run(&context, &command),
         Command::Services { command } => cmd::control::services(&context, &command),
         Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
+        Command::Approvals { command } => cmd::approvals::run(&context, &command),
         Command::Resume => cmd::control::resume(&context),
         Command::Audit { command } => cmd::audit::run(&context, &command),
         Command::Doctor(args) => cmd::doctor::run(&context, &args),
