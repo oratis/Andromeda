@@ -23,6 +23,12 @@
 //!   under the table's lock before anything is sent; output is dropped once
 //!   read; at most [`MAX_FINISHED`] finished processes are kept, and a
 //!   lookup prunes too. A call cancelled before `/v2/exec` sends nothing.
+//! - **Generation tools** (T09 §4.6, T09-7, [`harness_tool`]): a call runs
+//!   the `Execute` the gate builds from the tool's manifest
+//!   ([`ExecSupport::tool_action`]) the same way, through the same table, so
+//!   it shares the limits above; a tool that has not ended within the call
+//!   continues with `andromeda_exec_wait`. One that exits non-zero answers
+//!   `isError: true`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
@@ -53,8 +59,6 @@ pub const STDERR_RING: usize = 256 * 1024;
 pub const CALL_BUDGET: Duration = Duration::from_secs(45);
 const MAX_WAIT_SECONDS: u64 = 45;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
-/// The tool's name as the gate sees it (T09 §4.5.1).
-const GATE_NAME: &str = "mcp__andromeda__andromeda_exec";
 
 /// The `Execute` action of an `andromeda_exec` input, as the gate builds
 /// it; `Err` is the reason the input is refused.
@@ -62,24 +66,51 @@ pub type ExecAction = fn(&Value) -> Result<Action, String>;
 /// The body of `POST /v2/sessions/{id}/taint` the gate would send after
 /// allowing this input in `call`, if the input brings outside content.
 pub type ExecTaint = fn(&Value, CallId) -> Option<Value>;
+/// The `Execute` of a call of generation tool `name` (T09 §4.6) with this
+/// input, as the gate builds it; `Err` is the reason the input is refused.
+pub type ToolAction = fn(&str, &Value) -> Result<Action, String>;
+/// The taint body the gate would send after allowing a call of generation
+/// tool `name` with this input in `call` (its manifest's `taint_output`).
+pub type ToolTaint = fn(&str, &Value, CallId) -> Option<Value>;
 
 /// What the execution tools need from the binary.
 #[derive(Clone)]
 pub struct ExecSupport {
     pub action: ExecAction,
     pub taint: ExecTaint,
+    pub tool_action: ToolAction,
+    pub tool_taint: ToolTaint,
     pub table: Arc<ExecTable>,
 }
 
+fn no_tools(name: &str, _: &Value) -> Result<Action, String> {
+    Err(format!("this server runs no harness tool {name}"))
+}
+
+fn no_taint(_: &str, _: &Value, _: CallId) -> Option<Value> {
+    None
+}
+
 impl ExecSupport {
-    /// The binary's translations, with a new table.
+    /// The binary's translations, with a new table. Generation tools are
+    /// refused until [`ExecSupport::with_tools`].
     #[must_use]
     pub fn new(action: ExecAction, taint: ExecTaint) -> Self {
         Self {
             action,
             taint,
+            tool_action: no_tools,
+            tool_taint: no_taint,
             table: Arc::default(),
         }
+    }
+
+    /// The binary's translation of generation tools' calls.
+    #[must_use]
+    pub fn with_tools(mut self, action: ToolAction, taint: ToolTaint) -> Self {
+        self.tool_action = action;
+        self.tool_taint = taint;
+        self
     }
 }
 
@@ -721,8 +752,13 @@ fn summary(input: &Value) -> String {
             .unwrap_or("")
             .to_owned(),
     };
-    format!("andromeda_exec: {command}")
-        .chars()
+    one_line(&format!("andromeda_exec: {command}"))
+}
+
+/// An approval's summary line: at most 200 characters, without controls,
+/// line separators or bidirectional overrides.
+fn one_line(text: &str) -> String {
+    text.chars()
         .map(|c| {
             // Controls, line separators and the bidirectional overrides
             // that could make an approval read as another command (#227
@@ -751,7 +787,7 @@ fn summary(input: &Value) -> String {
 /// does; a taint that cannot be recorded stops the call.
 fn authorize(
     context: &CallContext<'_>,
-    support: &ExecSupport,
+    launch: &Launch<'_>,
     session: SessionId,
     call: CallId,
     action: &Action,
@@ -759,9 +795,9 @@ fn authorize(
 ) -> Result<(), ToolError> {
     let request = CallRequest {
         call,
-        tool: GATE_NAME.to_owned(),
+        tool: format!("mcp__andromeda__{}", launch.tool),
         actions: vec![action.clone()],
-        summary: summary(input),
+        summary: launch.summary.clone(),
         input_digest: crate::input_digest(input),
     };
     let body = serde_json::to_value(&request)
@@ -782,7 +818,7 @@ fn authorize(
         })?;
     match decision.effect {
         Effect::Allow => {
-            if let Some(taint) = (support.taint)(input, call) {
+            if let Some(taint) = (launch.taint)(call) {
                 context.request(
                     Method::Post,
                     &format!("/v2/sessions/{session}/taint"),
@@ -800,7 +836,8 @@ fn authorize(
                 "approval_required",
                 format!(
                     "this command needs a human's confirmation: approval {approval}. Once it is \
-                     approved, call andromeda_exec again with the same input"
+                     approved, call {} again with the same input",
+                    launch.tool
                 ),
             );
             error.details = Some(json!({"approval": approval}));
@@ -840,6 +877,45 @@ fn start(context: &CallContext<'_>, input: &Value) -> Result<Value, ToolError> {
     let object = check_exec(input)?;
     let wait = wait_seconds(object)?;
     let support = support(context)?;
+    let (id, entry) = launch(
+        context,
+        support,
+        input,
+        &Launch {
+            tool: "andromeda_exec",
+            action: &|| (support.action)(input).map_err(ToolError::arguments),
+            summary: summary(input),
+            taint: &|call| (support.taint)(input, call),
+        },
+    )?;
+    Ok(answer(
+        context,
+        "andromeda_exec",
+        &id,
+        &entry,
+        budgeted(wait, began.elapsed()),
+    ))
+}
+
+/// How a call starts its process: which tool (its name in this server), the
+/// gate's action for the input, the approval's summary, and the taint the
+/// gate records after allowing it.
+struct Launch<'a> {
+    tool: &'static str,
+    action: &'a dyn Fn() -> Result<Action, ToolError>,
+    summary: String,
+    taint: &'a dyn Fn(CallId) -> Option<Value>,
+}
+
+/// Reserves a place, resolves the session (claiming the hook's call, or
+/// authorizing it here, T09 §4.3), and opens `/v2/exec` with the gate's
+/// action; the process is then in the table, its stream read on a thread.
+fn launch(
+    context: &CallContext<'_>,
+    support: &ExecSupport,
+    input: &Value,
+    launch: &Launch<'_>,
+) -> Result<(String, Arc<Entry>), ToolError> {
     support.table.prune();
     let place = support.table.reserve().ok_or_else(|| {
         ToolError::new(
@@ -847,12 +923,12 @@ fn start(context: &CallContext<'_>, input: &Value) -> Result<Value, ToolError> {
             format!("{MAX_RUNNING} processes started by this server are still running"),
         )
     })?;
-    let action = (support.action)(input).map_err(ToolError::arguments)?;
-    let (session, call, own) = match context.resolve_session("andromeda_exec", input)? {
+    let action = (launch.action)()?;
+    let (session, call, own) = match context.resolve_session(launch.tool, input)? {
         Resolution::Claimed { session, call } => (session, call, false),
         Resolution::Configured { session } => {
             let call = context.call_for(session, input);
-            authorize(context, support, session, call, &action, input)?;
+            authorize(context, launch, session, call, &action, input)?;
             (session, call, true)
         }
     };
@@ -890,13 +966,66 @@ fn start(context: &CallContext<'_>, input: &Value) -> Result<Value, ToolError> {
     entry.apply(&first);
     place.fill(id.clone(), Arc::clone(&entry));
     read_on(frames, &entry);
-    Ok(answer(
+    Ok((id, entry))
+}
+
+/// A generation tool for `Config.tools` (T09 §4.6): `name` and
+/// `description` as `tools/list` shows them, `input_schema` its manifest's.
+#[must_use]
+pub fn harness_tool(name: &'static str, description: &'static str, input_schema: Value) -> Tool {
+    Tool {
+        name,
+        description,
+        input_schema,
+        read_only: false,
+        handler: harness_call,
+    }
+}
+
+fn harness_call(context: &CallContext<'_>, input: &Value) -> Value {
+    run_harness(context, input).unwrap_or_else(|error| failure(context, &error))
+}
+
+/// A call of generation tool `context.tool`: the gate's action for it, run
+/// as `andromeda_exec` runs one, answered within the call's 45 s. A tool
+/// that exited with anything but 0 (a signal, a limit, an interrupted
+/// stream included) answers `isError: true` (T09 §4.6).
+fn run_harness(context: &CallContext<'_>, input: &Value) -> Result<Value, ToolError> {
+    let began = Instant::now();
+    let tool = context.tool;
+    let support = support(context)?;
+    let shown = andromeda_core::encoding::canonical_json::to_string(input);
+    let (id, entry) = launch(
         context,
-        "andromeda_exec",
+        support,
+        input,
+        &Launch {
+            tool,
+            action: &|| (support.tool_action)(tool, input).map_err(ToolError::arguments),
+            summary: one_line(&format!("{tool}: {shown}")),
+            taint: &|call| (support.tool_taint)(tool, input, call),
+        },
+    )?;
+    let mut result = answer(
+        context,
+        tool,
         &id,
         &entry,
-        budgeted(wait, began.elapsed()),
-    ))
+        budgeted(CALL_BUDGET, began.elapsed()),
+    );
+    let failed = {
+        let run = entry.run();
+        run.finished_at.is_some()
+            && run
+                .exit
+                .as_ref()
+                .and_then(|exit| exit["exit_code"].as_i64())
+                != Some(0)
+    };
+    if failed {
+        result["isError"] = Value::Bool(true);
+    }
+    Ok(result)
 }
 
 /// The wait left of `wait` when the call began `elapsed` ago: a call

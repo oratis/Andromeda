@@ -18,6 +18,12 @@ andromeda-env.workspace = true
 # HTTP or async dependency (serde_json, andromeda-core, sha2), so the CLI
 # gains none (tests/ci/check-cli-deps.sh).
 andromeda-mcp.workspace = true
+# The generation's tools as LISA calls them (T09 §4.6, T09-7): the gate and
+# `mcp serve` build a tool's call with the one function,
+# `andromeda_harness::tool_call`. Adds andromeda-executor, andromeda-lisa,
+# bytes and similar to the tree; no HTTP client or runtime
+# (tests/ci/check-cli-deps.sh).
+andromeda-harness.workspace = true
 andromeda-policy.workspace = true
 andromeda-runtime.workspace = true
 chrono.workspace = true

@@ -29,6 +29,9 @@ pub struct CallContext<'a> {
     pub protocol: &'static str,
     /// Set when the client cancelled the call; long-running tools poll it.
     pub cancelled: &'a AtomicBool,
+    /// The name of the tool called: one handler serves every generation
+    /// tool (T09 §4.6). Empty in tests that build a context by hand.
+    pub tool: &'static str,
     /// Calls remembered per input, shared by every call of this server.
     calls: &'a CallTable,
     /// The same interface, owned, for a request that may outlive the call
@@ -54,9 +57,17 @@ impl<'a> CallContext<'a> {
             config,
             protocol,
             cancelled,
+            tool: "",
             calls,
             owned: None,
         }
+    }
+
+    /// Names the tool the context calls.
+    #[must_use]
+    pub(crate) fn naming(mut self, tool: &'static str) -> Self {
+        self.tool = tool;
+        self
     }
 
     /// Gives the context an owned handle on its interface, for
@@ -725,7 +736,8 @@ fn call(shared: &mut Shared, protocol: &'static str, id: &Value, params: &Value)
         .spawn(move || {
             let _entry = entry;
             let context = CallContext::new(api.as_ref(), &config, protocol, &flag, &calls)
-                .owning(Arc::clone(&api));
+                .owning(Arc::clone(&api))
+                .naming(tool.name);
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Every tool, whatever it does, runs only as the harness.
                 match harness.verify(&context) {

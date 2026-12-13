@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::exec::ExecSupport;
-use crate::{ApiError, Config, ControlApi, Method, serve, tools};
+use crate::{ApiError, CallContext, Config, ControlApi, Method, Tool, serve, tools};
 
 /// A daemon that knows the caller as `.0` and answers `/v2/posture`.
 struct Daemon(&'static str);
@@ -98,6 +98,17 @@ impl std::io::Read for UntilAnswered {
 /// (ids from 2), from `serve` as `mcp serve` configures it, with the caller
 /// known as `principal`.
 fn exchange(principal: &'static str, protocol: &str, requests: &[Value]) -> Vec<String> {
+    exchange_with(principal, protocol, requests, Vec::new())
+}
+
+/// [`exchange`] with `extra` tools after T09's own, as `mcp serve` adds the
+/// generation's.
+fn exchange_with(
+    principal: &'static str,
+    protocol: &str,
+    requests: &[Value],
+    extra: Vec<Tool>,
+) -> Vec<String> {
     let mut input = format!(
         "{}\n",
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -116,7 +127,7 @@ fn exchange(principal: &'static str, protocol: &str, requests: &[Value]) -> Vec<
         version: "0.2.0".to_owned(),
         session: None,
         tokens: vec!["agw_secret_token_value_000000".to_owned()],
-        tools: tools(),
+        tools: tools().into_iter().chain(extra).collect(),
         exec: Some(ExecSupport::new(
             |_| Err("not in this test".to_owned()),
             |_, _| None,
@@ -168,6 +179,45 @@ fn results_through_serve_are_locked() {
         );
     }
     crate::golden::assert_golden("served-results.txt", &rendered);
+}
+
+/// T09 §4.6: a generation tool is listed after T09's own, with its
+/// description and schema and not read-only; a call reaches its handler
+/// with the tool's name in the context, so one handler serves them all.
+#[test]
+fn generation_tools_are_listed_and_called_by_name() {
+    fn echo(context: &CallContext<'_>, _: &Value) -> Value {
+        json!({"content": [{"type": "text", "text": context.tool}], "isError": false})
+    }
+    let schema = json!({"type": "object", "properties": {"path": {"type": "string"}}});
+    let mut named = crate::exec::harness_tool("summarize_inbox", "[harness tool] x", json!({}));
+    named.handler = echo;
+    let answers = exchange_with(
+        "harness",
+        "2025-06-18",
+        &[
+            json!({"method": "tools/list"}),
+            json!({"method": "tools/call", "params": {"name": "summarize_inbox", "arguments": {}}}),
+        ],
+        vec![
+            crate::exec::harness_tool("repo_digest", "[harness tool] a digest", schema.clone()),
+            named,
+        ],
+    );
+    let listed: Value = serde_json::from_str(&answers[0]).unwrap();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let digest = &tools[tools.len() - 2];
+    assert_eq!(digest["name"], "repo_digest");
+    assert_eq!(digest["description"], "[harness tool] a digest");
+    assert_eq!(digest["inputSchema"], schema);
+    assert_eq!(digest["annotations"]["readOnlyHint"], false);
+    assert!(
+        tools[..tools.len() - 2]
+            .iter()
+            .all(|tool| tool["name"].as_str().unwrap().starts_with("andromeda_"))
+    );
+    let called: Value = serde_json::from_str(&answers[1]).unwrap();
+    assert_eq!(called["result"]["content"][0]["text"], "summarize_inbox");
 }
 
 /// T09 §6: the whole `tools/list` answer, descriptions and schemas

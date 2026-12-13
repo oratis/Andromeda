@@ -414,6 +414,23 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 - 输出：stdout 作为文本（外置围栏）；非零退出码 → `isError: true`，附 stderr 末尾 4 KiB。**图像到不了模型**：LISA 把 MCP 的图像内容换成 `[image]`（§3），
   T13 的 `desktop_screenshot` 在 L10 落地前只能把 PNG 写进 `/workspace/.andromeda/screens/` 并返回路径。
 
+**现状（T09-7）**：gate 与 `andromeda mcp serve` 用同一个函数 [`andromeda_harness::tool_call`](../../../crates/andromeda-harness/src/tool_call.rs) 经 `harness` 链接读当前代际的工具。与上文不同或补充之处：
+- **输入是最后一个参数**，不是 stdin：T06 的 `/v2/exec` 在 v0.2 只收 `stdin: "none"`（T06 §4.12.6）。`args` = `entry.argv[1..]` 加调用参数的规范 JSON（`canonical_json`，与 `input_digest` 同一函数），
+  至多 64 KiB（动作的参数总共 128 KiB）。输入因此在策略判定的动作里，审批也看得到；工具作者从 `argv` 的最后一项读输入（T08 §4.3）。
+- **程序路径**是 `$ANDROMEDA_HOME/harness/tools/<name>/<argv[0]>` 按字面规范化（去掉 `./`，不解析链接），正是 T02-15 的工具授权写的那条路径（T02 §4.5，#386）；执行器对绝对程序原样 `execve`。
+  `write_roots` 取 `requires.files` 中 `write` 与 `read_write` 的根（与 `tool.selftest` 相同），`${workspace}` 替换为工作区。
+- **gate**（`translate.rs`）：`mcp__andromeda__<name>` 不是 §4.5.1 的工具时，先看当前代际有没有这个工具：有就译成它的 `Execute`；清单不合格或输入过大则本地拒绝（`invalid_tool_input`），
+  不再当作别的服务器的调用；没有这个工具才照旧是 `ExternalCall{mcp.andromeda, …}`。污点按清单的 `taint_output`（没有就不打）；读不出清单或不是代际工具时照旧按 `unknown` 打（T11 §4.10）。
+- **列出**：`mcp serve` 启动时读一次，排在 §4.5.1 的工具之后，`readOnlyHint: false`；跳过的条目各记一行 stderr。
+- **调用**与 `andromeda_exec` 走同一条路（同一张执行表、同样至多 8 个、认领或自授权、取消发 TERM）：认领 `mcp__andromeda__<name>`，`/v2/exec` 的动作是 gate 的翻译（`ExecSupport::with_tools`）；
+  自授权时 `summary` 为 `<name>: <规范 JSON>`（一行、≤ 200 字符，去掉双向覆盖字符），批准后先按清单的 `taint_output` 打污点再执行。
+- **输出**是 `andromeda_exec` 的形状（`exec_id`、`state`、`exit_code`、外置的 `stdout`、`stderr`……），不是只有 stdout：45 秒内没结束的工具可以用 `andromeda_exec_wait` 接着等。
+  已结束且退出码不是 0（含被信号杀死、超限、流中断）→ `isError: true`；stderr 按 `andromeda_exec` 的上限保留开头和结尾，不是只留末尾 4 KiB。
+- 测试：`andromeda-harness` 的 `tests/tool_call.rs`（动作即清单、哪些工具算、列出与 schema 的规则）；gate 的 `a_generation_tool_runs_its_manifest`、`a_generation_tool_taints_as_its_manifest_declares`；
+  本 crate 的 `a_harness_tool_runs_the_gates_action_and_fails_unless_it_exits_zero`、`a_harness_tool_authorizes_itself_with_its_own_name_and_taint`、`a_harness_tool_the_gate_does_not_know_runs_nothing`、
+  `generation_tools_are_listed_and_called_by_name`；CLI 的 `the_generations_tools_are_offered`。
+- 尚未：真守护进程上的端到端（变更加一个工具、生效、LISA 调用它），等 `/v2/changes/{id}/apply` 的端到端测试（#378 合入后）。
+
 ### 4.7 永不暴露
 
 | 内容 | 怎么保证 |
@@ -585,7 +602,7 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
     - 每个工具成功的 `TEXT`；
     - 出错：`generation_conflict`、`approval_digest_mismatch`、对未批准变更的 `approval_required`、`ring0_immutable`、带发现项的 `invalid_change`、撤回的 `forbidden` 与 `revision_conflict`（有了自己的提示，不再说“不可用”），以及提出与回滚的 `session_unresolved`。
     `approval_required` 的提示在两个查询工具都提供时分别指明各自的用途。CLI 的 `tests/mcp.rs` 跟着列出新工具；`client` 的单元测试覆盖 `send_within`。
-  - 尚未：T09-7（代际里声明的工具经 MCP 暴露）。`andromedad` 还没有接上 `/v2/harness`、`/v2/changes`、`/v2/generations`，对真守护进程这些工具今天得到 404。
+  - T09-7（代际里声明的工具经 MCP 暴露）见 §4.6 的现状。`andromedad` 还没有接上 `/v2/harness`、`/v2/changes`、`/v2/generations`，对真守护进程这些工具今天得到 404。
 
 ## 7. 工作分解
 

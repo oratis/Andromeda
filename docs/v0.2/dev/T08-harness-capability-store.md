@@ -190,6 +190,8 @@ timeout_seconds = 10
 `requires.secrets` 里的名称符合 `SecretName`（密钥不存在只给警告，不拒绝）；`${workspace}` 是唯一允许的变量。
 
 工具被调用时，信任内核按 `requires` 生成授权、按 `limits` 生成约束。工具自己在运行时拿不到清单之外的东西。
+**输入**：LISA 调用 `expose_to_harness` 的命令工具时，参数对象的规范 JSON 作为最后一个参数传入，排在 `entry.argv[1..]` 之后（v0.2 的执行接口不转发 stdin，T09 §4.6 现状），至多 64 KiB；
+工作目录是工作区，环境是最小环境。以上例：`repo-digest --json '{"path":"/workspace/app"}'`。`selftest.argv` 原样运行，不带输入。
 
 #### `packages.toml`
 
