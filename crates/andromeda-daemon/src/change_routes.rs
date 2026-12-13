@@ -109,6 +109,15 @@ pub struct KernelJudge {
 /// (`ReasonCode::ToolProgramExposed`, an approval detail).
 pub const TOOL_PROGRAM_EXPOSED: &str = andromeda_policy::ReasonCode::ToolProgramExposed.as_str();
 
+/// The scope of a tool's hosts, as the person approving must read it
+/// (#402 review): per-tool host scoping is cooperative against other code
+/// running in the same account, a v0.2.0 residual (T06 §4.9.3). Added to a
+/// tool's `tool_program_exposed` message when its `requires.network` is not
+/// empty; a tool change never carries `adds_egress` as a reason (every
+/// `tools/` path is executable content, row 7), so this is its only text.
+pub const SHARED_ACCOUNT_HOSTS: &str =
+    "other code running in the session's account may also be able to reach these hosts";
+
 /// T02 §4.5's approval detail (#386): one reason per tool whose files the
 /// proposal puts anything under (`tools/<name>/…`) when the resulting tool
 /// (the base generation's, with the proposal's `tool.toml` if it puts one)
@@ -188,15 +197,25 @@ pub fn tool_program_reasons(
                 })?
             }
         };
-        let Some(program) = tool.and_then(|t| exposed_program(layout, name, &t)) else {
+        let Some(tool) = tool else { continue };
+        let Some(program) = exposed_program(layout, name, &tool) else {
             continue;
         };
         let program = program
             .to_str()
             .ok_or_else(|| format!("tools/{name}: the program path is not UTF-8"))?;
-        reasons.push(reason(TOOL_PROGRAM_EXPOSED, format!(
+        let base = format!(
             "harness sessions will be able to run {program} (a generation tool, T02 §4.5), even where the session's Exec template restricts programs"
-        )));
+        );
+        let message = if tool.requires.network.is_empty() {
+            base
+        } else {
+            format!(
+                "{base}; its runs reach {} (requires.network), and {SHARED_ACCOUNT_HOSTS}",
+                tool.requires.network.join(", ")
+            )
+        };
+        reasons.push(reason(TOOL_PROGRAM_EXPOSED, message));
     }
     Ok(reasons)
 }

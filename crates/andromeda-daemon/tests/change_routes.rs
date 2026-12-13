@@ -1268,6 +1268,91 @@ async fn a_tool_change_names_the_program_sessions_may_run() {
     k.booted.stop("test").await;
 }
 
+/// #402 review: per-tool host scoping is cooperative against other code in
+/// the same account (a v0.2.0 residual), so the person approving reads the
+/// real scope: a tool whose `requires.network` names hosts has them, and
+/// the clause, in its `tool_program_exposed` message (decision and
+/// preview); one without hosts has neither. A tool change carries no
+/// `adds_egress` reason (it is executable content), so there is no other
+/// text to add the clause to.
+#[tokio::test]
+async fn a_tool_with_hosts_states_their_shared_scope() {
+    use andromeda_daemon::change_routes::SHARED_ACCOUNT_HOSTS;
+    let k = kernel!();
+    let tools = k.booted.paths.harness_view().join("tools");
+    let with_hosts = format!(
+        "{}[requires]\nnetwork = [\"api.example.com\", \".cdn.example.com\"]\n",
+        tool_toml("fetch", "command", "./bin/run", true)
+    );
+    let mut changes = Vec::new();
+    for ops in [
+        vec![
+            put("tools/fetch/tool.toml", &with_hosts),
+            put_program("tools/fetch/bin/run"),
+        ],
+        vec![
+            put(
+                "tools/notes/tool.toml",
+                &tool_toml("notes", "command", "./bin/run", true),
+            ),
+            put_program("tools/notes/bin/run"),
+        ],
+    ] {
+        let (status, body) = k.submit(k.operator(), &k.body(None, &ops)).await;
+        assert_eq!(status, 201, "{body}");
+        changes.push(body["change"].clone());
+    }
+    let scoped = format!(
+        "{}; its runs reach api.example.com, .cdn.example.com (requires.network), and {SHARED_ACCOUNT_HOSTS}",
+        exposed_message(&tools.join("fetch/bin/run"))
+    );
+    assert_eq!(exposed_programs(&changes[0]), std::slice::from_ref(&scoped));
+    assert_eq!(
+        SHARED_ACCOUNT_HOSTS,
+        "other code running in the session's account may also be able to reach these hosts",
+        "the coordinator's wording"
+    );
+    assert_eq!(
+        exposed_programs(&changes[1]),
+        [exposed_message(&tools.join("notes/bin/run"))],
+        "no hosts, no clause"
+    );
+    for change in &changes {
+        assert!(
+            !change["decision"]["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["code"] == "adds_egress"),
+            "{change}"
+        );
+    }
+    assert_eq!(
+        changes[0]["classification"]["adds_egress"],
+        json!([".cdn.example.com", "api.example.com"]),
+        "{}",
+        changes[0]
+    );
+    let id = changes[0]["id"].as_str().unwrap();
+    let (_, preview) = call(
+        &k.router,
+        k.operator(),
+        "POST",
+        &format!("/v2/changes/{id}/preview"),
+        "",
+    )
+    .await;
+    assert!(
+        preview["why"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "tool_program_exposed" && r["message"] == scoped.as_str()),
+        "{preview}"
+    );
+    k.booted.stop("test").await;
+}
+
 /// The `tool_program_exposed` message for `program`.
 fn exposed_message(program: &std::path::Path) -> String {
     format!(
@@ -1332,6 +1417,45 @@ async fn a_denied_tool_change_records_its_own_code() {
     assert_eq!(change["decision"]["effect"], "deny");
     assert_eq!(change["result"]["code"], "mode_read_only", "{body}");
     assert_eq!(exposed_programs(change), Vec::<String>::new());
+    k.booted.stop("test").await;
+}
+
+/// #386 round 6: a tool change the approval broker refuses to ask about
+/// (here too many approvals waiting: `max_pending_approvals = 1`, one
+/// change already waiting) is rejected with the broker's code as its
+/// result, and its reasons carry no `tool_program_exposed`: there is no
+/// person approving it (T02 §4.5), as for a change T02 denies.
+#[tokio::test]
+async fn a_refused_tool_change_carries_no_approval_detail() {
+    let Some(f) = Fixture::new() else {
+        return;
+    };
+    pin_posture(&f);
+    let mut config = std::fs::read_to_string(&f.config).unwrap();
+    config.push_str("[limits]\nmax_pending_approvals = 1\n");
+    std::fs::write(&f.config, config).unwrap();
+    let booted = f.boot().await.unwrap();
+    let router = booted.control_router();
+    let k = Kernel { f, booted, router };
+    let (status, body) = k
+        .submit(k.operator(), &k.body(None, &[put(SERVICE, WEB)]))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["change"]["state"], "awaiting_approval", "{body}");
+    let ops = [
+        put(
+            "tools/notes/tool.toml",
+            &tool_toml("notes", "command", "./bin/run", true),
+        ),
+        put_program("tools/notes/bin/run"),
+    ];
+    let (status, body) = k.submit(k.operator(), &k.body(None, &ops)).await;
+    assert_eq!(status, 201, "{body}");
+    let change = &body["change"];
+    assert_eq!(change["state"], "rejected", "{body}");
+    assert_eq!(change["decision"]["effect"], "ask");
+    assert_eq!(change["result"]["code"], "too_many_pending", "{body}");
+    assert_eq!(exposed_programs(change), Vec::<String>::new(), "{body}");
     k.booted.stop("test").await;
 }
 
