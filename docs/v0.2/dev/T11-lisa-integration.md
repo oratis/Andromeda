@@ -908,8 +908,10 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
   - 握手：LISA 以客户端名 `lisa` 询问，服务器按 `negotiate` 应答它讲的版本，LISA 接受，并在别的消息之前发 `notifications/initialized`，服务器连上；
   - 工具：每个列出的工具都成为 `mcp__andromeda__<名>`，在模型服务商的 `^[a-zA-Z0-9_-]{1,64}$` 之内，描述前缀 `[mcp:andromeda]`，输入 schema 与 annotations 不变；
   - 结果（F7）：工具的文本原样、不加围栏地到达 LISA；拒绝（`isError`）以原文抛出，所以 `[andromeda:<码>]` 按服务器写的样子到达模型。
-  - 现状：固定的 LISA 带的 MCP SDK 1.32.2 询问 `2025-11-25`；服务器不讲这个版本，按 `negotiate` 应答最新的 `2025-06-18`，SDK 仍支持它，所以能连上。SDK 不再接受 `2025-06-18` 与 `2025-03-26` 时，这项检查会以 SDK 的原话失败（“Server's protocol version is not supported”）。
+  - 现状：固定的 LISA 带的 MCP SDK 1.32.2 询问 `2025-11-25`；服务器不讲这个版本，按 `negotiate` 应答最新的 `2025-06-18`，SDK 仍支持它，所以能连上。SDK 一旦不再接受 `2025-06-18`（服务器对它不讲的版本总是答这一个），这项检查就以 SDK 的原话失败（“Server's protocol version is not supported”）。
     改名工具、给本地服务器的结果加围栏，在 LISA 副本上也都已核对确实失败。
+  - 回放不覆盖的：真实的 `mcp serve` 进程本身——它的令牌与环境（`tokens_never_leave_the_server`、CLI 的 `tests/mcp.rs` 里缺 `LISA_WEB_TOKEN` 时的警告）、到 andromedad 的 socket（`tests/mcp.rs` 以真实二进制走管道与 `--socket`）、
+    `whoami` 的主体（`a_harness_connection_asks_whoami_once`、`served-results.txt` 里 operator 得到 `principal_mismatch`）、会话认领（`session.rs` 的 `a_claimed_call_is_used_as_is` 等）。这些在 andromeda-mcp 与 andromeda-cli 的测试里，不在这项检查里；逐个调用每个工具也不在（T09 §6，待补）。
 - **模型变量**（F24、F25，T05 §4.5.2–§4.5.4；[`models.mjs`](../../../integrations/lisa/conformance/upgrade/models.mjs)，`lisa-compat` 在 MCP 检查之后跑它）：环境取网关的 golden [`lisa_model_env.json`](../../../crates/andromeda-gateway/golden/lisa_model_env.json)——`set` 的每个变量（基址指向本地的模拟网关、令牌是测试值），`unset` 的一个都不留。
   - 两档（F24）：LISA 的 `resolveRoute` 把 chat、plan、execute 交给 `LISA_MODEL`，把 triage、classify、summarize、watch 交给按原样采用的 `LISA_MODEL_SMALL`（`source = configured`，不是自动选的小模型、也不是退回 strong 档），网关给出的每一族名字都核对（`claude-*`、`gemini-*`、`gpt-*`/`o3`、`@<服务商>/<模型>`）。
   - 名字去哪里（T05 §4.5.3、F25）：每种名字经 LISA 自己的 provider 发一次请求，模拟网关记下路径、凭据头与请求里的模型：`claude-*` → `/anthropic/v1/messages`，`x-api-key`；`gemini-*` → `/gemini/v1beta/models/<模型>:streamGenerateContent?alt=sse`，`x-goog-api-key`；

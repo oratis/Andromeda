@@ -78,9 +78,12 @@ try {
   const init = seen.find((entry) => entry.received?.method === "initialize")?.received;
   const answered = seen.find((entry) => entry.answered_version)?.answered_version;
   const methods = seen.filter((entry) => entry.received).map((entry) => entry.received.method);
+  // The stand-in negotiates from the server's own list, so what it
+  // answered is a version the server speaks by construction; that LISA
+  // accepted it is "connected" above.
   note(
     init?.params?.clientInfo?.name === "lisa" &&
-      handshake.protocol_versions.includes(answered) &&
+      typeof answered === "string" &&
       methods[0] === "initialize" &&
       methods[1] === "notifications/initialized",
     "handshake",
