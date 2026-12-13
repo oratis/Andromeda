@@ -32,8 +32,9 @@
 //! After step 8, before step 9, the safe-mode marker is read (T04-12):
 //! [`Booted::held`] is what step 13 must not start, and after a rollback
 //! it made, step 13 calls `SafeMode::lisa_ready` once LISA is ready. The
-//! executor service over the helper (T06-10) is not a step of its own:
-//! `/v2/exec` answers `sandbox_unavailable` until it is wired.
+//! executor service over the helper (T06-10, [`crate::executor`]) is not
+//! a step of its own: it opens right after step 7, over its helper link,
+//! and serves `/v2/exec` and the kernel's own runs.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -189,10 +190,19 @@ pub struct Booted {
     pub supervisor: Option<Arc<crate::supervisor::Supervisor>>,
     /// The generation active at this start (step 8).
     pub generation: GenerationId,
-    /// The executor service (T06), once boot step 7 has connected the
-    /// helper. `None` until then: `/v2/exec` answers 503
-    /// `sandbox_unavailable`.
+    /// The executor service (T06-10, [`crate::executor`]) over step 7's
+    /// helper link, opened after step 7 whether or not the helper is
+    /// connected: without one every run is 503 `sandbox_unavailable`.
+    /// `None` only when it could not open (logged); `/v2/exec` then
+    /// answers the same.
     pub exec: Option<Arc<dyn crate::exec::ExecPort>>,
+    /// The same service, for the kernel's own runs (T08's package step and
+    /// `packages.present`, through `andromeda_harness`'s `ExecRunner`).
+    pub executor: Option<Arc<andromeda_executor::ExecService>>,
+    /// The watcher that ends executions when a personal mount appears
+    /// (`executor::kill_on_new_mounts`, T06 §4.14), with the executor: it
+    /// runs as long as the posture's sender does.
+    pub mount_watch: Option<tokio::task::JoinHandle<()>>,
     /// Step 7: the posture in force (T07), behind `GET /v2/posture`, and
     /// kept current while serving.
     pub posture: Arc<crate::posture::PostureState>,
@@ -433,6 +443,34 @@ async fn boot_locked(
         posture_step(paths, &config, &resolved, &context, &storage, now).await,
     )
     .await?;
+    let helper = crate::posture::HelperLink::new(helper);
+    // The executor service over the link (T06-10): it serves `/v2/exec`
+    // and the kernel's own runs whether or not the helper is connected yet
+    // (without one, every run is `sandbox_unavailable`). One that cannot
+    // open leaves executions refused, not the kernel down.
+    let (exec, mount_watch) = match crate::executor::open(crate::executor::Parts {
+        paths,
+        config: &config,
+        accounts: &resolved,
+        context: Arc::clone(&context),
+        sessions: session_service.clone(),
+        audit: storage.audit.clone(),
+        helper: helper.clone(),
+    })
+    .await
+    {
+        Ok(service) => {
+            let service = Arc::new(service);
+            // Runs as long as the posture does (the daemon's life).
+            let watch =
+                crate::executor::kill_on_new_mounts(posture.changes(), Arc::clone(&service));
+            (Some(service), Some(watch))
+        }
+        Err(error) => {
+            tracing::error!(%error, "the executor service could not open: executions are refused");
+            (None, None)
+        }
+    };
     Ok(Booted {
         paths: paths.clone(),
         config,
@@ -474,9 +512,13 @@ async fn boot_locked(
         hidden_at_spawn: Arc::default(),
         supervisor: None,
         generation,
-        exec: None,
+        exec: exec
+            .clone()
+            .map(|service| service as Arc<dyn crate::exec::ExecPort>),
+        executor: exec,
+        mount_watch,
         posture,
-        helper: crate::posture::HelperLink::new(helper),
+        helper,
         _lock: lock,
     })
 }
@@ -957,7 +999,7 @@ fn remove_key_leftovers(kernel: &Path) -> std::io::Result<()> {
 
 /// Create `path` and every missing parent with exactly `mode` (the umask
 /// is 0077, which would make missing parents 0700).
-fn create_dirs(path: &Path, mode: u32) -> std::io::Result<()> {
+pub(crate) fn create_dirs(path: &Path, mode: u32) -> std::io::Result<()> {
     let missing: Vec<&Path> = path.ancestors().take_while(|p| !p.exists()).collect();
     for dir in missing.into_iter().rev() {
         create_dir(dir, mode)?;
@@ -1561,6 +1603,9 @@ struct HealthState {
     writer: Writer,
     volume_schema: u32,
     safe_mode: crate::safe_mode::SafeMode,
+    /// Whether the executor service opened (T06-10): one that did not is
+    /// its own reason in the health body (#349 review).
+    executor_open: bool,
 }
 
 /// The posture in force as `GET /v2/health` summarizes it (F06 §3.2).
@@ -1591,9 +1636,16 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
     } else if safe_mode.active {
         "safe_mode"
     } else {
-        // The executor service is not wired yet (T06-10): commands cannot
-        // run whatever the posture says, so never "ok".
-        "degraded"
+        // At most `degraded` while a startup step is not run
+        // (`PENDING_STEPS`, also listed in `daemon.started`) or the
+        // executor service did not open (#349 review).
+        #[allow(clippy::const_is_empty)] // empty once every step runs
+        let pending = !PENDING_STEPS.is_empty();
+        if pending || !s.executor_open {
+            "degraded"
+        } else {
+            "ok"
+        }
     };
     let tail = s
         .writer
@@ -1615,6 +1667,7 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
         "generation": null,
         "approvals": null,
         "posture": posture_summary(&s.context),
+        "executor": {"open": s.executor_open},
         "audit": {"tail_seq": tail.as_ref().map(|t| t.seq), "tail_hash": tail.map(|t| t.hash),
                   "writable": writable},
         "disk": null,
@@ -1660,6 +1713,7 @@ impl Booted {
             stop: Arc::clone(&self.emergency),
             writer: self.writer.clone(),
             safe_mode: self.safe_mode.clone(),
+            executor_open: self.executor.is_some(),
             volume_schema: match &self.volume {
                 VolumeStatus::Initialized { version } | VolumeStatus::Current { version } => {
                     *version
@@ -1962,7 +2016,8 @@ impl Booted {
                         self.model_gateway.stop_switch(),
                         &parked,
                     )
-                    .with_helper(self.helper.clone()),
+                    .with_helper(self.helper.clone())
+                    .with_executor(self.executor.clone()),
                 ));
                 if self.held == crate::safe_mode::AtStart::Recovered {
                     lisa_ready_ends_safe_mode(self.safe_mode.clone(), Arc::clone(&supervisor));
