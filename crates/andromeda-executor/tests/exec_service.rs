@@ -3449,6 +3449,32 @@ async fn tool_run(
     andromeda_executor::proto::SpawnRequest,
     Option<andromeda_executor::egress::EgressGrant>,
 ) {
+    tool_run_with(
+        tools,
+        program,
+        args,
+        origin_operator,
+        NetworkNeed::Allowlist,
+    )
+    .await
+    .unwrap()
+}
+
+/// As [`tool_run`], with the run's network; `Err` when the start is
+/// refused.
+async fn tool_run_with(
+    tools: Arc<FakeTools>,
+    program: &str,
+    args: &[&str],
+    origin_operator: bool,
+    need: NetworkNeed,
+) -> Result<
+    (
+        andromeda_executor::proto::SpawnRequest,
+        Option<andromeda_executor::egress::EgressGrant>,
+    ),
+    ExecError,
+> {
     use andromeda_executor::egress::CredentialTable;
     let table = Arc::new(CredentialTable::default());
     let shared = Arc::clone(&table);
@@ -3463,7 +3489,7 @@ async fn tool_run(
     .await;
     let mut action = execute(&w, program, args);
     if let Action::Execute { network, .. } = &mut action {
-        *network = NetworkNeed::Allowlist;
+        *network = need;
     }
     let (origin, call) = if origin_operator {
         (ExecOrigin::Operator, None)
@@ -3477,11 +3503,7 @@ async fn tool_run(
             Some(ids),
         )
     };
-    let mut stream = w
-        .service
-        .start(origin, request(action, call))
-        .await
-        .unwrap();
+    let mut stream = w.service.start(origin, request(action, call)).await?;
     while !matches!(stream.events.recv().await, Some(ExecEvent::Started { .. })) {}
     let spawned = w.backend.spawned.lock().unwrap().last().cloned().unwrap();
     let grant = spawned.env.get("HTTPS_PROXY").map(|url| {
@@ -3504,7 +3526,7 @@ async fn tool_run(
         .await
         .unwrap();
     collect(&mut stream).await;
-    (spawned, grant)
+    Ok((spawned, grant))
 }
 
 const ENTRY: &str = "/home/harness/tools/hello/run";
@@ -3560,14 +3582,41 @@ async fn the_tools_program_with_other_arguments_gets_no_tool_hosts() {
     }
 }
 
-/// A manifest that cannot be read: the run gets no egress credential at
-/// all (fail closed), not the envelope's hosts either.
+/// A manifest that cannot be read refuses the run (fail closed, #402
+/// review): neither the link path nor a credential, whatever its network.
 #[tokio::test]
-async fn a_tool_whose_manifest_cannot_be_read_gets_no_credential() {
-    let (spawned, grant) = tool_run(fake_tools(true), ENTRY, &["--quiet", "{}"], false).await;
+async fn a_tool_whose_manifest_cannot_be_read_is_refused() {
+    for need in [NetworkNeed::Allowlist, NetworkNeed::None] {
+        let refused = tool_run_with(fake_tools(true), ENTRY, &["--quiet", "{}"], false, need).await;
+        assert!(
+            matches!(
+                refused,
+                Err(ExecError::NotAuthorized {
+                    why: "tool_unreadable"
+                })
+            ),
+            "{need:?}: {:?}",
+            refused.err()
+        );
+    }
+}
+
+/// #402 review: a tool's run without network runs its sealed file too, so
+/// a generation switch cannot swap the program under any tool run; it gets
+/// no credential (no network).
+#[tokio::test]
+async fn a_tools_run_without_network_runs_its_sealed_file() {
+    let (spawned, grant) = tool_run_with(
+        fake_tools(false),
+        ENTRY,
+        &["--quiet", "{}"],
+        false,
+        NetworkNeed::None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(spawned.program, "/home/harness.d/000002/tools/hello/run");
     assert_eq!(grant, None);
-    assert!(!spawned.env.contains_key("HTTPS_PROXY"));
-    assert_eq!(spawned.program, ENTRY);
 }
 
 /// Only an authorized run is looked up: an operator's `allowlist` stays

@@ -84,9 +84,9 @@ pub struct ExecConfig {
     pub tools: Option<Arc<dyn ToolLookup>>,
 }
 
-/// A generation tool's entry, as its execution's egress needs it (T06
-/// §4.9.3; T02-15 grants the program, not the network): the hosts its
-/// manifest declares, the file to run, and the arguments it is run with.
+/// A generation tool's entry, as its execution needs it (T06 §4.9.3;
+/// T02-15 grants the program, not the network): the file to run, the hosts
+/// its manifest declares, and the arguments it is run with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolExec {
     /// `requires.network`, in the egress allowlist's string form.
@@ -107,8 +107,8 @@ pub trait ToolLookup: Send + Sync {
     /// `Ok(None)`: not a tool's entry.
     ///
     /// # Errors
-    /// The manifest cannot be read: the execution gets no egress
-    /// credential (fail closed).
+    /// The manifest cannot be read: the run is refused (fail closed:
+    /// neither the link path nor a credential).
     fn tool(&self, program: &Path) -> Result<Option<ToolExec>, String>;
 }
 
@@ -845,39 +845,41 @@ impl ExecService {
             ));
         };
 
-        // A generation tool's own run (T06 §4.9.3, T02-15): the hosts its
-        // manifest declares join the envelope's, and the file run is its
-        // generation's sealed copy, not the link path. Only an authorized
-        // `allowlist` run, with exactly the tool's arguments; the program
-        // is the authorized action's. A manifest that cannot be read gets
-        // no credential at all (fail closed).
+        // A generation tool's own run (T06 §4.9.3, T02-15, #402 review):
+        // whatever its network, the file run is its generation's sealed
+        // copy, not the link path, so a generation switch cannot swap the
+        // program under the authorization; for an `allowlist` run the
+        // hosts its manifest declares join the envelope's. Only an
+        // authorized run with exactly the tool's arguments; the program is
+        // the authorized action's. A manifest that cannot be read refuses
+        // the run (fail closed): never the link path, never a credential.
         let mut hosts = hosts;
         let mut run_program = program.clone();
-        let mut egress_closed = false;
-        if let (ExecOrigin::Authorized { .. }, NetworkNeed::Allowlist, Some(tools)) =
-            (origin, network, &inner.config.tools)
-        {
+        if let (ExecOrigin::Authorized { .. }, Some(tools)) = (origin, &inner.config.tools) {
             match tools.tool(Path::new(program)) {
                 Ok(Some(tool)) if tool_args(&tool.argv, args) => {
-                    match tool.sealed_program.into_os_string().into_string() {
-                        Ok(sealed) => {
-                            if let Some(hosts) = hosts.as_mut() {
-                                for host in tool.hosts {
-                                    if !hosts.contains(&host) {
-                                        hosts.push(host);
-                                    }
-                                }
+                    let Ok(sealed) = tool.sealed_program.into_os_string().into_string() else {
+                        return Err(ExecError::NotAuthorized {
+                            why: "tool_unreadable",
+                        });
+                    };
+                    if network == NetworkNeed::Allowlist
+                        && let Some(hosts) = hosts.as_mut()
+                    {
+                        for host in tool.hosts {
+                            if !hosts.contains(&host) {
+                                hosts.push(host);
                             }
-                            run_program = sealed;
                         }
-                        // Not a path this request can carry: no credential.
-                        Err(_) => egress_closed = true,
                     }
+                    run_program = sealed;
                 }
                 Ok(_) => {}
-                // The manifest cannot be read: no credential (`exec.started`
-                // shows `allow_hosts: 0`).
-                Err(_) => egress_closed = true,
+                Err(_) => {
+                    return Err(ExecError::NotAuthorized {
+                        why: "tool_unreadable",
+                    });
+                }
             }
         }
 
@@ -1002,7 +1004,7 @@ impl ExecService {
         // an operator's is decided live from the current generation.
         let mut allow_hosts = Some(0);
         let proxy = match (&inner.config.egress, network) {
-            (Some(egress), NetworkNeed::Allowlist | NetworkNeed::Full) if !egress_closed => {
+            (Some(egress), NetworkNeed::Allowlist | NetworkNeed::Full) => {
                 let grant = match (network, hosts) {
                     (NetworkNeed::Full, _) => EgressGrant::Any,
                     (_, Some(hosts)) => EgressGrant::Hosts(hosts),
