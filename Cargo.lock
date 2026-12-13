@@ -71,9 +71,12 @@ name = "andromeda-daemon"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-env",
  "andromeda-executor",
  "andromeda-gateway",
  "andromeda-harness",
+ "andromeda-lisa",
+ "andromeda-mock-upstream",
  "andromeda-policy",
  "andromeda-runtime",
  "axum",
@@ -89,6 +92,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tower",
  "tracing",
@@ -183,6 +187,8 @@ name = "andromeda-lisa"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-harness",
+ "andromeda-mcp",
  "rustix",
  "serde",
  "serde_json",
