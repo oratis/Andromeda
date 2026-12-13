@@ -504,6 +504,16 @@ pub fn run_tests(call: CallId) -> CallRequest {
     )
 }
 
+/// A request to a listed host (the factory egress list): allowed at L3, so
+/// written synced, and charged to the session (`uses`).
+#[must_use]
+pub fn fetch(call: CallId) -> CallRequest {
+    request(
+        call,
+        &json!([{"kind":"network_request","host":"github.com","port":443}]),
+    )
+}
+
 /// A request to an unlisted host: asked, and written synced.
 #[must_use]
 pub fn reach_out(call: CallId) -> CallRequest {

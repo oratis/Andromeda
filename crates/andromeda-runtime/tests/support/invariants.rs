@@ -256,11 +256,24 @@ fn answered_in_both(disk: &Disk, expect: &Expect, found: &mut Vec<String>) {
 
 /// I3: every session record's audit record exists and is about it (unless
 /// retention removed it): same kind of event, same session, same call.
+/// `executed` is the one record with no audit record of its own (its
+/// `audit_seq` is 0); any other record at 0 names none, and is caught.
 fn records_audited(disk: &Disk, found: &mut Vec<String>) {
     for (id, (path, records)) in &disk.logs {
         for line in records {
+            if matches!(line.rec, SessionRec::Executed(_)) {
+                continue;
+            }
             let seq = line.rec.audit_seq();
-            if seq == 0 || seq <= disk.pruned {
+            if seq == 0 {
+                found.push(format!(
+                    "I3: {} record {} has audit_seq 0, naming no audit record",
+                    path.display(),
+                    line.seq
+                ));
+                continue;
+            }
+            if seq <= disk.pruned {
                 continue;
             }
             let matches = disk.audit.get(&seq).is_some_and(|r| {

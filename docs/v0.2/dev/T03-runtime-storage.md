@@ -1240,17 +1240,22 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 
 **现状（T03-12 第二部分）**：故障注入走 `andromeda-runtime` 的 `fault-injection` 特性，默认关闭：写者的 `Faults` 与 `Writer::faults()`、`ChainedLog` 的部分写入与同步失败钩子、
 卷的 `Faults`/`Options`/`ensure_volume_with`/`restore_backup_with`，以及 [`fault.rs`](../../../crates/andromeda-runtime/src/fault.rs) 的命名崩溃点，生产构建一个都不编译（`crash_point!` 连条件一起展开为空）。
-本 crate 以开启该特性的 dev-dependency 依赖自身，andromeda-daemon 的测试同样以 dev-dependency 开启，所以 CI 的 `cargo test --workspace` 与 `cargo clippy --all-targets` 照常编译并运行这些测试。
+本 crate 以开启该特性的 dev-dependency 依赖自身，andromeda-daemon 与 andromeda-cli 的测试同样以 dev-dependency 开启（CLI 的 `tests/rescue.rs` 用卷的这些钩子），所以 CI 的 `cargo test --workspace` 与 `cargo clippy --all-targets` 照常编译并运行这些测试；
+CI 另对不带该特性的库跑一遍 `cargo clippy -p andromeda-runtime --lib -- -D warnings`，生产构建的那份也得过 lint。
 [`tests/crash.rs`](../../../crates/andromeda-runtime/tests/crash.rs) 对“崩溃注入（kill）”一行的每个点各有测试：W1–W4、C1、C2、S1、A1、A2、P1、U1、U2、G1 按本表做法由子进程（测试二进制自身，只跑 `child_process`）
-建卷、跑一段工作负载（根会话与子代理各有 `Batched` 放行与 `Sync` 询问、污点上传、一次预留并结算的模型请求）、`fault::arm` 后在点上 `abort()`，父进程确认它死于 SIGABRT 且停在该点，
-再在留下的文件上按 `andromedad` 的启动第 4、6 步重启并检查 I1–I7，然后再判定一次调用并再查一遍；U1 是账本 `reserve` 事务里的 W2。M1–M4 用卷自己的崩溃点（原地停下、不做任何收尾），
+建卷、跑一段工作负载（根会话与子代理各有 `Batched` 放行与 `Sync` 询问，根会话另有一次计费的 `Sync` 放行（列表内主机的 L3 请求，让 I4 的计费一半有东西可查），污点上传、一次预留并结算的模型请求）、`fault::arm` 后在点上 `abort()`，父进程确认它死于 SIGABRT 且停在该点，
+再在留下的文件上按 `andromedad` 的启动第 4、6 步重启：崩溃后的第一个内核就检查 I1–I7（W1、W2–W4、G1 先在它上面做各自的断言），停下再干净地重启、判定一次调用并再查一遍；U1 是账本 `reserve` 事务里的 W2。
+崩溃点名的对应是对 `CrashPoint` 的穷尽匹配（没有 `_`），新增的点不给名字就编译不过。M1–M4 用卷自己的崩溃点（原地停下、不做任何收尾），
 在进程内跑：先以模式 1 使用卷，再由带 1 → 2 迁移的版本启动并停在 prepare 中（暂存后、写首份清单时）、commit 的每次改名前、`VERSION` 写前、`VERSION` 写后与启动补审计 `volume.migrated` 之前，
 断言 `VERSION` 为 1 或 2，同一版本再启动完成迁移、I1–I7 成立、迁移的文件可读且 `volume.migrated` 恰好一条。I1–I7 写成可复用的检查
 [`tests/support/invariants.rs`](../../../crates/andromeda-runtime/tests/support/invariants.rs)（`check`、`violations`，第三部分的属性测试沿用），工作负载在崩溃前记下的 `Expect`（已应答的 `Sync` 判定、已知实际用量的请求、`VERSION` 可取的值）由子进程写进文件：
-I1 两份日志都有该判定（审计里被保留期删掉的除外），I2 `verify_all`，I3 每条会话记录的 `audit_seq` 指向种类、会话与 `call` 都相符的审计记录（锚点以前的除外），I4 会话用量覆盖已应答 `Sync` 判定的会话计费且 `calls_total` 不少于其条数，
+I1 两份日志都有该判定（审计里被保留期删掉的除外），I2 `verify_all`，I3 每条会话记录的 `audit_seq` 指向种类、会话与 `call` 都相符的审计记录（锚点以前的除外；只有 `executed` 没有自己的审计记录，`audit_seq` 为 0，其他记录为 0 即违反，
+`i3_catches_a_record_that_names_no_audit_record` 把一条记录改成 0 后重启，I3 报出），I4 会话用量覆盖已应答 `Sync` 判定的会话计费且 `calls_total` 不少于其条数，
 I5 账本按日总量与按会话用量（减去为子代理持有的划拨）覆盖已完成请求的实际用量，I6 `kernel/` 下无宽于 0600/0700 的项，I7 `VERSION` 为允许值。各点另有自己的断言：W1 只留审计行，W2–W4 写下的判定两边都在，
 C1 临时文件被清掉、C2 后状态与日志一致，S1 关闭被完成（目录移到 `closed/`、划拨归还），A1/A2 链在旧段或空的新段上继续，P1 锚点覆盖的段被删掉，U1/U2 未结算的预留按整个上界计入，G1 重启后仍是旧信封、下一次调用重签且用量不变。
 新增的注入点：W1–W4（写者）、C1/C2（`write_checkpoint`）、S1（`close_one` 移目录前）、A1/A2（写者 `replace`）、P1（`prune` 写锚点后）、U2（`settle_id` 写结算前）、G1（`resign` 写记录前），以及卷的 `crash_before_version`（M3）。
+**限制**：以 `abort()` 杀进程看不到同步的先后：未同步的写入仍在内核的页缓存里，杀掉的进程在 W2、W3、W4 留下的文件逐字节相同，
+三个点只证明“写下的都不丢”，分不出哪份日志已落盘；要分开它们得模拟断电（把每个日志截回写者最后同步的头部），本套件没有做。
 “崩溃注入（断电近似）”一行在 `ChainedLog` 层由 T03-3 的截断、补零与翻转测试覆盖。余下：属性测试 P1–P7（第三部分）；内存里最近 1024 次以前的调用的冷路径扫盘（§4.7.2）仍未做。
 
 对应验收门：G-C2（崩溃与故障下可恢复、每次变更有审计）、G-D2（会话与审计中无密钥）、G-S1 间接（审计可见工具越权），以及 02 §10 的授权延迟预算。
