@@ -72,15 +72,23 @@ pub(crate) fn write(changes: &Path, journal: &Journal) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Remove the journal, and its change's directory if nothing else is in it
+/// (a rollback's has no change record).
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
         _ => {}
     }
-    match path.parent() {
-        Some(dir) => sync_dir(dir),
-        None => Ok(()),
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    sync_dir(dir)?;
+    if fs::remove_dir(dir).is_ok()
+        && let Some(changes) = dir.parent()
+    {
+        sync_dir(changes)?;
     }
+    Ok(())
 }
 
 /// Every journal under `changes`, in name order.

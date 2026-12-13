@@ -1,5 +1,6 @@
 //! `harness.d/<N>/` and the `harness` link.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -9,7 +10,7 @@ use andromeda_core::{GenerationId, Paths};
 use chrono::{DateTime, Utc};
 
 use crate::store::{
-    Domain, Entry, EntryOp, GenerationStore, Manifest, Meta, Source, StoreError, StoreLock,
+    Digest, Domain, Entry, EntryOp, GenerationStore, Manifest, Meta, Source, StoreError, StoreLock,
     TreeIndex,
 };
 
@@ -207,6 +208,195 @@ pub fn switch_to(
     Ok(name)
 }
 
+/// How the view the `harness` link names differs from a generation (T08
+/// §4.9, T08-13).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewDamage {
+    /// The link is missing or not a link, or names another generation or a
+    /// directory that is not there. `paths` is then empty: there is no tree
+    /// to compare.
+    pub link: bool,
+    /// Paths in the view whose kind, mode bits or content differ from what
+    /// [`materialize`] makes of the generation, or that only one side has.
+    pub paths: Vec<String>,
+}
+
+/// Whether the view the `harness` link names is still what [`materialize`]
+/// made of `generation`: the factory layer with the overlay on top, sealed.
+/// Every file is hashed; directories count only through what they hold.
+///
+/// # Errors
+/// The generation or the factory layer cannot be read.
+pub fn damage(
+    store: &GenerationStore,
+    layout: &Layout,
+    generation: GenerationId,
+) -> Result<Option<ViewDamage>, ViewError> {
+    // `linked_generation` goes by the target's last name only: the link
+    // must be exactly what `activate` wrote, not a same-named tree
+    // elsewhere.
+    let linked = linked_generation(layout)?.filter(|(linked, name)| {
+        *linked == generation
+            && fs::read_link(&layout.link).is_ok_and(|t| t == link_target(layout, name))
+            && fs::symlink_metadata(layout.views.join(name)).is_ok_and(|m| m.is_dir())
+    });
+    let Some((_, name)) = linked else {
+        return Ok(Some(ViewDamage {
+            link: true,
+            paths: Vec::new(),
+        }));
+    };
+    let want = expected_view(layout, &store.manifest(generation)?)?;
+    let have = leaves(&layout.views.join(&name))?;
+    let paths: Vec<String> = want
+        .keys()
+        .chain(have.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|path| want.get(*path) != have.get(*path))
+        .cloned()
+        .collect();
+    Ok((!paths.is_empty()).then_some(ViewDamage { link: false, paths }))
+}
+
+/// Materialize `generation` again and switch to it. The damaged copy goes;
+/// the newest view of an older generation stays (§4.4: the current and the
+/// previous). Returns the new directory's name.
+pub(crate) fn rematerialize(
+    store: &GenerationStore,
+    lock: &StoreLock,
+    layout: &Layout,
+    generation: GenerationId,
+) -> Result<String, ViewError> {
+    let name = materialize(store, lock, layout, generation)?;
+    activate(lock, layout, &name)?;
+    let previous = previous_view(layout, generation)?;
+    prune(layout, &[Some(name.as_str()), previous.as_deref()])?;
+    Ok(name)
+}
+
+fn previous_view(layout: &Layout, generation: GenerationId) -> Result<Option<String>, ViewError> {
+    let entries = match fs::read_dir(&layout.views) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other.map_err(io_at(&layout.views))?,
+    };
+    let mut best: Option<(GenerationId, String)> = None;
+    for entry in entries {
+        let name = entry
+            .map_err(io_at(&layout.views))?
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        if let Some(older) = parse_view_name(&name).filter(|g| *g < generation)
+            && best
+                .as_ref()
+                .is_none_or(|(g, n)| (older, name.as_str()) > (*g, n.as_str()))
+        {
+            best = Some((older, name));
+        }
+    }
+    Ok(best.map(|(_, name)| name))
+}
+
+/// One non-directory entry of a tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Leaf {
+    File {
+        mode: u32,
+        digest: Digest,
+    },
+    Link(PathBuf),
+    /// Anything else, or something that could not be read.
+    Other,
+}
+
+/// The leaves a view of `manifest` holds, as [`materialize`] makes them:
+/// the factory layer, each overlay entry replacing what is at and below
+/// its path (a factory file where the overlay needs a directory gives
+/// way), and every mode sealed.
+fn expected_view(
+    layout: &Layout,
+    manifest: &Manifest,
+) -> Result<BTreeMap<String, Leaf>, ViewError> {
+    let mut want = leaves(&layout.factory_harness)?;
+    for leaf in want.values_mut() {
+        if let Leaf::File { mode, .. } = leaf {
+            *mode &= 0o555;
+        }
+    }
+    for entry in manifest
+        .entries
+        .iter()
+        .filter(|e| e.domain == Domain::Andromeda)
+    {
+        let below = format!("{}/", entry.path);
+        want.retain(|path, _| *path != entry.path && !path.starts_with(&below));
+        if let EntryOp::Put { sha256, mode, .. } = &entry.op {
+            for (at, _) in entry.path.match_indices('/') {
+                want.remove(&entry.path[..at]);
+            }
+            want.insert(
+                entry.path.clone(),
+                Leaf::File {
+                    mode: mode & 0o555,
+                    digest: sha256.clone(),
+                },
+            );
+        }
+    }
+    Ok(want)
+}
+
+/// Every non-directory entry below `root`, by relative path; a missing
+/// root is empty. What cannot be read counts as [`Leaf::Other`], so it
+/// differs.
+fn leaves(root: &Path) -> Result<BTreeMap<String, Leaf>, ViewError> {
+    let mut out = BTreeMap::new();
+    match fs::symlink_metadata(root) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(io_at(root)(err)),
+        Ok(_) => leaves_into(root, "", &mut out),
+    }
+    Ok(out)
+}
+
+fn leaves_into(dir: &Path, rel: &str, out: &mut BTreeMap<String, Leaf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        out.insert(rel.to_owned(), Leaf::Other);
+        return;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            out.insert(rel.to_owned(), Leaf::Other);
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        let leaf = match fs::symlink_metadata(entry.path()) {
+            Ok(meta) if meta.is_dir() => {
+                leaves_into(&entry.path(), &path, out);
+                continue;
+            }
+            Ok(meta) if meta.is_file() => match fs::read(entry.path()) {
+                Ok(bytes) => Leaf::File {
+                    mode: meta.permissions().mode() & 0o7777,
+                    digest: Digest::of(&bytes),
+                },
+                Err(_) => Leaf::Other,
+            },
+            Ok(meta) if meta.file_type().is_symlink() => {
+                fs::read_link(entry.path()).map_or(Leaf::Other, Leaf::Link)
+            }
+            _ => Leaf::Other,
+        };
+        out.insert(path, leaf);
+    }
+}
+
 /// What a start did about a new factory layer (T08 §4.1, §4.12, T08-14).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FactoryUpdate {
@@ -320,6 +510,55 @@ pub fn ensure_active_with(
     })
 }
 
+/// The overlay entries (`<domain>:<path>`) a factory change touches: a
+/// changed factory path at the entry, below it (a whiteout or put over a
+/// directory the image changed), or above it (a directory of the overlay
+/// the image turned into a file, §9 #2).
+fn conflicting(
+    entries: &[Entry],
+    changed: &std::collections::BTreeSet<(String, String)>,
+) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| {
+            let domain = label(e.domain);
+            changed.iter().any(|(l, path)| {
+                l == domain
+                    && (*path == e.path
+                        || path.starts_with(&format!("{}/", e.path))
+                        || e.path.starts_with(&format!("{path}/")))
+            })
+        })
+        .map(|e| format!("{}:{}", label(e.domain), e.path))
+        .collect()
+}
+
+/// The conflicts of carrying `entries`, made against factory layer `old`,
+/// over to factory layer `new` (a rollback to a generation of an earlier
+/// image, T08-11). Without the listings to compare, every entry counts.
+pub(crate) fn conflicts_between(
+    store: &GenerationStore,
+    entries: &[Entry],
+    old: &crate::store::Digest,
+    new: &crate::store::Digest,
+) -> Vec<String> {
+    if old == new {
+        return Vec::new();
+    }
+    let listing = |d| store.factory_index(d).ok().flatten();
+    let changed = match (listing(old), listing(new)) {
+        (Some(old), Some(new)) => old.changed(&new),
+        (None, Some(new)) => new.paths(),
+        (_, None) => {
+            return entries
+                .iter()
+                .map(|e| format!("{}:{}", label(e.domain), e.path))
+                .collect();
+        }
+    };
+    conflicting(entries, &changed)
+}
+
 const ANDROMEDA: &str = "andromeda";
 const LISA: &str = "lisa";
 
@@ -351,23 +590,7 @@ fn update_factory(
         Ok(Some(old)) => old.changed(index),
         Ok(None) | Err(_) => index.paths(),
     };
-    // An entry conflicts with a changed factory path at it, below it (a
-    // whiteout or put over a directory the image changed), or above it (a
-    // directory of the overlay the image turned into a file, §9 #2).
-    let conflicts: Vec<String> = manifest
-        .entries
-        .iter()
-        .filter(|e| {
-            let domain = label(e.domain);
-            changed.iter().any(|(l, path)| {
-                l == domain
-                    && (*path == e.path
-                        || path.starts_with(&format!("{}/", e.path))
-                        || e.path.starts_with(&format!("{path}/")))
-            })
-        })
-        .map(|e| format!("{}:{}", label(e.domain), e.path))
-        .collect();
+    let conflicts = conflicting(&manifest.entries, &changed);
     let digest = index.digest();
     // The overlay is carried over unchanged, and so is its review flag
     // (§4.9): content from a tainted session stays on the review list.

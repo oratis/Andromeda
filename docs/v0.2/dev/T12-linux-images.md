@@ -1025,8 +1025,10 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 
 运行期的配置是 `/etc/andromeda/andromedad.toml`（T04 §4.2）与 `gui` 的 `/etc/andromeda/desktop.toml`（T13），按 profile 与平台各一份；
 `andromedad.toml` 各份之间只有 `profile`、`[host_channel]` 与 `listen.viewer` 不同：`cli` 设 `viewer = ""`，不开只读 viewer socket。
-它是 0666、无认证的（00 §4.2），`agent` 在上面被当作 `viewer`，能读到在控制 socket 上作为 `tool` 被拒绝的审计、待确认事项、变更与用量（00 §2.3）；
-它唯一的使用者是 Console 面板，`cli` 镜像里没有。`gui` 保留它（T13），在 T04-13 的脱敏响应落地之前 viewer 读到的内容与操作员相同（T12-3 评审后）。
+它是 0666、无认证的（00 §4.2），`agent` 在上面被当作 `viewer`，能读到它作为 `tool` 在控制 socket 上被拒绝的东西：脱敏后的审计与待确认事项（00 §2.3）；
+它唯一的使用者是 Console 面板，`cli` 镜像里没有（T12-3 评审后）。
+v0.2.0 的 `andromedad` 本身也默认不开它（协调方决定，2026-12-06，T04 §4.2）：省略或为空都不开，`cli` 的 `viewer = ""` 只是写明；`gui` 要给 Console 面板用，须在自己那份里写上套接字路径（T13）。
+开着时 viewer 也只拿得到登记了脱敏器的行：`/v2/health`、`/v2/whoami`，审计按 F06 的白名单，待确认事项按 F04 §5.4；其余行对 viewer 一律 403（T04 §4.5）。
 
 ## 6. 测试计划
 

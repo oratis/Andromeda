@@ -494,7 +494,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.lisa_web` | — | 没有 `lisa_web_loopback_trusted` 时为 skip（“尚未报告”）：在 T07 报告这个码之前（T11-10），它不出现证明不了什么 | `lisa_web_loopback_trusted`：工具进程能连到 LISA 回环上的 Web 服务，而固定的 LISA 把回环客户端当作机主（T11 §4.11，T11-10） |
 | `posture.package_channel` | 有通道报告，且没有 `package_channel_detection_only` 与 `package_channel_withdrawn` | `package_channel_detection_only`（个人姿态下强制开启了 root 包管理通道，且没有 T06-18 的命名空间，受保护文件只靠检测与恢复）；或没有通道报告（`package_channel` 为 `null`，`unknown`，§4.2） | `package_channel_withdrawn`：通道已撤回。doctor 先看 `report.sandbox.package_channel.withdrawn`（operator、host 看得到），否则看 `message` 末尾的 `(integrity)` 或 `(integrity_unknown)`，显示为“integrity”或“integrity unknown”（其余一律按 unknown），并给出 `withdrawn.json` 的位置 |
 
-现状（T10-6，#245 评审后；T11-10 加上 `posture.lisa_web`）：十项 `posture.*` 检查已由 `andromeda doctor` 按上表判定（[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs) 的 `posture`），名称与状态进入 `doctor --json` 的 `checks`；`posture.limits` 看特性里有没有 `cgroup_limits`，`posture.harness` 与 `posture.package_channel` 的“通过”要看 `report`（只给 operator、host），看不到时为 `warn`。上面的 6 行姿态块排版还没有（T07-11 余下部分）。#245 复审后：姿态里没有 `degraded` 列表时，读它的 `posture.personal_data` 与 `posture.lisa_web` 一律失败（失败关闭），不当作“没有降级”。
+现状（T10-6，#245 评审后；T11-10 加上 `posture.lisa_web`）：十项 `posture.*` 检查已由 `andromeda doctor` 按上表判定（[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs) 的 `posture`），名称与状态进入 `doctor --json` 的 `checks`；`posture.limits` 看特性里有没有 `cgroup_limits`，`posture.harness` 与 `posture.package_channel` 的“通过”要看 `report`（只给 operator、host），看不到时为 `warn`。人读输出在标题行之后、检查之前打印上面的 6 行姿态块（T07-11，[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs) 的 `posture_block`，中英文各一套文字，下面示例 (a)(b)(c) 的 6 行逐字对上）：边界依据取可靠度最高的 3 个信号（可靠度相同时保持守护进程给的顺序），按信号 `id` 给出说法（`host_channel_vsock` 注明“部署配置声明”）；限额的来源与宿主 `MemTotal` 来自 `report`，只有 operator、host 看得到，其余主体只显示数值；守护进程给的文字一律经 `sanitize_line`。没有姿态时只打印一行“姿态 未知（见下面的检查）”，原因由下面的检查说明（daemon 回答了时是 `posture` 检查，否则是 `daemon`、`api_version` 或 `identity`）。body 缺少某个值或列表，或列表里有读不了的条目时，那一处显示“未知”而不是“无”（ADR 0007，#296 评审）；`report` 给出的来源为 `unknown` 时显示“来源未知”。#245 复审后：姿态里没有 `degraded` 列表时，读它的 `posture.personal_data` 与 `posture.lisa_web` 一律失败（失败关闭），不当作“没有降级”。
 
 **(a) 能力完整的容器**（有 `CAP_NET_ADMIN`、cgroup 已委派、宿主内核 6.12）：
 
@@ -544,7 +544,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 边界依据   宿主通道 vsock（高，部署配置声明）· virtio 总线（中）
 沙箱       linux-landlock：uid_separation、no_new_privs、rlimits、cgroup_limits、landlock(abi 6)、seccomp、personal_data_hidden
 限额       CPU 2000m（在线 CPU）· 内存 5.8 GiB（MemTotal）
-个人数据   /mnt/host/Projects（virtiofs，共享目录）· 已对工具隐藏
+个人数据   /mnt/host/Projects（已对工具隐藏）
 降级       无
 姿态检查 9 项：9 通过
 ```
