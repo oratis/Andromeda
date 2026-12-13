@@ -359,7 +359,11 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
     - 软件包：在策略白名单内的不需要确认；npm、pip、cargo 的表；apt 可能到下次启动才应用；
     - 模型名照服务商的写法，不写网关生成的 `@<provider>/<model>`，也不借 LISA 的名字前缀选服务商；
     - 救援命令写作 `sudo andromeda rescue`。
-- **放在哪里**：编进二进制（`include_str!`），不放在出厂层。上文 §4.1、00 §3.1、T12 写的是 `integrations/lisa/plugin/system-skills/` → `defaults/lisa-plugin/system-skills/`。两者对 LISA 是一样的：
+- **放在哪里**：一份源文件 `integrations/lisa/skills/andromeda-*/SKILL.md`，产出两份副本（#370）：
+  - **编进二进制**（`include_str!`，`SYSTEM_SKILLS`）：P3 的 `materialize_skills` 从这里写进 `$LISA_HOME/skills/`；
+  - **出厂副本**（镜像暂存为 `/usr/lib/andromeda/defaults/lisa-plugin/system-skills/andromeda-*/SKILL.md`，T12 §4.4）：T08-13 的漂移扫描从这里读期望的系统技能。少了它，扫描会把 P3 刚写的技能当作多余的删掉。
+  - 两份逐字节相同，目录恰为这六个、每个只有一个 `SKILL.md`（`plugin.rs` 的测试与暂存脚本都检查）：多一个文件（哪怕是点文件）都会让每次启动的 P3 与扫描各回退一次漂移。
+  - 两份副本对 LISA 是一样的：
   - 写进 `$LISA_HOME/skills/` 的文件是 `andromeda:andromeda` 的 0755/0644，位于粘滞位 3770 的 `skills/` 下，`lisa` 改不了；
   - 内容随 `andromeda` 二进制一起升级，不需要另外安装文件。
 - **`materialize_skills(lisa_home, owners)`**：写入 `$LISA_HOME/skills/andromeda-<名>/SKILL.md`，属主与权限取路径表（Ring 0：内核所有，目录 0755、文件 0644）。
