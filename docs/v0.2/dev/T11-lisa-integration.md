@@ -112,6 +112,16 @@ desktop_view = false                # §6.1 的 LD 检查结果；T12 据此生�
 由 T12 的 `verify-lisa-pristine.sh` 证明“除清单所列路径外与上游 tarball 逐文件一致”（G-E1）；删除后 Web 界面是否正常由 T11-1 确认。
 其余美术资源的裁剪走上游 L6；体积目标见 02 §10，M0 实测。
 
+**现状（T11-2）**：[`runtime/package.json`](../../../integrations/lisa/runtime/package.json) 只依赖 `"@oratis/lisa": "0.34.0"`（与 `lisa.lock.toml` 相同，精确版本）；
+[`runtime/package-lock.json`](../../../integrations/lisa/runtime/package-lock.json) 是 lockfile v3，180 项，每项都有 sha512 integrity，全部来自 `https://registry.npmjs.org/`，没有开发依赖。
+它由 `npm install --package-lock-only --ignore-scripts` 生成（只读注册表元数据）。
+- **测试**：[`tests/runtime_lock.rs`](../../../integrations/lisa/tests/runtime_lock.rs) 核对版本与 `lisa.lock.toml` 一致、依赖只有这一项、每项的 integrity 与来源。
+  带安装脚本的包按名列出：`@oratis/lisa`（只修 node-pty 的权限）、`node-pty`（可选，不装）、`protobufjs`。镜像一律 `--ignore-scripts`，名单变了就是要复核的改动。
+- **实装核对**（2026-12-13）：`npm ci --omit=dev --omit=optional --ignore-scripts` 装出 177 个包、228 MB，node-pty 不在其中；`npm-licenses.py`（#267 的 GPL 原生插件检查）通过。
+  许可：MIT 141、BSD-3-Clause 14、Apache-2.0 11（另有 1 个写作 `Apache 2.0`）、ISC 8，BSD-2-Clause、Unlicense 与 `(MIT OR EUPL-1.1+)` 各 1。
+- **还没做（T12-4）**：镜像仍从源码构建 LISA，装在 `lisa/<版本>`；而 [`launch.rs`](../../../integrations/lisa/src/launch.rs) 期望 `lisa/node_modules/@oratis/lisa`，也就是把本目录 `npm ci` 到 `/usr/lib/andromeda/lisa` 的结果。
+  Containerfile 改为安装本目录、`lisa-prune.txt` 及其裁剪后的可用性验证，随 T12-4。
+
 #### 4.2.2 服务清单
 
 ```toml
@@ -900,7 +910,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
 |---|---|---|---|---|
 | T11-1 | 对接验证：假网关、钩子阻断、MCP 注册、`bwrap` 垫片原型、核对本文“待核实”项 | — | M0 | 3 人日 |
-| T11-2 | `runtime/package.json` 与锁文件、`lisa.lock.toml`、与 T12 的 `lisa-prune.txt` 对齐并验证裁剪后可用 | T12-4 | M1 | 1.5 人日 |
+| T11-2 | `runtime/package.json` 与锁文件、`lisa.lock.toml`、与 T12 的 `lisa-prune.txt` 对齐并验证裁剪后可用。现状见 §4.2.1：锁文件与 CI 核对已有，裁剪随 T12-4 | T12-4 | M1 | 1.5 人日 |
 | T11-3 | `lisa` 服务清单、环境注入、预检 P1–P5 | T04-6、T05 | M1 | 3 人日 |
 | T11-4 | LISA_HOME 布局初始化、占位文件、属主与模式 | T04-7 | M1 | 2 人日 |
 | T11-5 | 插件内容：`plugin.json`、两档 `hooks.json`、`.mcp.json` | T11-4 | M1 | 1 人日 |
