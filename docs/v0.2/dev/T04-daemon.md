@@ -237,7 +237,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
       - P2：`prepare_lisa_home`，结构目录与 Ring 0 条目的属主、组、模式；属于别人的、`LISA_HOME` 不是真实目录的拒绝启动（`Fatal`）。
       - P3：按安装的模板（`defaults/lisa-plugin/`）渲染并物化 `plugins/andromeda/**`（`hooks.json` 按钩子档位，部署配置还没有 `[lisa] hook_profile`，暂取 T11 的缺省 `minimal`），写系统技能，`config.env`、`.home/` 随 P2 一起；
         与出厂不同的覆盖并审计 `drift.reverted{check: "P3", ring0: true}`。写不成（模板缺失、渲染不通过）拒绝启动（`Fatal`）：没有门禁的钩子，LISA 不能运行。
-      - P4：T08 §4.9 的漂移检查，见 §4.6 的“漂移扫描的接线”。
+      - P4：T08 §4.9 的漂移检查，见 §4.6 的“漂移扫描的接线”。生效的代际验证失败的变更、或还没经第 8 步启动时的验证（发布项 17）时，P4 不收编技能正文（`drift::adoption_held`）：
+        P4 在启动时的验证之前，收编出的漂移代际会盖住它。
       - 定时运行（T04-9）调用的是同一个预检（`LisaPreflight::check`，P1–P4 合成一条原因）：漂移还原不了时这次运行跳过、写明 P4，不建会话、不签令牌（`a_scheduled_run_is_skipped_over_unreverted_drift`）。
     - 每次尝试结束（退出、停止、失败，或请求建好后没能派生）都调用 `ServiceRequests::ended`；`lisa` 借此吊销它的令牌（`LisaEnvSource::revoke`，T11 §4.2.2）。
       `LisaTokens` 记着最近一次 `for_next_start` 签的令牌 ID，只吊销它（定时运行的令牌不动）；没有未吊销的就什么都不做，所以可以重复调用。
@@ -344,8 +345,14 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - **启动时的验证**（T08 §4.8 第 9 步，Track A 的 T04-12 回答，协调方 2026-12-13）：内核开始服务之后（第 13、14 步之后，LISA 与各服务刚按这一代拉起），当前代际没有验证结果、来源是变更或出厂层更新、又不是第 1 代时（`Meta::needs_start_verify`），后台跑一次与激活相同的检查：`policy.load`、这一代每个服务的 `service.ready`、`lisa.health`、相对父代际变了的工具的 `tool.selftest`，模型可能变了且录入了 key 时的 `model.route`。什么都不重载（每个部件已经跑着这一代），结果写进 `meta.json`。实现在 [`activation.rs`](../../../crates/andromeda-daemon/src/activation.rs) 的 `verify_at_start`，由 `serve` 调用，测试在 `tests/step8.rs`。
       - 变更的代际按 `settle` 收尾：失败时在它仍是当前时回滚到它替换掉的代际（`rollback_if_current`，提出者 `system`，审计 `generation.rolled_back`），变更记录随之转 `rolled_back`；通过时记录的 `result` 改为 `verified: true`（`verified_at: "start"`），之后的启动不再当它未验证；回滚不成时保持当前、内核上下文指向它，失败记录是给人的待处理项。
       - `policy.load` 用真实的重载（重新编译这一代的规则并生效，即第 9 步做过的），不是假答；当前代际在存储锁下重新确认（仍是当前、仍未验证）后才开始检查，锁一直持有到结果写下，并发的激活不会让结果记到别的代际上（#395 评审）。
-      - **已知缺口**：LISA 预检 P4（#372）在第 13 步拉起 `lisa` 之前采纳自由漂移，可能盖过还没验证的出厂层更新或变更代际，新的当前代际是漂移代际，不再在启动时验证。由 Track A 在 #372 与本 PR 都合并后补上（`drift::adoption_held` 在当前代际 `needs_start_verify` 时暂缓采纳，协调方的第 17 项）。
-      - **出厂层更新失败不回滚**：回滚用的是当前镜像的出厂层（F07 §3），回到它的父代际只会再做出相同的内容（`factory_digest` 不变，还可能把失败的覆盖带回来）。失败记录写进 `meta.json`，就是给人的待处理项（T04-12），内核上下文指向它；健康检查里看得到它要等 Track A 的 #385（`current_verified`），在那之前只有日志与 `meta.json`。变更代际在启动时 `Unrecovered`（回滚不成）也一样：不另建待处理项、不改变更记录（仍是 `applied`、`verified: false`，不产生 #378 那样的新项），给人的就是 `meta.json` 里的失败记录。
+      - **漂移收编等启动时的验证**（发布项 17）：LISA 预检 P4（#372）在第 13 步拉起 `lisa` 之前收编自由漂移，比这里的验证（第 13、14 步之后）早；收编出的漂移代际会成为当前代际，而这里只验证当前代际，
+        还没验证的出厂层更新或变更代际就永远不会验证。所以 `drift::adoption_held` 在生效的代际（当前代际，或在它上面只有漂移收编时的下面那一代）`needs_start_verify()` 时扣住收编（`verify_pending`），
+        P4 与运行中的扫描都一样：受保护的漂移照常还原，技能正文留着，扣住审计一次（§4.6“漂移扫描的接线”）。这里记下的结果通过后收编恢复；
+        出厂层更新失败时它留在当前（下一条），收编继续扣住（`current_unverified`，#385 的 `failed_in_force` 不论来源，失败即关闭）。
+        测试 `drift_is_adopted_only_after_the_start_verifies_an_image_update`（P4 不收编、验证记下结果、收编恢复；health 的 `generation.current_verified` 先 `null` 后 `true`，扣住期间不是 `degraded`）、
+        `drift_is_never_adopted_over_a_factory_update_that_failed`（`verify_pending` 转为 `current_unverified` 各记一次）、`the_hold_looks_through_drift_adoptions_to_the_generation_in_force`、
+        `a_change_waiting_for_the_starts_verification_holds_adoption`、`a_drift_chain_past_the_walk_bound_holds`。
+      - **出厂层更新失败不回滚**：回滚用的是当前镜像的出厂层（F07 §3），回到它的父代际只会再做出相同的内容（`factory_digest` 不变，还可能把失败的覆盖带回来）。失败记录写进 `meta.json`，就是给人的待处理项（T04-12），内核上下文指向它；健康检查里也看得到：`generation.current_verified` 为 `false` 时健康为 `degraded`（#385）；漂移的采纳也因它暂停（`failed_in_force`，`current_unverified`）。变更代际在启动时 `Unrecovered`（回滚不成）也一样：不另建待处理项、不改变更记录（仍是 `applied`、`verified: false`，不产生 #378 那样的新项），给人的就是 `meta.json` 里的失败记录。
         - **人能做的**：覆盖在新出厂层上出问题时（例如一个操作员加的工具的自检、一个变更带来的服务）：
           - 今天就能做的：在带覆盖的当前代际上提交一个修正的变更（改掉出问题的那部分），经人批准后应用，新代际照常验证；
           - `sudo andromeda rescue factory-reset --level harness` 回到只有出厂层的代际（回滚到第 1 代，底层函数在 `tests/step8.rs` 有测试；CLI 入口随 #373 落地），再把修正作为变更重新应用。**不要**回滚到带覆盖的那一代：那样保留新的 `factory_digest`，把失败的覆盖原样带回来，而且不在启动时验证（回滚的结果不验证）；
@@ -840,8 +847,23 @@ T08 §4.9 的守护进程一侧与 T11 §4.2.4 的 P2–P4，在 [`drift.rs`](..
   - **收编的闸门**（#372 复审阻塞 1）：“漂移能不能收编进当前代际”只由 `drift::adoption_held` 一处回答。验证失败的代际在生效（它本身是当前代际，或在它上面只有漂移收编的代际，`failed_in_force`）时不收编，
     不论它的来源（变更、回滚、出厂更新、首代，或记下了失败验证的漂移代际；#385 评审）：收编出的代际（来源 `Drift`）会把它盖住，之后的启动就不会再回滚它（#345 的 `failed_current` 只认 `Source::Change`）。
     它保持当前，等人回滚或批准修正：守护进程运行中不自动回滚（§4.6）；health 显示为 `generation.current_verified: false`、`status: degraded`（T04-16）。
-    还原照做。被扣住的技能正文审计 `drift.reverted{held: "adoption", code: "current_unverified", generation, paths}`，只在扣住开始或原因变化时写一次，不是每次扫描都写；扣住不算升级。
-    还原有失败的那一轮也不收编（P4 那一轮直接拒绝启动；定时扫描先看失败）。Track B 计划在启动时验证从没验证过的当前代际（`verify: None`），那时收编多半也要等它，只需在 `adoption_held` 里加一行。
+    生效的代际还没在启动时验证（`needs_start_verify`：变更或出厂层更新的代际，没有验证结果）时也不收编（发布项 17，§4.3 第 8 步）：第 13 步的 P4 早于启动时的验证，收编出的漂移代际会让它不再验证；验证通过后恢复，验证失败则转为上面那条（失败即关闭）。
+    还原照做。被扣住的技能正文审计 `drift.reverted{held: "adoption", code, generation, paths}`，`code` 为 `current_unverified`（验证失败的代际）或 `verify_pending`（等启动时的验证），`generation` 是那一代；
+    只在扣住开始或原因变化时写一次，不是每次扫描都写（`verify_pending` 转为 `current_unverified` 时再写一条）；扣住不算升级。`verify_pending` 的扣住不改变 health（没有验证结果不算失败，`status` 不是 `degraded`）。
+    两处遍历（`failed_in_force` 与生效代际）最多读 `DRIFT_WALK_LIMIT`（4096）代；更长的漂移代际链是错误，不当作“没有生效的代际”，扣住把错误当扣住（不收编，ADR 0007 失败即关闭；#436 评审），health 为 `generation: null`。
+    扣住期间技能正文留在 `LISA_HOME`。`settle_after` 的回滚（`rollback_if_current`，变更验证失败时）不像安全模式的回退那样先收编再重试：自由漂移在回滚要改的 LISA 路径上时，
+    回滚以 `Unrecovered` 结束，失败记录留给人（失败即关闭）。
+    **一直扣住的情形**：一个漂移代际已经在还没验证的代际上面时，启动时的验证只看当前代际（漂移代际，不验证），所以下面那一代永远等不到验证，扣住不会自己结束。
+    v0.2.0 照此失败即关闭发布，附下面的出路；让启动时的验证穿过漂移代际由 Track B 作为 v0.2.x 的后续（见本段末）。
+    会出现在：第 8 步补完一次中断的收编（中断前已写了日志，`an_interrupted_adoption_is_caught_up_as_one`）；卷来自本项之前的版本（那时 P4 会在没验证的出厂层更新上收编）；
+    或安全模式的回退（`fallback.rs` 的 `adopt_drift`）：T08-11 遇到 `drift_pending` 时先收编自由漂移再重试，不经过这道闸门，重试没有做出回滚时（`NotMade`、`NeedsPerson`），
+    收编出的漂移代际就留在还没验证的出厂层更新或变更上面（做出了回滚时，回滚代际在上面，那一代不再生效）。
+    看得到的：审计里一条 `drift.reverted{held: "adoption", code: "verify_pending", generation: <下面那一代>}`（只写一次）；技能正文一直留在 `LISA_HOME` 里没有收编；health 不因此变成 `degraded`（当前的漂移代际没有验证结果）。
+    人怎么出来：停掉 `andromedad`，`sudo andromeda rescue rollback --to <那条记录的 generation>`（或 `--last-good`、`sudo andromeda rescue factory-reset --level harness`）。rescue 的回滚做出一个新的当前代际，
+    来源是回滚，启动时不再验证（rescue 会说明），扣住随之结束，回滚本身会先收编自由漂移（T08 §4.10）。v0.2.x 的后续（Track B）会让 `verify_at_start` 穿过漂移收编，把结果记在生效的那一代上；失败时绝不穿过漂移收编回滚，失败成为给人的待处理项。
+    doctor 还没有这个情形的信号（Track C 的 doctor 读审计）：要找的是最近一条 `drift.reverted{held: "adoption", code: "verify_pending", generation: G}`，同时当前代际是 G 之上的漂移代际、G 仍没有验证结果，
+    这时扣住不会自己结束，应指向上面的出路。
+    还原有失败的那一轮也不收编（P4 那一轮直接拒绝启动；定时扫描先看失败）。
     测试 `p4_never_adopts_over_a_failed_change`、`p4_never_adopts_over_a_failed_rollback_or_factory_update`、`a_pass_never_adopts_over_a_failed_change_and_records_the_hold_once`、`a_pass_never_adopts_in_a_round_where_a_revert_failed`。
   - **收编之后内核报的代际**（#372 复审阻塞 2）：收编确认之后调用 `BootContext::set_generation(收编出的代际, None)`（规则不变：只有技能正文变了）。
     否则 T08-5 要求变更以存储的当前代际为基，而 `KernelJudge` 与策略比的是内核上下文里的代际，收编之后所有变更都以 `generation_conflict` 失败，直到重启（`a_change_after_an_adoption_is_not_a_generation_conflict`）。

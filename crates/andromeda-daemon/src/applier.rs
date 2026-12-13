@@ -242,8 +242,8 @@ fn deferred_apt(run: &andromeda_harness::apply::PackageRun) -> bool {
 ///   but the change's record still says `applied`: a known gap, closed by
 ///   step 8's PR (the record settled `rolled_back`);
 /// - a rollback whose own verification failed (`RolledBack`, `again`
-///   failed) is not a change's: it stays current, and nothing shows it
-///   until Track A's health check (`generation.current_verified`).
+///   failed) is not a change's: it stays current, and the health check
+///   shows it (`generation.current_verified: false`, `degraded`, #385).
 fn answer(
     settled: Settled,
     activated: Activated,
