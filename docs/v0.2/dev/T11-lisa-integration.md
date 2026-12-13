@@ -920,7 +920,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
   - 在 LISA 副本上故意改动三处（summarize 改到 strong 档、`LISA_BASE_URL` 不再接住未知名字、别名不再算有凭据），检查都失败。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
 - **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件；probe 还从 LISA 构建出的 `classify.js` 读出 `*_WORDS` 词表，`check.py` 与移植里抄的词表逐个比对。所以 LISA 改了词表，两边要一起改。
-- **还没做**：§6.1 的 LD 检查（G-E2 一致性测试见 T11-14）。
+- **还没做**：无；G-E2 的 LISA 侧已由 T11-14 接上（§8）。
 
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3
 
@@ -928,6 +928,15 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 - **记在哪**：全部通过时 `lisa.lock.toml` 写 `[capabilities] desktop_view = true`，否则 `false`；T12 构建镜像时据此生成 `/etc/andromeda/desktop.toml` 的 `lisa_view`
   （`true` → `"on"`，`false` → `"off"`）。部署配置是 Ring 0，运行时不改写；操作员可以把 `"on"` 手工改成 `"off"`，反向不允许（`andromedad --check` 报错）。
 - **运行时复核**：预检 P6（§4.2.4）。v0.34.0 不满足 LD1–LD3（F15：mac edition 回环即机主），所以出厂为 `"off"`。
+- **现状（T11-11，[`conformance/ld/check.mjs`](../../../integrations/lisa/conformance/ld/check.mjs)，`lisa-compat` 在模型变量之后跑它）**：在临时 `LISA_HOME` 里以 `LISA_EDITION=andromeda`、`LISA_WEB_REQUIRE_TOKEN=1` 与测试用的 `LISA_WEB_TOKEN` 启动固定版本 LISA 真正的 `serve --web`，
+  用真实 HTTP（`node:http`，因为 fetch 不让调用方设置 `Host`）从三种来源发请求：回环无令牌、回环带令牌、`Host` 为非回环名无令牌。在这里跑的：
+  - A1：机主级端点（`/api/devices` 配对的设备、`/api/config/status` 服务商设置）对回环无令牌拒绝（401 或 403）、带令牌 200，非回环 `Host` 无令牌也拒绝；
+  - A2：令牌不出现在任何应答里（页面与每个 API 应答），也不出现在 LISA 自己的输出里；
+  - A5：回环无令牌不能批准：`/api/client-capabilities` 与 `/api/approvals` 说 `canApprove: false`（或拒绝），决定一个批准、开始配对都被拒绝。
+  - 不在这里跑的（`desktop_view = true` 需要在旁边记下它们的证据）：A3（无令牌对话为桌面级，需要模型）、A4（层级先到钩子，需要 `full` 档或 L9）、A6（L4 的 UNIX socket 监听）、A7（不设新变量时的回归）。
+  - 判定：任何一例失败即不满足 LD1–LD3，锁文件必须写 `false`；在这里跑的全部通过而锁文件写 `false` 也失败（固定的 LISA 可能已满足，要人核对 A3、A4、A6、A7 后决定）；锁文件写 `true` 而有一例失败则失败（桌面会拿到机主权限）。
+  - 对 v0.34.0：两个开关都设了，回环无令牌仍是机主：设备与设置 200、`canApprove: true`、批准的路由放行（到“找不到”为止）、配对开始并发出设备令牌；非回环 `Host` 无令牌被拒绝；令牌没有泄露。所以不满足，与锁文件的 `desktop_view = false` 一致。
+    把锁文件改成 `true` 时检查失败；在 LISA 副本上让 `LISA_WEB_REQUIRE_TOKEN=1` 真正生效（模拟 L4）时，在这里跑的全部通过，检查要求人来决定，也失败。
 
 ## 7. 配置项
 
@@ -965,7 +974,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-8 | 污点导入与钩子侧污点 | T11-6 | M1 | 1.5 人日 |
 | T11-9 | `bwrap` 垫片、程序垫片、认领、自授权、兜底会话 | T06 `/v2/exec`、认领端点 | M1 | 5 人日 |
 | T11-10 | Web 服务加固、`lisa_web_token`、姿态降级原因 | T05、T07 | M1 | 1.5 人日 |
-| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异、bwrap 快照、插件布局与钩子语义、MCP 握手、模型变量（F24/F25）已有；§6.1 的 LD 检查待做（G-E2 见 T11-14） | T11-2、T17 | M1 | 2 人日 |
+| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异、bwrap 快照、插件布局与钩子语义、MCP 握手、模型变量（F24/F25）与 §6.1 的 LD 检查都已有（G-E2 见 T11-14） | T11-2、T17 | M1 | 2 人日 |
 | T11-12 | 调度器动作命令行、出生检查 | T04-9 | M2 | 1.5 人日 |
 | T11-13 | 六个系统技能 | T09-6 | M2 | 3 人日 |
 | T11-14 | G-E2 一致性测试（LISA 侧） | T02-12 | M2 | 3 人日 |

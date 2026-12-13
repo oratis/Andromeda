@@ -162,6 +162,14 @@ jobs:
         run: >-
           "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/models.mjs
           --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # T11 §6.1 (LD4): this LISA's real web server, started as L1/L4 would
+      # be switched on, against LD1–LD3; the answer must be lisa.lock.toml's
+      # desktop_view.
+      - name: LD checks (T11 §6.1)
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/ld/check.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
       - name: Upgrade checks (T11 §6)
         # Every check reports, whichever failed first.
         if: ${{ !cancelled() }}
