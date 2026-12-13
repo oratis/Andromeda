@@ -66,6 +66,14 @@ fn request(session: SessionId, args: &[&str]) -> ApprovalRequest {
         tainted: false,
         ttl_seconds: 600,
         confirms: vec![],
+        details: serde_json::from_value::<CallDetailsJson>(serde_json::json!({
+            "reasons": [{"code": "needs_confirmation", "message": "github.com:443 is not on the allowlist"}],
+            "taint_sources": [],
+            "session_origin": {"origin": "interactive"},
+            "envelope_mode": "auto",
+        }))
+        .unwrap()
+        .into_details(),
     }
 }
 
@@ -723,36 +731,82 @@ async fn overdue_items_are_expired_not_pending() {
 
 /// 00 §8: every wire shape has its golden (#287 review). One decided item
 /// as each audience sees it, alone and in a list, and the list's envelope
-/// (ids and times replaced, as they differ on every run).
+/// (ids and times replaced, as they differ on every run). The item is the
+/// broker's own, asked with the kernel's full account (`details` as the
+/// broker writes it: reasons with their texts, taint sources and how many
+/// were not kept, origin, mode, `confirms_for_session`, `ask_stats`),
+/// then decided: never a shape written by hand (#298 review).
 #[tokio::test]
 async fn the_wire_shapes_are_golden() {
-    use andromeda_daemon::approvals::Approval;
+    use andromeda_daemon::approvals::{Decide, DecidedBy, Decision};
     use andromeda_daemon::approvals_api::{Audience, render};
-    let item: Approval = serde_json::from_value(json!({
-        "id": "0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11", "rev": 52, "kind": "call", "state": "approved",
-        "session": "7979a783-3202-4c37-81e0-5504bb5f6049", "call": "c41d0e77-5b1a-4a8e-9f63-2b7f1d0a9e45",
-        "change": null, "generation": 17, "summary": "git push origin main",
-        "risk": "l3_external_side_effect", "reason_codes": ["needs_confirmation"], "tainted": true,
-        "scopes": ["once"], "digest_kind": "call_subject", "digest": "9".repeat(64),
-        "created_at": "2026-12-03T15:12:11Z", "expires_at": "2026-12-03T15:22:11Z",
-        "decided_at": "2026-12-03T15:13:02Z",
-        "decided_by": {"principal": "operator", "surface": "cli", "uid": 1001, "listener": "control"},
-        "decision": "approve", "scope": "once", "note": "looks right",
-        "consumed_at": null, "cancel_cause": null,
-        "audit": {"requested_seq": 48229, "decided_seq": 48231},
-        "subject": {"session": "7979a783-3202-4c37-81e0-5504bb5f6049",
-                    "actions": [{"kind": "execute", "program": "/usr/bin/git"},
-                                {"kind": "network_request"}, {"kind": "execute"}]},
-        "details": {"reasons": ["needs_confirmation"]}, "challenge": null
+    let session: SessionId =
+        serde_json::from_value(json!("7979a783-3202-4c37-81e0-5504bb5f6049")).unwrap();
+    let call: CallId =
+        serde_json::from_value(json!("c41d0e77-5b1a-4a8e-9f63-2b7f1d0a9e45")).unwrap();
+    let mut req = request(session, &["push", "origin", "main"]);
+    req.call = call;
+    req.subject.call = call;
+    req.subject.actions.push(
+        serde_json::from_value(
+            json!({"kind": "network_request", "host": "github.com", "port": 443}),
+        )
+        .unwrap(),
+    );
+    req.tainted = true;
+    req.subject.tainted = true;
+    req.summary = "git push origin main".into();
+    req.details = serde_json::from_value::<CallDetailsJson>(json!({
+        "reasons": [{"code": "needs_confirmation", "message": "github.com:443 is not on the allowlist"}],
+        "taint_sources": [{"kind": "web", "reference": "https://example.com/post",
+                           "call": "a1d0e77c-5b1a-4a8e-9f63-2b7f1d0a9e45", "at": "2026-12-03T15:01:12Z"}],
+        "taint_dropped": 2,
+        "session_origin": {"origin": "interactive"},
+        "envelope_mode": "auto",
     }))
-    .unwrap();
-    let views = json!({
+    .unwrap()
+    .into_details();
+    req.confirms = vec!["host github.com:443 (grant 7979a783)".into()];
+    req.digest = approval_digest(&req.subject);
+    let digest = req.digest.clone();
+    let asked_at: chrono::DateTime<Utc> = "2026-12-03T15:12:11Z".parse().unwrap();
+    let views = Fixture::new().await;
+    let Requested::Asked(id) = views.broker.request(req, asked_at).await.unwrap() else {
+        panic!("not asked");
+    };
+    views
+        .broker
+        .decide(
+            id,
+            Decide {
+                decision: Decision::Approve,
+                digest,
+                scope: None,
+                note: Some("looks right".into()),
+                by: DecidedBy {
+                    principal: Principal::Operator,
+                    surface: "cli".into(),
+                    uid: Some(1001),
+                    listener: Some("control".into()),
+                },
+                stopped: false,
+            },
+            asked_at + chrono::TimeDelta::seconds(51),
+        )
+        .await
+        .unwrap();
+    let item = views.broker.get(id).unwrap();
+    let mut views = json!({
         "operator": render(&item, Audience::Full, false),
         "operator_list_item": render(&item, Audience::Full, true),
         "harness": render(&item, Audience::Harness, false),
         "harness_list_item": render(&item, Audience::Harness, true),
         "viewer": render(&item, Audience::Viewer, false),
     });
+    for view in views.as_object_mut().unwrap().values_mut() {
+        assert_eq!(view["id"], json!(id));
+        view["id"] = json!("<id>");
+    }
 
     let f = Fixture::new().await;
     f.ask(f.mine, &["push"]).await;
@@ -782,6 +836,29 @@ async fn the_wire_shapes_are_golden() {
     }
     let expected: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(golden, expected);
+}
+
+/// `CallDetails` as F04 §5.1 writes it.
+#[derive(serde::Deserialize)]
+struct CallDetailsJson {
+    reasons: Vec<andromeda_core::Reason>,
+    taint_sources: Vec<andromeda_core::TaintSource>,
+    #[serde(default)]
+    taint_dropped: u64,
+    session_origin: andromeda_core::SessionOrigin,
+    envelope_mode: andromeda_core::PermissionMode,
+}
+
+impl CallDetailsJson {
+    fn into_details(self) -> andromeda_runtime::sessions::CallDetails {
+        andromeda_runtime::sessions::CallDetails {
+            reasons: self.reasons,
+            taint_sources: self.taint_sources,
+            taint_dropped: self.taint_dropped,
+            session_origin: self.session_origin,
+            envelope_mode: self.envelope_mode,
+        }
+    }
 }
 
 /// Check 2 (F04 §6.2.2, #287 re-review): the origin check gets the

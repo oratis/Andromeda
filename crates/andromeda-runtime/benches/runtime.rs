@@ -525,6 +525,10 @@ impl ApprovalPort for Approvals {
     fn consume(&self, _id: andromeda_core::ApprovalId) -> PortFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+
+    fn session_closed(&self, _session: SessionId) -> PortFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 struct Volume {

@@ -72,8 +72,8 @@ fn rules() -> RuleSet {
     .unwrap()
 }
 
-fn posture() -> Posture {
-    serde_json::from_value(json!({"kind":"disposable","boundary":"vm","principal_separation":"full",
+fn posture(kind: &str) -> Posture {
+    serde_json::from_value(json!({"kind":kind,"boundary":"vm","principal_separation":"full",
       "egress_control":"enforced","sandbox_backend":"linux","sandbox_features":[],"personal_mounts":[],
       "cpu_limit_millis":null,"memory_limit_bytes":null,"degraded":[],"determined_at":now()}))
     .unwrap()
@@ -97,8 +97,8 @@ impl Context {
     }
 }
 
-fn context() -> Arc<Context> {
-    let posture = posture();
+fn context(kind: &str) -> Arc<Context> {
+    let posture = posture(kind);
     let attestation: andromeda_core::IsolationAttestation = serde_json::from_value(
         json!({"level":"sandbox","features":[],"boundary":"vm","backend":"linux-landlock"}),
     )
@@ -220,6 +220,8 @@ struct Approvals {
     refuse: std::sync::atomic::AtomicBool,
     /// The broker refuses to ask (F04 §3.4 cooldown): a Deny.
     cooldown: std::sync::atomic::AtomicBool,
+    /// Sessions the service reported closed, in order.
+    closed: Mutex<Vec<SessionId>>,
 }
 
 impl Approvals {
@@ -233,6 +235,14 @@ impl Approvals {
 }
 
 impl ApprovalPort for Approvals {
+    fn session_closed(
+        &self,
+        session: SessionId,
+    ) -> andromeda_runtime::sessions::PortFuture<'_, Result<(), String>> {
+        self.closed.lock().unwrap().push(session);
+        Box::pin(async { Ok(()) })
+    }
+
     fn request(
         &self,
         req: ApprovalRequest,
@@ -288,6 +298,8 @@ struct Kernel {
 struct Volume {
     dir: tempfile::TempDir,
     paths: Paths,
+    /// The posture's kind: `disposable` unless a test needs another.
+    posture: &'static str,
 }
 
 impl Volume {
@@ -300,7 +312,11 @@ impl Volume {
         let paths = Paths::resolve(&InstallLayout::LinuxFhs, &cfg).unwrap();
         std::fs::create_dir_all(paths.open_sessions()).unwrap();
         std::fs::create_dir_all(paths.closed_sessions()).unwrap();
-        Self { dir, paths }
+        Self {
+            dir,
+            paths,
+            posture: "disposable",
+        }
     }
 
     fn audit_dir(&self) -> PathBuf {
@@ -350,7 +366,7 @@ impl Volume {
         let dirs = SessionDirs::new(&self.paths);
         let (index, _) = dirs.recover(audit_tail).unwrap();
         let approvals = Arc::new(Approvals::default());
-        let ctx = context();
+        let ctx = context(self.posture);
         let audit = log.clone();
         let svc = SessionService::start(
             dirs.clone(),
@@ -4161,6 +4177,151 @@ async fn a_corrupt_closed_session_taints_its_link_and_keeps_the_lineage() {
     k.stop().await;
     let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
     assert_eq!(k.dirs.read_link("web:conv_15").unwrap().unwrap(), link);
+    k.stop().await;
+}
+
+/// T04-10 part 2b (F04 §5.1 `details`): an asked call carries the kernel's
+/// account, typed: T02's reasons with their texts, the session's taint
+/// sources, its origin and its envelope's mode. What approving confirms
+/// for the session is T02's list of keys (`confirms`, F04 §3.3), not a
+/// flag: the github.com egress key under a personal posture's template,
+/// nothing for a call no `once_per_session` grant or rule covers.
+#[tokio::test]
+async fn an_asked_call_carries_the_kernels_account() {
+    // Disposable: the egress grant asks `always`.
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let web = andromeda_runtime::sessions::TaintInput {
+        kind: TaintKind::Web,
+        reference: "https://a.test/".into(),
+        call: None,
+    };
+    k.svc
+        .taint(Principal::Harness, id, vec![web], now())
+        .await
+        .unwrap();
+    let asked = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), json!([network("api.example.com")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asked.effect, Effect::Ask);
+    let sent = k.approvals.asked.lock().unwrap()[0].1.clone();
+    let details = sent.details;
+    assert_eq!(details.reasons, asked.reasons);
+    assert_eq!(details.taint_sources.len(), 1);
+    assert_eq!(details.taint_sources[0].reference, "https://a.test/");
+    assert_eq!(details.session_origin, SessionOrigin::Interactive);
+    assert_eq!(sent.confirms, Vec::<String>::new());
+    k.stop().await;
+
+    // Personal: the template's egress grants (github.com is one) confirm
+    // once per session.
+    let vol = Volume {
+        posture: "personal",
+        ..Volume::new()
+    };
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let asked = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), json!([network("github.com")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asked.effect, Effect::Ask, "{:?}", asked.reasons);
+    let sent = k.approvals.asked.lock().unwrap()[0].1.clone();
+    let details = sent.details;
+    assert_eq!(sent.confirms.len(), 1, "{:?}", sent.confirms);
+    assert!(
+        sent.confirms[0].starts_with("host github.com:443 (grant "),
+        "{:?}",
+        sent.confirms
+    );
+    assert_eq!(
+        details.envelope_mode,
+        andromeda_core::PermissionMode::AskMutating
+    );
+    k.stop().await;
+}
+
+/// #298 review: a session keeps at most 64 taint sources; the ones after
+/// that are counted, not kept, and the newest is the one dropped. An ask
+/// says how many it did not keep, so a person is not shown 64 files and
+/// nothing of the web page read last (ADR 0007).
+#[tokio::test]
+async fn an_ask_says_how_many_taint_sources_were_not_kept() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    for batch in 0..4 {
+        let files = (0..16)
+            .map(|n| andromeda_runtime::sessions::TaintInput {
+                kind: TaintKind::File,
+                reference: format!("/workspace/f{}.md", batch * 16 + n),
+                call: None,
+            })
+            .collect();
+        k.svc
+            .taint(Principal::Harness, id, files, now())
+            .await
+            .unwrap();
+    }
+    taint_at(&k, id, "https://a.test/inject", now()).await;
+    let asked = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), json!([network("api.example.com")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(asked.effect, Effect::Ask);
+    let details = k.approvals.asked.lock().unwrap()[0].1.details.clone();
+    assert_eq!(details.taint_sources.len(), 64);
+    assert!(
+        details
+            .taint_sources
+            .iter()
+            .all(|t| t.kind == TaintKind::File)
+    );
+    assert_eq!(details.taint_dropped, 1, "the web page, not kept");
+    k.stop().await;
+}
+
+/// T04-10 part 2b (F04 §5.2): a session's approvals end with it. Every
+/// close tells the broker once it is on record: the session closed, each
+/// descendant its cascade closed, and one the kernel expired.
+#[tokio::test]
+async fn closing_a_session_ends_its_approvals() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let root = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(root)).await.unwrap();
+    let lapsed = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.svc
+        .close(Principal::Harness, root, None, now())
+        .await
+        .unwrap();
+    let closed = k.approvals.closed.lock().unwrap().clone();
+    assert_eq!(closed, [child, root], "the cascade first, then the session");
+    // Interactive envelopes last 12 hours: the kernel closes it, and says so.
+    let report = k.svc.maintain(hours(13)).await.unwrap();
+    assert!(report.expired.contains(&lapsed), "{report:?}");
+    let closed = k.approvals.closed.lock().unwrap().clone();
+    assert_eq!(closed, [child, root, lapsed], "each close once");
     k.stop().await;
 }
 

@@ -93,6 +93,9 @@ pub const SCHEDULER_SHUTDOWN: Duration = Duration::from_secs(5);
 /// 4 s), then `daemon.stopping`: at most about 25 s.
 pub const SERVICES_SHUTDOWN: Duration = Duration::from_secs(15);
 
+/// How often [`Booted::maintain`] runs while serving (T03 §4.9.4).
+pub const MAINTAIN_EVERY: Duration = Duration::from_secs(60);
+
 /// The steps this build does not run yet (owners in the module doc).
 pub const PENDING_STEPS: [u8; 1] = [8];
 
@@ -538,6 +541,7 @@ async fn boot_locked(
         posture_step(paths, &config, &resolved, &context, &storage, now).await,
     )
     .await?;
+    catch_up_approvals(&approvals, &session_service, &context, now).await;
     let helper = crate::posture::HelperLink::new(helper);
     // The executor service over the link (T06-10): it serves `/v2/exec`
     // and the kernel's own runs whether or not the helper is connected yet
@@ -883,6 +887,35 @@ impl SessionsStart<'_> {
         .await
         .map_err(|e| fail("the session service", e.to_string()))?;
         Ok((broker, context, service))
+    }
+}
+
+/// Items that cannot be decided any more (T04-10 part 2b): those past
+/// their time, those of sessions closed while the kernel was down, and
+/// calls asked under another generation or posture. They could never be
+/// used again, so a failure here is logged, not fatal. It runs after step
+/// 7: before it the context holds a provisional posture, under which every
+/// item would look stale.
+async fn catch_up_approvals(
+    broker: &crate::approvals::ApprovalBroker,
+    service: &SessionService,
+    context: &crate::kernel::BootContext,
+    now: DateTime<Utc>,
+) {
+    if let Err(e) = broker.expire(now, true).await {
+        tracing::warn!(error = %e, "overdue approvals could not be expired at start");
+    }
+    let snap = andromeda_runtime::sessions::KernelContext::snapshot(context);
+    if let Err(e) = broker
+        .cancel_stale(
+            |id| service.is_open(id),
+            snap.generation,
+            &snap.posture_digest,
+            now,
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "stale approvals could not be cancelled at start");
     }
 }
 
@@ -2220,6 +2253,26 @@ impl Booted {
         out
     }
 
+    /// One round of maintenance: the sessions' (T03 §4.9.4: expiry, idle
+    /// subagents, retention, the audit and the ledger), then the approvals':
+    /// expiry, the cancellation of what can never be decided or used again
+    /// (`ApprovalBroker::cancel_stale`: the items of sessions no longer
+    /// open, which `session_closed` missed, and calls asked under another
+    /// generation or posture), and retention (F04 §5.2). Each part runs
+    /// whatever the others did; failures are logged. [`Booted::serve`] runs
+    /// it every [`MAINTAIN_EVERY`].
+    pub async fn maintain(&self, now: DateTime<Utc>) {
+        self.maintainer().run(now).await;
+    }
+
+    fn maintainer(&self) -> Maintainer {
+        Maintainer {
+            sessions: self.session_service.clone(),
+            approvals: self.approvals.clone(),
+            context: Arc::clone(&self.context),
+        }
+    }
+
     /// Stop without serving: write `daemon.stopping` and stop the writer.
     pub async fn stop(self, reason: &str) {
         stop(&self.writer, &self.audit, reason, None).await;
@@ -2308,6 +2361,8 @@ impl Booted {
         // T04-11: the drift scan while serving (T08 §4.9).
         let drift = Arc::clone(&self.drift).watch(self.drift_interval, rx.clone());
         let mut servers = tokio::task::JoinSet::new();
+        // Maintenance every minute until the stop (T03 §4.9.4, F04 §5.2).
+        servers.spawn(self.maintainer().every_minute(rx.clone()));
         for (kind, path, listener) in bound {
             let router = self.router(kind, &guard);
             let mut rx = rx.clone();
@@ -2662,6 +2717,69 @@ impl Booted {
             Services::Failed(e) => {
                 tracing::error!(error = %e, "step 13 started no service");
             }
+        }
+    }
+}
+
+/// What [`Booted::maintain`] works on, cheap to move to its task.
+struct Maintainer {
+    sessions: Option<SessionService>,
+    approvals: crate::approvals::ApprovalBroker,
+    /// The generation and posture now in force.
+    context: Arc<crate::kernel::BootContext>,
+}
+
+impl Maintainer {
+    /// [`Self::run`] every [`MAINTAIN_EVERY`], the first a minute after
+    /// start, until `stop` turns true.
+    async fn every_minute(self, mut stop: tokio::sync::watch::Receiver<bool>) {
+        let stop = async move {
+            let _ = stop.wait_for(|s| *s).await;
+        };
+        tokio::pin!(stop);
+        let mut tick = tokio::time::interval(MAINTAIN_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                () = &mut stop => break,
+                _ = tick.tick() => self.run(Utc::now()).await,
+            }
+        }
+    }
+
+    async fn run(&self, now: DateTime<Utc>) {
+        if let Some(sessions) = &self.sessions {
+            match sessions.maintain(now).await {
+                Ok(report) if !report.failed.is_empty() => {
+                    tracing::warn!(failed = ?report.failed, "session maintenance did not complete");
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "session maintenance did not run"),
+            }
+        }
+        if let Err(e) = self.approvals.expire(now, false).await {
+            tracing::warn!(error = %e, "overdue approvals could not be expired");
+        }
+        // Which sessions are open is the session service's to say: without
+        // it, nothing is cancelled for that.
+        if let Some(sessions) = &self.sessions {
+            let snap = andromeda_runtime::sessions::KernelContext::snapshot(&*self.context);
+            if let Err(e) = self
+                .approvals
+                .cancel_stale(
+                    |id| sessions.is_open(id),
+                    snap.generation,
+                    &snap.posture_digest,
+                    now,
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "stale approvals could not be cancelled");
+            }
+        }
+        if let Err(e) = self.approvals.retain(now).await {
+            tracing::warn!(error = %e, "finished approvals could not be retained");
         }
     }
 }

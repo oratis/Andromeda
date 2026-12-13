@@ -30,7 +30,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use super::ports::{
-    ApprovalRequest, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports, Requested,
+    ApprovalRequest, CallDetails, ContextSnapshot, IssueError, IssueRequest, ParentUsage, Ports,
+    Requested,
 };
 use super::record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
@@ -1647,6 +1648,12 @@ impl SessionService {
         }))
     }
 
+    /// Whether `id` is open (loaded or not).
+    #[must_use]
+    pub fn is_open(&self, id: SessionId) -> bool {
+        self.open().sessions.contains_key(&id)
+    }
+
     /// T02's verdict on a harness change for the session that proposes it
     /// (T08-7, T08 §4.7): the session's envelope, mode, grants and taint,
     /// with the change's facts from T08 (never the request's own). Nothing
@@ -2045,6 +2052,10 @@ impl SessionService {
         *guard = None;
         drop(guard);
         self.open().remove(id);
+        // Its approvals end with it (F04 §5.2); the close stands either way.
+        if let Err(e) = i.ports.approvals.session_closed(id).await {
+            tracing::warn!(session = %id, error = %e, "the closed session's approvals were not cancelled");
+        }
         Ok(Some(CloseAck {
             session: id,
             closed_at: closed.at,
@@ -2539,6 +2550,7 @@ impl SessionService {
                 .any(|a| matches!(a, Action::HarnessChange { .. }))
     }
 
+    #[allow(clippy::too_many_lines)] // T03 §4.9.2's steps, in order
     async fn authorize_inner(
         &self,
         by: Principal,
@@ -2607,10 +2619,18 @@ impl SessionService {
                 .reasons
                 .iter()
                 .any(|r| r.code == ReasonCode::Approved.as_str());
+        let details = Self::call_details(state, &verdict);
         // T01: only an `Ask` names an approval; the one an approved call
         // used goes to its audit record.
         let (verdict, approval) = self
-            .ask(id, &req, verdict, facts.as_ref(), state.taint.is_tainted())
+            .ask(
+                id,
+                &req,
+                verdict,
+                facts.as_ref(),
+                state.taint.is_tainted(),
+                details,
+            )
             .await?;
         let used = if approved { prior_approval } else { None };
         let execute = if verdict.effect == Effect::Allow {
@@ -2657,9 +2677,13 @@ impl SessionService {
         verdict: Verdict,
         facts: Option<&ApprovalFacts>,
         tainted: bool,
+        details: Option<CallDetails>,
     ) -> Result<(Verdict, Option<andromeda_core::ApprovalId>), SessionError> {
         Ok(
-            match self.approval_for(id, req, &verdict, facts, tainted).await? {
+            match self
+                .approval_for(id, req, &verdict, facts, tainted, details)
+                .await?
+            {
                 Some(Requested::Asked(a)) => (verdict, Some(a)),
                 Some(Requested::Refused { code, message }) => {
                     let mut denied = verdict;
@@ -2683,8 +2707,11 @@ impl SessionService {
         verdict: &Verdict,
         facts: Option<&ApprovalFacts>,
         tainted: bool,
+        details: Option<CallDetails>,
     ) -> Result<Option<Requested>, SessionError> {
-        let (Effect::Ask, Some((subject, want))) = (verdict.effect, &verdict.approval) else {
+        let (Effect::Ask, Some((subject, want)), Some(details)) =
+            (verdict.effect, &verdict.approval, details)
+        else {
             return Ok(None);
         };
         if let Some(f) = facts
@@ -2710,10 +2737,27 @@ impl SessionService {
                     .iter()
                     .map(andromeda_policy::ConfirmKey::describe)
                     .collect(),
+                details,
             })
             .await
             .map(Some)
             .map_err(SessionError::Approval)
+    }
+
+    /// The kernel's account a person reads for an `Ask` (F04 §5.1
+    /// `details`). What approving confirms for the session is not here:
+    /// it is `ApprovalRequest.confirms`, T02's own keys (F04 §3.3).
+    fn call_details(state: &SessionState, verdict: &Verdict) -> Option<CallDetails> {
+        if verdict.effect != Effect::Ask || verdict.approval.is_none() {
+            return None;
+        }
+        Some(CallDetails {
+            reasons: verdict.reasons.clone(),
+            taint_sources: state.taint.sources().to_vec(),
+            taint_dropped: state.taint.dropped(),
+            session_origin: state.envelope.origin.clone(),
+            envelope_mode: state.envelope.mode,
+        })
     }
 
     fn call_event(
