@@ -539,6 +539,10 @@ pub struct ChangesState {
     pub store: GenerationStore,
     pub layout: Layout,
     pub(crate) checks: Arc<KernelChecks>,
+    /// One submit at a time from `admit` to `submit` (#347 re-review): a
+    /// burst that all passed `admit` would stage its content and then be
+    /// refused for the full queue, with no record to count it by.
+    pub(crate) staging: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for ChangesState {
@@ -743,6 +747,9 @@ pub async fn submit(
         Err(refused) => return refused,
     };
     // Before T08-5 stages anything (T08 §4.14): no room, nothing written.
+    // Held until the change is recorded, so what `admit` let in is counted
+    // before the next is asked.
+    let _staging = s.staging.lock().await;
     if let Err(e) = s.service.admit(submitter, Utc::now()) {
         return change_error(&e);
     }

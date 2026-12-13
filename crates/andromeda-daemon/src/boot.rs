@@ -702,6 +702,7 @@ impl ChangesStart<'_> {
             store,
             layout: Layout::of(self.paths),
             checks: Arc::new(checks),
+            staging: Arc::default(),
         })
     }
 }

@@ -792,6 +792,48 @@ async fn a_full_queue_stages_nothing() {
     k.booted.stop("test").await;
 }
 
+/// #347 re-review: a burst of submits at 63 waiting changes stages only
+/// what `admit` lets in. Without one submit at a time, all four pass
+/// `admit`, stage their content, and three are then refused for the full
+/// queue with nothing recorded, so the cap never counts their bytes.
+#[tokio::test]
+async fn a_burst_at_the_limit_stages_only_what_is_admitted() {
+    let k = kernel!();
+    let change = |n: usize| {
+        let web = WEB.replace("\"web\"", &format!("\"w{n}\""));
+        k.body(None, &[put(&format!("services/w{n}.toml"), &web)])
+    };
+    for n in 0..62 {
+        let (status, body) = k.submit(k.operator(), &change(n)).await;
+        assert_eq!(status, 201, "{body}");
+    }
+    // What one change stages.
+    let before = objects(&k);
+    let (status, body) = k.submit(k.operator(), &change(62)).await;
+    assert_eq!(status, 201, "{body}");
+    let one = objects(&k) - before;
+    assert!(one > 0);
+    let before = objects(&k);
+    let b: Vec<String> = (100..104).map(change).collect();
+    let (u, r) = (k.operator(), &k.router);
+    let (a0, a1, a2, a3) = tokio::join!(
+        call(r, u, "POST", "/v2/changes", &b[0]),
+        call(r, u, "POST", "/v2/changes", &b[1]),
+        call(r, u, "POST", "/v2/changes", &b[2]),
+        call(r, u, "POST", "/v2/changes", &b[3]),
+    );
+    let answers = [a0, a1, a2, a3];
+    let created = answers.iter().filter(|(s, _)| *s == 201).count();
+    let refused = answers.iter().filter(|(s, _)| *s == 429).count();
+    assert_eq!((created, refused), (1, 3), "{answers:?}");
+    assert_eq!(
+        objects(&k) - before,
+        one,
+        "only the admitted change is staged"
+    );
+    k.booted.stop("test").await;
+}
+
 /// Every string that is a known value, or a time, by its name.
 fn normalized(v: Value, names: &[(&str, String)]) -> Value {
     match v {
