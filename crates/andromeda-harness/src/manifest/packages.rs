@@ -4,13 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use andromeda_core::PackageManager;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{ManifestError, parse, schema_one};
 
 const FILE: &str = "packages.toml";
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PackageEntry {
     pub name: String,
@@ -50,9 +50,14 @@ pub fn valid_package_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"+._/@-".contains(b))
 }
 
+/// `[A-Za-z0-9+._:~-]`, at most 64 bytes, and not starting with `-`: no
+/// version is spelled that way, and a manager that takes the version as an
+/// argument of its own (`cargo install --version`) could read it as an
+/// option (T08-10).
 fn valid_version(version: &str) -> bool {
     !version.is_empty()
         && version.len() <= 64
+        && !version.starts_with('-')
         && version
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"+._:~-".contains(&b))
@@ -84,6 +89,11 @@ fn manager_rule(manager: PackageManager, e: &PackageEntry) -> Option<&'static st
         // and an archive name may install a local file.
         PackageManager::Pip if !pep508_name(name) || archive(name) => {
             Some("is not a PyPI project name")
+        }
+        // `name==1.0.whl` ends in an archive suffix too, and pip installs a
+        // local file of that name when one exists (T08-10).
+        PackageManager::Pip if version.is_some_and(archive) => {
+            Some("version must be a plain version, not an archive name")
         }
         // npm: `name` or `@scope/name`. Any other `/` is a GitHub shorthand,
         // an `@` after the start smuggles in a spec, an archive name is a file.
@@ -136,7 +146,7 @@ fn npm_name(name: &str) -> bool {
 /// mixed-case names like `JSONStream` are distinct packages; apt, pkg and
 /// cargo names are compared without case) and, for npm, whether it is
 /// global.
-fn identity(manager: PackageManager, e: &PackageEntry) -> (u8, String, bool) {
+pub(crate) fn identity(manager: PackageManager, e: &PackageEntry) -> (u8, String, bool) {
     let name = match manager {
         PackageManager::Pip => {
             let mut out = String::new();
@@ -159,6 +169,40 @@ fn identity(manager: PackageManager, e: &PackageEntry) -> (u8, String, bool) {
     (manager as u8, name, e.global)
 }
 
+/// The table name of a manager in `packages.toml`.
+#[must_use]
+pub fn manager_name(manager: PackageManager) -> &'static str {
+    match manager {
+        PackageManager::Apt => "apt",
+        PackageManager::Pkg => "pkg",
+        PackageManager::Npm => "npm",
+        PackageManager::Pip => "pip",
+        PackageManager::Cargo => "cargo",
+        PackageManager::Other => "other",
+    }
+}
+
+/// Every rule of one entry on its own: the T01 name, the version, `global`
+/// only for npm, and the manager's own spellings. T08-10 runs it again on
+/// each entry it builds a command line from.
+pub(crate) fn check_entry(manager: PackageManager, e: &PackageEntry) -> Result<(), String> {
+    if !valid_package_name(&e.name) {
+        return Err(format!("\"{}\" is not a package name", e.name));
+    }
+    if let Some(v) = &e.version
+        && !valid_version(v)
+    {
+        return Err(format!("{}: version \"{v}\" is not valid", e.name));
+    }
+    if e.global && manager != PackageManager::Npm {
+        return Err(format!("{}: global is only for npm", e.name));
+    }
+    if let Some(why) = manager_rule(manager, e) {
+        return Err(format!("\"{}\" {why}", e.name));
+    }
+    Ok(())
+}
+
 /// One declared package with its manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declared<'a> {
@@ -173,6 +217,10 @@ pub struct PackageDiff {
     pub install: Vec<(PackageManager, PackageEntry)>,
     /// Entries no longer declared, in the old manifest's order.
     pub remove: Vec<(PackageManager, PackageEntry)>,
+    /// The old entries that `install` entries change the version of, in
+    /// the old manifest's order. Their package was declared before the
+    /// change, so a rollback never uninstalls it (T08-10).
+    pub replaced: Vec<(PackageManager, PackageEntry)>,
 }
 
 impl PackageDiff {
@@ -212,36 +260,10 @@ impl PackagesToml {
         schema_one(FILE, self.schema)?;
         let mut seen = BTreeSet::new();
         for d in self.entries() {
-            let manager = serde_json::to_value(d.manager)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default();
+            let manager = manager_name(d.manager);
             let e = d.entry;
-            if !valid_package_name(&e.name) {
-                return Err(ManifestError::new(
-                    FILE,
-                    format!("[[{manager}]] \"{}\" is not a package name", e.name),
-                ));
-            }
-            if let Some(v) = &e.version
-                && !valid_version(v)
-            {
-                return Err(ManifestError::new(
-                    FILE,
-                    format!("[[{manager}]] {}: version \"{v}\" is not valid", e.name),
-                ));
-            }
-            if e.global && d.manager != PackageManager::Npm {
-                return Err(ManifestError::new(
-                    FILE,
-                    format!("[[{manager}]] {}: global is only for npm", e.name),
-                ));
-            }
-            if let Some(why) = manager_rule(d.manager, e) {
-                return Err(ManifestError::new(
-                    FILE,
-                    format!("[[{manager}]] \"{}\" {why}", e.name),
-                ));
+            if let Err(why) = check_entry(d.manager, e) {
+                return Err(ManifestError::new(FILE, format!("[[{manager}]] {why}")));
             }
             if !seen.insert(identity(d.manager, e)) {
                 return Err(ManifestError::new(
@@ -263,17 +285,23 @@ impl PackagesToml {
         let old_entries: BTreeMap<_, _> = old.entries().map(|d| (key(&d), d)).collect();
         let new_keys: BTreeSet<_> = new.entries().map(|d| key(&d)).collect();
         let mut diff = PackageDiff::default();
+        let mut changed = BTreeSet::new();
         for n in new.entries() {
-            let unchanged = old_entries
-                .get(&key(&n))
-                .is_some_and(|o| o.entry.version == n.entry.version);
-            if !unchanged {
-                diff.install.push((n.manager, n.entry.clone()));
+            match old_entries.get(&key(&n)) {
+                Some(o) if o.entry.version == n.entry.version => {}
+                found => {
+                    if found.is_some() {
+                        changed.insert(key(&n));
+                    }
+                    diff.install.push((n.manager, n.entry.clone()));
+                }
             }
         }
         for o in old.entries() {
             if !new_keys.contains(&key(&o)) {
                 diff.remove.push((o.manager, o.entry.clone()));
+            } else if changed.contains(&key(&o)) {
+                diff.replaced.push((o.manager, o.entry.clone()));
             }
         }
         diff
