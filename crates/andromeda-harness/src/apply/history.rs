@@ -82,7 +82,7 @@ pub fn rollback_if_current(
 
 /// [`rollback`], with the package step or without it (the fallback), and
 /// the generation that must be current, if any.
-fn rollback_with(
+pub(super) fn rollback_with(
     store: &GenerationStore,
     layout: &ApplyLayout,
     rollback: &Rollback<'_>,
