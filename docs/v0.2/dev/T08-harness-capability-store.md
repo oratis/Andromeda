@@ -348,7 +348,8 @@ $ANDROMEDA_HOME/
   - **`source`**：只来自出厂层的项为 `factory`；其余取 `since_generation` 那一代的来源。
 - **接线（Track A，T04）**：
   - 启动第 8 步打开存储后调用 `ensure_active(&store, &Layout::of(&paths), now)`，错误映射到启动失败码。
-  - `GET /v2/harness` 已在 andromedad 的端点表里，处理函数返回 `harness_view(&store, &layout)`（不依赖 axum）。
+  - `GET /v2/harness` 已挂上（T04 §4.3 第 12 步，[`harness_route.rs`](../../../crates/andromeda-daemon/src/harness_route.rs)）：处理函数在阻塞线程上调用 `harness_view(&store, &layout)` 并原样序列化，
+    读不出答 503 `storage_unavailable`（`details.reason` 为 `harness_view`）。主体按 00 §4.3（tool 以外都可以）；`viewer` 还没有脱敏器，中间件答 403（T04-13，v0.3）。
   - 线上格式见 [`tests/golden/harness_view.json`](../../../crates/andromeda-harness/tests/golden/harness_view.json)。
 
 **实现（T08-15）**：`GenerationStore::prune`（[`store/prune.rs`](../../../crates/andromeda-harness/src/store/prune.rs)），测试在 [`tests/prune.rs`](../../../crates/andromeda-harness/tests/prune.rs)。
@@ -991,6 +992,7 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 ```
 
 `component` 的取值与 [目标架构 §4.2](../02-target-architecture.md) 的映射表一致。出厂层的条目 `source` 为 `factory`。
+**现状**：andromedad 已挂上这一行，原样返回 `harness_view` 的结果；`viewer` 暂答 403（还没有脱敏器，T04-13）。其余 `/v2/generations*` 读接口仍是 404。
 
 ### 4.12 失败路径
 

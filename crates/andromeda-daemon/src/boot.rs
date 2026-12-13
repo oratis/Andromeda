@@ -2044,6 +2044,10 @@ impl Booted {
             exec: self.exec.clone(),
         };
         let changes = self.changes.clone();
+        let harness = crate::harness_route::HarnessState {
+            store: changes.store.clone(),
+            layout: changes.layout.clone(),
+        };
         ENDPOINTS
             .iter()
             .filter_map(|e| {
@@ -2093,6 +2097,9 @@ impl Booted {
                     }
                     (_, "/v2/changes/{id}/apply") => {
                         axum::routing::post(crate::change_routes::apply).with_state(changes.clone())
+                    }
+                    (_, "/v2/harness") => {
+                        get(crate::harness_route::get).with_state(harness.clone())
                     }
                     (Some(m), "/v2/secrets/{name}") if m == axum::http::Method::PUT => {
                         axum::routing::put(crate::secrets::put).with_state(secrets.clone())
