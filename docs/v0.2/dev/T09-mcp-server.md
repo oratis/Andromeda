@@ -410,7 +410,7 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 - 列表在本服务器启动时读取一次。LISA 不处理 `list_changed`（§3），工具变更由 T04 重启 `lisa` 生效（T11 §12 第 10 条）。
 - 调用：gate 把它翻译成 `Execute{program: "$ANDROMEDA_HOME/harness/tools/<name>/<argv[0]>", args: argv[1..], cwd: "/workspace", env: Minimal,
   network: requires.network 为空 ? none : allowlist, write_roots: requires.files 中 read_write 的根, limits: 清单 [limits]}`；`taint_output` 非空时放行即打该类污点。
-  本服务器认领后 `POST /v2/exec`，`stdin_b64` = `canonical_json(arguments)` 的 base64。授权如何由清单的 `requires` 生成，归 T02/T08（§9 第 2 条）。
+  本服务器认领后 `POST /v2/exec`，`stdin_b64` = `canonical_json(arguments)` 的 base64。授权在会话信封里预置，每个工具一条只覆盖其入口程序的 `Exec` 授权（T02 §4.5“代际工具的授权”）。
 - 输出：stdout 作为文本（外置围栏）；非零退出码 → `isError: true`，附 stderr 末尾 4 KiB。**图像到不了模型**：LISA 把 MCP 的图像内容换成 `[image]`（§3），
   T13 的 `desktop_screenshot` 在 L10 落地前只能把 PNG 写进 `/workspace/.andromeda/screens/` 并返回路径。
 
@@ -611,7 +611,7 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
 ## 9. 未决问题
 
 1. SDK 1.32.2 的缺省请求超时与协议版本列表需在 T11-1 核实；若超时不是 60 s，调整 §4.4.4 的 50 s 与 45 s。
-2. 代际工具被调用时，内核如何把清单的 `requires` 变成覆盖这次 `Execute` 的授权（会话信封里预置，还是按工具名临时签发）未在 T02/T08 定义。
+2. ~~代际工具被调用时，内核如何把清单的 `requires` 变成覆盖这次 `Execute` 的授权~~ **已决定**（T02/T08 所有者，2026-12-13）：信封里预置，见 T02 §4.5“代际工具的授权”。
 3. 是否提供 v0.1 的 `task.*` 工具（02 §6.2 提到）。v0.2 倾向不提供，持久任务由 LISA 自己的任务引擎负责。
 4. 是否在 `andromeda_exec` 里允许 `network: "full"`。T02 出厂模板不授予，暂不开放。
 

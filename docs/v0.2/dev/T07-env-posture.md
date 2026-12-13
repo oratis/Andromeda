@@ -324,6 +324,7 @@ principal_separation = Full  当且仅当  s 存在 且 s.uid_separation 且 s.f
 egress_control = Enforced    若 s 存在 且 s.egress_filter
                = Cooperative 若 report.egress_proxy_running
                = None        其他
+（andromedad 里 egress_proxy_running 为真：第 10 步的监听口后面总有 T06 的出网代理，执行从它拿凭据。所以没有包过滤的容器是 cooperative，出网接线第一部分起）
 sandbox_backend  = s 存在 ? s.backend : "none"
 sandbox_features = s 存在 ? s.features : {}；report.mounts 为 null、含 M0 挂载，
                    或 kind = Personal 而 personal 为空时，去掉 PersonalDataHidden
