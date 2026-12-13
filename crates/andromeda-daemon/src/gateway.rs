@@ -1492,6 +1492,7 @@ impl ModelGateway {
     /// `gateway_bind` (69) when the address cannot be bound;
     /// `secrets_config_invalid` (78) for a configuration step 1 did not
     /// catch (none is known).
+    #[allow(clippy::too_many_lines)] // Step 10's wiring, one part after another.
     pub async fn start(step: StepTen<'_>) -> Result<Self, StartupFailure> {
         let (deploy, config, listener) = bind(step.config).await?;
         let addr = deploy.listen();
