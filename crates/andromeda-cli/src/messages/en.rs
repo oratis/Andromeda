@@ -813,10 +813,14 @@ fn approvals(message: &ApprovalsMsg) -> String {
             "--scope session would also allow, for the rest of this session: {}",
             grants.join("; ")
         ),
-        ApprovalsMsg::ConfirmsGrants => {
-            "Approving also confirms this session's grants: later calls under them are not asked."
-                .to_owned()
-        }
+        ApprovalsMsg::ConfirmsForSession => "Approving also confirms for this session (later \
+                                             calls like these are not asked again):"
+            .to_owned(),
+        ApprovalsMsg::ConfirmsForSessionKey { key } => format!("  - {key}"),
+        ApprovalsMsg::ConfirmsForSessionUnknown => "Whether approving also confirms anything \
+                                                    for this session: unknown (andromedad did \
+                                                    not say)"
+            .to_owned(),
         ApprovalsMsg::Binds { text } => format!("Also bound by the digest: {text}"),
         ApprovalsMsg::Scopes { scopes } => format!("Scopes offered: {}", scopes.join(" | ")),
         ApprovalsMsg::Digest { short } => format!("Digest: sha256 {short}"),

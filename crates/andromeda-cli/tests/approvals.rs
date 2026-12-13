@@ -319,7 +319,8 @@ fn item() -> Value {
         "decided_at": null, "decided_by": null, "decision": null, "scope": null, "note": null,
         "consumed_at": null, "cancel_cause": null, "audit": {"requested_seq": 48229, "decided_seq": null},
         "subject": subject,
-        "details": {"reasons": [{"code": "needs_confirmation", "message": "github.com:443 is not on the allowlist"}],
+        "details": {"confirms_for_session": [],
+                    "reasons": [{"code": "needs_confirmation", "message": "github.com:443 is not on the allowlist"}],
             "taint_sources": [{"kind": "web", "reference": "https://example.com/post", "at": "2026-12-03T15:01:12Z"}],
             "session_origin": {"origin": "interactive"}, "ask_stats": {"window_seconds": 3600, "asked": 3, "denied": 1}},
         "challenge": null})
@@ -915,7 +916,10 @@ fn every_bound_field_is_shown() {
     let mut approval = item();
     approval["digest"] = json!(digest(&subject));
     approval["subject"] = subject;
-    approval["details"]["confirms_session_grants"] = json!(true);
+    approval["details"]["confirms_for_session"] = json!([
+        "program /usr/bin/git (rule mode_ask_mutating)",
+        "write \u{1b}[2J.git/hooks"
+    ]);
     let server = serve(daemon_with(&approval));
     let output = andromeda(&server.path, &["approvals", "show", ID]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
@@ -929,7 +933,9 @@ fn every_bound_field_is_shown() {
         "limits max_processes 512 · memory_bytes 2147483648 · output_bytes 1048576 · wall_seconds 120",
         "{\"future_field\":\"later\"}",
         "--scope session would also allow, for the rest of this session: {\"host\":{\"host\":\"github.com\",\"match\":\"exact\"},\"port\":443,\"type\":\"network\"}",
-        "Approving also confirms this session's grants",
+        "Approving also confirms for this session",
+        "  - program /usr/bin/git (rule mode_ask_mutating)",
+        "  - write \\x1b[2J.git/hooks",
         "\"something_new\":{\"x\":1}",
     ] {
         assert!(stdout.contains(shown), "{shown}\n{stdout}");
@@ -1042,4 +1048,32 @@ fn a_decision_through_the_cli_never_sets_no_new_privs() {
         "{stderr}"
     );
     assert!(stderr.contains("NoNewPrivileges="), "{stderr}");
+}
+
+/// #254: `[]` confirms nothing more and shows nothing; an answer without
+/// the list is unknown (ADR 0007), said so, never taken as "nothing".
+#[test]
+fn what_approving_confirms_for_the_session_is_never_guessed() {
+    let mut approval = item();
+    let server = serve(daemon_with(&approval));
+    let output = andromeda(&server.path, &["approvals", "show", ID]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        !text(&output.stdout).contains("for this session"),
+        "{}",
+        text(&output.stdout)
+    );
+
+    approval["details"]
+        .as_object_mut()
+        .unwrap()
+        .remove("confirms_for_session");
+    let server = serve(daemon_with(&approval));
+    let output = andromeda(&server.path, &["approvals", "show", ID]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("anything for this session: unknown"),
+        "{}",
+        text(&output.stdout)
+    );
 }

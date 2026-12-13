@@ -712,8 +712,12 @@ fn approvals(message: &ApprovalsMsg) -> String {
         ApprovalsMsg::SessionGrants { grants } => {
             format!("选 --scope session 时本会话内还将允许  {}", grants.join("；"))
         }
-        ApprovalsMsg::ConfirmsGrants => {
-            "批准同时确认本会话的授权：之后在这些授权下的调用不再询问。".to_owned()
+        ApprovalsMsg::ConfirmsForSession => {
+            "批准同时为本会话确认下列各项（之后同样的调用不再询问）：".to_owned()
+        }
+        ApprovalsMsg::ConfirmsForSessionKey { key } => format!("  - {key}"),
+        ApprovalsMsg::ConfirmsForSessionUnknown => {
+            "批准是否还为本会话确认了别的：未知（andromedad 没有说）".to_owned()
         }
         ApprovalsMsg::Binds { text } => format!("摘要还绑定了    {text}"),
         ApprovalsMsg::Scopes { scopes } => format!("可选范围        {}", scopes.join(" | ")),

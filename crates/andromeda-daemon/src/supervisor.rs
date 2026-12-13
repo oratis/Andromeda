@@ -51,7 +51,7 @@ use tokio::time::Instant;
 
 use crate::config;
 
-type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Ready this long, the backoff starts again from its first step.
 pub const READY_RESET: Duration = Duration::from_secs(60);
@@ -409,6 +409,32 @@ pub struct LastExit {
     pub signal: Option<String>,
 }
 
+/// A critical service that reached `Failed` (F07 §3.3): what safe mode
+/// records in its marker (F07 §5.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CriticalFailure {
+    pub service: String,
+    /// Restarts counted in the crash window.
+    pub restarts: usize,
+    pub window_seconds: u64,
+    /// The last run's exit code or signal, when it started and the helper
+    /// reported its end.
+    pub last_exit: Option<(Option<i32>, Option<String>)>,
+    /// Why the last attempt failed.
+    pub reason: String,
+}
+
+/// Safe mode's step 1 (F07 §4.3, T04-12): a critical service that reaches
+/// `Failed` runs it in its own task, before its failing `service.exited`
+/// (`safe_mode: true`) is audited. So the marker exists before the record
+/// that says so, and the failure is never lost to a channel that is full
+/// or not yet listened to (#311 review minor 4). `safe_mode::Entry` in
+/// production.
+pub trait OnCritical: Send + Sync + 'static {
+    /// Record `failure`; errors are the implementation's to log.
+    fn failed(&self, failure: CriticalFailure) -> BoxFut<'_, ()>;
+}
+
 /// One service as `GET /v2/services` shows it (the fields F06 §3.3 has
 /// that the supervisor knows; CPU and memory come with the cgroup reader).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -443,7 +469,8 @@ struct Shared {
     crash_window: Duration,
     commands: BTreeMap<String, mpsc::Sender<Command>>,
     order: Vec<String>,
-    critical: broadcast::Sender<String>,
+    critical: broadcast::Sender<CriticalFailure>,
+    on_critical: Option<Arc<dyn OnCritical>>,
 }
 
 impl Shared {
@@ -531,11 +558,14 @@ impl Supervisor {
     /// after are ready. A service that comes after one of another profile
     /// does not wait for it. A service whose file probe lies outside
     /// `cfg.probe_roots` or under one of `cfg.probe_forbidden` is never
-    /// started and shows `Failed`.
+    /// started and shows `Failed`. A critical service that reaches
+    /// `Failed` runs `on_critical` (safe mode's step 1) before its failing
+    /// `service.exited` is audited.
     ///
     /// # Errors
     /// The whole set fails `start_order` (a duplicate, an unknown name in
     /// `after`, a cycle); T08 refuses such a generation before it is active.
+    #[allow(clippy::too_many_arguments)] // the supervisor's collaborators, each once
     pub fn start(
         services: Vec<ServiceManifest>,
         deployment_profile: &str,
@@ -544,6 +574,7 @@ impl Supervisor {
         audit: &Arc<dyn ServiceAudit>,
         cfg: &SupervisorConfig,
         logs_dir: &Path,
+        on_critical: Option<Arc<dyn OnCritical>>,
     ) -> Result<Self, ManifestError> {
         // Validated as a whole, then filtered, so a dependency that only
         // exists under another profile is not an error here.
@@ -582,6 +613,7 @@ impl Supervisor {
             commands,
             order: order.clone(),
             critical,
+            on_critical,
         });
         for name in &order {
             let spec = by_name.remove(name).unwrap_or_else(|| unreachable!());
@@ -662,9 +694,10 @@ impl Supervisor {
         }
     }
 
-    /// Names of critical services that reached `Failed` (safe mode, T04-12).
+    /// Critical services that reached `Failed` (T04-12), after safe mode's
+    /// step 1 (`on_critical`) recorded each.
     #[must_use]
-    pub fn critical_failures(&self) -> broadcast::Receiver<String> {
+    pub fn critical_failures(&self) -> broadcast::Receiver<CriticalFailure> {
         self.shared.critical.subscribe()
     }
 }
@@ -1017,17 +1050,18 @@ impl Service {
                 s.detail = Some("the helper did not report the exit".into());
             }
         });
-        self.audit(
-            "service.exited",
-            json!({
-                "code": exit.and_then(|e| e.code),
-                "signal": exit.and_then(|e| e.signal.clone()),
-                "oom_kill": exit.is_some_and(|e| e.oom_kill),
-                "ready": ran.ready_for.is_some(),
-                "next": next,
-            }),
-        )
-        .await
+        let mut data = json!({
+            "code": exit.and_then(|e| e.code),
+            "signal": exit.and_then(|e| e.signal.clone()),
+            "oom_kill": exit.is_some_and(|e| e.oom_kill),
+            "ready": ran.ready_for.is_some(),
+            "next": next,
+        });
+        if next == "failed" && self.spec.critical {
+            // F07 §4.3 step 1: this failure puts the kernel in safe mode.
+            data["safe_mode"] = json!(true);
+        }
+        self.audit("service.exited", data).await
     }
 
     /// Park after an audit failure: never run unaudited.
@@ -1162,24 +1196,37 @@ impl Service {
         }
         if window.len() >= self.cfg.crash_max as usize {
             self.set(ServiceState::Exited, |_| {});
-            let audited = match &ran {
-                Some(r) => self.exited(r, "failed").await,
-                // Never started: the transition itself is the record.
-                None => {
-                    self.audit(
-                        "service.exited",
-                        json!({"started": false, "next": "failed", "detail": reason}),
-                    )
-                    .await
-                }
-            };
             let restarts = window.len();
+            let failure = self.spec.critical.then(|| CriticalFailure {
+                service: self.name.clone(),
+                restarts,
+                window_seconds: self.cfg.crash_window.as_secs(),
+                last_exit: ran
+                    .as_ref()
+                    .and_then(|r| r.exit.as_ref())
+                    .map(|e| (e.code, e.signal.clone())),
+                reason: reason.clone(),
+            });
+            // F07 §4.3 step 1: the marker first, then the record that says so.
+            if let (Some(failure), Some(on_critical)) = (&failure, &self.shared.on_critical) {
+                on_critical.failed(failure.clone()).await;
+            }
+            let audited = if let Some(r) = &ran {
+                self.exited(r, "failed").await
+            } else {
+                // Never started: the transition itself is the record.
+                let mut data = json!({"started": false, "next": "failed", "detail": reason});
+                if self.spec.critical {
+                    data["safe_mode"] = json!(true);
+                }
+                self.audit("service.exited", data).await
+            };
             self.set(ServiceState::Failed, |s| {
                 s.restarts_in_window = restarts;
                 s.detail = Some(format!("crash loop: {reason}"));
             });
-            if self.spec.critical {
-                let _ = self.shared.critical.send(self.name.clone());
+            if let Some(failure) = failure {
+                let _ = self.shared.critical.send(failure);
             }
             return if audited.is_ok() {
                 Next::Park

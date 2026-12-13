@@ -450,7 +450,7 @@ harness 自述（不可信）  git push origin main
   然后是摘要绑定的全部内容：工具（`subject.tool`）、内核解析出的动作——`execute` 写程序与参数（空参数、含空格或引号等的参数按 JSON 加引号，`["push origin"]` 不会看成两个参数），
   其后各行为 cwd 与 network、env 模式、**每个环境变量一行**（`NAME=值`）、每个 `write_roots`、全部非空的 limit，动作里本 CLI 不认识的字段以规范化 JSON 列出；
   cwd、环境变量的值与写入根同参数一样，异常时加引号（`/repo · network none` 不会看成多出的字段）；
-  `network_request` 写主机与端口；其他种类写规范化 JSON——`--scope session` 会加的授权（`subject.offered_grants`，只在可选范围里有 `session` 时列出，带污点的会话没有这一项）、`details.confirms_session_grants` 的提示，
+  `network_request` 写主机与端口；其他种类写规范化 JSON——`--scope session` 会加的授权（`subject.offered_grants`，只在可选范围里有 `session` 时列出，带污点的会话没有这一项）、`details.confirms_for_session`（#254：批准同时为本会话确认的各项，按 `andromedad` 的措辞每项一行；`[]` 不显示，没有这个列表时写“未知”而不是当作没有，ADR 0007），
   主题里其余字段（`call`、`envelope`、`input_digest`、代际、姿态摘要……）以规范化 JSON 列为“摘要还绑定了”，以后新增的字段也不会漏显示；
   **最后**才是 harness 自述，标为不可信（变更事项先列 `details.operations`，再列自述与理由）。显示哪一种按 `digest_kind` 决定（与本地核对一致），不按 `kind`；确认码提示里的污点提醒也以核对过的主题为准。之后是原因、可选范围、摘要前 16 位与后 4 位、本会话最近一小时的询问与拒绝次数。所有守护进程文本都转义（#280 评审后）。
 - ID 可给完整 ID，或至少前 8 个字符（§4.4 第 6 条）：在最近 200 个事项（`state=all`）里唯一匹配才用，没有匹配退出 7，多个匹配退出 2。
