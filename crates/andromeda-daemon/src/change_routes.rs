@@ -342,14 +342,26 @@ impl std::fmt::Debug for KernelChecks {
     }
 }
 
+/// What the executor can run for packages now, as the package step
+/// (`ExecPackages`) sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackageChannels {
+    /// T06's `privileged_executor()`.
+    pub privileged_executor: bool,
+    /// The egress proxy runs ([`crate::executor::egress_proxy`]).
+    pub egress_proxy: bool,
+}
+
 /// The directories of the `package-install` profile's `PATH`.
 const PACKAGE_PATH: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
 
 impl KernelChecks {
     /// From the install: the built-in providers and rules, the path
-    /// variables, the price table, and the package managers the image has.
-    /// apt runs at the next start until T06's `privileged_executor()` is
-    /// wired here (the posture, step 7): V11 says so on the change.
+    /// variables, the price table, and the package managers the image has
+    /// with what the executor can run now (`channels`): apt now only with
+    /// the root executor and the egress proxy (else at the next start, and
+    /// V11 says so on the change); npm, pip and cargo installs only with
+    /// the proxy (else refused at proposal).
     ///
     /// # Errors
     /// A built-in file cannot be read.
@@ -357,6 +369,7 @@ impl KernelChecks {
         paths: &Paths,
         secrets: Arc<SecretStore>,
         pricing: bool,
+        channels: PackageChannels,
     ) -> Result<Self, String> {
         let read = |path: std::path::PathBuf| {
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
@@ -378,7 +391,11 @@ impl KernelChecks {
                     .collect(),
             },
             pricing,
-            packages: ImagePackageManagers::probe(false, &dirs),
+            packages: ImagePackageManagers::probe(
+                channels.privileged_executor && channels.egress_proxy,
+                channels.egress_proxy,
+                &dirs,
+            ),
             lisa: crate::start::lisa_manifest(paths).ok(),
         })
     }
@@ -565,6 +582,9 @@ pub struct ChangesState {
     /// burst that all passed `admit` would stage its content and then be
     /// refused for the full queue, with no record to count it by.
     pub(crate) staging: Arc<tokio::sync::Mutex<()>>,
+    /// The broker's [`crate::approvals::ChangeFollower`], which it holds
+    /// only weakly: kept alive with the routes.
+    pub(crate) _follower: Arc<dyn crate::approvals::ChangeFollower>,
 }
 
 impl std::fmt::Debug for ChangesState {

@@ -589,10 +589,31 @@ async fn boot_locked(
     // `components_not_ready` until `serve` has the parts it reloads.
     let applier = crate::change_routes::ApplierSlot::default();
     let parts_cell = crate::applier::PartsCell::default();
+    let packages = exec.as_ref().map(|service| {
+        Arc::new(crate::packages::ExecPackages::new(
+            Arc::clone(service),
+            paths.clone(),
+            Arc::clone(&context),
+            crate::executor::egress_proxy(service),
+        ))
+    });
+    // An interrupted apply's packages, which step 8 could not undo
+    // without the executor (#380 review): undone now, or left for the
+    // operator, so its journal does not refuse every later apply.
+    if let Some(packages) = &packages {
+        crate::start_recovery::recover_packages(
+            paths,
+            &storage.audit,
+            Arc::clone(packages) as Arc<dyn andromeda_harness::apply::PackageStep + Send + Sync>,
+            now,
+        )
+        .await;
+    }
     applier.set(Arc::new(crate::applier::KernelApplier::new(
         paths.clone(),
         storage.audit.clone(),
         parts_cell.clone(),
+        packages,
     )));
     let changes = stopping_on_failure(
         &storage,
@@ -604,6 +625,12 @@ async fn boot_locked(
             context: &context,
             secrets: &secrets,
             pricing: models.providers().pricing().enabled,
+            package_channels: crate::change_routes::PackageChannels {
+                privileged_executor: exec.as_ref().is_some_and(|s| s.privileged_executor()),
+                egress_proxy: exec
+                    .as_ref()
+                    .is_some_and(|s| crate::executor::egress_proxy(s)),
+            },
             applier: &applier,
             // Step 8's per-change outcomes (#345): what a crash left in
             // `applying` settled; `Unknown` is dropped.
@@ -970,6 +997,9 @@ struct ChangesStart<'a> {
     context: &'a Arc<crate::kernel::BootContext>,
     secrets: &'a Arc<andromeda_gateway::SecretStore>,
     pricing: bool,
+    /// What V11 says about package managers: the same facts the package
+    /// step reads (#380 review).
+    package_channels: crate::change_routes::PackageChannels,
     applier: &'a crate::change_routes::ApplierSlot,
     /// Step 8's per-change outcomes (#345), settled before the first sync.
     recovered: Vec<(andromeda_core::ChangeId, crate::changes::Recovered)>,
@@ -1024,8 +1054,18 @@ impl ChangesStart<'_> {
         if let Err(e) = service.sync(now).await {
             tracing::warn!(error = %e, "changes could not follow the approval broker at start");
         }
-        let checks =
-            KernelChecks::of(self.paths, Arc::clone(self.secrets), self.pricing).map_err(fail)?;
+        // From here a decision, a cancel, an expiry or a closed session
+        // moves its change before the broker answers (#409 review), not at
+        // the next periodic follow.
+        let follower: Arc<dyn crate::approvals::ChangeFollower> = Arc::new(service.clone());
+        self.approvals.follow_changes(Arc::downgrade(&follower));
+        let checks = KernelChecks::of(
+            self.paths,
+            Arc::clone(self.secrets),
+            self.pricing,
+            self.package_channels,
+        )
+        .map_err(fail)?;
         Ok(ChangesState {
             service,
             sessions: self.sessions.clone(),
@@ -1033,11 +1073,33 @@ impl ChangesStart<'_> {
             layout: Layout::of(self.paths),
             checks: Arc::new(checks),
             staging: Arc::default(),
+            _follower: follower,
         })
     }
 }
 
 /// The `/v2/approvals` routes (F04 §5).
+/// The T08-7 `/v2/changes` rows, by method and path (split out of
+/// `Booted::routes` as `approvals_route` is, to keep that one readable).
+fn change_route(
+    method: Option<axum::http::Method>,
+    path: &str,
+    state: &crate::change_routes::ChangesState,
+) -> Option<MethodRouter> {
+    use crate::change_routes::{apply, get_one, list, preview_one, submit, withdraw};
+    use axum::http::Method;
+    use axum::routing::post;
+    Some(match (method, path) {
+        (Some(m), "/v2/changes") if m == Method::POST => post(submit).with_state(state.clone()),
+        (Some(m), "/v2/changes") if m == Method::GET => get(list).with_state(state.clone()),
+        (_, "/v2/changes/{id}") => get(get_one).with_state(state.clone()),
+        (_, "/v2/changes/{id}/preview") => post(preview_one).with_state(state.clone()),
+        (_, "/v2/changes/{id}/withdraw") => post(withdraw).with_state(state.clone()),
+        (_, "/v2/changes/{id}/apply") => post(apply).with_state(state.clone()),
+        _ => return None,
+    })
+}
+
 fn approvals_route(
     path: &str,
     state: &crate::approvals_api::ApprovalsState,
@@ -2205,6 +2267,10 @@ impl Booted {
         };
         let approvals = self.approvals_state();
         let changes = self.changes.clone();
+        let harness = crate::harness_route::HarnessState {
+            store: changes.store.clone(),
+            layout: changes.layout.clone(),
+        };
         ENDPOINTS
             .iter()
             .filter_map(|e| {
@@ -2237,26 +2303,11 @@ impl Booted {
                         .with_state(Arc::clone(&self.emergency)),
                     (_, "/v2/resume") => axum::routing::post(crate::stop::resume)
                         .with_state(Arc::clone(&self.emergency)),
-                    (Some(m), "/v2/changes") if m == axum::http::Method::POST => {
-                        axum::routing::post(crate::change_routes::submit)
-                            .with_state(changes.clone())
+                    (method, path) if path.starts_with("/v2/changes") => {
+                        change_route(method, path, &changes)?
                     }
-                    (Some(m), "/v2/changes") if m == axum::http::Method::GET => {
-                        get(crate::change_routes::list).with_state(changes.clone())
-                    }
-                    (_, "/v2/changes/{id}") => {
-                        get(crate::change_routes::get_one).with_state(changes.clone())
-                    }
-                    (_, "/v2/changes/{id}/preview") => {
-                        axum::routing::post(crate::change_routes::preview_one)
-                            .with_state(changes.clone())
-                    }
-                    (_, "/v2/changes/{id}/withdraw") => {
-                        axum::routing::post(crate::change_routes::withdraw)
-                            .with_state(changes.clone())
-                    }
-                    (_, "/v2/changes/{id}/apply") => {
-                        axum::routing::post(crate::change_routes::apply).with_state(changes.clone())
+                    (_, "/v2/harness") => {
+                        get(crate::harness_route::get).with_state(harness.clone())
                     }
                     (Some(m), "/v2/secrets/{name}") if m == axum::http::Method::PUT => {
                         axum::routing::put(crate::secrets::put).with_state(secrets.clone())
@@ -2698,8 +2749,14 @@ impl Booted {
         )
         .with_gateway(self.model_gateway.ports());
         match &self.executor {
-            Some(executor) => parts
-                .with_selftests(Arc::clone(executor) as Arc<dyn crate::selftest::SelftestRunner>),
+            Some(exec) => parts
+                .with_selftests(Arc::clone(exec) as Arc<dyn crate::selftest::SelftestRunner>)
+                .with_present(Arc::new(crate::packages::ExecPackages::new(
+                    Arc::clone(exec),
+                    self.paths.clone(),
+                    Arc::clone(&self.context),
+                    crate::executor::egress_proxy(exec),
+                ))),
             None => parts,
         }
     }
