@@ -29,7 +29,7 @@ use andromeda_runtime::{
     StateTransitionRequest, TaskService,
 };
 use chrono::Utc;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory as _, Parser, Subcommand, ValueEnum};
 
 use crate::failure::CliError;
 use crate::messages::Lang;
@@ -102,6 +102,11 @@ enum Command {
     Whoami,
     /// Show the CLI version, build commit and target, and the daemon's version.
     Version,
+    /// Print the shell completion script for bash, zsh or fish on stdout.
+    Completions {
+        #[arg(value_enum)]
+        shell: cmd::completions::Shell,
+    },
     /// Store, list and delete the providers' API keys (operator).
     Keys {
         #[command(subcommand)]
@@ -124,6 +129,12 @@ enum Command {
     /// Check andromedad, the posture, services, providers and this machine;
     /// the first stop when something is wrong.
     Doctor(cmd::doctor::DoctorArgs),
+    /// When andromedad cannot help: status, clear the stop or safe mode,
+    /// verify the audit log (root; through andromedad when it answers).
+    Rescue {
+        #[command(subcommand)]
+        command: Option<cmd::rescue::RescueCommand>,
+    },
     /// Run a command as `agent` through the executor; its output and exit
     /// code pass through.
     Exec(cmd::exec::ExecArgs),
@@ -593,11 +604,13 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Mcp { command } => mcp::run(&command, &context.socket),
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
+        Command::Completions { shell } => cmd::completions::run(&Cli::command(), shell),
         Command::Keys { command } => cmd::keys::run(&context, &command),
         Command::Services { command } => cmd::control::services(&context, &command),
         Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
         Command::Resume => cmd::control::resume(&context),
         Command::Doctor(args) => cmd::doctor::run(&context, &args),
+        Command::Rescue { command } => cmd::rescue::run(&context, command.as_ref()),
         Command::Exec(args) => cmd::exec::exec(&context, &args),
         Command::Task { command } => run_task(
             &context,

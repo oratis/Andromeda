@@ -286,6 +286,12 @@ struct Running {
     exited: bool,
     killed: bool,
     stopped: bool,
+    /// Killed because a personal mount appeared that its sandbox was not
+    /// decided against (T06 §4.14, [`ExecService::posture_changed`]).
+    posture_changed: bool,
+    /// The posture's personal mounts its sandbox was decided against: the
+    /// ones it hides, or was granted (empty for an apt run).
+    mounts: Vec<PathBuf>,
     /// A run of the root apt channel (`ExecService::apt`).
     apt: bool,
     /// The execution has a terminal (operator, `tty: true`).
@@ -424,6 +430,13 @@ fn canonical(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 impl ExecService {
+    /// Where `allowlist` and `full` executions get their proxy credential
+    /// (`None`: no proxy, no proxy variables).
+    #[must_use]
+    pub fn egress(&self) -> Option<&EgressConfig> {
+        self.inner.config.egress.as_ref()
+    }
+
     /// Build the service and settle executions left in the in-flight table
     /// by a previous instance (`exec.finished` with `orphaned`).
     ///
@@ -565,6 +578,11 @@ impl ExecService {
         let (signal_tx, signal_rx) = mpsc::channel(8);
         let id = job.id;
         if let Some(entry) = lock(&self.inner.running).get_mut(&id) {
+            // Killed by a posture change before it had a channel: the kill
+            // waits in it for the process (the driver forwards it).
+            if entry.posture_changed {
+                let _ = signal_tx.try_send(Control::Signal(Signal::Kill, SignalTarget::Group));
+            }
             entry.control = Some(signal_tx);
         }
         tokio::spawn(drive(Arc::clone(&self.inner), job, tx, signal_rx));
@@ -818,6 +836,22 @@ impl ExecService {
             {
                 return Err(ExecError::Concurrency);
             }
+            // A personal mount that appeared since the posture was read
+            // (T06 §4.14): the posture service puts a new posture in the
+            // context before it announces the change, so an execution
+            // registered from here on is either refused now or found by
+            // `posture_changed` under this lock.
+            if inner
+                .ctx
+                .posture()
+                .personal_mounts
+                .iter()
+                .any(|m| !posture.personal_mounts.contains(m))
+            {
+                return Err(ExecError::PostureViolation(
+                    "a personal mount appeared while the request was checked".into(),
+                ));
+            }
             running.insert(
                 id,
                 Running {
@@ -827,6 +861,8 @@ impl ExecService {
                     exited: false,
                     killed: false,
                     stopped: false,
+                    posture_changed: false,
+                    mounts: posture.personal_mounts.clone(),
                     apt: false,
                     tty: tty.is_some(),
                     input_turn: Arc::default(),
@@ -1173,6 +1209,37 @@ impl ExecService {
             .await
     }
 
+    /// A new posture with personal mounts (T06 §4.14): every running
+    /// execution whose sandbox was decided against a posture without one of
+    /// `mounts` is killed (its process group; the helper ends what is left
+    /// when it exits) and ends `posture_changed`. Not `kill_all{tool}`: that
+    /// would end the generation's tool services as well, which the
+    /// supervisor restarts on its own terms (`restart_on_new_mounts`). An
+    /// execution whose sandbox already covers every mount (a re-evaluation
+    /// that lists every mount as new) and the apt channel (root, the
+    /// kernel's package step) go on. Returns how many were killed.
+    pub async fn posture_changed(&self, mounts: &[PathBuf]) -> usize {
+        let controls: Vec<Option<mpsc::Sender<Control>>> = {
+            let mut running = lock(&self.inner.running);
+            running
+                .values_mut()
+                .filter(|r| !r.exited && !r.apt && !r.posture_changed)
+                .filter(|r| mounts.iter().any(|m| !r.mounts.contains(m)))
+                .map(|r| {
+                    r.posture_changed = true;
+                    r.control.clone()
+                })
+                .collect()
+        };
+        let killed = controls.len();
+        for control in controls.into_iter().flatten() {
+            let _ = control
+                .send(Control::Signal(Signal::Kill, SignalTarget::Group))
+                .await;
+        }
+        killed
+    }
+
     /// Use another backend from now on: T04 calls this after reconnecting
     /// to a restarted helper. Running executions keep their connections.
     pub fn replace_backend(&self, backend: Arc<dyn SandboxBackend>) {
@@ -1349,12 +1416,14 @@ impl Outbox {
 
 /// The exit reason of a process that exited on its own terms.
 fn exit_reason(inner: &Inner, id: ExecId, flow: &Flow, exit: &crate::proto::Exit) -> ExitReason {
-    let (killed, stopped) = lock(&inner.running)
+    let (killed, stopped, posture_changed) = lock(&inner.running)
         .get(&id)
-        .map(|r| (r.killed, r.stopped))
+        .map(|r| (r.killed, r.stopped, r.posture_changed))
         .unwrap_or_default();
     if stopped {
         ExitReason::Stopped
+    } else if posture_changed {
+        ExitReason::PostureChanged
     } else if flow.timed_out || exit.backstop {
         ExitReason::Timeout
     } else if flow.hangup != Hangup::No {

@@ -23,6 +23,7 @@ macro_rules! crash_point {
 
 pub mod audit;
 pub mod audit_export;
+pub mod audit_offline;
 pub mod audit_wire;
 pub mod chain;
 #[cfg(feature = "fault-injection")]
