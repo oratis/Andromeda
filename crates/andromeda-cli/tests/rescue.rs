@@ -469,11 +469,25 @@ fn andromedad(
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut first = String::new();
             let _ = reader.read_line(&mut first);
+            // The headers, then the body they announce: an unread body
+            // makes the client's write fail (EPIPE) on some platforms.
+            let mut length = 0usize;
             let mut line = String::new();
             while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
+                }
                 line.clear();
             }
-            log.lock().unwrap().push(first.trim().to_owned());
+            let mut sent = vec![0; length];
+            let _ = std::io::Read::read_exact(&mut reader, &mut sent);
+            log.lock().unwrap().push(format!(
+                "{} {}",
+                first.trim(),
+                String::from_utf8_lossy(&sent)
+            ));
             let body = if first.starts_with("POST") {
                 r#"{"service":"web","state":"starting"}"#
             } else {
@@ -1105,12 +1119,12 @@ fn factory_reset_levels_where_they_can_run() {
     );
     assert_eq!(harness.status.code(), Some(0), "{}", text(&harness.stderr));
     let requests = seen.lock().unwrap().clone();
-    assert!(
-        requests
-            .iter()
-            .any(|r| r.starts_with("POST /v2/generations/rollback")),
-        "{requests:?}"
-    );
+    let rollback = requests
+        .iter()
+        .find(|r| r.starts_with("POST /v2/generations/rollback"))
+        .unwrap_or_else(|| panic!("{requests:?}"));
+    let body: Value = serde_json::from_str(rollback.rsplit(' ').next().unwrap()).unwrap();
+    assert_eq!(body, serde_json::json!({"to": 1}), "{rollback}");
 }
 
 /// Opening the log for `rescue.invoked` repairs a torn tail as startup
@@ -1200,4 +1214,129 @@ fn restore_backup_refuses_what_it_cannot_trust() {
     let _seen = andromedad(&socket, r#"{"status":"ok","stopped":{"active":false}}"#);
     let online = rescue_on(&socket, &v.config, &["restore-backup", "--yes"], true);
     assert_eq!(online.status.code(), Some(6), "{}", text(&online.stderr));
+}
+
+/// The single-volume layout (#342 review): the configured workspace is a
+/// link to `$ANDROMEDA_HOME/workspace`. The real workspace is emptied, dot
+/// files and `.home/` included, and the link stays.
+#[test]
+fn factory_reset_empties_the_real_workspace_behind_its_link() {
+    let v = volume();
+    lived_in(&v);
+    let link = v.dir.path().join("workspace");
+    fs::remove_dir_all(&link).unwrap();
+    let real = v.paths.home().join("workspace");
+    fs::create_dir_all(real.join(".home/.config")).unwrap();
+    fs::write(real.join(".bashrc"), "x\n").unwrap();
+    fs::write(real.join(".home/.config/tool"), "x\n").unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    v.kernel_owned();
+    let output = v.rescue(&["--yes", "factory-reset", "--level", "all"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        names(&real),
+        Vec::<String>::new(),
+        "the real workspace is empty"
+    );
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link stays"
+    );
+}
+
+/// What it cannot trust it leaves, and says so with exit 1; the rest goes
+/// on (#342 review): the audit log unwritable refuses the reset unless
+/// --without-audit; `kernel/x/audit` is not the kept `kernel/audit`; a
+/// link planted as `lisa` goes and its target stays; a FIFO and a socket
+/// go without being opened.
+#[test]
+fn factory_reset_trusts_nothing_it_meets() {
+    let v = volume();
+    lived_in(&v);
+    let (_, active) = list_segments(&v.paths.audit_dir()).unwrap().pop().unwrap();
+    fs::set_permissions(&active, fs::Permissions::from_mode(0o400)).unwrap();
+    let refused = v.rescue(&["--yes", "factory-reset", "--level", "all"], true);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused.stderr));
+    assert!(text(&refused.stderr).contains("rescue.invoked could not be written"));
+    assert!(v.paths.stopped_file().exists(), "nothing changed");
+    fs::set_permissions(&active, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let nested = v.paths.kernel_dir().join("x/audit");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("kept?"), "no").unwrap();
+    let outside = v.dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("precious"), "keep\n").unwrap();
+    let lisa = v.paths.home().join("lisa");
+    fs::remove_dir_all(&lisa).unwrap();
+    std::os::unix::fs::symlink(&outside, &lisa).unwrap();
+    let logs = v.paths.logs_dir();
+    assert!(
+        Command::new("mkfifo")
+            .arg(logs.join("fifo"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    drop(UnixListener::bind(logs.join("sock")).unwrap());
+    v.kernel_owned();
+    let started = std::time::Instant::now();
+    let output = v.rescue(&["--yes", "factory-reset", "--level", "all"], true);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        !v.paths.kernel_dir().join("x").exists(),
+        "only the top-level audit is kept"
+    );
+    assert!(v.paths.audit_dir().exists());
+    assert!(
+        fs::symlink_metadata(&lisa).is_err(),
+        "the planted link goes"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("precious")).unwrap(),
+        "keep\n"
+    );
+    assert_eq!(names(&logs), ["rescue.log"]);
+}
+
+/// A bind mount inside the workspace on the same filesystem (same device
+/// number): never entered, listed as left, exit 1, the mounted directory
+/// untouched. Needs root and `CAP_SYS_ADMIN`: the docker job with
+/// `ANDROMEDA_TEST_SYS_ADMIN=1` runs it.
+#[test]
+fn factory_reset_leaves_a_bind_mount_alone() {
+    if std::env::var_os("ANDROMEDA_TEST_SYS_ADMIN").is_none_or(|v| v != "1") || !is_root() {
+        eprintln!("skipped: needs root and CAP_SYS_ADMIN (ANDROMEDA_TEST_SYS_ADMIN=1)");
+        return;
+    }
+    let v = volume();
+    let workspace = lived_in(&v);
+    let host = v.dir.path().join("host-code");
+    fs::create_dir_all(&host).unwrap();
+    fs::write(host.join("main.rs"), "fn main() {}\n").unwrap();
+    let point = workspace.join("code");
+    fs::create_dir_all(&point).unwrap();
+    let mounted = Command::new("mount")
+        .args(["--bind"])
+        .arg(&host)
+        .arg(&point)
+        .status()
+        .unwrap();
+    assert!(mounted.success(), "mount --bind");
+    let output = v.rescue(&["--yes", "factory-reset", "--level", "all"], false);
+    let _ = Command::new("umount").arg(&point).status();
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("a mount point"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(host.join("main.rs")).unwrap(),
+        "fn main() {}\n"
+    );
 }

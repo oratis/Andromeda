@@ -1125,6 +1125,9 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::ResetHarnessDone { generation: None } => {
             "已生成一个内容等于出厂（第 1 代）的代际；andromedad 验证后生效。".to_owned()
         }
+        RescueMsg::ResetRollbackNotServed => {
+            "这个 andromedad 还不提供 POST /v2/generations/rollback（T08-11 的路由）：什么都没改。待直接模式可用后，停掉它再运行 `factory-reset --level harness`。".to_owned()
+        }
         RescueMsg::ResetKeepIgnored { level } => {
             format!("--keep-workspace 只对 --level all 有意义；与 --level {level} 同用时忽略。")
         }

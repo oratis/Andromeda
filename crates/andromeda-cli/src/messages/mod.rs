@@ -404,6 +404,7 @@ pub(crate) enum RescueMsg {
     ResetKeepIgnored {
         level: String,
     },
+    ResetRollbackNotServed,
     PermsRefusedLeft {
         count: usize,
     },
@@ -2171,6 +2172,7 @@ mod tests {
             RescueMsg::ResetOnlineOnlyHarness { .. } => "ResetOnlineOnlyHarness",
             RescueMsg::ResetHarnessDone { .. } => "ResetHarnessDone",
             RescueMsg::ResetKeepIgnored { .. } => "ResetKeepIgnored",
+            RescueMsg::ResetRollbackNotServed => "ResetRollbackNotServed",
             RescueMsg::PermsRefusedLeft { .. } => "PermsRefusedLeft",
             RescueMsg::SafeModeUnknown => "SafeModeUnknown",
             RescueMsg::Volume { .. } => "Volume",
@@ -2195,7 +2197,7 @@ mod tests {
         }
     }
 
-    const RESCUE_VARIANTS: usize = 59;
+    const RESCUE_VARIANTS: usize = 60;
 
     #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
     fn rescue_samples() -> Vec<RescueMsg> {
@@ -2236,6 +2238,7 @@ mod tests {
             RescueMsg::ResetKeepIgnored {
                 level: text("harness"),
             },
+            RescueMsg::ResetRollbackNotServed,
             RescueMsg::NeedsRoot,
             RescueMsg::Hung { pid: text("4242") },
             RescueMsg::LockUnreadable {

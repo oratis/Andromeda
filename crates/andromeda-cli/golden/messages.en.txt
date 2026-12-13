@@ -300,6 +300,7 @@
 [Rescue::ResetHarnessDone] Generation 18 has the factory content (generation 1's); andromedad verifies and activates it.
 [Rescue::ResetHarnessDone] A generation with the factory content (generation 1's) was made; andromedad verifies and activates it.
 [Rescue::ResetKeepIgnored] --keep-workspace applies only to --level all; ignored with --level harness.
+[Rescue::ResetRollbackNotServed] This andromedad does not serve POST /v2/generations/rollback yet (T08-11's route): nothing was changed. Stop it and run `factory-reset --level harness` in direct mode once that is available.
 [Rescue::NeedsRoot] rescue needs root for everything but `andromeda rescue status` (read through andromedad): run it with sudo
 [Rescue::Hung] andromedad (or another rescue) holds the state volume (pid 4242) but andromedad does not answer. Stop it first (restart the container, or `systemctl stop andromedad`), then run rescue again; rescue never works past a running andromedad.
 [Rescue::LockUnreadable] cannot take /srv/andromeda/kernel/.lock: Permission denied (os error 13)

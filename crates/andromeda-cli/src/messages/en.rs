@@ -1283,6 +1283,12 @@ fn rescue(message: &RescueMsg) -> String {
                                                              content (generation 1's) was made; \
                                                              andromedad verifies and activates it."
             .to_owned(),
+        RescueMsg::ResetRollbackNotServed => "This andromedad does not serve POST \
+                                              /v2/generations/rollback yet (T08-11's route): \
+                                              nothing was changed. Stop it and run \
+                                              `factory-reset --level harness` in direct mode once \
+                                              that is available."
+            .to_owned(),
         RescueMsg::ResetKeepIgnored { level } => {
             format!("--keep-workspace applies only to --level all; ignored with --level {level}.")
         }
