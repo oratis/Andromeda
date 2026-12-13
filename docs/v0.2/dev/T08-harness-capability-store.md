@@ -410,7 +410,7 @@ $ANDROMEDA_HOME/
 }
 ```
 
-**摘要**：对 `{base_generation, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 取 sha256。
+**摘要**：对 `{base_generation, proposer, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 取 sha256（`Proposal::content_digest`）。提出者在摘要里：同样的内容换一个提出者，就是另一个需要确认的变更。
 待确认事项绑定的就是它；人批准的是这个摘要对应的内容，之后内容变一个字节摘要就不同。
 
 ### 4.6 变更状态机

@@ -57,7 +57,7 @@ CLI 与 TUI 的布局和按键（[T10](./T10-cli-console.md)）；宿主应用�
 3. **读到末尾才能批准**：详情没有滚动到末尾时批准键无效（T10 §4.7）；变更的每个文件都要翻过。
 4. **不可信文本一律转义**：控制字符、ESC、双向控制符、零宽字符显示为可见转义（T10 §4.4 第 7 条）。
 5. **摘要可见、回传完整**：界面显示摘要前 16 位与后 4 位；决定请求回传完整摘要。CLI 与 console 在发出决定前**本地重算摘要**
-   （调用：对 `subject` 按 §5.3 的规则；变更：对 `details` 中的基础代际、操作清单与归类），与 `digest` 不符即报内部错误、不发送决定。
+   （调用：对 `subject` 按 §5.3 的规则；变更：对 `details` 中的基础代际、提出者、操作清单与归类），与 `digest` 不符即报内部错误、不发送决定。
 6. 显示剩余时间，以及本会话最近一小时内被询问、被拒绝的次数（`details.ask_stats`）。
 
 ### 3.3 批准范围
@@ -325,7 +325,7 @@ files, effects, warnings, why, taint_sources, ask_stats}`，其中 `files`、`ef
 | `tainted`、`reason_codes` | 人在“无污点”时批准，执行时会话已带污点 |
 | `change_digest` | 仅当 `HarnessChange` 经 `/authorize` 出现时使用；变更管线本身用下面的变更摘要 |
 
-**变更**：`digest = ` T08 §4.5 的变更摘要，即 `{base_generation, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 的 sha256。
+**变更**：`digest = ` T08 §4.5 的变更摘要，即 `{base_generation, proposer, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 的 sha256。
 文件内容经 sha256 进入摘要；`apply` 再次核对 `expected_digest` 与基础代际（T08 §4.8 第 1、2 步），物化时按 sha256 从对象库取内容。
 
 **不参与摘要**：`summary`、`title`、`rationale`（自由文本）、时间戳、`ApprovalId`、`scope`（由批准人选择，签名决定里另行签入）。
