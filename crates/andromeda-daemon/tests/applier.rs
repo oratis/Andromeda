@@ -60,12 +60,23 @@ impl Kernel {
 
     /// The operator's change putting `path` in the andromeda domain.
     async fn submit(&self, path: &str, content: &str) -> Value {
+        self.submit_all(&[(path, content, "0644")]).await
+    }
+
+    /// The operator's change putting each `(path, content, mode)`.
+    async fn submit_all(&self, files: &[(&str, &str, &str)]) -> Value {
+        let operations: Vec<Value> = files
+            .iter()
+            .map(|(path, content, mode)| {
+                json!({"op": "put", "domain": "andromeda", "path": path, "mode": mode,
+                       "content_b64": b64(content.as_bytes())})
+            })
+            .collect();
         let body = json!({
             "base_generation": self.generation(),
             "title": "a change",
             "rationale": "asked for",
-            "operations": [{"op": "put", "domain": "andromeda", "path": path, "mode": "0644",
-                            "content_b64": b64(content.as_bytes())}],
+            "operations": operations,
         });
         let (status, answer) = call(
             &self.router,
@@ -360,6 +371,113 @@ async fn a_package_change_runs_the_package_step() {
             .join("packages")
             .join(andromeda_daemon::packages::OWNED_FILE)
             .exists()
+    );
+    k.booted.stop("test").await;
+}
+
+/// Approve `change`'s item as the operator; the change follows.
+async fn approve(k: &Kernel, change: &Value) -> andromeda_core::ApprovalId {
+    let item = change["decision"]["approval"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let digest = k.booted.approvals.get(item).unwrap().digest;
+    k.booted
+        .approvals
+        .decide(
+            item,
+            Decide {
+                decision: Decision::Approve,
+                digest,
+                scope: None,
+                note: None,
+                by: DecidedBy {
+                    principal: Principal::Operator,
+                    surface: "cli".into(),
+                    uid: Some(k.operator()),
+                    listener: Some("control".into()),
+                },
+                stopped: false,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    k.booted.changes.service.sync(Utc::now()).await.unwrap();
+    item
+}
+
+/// A change that asks a person (a policy that adds egress) applies end to
+/// end once approved, and uses its approval: the item is consumed and
+/// `generation.activated` names it (#378 review).
+#[tokio::test]
+async fn a_change_a_person_approved_applies_and_uses_the_approval() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    let before = k.generation();
+    // A new egress host: a policy change that adds egress asks a person,
+    // and only the policy reloads.
+    let change = k
+        .submit(
+            "policy/90-extra.toml",
+            "schema = 1\n\n[[egress]]\nid = \"extra\"\nhosts = [\"api.example.test\"]\n",
+        )
+        .await;
+    assert_eq!(change["state"], "awaiting_approval", "{change}");
+    let item = approve(&k, &change).await;
+    let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
+    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
+    let (status, answer) = k
+        .apply(&json!({"id": record["id"], "digest": record["proposal"]["digest"]}))
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["change"]["state"], "applied");
+    assert_eq!(k.generation(), before + 1);
+    assert!(
+        k.booted.approvals.get(item).unwrap().consumed_at.is_some(),
+        "the approval is used"
+    );
+    let activated = records(&k.f, "generation.activated");
+    assert_eq!(activated.last().unwrap()["data"]["approval"], json!(item));
+    k.booted.stop("test").await;
+}
+
+/// #378 review: when the audit log refuses `generation.activated`, the
+/// activation is still settled: reloaded, verified, its journal
+/// acknowledged and the context naming it, rather than left with a journal
+/// that refuses every later apply (`recovery_pending`) until a restart.
+/// The audit log's own failure is what health shows.
+#[tokio::test]
+async fn an_activation_the_audit_log_refuses_is_still_settled() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    let before = k.generation();
+    let change = k.submit(SCHEDULE, BEAT).await;
+    // The next record written, `generation.activated`, fails.
+    k.booted
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let _ = k.apply(&change).await;
+    let made = before + 1;
+    assert_eq!(k.generation(), made, "settled: the context names it");
+    let store = k.store();
+    assert_eq!(store.pointers().unwrap().current.unwrap().get(), made);
+    let meta = store
+        .meta(andromeda_core::GenerationId::new(made).unwrap())
+        .unwrap();
+    assert_eq!(meta.verify.map(|v| v.ok), Some(true), "verified");
+    let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
+    assert!(
+        !k.booted
+            .paths
+            .changes_dir()
+            .join(id.to_string())
+            .join("journal.json")
+            .exists(),
+        "no journal left to refuse later applies"
     );
     k.booted.stop("test").await;
 }

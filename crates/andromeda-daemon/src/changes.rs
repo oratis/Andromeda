@@ -369,10 +369,13 @@ pub const VERIFICATION_FAILED: &str = "verification_failed";
 /// `applied`, its `result` marked `verified: false` with the failure.
 pub const VERIFICATION_UNRECOVERED: &str = "verification_unrecovered";
 
-/// No production [`Applier`] in this build (T08-7 part 2, Track B's): an
-/// apply answers 503 `apply_unavailable` with this `details.reason`, and
-/// the change stays `approved`, untouched. A production build never
-/// answers it once Track B's applier is in.
+/// The applier cannot apply the change: there is none ([`Applier::wired`],
+/// the slot's [`crate::change_routes::NotWired`]), or not this part of it
+/// ([`Applier::unwired_part`], then with `details.part`). An apply answers
+/// 503 `apply_unavailable` with this `details.reason`, and the change stays
+/// `approved`, untouched. A production build answers it only for a change
+/// to `packages.toml` (`part: "packages"`), until the package step (#380)
+/// is in.
 pub const APPLY_NOT_WIRED: &str = "not_wired";
 
 /// The applier is wired but the kernel's parts it reloads are not up yet

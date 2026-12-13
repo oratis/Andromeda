@@ -152,25 +152,35 @@ impl KernelApplier {
                 )
             })
             .await
-            .map_err(|e| failure("internal", format!("the apply did not finish: {e}")))?
+            // Whether the switch happened is unknown (a panic after step
+            // 7): never "not applied" (ADR 0007). Unverified without a
+            // generation keeps the change `applying`, for step 8's
+            // recovery to settle from the store (#378 review).
+            .map_err(|e| {
+                tracing::error!(change = %change.change(), error = %e, "the apply did not finish: the change stays applying");
+                ApplyFailure {
+                    code: VERIFICATION_UNRECOVERED.into(),
+                    message: format!("the apply did not finish ({e}): whether it switched is unknown"),
+                    activated: None,
+                }
+            })?
             .map_err(|e| failure(e.code(), e.to_string()))?
         };
         let activated = Activated {
             generation: applied.generation,
             previous: applied.previous,
         };
-        // Recorded before anything acknowledges the journal: refused, the
-        // journal stays and the next start records the activation (#345).
-        if let Err(e) = record_activated(&self.audit, change, &applied, now).await {
-            return Err(ApplyFailure {
-                code: VERIFICATION_UNRECOVERED.into(),
-                message: format!(
-                    "generation {} is current but its activation could not be audited ({e}): \
-                     the next start records it",
-                    applied.generation
-                ),
-                activated: Some(activated),
-            });
+        // Recorded before anything acknowledges the journal. Refused (the
+        // audit log has failed, which health shows), the activation is
+        // settled all the same: left unsettled, its journal would refuse
+        // every later apply (`recovery_pending`) until a restart, and the
+        // kernel would not reload (#378 review). The record is tried again
+        // once settled.
+        let unrecorded = record_activated(&self.audit, change, &applied, now)
+            .await
+            .err();
+        if let Some(e) = &unrecorded {
+            tracing::error!(generation = %applied.generation, error = %e, "generation.activated could not be recorded: settling the activation all the same");
         }
         let settle = Settle {
             store,
@@ -183,25 +193,70 @@ impl KernelApplier {
                 p.channel() == andromeda_harness::package_apply::AptChannel::Closed
             }),
         };
-        match activation::settle(&settle, &*parts, &applied, now).await {
-            Settled::Verified(_) => Ok(activated),
-            Settled::RolledBack { failed, .. } => Err(failure(
-                VERIFICATION_FAILED,
-                format!("rolled back: {}", failures(&failed)),
-            )),
-            Settled::Unrecovered { failed, why } => Err(ApplyFailure {
+        let settled = activation::settle(&settle, &*parts, &applied, now).await;
+        if unrecorded.is_some()
+            && let Err(e) = record_activated(&self.audit, change, &applied, now).await
+        {
+            tracing::error!(generation = %applied.generation, error = %e, "generation.activated is still not recorded");
+        }
+        answer(settled, activated, &*parts)
+    }
+}
+
+/// The change service's answer for how the activation settled (T08-9).
+/// A generation left current with its verification failed is the person's
+/// item (T04-12's owner, 2026-12-13): its own failed `verify` record in
+/// `meta.json`, which `settle` wrote, durable across restarts and cleared
+/// when another generation becomes current. No safe mode, no marker, no
+/// runtime rollback of its own (the port stays `NoRollback`, T04 §4.6).
+fn answer(
+    settled: Settled,
+    activated: Activated,
+    parts: &dyn Parts,
+) -> Result<Activated, ApplyFailure> {
+    match settled {
+        Settled::Verified(_) => Ok(activated),
+        Settled::RolledBack {
+            failed,
+            generation,
+            again,
+        } => {
+            // `settle` has the context name the rollback either way.
+            let message = if again.result.ok {
+                format!(
+                    "rolled back to generation {generation}: {}",
+                    failures(&failed)
+                )
+            } else {
+                tracing::error!(%generation, "the rollback failed its own verification: it stays current, for a person");
+                format!(
+                    "rolled back to generation {generation}, whose own verification failed too \
+                     ({}): it stays current, for a person; the change failed: {}",
+                    failures(&again),
+                    failures(&failed)
+                )
+            };
+            Err(failure(VERIFICATION_FAILED, message))
+        }
+        Settled::Unrecovered { failed, why } => {
+            // Current although not verified: the context names it, or every
+            // later proposal meets `generation_conflict` until a restart
+            // (#378 review). Its failed verification is the person's item.
+            parts.settled(activated.generation);
+            tracing::error!(generation = %activated.generation, %why, "the generation failed its verification and was not rolled back: it stays current, for a person");
+            Err(ApplyFailure {
                 code: VERIFICATION_UNRECOVERED.into(),
                 message: format!("{why}: {}", failures(&failed)),
                 activated: Some(activated),
-            }),
-            Settled::Superseded { failed, current } => Err(failure(
-                "generation_conflict",
-                format!(
-                    "generation {current} became current meanwhile, so nothing was rolled back: {}",
-                    failures(&failed)
-                ),
-            )),
+            })
         }
+        Settled::Superseded { failed, current } => Err(failure(
+            "generation_conflict",
+            format!(
+                "generation {current} became current meanwhile, so nothing was rolled back: {}",
+                failures(&failed)
+            ),
+        )),
     }
 }
 
@@ -297,6 +352,7 @@ async fn record_activated(
     event.data = json!({
         "generation": generation,
         "previous": applied.previous,
+        "source": "change",
         "change": change.change(),
         "approval": change.approval(),
         "by": change.by().principal(),
@@ -308,4 +364,131 @@ async fn record_activated(
         .append(event, Durability::Sync, now)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use andromeda_core::GenerationId;
+    use andromeda_harness::store::VerifyResult;
+
+    use super::*;
+    use crate::reload::Verification;
+
+    /// Records what the context was told is current.
+    #[derive(Default)]
+    struct Context(Mutex<Vec<GenerationId>>);
+
+    impl Parts for Context {
+        fn ports(&self, _: GenerationId) -> Box<dyn crate::activation::Ports + '_> {
+            unreachable!("answer reloads nothing")
+        }
+
+        fn settled(&self, generation: GenerationId) {
+            self.0.lock().unwrap().push(generation);
+        }
+    }
+
+    fn g(n: u64) -> GenerationId {
+        GenerationId::new(n).unwrap()
+    }
+
+    fn verification(ok: bool, failure: &str) -> Verification {
+        Verification {
+            result: VerifyResult {
+                ok,
+                checks: Vec::new(),
+            },
+            failures: if ok {
+                Vec::new()
+            } else {
+                vec![(failure.into(), "it failed".into())]
+            },
+            lisa_restarted: false,
+            not_run: Vec::new(),
+        }
+    }
+
+    fn activated() -> Activated {
+        Activated {
+            generation: g(3),
+            previous: g(2),
+        }
+    }
+
+    /// #378 review blocker: a generation left current although its
+    /// verification failed (no rollback) is answered with the generation,
+    /// so the change is `applied`, unverified, and the context names it:
+    /// otherwise every later proposal is a `generation_conflict`.
+    #[test]
+    fn an_unrecovered_activation_keeps_the_generation_named() {
+        let context = Context::default();
+        let refused = answer(
+            Settled::Unrecovered {
+                failed: verification(false, "reload.schedules"),
+                why: "the rollback met LISA's writes".into(),
+            },
+            activated(),
+            &context,
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, VERIFICATION_UNRECOVERED);
+        assert_eq!(refused.activated, Some(activated()));
+        assert!(
+            refused.message.contains("reload.schedules"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(*context.0.lock().unwrap(), [g(3)]);
+    }
+
+    /// A rollback whose own verification failed is said so, not reported
+    /// as a plain rollback; a rollback that verified is.
+    #[test]
+    fn a_rollback_that_failed_too_is_said_so() {
+        let context = Context::default();
+        let rolled_back = |again_ok| {
+            answer(
+                Settled::RolledBack {
+                    failed: verification(false, "reload.schedules"),
+                    generation: g(4),
+                    again: verification(again_ok, "policy.load"),
+                },
+                activated(),
+                &context,
+            )
+            .unwrap_err()
+        };
+        let plain = rolled_back(true);
+        assert_eq!(plain.code, VERIFICATION_FAILED);
+        assert!(!plain.message.contains("failed too"), "{}", plain.message);
+        let twice = rolled_back(false);
+        assert_eq!(twice.code, VERIFICATION_FAILED);
+        assert!(twice.message.contains("failed too") && twice.message.contains("policy.load"));
+        assert_eq!(
+            context.0.lock().unwrap().len(),
+            0,
+            "settle names the rollback"
+        );
+    }
+
+    /// Superseded by another activation: `generation_conflict`, nothing
+    /// claimed as current.
+    #[test]
+    fn a_superseded_activation_is_a_generation_conflict() {
+        let context = Context::default();
+        let refused = answer(
+            Settled::Superseded {
+                failed: verification(false, "reload.schedules"),
+                current: g(5),
+            },
+            activated(),
+            &context,
+        )
+        .unwrap_err();
+        assert_eq!(refused.code, "generation_conflict");
+        assert_eq!(refused.activated, None);
+        assert_eq!(context.0.lock().unwrap().len(), 0);
+    }
 }
