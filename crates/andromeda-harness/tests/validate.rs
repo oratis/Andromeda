@@ -1272,6 +1272,12 @@ fn v11_defers_apt_and_refuses_what_cannot_run() {
             .expect("a next-start warning");
         assert_eq!(warning.severity, Severity::Warning);
         assert!(warning.message.contains("apt:"), "{}", warning.message);
+        // The next start installs; it never removes (#380 review).
+        assert!(
+            warning.message.contains("stays installed"),
+            "{}",
+            warning.message
+        );
         assert!(
             !p.classification.packages.is_empty(),
             "{:?}",

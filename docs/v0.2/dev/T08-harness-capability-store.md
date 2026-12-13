@@ -712,11 +712,12 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 - **接线（T08-8，#243）**：#243 的 `PackageStep` 在第 4 步调用 `apply_recorded`，把每次记录写进日志，在第 9 步验证失败时调用 `undo`，并保存 `owned_after` 的结果；`packages.present` 由 T08-9 接入验证表，`andromedad` 的端口经包步骤（`ExecPackages`，`PresentProbe`）对新增的包跑 `check_present`（#380 review；没有执行器时仍回答“未接线”）。#243 的 `PackageStep::run` 为此加一个记录回调。适配层（守护进程）只需在两边之间搬运序列化的 `ApplyReport`：#243 的 `undo(change, generation, run)` 把 `run` 读回 `ApplyReport`、核对计划的 `Approval`，再调用 `undo(报告, 执行者)`。
 - **andromedad 里的软件包步骤（[`packages.rs`](../../../crates/andromeda-daemon/src/packages.rs)，测试在 [`tests/packages.rs`](../../../crates/andromeda-daemon/tests/packages.rs)）**：`ExecPackages` 实现 `PackageStep`，生产 `Applier` 用它跑变更与回滚（`settle` 的回滚同一个步骤反向跑）。
   - **跑**：按差异、工具账户的家目录与当前代际拥有的 apt 包建计划，在 T08-8 的阻塞线程上用运行时句柄驱动 `apply_recorded`，每次报告写进日志。没有失败时，把 `owned_after` 的结果随新代际记在 `kernel/packages/owned-apt.json`（`{v, generations}`，0600，原子写）；记不下就按失败处理，由 T08-8 撤销（不知道归谁的 apt 包以后永远不会卸）。没有记录的代际按"不拥有任何 apt 包"处理，apt 卸载因此留在系统上（安全的一侧）。
-  - **apt 通道**（T06 §4.4.3）：通道关闭、不可用、或出网代理没运行时，apt 步骤推迟到下次启动由 `andromeda-init --apply-apt` 安装，npm、pip、cargo 照常；通道被撤回时第一次 apt 步骤就失败。`Settle.apt_deferred` 随通道状态。
-  - **出网代理**（T06-11）在本版不运行（`ExecConfig.egress` 为 `None`）：计划里有 npm、pip 或 cargo 的安装时，什么都不跑就失败并说明原因，不在中途以网络错误失败；卸载与查询不出网，照常。
+  - **apt 通道**（T06 §4.4.3）：通道关闭、不可用、或出网代理没运行时，apt 步骤推迟到下次启动由 `andromeda-init --apply-apt` 安装，npm、pip、cargo 照常；通道被撤回时第一次 apt 步骤就失败。`Settle.apt_deferred` 取自这次运行自己的报告（`deferred` 里有 apt 步骤），不在运行之后再问一次通道（#380 review）。
+  - **推迟的 apt 包不归 Andromeda**（#380 review，与代码一致）：下次启动由 `andromeda-init --apply-apt` 装上的包不记进“已归 Andromeda 的 apt 包”（`init` 不写这份记录，推迟的包也不算本次新装的）。之后的变更去掉这一行时，只去掉清单里的这一行，包留在系统上，和不是 Andromeda 装的包一样；要卸由运维来做。下次启动也不删任何 apt 包。V11 的 `package_next_start` 警告这样告诉批准的人。由 `init` 记下归属、让之后的变更能卸掉它们，留到 v0.3。
+  - **出网代理**（T06-11）在本版不运行（`ExecConfig.egress` 为 `None`）：V11 在提议时就拒绝 npm、pip、cargo 的安装（见 §V11）；包步骤自己也再挡一次（回滚等不经 V11 的路径），什么都不跑就失败并说明原因，不在中途以网络错误失败；卸载与查询不出网，照常。因此本构建里，settle 的回滚要重装变更删掉的 npm、pip、cargo 包时也会失败，以 `Unrecovered` 收场（#380 review）。
   - **撤销**：把运行读回 `ApplyReport`，核对计划的 `Approval` 是这个变更与代际的，再调 `undo`；返回不确定的与卸载失败的包，交给操作员。
   - 限额：安装与 apt 每次 900 秒，卸载与查询 60 秒，输出 1 MiB，再受 T02 `[exec].max` 约束。
-- **启动时回退（§4.10）**：自动回退不经人批准，所以它不跑任何包步骤，也不卸包（T02：卸载一律要确认）。T12 §4.12 的 `andromeda-init --apply-apt` 可能已在回退之前为坏代际装上了新的 `[[apt]]` 包：回退后这些包留在系统上（多出来的包不影响 `packages.present`），它们记在坏代际的“已归 Andromeda 的 apt 包”里，回退保留这份集合，之后经批准的变更可以卸掉它们。
+- **启动时回退（§4.10）**：自动回退不经人批准，所以它不跑任何包步骤，也不卸包（T02：卸载一律要确认）。T12 §4.12 的 `andromeda-init --apply-apt` 可能已在回退之前为坏代际装上了新的 `[[apt]]` 包：回退后这些包留在系统上（多出来的包不影响 `packages.present`）。它们不记进“已归 Andromeda 的 apt 包”（见上文“推迟的 apt 包不归 Andromeda”），之后的变更也卸不掉，由运维处理（#380 review 改正了此前“之后经批准的变更可以卸掉它们”的说法）。
 - **审计**：撤销带正向变更的 `AptDiff`，`purpose: undo`（#225 NOTE；正向为 `apply`）。执行器只允许撤销卸掉该变更安装名单里列出的包（名称各一次、至少一个，操作必须是 `remove`）；它不知道应用实际装了什么，只卸本次新装的由 T08-10 的撤销负责，apt 也照常连带卸掉依赖它们的包（#289 review），两条审计记录的 `approval` 写成 `{change, generation, purpose: "undo"}`，不会再看起来像一次已批准的卸载（T06 §4.4.3）。
 
 **现状（T08-9）**：第 8、9 步的计划与检查的选择在 [`reload.rs`](../../../crates/andromeda-harness/src/reload.rs)（纯函数），执行在 `andromedad` 的 [`reload.rs`](../../../crates/andromeda-daemon/src/reload.rs)（经端口，T04-11）。

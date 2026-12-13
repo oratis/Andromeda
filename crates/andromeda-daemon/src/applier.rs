@@ -123,8 +123,8 @@ impl KernelApplier {
         if self.packages.is_none() && touches_packages(change.proposal()) {
             return Err(failure(
                 APPLY_NOT_WIRED,
-                "a change to packages.toml cannot be applied yet: the package step in \
-                 andromedad is not wired (T08-10)",
+                "a change to packages.toml cannot be applied here: the executor service is \
+                 not open, so andromedad has no package step (T08-10)",
             ));
         }
         let store = GenerationStore::open(&self.paths.generations_dir())

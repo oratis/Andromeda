@@ -256,9 +256,13 @@ impl PackageManagers for ImagePackageManagers {
     fn availability(&self, manager: PackageManager) -> PackageAvailability {
         match manager {
             PackageManager::Apt if self.apt_channel => PackageAvailability::Now,
+            // What the next start does (#380 review): `andromeda-init`
+            // installs `[[apt]]`; it removes nothing, and what it installs
+            // is not counted as Andromeda's, so a later removal leaves it.
             PackageManager::Apt => PackageAvailability::NextStart(
                 "the root package channel is off or unavailable here, so apt packages are \
-                 installed or removed at the next start"
+                 installed at the next start; one taken off the list stays installed (an \
+                 operator removes it)"
                     .into(),
             ),
             PackageManager::Npm | PackageManager::Pip | PackageManager::Cargo

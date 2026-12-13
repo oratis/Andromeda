@@ -109,8 +109,7 @@ impl ExecPackages {
     }
 
     fn home(&self) -> PathBuf {
-        // `ExecConfig.tool_home` (crate::executor::open).
-        self.paths.workspace().join(".home")
+        crate::executor::tool_home(&self.paths)
     }
 
     fn config(&self) -> RunnerConfig {
@@ -451,6 +450,20 @@ mod tests {
         assert_eq!(owned_at(&owned, 3, &mut all).unwrap(), names(&["a", "x"]));
         let mut none = |_: u64| Ok(false);
         assert!(owned_at(&owned, 3, &mut none).unwrap().is_empty());
+    }
+
+    /// `kernel/packages/owned-apt.json`'s format, locked: the record a
+    /// later start reads to decide which apt removals are Andromeda's.
+    #[test]
+    fn the_owned_record_matches_its_golden() {
+        let owned = record(&[(1, &[]), (3, &["jq", "ripgrep"])]);
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/golden/owned_apt.json")).unwrap();
+        assert_eq!(serde_json::to_value(&owned).unwrap(), golden);
+        let back: Owned = serde_json::from_value(golden).unwrap();
+        assert_eq!(back.generations.len(), 2);
+        // Unknown fields are refused.
+        assert!(serde_json::from_str::<Owned>(r#"{"v":1,"generations":{},"x":1}"#).is_err());
     }
 
     /// A withdrawn channel is reported as withdrawn, never as closed (which

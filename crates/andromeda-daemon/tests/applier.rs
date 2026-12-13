@@ -363,6 +363,104 @@ async fn a_package_change_runs_the_package_step() {
     k.booted.stop("test").await;
 }
 
+/// A change with a package diff whose verification fails is rolled back
+/// through the real package step run backwards (#380 review): the
+/// rollback's own package run keeps its owned apt record (none: the apt
+/// install was deferred, so nothing is Andromeda's to remove), and the
+/// change ends `verification_failed`, not unrecovered. Adversarial: a
+/// rollback that skipped the package step, or failed it, would leave no
+/// record or end unrecovered.
+#[tokio::test]
+async fn a_package_change_that_fails_verification_rolls_its_packages_back() {
+    let mut k = kernel!();
+    k.serve_parts(false);
+    let before = k.generation();
+    let change = k
+        .submit_all(&[
+            (SCHEDULE, BEAT, "0644"),
+            (
+                "packages.toml",
+                "schema = 1\n[[apt]]\nname = \"jq\"\n",
+                "0644",
+            ),
+        ])
+        .await;
+    let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
+    approve(&k, &change).await;
+    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
+    let (status, answer) = k
+        .apply(&json!({"id": record["id"], "digest": record["proposal"]["digest"]}))
+        .await;
+    assert_eq!(status, 422, "{answer}");
+    assert_eq!(
+        answer["details"]["reason"], "verification_failed",
+        "{answer}"
+    );
+    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
+    assert_eq!(record["state"], "rolled_back", "{record}");
+    let rollback = before + 2;
+    assert_eq!(k.generation(), rollback);
+    let owned: Value = serde_json::from_slice(
+        &std::fs::read(
+            k.booted
+                .paths
+                .kernel_dir()
+                .join("packages")
+                .join(andromeda_daemon::packages::OWNED_FILE),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        owned["generations"][rollback.to_string()],
+        json!([]),
+        "{owned}"
+    );
+    k.booted.stop("test").await;
+}
+
+/// Without the executor there is no package step: a change to
+/// `packages.toml` is answered 503 `apply_unavailable`, details
+/// `{reason: not_wired, part: packages}`, before anything moves (#378
+/// condition 2; #380 review): it stays approved, its approval unused, no
+/// generation made. Adversarial: running it with no package step would
+/// make the generation and skip its packages.
+#[tokio::test]
+async fn without_the_executor_a_package_change_is_not_wired_before_applying() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    k.booted
+        .applier
+        .set(Arc::new(andromeda_daemon::applier::KernelApplier::new(
+            k.booted.paths.clone(),
+            k.booted.audit.clone(),
+            k.booted.parts_cell.clone(),
+            None,
+        )));
+    let before = k.generation();
+    let change = k
+        .submit("packages.toml", "schema = 1\n[[apt]]\nname = \"jq\"\n")
+        .await;
+    let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
+    let item = approve(&k, &change).await;
+    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
+    let (status, answer) = k
+        .apply(&json!({"id": record["id"], "digest": record["proposal"]["digest"]}))
+        .await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(answer["error"], "apply_unavailable", "{answer}");
+    assert_eq!(
+        answer["details"],
+        json!({"reason": "not_wired", "part": "packages"}),
+        "{answer}"
+    );
+    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
+    assert_eq!(record["state"], "approved", "{record}");
+    assert!(k.booted.approvals.get(item).unwrap().consumed_at.is_none());
+    assert_eq!(k.generation(), before);
+    k.booted.stop("test").await;
+}
+
 /// Approve `change`'s item as the operator; the change follows.
 async fn approve(k: &Kernel, change: &Value) -> andromeda_core::ApprovalId {
     let item = change["decision"]["approval"]

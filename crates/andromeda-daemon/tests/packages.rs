@@ -184,6 +184,53 @@ async fn a_package_nobody_installed_is_not_present() {
     booted.stop("test").await;
 }
 
+/// An apt package Andromeda does not own (the image's, or one installed
+/// at a start) is left installed when a change takes it off the list: no
+/// removal is planned, run or deferred, and the report says it was left.
+/// One it owns in the current generation is removed (deferred here, the
+/// channel closed). Adversarial: removing by the list alone would
+/// uninstall what the image shipped (#380 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apt_package_andromeda_does_not_own_is_left_installed() {
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let (booted, step) = step(&f).await;
+    let removes_curl = || diff("[[apt]]\nname = \"curl\"\n", "");
+    let report = |run: PackageRun| -> ApplyReport { serde_json::from_value(run.0).unwrap() };
+    let (result, _) = run(Arc::clone(&step), ChangeId::new(), g(2), removes_curl()).await;
+    let left = report(result.unwrap());
+    let shown = format!("{left:?}");
+    assert!(left.deferred.is_empty() && left.ran.is_empty(), "{shown}");
+    assert!(
+        left.left_installed().iter().any(|p| p.name == "curl"),
+        "{shown}"
+    );
+    // Owned in the generation current now: its removal is planned.
+    let current = andromeda_runtime::sessions::KernelContext::snapshot(&*booted.context)
+        .generation
+        .get();
+    let path = booted.paths.kernel_dir().join("packages").join(OWNED_FILE);
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "v": 1,
+            "generations": {current.to_string(): ["curl"]},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (result, _) = run(Arc::clone(&step), ChangeId::new(), g(3), removes_curl()).await;
+    let removed = report(result.unwrap());
+    let shown = format!("{removed:?}");
+    assert!(
+        shown.contains("Remove") && shown.contains("curl") && !removed.deferred.is_empty(),
+        "{shown}"
+    );
+    assert!(removed.left_installed().is_empty(), "{shown}");
+    booted.stop("test").await;
+}
+
 /// An undo reads the run back and checks it is this change's and this
 /// generation's: another's report is refused, never undone in its name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -300,6 +300,14 @@ pub fn kill_on_new_mounts(
     })
 }
 
+/// The tool account's `HOME` (T06 §10 #6), kept with the workspace: the
+/// executor runs tools there, and the package step plans npm, pip and
+/// cargo installs into it.
+#[must_use]
+pub fn tool_home(paths: &andromeda_core::Paths) -> std::path::PathBuf {
+    paths.workspace().join(".home")
+}
+
 /// The executor's egress proxy (T06-11, `ExecConfig.egress`): none in this
 /// build. The one place that says so: [`egress_proxy`] is read by the
 /// package step (`ExecPackages`) and by V11 (`KernelChecks`), so npm, pip
@@ -362,8 +370,7 @@ pub async fn open(parts: Parts<'_>) -> Result<ExecService, String> {
         inflight_path: inflight_dir.join("inflight.json"),
         control_socket: parts.config.control_socket(paths),
         tool_account: parts.config.accounts.tool.clone(),
-        // T06 §10 #6: the tool account's HOME, kept with the workspace.
-        tool_home: paths.workspace().join(".home"),
+        tool_home: tool_home(paths),
         kernel_uid: parts.accounts.kernel,
         egress: egress(),
     };
