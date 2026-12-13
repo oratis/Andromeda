@@ -25,11 +25,13 @@
 //! by descriptor only), with its `rescue.invoked` still written as the
 //! kernel account.
 //!
-//! Parts 1 and 2 have `status`, `audit-verify`, `clear-stop`,
-//! `clear-safe-mode`, `fix-perms`, `restore-backup` and `factory-reset`
-//! (`all` in direct mode, `harness` online); `rollback`, `reset-routes`,
-//! direct `factory-reset --level harness|lisa` (T08's offline entry
-//! points) and the menu come later (T10-17).
+//! It has `status`, `audit-verify`, `clear-stop`, `clear-safe-mode`,
+//! `fix-perms`, `restore-backup`, `factory-reset`, `rollback` and
+//! `reset-routes`. The steps on the capability store (`rollback`,
+//! `reset-routes`, `factory-reset --level harness|lisa`) go through T08's
+//! offline entry points in direct mode ([`store`]); online, `rollback` and
+//! `factory-reset --level harness` are `POST /v2/generations/rollback`.
+//! The menu comes later (T10-17).
 //! Every step that changes the volume first appends `rescue.invoked` to
 //! the audit log through T03's offline interface; when that cannot be
 //! written the step is not taken, unless `--without-audit` (then the
@@ -40,6 +42,7 @@ mod online;
 mod perms;
 mod reset;
 mod restore;
+mod store;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -76,6 +79,45 @@ pub(crate) enum RescueCommand {
     /// capability overlay), `lisa` (LISA's memory and sessions) or `all`
     /// (a first start; the audit log stays).
     FactoryReset(FactoryReset),
+    /// Activate an earlier generation's content as a new generation (T08
+    /// §4.10). In direct mode no package step runs and nothing verifies it.
+    Rollback(Rollback),
+    /// A new generation whose model providers and routes are the factory's
+    /// (F07 §3.1; direct mode only).
+    ResetRoutes(Audited),
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct Rollback {
+    #[command(flatten)]
+    to: RollbackTo,
+    #[command(flatten)]
+    audited: Audited,
+}
+
+#[derive(Debug, clap::Args)]
+#[group(required = true, multiple = false)]
+pub(crate) struct RollbackTo {
+    /// The generation marked good (`generations/good`).
+    #[arg(long)]
+    last_good: bool,
+    /// The generation whose content becomes current again.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    to: Option<u64>,
+}
+
+impl RollbackTo {
+    /// The target clap's group guarantees; never a silent `--last-good`
+    /// (#373 review): without one, a usage error.
+    fn target(&self, output: Output) -> Result<store::Target, CliError> {
+        if self.last_good {
+            return Ok(store::Target::LastGood);
+        }
+        self.to
+            .and_then(|n| andromeda_core::GenerationId::new(n).ok())
+            .map(store::Target::To)
+            .ok_or_else(|| failed(output, exit::USAGE, RescueMsg::RollbackNeedsTarget))
+    }
 }
 
 #[derive(Debug, clap::Args)]
@@ -140,20 +182,7 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
     let invoker = rustix::process::getuid().as_raw();
     // Held until exit.
     let Some(lock) = direct::probe(output, &volume.paths)? else {
-        // Never started here: read only, and nothing is changed.
-        return match command {
-            RescueCommand::Status => as_account(output, &volume.account, || {
-                direct::status(output, &volume.paths, false, check)
-            }),
-            RescueCommand::AuditVerify => as_account(output, &volume.account, || {
-                direct::audit_verify(output, &volume.paths)
-            }),
-            RescueCommand::ClearStop(_)
-            | RescueCommand::ClearSafeMode(_)
-            | RescueCommand::FixPerms(_)
-            | RescueCommand::RestoreBackup(_)
-            | RescueCommand::FactoryReset(_) => Err(direct::no_lock_file(output, &volume.paths)),
-        };
+        return never_started(output, &volume, command, check);
     };
     // The one step that stays root: it changes owners, by descriptor only;
     // its `rescue.invoked` is written as the kernel account.
@@ -164,6 +193,20 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             &volume.account,
             fix.dry_run,
             direct::Invoked::new(invoker, fix.audited.without_audit),
+            context.yes,
+        );
+    }
+    // The capability store: as the kernel account with the harness
+    // account's group, which only root can give (`store::run`).
+    if let Some((step, audited)) = store_step(output, command)? {
+        if let RescueCommand::FactoryReset(args) = command {
+            keep_ignored(output, args);
+        }
+        return store::run(
+            output,
+            &lock,
+            step,
+            direct::Invoked::new(invoker, audited.without_audit),
             context.yes,
         );
     }
@@ -203,12 +246,40 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             direct::Invoked::new(invoker, args.audited.without_audit),
             context.yes,
         ),
-        RescueCommand::FixPerms(_) | RescueCommand::FactoryReset(_) => {
+        RescueCommand::FixPerms(_)
+        | RescueCommand::FactoryReset(_)
+        | RescueCommand::Rollback(_)
+        | RescueCommand::ResetRoutes(_) => {
             unreachable!("handled above, as root")
         }
     };
     lock.as_owner(step)
         .map_err(|error| cannot_switch(output, &volume.account, &error))?
+}
+
+/// No lock file: andromedad never started on this volume. Read only, and
+/// nothing is changed.
+fn never_started(
+    output: Output,
+    volume: &Volume,
+    command: &RescueCommand,
+    check: Option<serde_json::Value>,
+) -> Result<(), CliError> {
+    match command {
+        RescueCommand::Status => as_account(output, &volume.account, || {
+            direct::status(output, &volume.paths, false, check)
+        }),
+        RescueCommand::AuditVerify => as_account(output, &volume.account, || {
+            direct::audit_verify(output, &volume.paths)
+        }),
+        RescueCommand::ClearStop(_)
+        | RescueCommand::ClearSafeMode(_)
+        | RescueCommand::FixPerms(_)
+        | RescueCommand::RestoreBackup(_)
+        | RescueCommand::FactoryReset(_)
+        | RescueCommand::Rollback(_)
+        | RescueCommand::ResetRoutes(_) => Err(direct::no_lock_file(output, &volume.paths)),
+    }
 }
 
 /// andromedad answers (T10 §4.8 step 2): each step through its endpoints,
@@ -228,6 +299,10 @@ fn online_step(context: &Context, command: &RescueCommand) -> Result<(), CliErro
             keep_ignored(output, args);
             reset::online(context, args.level)
         }
+        RescueCommand::Rollback(args) => reset::online_rollback(context, args.to.target(output)?),
+        RescueCommand::ResetRoutes(_) => {
+            Err(failed(output, exit::CONFLICT, RescueMsg::ResetRoutesOnline))
+        }
         // andromedad holds the lock; the chain is read only.
         RescueCommand::AuditVerify => {
             let volume = volume(output)?;
@@ -236,6 +311,26 @@ fn online_step(context: &Context, command: &RescueCommand) -> Result<(), CliErro
             })
         }
     }
+}
+
+/// The step on the capability store `command` is in direct mode, if any.
+fn store_step(
+    output: Output,
+    command: &RescueCommand,
+) -> Result<Option<(store::Step, &Audited)>, CliError> {
+    Ok(match command {
+        RescueCommand::Rollback(args) => Some((
+            store::Step::Rollback(args.to.target(output)?),
+            &args.audited,
+        )),
+        RescueCommand::ResetRoutes(audited) => Some((store::Step::ResetRoutes, audited)),
+        RescueCommand::FactoryReset(args) => match args.level {
+            reset::Level::Harness => Some((store::Step::FactoryHarness, &args.audited)),
+            reset::Level::Lisa => Some((store::Step::ClearLisa, &args.audited)),
+            reset::Level::All => None,
+        },
+        _ => None,
+    })
 }
 
 /// F07 §3.8: `--keep-workspace` means something only with `--level all`.
