@@ -17,6 +17,12 @@ use andromeda_runtime::volume::VolumeStatus;
 use chrono::Utc;
 use serde_json::Value;
 
+#[path = "support/ports.rs"]
+#[allow(dead_code)]
+mod ports;
+
+use ports::free_port;
+
 const POLICY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../andromeda-policy/builtin");
 const PROVIDERS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -69,26 +75,6 @@ struct Fixture {
 
 fn mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-}
-
-/// A loopback port nothing listens on now, for a kernel's `[listen]
-/// gateway` (which refuses port 0), so tests run in parallel. Taken below
-/// the ephemeral ranges (Linux from 32768, macOS from 49152): a port the
-/// system hands out for `bind(0)` elsewhere in a test (a mock upstream)
-/// is never this one between picking it and the kernel binding it, which
-/// a port picked with `bind(0)` and released could be (#348's CI). Each
-/// process starts at its own offset; within one, no port is given twice.
-fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let offset = std::process::id() % 4000 * 3;
-    loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let port = u16::try_from(20_000 + (offset + n) % 12_000).expect("below 32000");
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
 }
 
 impl Fixture {
