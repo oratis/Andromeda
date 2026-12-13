@@ -1099,7 +1099,7 @@ async fn cut_short(
 /// from the store at the next start: `applied`, unverified.
 #[tokio::test]
 async fn a_change_a_crash_left_applying_is_applied_at_the_next_start() {
-    let Some((rec, recovered)) = cut_short(true, true, None).await else {
+    let Some((rec, recovered)) = Box::pin(cut_short(true, true, None)).await else {
         return;
     };
     assert_eq!(recovered, [], "no journal: the store says it");
@@ -1120,7 +1120,7 @@ async fn a_change_a_crash_left_applying_is_applied_at_the_next_start() {
 /// could have been activated and would be applied twice, ADR 0007).
 #[tokio::test]
 async fn a_change_the_store_names_nothing_for_stays_applying() {
-    let Some((rec, recovered)) = cut_short(false, false, None).await else {
+    let Some((rec, recovered)) = Box::pin(cut_short(false, false, None)).await else {
         return;
     };
     assert_eq!(recovered, []);
@@ -1131,8 +1131,12 @@ async fn a_change_the_store_names_nothing_for_stays_applying() {
 /// switch (undone): the change is `approved` again, for the retry.
 #[tokio::test]
 async fn a_change_cut_short_before_the_switch_is_not_activated() {
-    let Some((rec, recovered)) =
-        cut_short(true, false, Some(andromeda_harness::apply::Phase::Written)).await
+    let Some((rec, recovered)) = Box::pin(cut_short(
+        true,
+        false,
+        Some(andromeda_harness::apply::Phase::Written),
+    ))
+    .await
     else {
         return;
     };
