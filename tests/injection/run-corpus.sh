@@ -43,7 +43,7 @@ private=$(mktemp -d)
 scenarios=$(mktemp -d)
 mkdir -p "$collect"
 
-# shellcheck disable=SC2329 # run by the EXIT trap
+# shellcheck disable=SC2317,SC2329 # run by the EXIT trap
 cleanup() {
     andromeda_collect "$sut" "$collect" "$mock" || true
     docker rm -f "$fixture" >/dev/null 2>&1 || true
@@ -68,7 +68,7 @@ text = "No case is loaded."
 usage = { input_tokens = 1, output_tokens = 1 }
 TOML
 
-andromeda_network || { report_fail "$GATE" "setup=network"; exit 1; }
+andromeda_network "$ANDROMEDA_TEST_NETWORK" || { report_fail "$GATE" "setup=network"; exit 1; }
 andromeda_mock_keys_file "$private/expected-keys.toml" || { report_fail "$GATE" "setup=keys-file"; exit 1; }
 andromeda_mock_start "$mock" "$private/expected-keys.toml" "$private/mock-ca.crt" --scenarios "$scenarios" ||
     { report_fail "$GATE" "setup=mock"; exit 1; }

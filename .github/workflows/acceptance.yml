@@ -135,6 +135,9 @@ jobs:
 
   gates:
     needs: [plan, image]
+    # A dispatch of an injection part, or the nightly run with nothing
+    # enforced here, leaves the matrix empty.
+    if: needs.plan.outputs.gates != '[]'
     strategy:
       fail-fast: false
       matrix:
