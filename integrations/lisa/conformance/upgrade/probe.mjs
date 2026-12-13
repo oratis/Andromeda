@@ -2,14 +2,19 @@
 // installed LISA package. Prints JSON on stdout:
 //   {"api_version", "api_header", "sandbox": {mode, allowNetwork},
 //    "tools": [sorted registry names], "unregistered": [sorted names],
-//    "bwrap": {case: argv}}
+//    "bwrap": {case: argv}, "warden_names": {"mcp": {name: category},
+//    "unknown": {name: category}}, "warden_words": {SET_NAME: [words]}}
 // usage: node probe.mjs <path to node_modules/@oratis/lisa>
 //
 // The sandbox settings are LISA's own: the environment is the deployed one
 // (integrations/lisa/src/launch.rs sets LISA_SANDBOX_MODE=workspace-write
 // and never sets LISA_SANDBOX_NETWORK), and the spec comes from LISA's
 // `defaultSandboxSpec`, so a changed default shows up in the snapshot.
-// The grep argv comes from LISA's grep tool itself.
+// The grep argv comes from LISA's grep tool itself. Warden's categories
+// for the names in warden-names.json come from LISA's own classifier: the
+// gate's port of its name reading (crates/andromeda-cli/src/gate/warden.rs)
+// is tested against the same file. The vocabularies the port copies are
+// read from LISA's classify.js as they are, for check.py to compare.
 //
 // Everything that would make the bwrap argv differ between hosts is fixed
 // here: a scratch home with LISA's protected `warden` directory, TMPDIR, a
@@ -20,6 +25,7 @@
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const lisa = process.argv[2];
@@ -59,6 +65,7 @@ async function probe() {
   const { resolveSandboxMode } = await load("dist/sandbox/mode.js");
   const { grepTool } = await load("dist/tools/grep.js");
   const { createTaskTool } = await load("dist/tools/task.js");
+  const { classifyToolCall } = await load("dist/warden/classify.js");
 
   // A renamed LISA_SANDBOX_MODE would leave new sessions unconfined (LISA
   // would not call bwrap, so the shim would not see the call): stop here.
@@ -125,6 +132,22 @@ async function probe() {
     }
     bwrap[name] = kept;
   }
+  // An MCP tool with no annotations (the gate never sees them) and a tool
+  // the table does not list, each with an empty input.
+  const names = JSON.parse(readFileSync(new URL("warden-names.json", import.meta.url), "utf8"));
+  const classifyCtx = { workspaceRoot: "/workspace/repo", sandboxMode: "workspace-write" };
+  const category = (tool) => classifyToolCall(tool, {}, undefined, classifyCtx).category;
+  const wardenNames = { mcp: {}, unknown: {} };
+  for (const name of Object.keys(names.mcp)) wardenNames.mcp[name] = category(`mcp__server__${name}`);
+  for (const name of Object.keys(names.unknown)) wardenNames.unknown[name] = category(name);
+  // The `*_WORDS` sets the port copies, as LISA's built classify.js has them.
+  const classifyJs = readFileSync(path.join(lisa, "dist/warden/classify.js"), "utf8");
+  const wardenWords = {};
+  for (const name of ["CREDENTIAL_WORDS", "MEASURE_WORDS", "PURCHASE_WORDS", "DELETE_WORDS", "SEND_WORDS", "PUBLISH_WORDS"]) {
+    const set = classifyJs.match(new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)\\]\\)`));
+    if (!set) throw new Error(`classify.js no longer declares ${name} as a Set literal`);
+    wardenWords[name] = [...set[1].matchAll(/"([^"]*)"/g)].map((m) => m[1]).sort();
+  }
   const result = {
     api_version: LISA_API_VERSION,
     api_header: LISA_API_VERSION_HEADER,
@@ -132,6 +155,8 @@ async function probe() {
     tools,
     unregistered,
     bwrap,
+    warden_names: wardenNames,
+    warden_words: wardenWords,
   };
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 }
