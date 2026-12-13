@@ -16,7 +16,11 @@
 - the bwrap argv LISA builds for the deployed configuration is the snapshot
   in bwrap.json, which the shim's parser is tested against
   (crates/andromeda-cli/src/shim): a new argv fails here until the shim and
-  the snapshot are updated together (`--update-snapshot` rewrites the file).
+  the snapshot are updated together (`--update-snapshot` rewrites the file);
+- Warden's category for each name in warden-names.json, from LISA's own
+  classifier, is the file's: the gate's port of Warden's name reading
+  (crates/andromeda-cli/src/gate/warden.rs) is tested against the same
+  file, so a changed vocabulary fails here until the port follows.
 
 Exit 0 when all pass, 1 otherwise; what differs is printed.
 """
@@ -86,6 +90,13 @@ def main():
             if was != now:
                 failures.append(f"bwrap argv for {case} changed (check the shim, then "
                                 f"--update-snapshot):\n  was {json.dumps(was)}\n  now {json.dumps(now)}")
+    names = json.loads((HERE / "warden-names.json").read_text())
+    for section in ("mcp", "unknown"):
+        for name, expected in names[section].items():
+            got = probe["warden_names"][section].get(name)
+            if got != expected:
+                failures.append(f"Warden reads the {section} tool {name!r} as {got!r}, "
+                                f"warden-names.json says {expected!r} (update the gate's port too)")
     print(f"{len(tools)} tools (+{len(unregistered)} outside the registry), "
           f"API version {probe['api_version']}, {len(probe['bwrap'])} bwrap shapes")
     for failure in failures:

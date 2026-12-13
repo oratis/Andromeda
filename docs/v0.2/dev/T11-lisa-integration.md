@@ -507,7 +507,7 @@ Warden 类别取自 `src/warden/classify.ts:68-1223`。
 | `kb_ingest` | `NetworkRequest{host}` | self（出网） | `web` | — | |
 | `takoapi` | `discover` → `NetworkRequest{host:"takoapi.com",port:443}`；其余 → 同上 | read / network | `unknown` | — | 未设 `TAKO_KEY`，实际不可用 |
 | `task` | `Reason` | exec | `unknown`（reference `subagent`） | ✔ | 同时为子代理兜底会话做准备（§4.7） |
-| `github` | `ExternalCall{service:"github", operation: 只读动作 ? "read" : "publish"}` | read / publish | `repository` | ✔ | M1 拒绝（原生 spawn `gh`，F11） |
+| `github` | `ExternalCall{service:"github", operation: Warden 的六个只读动作（`issue_list`、`issue_view`、`pr_view`、`run_list`、`run_view`、`release_list`）? "read" : "publish"}`，未知动作也是 `publish` | read / publish | `repository` | ✔ | M1 拒绝（原生 spawn `gh`，F11） |
 | `pr_status`、`review_diff`、`repo_digest`、`github_link`、`npm_info` | `Execute{program: git/gh/npm, …}`（按工具源码中的固定 argv 重建） | read | `pr_status`、`review_diff{pr}` 为 `repository`；`npm_info` 为 `web` | ✔ | M1 拒绝（F11） |
 | `run_checks`、`redeploy`、`dispatch_agent`、`run_on_plan`、`compare_agents`、`signal_agent` | `Execute{…}`（`redeploy` 另加 `SystemChange{key:"lisa.restart"}`） | exec | — | ✔ | M1 拒绝（F11） |
 | `scheduled_dispatch` | `list` → `Reason`；其余 → `Execute{program: 编码 CLI}` | read / exec | — | ✔ | `add`、`remove` M1 拒绝 |
@@ -520,7 +520,7 @@ Warden 类别取自 `src/warden/classify.ts:68-1223`。
 | `transcribe` | `ReadFile{path}` | read | `file` | — | 未注册 |
 | `mcp__andromeda__*` | 见 T09 §4.5 | write（未知工具） | — | ✔ | |
 | `mcp__<其他>__<t>` | `ExternalCall{service:"mcp.<server>", operation: Warden 对该工具的类别}` | 由名称推断（`classify.ts:842-891`） | `third_party_mcp` | ✔ | |
-| 未知工具 | `ExternalCall{service:"lisa", operation:"<工具名>"}` | write（未知） | `unknown` | 视档位 | 升级检查（§6）要求每个内置工具在本表有行 |
+| 未知工具 | `ExternalCall{service:"lisa.<工具名>", operation: Warden 对该名称的类别}` | 由名称推断，推断不出为 write | `unknown` | 视档位 | 升级检查（§6）要求每个内置工具在本表有行 |
 
 M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12），内核以 `deny_rule` 拒绝并审计；T02 落地前 gate 本地拒绝，文案同 DENIED，代码 `deny_rule: lisa_unconfined_spawn`。
 `tool-map.toml` 是本表的机器可读版本；gate 的翻译函数与一致性测试（§8）都从它生成用例。
@@ -535,7 +535,7 @@ M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12
 简单命令的 `argv[0]` 含 `/` 却不是绝对路径（`./gradlew`、`bin/rails`）时不算简单命令，经 `/bin/bash -lc` 执行（T01 只接受裸名或绝对路径）。
 M1 拒绝的原生 spawn 工具在表里写 `execute_program`（程序名为 `git`、`gh`、`npm` 或占位 `lisa-native-spawn`）：在 M1 里 `pre` 在翻译前就拒绝它们，这些行描述的是 L2 落地、`m1` 改为允许之后的翻译；
 `scheduled_dispatch` 的 `list` 不派生进程，按 `Reason` 放行，只有 `add`/`remove` 在 M1 拒绝；
-第三方 `mcp__<server>__<t>` 的操作名按工具名的动词粗分为 `read`/`write`（与 Warden 的名称推断是否一致**待核实**，T11-14）；`mcp__andromeda__andromeda_exec`
+第三方 `mcp__<server>__<t>` 与表里没有的工具，操作名都是 Warden 对工具名的类别（[`gate/warden.rs`](../../../crates/andromeda-cli/src/gate/warden.rs) 移植 `classify.ts` 的 `nameTokens` 与 `categoryFromName`，词表照抄）：`credential`、`purchase`、`delete`、`send`、`publish`，推断不出时为 `write`。于是 T02 的 `human_only`（`purchase`、`credential`）与授权永不覆盖这两种操作的规则，作用在 Warden 认定的那些调用上（#344 评审）。gate 看不到 MCP 工具的 annotations（钩子只带名称与输入），所以按没有 `readOnlyHint` 处理：名称像只读的工具也是 `write`；Warden 带着提示可能说 `read`，gate 只会更严，不会更松。未知工具的服务名带上工具名（`lisa.<工具名>`），一次授权只覆盖这一个工具。移植与 LISA 自己的分类器对同一份 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 比对（§6）；`mcp__andromeda__andromeda_exec`
 按 T09 §4.5.1 的公式生成 `Execute`，只认 T09 §4.5.3 的输入（多余的键、`argv` 与 `command` 同时给或都不给、`timeout_seconds` 不在 1–3600、`network`/`env` 类型不对都拒绝）；
 T09 §4.5.1 封闭列表里的其余 `andromeda` 工具为 `Reason`，不在列表里的 `mcp__andromeda__<名>`（例如用户自配的同名服务器）按第三方工具处理。表里 `hook = true` 的工具集合等于 §4.4.2 的 `minimal` 匹配列表（测试锁定）。
 尚未做的（启用 `full` 档之前必须补上，T11-11）：其余工具按行声明带类型的输入白名单，未知键与类型不符一律拒绝；钩子测试改为解析随仓库提供的 `hooks.minimal.json` 的 matcher（含 `mcp__.+`），检查每个 `hook = false` 的行都匹配不上（#120 合并后）。
@@ -893,6 +893,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 - 失败的检查会说出哪一项不同，参数以 JSON 打印；probe 自己失败时打印它的 stderr；`check.py --update-snapshot` 重写 `bwrap.json`（先改垫片）；probe 用完删除它的临时目录。
   故意删掉一行 `tool-map.toml`、加一行注册表里没有的工具、改动一处快照，都已核对确实失败。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
+- **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件，所以 LISA 改了词表，两边要一起改。
 - **还没做**：钩子格式与插件布局的黑盒测试、MCP 握手（T09）、G-E2 一致性测试、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查。
 
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3
