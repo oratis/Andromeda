@@ -4241,6 +4241,11 @@ async fn a_factory_update_names_the_files_the_overlay_keeps() {
         ),
         "the first start: none"
     );
+    assert_eq!(
+        first["data"]["overlay"],
+        Value::Null,
+        "no overlay at the first start"
+    );
     let factory = f.dir.path().join("lib/defaults/harness/policy");
     let confirm = fs::read_to_string(factory.join("50-confirm.toml")).unwrap();
     write_generation(
@@ -4281,11 +4286,15 @@ async fn a_factory_update_names_the_files_the_overlay_keeps() {
     .await;
     assert_eq!(status, 200, "{viewed}");
     let shown = &viewed["records"][0]["data"];
+    assert_eq!(shown["source"], "factory_update", "{viewed}");
+    assert_eq!(shown["overlay"], "kept", "{viewed}");
     assert_eq!(shown["conflicts"], 1, "{viewed}");
     assert_eq!(shown["conflicts_unlisted"], 0);
     assert!(shown.get("conflict_paths").is_none(), "{viewed}");
+    assert!(shown.get("overlay_dropped").is_none(), "{viewed}");
     kernel.stop("test").await;
     let record = last_activation(&f);
+    assert_eq!(record["data"]["overlay"], "kept");
     assert_eq!(record["data"]["source"], "factory_update");
     assert_eq!(record["data"]["conflicts"], 1);
     assert_eq!(
@@ -4366,4 +4375,63 @@ async fn a_factory_update_lists_at_most_32_conflicts_and_counts_the_rest() {
         .collect();
     assert_eq!(record["data"]["conflict_paths"], serde_json::json!(listed));
     assert_eq!(record["data"]["conflicts_unlisted"], 8);
+}
+
+/// Track C (#410): an overlay the new factory layer cannot carry (here a
+/// `harness.toml` that does not parse) is dropped, and nothing kept: the
+/// conflict fields count what the overlay kept over a changed factory
+/// file, so `0`, `[]`, `0`; `overlay: "dropped"` and the operator-only
+/// `overlay_dropped` reason say what happened. A viewer sees the source,
+/// `overlay` and the counts, not the reason.
+#[tokio::test]
+async fn a_dropped_overlay_keeps_nothing_and_says_so() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[
+            ("harness.toml", "not toml ["),
+            ("notes/kept.txt", "the overlay's\n"),
+        ],
+    );
+    let notes = f.dir.path().join("lib/defaults/harness/notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("kept.txt"), "the factory's\n").unwrap();
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel
+        .activated
+        .clone()
+        .expect("a factory update at this start");
+    assert_eq!(activation.source, "factory_update");
+    assert!(activation.overlay_dropped.is_some(), "{activation:?}");
+    assert_eq!(activation.conflicts, Vec::<String>::new(), "nothing kept");
+    let (status, viewed) = call(
+        &kernel.viewer_router(),
+        f.me + 3,
+        "GET",
+        "/v2/audit?kind=generation.activated&limit=1",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{viewed}");
+    let shown = &viewed["records"][0]["data"];
+    assert_eq!(shown["source"], "factory_update", "{viewed}");
+    assert_eq!(shown["overlay"], "dropped", "{viewed}");
+    assert_eq!(shown["conflicts"], 0, "{viewed}");
+    assert!(shown.get("overlay_dropped").is_none(), "{viewed}");
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["overlay"], "dropped");
+    assert_eq!(record["data"]["conflicts"], 0);
+    assert_eq!(record["data"]["conflict_paths"], serde_json::json!([]));
+    assert_eq!(record["data"]["conflicts_unlisted"], 0);
+    assert!(record["data"]["overlay_dropped"].is_string(), "{record}");
+    assert!(
+        record["summary"]
+            .as_str()
+            .unwrap()
+            .contains("the overlay was dropped"),
+        "{record}"
+    );
 }

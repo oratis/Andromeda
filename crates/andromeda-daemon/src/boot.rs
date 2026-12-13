@@ -1600,7 +1600,13 @@ fn activate_generation(
             previous: store.meta(update.generation).ok().and_then(|m| m.parent),
             source: "factory_update",
             overlay_dropped: update.overlay_dropped.clone(),
-            conflicts: update.conflicts.clone(),
+            // Entries the overlay kept over a changed factory file: none
+            // when it was dropped (`overlay_dropped` says that case).
+            conflicts: if update.overlay_dropped.is_some() {
+                Vec::new()
+            } else {
+                update.conflicts.clone()
+            },
         })
     };
     Ok((
@@ -1623,10 +1629,10 @@ pub struct Activation {
     /// Why a factory update dropped the overlay (it did not pass the check
     /// on the new factory layer), if it did.
     pub overlay_dropped: Option<String>,
-    /// A factory update's overlay entries (`<domain>:<path>`) whose path
-    /// the new factory layer also changed: the overlay keeps its own
-    /// content there (T08 §4.1, release item 30). With `overlay_dropped`,
-    /// every overlay entry, all of them dropped. Sorted; empty otherwise.
+    /// A factory update's overlay entries (`<domain>:<path>`) that kept
+    /// their own content over a factory file the new layer changed (T08
+    /// §4.1, release item 30). Sorted; empty when there are none, at the
+    /// first start, and when the overlay was dropped (nothing was kept).
     pub conflicts: Vec<String>,
 }
 
@@ -1647,7 +1653,7 @@ async fn record_activation(
     let summary = match (activated.source, &activated.overlay_dropped) {
         ("factory", _) => format!("generation {generation}: the factory layer, on the first start"),
         (_, Some(_)) => format!(
-            "generation {generation}: a new factory layer, without the overlay (it did not pass the check)"
+            "generation {generation}: a new factory layer; the overlay was dropped (it did not pass the check)"
         ),
         _ if conflicts > 0 => format!(
             "generation {generation}: a new factory layer; the overlay keeps its own content in {conflicts} file(s) it also changed"
@@ -1661,6 +1667,13 @@ async fn record_activation(
         "previous": activated.previous,
         "source": activated.source,
         "overlay_dropped": activated.overlay_dropped,
+        // `kept` or `dropped` for a factory update; `null` at the first
+        // start, when there is no overlay.
+        "overlay": match (activated.source, &activated.overlay_dropped) {
+            ("factory", _) => None,
+            (_, Some(_)) => Some("dropped"),
+            (_, None) => Some("kept"),
+        },
         "conflicts": conflicts,
         "conflict_paths": activated.conflicts.iter().take(CONFLICTS_LISTED).collect::<Vec<_>>(),
         "conflicts_unlisted": conflicts.saturating_sub(CONFLICTS_LISTED),

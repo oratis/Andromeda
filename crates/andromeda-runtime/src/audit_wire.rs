@@ -247,13 +247,16 @@ fn viewer_keys(kind: &str) -> &'static [&'static str] {
         ("call.authorized", _) => &["effect", "risk", "reason_codes", "tool"],
         ("call.outcome", _) => &["status", "duration_ms"],
         ("model.request", _) => &["provider", "model", "status", "tokens_in", "tokens_out"],
-        // A factory update's conflicts: the counts, never the paths.
+        // A factory update: what it was and the counts, never paths or
+        // the reason an overlay was dropped.
         ("generation.activated", _) => &[
             "kind",
             "decision",
             "generation",
             "ring",
             "direction",
+            "source",
+            "overlay",
             "conflicts",
             "conflicts_unlisted",
         ],

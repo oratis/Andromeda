@@ -353,7 +353,7 @@ pub struct SessionState {
 | `model.request` | `provider`、`model`、`status`、`tokens_in`、`tokens_out` |
 | `exec.*` | `exit_code`、`duration_ms`、`profile` |
 | `approval.*`、`change.*`、`generation.*` | `kind`、`decision`、`generation`、`ring`、`direction` |
-| `generation.activated` | 同上一行，另加出厂层升级冲突项的两个数 `conflicts`、`conflicts_unlisted`（`conflict_paths` 是路径，不给，T08 发布项 30） |
+| `generation.activated` | 同上一行，另加 `source`、`overlay`（`kept` / `dropped`）与出厂层升级冲突项的两个数 `conflicts`、`conflicts_unlisted`（`conflict_paths` 是路径、`overlay_dropped` 是原因，都不给，T08 发布项 30） |
 | `secret.*` | `name` |
 
 白名单是“默认拒绝”：新事件不登记就什么都不给 viewer。它满足 T04 §4.14 的“只读接口不含命令全文、不含文件内容”。
