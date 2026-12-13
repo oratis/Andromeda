@@ -484,6 +484,10 @@ async fn only_the_proposer_or_an_operator_withdraws() {
 #[tokio::test]
 async fn apply_without_an_applier_is_503_and_moves_nothing() {
     let k = kernel!();
+    // Boot puts the production applier in; this is the slot without one.
+    k.booted.applier.set(std::sync::Arc::new(
+        andromeda_daemon::change_routes::NotWired,
+    ));
     let (_, body) = k
         .submit(k.operator(), &k.body(None, &[put(SCHEDULE, BEAT)]))
         .await;

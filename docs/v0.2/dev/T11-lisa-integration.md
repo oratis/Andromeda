@@ -432,7 +432,7 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 会话：`--session` → `ANDROMEDA_SESSION` → `SESSION_ID`（`POST /v2/sessions`，`client_ref = lisa:<SESSION_ID>`；Web 以外的表面在返回 201 新建时，先写
 `unknown: taint-untracked:<表面>` 的污点再做任何授权；`ANDROMEDA_LISA_SURFACE` 缺失或不认识时按看不全污点来源处理）。第 4a 步按 LISA 会话日志首行的
 `sandboxMode` 拒绝 `bash`，文案码 `danger_full_access_session`。等待批准按 F04 §4.1：期限取 `--wait-seconds` 与事项 `expires_at + 5 s` 中较早者；
-长轮询连不上或被重置视为无变化，按 1、2、5 秒退避；批准后原样重发同一个请求体；第二次仍为 `ask` 时只有原因含 `approval_stale` 才继续等，至多两次。
+长轮询连不上或被重置视为无变化，按 1、2、5 秒退避；批准后原样重发同一个请求体；第二次仍为 `ask` 时只有原因含 `approval_stale` 才继续等，至多两次；只因同会话另一项批准重签了授权而过时的（每条 `approval_stale` 原因的 message 都等于 `andromeda_runtime::sessions::GRANTS_CHANGED`，F04 §10 第 8 条）不计入这两次，另计至多八次（`GRANTS_RESTAGES`）。
 `prompt` 检查 `GET /v2/health` 的 `stopped.active` 与 `GET /v2/sessions/{id}` 的 `budget`、`usage`。第 5 步（Warden 污点导入）与第 8 步（放行后的钩子侧污点）
 随 T11-8；第 6 步的翻译按 §4.6 的表；表里没有的工具按最后一行（`ExternalCall{service:"lisa.<工具名>", operation: Warden 对该名称的类别}`）处理，内核没有授权时即拒绝，仍是失败即拒绝。
 工具名不是合法的 `ItemName` 时本地以 `invalid_tool_name` 拒绝。

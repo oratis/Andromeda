@@ -9,7 +9,9 @@
 [Refused] andromedad 拒绝了这个请求（原因：quota）。
 [Refused] andromedad 拒绝了来自智能体自己的桌面或终端的请求：操作员的决定必须来自另一个终端、SSH 会话、容器 exec 或宿主应用。
 [ApplyUnavailable] 这个版本的 andromedad 还不能应用变更：变更保持已批准。在装上能应用变更的版本之前，再次应用也没有用。
+[ApplyUnavailable] 这个版本还不能应用对 packages 的变更；变更保持已批准。
 [ApplyUnavailable] 内核的部件还没有就绪：变更保持已批准。稍后再应用一次；参见 `andromeda doctor`。
+[ApplyUnavailable] 内核的部件还没有就绪：变更保持已批准。稍后再应用一次；参见 `andromeda doctor`。不能生效的部分：packages。
 [ApplyUnavailable] 已批准的变更暂时无法生效（原因：something_else），变更保持已批准。
 [ApplyUnavailable] 已批准的变更暂时无法生效，变更保持已批准。
 [NeedsOperatorOther] host_app 主体（uid=1000(ada)）不能使用本命令。请以操作员身份运行。
@@ -374,7 +376,20 @@
 [Rescue::RollbackAlready] 那个代际的内容已经在生效：没有可回滚的。
 [Rescue::LisaRemoved] 已删除：memory/notes.md
 [Rescue::LisaCleared] 已从 LISA_HOME 删除 3 个路径；受代际跟踪的保留。
-[Rescue::ResetRoutesOnline] andromedad 在运行：经变更重置路由（`andromeda change propose`），或停掉 andromedad 后再运行 `rescue reset-routes`。
+[Rescue::RoutesOnlinePrompt] andromedad 在运行：将经一次变更在新代际里把 models/providers.toml, models/routes.toml 换成出厂的内容（当前是 17），并像对待任何一次生效那样验证；andromedad 要求批准时撤回变更，什么都不应用。继续？[y/N] 
+[Rescue::RoutesOnlineRefused] andromedad 拒绝了变更 0b6f2c1e（ring0_immutable）：模型路由没有改动。
+[Rescue::RoutesOnlineApplied] 代际 18 已激活（变更 0b6f2c1e）：模型路由回到出厂的内容，代际通过了验证。
+[Rescue::RoutesOnlineRolledBack] 变更 0b6f2c1e 已回滚：新代际没有通过验证（model.route failed）。模型路由保持原样。
+[Rescue::RoutesOnlineSuperseded] 变更 0b6f2c1e 等待期间有别的代际生效：它没有被应用。请再运行一次。
+[Rescue::RoutesOnlineUnknown] 变更 0b6f2c1e 已提交，但结果不知道（the connection closed）：`andromeda rescue status` 显示当前代际。
+[Rescue::RoutesOnlineUnverified] 代际 18（变更 0b6f2c1e）已应用，但没有通过验证，也没能回滚（verification_unrecovered）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。
+[Rescue::RoutesOnlineUnclear] andromedad 关于变更 0b6f2c1e 的应答里没有 change.digest：什么都没有应用；`andromeda rescue status` 显示当前代际。
+[Rescue::RoutesOnlineUnclear] andromedad 的应答里没有 current：什么都没有提交。
+[Rescue::RoutesOnlineNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更（它无法核对变更的摘要）：已撤回它。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。
+[Rescue::RoutesOnlineNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更（它无法核对变更的摘要）：没能撤回，它在等待批准，但批准它什么都不会应用。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。
+[Rescue::RoutesOnlineMoved] 生效中的视图是代际 17，andromedad 的当前代际是 18：有代际正在激活。什么都没有提交；请再运行一次。
+[Rescue::RoutesPinned] 在线完成：这两个文件保留着等于今天出厂内容的覆盖，所以之后镜像更新若改了它们，仍保留这份内容（记作出厂更新的冲突项）。停掉 andromedad 后运行 `andromeda rescue reset-routes` 则会去掉覆盖。
+[Rescue::ChangesNotServed] 这个 andromedad 还不提供 /v2/changes：什么都没有改动。
 [Rescue::RollbackDone] 代际 18 已激活；andromedad 像对待任何一次生效那样验证它。
 [Rescue::RollbackOnlinePrompt] 将生成一个新代际，内容等于代际 15（当前是 17）；andromedad 像对待任何一次生效那样验证它。继续？[y/N] 
 [Rescue::RollbackNotServed] 这个 andromedad 还不提供 POST /v2/generations/rollback：什么都没改。停掉它，在直接模式里运行 `rescue rollback`。
