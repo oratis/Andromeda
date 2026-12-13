@@ -268,6 +268,25 @@ harness 请求的模式只能把它调严（生效模式 = 两者中更严者，
 
 `channel_reply` 的 `never` 只表示授权本身不附加确认要求。`reply` 仍是 `ExternalCall`，与 Ring 0 的 `external_side_effects = always` 合成后须确认。出厂通道回复沿用该规则。
 
+**代际工具的授权**（T09 §9 第 2 条；T02/T08 所有者决定，2026-12-13）：信封里预置，不在调用时临时签发。
+- 会话打开时、以及代际变化后 T03-8 重签时，`envelope_spec` 为当前代际的每个代际工具（T09 §4.6 列出的那些：`expose_to_harness = true` 且 `entry.type = "command"`）加一条 `Resource::Exec` 授权：
+  `programs` 只含该工具入口的绝对路径（`$ANDROMEDA_HOME/harness/tools/<名字>/<argv[0]>`，精确匹配，不是前缀），`cwd_roots` 为工作区，
+  `network` 在 `requires.network` 为空时为 `none`，否则为 `allowlist`。
+- 只在该来源与姿态的模板本来就授予 `Exec`、且其 `network` 不低于工具所需时才加，`cwd_roots` 也须在模板授权之内，并且那条模板授权没有预算（`budget` 为空）：
+  有预算的模板授权不算数，否则工具授权会绕过它的次数上限（#386 评审）。模板授权的 `programs` 不必列出工具：工具的程序已经由那次工具变更批准，这正是工具授权补上的覆盖。确认策略取那条模板授权的（几条都覆盖时取最严的），
+  再受环的上限约束（与任何授权一样）。模板不授予 `Exec`（如 `channel` × personal）就没有代际工具的授权，调用按未覆盖判定（询问或拒绝）。
+- 授权 ID 照常在签名时给出，确认的键（授权 ID、类别、目标）不变；程序路径即说明是哪个工具。子代理照常复制（它只去掉 `Harness` 与 `Package`）。
+  重签换掉代际后，已删除工具的授权随之消失，新工具的随之出现。
+- **不预置**：`requires.files`、`requires.network` 的主机与 `requires.secrets` 不变成 `Files`、`Network` 或 `Secret` 授权。T01 的授权不按程序限定，
+  预置后整个会话都能用（例如工具的出网主机会让 `web_fetch` 不经询问访问它），比批准那次工具变更时判定的（`adds_egress` 只为该工具批准）宽。所以：
+  - 工具的 `write_roots`（`requires.files` 中 `read_write` 的根）须由会话自己的 `Files` 授权覆盖。实际上是工作区（`${workspace}` 是唯一允许的变量），之外的根与任何未覆盖的写入一样判定。
+  - 出网：T06 按信封里的 `Network` 授权给 `allowlist` 执行建代理快照（T06 §4.9.3），所以工具只能访问会话已有的主机：方向安全，可能不够用。
+    改为“代际工具的执行按清单的 `requires.network`（内核按程序路径从当前代际读出，再受姿态与 Ring 0 约束，不从调用里取）建快照”是 T06 的事：
+    协调方并入 Track B 的出网接线（2026-12-13，小的话进 v0.2.0），查询接口是 T08 §4.3 的 `tool_by_program`。否则批准了 `adds_egress` 的工具到不了它的主机。
+  - `requires.secrets` 非空的工具在 v0.2.0 不预置授权，调用按未覆盖判定：执行还没有按程序限定的密钥通道。
+  - 按程序限定的授权（让 `Files`、`Network`、`Secret` 跟着工具走）留给 v0.3，要改 T01 的核心类型，需架构评审。
+- 实现见 T02-15（`EnvelopeRequest` 增加当前代际工具的列表；守护进程在签发与重签时用 T08-2 的 `ToolManifest` 收集）。
+
 子代理（`SessionOrigin::Subagent`）不查表：授权 = 父信封里的授权逐条复制并去掉 `Harness` 与 `Package` 两类；
 预算每个维度 = min（父会话剩余量的一半，父模板该维度），父会话在该维度有限时这部分从父会话划拨（§9 第 8 条，见下文）；模式不宽于父会话；深度超过 `ceiling.subagent_depth` 返回 `TemplateError::TooDeep`。
 这保证 T01 的“授权不超过父会话”。
@@ -937,8 +956,9 @@ P3 现在带着已确认的键与人签发的授权一起检查（`tests/propert
 | T02-12 | Warden 映射表、`tests/policy-mapping.toml` 与 Rust 侧一致性测试（**Rust 侧已完成**：§4.13 现状，测试 `tests/mapping.rs` 与 gate 的翻译测试；7 个用例待 #369（T11 §4.6）去掉 `pending`；`expect.warden` 与 LISA 侧待 T11-14） | T02-6、T02-9、T11 的对接验证 | M2 | 2 人日 |
 | T02-13 | v1 修复：`NetworkRequest` 的 `target` 归一化后仍含 `:` 或连续尾点时按不可归一化拒绝 | T02-1 | M1 | 0.5 人日 |
 | T02-14 | `to_v1_policy_set` 与各平台的内置规则文件 | T02-2 | M1（Linux）、M4（FreeBSD、Android） | 1.5 人日 |
+| T02-15 | 代际工具的 `Exec` 授权（§4.5）：`EnvelopeRequest` 带当前代际工具，`envelope_spec` 预置；守护进程签发与重签时收集（T08-2 的 `ToolManifest`）；对抗测试 | T02-3、T08-2、T03-8 | M2 | 2.5 人日 |
 
-合计约 31 人日。
+合计约 33.5 人日。
 
 ## 8. 完成定义
 
