@@ -5,8 +5,8 @@
 //!   recorded verification (`verify.ok`, whatever the generation's source:
 //!   a change, a rollback, a factory update; `null` before one is
 //!   recorded). A drift adoption verifies nothing, so one made on top of a
-//!   change whose verification failed reports that failure
-//!   (`drift::failed_in_force`): the failed change is still in force.
+//!   generation whose verification failed (any source) reports that
+//!   failure (`drift::failed_in_force`): the failed one is still in force.
 //!   Generation numbers and flags only: no change contents and no failure
 //!   details, so `viewer` and `tool` get the same object (F06 §3.7).
 //! - [`GenerationView`]: the object read from the store on a blocking
@@ -41,8 +41,8 @@ pub struct GenerationHealth {
     /// The current generation's review flag (T08 §4.9).
     pub current_tainted: bool,
     /// The current generation's recorded verification, whatever its
-    /// source; `false` too while a failed change is in force under drift
-    /// adoptions; `None` before one is recorded.
+    /// source; `false` too while a failed generation is in force under
+    /// drift adoptions; `None` before one is recorded.
     pub current_verified: Option<bool>,
 }
 
@@ -58,7 +58,7 @@ pub fn read(store: &GenerationStore) -> Result<Option<GenerationHealth>, String>
     };
     let meta = store.meta(current).map_err(|e| e.to_string())?;
     let recorded = meta.verify.as_ref().map(|v| v.ok);
-    // Drift adoptions over a failed change: it is still in force.
+    // Drift adoptions over a failed generation: it is still in force.
     let current_verified =
         if recorded == Some(false) || crate::drift::failed_in_force(store)?.is_some() {
             Some(false)
@@ -84,6 +84,7 @@ struct Cached {
 pub struct GenerationView {
     paths: Paths,
     context: Arc<BootContext>,
+    ttl: Duration,
     cache: tokio::sync::Mutex<Option<Cached>>,
 }
 
@@ -99,8 +100,16 @@ impl GenerationView {
         Self {
             paths,
             context,
+            ttl: GENERATION_TTL,
             cache: tokio::sync::Mutex::new(None),
         }
+    }
+
+    /// Re-read at most once a `ttl` instead of [`GENERATION_TTL`] (tests).
+    #[must_use]
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
     }
 
     /// The object now; `None` when the store cannot be read (logged).
@@ -110,7 +119,7 @@ impl GenerationView {
         let mut cache = self.cache.lock().await;
         if let Some(c) = cache.as_ref()
             && c.named == named
-            && c.at.elapsed() < GENERATION_TTL
+            && c.at.elapsed() < self.ttl
         {
             return c.value;
         }

@@ -4419,8 +4419,10 @@ fn generation_from(
 /// recorded verification failed degrades the status, whatever its
 /// source: a rollback's own failed verification (`settle` records it
 /// through the same `verify()`), and a drift adoption made on top of a
-/// failed change (an adoption verifies nothing; the failed change is still
-/// in force). A later generation that is not failed clears it.
+/// failed generation of any source (an adoption verifies nothing; the
+/// failed one is still in force; #385 review: a failed rollback or factory
+/// update under an adoption too). A later generation that is not failed
+/// clears it.
 #[tokio::test]
 async fn any_failed_current_generation_degrades_whatever_its_source() {
     use andromeda_daemon::health_generation::{StatusFacts, status};
@@ -4462,5 +4464,63 @@ async fn any_failed_current_generation_degrades_whatever_its_source() {
     let (generation, ok) = reported().await;
     assert_eq!(generation["current_verified"], Value::Null, "cleared");
     assert_eq!(ok, "ok");
+
+    for (n, source) in [
+        (6, Source::Rollback { to: one }),
+        (8, Source::FactoryUpdate {}),
+    ] {
+        let what = format!("a drift adoption over a failed {source:?}");
+        generation_from(&f, &kernel, n, source, Some(false));
+        generation_from(&f, &kernel, n + 1, Source::Drift {}, None);
+        let (generation, degraded) = reported().await;
+        assert_eq!(generation["current"], n + 1);
+        assert_eq!(generation["current_verified"], false, "{what}");
+        assert_eq!(degraded, "degraded", "{what}");
+    }
+
+    generation_from(&f, &kernel, 10, Source::Change { change }, None);
+    let (generation, ok) = reported().await;
+    assert_eq!(generation["current_verified"], Value::Null, "cleared again");
+    assert_eq!(ok, "ok");
+    kernel.stop("test").await;
+}
+
+/// #385 review: the object is re-read once its TTL is over even when the
+/// kernel names the same generation: a verification recorded for the
+/// generation already named shows after the TTL, not only at the next
+/// generation change.
+#[tokio::test]
+async fn the_generation_object_is_reread_after_its_ttl() {
+    use andromeda_daemon::health_generation::GenerationView;
+    use andromeda_harness::store::{GenerationStore, Source, VerifyCheck, VerifyResult};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let ttl = std::time::Duration::from_millis(600);
+    let view = GenerationView::new(kernel.paths.clone(), std::sync::Arc::clone(&kernel.context))
+        .with_ttl(ttl);
+    let change = andromeda_core::ChangeId::new();
+    generation_from(&f, &kernel, 2, Source::Change { change }, None);
+    let verified = || async { view.get().await.unwrap().current_verified };
+    assert_eq!(verified().await, None, "not verified yet");
+    let store = GenerationStore::open(&f.home().join("generations")).unwrap();
+    let lock = store.lock().unwrap();
+    let two = andromeda_core::GenerationId::new(2).unwrap();
+    let mut meta = store.meta(two).unwrap();
+    meta.verify = Some(VerifyResult {
+        ok: false,
+        checks: vec![VerifyCheck {
+            name: "policy.load".into(),
+            ok: false,
+            ms: 3,
+        }],
+    });
+    store.update_meta(&lock, &meta).unwrap();
+    drop(lock);
+    tokio::time::sleep(ttl + std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        verified().await,
+        Some(false),
+        "re-read after the TTL, the same generation named"
+    );
     kernel.stop("test").await;
 }

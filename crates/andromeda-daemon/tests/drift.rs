@@ -988,6 +988,92 @@ async fn p4_never_adopts_over_a_failed_change() {
     s.kernel.stop("test").await;
 }
 
+/// A generation of `source` on top of the current one with the same
+/// overlay, made current with a failed verification recorded and named by
+/// the kernel: what a rollback or a factory update whose own verification
+/// failed leaves current. Its generation.
+fn failed_generation(kernel: &Booted, source: andromeda_harness::store::Source) -> GenerationId {
+    use andromeda_harness::store::{Meta, VerifyCheck, VerifyResult};
+    let store = GenerationStore::open(&kernel.paths.generations_dir()).unwrap();
+    let base = current(kernel);
+    let next = GenerationId::new(base.get() + 1).unwrap();
+    let lock = store.lock().unwrap();
+    let mut manifest = store.manifest(base).unwrap();
+    manifest.generation = next;
+    let meta = Meta {
+        generation: next,
+        parent: Some(base),
+        created_at: chrono::Utc::now(),
+        source,
+        proposer: "system".into(),
+        session: None,
+        tainted: false,
+        classification: None,
+        title: "failed".into(),
+        verify: Some(VerifyResult {
+            ok: false,
+            checks: vec![VerifyCheck {
+                name: "lisa.health".into(),
+                ok: false,
+                ms: 3,
+            }],
+        }),
+        factory_conflicts: Vec::new(),
+        marked_good_at: None,
+    };
+    store.write(&lock, &manifest, &meta).unwrap();
+    store.set_current(&lock, next).unwrap();
+    drop(lock);
+    kernel.context.set_generation(next, None);
+    next
+}
+
+/// #385 review blocker: not only a failed change. Over a rollback or a
+/// factory update whose own verification failed, left current, P4 reverts
+/// protected drift but never adopts the skill text (it would bury the
+/// failure: health would show `null`); the hold is recorded.
+#[tokio::test]
+async fn p4_never_adopts_over_a_failed_rollback_or_factory_update() {
+    use andromeda_harness::store::Source;
+    for source in [
+        Source::Rollback {
+            to: GenerationId::new(1).unwrap(),
+        },
+        Source::FactoryUpdate {},
+    ] {
+        let what = format!("{source:?}");
+        let f = fixture!();
+        let s = setup(&f).await;
+        s.guard.before_lisa().await.unwrap();
+        let placeholder = fs::read(lisa(&s.kernel, "channels.json")).unwrap();
+        let failed = failed_generation(&s.kernel, source);
+        fs::write(
+            lisa(&s.kernel, "channels.json"),
+            b"{\"channels\":{\"x\":{}}}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(lisa(&s.kernel, "skills/notes")).unwrap();
+        fs::write(lisa(&s.kernel, "skills/notes/SKILL.md"), "# notes\n").unwrap();
+
+        s.guard.before_lisa().await.unwrap();
+        assert_eq!(
+            fs::read(lisa(&s.kernel, "channels.json")).unwrap(),
+            placeholder,
+            "{what}: reverted"
+        );
+        assert!(
+            adopted(&f).is_empty(),
+            "{what}: never adopted over {failed}"
+        );
+        assert_eq!(current(&s.kernel), failed, "{what}: stays current");
+        let held = held_records(&f);
+        assert_eq!(held.len(), 1, "{what}: {held:?}");
+        assert_eq!(held[0]["code"], "current_unverified");
+        assert_eq!(held[0]["generation"], failed.get());
+        s.kernel.stop("test").await;
+    }
+}
+
 /// The same while serving, across scans: protected drift reverted, the
 /// skill text never adopted, the failed change current; the hold is
 /// recorded once, not at every scan that finds the same text.
