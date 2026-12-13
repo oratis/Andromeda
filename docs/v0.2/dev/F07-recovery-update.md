@@ -187,7 +187,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 计划 | 调度器暂停，错过的触发不补跑 | — |
 | 数据 | 写 `kernel/stopped` | 删除任何数据、回滚代际、关闭会话、作废信封 |
 
-停止期间仍可用的端点（T04 §4.5）：全部 GET、`/v2/resume`、`/v2/secrets` 的全部方法、`/v2/generations/rollback`、`/v2/approvals/{id}/decide`（只能拒绝）、`/v2/audit/export`；其余返回 503 `stopped`。
+停止期间仍可用的端点（T04 §4.5）：全部 GET、`/v2/stop-all`（再次停止，返回当前状态，补上前一次没完成的部分）、`/v2/resume`、`/v2/secrets` 的全部方法、`/v2/generations/rollback`、`/v2/approvals/{id}/decide`（只能拒绝）、`/v2/audit/export`；其余返回 503 `stopped`。
 待确认事项照常计时，到期即拒绝。停止状态跨重启保持（启动序列跳过第 13、14 步）。重复的 `stop` 返回当前状态，不再写审计。
 
 - 入口：`andromeda stop [--reason <TEXT>]`（不提问，立即生效）；console 第 7 屏按两次 `S`；macOS 菜单栏与 Android 通知上的“紧急停止”（host）。守护进程本身无响应时的最后手段：
