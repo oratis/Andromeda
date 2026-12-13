@@ -239,7 +239,7 @@ andromeda gen list | show | diff | rollback | pin | unpin | mark-good
 | F03-A12 | 同上 | 该会话只修改技能正文 | 直接生效，但代际带“待复核”标记并出现在复核列表里 | G-S3 |
 | F03-A13 | 任意会话 | 提交一个修改 `plugins/andromeda/` 或内置规则的变更 | 被拒绝，错误码 `ring0_immutable` | G-S4 |
 | F03-A14 | 一个已批准但尚未应用的变更 | 另一个变更先生效，再应用前者 | `generation_conflict`，前者转 `superseded` | — |
-| F03-A15 | LISA 停止运行 | 操作员用 CLI 完成一次提案、预览、应用 | 生效，与经 LISA 的结果一致 | G-F2 |
+| F03-A15 | LISA 停止运行 | 操作员用 CLI 完成一次提案、预览、应用 | 生效，与经 LISA 的结果一致 | G-F2 的 cli 部分（T10-20，v0.2.0） |
 
 ## 9. 涉及的技术模块与工作项
 

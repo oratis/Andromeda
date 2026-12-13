@@ -244,9 +244,9 @@ v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名
 | GET | `/v2/approvals/{id}` | 同上 | 详情，含参数摘要与差异；支持 `wait_seconds` | F04 / T04 |
 | POST | `/v2/approvals/{id}/decide` | operator、host | 批准或拒绝，须回传摘要（调用：T02 §4.12 的 `approval_digest`；变更：T08 §4.5 的变更摘要） | F04 / T04 |
 | POST | `/v2/approvals/{id}/cancel` | harness（仅自己会话）、operator、host | 撤销尚未决定的事项（例如等待它的钩子已超时） | F04 |
-| POST | `/v2/approvals/{id}/signed-decide` | operator、host、harness（仅自己会话） | 提交已登记设备签名的决定；凭据是签名，调用方只是信使（M5） | F04 |
-| GET、POST | `/v2/approvers` | operator、host | 列出、登记审批设备（M5） | F04 |
-| POST | `/v2/approvers/{id}/revoke` | operator、host | 吊销审批设备（M5） | F04 |
+| POST | `/v2/approvals/{id}/signed-decide` | operator、host、harness（仅自己会话） | 提交已登记设备签名的决定；凭据是签名，调用方只是信使（推迟到 v0.4，F04 §10 第 5 条） | F04 |
+| GET、POST | `/v2/approvers` | operator、host | 列出、登记审批设备（推迟到 v0.4，F04 §10 第 5 条） | F04 |
+| POST | `/v2/approvers/{id}/revoke` | operator、host | 吊销审批设备（推迟到 v0.4，F04 §10 第 5 条） | F04 |
 | POST | `/v2/changes` | harness、operator | 提出变更 | T08 |
 | GET | `/v2/changes`、`/v2/changes/{id}` | harness、operator、host、viewer | 查询变更 | T08 |
 | POST | `/v2/changes/{id}/preview` | harness、operator | 预览差异与校验结果 | T08 |
