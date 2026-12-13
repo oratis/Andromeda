@@ -593,7 +593,7 @@ FreeBSD 上 `LOCAL_PEERCRED` 能否给出 PID、以及等价的祖先与控制�
    条件：
    - 重新询问的事项说明原因：调用没变、信封其间只因追加授权而重签时，`approval_stale` 的说明是“another approval in this session changed the session's grants”，
      判定与新事项的 `details.reasons`（§5.1）都带它（T03-16 已实现）；这句说明即 `andromeda_runtime::sessions::GRANTS_CHANGED`，是稳定的，`gate pre` 按它精确匹配；
-   - 这样重登的 `gate pre` 不计入它的重登额度（§4.1，T11；Track C 跟进）。
+   - 这样重登的 `gate pre` 不计入它的重登额度（§4.1，T11 §4.5；#371 实现：按 `GRANTS_CHANGED` 精确匹配，另计至多八次）。
    **v0.2 之后的后续**：重签只追加了 `source = Approval` 的授权时，把该会话待定与已批准未用的事项重新绑定到新信封（re-bind），而不是取消重问；
    另一个选项是摘要不再绑定信封 ID，只绑定与本次调用相关的授权（bind only the call-relevant grants）。
 
