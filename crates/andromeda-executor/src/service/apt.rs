@@ -224,6 +224,8 @@ impl super::ExecService {
                     exited: false,
                     killed: false,
                     stopped: false,
+                    posture_changed: false,
+                    mounts: Vec::new(),
                     apt: true,
                     input_turn: Arc::default(),
                     tty: false,
