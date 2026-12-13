@@ -121,6 +121,16 @@ impl BootContext {
         });
     }
 
+    /// The model routes a reload installed (T04-11 `reload.gateway`, #383
+    /// review): sessions issued from now on are granted the new generation's
+    /// models, not the boot-time ones (T02 §4.5 `model_routes`).
+    pub fn set_model_routes(&self, model_routes: Vec<(ProviderId, Vec<String>)>) {
+        let mut base = self.base.write().unwrap_or_else(PoisonError::into_inner);
+        let mut next = (**base).clone();
+        next.model_routes = Arc::new(model_routes);
+        *base = Arc::new(next);
+    }
+
     /// A generation activated (T04-11, T08 §4.8 step 8): its number, and
     /// its rules when they were reloaded. New sessions and every later
     /// authorization decide with them; envelopes already issued are judged

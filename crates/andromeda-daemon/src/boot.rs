@@ -180,11 +180,10 @@ pub struct Booted {
     /// The applier `/v2/changes/{id}/apply` uses: not wired until the
     /// production applier is put in (`applier.set(…)`, T08-7 part 2).
     pub applier: crate::change_routes::ApplierSlot,
-    /// Step 10: the secret store and the providers registry (T05). Not
-    /// public: the store's unaudited `put`/`delete` are reached only
+    /// Step 10: the secret store (T05; the registry is the gateway's,
+    /// `ModelGateway::gateway`, which a reload replaces). Not public: the store's unaudited `put`/`delete` are reached only
     /// through the audited endpoints.
     secrets: Arc<andromeda_gateway::SecretStore>,
-    models: Arc<andromeda_gateway::registry::CompiledModels>,
     pub started_at: DateTime<Utc>,
     /// The emergency-stop flag the guard reads (and the scheduler, once
     /// wired). The gateway is told by the stop's hooks instead, and starts
@@ -659,7 +658,6 @@ async fn boot_locked(
         .with_rules(&rules),
         rules,
         secrets,
-        models,
         approvals,
         context,
         session_service: Some(session_service),
@@ -2195,7 +2193,7 @@ impl Booted {
         let tasks = crate::task_routes(Arc::new(self.tasks.clone()));
         let secrets = crate::secrets::SecretsState {
             store: Arc::clone(&self.secrets),
-            models: Arc::clone(&self.models),
+            gateway: Arc::clone(&self.model_gateway.gateway),
             audit: self.audit.clone(),
         };
         let audit = crate::audit_api::AuditState {
@@ -2692,12 +2690,18 @@ impl Booted {
     /// steps 13 and 14's supervisor and scheduler as they are now.
     #[must_use]
     pub fn kernel_parts(&self) -> crate::activation::KernelParts {
-        crate::activation::KernelParts::new(
+        let parts = crate::activation::KernelParts::new(
             self.paths.clone(),
             Arc::clone(&self.context),
             self.supervisor.clone(),
             self.scheduler.clone(),
         )
+        .with_gateway(self.model_gateway.ports());
+        match &self.executor {
+            Some(executor) => parts
+                .with_selftests(Arc::clone(executor) as Arc<dyn crate::selftest::SelftestRunner>),
+            None => parts,
+        }
     }
 
     /// Shutdown: no new scheduled run; those running are killed, their

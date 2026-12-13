@@ -63,22 +63,13 @@ fn not_wired<T>(what: &'static str) -> PortFuture<'static, Result<T, String>> {
 /// What each port of another track waits for (the report of T04-11 part
 /// 2 lists who brings it).
 pub mod missing {
-    /// `reload.gateway` (T05, Track C).
-    pub const GATEWAY: &str = "the model gateway's reload (T05-14 `andromeda_gateway::reload::reload`) \
-        needs `ModelGateway` to keep its `GatewayDeploy` and the digest of the environment LISA \
-        was started with, and `LisaTokens` to build LISA's next environment from the new models \
-        (Track C)";
-    /// `reload.tools` (T09).
-    pub const TOOLS: &str = "nothing sends `notifications/tools/list_changed`: the MCP server \
-        (T09) is LISA's child, with no channel from the kernel, and offers no generation tool yet";
+    /// `reload.gateway` and `model.route` without a model gateway (parts
+    /// built without one, as some tests build them).
+    pub const GATEWAY: &str = "these kernel parts have no model gateway";
     /// `reload.ui_panels` (T13, T08-16).
     pub const UI_PANELS: &str = "interface panels are T13's (T08-16, deferred to v0.3)";
     /// `reload.channels` (T11).
     pub const CHANNELS: &str = "this build runs no channel service (T11 M2 `serve --channels`)";
-    /// `model.route` (T05, Track C).
-    pub const MODEL_ROUTE: &str = "the gateway's connectivity probe of the default route (Track C)";
-    /// `tool.selftest:<name>` (T09, T06).
-    pub const SELFTEST: &str = "running a tool's selftest through the executor (T09)";
     /// `packages.present` (T08-10, Track B).
     pub const PACKAGES: &str = "querying installed packages through the executor's package \
         channel (T08-10, Track B)";
@@ -146,6 +137,10 @@ pub struct KernelParts {
     /// `[loop]` of the generation in force, which LISA runs with: a policy
     /// reload that changes it restarts `lisa`.
     lisa_loop: StdMutex<Loop>,
+    /// Step 10's model gateway: `reload.gateway` and `model.route`.
+    gateway: Option<Arc<crate::gateway::GatewayPorts>>,
+    /// The kernel's executor, for `tool.selftest` (T08 §4.8).
+    selftests: Option<Arc<dyn crate::selftest::SelftestRunner>>,
 }
 
 impl std::fmt::Debug for KernelParts {
@@ -153,11 +148,30 @@ impl std::fmt::Debug for KernelParts {
         f.debug_struct("KernelParts")
             .field("supervisor", &self.supervisor.is_some())
             .field("scheduler", &self.scheduler.is_some())
+            .field("gateway", &self.gateway.is_some())
+            .field("selftests", &self.selftests.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl KernelParts {
+    /// With step 10's model gateway (T05-14): `reload.gateway` installs the
+    /// new generation's models and budgets there, and `model.route`
+    /// probes its default route.
+    #[must_use]
+    pub fn with_gateway(mut self, gateway: Arc<crate::gateway::GatewayPorts>) -> Self {
+        self.gateway = Some(gateway);
+        self
+    }
+
+    /// With the kernel's executor (`Booted.executor`): a changed tool's
+    /// selftest runs there (`tool.selftest`, [`crate::selftest`]).
+    #[must_use]
+    pub fn with_selftests(mut self, runner: Arc<dyn crate::selftest::SelftestRunner>) -> Self {
+        self.selftests = Some(runner);
+        self
+    }
+
     /// The parts over the generation the `harness` link names now.
     #[must_use]
     pub fn new(
@@ -179,6 +193,8 @@ impl KernelParts {
             supervisor,
             scheduler,
             lisa_loop: StdMutex::new(lisa_loop),
+            gateway: None,
+            selftests: None,
         }
     }
 
@@ -394,8 +410,19 @@ impl ReloadPorts for KernelPorts<'_> {
         })
     }
 
+    /// The new generation's providers, routes and budgets go into the model
+    /// gateway (T05-14); LISA's model environment changed restarts `lisa`.
     fn gateway(&self) -> PortFuture<'_, Result<GatewayReloaded, String>> {
-        not_wired(missing::GATEWAY)
+        let Some(gateway) = self.parts.gateway.clone() else {
+            return not_wired(missing::GATEWAY);
+        };
+        let paths = self.parts.paths.clone();
+        Box::pin(async move {
+            let lisa_args_changed = tokio::task::spawn_blocking(move || gateway.reload(&paths))
+                .await
+                .map_err(|e| format!("reloading the model gateway: {e}"))??;
+            Ok(GatewayReloaded { lisa_args_changed })
+        })
     }
 
     /// The service is stopped with its stop signal and forgotten, once the
@@ -433,8 +460,13 @@ impl ReloadPorts for KernelPorts<'_> {
         })
     }
 
+    /// Nothing to send: the MCP server (T09) is LISA's child and reads the
+    /// generation's tools when it starts (T09 §4.6; LISA does not handle
+    /// `list_changed`, T11 §12 #10), and every `Tool` change restarts
+    /// `lisa` (`ReloadPlan`), so the restart below is the reload. A changed
+    /// tool with a selftest is verified by `tool.selftest`.
     fn tools(&self) -> PortFuture<'_, Result<(), String>> {
-        not_wired(missing::TOOLS)
+        Box::pin(async { Ok(()) })
     }
 
     fn ui_panels(&self) -> PortFuture<'_, Result<(), String>> {
@@ -480,8 +512,13 @@ impl CheckPorts for KernelPorts<'_> {
 
     /// Unknown until the gateway's port answers it (Track C): not knowing
     /// must not skip `model.route`, so it runs (and fails, not wired).
+    /// The default route's provider needs no key, or its key is stored;
+    /// without a gateway, as before: `model.route` runs and says why not.
     fn route_key_stored(&self) -> bool {
-        true
+        self.parts
+            .gateway
+            .as_ref()
+            .is_none_or(|gateway| gateway.route_key_stored())
     }
 
     fn run(&self, check: Check, limit: Duration) -> PortFuture<'_, Result<(), String>> {
@@ -511,8 +548,16 @@ impl CheckPorts for KernelPorts<'_> {
                 self.parked(&Check::LisaHealth, ran);
                 Ok(())
             }),
-            Check::ModelRoute => not_wired(missing::MODEL_ROUTE),
-            Check::ToolSelftest(_) => not_wired(missing::SELFTEST),
+            // The gateway's probe of the default route, as the kernel.
+            Check::ModelRoute => match self.parts.gateway.clone() {
+                Some(gateway) => Box::pin(async move { gateway.check_route().await }),
+                None => not_wired(missing::GATEWAY),
+            },
+            // Through the kernel's executor; without one it fails, saying so.
+            Check::ToolSelftest(name) => Box::pin(async move {
+                crate::selftest::check(self.parts.selftests.as_deref(), &self.parts.paths, &name)
+                    .await
+            }),
             Check::PackagesPresent(_) => not_wired(missing::PACKAGES),
         }
     }
