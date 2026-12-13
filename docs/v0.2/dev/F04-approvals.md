@@ -497,7 +497,7 @@ T10 的 console 在客户端检查 `ANDROMEDA_SESSION` 与祖先进程；客户�
 | 4 (b) 祖先 UID | 成立，但进程经 `setsid -f` 挂到 init 下后查不到 | 同左 | 同左 |
 | 5 控制终端 | 对助手分配的终端无证据（属主 root，T06）；只对以 agent 身份分配的终端（`gui`）起作用 | 同左 | 同左 |
 
-第 2 条的基只来自启动第 7 步的握手：`andromedad` 只在 `HelloOk.capabilities.cgroup.delegated` 为真时把 `capabilities.cgroup.base` 填进 `OriginFacts.cgroup_base`；未委派时助手报告的是它自己的 cgroup（T06 §4.10.1），不是派生的根，所以留空（T04 §4.3 第 7 步）。
+第 2 条的基只来自启动第 7 步的握手：`andromedad` 在每次决定时读第 7 步链接当时那条连接的握手（链接会重连，新的握手可能报告别的基，所以不在启动时抄一份），只在 `HelloOk.capabilities.cgroup.delegated` 为真时把 `capabilities.cgroup.base` 填进 `OriginFacts.cgroup_base`；未委派时助手报告的是它自己的 cgroup（T06 §4.10.1），不是派生的根，所以留空；没有助手时也留空（T04 §4.3 第 7 步）。
 
 第 4 条 (a) 是每种部署里都成立的后盾：即使镜像的 setuid 清理哪天回退、或操作员挂载进一个 setuid 程序，agent 进程树里的任何进程也带着这个标志。
 Kubernetes 与默认 Docker 容器同列（`kubectl exec` 进来的进程 `PPid` 为 0，§7）；但 pod 设了 `allowPrivilegeEscalation: false`（T12 §4.6）时，`kubectl exec` 进来的进程也带 `no_new_privs`，经控制 socket 的批准一律被第 4 条 (a) 拒绝（fail closed）：要在这样的 pod 里经 `kubectl exec` 批准，就不能设它。
