@@ -290,10 +290,11 @@ CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]   #
 **现状（T11-2 之后，协调方 2026-12-13 指派给 Track B）**：镜像改为安装 [`integrations/lisa/runtime/`](../../../integrations/lisa/runtime/package.json)：`lisa` 阶段对它 `npm ci --omit=dev --omit=optional --ignore-scripts`，装到 `/usr/lib/andromeda/lisa`，LISA 在 `node_modules/@oratis/lisa`，正是 `launch.rs` 的 `lisa_package` 读的位置（此前的 `lisa/<版本>` 布局让启动第 13 步的预检 P1 读不到 `package.json`，`lisa` 从未启动，#391 的 footprint 因此缺 `harness` 组）。
 不再从源码构建，`lisa-build` 阶段与它的 `git` 依赖去掉；`LISA_REPO`、`LISA_COMMIT` 只作记录。
 - **裁剪**：[`lisa-prune.txt`](../../../images/linux/lisa-prune.txt) 删除 `packaging/`（macOS 专用的 Swift 源码，`dist/` 不加载）和 Web 房间的六首背景音乐（约 20 MiB，`manifest.json` 与 `CREDITS.md` 保留）。`dist/sandbox/macos.js` 被 `sandbox.js` 等静态导入，不能删。删除后 Web 界面是否正常由 T11-1 确认。
-- **校验**（G-E1，`os-cli` 层）：[`verify-lisa.py`](../../../images/linux/scripts/verify-lisa.py) 核对三件事：装出的包正好是锁文件里非开发、非可选的各项（路径与版本，不多不少）；发布 tarball 的 sha512 等于锁文件对 `@oratis/lisa` 的 integrity（从 npm 的内容寻址缓存取出，不再下载）；LISA 包与 tarball 逐文件一致，只少裁剪清单所列，清单每一行都必须匹配到东西。
+- **校验**（G-E1，`os-cli` 层）：[`verify-lisa.py`](../../../images/linux/scripts/verify-lisa.py) 核对三件事：装出的包正好是锁文件里非开发、非可选的各项（路径与版本，不多不少）；发布 tarball 的 sha512 等于锁文件对 `@oratis/lisa` 的 integrity（从 npm 的内容寻址缓存取出，不再下载）；LISA 包与 tarball 逐文件一致，只少裁剪清单所列，清单每一行都必须匹配到东西。锁文件用仓库里的那份（bind 挂载），不读装进镜像的副本。之后加载一次 LISA（`dist/cli.js --version` 必须等于 `LISA_VERSION`），裁剪删坏了 LISA 时构建失败。
+- **回归检查**（`tests/ci/test_linux_image.py` 的 `LisaInstallTests`）：从 `launch.rs` 的 `lisa_package` 读出路径，断言 Containerfile、`/usr/bin/lisa` 与启动测试都用 `/usr/lib/andromeda/` 加这个路径，哪里都不再有 `lisa/current`；`lisa` 阶段只有 `npm ci`，带 `--omit=dev --omit=optional --ignore-scripts`，不用 `git`。
 - 本地按镜像的命令装过一遍（2026-12-13，Node 26 / npm 11，只下载锁文件固定的 tarball）：锁文件没被改写，`verify-lisa.py` 通过，裁剪后 `dist/cli.js --version` 输出 `0.34.0`，LISA 包从约 86 MiB 降到 66 MiB。
 
-**现状（T12-2）**：[`Containerfile`](../../../images/linux/Containerfile) 已有 `debian-base`、`rust-builder`、`node`、`lisa-build`、`lisa`、
+**现状（T12-2）**：[`Containerfile`](../../../images/linux/Containerfile) 已有 `debian-base`、`rust-builder`、`node`、`lisa`（#413 起不再有 `lisa-build`）、
 `measure-base`、`measure-lisa`、`os-cli`、`payload-cli`、`cli`。与上面草图的出入：
 
 - 不写 `# syntax=` 指令：它会让 BuildKit 拉取一个未按 digest 固定的前端镜像；所用的 `RUN --mount`、`COPY --chmod` 内置前端都支持。
@@ -1137,7 +1138,7 @@ ANDROMEDA_VM_E2E_OK
 
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
 |---|---|---|---|---|
-| T12-1 | `measure-lisa` 目标：`debian-base`、`node`、`lisa-build`、`lisa` 与最小 `os-cli`；`read-lock.py`；供 T17 足迹脚本使用 | T11 的 `lisa.lock.toml` | M0 | 2 人日 |
+| T12-1 | `measure-lisa` 目标：`debian-base`、`node`、`lisa`（#413 前还有 `lisa-build`）与最小 `os-cli`；`read-lock.py`；供 T17 足迹脚本使用 | T11 的 `lisa.lock.toml` | M0 | 2 人日 |
 | T12-2 | `images/linux` 骨架、`build.sh`、`.dockerignore`；`rust-builder`、`payload-cli`、`cli` 目标；`apt-sources.sh`、`fetch-node.sh` | T04-1、T06 的二进制、T18 | M1 | 3 人日 |
 | T12-3 | `cli.txt`、账户、目录、只读文件布局、垫片、`stage-andromeda.sh`、`image.json`、标签、入口、健康检查 | T12-2、T11 | M1 | 2.5 人日 |
 | T12-4 | 多架构：原生 runner 构建、按 digest 推送、合并清单；缓存配置 | T12-2、T17-5 | M1 | 2 人日 |
