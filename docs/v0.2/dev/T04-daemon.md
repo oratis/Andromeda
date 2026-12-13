@@ -773,8 +773,8 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
     被打断、没有验证结果的激活留作当前代际（审计 `generation.activated`，`verified: false`），只有记下了失败的才回滚到 `journal.from` 的内容（T08 §4.8 第 9 步，F07 §4.1 第 1 行），来源是 `rollback` 的代际不再回滚。
     失败的变更已 `acknowledge` 之后、回滚自己的验证被崩溃打断时，启动时还不会再验证这次回滚：#345 把它列为第 8 步还缺的部分。
 - **网关的端口**（T05-14，Track C）：`reload.gateway` 由第 10 步的 `GatewayPorts`（`KernelParts::with_gateway`）把新代际的服务商、路由（出厂服务商加代际的 `models/`，按当前已录入的 key 编译，与第 10 步相同）与 `[budget]` 交给网关：新请求立即用上，在途请求在原代际上完成；
-  编译不过的不装进去、这一步失败。`LisaTokens` 按网关当前的注册表构造 LISA 与每次运行的环境，并记下上一次给 LISA 启动的环境摘要：摘要变了才重启 `lisa`，LISA 还没启动过时不必重启（它下一次启动就拿新环境）。
-  `model.route` 由网关的 `Prober` 以内核主体探测缺省（`chat`）路由的服务商，模型须在其列表里（`ProbeResult::route_ok`）；`route_key_stored` 看缺省路由的服务商是否不需要 key 或 key 已录入。没有网关的 `KernelParts`（部分测试）对这两项写明缺网关。
+  编译不过的不装进去、这一步失败。装进去之后也替换内核上下文的 `model_routes`（`BootContext::set_model_routes`，#383 评审）：此后签发的会话按新代际的模型授权，不再是启动时的；回滚重载旧代际时同样换回。`LisaTokens` 按网关当前的注册表构造 LISA 与每次运行的环境，并记下上一次给 LISA 启动的环境摘要：摘要变了才重启 `lisa`，LISA 还没启动过时不必重启（它下一次启动就拿新环境）。
+  `model.route` 由网关的 `Prober` 以内核主体探测缺省（`chat`）路由的服务商，模型须在其列表里（`ProbeResult::route_ok`）；`route_key_stored` 看缺省路由的服务商是否不需要 key 或 key 已录入；没有缺省路由时也计划这项检查，让它报错失败，而不是被跳过（#383 评审，ADR 0007）。没有网关的 `KernelParts`（部分测试）对这两项写明缺网关。
 - **工具的端口**：`reload.tools` 没有东西要发：MCP 服务器（T09）是 LISA 的子进程，启动时读代际的工具（T09 §4.6；LISA 不处理 `list_changed`，T11 §12 第 10 条），而每个 `Tool` 变更都重启 `lisa`（`ReloadPlan`），这次重启就是它的重载。
 - **别的部分的端口**一律失败并写明缺什么（`activation::missing`），而不是默认通过，所以需要它们的变更会被回滚：界面面板（T13，T08-16 推迟到 v0.3）、通道服务（T11 M2，本构建不运行）、
   `tool.selftest`（经执行器运行工具的自检，Track C 接 Track B 的执行接口，待做）、`packages.present`（T08-10，Track B）。

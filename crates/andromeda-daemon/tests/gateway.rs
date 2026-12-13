@@ -1335,6 +1335,19 @@ async fn reload_gateway_installs_the_next_generations_models() {
     let reloaded = parts.for_generation(generation).gateway().await.unwrap();
     assert!(!reloaded.lisa_args_changed);
     assert_eq!(served().as_deref(), Some("claude-mock-other"));
+    // New sessions are granted what the gateway now serves (#383 review).
+    let granted = || {
+        andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context)
+            .model_routes
+            .iter()
+            .flat_map(|(_, models)| models.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        granted().iter().any(|m| m.contains("claude-mock-other")),
+        "{:?}",
+        granted()
+    );
 
     // LISA started with these routes; the next generation changes them:
     // `lisa` restarts, and its next start names the new model.
@@ -1481,6 +1494,39 @@ async fn model_route_probes_the_default_route() {
     assert_eq!(listed, Ok(()), "the mock lists gpt-mock-smoke");
     let refused = unlisted.unwrap_err();
     assert!(refused.contains("gpt-not-served"), "{refused}");
+}
+
+/// No default route at all: `model.route` is still planned and fails
+/// saying so, never dropped, so a change that removes `chat` cannot verify
+/// hollow (#383 review, ADR 0007).
+#[tokio::test]
+async fn a_missing_default_route_fails_model_route() {
+    let f = fixture!();
+    let models = f.dir.path().join("lib/defaults/harness/models");
+    fs::create_dir_all(&models).unwrap();
+    fs::write(models.join("routes.toml"), ROUTES).unwrap();
+    let kernel = f.boot().await.unwrap();
+    let generation = andromeda_core::GenerationId::new(2).unwrap();
+    let kernel_parts = kernel.kernel_parts();
+    next_generation(
+        &f,
+        &f.home(),
+        "schema = 1\n[routes]\n[[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-mock-*\"]\n",
+        None,
+    );
+    kernel_parts
+        .for_generation(generation)
+        .gateway()
+        .await
+        .unwrap();
+    let answers = kernel_parts.for_generation(generation);
+    let planned = answers.route_key_stored();
+    let checked = answers
+        .run(Check::ModelRoute, Duration::from_secs(10))
+        .await;
+    kernel.stop("test").await;
+    assert!(planned, "model.route is planned without a chat route");
+    assert!(checked.is_err(), "{checked:?}");
 }
 
 /// A `harness.toml` and model change reloads and verifies through the
