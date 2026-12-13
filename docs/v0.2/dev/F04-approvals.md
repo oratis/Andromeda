@@ -330,7 +330,8 @@ files, effects, warnings, why, taint_sources, ask_stats}`，其中 `files`、`ef
 | `tainted`、`reason_codes` | 人在“无污点”时批准，执行时会话已带污点 |
 | `change_digest` | 仅当 `HarnessChange` 经 `/authorize` 出现时使用；变更管线本身用下面的变更摘要 |
 
-**变更**：`digest = ` T08 §4.5 的变更摘要，即 `{base_generation, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 的 sha256。
+**变更**：`digest = ` T08 §4.5 的变更摘要（`andromeda_harness::change::change_digest`），即 `{base_generation, proposer, operations, classification}` 的规范化 JSON 的 sha256：
+put 取 `{op,domain,path,mode,sha256}`，delete 只取 `{op,domain,path}`。定义以 T08 §4.5 为准。
 文件内容经 sha256 进入摘要；`apply` 再次核对 `expected_digest` 与基础代际（T08 §4.8 第 1、2 步），物化时按 sha256 从对象库取内容。
 
 **不参与摘要**：`summary`、`title`、`rationale`（自由文本）、时间戳、`ApprovalId`、`scope`（由批准人选择，签名决定里另行签入）。

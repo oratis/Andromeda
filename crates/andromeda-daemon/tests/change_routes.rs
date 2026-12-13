@@ -1149,3 +1149,52 @@ async fn a_change_cut_short_before_the_switch_is_not_activated() {
     );
     assert_eq!(rec.state, ChangeState::Approved);
 }
+
+/// Release item 35: a client holding only what is served computes the
+/// digest an approval binds to. `GET /v2/changes/{id}` and the change
+/// item's details (`GET /v2/approvals/{id}`), read as
+/// `andromeda_harness::change::DigestInput` (every other field ignored),
+/// give the served digest, which is the item's.
+#[tokio::test]
+async fn the_digest_is_computed_from_what_is_served() {
+    let k = kernel!();
+    let session = k.session().await;
+    let (_, submitted) = k
+        .submit(
+            k.harness(),
+            &k.body(Some(session), &[put(SERVICE, WEB), put(SCHEDULE, BEAT)]),
+        )
+        .await;
+    let id = submitted["change"]["id"].as_str().unwrap().to_owned();
+    let (status, served) = call(
+        &k.router,
+        k.operator(),
+        "GET",
+        &format!("/v2/changes/{id}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{served}");
+    let change = &served["change"];
+    let digest = |v: &Value| {
+        serde_json::from_value::<andromeda_harness::change::DigestInput>(v.clone())
+            .unwrap()
+            .digest()
+            .to_string()
+    };
+    assert_eq!(digest(change), change["digest"].as_str().unwrap());
+    let approval = change["decision"]["approval"].as_str().unwrap();
+    let (status, item) = call(
+        &k.router,
+        k.operator(),
+        "GET",
+        &format!("/v2/approvals/{approval}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{item}");
+    let item = &item["approval"];
+    assert_eq!(digest(&item["details"]), change["digest"].as_str().unwrap());
+    assert_eq!(item["digest"], change["digest"]);
+    k.booted.stop("test").await;
+}
