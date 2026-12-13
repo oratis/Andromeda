@@ -944,7 +944,23 @@ mod tests {
         }
     }
 
-    const EXEC_VARIANTS: usize = 12;
+    /// Every `exec` message's name, sorted, so a missing sample is
+    /// reported by name (and two branches adding names rarely touch
+    /// the same line).
+    const EXEC_NAMES: &[&str] = &[
+        "Ended",
+        "Forwarded",
+        "Interrupted",
+        "Invalid",
+        "KillSent",
+        "NoExit",
+        "NotRun",
+        "SignalFailed",
+        "SpawnFailed",
+        "SpillDropped",
+        "Truncated",
+        "Undecodable",
+    ];
 
     /// One sample of every `exec` message and every branch inside one:
     /// each end reason, with and without the optional fields.
@@ -1016,90 +1032,91 @@ mod tests {
         samples
     }
 
-    /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 82] = [
-        "PrincipalUnknown",
-        "NeedsOperatorTool",
-        "NeedsOperatorHarness",
-        "OperatorNotAllowed",
-        "Refused",
-        "NeedsOperatorOther",
-        "Ring0Immutable",
-        "Stopped",
-        "DaemonSaid",
-        "WhoamiLine",
-        "VersionCli",
-        "VersionDaemon",
-        "VersionDaemonUnreachable",
-        "VersionDaemonMismatch",
-        "VersionDaemonRefused",
-        "VersionDaemonFailed",
-        "Code",
-        "HttpFailed",
-        "SocketMissing",
-        "NotListening",
-        "ConnectFailed",
-        "TimedOut",
-        "TransportFailed",
-        "ClosedWithoutAnswer",
-        "StreamInterrupted",
+    /// Every variant name, sorted, so a missing sample is reported by name
+    /// (and two branches adding names rarely touch the same line).
+    const VARIANTS: &[&str] = &[
         "ApiVersionMismatch",
-        "UnreadableResponse",
+        "ClosedWithoutAnswer",
+        "Code",
+        "ConnectFailed",
+        "DaemonSaid",
+        "Doctor",
+        "Exec",
+        "HttpFailed",
         "InvalidRequest",
-        "Keys::OnCommandLine",
-        "Keys::NeedsInput",
-        "Keys::Prompt",
-        "Keys::Empty",
-        "Keys::TooLong",
         "Keys::BadByte",
-        "Keys::FileExposed",
-        "Keys::FileUnreadable",
-        "Keys::DeleteFile",
-        "Keys::BadProvider",
         "Keys::BadName",
-        "Keys::ProviderUnverified",
-        "Keys::StdinIsTerminal",
-        "Keys::ProbeSkipped",
-        "Keys::ProviderNotRegistered",
-        "Keys::ProvidersUnchecked",
-        "Keys::ProviderDisabled",
-        "Keys::NameNotReferenced",
-        "Keys::ReplacePrompt",
-        "Keys::ExistsNeedsYes",
+        "Keys::BadProvider",
         "Keys::Cancelled",
-        "Keys::Stored",
-        "Keys::ProbePassed",
-        "Keys::ProbeFailed",
-        "Keys::ProbeUnavailable",
-        "Keys::Header",
-        "Keys::CellPassed",
         "Keys::CellFailed",
         "Keys::CellNotProbed",
+        "Keys::CellPassed",
         "Keys::CellUnreferenced",
+        "Keys::DeleteFile",
+        "Keys::Empty",
+        "Keys::ExistsNeedsYes",
+        "Keys::FileExposed",
+        "Keys::FileUnreadable",
         "Keys::Footer",
+        "Keys::Header",
+        "Keys::NameNotReferenced",
+        "Keys::NeedsInput",
         "Keys::NotFound",
+        "Keys::OnCommandLine",
+        "Keys::ProbeFailed",
+        "Keys::ProbePassed",
+        "Keys::ProbeSkipped",
+        "Keys::ProbeUnavailable",
+        "Keys::Prompt",
+        "Keys::ProviderDisabled",
+        "Keys::ProviderNotRegistered",
+        "Keys::ProviderUnverified",
+        "Keys::ProvidersUnchecked",
         "Keys::RemoveImpact",
-        "Keys::RemovePrompt",
         "Keys::RemoveNeedsYes",
+        "Keys::RemovePrompt",
         "Keys::Removed",
-        "Ops::ServicesHeader",
-        "Ops::ServicesFooter",
-        "Ops::Restarting",
-        "Ops::StopOn",
-        "Ops::StopEffects",
-        "Ops::ReasonDropped",
+        "Keys::ReplacePrompt",
+        "Keys::StdinIsTerminal",
+        "Keys::Stored",
+        "Keys::TooLong",
+        "NeedsOperatorHarness",
+        "NeedsOperatorOther",
+        "NeedsOperatorTool",
+        "NotListening",
+        "OperatorNotAllowed",
+        "Ops::BadService",
         "Ops::NotStopped",
-        "Ops::ResumePrompt",
+        "Ops::ReasonDropped",
+        "Ops::Restarting",
         "Ops::ResumeCancelled",
+        "Ops::ResumeIncomplete",
         "Ops::ResumeNeedsYes",
+        "Ops::ResumePrompt",
         "Ops::Resumed",
+        "Ops::ServicesFooter",
+        "Ops::ServicesHeader",
+        "Ops::StillStopped",
+        "Ops::StopEffects",
         "Ops::StopIncomplete",
         "Ops::StopNotOn",
-        "Ops::StillStopped",
-        "Ops::ResumeIncomplete",
-        "Ops::BadService",
-        "Exec",
-        "Doctor",
+        "Ops::StopOn",
+        "PrincipalUnknown",
+        "Refused",
+        "Ring0Immutable",
+        "SocketMissing",
+        "Stopped",
+        "StreamInterrupted",
+        "TimedOut",
+        "TransportFailed",
+        "UnreadableResponse",
+        "VersionCli",
+        "VersionDaemon",
+        "VersionDaemonFailed",
+        "VersionDaemonMismatch",
+        "VersionDaemonRefused",
+        "VersionDaemonUnreachable",
+        "WhoamiLine",
     ];
 
     /// One sample of every variant and every branch inside one: each
@@ -1560,7 +1577,88 @@ mod tests {
         }
     }
 
-    const DOCTOR_VARIANTS: usize = 77;
+    /// Every `doctor` message's name, sorted, so a missing sample is
+    /// reported by name (and two branches adding names rarely touch
+    /// the same line).
+    const DOCTOR_NAMES: &[&str] = &[
+        "ApiVersion",
+        "ApiVersionMismatch",
+        "Approvals",
+        "AuditUnwritable",
+        "AuditWritable",
+        "Boundary",
+        "ChannelDetectionOnly",
+        "ChannelReported",
+        "ChannelUnknown",
+        "ChannelWithdrawn",
+        "ChecksFailed",
+        "CliPath",
+        "CliPathMissing",
+        "CliPathOther",
+        "DaemonAnswers",
+        "DaemonFailed",
+        "DaemonUnreachable",
+        "DegradedMissing",
+        "Disk",
+        "Egress",
+        "Generation",
+        "HarnessSandboxed",
+        "HarnessUnknown",
+        "HarnessUnsandboxed",
+        "Header",
+        "HeaderOffline",
+        "Identity",
+        "LimitsDelegated",
+        "LimitsNotDelegated",
+        "LisaWebNotReported",
+        "LisaWebReachable",
+        "NoProc",
+        "NoSandbox",
+        "NoTerminal",
+        "NotRecognized",
+        "NotReported",
+        "NotServed",
+        "NotStopped",
+        "NotVisible",
+        "OfflineCheck",
+        "OfflineIdentity",
+        "OfflineSocket",
+        "OfflineStartupFailure",
+        "OfflineVolume",
+        "PersonalDataHidden",
+        "PersonalDataUnhidden",
+        "PostureBasis",
+        "PostureDegraded",
+        "PostureLimits",
+        "PostureLine",
+        "PostureMissing",
+        "PosturePersonal",
+        "PostureSandbox",
+        "PostureUnknown",
+        "ProcHidden",
+        "ProcReadable",
+        "ProvidersFailed",
+        "ProvidersNoKey",
+        "ProvidersNotProbed",
+        "ProvidersOk",
+        "RequestFailed",
+        "Resources",
+        "SafeMode",
+        "SafeModeNeedsPerson",
+        "Sandbox",
+        "SandboxReady",
+        "SandboxUnavailable",
+        "Separation",
+        "ServicesFailed",
+        "ServicesNotReady",
+        "ServicesReady",
+        "ServicesUnlisted",
+        "Stopped",
+        "Summary",
+        "TerminalGroupWritable",
+        "TerminalPrivate",
+        "Unreachable",
+    ];
 
     #[allow(clippy::too_many_lines)] // One literal per sample.
     fn doctor_samples() -> Vec<DoctorMsg> {
@@ -1949,7 +2047,7 @@ mod tests {
     #[test]
     fn every_doctor_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = doctor_samples().iter().map(doctor_variant).collect();
-        assert_eq!(sampled.len(), DOCTOR_VARIANTS, "{sampled:?}");
+        assert_eq!(sampled, name_set(DOCTOR_NAMES));
     }
 
     fn catalog(lang: Lang) -> String {
@@ -1978,14 +2076,26 @@ mod tests {
     #[test]
     fn every_exec_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = exec_samples().iter().map(exec_variant).collect();
-        assert_eq!(sampled.len(), EXEC_VARIANTS, "{sampled:?}");
+        assert_eq!(sampled, name_set(EXEC_NAMES));
+    }
+
+    /// A list of names as a set; a name listed twice is a mistake.
+    fn name_set(list: &'static [&'static str]) -> BTreeSet<&'static str> {
+        let set: BTreeSet<&str> = list.iter().copied().collect();
+        assert_eq!(set.len(), list.len(), "a name is listed twice");
+        set
+    }
+
+    #[test]
+    #[should_panic(expected = "a name is listed twice")]
+    fn a_name_listed_twice_is_caught() {
+        name_set(&["Stopped", "Refused", "Stopped"]);
     }
 
     #[test]
     fn every_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = samples().iter().map(variant).collect();
-        let all: BTreeSet<&str> = VARIANTS.into_iter().collect();
-        assert_eq!(sampled, all);
+        assert_eq!(sampled, name_set(VARIANTS));
     }
 
     /// The Chinese catalog is Chinese: every message has CJK text, apart
