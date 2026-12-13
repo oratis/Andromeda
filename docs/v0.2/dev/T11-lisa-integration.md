@@ -201,6 +201,8 @@ grace_seconds = 10
 - P1 与 P5 是纯判定：`check_installed(lock, package.json, node --version 的输出)`、`check_ready(lock, healthz 的状态与正文, X-Lisa-API-Version)`，
   对照 `lisa.lock.toml`（`Lock::shipped()` 解析随仓库的锁文件）；不符时返回 `PreflightError{check, expected, found}`，供 `service.exited` 记原因，
   `found` 截到 80 个字符且控制字符换成 `?`。读文件、跑 `node --version`、发 HTTP 请求都是 `andromedad` 的事。P2、P3 见 `prepare.rs`，P4 是 T08 §4.9 的漂移检查，P6 随 T11-10。
+- 现状（T04-6 第二部分，#314）：`andromedad` 在每次拉起 `lisa` 之前运行 P1（`start::InstalledLisa`）；不一致时 `lisa` 立即 `failed`，不重试，不进安全模式。
+  P2–P4 等 T08 的漂移检查接入，P5 等本文（T11）这一侧的接线；T04 §4.3 的现状记的是同一件事。
 
 ### 4.3 调度器动作（T04 §4.7）的命令行
 
@@ -227,7 +229,7 @@ andromedad 先在内部创建会话（来源见下）并写入污点 `unknown: t
 - 会话来源由库固定为 `Heartbeat`，不交给调用方：
   - heartbeat 令牌只能绑定 `Heartbeat` 来源的会话（#216）；
   - 日程运行是自驱的，应当拿到 T02 §4.5 的自驱模板；
-  - T04 §4.7 的清单 `origin` 字段暂不生效。
+  - T04 §4.7 的清单不接受 `origin` 字段：顶层或 `[action]` 里写了都在加载时拒绝（#316）。
 - `validate` 做与 `argv` 相同的检查，供加载清单的一方（T04-9、T08）在加载时就拒绝，而不是每次触发都跳过。
 - 何时触发、建会话并写初始污点、签发与吊销每次运行的令牌、经特权助手派生、墙钟上限、关闭会话、`state.json` 都归 T04-9；分工见共享笔记里与 Track A 商定的接口。
 - 环境与服务共用 §4.2.3 的固定变量（`launch::assemble`），另加 `ANDROMEDA_SESSION` 与 `ANDROMEDA_LISA_SURFACE`；没有 `LISA_WEB_TOKEN`、`LISA_PORT`（这些运行不提供 Web 服务），
@@ -698,7 +700,8 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 现状（T11-10 的姿态部分，[`andromeda-env` 的 `decide.rs`](../../../crates/andromeda-env/src/decide.rs)）：`egress_control` 不是 `enforced` 时（协作式或没有，F02：没有 `NET_ADMIN`），
 T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA_TRUSTS_LOOPBACK` 为真。这个常量对应固定的 LISA：v0.34.0 信任回环（F15）。测试读 `lisa.lock.toml`，
 固定版本一变就失败，要求重新判断；`desktop_view = true`（满足 LD1–LD3）时常量必须为假。`andromeda doctor` 据此标红随 T10-6 的姿态检查（#245）。
-`lisa_web_token` 的首次生成在 `andromedad` 的启动序列里，随 Track A 的边界说明之后接入。
+`lisa_web_token` 由 `andromedad` 在第一次拉起 `lisa` 之前生成（T04 §4.3 第 11 步现状）：`kernel/secrets/lisa_web_token`，64 个小写十六进制字符，0600，重启后不变，损坏时不覆盖而是拒绝那次启动。
+它不在 T05 的密钥库里，所以会话记录的密钥扫描（T03 §4.13）不覆盖它。
 
 **M1 出口要求（Q3，2026-12-04 已确认）。** 验收目标是本次发布的 Linux CLI 镜像。G-S1 必须提供下列至少一条实测证据。
 
