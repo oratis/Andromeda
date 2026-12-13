@@ -410,11 +410,11 @@
 [Rescue::Online] andromedad stopped · 代际 未知 · 紧急停止 未知 · 安全模式 未知 · 审计尾 未知
 [State::NeedsRoot] state export 与 state import 需要 root：请用 sudo 运行
 [State::Held] kernel/.lock 被 pid 812 持有：andromedad、rescue 或另一条 state 命令正在运行；请先停掉它
-[State::NeverStarted] andromedad 从未在 /var/lib/andromeda 上启动过：没有可导出的状态
-[State::Locked] andromedad 未运行，已取得状态卷锁（/var/lib/andromeda）
-[State::Locked] andromedad 从未在 /var/lib/andromeda 上启动过：已建好 kernel/ 与它的锁，属主为内核账户
+[State::NeverStarted] andromedad 从未在 /tmp/t/home 上启动过：没有可导出的状态
+[State::Locked] andromedad 未运行，已取得状态卷锁（/tmp/t/home）
+[State::Locked] andromedad 从未在 /tmp/t/home 上启动过：已建好 kernel/ 与它的锁，属主为内核账户
 [State::OutputExists] /backup/a.tar 已存在；请给一个新路径（导出从不覆盖文件）
-[State::OutputInVolume] /var/lib/andromeda/a.tar 在状态卷上；请把导出写到别处
+[State::OutputInVolume] /tmp/t/home/a.tar 在状态卷上；请把导出写到别处
 [State::StdoutJson] --json 不能与 `-` 同用：导出包本身写到 stdout
 [State::ArchiveMissing] /backup/a.tar 不存在
 [State::Exported] 导出：代际 17 个（当前 17）· 审计 48240 条 · LISA 的目录

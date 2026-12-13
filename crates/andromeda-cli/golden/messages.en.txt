@@ -410,11 +410,11 @@
 [Rescue::Online] andromedad stopped · generation unknown · emergency stop unknown · safe mode unknown · audit tail unknown
 [State::NeedsRoot] state export and state import need root: run them with sudo
 [State::Held] kernel/.lock is held by pid 812: andromedad, rescue or another state command is running; stop it first
-[State::NeverStarted] andromedad has never started on /var/lib/andromeda: there is no state to export
-[State::Locked] andromedad is not running; the state volume's lock is held (/var/lib/andromeda)
-[State::Locked] andromedad never started on /var/lib/andromeda: kernel/ and its lock were made, the kernel account's
+[State::NeverStarted] andromedad has never started on /tmp/t/home: there is no state to export
+[State::Locked] andromedad is not running; the state volume's lock is held (/tmp/t/home)
+[State::Locked] andromedad never started on /tmp/t/home: kernel/ and its lock were made, the kernel account's
 [State::OutputExists] /backup/a.tar exists; give a new path (an export never overwrites a file)
-[State::OutputInVolume] /var/lib/andromeda/a.tar is on the state volume itself; write the export elsewhere
+[State::OutputInVolume] /tmp/t/home/a.tar is on the state volume itself; write the export elsewhere
 [State::StdoutJson] --json cannot go with `-`: the archive itself goes to stdout
 [State::ArchiveMissing] /backup/a.tar does not exist
 [State::Exported] Exported: 17 generations (current 17) · audit 48240 records · LISA's home

@@ -1947,21 +1947,21 @@ mod tests {
                 pid: text("pid 812"),
             },
             StateMsg::NeverStarted {
-                home: text("/var/lib/andromeda"),
+                home: text("/tmp/t/home"),
             },
             StateMsg::Locked {
-                home: text("/var/lib/andromeda"),
+                home: text("/tmp/t/home"),
                 created: false,
             },
             StateMsg::Locked {
-                home: text("/var/lib/andromeda"),
+                home: text("/tmp/t/home"),
                 created: true,
             },
             StateMsg::OutputExists {
                 path: text("/backup/a.tar"),
             },
             StateMsg::OutputInVolume {
-                path: text("/var/lib/andromeda/a.tar"),
+                path: text("/tmp/t/home/a.tar"),
             },
             StateMsg::StdoutJson,
             StateMsg::ArchiveMissing {
