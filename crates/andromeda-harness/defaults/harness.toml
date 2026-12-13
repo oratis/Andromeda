@@ -1,0 +1,25 @@
+# Andromeda harness parameters (T08 §4.3). Ring 1: changing a value goes
+# through a change, and loosening one needs confirmation (T02's comparator
+# decides which direction a change is).
+schema = 1
+
+[session]
+default_mode = "ask_mutating"      # read_only | ask_mutating | auto
+interactive_ttl_hours = 12
+autonomous_ttl_hours = 1
+
+[loop]                             # passed to LISA at start (T11)
+max_iterations = 32
+compact = true
+
+[generations]
+keep = 50                          # generations kept by cleanup
+keep_days = 90
+auto_mark_good_after_minutes = 30  # quiet time after activation before "good"
+
+[drift]
+scan_interval_seconds = 30
+
+[verify]
+total_timeout_seconds = 120
+lisa_health_timeout_seconds = 30

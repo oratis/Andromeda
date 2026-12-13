@@ -6,6 +6,7 @@ pub mod approvals;
 pub mod auth;
 pub mod boot;
 pub mod calls;
+pub mod changes;
 #[cfg(unix)]
 pub mod check;
 #[cfg(unix)]
@@ -23,6 +24,7 @@ pub mod reload;
 pub mod scheduler;
 pub mod secrets;
 pub mod startup;
+pub mod stop;
 pub mod supervisor;
 mod wire;
 
