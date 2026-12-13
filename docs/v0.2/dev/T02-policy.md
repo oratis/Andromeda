@@ -827,7 +827,10 @@ pending = "T11 §4.6 (Track C, #369): the gate gives an MCP tool only the operat
   出厂规则补足到 64 条拒绝根、256 条白名单，信封 256 条授权，16 个放行的动作（1 个执行、读写与出网各 5 个；一次调用至多一个执行）。
   除 `criterion` 的均值外，另逐次计时给出 p50 / p99。开发机（Apple M4，10 核，测量时有其他构建在跑，负载约 12）的结果：
   `evaluate` p50 ≈ 0.66 ms、p99 ≈ 1.4 ms，**p99 未达 1 ms 的目标**；`evaluate_model_call` p50 ≈ 3.5 µs、p99 ≈ 10 µs，达标。
-  2 CPU / 6 GiB 环境里的测量尚未做；若 p99 仍超标，优化覆盖扫描（按资源类型分桶、每个动作只归一化一次路径）另立工作项。
+  **2 CPU / 6 GiB 的测量已做（T03-13）**：[`m0-footprint.yml`](../../../.github/workflows/m0-footprint.yml) 的 `bench` 作业，[run 49086965654](https://github.com/oratis/Andromeda/actions/runs/49086965654)，2026-12-13，提交 `a94b37bb`，
+  cgroup 限制 `cpu.max = 200000 100000`、`memory.max = 6442450944`、无 swap（T03 §4.12 现状）。`evaluate` p50 / p99 = 0.62 / 0.65 ms（amd64，Intel Xeon 6975P-C）、
+  0.82 / 0.85 ms（arm64，Neoverse-N2），**达到 ≤ 1 ms**；`evaluate_model_call` p50 / p99 = 4.0 / 5.5 µs、4.9 / 5.0 µs，达到 ≤ 100 µs。
+  上面开发机的 p99 超标是在负载约 12 时测得，不代表测量环境；不另立优化工作项。原始报告：[amd64](../evidence/m0-footprint/2026-12-13-hosted-bench-amd64.txt)、[arm64](../evidence/m0-footprint/2026-12-13-hosted-bench-arm64.txt)。
 - **安全**：拒绝优先；Ring 1 不能削弱 Ring 0（合并是并集且上限取更严）；证明不了是收紧的按放宽；批准与内容绑定；原因码稳定便于审计检索。
   本模块的结论都是“声明层面”的：harness 进程内完成的动作内核无法强制（T01 §4.8），强制点在 T05、T06 与文件权限。
 - **平台差异**：路径前缀比较在 macOS、Windows 上按分量 ASCII 大小写不敏感（沿用现有实现），其余平台敏感。内置规则文件按平台各发一份
