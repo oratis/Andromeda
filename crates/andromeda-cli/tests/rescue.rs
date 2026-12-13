@@ -867,10 +867,10 @@ fn as_root_fix_perms_changes_owners_by_descriptor_only() {
     let line: Value =
         serde_json::from_str(fs::read_to_string(&log).unwrap().lines().last().unwrap()).unwrap();
     assert_eq!(line["data"]["action"], "fix-perms");
-    assert!(
-        line["audit_error"].as_str().unwrap().contains("root"),
-        "{line}"
-    );
+    // Why the log refused it: `kernel/` is root's, owner and group; #343
+    // refuses its group 0 before anything else is looked at.
+    let why = line["audit_error"].as_str().unwrap();
+    assert!(why.contains("group 0") || why.contains("root"), "{line}");
     // andromedad's account can work on it again.
     let status = v.rescue(&["status"], false);
     assert_eq!(status.status.code(), Some(0), "{}", text(&status.stderr));
