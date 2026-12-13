@@ -1024,6 +1024,11 @@ impl ChangesStart<'_> {
         if let Err(e) = service.sync(now).await {
             tracing::warn!(error = %e, "changes could not follow the approval broker at start");
         }
+        // From here a decision, a cancel, an expiry or a closed session
+        // moves its change before the broker answers (#409 review), not at
+        // the next periodic follow.
+        let follower: Arc<dyn crate::approvals::ChangeFollower> = Arc::new(service.clone());
+        self.approvals.follow_changes(Arc::downgrade(&follower));
         let checks =
             KernelChecks::of(self.paths, Arc::clone(self.secrets), self.pricing).map_err(fail)?;
         Ok(ChangesState {
@@ -1033,6 +1038,7 @@ impl ChangesStart<'_> {
             layout: Layout::of(self.paths),
             checks: Arc::new(checks),
             staging: Arc::default(),
+            _follower: follower,
         })
     }
 }
