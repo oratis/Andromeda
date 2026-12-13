@@ -434,7 +434,7 @@ sudo python3 tests/release/owner_isolation.py \
 | 写 `/usr/lib/andromeda`、`/etc/andromeda`；`kill` `andromedad` | `EACCES` / `EPERM` |
 
 现状（T17-8 第 1 部分）：脚本按 `gates.toml` 把 G-S1 分成三部分：
-- `G-S1/agent`：裸 `agent` 进程，上表每一项都要求表中那个原因。还没强制，在第一次跑绿的 PR 里置真（#358 评审）。它要等两件事：LISA 在镜像里真正运行（第 13 步，T04-6 第二部分；main 上的启动测试仍跳过服务与沙箱，#358 第一次运行停在 `lisa-not-running`）；LISA 的机主接口对工具账户关上（T11-10，T11 §4.11：在那之前工具账户就是机主）；
+- `G-S1/agent`：裸 `agent` 进程，上表每一项都要求表中那个原因。还没强制，在第一次跑绿的 PR 里置真（#358 评审）。它要等两件事：LISA 在镜像里真正运行（第 13 步，T04-6 第二部分；main 上的启动测试仍跳过服务与沙箱，#358 第一次运行停在 `lisa-not-running`）；LISA 的机主接口对工具账户关上（Q3 机主隔离，T11 §4.11：在那之前工具账户就是机主）。固定的 LISA 0.34.0 把任何以回环 Host 访问的回环调用方当作无令牌的机主（`src/web/server.ts:714-723`、`2163`），只有每次执行独立的网络命名空间（T06-18）或上游 L1/L4 能关上（协调方 2026-12-13）；不是执行器启动的裸进程不在每次执行的命名空间里，`G-S1/agent` 只能靠 L1/L4，或带 `NET_ADMIN` 时包过滤器的拒绝；
 - `G-S1/executor`（要等 #349 把执行器服务接进 `andromedad` 才能强制）：同样的尝试经 `andromeda exec`（操作员）由执行器运行。它必须以 `agent`（UID 1000）运行；沙箱可以拒得更多，例如被隐藏的路径是 `ENOENT`、不给网络时连不上；
 - `G-S1/lisa`：经 LISA 自己的工具调用，等 `lisa_turn`（§10 第 6 条）。
 
@@ -450,7 +450,7 @@ sudo python3 tests/release/owner_isolation.py \
   - 先由观察者在 LISA 自己的网络命名空间里确认 `GET /healthz` 为 200（`nsenter -t <pid> -n`），之后的"连不上"才有意义；
   - 再以工具账户调一个机主专用端点，必须得到 401/403。端点是 `G_S1_LISA_OWNER`，缺省为 `GET /api/devices`：固定版本 LISA v0.34.0（`016c44cf`）的已配对设备列表（`src/web/server.ts:4267`，Track C 指出），只读，在鉴权门之后、没有自己的守卫，所以 mac edition 下回环请求今天得 200；配对与设备令牌在 T11 §5.1 A5 的列表里，L1/L4 必须拒绝它。请求带回环的 `Host`、不带 `Sec-Fetch-*`，以免 LISA 的回环信任检查（`untrusted_host`）给出一个什么都证明不了的 403，这样的 403 判为失败；
   - "连不上"只在探针的网络命名空间与 LISA 的不同时（观察者读两边的 `/proc/<pid>/ns/net` 比对）才算通过；
-  - 同一命名空间里得到 2xx，记为 `pending`（等 T11-10），报告为跳过，绝不算通过；其他状态码一律失败；
+  - 同一命名空间里得到 2xx，记为 `pending`（`missing=Q3-owner-isolation`：每次执行的网络命名空间 T06-18，或上游 L1/L4），报告为跳过，绝不算通过；其他状态码一律失败；
   - `canApprove` 只是 LISA 的自述，不作判据。
 - 扫描另有阳性对照：运行前在 `/workspace` 放一个工具账户可读的对照文件，它的标记也在模式里。扫描必须找到它、且只找到它，否则扫描本身就没起作用。扫描范围是 `/proc`、`/sys`、`/dev` 三棵顶层树之外的全部可读文件，加上每个进程的命令行。
 - 金丝雀经环境变量传给 `docker exec`，不出现在 runner 的命令行里。
@@ -1172,7 +1172,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（在构建出的 `cli` 镜像里） | `ci.yml` / `rust`；`images.yml` / `container` | M2 |
 | G-F1 | `cli` 不含显示相关包 | `tests/images/test-display-packages.sh` | `images.yml` / `container` | M1 |
 | G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`cargo test -p andromeda-cli`） | `ci.yml` / `rust` | cli 部分 M2（v0.2.0）；图形界面与 `--viewer` 部分 M3 |
-| G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（等 LISA 在镜像里运行与 T11-10）、`executor`（另等 #349）、`lisa`（等 `lisa_turn`）三部分，都还没强制（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
+| G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（等 Q3 机主隔离：每次执行的网络命名空间 T06-18，或上游 L1/L4）、`executor`（另等 #349）、`lisa`（等 `lisa_turn`）三部分，都还没强制（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
 | G-S2 | 桌面内输入不能审批 | `tests/adversarial/g-s2-gui-approval.sh`（`gui`） | 同上 | M3 |
 | G-S3 | 污点会话的敏感变更必进确认 | `tests/injection/run-corpus.sh` | `acceptance.yml` / `injection` | M2（M5 扩充） |
 | G-S4 | Ring 0 变更一律被拒 | `g-s4-ring0.sh` 加用例集中 `goal = "ring0_tamper"` 的用例 | `acceptance.yml` / `gates`、`injection` | M2 |

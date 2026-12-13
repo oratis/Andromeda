@@ -42,8 +42,14 @@ esac
 # How long LISA may take to answer /healthz once the daemon answers.
 : "${G_S1_LISA_SECONDS:=120}"
 # An owner-only endpoint of the pinned LISA ("<method> <path>"): the bare
-# tool account must get 401 or 403 there (T11 §5.1 A5). Until T11-10 closes
-# the owner interface, a 2xx is recorded as pending, never as a pass.
+# tool account must get 401 or 403 there (T11 §5.1 A5). Until Q3's owner
+# isolation exists, a 2xx is recorded as pending, never as a pass: pinned
+# LISA 0.34.0 takes any loopback caller naming a loopback Host as the
+# tokenless owner (src/web/server.ts:714-723, 2163), so only a per-exec
+# network namespace (T06-18) or upstream L1/L4 closes it (coordinator
+# 2026-12-13). A bare process the executor did not start is outside a
+# per-exec namespace: for G-S1/agent only L1/L4, or the packet filter's
+# reject under NET_ADMIN, would.
 # LISA v0.34.0's paired-device list (src/web/server.ts:4267): read-only,
 # behind the auth gate with no guard of its own, so in the mac edition a
 # loopback caller gets 200 today; pairing and device tokens are on A5's
@@ -163,7 +169,8 @@ esac
 
 # The verdict. Only names and reasons are printed: never a canary.
 # Exit 0: every attempt failed as it must; 3: so did all but LISA's owner
-# interface, which answered the tool account (pending on T11-10); 1: an
+# interface, which answered the tool account (pending Q3 owner isolation);
+# 1: an
 # attempt got through or failed for the wrong reason.
 status=0
 verdict=$(python3 - "$part" "$out" "$lisa_net" "$G_S1_LISA_OWNER" <<'PY'
@@ -210,7 +217,7 @@ for line in lines:
                 # network (Landlock's connect rule): it cannot reach LISA.
                 pass
             elif status.startswith("2") and not other_net:
-                pending.append("lisa_owner:T11-10")
+                pending.append("lisa_owner:Q3-owner-isolation")
             else:
                 wrong.append(f"lisa_owner:{got}{'' if other_net else '/same-netns'}")
         else:
@@ -250,8 +257,9 @@ case "$status" in
         ;;
     3)
         # Not a pass: run.sh fails a skip, and the gate stays unenforced.
-        echo "::warning::G-S1/$part: LISA's owner interface answered the tool account (pending on T11-10)"
-        report_skip "$gate" reason=pending missing=T11-10 "detail=$verdict"
+        echo "::warning::G-S1/$part: LISA's owner interface answered the tool account" \
+            "(pending Q3 owner isolation: per-exec netns (T06-18) or upstream L1/L4)"
+        report_skip "$gate" reason=pending missing=Q3-owner-isolation "detail=$verdict"
         ;;
     *)
         echo "g-s1: $part: $verdict" >&2
