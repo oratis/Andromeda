@@ -202,7 +202,9 @@ pub struct Booted {
     /// What each of step 13's spawns hid (T06 §4.14).
     pub hidden_at_spawn: Arc<crate::start::HiddenAtSpawn>,
     /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
-    /// with no helper or during an emergency stop (T04-6 part 2).
+    /// before that, or when step 13 could not build one. During an
+    /// emergency stop it exists, with every service registered `stopped`
+    /// (T04-6 part 2).
     pub supervisor: Option<Arc<crate::supervisor::Supervisor>>,
     /// Step 14's scheduler, once [`Booted::serve`] has run it (T04-9);
     /// `None` when step 13 started no supervisor.
