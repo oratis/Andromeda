@@ -374,8 +374,8 @@ pub const VERIFICATION_UNRECOVERED: &str = "verification_unrecovered";
 /// ([`Applier::unwired_part`], then with `details.part`). An apply answers
 /// 503 `apply_unavailable` with this `details.reason`, and the change stays
 /// `approved`, untouched. A production build answers it only for a change
-/// to `packages.toml` (`part: "packages"`), until the package step (#380)
-/// is in.
+/// to `packages.toml` (`part: "packages"`) when its executor service could
+/// not open, so there is no package step.
 pub const APPLY_NOT_WIRED: &str = "not_wired";
 
 /// The applier is wired but the kernel's parts it reloads are not up yet
