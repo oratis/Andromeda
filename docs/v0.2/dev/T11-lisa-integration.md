@@ -122,8 +122,8 @@ desktop_view = false                # §6.1 的 LD 检查结果；T12 据此生�
 - **实装核对**（2026-12-13）：`npm ci --omit=dev --omit=optional --ignore-scripts` 逐个按上游的 integrity 校验并装出 178 个包，node-pty 不在其中，npm 没有改写锁文件；`npm-licenses.py`（#267 的 GPL 原生插件检查）通过。
   许可：MIT 142、BSD-3-Clause 14、Apache-2.0 11（另有 1 个写作 `Apache 2.0`）、ISC 8，BSD-2-Clause、Unlicense 与 `(MIT OR EUPL-1.1+)` 各 1；版本有变或新增的 41 个包是 MIT、Apache-2.0 与 BSD-3-Clause。
 - **升级时**：换 LISA 的 commit 后，从新 commit 的 `package-lock.json` 按同样的规则重新生成（非开发项加 `@oratis/lisa` 一项），不在注册表上重新解析。
-- **还没做，也还没有工作项**：镜像仍从源码构建 LISA、按 LISA 自己的锁文件装依赖，装在 `lisa/<版本>`；而 [`launch.rs`](../../../integrations/lisa/src/launch.rs) 期望 `lisa/node_modules/@oratis/lisa`，也就是把本目录 `npm ci` 到 `/usr/lib/andromeda/lisa` 的结果。
-  Containerfile 改为安装本目录、`lisa-prune.txt` 及其裁剪后的可用性验证，T12 的工作项里都没有（T12-4 是多架构），由协调方指派；T12 §4.2 的现状记着这个缺口。
+- **镜像安装本目录**（协调方 2026-12-13 指派给 Track B，T12 §4.2 的现状）：Containerfile 的 `lisa` 阶段把本目录 `npm ci` 到 `/usr/lib/andromeda/lisa`，LISA 在 [`launch.rs`](../../../integrations/lisa/src/launch.rs) 期望的 `lisa/node_modules/@oratis/lisa`，不再从源码构建。
+  裁剪按 T12 的 [`lisa-prune.txt`](../../../images/linux/lisa-prune.txt)（`packaging/` 与 Web 房间的背景音乐）；G-E1 的“除清单所列路径外与上游 tarball 逐文件一致”由 [`verify-lisa.py`](../../../images/linux/scripts/verify-lisa.py) 证明（本节原先计划的 `verify-lisa-pristine.sh`），它同时核对装出的树等于锁文件。删除后 Web 界面是否正常仍待 T11-1 确认。
 
 #### 4.2.2 服务清单
 
@@ -934,7 +934,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
 |---|---|---|---|---|
 | T11-1 | 对接验证：假网关、钩子阻断、MCP 注册、`bwrap` 垫片原型、核对本文“待核实”项 | — | M0 | 3 人日 |
-| T11-2 | `runtime/package.json` 与锁文件、`lisa.lock.toml`、与 T12 的 `lisa-prune.txt` 对齐并验证裁剪后可用。现状见 §4.2.1：锁文件与 CI 核对已有；镜像改装本目录与裁剪还没有工作项 | T12-4 | M1 | 1.5 人日 |
+| T11-2 | `runtime/package.json` 与锁文件、`lisa.lock.toml`、与 T12 的 `lisa-prune.txt` 对齐并验证裁剪后可用。现状见 §4.2.1：锁文件与 CI 核对已有；镜像改装本目录、裁剪与 G-E1 校验已由 Track B 完成（T12 §4.2） | T12-4 | M1 | 1.5 人日 |
 | T11-3 | `lisa` 服务清单、环境注入、预检 P1–P5 | T04-6、T05 | M1 | 3 人日 |
 | T11-4 | LISA_HOME 布局初始化、占位文件、属主与模式 | T04-7 | M1 | 2 人日 |
 | T11-5 | 插件内容：`plugin.json`、两档 `hooks.json`、`.mcp.json` | T11-4 | M1 | 1 人日 |

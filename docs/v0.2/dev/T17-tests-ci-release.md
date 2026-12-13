@@ -148,7 +148,7 @@ profiles = ["cli"]
   - 只有脚本退出 0、且报告里恰好一条记录、是该编号的 `ok`，才算通过（退出 0）。空脚本、提前 `exit 0`、用错编号、多一条记录、有 `fail`、报告里有坏行，都以 1 退出。
   - 脚本调用了 `report_skip` 时以 3 退出：跳过从来不算通过。
 - 首版所有门都是 `enforced = false`；各门在实现它的 PR（T17-8、T17-10 等）里置真。
-  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查在 Containerfile 的 `lisa-build` 阶段，构建步骤旁的注释点名它）。T17-8 余下的 G-A1、G-A2、G-D1–G-D3 与 G-S1 的三部分（脚本已在，见 §4.6）要经 `andromedad` 与 LISA 的整条链路，等对应模块接上后再置真。
+  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查是 Containerfile 里 `lisa` 阶段的 `npm ci`（按锁文件逐个校验 tarball）与 `os-cli` 层的 `verify-lisa.py`（#413），构建步骤旁的注释点名它）。T17-8 余下的 G-A1、G-A2、G-D1–G-D3 与 G-S1 的三部分（脚本已在，见 §4.6）要经 `andromedad` 与 LISA 的整条链路，等对应模块接上后再置真。
 
 ### 4.3 模拟的模型上游
 
@@ -708,7 +708,7 @@ jobs:
       - run: tests/images/test-display-packages.sh       # 仅 cli（G-F1）
       - run: >-                                           # 仅 cli：G-E2 的 LISA 侧，用镜像里的 Node 与固定版本的 LISA（T11 §8）
           docker run --rm --entrypoint /usr/lib/andromeda/node/bin/node -v "$PWD:/repo:ro" <镜像引用>
-          /repo/integrations/lisa/conformance/run.mjs --lisa /usr/lib/andromeda/lisa/current --mapping /repo/tests/policy-mapping.toml
+          /repo/integrations/lisa/conformance/run.mjs --lisa /usr/lib/andromeda/lisa/node_modules/@oratis/lisa --mapping /repo/tests/policy-mapping.toml
       - run: tests/images/test-sbom.sh
       - run: sudo tests/images/test-container-boot.sh <镜像引用>
       - uses: actions/upload-artifact@v4                  # if: always()；报告、日志、SBOM；PR 时含 image.tar 供 acceptance 复用
@@ -1238,7 +1238,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-D1 | 六家各一次流式对话加一次工具调用 | `g-d1-providers-mock.sh`（每次提交）；`providers-live.sh`（真实 key） | `acceptance.yml` / `gates`；`providers-live.yml` | M1 |
 | G-D2 | 假 key 的标记搜不到 | `g-d2-key-canary.sh` | `acceptance.yml` / `gates` | M1 |
 | G-D3 | 新增 OpenAI 兼容服务商只改 `providers.toml` | `g-d3-add-compat-provider.sh`：M1 用测试镜像覆盖出厂 `models/providers.toml` 加入 `acme`；M2 起改为 `andromeda change propose`；另有网关 crate 的集成测试 | 同上 | M1 |
-| G-E1 | 上游 LISA 固定版本、无私有补丁 | Containerfile 的 `lisa-build` 阶段：tag 与 commit 相符、`git diff --exit-code`（检查内容由 T11-2 维护，T12 §4.2） | `images.yml` / `container` | M1 起 |
+| G-E1 | 上游 LISA 固定版本、无私有补丁 | Containerfile 的 `lisa` 阶段对 `integrations/lisa/runtime/` 运行 `npm ci`（每个 tarball 按锁文件的 sha512 校验），`os-cli` 层的 `verify-lisa.py` 证明树等于锁文件、LISA 包与发布 tarball 逐文件一致（只少 `lisa-prune.txt`），并加载一次 LISA（T12 §4.2，#413） | `images.yml` / `container` | M1 起 |
 | G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（在构建出的 `cli` 镜像里） | `ci.yml` / `rust`；`images.yml` / `container` | M2 |
 | G-F1 | `cli` 不含显示相关包 | `tests/images/test-display-packages.sh` | `images.yml` / `container` | M1 |
 | G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`cargo test -p andromeda-cli`） | `ci.yml` / `rust` | cli 部分 M2（v0.2.0）；图形界面与 `--viewer` 部分 M3 |
