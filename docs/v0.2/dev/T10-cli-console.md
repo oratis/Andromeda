@@ -157,7 +157,7 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 | 403 且带 `details.reason` | 4 | 按原因解释，并附上 `details.evidence`；`agent_surface`（F04 §4.2 第 4 步、§6.2.2）：`守护进程拒绝从 agent 自己的桌面或终端发起这项操作：操作员的决定必须来自独立的终端、SSH 会话、容器 exec 或宿主应用。` 不认识的原因原样给出（转义后）。有原因时不再查 `whoami`、不用上面按主体的说明 |
 | 403 `ring0_immutable` | 5 | `这项修改触及信任内核本身，不能通过变更管线完成；它只随版本发布更新。` |
 | 503 `stopped` | 9 | `系统处于紧急停止状态（自 15:04:05Z，由 operator 触发）。恢复：andromeda resume。` |
-| 503 `apply_unavailable` | 1 | 按 `details.reason`（00 §4.4，T08 §4.5；变更保持 `approved`、可重试）：`not_wired`：`这个版本的 andromedad 还不能应用变更：变更保持已批准。在装上能应用变更的版本之前，再次应用也没有用。`；`components_not_ready`：`内核的部件还没有就绪：变更保持已批准。稍后再应用一次；参见 andromeda doctor。`（doctor 此时看到的是 `/v2/health` 的 `degraded`：启动步骤还没跑完）；其他原因转义后给出：`已批准的变更暂时无法生效（原因：…），变更保持已批准。` |
+| 503 `apply_unavailable` | 1 | 按 `details.reason`（00 §4.4，T08 §4.5；变更保持 `approved`、可重试）：`not_wired`：`这个版本的 andromedad 还不能应用变更：变更保持已批准。在装上能应用变更的版本之前，再次应用也没有用。`；`components_not_ready`：`内核的部件还没有就绪：变更保持已批准。稍后再应用一次；参见 andromeda doctor。`（doctor 此时看到的是 `/v2/health` 的 `degraded`：启动步骤还没跑完）；其他原因转义后给出：`已批准的变更暂时无法生效（原因：…），变更保持已批准。`；守护进程给出 `details.part`（可选，如 `packages`：变更里还不能生效的部分）时：`not_wired` 换成只说那一部分的 `这个版本还不能应用对 packages 的变更；变更保持已批准。`，其他原因在原说明后加一句 `不能生效的部分：packages。`（都转义后，协调方 2026-12-13） |
 
 ### 4.4 全局约定
 
@@ -380,7 +380,7 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 - **姿态**（T07 §4.10）：没有边界（`none`、`unknown`）、主体分离降级、`sandbox_backend` 为 `none`、出网不受控（`none`）、个人数据对工具可见（`personal_data_unhidden`）、
   harness 未在沙箱中（`harness_unsandboxed`）、包管理通道撤回（`package_channel_withdrawn`）都是 `fail`；撤回按 #187/#188 显示为“integrity unknown”或“integrity”，并给出 `withdrawn.json` 的位置
   （状态卷的同级目录 `<home>-sandbox`）。`GET /v2/posture` 应答了却没有 `posture` 对象时是一项 `posture` 的 `fail`，不是通过。没有报告（另一主体看不到 `report`）时 `posture.harness` 与 `posture.package_channel` 为 `warn`（未知）。
-- **`skip`**：`andromedad` 不提供的端点（404，目前 `posture`、`services`、`models/providers` 都还没接入）、对当前主体不可见的（401、403）、`health` 里为 `null` 的字段（`generation`、`approvals`、`disk` 等）
+- **`skip`**：`andromedad` 不提供的端点（404，目前 `posture`、`services`、`models/providers` 都还没接入）、对当前主体不可见的（401、403）、`health` 里为 `null` 的字段（`approvals`、`disk` 等；`generation` 自 T04-16 起由 health 给出，只在没有当前代际或代际存储读不出时仍为 `null`）
   都记 `skip` 并说明原因；默认不算失败，所以今天的 `andromedad` 上 `doctor` 以 0 退出。**`--strict` 把 `warn` 与 `skip` 都算失败**（检查不了的不算通过，#245 评审后）。
   `services` 应答里没有服务列表或列表为空时是 `warn`（LISA 是内置服务，不会“全部就绪”）。
 - **`/v2/health` 回 401**：守护进程有应答，`daemon` 通过；`identity` 失败，说明与其他命令的 401 相同（T10 §4.3，含 `usermod` 的处置），退出码 8。

@@ -1668,7 +1668,8 @@ async fn the_hold_looks_through_drift_adoptions_to_the_generation_in_force() {
 
 /// Release item 17 (fail closed): a factory update whose verification at
 /// the start recorded a failure stays current, for a person; free drift is
-/// not adopted on top of it (`verify_failed`), scan after scan, the hold
+/// not adopted on top of it (`current_unverified`: #385's `failed_in_force`
+/// holds a failed generation of any source), scan after scan, the hold
 /// recorded once.
 #[tokio::test]
 async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
@@ -1708,7 +1709,7 @@ async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
         .filter(|r| r["held"] == "adoption")
         .collect();
     assert_eq!(held.len(), 1, "recorded once: {held:?}");
-    assert_eq!(held[0]["code"], "verify_failed");
+    assert_eq!(held[0]["code"], "current_unverified");
     assert_eq!(held[0]["generation"], 2);
     kernel.stop("test").await;
 }
