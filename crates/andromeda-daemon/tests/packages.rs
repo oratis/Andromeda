@@ -1,0 +1,166 @@
+//! T08-10's package step in andromedad (`packages.rs`), driven directly
+//! as T08-8 drives it: on a blocking thread, over the booted kernel's
+//! executor service (no helper here, so the root apt channel is closed and
+//! no egress proxy runs).
+
+mod support;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use andromeda_core::{ChangeId, GenerationId};
+use andromeda_daemon::packages::{ExecPackages, OWNED_FILE};
+use andromeda_harness::PackagesToml;
+use andromeda_harness::apply::{PackageRun, PackageStep};
+use andromeda_harness::package_apply::{ApplyReport, AptChannel};
+use support::Fixture;
+
+fn diff(old: &str, new: &str) -> andromeda_harness::PackageDiff {
+    let parse = |body: &str| PackagesToml::parse(&format!("schema = 1\n{body}")).unwrap();
+    PackagesToml::diff(&parse(old), &parse(new))
+}
+
+fn g(n: u64) -> GenerationId {
+    GenerationId::new(n).unwrap()
+}
+
+/// Run the step on a blocking thread, as T08-8 does; the runs it recorded.
+async fn run(
+    step: Arc<ExecPackages>,
+    change: ChangeId,
+    generation: GenerationId,
+    diff: andromeda_harness::PackageDiff,
+) -> (
+    Result<PackageRun, andromeda_harness::apply::PackageFailure>,
+    Vec<PackageRun>,
+) {
+    tokio::task::spawn_blocking(move || {
+        let mut recorded = Vec::new();
+        let result = step.run(&change, generation, &diff, &mut |r| {
+            recorded.push(r.clone());
+            Ok(())
+        });
+        (result, recorded)
+    })
+    .await
+    .unwrap()
+}
+
+async fn step(f: &Fixture) -> (andromeda_daemon::boot::Booted, Arc<ExecPackages>) {
+    let booted = f.boot().await.unwrap();
+    let step = Arc::new(ExecPackages::new(
+        Arc::clone(booted.executor.as_ref().unwrap()),
+        booted.paths.clone(),
+        Arc::clone(&booted.context),
+        false,
+    ));
+    (booted, step)
+}
+
+fn owned(paths: &andromeda_core::Paths) -> serde_json::Value {
+    let path = paths.kernel_dir().join("packages").join(OWNED_FILE);
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// An npm, pip or cargo install needs the egress proxy (T06-11), which
+/// does not run: the step fails before anything runs, saying so, with
+/// nothing recorded and nothing to undo. Adversarial: running it would
+/// fail in the middle with a network error, after the plan was journaled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_online_install_without_the_proxy_runs_nothing() {
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let (booted, step) = step(&f).await;
+    let (result, recorded) = run(
+        Arc::clone(&step),
+        ChangeId::new(),
+        g(2),
+        diff("", "[[npm]]\nname = \"left-pad\"\n"),
+    )
+    .await;
+    let failure = result.unwrap_err();
+    assert!(failure.why.contains("egress proxy"), "{}", failure.why);
+    assert!(failure.partial.is_none(), "nothing ran");
+    assert_eq!(recorded.len(), 0);
+    booted.stop("test").await;
+}
+
+/// With the root channel closed (no helper here, and no proxy), an apt
+/// install is deferred to the next start (T06 §4.4.3), the run succeeds,
+/// and the new generation's owned apt packages are kept: none new, since
+/// nothing was installed yet. Adversarial: counting a deferred package as
+/// owned would let a later removal uninstall what the image shipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_channel_defers_apt_and_keeps_what_is_owned() {
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let (booted, step) = step(&f).await;
+    assert_eq!(step.channel(), AptChannel::Closed);
+    let change = ChangeId::new();
+    let (result, recorded) = run(
+        Arc::clone(&step),
+        change,
+        g(2),
+        diff("", "[[apt]]\nname = \"ripgrep\"\n"),
+    )
+    .await;
+    let run = result.unwrap();
+    assert!(!recorded.is_empty(), "the report reaches the journal");
+    let report: ApplyReport = serde_json::from_value(run.0).unwrap();
+    assert!(report.failure.is_none(), "{report:?}");
+    // Deferred: the index update and the install, nothing run now.
+    let deferred = format!("{:?}", report.deferred);
+    assert!(
+        deferred.contains("Install") && deferred.contains("ripgrep"),
+        "{report:?}"
+    );
+    assert_eq!(report.ran.len(), 0, "{report:?}");
+    assert_eq!(
+        owned(&booted.paths)["generations"]["2"],
+        serde_json::json!([])
+    );
+    booted.stop("test").await;
+}
+
+/// An undo reads the run back and checks it is this change's and this
+/// generation's: another's report is refused, never undone in its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undo_is_only_for_its_own_change() {
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let (booted, step) = step(&f).await;
+    let change = ChangeId::new();
+    let (result, _) = run(
+        Arc::clone(&step),
+        change,
+        g(2),
+        diff("", "[[apt]]\nname = \"ripgrep\"\n"),
+    )
+    .await;
+    let run = result.unwrap();
+    let (theirs, mine) = {
+        let step = Arc::clone(&step);
+        let run = run.clone();
+        tokio::task::spawn_blocking(move || {
+            (
+                step.undo(&ChangeId::new(), g(2), &run),
+                step.undo(&change, g(2), &run),
+            )
+        })
+        .await
+        .unwrap()
+    };
+    assert!(
+        theirs.unwrap_err().contains("not"),
+        "another change's report"
+    );
+    assert_eq!(
+        mine.unwrap(),
+        Vec::<String>::new(),
+        "nothing installed, nothing left"
+    );
+    booted.stop("test").await;
+}

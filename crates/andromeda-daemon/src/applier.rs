@@ -24,13 +24,13 @@
 //! - before steps 13 and 14 have parts to reload ([`PartsCell`] empty):
 //!   [`COMPONENTS_NOT_READY`], the change still `approved`.
 //!
-//! **Not yet:** a change that touches `packages.toml` is refused before it
-//! moves ([`Applier::unwired_part`]: 503 `apply_unavailable`,
-//! `details.part: "packages"`), and stays `approved`, untouched; the check
-//! in `run` is a second line. T08-10's package step in
-//! `andromedad` (a [`PackageStep`] over `ExecRunner`, and the apt packages
-//! each generation owns) is a later PR. Without it the step could not run,
-//! and a rollback could not undo what a package step installed.
+//! **Packages:** T08-10's package step runs through the executor
+//! (`crate::packages::ExecPackages`). Only without an executor service is a
+//! change that touches `packages.toml` refused before it moves
+//! ([`Applier::unwired_part`]: 503 `apply_unavailable`,
+//! `details.part: "packages"`), staying `approved`, untouched; the check in
+//! `run` is a second line: without the step the change could not run, and a
+//! rollback could not undo what a package step installed.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -82,15 +82,24 @@ pub struct KernelApplier {
     paths: Paths,
     audit: AuditLog,
     parts: PartsCell,
+    /// T08-10's package step over the executor; `None` without an executor
+    /// service, when a change to `packages.toml` is refused before it moves.
+    packages: Option<Arc<crate::packages::ExecPackages>>,
 }
 
 impl KernelApplier {
     #[must_use]
-    pub const fn new(paths: Paths, audit: AuditLog, parts: PartsCell) -> Self {
+    pub const fn new(
+        paths: Paths,
+        audit: AuditLog,
+        parts: PartsCell,
+        packages: Option<Arc<crate::packages::ExecPackages>>,
+    ) -> Self {
         Self {
             paths,
             audit,
             parts,
+            packages,
         }
     }
 
@@ -106,7 +115,7 @@ impl KernelApplier {
                  and 14): apply it again once the kernel serves",
             ));
         };
-        if touches_packages(change.proposal()) {
+        if self.packages.is_none() && touches_packages(change.proposal()) {
             return Err(failure(
                 APPLY_NOT_WIRED,
                 "a change to packages.toml cannot be applied yet: the package step in \
@@ -116,8 +125,12 @@ impl KernelApplier {
         let store = GenerationStore::open(&self.paths.generations_dir())
             .map_err(|e| failure("internal", format!("the generation store: {e}")))?;
         let layout = layout(&self.paths)?;
+        let packages: Arc<dyn PackageStep + Send + Sync> = match &self.packages {
+            Some(step) => Arc::clone(step) as Arc<dyn PackageStep + Send + Sync>,
+            None => Arc::new(NoPackages),
+        };
         let applied = {
-            let (store, layout) = (store.clone(), layout.clone());
+            let (store, layout, packages) = (store.clone(), layout.clone(), Arc::clone(&packages));
             let (id, proposal, digest, tainted) = (
                 change.change(),
                 change.proposal().clone(),
@@ -135,7 +148,7 @@ impl KernelApplier {
                         tainted,
                         now,
                     },
-                    &NoPackages,
+                    &*packages,
                 )
             })
             .await
@@ -162,10 +175,13 @@ impl KernelApplier {
         let settle = Settle {
             store,
             layout,
-            packages: Arc::new(NoPackages) as Arc<dyn PackageStep + Send + Sync>,
+            // A rollback runs the package step backwards.
+            packages,
             audit: Arc::new(self.audit.clone()),
-            // No package change reaches here (see the module).
-            apt_deferred: false,
+            // apt waits for the next start while the channel is closed.
+            apt_deferred: self.packages.as_ref().is_some_and(|p| {
+                p.channel() == andromeda_harness::package_apply::AptChannel::Closed
+            }),
         };
         match activation::settle(&settle, &*parts, &applied, now).await {
             Settled::Verified(_) => Ok(activated),
@@ -194,7 +210,7 @@ impl Applier for KernelApplier {
     /// module): it stays `approved`, no journal, no generation, its
     /// approval unused.
     fn unwired_part(&self, proposal: &Proposal) -> Option<&'static str> {
-        touches_packages(proposal).then_some("packages")
+        (self.packages.is_none() && touches_packages(proposal)).then_some("packages")
     }
 
     fn apply<'a>(

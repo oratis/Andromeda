@@ -562,10 +562,20 @@ async fn boot_locked(
     // `components_not_ready` until `serve` has the parts it reloads.
     let applier = crate::change_routes::ApplierSlot::default();
     let parts_cell = crate::applier::PartsCell::default();
+    let packages = exec.as_ref().map(|service| {
+        Arc::new(crate::packages::ExecPackages::new(
+            Arc::clone(service),
+            paths.clone(),
+            Arc::clone(&context),
+            // No egress proxy runs in this build (T06-11).
+            false,
+        ))
+    });
     applier.set(Arc::new(crate::applier::KernelApplier::new(
         paths.clone(),
         storage.audit.clone(),
         parts_cell.clone(),
+        packages,
     )));
     let changes = stopping_on_failure(
         &storage,
