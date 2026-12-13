@@ -697,6 +697,13 @@ pub(crate) enum DoctorMsg {
     SafeMode {
         service: Option<String>,
     },
+    /// Safe mode's rollback waits for a person (`safe_mode.needs_person`).
+    SafeModeNeedsPerson {
+        service: Option<String>,
+        from: Option<u64>,
+        to: Option<u64>,
+        why: Option<String>,
+    },
     ProvidersOk {
         providers: Vec<String>,
     },
@@ -1522,6 +1529,7 @@ mod tests {
             DoctorMsg::ServicesNotReady { .. } => "ServicesNotReady",
             DoctorMsg::ServicesFailed { .. } => "ServicesFailed",
             DoctorMsg::SafeMode { .. } => "SafeMode",
+            DoctorMsg::SafeModeNeedsPerson { .. } => "SafeModeNeedsPerson",
             DoctorMsg::ProvidersOk { .. } => "ProvidersOk",
             DoctorMsg::ProvidersFailed { .. } => "ProvidersFailed",
             DoctorMsg::ProvidersNotProbed { .. } => "ProvidersNotProbed",
@@ -1552,12 +1560,24 @@ mod tests {
         }
     }
 
-    const DOCTOR_VARIANTS: usize = 76;
+    const DOCTOR_VARIANTS: usize = 77;
 
     #[allow(clippy::too_many_lines)] // One literal per sample.
     fn doctor_samples() -> Vec<DoctorMsg> {
         let names = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
         vec![
+            DoctorMsg::SafeModeNeedsPerson {
+                service: Some("lisa".into()),
+                from: Some(17),
+                to: Some(15),
+                why: Some("generation 17 was proposed by the operator".into()),
+            },
+            DoctorMsg::SafeModeNeedsPerson {
+                service: None,
+                from: None,
+                to: None,
+                why: None,
+            },
             DoctorMsg::Header {
                 cli: "9.9.9".into(),
                 daemon: Some("9.9.9".into()),
@@ -2178,8 +2198,9 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 4] = [
+    const PLANNED: [(&str, &str); 5] = [
         ("approvals", "T10-12"),
+        ("gen", "T10-13"),
         ("rescue", "T10-17"),
         ("setup", "T10-5"),
         ("usage", "T10-11"),

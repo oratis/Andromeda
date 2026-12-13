@@ -382,6 +382,26 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
     checks
 }
 
+/// `services` in safe mode (F07 §3.3): the service it holds, and when the
+/// rollback to `good` waits for a person (`safe_mode.needs_person`, #336,
+/// the coordinator's condition for `AskFirst`) which generations, why
+/// (`null` for `viewer`) and the ways out.
+fn safe_mode_check(health: &Value) -> Check {
+    let service = text(&health["safe_mode"]["service"]);
+    let person = &health["safe_mode"]["needs_person"];
+    let message = if person.is_object() {
+        DoctorMsg::SafeModeNeedsPerson {
+            service,
+            from: person["generation"].as_u64(),
+            to: person["to"].as_u64(),
+            why: text(&person["why"]),
+        }
+    } else {
+        DoctorMsg::SafeMode { service }
+    };
+    check("services", Status::Fail, message)
+}
+
 /// `sandbox` and `services` from `GET /v2/services` (F06 §3.3), and the
 /// safe mode `health` reports.
 fn services(answer: &Answer, principal: &str, health: &Value) -> [Check; 2] {
@@ -392,13 +412,7 @@ fn services(answer: &Answer, principal: &str, health: &Value) -> [Check; 2] {
                 .unwrap_or_else(|| check(name, Status::Skip, DoctorMsg::NotReported))
         };
         let services = if safe_mode {
-            check(
-                "services",
-                Status::Fail,
-                DoctorMsg::SafeMode {
-                    service: text(&health["safe_mode"]["service"]),
-                },
-            )
+            safe_mode_check(health)
         } else {
             skipped("services")
         };
@@ -449,13 +463,7 @@ fn services(answer: &Answer, principal: &str, health: &Value) -> [Check; 2] {
         .filter_map(|service| text(&service["name"]))
         .collect();
     let services = if safe_mode {
-        check(
-            "services",
-            Status::Fail,
-            DoctorMsg::SafeMode {
-                service: text(&health["safe_mode"]["service"]),
-            },
-        )
+        safe_mode_check(health)
     } else if !critical_failed.is_empty() {
         check(
             "services",
@@ -1575,6 +1583,37 @@ mod tests {
 
     fn providers_status(answer: &Answer) -> Status {
         providers(answer, "operator").status
+    }
+
+    /// #336: safe mode whose rollback to `good` waits for a person fails
+    /// `services` with the generations, the reason (none for `viewer`) and
+    /// the ways out; daemon text is sanitized.
+    #[test]
+    fn safe_mode_waiting_for_a_person_says_what_to_do() {
+        let render = |health: &Value| {
+            let check = safe_mode_check(health);
+            assert_eq!(check.status, Status::Fail);
+            Msg::Doctor(check.message).render(crate::messages::Lang::En)
+        };
+        let shown = render(&json!({"safe_mode": {"active": true, "service": "lisa",
+            "needs_person": {"generation": 17, "to": 15,
+                             "why": "proposed by the operator\u{1b}[2J"}}}));
+        for part in [
+            "in safe mode (because of lisa)",
+            "from generation 17 to generation 15 needs a person: proposed by the operator",
+            "`andromeda gen rollback --to 15`",
+            "`sudo andromeda rescue rollback --to 15`",
+            "`andromeda services restart lisa`",
+        ] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        let viewer = render(&json!({"safe_mode": {"active": true, "service": "lisa",
+            "needs_person": {"generation": 17, "to": 15, "why": null}}}));
+        assert!(viewer.contains("needs a person. Online"), "{viewer}");
+        let plain = render(&json!({"safe_mode": {"active": true, "service": "lisa",
+            "needs_person": null}}));
+        assert_eq!(plain, "in safe mode (because of lisa)");
     }
 
     #[test]

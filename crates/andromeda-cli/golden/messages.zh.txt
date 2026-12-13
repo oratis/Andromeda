@@ -175,6 +175,8 @@
 [Exec::Ended] 执行器与沙箱助手失去连接，命令的结果未知
 [Exec::Ended] 命令已结束：rebooted（SIGTERM）
 [Exec::Ended] 命令被信号终止
+[Doctor::SafeModeNeedsPerson] 处于安全模式（因为 lisa）：从第 17 代回到第 15 代需要人来决定：generation 17 was proposed by the operator。在线：`andromeda gen rollback --to 15`；停掉 andromedad 时：`sudo andromeda rescue rollback --to 15`，再 `sudo andromeda rescue clear-safe-mode`，然后启动 andromedad；要在当前代际上重试：`andromeda services restart lisa`
+[Doctor::SafeModeNeedsPerson] 处于安全模式：从第 ? 代回到第 ? 代需要人来决定。在线：`andromeda gen rollback --to ?`；停掉 andromedad 时：`sudo andromeda rescue rollback --to ?`，再 `sudo andromeda rescue clear-safe-mode`，然后启动 andromedad；要在当前代际上重试：`andromeda services restart 它扣住的服务`
 [Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · 状态卷 schema 1 · profile cli
 [Doctor::Header] Andromeda 9.9.9 · andromedad（未报告版本） · API v2
 [Doctor::HeaderOffline] Andromeda 9.9.9 · 连不上 andromedad
