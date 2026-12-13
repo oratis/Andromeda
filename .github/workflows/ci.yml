@@ -115,6 +115,37 @@ jobs:
           ANDROMEDA_DOCKER_SYS_ADMIN: fallback
         run: tests/ci/run-root-tests-docker.sh
 
+  lisa-compat:
+    # T11 §6, T11-11: the pinned LISA, installed as the images install it
+    # (integrations/lisa/runtime, npm ci --omit=dev --omit=optional
+    # --ignore-scripts, on the Node lisa.lock.toml pins), against what
+    # Andromeda relies on: its version and X-Lisa-API-Version, a
+    # tool-map.toml row for every registry tool, and the bwrap argv the
+    # shim is tested against. An upgrade of LISA has to pass it. Not in the
+    # nightly run: the pinned LISA does not change between pushes (T17
+    # §4.8.1, where the nightly runs supply-chain and audit).
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Node, as lisa.lock.toml pins it
+        run: |
+          read -r version amd64 arm64 < <(python3 -c 'import tomllib; n = tomllib.load(open("integrations/lisa/lisa.lock.toml", "rb"))["node"]; print(n["version"], n["sha256_amd64"], n["sha256_arm64"])')
+          sh images/linux/scripts/fetch-node.sh "$version" amd64 "$amd64" "$arm64" "$RUNNER_TEMP/node"
+      - name: LISA, as the images install it
+        run: |
+          cp -R integrations/lisa/runtime "$RUNNER_TEMP/lisa"
+          cd "$RUNNER_TEMP/lisa"
+          PATH="$RUNNER_TEMP/node/bin:$PATH" npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund
+      - name: Upgrade checks (T11 §6)
+        run: >-
+          python3 integrations/lisa/conformance/upgrade/check.py
+          --node "$RUNNER_TEMP/node/bin/node"
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+
   supply-chain:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

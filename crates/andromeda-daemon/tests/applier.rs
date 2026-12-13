@@ -242,7 +242,7 @@ async fn an_approved_change_applies_end_to_end() {
             .paths
             .changes_dir()
             .join(id.to_string())
-            .join("journal.json")
+            .join(andromeda_harness::apply::JOURNAL)
             .exists(),
         "the journal is acknowledged"
     );
@@ -312,47 +312,24 @@ async fn before_the_parts_are_up_the_change_waits() {
 }
 
 /// A change to `packages.toml` is no longer refused once the kernel has its
-/// package step (`packages.rs`, over the executor): here one that changes
-/// no package entry. It is approved by a person (packages ask) and applies
-/// end to end. Adversarial: answering it `not_wired` with an executor in
-/// place would keep every package change from applying.
+/// package step (`packages.rs`, over the executor): here one adding an apt
+/// package, which asks a person, is approved and applies end to end, the
+/// package left for the next start (no root channel here), the approval
+/// used and the journal acknowledged. Adversarial: answering it
+/// `not_wired` with an executor in place would keep every package change
+/// from applying.
 #[tokio::test]
 async fn a_package_change_runs_the_package_step() {
     let mut k = kernel!();
     k.serve_parts(true);
     let before = k.generation();
-    let change = k.submit("packages.toml", "schema = 1\n# none yet\n").await;
+    // Names a package, so it always asks a person.
+    let change = k
+        .submit("packages.toml", "schema = 1\n[[apt]]\nname = \"jq\"\n")
+        .await;
+    assert_eq!(change["state"], "awaiting_approval", "{change}");
     let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
-    if change["state"] == "awaiting_approval" {
-        let item = change["decision"]["approval"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
-        let digest = k.booted.approvals.get(item).unwrap().digest;
-        k.booted
-            .approvals
-            .decide(
-                item,
-                Decide {
-                    decision: Decision::Approve,
-                    digest,
-                    scope: None,
-                    note: None,
-                    by: DecidedBy {
-                        principal: Principal::Operator,
-                        surface: "cli".into(),
-                        uid: Some(k.operator()),
-                        listener: Some("control".into()),
-                    },
-                    stopped: false,
-                },
-                Utc::now(),
-            )
-            .await
-            .unwrap();
-        k.booted.changes.service.sync(Utc::now()).await.unwrap();
-    }
+    let item = approve(&k, &change).await;
     let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
     assert_eq!(record["state"], "approved", "{record}");
     let (status, answer) = k
@@ -362,15 +339,26 @@ async fn a_package_change_runs_the_package_step() {
     assert_eq!(answer["change"]["state"], "applied");
     let made = before + 1;
     assert_eq!(k.generation(), made);
-    // No package entry changed, so T08-8 ran no package step and the owned
-    // record is untouched (`tests/packages.rs` runs the step itself).
+    // No root package channel here: apt is installed at the next start.
+    let findings = answer["change"]["validation"]["findings"]
+        .as_array()
+        .unwrap();
+    assert!(
+        findings.iter().any(|f| f["code"] == "package_next_start"),
+        "{answer}"
+    );
     assert!(
         !k.booted
             .paths
-            .kernel_dir()
-            .join("packages")
-            .join(andromeda_daemon::packages::OWNED_FILE)
-            .exists()
+            .changes_dir()
+            .join(id.to_string())
+            .join(andromeda_harness::apply::JOURNAL)
+            .exists(),
+        "the journal is acknowledged"
+    );
+    assert!(
+        k.booted.approvals.get(item).unwrap().consumed_at.is_some(),
+        "the approval is used"
     );
     k.booted.stop("test").await;
 }
@@ -443,18 +431,20 @@ async fn a_change_a_person_approved_applies_and_uses_the_approval() {
     k.booted.stop("test").await;
 }
 
-/// #378 review: when the audit log refuses `generation.activated`, the
-/// activation is still settled: reloaded, verified, its journal
-/// acknowledged and the context naming it, rather than left with a journal
-/// that refuses every later apply (`recovery_pending`) until a restart.
-/// The audit log's own failure is what health shows.
+/// #378 re-review: when the audit log refuses `generation.activated`
+/// (twice), the activation is not settled, which would acknowledge the
+/// journal and lose the record: the journal stays for step 8's recovery to
+/// record it, the generation is current and the context names it, and it
+/// is not verified. Adversarial: settling anyway drops the journal, and
+/// with it the only way the activation is ever audited.
 #[tokio::test]
-async fn an_activation_the_audit_log_refuses_is_still_settled() {
+async fn an_activation_the_audit_log_refuses_keeps_its_journal() {
     let mut k = kernel!();
     k.serve_parts(true);
     let before = k.generation();
     let change = k.submit(SCHEDULE, BEAT).await;
-    // The next record written, `generation.activated`, fails.
+    // The next record written, `generation.activated`, fails, and the
+    // writer refuses until its probe passes.
     k.booted
         .writer
         .faults()
@@ -462,22 +452,26 @@ async fn an_activation_the_audit_log_refuses_is_still_settled() {
         .store(1, std::sync::atomic::Ordering::SeqCst);
     let _ = k.apply(&change).await;
     let made = before + 1;
-    assert_eq!(k.generation(), made, "settled: the context names it");
+    assert_eq!(
+        k.generation(),
+        made,
+        "the context names the current generation"
+    );
     let store = k.store();
     assert_eq!(store.pointers().unwrap().current.unwrap().get(), made);
     let meta = store
         .meta(andromeda_core::GenerationId::new(made).unwrap())
         .unwrap();
-    assert_eq!(meta.verify.map(|v| v.ok), Some(true), "verified");
+    assert_eq!(meta.verify, None, "not verified");
     let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
     assert!(
-        !k.booted
+        k.booted
             .paths
             .changes_dir()
             .join(id.to_string())
-            .join("journal.json")
+            .join(andromeda_harness::apply::JOURNAL)
             .exists(),
-        "no journal left to refuse later applies"
+        "the journal stays for the next start"
     );
     k.booted.stop("test").await;
 }

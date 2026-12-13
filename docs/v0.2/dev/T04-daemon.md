@@ -779,7 +779,8 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
 - **还没接上的**：v1 任务接口的规则（`TaskService::with_rules`）仍是启动时的（v0.2 里没有东西信任 v1 的任务）；漂移扫描的接线（本行的另一半）未做。
 - **已知的限制**（#340 评审的 NOTE，未改）：
   - 在 Track C 接上网关与工具端口之前，`HarnessParam`、模型、`Tool`、`Channel` 的变更都会因这些端口失败而回滚：失败关闭是安全的，但也挡住了工具的自我修改（F03）。
-  - `Unrecovered`、`Superseded` 与回滚自己验证失败都不进入安全模式，也不建待处理项；一个在就绪前挂住的 `lisa` 不会崩溃循环，也就触发不了安全模式（F07 §3.2）。升级由调用方处理：生产 `Applier`（#378）把留在当前、验证失败的代际作为给人的待处理项（T04-12 负责方 2026-12-13）。这一项就是该代际自己写在 `meta.json` 里的失败验证记录，重启后仍在，另一个代际成为当前时自然消失；不进安全模式、不写标记、不自动回滚（运行中的回滚端口仍是 `NoRollback`）。`Unrecovered` 时 `Applier` 让内核上下文指向这一代，否则之后每个提案都是 `generation_conflict`；回滚自己验证失败时如实说明。健康检查里的 `generation.current_verified` 由 Track A 在 #372 之后补上。
+  - `Unrecovered`、`Superseded` 与回滚自己验证失败都不进入安全模式，也不建待处理项；一个在就绪前挂住的 `lisa` 不会崩溃循环，也就触发不了安全模式（F07 §3.2）。升级由调用方处理：生产 `Applier`（#378）把留在当前、验证失败的代际作为给人的待处理项（T04-12 负责方 2026-12-13）。这一项就是该代际自己写在 `meta.json` 里的失败验证记录，另一个代际成为当前时自然消失；不进安全模式、不写标记、不自动回滚（运行中的回滚端口仍是 `NoRollback`）。`Unrecovered` 时 `Applier` 让内核上下文指向这一代，否则之后每个提案都是 `generation_conflict`；回滚自己验证失败时如实说明。
+    下次启动时：第 8 步的 `failed_current` 把验证失败的**变更**代际回滚（能回滚时），但那个变更的记录仍写着 `applied`，这是已知的缺口，由第 8 步的 PR 补上（经 `ChangeService::recovered` 记为 `rolled_back`）；回滚自己验证失败时，那个回滚代际不是变更的代际，`failed_current` 不管它，它留在当前，在 Track A 的健康检查（`generation.current_verified`，v0.2.0 的发布阻塞项）之前没有地方显示它。
   - ADR 0007（缺失的观测要显式表示）：`KernelParts::new` 读不了当前的 `[loop]` 时取默认值，应当记为未知、下一次策略重载当作已变化；`all_tools` 读不了 `tools/` 时得到空集合，于是出厂层更新后一个自检都不跑。
   - `settle` 在 `restart_lisa` 期间持有 `generations/.lock`：等 LISA 的预检 P2–P4 也拿这把锁时会死锁，届时预检要在锁外做，或由 `settle` 把锁交给它。
   - 运行中安全模式的回滚端口仍是 `NoRollback`（第 13 步的 `Entry`；启动时是 #336 的 `FallbackToGood`）：#311 与 #336 的潜在问题（运行中回滚无条件删标记；`Verified{lisa_health: false}` 留下没人结束的 `rolled_back`）因此仍在休眠，运行中换成能回滚的端口（可以用本节的端口验证）时必须先修掉。
