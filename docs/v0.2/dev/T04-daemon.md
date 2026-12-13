@@ -218,8 +218,10 @@ change_ttl_seconds = 86400              # 变更类（F04）
       不一致时是 `Fatal`：服务立即 `failed` 并写明原因，审计 `service.exited{started:false, next:"failed"}`，不重试；这不是崩溃循环，所以不进安全模式。
     - 每次尝试结束（退出、停止、失败，或请求建好后没能派生）都调用 `ServiceRequests::ended`；`lisa` 借此吊销它的令牌（`LisaEnvSource::revoke`，T11 §4.2.2），由 Track C 在 `LisaTokens` 上实现。
   - **紧急停止的钩子**（T04-8）：第 13 步建好监督器后装上 `KernelStopHooks`。
-    - 停止时停下所有在跑或待跑的服务，并记住它们。
+    - 停止时停下所有在跑、待跑或在等依赖的服务（等依赖的显示为 `stopped`、说明以 `WAITING_PREFIX` 开头；#314 复审），并记住它们。
+      `stop_all` 同时停全部服务，各按自己的停止信号与宽限，所以耗时以最慢的一个为界，而不是逐个相加（钩子的期限是 60 秒）。
     - 恢复时只重新拉起这些服务，以及启动时因停止而登记的服务，绝不拉起恢复那一刻安全模式扣住的关键服务（F07 §6）。
+      被扣住的服务改登记为 `failed`、附 `HELD_DETAIL`（`Supervisor::hold`），而不是留着 `stopped`。
     - 助手的 `kill_all`、`unblock` 随第 7 步的链接接上，网关的开关随第 10–11 步接上；在那之前这两个钩子什么都不做。
   - **要求**（`Requirements`）：取助手报告具备的全部隔离机制（`start::requirements`，随第 7 步的链接接入；在那之前要求 Landlock 与 seccomp）。某个机制失效时派生失败，而不是在没有它的情况下运行。
   - **关闭**：在请求结束之后经助手停止全部服务，再写 `daemon.stopping`。
@@ -725,8 +727,10 @@ impl ApprovalBroker {
   - 第 5 步失败或超时返回 503 `sandbox_unavailable`（已恢复，但服务没回来）。改名后的文件删不掉返回 503 `storage_unavailable`（已恢复，但重启会回到停止）。
   - 恢复只结束它读到的那次停止：执行期间进来的新停止保留，新停止的钩子在恢复的钩子之后运行。
   - 未处于停止时 `resume` 返回当前状态，不写审计。
-- **接线**：`StopHooks` 有五个钩子：`gateway(stopped)`、`kill_agents`（助手 `kill_all{account: agent, block_new: true}`）、`stop_services`（监督器）、
-  `kill_harness`（助手 `kill_all{account: harness}`）、`resume`（`unblock` 与第 13、14 步）。它们随 T04-4 第二部分接入 `andromedad`；在此之前是什么也不做的 `NoHooks`。
+- **接线**：`StopHooks` 有五个钩子：`gateway(stopped)`、`kill_agents`、`stop_services`（监督器）、`kill_harness`、`resume`（`unblock` 与第 13、14 步）。
+  第 13 步建好监督器后装上生产实现 `start::KernelStopHooks`（§4.3 第 13 步）。经助手的部分随第 7 步的链接：
+  代理的执行以 tool 账户运行（00 §2.2），所以 `kill_agents` 是 `kill_all{tool, block_new}`，`kill_harness` 是 `kill_all{harness}`，恢复时先 `unblock{tool}`。
+  网关的开关随第 10–11 步接上。
   **在接上之前，T04-8 不算完成**：T04 §8 的“停止后不剩 `agent` 进程、恢复后服务回来”与 F07-A16 都还达不到。
   在动作发生的那一刻检查标志的还有：执行与 apt（目前只在准备时检查一次，之后靠助手的派生冻结，所以依赖 `kill_agents` 成功），
   以及审批的决定与使用、变更的应用、调度器，它们合入时各自接上。

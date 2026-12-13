@@ -2701,7 +2701,77 @@ async fn a_stop_stops_the_services_and_the_resume_starts_them_unless_held() {
         2,
         "held by safe mode at the resume"
     );
-    assert_eq!(state("lisa"), ServiceState::Stopped);
+    // Listed as held, with why (#314 re-review), not as merely stopped.
+    wait_until("lisa held", || {
+        supervisor
+            .status()
+            .into_iter()
+            .any(|s| s.name == "lisa" && s.state == ServiceState::Failed)
+    })
+    .await;
+    let lisa = supervisor
+        .status()
+        .into_iter()
+        .find(|s| s.name == "lisa")
+        .unwrap();
+    assert_eq!(
+        lisa.detail.as_deref(),
+        Some(andromeda_daemon::supervisor::HELD_DETAIL)
+    );
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// #314 re-review: a service that only waits for one it comes after is
+/// stopped by the stop and comes back with the resume (waiting again),
+/// not left stopped until someone restarts it.
+#[tokio::test]
+async fn a_service_waiting_on_its_dependency_comes_back_after_a_resume() {
+    use andromeda_daemon::supervisor::{STOPPED_DETAIL, WAITING_PREFIX};
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[(
+            "services/api.toml",
+            "schema = 1\nname = \"api\"\naccount = \"tool\"\nargv = [\"/usr/bin/api\"]\n\
+             cwd = \"/workspace\"\nprofile = \"desktop\"\nafter = [\"lisa\"]\n",
+        )],
+    );
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
+    // lisa runs but is never ready (no HTTP here): api waits for it.
+    let helper = StepHelper::new(60_000);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let api = || {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == "api")
+            .unwrap()
+            .detail
+            .unwrap_or_default()
+    };
+    wait_until("api waits", || api().starts_with(WAITING_PREFIX)).await;
+    let now = chrono::Utc::now();
+    let _ = kernel
+        .emergency
+        .stop(
+            andromeda_core::Principal::Operator,
+            Some("test".into()),
+            now,
+        )
+        .await;
+    wait_until("api stopped", || !api().starts_with(WAITING_PREFIX)).await;
+    let _ = kernel
+        .emergency
+        .resume(andromeda_core::Principal::Operator, now)
+        .await;
+    wait_until("api waits again", || api().starts_with(WAITING_PREFIX)).await;
+    assert_ne!(api(), STOPPED_DETAIL);
     supervisor.stop_all().await;
     kernel.stop("test").await;
 }
