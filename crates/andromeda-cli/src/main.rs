@@ -10,6 +10,7 @@ mod golden;
 mod mcp;
 mod messages;
 mod output;
+mod privs;
 mod shim;
 mod taskd;
 
