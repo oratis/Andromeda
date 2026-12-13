@@ -98,9 +98,11 @@ pub struct CapabilitySignature {
 /// [`CapabilitySignature::sig`]: hex text, on the wire and in `Display`
 /// and `Debug` exactly as received. Text in the form signing produces (128
 /// lowercase hex characters) is held as its 64 bytes, anything else as the
-/// text itself, so it still fails verification as it did. A session's
-/// envelope holds one per grant: bytes are 64 in place of a 128-byte heap
-/// string (T03-17).
+/// text itself. Only the first verifies: any other text (upper case,
+/// padded, another length) still reads back byte-identical but is
+/// `Malformed` to verification (T01: signature malleability; only our
+/// signers produce envelopes). A session's envelope holds one per grant:
+/// bytes are 64 in place of a 128-byte heap string (T03-17).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SignatureHex(SignatureRepr);
 
@@ -116,15 +118,13 @@ impl SignatureHex {
         Self(SignatureRepr::Bytes(bytes))
     }
 
-    /// The bytes the text stands for, as
-    /// [`hex::decode`](crate::encoding::hex::decode) gives them.
-    ///
-    /// # Errors
-    /// The text is not hex.
-    pub fn decode(&self) -> Result<Vec<u8>, crate::encoding::hex::HexError> {
+    /// The 64 bytes, when the text is the canonical form (128 lowercase
+    /// hex characters); `None` for any other text, which never verifies.
+    #[must_use]
+    pub fn canonical_bytes(&self) -> Option<&[u8; 64]> {
         match &self.0 {
-            SignatureRepr::Bytes(bytes) => Ok(bytes.to_vec()),
-            SignatureRepr::Text(text) => crate::encoding::hex::decode(text),
+            SignatureRepr::Bytes(bytes) => Some(bytes),
+            SignatureRepr::Text(_) => None,
         }
     }
 
@@ -347,7 +347,8 @@ mod tests {
 
     /// T03-17: a signature in the form signing produces is held as its 64
     /// bytes; any other text is kept as it came. Either way it reads back,
-    /// prints, compares and decodes exactly as the text did.
+    /// prints and compares exactly as the text did; only the canonical
+    /// form has bytes to verify (T01, strict).
     #[test]
     fn signature_hex_reads_back_exactly() {
         let canonical = "ab".repeat(64);
@@ -372,8 +373,8 @@ mod tests {
             assert_eq!(format!("{sig:?}"), format!("{text:?}"));
             assert_eq!(sig, text.as_str());
             assert_eq!(
-                sig.decode().ok(),
-                crate::encoding::hex::decode(text).ok(),
+                sig.canonical_bytes().is_some(),
+                text == &canonical,
                 "{text:?}"
             );
         }

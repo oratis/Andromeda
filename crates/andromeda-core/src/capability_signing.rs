@@ -490,6 +490,33 @@ mod tests {
         ));
     }
 
+    /// T01 (strict, #398): a v1 capability's own signature, upper case or
+    /// padded, is `Malformed`; only the lowercase text it was signed as
+    /// verifies.
+    #[test]
+    fn a_noncanonical_text_of_a_valid_signature_is_malformed() {
+        let key = signing_key();
+        let ring = keyring_with("issuer-2026", &key);
+        let mut capability = capability();
+        key.sign_in_place(&mut capability, "issuer-2026").unwrap();
+        assert!(matches!(
+            verify_capability_signature(&capability, &ring),
+            CapabilitySignatureStatus::Verified { .. }
+        ));
+        let lower = capability.signature.as_ref().unwrap().sig.to_string();
+        for text in [lower.to_uppercase(), format!("{lower} ")] {
+            let mut other = capability.clone();
+            other.signature.as_mut().unwrap().sig = text.as_str().into();
+            assert!(
+                matches!(
+                    verify_capability_signature(&other, &ring),
+                    CapabilitySignatureStatus::Malformed { .. }
+                ),
+                "{text:?}"
+            );
+        }
+    }
+
     #[test]
     fn empty_keyring_trusts_nothing() {
         let key = signing_key();

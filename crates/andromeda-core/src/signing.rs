@@ -132,24 +132,13 @@ pub(crate) fn verify_detached<T: Signable>(
             key_id: signature.key_id.clone(),
         };
     };
-    let signature_bytes = match signature.sig.decode() {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return SignatureStatus::Malformed {
-                reason: format!("signature hex: {error}"),
-            };
-        }
-    };
-    let signature_array: [u8; 64] = match signature_bytes.as_slice().try_into() {
-        Ok(array) => array,
-        Err(_) => {
-            return SignatureStatus::Malformed {
-                reason: format!(
-                    "ed25519 signature must be 64 bytes, got {}",
-                    signature_bytes.len()
-                ),
-            };
-        }
+    // Only the form our signers produce (T01): 128 lowercase hex
+    // characters. Upper case, padding or another length is another text of
+    // the same bytes, refused rather than accepted as well (malleability).
+    let Some(signature_array) = signature.sig.canonical_bytes() else {
+        return SignatureStatus::Malformed {
+            reason: "the signature is not 128 lowercase hex characters".into(),
+        };
     };
     let message = match signing_bytes(value) {
         Ok(message) => message,
@@ -161,7 +150,7 @@ pub(crate) fn verify_detached<T: Signable>(
     };
     // `verify_strict` rejects non-canonical signatures and small-order keys,
     // closing signature-malleability gaps that plain `verify` would accept.
-    match verifying_key.verify_strict(&message, &Signature::from_bytes(&signature_array)) {
+    match verifying_key.verify_strict(&message, &Signature::from_bytes(signature_array)) {
         Ok(()) => SignatureStatus::Verified {
             key_id: signature.key_id.clone(),
         },

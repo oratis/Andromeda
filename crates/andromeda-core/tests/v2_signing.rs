@@ -209,11 +209,12 @@ fn signatures_cannot_cross_domains_even_when_payloads_are_identical() {
 /// takes the same and gives it back unchanged. An envelope whose own
 /// signature and whose grant's signature are upper case serializes back
 /// byte for byte, and its signing bytes (and so any digest of them) are
-/// those of the text it came with. Hex decoding ignores case, now as
-/// before, so the same signature verifies written either way: two texts of
-/// one signature, two envelope digests.
+/// those of the text it came with. Verification is strict (T01, coordinator
+/// 2026-12-13): only the canonical lowercase text verifies; the same
+/// signature in upper case or padded is `Malformed`, so one signature has
+/// one accepted text.
 #[test]
-fn an_uppercase_signature_reads_back_byte_identical_and_verifies_either_way() {
+fn a_noncanonical_signature_reads_back_byte_identical_and_never_verifies() {
     use andromeda_core::encoding::canonical_json;
     let (key, ring) = issuer();
     let mut child = grant(&["install"]);
@@ -245,15 +246,33 @@ fn an_uppercase_signature_reads_back_byte_identical_and_verifies_either_way() {
         signing_bytes(&parsed).unwrap(),
         signing_bytes(&env).unwrap()
     );
-    // One signature, either case: the grant's and the envelope's verify.
+    // One signature, one accepted text: the lowercase grant and envelope
+    // verify; the same signatures upper case or padded are `Malformed`.
     let upper_grant = &parsed.grants[0];
-    assert!(verify(&ring, upper_grant, &upper_grant.signature).is_verified());
+    assert!(matches!(
+        verify(&ring, upper_grant, &upper_grant.signature),
+        SignatureStatus::Malformed { .. }
+    ));
     assert!(verify(&ring, &child, &child.signature).is_verified());
-    let shouted = CapabilitySignature {
-        key_id: env.signature.key_id.clone(),
-        sig: upper_sig(&env.signature).into(),
-    };
-    assert_ne!(shouted, env.signature);
-    assert!(verify(&ring, &env, &shouted).is_verified());
+    let lower = env.signature.sig.to_string();
+    for text in [
+        upper_sig(&env.signature),
+        format!(" {lower}"),
+        format!("{lower}\n"),
+    ] {
+        let other = CapabilitySignature {
+            key_id: env.signature.key_id.clone(),
+            sig: text.clone().into(),
+        };
+        assert_ne!(other, env.signature);
+        assert_eq!(serde_json::to_value(&other.sig).unwrap(), json!(text));
+        assert!(
+            matches!(
+                verify(&ring, &env, &other),
+                SignatureStatus::Malformed { .. }
+            ),
+            "{text:?}"
+        );
+    }
     assert!(verify(&ring, &env, &env.signature).is_verified());
 }
