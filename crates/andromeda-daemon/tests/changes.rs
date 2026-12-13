@@ -38,16 +38,24 @@ fn g(n: u64) -> GenerationId {
     GenerationId::new(n).unwrap()
 }
 
-/// The audit log: every record, or none while `fail` is set.
+/// The audit log: every record, or none while `fail` is set; with
+/// `partial`, a kind's records fail after the first few.
 #[derive(Default)]
 struct Audit {
     records: Mutex<Vec<AuditEntry>>,
     fail: AtomicBool,
+    partial: Mutex<Option<(&'static str, usize)>>,
 }
 
 impl Audit {
     fn fail(&self, on: bool) {
         self.fail.store(on, Ordering::SeqCst);
+    }
+
+    /// `kind`'s records fail after the next `n` (a write that fails part
+    /// way through).
+    fn fail_after(&self, kind: &'static str, n: usize) {
+        *self.partial.lock().unwrap() = Some((kind, n));
     }
 
     /// The `change.*` records of `change`, as (kind, state, principal).
@@ -78,6 +86,14 @@ impl ApprovalAudit for Audit {
         Box::pin(async move {
             if self.fail.load(Ordering::SeqCst) {
                 return Err("the audit log is full".into());
+            }
+            if let Some((kind, left)) = self.partial.lock().unwrap().as_mut()
+                && *kind == e.kind
+            {
+                if *left == 0 {
+                    return Err("the audit log is full".into());
+                }
+                *left -= 1;
             }
             let mut r = self.records.lock().unwrap();
             r.push(e);
@@ -1063,7 +1079,8 @@ async fn a_change_t02_cannot_judge_is_rejected_not_stranded() {
 /// F04 §6 A12, adversarial: the approval binds the content, not the id.
 /// Content swapped on disk after the approval (a stored record whose
 /// operation and digest were both rewritten) and another change's
-/// approved item are both refused, and T08-8 is never called.
+/// approved item are both refused (the latter rejected as `foreign`), and
+/// T08-8 is never called.
 #[tokio::test]
 async fn an_approval_binds_the_content_not_the_change_id() {
     let f = Fixture::new().await;
@@ -1106,16 +1123,17 @@ async fn an_approval_binds_the_content_not_the_change_id() {
             .await,
         Err(ChangeError::DigestMismatch)
     );
-    assert!(matches!(
+    // b follows its item before its state is looked at (#409 review): an
+    // item not its own rejects it there, as sync would.
+    assert_eq!(
         changes
             .apply(b.id, &digest_of(&b), Caller::Operator, now())
             .await,
-        Err(ChangeError::ApprovalRequired(_))
-    ));
+        Err(ChangeError::Finished("rejected"))
+    );
     assert!(f.apply.calls.lock().unwrap().is_empty());
     assert_eq!(changes.get(a.id).unwrap().state, ChangeState::Approved);
-    // Nor does the broker's state of a's item move b: sync rejects it.
-    assert_eq!(changes.sync(now()).await.unwrap(), vec![b.id]);
+    assert_eq!(changes.sync(now()).await.unwrap(), Vec::<ChangeId>::new());
     let b = changes.get(b.id).unwrap();
     assert_eq!(b.state, ChangeState::Rejected);
     assert_eq!(b.result.as_ref().unwrap()["state"], "foreign");
@@ -1989,6 +2007,79 @@ async fn changes_still_being_applied_are_settled_from_the_store() {
         "only changes being applied are asked about"
     );
     assert_eq!(asked.len(), 2);
+}
+
+/// #409 review: `apply` follows its change's item before it looks at the
+/// change's state, so a decision no follower passed on (here the broker
+/// has none: another path, or the periodic follow not yet run) counts.
+/// Approved: applied. Denied: refused as finished, its record `rejected`.
+#[tokio::test]
+async fn apply_follows_the_item_before_the_state() {
+    let f = Fixture::new().await;
+    let session = SessionId::new();
+    f.judge.then(Effect::Ask, false);
+    let rec = f.submit(session, "a = 1\n").await;
+    f.approve(approval_of(&rec)).await;
+    assert_eq!(
+        f.changes.get(rec.id).unwrap().state,
+        ChangeState::AwaitingApproval,
+        "no follower here"
+    );
+    let done = f
+        .changes
+        .apply(rec.id, &digest_of(&rec), Caller::Operator, now())
+        .await
+        .unwrap();
+    assert_eq!(done.state, ChangeState::Applied);
+
+    f.judge.then(Effect::Ask, false);
+    let denied = f.submit(session, "b = 1\n").await;
+    let approval = approval_of(&denied);
+    let digest = f.broker.get(approval).unwrap().digest;
+    f.broker
+        .decide(approval, decide(Decision::Deny, &digest), now())
+        .await
+        .unwrap();
+    assert_eq!(
+        f.changes
+            .apply(denied.id, &digest_of(&denied), Caller::Operator, now())
+            .await,
+        Err(ChangeError::Finished("rejected"))
+    );
+    let denied = f.changes.get(denied.id).unwrap();
+    assert_eq!(denied.result.as_ref().unwrap()["state"], "denied");
+    assert_eq!(f.apply.calls.lock().unwrap().len(), 1);
+}
+
+/// #426 review: a closed session's items cancelled before one failed to
+/// be written still move their changes; the error is returned after.
+#[tokio::test]
+async fn a_cancel_cut_short_still_moves_what_it_cancelled() {
+    let f = Fixture::new().await;
+    let follower: Arc<dyn andromeda_daemon::approvals::ChangeFollower> =
+        Arc::new(f.changes.clone());
+    f.broker.follow_changes(Arc::downgrade(&follower));
+    let session = SessionId::new();
+    let mut recs = Vec::new();
+    for content in ["a = 1\n", "b = 1\n"] {
+        f.judge.then(Effect::Ask, false);
+        recs.push(f.submit(session, content).await);
+    }
+    f.audit.fail_after("approval.cancelled", 1);
+    assert!(f.broker.cancel_session(session, now()).await.is_err());
+    let states: Vec<ChangeState> = recs
+        .iter()
+        .map(|r| f.changes.get(r.id).unwrap().state)
+        .collect();
+    assert_eq!(
+        states
+            .iter()
+            .filter(|s| **s == ChangeState::Rejected)
+            .count(),
+        1,
+        "{states:?}"
+    );
+    assert!(states.contains(&ChangeState::AwaitingApproval));
 }
 
 /// A change applied as `recovered` says, `verified` or not.
