@@ -354,6 +354,7 @@ exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.j
 | `/usr/lib/andromeda/providers/builtin.toml` | 0644 | T05 |
 | `/usr/lib/andromeda/defaults/harness/**` | 目录 0755，文件 0644，可执行内容 0755 | T08-1；含 T02 的五个出厂策略文件 |
 | `/usr/lib/andromeda/defaults/lisa-plugin/**` | 同上 | `integrations/lisa/plugin/`（T11 §4.1） |
+| `/usr/lib/andromeda/defaults/lisa-plugin/system-skills/andromeda-*/**` | 同上 | `integrations/lisa/skills/`（T11 §4.4.5）。二进制按同一份文件把它们写进 `LISA_HOME`（P3），漂移扫描（T08-13）只把这里有的 `skills/andromeda-*` 算作出厂内容；少了它，扫描会删掉 P3 刚写的系统技能。只收 `andromeda-*` 目录，别的名字中止暂存 |
 | `/usr/lib/andromeda/lisa-shim/bin/{bwrap,git,gh,npm,npx,pnpm,yarn}` | 0755 | 按 T11 §4.8.1 生成：`#!/bin/sh` + `exec /usr/bin/andromeda lisa-shim <名> -- "$@"` |
 | `/usr/lib/andromeda/node/`、`/usr/lib/andromeda/lisa/<版本>/`、`lisa/current` | 目录 0755，文件保持上游模式 | §4.2 |
 | `/usr/lib/andromeda/image.json` | 0644 | §4.6 |

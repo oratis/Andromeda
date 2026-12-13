@@ -143,6 +143,18 @@ else
 fi
 tree "$policy/defaults" "$libdir/defaults/harness/policy"
 tree "$src/integrations/lisa/plugin" "$libdir/defaults/lisa-plugin"
+# The system skills (T11 §4.4.5): the binary writes them into LISA_HOME
+# (P3, from the same files, include_str!), and the drift scan (T08-13)
+# counts skills/andromeda-* as factory content only where this copy has
+# them. Without it a scan deletes what P3 just wrote.
+skills=$src/integrations/lisa/skills
+for skill in "$skills"/*; do
+    case "$(basename "$skill")" in
+        andromeda-*) [ -d "$skill" ] || die "$skill: a system skill is a directory" ;;
+        *) die "$skill: system skills are named andromeda-* (T11 §4.4.5)" ;;
+    esac
+done
+tree "$skills" "$libdir/defaults/lisa-plugin/system-skills"
 
 # LISA execution shims (T11 §4.8.1): first on LISA's PATH, so a call that the
 # CLI cannot route fails instead of running the real program unsupervised.

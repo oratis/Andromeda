@@ -660,11 +660,40 @@ class StageScriptTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(f"{key}='{value}' is not valid", result.stderr)
 
+    def test_system_skills_are_staged_where_the_drift_scan_reads_them(self):
+        result, dest = self.stage_into()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        staged = dest / "usr/lib/andromeda/defaults/lisa-plugin/system-skills"
+        source = ROOT / "integrations/lisa/skills"
+        names = sorted(p.name for p in source.iterdir())
+        self.assertEqual(sorted(p.name for p in staged.iterdir()), names)
+        self.assertTrue(names and all(n.startswith("andromeda-") for n in names), names)
+        for name in names:
+            self.assertEqual((staged / name / "SKILL.md").read_bytes(),
+                             (source / name / "SKILL.md").read_bytes())
+            self.assertEqual((staged / name / "SKILL.md").stat().st_mode & 0o7777, 0o644)
+
+    def test_a_skill_not_named_andromeda_is_refused(self):
+        src = self.tmp / "src"
+        for part in ["crates/andromeda-policy/builtin", "crates/andromeda-gateway/builtin",
+                     "crates/andromeda-executor/profiles", "crates/andromeda-harness/defaults",
+                     "integrations/lisa/plugin", "integrations/lisa/skills", "tests/footprint",
+                     "images/linux/config"]:
+            if (ROOT / part).is_dir():
+                (src / part).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(ROOT / part, src / part)
+        (src / "LICENSE").write_text("licence\n")
+        (src / "integrations/lisa/skills/notes").mkdir()
+        refused, _ = self.stage_into(src)
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("system skills are named andromeda-*", refused.stderr)
+
     def test_a_symlink_in_a_copied_tree_is_refused(self):
         src = self.tmp / "src"
         for part in ["crates/andromeda-policy/builtin", "crates/andromeda-gateway/builtin",
                      "crates/andromeda-executor/profiles", "crates/andromeda-harness/defaults",
-                     "integrations/lisa/plugin", "tests/footprint", "images/linux/config"]:
+                     "integrations/lisa/plugin", "integrations/lisa/skills", "tests/footprint",
+                     "images/linux/config"]:
             if (ROOT / part).is_dir():
                 (src / part).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(ROOT / part, src / part)
