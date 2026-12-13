@@ -658,6 +658,15 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
     代理在自己计数之后（读完请求头、核对凭据、拿到隧道租约）释放它，此后隧道的数量由 T06 按凭据限制，一次并行的 `npm install` 占不满 `max_connections`。
     没走到那一步的连接（只有一行 `CONNECT`、请求头停住）一直占着名额直到结束，否则任何本地进程都能开出不受两边限制的连接（T05-7 复审）。
     分工同 §4.6.1：`andromedad` 的适配器实现 `Handoff`，把 `ConnectionSlot` 原样传进 T06 的 `EgressProxy::handle(stream, read, slot)`，代理拿到隧道租约之后丢弃它（#158）。
+  - **网关自己的源站以绝对形式到达时归网关**（T11 §9 第 13 条，协调方 2026-12-13，[`proxy/own_origin.rs`](../../../crates/andromeda-gateway/src/proxy/own_origin.rs)）：
+    LISA 设了 `HTTPS_PROXY` 后，它的启动代码装上全局的 undici `ProxyAgent`，**不理会 `NO_PROXY`**（`src/proxy-bootstrap.ts`，`cli/pair.ts:95-98` 自己也这么写），
+    所以它对网关的模型请求以绝对形式（`POST http://127.0.0.1:7780/…`）、带着出网凭据的 `Proxy-Authorization` 到达这个监听口。
+    请求行的目标是 `http` 且主机与端口正好是本监听口（`<绑定地址>:<端口>` 或 `localhost:<端口>`，端口须写明，不带用户信息）时，按 RFC 9112 §3.2.2 当作普通的网关请求：
+    目标化为 origin 形式，丢掉 `Proxy-Authorization`，不问凭据表，照常由网关令牌认证；不经任何转发代码。同一连接上 hyper 解析的后续请求也一样（`admit`）。
+    `CONNECT` 到任何回环或未指定地址（含本监听口、`localhost`），以及绝对形式指向别的回环端口、`localhost` 的别的端口或未绑定的 `[::1]`，一律在这里 403，不交给代理，什么都绕不回本机的服务。
+    其余照旧：别的绝对 URI 与 `CONNECT` 归出网代理。测试：`own_origin` 的单元测试；`tests/proxy.rs` 的 `lisas_proxied_model_call_is_the_gateways`（发 [`lisa-proxy-call.json`](../../../integrations/lisa/conformance/upgrade/lisa-proxy-call.json) 的请求行，
+    升级检查用 LISA 016c44cf 的 `configureProxyFromEnv` 与 `proxyAwareFetch` 核对这一行）与 `loopback_destinations_never_reach_the_proxy`；把本源站交给代理的变异会失败。
+    上游修好之前一直需要（LISA 的启动代码遵守 `NO_PROXY`，底稿见 [addenda.md](../../../integrations/lisa/upstream/addenda.md) 的 L12，未发布）。
   - **监听地址**：`Gateway::serve` 自己再查一次，不是回环地址就返回错误。
   - **头部时限**：请求行 10 秒，其余头部由 hyper 再计 10 秒，所以最坏约 20 秒（G1 表里的 10 秒指每一段）。
   - **审计归 T05-10**：§4.10 的两项——未认证请求每 60 秒聚合一条 `unauthenticated` 记录，以及在 G6–G9 被拒、到不了转发器的已认证请求的 `model.request`——由 T05-10 实现：
