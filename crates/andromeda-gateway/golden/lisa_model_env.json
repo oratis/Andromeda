@@ -58,8 +58,6 @@
     "GOOGLE_GENAI_USE_VERTEXAI",
     "GOOGLE_GEMINI_BASE_URL",
     "GOOGLE_VERTEX_BASE_URL",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
     "ALL_PROXY",
     "http_proxy",
     "https_proxy",
@@ -79,5 +77,5 @@
     "HUNYUAN_API_KEY",
     "LISA_MODEL_FALLBACK"
   ],
-  "digest": "d1e4b1120ecc8e1509efbd687652126a82fff3961a8407e9f6961cddd73b9205"
+  "digest": "ca0228a5eeb5fc69088b16b609015e81c75e59606fec045227a23ab3964096aa"
 }

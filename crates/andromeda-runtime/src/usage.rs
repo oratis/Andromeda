@@ -973,6 +973,7 @@ impl UsageStore {
                 exceeds(actual, &reserved)
             },
         };
+        crash_point!(U2 if !allocation);
         let written = match self.roll_day(now).await {
             Ok(()) => self
                 .writer
