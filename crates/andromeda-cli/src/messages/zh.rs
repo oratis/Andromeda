@@ -3,7 +3,9 @@
 
 use std::fmt::Write as _;
 
-use super::{Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who};
+use super::{
+    BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who,
+};
 
 fn who(who: &Who) -> String {
     match (who.uid, &who.user) {
@@ -349,6 +351,62 @@ fn list(items: &[String]) -> String {
     items.join("、")
 }
 
+/// 姿态块里边界信号的说法（T07 §4.3.1）。
+fn signal(signal: &BasisSignal) -> String {
+    let observed = &signal.observed;
+    let what = match signal.id.as_str() {
+        "pid1_andromeda_init" => "PID 1 为 andromeda-init".to_owned(),
+        "dockerenv" | "containerenv" => observed.clone(),
+        "k8s_serviceaccount" => "Kubernetes 服务账户".to_owned(),
+        "userns_mapped" => "user namespace 映射".to_owned(),
+        "overlay_root" => format!("{observed} 根"),
+        "cgroupns_root" => "cgroup 命名空间的根".to_owned(),
+        // 部署配置声明、有 virtio 设备佐证（T07 §4.3.1）。
+        "host_channel_vsock" => "宿主通道 vsock".to_owned(),
+        "dmi_vm_vendor" | "dmi_physical" => format!("DMI：{observed}"),
+        "xen_hypervisor" => format!("hypervisor {observed}"),
+        "virtio_bus" => "virtio 总线".to_owned(),
+        "dt_virt" => format!("设备树：{observed}"),
+        "cpuinfo_hypervisor" => "CPU 标志 hypervisor".to_owned(),
+        other => other.to_owned(),
+    };
+    let reliability = match signal.reliability.as_str() {
+        "high" => "高",
+        "medium" => "中",
+        "low" => "低",
+        other => other,
+    };
+    if signal.id == "host_channel_vsock" {
+        return format!("{what}（{reliability}，部署配置声明）");
+    }
+    format!("{what}（{reliability}）")
+}
+
+/// 姿态块里限额的来源。
+fn source(source: &str) -> String {
+    match source {
+        "cgroup_v2" => "cgroup v2".to_owned(),
+        "cgroup_v1" => "cgroup v1".to_owned(),
+        "meminfo" => "MemTotal".to_owned(),
+        "online_cpus" => "在线 CPU".to_owned(),
+        "unknown" => "来源未知".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// 姿态块里的列表：缺失或读不了为“未知”，空为“无”。
+fn list_or_none(items: Option<&[String]>) -> String {
+    match items {
+        None => "未知".to_owned(),
+        Some([]) => "无".to_owned(),
+        Some(items) => items.join("、"),
+    }
+}
+
+fn or_unknown(value: Option<&str>) -> &str {
+    value.unwrap_or("未知")
+}
+
 // 每条消息一个分支。
 #[allow(clippy::too_many_lines)]
 fn keys(message: &KeysMsg) -> String {
@@ -496,6 +554,48 @@ fn keys(message: &KeysMsg) -> String {
             format!("删除 {name} 需要确认：没有可以确认的终端时请带 --yes。")
         }
         KeysMsg::Removed { name } => format!("已删除 {name}。"),
+        KeysMsg::KeyWorks {
+            provider,
+            status,
+            latency_ms,
+            model,
+            listed,
+        } => {
+            let details: Vec<String> = status
+                .map(|status| format!("HTTP {status}"))
+                .into_iter()
+                .chain(latency_ms.map(|latency| format!("{latency} ms")))
+                .collect();
+            let details = if details.is_empty() {
+                String::new()
+            } else {
+                format!("（{}）", details.join("，"))
+            };
+            let passed = format!("通过{details}");
+            match (model, listed) {
+                (Some(model), Some(false)) => format!(
+                    "{provider} ✘ key 可用{details}，但路由使用的 {model} 不在服务商的模型列表中。\
+                     运行 `andromeda setup` 换一个模型。"
+                ),
+                // A full-width bracket already ends `passed`.
+                (Some(model), Some(true)) if details.is_empty() => {
+                    format!("{provider} ✔ {passed} · {model} 在模型列表中")
+                }
+                (Some(model), Some(true)) => format!("{provider} ✔ {passed}· {model} 在模型列表中"),
+                _ => format!("{provider} ✔ {passed}"),
+            }
+        }
+        KeysMsg::NothingToTest => {
+            "没有已录入 key 的服务商。先运行 `andromeda keys add <服务商>`。".to_owned()
+        }
+        KeysMsg::TestUnavailable => "andromedad 还不能探测服务商，没有测试任何 key。".to_owned(),
+        KeysMsg::ProbeRefused { provider, detail } => {
+            format!("{provider} ✘ andromedad 拒绝了探测：{detail}")
+        }
+        KeysMsg::NotEnabled { provider } => format!("{provider} – 未启用，没有测试它的 key"),
+        KeysMsg::TestFailed { failed, total } => {
+            format!("{total} 个服务商中有 {failed} 个未通过。")
+        }
     }
 }
 
@@ -593,6 +693,91 @@ fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
 #[allow(clippy::too_many_lines)]
 fn doctor(message: &DoctorMsg) -> String {
     match message {
+        DoctorMsg::PostureLine {
+            kind,
+            boundary,
+            separation,
+            egress,
+        } => format!(
+            "姿态       {} · 边界 {} · 主体分离 {} · 出网控制 {}",
+            or_unknown(kind.as_deref()),
+            or_unknown(boundary.as_deref()),
+            or_unknown(separation.as_deref()),
+            or_unknown(egress.as_deref())
+        ),
+        DoctorMsg::PostureBasis { signals, overrides } => {
+            let mut line = format!(
+                "边界依据   {}",
+                match signals.as_deref() {
+                    None => "信号未知".to_owned(),
+                    Some([]) => "没有信号".to_owned(),
+                    // Each ends with a full-width parenthesis: no space before `·`.
+                    Some(signals) => signals.iter().map(signal).collect::<Vec<_>>().join("· "),
+                }
+            );
+            match overrides.as_deref() {
+                None => line.push_str("；覆盖未知"),
+                Some([]) => {}
+                Some(overrides) => {
+                    let _ = write!(line, "；覆盖：{}", overrides.join("、"));
+                }
+            }
+            line
+        }
+        DoctorMsg::PostureSandbox { backend, features } => format!(
+            "沙箱       {}：{}",
+            or_unknown(backend.as_deref()),
+            list_or_none(features.as_deref())
+        ),
+        DoctorMsg::PostureLimits {
+            cpu_millis,
+            cpu_source,
+            memory_bytes,
+            memory_source,
+            host_memory_bytes,
+        } => {
+            let mut line = match cpu_millis {
+                Some(millis) => format!("限额       CPU {millis}m"),
+                None => "限额       CPU 未知".to_owned(),
+            };
+            if let Some(from) = cpu_source {
+                let _ = write!(line, "（{}）", source(from));
+            }
+            line.push_str(if line.ends_with('）') { "· " } else { " · " });
+            match memory_bytes {
+                Some(bytes) => {
+                    let _ = write!(line, "内存 {}", gib(*bytes));
+                }
+                None => line.push_str("内存未知"),
+            }
+            let mut notes = Vec::new();
+            if let Some(from) = memory_source {
+                notes.push(source(from));
+            }
+            if let Some(host) = host_memory_bytes {
+                notes.push(format!("宿主 MemTotal {}", gib(*host)));
+            }
+            if !notes.is_empty() {
+                let _ = write!(line, "（{}）", notes.join("；"));
+            }
+            line
+        }
+        DoctorMsg::PosturePersonal { mounts, hidden } => match mounts.as_deref() {
+            None | Some([]) => format!("个人数据   {}", list_or_none(mounts.as_deref())),
+            Some(mounts) => format!(
+                "个人数据   {}（{}）",
+                mounts.join("、"),
+                match hidden {
+                    Some(true) => "已对工具隐藏",
+                    Some(false) => "未对工具隐藏",
+                    None => "是否已对工具隐藏未知",
+                }
+            ),
+        },
+        DoctorMsg::PostureDegraded { codes } => {
+            format!("降级       {}", list_or_none(codes.as_deref()))
+        }
+        DoctorMsg::PostureUnknown => "姿态       未知（见下面的检查）".to_owned(),
         DoctorMsg::Header {
             cli,
             daemon,
@@ -857,4 +1042,11 @@ fn doctor(message: &DoctorMsg) -> String {
             }
         }
     }
+}
+
+/// GiB with one decimal, as the posture block shows memory.
+fn gib(bytes: u64) -> String {
+    #[allow(clippy::cast_precision_loss, reason = "a display value, one decimal")]
+    let gib = bytes as f64 / f64::from(1u32 << 30);
+    format!("{gib:.1} GiB")
 }

@@ -1,0 +1,153 @@
+{
+  "plan": {
+    "approval": {
+      "change": "3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10",
+      "generation": 18
+    },
+    "home": "/workspace/.home",
+    "installs": [
+      {
+        "manager": "apt",
+        "name": "jq"
+      },
+      {
+        "manager": "npm",
+        "name": "left-pad"
+      }
+    ],
+    "removes": [
+      {
+        "manager": "npm",
+        "name": "chalk"
+      },
+      {
+        "manager": "apt",
+        "name": "curl"
+      }
+    ],
+    "replaced": []
+  },
+  "found": [
+    {
+      "package": {
+        "manager": "apt",
+        "name": "jq"
+      },
+      "presence": "absent"
+    },
+    {
+      "package": {
+        "manager": "npm",
+        "name": "left-pad"
+      },
+      "presence": "absent"
+    }
+  ],
+  "ran": [
+    {
+      "step": {
+        "kind": "exec",
+        "operation": "install",
+        "package": {
+          "manager": "npm",
+          "name": "left-pad"
+        },
+        "argv": [
+          "npm",
+          "install",
+          "--prefix",
+          "/workspace/.home",
+          "--no-audit",
+          "--no-fund",
+          "--no-update-notifier",
+          "--",
+          "left-pad"
+        ]
+      },
+      "outcome": {
+        "status": {
+          "kind": "exec",
+          "reason": "exited",
+          "exit_code": 0,
+          "error": null
+        },
+        "stdout": {
+          "text": "",
+          "truncated": false
+        },
+        "stderr": {
+          "text": "",
+          "truncated": false
+        },
+        "audit_seq": null
+      }
+    },
+    {
+      "step": {
+        "kind": "exec",
+        "operation": "remove",
+        "package": {
+          "manager": "npm",
+          "name": "chalk"
+        },
+        "argv": [
+          "npm",
+          "uninstall",
+          "--prefix",
+          "/workspace/.home",
+          "--no-audit",
+          "--no-fund",
+          "--no-update-notifier",
+          "--",
+          "chalk"
+        ]
+      },
+      "outcome": {
+        "status": {
+          "kind": "exec",
+          "reason": "exited",
+          "exit_code": 0,
+          "error": null
+        },
+        "stdout": {
+          "text": "",
+          "truncated": false
+        },
+        "stderr": {
+          "text": "",
+          "truncated": false
+        },
+        "audit_seq": null
+      }
+    }
+  ],
+  "failure": null,
+  "not_run": [],
+  "new": [
+    {
+      "manager": "npm",
+      "name": "left-pad"
+    }
+  ],
+  "deferred": [
+    {
+      "kind": "apt",
+      "operation": "update",
+      "packages": []
+    },
+    {
+      "kind": "apt",
+      "operation": "install",
+      "packages": [
+        "jq"
+      ]
+    },
+    {
+      "kind": "apt",
+      "operation": "remove",
+      "packages": [
+        "curl"
+      ]
+    }
+  ]
+}

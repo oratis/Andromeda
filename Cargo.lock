@@ -71,9 +71,12 @@ name = "andromeda-daemon"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-env",
  "andromeda-executor",
  "andromeda-gateway",
  "andromeda-harness",
+ "andromeda-lisa",
+ "andromeda-mock-upstream",
  "andromeda-policy",
  "andromeda-runtime",
  "axum",
@@ -89,6 +92,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tower",
  "tracing",
@@ -164,6 +168,7 @@ name = "andromeda-harness"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-executor",
  "andromeda-lisa",
  "chrono",
  "fs4",
@@ -171,7 +176,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "similar",
  "thiserror",
+ "tokio",
  "toml",
 ]
 
@@ -1538,9 +1545,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -1632,6 +1639,12 @@ name = "signature"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+
+[[package]]
+name = "similar"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "slab"

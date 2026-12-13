@@ -808,8 +808,12 @@ fn startup(config_path: &Path) -> Result<(HelperState, std::os::unix::net::UnixL
         anchors: crate::proto::AnchorMode::Detection,
         withdrawn: None,
     };
-    if let Some(cgroups) = &cgroups {
-        capabilities.cgroup = cgroups.report();
+    match &cgroups {
+        Some(cgroups) => capabilities.cgroup = cgroups.report(),
+        // Honest about where spawns are when there is no subtree: the
+        // helper's own cgroup, not nothing (#305). A reader must not take
+        // it for a spawn root: `delegated` is false.
+        None => capabilities.cgroup.base = super::cgroup::own_base(),
     }
     if let Some(verified_at) = egress {
         capabilities.egress_filter = EgressFilterReport {
