@@ -75,7 +75,14 @@ impl Fixture {
     /// with the factory policy where the layout expects it. `None` when the
     /// test runs as root (the kernel account is never root).
     pub fn new() -> Option<Self> {
-        let dir = tempfile::tempdir().unwrap();
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    /// [`Fixture::new`] under `base`. Under `/tmp` the factory sandbox
+    /// profiles, which grant `/tmp`, overlap the volume and are refused;
+    /// a test that needs the default profile uses `/var/tmp`.
+    pub fn new_in(base: &Path) -> Option<Self> {
+        let dir = tempfile::tempdir_in(base).unwrap();
         mode(dir.path(), 0o755);
         let me = fs::metadata(dir.path()).unwrap().uid();
         if me == 0 {
