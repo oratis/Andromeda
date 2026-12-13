@@ -359,7 +359,11 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
     - 软件包：在策略白名单内的不需要确认；npm、pip、cargo 的表；apt 可能到下次启动才应用；
     - 模型名照服务商的写法，不写网关生成的 `@<provider>/<model>`，也不借 LISA 的名字前缀选服务商；
     - 救援命令写作 `sudo andromeda rescue`。
-- **放在哪里**：编进二进制（`include_str!`），不放在出厂层。上文 §4.1、00 §3.1、T12 写的是 `integrations/lisa/plugin/system-skills/` → `defaults/lisa-plugin/system-skills/`。两者对 LISA 是一样的：
+- **放在哪里**：一份源文件 `integrations/lisa/skills/andromeda-*/SKILL.md`，产出两份副本（#370）：
+  - **编进二进制**（`include_str!`，`SYSTEM_SKILLS`）：P3 的 `materialize_skills` 从这里写进 `$LISA_HOME/skills/`；
+  - **出厂副本**（镜像暂存为 `/usr/lib/andromeda/defaults/lisa-plugin/system-skills/andromeda-*/SKILL.md`，T12 §4.4）：T08-13 的漂移扫描从这里读期望的系统技能。少了它，扫描会把 P3 刚写的技能当作多余的删掉。
+  - 两份逐字节相同，目录恰为这六个、每个只有一个 `SKILL.md`（`plugin.rs` 的测试与暂存脚本都检查）：多一个文件（哪怕是点文件）都会让每次启动的 P3 与扫描各回退一次漂移。
+  - 两份副本对 LISA 是一样的：
   - 写进 `$LISA_HOME/skills/` 的文件是 `andromeda:andromeda` 的 0755/0644，位于粘滞位 3770 的 `skills/` 下，`lisa` 改不了；
   - 内容随 `andromeda` 二进制一起升级，不需要另外安装文件。
 - **`materialize_skills(lisa_home, owners)`**：写入 `$LISA_HOME/skills/andromeda-<名>/SKILL.md`，属主与权限取路径表（Ring 0：内核所有，目录 0755、文件 0644）。
@@ -430,7 +434,7 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 `sandboxMode` 拒绝 `bash`，文案码 `danger_full_access_session`。等待批准按 F04 §4.1：期限取 `--wait-seconds` 与事项 `expires_at + 5 s` 中较早者；
 长轮询连不上或被重置视为无变化，按 1、2、5 秒退避；批准后原样重发同一个请求体；第二次仍为 `ask` 时只有原因含 `approval_stale` 才继续等，至多两次。
 `prompt` 检查 `GET /v2/health` 的 `stopped.active` 与 `GET /v2/sessions/{id}` 的 `budget`、`usage`。第 5 步（Warden 污点导入）与第 8 步（放行后的钩子侧污点）
-随 T11-8；第 6 步的翻译在 T11-7 之前按 §4.6 最后一行（未知工具 → `ExternalCall{service:"lisa", operation:<工具名>}`）处理，内核没有授权时即拒绝，仍是失败即拒绝。
+随 T11-8；第 6 步的翻译按 §4.6 的表；表里没有的工具按最后一行（`ExternalCall{service:"lisa.<工具名>", operation: Warden 对该名称的类别}`）处理，内核没有授权时即拒绝，仍是失败即拒绝。
 工具名不是合法的 `ItemName` 时本地以 `invalid_tool_name` 拒绝。
 
 现状（T11 client_ref 重试，§12 第 3 条的客户端一侧）：服务端改为**继任会话**而不是重签（T03-8，#208）：到期的 Web 根会话由 `maintain` 关闭，同一 `client_ref` 的下一次 `POST /v2/sessions` 建继任会话，
@@ -507,7 +511,7 @@ Warden 类别取自 `src/warden/classify.ts:68-1223`。
 | `kb_ingest` | `NetworkRequest{host}` | self（出网） | `web` | — | |
 | `takoapi` | `discover` → `NetworkRequest{host:"takoapi.com",port:443}`；其余 → 同上 | read / network | `unknown` | — | 未设 `TAKO_KEY`，实际不可用 |
 | `task` | `Reason` | exec | `unknown`（reference `subagent`） | ✔ | 同时为子代理兜底会话做准备（§4.7） |
-| `github` | `ExternalCall{service:"github", operation: 只读动作 ? "read" : "publish"}` | read / publish | `repository` | ✔ | M1 拒绝（原生 spawn `gh`，F11） |
+| `github` | `ExternalCall{service:"github", operation: Warden 的六个只读动作（`issue_list`、`issue_view`、`pr_view`、`run_list`、`run_view`、`release_list`）? "read" : "publish"}`，未知动作也是 `publish` | read / publish | `repository` | ✔ | M1 拒绝（原生 spawn `gh`，F11） |
 | `pr_status`、`review_diff`、`repo_digest`、`github_link`、`npm_info` | `Execute{program: git/gh/npm, …}`（按工具源码中的固定 argv 重建） | read | `pr_status`、`review_diff{pr}` 为 `repository`；`npm_info` 为 `web` | ✔ | M1 拒绝（F11） |
 | `run_checks`、`redeploy`、`dispatch_agent`、`run_on_plan`、`compare_agents`、`signal_agent` | `Execute{…}`（`redeploy` 另加 `SystemChange{key:"lisa.restart"}`） | exec | — | ✔ | M1 拒绝（F11） |
 | `scheduled_dispatch` | `list` → `Reason`；其余 → `Execute{program: 编码 CLI}` | read / exec | — | ✔ | `add`、`remove` M1 拒绝 |
@@ -520,7 +524,7 @@ Warden 类别取自 `src/warden/classify.ts:68-1223`。
 | `transcribe` | `ReadFile{path}` | read | `file` | — | 未注册 |
 | `mcp__andromeda__*` | 见 T09 §4.5 | write（未知工具） | — | ✔ | |
 | `mcp__<其他>__<t>` | `ExternalCall{service:"mcp.<server>", operation: Warden 对该工具的类别}` | 由名称推断（`classify.ts:842-891`） | `third_party_mcp` | ✔ | |
-| 未知工具 | `ExternalCall{service:"lisa", operation:"<工具名>"}` | write（未知） | `unknown` | 视档位 | 升级检查（§6）要求每个内置工具在本表有行 |
+| 未知工具 | `ExternalCall{service:"lisa.<工具名>", operation: Warden 对该名称的类别}` | 由名称推断，推断不出为 write | `unknown` | 视档位 | 升级检查（§6）要求每个内置工具在本表有行 |
 
 M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12），内核以 `deny_rule` 拒绝并审计；T02 落地前 gate 本地拒绝，文案同 DENIED，代码 `deny_rule: lisa_unconfined_spawn`。
 `tool-map.toml` 是本表的机器可读版本；gate 的翻译函数与一致性测试（§8）都从它生成用例。
@@ -535,7 +539,7 @@ M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12
 简单命令的 `argv[0]` 含 `/` 却不是绝对路径（`./gradlew`、`bin/rails`）时不算简单命令，经 `/bin/bash -lc` 执行（T01 只接受裸名或绝对路径）。
 M1 拒绝的原生 spawn 工具在表里写 `execute_program`（程序名为 `git`、`gh`、`npm` 或占位 `lisa-native-spawn`）：在 M1 里 `pre` 在翻译前就拒绝它们，这些行描述的是 L2 落地、`m1` 改为允许之后的翻译；
 `scheduled_dispatch` 的 `list` 不派生进程，按 `Reason` 放行，只有 `add`/`remove` 在 M1 拒绝；
-第三方 `mcp__<server>__<t>` 的操作名按工具名的动词粗分为 `read`/`write`（与 Warden 的名称推断是否一致**待核实**，T11-14）；`mcp__andromeda__andromeda_exec`
+第三方 `mcp__<server>__<t>` 与表里没有的工具，操作名都是 Warden 对工具名的类别（[`gate/warden.rs`](../../../crates/andromeda-cli/src/gate/warden.rs) 移植 `classify.ts` 的 `nameTokens` 与 `categoryFromName`，词表照抄）：`credential`、`purchase`、`delete`、`send`、`publish`，推断不出时为 `write`。于是 T02 的 `human_only`（`purchase`、`credential`）与授权永不覆盖这两种操作的规则，作用在 Warden 认定的那些调用上（#344 评审）。gate 看不到 MCP 工具的 annotations（钩子只带名称与输入）：没有 `readOnlyHint`，名称像只读的工具也是 `write`（Warden 带着提示可能说 `read`）；没有 `destructiveHint`，Warden 会把 `read`/`write` 改成 `delete` 的地方 gate 说 `write`。后者是 gate 唯一不更严的地方，但 T02 对 `ExternalCall` 的 `delete` 与 `write` 处理相同（都要确认，都不是 `human_only`，授权都可覆盖），判定不变。未知工具的服务名带上工具名（`lisa.<工具名>`），一次授权只覆盖这一个工具。移植与 LISA 自己的分类器对同一份 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 比对（每个词表的每个词至少一个名称），词表本身也与 LISA 构建出的 `classify.js` 比对（§6）；`mcp__andromeda__andromeda_exec`
 按 T09 §4.5.1 的公式生成 `Execute`，只认 T09 §4.5.3 的输入（多余的键、`argv` 与 `command` 同时给或都不给、`timeout_seconds` 不在 1–3600、`network`/`env` 类型不对都拒绝）；
 T09 §4.5.1 封闭列表里的其余 `andromeda` 工具为 `Reason`，不在列表里的 `mcp__andromeda__<名>`（例如用户自配的同名服务器）按第三方工具处理。表里 `hook = true` 的工具集合等于 §4.4.2 的 `minimal` 匹配列表（测试锁定）。
 尚未做的（启用 `full` 档之前必须补上，T11-11）：其余工具按行声明带类型的输入白名单，未知键与类型不符一律拒绝；钩子测试改为解析随仓库提供的 `hooks.minimal.json` 的 matcher（含 `mcp__.+`），检查每个 `hook = false` 的行都匹配不上（#120 合并后）。
@@ -893,6 +897,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 - 失败的检查会说出哪一项不同，参数以 JSON 打印；probe 自己失败时打印它的 stderr；`check.py --update-snapshot` 重写 `bwrap.json`（先改垫片）；probe 用完删除它的临时目录。
   故意删掉一行 `tool-map.toml`、加一行注册表里没有的工具、改动一处快照，都已核对确实失败。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
+- **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件；probe 还从 LISA 构建出的 `classify.js` 读出 `*_WORDS` 词表，`check.py` 与移植里抄的词表逐个比对。所以 LISA 改了词表，两边要一起改。
 - **还没做**：钩子格式与插件布局的黑盒测试、MCP 握手（T09）、G-E2 一致性测试、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查。
 
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3

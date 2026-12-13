@@ -175,7 +175,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 |---|---|---|---|---|
 | `harness` | 全部能力覆盖：生成一个内容等于第 1 代（出厂层、覆盖为空）的新代际，LISA 域的受跟踪文件随之对齐 | 密钥、审计、代际历史、LISA 的记忆、SOUL 与会话、工作区 | 在线（`POST /v2/generations/rollback {"to": 1}`）或直接模式 | `[y/N]` |
 | `lisa` | `lisa/` 下除受跟踪配置外的一切：记忆、SOUL、会话、任务、LISA 自己的 Warden 状态；下次启动时按当前代际重新对齐受跟踪文件 | 密钥、审计、代际、Andromeda 域、工作区 | 只限直接模式 | 输入 `lisa` |
-| `all` | `generations/`、`harness.d/`、`harness`、`lisa/`、`cache/`、`logs/`；`kernel/` 下除 `audit/` 与 `.lock` 外的全部（密钥、内核签名密钥、已登记设备、会话、任务、待确认事项、变更、日程状态、用量、软件包重放记录、迁移暂存与备份、停止标志、安全模式标记、启动计数）；`workspace/`，除非 `--keep-workspace` | 审计（`rescue` 从不删除审计）、`VERSION` | 只限直接模式 | 输入 `factory-reset` |
+| `all` | `generations/`、`harness.d/`、`harness`、`lisa/`、`cache/`、`logs/`（`logs/rescue.log` 除外）；`kernel/` 下除 `audit/` 与 `.lock` 外的全部（密钥、内核签名密钥、已登记设备、会话、任务、待确认事项、变更、日程状态、用量、软件包重放记录、迁移暂存与备份、停止标志、安全模式标记、启动计数）；`workspace/`，除非 `--keep-workspace` | 审计（`rescue` 从不删除审计）、`VERSION`、`logs/rescue.log`（审计拒绝写入时 rescue 自己的记录） | 只限直接模式 | 输入 `factory-reset` |
 
 `--keep-workspace` 只对 `all` 有意义，与其他级别同用时忽略并提示。每个级别开始前追加 `rescue.invoked`（`data.args` 列出将删除的顶层路径）；删除都是幂等的，中断后重跑同一命令即可完成。
 `all` 之后的第一次启动等同首次启动：生成新的内核签名密钥、第 1 代、空的 `lisa/`，审计链在原链之后继续。
@@ -312,6 +312,9 @@ v <  CURRENT → 预检：可用空间 ≥ 2 × 待迁移数据量，否则 insu
 | 3 | 要求输入 `restore` 确认；追加审计 `rescue.invoked`（`action = "restore_backup"`，带当前 `VERSION` 与 `NAME`） | 审计写不进去：不执行（`--without-audit` 见 T10） |
 | 4 | 从高到低逐级撤销：journal 记 `{from,to,phase:"undo"}` → 清单里迁移新建的文件移到 `migrations/undone/<to>-<UTC 时间>/` → 被替换的原文件从 `backup/<from>/` `rename` 回原位 → 原子写 `VERSION = from` | 中断后重跑同一命令：journal 记着进度，每个 `rename` 都幂等 |
 | 5 | 打印下一步：应当用支持该 schema 的镜像启动；“用更新的镜像启动会再次迁移” | — |
+
+现状偏差（T10-17，#326）：T03 的 `restore_backup` 在一次调用里先校验再撤销，没有只校验的入口，所以 v0.2 的 `rescue restore-backup` 在第 3 步（确认与 `rescue.invoked`）之后才做第 2 步的校验；
+被拒时什么都不改，但审计里已有一条 `rescue.invoked`。T03 提供只校验的入口后改回上表的顺序（T03 §9 第 7 条）。
 
 审计与 `lisa/` 不参与撤销：迁移不改写审计（§3.6），也不碰 LISA 域。局限要写清楚：迁移之后由新版本**新写入**、旧版本不认识的数据（例如新格式的会话记录）不在清单里，
 撤销后由旧版本按各模块的损坏规则处理（T03 §4.3.4：会话日志损坏即关闭并保留证据）。所以撤销应在发现问题后尽快做。
