@@ -68,32 +68,98 @@ impl fmt::Display for Digest {
     }
 }
 
-/// The digest of the directory trees `roots` (each with a label, such as a
-/// domain): every regular file's label, relative path, mode bits and content
-/// digest, and every symlink's target, sorted by path, so the result does
-/// not depend on the order the file system lists them in. A root that does
-/// not exist counts as empty, so a development layout without a factory
-/// layer still has a stable digest.
+/// A listing of labelled directory trees (each label a domain): one line
+/// per regular file (label, relative path, mode bits, content digest) and
+/// per symlink (its target), sorted, so it does not depend on the order the
+/// file system lists them in. A root that does not exist counts as empty,
+/// so a development layout without a factory layer still has a stable
+/// listing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TreeIndex(Vec<String>);
+
+impl TreeIndex {
+    /// List `roots`.
+    ///
+    /// # Errors
+    /// A tree cannot be read, or holds something other than directories,
+    /// regular files and symlinks.
+    pub fn of(roots: &[(&str, &Path)]) -> io::Result<Self> {
+        let mut lines = Vec::new();
+        for (label, root) in roots {
+            match fs::symlink_metadata(root) {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+                Ok(_) => walk(label, root, Path::new(""), &mut lines)?,
+            }
+        }
+        lines.sort();
+        Ok(Self(lines))
+    }
+
+    /// The digest of the listing: the factory layer's identity.
+    #[must_use]
+    pub fn digest(&self) -> Digest {
+        let mut hasher = Sha256::new();
+        for line in &self.0 {
+            hasher.update(line.as_bytes());
+            hasher.update(b"\n");
+        }
+        Digest(hex::encode(&hasher.finalize()))
+    }
+
+    /// `(label, path)` of every entry whose kind, mode, content or target
+    /// differs between `self` and `other`, or that only one of them has.
+    #[must_use]
+    pub fn changed(&self, other: &Self) -> std::collections::BTreeSet<(String, String)> {
+        let a = self.keyed();
+        let b = other.keyed();
+        a.keys()
+            .chain(b.keys())
+            .filter(|k| a.get(*k) != b.get(*k))
+            .cloned()
+            .collect()
+    }
+
+    /// `(label, path)` of every file and symlink in the listing.
+    #[must_use]
+    pub fn paths(&self) -> std::collections::BTreeSet<(String, String)> {
+        self.keyed().into_keys().collect()
+    }
+
+    /// Whether `(label, path)` is a file or symlink in the listing.
+    #[must_use]
+    pub fn contains(&self, label: &str, path: &str) -> bool {
+        self.keyed()
+            .contains_key(&(label.to_owned(), path.to_owned()))
+    }
+
+    fn keyed(&self) -> std::collections::BTreeMap<(String, String), String> {
+        self.0
+            .iter()
+            .filter_map(|line| {
+                let mut parts = line.splitn(4, '\t');
+                let (label, kind, path, rest) = (
+                    parts.next()?,
+                    parts.next()?,
+                    parts.next()?,
+                    parts.next().unwrap_or(""),
+                );
+                Some((
+                    (label.to_owned(), path.to_owned()),
+                    format!("{kind}\t{rest}"),
+                ))
+            })
+            .collect()
+    }
+}
+
+/// The digest of the directory trees `roots`: [`TreeIndex::digest`].
 ///
 /// # Errors
-/// A tree cannot be read, or holds something other than directories,
-/// regular files and symlinks.
+/// As [`TreeIndex::of`].
 pub fn tree_digest(roots: &[(&str, &Path)]) -> io::Result<Digest> {
-    let mut lines = Vec::new();
-    for (label, root) in roots {
-        match fs::symlink_metadata(root) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-            Ok(_) => walk(label, root, Path::new(""), &mut lines)?,
-        }
-    }
-    lines.sort();
-    let mut hasher = Sha256::new();
-    for line in &lines {
-        hasher.update(line.as_bytes());
-        hasher.update(b"\n");
-    }
-    Ok(Digest(hex::encode(&hasher.finalize())))
+    Ok(TreeIndex::of(roots)?.digest())
 }
 
 fn walk(label: &str, root: &Path, rel: &Path, out: &mut Vec<String>) -> io::Result<()> {

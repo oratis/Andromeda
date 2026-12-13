@@ -6,14 +6,16 @@ name: Release
 # permissions: it pushes the images by digest, signs them and SHA256SUMS with
 # Sigstore keyless signing (decision Q9: cosign with GitHub's OIDC token, no
 # long-lived key), attests build provenance, and creates the GitHub release.
+# The source packages of the images' Debian packages (GPL) are pushed and
+# signed with the images and tagged before them (T12 §4.13, T12-14).
 #
 # Manual runs and pull requests that change this pipeline are dry runs: the
 # same builds and checks, nothing pushed, signed or released.
 #
 # Not built yet, each with the task that adds it (T17 §4.8.5): the gui image
-# (T12-9), the GPL source artifact (T12-14), VM images (T12-10..13, T17-11),
-# the DMG (T14), FreeBSD (T15), the APK (T16), acceptance on both
-# architectures (T17-8, T17-15).
+# (T12-9), VM images and their sources (T12-10..13, T17-11), the DMG (T14),
+# FreeBSD (T15), the APK (T16), acceptance on both architectures (T17-8,
+# T17-15).
 #
 # Every action, first-party ones included, is pinned to a full commit SHA:
 # the release job can sign as this repository.
@@ -28,6 +30,7 @@ on:
       - tests/ci/release_notes.py
       - tests/ci/oci_archive.py
       - tests/ci/install-release-tools.sh
+      - images/linux/scripts/sources.py
   workflow_dispatch:
 
 concurrency:
@@ -68,15 +71,6 @@ jobs:
           else
             python3 tests/ci/release_tag.py --dry-run | tee -a "$GITHUB_OUTPUT"
           fi
-      # GPL sources (coordinator, 2026-12-06; T12 §9 #5): a final release
-      # carries the sources artifact of the image's Debian packages, which
-      # this workflow does not build until T12-14 lands. Refused here,
-      # before anything is built; the release job checks the artifact again.
-      - name: A final release needs its GPL sources (not built before T12-14)
-        if: steps.tag.outputs.prerelease == 'false'
-        run: |
-          echo "::error::$GITHUB_REF_NAME is a final release, which must carry the GPL sources artifact of its image; this workflow builds it only once T12-14 lands. Tag a pre-release (vX.Y.Z-rc.N) instead."
-          exit 1
       # Anyone who may push a v* tag could otherwise publish, with the
       # release identity, a release.yml of any commit, its checks removed
       # (#260 review). A tag ruleset limits who may push v* tags (T17 §5);
@@ -224,6 +218,14 @@ jobs:
           profile: ${{ matrix.profile }}
           arch: ${{ matrix.arch }}
           test-prefix: ${{ env.ANDROMEDA_TEST_PREFIX }}
+      # The Debian package database, for the sources job (T12 §4.13).
+      - name: The image's Debian package list
+        run: |
+          mkdir -p out/dpkg
+          container=$(docker create "$IMAGE")
+          docker cp "$container:/var/lib/dpkg/status" - | tar -xO > "out/dpkg/$PROFILE-$ARCH.status"
+          docker rm "$container" > /dev/null
+          cp "out/image/andromeda-$PROFILE-$ARCH.digest" "out/dpkg/$PROFILE-$ARCH.digest"
       - name: The SBOM as a release file
         working-directory: out/release
         run: |
@@ -243,6 +245,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dpkg-${{ matrix.profile }}-${{ matrix.arch }}
+          path: out/dpkg/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: evidence-${{ matrix.profile }}-${{ matrix.arch }}
@@ -251,9 +259,48 @@ jobs:
             out/sbom/
           if-no-files-found: warn
 
+  sources:
+    # GPL sources (T12 §4.13; coordinator, 2026-12-06): the source packages
+    # of every Debian package in the images, at their exact versions as
+    # snapshot.debian.org lists them, with a manifest of the image digests.
+    # Read-only: the release job pushes and signs what this job hands over.
+    # No cache, as for the images (T17 §4.8.5).
+    needs: images
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dpkg-*
+          path: out/dpkg
+          merge-multiple: true
+      - name: Fetch the source packages
+        run: |
+          args=()
+          for status in out/dpkg/*.status; do
+            name=$(basename "$status" .status)
+            label="${name%-*}/${name##*-}"
+            args+=(--status "$label=$status" --image "$label=$(cat "out/dpkg/$name.digest")")
+          done
+          python3 images/linux/scripts/sources.py collect "${args[@]}" --revision "$GITHUB_SHA" --out out/sources
+          sha256sum out/sources/sources.tar out/sources/manifest.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sources
+          path: |
+            out/sources/sources.tar
+            out/sources/manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Publish (push, sign, attest, release)
-    needs: [precheck, cli, images]
+    needs: [precheck, cli, images, sources]
     # Only a pushed v* tag of this repository publishes. Manual runs and pull
     # requests stop after the builds.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'oratis/Andromeda'
@@ -302,6 +349,10 @@ jobs:
           pattern: image-*
           path: images
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sources
+          path: sources
       # The build jobs run code this job does not trust: only the files they
       # are to hand over, by name, before any of them is read (#260 review).
       - name: Check what the build jobs handed over
@@ -318,7 +369,17 @@ jobs:
               python3 tests/ci/oci_archive.py describe "$base.oci.tar" --expect-digest "$(cat "$base.digest")" > /dev/null
             done
           done
-          ls -l assets images
+          # The sources (T12 §4.13) are of exactly these images and this
+          # commit, checked here, before anything is pushed (#267 review).
+          expect=()
+          for profile in $PROFILES; do
+            for arch in amd64 arm64; do
+              expect+=(--image "$profile/$arch=$(cat "images/andromeda-$profile-$arch.digest")")
+            done
+          done
+          python3 images/linux/scripts/sources.py annotations sources/manifest.json "${expect[@]}" \
+            --revision "$GITHUB_SHA" --epoch "$(git log -1 --format=%ct HEAD)" > "$RUNNER_TEMP/annotations.json"
+          ls -l assets images sources
       - name: Install cosign and oras (pinned versions, checksums verified)
         run: |
           tests/ci/install-release-tools.sh "$RUNNER_TEMP/tools"
@@ -327,12 +388,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      # Sources first (T12 §4.13; #267 review): pushed by digest before any
+      # image, so no image of this release is pullable without them. Signed
+      # with the images, tagged before them. The digest is of the manifest
+      # built here from the annotations checked above, so what is pushed is
+      # bound to these images and this commit.
+      - name: Push the GPL sources by digest
+        working-directory: sources
+        run: |
+          layout="$RUNNER_TEMP/sources-layout"
+          digest=$(oras push --oci-layout "$layout:sources" --artifact-type application/vnd.oratis.andromeda.sources.v1+tar \
+            --annotation-file "$RUNNER_TEMP/annotations.json" --format go-template='{{.digest}}' \
+            sources.tar:application/vnd.oratis.andromeda.sources.layer.v1.tar \
+            manifest.json:application/vnd.oratis.andromeda.sources.manifest.v1+json)
+          oras cp --from-oci-layout "$layout@$digest" "$REPOSITORY"
+          oras manifest fetch --descriptor "$REPOSITORY@$digest" > /dev/null
+          jq -n --arg ref "$REPOSITORY:$VERSION-sources" --arg digest "$digest" '{ref: $ref, digest: $digest}' \
+            | tee "$RUNNER_TEMP/sources.json"
       # GPL sources (coordinator, 2026-12-06): a final release needs them
-      # published before anything of it is: checked ahead of the first push,
-      # so a final tag without sources leaves nothing pullable, signed or in
-      # the transparency log (#260 review). The record is the job's own
-      # ($RUNNER_TEMP), never a file a commit could carry. Nothing writes it
-      # before T12-14, and precheck refuses final tags until then.
+      # published before anything else of it is (#260 review). The record is
+      # the job's own ($RUNNER_TEMP), never a file a commit could carry.
       - name: A final release carries its published GPL sources
         if: env.PRERELEASE != 'true'
         run: |
@@ -371,11 +446,12 @@ jobs:
               --args "${tags[@]}" > "out/image-$profile.json"
           done
           jq -s add out/image-*.json | tee out/images.json
-      - name: Sign the images (the index and each platform image)
+      - name: Sign the images (the index and each platform image) and the sources
         run: |
           for profile in $PROFILES; do
             cosign sign --yes --recursive "$REPOSITORY@$(jq -r --arg p "$profile" '.[$p].index' out/images.json)"
           done
+          cosign sign --yes "$REPOSITORY@$(jq -r .digest "$RUNNER_TEMP/sources.json")"
       - name: Attach each platform image's SBOM as a signed attestation
         run: |
           for profile in $PROFILES; do
@@ -396,10 +472,8 @@ jobs:
           subject-checksums: assets/SHA256SUMS
       - name: Release notes
         run: |
-          sources=()
-          if [[ -s $RUNNER_TEMP/sources.json ]]; then sources=(--sources "$RUNNER_TEMP/sources.json"); fi
           python3 tests/ci/release_notes.py render --tag "$TAG" --prerelease "$PRERELEASE" \
-            --sums assets/SHA256SUMS --images out/images.json "${sources[@]}" > out/notes.md
+            --sums assets/SHA256SUMS --images out/images.json --sources "$RUNNER_TEMP/sources.json" > out/notes.md
           cat out/notes.md >> "$GITHUB_STEP_SUMMARY"
       - name: Run the notes' verification commands before anything is tagged or released
         working-directory: assets
@@ -408,8 +482,9 @@ jobs:
         run: |
           python3 ../tests/ci/release_notes.py script ../out/notes.md --sums SHA256SUMS > "$RUNNER_TEMP/verify.sh"
           bash "$RUNNER_TEMP/verify.sh"
-      - name: Tag the images
+      - name: Tag the sources, then the images
         run: |
+          oras tag "$REPOSITORY@$(jq -r .digest "$RUNNER_TEMP/sources.json")" "$VERSION-sources"
           for profile in $PROFILES; do
             mapfile -t tags < <(jq -r --arg p "$profile" '.[$p].tags[]' out/images.json)
             oras tag "$REPOSITORY@$(jq -r --arg p "$profile" '.[$p].index' out/images.json)" "${tags[@]}"

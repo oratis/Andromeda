@@ -40,6 +40,7 @@ A 级的顺序是硬约束：① 接入刷新自动化 → ② 证明它确实�
 | CI 工具（cargo-audit、cargo-deny、syft；发布用的 cosign、oras） | workflow 里的版本字符串；syft 在 `tests/ci/install-syft.sh`，cosign 与 oras 在 `tests/ci/install-release-tools.sh`，各带每平台的 sha256 | A | 精确版本 + 校验和 | Renovate 的 regex manager（装上后）；校验和随版本手工更新，不一致时脚本在下载之前停下 | 已固定 |
 | 镜像构建工具（cargo-auditable；T12-6 起还有 cargo-about） | `images/linux/Containerfile` 里 `cargo install --locked <名>@x.y.z` 的版本 | A | 精确版本，`--locked` 用工具自带的 lock | Renovate 的同一个 regex manager（装上后，#185） | 已固定 |
 | runner 上的 qemu、ovmf、systemd-repart | VM 任务的 `apt-get install` | C | 记录 | 每次 VM 任务把版本写进证据 | M3 随 `images.yml` 的 `vm` 任务实现 |
+| 镜像里 Debian 包的源码包（T12-14） | 构建时从镜像的 dpkg 数据库读出的精确版本 | B | 精确版本；每个文件核对 snapshot.debian.org 列出的 SHA-1 与 `.dsc` 的 SHA-256、大小 | 随镜像：`images.yml` 每次运行、`release.yml` 每个标签 | 文件先从 deb.debian.org 的池取，再退回 snapshot.debian.org；信任根是 TLS 下 snapshot 给出的 SHA-1（`.dsc`）与 `.dsc` 里的 SHA-256（其余文件）。产物是 OCI 制品 `:sha-<短号>-sources`、`:<版本>-sources`（发布时签名），见 T12 §4.13 |
 | 发布物 | ghcr、GitHub Releases | D | 签名 | T17 §4.10 | Sigstore 无密钥签名（Q9，仓库所有者 2026-12-06），证书身份固定为 `release.yml` 的 `v*` 标签：`release.yml`（T17-14）签镜像、`SHA256SUMS` 并生成构建来源证明，发布说明给出验证命令，打标签之前在 job 里跑一遍 |
 
 ## 刷新自动化
