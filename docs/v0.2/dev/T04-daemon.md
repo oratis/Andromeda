@@ -448,7 +448,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
   全部监听口共用 `limits.max_connections`（默认 256，§4.13）个连接，每个对端 UID 最多占其中四分之一（至少 1），超出的连接一接受就关闭；
   所以任何一个本地账户都占不满 0666 的控制口，operator 与 LISA 总有名额。一个连接 30 秒内两个方向都没有字节即关闭
   （[`listen.rs`](../../../crates/andromeda-daemon/src/listen.rs) 的 `ConnLimits` 与 `LimitedListener`）。这个超时也会切断一个 30 秒内不读不写的正在处理的请求
-  （hyper 在处理期间仍读连接以发现客户端挂断），而对方从不读取导致阻塞的写不会超时；等待确认之类的慢端点与长轮询、流式端点落地时都需要豁免。`GET /v2/health` 按 F06 §3.2 的键给出，本版填不了的（`build`、`image`、`posture`、`generation`、`approvals`、`disk` 等）为 `null`。
+  （hyper 在处理期间仍读连接以发现客户端挂断），而对方从不读取导致阻塞的写不会超时；等待确认之类的慢端点与长轮询、流式端点落地时都需要豁免。`GET /v2/health` 按 F06 §3.2 的键给出，本版填不了的（`build`、`image`、`posture`、`approvals`、`disk` 等）为 `null`（`generation` 见 T04-16 的现状）。
   绑定成功后删除 `logs/startup-failure.json`。
 - **失败**：取得 `kernel/.lock` 之后的失败写 `logs/startup-failure.json`（F07 §3.5 的形状，0600，尽力而为），写完才释放锁（同一打开文件的第二个句柄）。第 1、2 步与锁本身的失败只打到 stderr、不碰状态卷：
   以 root 或别的账户误启动不会在卷上留下内核账户无法替换的文件，第二个实例也不会覆盖正在运行的实例的记录。`daemon.started` 之后的失败（第 8、9、10、12 步）
@@ -722,6 +722,17 @@ Stopped ──start──► Starting ──ready──► Ready
   紧急停止的恢复看的是当时的标记（它拉住的全部服务），不是启动时的副本。**还没接上的**：`services restart` 端点与待处理列表随 Track C 的 `/v2/services` 与控制台。
   调度器暂停已随 T04-9 第二部分接上：安全模式生效（`safe_mode.health().active`）时到期的运行被跳过，见 §4.7。
 
+**现状（T04-16，v0.2.0 的发布阻塞项）：运行中的“要人处理”，验证失败的当前代际**（协调方作为 F06 的 owner 批准，2026-12-13）：
+`GET /v2/health` 的 `generation` 为 `{current, good, current_tainted, current_verified}`（F06 §3.2，[`health_generation.rs`](../../../crates/andromeda-daemon/src/health_generation.rs)）。
+
+- `current_verified == false` 时 `status` 为 `degraded`（顺序仍是 `stopped`、`audit_unwritable`、`safe_mode`、`degraded`），另一个代际成为当前代际时随之消失；`null`（还没记录验证结果）不降级。
+  不写安全模式标记，也不自动回滚（§4.6）：由人回滚或批准修正；漂移扫描在此期间也不收编（`drift::adoption_held`，见 T04-11 的“收编的闸门”）。
+- 不论当前代际的来源（变更、回滚、出厂更新）都看它记录的验证结果：回滚自己的验证失败（`settle` 经同一个 `verify()` 记下）同样降级。
+  在验证失败的代际（任何来源）上面做的漂移收编不验证任何东西，被盖住的失败仍生效，所以也报 `false`（`drift::failed_in_force`，#385 评审）。
+- 对象从存储读，至多每 2 秒一次（`GENERATION_TTL`；同一个代际上后来记下的验证结果在这之后显示），内核报的代际变了（`BootContext::set_generation`：激活、回滚、收编）时立即重读；读不了时为 `null`，不报错。
+- 测试 `tests/boot.rs` 的 `health_status_degrades_only_for_a_failed_verification`、`health_reports_the_generation_and_whether_it_verified`、`health_answers_without_the_generation_store`、
+  `any_failed_current_generation_degrades_whatever_its_source`、`the_generation_object_is_reread_after_its_ttl`，golden 为 `tests/golden/health_generation.json`。
+
 #### 代际激活后的重载
 
 T08 在激活新代际后给出一份“受影响部件”清单，监督器据此动作：
@@ -812,11 +823,12 @@ T08 §4.9 的守护进程一侧与 T11 §4.2.4 的 P2–P4，在 [`drift.rs`](..
   - 出厂的系统技能缺失（T08-13 在 #376 之后答 `system_skills_missing`，什么都不删）：同样 `Fatal`（`drift_unreverted`）并升级。
   - 有应用日志没确认（`recovery_pending`，某次应用正在进行）：等待（`Unavailable`），不计入崩溃窗口。存储的其他错误算一次失败（`Refused`）。
   - 扫描跑不了时怎么办由 `drift::scan_failure(code, before_lisa)` 一处决定（`ScanFailure::{Wait, Escalate, Retry}`），P4 与定时扫描都用它（测试 `a_scan_that_cannot_run_is_waited_for_escalated_or_retried`）。
-  - **收编的闸门**（#372 复审阻塞 1）：“漂移能不能收编进当前代际”只由 `drift::adoption_held` 一处回答。验证失败的变更在生效（它本身是当前代际，或在它上面只有漂移收编的代际，`failed_in_force`）时不收编：
-    收编出的代际（来源 `Drift`）会把它盖住，之后的启动就不会再回滚它（#345 的 `failed_current` 只认 `Source::Change`）。它保持当前，等人回滚或批准修正：守护进程运行中不自动回滚（§4.6），health 上的显示随协调方的后续工作（`generation.current_verified`）。
+  - **收编的闸门**（#372 复审阻塞 1）：“漂移能不能收编进当前代际”只由 `drift::adoption_held` 一处回答。验证失败的代际在生效（它本身是当前代际，或在它上面只有漂移收编的代际，`failed_in_force`）时不收编，
+    不论它的来源（变更、回滚、出厂更新、首代，或记下了失败验证的漂移代际；#385 评审）：收编出的代际（来源 `Drift`）会把它盖住，之后的启动就不会再回滚它（#345 的 `failed_current` 只认 `Source::Change`）。
+    它保持当前，等人回滚或批准修正：守护进程运行中不自动回滚（§4.6）；health 显示为 `generation.current_verified: false`、`status: degraded`（T04-16）。
     还原照做。被扣住的技能正文审计 `drift.reverted{held: "adoption", code: "current_unverified", generation, paths}`，只在扣住开始或原因变化时写一次，不是每次扫描都写；扣住不算升级。
     还原有失败的那一轮也不收编（P4 那一轮直接拒绝启动；定时扫描先看失败）。Track B 计划在启动时验证从没验证过的当前代际（`verify: None`），那时收编多半也要等它，只需在 `adoption_held` 里加一行。
-    测试 `p4_never_adopts_over_a_failed_change`、`a_pass_never_adopts_over_a_failed_change_and_records_the_hold_once`、`a_pass_never_adopts_in_a_round_where_a_revert_failed`。
+    测试 `p4_never_adopts_over_a_failed_change`、`p4_never_adopts_over_a_failed_rollback_or_factory_update`、`a_pass_never_adopts_over_a_failed_change_and_records_the_hold_once`、`a_pass_never_adopts_in_a_round_where_a_revert_failed`。
   - **收编之后内核报的代际**（#372 复审阻塞 2）：收编确认之后调用 `BootContext::set_generation(收编出的代际, None)`（规则不变：只有技能正文变了）。
     否则 T08-5 要求变更以存储的当前代际为基，而 `KernelJudge` 与策略比的是内核上下文里的代际，收编之后所有变更都以 `generation_conflict` 失败，直到重启（`a_change_after_an_adoption_is_not_a_generation_conflict`）。
   - 测试：`p4_reverts_protected_drift_proposes_it_and_adopts_skill_text_tainted`、`p4_never_starts_lisa_over_drift_it_cannot_revert`、`a_scan_that_stays_truncated_refuses_lisa_and_escalates`、
