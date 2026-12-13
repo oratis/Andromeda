@@ -240,10 +240,12 @@ async fn other_tracks_ports_fail_and_say_what_is_missing() {
         answers.run(Check::ModelRoute, limit).await,
         missing::GATEWAY,
     );
-    not_wired(
-        answers.run(Check::ToolSelftest("t".into()), limit).await,
-        missing::SELFTEST,
-    );
+    // No executor in these parts: the selftest cannot run, and says so.
+    let selftest = answers
+        .run(Check::ToolSelftest("t".into()), limit)
+        .await
+        .unwrap_err();
+    assert!(selftest.contains("no executor"), "{selftest}");
     not_wired(
         answers.run(Check::PackagesPresent(vec![]), limit).await,
         missing::PACKAGES,
