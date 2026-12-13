@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use andromeda_core::paths::{InstallLayout, Paths};
 use andromeda_harness::store::{Digest, GenerationStore};
-use andromeda_runtime::audit_offline::{OfflineAudit, VolumeLock};
+use andromeda_runtime::audit_offline::{LockError, OfflineAudit, VolumeLock};
 use andromeda_runtime::chain::{ChainStart, ChainedLog};
 use andromeda_runtime::usage::valid_line;
 use andromeda_runtime::{AuditEvent, AuditSettings};
@@ -45,6 +45,30 @@ fn needs_root() -> bool {
     );
     eprintln!("skipped: needs root");
     false
+}
+
+/// `take`, waiting out only a hold naming this process (#376's race, as
+/// rescue's tests meet it): another test here spawns `mount`, and a child
+/// forked just after this process dropped its last hold keeps a copy of
+/// the descriptor, and with it the flock, until its exec closes it. Any
+/// other holder fails at once.
+fn locked<T>(take: impl Fn() -> Result<T, StateError>) -> T {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match take() {
+            Ok(held) => return held,
+            Err(StateError::Lock(LockError::Held {
+                holder: Some(pid), ..
+            })) if pid == std::process::id() && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+fn take(paths: &Paths) -> VolumeLock {
+    locked(|| VolumeLock::take(paths).map_err(StateError::from))
 }
 
 /// `name`'s uid and primary gid from `/etc/passwd`.
@@ -173,7 +197,7 @@ fn volume(a: &Accounts, used: bool) -> Vol {
     }
     // The kernel account's own stores, written as it (the lock dropped
     // to it, as andromedad and rescue work).
-    let lock = VolumeLock::take(p).unwrap();
+    let lock = take(p);
     let usage = p.usage_dir().join("2026-12-13.jsonl");
     let generations = p.generations_dir();
     lock.as_owner(|| {
@@ -226,7 +250,7 @@ fn options() -> (ExportOptions, ImportOptions) {
 
 fn exported(a: &Accounts) -> Vec<u8> {
     let source = volume(a, true);
-    let lock = VolumeLock::take(&source.paths).unwrap();
+    let lock = take(&source.paths);
     let mut archive = Vec::new();
     export(&lock, a, &options().0, &mut archive).unwrap();
     archive
@@ -235,7 +259,7 @@ fn exported(a: &Accounts) -> Vec<u8> {
 /// Import `archive` into `target` as root; returns whether the lock and
 /// `kernel/` were made.
 fn imported(a: &Accounts, target: &Vol, archive: &[u8]) -> (bool, String) {
-    let (lock, created) = import::lock_volume(&target.paths, a).unwrap();
+    let (lock, created) = locked(|| import::lock_volume(&target.paths, a));
     import::check_target(&lock).unwrap();
     let staged = import::stage(&lock, a, &mut &archive[..], &options().1).unwrap();
     let id = staged.info.export_id.to_string();
@@ -355,7 +379,7 @@ fn an_import_into_a_never_started_volume_gives_each_file_its_account() {
     );
     assert_owners(&a, p, &id);
     // The daemon (the kernel account) can take the lock the import made.
-    drop(VolumeLock::take(p).unwrap());
+    drop(take(p));
     let _ = &target.dir;
 }
 
@@ -409,7 +433,7 @@ impl Drop for Mounted {
 /// Staged on `target`, then going live: the refusal, with nothing recorded
 /// and nothing staged left.
 fn refused_before_going_live(a: &Accounts, target: &Vol, archive: &[u8]) -> StateError {
-    let (lock, _) = import::lock_volume(&target.paths, a).unwrap();
+    let (lock, _) = locked(|| import::lock_volume(&target.paths, a));
     import::check_target(&lock).unwrap();
     let staged = import::stage(&lock, a, &mut &archive[..], &options().1).unwrap();
     let error = import::go_live(&lock, a, staged, &options().1).unwrap_err();
