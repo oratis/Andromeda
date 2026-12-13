@@ -1601,7 +1601,7 @@ mod tests {
         for part in [
             "in safe mode (because of lisa)",
             "from generation 17 to generation 15 needs a person: proposed by the operator",
-            "`andromeda gen rollback --to 15`",
+            "`andromeda gen rollback 15`",
             "`sudo andromeda rescue rollback --to 15`",
             "`andromeda services restart lisa`",
         ] {

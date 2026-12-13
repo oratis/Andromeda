@@ -175,8 +175,8 @@
 [Exec::Ended] the executor lost its sandbox helper; the command's outcome is unknown
 [Exec::Ended] the command ended: rebooted (SIGTERM)
 [Exec::Ended] the command was killed by a signal
-[Doctor::SafeModeNeedsPerson] in safe mode (because of lisa): going back from generation 17 to generation 15 needs a person: generation 17 was proposed by the operator. Online: `andromeda gen rollback --to 15`; with andromedad stopped: `sudo andromeda rescue rollback --to 15`, then `sudo andromeda rescue clear-safe-mode`, then start andromedad; to retry the current generation: `andromeda services restart lisa`
-[Doctor::SafeModeNeedsPerson] in safe mode: going back from generation ? to generation ? needs a person. Online: `andromeda gen rollback --to ?`; with andromedad stopped: `sudo andromeda rescue rollback --to ?`, then `sudo andromeda rescue clear-safe-mode`, then start andromedad; to retry the current generation: `andromeda services restart its service`
+[Doctor::SafeModeNeedsPerson] in safe mode (because of lisa): going back from generation 17 to generation 15 needs a person: generation 17 was proposed by the operator. Online: `andromeda gen rollback 15`; with andromedad stopped: `sudo andromeda rescue rollback --to 15`, then `sudo andromeda rescue clear-safe-mode`, then start andromedad; to retry the current generation: `andromeda services restart lisa`
+[Doctor::SafeModeNeedsPerson] in safe mode: going back from generation ? to generation ? needs a person. Online: `andromeda gen rollback ?`; with andromedad stopped: `sudo andromeda rescue rollback --to ?`, then `sudo andromeda rescue clear-safe-mode`, then start andromedad; to retry the current generation: `andromeda services restart its service`
 [Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · state volume schema 1 · profile cli
 [Doctor::Header] Andromeda 9.9.9 · andromedad (version not reported) · API v2
 [Doctor::HeaderOffline] Andromeda 9.9.9 · andromedad is not reachable

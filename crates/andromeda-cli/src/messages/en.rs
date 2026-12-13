@@ -1024,7 +1024,7 @@ fn doctor(message: &DoctorMsg) -> String {
             let held = service.as_deref().unwrap_or("its service");
             format!(
                 "in safe mode{}: going back from generation {} to generation {} needs a \
-                 person{}. Online: `andromeda gen rollback --to {to}`; with andromedad stopped: \
+                 person{}. Online: `andromeda gen rollback {to}`; with andromedad stopped: \
                  `sudo andromeda rescue rollback --to {to}`, then `sudo andromeda rescue \
                  clear-safe-mode`, then start andromedad; to retry the current generation: \
                  `andromeda services restart {held}`",

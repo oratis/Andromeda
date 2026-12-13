@@ -903,7 +903,7 @@ fn doctor(message: &DoctorMsg) -> String {
             let number = |n: &Option<u64>| n.map_or_else(|| "?".to_owned(), |n| n.to_string());
             let held = service.as_deref().unwrap_or("它扣住的服务");
             format!(
-                "处于安全模式{}：从第 {} 代回到第 {} 代需要人来决定{}。在线：`andromeda gen rollback --to {to}`；\
+                "处于安全模式{}：从第 {} 代回到第 {} 代需要人来决定{}。在线：`andromeda gen rollback {to}`；\
                  停掉 andromedad 时：`sudo andromeda rescue rollback --to {to}`，再 `sudo andromeda rescue clear-safe-mode`，\
                  然后启动 andromedad；要在当前代际上重试：`andromeda services restart {held}`",
                 service

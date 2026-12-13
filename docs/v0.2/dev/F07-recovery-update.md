@@ -60,7 +60,7 @@
 | 方式 | 命令 | 标记何时删除 |
 |---|---|---|
 | 在线重试 | `andromeda services restart lisa` | 内核收到请求即删除并拉起；再次崩溃循环会重新写入 |
-| 在线回滚 | `andromeda gen rollback --last-good` 或 `--to <N>` | 新代际验证通过（`lisa.health`）后删除 |
+| 在线回滚 | `andromeda gen rollback --last-good` 或 `andromeda gen rollback <N>` | 新代际验证通过（`lisa.health`）后删除 |
 | 直接模式 | `sudo andromeda rescue clear-safe-mode`（菜单第 7 项） | 立即删除文件；下次守护进程启动时正常拉起 |
 
 `rescue clear-safe-mode` 只删除 `kernel/safe-mode` 这一个文件，不改代际、不动启动计数（T10 §4.8 的表）。
@@ -311,7 +311,7 @@ $ tail -n 20 /var/lib/andromeda/logs/lisa.log
 2026-12-03T15:40:10.871Z E Error: ENOSPC: no space left on device, open '/var/lib/andromeda/lisa/sessions/…'
 ```
 
-日志指向变更（模块缺失、配置解析失败）→ `andromeda gen rollback --to <更早的良好代际>`；指向磁盘、内存等环境问题 → 先修环境；指向镜像本身 → 运行手册 D 换回旧镜像。修好后：
+日志指向变更（模块缺失、配置解析失败）→ `andromeda gen rollback <更早的良好代际>`；指向磁盘、内存等环境问题 → 先修环境；指向镜像本身 → 运行手册 D 换回旧镜像。修好后：
 
 ```console
 $ andromeda services restart lisa
@@ -386,7 +386,7 @@ $ andromeda stop --reason "可疑的外发请求"
 $ andromeda audit query --since 2h --kind 'call.*' --kind 'exec.*' --kind 'change.*' --kind 'generation.*' --kind 'approval.*'
 $ andromeda audit export /root/incident-20261203.ndjson && andromeda audit verify
 $ andromeda gen list                       # 找“待复核”的代际与可疑来源
-$ andromeda gen rollback --to 15           # 停止期间允许
+$ andromeda gen rollback 15                # 停止期间允许
 $ andromeda keys add anthropic             # 轮换：先在服务商处撤销旧 key
 $ andromeda resume
 $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4 条）
