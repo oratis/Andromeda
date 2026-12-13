@@ -971,6 +971,13 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 
 会话在启动时只建索引（ID、`expires_at`、`created_by`、父子关系，来自从创世起校验并折叠的日志，见 §4.3.4 现状），完整状态在第一次被访问时才从启动时留下的检查点载入并验签。
 
+**关闭的日志在读取时损坏（T03-12 加固）**：启动只从关闭时的检查点起验 `closed/` 下的日志，检查点之前的记录被改动要等读取时才发现（`load_closed` 从创世起验链）。
+读取发现中段断裂时按打开会话的损坏处理（§4.3.4，载入时的 `set_aside`）：先同步写 `session.closed{reason:"corrupt", by:"kernel", cascade:[], detail}`，Web 会话的链接加一个指名该会话的 `unknown` 来源（`holder = false`，与启动恢复相同），
+再就地改名为 `events.corrupt.jsonl`、删检查点。此后它与启动时被搁置的日志一样：`GET` 返回 `Corrupt` 视图，authorize、关闭、迟到的污点与结果、执行器查询都按不存在处理，
+不再每次读取都答 503 `storage_unavailable`。读取在该会话的 closed 日志锁下进行，两个并发读取只搁置、只审计一次。实现为 `sessions/service.rs` 的 `read_closed`（`get`、关闭已关闭的会话、
+`deny_closed`、迟到的污点与结果、`authorized_execute`、启动时的划拨对账都经它读），`SessionDirs::set_aside_closed` 与 `closed_web_ref`；`harness_owns`（同步、只答是否）与向上传播污点时跳过的已关闭祖先照旧只读，
+读不了即视为不属于 harness、或传播到此为止。测试：`tests/session_service.rs` 的 `a_closed_log_that_fails_its_chain_when_read_is_set_aside`，§6 P3 的卷级测试对关闭的日志断言每次读取都是 `Corrupt`。
+
 #### 4.9.2 一次授权
 
 ```text
@@ -1065,6 +1072,8 @@ LISA 钩子            T04 api            SessionService                    T02 
 - **子代理**：先把父会话（必要时连同更上层）重签为当前，再签子代理，所以 T02 对父信封“须为当前代际与姿态”的检查照常成立。锁只向上取：持子会话的锁再取父会话的锁，没有任何路径持父锁再等子锁。
   T02 对重签的子代理：会话预算取旧信封的值与父模板此刻的值的较小者；旧子信封里有限的复制授权保留旧预算，并与父授权此刻的预算取较小者；旧子信封里没有或不限额、此刻有限的复制授权不复制；
   `allocation` 为零、`allocated_from` 为空，不写新的 `allocate`。
+- **不延长（T03-12 加固）**：签发器返回的信封若晚于旧信封到期（T04 的签发器没有遵守 `not_after`），`resign` 拒绝它：不写 `resigned`、不写审计、旧信封留在原处，
+  本次调用（或 `model_call`）答 `Issue`（500 `internal_error`），不判定；签发器恢复正常后下一次调用照常重签。测试 `a_reissue_that_would_end_later_is_refused`（签发器忽略 `not_after`）。
 - **失败**：`NoTemplate`、`TooDeep` → 本次 `Deny envelope_stale`（只写审计），会话连同子孙以 `resign_failed` 关闭（`model_call` 同样关闭并拒绝）；
   子代理先调用、而父会话（或更上层）自己的重签被拒时，关闭的是被拒的那个祖先（`resign_failed`），在放开全部会话锁之后关闭，级联到发起调用的子代理（#308 评审：
   原先只拒绝子代理，祖先要等它自己的下一次调用、闲置关闭或到期才关闭，子代理在此之前每次调用都被拒）；
@@ -1264,7 +1273,7 @@ C1 临时文件被清掉、C2 后状态与日志一致，S1 关闭被完成（�
   再判定一次调用并重启，前缀不变、日志可读，I2、I3、I6、I7 成立。审计在 `head.json` 记下的序号以下被截断时按 §4.4.3 判为断裂（已同步的记录不见了），不在本性质内；审计与账本未同步的尾部由 `ChainedLog` 层覆盖，账本另见 P6。
 - **P3** `p3_a_changed_byte_in_a_chained_log_is_detected`：改动任一非尾部记录（含其换行）的任一字节，改为任意值，或把一位十六进制数字换成另一位（ID、摘要、数字仍可读，只有链能发现），
   `verify` 与 `open` 都报中段断裂、文件不被修复；`p3_a_changed_byte_in_a_kernel_log_is_detected`：随机操作后先重启一次（每个打开会话在链头留下检查点），再改审计分段（`verify_all` 报错）、
-  账本（`open_ledger` 报错）、打开会话的日志（重启时判为损坏）或关闭会话的日志（重启时只从关闭时的检查点验链，读取时 `load_closed` 从创世验链而拒绝）。
+  账本（`open_ledger` 报错）、打开会话的日志（重启时判为损坏）或关闭会话的日志（重启时只从关闭时的检查点验链，读取时从创世验链、发现断裂即搁置，两种情形下每次读取都是 `Corrupt`，§4.9.1）。
 - **P4** `p4_a_viewer_sees_only_whitelisted_keys_and_no_summary`：`EVENT_KINDS` 中任一事件、任意 `data`（白名单键、与之相近的键、viewer 不可见的键、嵌套与非对象）经 `GET /v2/audit` 给 viewer：
   `summary` 为 `null`、无 `prev`、`redacted: true`、只有记录本身的字段；`data` 只含 §4.4.4 白名单的键（测试按本文的表另写一份，不取被测代码的）且值不变，白名单内的键也不被藏掉。
 - **P5** `p5_a_replayed_call_gets_its_decision_and_is_charged_once`：一个会话上随机的调用在批准、逐出、重启、新代际之间重发：已放行的拿回原判定，审计与账本的链头、会话日志与状态都不动；
