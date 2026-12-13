@@ -3631,6 +3631,42 @@ async fn the_tools_program_with_other_arguments_gets_no_tool_hosts() {
     }
 }
 
+/// A tool's selftest, which the kernel runs (`ExecOrigin::KernelTool`,
+/// T04-11): the same environment as the tool's own run, so a tool that
+/// needs a writable HOME fails at its Tool change (coordinator 2026-12-13,
+/// #402). A plain kernel run (a package install) keeps the shared tool
+/// home, where npm and pip put what they install.
+#[tokio::test]
+async fn a_tools_selftest_runs_in_a_tool_runs_environment() {
+    let w = world().await;
+    let start = |origin: ExecOrigin| {
+        let w = &w;
+        async move {
+            let mut stream = w
+                .service
+                .start(origin, request(execute(w, "echo", &["ok"]), None))
+                .await
+                .unwrap();
+            collect(&mut stream).await;
+            w.backend.spawned.lock().unwrap().last().cloned().unwrap()
+        }
+    };
+    let selftest = start(ExecOrigin::KernelTool).await;
+    let home = PathBuf::from(&selftest.env["HOME"]);
+    assert!(home.starts_with(std::env::temp_dir()), "{home:?}");
+    assert!(!home.exists(), "removed when the run ended");
+    assert_eq!(
+        selftest.env.get("PYTHONNOUSERSITE").map(String::as_str),
+        Some("1")
+    );
+    let install = start(ExecOrigin::Kernel).await;
+    assert_eq!(
+        install.env["HOME"],
+        w.root.join("ws/.home").display().to_string()
+    );
+    assert!(!install.env.contains_key("PYTHONNOUSERSITE"));
+}
+
 /// A change to an action before it is authorized.
 type ActionShape = Box<dyn FnOnce(&mut Action)>;
 

@@ -190,8 +190,14 @@ pub enum ExecOrigin {
     /// An operator's own command: no T02 decision, but profile, `[exec].max`
     /// and the ceiling still apply.
     Operator,
-    /// The trust kernel itself (T08 selftests and package installs).
+    /// The trust kernel itself (package installs, T08).
     Kernel,
+    /// The trust kernel running a generation tool's own program, its
+    /// selftest (T09, T04-11): as [`ExecOrigin::Kernel`], with a tool run's
+    /// environment, so a tool that needs more than it gets fails at its
+    /// Tool change, not later (coordinator 2026-12-13, #402): a private,
+    /// empty, read-only HOME, no user site, none of [`TOOL_RUN_UNSET`].
+    KernelTool,
 }
 
 /// A refusal before any process exists (T06 §4.12.2). Codes follow 00 §4.4.
@@ -759,7 +765,9 @@ impl ExecService {
             ExecOrigin::Authorized { session, call } => {
                 named.0.is_none_or(|s| s == *session) && named.1.is_none_or(|c| c == *call)
             }
-            ExecOrigin::Operator | ExecOrigin::Kernel => named == (None, None),
+            ExecOrigin::Operator | ExecOrigin::Kernel | ExecOrigin::KernelTool => {
+                named == (None, None)
+            }
         };
         if !consistent {
             return Err(ExecError::BadRequest(
@@ -777,7 +785,7 @@ impl ExecService {
                 (Principal::Harness, Some(*session), Some(*call))
             }
             ExecOrigin::Operator => (Principal::Operator, None, None),
-            ExecOrigin::Kernel => (Principal::Kernel, None, None),
+            ExecOrigin::Kernel | ExecOrigin::KernelTool => (Principal::Kernel, None, None),
         };
         let Action::Execute { .. } = &request.action else {
             return Err(ExecError::BadRequest("action must be execute".into()));
@@ -847,7 +855,7 @@ impl ExecService {
                         Some(stored.generation),
                     )
                 }
-                ExecOrigin::Operator | ExecOrigin::Kernel => {
+                ExecOrigin::Operator | ExecOrigin::Kernel | ExecOrigin::KernelTool => {
                     let Action::Execute {
                         limits,
                         network,
@@ -911,7 +919,8 @@ impl ExecService {
         // path, never a credential.
         let mut hosts = hosts;
         let mut run_program = program.clone();
-        let mut own_run = false;
+        // A tool's selftest, run by the kernel, gets the same environment.
+        let mut own_run = matches!(origin, ExecOrigin::KernelTool);
         if let (ExecOrigin::Authorized { .. }, Some(tools), Some(generation)) =
             (origin, &inner.config.tools, generation)
         {
