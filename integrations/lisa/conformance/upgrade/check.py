@@ -16,12 +16,18 @@
 - the bwrap argv LISA builds for the deployed configuration is the snapshot
   in bwrap.json, which the shim's parser is tested against
   (crates/andromeda-cli/src/shim): a new argv fails here until the shim and
-  the snapshot are updated together (`--update-snapshot` rewrites the file).
+  the snapshot are updated together (`--update-snapshot` rewrites the file);
+- Warden's category for each name in warden-names.json, from LISA's own
+  classifier, is the file's: the gate's port of Warden's name reading
+  (crates/andromeda-cli/src/gate/warden.rs) is tested against the same
+  file, so a changed vocabulary fails here until the port follows; and the
+  word sets the port copies are LISA's, read from its classify.js;
 
 Exit 0 when all pass, 1 otherwise; what differs is printed.
 """
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tomllib
@@ -30,6 +36,21 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 LISA_DIR = HERE.parents[1]
 HEADER = "X-Lisa-API-Version"
+PORT = HERE.parents[3] / "crates/andromeda-cli/src/gate/warden.rs"
+# The port's constants and the LISA sets they copy.
+PORTED = {"CREDENTIAL": "CREDENTIAL_WORDS", "MEASURE": "MEASURE_WORDS",
+          "PURCHASE": "PURCHASE_WORDS", "DELETE": "DELETE_WORDS",
+          "SEND": "SEND_WORDS", "PUBLISH": "PUBLISH_WORDS"}
+
+
+def ported_words():
+    """The word lists warden.rs copies from LISA: `const NAME: &[&str] = &[...];`."""
+    text = PORT.read_text()
+    words = {}
+    for const, name in PORTED.items():
+        found = re.search(rf"const {const}: &\[&str\] = &\[(.*?)\];", text, re.S)
+        words[name] = sorted(re.findall(r'"([^"]*)"', found.group(1))) if found else None
+    return words
 SANDBOX = {"mode": "workspace-write", "allowNetwork": True}
 # Tools with a tool-map.toml row that LISA adds outside `buildToolRegistry`
 # (cli.ts: `createTaskTool`). The probe reads each one's name from LISA.
@@ -76,6 +97,15 @@ def main():
         failures.append(f"LISA no longer adds a tool named {name!r} outside its registry")
     for name in sorted(rows - tools - (UNREGISTERED & unregistered)):
         failures.append(f"tool-map.toml has a row for {name!r}, which LISA no longer has")
+    # T11 §9 #13 (way 1): LISA's model call with the proxy variables set
+    # arrives as the absolute-form line the gateway serves as its own.
+    proxy_call = json.loads((HERE / "lisa-proxy-call.json").read_text())
+    got = probe["proxy_call"]
+    want = {"lines": [proxy_call["line"]], "connect": proxy_call["connect"],
+            "proxy_authorization": proxy_call["proxy_authorization"]}
+    if got != want:
+        failures.append(f"LISA's model call with HTTPS_PROXY set arrives as {json.dumps(got)}, "
+                        f"lisa-proxy-call.json says {json.dumps(want)} (T11 §9 #13)")
     expected = json.loads((HERE / "bwrap.json").read_text())
     if args.update_snapshot:
         (HERE / "bwrap.json").write_text(json.dumps(probe["bwrap"], indent=2) + "\n")
@@ -86,6 +116,17 @@ def main():
             if was != now:
                 failures.append(f"bwrap argv for {case} changed (check the shim, then "
                                 f"--update-snapshot):\n  was {json.dumps(was)}\n  now {json.dumps(now)}")
+    names = json.loads((HERE / "warden-names.json").read_text())
+    for section in ("mcp", "unknown"):
+        for name, expected in names[section].items():
+            got = probe["warden_names"][section].get(name)
+            if got != expected:
+                failures.append(f"Warden reads the {section} tool {name!r} as {got!r}, "
+                                f"warden-names.json says {expected!r} (update the gate's port too)")
+    for name, words in ported_words().items():
+        if words != probe["warden_words"][name]:
+            failures.append(f"warden.rs's copy of {name} is {json.dumps(words)}, LISA's is "
+                            f"{json.dumps(probe['warden_words'][name])}")
     print(f"{len(tools)} tools (+{len(unregistered)} outside the registry), "
           f"API version {probe['api_version']}, {len(probe['bwrap'])} bwrap shapes")
     for failure in failures:

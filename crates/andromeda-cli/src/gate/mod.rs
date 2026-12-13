@@ -19,6 +19,7 @@ mod guard;
 pub(crate) mod hook;
 pub(crate) mod taint;
 pub(crate) mod translate;
+mod warden;
 
 /// Writes a line to stderr and exits (shared with `lisa-shim`).
 pub(crate) use guard::finish as fail;
@@ -30,6 +31,7 @@ use std::io::Write as _;
 
 use andromeda_core::encoding::{canonical_json, hex};
 use andromeda_core::{Budget, CallId, CallRequest, Decision, Effect, SessionId, Usage};
+use andromeda_runtime::sessions::GRANTS_CHANGED;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -393,10 +395,19 @@ pub(crate) fn authorize_renewing(
     }
 }
 
+/// How many times an approval made stale only by another approval in the
+/// same session (its grants changed, [`GRANTS_CHANGED`]) is asked again. They
+/// do not count against the two restages F04 §4.1 allows for other causes:
+/// two session-scope approvals answered while this call waits must not use
+/// them up. Each one waits for a person; the bound keeps a session that
+/// keeps re-issuing its grants from holding the call forever.
+const GRANTS_RESTAGES: u32 = 8;
+
 /// One session's authorization: the request is sent, an `ask` is waited
 /// out and the same body is sent again once approved, `approval_stale` is
-/// followed at most twice (F04 §4.1). The session's own expiry is told
-/// apart from every other refusal.
+/// followed at most twice (F04 §4.1), apart from restages that only another
+/// approval's grants caused ([`GRANTS_RESTAGES`]). The session's own expiry
+/// is told apart from every other refusal.
 fn authorize_in(
     client: &Client,
     socket: &Path,
@@ -407,6 +418,7 @@ fn authorize_in(
     let body = serde_json::to_value(request).map_err(|error| unavailable(&error.to_string()))?;
     let path = format!("/v2/sessions/{session}/authorize");
     let mut waits = 0;
+    let mut regranted = 0;
     loop {
         let answer = client
             .send(Method::Post, &path, Some(&body))
@@ -433,7 +445,15 @@ fn authorize_in(
                     let (code, message) = first_reason(&decision);
                     return Err(denied(&code, &message).into());
                 }
-                if waits > 2 {
+                let grants_only = waits > 0 && grants_changed(&decision);
+                if grants_only && regranted >= GRANTS_RESTAGES {
+                    return Err(denied(
+                        "approval_stale",
+                        "other approvals in this session kept changing its grants",
+                    )
+                    .into());
+                }
+                if !grants_only && waits > 2 {
                     return Err(denied(
                         "approval_stale",
                         "the approval no longer matched the call",
@@ -441,7 +461,11 @@ fn authorize_in(
                     .into());
                 }
                 wait_for_approval(client, socket, approval, deadline)?;
-                waits += 1;
+                if grants_only {
+                    regranted += 1;
+                } else {
+                    waits += 1;
+                }
             }
         }
     }
@@ -565,6 +589,19 @@ fn declined(state: &str, item: &Value) -> String {
 
 fn has_reason(decision: &Decision, code: &str) -> bool {
     decision.reasons.iter().any(|reason| reason.code == code)
+}
+
+/// Stale only because another approval changed the session's grants: every
+/// `approval_stale` reason carries the daemon's marker exactly
+/// ([`GRANTS_CHANGED`], #309, T03 §4.9.2, F04 §5.1). Every other stale
+/// cause says the call changed.
+fn grants_changed(decision: &Decision) -> bool {
+    let mut stale = decision
+        .reasons
+        .iter()
+        .filter(|reason| reason.code == "approval_stale")
+        .peekable();
+    stale.peek().is_some() && stale.all(|reason| reason.message == GRANTS_CHANGED)
 }
 
 /// The first reason of a decision, `(code, message)`.

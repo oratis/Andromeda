@@ -569,6 +569,7 @@ async fn a_new_personal_mount_ends_running_executions() {
             ours: Vec::new(),
             workspace: Vec::new(),
             host_channel_vsock: false,
+            egress_proxy_running: false,
             profile: Err("not needed".into()),
             fs: Arc::new(andromeda_env::hostfs::FixtureFs::new(root.path())),
             sys: Arc::new(andromeda_env::hostfs::RealSys),
