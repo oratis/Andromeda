@@ -687,7 +687,8 @@ class SbomTests(unittest.TestCase):
 # The doctor checks a running container still skips, in the order the run
 # reports them (sorted), each a pending step with its reason (#245).
 DOCTOR_PENDING = ",".join("DOCTOR_" + name for name in
-                          ["APPROVALS", "DISK", "GENERATION", "POSTURE", "PROVIDERS", "SANDBOX", "SERVICES"])
+                          ["APPROVALS", "DISK", "GENERATION", "POSTURE_EGRESS", "POSTURE_LISA_WEB",
+                           "PROVIDERS", "SANDBOX", "SERVICES"])
 
 FAKE_DOCKER = r'''#!PYTHON
 import io, json, os, sys, tarfile
@@ -899,7 +900,9 @@ if command == "exec":
             if doctor == "started_and_failed":
                 offline["startup_failure"] = {"step": 5, "code": "x"}
             say(json.dumps({"health": None, "offline": offline, "checks": checks[:1]}) + "\n", 3)
-        pending = ["posture", "sandbox", "services", "generation", "approvals", "disk", "operator_tty"]
+        pending = ["sandbox", "services", "generation", "approvals", "disk", "operator_tty"]
+        if doctor == "posture_not_served":
+            pending.append("posture")
         if doctor == "providers_served":
             # Served: a fresh container has no key, so it fails.
             checks.append({"name": "providers", "status": "fail", "message": ""})
@@ -912,6 +915,14 @@ if command == "exec":
             checks[2]["status"] = "warn"
         if doctor == "unexplained_skip":
             checks.append({"name": "stopped", "status": "skip", "message": ""})
+        # The posture is served (startup step 7): its checks, two of which
+        # fail in a default container until their steps land.
+        if doctor != "posture_not_served":
+            checks += [{"name": "posture.boundary", "status": "pass", "message": ""},
+                       {"name": "posture.egress",
+                        "status": "warn" if doctor == "egress_enforced" else "fail", "message": ""},
+                       {"name": "posture.lisa_web", "status": "fail", "message": ""},
+                       {"name": "posture.harness", "status": "warn", "message": ""}]
         say(json.dumps({"health": {}, "checks": checks}) + "\n", 8)
     if cmd[:2] == ["andromeda", "--json"]:
         say("{}\n")
@@ -1168,7 +1179,9 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending=" + DOCTOR_PENDING,
                       result.stdout)
         self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
-        self.assertRegex(result.stdout, r"(?m)^ANDROMEDA_TEST_DOCTOR_POSTURE_PENDING reason=T07-10:posture-not-served$")
+        self.assertRegex(result.stdout,
+                         r"(?m)^ANDROMEDA_TEST_DOCTOR_POSTURE_EGRESS_PENDING reason=T06-11:egress-proxy-not-started$")
+        self.assertNotIn("DOCTOR_POSTURE_PENDING", result.stdout)
         self.assertNotIn("OPERATOR_TTY", result.stdout + result.stderr)
         self.assertIn("exec unit-boot-", "\n".join(c for c in self.calls() if "audit verify" in c))
 
@@ -1265,6 +1278,12 @@ class ScriptTests(unittest.TestCase):
             ({"FAKE_DOCTOR": "unexplained_skip"}, "landed", landed, "skipped without a pending step: stopped"),
             ({"FAKE_DOCTOR": "providers_served"}, "complete", complete,
              "no longer skipped, clear PENDING_SKIPS: providers"),
+            # Step 7 has landed: a posture that is not served fails, and so
+            # does a pending failure that no longer fails.
+            ({"FAKE_DOCTOR": "posture_not_served"}, "complete", complete,
+             "skipped without a pending step: posture"),
+            ({"FAKE_DOCTOR": "egress_enforced"}, "complete", complete,
+             "no longer failing, clear PENDING_FAILS: posture.egress"),
         ]
         for env, name, run, message in cases:
             with self.subTest(env=env, run=name):

@@ -223,13 +223,13 @@ Android 单 UID，无法用对端凭据区分，改用按主体发放的令牌�
 
 **`viewer` 的例外（v0.2.0，协调方决定，2026-12-06）**：一行列了 `viewer` 还不够，只有处理函数为 `viewer` 脱敏、并已登记脱敏器的行才对它提供服务，其余行对 `viewer` 一律 403 `forbidden`（T04 §4.5）。
 v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名单）、`/v2/approvals` 与 `/v2/approvals/{id}`（F04 §5.4）；
-下表其余列了 `viewer` 的行（姿态、变更、代际、harness、模型、用量、服务、事件）在登记脱敏器之前对它都是 403。§2.3 的 viewer 一栏同样以此为准。
+下表其余列了 `viewer` 的行（变更、代际、harness、模型、用量、服务、事件）在登记脱敏器之前对它都是 403。§2.3 的 viewer 一栏同样以此为准。
 
 | 方法 | 路径 | 主体 | 作用 | 模块 |
 |---|---|---|---|---|
 | GET | `/v2/health` | 全部 | 存活、版本、是否处于紧急停止 | T04 |
 | GET | `/v2/whoami` | 全部 | 返回被识别成的主体 | T04 |
-| GET | `/v2/posture` | 全部 | 姿态报告 | T07 |
+| GET | `/v2/posture` | operator、host、harness、tool、kernel | 姿态报告 | T07 |
 | POST | `/v2/sessions` | harness | 创建会话并签发信封；按 `client_ref` 幂等 | T04 / T03 |
 | GET | `/v2/sessions` | operator、host | 列出会话 | T03 |
 | POST | `/v2/sessions/claim` | harness | 按工具入参摘要或 argv 认领一次调用（钩子与垫片拿不到调用 ID 时用） | T11 / T03 |
@@ -276,7 +276,8 @@ v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名
 补充约定：
 
 - 长轮询参数 `wait_seconds` 上限 25（守护进程单连接读超时为 30 秒）。
-- `GET /v2/posture` 的 `report` 字段（原始探测细节）只返回给 operator 与 host。
+- `GET /v2/posture` 的 `report` 字段（原始探测细节）只返回给 operator 与 host。viewer 暂不能读 `/v2/posture`（403）：
+  viewer 监听口不认证，按协调方对 viewer 的决定，没有脱敏器（#300）就不给它端点；精简视图里也有挂载点与边界信号的观测值（#313 评审）。
 - 状态卷的导出与导入只能离线进行（`andromeda state export|import`，需要 root），没有对应端点（T10、F07）。
 
 模型网关在 `127.0.0.1:7780` 上的路径（`/anthropic/…`、`/openai/…`、`/gemini/…`、`/compat/<provider>/…`，

@@ -65,6 +65,7 @@ fn request(session: SessionId, args: &[&str]) -> ApprovalRequest {
         risk: Some(RiskLevel::L3ExternalSideEffect),
         tainted: false,
         ttl_seconds: 600,
+        confirms: vec![],
     }
 }
 
