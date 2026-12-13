@@ -20,6 +20,24 @@ fn json(text: &str) -> Value {
 fn the_runtime_installs_the_locked_lisa() {
     let version = Lock::shipped().lisa.version;
     let package = json(PACKAGE);
+    let keys: Vec<&str> = package
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "dependencies",
+            "description",
+            "license",
+            "name",
+            "private",
+            "version"
+        ],
+        "nothing that npm would act on beyond the dependency (no scripts, no overrides)"
+    );
     assert_eq!(package["private"], true);
     assert_eq!(
         package["dependencies"],
@@ -50,18 +68,24 @@ fn every_package_is_pinned_from_the_registry() {
     for (path, entry) in packages.iter().filter(|(path, _)| !path.is_empty()) {
         let integrity = entry["integrity"].as_str().unwrap_or_default();
         assert!(integrity.starts_with("sha512-"), "{path}: {integrity:?}");
-        let resolved = entry["resolved"].as_str().unwrap_or_default();
-        assert!(
-            resolved.starts_with("https://registry.npmjs.org/"),
-            "{path}: {resolved:?}"
+        // Each from its own place on the registry:
+        // https://registry.npmjs.org/<name>/-/<basename>-<version>.tgz.
+        let name = path.rsplit("node_modules/").next().unwrap();
+        let basename = name.rsplit('/').next().unwrap();
+        let version = entry["version"].as_str().unwrap();
+        assert_eq!(
+            entry["resolved"].as_str().unwrap_or_default(),
+            format!("https://registry.npmjs.org/{name}/-/{basename}-{version}.tgz"),
+            "{path}"
         );
         assert_ne!(entry["dev"], true, "{path} is a development dependency");
         if entry["hasInstallScript"] == true {
             scripted.push(path.as_str());
         }
     }
-    // LISA's fixes node-pty's permissions, and node-pty (optional) is not
-    // installed; protobufjs's is optional too (T11 §4.2.1).
+    // LISA's only fixes node-pty's permissions, and node-pty (optional) is
+    // not installed; protobufjs is required, and its postinstall only warns
+    // about a dependent's version scheme (T11 §4.2.1).
     assert_eq!(
         scripted,
         [

@@ -295,6 +295,9 @@ ENTRYPOINT ["/usr/lib/andromeda/node/bin/node", "--max-old-space-size=256", "/us
 CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]   # 与 T11 §4.2.2 的参数一致
 ```
 
+**现状（T11-2 之后，尚无工作项）**：[`integrations/lisa/runtime/`](../../../integrations/lisa/runtime/package.json) 有了固定 LISA 及其依赖的锁文件（T11 §4.2.1），但上面的草图与 Containerfile 仍从源码构建 LISA、按 LISA 自己的锁文件装依赖，装在 `lisa/<版本>`；
+`launch.rs` 期望的是 `lisa/node_modules/@oratis/lisa`（把 `runtime/` `npm ci` 到 `/usr/lib/andromeda/lisa`）。改为安装 `runtime/`、`lisa-prune.txt` 与裁剪后的验证还没有对应的 T12 工作项。
+
 **现状（T12-2）**：[`Containerfile`](../../../images/linux/Containerfile) 已有 `debian-base`、`rust-builder`、`node`、`lisa-build`、`lisa`、
 `measure-base`、`measure-lisa`、`os-cli`、`payload-cli`、`cli`。与上面草图的出入：
 
