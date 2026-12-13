@@ -427,8 +427,71 @@
 [Console::ReadToTheEnd]  先逐页翻完（PgDn）才能批准
 [Console::ScopeNotOffered]  这个事项不提供 session 范围
 [Console::Refused]  没有做：the item is no longer pending (approved)
-[Console::Help]    1–7 Tab：切换屏 · j k ↑ ↓ g G PgUp PgDn：移动 · Enter Esc：详情、返回 · a s d：批准一次、本会话内允许、拒绝 · Space D：标记、拒绝已标记（没有批量批准）· / 过滤 · h 已处理 · x 原始 JSON · r 刷新 · q 退出 · 按任意键关闭
-[Console::Later]    第 3 屏随下一个 console 工作项（T10-16）提供。
+[Console::Help]    1–7 Tab：切换屏 · j k ↑ ↓ g G PgUp PgDn：移动 · Enter Esc：详情、返回 · a s d：批准一次、本会话内允许、拒绝 · Space D：标记、拒绝已标记（没有批量批准）· / 过滤 · h 已处理 · x 原始 JSON · c 取消任务 · f 跟随审计 · = 与当前代际对比 · R 回滚、重启 · p 固定 · m 标记良好 · S S 紧急停止 · U 恢复 · r 刷新 · q 退出 · 按任意键关闭
+[Console::NotServedRoute]    这个 andromedad 还不提供 /v2/usage。
+[Console::Loading]    正在询问 andromedad……
+[Console::RefreshKeys]  r 刷新   q 退出
+[Console::TasksHeader]    任务      状态                修订  动作  事件   更新时间 意图
+[Console::TaskRow] 4c1d9e20  running             7     3     12     15:20Z   Inspect /workspace/repo
+[Console::TasksEmpty]    没有任务。
+[Console::TasksKeys]  Enter 详情（最近 50 条事件）   c 取消（转 cancelling）   r 刷新
+[Console::AuditHeader]  跟随 ● · 过滤 call.
+[Console::AuditHeader]  跟随 ○ · 过滤 无
+[Console::AuditRow] 48236   15:21:07Z  harness   call.authorized      7979a783  execute: cargo test → allow
+[Console::AuditEmpty]    还没有审计记录。
+[Console::AuditKeys]  f 跟随开关   / 过滤   Enter 记录详情   g/G 首尾
+[Console::BudgetHeader]    范围               请求              输入 token             输出 token             花费
+[Console::BudgetScope] 今日合计
+[Console::BudgetScope] 本月合计
+[Console::BudgetScope] 会话 7979a783
+[Console::BudgetScope] 来源 heartbeat
+[Console::BudgetRow]    Today              212/2k            1.84M/10M ██░░░░░░     96k/1M █░░░░░░░        $3.12
+[Console::BudgetRow]    Session 7979a783   200/200           402k                   18k                    —   requests 已用尽
+[Console::BudgetProviders]    按服务商：anthropic 198 · openrouter 14 (failed 14)
+[Console::BudgetNone]    没有设了上限的预算。
+[Console::GenerationsHeader]     代际  时间         来源                            标记               标题
+[Console::GenerationRow] *17    12-03 15:20  change 5d21aa07 (harness)       当前、待复核       repo_digest
+[Console::GenerationRow]  16    12-03 11:02  change 91c04e2b (operator)      良好、已固定       routes
+[Console::GenerationsEmpty]    没有代际。
+[Console::GenerationsKeys]  Enter 详情   = 与当前对比   R 回滚到此   p 固定/取消   m 标记良好
+[Console::ServicesHeader]    名称      账户     状态       PID     已运行   窗口内重启 内存
+[Console::ServiceRow] lisa      harness  ready      412     2h13m    0          212 MiB
+[Console::ServicesInternal]    内部：gateway ready · spawner ready
+[Console::ServicesEmpty]    没有服务。
+[Console::ServicesKeys]  R 重启所选   l 查看日志尾部   r 刷新
+[Console::StopState]  状态：● 运行中
+[Console::StopState]  状态：■ 已停止（15:02Z 起，operator）
+[Console::StopWill]  紧急停止会：终止全部 agent 身份的进程；停止 lisa 与常驻服务；模型网关拒绝一切请求；暂停日程。
+[Console::StopWont]  不会：删除任何数据、回滚代际、撤销已发出的外部请求。停止状态跨重启保持。
+[Console::StopKeys]  S 立即停止（再按一次 S 确认）
+[Console::StopKeys]  U 恢复（输入确认码）
+[Console::OverlayKeys]  j/k PgUp/PgDn 移动   Esc 返回
+[Console::DiffNone]    没有差异。
+[Console::CancelPrompt]  把任务 4c1d9e20 转为 cancelling：回车确认，Esc 取消
+[Console::CannotCancel]  succeeded 状态的任务不能取消
+[Console::RollbackPrompt]  回滚到第 15 代：输入 KQTW 后回车，Esc 取消：K
+[Console::PinPrompt]  固定第 16 代：回车确认，Esc 取消
+[Console::PinPrompt]  取消固定第 16 代：回车确认，Esc 取消
+[Console::MarkGoodPrompt]  把第 17 代标记为良好（并清除待复核）：回车确认，Esc 取消
+[Console::RestartPrompt]  重启 lisa：输入 KQTW 后回车，Esc 取消：
+[Console::StopPrompt]  再按一次 S 立即全部停止，按其他键取消
+[Console::ResumePrompt]  恢复：输入 KQTW 后回车，Esc 取消：KQT
+[Console::AuditFilterPrompt]  按种类过滤（回车应用，Esc 清除）：approval.
+[Console::TaskMoved]  任务 4c1d9e20 已转为 cancelling
+[Console::RolledBack]  已回滚：生成了内容同第 15 代的新代际
+[Console::PinDone]  第 16 代已固定
+[Console::PinDone]  第 16 代已取消固定
+[Console::MarkedGood]  第 17 代已标记为良好
+[Console::Restarting]  正在重启 lisa
+[Console::StoppedNow]  已停止。按 U 恢复。
+[Console::ResumedNow]  已恢复
+[Console::AlreadyStopped]  已经是停止状态
+[Console::NotStopped]  没有处于停止状态
+[Console::LogsLater]  andromedad 还不提供服务日志：请看状态卷上的 logs/
+[Console::StopUnknown]  状态：不知道（andromedad 当前没有回答），S 与 U 都不起作用
+[Console::ScreenRefused]    andromedad 回答 503 storage_unavailable
+[Console::TasksUnreadable]    有 2 条任务记录读不了（andromedad 的警告）
+[Console::NotConfirmed]  andromedad 回答了，但回答里没有说已经完成
 [Rescue::RollbackPrompt] 将生成一个新代际，内容等于代际 15（当前是 17）。不跑软件包步骤，现在和下次启动都不验证它。继续？[y/N] 
 [Rescue::ResetRoutesPrompt] 将生成一个新代际，把 models/providers.toml 与 models/routes.toml 换回出厂层的内容（当前是 17）。继续？[y/N] 
 [Rescue::LisaPrompt] LISA_HOME 下所有不受代际跟踪的内容都会被删除：LISA 的记忆、SOUL、会话与任务。受跟踪的 12 个路径保留。输入 lisa 继续：

@@ -2,6 +2,7 @@
 //! terminal: the tests drive it with keys and answers alone.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use andromeda_core::encoding::{canonical_json, hex};
 use chrono::{DateTime, Utc};
@@ -9,6 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
+use super::screens::{Audit, Feed, Fetch, Overlay, TabPrompt, Watch};
 use crate::cmd::approvals;
 use crate::failure::CliError;
 use crate::messages::{ApprovalsMsg, ConsoleMsg, ConsoleState, Msg};
@@ -28,10 +30,32 @@ pub(crate) enum Polled {
     /// The pending list's request failed; only its own answer clears this,
     /// so a good health answer does not make the top bar flicker.
     PendingLost,
+    /// The visible screen's request failed.
+    ScreenLost { tab: usize },
+    /// A screen's answer (tabs 2–6).
+    /// A screen's answer; `changes` is the audit filter it was asked with.
+    Screen {
+        tab: usize,
+        answer: Value,
+        changes: u64,
+    },
+    /// A screen's route answered with an error (not 404): andromedad is
+    /// there, the screen says what it answered.
+    ScreenError {
+        tab: usize,
+        status: u16,
+        code: String,
+    },
+    /// A screen's route answered 404.
+    ScreenNotServed { tab: usize },
 }
 
 /// What the event loop must do for a key.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a command lives for one key press"
+)]
 pub(crate) enum Command {
     Quit,
     /// `GET /v2/approvals/{id}`: a list item has no subject or details
@@ -47,6 +71,19 @@ pub(crate) enum Command {
     Decide {
         id: String,
         body: Value,
+    },
+    /// A screen's detail: `GET path`, shown over the screen.
+    Fetch {
+        what: Fetch,
+        path: String,
+    },
+    /// A screen's action: `POST path`; `done` shows when it went through
+    /// and, with `expect`, the answer says so (`pointer` holds `value`).
+    Act {
+        path: String,
+        body: Option<Value>,
+        done: ConsoleMsg,
+        expect: Option<(&'static str, Value)>,
     },
 }
 
@@ -280,7 +317,7 @@ impl Detail {
 
 /// One file of a change (T08 §4.11's preview): a heading, then the diff,
 /// or a binary's size and digest.
-fn file_lines(output: Output, file: &Value) -> Vec<String> {
+pub(crate) fn file_lines(output: Output, file: &Value) -> Vec<String> {
     let render = |message: ConsoleMsg| output.render(&Msg::Console(message));
     let text = |key: &str| file[key].as_str().map(sanitize_line).unwrap_or_default();
     let mut lines = vec![render(ConsoleMsg::FileHeader {
@@ -346,6 +383,7 @@ pub(crate) fn change_digest(details: &Value) -> Option<String> {
 pub(crate) struct Lost {
     pub(crate) health: bool,
     pub(crate) pending: bool,
+    pub(crate) screen: bool,
 }
 
 /// Which screen the body shows.
@@ -380,6 +418,17 @@ pub(crate) struct App {
     pub(crate) view: View,
     /// The last outcome or refusal, shown above the keys.
     pub(crate) status: Option<ConsoleMsg>,
+    /// Screens 2–6 (T10-16).
+    pub(crate) tasks: Feed,
+    pub(crate) audit: Audit,
+    pub(crate) budget: Feed,
+    pub(crate) generations: Feed,
+    pub(crate) services: Feed,
+    /// A detail read over a screen.
+    pub(crate) overlay: Option<Overlay>,
+    pub(crate) tab_prompt: Option<TabPrompt>,
+    /// What the visible-tab thread polls.
+    pub(crate) watch: Arc<Watch>,
     /// How many are pending: the answer's `counts.pending`, else the
     /// list's length.
     pub(crate) pending_count: Option<usize>,
@@ -415,6 +464,14 @@ impl App {
             status: None,
             pending_count: None,
             flush_input: false,
+            tasks: Feed::default(),
+            audit: Audit::default(),
+            budget: Feed::default(),
+            generations: Feed::default(),
+            services: Feed::default(),
+            overlay: None,
+            tab_prompt: None,
+            watch: Arc::new(Watch::default()),
             codes,
         }
     }
@@ -422,7 +479,7 @@ impl App {
     /// A paste (bracketed) cancels any prompt: a code is typed, not pasted
     /// (F04 §6.2.1).
     pub(crate) fn on_paste(&mut self) {
-        let mut cancelled = self.list_prompt.take().is_some();
+        let mut cancelled = self.list_prompt.take().is_some() | self.tab_prompt.take().is_some();
         if let View::Detail(detail) = &mut self.view {
             cancelled |= detail.prompt.take().is_some();
         }
@@ -431,13 +488,31 @@ impl App {
         }
     }
 
+    /// A fresh confirmation code; `None` when none can be made (then
+    /// nothing is approved or done).
+    pub(crate) fn code(&mut self) -> Option<String> {
+        (self.codes)()
+    }
+
     pub(crate) fn render(&self, message: ConsoleMsg) -> String {
         self.output.render(&Msg::Console(message))
     }
 
     /// The top bar's state.
+    /// The emergency stop as the last health answer says: `None` before
+    /// one, or while health requests fail (the stop screen then says it
+    /// does not know, and neither stops nor resumes; #352 review).
+    pub(crate) fn stop_state(&self) -> Option<bool> {
+        if self.lost.health {
+            return None;
+        }
+        self.health
+            .as_ref()
+            .and_then(|health| health["stopped"]["active"].as_bool())
+    }
+
     pub(crate) fn state(&self) -> ConsoleState {
-        if self.lost.health || self.lost.pending {
+        if self.lost.health || self.lost.pending || self.lost.screen {
             ConsoleState::Lost
         } else if self
             .health
@@ -505,6 +580,20 @@ impl App {
             }
             Polled::Lost => self.lost.health = true,
             Polled::PendingLost => self.lost.pending = true,
+            // Only the shown screen's: a long poll that ends after the tab
+            // changed must not mark a route-less tab lost.
+            Polled::ScreenLost { tab } => {
+                if tab == self.tab {
+                    self.lost.screen = true;
+                }
+            }
+            Polled::Screen {
+                tab,
+                answer,
+                changes,
+            } => self.on_screen(tab, answer, changes),
+            Polled::ScreenError { tab, status, code } => self.on_screen_error(tab, status, &code),
+            Polled::ScreenNotServed { tab } => self.screen_not_served(tab),
         }
     }
 
@@ -562,6 +651,9 @@ impl App {
             self.help = false;
             return Vec::new();
         }
+        if self.tab != 1 {
+            return self.screen_key(key);
+        }
         match std::mem::replace(&mut self.view, View::List) {
             View::List => self.list_key(key),
             View::Detail(mut detail) => {
@@ -588,12 +680,11 @@ impl App {
             KeyCode::Char('q') => return vec![Command::Quit],
             KeyCode::Char('?') => self.help = true,
             KeyCode::Char(c @ '1'..='7') => {
-                self.tab = c.to_digit(10).map_or(1, |d| d as usize);
+                return self.switch(c.to_digit(10).map_or(1, |d| d as usize));
             }
-            KeyCode::Tab => self.tab = self.tab % 7 + 1,
-            KeyCode::BackTab => self.tab = (self.tab + 5) % 7 + 1,
+            KeyCode::Tab => return self.switch(self.tab % 7 + 1),
+            KeyCode::BackTab => return self.switch((self.tab + 5) % 7 + 1),
             KeyCode::Char('r') => return vec![Command::Refresh],
-            _ if self.tab != 1 => {}
             KeyCode::Char('j') | KeyCode::Down => {
                 self.selected = (self.selected + 1).min(count.saturating_sub(1));
             }

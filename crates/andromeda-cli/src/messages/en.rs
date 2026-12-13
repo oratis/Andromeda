@@ -2044,22 +2044,6 @@ fn console(message: &ConsoleMsg) -> String {
             },
             if *files { "   Tab next file" } else { "" }
         ),
-        ConsoleMsg::ChangeBase {
-            proposer,
-            base_generation,
-        } => format!("Proposed by {proposer}, on generation {base_generation}"),
-        ConsoleMsg::ChangeClassification { text } => {
-            format!("Classification (bound by the digest): {text}")
-        }
-        ConsoleMsg::ChangeEffects { text } => format!("Effects: {text}"),
-        ConsoleMsg::ChangeWarning { text } => format!("Warning: {text}"),
-        ConsoleMsg::PasteCancelled => " A paste cancels the prompt: type the code".to_owned(),
-        ConsoleMsg::MesgFailed { error } => {
-            format!(" Other users can still write to this terminal (mesg n failed: {error})")
-        }
-        ConsoleMsg::NoCode => {
-            " No confirmation code could be made: nothing can be approved".to_owned()
-        }
         ConsoleMsg::ApprovePrompt { .. }
         | ConsoleMsg::DenyPrompt
         | ConsoleMsg::DenyMarkedPrompt { .. }
@@ -2080,11 +2064,17 @@ fn console(message: &ConsoleMsg) -> String {
         ConsoleMsg::Help => "   1–7 Tab: screens · j k ↑ ↓ g G PgUp PgDn: move · Enter Esc: open, \
                              back · a s d: approve once, for the session, deny · Space D: mark, \
                              deny marked (there is no batch approval) · / filter · h handled · \
-                             x raw JSON · r refresh · q quit · any key closes this"
+                             x raw JSON · c cancel a task · f follow the audit · = compare with \
+                             the current generation · R roll back, restart · p pin · m mark good \
+                             · S S stop · U resume · r refresh · q quit · any key closes this"
             .to_owned(),
-        ConsoleMsg::Later { tab } => {
-            format!("   Screen {tab} comes with the next console work item (T10-16).")
-        }
+        // The screens' lines (T10-16): each helper answers its own and
+        // leaves the rest empty; `no_message_renders_empty` holds them to it.
+        _ => [console_screen, console_state, console_act]
+            .iter()
+            .map(|render| render(message))
+            .find(|text| !text.is_empty())
+            .unwrap_or_default(),
     }
 }
 
@@ -2175,6 +2165,255 @@ fn console_prompt(message: &ConsoleMsg) -> String {
         }
         ConsoleMsg::FilterPrompt { typed } => {
             format!(" Filter (Enter applies, Esc clears): {typed}")
+        }
+        _ => String::new(),
+    }
+}
+
+fn console_screen(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::NotServedRoute { route } => {
+            format!("   This andromedad does not serve {route} yet.")
+        }
+        ConsoleMsg::Loading => "   Asking andromedad…".to_owned(),
+        ConsoleMsg::RefreshKeys => " r refresh   q quit".to_owned(),
+        ConsoleMsg::TasksHeader => {
+            "   TASK      STATE               REV   ACTS  EVENTS UPDATED  INTENT".to_owned()
+        }
+        ConsoleMsg::TaskRow {
+            id,
+            state,
+            revision,
+            actions,
+            events,
+            updated,
+            intent,
+        } => format!(
+            "{id:<9} {state:<19} {revision:<5} {actions:<5} {events:<6} {updated:<8} {intent}"
+        ),
+        ConsoleMsg::TasksEmpty => "   No tasks.".to_owned(),
+        ConsoleMsg::TasksKeys => {
+            " Enter details (last 50 events)   c cancel   r refresh".to_owned()
+        }
+        ConsoleMsg::AuditHeader { follow, filter } => format!(
+            " Following {} · filter {}",
+            if *follow { "●" } else { "○" },
+            filter.as_deref().unwrap_or("none")
+        ),
+        ConsoleMsg::AuditRow {
+            seq,
+            ts,
+            principal,
+            kind,
+            session,
+            summary,
+        } => format!("{seq:<7} {ts:<10} {principal:<9} {kind:<20} {session:<9} {summary}"),
+        ConsoleMsg::AuditEmpty => "   No audit records yet.".to_owned(),
+        ConsoleMsg::AuditKeys => {
+            " f follow on/off   / filter   Enter record   g/G first/last".to_owned()
+        }
+        ConsoleMsg::BudgetHeader => {
+            "   SCOPE              REQUESTS          TOKENS IN              \
+                                     TOKENS OUT             COST"
+                .to_owned()
+        }
+        ConsoleMsg::BudgetScope { scope, key } => match scope.as_str() {
+            "day" => "Today".to_owned(),
+            "month" => "This month".to_owned(),
+            "session" => format!("Session {key}"),
+            "source" => format!("Source {key}"),
+            _ => format!("{scope} {key}"),
+        },
+        ConsoleMsg::BudgetRow {
+            scope,
+            requests,
+            tokens_in,
+            tokens_out,
+            cost,
+            exhausted,
+        } => format!(
+            "   {scope:<18} {requests:<17} {tokens_in:<22} {tokens_out:<22} {cost}{}",
+            exhausted
+                .as_ref()
+                .map_or_else(String::new, |d| format!("   {d} used up"))
+        ),
+        ConsoleMsg::BudgetProviders { text } => format!("   By provider: {text}"),
+        ConsoleMsg::BudgetNone => "   No budget has a limit.".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn console_state(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::GenerationsHeader => {
+            "    GEN   TIME         SOURCE                          MARKS              TITLE"
+                .to_owned()
+        }
+        ConsoleMsg::GenerationRow { .. } => generation_row(message),
+        ConsoleMsg::GenerationsEmpty => "   No generations.".to_owned(),
+        ConsoleMsg::GenerationsKeys => " Enter details   = compare with current   R roll back to \
+                                         this   p pin/unpin   m mark good"
+            .to_owned(),
+        ConsoleMsg::ServicesHeader => {
+            "   NAME      ACCOUNT  STATE      PID     UP       RESTARTS  MEMORY".to_owned()
+        }
+        ConsoleMsg::ServiceRow {
+            name,
+            account,
+            state,
+            pid,
+            uptime,
+            restarts,
+            memory,
+        } => format!(
+            "{name:<9} {account:<8} {state:<10} {pid:<7} {uptime:<8} {restarts:<9} {memory}"
+        ),
+        ConsoleMsg::ServicesInternal { text } => format!("   Internal: {text}"),
+        ConsoleMsg::ServicesEmpty => "   No services.".to_owned(),
+        ConsoleMsg::ServicesKeys => {
+            " R restart the selected one   l log tail   r refresh".to_owned()
+        }
+        ConsoleMsg::StopState { stopped, since, by } => match (stopped, since, by) {
+            (false, ..) => " State: ● running".to_owned(),
+            (true, since, by) => format!(
+                " State: ■ stopped since {} by {}",
+                since.as_deref().unwrap_or("?"),
+                by.as_deref().unwrap_or("?")
+            ),
+        },
+        ConsoleMsg::StopWill => " A stop kills every process of the agent account, stops lisa \
+                                 and the resident services, makes the model gateway refuse every \
+                                 request and pauses the schedules."
+            .to_owned(),
+        ConsoleMsg::StopWont => " It does not delete data, roll back a generation or take back \
+                                 requests already sent. The stop holds across restarts."
+            .to_owned(),
+        ConsoleMsg::StopKeys { stopped } => if *stopped {
+            " U resume (type the code)"
+        } else {
+            " S stop now (S again to confirm)"
+        }
+        .to_owned(),
+        ConsoleMsg::OverlayKeys => " j/k PgUp/PgDn move   Esc back".to_owned(),
+        ConsoleMsg::DiffNone => "   No differences.".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn generation_row(message: &ConsoleMsg) -> String {
+    let ConsoleMsg::GenerationRow {
+        generation,
+        current,
+        good,
+        pinned,
+        review,
+        time,
+        source,
+        title,
+    } = message
+    else {
+        return String::new();
+    };
+    let marks: Vec<&str> = [
+        (*current, "current"),
+        (*good, "good"),
+        (*pinned, "pinned"),
+        (*review, "review"),
+    ]
+    .into_iter()
+    .filter_map(|(on, word)| on.then_some(word))
+    .collect();
+    let marks = if marks.is_empty() {
+        "-".to_owned()
+    } else {
+        marks.join(", ")
+    };
+    let star = if *current { "*" } else { " " };
+    format!("{star}{generation:<5} {time:<12} {source:<31} {marks:<18} {title}")
+}
+
+fn console_act(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::CancelPrompt { id, to } => {
+            format!(" Move task {id} to {to}: Enter, Esc cancels")
+        }
+        ConsoleMsg::CannotCancel { state } => {
+            format!(" A task that is {state} cannot be cancelled")
+        }
+        ConsoleMsg::RollbackPrompt {
+            generation,
+            code,
+            typed,
+        } => format!(
+            " Roll back to generation {generation}: type {code} and Enter, Esc cancels: {typed}"
+        ),
+        ConsoleMsg::PinPrompt { generation, pin } => format!(
+            " {} generation {generation}: Enter, Esc cancels",
+            if *pin { "Pin" } else { "Unpin" }
+        ),
+        ConsoleMsg::MarkGoodPrompt { generation } => format!(
+            " Mark generation {generation} good (clears the review mark): Enter, Esc cancels"
+        ),
+        ConsoleMsg::RestartPrompt {
+            service,
+            code,
+            typed,
+        } => format!(" Restart {service}: type {code} and Enter, Esc cancels: {typed}"),
+        ConsoleMsg::StopPrompt => {
+            " Press S again to stop everything now; any other key cancels".to_owned()
+        }
+        ConsoleMsg::ResumePrompt { code, typed } => {
+            format!(" Resume: type {code} and Enter, Esc cancels: {typed}")
+        }
+        ConsoleMsg::AuditFilterPrompt { typed } => {
+            format!(" Filter by kind (Enter applies, Esc clears): {typed}")
+        }
+        ConsoleMsg::TaskMoved { id, to } => format!(" Task {id} is now {to}"),
+        ConsoleMsg::RolledBack { generation } => {
+            format!(" Rolled back: a new generation with generation {generation}'s content")
+        }
+        ConsoleMsg::PinDone { generation, pin } => format!(
+            " Generation {generation} {}",
+            if *pin { "pinned" } else { "unpinned" }
+        ),
+        ConsoleMsg::MarkedGood { generation } => {
+            format!(" Generation {generation} marked good")
+        }
+        ConsoleMsg::Restarting { service } => format!(" Restarting {service}"),
+        ConsoleMsg::StoppedNow => " Stopped. U resumes.".to_owned(),
+        ConsoleMsg::ResumedNow => " Resumed".to_owned(),
+        ConsoleMsg::AlreadyStopped => " Already stopped".to_owned(),
+        ConsoleMsg::NotStopped => " Nothing is stopped".to_owned(),
+        ConsoleMsg::LogsLater => {
+            " andromedad does not serve service logs yet: see logs/ on the volume".to_owned()
+        }
+        ConsoleMsg::StopUnknown => {
+            " State: not known (no current answer from andromedad): S and U do nothing".to_owned()
+        }
+        ConsoleMsg::ScreenRefused { status, code } => {
+            format!("   andromedad answered {status} {code}")
+        }
+        ConsoleMsg::TasksUnreadable { count } => {
+            format!("   {count} task records could not be read (andromedad's warnings)")
+        }
+        ConsoleMsg::NotConfirmed => {
+            " andromedad answered, but its answer does not say it was done".to_owned()
+        }
+        ConsoleMsg::ChangeBase {
+            proposer,
+            base_generation,
+        } => format!("Proposed by {proposer}, on generation {base_generation}"),
+        ConsoleMsg::ChangeClassification { text } => {
+            format!("Classification (bound by the digest): {text}")
+        }
+        ConsoleMsg::ChangeEffects { text } => format!("Effects: {text}"),
+        ConsoleMsg::ChangeWarning { text } => format!("Warning: {text}"),
+        ConsoleMsg::PasteCancelled => " A paste cancels the prompt: type the code".to_owned(),
+        ConsoleMsg::MesgFailed { error } => {
+            format!(" Other users can still write to this terminal (mesg n failed: {error})")
+        }
+        ConsoleMsg::NoCode => {
+            " No confirmation code could be made: nothing can be approved".to_owned()
         }
         _ => String::new(),
     }
