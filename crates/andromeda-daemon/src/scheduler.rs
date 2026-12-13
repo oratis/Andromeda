@@ -797,8 +797,16 @@ impl Scheduler {
         let deadline = tokio::time::Instant::now() + limit;
         let reserve = ABANDON_WAIT.min(limit / 2);
         self.shutdown.send_replace(true);
+        // The loops first, so every run one of them started is in `runs`.
         let mut loops = std::mem::take(&mut *lock(&self.loops));
-        while loops.join_next().await.is_some() {}
+        let looped = async { while loops.join_next().await.is_some() {} };
+        if tokio::time::timeout_at(deadline - reserve, looped)
+            .await
+            .is_err()
+        {
+            loops.abort_all();
+            while loops.join_next().await.is_some() {}
+        }
         let mut runs = std::mem::take(&mut *lock(&self.runs));
         let all = async { while runs.join_next().await.is_some() {} };
         if tokio::time::timeout_at(deadline - reserve, all)
