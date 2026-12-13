@@ -59,6 +59,19 @@ jobs:
             --image andromeda:cli-${{ matrix.arch }} \
             --sampler "$PWD/target/release/andromeda-testtools" \
             --commit "$GITHUB_SHA" | tee "cli-${{ matrix.arch }}.json"
+      - name: Summarize the watch layer (warnings only)
+        if: always() && (github.event_name == 'pull_request' || inputs.include_control_plane)
+        run: |
+          python3 - "cli-${{ matrix.arch }}.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          try:
+              report = json.load(open(sys.argv[1]))
+          except (OSError, ValueError):
+              sys.exit(0)
+          over = report.get("watch_exceeded") or []
+          print(f"### Footprint watch ({report.get('arch', '?')})")
+          print("Above [idle.cli.watch] (warning only; the targets gate): " + (", ".join(over) if over else "nothing"))
+          PY
       - uses: actions/upload-artifact@v7
         if: always()
         with:

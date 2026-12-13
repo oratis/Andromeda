@@ -115,6 +115,19 @@ def wait_lisa(cid, start):
         time.sleep(1)
 
 
+def watch_warnings(observed, idle):
+    """What is over [idle.cli.watch] (1.5x the calibrated readings): reported,
+    and printed as GitHub warnings on stderr, never failing the run."""
+    watch = idle.get("watch")
+    if not watch:
+        return []
+    over = exceeded_budgets(observed, watch)
+    for item in over:
+        print(f"::warning title=footprint watch::{item} is above [idle.cli.watch] "
+              "(1.5x the calibrated reading; the 02 §10 targets still hold)", file=sys.stderr)
+    return over
+
+
 def exceeded_budgets(observed, idle):
     exceeded = [key for key in ("working_set_bytes", "cpu_percent_of_one_core") if observed[key] > idle[key]]
     exceeded += [group["name"] + " PSS" for group in idle["groups"]
@@ -186,6 +199,8 @@ def measure(args, report, secrets):
         if not state["State"]["Running"] or state["State"]["OOMKilled"] or state["RestartCount"]:
             raise RuntimeError("the container stopped, restarted or incurred an OOM kill")
         report["exceeded_targets"] = exceeded_budgets(report["idle"], idle)
+        # [idle.cli.watch]: warnings only, never a failure (coordinator 2026-12-13).
+        report["watch_exceeded"] = watch_warnings(report["idle"], idle)
         if report["exceeded_targets"] and budgets["calibrated"]:
             raise RuntimeError("idle budgets exceeded: " + ", ".join(report["exceeded_targets"]))
     except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError):
