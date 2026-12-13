@@ -525,16 +525,40 @@ mod tests {
             message: Some("cannot apply now".into()),
             details: Some(json!({"reason": "not_wired", "part": "packages\u{7}"})),
         }));
+        // `not_wired` with a part: only that part cannot apply yet, never
+        // "this build cannot apply changes" (coordinator, 2026-12-13).
         let shown = CliError::from_client(&with_part, &client, Output::default());
         assert!(
-            shown.message.contains("cannot apply changes yet"),
+            shown.message.contains(
+                "This build cannot yet apply changes to packages\\x07; the change stays approved."
+            ),
+            "{}",
+            shown.message
+        );
+        assert!(
+            !shown.message.contains("cannot apply changes yet"),
+            "{}",
+            shown.message
+        );
+        // Another reason with a part: its own text, then the part.
+        let not_ready_part = ClientError::Http(Box::new(HttpFailure {
+            target: "/x".into(),
+            request: "POST /v2/changes/c/apply".into(),
+            status: 503,
+            code: Some("apply_unavailable".into()),
+            message: Some("cannot apply now".into()),
+            details: Some(json!({"reason": "components_not_ready", "part": "packages"})),
+        }));
+        let shown = CliError::from_client(&not_ready_part, &client, Output::default());
+        assert!(
+            shown.message.contains("Apply it again shortly"),
             "{}",
             shown.message
         );
         assert!(
             shown
                 .message
-                .contains("part that cannot take effect: packages\\x07"),
+                .contains("The part that cannot take effect: packages."),
             "{}",
             shown.message
         );

@@ -1231,6 +1231,10 @@ mod tests {
                 part: None,
             },
             Msg::ApplyUnavailable {
+                reason: Some("components_not_ready".into()),
+                part: Some("packages".into()),
+            },
+            Msg::ApplyUnavailable {
                 reason: Some("something_else".into()),
                 part: None,
             },

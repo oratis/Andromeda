@@ -188,6 +188,14 @@ pub(super) fn render(message: &Msg) -> String {
             }
             text
         }
+        // `not_wired` with a part: only that part cannot apply yet, not
+        // the whole build (coordinator, 2026-12-13).
+        Msg::ApplyUnavailable {
+            reason: Some(reason),
+            part: Some(part),
+        } if reason == "not_wired" => {
+            format!("This build cannot yet apply changes to {part}; the change stays approved.")
+        }
         Msg::ApplyUnavailable { reason, part } => {
             let base = match reason.as_deref() {
                 Some("not_wired") => "This build of andromedad cannot apply changes yet: the \
