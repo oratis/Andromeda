@@ -228,6 +228,7 @@ fn explain(error: &ClientError, client: &Client) -> Option<Msg> {
             since: detail("since"),
             by: detail("by"),
         },
+        (503, Some("apply_unavailable")) => Msg::ApplyUnavailable { reason },
         (403, Some("forbidden") | None) if reason.is_some() => Msg::Refused {
             reason: reason.unwrap_or_default(),
             evidence: detail("evidence"),
@@ -397,6 +398,7 @@ mod tests {
             (429, "limit_exceeded", 9),
             (503, "stopped", 9),
             (503, "sandbox_unavailable", 1),
+            (503, "apply_unavailable", 1),
             (503, "storage_unavailable", 1),
             (500, "internal_error", 1),
         ] {
@@ -466,6 +468,51 @@ mod tests {
             !text.contains("usermod") && text.contains("60 seconds"),
             "{text}"
         );
+    }
+
+    /// 00 §4.4 `apply_unavailable` (T08): explained by `details.reason`;
+    /// exit 1 like the other 5xx; an unknown reason is shown escaped.
+    #[test]
+    fn apply_unavailable_is_explained_by_its_reason() {
+        let unavailable = |reason: Option<&str>| {
+            ClientError::Http(Box::new(HttpFailure {
+                target: "/x".into(),
+                request: "POST /v2/changes/c/apply".into(),
+                status: 503,
+                code: Some("apply_unavailable".into()),
+                message: Some("cannot apply now".into()),
+                details: reason.map(|reason| json!({"reason": reason})),
+            }))
+        };
+        let client = Client::unix("/nonexistent/andromedad.sock");
+        let explain =
+            |reason| CliError::from_client(&unavailable(reason), &client, Output::default());
+        let not_wired = explain(Some("not_wired"));
+        assert_eq!(not_wired.exit, 1);
+        assert!(
+            not_wired.message.contains("cannot apply changes yet"),
+            "{}",
+            not_wired.message
+        );
+        assert!(
+            !not_wired.message.contains("shortly"),
+            "{}",
+            not_wired.message
+        );
+        let not_ready = explain(Some("components_not_ready"));
+        assert!(
+            not_ready.message.contains("Apply it again shortly"),
+            "{}",
+            not_ready.message
+        );
+        let odd = explain(Some("odd\u{1b}[2J"));
+        assert!(
+            odd.message.contains("(reason: odd\\x1b[2J)"),
+            "{}",
+            odd.message
+        );
+        let none = explain(None);
+        assert!(none.message.contains("stays approved"), "{}", none.message);
     }
 
     /// F04 §4.2 step 4, §6.2.2: the daemon's reason replaces the generic

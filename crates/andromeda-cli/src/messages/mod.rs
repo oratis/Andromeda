@@ -97,12 +97,13 @@ pub(crate) enum Code {
     BudgetExhausted,
     LimitExceeded,
     SandboxUnavailable,
+    ApplyUnavailable,
     StorageUnavailable,
     InternalError,
 }
 
 impl Code {
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::BadRequest,
         Self::ExecNotAuthorized,
         Self::HostManaged,
@@ -122,6 +123,7 @@ impl Code {
         Self::BudgetExhausted,
         Self::LimitExceeded,
         Self::SandboxUnavailable,
+        Self::ApplyUnavailable,
         Self::StorageUnavailable,
         Self::InternalError,
     ];
@@ -148,6 +150,7 @@ impl Code {
             Self::BudgetExhausted => "budget_exhausted",
             Self::LimitExceeded => "limit_exceeded",
             Self::SandboxUnavailable => "sandbox_unavailable",
+            Self::ApplyUnavailable => "apply_unavailable",
             Self::StorageUnavailable => "storage_unavailable",
             Self::InternalError => "internal_error",
         }
@@ -232,6 +235,10 @@ pub(crate) enum Msg {
     VersionDaemonRefused { status: u16 },
     /// `andromeda version` when the daemon answered something else.
     VersionDaemonFailed,
+    /// 503 `apply_unavailable` (00 §4.4, T08): the approved change cannot
+    /// take effect now, by `details.reason` (`not_wired`,
+    /// `components_not_ready`, or another, escaped).
+    ApplyUnavailable { reason: Option<String> },
     /// A daemon error code from 00 §4.4 (the four above excepted).
     Code { code: Code },
     /// A daemon error whose code this CLI does not know, or none.
@@ -842,6 +849,7 @@ mod tests {
             Msg::VersionDaemonMismatch { .. } => "VersionDaemonMismatch",
             Msg::VersionDaemonRefused { .. } => "VersionDaemonRefused",
             Msg::VersionDaemonFailed => "VersionDaemonFailed",
+            Msg::ApplyUnavailable { .. } => "ApplyUnavailable",
             Msg::Code { .. } => "Code",
             Msg::HttpFailed { .. } => "HttpFailed",
             Msg::SocketMissing { .. } => "SocketMissing",
@@ -1010,7 +1018,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 82] = [
+    const VARIANTS: [&str; 83] = [
         "PrincipalUnknown",
         "NeedsOperatorTool",
         "NeedsOperatorHarness",
@@ -1027,6 +1035,7 @@ mod tests {
         "VersionDaemonMismatch",
         "VersionDaemonRefused",
         "VersionDaemonFailed",
+        "ApplyUnavailable",
         "Code",
         "HttpFailed",
         "SocketMissing",
@@ -1146,6 +1155,16 @@ mod tests {
                 reason: "agent_surface".into(),
                 evidence: None,
             },
+            Msg::ApplyUnavailable {
+                reason: Some("not_wired".into()),
+            },
+            Msg::ApplyUnavailable {
+                reason: Some("components_not_ready".into()),
+            },
+            Msg::ApplyUnavailable {
+                reason: Some("something_else".into()),
+            },
+            Msg::ApplyUnavailable { reason: None },
             Msg::NeedsOperatorOther {
                 principal: "host_app".into(),
                 who: user(),

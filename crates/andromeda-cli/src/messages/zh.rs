@@ -89,6 +89,7 @@ fn code(code: Code) -> &'static str {
         Code::BudgetExhausted => "预算已用尽：参见 `andromeda usage`。",
         Code::LimitExceeded => "达到了数量上限（会话数、待定事项数等）：先结束或关闭一些。",
         Code::SandboxUnavailable => "没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。",
+        Code::ApplyUnavailable => "已批准的变更暂时无法生效，变更保持已批准。",
         Code::StorageUnavailable => {
             "状态卷不可写（磁盘满？），所有需要审计的操作都无法进行：腾出空间后参见 `andromeda doctor`。"
         }
@@ -155,6 +156,18 @@ pub(super) fn render(message: &Msg) -> String {
             }
             text
         }
+        Msg::ApplyUnavailable { reason } => match reason.as_deref() {
+            Some("not_wired") => "这个版本的 andromedad 还不能应用变更：变更保持已批准。\
+                                  在装上能应用变更的版本之前，再次应用也没有用。"
+                .to_owned(),
+            Some("components_not_ready") => {
+                "内核的部件还没有就绪：变更保持已批准。稍后再应用一次；\
+                                             参见 `andromeda doctor`。"
+                    .to_owned()
+            }
+            Some(other) => format!("已批准的变更暂时无法生效（原因：{other}），变更保持已批准。"),
+            None => "已批准的变更暂时无法生效，变更保持已批准。".to_owned(),
+        },
         Msg::NeedsOperatorOther {
             principal,
             who: identity,
