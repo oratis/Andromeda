@@ -8,9 +8,14 @@
 //! 3. [`check_target`]: the volume must be empty or fresh (T10-18 (c)).
 //! 4. [`stage`] reads the archive strictly into `.import-<id>/` and verifies
 //!    it there; nothing outside it changes. [`abandon`] throws it away.
-//! 5. [`go_live`] appends `state.imported`, then moves the staged trees into
-//!    place under the journal; a rerun repeats only what is left.
+//! 5. [`go_live`] checks everything that can be known first (the
+//!    workspace, mount points, one filesystem for every rename), then
+//!    records `state.imported` once (keyed by the import's id), then moves
+//!    the staged trees into place under the journal. A rerun finishes what
+//!    is left; a move that fails rolls every step back, so the target is
+//!    either the import or what it was (#424 review).
 
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -34,8 +39,8 @@ use crate::export::{
 };
 use crate::fsx;
 use crate::{
-    Accounts, Area, EXPORT_JSON, ExportInfo, FORMAT, FORMAT_VERSION, Include, Role, StateError,
-    TOP, lisa_exclusion, scratch,
+    Accounts, Area, EXPORT_JSON, ExportInfo, FORMAT, FORMAT_VERSION, Include, LisaClass, Role,
+    StateError, TOP, lisa_exclusion, scratch,
 };
 
 /// The largest `EXPORT.json` read.
@@ -43,6 +48,17 @@ const MAX_EXPORT_JSON: u64 = 1 << 20;
 const JOURNAL: &str = "journal.json";
 const OLD: &str = "old";
 const DONE_SUFFIX: &str = ".done";
+/// The file renamed into each live directory and back before going live:
+/// a rename that would fail (another filesystem, a bind mount: EXDEV) fails
+/// here, before anything is recorded.
+const PROBE: &str = ".andromeda-import-probe";
+/// Directories an archive may hold beyond twice its files (an export's
+/// own: the store's object fan-out, LISA's and the workspace's trees).
+const EXTRA_DIRS: u64 = 65_536;
+/// Free space kept beyond the archive's bytes when staging it.
+const SPACE_MARGIN: u64 = 64 << 20;
+/// The most entries walked in a target's `lisa/` to count what is there.
+const MAX_LISA_ENTRIES: usize = 100_000;
 
 /// How the import is recorded.
 #[derive(Debug, Clone)]
@@ -107,6 +123,10 @@ struct Journal {
     audit_seq: Option<u64>,
     /// The archive held these.
     includes: Vec<Include>,
+    /// The steps ([`steps`]) with something staged, fixed before going live:
+    /// a rollback undoes only these.
+    #[serde(default)]
+    planned: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,8 +134,14 @@ struct Journal {
 enum JournalPhase {
     /// Being read and verified: a rerun throws it away.
     Staging,
-    /// Verified and recorded; being moved into place: a rerun finishes it.
+    /// Verified and checked; `state.imported` being written: a rerun looks
+    /// for it (keyed by the import's id) and finishes, or throws the
+    /// staging away when it is not there. Never recorded twice.
+    Recording,
+    /// Recorded; being moved into place: a rerun finishes it.
     Placing,
+    /// A move failed: every step is being undone. A rerun finishes that.
+    RollingBack,
 }
 
 /// What [`resume`] found and did.
@@ -131,10 +157,13 @@ pub enum Resumed {
 }
 
 /// Finish or roll back an earlier import (T10-18 decision: a rerun finishes
-/// or rolls back).
+/// or rolls back). A staging with no journal never got past its first
+/// write and is removed; one whose journal cannot be read is refused and
+/// left as it is (ADR 0007: what cannot be read is never deleted).
 ///
 /// # Errors
-/// I/O; a journal this release cannot read.
+/// I/O; a journal this release cannot read; a move into place that failed
+/// (every step is then undone and the target is as it was).
 pub fn resume(lock: &VolumeLock, accounts: &Accounts) -> Result<Resumed, StateError> {
     let paths = lock.paths();
     let home = fsx::open_dir(paths.home()).map_err(StateError::io(&paths.home().display()))?;
@@ -150,24 +179,94 @@ pub fn resume(lock: &VolumeLock, accounts: &Accounts) -> Result<Resumed, StateEr
         return Ok(Resumed::Cleaned(name));
     }
     let staging = fsx::open_dir_at(home.as_fd(), &name).map_err(StateError::io(&name))?;
-    let journal = read_journal(&staging);
-    match journal {
-        Some(j) if j.phase == JournalPhase::Placing => {
-            place(accounts, &home, &name, &j, None)?;
+    let Some(mut journal) = read_journal(&staging, &paths.home().join(&name))? else {
+        remove(&home, &name)?;
+        return Ok(Resumed::RolledBack(name));
+    };
+    match journal.phase {
+        JournalPhase::Staging => {
+            remove(&home, &name)?;
+            Ok(Resumed::RolledBack(name))
+        }
+        JournalPhase::Recording => match recorded(lock, journal.export_id)? {
+            None => {
+                remove(&home, &name)?;
+                Ok(Resumed::RolledBack(name))
+            }
+            Some(seq) => {
+                journal.phase = JournalPhase::Placing;
+                journal.audit_seq = Some(seq);
+                write_journal(&staging, accounts, &journal)?;
+                finish(lock, accounts, &home, &name, &journal, None)?;
+                Ok(Resumed::Finished(name))
+            }
+        },
+        JournalPhase::Placing => {
+            finish(lock, accounts, &home, &name, &journal, None)?;
             Ok(Resumed::Finished(name))
         }
-        _ => {
+        JournalPhase::RollingBack => {
+            roll_back(accounts, &home, &name, &journal)?;
             remove(&home, &name)?;
             Ok(Resumed::RolledBack(name))
         }
     }
 }
 
-fn read_journal(staging: &OwnedFd) -> Option<Journal> {
-    let (mut file, _) = fsx::open_file_at(staging.as_fd(), JOURNAL).ok()?;
+/// The staging's journal: `None` when there is none (the staging never got
+/// past its first write); refused, never guessed, when it cannot be read.
+fn read_journal(staging: &OwnedFd, path: &Path) -> Result<Option<Journal>, StateError> {
+    let unreadable = |why: &dyn std::fmt::Display| {
+        StateError::Refused(format!(
+            "{}: the journal cannot be read ({why}); nothing was removed. Look at it, and \
+             remove the directory by hand only once it is known not to be needed; andromedad \
+             will not start while it is there",
+            path.join(JOURNAL).display()
+        ))
+    };
+    let mut file = match fsx::open_file_at(staging.as_fd(), JOURNAL) {
+        Ok((file, _)) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unreadable(&e)),
+    };
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    file.read_to_end(&mut bytes).map_err(|e| unreadable(&e))?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| unreadable(&e))
+}
+
+/// `state.imported`'s seq for this import, if the live audit log's last
+/// record is it (the lock is held and andromedad cannot start while the
+/// staging is there, so nothing comes after it). A torn last line is not a
+/// record.
+fn recorded(lock: &VolumeLock, export_id: uuid::Uuid) -> Result<Option<u64>, StateError> {
+    let dir = lock.paths().audit_dir();
+    let last = lock
+        .as_owner(|| -> Result<Option<serde_json::Value>, String> {
+            let segments = match andromeda_runtime::audit::list_segments(&dir) {
+                Ok(s) => s,
+                Err(_) if !dir.exists() => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            };
+            let Some((_, path)) = segments.last() else {
+                return Ok(None);
+            };
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            Ok(bytes
+                .split(|c| *c == b'\n')
+                .rev()
+                .filter(|l| !l.is_empty())
+                .find_map(|l| serde_json::from_slice::<serde_json::Value>(l).ok()))
+        })
+        .map_err(|e| StateError::Refused(format!("cannot work as the kernel account: {e}")))?
+        .map_err(|e| StateError::Refused(format!("the audit log: {e}")))?;
+    Ok(last.and_then(|record| {
+        let ours = record["kind"] == "state.imported"
+            && record["data"]["export_id"] == export_id.to_string()
+            && record["data"].get("outcome").is_none();
+        ours.then(|| record["seq"].as_u64()).flatten()
+    }))
 }
 
 fn write_journal(
@@ -207,15 +306,133 @@ pub struct Target {
     pub has_audit: bool,
 }
 
+/// Before the lock (nothing on the volume changes, not even the lock's
+/// pid): the target's `lisa/` holds none of the named classes (pairing,
+/// devices, the Warden store, accounts, memory, sessions, other
+/// credentials). [`check_target`] checks the rest under the lock, when the
+/// tracked paths can be read. Read by descriptor, never following a link.
+///
+/// # Errors
+/// [`StateError::LisaInUse`]: what is there, by class and count; I/O.
+pub fn refuse_configured_lisa(paths: &Paths) -> Result<(), StateError> {
+    let found = lisa_leftovers(paths, None)?;
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(StateError::LisaInUse(found))
+    }
+}
+
+/// What the target's `lisa/` holds beyond what `rescue factory-reset
+/// --level lisa` leaves (the paths the current generation tracks,
+/// `config.env`, `.home/`, the directories on the way to them, and
+/// `skills/` and `plugins/` as directories), by class. With `tracked`
+/// `None` (before the lock) only the named classes are counted. A leftover
+/// directory counts the files below it (itself when empty). Absent `lisa/`
+/// holds nothing.
+fn lisa_leftovers(
+    paths: &Paths,
+    tracked: Option<&[String]>,
+) -> Result<Vec<(LisaClass, u64)>, StateError> {
+    let home = fsx::open_dir(paths.home()).map_err(StateError::io(&paths.home().display()))?;
+    let lisa = match fsx::open_dir_at(home.as_fd(), "lisa") {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(StateError::io(&paths.lisa_home().display())(e)),
+    };
+    let on_the_way = |rel: &str| {
+        rel == "skills"
+            || rel == "plugins"
+            || tracked.is_some_and(|t| {
+                t.iter()
+                    .any(|p| p.strip_prefix(rel).is_some_and(|r| r.starts_with('/')))
+            })
+    };
+    let mut counts: BTreeMap<LisaClass, u64> = BTreeMap::new();
+    let mut walked = 0_usize;
+    let mut stack: Vec<(OwnedFd, String)> = vec![(lisa, String::new())];
+    let refused =
+        |rel: &str, e: &dyn std::fmt::Display| StateError::Refused(format!("lisa/{rel}: {e}"));
+    while let Some((dir, prefix)) = stack.pop() {
+        for name in fsx::list(dir.as_fd()).map_err(|e| refused(&prefix, &e))? {
+            walked += 1;
+            if walked > MAX_LISA_ENTRIES {
+                return Err(StateError::Target(format!(
+                    "the target's lisa/ holds more than {MAX_LISA_ENTRIES} entries; run `sudo andromeda rescue factory-reset --level lisa` first"
+                )));
+            }
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if rel == "config.env" || rel == ".home" {
+                continue;
+            }
+            let Some(stat) = fsx::stat_at(dir.as_fd(), &name).map_err(|e| refused(&rel, &e))?
+            else {
+                continue;
+            };
+            let is_dir = fsx::kind(&stat) == FileType::Directory;
+            if !is_dir && tracked.is_some_and(|t| t.contains(&rel)) {
+                continue;
+            }
+            let class = LisaClass::of(&rel);
+            let unknown_yet = tracked.is_none() && class == LisaClass::Other;
+            if is_dir && (on_the_way(&rel) || unknown_yet) {
+                let sub = fsx::open_dir_at(dir.as_fd(), &name).map_err(|e| refused(&rel, &e))?;
+                stack.push((sub, rel));
+                continue;
+            }
+            if unknown_yet {
+                continue;
+            }
+            let n = if is_dir {
+                let sub = fsx::open_dir_at(dir.as_fd(), &name).map_err(|e| refused(&rel, &e))?;
+                files_below(&sub, &mut walked)
+                    .map_err(|e| refused(&rel, &e))?
+                    .max(1)
+            } else {
+                1
+            };
+            *counts.entry(class).or_default() += n;
+        }
+    }
+    Ok(counts.into_iter().collect())
+}
+
+/// The entries below `dir` that are not directories, by descriptor.
+fn files_below(dir: &OwnedFd, walked: &mut usize) -> io::Result<u64> {
+    let mut n = 0;
+    for name in fsx::list(dir.as_fd())? {
+        *walked += 1;
+        if *walked > MAX_LISA_ENTRIES {
+            return Err(io::Error::other("too many entries"));
+        }
+        match fsx::stat_at(dir.as_fd(), &name)? {
+            Some(stat) if fsx::kind(&stat) == FileType::Directory => {
+                n += files_below(&fsx::open_dir_at(dir.as_fd(), &name)?, walked)?;
+            }
+            Some(_) => n += 1,
+            None => {}
+        }
+    }
+    Ok(n)
+}
+
 /// The target may be replaced (T10-18 (c)): `generations/`, `kernel/usage/`
 /// and `kernel/tasks/` are each absent or what a first start leaves (the
 /// factory generation alone, current and good, nothing pinned; a ledger
-/// without records or snapshot; no task records), and the schema is not
-/// newer than this release. They, `lisa/` and `VERSION` are replaced whole;
-/// the audit log is kept.
+/// without records or snapshot; no task records); `lisa/` holds only what
+/// `rescue factory-reset --level lisa` leaves (the tracked paths,
+/// `config.env`, `.home/`; F07 §5.3 "lisa/ 为空", the coordinator's ruling
+/// on #424); and the schema is not newer than this release. They, `lisa/`
+/// and `VERSION` are replaced whole (the old `lisa/` kept until the import
+/// is done, and put back by a rollback); the audit log is kept.
 ///
 /// # Errors
-/// [`StateError::Target`] for a volume with history; I/O.
+/// [`StateError::Target`] for a volume with history,
+/// [`StateError::LisaInUse`] for a `lisa/` in use; I/O.
 pub fn check_target(lock: &VolumeLock) -> Result<Target, StateError> {
     let paths = lock.paths();
     refuse_pending(lock)?;
@@ -271,12 +488,69 @@ pub fn check_target(lock: &VolumeLock) -> Result<Target, StateError> {
             return Err(history("task records"));
         }
     }
+    check_lisa(lock, store_present)?;
     let has_audit =
         andromeda_runtime::audit::list_segments(&paths.audit_dir()).is_ok_and(|s| !s.is_empty());
     Ok(Target {
         never_started: version.is_none() && !store_present,
         has_audit,
     })
+}
+
+/// [`lisa_leftovers`] with the tracked paths: the current generation's
+/// (read as the kernel account), none without a store. They are read only
+/// when `lisa/` holds more than `config.env` and `.home/`.
+fn check_lisa(lock: &VolumeLock, store_present: bool) -> Result<(), StateError> {
+    let paths = lock.paths();
+    let named = lisa_leftovers(paths, None)?;
+    if !named.is_empty() {
+        return Err(StateError::LisaInUse(named));
+    }
+    let tracked = if store_present && lisa_has_more(paths)? {
+        let generations = paths.generations_dir();
+        let (_, gid) = lock.owner();
+        let layout = andromeda_harness::apply::ApplyLayout::of(
+            paths,
+            andromeda_harness::apply::Groups {
+                kernel: gid,
+                harness: gid,
+            },
+        );
+        lock.as_owner(|| {
+            let store = GenerationStore::open(&generations).map_err(|e| e.to_string())?;
+            andromeda_harness::apply::tracked_lisa_paths(&store, &layout).map_err(|e| e.to_string())
+        })
+        .map_err(|e| StateError::Refused(format!("cannot work as the kernel account: {e}")))?
+        .map_err(|e| {
+            StateError::Target(format!(
+                "cannot tell which of lisa/'s files the current generation tracks: {e}"
+            ))
+        })?
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+    } else {
+        Vec::new()
+    };
+    let found = lisa_leftovers(paths, Some(&tracked))?;
+    if found.is_empty() {
+        Ok(())
+    } else {
+        Err(StateError::LisaInUse(found))
+    }
+}
+
+/// `lisa/` holds something besides `config.env` and `.home/`.
+fn lisa_has_more(paths: &Paths) -> Result<bool, StateError> {
+    let home = fsx::open_dir(paths.home()).map_err(StateError::io(&paths.home().display()))?;
+    match fsx::open_dir_at(home.as_fd(), "lisa") {
+        Ok(lisa) => Ok(fsx::list(lisa.as_fd())
+            .map_err(StateError::io(&paths.lisa_home().display()))?
+            .iter()
+            .any(|n| n != "config.env" && n != ".home")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(StateError::io(&paths.lisa_home().display())(e)),
+    }
 }
 
 /// A store holding only the factory generation, current and good.
@@ -328,6 +602,7 @@ pub fn stage(
     let home = fsx::open_dir(paths.home()).map_err(StateError::io(&paths.home().display()))?;
     let mut reader = andromeda_pax::Reader::new(input);
     let info = read_info(&mut reader, options)?;
+    room_for(&home, paths.home(), &info)?;
     let name = format!("{IMPORT_STAGING_PREFIX}{}", info.export_id);
     let staging = fsx::mkdir_at(home.as_fd(), &name, 0o700, kernel_owner(accounts))
         .map_err(StateError::io(&name))?;
@@ -345,6 +620,7 @@ pub fn stage(
                 phase: JournalPhase::Staging,
                 audit_seq: None,
                 includes: staged.info.includes.clone(),
+                planned: Vec::new(),
             },
         )?;
         unpack(&mut reader, &staging, accounts, &staged.info)?;
@@ -355,6 +631,30 @@ pub fn stage(
         return Err(e);
     }
     Ok(staged)
+}
+
+/// The volume has room for what `EXPORT.json` says the archive holds (its
+/// bytes and a margin, and an inode for each file and directory it may
+/// hold) before anything is staged; [`unpack`] holds the archive to those
+/// counts as it reads.
+fn room_for(home: &OwnedFd, path: &Path, info: &ExportInfo) -> Result<(), StateError> {
+    let st = rustix::fs::fstatvfs(home).map_err(|e| StateError::io(&path.display())(e.into()))?;
+    let free = st.f_bavail.saturating_mul(st.f_frsize);
+    let need = info.bytes.saturating_add(SPACE_MARGIN);
+    if free < need {
+        return Err(StateError::Refused(format!(
+            "the volume has {free} bytes free; the archive needs {need} (its {} bytes and a margin)",
+            info.bytes
+        )));
+    }
+    let inodes = info.files.saturating_mul(3).saturating_add(EXTRA_DIRS);
+    if st.f_favail != 0 && st.f_favail < inodes {
+        return Err(StateError::Refused(format!(
+            "the volume has {} free inodes; the archive may need {inodes}",
+            st.f_favail
+        )));
+    }
+    Ok(())
 }
 
 /// Remove a staged import that will not go live (a refused confirmation).
@@ -471,9 +771,31 @@ fn unpack<R: Read>(
     };
     let sessions = info.includes.contains(&Include::Sessions);
     let mut files: Vec<Item> = Vec::new();
+    // Held to EXPORT.json's counts as they are read (#424 review), not
+    // only once everything is on disk.
+    let mut bytes_so_far = 0_u64;
+    let mut dirs = 0_u64;
+    let max_dirs = info.files.saturating_mul(2).saturating_add(EXTRA_DIRS);
     while let Some(entry) = reader.next_entry().map_err(refused)? {
         let bad = |why: &str| StateError::Verify(format!("the archive's {}: {why}", entry.path));
         let dir = entry.kind == andromeda_pax::Kind::Dir;
+        if dir {
+            dirs += 1;
+            if dirs > max_dirs {
+                return Err(StateError::Verify(format!(
+                    "the archive holds more than {max_dirs} directories for {} files",
+                    info.files
+                )));
+            }
+        } else {
+            bytes_so_far = bytes_so_far.saturating_add(entry.size);
+            if files.len() as u64 >= info.files || bytes_so_far > info.bytes {
+                return Err(StateError::Verify(format!(
+                    "the archive holds more than EXPORT.json's {} files of {} bytes",
+                    info.files, info.bytes
+                )));
+            }
+        }
         let Placed {
             rel,
             area,
@@ -766,13 +1088,19 @@ pub struct ImportSummary {
     pub audit_archive: Option<String>,
 }
 
-/// Record the import, then put it in place (F07 §5.3 steps 3-6):
-/// `state.imported` is appended first (the first record of a new chain on
-/// a never-started volume), then the journal turns to placing and each
-/// staged tree replaces the live one.
+/// Check, record, then put the import in place (F07 §5.3 steps 3-6).
+/// Everything that can be known is checked first (`preflight`): until then
+/// nothing is recorded and a refusal leaves the staging to the caller. The
+/// journal then says recording, `state.imported` is appended (once: a
+/// rerun finds it by the import's id), the journal says placing, and each
+/// staged tree replaces the live one. A move that fails undoes every step
+/// (`roll_back`): the target is as it was, the rollback is recorded, and
+/// the error says so.
 ///
 /// # Errors
-/// [`StateError::Audit`] (without `--without-audit`), I/O.
+/// [`StateError::Target`] for what `preflight` refuses (the staged copy is
+/// removed), [`StateError::Audit`] (without
+/// `--without-audit`), I/O; a move that failed and was rolled back.
 pub fn go_live(
     lock: &VolumeLock,
     accounts: &Accounts,
@@ -782,21 +1110,35 @@ pub fn go_live(
     go_live_until(lock, accounts, staged, options, None)
 }
 
-/// [`go_live`] that stops after `steps` moves into place, as a crash there
-/// would (`fault-injection`, tests): the journal says placing, andromedad
-/// refuses to start, and [`resume`] finishes it.
+/// Where [`go_live`] is cut short, for tests (`fault-injection`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interrupt {
+    /// Stop after this many moves, as a crash there would: the journal says
+    /// placing, andromedad refuses to start, and [`resume`] finishes it.
+    Stop(usize),
+    /// Fail at this step after its live tree went aside, as a rename the
+    /// checks did not foresee would: every step is undone.
+    Fail(usize),
+    /// Stop once the journal says recording, before `state.imported`.
+    BeforeRecord,
+    /// Stop once `state.imported` is written, before the journal says
+    /// placing.
+    AfterRecord,
+}
+
+/// [`go_live`] cut short where `at` says (`fault-injection`, tests).
 ///
 /// # Errors
 /// As [`go_live`]; [`StateError::Refused`] where it stopped.
 #[cfg(feature = "fault-injection")]
-pub fn go_live_stopping_after(
+pub fn go_live_interrupted(
     lock: &VolumeLock,
     accounts: &Accounts,
     staged: Staged,
     options: &ImportOptions,
-    steps: usize,
+    at: Interrupt,
 ) -> Result<ImportSummary, StateError> {
-    go_live_until(lock, accounts, staged, options, Some(steps))
+    go_live_until(lock, accounts, staged, options, Some(at))
 }
 
 fn go_live_until(
@@ -804,7 +1146,7 @@ fn go_live_until(
     accounts: &Accounts,
     staged: Staged,
     options: &ImportOptions,
-    stop: Option<usize>,
+    at: Option<Interrupt>,
 ) -> Result<ImportSummary, StateError> {
     let paths = lock.paths();
     let home = fsx::open_dir(paths.home()).map_err(StateError::io(&paths.home().display()))?;
@@ -814,6 +1156,72 @@ fn go_live_until(
     } = staged;
     let staging = fsx::open_dir_at(home.as_fd(), &name).map_err(StateError::io(&name))?;
     ensure_audit_dir(&home, accounts)?;
+    let mut journal = Journal {
+        v: 1,
+        export_id: info.export_id,
+        phase: JournalPhase::Recording,
+        audit_seq: None,
+        includes: info.includes.clone(),
+        planned: Vec::new(),
+    };
+    // A refusal here records nothing, and the staged copy goes.
+    journal.planned = match preflight(&home, &staging, &journal) {
+        Ok(planned) => planned,
+        Err(e) => {
+            remove(&home, &name)?;
+            return Err(e);
+        }
+    };
+    // The point of no return starts here: from now on a rerun finishes or
+    // rolls back, never repeats the record.
+    write_journal(&staging, accounts, &journal)?;
+    if at == Some(Interrupt::BeforeRecord) {
+        return Err(StateError::Refused(
+            "stopped before the record (a test)".into(),
+        ));
+    }
+    let audited = match record(lock, accounts, options, &info) {
+        Ok(audited) => audited,
+        Err(e) => {
+            // Written after all (an error after the write): go on.
+            let Some(seq) = recorded(lock, info.export_id)? else {
+                remove(&home, &name)?;
+                return Err(e);
+            };
+            Audited::Record(seq)
+        }
+    };
+    if at == Some(Interrupt::AfterRecord) {
+        return Err(StateError::Refused(
+            "stopped after the record (a test)".into(),
+        ));
+    }
+    journal.phase = JournalPhase::Placing;
+    journal.audit_seq = match audited {
+        Audited::Record(seq) => Some(seq),
+        Audited::Unaudited { .. } => None,
+    };
+    write_journal(&staging, accounts, &journal)?;
+    finish(lock, accounts, &home, &name, &journal, at)?;
+    let audit_archive = info
+        .audit
+        .as_ref()
+        .map(|_| format!("imported/{}", info.export_id));
+    Ok(ImportSummary {
+        info,
+        audited,
+        audit_archive,
+    })
+}
+
+/// `state.imported`, as the kernel account; with `--without-audit` a
+/// record that cannot be written goes to `logs/rescue.log`.
+fn record(
+    lock: &VolumeLock,
+    accounts: &Accounts,
+    options: &ImportOptions,
+    info: &ExportInfo,
+) -> Result<Audited, StateError> {
     let mut data = json!({
         "export_id": info.export_id,
         "includes": info.includes,
@@ -829,28 +1237,7 @@ fn go_live_until(
     let appended = lock
         .as_owner(|| append(lock, "state.imported", "state import", &mut data))
         .map_err(|e| StateError::Refused(format!("cannot work as the kernel account: {e}")))?;
-    let audited = finish_record(lock, accounts, options.without_audit, &data, appended)?;
-    let journal = Journal {
-        v: 1,
-        export_id: info.export_id,
-        phase: JournalPhase::Placing,
-        audit_seq: match audited {
-            Audited::Record(seq) => Some(seq),
-            Audited::Unaudited { .. } => None,
-        },
-        includes: info.includes.clone(),
-    };
-    write_journal(&staging, accounts, &journal)?;
-    place(accounts, &home, &name, &journal, stop)?;
-    let audit_archive = info
-        .audit
-        .as_ref()
-        .map(|_| format!("imported/{}", info.export_id));
-    Ok(ImportSummary {
-        info,
-        audited,
-        audit_archive,
-    })
+    finish_record(lock, accounts, options.without_audit, &data, appended)
 }
 
 /// `kernel/audit/` and `kernel/audit/imported/`, the kernel account's.
@@ -921,87 +1308,283 @@ fn steps(journal: &Journal) -> Vec<Step> {
     steps
 }
 
-/// Put every staged tree in place; each step repeats safely after a crash
-/// (a staged tree still there has not moved; a live one goes to `old/<n>`
-/// first). Then the staging directory is renamed `….done` (andromedad still
-/// refuses to start) and removed.
-fn place(
-    accounts: &Accounts,
-    home: &OwnedFd,
-    name: &str,
-    journal: &Journal,
-    stop: Option<usize>,
-) -> Result<(), StateError> {
-    let staging = fsx::open_dir_at(home.as_fd(), name).map_err(StateError::io(&name))?;
-    let old = open_or_make(&staging, OLD, 0o700, kernel_owner(accounts))?;
-    let open = |root: BorrowedFd<'_>, rel: &str| -> Result<OwnedFd, StateError> {
-        if rel.is_empty() {
-            root.try_clone_to_owned()
-                .map_err(StateError::io(&"a directory"))
-        } else {
-            fsx::open_dir_path(root, rel).map_err(StateError::io(&rel))
-        }
-    };
-    if journal.includes.contains(&Include::Workspace)
-        && fsx::stat_at(staging.as_fd(), "workspace")
-            .ok()
-            .flatten()
-            .is_some()
-        && let Some(stat) =
-            fsx::stat_at(home.as_fd(), "workspace").map_err(StateError::io(&"workspace"))?
-        && fsx::kind(&stat) == FileType::Directory
-    {
-        let live =
-            fsx::open_dir_at(home.as_fd(), "workspace").map_err(StateError::io(&"workspace"))?;
-        if !fsx::list(live.as_fd())
-            .map_err(StateError::io(&"workspace"))?
-            .is_empty()
-        {
-            return Err(StateError::Target(
-                "the target's workspace is not empty".into(),
-            ));
-        }
+fn open_rel(root: BorrowedFd<'_>, rel: &str) -> io::Result<OwnedFd> {
+    if rel.is_empty() {
+        root.try_clone_to_owned()
+    } else {
+        fsx::open_dir_path(root, rel)
     }
+}
+
+/// Everything that can be known before going live (#424 review), so that
+/// nothing after the point of no return is refused for it: which steps
+/// have something staged (a staged parent that is absent, such as an
+/// archive with no `kernel/`, has nothing to move); a workspace the archive
+/// replaces is empty; no live tree to move is a mount point (renaming one
+/// is EBUSY); and every live directory takes a rename from the staging
+/// directory and back (another filesystem or mount is EXDEV), tried with a
+/// probe file. Returns the planned steps.
+fn preflight(
+    home: &OwnedFd,
+    staging: &OwnedFd,
+    journal: &Journal,
+) -> Result<Vec<usize>, StateError> {
+    let mut planned = Vec::new();
+    let mut parents: Vec<&'static str> = Vec::new();
     for (n, step) in steps(journal).iter().enumerate() {
-        if stop == Some(n) {
-            return Err(StateError::Refused(format!(
-                "stopped after {n} steps (a test)"
-            )));
-        }
-        let from = open(staging.as_fd(), step.staged.0)?;
+        let from = match open_rel(staging.as_fd(), step.staged.0) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(StateError::io(&step.staged.0)(e)),
+        };
         if fsx::stat_at(from.as_fd(), step.staged.1)
             .map_err(StateError::io(&step.staged.1))?
             .is_none()
         {
             continue;
         }
-        let to = open(home.as_fd(), step.live.0)?;
+        let to = open_rel(home.as_fd(), step.live.0).map_err(StateError::io(&step.live.0))?;
+        if let Some(stat) =
+            fsx::stat_at(to.as_fd(), &step.live.1).map_err(StateError::io(&step.live.1))?
+        {
+            let shown = if step.live.0.is_empty() {
+                step.live.1.clone()
+            } else {
+                format!("{}/{}", step.live.0, step.live.1)
+            };
+            if fsx::is_mount_point(to.as_fd(), &step.live.1, &stat)
+                .map_err(StateError::io(&shown))?
+            {
+                return Err(StateError::Target(format!(
+                    "the target's {shown} is a mount point, which an import cannot move aside; unmount it, or import into a volume without one"
+                )));
+            }
+            if step.live.1 == "workspace" && fsx::kind(&stat) == FileType::Directory {
+                let live = fsx::open_dir_at(to.as_fd(), "workspace")
+                    .map_err(StateError::io(&"workspace"))?;
+                if !fsx::list(live.as_fd())
+                    .map_err(StateError::io(&"workspace"))?
+                    .is_empty()
+                {
+                    return Err(StateError::Target(
+                        "the target's workspace is not empty, and the archive includes one".into(),
+                    ));
+                }
+            }
+        }
+        if !parents.contains(&step.live.0) {
+            parents.push(step.live.0);
+        }
+        planned.push(n);
+    }
+    for parent in parents {
+        let to = open_rel(home.as_fd(), parent).map_err(StateError::io(&parent))?;
+        probe(staging, &to).map_err(|e| {
+            StateError::Target(format!(
+                "a rename from the staging directory into {} fails ({e}): it is on another filesystem or mount; an import cannot go live there",
+                if parent.is_empty() { "$ANDROMEDA_HOME" } else { parent }
+            ))
+        })?;
+    }
+    Ok(planned)
+}
+
+/// Rename a probe file from `staging` into `to` and back.
+fn probe(staging: &OwnedFd, to: &OwnedFd) -> io::Result<()> {
+    // A probe a crash left behind is ours.
+    fsx::remove_tree_at(to.as_fd(), PROBE)?;
+    fsx::remove_tree_at(staging.as_fd(), PROBE)?;
+    let owner = rustix::fs::fstat(staging)?;
+    drop(fsx::create_at(
+        staging.as_fd(),
+        PROBE,
+        0o600,
+        (owner.st_uid, owner.st_gid),
+    )?);
+    fsx::rename_at(staging.as_fd(), PROBE, to.as_fd(), PROBE)?;
+    let back = fsx::rename_at(to.as_fd(), PROBE, staging.as_fd(), PROBE);
+    fsx::remove_tree_at(staging.as_fd(), PROBE)?;
+    back
+}
+
+/// Why `place` stopped.
+enum Placing {
+    /// [`Interrupt::Stop`]: as a crash would (nothing undone).
+    Stopped(usize),
+    /// A move failed: to be undone.
+    Failed(StateError),
+}
+
+/// [`place`], and on a failed move every step undone and the rollback
+/// recorded; the error then says the target is as it was.
+fn finish(
+    lock: &VolumeLock,
+    accounts: &Accounts,
+    home: &OwnedFd,
+    name: &str,
+    journal: &Journal,
+    at: Option<Interrupt>,
+) -> Result<(), StateError> {
+    match place(accounts, home, name, journal, at) {
+        Ok(()) => Ok(()),
+        Err(Placing::Stopped(n)) => Err(StateError::Refused(format!(
+            "stopped after {n} steps (a test)"
+        ))),
+        Err(Placing::Failed(error)) => {
+            let staging = fsx::open_dir_at(home.as_fd(), name).map_err(StateError::io(&name))?;
+            let mut rolling = journal.clone();
+            rolling.phase = JournalPhase::RollingBack;
+            write_journal(&staging, accounts, &rolling)?;
+            roll_back(accounts, home, name, &rolling)?;
+            let noted = record_rollback(lock, journal, &error);
+            remove(home, name)?;
+            Err(StateError::Refused(format!(
+                "the import could not be put in place ({error}); every step was undone and the target is as it was{}",
+                noted.map_or_else(
+                    |e| format!(" (the rollback could not be recorded: {e})"),
+                    |()| String::new()
+                )
+            )))
+        }
+    }
+}
+
+/// `state.imported` again, its `outcome` `rolled_back`, naming the first
+/// record's seq: the import recorded did not take effect.
+fn record_rollback(lock: &VolumeLock, journal: &Journal, error: &StateError) -> Result<(), String> {
+    let mut data = json!({
+        "export_id": journal.export_id,
+        "outcome": "rolled_back",
+        "imported_seq": journal.audit_seq,
+        "error": error.to_string(),
+    });
+    lock.as_owner(|| {
+        append(
+            lock,
+            "state.imported",
+            "state import rolled back",
+            &mut data,
+        )
+    })
+    .map_err(|e| e.to_string())?
+    .map(|_| ())
+}
+
+/// Put every planned step in place; each repeats safely after a crash (a
+/// staged tree still there has not moved; a live one goes to `old/<n>`
+/// first and stays there until the import is done). Then the staging
+/// directory is renamed `….done` (andromedad still refuses to start) and
+/// removed, the old trees with it.
+fn place(
+    accounts: &Accounts,
+    home: &OwnedFd,
+    name: &str,
+    journal: &Journal,
+    at: Option<Interrupt>,
+) -> Result<(), Placing> {
+    let failed = Placing::Failed;
+    let staging =
+        fsx::open_dir_at(home.as_fd(), name).map_err(|e| failed(StateError::io(&name)(e)))?;
+    let old = open_or_make(&staging, OLD, 0o700, kernel_owner(accounts)).map_err(failed)?;
+    let all = steps(journal);
+    for (done, &n) in journal.planned.iter().enumerate() {
+        if at == Some(Interrupt::Stop(done)) {
+            return Err(Placing::Stopped(done));
+        }
+        let Some(step) = all.get(n) else {
+            return Err(failed(StateError::Refused(format!(
+                "the journal plans step {n}, which this import does not have"
+            ))));
+        };
+        let io_at = |what: &str| {
+            let what = what.to_owned();
+            move |e: io::Error| Placing::Failed(StateError::io(&what)(e))
+        };
+        let from = open_rel(staging.as_fd(), step.staged.0).map_err(io_at(step.staged.0))?;
+        if fsx::stat_at(from.as_fd(), step.staged.1)
+            .map_err(io_at(step.staged.1))?
+            .is_none()
+        {
+            // Moved before a crash.
+            continue;
+        }
+        let to = open_rel(home.as_fd(), step.live.0).map_err(io_at(step.live.0))?;
         let aside = n.to_string();
         if fsx::stat_at(to.as_fd(), &step.live.1)
-            .map_err(StateError::io(&step.live.1))?
+            .map_err(io_at(&step.live.1))?
             .is_some()
         {
             if fsx::stat_at(old.as_fd(), &aside)
-                .map_err(StateError::io(&aside))?
+                .map_err(io_at(&aside))?
                 .is_some()
             {
-                return Err(StateError::Refused(format!(
+                return Err(failed(StateError::Refused(format!(
                     "{} and its earlier copy both exist; the journal cannot be followed",
                     step.live.1
-                )));
+                ))));
             }
             fsx::rename_at(to.as_fd(), &step.live.1, old.as_fd(), &aside)
-                .map_err(StateError::io(&step.live.1))?;
+                .map_err(io_at(&step.live.1))?;
+        }
+        if at == Some(Interrupt::Fail(done)) {
+            return Err(failed(StateError::Refused(format!(
+                "a move failed at step {done} (a test)"
+            ))));
         }
         fsx::rename_at(from.as_fd(), step.staged.1, to.as_fd(), &step.live.1)
-            .map_err(StateError::io(&step.live.1))?;
+            .map_err(io_at(&step.live.1))?;
+        fsx::sync(to.as_fd()).map_err(io_at(&step.live.1))?;
+        fsx::sync(from.as_fd()).map_err(io_at(step.staged.1))?;
+    }
+    let done = format!("{name}{DONE_SUFFIX}");
+    fsx::rename_at(home.as_fd(), name, home.as_fd(), &done)
+        .map_err(|e| failed(StateError::io(&name)(e)))?;
+    fsx::sync(home.as_fd()).map_err(|e| failed(StateError::io(&name)(e)))?;
+    remove(home, &done).map_err(failed)
+}
+
+/// Undo every planned step, last first: a tree that was moved in goes back
+/// to the staging directory, and the tree that was there comes back from
+/// `old/<n>`. Repeats safely after a crash (each step looks at what is
+/// where).
+fn roll_back(
+    accounts: &Accounts,
+    home: &OwnedFd,
+    name: &str,
+    journal: &Journal,
+) -> Result<(), StateError> {
+    let staging = fsx::open_dir_at(home.as_fd(), name).map_err(StateError::io(&name))?;
+    let old = open_or_make(&staging, OLD, 0o700, kernel_owner(accounts))?;
+    let all = steps(journal);
+    for &n in journal.planned.iter().rev() {
+        let Some(step) = all.get(n) else {
+            continue;
+        };
+        let from =
+            open_rel(staging.as_fd(), step.staged.0).map_err(StateError::io(&step.staged.0))?;
+        let to = open_rel(home.as_fd(), step.live.0).map_err(StateError::io(&step.live.0))?;
+        let staged = fsx::stat_at(from.as_fd(), step.staged.1)
+            .map_err(StateError::io(&step.staged.1))?
+            .is_some();
+        let live = fsx::stat_at(to.as_fd(), &step.live.1)
+            .map_err(StateError::io(&step.live.1))?
+            .is_some();
+        if !staged && live {
+            fsx::rename_at(to.as_fd(), &step.live.1, from.as_fd(), step.staged.1)
+                .map_err(StateError::io(&step.live.1))?;
+        }
+        let aside = n.to_string();
+        if fsx::stat_at(old.as_fd(), &aside)
+            .map_err(StateError::io(&aside))?
+            .is_some()
+        {
+            fsx::rename_at(old.as_fd(), &aside, to.as_fd(), &step.live.1)
+                .map_err(StateError::io(&step.live.1))?;
+        }
         fsx::sync(to.as_fd()).map_err(StateError::io(&step.live.1))?;
         fsx::sync(from.as_fd()).map_err(StateError::io(&step.staged.1))?;
     }
-    let done = format!("{name}{DONE_SUFFIX}");
-    fsx::rename_at(home.as_fd(), name, home.as_fd(), &done).map_err(StateError::io(&name))?;
-    fsx::sync(home.as_fd()).map_err(StateError::io(&name))?;
-    remove(home, &done)
+    Ok(())
 }
 
 /// Where staging lives, for tests and messages.

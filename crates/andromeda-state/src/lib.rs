@@ -135,6 +135,88 @@ pub enum Excluded {
     Scratch,
     /// Ledger day files a compaction already folded into the snapshot.
     LedgerFolded,
+    /// A symbolic link, a hard link or a special file in LISA's files or
+    /// the workspace: skipped and counted, never followed (#424 review).
+    /// Under `kernel/` and in the store one refuses the export.
+    Link,
+}
+
+/// What a target's `lisa/` holds beyond what `rescue factory-reset --level
+/// lisa` leaves (the tracked paths, `config.env`, `.home/`): counted by
+/// class for the refusal, never named (#424 review, the coordinator's
+/// ruling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LisaClass {
+    /// `session-secret`, `remote-link.json`.
+    Pairing,
+    /// `devices.json`.
+    Devices,
+    /// `warden/`.
+    WardenStore,
+    /// `accounts.json`, `otp.json`.
+    Accounts,
+    /// `memory/`.
+    Memory,
+    /// `sessions/`.
+    Sessions,
+    /// Push registrations, connector tokens, the fleet identity.
+    OtherCredentials,
+    /// Anything else no generation tracks.
+    Other,
+}
+
+impl LisaClass {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pairing => "pairing",
+            Self::Devices => "devices",
+            Self::WardenStore => "warden_store",
+            Self::Accounts => "accounts",
+            Self::Memory => "memory",
+            Self::Sessions => "sessions",
+            Self::OtherCredentials => "other_credentials",
+            Self::Other => "other",
+        }
+    }
+
+    /// The class of `rel`, a path under `LISA_HOME` (also under each
+    /// `users/*/`).
+    #[must_use]
+    pub fn of(rel: &str) -> Self {
+        let within = |item: &str, path: &str| {
+            path == item || path.strip_prefix(item).is_some_and(|r| r.starts_with('/'))
+        };
+        let mut levels = vec![rel];
+        if let Some(user) = rel.strip_prefix("users/")
+            && let Some((name, below)) = user.split_once('/')
+            && !name.is_empty()
+        {
+            levels.push(below);
+        }
+        for path in levels {
+            for (item, class) in [
+                ("session-secret", Self::Pairing),
+                ("remote-link.json", Self::Pairing),
+                ("devices.json", Self::Devices),
+                ("warden", Self::WardenStore),
+                ("accounts.json", Self::Accounts),
+                ("otp.json", Self::Accounts),
+                ("memory", Self::Memory),
+                ("sessions", Self::Sessions),
+            ] {
+                if within(item, path) {
+                    return class;
+                }
+            }
+            if let Some((_, class)) = LISA_CREDENTIALS.iter().find(|(item, _)| within(item, path))
+                && *class != Excluded::LisaConfig
+            {
+                return Self::OtherCredentials;
+            }
+        }
+        Self::Other
+    }
 }
 
 /// The LISA files that hold credentials or pairing state (T11 §4.12.1,
@@ -281,6 +363,19 @@ pub enum StateError {
     /// device, a file of an unknown owner, a hard link.
     #[error("{0}")]
     Refused(String),
+    /// The target's `lisa/` is not what `rescue factory-reset --level lisa`
+    /// leaves: what it holds, by class and count. `--yes` does not
+    /// override it.
+    #[error("the target's lisa/ holds {}; run `sudo andromeda rescue factory-reset --level lisa` first", lisa_classes(.0))]
+    LisaInUse(Vec<(LisaClass, u64)>),
+}
+
+fn lisa_classes(classes: &[(LisaClass, u64)]) -> String {
+    classes
+        .iter()
+        .map(|(class, n)| format!("{} ({n})", class.name()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What kind of failure, for the exit code.
@@ -301,9 +396,10 @@ impl StateError {
     pub fn kind(&self) -> Kind {
         use andromeda_runtime::audit_offline::LockError;
         match self {
-            Self::Lock(LockError::Held { .. }) | Self::Target(_) | Self::Pending(_) => {
-                Kind::Conflict
-            }
+            Self::Lock(LockError::Held { .. })
+            | Self::Target(_)
+            | Self::Pending(_)
+            | Self::LisaInUse(_) => Kind::Conflict,
             Self::Lock(LockError::Missing { .. }) => Kind::NotFound,
             Self::Verify(_) | Self::Version(_) => Kind::Verification,
             Self::Lock(LockError::Io { .. })
@@ -381,12 +477,16 @@ impl Area {
     /// The most permission bits a file or directory may have here: what
     /// andromedad accepts under `kernel/` and in the store (0600 and 0700),
     /// no set-id or sticky bit on a file anywhere, setgid kept on LISA's and
-    /// the workspace's directories (00 §3.3).
+    /// the workspace's directories (00 §3.3). Nothing in the workspace is
+    /// writable by others (#424 review): an export leaves that bit out, an
+    /// import refuses it.
     fn max_mode(self, dir: bool) -> u32 {
         match (self, dir) {
             (Self::Version, _) => 0o644,
-            (Self::Lisa | Self::Workspace, true) => 0o2777,
-            (Self::Lisa | Self::Workspace, false) => 0o777,
+            (Self::Lisa, true) => 0o2777,
+            (Self::Lisa, false) => 0o777,
+            (Self::Workspace, true) => 0o2775,
+            (Self::Workspace, false) => 0o775,
             (_, true) => 0o700,
             (_, false) => 0o600,
         }

@@ -21,7 +21,7 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [features]
-# `import::go_live_stopping_after`, for the tests of an interrupted import.
+# `import::go_live_interrupted`, for the tests of an interrupted import.
 fault-injection = []
 
 [dev-dependencies]

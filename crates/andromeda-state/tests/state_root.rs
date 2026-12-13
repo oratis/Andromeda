@@ -27,7 +27,7 @@ use andromeda_runtime::usage::valid_line;
 use andromeda_runtime::{AuditEvent, AuditSettings};
 use andromeda_state::export::{ExportOptions, export};
 use andromeda_state::import::{self, ImportOptions};
-use andromeda_state::{Accounts, Id};
+use andromeda_state::{Accounts, Id, StateError};
 
 fn is_root() -> bool {
     rustix::process::geteuid().is_root()
@@ -374,4 +374,99 @@ fn an_import_into_a_factory_reset_volume_gives_each_file_its_account() {
     let (created, id) = imported(&a, &target, &archive);
     assert!(!created, "the volume had a lock");
     assert_owners(&a, &target.paths, &id);
+}
+
+/// A tmpfs mounted at `path` for the life of the guard, or `None` where
+/// this container may not mount (no `CAP_SYS_ADMIN`): skipped then, unless
+/// `ANDROMEDA_TEST_SYS_ADMIN=1` promises it.
+struct Mounted(PathBuf);
+
+impl Mounted {
+    fn tmpfs(path: &Path) -> Option<Self> {
+        let ok = std::process::Command::new("mount")
+            .args(["-t", "tmpfs", "tmpfs"])
+            .arg(path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            assert!(
+                std::env::var("ANDROMEDA_TEST_SYS_ADMIN").ok().as_deref() != Some("1"),
+                "ANDROMEDA_TEST_SYS_ADMIN=1, but a tmpfs could not be mounted"
+            );
+            eprintln!("skipped: cannot mount here (no CAP_SYS_ADMIN)");
+            return None;
+        }
+        Some(Self(path.to_owned()))
+    }
+}
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("umount").arg(&self.0).status();
+    }
+}
+
+/// Staged on `target`, then going live: the refusal, with nothing recorded
+/// and nothing staged left.
+fn refused_before_going_live(a: &Accounts, target: &Vol, archive: &[u8]) -> StateError {
+    let (lock, _) = import::lock_volume(&target.paths, a).unwrap();
+    import::check_target(&lock).unwrap();
+    let staged = import::stage(&lock, a, &mut &archive[..], &options().1).unwrap();
+    let error = import::go_live(&lock, a, staged, &options().1).unwrap_err();
+    drop(lock);
+    let recorded = andromeda_runtime::audit::list_segments(&target.paths.audit_dir())
+        .unwrap()
+        .iter()
+        .any(|(_, p)| fs::read_to_string(p).unwrap().contains("state.imported"));
+    assert!(!recorded, "state.imported was written");
+    assert!(
+        andromeda_runtime::volume::import_pending(&target.paths)
+            .unwrap()
+            .is_none(),
+        "a staging directory was left"
+    );
+    error
+}
+
+/// #424 review, blocker 1: a live tree that is a mount point (renaming it
+/// would be EBUSY once the import was recorded, and every rerun with it)
+/// is refused before going live. Here the target's `lisa/` is a tmpfs.
+#[test]
+fn a_mount_point_in_the_target_is_refused_before_going_live() {
+    if !needs_root() {
+        return;
+    }
+    let Some(a) = accounts() else {
+        return;
+    };
+    let archive = exported(&a);
+    let target = volume(&a, false);
+    let Some(_mounted) = Mounted::tmpfs(&target.paths.lisa_home()) else {
+        return;
+    };
+    let error = refused_before_going_live(&a, &target, &archive);
+    assert!(error.to_string().contains("mount point"), "{error}");
+}
+
+/// A live directory on another mount (a rename into it is EXDEV) is found
+/// by the probe, before going live. Here `kernel/audit/imported/`, where
+/// the archive's audit log goes, is a tmpfs.
+#[test]
+fn a_live_directory_on_another_mount_is_refused_before_going_live() {
+    if !needs_root() {
+        return;
+    }
+    let Some(a) = accounts() else {
+        return;
+    };
+    let archive = exported(&a);
+    let target = volume(&a, false);
+    let imported = target.paths.audit_dir().join("imported");
+    dir(&imported, (a.kernel.uid, a.kernel.gid), 0o700);
+    let Some(_mounted) = Mounted::tmpfs(&imported) else {
+        return;
+    };
+    own(&imported, a.kernel.uid, a.kernel.gid, 0o700);
+    let error = refused_before_going_live(&a, &target, &archive);
+    assert!(error.to_string().contains("another filesystem"), "{error}");
 }

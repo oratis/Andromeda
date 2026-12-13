@@ -281,7 +281,7 @@ pub enum MigrationError {
     #[error("backup of {path} cannot be restored: {reason}")]
     BackupMismatch { path: String, reason: String },
     #[error(
-        "{} holds an import in progress or interrupted; run `andromeda state import` again to finish or roll it back",
+        "{} holds an import in progress or interrupted; run `sudo andromeda state import --resume` to finish or roll it back",
         .0.display()
     )]
     ImportPending(PathBuf),

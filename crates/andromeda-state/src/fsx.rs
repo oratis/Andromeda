@@ -82,6 +82,35 @@ pub(crate) fn stat_at(dir: BorrowedFd<'_>, name: &str) -> io::Result<Option<Stat
     }
 }
 
+/// Whether `name` in `dir` (stat `stat`, not followed) is a mount point:
+/// on another device than `dir`, or (Linux, where `statx` says) a mount
+/// root, as a bind mount of the same filesystem is.
+pub(crate) fn is_mount_point(dir: BorrowedFd<'_>, name: &str, stat: &Stat) -> io::Result<bool> {
+    let parent = rustix::fs::fstat(dir)?;
+    if dev(stat) != dev(&parent) {
+        return Ok(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{StatxAttributes, StatxFlags};
+        match rustix::fs::statx(
+            dir,
+            name,
+            AtFlags::NO_AUTOMOUNT | AtFlags::SYMLINK_NOFOLLOW,
+            StatxFlags::empty(),
+        ) {
+            Ok(x) if x.stx_attributes_mask.contains(StatxAttributes::MOUNT_ROOT) => {
+                return Ok(x.stx_attributes.contains(StatxAttributes::MOUNT_ROOT));
+            }
+            Ok(_) | Err(rustix::io::Errno::NOSYS) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = name;
+    Ok(false)
+}
+
 /// The kind of a stat.
 pub(crate) fn kind(stat: &Stat) -> FileType {
     FileType::from_raw_mode(stat.st_mode)
@@ -215,4 +244,27 @@ fn one(name: &str) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `/dev` is a mount of its own wherever these run (devfs on macOS,
+    /// devtmpfs or a container's tmpfs on Linux); a fresh directory is not.
+    #[test]
+    fn a_mount_point_is_told_from_a_directory() {
+        let root = open_dir(Path::new("/")).unwrap();
+        let dev = stat_at(root.as_fd(), "dev").unwrap().unwrap();
+        assert!(is_mount_point(root.as_fd(), "dev", &dev).unwrap());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open_dir(tmp.path()).unwrap();
+        mkdirat_plain(&dir, "sub");
+        let sub = stat_at(dir.as_fd(), "sub").unwrap().unwrap();
+        assert!(!is_mount_point(dir.as_fd(), "sub", &sub).unwrap());
+    }
+
+    fn mkdirat_plain(dir: &OwnedFd, name: &str) {
+        rustix::fs::mkdirat(dir, name, Mode::from_raw_mode(0o700)).unwrap();
+    }
 }

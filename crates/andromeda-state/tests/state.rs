@@ -696,22 +696,44 @@ fn a_staged_import_blocks_andromedad_until_a_rerun_rolls_it_back() {
     assert!(!target.paths.generations_dir().exists());
 }
 
-/// A link on the volume, here to a file of the same owner outside it, is
-/// never followed: the export is refused and nothing of the file travels.
+/// #424 review: a link in LISA's files or the workspace (symbolic or hard)
+/// is skipped and counted, never followed, and the export goes on; nothing
+/// of what it points to travels. Under `kernel/` or in the store one still
+/// refuses the export.
 #[test]
-fn an_export_refuses_a_link_on_the_volume() {
+fn links_are_skipped_in_lisa_and_the_workspace_and_refused_under_kernel() {
     let source = used_volume();
     let outside = source.paths.home().parent().unwrap().join("outside.txt");
     fs::write(&outside, "OUTSIDE-CANARY").unwrap();
-    std::os::unix::fs::symlink(&outside, source.paths.lisa_home().join("memory/link")).unwrap();
-    let lock = VolumeLock::take(&source.paths).unwrap();
-    let mut out = Vec::new();
-    let error = export(&lock, &accounts(), &export_options(), &mut out).unwrap_err();
-    assert!(error.to_string().contains("memory/link"), "{error}");
+    let lisa = source.paths.lisa_home();
+    std::os::unix::fs::symlink(&outside, lisa.join("memory/link")).unwrap();
+    fs::hard_link(&outside, lisa.join("memory/hard")).unwrap();
+    let workspace = source.paths.home().join("workspace");
+    mkdir(&workspace, 0o2775);
+    write(&workspace.join("x.txt"), "work\n", 0o664);
+    std::os::unix::fs::symlink(&outside, workspace.join("link")).unwrap();
+    let options = ExportOptions {
+        include_workspace: true,
+        ..export_options()
+    };
+    let (out, summary) = exported(&source, &options);
+    assert_eq!(summary.info.excluded.get(&Excluded::Link), Some(&3));
     assert!(
         !String::from_utf8_lossy(&out).contains("OUTSIDE-CANARY"),
         "a link was followed"
     );
+    let paths: Vec<String> = entries(&out).into_iter().map(|e| e.0).collect();
+    assert!(
+        !paths
+            .iter()
+            .any(|p| p.ends_with("/link") || p.ends_with("/hard")),
+        "{paths:?}"
+    );
+
+    std::os::unix::fs::symlink(&outside, source.paths.tasks_dir().join("t.json")).unwrap();
+    let lock = VolumeLock::take(&source.paths).unwrap();
+    let error = export(&lock, &accounts(), &export_options(), &mut Vec::new()).unwrap_err();
+    assert!(error.to_string().contains("kernel/tasks/t.json"), "{error}");
 }
 
 #[test]
@@ -737,8 +759,13 @@ fn an_import_stopped_while_going_live_is_finished_by_a_rerun() {
         import::check_target(&lock).unwrap();
         let staged =
             import::stage(&lock, &accounts(), &mut &archive[..], &import_options()).unwrap();
-        let stopped =
-            import::go_live_stopping_after(&lock, &accounts(), staged, &import_options(), 2);
+        let stopped = import::go_live_interrupted(
+            &lock,
+            &accounts(),
+            staged,
+            &import_options(),
+            import::Interrupt::Stop(2),
+        );
         assert!(stopped.is_err());
     }
     assert!(
@@ -785,4 +812,407 @@ fn an_import_stopped_while_going_live_is_finished_by_a_rerun() {
         import::resume(&lock, &accounts()).unwrap(),
         Resumed::Nothing
     );
+}
+
+/// No staging directory is left (andromedad may start).
+fn assert_nothing_pending(v: &Vol) {
+    assert!(
+        andromeda_runtime::volume::import_pending(&v.paths)
+            .unwrap()
+            .is_none(),
+        "a staging directory was left"
+    );
+}
+
+/// The target's live audit records, as JSON.
+fn records(paths: &Paths) -> Vec<Value> {
+    andromeda_runtime::audit::list_segments(&paths.audit_dir())
+        .unwrap()
+        .iter()
+        .flat_map(|(_, path)| {
+            fs::read(path)
+                .unwrap()
+                .split(|c| *c == b'\n')
+                .filter(|l| !l.is_empty())
+                .map(|l| serde_json::from_slice::<Value>(l).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn imported_records(paths: &Paths) -> Vec<Value> {
+    records(paths)
+        .into_iter()
+        .filter(|r| r["kind"] == "state.imported")
+        .collect()
+}
+
+/// Everything below `$ANDROMEDA_HOME` but `kernel/.lock` (whose pid each
+/// take rewrites) and the audit log (which may only grow).
+fn state_of(v: &Vol) -> BTreeMap<String, Vec<u8>> {
+    files_below(v.paths.home())
+        .into_iter()
+        .filter(|(p, _)| p != "kernel/.lock" && !p.starts_with("kernel/audit"))
+        .collect()
+}
+
+fn staged(target: &Vol, archive: &[u8]) -> (VolumeLock, import::Staged) {
+    let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
+    import::resume(&lock, &accounts()).unwrap();
+    import::check_target(&lock).unwrap();
+    let staged = import::stage(&lock, &accounts(), &mut &archive[..], &import_options()).unwrap();
+    (lock, staged)
+}
+
+/// #424 review, blocker 1: a non-empty workspace is refused before going
+/// live: nothing is recorded, the staged copy goes, the target is as it
+/// was (once, the refusal came after `state.imported`, and every rerun met
+/// it again).
+#[test]
+fn a_non_empty_workspace_is_refused_before_anything_is_recorded() {
+    let source = used_volume();
+    let workspace = source.paths.home().join("workspace");
+    mkdir(&workspace, 0o2775);
+    write(&workspace.join("x.txt"), "work\n", 0o664);
+    let options = ExportOptions {
+        include_workspace: true,
+        ..export_options()
+    };
+    let (archive, _) = exported(&source, &options);
+    let target = fresh_volume();
+    mkdir(&target.paths.home().join("workspace"), 0o2775);
+    write(
+        &target.paths.home().join("workspace/mine.txt"),
+        "mine\n",
+        0o664,
+    );
+    let before = state_of(&target);
+    let (lock, staged) = staged(&target, &archive);
+    let error = import::go_live(&lock, &accounts(), staged, &import_options()).unwrap_err();
+    assert_eq!(error.kind(), Kind::Conflict, "{error}");
+    assert!(
+        error.to_string().contains("workspace is not empty"),
+        "{error}"
+    );
+    drop(lock);
+    assert_eq!(
+        imported_records(&target.paths),
+        Vec::<Value>::new(),
+        "recorded"
+    );
+    assert_target_untouched(&target);
+    assert_eq!(state_of(&target), before);
+}
+
+/// An archive with no `kernel/` (crafted, but it passes verification):
+/// what is absent from the staging has nothing to move. It goes live, the
+/// target keeping its own ledger and task store (once, the move found no
+/// staged `kernel/` after the point of no return, and every rerun failed).
+#[test]
+fn an_archive_without_kernel_goes_live_and_moves_nothing_for_it() {
+    let source = used_volume();
+    let (archive, _) = exported(&source, &export_options());
+    let mut e = entries(&archive);
+    e.retain(|(path, ..)| !path.starts_with("andromeda-state/kernel"));
+    let crafted = repack(e, |info| {
+        info["includes"] = json!(["generations", "lisa"]);
+        info["audit"] = Value::Null;
+        info["usage"] = json!({"records": 0, "last_seq": 0});
+    });
+    let target = fresh_volume();
+    let usage_before = files_below(&target.paths.usage_dir());
+    import_into(&target, &crafted).unwrap();
+    assert_eq!(files_below(&target.paths.usage_dir()), usage_before);
+    assert!(target.paths.tasks_dir().exists());
+    assert_nothing_pending(&target);
+    assert_eq!(
+        GenerationStore::open(&target.paths.generations_dir())
+            .unwrap()
+            .list()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+/// A move that fails while going live (injected at the fourth move, after
+/// the target's `lisa/` went aside) undoes every step: the target is as it
+/// was, its old `lisa/` back, nothing staged is left, andromedad can start,
+/// and the log says the recorded import was rolled back.
+#[test]
+fn a_move_that_fails_while_going_live_rolls_every_step_back() {
+    let source = used_volume();
+    let (archive, summary) = exported(&source, &export_options());
+    let target = fresh_volume();
+    write(
+        &target.paths.lisa_home().join("config.env"),
+        "LISA=1\n",
+        0o640,
+    );
+    let before = state_of(&target);
+    let (lock, staged) = staged(&target, &archive);
+    let error = import::go_live_interrupted(
+        &lock,
+        &accounts(),
+        staged,
+        &import_options(),
+        import::Interrupt::Fail(3),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("every step was undone"),
+        "{error}"
+    );
+    drop(lock);
+    assert_eq!(state_of(&target), before);
+    assert_eq!(
+        fs::read_to_string(target.paths.lisa_home().join("config.env")).unwrap(),
+        "LISA=1\n"
+    );
+    assert_target_untouched(&target);
+    andromeda_runtime::volume::ensure_volume(&target.paths, now()).unwrap();
+    let imported = imported_records(&target.paths);
+    assert_eq!(imported.len(), 2, "{imported:?}");
+    let id = summary.info.export_id.to_string();
+    assert_eq!(imported[0]["data"]["export_id"], id);
+    assert_eq!(imported[1]["data"]["outcome"], "rolled_back");
+    assert_eq!(imported[1]["data"]["imported_seq"], imported[0]["seq"]);
+}
+
+/// Even on a qualifying target the old `lisa/` is kept until the import is
+/// done: stopped after its move, it is in the staging directory, and the
+/// rerun that finishes the import removes it only then.
+#[test]
+fn the_old_lisa_is_kept_until_the_import_is_done() {
+    let source = used_volume();
+    let (archive, _) = exported(&source, &export_options());
+    let target = fresh_volume();
+    write(
+        &target.paths.lisa_home().join("config.env"),
+        "LISA=1\n",
+        0o640,
+    );
+    mkdir(&target.paths.lisa_home().join(".home"), 0o700);
+    let (lock, staged) = staged(&target, &archive);
+    let staging = import::staging_dir(&target.paths, &staged);
+    // generations, usage, tasks, lisa: four moves.
+    let stopped = import::go_live_interrupted(
+        &lock,
+        &accounts(),
+        staged,
+        &import_options(),
+        import::Interrupt::Stop(4),
+    );
+    assert!(stopped.is_err());
+    assert_eq!(
+        fs::read_to_string(staging.join("old/3/config.env")).unwrap(),
+        "LISA=1\n",
+        "the old lisa/ kept aside"
+    );
+    assert!(matches!(
+        import::resume(&lock, &accounts()).unwrap(),
+        Resumed::Finished(_)
+    ));
+    assert!(!staging.exists());
+    assert_nothing_pending(&target);
+}
+
+/// The coordinator's ruling: a paired or configured `lisa/` (devices, the
+/// Warden store, memory) is refused before the lock, with nothing touched
+/// (not the lock's pid, no staging, no resume), and by class and count,
+/// never naming a file. Under the lock `check_target` refuses it too.
+#[test]
+fn a_lisa_in_use_is_refused_with_nothing_touched() {
+    let target = fresh_volume();
+    let lisa = target.paths.lisa_home();
+    write(&lisa.join("devices.json"), "{}", 0o600);
+    write(&lisa.join("warden/secret.key"), CANARY, 0o600);
+    write(&lisa.join("warden/secrets.enc.json"), CANARY, 0o600);
+    write(&lisa.join("memory/a.md"), "a\n", 0o600);
+    write(&lisa.join("memory/b.md"), "b\n", 0o600);
+    write(&lisa.join("config.env"), "LISA=1\n", 0o640);
+    let lock_before = fs::read(target.paths.kernel_lock()).unwrap();
+    let before = files_below(target.paths.home());
+    let error = import::refuse_configured_lisa(&target.paths).unwrap_err();
+    assert_eq!(error.kind(), Kind::Conflict);
+    let StateError::LisaInUse(classes) = &error else {
+        panic!("{error}");
+    };
+    assert_eq!(
+        classes,
+        &vec![
+            (andromeda_state::LisaClass::Devices, 1),
+            (andromeda_state::LisaClass::WardenStore, 2),
+            (andromeda_state::LisaClass::Memory, 2),
+        ]
+    );
+    let text = error.to_string();
+    assert!(text.contains("factory-reset --level lisa"), "{text}");
+    assert!(
+        !text.contains("secret.key") && !text.contains(CANARY),
+        "{text}"
+    );
+    assert_eq!(fs::read(target.paths.kernel_lock()).unwrap(), lock_before);
+    assert_eq!(files_below(target.paths.home()), before);
+
+    let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
+    assert!(matches!(
+        import::check_target(&lock),
+        Err(StateError::LisaInUse(_))
+    ));
+}
+
+/// Under the lock, anything else no generation tracks disqualifies the
+/// target too (here on a volume with no store, which tracks nothing):
+/// counted as other files. `config.env` and `.home/` are what a reset
+/// leaves, and qualify.
+#[test]
+fn any_untracked_lisa_file_disqualifies_the_target() {
+    let target = empty_volume();
+    let lisa = target.paths.lisa_home();
+    write(&lisa.join("config.env"), "LISA=1\n", 0o640);
+    write(&lisa.join(".home/.profile"), "x\n", 0o600);
+    {
+        let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
+        import::check_target(&lock).unwrap();
+    }
+    write(&lisa.join("SOUL.md"), "me\n", 0o600);
+    import::refuse_configured_lisa(&target.paths).unwrap();
+    let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
+    let error = import::check_target(&lock).unwrap_err();
+    assert!(
+        matches!(&error, StateError::LisaInUse(c) if c == &vec![(andromeda_state::LisaClass::Other, 1)]),
+        "{error}"
+    );
+}
+
+/// ADR 0007: a journal that cannot be read is refused and left, never taken
+/// for an import that had not gone live and deleted.
+#[test]
+fn an_unreadable_journal_is_refused_and_kept() {
+    let target = fresh_volume();
+    let staging = target.paths.home().join(".import-5e0c");
+    mkdir(&staging, 0o700);
+    write(&staging.join("journal.json"), "{\"v\":1,\"phase\":", 0o600);
+    let lock = VolumeLock::take(&target.paths).unwrap();
+    let error = import::resume(&lock, &accounts()).unwrap_err();
+    assert!(error.to_string().contains("cannot be read"), "{error}");
+    assert!(staging.join("journal.json").exists(), "deleted");
+}
+
+/// `state.imported` is written once per import: stopped after it and
+/// before the journal said placing, the rerun finds it by the import's id
+/// and finishes, without a second record. Stopped before it, the rerun
+/// throws the staging away and records nothing.
+#[test]
+fn the_import_is_recorded_once_whatever_the_rerun() {
+    let source = used_volume();
+    let (archive, summary) = exported(&source, &export_options());
+    let target = fresh_volume();
+    {
+        let (lock, staged) = staged(&target, &archive);
+        let stopped = import::go_live_interrupted(
+            &lock,
+            &accounts(),
+            staged,
+            &import_options(),
+            import::Interrupt::AfterRecord,
+        );
+        assert!(stopped.is_err());
+    }
+    let lock = VolumeLock::take(&target.paths).unwrap();
+    assert!(matches!(
+        import::resume(&lock, &accounts()).unwrap(),
+        Resumed::Finished(_)
+    ));
+    drop(lock);
+    let imported = imported_records(&target.paths);
+    assert_eq!(imported.len(), 1, "{imported:?}");
+    assert_eq!(
+        imported[0]["data"]["export_id"],
+        summary.info.export_id.to_string()
+    );
+    assert_nothing_pending(&target);
+
+    let target = fresh_volume();
+    {
+        let (lock, staged) = staged(&target, &archive);
+        let stopped = import::go_live_interrupted(
+            &lock,
+            &accounts(),
+            staged,
+            &import_options(),
+            import::Interrupt::BeforeRecord,
+        );
+        assert!(stopped.is_err());
+    }
+    let lock = VolumeLock::take(&target.paths).unwrap();
+    assert!(matches!(
+        import::resume(&lock, &accounts()).unwrap(),
+        Resumed::RolledBack(_)
+    ));
+    drop(lock);
+    assert_eq!(imported_records(&target.paths), Vec::<Value>::new());
+    assert_target_untouched(&target);
+}
+
+/// Unpacking is held to EXPORT.json's counts as it reads, and the volume's
+/// free space is checked before anything is staged.
+#[test]
+fn unpacking_is_bounded_and_needs_the_room_first() {
+    let source = used_volume();
+    let (archive, _) = exported(&source, &export_options());
+    // One file more than EXPORT.json says, refused as it is read.
+    let mut e = entries(&archive);
+    e.push((
+        "andromeda-state/lisa/extra.md".into(),
+        0o600,
+        "harness".into(),
+        Some(b"x".to_vec()),
+    ));
+    let mut info: Value = serde_json::from_slice(e[1].3.as_ref().unwrap()).unwrap();
+    let files = info["files"].clone();
+    let bytes = info["bytes"].clone();
+    let over = repack(e, |i| {
+        i["files"] = files;
+        i["bytes"] = bytes;
+    });
+    let target = fresh_volume();
+    let error = import_into(&target, &over).unwrap_err();
+    assert!(error.to_string().contains("holds more than"), "{error}");
+    assert_target_untouched(&target);
+    // More bytes than the volume has: refused before staging.
+    info["bytes"] = json!(u64::MAX / 4);
+    let huge = repack(entries(&archive), |i| i["bytes"] = json!(u64::MAX / 4));
+    let error = import_into(&target, &huge).unwrap_err();
+    assert!(error.to_string().contains("bytes free"), "{error}");
+    assert_target_untouched(&target);
+}
+
+/// Nothing in the workspace travels writable by others: an export leaves
+/// the bit out, an import refuses an archive that has it.
+#[test]
+fn the_workspace_is_never_writable_by_others() {
+    let source = used_volume();
+    let workspace = source.paths.home().join("workspace");
+    mkdir(&workspace, 0o2775);
+    write(&workspace.join("open.txt"), "open\n", 0o666);
+    let options = ExportOptions {
+        include_workspace: true,
+        ..export_options()
+    };
+    let (archive, _) = exported(&source, &options);
+    let mut e = entries(&archive);
+    let open = e
+        .iter_mut()
+        .find(|x| x.0 == "andromeda-state/workspace/open.txt")
+        .unwrap();
+    assert_eq!(open.1, 0o664, "exported without others' write");
+    open.1 = 0o666;
+    let crafted = repack(e, |_| {});
+    let target = fresh_volume();
+    let error = import_into(&target, &crafted).unwrap_err();
+    assert_eq!(error.kind(), Kind::Verification, "{error}");
+    assert!(error.to_string().contains("wider than allowed"), "{error}");
+    assert_target_untouched(&target);
 }

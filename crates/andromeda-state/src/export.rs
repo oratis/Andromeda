@@ -226,7 +226,7 @@ pub(crate) fn refuse_pending(lock: &VolumeLock) -> Result<(), StateError> {
         volume::import_pending(paths).map_err(|e| StateError::Refused(e.to_string()))?
     {
         return Err(StateError::Pending(format!(
-            "{} holds an import in progress or interrupted; run `andromeda state import` again first",
+            "{} holds an import in progress or interrupted; run `sudo andromeda state import --resume` first",
             staging.display()
         )));
     }
@@ -544,8 +544,20 @@ impl Walk<'_> {
         dir: bool,
         rel: &str,
     ) -> Result<(), StateError> {
+        Self::mode_ok_with(area, stat, dir, rel, 0)
+    }
+
+    /// [`Self::mode_ok`], `masked` bits allowed (they are left out of the
+    /// archive rather than refused).
+    fn mode_ok_with(
+        area: Area,
+        stat: &rustix::fs::Stat,
+        dir: bool,
+        rel: &str,
+        masked: u32,
+    ) -> Result<(), StateError> {
         let mode = fsx::mode(stat);
-        if mode & !area.max_mode(dir) != 0 {
+        if mode & !(area.max_mode(dir) | masked) != 0 {
             return Err(StateError::Refused(format!(
                 "{rel} has mode {mode:o}, wider than {:o}; run `andromeda rescue fix-perms` first",
                 area.max_mode(dir)
@@ -566,10 +578,21 @@ impl Walk<'_> {
     }
 
     fn push_file(&mut self, rel: &str, stat: &rustix::fs::Stat, role: Role, len: u64) {
+        self.push_file_mode(rel, stat, fsx::mode(stat), role, len);
+    }
+
+    fn push_file_mode(
+        &mut self,
+        rel: &str,
+        stat: &rustix::fs::Stat,
+        mode: u32,
+        role: Role,
+        len: u64,
+    ) {
         self.items.push(Item {
             rel: rel.to_owned(),
             dir: false,
-            mode: fsx::mode(stat),
+            mode,
             role,
             len,
             ino: stat.st_ino,
@@ -629,9 +652,23 @@ impl Walk<'_> {
             let stat = fsx::stat_at(dir.as_fd(), &name)
                 .map_err(|e| StateError::Refused(format!("{path}: {e}")))?
                 .ok_or_else(|| StateError::Refused(format!("{path} disappeared")))?;
-            match fsx::kind(&stat) {
+            // LISA's files and the workspace are the agent's to shape: a
+            // link there (symbolic or hard) or a special file is skipped
+            // and counted, never followed (#424 review). Under `kernel/`
+            // and in the store one refuses the export below.
+            let kind = fsx::kind(&stat);
+            if matches!(area, Area::Lisa | Area::Workspace)
+                && (!matches!(kind, FileType::Directory | FileType::RegularFile)
+                    || (kind == FileType::RegularFile && stat.st_nlink != 1))
+            {
+                *self.excluded.entry(Excluded::Link).or_default() += 1;
+                continue;
+            }
+            // Nothing in the workspace is written as writable by others.
+            let others = if area == Area::Workspace { 0o002 } else { 0 };
+            match kind {
                 FileType::Directory => {
-                    Self::mode_ok(area, &stat, true, &path)?;
+                    Self::mode_ok_with(area, &stat, true, &path, others)?;
                     let role = self.role_of(area, stat.st_uid, &path)?;
                     self.dir_item(&path, fsx::mode(&stat) & area.max_mode(true), role);
                     let sub = fsx::open_dir_at(dir.as_fd(), &name)
@@ -642,7 +679,7 @@ impl Walk<'_> {
                     let (file, stat) = fsx::open_file_at(dir.as_fd(), &name)
                         .map_err(|e| StateError::Refused(format!("{path}: {e}")))?;
                     drop(file);
-                    Self::mode_ok(area, &stat, false, &path)?;
+                    Self::mode_ok_with(area, &stat, false, &path, others)?;
                     let role = self.role_of(area, stat.st_uid, &path)?;
                     let size = u64::try_from(stat.st_size).unwrap_or(0);
                     let len = if area == Area::Usage && fsx::has_ext(&name, "jsonl") {
@@ -654,7 +691,13 @@ impl Walk<'_> {
                     } else {
                         size
                     };
-                    self.push_file(&path, &stat, role, len);
+                    self.push_file_mode(
+                        &path,
+                        &stat,
+                        fsx::mode(&stat) & area.max_mode(false),
+                        role,
+                        len,
+                    );
                 }
                 other => {
                     return Err(StateError::Refused(format!(

@@ -131,6 +131,12 @@ impl Volume {
     fn archive(&self) -> PathBuf {
         self.dir.path().join("backup.tar")
     }
+
+    /// What `rescue factory-reset --level lisa` leaves: nothing here (no
+    /// generation tracks a LISA file in these fixtures).
+    fn reset_lisa(&self) {
+        fs::remove_dir_all(self.paths.lisa_home().join("memory")).unwrap();
+    }
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -238,7 +244,8 @@ fn refusals_have_their_exit_codes() {
         !empty.paths.kernel_dir().exists(),
         "a missing archive changed the volume"
     );
-    // A volume with a history (here, a task record).
+    // A volume with a history (here, a task record), its lisa/ reset.
+    source.reset_lisa();
     fs::write(
         source.paths.tasks_dir().join("t.00000000000000000000.json"),
         "{}",
@@ -401,4 +408,66 @@ fn an_export_to_a_terminal_is_refused() {
         "4242\n",
         "the lock was taken"
     );
+}
+
+/// The coordinator's ruling on #424: a target whose lisa/ is in use (here
+/// LISA's memory and a paired device) is refused even with --yes, by class
+/// and count, pointing to `rescue factory-reset --level lisa`; before the
+/// lock, so nothing on the volume changes (not the lock's pid, no resume,
+/// nothing staged).
+#[test]
+fn a_lisa_in_use_is_refused_even_with_yes_and_changes_nothing() {
+    if skip_as_root() {
+        return;
+    }
+    let source = volume(true);
+    let archive = exported(&source);
+    let target = volume(true);
+    fs::write(target.paths.lisa_home().join("devices.json"), "{}").unwrap();
+    sentinels(&target);
+    let out = target.state(&["import", archive.to_str().unwrap(), "--yes"], true);
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("lisa/ is in use (devices 1 · memory 1)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("factory-reset --level lisa"), "{stderr}");
+    assert!(!stderr.contains("notes.md"), "{stderr}");
+    untouched(&target);
+}
+
+/// `state import --resume`: no archive is read; an import cut short is
+/// finished or rolled back (here one that never got past staging), and with
+/// nothing pending it says so.
+#[test]
+fn resume_needs_no_archive() {
+    if skip_as_root() {
+        return;
+    }
+    let target = volume(true);
+    let staging = target.paths.home().join(".import-5e0c");
+    fs::create_dir(&staging).unwrap();
+    private(&staging, 0o700);
+    let out = target.state(&["import", "--resume"], true);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(!staging.exists(), "not rolled back");
+    assert!(
+        text(&out.stdout).contains(".import-5e0c"),
+        "{}",
+        text(&out.stdout)
+    );
+    let out = target.state(&["import", "--resume"], true);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("nothing to resume"),
+        "{}",
+        text(&out.stdout)
+    );
+    let out = target.state(&["--json", "import", "--resume"], true);
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json, serde_json::json!({"resumed": null}));
+    // An archive and --resume together are a usage error.
+    let out = target.state(&["import", "x.tar", "--resume"], true);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
 }

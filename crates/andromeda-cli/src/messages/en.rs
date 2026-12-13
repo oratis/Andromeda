@@ -1796,6 +1796,21 @@ fn excluded_class(class: &str) -> &str {
         "audit_quarantine" => "the audit quarantine",
         "scratch" => "locks and interrupted writes",
         "ledger_folded" => "folded ledger files",
+        "link" => "links in LISA's files and the workspace",
+        other => other,
+    }
+}
+
+fn lisa_class(class: &str) -> &str {
+    match class {
+        "pairing" => "pairing",
+        "devices" => "devices",
+        "warden_store" => "the Warden store",
+        "accounts" => "accounts",
+        "memory" => "memory",
+        "sessions" => "sessions",
+        "other_credentials" => "other credentials",
+        "other" => "other files",
         other => other,
     }
 }
@@ -1904,5 +1919,20 @@ fn state(message: &StateMsg) -> String {
         StateMsg::AuditArchive { path } => format!("The archive's audit log is kept apart in {path}"),
         StateMsg::ReenterKeys { names } => format!("Keys to enter again: {names} (andromeda keys add)"),
         StateMsg::NewSigningKey => "andromedad makes a new signing key at its next start".to_owned(),
+        StateMsg::LisaInUse { classes } => format!(
+            "the target's lisa/ is in use ({}); it must hold only what `sudo andromeda rescue factory-reset --level lisa` leaves (--yes does not override this)",
+            classes
+                .iter()
+                .map(|(class, n)| format!("{} {n}", lisa_class(class)))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ),
+        StateMsg::UnknownGroup { group } => format!(
+            "[accounts] workspace_group names {group}, which is no group on this host"
+        ),
+        StateMsg::NothingToResume => "no import was cut short: nothing to resume".to_owned(),
+        StateMsg::FinishedEarlier { staging } => format!(
+            "an earlier import ({staging}) was finished and is now the volume's; this archive was not imported"
+        ),
     }
 }

@@ -115,7 +115,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 3 | `kernel_permissions` | 65 | `/var/lib/andromeda/kernel/secrets/anthropic_api_key is mode 0644, must be 0600 or stricter (and 2 more)` | 同上 |
 | 4 | `volume_version_invalid` | 65 | `/var/lib/andromeda/VERSION is not a single integer` | `rescue status` 后人工判断 |
 | 4 | `volume_unversioned` | 65 | `/var/lib/andromeda/VERSION is missing but kernel/ is not empty; refusing to guess the schema` | 同上（T03 `MigrationError::Unversioned`） |
-| 4 | `import_pending` | 65 | ``/var/lib/andromeda/.import-5e0c… holds an import in progress or interrupted; run `andromeda state import` again to finish or roll it back`` | 以 root 停机重跑 `state import`（T10-18：完成或撤销那次导入） |
+| 4 | `import_pending` | 65 | ``/var/lib/andromeda/.import-5e0c… holds an import in progress or interrupted; run `sudo andromeda state import --resume` to finish or roll it back`` | 停机后 `sudo andromeda state import --resume`（T10-18：完成或撤销那次导入，不读导出包） |
 | 4 | `volume_too_new` | 65 | `state volume schema 2 is newer than this andromedad supports (up to 1); refusing to start so the volume is not damaged` | 换回较新的镜像，或运行手册 D |
 | 4 | `insufficient_space` | 65 | `migration 1→2 needs 2 × 412 MiB free; 310 MiB available` | 腾出空间（T03 的预检） |
 | 4 | `migration_failed` | 65 | `migration 1→2 ("<名称>") failed in phase prepare: <错误>; the volume is unchanged (VERSION 1); details in kernel/migrations/journal.json` | 报告缺陷；换回旧镜像 |
@@ -511,14 +511,26 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 导入全程持有 `kernel/.lock`，守护进程因此不能在导入中途启动。从未启动过的卷没有锁：导入先建好 `kernel/` 与 `.lock`，属主为内核账户（取自部署配置）。
 
 1. 目标卷必须是空的，或只有出厂状态：`generations/`、`kernel/usage/`、`kernel/tasks/` 各自不存在，或只是一次首次启动留下的（只有第 1 代即出厂代际、它是当前与 `good`、没有固定的；
-   账本没有记录也没有快照；没有任务记录）。否则拒绝，提示先做 `all` 级重置。这三处、`lisa/` 与 `VERSION` 整体替换，审计日志保留。
-2. 先完整读一遍：`format_version` 受支持；`andromeda_version` 不比本程序新；`volume_schema` 不高于本程序的 `CURRENT`（较低则下次启动时按 §3.6 迁移）；条目只能是普通文件与目录、路径都落在上表允许的前缀内、
+   账本没有记录也没有快照；没有任务记录），并且 **`lisa/` 为空**：不存在，或只有 `rescue factory-reset --level lisa` 留下的内容（当前代际跟踪的路径、`config.env`、`.home/`，
+   以及通往它们的目录和作为目录的 `skills/`、`plugins/`），别的任何东西都不行（协调方对 #424 的裁定）。否则拒绝，提示先做 `all` 级重置。
+   `lisa/` 不合格时的拒绝按类给出个数（配对、设备、Warden 存储、账户、记忆、会话、其他凭据、其他文件），不列文件名，提示 `sudo andromeda rescue factory-reset --level lisa`，`--yes` 也越不过；
+   能命名的几类在取锁之前就查（卷上什么都不变，连锁里的 pid 都不写），其余在锁内对照当前代际的跟踪路径再查一遍。
+   这三处、`lisa/` 与 `VERSION` 整体替换，审计日志保留。
+2. 暂存之前先看卷上的空间（导出包的字节数加 64 MiB 余量，以及足够的 inode）；读的过程中文件数、字节数一超过 `EXPORT.json` 所说就拒绝，目录数不超过文件数的两倍加 65536。
+   先完整读一遍：`format_version` 受支持；`andromeda_version` 不比本程序新；`volume_schema` 不高于本程序的 `CURRENT`（较低则下次启动时按 §3.6 迁移）；条目只能是普通文件与目录、路径都落在上表允许的前缀内、
    没有 `..`、绝对路径、符号链接、硬链接与设备文件，导出包不该有的（凭据、草稿、未包含的部分）一律拒绝；树摘要与文件数、字节数一致；对象文件的 sha256 等于文件名。
    解到暂存目录之后再以本程序的类型全部读一遍：代际仓能像守护进程那样打开（每代的元数据、清单与对象，指针都指向存在的代际），审计归档的链完整，账本的链完整且没有撕裂尾，任务记录都读得了，
    与 `EXPORT.json` 的计数一致。任一不符即拒绝，删掉暂存目录，目标卷不变。
-3. 解到 `$ANDROMEDA_HOME/.import-<export_id>/`，属主与权限按 00 §3.3 设置（导出包按角色记属主，导入映射到部署配置的账户）；校验通过后追加导入记录，暂存目录里的 journal 转为“放置中”，
-   再逐个 `rename` 到位（被替换的旧内容先移进暂存目录）；`VERSION` 取导出包的 `volume_schema`，最后一个到位。中途断电或出错时重跑 `state import`：“暂存中”的撤销、“放置中”的接着完成；
-   暂存目录存在期间守护进程拒绝启动（§3.5 `import_pending`）。
+3. 解到 `$ANDROMEDA_HOME/.import-<export_id>/`，属主与权限按 00 §3.3 设置（导出包按角色记属主，导入映射到部署配置的账户；工作区的组必须解析得到，不拿内核账户的组顶替；
+   工作区里任何条目都不能让其他人可写，导出时去掉这一位，导入时有这一位的拒绝）。
+   校验通过后、记录导入之前，先查完一切能事先知道的（#424 评审）：暂存目录里没有的部分（例如导出包没有 `kernel/`）就不移动；导出包含工作区时目标的工作区必须为空；
+   要挪开的现有目录都不能是挂载点（`rename` 会 EBUSY）；每个目标目录都要能从暂存目录 `rename` 进去再挪回来（用一个探测文件试，另一个文件系统或挂载点会 EXDEV）。任一不符即拒绝，不写记录，删掉暂存目录。
+   然后 journal 转为“记录中”，追加导入记录 `state.imported`（每次导入只写一次：重跑时按导入 ID 在链尾找它），journal 转为“放置中”，再逐个 `rename` 到位：
+   被替换的旧内容（包括旧的 `lisa/`）先移进暂存目录的 `old/`，导入完成之后才随暂存目录删掉；`VERSION` 取导出包的 `volume_schema`，最后一个到位。
+   某一步移动失败时逐步撤回（journal 转为“撤回中”）：已放好的移回暂存目录，旧内容从 `old/` 放回原处，目标卷回到导入之前，再追加一条 `state.imported`（`outcome: "rolled_back"`，
+   `imported_seq` 指向前一条），删掉暂存目录并报告失败。中途断电或出错时运行 `sudo andromeda state import --resume`（不读导出包）：“暂存中”的撤销，“记录中”的找到记录就接着放置、
+   找不到就撤销，“放置中”的接着完成，“撤回中”的接着撤回；journal 读不了时拒绝并保留暂存目录（ADR 0007：读不了的东西不删），由人查看后处理。
+   带导出包重跑时也先做这一步；若它完成了之前那次导入，这次的导出包不再导入（卷上已是那次导入的内容）。暂存目录存在期间守护进程拒绝启动（§3.5 `import_pending`）。
 4. 审计不并入现有链：放到 `kernel/audit/imported/<export_id>/`（与 T03 的 `quarantine/` 一样不参与链校验），可用 `andromeda audit verify --file` 单独校验；
    空卷上没有现有链时，导入记录 `state.imported` 就是新链的第一条；已有链时继续追加（§11 第 2 条）。
 5. 当前代际的元数据置 `tainted = true`（待复核）：这些能力是在另一台机器上批准的。
@@ -531,7 +543,8 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 | `rescue` 时守护进程在跑但不应答 | 拿不到锁，打印 PID，不提供强行继续（T10 §4.8） |
 | 撤销迁移或出厂重置中途断电 | 重跑同一命令：撤销按 `migrations/journal.json` 的 `undo` 进度继续，重置的删除是幂等的；`VERSION` 与 `current` 始终原子写 |
 | 导出包被篡改 | 树摘要或对象摘要不符，导入拒绝；摘要被一并重算的，由代际仓、审计归档、账本的校验与 `EXPORT.json` 计数的比对拒绝 |
-| 导入中途断电 | 暂存目录与 journal 留着，守护进程以 `import_pending` 拒绝启动；重跑 `state import`：尚未生效的撤销，已在放置的接着完成，审计记录不重复写 |
+| 导入中途断电 | 暂存目录与 journal 留着，守护进程以 `import_pending` 拒绝启动；`sudo andromeda state import --resume`：尚未记录的撤销，已记录或已在放置的接着完成，撤回中的接着撤回，审计记录不重复写 |
+| 导入放置时某一步移动失败 | 逐步撤回，目标卷回到导入之前（旧的 `lisa/` 也放回），记一条 `outcome: "rolled_back"` 的 `state.imported`，报告失败；事先能查的（工作区非空、挂载点、跨文件系统）在记录之前就拒绝 |
 | 导出到状态卷本身所在的文件系统且空间不足 | 写失败，删除半成品，退出 1 |
 | 镜像升级后出厂层与覆盖冲突、覆盖无法解析 | 按 T08 §4.12：停在“上一代覆盖 + 新出厂层”，仍失败则只用新出厂层并提示 |
 | 安全模式下操作员提交变更 | 允许（操作员变更不经 LISA）；变更会重启 `lisa` 时（T08 §4.8 的重载表），验证里的 `lisa.health` 通过即退出安全模式，否则安全模式保持 |

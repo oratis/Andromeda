@@ -408,6 +408,21 @@ pub(crate) enum StateMsg {
         names: String,
     },
     NewSigningKey,
+    /// The target's `lisa/` holds more than `rescue factory-reset --level
+    /// lisa` leaves: by class and count.
+    LisaInUse {
+        classes: Vec<(String, u64)>,
+    },
+    /// `[accounts] workspace_group` names no group.
+    UnknownGroup {
+        group: String,
+    },
+    /// `--resume` found no import cut short.
+    NothingToResume,
+    /// A rerun finished an earlier import: this archive was not imported.
+    FinishedEarlier {
+        staging: String,
+    },
 }
 
 /// What `rescue clear-*` clears.
@@ -2242,6 +2257,10 @@ mod tests {
             StateMsg::AuditArchive { .. } => "AuditArchive",
             StateMsg::ReenterKeys { .. } => "ReenterKeys",
             StateMsg::NewSigningKey => "NewSigningKey",
+            StateMsg::LisaInUse { .. } => "LisaInUse",
+            StateMsg::UnknownGroup { .. } => "UnknownGroup",
+            StateMsg::NothingToResume => "NothingToResume",
+            StateMsg::FinishedEarlier { .. } => "FinishedEarlier",
         }
     }
 
@@ -2281,6 +2300,10 @@ mod tests {
         "AuditArchive",
         "ReenterKeys",
         "NewSigningKey",
+        "LisaInUse",
+        "UnknownGroup",
+        "NothingToResume",
+        "FinishedEarlier",
     ];
 
     #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
@@ -2334,6 +2357,7 @@ mod tests {
                     (text("lisa_secret_store"), 12),
                     (text("lisa_sessions"), 2),
                     (text("scratch"), 1),
+                    (text("link"), 3),
                 ],
             },
             StateMsg::Written {
@@ -2412,6 +2436,20 @@ mod tests {
                 names: text("anthropic_api_key, openrouter_api_key"),
             },
             StateMsg::NewSigningKey,
+            StateMsg::LisaInUse {
+                classes: vec![
+                    (text("devices"), 1),
+                    (text("warden_store"), 4),
+                    (text("memory"), 12),
+                ],
+            },
+            StateMsg::UnknownGroup {
+                group: text("andromeda-ws"),
+            },
+            StateMsg::NothingToResume,
+            StateMsg::FinishedEarlier {
+                staging: text(".import-5e0c"),
+            },
         ]
     }
 

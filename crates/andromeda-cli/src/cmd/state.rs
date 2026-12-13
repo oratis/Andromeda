@@ -66,8 +66,17 @@ pub(crate) struct ExportArgs {
 #[derive(Debug, clap::Args)]
 pub(crate) struct ImportArgs {
     /// The archive to read, or `-` for stdin.
-    #[arg(value_name = "PATH|-")]
-    path: String,
+    #[arg(
+        value_name = "PATH|-",
+        required_unless_present = "resume",
+        conflicts_with = "resume"
+    )]
+    path: Option<String>,
+    /// Only finish or roll back an import that was cut short (andromedad
+    /// refuses to start with `import_pending` until then); no archive is
+    /// read.
+    #[arg(long)]
+    resume: bool,
     /// Go on when `state.imported` cannot be written to the audit log; the
     /// record goes to `logs/rescue.log`.
     #[arg(long)]
@@ -108,7 +117,18 @@ fn volume(output: Output) -> Result<(Paths, Accounts), CliError> {
     let kernel = id("kernel", "andromeda")?;
     let harness = id("harness", "lisa")?;
     let tool = id("tool", "agent")?;
-    let workspace_gid = group(&name("workspace_group", "andromeda-ws")).unwrap_or(kernel.gid);
+    // No stand-in: the workspace's files would land in the wrong group
+    // (#424 review).
+    let workspace_group = name("workspace_group", "andromeda-ws");
+    let workspace_gid = group(&workspace_group).ok_or_else(|| {
+        failed(
+            output,
+            exit::RUNTIME,
+            StateMsg::UnknownGroup {
+                group: sanitize_line(&workspace_group),
+            },
+        )
+    })?;
     Ok((
         paths,
         Accounts {
@@ -165,6 +185,15 @@ fn explained(output: Output, error: &StateError) -> CliError {
         StateError::Pending(_) => (exit::CONFLICT, StateMsg::Pending { error: text }),
         StateError::Audit(_) => (exit::RUNTIME, StateMsg::AuditRefused { error: text }),
         StateError::Refused(_) => (exit::RUNTIME, StateMsg::Refused { error: text }),
+        StateError::LisaInUse(classes) => (
+            exit::CONFLICT,
+            StateMsg::LisaInUse {
+                classes: classes
+                    .iter()
+                    .map(|(class, n)| (class.name().to_owned(), *n))
+                    .collect(),
+            },
+        ),
         StateError::Lock(_) | StateError::Io { .. } => match error.kind() {
             Kind::NotFound => (exit::NOT_FOUND, StateMsg::Io { error: text }),
             _ => (exit::RUNTIME, StateMsg::Io { error: text }),
@@ -445,24 +474,31 @@ fn import(
     args: &ImportArgs,
 ) -> Result<(), CliError> {
     let output = context.output;
-    let from_stdin = args.path == "-";
+    let Some(path) = args.path.as_deref() else {
+        return resume_only(output, paths, accounts);
+    };
+    let from_stdin = path == "-";
     // An import that could only be refused at the confirmation is refused
     // now, before anything is locked, resumed (which may finish or roll
     // back an earlier import) or read (Track C's review).
     if let Some(refused) = cannot_confirm(context.yes, from_stdin) {
         return Err(failed(output, exit::CONFLICT, refused));
     }
+    // So is a target whose lisa/ is in use (pairing, devices, the Warden
+    // store, accounts, memory): before the lock, nothing on the volume
+    // changes; `--yes` does not override it (the coordinator's ruling).
+    import::refuse_configured_lisa(paths).map_err(|e| explained(output, &e))?;
     // Before the lock: a missing archive changes nothing on the volume.
     let mut input: Box<dyn Read> = if from_stdin {
         Box::new(std::io::stdin().lock())
     } else {
-        let file = File::open(&args.path).map_err(|e| {
+        let file = File::open(path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 failed(
                     output,
                     exit::NOT_FOUND,
                     StateMsg::ArchiveMissing {
-                        path: sanitize_line(&args.path),
+                        path: sanitize_line(path),
                     },
                 )
             } else {
@@ -470,7 +506,7 @@ fn import(
                     output,
                     exit::RUNTIME,
                     StateMsg::Io {
-                        error: sanitize_line(&format!("{}: {e}", args.path)),
+                        error: sanitize_line(&format!("{path}: {e}")),
                     },
                 )
             }
@@ -492,6 +528,17 @@ fn import(
     })?;
     let resumed = import::resume(&lock, accounts).map_err(|e| explained(output, &e))?;
     let resumed_json = resumed_note(&say, &resumed)?;
+    // The earlier import is now the volume's: this archive is not imported
+    // over it.
+    if let Resumed::Finished(staging) = &resumed {
+        return Err(failed(
+            output,
+            exit::CONFLICT,
+            StateMsg::FinishedEarlier {
+                staging: sanitize_line(staging),
+            },
+        ));
+    }
     let target = import::check_target(&lock).map_err(|e| explained(output, &e))?;
     let (uid, sudo_user) = invoker();
     let options = ImportOptions {
@@ -535,6 +582,42 @@ fn import(
     let summary =
         import::go_live(&lock, accounts, staged, &options).map_err(|e| explained(output, &e))?;
     report_import(output, &say, &info, &summary, resumed_json.as_ref())
+}
+
+/// `state import --resume`: finish or roll back an import that was cut
+/// short, and nothing else (no archive, no target check). A volume with no
+/// lock has nothing to resume.
+fn resume_only(output: Output, paths: &Paths, accounts: &Accounts) -> Result<(), CliError> {
+    let say = |message: StateMsg| -> Result<(), CliError> {
+        if output.json {
+            Ok(())
+        } else {
+            output.line(&Msg::State(message))
+        }
+    };
+    let lock = match VolumeLock::take(paths) {
+        Ok(lock) => lock,
+        Err(LockError::Missing { .. }) => {
+            if output.json {
+                return Output::data(&json!({"resumed": null}));
+            }
+            return say(StateMsg::NothingToResume);
+        }
+        Err(e) => return Err(explained(output, &StateError::from(e))),
+    };
+    say(StateMsg::Locked {
+        home: sanitize_line(&paths.home().display().to_string()),
+        created: false,
+    })?;
+    let resumed = import::resume(&lock, accounts).map_err(|e| explained(output, &e))?;
+    let resumed_json = resumed_note(&say, &resumed)?;
+    if output.json {
+        return Output::data(&json!({"resumed": resumed_json}));
+    }
+    if resumed == Resumed::Nothing {
+        say(StateMsg::NothingToResume)?;
+    }
+    Ok(())
 }
 
 /// What a rerun found of an earlier import, said and for `--json`.

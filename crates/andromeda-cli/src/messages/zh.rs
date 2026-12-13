@@ -1557,6 +1557,21 @@ fn excluded_class(class: &str) -> &str {
         "audit_quarantine" => "审计隔离区",
         "scratch" => "锁与中断的写入",
         "ledger_folded" => "已折叠的账本文件",
+        "link" => "LISA 文件与工作区里的链接",
+        other => other,
+    }
+}
+
+fn lisa_class(class: &str) -> &str {
+    match class {
+        "pairing" => "配对信息",
+        "devices" => "设备",
+        "warden_store" => "Warden 存储",
+        "accounts" => "账户",
+        "memory" => "记忆",
+        "sessions" => "会话",
+        "other_credentials" => "其他凭据",
+        "other" => "其他文件",
         other => other,
     }
 }
@@ -1683,5 +1698,20 @@ fn state(message: &StateMsg) -> String {
             format!("需要重新录入的密钥：{names}（andromeda keys add）")
         }
         StateMsg::NewSigningKey => "andromedad 下次启动时生成新的签名密钥".to_owned(),
+        StateMsg::LisaInUse { classes } => format!(
+            "目标卷的 lisa/ 正在使用（{}）；它只能有 `sudo andromeda rescue factory-reset --level lisa` 留下的内容（--yes 不能越过这一条）",
+            classes
+                .iter()
+                .map(|(class, n)| format!("{} {n}", lisa_class(class)))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ),
+        StateMsg::UnknownGroup { group } => {
+            format!("[accounts] workspace_group 指定的 {group} 在本机不是一个组")
+        }
+        StateMsg::NothingToResume => "没有中断的导入：无需继续".to_owned(),
+        StateMsg::FinishedEarlier { staging } => {
+            format!("之前的一次导入（{staging}）已完成，现在卷上就是它；这个导出包没有导入")
+        }
     }
 }

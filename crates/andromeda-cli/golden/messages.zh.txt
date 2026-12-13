@@ -474,7 +474,7 @@
 [State::Exported] 导出：代际 2 个（当前 无）· 审计日志未包含 · LISA 的目录（含会话） · 工作区
 [State::LeftOut] 不含：密钥、内核签名密钥、会话、待确认事项与变更、工作区、日志
 [State::LeftOut] 不含：密钥、内核签名密钥、会话、待确认事项与变更、日志
-[State::Excluded] 略去：LISA 的密钥库 12 个 · LISA 的会话 2 个 · 锁与中断的写入 1 个
+[State::Excluded] 略去：LISA 的密钥库 12 个 · LISA 的会话 2 个 · 锁与中断的写入 1 个 · LISA 文件与工作区里的链接 3 个
 [State::Written] 已写入 /backup/a.tar：88213504 字节，sha256 4be19c
 [State::WrittenStdout] 已写到 stdout：1024 字节，sha256 4be19c
 [State::Posture] 源机器的姿态是 disposable；只作记录：导入处的姿态由 andromedad 在那里判定
@@ -502,3 +502,7 @@
 [State::AuditArchive] 导出包里的审计日志单独放在 kernel/audit/imported/5e0c
 [State::ReenterKeys] 需要重新录入的密钥：anthropic_api_key, openrouter_api_key（andromeda keys add）
 [State::NewSigningKey] andromedad 下次启动时生成新的签名密钥
+[State::LisaInUse] 目标卷的 lisa/ 正在使用（设备 1 · Warden 存储 4 · 记忆 12）；它只能有 `sudo andromeda rescue factory-reset --level lisa` 留下的内容（--yes 不能越过这一条）
+[State::UnknownGroup] [accounts] workspace_group 指定的 andromeda-ws 在本机不是一个组
+[State::NothingToResume] 没有中断的导入：无需继续
+[State::FinishedEarlier] 之前的一次导入（.import-5e0c）已完成，现在卷上就是它；这个导出包没有导入
