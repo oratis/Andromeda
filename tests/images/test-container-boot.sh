@@ -924,15 +924,17 @@ def problem(what, status, doc):
     say("problem", f"{what} answered {status}: " + json.dumps(doc)[:400])
 
 
-status, change = call("POST", "/v2/changes", {
+status, proposed = call("POST", "/v2/changes", {
     "base_generation": base,
     "title": "test-container-boot: an apt package",
     "rationale": "T12 6.2 item 11",
     "operations": [{"op": "put", "domain": "andromeda", "path": "packages.toml",
                     "mode": "0644", "content_b64": content}],
 })
+# The record comes as {"change": {...}} (the route wraps it).
+change = proposed.get("change", proposed) if isinstance(proposed, dict) else {}
 if status not in (200, 201) or change.get("state") not in ("awaiting_approval", "approved"):
-    problem("POST /v2/changes", status, change)
+    problem("POST /v2/changes", status, proposed)
 change_id = change["id"]
 apply = f"/v2/changes/{change_id}/apply"
 status, answer = call("POST", apply, {"digest": change["digest"]})
@@ -948,9 +950,10 @@ if change["state"] == "awaiting_approval":
     if status != 200:
         problem("GET /v2/approvals", status, listed)
     item = change["decision"]["approval"]
-    status, approval = call("GET", f"/v2/approvals/{item}")
-    if status != 200:
-        problem(f"GET /v2/approvals/{item}", status, approval)
+    status, shown = call("GET", f"/v2/approvals/{item}")
+    approval = shown.get("approval", shown) if isinstance(shown, dict) else {}
+    if status != 200 or "digest" not in approval:
+        problem(f"GET /v2/approvals/{item}", status, shown)
     status, decided = call("POST", f"/v2/approvals/{item}/decide",
                            {"decision": "approve", "digest": approval["digest"], "surface": "cli"})
     if status != 200:

@@ -1764,7 +1764,7 @@ class AptChangeTests(unittest.TestCase):
         return out.stdout.strip(), seen
 
     def routes(self, **more):
-        routes = {("POST", "/v2/changes"): (201, self.CHANGE),
+        routes = {("POST", "/v2/changes"): (201, {"change": self.CHANGE}),
                   ("POST", "/v2/changes/c1/apply"): [(422, self.WANTS_APPROVAL), (200, self.APPLIED)],
                   ("GET", "/v2/approvals"): (200, []),
                   ("GET", "/v2/approvals/a1"): (200, {"id": "a1", "digest": "ad"}),
@@ -1789,7 +1789,7 @@ class AptChangeTests(unittest.TestCase):
 
     def test_allowed_outright(self):
         verdict, seen = self.change(self.routes(**{
-            "POST /v2/changes": (201, dict(self.CHANGE, state="approved")),
+            "POST /v2/changes": (201, {"change": dict(self.CHANGE, state="approved")}),
             "POST /v2/changes/c1/apply": (200, {"change": {"state": "applied", "result": {"generation": 2}}})}))
         self.assertEqual(verdict, "applied 2 no -")
         self.assertEqual(len(seen), 2)
@@ -1803,6 +1803,14 @@ class AptChangeTests(unittest.TestCase):
         # Seen before any approval is looked at.
         self.assertFalse(any(p.startswith("/v2/approvals") for _, p, _ in seen))
 
+    def test_the_record_unwrapped_or_not(self):
+        # The route wraps the record ({"change": ...}); a bare one is read too,
+        # and so is an approval wrapped as {"approval": ...}.
+        verdict, _ = self.change(self.routes(**{
+            "POST /v2/changes": (201, self.CHANGE),
+            "GET /v2/approvals/a1": (200, {"approval": {"id": "a1", "digest": "ad"}})}))
+        self.assertEqual(verdict, "applied 2 yes package_next_start")
+
     def test_no_approvals_api(self):
         verdict, _ = self.change(self.routes(**{"GET /v2/approvals": (404, {"error": "not_found"})}))
         self.assertEqual(verdict, "no-approvals-api")
@@ -1810,7 +1818,7 @@ class AptChangeTests(unittest.TestCase):
     def test_problems(self):
         for routes, needle in [
             (self.routes(**{"POST /v2/changes": (422, {"error": "invalid_change"})}), "POST /v2/changes answered 422"),
-            (self.routes(**{"POST /v2/changes": (201, dict(self.CHANGE, state="rejected"))}),
+            (self.routes(**{"POST /v2/changes": (201, {"change": dict(self.CHANGE, state="rejected")})}),
              "POST /v2/changes answered 201"),
             (self.routes(**{"POST /v2/changes/c1/apply": (409, {"error": "recovery_pending"})}),
              "POST /v2/changes/c1/apply before the approval answered 409"),
