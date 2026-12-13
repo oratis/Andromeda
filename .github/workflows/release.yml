@@ -1,0 +1,504 @@
+name: Release
+
+# The release pipeline (T17 §4.8.5, §4.10). A pushed v* tag builds every
+# artifact the repository can build today and checks it in read-only jobs,
+# which hand their outputs to one job, `release`. Only that job holds write
+# permissions: it pushes the images by digest, signs them and SHA256SUMS with
+# Sigstore keyless signing (decision Q9: cosign with GitHub's OIDC token, no
+# long-lived key), attests build provenance, and creates the GitHub release.
+# The source packages of the images' Debian packages (GPL) are pushed and
+# signed with the images and tagged before them (T12 §4.13, T12-14).
+#
+# Manual runs and pull requests that change this pipeline are dry runs: the
+# same builds and checks, nothing pushed, signed or released.
+#
+# Not built yet, each with the task that adds it (T17 §4.8.5): the gui image
+# (T12-9), VM images and their sources (T12-10..13, T17-11), the DMG (T14),
+# FreeBSD (T15), the APK (T16), acceptance on both architectures (T17-8,
+# T17-15).
+#
+# Every action, first-party ones included, is pinned to a full commit SHA:
+# the release job can sign as this repository.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/actions/image-checks/**
+      - tests/ci/release_tag.py
+      - tests/ci/release_notes.py
+      - tests/ci/oci_archive.py
+      - tests/ci/install-release-tools.sh
+      - images/linux/scripts/sources.py
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # A newer push only cancels a pull request's dry run; a tag's run always finishes.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash                  # -e -o pipefail
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  precheck:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 40
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      minor: ${{ steps.tag.outputs.minor }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0               # run-audit.sh compares a pull request with its base
+          persist-credentials: false
+      - name: The tag matches the workspace version
+        id: tag
+        run: |
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            python3 tests/ci/release_tag.py --tag "$GITHUB_REF_NAME" | tee -a "$GITHUB_OUTPUT"
+          else
+            python3 tests/ci/release_tag.py --dry-run | tee -a "$GITHUB_OUTPUT"
+          fi
+      # Anyone who may push a v* tag could otherwise publish, with the
+      # release identity, a release.yml of any commit, its checks removed
+      # (#260 review). A tag ruleset limits who may push v* tags (T17 §5);
+      # this stops a tag on a commit that is not on main.
+      - name: The tag is a commit on main
+        if: github.event_name == 'push'
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main: tag a commit of main"
+            exit 1
+          fi
+      - name: Every image pin still resolves (blocking on UNRESOLVABLE)
+        run: tests/ci/check-pin-freshness.sh --fail-on unresolvable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 1.100.1
+        with:
+          toolchain: 1.100.1
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3
+      - run: tests/ci/check-advisory-ignores.sh
+      - run: cargo deny --locked check bans licenses sources
+      - name: RustSec audit (blocking outside pull requests)
+        run: tests/ci/run-audit.sh
+      - run: cargo test --workspace --locked
+
+  cli:
+    name: CLI (${{ matrix.target }})
+    needs: precheck
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    env:
+      TAG: ${{ needs.precheck.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+      COPYFILE_DISABLE: "1"        # no AppleDouble files in the macOS tarball
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # 1.100.1
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      - name: Install cargo-auditable (pinned; built from crates.io with its lockfile)
+        run: cargo install --locked cargo-auditable@0.7.8
+      - name: Build (cargo auditable embeds the dependency list the SBOM reads)
+        run: cargo auditable build --release --locked --package andromeda-cli --target "$TARGET"
+      - name: The Linux binary is static (musl, no host glibc needed)
+        if: runner.os == 'Linux'
+        run: |
+          binary="target/$TARGET/release/andromeda"
+          file "$binary"
+          if readelf --program-headers "$binary" | grep -q INTERP; then
+            echo "::error::$binary asks for a program interpreter: not statically linked"
+            exit 1
+          fi
+      - name: Package
+        run: |
+          mkdir -p stage dist
+          cp "target/$TARGET/release/andromeda" LICENSE stage/
+          tar -czf "dist/andromeda-$TAG-$TARGET.tar.gz" -C stage andromeda LICENSE
+      - name: Install syft (pinned version, checksum verified)
+        run: tests/ci/install-syft.sh "$RUNNER_TEMP/syft"
+      - name: SBOM from the embedded dependency list
+        env:
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+        run: |
+          sbom="dist/andromeda-$TAG-$TARGET.spdx.json"
+          "$RUNNER_TEMP/syft/syft" scan "file:stage/andromeda" --quiet --output "spdx-json=$sbom"
+          crates=$(jq '[.packages[].externalRefs[]? | select(.referenceType == "purl")
+            | select(.referenceLocator | startswith("pkg:cargo/"))] | length' "$sbom")
+          echo "$sbom lists $crates crates"
+          if (( crates == 0 )); then
+            echo "::error::syft found no crates in the binary: the cargo auditable data is missing"
+            exit 1
+          fi
+      - name: Checksums
+        working-directory: dist
+        run: |
+          for file in *; do
+            if command -v sha256sum > /dev/null; then sha256sum "$file"; else shasum -a 256 "$file"; fi > "$file.sha256"
+          done
+          cat ./*.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7            # a failed publish can be re-run with this run's builds
+
+  images:
+    name: Image (${{ matrix.profile }}, ${{ matrix.arch }})
+    needs: precheck
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        profile: [cli]                 # gui joins with T12-9 (M3)
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+    timeout-minutes: 70
+    env:
+      TAG: ${{ needs.precheck.outputs.tag }}
+      ARCH: ${{ matrix.arch }}
+      PROFILE: ${{ matrix.profile }}
+      IMAGE: andromeda:${{ matrix.profile }}-${{ matrix.arch }}
+      ARCHIVE: out/image/andromeda-${{ matrix.profile }}-${{ matrix.arch }}.oci.tar
+      ANDROMEDA_TEST_PREFIX: release-${{ matrix.profile }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create the buildx builder
+        run: |
+          mkdir -p out/image out/sbom out/reports out/release
+          docker buildx create --use --name andromeda --driver docker-container
+          docker buildx inspect --bootstrap        # records the BuildKit version in the log
+      # No registry cache: a release does not build on the mutable layer cache
+      # that main and the nightly run write (T17 §4.8.5).
+      - name: Build the OCI archive that the release job pushes
+        run: images/linux/build.sh --target "$PROFILE" --arch "$ARCH" --cache none --output "oci:$ARCHIVE"
+      - name: Load the same build into Docker for the checks (the builder's own cache)
+        run: images/linux/build.sh --target "$PROFILE" --arch "$ARCH" --cache none --output load --tag "$IMAGE"
+      - name: The archive holds the image that is checked
+        run: |
+          docker image inspect "$IMAGE" > out/reports/docker-inspect.json
+          python3 tests/ci/oci_archive.py check "$ARCHIVE" --arch "$ARCH" \
+            --docker-inspect out/reports/docker-inspect.json \
+            --digest-file "out/image/andromeda-$PROFILE-$ARCH.digest" | tee out/reports/oci-archive.txt
+      - uses: ./.github/actions/image-checks
+        with:
+          image: ${{ env.IMAGE }}
+          profile: ${{ matrix.profile }}
+          arch: ${{ matrix.arch }}
+          test-prefix: ${{ env.ANDROMEDA_TEST_PREFIX }}
+      # The Debian package database, for the sources job (T12 §4.13).
+      - name: The image's Debian package list
+        run: |
+          mkdir -p out/dpkg
+          container=$(docker create "$IMAGE")
+          docker cp "$container:/var/lib/dpkg/status" - | tar -xO > "out/dpkg/$PROFILE-$ARCH.status"
+          docker rm "$container" > /dev/null
+          cp "out/image/andromeda-$PROFILE-$ARCH.digest" "out/dpkg/$PROFILE-$ARCH.digest"
+      - name: The SBOM as a release file
+        working-directory: out/release
+        run: |
+          sbom="andromeda-$TAG-image-$PROFILE-$ARCH.spdx.json"
+          cp "../sbom/andromeda-$PROFILE-$ARCH.spdx.json" "$sbom"
+          sha256sum "$sbom" > "$sbom.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.profile }}-${{ matrix.arch }}
+          path: out/image/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ matrix.profile }}-${{ matrix.arch }}
+          path: out/release/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dpkg-${{ matrix.profile }}-${{ matrix.arch }}
+          path: out/dpkg/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: evidence-${{ matrix.profile }}-${{ matrix.arch }}
+          path: |
+            out/reports/
+            out/sbom/
+          if-no-files-found: warn
+
+  sources:
+    # GPL sources (T12 §4.13; coordinator, 2026-12-06): the source packages
+    # of every Debian package in the images, at their exact versions as
+    # snapshot.debian.org lists them, with a manifest of the image digests.
+    # Read-only: the release job pushes and signs what this job hands over.
+    # No cache, as for the images (T17 §4.8.5).
+    needs: images
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dpkg-*
+          path: out/dpkg
+          merge-multiple: true
+      - name: Fetch the source packages
+        run: |
+          args=()
+          for status in out/dpkg/*.status; do
+            name=$(basename "$status" .status)
+            label="${name%-*}/${name##*-}"
+            args+=(--status "$label=$status" --image "$label=$(cat "out/dpkg/$name.digest")")
+          done
+          python3 images/linux/scripts/sources.py collect "${args[@]}" --revision "$GITHUB_SHA" --out out/sources
+          sha256sum out/sources/sources.tar out/sources/manifest.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sources
+          path: |
+            out/sources/sources.tar
+            out/sources/manifest.json
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish (push, sign, attest, release)
+    needs: [precheck, cli, images, sources]
+    # Only a pushed v* tag of this repository publishes. Manual runs and pull
+    # requests stop after the builds.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'oratis/Andromeda'
+    runs-on: ubuntu-24.04
+    # The repository owner limits this environment to v* tags (T17 §5).
+    environment: release
+    # The only job of any workflow with id-token: write and attestations:
+    # write, and the only one here that can write anything (decision Q9).
+    permissions:
+      contents: write                  # the GitHub release
+      packages: write                  # ghcr.io/oratis/andromeda: images, signatures, attestations
+      id-token: write                  # Sigstore keyless signing (cosign, attest-build-provenance)
+      attestations: write              # attest-build-provenance
+    timeout-minutes: 30
+    env:
+      TAG: ${{ needs.precheck.outputs.tag }}
+      VERSION: ${{ needs.precheck.outputs.version }}
+      PRERELEASE: ${{ needs.precheck.outputs.prerelease }}
+      MINOR: ${{ needs.precheck.outputs.minor }}
+      REPOSITORY: ghcr.io/oratis/andromeda
+      PROFILES: cli                    # gui joins with T12-9 (M3)
+      # The cli job's matrix: the release takes exactly its files.
+      TARGETS: x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin
+    steps:
+      - name: Only a pushed v* tag publishes
+        run: |
+          if [[ $GITHUB_EVENT_NAME != push || $GITHUB_REF != refs/tags/v* || $GITHUB_REF_NAME != "$TAG" ]]; then
+            echo "::error::release runs only for a pushed v* tag (event $GITHUB_EVENT_NAME, ref $GITHUB_REF, tag $TAG)"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cli-*
+          path: assets
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sbom-*
+          path: assets
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: images
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sources
+          path: sources
+      # The build jobs run code this job does not trust: only the files they
+      # are to hand over, by name, before any of them is read (#260 review).
+      - name: Check what the build jobs handed over
+        run: |
+          labels=()
+          for profile in $PROFILES; do
+            for arch in amd64 arm64; do labels+=("$profile/$arch"); done
+          done
+          python3 tests/ci/release_notes.py assets assets --tag "$TAG" --targets "$TARGETS" --images "${labels[*]}"
+          (cd assets && sha256sum --check --strict -- *.sha256 && rm -- *.sha256)
+          for profile in $PROFILES; do
+            for arch in amd64 arm64; do
+              base="images/andromeda-$profile-$arch"
+              python3 tests/ci/oci_archive.py describe "$base.oci.tar" --expect-digest "$(cat "$base.digest")" > /dev/null
+            done
+          done
+          # The sources (T12 §4.13) are of exactly these images and this
+          # commit, checked here, before anything is pushed (#267 review).
+          expect=()
+          for profile in $PROFILES; do
+            for arch in amd64 arm64; do
+              expect+=(--image "$profile/$arch=$(cat "images/andromeda-$profile-$arch.digest")")
+            done
+          done
+          python3 images/linux/scripts/sources.py annotations sources/manifest.json "${expect[@]}" \
+            --revision "$GITHUB_SHA" --epoch "$(git log -1 --format=%ct HEAD)" > "$RUNNER_TEMP/annotations.json"
+          ls -l assets images sources
+      - name: Install cosign and oras (pinned versions, checksums verified)
+        run: |
+          tests/ci/install-release-tools.sh "$RUNNER_TEMP/tools"
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      # Sources first (T12 §4.13; #267 review): pushed by digest before any
+      # image, so no image of this release is pullable without them. Signed
+      # with the images, tagged before them. The digest is of the manifest
+      # built here from the annotations checked above, so what is pushed is
+      # bound to these images and this commit.
+      - name: Push the GPL sources by digest
+        working-directory: sources
+        run: |
+          layout="$RUNNER_TEMP/sources-layout"
+          digest=$(oras push --oci-layout "$layout:sources" --artifact-type application/vnd.oratis.andromeda.sources.v1+tar \
+            --annotation-file "$RUNNER_TEMP/annotations.json" --format go-template='{{.digest}}' \
+            sources.tar:application/vnd.oratis.andromeda.sources.layer.v1.tar \
+            manifest.json:application/vnd.oratis.andromeda.sources.manifest.v1+json)
+          oras cp --from-oci-layout "$layout@$digest" "$REPOSITORY"
+          oras manifest fetch --descriptor "$REPOSITORY@$digest" > /dev/null
+          jq -n --arg ref "$REPOSITORY:$VERSION-sources" --arg digest "$digest" '{ref: $ref, digest: $digest}' \
+            | tee "$RUNNER_TEMP/sources.json"
+      # GPL sources (coordinator, 2026-12-06): a final release needs them
+      # published before anything else of it is (#260 review). The record is
+      # the job's own ($RUNNER_TEMP), never a file a commit could carry.
+      - name: A final release carries its published GPL sources
+        if: env.PRERELEASE != 'true'
+        run: |
+          if [[ ! -s $RUNNER_TEMP/sources.json ]]; then
+            echo "::error::no GPL sources artifact was published for this final release (T12-14)"
+            exit 1
+          fi
+          oras manifest fetch "$REPOSITORY@$(jq -r .digest "$RUNNER_TEMP/sources.json")" > /dev/null
+      # Pushed by digest and left untagged until the signatures exist and the
+      # notes' verification commands pass.
+      - name: Push the images and their multi-architecture index by digest
+        run: |
+          mkdir -p out
+          for profile in $PROFILES; do
+            archives=()
+            for arch in amd64 arm64; do
+              base="images/andromeda-$profile-$arch"
+              digest=$(cat "$base.digest")
+              oras cp --from-oci-layout "$base.oci.tar@$digest" "$REPOSITORY"
+              oras manifest fetch --descriptor "$REPOSITORY@$digest" > /dev/null
+              archives+=("$base.oci.tar")
+            done
+            index=$(python3 tests/ci/oci_archive.py index "${archives[@]}" --output "out/index-$profile.json")
+            pushed=$(oras manifest push --descriptor --media-type application/vnd.oci.image.index.v1+json \
+              "$REPOSITORY" "out/index-$profile.json" | jq -r .digest)
+            if [[ $pushed != "$index" ]]; then
+              echo "::error::the registry stored the $profile index as $pushed, not $index"
+              exit 1
+            fi
+            tags=("$VERSION-$profile")
+            if [[ -n $MINOR ]]; then tags+=("$MINOR-$profile"); fi
+            jq -n --arg profile "$profile" --arg index "$index" \
+              --arg amd64 "$(cat "images/andromeda-$profile-amd64.digest")" \
+              --arg arm64 "$(cat "images/andromeda-$profile-arm64.digest")" \
+              '{($profile): {index: $index, tags: $ARGS.positional, platforms: {amd64: $amd64, arm64: $arm64}}}' \
+              --args "${tags[@]}" > "out/image-$profile.json"
+          done
+          jq -s add out/image-*.json | tee out/images.json
+      - name: Sign the images (the index and each platform image) and the sources
+        run: |
+          for profile in $PROFILES; do
+            cosign sign --yes --recursive "$REPOSITORY@$(jq -r --arg p "$profile" '.[$p].index' out/images.json)"
+          done
+          cosign sign --yes "$REPOSITORY@$(jq -r .digest "$RUNNER_TEMP/sources.json")"
+      - name: Attach each platform image's SBOM as a signed attestation
+        run: |
+          for profile in $PROFILES; do
+            for arch in amd64 arm64; do
+              cosign attest --yes --type spdxjson --predicate "assets/andromeda-$TAG-image-$profile-$arch.spdx.json" \
+                "$REPOSITORY@$(cat "images/andromeda-$profile-$arch.digest")"
+            done
+          done
+      - name: SHA256SUMS and its signature
+        working-directory: assets
+        run: |
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
+          cat SHA256SUMS
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: assets/SHA256SUMS
+      - name: Release notes
+        run: |
+          python3 tests/ci/release_notes.py render --tag "$TAG" --prerelease "$PRERELEASE" \
+            --sums assets/SHA256SUMS --images out/images.json --sources "$RUNNER_TEMP/sources.json" > out/notes.md
+          cat out/notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Run the notes' verification commands before anything is tagged or released
+        working-directory: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 ../tests/ci/release_notes.py script ../out/notes.md --sums SHA256SUMS > "$RUNNER_TEMP/verify.sh"
+          bash "$RUNNER_TEMP/verify.sh"
+      - name: Tag the sources, then the images
+        run: |
+          oras tag "$REPOSITORY@$(jq -r .digest "$RUNNER_TEMP/sources.json")" "$VERSION-sources"
+          for profile in $PROFILES; do
+            mapfile -t tags < <(jq -r --arg p "$profile" '.[$p].tags[]' out/images.json)
+            oras tag "$REPOSITORY@$(jq -r --arg p "$profile" '.[$p].index' out/images.json)" "${tags[@]}"
+          done
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # A re-run of this job ("Re-run failed jobs"): the same builds, so the
+            # same files and digests as the notes; only the signature bundle is new.
+            gh release upload "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            flags=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file out/notes.md --generate-notes)
+            if [[ $PRERELEASE == true ]]; then flags+=(--prerelease); fi
+            gh release create "$TAG" assets/* "${flags[@]}"
+          fi

@@ -1,6 +1,7 @@
 # T04 · 守护进程（`andromedad` 与 `andromeda-init`）
 
 > 所属：技术模块。里程碑：M1 实现主体，M2 加确认代理，M3 加宿主通道。
+> 版本范围（方案 A，[dev README §4](./README.md#4-工作量自下而上的估算与路线图不一致)）：T04-13、T04-14（M3）随 v0.3，T04-15（M4）随 v0.4，不在 v0.2.0；其余都在 v0.2.0。
 > 先读：[00 共享约定](./00-conventions.md)、[T01 核心契约](./T01-core-contracts.md)、[目标架构 §6.1](../02-target-architecture.md)。
 
 ## 1. 目的与范围
@@ -92,7 +93,7 @@ workspace_group = "andromeda-ws"
 
 [listen]
 control = "/run/andromeda/andromedad.sock"
-viewer = "/run/andromeda/viewer.sock"   # 留空则不开只读接口
+viewer = ""                              # v0.2.0 默认关闭；写上路径（如 "/run/andromeda/viewer.sock"）才开只读接口
 gateway = "127.0.0.1:7780"
 legacy_tasks_tcp = ""                   # 留空 = 不开 v0.1 的 TCP 监听
 
@@ -143,7 +144,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
 失败文案与退出码在 [`startup.rs`](../../../crates/andromeda-daemon/src/startup.rs)（F07 §3.5 的表逐行锁定）。
 每个键都带默认值，只写 `schema = 1` 的文件也合法；默认值一览见 [`tests/fixtures/andromedad.toml`](../../../crates/andromeda-daemon/tests/fixtures/andromedad.toml)。与上面示例的差别：
 
-- `[listen] control`、`viewer` 与 `[spawner] socket` 省略时取 `Paths`（T01 §4.16）的布局值，代码里不写死路径；`viewer = ""` 关闭只读接口。
+- `[listen] control` 与 `[spawner] socket` 省略时取 `Paths`（T01 §4.16）的布局值，代码里不写死路径。只读接口 `viewer` **v0.2.0 默认关闭**（协调方决定，2026-12-06：它是 0666、不认证的），省略或为空都不开，写上套接字路径（布局值见 `Paths::viewer_socket`）才开。
 - `[paths]` 的形状与 T01 `PathsConfig` 相同（`home`、`runtime_dir`、`workspace`、`workspace_aliases`、`bin_dir`、`lib_dir`、`cache_dir`），与 T15、T16 的配置一致；顶层不再有 `home`、`runtime_dir`。
 - `[storage] [sessions] [audit] [usage]` 按 T03 §5 带类型解析；`[secrets] [gateway]`（T05）与 `[executor]`（T06）先作为原始表保留，
   由所属模块接入时用自己的 `deny_unknown_fields` 类型校验（T05 的类型在 #99）。其余未知段与未知键一律拒绝，错误按 F07 §3.5 写作 `<路径> line N: unknown field "foo" in [listen]`。
@@ -194,9 +195,61 @@ change_ttl_seconds = 86400              # 变更类（F04）
 会话与信封留在磁盘上，重启后继续有效（姿态摘要变了的信封需要重签，见 T03）。
 
 **现状（T04-4 第一至第三部分）**：[`boot.rs`](../../../crates/andromeda-daemon/src/boot.rs)，测试在 [`tests/boot.rs`](../../../crates/andromeda-daemon/tests/boot.rs)。
-`andromedad --config <文件>`（不带 `--check`）执行第 1–6、9、12 步、第 8 步的激活当前代际、第 10 步的密钥库部分、会话服务与关闭；
-第 7 步、第 8 步的其余部分（启动计数、回退、恢复，见下）、第 10、11、13、14 步随 T07、T08、T05、T04-6、T04-9 接入，
-在那之前 `daemon.started.data.pending_steps` 列出它们（所以仍含 8），`GET /v2/health` 的 `status` 至多为 `degraded`（没有姿态，内核不能担保隔离）。
+`andromedad --config <文件>`（不带 `--check`）执行第 1–7、9、12 步、第 8 步的激活当前代际、第 10 步的密钥库部分、会话服务、第 13 步与关闭。
+第 7 步（连接特权助手取握手、判定并记录姿态，T07 §4.8）放在会话服务之后，因为姿态要放进会话服务判定所用的内核上下文；
+它的输出是 `Booted.helper`（`HelperLink`：当前的助手控制连接，断开与重连时更新，`connected()` 是就绪信号）、`Booted.posture`（`PostureState`，`changes()` 给出每次生效的姿态）和内核上下文里的姿态与摘要，见 [`posture.rs`](../../../crates/andromeda-daemon/src/posture.rs)。
+其余各步在 `daemon.started.data.pending_steps` 里列出（所以仍含 8），`GET /v2/health` 的 `status` 至多为 `degraded`（执行器服务还没接入，`/v2/exec` 仍答 `sandbox_unavailable`）。
+各待做步骤的负责方（协调方，2026-12-06）：第 8 步的其余部分（启动计数、回退、恢复、出厂层更新）Track B 的 T08 系列；第 10–11 步（模型网关与 LISA 的令牌）Track C（T05）；第 14 步（调度器）Track A（T04-9）。
+第 7 步交给第 13 步的是 Track B 的助手链接（`posture::HelperLink`，会重连；第 13 步每次派生都从它取当时的客户端），第 10–11 步交的是 [`gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `GatewayStart`（`LisaEnvSource`）；
+第 10–11 步接入之前，`NoGateway` 让 `lisa` 等着。
+
+- **第 13 步**（T04-6 第二部分）：在 `serve` 里、控制 socket 绑定之后（LISA 要连它）运行，监督器存进 `Booted.supervisor`。
+  它是 Track C 的 `/v2/services` 路由要读的字段，那些路由接上之前，doctor 报 `services-not-served`。
+  - **派生**：经第 7 步的助手链接（`impl Launch for HelperLink`：每次派生取当时连着的客户端；没有时按助手不可用处理，即最长退避、不计入崩溃窗口，助手连上或回来后服务随之起来）。
+  - **管哪些服务**：监督器管内置的 `lisa`（T11 §4.2.2：harness 账户、`service-lisa` 档位、关键服务、`127.0.0.1:5757/healthz` 就绪、TERM 与 10 秒宽限），
+    以及当前代际的 `harness/services/*.toml`：解析失败的单个服务记日志后略去，整组不合法时只拉起 `lisa`。
+  - **登记而不拉起**：每个服务都登记，`/v2/services` 列得出来，重启也找得到它（`Supervisor::start_parked`）。
+    - 安全模式扣住的关键服务登记为 `failed`（`HELD_DETAIL`，F07 §3.3），只有操作员重启才拉起（F07-A3），排在它之后的服务照常留在集合里等它。
+    - 处于紧急停止时，每个服务都登记为 `stopped`，恢复时由钩子拉起。
+  - **安全模式**：它的 `watch` 盯住关键服务的失败。`critical_failures()` 的第一个接收端在任何服务任务运行之前就建好，所以订阅之前发生的失败也不会丢。
+  - **请求**：由 `KernelRequests` 构造。代际里的服务按 T06 §4.3.4，没有网络；`lisa` 只有网关网络，环境按 T11 §4.2.3 **每次启动重建**，所用的令牌由第 11 步每次新签（`LisaEnvSource::for_next_start`）。
+    `ServiceRequests` 因此改为异步、可失败：
+    - 网关不在、或处于紧急停止（`Unavailable`）时按助手不可用处理：最长退避，不计入崩溃窗口，所以紧急停止期间操作员的重启也只是等到恢复。
+    - T11 拒绝的环境（`Refused`）算一次失败。
+    - 拉起 `lisa` 前跑 T11 §4.2.4 的预检 P1（`InstalledLisa`：`package.json` 的版本与锁文件一致，`node --version` 与锁定的 Node 一致）。
+      不一致时是 `Fatal`：服务立即 `failed` 并写明原因，审计 `service.exited{started:false, next:"failed"}`，不重试；这不是崩溃循环，所以不进安全模式。
+    - 每次尝试结束（退出、停止、失败，或请求建好后没能派生）都调用 `ServiceRequests::ended`；`lisa` 借此吊销它的令牌（`LisaEnvSource::revoke`，T11 §4.2.2），由 Track C 在 `LisaTokens` 上实现。
+  - **紧急停止的钩子**（T04-8）：第 13 步建好监督器后装上 `KernelStopHooks`。
+    - 停止时停下所有在跑、待跑或在等依赖的服务（等依赖的显示为 `stopped`、说明以 `WAITING_PREFIX` 开头；#314 复审），并记住它们。
+      `stop_all` 同时停全部服务，各按自己的停止信号与宽限，所以耗时以最慢的一个为界，而不是逐个相加（钩子的期限是 60 秒）。
+    - 恢复时只重新拉起这些服务，以及启动时因停止而登记的服务，绝不拉起恢复那一刻安全模式扣住的关键服务（F07 §6）。
+      被扣住的服务改登记为 `failed`、附 `HELD_DETAIL`（`Supervisor::hold`），而不是留着 `stopped`。
+    - 经第 7 步的链接：`kill_agents` 是 `kill_all{tool, block_new}`（代理的执行以 tool 账户运行，00 §2.2），`kill_harness` 是 `kill_all{harness}`，恢复时先 `unblock{tool}`（T06 §4.12.8）。
+      没有连着的助手时这些钩子报错，停止记为不完整（`Incomplete`），而不是声称杀掉了。
+    - 网关的开关随第 10–11 步接上；在那之前它什么都不做。
+  - **要求**（`Requirements`，fail closed，T06 §4.14，#320 评审）：经链接的每次派生要求三者之并（`start::require_reported`）：
+    - 请求建好时的要求，即第 13 步的下限：助手当时的报告，没有报告时是 Landlock 与 seccomp；
+    - 本次连接握手时报告的全部机制（`HelperLink::handshake()`，对这次连接固定不变）；
+    - 助手现在报告的全部机制（`reported()`，含推送）。
+    推送或被破坏的自检只能加、不能减。助手不再报告其中某个机制时，派生不发出，服务带着缺的机制名等待（`start::missing`；最长退避，不计入崩溃窗口），而不是在没有它的情况下运行。
+    回来时少了机制的助手，同样让服务等到它重新报告该机制或 `andromedad` 重启（新的第 13 步以新的报告为下限）。
+    服务**没有**固定的 Landlock + seccomp 下限（协调方决定，2026-12-06，#320 评审）：没有 Landlock 的主机按 T07 的设计降级运行并说明，
+    姿态报 `landlock_unavailable`（T07 §4.6），doctor 的 `posture.sandbox` 一行警告“只有 UID 分离、NNP、rlimit”（T07 §4.10），只有 `sandbox_backend = none` 才失败，T02 再按姿态让相应动作询问。
+    固定下限会让 LISA 恰好在这些主机上起不来；要守住的是服务永远不以比它启动时更少的机制运行，上面的并集与等待就是这个保证。
+  - **个人数据**（T06 §4.11、§4.14）：tool 服务每次派生都把当前姿态的全部个人挂载放进 `hidden_paths`。
+    tool 档位都隐藏个人挂载（执行器拒绝不隐藏的 tool 档位），服务也没有能解除隐藏的授权。`lisa` 的 `service-lisa` 档位不隐藏，所以它没有要隐藏的。
+    每次派生隐藏了什么记在 `HiddenAtSpawn`（`Booted.hidden_at_spawn`）。
+  - **新的个人挂载**：`start::restart_on_new_mounts` 在姿态变化稳定 2 秒（`MOUNT_SETTLE`）之后，对照姿态里实际的个人挂载与每个在跑的 tool 服务上次派生时隐藏的集合。
+    有没隐藏的挂载就重启该服务，审计 `service.restarted{reason: "posture_changed"}`，新的派生会隐藏它。
+    看的是实际的挂载，不是变化里的 `new_personal_mounts`，所以：审计失败后评估器把全部挂载列为新的，不会引起重启；一个反复挂上又卸下的挂载，至多让服务重启一次。
+    `lisa`、已停止或失败的服务不动。
+  - **等待的审计**：同一原因的等待只写一条 `service.restarted`，原因变了或服务启动过之后才再写，不再是每次退避一条（#320 评审：网关没接上时每分钟一条）。
+  - **关闭**：在请求结束之后经助手停止全部服务，再写 `daemon.stopping`。
+  - **测试**：在 `tests/boot.rs`（`step_13_*`、`personal_mounts_are_hidden_and_new_ones_restart_tool_services`、`a_spawn_requires_what_the_helper_reports`、`a_stop_stops_the_services_and_the_resume_starts_them_unless_held`、`a_lisa_that_fails_preflight_is_failed_and_not_retried`、`a_critical_crash_loop_under_step_13_enters_safe_mode`、`lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment`）与 `tests/supervisor.rs`（`the_first_critical_listener_misses_nothing`、`every_service_is_stopped_at_once`）、`tests/link_spawn.rs`（经链接的派生本身：对着假助手，推送撤回 Landlock 与 seccomp 后派生不发出、点名等待）。
+  - **没有做**：
+    - T11 §4.2.4 的 P2–P4（结构目录、Ring 0 重新物化、漂移检查），随 T08 的漂移检查；
+    - P5（就绪后的 API 版本），随 Track C 的 T11 接线；
+    - 服务在 `andromedad` 重启后的重新接管（`on_disconnect` 仍为 `kill`）。
 
 - **第 1 步**：`config::load` 之后把进程 umask 设为 `0077`（§4.2；`logs/` 以显式的 0750、运行时目录及其缺失的上层目录以 0755 创建；
   daemon 自建的 `logs/` 的组是内核账户的主组，`andromeda-operators` 组由镜像设好，T12），把核心转储大小限制设为 0，
@@ -220,12 +273,12 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **偏差：不尝试 `good`**（评审 #274）。本节的表与 F07 §4.1 要求当前代际不可物化时回退到 `good`（按协调方的决定，结果应是有条件回退，或安全模式加待处理项）；
     本版直接拒绝启动。为此失败的说明点名当前代际，`good` 存在且不是当前代际时修复提示是回滚到它（`rescue rollback --last-good`），**不**给 F07 §3.5 这一行的
     `factory-reset` 或 `restore-backup`；只有 `good` 就是当前代际（或没有 `good`）时才给（测试 `a_damaged_current_generation_points_at_good_not_at_a_reset`，当前代际缺对象）。
-  - **还没有的部分**（所以 `pending_steps` 仍含 8）：启动计数（`kernel/boot.json`，F07 §4.1）与连续失败后的回退（T08-11）、`kernel/safe-mode` 的检查（F07 §4.3）、
+  - **还没有的部分**（所以 `pending_steps` 仍含 8）：启动计数（`kernel/boot.json`，F07 §4.1）与连续失败后的回退（T08-11）、`kernel/safe-mode` 所允许的回滚（F07 §4.3；标记本身在第 8 步之后、第 9 步之前已检查，见 T04-12 的现状）、
     启动时的应用日志恢复（T08-8，#243 的 `recover()` 必须插在 `ensure_active` 之前：在任何东西读 LISA 域或视图之前）、出厂层更新（T08-14）。
     激活也还没有审计记录：`daemon.started` 写在第 8 步之前，首次启动写第 1 代、出厂层变了重新物化视图，审计里都看不到。
-  - **与 #219（T08-14，未合并）的接口冲突**：#219 把 `ensure_active` 的返回值改成 `Started {current, factory_update, unverified_update, overlay_dropped}`，
-    本节与 #219 后合并的那个在 `activate_generation` 处编译不过，由它改接。改接时第 8 步不能只取 `.current`：`unverified_update` 为真时要跑验证（T08 §4.8、T08-9），
-    `overlay_dropped` 有值时要通知 operator；否则一次丢掉了用户 overlay 的出厂层更新会在没人知道的情况下照常运行。代码在调用处留了同样的注释。
+  - **#219（T08-14）的 `Started`**：第 8 步取 `.current`。`unverified_update` 为真时应跑验证（T08 §4.8、T08-9），`overlay_dropped` 有值时应通知 operator。
+    验证要等重载端口接上（T04-11 第二部分），在那之前两者只在每次启动时写警告日志（`Started` 每次都从存储重新得出，所以不会因一次失败的启动而漏掉）；
+    验证与审计记录仍是第 8 步的待办，所以 `pending_steps` 仍含 8。
 - **第 9 步**：规则 = 内置规则（`lib/policy/builtin.toml`）+ 当前代际的 `policy/*.toml`（经第 8 步的 `harness` 链接读，按文件名排序；没有这个目录就只用内置规则）。
   第 1 代就是出厂默认，所以首次启动的规则与此前相同；会话服务的内核上下文用这个代际号。
   编译失败时先单独编译内置规则：单独也失败才是 `builtin_policy_invalid`（镜像缺陷）；否则是当前代际的 `generation_policy_invalid`（65，F07 §3.5），说明点名代际与文件，
@@ -250,9 +303,9 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **密钥扫描**：`StoredSecrets`，即 T05 密钥库的 `scan`（8 字节以上的值的原文、base64、hex），用的是 `/v2/secrets` 端点写的同一个实时密钥库，启动后新存的密钥立即生效；
     T04-5 的“落盘前替换”一项（§7）因此在生产中生效（T03 §4.13）。测试 `the_session_service_scans_with_the_stored_secrets`：经端点存下的密钥出现在会话的 `client_ref` 里时创建被拒（400），
     什么都不写，下次启动照旧；换回 `NoSecrets` 时这个测试失败（#218 的漏洞正是生产中用 `NoSecrets`）。
-  - **内核上下文**（`BootContext`，代际或姿态变化时整体替换，紧急停止标志实时读取）。第 7、8 步还没到的部分一律从严：
-    - 姿态 = `pending_posture`：个人、无边界、主体分离降级、出网不受控，`degraded` 含 `posture_pending`；
-    - 隔离证明为 `none`（没有助手连接）：需要隔离的执行一律拒绝（`posture_violation`，有测试；隔离时同一调用只是询问）；
+  - **内核上下文**（`BootContext`，代际或姿态变化时整体替换，紧急停止标志实时读取）。先从严，第 7 步之后换成判定的结果：
+    - 姿态：启动时为 `pending_posture`（个人、无边界、主体分离降级、出网不受控，`degraded` 含 `posture_pending`），第 7 步换成判定并记录的姿态与摘要（T07 §4.8），之后姿态变化时再换；
+    - 隔离证明：执行器的证明由第 7 步按助手握手对默认档位预测（没有助手时为 `none`，需要隔离的执行一律拒绝，`posture_violation`，有测试；隔离时同一调用只是询问）；harness 的证明在 LISA 运行之前为 `none`；
     - 网关与特权执行器都不算在运行；
     - 代际为第 8 步激活的当前代际，规则是第 9 步按它编译的（第 1 代即出厂默认）。
   - 测试：`the_session_service_starts_with_the_kernel`：创建会话、信封与授权的签名能用内核公钥验证、执行被以 `posture_violation` 拒绝、重启后会话仍在；
@@ -346,7 +399,7 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
 - 只读接口用另一张表，只含 GET，处理函数返回脱敏后的 DTO。
 - “仅自己的会话”“仅提出者”这类资源级限制在处理函数里检查，不在表里表达。
 
-紧急停止期间仍然放行的端点：全部 GET、`/v2/resume`、`/v2/secrets` 的全部方法、`/v2/generations/rollback`、
+紧急停止期间仍然放行的端点：全部 GET、`/v2/stop-all`（再次停止返回当前状态）、`/v2/resume`、`/v2/secrets` 的全部方法、`/v2/generations/rollback`、
 `/v2/approvals/{id}/decide`（只允许拒绝）、`/v2/approvals/{id}/cancel`、`/v2/sessions/{id}/close`、`/v2/audit/export`。
 
 **现状（T04-3）**：端点表与中间件在 [`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs)。
@@ -356,9 +409,16 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
 - 每一行只服务它自己的方法：即使处理函数接受更多方法，方法与该行不符的请求一律 404（GET 行同时服务 HEAD）。未知路径与不支持的方法统一返回
   404 `{"error":"not_found","message":"no endpoint for this method and path"}`，对所有主体相同（00 §4.4 没有 405）。axum 默认的 2 MiB 请求体上限已关闭，由下面的逐行上限决定。
 - 中间件顺序（外到内）：`X-Andromeda-API-Version: 2` 响应头 → 识别主体（401）→ 按 `(主体, UID)` 限速（429 `limit_exceeded`，`details.reason = "rate"`，带 `Retry-After: 1`）→
-  方法核对（404）→ 只读监听口只放行 GET、HEAD（403）→ 主体列表（403）→ 紧急停止（503）→ 请求体上限 → 处理函数。
+  方法核对（404）→ 只读监听口只放行 GET、HEAD（403）→ 主体列表（403）→ `viewer` 只进登记了脱敏器的行（403，见下）→ 紧急停止（503）→ 请求体上限 → 处理函数。
   限速排在主体检查之前，是为了让被拒的请求同样计数，防止 403 洪水拖慢判定。
 - **与 §4.5 的偏离**：`viewer` 没有单独的表，而是主表里的主体之一；允许 `viewer` 的行全部是 GET（测试断言），只读监听口上的非 GET、HEAD 请求在中间件里直接 403。脱敏 DTO 随 T04-13（M3）。
+- **`viewer` 的两条规则（协调方决定，2026-12-06）**：
+  - **只读监听口 v0.2.0 默认关闭**：`[listen] viewer` 省略或为空都不开，部署配置写上套接字路径才开（它是 0666、不认证的）。v0.2.0 里没有东西依赖它（CLI、doctor、启动测试、T17 的门都不用；cli 镜像本来就写了 `viewer = ""`）。
+  - **没有脱敏器就不给 `viewer`**，由代码保证而不是文档约定：[`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs) 的 `VIEWER_REDACTORS` 登记了哪些行由处理函数为 `viewer` 脱敏、在哪里
+    （`/v2/health`、`/v2/whoami`、`/v2/audit` 按 F06 的白名单、`/v2/approvals` 与其详情按 F04 §5.4）；表里允许 `viewer` 但没有登记的行，中间件一律对 `viewer` 返回 403。
+    `tests/boot.rs` 的 `every_served_viewer_row_has_a_redactor` 遍历内核实际挂上的行（`Booted::mounted`），任何允许 `viewer`、已挂上、却没有脱敏器的行都让它失败；
+    `tests/endpoints.rs` 的 `a_viewer_row_without_a_redactor_answers_403` 断言执行。新挂一个对 `viewer` 开放的读接口，必须同时写好脱敏并登记，否则 `viewer` 拿不到它。T04-13（v0.3）的只读 DTO 照此登记。
+- **签名批准推迟到 v0.4**（协调方决定，2026-12-06，随 T16）：`POST /v2/approvals/{id}/signed-decide` 与 `/v2/approvers` 三行按 00 §4.3 留在表里，v0.2.0 不挂（404）。
 - 紧急停止期间**全部 GET、HEAD 放行**，包括方法不限的 v0.1 路由；其余按表的 `when_stopped`。`decide` 只允许拒绝由处理函数检查。
 - 表里不表达“仅自己会话”“仅提出者”“脱敏”这类资源级限制，它们在处理函数里检查（见 00 §4.3 主体一栏的括注）。
 - 请求体上限：`Default` = `[limits] request_body_bytes`，`Change` = `change_body_bytes`，`Secret` = 16 KiB（T05 §4.3），GET 不接受请求体。
@@ -461,22 +521,49 @@ Stopped ──start──► Starting ──ready──► Ready
   依赖只在别的 profile 里的服务不等它）。服务等它 `after` 的服务都 `Ready` 后才启动，靠状态变化唤醒、不轮询，状态里写明在等谁。
   派生经 `Launch`（生产中是 T06 的 `SpawnerClient`，适配成 `Started`/`Output`/`Exited`/`Failed` 四种事件），请求由 `ServiceRequests` 构造：
   `BasicRequests` 给出 T06 §4.3.4 的服务请求（`kind = service`、`label = service:<名称>`、清单的程序、参数、目录与变量加 `PATH`，两路输出管道到日志），
-  启动序列第 13 步（随 T04-4 第二部分接入）会换成知道姿态、助手能力与 LISA 环境（T11）的构造器。审计经 `ServiceAudit`（生产中是 T03 审计日志，`Batched`）。
+  启动序列第 13 步用的是 `start::KernelRequests`（LISA 的环境，T11），经助手链接派生时按助手能力定要求（§4.3 第 13 步）。审计经 `ServiceAudit`（生产中是 T03 审计日志，`Batched`）。
 - **已实现的规则**：就绪探测在程序启动后开始，超时内未就绪则停止并按失败重试；就绪前以 0 退出且不是 `always` 的转 `Stopped`（`detail = "exited 0"`）；
   `never` 任何退出都停；`on-failure` 退出码 0 停、其余重启；退避取 `restart_backoff_ms`，就绪满 60 秒后归零；`crash_loop_window_seconds` 内已重启
-  `crash_loop_max_restarts` 次后再失败即 `Failed`，`critical` 的服务此时经 `critical_failures()` 通知（安全模式随 T04-12）；操作员 `restart` 从 `Failed` 以新的窗口重来。
+  `crash_loop_max_restarts` 次后再失败即 `Failed`。`critical` 的服务此时先在自己的任务里运行 `Supervisor::start` 的 `on_critical`（`OnCritical`，安全模式的第 1 步：写标记），再写这一条带 `safe_mode: true` 的 `service.exited`，然后经 `critical_failures()` 通知（`CriticalFailure`：服务、窗口内重启次数、窗口秒数、最后一次退出、原因；安全模式见下面 T04-12 的现状）；操作员 `restart` 从 `Failed` 以新的窗口重来。
   助手的拒绝保留错误码：`blocked`（紧急停止冻结了账户）让服务停在 `Stopped` 并写明原因，不算崩溃、不通知安全模式，`restart`（恢复，T04-8）后再启动；
   `too_many_spawns` 与助手连不上按最长的退避重试，不计入崩溃窗口；其他拒绝算失败。
-  停止：清单的停止信号，等 `grace_seconds`，再 `KILL`，最多再等 5 秒。`stop_all` 按启动顺序的逆序逐个停止。派生被拒或连接断开按失败处理。
+  停止：清单的停止信号，等 `grace_seconds`，再 `KILL`，最多再等 5 秒。守护进程关闭时 `shutdown` 按启动顺序的逆序逐个停止，排在别人之后的服务不会在自己的宽限期里失去它；总共至多 15 秒（`SERVICES_SHUTDOWN`；init 在 TERM 后只给 30 秒，T12 §4.6，之后还要写 `daemon.stopping`），超时后其余服务同时收到停止、不再等待，守护进程退出时由助手按 `on_disconnect = kill` 杀掉剩下的；
+  紧急停止的 `stop_all` 同时停全部服务（§4.9），所以期间可能失去依赖，那时一切都在停（#320 复审）。派生被拒或连接断开按失败处理。
+  紧急停止生效期间（内核的停止标志置位，`ServiceRequests::stopping`）结束的运行算停止造成的，不算崩溃：审计 `next: "stopped"`，登记 `stopped`（`STOPPED_DETAIL`），恢复时重新拉起
+  （`supervisor::resumable`）。停止的 `kill_all{tool}` 在停服务之前，也会结束生成的 tool 服务；算作崩溃的话，到了上限的服务会转为 `failed`，关键服务还会让紧急停止把系统带进安全模式（#320 复审）。
 - **日志**：输出写 `logs/<名称>.log`（0640），超过 10 MiB 轮转为 `.1`…`.5`；写不进去只告警，不影响服务。
 - **审计**：每次启动成功（`execve`）写 `service.started{pid}`，同一次运行结束时恰好一条 `service.exited{code, signal, oom_kill, ready, next}`
   （`next` 为 `stopped`、`restart`、`failed`）；从未启动的尝试不写 `exited`，只在重试时写 `service.restarted{reason, backoff_ms, restarts_in_window}`，
-  在因此进入 `Failed` 时写一条 `service.exited{started:false, next:"failed"}`。任何一条写不进去，服务就停下并停在 `Failed`（宁可不可用，也不无审计地运行，§4.12）。
+  在因此进入 `Failed` 时写一条 `service.exited{started:false, next:"failed"}`。
+  立即重启写 `service.restarted{reason, backoff_ms: 0}`：操作员的重启（`Supervisor::restart`）为 `operator`，新的个人数据挂载（第 13 步）为 `posture_changed`（`Supervisor::restart_because`）。任何一条写不进去，服务就停下并停在 `Failed`（宁可不可用，也不无审计地运行，§4.12）。
   `restarts_in_window` 随窗口滑动更新（读状态时按窗口重算，计入的重启时刻由服务任务发布，#197 复审），操作员重启后归零。HTTP 探测每次尝试最多 2 秒；`KILL` 之后仍等不到退出时，状态写明助手没有报告退出。
 - **与上文的差别**：
   - `on_disconnect` 暂为 `kill`（T06 §4.3.4 对服务写的是 `detach`）：在 `andromedad` 重启后经 `list`/`attach` 重新接管已有服务之前，`detach` 会让每次重启多出一份进程。接管随第二部分。
   - 服务不受墙钟限制：请求的 `wall_seconds` 取助手的上限 14400（助手只对执行类进程设兜底）。
   - `GET /v2/services` 的 CPU、内存字段随 cgroup 读取（F06 §3.3）；`POST /v2/services/{name}/restart` 的处理函数、代际清单的载入与内置 `lisa` 清单（T11）随第二部分与 T04-4 第二部分。
+
+**现状（T04-12 第一部分：安全模式）**：[`safe_mode.rs`](../../../crates/andromeda-daemon/src/safe_mode.rs)，测试在 [`tests/safe_mode.rs`](../../../crates/andromeda-daemon/tests/safe_mode.rs)、
+`tests/supervisor.rs` 的 `a_critical_crash_loop_enters_safe_mode`、`the_marker_holds_a_service_before_its_failure_is_audited` 与 `tests/boot.rs` 的 `a_safe_mode_marker_at_start_holds_its_service`、`a_rollback_at_the_start_comes_before_the_rules`；
+标记与 `health.safe_mode` 的 golden 在 [`tests/golden/`](../../../crates/andromeda-daemon/tests/golden/safe_mode.json)。按 F07 §4.3、§5.1（与它们的差别见 F07 §4.3、§5.1 的现状）：
+
+- **进入，第 1 步**（`SafeMode::mark`；`Entry` 作为 `OnCritical` 交给 `Supervisor::start`）：在失败服务自己的任务里、它的 `service.exited{safe_mode: true}` 之前，写 `kernel/safe-mode`（0600，临时文件、fsync、改名、fsync 目录）并审计 `safe_mode.entered`，
+  不经 `critical_failures()` 这样会丢消息（`Lagged`、还没有接收方）的通道。写不进去时内存里照样处于安全模式。已有标记时把服务加进 `services`，不覆盖；标记读不了时不动它（它已拉住所有关键服务）。
+- **进入，第 2 步**（`SafeMode::roll_back`，`Entry` 另起一个任务做：回滚要经监督器重启服务，不能等在失败服务的任务上）：`rollback_target` 要求 `good` 存在且不是当前代际、当前代际不是回滚到 `good` 的结果（来源 `rollback`、`to = good`，同 #244 的 `AlreadyFellBack`）、
+  且标记里没有为当前代际试过。先把这次尝试写进标记（`result = started`）再调 `Rollback` 端口，中途崩溃也只算一次；端口拿到的 `Earlier`（`attempted_for`、`failed`）是写入之前的，正是 #244 的 `SafeMode`，所以不会让它对这次尝试本身回答 `AlreadyFellBack`。
+  端口的回答（`Outcome`）对应 #244 的 `Fallback` 加验证：`Verified`（`lisa_health` 为真时删除标记并审计 `safe_mode.cleared{how: "rolled_back"}`，否则记 `rolled_back` 等 `lisa_ready`）、`Failed`（记新代际号与失败的检查）、
+  `NeedsPerson {good, why}`（什么都没改；记 `needs_person` 与 `why`，即给人的待处理项，`SafeMode::marker()` 可读）、`NotMade`（`AlreadyFellBack` 等，记为 `failed`）。#244 的条件见 F07 §4.3 的现状。
+- **启动时**（第 8 步之后、第 9 步之前，`boot_with` 的 `rollback`，生产中 `boot` 用 `NoRollback`）：有标记且第 2 步的条件成立时回滚，然后重新读当前代际，第 9 步的规则是回滚后代际的。
+  回滚做成不等于结束：LISA 还没运行，标记保留（`rolled_back`），`Booted.held` 为 `AtStart::Recovered`，第 13 步在 `lisa` 就绪后调用 `safe_mode.lisa_ready()` 才删除；在那之前重启，仍是 `Recovered`、不再回滚。
+  否则第 13 步不得拉起标记拉住的全部服务（`AtStart::Held(Some(services))`）。发现 `started` 说明回滚中途停了，记为 `failed`（`interrupted`）。标记读不了（损坏、版本不认识、未知字段）时按处于安全模式处理，所有关键服务都不拉起，也不据此回滚（fail closed）。
+- **退出**：`SafeMode::clear(service, critical)`（`services restart <名>` 调用）放开该服务，最后一个放开时删除标记并审计 `safe_mode.cleared{how: "restarted"}`；标记读不了时只有关键服务的重启能清除。`rescue clear-safe-mode` 只删文件（T10）。
+- **串行**：第 2 步、启动时的决定、`clear` 与 `lisa_ready` 经同一把异步锁串行，回滚期间的 `services restart` 等它结束；标记的每次改动（第 1 步也在内）在一把不跨 `.await` 的锁下读改写，内存与文件一起改。
+- **`GET /v2/health`**：`safe_mode` 为 `{active, since, service}`（`service` 是仍被拉住的第一个服务），状态按 F06 §3.2 的顺序排在 `stopped`、`audit_unwritable` 之后、`degraded` 之前；处理时不读文件，用内存里的状态。
+- **还没接上的**：本 PR 里生产中的回滚是 `NoRollback`。T08-11 的 `fallback_at_start` 已随 #244 合并，接它的适配层在 #336（它是同步的，返回 `drift_pending` 时要先跑漂移扫描再试，适配层负责）。`NoRollback` 不算一次尝试，所以有了真正的回滚后，同一代际仍会试一次。
+  随适配层一起要落地、本 PR 还没有的（#311 复审）：
+  - `NeedsPerson` 的待处理项（`why`、`to`）目前只在标记里（`SafeMode::marker()`），`health.safe_mode` 仍是 `{active, since, service}`，doctor 也只读它；#244 决定要求的“控制台与 doctor 上的待处理项”要在回滚能回答 `NeedsPerson` 时一起接上。
+  - 运行中验证通过的回滚（以及启动后的 `lisa_ready`）删除整个标记：回滚期间另一个关键服务失败、被加进 `services` 时，它也会被一并抹掉。生产中两条路都还走不到（运行中是 `NoRollback`，启动时 #336 的门槛先一律 `NeedsPerson`）；能验证的回滚接上时，要改为只放开尝试时就在标记里的服务。
+  第 13 步把 `Entry` 交给监督器（`ServicesStart.on_critical`），把 `Booted.held` 里的服务登记为 `failed`（不拉起），`AtStart::Recovered` 时等 `lisa` 就绪后调用 `lisa_ready()`；
+  紧急停止的恢复看的是当时的标记（它拉住的全部服务），不是启动时的副本。`services restart` 端点、待处理列表与调度器暂停随 Track C 的 `/v2/services`、T04-9 与控制台。
 
 #### 代际激活后的重载
 
@@ -513,14 +600,14 @@ skip_if_running = true
 [action]
 kind = "lisa_heartbeat"          # lisa_heartbeat | lisa_prompt
 
-[budget]                         # 可选，叠加在会话预算之上
+[budget]                         # 可选，叠加在会话预算之上；可用的键见下文规则
 requests = 20
 ```
 
 | `action.kind` | 做什么 | 产生的会话来源 |
 |---|---|---|
 | `lisa_heartbeat` | 经特权助手以 `lisa` 身份运行一次 LISA 的心跳命令（命令行见 T11 §4.3） | `Heartbeat` |
-| `lisa_prompt` | 向 LISA 提交一条固定提示（`prompt` 字段；提交方式见 T11 §4.3） | `Task` 或 `Heartbeat`，由清单的 `origin` 字段指定 |
+| `lisa_prompt` | 向 LISA 提交一条固定提示（`prompt` 字段；提交方式见 T11 §4.3） | `Heartbeat`。清单里写 `origin`（顶层或 `[action]` 里）在加载时被拒绝：日程运行是自驱的，用的是 heartbeat 令牌（只能绑定 `Heartbeat` 会话，#216）；`Task` 还需要任务引用与 T01 的改动（T11 §4.3、§12）。库里由 T11-12 的 `Action::origin` 固定 |
 
 **调度器本身不派生命令。** 早期草稿里的 `exec` 动作已删除：它要求信封签给 `kernel` 主体，与 T01“信封只签给 harness”的不变量冲突，
 也会多出一条绕过 LISA 会话的执行路径。需要定时运行命令时，让 LISA 在定时触发的会话里去做（照常经授权与审计），或者声明为常驻服务。
@@ -532,6 +619,24 @@ requests = 20
 - 同名日程上一轮还在跑且 `skip_if_running = true` 时跳过，并记一条日志。
 - 自驱类会话的授权模板比交互式更窄（T02 §4.5）。日程清单不含可执行内容，新增日程是不需确认的 Ring 2 变更（T08 §4.2）。
 - 上次运行时间存 `kernel/scheduler/state.json`。
+- 加载清单时拒绝（一次，并记日志，不是每次触发都跳过；#297 review）：未知键，顶层与 `[action]` 里都算（包括 `origin`：日程运行一律是 `Heartbeat`）；`cron` 与 `every` 不是恰好一个；
+  `every` 不在 60 秒到一年之间（60 秒也是 cron 的分辨率，所以 cron 的最高频率同样是每分钟一次）；`jitter_seconds` 大于间隔（cron 取相邻两次运行的最短间隔，见下）；
+  永远不会触发的 cron（如 2 月 31 日）；名字与文件名不同（`reference_invalid`）；`[budget]` 里的 `uses`、`cpu_seconds`、`egress_bytes`（报错写出键名）；以及 T11-12 的 `schedule::validate` 拒绝的任务名与提示。
+- `harness/schedules/` 不存在即没有日程。目录本身或其中某一项读不了、`.toml` 文件名不是 UTF-8 时，各记一条拒绝并写日志，不当作没有日程（[ADR 0007](../../adr/0007-posture-evidence.md)：缺失的观测必须显式表示；#316 review）。
+- `[budget]` 只接受：
+  - `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros`：F05 §3.3 的模型维度，计在本次运行的 `heartbeat` 令牌上；
+  - `wall_seconds`：本次运行的墙钟上限，1 到 14 400 秒（`MAX_RUN_WALL_SECONDS`，助手对一个进程的上限），0 或越界在加载时拒绝；
+    运行时取它与会话预算的 `wall_seconds` 中较小的正值（由第二部分执行）。它不是会话累计，也不经网关计；F05 §3.3 已随本 PR 写明（#316 复审）。
+- cron 为 5 段、UTC：`*`、数字、区间 `a-b`、步长 `*/n` 与 `a-b/n`、它们的列表；星期 0–6（0 与 7 都是星期日），不认名字。
+  - 两个日期字段都受限时任一满足即可，有一个不受限时只看另一个。
+  - 只有恰好写成 `*` 的日期字段才算不受限，`*/2` 也算受限。这与 Vixie cron 不同：它把以 `*` 开头的字段都当作不受限，所以 `0 0 */2 * 1` 在那里是“奇数日且是周一”，这里是“奇数日或周一”（#316 review）。
+  - 相邻两次运行的最短间隔是精确值，最多一年：分、时每个匹配日都一样，匹配日按天扫一个 400 年周期（146,097 天，正好是整周）。只看几年会漏掉，例如 `0 0 29 2 6` 要到 2004 年才有相隔一天的两次（2 月 28 日周六、29 日周日）。
+- `every` 为一个数加一个单位（`s`、`m`、`h`、`d`），从 Unix 纪元起算，所以重启不会让它漂移。
+
+**现状（T04-9 第一部分）**：清单与 cron 在 [`andromeda-harness` 的 `manifest/schedule.rs`](../../../crates/andromeda-harness/src/manifest/schedule.rs)（`ScheduleManifest`、`Cron::next_after`、`shortest_gap`），
+加载在 [`scheduler.rs`](../../../crates/andromeda-daemon/src/scheduler.rs)（`load`：解析并以 T11-12 的 `validate` 检查，拒绝的文件连同原因留下），测试在 `andromeda-harness/tests/schedule_manifest.rs` 与 `tests/scheduler.rs`。
+第二部分是运行：建会话（`Heartbeat`，初始 `unknown` 污点）、经第 10–11 步签 `heartbeat` 令牌（`RunEnvSource`，已向 Track C 提出）、经第 7 步的助手链接以 `harness` 身份派生、到墙钟上限杀进程组、
+结束后关会话、撤令牌、写 `kernel/scheduler/state.json`，以及第 14 步。
 
 ### 4.8 确认代理（内部机制）
 
@@ -595,32 +700,90 @@ impl ApprovalBroker {
 - **决定**（F04 §4.2 第 3、5–10 步）：先查主体（只有 operator 与 host，其余 403，不透露事项是否存在、状态与摘要是否相符），再查紧急停止时不能批准（503 `stopped`）、事项存在、待定且未过期（409 `revision_conflict`，`details.state`）、摘要逐字节相等
   （409 `approval_digest_mismatch`）、范围在 `scopes` 内且拒绝不带范围、`surface` 与主体相符（operator：`console`、`cli`；host：`macos`、`android`）、备注 ≤ 500 字符。
   `consume` 只置一次 `consumed_at`（之后 `view` 给 T02 的是 `consumed`），与其他变化一样持写锁（端口的 `consume` 改为异步），修订号不会重复、取消与使用不会互相覆盖；
+  它没有自己的审计记录，使用由先写的记录点名（调用为 `call.authorized`，变更为 `change.applied`）；`consume_at(id, now)` 取调用方的时间，端口的 `consume` 取当前时间；
   `cancel`、会话关闭（`cancel_session`，原因 `session_closed`，已批准未用的也取消）、`expire`、按 7 天与 1000 条保留（先删结束得早的；同一时刻结束的按请求顺序，不按随机的编号），冷却期内人的拒绝像活跃事项一样保留
   （否则用大量替换把它挤掉就能让同样的动作再递到人面前）。
   `wait(id, max)` 在状态离开待定或到时返回（修订号的 `watch` 通道唤醒）。
+- **变更类事项（T08-7 第一部分）**：`request_change(ChangeApprovalRequest)` 建 `kind = change` 的事项（F04 §5.1）：`call`、`subject` 为空，`change` 为变更 ID，
+  `digest_kind = "change"`，摘要是 T08 §4.5 的变更摘要，`scopes` 恒为 `["once"]`，有效期 `[approvals] change_ttl_seconds`（`with_change_ttl_seconds`，600–604 800，默认 86 400），
+  `summary` 是变更标题（harness 的话，按不可信显示），`details` 由 T08-7 填（`proposer`、`base_generation`、`title`、`rationale`、`classification`、
+  带 `sha256` 与 `size` 的 `operations`、与 T08 §4.11 预览相同的 `files` 与 `effects`、`warnings`、`why`、`taint_sources`，这里补 `ask_stats`）。每个变更至多一个活跃事项：同一摘要返回原事项，摘要不同则取消旧的（`replaced`）。
+  待定上限照常计入（有会话时按会话，另有全局）；调用类的冷却期不适用于变更（被拒的变更转 `rejected`，再提就是新变更）。审计主体是请求里的提出者：harness、operator（主体分离降级时 operator 的变更也会询问），内核自己的变更（漂移还原）为 kernel（评审 #269 的 NOTE）。
+  变更类事项的 `approval.*` 记录带顶层 `change`。
+  `cancel_change(change, cause)` 取消变更的活跃事项（`change_withdrawn`、`change_superseded`，提交中途崩溃留下的变更为 `change_rejected`）。
 - **T03 端口的变化**：`ApprovalPort::request` 改为异步（先写 `approval.requested` 审计再回答），返回 `Requested::{Asked(id), Refused{code, message}}`；
   会话服务把 `Refused` 变成带该原因码的拒绝判定（不再是 503），不点名事项。
 - **第二部分**：`/v2/approvals` 的四个端点（列表与详情的长轮询、各主体的可见范围、决定与撤销）、F04 §6.2.2 的来源检查、`details` 的完整内容（判定原因文本、污点来源）、
   变更类事项（随 T08-7）、把关闭会话的钩子与 `maintain` 的定时过期接进 `andromedad`。
   评审 #238 记下留给第二部分的：`cancel` 带主体、`Decide.stopped` 改由 broker 自己读、`generation_changed` 与 `posture_changed` 两种取消原因、
-  停机期间关闭的会话在启动时补取消、`approval.requested` 的 `taint_kinds` 与内核渲染的摘要、`confirms_session_grants`、文件同步移出异步运行时、按会话隔离可见性的测试。
+  停机期间关闭的会话在启动时补取消、`approval.requested` 的 `taint_kinds` 与内核渲染的摘要、文件同步移出异步运行时、按会话隔离可见性的测试。
+  `details.confirms_for_session`（F04 §3.3）已随 #254 做好：取自 `ApprovalRequest.confirms`，即 T02 §9 第 12 条的确认键经 `ConfirmKey::describe` 写成的文字，
+  没有时为空数组（`the_item_names_what_it_confirms_for_the_session`）。
   测试：[`tests/approvals.rs`](../../../crates/andromeda-daemon/tests/approvals.rs)。
 
 ### 4.9 紧急停止
 
 `POST /v2/stop-all`（操作员、宿主）：
 
-1. 写入 `kernel/stopped`（内容为时间与主体），置内存标志；
-2. 经特权助手终止全部 `agent` 身份的进程（T06 的进程组或 cgroup 终止）；
-3. 停止 `lisa` 服务与全部代际里声明的服务；
-4. 模型网关开始对所有请求返回 `stopped`（形状见 T05）；
+1. 置内存标志，写入 `kernel/stopped`（内容为时间、主体与原因）；
+2. 模型网关开始对所有请求返回 `stopped`，切断进行中的流（形状见 T05 §4.9）；
+3. 经特权助手终止全部 `agent` 身份的进程并冻结新派生（T06 的进程组或 cgroup 终止）；
+4. 停止 `lisa` 服务与全部代际里声明的服务，再终止 `harness` 账户剩下的进程；
 5. 调度器暂停；所有非放行端点返回 503 `stopped`；
 6. 写审计 `stop_all`。
 
-`POST /v2/resume`：删除标志文件，重新执行启动序列的第 13、14 步，写审计 `resume`。
+`POST /v2/resume`：把标志文件改名搁置，写审计 `resume`，再删掉它，然后重新执行启动序列的第 13、14 步。
 
 `stop-all` 的响应体：`{"stopped":true,"since":"2026-12-03T15:04:05Z","by":"operator"}`；`resume` 的响应体见 F07 §3.9。
 停止状态跨重启保持，直到显式恢复。停止不关闭会话：会话与信封保留，恢复后继续可用；操作员可单独关闭会话。
+
+**现状（T04-8）**：[`stop.rs`](../../../crates/andromeda-daemon/src/stop.rs) 的 `EmergencyStop`（`Booted.emergency`）与两个端点。
+
+- **请求体**：`stop-all` 为空或 `{"reason": "<≤256 字符>"}`（按收到的字符计）；`resume` 为空或 `{}`。其余字段与过长的原因为 400。
+  原因写入 `kernel/stopped` 与审计 `stop_all` 之前，控制字符与双向文字控制符一律转义（`\n`、`\u{1b}`、`\u{202e}`），在终端或日志查看器里显示时移不了光标、改不了颜色、颠倒不了后文。
+  上限原为 500，Track C 的 CLI 要求 256（CLI 收到 400 时去掉原因重发）。
+- **`kernel/stopped`**：0600，`{since, by, reason?}`，整体写入（临时文件、fsync、rename、目录 fsync）。启动时读它设内存标志；读不出的文件（手写或 `rescue` 留下）
+  照样算停止，`since`、`by` 显示为 `null`。`GET /v2/health` 的 `stopped` 带上 `since` 与 `by`。
+- **停止先生效、后审计**：先置内存标志（守卫与调度器读它）。这一步在等待串行锁之前完成，所以即使恢复正在执行它的钩子，停止也立即生效（#249 评审次要 5）。
+  恢复还没清标志时（改名、写 `resume` 期间）置标志什么也不做，所以停止在等锁之前还按到达顺序排进一个等待队列，每个停止占自己的一格（带各自的令牌）；
+  恢复要清标志时若队列里有停止，就取出最早的一个装上、不跑恢复的钩子（仍答 200，`stopped: true`），这次停止拿到锁后照常写文件、驱动钩子、写 `stop_all`。两者之间系统从不运行（#249 复审次要 5）。
+  拿到锁的停止只移除自己那一格：恢复可能已经把它取走了，而之后进来的停止的格子留给下一次恢复。否则（第二次复审次要 1）停止 A 拿到锁时会删掉后来的停止 B 的格子，排在 A 后面的恢复就找不到 B，把系统恢复运行。
+  置标志之后的工作（等锁、写文件、驱动钩子、写 `stop_all`）在独立的任务里运行，调用方只等它的结果（第二次复审次要 2）：客户端在等锁时断开（CLI 的 IO 超时 30 秒，短于 `HOOK_TIMEOUT`），处理函数的 future 被丢弃，
+  这次停止照样写文件、驱动钩子、写 `stop_all`，不会只置了标志却什么都没做（9fdf0aa7 以来的缺口），也不会留下一格让之后的恢复装上一条从没写进磁盘、也没有审计的停止。
+  格子随一个守卫释放：拿到锁时，或者任务根本没拿到锁就被丢弃（关停时运行时丢弃任务、或 panic），都会移除自己那一格。
+  之后依次写文件、驱动钩子、写 `stop_all`（`data` 含原因、终止数、各项失败、文件是否写成）。
+  - **钩子的顺序**：先推送网关（T05 §4.9：拒绝新的模型请求、切断进行中的流、吊销全部网关令牌），再终止全部 `agent` 进程并冻结新派生，
+    再停 `lisa` 与代际服务，最后在 `lisa` 停下后对 `harness` 账户 `kill_all`，清掉 LISA 的 hook 与 MCP 子进程（T06 §4.12.8）。
+    网关必须由停止主动推送：只读标志的一方切不断已经在进行的流。启动时读到停止标志，网关也必须以停止状态起来（随接线）。
+  - **没完成就不报成功**（#249 评审阻塞 2）：任何一个钩子失败（进程可能还在运行），返回 503 `sandbox_unavailable`；文件或审计写不成，返回 503 `storage_unavailable`。
+    两种情况下停止都照样生效，`details` 为当前状态加 `failures`（逐项写明）。审计写不进不能挡住紧急停止。停止的任务没有跑完（panic）同样返回 503 `sandbox_unavailable`，`failures.stop` 写明。
+    每个钩子同样以 `HOOK_TIMEOUT` 为时限，超时算该步失败：挂住的助手不会一直占着锁，挡住之后所有的停止与恢复（#249 复审）。
+- **再次停止**：本表改为停止期间放行 `stop-all`（原为 503）。F07 §3.9 要求重复的 `stop` 返回当前状态、不写审计。
+  重复的停止会再驱动一遍全部钩子（前一次可能失败了），并补上第一次没写成的东西：标志文件不在就写，`stop_all` 没写成就补写（#249 评审次要 3）。
+  仍有失败就仍返回 503，保留的是第一次停止的时间与主体。
+- **恢复先审计**（#249 评审阻塞 1）：
+  1. 把 `kernel/stopped` 改名为 `kernel/stopped.resuming`。改名不需要新的磁盘块，启动时两个文件任一存在都算停止；
+  2. 写 `resume`（`data.stopped_since`、`stopped_by`）；
+  3. 删掉改名后的文件；
+  4. 清标志；
+  5. 推送网关、解除助手的派生冻结、重跑第 13、14 步，时限 `HOOK_TIMEOUT`（60 秒）。
+  - 审计写不成时改名回去，仍处于停止，返回 503。即使改名回去也失败（或在两步之间崩溃），`stopped.resuming` 仍让下次启动处于停止。所以没有一种失败能让下次启动以运行状态起来而没有 `resume` 记录。
+  - 第 5 步失败或超时返回 503 `sandbox_unavailable`（已恢复，但服务没回来）。改名后的文件删不掉返回 503 `storage_unavailable`（已恢复，但重启会回到停止）。
+  - 恢复只结束它读到的那次停止：执行期间进来的新停止保留，新停止的钩子在恢复的钩子之后运行。
+  - 未处于停止时 `resume` 返回当前状态，不写审计。
+- **接线**：`StopHooks` 有五个钩子：`gateway(stopped)`、`kill_agents`、`stop_services`（监督器）、`kill_harness`、`resume`（`unblock` 与第 13、14 步）。
+  第 13 步建好监督器后装上生产实现 `start::KernelStopHooks`（§4.3 第 13 步）。经助手的部分随第 7 步的链接：
+  代理的执行以 tool 账户运行（00 §2.2），所以 `kill_agents` 是 `kill_all{tool, block_new}`，`kill_harness` 是 `kill_all{harness}`，恢复时先 `unblock{tool}`。
+  `kill_agents` 结束的 tool 服务不算崩溃（§4.6），`stop_services` 记下它们，恢复时拉起。
+  **还没接上的只剩网关的开关**（#315，第 10–11 步）：在它之前 T04-8 不算完成，F07-A16 的“停止期间没有模型请求”还达不到。
+  在动作发生的那一刻检查标志的还有：执行与 apt（目前只在准备时检查一次，之后靠助手的派生冻结，所以依赖 `kill_agents` 成功），
+  以及审批的决定与使用、变更的应用、调度器，它们合入时各自接上。
+- **阻塞 I/O**：标志文件的写、改名与目录 fsync 在 `spawn_blocking` 里执行。
+- 测试：`tests/boot.rs` 的 `an_emergency_stop_holds_until_an_operator_resumes`（含钩子顺序）、`an_unwritable_audit_log_never_blocks_a_stop_or_lets_a_resume_through`（含补写 `stop_all`）、
+  `a_stop_that_could_not_kill_is_not_reported_done`、`a_repeated_stop_writes_the_flag_the_first_could_not`、`a_failed_resume_never_forgets_the_stop`
+  （kernel 目录不可写加审计失败；改名后崩溃再启动仍为停止）、`a_stop_during_a_slow_resume_takes_effect_at_once`（含钩子超时）、`an_unreadable_stop_flag_still_stops`，
+  以及等待队列与独立任务：`a_stop_while_a_resume_is_recorded_takes_its_place`、`a_stop_with_the_lock_leaves_only_its_own_place`（A、B、R2 的交错）、
+  `a_stop_whose_caller_goes_away_still_completes`、`a_stop_dropped_before_its_turn_leaves_no_place`（运行时关停时丢弃的停止不留格子）。
 
 ### 4.10 宿主通道
 
@@ -793,15 +956,18 @@ v0.1 的 `andromeda-taskd` 在 macOS arm64 上实测空闲约 7.7 MB，可作为
 | T04-4 | 启动与关闭序列、单实例锁、可读的失败说明 | T03、T07、T08 的最小接口 | M1 | 3 人日 |
 | T04-5 | 把 `/v1/tasks` 挂到新端点表上，保持 wire 不变；会话端点接线时把 T05 的已存密钥匹配器交给会话服务，harness 文本（`reference`、`error`、证据）落盘与写审计前把命中替换为 `[REDACTED:<名>]`（T03 §4.13；审计带哈希链，写进去的密钥以后删不掉） | T04-3、T05 | M1 | 1 人日 |
 | T04-6 | 监督器：状态机、退避、日志采集、就绪探测 | T06 的派生协议 | M1 | 5 人日 |
+| T04-6 第二部分 | 启动序列第 13 步：启动时运行监督器、内置 `lisa` 的服务请求（T11 的环境、每次启动轮换的网关令牌）、按姿态与助手能力构造请求；v0.2.0 必需（协调方，2026-12-06） | 第 7 步（T07）、第 10–11 步（T05）的输出接口 | M1 | 3 人日 |
 | T04-7 | `andromeda-init` | T06 的启动器 | M1 | 3 人日 |
 | T04-8 | 紧急停止与恢复 | T04-6 | M1 | 2 人日 |
 | T04-9 | 调度器 | T04-6、T11 | M2 | 3 人日 |
 | T04-10 | 确认代理内部机制 | T03、F04 的对象定义 | M2 | 4 人日 |
-| T04-11 | 代际激活后的重载对接 | T08 | M2 | 2 人日 |
-| T04-12 | 安全模式 | T04-6、T08 | M2 | 2 人日 |
-| T04-13 | 只读接口与脱敏 DTO | T04-3 | M3 | 2 人日 |
-| T04-14 | vsock 宿主通道 | T14 的协议 | M3 | 3 人日 |
-| T04-15 | 令牌式主体识别（Android） | T16 | M4 | 2 人日 |
+| T04-11 | 代际激活后的重载对接；漂移扫描的接线（T08 §4.9：启动时的 P4、定时扫描、还原失败与扫描截断时升级） | T08 | M2 | 2 人日 |
+| T04-12 | 安全模式（第一部分已做：标记、进入与退出、启动时的决定、健康状态、回滚端口（对应 #244 的 `NeedsPerson` 与 `AlreadyFellBack`）；回滚随 T08-11，接线随第 13 步） | T04-6、T08 | M2 | 2 人日 |
+| T04-13 | 只读接口与脱敏 DTO（v0.3） | T04-3 | M3 | 2 人日 |
+| T04-14 | vsock 宿主通道（v0.3） | T14 的协议 | M3 | 3 人日 |
+| T04-15 | 令牌式主体识别（Android，v0.4） | T16 | M4 | 2 人日 |
+
+T04-13 推迟后（协调方决定，2026-12-06）：只读监听口 v0.2.0 默认关闭；对 `viewer` 开放的行必须登记脱敏器，没有登记的行中间件对 `viewer` 一律返回 403，并有测试遍历内核实际挂上的行（#300，§4.5 的说明）。
 
 ## 8. 完成定义
 

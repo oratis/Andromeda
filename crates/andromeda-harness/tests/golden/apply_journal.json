@@ -1,0 +1,17 @@
+{
+  "change": "6a1f3c52-0d4e-4b7a-8c19-5e2f7d9b0a31",
+  "from": 16,
+  "packages": {
+    "installed": [
+      "typescript"
+    ]
+  },
+  "packages_planned": [
+    "install npm:typescript"
+  ],
+  "paths": [
+    "skills/demo/SKILL.md"
+  ],
+  "phase": "packages",
+  "to": 17
+}

@@ -1,0 +1,57 @@
+{
+  "trigger": "mounts_changed",
+  "digest": "b9a5efcc32084cce1fdc2e39a344932f0fedd6e323967f2b9df9d06dbbb12f75",
+  "previous_digest": "3549fa902cac2f6b2df6696824af9211a9da15eb21311ea08800ef59ef4e63ef",
+  "changed": [
+    "kind",
+    "personal_mounts"
+  ],
+  "posture": {
+    "kind": "personal",
+    "boundary": "container",
+    "principal_separation": "full",
+    "egress_control": "enforced",
+    "sandbox_backend": "linux-landlock",
+    "sandbox_features": [
+      {
+        "feature": "uid_separation"
+      },
+      {
+        "feature": "no_new_privs"
+      },
+      {
+        "feature": "rlimits"
+      },
+      {
+        "feature": "cgroup_limits"
+      },
+      {
+        "feature": "landlock",
+        "abi": 6
+      },
+      {
+        "feature": "seccomp"
+      },
+      {
+        "feature": "personal_data_hidden"
+      }
+    ],
+    "personal_mounts": [
+      "/home/alice"
+    ],
+    "cpu_limit_millis": 2000,
+    "memory_limit_bytes": 6442450944,
+    "degraded": [],
+    "determined_at": "2026-12-03T15:00:02Z"
+  },
+  "kind_reasons": [
+    "personal_mounts_present"
+  ],
+  "boundary_signals": [
+    "pid1_andromeda_init",
+    "dockerenv",
+    "overlay_root"
+  ],
+  "overrides_applied": [],
+  "report_digest": "8fea0c667bf713eb2b57285963d7772c5768b106c7821d5f188939cbf2d4d582"
+}
