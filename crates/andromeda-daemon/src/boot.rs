@@ -209,6 +209,10 @@ pub struct Booted {
     /// Step 14's scheduler, once [`Booted::serve`] has run it (T04-9);
     /// `None` when step 13 started no supervisor.
     pub scheduler: Option<Arc<crate::scheduler::Scheduler>>,
+    /// What an activation reloads and verifies (T04-11), once
+    /// [`Booted::serve`] has run steps 13 and 14: T08-7's `Applier` hands
+    /// it to `activation::settle`.
+    pub parts: Option<Arc<crate::activation::KernelParts>>,
     /// `$NOTIFY_SOCKET` as the process found it (`main` sets it): step 14
     /// sends `READY=1` there once (T12's unit is `Type=notify`). `None`:
     /// nothing is sent.
@@ -415,6 +419,29 @@ async fn boot_locked(
         .await;
         return Err(failure);
     }
+    // The session service's kernel context, made before step 10: the
+    // egress proxy decides with the rules in force there, which a reload
+    // replaces (T04-11, #340 review).
+    let context = match crate::kernel::BootContext::new(
+        Arc::clone(&rules),
+        generation,
+        Arc::clone(&stopped),
+        models.model_routes(),
+        now,
+    ) {
+        Ok(context) => Arc::new(context),
+        Err(e) => {
+            let failure = sessions_unavailable("the kernel context", &e);
+            stop(
+                &storage.writer,
+                &storage.audit,
+                "startup_failed",
+                Some(&failure),
+            )
+            .await;
+            return Err(failure);
+        }
+    };
     // Step 10: the model gateway's listener and pipeline. Step 11 is its
     // part of every start of `lisa` (`gateway::LisaTokens`).
     let gateway = crate::gateway::ModelGateway::start(crate::gateway::StepTen {
@@ -424,7 +451,7 @@ async fn boot_locked(
         models: &models,
         tokens,
         budgets,
-        rules: &rules,
+        context: &context,
         audit: &storage.audit,
         usage: &storage.usage,
         stopped: &stopped,
@@ -451,12 +478,9 @@ async fn boot_locked(
         config: &config,
         storage: &storage,
         key: &key,
-        rules: &rules,
         secrets: &secrets,
         kernel_values: &model_gateway.kernel_values,
-        models: &models,
-        stopped: &stopped,
-        generation,
+        context: &context,
     };
     let (approvals, context, session_service) =
         stopping_on_failure(&storage, sessions.start(now).await).await?;
@@ -567,6 +591,7 @@ async fn boot_locked(
         hidden_at_spawn: Arc::default(),
         supervisor: None,
         scheduler: None,
+        parts: None,
         notify_socket: None,
         generation,
         exec: exec
@@ -701,13 +726,24 @@ struct SessionsStart<'a> {
     config: &'a DeploymentConfig,
     storage: &'a Storage,
     key: &'a KernelKey,
-    rules: &'a Arc<RuleSet>,
     secrets: &'a Arc<andromeda_gateway::SecretStore>,
     /// `lisa_web_token`, kept outside the store, scanned all the same.
     kernel_values: &'a Arc<crate::gateway::KernelValues>,
-    models: &'a Arc<andromeda_gateway::registry::CompiledModels>,
-    stopped: &'a Arc<AtomicBool>,
-    generation: GenerationId,
+    context: &'a Arc<crate::kernel::BootContext>,
+}
+
+/// A part of the session service that cannot be started. Started at the
+/// end of step 10, after the secret store its scan reads: a code of its
+/// own there, so the failure file and `daemon.stopping` name the step it
+/// happened in (#273 review).
+fn sessions_unavailable(what: &str, e: &str) -> StartupFailure {
+    StartupFailure::new(
+        Step::Gateway,
+        "sessions_unavailable",
+        format!("cannot start {what}: {e}"),
+        "run `andromeda rescue status`; free space or fix the permissions of \
+         kernel/approvals and kernel/sessions, then start again",
+    )
 }
 
 impl SessionsStart<'_> {
@@ -723,19 +759,8 @@ impl SessionsStart<'_> {
         StartupFailure,
     > {
         use crate::approvals::{ApprovalAudit, ApprovalBroker, BrokerConfig};
-        use crate::kernel::{BootContext, KernelIssuer, StoredSecrets};
-        // Started at the end of step 10, after the secret store its scan
-        // reads: a code of its own there, so the failure file and
-        // `daemon.stopping` name the step it happened in (#273 review).
-        let fail = |what: &str, e: String| {
-            StartupFailure::new(
-                Step::Gateway,
-                "sessions_unavailable",
-                format!("cannot start {what}: {e}"),
-                "run `andromeda rescue status`; free space or fix the permissions of \
-                 kernel/approvals and kernel/sessions, then start again",
-            )
-        };
+        use crate::kernel::{KernelIssuer, StoredSecrets};
+        let fail = |what: &str, e: String| sessions_unavailable(what, &e);
         let c = self.config;
         let broker_cfg = BrokerConfig::new(
             self.paths.approvals_dir(),
@@ -747,16 +772,7 @@ impl SessionsStart<'_> {
         let broker = ApprovalBroker::open(broker_cfg, audit, now)
             .await
             .map_err(|e| fail("the approval broker", e))?;
-        let context = Arc::new(
-            BootContext::new(
-                Arc::clone(self.rules),
-                self.generation,
-                Arc::clone(self.stopped),
-                self.models.model_routes(),
-                now,
-            )
-            .map_err(|e| fail("the kernel context", e))?,
-        );
+        let context = Arc::clone(self.context);
         let ports = Ports {
             issuer: Arc::new(KernelIssuer::new(self.key.key.clone())),
             approvals: Arc::new(broker.clone()),
@@ -1631,20 +1647,16 @@ fn generation_budgets(
 /// fail only with the generation's files are the generation's
 /// (`generation_policy_invalid`, naming it), never an image defect.
 fn load_rules(paths: &Paths, active: Active) -> Result<RuleSet, StartupFailure> {
-    let policy_dir = paths.harness_view().join("policy");
-    let builtin_path = paths.builtin_policy();
-    let invalid = |message: String| {
-        StartupFailure::new(
+    let current = active.generation;
+    compile_rules(paths).map_err(|e| match e {
+        RulesError::Builtin(message) => StartupFailure::new(
             Step::Policy,
             "builtin_policy_invalid",
             message,
             "image defect (T12)",
-        )
-    };
-    let current = active.generation;
-    // T04 §4.3 says step 9 falls back as step 8 does; this build does not.
-    let generation_invalid = |message: String| {
-        StartupFailure::new(
+        ),
+        // T04 §4.3 says step 9 falls back as step 8 does; this build does not.
+        RulesError::Generation(message) => StartupFailure::new(
             Step::Policy,
             "generation_policy_invalid",
             format!("generation {current} (current): {message}"),
@@ -1654,10 +1666,35 @@ fn load_rules(paths: &Paths, active: Active) -> Result<RuleSet, StartupFailure> 
                 "an image defect (T12) if its policy/ is the factory defaults; otherwise \
                  drop the overlay with `sudo andromeda rescue factory-reset --level harness`",
             ),
-        )
-    };
+        ),
+    })
+}
+
+/// Why the rules do not compile: the image's own, or with the current
+/// generation's files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RulesError {
+    Builtin(String),
+    Generation(String),
+}
+
+impl std::fmt::Display for RulesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Builtin(m) | Self::Generation(m) => f.write_str(m),
+        }
+    }
+}
+
+/// The built-in rules with the `policy/*.toml` of the generation the
+/// `harness` link names: step 9, and the reload after an activation
+/// (T04-11). Ring 0 comes first in every evaluation, so a generation's
+/// rules cannot shadow it (T02).
+pub(crate) fn compile_rules(paths: &Paths) -> Result<RuleSet, RulesError> {
+    let policy_dir = paths.harness_view().join("policy");
+    let builtin_path = paths.builtin_policy();
     let builtin = fs::read_to_string(&builtin_path)
-        .map_err(|e| invalid(format!("cannot read {}: {e}", builtin_path.display())))?;
+        .map_err(|e| RulesError::Builtin(format!("cannot read {}: {e}", builtin_path.display())))?;
     let mut files: Vec<PathBuf> = match fs::read_dir(&policy_dir) {
         Ok(entries) => entries
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -1665,7 +1702,7 @@ fn load_rules(paths: &Paths, active: Active) -> Result<RuleSet, StartupFailure> 
             .collect(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
-            return Err(generation_invalid(format!(
+            return Err(RulesError::Generation(format!(
                 "cannot read {}: {e}",
                 policy_dir.display()
             )));
@@ -1677,7 +1714,7 @@ fn load_rules(paths: &Paths, active: Active) -> Result<RuleSet, StartupFailure> 
         .map(|p| {
             fs::read_to_string(p)
                 .map(|t| (p.display().to_string(), t))
-                .map_err(|e| generation_invalid(format!("cannot read {}: {e}", p.display())))
+                .map_err(|e| RulesError::Generation(format!("cannot read {}: {e}", p.display())))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let generation: Vec<RuleSource<'_>> = texts
@@ -1708,11 +1745,11 @@ fn load_rules(paths: &Paths, active: Active) -> Result<RuleSet, StartupFailure> 
     };
     compile(&generation).map_err(|e| match compile(&[]) {
         // The image is to blame only when its rules fail on their own.
-        Err(alone) => invalid(format!(
+        Err(alone) => RulesError::Builtin(format!(
             "{} does not compile: {alone}",
             builtin_path.display()
         )),
-        Ok(_) => generation_invalid(format!(
+        Ok(_) => RulesError::Generation(format!(
             "its policy does not compile with the built-in rules: {e}"
         )),
     })
@@ -2045,6 +2082,7 @@ impl Booted {
         // the listeners serve.
         self.start_services();
         self.start_scheduler();
+        self.parts = Some(Arc::new(self.kernel_parts()));
         let pid_file = self.write_pid_file();
         let (tx, rx) = tokio::sync::watch::channel(false);
         let mut servers = tokio::task::JoinSet::new();
@@ -2092,8 +2130,7 @@ impl Booted {
             tracing::error!("the posture task panicked; the posture was not kept current");
         }
         // The same for the changes' upkeep (#347 review).
-        upkeep_joined(upkeep).await;
-        self.shut_down(gateway, servers, pid_file).await;
+        self.shut_down(gateway, upkeep, servers, pid_file).await;
         Ok(())
     }
 
@@ -2102,6 +2139,7 @@ impl Booted {
     async fn shut_down(
         &self,
         gateway: Option<tokio::task::JoinHandle<()>>,
+        upkeep: tokio::task::JoinHandle<()>,
         mut servers: tokio::task::JoinSet<()>,
         pid_file: bool,
     ) {
@@ -2111,6 +2149,8 @@ impl Booted {
             gateway.abort();
             let _ = gateway.await;
         }
+        // The changes' upkeep ends with the stop signal (#347 review).
+        upkeep_joined(upkeep).await;
         // The scheduler stops (no new run, its runs killed and given back)
         // while the requests in flight get their grace: both within 5 s.
         let requests = async {
@@ -2220,6 +2260,18 @@ impl Booted {
                 cgroup: false,
             },
             |caps| crate::start::requirements(&caps),
+        )
+    }
+
+    /// The parts an activation reloads (T04-11): the kernel context, and
+    /// steps 13 and 14's supervisor and scheduler as they are now.
+    #[must_use]
+    pub fn kernel_parts(&self) -> crate::activation::KernelParts {
+        crate::activation::KernelParts::new(
+            self.paths.clone(),
+            Arc::clone(&self.context),
+            self.supervisor.clone(),
+            self.scheduler.clone(),
         )
     }
 
