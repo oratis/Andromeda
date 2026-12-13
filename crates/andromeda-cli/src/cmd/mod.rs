@@ -2,6 +2,7 @@
 //! [`CliError`] carrying its exit code.
 
 pub(crate) mod audit;
+pub(crate) mod completions;
 pub(crate) mod control;
 pub(crate) mod doctor;
 pub(crate) mod exec;

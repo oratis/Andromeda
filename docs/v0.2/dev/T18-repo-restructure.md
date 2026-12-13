@@ -357,7 +357,7 @@ T01、T02、T08 指向 `reviews/`、威胁模型、AI 专题研究的链接；04
 
 - [ ] D1 已确认，ADR-0001 已合入；`desktop-v0.1-final` 与 `legacy/desktop` 已推送，分支受保护；
 - [ ] PR-1 至 PR-8 全部合入，每个合入后 CI 全绿，测试清单对比附在 PR 描述里；
-- [ ] 主线不再有 `os/`、`schemas/`、`examples/`、`.github/workflows/os-e2e.yml`；
+- [ ] 主线不再有 `os/`、`schemas/`、`examples/`、`.github/workflows/os-e2e.yml`（指 T18 交接时；之后 T01-12 新建了 `schemas/v2/`，见 §4 的 PR 表）；
 - [ ] 在 T18 交接提交上，workspace 成员恰为 §4.4 的六个；T18 的迁移没有升级第三方依赖。后续 T17 的测试工具和依赖升级单独核对；
 - [ ] 核查 `git grep -nE 'andromeda-taskd|andromeda_taskd'`：线上保留 v1 state、runtime、token 路径及 systemd 目录、v1 健康响应的服务标识，以及锁定、说明这些值的测试和文档。当前构建目标、服务命令与现场示例使用新名；
 - [ ] 核查 `git grep -nE 'andromeda-(hardware|migration)|os/scripts|os-e2e'`：当前依赖、CI 调用、操作步骤与源码说明不引用退役组件。保留的引用应能逐条对应归档链接、v0.1 已有评审或事故记录、威胁模型和供应链历史，或 v0.2 方案中标明迁移前状态、路径对照和测试依据的段落。不能仅按所在文档目录豁免当前操作步骤；

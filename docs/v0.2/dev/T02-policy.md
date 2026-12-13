@@ -593,7 +593,7 @@ P9 后半：120 组由固定种子随机抽取的变更对（出厂文件的 21 
 
 其余 Ring 1 种类的方向由 T08 按同一原则计算，约定如下：`HarnessParam` 里的默认权限模式、预算、有效期按上表 `template` 行；
 `ModelProvider` 新增或改端点 = 放宽（新增出网目标），删除 = 收紧；`ModelRoute` 指向已注册服务商 = 中性；
-姿态覆盖 `disposable` → `personal` = 收紧，反向 = 放宽；循环与压缩参数 = 中性。
+姿态覆盖 `disposable` → `personal` = 收紧，反向 = 放宽；`[loop]`：`max_iterations` 调高 = 放宽、调低 = 收紧；`compact` 由开到关 = 放宽、由关到开 = 收紧（T02 负责方，2026-12-12，#354）。压缩虽然自己也要发摘要调用，却给之后每次调用带的上下文设了上限，长循环里总的令牌更少；关掉它就去掉了这道上限，按“不能证明不更宽即算放宽”算放宽。此前按中性，未污染会话调高循环上限不被询问。
 
 **表本身作为公开函数（T08-7 第二部分 a）**：第 1 行与第 3–9 行是 `andromeda_policy::change_rows(classification, principal, separation, tainted) -> ChangeRows { rule, reasons }`，
 `rule` 为 `ChangeRule::Deny`（第 1 行，`ring0_immutable`）、`Allow`（第 3 行）或 `Confirm(policy)`（第 4–9 行，询问一律 `always`）。
