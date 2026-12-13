@@ -165,6 +165,25 @@ async fn a_discarded_generations_owned_record_is_dropped() {
     booted.stop("test").await;
 }
 
+/// `packages.present` through the executor: a package nobody installed
+/// is reported missing, by name, never taken as present (#380 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_package_nobody_installed_is_not_present() {
+    use andromeda_daemon::activation::PresentProbe;
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let (booted, step) = step(&f).await;
+    let added = diff(
+        "",
+        "[[npm]]\nname = \"andromeda-not-installed\"\nversion = \"1.0.0\"\n",
+    )
+    .install;
+    let err = step.present(&added).await.unwrap_err();
+    assert!(err.contains("npm:andromeda-not-installed"), "{err}");
+    booted.stop("test").await;
+}
+
 /// An undo reads the run back and checks it is this change's and this
 /// generation's: another's report is refused, never undone in its name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -255,6 +255,55 @@ async fn other_tracks_ports_fail_and_say_what_is_missing() {
     assert!(answers.run(Check::LisaHealth, limit).await.is_err());
 }
 
+/// `packages.present` with the kernel's package step: the query answers
+/// for the activation's added packages, its error kept (#380 review: it
+/// was never wired, so every real install would fail verification).
+#[tokio::test]
+async fn packages_present_asks_the_package_step() {
+    use andromeda_core::PackageManager;
+    use andromeda_daemon::activation::PresentProbe;
+    use andromeda_daemon::reload::PortFuture;
+    use andromeda_harness::PackageEntry;
+    struct Probe(Mutex<Vec<String>>);
+    impl PresentProbe for Probe {
+        fn present<'a>(
+            &'a self,
+            added: &'a [(PackageManager, PackageEntry)],
+        ) -> PortFuture<'a, Result<(), String>> {
+            let names: Vec<String> = added.iter().map(|(_, e)| e.name.clone()).collect();
+            self.0.lock().unwrap().extend(names.clone());
+            Box::pin(async move {
+                if names.iter().any(|n| n == "gone") {
+                    Err("not installed: npm:gone (Absent)".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+    let k = Kernel::new();
+    let probe = Arc::new(Probe(Mutex::new(Vec::new())));
+    let parts = KernelParts::new(k.paths.clone(), k.context(), None, None)
+        .with_present(Arc::clone(&probe) as Arc<dyn PresentProbe>);
+    let answers = parts.for_generation(g(2));
+    let entry = |name: &str| {
+        let entry: PackageEntry =
+            toml::from_str(&format!("name = \"{name}\"\nversion = \"1.0.0\"\n")).unwrap();
+        (PackageManager::Npm, entry)
+    };
+    let limit = Duration::from_secs(1);
+    answers
+        .run(Check::PackagesPresent(vec![entry("here")]), limit)
+        .await
+        .unwrap();
+    let err = answers
+        .run(Check::PackagesPresent(vec![entry("gone")]), limit)
+        .await
+        .unwrap_err();
+    assert!(err.contains("npm:gone"), "{err}");
+    assert_eq!(*probe.0.lock().unwrap(), ["here", "gone"]);
+}
+
 // ---- the services, through a supervisor ----
 
 #[derive(Clone, Copy)]

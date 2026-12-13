@@ -39,7 +39,7 @@ use andromeda_harness::PackageDiff;
 use andromeda_harness::apply::{PackageFailure, PackageRun, PackageStep};
 use andromeda_harness::package_apply::{
     ApplyReport, Approval, AptChannel, ExecRunner, PackagePlan, RunnerConfig, apply_recorded,
-    owned_after, undo,
+    check_present, owned_after, undo,
 };
 use andromeda_harness::store::GenerationStore;
 use andromeda_runtime::sessions::KernelContext as _;
@@ -363,6 +363,60 @@ impl PackageStep for ExecPackages {
         let mut left: Vec<String> = undone.uncertain.iter().map(|p| p.name.clone()).collect();
         left.extend(undone.failed.iter().map(|f| f.package.name.clone()));
         Ok(left)
+    }
+}
+
+impl crate::activation::PresentProbe for ExecPackages {
+    /// T08-10's `check_present` over a plan of the added packages alone
+    /// (the activation's list already leaves out apt deferred to the next
+    /// start): each is queried through the executor (`dpkg-query`,
+    /// `npm ls`, `pip show`, `cargo install --list`).
+    fn present<'a>(
+        &'a self,
+        added: &'a [(PackageManager, andromeda_harness::PackageEntry)],
+    ) -> crate::reload::PortFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let diff = PackageDiff {
+                install: added.to_vec(),
+                ..PackageDiff::default()
+            };
+            // Only queried: the approval and the owned set name nothing.
+            let plan = PackagePlan::new(
+                &diff,
+                Approval {
+                    change: ChangeId::new(),
+                    generation: self.context.snapshot().generation,
+                },
+                &self.home(),
+                &BTreeSet::new(),
+            )
+            .map_err(|e| e.to_string())?;
+            let report = ApplyReport {
+                plan: Some(plan),
+                ..ApplyReport::default()
+            };
+            let runner = ExecRunner::new(&self.exec, self.config());
+            let check = check_present(&report, &runner).await;
+            if check.ok() {
+                return Ok(());
+            }
+            let missing: Vec<String> = check
+                .missing
+                .iter()
+                .map(|f| {
+                    format!(
+                        "{}:{} ({:?})",
+                        serde_json::to_value(f.package.manager)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_default(),
+                        f.package.name,
+                        f.presence
+                    )
+                })
+                .collect();
+            Err(format!("not installed: {}", missing.join(", ")))
+        })
     }
 }
 

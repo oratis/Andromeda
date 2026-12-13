@@ -2431,12 +2431,21 @@ impl Booted {
     /// steps 13 and 14's supervisor and scheduler as they are now.
     #[must_use]
     pub fn kernel_parts(&self) -> crate::activation::KernelParts {
-        crate::activation::KernelParts::new(
+        let parts = crate::activation::KernelParts::new(
             self.paths.clone(),
             Arc::clone(&self.context),
             self.supervisor.clone(),
             self.scheduler.clone(),
-        )
+        );
+        match &self.executor {
+            Some(exec) => parts.with_present(Arc::new(crate::packages::ExecPackages::new(
+                Arc::clone(exec),
+                self.paths.clone(),
+                Arc::clone(&self.context),
+                crate::executor::egress_proxy(),
+            ))),
+            None => parts,
+        }
     }
 
     /// Shutdown: no new scheduled run; those running are killed, their
