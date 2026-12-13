@@ -407,20 +407,25 @@ pub fn adopted_event(adopted: &Adopted, tainted: bool) -> AuditEvent {
     event
 }
 
-/// A change whose recorded verification failed, still in force: current
-/// itself, or under drift adoptions made on top of it (by step 8 or #336's
-/// fallback, which verify nothing and must not bury it either).
+/// A generation whose recorded verification failed, still in force:
+/// current itself, or under drift adoptions made on top of it (by step 8 or
+/// #336's fallback, which verify nothing and must not bury it either).
+/// Whatever its source (#385 review): a change, a rollback, a factory
+/// update, the first generation, or a drift generation a failed
+/// verification was recorded for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FailedInForce {
     pub current: GenerationId,
-    /// The failed change's generation.
+    /// The failed generation.
     pub failed: GenerationId,
-    /// The generation it replaced: what a person's rollback goes back to.
-    pub to: GenerationId,
+    /// The generation it replaced: what a person's rollback goes back to;
+    /// `None` for the first generation.
+    pub to: Option<GenerationId>,
 }
 
 /// [`FailedInForce`] in `store`, if any: from the current generation down
-/// through `Source::Drift` parents to a change whose verification failed.
+/// through `Source::Drift` parents to a generation whose recorded
+/// verification failed, whatever its source.
 ///
 /// # Errors
 /// The store cannot be read.
@@ -432,15 +437,15 @@ pub fn failed_in_force(store: &GenerationStore) -> Result<Option<FailedInForce>,
     // A bound on the walk: adoptions are at most one per scan.
     for _ in 0..4096 {
         let meta = store.meta(generation).map_err(|e| e.to_string())?;
-        match (&meta.source, &meta.verify, meta.parent) {
-            (Source::Change { .. }, Some(verify), Some(parent)) if !verify.ok => {
-                return Ok(Some(FailedInForce {
-                    current,
-                    failed: generation,
-                    to: parent,
-                }));
-            }
-            (Source::Drift {}, _, Some(parent)) => generation = parent,
+        if meta.verify.as_ref().is_some_and(|v| !v.ok) {
+            return Ok(Some(FailedInForce {
+                current,
+                failed: generation,
+                to: meta.parent,
+            }));
+        }
+        match (&meta.source, meta.parent) {
+            (Source::Drift {}, Some(parent)) => generation = parent,
             _ => return Ok(None),
         }
     }
@@ -452,15 +457,16 @@ pub fn failed_in_force(store: &GenerationStore) -> Result<Option<FailedInForce>,
 pub struct AdoptionHeld {
     /// The reason's code: [`CURRENT_UNVERIFIED`].
     pub code: &'static str,
-    /// The generation that holds it: the failed change's.
+    /// The generation that holds it: the failed one.
     pub generation: GenerationId,
 }
 
 /// May drift be adopted over the current generation? The one place that
-/// says (#372 review): not while a change whose verification failed is in
-/// force ([`failed_in_force`]): an adoption would bury it (no later start
-/// rolls back a drift generation), and a failed change in force is for a
-/// person to roll back or fix (T04 §4.6: no automatic rollback while the
+/// says (#372 review): not while a generation whose verification failed is
+/// in force, whatever its source ([`failed_in_force`]): an adoption would
+/// bury it (health would stop showing it, and no later start rolls back a
+/// drift generation), and a failed generation in force is for a person to
+/// roll back or fix (T04 §4.6: no automatic rollback while the
 /// kernel serves). Track B's start-time verification of generations never
 /// verified (`verify: None`) is expected to add its predicate here. `None`:
 /// it may.
