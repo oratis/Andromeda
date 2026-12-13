@@ -7444,3 +7444,47 @@ async fn start_execution(k: &Kernel, id: SessionId) -> CallId {
     );
     call
 }
+
+/// #398 review: the cold path's log reads run [`COLD_READS`] (one) at a
+/// time across sessions, so the memory they hold is one read's worth
+/// however many sessions need the cold path together (T03 §4.12). Eight
+/// sessions ask a call long out of their window at the same moment: each
+/// gets its own decision back, and no two reads were ever in flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_reads_run_one_at_a_time() {
+    use andromeda_runtime::sessions::COLD_READS;
+    let vol = Volume {
+        lazy_sync: true,
+        ..Volume::new()
+    };
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let mut old = Vec::new();
+    for _ in 0..8 {
+        let id = k.create(SessionOrigin::Interactive).await.unwrap();
+        let first = run_tests_call();
+        let decided = k
+            .svc
+            .authorize(Principal::Harness, id, first.clone(), now())
+            .await
+            .unwrap();
+        fill(&k, id, 300).await;
+        old.push((id, first, decided));
+    }
+    assert_eq!(k.svc.cold_reads_at_once(), 0);
+    let mut together = tokio::task::JoinSet::new();
+    for (id, first, decided) in old {
+        let svc = k.svc.clone();
+        together.spawn(async move {
+            let again = svc
+                .authorize(Principal::Harness, id, first, now())
+                .await
+                .unwrap();
+            assert_eq!(again, decided);
+        });
+    }
+    while let Some(done) = together.join_next().await {
+        done.unwrap();
+    }
+    assert_eq!(k.svc.cold_reads_at_once(), COLD_READS);
+    k.stop().await;
+}

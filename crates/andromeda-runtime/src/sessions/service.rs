@@ -653,7 +653,24 @@ struct Inner {
     ports: Ports,
     cfg: SessionConfig,
     open: StdMutex<Open>,
+    /// [`COLD_READS`] permits: the cold path's log reads, one at a time.
+    cold_reads: tokio::sync::Semaphore,
+    /// Test hook (`fault-injection`): cold reads in flight now, and the
+    /// most ever at once.
+    #[cfg(feature = "fault-injection")]
+    cold_gauge: (
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    ),
 }
+
+/// The cold path's log reads (`find_call`, `find_newest`) in flight at
+/// once, across all sessions. Each holds about 1 MiB while it verifies and
+/// folds a log (the 256-grant envelope parsed, the fold's state), and the
+/// allocator keeps the most ever held; one at a time bounds that to one
+/// read's worth however many sessions need the cold path together (T03
+/// §4.12, #398 review). A read waits for the one before it.
+pub const COLD_READS: usize = 1;
 
 /// Handle to the session service, cheap to clone.
 #[derive(Clone)]
@@ -691,6 +708,32 @@ fn valid_client_ref(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// Counts a cold read in flight while it lives (`fault-injection`).
+#[cfg(feature = "fault-injection")]
+struct ColdGauge<'a>(&'a std::sync::atomic::AtomicUsize);
+
+#[cfg(feature = "fault-injection")]
+impl<'a> ColdGauge<'a> {
+    fn enter(
+        (now, most): &'a (
+            std::sync::atomic::AtomicUsize,
+            std::sync::atomic::AtomicUsize,
+        ),
+    ) -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        let at_once = now.fetch_add(1, SeqCst) + 1;
+        most.fetch_max(at_once, SeqCst);
+        Self(now)
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+impl Drop for ColdGauge<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 fn line(seq: u64, ts: DateTime<Utc>, rec: SessionRec) -> SessionLine {
@@ -800,6 +843,9 @@ impl SessionService {
                         .collect(),
                     ..Open::default()
                 }),
+                cold_reads: tokio::sync::Semaphore::new(COLD_READS),
+                #[cfg(feature = "fault-injection")]
+                cold_gauge: Default::default(),
             }),
         };
         service.reconcile_allocations(now).await?;
@@ -2835,13 +2881,22 @@ impl SessionService {
 
     /// The cold path's reads (`find_call`, `find_newest`) verify and fold a
     /// whole log, about 0.3 s at 20 000 calls: on the blocking pool, so they
-    /// hold no runtime worker. The caller still holds the session's lock,
-    /// so that session's other requests wait (T03 §4.7.2).
+    /// hold no runtime worker, and [`COLD_READS`] at a time, so their memory
+    /// is bounded. The caller still holds the session's lock, so that
+    /// session's other requests wait (T03 §4.7.2).
     async fn read_log<T: Send + 'static>(
         &self,
         id: SessionId,
         read: impl FnOnce(&SessionDirs) -> Result<T, SessionStoreError> + Send + 'static,
     ) -> Result<T, SessionStoreError> {
+        let closed = |e: tokio::sync::AcquireError| SessionStoreError::Io {
+            path: self.inner.dirs.open_dir(id),
+            source: std::io::Error::other(e),
+        };
+        // Never closed; held until the read is done.
+        let _permit = self.inner.cold_reads.acquire().await.map_err(closed)?;
+        #[cfg(feature = "fault-injection")]
+        let _gauge = ColdGauge::enter(&self.inner.cold_gauge);
         let dirs = self.inner.dirs.clone();
         match tokio::task::spawn_blocking(move || read(&dirs)).await {
             Ok(result) => result,
@@ -4514,6 +4569,17 @@ impl SessionService {
     /// is not open or not in memory (evicted, or not used since the
     /// start). The property tests compare it with the fold of the
     /// session's log (T03 §6 P1).
+    /// Test hook (`fault-injection`): the most cold-path reads ever in
+    /// flight at once (at most [`COLD_READS`]).
+    #[cfg(feature = "fault-injection")]
+    #[must_use]
+    pub fn cold_reads_at_once(&self) -> usize {
+        self.inner
+            .cold_gauge
+            .1
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     #[cfg(feature = "fault-injection")]
     pub async fn state_in_memory(&self, id: SessionId) -> Option<SessionState> {
         let (slot, _) = self.slot(id)?;
