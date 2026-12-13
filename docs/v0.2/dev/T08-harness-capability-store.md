@@ -190,16 +190,19 @@ timeout_seconds = 10
 `requires.secrets` 里的名称符合 `SecretName`（密钥不存在只给警告，不拒绝）；`${workspace}` 是唯一允许的变量。
 
 工具被调用时，信任内核按 `limits` 生成约束；授权在会话信封里预置：每个暴露的命令工具一条只覆盖其入口程序的 `Exec` 授权（T02 §4.5“代际工具的授权”）。
-`requires.files`、`requires.network` 与 `requires.secrets` 在 v0.2.0 不变成会话级授权（T01 的授权不按程序限定），工具只能用会话本来就有的；按程序限定留给 v0.3。工具自己在运行时拿不到清单之外的东西。
+`requires.files` 与 `requires.network` 在 v0.2.0 不变成会话级授权（T01 的授权不按程序限定），工具只能用会话本来就有的；按程序限定留给 v0.3。工具自己在运行时拿不到清单之外的东西。
+要密钥的工具在 v0.2.0 不提供，见 T02 §4.5。
 
 **按程序路径查工具**（T06 的出网快照用，T06 §4.9.3；协调方并入 Track B 的出网接线，2026-12-13）：
 `tool_by_program(store, layout, generation, program: &Path) -> Result<Option<ToolExecFacts>, ApplyError>`。
-- `program` 是该代际里某个 `expose_to_harness = true`、`entry.type = "command"` 工具入口的绝对路径时，返回 `ToolExecFacts { name, program, network, profile, limits, requires_secrets }`：
+- `program` 是该代际里某个 `expose_to_harness = true`、`entry.type = "command"` 工具入口的绝对路径时，返回 `ToolExecFacts { name, program, sealed_program, argv, network, profile, limits, requires_secrets }`：
   `program` 是入口的绝对路径，`network` 是 `requires.network` 排序去重后的主机（`HostPattern`，照清单写的，不按姿态或 Ring 0 收窄，由调用方做），
-  `profile` 与 `limits` 照清单，`requires_secrets` 表示 `requires.secrets` 非空；否则返回 `None`。只读这一个工具的 `tool.toml`，不缓存。
+  `sealed_program` 是该代际自己的封存视图里的同一文件（`harness.d/<视图>/tools/<名字>/<argv[0]>`）：按这些事实执行的一方执行它，不经此刻可能已指向别的代际的 `harness` 链接；
+  `argv` 是清单的 `entry.argv` 原样；`profile` 与 `limits` 照清单，`requires_secrets` 表示 `requires.secrets` 非空；否则返回 `None`。
+  只读这一个工具的 `tool.toml`，从该代际的封存视图读（事实与要执行的文件出自一处，不受此后替换的出厂层影响），不缓存；该代际没有保留视图时返回错误（失败关闭，#386 评审）。
 - 只按这一代的清单判断，不信调用里的任何字段。`program` 先按字面规范化（含 `..` 或不是绝对路径即 `None`，不跟随符号链接），再与 `$ANDROMEDA_HOME/harness/tools/<名字>/<argv[0]>` 逐字节比较。
 - T06 给代际工具的 `allowlist` 执行建代理快照时用它：`network` 的主机再受姿态与 Ring 0 约束，不从调用里取；返回 `None`（不是代际工具）时照旧用信封的 `Network` 授权。
-- 实现随 T02-15（守护进程签发信封时已在读这些清单）；读不了清单时返回错误，T06 按失败关闭处理（不发出网凭据）。
+- 实现随 T02-15（已做，#382、#386；守护进程签发信封时已在读这些清单）；读不了清单时返回错误，T06 按失败关闭处理（不发出网凭据）。
 
 #### `packages.toml`
 
