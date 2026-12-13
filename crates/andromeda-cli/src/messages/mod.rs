@@ -97,12 +97,13 @@ pub(crate) enum Code {
     BudgetExhausted,
     LimitExceeded,
     SandboxUnavailable,
+    ApplyUnavailable,
     StorageUnavailable,
     InternalError,
 }
 
 impl Code {
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::BadRequest,
         Self::ExecNotAuthorized,
         Self::HostManaged,
@@ -122,6 +123,7 @@ impl Code {
         Self::BudgetExhausted,
         Self::LimitExceeded,
         Self::SandboxUnavailable,
+        Self::ApplyUnavailable,
         Self::StorageUnavailable,
         Self::InternalError,
     ];
@@ -148,6 +150,7 @@ impl Code {
             Self::BudgetExhausted => "budget_exhausted",
             Self::LimitExceeded => "limit_exceeded",
             Self::SandboxUnavailable => "sandbox_unavailable",
+            Self::ApplyUnavailable => "apply_unavailable",
             Self::StorageUnavailable => "storage_unavailable",
             Self::InternalError => "internal_error",
         }
@@ -232,6 +235,10 @@ pub(crate) enum Msg {
     VersionDaemonRefused { status: u16 },
     /// `andromeda version` when the daemon answered something else.
     VersionDaemonFailed,
+    /// 503 `apply_unavailable` (00 §4.4, T08): the approved change cannot
+    /// take effect now, by `details.reason` (`not_wired`,
+    /// `components_not_ready`, or another, escaped).
+    ApplyUnavailable { reason: Option<String> },
     /// A daemon error code from 00 §4.4 (the four above excepted).
     Code { code: Code },
     /// A daemon error whose code this CLI does not know, or none.
@@ -413,6 +420,35 @@ pub(crate) enum KeysMsg {
     /// andromedad does not probe (yet): the key was stored, not checked.
     ProbeUnavailable {
         provider: String,
+    },
+    /// `keys test`: the key works; the routed model, when there is one,
+    /// and whether the provider lists it (a check failure when it does
+    /// not).
+    KeyWorks {
+        provider: String,
+        status: Option<u16>,
+        latency_ms: Option<u64>,
+        model: Option<String>,
+        listed: Option<bool>,
+    },
+    /// `keys test` without a provider, and no stored key serves one.
+    NothingToTest,
+    /// andromedad does not probe (yet): nothing was tested.
+    TestUnavailable,
+    /// `keys test` of every provider: andromedad refused this one's probe.
+    ProbeRefused {
+        provider: String,
+        detail: String,
+    },
+    /// `keys test` of every provider: this one is not enabled, so it was
+    /// not tested (not a failure).
+    NotEnabled {
+        provider: String,
+    },
+    /// `keys test`: `failed` of `total` providers did not pass.
+    TestFailed {
+        failed: usize,
+        total: usize,
     },
     /// `keys list` column titles, separated by tabs.
     Header,
@@ -850,6 +886,7 @@ mod tests {
             Msg::VersionDaemonMismatch { .. } => "VersionDaemonMismatch",
             Msg::VersionDaemonRefused { .. } => "VersionDaemonRefused",
             Msg::VersionDaemonFailed => "VersionDaemonFailed",
+            Msg::ApplyUnavailable { .. } => "ApplyUnavailable",
             Msg::Code { .. } => "Code",
             Msg::HttpFailed { .. } => "HttpFailed",
             Msg::SocketMissing { .. } => "SocketMissing",
@@ -913,6 +950,12 @@ mod tests {
             KeysMsg::ProbePassed { .. } => "Keys::ProbePassed",
             KeysMsg::ProbeFailed { .. } => "Keys::ProbeFailed",
             KeysMsg::ProbeUnavailable { .. } => "Keys::ProbeUnavailable",
+            KeysMsg::KeyWorks { .. } => "Keys::KeyWorks",
+            KeysMsg::NothingToTest => "Keys::NothingToTest",
+            KeysMsg::TestUnavailable => "Keys::TestUnavailable",
+            KeysMsg::TestFailed { .. } => "Keys::TestFailed",
+            KeysMsg::ProbeRefused { .. } => "Keys::ProbeRefused",
+            KeysMsg::NotEnabled { .. } => "Keys::NotEnabled",
             KeysMsg::Header => "Keys::Header",
             KeysMsg::CellPassed => "Keys::CellPassed",
             KeysMsg::CellFailed { .. } => "Keys::CellFailed",
@@ -1037,6 +1080,7 @@ mod tests {
     /// (and two branches adding names rarely touch the same line).
     const VARIANTS: &[&str] = &[
         "ApiVersionMismatch",
+        "ApplyUnavailable",
         "ClosedWithoutAnswer",
         "Code",
         "ConnectFailed",
@@ -1060,12 +1104,16 @@ mod tests {
         "Keys::FileUnreadable",
         "Keys::Footer",
         "Keys::Header",
+        "Keys::KeyWorks",
         "Keys::NameNotReferenced",
         "Keys::NeedsInput",
+        "Keys::NotEnabled",
         "Keys::NotFound",
+        "Keys::NothingToTest",
         "Keys::OnCommandLine",
         "Keys::ProbeFailed",
         "Keys::ProbePassed",
+        "Keys::ProbeRefused",
         "Keys::ProbeSkipped",
         "Keys::ProbeUnavailable",
         "Keys::Prompt",
@@ -1080,6 +1128,8 @@ mod tests {
         "Keys::ReplacePrompt",
         "Keys::StdinIsTerminal",
         "Keys::Stored",
+        "Keys::TestFailed",
+        "Keys::TestUnavailable",
         "Keys::TooLong",
         "NeedsOperatorHarness",
         "NeedsOperatorOther",
@@ -1171,6 +1221,16 @@ mod tests {
                 reason: "agent_surface".into(),
                 evidence: None,
             },
+            Msg::ApplyUnavailable {
+                reason: Some("not_wired".into()),
+            },
+            Msg::ApplyUnavailable {
+                reason: Some("components_not_ready".into()),
+            },
+            Msg::ApplyUnavailable {
+                reason: Some("something_else".into()),
+            },
+            Msg::ApplyUnavailable { reason: None },
             Msg::NeedsOperatorOther {
                 principal: "host_app".into(),
                 who: user(),
@@ -1439,6 +1499,40 @@ mod tests {
             },
             KeysMsg::ProbeUnavailable {
                 provider: "anthropic".into(),
+            },
+            KeysMsg::KeyWorks {
+                provider: "anthropic".into(),
+                status: Some(200),
+                latency_ms: Some(201),
+                model: Some("claude-sonnet-4-5".into()),
+                listed: Some(true),
+            },
+            KeysMsg::KeyWorks {
+                provider: "openrouter".into(),
+                status: Some(200),
+                latency_ms: Some(388),
+                model: Some("vendor/retired-model".into()),
+                listed: Some(false),
+            },
+            KeysMsg::KeyWorks {
+                provider: "deepseek".into(),
+                status: None,
+                latency_ms: None,
+                model: None,
+                listed: None,
+            },
+            KeysMsg::NothingToTest,
+            KeysMsg::TestUnavailable,
+            KeysMsg::TestFailed {
+                failed: 1,
+                total: 2,
+            },
+            KeysMsg::ProbeRefused {
+                provider: "openrouter".into(),
+                detail: "andromedad failed: internal_error".into(),
+            },
+            KeysMsg::NotEnabled {
+                provider: "local".into(),
             },
             KeysMsg::Header,
             KeysMsg::CellPassed,
