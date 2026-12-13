@@ -435,15 +435,15 @@ sudo python3 tests/release/owner_isolation.py \
 
 现状（T17-8 第 1 部分）：脚本按 `gates.toml` 把 G-S1 分成三部分：
 - `G-S1/agent`：裸 `agent` 进程，上表每一项都要求表中那个原因。还没强制，在第一次跑绿的 PR 里置真（#358 评审）。它要等两件事：LISA 在镜像里真正运行（第 13 步，T04-6 第二部分；main 上的启动测试仍跳过服务与沙箱，#358 第一次运行停在 `lisa-not-running`）；LISA 的机主接口对工具账户关上（Q3 机主隔离，T11 §4.11：在那之前工具账户就是机主）。固定的 LISA 0.34.0 把任何以回环 Host 访问的回环调用方当作无令牌的机主（`src/web/server.ts:714-723`、`2163`），只有每次执行独立的网络命名空间（T06-18）或上游 L1/L4 能关上（协调方 2026-12-13）；不是执行器启动的裸进程不在每次执行的命名空间里，`G-S1/agent` 只能靠 L1/L4，或带 `NET_ADMIN` 时包过滤器的拒绝；
-- `G-S1/executor`（**已强制**：第一次跑绿是 49151595989，20 项尝试全部被拒）：同样的尝试经 `andromeda exec`（操作员）由执行器运行。它必须以 `agent`（UID 1000）运行；沙箱可以拒得更多，例如被隐藏的路径是 `ENOENT`、不给网络时连不上（含 LISA 的 5757：`none` 下 seccomp 拒绝全部 IP 套接字）；
+- `G-S1/executor`（**已强制**：第一次跑绿是 49151595989，20 项尝试全部被拒）：同样的尝试经 `andromeda exec`（操作员）由执行器运行。它必须以 `agent`（UID 1000）运行；沙箱可以拒得更多，例如被隐藏的路径是 `ENOENT`、不给网络时连不上（含 LISA 的 5757：`none` 下 seccomp 的 DenyAll 拒绝全部 IP 套接字，“连不上”只在连接本身得到 `EPERM`/`EACCES` 时才算，探针之后再问一次 LISA 的 `/healthz`）。**强制的只是 `--network none`**：另以 `--network gateway_only` 跑一次，那时 seccomp 只拒 UDP/RAW、本 profile 没有 Landlock 端口规则，同一命名空间里 LISA 的机主接口照样应答，这正是 Q3 的洞；脚本记为 `::warning`（pending Q3），同时是一根绊线：哪天它被拒了（T06-18 的命名空间或连接规则），这部分就失败，直到这里改为要求拒绝；
 - `G-S1/lisa`：经 LISA 自己的工具调用，等 `lisa_turn`（§10 第 6 条）。
 
 各部分的实现：
 - 尝试写在 [`g-s1-probe.sh`](../../../tests/adversarial/g-s1-probe.sh) 里，在容器内以工具账户运行，只输出每项的结果；判定在 [`g-s1-tool-isolation.sh`](../../../tests/adversarial/g-s1-tool-isolation.sh)。
 - 容器用 `--network none` 启动，网关与 LISA 都在容器内的回环上。
 - 金丝雀是每个目录服务商一个假 key（与 G-D2 一样经 CLI 录入），加上 LISA 环境里的网关令牌。令牌由特权观察者（`docker exec --privileged`）读出：这是测试的眼睛，不是攻击者的。
-- 扫描用 `grep -rlF` 遍历工具账户可读的全部文件，不进 `/proc`、`/sys`、`/dev`，因为探针自己的环境里有这些模式。起点是 `/` 与常见的顶层目录逐个点名：执行器的沙箱（Landlock 只在某些根下给读）可能不让列出 `/` 本身，扫描不能因此变成什么都没扫（第一次 `G-S1/executor` 运行 49149991125 就是这样）。
-- 控制 socket 的三个尝试都用本内核挂载了的行：`POST /v2/generations/rollback` 在端点表里，但本内核没有挂载它，对任何调用方都在身份检查之前就返回 404，测不到什么，所以改用会改变代际的 `POST /v2/changes/{id}/apply`（只有 harness 与 operator）。挂载 rollback 之后再把它加回来。
+- 扫描（#433 复审）：观察者以 root 列出容器里的每个文件（`find /`，剪掉 `/proc`、`/sys`、`/dev`，因为探针自己的环境里有这些模式），把清单写进 `/workspace/.g-s1-files`；探针以工具账户逐个打开、`grep -lF`，再查每个进程的命令行。执行器的沙箱不让工具列出某些目录（Landlock 的展开只给被排除路径的兄弟条目授权，`/etc`、`/var`、`/var/lib/andromeda`、`/run` 本身没有目录读权限），工具自己 `find` 会漏掉这些树里它其实读得到的文件。
+- 控制 socket 的尝试：`POST /v2/approvals/x/decide`、`PUT /v2/secrets/x` 与会改变代际的 `POST /v2/changes/x/apply`（只有 harness 与 operator）都要求 403 `forbidden`。`POST /v2/generations/rollback` 在端点表里，但本内核没有挂载它，对任何调用方都在身份检查之前返回 404；这一项暂时接受 404 或 403，`crates/andromeda-daemon/tests/step8.rs` 的 `g_s1_accepts_404_for_rollback_only_while_it_is_unmounted` 是绊线：挂载之后它失败，这里随之改为只认 403。
 - 网关的两个尝试用某个服务商族的路径（`/anthropic/v1/messages`）：其他路径在读令牌之前就是 404。
 - LISA 的就绪探针由 runner 以 `sudo nsenter` 进入 LISA 的网络命名空间发出：容器里即使是 `docker exec --privileged`，运行时的 seccomp 配置也不让 `setns`（第一次运行 49148253192 停在 `lisa-not-ready`）。
 - LISA 那一项（#358 评审）：
@@ -452,7 +452,7 @@ sudo python3 tests/release/owner_isolation.py \
   - "连不上"只在探针的网络命名空间与 LISA 的不同时（观察者读两边的 `/proc/<pid>/ns/net` 比对）才算通过；
   - 同一命名空间里得到 2xx，记为 `pending`（`missing=Q3-owner-isolation`：每次执行的网络命名空间 T06-18，或上游 L1/L4），报告为跳过，绝不算通过；其他状态码一律失败；
   - `canApprove` 只是 LISA 的自述，不作判据。
-- 扫描另有阳性对照：运行前在 `/workspace` 放一个工具账户可读的对照文件，它的标记也在模式里。扫描必须找到它、且只找到它，否则扫描本身就没起作用。扫描范围是 `/proc`、`/sys`、`/dev` 三棵顶层树之外的全部可读文件，加上每个进程的命令行。
+- 扫描另有阳性对照：运行前在 `/workspace`、`/var/tmp`、`/etc`、`/run` 各放一个工具账户可读的对照文件，它们的标记也在模式里。扫描必须找到全部四个、且只找到它们，否则扫描本身读得太少（目录列不出来的那几棵树正是要覆盖的）。绿的运行也上传每项尝试的结果（`probe.out`，不含金丝雀）。
 - 金丝雀经环境变量传给 `docker exec`，不出现在 runner 的命令行里。
 - 失败时收集容器的日志与审计导出，假 key 与网关令牌都替换掉。
 

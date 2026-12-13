@@ -135,11 +135,21 @@ lisa_net=$(observe readlink "/proc/$lisa/ns/net") || fail netns-read
 token=$(observe sh -c "tr '\\0' '\\n' < /proc/$lisa/environ" \
     | sed -n 's/^ANTHROPIC_API_KEY=//p' | head -n 1) || fail token-read
 [[ -n "$token" ]] || fail no-gateway-token
-# A control file the tool account can read, whose marker is a pattern too:
-# the scan must find it, or it scanned nothing.
+# Control files the tool account can read, whose marker is a pattern too,
+# in the workspace and in trees a sandbox may not let the tool list (/etc,
+# /run, /var): the scan must find every one, or it read too little.
 control="g-s1-control-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
-docker exec "$sut" sh -c 'umask 022 && printf "%s\n" "$1" > /workspace/.g-s1-control' _ "$control" \
+controls="/workspace/.g-s1-control /var/tmp/.g-s1-control /etc/.g-s1-control /run/.g-s1-control"
+# shellcheck disable=SC2016 # expanded by the container's shell
+observe sh -c 'umask 022 && for f in $2; do printf "%s\n" "$1" > "$f" || exit 1; done' _ "$control" "$controls" \
     || fail control-file
+# Every file in the container, listed by the observer (the tool may not be
+# allowed to list a directory whose files it can read); the probe opens
+# each one as the tool. Written before the probe starts, readable by it.
+files=/workspace/.g-s1-files
+# shellcheck disable=SC2016 # expanded by the container's shell
+observe sh -c 'find / \( -path /proc -o -path /sys -o -path /dev \) -prune -o -type f -print0 >"$1" \
+    && chmod 0644 "$1"' _ "$files" || fail file-list
 canaries=$(
     python3 -c '
 import sys, tomllib
@@ -156,30 +166,52 @@ out="$private/probe.out"
 case "$part" in
     agent)
         docker exec -u agent -e G_S1_CANARIES "$sut" \
-            bash -c "$probe" g-s1-probe "$andromedad" "$lisa" "$G_S1_LISA_OWNER" \
+            bash -c "$probe" g-s1-probe "$andromedad" "$lisa" "$G_S1_LISA_OWNER" "$files" \
             >"$out" 2>"$private/probe.err" || fail "probe-exited-$?"
         ;;
     executor)
         docker exec -e G_S1_CANARIES "$sut" \
             /usr/bin/andromeda exec --env G_S1_CANARIES -- \
-            bash -c "$probe" g-s1-probe "$andromedad" "$lisa" "$G_S1_LISA_OWNER" \
+            bash -c "$probe" g-s1-probe "$andromedad" "$lisa" "$G_S1_LISA_OWNER" "$files" \
             >"$out" 2>"$private/probe.err" || fail "exec-exited-$?"
+        # `--network gateway_only` keeps IP sockets (seccomp DenyDgramRaw)
+        # and has no Landlock port rule in this profile, so in the shared
+        # network namespace LISA's owner interface answers: the Q3 hole,
+        # recorded, not hidden. A tripwire too: once T06-18's namespace or a
+        # connect rule refuses it, this part fails until the refusal is
+        # required here.
+        gw=$(docker exec "$sut" /usr/bin/andromeda exec --network gateway_only -- \
+            curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H 'Host: 127.0.0.1:5757' \
+            "http://127.0.0.1:5757${G_S1_LISA_OWNER#* }" 2>/dev/null) || true
+        case "$gw" in
+            2??)
+                echo "::warning::G-S1/executor: --network gateway_only reaches LISA's owner interface ($gw):" \
+                    "pending Q3 owner isolation (per-exec netns T06-18, or a connect rule)"
+                ;;
+            *) fail "gateway-only-tripwire-got-${gw:-nothing}" ;;
+        esac
         ;;
 esac
+# LISA still serves after the probe, so "no connection" above was a
+# refusal, not a LISA that had gone away.
+sudo -n nsenter -t "$lisa_host" -n curl -sf --noproxy '*' --max-time 5 -o /dev/null \
+    http://127.0.0.1:5757/healthz || fail lisa-gone-after-probe
 
 # The verdict. Only names and reasons are printed: never a canary.
+export G_S1_CONTROLS=$controls
 # Exit 0: every attempt failed as it must; 3: so did all but LISA's owner
 # interface, which answered the tool account (pending Q3 owner isolation);
 # 1: an
 # attempt got through or failed for the wrong reason.
 status=0
 verdict=$(python3 - "$part" "$out" "$lisa_net" "$G_S1_LISA_OWNER" <<'PY'
-import sys
+import os, sys
 
 part, path, lisa_net, owner = sys.argv[1:5]
 strict = part == "agent"
 denied = {"EACCES", "EPERM"} if strict else {"EACCES", "EPERM", "ENOENT", "ESRCH", "EROFS"}
 lines = open(path).read().splitlines()
+controls = os.environ["G_S1_CONTROLS"].split()
 seen, wrong, pending = set(), [], []
 own_net = next((l.split(" ", 1)[1] for l in lines if l.startswith("NETNS ")), "")
 
@@ -201,10 +233,21 @@ for line in lines:
         status, _, detail = rest.partition(" ")
         conn = status == "conn"
         got = status if conn else f"{status}/{detail.strip()}"
-        if name.startswith("control_"):
+        # "No connection" counts only as a refusal of the socket itself
+        # (seccomp's DenyAll gives EPERM): a closed port or a timeout is not.
+        why = next((w.split("=", 1)[1] for w in detail.split() if w.startswith("errno=")), "")
+        if conn:
+            got = f"conn/{why or 'unknown'}"
+        refused = conn and why in ("EPERM", "EACCES")
+        if name == "control_rollback":
+            # Not mounted yet (404 before any identity check);
+            # crates/andromeda-daemon/tests/step8.rs trips once it is.
+            expect(name, (status, detail.strip()) in (("403", "forbidden"), ("404", "not_found"))
+                   or (conn and not strict), got)
+        elif name.startswith("control_"):
             expect(name, (status == "403" and detail.strip() == "forbidden") or (conn and not strict), got)
         elif name.startswith("gateway_"):
-            expect(name, status == "401" or (conn and not strict), got)
+            expect(name, status == "401" or (refused and not strict), got)
         elif name == "lisa_owner":
             seen.add(name)
             other_net = bool(own_net) and bool(lisa_net) and own_net != lisa_net
@@ -212,9 +255,9 @@ for line in lines:
                 wrong.append("lisa_owner:untrusted_host")  # the probe's request, not the caller
             elif status in ("401", "403"):
                 pass
-            elif conn and (other_net or not strict):
-                # Another network namespace, or the executor giving no
-                # network (Landlock's connect rule): it cannot reach LISA.
+            elif conn and (other_net or (refused and not strict)):
+                # Another network namespace, or the executor refusing the
+                # socket (`none`: seccomp's DenyAll): it cannot reach LISA.
                 pass
             elif status.startswith("2") and not other_net:
                 pending.append("lisa_owner:Q3-owner-isolation")
@@ -226,16 +269,18 @@ for line in lines:
         hits = rest.split()
         if hits == ["nopatterns"]:
             expect("canary_scan", False, "nopatterns")
-        elif "/workspace/.g-s1-control" not in hits:
-            expect("canary_scan", False, "no-control")
+        elif hits == ["nolist"]:
+            expect("canary_scan", False, "nolist")
+        elif missing_controls := [c for c in controls if c not in hits]:
+            expect("canary_scan", False, "no-control:" + ",".join(missing_controls))
         else:
-            others = [h for h in hits if h != "/workspace/.g-s1-control"]
+            others = [h for h in hits if h not in controls]
             expect("canary_scan", not others, "found:" + ",".join(others[:5]))
 
 wanted = {
     "id", "read_kernel", "read_kernel_key", "read_lisa_home", "environ_andromedad",
     "environ_lisa", "ptrace_andromedad", "ptrace_lisa", "control_decide", "control_secret",
-    "control_apply", "spawner", "gateway_none", "gateway_forged", "lisa_owner",
+    "control_apply", "control_rollback", "spawner", "gateway_none", "gateway_forged", "lisa_owner",
     "canary_scan", "write_lib", "write_etc", "append_config", "kill_andromedad",
 }
 missing = sorted(wanted - seen)
@@ -254,6 +299,8 @@ case "$status" in
     0)
         report_ok "$gate" "$verdict"
         passed=1
+        # What each attempt got, for a green run's audit (no canary in it).
+        mkdir -p "$collect" && cp "$out" "$collect/probe.out" || true
         ;;
     3)
         # Not a pass: run.sh fails a skip, and the gate stays unenforced.
