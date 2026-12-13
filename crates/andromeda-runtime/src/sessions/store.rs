@@ -17,12 +17,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use andromeda_core::audit::previous_line_hash;
-use andromeda_core::{Paths, Principal, SessionId, TaintState};
+use andromeda_core::{CallId, Paths, Principal, SessionId, TaintState};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::record::{SessionLine, SessionRec, valid_line};
-use super::state::SessionState;
+use super::state::{CallEntry, CallTrail, SessionState};
 use crate::chain::{self, ChainError, ChainHead, ChainStart, ChainedLog, Recovery};
 use crate::writer::{Append, LogId};
 
@@ -747,6 +747,62 @@ impl SessionDirs {
             (None, r) => r,
             (Some(_), _) => None,
         }
+    }
+
+    /// The cold path (T03 §4.7.2): `call`'s entry as the session's state
+    /// would hold it if its window kept every call, read from its own log
+    /// (in `open/`, else in `closed/`) after verifying the chain from
+    /// genesis, as every read does. `None` when the log has no `call`
+    /// record for it. Read-only, so safe while the writer holds the log
+    /// (the caller holds the session's lock, so nothing is appended).
+    ///
+    /// # Errors
+    /// [`SessionStoreError::NotFound`] without a log, I/O errors, and
+    /// [`SessionStoreError::Corrupt`] for a log that fails the check.
+    ///
+    /// `expected_seq` is the seq of the session's state (in memory, or
+    /// read from `closed/` under the caller's lock): the log must end
+    /// there. One that ends anywhere else, a valid prefix included, is
+    /// [`SessionStoreError::Corrupt`]: cut between a call's record and its
+    /// `executed`, it would still verify and let the call run again (#367
+    /// review).
+    pub fn find_call(
+        &self,
+        id: SessionId,
+        call: CallId,
+        expected_seq: u64,
+    ) -> Result<Option<CallEntry>, SessionStoreError> {
+        let open = self.open_dir(id).join(EVENTS);
+        let events = if exists(&open)? {
+            open
+        } else {
+            self.closed_dir(id).join(EVENTS)
+        };
+        if !exists(&events)? {
+            return Err(SessionStoreError::NotFound(id));
+        }
+        let (head, _) = chain::verify(&events, &ChainStart::genesis(), valid_line)
+            .map_err(|e| chain_fault(id, e))?;
+        if head.seq != expected_seq {
+            return Err(corrupt(
+                id,
+                format!(
+                    "the log ends at seq {}, the session is at seq {expected_seq}",
+                    head.seq
+                ),
+            ));
+        }
+        let mut state = None;
+        let mut trail = CallTrail::new(call);
+        each_line(&events, 0, head.offset, |line, _| {
+            step(&mut state, &line)?;
+            if let Some(state) = &state {
+                trail.follow(state, &line)?;
+            }
+            Ok(true)
+        })
+        .map_err(|e| e.into_store(id, &events))?;
+        Ok(trail.into_entry())
     }
 
     /// The `client_ref` of a closed Web session (none for a subagent),
