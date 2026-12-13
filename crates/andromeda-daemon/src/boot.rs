@@ -151,6 +151,11 @@ pub struct Booted {
     /// start that returns; an `Option` so routes can be built in tests
     /// before it.
     pub session_service: Option<SessionService>,
+    /// T08-7: the change service and what `/v2/changes` needs.
+    pub changes: crate::change_routes::ChangesState,
+    /// The applier `/v2/changes/{id}/apply` uses: not wired until the
+    /// production applier is put in (`applier.set(…)`, T08-7 part 2).
+    pub applier: crate::change_routes::ApplierSlot,
     /// Step 10: the secret store and the providers registry (T05). Not
     /// public: the store's unaudited `put`/`delete` are reached only
     /// through the audited endpoints.
@@ -471,6 +476,34 @@ async fn boot_locked(
             (None, None)
         }
     };
+    // T08-7: the change service over `kernel/changes`, judged through the
+    // proposer's session (and the posture step 7 just put in force),
+    // applying through the kernel's slot.
+    let applier = crate::change_routes::ApplierSlot::default();
+    let changes = stopping_on_failure(
+        &storage,
+        ChangesStart {
+            paths,
+            storage: &storage,
+            approvals: &approvals,
+            sessions: &session_service,
+            context: &context,
+            secrets: &secrets,
+            pricing: models.providers().pricing().enabled,
+            applier: &applier,
+            // Step 8's per-change outcomes (#345): what a crash left in
+            // `applying` settled; `Unknown` is dropped.
+            recovered: recovered_changes
+                .iter()
+                .filter_map(|r| {
+                    crate::change_routes::recovered_of(&r.outcome).map(|o| (r.change, o))
+                })
+                .collect(),
+        }
+        .open(now)
+        .await,
+    )
+    .await?;
     Ok(Booted {
         paths: paths.clone(),
         config,
@@ -497,6 +530,8 @@ async fn boot_locked(
         approvals,
         context,
         session_service: Some(session_service),
+        changes,
+        applier,
         started_at: now,
         emergency,
         stopped,
@@ -732,6 +767,94 @@ impl SessionsStart<'_> {
         .await
         .map_err(|e| fail("the session service", e.to_string()))?;
         Ok((broker, context, service))
+    }
+}
+
+/// The changes' upkeep at shutdown: a panic, which stopped the changes
+/// from following the broker, is logged, never swallowed (#347 review).
+async fn upkeep_joined(upkeep: tokio::task::JoinHandle<()>) {
+    if let Err(err) = upkeep.await
+        && err.is_panic()
+    {
+        tracing::error!("the changes' upkeep panicked; changes did not follow the broker");
+    }
+}
+
+/// What the change service is made of (T08-7 part 2a): `kernel/changes`,
+/// the approval broker, the audit log, T02 through the session service and
+/// the kernel context, the kernel's applier slot; and T08-6's checks.
+struct ChangesStart<'a> {
+    paths: &'a Paths,
+    storage: &'a Storage,
+    approvals: &'a crate::approvals::ApprovalBroker,
+    sessions: &'a SessionService,
+    context: &'a Arc<crate::kernel::BootContext>,
+    secrets: &'a Arc<andromeda_gateway::SecretStore>,
+    pricing: bool,
+    applier: &'a crate::change_routes::ApplierSlot,
+    /// Step 8's per-change outcomes (#345), settled before the first sync.
+    recovered: Vec<(andromeda_core::ChangeId, crate::changes::Recovered)>,
+}
+
+impl ChangesStart<'_> {
+    /// Open the records (one that cannot be read refuses the start: a
+    /// change must not disappear), settle what step 8's recovery found for
+    /// changes a crash left being applied, then follow the broker once,
+    /// which also rejects what an interrupted submit left.
+    async fn open(
+        self,
+        now: DateTime<Utc>,
+    ) -> Result<crate::change_routes::ChangesState, StartupFailure> {
+        use andromeda_harness::store::GenerationStore;
+        use andromeda_harness::view::Layout;
+
+        use crate::change_routes::{ChangesState, KernelChecks, KernelJudge};
+        let fail = |e: String| {
+            StartupFailure::new(
+                Step::Gateway,
+                "sessions_unavailable",
+                format!("cannot start the change service: {e}"),
+                "run `andromeda rescue status`; free space or fix the permissions of \
+                 kernel/changes, then start again",
+            )
+        };
+        let audit: Arc<dyn crate::approvals::ApprovalAudit> = Arc::new(self.storage.audit.clone());
+        let service = crate::changes::ChangeService::open(
+            self.paths.changes_dir(),
+            self.approvals.clone(),
+            audit,
+            Arc::new(KernelJudge {
+                sessions: self.sessions.clone(),
+                context: Arc::clone(self.context),
+            }),
+            Arc::new(self.applier.clone()),
+        )
+        .map_err(fail)?;
+        let store = GenerationStore::open(&self.paths.generations_dir())
+            .map_err(|e| fail(e.to_string()))?;
+        crate::change_routes::settle_recovered(&service, self.recovered, now).await;
+        // Then what the store says of every change still being applied
+        // (#345's `start_recovery::outcome_of`): it still knows after a
+        // crash that came once step 8 had acknowledged the journals.
+        crate::change_routes::settle_stuck(
+            &service,
+            |id| crate::change_routes::stuck_outcome(&store, id),
+            now,
+        )
+        .await;
+        if let Err(e) = service.sync(now).await {
+            tracing::warn!(error = %e, "changes could not follow the approval broker at start");
+        }
+        let checks =
+            KernelChecks::of(self.paths, Arc::clone(self.secrets), self.pricing).map_err(fail)?;
+        Ok(ChangesState {
+            service,
+            sessions: self.sessions.clone(),
+            store,
+            layout: Layout::of(self.paths),
+            checks: Arc::new(checks),
+            staging: Arc::default(),
+        })
     }
 }
 
@@ -1679,13 +1802,19 @@ impl Booted {
     /// it with `tower::ServiceExt::oneshot`; `serve` shares one guard
     /// between its listeners).
     pub fn control_router(&self) -> axum::Router {
+        self.router_on(ListenerKind::Control)
+    }
+
+    /// [`Booted::control_router`] for `listener` (the viewer socket's,
+    /// for the tests that every row it serves is redacted or refused).
+    pub fn router_on(&self, listener: ListenerKind) -> axum::Router {
         let limits = &self.config.limits;
         let guard = Arc::new(Guard::new(
             Arc::clone(&self.stopped),
             limits.request_body_bytes,
             limits.change_body_bytes,
         ));
-        self.router(ListenerKind::Control, &guard)
+        self.router(listener, &guard)
     }
 
     /// The endpoint rows this kernel serves (the rest answer 404): what a
@@ -1734,6 +1863,7 @@ impl Booted {
         let exec = crate::exec::ExecState {
             exec: self.exec.clone(),
         };
+        let changes = self.changes.clone();
         ENDPOINTS
             .iter()
             .filter_map(|e| {
@@ -1763,6 +1893,27 @@ impl Booted {
                         .with_state(Arc::clone(&self.emergency)),
                     (_, "/v2/resume") => axum::routing::post(crate::stop::resume)
                         .with_state(Arc::clone(&self.emergency)),
+                    (Some(m), "/v2/changes") if m == axum::http::Method::POST => {
+                        axum::routing::post(crate::change_routes::submit)
+                            .with_state(changes.clone())
+                    }
+                    (Some(m), "/v2/changes") if m == axum::http::Method::GET => {
+                        get(crate::change_routes::list).with_state(changes.clone())
+                    }
+                    (_, "/v2/changes/{id}") => {
+                        get(crate::change_routes::get_one).with_state(changes.clone())
+                    }
+                    (_, "/v2/changes/{id}/preview") => {
+                        axum::routing::post(crate::change_routes::preview_one)
+                            .with_state(changes.clone())
+                    }
+                    (_, "/v2/changes/{id}/withdraw") => {
+                        axum::routing::post(crate::change_routes::withdraw)
+                            .with_state(changes.clone())
+                    }
+                    (_, "/v2/changes/{id}/apply") => {
+                        axum::routing::post(crate::change_routes::apply).with_state(changes.clone())
+                    }
                     (Some(m), "/v2/secrets/{name}") if m == axum::http::Method::PUT => {
                         axum::routing::put(crate::secrets::put).with_state(secrets.clone())
                     }
@@ -1901,6 +2052,7 @@ impl Booted {
                 },
             ))
         };
+        let upkeep = self.change_upkeep(&rx);
         shutdown.await;
         tracing::info!("shutting down");
         settling.stopped();
@@ -1918,6 +2070,8 @@ impl Booted {
         {
             tracing::error!("the posture task panicked; the posture was not kept current");
         }
+        // The same for the changes' upkeep (#347 review).
+        upkeep_joined(upkeep).await;
         if tokio::time::timeout(SHUTDOWN_GRACE, async {
             while servers.join_next().await.is_some() {}
         })
@@ -1943,6 +2097,21 @@ impl Booted {
         self.model_gateway.drain().await;
         stop(&self.writer, &self.audit, "signal", None).await;
         Ok(())
+    }
+
+    /// T08-7: the changes follow the broker and are retained while the
+    /// kernel serves, until `stop` turns true.
+    fn change_upkeep(
+        &self,
+        stop: &tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut stop = stop.clone();
+        tokio::spawn(crate::change_routes::maintain(
+            self.changes.service.clone(),
+            async move {
+                let _ = stop.wait_for(|s| *s).await;
+            },
+        ))
     }
 
     /// Startup step 13 (T04-6 part 2): the supervisor over `lisa` and the
