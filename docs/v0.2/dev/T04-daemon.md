@@ -233,6 +233,12 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - T11 拒绝的环境（`Refused`）算一次失败。
     - 拉起 `lisa` 前跑 T11 §4.2.4 的预检 P1（`InstalledLisa`：`package.json` 的版本与锁文件一致，`node --version` 与锁定的 Node 一致）。
       不一致时是 `Fatal`：服务立即 `failed` 并写明原因，审计 `service.exited{started:false, next:"failed"}`，不重试；这不是崩溃循环，所以不进安全模式。
+    - P1 之后、签令牌之前跑 P2–P4（T04-11，[`drift.rs`](../../../crates/andromeda-daemon/src/drift.rs)；生产的预检是 `drift::KernelPreflight`，`LisaPreflight::before_start` 按检查给出等待、计数的失败或 `Fatal`，详情写明是哪一项）：
+      - P2：`prepare_lisa_home`，结构目录与 Ring 0 条目的属主、组、模式；属于别人的、`LISA_HOME` 不是真实目录的拒绝启动（`Fatal`）。
+      - P3：按安装的模板（`defaults/lisa-plugin/`）渲染并物化 `plugins/andromeda/**`（`hooks.json` 按钩子档位，部署配置还没有 `[lisa] hook_profile`，暂取 T11 的缺省 `minimal`），写系统技能，`config.env`、`.home/` 随 P2 一起；
+        与出厂不同的覆盖并审计 `drift.reverted{check: "P3", ring0: true}`。写不成（模板缺失、渲染不通过）拒绝启动（`Fatal`）：没有门禁的钩子，LISA 不能运行。
+      - P4：T08 §4.9 的漂移检查，见 §4.6 的“漂移扫描的接线”。
+      - 定时运行（T04-9）调用的是同一个预检（`LisaPreflight::check`，P1–P4 合成一条原因）：漂移还原不了时这次运行跳过、写明 P4，不建会话、不签令牌（`a_scheduled_run_is_skipped_over_unreverted_drift`）。
     - 每次尝试结束（退出、停止、失败，或请求建好后没能派生）都调用 `ServiceRequests::ended`；`lisa` 借此吊销它的令牌（`LisaEnvSource::revoke`，T11 §4.2.2）。
       `LisaTokens` 记着最近一次 `for_next_start` 签的令牌 ID，只吊销它（定时运行的令牌不动）；没有未吊销的就什么都不做，所以可以重复调用。
   - **紧急停止的钩子**（T04-8）：第 13 步建好监督器后装上 `KernelStopHooks`。
@@ -268,9 +274,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **关闭**：在请求结束之后经助手停止全部服务，再写 `daemon.stopping`。
   - **测试**：在 `tests/boot.rs`（`step_13_*`、`personal_mounts_are_hidden_and_new_ones_restart_tool_services`、`a_spawn_requires_what_the_helper_reports`、`a_stop_stops_the_services_and_the_resume_starts_them_unless_held`、`a_lisa_that_fails_preflight_is_failed_and_not_retried`、`a_critical_crash_loop_under_step_13_enters_safe_mode`、`lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment`）与 `tests/supervisor.rs`（`the_first_critical_listener_misses_nothing`、`every_service_is_stopped_at_once`）、`tests/link_spawn.rs`（经链接的派生本身：对着假助手，推送撤回 Landlock 与 seccomp 后派生不发出、点名等待）。
   - **没有做**：
-    - T11 §4.2.4 的 P2–P4（结构目录、Ring 0 重新物化、漂移检查），随 T08 的漂移检查；
     - P5（就绪后的 API 版本），随 Track C 的 T11 接线；
-    - 服务在 `andromedad` 重启后的重新接管（`on_disconnect` 仍为 `kill`）。
+    - 服务在 `andromedad` 重启后的重新接管（`on_disconnect` 仍为 `kill`）：v0.3 的后续工作，见 §4.6 的“与上文的差别”。
 
 - **第 14 步**（T04-9 第二部分）：在第 13 步之后，三件事都做（#325 复审阻塞 1）。
   - **调度器**：`Booted::start_scheduler`，只在第 13 步建好监督器之后（上一条）；做什么见 §4.7 的现状。
@@ -662,8 +667,9 @@ Stopped ──start──► Starting ──ready──► Ready
   立即重启写 `service.restarted{reason, backoff_ms: 0}`：操作员的重启（`Supervisor::restart`）为 `operator`，新的个人数据挂载（第 13 步）为 `posture_changed`（`Supervisor::restart_because`）。任何一条写不进去，服务就停下并停在 `Failed`（宁可不可用，也不无审计地运行，§4.12）。
   `restarts_in_window` 随窗口滑动更新（读状态时按窗口重算，计入的重启时刻由服务任务发布，#197 复审），操作员重启后归零。HTTP 探测每次尝试最多 2 秒；`KILL` 之后仍等不到退出时，状态写明助手没有报告退出。
 - **与上文的差别**：
-  - `on_disconnect` 暂为 `kill`（T06 §4.3.4 对服务写的是 `detach`）：在 `andromedad` 重启后经 `list`/`attach` 重新接管已有服务之前，`detach` 会让每次重启多出一份进程。接管随第二部分。
+  - `on_disconnect` 暂为 `kill`（T06 §4.3.4 对服务写的是 `detach`）：在 `andromedad` 重启后经 `list`/`attach` 重新接管已有服务之前，`detach` 会让每次重启多出一份进程。
     第 10 步的启动时作废（见第 10–11 步）依赖这一点：接管落地时，活下来的 LISA 会被切断，两者要一起改（#315 评审）。
+    **重新接管是 v0.3 的后续工作**（协调方，2026-12-13）：它与 T06 的 `detach`、#315 第 10 步的启动时作废耦合，v0.2 没有哪一项 T04 工作覆盖它；对 v0.2.0，守护进程重启时连带重启 LISA 是可以接受的。
   - 服务不受墙钟限制：请求的 `wall_seconds` 取助手的上限 14400（助手只对执行类进程设兜底）。
   - `GET /v2/services` 的 CPU、内存字段随 cgroup 读取（F06 §3.3）；`POST /v2/services/{name}/restart` 的处理函数、代际清单的载入与内置 `lisa` 清单（T11）随第二部分与 T04-4 第二部分。
 
@@ -785,6 +791,60 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
   - ADR 0007（缺失的观测要显式表示）：`KernelParts::new` 读不了当前的 `[loop]` 时取默认值，应当记为未知、下一次策略重载当作已变化；`all_tools` 读不了 `tools/` 时得到空集合，于是出厂层更新后一个自检都不跑。
   - `settle` 在 `restart_lisa` 期间持有 `generations/.lock`：等 LISA 的预检 P2–P4 也拿这把锁时会死锁，届时预检要在锁外做，或由 `settle` 把锁交给它。
   - 运行中安全模式的回滚端口仍是 `NoRollback`（第 13 步的 `Entry`；启动时是 #336 的 `FallbackToGood`）：#311 与 #336 的潜在问题（运行中回滚无条件删标记；`Verified{lisa_health: false}` 留下没人结束的 `rolled_back`）因此仍在休眠，运行中换成能回滚的端口（可以用本节的端口验证）时必须先修掉。
+
+#### 漂移扫描的接线（T04-11）
+
+T08 §4.9 的守护进程一侧与 T11 §4.2.4 的 P2–P4，在 [`drift.rs`](../../../crates/andromeda-daemon/src/drift.rs)（`DriftGuard`，`Booted.drift`），调用 T08-13 的 `scan`、`revert`、`remove_unnamed`、`repair_view`、`adopt`、`acknowledge` 与 T11 的 `prepare_lisa_home`、`materialize`、`materialize_skills`，两者都不改。
+测试在 [`tests/drift.rs`](../../../crates/andromeda-daemon/tests/drift.rs)。
+
+- **P4**（每次拉起 `lisa` 之前，经第 13 步的预检）：扫描，修复视图，还原受保护的漂移，删除 `skills/` 下不是 UTF-8 的名字，收编技能正文。
+  - `revert` 或 `remove_unnamed` 有 `failed`、扫描报 `lisa_tree_unsafe`：不启动 `lisa`，`Fatal`，原因写 `drift_unreverted` 并提示 `andromeda rescue fix-perms`，同时升级（见下）。
+  - 扫描截断：照常还原、删除后再扫；某一轮没有进展（没有还原或删除任何东西），或 8 轮之后仍截断，同样 `Fatal`（`drift_unreverted`）。
+    8 轮都有进展却仍截断时还升级并审计 `drift.reverted{failed, code: "scan_not_converging"}`（#372 复审次要 4，`p4_out_of_rounds_escalates_as_not_converging`）。
+  - 出厂的系统技能缺失（T08-13 在 #376 之后答 `system_skills_missing`，什么都不删）：同样 `Fatal`（`drift_unreverted`）并升级。
+  - 有应用日志没确认（`recovery_pending`，某次应用正在进行）：等待（`Unavailable`），不计入崩溃窗口。存储的其他错误算一次失败（`Refused`）。
+  - 扫描跑不了时怎么办由 `drift::scan_failure(code, before_lisa)` 一处决定（`ScanFailure::{Wait, Escalate, Retry}`），P4 与定时扫描都用它（测试 `a_scan_that_cannot_run_is_waited_for_escalated_or_retried`）。
+  - **收编的闸门**（#372 复审阻塞 1）：“漂移能不能收编进当前代际”只由 `drift::adoption_held` 一处回答。验证失败的变更在生效（它本身是当前代际，或在它上面只有漂移收编的代际，`failed_in_force`）时不收编：
+    收编出的代际（来源 `Drift`）会把它盖住，之后的启动就不会再回滚它（#345 的 `failed_current` 只认 `Source::Change`）。它保持当前，等人回滚或批准修正：守护进程运行中不自动回滚（§4.6），health 上的显示随协调方的后续工作（`generation.current_verified`）。
+    还原照做。被扣住的技能正文审计 `drift.reverted{held: "adoption", code: "current_unverified", generation, paths}`，只在扣住开始或原因变化时写一次，不是每次扫描都写；扣住不算升级。
+    还原有失败的那一轮也不收编（P4 那一轮直接拒绝启动；定时扫描先看失败）。Track B 计划在启动时验证从没验证过的当前代际（`verify: None`），那时收编多半也要等它，只需在 `adoption_held` 里加一行。
+    测试 `p4_never_adopts_over_a_failed_change`、`a_pass_never_adopts_over_a_failed_change_and_records_the_hold_once`、`a_pass_never_adopts_in_a_round_where_a_revert_failed`。
+  - **收编之后内核报的代际**（#372 复审阻塞 2）：收编确认之后调用 `BootContext::set_generation(收编出的代际, None)`（规则不变：只有技能正文变了）。
+    否则 T08-5 要求变更以存储的当前代际为基，而 `KernelJudge` 与策略比的是内核上下文里的代际，收编之后所有变更都以 `generation_conflict` 失败，直到重启（`a_change_after_an_adoption_is_not_a_generation_conflict`）。
+  - 测试：`p4_reverts_protected_drift_proposes_it_and_adopts_skill_text_tainted`、`p4_never_starts_lisa_over_drift_it_cannot_revert`、`a_scan_that_stays_truncated_refuses_lisa_and_escalates`、
+    `step_13_never_spawns_lisa_over_unreverted_drift`（`lisa` `failed`、从不派生、没有签出令牌）、`step_13_reverts_drift_before_lisa_is_spawned`；P2、P3 的是 `p2_to_p4_make_a_home_and_a_second_start_puts_nothing_back`、`p3_puts_back_a_changed_plugin_and_audits_it`、`p2_refuses_a_lisa_home_that_is_a_link`、`p3_refuses_without_the_installed_templates`。
+- **定时扫描**（`DriftGuard::watch`，`serve` 启动、关闭时停下）：间隔取启动时所用代际 `harness.toml` 的 `[drift] scan_interval_seconds`（读不到时 30 秒；激活新代际后的重新读取随第二部分的重载）。
+  第一次扫描在 `serve` 一开始就做，所以没有拉起 `lisa` 的启动（被安全模式扣住、紧急停止）也扫描了。同一时刻只有一轮（P4 与定时扫描共用一把锁）。每一轮按 T08 §4.9 的顺序：
+  1. 视图受损：立即 `repair_view`，审计 `drift.reverted`（`view`、`link`）。
+  2. 受保护的：立即 `revert`，每项审计 `drift.reverted`（`found` 只记种类、大小、权限位与链接数，从不记内容；`restored`、`metadata_only`、`reason`；失败的记 `failed` 与 `code`）。
+     各项的 `operation()` 交给 `DriftProposals`，以这一轮收编之后生效的代际为基，作为待定变更交给人（T08-7）：每个变更至多 `MAX_OPERATIONS`（256）项，多的分成几个变更；
+     说明文字列出至多 20 个路径、再写还有多少，不超过 `MAX_RATIONALE_CHARS`（`drift::proposal_rationale`，#372 复审次要 1）。
+     提交在 `DriftGuard` 管着的任务里进行；关闭时与请求的 5 秒宽限同时等这一轮扫描和这些任务（`Booted::stop_drift`），到时还没提交上的审计 `drift.reverted{proposed: false, code: "shutdown", paths}`，不会悄悄丢掉。
+     生产中是 `drift::ChangeProposals`：`Submitter::System`、不带会话，经 `change_routes::stage`（与 `POST /v2/changes` 同一段：`admit`、T08-5、T08-6、T08-12、`ChangeService::submit`，持同一把暂存锁）提交；
+     #347 的 `KernelJudge` 把内核自己的变更按带污点判定；T02 的表对没有可执行内容的带污点 Ring 2 变更给 `Confirm(Never)`（允许），这里对内核自己的变更一律改为询问（`kernel_asks`，#372 复审次要 2），
+     所以总是要人确认（`awaiting_approval`，`heartbeat.json` 也是：`a_reverted_ring_2_file_waits_for_a_person_too`）。提交在单独的任务里进行，扫描（以及 `lisa` 的 P4）从不等暂存锁或队列；
+     提不上的（待定上限已满、基准代际已不是当前的、T08-5 拒绝的路径）记日志并审计 `drift.reverted{proposed: false, code, why, paths}`。
+     测试 `reverted_drift_becomes_a_change_awaiting_a_person`（植入的 `mcp.json` 被还原，成为带着原内容、等人确认的变更）、`a_full_queue_never_holds_the_scan_and_is_audited`、
+     `many_reverted_files_are_proposed_in_changes_of_at_most_256`、`a_proposals_rationale_stays_within_the_limit`、`a_proposal_cut_short_by_the_shutdown_is_audited`。
+  3. 技能正文（自由）：首次发现后再等 10 秒（`COALESCE`）再扫一次，然后以带污点收编（`drift.adopted`，与第 8 步、#336 的回退同一形状：`drift::adopted_event`），记下审计之后才 `acknowledge`。
+  4. `skills/` 下不是 UTF-8 的名字交给 `remove_unnamed`，结果像还原一样审计；删不掉的（在别处）每个路径审计一次。
+  5. 截断：照常处理上报的，升级；这一轮有进展就立即再扫，否则等下一个间隔。
+- **升级**（`Escalation`）：还原或删除失败、视图修不好、扫描截断、`system_skills_missing` 时置位（扫描跑不了的这种在升级开始或原因变化时审计一次 `drift.reverted{failed, code}`，不是每个间隔一次；P4 遇到 `lisa_tree_unsafe` 也置位；运行中扫描遇到它按 T08 只告警，还没准备过的家目录本来就没有 `skills/`、`plugins/`），直到一轮看到全部、什么都没失败的扫描为止。
+  审计是上面那些 `drift.reverted`（失败项带 `failed`）；`GET /v2/health` 在此期间至多 `degraded`，并多一项 `drift: {escalated, since, unreverted, truncated, checked_at, interval_seconds}`
+  （只有标志、计数与时间戳，F06 §3.2；形状由 golden `tests/golden/health_drift.json` 锁定）。清除规则同 F06 §3.2：只有干净的扫描清除，待定的还原变更怎样了不影响；连续失败时 `since` 不变。
+  测试 `a_failed_revert_while_serving_escalates_to_health_until_a_clean_scan`（置位、连续失败保持 `since`、干净的扫描清除且保持清除）、`a_pass_reverts_at_once_and_adopts_skill_text_after_coalescing`。
+  `checked_at` 是最近一次跑完的扫描（P4 或定时扫描，干净与否）的时间，第一次跑完之前为 `null`；被可重试的错误打断的扫描不改它（`checked_at_is_the_last_completed_scan`）。
+  `interval_seconds` 是这个守护进程实际用的 `drift.scan_interval_seconds`。两者都按协调方（F06 的 owner）2026-12-13 的决定加入；扫描过期不加新的 `degraded` 触发条件（会来回跳），由 Track C 的 doctor 在 `checked_at` 为空或早于两个扫描周期时告警。
+- **与 T08 §4.9 的出入**：
+  - T08 写的是“姿态降级”。姿态由 T07 的评估器（Track B）从环境报告得出，这里不往里加原因，而是让 health 降级并给出 `drift`；把漂移并入姿态要 Track B 在评估器的输入里留出位置。
+  - 运行中扫描遇到 `recovery_pending` 时 T08 写的是先 `recover` 再扫。这里只告警、等下一轮：日志在应用完成之后、调用方 `acknowledge` 之前也在，这时 `recover` 会与调用方重复补写记录；崩溃留下的日志由下次启动的第 8 步恢复。
+- **还没有的**：
+  - **提案与收编之间的竞争**：提案以这一轮收编之后的代际为基，但它在自己的任务里排暂存锁，排队期间若又有收编或应用，`KernelJudge` 会以 `generation_conflict` 拒绝它；
+    记录与内容仍在（保留到记录过期），审计里能找到，但不会自动以新的基准重提。
+  - **#336**：已合入；它的 `FallbackToGood::adopt_drift` 改为调用 `drift::adopted_event`（第 8 步也是），三处的 `drift.adopted` 同一形状。#336 的回退在安全模式下运行，它的收编目前不调 `set_generation`（那是 #336 一侧的事）。
+  - **系统技能的出厂副本**：T08-13 的扫描按 `defaults/lisa-plugin/system-skills/` 判断 `skills/andromeda-*` 是不是出厂的，P3 写的是编进二进制的 `SYSTEM_SKILLS`。
+    镜像里没有这份出厂副本时，每次 P4 都会把 P3 写的系统技能当作植入的内容删掉。#370（Track B）让 `stage-andromeda.sh` 把 `integrations/lisa/skills/` 装成 `defaults/lisa-plugin/system-skills/`（测试的夹具也这样装），
+    #376 让 T08-13 在没有它时答 `system_skills_missing`、什么都不删（这里按上面升级、P4 拒绝启动）。本 PR 在 #370、#376 之后合入；#376 合入后补一个去掉出厂副本、P4 拒绝启动的端到端测试。
 
 ### 4.7 调度器
 
