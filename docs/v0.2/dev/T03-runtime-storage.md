@@ -148,8 +148,8 @@ v0.1 的 taskd 状态在 `/var/lib/andromeda-taskd`，不在状态卷内，不�
 准备、提交、撤销三个阶段父目录是符号链接时都拒绝且链接指向的目录不变、原位是符号链接时不跟随、准备之后被改过的文件不被替换、空间预检、
 旧版本在提交到一半的卷上拒绝启动且 `restore-backup` 把半个提交撤销到逐字节相同、撤销的完整往返（撤销后卷与迁移前逐字节相同，含提交新建的目录，再启动会重新迁移）、
 撤销的各种拒绝（篡改的备份、越界的清单或 journal 路径、缺一级备份）、撤销中每一个 `rename` 之前崩溃后重跑、7 天保留期与残留清理，以及 journal、清单与 `volume.migrated` 数据的 golden。
-崩溃点由 `Faults`（`crash_after_renames`、`crash_after_version`、`crash_in_prepare`、`crash_writing_manifest`）注入，§7 的 M1–M4 由此覆盖；它们与 `ensure_volume_with` 目前在生产 API 里，
-移到 `fault-injection` 特性之后、以及子进程 `abort()` 版本随 T03-12。与设计稿的差异：设计稿让每级迁移自己提供幂等的 `commit`，现改为框架统一提交，
+崩溃点由 `Faults`（`crash_in_prepare`、`crash_writing_manifest`、`crash_after_renames`、`crash_before_version`、`crash_after_version`）注入，§6 的 M1–M4 由此覆盖；
+`Faults`、`Options`、`ensure_volume_with` 与 `restore_backup_with` 只在 `fault-injection` 特性下公开，生产构建只有 `ensure_volume` 与 `restore_backup`（T03-12，§6 现状）。与设计稿的差异：设计稿让每级迁移自己提供幂等的 `commit`，现改为框架统一提交，
 理由是清单（F07 §5.2）必须与实际移动的文件一致、受保护路径只能在一处强制，而且由各迁移手写的 `commit` 很难对每个崩溃点都幂等；`MigrationStats` 因此不再需要。
 接入 T04 启动第 4、6、14 步随 T04-4，`rescue restore-backup` 的命令行随 T10。
 
@@ -1109,7 +1109,7 @@ LISA 钩子            T04 api            SessionService                    T02 
   收紧生效（模板去掉授权、预算变小、姿态 kind 由 disposable 变为 personal，`a_reissue_takes_what_the_generation_or_posture_tightens`）；
   污点保留、旧信封下批准的审批过时（`a_reissue_keeps_the_taint_and_an_earlier_approval_goes_stale`）；重启后重签的信封验签通过、确认仍有效
   （`a_reissued_envelope_loads_after_a_restart_with_its_confirmations`）；到期时间提前后按新时间关闭（`maintain_expires_a_session_at_its_reissued_end`）；
-  T02 的收窄沿用（`templates.rs` 的 `a_reissue_continues_a_grant_the_posture_or_the_routes_narrowed`）。G1 的崩溃测试与性质测试 P7 随 T03-12（§7）。
+  T02 的收窄沿用（`templates.rs` 的 `a_reissue_continues_a_grant_the_posture_or_the_routes_narrowed`）。G1 的崩溃测试已做（T03-12 第二部分，§6 现状），性质测试 P7 随 T03-12 第三部分（§7）。
 
 #### 4.9.4 过期与清理（`maintain`，每 60 秒）
 
@@ -1174,7 +1174,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
   `Writer::start` 拒绝重复的日志名，并先同步每个日志；`shutdown` 阻塞到线程结束，以失败态结束时返回 `Failed`。
 - 故障注入点（`Faults`）走 `ChainedLog` 自己的钩子，与真实 I/O 错误一样毒化日志：第 n 次写入只写一半后失败、下一次同步失败；另有探测时报告磁盘满、暂停写者线程、让写者线程 panic，
   以及 `kill_after_writes`（T03-12）：第 n 条记录写完后写者线程像进程被杀一样停下，不再写、不同步、不截断、不应答；写入不在进程内缓冲，所以文件里正是被杀的内核留下的内容，新的写者在其上按重启恢复。
-  它们目前总是编译进来并经 `Writer::faults()` 公开，按 §6 移到 `fault-injection` 特性之后留给 T03-12。计数器（`Stats`）：批次、同步、记录数。
+  它们连同 `Writer::faults()` 与 `ChainedLog` 的两个钩子只在 `fault-injection` 特性下编译（T03-12，§6 现状）；写者里另有 §6 的命名崩溃点 W1–W4、A1、A2。计数器（`Stats`）：批次、同步、记录数。
 - 等待队列空位的提交方每 1 ms 重试一次，不严格按到达顺序被服务。
 - 测试覆盖事务内引用、8 路并发下每个日志的全局顺序与完整性、撤回、组提交只同步一次、按实际字节分批与触发同步、事务记录数上限、写失败与同步失败后的拒绝与恢复
   （同一日志内的事务、跨日志的事务、同步失败后只保留已同步的记录、健康日志保留并立即同步已应答的记录、失败前已入队的请求同样失败）、各种 panic、背压、轮转与停机。
@@ -1297,6 +1297,26 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | 兼容 | v0.1 的全部 runtime 与 taskd 测试原样通过；在 `kernel/tasks/` 新建的文件为 0600 |
 | 基准 | `criterion`：`authorize` 两种持久性等级在 tmpfs 与真实磁盘上；集成基准用 hdrhistogram 记 p50/p99/p999；`fdatasync` 分布；结果写回 §4.12 |
 
+**现状（T03-12 第二部分）**：故障注入走 `andromeda-runtime` 的 `fault-injection` 特性，默认关闭：写者的 `Faults` 与 `Writer::faults()`、`ChainedLog` 的部分写入与同步失败钩子、
+卷的 `Faults`/`Options`/`ensure_volume_with`/`restore_backup_with`，以及 [`fault.rs`](../../../crates/andromeda-runtime/src/fault.rs) 的命名崩溃点，生产构建一个都不编译（`crash_point!` 连条件一起展开为空）。
+本 crate 以开启该特性的 dev-dependency 依赖自身，andromeda-daemon 与 andromeda-cli 的测试同样以 dev-dependency 开启（CLI 的 `tests/rescue.rs` 用卷的这些钩子），所以 CI 的 `cargo test --workspace` 与 `cargo clippy --all-targets` 照常编译并运行这些测试；
+CI 另对不带该特性的库跑一遍 `cargo clippy -p andromeda-runtime --lib -- -D warnings`，生产构建的那份也得过 lint。
+[`tests/crash.rs`](../../../crates/andromeda-runtime/tests/crash.rs) 对“崩溃注入（kill）”一行的每个点各有测试：W1–W4、C1、C2、S1、A1、A2、P1、U1、U2、G1 按本表做法由子进程（测试二进制自身，只跑 `child_process`）
+建卷、跑一段工作负载（根会话与子代理各有 `Batched` 放行与 `Sync` 询问，根会话另有一次计费的 `Sync` 放行（列表内主机的 L3 请求，让 I4 的计费一半有东西可查），污点上传、一次预留并结算的模型请求）、`fault::arm` 后在点上 `abort()`，父进程确认它死于 SIGABRT 且停在该点，
+再在留下的文件上按 `andromedad` 的启动第 4、6 步重启：崩溃后的第一个内核就检查 I1–I7（W1、W2–W4、G1 先在它上面做各自的断言），停下再干净地重启、判定一次调用并再查一遍；U1 是账本 `reserve` 事务里的 W2。
+崩溃点名的对应是对 `CrashPoint` 的穷尽匹配（没有 `_`），新增的点不给名字就编译不过。M1–M4 用卷自己的崩溃点（原地停下、不做任何收尾），
+在进程内跑：先以模式 1 使用卷，再由带 1 → 2 迁移的版本启动并停在 prepare 中（暂存后、写首份清单时）、commit 的每次改名前、`VERSION` 写前、`VERSION` 写后与启动补审计 `volume.migrated` 之前，
+断言 `VERSION` 为 1 或 2，同一版本再启动完成迁移、I1–I7 成立、迁移的文件可读且 `volume.migrated` 恰好一条。I1–I7 写成可复用的检查
+[`tests/support/invariants.rs`](../../../crates/andromeda-runtime/tests/support/invariants.rs)（`check`、`violations`，第三部分的属性测试沿用），工作负载在崩溃前记下的 `Expect`（已应答的 `Sync` 判定、已知实际用量的请求、`VERSION` 可取的值）由子进程写进文件：
+I1 两份日志都有该判定（审计里被保留期删掉的除外），I2 `verify_all`，I3 每条会话记录的 `audit_seq` 指向种类、会话与 `call` 都相符的审计记录（锚点以前的除外；只有 `executed` 没有自己的审计记录，`audit_seq` 为 0，其他记录为 0 即违反，
+`i3_catches_a_record_that_names_no_audit_record` 把一条记录改成 0 后重启，I3 报出），I4 会话用量覆盖已应答 `Sync` 判定的会话计费且 `calls_total` 不少于其条数，
+I5 账本按日总量与按会话用量（减去为子代理持有的划拨）覆盖已完成请求的实际用量，I6 `kernel/` 下无宽于 0600/0700 的项，I7 `VERSION` 为允许值。各点另有自己的断言：W1 只留审计行，W2–W4 写下的判定两边都在，
+C1 临时文件被清掉、C2 后状态与日志一致，S1 关闭被完成（目录移到 `closed/`、划拨归还），A1/A2 链在旧段或空的新段上继续，P1 锚点覆盖的段被删掉，U1/U2 未结算的预留按整个上界计入，G1 重启后仍是旧信封、下一次调用重签且用量不变。
+新增的注入点：W1–W4（写者）、C1/C2（`write_checkpoint`）、S1（`close_one` 移目录前）、A1/A2（写者 `replace`）、P1（`prune` 写锚点后）、U2（`settle_id` 写结算前）、G1（`resign` 写记录前），以及卷的 `crash_before_version`（M3）。
+**限制**：以 `abort()` 杀进程看不到同步的先后：未同步的写入仍在内核的页缓存里，杀掉的进程在 W2、W3、W4 留下的文件逐字节相同，
+三个点只证明“写下的都不丢”，分不出哪份日志已落盘；要分开它们得模拟断电（把每个日志截回写者最后同步的头部），本套件没有做。
+“崩溃注入（断电近似）”一行在 `ChainedLog` 层由 T03-3 的截断、补零与翻转测试覆盖。余下：属性测试 P1–P7（第三部分）；内存里最近 1024 次以前的调用的冷路径扫盘（§4.7.2）仍未做。
+
 对应验收门：G-C2（崩溃与故障下可恢复、每次变更有审计）、G-D2（会话与审计中无密钥）、G-S1 间接（审计可见工具越权），以及 02 §10 的授权延迟预算。
 
 ## 7. 工作分解
@@ -1314,7 +1334,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | T03-9 | 用量账本：预留与结算、恢复、聚合、`model_call`、`exec_started`、`UsageTicket` | T03-4、T01-5 | M1 | 3 人日 |
 | T03-10 | wire DTO 与 golden 测试（8 个端点）；错误映射 | T03-7、T03-5 | M1 | 3 人日 |
 | T03-11 | 审计查询的主体范围（harness 仅自己的会话）、长轮询 | T03-5 | M1 | 1.5 人日 |
-| T03-12 | 崩溃注入套件、属性测试、并发压测；污点向祖先的传播改为一个多日志事务（现为每个会话一个事务，中途崩溃会让较高的祖先缺这条污点，§4.7.2）并测崩溃点；§4.9.2 被写者失败截掉的 batched 放行必须重新判定的故障注入测试。第一部分已做：污点的单一事务与其写失败、被杀两类测试，批量放行重新判定（随之修正写者：审计记录丢失时跟在它后面的会话记录一起截掉），§6 并发三项；余下 §6 的各崩溃注入点、I1–I7 与属性测试 P1–P7 | T03-4 至 T03-9 | M1 | 4 人日 |
+| T03-12 | 崩溃注入套件、属性测试、并发压测；污点向祖先的传播改为一个多日志事务（现为每个会话一个事务，中途崩溃会让较高的祖先缺这条污点，§4.7.2）并测崩溃点；§4.9.2 被写者失败截掉的 batched 放行必须重新判定的故障注入测试。第一部分已做：污点的单一事务与其写失败、被杀两类测试，批量放行重新判定（随之修正写者：审计记录丢失时跟在它后面的会话记录一起截掉），§6 并发三项。第二部分已做：`fault-injection` 特性，§6 的每个崩溃注入点（W1–W4、C1、C2、S1、A1、A2、P1、U1、U2、G1 为子进程 `abort()`，M1–M4 为卷的崩溃点）在重启后检查 I1–I7（§6 现状）；余下属性测试 P1–P7 与冷路径扫盘（§4.7.2） | T03-4 至 T03-9 | M1 | 4 人日 |
 | T03-13 | 基准：在 M0 测量环境跑并写回 §4.12（**已运行并写回**：§4.12 现状，[run 49086965654](https://github.com/oratis/Andromeda/actions/runs/49086965654)，单次运行；常驻内存未达标，见 T03-17；冷路径查找、各组件内存上限、§6 的 tmpfs 与磁盘两种卷及 hdrhistogram 没有量，列为后续） | T03-7、T17 的测量环境 | M1 | 1.5 人日 |
 | T03-14 | 导出（NDJSON、CSV）与 viewer 脱敏 | T03-5 | M2 | 2 人日 |
 | T03-15 | 离线接口（T10 rescue、`state export`）：离线追加、验链、隔离 | T03-5 | M2 | 1.5 人日 |
