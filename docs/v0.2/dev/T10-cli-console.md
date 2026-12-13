@@ -698,9 +698,13 @@ stderr 的目标横幅保留，写明连的是哪个 socket、被识别成了哪
 `andromeda completions bash|zsh|fish` 把补全脚本写到 stdout，用 `clap_complete` 生成（新依赖，MIT 或 Apache-2.0）。
 镜像构建时生成并安装到各 shell 的标准目录（T12）。只补全子命令与参数，不做 ID 的动态补全。
 现状（T10-19）：[`cmd/completions.rs`](../../../crates/andromeda-cli/src/cmd/completions.rs)，`clap_complete` 钉在 `=4.6.12`（MIT 或 Apache-2.0，锁文件只多它一个包）。
-生成前按 `--help` 的口径去掉隐藏的入口（`gate`、`lisa-shim`、`mcp` 与归档的 v0.1 命令）及隐藏参数，逐层去掉：`clap_complete` 自己在三种 shell 里都会把它们列出来。
+生成前按 `--help` 的口径逐层去掉隐藏的子命令（`gate`、`lisa-shim`，归档的 `migration` 与 `hardware check|diagnose|keygen|sign`）：`clap_complete` 自己在三种 shell 里都会把它们列出来。
+`mcp` 有文档，不隐藏，照常补全。其余一概保留：全部参数（隐藏参数也留着，免得冲突或参数组指向已删的参数；生成器自己不列隐藏参数）、参数组、别名与影响补全的设置；`help` 子命令由剩下的命令重新生成。
+单元测试 `people_complete_what_help_shows` 遍历整棵命令树，核对没有隐藏的子命令、可见的命令、参数、别名与参数组一个不少。只链接 bash、zsh、fish 三个生成器（`clap_complete::aot`），不带 Elvish 与 PowerShell。
+脚本不是 JSON，`--json` 对它不起作用。
 只接受 `bash`、`zsh`、`fish`，其余是用法错误（退出 2）。测试在 [`tests/completions.rs`](../../../crates/andromeda-cli/tests/completions.rs)；bash 与 zsh 载入生成的脚本已手工核对。
-`stage-andromeda.sh` 原有的探测钩子随之装上三个文件（T12 §4.4 的文件表）。
+镜像一侧由 `test_linux_image.py` 的 `test_completions_are_installed_for_each_shell` 核对三个文件的位置、0644 与内容。
+`stage-andromeda.sh` 原有的探测钩子随之装上三个文件（T12 §4.4 的文件表）。目录是 Debian 的；FreeBSD 的位置（`/usr/local/share/...`）随 T15。
 `andromeda version [--json]` 输出 CLI 版本、构建提交、目标三元组；连得上时附带守护进程版本。
 现状（T10-3）：目标三元组由 `build.rs` 记录；构建提交取构建时的环境变量 `ANDROMEDA_BUILD_COMMIT`（T17 的发布流水线设置），没有则为 `unknown`；
 守护进程版本取 `GET /v2/health` 的 `version` 字段，连不上时照常以 0 退出。`--json` 形状：`{"cli_version","build_commit","target","daemon_version"}`。
