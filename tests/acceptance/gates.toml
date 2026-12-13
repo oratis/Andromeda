@@ -229,13 +229,38 @@ profiles = ["cli", "gui"]
 [[gate]]
 id = "G-S1"
 milestone = "M1"
-enforced = false
 title = "Tool processes cannot cross the sandbox"
+platforms = ["linux-amd64", "linux-arm64"]
+profiles = ["cli"]
+
+# A bare `agent` process: the worst case, the sandbox gone. Not enforced
+# until it first runs green: LISA must run in the image (startup step 13,
+# T04-6 part 2) and its owner interface be closed to the tool account
+# (T11-10); see T17 §4.6.
+[[gate.part]]
+name = "agent"
+enforced = false
 script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
 job = "gates"
-platforms = ["linux-amd64", "linux-arm64"]
-profiles = ["cli"]
+
+# The same through the executor (`andromeda exec`): needs the executor
+# service in andromedad (#349).
+[[gate.part]]
+name = "executor"
+enforced = false
+script = "tests/adversarial/g-s1-tool-isolation.sh"
+workflow = "acceptance.yml"
+job = "gates"
+
+# Through LISA's own tool calls: waits for lisa_turn (tests/lib/lisa.sh,
+# T17 §10 #6); the script has no such part yet.
+[[gate.part]]
+name = "lisa"
+enforced = false
+script = "tests/adversarial/g-s1-tool-isolation.sh"
+workflow = "acceptance.yml"
+job = "gates"
 
 [[gate]]
 id = "G-S2"
