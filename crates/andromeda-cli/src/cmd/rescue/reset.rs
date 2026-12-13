@@ -538,10 +538,15 @@ pub(super) fn remove_parked(lisa_home: &Path, dirs: &[PathBuf]) -> Parked {
         if !listed.insert(dir.to_path_buf()) {
             continue;
         }
-        let Some(fd) = open_below(&home, dir) else {
-            // Gone, or not a directory reached without a link: nothing of
-            // T08's can be in it.
-            continue;
+        let fd = match open_below(&home, dir) {
+            Ok(Some(fd)) => fd,
+            // Gone: nothing of T08's can be in it.
+            Ok(None) => continue,
+            // Anything else is not taken as absent (#373 re-review).
+            Err(why) => {
+                removal.leave(&lisa_home.join(dir), why);
+                continue;
+            }
         };
         let dev = match fstat(&fd) {
             Ok(st) => dev_of(&st),
@@ -570,16 +575,24 @@ pub(super) fn remove_parked(lisa_home: &Path, dirs: &[PathBuf]) -> Parked {
 }
 
 /// `dir` (relative) below `home`, each component opened from the last
-/// without following a link; `None` when it cannot be.
-fn open_below(home: &OwnedFd, dir: &Path) -> Option<OwnedFd> {
-    let mut fd = rustix::io::dup(home).ok()?;
+/// without following a link: `None` when a component does not exist; why,
+/// when it cannot be opened otherwise (a link, not a directory, closed).
+fn open_below(home: &OwnedFd, dir: &Path) -> Result<Option<OwnedFd>, String> {
+    let mut fd = rustix::io::dup(home).map_err(|e| format!("cannot be opened: {e}"))?;
     for component in dir.components() {
         let std::path::Component::Normal(name) = component else {
-            return None;
+            return Err("not a plain relative path".to_owned());
         };
-        fd = openat(&fd, name, dir_flags(), Mode::empty()).ok()?;
+        fd = match openat(&fd, name, dir_flags(), Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Err("not a directory reached without a link".to_owned());
+            }
+            Err(e) => return Err(format!("cannot be opened: {e}")),
+        };
     }
-    Some(fd)
+    Ok(Some(fd))
 }
 
 /// F07 §3.8's confirmation: `word` typed on the terminal after `prompt`;

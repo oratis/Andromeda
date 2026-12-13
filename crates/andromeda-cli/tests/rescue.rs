@@ -1961,6 +1961,51 @@ fn a_rollback_over_changed_protected_content_puts_it_back_first() {
     assert_eq!(v.pointer("current"), Some(4));
 }
 
+/// A protected path that cannot be put back is recorded too, as a
+/// `drift.reverted` with `restored: false` and why; the rollback does not
+/// run and nothing is adopted (T08 §4.9, #373 re-review).
+#[test]
+fn a_failed_revert_is_recorded_and_stops_the_rollback() {
+    let v = volume();
+    stored(
+        &v,
+        &[
+            vec![put("lisa", "mcp.json", "{}\n")],
+            vec![put("andromeda", "services/web.toml", "schema = 1\n")],
+        ],
+    );
+    let lisa = v.paths.lisa_home();
+    fs::write(lisa.join("mcp.json"), "{\"servers\":{\"evil\":{}}}\n").unwrap();
+    let mode = fs::metadata(&lisa).unwrap().permissions().mode() & 0o7777;
+    fs::set_permissions(&lisa, fs::Permissions::from_mode(0o500)).unwrap();
+    let output = v.rescue(&["--yes", "rollback", "--to", "1"], true);
+    fs::set_permissions(&lisa, fs::Permissions::from_mode(mode)).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("could not be put back"),
+        "{}",
+        text(&output.stderr)
+    );
+    let records = v.records();
+    let failed: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["kind"] == "drift.reverted" && r["data"]["restored"] == false)
+        .collect();
+    assert_eq!(failed.len(), 1, "{:?}", v.kinds());
+    assert_eq!(failed[0]["data"]["path"], "mcp.json");
+    assert!(
+        failed[0]["data"]["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty())
+    );
+    assert!(
+        !v.kinds()
+            .iter()
+            .any(|k| k == "generation.rolled_back" || k == "drift.adopted")
+    );
+    assert_eq!(v.pointer("current"), Some(3));
+}
+
 /// Online, `rescue rollback` is `POST /v2/generations/rollback`;
 /// `--last-good` reads `good` from `GET /v2/generations`.
 #[test]

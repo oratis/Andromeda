@@ -1072,12 +1072,14 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 然后 `rescue.invoked`（`action` 为 `rollback`、`reset_routes` 或 `factory_reset`，`args` 带 `to` 或 `level`），规则同其他步骤。
   - 再调用 T08 的离线入口：`rollback_leaving_packages`、`reset_routes`、`clear_untracked_lisa`。回滚遇到 LISA 在流水线外改过的文件（`drift_pending`）时，先 `scan`，
     按 T08 §4.9 的顺序**先**把受保护的内容 `revert` 回去，每个路径记一条 `drift.reverted`（`path`、`found` 只记类型、权限位、大小与名称数，从不记内容；`restored`、`metadata_only`、`reason`）；
-    有还原不了的路径就停下、说出来、退出 1，**不再采纳**（先采纳再还原失败，会让一个有污点的漂移代际成为当前，#373 评审）；没有剩下时再把自由的技能文本 `adopt` 进来（标记有污点：是 LISA 写的），记 `drift.adopted` 后确认它的日志；然后再回滚一次（只再一次）。
+    还原不了的路径同样每个记一条 `drift.reverted`（`restored: false`、`error`、`code`），然后停下、说出来、退出 1，**不再采纳**（先采纳再还原失败，会让一个有污点的漂移代际成为当前，#373 评审）；没有剩下时再把自由的技能文本 `adopt` 进来（标记有污点：是 LISA 写的），记 `drift.adopted` 后确认它的日志；然后再回滚一次（只再一次）。
+    **直接模式丢掉植入的内容**：在线时被还原的受保护内容会包成一个待定变更（T08 §4.9），直接模式没有变更服务，`drift.reverted` 只记它的类型、权限位、大小与名称数，内容本身不再留下。
   - 新代际先记审计（回滚记 `generation.rolled_back`，`data` 带 `to`、`previous`、`packages_left: null`（之前的软件包步骤装了什么留着，直接模式说不出，记 `null` 而不是“没有”，与 `andromedad` 一致）、`verified: false`；
     `reset-routes` 记 `generation.activated`，`reason` 为 `rescue_reset_routes`、`verified: false`；主体 `operator`），**再**确认它的日志。
     记录写不进去时日志留着、退出 1：存储不接受别的生效，`andromedad` 下次启动时补记（标为 `recovered`）。
   - **`--level lisa`**：T08 的 `clear_untracked_lisa` 以内核账户删掉它能删的；`lisa` 自己的目录（`memory/`、`soul/`、`sessions/`、`tasks/`，属 `lisa`、对内核账户关闭）它删不了，就在所在目录里改名为 `.andromeda-removing-aside-*`。
-    rescue 随后以 root、只经描述符删掉这些（与 `all` 的删除相同：不跟随链接、不进入别的文件系统或挂载点），只在 `LISA_HOME` 本身与通向受跟踪路径的那些目录里找（只有它们属内核账户，挪开的东西只可能在那里），逐级从 `LISA_HOME` 的描述符不跟随链接地打开。
+    rescue 随后以 root、只经描述符删掉这些（与 `all` 的删除相同：不跟随链接、不进入别的文件系统或挂载点），只在 `LISA_HOME` 本身、`skills/`、`plugins/` 与通向受跟踪路径的那些目录里找（只有它们属内核账户，挪开的东西只可能在那里），逐级从 `LISA_HOME` 的描述符不跟随链接地打开；
+    打不开的（不存在的除外：链接、不是目录、关闭的）列为留下并附原因，不当作没有。
     删不掉的逐条说出“没有删除”与原因、退出 1，不报“已删除”（#373 评审，ADR 0007）；重跑会再删一次留下的。
   - 结果：没有可回滚、没有可重置的（`nothing_to_roll_back`、`nothing_to_reset`）照实说、退出 0；中断的生效（`recovery_pending`）不在这里恢复，说明先启动一次 `andromedad`、什么都不改
     （`andromedad` 第 8 步恢复不了的日志在这里也是死路：要等 T08 给出不靠守护进程的恢复）；其余拒绝说出 T08 的错误码。

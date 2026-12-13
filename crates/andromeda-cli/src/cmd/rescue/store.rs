@@ -279,10 +279,13 @@ fn step_as_owner(
     Ok((outcome, safe_mode))
 }
 
-/// The directories on the way to `tracked` (relative to `lisa_home`): the
-/// kernel account's, where T08 can have moved something aside.
+/// The directories on the way to `tracked` (relative to `lisa_home`), and
+/// `skills/` and `plugins/`, which `clear_untracked_lisa` keeps as
+/// directories even when nothing in them is tracked: the kernel account's,
+/// where T08 can have moved something aside.
 fn ways_to(tracked: &[PathBuf], lisa_home: &Path) -> Vec<PathBuf> {
-    let mut dirs = std::collections::BTreeSet::new();
+    let mut dirs: std::collections::BTreeSet<PathBuf> =
+        ["skills", "plugins"].iter().map(PathBuf::from).collect();
     for path in tracked {
         let path = path.strip_prefix(lisa_home).unwrap_or(path);
         for dir in path.ancestors().skip(1) {
@@ -385,6 +388,37 @@ fn settle_drift(
                         "restored": reverted.restored,
                         "metadata_only": reverted.metadata_only,
                         "reason": reverted.reason,
+                    }),
+                },
+            )
+            .map_err(|error| {
+                failed(
+                    output,
+                    exit::RUNTIME,
+                    RescueMsg::DriftNotRecorded {
+                        error: sanitize_line(&error),
+                    },
+                )
+            })?;
+        }
+        // A path that could not be put back is recorded too (T08 §4.9,
+        // #373 re-review): `restored: false` and why.
+        for (path, error) in &reverts.failed {
+            append(
+                lock,
+                Record {
+                    kind: "drift.reverted",
+                    summary: format!(
+                        "{path} could not be put back to generation {current} (rescue)"
+                    ),
+                    generation: current,
+                    change: None,
+                    data: json!({
+                        "generation": current,
+                        "path": path,
+                        "restored": false,
+                        "error": error.to_string(),
+                        "code": error.code(),
                     }),
                 },
             )
