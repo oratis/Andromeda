@@ -1105,6 +1105,10 @@ fn every_child_is_reaped_with_wait_any() {
         let tmp = tempfile::tempdir().unwrap();
         let mut c = cfg(false, tmp.path().join("s"));
         c.reap_orphans = true;
+        // A long backoff: the stop (polled every 10 ms) must land before a
+        // third start, or that start is ended by the stop and init exits
+        // 143, not 1 (macOS CI, #319: 10 ms and 20 ms raced the poll).
+        c.backoff_unit = Duration::from_millis(500);
         // The daemon leaves an orphan behind, which ends at once, and
         // exits 1 later: every orphan has ended while init runs. (One
         // still running when init stops is not reaped by it: as PID 1,
@@ -1417,11 +1421,13 @@ fn the_launcher_protocol_accepts_only_this_start_as_the_kernel_account() {
     // stand-in records the environment it was started with and the
     // descriptors it holds: `ls` exec'd in a subshell, so no descriptor sh
     // keeps for itself (the script, a saved stdout) shows up, only ls's own
-    // directory under /proc.
+    // directory under /proc. It removes its spec (copied to `seen.json`)
+    // before it reports `applied`, as the helper does: removing it after
+    // raced the listing below once `run` had returned (#307's CI).
     let ok = script(&format!(
         "tr '\\0' '\\n' < /proc/$$/environ > \"{d}/env.txt\"\n\
          (exec ls -l /proc/self/fd > \"{d}/fds.txt\")\n\
-         {}\nrm -f \"{d}/$id.spec.json\"\nexec sleep 30",
+         rm -f \"{d}/$id.spec.json\"\n{}\nexec sleep 30",
         write_line(&applied(|_| {})),
         d = dir.display()
     ));

@@ -76,7 +76,7 @@ fn mcp_serve_speaks_json_rpc_on_stdout_and_ends_with_stdin() {
             "andromeda_change_preview",
             "andromeda_change_apply",
             "andromeda_change_status",
-            "andromeda_change_withdraw",
+            "andromeda_change_retract",
             "andromeda_generation_list",
             "andromeda_generation_diff",
             "andromeda_rollback_request",

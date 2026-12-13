@@ -10,11 +10,11 @@ This touches the trust kernel, which cannot be changed through conversation. Exp
 [andromeda:invalid_change] validation found 1 error
 Validation failed: {"findings":[{"code":"embedded_secret","message":"the file holds what looks like an API key","path":"tools/x/tool.toml","severity":"error"}]}. Fix the files and propose again.
 
-=== andromeda_change_withdraw: forbidden (isError: true)
+=== andromeda_change_retract: forbidden (isError: true)
 [andromeda:forbidden] only the proposing session may withdraw it
 Andromeda refused this tool for the harness. Do not retry; tell the user.
 
-=== andromeda_change_withdraw: revision_conflict (isError: true)
+=== andromeda_change_retract: revision_conflict (isError: true)
 [andromeda:revision_conflict] the change is applied already
 This is no longer possible in its current state (the change is applied already). Do not retry; check its state and tell the user.
 
@@ -240,7 +240,7 @@ add repo_digest
 <<<END-EXTERNAL-CONTENT id=<id2>>>>
 
 
-=== andromeda_change_withdraw: ok (isError: false)
+=== andromeda_change_retract: ok (isError: false)
 andromeda: the withdrawn change
 {
   "base_generation": 17,
@@ -277,11 +277,11 @@ andromeda: the withdrawn change
   }
 }
 
-<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_withdraw/rationale">>>
+<<<EXTERNAL-CONTENT id=<id1> source="andromeda:andromeda_change_retract/rationale">>>
 the user asked
 <<<END-EXTERNAL-CONTENT id=<id1>>>>
 
-<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_change_withdraw/title">>>
+<<<EXTERNAL-CONTENT id=<id2> source="andromeda:andromeda_change_retract/title">>>
 add repo_digest
 <<<END-EXTERNAL-CONTENT id=<id2>>>>
 
