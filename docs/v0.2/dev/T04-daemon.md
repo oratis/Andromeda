@@ -794,6 +794,7 @@ requests = 20
     - 结果分类：助手不可达、派生因紧急停止被拦（`blocked`）、助手报 E2BIG（T11 §4.3）算跳过；其他拒绝与失败算失败。
   - **状态**：每个日程最后一次的结果（`ran`、`killed`、`stopped`、`skipped`、`failed`、`missed`，附到期时间、开始时间、退出码、原因、会话）存 `kernel/scheduler/state.json`（0600，目录 0700，整体替换）。
     写文件与 fsync 在 `spawn_blocking` 里做，不在运行时线程上、也不持 std 的锁；一把 tokio 锁让写入依次进行，每次写的是轮到它时的状态，所以后写的不会比先写的旧（#325 复审 NOTE）。
+    这把锁随写入走（`write_alone`），不随等待它的 future：重载中止等待中的任务、关闭放弃的运行，即使正在写记录，写入也独自写完，下一次写入等它结束，两次写入不会同时写 `.state.json.tmp`（`tests/scheduler.rs` 的 `an_aborted_record_still_writes_alone`）。
     只记最近一次的到期时间：与它相同的到期时间不再跑（重启、或时钟回拨不超过一个间隔时），但时钟回拨超过一个间隔时，更早的到期时间可能再跑一次（#325 复审 NOTE；已知限制）。
     文件读不了时从空开始。`Scheduler::status()` 给出每个日程的下次时间、在跑的数目与最后一次的结果，供以后的端点用。结束的运行任务在下一次派生时以 `try_join_next` 回收，不留到关闭。
   - **关闭**：`serve` 在停止接受连接之后调用 `Scheduler::stop(SCHEDULER_SHUTDOWN)`，与请求的 5 秒宽限同时进行（§4.3 的时间预算）：不再触发；在跑的运行被杀掉，令牌撤销，会话关闭。

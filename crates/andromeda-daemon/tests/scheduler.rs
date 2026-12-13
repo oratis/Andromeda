@@ -1445,3 +1445,31 @@ async fn no_schedule_runs_without_step_13s_supervisor() {
     assert!(kernel.scheduler.is_none(), "step 14 ran without step 13");
     kernel.stop("test").await;
 }
+
+/// A record's write keeps its turn when the task awaiting it is aborted
+/// (a reload aborts the waiting tasks, which record `missed` and
+/// `skipped`): the next write waits until the first is done, so the two
+/// never write the state file at once.
+#[tokio::test]
+async fn an_aborted_record_still_writes_alone() {
+    use andromeda_daemon::scheduler::write_alone;
+    let writes = Arc::new(tokio::sync::Mutex::new(()));
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (started, mut writing) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let turn = Arc::clone(&writes).lock_owned().await;
+    let task = tokio::spawn(write_alone(turn, move || {
+        let _ = started.send(());
+        let _ = wait.recv();
+    }));
+    writing.recv().await.expect("the write started");
+    task.abort();
+    let _ = task.await;
+    assert!(
+        writes.try_lock().is_err(),
+        "the aborted write still holds the turn"
+    );
+    release.send(()).unwrap();
+    let _next = tokio::time::timeout(Duration::from_secs(5), writes.lock())
+        .await
+        .expect("the turn comes back once the write is done");
+}

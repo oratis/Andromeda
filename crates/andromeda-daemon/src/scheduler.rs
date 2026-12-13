@@ -698,6 +698,25 @@ fn is_e2big(error: &str) -> bool {
             .contains("argument list too long")
 }
 
+/// `write` on a blocking thread, holding `turn` until it is done. The turn
+/// goes with the write, not with the future awaiting it: a task aborted
+/// while its record is being written (a reload's waiting tasks, T04-11;
+/// the runs a shutdown abandons) leaves the write to finish alone, and
+/// the next waits for it, so two never write `.state.json.tmp` at once.
+///
+/// # Errors
+/// The blocking task panicked.
+pub async fn write_alone<T: Send + 'static>(
+    turn: tokio::sync::OwnedMutexGuard<()>,
+    write: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        write()
+    })
+    .await
+}
+
 /// What `GET` of a schedule would show.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScheduleStatus {
@@ -718,8 +737,9 @@ pub struct Scheduler {
     state: Mutex<State>,
     /// One write of the state file at a time, off the runtime's threads;
     /// each writes the state as it is when its turn comes, so a later
-    /// write never carries less than an earlier one.
-    writes: tokio::sync::Mutex<()>,
+    /// write never carries less than an earlier one. The turn goes with
+    /// the write ([`write_alone`]).
+    writes: Arc<tokio::sync::Mutex<()>>,
     next: Mutex<BTreeMap<String, DateTime<Utc>>>,
     running: Mutex<BTreeMap<String, usize>>,
     shutdown: watch::Sender<bool>,
@@ -744,7 +764,7 @@ impl Scheduler {
             loaded: Mutex::new(Loaded::default()),
             state_path,
             state: Mutex::new(state),
-            writes: tokio::sync::Mutex::new(()),
+            writes: Arc::new(tokio::sync::Mutex::new(())),
             next: Mutex::new(BTreeMap::new()),
             running: Mutex::new(BTreeMap::new()),
             shutdown: watch::channel(false).0,
@@ -924,10 +944,10 @@ impl Scheduler {
         lock(&self.state).schedules.insert(name.to_owned(), last);
         // The file is written and synced on a blocking thread, never under
         // the std lock (#325 review NOTE).
-        let _turn = self.writes.lock().await;
+        let turn = Arc::clone(&self.writes).lock_owned().await;
         let state = lock(&self.state).clone();
         let path = self.state_path.clone();
-        match tokio::task::spawn_blocking(move || save_state(&path, &state)).await {
+        match write_alone(turn, move || save_state(&path, &state)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, "the scheduler's state could not be written"),
             Err(error) => tracing::warn!(%error, "the scheduler's state was not written"),
