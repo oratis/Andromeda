@@ -57,6 +57,12 @@ SANDBOX = {"mode": "workspace-write", "allowNetwork": True}
 UNREGISTERED = {"task"}
 
 
+# The tool-map kinds whose translation reads `field` from the input.
+FIELD_KINDS = {"read_file", "inspect", "write_file", "apply_patch", "network_url"}
+# What the gate reads of a `bash` call: the command, and its timeout in ms.
+BASH_FIELDS = ["command", "timeout_ms"]
+
+
 def run_probe(node, lisa):
     done = subprocess.run([node, str(HERE / "probe.mjs"), str(lisa)],
                           capture_output=True, text=True, check=False)
@@ -97,6 +103,29 @@ def main():
         failures.append(f"LISA no longer adds a tool named {name!r} outside its registry")
     for name in sorted(rows - tools - (UNREGISTERED & unregistered)):
         failures.append(f"tool-map.toml has a row for {name!r}, which LISA no longer has")
+    # The input key the gate reads for each row (gate/translate.rs's
+    # `from_row`: `field`, or `path` for the file kinds) must be one LISA's
+    # schema names, or the gate refuses every real call.
+    fields = probe["input_fields"]
+    for row in tool_map["tool"]:
+        if row["translate"] == "bash":
+            read = BASH_FIELDS
+        elif row["translate"] in FIELD_KINDS:
+            read = [row.get("field", "path")]
+        else:
+            continue
+        for name in row["names"]:
+            for field in read:
+                if name in fields and field not in fields[name]:
+                    failures.append(f"tool-map.toml reads input.{field} of {name!r}; LISA's schema "
+                                    f"has {fields[name]}")
+    patch_case = json.loads((HERE / "apply-patch-input.json").read_text())
+    patch = probe["apply_patch"]
+    for problem in patch["problems"]:
+        failures.append(f"apply-patch-input.json is not LISA's apply_patch input: {problem}")
+    if {"category": patch["category"], "targets": patch["targets"]} != patch_case["warden"]:
+        failures.append(f"LISA classifies apply-patch-input.json as {patch['category']} on "
+                        f"{patch['targets']}, the file says {patch_case['warden']}")
     expected = json.loads((HERE / "bwrap.json").read_text())
     if args.update_snapshot:
         (HERE / "bwrap.json").write_text(json.dumps(probe["bwrap"], indent=2) + "\n")

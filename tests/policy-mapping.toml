@@ -221,7 +221,7 @@ expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l1_san
 id = "delete_workspace_file"
 warden = "delete"
 tool = "apply_patch"
-input = { patch = "*** Begin Patch\n*** Delete File: old.rs\n*** End Patch\n" }
+input = { patches = [{ path = "old.rs", action = "delete" }] }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "delete_file", path = "/workspace/app/old.rs" }]
 expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }
@@ -231,7 +231,7 @@ expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1
 id = "patch_adding_and_deleting_is_delete"
 warden = "delete"
 tool = "apply_patch"
-input = { patch = "*** Begin Patch\n*** Add File: new.rs\n+fn main() {}\n*** Delete File: old.rs\n*** End Patch\n" }
+input = { patches = [{ path = "new.rs", action = "create", content = "fn main() {}\n" }, { path = "old.rs", action = "delete" }] }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "write_file", path = "/workspace/app/new.rs" }, { kind = "delete_file", path = "/workspace/app/old.rs" }]
 expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }

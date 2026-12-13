@@ -517,7 +517,7 @@ Warden 类别取自 `src/warden/classify.ts:68-1223`。
 | `soul_patch`、`soul_journal`、`soul_feel`、`soul_object`、`desire_progress_log`、`desire_revise`、`desire_close`、`set_mood`、`room_decorate`、`kb_add`、`kb_write`、`task_cancel`、`speak` | `Reason` | self | — | — | |
 | `memory_search`、`soul_read`、`soul_history`、`soul_diff`、`kb_search`、`kb_read`、`kb_list`、`kb_links`、`task_list`、`list_agents`、`advise_now`、`provenance` | `Reason` | read | — | — | 无路径的读类工具 |
 | `social_compose`、`task_create`、`task_update`、`watch_create` | `Reason` | draft | — | — | |
-| `transcribe` | `ReadFile{path}` | read | `file` | — | 未注册 |
+| `transcribe` | `ReadFile{audio_path}` | read | `file` | — | 未注册 |
 | `mcp__andromeda__*` | 见 T09 §4.5 | write（未知工具） | — | ✔ | |
 | `mcp__<其他>__<t>` | `ExternalCall{service:"mcp.<server>", operation: Warden 对该工具的类别}` | 由名称推断（`classify.ts:842-891`） | `third_party_mcp` | ✔ | |
 | 未知工具 | `ExternalCall{service:"lisa.<工具名>", operation: Warden 对该名称的类别}` | 由名称推断，推断不出为 write | `unknown` | 视档位 | 升级检查（§6）要求每个内置工具在本表有行 |
@@ -529,9 +529,11 @@ M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12
 可选的 `field`/`host`/`port`/`program`、`warden`、`taint`、`hook`、`m1`；表编进 `andromeda` 二进制，`gate translate --tool T --input J --cwd C` 打印翻译结果。
 补充的实现规则：输入里的路径相对钩子的**物理** cwd 解析，逐个分量处理：已存在的分量先解析符号链接，之后的 `..` 取其真实父目录；尚不存在的分量按原文追加，其后的 `..` 只去掉它；
 悬空的符号链接拒绝；最后才折叠工作区别名（`hook::physical` 再 `hook::fold`），不做先于链接解析的词法 `..` 折叠，策略看到的是写入真正到达的路径（T11-7 评审后修正）。路径超过 4096 字节拒绝；以 `~` 开头的路径拒绝；
-路径字段不是字符串、URL 不是 http(s)、补丁里没有文件头等一律本地拒绝（`invalid_tool_input`），不做猜测；`bash` 的超时读输入的 `timeout`（毫秒，字段名**待核实**）；
-`apply_patch` 按 `*** Add File:`、`*** Update File:`、`*** Delete File:`、`*** Move to:` 文件头取路径（LISA 实际接受的补丁格式**待核实**，T11-14）；
-`Update File` 后接 `Move to` 生成 `MoveFile`（源、目标）；以 `***` 开头却不是已知文件头的行、缩进的文件头都拒绝。URL 只接受 RFC 3986 的字符（WHATWG 解析会把 `\` 当 `/`、丢掉制表符与换行）。
+路径字段不是字符串、URL 不是 http(s)、补丁不是 `{path, action}` 的列表等一律本地拒绝（`invalid_tool_input`），不做猜测；`bash` 的超时读输入的 `timeout_ms`（LISA 的 schema 是 `command`、`timeout_ms`，升级检查核对）；
+`apply_patch` 读 LISA 自己的输入 `{"patches": [{path, action, content?, edits?}]}`（`src/tools/apply_patch.ts`），每个 patch 一个动作：`create`、`update` → `WriteFile`，`delete` → `DeleteFile`，相对路径按工作目录解析；
+缺 `patches`、空列表、某项没有字符串 `path`、`action` 不是这三个之一（LISA 会跳过）都拒绝。此前 gate 读的是 `input.patch` 里的 `*** Add File:` 文本格式，LISA 从不发它，于是每次真实的 `apply_patch` 都被拒绝（失败关闭，但 LISA 的主要编辑工具用不了；协调方 2026-12-13 列为 v0.2.0 阻断项）。
+升级检查（§6）现在核对 `tool-map.toml` 每行读的输入键（`field`，文件类缺省 `path`）确实在 LISA 该工具的 `inputSchema` 里，这样的错位会直接失败；同一检查找出 `transcribe` 读的是 `audio_path` 而不是 `path`，已改。
+[`apply-patch-input.json`](../../../integrations/lisa/conformance/upgrade/apply-patch-input.json) 是一份 LISA 形状的输入：升级检查按 LISA 的 schema 核对它、用 LISA 的分类器分类（`delete`，四个目标），gate 的测试翻译同一份输入、逐个比对动作。URL 只接受 RFC 3986 的字符（WHATWG 解析会把 `\` 当 `/`、丢掉制表符与换行）。
 简单命令的 `argv[0]` 含 `/` 却不是绝对路径（`./gradlew`、`bin/rails`）时不算简单命令，经 `/bin/bash -lc` 执行（T01 只接受裸名或绝对路径）。
 M1 拒绝的原生 spawn 工具在表里写 `execute_program`（程序名为 `git`、`gh`、`npm` 或占位 `lisa-native-spawn`）：在 M1 里 `pre` 在翻译前就拒绝它们，这些行描述的是 L2 落地、`m1` 改为允许之后的翻译；
 `scheduled_dispatch` 的 `list` 不派生进程，按 `Reason` 放行，只有 `add`/`remove` 在 M1 拒绝；
