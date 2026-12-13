@@ -68,7 +68,10 @@ CLI 与 TUI 的布局和按键（[T10](./T10-cli-console.md)）；宿主应用�
 | `session` | 放行这一次，并在放行落盘后把 `offered_grants` 签成 `source = Approval` 的授权追加进本会话信封（T04 §4.8），之后同一资源上的调用不再因为“没有授权”而询问 | 同时满足：`kind = call`；`offered_grants` 非空；会话**没有**污点 |
 
 另有一种“本会话确认一次”的效果，与范围无关：若询问的原因是 `confirmation = once_per_session` 的授权或确认规则（例如 `mode_ask_mutating`、出厂示例 `git_hooks`），
-批准任一范围后，T02 把这些授权记入 `confirmed_grants`，本会话内同一授权下的同类调用不再询问。界面据 `details.confirms_session_grants` 提示这一点。
+批准任一范围后，T02 把这次需要的键记入本会话的已确认集合，本会话内**同类调用**不再询问。“同类调用”指 **(来源, 动作种类, 目标)** 相同（T02 §9 第 12 条）：
+来源是使需要成为 `once_per_session` 的授权或规则（几个都适用时都要有）；目标是解析后的程序路径、规范化的路径、移动的两端、小写主机加端口、`管理器 操作 名称`（每个包）。
+所以确认一次 `.git/hooks` 下的写入只覆盖那个文件，不覆盖工作区里的其他写入。界面据 `details.confirms_for_session`（人能读懂的说法的列表，
+例如 `"program /usr/bin/cargo (rule mode_ask_mutating)"`，只会再询问的为空）告诉人之后哪些不再询问。
 
 污点会话只提供 `once`：一个读过网页的会话拿到的会话级授权，正是提示注入想要的东西。T02 的 `taint_floor` 在不少情况下本来也会把它压回逐次确认。
 
@@ -268,7 +271,7 @@ andromeda: 已阻断 bash —— 待确认事项 0b6f2c1e 被操作员拒绝。�
     "reasons": [{"code":"needs_confirmation","message":"出网目标 github.com:443 不在白名单内"}],
     "taint_sources": [{"kind":"web","reference":"https://example.com/post","call":"…","at":"2026-12-03T15:01:12Z"}],
     "taint_dropped": 0,
-    "session_origin": {"origin":"interactive"}, "envelope_mode": "auto", "confirms_session_grants": false,
+    "session_origin": {"origin":"interactive"}, "envelope_mode": "auto", "confirms_for_session": [],
     "ask_stats": {"window_seconds": 3600, "asked": 3, "denied": 1}},
   "challenge": null
 }}
@@ -290,6 +293,7 @@ files, effects, warnings, why, taint_sources, ask_stats}`，其中 `files`、`ef
 | `consumed_at` | 批准被一次放行用掉的时间；用掉之后永不再当作 `approved` 交给 T02 |
 | `cancel_cause` | `session_closed`、`change_withdrawn`、`change_superseded`、`change_rejected`（提交中途崩溃留下的变更被拒，T08 §4.6）、`replaced`、`generation_changed`、`posture_changed`、`abandoned`（`POST …/cancel`：等待它的一方放弃了，例如 `gate pre` 超时，T04-10 第二部分） |
 | `challenge` | 启用签名批准时为 `{"nonce":"…","expires_at_ms":…}`，否则 `null` |
+| `details.reasons` | T02 的原因码与说明，按顺序。只因同一会话的另一项批准追加授权、重签了信封而过时时，`approval_stale` 的说明是常量 `andromeda_runtime::sessions::GRANTS_CHANGED`，它是稳定的：`gate pre`（T11）按它精确匹配，改它是契约变更 |
 | `details.taint_dropped` | 会话没有保留的污点来源个数：会话最多保留 64 个来源（T01 `TaintState`），之后的只计数、不保留，而被丢掉的恰是最新的。非零时界面在来源列表后注明“另有 N 个没有保留”，不能让审批人以为列表是全的（#298 评审，ADR 0007） |
 
 `details` 全部由内核从类型化数据生成；harness 能影响的只有 `summary`、`title`、`rationale` 三个标注为不可信的字段。
@@ -586,7 +590,7 @@ FreeBSD 上 `LOCAL_PEERCRED` 能否给出 PID、以及等价的祖先与控制�
    窗口很短，只在同一会话里有事项未决或批准未用、又有一项按会话批准（或欠着的授权补上）时出现；失败是安全的，结果是多问一次，从不多放行。
    条件：
    - 重新询问的事项说明原因：调用没变、信封其间只因追加授权而重签时，`approval_stale` 的说明是“another approval in this session changed the session's grants”，
-     判定与新事项的 `details.reasons`（§5.1）都带它（T03-16 已实现）；
+     判定与新事项的 `details.reasons`（§5.1）都带它（T03-16 已实现）；这句说明即 `andromeda_runtime::sessions::GRANTS_CHANGED`，是稳定的，`gate pre` 按它精确匹配；
    - 这样重登的 `gate pre` 不计入它的重登额度（§4.1，T11；Track C 跟进）。
    **v0.2 之后的后续**：重签只追加了 `source = Approval` 的授权时，把该会话待定与已批准未用的事项重新绑定到新信封（re-bind），而不是取消重问；
    另一个选项是摘要不再绑定信封 ID，只绑定与本次调用相关的授权（bind only the call-relevant grants）。

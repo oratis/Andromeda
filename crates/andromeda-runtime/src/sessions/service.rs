@@ -174,9 +174,14 @@ pub struct CreateSession {
 /// still counts as work in flight for the idle close.
 pub const EXEC_OUTCOME_GRACE_SECONDS: i64 = 60;
 
-/// What `approval_stale` says when another approval's grants for the
-/// session, not the call, made the approval stale (T03 §4.9.2).
-const GRANTS_CHANGED: &str = "another approval in this session changed the session's grants";
+/// The `message` of the `approval_stale` reason when only an
+/// `approval_grants` re-issue (another approval's grants for the session),
+/// not the call, made the approval stale (T03 §4.9.2, F04 §5.1).
+///
+/// It is stable: `gate pre` (T11) matches it exactly, so that such a
+/// re-stage does not count against its budget. Changing it is a contract
+/// change.
+pub const GRANTS_CHANGED: &str = "another approval in this session changed the session's grants";
 
 /// [`SessionService::judge_change`]'s answer.
 #[derive(Debug, Clone)]
@@ -2779,10 +2784,20 @@ impl SessionService {
             "generation": snap.generation,
             "posture_digest": snap.posture_digest,
         });
+        // A rule's confirmations stay while the rule does (T02
+        // `kept_confirm_rules`). Within a generation the rules are the same;
+        // across one the old rules are gone by the next call, so only the
+        // mode's keys stay and a `[[confirm]]` rule asks again (T03 §4.9.3).
+        let kept_rules = if old.generation == snap.generation {
+            andromeda_policy::kept_confirm_rules(&snap.rules, &snap.rules)
+        } else {
+            vec![andromeda_policy::session_confirm::MODE_RULE.to_owned()]
+        };
         let rec = SessionRec::Resigned(Box::new(ResignedRec {
             reason,
             envelope: issued.envelope,
             usage_carry: vec![],
+            kept_rules,
             audit_seq: 0,
         }));
         self.append(state, event, rec, Durability::Sync, now)
@@ -2913,7 +2928,7 @@ impl SessionService {
             taint: &state.taint,
             session_usage,
             grant_usage,
-            confirmed_grants: &state.confirmed,
+            confirmed: &state.confirmed,
             approval,
             // T08's capability store and T06's program resolver are not
             // wired yet: a harness change is refused (classification
@@ -3048,7 +3063,7 @@ impl SessionService {
                 .reasons
                 .iter()
                 .any(|r| r.code == ReasonCode::Approved.as_str());
-        let details = Self::call_details(&snap.rules, state, &req, &ectx, &verdict);
+        let details = Self::call_details(state, &verdict);
         // Approved for the rest of the session: the resources the person
         // saw offered, as the kernel computes them for this very digest.
         let session_grants = match prior_approval.zip(facts.as_ref()) {
@@ -3392,6 +3407,11 @@ impl SessionService {
                 risk: verdict.risk,
                 tainted,
                 ttl_seconds: self.inner.cfg.call_approval_ttl_seconds,
+                confirms: verdict
+                    .confirms
+                    .iter()
+                    .map(andromeda_policy::ConfirmKey::describe)
+                    .collect(),
                 details,
             })
             .await
@@ -3400,36 +3420,18 @@ impl SessionService {
     }
 
     /// The kernel's account a person reads for an `Ask` (F04 §5.1
-    /// `details`). Whether approving confirms `once_per_session` grants is
-    /// what T02 would add to the session's confirmed set once this exact
-    /// approval is used.
-    fn call_details(
-        rules: &andromeda_policy::RuleSet,
-        state: &SessionState,
-        req: &CallRequest,
-        ectx: &EvalContext<'_>,
-        verdict: &Verdict,
-    ) -> Option<CallDetails> {
-        let (Effect::Ask, Some((_, digest))) = (verdict.effect, &verdict.approval) else {
+    /// `details`). What approving confirms for the session is not here:
+    /// it is `ApprovalRequest.confirms`, T02's own keys (F04 §3.3).
+    fn call_details(state: &SessionState, verdict: &Verdict) -> Option<CallDetails> {
+        if verdict.effect != Effect::Ask || verdict.approval.is_none() {
             return None;
-        };
-        let approved = ApprovalFacts {
-            id: andromeda_core::ApprovalId::new(),
-            digest: digest.clone(),
-            status: ApprovalStatus::Approved,
-        };
-        let mut then = *ectx;
-        then.approval = Some(&approved);
-        let confirms_session_grants = !evaluate(rules, &state.envelope, req, &then)
-            .newly_confirmed
-            .is_empty();
+        }
         Some(CallDetails {
             reasons: verdict.reasons.clone(),
             taint_sources: state.taint.sources().to_vec(),
             taint_dropped: state.taint.dropped(),
             session_origin: state.envelope.origin.clone(),
             envelope_mode: state.envelope.mode,
-            confirms_session_grants,
         })
     }
 

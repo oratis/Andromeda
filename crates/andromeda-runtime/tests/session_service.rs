@@ -1129,6 +1129,77 @@ async fn an_allowed_call_replays_without_writing_and_conflicts_when_changed() {
     k.stop().await;
 }
 
+/// T02 §9 item 12: in `ask_mutating` mode the approval request names, in
+/// a person's words, what approving confirms for the session; afterwards
+/// that write passes without asking (the session records the key) and any
+/// other write still asks.
+#[tokio::test]
+async fn a_session_confirmation_covers_the_confirmed_write_only() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = full(
+        &k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: Some(andromeda_core::PermissionMode::AskMutating),
+                    client_ref: None,
+                },
+                now(),
+            )
+            .await
+            .unwrap()
+            .view,
+    )
+    .id;
+    let write = |path: &str| json!([{"kind":"write_file","path":path}]);
+    let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, now());
+    let call = CallId::new();
+    let first = ask(request(call, write("/workspace/a"))).await.unwrap();
+    assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
+    let asked = k.approvals.asked.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(
+        asked.confirms,
+        ["write file /workspace/a (rule mode_ask_mutating)"]
+    );
+    k.approvals
+        .decide(first.approval.unwrap(), ApprovalStatus::Approved);
+    assert_eq!(
+        ask(request(call, write("/workspace/a")))
+            .await
+            .unwrap()
+            .effect,
+        Effect::Allow
+    );
+    let again = ask(request(CallId::new(), write("/workspace/a")))
+        .await
+        .unwrap();
+    assert_eq!(
+        (again.effect, codes(&again)),
+        (Effect::Allow, vec!["confirmed_this_session".to_owned()])
+    );
+    let elsewhere = ask(request(CallId::new(), write("/workspace/b")))
+        .await
+        .unwrap();
+    assert_eq!(elsewhere.effect, Effect::Ask);
+    // The key survives a restart: it is in the session log.
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let again = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(CallId::new(), write("/workspace/a")),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.effect, Effect::Allow, "{:?}", again.reasons);
+    k.stop().await;
+}
+
 /// An `Ask` keeps its pending approval while the call is unchanged; once a
 /// person approves, the same call is allowed and the approval is used up.
 /// A changed call needs a new approval; a denied one is refused.
@@ -4249,10 +4320,10 @@ async fn a_corrupt_closed_session_taints_its_link_and_keeps_the_lineage() {
 
 /// T04-10 part 2b (F04 §5.1 `details`): an asked call carries the kernel's
 /// account, typed: T02's reasons with their texts, the session's taint
-/// sources, its origin and its envelope's mode. Approving confirms the
-/// session's `once_per_session` grants exactly when T02 would add them to
-/// the confirmed set once this approval is used: egress under a personal
-/// posture's template, never a call no such grant covers.
+/// sources, its origin and its envelope's mode. What approving confirms
+/// for the session is T02's list of keys (`confirms`, F04 §3.3), not a
+/// flag: the github.com egress key under a personal posture's template,
+/// nothing for a call no `once_per_session` grant or rule covers.
 #[tokio::test]
 async fn an_asked_call_carries_the_kernels_account() {
     // Disposable: the egress grant asks `always`.
@@ -4279,12 +4350,13 @@ async fn an_asked_call_carries_the_kernels_account() {
         .await
         .unwrap();
     assert_eq!(asked.effect, Effect::Ask);
-    let details = k.approvals.asked.lock().unwrap()[0].1.details.clone();
+    let sent = k.approvals.asked.lock().unwrap()[0].1.clone();
+    let details = sent.details;
     assert_eq!(details.reasons, asked.reasons);
     assert_eq!(details.taint_sources.len(), 1);
     assert_eq!(details.taint_sources[0].reference, "https://a.test/");
     assert_eq!(details.session_origin, SessionOrigin::Interactive);
-    assert!(!details.confirms_session_grants);
+    assert_eq!(sent.confirms, Vec::<String>::new());
     k.stop().await;
 
     // Personal: the template's egress grants (github.com is one) confirm
@@ -4306,8 +4378,14 @@ async fn an_asked_call_carries_the_kernels_account() {
         .await
         .unwrap();
     assert_eq!(asked.effect, Effect::Ask, "{:?}", asked.reasons);
-    let details = k.approvals.asked.lock().unwrap()[0].1.details.clone();
-    assert!(details.confirms_session_grants, "{details:?}");
+    let sent = k.approvals.asked.lock().unwrap()[0].1.clone();
+    let details = sent.details;
+    assert_eq!(sent.confirms.len(), 1, "{:?}", sent.confirms);
+    assert!(
+        sent.confirms[0].starts_with("host github.com:443 (grant "),
+        "{:?}",
+        sent.confirms
+    );
     assert_eq!(
         details.envelope_mode,
         andromeda_core::PermissionMode::AskMutating
@@ -4493,6 +4571,87 @@ async fn a_new_generation_or_posture_reissues_the_envelope() {
     assert_eq!(audit.len(), 2);
     assert_eq!(audit[1]["data"]["reason"], "posture");
     assert!(k.view(id).await.envelope_current);
+    k.stop().await;
+}
+
+/// T03-8 with #254 (T03 §4.9.3): a re-issue keeps a `[[confirm]]` rule's
+/// confirmation only while the rule is known to be the same. Within a
+/// generation (a posture change) the rules are the same and the key stays;
+/// across generations the old rules are gone, so only the mode's keys stay
+/// and the rule asks again. `resigned` names the rules it kept.
+#[tokio::test]
+async fn a_reissue_keeps_a_rule_confirmation_only_within_a_generation() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let hooks = rules_edited(|name, text| {
+        if name != "50-confirm.toml" {
+            return text;
+        }
+        text + "\n[[confirm]]\nid = \"git_hooks\"\nactions = [\"write_file\"]\n\
+                policy = \"once_per_session\"\npath_roots = [\"/workspace/.git/hooks\"]\n"
+    });
+    k.ctx.change(|s| s.rules = Arc::new(hooks.clone()));
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let write = || json!([{"kind":"write_file","path":"/workspace/.git/hooks/pre-commit"}]);
+    let ask = |r: CallRequest| k.svc.authorize(Principal::Harness, id, r, now());
+    let call = CallId::new();
+    let first = ask(request(call, write())).await.unwrap();
+    assert_eq!(first.effect, Effect::Ask, "{:?}", first.reasons);
+    assert_eq!(
+        k.approvals.asked.lock().unwrap().last().unwrap().1.confirms,
+        ["write file /workspace/.git/hooks/pre-commit (rule git_hooks)"]
+    );
+    k.approvals
+        .decide(first.approval.unwrap(), ApprovalStatus::Approved);
+    assert_eq!(
+        ask(request(call, write())).await.unwrap().effect,
+        Effect::Allow
+    );
+    let confirmed = |d: &andromeda_core::Decision| {
+        (d.effect, codes(d)) == (Effect::Allow, vec!["confirmed_this_session".to_owned()])
+    };
+    assert!(confirmed(
+        &ask(request(CallId::new(), write())).await.unwrap()
+    ));
+
+    // The same generation, another posture: re-issued, the rule's key stays.
+    k.ctx.change(|s| {
+        let mut p = serde_json::to_value(&*s.posture).unwrap();
+        p["cpu_limit_millis"] = json!(1000);
+        let p: Posture = serde_json::from_value(p).unwrap();
+        s.posture_digest = p.digest().unwrap();
+        s.posture = Arc::new(p);
+    });
+    let kept = ask(request(CallId::new(), write())).await.unwrap();
+    assert!(confirmed(&kept), "{:?}", kept.reasons);
+    // A new generation (the same rule text): re-issued, the rule asks again.
+    k.ctx.change(|s| s.generation = generation(2));
+    let again = ask(request(CallId::new(), write())).await.unwrap();
+    assert_eq!(again.effect, Effect::Ask, "{:?}", again.reasons);
+
+    let log = fs_read(&k.dirs.open_dir(id).join("events.jsonl"));
+    let kept: Vec<(String, serde_json::Value)> = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .map(|v| v["rec"].clone())
+        .filter(|v| v["type"] == "resigned")
+        .map(|v| {
+            (
+                v["reason"].as_str().unwrap().to_owned(),
+                v["kept_rules"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (
+                "posture".to_owned(),
+                json!(["mode_ask_mutating", "git_hooks"])
+            ),
+            ("generation".to_owned(), json!(["mode_ask_mutating"])),
+        ]
+    );
     k.stop().await;
 }
 
@@ -5257,8 +5416,9 @@ async fn a_session_approval_makes_the_sessions_other_approvals_stale() {
 }
 
 /// What `approval_stale` says when a session approval, not the call,
-/// made an approval stale (T03 §4.9.2).
-const GRANTS_CHANGED: &str = "another approval in this session changed the session's grants";
+/// made an approval stale (T03 §4.9.2): the exported, stable message that
+/// `gate pre` matches, so this test pins the same value.
+use andromeda_runtime::sessions::GRANTS_CHANGED;
 /// What it says otherwise (T02).
 const CALL_CHANGED: &str = "the call changed since it was approved";
 

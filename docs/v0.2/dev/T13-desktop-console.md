@@ -286,7 +286,7 @@ socat TCP-LISTEN:5900,bind=127.0.0.1,reuseaddr,fork \
 
 | 区域 | 实现 | 数据 | 可被对话修改 |
 |---|---|---|---|
-| 状态条 | 原生控件（GTK），Ring 0 | `viewer.sock`：`/v2/health`（紧急停止）、`/v2/posture`、`/v2/approvals`；每 2 秒轮询 | 否：恶意变更无法隐藏“有待确认事项”这一信号 |
+| 状态条 | 原生控件（GTK），Ring 0 | `viewer.sock`：`/v2/health`（紧急停止）、`/v2/posture`、`/v2/approvals`；每 2 秒轮询。`/v2/posture` 要等 T07 为 `viewer` 登记脱敏器才对它开放（00 §4.3；v0.2.0 是 403） | 否：恶意变更无法隐藏“有待确认事项”这一信号 |
 | LISA 视图 | WebView，持久化的独立网络会话 | `http://127.0.0.1:5757/` | 否 |
 | 面板栏 | WebView，临时网络会话，宽 320 px 可折叠 | `andromeda-panel://` | 是：面板来自 `harness/ui/panels/` |
 

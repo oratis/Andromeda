@@ -84,6 +84,7 @@ fn request(session: SessionId, call: CallId, args: &[&str], tainted: bool) -> Ap
         risk: Some(RiskLevel::L3ExternalSideEffect),
         tainted,
         ttl_seconds: 600,
+        confirms: vec![],
         details: serde_json::from_value::<CallDetailsJson>(serde_json::json!({
             "reasons": [{"code": "needs_confirmation", "message": "github.com:443 is not on the allowlist"}],
             "taint_sources": taint(tainted),
@@ -833,6 +834,39 @@ async fn a_revision_is_never_reused_after_a_failed_store() {
     assert_eq!(b.get(other).unwrap().rev, before.rev + 2);
 }
 
+/// F04 §3.3 (#254 with #238): what an approval also confirms for the rest
+/// of the session reaches the person, in words, as
+/// `details.confirms_for_session`.
+#[tokio::test]
+async fn the_item_names_what_it_confirms_for_the_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit = Arc::new(Audit::default());
+    let b = broker(tmp.path(), &audit).await;
+    let mut req = request(SessionId::new(), CallId::new(), &["push"], false);
+    req.confirms = vec![
+        "program /usr/bin/git (rule mode_ask_mutating)".into(),
+        "host github.com:443 (grant 7979a783)".into(),
+    ];
+    let want = req.confirms.clone();
+    let id = asked(b.request(req, now()).await.unwrap());
+    assert_eq!(
+        b.get(id).unwrap().details["confirms_for_session"],
+        serde_json::json!(want)
+    );
+    let plain = asked(
+        b.request(
+            request(SessionId::new(), CallId::new(), &["fetch"], false),
+            now(),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        b.get(plain).unwrap().details["confirms_for_session"],
+        serde_json::json!([])
+    );
+}
+
 /// Review minor 4 (#238): a call's item waits `[approvals]
 /// call_ttl_seconds` (60–3600), whatever the request says; an out-of-range
 /// value is refused, never a panic.
@@ -1097,7 +1131,6 @@ impl CallDetailsJson {
             taint_dropped: self.taint_dropped,
             session_origin: self.session_origin,
             envelope_mode: self.envelope_mode,
-            confirms_session_grants: false,
         }
     }
 }
@@ -1115,8 +1148,8 @@ fn taint(tainted: bool) -> serde_json::Value {
 }
 
 /// T04-10 part 2b (F04 §5.1, §7): an item's `details` is the kernel's
-/// account (reasons with their texts, taint sources, origin, mode, whether
-/// approving confirms session grants, the session's recent asks), and
+/// account (reasons with their texts, taint sources, origin, mode, what
+/// approving confirms for the session, the session's recent asks), and
 /// `approval.requested` says what was asked in the kernel's words, with
 /// the kinds of taint, never the harness's summary.
 #[tokio::test]
@@ -1145,7 +1178,8 @@ async fn an_item_carries_the_kernels_account() {
     );
     assert_eq!(d["session_origin"], json!({"origin": "interactive"}));
     assert_eq!(d["envelope_mode"], "auto");
-    assert_eq!(d["confirms_session_grants"], false);
+    assert_eq!(d["confirms_for_session"], json!([]));
+    assert!(d.get("confirms_session_grants").is_none(), "{d}");
     assert_eq!(
         d["ask_stats"],
         json!({"window_seconds": 3600, "asked": 1, "denied": 0})

@@ -24,6 +24,7 @@ pub mod listen;
 pub mod origin;
 #[cfg(unix)]
 pub mod peer;
+pub mod posture;
 pub mod reload;
 pub mod safe_mode;
 pub mod secrets;

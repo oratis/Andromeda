@@ -128,6 +128,10 @@ pub struct ApprovalRequest {
     pub risk: Option<RiskLevel>,
     pub tainted: bool,
     pub ttl_seconds: u64,
+    /// What approving this call confirms for the rest of the session, in a
+    /// person's words (F04 §3.3; T02 `ConfirmKey::describe`): empty when it
+    /// asks every time.
+    pub confirms: Vec<String>,
     /// The kernel's account of why (F04 §5.1 `details`).
     pub details: CallDetails,
 }
@@ -146,9 +150,6 @@ pub struct CallDetails {
     pub taint_dropped: u64,
     pub session_origin: andromeda_core::SessionOrigin,
     pub envelope_mode: andromeda_core::PermissionMode,
-    /// Approving also confirms the `once_per_session` grants that asked, for
-    /// the rest of the session (F04 §3.3).
-    pub confirms_session_grants: bool,
 }
 
 /// A boxed future, for the async methods of the ports.
