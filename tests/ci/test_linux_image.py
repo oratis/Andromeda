@@ -75,6 +75,12 @@ class ContainerfileTests(unittest.TestCase):
         self.stages = {m.group(1) for s in self.steps
                        if (m := re.match(r"FROM \S+ AS (\S+)$", s))}
 
+    def test_ld_so_preload_ships_empty_and_roots(self):
+        """T06-18: the apt channel binds an anchor read-only only if it exists,
+        and ld.so reads this one for every program (T12 §4.4)."""
+        os_cli = CONTAINERFILE.read_text().split("FROM debian-base AS os-cli", 1)[1].split("\nFROM ", 1)[0]
+        self.assertIn("install -m 0644 -o root -g root /dev/null /etc/ld.so.preload", os_cli)
+
     def test_every_base_image_is_pinned_by_digest(self):
         bases = [s.split()[1] for s in self.steps if s.startswith("FROM ")]
         external = [b for b in bases if b not in self.stages]

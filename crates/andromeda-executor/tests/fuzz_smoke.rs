@@ -365,6 +365,18 @@ fn every_golden_file_reaches_the_entry_point_it_seeds() {
     }
 }
 
+/// Every message type of the protocol, both ways, has a seed that decodes
+/// to it (#271 NOTE: `list`, `attach`, `signal`, `unblock` and `ping`,
+/// among others, had none).
+#[test]
+fn every_message_type_is_a_seed() {
+    assert_eq!(
+        fuzzing::unseeded_message_types(),
+        Vec::<&str>::new(),
+        "message types without a seed"
+    );
+}
+
 #[test]
 fn every_seed_passes_every_entry_point() {
     for seed in fuzzing::seeds() {
