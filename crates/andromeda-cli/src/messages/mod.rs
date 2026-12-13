@@ -287,6 +287,287 @@ pub(crate) enum Msg {
     Exec(ExecMsg),
     /// `andromeda doctor` (T10 §4.6.2, F06 §3.1).
     Doctor(DoctorMsg),
+    /// `andromeda rescue` (T10 §4.8).
+    Rescue(RescueMsg),
+}
+
+/// What `rescue clear-*` clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RescueTarget {
+    Stop,
+    SafeMode,
+}
+
+/// The lines of `andromeda rescue`. Text from the volume or the daemon is
+/// sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RescueMsg {
+    NeedsRoot,
+    Hung {
+        pid: String,
+    },
+    LockUnreadable {
+        path: String,
+        error: String,
+    },
+    Config {
+        path: String,
+        error: String,
+    },
+    Header {
+        direct: bool,
+        locked: bool,
+        home: String,
+    },
+    CannotSwitch {
+        account: String,
+        error: String,
+    },
+    UnknownAccount {
+        account: String,
+    },
+    RootAccount {
+        account: String,
+    },
+    SafeModeNoService,
+    PermsOwner {
+        path: String,
+        from: u32,
+        to: String,
+    },
+    PermsMode {
+        path: String,
+        from: u32,
+        to: u32,
+    },
+    PermsRefused {
+        path: String,
+        why: String,
+    },
+    PermsNothing,
+    PermsPrompt {
+        count: usize,
+    },
+    PermsNeedsYes,
+    PermsCancelled,
+    PermsApplied {
+        count: usize,
+    },
+    PermsOnline,
+    BackupListed {
+        from: u32,
+        to: u32,
+        migration: String,
+        committed: Option<String>,
+        by: String,
+        files: usize,
+    },
+    BackupUnfinished {
+        from: u32,
+        to: u32,
+        phase: String,
+    },
+    NoBackups,
+    RestorePrompt {
+        version: u32,
+        target: u32,
+    },
+    RestoreNeedsYes,
+    Restored {
+        from: u32,
+        to: u32,
+        undone: usize,
+    },
+    RestoreNext {
+        schema: u32,
+    },
+    RestoreOnline,
+    RestoreFailed {
+        code: String,
+        error: String,
+    },
+    ResetEmpties {
+        path: String,
+    },
+    ResetKeeps {
+        keep_workspace: bool,
+    },
+    ResetPrompt,
+    ResetHarnessPrompt,
+    ResetNeedsYes,
+    ResetLeft {
+        path: String,
+        why: String,
+    },
+    ResetDone {
+        removed: usize,
+        left: usize,
+    },
+    ResetOnlineOnlyHarness {
+        level: String,
+    },
+    ResetHarnessDone {
+        generation: Option<u64>,
+    },
+    ResetKeepIgnored {
+        level: String,
+    },
+    ResetRollbackNotServed,
+    /// `all` as root off Linux: nothing there tells a mount point apart.
+    #[cfg_attr(
+        all(target_os = "linux", not(test)),
+        expect(
+            dead_code,
+            reason = "refused only off Linux; the catalog's samples build it in tests"
+        )
+    )]
+    ResetNeedsLinux,
+    PermsRefusedLeft {
+        count: usize,
+    },
+    SafeModeUnknown,
+    Volume {
+        version: Option<String>,
+        free: Option<u64>,
+    },
+    Generations {
+        current: Option<u64>,
+        good: Option<u64>,
+    },
+    Stopped {
+        active: bool,
+    },
+    SafeMode {
+        active: bool,
+        service: Option<String>,
+    },
+    KernelDir {
+        owner: Option<u32>,
+        mode: Option<u32>,
+    },
+    StartupFailure {
+        step: Option<u64>,
+        code: String,
+        message: String,
+    },
+    NoStartupFailure,
+    AuditRecord {
+        seq: u64,
+        ts: String,
+        kind: String,
+    },
+    AuditUnreadable {
+        error: String,
+    },
+    AuditIntact {
+        first: u64,
+        last: u64,
+        segments: usize,
+        bridges: usize,
+    },
+    AuditBroken {
+        error: String,
+    },
+    NothingToClear {
+        target: RescueTarget,
+    },
+    Cleared {
+        target: RescueTarget,
+    },
+    FileFailed {
+        path: String,
+        error: String,
+    },
+    NoLockFile {
+        path: String,
+    },
+    AuditRefused {
+        error: String,
+    },
+    WithoutAudit {
+        log: String,
+    },
+    NextStep,
+    /// Rescue part 2 (T10 §4.8): the capability store in direct mode, and
+    /// `rescue rollback` online.
+    RollbackPrompt {
+        current: Option<u64>,
+        to: u64,
+    },
+    ResetRoutesPrompt {
+        current: Option<u64>,
+    },
+    LisaPrompt {
+        kept: usize,
+    },
+    NoGood,
+    StoreRecoveryPending,
+    StoreRefused {
+        code: String,
+        error: String,
+    },
+    DriftAdopted {
+        generation: u64,
+        count: usize,
+    },
+    DriftReverted {
+        count: usize,
+    },
+    DriftUnreverted {
+        path: String,
+        error: String,
+        more: usize,
+    },
+    NotRecorded {
+        error: String,
+    },
+    RolledBack {
+        generation: u64,
+        to: u64,
+    },
+    StoreLeaves,
+    RoutesReset {
+        generation: u64,
+    },
+    RoutesAlready,
+    RollbackAlready,
+    LisaRemoved {
+        path: String,
+    },
+    LisaCleared {
+        count: usize,
+    },
+    ResetRoutesOnline,
+    RollbackOnlinePrompt {
+        current: Option<u64>,
+        to: u64,
+    },
+    RollbackDone {
+        generation: Option<u64>,
+    },
+    RollbackNotServed,
+    GenerationUnknown {
+        generation: u64,
+    },
+    DriftNotRecorded {
+        error: String,
+    },
+    LisaLeft {
+        path: String,
+        why: String,
+    },
+    LisaNotCleared {
+        left: usize,
+    },
+    SafeModeStays,
+    RollbackNeedsTarget,
+    Online {
+        status: String,
+        generation: Option<u64>,
+        stopped: Option<bool>,
+        safe_mode: Option<bool>,
+        tail_seq: Option<u64>,
+    },
 }
 
 /// The lines of `andromeda gen` (T10 §4.6.4). Text from the daemon is
@@ -1292,6 +1573,7 @@ mod tests {
             },
             Msg::Exec(_) => "Exec",
             Msg::Doctor(_) => "Doctor",
+            Msg::Rescue(_) => "Rescue",
         }
     }
 
@@ -1595,6 +1877,7 @@ mod tests {
         "Ops::StopOn",
         "PrincipalUnknown",
         "Refused",
+        "Rescue",
         "Ring0Immutable",
         "SocketMissing",
         "Stopped",
@@ -1857,6 +2140,7 @@ mod tests {
         );
         samples.extend(exec_samples().into_iter().map(Msg::Exec));
         samples.extend(doctor_samples().into_iter().map(Msg::Doctor));
+        samples.extend(rescue_samples().into_iter().map(Msg::Rescue));
         samples
     }
 
@@ -2974,6 +3258,498 @@ mod tests {
         ]
     }
 
+    /// The rescue variant's name, for the coverage test.
+    fn rescue_variant(message: &RescueMsg) -> &'static str {
+        match message {
+            RescueMsg::NeedsRoot => "NeedsRoot",
+            RescueMsg::Hung { .. } => "Hung",
+            RescueMsg::LockUnreadable { .. } => "LockUnreadable",
+            RescueMsg::Config { .. } => "Config",
+            RescueMsg::Header { .. } => "Header",
+            RescueMsg::CannotSwitch { .. } => "CannotSwitch",
+            RescueMsg::UnknownAccount { .. } => "UnknownAccount",
+            RescueMsg::RootAccount { .. } => "RootAccount",
+            RescueMsg::SafeModeNoService => "SafeModeNoService",
+            RescueMsg::PermsOwner { .. } => "PermsOwner",
+            RescueMsg::PermsMode { .. } => "PermsMode",
+            RescueMsg::PermsRefused { .. } => "PermsRefused",
+            RescueMsg::PermsNothing => "PermsNothing",
+            RescueMsg::PermsPrompt { .. } => "PermsPrompt",
+            RescueMsg::PermsNeedsYes => "PermsNeedsYes",
+            RescueMsg::PermsCancelled => "PermsCancelled",
+            RescueMsg::PermsApplied { .. } => "PermsApplied",
+            RescueMsg::PermsOnline => "PermsOnline",
+            RescueMsg::BackupListed { .. } => "BackupListed",
+            RescueMsg::BackupUnfinished { .. } => "BackupUnfinished",
+            RescueMsg::NoBackups => "NoBackups",
+            RescueMsg::RestorePrompt { .. } => "RestorePrompt",
+            RescueMsg::RestoreNeedsYes => "RestoreNeedsYes",
+            RescueMsg::Restored { .. } => "Restored",
+            RescueMsg::RestoreNext { .. } => "RestoreNext",
+            RescueMsg::RestoreOnline => "RestoreOnline",
+            RescueMsg::RestoreFailed { .. } => "RestoreFailed",
+            RescueMsg::ResetEmpties { .. } => "ResetEmpties",
+            RescueMsg::ResetKeeps { .. } => "ResetKeeps",
+            RescueMsg::ResetPrompt => "ResetPrompt",
+            RescueMsg::ResetHarnessPrompt => "ResetHarnessPrompt",
+            RescueMsg::ResetNeedsYes => "ResetNeedsYes",
+            RescueMsg::ResetLeft { .. } => "ResetLeft",
+            RescueMsg::ResetDone { .. } => "ResetDone",
+            RescueMsg::ResetOnlineOnlyHarness { .. } => "ResetOnlineOnlyHarness",
+            RescueMsg::ResetHarnessDone { .. } => "ResetHarnessDone",
+            RescueMsg::ResetKeepIgnored { .. } => "ResetKeepIgnored",
+            RescueMsg::ResetRollbackNotServed => "ResetRollbackNotServed",
+            RescueMsg::ResetNeedsLinux => "ResetNeedsLinux",
+            RescueMsg::PermsRefusedLeft { .. } => "PermsRefusedLeft",
+            RescueMsg::SafeModeUnknown => "SafeModeUnknown",
+            RescueMsg::Volume { .. } => "Volume",
+            RescueMsg::Generations { .. } => "Generations",
+            RescueMsg::Stopped { .. } => "Stopped",
+            RescueMsg::SafeMode { .. } => "SafeMode",
+            RescueMsg::KernelDir { .. } => "KernelDir",
+            RescueMsg::StartupFailure { .. } => "StartupFailure",
+            RescueMsg::NoStartupFailure => "NoStartupFailure",
+            RescueMsg::AuditRecord { .. } => "AuditRecord",
+            RescueMsg::AuditUnreadable { .. } => "AuditUnreadable",
+            RescueMsg::AuditIntact { .. } => "AuditIntact",
+            RescueMsg::AuditBroken { .. } => "AuditBroken",
+            RescueMsg::NothingToClear { .. } => "NothingToClear",
+            RescueMsg::Cleared { .. } => "Cleared",
+            RescueMsg::FileFailed { .. } => "FileFailed",
+            RescueMsg::NoLockFile { .. } => "NoLockFile",
+            RescueMsg::AuditRefused { .. } => "AuditRefused",
+            RescueMsg::WithoutAudit { .. } => "WithoutAudit",
+            RescueMsg::NextStep => "NextStep",
+            RescueMsg::RollbackPrompt { .. } => "RollbackPrompt",
+            RescueMsg::ResetRoutesPrompt { .. } => "ResetRoutesPrompt",
+            RescueMsg::LisaPrompt { .. } => "LisaPrompt",
+            RescueMsg::NoGood => "NoGood",
+            RescueMsg::StoreRecoveryPending => "StoreRecoveryPending",
+            RescueMsg::StoreRefused { .. } => "StoreRefused",
+            RescueMsg::DriftAdopted { .. } => "DriftAdopted",
+            RescueMsg::DriftReverted { .. } => "DriftReverted",
+            RescueMsg::DriftUnreverted { .. } => "DriftUnreverted",
+            RescueMsg::NotRecorded { .. } => "NotRecorded",
+            RescueMsg::RolledBack { .. } => "RolledBack",
+            RescueMsg::StoreLeaves => "StoreLeaves",
+            RescueMsg::RoutesReset { .. } => "RoutesReset",
+            RescueMsg::RoutesAlready => "RoutesAlready",
+            RescueMsg::RollbackAlready => "RollbackAlready",
+            RescueMsg::LisaRemoved { .. } => "LisaRemoved",
+            RescueMsg::LisaCleared { .. } => "LisaCleared",
+            RescueMsg::ResetRoutesOnline => "ResetRoutesOnline",
+            RescueMsg::RollbackDone { .. } => "RollbackDone",
+            RescueMsg::RollbackOnlinePrompt { .. } => "RollbackOnlinePrompt",
+            RescueMsg::RollbackNotServed => "RollbackNotServed",
+            RescueMsg::GenerationUnknown { .. } => "GenerationUnknown",
+            RescueMsg::DriftNotRecorded { .. } => "DriftNotRecorded",
+            RescueMsg::LisaLeft { .. } => "LisaLeft",
+            RescueMsg::LisaNotCleared { .. } => "LisaNotCleared",
+            RescueMsg::SafeModeStays => "SafeModeStays",
+            RescueMsg::RollbackNeedsTarget => "RollbackNeedsTarget",
+            RescueMsg::Online { .. } => "Online",
+        }
+    }
+
+    /// Every `rescue` message's name, sorted, so a missing sample is
+    /// reported by name (and two branches adding names rarely touch
+    /// the same line).
+    const RESCUE_NAMES: &[&str] = &[
+        "AuditBroken",
+        "AuditIntact",
+        "AuditRecord",
+        "AuditRefused",
+        "AuditUnreadable",
+        "BackupListed",
+        "BackupUnfinished",
+        "CannotSwitch",
+        "Cleared",
+        "Config",
+        "DriftAdopted",
+        "DriftNotRecorded",
+        "DriftReverted",
+        "DriftUnreverted",
+        "FileFailed",
+        "GenerationUnknown",
+        "Generations",
+        "Header",
+        "Hung",
+        "KernelDir",
+        "LisaCleared",
+        "LisaLeft",
+        "LisaNotCleared",
+        "LisaPrompt",
+        "LisaRemoved",
+        "LockUnreadable",
+        "NeedsRoot",
+        "NextStep",
+        "NoBackups",
+        "NoGood",
+        "NoLockFile",
+        "NoStartupFailure",
+        "NotRecorded",
+        "NothingToClear",
+        "Online",
+        "PermsApplied",
+        "PermsCancelled",
+        "PermsMode",
+        "PermsNeedsYes",
+        "PermsNothing",
+        "PermsOnline",
+        "PermsOwner",
+        "PermsPrompt",
+        "PermsRefused",
+        "PermsRefusedLeft",
+        "ResetDone",
+        "ResetEmpties",
+        "ResetHarnessDone",
+        "ResetHarnessPrompt",
+        "ResetKeepIgnored",
+        "ResetKeeps",
+        "ResetLeft",
+        "ResetNeedsLinux",
+        "ResetNeedsYes",
+        "ResetOnlineOnlyHarness",
+        "ResetPrompt",
+        "ResetRollbackNotServed",
+        "ResetRoutesOnline",
+        "ResetRoutesPrompt",
+        "RestoreFailed",
+        "RestoreNeedsYes",
+        "RestoreNext",
+        "RestoreOnline",
+        "RestorePrompt",
+        "Restored",
+        "RollbackAlready",
+        "RollbackDone",
+        "RollbackNeedsTarget",
+        "RollbackNotServed",
+        "RollbackOnlinePrompt",
+        "RollbackPrompt",
+        "RolledBack",
+        "RootAccount",
+        "RoutesAlready",
+        "RoutesReset",
+        "SafeMode",
+        "SafeModeNoService",
+        "SafeModeStays",
+        "SafeModeUnknown",
+        "StartupFailure",
+        "Stopped",
+        "StoreLeaves",
+        "StoreRecoveryPending",
+        "StoreRefused",
+        "UnknownAccount",
+        "Volume",
+        "WithoutAudit",
+    ];
+
+    #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
+    fn rescue_samples() -> Vec<RescueMsg> {
+        let text = |s: &str| s.to_owned();
+        vec![
+            RescueMsg::RollbackPrompt {
+                current: Some(17),
+                to: 15,
+            },
+            RescueMsg::ResetRoutesPrompt { current: Some(17) },
+            RescueMsg::LisaPrompt { kept: 12 },
+            RescueMsg::NoGood,
+            RescueMsg::StoreRecoveryPending,
+            RescueMsg::StoreRefused {
+                code: text("not_found"),
+                error: text("generation 40 does not exist"),
+            },
+            RescueMsg::DriftAdopted {
+                generation: 18,
+                count: 2,
+            },
+            RescueMsg::DriftReverted { count: 1 },
+            RescueMsg::DriftUnreverted {
+                path: text("tools/web.toml"),
+                error: text("permission denied"),
+                more: 1,
+            },
+            RescueMsg::NotRecorded {
+                error: text("disk full"),
+            },
+            RescueMsg::RolledBack {
+                generation: 18,
+                to: 15,
+            },
+            RescueMsg::StoreLeaves,
+            RescueMsg::RoutesReset { generation: 18 },
+            RescueMsg::RoutesAlready,
+            RescueMsg::RollbackAlready,
+            RescueMsg::LisaRemoved {
+                path: text("memory/notes.md"),
+            },
+            RescueMsg::LisaCleared { count: 3 },
+            RescueMsg::ResetRoutesOnline,
+            RescueMsg::RollbackDone {
+                generation: Some(18),
+            },
+            RescueMsg::RollbackOnlinePrompt {
+                current: Some(17),
+                to: 15,
+            },
+            RescueMsg::RollbackNotServed,
+            RescueMsg::GenerationUnknown { generation: 40 },
+            RescueMsg::DriftNotRecorded {
+                error: text("disk full"),
+            },
+            RescueMsg::LisaLeft {
+                path: text("/srv/andromeda/lisa/.andromeda-removing-aside-7-0"),
+                why: text("cannot be opened: permission denied"),
+            },
+            RescueMsg::LisaNotCleared { left: 1 },
+            RescueMsg::SafeModeStays,
+            RescueMsg::RollbackNeedsTarget,
+            RescueMsg::ResetEmpties {
+                path: text("/srv/andromeda/generations"),
+            },
+            RescueMsg::ResetKeeps {
+                keep_workspace: false,
+            },
+            RescueMsg::ResetKeeps {
+                keep_workspace: true,
+            },
+            RescueMsg::ResetPrompt,
+            RescueMsg::ResetHarnessPrompt,
+            RescueMsg::ResetNeedsYes,
+            RescueMsg::ResetLeft {
+                path: text("/srv/workspace/mnt"),
+                why: text("another filesystem or a mount point"),
+            },
+            RescueMsg::ResetDone {
+                removed: 412,
+                left: 0,
+            },
+            RescueMsg::ResetDone {
+                removed: 410,
+                left: 1,
+            },
+            RescueMsg::ResetOnlineOnlyHarness { level: text("all") },
+            RescueMsg::ResetHarnessDone {
+                generation: Some(18),
+            },
+            RescueMsg::ResetHarnessDone { generation: None },
+            RescueMsg::ResetKeepIgnored {
+                level: text("harness"),
+            },
+            RescueMsg::ResetRollbackNotServed,
+            RescueMsg::ResetNeedsLinux,
+            RescueMsg::NeedsRoot,
+            RescueMsg::Hung { pid: text("4242") },
+            RescueMsg::LockUnreadable {
+                path: text("/srv/andromeda/kernel/.lock"),
+                error: text("Permission denied (os error 13)"),
+            },
+            RescueMsg::Config {
+                path: text("/srv/andromedad.toml"),
+                error: text("unknown field `hom`"),
+            },
+            RescueMsg::Header {
+                direct: true,
+                locked: true,
+                home: text("/srv/andromeda"),
+            },
+            RescueMsg::Header {
+                direct: true,
+                locked: false,
+                home: text("/srv/andromeda"),
+            },
+            RescueMsg::Header {
+                direct: false,
+                locked: false,
+                home: text("/tmp/t/andromedad.sock"),
+            },
+            RescueMsg::CannotSwitch {
+                account: text("andromeda"),
+                error: text("Operation not permitted (os error 1)"),
+            },
+            RescueMsg::UnknownAccount {
+                account: text("andromeda"),
+            },
+            RescueMsg::RootAccount {
+                account: text("root"),
+            },
+            RescueMsg::SafeModeNoService,
+            RescueMsg::PermsOwner {
+                path: text("/srv/andromeda/kernel/secrets/values/anthropic_api_key"),
+                from: 0,
+                to: text("andromeda"),
+            },
+            RescueMsg::PermsMode {
+                path: text("/srv/andromeda/kernel/audit"),
+                from: 0o755,
+                to: 0o700,
+            },
+            RescueMsg::PermsRefused {
+                path: text("/srv/andromeda/kernel/approvals/x"),
+                why: text("a symbolic link"),
+            },
+            RescueMsg::PermsNothing,
+            RescueMsg::PermsPrompt { count: 3 },
+            RescueMsg::PermsNeedsYes,
+            RescueMsg::PermsCancelled,
+            RescueMsg::PermsApplied { count: 3 },
+            RescueMsg::PermsOnline,
+            RescueMsg::BackupListed {
+                from: 1,
+                to: 2,
+                migration: text("sessions_v2"),
+                committed: Some(text("2026-12-03 15:02 UTC")),
+                by: text("0.3.0"),
+                files: 12,
+            },
+            RescueMsg::BackupListed {
+                from: 1,
+                to: 2,
+                migration: text("sessions_v2"),
+                committed: None,
+                by: text("0.3.0"),
+                files: 0,
+            },
+            RescueMsg::BackupUnfinished {
+                from: 1,
+                to: 2,
+                phase: text("commit"),
+            },
+            RescueMsg::NoBackups,
+            RescueMsg::RestorePrompt {
+                version: 2,
+                target: 1,
+            },
+            RescueMsg::RestoreNeedsYes,
+            RescueMsg::Restored {
+                from: 2,
+                to: 1,
+                undone: 1,
+            },
+            RescueMsg::RestoreNext { schema: 1 },
+            RescueMsg::RestoreOnline,
+            RescueMsg::RestoreFailed {
+                code: text("restore_refused"),
+                error: text("backup/1/sessions.json does not match its manifest"),
+            },
+            RescueMsg::PermsRefusedLeft { count: 2 },
+            RescueMsg::SafeModeUnknown,
+            RescueMsg::Volume {
+                version: Some(text("2")),
+                free: Some(44_236_340_838),
+            },
+            RescueMsg::Volume {
+                version: None,
+                free: None,
+            },
+            RescueMsg::Generations {
+                current: Some(17),
+                good: Some(15),
+            },
+            RescueMsg::Generations {
+                current: None,
+                good: None,
+            },
+            RescueMsg::Stopped { active: true },
+            RescueMsg::Stopped { active: false },
+            RescueMsg::SafeMode {
+                active: true,
+                service: Some(text("lisa")),
+            },
+            RescueMsg::SafeMode {
+                active: true,
+                service: None,
+            },
+            RescueMsg::SafeMode {
+                active: false,
+                service: None,
+            },
+            RescueMsg::KernelDir {
+                owner: Some(999),
+                mode: Some(0o700),
+            },
+            RescueMsg::KernelDir {
+                owner: None,
+                mode: None,
+            },
+            RescueMsg::StartupFailure {
+                step: Some(10),
+                code: text("gateway_bind"),
+                message: text("cannot listen on 127.0.0.1:7780: address in use"),
+            },
+            RescueMsg::StartupFailure {
+                step: None,
+                code: text("?"),
+                message: String::new(),
+            },
+            RescueMsg::NoStartupFailure,
+            RescueMsg::AuditRecord {
+                seq: 48231,
+                ts: text("2026-12-06T12:00:00Z"),
+                kind: text("daemon.stopping"),
+            },
+            RescueMsg::AuditUnreadable {
+                error: text("No such file or directory (os error 2)"),
+            },
+            RescueMsg::AuditIntact {
+                first: 1,
+                last: 48231,
+                segments: 3,
+                bridges: 0,
+            },
+            RescueMsg::AuditBroken {
+                error: text("hash mismatch at seq 812"),
+            },
+            RescueMsg::NothingToClear {
+                target: RescueTarget::Stop,
+            },
+            RescueMsg::NothingToClear {
+                target: RescueTarget::SafeMode,
+            },
+            RescueMsg::Cleared {
+                target: RescueTarget::Stop,
+            },
+            RescueMsg::Cleared {
+                target: RescueTarget::SafeMode,
+            },
+            RescueMsg::FileFailed {
+                path: text("/srv/andromeda/kernel/stopped"),
+                error: text("Read-only file system (os error 30)"),
+            },
+            RescueMsg::NoLockFile {
+                path: text("/srv/andromeda/kernel/.lock"),
+            },
+            RescueMsg::AuditRefused {
+                error: text("the audit chain is broken at seq 812"),
+            },
+            RescueMsg::WithoutAudit {
+                log: text("/srv/andromeda/logs/rescue.log"),
+            },
+            RescueMsg::NextStep,
+            RescueMsg::Online {
+                status: text("degraded"),
+                generation: Some(17),
+                stopped: Some(false),
+                safe_mode: Some(true),
+                tail_seq: Some(48231),
+            },
+            RescueMsg::Online {
+                status: text("stopped"),
+                generation: None,
+                stopped: None,
+                safe_mode: None,
+                tail_seq: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn every_rescue_variant_has_a_sample() {
+        let sampled: BTreeSet<&str> = rescue_samples().iter().map(rescue_variant).collect();
+        assert_eq!(sampled, name_set(RESCUE_NAMES));
+    }
+
     #[test]
     fn every_doctor_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = doctor_samples().iter().map(doctor_variant).collect();
@@ -2988,6 +3764,7 @@ mod tests {
                 Msg::Keys(KeysMsg::ProbeFailed { kind, .. }) => format!("Keys::ProbeFailed {kind}"),
                 Msg::Exec(exec) => format!("Exec::{}", exec_variant(exec)),
                 Msg::Doctor(doctor) => format!("Doctor::{}", doctor_variant(doctor)),
+                Msg::Rescue(rescue) => format!("Rescue::{}", rescue_variant(rescue)),
                 other => variant(other).to_owned(),
             };
             let _ = writeln!(text, "[{label}] {}", message.render(lang));
@@ -3250,9 +4027,8 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 4] = [
+    const PLANNED: [(&str, &str); 3] = [
         ("approvals", "T10-12"),
-        ("rescue", "T10-17"),
         ("setup", "T10-5"),
         ("usage", "T10-11"),
     ];

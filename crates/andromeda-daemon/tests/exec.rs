@@ -312,7 +312,9 @@ async fn refusals_keep_the_services_codes() {
             "sandbox_unavailable" => assert_eq!(body["details"]["profile"], "workspace"),
             _ => assert!(body.get("details").is_none()),
         }
-        drop(kernel);
+        // Stopped, not dropped: the next boot of this volume must not find
+        // the audit writer of this one still holding it.
+        kernel.stop("test").await;
     }
 }
 
