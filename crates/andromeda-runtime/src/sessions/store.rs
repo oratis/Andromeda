@@ -583,10 +583,54 @@ impl SessionDirs {
     ///
     /// # Errors
     /// I/O errors.
+    ///
+    /// The directory is first renamed, in one step, to a name that is no
+    /// session ID (`.deleting-<id>`), then removed: `remove_dir_all` goes
+    /// file by file, and a session caught half deleted (its log gone, its
+    /// checkpoint left) would read as a lost log to every listing and to
+    /// [`verify_session_logs`] (#408 re-review). Listings skip the renamed
+    /// name; one a crash leaves is removed by [`Self::remove_stale_deletions`].
     pub fn delete_closed(&self, id: SessionId) -> Result<(), SessionStoreError> {
         let dir = self.closed_dir(id);
-        fs::remove_dir_all(&dir).map_err(io(&dir))?;
+        let doomed = self.closed.join(format!("{DELETING}{id}"));
+        fs::rename(&dir, &doomed).map_err(io(&dir))?;
+        sync_dir(&self.closed)?;
+        #[cfg(feature = "fault-injection")]
+        if let Some(hook) = DELETE_CLOSED_BETWEEN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            hook(&doomed);
+        }
+        fs::remove_dir_all(&doomed).map_err(io(&doomed))?;
         sync_dir(&self.closed)
+    }
+
+    /// Closed-session directories a deletion renamed and did not finish
+    /// removing (a crash in between, [`Self::delete_closed`]): removed. The
+    /// retention pass runs it first.
+    ///
+    /// # Errors
+    /// I/O errors.
+    pub fn remove_stale_deletions(&self) -> Result<(), SessionStoreError> {
+        let entries = match fs::read_dir(&self.closed) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io(&self.closed)(e)),
+            Ok(entries) => entries,
+        };
+        let mut removed = false;
+        for entry in entries.filter_map(Result::ok) {
+            if entry.file_name().to_string_lossy().starts_with(DELETING) {
+                let path = entry.path();
+                fs::remove_dir_all(&path).map_err(io(&path))?;
+                removed = true;
+            }
+        }
+        if removed {
+            sync_dir(&self.closed)?;
+        }
+        Ok(())
     }
 
     fn link_path(&self, client_ref: &str) -> PathBuf {
@@ -1278,20 +1322,152 @@ impl SessionDirs {
     }
 }
 
+/// The prefix a closed session's directory is renamed to before it is
+/// removed ([`SessionDirs::delete_closed`]): no session ID starts with it.
+const DELETING: &str = ".deleting-";
+
+/// Test hook (`fault-injection`): run in [`SessionDirs::delete_closed`]
+/// after the rename and before the removal, with the renamed directory.
+#[cfg(feature = "fault-injection")]
+static DELETE_CLOSED_BETWEEN: std::sync::Mutex<Option<PathHook>> = std::sync::Mutex::new(None);
+
+/// Test hook (`fault-injection`): set (or clear) what runs in
+/// [`SessionDirs::delete_closed`] between the rename and the removal. It
+/// sees every deletion, so a test acts only on paths of its own volume.
+#[cfg(feature = "fault-injection")]
+pub fn on_delete_closed_between(hook: Option<PathHook>) {
+    *DELETE_CLOSED_BETWEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+}
+
+/// The kernel's signing key file in `kernel/keys/` (T04 startup step 5):
+/// 64 lowercase hex characters (a 32-byte ed25519 seed) and a newline.
+pub const SIGNING_KEY_FILE: &str = "signing.key";
+
+/// Why [`kernel_keyring`] could not read the kernel's key. Never carries
+/// the key's content.
+#[derive(Debug, thiserror::Error)]
+pub enum KernelKeyError {
+    #[error("cannot read {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{path} is not the kernel's key: {why}")]
+    Invalid { path: PathBuf, why: &'static str },
+}
+
+/// The kernel's verifying key, as the keyring [`verify_session_logs`]
+/// checks envelopes against: read from `kernel/keys/signing.key` (the
+/// private seed; there is no public-key file) by the kernel account, as
+/// rescue runs. `keys/` and the file are each opened without following a
+/// link (`O_NOFOLLOW`, the file by descriptor in the opened directory),
+/// and the file must be a regular file; only the verifying key is derived
+/// and returned. The seed is never logged or returned, and its buffers are
+/// cleared before returning (best effort).
+///
+/// # Errors
+/// A link, a file that is not regular, I/O, or content that is not a
+/// lowercase-hex 32-byte seed.
+pub fn kernel_keyring(paths: &Paths) -> Result<andromeda_core::Keyring, KernelKeyError> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    let dir_path = paths.keys_dir();
+    let path = dir_path.join(SIGNING_KEY_FILE);
+    let io_at = |p: &Path| {
+        let p = p.to_owned();
+        move |e: rustix::io::Errno| KernelKeyError::Io {
+            path: p,
+            source: std::io::Error::from(e),
+        }
+    };
+    let dir = rustix::fs::open(
+        &dir_path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io_at(&dir_path))?;
+    let file = rustix::fs::openat(
+        &dir,
+        SIGNING_KEY_FILE,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io_at(&path))?;
+    let mut file = File::from(file);
+    let invalid = |why| KernelKeyError::Invalid {
+        path: path.clone(),
+        why,
+    };
+    let meta = file.metadata().map_err(|source| KernelKeyError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(invalid("not a regular file"));
+    }
+    let mut text = Vec::with_capacity(66);
+    let read = (&mut file)
+        .take(66)
+        .read_to_end(&mut text)
+        .map_err(|source| KernelKeyError::Io {
+            path: path.clone(),
+            source,
+        });
+    let seed = read.ok().and_then(|_| decode_seed(&text));
+    text.fill(0);
+    let Some(mut seed) = seed else {
+        return Err(invalid("not a 32-byte seed in lowercase hex"));
+    };
+    let verifying = andromeda_core::SigningKey::from_bytes(&seed).verifying_key();
+    seed.fill(0);
+    let mut ring = andromeda_core::Keyring::new();
+    ring.insert(verifying);
+    Ok(ring)
+}
+
+/// A seed file's bytes: 64 lowercase hex characters, then an optional
+/// newline.
+fn decode_seed(text: &[u8]) -> Option<[u8; 32]> {
+    let hex = text.strip_suffix(b"\n").unwrap_or(text);
+    if hex.len() != 64
+        || !hex
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return None;
+    }
+    let mut seed = [0u8; 32];
+    let (pairs, _) = hex.as_chunks::<2>();
+    for (byte, pair) in seed.iter_mut().zip(pairs) {
+        let digit = |b: u8| {
+            if b.is_ascii_digit() {
+                b - b'0'
+            } else {
+                b - b'a' + 10
+            }
+        };
+        *byte = digit(pair[0]) << 4 | digit(pair[1]);
+    }
+    Some(seed)
+}
+
 /// Test hook (`fault-injection`): run between [`verify_session_logs`]'s
 /// chain pass and its fold over one log, with the log's path (so a test
 /// can move or delete it mid-walk).
 #[cfg(feature = "fault-injection")]
-type BetweenPasses = Box<dyn Fn(&Path) + Send>;
+type PathHook = Box<dyn Fn(&Path) + Send>;
 
 #[cfg(feature = "fault-injection")]
-static VERIFY_BETWEEN_PASSES: std::sync::Mutex<Option<BetweenPasses>> = std::sync::Mutex::new(None);
+static VERIFY_BETWEEN_PASSES: std::sync::Mutex<Option<PathHook>> = std::sync::Mutex::new(None);
 
 /// Test hook (`fault-injection`): set (or clear) what runs between
 /// [`verify_session_logs`]'s two passes over each log. It sees every log
 /// any verification walks, so a test acts only on paths of its own volume.
 #[cfg(feature = "fault-injection")]
-pub fn on_verify_between_passes(hook: Option<BetweenPasses>) {
+pub fn on_verify_between_passes(hook: Option<PathHook>) {
     *VERIFY_BETWEEN_PASSES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;

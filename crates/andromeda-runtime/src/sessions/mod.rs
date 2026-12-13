@@ -28,10 +28,11 @@ pub use service::{
 pub use state::{
     CallEntry, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState, merge_taint, with_dropped,
 };
-#[cfg(feature = "fault-injection")]
-pub use store::on_verify_between_passes;
 pub use store::{
     BrokenLogCode, BrokenSession, ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, RefLink,
     SessionCache, SessionDirs, SessionStoreError, SessionsVerifyReport, children_of, log_id, op,
     op_after_audit, verify_session_logs,
 };
+pub use store::{KernelKeyError, SIGNING_KEY_FILE, kernel_keyring};
+#[cfg(feature = "fault-injection")]
+pub use store::{on_delete_closed_between, on_verify_between_passes};

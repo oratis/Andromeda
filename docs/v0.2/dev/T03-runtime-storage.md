@@ -285,7 +285,7 @@ pub struct SessionState {
 会话日志因此由三处校验：启动恢复（每个打开的会话从创世起，T03-6）、每次完整读取（§4.3.3），以及这个按需的入口。
 与 `audit::verify_all` 一样直接读卷：只读，andromedad 写着时也安全。它把卷上每个会话的日志（`open/` 与 `closed/`）从头到尾查一遍：
 链从创世起按启动恢复与每次完整读取用的同一个检查走（`chain::verify_open` 加 `valid_line`），再像完整读取那样把校验过的记录折叠成会话状态；`closed/` 下的日志必须有 `closed` 记录；
-每个信封（`opened` 与每条 `resigned` 的）与它的每条授权都要带内核的签名（`keyring` 是内核的公钥，rescue 以内核账户读得到），与载入会话时（`ready`）的检查相同。
+每个信封（`opened` 与每条 `resigned` 的）与它的每条授权都要带内核的签名（`keyring` 由 `andromeda_runtime::sessions::kernel_keyring(&paths)` 给出：`kernel/keys/` 里只有私钥种子 `signing.key`（T04 启动第 5 步），没有公钥文件；它以内核账户运行时（rescue 正是如此）读这个文件，`keys/` 与文件都不跟随链接打开（`O_NOFOLLOW`，文件按已打开目录的描述符打开），文件必须是普通文件，只推出并返回验证用的公钥，种子不记日志、不返回，用完清零（尽力而为）；守护进程自己签名要用私钥，仍按原来的方式读，只共用文件名 `SIGNING_KEY_FILE`），与载入会话时（`ready`）的检查相同。
 已关闭的会话不会再载入，所以伪造的信封加重算的链只有这里能发现（#408 评审）。
 
 - **报告**：`{"sessions": N, "records": N, "intact": bool, "broken": [{"session": "<id>", "code": "<code>"}]}`，按会话 ID 排序；只有 ID、计数与代码，没有路径，也没有记录内容。
@@ -318,7 +318,9 @@ pub struct SessionState {
   逐个报会话与代码；报告只有 ID、计数与代码，没有路径或内容）、`a_log_being_written_is_not_reported_broken`（写到一半的记录不算坏、列进 `torn_tails`；写者一路追加时每次报告都完好、计数只增）、
   `a_forged_envelope_with_a_recomputed_chain_is_signature_invalid`（打开的与已关闭的会话信封被改、链重算：`signature_invalid`；换一把钥匙校验，签名正确的也是）、
   `unsigned_grants_and_too_many_grants_are_reported`（授权没签名：`signature_invalid`；257 条授权：`invalid_record`）、
-  `a_log_moved_or_deleted_mid_walk_is_not_damage`（两遍之间把会话移进 `closed/`、或删掉：都完好）。以上每条都做过变异检验。
+  `a_log_moved_or_deleted_mid_walk_is_not_damage`（两遍之间把会话移进 `closed/`、或删掉：都完好）、`a_forged_resigned_envelope_is_signature_invalid`（重签的信封被改、链重算）、
+  `the_kernel_keyring_comes_from_the_seed_without_following_links`（推出的公钥验得过内核签的信封；种子文件或 `keys/` 是符号链接、内容不是小写十六进制种子都拒绝，错误里没有种子）、
+  `a_closed_session_being_deleted_is_not_a_lost_log`（删到一半时校验仍完好；崩溃留下的 `.deleting-*` 由保留期清理删掉）。以上每条都做过变异检验。
 
 ### 4.4 审计日志
 
@@ -746,7 +748,7 @@ pub enum SessionError {
 - **保留期**（第 3 步）：`SessionDirs::closed_inventory()` 列出 `closed/` 下每个会话的关闭时刻（取检查点里的 `closed.at`，没有检查点时取目录的修改时间）与字节数，按时间排序；
   先删关闭超过 `retain_closed_days` 的，再从最旧的删起直到总量不超过 `retain_closed_max_bytes`。每删一个先 `try_lock` 它的迟到追加锁，正被追加的这一轮跳过；
   写者仍持有其日志的（迟到追加后释放失败，按 `Writer::heads()`）或仍在内存表里的也跳过，目录绝不在打开的日志下面被删（#205 评审）；
-  `delete_closed` 删目录后同步 `closed/`。删掉的会话 `GET` 返回 404；审计里的记录不受影响。
+  `delete_closed` 先把目录一步改名成不是会话 ID 的 `.deleting-<id>`（同一父目录），再整个删掉并同步 `closed/`：`remove_dir_all` 一个文件一个文件地删，删到一半（日志没了、检查点还在）会让列目录与 `verify_session_logs` 当作丢了日志（#408 复审）；改名后的目录不是会话，列目录时跳过，崩溃留下的由下一次保留期清理先删掉（`remove_stale_deletions`）。删掉的会话 `GET` 返回 404；审计里的记录不受影响。
 - **审计与账本**（第 4 步）：`AuditLog::prune(now)`；`UsageStore::compact(now, raw_retain_days, aggregate_retain_days)` 在阻塞池里运行。
 - **配置**：`SessionConfig` 新增 `idle_evict_seconds`、`retain_closed_days`、`retain_closed_max_bytes`、`raw_retain_days`、`aggregate_retain_days`，默认值同 §5；
   `andromedad` 的配置校验另外要求 `raw_retain_days ≥ 2` 且 `aggregate_retain_days ≥ raw_retain_days`（`compact` 拒绝这样的值，否则 `maintain` 每轮都在第 4 步失败）。
