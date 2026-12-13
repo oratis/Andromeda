@@ -669,6 +669,8 @@ pub enum SessionError {
   本文未对冷路径另设界限（如信封有效期内或会话打开时），只限于该会话自己的日志：已关闭的会话照样能查（执行器另按 T06 §4.12.3 的 300 秒判过时）。
   冷路径上验链失败按载入时的损坏处理（§4.3.4）：写者放开日志、会话移出内存并被搁置（审计 `session.closed{reason:"corrupt"}`、Web 链接加 `unknown` 来源），
   本次请求答 `NotFound`，`GET` 答 `Corrupt` 视图；关闭的会话按 §4.9.1 的读取时搁置。没有 503。代价：`older` 每个 ID 16 字节（检查点里约 40 字节），只有超过 1024 次调用的会话才有；
+  **已知缺口**：`older` 没有上限，会话活多久就长多久（每次挤出窗口的调用一个 ID）。按 T02 交互会话 `uses = 20000` 的预算，每个会话最多约 0.6 MB，64 个会话约 37 MiB；
+  窗口变小还会更多。由 **T03-17 第二步**（v0.2.0 发布阻塞）给它加上限，且查找保持精确（很久前挤出的调用仍能查到，从没发过的 ID 仍答不知道），不要当作已完成。
   读盘本身与日志长度成正比（§4.11 的目标 ≤ 50 ms / 2 万条）。窗口外的 `executed` 记录不在内存里校验，由冷路径（`CallTrail`）校验，`consume_execute` 先经冷路径确认未执行过。
   测试：`tests/session_service.rs` 的 `an_outcome_past_the_window_is_recorded_once`（第 1025 次以前的调用的结果收一次、重启后同一应答、内容不同 409；执行器查得到、只能开始一次）、
   `a_call_that_never_was_is_not_found_without_reading_the_log`（从未有过的调用 `CallNotFound`、执行器 `NotFound`，日志被就地改过一个字节也不察觉，即没读盘；
