@@ -201,6 +201,8 @@ grace_seconds = 10
 - P1 与 P5 是纯判定：`check_installed(lock, package.json, node --version 的输出)`、`check_ready(lock, healthz 的状态与正文, X-Lisa-API-Version)`，
   对照 `lisa.lock.toml`（`Lock::shipped()` 解析随仓库的锁文件）；不符时返回 `PreflightError{check, expected, found}`，供 `service.exited` 记原因，
   `found` 截到 80 个字符且控制字符换成 `?`。读文件、跑 `node --version`、发 HTTP 请求都是 `andromedad` 的事。P2、P3 见 `prepare.rs`，P4 是 T08 §4.9 的漂移检查，P6 随 T11-10。
+- 现状（T04-6 第二部分，#314）：`andromedad` 在每次拉起 `lisa` 之前运行 P1（`start::InstalledLisa`）；不一致时 `lisa` 立即 `failed`，不重试，不进安全模式。
+  P2–P4 等 T08 的漂移检查接入，P5 等本文（T11）这一侧的接线；T04 §4.3 的现状记的是同一件事。
 
 ### 4.3 调度器动作（T04 §4.7）的命令行
 

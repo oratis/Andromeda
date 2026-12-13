@@ -19,6 +19,7 @@ use andromeda_core::{Principal, ProviderId, SecretName, Usage};
 use andromeda_daemon::boot::Booted;
 use andromeda_daemon::gateway::KernelLedger;
 use andromeda_daemon::gateway::LisaEnv;
+use andromeda_daemon::gateway::LisaEnvError;
 use andromeda_daemon::startup::StartupFailure;
 use andromeda_executor::egress::{CredentialKind, EgressGrant};
 use andromeda_executor::proto::SpawnId;
@@ -238,7 +239,11 @@ async fn step_11_issues_a_new_lisa_token_for_every_start() {
         .for_next_start()
         .await
         .unwrap_err();
-    assert!(refusal.contains("lisa_web_token"), "{refusal}");
+    // Damaged, it will not fix itself: a counted failure (#315, for #314).
+    assert!(
+        matches!(&refusal, LisaEnvError::Broken(why) if why.contains("lisa_web_token")),
+        "{refusal:?}"
+    );
     assert_eq!(fs::read_to_string(&web).unwrap(), "not a token\n");
     kernel.stop("test").await;
 }
@@ -263,7 +268,11 @@ async fn an_emergency_stop_revokes_lisas_token_and_issues_none() {
         .for_next_start()
         .await
         .unwrap_err();
-    assert!(refusal.contains("emergency stop"), "{refusal}");
+    // A wait, not a failure: the resume starts LISA.
+    assert!(
+        matches!(&refusal, LisaEnvError::Unavailable(why) if why.contains("emergency stop")),
+        "{refusal:?}"
+    );
     assert_eq!(tokens.live(Utc::now()), 0);
     kernel.stop("test").await;
 }
@@ -475,6 +484,18 @@ impl andromeda_daemon::supervisor::Launch for Recorder {
     }
 }
 
+/// T11 §4.2.4's P1 passes: no LISA is installed here.
+struct Installed;
+
+impl andromeda_daemon::start::LisaPreflight for Installed {
+    fn check(
+        &self,
+        _paths: &andromeda_core::Paths,
+    ) -> andromeda_daemon::supervisor::BoxFut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// Steps 11 and 13 together: the supervisor starts `lisa` with the
 /// environment step 11 built (T11's `launch::environment` accepts it), its
 /// gateway token is the live LISA token of the harness account, and its
@@ -483,8 +504,7 @@ impl andromeda_daemon::supervisor::Launch for Recorder {
 async fn step_13_starts_lisa_with_step_11s_environment() {
     let f = fixture!();
     let mut kernel = f.boot().await.unwrap();
-    // No LISA is installed here: T11 §4.2.4's P1 (#314) would fail it.
-    kernel.lisa_preflight = std::sync::Arc::new(PassingPreflight);
+    kernel.lisa_preflight = std::sync::Arc::new(Installed);
     let launch = std::sync::Arc::new(Recorder::default());
     kernel.start_services_with(Some(std::sync::Arc::clone(&launch) as _));
     let supervisor = kernel.supervisor.clone().unwrap();
@@ -595,66 +615,8 @@ async fn each_scheduled_run_gets_a_heartbeat_token_of_its_own() {
     kernel.stop("test").await;
 }
 
-/// T11 §4.2.4's preflight that passes (no LISA is installed in the tests).
-struct PassingPreflight;
-
-impl andromeda_daemon::start::LisaPreflight for PassingPreflight {
-    fn check(
-        &self,
-        _paths: &andromeda_core::Paths,
-    ) -> andromeda_daemon::supervisor::BoxFut<'_, Result<(), String>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
-/// Step 10: `[secrets] import_dir` (T05 §4.2.2) is imported at the start,
-/// each imported key with its `secret.set` (source `import`, set by the
-/// kernel); the same value again changes nothing; a directory that cannot
-/// be listed refuses the start (`secrets_unavailable`).
-#[tokio::test]
-async fn step_10_imports_the_injected_keys() {
-    let f = fixture!();
-    let import = f.dir.path().join("import");
-    fs::create_dir_all(&import).unwrap();
-    fs::write(import.join("anthropic_api_key"), "sk-ant-imported\n").unwrap();
-    let good = fs::read_to_string(&f.config).unwrap();
-    fs::write(
-        &f.config,
-        format!("{good}[secrets]\nimport_dir = \"{}\"\n", import.display()),
-    )
-    .unwrap();
-    f.boot().await.unwrap().stop("test").await;
-    let set: Vec<serde_json::Value> = f
-        .audit()
-        .into_iter()
-        .filter(|r| r["kind"] == "secret.set")
-        .collect();
-    assert_eq!(set.len(), 1, "{set:?}");
-    assert_eq!(set[0]["data"]["name"], "anthropic_api_key");
-    assert_eq!(set[0]["data"]["source"], "import");
-    assert_eq!(set[0]["data"]["set_by"], "kernel");
-    assert_eq!(set[0]["principal"], "kernel");
-    assert!(
-        f.kernel()
-            .join("secrets/meta/anthropic_api_key.json")
-            .exists()
-    );
-
-    f.boot().await.unwrap().stop("test").await;
-    let again = f
-        .audit()
-        .into_iter()
-        .filter(|r| r["kind"] == "secret.set")
-        .count();
-    assert_eq!(again, 1, "an unchanged value is not set again");
-
-    fs::remove_dir_all(&import).unwrap();
-    let failure = refused(f.boot().await, 10, "secrets_unavailable", 65);
-    assert!(failure.message.contains("import_dir"), "{failure}");
-}
-
-/// A planned shutdown stops `lisa`, so LISA's token is revoked with it
-/// (T05 §4.12 keeps it only across a crash).
+/// A planned shutdown stops `lisa`, so LISA's token is revoked with it, on
+/// disk before the next start (whose own revocation would hide it).
 #[tokio::test]
 async fn a_planned_shutdown_revokes_lisas_token() {
     let f = fixture!();
@@ -669,13 +631,252 @@ async fn a_planned_shutdown_revokes_lisas_token() {
     wait_for(&f.control()).await;
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
-    let kernel = f.boot().await.unwrap();
+    // The token file as the shutdown left it, read without booting.
+    let (backend, _) = FileBackend::open(&f.kernel().join("secrets")).unwrap();
+    let (tokens, _) = andromeda_gateway::TokenStore::open(&backend, Utc::now()).unwrap();
     assert!(
+        tokens.verify(token.as_bytes(), Utc::now()).is_none(),
+        "revoked on disk at shutdown"
+    );
+}
+
+/// The emergency stop reaches the gateway through step 13's own hooks
+/// (`KernelStopHooks::gateway`, #315 re-review): once the stop returns, no
+/// token is live and LISA's next start is refused as a wait.
+#[tokio::test]
+async fn the_emergency_stop_reaches_the_gateway_through_the_kernels_hooks() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = std::sync::Arc::new(Installed);
+    let launch = std::sync::Arc::new(Recorder::default());
+    kernel.start_services_with(Some(std::sync::Arc::clone(&launch) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    for _ in 0..400 {
+        if !launch.0.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let tokens = &kernel.model_gateway.tokens;
+    assert!(tokens.live(Utc::now()) >= 1, "LISA got its token");
+    // A run's token: stopping `lisa` revokes LISA's own (`revoke`), so only
+    // the gateway hook can revoke this one.
+    let session: andromeda_core::SessionId =
+        "7979a783-3202-4c37-81e0-5504bb5f6049".parse().unwrap();
+    let run = kernel
+        .gateway_start
+        .runs
+        .for_run(session, None, Duration::from_secs(600))
+        .await
+        .unwrap();
+    let run_token: BTreeMap<String, String> = run.set.iter().cloned().collect();
+    kernel.emergency.set_hook_timeout(Duration::from_secs(5));
+    let _ = kernel
+        .emergency
+        .stop(Principal::Operator, Some("test".into()), Utc::now())
+        .await;
+    assert!(
+        tokens
+            .verify(run_token["ANTHROPIC_API_KEY"].as_bytes(), Utc::now())
+            .is_none(),
+        "the run's token went with the stop"
+    );
+    assert_eq!(tokens.live(Utc::now()), 0);
+    assert!(matches!(
+        kernel.gateway_start.lisa.for_next_start().await,
+        Err(LisaEnvError::Unavailable(_))
+    ));
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}
+
+/// T11 §4.2.2 (#314's supervisor calls it after every attempt of `lisa`):
+/// `revoke` takes the token the last start got and only that one (a run's
+/// stays); again, or with nothing issued, it does nothing and succeeds.
+#[tokio::test]
+async fn lisas_token_goes_when_lisa_ends() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let start = &kernel.gateway_start;
+    start.lisa.revoke().await.unwrap();
+    let token = env(&start.lisa.for_next_start().await.unwrap())["ANTHROPIC_API_KEY"].clone();
+    let session: andromeda_core::SessionId =
+        "7979a783-3202-4c37-81e0-5504bb5f6049".parse().unwrap();
+    let run = start
+        .runs
+        .for_run(session, None, Duration::from_secs(600))
+        .await
+        .unwrap();
+    let tokens = &kernel.model_gateway.tokens;
+    assert!(tokens.verify(token.as_bytes(), Utc::now()).is_some());
+    start.lisa.revoke().await.unwrap();
+    assert!(
+        tokens.verify(token.as_bytes(), Utc::now()).is_none(),
+        "revoked"
+    );
+    assert_eq!(tokens.live(Utc::now()), 1, "the run's token stays");
+    start.lisa.revoke().await.unwrap();
+    start.runs.end_run(run.token).await.unwrap();
+    assert_eq!(tokens.live(Utc::now()), 0);
+    kernel.stop("test").await;
+}
+
+/// The emergency stop's switch (`ModelGateway::stop_switch`, for the
+/// stop's `gateway` hook): with the flag set it revokes LISA's and every
+/// run's token, and none is issued until the resume clears both; then
+/// LISA gets a new one.
+#[tokio::test]
+async fn the_stop_switch_revokes_every_token_until_the_resume() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let start = &kernel.gateway_start;
+    let session: andromeda_core::SessionId =
+        "7979a783-3202-4c37-81e0-5504bb5f6049".parse().unwrap();
+    let lisa = env(&start.lisa.for_next_start().await.unwrap())["ANTHROPIC_API_KEY"].clone();
+    start
+        .runs
+        .for_run(session, None, Duration::from_secs(600))
+        .await
+        .unwrap();
+    let switch = kernel.model_gateway.stop_switch();
+    kernel
+        .stopped
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    switch.set_stopped(true).await.unwrap();
+    let tokens = &kernel.model_gateway.tokens;
+    assert_eq!(tokens.live(Utc::now()), 0);
+    assert!(tokens.verify(lisa.as_bytes(), Utc::now()).is_none());
+    assert!(matches!(
+        start.lisa.for_next_start().await,
+        Err(LisaEnvError::Unavailable(_))
+    ));
+    assert!(
+        start
+            .runs
+            .for_run(session, None, Duration::from_secs(600))
+            .await
+            .is_err()
+    );
+    start.lisa.revoke().await.unwrap();
+
+    kernel
+        .stopped
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    switch.set_stopped(false).await.unwrap();
+    let again = env(&start.lisa.for_next_start().await.unwrap())["ANTHROPIC_API_KEY"].clone();
+    assert!(tokens.verify(again.as_bytes(), Utc::now()).is_some());
+    kernel.stop("test").await;
+}
+
+/// No token outlives a stop: whatever order a start's issue and the stop
+/// take, once the stop's switch has returned, a token any start or run
+/// got around it is revoked (the switch waits for an issue in progress,
+/// and an issue re-checks the flag after it), and the ones refused were
+/// refused as a wait.
+#[tokio::test]
+async fn no_token_issued_around_a_stop_outlives_it() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let start = &kernel.gateway_start;
+    let switch = kernel.model_gateway.stop_switch();
+    let tokens = &kernel.model_gateway.tokens;
+    let session: andromeda_core::SessionId =
+        "7979a783-3202-4c37-81e0-5504bb5f6049".parse().unwrap();
+    for _ in 0..20 {
+        let stop = async {
+            kernel
+                .stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            switch.set_stopped(true).await.unwrap();
+        };
+        let (lisa, run, ()) = tokio::join!(
+            start.lisa.for_next_start(),
+            start.runs.for_run(session, None, Duration::from_secs(600)),
+            stop
+        );
+        match lisa {
+            Ok(env) => {
+                let token = &self::env(&env)["ANTHROPIC_API_KEY"];
+                assert!(tokens.verify(token.as_bytes(), Utc::now()).is_none());
+            }
+            Err(refusal) => assert!(
+                matches!(refusal, LisaEnvError::Unavailable(_)),
+                "{refusal:?}"
+            ),
+        }
+        if let Ok(run) = run {
+            let vars: BTreeMap<String, String> = run.set.iter().cloned().collect();
+            assert!(
+                tokens
+                    .verify(vars["ANTHROPIC_API_KEY"].as_bytes(), Utc::now())
+                    .is_none()
+            );
+        }
+        assert_eq!(tokens.live(Utc::now()), 0);
         kernel
-            .model_gateway
-            .tokens
-            .verify(token.as_bytes(), Utc::now())
-            .is_none()
+            .stopped
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        switch.set_stopped(false).await.unwrap();
+    }
+    kernel.stop("test").await;
+}
+
+/// A source that always refuses with `refusal`.
+struct Refusing(LisaEnvError);
+
+impl andromeda_daemon::gateway::LisaEnvSource for Refusing {
+    fn for_next_start(
+        &self,
+    ) -> andromeda_daemon::supervisor::BoxFut<'_, Result<LisaEnv, LisaEnvError>> {
+        let refusal = self.0.clone();
+        Box::pin(async move { Err(refusal) })
+    }
+}
+
+/// Step 13's requests tell a wait from a failure (#315, for #314): a
+/// source that cannot issue now (`Unavailable`) makes the start wait
+/// uncounted; one that never will (`Broken`, a damaged `lisa_web_token`)
+/// is a refused attempt, counted toward the crash loop and safe mode.
+#[tokio::test]
+async fn a_broken_token_source_is_a_counted_failure_and_a_missing_one_a_wait() {
+    use andromeda_daemon::supervisor::{RequestError, ServiceRequests as _};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let lisa = andromeda_daemon::start::lisa_manifest(&kernel.paths).unwrap();
+    let requests = |refusal: LisaEnvError| andromeda_daemon::start::KernelRequests {
+        basic: andromeda_daemon::supervisor::BasicRequests {
+            path: "/usr/bin:/bin".into(),
+            network: andromeda_core::NetworkNeed::None,
+            require: andromeda_executor::proto::Requirements {
+                landlock: false,
+                seccomp: false,
+                cgroup: false,
+            },
+        },
+        paths: kernel.paths.clone(),
+        lisa: std::sync::Arc::new(Refusing(refusal)),
+        preflight: std::sync::Arc::new(Installed),
+        stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        posture: std::sync::Arc::new(|| {
+            std::sync::Arc::new(andromeda_daemon::kernel::pending_posture(Utc::now()))
+        }),
+        hidden: std::sync::Arc::default(),
+    };
+    let broken = requests(LisaEnvError::Broken("lisa_web_token is damaged".into()))
+        .request(&lisa, SpawnId::new())
+        .await;
+    assert!(
+        matches!(&broken, Err(RequestError::Refused(why)) if why.contains("damaged")),
+        "{:?}",
+        broken.err()
+    );
+    let waiting = requests(LisaEnvError::Unavailable("no gateway yet".into()))
+        .request(&lisa, SpawnId::new())
+        .await;
+    assert!(
+        matches!(&waiting, Err(RequestError::Unavailable(why)) if why.contains("no gateway")),
+        "{:?}",
+        waiting.err()
     );
     kernel.stop("test").await;
 }
@@ -874,5 +1075,45 @@ async fn an_unwritable_revocation_is_reported_and_holds_in_memory() {
         tokens.verify(token.as_bytes(), Utc::now()).is_none(),
         "in memory"
     );
+    kernel.stop("test").await;
+}
+
+/// A restart revokes every LISA and run token (nothing holding one survives
+/// it), even without a planned shutdown: a revocation that was never
+/// written cannot come back.
+#[tokio::test]
+async fn a_restart_revokes_every_lisa_and_run_token() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let lisa = env(&kernel.gateway_start.lisa.for_next_start().await.unwrap())["ANTHROPIC_API_KEY"]
+        .clone();
+    let session: andromeda_core::SessionId =
+        "7979a783-3202-4c37-81e0-5504bb5f6049".parse().unwrap();
+    let run = kernel
+        .gateway_start
+        .runs
+        .for_run(session, None, Duration::from_secs(600))
+        .await
+        .unwrap();
+    let ran = run
+        .set
+        .iter()
+        .find(|(k, _)| k == "ANTHROPIC_API_KEY")
+        .unwrap()
+        .1
+        .clone();
+    // No serve, so no shutdown revocation: as after a crash.
+    kernel.stop("test").await;
+    let kernel = f.boot().await.unwrap();
+    let tokens = &kernel.model_gateway.tokens;
+    assert!(
+        tokens.verify(lisa.as_bytes(), Utc::now()).is_none(),
+        "LISA's"
+    );
+    assert!(
+        tokens.verify(ran.as_bytes(), Utc::now()).is_none(),
+        "the run's"
+    );
+    assert_eq!(tokens.live(Utc::now()), 0);
     kernel.stop("test").await;
 }

@@ -2480,8 +2480,10 @@ struct Tokens {
 impl andromeda_daemon::gateway::LisaEnvSource for Tokens {
     fn for_next_start(
         &self,
-    ) -> andromeda_daemon::supervisor::BoxFut<'_, Result<andromeda_daemon::gateway::LisaEnv, String>>
-    {
+    ) -> andromeda_daemon::supervisor::BoxFut<
+        '_,
+        Result<andromeda_daemon::gateway::LisaEnv, andromeda_daemon::gateway::LisaEnvError>,
+    > {
         let n = self
             .issued
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -2843,7 +2845,10 @@ async fn a_service_waiting_on_its_dependency_comes_back_after_a_resume() {
     );
     let mut kernel = f.boot().await.unwrap();
     kernel.lisa_preflight = passes();
-    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart { lisa: tokens(&[]) };
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
     // lisa runs but is never ready (no HTTP here): api waits for it.
     let helper = StepHelper::new(60_000);
     kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));

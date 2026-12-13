@@ -194,8 +194,9 @@ pub trait SecretBackend: Send + Sync {
 （兼容 Kubernetes 的 `..data` 布局）：值不同或不存在则导入，`source = "import"`，写 `secret.set`。
 现状（T05-2，[`secrets/import.rs`](../../../crates/andromeda-gateway/src/secrets/import.rs)）：挂载文件通常以换行结尾而值不能含换行，导入时去掉**一个**结尾的 `\n` 或 `\r\n`；
 其余不合规的值、目录、指向目录外的链接都跳过，`ImportReport.skipped` 只记路径与原因，不记值；导入的 `set_by` 记为 `kernel`；
-`secret.set` 由 T04 按 `ImportReport.imported` 逐条写入（本库不直接写审计）。某个文件写入失败时记入 `ImportReport.failed` 并继续处理其余文件，报告总是完整的，
-已导入的密钥不会漏掉审计；大于 8194 字节的文件不读入、直接跳过。`host` 后端落地时（T05-17）须拒绝或忽略导入。
+先审计后存值（#315 评审）：本库的 `plan_import` 只给出要存的条目（`Pending`：名称、是否新建）与跳过的条目，什么都不存；
+T04 逐条先写 `secret.set` 并同步，再 `Pending::store`。记录写不进去时那一条与之后的都不存、拒绝启动；记录写了却存不进去时也拒绝启动，下次启动重新导入。
+不经审计的 `import_dir` 只留给本库的测试。大于 8194 字节的文件不读入、直接跳过。`host` 后端落地时（T05-17）须拒绝或忽略导入。
 **不支持环境变量注入**：edition 2024 下 `std::env::remove_var` 是 unsafe，`andromedad` 无法把读过的变量从自己的环境里清掉，
 而值留在 `/proc/<pid>/environ` 里违背本模块的前提。这与 [02 §7.3](../02-target-architecture.md) 的说法不同，见 §10。
 
@@ -575,10 +576,10 @@ origin-form（`/…`）才进入本节的路径方案。为了不让 `andromeda-
   取不到对端 UID 的平台跳过这一项，姿态报告写明降级。
 - 现状（T05-6，[`token.rs`](../../../crates/andromeda-gateway/src/token.rs)）：`TokenStore::open(&FileBackend, now)` 只接受已打开的密钥库，于是令牌文件必然经过同一套
   0700/0600、不跟随符号链接、拒绝特殊文件的检查；原子写也与密钥库相同。随机数来自 `uuid` v4（操作系统 CSPRNG），32 字节里有 244 位随机（版本位与变体位固定），
-  直接以十六进制写进会清零的缓冲区。与上面的 JSON 相比，每条记录多两个可选字段：`uid`（见上）与 `budget`（令牌预算：心跳运行期间若 `andromedad` 重启，上限不丢；
-  用量仍只在内存里）。`heartbeat` 令牌必须带 TTL；TTL 大到无法表示时签发返回错误而不是 panic。启动时读回文件会去掉已过期记录并重写；文件不可解析或哈希不合法时
-  按空表处理（`TokensLoad::Corrupt`，由 T04 告警），并立即以空表重写。吊销先在内存里生效再写盘：写盘失败时返回错误、内存里仍已吊销，但重启会让旧令牌复活，
-  所以 T04 收到错误要重试，仍失败则写日志与审计，并且不得认为吊销已持久。`verify` 读内存快照，签发、吊销写盘时不阻塞它；哈希在载入时解码一次。
+  直接以十六进制写进会清零的缓冲区。与上面的 JSON 相比，每条记录多两个可选字段：`uid`（见上）与 `budget`（令牌预算，随令牌写进文件；用量只在内存里。T04-4 起 `andromedad` 每次启动都作废全部 LISA 与心跳令牌，
+  所以它实际只在一次运行之内有效）。`heartbeat` 令牌必须带 TTL；TTL 大到无法表示时签发返回错误而不是 panic。启动时读回文件会去掉已过期记录并重写；文件不可解析或哈希不合法时
+  按空表处理（`TokensLoad::Corrupt`，由 T04 告警），并立即以空表重写。吊销先在内存里生效再写盘：写盘失败时返回错误、内存里仍已吊销；文件里的旧记录在重启后会被读回，
+  所以 T04 收到错误要重试，仍失败则写日志与审计，并且不得认为吊销已持久。T04-4 的启动在接受连接之前作废全部令牌，于是没写进盘的吊销也活不过重启。`verify` 读内存快照，签发、吊销写盘时不阻塞它；哈希在载入时解码一次。
   `IssuedToken` 没有 `Serialize`、`Display`（编译期断言），`Debug` 遮蔽，明文只经 `value()` 交给派生请求，随 drop 清零；调用方复制出去的副本（如派生请求的环境）不在此列。
 
 各 SDK 把令牌放在哪里、网关从哪里取：
@@ -1219,7 +1220,7 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 | 上游 4xx/5xx | 原样透传状态码与响应体；401/403 换成 `upstream_auth_failed`，命中密钥扫描的换成网关错误体（§4.6.5） |
 | 账本或审计写入失败或卡住超过 10 秒 | 503 `storage_unavailable`（`reason` 为 `ledger_unavailable` 或 `audit_unavailable`，与 T04 §4.12 一致），拒绝新请求直到 `andromedad` 重启 |
 | 令牌文件损坏 | 视为空列表并告警；LISA 下次重启拿新令牌，期间其请求 401 |
-| `andromedad` 重启而 LISA 仍在 | 读回 `gateway_tokens.json` 的哈希，旧令牌继续有效 |
+| `andromedad` 重启 | 读回 `gateway_tokens.json` 的哈希，随即作废全部 LISA 与心跳令牌（现状，T04-4：被管进程随特权助手的连接一起被杀，LISA 与定时运行都活不过重启；作废在内存里立即生效，写盘失败也不会让旧令牌复活，#315 评审）；LISA 下次启动拿新令牌 |
 | 账本少返回了合计（适配器的缺陷） | 500 `internal_error`（`details.reason = "ledger_totals"`），不把那个预算当作没用过（§4.8.4 现状） |
 
 **接入前提（T05-10 拆分时由 coordinator 确认）**：T05-10 的审计 PR（`model.request`、未认证请求的聚合、`budget.exceeded`、G6–G9 的拒绝记录，§4.10 现状）合并之前，
@@ -1393,6 +1394,9 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
 5. **M1 的路由写入路径。** F01 的 `setup` 需要在 M1 写 `routes.toml`，而 T08 的完整变更管线在 M2。需要 T08 在 M1 先提供“operator 提交并应用 `models/*.toml`”的子集。
 6. **`local` 服务商默认关闭** 是否过严：本地模型用户首次配置要多一次 Ring 1 放宽（operator 提交时自动放行，见 T02 §4.10 第 3 行）。
 7. **用量的保留期。** 小时桶保留多久（倾向 400 天，覆盖跨年的月度视图）由 T03 与 F05 共同确定。
+8. **`lisa_web_token` 不进密钥库（#315，待所有者或协调方签字）。** T04-4 把它放在 `kernel/secrets/lisa_web_token`（0600，原子写入，损坏不覆盖），
+   而不是本库的一个值：库里的值只在网关 crate 内经 `expose()` 读出，守护进程要读就得多一条读出路径；库的端点还会列出它、允许 operator `PUT`/`DELETE` 它
+   （T11 §12 第 14 行的“保留名”尚未实现）。代价：会话记录的密钥扫描（T03 §4.13）不覆盖它。倾向：保持文件；若改进库，先实现保留名并给守护进程一条只读路径。
 
 ## 10. 对共享约定的修改建议
 

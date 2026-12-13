@@ -316,11 +316,10 @@ impl ServiceRequests for KernelRequests {
                 .check(&self.paths)
                 .await
                 .map_err(RequestError::Fatal)?;
-            let env = self
-                .lisa
-                .for_next_start()
-                .await
-                .map_err(RequestError::Unavailable)?;
+            let env = self.lisa.for_next_start().await.map_err(|e| match e {
+                crate::gateway::LisaEnvError::Unavailable(why) => RequestError::Unavailable(why),
+                crate::gateway::LisaEnvError::Broken(why) => RequestError::Refused(why),
+            })?;
             let unset: Vec<&str> = env.unset.iter().map(String::as_str).collect();
             request.env = launch::environment(&self.paths, &env.set, &unset, &env.web_token)
                 .map_err(|e| RequestError::Refused(e.to_string()))?;
@@ -531,6 +530,9 @@ pub struct KernelStopHooks {
     safe_mode: SafeMode,
     /// Step 7's link: `kill_all` and `unblock` (T06 §4.12.8).
     helper: Option<crate::posture::HelperLink>,
+    /// Step 10's switch (#315): the stop refuses the gateway's requests,
+    /// cuts its streams and revokes every token; the resume clears it.
+    gateway: crate::gateway::GatewayStop,
     /// What the stop stopped, and what step 13 registered stopped during
     /// one: what the resume starts again.
     stopped: StdMutex<BTreeSet<String>>,
@@ -543,6 +545,7 @@ impl KernelStopHooks {
     pub fn new(
         supervisor: Arc<Supervisor>,
         safe_mode: SafeMode,
+        gateway: crate::gateway::GatewayStop,
         parked: &BTreeMap<String, Parked>,
     ) -> Self {
         let stopped = parked
@@ -554,6 +557,7 @@ impl KernelStopHooks {
             supervisor,
             safe_mode,
             helper: None,
+            gateway,
             stopped: StdMutex::new(stopped),
         }
     }
@@ -587,8 +591,10 @@ impl KernelStopHooks {
 }
 
 impl StopHooks for KernelStopHooks {
-    fn gateway(&self, _stopped: bool) -> HookFuture<'_, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+    /// The stop's flag is already set (cleared, for the resume): a token
+    /// being issued is revoked with the rest (`GatewayStop::set_stopped`).
+    fn gateway(&self, stopped: bool) -> HookFuture<'_, Result<(), String>> {
+        Box::pin(async move { self.gateway.set_stopped(stopped).await })
     }
 
     /// `kill_all{account: tool, block_new: true}` (T06 §4.12.8): agent
