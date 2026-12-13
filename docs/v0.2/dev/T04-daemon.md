@@ -776,12 +776,14 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
   编译不过的不装进去、这一步失败。`LisaTokens` 按网关当前的注册表构造 LISA 与每次运行的环境，并记下上一次给 LISA 启动的环境摘要：摘要变了才重启 `lisa`，LISA 还没启动过时不必重启（它下一次启动就拿新环境）。
   `model.route` 由网关的 `Prober` 以内核主体探测缺省（`chat`）路由的服务商，模型须在其列表里（`ProbeResult::route_ok`）；`route_key_stored` 看缺省路由的服务商是否不需要 key 或 key 已录入。没有网关的 `KernelParts`（部分测试）对这两项写明缺网关。
 - **工具的端口**：`reload.tools` 没有东西要发：MCP 服务器（T09）是 LISA 的子进程，启动时读代际的工具（T09 §4.6；LISA 不处理 `list_changed`，T11 §12 第 10 条），而每个 `Tool` 变更都重启 `lisa`（`ReloadPlan`），这次重启就是它的重载。
-- **别的部分的端口**一律失败并写明缺什么（`activation::missing`），而不是默认通过，所以需要它们的变更会被回滚：界面面板（T13，T08-16 推迟到 v0.3）、通道服务（T11 M2，本构建不运行）、
-  `tool.selftest`（经执行器运行工具的自检，Track C 接 Track B 的执行接口，待做）、`packages.present`（T08-10，Track B）。
+- **`tool.selftest`**（[`selftest.rs`](../../../crates/andromeda-daemon/src/selftest.rs)）：改变的工具声明了自检时，经内核自己的执行路径（`Booted.executor`，`ExecService::start` 以 `ExecOrigin::Kernel`，与 T08 的软件包步骤相同，`KernelParts::with_selftests`）运行，
+  按工具被调用时的样子（T09 §4.6）：程序在新代际的工具目录里（视图解析一次，不跟着链接走）、`cwd` 为工作区、最小环境、`requires.files` 给出的写根、`requires.network` 非空才走白名单、它的 profile 与内存和输出上限、自检的 `timeout_seconds` 作墙钟；
+  退出码 0 才通过，其余结束方式（非零、超时、被杀）与起不来都失败并带上 stderr 的末尾。没有执行器时失败并说明，变更回滚。
+- **别的部分的端口**一律失败并写明缺什么（`activation::missing`），而不是默认通过，所以需要它们的变更会被回滚：界面面板（T13，T08-16 推迟到 v0.3）、通道服务（T11 M2，本构建不运行）、`packages.present`（T08-10，Track B）。
 - **还没接上的**：生产用的 `Applier`（T08-7 第二部分，Track B）在 `apply` 与写下 `generation.activated` 之后调用 `settle`，把 `Settled::RolledBack` 映射成 `rolled_back`（`ChangeService::failed` 目前把未知的失败码退回 `approved`，需要为验证失败加一个转 `rolled_back` 的码），`Settled::Superseded` 同样不是 `applied`；
   v1 任务接口的规则（`TaskService::with_rules`）仍是启动时的（v0.2 里没有东西信任 v1 的任务）；漂移扫描的接线（本行的另一半）未做。
 - **已知的限制**（#340 评审的 NOTE，未改）：
-  - `HarnessParam` 与模型的变更现在可以生效并通过验证（测试 `a_harness_and_model_change_reloads_and_verifies`）。`Tool` 变更：声明了自检的工具因 `tool.selftest` 未接而回滚；没有自检的可以生效，但 LISA 还看不到代际的工具（T09-7 未做：经 MCP 暴露并调用代际工具，以及清单的 `requires` 如何变成授权，T09 §9 第 2 条，待 T02/T08 决定）。
+  - `HarnessParam` 与模型的变更现在可以生效并通过验证（测试 `a_harness_and_model_change_reloads_and_verifies`）。`Tool` 变更可以生效，声明了自检的跑过 `tool.selftest` 才算通过；但 LISA 还看不到代际的工具（T09-7：经 MCP 暴露并调用代际工具，授权按 T02 §4.5 预置，T02-15 待做）。
     `Channel` 的变更因本构建不运行通道服务而回滚。
   - `Unrecovered`、`Superseded` 与回滚自己验证失败都不进入安全模式，也不建待处理项；一个在就绪前挂住的 `lisa` 不会崩溃循环，也就触发不了安全模式（F07 §3.2）。升级由调用方处理。
   - ADR 0007（缺失的观测要显式表示）：`KernelParts::new` 读不了当前的 `[loop]` 时取默认值，应当记为未知、下一次策略重载当作已变化；`all_tools` 读不了 `tools/` 时得到空集合，于是出厂层更新后一个自检都不跑。

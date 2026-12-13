@@ -70,8 +70,6 @@ pub mod missing {
     pub const UI_PANELS: &str = "interface panels are T13's (T08-16, deferred to v0.3)";
     /// `reload.channels` (T11).
     pub const CHANNELS: &str = "this build runs no channel service (T11 M2 `serve --channels`)";
-    /// `tool.selftest:<name>` (T09, T06).
-    pub const SELFTEST: &str = "running a tool's selftest through the executor (T09)";
     /// `packages.present` (T08-10, Track B).
     pub const PACKAGES: &str = "querying installed packages through the executor's package \
         channel (T08-10, Track B)";
@@ -141,6 +139,8 @@ pub struct KernelParts {
     lisa_loop: StdMutex<Loop>,
     /// Step 10's model gateway: `reload.gateway` and `model.route`.
     gateway: Option<Arc<crate::gateway::GatewayPorts>>,
+    /// The kernel's executor, for `tool.selftest` (T08 §4.8).
+    selftests: Option<Arc<dyn crate::selftest::SelftestRunner>>,
 }
 
 impl std::fmt::Debug for KernelParts {
@@ -149,6 +149,7 @@ impl std::fmt::Debug for KernelParts {
             .field("supervisor", &self.supervisor.is_some())
             .field("scheduler", &self.scheduler.is_some())
             .field("gateway", &self.gateway.is_some())
+            .field("selftests", &self.selftests.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -160,6 +161,14 @@ impl KernelParts {
     #[must_use]
     pub fn with_gateway(mut self, gateway: Arc<crate::gateway::GatewayPorts>) -> Self {
         self.gateway = Some(gateway);
+        self
+    }
+
+    /// With the kernel's executor (`Booted.executor`): a changed tool's
+    /// selftest runs there (`tool.selftest`, [`crate::selftest`]).
+    #[must_use]
+    pub fn with_selftests(mut self, runner: Arc<dyn crate::selftest::SelftestRunner>) -> Self {
+        self.selftests = Some(runner);
         self
     }
 
@@ -185,6 +194,7 @@ impl KernelParts {
             scheduler,
             lisa_loop: StdMutex::new(lisa_loop),
             gateway: None,
+            selftests: None,
         }
     }
 
@@ -543,7 +553,11 @@ impl CheckPorts for KernelPorts<'_> {
                 Some(gateway) => Box::pin(async move { gateway.check_route().await }),
                 None => not_wired(missing::GATEWAY),
             },
-            Check::ToolSelftest(_) => not_wired(missing::SELFTEST),
+            // Through the kernel's executor; without one it fails, saying so.
+            Check::ToolSelftest(name) => Box::pin(async move {
+                crate::selftest::check(self.parts.selftests.as_deref(), &self.parts.paths, &name)
+                    .await
+            }),
             Check::PackagesPresent(_) => not_wired(missing::PACKAGES),
         }
     }
