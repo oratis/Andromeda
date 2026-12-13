@@ -101,7 +101,7 @@ LISA 会重启一次以使用新路由；进行中的对话由 LISA 自行恢复
 | 探测 | 每个 key 写入后立即 `POST /v2/models/probe`，失败给出 r / k / s 三个选项（§6 的失败文案） |
 | 模型列表 | 取探测结果的 `models_sample`，按服务商的 `models` 白名单过滤，超过 20 项时分页并支持关键字过滤；列表不可用（`not_found`）时直接进入手动输入 |
 | 第 3 步的默认值 | 见 §3.3；没有可用的默认值时提示行不带 `[ ]`，必须明确选择 |
-| 第 4 步 | 以 operator 身份 `POST /v2/changes` 提交 `models/routes.toml`（选了 `local` 时一并提交 `models/providers.toml` 中 `enabled = true` 的覆盖），状态直接为 `approved`（T02 §4.10 第 3 行），再 `apply` 回传摘要；等待验证结果后打印 |
+| 第 4 步 | 以 operator 身份 `POST /v2/changes` 提交 `models/routes.toml`（选了 `local` 时一并提交 `models/providers.toml` 中 `enabled = true` 的覆盖），主体分离为 full 时状态直接为 `approved`（T02 §4.10 第 3 行），再 `apply` 回传摘要；等待验证结果后打印。启用服务商是 Ring 1 的放宽：主体分离不是 full 时命中第 5 行、要求批准，setup 撤回变更、退出码 5（第 1 步先说明）。`models/providers.toml` 是整份写入（价格表也在这个文件里），所以只在服务商视图显示没有覆盖、没开计价、与路由同一代际，且变更的预览显示这个文件只增不删时才提交与应用（T10 §4.6.1 的 **向导**） |
 | 中途退出 | 已录入的 key 保留；未到第 4 步则不写路由；退出时列出已完成的步骤与下一步命令 |
 
 ### 3.3 默认模型的选择逻辑

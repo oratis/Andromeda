@@ -130,6 +130,7 @@ pub(crate) fn run(context: &Context, args: &SetupArgs) -> Result<(), CliError> {
         strong: model.clone(),
         small: model.clone(),
         enable: false,
+        stored: true,
     };
     let (change, generation) = match write_routes(output, &client, &plan.view, &choice) {
         Ok(done) => done,
@@ -232,18 +233,21 @@ impl NotWritten {
 }
 
 /// What the routes will name: the provider, its strong and small models,
-/// and whether the change enables the provider too.
+/// whether the change enables the provider too, and whether this command
+/// stored a key (so the outcome can say it stays).
 pub(super) struct Choice {
     pub(super) provider: ProviderId,
     pub(super) strong: String,
     pub(super) small: String,
     pub(super) enable: bool,
+    pub(super) stored: bool,
 }
 
-/// `models/providers.toml` enabling `provider`, written only when no
-/// provider carries an override today (the factory file is `schema = 1`
-/// alone): `[[provider]]` with the built-in's id overrides `enabled`
-/// field by field (T05 §4.4.1).
+/// `models/providers.toml` enabling `provider`: `[[provider]]` with the
+/// built-in's id overrides `enabled` field by field (T05 §4.4.1). It is
+/// the whole file, so it is put only over the factory's (`schema = 1`
+/// alone): [`enable_refusal`] before the change, [`factory_only`] on its
+/// preview.
 fn enabling(provider: &ProviderId) -> String {
     format!(
         "schema = 1\n\n[[provider]]\nid = {}\nenabled = true\n",
@@ -251,12 +255,174 @@ fn enabling(provider: &ProviderId) -> String {
     )
 }
 
-/// Whether the providers file holds no override today, so [`enabling`]
-/// replaces nothing: every listed provider is the built-in's, unchanged.
-pub(super) fn no_overrides(providers: &[Value]) -> bool {
+/// Whether the providers file holds no provider override today: every
+/// listed provider is the built-in's, unchanged.
+fn no_overrides(providers: &[Value]) -> bool {
     providers.iter().all(|entry| {
         entry["source"] == "builtin" && entry["overridden"].as_array().is_some_and(Vec::is_empty)
     })
+}
+
+/// Why `provider` cannot be enabled by replacing `models/providers.toml`,
+/// read from `GET /v2/models/providers` (`listing`) before any change
+/// (#435 review); `None` when nothing the view shows stands in the way.
+/// The view cannot show `[[price]]` rows, so [`factory_only`] proves the
+/// rest on the change's preview.
+/// - ADR 0007: `generation`, `pricing_enabled`, and each provider's
+///   `source` and `overridden` are read exactly, or nothing is enabled;
+/// - the providers and the routes (the change's base) are one generation;
+/// - pricing is off, and no provider carries an override.
+pub(super) fn enable_refusal(
+    output: Output,
+    listing: &Value,
+    view: &Value,
+    provider: &ProviderId,
+) -> Option<CliError> {
+    let providers = listing["providers"].as_array()?;
+    let Some(generation) = listing["generation"].as_u64() else {
+        return Some(unclear(output, "generation", None, false));
+    };
+    let Some(priced) = listing["pricing_enabled"].as_bool() else {
+        return Some(unclear(output, "pricing_enabled", None, false));
+    };
+    let readable = providers.iter().all(|entry| {
+        entry["source"].is_string()
+            && entry["overridden"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().all(Value::is_string))
+    });
+    if !readable {
+        return Some(unclear(output, "providers[].overridden", None, false));
+    }
+    let routes = view["generation"].as_u64().unwrap_or_default();
+    if generation != routes {
+        let message = KeysMsg::WizardViewsDiffer {
+            providers: generation,
+            routes,
+        };
+        return Some(failed(output, exit::CONFLICT, &message));
+    }
+    let provider = provider.to_string();
+    if priced {
+        let message = KeysMsg::WizardCannotEnablePriced { provider };
+        return Some(failed(output, exit::RUNTIME, &message));
+    }
+    if !no_overrides(providers) {
+        let message = KeysMsg::WizardCannotEnable { provider };
+        return Some(failed(output, exit::RUNTIME, &message));
+    }
+    None
+}
+
+/// The proof that enabling replaces only the factory's providers file:
+/// the approved change's preview (against its base generation, the one it
+/// applies over or not at all) shows `models/providers.toml` as text,
+/// whole, bound to `digest`, and removing no line. Otherwise the change
+/// is withdrawn and nothing is applied (#435 review: a price table and a
+/// cost cap would go with the file).
+fn factory_only(
+    output: Output,
+    client: &Client,
+    id: &str,
+    digest: &str,
+    stored: bool,
+) -> Result<(), NotWritten> {
+    let preview = client
+        .send(Method::Post, &format!("/v2/changes/{id}/preview"), None)
+        .ok();
+    let proven = preview.as_ref().is_some_and(|preview| {
+        preview["digest"] == digest
+            && preview["files"].as_array().is_some_and(|files| {
+                files
+                    .iter()
+                    .filter(|file| file["path"] == "models/providers.toml")
+                    .all(|file| {
+                        file["domain"] == "andromeda"
+                            && file["op"] == "put"
+                            && file["is_text"] == true
+                            && file["truncated"] != true
+                            && file["diff"].as_str().is_some_and(removes_nothing)
+                    })
+                    && files
+                        .iter()
+                        .any(|file| file["path"] == "models/providers.toml")
+            })
+    });
+    if proven {
+        return Ok(());
+    }
+    let message = KeysMsg::SetupProvidersNotFactory {
+        change: id.to_owned(),
+        withdrawn: opchange::withdraw(client, id),
+        stored,
+    };
+    Err(NotWritten::new(
+        Some(id.to_owned()),
+        failed(output, exit::RUNTIME, &message),
+    ))
+}
+
+/// Whether a unified diff removes no line: past the `---`/`+++` header
+/// (everything before the first hunk), no line starts with `-`.
+fn removes_nothing(diff: &str) -> bool {
+    diff.lines()
+        .skip_while(|line| !line.starts_with("@@"))
+        .all(|line| !line.starts_with('-'))
+}
+
+/// The first field of `GET /v2/models/providers` that is not as setup
+/// reads it (ADR 0007, #435 review): the `providers` array; each entry's
+/// id, display name, family, `enabled`, `secret` (a valid secret name, or
+/// an explicit `null` for a provider that needs no key), `secret_present`
+/// (a boolean, or `null`), `models` and `suggested`.
+pub(super) fn unreadable_providers(listing: &Value) -> Option<&'static str> {
+    let Some(providers) = listing["providers"].as_array() else {
+        return Some("providers");
+    };
+    let string = |value: &Value| value.as_str().is_some();
+    for entry in providers {
+        let checks: [(&'static str, bool); 8] = [
+            (
+                "providers[].id",
+                entry["id"]
+                    .as_str()
+                    .is_some_and(|id| ProviderId::new(id).is_ok()),
+            ),
+            ("providers[].display_name", string(&entry["display_name"])),
+            ("providers[].family", string(&entry["family"])),
+            ("providers[].enabled", entry["enabled"].is_boolean()),
+            (
+                "providers[].secret",
+                match entry.get("secret") {
+                    Some(Value::Null) => true,
+                    Some(Value::String(name)) => andromeda_core::SecretName::new(name).is_ok(),
+                    _ => false,
+                },
+            ),
+            (
+                "providers[].secret_present",
+                entry["secret_present"].is_boolean()
+                    || entry.get("secret_present") == Some(&Value::Null),
+            ),
+            (
+                "providers[].models",
+                entry["models"]
+                    .as_array()
+                    .is_some_and(|models| models.iter().all(string)),
+            ),
+            (
+                "providers[].suggested",
+                entry["suggested"].is_object()
+                    && [&entry["suggested"]["strong"], &entry["suggested"]["small"]]
+                        .iter()
+                        .all(|tier| tier.is_null() || string(tier)),
+            ),
+        ];
+        if let Some((field, _)) = checks.iter().find(|(_, ok)| !ok) {
+            return Some(field);
+        }
+    }
+    None
 }
 
 /// The routes as the operator's change, applied: the change and the
@@ -283,9 +449,10 @@ pub(super) fn write_routes(
         "operations": operations,
     });
     let (_, submitted) = opchange::submit(client, &body).map_err(|error| match error {
-        SubmitError::Unclear { field, change } => {
-            NotWritten::new(change.clone(), unclear(output, field, change, true))
-        }
+        SubmitError::Unclear { field, change } => NotWritten::new(
+            change.clone(),
+            unclear(output, field, change, choice.stored),
+        ),
         SubmitError::Client(error) if error.status() == Some(404) => NotWritten::new(
             None,
             failed(
@@ -293,7 +460,7 @@ pub(super) fn write_routes(
                 exit::NOT_FOUND,
                 &KeysMsg::SetupNotServed {
                     what: "POST /v2/changes".to_owned(),
-                    stored: true,
+                    stored: choice.stored,
                 },
             ),
         ),
@@ -301,7 +468,10 @@ pub(super) fn write_routes(
             NotWritten::new(None, CliError::from_client(&error, client, output))
         }
     })?;
-    let (id, digest) = approved(output, submitted)?;
+    let (id, digest) = approved(output, submitted, choice)?;
+    if choice.enable {
+        factory_only(output, client, &id, &digest, choice.stored)?;
+    }
     let (_, applied) = opchange::apply(client, &id, &digest);
     let applied = applied.map_err(|error| {
         NotWritten::new(
@@ -328,6 +498,7 @@ pub(super) fn write_routes(
             KeysMsg::SetupRolledBack {
                 change: id.clone(),
                 reason,
+                stored: choice.stored,
             },
         ),
         Applied::Superseded => (
@@ -394,23 +565,10 @@ fn plan(
         })
     };
     let listed = served("/v2/models/providers")?;
-    let providers = listed["providers"].as_array().cloned().unwrap_or_default();
-    let Some(entry) = providers
-        .iter()
-        .find(|entry| entry["id"] == provider.as_str())
-    else {
-        return Err(failed(
-            output,
-            exit::NOT_FOUND,
-            &KeysMsg::ProviderNotRegistered {
-                registered: providers
-                    .iter()
-                    .filter_map(|entry| entry["id"].as_str())
-                    .map(sanitize_line)
-                    .collect(),
-            },
-        ));
-    };
+    if let Some(field) = unreadable_providers(&listed) {
+        return Err(unclear(output, field, None, false));
+    }
+    let entry = listed_entry(output, &listed, provider)?;
     if entry["enabled"] != true {
         return Err(failed(
             output,
@@ -474,6 +632,29 @@ fn plan(
         model,
         view,
     })
+}
+
+/// `provider`'s entry in `GET /v2/models/providers`, or exit 7 with the
+/// providers that are registered.
+fn listed_entry(output: Output, listed: &Value, provider: &ProviderId) -> Result<Value, CliError> {
+    let providers = listed["providers"].as_array().cloned().unwrap_or_default();
+    providers
+        .iter()
+        .find(|entry| entry["id"] == provider.as_str())
+        .cloned()
+        .ok_or_else(|| {
+            failed(
+                output,
+                exit::NOT_FOUND,
+                &KeysMsg::ProviderNotRegistered {
+                    registered: providers
+                        .iter()
+                        .filter_map(|entry| entry["id"].as_str())
+                        .map(sanitize_line)
+                        .collect(),
+                },
+            )
+        })
 }
 
 /// `POST /v2/models/probe` with the model the routes will name: its
@@ -584,7 +765,11 @@ fn routes_toml(view: &Value, provider: &ProviderId, strong: &str, small: &str) -
 
 /// T02's decision on the submitted change: its id and digest when it is
 /// approved, otherwise what to say and the exit (T10 §4.4).
-fn approved(output: Output, submitted: Submitted) -> Result<(String, String), NotWritten> {
+fn approved(
+    output: Output,
+    submitted: Submitted,
+    choice: &Choice,
+) -> Result<(String, String), NotWritten> {
     match submitted {
         Submitted::Approved { id, digest } => Ok((id, digest)),
         Submitted::NeedsApproval {
@@ -596,6 +781,8 @@ fn approved(output: Output, submitted: Submitted) -> Result<(String, String), No
                 change: id.clone(),
                 reasons,
                 withdrawn,
+                stored: choice.stored,
+                enabling: choice.enable.then(|| choice.provider.to_string()),
             };
             Err(NotWritten::new(
                 Some(id),
@@ -611,6 +798,7 @@ fn approved(output: Output, submitted: Submitted) -> Result<(String, String), No
             let message = KeysMsg::SetupRefused {
                 change: id.clone(),
                 reasons,
+                stored: choice.stored,
             };
             Err(NotWritten::new(Some(id), failed(output, exit, &message)))
         }

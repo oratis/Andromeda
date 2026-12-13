@@ -992,14 +992,25 @@ pub(crate) enum KeysMsg {
         change: String,
         reasons: String,
         withdrawn: bool,
+        /// A key was stored by this command.
+        stored: bool,
+        /// The provider the change enables too, when it does.
+        enabling: Option<String>,
     },
     SetupRefused {
         change: String,
         reasons: String,
+        stored: bool,
     },
     SetupRolledBack {
         change: String,
         reason: String,
+        stored: bool,
+    },
+    SetupProvidersNotFactory {
+        change: String,
+        withdrawn: bool,
+        stored: bool,
     },
     SetupSuperseded {
         change: String,
@@ -1045,6 +1056,17 @@ pub(crate) enum KeysMsg {
         display: String,
         id: String,
         enabled: bool,
+        /// Listed by the menu's `1`, which has no step 4.
+        menu: bool,
+    },
+    WizardEnableNeedsApproval {
+        separation: String,
+    },
+    WizardKeepsKey {
+        name: String,
+    },
+    WizardKeyNotDeleted {
+        name: String,
     },
     WizardChooseProviders,
     WizardBadChoice,
@@ -1112,6 +1134,13 @@ pub(crate) enum KeysMsg {
     },
     WizardCannotEnable {
         provider: String,
+    },
+    WizardCannotEnablePriced {
+        provider: String,
+    },
+    WizardViewsDiffer {
+        providers: u64,
+        routes: u64,
     },
     WizardMenu,
     WizardMenuPrompt,
@@ -1617,6 +1646,9 @@ mod tests {
     }
 
     fn keys_variant(message: &KeysMsg) -> &'static str {
+        if let Some(name) = setup_variant(message) {
+            return name;
+        }
         match message {
             KeysMsg::OnCommandLine => "Keys::OnCommandLine",
             KeysMsg::NeedsInput => "Keys::NeedsInput",
@@ -1661,6 +1693,14 @@ mod tests {
             KeysMsg::RemoveNeedsYes { .. } => "Keys::RemoveNeedsYes",
             KeysMsg::Removed { .. } => "Keys::Removed",
             KeysMsg::FileNotOwned => "Keys::FileNotOwned",
+            _ => unreachable!("a setup message is named by setup_variant"),
+        }
+    }
+
+    /// `setup` and its wizard's messages (T10-5), apart so neither list
+    /// grows past a screen.
+    fn setup_variant(message: &KeysMsg) -> Option<&'static str> {
+        Some(match message {
             KeysMsg::SetupNeedsFlags => "Keys::SetupNeedsFlags",
             KeysMsg::SetupStopped => "Keys::SetupStopped",
             KeysMsg::SetupNotServed { .. } => "Keys::SetupNotServed",
@@ -1673,6 +1713,7 @@ mod tests {
             KeysMsg::SetupNeedsApproval { .. } => "Keys::SetupNeedsApproval",
             KeysMsg::SetupRefused { .. } => "Keys::SetupRefused",
             KeysMsg::SetupRolledBack { .. } => "Keys::SetupRolledBack",
+            KeysMsg::SetupProvidersNotFactory { .. } => "Keys::SetupProvidersNotFactory",
             KeysMsg::SetupSuperseded { .. } => "Keys::SetupSuperseded",
             KeysMsg::SetupUnverified { .. } => "Keys::SetupUnverified",
             KeysMsg::SetupUnknown { .. } => "Keys::SetupUnknown",
@@ -1684,6 +1725,9 @@ mod tests {
             KeysMsg::WizardState { .. } => "Keys::WizardState",
             KeysMsg::WizardStep { .. } => "Keys::WizardStep",
             KeysMsg::WizardProviderRow { .. } => "Keys::WizardProviderRow",
+            KeysMsg::WizardEnableNeedsApproval { .. } => "Keys::WizardEnableNeedsApproval",
+            KeysMsg::WizardKeepsKey { .. } => "Keys::WizardKeepsKey",
+            KeysMsg::WizardKeyNotDeleted { .. } => "Keys::WizardKeyNotDeleted",
             KeysMsg::WizardChooseProviders => "Keys::WizardChooseProviders",
             KeysMsg::WizardBadChoice => "Keys::WizardBadChoice",
             KeysMsg::WizardNoKeyNeeded { .. } => "Keys::WizardNoKeyNeeded",
@@ -1711,11 +1755,14 @@ mod tests {
             KeysMsg::WizardDone => "Keys::WizardDone",
             KeysMsg::WizardEnded { .. } => "Keys::WizardEnded",
             KeysMsg::WizardCannotEnable { .. } => "Keys::WizardCannotEnable",
+            KeysMsg::WizardCannotEnablePriced { .. } => "Keys::WizardCannotEnablePriced",
+            KeysMsg::WizardViewsDiffer { .. } => "Keys::WizardViewsDiffer",
             KeysMsg::WizardMenu => "Keys::WizardMenu",
             KeysMsg::WizardMenuPrompt => "Keys::WizardMenuPrompt",
             KeysMsg::WizardCurrentProvider { .. } => "Keys::WizardCurrentProvider",
             KeysMsg::WizardCurrentRoute { .. } => "Keys::WizardCurrentRoute",
-        }
+            _ => return None,
+        })
     }
 
     /// The `exec` variant's name, for the coverage test.
@@ -1928,6 +1975,7 @@ mod tests {
         "Keys::SetupNeedsTerminal",
         "Keys::SetupNotEnabled",
         "Keys::SetupNotServed",
+        "Keys::SetupProvidersNotFactory",
         "Keys::SetupRefused",
         "Keys::SetupRolledBack",
         "Keys::SetupRoutesKept",
@@ -1945,6 +1993,7 @@ mod tests {
         "Keys::WizardActivated",
         "Keys::WizardBadChoice",
         "Keys::WizardCannotEnable",
+        "Keys::WizardCannotEnablePriced",
         "Keys::WizardChooseProviders",
         "Keys::WizardConfirm",
         "Keys::WizardCurrentProvider",
@@ -1952,8 +2001,11 @@ mod tests {
         "Keys::WizardDefaultPrompt",
         "Keys::WizardDefaultProvider",
         "Keys::WizardDone",
+        "Keys::WizardEnableNeedsApproval",
         "Keys::WizardEnded",
         "Keys::WizardIdentity",
+        "Keys::WizardKeepsKey",
+        "Keys::WizardKeyNotDeleted",
         "Keys::WizardManualPrompt",
         "Keys::WizardMenu",
         "Keys::WizardMenuPrompt",
@@ -1979,6 +2031,7 @@ mod tests {
         "Keys::WizardStrongPrompt",
         "Keys::WizardTitle",
         "Keys::WizardUnroutable",
+        "Keys::WizardViewsDiffer",
         "NeedsOperatorHarness",
         "NeedsOperatorOther",
         "NeedsOperatorTool",
@@ -2622,19 +2675,52 @@ mod tests {
                 change: "0b6f2c1e".into(),
                 reasons: "adds_egress".into(),
                 withdrawn: true,
+                stored: true,
+                enabling: None,
             },
             KeysMsg::SetupNeedsApproval {
                 change: "0b6f2c1e".into(),
                 reasons: "adds_egress".into(),
                 withdrawn: false,
+                stored: true,
+                enabling: None,
+            },
+            KeysMsg::SetupNeedsApproval {
+                change: "0b6f2c1e".into(),
+                reasons: "ring1_loosen".into(),
+                withdrawn: true,
+                stored: false,
+                enabling: Some("local".into()),
             },
             KeysMsg::SetupRefused {
                 change: "0b6f2c1e".into(),
                 reasons: "manifest_invalid".into(),
+                stored: true,
+            },
+            KeysMsg::SetupRefused {
+                change: "0b6f2c1e".into(),
+                reasons: "manifest_invalid".into(),
+                stored: false,
             },
             KeysMsg::SetupRolledBack {
                 change: "0b6f2c1e".into(),
                 reason: "model.route failed".into(),
+                stored: true,
+            },
+            KeysMsg::SetupRolledBack {
+                change: "0b6f2c1e".into(),
+                reason: "model.route failed".into(),
+                stored: false,
+            },
+            KeysMsg::SetupProvidersNotFactory {
+                change: "0b6f2c1e".into(),
+                withdrawn: true,
+                stored: true,
+            },
+            KeysMsg::SetupProvidersNotFactory {
+                change: "0b6f2c1e".into(),
+                withdrawn: false,
+                stored: false,
             },
             KeysMsg::SetupSuperseded {
                 change: "0b6f2c1e".into(),
@@ -2685,6 +2771,23 @@ mod tests {
                 display: "Local OpenAI-compatible endpoint".into(),
                 id: "local".into(),
                 enabled: false,
+                menu: false,
+            },
+            KeysMsg::WizardProviderRow {
+                index: 8,
+                display: "Local OpenAI-compatible endpoint".into(),
+                id: "local".into(),
+                enabled: false,
+                menu: true,
+            },
+            KeysMsg::WizardEnableNeedsApproval {
+                separation: "degraded".into(),
+            },
+            KeysMsg::WizardKeepsKey {
+                name: "anthropic_api_key".into(),
+            },
+            KeysMsg::WizardKeyNotDeleted {
+                name: "anthropic_api_key".into(),
             },
             KeysMsg::WizardChooseProviders,
             KeysMsg::WizardBadChoice,
@@ -2750,6 +2853,13 @@ mod tests {
             },
             KeysMsg::WizardCannotEnable {
                 provider: "local".into(),
+            },
+            KeysMsg::WizardCannotEnablePriced {
+                provider: "local".into(),
+            },
+            KeysMsg::WizardViewsDiffer {
+                providers: 3,
+                routes: 4,
             },
             KeysMsg::WizardMenu,
             KeysMsg::WizardMenuPrompt,

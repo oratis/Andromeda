@@ -147,8 +147,13 @@
 [Keys::SetupActivated] Generation 2 is active (change 0b6f2c1e): chat · plan · execute · triage · summarize → anthropic claude-mock-x. It passed its verification.
 [Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet: it was withdrawn. The key is stored; the routes are unchanged.
 [Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet: it could not be withdrawn and waits for an approval, but approving it applies nothing. The key is stored; the routes are unchanged.
+[Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (ring1_loosen), which this CLI does not give a change yet: it was withdrawn. Enabling local is a Ring 1 loosening, which T02 lets through without asking only under full principal separation. The routes are unchanged.
 [Keys::SetupRefused] andromedad refused change 0b6f2c1e (manifest_invalid): the key is stored; the routes are unchanged.
+[Keys::SetupRefused] andromedad refused change 0b6f2c1e (manifest_invalid): the routes are unchanged.
 [Keys::SetupRolledBack] Change 0b6f2c1e was rolled back: the new generation failed its verification (model.route failed). The key is stored; the routes are as they were.
+[Keys::SetupRolledBack] Change 0b6f2c1e was rolled back: the new generation failed its verification (model.route failed). The routes are as they were.
+[Keys::SetupProvidersNotFactory] Enabling the provider replaces the whole of models/providers.toml, and the preview of change 0b6f2c1e would remove lines from it (or could not be read): setup does not replace a file that holds more than the factory's. The change was withdrawn; nothing was applied. The key is stored.
+[Keys::SetupProvidersNotFactory] Enabling the provider replaces the whole of models/providers.toml, and the preview of change 0b6f2c1e would remove lines from it (or could not be read): setup does not replace a file that holds more than the factory's. The change could not be withdrawn: it stays approved and unapplied (POST /v2/changes/0b6f2c1e/withdraw withdraws it); nothing was applied.
 [Keys::SetupSuperseded] Another generation was activated while change 0b6f2c1e waited: it was not applied. Run the command again.
 [Keys::SetupUnverified] Generation 2 (change 0b6f2c1e) was applied, but its verification failed and it could not be rolled back (verification_unrecovered): the current generation needs a person. `andromeda doctor` shows what fails; `sudo andromeda rescue rollback --last-good` returns to the last good generation.
 [Keys::SetupUnknown] Change 0b6f2c1e was submitted, but what became of it is not known (the connection closed): `andromeda doctor` shows the current generation.
@@ -161,7 +166,11 @@
 [Keys::WizardPostureNote]            setup does not change the posture. To tighten it to personal: set [posture] force_kind in /opt/example/andromedad.toml, then restart andromedad.
 [Keys::WizardState] Now       no key stored, no default model.
 [Keys::WizardStep] Step 1 of 4  choose providers (andromeda keys add adds more later)
-[Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   not enabled; choosing it enables it in step 4
+[Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   not enabled; enabled in step 4 if it becomes the default provider
+[Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   not enabled; storing a key does not enable it (2 makes it the default and enables it)
+[Keys::WizardEnableNeedsApproval] With principal separation degraded, enabling a provider needs an approval, which setup cannot give yet: a change that enables one is withdrawn (exit 5).
+[Keys::WizardKeepsKey] anthropic_api_key is kept as it is.
+[Keys::WizardKeyNotDeleted] andromedad did not delete anthropic_api_key: it is still stored.
 [Keys::WizardChooseProviders] Numbers, several separated by commas: 
 [Keys::WizardBadChoice] Not one of the choices; try again.
 [Keys::WizardNoKeyNeeded] local needs no key.
@@ -182,13 +191,15 @@
 [Keys::WizardPlanTitle] A new generation will hold:
 [Keys::WizardPlanStrong]   models/routes.toml   chat · plan · execute   anthropic   claude-mock-b
 [Keys::WizardPlanSmall]                        triage · summarize      anthropic   claude-mock-a
-[Keys::WizardPlanEnable]   models/providers.toml   local enabled
+[Keys::WizardPlanEnable]   models/providers.toml   local enabled (the whole file is replaced; it holds only the factory's)
 [Keys::WizardPlanRestart] LISA restarts once to use the new routes; conversations in progress are resumed by LISA.
 [Keys::WizardConfirm] Continue? [Y/n]: 
 [Keys::WizardActivated] Generation 2 is active (change 0b6f2c1e); it passed its verification.
 [Keys::WizardDone] Done. Model usage: andromeda usage. Keys: andromeda keys list.
 [Keys::WizardEnded] Stopped: the keys stored stay (anthropic_api_key); no routes were written. Run andromeda setup again to choose the default model.
 [Keys::WizardCannotEnable] local cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite.
+[Keys::WizardCannotEnablePriced] local cannot be enabled here: models/providers.toml turns pricing on ([pricing]), and setup would replace that whole file.
+[Keys::WizardViewsDiffer] andromedad's providers (generation 3) and routes (generation 4) come from different generations: run andromeda setup again.
 [Keys::WizardMenu] 1) add a provider  2) change the default model  3) test every key  q) quit
 [Keys::WizardMenuPrompt] Choose: 
 [Keys::WizardCurrentProvider]   anthropic    key stored

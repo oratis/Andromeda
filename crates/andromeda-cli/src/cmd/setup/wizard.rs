@@ -2,30 +2,36 @@
 //! on a first run, the menu once something is configured.
 //!
 //! - **First run** = no enabled provider has its key stored, and no `chat`
-//!   route is written (`GET /v2/models/providers`, `GET /v2/models/routes`;
-//!   nothing is kept locally, T10 §4.11).
-//! - **Step 1**: providers, by number, several separated by commas; one not
-//!   enabled is enabled with the routes in step 4 (only while the
-//!   providers file holds no override: the wizard rewrites none).
-//! - **Step 2**: each key typed without echo, stored (`source: tty`) and
-//!   probed; a failed probe offers `r` (type it again), `k` (keep it and go
+//!   route is written (`GET /v2/models/providers`, `GET /v2/models/routes`,
+//!   both read as ADR 0007 asks; nothing is kept locally, T10 §4.11).
+//! - **Step 1**: providers, by number, several separated by commas. One not
+//!   enabled is enabled in step 4 when it becomes the default provider, and
+//!   only over the factory's providers file ([`enable_refusal`] first, the
+//!   change's preview last). Without full principal separation enabling
+//!   needs an approval setup cannot give yet, which step 1 says.
+//! - **Step 2**: each key typed without echo (one already stored only after
+//!   a `[y/N]`), stored (`source: tty`) and probed; a failed probe, or one
+//!   that could not be made, offers `r` (type it again), `k` (keep it and go
 //!   on) or `s` (delete it and skip the provider).
-//! - **Step 3**: the default provider (when several have keys), then its
+//! - **Step 3**: the default provider (when several are left), then its
 //!   models from the probe's `models_sample`, filtered by the provider's
 //!   `models` patterns, 20 to a page, filtered by a keyword, or typed by
 //!   hand (`m`); the strong tier's default is the registry's suggestion
 //!   when the list has it, the small tier's is the strong model. A model
-//!   LISA cannot route to the provider is refused; one the provider does
-//!   not list needs a `y`.
+//!   LISA cannot route to the provider is refused; one the list lacks is
+//!   probed by name (the sample holds at most 50) and needs a `y` unless
+//!   the provider lists it.
 //! - **Step 4**: what the new generation holds, `[Y/n]`, then the routes
 //!   (and the enabling) as the operator's change, said as `setup
 //!   --non-interactive` says it.
-//! - Ended early (end of input, an empty answer where one is needed, or
-//!   `n` at step 4): the keys stay, no routes are written, and what was
-//!   done and what to run next are said.
+//! - **Ended early** (end of input, `n` at step 4, or nothing left to
+//!   route): the keys stay, no routes are written, and one message says
+//!   which keys stay and what to run next. A failed request or a refusal
+//!   says why, with T10 §4.4's exit, and the same.
 //! - **Menu**: the providers and routes now, then `1` add a provider (steps
-//!   1 and 2), `2` change the default model (steps 3 and 4, the models from
-//!   a fresh probe), `3` test every key (`keys test`), `q` quit.
+//!   1 and 2: storing a key enables nothing), `2` change the default model
+//!   (steps 3 and 4 among the providers with a key or needing none, the
+//!   models from a fresh probe), `3` test every key (`keys test`), `q` quit.
 
 use std::io::Write as _;
 
@@ -33,7 +39,10 @@ use andromeda_core::ProviderId;
 use andromeda_core::paths::{InstallLayout, Paths, install_layout};
 use serde_json::Value;
 
-use super::{Choice, Context, no_overrides, not_stopped, probe, unclear, unreadable, write_routes};
+use super::{
+    Choice, Context, enable_refusal, not_stopped, probe, unclear, unreadable, unreadable_providers,
+    write_routes,
+};
 use crate::client::{Client, Method};
 use crate::cmd::keys::{self, failed, note};
 use crate::failure::{CliError, exit};
@@ -43,9 +52,17 @@ use crate::output::{Output, sanitize_line};
 /// A page of the model list.
 const PAGE: usize = 20;
 
-/// Why the wizard stops before step 4 wrote anything: the keys stored so
-/// far stay.
-struct Ended;
+/// The longest answer read as one; a longer line is dropped whole.
+const LINE: usize = 1024;
+
+/// Why the wizard stops before step 4 wrote anything; the keys stored so
+/// far stay either way.
+enum Halt {
+    /// End of input, `n` at step 4, or nothing left to route.
+    Ended,
+    /// A request failed or a check refused: said, with its exit.
+    Failed(CliError),
+}
 
 /// Runs `setup` on a terminal.
 ///
@@ -69,17 +86,16 @@ pub(crate) fn run(context: &Context) -> Result<(), CliError> {
     loop {
         state.show(output)?;
         let _ = output.line(&Msg::Keys(KeysMsg::WizardMenu));
-        let answer = match ask(output, &KeysMsg::WizardMenuPrompt) {
-            Ok(answer) => answer,
-            Err(Ended) => return Ok(()),
+        let Ok(answer) = ask(output, &KeysMsg::WizardMenuPrompt) else {
+            return Ok(());
         };
         let mut stored = Vec::new();
         let outcome = match answer.as_str() {
-            "1" => add_providers(context, &client, &state, &mut stored).map(|_| None),
+            "1" => add_providers(context, &client, &state, &mut stored, true).map(|_| None),
             "2" => change_model(context, &client, &state),
             "3" => {
                 if let Err(error) = keys::test_all(context) {
-                    let _ = writeln!(std::io::stderr(), "{}", error.message);
+                    say(&error);
                 }
                 Ok(None)
             }
@@ -92,15 +108,18 @@ pub(crate) fn run(context: &Context) -> Result<(), CliError> {
         match outcome {
             Ok(Some(done)) => return done,
             Ok(None) => state = State::read(context, &client)?,
-            Err(Ended) => return finish(output, Err(Ended), &stored),
+            Err(halt) => return finish(output, Err(halt), &stored),
         }
     }
 }
 
-/// The providers and routes andromedad reports now.
+/// The providers and routes andromedad reports now, and the posture.
 struct State {
+    /// `GET /v2/models/providers` as answered.
+    listing: Value,
     providers: Vec<Value>,
     view: Value,
+    posture: Option<Value>,
 }
 
 impl State {
@@ -122,36 +141,62 @@ impl State {
                 }
             })
         };
-        let providers = served("/v2/models/providers")?["providers"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let listing = served("/v2/models/providers")?;
+        if let Some(field) = unreadable_providers(&listing) {
+            return Err(unclear(output, field, None, false));
+        }
+        let providers = listing["providers"].as_array().cloned().unwrap_or_default();
         let view = served("/v2/models/routes")?;
         if let Some(field) = unreadable(&view) {
             return Err(unclear(output, field, None, false));
         }
-        Ok(Self { providers, view })
+        let posture = client
+            .send(Method::Get, "/v2/posture", None)
+            .ok()
+            .map(|answer| answer["posture"].clone());
+        Ok(Self {
+            listing,
+            providers,
+            view,
+            posture,
+        })
     }
 
     /// F01 §3.1.
     fn first_run(&self) -> bool {
-        let keyed = self
-            .providers
-            .iter()
-            .any(|entry| entry["enabled"] == true && entry["secret_present"] == true);
-        let routed = self.view["routes"].as_array().is_some_and(|routes| {
+        self.keyed().is_empty() && !self.routed()
+    }
+
+    fn routed(&self) -> bool {
+        self.view["routes"].as_array().is_some_and(|routes| {
             routes
                 .iter()
                 .any(|route| route["purpose"] == "chat" && route["inherited"] == false)
-        });
-        !keyed && !routed
+        })
     }
 
+    /// The enabled providers whose key is stored.
     fn keyed(&self) -> Vec<&Value> {
         self.providers
             .iter()
             .filter(|entry| entry["enabled"] == true && entry["secret_present"] == true)
             .collect()
+    }
+
+    /// What the menu's `2` can route to: a provider whose key is stored,
+    /// or one that needs none (`secret` is `null`), enabled or not.
+    fn routable(&self) -> Vec<&Value> {
+        self.providers
+            .iter()
+            .filter(|entry| entry["secret_present"] == true || entry["secret"].is_null())
+            .collect()
+    }
+
+    /// The posture's principal separation, when andromedad says it.
+    fn separation(&self) -> Option<String> {
+        self.posture.as_ref()?["principal_separation"]
+            .as_str()
+            .map(sanitize_line)
     }
 
     /// The menu's picture of what is configured.
@@ -180,6 +225,15 @@ fn text(value: &Value) -> String {
     value.as_str().map(sanitize_line).unwrap_or_default()
 }
 
+/// A failure the wizard goes on after, on stderr.
+fn say(error: &CliError) {
+    let _ = writeln!(std::io::stderr(), "{}", error.message);
+}
+
+fn yes(answer: &str) -> bool {
+    answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+}
+
 /// The version, who is asking, the posture (never changed here) and what
 /// is configured.
 fn header(context: &Context, client: &Client, state: &State) -> Result<(), CliError> {
@@ -194,8 +248,7 @@ fn header(context: &Context, client: &Client, state: &State) -> Result<(), CliEr
             uid: whoami["uid"].as_u64(),
         }))?;
     }
-    if let Ok(answer) = client.send(Method::Get, "/v2/posture", None) {
-        let posture = &answer["posture"];
+    if let Some(posture) = &state.posture {
         let field = |key: &str| posture[key].as_str().map(sanitize_line);
         output.line(&Msg::Doctor(DoctorMsg::PostureLine {
             kind: field("kind"),
@@ -219,52 +272,61 @@ fn header(context: &Context, client: &Client, state: &State) -> Result<(), CliEr
             }))?;
         }
     }
-    let routed = state.view["routes"].as_array().is_some_and(|routes| {
-        routes
-            .iter()
-            .any(|route| route["purpose"] == "chat" && route["inherited"] == false)
-    });
     output.line(&Msg::Keys(KeysMsg::WizardState {
         keys: state.keyed().len(),
-        routed,
+        routed: state.routed(),
     }))
 }
 
 /// A line typed after `prompt` (on stderr), trimmed; end of input ends
-/// the wizard.
-fn ask(output: Output, prompt: &KeysMsg) -> Result<String, Ended> {
-    let mut stderr = std::io::stderr();
-    let _ = stderr.write_all(output.render(&Msg::Keys(prompt.clone())).as_bytes());
-    let _ = stderr.flush();
-    let line = keys::read_stdin(1024, true).map_err(|_| Ended)?;
-    if line.is_empty() {
-        return Err(Ended);
+/// the wizard. A line longer than [`LINE`] is read to its end and dropped,
+/// so its rest is not taken for the next answer.
+fn ask(output: Output, prompt: &KeysMsg) -> Result<String, Halt> {
+    loop {
+        let mut stderr = std::io::stderr();
+        let _ = stderr.write_all(output.render(&Msg::Keys(prompt.clone())).as_bytes());
+        let _ = stderr.flush();
+        let line = keys::read_stdin(LINE, true).map_err(|_| Halt::Ended)?;
+        if line.is_empty() {
+            return Err(Halt::Ended);
+        }
+        if line.ends_with(b"\n") || line.len() < LINE {
+            return Ok(String::from_utf8_lossy(&line).trim().to_owned());
+        }
+        loop {
+            let rest = keys::read_stdin(LINE, true).map_err(|_| Halt::Ended)?;
+            if rest.is_empty() || rest.ends_with(b"\n") {
+                break;
+            }
+        }
+        note(output, KeysMsg::WizardBadChoice);
     }
-    Ok(String::from_utf8_lossy(&line).trim().to_owned())
 }
 
-/// Steps 1 to 4: what the change came to, or ended before it.
+/// Steps 1 to 4: what the change came to, or why the wizard stopped.
 fn wizard(
     context: &Context,
     client: &Client,
     state: &State,
     stored: &mut Vec<String>,
-) -> Result<Result<(), CliError>, Ended> {
-    let keyed = add_providers(context, client, state, stored)?;
-    let Some(choice) = choose(context.output, state, &keyed)? else {
-        return Err(Ended);
+) -> Result<Result<(), CliError>, Halt> {
+    let keyed = add_providers(context, client, state, stored, false)?;
+    let Some(choice) = choose(context, client, state, &keyed, !stored.is_empty())? else {
+        return Err(Halt::Ended);
     };
-    confirm_and_apply(context, client, state, &choice)?.ok_or(Ended)
+    confirm_and_apply(context, client, state, &choice)
 }
 
 /// Steps 1 and 2: the providers chosen, each with its key stored (and the
-/// probe's result, `None` when andromedad does not probe yet).
+/// probe's result, when there is one). `menu`: the menu's `1`, which has
+/// no step 4, so it enables nothing.
 fn add_providers(
     context: &Context,
     client: &Client,
     state: &State,
     stored: &mut Vec<String>,
-) -> Result<Vec<(Value, Option<Value>)>, Ended> {
+    menu: bool,
+) -> Result<Vec<(Value, Option<Value>)>, Halt> {
     let output = context.output;
     let _ = output.line(&Msg::Keys(KeysMsg::WizardStep { step: 1, total: 4 }));
     for (index, entry) in state.providers.iter().enumerate() {
@@ -273,7 +335,18 @@ fn add_providers(
             display: text(&entry["display_name"]),
             id: text(&entry["id"]),
             enabled: entry["enabled"] == true,
+            menu,
         }));
+    }
+    // Enabling is a Ring 1 loosening (T05 §4.4.4): T02 lets it through
+    // without asking only under full principal separation (#435 review).
+    let disabled = state.providers.iter().any(|entry| entry["enabled"] != true);
+    if !menu
+        && disabled
+        && let Some(separation) = state.separation()
+        && separation != "full"
+    {
+        note(output, KeysMsg::WizardEnableNeedsApproval { separation });
     }
     let chosen: Vec<Value> = loop {
         let answer = ask(output, &KeysMsg::WizardChooseProviders)?;
@@ -298,6 +371,8 @@ fn add_providers(
         let Ok(provider) = ProviderId::new(entry["id"].as_str().unwrap_or_default()) else {
             continue;
         };
+        // `unreadable_providers` let through a valid name or an explicit
+        // `null` only, and only `null` means no key (ADR 0007).
         let Some(secret) = entry["secret"].as_str().map(str::to_owned) else {
             let _ = output.line(&Msg::Keys(KeysMsg::WizardNoKeyNeeded {
                 provider: provider.to_string(),
@@ -314,14 +389,18 @@ fn add_providers(
 
 /// What became of one provider's key in step 2.
 enum Key {
-    /// Stored, with the probe's result (`None`: andromedad does not probe).
+    /// Stored, with the probe's result: `None` when there is none
+    /// (andromedad does not probe, or the probe could not be made and the
+    /// key was kept).
     Kept(Option<Value>),
-    /// Deleted, and the provider skipped.
+    /// Deleted (or, if andromedad would not, said to be still stored), and
+    /// the provider skipped.
     Skipped,
 }
 
-/// One provider's key, typed, stored and probed until it passes, is kept,
-/// or is deleted.
+/// One provider's key: one already stored is replaced only after a
+/// `[y/N]` (T10 §4.6.1); a typed one is stored and probed until it
+/// passes, is kept, or is deleted.
 fn enter_key(
     context: &Context,
     client: &Client,
@@ -329,21 +408,43 @@ fn enter_key(
     entry: &Value,
     secret: &str,
     stored: &mut Vec<String>,
-) -> Result<Key, Ended> {
+) -> Result<Key, Halt> {
     let output = context.output;
+    if entry["secret_present"] == true && !stored.iter().any(|name| name == secret) {
+        let replace = KeysMsg::ReplacePrompt {
+            name: secret.to_owned(),
+            set_at: None,
+        };
+        if !yes(&ask(output, &replace)?) {
+            note(
+                output,
+                KeysMsg::WizardKeepsKey {
+                    name: secret.to_owned(),
+                },
+            );
+            let result = match probe(context, client, provider, None) {
+                Ok(result) => result,
+                Err(error) => {
+                    say(&error);
+                    None
+                }
+            };
+            if let Some(probed) = &result {
+                report_probe(output, provider, probed);
+            }
+            return Ok(Key::Kept(result));
+        }
+    }
     let display = text(&entry["display_name"]);
     loop {
-        let key = keys::read_typed(output, Some(&display)).map_err(|_| Ended)?;
+        let key = keys::read_typed(output, Some(&display)).map_err(|_| Halt::Ended)?;
         let body = keys::put_body(&key, "tty");
         drop(key);
-        let put =
-            context.request_bytes(client, Method::Put, &format!("/v2/secrets/{secret}"), &body);
-        let created = match put {
+        let path = format!("/v2/secrets/{secret}");
+        // A failed PUT ends the wizard with its own exit (T10 §4.4).
+        let created = match context.request_bytes(client, Method::Put, &path, &body) {
             Ok(answer) => answer["created"] != false,
-            Err(error) => {
-                let _ = writeln!(std::io::stderr(), "{}", error.message);
-                return Err(Ended);
-            }
+            Err(error) => return Err(Halt::Failed(error)),
         };
         if !stored.iter().any(|name| name == secret) {
             stored.push(secret.to_owned());
@@ -352,25 +453,23 @@ fn enter_key(
             name: Some(secret.to_owned()),
             created,
         }));
-        let result = match probe(context, client, provider, None) {
-            Ok(result) => result,
+        let failed_probe = match probe(context, client, provider, None) {
+            Ok(None) => return Ok(Key::Kept(None)),
+            Ok(Some(probed)) if probed["ok"] == true => {
+                report_probe(output, provider, &probed);
+                return Ok(Key::Kept(Some(probed)));
+            }
+            Ok(Some(probed)) => {
+                report_probe(output, provider, &probed);
+                Some(probed)
+            }
+            // Not "andromedad does not probe": the key is untested, and
+            // the choice is the operator's (#435 review).
             Err(error) => {
-                let _ = writeln!(std::io::stderr(), "{}", error.message);
+                say(&error);
                 None
             }
         };
-        let Some(probed) = &result else {
-            return Ok(Key::Kept(None));
-        };
-        if probed["ok"] == true {
-            let _ = output.line(&Msg::Keys(KeysMsg::ProbePassed {
-                provider: provider.to_string(),
-                status: keys::status_of(probed),
-                latency_ms: probed["latency_ms"].as_u64(),
-            }));
-            return Ok(Key::Kept(result));
-        }
-        note(output, keys::probe_failure(provider, probed));
         let _ = output.line(&Msg::Keys(KeysMsg::WizardRetryOptions {
             provider: provider.to_string(),
         }));
@@ -378,17 +477,9 @@ fn enter_key(
             let answer = ask(output, &KeysMsg::WizardRetryPrompt)?;
             match answer.as_str() {
                 "" | "r" | "R" => break,
-                "k" | "K" => return Ok(Key::Kept(result)),
+                "k" | "K" => return Ok(Key::Kept(failed_probe)),
                 "s" | "S" => {
-                    // ADR 0007: a key andromedad did not delete is still
-                    // stored, and is said to be when the wizard ends.
-                    match client.send(Method::Delete, &format!("/v2/secrets/{secret}"), None) {
-                        Ok(_) => stored.retain(|name| name != secret),
-                        Err(error) => {
-                            let error = CliError::from_client(&error, client, output);
-                            let _ = writeln!(std::io::stderr(), "{}", error.message);
-                        }
-                    }
+                    delete_key(output, client, secret, stored);
                     return Ok(Key::Skipped);
                 }
                 _ => note(output, KeysMsg::WizardBadChoice),
@@ -397,13 +488,47 @@ fn enter_key(
     }
 }
 
+/// A probe's result, said: passed, or why not.
+fn report_probe(output: Output, provider: &ProviderId, probed: &Value) {
+    if probed["ok"] == true {
+        let _ = output.line(&Msg::Keys(KeysMsg::ProbePassed {
+            provider: provider.to_string(),
+            status: keys::status_of(probed),
+            latency_ms: probed["latency_ms"].as_u64(),
+        }));
+    } else {
+        note(output, keys::probe_failure(provider, probed));
+    }
+}
+
+/// `s`: the key deleted; ADR 0007, one andromedad did not delete is said
+/// to be still stored, and stays in what the end of the wizard names.
+fn delete_key(output: Output, client: &Client, secret: &str, stored: &mut Vec<String>) {
+    match client.send(Method::Delete, &format!("/v2/secrets/{secret}"), None) {
+        Ok(_) => stored.retain(|name| name != secret),
+        Err(error) => {
+            say(&CliError::from_client(&error, client, output));
+            note(
+                output,
+                KeysMsg::WizardKeyNotDeleted {
+                    name: secret.to_owned(),
+                },
+            );
+        }
+    }
+}
+
 /// Step 3: the default provider and its strong and small models; `None`
-/// when no chosen provider has a key.
+/// when there is no provider to route to. `stored`: this command stored a
+/// key, so the outcome says it stays.
 fn choose(
-    output: Output,
+    context: &Context,
+    client: &Client,
     state: &State,
     keyed: &[(Value, Option<Value>)],
-) -> Result<Option<Choice>, Ended> {
+    stored: bool,
+) -> Result<Option<Choice>, Halt> {
+    let output = context.output;
     if keyed.is_empty() {
         note(output, KeysMsg::WizardNoKeyedProvider);
         return Ok(None);
@@ -430,17 +555,13 @@ fn choose(
     let Ok(provider) = ProviderId::new(entry["id"].as_str().unwrap_or_default()) else {
         return Ok(None);
     };
-    // Said before any model is chosen: enabling is refused when the
-    // providers file holds overrides setup would have to rewrite.
+    // Said before any model is chosen: enabling replaces the whole
+    // providers file, so it is refused unless the view shows nothing
+    // there to lose (#435 review; the preview proves the rest).
     let enable = entry["enabled"] != true;
-    if enable && !no_overrides(&state.providers) {
-        note(
-            output,
-            KeysMsg::WizardCannotEnable {
-                provider: provider.to_string(),
-            },
-        );
-        return Ok(None);
+    if enable && let Some(refusal) = enable_refusal(output, &state.listing, &state.view, &provider)
+    {
+        return Err(Halt::Failed(refusal));
     }
     let models = listed_models(entry, result.as_ref());
     let suggested = |tier: &str| {
@@ -451,27 +572,24 @@ fn choose(
     };
     let strong_default = suggested("strong")
         .filter(|m| models.is_none() || models.as_ref().is_some_and(|l| l.contains(m)));
-    let strong = pick_model(
-        output,
-        &provider,
+    let tier = Tier {
+        context,
+        client,
+        provider: &provider,
         entry,
-        models.as_deref(),
+        models: models.as_deref(),
+    };
+    let strong = tier.pick(
         (strong_default.as_deref(), suggested("strong").as_deref()),
         true,
     )?;
-    let small = pick_model(
-        output,
-        &provider,
-        entry,
-        models.as_deref(),
-        (Some(&strong), suggested("small").as_deref()),
-        false,
-    )?;
+    let small = tier.pick((Some(&strong), suggested("small").as_deref()), false)?;
     Ok(Some(Choice {
         provider,
         strong,
         small,
         enable,
+        stored,
     }))
 }
 
@@ -503,87 +621,139 @@ fn listed_models(entry: &Value, result: Option<&Value>) -> Option<Vec<String>> {
     (!models.is_empty()).then_some(models)
 }
 
-/// One tier's model: from the list (by number, a page at a time, or a
-/// keyword that filters it), typed by hand (`m`), or the default on Enter;
-/// `defaults` is the default and the release's recommendation.
-fn pick_model(
-    output: Output,
-    provider: &ProviderId,
-    entry: &Value,
-    models: Option<&[String]>,
-    defaults: (Option<&str>, Option<&str>),
-    strong: bool,
-) -> Result<String, Ended> {
-    let (default, recommended) = defaults;
-    let mut filter = String::new();
-    let mut page = 0;
-    loop {
-        let shown: Vec<&String> = models
-            .unwrap_or_default()
-            .iter()
-            .filter(|model| filter.is_empty() || model.to_lowercase().contains(&filter))
-            .collect();
-        page = show_models(
-            output,
-            provider,
-            models.is_some(),
-            &shown,
-            page,
-            recommended,
-        );
-        let default_index = default
-            .and_then(|d| shown.iter().position(|m| m.as_str() == d))
-            .map(|i| i + 1);
-        let prompt = if strong {
-            KeysMsg::WizardStrongPrompt {
-                default: default_index,
-            }
-        } else {
-            KeysMsg::WizardSmallPrompt
-        };
-        let answer = if models.is_some() {
-            ask(output, &prompt)?
-        } else {
-            String::from("m")
-        };
-        let model = match answer.as_str() {
-            "" => {
-                let Some(default) = default else {
-                    note(output, KeysMsg::WizardBadChoice);
+/// What choosing a tier's model reads: the provider, its registry entry,
+/// and the (filtered) model list.
+struct Tier<'a> {
+    context: &'a Context,
+    client: &'a Client,
+    provider: &'a ProviderId,
+    entry: &'a Value,
+    models: Option<&'a [String]>,
+}
+
+impl Tier<'_> {
+    /// One tier's model: from the list (by number, a page at a time, or a
+    /// keyword that filters it), typed by hand (`m`), or the default on
+    /// Enter; `defaults` is the default and the release's recommendation.
+    fn pick(&self, defaults: (Option<&str>, Option<&str>), strong: bool) -> Result<String, Halt> {
+        let output = self.context.output;
+        let (default, recommended) = defaults;
+        let mut filter = String::new();
+        let mut page = 0;
+        loop {
+            let shown: Vec<&String> = self
+                .models
+                .unwrap_or_default()
+                .iter()
+                .filter(|model| filter.is_empty() || model.to_lowercase().contains(&filter))
+                .collect();
+            page = show_models(
+                output,
+                self.provider,
+                self.models.is_some(),
+                &shown,
+                page,
+                recommended,
+            );
+            let default_index = default
+                .and_then(|d| shown.iter().position(|m| m.as_str() == d))
+                .map(|i| i + 1);
+            let prompt = if strong {
+                KeysMsg::WizardStrongPrompt {
+                    default: default_index,
+                }
+            } else {
+                KeysMsg::WizardSmallPrompt
+            };
+            let answer = if self.models.is_some() {
+                ask(output, &prompt)?
+            } else {
+                String::from("m")
+            };
+            let model = match answer.as_str() {
+                "" => {
+                    let Some(default) = default else {
+                        note(output, KeysMsg::WizardBadChoice);
+                        continue;
+                    };
+                    default.to_owned()
+                }
+                "m" | "M" => ask(output, &KeysMsg::WizardManualPrompt)?,
+                "n" | "N" => {
+                    page += 1;
                     continue;
-                };
-                default.to_owned()
-            }
-            "m" | "M" => ask(output, &KeysMsg::WizardManualPrompt)?,
-            "n" | "N" => {
-                page += 1;
-                continue;
-            }
-            "p" | "P" => {
-                page = page.saturating_sub(1);
-                continue;
-            }
-            number if number.chars().all(|c| c.is_ascii_digit()) => {
-                let picked = number
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|n| n.checked_sub(1))
-                    .and_then(|i| shown.get(i));
-                let Some(model) = picked else {
-                    note(output, KeysMsg::WizardBadChoice);
+                }
+                "p" | "P" => {
+                    page = page.saturating_sub(1);
                     continue;
-                };
-                (*model).clone()
+                }
+                number if number.chars().all(|c| c.is_ascii_digit()) => {
+                    let picked = number
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .and_then(|i| shown.get(i));
+                    let Some(model) = picked else {
+                        note(output, KeysMsg::WizardBadChoice);
+                        continue;
+                    };
+                    (*model).clone()
+                }
+                keyword => {
+                    filter = keyword.to_lowercase();
+                    page = 0;
+                    continue;
+                }
+            };
+            if !model.is_empty() && self.acceptable(&model)? {
+                return Ok(model);
             }
-            keyword => {
-                filter = keyword.to_lowercase();
-                page = 0;
-                continue;
-            }
-        };
-        if !model.is_empty() && acceptable(output, provider, entry, models, &model)? {
-            return Ok(model);
         }
+    }
+
+    /// Whether `model` may be routed: LISA can route it to the provider
+    /// (T05 §4.5.3); one the list lacks is probed by name (the sample holds
+    /// at most 50, T05 §4.11.3), and confirmed unless the provider lists
+    /// it.
+    fn acceptable(&self, model: &str) -> Result<bool, Halt> {
+        let output = self.context.output;
+        let prefix = match self.entry["family"].as_str() {
+            Some("anthropic") => Some("claude-"),
+            Some("gemini") => Some("gemini-"),
+            _ => None,
+        };
+        if let Some(prefix) = prefix
+            && !model.starts_with(prefix)
+        {
+            note(
+                output,
+                KeysMsg::WizardUnroutable {
+                    provider: self.provider.to_string(),
+                    prefix: prefix.to_owned(),
+                },
+            );
+            return Ok(false);
+        }
+        if let Some(models) = self.models
+            && !models.iter().any(|listed| listed == model)
+        {
+            let listed = probe(self.context, self.client, self.provider, Some(model))
+                .ok()
+                .flatten()
+                .is_some_and(|probed| probed["model_listed"] == true);
+            if listed {
+                return Ok(true);
+            }
+            let answer = ask(
+                output,
+                &KeysMsg::WizardNotListed {
+                    provider: self.provider.to_string(),
+                    model: sanitize_line(model),
+                },
+            )?;
+            return Ok(yes(&answer));
+        }
+        Ok(true)
     }
 }
 
@@ -622,55 +792,14 @@ fn show_models(
     page
 }
 
-/// Whether `model` may be routed: LISA can route it to the provider (T05
-/// §4.5.3), and one the provider does not list is confirmed.
-fn acceptable(
-    output: Output,
-    provider: &ProviderId,
-    entry: &Value,
-    models: Option<&[String]>,
-    model: &str,
-) -> Result<bool, Ended> {
-    let prefix = match entry["family"].as_str() {
-        Some("anthropic") => Some("claude-"),
-        Some("gemini") => Some("gemini-"),
-        _ => None,
-    };
-    if let Some(prefix) = prefix
-        && !model.starts_with(prefix)
-    {
-        note(
-            output,
-            KeysMsg::WizardUnroutable {
-                provider: provider.to_string(),
-                prefix: prefix.to_owned(),
-            },
-        );
-        return Ok(false);
-    }
-    if let Some(models) = models
-        && !models.iter().any(|listed| listed == model)
-    {
-        let answer = ask(
-            output,
-            &KeysMsg::WizardNotListed {
-                provider: provider.to_string(),
-                model: sanitize_line(model),
-            },
-        )?;
-        return Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"));
-    }
-    Ok(true)
-}
-
-/// Step 4: what the new generation holds, `[Y/n]`, then the change.
-/// `Ok(Some(..))` when the command is done (applied or refused).
+/// Step 4: what the new generation holds, `[Y/n]`, then the change: done
+/// (applied, or refused as `setup --non-interactive` says it).
 fn confirm_and_apply(
     context: &Context,
     client: &Client,
     state: &State,
     choice: &Choice,
-) -> Result<Option<Result<(), CliError>>, Ended> {
+) -> Result<Result<(), CliError>, Halt> {
     let output = context.output;
     let _ = output.line(&Msg::Keys(KeysMsg::WizardStep { step: 4, total: 4 }));
     let provider = choice.provider.to_string();
@@ -688,61 +817,67 @@ fn confirm_and_apply(
     }
     let _ = output.line(&Msg::Keys(KeysMsg::WizardPlanRestart));
     let answer = ask(output, &KeysMsg::WizardConfirm)?;
-    if answer.eq_ignore_ascii_case("n") || answer.eq_ignore_ascii_case("no") {
-        return Err(Ended);
+    if !answer.is_empty() && !yes(&answer) {
+        return Err(Halt::Ended);
     }
-    if !answer.is_empty()
-        && !answer.eq_ignore_ascii_case("y")
-        && !answer.eq_ignore_ascii_case("yes")
-    {
-        return Err(Ended);
-    }
-    let done = write_routes(output, client, &state.view, choice)
+    Ok(write_routes(output, client, &state.view, choice)
         .map_err(|not| not.error)
         .and_then(|(change, generation)| {
             output.line(&Msg::Keys(KeysMsg::WizardActivated { generation, change }))?;
             output.line(&Msg::Keys(KeysMsg::WizardDone))
-        });
-    Ok(Some(done))
+        }))
 }
 
-/// The menu's `2`: steps 3 and 4 among the providers with keys, their
-/// models from a fresh probe.
+/// The menu's `2`: steps 3 and 4 among the providers with a key or
+/// needing none, enabled or not, their models from a fresh probe (one
+/// that fails is said, and leaves the model to be typed).
 fn change_model(
     context: &Context,
     client: &Client,
     state: &State,
-) -> Result<Option<Result<(), CliError>>, Ended> {
-    let keyed: Vec<(Value, Option<Value>)> = state
-        .keyed()
+) -> Result<Option<Result<(), CliError>>, Halt> {
+    let candidates: Vec<(Value, Option<Value>)> = state
+        .routable()
         .into_iter()
         .map(|entry| {
             let result = ProviderId::new(entry["id"].as_str().unwrap_or_default())
                 .ok()
-                .and_then(|provider| probe(context, client, &provider, None).ok().flatten());
+                .and_then(|provider| match probe(context, client, &provider, None) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        say(&error);
+                        None
+                    }
+                });
             (entry.clone(), result)
         })
         .collect();
-    let Some(choice) = choose(context.output, state, &keyed)? else {
+    let Some(choice) = choose(context, client, state, &candidates, false)? else {
         return Ok(None);
     };
-    confirm_and_apply(context, client, state, &choice)
+    confirm_and_apply(context, client, state, &choice).map(Some)
 }
 
-/// How the wizard ends: done, or ended early with the keys kept and what
-/// to run next.
+/// How the wizard ends: done, or stopped with one message that says why
+/// (when a request failed or a check refused, with its exit) and which
+/// keys stay stored.
 fn finish(
     output: Output,
-    outcome: Result<Result<(), CliError>, Ended>,
+    outcome: Result<Result<(), CliError>, Halt>,
     stored: &[String],
 ) -> Result<(), CliError> {
-    if let Ok(done) = outcome {
-        return done;
-    }
-    let _ = output.line(&Msg::Keys(KeysMsg::WizardEnded {
+    let ended = KeysMsg::WizardEnded {
         stored: stored.to_vec(),
-    }));
-    Err(failed(output, exit::RUNTIME, &KeysMsg::Cancelled))
+    };
+    match outcome {
+        Ok(done) => done,
+        Err(Halt::Ended) => Err(failed(output, exit::RUNTIME, &ended)),
+        Err(Halt::Failed(mut error)) => {
+            error.message.push(' ');
+            error.message.push_str(&output.render(&Msg::Keys(ended)));
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]

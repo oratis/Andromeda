@@ -626,22 +626,59 @@ fn keys(message: &KeysMsg) -> String {
             change,
             reasons,
             withdrawn,
+            stored,
+            enabling,
         } => {
             let state = if *withdrawn {
                 "已撤回它"
             } else {
                 "没能撤回，它在等待批准，但批准它什么都不会应用"
             };
+            let why = enabling.as_ref().map_or_else(String::new, |provider| {
+                format!("启用 {provider} 是 Ring 1 的放宽，只有主体分离为 full 时 T02 才不问就允许。")
+            });
+            let kept = if *stored { "key 已保存，路由不变。" } else { "路由不变。" };
             format!(
-                "andromedad 要求批准变更 {change}（{reasons}），这个 CLI 还不能批准变更：{state}。key 已保存，路由不变。"
+                "andromedad 要求批准变更 {change}（{reasons}），这个 CLI 还不能批准变更：{state}。{why}{kept}"
             )
         }
-        KeysMsg::SetupRefused { change, reasons } => {
-            format!("andromedad 拒绝了变更 {change}（{reasons}）：key 已保存，路由不变。")
+        KeysMsg::SetupRefused {
+            change,
+            reasons,
+            stored,
+        } => {
+            let kept = if *stored { "key 已保存，路由不变。" } else { "路由不变。" };
+            format!("andromedad 拒绝了变更 {change}（{reasons}）：{kept}")
         }
-        KeysMsg::SetupRolledBack { change, reason } => format!(
-            "变更 {change} 已回滚：新代际没有通过验证（{reason}）。key 已保存，路由保持原样。"
-        ),
+        KeysMsg::SetupRolledBack {
+            change,
+            reason,
+            stored,
+        } => {
+            let kept = if *stored {
+                "key 已保存，路由保持原样。"
+            } else {
+                "路由保持原样。"
+            };
+            format!("变更 {change} 已回滚：新代际没有通过验证（{reason}）。{kept}")
+        }
+        KeysMsg::SetupProvidersNotFactory {
+            change,
+            withdrawn,
+            stored,
+        } => {
+            let state = if *withdrawn {
+                "已撤回该变更".to_owned()
+            } else {
+                format!(
+                    "没能撤回该变更：它仍是已批准、未应用（POST /v2/changes/{change}/withdraw 可撤回）"
+                )
+            };
+            let kept = if *stored { "key 已保存。" } else { "" };
+            format!(
+                "启用服务商会替换整个 models/providers.toml，而变更 {change} 的预览显示会删去其中的行（或读不到预览）：setup 不替换一个不只有出厂内容的文件。{state}，什么都没有应用。{kept}"
+            )
+        }
         KeysMsg::SetupSuperseded { change } => {
             format!("变更 {change} 等待期间有别的代际生效：它没有被应用。请再运行一次。")
         }
@@ -662,7 +699,27 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::WizardPostureNote { config } => format!("         向导不修改姿态。要调严为 personal：编辑 {config} 的 [posture] force_kind，然后重启 andromedad。"),
         KeysMsg::WizardState { keys, routed } => format!("现状     {}，{}。", if *keys == 0 { "没有已录入的 key".to_owned() } else { format!("{keys} 个服务商已录入 key") }, if *routed { "已有默认模型" } else { "没有默认模型" }),
         KeysMsg::WizardStep { step, total } => format!("第 {step} 步 / 共 {total} 步  {}", match step { 1 => "选择服务商（之后可用 andromeda keys add 继续添加）", 2 => "录入 key", 3 => "选择默认模型", _ => "确认" }),
-        KeysMsg::WizardProviderRow { index, display, id, enabled } => format!("  {index}) {display:<24} {id}{}", if *enabled { "" } else { "   当前未启用；选择它会在第 4 步一并启用" }),
+        KeysMsg::WizardProviderRow {
+            index,
+            display,
+            id,
+            enabled,
+            menu,
+        } => {
+            let hint = match (enabled, menu) {
+                (true, _) => "",
+                (false, false) => "   当前未启用；在第 3 步设为默认服务商时，第 4 步一并启用",
+                (false, true) => "   当前未启用；录入 key 不会启用它（菜单 2 设为默认时一并启用）",
+            };
+            format!("  {index}) {display:<24} {id}{hint}")
+        }
+        KeysMsg::WizardEnableNeedsApproval { separation } => format!(
+            "主体分离为 {separation} 时，启用服务商需要批准，而 setup 还不能给：启用服务商的变更会被撤回（退出码 5）。"
+        ),
+        KeysMsg::WizardKeepsKey { name } => format!("{name} 保持不变。"),
+        KeysMsg::WizardKeyNotDeleted { name } => {
+            format!("andromedad 没有删除 {name}：它仍然保存着。")
+        }
         KeysMsg::WizardChooseProviders => "输入编号，多个用逗号分隔: ".to_owned(),
         KeysMsg::WizardBadChoice => "不是可选的一项，请重新输入。".to_owned(),
         KeysMsg::WizardNoKeyNeeded { provider } => format!("{provider} 不需要 key。"),
@@ -698,7 +755,7 @@ fn keys(message: &KeysMsg) -> String {
             format!("                       triage · summarize（分诊、摘要）      {provider}   {model}")
         }
         KeysMsg::WizardPlanEnable { provider } => {
-            format!("  models/providers.toml   启用 {provider}")
+            format!("  models/providers.toml   启用 {provider}（替换整个文件；它现在只有出厂内容）")
         }
         KeysMsg::WizardPlanRestart => {
             "LISA 会重启一次以使用新路由；进行中的对话由 LISA 自行恢复。".to_owned()
@@ -707,6 +764,12 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::WizardActivated { generation, change } => format!("已激活代际 {}（变更 {change}），验证通过。", generation.map_or_else(|| "?".to_owned(), |g| g.to_string())),
         KeysMsg::WizardDone => "完成。查看用量：andromeda usage。管理 key：andromeda keys list。".to_owned(),
         KeysMsg::WizardEnded { stored } => if stored.is_empty() { "已中止：什么都没有录入，也没有写路由。再运行 andromeda setup 继续。".to_owned() } else { format!("已中止：已录入的 key 保留（{}）；没有写路由。再运行 andromeda setup 选择默认模型。", stored.join("、")) },
+        KeysMsg::WizardCannotEnablePriced { provider } => format!(
+            "无法在这里启用 {provider}：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。"
+        ),
+        KeysMsg::WizardViewsDiffer { providers, routes } => format!(
+            "andromedad 的服务商（代际 {providers}）与路由（代际 {routes}）来自不同的代际：请再运行 andromeda setup。"
+        ),
         KeysMsg::WizardCannotEnable { provider } => format!("无法在这里启用 {provider}：models/providers.toml 已有别的覆盖，向导不改写它们。"),
         KeysMsg::WizardMenuPrompt => "选择: ".to_owned(),
         KeysMsg::WizardMenu => "1) 添加服务商  2) 更换默认模型  3) 测试全部 key  q) 退出".to_owned(),

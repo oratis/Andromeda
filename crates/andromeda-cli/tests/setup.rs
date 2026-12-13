@@ -98,7 +98,8 @@ fn routes(
         extra.into_iter().map(|(p, a)| (p.to_owned(), a)).collect();
     all.extend([
         ("GET /v2/health".to_owned(), vec![(200, json!({"status": "ok", "stopped": {"active": false}}))]),
-        ("GET /v2/models/providers".to_owned(), vec![(200, json!({"providers": [providers]}))]),
+        ("GET /v2/models/providers".to_owned(), vec![(200, json!({"generation": 3,
+            "pricing_enabled": false, "providers": [providers]}))]),
         ("GET /v2/models/routes".to_owned(), vec![(200, view(routed))]),
         ("PUT /v2/secrets/".to_owned(), vec![(200, json!({"name": "anthropic_api_key", "created": true}))]),
         ("POST /v2/models/probe".to_owned(), vec![(200, json!({"provider": "anthropic", "ok": true,
@@ -380,7 +381,11 @@ fn refusals_write_nothing() {
         (
             "unlisted",
             flags("claude-x"),
-            json!({"id": "openai", "enabled": true}),
+            {
+                let mut openai = provider(true, "");
+                openai["id"] = json!("openai");
+                openai
+            },
             vec![],
             7,
             "",
@@ -1176,35 +1181,107 @@ fn the_menu_changes_the_default_model() {
     );
 }
 
-/// F01 §3.2: `local` needs no key and is enabled by the same change
-/// (`models/providers.toml`), but only while no provider carries an
-/// override setup would have to rewrite; then it says so before any model
-/// is chosen, and writes nothing.
-#[test]
-fn the_wizard_enables_local_only_over_no_overrides() {
-    let local = |source: &str| {
-        json!({"id": "local", "display_name": "Local", "family": "openai-compatible",
-               "enabled": false, "secret": null, "secret_present": null, "models": [],
-               "source": source, "overridden": [], "suggested": {"strong": "", "small": ""}})
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("l.sock");
-    let log = daemon(&socket, routes(vec![], &local("builtin"), false));
+fn local(source: &str) -> Value {
+    json!({"id": "local", "display_name": "Local", "family": "openai-compatible",
+           "enabled": false, "secret": null, "secret_present": null, "models": [],
+           "source": source, "overridden": [], "suggested": {"strong": "", "small": ""}})
+}
+
+/// The preview of the change, its `models/providers.toml` diff as given.
+fn preview(digest: &str, diff: &str) -> (u16, Value) {
+    (
+        200,
+        json!({"change": CHANGE, "digest": digest, "files": [
+            {"domain": "andromeda", "path": "models/routes.toml", "op": "put", "is_text": true,
+             "diff": "--- a/models/routes.toml\n+++ b/models/routes.toml\n@@ -1 +1,4 @@\n-schema = 1\n+schema = 1\n"},
+            {"domain": "andromeda", "path": "models/providers.toml", "op": "put", "is_text": true,
+             "diff": diff}]}),
+    )
+}
+
+/// Enabling only adds to the factory's `schema = 1`.
+const ADDS_ONLY: &str = "--- a/models/providers.toml\n+++ b/models/providers.toml\n\
+    @@ -1 +1,5 @@\n schema = 1\n+\n+[[provider]]\n+id = \"local\"\n+enabled = true\n";
+
+/// Enabling would take a price table with it.
+const REMOVES: &str = "--- a/models/providers.toml\n+++ b/models/providers.toml\n\
+    @@ -1,5 +1,5 @@\n schema = 1\n \n-[[price]]\n-provider = \"anthropic\"\n+[[provider]]\n+id = \"local\"\n";
+
+/// The first run choosing `local` on a daemon answering `extra` first: up
+/// to step 4's `y` when the models are asked, else until it exits.
+fn enable_local(
+    dir: &Path,
+    name: &str,
+    extra: Vec<(&str, Vec<(u16, Value)>)>,
+) -> (Option<i32>, String, Log) {
+    let socket = dir.join(format!("{name}.sock"));
+    let log = daemon(&socket, routes(extra, &local("builtin"), false));
     let mut terminal = Terminal::start(&socket);
-    terminal.expect("not enabled; choosing it enables it in step 4");
     terminal.expect("commas: ");
     terminal.type_line("1");
     terminal.expect("local needs no key.");
-    terminal.expect("Model id: ");
-    terminal.type_line("llama3.1:8b");
-    terminal.expect("Model id: ");
-    terminal.type_line("llama3.1:8b");
-    terminal.expect("models/providers.toml   local enabled");
-    terminal.expect("Continue? [Y/n]: ");
-    terminal.type_line("y");
-    terminal.expect("Generation 4 is active");
+    terminal.expect("Step 3 of 4");
+    let asks = {
+        // Either the model is asked, or the wizard says why it stops.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            while let Ok(chunk) = terminal
+                .shown
+                .recv_timeout(std::time::Duration::from_millis(50))
+            {
+                terminal.seen.extend(chunk);
+            }
+            let after = String::from_utf8_lossy(&terminal.seen[terminal.cursor..]).into_owned();
+            if after.contains("Model id: ") {
+                break true;
+            }
+            if terminal.child.try_wait().unwrap().is_some() || std::time::Instant::now() > deadline
+            {
+                break false;
+            }
+        }
+    };
+    if asks {
+        terminal.expect("Model id: ");
+        terminal.type_line("llama3.1:8b");
+        terminal.expect("Model id: ");
+        terminal.type_line("llama3.1:8b");
+        terminal.expect("models/providers.toml   local enabled (the whole file is replaced");
+        terminal.expect("Continue? [Y/n]: ");
+        terminal.type_line("y");
+    }
     let (code, shown) = terminal.finish();
+    (code, shown, log)
+}
+
+fn requested(log: &Log) -> Vec<String> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .map(|(line, _)| line.clone())
+        .collect()
+}
+
+/// F01 §3.2: `local` needs no key and is enabled by the same change, which
+/// puts the whole of `models/providers.toml` (#435 review). So it is put
+/// only when the change's preview shows the file losing no line (a price
+/// table would go with it), bound to the change's digest, before the
+/// change is applied.
+#[test]
+fn the_wizard_enables_local_only_over_the_factory_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let digest = "ab".repeat(32);
+    let preview_route = format!("POST /v2/changes/{CHANGE}/preview");
+    let withdraw_route = format!("POST /v2/changes/{CHANGE}/withdraw");
+    let withdrawn = (200, json!({"change": {"id": CHANGE, "state": "withdrawn"}}));
+
+    let (code, shown, log) = enable_local(
+        dir.path(),
+        "clean",
+        vec![(preview_route.as_str(), vec![preview(&digest, ADDS_ONLY)])],
+    );
     assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains("Generation 4 is active"), "{shown}");
     let changes = sent(&log, "POST /v2/changes HTTP");
     let operations = changes[0].as_ref().unwrap()["operations"].clone();
     assert_eq!(operations[1]["path"], "models/providers.toml");
@@ -1212,17 +1289,155 @@ fn the_wizard_enables_local_only_over_no_overrides() {
         decoded(operations[1]["content_b64"].as_str().unwrap()),
         "schema = 1\n\n[[provider]]\nid = \"local\"\nenabled = true\n"
     );
+    let order = requested(&log);
+    let previewed = order.iter().position(|l| l.contains("/preview")).unwrap();
+    let applied = order.iter().position(|l| l.contains("/apply")).unwrap();
+    assert!(previewed < applied, "{order:?}");
 
-    let socket = dir.path().join("o.sock");
-    let log = daemon(&socket, routes(vec![], &local("overlay"), false));
-    let mut terminal = Terminal::start(&socket);
-    terminal.expect("commas: ");
-    terminal.type_line("1");
-    terminal.expect("local cannot be enabled here");
-    let (code, shown) = terminal.finish();
-    assert_eq!(code, Some(1), "{shown}");
-    assert!(!shown.contains("Model id: "), "{shown}");
-    assert_eq!(sent(&log, "POST /v2/changes"), Vec::<Option<Value>>::new());
+    // Not proven: the change is withdrawn, never applied (exit 1).
+    let mut truncated = preview(&digest, ADDS_ONLY);
+    truncated.1["files"][1]["truncated"] = json!(true);
+    let mut binary = preview(&digest, ADDS_ONLY);
+    binary.1["files"][1]["is_text"] = json!(false);
+    for (name, answer) in [
+        ("removes", preview(&digest, REMOVES)),
+        ("other digest", preview(&"cd".repeat(32), ADDS_ONLY)),
+        ("truncated", truncated),
+        ("binary", binary),
+        (
+            "no preview",
+            (404, json!({"error": "not_found", "message": "x"})),
+        ),
+    ] {
+        let (code, shown, log) = enable_local(
+            dir.path(),
+            &name.replace(' ', "-"),
+            vec![
+                (preview_route.as_str(), vec![answer]),
+                (withdraw_route.as_str(), vec![withdrawn.clone()]),
+            ],
+        );
+        assert_eq!(code, Some(1), "{name}: {shown}");
+        assert!(
+            shown.contains("would remove lines from it"),
+            "{name}: {shown}"
+        );
+        assert!(
+            shown.contains("The change was withdrawn"),
+            "{name}: {shown}"
+        );
+        let order = requested(&log);
+        assert!(
+            order.iter().any(|l| l.contains("/withdraw")),
+            "{name}: {order:?}"
+        );
+        assert!(
+            !order.iter().any(|l| l.contains("/apply")),
+            "{name}: {order:?}"
+        );
+    }
+}
+
+/// What the providers view shows stops the enabling before any model is
+/// chosen, and writes nothing (#435 review): an override, pricing turned
+/// on, `pricing_enabled` missing (ADR 0007), or providers read from
+/// another generation than the routes the change would be based on.
+#[test]
+fn the_wizard_refuses_to_enable_what_the_view_shows_in_the_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let listing = |generation: Value, priced: Value, entry: Value| {
+        (
+            200,
+            json!({"generation": generation, "pricing_enabled": priced, "providers": [entry]}),
+        )
+    };
+    for (name, answer, exit, says) in [
+        (
+            "override",
+            listing(json!(3), json!(false), local("overlay")),
+            1,
+            "already holds other overrides",
+        ),
+        (
+            "priced",
+            listing(json!(3), json!(true), local("builtin")),
+            1,
+            "turns pricing on",
+        ),
+        (
+            "no pricing field",
+            listing(json!(3), Value::Null, local("builtin")),
+            1,
+            "did not carry pricing_enabled",
+        ),
+        (
+            "other generation",
+            listing(json!(2), json!(false), local("builtin")),
+            6,
+            "come from different generations",
+        ),
+    ] {
+        let (code, shown, log) = enable_local(
+            dir.path(),
+            &name.replace(' ', "-"),
+            vec![("GET /v2/models/providers", vec![answer])],
+        );
+        assert_eq!(code, Some(exit), "{name}: {shown}");
+        assert!(shown.contains(says), "{name}: {shown}");
+        assert!(!shown.contains("Model id: "), "{name}: {shown}");
+        assert_eq!(
+            sent(&log, "POST /v2/changes"),
+            Vec::<Option<Value>>::new(),
+            "{name}"
+        );
+    }
+}
+
+/// #435 review: without full principal separation, enabling is a Ring 1
+/// loosening T02 asks about. Step 1 says so; the change is withdrawn
+/// (exit 5), and the message names the enabling, not a key never stored.
+#[test]
+fn enabling_without_full_separation_is_said_and_withdrawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let awaiting = (
+        201,
+        json!({"change": {"id": CHANGE, "state": "awaiting_approval",
+        "digest": "ab".repeat(32), "decision": {"effect": "ask",
+        "reasons": [{"code": "ring1_loosen", "message": "x"}]}}}),
+    );
+    let withdraw_route = format!("POST /v2/changes/{CHANGE}/withdraw");
+    let (code, shown, log) = enable_local(
+        dir.path(),
+        "degraded",
+        vec![
+            (
+                "GET /v2/posture",
+                vec![(
+                    200,
+                    json!({"posture": {"kind": "disposable",
+                "boundary": "container", "principal_separation": "degraded",
+                "egress_control": "enforced"}}),
+                )],
+            ),
+            (
+                withdraw_route.as_str(),
+                vec![(200, json!({"change": {"id": CHANGE, "state": "withdrawn"}}))],
+            ),
+            ("POST /v2/changes HTTP", vec![awaiting]),
+        ],
+    );
+    assert_eq!(code, Some(5), "{shown}");
+    assert!(
+        shown.contains("With principal separation degraded, enabling a provider needs an approval"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Enabling local is a Ring 1 loosening"),
+        "{shown}"
+    );
+    assert!(shown.contains("it was withdrawn"), "{shown}");
+    assert!(!shown.contains("The key is stored"), "{shown}");
+    assert!(!requested(&log).iter().any(|l| l.contains("/apply")));
 }
 
 /// F01-A15 on a terminal too: under the emergency stop the wizard asks
@@ -1254,4 +1469,273 @@ fn the_wizard_asks_nothing_under_the_stop() {
         let requests: Vec<String> = log.lock().unwrap().iter().map(|(l, _)| l.clone()).collect();
         assert_eq!(requests.len(), 1, "{name}: {requests:?}");
     }
+}
+
+/// #435 review: the menu's `1` enables nothing and says so, and asks
+/// before replacing a key already stored (T10 §4.6.1: here `n`, so no
+/// `PUT`); its `2` reaches a provider that needs no key (`local`) and
+/// enables it with the routes.
+#[test]
+fn the_menu_adds_without_enabling_and_reaches_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("menu.sock");
+    let mut anthropic = provider(true, "");
+    anthropic["secret_present"] = json!(true);
+    anthropic["source"] = json!("builtin");
+    anthropic["overridden"] = json!([]);
+    let preview_route = format!("POST /v2/changes/{CHANGE}/preview");
+    let log = daemon(
+        &socket,
+        routes(
+            vec![
+                (
+                    "GET /v2/models/providers",
+                    vec![(
+                        200,
+                        json!({"generation": 3, "pricing_enabled": false,
+                                      "providers": [anthropic, local("builtin")]}),
+                    )],
+                ),
+                // The kept key, then the menu's 2: anthropic, then local.
+                (
+                    "POST /v2/models/probe",
+                    vec![
+                        probe_ok(),
+                        probe_ok(),
+                        (404, json!({"error": "not_found", "message": "x"})),
+                    ],
+                ),
+                (
+                    preview_route.as_str(),
+                    vec![preview(&"ab".repeat(32), ADDS_ONLY)],
+                ),
+            ],
+            &provider(true, ""),
+            true,
+        ),
+    );
+    let mut terminal = Terminal::start(&socket);
+    terminal.expect("Choose: ");
+    terminal.type_line("1");
+    terminal.expect("local   not enabled; storing a key does not enable it");
+    terminal.expect("commas: ");
+    terminal.type_line("1,2");
+    terminal.expect("anthropic_api_key already exists. Replace it? [y/N] ");
+    terminal.type_line("n");
+    terminal.expect("anthropic_api_key is kept as it is.");
+    terminal.expect("local needs no key.");
+    terminal.expect("Choose: ");
+    terminal.type_line("2");
+    terminal.expect("1) anthropic   2) local");
+    terminal.expect("Choose [1]: ");
+    terminal.type_line("2");
+    terminal.expect("Model id: ");
+    terminal.type_line("llama3.1:8b");
+    terminal.expect("Model id: ");
+    terminal.type_line("");
+    terminal.expect("Model id: ");
+    terminal.type_line("llama3.1:8b");
+    terminal.expect("local enabled");
+    terminal.expect("Continue? [Y/n]: ");
+    terminal.type_line("y");
+    terminal.expect("Generation 4 is active");
+    let (code, shown) = terminal.finish();
+    assert_eq!(code, Some(0), "{shown}");
+    assert_eq!(
+        sent(&log, "PUT /v2/secrets/"),
+        Vec::<Option<Value>>::new(),
+        "no key replaced"
+    );
+    let (file, operations) = routes_put(&log);
+    assert_eq!(operations, 2, "local is enabled with the routes");
+    assert!(
+        file.contains(r#"chat = { provider = "local", model = "llama3.1:8b" }"#),
+        "{file}"
+    );
+}
+
+/// ADR 0007 (#435 review): a provider list setup cannot read is no empty
+/// one: no `providers` array, a `secret` that is neither a valid name nor
+/// an explicit `null`, no `enabled`, a `secret_present` that is no boolean.
+/// Nothing is asked, nothing written (exit 1), on a terminal or not.
+#[test]
+fn an_unreadable_provider_list_asks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let with = |field: &str, value: Value| {
+        let mut entry = provider(true, "");
+        if value.is_null() {
+            entry.as_object_mut().unwrap().remove(field);
+        } else {
+            entry[field] = value;
+        }
+        json!({"generation": 3, "pricing_enabled": false, "providers": [entry]})
+    };
+    for (name, listing, says) in [
+        (
+            "no array",
+            json!({"generation": 3, "pricing_enabled": false}),
+            "providers",
+        ),
+        (
+            "numeric secret",
+            with("secret", json!(5)),
+            "providers[].secret",
+        ),
+        (
+            "bad secret name",
+            with("secret", json!("../health")),
+            "providers[].secret",
+        ),
+        (
+            "no secret",
+            with("secret", Value::Null),
+            "providers[].secret",
+        ),
+        (
+            "no enabled",
+            with("enabled", Value::Null),
+            "providers[].enabled",
+        ),
+        (
+            "odd secret_present",
+            with("secret_present", json!("yes")),
+            "providers[].secret_present",
+        ),
+    ] {
+        let socket = dir.path().join(format!("{}.sock", name.replace(' ', "-")));
+        let log = daemon(
+            &socket,
+            routes(
+                vec![("GET /v2/models/providers", vec![(200, listing.clone())])],
+                &provider(true, ""),
+                false,
+            ),
+        );
+        let (code, shown) = Terminal::start(&socket).finish();
+        assert_eq!(code, Some(1), "{name}: {shown}");
+        assert!(
+            shown.contains(&format!("did not carry {says}:")),
+            "{name}: {shown}"
+        );
+        assert!(!shown.contains("commas"), "{name}: {shown}");
+        assert_eq!(
+            sent(&log, "PUT /v2/secrets/"),
+            Vec::<Option<Value>>::new(),
+            "{name}"
+        );
+
+        let file = key_file(dir.path(), 0o600);
+        let output = andromeda(
+            &socket,
+            &[
+                "setup",
+                "--non-interactive",
+                "--provider",
+                "anthropic",
+                "--key-file",
+                file.to_str().unwrap(),
+                "--model",
+                "claude-x",
+            ],
+            b"",
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{name}: {}",
+            text(&output.stderr)
+        );
+        assert_eq!(
+            sent(&log, "PUT /v2/secrets/"),
+            Vec::<Option<Value>>::new(),
+            "{name}"
+        );
+    }
+}
+
+/// #435 review: a probe that could not be made is no "andromedad does not
+/// probe": the key is untested and `r`/`k`/`s` are offered; a failed `PUT`
+/// ends the wizard with its own exit (T10 §4.4: 403 is 4); a `DELETE` that
+/// fails on `s` is said, and the end names the key still stored. Ending
+/// says one thing, never "nothing was changed" after a key was stored.
+#[test]
+fn failures_in_step_2_are_said_as_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let boom = (
+        500,
+        json!({"error": "internal_error", "message": "probe broke"}),
+    );
+
+    let socket = dir.path().join("probe-error.sock");
+    let _log = daemon(
+        &socket,
+        routes(
+            vec![("POST /v2/models/probe", vec![boom.clone()])],
+            &provider(true, ""),
+            false,
+        ),
+    );
+    let mut terminal = Terminal::start(&socket);
+    terminal.expect("commas: ");
+    terminal.type_line("1");
+    terminal.expect("(input is not echoed): ");
+    terminal.type_line(KEY);
+    terminal.expect("Choose [r]: ");
+    terminal.end_input();
+    let (code, shown) = terminal.finish();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(
+        shown.contains("the keys stored stay (anthropic_api_key)"),
+        "{shown}"
+    );
+    assert!(!shown.contains("nothing was changed"), "{shown}");
+
+    let socket = dir.path().join("put-refused.sock");
+    let _log = daemon(
+        &socket,
+        routes(
+            vec![(
+                "PUT /v2/secrets/",
+                vec![(403, json!({"error": "forbidden", "message": "x"}))],
+            )],
+            &provider(true, ""),
+            false,
+        ),
+    );
+    let mut terminal = Terminal::start(&socket);
+    terminal.expect("commas: ");
+    terminal.type_line("1");
+    terminal.expect("(input is not echoed): ");
+    terminal.type_line(KEY);
+    let (code, shown) = terminal.finish();
+    assert_eq!(code, Some(4), "{shown}");
+    assert!(shown.contains("Stopped: nothing was stored"), "{shown}");
+
+    let socket = dir.path().join("delete-refused.sock");
+    let _log = daemon(
+        &socket,
+        routes(
+            vec![
+                ("POST /v2/models/probe", vec![probe_failed()]),
+                ("DELETE /v2/secrets/anthropic_api_key", vec![boom]),
+            ],
+            &provider(true, ""),
+            false,
+        ),
+    );
+    let mut terminal = Terminal::start(&socket);
+    terminal.expect("commas: ");
+    terminal.type_line("1");
+    terminal.expect("(input is not echoed): ");
+    terminal.type_line(KEY);
+    terminal.expect("Choose [r]: ");
+    terminal.type_line("s");
+    terminal.expect("andromedad did not delete anthropic_api_key: it is still stored.");
+    let (code, shown) = terminal.finish();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(
+        shown.contains("the keys stored stay (anthropic_api_key)"),
+        "{shown}"
+    );
+    assert!(!shown.contains("nothing was changed"), "{shown}");
 }

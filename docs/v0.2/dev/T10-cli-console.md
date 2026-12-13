@@ -286,25 +286,41 @@ andromeda keys test [<PROVIDER>]
     `every_outcome_of_the_change_has_its_exit`：变更的每种结果与退出码（过期基准 6、校验 1、deny 5、未知状态 1、409 取代 6、未验证 8），每种都只 `PUT` 一次 key；`json_reports_a_failure_after_the_key_is_stored`：`--json` 在回滚时输出点名变更的报告、在未验证时带上代际。
     去掉紧急停止检查、`stopped.active` 缺失时的拒绝、前缀检查、`model_listed` 检查、`inherited` 的检查、过期基准的映射、未验证时的代际，各有测试失败。单元测试 `a_key_file_is_the_callers_or_roots`（root 的或调用者自己的，别的用户的拒绝，root 运行时也一样）。单元测试 `routes_toml_routes_every_purpose_and_keeps_the_rest`（解析回读、保留 embed/fallback/allow、引号转义）。
 - **向导**（[`cmd/setup/wizard.rs`](../../../crates/andromeda-cli/src/cmd/setup/wizard.rs)，F01 §3.1–§3.2，T10-5 第二部分）：`andromeda setup`。
-  - stdin 不是终端时退出码 2（“脚本里请用 `setup --non-interactive`”）。先查紧急停止（同上：明确为 `false` 才继续，否则 9 或 1），读 `GET /v2/models/providers` 与 `GET /v2/models/routes`（同上，视图须读得懂）。
+  - stdin 不是终端时退出码 2（“脚本里请用 `setup --non-interactive`”）。先查紧急停止（同上：明确为 `false` 才继续，否则 9 或 1），读 `GET /v2/models/providers` 与 `GET /v2/models/routes`，两者都须读得懂（ADR 0007，#435 评审）：
+    服务商清单要有 `providers` 数组，每项有合法的 id、字符串的 `display_name` 与 `family`、布尔的 `enabled`、`secret` 为合法的密钥名或显式的 `null`（只有 `null` 表示不需要 key）、`secret_present` 为布尔或 `null`、字符串数组 `models`、对象 `suggested`；否则说出缺了哪项、退出码 1、什么都不问（非交互形式同样检查）。
     抬头：版本、`GET /v2/whoami` 的身份、`GET /v2/posture` 的姿态（与 `doctor` 同一行）加“向导不修改姿态”的说明（其中 `andromedad.toml` 的位置按安装布局取，`ANDROMEDA_CONFIG` 优先，与 `rescue` 相同）、现状（有 key 的服务商数、有没有默认模型）。
   - **首次运行**（F01 §3.1：没有启用且有 key 的服务商，也没有显式的 `chat` 路由）走四步：
-    1. 列出服务商（未启用的注明“选择它会在第 4 步一并启用”），输入编号、逗号分隔；
-    2. 逐个录入 key：与 `keys add` 同样关回显读入、本地预检、`PUT`（`source` 为 `tty`）、探测；不需要 key 的服务商（`secret` 为空，如 `local`）跳过。探测失败给 `r`（重输，默认）、`k`（保留并继续）、`s`（`DELETE` 这个 key 并跳过服务商；删除失败时说出原因，key 仍算已保存）；
-    3. 有几个带 key 的服务商时先选默认服务商；模型列表是这一次探测的 `models_sample` 按服务商 `models` 模式（精确或末尾 `*`）过滤的结果，每页 20 项（`n`、`p` 翻页），输入非数字的词即按它过滤，`m` 手动输入，标出发行版的推荐（`suggested.strong`、`suggested.small`）；
-       strong 档回车取推荐（在列表里时），small 档回车与 strong 相同；没有列表（探测未通过而保留，或探测端点不存在）时直接手动输入。模型要能被 LISA 路由（前缀规则同上），不在列表里的要确认 `[y/N]`。
-       所选服务商未启用而 `models/providers.toml` 已有覆盖（有服务商的 `source` 不是 `builtin` 或 `overridden` 非空）时，在选模型之前就说无法在这里启用，什么都不写：向导只写“只启用这一个”的整份文件，不改写别人的覆盖；
-    4. 列出新代际的内容（两档路由；启用时加上 `models/providers.toml`；LISA 重启一次），`[Y/n]` 后与非交互形式同一条路径提交并应用（`write_routes`，结果与退出码相同）；启用时变更里另有 `models/providers.toml`：`schema = 1` 加这个服务商的 `[[provider]] id = … enabled = true`。
-  - **已配置后**（F01 §3.1）：列出服务商（有无 key、是否启用）与显式路由，菜单 `1) 添加服务商  2) 更换默认模型  3) 测试全部 key  q) 退出`：`1` 是第 1–2 步；`2` 对已有 key 的服务商各探测一次再走第 3–4 步；`3` 同 `keys test`；输入结束或 `q` 退出 0。
-  - **中途退出**（输入结束，或第 4 步回答 `n`）：已保存的 key 保留，没有新代际；说出保留了哪些 key 与再运行 `andromeda setup`，退出码 1（`已取消`）。
+    1. 列出服务商，输入编号、逗号分隔。未启用的注明“在第 3 步设为默认服务商时，第 4 步一并启用”（只启用默认的那个）。
+       启用是 Ring 1 的放宽（T05 §4.4.4）：姿态的主体分离不是 `full` 时 T02 第 5 行要求批准，所以有未启用的服务商时先说明“启用服务商需要批准，而 setup 还不能给：这样的变更会被撤回（退出码 5）”；
+    2. 逐个录入 key：已存有 key 的服务商先问 `[y/N]` 是否替换（T10 §4.6.1；本次运行刚存的不再问），回答否则保留原 key、探测它、继续。否则与 `keys add` 同样关回显读入、本地预检、`PUT`（`source` 为 `tty`）、探测；不需要 key 的服务商（`secret` 为 `null`，如 `local`）跳过。
+       `PUT` 失败时以它自己的退出码结束（T10 §4.4，如 403 为 4）。探测失败或探测请求本身出错（不是 404）时给 `r`（重输，默认）、`k`（保留并继续，没有模型列表）、`s`（`DELETE` 这个 key 并跳过服务商；删除失败时说出原因并说明 key 仍保存着，结束时也列出它）；探测端点不存在（404）时说明未验证并继续；
+    3. 有几个可选的服务商时先选默认服务商。所选服务商未启用时，在选模型之前先看服务商视图（#435 评审）：`generation`、`pricing_enabled` 与每项的 `source`、`overridden` 须读得懂（否则退出码 1）；
+       服务商视图与路由视图（变更的基准）须是同一代际（否则退出码 6，重新运行）；`pricing_enabled` 须为 `false`、没有服务商带覆盖（`source` 不是 `builtin` 或 `overridden` 非空），否则说无法在这里启用、退出码 1、什么都不写。
+       模型列表是这一次探测的 `models_sample` 按服务商 `models` 模式（精确或末尾 `*`）过滤的结果，每页 20 项（`n`、`p` 翻页），输入非数字的词即按它过滤，`m` 手动输入，标出发行版的推荐（`suggested.strong`、`suggested.small`）；
+       strong 档回车取推荐（在列表里时），small 档回车与 strong 相同；没有列表（探测未通过而保留，或探测端点不存在）时直接手动输入。模型要能被 LISA 路由（前缀规则同上）；不在列表里的先带上模型名再探测一次（`models_sample` 至多 50 项，T05 §4.11.3），`model_listed` 为真则接受，否则确认 `[y/N]`；
+    4. 列出新代际的内容（两档路由；启用时加上 `models/providers.toml` 一行，注明替换整个文件、它现在只有出厂内容；LISA 重启一次），`[Y/n]` 后与非交互形式同一条路径提交并应用（`write_routes`，结果与退出码相同；结果里的“key 已保存”只在本次运行存了 key 时说）。
+       启用时变更里另有 `models/providers.toml`：`schema = 1` 加这个服务商的 `[[provider]] id = … enabled = true`，是整份文件，而 `[pricing]`、`[[price]]` 也在这个文件里，视图看不到价格行。所以 T02 批准之后、应用之前先 `POST /v2/changes/{id}/preview`（针对变更的基准代际，应用也只在这个代际上进行）：
+       须有这个文件的项，是文本、没有截断、`digest` 与变更的摘要相同、操作为 `put`，差异在第一个 `@@` 之后没有以 `-` 开头的行（只增不删）；否则撤回变更（没能撤回时说它仍是已批准、未应用，并给出撤回的请求），退出码 1，什么都不应用。
+       主体分离为 `full` 时 T02 第 3 行直接批准；不是 `full` 时启用命中第 5 行（`ring1_loosen`）：要求批准 → 撤回 → 退出码 5，说明里点名“启用 … 是 Ring 1 的放宽”（只改路由时第 6 行允许）。
+  - **已配置后**（F01 §3.1）：列出服务商（有无 key、是否启用）与显式路由，菜单 `1) 添加服务商  2) 更换默认模型  3) 测试全部 key  q) 退出`：
+    `1` 是第 1–2 步，不启用任何服务商（未启用的注明“录入 key 不会启用它，菜单 2 设为默认时一并启用”）；`2` 在有 key 或不需要 key 的服务商中（启用与否都算，所以 `local` 也在内）各探测一次（出错时说明，模型改为手动输入）再走第 3–4 步；`3` 同 `keys test`；输入结束或 `q` 退出 0。
+  - **中途退出**（输入结束、第 4 步回答 `n`，或没有可路由的服务商）：已保存的 key 保留，没有新代际；只给一条说明：保留了哪些 key、再运行 `andromeda setup`，退出码 1。
+    因请求失败或检查拒绝而停下时，以那个失败的说明与退出码结束，并在后面接上同样的保留说明。一行超过 1024 字节的回答整行丢弃、重新提示，余下部分不会当成下一个回答。
   - 与 F01 §3.2 的样例不同之处：激活一行是“已激活代际 N（变更 …），验证通过。”（不列验证项与审计序号）；完成一行不提 `lisa`（F02 未接）；读 key 时的 Ctrl-C 恢复终端后以 130 退出（`keys add` 的处理），其他时候 Ctrl-C 结束整个命令，而不是只中止当前步骤（已保存的 key 同样保留）。
   - 测试（`tests/setup.rs`，伪终端上的真实二进制 + 脚本化的 andromedad，每个回答都等提示出现再输入）：
     `the_wizard_stores_a_key_and_writes_the_routes_chosen`（四步；key 不回显、`source` 为 `tty`；回车取 strong 的推荐、编号选 small；不在 `models` 模式里的模型不列出；路由文件与生成代际 4；结束后终端回显恢复）、
     `a_failed_probe_offers_retype_keep_or_skip`（`r` 后第二个 key 通过、输入结束时不写路由并说出保留的 key、退出 1；`k` 后没有列表，手动输入，LISA 无法路由的被拒；`s` 发 `DELETE`，没有带 key 的服务商时什么都不写）、
     `the_menu_changes_the_default_model`（已配置的菜单，错误选项提示，关键字过滤后按编号选，small 回车同 strong）、
-    `the_wizard_enables_local_only_over_no_overrides`（`local` 不要 key，变更里另有启用它的 `models/providers.toml`；有覆盖时选模型之前就拒绝、不提交）、
+    `the_menu_adds_without_enabling_and_reaches_local`（菜单 `1` 注明不启用、替换已有 key 前问 `[y/N]`，回答否时没有 `PUT`；菜单 `2` 能选到 `local` 并随路由启用它）、
+    `the_wizard_enables_local_only_over_the_factory_file`（预览只增不删时先预览后应用，变更里另有启用 `local` 的文件；预览删行、摘要不同、截断、不是文本、预览不可用时撤回变更、不应用、退出 1）、
+    `the_wizard_refuses_to_enable_what_the_view_shows_in_the_way`（覆盖、开了计价、缺 `pricing_enabled`、服务商与路由不是同一代际，都在选模型之前拒绝、不提交）、
+    `enabling_without_full_separation_is_said_and_withdrawn`（主体分离不是 `full`：第 1 步说明，要求批准时撤回、退出 5，说明点名启用、不说 key 已保存）、
+    `an_unreadable_provider_list_asks_nothing`（缺 `providers` 数组、`secret` 是数字、不合法或缺失、缺 `enabled`、`secret_present` 不是布尔：终端上与非交互形式都退出 1、什么都不问不写）、
+    `failures_in_step_2_are_said_as_they_are`（探测请求出错时给 r/k/s；`PUT` 被 403 拒绝时退出 4；`s` 的 `DELETE` 失败时说 key 仍保存着、结束时列出它；结束只给一条说明，不说“什么都没有改”）、
     `the_wizard_asks_nothing_under_the_stop`（紧急停止 9、`stopped.active` 缺失 1，都只发了 `GET /v2/health`）；没有终端时的拒绝在 `refusals_write_nothing` 里。
-    去掉终端检查、紧急停止检查、启用前的覆盖检查、`s` 后从保留列表移除、`k` 的保留、模型的路由检查，或把 small 的推荐标在 strong 上，各有测试失败。
+    去掉终端检查、紧急停止检查、`s` 后从保留列表移除、`k` 的保留、模型的路由检查，或把 small 的推荐标在 strong 上，各有测试失败；
+    #435 评审后再加：去掉预览的删行检查、摘要检查、截断检查、文本检查或整个预览证明，去掉计价检查、代际检查、`pricing_enabled` 缺失时的拒绝、密钥名的校验、第 1 步的主体分离说明、替换前的 `[y/N]`，
+    把菜单 `2` 限回已启用且有 key 的、把探测出错当作不探测、把 `PUT` 的失败当作中止，或删除失败时仍从保留列表移除，各有测试失败。
 - **`--yes`**：按 T10 §4.4 是全局参数（`andromeda --yes keys rm x` 与 `keys rm x --yes` 等价，#235 评审后改）。替换已有 key、删除 key 在终端上先问 `[y/N]`；没有终端（或用 `--stdin`、`--from-file`）时必须带 `--yes`，否则退出码 6。回答“否”或输入结束：`已取消`，退出码 1。
 - **密钥名**：`--name`；否则取 `GET /v2/models/providers` 里该服务商引用的 `secret`；拿不到服务商列表时才用 `<ID 中 - 换成 _>_api_key`。服务商 ID 与密钥名先在本地按 `ProviderId`、`SecretName` 校验（退出码 2），所以 `keys rm ../health` 之类不会发出任何请求。
 - **参数里的值一概不回显**（#235 评审后）：服务商 ID、`--name`、`keys rm` 的名称、`--from-file` 的路径不合法或读不了时，错误信息不引用这个值（它可能是放错位置的 key）；未注册的服务商也不引用。

@@ -725,6 +725,8 @@ fn keys(message: &KeysMsg) -> String {
             change,
             reasons,
             withdrawn,
+            stored,
+            enabling,
         } => {
             let state = if *withdrawn {
                 "it was withdrawn"
@@ -732,19 +734,70 @@ fn keys(message: &KeysMsg) -> String {
                 "it could not be withdrawn and waits for an approval, but approving it applies \
                  nothing"
             };
+            let why = enabling.as_ref().map_or_else(String::new, |provider| {
+                format!(
+                    " Enabling {provider} is a Ring 1 loosening, which T02 lets through without \
+                     asking only under full principal separation."
+                )
+            });
+            let kept = if *stored {
+                "The key is stored; the routes are unchanged."
+            } else {
+                "The routes are unchanged."
+            };
             format!(
                 "andromedad asks for an approval of change {change} ({reasons}), which this CLI \
-                 does not give a change yet: {state}. The key is stored; the routes are unchanged."
+                 does not give a change yet: {state}.{why} {kept}"
             )
         }
-        KeysMsg::SetupRefused { change, reasons } => format!(
-            "andromedad refused change {change} ({reasons}): the key is stored; the routes are \
-             unchanged."
-        ),
-        KeysMsg::SetupRolledBack { change, reason } => format!(
-            "Change {change} was rolled back: the new generation failed its verification \
-             ({reason}). The key is stored; the routes are as they were."
-        ),
+        KeysMsg::SetupRefused {
+            change,
+            reasons,
+            stored,
+        } => {
+            let kept = if *stored {
+                "the key is stored; the routes are unchanged."
+            } else {
+                "the routes are unchanged."
+            };
+            format!("andromedad refused change {change} ({reasons}): {kept}")
+        }
+        KeysMsg::SetupRolledBack {
+            change,
+            reason,
+            stored,
+        } => {
+            let kept = if *stored {
+                "The key is stored; the routes are as they were."
+            } else {
+                "The routes are as they were."
+            };
+            format!(
+                "Change {change} was rolled back: the new generation failed its verification \
+                 ({reason}). {kept}"
+            )
+        }
+        KeysMsg::SetupProvidersNotFactory {
+            change,
+            withdrawn,
+            stored,
+        } => {
+            let state = if *withdrawn {
+                "The change was withdrawn".to_owned()
+            } else {
+                format!(
+                    "The change could not be withdrawn: it stays approved and unapplied (POST \
+                     /v2/changes/{change}/withdraw withdraws it)"
+                )
+            };
+            let kept = if *stored { " The key is stored." } else { "" };
+            format!(
+                "Enabling the provider replaces the whole of models/providers.toml, and the \
+                 preview of change {change} would remove lines from it (or could not be read): \
+                 setup does not replace a file that holds more than the factory's. {state}; \
+                 nothing was applied.{kept}"
+            )
+        }
         KeysMsg::SetupSuperseded { change } => format!(
             "Another generation was activated while change {change} waited: it was not applied. \
              Run the command again."
@@ -770,7 +823,31 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::WizardPostureNote { config } => format!("           setup does not change the posture. To tighten it to personal: set [posture] force_kind in {config}, then restart andromedad."),
         KeysMsg::WizardState { keys, routed } => format!("Now       {}, {}.", if *keys == 0 { "no key stored".to_owned() } else { format!("{keys} provider(s) with a key") }, if *routed { "a default model is set" } else { "no default model" }),
         KeysMsg::WizardStep { step, total } => format!("Step {step} of {total}  {}", match step { 1 => "choose providers (andromeda keys add adds more later)", 2 => "enter the keys", 3 => "choose the default model", _ => "confirm" }),
-        KeysMsg::WizardProviderRow { index, display, id, enabled } => format!("  {index}) {display:<24} {id}{}", if *enabled { "" } else { "   not enabled; choosing it enables it in step 4" }),
+        KeysMsg::WizardProviderRow {
+            index,
+            display,
+            id,
+            enabled,
+            menu,
+        } => {
+            let hint = match (enabled, menu) {
+                (true, _) => "",
+                (false, false) => "   not enabled; enabled in step 4 if it becomes the default provider",
+                (false, true) => {
+                    "   not enabled; storing a key does not enable it (2 makes it the default and \
+                     enables it)"
+                }
+            };
+            format!("  {index}) {display:<24} {id}{hint}")
+        }
+        KeysMsg::WizardEnableNeedsApproval { separation } => format!(
+            "With principal separation {separation}, enabling a provider needs an approval, which \
+             setup cannot give yet: a change that enables one is withdrawn (exit 5)."
+        ),
+        KeysMsg::WizardKeepsKey { name } => format!("{name} is kept as it is."),
+        KeysMsg::WizardKeyNotDeleted { name } => {
+            format!("andromedad did not delete {name}: it is still stored.")
+        }
         KeysMsg::WizardChooseProviders => "Numbers, several separated by commas: ".to_owned(),
         KeysMsg::WizardBadChoice => "Not one of the choices; try again.".to_owned(),
         KeysMsg::WizardNoKeyNeeded { provider } => format!("{provider} needs no key."),
@@ -807,7 +884,10 @@ fn keys(message: &KeysMsg) -> String {
             format!("                       triage · summarize      {provider}   {model}")
         }
         KeysMsg::WizardPlanEnable { provider } => {
-            format!("  models/providers.toml   {provider} enabled")
+            format!(
+                "  models/providers.toml   {provider} enabled (the whole file is replaced; it \
+                 holds only the factory's)"
+            )
         }
         KeysMsg::WizardPlanRestart => "LISA restarts once to use the new routes; conversations in \
                                        progress are resumed by LISA."
@@ -816,6 +896,14 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::WizardActivated { generation, change } => format!("Generation {} is active (change {change}); it passed its verification.", generation.map_or_else(|| "?".to_owned(), |g| g.to_string())),
         KeysMsg::WizardDone => "Done. Model usage: andromeda usage. Keys: andromeda keys list.".to_owned(),
         KeysMsg::WizardEnded { stored } => if stored.is_empty() { "Stopped: nothing was stored and no routes were written. Run andromeda setup again to continue.".to_owned() } else { format!("Stopped: the keys stored stay ({}); no routes were written. Run andromeda setup again to choose the default model.", stored.join(", ")) },
+        KeysMsg::WizardCannotEnablePriced { provider } => format!(
+            "{provider} cannot be enabled here: models/providers.toml turns pricing on \
+             ([pricing]), and setup would replace that whole file."
+        ),
+        KeysMsg::WizardViewsDiffer { providers, routes } => format!(
+            "andromedad's providers (generation {providers}) and routes (generation {routes}) come \
+             from different generations: run andromeda setup again."
+        ),
         KeysMsg::WizardCannotEnable { provider } => format!("{provider} cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite."),
         KeysMsg::WizardMenuPrompt => "Choose: ".to_owned(),
         KeysMsg::WizardMenu => "1) add a provider  2) change the default model  3) test every key  q) quit".to_owned(),
