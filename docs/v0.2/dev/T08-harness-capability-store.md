@@ -232,9 +232,10 @@ global = true
 - **`packages.toml`**：表名为 `apt`、`pkg`、`npm`、`pip`、`cargo`（`other` 不能声明）；包名用 T01 的规则，另加各管理器会另作解释的写法：apt 包名只能是小写字母、数字与 `+-.` 且不得以 `-`、`+` 结尾（apt 会当成删除或安装）；
   pip 包名必须是 PEP 508 项目名（字母数字开头结尾，中间只有 `._-`；`/`、`@` 会被当成路径或直接引用），且不得以 `.whl`、`.tar.gz` 等归档后缀结尾（本地有同名文件时会装本地归档）；
   npm 包名只能是 `name` 或 `@scope/name`（其余的 `/` 是 GitHub 简写，开头以外的 `@` 会夹带别的 spec，归档后缀会被当成文件），`version` 不得含 `:`、不得以 `.` 开头、不得以归档后缀结尾
-  （`npm:别名`、`file:..`、`..`、`x.tgz` 都会装别的东西）。`version` 只允许 `[A-Za-z0-9+._:~-]`、≤ 64 字符；`global` 只用于 npm。
+  （`npm:别名`、`file:..`、`..`、`x.tgz` 都会装别的东西）；pip 的 `version` 同样不得以归档后缀结尾（T08-10：`requests==1.0.whl` 在本地有同名文件时会装那个文件）。
+  `version` 只允许 `[A-Za-z0-9+._:~-]`、≤ 64 字符，且不得以 `-` 开头（T08-10：`cargo install --version` 单独接收版本，会把它当成选项）；`global` 只用于 npm。
   一个安装的身份是“管理器 + 按该管理器比较的名字（pip 按 PEP 503 归一；npm 区分大小写，因为 `JSONStream` 这类旧的大小写混合包与小写名是两个包；apt、pkg、cargo 不分大小写）+ npm 的 `global`”，同一身份只能声明一次。
-  `PackagesToml::diff(old, new)` 按身份比较：新增或改了版本的条目（按新清单顺序）与不再声明的条目（按旧清单顺序），T08-10 据此执行；npm 包在全局与本地之间移动 = 删一个、装一个，只改 pip 名字的写法不产生任何动作。
+  `PackagesToml::diff(old, new)` 按身份比较：新增或改了版本的条目（按新清单顺序）与不再声明的条目（按旧清单顺序），T08-10 据此执行；`replaced` 另列改了版本的条目在旧清单里的样子，回滚时不卸它们（§4.8 实现说明）。npm 包在全局与本地之间移动 = 删一个、装一个，只改 pip 名字的写法不产生任何动作。
   这些规则只挡住已知会被包管理器另作解释的写法；T08-10 仍须按包管理器自己构造 argv（名字与版本分开传，加 `--` 等），不能把字符串原样拼进命令。
 - **留给 T08-6**（已在 T08-6 完成，见 §4.7）：档位名是否属于 harness 可用的档位（接缝 `tool_profiles`）；argv 的大小上限（core 的 `MAX_ARGV_BYTES`）；清单数量的上限（`packages.toml` 至多 1024 项，工具、服务、日程各至多 256、64、64 个）。`diff` 按身份建表比较，单文件 2 MiB 的上限也限住了它的规模。
 
@@ -424,11 +425,72 @@ proposed ─校验─► validated
 
 approved / awaiting_approval ─当前代际已变─► superseded
 proposed … approved ─提出者撤回─► withdrawn
+approved ─批准的事项在使用前被取消（会话关闭）─► rejected
 ```
 
 - 策略判定为放行的变更停在 `approved`，**仍需显式调用 apply**。提案和生效分两步，是为了让 LISA 先把预览讲给用户听。
 - `superseded`：别的变更先生效了。提出者需要基于新代际重新提交。
 - 终态：`applied`、`rolled_back`、`rejected`、`withdrawn`、`superseded`。终态的暂存内容保留 7 天后清理。
+
+**实现（T08-7 第一部分）**：[`changes.rs`](../../../crates/andromeda-daemon/src/changes.rs) 的 `ChangeService`，测试在 [`tests/changes.rs`](../../../crates/andromeda-daemon/tests/changes.rs)。HTTP 端点与守护进程接线是第二部分，`verifying` 与 `applied` 之间的验证是 T08-9。
+
+- **记录**：`kernel/changes/<id>/change.json`（目录 0700，T08-8 的 `apply.journal` 在同一目录），临时文件、fsync、改名、目录 fsync。内容是状态、T08-6 封好的提案、§4.5 的 `validation` 与 `decision`、提交时会话是否带污点、时间与终态的 `result`。
+  格式由 golden 锁定（[`tests/golden/change_record.json`](../../../crates/andromeda-daemon/tests/golden/change_record.json)）。
+  文件改名到位就算存下：之后只是目录 fsync 失败时只记警告，内存随之更新，与确认代理的事项相同（评审 #269 次要 5）；改名之前失败则内存与磁盘都不变。
+  启动时全部读回；读不出的记录让启动失败，不跳过（变更不能悄悄消失）；只有日志没有记录的目录不算变更。
+- **状态**：`ChangeState::may_become` 就是上图的箭头，测试逐对锁定全部 121 个组合。只有 `approved` 能进 `applying`，终态不再变。
+  比上图多一条 `approved → rejected`：人批准的事项在使用前被取消（会话关闭，F04 §5.2）时，变更随之被拒。
+  应用没有改动任何东西就失败的（`drift_pending`、内部错误）退回 `approved`（§4.8 第 3 步）。`generation_conflict` 转 `superseded`，`package_failed` 转 `rolled_back`。
+- **审计**（00 §7）：提交时写 `change.proposed`（主体为提出者：harness、operator，内核自己的变更为 kernel；`data` 是摘要、基础代际、操作数、归类与校验发现的代码，不含标题等 harness 的原话），之后每进入一个终态写一条：
+  `applied` 写 `change.applied`，`withdrawn` 写 `change.withdrawn`，`rejected`、`superseded`、`rolled_back` 都写 `change.rejected`（00 §7 只登记了这四个变更事件名，`data.state` 区分是哪一种）。
+  记录的顶层 `change` 为变更 ID；`data` 含新旧状态、摘要、提出者与会话、T02 的 `effect`、所用事项 `approval`、污点与 `result`。撤回与应用的主体是调用方（`Caller`：harness 的会话或 operator），其余终态的主体是 kernel。
+  **先写审计再存记录**，审计写不进去就不转换、返回 503（T04 §4.12）。唯一的例外是生效之后（见下面的“生效之后”）。中间状态（`validated`、`awaiting_approval`、`approved`、`applying`）不单独记：询问与批准见确认代理的 `approval.*`，它们对变更类事项也带顶层 `change`。
+- **提交**（`submit`，在 T08-5 `propose`、T08-6 `validate` 与 T08-12 `preview` 之后）：
+  - 先核对内核自己给的输入：提案的摘要必须等于按内容重算的摘要（封过），预览的摘要必须等于提案的摘要；否则返回 500 `internal_error`，什么都不记、不问任何人（人批准的摘要永远是给他看的那份内容）；
+  - 待定（`proposed` 到 `approved`）满 64 个时返回 429 `limit_exceeded`（§4.12）；
+  - 写 `change.proposed`，存 `proposed`；
+  - 有 error 级发现即 `rejected`，`result` 是那条发现，不再问 T02；`validation.ok` 为假却没有 error 级发现（T08-6 自相矛盾）同样 `rejected`，`result.code` 为 `validation_failed`；
+  - 否则 `validated`，交给 T02（接缝 `ChangeJudge`，第二部分经会话信封接通）：`allow` 停在 `approved`（仍需显式 apply），`deny` 转 `rejected`，
+    `ask` 向确认代理登记变更类事项后转 `awaiting_approval`；代理以上限拒绝时转 `rejected`，原因随之记下。
+  - T02 或确认代理在判定时不可用：变更转 `rejected`（`result.code` 为 `policy_unavailable` 或 `storage_unavailable`），返回 503，不会停在 `validated` 占着待定名额无人推进。
+  - `submit` 全程持写锁，T02 与确认代理慢时其他转换要等（评审 #269 的 NOTE，未改）：正因如此，别的操作看到的 `proposed`、`validated` 只能是提交中途崩溃留下的，由 `sync` 收尾（下）。
+  - 事项的 `details` 按 F04 §5.1：`proposer`、`base_generation`、`title`、`rationale`、`classification`、带 `sha256` 与 `size` 的 `operations`，
+    以及与 §4.11 预览相同的 `files`（文本差异）与 `effects`（重启、新出网、新密钥引用、软件包），`why` 是 T02 的原因，`taint_sources`；另有 `warnings`，即 T08-6 的全部发现，
+    其中 V11 的 `package_next_start`（apt 通道关闭或不可用时下次启动才装）让批准的人看得到“下次启动生效”。格式由 golden 锁定（[`tests/golden/change_approval_details.json`](../../../crates/andromeda-daemon/tests/golden/change_approval_details.json)）。
+  - 事项的 `approval.requested` 以提出者为主体：operator 的变更在主体分离降级时也会询问（T02 §4.10 第 3 行条件不满足），记为 operator 而不是 kernel。
+- **跟随代理**（`sync`，F04 §4.2 第 10 步；启动时、每次决定后与每次会话关闭后运行，可重复）：
+  - `awaiting_approval` 的事项已批准转 `approved`；
+  - `awaiting_approval` 或 `approved` 的事项被拒、过期、被取消（会话关闭会取消已批准未用的，F04 §5.2）、已用掉、已删除，或不是本变更自己的变更类事项，都转 `rejected`，`result.state` 记下原因（`foreign` 为后者）；
+  - `proposed`、`validated` 是提交中途崩溃（或存不下结果）留下的：转 `rejected`（`result.code` 为 `submit_interrupted`，提出者重新提交），它可能已登记的事项一并取消（`change_rejected`）。
+  这样每个待定变更都有东西推进，不会一直占着 64 个名额。
+- **撤回**（`withdraw`）：提出者自己的会话或 operator，且变更仍待定；事项一并取消（`change_withdrawn`）；`change.withdrawn` 记下是谁。终态返回 409。
+- **取代**（`supersede`）：每次生效后，基础代际不是当前代际的待定变更都转 `superseded`，事项取消（`change_superseded`）；`apply` 成功后自动运行。
+- **应用**（`apply(id, expected_digest, by)`）：状态必须是 `approved`（否则 422 `approval_required`，终态 409）。**用存储的内容重新计算 `content_digest()`**，必须同时等于封好的摘要、调用方的 `expected_digest`，
+  以及人批准的事项的摘要；事项必须是本变更自己的、类型为 `change`、已批准且未用掉。所以批准绑定的是内容而不是变更 ID：批准后在磁盘上换内容、或把别的变更的事项挂过来，都在调用 T08-8 之前被拒（有测试）。
+  事项已不再有效（被取消、已用掉、已删除）时变更就地转 `rejected` 并返回 409，而不是让它停在 `approved`、每次 apply 都得到一个误导的 422。
+  然后转 `applying`，把 `ApprovedChange` 交给 T08-8（接缝 `Applier`）。`ApprovedChange` 带变更 ID、提案、摘要、污点、所用事项与调用方，字段私有，只有 `apply` 在上面的核对之后构造，
+  所以接缝拿不到这些核对没见过的提案、摘要或污点（评审 #243 次要 6、#269 阻塞 2；有 `compile_fail` 文档测试）。第二部分的 `Applier` 全部取自它，并在 `acknowledge` 之前写 `generation.activated`（带所用事项）。
+- **生效之后**：新代际已经生效，变更就是已应用的，`apply` 一定返回成功（评审 #269 次要 2）。依次：
+  1. 写 `change.applied`（顶层 `generation` 为新代际，`data.approval` 为所用事项，主体与会话为调用方），于是日志里有一条记录把事项、变更与新代际连起来；
+  2. 置事项的 `consumed_at`（取 `apply` 的 `now`）：使用先有记录，再标记，与调用类的 `call.authorized` 相同；
+  3. 转 `verifying` 再转 `applied` 并存下，`result` 记新旧代际；
+  4. 取代基础代际过期的待定变更。
+  其中任何一步失败都只记日志，不返回错误。记录存不下时内存里是 `applied`，磁盘上仍是 `applying`，由第二部分启动时按 T08-8 `recover` 的结果收尾；没能取代的变更由下一次 `supersede` 处理，应用时也会得到 `generation_conflict`。
+- **应用失败**：
+  - 没有改动任何东西的失败（`drift_pending`、内部错误）退回 `approved`，事项保持未用，留给重试；
+  - `generation_conflict` 转 `superseded`，事项取消（`change_superseded`）；
+  - `package_failed` 转 `rolled_back`。这次批准已经用过（软件包装过又撤掉），所以与生效之后相同：`change.rejected`（`data.state` 为 `rolled_back`，`data.approval` 为所用事项）写下之后，置事项的 `consumed_at`，
+    而不是让它一直显示为“已批准、未使用”，直到会话关闭（#269 复审次要 1，有测试）。
+  - 都是先改状态，再取消或标记事项（失败只记日志：已结束的变更的事项不再被 `sync` 与 `apply` 采用）。终态的审计写不进去时不进终态，退回 `approved`，事项不动：再 apply 会遇到同样的失败，下次生效会取代它。
+  崩溃后停在 `applying`、`verifying` 的记录由第二部分在启动时按 T08-8 `recover` 的结果收尾。
+- **已知的不一致**（#269 复审的 NOTE，未改）：
+  - `apply` 分两段持写锁（核对并转 `applying` 一段，T08-8 返回之后一段），中间调用 T08-8 时不持锁。会话恰在这时关闭，`cancel_session` 会取消这个正被使用的事项，之后 `consume_at` 见它已不是 `approved`，什么也不做。
+    于是日志里先有 `approval.cancelled`，后有指向同一事项的 `change.applied`。授权在 `apply` 入口已经核对过（已批准、未用、摘要一致），所以这不是绕过，只是两条记录的先后与事实相反。
+  - 先写审计再存记录，所以审计写进去了、存储却失败时，日志比记录超前：留下一条没有对应记录的 `change.proposed`；或者一个由策略放行、没有事项的变更留下一条 `change.withdrawn`，记录却仍是 `approved`，之后还能 apply。
+    这是失败关闭的方向：没有哪个转换不留记录，日志只会多出一条（之后的 apply 照样先写 `change.applied`）；而且要存储出故障才会出现。
+- **清理**：`live_objects` 给出待定、应用中与结束不满 7 天的变更暂存的对象，作为 T08-15 `prune` 的 `live`；`retain` 删除结束满 7 天的记录，目录里还有应用日志的保留给启动时的恢复。
+- **留给第二部分**：HTTP 端点与接线、启动时调用 `sync` 并收尾 `applying`、`verifying`、会话关闭后调用 `sync`、生产用的 `Applier`（写 `generation.activated` 后 `acknowledge`）。
+  被拒的变更没有冷却期，LISA 可以立即重新提交（评审 #269 的 NOTE 指出这与 F04 §3.4 的防审批疲劳措施有张力，需要 owner 决定）。
 
 ### 4.7 校验与归类
 
@@ -446,7 +508,7 @@ proposed … approved ─提出者撤回─► withdrawn
 | V8 | 可执行内容检测：模式 0755、以 `#!` 开头、工具入口、服务的命令、带 `command` 动作的界面项、HTML 面板、插件与 MCP 服务器配置 | 不失败，置 `executable` |
 | V9 | 出网检测：服务商上游主机、通道、工具的 `requires.network`、HTTP 类 MCP 服务器，与当前代际比对出新增项 | 不失败，填 `adds_egress` |
 | V10 | 密钥引用检测：与当前代际比对出新增项 | 不失败，填 `adds_secret_refs` |
-| V11 | 软件包差异；镜像里没有的管理器；apt 通道执行不了的写法 | 填 `packages`；没有该管理器时 `manager_unavailable`；apt 带版本号、名字不合 Debian 规则、一次超过 256 个名字时 `manifest_invalid`；apt 推迟到下次启动时给 `package_next_start` 警告 |
+| V11 | 软件包差异；镜像里没有的管理器；apt 通道执行不了的写法 | 填 `packages`；没有该管理器时 `manager_unavailable`；apt 带版本号、名字不合 Debian 规则、一次超过 256 个名字时 `manifest_invalid`；apt 推迟到下次启动时给 `package_next_start` 警告；要卸的 apt 包不是 Andromeda 装的不是失败：只去掉清单里的这一行，包留在系统上（#225 re-review） |
 | V12 | Ring 1 的方向：调用 T02 的比较器，对每个受影响的规则给出收紧、放宽或中性 | 不失败，填 `direction` |
 
 归类结果组成 `Action::HarnessChange`，连同会话的信封（含污点状态）交给 T02 判定。
@@ -580,6 +642,37 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 | `packages.present` | 软件包变了 | 新增的包可被查询到 |
 
 软件包的安装无法原子回滚：验证失败回滚时，对本次新增的包尽力卸载，卸载失败记入审计并提示操作员。
+
+**实现（T08-10）**：[`src/package_apply/`](../../../crates/andromeda-harness/src/package_apply/mod.rs)，测试在 [`tests/package_apply.rs`](../../../crates/andromeda-harness/tests/package_apply.rs)（假的执行器）与 [`tests/package_apply_service.rs`](../../../crates/andromeda-harness/tests/package_apply_service.rs)（#225 NOTE：`ExecRunner` 驱动真实的 `ExecService`，只把助手换成脚本：一次应用及其撤销，每条命令行都是内核发起、`package-install` 档位、工具账户、在其家目录、安装才有网络，apt 运行带批准，每次运行都有审计记录，报告里的记录指向各自的 `exec.finished`）。
+
+- **计划**：`PackagePlan::new(差异, Approval { change, generation }, 工具账户的家目录, 已归 Andromeda 的 apt 包)` 按 T08-2 的规则把每个条目再查一遍（差异不一定来自解析过的清单），另外拒绝：同一身份出现两次（含同时装与卸）；apt 安装带 `version`（root 通道只按名字装，T06 §4.4.3）；不符合 Debian 名称规则（至少两个字符）的 apt 名称；`pkg`（要 root，v0.2 没有 pkg 通道，T15）与 `other`；一次超过 256 个 apt 名称。错误码都是 `manifest_invalid`。`PackagePlan::validate(差异)` 只做这些检查，供 T08-6 在 V11 提前拒绝。计划可序列化（`deny_unknown_fields`），随报告写进日志。
+- **只卸 Andromeda 装的 apt 包**：一个变更先声明了镜像自带的包（`nftables`、`ca-certificates`、`curl`），安装什么也不做；之后某次变更或回滚去掉这一行时，root 通道本会 `apt-get -y remove nftables`，连同反向依赖一起卸掉助手的出网过滤所依赖的 `/usr/sbin/nft`。所以计划只执行调用方给的“已归 Andromeda 的 apt 包”里的卸载：即此前某次应用安装前查询为不存在、并由它装上的包。其余的 apt 卸载不执行，也不让计划失败（#225 re-review：拒绝会让这一行再也去不掉，反向差异要去掉它的回滚、启动回退的分类都会失败）：变更只改清单，包留在系统上，列在计划与报告的 `left_installed` 里，审批详情与结果里写明。`owned_after(旧集合, 报告)` 给出应用之后的集合（加上本次新装的 apt 包，去掉本次卸掉的），T08-8 把它与新代际一起保存，下次交给 `PackagePlan::new`。npm、pip、cargo 的包都在工具账户自己的家目录里，卸载不需要这项检查。
+- **顺序：先装后卸**。安装：apt（`update`，再一次 `install` 带全部名称）→ npm → pip → cargo，同一管理器内按新清单顺序；卸载：npm → pip → cargo，按旧清单顺序 → 一次 apt `remove`。先装，是因为卸载撤销不了、安装可以：任何安装失败时还什么都没卸。系统包先装后卸，因为 npm、pip、cargo 可能就来自这些系统包（例如同时去掉 `nodejs` 与一个 npm 全局包）。
+- **`update`**：只在有 apt 安装时、在安装之前跑一次；只有卸载时不跑（卸载离线）。镜像清空了 `/var/lib/apt/lists`，上次留下的列表又可能指向镜像源已删除的旧版本。
+- **执行**：经 `PackageRunner` 的两个调用：一次 apt 运行（`AptJob`，带批准的 `AptDiff`，名称恰好是计划里的）与一次命令行执行（`ExecJob { argv, purpose }`）。两者都返回 `RunOutcome`：结束状态、标准输出与标准错误各自最后 64 KiB、apt 的预检拒绝与完整性发现、执行器 `exec.finished` 的审计序号。`apply_recorded(计划, 执行者, 通道状态, 记录)` 先对每个待装的包查询一次是否已存在，再按顺序执行，遇到第一个失败即停。报告（可序列化，供审计与日志；`deny_unknown_fields`，有 golden）列出：计划本身、已执行的步骤（只有最后一个可能失败）、失败原因、未执行的步骤、本次新装的包、推迟到下次启动的 apt 步骤，以及记录时正在执行的步骤（`running`）。任何运行都不重试。`apply(计划, 执行者)` 是通道可用、不记录的简写。
+- **崩溃安全**（#225 review、re-review）：`记录` 在查询之后、第一步之前拿到一次报告，之后每一步拿到两次：开始之前（这一步记为 `running`）与结束之后；T08-8 把它写进日志。第 4 步中途或第 4 步与第 7 步之间崩溃时，日志里有计划、安装前的查询结果、已执行的步骤与正在执行的那一步，恢复时只凭日志里的报告就能撤销（不必重建计划，也不需要当时的“已归 Andromeda 的 apt 包”）。正在执行的那一步可能装了一半：撤销不碰它的包，把它们列为不确定，交给操作员（与失败的那一步相同）。记录失败（日志写不进去）就在下一步开始之前停下（`not_recorded`），不会出现没有记录的运行。
+- **通道关闭时推迟**（V11 的决定，协调方 2026-12-06；T06 §4.4.3）：调用方按能力报告给出通道状态。`closed`（关闭、不可用，或 `auto` 下的个人姿态）时 apt 步骤不运行，记进 `deferred`，npm、pip、cargo 照常执行，变更不失败；新代际的 `[[apt]]` 由 `andromeda-init` 在下次启动时安装，审批详情写明“下次启动时生效”。通道报告可用、执行器却以 `package_manager_unavailable` 或 `posture_violation` 拒绝时同样处理，之后的 apt 步骤也不再尝试。`withdrawn`（完整性失败后被撤回）时第一个 apt 步骤失败（`channel_unavailable`），只有操作员能恢复。执行器对关闭与撤回都回 `package_manager_unavailable`：`ExecRunner` 遇到它时看助手的通道报告（`ExecService::package_channel`），已撤回就改报 `package_channel_withdrawn`，按失败处理而不推迟（#225 re-review NOTE：能力报告之后、运行之前才撤回的情形）。
+  推迟的 apt **卸载**不会在下次启动时发生：`andromeda-init --apply-apt` 只安装。这些包留在系统上，也仍在“已归 Andromeda 的 apt 包”里；之后由 init 在启动时卸掉“已归 Andromeda 却没有任何代际声明”的包，或由操作员处理（T04-7 的后续，Track A）。
+- **家目录一致**：执行者报告自己运行的家目录（`ExecRunner` 报 `RunnerConfig.home`），与计划的不同就什么都不执行（`home_mismatch`）。
+- **失败原因**：apt 的 `failed` → `failed`；`refused` → `preflight_refused`（只能留到下次启动）；`integrity` → `integrity`；`integrity_unknown` → `integrity_unknown`；`killed` → `killed`。执行器以 `package_manager_unavailable` 或 `posture_violation` 拒绝 → 通道撤回时为 `channel_unavailable`，否则推迟（见上）；`package_channel_withdrawn`（执行者判定的撤回）→ `channel_unavailable`；其他拒绝 → `rejected`，带原码；流在结束行之前断开 → `lost`。执行的 `output_limit`（只有终端会话会有，包步骤不开终端）→ `failed`；`timeout`、`cpu_limit` → `timeout`；`oom` → `out_of_memory`；`killed`、`stopped`、`posture_changed`、`client_disconnected` → `killed`。成功但带错误（例如 `exec.finished` 没写进去）也算 `failed`。
+- **撤销**：`undo(报告)` 用报告里的计划，只卸同时满足以下条件的包：
+  - 在计划的安装列表里；
+  - 安装前查询为“不存在”（查询失败或读不懂按“存在”处理）；
+  - 不在 `PackageDiff.replaced` 里（旧清单已声明、只改了版本）；
+  - 它的安装步骤成功了。
+
+  按安装的逆序，每个包一次运行；apt 也是一个名称一次，带原样的已批准变更（同一变更、代际与安装、卸载名单），`purpose` 标为 `undo`。失败不停，逐个记下原因与输出末尾。`cargo uninstall` 一个已不在的 crate 会以 101 退出（apt、npm、pip 都退出 0），撤销把这种情况算作已卸，再跑一次撤销不会报失败：cargo 1.100 对没有记录的 crate 说 “did not match any packages”（Docker 里实测，#225 re-review），对二进制已不在的说 “is not installed”，两种都认。报告里的计划来自内核自己的日志（0600），撤销信任它；调用方可以核对 `报告.plan` 的 `Approval` 与日志的变更、代际一致。撤销按报告里的查询结果（`found`）与实际执行过的安装步骤判断，`new` 本身不会让一个包变得可卸。报告另列三类：原样保留的（此前已存在或已声明，可能已升级）；本次卸掉、撤销不重装的；失败那一步或崩溃时正在执行那一步涉及的包（可能装了一半，交给操作员，例如 `integrity` 之后的 `remove`）。依赖不在其内：apt 与 pip 带进来的依赖都不卸。反过来，apt 的 `remove` 会连带卸掉依赖被卸包的包：这是通道固定模板的行为，本模块管不了。
+- **各管理器的 argv**：从不经 shell。包名是 `--` 之后唯一的参数：npm（nopt）、pip（optparse）、cargo（clap）、dpkg-query 都把 `--` 当作选项结束（cargo 与 dpkg-query 在 Docker 里实测过）。版本能单独传就单独传，只有 npm 的 `名@版本` 与 pip 的 `名==版本` 不得不拼，两部分都已按上面的规则查过。
+  - npm：`npm install [--global] --prefix <前缀> --no-audit --no-fund --no-update-notifier -- <名>[@<版本>]`。全局前缀是 `${agent_home}/.npm-global`（与镜像的 npmrc、执行器的 `PATH` 一致），本地为家目录本身（`~/node_modules`）。前缀显式传入，安装、查询、卸载都作用在同一棵树上，不受 `~/.npmrc` 影响。卸载用 `npm uninstall …`；查询用 `npm ls … --depth=0 --json`，只看 JSON（树有问题时 npm 也退出 1）。
+  - pip：`python3 -m pip install --user --break-system-packages --no-input --disable-pip-version-check -- <名>[==<版本>]`。Debian 的 PEP 668 标记连 `--user` 的安装与卸载也拒绝，`--break-system-packages` 只解除这一点；以工具账户运行，它只写得了家目录里的用户站点。卸载用 `pip uninstall --yes`，查询用 `pip show`。**cli 镜像目前没有 `python3-pip`**（只有 `python3-venv`）：T12 补上之前，pip 条目都会失败。
+  - cargo：`cargo install --locked --root ${agent_home}/.cargo [--version <版本>] -- <名>`；卸载用 `cargo uninstall --root … -- <名>`；查询用 `cargo install --list --root …`。镜像里没有 cargo，需要先声明 `[[apt]] cargo`，或者由 agent 自己在 `~/.cargo/bin` 装 rustup。
+  - apt：不构造命令行，名称交给 root 通道（它把名称放在 `--` 之后）。查询为 `/usr/bin/dpkg-query --show --showformat=${db:Status-Abbrev}\n -- <名>`：`ii` 为已装，`rc`、`un` 与 “no packages found” 为未装，其余为未知。
+  - npm、pip、cargo 按工具账户的 `PATH` 查找程序：它们本来就以该账户、在它的沙箱里、带它的环境运行，该账户能改的东西只影响它自己的家目录。dpkg-query 例外，用绝对路径：它的结果决定撤销时是否请 root 通道卸载，不能运行该账户可写目录里的程序（`PATH` 以 `~/.local/bin` 等开头）。
+- **`packages.present`**：`check_present(报告)` 对报告里计划的每个待装的包跑同一个查询，都必须“存在”，推迟到下次启动的 apt 安装除外（#225 re-review：通道关闭时加的 `[[apt]]` 否则会让验证失败、变更被回滚，“下次启动时生效”永远等不到）；查询失败或读不懂算不通过。只看在不在，不比对版本。查询都经执行器、离线（`purpose = query`）。
+- **真实执行器**：`ExecRunner::new(&ExecService, RunnerConfig { home, install_limits, quick_limits, apt_wall_seconds, egress })`，实现在本 crate 里（`andromeda-harness` 依赖 `andromeda-executor` 不成环）。apt 走 `ExecService::apt`；命令行走 `ExecService::start(ExecOrigin::Kernel, …)`，档位 `package-install`，工作目录为家目录，环境 `minimal`；安装用 `allowlist` 网络，卸载与查询不出网。
+- **接线（T08-8，#243）**：#243 的 `PackageStep` 在第 4 步调用 `apply_recorded`，把每次记录写进日志，在第 9 步验证失败时调用 `undo`，并保存 `owned_after` 的结果；`packages.present` 由 T08-9 接入验证表。#243 的 `PackageStep::run` 为此加一个记录回调。适配层（守护进程）只需在两边之间搬运序列化的 `ApplyReport`：#243 的 `undo(change, generation, run)` 把 `run` 读回 `ApplyReport`、核对计划的 `Approval`，再调用 `undo(报告, 执行者)`。
+- **启动时回退（§4.10）**：自动回退不经人批准，所以它不跑任何包步骤，也不卸包（T02：卸载一律要确认）。T12 §4.12 的 `andromeda-init --apply-apt` 可能已在回退之前为坏代际装上了新的 `[[apt]]` 包：回退后这些包留在系统上（多出来的包不影响 `packages.present`），它们记在坏代际的“已归 Andromeda 的 apt 包”里，回退保留这份集合，之后经批准的变更可以卸掉它们。
+- **审计**：撤销带正向变更的 `AptDiff`，`purpose: undo`（#225 NOTE；正向为 `apply`）。执行器只允许撤销卸掉该变更安装名单里列出的包（名称各一次、至少一个，操作必须是 `remove`）；它不知道应用实际装了什么，只卸本次新装的由 T08-10 的撤销负责，apt 也照常连带卸掉依赖它们的包（#289 review），两条审计记录的 `approval` 写成 `{change, generation, purpose: "undo"}`，不会再看起来像一次已批准的卸载（T06 §4.4.3）。
 
 **现状（T08-9）**：第 8、9 步的计划与检查的选择在 [`reload.rs`](../../../crates/andromeda-harness/src/reload.rs)（纯函数），执行在 `andromedad` 的 [`reload.rs`](../../../crates/andromeda-daemon/src/reload.rs)（经端口，T04-11）。
 - **输入** `Activation`：T08-8 的 `Affected`（受影响的类别、新增/删除/改变的服务清单、是否重启 `lisa` 与渠道），加上目录有变化的工具（`changed_tools`，比较两代在同一出厂层上的覆盖层，只改模式也算；出厂层不同则返回 `None`，由调用方视为全部工具都变了）
@@ -923,6 +1016,6 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 1. 自由类别是否应当只有技能正文。把 `heartbeat.json` 也设为自由会让 LISA 调整心跳更顺手，但它影响自驱行为，目前归为受保护。
 2. 出厂层 ⊕ 覆盖的模型在“用户删除了某个出厂技能，新镜像又更新了它”时，是保持删除还是提示。倾向保持删除并在冲突列表里列出。
-3. 软件包变更是否要在应用前就试装（提前暴露失败），代价是装了又可能因后续步骤失败而要卸载。目前的顺序是先装再激活。
+3. ~~软件包变更是否要在应用前就试装（提前暴露失败），代价是装了又可能因后续步骤失败而要卸载。~~ **已定（T08-10）**：不试装。任何安装都要等人批准，§4.8 第 4 步已经是批准之后最早的时刻，又在物化与激活之前；安装失败时只需撤销本次新装的包。为了让失败尽量发生在任何卸载之前，同一变更里先装后卸（§4.8 实现说明）。
 4. 观察期内若用户又提交了新变更，前一代际是否自动视为良好。倾向：不自动，良好标记只看时间与故障。
 5. 是否提供“只对本会话生效”的试用式变更（不产生代际）。v0.2 不做。
