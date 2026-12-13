@@ -1377,7 +1377,7 @@ impl ExecService {
 | 某档位校验失败 | 该档位不可用，用到它的请求 503 `sandbox_unavailable`，`details.profile` |
 | 自检某项失败 | 对应特征记为不可用（例如 Landlock 声称可用但 `landlock_write` 没被拒），能力报告与姿态如实反映 |
 | `require.*` 为真而启动器该步失败 | `spawn_failed`、退出码 125，**不降级重试** |
-| 姿态变化：出现新的个人数据挂载 | 全部 `tool` 执行写 `posture_changed` 并 `kill_all{block_new:false}`；监督器重启 `harness` 与 `tool` 的服务，按新的 `hidden_paths` 重建沙箱 |
+| 姿态变化：出现新的个人数据挂载 | 全部 `tool` 执行写 `posture_changed` 并 `kill_all{block_new:false}`；监督器重启 `tool` 的服务，按新的 `hidden_paths` 重建沙箱（`lisa` 的 `service-lisa` 档位不隐藏个人挂载，不重启；T04 §4.3 第 13 步，#320） |
 | 出网过滤表被删除 | `capabilities_changed` → T07 把 `EgressControl` 重判为 `Cooperative`；已运行的执行不受影响 |
 | 授权核对失败 | 422 / 409（§4.12.3），并写审计（§4.15） |
 | 审计写入失败 | 按 T04 §4.12：拒绝新执行（503），在途执行继续到结束 |
