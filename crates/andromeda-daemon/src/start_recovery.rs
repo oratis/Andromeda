@@ -161,6 +161,34 @@ fn failed_current(
     })
 }
 
+/// What step 8 found of a change an interrupted apply left, for T08-7's
+/// `ChangeService` to settle a record a crash left in `applying` or
+/// `verifying`: it opens at the end of step 10, so boot hands these over
+/// then ([`crate::boot::Booted::recovered_changes`]). Journals that are not a
+/// change's (a rollback's, an adoption's) are listed too; the service
+/// ignores ids it has no record of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveredChange {
+    pub change: ChangeId,
+    pub outcome: ChangeOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeOutcome {
+    /// Its activation stands; `verified: false` when its verification had
+    /// no result (`applied`, unverified).
+    Activated {
+        generation: GenerationId,
+        previous: GenerationId,
+        verified: bool,
+    },
+    /// Its verification failed and the generation it replaced is back
+    /// (`rolled_back`), with the checks that failed.
+    RolledBack { failures: Vec<String> },
+    /// It never switched and is undone (back to `approved`).
+    NotActivated,
+}
+
 /// Before anything reads the LISA tree or the view (see the module).
 ///
 /// # Errors
@@ -170,18 +198,27 @@ pub(crate) async fn recover(
     paths: &Paths,
     audit: &AuditLog,
     now: DateTime<Utc>,
-) -> Result<(), StartupFailure> {
+) -> Result<Vec<RecoveredChange>, StartupFailure> {
     let store = GenerationStore::open(&paths.generations_dir())
         .map_err(|e| store_failure(&paths.generations_dir().display().to_string(), &e))?;
     if !journals(&paths.changes_dir())? && failed_current(&store)?.is_none() {
-        return Ok(());
+        return Ok(Vec::new());
     }
+    let mut changes = Vec::new();
     let layout = layout(paths)?;
     let recovered = apply::recover(&store, &layout, &NotYet)
         .map_err(|e| store_failure("recovering an interrupted apply", &e))?;
     for done in &recovered {
-        match &done.outcome {
+        let outcome = match &done.outcome {
             Recovery::Activated => settle(&store, &layout, &done.journal, audit, now).await?,
+            Recovery::RolledBack { .. } => ChangeOutcome::NotActivated,
+        };
+        changes.push(RecoveredChange {
+            change: done.journal.change,
+            outcome,
+        });
+        match &done.outcome {
+            Recovery::Activated => {}
             Recovery::RolledBack { packages, .. } if done.awaits_acknowledge() => {
                 tracing::warn!(
                     change = %done.journal.change,
@@ -197,9 +234,30 @@ pub(crate) async fn recover(
         }
     }
     if let Some((current, parent)) = failed_current(&store)? {
+        let meta = store
+            .meta(current)
+            .map_err(|e| store_failure(&format!("generation {current}"), &e))?;
         roll_back(&store, &layout, current, parent, &[], audit, now).await?;
+        if let Source::Change { change } = meta.source {
+            changes.push(RecoveredChange {
+                change,
+                outcome: ChangeOutcome::RolledBack {
+                    failures: failed_checks(meta.verify.as_ref()),
+                },
+            });
+        }
     }
-    Ok(())
+    Ok(changes)
+}
+
+fn failed_checks(verify: Option<&andromeda_harness::store::VerifyResult>) -> Vec<String> {
+    verify.map_or_else(Vec::new, |v| {
+        v.checks
+            .iter()
+            .filter(|c| !c.ok)
+            .map(|c| c.name.clone())
+            .collect()
+    })
 }
 
 /// The packages a journal's change may have installed: its plan, when the
@@ -212,14 +270,20 @@ fn packages_of(journal: &Journal) -> Vec<String> {
     }
 }
 
-/// An activation switched but not acknowledged (see the module).
+/// An activation switched but not acknowledged (see the module): what
+/// became of it.
 async fn settle(
     store: &GenerationStore,
     layout: &ApplyLayout,
     journal: &Journal,
     audit: &AuditLog,
     now: DateTime<Utc>,
-) -> Result<(), StartupFailure> {
+) -> Result<ChangeOutcome, StartupFailure> {
+    let stands = |verified| ChangeOutcome::Activated {
+        generation: journal.to,
+        previous: journal.from,
+        verified,
+    };
     let generation = journal.to;
     let meta = store
         .meta(generation)
@@ -250,7 +314,7 @@ async fn settle(
                 now,
             )
             .await?;
-            acknowledge()
+            acknowledge().map(|()| stands(true))
         }
         Source::Drift {} => {
             record(
@@ -271,10 +335,10 @@ async fn settle(
                 now,
             )
             .await?;
-            acknowledge()
+            acknowledge().map(|()| stands(true))
         }
         Source::Change { .. } => match &meta.verify {
-            Some(verify) if verify.ok => acknowledge(),
+            Some(verify) if verify.ok => acknowledge().map(|()| stands(true)),
             Some(_) => {
                 // T08 §4.8 step 9: the failed change goes, as `settle` would
                 // have made it go. The packages its step ran stay installed:
@@ -289,7 +353,10 @@ async fn settle(
                     audit,
                     now,
                 )
-                .await
+                .await?;
+                Ok(ChangeOutcome::RolledBack {
+                    failures: failed_checks(meta.verify.as_ref()),
+                })
             }
             None => {
                 record(
@@ -308,10 +375,10 @@ async fn settle(
                     now,
                 )
                 .await?;
-                acknowledge()
+                acknowledge().map(|()| stands(false))
             }
         },
-        _ => acknowledge(),
+        _ => acknowledge().map(|()| stands(true)),
     }
 }
 

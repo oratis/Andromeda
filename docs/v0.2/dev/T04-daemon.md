@@ -233,6 +233,11 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - **不经 #244 的门槛就不回滚**（#345 评审次要 1）：没有验证结果的变更不回滚。启动本身会跑验证所查的东西，稳定不下来的代际由启动计数接住。
     - **只回滚验证记录为失败的变更**：这是 T08 §4.8 第 9 步的回滚，被打断的 `settle` 没来得及做。由 `system` 回滚到它替换掉的代际（不论有没有日志），审计 `generation.rolled_back`（`reason: verification_failed`），这次变更跑过的软件包写进 `packages_left`。回滚产生的代际永不回滚。
       - LISA 的写入挡住回滚（`drift_pending`）时，先扫描、把自由类漂移按带污点采纳（`drift.adopted`），再试一次；仍挡住就不拒绝启动，失败记录留到下次。
+    - **启动时的两种回滚，按这个顺序，不要再接第三种**（与 Track A 商定）：
+      1. 第 8 步的恢复只回滚验证记录为失败的变更，回到它替换掉的代际（T08 §4.8 第 9 步，`settle` 本该做的）。没有验证结果的不回滚。
+      2. 第 8 步之后，安全模式的标记（启动计数造成的也在内）经有门槛的回滚端口回退到 `good`（#336 的 `FallbackToGood`）。
+      - 计数进入安全模式时用的服务名 `andromedad` 不是监督器的服务：第 13 步没有可拉住的，安全模式一直保持，直到 `rescue clear-safe-mode` 清除，或回退后 `lisa_ready`；`health.safe_mode.service` 显示 `andromedad`。
+    - **交给变更服务的结果**：每个被处理的日志带一个结果（`Activated{generation, previous, verified}`、`RolledBack{failures}`、`NotActivated`），放在 `Booted.recovered_changes`。变更服务在第 10 步末尾才打开，由它（Track A 的 `ChangeService::recovered`）把卡在 `applying` 或 `verifying` 的记录收尾；不是变更的日志（回滚、采纳）它忽略。
     - **激活的审计**：首次启动写第 1 代、出厂层更新写新代际，各记一条 `generation.activated`（`source` 为 `factory` 或 `factory_update`）。覆盖层被丢弃时带 `overlay_dropped`，这条记录就是给 operator 的通知（另有日志）。
     - **启动计数**（`kernel/boot.json`，F07 §5.1 的格式，0600，原子写）：每次启动在激活当前代际之后计一次。
       - 同一代际已有 3 次没稳定、且 `good` 存在而不是当前代际时，这次内核自己的崩溃循环进入安全模式（服务名 `andromedad`）。紧接着的安全模式决定按 F07 §4.3 第 2 步经启动的回滚端口回退到 `good`：每个代际一次，要人时是标记里的待处理项（#345 评审阻塞 1）。

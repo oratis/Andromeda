@@ -155,6 +155,10 @@ pub struct Booted {
     /// calls `safe_mode.lisa_ready()` once LISA is ready: that ends safe
     /// mode (F07 §4.3 step 2, `lisa.health`).
     pub held: crate::safe_mode::AtStart,
+    /// What step 8 found of the changes interrupted applies left, for
+    /// T08-7's `ChangeService` to settle their records once it is open
+    /// (`ChangeService::recovered`, Track A).
+    pub recovered_changes: Vec<crate::start_recovery::RecoveredChange>,
     /// The executor service (T06), once boot step 7 has connected the
     /// helper. `None` until then: `/v2/exec` answers 503
     /// `sandbox_unavailable`.
@@ -278,7 +282,7 @@ async fn boot_locked(
         // F07 §4.1, in order: an interrupted apply before anything reads
         // the LISA tree or the view; the current generation; the boot
         // counter, whose fallback makes a new current generation.
-        crate::start_recovery::recover(paths, &storage.audit, now).await?;
+        let recovered_changes = crate::start_recovery::recover(paths, &storage.audit, now).await?;
         let (active, activated) = activate_generation(paths, now)?;
         if let Some(activated) = activated {
             record_activation(&storage.audit, &activated, now).await?;
@@ -288,11 +292,20 @@ async fn boot_locked(
             .await?;
         let (safe_mode, held, active) = safe_mode_at_start(paths, &storage, active, rollback).await;
         let rules = load_rules(paths, active)?;
-        crate::secrets::open(paths, &config)
-            .map(|(store, models)| (active, safe_mode, held, rules, store, models))
+        crate::secrets::open(paths, &config).map(|(store, models)| {
+            (
+                active,
+                safe_mode,
+                held,
+                rules,
+                store,
+                models,
+                recovered_changes,
+            )
+        })
     }
     .await;
-    let (active, safe_mode, held, rules, secrets, models) = match loaded {
+    let (active, safe_mode, held, rules, secrets, models, recovered_changes) = match loaded {
         Ok(loaded) => loaded,
         Err(failure) => {
             stop(
@@ -370,6 +383,7 @@ async fn boot_locked(
         stopped,
         safe_mode,
         held,
+        recovered_changes,
         exec: None,
         posture,
         helper: crate::posture::HelperLink::new(helper),

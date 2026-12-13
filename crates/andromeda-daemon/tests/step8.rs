@@ -16,7 +16,9 @@ use andromeda_daemon::boot;
 use andromeda_daemon::safe_mode::{
     AtStart, Earlier, OnDisk, Outcome, Rollback, RollbackResult, load,
 };
-use andromeda_daemon::start_recovery::{BootCount, FALLBACK_AFTER, KERNEL_SERVICE, read, settled};
+use andromeda_daemon::start_recovery::{
+    BootCount, ChangeOutcome, FALLBACK_AFTER, KERNEL_SERVICE, RecoveredChange, read, settled,
+};
 use andromeda_daemon::supervisor::BoxFut;
 use andromeda_harness::apply::{self, ApplyLayout, Groups, JOURNAL, Journal, NoPackages, Phase};
 use andromeda_harness::change::{ChangeRequest, Submitter, propose};
@@ -167,7 +169,20 @@ async fn an_unverified_activation_found_at_the_start_is_kept_and_recorded() {
     let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
     assert_eq!((current(&paths), journals(&paths)), (g(2), 1));
 
-    f.boot().await.unwrap().stop("test").await;
+    let kernel = f.boot().await.unwrap();
+    // For T08-7's change service: `applied`, unverified.
+    assert_eq!(
+        kernel.recovered_changes,
+        [RecoveredChange {
+            change,
+            outcome: ChangeOutcome::Activated {
+                generation: g(2),
+                previous: g(1),
+                verified: false
+            }
+        }]
+    );
+    kernel.stop("test").await;
     assert_eq!((current(&paths), journals(&paths)), (g(2), 0));
     assert_eq!(store(&paths).meta(g(2)).unwrap().verify, None);
     let activated = records(&f, "generation.activated");
@@ -235,7 +250,17 @@ async fn a_recorded_failure_is_rolled_back_but_never_a_rollback() {
     set_verify(&paths, 2, false);
     apply::acknowledge(&layout(&paths), &change).unwrap();
 
-    f.boot().await.unwrap().stop("test").await;
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(
+        kernel.recovered_changes,
+        [RecoveredChange {
+            change,
+            outcome: ChangeOutcome::RolledBack {
+                failures: vec!["policy.load".into()]
+            }
+        }]
+    );
+    kernel.stop("test").await;
     assert_eq!(current(&paths), g(3));
     let rolled = records(&f, "generation.rolled_back");
     assert_eq!(
@@ -276,7 +301,15 @@ async fn an_interrupted_package_run_keeps_its_journal() {
         switch_to(&store, &lock, &Layout::of(&paths), g(1)).unwrap();
     }
 
-    f.boot().await.unwrap().stop("test").await;
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(
+        kernel.recovered_changes,
+        [RecoveredChange {
+            change,
+            outcome: ChangeOutcome::NotActivated
+        }]
+    );
+    kernel.stop("test").await;
     assert_eq!(current(&paths), g(1));
     assert_eq!(journals(&paths), 1, "the packages are still to undo");
 }
