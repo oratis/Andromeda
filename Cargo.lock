@@ -59,6 +59,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "ed25519-dalek",
+ "regex",
  "serde",
  "serde_json",
  "sha2",
@@ -201,6 +202,8 @@ name = "andromeda-lisa"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-harness",
+ "andromeda-mcp",
  "rustix",
  "serde",
  "serde_json",
@@ -262,6 +265,7 @@ dependencies = [
  "andromeda-policy",
  "chrono",
  "fs4",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

@@ -54,6 +54,10 @@ criterion = { version = "0.8.2", default-features = false, features = ["cargo_be
 # Unified diffs for harness change previews (T08-12).
 similar = { version = "2.7.0", default-features = false, features = ["text"] }
 
+# The v2 schema drift tests evaluate `pattern` (T01-12, #322 review). Already in
+# `Cargo.lock` with these dependencies.
+regex = "1.13.1"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
