@@ -1391,6 +1391,9 @@ fn console(message: &ConsoleMsg) -> String {
         ConsoleMsg::ChangeEffects { text } => format!("Effects: {text}"),
         ConsoleMsg::ChangeWarning { text } => format!("Warning: {text}"),
         ConsoleMsg::PasteCancelled => " A paste cancels the prompt: type the code".to_owned(),
+        ConsoleMsg::MesgFailed { error } => {
+            format!(" Other users can still write to this terminal (mesg n failed: {error})")
+        }
         ConsoleMsg::NoCode => {
             " No confirmation code could be made: nothing can be approved".to_owned()
         }

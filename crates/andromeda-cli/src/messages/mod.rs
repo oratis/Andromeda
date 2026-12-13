@@ -553,6 +553,9 @@ pub(crate) enum ConsoleMsg {
     },
     PasteCancelled,
     NoCode,
+    MesgFailed {
+        error: String,
+    },
     ApprovePrompt {
         scope: String,
         code: String,
@@ -1242,6 +1245,7 @@ mod tests {
             ConsoleMsg::ChangeWarning { .. } => "Console::ChangeWarning",
             ConsoleMsg::PasteCancelled => "Console::PasteCancelled",
             ConsoleMsg::NoCode => "Console::NoCode",
+            ConsoleMsg::MesgFailed { .. } => "Console::MesgFailed",
             ConsoleMsg::ApprovePrompt { .. } => "Console::ApprovePrompt",
             ConsoleMsg::DenyPrompt => "Console::DenyPrompt",
             ConsoleMsg::DenyMarkedPrompt { .. } => "Console::DenyMarkedPrompt",
@@ -1396,7 +1400,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 168] = [
+    const VARIANTS: [&str; 169] = [
         "Console::NotOperator",
         "Console::NotTerminal",
         "Console::DumbTerminal",
@@ -1424,6 +1428,7 @@ mod tests {
         "Console::ChangeWarning",
         "Console::PasteCancelled",
         "Console::NoCode",
+        "Console::MesgFailed",
         "Console::ApprovePrompt",
         "Console::DenyPrompt",
         "Console::DenyMarkedPrompt",
@@ -2067,6 +2072,9 @@ mod tests {
                 },
                 ConsoleMsg::PasteCancelled,
                 ConsoleMsg::NoCode,
+                ConsoleMsg::MesgFailed {
+                    error: "Operation not permitted (os error 1)".into(),
+                },
                 ConsoleMsg::DenyMarkedPrompt { count: 3 },
                 ConsoleMsg::FilterPrompt {
                     typed: "git".into(),

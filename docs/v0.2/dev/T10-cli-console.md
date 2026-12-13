@@ -917,13 +917,13 @@ TUI 放在 cargo feature `console` 之后（默认开启），空间敏感的平
   - `/` 按 ID、种类、摘要、会话、风险过滤，不分大小写；`h` 显示最近处理，即 `GET /v2/approvals?state=all&limit=20` 里不是 `pending` 的前 5 条；`r` 立即刷新；`?` 帮助。
 - **详情**：
   - 正文是 `approvals show` 的各行，渲染相同。变更再列出摘要绑定的 `proposer`、`base_generation`、`classification`（规范 JSON 原样，一个字段不漏），以及 `effects`、`warnings`；原因读 `details.why`（变更）或 `details.reasons`（调用）。之后接 `details.files` 里的每个文件：标题、统一差异（或二进制的大小与摘要）、截断标注。`Tab` 跳到下一个文件，`x` 切换原始 JSON。
-  - 每次重绘都按当时的时间重建正文，详情里的剩余时间是活的；再按正文宽度换行：非 ASCII 字符按两列计，换出的行只会比屏幕窄、不会被边缘截断。窗口宽度变了就重新换行。
+  - 每次重绘都按当时的时间重建正文，详情里的剩余时间是活的；再按正文宽度换行：非 ASCII 字符按两列计，换出的行只会比屏幕窄、不会被边缘截断。窗口宽度变了，或某一行换出的行数变了（行首位置移动），就重新换行，已读的标记作废。
   - `a` 与 `s` 只在换行后的**每一行**都上过屏之后有效，也就是逐页翻过；`G`、`Tab` 跳过的行不算（F04 §3.2 第 1、3 条：长命令的尾巴、变更的每个文件都要看到）。宽度变了要重新翻，读原始 JSON 不算。还要求事项提供该范围，并输入随机确认码：输错不发送，生成不了码就不能批准，没有固定的后备码。
   - 发送前在本地核对摘要。调用重算 `call_subject`，与 `approvals approve` 相同。变更按 T08 §4.5 从 `details` 重算（`app::change_digest`），覆盖 `base_generation`、`proposer`、各操作的 op/domain/path（put 再加 mode 与 sha256）和 `classification`，不含 `size`。
     这个算法与 harness 的 `Proposal::content_digest` 一致，测试直接对照 harness 的实现：CLI 为此新增对 `andromeda-harness` 的 dev 依赖，不在 normal 依赖里。所以 `approvals approve` 不批准的变更，在 console 里能批准（F04 §3.2 第 5 条要求两个界面都重算）。
   - 决定体带 `"surface": "console"`。结果，以及失败时与 `approvals` 相同的说明（`decision_failed`），显示在状态行。事项在别处被决定后，打开的详情变为不可决定；只有翻完全部分页的列表才算数。`s` 只在事项提供会话范围时出现在按键提示里。
 - **终端加固**（F04 §6.2.1）：
-  - 运行期间去掉终端设备的组和其他用户写权限（等价于 `mesg n`），退出时恢复。
+  - 运行期间去掉终端设备的组和其他用户写权限（等价于 `mesg n`），退出时恢复。改不了时（例如 `su` 之后终端属于别人）在状态行说明后照常运行，关卡仍是内核一侧的 F04 §6.2.2。
   - 确认码提示出现之前，丢掉预先键入的输入：`tcflush(TCIFLUSH)`，并清空 crossterm 的事件队列。
   - 启用 bracketed paste，提示中收到粘贴就取消提示。
   - panic 时先恢复终端再打印消息；SIGTERM、SIGHUP、SIGINT 先恢复终端，再以 128 + 信号编号退出。
@@ -932,7 +932,7 @@ TUI 放在 cargo feature `console` 之后（默认开启），空间敏感的平
 - **快照**：`golden/console/{list,call,change}.en.txt`，按固定的时间画出。
 - **未做**：打开与决定仍在 UI 线程上进行，andromedad 挂住时屏幕最多冻 30 秒（客户端超时）。客户端的祖先检查读不了 `/proc` 时不拦，只看 real uid；真正的关卡是内核一侧的 F04 §6.2.2。
 - **crate**：`ratatui` 0.30.2（`default-features = false, features = ["crossterm"]`）与 `crossterm` 0.29.0，都用 `=` 钉住，放在 feature `console` 之后（默认开启）。
-  锁文件新增 46 个包，许可证都在 `deny.toml` 的允许列表内；镜像的许可声明（`images/linux/scripts/about.toml`）为 foldhash 加了 `Zlib`。signal-hook 0.3 与 0.4 并存，`multiple-versions = "warn"`。release 二进制实测（macOS arm64，2026-12-12）5.07 MiB，关掉 `console` 是 4.61 MiB，目标不超过 6 MB（上文的 2.8 MB 是更早的实测）。
+  锁文件新增 46 个包，许可证都在 `deny.toml` 的允许列表内；镜像的许可声明（`images/linux/scripts/about.toml`）为 foldhash 加了 `Zlib`；`cargo auditable` 记下、但没有启用的 feature 不会编进去的 11 个 crate（ratatui 的 `palette`、ratatui-widgets 的 `calendar`、kasuari 的 `portable-atomic`）按名列入 `rust-unlinked.txt`。signal-hook 0.3 与 0.4 并存，`multiple-versions = "warn"`。release 二进制实测（macOS arm64，2026-12-12）5.07 MiB，关掉 `console` 是 4.61 MiB，目标不超过 6 MB（上文的 2.8 MB 是更早的实测）。
 
 ### 4.8 rescue
 

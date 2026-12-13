@@ -378,6 +378,7 @@
 [Console::ChangeWarning] 警告：{"code":"secret_missing","severity":"warning"}
 [Console::PasteCancelled]  粘贴会取消提示：请手动输入确认码
 [Console::NoCode]  无法生成确认码：不能批准
+[Console::MesgFailed]  其他用户仍能向这个终端写入（mesg n 失败：Operation not permitted (os error 1)）
 [Console::DenyMarkedPrompt]  拒绝已标记的 3 项：回车拒绝，Esc 取消
 [Console::FilterPrompt]  过滤（回车应用，Esc 清除）：git
 [Console::Approved]  已批准（session），审计 #48231

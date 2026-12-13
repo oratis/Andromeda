@@ -809,3 +809,64 @@ fn snapshots() {
     app.opened(fixed(change()), now);
     crate::golden::assert_golden("console/change.en.txt", &screen_text(&mut app, 80, 40, now));
 }
+
+/// A pseudo-terminal pair: (controller, terminal), the terminal open
+/// without blocking; `None` where none can be opened (a container without
+/// `/dev/pts`).
+fn pty() -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).ok()?;
+    grantpt(&controller).ok()?;
+    unlockpt(&controller).ok()?;
+    let name = ptsname(&controller, Vec::new()).ok()?;
+    let terminal = rustix::fs::open(
+        name.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .ok()?;
+    Some((controller, terminal))
+}
+
+/// F04 §6.2.1 on a real terminal: `mesg n` takes group and other write
+/// away and the mode comes back on exit; `tcflush` drops what was typed
+/// ahead, which would otherwise be read (#348 re-review).
+#[test]
+fn the_terminal_is_hardened_and_given_back() {
+    use std::os::fd::AsFd as _;
+    // No pseudo-terminal here (a container without /dev/pts): nothing to
+    // harden.
+    let Some((controller, terminal)) = pty() else {
+        return;
+    };
+    rustix::fs::fchmod(&terminal, rustix::fs::Mode::from_raw_mode(0o620)).unwrap();
+    let mode = |fd: &std::os::fd::OwnedFd| rustix::fs::fstat(fd).unwrap().st_mode & 0o777;
+    super::mesg_n_from(terminal.as_fd()).unwrap();
+    assert_eq!(mode(&terminal), 0o600);
+    assert_eq!(
+        super::mesg_n_on(terminal.as_fd()).unwrap(),
+        None,
+        "already off"
+    );
+    super::give_back_mode(terminal.as_fd());
+    assert_eq!(mode(&terminal), 0o620);
+
+    let typed = |text: &[u8]| {
+        rustix::io::write(&controller, text).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let mut buf = [0u8; 16];
+    typed(b"x\n");
+    assert!(
+        rustix::io::read(&terminal, &mut buf).unwrap() > 0,
+        "typed input is read"
+    );
+    typed(b"KQTW\n");
+    super::flush_typed_ahead(terminal.as_fd()).unwrap();
+    assert_eq!(
+        rustix::io::read(&terminal, &mut buf).unwrap_err(),
+        rustix::io::Errno::AGAIN,
+        "flushed"
+    );
+}

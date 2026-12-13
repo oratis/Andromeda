@@ -378,6 +378,7 @@
 [Console::ChangeWarning] Warning: {"code":"secret_missing","severity":"warning"}
 [Console::PasteCancelled]  A paste cancels the prompt: type the code
 [Console::NoCode]  No confirmation code could be made: nothing can be approved
+[Console::MesgFailed]  Other users can still write to this terminal (mesg n failed: Operation not permitted (os error 1))
 [Console::DenyMarkedPrompt]  Deny the 3 marked: Enter denies them, Esc cancels
 [Console::FilterPrompt]  Filter (Enter applies, Esc clears): git
 [Console::Approved]  Approved (session), audit #48231

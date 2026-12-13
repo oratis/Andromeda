@@ -1231,6 +1231,9 @@ fn console(message: &ConsoleMsg) -> String {
         ConsoleMsg::ChangeWarning { text } => format!("警告：{text}"),
         ConsoleMsg::PasteCancelled => " 粘贴会取消提示：请手动输入确认码".to_owned(),
         ConsoleMsg::NoCode => " 无法生成确认码：不能批准".to_owned(),
+        ConsoleMsg::MesgFailed { error } => {
+            format!(" 其他用户仍能向这个终端写入（mesg n 失败：{error}）")
+        }
         ConsoleMsg::ApprovePrompt { .. }
         | ConsoleMsg::DenyPrompt
         | ConsoleMsg::DenyMarkedPrompt { .. }

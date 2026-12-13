@@ -210,7 +210,9 @@ impl Detail {
         (self.lines, self.files) = body(self.output, &self.item, now);
         let width = width.max(8);
         let (rows, starts) = wrap_all(&self.lines, width);
-        if width == self.width {
+        // Rows that moved (another width, a line that now wraps
+        // differently) are not the rows that were read: read them again.
+        if width == self.width && starts == self.starts {
             self.seen.resize(rows.len(), false);
         } else {
             self.seen = vec![false; rows.len()];

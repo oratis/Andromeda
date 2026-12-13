@@ -185,12 +185,7 @@ fn restore_terminal() {
         terminal::LeaveAlternateScreen,
         crossterm::cursor::Show
     );
-    if let Some(mode) = TTY_MODE.lock().ok().and_then(|mut saved| saved.take()) {
-        let _ = rustix::fs::fchmod(
-            std::io::stdin().as_fd(),
-            rustix::fs::Mode::from_raw_mode(mode),
-        );
-    }
+    give_back_mode(std::io::stdin().as_fd());
 }
 
 /// [`restore_terminal`] whatever happens: on drop, and before a panic's
@@ -227,32 +222,49 @@ impl Drop for Restore {
     }
 }
 
-/// `mesg n` for the console's run (F04 §6.2.1): nobody else may write to
-/// this terminal (`write`, `wall`) and make it answer into the input.
-fn mesg_n() {
-    let stdin = std::io::stdin();
-    if let Ok(stat) = rustix::fs::fstat(stdin.as_fd()) {
-        let mode = stat.st_mode & 0o7777;
-        if mode & 0o022 != 0
-            && rustix::fs::fchmod(
-                stdin.as_fd(),
-                rustix::fs::Mode::from_raw_mode(mode & !0o022),
-            )
-            .is_ok()
-            && let Ok(mut saved) = TTY_MODE.lock()
-        {
-            *saved = Some(mode);
-        }
+/// Group and other write taken off the terminal open as `fd`; the mode
+/// before, when it changed.
+pub(crate) fn mesg_n_on(
+    fd: std::os::fd::BorrowedFd<'_>,
+) -> std::io::Result<Option<rustix::fs::RawMode>> {
+    let mode = rustix::fs::fstat(fd)?.st_mode & 0o7777;
+    if mode & 0o022 == 0 {
+        return Ok(None);
+    }
+    rustix::fs::fchmod(fd, rustix::fs::Mode::from_raw_mode(mode & !0o022))?;
+    Ok(Some(mode))
+}
+
+/// `mesg n` for the console's run (F04 §6.2.1) on the terminal open as
+/// `fd`: nobody else may write to it (`write`, `wall`) and make it answer
+/// into the input. The mode before is kept for [`give_back_mode`].
+pub(crate) fn mesg_n_from(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    if let Some(mode) = mesg_n_on(fd)?
+        && let Ok(mut saved) = TTY_MODE.lock()
+    {
+        *saved = Some(mode);
+    }
+    Ok(())
+}
+
+/// The mode [`mesg_n_from`] kept, given back to the terminal open as `fd`.
+pub(crate) fn give_back_mode(fd: std::os::fd::BorrowedFd<'_>) {
+    if let Some(mode) = TTY_MODE.lock().ok().and_then(|mut saved| saved.take()) {
+        let _ = rustix::fs::fchmod(fd, rustix::fs::Mode::from_raw_mode(mode));
     }
 }
 
+/// What was typed ahead on the terminal open as `fd`, dropped
+/// (`tcflush(TCIFLUSH)`).
+pub(crate) fn flush_typed_ahead(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    rustix::termios::tcflush(fd, rustix::termios::QueueSelector::IFlush)?;
+    Ok(())
+}
+
 /// What was typed ahead goes before a code prompt (F04 §6.2.1): the
-/// terminal's queue (`tcflush`) and crossterm's.
+/// terminal's queue and crossterm's.
 fn drop_typed_ahead() {
-    let _ = rustix::termios::tcflush(
-        std::io::stdin().as_fd(),
-        rustix::termios::QueueSelector::IFlush,
-    );
+    let _ = flush_typed_ahead(std::io::stdin().as_fd());
     while event::poll(Duration::ZERO).unwrap_or(false) {
         let _ = event::read();
     }
@@ -264,7 +276,9 @@ pub(crate) fn run(context: &Context) -> Result<(), CliError> {
     let output = context.output;
     let io = |e: std::io::Error| CliError::runtime(format!("the terminal: {e}"));
     let restore = Restore::install()?;
-    mesg_n();
+    // After su, the terminal is another user's: say so, and go on (the
+    // kernel's surface check, F04 §6.2.2, stays the gate).
+    let mesg = mesg_n_from(std::io::stdin().as_fd()).err();
     terminal::enable_raw_mode().map_err(io)?;
     crossterm::execute!(
         std::io::stdout(),
@@ -276,6 +290,11 @@ pub(crate) fn run(context: &Context) -> Result<(), CliError> {
     // No code, no approval: never a fixed one (#348 review).
     let codes = Box::new(|| crate::cmd::control::code().ok());
     let mut app = App::new(output, operator, codes);
+    if let Some(error) = mesg {
+        app.status = Some(ConsoleMsg::MesgFailed {
+            error: sanitize_line(&error.to_string()),
+        });
+    }
     let (tx, rx) = mpsc::channel();
     poll::start(&context.socket, &tx);
     drop(tx);
