@@ -649,5 +649,5 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
 | 1 | 00 §4.3、T03 | 登记 `POST /v2/sessions/claim`（harness），语义见 T11 §4.5.4（与 T11 §12 第 3 条相同） |
 | 2 | T06 | `/v2/exec` 请求体含 `call`、`argv`、`cwd`、`stdin_b64`；`started` 帧带 `IsolationAttestation`；`/v2/exec/{id}/signal` 请求体 `{"signal":"TERM\|INT\|KILL"}`（与 T11 §12 第 5 条相同） |
 | 3 | T08 §4.3 | `harness/tools/` 的工具名保留 `andromeda_` 前缀；`schema` 文件要求 `type: object`、不含 `$ref`；`apply` 在客户端断开后照常完成 |
-| 4 | T08 §4.8 | `Tool` 变更的重载动作改为重启 `lisa`（LISA 客户端不处理 `list_changed`），与 T11 §12 第 10 条相同 |
+| 4 | T08 §4.8 | `Tool` 变更的重载动作改为重启 `lisa`（LISA 客户端不处理 `list_changed`），与 T11 §12 第 10 条相同。**已采纳**：T08 §4.8 的表如此，内核的 `reload.tools` 只确认这次重启（#383） |
 | 5 | T13 §4.10 | computer-use 截图在 LISA v0.34.0 下到不了模型（MCP 图像被换成 `[image]`），依赖 T11 的 L10 |

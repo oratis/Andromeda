@@ -6,7 +6,7 @@
     "LISA_MODEL": "claude-a",
     "LISA_MODEL_SMALL": "gpt-small"
   },
-  "lisa_env_digest": "5048fcfb5ddf307f5b7caacbf52462c0609b780226b1b331b1df5a01ec6c14ae",
+  "lisa_env_digest": "eb8951e9065f2e5c36b9b4ae525d7c461ca7c669c1c720345ae1a3f8e27f8e80",
   "model_grants": [
     {
       "models": [
