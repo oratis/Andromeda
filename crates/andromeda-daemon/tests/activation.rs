@@ -176,7 +176,7 @@ async fn the_policy_port_puts_the_new_rules_in_force() {
 async fn the_egress_policy_decides_with_the_reloaded_rules() {
     let k = Kernel::new();
     let context = k.context();
-    let egress = RulesEgress(Arc::clone(&context) as Arc<dyn KernelContext>);
+    let egress = RulesEgress::new(Arc::clone(&context) as Arc<dyn KernelContext>);
     let holder = Holder {
         user: "exec-1".into(),
         kind: CredentialKind::Exec,
