@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    ApprovalsMsg, BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg,
-    RescueMsg, RescueTarget, Step, Who,
+    ApprovalsMsg, AuditMsg, BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership,
+    Msg, OpsMsg, RescueMsg, RescueTarget, Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -294,6 +294,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::Keys(message) => keys(message),
         Msg::Ops(message) => ops(message),
         Msg::Approvals(message) => approvals(message),
+        Msg::Audit(message) => audit(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
         Msg::Rescue(message) => rescue(message),
@@ -952,6 +953,34 @@ fn approvals(message: &ApprovalsMsg) -> String {
         ApprovalsMsg::Cancelled => "Nothing was decided.".to_owned(),
         ApprovalsMsg::ReasonTooLong => "The reason is longer than 500 characters.".to_owned(),
         ApprovalsMsg::DenyPrompt => "Press Enter to deny, or Ctrl-D to cancel: ".to_owned(),
+    }
+}
+
+fn audit(message: &AuditMsg) -> String {
+    match message {
+        AuditMsg::NoRecords => "no audit records match".to_owned(),
+        AuditMsg::More {
+            after_seq: Some(seq),
+            ..
+        } => format!(
+            "more records may match; continue with --after-seq {seq}, keeping the same filters"
+        ),
+        AuditMsg::More {
+            before_seq: Some(seq),
+            ..
+        } => format!(
+            "older records may match; continue with --before-seq {seq}, keeping the same filters"
+        ),
+        AuditMsg::More { .. } => "more records may match; narrow with --since and --until, or \
+                                  page oldest first with --after-seq or --reverse"
+            .to_owned(),
+        AuditMsg::ScanLimitHit => {
+            "andromedad stopped at its scan limit; the records shown may not be all that match"
+                .to_owned()
+        }
+        AuditMsg::Reconnecting { seconds } => {
+            format!("andromedad did not answer; trying again in {seconds} s")
+        }
     }
 }
 

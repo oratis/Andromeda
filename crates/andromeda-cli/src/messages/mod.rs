@@ -281,6 +281,8 @@ pub(crate) enum Msg {
     Ops(OpsMsg),
     /// `andromeda approvals` (T10 §4.6.3).
     Approvals(ApprovalsMsg),
+    /// `andromeda audit tail|query` (T10 §4.6.5).
+    Audit(AuditMsg),
     /// `andromeda exec` (T10 §4.6.7).
     Exec(ExecMsg),
     /// `andromeda doctor` (T10 §4.6.2, F06 §3.1).
@@ -680,6 +682,23 @@ pub(crate) enum ApprovalsMsg {
     Cancelled,
     ReasonTooLong,
     DenyPrompt,
+}
+
+/// The notes of `andromeda audit tail|query`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AuditMsg {
+    /// The query matched nothing.
+    NoRecords,
+    /// More records match than were shown: ascending pages go on with
+    /// `--after-seq`, a newest-first page has older records behind it.
+    More {
+        after_seq: Option<u64>,
+        before_seq: Option<u64>,
+    },
+    /// The daemon stopped scanning at its limit (F06 §3.4).
+    ScanLimitHit,
+    /// `tail -f`: andromedad did not answer; the next try is after this.
+    Reconnecting { seconds: u64 },
 }
 
 /// The lines of `andromeda services`, `stop` and `resume`. Every text that
@@ -1260,6 +1279,7 @@ mod tests {
     /// The variant's name. Exhaustive on purpose: a new variant does not
     /// compile until it is named here, and the coverage test then asks for
     /// a sample of it.
+    #[allow(clippy::too_many_lines, reason = "one arm per catalog variant")]
     fn variant(message: &Msg) -> &'static str {
         match message {
             Msg::PrincipalUnknown { .. } => "PrincipalUnknown",
@@ -1352,6 +1372,12 @@ mod tests {
                 ApprovalsMsg::Cancelled => "Approvals::Cancelled",
                 ApprovalsMsg::ReasonTooLong => "Approvals::ReasonTooLong",
                 ApprovalsMsg::DenyPrompt => "Approvals::DenyPrompt",
+            },
+            Msg::Audit(audit) => match audit {
+                AuditMsg::NoRecords => "Audit::NoRecords",
+                AuditMsg::More { .. } => "Audit::More",
+                AuditMsg::ScanLimitHit => "Audit::ScanLimitHit",
+                AuditMsg::Reconnecting { .. } => "Audit::Reconnecting",
             },
             Msg::Exec(_) => "Exec",
             Msg::Doctor(_) => "Doctor",
@@ -1558,6 +1584,10 @@ mod tests {
         "Approvals::Untrusted",
         "Approvals::WatchHeader",
         "Approvals::Yes",
+        "Audit::More",
+        "Audit::NoRecords",
+        "Audit::Reconnecting",
+        "Audit::ScanLimitHit",
         "ClosedWithoutAnswer",
         "Code",
         "ConnectFailed",
@@ -2024,6 +2054,27 @@ mod tests {
             ]
             .into_iter()
             .map(Msg::Approvals),
+        );
+        samples.extend(
+            [
+                AuditMsg::NoRecords,
+                AuditMsg::More {
+                    after_seq: Some(48236),
+                    before_seq: None,
+                },
+                AuditMsg::More {
+                    after_seq: None,
+                    before_seq: Some(48_236),
+                },
+                AuditMsg::More {
+                    after_seq: None,
+                    before_seq: None,
+                },
+                AuditMsg::ScanLimitHit,
+                AuditMsg::Reconnecting { seconds: 5 },
+            ]
+            .into_iter()
+            .map(Msg::Audit),
         );
         samples.extend(exec_samples().into_iter().map(Msg::Exec));
         samples.extend(doctor_samples().into_iter().map(Msg::Doctor));
