@@ -285,6 +285,13 @@ pub struct KernelRequests {
 
 /// The spawn whose `harness-*` credential is live: one at a time, revoked
 /// before the next start's is issued and whenever the attempt ends.
+///
+/// `ended` does not name the attempt, so revoking takes whatever spawn is
+/// recorded. That relies on the supervisor running a service's attempts
+/// one after another: `Service::after` calls `ended` before the next
+/// attempt's `request` (#404 review). An end processed after the next
+/// start's request would revoke the new spawn's credential: safe (LISA's
+/// proxied requests get 407 until its next start), but an outage.
 #[derive(Debug, Default)]
 pub struct HarnessIssued(std::sync::Mutex<Option<SpawnId>>);
 
