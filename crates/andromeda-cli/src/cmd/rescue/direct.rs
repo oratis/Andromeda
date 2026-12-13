@@ -40,6 +40,10 @@ pub(super) fn probe(output: Output, paths: &Paths) -> Result<Option<VolumeLock>,
     match VolumeLock::take(paths) {
         Ok(lock) => Ok(Some(lock)),
         Err(LockError::Missing { .. }) => Ok(None),
+        // No `kernel/` at all: never started here either (#319 re-review).
+        Err(LockError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None)
+        }
         Err(LockError::Held { holder, .. }) => Err(hung(output, holder)),
         Err(error) => Err(failed(
             output,
@@ -424,27 +428,41 @@ pub(super) fn invoked_data(action: &str, invoked: Invoked) -> Value {
 /// Append `rescue.invoked` with `data` and sync it, through T03-15's
 /// `OfflineAudit` under `lock`; as the kernel account (`OfflineAudit`
 /// refuses any other).
+///
+/// Opening the log repairs it as startup step 6 does (a torn tail cut, an
+/// interrupted retention's leftovers removed); the next start sees a clean
+/// log, so what was repaired goes into `data.recovered` (T03 §4.7.4):
+/// `audit_truncated_bytes`, as `daemon.started` names it, and
+/// `audit_pruned_leftovers`. `data` keeps it when the append then fails,
+/// for `logs/rescue.log`.
 pub(super) fn append_invoked(
     lock: &VolumeLock,
     action: &str,
-    data: &Value,
+    data: &mut Value,
 ) -> Result<(), AuditError> {
     let now = Utc::now();
-    let mut event = AuditEvent::new(
-        "rescue.invoked",
-        Principal::Operator,
-        format!("rescue {action}"),
-    );
-    event.data = data.clone();
     // Refuse a broken chain rather than quarantine it here: that is
     // `audit-verify`'s business.
     let settings = AuditSettings {
         on_broken_chain: OnBrokenChain::Refuse,
         ..AuditSettings::default()
     };
-    OfflineAudit::open(lock, &settings, now)?
-        .append(event, now)
-        .map(drop)
+    let mut audit = OfflineAudit::open(lock, &settings, now)?;
+    let truncated = match audit.recovery() {
+        andromeda_runtime::chain::Recovery::TornTail { dropped_bytes, .. } => *dropped_bytes,
+        andromeda_runtime::chain::Recovery::Clean => 0,
+    };
+    data["recovered"] = json!({
+        "audit_truncated_bytes": truncated,
+        "audit_pruned_leftovers": audit.pruned_leftovers(),
+    });
+    let mut event = AuditEvent::new(
+        "rescue.invoked",
+        Principal::Operator,
+        format!("rescue {action}"),
+    );
+    event.data = data.clone();
+    audit.append(event, now).map(drop)
 }
 
 /// `rescue.invoked` (T10 §4.8 rules): appended and synced before the step,
@@ -457,8 +475,8 @@ fn audited(
     action: &str,
     invoked: Invoked,
 ) -> Result<(), CliError> {
-    let data = invoked_data(action, invoked);
-    let Err(error) = append_invoked(lock, action, &data) else {
+    let mut data = invoked_data(action, invoked);
+    let Err(error) = append_invoked(lock, action, &mut data) else {
         return Ok(());
     };
     if !invoked.without_audit {

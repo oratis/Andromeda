@@ -343,6 +343,9 @@ pub(crate) enum RescueMsg {
         count: usize,
     },
     PermsOnline,
+    PermsRefusedLeft {
+        count: usize,
+    },
     SafeModeUnknown,
     Volume {
         version: Option<String>,
@@ -2087,6 +2090,7 @@ mod tests {
             RescueMsg::PermsCancelled => "PermsCancelled",
             RescueMsg::PermsApplied { .. } => "PermsApplied",
             RescueMsg::PermsOnline => "PermsOnline",
+            RescueMsg::PermsRefusedLeft { .. } => "PermsRefusedLeft",
             RescueMsg::SafeModeUnknown => "SafeModeUnknown",
             RescueMsg::Volume { .. } => "Volume",
             RescueMsg::Generations { .. } => "Generations",
@@ -2110,7 +2114,7 @@ mod tests {
         }
     }
 
-    const RESCUE_VARIANTS: usize = 38;
+    const RESCUE_VARIANTS: usize = 39;
 
     #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
     fn rescue_samples() -> Vec<RescueMsg> {
@@ -2172,6 +2176,7 @@ mod tests {
             RescueMsg::PermsCancelled,
             RescueMsg::PermsApplied { count: 3 },
             RescueMsg::PermsOnline,
+            RescueMsg::PermsRefusedLeft { count: 2 },
             RescueMsg::SafeModeUnknown,
             RescueMsg::Volume {
                 version: Some(text("2")),

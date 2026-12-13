@@ -1059,6 +1059,9 @@ fn rescue(message: &RescueMsg) -> String {
         }
         RescueMsg::PermsCancelled => "什么都没有改动。".to_owned(),
         RescueMsg::PermsApplied { count } => format!("已做 {count} 处改动。"),
+        RescueMsg::PermsRefusedLeft { count } => format!(
+            "有 {count} 项保持原样（见上）：andromedad 启动第 3 步照样会拒绝它们。不该在的请手工删除，再运行一次 fix-perms。"
+        ),
         RescueMsg::PermsOnline => {
             "andromedad 在运行，说明 kernel/ 通过了它自己的检查：运行期间没有要修的。".to_owned()
         }

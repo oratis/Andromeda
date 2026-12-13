@@ -306,6 +306,7 @@
 [Rescue::PermsCancelled] Nothing was changed.
 [Rescue::PermsApplied] 3 changes made.
 [Rescue::PermsOnline] andromedad is running, so kernel/ passed its own check: nothing to fix while it runs.
+[Rescue::PermsRefusedLeft] 2 entries were left as they are (listed above): andromedad's startup step 3 refuses them all the same. Remove them by hand if they do not belong, then run fix-perms again.
 [Rescue::SafeModeUnknown] andromedad's health answer does not say whether it is in safe mode, so nothing was changed: see `andromeda rescue status`, or stop andromedad and run `andromeda rescue clear-safe-mode` in direct mode.
 [Rescue::Volume] State volume schema 2 · 41.2 GiB free
 [Rescue::Volume] State volume schema unknown · unknown free
