@@ -206,17 +206,48 @@ fn strictness(effect: Effect) -> u8 {
     }
 }
 
-/// Where Andromeda is looser than Warden, the gate would let through what
-/// LISA's own layer stops, and `combined` would hide it.
+/// The cases where Warden is stricter than Andromeda on purpose, with the
+/// reason. `combined` still takes the stricter answer, so these ask; the list
+/// keeps them from hiding there (T02 §4.13).
+const WARDEN_STRICTER: &[(&str, &str)] = &[
+    (
+        "delete_workspace_file",
+        "02 §6.3: disposable allows workspace deletes; Warden has no path scope, so delete asks",
+    ),
+    (
+        "patch_adding_and_deleting_is_delete",
+        "02 §6.3: as above, a patch that deletes is delete as a whole",
+    ),
+    (
+        "task_is_reasoning",
+        "the subagent runs under its own session's envelope (T11 §4.7); Warden asks for non-bash exec",
+    ),
+    (
+        "exec_in_a_tainted_session",
+        "02 §6.3: sandboxed exec is allowed in disposable; Warden's tainted floor asks",
+    ),
+    (
+        "web_fetch_on_the_allowlist_in_a_tainted_session",
+        "an allowlisted host is a grant; Warden asks for a chosen destination the conversation has not shown",
+    ),
+];
+
+/// Anywhere else Andromeda is at least as strict as Warden: a new case where
+/// it is looser must be listed above with its reason, and a listed case that
+/// is no longer looser must leave the list.
 #[test]
-fn andromeda_is_at_least_as_strict_as_warden_in_every_case() {
+fn andromeda_is_looser_than_warden_only_where_listed() {
     let looser: Vec<String> = file()
         .case
         .iter()
         .filter(|c| strictness(c.expect.andromeda) < strictness(c.expect.warden))
         .map(|c| c.id.clone())
         .collect();
-    assert_eq!(looser, Vec::<String>::new());
+    let listed: Vec<String> = WARDEN_STRICTER
+        .iter()
+        .map(|(id, _)| (*id).to_string())
+        .collect();
+    assert_eq!(looser, listed);
 }
 
 /// The mapping was checked against the pinned LISA: moving the pin fails
