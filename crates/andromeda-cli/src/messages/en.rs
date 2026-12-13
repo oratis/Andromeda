@@ -121,6 +121,9 @@ fn code(code: Code) -> &'static str {
             "No sandbox backend is available and degrading is not allowed: see `andromeda \
              doctor`."
         }
+        Code::ApplyUnavailable => {
+            "The approved change cannot take effect right now; it stays approved."
+        }
         Code::StorageUnavailable => {
             "The state volume cannot be written (a full disk?), so nothing that must be \
              audited can run: free space, then see `andromeda doctor`."
@@ -186,6 +189,23 @@ pub(super) fn render(message: &Msg) -> String {
             }
             text
         }
+        Msg::ApplyUnavailable { reason } => match reason.as_deref() {
+            Some("not_wired") => "This build of andromedad cannot apply changes yet: the \
+                                  change stays approved. Applying it again will not help until \
+                                  a build that can apply changes is installed."
+                .to_owned(),
+            Some("components_not_ready") => "The kernel's parts are not up yet: the change stays \
+                                             approved. Apply it again shortly; see `andromeda \
+                                             doctor`."
+                .to_owned(),
+            Some(other) => format!(
+                "The approved change cannot take effect right now (reason: {other}); it stays \
+                 approved."
+            ),
+            None => {
+                "The approved change cannot take effect right now; it stays approved.".to_owned()
+            }
+        },
         Msg::NeedsOperatorOther {
             principal,
             who: identity,
