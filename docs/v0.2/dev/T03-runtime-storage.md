@@ -754,7 +754,9 @@ pub enum SessionError {
   `VolumeLock::as_owner(f)` 在调用线程已是该账户时直接运行 `f`；调用线程是 root（rescue）时，在新线程上先降到该账户（setgroups、setresgid、setresuid，只改这一个线程，仅 Linux）再运行 `f`，调用线程仍是 root。
   `OfflineAudit` 的每次调用都检查当前线程的有效 uid 是 `kernel/` 的属主，否则返回 `PermissionDenied`、不碰任何文件；`kernel/` 属于 root 时（守护进程从不以 root 运行）一律拒绝，先 `rescue fix-perms`。写出的文件因此本来就属于内核账户。rescue 的其他直接模式步骤同样应在 `as_owner` 里做（T10，Track C）。
   要写 LISA 域文件的步骤（T08-11 的回滚、`reset-routes`、harness/lisa 的出厂重置，#339）用 `as_owner_with_groups(groups, f)`：
-  调用方只传配置的 harness 账户的组。root 的新线程恰好设成这些附加组再降权；调用线程已是内核账户时不能改组，所列的组它必须已经有，否则 `PermissionDenied`、`f` 不运行；组 0 一律拒绝。
+  调用方只传配置的 harness 账户的组。只给内核账户所属的组：它自己的组，或 `/etc/group` 里列出它的组（00 §2.2 的 `lisa`、`andromeda-ws`；#343 评审）。
+  root 的新线程恰好设成这些附加组再降权（降权之后没有能力、回不到 root）；调用线程已是内核账户时不能改组，所列的组它必须已经有。不满足时 `PermissionDenied`、`f` 不运行。
+  组 0 一律不给；`kernel/` 的属组是 0 时 `as_owner` 与它都拒绝（降权后的线程会留着组 0），先 `rescue fix-perms`。
 - **打开**：按启动第 6 步打开审计：先截掉 `anchors.jsonl` 不完整的末行、补完中断的隔离或清理、修复残尾，再按 `settings.on_broken_chain` 处理断裂。修复的结果由 `recovery()`（截掉的残尾，对应 `daemon.started.data.recovered.audit_truncated_bytes`）与 `pruned_leftovers()` 给出：下次启动看到的已是干净的日志，由调用方记下（rescue 记进 `rescue.invoked` 的 `data`）。
   默认 `refuse` 下链断裂返回 `ChainBroken`，断裂处的字节不动；但上面的崩溃修复这时可能已经做了，不是“不改任何文件”。只读定位用 `audit::verify_all`（不取锁，守护进程运行时也安全），`rescue audit-verify` 用的是它，不是 `open`。
 - **追加**：`append(event, ts)` 与在线写同一份记录（共用 `record_line`），每条同步 fsync，链保持连续；首次追加前删掉 `head.json`，下次启动走到真正的链尾。守护进程之后的启动照常续号。

@@ -662,8 +662,12 @@ fn the_kernel_account_works_only_with_groups_it_has() {
 }
 
 /// As root, `as_owner_with_groups` gives the dropped thread exactly the
-/// groups asked for (`as_owner`: none), never group 0, and the calling
-/// thread stays root. Needs root (the Linux container).
+/// groups asked for (`as_owner`: none), and only groups the kernel account
+/// belongs to in the account databases (#343 review); never group 0. The
+/// drop cannot be undone: the thread has no capabilities left and cannot
+/// become root again. The calling thread stays root. Needs root (the Linux
+/// container).
+#[cfg(target_os = "linux")]
 #[test]
 fn as_root_the_dropped_thread_has_exactly_the_groups_asked_for() {
     if !is_root() {
@@ -671,6 +675,14 @@ fn as_root_the_dropped_thread_has_exactly_the_groups_asked_for() {
     }
     let v = volume();
     kernel_owned(&v);
+    let passwd = v.tmp.path().join("passwd");
+    let group = v.tmp.path().join("group");
+    fs::write(
+        &passwd,
+        format!("kern:x:{}:{}::/:/bin/false\n", KERNEL.0, KERNEL.1),
+    )
+    .unwrap();
+    fs::write(&group, "lisa:x:4545:kern\nother:x:4646:someone\n").unwrap();
     let lock = VolumeLock::take(&v.paths).unwrap();
     let ids = || {
         let groups: Vec<u32> = rustix::process::getgroups()
@@ -678,19 +690,60 @@ fn as_root_the_dropped_thread_has_exactly_the_groups_asked_for() {
             .into_iter()
             .map(rustix::process::Gid::as_raw)
             .collect();
+        let status = fs::read_to_string("/proc/thread-self/status").unwrap();
+        let cap_eff = status
+            .lines()
+            .find_map(|l| l.strip_prefix("CapEff:"))
+            .map(|v| v.trim().to_owned());
+        let back = rustix::thread::set_thread_res_uid(
+            rustix::process::Uid::ROOT,
+            rustix::process::Uid::ROOT,
+            rustix::process::Uid::ROOT,
+        );
+        assert_eq!(back, Err(rustix::io::Errno::PERM), "the drop is for good");
         (
             rustix::process::geteuid().as_raw(),
             rustix::process::getegid().as_raw(),
             groups,
+            cap_eff,
         )
     };
+    let none = Some("0000000000000000".to_owned());
     assert_eq!(
-        lock.as_owner_with_groups(&[4545], ids).unwrap(),
-        (KERNEL.0, KERNEL.1, vec![4545])
+        lock.as_owner_with_groups_in(&passwd, &group, &[4545], ids)
+            .unwrap(),
+        (KERNEL.0, KERNEL.1, vec![4545], none.clone())
     );
-    assert_eq!(lock.as_owner(ids).unwrap(), (KERNEL.0, KERNEL.1, vec![]));
-    let err = lock.as_owner_with_groups(&[4545, 0], ids).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        lock.as_owner(ids).unwrap(),
+        (KERNEL.0, KERNEL.1, vec![], none)
+    );
+    for refused in [vec![4646], vec![4545, 0]] {
+        let err = lock
+            .as_owner_with_groups_in(&passwd, &group, &refused, ids)
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{refused:?}"
+        );
+    }
+    drop(lock);
+
+    // A `kernel/` whose group is root's: the dropped thread would keep
+    // group 0, so neither call works on it.
+    std::os::unix::fs::lchown(v.paths.kernel_dir(), Some(KERNEL.0), Some(0)).unwrap();
+    let lock = VolumeLock::take(&v.paths).unwrap();
+    assert_eq!(
+        lock.as_owner(|| ()).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        lock.as_owner_with_groups_in(&passwd, &group, &[4545], || ())
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
     assert!(is_root());
 }
 
