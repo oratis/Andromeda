@@ -15,6 +15,7 @@ pub mod config;
 #[cfg(unix)]
 pub mod endpoints;
 pub mod exec;
+pub mod executor;
 pub mod gateway;
 pub mod init;
 pub mod kernel;
@@ -28,6 +29,7 @@ pub mod safe_mode;
 pub mod scheduler;
 pub mod secrets;
 pub mod start;
+pub mod start_recovery;
 pub mod startup;
 pub mod stop;
 pub mod supervisor;
