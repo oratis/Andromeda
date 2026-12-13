@@ -1673,6 +1673,10 @@ impl Booted {
             models: Arc::clone(&self.models),
             audit: self.audit.clone(),
         };
+        let audit = crate::audit_api::AuditState {
+            audit: self.audit.clone(),
+            sessions: self.session_service.clone(),
+        };
         let exec = crate::exec::ExecState {
             exec: self.exec.clone(),
         };
@@ -1697,6 +1701,10 @@ impl Booted {
                         .find(|(p, _)| *p == path)
                         .map(|(_, r)| r.clone())?,
                     (_, "/v2/secrets") => get(crate::secrets::list).with_state(secrets.clone()),
+                    (_, "/v2/audit") => get(crate::audit_api::query).with_state(audit.clone()),
+                    (_, "/v2/audit/export") => {
+                        axum::routing::post(crate::audit_api::export).with_state(audit.clone())
+                    }
                     (_, "/v2/stop-all") => axum::routing::post(crate::stop::stop_all)
                         .with_state(Arc::clone(&self.emergency)),
                     (_, "/v2/resume") => axum::routing::post(crate::stop::resume)
