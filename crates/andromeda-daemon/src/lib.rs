@@ -14,6 +14,7 @@ pub mod changes;
 pub mod check;
 #[cfg(unix)]
 pub mod config;
+pub mod drift;
 #[cfg(unix)]
 pub mod endpoints;
 pub mod exec;

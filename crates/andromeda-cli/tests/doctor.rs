@@ -242,6 +242,7 @@ fn a_healthy_system_passes_and_reports_json() {
             "factory_update",
             "cli_path",
             "approval_provenance",
+            "approval_no_new_privs",
             "operator_tty"
         ]
     );
@@ -252,6 +253,7 @@ fn a_healthy_system_passes_and_reports_json() {
             "operator_tty" | "posture.lisa_web" => "skip",
             // Linux reads /proc; elsewhere there is none.
             "approval_provenance" if !Path::new("/proc/self/mountinfo").exists() => "skip",
+            "approval_no_new_privs" if !Path::new("/proc/self/status").exists() => "skip",
             _ => "pass",
         };
         assert_eq!(status, expected, "{name}");
@@ -819,4 +821,53 @@ fn factory_update_pages_back_for_the_latest_image_update() {
     assert!(message.contains("latest 5000"), "{message}");
     // Two runs (JSON and human), five pages each.
     assert_eq!(seen.lock().unwrap().len(), 10);
+}
+
+/// F04 §6.2.2 check 4(a): from a shell with `no_new_privs` (here a thread
+/// that set it, as `--security-opt no-new-privileges` would), every
+/// approval decision is refused; `doctor` warns and names the usual
+/// causes, never fails. Without the flag the check passes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_with_no_new_privs_is_warned_that_decisions_are_refused() {
+    let server = serve(complete());
+    let path = bin();
+    let socket = server.path.clone();
+    let dir = path.path().to_owned();
+    let run = move |no_new_privs: bool, args: &'static [&'static str]| {
+        let (socket, dir) = (socket.clone(), dir.clone());
+        std::thread::spawn(move || {
+            if no_new_privs {
+                rustix::thread::set_no_new_privs(true).unwrap();
+            }
+            doctor(&socket, &dir, args)
+        })
+        .join()
+        .unwrap()
+    };
+    let output = run(false, &["--json", "doctor"]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let own = std::fs::read_to_string("/proc/self/status").unwrap();
+    if own.contains("NoNewPrivs:\t1") {
+        eprintln!("skipped: this test process runs with no_new_privs");
+        return;
+    }
+    assert_eq!(status_of(&checks(&report), "approval_no_new_privs"), "pass");
+
+    let output = run(true, &["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(0), "a warning, not a failure");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status_of(&checks(&report), "approval_no_new_privs"), "warn");
+    let human = text(&run(true, &["doctor"]).stdout);
+    let line = human
+        .lines()
+        .find(|line| line.contains("approval_no_new_privs"))
+        .unwrap_or_else(|| panic!("{human}"));
+    for named in [
+        "refuses every approval decision",
+        "--security-opt no-new-privileges",
+        "NoNewPrivileges=",
+    ] {
+        assert!(line.contains(named), "{line}");
+    }
 }
