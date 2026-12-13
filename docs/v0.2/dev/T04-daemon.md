@@ -1048,6 +1048,8 @@ impl ApprovalBroker {
   - **定时维护**：服务期间每 60 秒（`MAINTAIN_EVERY`）跑一次 `Booted::maintain`：会话的 `maintain`（T03 §4.9.4），再是确认事项的过期、`cancel_stale`（会话已不在打开状态的，
     即 `session_closed` 没能取消的，以及别的代际或姿态下的调用；#298 评审：不必等到下次启动）与保留；各部分互不影响，失败记日志。会话服务没起来时不做 `cancel_stale`（不知道哪些会话打开）。
     清理重复跑什么都不改、不多写审计；决定与过期竞争时只有一个生效、只写一条审计（都在 broker 的写锁内，有测试）。
+  - **T03-16**：确认代理答复 `for_session(id)`（批准人选了 `session` 范围），并列出已批准、未标已用的调用类事项（`approved_unused`）；签发器的 `sign_grants` 把按会话批准的资源签成 `source = Approval` 的授权。
+    启动时先由会话服务补完这些事项（T03 §4.9.2 的现状），再做过期与 `cancel_stale`：用过的批准不会被当作过期或因代际、姿态不同被取消。
   - 未做（第二部分 c）：变更类事项的决定推进变更（T08-7 第二部分）、文件同步移出异步运行时、删去 `[sessions] call_approval_ttl_seconds`（F04 §11 第 8 条；它仍传给会话服务，broker 不看）。
   测试：`tests/approvals.rs` 的 `an_item_carries_the_kernels_account`、`taint_sources_not_kept_are_counted_not_left_out`、`the_requested_summary_says_what_is_asked`、
   `stale_items_are_cancelled_with_their_cause`、`cleanups_record_each_change_once`、`a_decision_racing_expiry_is_recorded_once`；`tests/approvals_api.rs` 的 golden 用 broker 实际生成的事项（`details` 的真实形状）；

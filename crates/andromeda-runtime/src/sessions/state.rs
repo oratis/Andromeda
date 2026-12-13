@@ -4,15 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use andromeda_core::{
-    CallId, CapabilityId, Decision, Effect, Envelope, GenerationId, PermissionMode, Principal,
-    SessionId, SessionOrigin, TaintState, Usage,
+    ApprovalId, CallId, CapabilityId, Decision, Effect, Envelope, EnvelopeId, GenerationId,
+    PermissionMode, Principal, Resource, SessionId, SessionOrigin, TaintState, Usage,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::record::{
-    AuthorizedExec, CallRec, CloseReason, ExecutedRec, OpenedRec, OutcomeRec, SessionLine,
-    SessionRec,
+    AuthorizedExec, CallRec, CloseReason, ExecutedRec, OpenedRec, OutcomeRec, ResignReason,
+    SessionLine, SessionRec,
 };
 
 /// How many calls a session keeps in memory for replay and `GET`.
@@ -30,11 +30,20 @@ pub struct CallEntry {
     /// The envelope the call was decided under.
     pub generation: GenerationId,
     pub posture_digest: String,
+    /// Its ID (none in a checkpoint written before T03-16 recorded it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<EnvelopeId>,
     /// The execution that ran this call's `Execute`, once started.
     pub consumed_by: Option<String>,
     /// When that execution started (the `executed` record's time).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed_at: Option<DateTime<Utc>>,
+    /// The approval that allowed the call, and what it gave for the rest of
+    /// the session (the `call` record's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_approval: Option<ApprovalId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_grants: Vec<Resource>,
 }
 
 /// The most recent calls, oldest first; a call decided again (an `Ask`
@@ -152,6 +161,12 @@ pub struct SessionState {
     pub confirmed: BTreeSet<andromeda_policy::ConfirmKey>,
     pub recent: RecentCalls,
     pub calls_total: u64,
+    /// The envelopes replaced by an `approval_grants` re-issue since the
+    /// last re-issue for a generation or posture (T03-16): an approval
+    /// asked under one of them went stale only because another approval
+    /// added the session's grants since (T03 §4.9.2).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub replaced_for_grants: BTreeSet<EnvelopeId>,
 }
 
 /// `taint` with its `dropped` count set: `TaintState` only counts drops
@@ -231,6 +246,7 @@ impl SessionState {
             confirmed: BTreeSet::new(),
             recent: RecentCalls::default(),
             calls_total: 0,
+            replaced_for_grants: BTreeSet::new(),
         })
     }
 
@@ -279,6 +295,14 @@ impl SessionState {
                     if let Some(usage) = self.grant_usage.remove(&carry.from) {
                         let to = self.grant_usage.entry(carry.to).or_default();
                         *to = to.saturating_add(&usage);
+                    }
+                }
+                match r.reason {
+                    ResignReason::ApprovalGrants => {
+                        self.replaced_for_grants.insert(self.envelope.id);
+                    }
+                    ResignReason::Generation | ResignReason::Posture => {
+                        self.replaced_for_grants.clear();
                     }
                 }
                 // A grant's keys move with its usage (a grant carried as it is
@@ -335,8 +359,11 @@ impl SessionState {
                 execute: call.execute.clone(),
                 generation: self.envelope.generation,
                 posture_digest: self.envelope.posture_digest.clone(),
+                envelope: Some(self.envelope.id),
                 consumed_by: None,
                 executed_at: None,
+                used_approval: call.used_approval,
+                session_grants: call.session_grants.clone(),
             },
         );
     }
