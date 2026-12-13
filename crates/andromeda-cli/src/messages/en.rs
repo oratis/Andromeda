@@ -1756,7 +1756,9 @@ fn rescue(message: &RescueMsg) -> String {
             code,
         } => format!(
             "Generation {} (change {change}) was applied, but its verification failed and it could \
-             not be rolled back ({code}): it needs a person. Run `andromeda doctor`.",
+             not be rolled back ({code}): the current generation needs a person. `andromeda doctor` \
+             shows what fails; `sudo andromeda rescue rollback --last-good` returns to the last \
+             good generation.",
             or_unknown(*generation)
         ),
         RescueMsg::RoutesOnlineNeedsApproval {

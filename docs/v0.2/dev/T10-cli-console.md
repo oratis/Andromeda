@@ -976,7 +976,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 |---|---|---|---|
 | `rescue status [--json]` | 读 `VERSION`、`generations/{current,good}`、`kernel/stopped` 与 `kernel/stopped.resuming`（任一存在即为紧急停止）、安全模式标记、`kernel/` 权限、磁盘余量、日志尾部、最后 20 条审计；运行 `andromedad --check` | 读各 GET 端点 | 否 |
 | `rescue rollback (--last-good \| --to <N>)` | T08 离线回滚：生成来源为 `rollback` 的新代际、物化、对齐 LISA 域、切换指针。**不跑验证，不动软件包**，留待下次启动 | `POST /v2/generations/rollback` | 是 |
-| `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更，T02 允许时应用，由守护进程验证（T02 要求批准时留给 console）；与直接模式不同，两处覆盖条目留着、等于今天的出厂内容（见第三部分现状） | 是 |
+| `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更，T02 允许时应用，由守护进程验证（T02 要求批准时暂时撤回变更、指向直接模式；发布事项 35 让 `approvals approve` 能批准变更后，改为留着待批准、打印 `andromeda approvals approve <id>` 与 `andromeda change apply <id>`、退出 6）；与直接模式不同，两处覆盖条目留着、等于今天的出厂内容（见第三部分现状） | 是 |
 | `rescue fix-perms [--dry-run]` | 按 [00 §3.3](./00-conventions.md) 的表逐项比对 `kernel/` 的属主与权限，先列出将要做的修改，确认后执行（现状见下） | 不适用（守护进程在跑说明权限没问题） | 是 |
 | `rescue audit-verify` | 直接读 `kernel/audit/` 校验（F06 §3.5） | 等同 `audit verify` | 否 |
 | `rescue clear-stop` | 删除 `kernel/stopped` 与 `kernel/stopped.resuming`（两者都在或只剩一个都删；中途断开时重跑即可） | `POST /v2/resume` | 是 |
@@ -1157,13 +1157,13 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - T02 的决定看 201 应答里变更的 `state`（`changes.rs` 的 `submit`）：
     - `approved`：接着应用；
     - `awaiting_approval`（主体分离降级，或放宽了什么）：批准走 §4.6.3 的流程（协调方 2026-12-13），而那个流程**还不在本 CLI 批准变更**（变更的摘要含守护进程的分类，CLI 核对不了，见 `approvals approve`；在 CLI 批准变更是后续工作）。
-      在 console 批准它什么都不会应用（没有自动应用，也还没有 `change apply`），重跑又会提交一个新变更，所以 `POST /v2/changes/{id}/withdraw` 撤回它；
+      在 console 批准它什么都不会应用（没有自动应用，也还没有 `change apply`），重跑又会提交一个新变更，所以暂时 `POST /v2/changes/{id}/withdraw` 撤回它（协调方 2026-12-13 定为过渡做法；发布事项 35 落地后改为留着待批准，打印 `andromeda approvals approve <id>`、再 `andromeda change apply <id>`，退出 6，不等待也不轮询）；
       说出变更 id、T02 的原因码与是否撤回（没能撤回时说它在等待批准、但批准它什么都不应用），并指向直接模式：停掉 andromedad，再 `sudo andromeda rescue reset-routes`；什么都不应用、退出 5（§4.4 第 5 行）。`--yes` 不批准任何东西；
     - `rejected`：`decision.effect` 为 `deny` 或原因码是策略码（`failure.rs`）时退出 5；否则（`decision` 为空，如校验失败）退出 1，与 422 `invalid_change` 相同；原因码取 `decision.reasons`，没有时取 `result.code`；不应用；
     - 其他状态说结果不知道、点名变更、退出 1。
     应答缺 `current`、`id` 或 `digest` 时说出缺了哪项（有变更 id 时点名它）、退出 1。
   - 然后（变更已是 `approved`，不会再回到待批准）`POST /v2/changes/{id}/apply {"expected_digest"}`（时限 15 分钟：激活、重载与验证，`model.route` 在内，F07-A7）。结果按 ADR 0007 照实说：
-    - 200 `applied`：给出新代际，退出 0；`result.verified` 为 `false`（验证失败且没能回滚，`verification_unrecovered`）时说“已应用但验证失败，需要人来处理”，退出 8；
+    - 200 `applied`：给出新代际，退出 0；`result.verified` 为 `false`（验证失败且没能回滚，`verification_unrecovered`）时说“已应用但验证失败，当前代际需要人来处理”，并给出 `andromeda doctor` 与回到最近良好代际的 `sudo andromeda rescue rollback --last-good`，退出 8；
     - 422 `invalid_change` 且 `details.reason` 为 `verification_failed`：验证失败、已回滚，路由保持原样，退出 8；
     - 409 `generation_conflict`：等待期间别的代际生效、没有应用，退出 6；
     - 没有应答（连接断开、超时）：说变更已提交但结果不知道、点名变更、退出 1；守护进程的其他拒绝照它的说明转述。

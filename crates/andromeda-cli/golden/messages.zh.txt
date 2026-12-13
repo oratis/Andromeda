@@ -380,7 +380,7 @@
 [Rescue::RoutesOnlineRolledBack] 变更 0b6f2c1e 已回滚：新代际没有通过验证（model.route failed）。模型路由保持原样。
 [Rescue::RoutesOnlineSuperseded] 变更 0b6f2c1e 等待期间有别的代际生效：它没有被应用。请再运行一次。
 [Rescue::RoutesOnlineUnknown] 变更 0b6f2c1e 已提交，但结果不知道（the connection closed）：`andromeda rescue status` 显示当前代际。
-[Rescue::RoutesOnlineUnverified] 代际 18（变更 0b6f2c1e）已应用，但没有通过验证，也没能回滚（verification_unrecovered）：需要人来处理。请运行 `andromeda doctor`。
+[Rescue::RoutesOnlineUnverified] 代际 18（变更 0b6f2c1e）已应用，但没有通过验证，也没能回滚（verification_unrecovered）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。
 [Rescue::RoutesOnlineUnclear] andromedad 关于变更 0b6f2c1e 的应答里没有 change.digest：什么都没有应用；`andromeda rescue status` 显示当前代际。
 [Rescue::RoutesOnlineUnclear] andromedad 的应答里没有 current：什么都没有提交。
 [Rescue::RoutesOnlineNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更（它无法核对变更的摘要）：已撤回它。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。

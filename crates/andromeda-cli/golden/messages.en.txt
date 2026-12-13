@@ -380,7 +380,7 @@
 [Rescue::RoutesOnlineRolledBack] Change 0b6f2c1e was rolled back: the new generation failed its verification (model.route failed). The model routes are as they were.
 [Rescue::RoutesOnlineSuperseded] Another generation was activated while change 0b6f2c1e waited: it was not applied. Run the command again.
 [Rescue::RoutesOnlineUnknown] Change 0b6f2c1e was submitted, but what became of it is not known (the connection closed): `andromeda rescue status` shows the current generation.
-[Rescue::RoutesOnlineUnverified] Generation 18 (change 0b6f2c1e) was applied, but its verification failed and it could not be rolled back (verification_unrecovered): it needs a person. Run `andromeda doctor`.
+[Rescue::RoutesOnlineUnverified] Generation 18 (change 0b6f2c1e) was applied, but its verification failed and it could not be rolled back (verification_unrecovered): the current generation needs a person. `andromeda doctor` shows what fails; `sudo andromeda rescue rollback --last-good` returns to the last good generation.
 [Rescue::RoutesOnlineUnclear] andromedad's answer about change 0b6f2c1e did not carry change.digest: nothing was applied; `andromeda rescue status` shows the current generation.
 [Rescue::RoutesOnlineUnclear] andromedad's answer did not carry current: nothing was submitted.
 [Rescue::RoutesOnlineNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet (it cannot check a change's digest): it was withdrawn. Nothing was applied. To reset the routes, stop andromedad (restart the container, or `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`.

@@ -1514,7 +1514,7 @@ fn rescue(message: &RescueMsg) -> String {
             change,
             code,
         } => format!(
-            "代际 {}（变更 {change}）已应用，但没有通过验证，也没能回滚（{code}）：需要人来处理。请运行 `andromeda doctor`。",
+            "代际 {}（变更 {change}）已应用，但没有通过验证，也没能回滚（{code}）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。",
             or_unknown(*generation)
         ),
         RescueMsg::RoutesOnlineNeedsApproval {

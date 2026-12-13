@@ -2645,6 +2645,13 @@ fn reset_routes_online_says_what_became_of_the_change() {
         text(&out.stderr)
     );
     assert!(
+        text(&out.stderr).contains(
+            "`sudo andromeda rescue rollback --last-good` returns to the last good generation"
+        ),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(
         !text(&out.stdout).contains("passed its verification"),
         "{}",
         text(&out.stdout)
