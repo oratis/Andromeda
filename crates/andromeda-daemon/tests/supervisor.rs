@@ -464,11 +464,12 @@ async fn a_kill_during_an_emergency_stop_is_not_a_crash() {
         Some(Arc::new(entry)),
         &(Arc::new(Stoppable(requests(), Arc::clone(&flag))) as _),
     );
+    // The first spawn may look ready before its exit is seen: wait for the
+    // second one.
     wait_for("ready after one crash", || {
-        state(&r, "svc").state == ServiceState::Ready
+        fake.spawned().len() == 2 && state(&r, "svc").state == ServiceState::Ready
     })
     .await;
-    assert_eq!(fake.spawned().len(), 2);
     flag.store(true, std::sync::atomic::Ordering::SeqCst);
     fake.kill_all().await;
     wait_for("parked by the stop", || {
