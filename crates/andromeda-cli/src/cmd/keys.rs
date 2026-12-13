@@ -303,11 +303,13 @@ pub(crate) fn read_key_file(
     if meta.permissions().mode() & 0o077 != 0 {
         return Err(failed(output, exit::USAGE, &KeysMsg::FileExposed));
     }
-    if owned {
-        let uid = std::os::unix::fs::MetadataExt::uid(&meta);
-        if uid != 0 && uid != rustix::process::geteuid().as_raw() {
-            return Err(failed(output, exit::USAGE, &KeysMsg::FileNotOwned));
-        }
+    if owned
+        && !owned_by(
+            std::os::unix::fs::MetadataExt::uid(&meta),
+            rustix::process::geteuid().as_raw(),
+        )
+    {
+        return Err(failed(output, exit::USAGE, &KeysMsg::FileNotOwned));
     }
     let mut out = Zeroizing::new(Vec::with_capacity(READ_LIMIT + 1));
     (&mut file)
@@ -315,6 +317,11 @@ pub(crate) fn read_key_file(
         .read_to_end(&mut out)
         .map_err(unreadable)?;
     Ok(out)
+}
+
+/// F01 §3.4: a key file belongs to the user running setup, or to root.
+fn owned_by(file_uid: u32, euid: u32) -> bool {
+    file_uid == 0 || file_uid == euid
 }
 
 /// The terminal settings to put back if a signal ends the process while
@@ -1015,6 +1022,17 @@ fn test(context: &Context, args: &TestArgs) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F01 §3.4: root's file or the caller's own, never another user's
+    /// (as root, setup could read any of them).
+    #[test]
+    fn a_key_file_is_the_callers_or_roots() {
+        assert!(owned_by(0, 1000));
+        assert!(owned_by(1000, 1000));
+        assert!(owned_by(0, 0));
+        assert!(!owned_by(1001, 1000));
+        assert!(!owned_by(1000, 0));
+    }
 
     #[test]
     fn the_local_check_names_positions_not_bytes() {

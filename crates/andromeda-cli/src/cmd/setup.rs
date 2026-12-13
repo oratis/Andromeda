@@ -89,7 +89,15 @@ pub(crate) fn run(context: &Context, args: &SetupArgs) -> Result<(), CliError> {
         };
 
     // The probe, with the model the routes will name.
-    let probe = probe(context, &client, &provider, plan.model.as_deref())?;
+    let probe = match probe(context, &client, &provider, plan.model.as_deref()) {
+        Ok(probe) => probe,
+        Err(error) => {
+            if output.json {
+                Output::data(&report(&None, None, None, Value::Null))?;
+            }
+            return Err(error);
+        }
+    };
     if let Some(result) = &probe {
         if let Some(message) = probe_refusal(&provider, plan.model.as_deref(), result) {
             if output.json {
@@ -112,7 +120,21 @@ pub(crate) fn run(context: &Context, args: &SetupArgs) -> Result<(), CliError> {
         }
         return output.line(&Msg::Keys(KeysMsg::SetupRoutesKept));
     };
-    let (change, generation) = write_routes(output, &client, &plan.view, &provider, &model)?;
+    let (change, generation) = match write_routes(output, &client, &plan.view, &provider, &model) {
+        Ok(done) => done,
+        Err(not) => {
+            if output.json {
+                let routes = Value::Null;
+                Output::data(&report(
+                    &probe,
+                    not.change.as_deref(),
+                    not.generation,
+                    routes,
+                ))?;
+            }
+            return Err(not.error);
+        }
+    };
     if output.json {
         let routes = client
             .send(Method::Get, "/v2/models/routes", None)
@@ -179,6 +201,25 @@ fn probe_refusal(provider: &ProviderId, model: Option<&str>, result: &Value) -> 
     }
 }
 
+/// Why the routes were not written, with what the report names: the
+/// change, if one was submitted, and the generation, if one was applied
+/// (unverified).
+struct NotWritten {
+    change: Option<String>,
+    generation: Option<u64>,
+    error: CliError,
+}
+
+impl NotWritten {
+    fn new(change: Option<String>, error: CliError) -> Self {
+        Self {
+            change,
+            generation: None,
+            error,
+        }
+    }
+}
+
 /// The routes to `provider`/`model` as the operator's change, applied:
 /// the change and the generation it made current, or why not.
 fn write_routes(
@@ -187,7 +228,7 @@ fn write_routes(
     view: &Value,
     provider: &ProviderId,
     model: &str,
-) -> Result<(String, Option<u64>), CliError> {
+) -> Result<(String, Option<u64>), NotWritten> {
     let routes_file = routes_toml(view, provider, model);
     let body = json!({
         "base_generation": view["generation"],
@@ -197,69 +238,67 @@ fn write_routes(
                         "mode": "0644", "content_b64": opchange::base64(routes_file.as_bytes())}],
     });
     let (_, submitted) = opchange::submit(client, &body).map_err(|error| match error {
-        SubmitError::Unclear { field, change } => unclear(output, field, change),
-        SubmitError::Client(error) if error.status() == Some(404) => failed(
-            output,
-            exit::NOT_FOUND,
-            &KeysMsg::SetupNotServed {
-                what: "POST /v2/changes".to_owned(),
-            },
+        SubmitError::Unclear { field, change } => {
+            NotWritten::new(change.clone(), unclear(output, field, change, true))
+        }
+        SubmitError::Client(error) if error.status() == Some(404) => NotWritten::new(
+            None,
+            failed(
+                output,
+                exit::NOT_FOUND,
+                &KeysMsg::SetupNotServed {
+                    what: "POST /v2/changes".to_owned(),
+                    stored: true,
+                },
+            ),
         ),
-        SubmitError::Client(error) => CliError::from_client(&error, client, output),
+        SubmitError::Client(error) => {
+            NotWritten::new(None, CliError::from_client(&error, client, output))
+        }
     })?;
-    let (id, digest) = match submitted {
-        Submitted::Approved { id, digest } => (id, digest),
-        Submitted::NeedsApproval {
-            id,
-            reasons,
-            withdrawn,
-        } => {
-            return Err(failed(
-                output,
-                exit::POLICY,
-                &KeysMsg::SetupNeedsApproval {
-                    change: id,
-                    reasons,
-                    withdrawn,
-                },
-            ));
-        }
-        Submitted::Refused {
-            id,
-            reasons,
-            policy,
-        } => {
-            return Err(failed(
-                output,
-                if policy { exit::POLICY } else { exit::RUNTIME },
-                &KeysMsg::SetupRefused {
-                    change: id,
-                    reasons,
-                },
-            ));
-        }
-        Submitted::Unknown { id, why } => return Err(unknown(output, id, &why)),
-    };
+    let (id, digest) = approved(output, submitted)?;
     let (_, applied) = opchange::apply(client, &id, &digest);
-    let applied = applied.map_err(|error| CliError::from_client(&error, client, output))?;
+    let applied = applied.map_err(|error| {
+        NotWritten::new(
+            Some(id.clone()),
+            CliError::from_client(&error, client, output),
+        )
+    })?;
+    let mut applied_generation = None;
     let (exit, message) = match applied {
         Applied::Verified { generation } => return Ok((id, generation)),
-        Applied::Unverified { generation, code } => (
-            exit::CHECK_FAILED,
-            KeysMsg::SetupUnverified {
-                generation,
-                change: id,
-                code,
-            },
-        ),
+        Applied::Unverified { generation, code } => {
+            applied_generation = generation;
+            (
+                exit::CHECK_FAILED,
+                KeysMsg::SetupUnverified {
+                    generation,
+                    change: id.clone(),
+                    code,
+                },
+            )
+        }
         Applied::RolledBack { reason } => (
             exit::CHECK_FAILED,
-            KeysMsg::SetupRolledBack { change: id, reason },
+            KeysMsg::SetupRolledBack {
+                change: id.clone(),
+                reason,
+            },
         ),
-        Applied::Superseded => (exit::CONFLICT, KeysMsg::SetupSuperseded { change: id }),
-        Applied::Unknown { why } => return Err(unknown(output, id, &why)),
+        Applied::Superseded => (
+            exit::CONFLICT,
+            KeysMsg::SetupSuperseded { change: id.clone() },
+        ),
+        Applied::Unknown { why } => {
+            let error = unknown(output, id.clone(), &why);
+            return Err(NotWritten::new(Some(id), error));
+        }
     };
-    Err(failed(output, exit, &message))
+    Err(NotWritten {
+        change: Some(id),
+        generation: applied_generation,
+        error: failed(output, exit, &message),
+    })
 }
 
 /// What setup will do, decided before anything is read or written.
@@ -272,6 +311,18 @@ struct Plan {
     view: Value,
 }
 
+/// The emergency stop is not in force: ADR 0007, only a health that says
+/// so (`stopped.active` exactly `false`) goes on.
+fn not_stopped(context: &Context, client: &Client) -> Result<(), CliError> {
+    let output = context.output;
+    let health = context.request(client, Method::Get, "/v2/health", None)?;
+    match health["stopped"]["active"].as_bool() {
+        Some(false) => Ok(()),
+        Some(true) => Err(failed(output, exit::STOPPED, &KeysMsg::SetupStopped)),
+        None => Err(unclear(output, "stopped.active", None, false)),
+    }
+}
+
 /// Every refusal that needs no write (module doc).
 fn plan(
     context: &Context,
@@ -280,10 +331,7 @@ fn plan(
     model: Option<&str>,
 ) -> Result<Plan, CliError> {
     let output = context.output;
-    let health = context.request(client, Method::Get, "/v2/health", None)?;
-    if health["stopped"]["active"] == true {
-        return Err(failed(output, exit::STOPPED, &KeysMsg::SetupStopped));
-    }
+    not_stopped(context, client)?;
     let served = |path: &str| -> Result<Value, CliError> {
         client.send(Method::Get, path, None).map_err(|error| {
             if keys::unserved(&error) {
@@ -292,6 +340,7 @@ fn plan(
                     exit::NOT_FOUND,
                     &KeysMsg::SetupNotServed {
                         what: format!("GET {path}"),
+                        stored: false,
                     },
                 )
             } else {
@@ -327,8 +376,8 @@ fn plan(
         ));
     }
     let view = served("/v2/models/routes")?;
-    if view["generation"].as_u64().is_none() {
-        return Err(unclear(output, "generation", None));
+    if let Some(field) = unreadable(&view) {
+        return Err(unclear(output, field, None, false));
     }
     let routed = view["routes"]
         .as_array()
@@ -374,7 +423,7 @@ fn plan(
         .as_str()
         .map_or_else(|| keys::default_name(provider), str::to_owned);
     andromeda_core::SecretName::new(secret.as_str())
-        .map_err(|_| unclear(output, "providers[].secret", None))?;
+        .map_err(|_| unclear(output, "providers[].secret", None, false))?;
     Ok(Plan {
         secret,
         model,
@@ -488,15 +537,108 @@ fn routes_toml(view: &Value, provider: &ProviderId, model: &str) -> String {
     out
 }
 
-fn unclear(output: Output, field: &str, change: Option<String>) -> CliError {
+/// T02's decision on the submitted change: its id and digest when it is
+/// approved, otherwise what to say and the exit (T10 §4.4).
+fn approved(output: Output, submitted: Submitted) -> Result<(String, String), NotWritten> {
+    match submitted {
+        Submitted::Approved { id, digest } => Ok((id, digest)),
+        Submitted::NeedsApproval {
+            id,
+            reasons,
+            withdrawn,
+        } => {
+            let message = KeysMsg::SetupNeedsApproval {
+                change: id.clone(),
+                reasons,
+                withdrawn,
+            };
+            Err(NotWritten::new(
+                Some(id),
+                failed(output, exit::POLICY, &message),
+            ))
+        }
+        Submitted::Refused {
+            id,
+            reasons,
+            policy,
+        } => {
+            let exit = if policy { exit::POLICY } else { exit::RUNTIME };
+            let message = KeysMsg::SetupRefused {
+                change: id.clone(),
+                reasons,
+            };
+            Err(NotWritten::new(Some(id), failed(output, exit, &message)))
+        }
+        Submitted::Superseded { id } => {
+            let message = KeysMsg::SetupSuperseded { change: id.clone() };
+            Err(NotWritten::new(
+                Some(id),
+                failed(output, exit::CONFLICT, &message),
+            ))
+        }
+        Submitted::Unknown { id, why } => {
+            let error = unknown(output, id.clone(), &why);
+            Err(NotWritten::new(Some(id), error))
+        }
+    }
+}
+
+/// An answer without `field`: before the key was stored, or after
+/// (`stored`).
+fn unclear(output: Output, field: &str, change: Option<String>, stored: bool) -> CliError {
     failed(
         output,
         exit::RUNTIME,
         &KeysMsg::SetupUnclear {
             field: field.to_owned(),
             change,
+            stored,
         },
     )
+}
+
+/// The first field of `GET /v2/models/routes` that is not as setup reads
+/// it (ADR 0007: an unreadable view is not "no routes"): the generation,
+/// each route's purpose, provider, model and `inherited`, each fallback
+/// target, each allow entry.
+fn unreadable(view: &Value) -> Option<&'static str> {
+    let string = |value: &Value| value.as_str().is_some();
+    if view["generation"].as_u64().is_none() {
+        return Some("generation");
+    }
+    let Some(routes) = view["routes"].as_array() else {
+        return Some("routes");
+    };
+    for route in routes {
+        if !(string(&route["purpose"])
+            && string(&route["provider"])
+            && string(&route["model"])
+            && route["inherited"].is_boolean())
+        {
+            return Some("routes[]");
+        }
+    }
+    let Some(fallback) = view["fallback"].as_array() else {
+        return Some("fallback");
+    };
+    if !fallback
+        .iter()
+        .all(|target| string(&target["provider"]) && string(&target["model"]))
+    {
+        return Some("fallback[]");
+    }
+    let Some(allow) = view["allow"].as_array() else {
+        return Some("allow");
+    };
+    if !allow.iter().all(|entry| {
+        string(&entry["provider"])
+            && entry["models"]
+                .as_array()
+                .is_some_and(|models| models.iter().all(string))
+    }) {
+        return Some("allow[]");
+    }
+    None
 }
 
 /// Submitted, but what became of it is not known: the change named.

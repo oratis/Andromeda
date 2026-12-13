@@ -394,6 +394,29 @@ fn refusals_write_nothing() {
             "claude- prefix",
         ),
         (
+            "no stop field",
+            flags("claude-x"),
+            provider(true, ""),
+            vec![("GET /v2/health", vec![(200, json!({"status": "ok"}))])],
+            1,
+            "did not carry stopped.active",
+        ),
+        (
+            "routes unreadable",
+            flags_without_model(),
+            provider(true, ""),
+            vec![(
+                "GET /v2/models/routes",
+                vec![(
+                    200,
+                    json!({"generation": 3, "routes": [{"purpose": "chat", "provider": "anthropic",
+                           "model": "claude-old"}], "fallback": [], "allow": []}),
+                )],
+            )],
+            1,
+            "did not carry routes[]",
+        ),
+        (
             "exposed file",
             vec![
                 "setup".into(),
@@ -561,4 +584,204 @@ fn a_failed_probe_or_a_refused_change_leaves_the_routes() {
         "{}",
         text(&output.stderr)
     );
+}
+
+/// A scripted outcome: its name, the answers that differ from the happy
+/// path, the exit and what the error says.
+type Outcome<'a> = (&'a str, Vec<(&'a str, Vec<(u16, Value)>)>, i32, &'a str);
+
+/// Every outcome of the change, with T10 §4.4's exit (#434 review): a
+/// stale base is superseded (6), not refused; a validation refusal 1,
+/// T02's deny 5, a state none of those 1, a 409 at apply 6, applied but
+/// unverified 8; each stores the key once.
+#[test]
+fn every_outcome_of_the_change_has_its_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |name: &str, extra: Vec<(&str, Vec<(u16, Value)>)>| {
+        let socket = dir.path().join(format!("{name}.sock"));
+        let log = daemon(&socket, routes(extra, &provider(true, ""), false));
+        (
+            andromeda(
+                &socket,
+                &flags("claude-x")
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                KEY.as_bytes(),
+            ),
+            log,
+        )
+    };
+    let apply = format!("POST /v2/changes/{CHANGE}/apply");
+    let cases = outcomes(&apply);
+    for (name, extra, exit, says) in cases {
+        let (output, log) = run(&name.replace(' ', "-"), extra);
+        assert_eq!(
+            output.status.code(),
+            Some(exit),
+            "{name}: {}",
+            text(&output.stderr)
+        );
+        assert!(
+            text(&output.stderr).contains(says),
+            "{name}: {}",
+            text(&output.stderr)
+        );
+        assert_eq!(sent(&log, "PUT").len(), 1, "{name}: the key is stored");
+    }
+}
+
+/// The outcomes `every_outcome_of_the_change_has_its_exit` scripts, with
+/// the change's apply route `apply`.
+fn outcomes(apply: &str) -> Vec<Outcome<'_>> {
+    let changes = |state: &str, decision: &Value, result: &Value| {
+        json!({"change": {"id": CHANGE, "state": state, "digest": "ab".repeat(32),
+                          "decision": decision, "result": result}})
+    };
+    vec![
+        (
+            "stale base",
+            vec![(
+                "POST /v2/changes",
+                vec![(
+                    201,
+                    changes(
+                        "rejected",
+                        &json!({"effect": "deny", "reasons": [{"code": "generation_conflict"}]}),
+                        &json!({"code": "generation_conflict"}),
+                    ),
+                )],
+            )],
+            6,
+            "Run the command again",
+        ),
+        (
+            "validation",
+            vec![(
+                "POST /v2/changes",
+                vec![(
+                    201,
+                    changes(
+                        "rejected",
+                        &Value::Null,
+                        &json!({"code": "manifest_invalid"}),
+                    ),
+                )],
+            )],
+            1,
+            "refused change",
+        ),
+        (
+            "deny",
+            vec![(
+                "POST /v2/changes",
+                vec![(
+                    201,
+                    changes(
+                        "rejected",
+                        &json!({"effect": "deny", "reasons": [{"code": "ring0_immutable"}]}),
+                        &Value::Null,
+                    ),
+                )],
+            )],
+            5,
+            "refused change",
+        ),
+        (
+            "unknown state",
+            vec![(
+                "POST /v2/changes",
+                vec![(201, changes("proposed", &Value::Null, &Value::Null))],
+            )],
+            1,
+            "what became of it is not known",
+        ),
+        (
+            "superseded",
+            vec![(
+                apply,
+                vec![(409, json!({"error": "generation_conflict", "message": "x"}))],
+            )],
+            6,
+            "Run the command again",
+        ),
+        (
+            "unverified",
+            vec![(
+                apply,
+                vec![(
+                    200,
+                    json!({"change": {"id": CHANGE, "state": "applied",
+            "result": {"generation": 4, "verified": false, "code": "verification_unrecovered"}}}),
+                )],
+            )],
+            8,
+            "needs a person",
+        ),
+    ]
+}
+
+/// `--json` prints the report on a failure after the key was stored
+/// (#434 review): rolled back, it names the change; applied but
+/// unverified, the generation now current as well.
+#[test]
+fn json_reports_a_failure_after_the_key_is_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let apply = format!("POST /v2/changes/{CHANGE}/apply");
+    let socket = dir.path().join("json-failed.sock");
+    let _log = daemon(
+        &socket,
+        routes(
+            vec![(
+                apply.as_str(),
+                vec![(
+                    422,
+                    json!({"error": "invalid_change",
+        "message": "model.route failed", "details": {"reason": "verification_failed"}}),
+                )],
+            )],
+            &provider(true, ""),
+            false,
+        ),
+    );
+    let mut args = vec!["--json".to_owned()];
+    args.extend(flags("claude-x"));
+    let output = andromeda(
+        &socket,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        KEY.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["secret"], "anthropic_api_key");
+    assert_eq!(report["change"], CHANGE);
+    assert_eq!(report["generation"], Value::Null);
+
+    // Applied but unverified: the report names the generation now current.
+    let socket = dir.path().join("json-unverified.sock");
+    let _log = daemon(
+        &socket,
+        routes(
+            vec![(
+                apply.as_str(),
+                vec![(
+                    200,
+                    json!({"change": {"id": CHANGE,
+        "state": "applied", "result": {"generation": 4, "verified": false,
+        "code": "verification_unrecovered"}}}),
+                )],
+            )],
+            &provider(true, ""),
+            false,
+        ),
+    );
+    let output = andromeda(
+        &socket,
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        KEY.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["change"], CHANGE);
+    assert_eq!(report["generation"], 4);
 }

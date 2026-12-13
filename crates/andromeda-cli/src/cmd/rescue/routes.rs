@@ -210,7 +210,7 @@ pub(super) fn online(context: &super::Context) -> Result<(), CliError> {
         .send(Method::Get, "/v2/generations?limit=1", None)
         .map_err(|e| not_served(output, &client, &e))?;
     let Some(current) = listed["current"].as_u64() else {
-        return Err(unclear(output, "current", None));
+        return Err(unclear(output, "current", None, false));
     };
     // The files of the generation the change is based on: a generation
     // activated after this read fails the apply's compare-and-swap
@@ -247,42 +247,10 @@ pub(super) fn online(context: &super::Context) -> Result<(), CliError> {
         "operations": resets.iter().map(Reset::operation).collect::<Vec<_>>(),
     });
     let (proposed, submitted) = opchange::submit(&client, &body).map_err(|error| match error {
-        SubmitError::Unclear { field, change } => unclear(output, field, change.as_deref()),
+        SubmitError::Unclear { field, change } => unclear(output, field, change.as_deref(), true),
         SubmitError::Client(error) => not_served(output, &client, &error),
     })?;
-    let (id, digest) = match submitted {
-        Submitted::Approved { id, digest } => (id, digest),
-        Submitted::NeedsApproval {
-            id,
-            reasons,
-            withdrawn,
-        } => {
-            return Err(failed(
-                output,
-                exit::POLICY,
-                RescueMsg::RoutesOnlineNeedsApproval {
-                    change: id,
-                    reasons,
-                    withdrawn,
-                },
-            ));
-        }
-        Submitted::Refused {
-            id,
-            reasons,
-            policy,
-        } => {
-            return Err(failed(
-                output,
-                if policy { exit::POLICY } else { exit::RUNTIME },
-                RescueMsg::RoutesOnlineRefused {
-                    change: id,
-                    reasons,
-                },
-            ));
-        }
-        Submitted::Unknown { id, why } => return Err(unknown(output, &id, &why)),
-    };
+    let (id, digest) = approved(output, submitted)?;
     let (applied, outcome) = opchange::apply(&client, &id, &digest);
     let outcome = match outcome {
         Ok(applied) => said(output, &id, applied),
@@ -313,13 +281,55 @@ fn not_served(output: Output, client: &Client, error: &ClientError) -> CliError 
     }
 }
 
-fn unclear(output: Output, field: &str, change: Option<&str>) -> CliError {
+/// T02's decision on the submitted change: its id and digest when it is
+/// approved, otherwise what to say and the exit (T10 §4.4).
+fn approved(output: Output, submitted: Submitted) -> Result<(String, String), CliError> {
+    match submitted {
+        Submitted::Approved { id, digest } => Ok((id, digest)),
+        Submitted::NeedsApproval {
+            id,
+            reasons,
+            withdrawn,
+        } => Err(failed(
+            output,
+            exit::POLICY,
+            RescueMsg::RoutesOnlineNeedsApproval {
+                change: id,
+                reasons,
+                withdrawn,
+            },
+        )),
+        Submitted::Refused {
+            id,
+            reasons,
+            policy,
+        } => Err(failed(
+            output,
+            if policy { exit::POLICY } else { exit::RUNTIME },
+            RescueMsg::RoutesOnlineRefused {
+                change: id,
+                reasons,
+            },
+        )),
+        Submitted::Superseded { id } => Err(failed(
+            output,
+            exit::CONFLICT,
+            RescueMsg::RoutesOnlineSuperseded { change: id },
+        )),
+        Submitted::Unknown { id, why } => Err(unknown(output, &id, &why)),
+    }
+}
+
+/// An answer without `field`: before anything was submitted, or about a
+/// change POST /v2/changes answered (`submitted`).
+fn unclear(output: Output, field: &str, change: Option<&str>, submitted: bool) -> CliError {
     failed(
         output,
         exit::RUNTIME,
         RescueMsg::RoutesOnlineUnclear {
             field: field.to_owned(),
             change: change.map(str::to_owned),
+            submitted,
         },
     )
 }

@@ -578,6 +578,9 @@ pub(crate) enum RescueMsg {
     RoutesOnlineUnclear {
         field: String,
         change: Option<String>,
+        /// POST /v2/changes answered (without the field), so a change may
+        /// exist.
+        submitted: bool,
     },
     /// T02 asks for an approval, which this CLI cannot give a change; the
     /// change is withdrawn (or could not be).
@@ -960,6 +963,8 @@ pub(crate) enum KeysMsg {
     /// andromedad does not serve what setup needs: `what` names it.
     SetupNotServed {
         what: String,
+        /// The key was stored already.
+        stored: bool,
     },
     SetupNotEnabled {
         provider: String,
@@ -1013,6 +1018,8 @@ pub(crate) enum KeysMsg {
     SetupUnclear {
         field: String,
         change: Option<String>,
+        /// The key was stored already.
+        stored: bool,
     },
 }
 
@@ -2407,6 +2414,11 @@ mod tests {
             KeysMsg::SetupStopped,
             KeysMsg::SetupNotServed {
                 what: "GET /v2/models/routes".into(),
+                stored: false,
+            },
+            KeysMsg::SetupNotServed {
+                what: "POST /v2/changes".into(),
+                stored: true,
             },
             KeysMsg::SetupNotEnabled {
                 provider: "local".into(),
@@ -2462,10 +2474,17 @@ mod tests {
             KeysMsg::SetupUnclear {
                 field: "change.digest".into(),
                 change: Some("0b6f2c1e".into()),
+                stored: true,
+            },
+            KeysMsg::SetupUnclear {
+                field: "change.id".into(),
+                change: None,
+                stored: true,
             },
             KeysMsg::SetupUnclear {
                 field: "generation".into(),
                 change: None,
+                stored: false,
             },
         ];
         for (kind, status) in [
@@ -3315,10 +3334,17 @@ mod tests {
             RescueMsg::RoutesOnlineUnclear {
                 field: text("change.digest"),
                 change: Some(text("0b6f2c1e")),
+                submitted: true,
+            },
+            RescueMsg::RoutesOnlineUnclear {
+                field: text("change.id"),
+                change: None,
+                submitted: true,
             },
             RescueMsg::RoutesOnlineUnclear {
                 field: text("current"),
                 change: None,
+                submitted: false,
             },
             RescueMsg::RoutesOnlineNeedsApproval {
                 change: text("0b6f2c1e"),

@@ -11,7 +11,8 @@
 //!   nothing and a rerun would submit another, so the change is withdrawn.
 //! - **Rejected**: T02's deny or a policy code is exit 5; a validation
 //!   refusal (`decision` null) is exit 1, as 422 `invalid_change` is (T10
-//!   §4.4).
+//!   §4.4); a stale base (`generation_conflict`) is no refusal of the
+//!   change: it is superseded, as at apply (exit 6, run it again).
 //! - **Applied** (ADR 0007): verified; applied but unverified and not
 //!   rolled back (`result.verified: false`); rolled back after a failed
 //!   verification (422 `invalid_change`, `details.reason:
@@ -47,6 +48,11 @@ pub(crate) enum Submitted {
         id: String,
         reasons: String,
         policy: bool,
+    },
+    /// Rejected because another generation is current now than the one
+    /// the change was based on (`generation_conflict`): run it again.
+    Superseded {
+        id: String,
     },
     /// A state that is none of those: not known to be anything.
     Unknown {
@@ -135,6 +141,12 @@ pub(crate) fn submit(client: &Client, body: &Value) -> Result<(Value, Submitted)
                 && let Some(code) = text(&change["result"]["code"])
             {
                 why.push(code);
+            }
+            // A stale base is no refusal of the change itself.
+            if why.iter().any(|code| code == "generation_conflict")
+                || change["result"]["code"] == "generation_conflict"
+            {
+                return Ok((proposed, Submitted::Superseded { id }));
             }
             let policy = change["decision"]["effect"] == "deny"
                 || why.iter().any(|r| crate::failure::is_policy_code(r));

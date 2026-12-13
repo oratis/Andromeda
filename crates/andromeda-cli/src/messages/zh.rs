@@ -592,8 +592,12 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::SetupStopped => {
             "Andromeda 处于紧急停止：没有写入任何东西。请先恢复（`andromeda resume`）。".to_owned()
         }
-        KeysMsg::SetupNotServed { what } => {
-            format!("这个 andromedad 还不提供 {what}：没有写入任何东西。")
+        KeysMsg::SetupNotServed { what, stored } => {
+            if *stored {
+                format!("这个 andromedad 还不提供 {what}：key 已保存，路由不变。")
+            } else {
+                format!("这个 andromedad 还不提供 {what}：没有写入任何东西。")
+            }
         }
         KeysMsg::SetupNotEnabled { provider } => format!(
             "服务商 {provider} 未启用：setup --non-interactive 不启用服务商（交互式向导会）。没有写入任何东西。"
@@ -653,11 +657,18 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::SetupUnknown { change, why } => format!(
             "变更 {change} 已提交，但结果不知道（{why}）：`andromeda doctor` 显示当前代际。"
         ),
-        KeysMsg::SetupUnclear { field, change } => match change {
-            Some(change) => format!(
-                "andromedad 关于变更 {change} 的应答里没有 {field}：什么都没有应用。"
+        KeysMsg::SetupUnclear {
+            field,
+            change,
+            stored,
+        } => match (change, stored) {
+            (Some(change), _) => format!(
+                "andromedad 关于变更 {change} 的应答里没有 {field}：key 已保存，什么都没有应用。"
             ),
-            None => format!("andromedad 的应答里没有 {field}：什么都没有提交。"),
+            (None, true) => format!(
+                "andromedad 对变更的应答里没有 {field}：key 已保存，不知道变更是否已提交，什么都没有应用。"
+            ),
+            (None, false) => format!("andromedad 的应答里没有 {field}：没有写入任何东西。"),
         },
         KeysMsg::KeyWorks {
             provider,
@@ -1619,9 +1630,16 @@ fn rescue(message: &RescueMsg) -> String {
                 "andromedad 要求批准变更 {change}（{reasons}），这个 CLI 还不能批准变更（它无法核对变更的摘要）：{state}。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。"
             )
         }
-        RescueMsg::RoutesOnlineUnclear { field, change } => match change {
+        RescueMsg::RoutesOnlineUnclear {
+            field,
+            change,
+            submitted,
+        } => match change {
             Some(change) => format!(
                 "andromedad 关于变更 {change} 的应答里没有 {field}：什么都没有应用；`andromeda rescue status` 显示当前代际。"
+            ),
+            None if *submitted => format!(
+                "andromedad 对变更的应答里没有 {field}：不知道它是否已提交，什么都没有应用。"
             ),
             None => format!("andromedad 的应答里没有 {field}：什么都没有提交。"),
         },

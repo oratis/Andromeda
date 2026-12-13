@@ -139,6 +139,7 @@
 [Keys::SetupNeedsFlags] setup --non-interactive 需要 --provider 与 --key-file。
 [Keys::SetupStopped] Andromeda 处于紧急停止：没有写入任何东西。请先恢复（`andromeda resume`）。
 [Keys::SetupNotServed] 这个 andromedad 还不提供 GET /v2/models/routes：没有写入任何东西。
+[Keys::SetupNotServed] 这个 andromedad 还不提供 POST /v2/changes：key 已保存，路由不变。
 [Keys::SetupNotEnabled] 服务商 local 未启用：setup --non-interactive 不启用服务商（交互式向导会）。没有写入任何东西。
 [Keys::SetupNeedsModel] 需要 --model：内置注册表没有为 anthropic 提供推荐模型。没有写入任何东西。
 [Keys::SetupUnroutable] LISA 无法把这个模型名路由到 anthropic（LISA 按 claude- 前缀识别该服务商）。请换一个模型。没有写入任何东西。
@@ -152,8 +153,9 @@
 [Keys::SetupSuperseded] 变更 0b6f2c1e 等待期间有别的代际生效：它没有被应用。请再运行一次。
 [Keys::SetupUnverified] 代际 2（变更 0b6f2c1e）已应用，但没有通过验证，也没能回滚（verification_unrecovered）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。
 [Keys::SetupUnknown] 变更 0b6f2c1e 已提交，但结果不知道（the connection closed）：`andromeda doctor` 显示当前代际。
-[Keys::SetupUnclear] andromedad 关于变更 0b6f2c1e 的应答里没有 change.digest：什么都没有应用。
-[Keys::SetupUnclear] andromedad 的应答里没有 generation：什么都没有提交。
+[Keys::SetupUnclear] andromedad 关于变更 0b6f2c1e 的应答里没有 change.digest：key 已保存，什么都没有应用。
+[Keys::SetupUnclear] andromedad 对变更的应答里没有 change.id：key 已保存，不知道变更是否已提交，什么都没有应用。
+[Keys::SetupUnclear] andromedad 的应答里没有 generation：没有写入任何东西。
 [Keys::ProbeFailed auth_failed] openrouter ✘ 鉴权失败（HTTP 401）：key 无效或已撤销。重新录入：`andromeda keys add openrouter`
 [Keys::ProbeFailed auth_failed] openrouter ✘ 鉴权失败：key 无效或已撤销。重新录入：`andromeda keys add openrouter`
 [Keys::ProbeFailed network] openrouter ✘ 网络错误：could not resolve openrouter.ai。检查本机 DNS 与出网；key 本身未被验证。
@@ -404,6 +406,7 @@
 [Rescue::RoutesOnlineUnknown] 变更 0b6f2c1e 已提交，但结果不知道（the connection closed）：`andromeda rescue status` 显示当前代际。
 [Rescue::RoutesOnlineUnverified] 代际 18（变更 0b6f2c1e）已应用，但没有通过验证，也没能回滚（verification_unrecovered）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。
 [Rescue::RoutesOnlineUnclear] andromedad 关于变更 0b6f2c1e 的应答里没有 change.digest：什么都没有应用；`andromeda rescue status` 显示当前代际。
+[Rescue::RoutesOnlineUnclear] andromedad 对变更的应答里没有 change.id：不知道它是否已提交，什么都没有应用。
 [Rescue::RoutesOnlineUnclear] andromedad 的应答里没有 current：什么都没有提交。
 [Rescue::RoutesOnlineNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更（它无法核对变更的摘要）：已撤回它。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。
 [Rescue::RoutesOnlineNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更（它无法核对变更的摘要）：没能撤回，它在等待批准，但批准它什么都不会应用。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。

@@ -686,8 +686,15 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::SetupStopped => "Andromeda is in emergency stop: nothing was written. Resume it \
                                   first (`andromeda resume`)."
             .to_owned(),
-        KeysMsg::SetupNotServed { what } => {
-            format!("This andromedad does not serve {what} yet: nothing was written.")
+        KeysMsg::SetupNotServed { what, stored } => {
+            if *stored {
+                format!(
+                    "This andromedad does not serve {what} yet: the key is stored; the routes are \
+                     unchanged."
+                )
+            } else {
+                format!("This andromedad does not serve {what} yet: nothing was written.")
+            }
         }
         KeysMsg::SetupNotEnabled { provider } => format!(
             "Provider {provider} is not enabled: setup --non-interactive does not enable providers \
@@ -761,12 +768,22 @@ fn keys(message: &KeysMsg) -> String {
             "Change {change} was submitted, but what became of it is not known ({why}): \
              `andromeda doctor` shows the current generation."
         ),
-        KeysMsg::SetupUnclear { field, change } => match change {
-            Some(change) => format!(
-                "andromedad's answer about change {change} did not carry {field}: nothing was \
-                 applied."
+        KeysMsg::SetupUnclear {
+            field,
+            change,
+            stored,
+        } => match (change, stored) {
+            (Some(change), _) => format!(
+                "andromedad's answer about change {change} did not carry {field}: the key is \
+                 stored; nothing was applied."
             ),
-            None => format!("andromedad's answer did not carry {field}: nothing was submitted."),
+            (None, true) => format!(
+                "andromedad answered the change without {field}: the key is stored; whether the \
+                 change was submitted is not known, and nothing was applied."
+            ),
+            (None, false) => {
+                format!("andromedad's answer did not carry {field}: nothing was written.")
+            }
         },
         KeysMsg::KeyWorks {
             provider,
@@ -1887,10 +1904,18 @@ fn rescue(message: &RescueMsg) -> String {
                  `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`."
             )
         }
-        RescueMsg::RoutesOnlineUnclear { field, change } => match change {
+        RescueMsg::RoutesOnlineUnclear {
+            field,
+            change,
+            submitted,
+        } => match change {
             Some(change) => format!(
                 "andromedad's answer about change {change} did not carry {field}: nothing was \
                  applied; `andromeda rescue status` shows the current generation."
+            ),
+            None if *submitted => format!(
+                "andromedad answered the change without {field}: whether it was submitted is not \
+                 known, and nothing was applied."
             ),
             None => format!("andromedad's answer did not carry {field}: nothing was submitted."),
         },
