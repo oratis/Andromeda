@@ -33,7 +33,12 @@
 //!   review). A run a stop ends is recorded `stopped`;
 //! - then, whatever happened, the token revoked and the session closed.
 //!   What a run holds is also noted in [`Scheduler`], so a run the
-//!   shutdown abandons after its limit is given back all the same.
+//!   shutdown abandons after its limit is given back all the same. Its
+//!   session is noted in `state.json` too, from when the run takes it to
+//!   the write that records how it ended: a run never outlives
+//!   `andromedad`, so a session still noted at a start (a shutdown whose
+//!   limit ran out while it gave the run back, a crash) is closed then and
+//!   the run recorded `killed`; its token went with step 10's revocation.
 //!
 //! The last run of each schedule is kept in `kernel/scheduler/state.json`
 //! (written off the runtime's threads). Only the latest due time is kept:
@@ -281,6 +286,19 @@ impl LastRun {
 pub struct State {
     pub v: u32,
     pub schedules: BTreeMap<String, LastRun>,
+    /// The sessions runs hold now: each from when its run takes it to the
+    /// write that records how the run ended. One still here at a start was
+    /// not given back, and is then ([`Scheduler::start`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held: BTreeMap<SessionId, HeldSession>,
+}
+
+/// A session a run holds, as `state.json` notes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldSession {
+    pub schedule: String,
+    pub due: DateTime<Utc>,
+    pub at: DateTime<Utc>,
 }
 
 /// Where the state is kept.
@@ -371,9 +389,42 @@ type Kill = (tokio::time::Instant, Outcome, &'static str);
 
 /// What runs in progress hold: each one's session and, once issued, its
 /// token, until the run gives them back itself. The shutdown gives back
-/// what the runs it abandons still hold (#325 review).
+/// what the runs it abandons still hold (#325 review). With a journal
+/// (the scheduler's), each session is noted in `state.json` as well.
 #[derive(Debug, Default)]
-struct Held(Mutex<BTreeMap<SessionId, HeldRun>>);
+struct Held {
+    runs: Mutex<BTreeMap<SessionId, HeldRun>>,
+    journal: Option<Arc<Journal>>,
+}
+
+/// `state.json` as the scheduler has it, and its writes: one at a time,
+/// off the runtime's threads; each writes the state as it is when its turn
+/// comes, so a later write never carries less than an earlier one. The
+/// turn goes with the write ([`write_alone`]).
+#[derive(Debug)]
+struct Journal {
+    path: PathBuf,
+    state: Mutex<State>,
+    writes: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Journal {
+    /// `change` the state, then write it (synced, on a blocking thread,
+    /// never under the std lock: #325 review NOTE).
+    async fn update(&self, change: impl FnOnce(&mut State)) -> Result<(), String> {
+        change(&mut lock(&self.state));
+        let turn = Arc::clone(&self.writes).lock_owned().await;
+        let state = lock(&self.state).clone();
+        let path = self.path.clone();
+        match write_alone(turn, move || save_state(&path, &state)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(format!(
+                "the scheduler's state could not be written: {error}"
+            )),
+            Err(error) => Err(format!("the scheduler's state was not written: {error}")),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct HeldRun {
@@ -384,28 +435,53 @@ struct HeldRun {
 }
 
 impl Held {
-    fn session(&self, schedule: &str, last: &LastRun, session: SessionId) {
+    /// Note `session`, and with a journal write it into `state.json`
+    /// before the run goes on.
+    ///
+    /// # Errors
+    /// The journal could not be written.
+    async fn session(
+        &self,
+        schedule: &str,
+        last: &LastRun,
+        session: SessionId,
+    ) -> Result<(), String> {
         let run = HeldRun {
             schedule: schedule.to_owned(),
             due: last.due,
             at: last.at,
             token: None,
         };
-        lock(&self.0).insert(session, run);
+        lock(&self.runs).insert(session, run);
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
+        let noted = HeldSession {
+            schedule: schedule.to_owned(),
+            due: last.due,
+            at: last.at,
+        };
+        journal
+            .update(|state| {
+                state.held.insert(session, noted);
+            })
+            .await
     }
 
     fn token(&self, session: SessionId, token: Option<Uuid>) {
-        if let Some(run) = lock(&self.0).get_mut(&session) {
+        if let Some(run) = lock(&self.runs).get_mut(&session) {
             run.token = token;
         }
     }
 
+    /// The run gave `session` back itself. `state.json` forgets it with the
+    /// write that records the run (`Scheduler::record`).
     fn release(&self, session: SessionId) {
-        lock(&self.0).remove(&session);
+        lock(&self.runs).remove(&session);
     }
 
     fn take(&self) -> BTreeMap<SessionId, HeldRun> {
-        std::mem::take(&mut *lock(&self.0))
+        std::mem::take(&mut *lock(&self.runs))
     }
 }
 
@@ -490,10 +566,18 @@ impl Runner {
             }
         };
         let session = view.id;
-        held.session(m.name.as_str(), &last, session);
-        let mut last = self
-            .in_session(m, &act, (session, held), &view.budget, last, cancel)
-            .await;
+        // A session `state.json` could not note would stay open after a
+        // crash until its envelope expires: the run does not go on.
+        let mut last = match held.session(m.name.as_str(), &last, session).await {
+            Ok(()) => {
+                self.in_session(m, &act, (session, held), &view.budget, last, cancel)
+                    .await
+            }
+            Err(e) => last.because(
+                Outcome::Failed,
+                format!("the run's session could not be noted: {e}"),
+            ),
+        };
         last.session = Some(session);
         let message = format!("scheduled run of {}: {:?}", m.name, last.outcome);
         if let Err(error) = self
@@ -733,13 +817,8 @@ pub struct ScheduleStatus {
 pub struct Scheduler {
     runner: Runner,
     loaded: Mutex<Loaded>,
-    state_path: PathBuf,
-    state: Mutex<State>,
-    /// One write of the state file at a time, off the runtime's threads;
-    /// each writes the state as it is when its turn comes, so a later
-    /// write never carries less than an earlier one. The turn goes with
-    /// the write ([`write_alone`]).
-    writes: Arc<tokio::sync::Mutex<()>>,
+    /// `state.json`, shared with `held`.
+    journal: Arc<Journal>,
     next: Mutex<BTreeMap<String, DateTime<Utc>>>,
     running: Mutex<BTreeMap<String, usize>>,
     shutdown: watch::Sender<bool>,
@@ -754,26 +833,78 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Scheduler {
-    /// Start the enabled schedules of `loaded`.
+    /// Start the enabled schedules of `loaded`. Sessions `state.json`
+    /// still notes as held were not given back (a run never outlives
+    /// `andromedad`): they are closed first, as a task of their own
+    /// ([`Scheduler::reclaim`]).
     #[must_use]
     pub fn start(runner: Runner, loaded: Loaded) -> Arc<Self> {
-        let state_path = state_path(&runner.paths);
-        let state = load_state(&state_path);
+        let path = state_path(&runner.paths);
+        let state = load_state(&path);
+        let abandoned: Vec<(SessionId, HeldSession)> = state.held.clone().into_iter().collect();
+        let journal = Arc::new(Journal {
+            path,
+            state: Mutex::new(state),
+            writes: Arc::new(tokio::sync::Mutex::new(())),
+        });
         let scheduler = Arc::new(Self {
             runner,
             loaded: Mutex::new(Loaded::default()),
-            state_path,
-            state: Mutex::new(state),
-            writes: Arc::new(tokio::sync::Mutex::new(())),
+            journal: Arc::clone(&journal),
             next: Mutex::new(BTreeMap::new()),
             running: Mutex::new(BTreeMap::new()),
             shutdown: watch::channel(false).0,
             loops: Mutex::new(tokio::task::JoinSet::new()),
             runs: Mutex::new(tokio::task::JoinSet::new()),
-            held: Held::default(),
+            held: Held {
+                runs: Mutex::new(BTreeMap::new()),
+                journal: Some(journal),
+            },
         });
+        if !abandoned.is_empty() {
+            let me = Arc::clone(&scheduler);
+            lock(&scheduler.runs).spawn(async move { me.reclaim(abandoned).await });
+        }
         scheduler.install(loaded);
         scheduler
+    }
+
+    /// The runs the last `andromedad` left noted as holding a session: a
+    /// shutdown whose limit ran out while it gave them back, or a crash.
+    /// None can still run (its process went with the helper's connection,
+    /// its token with step 10's revocation), so each session is closed now
+    /// and the run recorded `killed`, rather than left open until its
+    /// envelope expires.
+    async fn reclaim(&self, abandoned: Vec<(SessionId, HeldSession)>) {
+        tracing::warn!(
+            runs = abandoned.len(),
+            "scheduled runs the last andromedad did not give back: closing their sessions"
+        );
+        for (session, run) in abandoned {
+            let message = format!(
+                "scheduled run of {}: abandoned when andromedad last stopped",
+                run.schedule
+            );
+            if let Err(error) = self
+                .runner
+                .sessions
+                .close(
+                    Principal::Kernel,
+                    session,
+                    Some(message),
+                    self.runner.clock.now(),
+                )
+                .await
+            {
+                tracing::warn!(%error, %session, "an abandoned run's session could not be closed");
+            }
+            let mut last = LastRun::new(run.due, run.at, Outcome::Killed).because(
+                Outcome::Killed,
+                "abandoned when andromedad last stopped: given back at this start",
+            );
+            last.session = Some(session);
+            self.record(&run.schedule, last).await;
+        }
     }
 
     /// The waiting tasks of `loaded`'s enabled schedules, which is what
@@ -831,7 +962,7 @@ impl Scheduler {
     #[must_use]
     pub fn status(&self) -> Vec<ScheduleStatus> {
         let loaded = lock(&self.loaded);
-        let state = lock(&self.state);
+        let state = lock(&self.journal.state);
         let next = lock(&self.next);
         let running = lock(&self.running);
         loaded
@@ -941,16 +1072,19 @@ impl Scheduler {
                 tracing::warn!(schedule = name, outcome = ?last.outcome, detail = ?last.detail, "scheduled run");
             }
         }
-        lock(&self.state).schedules.insert(name.to_owned(), last);
-        // The file is written and synced on a blocking thread, never under
-        // the std lock (#325 review NOTE).
-        let turn = Arc::clone(&self.writes).lock_owned().await;
-        let state = lock(&self.state).clone();
-        let path = self.state_path.clone();
-        match write_alone(turn, move || save_state(&path, &state)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "the scheduler's state could not be written"),
-            Err(error) => tracing::warn!(%error, "the scheduler's state was not written"),
+        // The run's session, if it had one, is given back: the same write
+        // forgets it.
+        let written = self
+            .journal
+            .update(|state| {
+                if let Some(session) = last.session {
+                    state.held.remove(&session);
+                }
+                state.schedules.insert(name.to_owned(), last);
+            })
+            .await;
+        if let Err(error) = written {
+            tracing::warn!(%error, "a scheduled run's record");
         }
     }
 
@@ -1006,7 +1140,7 @@ impl Scheduler {
             }
             // Only the latest due time is kept: this one has run (a clock
             // that went back, or a restart, within one interval).
-            let ran = lock(&self.state)
+            let ran = lock(&self.journal.state)
                 .schedules
                 .get(&name)
                 .is_some_and(|last| last.due == due);

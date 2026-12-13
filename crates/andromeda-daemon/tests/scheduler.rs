@@ -174,10 +174,12 @@ fn manifest(name: &str, top: &str, tail: &str) -> ScheduleManifest {
 /// One token issued: its session, budget, ttl and id.
 type Issued = (SessionId, Option<andromeda_core::Budget>, Duration, Uuid);
 
-/// Steps 10–11's run tokens, recorded; `refuse` refuses every one.
+/// Steps 10–11's run tokens, recorded; `refuse` refuses every one;
+/// `slow_end` makes each revocation take that long.
 #[derive(Default)]
 struct Runs {
     refuse: Option<String>,
+    slow_end: Option<Duration>,
     issued: Mutex<Vec<Issued>>,
     ended: Mutex<Vec<Uuid>>,
 }
@@ -218,7 +220,13 @@ impl RunEnvSource for Runs {
 
     fn end_run(&self, token: Uuid) -> BoxFut<'_, Result<(), String>> {
         self.ended.lock().unwrap().push(token);
-        Box::pin(async { Ok(()) })
+        let slow = self.slow_end;
+        Box::pin(async move {
+            if let Some(slow) = slow {
+                tokio::time::sleep(slow).await;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -1287,10 +1295,14 @@ async fn a_run_abandoned_at_shutdown_still_gives_back_its_token_and_session() {
     assert_eq!(runs.tokens().len(), 1);
     assert!(runs.ended().is_empty(), "still held");
 
+    // The limit leaves the give-back its whole reserve (`ABANDON_WAIT`), as
+    // `serve`'s does: half of 800 ms was too little under load. What a
+    // give-back cut short leaves is given back at the next start
+    // (`a_run_the_shutdown_could_not_give_back_is_given_back_at_the_next_start`).
     let started = std::time::Instant::now();
-    scheduler.stop(Duration::from_millis(800)).await;
+    scheduler.stop(Duration::from_secs(2)).await;
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(4),
         "within its limit"
     );
     assert_eq!(runs.ended(), runs.tokens(), "revoked");
@@ -1302,6 +1314,98 @@ async fn a_run_abandoned_at_shutdown_still_gives_back_its_token_and_session() {
         load_state(&state_path(&kernel.paths)).schedules["beat"],
         last
     );
+    kernel.stop("test").await;
+}
+
+/// A shutdown whose limit runs out while it gives back an abandoned run
+/// (here the token's revocation outlasts it) leaves the run's session open
+/// and noted in `state.json`. The next start closes it and records the run
+/// `killed`, instead of leaving it open until its envelope expires (an
+/// hour for the heartbeat template). The token needs nothing more: step
+/// 10 revokes every run token at a start.
+#[tokio::test]
+async fn a_run_the_shutdown_could_not_give_back_is_given_back_at_the_next_start() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    born(&kernel);
+    let runs = Arc::new(Runs {
+        slow_end: Some(Duration::from_secs(5)),
+        ..Runs::default()
+    });
+    let helper = Helper::new(Script::Stuck);
+    let clock = TestClock::at("2026-12-06T12:00:30Z");
+    let scheduler = Scheduler::start(
+        runner(
+            &kernel,
+            &runs,
+            &helper,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ),
+        Loaded {
+            schedules: vec![manifest("beat", "", "")],
+            refused: vec![],
+        },
+    );
+    come(&scheduler, &clock, "2026-12-06T12:01:00Z").await;
+    wait_for("the spawn", || helper.spawned().len() == 1).await;
+    let session = runs.issued.lock().unwrap()[0].0;
+    let noted = load_state(&state_path(&kernel.paths));
+    assert_eq!(
+        noted.held.get(&session).map(|h| h.schedule.as_str()),
+        Some("beat"),
+        "noted while the run holds it"
+    );
+
+    scheduler.stop(Duration::from_millis(800)).await;
+    assert!(
+        view(&kernel, session).await.closed.is_none(),
+        "the give-back was cut short"
+    );
+    assert!(
+        load_state(&state_path(&kernel.paths))
+            .held
+            .contains_key(&session),
+        "still noted"
+    );
+
+    // The next start: a new scheduler on the same volume.
+    let again = Scheduler::start(
+        runner(
+            &kernel,
+            &Arc::new(Runs::default()),
+            &Helper::new(Script::Exit(0)),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ),
+        Loaded {
+            schedules: vec![manifest("beat", "", "")],
+            refused: vec![],
+        },
+    );
+    let mut closed = None;
+    for _ in 0..500 {
+        closed = view(&kernel, session).await.closed;
+        if closed.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(closed.is_some(), "given back at the next start");
+    wait_for("its record on disk", || {
+        load_state(&state_path(&kernel.paths)).held.is_empty()
+    })
+    .await;
+    let last = load_state(&state_path(&kernel.paths)).schedules["beat"].clone();
+    assert_eq!(last.outcome, Outcome::Killed, "{last:?}");
+    assert_eq!(last.due, t("2026-12-06T12:01:00Z"));
+    assert_eq!(last.session, Some(session));
+    assert!(
+        last.detail
+            .as_deref()
+            .unwrap()
+            .contains("abandoned when andromedad last stopped"),
+        "{last:?}"
+    );
+    again.stop(Duration::from_secs(5)).await;
     kernel.stop("test").await;
 }
 

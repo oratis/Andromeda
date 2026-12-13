@@ -948,6 +948,7 @@ requests = 20
       停止的网关钩子（`GatewayStop`，#315）在 `kill_harness` 之前就作废全部令牌，运行中的这次也在内。
     - 超时：到墙钟上限经助手向进程组发 `KILL`。墙钟上限取会话预算与清单 `[budget]` 里 `wall_seconds` 中较小的那个。
     - 收尾：无论结果如何都撤令牌（`end_run`）、关会话。运行持有的会话与令牌同时记在 `Scheduler` 里，直到它自己交还，所以关闭放弃的运行也能被收尾（见“关闭”）。
+      会话还记进 `state.json` 的 `held`（运行拿到会话就写，写不进去时这次运行以 `failed` 结束、不往下跑），直到记下这次运行结果的那次写入才去掉。
     - 结果分类：助手不可达、派生因紧急停止被拦（`blocked`）、助手报 E2BIG（T11 §4.3）算跳过；其他拒绝与失败算失败。
   - **状态**：每个日程最后一次的结果（`ran`、`killed`、`stopped`、`skipped`、`failed`、`missed`，附到期时间、开始时间、退出码、原因、会话）存 `kernel/scheduler/state.json`（0600，目录 0700，整体替换）。
     写文件与 fsync 在 `spawn_blocking` 里做，不在运行时线程上、也不持 std 的锁；一把 tokio 锁让写入依次进行，每次写的是轮到它时的状态，所以后写的不会比先写的旧（#325 复审 NOTE）。
@@ -956,6 +957,9 @@ requests = 20
     文件读不了时从空开始。`Scheduler::status()` 给出每个日程的下次时间、在跑的数目与最后一次的结果，供以后的端点用。结束的运行任务在下一次派生时以 `try_join_next` 回收，不留到关闭。
   - **关闭**：`serve` 在停止接受连接之后调用 `Scheduler::stop(SCHEDULER_SHUTDOWN)`，与请求的 5 秒宽限同时进行（§4.3 的时间预算）：不再触发；在跑的运行被杀掉，令牌撤销，会话关闭。
     剩 1 秒时仍没结束的运行被放弃：调度器自己撤它们的令牌、关会话，记 `killed`（“abandoned at shutdown”）。测试 `a_run_abandoned_at_shutdown_still_gives_back_its_token_and_session`。
+    关闭的时限在交还途中用完时（或者崩溃），会话还开着、`state.json` 里还记着：运行活不过 `andromedad`（进程随助手的连接结束，令牌随第 10 步的撤销作废），
+    所以下一次启动时 `Scheduler::start` 先关掉这些会话、把那次运行记为 `killed`（“abandoned when andromedad last stopped”），不让会话开着等信封过期（心跳模板一小时）。
+    测试 `a_run_the_shutdown_could_not_give_back_is_given_back_at_the_next_start`（令牌撤销慢过时限，交还被截断，下一次启动把它交还）。
   - **测试**（#325 复审）：`safe_mode_pauses_the_scheduler`、`a_lisa_that_fails_preflight_is_never_run`、`a_stop_or_shutdown_during_the_runs_setup_spawns_nothing`、
     `a_run_spawned_as_a_stop_comes_is_killed_and_recorded_stopped`、`a_stop_mid_run_revokes_its_token_and_is_recorded_stopped`、`step_14_runs_the_generations_schedules_with_real_tokens`（经第 13 步装上的 `KernelStopHooks`，运行中途的停止作废该次运行的真实令牌）。
 - **与上文、T11 §4.3 的出入**：
