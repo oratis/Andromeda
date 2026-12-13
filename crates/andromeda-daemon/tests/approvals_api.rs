@@ -65,6 +65,7 @@ fn request(session: SessionId, args: &[&str]) -> ApprovalRequest {
         risk: Some(RiskLevel::L3ExternalSideEffect),
         tainted: false,
         ttl_seconds: 600,
+        confirms: vec![],
         details: serde_json::from_value::<CallDetailsJson>(serde_json::json!({
             "reasons": [{"code": "needs_confirmation", "message": "github.com:443 is not on the allowlist"}],
             "taint_sources": [],
@@ -720,7 +721,7 @@ async fn overdue_items_are_expired_not_pending() {
 /// (ids and times replaced, as they differ on every run). The item is the
 /// broker's own, asked with the kernel's full account (`details` as the
 /// broker writes it: reasons with their texts, taint sources and how many
-/// were not kept, origin, mode, `confirms_session_grants`, `ask_stats`),
+/// were not kept, origin, mode, `confirms_for_session`, `ask_stats`),
 /// then decided: never a shape written by hand (#298 review).
 #[tokio::test]
 async fn the_wire_shapes_are_golden() {
@@ -752,7 +753,7 @@ async fn the_wire_shapes_are_golden() {
     }))
     .unwrap()
     .into_details();
-    req.details.confirms_session_grants = true;
+    req.confirms = vec!["host github.com:443 (grant 7979a783)".into()];
     req.digest = approval_digest(&req.subject);
     let digest = req.digest.clone();
     let asked_at: chrono::DateTime<Utc> = "2026-12-03T15:12:11Z".parse().unwrap();
@@ -843,7 +844,6 @@ impl CallDetailsJson {
             taint_dropped: self.taint_dropped,
             session_origin: self.session_origin,
             envelope_mode: self.envelope_mode,
-            confirms_session_grants: false,
         }
     }
 }

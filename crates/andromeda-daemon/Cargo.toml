@@ -18,6 +18,9 @@ path = "src/bin/andromeda-init.rs"
 
 [dependencies]
 andromeda-core.workspace = true
+# The environment report and the posture (T07), determined at startup
+# step 7 and again while running (T07-9).
+andromeda-env.workspace = true
 # The executor's call store over the session service (`src/calls.rs`) and
 # the supervisor, which spawns services through the privileged helper (T04-6).
 andromeda-executor.workspace = true
