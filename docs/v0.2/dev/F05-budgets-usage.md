@@ -54,7 +54,7 @@
 | 会话 | `policy/40-templates.toml` 各模板的 `budget`（T02 §4.5 表 A） | 全部八个 | 不重置；会话结束即作废 | T02 判定；模型维度见下 |
 | 子代理 | 父会话剩余量的一半与父模板取小（T02 §4.5）。**仓库所有者决定（2026-12-05）：(b)**（[Q14](./README.md#7-需要你决定的问题)）：签发子信封时从父会话与父授权原子划拨，子会话关闭时退回未用部分 | 全部 | 同会话 | T02、T03 |
 | 授权 | `grant_set.<名称>.budget` 或已签发 Grant 的 `budget` | 全部 | 随授权过期 | T02 |
-| 日程的一次运行 | `schedules/<name>.toml` 的 `[budget]`（T04 §4.7） | `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros` | 每次运行 | 网关（T05 令牌预算） |
+| 日程的一次运行 | `schedules/<name>.toml` 的 `[budget]`（T04 §4.7） | `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros`，以及 `wall_seconds` | 每次运行 | 模型维度：网关（T05 令牌预算）；`wall_seconds`：调度器（本次运行的墙钟上限，取它与会话预算的较小者，T04-9） |
 
 一次调用的批准绑定事项摘要。harness 以同一个 `call` 重试，通过复核并将放行结果落盘后消费该事项。`once` 范围仅覆盖本次调用。当事项允许且批准人选择 `session` 范围时，才将 `offered_grants` 签入会话信封。同一已放行调用的幂等重放返回原判定，用量只记一次。[T02 §4.12](./T02-policy.md) · [T03 §4.9.2](./T03-runtime-storage.md)
 
@@ -102,7 +102,7 @@ tokens_out = 1000000
 ```
 
 规则：每个段都 `deny_unknown_fields`；只接受上表“可用维度”列出的键，写了 `uses`、`wall_seconds` 等键是校验错误
-（机器级的执行与出网合计 v0.2 不做）；省略的维度不限；值为 0 表示该维度完全禁止（例如 `requests = 0` 即停用全部模型调用）；
+（机器级的执行与出网合计 v0.2 不做）。日程的 `[budget]` 例外地接受 `wall_seconds`，`uses`、`cpu_seconds`、`egress_bytes` 在加载清单时拒绝（一次运行没有地方计它们，#316）；省略的维度不限；值为 0 表示该维度完全禁止（例如 `requests = 0` 即停用全部模型调用）；
 设了 `cost_usd_micros` 而价格表未启用时，T08 校验给出警告 `cost_budget_without_pricing`，该维度不执行。
 
 会话预算在策略文件里，示例与完整默认表见 T02 §4.5：
