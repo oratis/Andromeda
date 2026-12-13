@@ -5,8 +5,8 @@
 //! `materialize` and `materialize_skills` (`andromeda_lisa`).
 //!
 //! [`DriftGuard::before_lisa`] runs before every start of `lisa` (step 13,
-//! through [`KernelPreflight`]); T04-9's scheduled runs (#325) call the
-//! same preflight (`LisaPreflight::check`), so they get it too:
+//! through [`KernelPreflight`]); T04-9's scheduled runs call the same
+//! preflight (`LisaPreflight::check`), so they get it too:
 //! - **P2**: the structure directories and Ring 0 entries made and checked
 //!   (owner, group, mode); one that belongs to someone else refuses the
 //!   start (fatal);
@@ -194,7 +194,11 @@ impl DriftProposals for ChangeProposals {
 
 /// A drift escalation in force (T08 §4.9): what could not be put back or
 /// was not looked at, since when. `GET /v2/health` is at most `degraded`
-/// while there is one.
+/// while there is one, and shows only its flag, counts and `since` (F06
+/// §3.2: the paths stay in the audit). Set by a scan that fails or is
+/// truncated (`since` kept while it lasts); cleared only by a scan that
+/// looks at everything and fails at nothing, whatever becomes of the
+/// pending revert change; a scan that errors leaves it as it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Escalation {
     pub since: DateTime<Utc>,
@@ -203,6 +207,37 @@ pub struct Escalation {
     pub unreverted: Vec<String>,
     /// Where the last scan's budget ran out.
     pub truncated: Vec<String>,
+}
+
+/// How a scan that could not run is taken (T08 §4.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanFailure {
+    /// An apply's journal is pending (`recovery_pending`): wait for it.
+    Wait,
+    /// What the scan compares with or walks cannot be relied on: escalated
+    /// (audited, `GET /v2/health` at most `degraded`), and P4 refuses
+    /// `lisa` (`drift_unreverted`). The factory's system skills missing
+    /// (`system_skills_missing`, T08-13 after #376: nothing is deleted),
+    /// and, before a start of `lisa`, a tree P2 should have made
+    /// (`lisa_tree_unsafe`).
+    Escalate,
+    /// Anything else (the store unreadable, an I/O error): P4 counts a
+    /// failure (retried at the supervisor's backoff); a pass warns and the
+    /// next one tries again.
+    Retry,
+}
+
+/// [`ScanFailure`] for an error `code` of T08-13, before a start of `lisa`
+/// (P4) or while serving. While serving, `lisa_tree_unsafe` only warns
+/// (T08 §4.9): a home not prepared yet has no `skills/` or `plugins/`.
+#[must_use]
+pub fn scan_failure(code: &str, before_lisa: bool) -> ScanFailure {
+    match code {
+        "recovery_pending" => ScanFailure::Wait,
+        "system_skills_missing" => ScanFailure::Escalate,
+        "lisa_tree_unsafe" if before_lisa => ScanFailure::Escalate,
+        _ => ScanFailure::Retry,
+    }
 }
 
 /// What a periodic pass asks of the loop.
@@ -519,6 +554,27 @@ impl DriftGuard {
         }
     }
 
+    /// A scan that could not run and must not be passed over
+    /// ([`ScanFailure::Escalate`]): escalated, and audited
+    /// `drift.reverted{failed, code}` when the escalation starts or its
+    /// reason changes (not again at every interval while it lasts).
+    async fn scan_failed(&self, check: &str, e: &ApplyError) {
+        let reason = vec![e.code().to_owned()];
+        let new = lock(&self.escalation)
+            .as_ref()
+            .is_none_or(|x| x.unreverted != reason);
+        self.escalate(reason, vec![]);
+        if new {
+            let mut event = AuditEvent::new(
+                "drift.reverted",
+                Principal::Kernel,
+                format!("{check}: the drift scan cannot run: {e}"),
+            );
+            event.data = json!({"check": check, "failed": e.to_string(), "code": e.code()});
+            self.record(event, None).await;
+        }
+    }
+
     /// What a revert found, proposed for a person (T08 §4.9).
     async fn propose(&self, r: &Round) {
         let operations = r.operations();
@@ -678,19 +734,19 @@ impl DriftGuard {
         for _ in 0..P4_ROUNDS {
             let r = match self.scan_round().await {
                 Ok(r) => r,
-                Err(e) if e.code() == "recovery_pending" => {
-                    return Err(RequestError::Unavailable(format!(
-                        "preflight P4: {e}; waiting for it"
-                    )));
-                }
-                Err(e) if e.code() == "lisa_tree_unsafe" => {
-                    self.escalate(vec![e.to_string()], vec![]);
-                    return Err(unreverted(e.to_string()));
-                }
                 Err(e) => {
-                    return Err(RequestError::Refused(format!(
-                        "preflight P4: the drift check failed: {e}"
-                    )));
+                    return Err(match scan_failure(e.code(), true) {
+                        ScanFailure::Wait => {
+                            RequestError::Unavailable(format!("preflight P4: {e}; waiting for it"))
+                        }
+                        ScanFailure::Escalate => {
+                            self.scan_failed("P4", &e).await;
+                            unreverted(e.to_string())
+                        }
+                        ScanFailure::Retry => RequestError::Refused(format!(
+                            "preflight P4: the drift check failed: {e}"
+                        )),
+                    });
                 }
             };
             self.record_round("P4", &r).await;
@@ -739,18 +795,16 @@ impl DriftGuard {
         let _turn = self.turn.lock().await;
         let r = match self.scan_round().await {
             Ok(r) => r,
-            Err(e) if e.code() == "recovery_pending" => {
-                tracing::warn!(error = %e, "an apply's journal is pending: the drift scan waits");
-                return Next::Wait;
-            }
-            Err(e) if e.code() == "lisa_tree_unsafe" => {
-                // T08 §4.9: P2 keeps `skills/` and `plugins/` (a home not
-                // prepared yet has neither); P4 refuses `lisa` over it.
-                tracing::warn!(error = %e, "LISA's tree is not as P2 leaves it: the drift scan waits");
-                return Next::Wait;
-            }
             Err(e) => {
-                tracing::warn!(error = %e, "the drift scan failed");
+                match scan_failure(e.code(), false) {
+                    ScanFailure::Wait => {
+                        tracing::warn!(error = %e, "an apply's journal is pending: the drift scan waits");
+                    }
+                    ScanFailure::Escalate => self.scan_failed("scan", &e).await,
+                    ScanFailure::Retry => {
+                        tracing::warn!(error = %e, "the drift scan failed; the next one tries again");
+                    }
+                }
                 return Next::Wait;
             }
         };

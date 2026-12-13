@@ -79,6 +79,10 @@
 - `image` 取自 `/usr/lib/andromeda/image.json`（T12 §4.6），启动时读一次；文件不存在（开发环境）时为 `null`。
 - `status` 取第一个成立的：`stopped`（紧急停止）→ `audit_unwritable`（T03 写者处于失败态）→ `safe_mode`（F07 §5.1 的标记存在）→
   `degraded`（姿态有降级原因、特权助手断开、执行器服务没有打开（`executor.open = false`，T06-10）、漂移升级（`drift.escalated`：还原失败、扫描截断等，T08 §4.9、T04 §4.6）、或任一非关键服务 `failed`）→ `ok`。
+- `drift` 只含标志、计数与时间戳（`escalated`、`since`、`unreverted` 与 `truncated` 两个计数），不含路径、技能名或摘要：health 可读的范围比审计更广，哪些路径还原失败、扫描停在哪里只记在审计（`drift.reverted`）。
+  `escalated` 在还原或删除失败、视图修不好、扫描截断、出厂的系统技能缺失（`system_skills_missing`）时置位（`lisa` 启动前的 P4 遇到 `lisa_tree_unsafe` 也置位），`since` 是这一段升级里第一次的时间，之后失败的扫描不改它；
+  **只有**一次看到全部、什么都没失败的扫描（定时扫描或 P4）清除它，待定的还原变更被批准、拒绝或撤回都不影响它（那是还原找到的内容的去留，不是树的状态）。
+  扫描因其他原因跑不了（存储读不了、有未确认的应用日志）既不置位也不清除。所以原因还在就一直是 `degraded`，原因消失后下一次扫描（每 `[drift] scan_interval_seconds`）就清除，不会卡住，也不会在同一原因下来回跳。
 - `audit.tail_seq`、`audit.tail_hash` 是内存中的链尾（T03 `AuditLog::tail`），供在线校验对比（§3.5）。
 
 ### 3.3 `GET /v2/services`

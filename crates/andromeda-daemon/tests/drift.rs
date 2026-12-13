@@ -497,11 +497,42 @@ async fn a_pass_reverts_at_once_and_adopts_skill_text_after_coalescing() {
     s.kernel.stop("test").await;
 }
 
-/// T08 §4.9's escalation while serving: a revert that fails is audited and
-/// makes `GET /v2/health` report it (`drift.escalated`, at most
-/// `degraded`) until a scan that looks at everything and fails at nothing.
+/// `GET /v2/health`'s `drift` for `case` (F06 §3.2's shape, pinned):
+/// counts, flags and a timestamp only.
+fn drift_golden(case: &str) -> Value {
+    let golden: Value = serde_json::from_str(
+        &fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/health_drift.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    golden[case].clone()
+}
+
+/// The `drift` object with its timestamp checked and replaced by the
+/// golden's placeholder; no other value may be a string (no paths, skill
+/// names or digests: health is readable more widely than audit).
+fn pinned(drift: &Value) -> Value {
+    let mut drift = drift.clone();
+    for (key, value) in drift.as_object().unwrap() {
+        assert!(key == "since" || !value.is_string(), "{key}: {value}");
+    }
+    if let Some(since) = drift["since"].as_str() {
+        chrono::DateTime::parse_from_rfc3339(since).unwrap();
+        drift["since"] = Value::from("<rfc3339>");
+    }
+    drift
+}
+
+/// T08 §4.9's escalation while serving, and when it clears (F06 §3.2): a
+/// revert that fails is audited and makes `GET /v2/health` report it
+/// (`drift.escalated`, at most `degraded`); further failing scans keep it
+/// and its `since` (no flapping); only a scan that looks at everything and
+/// fails at nothing clears it, and then it stays clear (it does not stick).
 #[tokio::test]
-async fn a_failed_revert_while_serving_escalates_to_health_until_fixed() {
+async fn a_failed_revert_while_serving_escalates_to_health_until_a_clean_scan() {
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
     installed(&kernel.paths);
@@ -509,15 +540,14 @@ async fn a_failed_revert_while_serving_escalates_to_health_until_fixed() {
     let router = kernel.control_router();
     let health = || support::call(&router, f.me + 3, "GET", "/v2/health", "");
     let (_, body) = health().await;
-    assert_eq!(body["drift"]["escalated"], false, "{body}");
+    assert_eq!(pinned(&body["drift"]), drift_golden("clear"), "{body}");
 
     let dir = closed(&kernel);
     assert_eq!(kernel.drift.pass().await, Next::Wait);
     let (_, body) = health().await;
-    reopen(&dir);
-    assert_eq!(body["drift"]["escalated"], true, "{body}");
-    assert_eq!(body["drift"]["unreverted"], 1);
+    assert_eq!(pinned(&body["drift"]), drift_golden("escalated"), "{body}");
     assert_eq!(body["status"], "degraded");
+    let since = body["drift"]["since"].clone();
     assert!(
         reverted(&f)
             .iter()
@@ -525,11 +555,93 @@ async fn a_failed_revert_while_serving_escalates_to_health_until_fixed() {
         "{:?}",
         reverted(&f)
     );
+    // Still failing: still escalated, since the first failure.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    kernel.drift.pass().await;
+    let (_, body) = health().await;
+    reopen(&dir);
+    assert_eq!(body["drift"]["escalated"], true);
+    assert_eq!(body["drift"]["since"], since, "kept across failing scans");
 
     kernel.drift.pass().await;
     let (_, body) = health().await;
-    assert_eq!(body["drift"]["escalated"], false, "{body}");
+    assert_eq!(pinned(&body["drift"]), drift_golden("clear"), "{body}");
+    kernel.drift.pass().await;
+    let (_, body) = health().await;
+    assert_eq!(body["drift"]["escalated"], false, "stays clear");
     kernel.stop("test").await;
+}
+
+/// T04-9's scheduled runs (#325) call the same preflight: over drift it
+/// cannot revert, a run is skipped with P4 named, before any session or
+/// token, and nothing is spawned.
+#[tokio::test]
+async fn a_scheduled_run_is_skipped_over_unreverted_drift() {
+    use andromeda_daemon::scheduler::{Outcome, Runner, SystemClock};
+    let f = fixture!();
+    let s = setup(&f).await;
+    s.guard.before_lisa().await.unwrap();
+    let soul = lisa(&s.kernel, "soul");
+    fs::create_dir_all(&soul).unwrap();
+    fs::write(soul.join("seed.json"), "{}").unwrap();
+    let dir = closed(&s.kernel);
+    let launch = Arc::new(Recorder::default());
+    let runner = Runner {
+        paths: s.kernel.paths.clone(),
+        sessions: s.kernel.session_service.clone().unwrap(),
+        runs: Arc::clone(&s.kernel.gateway_start.runs),
+        launch: Arc::clone(&launch) as Arc<dyn andromeda_daemon::supervisor::Launch>,
+        stopped: Arc::clone(&s.kernel.stopped),
+        safe_mode: s.kernel.safe_mode.clone(),
+        preflight: Arc::new(KernelPreflight {
+            installed: Arc::new(Installed),
+            home: Arc::clone(&s.guard),
+        }),
+        basic: andromeda_daemon::supervisor::BasicRequests {
+            path: "/usr/bin:/bin".into(),
+            network: andromeda_core::NetworkNeed::GatewayOnly,
+            require: andromeda_executor::proto::Requirements {
+                landlock: true,
+                seccomp: true,
+                cgroup: false,
+            },
+        },
+        logs_dir: s.kernel.paths.logs_dir(),
+        log_max_bytes: 1 << 20,
+        log_keep: 2,
+        clock: Arc::new(SystemClock),
+    };
+    let manifest = andromeda_harness::ScheduleManifest::parse(
+        "harness/schedules/beat.toml",
+        "schema = 1\nname = \"beat\"\nevery = \"1m\"\n[action]\nkind = \"lisa_heartbeat\"\n",
+    )
+    .unwrap();
+    // Bounded: a run that went ahead would wait for its spawn's exit.
+    let last = tokio::time::timeout(
+        Duration::from_secs(20),
+        runner.run_once(
+            &manifest,
+            chrono::Utc::now(),
+            tokio::sync::watch::channel(false).1,
+        ),
+    )
+    .await
+    .expect("skipped at once, never run");
+    reopen(&dir);
+    assert_eq!(last.outcome, Outcome::Skipped, "{last:?}");
+    let why = last.detail.unwrap();
+    assert!(
+        why.contains("P4") && why.contains("drift_unreverted"),
+        "{why}"
+    );
+    assert_eq!(last.session, None, "no session");
+    assert!(launch.0.lock().unwrap().is_empty(), "nothing spawned");
+    assert_eq!(
+        s.kernel.model_gateway.tokens.live(chrono::Utc::now()),
+        0,
+        "no token"
+    );
+    s.kernel.stop("test").await;
 }
 
 /// T08 §4.9: a scan that stays truncated (more skill directories than its
@@ -696,4 +808,30 @@ async fn a_scan_never_waits_for_the_staging_lock() {
     let service = &kernel.changes.service;
     wait_for("the change", || !service.list(None).is_empty()).await;
     kernel.stop("test").await;
+}
+
+/// A scan that cannot run (T08 §4.9): an apply in flight is waited for;
+/// the factory's system skills missing (T08-13's `system_skills_missing`,
+/// #376) is never passed over, before a start of `lisa` or while serving:
+/// escalated, and P4 refuses `lisa`; a tree P2 should have made escalates
+/// before a start and only warns while serving; anything else is retried.
+#[test]
+fn a_scan_that_cannot_run_is_waited_for_escalated_or_retried() {
+    use andromeda_daemon::drift::{ScanFailure, scan_failure};
+    for before_lisa in [true, false] {
+        assert_eq!(
+            scan_failure("system_skills_missing", before_lisa),
+            ScanFailure::Escalate
+        );
+        assert_eq!(
+            scan_failure("recovery_pending", before_lisa),
+            ScanFailure::Wait
+        );
+        assert_eq!(scan_failure("internal", before_lisa), ScanFailure::Retry);
+    }
+    assert_eq!(
+        scan_failure("lisa_tree_unsafe", true),
+        ScanFailure::Escalate
+    );
+    assert_eq!(scan_failure("lisa_tree_unsafe", false), ScanFailure::Retry);
 }
