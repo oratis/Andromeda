@@ -26,8 +26,8 @@
 //! kernel account.
 //!
 //! Parts 1 and 2 have `status`, `audit-verify`, `clear-stop`,
-//! `clear-safe-mode` and `fix-perms`; `rollback`, `reset-routes`,
-//! `restore-backup`, `factory-reset` and the menu come later (T10-17).
+//! `clear-safe-mode`, `fix-perms` and `restore-backup`; `rollback`,
+//! `reset-routes`, `factory-reset` and the menu come later (T10-17).
 //! Every step that changes the volume first appends `rescue.invoked` to
 //! the audit log through T03's offline interface; when that cannot be
 //! written the step is not taken, unless `--without-audit` (then the
@@ -36,6 +36,7 @@
 mod direct;
 mod online;
 mod perms;
+mod restore;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -65,6 +66,18 @@ pub(crate) enum RescueCommand {
     /// Put `kernel/`'s owners and modes back to what andromedad accepts
     /// (00 §3.3): lists the changes, then asks (`--yes` skips).
     FixPerms(FixPerms),
+    /// Undo committed migrations down to schema NAME (default VERSION − 1),
+    /// from the pre-migration backup (F07 §4.5; direct mode only).
+    RestoreBackup(RestoreBackup),
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct RestoreBackup {
+    /// The schema to go back to.
+    #[arg(value_name = "NAME")]
+    target: Option<u32>,
+    #[command(flatten)]
+    audited: Audited,
 }
 
 #[derive(Debug, clap::Args)]
@@ -105,6 +118,9 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             RescueCommand::ClearSafeMode(_) => online::clear_safe_mode(context),
             // andromedad running means its own check passed (T10 §4.8).
             RescueCommand::FixPerms(_) => output.line(&Msg::Rescue(RescueMsg::PermsOnline)),
+            RescueCommand::RestoreBackup(_) => {
+                Err(failed(output, exit::CONFLICT, RescueMsg::RestoreOnline))
+            }
             // andromedad holds the lock; the chain is read only.
             RescueCommand::AuditVerify => {
                 let volume = volume(output)?;
@@ -132,7 +148,8 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             }),
             RescueCommand::ClearStop(_)
             | RescueCommand::ClearSafeMode(_)
-            | RescueCommand::FixPerms(_) => Err(direct::no_lock_file(output, &volume.paths)),
+            | RescueCommand::FixPerms(_)
+            | RescueCommand::RestoreBackup(_) => Err(direct::no_lock_file(output, &volume.paths)),
         };
     };
     // The one step that stays root: it changes owners, by descriptor only;
@@ -161,6 +178,13 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             &lock,
             direct::Target::SafeMode,
             direct::Invoked::new(invoker, audited.without_audit),
+        ),
+        RescueCommand::RestoreBackup(args) => restore::restore(
+            output,
+            &lock,
+            args.target,
+            direct::Invoked::new(invoker, args.audited.without_audit),
+            context.yes,
         ),
         RescueCommand::FixPerms(_) => unreachable!("handled above, as root"),
     };

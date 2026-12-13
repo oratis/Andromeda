@@ -844,6 +844,93 @@ fn as_root_fix_perms_changes_owners_by_descriptor_only() {
     assert_eq!(status.status.code(), Some(0), "{}", text(&status.stderr));
 }
 
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the signature `Options::available` takes"
+)]
+fn plenty(_: &Path) -> std::io::Result<u64> {
+    Ok(u64::MAX)
+}
+
+/// 1 → 2 for the tests: rewrites a usage file and adds one.
+fn usage_v2(
+    ctx: &andromeda_runtime::volume::MigrationCtx<'_>,
+) -> Result<andromeda_runtime::volume::Prepared, String> {
+    let old = fs::read(ctx.home.join("kernel/usage/aggregates.json")).map_err(|e| e.to_string())?;
+    let mut new = b"v2:".to_vec();
+    new.extend(old);
+    let target = ctx.work.join("kernel/usage/aggregates.json");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(target, new).unwrap();
+    Ok(andromeda_runtime::volume::Prepared { remove: Vec::new() })
+}
+
+static UPGRADE: [andromeda_runtime::volume::Migration; 1] =
+    [andromeda_runtime::volume::Migration {
+        from: 1,
+        name: "usage-v2",
+        touches: &["kernel/usage"],
+        prepare: usage_v2,
+    }];
+
+/// The volume migrated 1 → 2 by a newer release, its backup kept.
+fn migrated(v: &Volume) {
+    use andromeda_runtime::volume::{Faults, Options, ensure_volume_with};
+    fs::write(v.paths.version_file(), "1\n").unwrap();
+    let usage = v.paths.kernel_dir().join("usage");
+    fs::create_dir_all(&usage).unwrap();
+    fs::write(usage.join("aggregates.json"), r#"{"days":1}"#).unwrap();
+    let options = Options {
+        migrations: &UPGRADE,
+        current: 2,
+        available: &plenty,
+        faults: Faults::default(),
+    };
+    ensure_volume_with(&v.paths, chrono::Utc::now(), &options).unwrap();
+    assert_eq!(fs::read_to_string(v.paths.version_file()).unwrap(), "2\n");
+    // As andromedad (the kernel account) would have left it.
+    v.kernel_owned();
+}
+
+/// `restore-backup` (F07 §4.5) lists the backup, needs `--yes` without a
+/// terminal, appends `rescue.invoked` with `VERSION` and the target, and
+/// undoes the migration: VERSION 1, the old file back. With nothing to
+/// undo, exit 4.
+#[test]
+fn restore_backup_undoes_a_migration_audited_first() {
+    let v = volume();
+    fs::write(v.paths.version_file(), "1\n").unwrap();
+    v.kernel_owned();
+    let nothing = v.rescue(&["restore-backup", "--yes"], true);
+    assert_eq!(nothing.status.code(), Some(4), "{}", text(&nothing.stderr));
+    assert!(text(&nothing.stderr).contains("state export"));
+
+    migrated(&v);
+    let before = v.records().len();
+    let unasked = v.rescue(&["restore-backup"], true);
+    assert_eq!(unasked.status.code(), Some(6), "{}", text(&unasked.stderr));
+    assert!(text(&unasked.stdout).contains("Backup: schema 1 → 2 (usage-v2)"));
+    assert_eq!(v.records().len(), before);
+
+    let output = v.rescue(&["restore-backup", "--yes"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Restored: schema 2 → 1"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert!(text(&output.stdout).contains("supports schema 1"));
+    assert_eq!(fs::read_to_string(v.paths.version_file()).unwrap(), "1\n");
+    assert_eq!(
+        fs::read_to_string(v.paths.kernel_dir().join("usage/aggregates.json")).unwrap(),
+        r#"{"days":1}"#
+    );
+    let last = v.records().last().unwrap().clone();
+    assert_eq!(last["data"]["action"], "restore_backup");
+    assert_eq!(last["data"]["args"]["version"], 2);
+    assert_eq!(last["data"]["args"]["target"], 1);
+}
+
 /// Opening the log for `rescue.invoked` repairs a torn tail as startup
 /// step 6 would; the next start sees a clean log, so the record says what
 /// was cut (T03 §4.7.4, #319 re-review): `data.recovered`.
@@ -867,4 +954,68 @@ fn a_torn_tail_rescue_cuts_is_recorded() {
     );
     assert_eq!(last["data"]["recovered"]["audit_pruned_leftovers"], 0);
     verify_all(&v.paths.audit_dir()).unwrap();
+}
+
+/// #326 review: a backup that no longer matches its manifest is refused
+/// and nothing changes (VERSION stays, the migrated file stays); a journal
+/// that cannot be read is not "never migrated" (ADR 0007); a migration
+/// left part way is listed; online, restore-backup is refused (exit 6).
+#[test]
+fn restore_backup_refuses_what_it_cannot_trust() {
+    let v = volume();
+    migrated(&v);
+    let backup = v.paths.migrations_dir().join("backup");
+    let tampered = walk(&backup)
+        .into_iter()
+        .find(|p| p.is_file() && !p.ends_with("manifest.json"))
+        .expect("a backed-up file");
+    fs::write(&tampered, "tampered").unwrap();
+    let before = v.records().len();
+    let output = v.rescue(&["restore-backup", "--yes"], true);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    // The record comes before validation (F07 §4.5's current deviation):
+    // one rescue.invoked for the refused restore, nothing else changed.
+    let records = v.records();
+    assert_eq!(records.len(), before + 1);
+    assert_eq!(records.last().unwrap()["kind"], "rescue.invoked");
+    assert_eq!(records.last().unwrap()["data"]["action"], "restore_backup");
+    assert!(
+        text(&output.stderr).contains("restore_refused"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(text(&output.stderr).contains("changes nothing"));
+    assert_eq!(fs::read_to_string(v.paths.version_file()).unwrap(), "2\n");
+    assert!(
+        fs::read_to_string(v.paths.kernel_dir().join("usage/aggregates.json"))
+            .unwrap()
+            .starts_with("v2:")
+    );
+
+    let journal = v.paths.migrations_dir().join("journal.json");
+    fs::write(&journal, "{not json").unwrap();
+    let output = v.rescue(&["restore-backup", "--yes"], true);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("journal_unreadable"));
+    assert!(
+        !text(&output.stderr).contains("state export"),
+        "not \"never migrated\""
+    );
+
+    fs::write(
+        &journal,
+        r#"{"from":2,"to":3,"phase":"commit","started_from":2,"started_at":"2026-12-06T12:00:00Z"}"#,
+    )
+    .unwrap();
+    let output = v.rescue(&["restore-backup"], true);
+    assert!(
+        text(&output.stdout).contains("2 → 3") && text(&output.stdout).contains("commit"),
+        "{}",
+        text(&output.stdout)
+    );
+
+    let socket = v.dir.path().join("andromedad.sock");
+    let _seen = andromedad(&socket, r#"{"status":"ok","stopped":{"active":false}}"#);
+    let online = rescue_on(&socket, &v.config, &["restore-backup", "--yes"], true);
+    assert_eq!(online.status.code(), Some(6), "{}", text(&online.stderr));
 }
