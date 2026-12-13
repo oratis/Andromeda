@@ -3520,6 +3520,8 @@ async fn the_kernels_requests_answer_with_the_stops_flag() {
             std::sync::Arc::new(andromeda_daemon::kernel::pending_posture(chrono::Utc::now()))
         }),
         hidden: std::sync::Arc::default(),
+        egress: None,
+        issued: andromeda_daemon::start::HarnessIssued::default(),
     };
     assert!(!requests.stopping());
     let now = chrono::Utc::now();

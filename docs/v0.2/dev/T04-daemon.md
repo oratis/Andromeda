@@ -225,7 +225,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - 安全模式扣住的关键服务登记为 `failed`（`HELD_DETAIL`，F07 §3.3），只有操作员重启才拉起（F07-A3），排在它之后的服务照常留在集合里等它。
     - 处于紧急停止时，每个服务都登记为 `stopped`，恢复时由钩子拉起。
   - **安全模式**：它的 `watch` 盯住关键服务的失败。`critical_failures()` 的第一个接收端在任何服务任务运行之前就建好，所以订阅之前发生的失败也不会丢。
-  - **请求**：由 `KernelRequests` 构造。代际里的服务按 T06 §4.3.4，没有网络；`lisa` 只有网关网络，环境按 T11 §4.2.3 **每次启动重建**，所用的令牌由第 11 步每次新签（`LisaEnvSource::for_next_start`）。
+  - **请求**：由 `KernelRequests` 构造。代际里的服务按 T06 §4.3.4，没有网络（v0.2.0 不给 `svc-*`：没有包过滤时 `allowlist` 只是协作式，会比没有网络更宽，留到 v0.3，见 T06 §4.12.11）；`lisa` 只有网关网络，环境按 T11 §4.2.3 **每次启动重建**，所用的令牌由第 11 步每次新签（`LisaEnvSource::for_next_start`），另加这次派生自己的 `harness-*` 出网凭据（`HTTPS_PROXY`、`HTTP_PROXY`，`NO_PROXY` 覆盖回环；尝试结束即作废，T06 §4.9.3）。
     `ServiceRequests` 因此改为异步、可失败：
     - 网关不在、或处于紧急停止（`Unavailable`）时按助手不可用处理：最长退避，不计入崩溃窗口，所以紧急停止期间操作员的重启也只是等到恢复。
       第 11 步的 `for_next_start` 给出类型化的 `LisaEnvError`：`Unavailable`（没有网关、紧急停止、磁盘满这类会自己过去的）映射为这里的 `Unavailable`；

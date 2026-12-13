@@ -274,6 +274,32 @@ pub struct KernelRequests {
     pub posture: CurrentPosture,
     /// What each spawn hid, for [`restart_on_new_mounts`].
     pub hidden: Arc<HiddenAtSpawn>,
+    /// Step 10's egress proxy: `lisa` gets a `harness-*` credential of its
+    /// own for each start (T06 §4.9.3; coordinator 2026-12-13, T11 §9
+    /// #13). A generation's service gets none: it has no network in
+    /// v0.2.0. `None`: no proxy, no proxy variables.
+    pub egress: Option<andromeda_executor::EgressConfig>,
+    /// The `harness-*` credential of the `lisa` spawn in progress.
+    pub issued: HarnessIssued,
+}
+
+/// The spawn whose `harness-*` credential is live: one at a time, revoked
+/// before the next start's is issued and whenever the attempt ends.
+#[derive(Debug, Default)]
+pub struct HarnessIssued(std::sync::Mutex<Option<SpawnId>>);
+
+impl HarnessIssued {
+    /// Revoke the live credential, if any, in `table`.
+    fn revoke(&self, table: &andromeda_executor::egress::CredentialTable) {
+        let spawn = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(spawn) = spawn {
+            table.revoke(andromeda_executor::egress::CredentialKind::Harness, spawn);
+        }
+    }
 }
 
 /// The built-in `lisa`: only it may run as the harness account.
@@ -324,13 +350,43 @@ impl ServiceRequests for KernelRequests {
             request.env = launch::environment(&self.paths, &env.set, &unset, &env.web_token)
                 .map_err(|e| RequestError::Refused(e.to_string()))?;
             request.network = NetworkNeed::GatewayOnly;
+            // LISA's own proxied traffic (`web_fetch`): a `harness-*`
+            // credential for this spawn alone, the previous one revoked
+            // first. Model calls stay direct: NO_PROXY keeps the loopback
+            // off the proxy, and the proxy refuses 127.0.0.1:7780 anyway.
+            // Only the uppercase names; ALL_PROXY stays unset (T05 §4.5.4).
+            if let Some(egress) = &self.egress {
+                self.issued.revoke(&egress.credentials);
+                let andromeda_executor::envbuild::ProxyUrl(url) = egress.credentials.issue(
+                    andromeda_executor::egress::CredentialKind::Harness,
+                    spawn_id,
+                    andromeda_executor::egress::EgressGrant::Live,
+                    egress.listen,
+                );
+                *self
+                    .issued
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(spawn_id);
+                request.env.insert("HTTPS_PROXY".into(), url.clone());
+                request.env.insert("HTTP_PROXY".into(), url);
+                request
+                    .env
+                    .entry("NO_PROXY".into())
+                    .or_insert_with(|| "127.0.0.1,localhost,::1".into());
+            }
             Ok(request)
         })
     }
 
-    /// T11 §4.2.2: LISA's token goes when LISA stops, fails or is held.
+    /// T11 §4.2.2: LISA's token goes when LISA stops, fails or is held,
+    /// and its `harness-*` credential with it (every end of an attempt
+    /// comes here: an exit, a crash, a stop, a failure to start).
     fn ended(&self, service: &ServiceManifest) -> BoxFut<'_, ()> {
         let lisa = is_lisa(service);
+        if lisa && let Some(egress) = &self.egress {
+            self.issued.revoke(&egress.credentials);
+        }
         Box::pin(async move {
             if lisa && let Err(error) = self.lisa.revoke().await {
                 tracing::warn!(%error, "LISA's gateway token could not be revoked");
@@ -411,6 +467,8 @@ pub struct ServicesStart<'a> {
     pub posture: CurrentPosture,
     /// What each spawn hid.
     pub hidden: Arc<HiddenAtSpawn>,
+    /// Step 10's egress proxy, for `lisa`'s `harness-*` credential.
+    pub egress: Option<andromeda_executor::EgressConfig>,
     pub audit: Arc<dyn ServiceAudit>,
     /// Safe mode's step 1, run by a failing critical service's own task
     /// before its failure is audited (T04-12, F07 §4.3).
@@ -497,6 +555,8 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
         stopped: Arc::clone(&s.stopped),
         posture: Arc::clone(&s.posture),
         hidden: Arc::clone(&s.hidden),
+        egress: s.egress.clone(),
+        issued: HarnessIssued::default(),
     });
     let start = |services: Vec<ServiceManifest>| {
         let parked = parked(&services);
