@@ -67,6 +67,9 @@ async function probe() {
   const { grepTool } = await load("dist/tools/grep.js");
   const { createTaskTool } = await load("dist/tools/task.js");
   const { classifyToolCall } = await load("dist/warden/classify.js");
+  const { buildActionRequest } = await load("dist/warden/request.js");
+  const { evaluate } = await load("dist/warden/policy.js");
+  const { parseRules } = await load("dist/warden/rules.js");
 
   // A renamed LISA_SANDBOX_MODE would leave new sessions unconfined (LISA
   // would not call bwrap, so the shim would not see the call): stop here.
@@ -149,6 +152,35 @@ async function probe() {
     if (!set) throw new Error(`classify.js no longer declares ${name} as a Set literal`);
     wardenWords[name] = [...set[1].matchAll(/"([^"]*)"/g)].map((m) => m[1]).sort();
   }
+  // Warden's verdict under Andromeda's seeded rules.json (T11 §4.10), for
+  // calls in Andromeda's environment, through LISA's own request builder
+  // and policy; check.py compares them with warden-seed-cases.json. No grants,
+  // protected paths or task-state paths; a case with `chat` adds the Web
+  // chat's permission policy (ctx.chat, src/web/warden-api.ts), without it
+  // the context is the CLI's, a task's or a routine's.
+  const seedRules = parseRules(
+    JSON.parse(readFileSync(new URL("../../warden-rules.seed.json", import.meta.url), "utf8")),
+  );
+  const seedCases = JSON.parse(readFileSync(new URL("warden-seed-cases.json", import.meta.url), "utf8")).cases;
+  const wardenSeed = {};
+  for (const [name, c] of Object.entries(seedCases)) {
+    const built = buildActionRequest(c.tool, c.input, undefined, {
+      uid: null,
+      surface: "local-web",
+      origin: { kind: c.origin },
+      workspaceRoot: "/workspace",
+      sandboxMode: workspace.mode,
+      tainted: c.tainted,
+      trustedMcpServers: seedRules.trustedMcpServers,
+      isKnownUrl: () => false,
+    });
+    const req = built.req;
+    const chat = c.chat ? { mode: c.chat, codeRoots: ["/usr/lib/node_modules/@oratis/lisa"] } : undefined;
+    wardenSeed[name] = {
+      verdict: evaluate(req, { rules: seedRules, grants: [], chat }).verdict,
+      taints: built.taintSource,
+    };
+  }
   // T11 §9 #13 (way 1): a model call with the proxy variables set, through
   // LISA's own bootstrap (lisa-proxy-call.json). One stand-in listener plays
   // the gateway's shared 7780, the proxy URL and the base URL both on it, as
@@ -193,6 +225,7 @@ async function probe() {
     bwrap,
     warden_names: wardenNames,
     warden_words: wardenWords,
+    warden_seed: wardenSeed,
     proxy_call: proxyCall,
   };
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
