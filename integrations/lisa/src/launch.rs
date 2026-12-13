@@ -169,11 +169,6 @@ pub fn environment(
     model_unset: &[&str],
     web_token: &str,
 ) -> Result<BTreeMap<String, String>, LaunchError> {
-    let text = |path: PathBuf| {
-        path.to_str()
-            .map(str::to_owned)
-            .ok_or_else(|| LaunchError::NotUtf8(path.display().to_string()))
-    };
     if web_token.len() != 64
         || !web_token
             .bytes()
@@ -181,6 +176,30 @@ pub fn environment(
     {
         return Err(LaunchError::WebToken);
     }
+    let own = [
+        ("LISA_PORT", PORT.to_string()),
+        ("LISA_WEB_TOKEN", web_token.to_owned()),
+        ("ANDROMEDA_LISA_SURFACE", "web".to_owned()),
+    ];
+    assemble(paths, &own, model_set, model_unset, &NEVER)
+}
+
+/// The environment of one LISA process (T11 §4.2.3): the fixed variables
+/// every LISA process gets, then `own` (what this kind of process adds),
+/// then the gateway's model variables. Nothing may replace another, and no
+/// name in `never` or `model_unset` may appear.
+pub(crate) fn assemble(
+    paths: &Paths,
+    own: &[(&str, String)],
+    model_set: &[(String, String)],
+    model_unset: &[&str],
+    never: &[&str],
+) -> Result<BTreeMap<String, String>, LaunchError> {
+    let text = |path: PathBuf| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| LaunchError::NotUtf8(path.display().to_string()))
+    };
     let home = paths.lisa_home();
     let node_bin = node_binary(paths)
         .parent()
@@ -209,15 +228,17 @@ pub fn environment(
         ("LISA_SANDBOX_MODE", "workspace-write".to_owned()),
         ("LISA_APPROVAL", "warden".to_owned()),
         ("LISA_CHAT_WORKSPACE", text(paths.workspace())?),
-        ("LISA_PORT", PORT.to_string()),
-        ("LISA_WEB_TOKEN", web_token.to_owned()),
         ("ANDROMEDA_SOCKET", text(paths.control_socket())?),
-        ("ANDROMEDA_LISA_SURFACE", "web".to_owned()),
     ] {
         env.insert(key.to_owned(), value);
     }
+    for (key, value) in own {
+        if env.insert((*key).to_owned(), value.clone()).is_some() {
+            return Err(LaunchError::Overrides((*key).to_owned()));
+        }
+    }
     for (key, value) in model_set {
-        if NEVER.contains(&key.as_str()) {
+        if never.contains(&key.as_str()) {
             return Err(LaunchError::Forbidden(key.clone()));
         }
         if model_unset.contains(&key.as_str()) {
@@ -229,7 +250,7 @@ pub fn environment(
     }
     if let Some(key) = env
         .keys()
-        .find(|key| NEVER.contains(&key.as_str()) || model_unset.contains(&key.as_str()))
+        .find(|key| never.contains(&key.as_str()) || model_unset.contains(&key.as_str()))
     {
         return Err(LaunchError::Forbidden(key.clone()));
     }
