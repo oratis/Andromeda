@@ -509,11 +509,14 @@ LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每
 | `LISA_MODEL` | strong 档的 `lisa_model` | 无路由时不设 |
 | `LISA_MODEL_SMALL` | small 档的 `lisa_model`；没有 small 路由时等于 `LISA_MODEL` | **必须显式设置**，否则 LISA 自动选小模型，会被白名单拒绝 |
 | `LISA_MODEL_FALLBACK` | `[fallback].strong` 各项的 `lisa_model`，逗号分隔 | 没有时不设 |
-| `NO_PROXY` | `127.0.0.1,localhost,::1` | |
+| `NO_PROXY` | `127.0.0.1,localhost,::1` | 总是设置：网关的回环基址必须直连，不经代理 |
+| `HTTPS_PROXY`、`HTTP_PROXY` | T06 签发给 LISA 的 harness-* 出网凭据（`http://harness-<id>:<口令>@127.0.0.1:7780`） | **只在签发了这个凭据时设置**（T11 §9 第 13 条，协调方 2026-12-13，选项 a）：LISA 的 `web_fetch` 等经 T06 的出网代理，按信封与姿态放行。由 andromedad 在派生 `lisa` 时加入（`KernelRequests`，每次派生一个凭据），不在网关的 `set` 里、不进摘要；也不在 `unset` 里（`config.env` 由 andromedad 生成，不含它们） |
+
+**为什么代理变量不会把令牌带出去**（选项 a 的依据）：令牌只发往回环基址 `127.0.0.1:7780`，`NO_PROXY` 让守规矩的客户端直连。固定版本的 LISA（016c44cf）不理会 `NO_PROXY`：它的全局 `ProxyAgent` 把模型请求以绝对 URI 形式（`POST http://127.0.0.1:7780/anthropic/v1/messages`，带 `Proxy-Authorization`）发给代理口。7780 的监听器把发往它自己源（`http://<监听地址>:<端口>`）的绝对 URI 请求还原成普通的网关请求，丢掉 `Proxy-Authorization`、照常校验网关令牌，从不转发（#403，协调方 2026-12-13 的第 1 种办法）；对其他回环目的地的 `CONNECT` 与绝对 URI 一律 403（`deny_host` 与禁止的地址段，T06 §4.9）。令牌因此到不了本机之外。`ALL_PROXY` 仍不设：它还会被 SOCKS 等别的协议采用，不在这次决定之内。
 
 `unset`：`ANTHROPIC_AUTH_TOKEN`（会盖过 `ANTHROPIC_API_KEY`）、`GOOGLE_API_KEY`、`TAKO_KEY`、`LISA_PROVIDER`、`LISA_EMBED_MODEL`、`OLLAMA_HOST`、
 `LISA_MANAGED_SESSION`、`LISA_MANAGED_BASE`、`GOOGLE_GENAI_USE_ENTERPRISE`、`GOOGLE_GENAI_USE_VERTEXAI`、`GOOGLE_GEMINI_BASE_URL`、`GOOGLE_VERTEX_BASE_URL`、
-`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`（及小写形式），以及 LISA 预设表里的全部 key 变量：`DEEPSEEK_API_KEY`、`MISTRAL_API_KEY`、`PERPLEXITY_API_KEY`、
+`ALL_PROXY`、`http_proxy`、`https_proxy`、`all_proxy`，以及 LISA 预设表里的全部 key 变量：`DEEPSEEK_API_KEY`、`MISTRAL_API_KEY`、`PERPLEXITY_API_KEY`、
 `XAI_API_KEY`、`ARK_API_KEY`、`DASHSCOPE_API_KEY`、`MOONSHOT_API_KEY`、`ZHIPU_API_KEY`、`STEPFUN_API_KEY`、`LINGYI_API_KEY`、`BAICHUAN_API_KEY`、
 `MINIMAX_API_KEY`、`HUNYUAN_API_KEY`。**这些预设变量绝不能填令牌**：填了 LISA 就会把令牌发到写死的公网地址。
 
@@ -655,6 +658,15 @@ G9 在 G11 之前是有意的：首次启动既没 key 也没路由时，LISA �
     代理在自己计数之后（读完请求头、核对凭据、拿到隧道租约）释放它，此后隧道的数量由 T06 按凭据限制，一次并行的 `npm install` 占不满 `max_connections`。
     没走到那一步的连接（只有一行 `CONNECT`、请求头停住）一直占着名额直到结束，否则任何本地进程都能开出不受两边限制的连接（T05-7 复审）。
     分工同 §4.6.1：`andromedad` 的适配器实现 `Handoff`，把 `ConnectionSlot` 原样传进 T06 的 `EgressProxy::handle(stream, read, slot)`，代理拿到隧道租约之后丢弃它（#158）。
+  - **网关自己的源站以绝对形式到达时归网关**（T11 §9 第 13 条，协调方 2026-12-13，[`proxy/own_origin.rs`](../../../crates/andromeda-gateway/src/proxy/own_origin.rs)）：
+    LISA 设了 `HTTPS_PROXY` 后，它的启动代码装上全局的 undici `ProxyAgent`，**不理会 `NO_PROXY`**（`src/proxy-bootstrap.ts`，`cli/pair.ts:95-98` 自己也这么写），
+    所以它对网关的模型请求以绝对形式（`POST http://127.0.0.1:7780/…`）、带着出网凭据的 `Proxy-Authorization` 到达这个监听口。
+    请求行的目标是 `http` 且主机与端口正好是本监听口（`<绑定地址>:<端口>` 或 `localhost:<端口>`，端口须写明，不带用户信息）时，按 RFC 9112 §3.2.2 当作普通的网关请求：
+    目标化为 origin 形式，丢掉 `Proxy-Authorization`，不问凭据表，照常由网关令牌认证；不经任何转发代码。同一连接上 hyper 解析的后续请求也一样（`admit`）。
+    `CONNECT` 到任何回环或未指定地址（含本监听口、`localhost`），以及绝对形式指向别的回环端口、`localhost` 的别的端口或未绑定的 `[::1]`，一律在这里 403，不交给代理，什么都绕不回本机的服务。
+    其余照旧：别的绝对 URI 与 `CONNECT` 归出网代理。测试：`own_origin` 的单元测试；`tests/proxy.rs` 的 `lisas_proxied_model_call_is_the_gateways`（发 [`lisa-proxy-call.json`](../../../integrations/lisa/conformance/upgrade/lisa-proxy-call.json) 的请求行，
+    升级检查用 LISA 016c44cf 的 `configureProxyFromEnv` 与 `proxyAwareFetch` 核对这一行）与 `loopback_destinations_never_reach_the_proxy`；把本源站交给代理的变异会失败。
+    上游修好之前一直需要（LISA 的启动代码遵守 `NO_PROXY`，底稿见 [addenda.md](../../../integrations/lisa/upstream/addenda.md) 的 L12，未发布）。
   - **监听地址**：`Gateway::serve` 自己再查一次，不是回环地址就返回错误。
   - **头部时限**：请求行 10 秒，其余头部由 hyper 再计 10 秒，所以最坏约 20 秒（G1 表里的 10 秒指每一段）。
   - **审计归 T05-10**：§4.10 的两项——未认证请求每 60 秒聚合一条 `unauthenticated` 记录，以及在 G6–G9 被拒、到不了转发器的已认证请求的 `model.request`——由 T05-10 实现：
@@ -1273,7 +1285,7 @@ A 模式（`with_sessions`，T05-16）还没有接，所以请求都记为无归
 | 工具进程或注入内容读走真实 key | key 只在 `andromeda` 账户的内存与 `kernel/secrets/`（0700）；不进任何环境、参数、日志、审计、响应；上游回显被替换（§4.6.5） |
 | 令牌泄露后被滥用 | 令牌只在本机回环有效；只能调白名单里的模型端点；受预算约束；LISA 重启即轮换 |
 | LISA 自己执行的命令继承令牌（上游改动 L2 落地前，LISA 进程内的 bash 以 `lisa` 身份运行并继承环境） | **对 T11 的要求**：LISA 的内置执行路径必须清掉 `*_API_KEY`、`*_BASE_URL` 再派生子进程，或禁用内置执行改走执行器（T06 以最小环境运行）。做不到时，G-S1 中“工具拿不到网关令牌”只对经执行器运行的命令成立，姿态报告要写明 |
-| 令牌被发往公网 | 预设 key 变量一律不设（§4.5.4）；不跟随重定向；LISA 进程不设代理变量 |
+| 令牌被发往公网 | 预设 key 变量一律不设（§4.5.4）；不跟随重定向；代理变量只指向 T06 的出网代理，`NO_PROXY` 让守规矩的客户端直连回环基址；不理会它的客户端（LISA 016c44cf）把请求以绝对 URI 发到 7780，7780 把指向自身来源的请求当作网关请求处理（#403），其他回环目的地（含回环 `CONNECT`）一律拒绝，令牌不离开本机（§4.5.4，T11 §9 第 13 条） |
 | 借网关做 SSRF | 主机来自注册表、路径白名单、地址过滤与 DNS 重绑定防护（§4.6.6）；改注册表是 Ring 1 放宽，需人确认 |
 | 用 key 调非模型接口（文件、微调、账单） | 路径白名单（§4.6.4） |
 | 解析差异绕过模型白名单 | 拒绝重复键；Gemini 只认路径里的模型；`_auto` 改写后上游看到的就是网关校验过的值 |

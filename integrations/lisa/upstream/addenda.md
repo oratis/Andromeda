@@ -135,3 +135,30 @@ loosening only when every target is inside, never applying to Warden's own state
 or the task files, and keeping the taint and remote-origin floors. With it,
 Andromeda's seed could implement its "write and delete in the workspace: allow"
 row exactly instead of leaving workspace deletes asking.
+
+---
+
+## L12 · the proxy bootstrap honours `NO_PROXY` (draft, **not posted**)
+
+> Draft only (T11 §9 #13, coordinator 2026-12-13). Posting it on oratis/LISA
+> is an outward action that needs the user's own yes; it has not been posted.
+> (L11, path-scoped Warden rules, is drafted in #388.)
+
+Checked against v0.34.0 (016c44c).
+
+`src/proxy-bootstrap.ts` (`configureProxyFromEnv`, called first in `cli.ts`)
+installs a global undici `ProxyAgent` whenever `HTTPS_PROXY` or `HTTP_PROXY`
+is set, and that agent sends every `fetch` through the proxy: `NO_PROXY` is
+never read. `cli/pair.ts:95-98` already works around it for its loopback
+calls. A host that gives LISA a proxy for outbound traffic and a model
+endpoint on loopback (`ANTHROPIC_BASE_URL=http://127.0.0.1:…`) then sees the
+model calls, with their keys, arrive at the proxy in absolute form.
+
+Proposal: build the dispatcher with undici's `EnvHttpProxyAgent` (it reads
+`HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, lower-case forms included), or
+check `NO_PROXY` before routing a request through the `ProxyAgent`; keep the
+`Accept-Encoding: identity` workaround for both. Then `pair.ts` needs no
+special case, and a loopback model endpoint is reached directly.
+
+Andromeda serves such requests itself until then: its listener treats an
+absolute-form request to its own origin as an ordinary gateway request.

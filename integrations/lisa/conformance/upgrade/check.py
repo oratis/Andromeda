@@ -97,6 +97,15 @@ def main():
         failures.append(f"LISA no longer adds a tool named {name!r} outside its registry")
     for name in sorted(rows - tools - (UNREGISTERED & unregistered)):
         failures.append(f"tool-map.toml has a row for {name!r}, which LISA no longer has")
+    # T11 §9 #13 (way 1): LISA's model call with the proxy variables set
+    # arrives as the absolute-form line the gateway serves as its own.
+    proxy_call = json.loads((HERE / "lisa-proxy-call.json").read_text())
+    got = probe["proxy_call"]
+    want = {"lines": [proxy_call["line"]], "connect": proxy_call["connect"],
+            "proxy_authorization": proxy_call["proxy_authorization"]}
+    if got != want:
+        failures.append(f"LISA's model call with HTTPS_PROXY set arrives as {json.dumps(got)}, "
+                        f"lisa-proxy-call.json says {json.dumps(want)} (T11 §9 #13)")
     expected = json.loads((HERE / "bwrap.json").read_text())
     if args.update_snapshot:
         (HERE / "bwrap.json").write_text(json.dumps(probe["bwrap"], indent=2) + "\n")

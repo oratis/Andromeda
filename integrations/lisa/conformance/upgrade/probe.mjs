@@ -23,6 +23,7 @@
 // The scratch directory, and its real path where they differ, are written
 // as `<home>` and `<tmp>`; it is removed on exit.
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { readFileSync } from "node:fs";
@@ -180,6 +181,41 @@ async function probe() {
       taints: built.taintSource,
     };
   }
+  // T11 §9 #13 (way 1): a model call with the proxy variables set, through
+  // LISA's own bootstrap (lisa-proxy-call.json). One stand-in listener plays
+  // the gateway's shared 7780, the proxy URL and the base URL both on it, as
+  // deployed; it records what arrives and answers as the gateway would.
+  // Last: the bootstrap installs a process-wide dispatcher.
+  const { configureProxyFromEnv, proxyAwareFetch } = await load("dist/proxy-bootstrap.js");
+  const arrived = { lines: [], connect: false, proxyAuthorization: false };
+  const listener = http.createServer((req, res) => {
+    arrived.lines.push(`${req.method} ${req.url} HTTP/${req.httpVersion}`);
+    arrived.proxyAuthorization ||= "proxy-authorization" in req.headers;
+    res.setHeader("content-type", "application/json");
+    res.end("{}");
+  });
+  listener.on("connect", (_req, socket) => {
+    arrived.connect = true;
+    socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+  });
+  await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve));
+  const port = listener.address().port;
+  process.env.HTTPS_PROXY = `http://harness-probe:pw@127.0.0.1:${port}`;
+  process.env.HTTP_PROXY = process.env.HTTPS_PROXY;
+  process.env.NO_PROXY = "127.0.0.1,localhost,::1";
+  configureProxyFromEnv();
+  const answered = await proxyAwareFetch(`http://127.0.0.1:${port}/anthropic/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": "agw_probe" },
+    body: "{}",
+  });
+  await answered.text();
+  await new Promise((resolve) => listener.close(resolve));
+  const proxyCall = {
+    lines: arrived.lines.map((line) => line.replaceAll(String(port), "<port>")),
+    connect: arrived.connect,
+    proxy_authorization: arrived.proxyAuthorization,
+  };
   const result = {
     api_version: LISA_API_VERSION,
     api_header: LISA_API_VERSION_HEADER,
@@ -190,6 +226,7 @@ async function probe() {
     warden_names: wardenNames,
     warden_words: wardenWords,
     warden_seed: wardenSeed,
+    proxy_call: proxyCall,
   };
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 }
