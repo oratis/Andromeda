@@ -54,7 +54,7 @@
 | 会话 | `policy/40-templates.toml` 各模板的 `budget`（T02 §4.5 表 A） | 全部八个 | 不重置；会话结束即作废 | T02 判定；模型维度见下 |
 | 子代理 | 父会话剩余量的一半与父模板取小（T02 §4.5）。**仓库所有者决定（2026-12-05）：(b)**（[Q14](./README.md#7-需要你决定的问题)）：签发子信封时从父会话与父授权原子划拨，子会话关闭时退回未用部分 | 全部 | 同会话 | T02、T03 |
 | 授权 | `grant_set.<名称>.budget` 或已签发 Grant 的 `budget` | 全部 | 随授权过期 | T02 |
-| 日程的一次运行 | `schedules/<name>.toml` 的 `[budget]`（T04 §4.7） | `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros` | 每次运行 | 网关（T05 令牌预算） |
+| 日程的一次运行 | `schedules/<name>.toml` 的 `[budget]`（T04 §4.7） | `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros`；另有 `wall_seconds` | 每次运行 | 网关（T05 令牌预算）；`wall_seconds` 由调度器执行 |
 
 一次调用的批准绑定事项摘要。harness 以同一个 `call` 重试，通过复核并将放行结果落盘后消费该事项。`once` 范围仅覆盖本次调用。当事项允许且批准人选择 `session` 范围时，才将 `offered_grants` 签入会话信封。同一已放行调用的幂等重放返回原判定，用量只记一次。[T02 §4.12](./T02-policy.md) · [T03 §4.9.2](./T03-runtime-storage.md)
 
@@ -119,7 +119,8 @@ grants = ["workspace_rw", "system_read", "exec_gateway_only", "@egress", "@model
 budget = { uses = 1000, requests = 200, tokens_in = 4000000, tokens_out = 400000, wall_seconds = 1800, egress_bytes = 134217728 }
 ```
 
-日程的一次运行：
+日程的一次运行（`wall_seconds` 与会话预算里的同名维度含义不同：它是**这一次运行**的墙钟上限，1 到 14 400 秒，不是累计、不经网关计，0 或越界在加载时拒绝；
+到时由调度器经特权助手终止运行，取它与会话预算中较小的正值，T04 §4.7）：
 
 ```toml
 # harness/schedules/daily_digest.toml（节选）

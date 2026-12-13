@@ -1,0 +1,162 @@
+// T11 §6, T11-11: what an upgrade must keep compatible, read from an
+// installed LISA package. Prints JSON on stdout:
+//   {"api_version", "api_header", "sandbox": {mode, allowNetwork},
+//    "tools": [sorted registry names], "unregistered": [sorted names],
+//    "bwrap": {case: argv}, "warden_names": {"mcp": {name: category},
+//    "unknown": {name: category}}, "warden_words": {SET_NAME: [words]}}
+// usage: node probe.mjs <path to node_modules/@oratis/lisa>
+//
+// The sandbox settings are LISA's own: the environment is the deployed one
+// (integrations/lisa/src/launch.rs sets LISA_SANDBOX_MODE=workspace-write
+// and never sets LISA_SANDBOX_NETWORK), and the spec comes from LISA's
+// `defaultSandboxSpec`, so a changed default shows up in the snapshot.
+// The grep argv comes from LISA's grep tool itself. Warden's categories
+// for the names in warden-names.json come from LISA's own classifier: the
+// gate's port of its name reading (crates/andromeda-cli/src/gate/warden.rs)
+// is tested against the same file. The vocabularies the port copies are
+// read from LISA's classify.js as they are, for check.py to compare.
+//
+// Everything that would make the bwrap argv differ between hosts is fixed
+// here: a scratch home with LISA's protected `warden` directory, TMPDIR, a
+// stand-in `bwrap` on PATH (LISA wraps only when `bwrap --version` works;
+// in the image that is Andromeda's shim), and `process.platform` "linux".
+// The scratch directory, and its real path where they differ, are written
+// as `<home>` and `<tmp>`; it is removed on exit.
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const lisa = process.argv[2];
+if (!lisa) {
+  console.error("usage: node probe.mjs <path to node_modules/@oratis/lisa>");
+  process.exit(2);
+}
+const scratch = mkdtempSync(path.join(tmpdir(), "andromeda-lisa-probe-"));
+try {
+  await probe();
+} finally {
+  rmSync(scratch, { recursive: true, force: true });
+}
+
+async function probe() {
+  const home = path.join(scratch, "home");
+  const tmp = path.join(scratch, "tmp");
+  const stub = path.join(scratch, "bin");
+  for (const dir of [path.join(home, "warden"), tmp, stub]) mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(stub, "bwrap"), "#!/bin/sh\nexit 0\n");
+  chmodSync(path.join(stub, "bwrap"), 0o755);
+  process.env.HOME = home;
+  process.env.LISA_HOME = home;
+  process.env.TMPDIR = tmp;
+  process.env.PATH = `${stub}:${process.env.PATH}`;
+  // As launch.rs starts LISA: the mode named, the network variable never set
+  // (it is on launch.rs's NEVER list), the legacy switch not set either.
+  process.env.LISA_SANDBOX_MODE = "workspace-write";
+  delete process.env.LISA_SANDBOX_NETWORK;
+  delete process.env.LISA_SANDBOX;
+  Object.defineProperty(process, "platform", { value: "linux" });
+
+  const load = (file) => import(pathToFileURL(path.join(lisa, file)).href);
+  const { LISA_API_VERSION, LISA_API_VERSION_HEADER } = await load("dist/web/api-contract.generated.js");
+  const { buildToolRegistry } = await load("dist/tools/registry.js");
+  const { defaultSandboxSpec, wrapForSandbox, wrapArgvForSandbox } = await load("dist/sandbox/sandbox.js");
+  const { resolveSandboxMode } = await load("dist/sandbox/mode.js");
+  const { grepTool } = await load("dist/tools/grep.js");
+  const { createTaskTool } = await load("dist/tools/task.js");
+  const { classifyToolCall } = await load("dist/warden/classify.js");
+
+  // A renamed LISA_SANDBOX_MODE would leave new sessions unconfined (LISA
+  // would not call bwrap, so the shim would not see the call): stop here.
+  const mode = resolveSandboxMode();
+  if (mode !== "workspace-write") {
+    throw new Error(`LISA_SANDBOX_MODE=workspace-write resolves to ${JSON.stringify(mode)}`);
+  }
+  const tools = [...new Set(buildToolRegistry({ includeVoice: true }).map((tool) => tool.name))].sort();
+  // Tools LISA adds outside the registry (cli.ts): their names, from LISA.
+  const none = () => [];
+  const task = createTaskTool({
+    fullToolset: none,
+    readOnlyToolset: none,
+    cwd: "/workspace/repo",
+    signal: new AbortController().signal,
+    defaultModel: "probe",
+  });
+  const unregistered = [task.name].sort();
+
+  // The deployed spec, and the shapes the shim must still read or refuse.
+  const workspace = defaultSandboxSpec({ cwd: "/workspace/repo" });
+  // The grep tool's own argv, through the sandboxed shell's `exec` path
+  // (capabilities/sandboxed.ts: the spec with the call's cwd).
+  let grepCall;
+  await grepTool.execute(
+    { pattern: "TODO", path: "src" },
+    {
+      cwd: workspace.cwd,
+      signal: new AbortController().signal,
+      caps: {
+        fs: { resolvePath: (cwd, p) => path.posix.resolve(cwd, p) },
+        shell: {
+          exec: async (command, args, opts) => {
+            grepCall = { command, args, cwd: opts.cwd };
+            return { code: 1, stdout: "", stderr: "" };
+          },
+        },
+      },
+    },
+  );
+  if (!grepCall) throw new Error("LISA's grep tool ran no command through `shell.exec`");
+  const cases = {
+    chat_bash: await wrapForSandbox(workspace, "cargo test"),
+    grep: await wrapArgvForSandbox({ ...workspace, cwd: grepCall.cwd }, grepCall.command, grepCall.args),
+    read_only_bash: await wrapForSandbox({ ...workspace, mode: "read-only" }, "ls"),
+    // Not reachable while LISA_SANDBOX_NETWORK stays unset: the shim refuses it.
+    no_network_bash: await wrapForSandbox({ ...workspace, allowNetwork: false }, "ls"),
+  };
+  const placeholders = [
+    [realpathSync(home), "<home>"], [home, "<home>"],
+    [realpathSync(tmp), "<tmp>"], [tmp, "<tmp>"],
+  ];
+  const placed = (arg) => placeholders.reduce((text, [from, to]) => text.split(from).join(to), arg);
+  const bwrap = {};
+  for (const [name, wrapped] of Object.entries(cases)) {
+    const argv = [wrapped.command, ...wrapped.args].map(placed);
+    // A path and its real path that read the same now: one `--tmpfs` each.
+    const kept = [];
+    for (let i = 0; i < argv.length; i++) {
+      const pair = argv[i] === "--tmpfs" && kept.length >= 2 && kept[kept.length - 2] === "--tmpfs"
+        && kept[kept.length - 1] === argv[i + 1];
+      if (pair) { i++; continue; }
+      kept.push(argv[i]);
+    }
+    bwrap[name] = kept;
+  }
+  // An MCP tool with no annotations (the gate never sees them) and a tool
+  // the table does not list, each with an empty input.
+  const names = JSON.parse(readFileSync(new URL("warden-names.json", import.meta.url), "utf8"));
+  const classifyCtx = { workspaceRoot: "/workspace/repo", sandboxMode: "workspace-write" };
+  const category = (tool) => classifyToolCall(tool, {}, undefined, classifyCtx).category;
+  const wardenNames = { mcp: {}, unknown: {} };
+  for (const name of Object.keys(names.mcp)) wardenNames.mcp[name] = category(`mcp__server__${name}`);
+  for (const name of Object.keys(names.unknown)) wardenNames.unknown[name] = category(name);
+  // The `*_WORDS` sets the port copies, as LISA's built classify.js has them.
+  const classifyJs = readFileSync(path.join(lisa, "dist/warden/classify.js"), "utf8");
+  const wardenWords = {};
+  for (const name of ["CREDENTIAL_WORDS", "MEASURE_WORDS", "PURCHASE_WORDS", "DELETE_WORDS", "SEND_WORDS", "PUBLISH_WORDS"]) {
+    const set = classifyJs.match(new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)\\]\\)`));
+    if (!set) throw new Error(`classify.js no longer declares ${name} as a Set literal`);
+    wardenWords[name] = [...set[1].matchAll(/"([^"]*)"/g)].map((m) => m[1]).sort();
+  }
+  const result = {
+    api_version: LISA_API_VERSION,
+    api_header: LISA_API_VERSION_HEADER,
+    sandbox: { mode: workspace.mode, allowNetwork: workspace.allowNetwork },
+    tools,
+    unregistered,
+    bwrap,
+    warden_names: wardenNames,
+    warden_words: wardenWords,
+  };
+  process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+}
