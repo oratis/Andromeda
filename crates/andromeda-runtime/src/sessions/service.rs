@@ -2619,7 +2619,7 @@ impl SessionService {
                 .reasons
                 .iter()
                 .any(|r| r.code == ReasonCode::Approved.as_str());
-        let details = Self::call_details(&snap.rules, state, &req, &ectx, &verdict);
+        let details = Self::call_details(state, &verdict);
         // T01: only an `Ask` names an approval; the one an approved call
         // used goes to its audit record.
         let (verdict, approval) = self
@@ -2745,36 +2745,18 @@ impl SessionService {
     }
 
     /// The kernel's account a person reads for an `Ask` (F04 §5.1
-    /// `details`). Whether approving confirms `once_per_session` grants is
-    /// what T02 would add to the session's confirmed set once this exact
-    /// approval is used.
-    fn call_details(
-        rules: &andromeda_policy::RuleSet,
-        state: &SessionState,
-        req: &CallRequest,
-        ectx: &EvalContext<'_>,
-        verdict: &Verdict,
-    ) -> Option<CallDetails> {
-        let (Effect::Ask, Some((_, digest))) = (verdict.effect, &verdict.approval) else {
+    /// `details`). What approving confirms for the session is not here:
+    /// it is `ApprovalRequest.confirms`, T02's own keys (F04 §3.3).
+    fn call_details(state: &SessionState, verdict: &Verdict) -> Option<CallDetails> {
+        if verdict.effect != Effect::Ask || verdict.approval.is_none() {
             return None;
-        };
-        let approved = ApprovalFacts {
-            id: andromeda_core::ApprovalId::new(),
-            digest: digest.clone(),
-            status: ApprovalStatus::Approved,
-        };
-        let mut then = *ectx;
-        then.approval = Some(&approved);
-        let confirms_session_grants = !evaluate(rules, &state.envelope, req, &then)
-            .newly_confirmed
-            .is_empty();
+        }
         Some(CallDetails {
             reasons: verdict.reasons.clone(),
             taint_sources: state.taint.sources().to_vec(),
             taint_dropped: state.taint.dropped(),
             session_origin: state.envelope.origin.clone(),
             envelope_mode: state.envelope.mode,
-            confirms_session_grants,
         })
     }
 

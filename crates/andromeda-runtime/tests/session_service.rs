@@ -4182,10 +4182,10 @@ async fn a_corrupt_closed_session_taints_its_link_and_keeps_the_lineage() {
 
 /// T04-10 part 2b (F04 §5.1 `details`): an asked call carries the kernel's
 /// account, typed: T02's reasons with their texts, the session's taint
-/// sources, its origin and its envelope's mode. Approving confirms the
-/// session's `once_per_session` grants exactly when T02 would add them to
-/// the confirmed set once this approval is used: egress under a personal
-/// posture's template, never a call no such grant covers.
+/// sources, its origin and its envelope's mode. What approving confirms
+/// for the session is T02's list of keys (`confirms`, F04 §3.3), not a
+/// flag: the github.com egress key under a personal posture's template,
+/// nothing for a call no `once_per_session` grant or rule covers.
 #[tokio::test]
 async fn an_asked_call_carries_the_kernels_account() {
     // Disposable: the egress grant asks `always`.
@@ -4212,12 +4212,13 @@ async fn an_asked_call_carries_the_kernels_account() {
         .await
         .unwrap();
     assert_eq!(asked.effect, Effect::Ask);
-    let details = k.approvals.asked.lock().unwrap()[0].1.details.clone();
+    let sent = k.approvals.asked.lock().unwrap()[0].1.clone();
+    let details = sent.details;
     assert_eq!(details.reasons, asked.reasons);
     assert_eq!(details.taint_sources.len(), 1);
     assert_eq!(details.taint_sources[0].reference, "https://a.test/");
     assert_eq!(details.session_origin, SessionOrigin::Interactive);
-    assert!(!details.confirms_session_grants);
+    assert_eq!(sent.confirms, Vec::<String>::new());
     k.stop().await;
 
     // Personal: the template's egress grants (github.com is one) confirm
@@ -4239,8 +4240,14 @@ async fn an_asked_call_carries_the_kernels_account() {
         .await
         .unwrap();
     assert_eq!(asked.effect, Effect::Ask, "{:?}", asked.reasons);
-    let details = k.approvals.asked.lock().unwrap()[0].1.details.clone();
-    assert!(details.confirms_session_grants, "{details:?}");
+    let sent = k.approvals.asked.lock().unwrap()[0].1.clone();
+    let details = sent.details;
+    assert_eq!(sent.confirms.len(), 1, "{:?}", sent.confirms);
+    assert!(
+        sent.confirms[0].starts_with("host github.com:443 (grant "),
+        "{:?}",
+        sent.confirms
+    );
     assert_eq!(
         details.envelope_mode,
         andromeda_core::PermissionMode::AskMutating

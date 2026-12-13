@@ -644,7 +644,8 @@ impl ApprovalBroker {
   会话服务把 `Refused` 变成带该原因码的拒绝判定（不再是 503），不点名事项。
 - **第二部分**：`/v2/approvals` 的四个端点（列表与详情的长轮询、各主体的可见范围、决定与撤销）、F04 §6.2.2 的来源检查、`details` 的完整内容（判定原因文本、污点来源）、
   变更类事项（随 T08-7）、把关闭会话的钩子与 `maintain` 的定时过期接进 `andromedad`。
-  评审 #238 记下留给第二部分的：`cancel` 带主体、broker 自己读停止标志、按会话隔离可见性的测试随 #287 完成；两种取消原因、停机期间关闭的会话的补取消、`taint_kinds` 与内核渲染的摘要、`confirms_session_grants` 随第二部分 b 完成；文件同步移出异步运行时仍待做。
+  评审 #238 记下留给第二部分的：`cancel` 带主体、broker 自己读停止标志、按会话隔离可见性的测试随 #287 完成；两种取消原因、停机期间关闭的会话的补取消、`taint_kinds` 与内核渲染的摘要随第二部分 b 完成；文件同步移出异步运行时仍待做。
+  第二部分 b 原有布尔量 `confirms_session_grants`，已由 #254 的列表取代（不再输出）。
   `details.confirms_for_session`（F04 §3.3）已随 #254 做好：取自 `ApprovalRequest.confirms`，即 T02 §9 第 12 条的确认键经 `ConfirmKey::describe` 写成的文字，
   没有时为空数组（`the_item_names_what_it_confirms_for_the_session`）。
   测试：[`tests/approvals.rs`](../../../crates/andromeda-daemon/tests/approvals.rs)。

@@ -132,9 +132,6 @@ pub struct CallDetails {
     pub taint_dropped: u64,
     pub session_origin: andromeda_core::SessionOrigin,
     pub envelope_mode: andromeda_core::PermissionMode,
-    /// Approving also confirms the `once_per_session` grants that asked, for
-    /// the rest of the session (F04 §3.3).
-    pub confirms_session_grants: bool,
 }
 
 /// A boxed future, for the async methods of the ports.

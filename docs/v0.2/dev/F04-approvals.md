@@ -271,7 +271,7 @@ andromeda: 已阻断 bash —— 待确认事项 0b6f2c1e 被操作员拒绝。�
     "reasons": [{"code":"needs_confirmation","message":"出网目标 github.com:443 不在白名单内"}],
     "taint_sources": [{"kind":"web","reference":"https://example.com/post","call":"…","at":"2026-12-03T15:01:12Z"}],
     "taint_dropped": 0,
-    "session_origin": {"origin":"interactive"}, "envelope_mode": "auto", "confirms_session_grants": false, "confirms_for_session": [],
+    "session_origin": {"origin":"interactive"}, "envelope_mode": "auto", "confirms_for_session": [],
     "ask_stats": {"window_seconds": 3600, "asked": 3, "denied": 1}},
   "challenge": null
 }}

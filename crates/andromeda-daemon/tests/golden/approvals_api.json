@@ -68,8 +68,9 @@
           "denied": 0,
           "window_seconds": 3600
         },
-        "confirms_for_session": [],
-        "confirms_session_grants": true,
+        "confirms_for_session": [
+          "host github.com:443 (grant 7979a783)"
+        ],
         "envelope_mode": "auto",
         "reasons": [
           {
@@ -220,8 +221,9 @@
           "denied": 0,
           "window_seconds": 3600
         },
-        "confirms_for_session": [],
-        "confirms_session_grants": true,
+        "confirms_for_session": [
+          "host github.com:443 (grant 7979a783)"
+        ],
         "envelope_mode": "auto",
         "reasons": [
           {

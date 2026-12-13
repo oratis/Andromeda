@@ -1131,7 +1131,6 @@ impl CallDetailsJson {
             taint_dropped: self.taint_dropped,
             session_origin: self.session_origin,
             envelope_mode: self.envelope_mode,
-            confirms_session_grants: false,
         }
     }
 }
@@ -1149,8 +1148,8 @@ fn taint(tainted: bool) -> serde_json::Value {
 }
 
 /// T04-10 part 2b (F04 §5.1, §7): an item's `details` is the kernel's
-/// account (reasons with their texts, taint sources, origin, mode, whether
-/// approving confirms session grants, the session's recent asks), and
+/// account (reasons with their texts, taint sources, origin, mode, what
+/// approving confirms for the session, the session's recent asks), and
 /// `approval.requested` says what was asked in the kernel's words, with
 /// the kinds of taint, never the harness's summary.
 #[tokio::test]
@@ -1179,7 +1178,8 @@ async fn an_item_carries_the_kernels_account() {
     );
     assert_eq!(d["session_origin"], json!({"origin": "interactive"}));
     assert_eq!(d["envelope_mode"], "auto");
-    assert_eq!(d["confirms_session_grants"], false);
+    assert_eq!(d["confirms_for_session"], json!([]));
+    assert!(d.get("confirms_session_grants").is_none(), "{d}");
     assert_eq!(
         d["ask_stats"],
         json!({"window_seconds": 3600, "asked": 1, "denied": 0})

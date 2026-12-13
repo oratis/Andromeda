@@ -2273,7 +2273,6 @@ fn approval_request(
             taint_dropped: 0,
             session_origin: andromeda_core::SessionOrigin::Interactive,
             envelope_mode: andromeda_core::PermissionMode::Auto,
-            confirms_session_grants: false,
         },
     }
 }

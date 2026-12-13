@@ -640,7 +640,8 @@ pub enum SessionError {
 
 - **端口**：`SessionService::start` 的协作者合成 `Ports { issuer, approvals, ctx }`。`ApprovalPort` 为异步的 `request(ApprovalRequest) -> Requested`（`Asked(id)`，或 `Refused{code, message}`：确认代理不问而直接拒绝，会话服务把它变成带该原因码的拒绝判定，T04-10）、`view(id) -> Option<ApprovalFacts>`、
   `consume(id)`（幂等，异步：broker 持写锁）、`session_closed(id)`（T04-10 第二部分 b：关闭落盘后调用，取消会话的事项；必需方法，没有默认实现）；`ApprovalRequest` 带 `session`、`call`、`summary`、T02 `ApprovalSubject` 与摘要、`risk`、`tainted`、`ttl_seconds`（`[sessions] call_approval_ttl_seconds`），
-  以及内核的说明 `CallDetails`（原因及文本、保留的污点来源与 `taint_dropped`、会话来源、信封模式、`confirms_session_grants`；F04 §5.1）。
+  `confirms`（批准后本会话不再询问的 T02 确认键，经 `ConfirmKey::describe` 写成文字，即 F04 §3.3 的 `details.confirms_for_session`；只会再询问时为空），
+  以及内核的说明 `CallDetails`（原因及文本、保留的污点来源与 `taint_dropped`、会话来源、信封模式；F04 §5.1）。
 - **`authorize`**（§4.9.2）：只接受 harness；`summary` ≤ 200 字符、`input_digest` 为 64 位小写十六进制，否则 400。`request_digest` 按 §4.3.2 计算。
   ① 同一 `call` 已放行且摘要相同返回存下的 `Decision`（不写、不计费），摘要不同 409；上次为 `Ask` 时取其批准的现状。④ `evaluate` 的上下文全部来自内核：
   调用计数加账本用量、已确认的授权、污点、当前代际与姿态；T08 的变更事实与 T06 的程序解析尚未接入，所以 `HarnessChange` 按分类不符拒绝、裸程序名不解析（fail closed）。
