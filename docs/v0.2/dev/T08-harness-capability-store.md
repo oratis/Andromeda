@@ -420,8 +420,14 @@ $ANDROMEDA_HOME/
 }
 ```
 
-**摘要**：对 `{base_generation, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 取 sha256。
+**摘要**：对 `{base_generation, proposer, operations, classification}` 的规范化 JSON（键排序、无空白）取 sha256；`operations` 按提案的顺序（域与路径排序），
+put 取 `{op,domain,path,mode,sha256}`，delete 只取 `{op,domain,path}`；标题、理由、会话与大小不在内。
 待确认事项绑定的就是它；人批准的是这个摘要对应的内容，之后内容变一个字节摘要就不同。
+唯一的实现是 `andromeda_harness::change::change_digest`（`Proposal::content_digest` 调用它）；客户端拿到上面的变更记录（或变更事项的 `details`）时，
+读成 `andromeda_harness::change::DigestInput`（其余字段忽略）再调 `.digest()`，就得到与内核相同的摘要，可在批准前核对（发布第 35 项，Track C 的 `approvals approve`）。
+记录里摘要需要的字段都已给出：每个 put（文本文件也一样）的 `mode` 与 `sha256`、`proposer`、与 `ChangeClassification` 的 serde 形式相同的 `classification`。
+测试向量（另行计算）在 [`tests/golden/change_digest.json`](../../../crates/andromeda-harness/tests/golden/change_digest.json)，
+守护进程侧的 `the_digest_is_computed_from_what_is_served` 从 `GET /v2/changes/{id}` 与事项详情算出同一摘要。
 
 **现状（T08-7 第二部分 a）**：生产中挂上了，经端点表（[`change_routes.rs`](../../../crates/andromeda-daemon/src/change_routes.rs)，测试在 [`tests/change_routes.rs`](../../../crates/andromeda-daemon/tests/change_routes.rs)）。
 请求体超过 `[limits] change_body_bytes`（8 MiB）时在中间件里 400（`body_too_large`）；其余限制是 T08-5 `propose` 的，按 00 §4.4 回答：路径、模式、数量、大小、标题与理由的长度、重复路径为 422 `invalid_change`（`details.reason` 给出 T08 的码，如 `path_invalid`），
@@ -570,7 +576,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   - **方向**：Ring 1 的变更先记为 `loosen`，其余为 `neutral`。T02 规定无法证明没有变宽的按放宽处理；在 V12（T08-6）用 T02 的比较器给出真正的方向之前，删除规则文件或回滚到一次收紧之前，都不会以 `neutral` 不问人就放行。V12 会替换这个值。
   - 其余字段（新增出网、密钥引用、软件包）由 T08-6 的 V8–V12 补全。
   - 最后用 T01-10 的 `ChangeClassification::validate` 核对。
-- **摘要**：对 `{base_generation, proposer, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 取 sha256。T08-6 改动归类后调用 `seal()` 重新计算。标题与理由不在摘要里。应用时（T08-8）重新计算并与批准所绑定的摘要比较。
+- **摘要**：对 `{base_generation, proposer, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 取 sha256，delete 只取 `{op,domain,path}`（`change_digest`，§4.5）。T08-6 改动归类后调用 `seal()` 重新计算。标题与理由不在摘要里。应用时（T08-8）重新计算并与批准所绑定的摘要比较。
 - **暂存的内容**：提出时就存进对象库。等待批准超过清理宽限期的变更，由 T08-7 把仍有效的变更的摘要作为根传给 `prune`（§4.10 的 T08-15），否则内容会在批准前被回收。待定变更的数量上限（§4.12，64 个）同样由 T08-7 执行。
 - **线上格式**：请求与提案见 [`tests/golden/change_request.json`](../../../crates/andromeda-harness/tests/golden/change_request.json) 与 [`tests/golden/proposal.json`](../../../crates/andromeda-harness/tests/golden/proposal.json)；每一层（包括每个操作内部）都拒绝未知字段。
 - **`rollback_to`**：对两代覆盖涉及的每个路径，比较当前代际与目标代际的生效内容。生效内容取覆盖，否则取出厂层的文件；LISA 域没有出厂内容。两者不同就生成一个 put（目标的内容，出厂文件的权限归一为 0644 或 0755）或一个 delete。生成的操作照常归类，所以放宽照样要确认。没有可改的内容时拒绝。出厂层里读不出的文件或符号链接是错误，不当作"不存在"去生成删除。
