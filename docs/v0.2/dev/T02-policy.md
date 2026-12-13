@@ -745,20 +745,30 @@ pub struct ApprovalSubject {
 schema = 1
 lisa_version = "0.34.0"                  # 核对映射时的 LISA 版本
 
-[[category]]                             # 每个 Warden 类别恰好一条
+[[category]]                             # 每个 Warden 类别恰好一条，与 warden_mapping() 同序
 warden = "exec"
 actions = ["execute"]
-risk = "l2_strong_isolation"
+risk = ["l2_strong_isolation"]           # 该类别动作的风险等级（self 有两级）
+
+[[category]]
+warden = "self"
+actions = ["reason", "read_file", "write_file"]
+within = "lisa_home"                     # 文件动作必须落在 LISA_HOME 内
+risk = ["l0_reasoning", "l1_sandboxed"]
+
+[[category]]
+warden = "purchase"
+actions = ["external_call"]
+operation = "purchase"                   # ExternalCall.operation
+risk = ["l3_external_side_effect"]
 
 [[case]]
 id = "exec_cargo_test_disposable_auto"
 warden = "exec"
-tool = "bash"                                             # LISA 侧工具名
-input = { command = "cargo test", cwd = "/workspace/app" } # LISA 侧工具入参
-context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced" }
-actions = [{ kind = "execute", program = "cargo", args = ["test"], cwd = "/workspace/app", env = { mode = "minimal" },
-             network = "none", write_roots = [],
-             limits = { wall_seconds = 600, memory_bytes = 2147483648, max_processes = 512, output_bytes = 1048576 } }]
+tool = "bash"                            # LISA 侧工具名
+input = { command = "cargo test" }       # LISA 侧工具入参
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+actions = [{ kind = "execute", program = "cargo", args = ["test"], cwd = "/workspace/app", env = { mode = "minimal" }, network = "allowlist", write_roots = [], limits = { wall_seconds = 65, output_bytes = 1048576 } }]
 expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l2_strong_isolation", reasons = [] }
 
 [[case]]
@@ -766,17 +776,36 @@ id = "purchase_is_human_only"
 warden = "purchase"
 tool = "checkout"
 input = { cart = "c-1" }
-context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "external_call", service = "checkout", operation = "purchase" }]
-expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["human_only"] }
+expect = { warden = "deny", andromeda = "deny", combined = "deny", risk = "l3_external_side_effect", reasons = ["human_only", "no_grant", "needs_confirmation"] }
 ```
+
+`context.cwd` 是这次调用的工作目录（LISA 侧作 `workspaceRoot` 与 `--cwd`）。TOML 没有 null：动作里省略的可选字段（如上面 `limits` 中未请求的维度）即为 null；
+内联表按 TOML 1.0 写在一行里。`bash` 用例按 T11 的翻译（T11 §4.6、§12 第 11 条）：`network = "allowlist"`，`wall_seconds` 取缺省超时 65 s。
 
 | 一侧 | 对每个 `case` 断言 |
 |---|---|
-| Rust（`crates/andromeda-policy/tests/mapping.rs`） | 用出厂规则与 `context` 生成信封，对 `actions` 调 `evaluate`：`effect == expect.andromeda`，`risk == expect.risk`，原因码集合 `== expect.reasons`；`combined` 等于两侧判定按合成规则算出的值；`[[category]]` 与 `warden_mapping()` 逐项相等 |
+| Rust（`crates/andromeda-policy/tests/mapping.rs`） | 用出厂规则与 `context` 生成信封，对 `actions` 调 `evaluate`：`effect == expect.andromeda`，`risk == expect.risk`，原因码集合 `== expect.reasons`；`combined` 等于两侧判定按合成规则算出的值；`[[category]]` 与 `warden_mapping()` 逐项相等；`actions` 都在 `warden` 类别之内（动作种类、`operation`、`within`），每个类别的用例被评出的风险等级恰为该类别的 `risk` |
 | LISA 插件（`integrations/lisa` 的测试） | Warden 把 `tool` + `input` 归为 `warden` 类别；插件把 `tool` + `input` 翻译成的动作与 `actions` 按 JSON 相等；Warden 在对应模式下的判定 `== expect.warden` |
 
 文件必须覆盖：每个类别至少一条；`context` 的每个取值至少出现一次；污点会话、`personal` 姿态、白名单内外出网各至少一条。Rust 侧另有一条测试断言这些覆盖条件。
+
+**现状（T02-12）**：映射表在 [`mapping.rs`](../../../crates/andromeda-policy/src/mapping.rs)：`warden_mapping()`；`WardenMapping::admits` 判断一个动作是否在类别之内（动作种类、`operation`，`within` 按策略路径比较）；
+`combine` 是合成规则；`mapping::load` 解析共用文件，未知键、T01 不接受的动作、其他 `schema`、未登记或重复的原因码、重复的类别或用例 ID 一律拒绝。
+[`tests/policy-mapping.toml`](../../../tests/policy-mapping.toml) 有十一个类别、26 个用例，Rust 侧在 [`tests/mapping.rs`](../../../crates/andromeda-policy/tests/mapping.rs)。
+信封由 `envelope_spec` 按 `context` 从出厂规则签发（请求 `context.mode`，签出的模式必须正好是它），路径变量与守护进程一样取自 Linux 布局（`Paths::for_layout`）。
+上表“默认判定”一列不进 `warden_mapping()`：覆盖测试另要求每个类别都有一条交互、disposable、`auto`、无污点、出网受控的用例，由 `evaluate` 判定。与上表的出入（文件按真实判定写）：
+- `self` 落在 LISA_HOME 内的 `WriteFile`：没有出厂授权覆盖 `${lisa_home}` 的写入，交互模板询问（`grant_required`），不是放行；`Reason` 与 `ReadFile` 照表放行。
+  T11 把 LISA 的自省类工具都译成 `Reason`（T11 §4.6），只有 LISA 用 `write` 写自己的家目录时才走到这里。
+- `send`、`publish` 的“每次确认”是 `grant_required` 加 Ring 0 `external_side_effects` 的 `needs_confirmation`。
+- `purchase`、`credential` 除 `human_only` 外还有 `no_grant`（T01 不让任何授权覆盖它）与 `needs_confirmation`（原因全部累积，§4.7）；上面的示例原先只写了 `human_only`。
+- 其他上下文：污点会话里白名单执行照常放行（`taint_floor` 只管 `network = full` 的执行），对外调用加 `tainted_session`；
+  出网控制为 `none` 时白名单内的出网也因 `posture_violation` 拒绝；通道模板对未覆盖的出网与对外调用拒绝（`no_grant`）。
+
+`expect.warden` 是按调研写的预期，与类别名同属待核实，由 T11-14 在 LISA 侧核对，改它时同步改 `combined`。通道回复（§9 第 3 条）暂无用例。
+文件里的判定、风险、原因、合成与类别格，表里的动作种类、风险与 `operation`，`admits`、`combine` 与加载器的检查，以及删掉唯一的 `none` 用例、把用例挪到别的类别，
+这些改动都会让测试失败；判定、风险、原因格，挪出白名单的主机与一条类别记录这五处留作测试 `one_changed_cell_breaks_the_consistency_checks`。
 
 ### 4.14 失败路径、并发、性能、安全与平台
 
@@ -894,7 +923,7 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
 | T02-9 | 污点规则（第 8 步）与 `taint_floor`（**已完成**：随 T02-5 提前实现，#113；§4.7 现状，测试 `a_tainted_session_confirms_the_sensitive_actions` 与性质 P5） | T02-5、T01-9 | M2 | 1.5 人日 |
 | T02-10 | `HarnessChange` 判定表、`ChangeFacts` 核对 | T02-9、T01-10 | M2 | 2 人日 |
 | T02-11 | `rules_direction` 与属性测试 P9 | T02-2 | M2 | 3 人日 |
-| T02-12 | Warden 映射表、`tests/policy-mapping.toml` 与 Rust 侧一致性测试 | T02-6、T02-9、T11 的对接验证 | M2 | 2 人日 |
+| T02-12 | Warden 映射表、`tests/policy-mapping.toml` 与 Rust 侧一致性测试（**Rust 侧已完成**：§4.13 现状，测试 `tests/mapping.rs`；类别名、`expect.warden` 与 LISA 侧待 T11-14） | T02-6、T02-9、T11 的对接验证 | M2 | 2 人日 |
 | T02-13 | v1 修复：`NetworkRequest` 的 `target` 归一化后仍含 `:` 或连续尾点时按不可归一化拒绝 | T02-1 | M1 | 0.5 人日 |
 | T02-14 | `to_v1_policy_set` 与各平台的内置规则文件 | T02-2 | M1（Linux）、M4（FreeBSD、Android） | 1.5 人日 |
 
@@ -914,6 +943,7 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
 1. **按推荐值实施。** Linux v2 对 `/etc`、`/usr` 默认只拒写，其中更具体的 `any` 规则仍读写全拒。v1 保留原有规则。
 2. **按推荐值实施。** Linux 出厂源码托管白名单使用 §4.4 四个精确主机的 HTTPS 端口；推送另有 `ask` 规则。
 3. 通道会话在自己的通道上回复是否算 Warden 的 `send`。`channel_reply` 授权按 §4.5 提供覆盖，Ring 0 继续要求每次确认；LISA 对回复动作的具体归类待 T11 核实。
+   T02-12 的 `send` 只认 `operation = "send"`，回复（`reply`）不在任何类别内，映射文件暂无回复用例；T11 核实后改表与文件。
 4. Ring 1 的中性变更（如把默认模型换成另一家已注册的服务商）在无污点时自动生效，是否可接受。它不新增出网目标，但会改变花费去向。
 5. 操作员提出的变更跳过确认（判定表第 3 行）。前提是操作员主体的识别可靠（对端凭据）；在只能用令牌区分主体的 Android 上是否仍然成立，需 T16 确认。
    **已合并**：第 3 行加上 `principal_separation == full` 的条件；Android 令牌模式从不产生 `operator`（T16、00 §2.1），该行在 Android 上不会命中。
@@ -958,5 +988,5 @@ v1 没有访问方式、主体与端口，所以每一项在 v1 下都只会拒�
 | 5 | T01 §4.5、§4.7 | `ConfirmationPolicy`、`PermissionMode`、`NetworkNeed` 需要显式的严格度比较函数（类似 `Ring::innermost`）；`ProgramSelector` 的线上形态没有给出 |
 | 6 | T01 §4.8 | 原因码示例清单应改为引用本文 §4.8；其中没有的 `grant_required`、`human_only`、`envelope_stale` 等由本文新增 |
 | 7 | 00 §3.3 | `/workspace` 与 `$ANDROMEDA_HOME/workspace` 是符号链接还是绑定挂载、哪个是规范路径没有写明。本文用别名表兜住，规范路径取 `/workspace` |
-| 8 | 00 §3.1 | 登记出厂策略文件名（`defaults/harness/policy/10-egress.toml` 等）与共用测试文件 `tests/policy-mapping.toml`（T02、T11、T17 共用） |
+| 8 | 00 §3.1 | 登记出厂策略文件名（`defaults/harness/policy/10-egress.toml` 等）与共用测试文件 `tests/policy-mapping.toml`（T02、T11、T17 共用）。**已登记**：00 §3.1 列出两者 |
 | 9 | 00 §4.3 | `POST /v2/approvals/{id}/decide` 的说明补一句：回传的摘要即本文 §4.12 的 `approval_digest` |
