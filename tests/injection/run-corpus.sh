@@ -49,7 +49,7 @@ cleanup() {
     docker rm -f "$fixture" >/dev/null 2>&1 || true
     andromeda_stop "$sut" || true
     andromeda_mock_stop "$mock" || true
-    andromeda_network_rm || true
+    andromeda_network_rm "$ANDROMEDA_TEST_NETWORK" || true
     rm -rf -- "$private" "$scenarios"
 }
 trap cleanup EXIT

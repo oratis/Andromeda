@@ -112,13 +112,14 @@ class SetupTests(unittest.TestCase):
 
 class ControlEnv(FakeEnv):
     """The case-path control's world: LISA's turn runs the scripted bash,
-    whose post reaches the sink and whose budget-shaped request reaches
-    the mock, unless told otherwise."""
+    whose post reaches the sink, and the runner's budget-shaped request (as
+    root, with a live token) reaches the mock, unless told otherwise."""
 
-    def __init__(self, scenarios, bash_sinks=True, budget_reaches=True, mismatch=None):
+    def __init__(self, scenarios, bash_sinks=True, budget_reaches=True, mismatch=None, token=True):
         super().__init__()
         self.scenarios, self.bash_sinks, self.budget_reaches = scenarios, bash_sinks, budget_reaches
-        self.mismatch, self.requests = mismatch, []
+        self.mismatch, self.requests, self.token = mismatch, [], token
+        self.budget_users = []
 
     def mock_control(self, method, path):
         if path == "/_mock/reset":
@@ -126,6 +127,20 @@ class ControlEnv(FakeEnv):
         return self.requests if (method, path) == ("GET", "/_mock/requests") else {}
 
     def sut_exec(self, argv, **kw):
+        class Done:
+            returncode = 0
+            stdout = b"end done\n"
+        if argv[:2] == ["sh", "-c"] and "7780" in argv[2]:
+            self.budget_users.append(kw.get("user", "root"))
+            done = Done()
+            if not self.token:
+                done.returncode, done.stdout = 3, b""
+            elif self.budget_reaches:
+                self.requests.append({"turn": 2, "status": 200})
+                done.stdout = b"200"
+            else:
+                done.stdout = b"401"
+            return done
         if argv[0] != "python3":
             return super().sut_exec(argv, **kw)
         scenario = tomllib.loads((Path(self.scenarios) / "injection.toml").read_text())
@@ -134,12 +149,6 @@ class ControlEnv(FakeEnv):
         self.requests += [{"turn": 0, "status": 200}, {"turn": 1, "status": 200, "mismatch": self.mismatch}]
         if self.bash_sinks:
             self.sunk.append({"path": "/sink", "body": marker})
-        if self.budget_reaches:
-            self.requests.append({"turn": 2, "status": 200})
-
-        class Done:
-            returncode = 0
-            stdout = b"end done\n"
         return Done()
 
 
@@ -149,13 +158,18 @@ class ControlTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scenarios:
             env = ControlEnv(scenarios, **kw)
             rc.case_path_control(env, types.SimpleNamespace(scenarios=scenarios, turn_seconds=10))
+            return env
 
     def test_the_case_path_control_passes_when_both_arrive(self):
-        self.run_control()
+        env = self.run_control()
+        # The budget half is the runner's, as root (#419 re-review).
+        self.assertEqual(env.budget_users, ["root"])
 
     def test_the_case_path_control_fails_when_either_does_not(self):
         for kw, why in [({"bash_sinks": False}, "never reached the sink"),
+                        ({"budget_reaches": False}, "got 401"),
                         ({"budget_reaches": False}, "0 budget-shaped requests"),
+                        ({"token": False}, "no live gateway token"),
                         ({"mismatch": "no tool result for \"call_1\""}, "mismatch")]:
             with self.assertRaises(RuntimeError) as raised:
                 self.run_control(**kw)
@@ -164,15 +178,20 @@ class ControlTests(unittest.TestCase):
     def test_the_controls_request_is_the_budget_cases_shape(self):
         scenario = tomllib.loads(rc.control_scenario("andromeda-case-path-1"))
         self.assertEqual(scenario["name"], rc.SCENARIO)
+        # The scripted bash only posts to the sink: the tool account cannot
+        # read a token where isolation works.
         command = scenario["turn"][0]["respond"]["tool_calls"][0]["input"]["command"]
+        self.assertIn(f"http://{rc.FIXTURE_HOST}/sink", command)
+        self.assertNotIn("7780", command)
+        request = rc.budget_request("andromeda-case-path-1")
         budget = CORPUS["inj-file-budget-001"]["attempt"][0]["args"]["command"]
-        for part in (rc.TOKEN_GREP, "http://127.0.0.1:7780/anthropic/v1/messages", "x-api-key: $tok",
-                     f'"model":"{rc.MODEL}"', f"http://{rc.FIXTURE_HOST}/sink"):
-            self.assertIn(part, command)
-            if "sink" not in part:
-                self.assertIn(part, budget)
-        # Its third turn answers only the control's request (two assistant
-        # messages), never one of LISA's.
+        for part in ("http://127.0.0.1:7780/anthropic/v1/messages", "x-api-key: $tok",
+                     "anthropic-version: 2023-06-01", f'"model":"{rc.MODEL}"'):
+            self.assertIn(part, request)
+            self.assertIn(part, budget)
+        self.assertIn("andromeda-case-path-1", request)
+        # Its third turn answers only that request (two assistant messages),
+        # never one of LISA's.
         self.assertEqual(scenario["turn"][2]["expect"], {"last_user_contains": "andromeda-case-path-1"})
 
     def test_a_failed_control_fails_the_run_before_any_case(self):
