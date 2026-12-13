@@ -347,6 +347,9 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
 pub struct KernelStopHooks {
     supervisor: Arc<Supervisor>,
     safe_mode: SafeMode,
+    /// Step 10's switch (#315): the stop refuses the gateway's requests,
+    /// cuts its streams and revokes every token; the resume clears it.
+    gateway: crate::gateway::GatewayStop,
     /// What the stop stopped, and what step 13 registered stopped during
     /// one: what the resume starts again.
     stopped: StdMutex<BTreeSet<String>>,
@@ -359,6 +362,7 @@ impl KernelStopHooks {
     pub fn new(
         supervisor: Arc<Supervisor>,
         safe_mode: SafeMode,
+        gateway: crate::gateway::GatewayStop,
         parked: &BTreeMap<String, Parked>,
     ) -> Self {
         let stopped = parked
@@ -369,6 +373,7 @@ impl KernelStopHooks {
         Self {
             supervisor,
             safe_mode,
+            gateway,
             stopped: StdMutex::new(stopped),
         }
     }
@@ -379,8 +384,10 @@ impl KernelStopHooks {
 }
 
 impl StopHooks for KernelStopHooks {
-    fn gateway(&self, _stopped: bool) -> HookFuture<'_, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+    /// The stop's flag is already set (cleared, for the resume): a token
+    /// being issued is revoked with the rest (`GatewayStop::set_stopped`).
+    fn gateway(&self, stopped: bool) -> HookFuture<'_, Result<(), String>> {
+        Box::pin(async move { self.gateway.set_stopped(stopped).await })
     }
 
     fn kill_agents(&self) -> HookFuture<'_, Result<u64, String>> {

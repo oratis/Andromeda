@@ -21,7 +21,7 @@ mod value;
 pub use backend::SecretBackend;
 pub(crate) use file::atomic_write;
 pub use file::{FileBackend, RecoveryReport};
-pub use import::{ImportReport, import_dir};
+pub use import::{ImportPlan, ImportReport, Pending, import_dir, plan_import};
 pub use meta::{ProbeErrorKind, ProbeErrorRecord, ProbeRecord, SecretMeta, SecretSource};
 pub use store::{Audited, PutOutcome, SecretIndex, SecretStore};
 pub use value::{InvalidSecretValue, MAX_SECRET_BYTES, SecretValue};

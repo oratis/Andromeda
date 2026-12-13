@@ -581,8 +581,9 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// How often a revocation is tried before it is reported (T05 §4.6.2:
-/// revoked in memory at once; a write that keeps failing would let a
-/// restart bring the token back).
+/// revoked in memory at once; the next start revokes every LISA and run
+/// token again, the only ones issued, so an unwritten revocation lasts
+/// until then and no longer matters after).
 const REVOKE_TRIES: [std::time::Duration; 3] = [
     std::time::Duration::ZERO,
     std::time::Duration::from_millis(100),
@@ -606,10 +607,28 @@ fn revoke_persisted(
     tracing::error!(
         error = %last,
         what,
-        "a gateway token revocation is not persisted: it holds in memory, but a restart would \
-         bring the token back"
+        "a gateway token revocation is not persisted: it holds in memory, and the next start \
+         revokes every LISA and run token again"
     );
     Err(last)
+}
+
+/// Step 10, before the gateway accepts a connection: nothing that held a
+/// LISA or run token survives a restart (the services die with the
+/// helper's connection, `on_disconnect = kill`, T04-6), so every token
+/// goes, in memory at once even when the write fails, and a revocation
+/// that was never persisted cannot come back (#315 review, for #321).
+/// `revoke_all`: LISA's and the runs' are the only labels issued (`probe`
+/// never is), and one failed write cannot spare the other label.
+async fn revoke_at_start(tokens: &Arc<TokenStore>) -> Result<(), String> {
+    let revoked = Arc::clone(tokens);
+    tokio::task::spawn_blocking(move || {
+        revoke_persisted("LISA's and the runs' tokens, at start", || {
+            revoked.revoke_all()
+        })
+    })
+    .await
+    .map_err(|e| format!("revoking at start: {e}"))?
 }
 
 /// Step 11 for steps 13 and 14: LISA's environment for its next start,
@@ -992,19 +1011,7 @@ impl ModelGateway {
             Arc::new(andromeda_executor::egress::SystemResolver),
         );
         let tokens = Arc::new(step.tokens);
-        // Nothing that held a LISA or run token survives a restart (the
-        // services die with the helper's connection, T04-6): every such
-        // token goes now, in memory at once even when the write fails, so
-        // a revocation that was never persisted cannot come back (#315
-        // review, for #321).
-        let revoked = Arc::clone(&tokens);
-        let _ = tokio::task::spawn_blocking(move || {
-            revoke_persisted("LISA's and the runs' tokens, at start", || {
-                revoked.revoke_label(TokenLabel::Lisa)?;
-                revoked.revoke_label(TokenLabel::Heartbeat)
-            })
-        })
-        .await;
+        let _ = revoke_at_start(&tokens).await;
         let gateway = Gateway::new(GatewayParts {
             config,
             models: Arc::clone(step.models),
@@ -1073,8 +1080,8 @@ impl ModelGateway {
         }
     }
 
-    /// After a planned shutdown stopped `lisa`: its token goes too (T05
-    /// §4.12 keeps it only across a crash); retried, logged if it stays.
+    /// After a planned shutdown stopped `lisa`: its token goes too, now
+    /// rather than at the next start; retried, logged if it stays.
     pub async fn revoke_lisa(&self) {
         let tokens = Arc::clone(&self.tokens);
         let _ = tokio::task::spawn_blocking(move || {
@@ -1095,5 +1102,54 @@ impl ModelGateway {
         if !self.audit.drain(DRAIN_LIMIT).await {
             tracing::warn!("gateway audit records still queued at shutdown");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    /// The start revocation when the token file cannot be written (#315
+    /// review): both LISA's and a run's token are revoked in memory all
+    /// the same; neither revocation spares the other.
+    #[tokio::test]
+    async fn an_unwritable_start_revocation_still_revokes_every_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("secrets");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (backend, _) = andromeda_gateway::FileBackend::open(&root).unwrap();
+        let (tokens, _) = TokenStore::open(&backend, Utc::now()).unwrap();
+        let lisa = tokens
+            .issue(TokenLabel::Lisa, Some(1001), None, None, Utc::now())
+            .unwrap();
+        let run = tokens
+            .issue(
+                TokenLabel::Heartbeat,
+                Some(1001),
+                Some(Duration::from_secs(600)),
+                None,
+                Utc::now(),
+            )
+            .unwrap();
+        let tokens = Arc::new(tokens);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let revoked = revoke_at_start(&tokens).await;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if revoked.is_ok() {
+            eprintln!("skipped: this user writes into a read-only directory (root)");
+            return;
+        }
+        for token in [&lisa, &run] {
+            assert!(
+                tokens
+                    .verify(token.value().as_bytes(), Utc::now())
+                    .is_none(),
+                "revoked in memory"
+            );
+        }
+        assert_eq!(tokens.live(Utc::now()), 0);
     }
 }

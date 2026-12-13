@@ -1545,8 +1545,8 @@ impl Booted {
         if let Some(supervisor) = &self.supervisor {
             supervisor.stop_all().await;
         }
-        // LISA is stopped: its token goes with it (T05 §4.12 keeps it only
-        // across a crash), and LISA gets a new one at its next start.
+        // LISA is stopped: its token goes with it now (the next start would
+        // revoke it anyway), and LISA gets a new one at its next start.
         self.model_gateway.revoke_lisa().await;
         self.model_gateway.drain().await;
         stop(&self.writer, &self.audit, "signal", None).await;
@@ -1609,6 +1609,7 @@ impl Booted {
                     .set_hooks(Arc::new(crate::start::KernelStopHooks::new(
                         Arc::clone(&supervisor),
                         self.safe_mode.clone(),
+                        self.model_gateway.stop_switch(),
                         &parked,
                     )));
                 if self.held == crate::safe_mode::AtStart::Recovered {

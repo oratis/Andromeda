@@ -225,7 +225,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - 助手的 `kill_all`、`unblock` 随第 7 步的链接接上；在那之前这个钩子什么都不做。
       网关的开关是 `model_gateway.stop_switch()`（`GatewayStop`，可克隆）：`set_stopped(true)` 在停止的标志置位之后调用，先等 `LisaTokens` 正在签的令牌签完（同一把 `turn` 锁），
       再在 G3 拒绝新请求、切断在途的交换、作废全部令牌（内存里立即生效，写盘重试）；`set_stopped(false)`（恢复）只清开关。
-      `for_next_start` 与 `for_run` 也持这把锁，签完后再看一次标志，置位了就作废刚签的令牌并以 `Unavailable` 拒绝，所以没有令牌活过停止。`KernelStopHooks::gateway` 由 Track A 接到它上面。
+      `for_next_start` 与 `for_run` 也持这把锁，签完后再看一次标志，置位了就作废刚签的令牌并以 `Unavailable` 拒绝，所以没有令牌活过停止。
+      `KernelStopHooks::gateway` 调用它（#315）；钩子只在第 13 步建好监督器时装上，没有助手时也就没有 LISA 与定时运行，不会签出令牌。
   - **要求**（`Requirements`）：取助手报告具备的全部隔离机制（`start::requirements`，随第 7 步的链接接入；在那之前要求 Landlock 与 seccomp）。某个机制失效时派生失败，而不是在没有它的情况下运行。
   - **关闭**：在请求结束之后经助手停止全部服务，再写 `daemon.stopping`。
   - **测试**：在 `tests/boot.rs`（`step_13_*`、`a_stop_stops_the_services_and_the_resume_starts_them_unless_held`、`a_lisa_that_fails_preflight_is_failed_and_not_retried`、`a_critical_crash_loop_under_step_13_enters_safe_mode`、`lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment`）与 `tests/supervisor.rs`（`the_first_critical_listener_misses_nothing`）。
@@ -294,9 +295,12 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **出网代理**：不是 origin-form 的请求（`CONNECT`、绝对 URI）交给 T06 的出网代理（`EgressHandoff`）。它的策略是 T02 的 `decide_egress` 与 `denied_address`（`RulesEgress`，用第 9 步的规则）。
     凭据表是 `Booted.model_gateway.egress_credentials`，第 7 步签发 `exec-*`、`svc-*`、`harness-*` 时写入；在那之前为空，代理一律回 407。
   - **紧急停止**：处于紧急停止时，网关在启动时就停住（G3 返回 503 `stopped`），并再次作废全部令牌。
-  - **启动时作废**：令牌库载入之后、开始接受连接之前，作废全部 LISA 与心跳令牌（被管进程随助手的连接一起被杀，活不过重启）。作废在内存里立即生效，
-    所以一次没写进盘的作废不会在重启后让令牌复活（#315 评审，#321 的前提）。
-  - **作废写不进去时**（T05 §4.6.2）：令牌在内存里立即作废；写盘失败时间隔 0、100、500 毫秒重试三次，仍失败则记错误日志（重启会让它复活）。
+  - **启动时作废**：令牌库载入之后、开始接受连接之前，作废全部令牌（`revoke_all`：只会签发 LISA 与心跳两种，`probe` 从不签发；一次写盘失败也不会漏掉另一种）。
+    被管进程随助手的连接一起被杀（`on_disconnect = kill`），活不过重启。作废在内存里立即生效，所以一次没写进盘的作废不会在重启后让令牌复活（#315 评审，#321 的前提）。
+    测试 `an_unwritable_start_revocation_still_revokes_every_token`（`gateway.rs` 的单元测试：令牌目录只读时两种令牌在内存里都已作废）。
+  - **导入**（`[secrets] import_dir`）：先审计后存值。逐个写 `secret.set` 并同步，再存；记录写不进去时那一个与之后的都不存，拒绝启动（`secrets_unavailable`）；
+    记录写了却存不进去时也拒绝启动，下次启动重新导入（再写一条记录）。测试 `an_import_is_audited_before_it_is_stored`（`secrets.rs` 的单元测试）。
+  - **作废写不进去时**（T05 §4.6.2）：令牌在内存里立即作废；写盘失败时间隔 0、100、500 毫秒重试三次，仍失败则记错误日志；下次启动会再作废全部令牌，所以它活不过重启。
     适用于紧急停止时的启动、`end_run` 与关闭时作废 LISA 的令牌。审计记录还缺一个登记的事件类型（T03 的 `EVENT_KINDS`），待定。
   - **没有接的部分（都从严）**：
     - A 模式（会话归属，`Metering::with_sessions`，T05-16）：模型请求都记为无归属，内核上下文的 `brokers.gateway` 仍为假。
@@ -566,6 +570,7 @@ Stopped ──start──► Starting ──ready──► Ready
   `restarts_in_window` 随窗口滑动更新（读状态时按窗口重算，计入的重启时刻由服务任务发布，#197 复审），操作员重启后归零。HTTP 探测每次尝试最多 2 秒；`KILL` 之后仍等不到退出时，状态写明助手没有报告退出。
 - **与上文的差别**：
   - `on_disconnect` 暂为 `kill`（T06 §4.3.4 对服务写的是 `detach`）：在 `andromedad` 重启后经 `list`/`attach` 重新接管已有服务之前，`detach` 会让每次重启多出一份进程。接管随第二部分。
+    第 10 步的启动时作废（见第 10–11 步）依赖这一点：接管落地时，活下来的 LISA 会被切断，两者要一起改（#315 评审）。
   - 服务不受墙钟限制：请求的 `wall_seconds` 取助手的上限 14400（助手只对执行类进程设兜底）。
   - `GET /v2/services` 的 CPU、内存字段随 cgroup 读取（F06 §3.3）；`POST /v2/services/{name}/restart` 的处理函数、代际清单的载入与内置 `lisa` 清单（T11）随第二部分与 T04-4 第二部分。
 

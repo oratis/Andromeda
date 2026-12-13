@@ -54,7 +54,8 @@ pub use config::{
     BackendKind, ConfigError, GatewayConfig, GatewayDeploy, SecretsConfig, gateway_listen_addr,
 };
 pub use secrets::{
-    FileBackend, ImportReport, InvalidSecretValue, PutOutcome, RecoveryReport, SecretBackend,
-    SecretError, SecretIndex, SecretMeta, SecretSource, SecretStore, SecretValue, import_dir,
+    FileBackend, ImportPlan, ImportReport, InvalidSecretValue, Pending, PutOutcome, RecoveryReport,
+    SecretBackend, SecretError, SecretIndex, SecretMeta, SecretSource, SecretStore, SecretValue,
+    import_dir, plan_import,
 };
 pub use token::{IssuedToken, TokenError, TokenLabel, TokenMatch, TokenStore, TokensLoad};
