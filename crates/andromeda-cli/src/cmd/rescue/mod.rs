@@ -21,8 +21,12 @@
 //! `audit-verify`, a volume without a lock file) the reads run the same
 //! way as `[accounts] kernel`. A kernel account that is root is refused.
 //!
-//! Part 1 has `status`, `audit-verify`, `clear-stop` and
-//! `clear-safe-mode`; `rollback`, `reset-routes`, `fix-perms`,
+//! `rescue fix-perms` is the one step that stays root (it changes owners,
+//! by descriptor only), with its `rescue.invoked` still written as the
+//! kernel account.
+//!
+//! Parts 1 and 2 have `status`, `audit-verify`, `clear-stop`,
+//! `clear-safe-mode` and `fix-perms`; `rollback`, `reset-routes`,
 //! `restore-backup`, `factory-reset` and the menu come later (T10-17).
 //! Every step that changes the volume first appends `rescue.invoked` to
 //! the audit log through T03's offline interface; when that cannot be
@@ -31,6 +35,7 @@
 
 mod direct;
 mod online;
+mod perms;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -57,6 +62,18 @@ pub(crate) enum RescueCommand {
     ClearStop(Audited),
     /// Remove the safe-mode marker (F07 §5.1).
     ClearSafeMode(Audited),
+    /// Put `kernel/`'s owners and modes back to what andromedad accepts
+    /// (00 §3.3): lists the changes, then asks (`--yes` skips).
+    FixPerms(FixPerms),
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct FixPerms {
+    /// List the changes only.
+    #[arg(long)]
+    dry_run: bool,
+    #[command(flatten)]
+    audited: Audited,
 }
 
 #[derive(Debug, clap::Args)]
@@ -86,6 +103,8 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             RescueCommand::Status => online::status(context),
             RescueCommand::ClearStop(_) => super::control::resume(context),
             RescueCommand::ClearSafeMode(_) => online::clear_safe_mode(context),
+            // andromedad running means its own check passed (T10 §4.8).
+            RescueCommand::FixPerms(_) => output.line(&Msg::Rescue(RescueMsg::PermsOnline)),
             // andromedad holds the lock; the chain is read only.
             RescueCommand::AuditVerify => {
                 let volume = volume(output)?;
@@ -111,11 +130,23 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             RescueCommand::AuditVerify => as_account(output, &volume.account, || {
                 direct::audit_verify(output, &volume.paths)
             }),
-            RescueCommand::ClearStop(_) | RescueCommand::ClearSafeMode(_) => {
-                Err(direct::no_lock_file(output, &volume.paths))
-            }
+            RescueCommand::ClearStop(_)
+            | RescueCommand::ClearSafeMode(_)
+            | RescueCommand::FixPerms(_) => Err(direct::no_lock_file(output, &volume.paths)),
         };
     };
+    // The one step that stays root: it changes owners, by descriptor only;
+    // its `rescue.invoked` is written as the kernel account.
+    if let RescueCommand::FixPerms(fix) = command {
+        return perms::fix(
+            output,
+            &lock,
+            &volume.account,
+            fix.dry_run,
+            direct::Invoked::new(invoker, fix.audited.without_audit),
+            context.yes,
+        );
+    }
     let step = || match command {
         RescueCommand::Status => direct::status(output, lock.paths(), true, check),
         RescueCommand::AuditVerify => direct::audit_verify(output, lock.paths()),
@@ -131,6 +162,7 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             direct::Target::SafeMode,
             direct::Invoked::new(invoker, audited.without_audit),
         ),
+        RescueCommand::FixPerms(_) => unreachable!("handled above, as root"),
     };
     lock.as_owner(step)
         .map_err(|error| cannot_switch(output, &volume.account, &error))?
