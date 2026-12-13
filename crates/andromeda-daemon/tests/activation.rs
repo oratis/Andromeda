@@ -375,6 +375,16 @@ fn supervisor(
     helper: &Arc<Helper>,
     logs: &Path,
 ) -> Arc<Supervisor> {
+    supervisor_parked(services, helper, logs, &std::collections::BTreeMap::new())
+}
+
+/// [`supervisor`], with what step 13 would register parked.
+fn supervisor_parked(
+    services: Vec<ServiceManifest>,
+    helper: &Arc<Helper>,
+    logs: &Path,
+    parked: &std::collections::BTreeMap<String, andromeda_daemon::supervisor::Parked>,
+) -> Arc<Supervisor> {
     let cfg = SupervisorConfig {
         backoff: vec![Duration::from_millis(10)],
         crash_window: Duration::from_secs(60),
@@ -387,7 +397,7 @@ fn supervisor(
         probe_forbidden: vec![],
     };
     Arc::new(
-        Supervisor::start(
+        Supervisor::start_parked(
             services,
             "cli",
             &(Arc::clone(helper) as Arc<dyn Launch>),
@@ -403,6 +413,7 @@ fn supervisor(
             &(Arc::new(NoAudit) as Arc<dyn ServiceAudit>),
             &cfg,
             logs,
+            parked,
             None,
         )
         .unwrap(),
@@ -628,5 +639,51 @@ async fn the_ports_check_the_new_set_not_the_old_manifests() {
         .unwrap();
     assert_eq!(helper.programs("service:a"), ["/usr/bin/a", "/usr/bin/a-2"]);
     assert_eq!(helper.programs("service:b"), ["/usr/bin/b", "/usr/bin/b-2"]);
+    sup.stop_all().await;
+}
+
+/// #340 follow-up: a service the reload kept parked (held by safe mode
+/// here) has no run to verify: `service.ready` passes, and `lisa.health`
+/// for a held `lisa`, so the change is not rolled back for it. Its next
+/// start (an operator's restart) runs the new manifest.
+#[tokio::test]
+async fn a_service_the_reload_keeps_parked_passes_service_ready() {
+    use andromeda_daemon::supervisor::Parked;
+    let k = Kernel::new();
+    let helper = Arc::new(Helper::default());
+    let logs = tempfile::tempdir().unwrap();
+    let held = parsed("held", &manifest("held", "/usr/bin/held", ""));
+    let lisa = ServiceManifest::parse(
+        "lisa.toml",
+        "schema = 1\nname = \"lisa\"\naccount = \"harness\"\nargv = [\"/usr/bin/lisa\"]\n\
+         cwd = \"/workspace\"\nprofile = \"desktop\"\n",
+        ServiceSource::Builtin,
+    )
+    .unwrap();
+    let parked = std::collections::BTreeMap::from([
+        ("held".to_owned(), Parked::Held),
+        ("lisa".to_owned(), Parked::Held),
+    ]);
+    let sup = supervisor_parked(vec![held, lisa], &helper, logs.path(), &parked);
+    wait_for("held", || {
+        sup.status()
+            .iter()
+            .filter(|s| s.state == ServiceState::Failed)
+            .count()
+            == 2
+    })
+    .await;
+    let parts = KernelParts::new(k.paths.clone(), k.context(), Some(Arc::clone(&sup)), None);
+    parts
+        .for_generation(g(2))
+        .run(Check::ServiceReady("held".into()), Duration::from_secs(5))
+        .await
+        .unwrap();
+    parts
+        .for_generation(g(2))
+        .run(Check::LisaHealth, Duration::from_secs(5))
+        .await
+        .unwrap();
+
     sup.stop_all().await;
 }

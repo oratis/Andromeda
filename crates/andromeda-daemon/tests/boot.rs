@@ -3440,3 +3440,105 @@ fn notify_socket_forms() {
         std::io::ErrorKind::Unsupported
     );
 }
+
+/// #340 follow-up (T04 §4.9): a service parked by an emergency stop comes
+/// back only with the resume. A reload during the stop installs a
+/// replaced service's new manifest and registers a new service parked
+/// `stopped`, starting neither; the resume starts both, the replaced one
+/// with its new manifest.
+#[tokio::test]
+async fn a_reload_during_a_stop_leaves_its_services_for_the_resume() {
+    use andromeda_core::Principal;
+    use andromeda_daemon::supervisor::{Installed, STOPPED_DETAIL, ServiceState};
+    let web = |program: &str| {
+        format!(
+            "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"{program}\"]\n\
+             cwd = \"/workspace\"\nprofile = \"desktop\"\n"
+        )
+    };
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(&f.home(), 2, &[("services/web.toml", &web("/usr/bin/web"))]);
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = passes();
+    kernel.gateway_start = andromeda_daemon::gateway::GatewayStart {
+        lisa: tokens(&[]),
+        ..andromeda_daemon::gateway::GatewayStart::unavailable()
+    };
+    let helper = StepHelper::new(60_000);
+    kernel.start_services_with(Some(std::sync::Arc::clone(&helper) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    let row = |name: &str| {
+        supervisor
+            .status()
+            .into_iter()
+            .find(|s| s.name == name)
+            .unwrap()
+    };
+    let spawns = |label: &str| -> Vec<String> {
+        helper
+            .spawned()
+            .iter()
+            .filter(|s| s.label == label)
+            .map(|s| s.program.clone())
+            .collect()
+    };
+    wait_until("web started", || spawns("service:web").len() == 1).await;
+    let now = chrono::Utc::now();
+    let _ = kernel
+        .emergency
+        .stop(Principal::Operator, Some("test".into()), now)
+        .await;
+    wait_until("web stopped", || row("web").state == ServiceState::Stopped).await;
+
+    let parse = |name: &str, text: &str| {
+        andromeda_harness::ServiceManifest::parse(
+            &format!("harness/services/{name}.toml"),
+            text,
+            andromeda_harness::ServiceSource::Generation,
+        )
+        .unwrap()
+    };
+    let new_web = parse("web", &web("/usr/bin/web-2"));
+    let fresh = parse(
+        "fresh",
+        &web("/usr/bin/fresh").replace("\"web\"", "\"fresh\""),
+    );
+    let set = [new_web.clone(), fresh.clone()];
+    assert_eq!(
+        supervisor.install(new_web, &set).await,
+        Ok(Installed::Parked)
+    );
+    assert_eq!(supervisor.install(fresh, &set).await, Ok(Installed::Parked));
+    for name in ["web", "fresh"] {
+        let s = row(name);
+        assert_eq!(
+            (s.state, s.detail.as_deref()),
+            (ServiceState::Stopped, Some(STOPPED_DETAIL)),
+            "{name}"
+        );
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        spawns("service:web").len(),
+        1,
+        "not started during the stop"
+    );
+    assert!(
+        spawns("service:fresh").is_empty(),
+        "not started during the stop"
+    );
+
+    let _ = kernel.emergency.resume(Principal::Operator, now).await;
+    wait_until("both after the resume", || {
+        spawns("service:web").len() == 2 && spawns("service:fresh").len() == 1
+    })
+    .await;
+    assert_eq!(
+        spawns("service:web")[1],
+        "/usr/bin/web-2",
+        "the new manifest"
+    );
+    supervisor.stop_all().await;
+    kernel.stop("test").await;
+}

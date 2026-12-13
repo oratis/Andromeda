@@ -1451,3 +1451,107 @@ async fn restart_and_wait_answers_after_the_old_run_stopped() {
     assert!(r.sup.restart_and_wait("nobody", "x").await.is_err());
     r.sup.stop_all().await;
 }
+
+/// `service(name, "")` running `program` instead of `/usr/bin/svc`.
+fn service_running(name: &str, program: &str) -> ServiceManifest {
+    let text = format!(
+        "schema = 1\nname = \"{name}\"\naccount = \"tool\"\nargv = [\"{program}\"]\n\
+         cwd = \"/workspace\"\nprofile = \"desktop\"\n"
+    );
+    ServiceManifest::parse(
+        &format!("harness/services/{name}.toml"),
+        &text,
+        ServiceSource::Generation,
+    )
+    .unwrap()
+}
+
+/// #340 follow-up (F07 §3.3): a service safe mode holds is started only by
+/// an operator's restart. A reload that replaces it, or restarts it as it
+/// restarts `lisa`, installs the new manifest and leaves it held; the
+/// operator's restart then runs the new manifest.
+#[tokio::test]
+async fn a_reload_leaves_a_held_service_held() {
+    use andromeda_daemon::supervisor::{HELD_DETAIL, Parked, RELOADED};
+    let fake = Fake::new(Script::Run { stubborn: false });
+    let logs = tempfile::tempdir().unwrap();
+    let parked = std::collections::BTreeMap::from([("web".to_owned(), Parked::Held)]);
+    let sup = Supervisor::start_parked(
+        vec![service_running("web", "/usr/bin/web")],
+        "cli",
+        &(Arc::clone(&fake) as Arc<dyn Launch>),
+        &(requests() as _),
+        &(Arc::new(Audit::default()) as Arc<dyn ServiceAudit>),
+        &cfg(),
+        logs.path(),
+        &parked,
+        None,
+    )
+    .unwrap();
+    let held = || {
+        let s = sup.status().into_iter().find(|s| s.name == "web").unwrap();
+        s.state == ServiceState::Failed && s.detail.as_deref() == Some(HELD_DETAIL)
+    };
+    wait_for("held", held).await;
+
+    let new = service_running("web", "/usr/bin/web-2");
+    let installed = sup.install(new.clone(), std::slice::from_ref(&new)).await;
+    assert_eq!(installed, Ok(Installed::Parked));
+    sup.restart_and_wait("web", RELOADED).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(fake.spawned().is_empty(), "not started by the reload");
+    assert!(held(), "still held, with why");
+
+    sup.restart("web").await;
+    wait_for("the operator's restart", || fake.spawned().len() == 1).await;
+    assert_eq!(
+        fake.spawned()[0].program,
+        "/usr/bin/web-2",
+        "the new manifest"
+    );
+    sup.stop_all().await;
+}
+
+/// #340 follow-up (T04 §4.9): a service parked with the emergency stop's
+/// detail (step 13 registers it so during a stop) keeps it through a
+/// reload, which only installs the new manifest; the resume's restart
+/// runs the new manifest.
+#[tokio::test]
+async fn a_reload_leaves_a_stop_parked_service_for_the_resume() {
+    use andromeda_daemon::supervisor::{Parked, STOPPED_DETAIL};
+    let fake = Fake::new(Script::Run { stubborn: false });
+    let logs = tempfile::tempdir().unwrap();
+    let parked = std::collections::BTreeMap::from([("web".to_owned(), Parked::Stopped)]);
+    let sup = Supervisor::start_parked(
+        vec![service_running("web", "/usr/bin/web")],
+        "cli",
+        &(Arc::clone(&fake) as Arc<dyn Launch>),
+        &(requests() as _),
+        &(Arc::new(Audit::default()) as Arc<dyn ServiceAudit>),
+        &cfg(),
+        logs.path(),
+        &parked,
+        None,
+    )
+    .unwrap();
+    let parked_by_stop = || {
+        let s = sup.status().into_iter().find(|s| s.name == "web").unwrap();
+        s.state == ServiceState::Stopped && s.detail.as_deref() == Some(STOPPED_DETAIL)
+    };
+    wait_for("parked by the stop", parked_by_stop).await;
+    let new = service_running("web", "/usr/bin/web-2");
+    let installed = sup.install(new.clone(), std::slice::from_ref(&new)).await;
+    assert_eq!(installed, Ok(Installed::Parked));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(fake.spawned().is_empty(), "not started by the reload");
+    assert!(parked_by_stop());
+
+    sup.restart_because("web", "resumed").await;
+    wait_for("the resume", || fake.spawned().len() == 1).await;
+    assert_eq!(
+        fake.spawned()[0].program,
+        "/usr/bin/web-2",
+        "the new manifest"
+    );
+    sup.stop_all().await;
+}

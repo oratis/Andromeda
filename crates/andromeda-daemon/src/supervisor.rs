@@ -560,8 +560,9 @@ enum Command {
     Restart(&'static str, Option<oneshot::Sender<()>>),
     /// Run this manifest from now on (a reload, T04-11): the run in
     /// progress stops as the old manifest says, and the new one starts
-    /// with a fresh crash window. `done` as for `Restart`.
-    Replace(Box<ServiceManifest>, oneshot::Sender<()>),
+    /// with a fresh crash window. `done` as for `Restart`, with `false`
+    /// when the service stays parked ([`Installed::Parked`]).
+    Replace(Box<ServiceManifest>, oneshot::Sender<bool>),
     Stop(oneshot::Sender<()>),
     /// A parked service safe mode holds now: listed `failed` with
     /// [`HELD_DETAIL`] (the resume, #314 re-review). Nothing for one that
@@ -735,6 +736,11 @@ pub enum Installed {
     /// This deployment's profile does not run it: known, not started (and
     /// stopped, if it ran).
     NotHere,
+    /// Kept parked with the new manifest (#340 follow-up; F07 §3.3, T04
+    /// §4.9): safe mode holds it, and an operator's restart starts it; or
+    /// an emergency stop parked it, or one is in force, and the resume
+    /// starts it.
+    Parked,
 }
 
 /// Whether the supervisor runs a service ([`Supervisor::membership`]).
@@ -804,7 +810,7 @@ enum End {
     Restart(Option<Ran>, &'static str, Option<oneshot::Sender<()>>),
     /// A new manifest (a reload): the program was stopped as the old one
     /// says.
-    Replace(Option<Ran>, Box<ServiceManifest>, oneshot::Sender<()>),
+    Replace(Option<Ran>, Box<ServiceManifest>, oneshot::Sender<bool>),
     /// An audit record could not be written; the program was stopped.
     AuditFailed(Option<Ran>),
     /// The request can never succeed as installed ([`RequestError::Fatal`]).
@@ -986,7 +992,9 @@ impl Supervisor {
     /// [`Supervisor::restart_because`], answering once the run in progress
     /// has ended and the next attempt is under way (a reload restarting
     /// `lisa`, T04-11): what [`Supervisor::status`] shows from then on is
-    /// the new run's.
+    /// the new run's. With [`RELOADED`], a service parked as
+    /// [`Supervisor::install`] keeps one parked stays parked, and this
+    /// answers at once.
     ///
     /// # Errors
     /// The supervisor does not run `name`, or its task has ended.
@@ -1011,6 +1019,12 @@ impl Supervisor {
     /// stopped, if it ran). Answers once the new manifest is in place and
     /// its first attempt under way: from then on [`Supervisor::status`]
     /// shows the new run.
+    ///
+    /// Never started by a reload ([`Installed::Parked`], #340 follow-up):
+    /// a service safe mode holds (F07 §3.3), one an emergency stop parked,
+    /// and while a stop is in force, any parked service and any new one
+    /// (registered parked `stopped`). Each keeps the new manifest for its
+    /// next start: an operator's restart, or the resume.
     ///
     /// `set` is the whole set `spec` belongs to (the new generation's
     /// services with `lisa`), and is what is checked (`start_order`: no
@@ -1077,10 +1091,14 @@ impl Supervisor {
                 tx.send(Command::Replace(Box::new(spec), done))
                     .await
                     .map_err(|_| format!("{name}: its task has ended"))?;
-                replaced
+                let under_way = replaced
                     .await
                     .map_err(|_| format!("{name}: its task ended before the restart"))?;
-                Ok(Installed::Restarted)
+                Ok(if under_way {
+                    Installed::Restarted
+                } else {
+                    Installed::Parked
+                })
             }
             Plan::Remove => {
                 self.remove(&name).await?;
@@ -1088,10 +1106,7 @@ impl Supervisor {
                 self.shared.changed();
                 Ok(Installed::NotHere)
             }
-            Plan::Add => {
-                self.add(spec);
-                Ok(Installed::Started)
-            }
+            Plan::Add => Ok(self.add(spec)),
             Plan::Known => {
                 self.shared.changed();
                 Ok(Installed::NotHere)
@@ -1100,14 +1115,20 @@ impl Supervisor {
     }
 
     /// Start supervising `spec`, which runs here and is not supervised.
-    fn add(&self, spec: ServiceManifest) {
+    /// While an emergency stop is in force it is registered parked
+    /// `stopped`, as step 13 registers one, and the resume starts it.
+    fn add(&self, spec: ServiceManifest) -> Installed {
         let name = spec.name.as_str().to_owned();
-        self.shared
-            .status()
-            .insert(name.clone(), initial_status(&spec, &self.spawner.cfg));
+        let parked = self.spawner.requests.stopping().then_some(Parked::Stopped);
+        let mut row = initial_status(&spec, &self.spawner.cfg);
+        // Listed as parked before this answers, not once its task runs.
+        if parked.is_some() {
+            row.detail = Some(STOPPED_DETAIL.into());
+        }
+        self.shared.status().insert(name.clone(), row);
         let service = {
             let mut members = self.shared.members();
-            let (service, member) = self.spawner.service(spec.clone(), &self.shared, None);
+            let (service, member) = self.spawner.service(spec.clone(), &self.shared, parked);
             members.specs.insert(name.clone(), spec);
             members.running.insert(name, member);
             members.reorder();
@@ -1115,6 +1136,11 @@ impl Supervisor {
         };
         self.shared.changed();
         tokio::spawn(service.run());
+        if parked.is_some() {
+            Installed::Parked
+        } else {
+            Installed::Started
+        }
     }
 
     /// Stop `name` with its stop signal and grace period and forget it (a
@@ -1412,13 +1438,50 @@ impl Service {
     /// as the new run's.
     fn under_way(&self, done: Option<oneshot::Sender<()>>) {
         if let Some(done) = done {
-            self.set(ServiceState::Stopped, |s| {
-                s.pid = None;
-                s.detail = None;
-                s.next_restart_in_ms = None;
-            });
+            self.leaving_park();
             let _ = done.send(());
         }
+    }
+
+    /// [`Service::under_way`]'s status, before the one waiting is told.
+    fn leaving_park(&self) {
+        self.set(ServiceState::Stopped, |s| {
+            s.pid = None;
+            s.detail = None;
+            s.next_restart_in_ms = None;
+        });
+    }
+
+    /// After a reload's new manifest, whether a parked service stays
+    /// parked (#340 follow-up): safe mode holds it (F07 §3.3: an
+    /// operator's restart starts it), or an emergency stop parked it, or
+    /// one is in force now (T04 §4.9: the resume starts it). It keeps its
+    /// detail; one parked while a stop is in force is listed with the
+    /// stop's, so the resume finds it. Either way its next start runs the
+    /// new manifest.
+    fn kept_parked(&self) -> bool {
+        let (state, detail) = self
+            .shared
+            .status()
+            .get(&self.name)
+            .map_or((ServiceState::Stopped, String::new()), |s| {
+                (s.state, s.detail.clone().unwrap_or_default())
+            });
+        let held = state == ServiceState::Failed && detail == HELD_DETAIL;
+        let by_stop = state == ServiceState::Stopped
+            && (detail == STOPPED_DETAIL || detail.starts_with(BLOCKED_PREFIX));
+        if held || by_stop {
+            return true;
+        }
+        if self.requests.stopping() {
+            self.set(ServiceState::Stopped, |s| {
+                s.pid = None;
+                s.next_restart_in_ms = None;
+                s.detail = Some(STOPPED_DETAIL.into());
+            });
+            return true;
+        }
+        false
     }
 
     async fn run(mut self) {
@@ -1440,13 +1503,28 @@ impl Service {
         loop {
             if matches!(next, Next::Park) {
                 match self.commands.recv().await {
+                    // A reload's restart (`lisa`'s new arguments) leaves it
+                    // parked as a new manifest does.
+                    Some(Command::Restart(reason, done))
+                        if reason == RELOADED && self.kept_parked() =>
+                    {
+                        if let Some(done) = done {
+                            let _ = done.send(());
+                        }
+                        continue;
+                    }
                     Some(Command::Restart(_, done)) => {
                         self.fresh();
                         self.under_way(done);
                     }
                     Some(Command::Replace(spec, done)) => {
                         self.adopt(*spec);
-                        self.under_way(Some(done));
+                        if self.kept_parked() {
+                            let _ = done.send(false);
+                            continue;
+                        }
+                        self.leaving_park();
+                        let _ = done.send(true);
                     }
                     Some(Command::Stop(ack)) => {
                         let _ = ack.send(());
@@ -1529,7 +1607,7 @@ impl Service {
                 }
                 Some(Command::Replace(spec, done)) => {
                     self.adopt(*spec);
-                    let _ = done.send(());
+                    let _ = done.send(true);
                 }
                 // Not parked: nothing to hold.
                 Some(Command::Hold) => {}
@@ -1848,7 +1926,7 @@ impl Service {
         &mut self,
         ran: Option<Ran>,
         spec: ServiceManifest,
-        done: oneshot::Sender<()>,
+        done: oneshot::Sender<bool>,
     ) -> Next {
         let ended = match &ran {
             Some(r) => self.exited(r, "restart").await,
@@ -1860,7 +1938,7 @@ impl Service {
         } else {
             self.audit_down()
         };
-        let _ = done.send(());
+        let _ = done.send(true);
         next
     }
 
@@ -2026,7 +2104,7 @@ impl Service {
                 }
                 Some(Command::Replace(spec, done)) => {
                     self.adopt(*spec);
-                    let _ = done.send(());
+                    let _ = done.send(true);
                     Next::Start
                 }
                 // The supervisor no longer has it: park, and the task ends.

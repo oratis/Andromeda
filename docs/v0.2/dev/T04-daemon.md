@@ -698,7 +698,11 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
     `after` 里监督器还不在运行的服务会等它（重载最后才启动新增的服务，所以改变的服务可以依赖同一变更新增的服务），别的 profile 的不等。内置服务（`lisa`）不经它安装或移除。
   - `remove(名)`：先从列表里去掉（别人再也发不了命令，等它的服务改为等一个不认识的服务），再停下，最后丢掉它的命令通道，任务在停住后结束；不认识的名字什么也不做。任务在运行中发现命令通道关闭也先停进程，不会留下无人监督的进程。
   - `install` 与 `restart_and_wait` 在新的运行开始之后才返回；从停住状态（`failed`、`exited 0`）重启时先把状态换成 `stopped`，所以就绪检查不会把上一次运行的终态当成这次的。
-  - 安全模式拉住的服务：重载的重启与操作员的重启一样会启动它，但不清除标记（清除仍只经 `services restart` 的 `SafeMode::clear`）。
+  - **重载不启动停住待人的服务**（#340 的后续）：安全模式拉住的服务（`failed`，`HELD_DETAIL`）只由操作员的重启启动（F07 §3.3），紧急停止停住的服务只随恢复回来（§4.9）。
+    重载替换它（`install`）或像重启 `lisa` 那样重启它（`restart_and_wait`，原因 `generation_activated`）时只装上新清单，它照旧停着、说明不变（`Installed::Parked`）；紧急停止生效期间，任何停着的服务都这样留着，说明改为停止的（`STOPPED_DETAIL`），新增的服务登记为停住的 `stopped`。
+    之后操作员的重启或恢复按新清单启动它：恢复除了停止时记下的服务，也启动此时带停止说明的服务（`KernelStopHooks::resume`）。重载不清除安全模式的标记（清除仍只经 `services restart` 的 `SafeMode::clear`）。
+    这样留着的服务没有可验证的运行，`service.ready` 与 `lisa.health` 对它算通过，变更不因它回滚；它的新清单在下次启动时才经受检验（启动失败照常计入崩溃循环）。
+    测试：`tests/supervisor.rs` 的 `a_reload_leaves_a_held_service_held`、`a_reload_leaves_a_stop_parked_service_for_the_resume`，`tests/boot.rs` 的 `a_reload_during_a_stop_leaves_its_services_for_the_resume`，`tests/activation.rs` 的 `a_service_the_reload_keeps_parked_passes_service_ready`。
 - **调用处**（`settle(&Settle, &dyn Parts, &Applied, now)`，在 T08-8 的 `apply` 或 T08-11 的 `rollback` 之后、调用方写完 `generation.activated` 之后调用）：
   1. 取 `generations/.lock`（阻塞的部分不在异步线程上），由 `Applied` 填 `Activation`（`Affected` 的各项；`changed_tools` 比较两代，出厂层不同时取新代际的全部工具；声明了自检的改变的工具；本次装上的包，apt 推迟到下次启动时不算），`Limits` 取新代际 `harness.toml` 的 `[verify]`；
   2. `reload_and_verify`，结果写进该代际 `meta.json` 的 `verify`（写不进去也算失败）；
@@ -717,7 +721,6 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
   v1 任务接口的规则（`TaskService::with_rules`）仍是启动时的（v0.2 里没有东西信任 v1 的任务）；漂移扫描的接线（本行的另一半）未做。
 - **已知的限制**（#340 评审的 NOTE，未改）：
   - 在 Track C 接上网关与工具端口之前，`HarnessParam`、模型、`Tool`、`Channel` 的变更都会因这些端口失败而回滚：失败关闭是安全的，但也挡住了工具的自我修改（F03）。
-  - 安全模式拉住的服务会被重载的重启拉起（不清标记）。F07 §3.3 没有把它列为离开安全模式的方式，一次 `system` 提出的激活（收编漂移）可能拉起被拉住的 `lisa`：需要 F07 一侧确认。
   - `Unrecovered`、`Superseded` 与回滚自己验证失败都不进入安全模式，也不建待处理项；一个在就绪前挂住的 `lisa` 不会崩溃循环，也就触发不了安全模式（F07 §3.2）。升级由调用方处理。
   - ADR 0007（缺失的观测要显式表示）：`KernelParts::new` 读不了当前的 `[loop]` 时取默认值，应当记为未知、下一次策略重载当作已变化；`all_tools` 读不了 `tools/` 时得到空集合，于是出厂层更新后一个自检都不跑。
   - `settle` 在 `restart_lisa` 期间持有 `generations/.lock`：等 LISA 的预检 P2–P4 也拿这把锁时会死锁，届时预检要在锁外做，或由 `settle` 把锁交给它。
