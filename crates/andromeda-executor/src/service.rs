@@ -41,7 +41,7 @@ use crate::store::{
 
 mod apt;
 
-pub use apt::{AptDiff, AptRun, AptStream, PackageEgress, privileged_executor};
+pub use apt::{AptDiff, AptPurpose, AptRun, AptStream, PackageEgress, privileged_executor};
 
 /// Domain separator of the action digest (T06 §4.12.3).
 pub const ACTION_DIGEST_DOMAIN: &str = "andromeda.exec.v2";

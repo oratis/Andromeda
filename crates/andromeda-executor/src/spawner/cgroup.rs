@@ -85,6 +85,17 @@ fn own_cgroup() -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The helper's own cgroup as a path under the cgroup2 mount, for the
+/// report when it took over no subtree: where its spawns then stay, with
+/// everything else started there (#305). In a default container, whose
+/// cgroup namespace root it is, that is the mount itself, `/`. `None` off
+/// a cgroup v2 hierarchy.
+#[must_use]
+pub fn own_base() -> Option<PathBuf> {
+    let own = own_cgroup()?;
+    Some(cgroup2_mount().join(own.trim_start_matches('/')))
+}
+
 fn cgroup2_mount() -> PathBuf {
     fs::read_to_string("/proc/self/mountinfo")
         .ok()

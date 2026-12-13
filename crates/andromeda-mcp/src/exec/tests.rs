@@ -135,6 +135,16 @@ fn failed(code: &str) -> ApiError {
 }
 
 impl ControlApi for Daemon {
+    fn request_within(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        _: std::time::Duration,
+    ) -> Result<Value, ApiError> {
+        self.request(method, path, body)
+    }
+
     fn request(&self, _: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
         self.asked
             .lock()
@@ -655,6 +665,16 @@ fn a_denied_command_runs_nothing() {
 fn a_decision_for_another_call_runs_nothing() {
     struct Elsewhere(Daemon);
     impl ControlApi for Elsewhere {
+        fn request_within(
+            &self,
+            method: Method,
+            path: &str,
+            body: Option<&Value>,
+            _: std::time::Duration,
+        ) -> Result<Value, ApiError> {
+            self.request(method, path, body)
+        }
+
         fn request(
             &self,
             method: Method,
