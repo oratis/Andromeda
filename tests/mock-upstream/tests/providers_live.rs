@@ -365,10 +365,7 @@ async fn phase_two_is_pending_until_keys_add_and_lisa_turn_exist() {
     }
     let server = server("pending").await;
     let bin = fake_docker(&server.dir);
-    for (keys_exit, missing) in [
-        ("2", "keys-add,live-egress"),
-        ("0", "live-egress"),
-    ] {
+    for (keys_exit, missing) in [("2", "keys-add,live-egress"), ("0", "live-egress")] {
         let log = server.dir.join(format!("docker-{keys_exit}.log"));
         let options = Options {
             image: Some(("andromeda:test", &bin)),
