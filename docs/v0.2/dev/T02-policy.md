@@ -749,9 +749,9 @@ Warden 按工具归类，与路径无关：`read`、`write` 落在 LISA_HOME 内
 
 合成规则：两层都放行才执行，任一层拒绝即拒绝，任一层询问即询问。
 
-`expect.warden` 写的是 Warden 在 Andromeda 种下的 `rules.json`（T11，#388：`categories` 为空，`bash` 在 chat 与 task 来源自动）下的判定，Track C 按固定的 LISA 核对（2026-12-13）。
+`expect.warden` 写的是 Warden 在 Andromeda 种下的 `rules.json`（T11，#388：`categories` 为空，没有放宽任何工具）下的判定，Track C 按固定的 LISA 核对（2026-12-13）。
 Warden 比 Andromeda 严的用例是有意的，逐条列在 `tests/mapping.rs` 的 `WARDEN_STRICTER`，各带理由：工作区内的删除（02 §6.3 在 disposable 下放行，Warden 没有路径范围，删除一律询问）、
-`task`（子代理在自己的会话信封下运行，T11 §4.7；Warden 对 bash 以外的执行询问）、带污点的执行（Warden 的污点底线）、带污点运行里对话没出现过的出网目标。合成判定仍取较严的，所以这些都询问；
+`task`（子代理在自己的会话信封下运行，T11 §4.7；Warden 对 bash 以外的执行询问）、task 来源的执行（Warden 的“预先批准”要有确认过的信封）、带污点的执行（Warden 的污点底线）、带污点运行里对话没出现过的出网目标。合成判定仍取较严的，所以这些都询问；
 别处 Andromeda 至少与 Warden 一样严，新出现的更宽用例必须列入并写明理由，否则测试失败。
 
 共用测试文件 `tests/policy-mapping.toml`（仓库根的 `tests/`，Rust 与 LISA 插件两边的测试读同一份；对应验收门 G-E2）：

@@ -224,6 +224,11 @@ const WARDEN_STRICTER: &[(&str, &str)] = &[
         "the subagent runs under its own session's envelope (T11 §4.7); Warden asks for non-bash exec",
     ),
     (
+        "exec_in_a_task_session",
+        "02 §6.3 exec row: sandboxed exec is allowed in disposable; in the task column Warden's \
+         preapproved needs a confirmed envelope, which the case does not have, so it asks",
+    ),
+    (
         "exec_in_a_tainted_session",
         "T02 §4.7 taint_floor covers only network = full executions, so sandboxed exec stays \
          allowed in a tainted session (02 §6.3 exec row); Warden's tainted floor asks",
