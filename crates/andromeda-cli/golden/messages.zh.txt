@@ -8,6 +8,10 @@
 [Refused] andromedad 拒绝了来自智能体自己的桌面或终端的请求：操作员的决定必须来自另一个终端、SSH 会话、容器 exec 或宿主应用。依据：pty /dev/pts/3 belongs to uid 1000。
 [Refused] andromedad 拒绝了这个请求（原因：quota）。
 [Refused] andromedad 拒绝了来自智能体自己的桌面或终端的请求：操作员的决定必须来自另一个终端、SSH 会话、容器 exec 或宿主应用。
+[ApplyUnavailable] 这个版本的 andromedad 还不能应用变更：变更保持已批准。在装上能应用变更的版本之前，再次应用也没有用。
+[ApplyUnavailable] 内核的部件还没有就绪：变更保持已批准。稍后再应用一次；参见 `andromeda doctor`。
+[ApplyUnavailable] 已批准的变更暂时无法生效（原因：something_else），变更保持已批准。
+[ApplyUnavailable] 已批准的变更暂时无法生效，变更保持已批准。
 [NeedsOperatorOther] host_app 主体（uid=1000(ada)）不能使用本命令。请以操作员身份运行。
 [Ring0Immutable] 这项变更触及信任内核本身，不能走变更流水线；它只随版本发布更新。
 [Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起，由 operator 触发）。恢复：`andromeda resume`
@@ -70,6 +74,7 @@
 [Code budget_exhausted] 预算已用尽：参见 `andromeda usage`。
 [Code limit_exceeded] 达到了数量上限（会话数、待定事项数等）：先结束或关闭一些。
 [Code sandbox_unavailable] 没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。
+[Code apply_unavailable] 已批准的变更暂时无法生效，变更保持已批准。
 [Code storage_unavailable] 状态卷不可写（磁盘满？），所有需要审计的操作都无法进行：腾出空间后参见 `andromeda doctor`。
 [Code internal_error] andromedad 内部出错：查看它的日志，或运行 `andromeda doctor`。
 [Keys::OnCommandLine] 不接受在命令行里给出 key：它会留在 shell 历史和进程列表里。去掉这个参数后按提示输入，或使用 --stdin / --from-file。建议清理这条 shell 历史。
