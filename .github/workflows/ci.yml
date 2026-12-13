@@ -149,6 +149,8 @@ jobs:
           "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/plugin.mjs
           --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
       - name: Upgrade checks (T11 §6)
+        # Every check reports, whichever failed first.
+        if: ${{ !cancelled() }}
         run: >-
           python3 integrations/lisa/conformance/upgrade/check.py
           --node "$RUNNER_TEMP/node/bin/node"
