@@ -16,9 +16,12 @@ pub use ports::{
     IssueError, IssueRequest, Issued, KernelContext, NoSecrets, ParentUsage, PortFuture, Ports,
     Requested, SecretScan,
 };
+#[cfg(feature = "fault-injection")]
+pub use record::parse_line_direct;
 pub use record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
     RecordDurability, ResignReason, ResignedRec, SessionLine, SessionRec, TaintedRec, UsageCarry,
+    parse_line,
 };
 pub use service::{
     AuthorizedCall, COLD_READS, ChangeJudgement, CloseAck, CreateSession, Created,

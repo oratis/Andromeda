@@ -253,5 +253,99 @@ pub struct SessionLine {
 /// The owner check of a session log line.
 #[must_use]
 pub fn valid_line(line: &[u8]) -> bool {
-    serde_json::from_slice::<SessionLine>(line).is_ok_and(|l| l.v == 1 && l.seq > 0)
+    parse_line(line).is_ok_and(|l| l.v == 1 && l.seq > 0)
+}
+
+/// One `events.jsonl` line, as [`SessionLine`]'s derived `Deserialize`
+/// reads it, without its cost: that one is internally tagged (`type`), so
+/// serde first copies the whole record into a generic tree, then reads
+/// the variant from it; for an `opened` or `resigned` record that tree is
+/// the whole 256-grant envelope again (T03 §4.12, #406 review). Here a
+/// record whose `type` is its first field (as this crate writes every
+/// record) is read straight into its variant. Anything that read does not
+/// take (another field first, a missing, repeated or unknown `type`, any
+/// error at all) is decided by the derived `Deserialize`, so the two
+/// accept and reject exactly the same lines, with the same errors for
+/// every line the direct read does not take (`tests/record_parse.rs`).
+///
+/// # Errors
+/// The derived `Deserialize`'s error.
+pub fn parse_line(line: &[u8]) -> Result<SessionLine, serde_json::Error> {
+    direct(line).or_else(|_| serde_json::from_slice::<SessionLine>(line))
+}
+
+/// [`parse_line`]'s direct read alone.
+fn direct(line: &[u8]) -> Result<SessionLine, serde_json::Error> {
+    serde_json::from_slice::<DirectLine>(line).map(|direct| SessionLine {
+        v: direct.v,
+        seq: direct.seq,
+        ts: direct.ts,
+        prev: direct.prev,
+        rec: direct.rec.0,
+    })
+}
+
+/// Test hook (`fault-injection`): [`parse_line`]'s direct read alone,
+/// without the fallback, for the differential test (whatever it takes, the
+/// derived read must take the same).
+///
+/// # Errors
+/// What the direct read does not take.
+#[cfg(feature = "fault-injection")]
+pub fn parse_line_direct(line: &[u8]) -> Result<SessionLine, serde_json::Error> {
+    direct(line)
+}
+
+/// [`SessionLine`] with its record read by [`DirectRec`]; the fields and
+/// their checks are the same.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectLine {
+    v: u8,
+    seq: u64,
+    ts: DateTime<Utc>,
+    prev: String,
+    rec: DirectRec,
+}
+
+/// A record whose `type` comes first, read straight into its variant
+/// (each variant's own derived `Deserialize`, with its own checks, reads
+/// the rest of the object); anything else is an error, for the derived
+/// read to decide.
+struct DirectRec(SessionRec);
+
+impl<'de> Deserialize<'de> for DirectRec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(DirectRecVisitor)
+    }
+}
+
+struct DirectRecVisitor;
+
+impl<'de> serde::de::Visitor<'de> for DirectRecVisitor {
+    type Value = DirectRec;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a session record whose `type` is its first field")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<DirectRec, A::Error> {
+        use serde::de::Error as _;
+        use serde::de::value::MapAccessDeserializer;
+        if map.next_key::<String>()?.as_deref() != Some("type") {
+            return Err(A::Error::custom("`type` is not the first field"));
+        }
+        let tag: String = map.next_value()?;
+        let rest = MapAccessDeserializer::new(map);
+        Ok(DirectRec(match tag.as_str() {
+            "opened" => SessionRec::Opened(Box::new(OpenedRec::deserialize(rest)?)),
+            "call" => SessionRec::Call(Box::new(CallRec::deserialize(rest)?)),
+            "outcome" => SessionRec::Outcome(Box::new(OutcomeRec::deserialize(rest)?)),
+            "tainted" => SessionRec::Tainted(TaintedRec::deserialize(rest)?),
+            "resigned" => SessionRec::Resigned(Box::new(ResignedRec::deserialize(rest)?)),
+            "closed" => SessionRec::Closed(ClosedRec::deserialize(rest)?),
+            "executed" => SessionRec::Executed(ExecutedRec::deserialize(rest)?),
+            _ => return Err(A::Error::custom("not a session record type")),
+        }))
+    }
 }

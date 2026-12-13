@@ -306,7 +306,7 @@ fn each_line(
         };
         let at = offset;
         offset += count(n);
-        let line: SessionLine = serde_json::from_slice(body)
+        let line: SessionLine = super::record::parse_line(body)
             .map_err(|e| LineError::Bad(format!("the line at byte {at}: {e}")))?;
         let head = ChainHead {
             seq: line.seq,
@@ -760,7 +760,7 @@ impl SessionDirs {
             BufReader::new(file.take(4 << 20))
                 .read_line(&mut first)
                 .ok()?;
-            let line: SessionLine = serde_json::from_str(&first).ok()?;
+            let line: SessionLine = super::record::parse_line(first.as_bytes()).ok()?;
             match line.rec {
                 SessionRec::Opened(o) => Some((o.parent, o.client_ref)),
                 _ => None,
