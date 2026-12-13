@@ -95,10 +95,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      # Both build steps run build.sh on images/linux/Containerfile, whose
-      # lisa-build stage is the G-E1 check (T11-2): the LISA tag names the
-      # locked commit, and the checkout has no change (git diff --exit-code).
-      # A mismatch fails the build, and with it this job.
+      # Both build steps run build.sh on images/linux/Containerfile, where
+      # the G-E1 check runs (T11 §4.2.1): npm ci installs LISA's npm release
+      # from integrations/lisa/runtime/'s lockfile (sha512 per tarball), and
+      # verify-lisa.py proves the tree is the lock's and the package is the
+      # release tarball less lisa-prune.txt. A mismatch fails the build, and
+      # with it this job.
       - name: Build and load (pull request, schedule, dispatch)
         if: env.PUSH_IMAGE != 'true'
         run: |

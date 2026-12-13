@@ -498,7 +498,7 @@ pub struct SessionState {
   行的形状见上；预留的各字段放在嵌套的 `reservation` 里（serde 的 `flatten` 与 `deny_unknown_fields` 不能同用）。
 - `reserve_if(what, now, check)`：在账本锁内对已含全部先前预留的合计运行 `check`（`LedgerView` 给出会话、授权与 `totals(&[LedgerKey])`），通过即先计入内存再同步落盘，
   写不进去就撤回，所以并发的调用方不会同时通过一个只够一份的上限；`reserve` 是不带检查的版本。写入在独立任务里完成，调用方中途放弃也不会让内存与文件不一致。
-  `record(charge, at)` 记事后计量的用量：立即计入内存，写入为 `Batched`；写入失败也不撤回（用量已经发生）。
+  `record(charge, at)` 记事后计量的用量：立即计入内存，写入为 `Sync`（#363 评审：没有预留兜底，断电丢了就少计）；写入失败也不撤回（用量已经发生）。
 - 结算：`UsageTicket::settle(self, actual, by, now) -> Result<(), UsageError>`（比上文接口多了结算方与时间），在独立任务里完成；同一预留同时只能有一个结算在写（`settling` 集合），
   第二个得到 `NotOpen`。实际值超过预留量照实记录并置 `exceeded_reservation`，同时记一条告警日志。票据未结算就被丢弃时，在有 tokio 运行时的情况下补写 `"by":"dropped"`。
 - 合计以 `u128` 累加，对外饱和到 `u64`：一个按 `u64::MAX` 预留、按 0 结算的请求不会抹掉同一天的其他花费。窗口：`totals(&[LedgerKey])`（`Day`、`Month`、`UnattributedDay`、`OriginDay`，T05 §4.8.4），
@@ -1257,7 +1257,9 @@ T02 的 `evaluate` 是纯 CPU 计算，在请求所在的工作线程内联执�
 | `Batched` | 风险 ≤ L2 且无批准的放行；其余结果；账本中不超出预留的 `settle`；审计事件 `exec.started`、`exec.finished`、`model.request` |
 
 账本的结算分两种（#363 评审，T03 负责人决定）：不超出预留的结算断电丢了也无妨，恢复按整个上界计入，不会少于实际用量；超出预留的结算丢了，恢复会按上界计入、低于实际用量，
-而账本绝不能少计，所以它与 `record` 一样同步写入，确认之前已落盘。这两种都少见。
+而账本绝不能少计，所以它与 `record` 一样同步写入，确认之前已落盘。超出预留的结算少见；`record` 却是每个计费的模型请求一次
+（网关的 `KernelLedger::record_model`，[`meter/mod.rs`](../../../crates/andromeda-gateway/src/meter/mod.rs) 对每个计费请求调用）。它同步写入，事后计量的用量因此不会丢，丢了就少计；
+代价是每个计费的模型请求一次账本 `fdatasync`，在响应之后、在网关 10 秒的写入时限之内完成，相对于模型请求本身的延迟很小。
 
 **组提交**：写者每轮取一批（≤ 64 条或 256 KiB），按序写入各文件；批内有 `Sync` 项、或最早一条未落盘的 `Batched` 记录已等待 10 ms、或未落盘条数 ≥ 64 时，
 对本批涉及的文件并发执行 `sync_data`（两个辅助线程；同一文件系统日志常把并发的 fdatasync 合成一次提交，**待实测**），然后应答全部 `Sync` 项。
@@ -1568,6 +1570,8 @@ C1 临时文件被清掉、C2 后状态与日志一致，S1 关闭被完成（�
 - **U3**（#363 评审）`u3_a_settlement_past_its_bound_survives_a_power_cut`（`tests/crash.rs`）：超出预留的结算之后断电：`fault::arm_power_loss(W2)` 让写者在下一次（`Batched`）写入的 W2 先把每个日志截回最后一次同步的头部、再中止，
   于是没同步的写入都没了，断电的近似（`Boot.lazy_sync` 让 `Batched` 记录只随 `Sync` 记录同步）。重启后账本按真实用量计入，不按低于它的上界；把这条结算改回 `Batched` 时它被截掉，I5 报出。
   这个断电方式目前只在 W2 上有（§6 现状第二部分的限制：W2–W4 只以杀进程测，分不出同步先后）。
+- **U4**（#363 复审）`u4_usage_recorded_after_the_fact_survives_a_power_cut`：同样的断电，在一次 `record()`（事后计量的用量，网关每个计费请求都写）之后：重启后账本含这 700 个 token；
+  把 `record()` 改回 `Batched` 时它被截掉，I5 报出账本少于实际用量。
 - **P3 与 P7 找到的两处**：关闭会话的日志在关闭检查点以前被改，启动只从那个检查点验链而放过，读取时每次都答 503；重签信任签发器遵守 `not_after`。
   两处都在 #364（`v0.2/T03-12-hardening`）修了：读取时按损坏搁置（§4.9.1），重签检查到期时间（§4.9.3），P3 的卷级测试在那里收紧为每次读取都答 `Corrupt`。
 
