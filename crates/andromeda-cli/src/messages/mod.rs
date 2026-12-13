@@ -237,8 +237,13 @@ pub(crate) enum Msg {
     VersionDaemonFailed,
     /// 503 `apply_unavailable` (00 §4.4, T08): the approved change cannot
     /// take effect now, by `details.reason` (`not_wired`,
-    /// `components_not_ready`, or another, escaped).
-    ApplyUnavailable { reason: Option<String> },
+    /// `components_not_ready`, or another, escaped), naming
+    /// `details.part` when the daemon gives it (`packages`: the part of the
+    /// change that cannot apply yet; coordinator, 2026-12-13).
+    ApplyUnavailable {
+        reason: Option<String>,
+        part: Option<String>,
+    },
     /// A daemon error code from 00 §4.4 (the four above excepted).
     Code { code: Code },
     /// A daemon error whose code this CLI does not know, or none.
@@ -1731,14 +1736,28 @@ mod tests {
             },
             Msg::ApplyUnavailable {
                 reason: Some("not_wired".into()),
+                part: None,
+            },
+            Msg::ApplyUnavailable {
+                reason: Some("not_wired".into()),
+                part: Some("packages".into()),
             },
             Msg::ApplyUnavailable {
                 reason: Some("components_not_ready".into()),
+                part: None,
+            },
+            Msg::ApplyUnavailable {
+                reason: Some("components_not_ready".into()),
+                part: Some("packages".into()),
             },
             Msg::ApplyUnavailable {
                 reason: Some("something_else".into()),
+                part: None,
             },
-            Msg::ApplyUnavailable { reason: None },
+            Msg::ApplyUnavailable {
+                reason: None,
+                part: None,
+            },
             Msg::NeedsOperatorOther {
                 principal: "host_app".into(),
                 who: user(),
