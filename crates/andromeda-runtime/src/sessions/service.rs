@@ -1862,7 +1862,8 @@ impl SessionService {
                             return Ok(self.view(&live.state, calls, None));
                         };
                         // Under the session's lock: nothing is appended.
-                        match self.inner.dirs.find_newest(id, n, live.state.seq) {
+                        let seq = live.state.seq;
+                        match self.read_log(id, move |d| d.find_newest(id, n, seq)).await {
                             Ok(read) => return Ok(self.view(&live.state, calls, Some(&read))),
                             Err(SessionStoreError::Corrupt { reason, .. }) => {
                                 self.inner.writer.remove_log(log_id(id)).await?;
@@ -1930,7 +1931,10 @@ impl SessionService {
         let lock = self.closed_lock(id);
         let read = {
             let _held = lock.lock().await;
-            match self.inner.dirs.find_newest(id, n, expected_seq) {
+            match self
+                .read_log(id, move |d| d.find_newest(id, n, expected_seq))
+                .await
+            {
                 Ok(read) => Ok(Some(read)),
                 Err(SessionStoreError::Corrupt { reason, .. }) => {
                     self.set_aside_closed(id, &reason).await.map(|()| None)
@@ -2790,7 +2794,8 @@ impl SessionService {
         }
         // The filter may hold a call the session never had (a false
         // positive): the log, read to the session's own seq, decides.
-        match self.inner.dirs.find_call(id, call, state.seq) {
+        let seq = state.seq;
+        match self.read_log(id, move |d| d.find_call(id, call, seq)).await {
             Ok(found) => Ok(found),
             Err(SessionStoreError::Corrupt { reason, .. }) => {
                 self.inner.writer.remove_log(log_id(id)).await?;
@@ -2816,7 +2821,8 @@ impl SessionService {
         if !state.recent.may_be_older(call) {
             return Ok(None);
         }
-        match self.inner.dirs.find_call(id, call, state.seq) {
+        let seq = state.seq;
+        match self.read_log(id, move |d| d.find_call(id, call, seq)).await {
             Ok(found) => Ok(found),
             Err(SessionStoreError::Corrupt { reason, .. }) => {
                 self.set_aside_closed(id, &reason).await?;
@@ -2824,6 +2830,27 @@ impl SessionService {
             }
             Err(SessionStoreError::NotFound(_)) => Err(SessionError::NotFound(id)),
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The cold path's reads (`find_call`, `find_newest`) verify and fold a
+    /// whole log, about 0.3 s at 20 000 calls: on the blocking pool, so they
+    /// hold no runtime worker. The caller still holds the session's lock,
+    /// so that session's other requests wait (T03 §4.7.2).
+    async fn read_log<T: Send + 'static>(
+        &self,
+        id: SessionId,
+        read: impl FnOnce(&SessionDirs) -> Result<T, SessionStoreError> + Send + 'static,
+    ) -> Result<T, SessionStoreError> {
+        let dirs = self.inner.dirs.clone();
+        match tokio::task::spawn_blocking(move || read(&dirs)).await {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // Cancelled: only when the runtime shuts down.
+            Err(e) => Err(SessionStoreError::Io {
+                path: self.inner.dirs.open_dir(id),
+                source: std::io::Error::other(e),
+            }),
         }
     }
 
