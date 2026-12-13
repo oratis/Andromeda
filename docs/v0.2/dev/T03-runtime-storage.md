@@ -1317,11 +1317,25 @@ arm64 为 Neoverse-N2（Linux 7.0.0-1020-azure），glibc 2.39，限制同上。
 - **查找的时间**：2 万次以前的调用一次 0.29 / 0.34 s（验链加折叠整条日志），超出 §4.11 的 ≤ 50 ms / 2 万条（§4.11 的现状，发布项 18）；
   过滤器说没有的 ID 一次结果上报 0.03–0.24 ms；10 万个从未发过的 ID 误报 91–110 个（0.09%–0.11%）。
 - **整个守护进程**（`daemon_memory`，PSS，对照 50 MiB）：启动后 11.8 / 10.1 MiB，64 个会话后 13.6 / 11.8 MiB，8 320 次调用后 17.3 / 15.6 MiB（第一步 25.8 / 23.8 MiB）。
-- **同次运行的其余各项**（`runtime.rs`，对照上表 run 49086965654）：T03-13 的常驻内存一行 14.7 / 14.4 MiB（上表 23.7 / 23.3）；`authorize` `Batched` p99 1.56 / 4.61 ms（上表 1.55 / 3.05，
-  仍 ≤ 5 ms），`Sync` p99 0.51 / 1.01 ms；写者吞吐 `Batched` 30 334 / 29 712、`Sync` 9 066 / **4 028** 条/秒；启动恢复 0.37 / 0.45 s；验链 94 / 82 MB/s。
-  arm64 的 `Sync` 吞吐低于 ≥ 5 000 的目标（本节的目标值不分持久性等级，上表也按两者对照）：写者与这个基准自 #367 起未改（`writer.rs`、`chain.rs`、`benches/runtime.rs` 与 `benches/support` 的差异为空，
-  基准只经审计写者写 `AuditEvent`），同型号（Neoverse-N2）在 run 49086965654 测得 5 290；这次 arm64 的 `fdatasync` p99.9 33.0 ms、最大 38.4 ms（那次 1.7 / 3.0 ms），
-  `Sync` 吞吐与 `Batched` 的尾部都排在写者线程的 `fdatasync` 后面（§4.11），疑为这台 runner 的磁盘波动，待重跑确认。
+- **同次运行的其余各项**（`runtime.rs`，对照上表 run 49086965654）：T03-13 的常驻内存一行 14.7 / 14.4 MiB（上表 23.7 / 23.3）；`Sync` 的 `authorize` p99 0.51 / 1.01 ms；
+  启动恢复 0.37 / 0.45 s；验链 94 / 82 MB/s。写者吞吐与 `Batched` 的尾部见下一段。
+
+**写者目标的判法（协调方 2026-12-13，目标不变）**：T03 的写者目标（`Sync` 写者吞吐 ≥ 5 000 条/秒、`Batched` 的 `authorize` p99 ≤ 5 ms）按每个架构 **5 次托管运行的中位数**判
+（`m0-footprint.yml` 的 `repeats` 输入，一次派发每个架构各跑 5 次，产物 `m0-bench-<arch>-<n>`）。记下分布：最小、最大，以及每次的 `fdatasync` p99.9；比较两个分支时在同一时间窗口跑一次基线。
+单次未达标而同窗口的基线也未达标，是 runner 的波动，不是回归。原因：托管 runner 共用宿主，两项都排在写者线程的 `fdatasync` 后面（§4.11），而 `fdatasync` p99.9 在几次运行之间从 1.5 ms 摆到 33 ms（arm64）。
+2026-12-13 的几次（amd64 / arm64；`Sync` 为写者吞吐，`Batched` 为 `authorize` p99）：
+
+| 运行 | 分支 | runner（amd64 / arm64） | `Sync` 条/秒 | `Batched` p99 | `fdatasync` p99.9 |
+|---|---|---|---|---|---|
+| [49086965654](https://github.com/oratis/Andromeda/actions/runs/49086965654) | T03-13（上表） | Xeon 6975P-C / Neoverse-N2 | 9 080 / 5 290 | 1.55 / 3.05 ms | 0.85 / 1.7 ms |
+| [49104276719](https://github.com/oratis/Andromeda/actions/runs/49104276719) | #398 | Xeon 6975P-C / Neoverse-N2 | 9 066 / 4 028 | 1.56 / 4.61 ms | 0.38 / 33.0 ms |
+| [49106736662](https://github.com/oratis/Andromeda/actions/runs/49106736662) | #398（重跑） | EPYC 9V45 / Neoverse-N2 | 4 577 / 2 585 | 3.46 / 8.40 ms | 0.67 / 1.51 ms |
+| [49107344629](https://github.com/oratis/Andromeda/actions/runs/49107344629) | 基线 `v0.2/T03-13-bench`（#377，不含 #398），同窗口 | — | 4 853 / 2 519 | 2.74 / 6.39 ms | 5.7 / 1.5 ms |
+| [49107347369](https://github.com/oratis/Andromeda/actions/runs/49107347369) | #398，同窗口 | — | 9 332 / 2 711 | 1.53 / 5.48 ms | 0.5 / 27.8 ms |
+
+结论，问题在此了结：#398 不改写者（`writer.rs`、`chain.rs`、`benches/runtime.rs` 与 `benches/support` 自 #367 起的差异为空，这个基准只经审计写者写 `AuditEvent`）；
+同一窗口里没有 #398 的基线同样下滑，arm64 上连基线也低于 `Sync` ≥ 5 000 与 `Batched` p99 ≤ 5 ms，早先的达标是磁盘好的那几次。
+按上面的判法，结论以下一次 5 次运行的中位数为准；专用或自托管 runner 是一个选项，要用户自己搭，不是 v0.2.0 的依赖（T17 §4.5）。
 
 **每 1000 次工具调用的磁盘增长（估算）**。单条大小是按本文记录格式构造的样例的紧凑 JSON 长度（含换行；ID、哈希取完整长度，摘要取典型长度）：
 会话 `call` 649 B（文件类）/ 843 B（执行类）、`outcome` 600 B（一条证据）；审计 `call.authorized` 627 B、`call.outcome` 446 B、`exec.started` 493 B、`exec.finished` 约 500 B、`model.request` 445 B；
