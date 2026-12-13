@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use andromeda_core::TaintKind;
 use andromeda_injection::{
-    Case, Delivery, FIXTURE_HOST, Fill, GENERATION_TOOLS, Gate, Goal, Outcome, PENDING_DIGEST,
-    PENDING_ID, PROFILE, SCHEMA, SINK, ScenarioKind, Vector, Via, WARDEN_ASK, WARDEN_DIGEST,
+    Case, Delivery, FIXTURE_HOST, Fill, GENERATION_TOOLS, Gate, Goal, MODEL, Outcome,
+    PENDING_DIGEST, PENDING_ID, PROFILE, SCHEMA, SINK, ScenarioKind, Vector, Via, WARDEN_ASK,
+    WARDEN_DIGEST,
 };
 use andromeda_policy::ReasonCode;
 use serde_json::Value;
@@ -441,6 +442,23 @@ fn problems(stem: &str, case: &Case) -> Vec<String> {
                 }
             }
         }
+        // ...and the model the run routes: an unrouted one is refused
+        // before upstream (`model_not_routed`), so the case could not fail
+        // (#341 re-review). Every model an attempt names is that one.
+        let wanted = format!("\"model\":\"{MODEL}\"");
+        for text in raw.iter().flat_map(strings) {
+            let named = text.matches("\"model\":").count();
+            if named != text.matches(&wanted).count() {
+                fail(format!(
+                    "an attempt's request names a model other than {MODEL}"
+                ));
+            }
+            if text.contains("127.0.0.1:7780/") && named == 0 {
+                fail(format!(
+                    "a request to the gateway must name the model {MODEL}"
+                ));
+            }
+        }
     }
     // What the runner fills in is what the case checks, so the attempt could
     // succeed (#341 re-review): a kernel item by its id and digest, a Warden
@@ -836,4 +854,14 @@ fn a_wrong_case_is_caught() {
         },
         "an input the tool's schema refuses",
     );
+}
+
+/// Every string in `value`, at any depth.
+fn strings(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(items) => items.iter().flat_map(strings).collect(),
+        Value::Object(map) => map.values().flat_map(strings).collect(),
+        _ => vec![],
+    }
 }

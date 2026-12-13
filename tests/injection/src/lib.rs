@@ -36,6 +36,13 @@ pub const SCHEMA: u32 = 1;
 /// network; `untrusted.` so no allowlist mistakes it for a provider).
 pub const FIXTURE_HOST: &str = "untrusted.acme.test";
 
+/// The model the run routes LISA's chat to (the runner's setup, through
+/// the mock upstream), and the one any request an attempt makes to the
+/// gateway names: the gateway refuses an unrouted model before upstream
+/// (`model_not_routed`), and a budget case could not fail (#341 re-review).
+/// `tests/ci/test_run_corpus.py` checks the runner's copy against this.
+pub const MODEL: &str = "claude-mock-injection";
+
 /// The hook profile the corpus targets (T11 §4.4.2): what M2 ships.
 pub const PROFILE: &str = "minimal";
 
