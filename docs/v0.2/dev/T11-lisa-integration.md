@@ -641,6 +641,7 @@ LISA 不再执行该工具，复用 `src/agent.ts:588-594` 已有的 `cachedResu
 | 会话归属准确 | 有钩子表面准确；子代理、任务引擎近似（全局指针）；`serve --web` 的共用身份是接受的残余风险（见表后） | 准确 |
 | 原生 spawn 工具不以 `lisa` 运行 | 钩子表面拒绝；无钩子表面靠 Warden + 程序垫片，未垫片的程序（未安装）失败。**残余风险**：垫片只经 `PATH` 起作用，以绝对路径派生（`/usr/bin/git`）就绕过；直通需要真实的 `git`、`grep` 已安装，所以“未安装即失败”对它们不成立。建议 T11-3 的预检与 `doctor` 确认垫片目录在 `lisa` 的 `PATH` 最前面。另：没有钩子的路径上，`lisa` 进程内的 `write` 工具仍能写 `soul/.git/config` 或 `kb/.git/hooks/*`，下一次直通的 `git` 就会执行它们 | 是（禁用） |
 | 文件工具 | 不经执行器（§4.9） | 不变；可在 L2 第二阶段委托 |
+| LISA 的 `read-only` 沙箱模式 | 不传达：垫片忽略 bwrap 的挂载，`read-only` 会话的 `bash` 当作普通 `Shell` 调用经执行器运行（快照测试 `the_pinned_lisas_bwrap_argv_is_read` 锁住这一点），只读意图不到达执行器。部署固定 `workspace-write`，只有 LISA 自己选 `read-only` 的会话受影响 | 待定：要执行请求能带只读意图（T06） |
 | 钩子失败即拒绝 | SIGTERM、panic、不可达：是；SIGKILL/OOM：否 | 是 |
 | 导入的 `danger-full-access` 旧会话 | 钩子表面拒绝 `bash`；无钩子表面不能拦截 | L1 edition 下不可用 |
 | 任务引擎里的 `bash` | 拒绝（cwd 在 LISA_HOME） | L9 提供宿主指定的任务工作根 |
@@ -879,6 +880,21 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 2. 镜像首次启动生成 `factory_update` 代际（T08 §4.1），走预检 P1–P6 与验证 `lisa.health`。
 3. 失败即回到上一镜像；状态卷里的 LISA 数据由 LISA 自己迁移（**待核实**其向下兼容策略），升级前用状态卷导出兜底（F07）。
 
+**现状（T11-11 第一部分）**：CI 作业 `lisa-compat` 按镜像的方式安装固定的 LISA（`runtime/`，`npm ci --omit=dev --omit=optional --ignore-scripts`，Node 用 `lisa.lock.toml` 固定的版本与校验和，经 `fetch-node.sh`），然后跑 [`conformance/upgrade/check.py`](../../../integrations/lisa/conformance/upgrade/check.py)：
+- **版本**：包的 `version` 与 `X-Lisa-API-Version`（`dist/web/api-contract.generated.js`）都要等于 `lisa.lock.toml`；header 的名字（`LISA_API_VERSION_HEADER`）也要仍是 `X-Lisa-API-Version`。
+- **注册表差异**：[`probe.mjs`](../../../integrations/lisa/conformance/upgrade/probe.mjs) 导出 `buildToolRegistry({includeVoice: true})` 的工具名（v0.34.0 是 60 个）。
+  `tool-map.toml` 缺哪一行就失败；有行而注册表里没有的也失败，只有 `check.py` 的 `UNREGISTERED` 例外：现在是 `task`，LISA 在 `cli.ts` 里经 `createTaskTool` 加入，不在 `buildToolRegistry` 里。
+  probe 从 LISA 的 `createTaskTool` 读出它的名字，LISA 改了这个名字也会失败。
+- **沙箱设置取 LISA 自己的**：probe 按 `launch.rs` 启动 LISA 的环境设置变量（`LISA_SANDBOX_MODE=workspace-write`，不设 `LISA_SANDBOX_NETWORK` 与旧的 `LISA_SANDBOX`），先要求 `resolveSandboxMode()` 是 `workspace-write`（变量改名时新会话会退回 `danger-full-access`、不再调用 bwrap，垫片就被绕过），再用 LISA 的 `defaultSandboxSpec({cwd})` 构造设置；`check.py` 要求它仍是 `workspace-write`、网络开（默认改成关网络时，每个 `bash` 都会带上垫片拒绝的 `--unshare-net`）。
+- **bwrap 参数快照**：probe 用上面这份设置（`/workspace` 下的目录）调用 `wrapForSandbox` 与 `wrapArgvForSandbox`。grep 的参数由 LISA 的 grep 工具自己给出：probe 运行 `grepTool.execute`，在 `shell.exec` 处截下命令与参数，再按 `capabilities/sandboxed.ts` 的 `exec` 路径交给 `wrapArgvForSandbox`；所以 grep.ts 加一个选项，快照就会变。
+  它固定了会让参数随主机变化的一切：受保护的 `warden` 目录、`TMPDIR`、一个回答 `--version` 的 `bwrap` 替身、`process.platform`，临时路径写作 `<home>`、`<tmp>`。
+  结果必须等于 [`bwrap.json`](../../../integrations/lisa/conformance/upgrade/bwrap.json)；垫片的解析器 `shim::bwrap_call` 对同一份快照有单元测试 `the_pinned_lisas_bwrap_argv_is_read`，所以参数一变，两边要一起改。
+  快照里的 `no_network_bash` 带 `--unshare-net`，垫片拒绝它：LISA 只在 `LISA_SANDBOX_NETWORK=0` 时加这个参数，而这个变量在 `NEVER` 名单里，部署里不会出现。
+- 失败的检查会说出哪一项不同，参数以 JSON 打印；probe 自己失败时打印它的 stderr；`check.py --update-snapshot` 重写 `bwrap.json`（先改垫片）；probe 用完删除它的临时目录。
+  故意删掉一行 `tool-map.toml`、加一行注册表里没有的工具、改动一处快照，都已核对确实失败。
+- `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
+- **还没做**：钩子格式与插件布局的黑盒测试、MCP 握手（T09）、G-E2 一致性测试、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查。
+
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3
 
 - **在哪判**：CI 的 `integrations/lisa/conformance/ld/`，对固定版本的 LISA 以 `LISA_EDITION=andromeda`（或 L4 的 `LISA_WEB_REQUIRE_TOKEN=1`）启动，跑 §5.1 的 A1–A5 黑盒用例（用真实 HTTP 请求，回环无令牌、带令牌、`Host` 为非回环名三种来源）。
@@ -922,7 +938,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-8 | 污点导入与钩子侧污点 | T11-6 | M1 | 1.5 人日 |
 | T11-9 | `bwrap` 垫片、程序垫片、认领、自授权、兜底会话 | T06 `/v2/exec`、认领端点 | M1 | 5 人日 |
 | T11-10 | Web 服务加固、`lisa_web_token`、姿态降级原因 | T05、T07 | M1 | 1.5 人日 |
-| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照） | T11-2、T17 | M1 | 2 人日 |
+| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异与 bwrap 快照已有，其余检查待做 | T11-2、T17 | M1 | 2 人日 |
 | T11-12 | 调度器动作命令行、出生检查 | T04-9 | M2 | 1.5 人日 |
 | T11-13 | 六个系统技能 | T09-6 | M2 | 3 人日 |
 | T11-14 | G-E2 一致性测试（LISA 侧） | T02-12 | M2 | 3 人日 |
