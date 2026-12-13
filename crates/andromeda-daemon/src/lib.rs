@@ -7,6 +7,7 @@ pub mod audit_api;
 pub mod auth;
 pub mod boot;
 pub mod calls;
+pub mod change_routes;
 pub mod changes;
 #[cfg(unix)]
 pub mod check;
