@@ -19,6 +19,7 @@ mod guard;
 pub(crate) mod hook;
 pub(crate) mod taint;
 pub(crate) mod translate;
+mod warden;
 
 /// Writes a line to stderr and exits (shared with `lisa-shim`).
 pub(crate) use guard::finish as fail;

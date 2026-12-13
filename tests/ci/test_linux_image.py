@@ -614,6 +614,29 @@ class StageScriptTests(unittest.TestCase):
             self.assertEqual((dest / "usr/bin" / name).stat().st_mode & 0o7777, 0o755)
         self.assertEqual((dest / "usr/lib/andromeda/policy/builtin.toml").stat().st_mode & 0o7777, 0o644)
 
+    def test_completions_are_installed_for_each_shell(self):
+        # A CLI that has `completions` (T10-19): the probe finds it and each
+        # shell's script is installed where that shell looks, read-only.
+        cli = self.stage / "andromeda"
+        cli.write_text('#!/bin/sh\n[ "$1" = --version ] && exit 0\n'
+                       '[ "$1" = completions ] && case "$2" in bash|zsh|fish) '
+                       'echo "# andromeda completion for $2"; exit 0;; esac\nexit 2\n')
+        result, dest = self.stage_into()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("shell completions", result.stderr)
+        for shell, path in [("bash", "usr/share/bash-completion/completions/andromeda"),
+                            ("zsh", "usr/share/zsh/vendor-completions/_andromeda"),
+                            ("fish", "usr/share/fish/vendor_completions.d/andromeda.fish")]:
+            with self.subTest(shell=shell):
+                self.assertEqual((dest / path).read_text(), f"# andromeda completion for {shell}\n")
+                self.assertEqual((dest / path).stat().st_mode & 0o7777, 0o644)
+
+    def test_without_completions_the_gap_is_reported(self):
+        # The stand-in of setUp knows only --version.
+        result, dest = self.stage_into()
+        self.assertIn("T10-19: andromeda completions bash|zsh|fish", result.stderr)
+        self.assertFalse((dest / "usr/share/bash-completion").exists())
+
     def test_shims_exec_the_cli(self):
         _, dest = self.stage_into()
         shims = sorted(p.name for p in (dest / "usr/lib/andromeda/lisa-shim/bin").iterdir())
@@ -637,11 +660,58 @@ class StageScriptTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(f"{key}='{value}' is not valid", result.stderr)
 
+    def test_system_skills_are_staged_where_the_drift_scan_reads_them(self):
+        result, dest = self.stage_into()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        staged = dest / "usr/lib/andromeda/defaults/lisa-plugin/system-skills"
+        source = ROOT / "integrations/lisa/skills"
+        names = sorted(p.name for p in source.iterdir())
+        self.assertEqual(sorted(p.name for p in staged.iterdir()), names)
+        self.assertTrue(names and all(n.startswith("andromeda-") for n in names), names)
+        for name in names:
+            self.assertEqual((staged / name / "SKILL.md").read_bytes(),
+                             (source / name / "SKILL.md").read_bytes())
+            self.assertEqual((staged / name / "SKILL.md").stat().st_mode & 0o7777, 0o644)
+
+    def test_only_what_p3_writes_is_staged_as_a_system_skill(self):
+        src = self.tmp / "src"
+        for part in ["crates/andromeda-policy/builtin", "crates/andromeda-gateway/builtin",
+                     "crates/andromeda-executor/profiles", "crates/andromeda-harness/defaults",
+                     "integrations/lisa/plugin", "integrations/lisa/skills", "tests/footprint",
+                     "images/linux/config"]:
+            if (ROOT / part).is_dir():
+                (src / part).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(ROOT / part, src / part)
+        (src / "LICENSE").write_text("licence\n")
+        ok, _ = self.stage_into(src)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        skills = src / "integrations/lisa/skills"
+        exec_skill = skills / "andromeda-exec"
+        # Anything P3 would not write: each would be drift reverted at
+        # every start (#370 review).
+        for what, make, undo, says in [
+            ("a folder not named andromeda-*", lambda: (skills / "notes").mkdir(),
+             lambda: (skills / "notes").rmdir(), "folders named andromeda-*"),
+            ("a dotfile among the skills", lambda: (skills / ".DS_Store").write_text("x"),
+             lambda: (skills / ".DS_Store").unlink(), "folders named andromeda-*"),
+            ("a second file in a skill", lambda: (exec_skill / "notes.md").write_text("x"),
+             lambda: (exec_skill / "notes.md").unlink(), "exactly one regular SKILL.md"),
+            ("a dotfile in a skill", lambda: (exec_skill / ".DS_Store").write_text("x"),
+             lambda: (exec_skill / ".DS_Store").unlink(), "exactly one regular SKILL.md"),
+        ]:
+            with self.subTest(what):
+                make()
+                refused, _ = self.stage_into(src)
+                undo()
+                self.assertEqual(refused.returncode, 2, what)
+                self.assertIn(says, refused.stderr)
+
     def test_a_symlink_in_a_copied_tree_is_refused(self):
         src = self.tmp / "src"
         for part in ["crates/andromeda-policy/builtin", "crates/andromeda-gateway/builtin",
                      "crates/andromeda-executor/profiles", "crates/andromeda-harness/defaults",
-                     "integrations/lisa/plugin", "tests/footprint", "images/linux/config"]:
+                     "integrations/lisa/plugin", "integrations/lisa/skills", "tests/footprint",
+                     "images/linux/config"]:
             if (ROOT / part).is_dir():
                 (src / part).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(ROOT / part, src / part)
