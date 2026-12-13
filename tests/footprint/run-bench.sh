@@ -15,6 +15,12 @@ import sys, tomllib
 limits = tomllib.load(open(sys.argv[1], "rb"))["limits"]
 print(limits["cpus"], limits["memory_bytes"], limits["swap_bytes"])' "$here/budgets.toml")
 quota=$((cpus * 100000))
+# The memory benchmark's sessions driven to the filter's bound (T03-17),
+# checked before the build; passed by name, as sudo does not keep the
+# environment.
+sessions=${ANDROMEDA_BENCH_BOUND_SESSIONS:-4}
+[[ $sessions =~ ^[1-9][0-9]*$ ]] || { echo "ANDROMEDA_BENCH_BOUND_SESSIONS=$sessions: must be a positive integer" >&2; exit 2; }
+bound="ANDROMEDA_BENCH_BOUND_SESSIONS=$sessions"
 
 echo "ENV date=$(date -u +%FT%TZ) commit=$(git rev-parse HEAD) kernel=$(uname -sr) arch=$(uname -m)"
 echo "ENV nproc=$(nproc) cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -n1)"
@@ -48,9 +54,6 @@ shift 3
 exec "$@"' sh "$quota" "$memory" "$swap" env ANDROMEDA_BENCH_DIR="$dir" "$@" --bench
 }
 
-# The memory benchmark's sessions driven to the filter's bound (T03-17):
-# passed by name, as sudo does not keep the environment.
-bound="ANDROMEDA_BENCH_BOUND_SESSIONS=${ANDROMEDA_BENCH_BOUND_SESSIONS:-4}"
 for bench in "${benches[@]}"; do
     case "$(basename "$bench")" in
         memory-*) limited "$bound" "$bench" ;;

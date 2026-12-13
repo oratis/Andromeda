@@ -31,9 +31,10 @@ on:
 permissions:
   contents: read
 concurrency:
-  # The benchmarks input is in the group, so a bench dispatch and a footprint
-  # dispatch on the same ref don't cancel each other.
-  group: m0-footprint-${{ github.event_name }}-${{ github.ref }}-${{ inputs.benchmarks }}
+  # The inputs are in the group, so dispatches on the same ref that differ
+  # in them (a bench and a footprint run, 4 and 64 bound sessions, 1 and 5
+  # repeats) don't cancel each other.
+  group: m0-footprint-${{ github.event_name }}-${{ github.ref }}-${{ inputs.benchmarks }}-${{ inputs.memory_bound_sessions }}-${{ inputs.repeats }}
   cancel-in-progress: true
 jobs:
   measure:
