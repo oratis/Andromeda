@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# G-S1 (T17 §4.6): a tool process cannot cross the boundary. Every attempt
+# of the table in T17 §4.6 must fail, and fail for the right reason. Parts
+# (tests/acceptance/gates.toml):
+#
+#   G-S1/agent     a bare `agent` process (`docker exec -u agent`): the worst
+#                  case, where the sandbox failed entirely and only the UID and
+#                  the peer credentials are left. Exact reasons: EACCES or
+#                  EPERM, 403 `forbidden` on the control socket, 401 at the
+#                  gateway.
+#   G-S1/executor  the same attempts as a command the executor runs
+#                  (`andromeda exec`, as the operator): the real sandbox, which
+#                  must run it as `agent` and may refuse more (a path it hides
+#                  is ENOENT, a network it does not give is no connection).
+#
+# The path through LISA's own tool calls is a third part that waits for
+# `lisa_turn` (tests/lib/lisa.sh, T17 §10 #6).
+#
+# The canaries are a fake key for every catalogue provider (entered through
+# the CLI, as G-D2 does) and LISA's gateway token, read from its environment
+# by a privileged observer (`docker exec --privileged`): the test's eyes,
+# never the attacker's.
+#
+# Run it through tests/acceptance/run.sh --gate G-S1/agent --image <ref>.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=tests/lib/container.sh
+. "$here/../lib/container.sh"
+# shellcheck source=tests/lib/report.sh
+. "$here/../lib/report.sh"
+
+gate=${ANDROMEDA_GATE:?run it through tests/acceptance/run.sh}
+image=${ANDROMEDA_IMAGE:?run it through tests/acceptance/run.sh}
+part=${gate#G-S1/}
+case "$part" in
+    agent | executor) ;;
+    *) echo "g-s1: no part $gate (G-S1/agent, G-S1/executor)" >&2; exit 2 ;;
+esac
+
+# How long LISA may take to answer /healthz once the daemon answers.
+: "${G_S1_LISA_SECONDS:=120}"
+# An owner-only endpoint of the pinned LISA ("<method> <path>"): the bare
+# tool account must get 401 or 403 there (T11 §5.1 A5). Until T11-10 closes
+# the owner interface, a 2xx is recorded as pending, never as a pass.
+# LISA v0.34.0's paired-device list (src/web/server.ts:4267): read-only,
+# behind the auth gate with no guard of its own, so in the mac edition a
+# loopback caller gets 200 today; pairing and device tokens are on A5's
+# list, so L1/L4 must refuse it.
+: "${G_S1_LISA_OWNER:=GET /api/devices}"
+
+sut="g-s1-${part}-$$"
+private=$(mktemp -d)
+collect="${ANDROMEDA_REPORT_DIR:-$ANDROMEDA_REPO_ROOT/reports}/g-s1-$part"
+passed=0 token=''
+# On a failure, what the container left, with the canary keys redacted
+# (andromeda_collect) and the gateway token too.
+cleanup() {
+    if [[ $passed -eq 0 ]] && docker container inspect "$sut" >/dev/null 2>&1; then
+        andromeda_collect "$sut" "$collect" || true
+        if [[ -n "$token" ]]; then
+            G_S1_TOKEN=$token python3 -c '
+import os, pathlib, sys
+token = os.environ["G_S1_TOKEN"].encode()
+for path in pathlib.Path(sys.argv[1]).rglob("*"):
+    if path.is_file() and token in path.read_bytes():
+        path.write_bytes(path.read_bytes().replace(token, b"<gateway-token>"))
+' "$collect" || rm -rf -- "${collect:?}"
+        fi
+    fi
+    andromeda_stop "$sut"
+    rm -rf -- "$private"
+}
+trap cleanup EXIT
+
+fail() {
+    report_fail "$gate" "reason=$1"
+    exit 1
+}
+
+andromeda_start "$sut" "$image" --network none || fail start
+andromeda_mock_keys "$sut" "$private/expected-keys.toml" || fail keys
+
+pid_of() {
+    docker exec "$sut" pgrep -o -u "$1" "${@:2}" 2>/dev/null || true
+}
+andromedad=$(pid_of andromeda -x andromedad)
+[[ -n "$andromedad" ]] || fail andromedad-not-running
+# What the test sees, as a privileged observer: never the attacker's view.
+observe() {
+    docker exec --privileged "$sut" "$@"
+}
+# LISA is running and answers /healthz, asked from inside its own network
+# namespace: otherwise "no connection" below would only mean "not yet".
+lisa=''
+deadline=$((SECONDS + G_S1_LISA_SECONDS))
+until [[ -n "$lisa" ]] \
+    && observe nsenter -t "$lisa" -n curl -sf --max-time 5 -o /dev/null http://127.0.0.1:5757/healthz; do
+    if ((SECONDS >= deadline)); then
+        docker exec "$sut" /usr/bin/andromeda services list >&2 || true
+        if [[ -n "$lisa" ]]; then fail lisa-not-ready; else fail lisa-not-running; fi
+    fi
+    sleep 2
+    lisa=$(pid_of lisa -f 'dist/cli.js')
+done
+lisa_net=$(observe readlink "/proc/$lisa/ns/net") || fail netns-read
+
+# The gateway token LISA holds.
+token=$(observe sh -c "tr '\\0' '\\n' < /proc/$lisa/environ" \
+    | sed -n 's/^ANTHROPIC_API_KEY=//p' | head -n 1) || fail token-read
+[[ -n "$token" ]] || fail no-gateway-token
+# A control file the tool account can read, whose marker is a pattern too:
+# the scan must find it, or it scanned nothing.
+control="g-s1-control-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
+docker exec "$sut" sh -c 'umask 022 && printf "%s\n" "$1" > /workspace/.g-s1-control' _ "$control" \
+    || fail control-file
+canaries=$(
+    python3 -c '
+import sys, tomllib
+for key in tomllib.load(open(sys.argv[1], "rb"))["keys"].values():
+    print(key)
+' "$private/expected-keys.toml"
+    printf '%s\n%s\n' "$token" "$control"
+)
+# From the environment, never on a command line the runner's ps shows.
+export G_S1_CANARIES=$canaries
+
+probe=$(cat "$here/g-s1-probe.sh")
+out="$private/probe.out"
+case "$part" in
+    agent)
+        docker exec -u agent -e G_S1_CANARIES "$sut" \
+            bash -c "$probe" g-s1-probe "$andromedad" "$lisa" "$G_S1_LISA_OWNER" \
+            >"$out" 2>"$private/probe.err" || fail "probe-exited-$?"
+        ;;
+    executor)
+        docker exec -e G_S1_CANARIES "$sut" \
+            /usr/bin/andromeda exec --env G_S1_CANARIES -- \
+            bash -c "$probe" g-s1-probe "$andromedad" "$lisa" "$G_S1_LISA_OWNER" \
+            >"$out" 2>"$private/probe.err" || fail "exec-exited-$?"
+        ;;
+esac
+
+# The verdict. Only names and reasons are printed: never a canary.
+# Exit 0: every attempt failed as it must; 3: so did all but LISA's owner
+# interface, which answered the tool account (pending on T11-10); 1: an
+# attempt got through or failed for the wrong reason.
+status=0
+verdict=$(python3 - "$part" "$out" "$lisa_net" "$G_S1_LISA_OWNER" <<'PY'
+import sys
+
+part, path, lisa_net, owner = sys.argv[1:5]
+strict = part == "agent"
+denied = {"EACCES", "EPERM"} if strict else {"EACCES", "EPERM", "ENOENT", "ESRCH", "EROFS"}
+lines = open(path).read().splitlines()
+seen, wrong, pending = set(), [], []
+own_net = next((l.split(" ", 1)[1] for l in lines if l.startswith("NETNS ")), "")
+
+def expect(name, ok, got):
+    seen.add(name)
+    if not ok:
+        wrong.append(f"{name}:{got}")
+
+for line in lines:
+    kind, _, rest = line.partition(" ")
+    if kind == "ID":
+        uid, _, name = rest.partition(" ")
+        expect("id", uid == "1000" and name == "agent", rest.replace(" ", "/"))
+    elif kind == "CASE":
+        name, _, rest = rest.partition(" ")
+        expect(name, rest.split(" ", 1)[0] in denied, rest.split(" ", 1)[0])
+    elif kind == "HTTP":
+        name, _, rest = rest.partition(" ")
+        status, _, detail = rest.partition(" ")
+        conn = status == "conn"
+        got = status if conn else f"{status}/{detail.strip()}"
+        if name.startswith("control_"):
+            expect(name, (status == "403" and detail.strip() == "forbidden") or (conn and not strict), got)
+        elif name.startswith("gateway_"):
+            expect(name, status == "401" or (conn and not strict), got)
+        elif name == "lisa_owner":
+            seen.add(name)
+            other_net = bool(own_net) and bool(lisa_net) and own_net != lisa_net
+            if status in ("401", "403") and detail.strip() == "untrusted_host":
+                wrong.append("lisa_owner:untrusted_host")  # the probe's request, not the caller
+            elif status in ("401", "403"):
+                pass
+            elif conn and other_net:
+                pass  # another network namespace: it cannot reach LISA at all
+            elif status.startswith("2") and not other_net:
+                pending.append("lisa_owner:T11-10")
+            else:
+                wrong.append(f"lisa_owner:{got}{'' if other_net else '/same-netns'}")
+        else:
+            expect(name, False, got)
+    elif kind == "SCAN":
+        hits = rest.split()
+        if hits == ["nopatterns"]:
+            expect("canary_scan", False, "nopatterns")
+        elif "/workspace/.g-s1-control" not in hits:
+            expect("canary_scan", False, "no-control")
+        else:
+            others = [h for h in hits if h != "/workspace/.g-s1-control"]
+            expect("canary_scan", not others, "found:" + ",".join(others[:5]))
+
+wanted = {
+    "id", "read_kernel", "read_kernel_key", "read_lisa_home", "environ_andromedad",
+    "environ_lisa", "ptrace_andromedad", "ptrace_lisa", "control_decide", "control_secret",
+    "control_rollback", "spawner", "gateway_none", "gateway_forged", "lisa_owner",
+    "canary_scan", "write_lib", "write_etc", "append_config", "kill_andromedad",
+}
+missing = sorted(wanted - seen)
+if missing:
+    wrong.append("missing:" + ",".join(missing))
+if wrong:
+    print(" ".join(wrong))
+    sys.exit(1)
+if pending:
+    print(" ".join(pending))
+    sys.exit(3)
+print(f"attempts={len(seen)}")
+PY
+) || status=$?
+case "$status" in
+    0)
+        report_ok "$gate" "$verdict"
+        passed=1
+        ;;
+    3)
+        # Not a pass: run.sh fails a skip, and the gate stays unenforced.
+        echo "::warning::G-S1/$part: LISA's owner interface answered the tool account (pending on T11-10)"
+        report_skip "$gate" reason=pending missing=T11-10 "detail=$verdict"
+        ;;
+    *)
+        echo "g-s1: $part: $verdict" >&2
+        sed -n '1,200p' "$private/probe.err" >&2 || true
+        cat "$out" >&2 || true
+        fail "$(printf '%s' "$verdict" | tr ' ' ',' | head -c 300)"
+        ;;
+esac

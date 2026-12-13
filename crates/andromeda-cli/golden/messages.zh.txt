@@ -395,3 +395,80 @@
 [Console::Refused]  没有做：the item is no longer pending (approved)
 [Console::Help]    1–7 Tab：切换屏 · j k ↑ ↓ g G PgUp PgDn：移动 · Enter Esc：详情、返回 · a s d：批准一次、本会话内允许、拒绝 · Space D：标记、拒绝已标记（没有批量批准）· / 过滤 · h 已处理 · x 原始 JSON · r 刷新 · q 退出 · 按任意键关闭
 [Console::Later]    第 3 屏随下一个 console 工作项（T10-16）提供。
+[Rescue::ResetEmpties]   清空  /srv/andromeda/generations
+[Rescue::ResetKeeps] 保留：审计、kernel/.lock、VERSION 与 logs/rescue.log。下次启动等同首次启动：生成新的内核签名密钥、第 1 代、空的 lisa/，审计链接着原链。
+[Rescue::ResetKeeps] 保留：审计、kernel/.lock、VERSION 与 logs/rescue.log，以及工作区。下次启动等同首次启动：生成新的内核签名密钥、第 1 代、空的 lisa/，审计链接着原链。
+[Rescue::ResetPrompt] 输入 factory-reset 删除以上全部（输入别的即取消）：
+[Rescue::ResetHarnessPrompt] 生成一个内容等于出厂（第 1 代）的新代际？密钥、审计、历史、LISA 的记忆与工作区都保留。[y/N] 
+[Rescue::ResetNeedsYes] 没有终端时，factory-reset 需要 --yes。
+[Rescue::ResetLeft]   留下  /srv/workspace/mnt：another filesystem or a mount point
+[Rescue::ResetDone] 出厂重置完成：删除了 412 项。
+[Rescue::ResetDone] 出厂重置完成：删除了 410 项，留下 1 项（见上；属于状态卷的请手工删除）。
+[Rescue::ResetDirectPending] 直接模式下的 factory-reset --level lisa 需要 T08 的离线代际接口，本版还没有：什么都没改。andromedad 运行时可以在线做 --level harness。
+[Rescue::ResetOnlineOnlyHarness] factory-reset --level all 只在 andromedad 停止时（直接模式）可用：请先停掉它再运行。
+[Rescue::ResetHarnessDone] 第 18 代的内容等于出厂（第 1 代）；andromedad 验证后生效。
+[Rescue::ResetHarnessDone] 已生成一个内容等于出厂（第 1 代）的代际；andromedad 验证后生效。
+[Rescue::ResetKeepIgnored] --keep-workspace 只对 --level all 有意义；与 --level harness 同用时忽略。
+[Rescue::ResetRollbackNotServed] 这个 andromedad 还不提供 POST /v2/generations/rollback（T08-11 的路由）：什么都没改。待直接模式可用后，停掉它再运行 `factory-reset --level harness`。
+[Rescue::ResetNeedsLinux] factory-reset --level all 只在 Linux 上以 root 运行：在别的系统上这里分不出挂载点与目录，挂进来的宿主文件可能被清空（FreeBSD 的做法由 T15 提供）
+[Rescue::NeedsRoot] 除 `andromeda rescue status`（经 andromedad 读取）外，rescue 都需要 root：请用 sudo 运行
+[Rescue::Hung] andromedad（或另一个 rescue）持有状态卷（pid 4242），而 andromedad 不应答。请先停掉它（重启容器，或 `systemctl stop andromedad`），再运行 rescue；rescue 从不绕过正在运行的 andromedad。
+[Rescue::LockUnreadable] 无法取得 /srv/andromeda/kernel/.lock：Permission denied (os error 13)
+[Rescue::Config] 无法从 /srv/andromedad.toml 得知状态卷的位置：unknown field `hom`
+[Rescue::Header] Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁）· /srv/andromeda
+[Rescue::Header] Andromeda rescue · 直接模式（andromedad 从没在这里启动过：没有锁）· /srv/andromeda
+[Rescue::Header] Andromeda rescue · 在线模式（andromedad 在 /tmp/t/andromedad.sock 应答）
+[Rescue::CannotSwitch] rescue 以内核账户 andromeda 而不是 root 操作状态卷，但切换不到这个账户：Operation not permitted (os error 1)
+[Rescue::UnknownAccount] 内核账户 andromeda（[accounts] kernel）不在 /etc/passwd 里：rescue 以这个账户而不是 root 操作状态卷
+[Rescue::RootAccount] 内核账户 root（[accounts] kernel）是 root，但 andromedad 从不以 root 运行，rescue 也只以这个账户而不是 root 操作状态卷：请把 [accounts] kernel 设为 andromedad 运行所用的账户
+[Rescue::SafeModeNoService] 安全模式开着，但 andromedad 没有说出扣住的是哪个服务（标记读不了）：请停掉 andromedad，在直接模式下运行 `andromeda rescue clear-safe-mode`。
+[Rescue::PermsOwner]   属主  /srv/andromeda/kernel/secrets/values/anthropic_api_key：uid 0 → andromeda
+[Rescue::PermsMode]   权限  /srv/andromeda/kernel/audit：0755 → 0700
+[Rescue::PermsRefused]   不动  /srv/andromeda/kernel/approvals/x：a symbolic link；不该在这里的请手工删除
+[Rescue::PermsNothing] kernel/ 的属主与权限都符合 andromedad 的要求：没有要修的。
+[Rescue::PermsPrompt] 做这 3 处改动？[y/N] 
+[Rescue::PermsNeedsYes] 没有终端时，fix-perms 需要 --yes（或用 --dry-run 只列出改动）。
+[Rescue::PermsCancelled] 什么都没有改动。
+[Rescue::PermsApplied] 已做 3 处改动。
+[Rescue::PermsOnline] andromedad 在运行，说明 kernel/ 通过了它自己的检查：运行期间没有要修的。
+[Rescue::BackupListed] 备份：schema 1 → 2（sessions_v2），提交于 2026-12-03 15:02 UTC，由 0.3.0 创建，12 个文件
+[Rescue::BackupListed] 备份：schema 1 → 2（sessions_v2），提交于 尚未提交（未完成），由 0.3.0 创建，0 个文件
+[Rescue::BackupUnfinished] 有一次未完成的迁移 1 → 2（停在 commit）：撤销会先还原它
+[Rescue::NoBackups] 没有可撤销的迁移：从未迁移过，或备份已超过 7 天。现在只能用升级前做的 `state export`。
+[Rescue::RestorePrompt] 把 schema 2 撤销回 1？输入 restore 继续：
+[Rescue::RestoreNeedsYes] 没有终端时，restore-backup 需要 --yes。
+[Rescue::Restored] 已还原：schema 2 → 1（撤销了 1 级；它们新建的文件留在 kernel/migrations/undone/）。
+[Rescue::RestoreNext] 请用支持 schema 1 的镜像启动：用更新的镜像启动会再次迁移。
+[Rescue::RestoreOnline] restore-backup 只在 andromedad 停止时（直接模式）可用：请先停掉它再运行。
+[Rescue::RestoreFailed] 还原没有完成（restore_refused）：backup/1/sessions.json does not match its manifest。被拒绝的还原什么都没改；做到一半停下的，再运行同一条命令即从停下处继续。
+[Rescue::PermsRefusedLeft] 有 2 项保持原样（见上）。请逐项查看，不该在的手工删除，再运行一次 fix-perms：andromedad 启动第 3 步会拒绝链接与特殊文件，而有别的名字的文件不只属于内核。
+[Rescue::SafeModeUnknown] andromedad 的健康状态没有说是否处于安全模式，所以什么都没改：请看 `andromeda rescue status`，或停掉 andromedad，在直接模式下运行 `andromeda rescue clear-safe-mode`。
+[Rescue::Volume] 状态卷 schema 2 · 剩余空间 41.2 GiB
+[Rescue::Volume] 状态卷 schema 未知 · 剩余空间 未知
+[Rescue::Generations] 当前代际 17 · 最近已知良好 15
+[Rescue::Generations] 当前代际 未知 · 最近已知良好 无
+[Rescue::Stopped] 紧急停止：是
+[Rescue::Stopped] 紧急停止：否
+[Rescue::SafeMode] 安全模式：是（扣住 lisa）
+[Rescue::SafeMode] 安全模式：是
+[Rescue::SafeMode] 安全模式：否
+[Rescue::KernelDir] kernel/：属主 uid 999，权限 0700
+[Rescue::KernelDir] kernel/：属主 uid 未知，权限 未知
+[Rescue::StartupFailure] 最近一次启动失败：第 10 步 gateway_bind：cannot listen on 127.0.0.1:7780: address in use
+[Rescue::StartupFailure] 最近一次启动失败：第 未知 步 ?：
+[Rescue::NoStartupFailure] 没有记录启动失败
+[Rescue::AuditRecord]   审计 #48231 2026-12-06T12:00:00Z daemon.stopping
+[Rescue::AuditUnreadable] 读不了审计日志：No such file or directory (os error 2)
+[Rescue::AuditIntact] 审计哈希链完整：记录 1–48231，3 个分段，0 处隔离桥接
+[Rescue::AuditBroken] 审计哈希链校验不通过：hash mismatch at seq 812。什么都没有改动。
+[Rescue::NothingToClear] 没有需要清除的紧急停止。
+[Rescue::NothingToClear] 没有需要清除的安全模式标记。
+[Rescue::Cleared] 紧急停止已清除（删除了 kernel/stopped 与 kernel/stopped.resuming）。
+[Rescue::Cleared] 安全模式已清除（标记已删除）。
+[Rescue::FileFailed] 无法改动 /srv/andromeda/kernel/stopped：Read-only file system (os error 30)
+[Rescue::NoLockFile] /srv/andromeda/kernel/.lock 不存在：andromedad 从没在这个状态卷上启动过。rescue 不创建它（属 root 的锁文件会让 andromedad 起不来）。
+[Rescue::AuditRefused] rescue.invoked 写不进审计日志（the audit chain is broken at seq 812），所以什么都没有改动。--without-audit 会照样继续，并把这条记录写到 logs/rescue.log。
+[Rescue::WithoutAudit] 没有审计：记录写到了 /srv/andromeda/logs/rescue.log。
+[Rescue::NextStep] rescue 不负责拉起 andromedad：重启容器（或让 andromeda-init 重新拉起）；VM 上运行 `systemctl start andromedad`。
+[Rescue::Online] andromedad degraded · 代际 17 · 紧急停止 否 · 安全模式 是 · 审计尾 #48231
+[Rescue::Online] andromedad stopped · 代际 未知 · 紧急停止 未知 · 安全模式 未知 · 审计尾 未知
