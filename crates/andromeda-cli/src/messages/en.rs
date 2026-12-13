@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    ApprovalsMsg, BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg,
-    Step, Who,
+    ApprovalsMsg, BasisSignal, Code, ConsoleMsg, ConsoleState, DoctorMsg, ExecEnd, ExecMsg,
+    KeysMsg, Membership, Msg, OpsMsg, Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -272,6 +272,7 @@ pub(super) fn render(message: &Msg) -> String {
         ),
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
         Msg::Keys(message) => keys(message),
+        Msg::Console(message) => console(message),
         Msg::Ops(message) => ops(message),
         Msg::Approvals(message) => approvals(message),
         Msg::Exec(message) => exec(message),
@@ -1275,4 +1276,177 @@ fn gib(bytes: u64) -> String {
     #[allow(clippy::cast_precision_loss, reason = "a display value, one decimal")]
     let gib = bytes as f64 / f64::from(1u32 << 30);
     format!("{gib:.1} GiB")
+}
+
+fn console(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::NotOperator { principal } => format!(
+            "the console is for the operator; this account is the {principal} principal \
+             (see `andromeda whoami`)"
+        ),
+        ConsoleMsg::NotTerminal => "the console needs a terminal on stdin and stdout".to_owned(),
+        ConsoleMsg::DumbTerminal => "the console cannot draw on TERM=dumb".to_owned(),
+        ConsoleMsg::AgentEnvironment { evidence } => format!(
+            "this is the agent's working environment ({evidence}): do not make approvals here"
+        ),
+        ConsoleMsg::TopBar { .. } | ConsoleMsg::Tabs { .. } => console_frame(message),
+        ConsoleMsg::ListHeader => {
+            "   ID        KIND    RISK  TAINT  LEFT     SESSION   SUMMARY".to_owned()
+        }
+        ConsoleMsg::ListRow { .. } | ConsoleMsg::HandledRow { .. } => console_row(message),
+        ConsoleMsg::ListEmpty => "   Nothing is waiting for a person.".to_owned(),
+        ConsoleMsg::ListNotServed => {
+            "   This andromedad does not serve /v2/approvals yet.".to_owned()
+        }
+        ConsoleMsg::ListFilter {
+            filter,
+            shown,
+            total,
+        } => {
+            format!("   Filter \"{filter}\": {shown} of {total}")
+        }
+        ConsoleMsg::ListKeys => {
+            " Enter details   d deny   Space mark   D deny marked   / filter   \
+                                  h handled   r refresh   q quit"
+                .to_owned()
+        }
+        ConsoleMsg::HandledTitle => "   Recently handled".to_owned(),
+        ConsoleMsg::HandledNone => "   Nothing handled yet.".to_owned(),
+        ConsoleMsg::FileHeader { name, op, mode } => format!("── {op} {name} {mode} ──"),
+        ConsoleMsg::FileBinary { size, sha256 } => format!(
+            "   binary, {} bytes, sha256 {sha256}",
+            size.map_or_else(|| "?".to_owned(), |s| s.to_string())
+        ),
+        ConsoleMsg::FileTruncated => "   (the diff is cut here at 64 KiB)".to_owned(),
+        ConsoleMsg::DetailEnd => "── end ──".to_owned(),
+        ConsoleMsg::DetailMore { from, to, total } => {
+            format!("── lines {from}–{to} of {total} · PgDn for more ──")
+        }
+        ConsoleMsg::DetailKeys { can_approve, files } => format!(
+            " {}   d deny   x raw JSON{}   Esc back",
+            if *can_approve {
+                "a approve once   s allow for this session"
+            } else {
+                "(read to the end before approving)"
+            },
+            if *files { "   Tab next file" } else { "" }
+        ),
+        ConsoleMsg::ApprovePrompt { .. }
+        | ConsoleMsg::DenyPrompt
+        | ConsoleMsg::DenyMarkedPrompt { .. }
+        | ConsoleMsg::FilterPrompt { .. } => console_prompt(message),
+        ConsoleMsg::Approved { scope, seq } => format!(" Approved ({scope}){}", audit_seq(*seq)),
+        ConsoleMsg::Denied { seq } => format!(" Denied{}", audit_seq(*seq)),
+        ConsoleMsg::BatchDenied { denied, refused } => {
+            format!(" Denied {denied}; {refused} not denied")
+        }
+        ConsoleMsg::NothingMarked => " Mark items with Space first".to_owned(),
+        ConsoleMsg::ReadToTheEnd => {
+            " Read it to the end first (PgDn, G): only then can it be approved".to_owned()
+        }
+        ConsoleMsg::ScopeNotOffered { scope } => {
+            format!(" This item does not offer the {scope} scope")
+        }
+        ConsoleMsg::Refused { reason } => format!(" Not done: {reason}"),
+        ConsoleMsg::Help => "   1–7 Tab: screens · j k ↑ ↓ g G PgUp PgDn: move · Enter Esc: open, \
+                             back · a s d: approve once, for the session, deny · Space D: mark, \
+                             deny marked (there is no batch approval) · / filter · h handled · \
+                             x raw JSON · r refresh · q quit · any key closes this"
+            .to_owned(),
+        ConsoleMsg::Later { tab } => {
+            format!("   Screen {tab} comes with the next console work item (T10-16).")
+        }
+    }
+}
+
+fn audit_seq(seq: Option<u64>) -> String {
+    seq.map_or_else(String::new, |s| format!(", audit #{s}"))
+}
+
+fn console_frame(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::TopBar {
+            operator,
+            generation,
+            posture,
+            state,
+            time,
+        } => format!(
+            " Andromeda console · operator {operator} · generation {} · {} · {}   {time}",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string()),
+            posture.as_deref().unwrap_or("posture ?"),
+            match state {
+                ConsoleState::Running => "● running",
+                ConsoleState::Stopped => "■ stopped",
+                ConsoleState::Lost => "connection lost, retrying",
+            }
+        ),
+        ConsoleMsg::Tabs { pending, active } => {
+            let pending = pending.map_or_else(|| "?".to_owned(), |n| n.to_string());
+            let names = [
+                format!("1 Pending {pending}"),
+                "2 Tasks".to_owned(),
+                "3 Audit".to_owned(),
+                "4 Budget".to_owned(),
+                "5 Generations".to_owned(),
+                "6 Services".to_owned(),
+                "7 Stop".to_owned(),
+            ];
+            format!(" {}   ? help  q quit", super::tab_row(&names, *active))
+        }
+        _ => String::new(),
+    }
+}
+
+fn console_row(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::ListRow {
+            id,
+            kind,
+            risk,
+            tainted,
+            left,
+            session,
+            summary,
+        } => format!(
+            "{id:<9} {kind:<7} {risk:<5} {:<6} {:<8} {session:<9} {summary}",
+            if *tainted { "yes" } else { "no" },
+            left.as_deref().unwrap_or("-")
+        ),
+        ConsoleMsg::HandledRow {
+            id,
+            kind,
+            risk,
+            state,
+            session,
+            summary,
+        } => format!("   {id:<9} {kind:<7} {risk:<5} {state:<10} {session:<9} {summary}"),
+        _ => String::new(),
+    }
+}
+
+fn console_prompt(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::ApprovePrompt {
+            scope,
+            code,
+            typed,
+            tainted,
+        } => format!(
+            " {}Approve ({scope}): type {code} and Enter, Esc cancels: {typed}",
+            if *tainted {
+                "The session is tainted. "
+            } else {
+                ""
+            }
+        ),
+        ConsoleMsg::DenyPrompt => " Deny: Enter denies, Esc cancels".to_owned(),
+        ConsoleMsg::DenyMarkedPrompt { count } => {
+            format!(" Deny the {count} marked: Enter denies them, Esc cancels")
+        }
+        ConsoleMsg::FilterPrompt { typed } => {
+            format!(" Filter (Enter applies, Esc clears): {typed}")
+        }
+        _ => String::new(),
+    }
 }

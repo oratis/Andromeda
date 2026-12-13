@@ -893,6 +893,26 @@ TUI 放在 cargo feature `console` 之后（默认开启），空间敏感的平
 重绘由事件驱动（数据变化、按键、窗口尺寸变化）；只有待确认屏为了倒计时每秒重绘一次。
 连接中断时顶栏显示“连接中断，重试中”，按 1、2、5、10 秒退避，不自行退出。
 
+**现状（T10-15）**：[`src/console/`](../../../crates/andromeda-cli/src/console/mod.rs)（`app.rs` 状态与按键，`poll.rs` 轮询线程，`ui.rs` 绘制），
+单元测试在 [`console/tests.rs`](../../../crates/andromeda-cli/src/console/tests.rs)（按键与应答进、命令与 ratatui `TestBackend` 画出的文字出），二进制级测试在 [`tests/console.rs`](../../../crates/andromeda-cli/tests/console.rs)。
+
+- **运行条件**按上文的顺序，先于碰终端：`ANDROMEDA_SESSION`；祖先链（Linux 读 `/proc/<pid>/status`，至多 64 层；harness 与 tool 账户名取部署配置 `ANDROMEDA_CONFIG` 的 `[accounts]`，缺省 `lisa`、`agent`，uid 取自 `/etc/passwd`）；stdin 与 stdout 是终端；`TERM` 不是 `dumb`；最后才问 `GET /v2/whoami`。
+  agent 环境与非 operator 退出 4，没有终端退出 2。终端由 `Restore` 守卫恢复（退出、出错与 panic 都经过它）。
+- **轮询**：待确认线程先取一次，再按响应的 `rev` 长轮询（`wait_seconds=25`）；答 404 时显示“这个 andromedad 还不提供 /v2/approvals”，每 10 秒再试。
+  健康线程每 5 秒一次。失败按 1、2、5、10 秒退避，顶栏显示“连接中断，重试中”。主线程每秒至少重绘一次，倒计时因此是活的。第 2–7 屏的轮询随 T10-16。
+- **列表**：
+  - Enter 取 `GET /v2/approvals/{id}` 的完整事项，因为列表项没有 `subject` 与 `details`（F04 §5.4），所以从不凭列表里的那份做决定。
+  - `d` 拒绝所选；Space 标记，`D` 拒绝已标记。拒绝回传列表里的 `digest`（F04 §5.4 为此保留），不需要 `subject`。**没有批量批准键**，测试逐个按过 `a`、`s`、`A`、`S`。
+  - `/` 按 ID、种类、摘要、会话、风险过滤，不分大小写；`h` 显示最近处理，即 `GET /v2/approvals?state=all&limit=20` 里不是 `pending` 的前 5 条；`r` 立即刷新；`?` 帮助。
+- **详情**：
+  - 正文是 `approvals show` 的各行，渲染相同。变更再接 `details.files` 里的每个文件：标题、统一差异（或二进制的大小与摘要）、截断标注。`Tab` 跳到下一个文件，`x` 切换原始 JSON；把原始 JSON 读到末尾**不**算读完。
+  - `a` 与 `s` 只在正文最后一行上过屏、且事项提供该范围时有效，之后要输入随机确认码，输错不发送。
+  - 发送前在本地核对摘要。调用重算 `call_subject`，与 `approvals approve` 相同。变更按 T08 §4.5 从 `details` 重算（`app::change_digest`），覆盖 `base_generation`、`proposer`、各操作的 op/domain/path（put 再加 mode 与 sha256）和 `classification`，不含 `size`。
+    这个算法与 harness 的 `Proposal::content_digest` 一致，测试直接对照 harness 的实现：CLI 为此新增对 `andromeda-harness` 的 dev 依赖，不在 normal 依赖里。所以 `approvals approve` 不批准的变更，在 console 里能批准。
+  - 决定体带 `"surface": "console"`。结果，以及失败时与 `approvals` 相同的说明（`decision_failed`），显示在状态行。事项在别处被决定后，打开的详情变为不可决定。
+- **crate**：`ratatui` 0.30.2（`default-features = false, features = ["crossterm"]`）与 `crossterm` 0.29.0，都用 `=` 钉住，放在 feature `console` 之后（默认开启）。
+  锁文件新增 46 个包，许可证都在 `deny.toml` 的允许列表内；signal-hook 0.3 与 0.4 并存，`multiple-versions = "warn"`。release 二进制实测（macOS arm64，2026-12-12）5.07 MiB，关掉 `console` 是 4.61 MiB，目标不超过 6 MB（上文的 2.8 MB 是更早的实测）。
+
 ### 4.8 rescue
 
 `andromeda rescue` 不依赖 LISA，也不依赖 `andromedad`。它按下面的顺序判断模式：
@@ -1063,7 +1083,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | T10-12 | `approvals` 四条子命令：确认码、摘要回传、文本转义 | T04-10、F04 | M2 | 3 人日 |
 | T10-13 | `gen`、`change`、`session` | T08-5 至 T08-12 | M2 | 3 人日 |
 | T10-14 | `audit verify|export`、`doctor --footprint` | T03、F06 | M2 | 2.5 人日 |
-| T10-15 | console 框架：事件循环、轮询线程、顶栏、待确认列表与两种详情 | T10-12 | M2 | 5 人日 |
+| T10-15 | console 框架：事件循环、轮询线程、顶栏、待确认列表与两种详情。现状见 §4.7 | T10-12 | M2 | 5 人日 |
 | T10-16 | console 其余各屏与 `--viewer` 模式。现状：方案 A 下 `--viewer` 属 v0.3（图形桌面的面板），其余各屏在 v0.2.0 | T10-15、T04-13 | M2（`--viewer` 在 M3） | 4 人日 |
 | T10-17 | rescue：模式判定、直接模式各步骤、在线模式 | T03 与 T08 的离线接口、F07 | M2 | 5 人日 |
 | T10-18 | `state export|import` | T03、F07 | M2 | 3 人日 |

@@ -211,16 +211,16 @@ fn resolve(context: &Context, client: &Client, text: &str) -> Result<String, Cli
     }
 }
 
-fn items(answer: &Value) -> Vec<Value> {
+pub(crate) fn items(answer: &Value) -> Vec<Value> {
     answer["approvals"].as_array().cloned().unwrap_or_default()
 }
 
-fn item_path(id: &str) -> String {
+pub(crate) fn item_path(id: &str) -> String {
     format!("/v2/approvals/{}", percent_encode(id))
 }
 
 /// `L3` for `l3_external_side_effect`.
-fn risk(item: &Value) -> String {
+pub(crate) fn risk(item: &Value) -> String {
     item["risk"]
         .as_str()
         .and_then(|risk| risk.split('_').next())
@@ -231,7 +231,7 @@ fn risk(item: &Value) -> String {
 }
 
 /// Time left until `expires_at`: `08:41` under an hour, `23:58h` beyond.
-fn left(item: &Value, now: DateTime<Utc>) -> Option<String> {
+pub(crate) fn left(item: &Value, now: DateTime<Utc>) -> Option<String> {
     let until: DateTime<Utc> = item["expires_at"].as_str()?.parse().ok()?;
     let seconds = (until - now).num_seconds().max(0);
     Some(if seconds < 3600 {
@@ -241,7 +241,7 @@ fn left(item: &Value, now: DateTime<Utc>) -> Option<String> {
     })
 }
 
-fn short(id: &Value) -> String {
+pub(crate) fn short(id: &Value) -> String {
     id.as_str().map_or_else(
         || "—".to_owned(),
         |id| sanitize_line(&id.chars().take(8).collect::<String>()),
@@ -508,7 +508,7 @@ fn action_lines(index: usize, action: &Value) -> Vec<String> {
     }
 }
 
-fn text(value: &Value) -> Option<String> {
+pub(crate) fn text(value: &Value) -> Option<String> {
     value.as_str().map(sanitize_line)
 }
 
@@ -651,13 +651,13 @@ fn reasons_of(item: &Value) -> Vec<String> {
 
 /// Whether the item is tainted: the checked subject's flag (the digest
 /// binds it), or the item's.
-fn tainted(item: &Value) -> bool {
+pub(crate) fn tainted(item: &Value) -> bool {
     item["subject"]["tainted"] == true || item["tainted"] == true
 }
 
 /// The item as `show` prints it (F04 §3.2's order: the taint and what it
 /// would do first).
-fn show_lines(output: Output, item: &Value, now: DateTime<Utc>) -> Vec<String> {
+pub(crate) fn show_lines(output: Output, item: &Value, now: DateTime<Utc>) -> Vec<String> {
     let render = |message: ApprovalsMsg| output.render(&Msg::Approvals(message));
     let details = &item["details"];
     let mut lines = vec![
@@ -741,7 +741,7 @@ fn show(context: &Context, id: &str) -> Result<(), CliError> {
 
 /// A call's digest as F04 §5.3 defines it, from the subject andromedad
 /// sent.
-fn call_digest(subject: &Value) -> String {
+pub(crate) fn call_digest(subject: &Value) -> String {
     let mut hash = Sha256::new();
     hash.update(andromeda_policy::APPROVAL_DOMAIN.as_bytes());
     hash.update(canonical_json::to_string(subject).as_bytes());
@@ -750,7 +750,7 @@ fn call_digest(subject: &Value) -> String {
 
 /// What a decision needs before it is sent: the item pending, a digest
 /// given matching, and the digest checked here (F04 §3.2 rule 5).
-fn checked(
+pub(crate) fn checked(
     output: Output,
     item: &Value,
     given: Option<&str>,
@@ -809,7 +809,7 @@ fn decide(context: &Context, client: &Client, id: &str, body: &Value) -> Result<
 }
 
 /// F04 §4.2's refusals of a decision, said plainly.
-fn decision_failed(output: Output, client: &Client, error: &ClientError) -> CliError {
+pub(crate) fn decision_failed(output: Output, client: &Client, error: &ClientError) -> CliError {
     let ClientError::Http(failure) = error else {
         return CliError::from_client(error, client, output);
     };

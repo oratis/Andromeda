@@ -334,3 +334,44 @@
 [Doctor::OfflineStartupFailure] 启动     最近一次启动失败：config_invalid：bad toml。
 [Doctor::OfflineCheck] 自检     andromedad --check 以 78 退出：andromedad.toml: unknown key
 [Doctor::OfflineCheck] 自检     andromedad --check 未结束
+[Console::NotOperator] console 只给 operator 用；这个账户是 viewer 主体（见 `andromeda whoami`）
+[Console::NotTerminal] console 需要 stdin 与 stdout 都是终端
+[Console::DumbTerminal] TERM=dumb 时 console 无法绘制
+[Console::AgentEnvironment] 这是 agent 的工作环境（ANDROMEDA_SESSION is set），不要在这里做批准
+[Console::TopBar]  Andromeda console · operator alice · 代际 17 · disposable/full/enforced · ● 运行中   15:21:44Z
+[Console::TopBar]  Andromeda console · operator alice · 代际 ? · 姿态 ? · ■ 已停止   15:21:44Z
+[Console::TopBar]  Andromeda console · operator alice · 代际 ? · 姿态 ? · 连接中断，重试中   15:21:44Z
+[Console::Tabs]  [1 待确认 2]  2 任务  3 审计  4 预算  5 代际  6 服务  7 紧急停止   ? 帮助  q 退出
+[Console::Tabs]  1 待确认 ?  2 任务  [3 审计]  4 预算  5 代际  6 服务  7 紧急停止   ? 帮助  q 退出
+[Console::ListHeader]    ID        种类    风险  污点   剩余     会话      摘要
+[Console::ListRow] 0b6f2c1e  call    L3    是      08:41    7979a783  git push origin main
+[Console::ListRow] 5d21aa07  change  L3    否      -        -         repo_digest
+[Console::ListEmpty]    没有等人决定的事项。
+[Console::ListNotServed]    这个 andromedad 还不提供 /v2/approvals。
+[Console::ListFilter]    过滤“git”：2 项中的 1 项
+[Console::ListKeys]  Enter 详情   d 拒绝   Space 标记   D 拒绝已标记   / 过滤   h 显示已处理   r 刷新   q 退出
+[Console::HandledTitle]    最近处理
+[Console::HandledRow]    a41c9f03  call    L3    已拒绝     7979a783  curl -X POST https://hooks.example.net/
+[Console::HandledRow]    c0ffee00  change  L2    已过期     -         repo_digest
+[Console::HandledNone]    还没有处理过的事项。
+[Console::FileHeader] ── put andromeda:tools/repo_digest/tool.toml 0644 ──
+[Console::FileBinary]    二进制，20480 字节，sha256 77ab
+[Console::FileBinary]    二进制，? 字节，sha256 
+[Console::FileTruncated]    （差异超过 64 KiB，在此截断）
+[Console::DetailEnd] ── 已到末尾 ──
+[Console::DetailMore] ── 第 1–9 行，共 31 行 · PgDn 继续 ──
+[Console::DetailKeys]  a 批准一次   s 本会话内允许   d 拒绝   x 原始 JSON   Esc 返回
+[Console::DetailKeys]  （读到末尾后才能批准）   d 拒绝   x 原始 JSON   Tab 切换文件   Esc 返回
+[Console::ApprovePrompt]  会话带污点。批准（once）：输入 KQTW 后回车，Esc 取消：KQ
+[Console::DenyPrompt]  拒绝：回车拒绝，Esc 取消
+[Console::DenyMarkedPrompt]  拒绝已标记的 3 项：回车拒绝，Esc 取消
+[Console::FilterPrompt]  过滤（回车应用，Esc 清除）：git
+[Console::Approved]  已批准（session），审计 #48231
+[Console::Denied]  已拒绝
+[Console::BatchDenied]  已拒绝 2 项；1 项没有拒绝
+[Console::NothingMarked]  先用 Space 标记事项
+[Console::ReadToTheEnd]  先读到末尾（PgDn、G）才能批准
+[Console::ScopeNotOffered]  这个事项不提供 session 范围
+[Console::Refused]  没有做：the item is no longer pending (approved)
+[Console::Help]    1–7 Tab：切换屏 · j k ↑ ↓ g G PgUp PgDn：移动 · Enter Esc：详情、返回 · a s d：批准一次、本会话内允许、拒绝 · Space D：标记、拒绝已标记（没有批量批准）· / 过滤 · h 已处理 · x 原始 JSON · r 刷新 · q 退出 · 按任意键关闭
+[Console::Later]    第 3 屏随下一个 console 工作项（T10-16）提供。

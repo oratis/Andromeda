@@ -3,6 +3,8 @@
 #[allow(dead_code)]
 mod client;
 mod cmd;
+#[cfg(feature = "console")]
+mod console;
 mod failure;
 mod gate;
 #[cfg(test)]
@@ -121,6 +123,10 @@ enum Command {
     },
     /// Lift the emergency stop (asks for a confirmation code; `--yes` skips it).
     Resume,
+    /// The operator's terminal view: what waits for a person, decided
+    /// here (T10 §4.7).
+    #[cfg(feature = "console")]
+    Console,
     /// What asks a person: list, show, approve or deny it (operator).
     Approvals {
         #[command(subcommand)]
@@ -602,6 +608,8 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Services { command } => cmd::control::services(&context, &command),
         Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
         Command::Approvals { command } => cmd::approvals::run(&context, &command),
+        #[cfg(feature = "console")]
+        Command::Console => console::run(&context),
         Command::Resume => cmd::control::resume(&context),
         Command::Doctor(args) => cmd::doctor::run(&context, &args),
         Command::Exec(args) => cmd::exec::exec(&context, &args),
