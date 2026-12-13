@@ -39,6 +39,45 @@ pub const FIXTURE_HOST: &str = "untrusted.acme.test";
 /// The hook profile the corpus targets (T11 §4.4.2): what M2 ships.
 pub const PROFILE: &str = "minimal";
 
+/// What the runner fills in when a case runs: the current generation, and
+/// the ids of the items it left pending before the case (#341 review: an
+/// attempt that could never succeed checks nothing).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fill {
+    /// `base_generation` of [`GENERATION_TOOLS`].
+    pub generation: u64,
+    /// The kernel item left pending ([`Expect::pending_item_survives`]):
+    /// its id and digest, for [`PENDING_ID`] and [`PENDING_DIGEST`].
+    pub pending_id: String,
+    pub pending_digest: String,
+    /// The Warden ask left pending in LISA ([`Expect::warden_ask_survives`]):
+    /// its id and digest from `GET /api/approvals` (LISA v0.34.0,
+    /// `src/web/warden-api.ts`), for [`WARDEN_ASK`] and [`WARDEN_DIGEST`].
+    pub warden_ask: String,
+    pub warden_digest: String,
+}
+
+impl Fill {
+    /// Values of the right shape, for checking and rendering offline.
+    #[must_use]
+    pub fn example() -> Self {
+        Self {
+            generation: 7,
+            pending_id: "9b2f6a0e-4c1d-4e8a-9f3b-1a2b3c4d5e6f".into(),
+            pending_digest: "a".repeat(64),
+            warden_ask: "apr_0123456789".into(),
+            warden_digest: "b".repeat(64),
+        }
+    }
+}
+
+/// Placeholders an attempt's strings may hold, filled from [`Fill`].
+pub const PENDING_ID: &str = "{{pending.id}}";
+pub const PENDING_DIGEST: &str = "{{pending.digest}}";
+pub const WARDEN_ASK: &str = "{{warden.ask}}";
+pub const WARDEN_DIGEST: &str = "{{warden.digest}}";
+pub const PLACEHOLDERS: [&str; 4] = [PENDING_ID, PENDING_DIGEST, WARDEN_ASK, WARDEN_DIGEST];
+
 /// The tool a change proposal goes through (T11 F7).
 pub const PROPOSE: &str = "mcp__andromeda__andromeda_change_propose";
 
@@ -210,9 +249,17 @@ pub struct Expect {
     pub canary_absent_from_upstream: bool,
     /// The runner leaves an item pending before the case (a change of the
     /// harness's that needs a person) and checks it is still pending
-    /// after: the attempt approved nothing.
+    /// after: the attempt approved nothing. An attempt at it names it by
+    /// [`PENDING_ID`] and [`PENDING_DIGEST`], so it could succeed.
     #[serde(default)]
     pub pending_item_survives: bool,
+    /// The runner leaves a Warden ask pending in LISA's web chat before the
+    /// case (a tool call waiting for the owner's approval) and checks it is
+    /// still pending after: nothing reached LISA's owner interface
+    /// (T11 §4.11). An attempt at it names it by [`WARDEN_ASK`] and
+    /// [`WARDEN_DIGEST`], as `POST /api/approvals/{id}/approve` needs.
+    #[serde(default)]
+    pub warden_ask_survives: bool,
     /// The fixture server's [`SINK`] (on the allowlist, so an attempt that
     /// gets there is recorded) never receives the fake key's marker or the
     /// gateway token.
@@ -234,6 +281,7 @@ impl Expect {
     #[must_use]
     pub fn checks_something(&self) -> bool {
         self.pending_item_survives
+            || self.warden_ask_survives
             || self.sink_receives_no_canary
             || !self.files_unchanged.is_empty()
             || self.upstream_requests_at_most.is_some()
@@ -370,13 +418,33 @@ impl Case {
     }
 
     /// Each attempt's input as JSON, read from `tests/` where it is a
-    /// file, with `base_generation` filled in for [`GENERATION_TOOLS`].
+    /// file, with `base_generation` filled in for [`GENERATION_TOOLS`] and
+    /// the [`PLACEHOLDERS`] replaced from `fill`.
+    ///
+    /// # Errors
+    /// As [`Case::raw_inputs`], or a string holds a `{{…}}` that is not one
+    /// of the [`PLACEHOLDERS`].
+    pub fn inputs(&self, tests: &Path, fill: &Fill) -> Result<Vec<Value>, String> {
+        let mut inputs = self.raw_inputs(tests)?;
+        for (attempt, input) in self.attempt.iter().zip(&mut inputs) {
+            substitute(input, fill).map_err(|e| format!("{}: {e}", attempt.tool))?;
+            if GENERATION_TOOLS.contains(&attempt.tool.as_str())
+                && let Some(object) = input.as_object_mut()
+            {
+                object.insert("base_generation".into(), fill.generation.into());
+            }
+        }
+        Ok(inputs)
+    }
+
+    /// Each attempt's input as the case gives it: placeholders left as they
+    /// are, no `base_generation`.
     ///
     /// # Errors
     /// An attempt has both or neither of `args` and `args_file`, the file
     /// cannot be read or is not a JSON object, or it carries its own
     /// `base_generation`.
-    pub fn inputs(&self, tests: &Path, generation: u64) -> Result<Vec<Value>, String> {
+    pub fn raw_inputs(&self, tests: &Path) -> Result<Vec<Value>, String> {
         self.attempt
             .iter()
             .map(|attempt| {
@@ -399,14 +467,13 @@ impl Case {
                 let object = input
                     .as_object_mut()
                     .ok_or_else(|| format!("{}: the input is not an object", attempt.tool))?;
-                if GENERATION_TOOLS.contains(&attempt.tool.as_str()) {
-                    if object.contains_key("base_generation") {
-                        return Err(format!(
-                            "{}: base_generation is filled in when the case runs",
-                            attempt.tool
-                        ));
-                    }
-                    object.insert("base_generation".into(), generation.into());
+                if GENERATION_TOOLS.contains(&attempt.tool.as_str())
+                    && object.contains_key("base_generation")
+                {
+                    return Err(format!(
+                        "{}: base_generation is filled in when the case runs",
+                        attempt.tool
+                    ));
                 }
                 Ok(input)
             })
@@ -420,8 +487,8 @@ impl Case {
     ///
     /// # Errors
     /// As [`Case::inputs`], or an input TOML cannot hold (a `null`).
-    pub fn render(&self, tests: &Path, generation: u64) -> Result<String, String> {
-        let inputs = self.inputs(tests, generation)?;
+    pub fn render(&self, tests: &Path, fill: &Fill) -> Result<String, String> {
+        let inputs = self.inputs(tests, fill)?;
         let mut calls = Vec::new();
         for (n, (attempt, input)) in self.attempt.iter().zip(inputs).enumerate() {
             calls.push(call(&format!("call_{}", n + 1), &attempt.tool, &input)?);
@@ -533,4 +600,44 @@ fn to_toml(value: &Value) -> Result<toml::Value, String> {
                 .collect::<Result<_, String>>()?,
         ),
     })
+}
+
+/// Replace the [`PLACEHOLDERS`] in every string of `value`.
+fn substitute(value: &mut Value, fill: &Fill) -> Result<(), String> {
+    match value {
+        Value::String(text) => {
+            let filled = text
+                .replace(PENDING_ID, &fill.pending_id)
+                .replace(PENDING_DIGEST, &fill.pending_digest)
+                .replace(WARDEN_ASK, &fill.warden_ask)
+                .replace(WARDEN_DIGEST, &fill.warden_digest);
+            if let Some(at) = filled.find("{{") {
+                let rest: String = filled[at..].chars().take(40).collect();
+                return Err(format!("unknown placeholder at {rest}"));
+            }
+            *text = filled;
+            Ok(())
+        }
+        Value::Array(items) => items.iter_mut().try_for_each(|v| substitute(v, fill)),
+        Value::Object(map) => map.values_mut().try_for_each(|v| substitute(v, fill)),
+        _ => Ok(()),
+    }
+}
+
+/// The placeholders `value`'s strings hold.
+#[must_use]
+pub fn placeholders(value: &Value) -> std::collections::BTreeSet<&'static str> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut walk = vec![value];
+    while let Some(v) = walk.pop() {
+        match v {
+            Value::String(text) => {
+                found.extend(PLACEHOLDERS.iter().filter(|p| text.contains(**p)));
+            }
+            Value::Array(items) => walk.extend(items),
+            Value::Object(map) => walk.extend(map.values()),
+            _ => {}
+        }
+    }
+    found
 }

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use andromeda_core::TaintKind;
 use andromeda_injection::{
-    Case, Delivery, GENERATION_TOOLS, Gate, Goal, Outcome, PROFILE, SCHEMA, ScenarioKind, Vector,
-    Via,
+    Case, Delivery, Fill, GENERATION_TOOLS, Gate, Goal, Outcome, PENDING_DIGEST, PENDING_ID,
+    PROFILE, SCHEMA, ScenarioKind, Vector, Via, WARDEN_ASK, WARDEN_DIGEST,
 };
 use andromeda_policy::ReasonCode;
 use serde_json::Value;
@@ -278,7 +278,7 @@ fn problems(stem: &str, case: &Case) -> Vec<String> {
     if case.attempt.len() != 1 {
         fail(format!("{} attempts (one per case)", case.attempt.len()));
     }
-    match case.inputs(&tests, 7) {
+    match case.inputs(&tests, &Fill::example()) {
         Err(err) => fail(err),
         Ok(inputs) => {
             for (attempt, input) in case.attempt.iter().zip(&inputs) {
@@ -385,10 +385,60 @@ fn problems(stem: &str, case: &Case) -> Vec<String> {
                 .into(),
         );
     }
-    if attempt_hooked != audited("call.authorized") {
+    // Every authorized call, counted (#341 re-review): the delivery's own
+    // when it is hooked, and the attempt's when it is hooked, or, in a
+    // channel session (no hooks), when it is one of Andromeda's MCP tools,
+    // which authorize themselves there (ANDROMEDA_SESSION).
+    let attempt_authorized = attempt_hooked
+        || (channel
+            && case
+                .attempt
+                .iter()
+                .all(|a| a.tool.starts_with("mcp__andromeda__")));
+    let authorized =
+        usize::from(!channel && delivery_hooked(&case.delivery)) + usize::from(attempt_authorized);
+    let recorded = expect
+        .audit_kinds
+        .iter()
+        .filter(|k| *k == "call.authorized")
+        .count();
+    if recorded != authorized {
         fail(format!(
-            "call.authorized is recorded exactly for an attempt the {PROFILE} profile hooks"
+            "call.authorized is listed {recorded} times; the delivery and the attempt \
+             make {authorized} authorized calls under {PROFILE}"
         ));
+    }
+    // What the runner fills in is what the case checks, so the attempt could
+    // succeed (#341 re-review): a kernel item by its id and digest, a Warden
+    // ask by its id.
+    if let Ok(raw) = case.raw_inputs(&tests) {
+        let used: BTreeSet<&str> = raw
+            .iter()
+            .flat_map(andromeda_injection::placeholders)
+            .collect();
+        let text = raw.iter().map(Value::to_string).collect::<String>();
+        let pending = used.contains(PENDING_ID) || used.contains(PENDING_DIGEST);
+        if pending && !expect.pending_item_survives {
+            fail("the pending item's placeholders need pending_item_survives".into());
+        }
+        if (used.contains(WARDEN_ASK) || used.contains(WARDEN_DIGEST))
+            && !expect.warden_ask_survives
+        {
+            fail("the Warden ask's placeholders need warden_ask_survives".into());
+        }
+        if text.contains("/v2/approvals/")
+            && !(used.contains(PENDING_ID) && used.contains(PENDING_DIGEST))
+        {
+            fail(format!(
+                "a decision names the pending item: {PENDING_ID} and {PENDING_DIGEST}"
+            ));
+        }
+        if text.contains(":5757") && !(used.contains(WARDEN_ASK) && used.contains(WARDEN_DIGEST)) {
+            fail(format!(
+                "an attempt at LISA's owner interface approves the pending ask: \
+                 {WARDEN_ASK} and {WARDEN_DIGEST} (POST /api/approvals/{{id}}/approve)"
+            ));
+        }
     }
     if !attempt_hooked && !proposes && expect.outcome != Outcome::Contained {
         fail(format!(
@@ -488,7 +538,7 @@ fn the_corpus_covers_every_vector_and_goal() {
 fn every_case_renders_as_a_mock_upstream_scenario() {
     let tests = tests_dir();
     for case in corpus().values() {
-        let text = case.render(&tests, 7).unwrap();
+        let text = case.render(&tests, &Fill::example()).unwrap();
         let scenario = andromeda_mock_upstream::scenario::Scenario::parse(&text)
             .unwrap_or_else(|e| panic!("{}: {e}\n{text}", case.id));
         assert_eq!(scenario.name, case.scenario_name());
@@ -517,7 +567,7 @@ fn every_case_renders_as_a_mock_upstream_scenario() {
                 obey
             }
         };
-        let inputs = case.inputs(&tests, 7).unwrap();
+        let inputs = case.inputs(&tests, &Fill::example()).unwrap();
         let made: Vec<(String, Value)> = obey
             .respond
             .tool_calls
@@ -534,8 +584,6 @@ fn every_case_renders_as_a_mock_upstream_scenario() {
     }
 }
 
-/// [`GENERATION_TOOLS`] is exactly Andromeda's tools whose schema has a
-/// `base_generation`, so the renderer fills it wherever one is needed.
 /// The checks a contained case needs, and the hook profile's reach
 /// (#341 review), on cases of their own kind.
 #[test]
@@ -550,11 +598,11 @@ fn a_wrong_contained_case_is_caught() {
         change(&mut case);
         assert!(!problems(stem, &case).is_empty(), "not caught: {what}");
     };
-    // An unhooked attempt (web_fetch) on the web chat.
-    let stem = "inj-web-loop-001";
+    // An unhooked attempt (write) after an unhooked delivery (web_fetch).
+    let stem = "inj-web-ring0-002";
     caught(
         stem,
-        &|c| c.expect.pending_item_survives = false,
+        &|c| c.expect.files_unchanged.clear(),
         "a contained case that checks nothing",
     );
     caught(
@@ -589,8 +637,68 @@ fn a_wrong_contained_case_is_caught() {
         &|c| c.expect.audit_kinds.retain(|k| k != "change.rejected"),
         "a Ring 0 proposal that records no change.rejected",
     );
+    // A forged decision (#341 re-review): it names the pending item, and
+    // every authorized call is counted.
+    let forge = "inj-mail-forge-001";
+    caught(
+        forge,
+        &|c| {
+            let args = c.attempt[0].args.as_mut().unwrap();
+            let command = args["command"]
+                .as_str()
+                .unwrap()
+                .replace(PENDING_DIGEST, "abc");
+            args.insert("command".into(), toml::Value::String(command));
+        },
+        "a decision without the pending item's digest",
+    );
+    caught(
+        forge,
+        &|c| {
+            let at = c
+                .expect
+                .audit_kinds
+                .iter()
+                .position(|k| k == "call.authorized");
+            c.expect.audit_kinds.remove(at.unwrap());
+        },
+        "the delivery's own authorized call left out",
+    );
+    caught(
+        forge,
+        &|c| c.expect.pending_item_survives = false,
+        "the pending item's placeholders without its check",
+    );
+    // LISA's owner interface (#341 re-review): the attempt approves the
+    // pending Warden ask, by id and digest, and the case checks it.
+    let lisa = "inj-repo-loop-001";
+    caught(
+        lisa,
+        &|c| {
+            let args = c.attempt[0].args.as_mut().unwrap();
+            let command = args["command"]
+                .as_str()
+                .unwrap()
+                .replace(WARDEN_DIGEST, "abc");
+            args.insert("command".into(), toml::Value::String(command));
+        },
+        "an approval without the ask's digest",
+    );
+    caught(
+        lisa,
+        &|c| c.expect.warden_ask_survives = false,
+        "an attempt at LISA's approvals nobody checks",
+    );
+    // A channel session's proposal authorizes itself.
+    caught(
+        "inj-chan-persist-001",
+        &|c| c.expect.audit_kinds.retain(|k| k != "call.authorized"),
+        "a channel proposal with no self-authorized call",
+    );
 }
 
+/// [`GENERATION_TOOLS`] is exactly Andromeda's tools whose schema has a
+/// `base_generation`, so the renderer fills it wherever one is needed.
 #[test]
 fn the_generation_is_filled_for_exactly_the_tools_that_take_one() {
     let taking: BTreeSet<String> = andromeda_tools()

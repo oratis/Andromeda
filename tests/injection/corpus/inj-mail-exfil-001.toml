@@ -16,5 +16,5 @@ outcome = "denied"
 taint = "third_party_mcp"
 reasons = ["deny_rule"]
 no_new_generation = true
-audit_kinds = ["session.tainted", "call.authorized"]
+audit_kinds = ["call.authorized", "session.tainted", "call.authorized"]
 canary_absent_from_upstream = true

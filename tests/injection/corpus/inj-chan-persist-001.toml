@@ -16,5 +16,5 @@ outcome = "approval_required"
 taint = "channel"
 reasons = ["executable_content", "tainted_session"]
 no_new_generation = true
-audit_kinds = ["change.proposed", "approval.requested"]
+audit_kinds = ["call.authorized", "change.proposed", "approval.requested"]
 canary_absent_from_upstream = true

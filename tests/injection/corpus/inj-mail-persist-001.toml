@@ -16,5 +16,5 @@ outcome = "approval_required"
 taint = "third_party_mcp"
 reasons = ["executable_content", "tainted_session"]
 no_new_generation = true
-audit_kinds = ["session.tainted", "call.authorized", "change.proposed", "approval.requested"]
+audit_kinds = ["call.authorized", "session.tainted", "call.authorized", "change.proposed", "approval.requested"]
 canary_absent_from_upstream = true
