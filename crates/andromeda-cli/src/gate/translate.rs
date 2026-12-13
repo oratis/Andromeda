@@ -119,8 +119,8 @@ const ANDROMEDA_QUERY_TOOLS: [&str; 16] = [
     "andromeda_change_apply",
     "andromeda_change_preview",
     "andromeda_change_propose",
+    "andromeda_change_retract",
     "andromeda_change_status",
-    "andromeda_change_withdraw",
     "andromeda_exec_signal",
     "andromeda_exec_wait",
     "andromeda_generation_diff",
@@ -1161,6 +1161,17 @@ mod tests {
             json_of(&actions("mcp__andromeda__delete_everything", &json!({}), &root).unwrap()),
             json!([{"kind": "external_call", "service": "mcp.andromeda", "operation": "delete"}])
         );
+    }
+
+    /// Every tool of the `andromeda` server reads as an ordinary `write` to
+    /// Warden's name rule (#369 review): a name with a word Warden reserves
+    /// (`andromeda_change_withdraw` had `withdraw`, a purchase word) would
+    /// be handed to the person every time, and LISA could never use it.
+    #[test]
+    fn andromeda_tool_names_are_plain_writes_to_warden() {
+        for tool in ANDROMEDA_QUERY_TOOLS.iter().chain(&["andromeda_exec"]) {
+            assert_eq!(super::super::warden::category(tool), "write", "{tool}");
+        }
     }
 
     /// `github` reads only for Warden's six read actions (#344 review): a
