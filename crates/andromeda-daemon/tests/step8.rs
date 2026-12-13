@@ -195,9 +195,10 @@ async fn an_unverified_activation_found_at_the_start_is_kept_and_recorded() {
             verified: false
         }
     );
+    // A change the store names no generation for: not known, not "never".
     assert_eq!(
         outcome_of(&store(&paths), ChangeId::new()).unwrap(),
-        ChangeOutcome::NotActivated
+        ChangeOutcome::Unknown
     );
     let activated = records(&f, "generation.activated");
     let recovered = activated.last().unwrap();
@@ -531,6 +532,25 @@ async fn unsettled_starts_fall_back_to_good_through_safe_mode() {
         (2, 1, RollbackResult::RolledBack, Some(3))
     );
     assert_eq!(records(&f, "safe_mode.entered").len(), 1);
+
+    // The fallback still waits for `lisa.health` (F07 §4.3 step 2): the
+    // kernel settling clears the count but leaves the marker to
+    // `lisa_ready`.
+    let kernel = boot::boot_with(&f.config, f.env_as(f.me), &ToGood::new(&paths, false))
+        .await
+        .unwrap();
+    settle_later(
+        paths.clone(),
+        kernel.safe_mode.clone(),
+        std::time::Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(marker(&paths).service, KERNEL_SERVICE, "left to lisa_ready");
+    assert_eq!(count(&paths).attempts, 0);
+    assert!(kernel.safe_mode.lisa_ready().await.unwrap());
+    assert!(matches!(load(&paths.safe_mode_file()), OnDisk::Absent));
+    kernel.stop("test").await;
 }
 
 /// A fallback T08-11 leaves to a person (production's gate asks first)
@@ -691,6 +711,12 @@ async fn an_interrupted_rollback_reports_its_own_verification() {
     );
     kernel.stop("test").await;
     assert_eq!((current(&paths), journals(&paths)), (g(3), 0));
+    // A rollback's generation names where it went, not its change: the
+    // store cannot tell (step 8's journal did, above).
+    assert_eq!(
+        outcome_of(&store(&paths), applied.change).unwrap(),
+        ChangeOutcome::Unknown
+    );
 }
 
 /// #345 re-review blocker: a boot loop's safe mode ends once the kernel
@@ -720,6 +746,11 @@ async fn a_boot_loops_safe_mode_ends_once_the_kernel_settles() {
     assert!(matches!(load(&paths.safe_mode_file()), OnDisk::Absent));
     assert!(!kernel.safe_mode.health().active);
     kernel.stop("test").await;
+    let cleared = records(&f, "safe_mode.cleared");
+    assert_eq!(
+        (&cleared[0]["data"]["service"], &cleared[0]["data"]["how"]),
+        (&json!(KERNEL_SERVICE), &json!("settled"))
+    );
 
     // Again, and this time `lisa` fails within the window.
     set_count(&paths, 2, FALLBACK_AFTER);

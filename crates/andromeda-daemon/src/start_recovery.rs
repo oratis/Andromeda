@@ -187,6 +187,12 @@ pub enum ChangeOutcome {
     RolledBack { failures: Vec<String> },
     /// It never switched and is undone (back to `approved`).
     NotActivated,
+    /// The store names no generation for it ([`outcome_of`]): never
+    /// activated, pruned since, or a rollback (whose generation names
+    /// where it went, not its change). Not evidence of anything: the
+    /// record stays as it is unless step 8's journal said otherwise
+    /// ([`crate::boot::Booted::recovered_changes`]).
+    Unknown,
 }
 
 /// What became of `change`, as the store says it: the generation it made
@@ -210,7 +216,7 @@ pub fn outcome_of(
         .iter()
         .find(|m| matches!(m.source, Source::Change { change: c } if c == change))
     else {
-        return Ok(ChangeOutcome::NotActivated);
+        return Ok(ChangeOutcome::Unknown);
     };
     let previous = made.parent.unwrap_or(made.generation);
     Ok(match &made.verify {
@@ -496,7 +502,10 @@ async fn roll_back(
     let applied: Applied = match apply::rollback_unverified(store, layout, to, now) {
         Ok(applied) => applied,
         Err(err) if err.code() == "drift_pending" => {
-            adopt_drift(store, layout, audit, now).await?;
+            if !adopt_drift(store, layout, audit, now).await? {
+                tracing::error!(error = %err, %from, %to, "generation {from} failed its verification, but protected LISA writes stand in the way of the rollback: it stays current until they are reverted");
+                return Ok(false);
+            }
             match apply::rollback_unverified(store, layout, to, now) {
                 Ok(applied) => applied,
                 Err(err) if err.code() == "drift_pending" => {
@@ -546,21 +555,25 @@ async fn roll_back(
 
 /// T08-13 before the rollback is asked again: scan, and take in the skill
 /// text LISA wrote (free drift), as tainted, recorded before its journal
-/// is acknowledged. Protected drift is not reverted here.
+/// is acknowledged; `true` when the rollback is worth asking again. Not
+/// while protected drift is in the way too: it is not reverted here, so
+/// the rollback would stay blocked, and an adoption would make a drift
+/// generation current over the failed one, which then no later start
+/// would roll back (#345 review).
 async fn adopt_drift(
     store: &GenerationStore,
     layout: &ApplyLayout,
     audit: &AuditLog,
     now: DateTime<Utc>,
-) -> Result<(), StartupFailure> {
+) -> Result<bool, StartupFailure> {
     let drift = apply::scan(store, layout).map_err(|e| store_failure("the drift scan", &e))?;
-    if drift.free.is_empty() {
-        return Ok(());
+    if !drift.protected.is_empty() || drift.free.is_empty() {
+        return Ok(false);
     }
     let Some(adopted) = apply::adopt(store, layout, &drift.free, ADOPTED_TAINTED, now)
         .map_err(|e| store_failure("adopting LISA's skill text", &e))?
     else {
-        return Ok(());
+        return Ok(false);
     };
     let generation = adopted.applied.generation;
     record(
@@ -579,7 +592,8 @@ async fn adopt_drift(
     )
     .await?;
     apply::acknowledge(layout, &adopted.applied.change)
-        .map_err(|e| store_failure("acknowledging the adoption", &e))
+        .map_err(|e| store_failure("acknowledging the adoption", &e))?;
+    Ok(true)
 }
 
 async fn record(
@@ -776,8 +790,7 @@ async fn enter_safe_mode(
     Ok(true)
 }
 
-/// The kernel served [`SETTLED_AFTER`] without safe mode: the attempts
-/// clear (F07 §4.1).
+/// The kernel settled ([`settle_later`]): the attempts clear (F07 §4.1).
 pub fn settled(paths: &Paths) {
     let path = paths.boot_file();
     if let Ok(Some(mut file)) = read(&path)
@@ -837,7 +850,7 @@ pub fn settle_later(
             return;
         }
         settled(&paths);
-        match safe_mode.clear(KERNEL_SERVICE, false).await {
+        match safe_mode.settled(KERNEL_SERVICE).await {
             Ok(true) => tracing::info!("the kernel settled: its boot loop's safe mode is over"),
             Ok(false) => {}
             Err(error) => {

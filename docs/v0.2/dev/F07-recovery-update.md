@@ -134,6 +134,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 10 | `gateway_bind` | 69 | `cannot listen on 127.0.0.1:7780: address in use` | 找出占用端口的进程 |
 | 10 | `secrets_config_invalid` | 78 | `[secrets]: <错误>`，或 `[secrets] backend = "host" is not available in this build` | 改正部署配置的 `[secrets]` 段 |
 | 10 | `secrets_unavailable` | 65 | `cannot open the secret store /var/lib/andromeda/kernel/secrets: <错误>` | `sudo andromeda rescue fix-perms`；文件损坏时从备份恢复 `kernel/secrets/` |
+| 10 | `secrets_unavailable` | 65 | `/var/lib/andromeda/kernel/secrets/lisa_web_token is not 64 lowercase hex characters; remove it and a new one is created`，或 `… has other names (hard links)`、`… is a symbolic link`、`… is not a regular file`（T05 §9 第 8 条） | 删除 `kernel/secrets/lisa_web_token`（有硬链接时连同它的其他名字），LISA 下次启动时重新生成；属主或权限不对（第 3 步通常已先拦下）时 `sudo andromeda rescue fix-perms` |
 | 10 | `builtin_providers_invalid` | 65 | `/usr/lib/andromeda/providers/builtin.toml does not compile: <错误>` | 镜像缺陷（T12） |
 | 10 | `sessions_unavailable` | 65 | `cannot start the session service: <错误>`（或 `the approval broker`、`the kernel context`）。会话服务在第 10 步打开密钥库之后启动（它的密钥扫描要用密钥库，T04 §4.3 现状） | `andromeda rescue status`；腾出空间或修好 `kernel/approvals/`、`kernel/sessions/` 的权限后再启动 |
 | 12 | `socket_in_use` | 75 | `/run/andromeda/andromedad.sock is in use by another process` | 同 `instance_running` |
@@ -222,7 +223,7 @@ current 不可物化（对象缺失、摘要不符） → 回退到 good；good 
 现状（T08，Track B，#345 评审后）：andromedad 第 8 步按上面的顺序实现（[`start_recovery.rs`](../../../crates/andromeda-daemon/src/start_recovery.rs)，细节见 T04 §4.3 第 8 步的现状）。与上文的差别：
 - **回退的方式**：`attempts ≥ 3` 且当前代际不是 `good` 时，这次内核自己的崩溃循环进入安全模式（服务名 `andromedad`），由 §4.3 第 2 步的决定经同一个回滚端口回退到 `good`。这样每个代际只试一次，要人时有待处理项。
 - **计数读不了时**：挪开并按已达阈值计；计数或标记写不进去时拒绝启动（`boot_count_unwritable`）。进入安全模式的那次启动把计数清零；稳定后（60 秒内标记没有新增服务）计数清零，`andromedad` 也从标记里放开，这次循环的安全模式结束。
-- **清零的起点**：第 13、14 步还没有，所以从第 12 步开始服务算起，60 秒内不在安全模式即清零。
+- **清零的起点**：第 14 步还没有，所以从第 12 步开始服务算起（第 13 步紧随其后），60 秒内没有关键服务失败（标记没有新增服务）即清零。
 - **退回计数**：在清零之前优雅停止（TERM），或第 12 步绑不上套接字，也退回本次计数。前者既不是崩溃也与代际无关，后者是 F07-A6。
 - **被打断的激活**：保持 `current`，补写记录，没有验证结果的不回滚（不经 #244 的门槛）。验证记录为失败的变更由 `system` 回滚（T08 §4.8 第 9 步）。
 - **没做到的**：当前代际不可物化时回退到 `good`；生产中的回滚端口等 #336。
@@ -441,7 +442,7 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 
 | 文件 | 所属 | 内容 |
 |---|---|---|
-| `kernel/boot.json` | 本文、T04 | `{"v":1,"generation":17,"attempts":1,"last_attempt_at":"…"}`（§4.1）；回退试过时加 `"fallback":{"attempted_for":17,"to":15,"result":"rolled_back\|failed\|needs_person\|not_made\|started","generation":18,"why":"…"}` |
+| `kernel/boot.json` | 本文、T04 | `{"v":1,"generation":17,"attempts":1,"last_attempt_at":"…"}`（§4.1）。回退的尝试记在安全模式的标记里，不在这里 |
 | `kernel/packages/state.json` | T12 §4.12 提议、T08 | 上一次重放时的 `build_id` 与结果（§4.4） |
 | `kernel/migrations/journal.json`、`work/<to>/`、`backup/<from>/` | T03 §4.2 | 迁移进度、暂存与被替换的原文件 |
 | `kernel/migrations/backup/<from>/manifest.json` | 本文向 T03 提议 | 撤销迁移所需的清单，见下 |

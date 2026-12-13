@@ -194,14 +194,14 @@ change_ttl_seconds = 86400              # 变更类（F04）
 经特权助手向被管进程发 TERM，等待 `stop_grace_seconds` 后 KILL → 写 `daemon.stopping` 并 fsync → 退出。
 会话与信封留在磁盘上，重启后继续有效（姿态摘要变了的信封需要重签，见 T03）。
 
-**现状（T04-4 第一至第三部分）**：[`boot.rs`](../../../crates/andromeda-daemon/src/boot.rs)，测试在 [`tests/boot.rs`](../../../crates/andromeda-daemon/tests/boot.rs)。
-`andromedad --config <文件>`（不带 `--check`）执行第 1–7、9、12 步、第 8 步的激活当前代际、第 10 步的密钥库部分、会话服务、第 13 步与关闭。
+**现状（T04-4 第一至第四部分）**：[`boot.rs`](../../../crates/andromeda-daemon/src/boot.rs)，测试在 [`tests/boot.rs`](../../../crates/andromeda-daemon/tests/boot.rs)，第 10–11 步的在 [`tests/gateway.rs`](../../../crates/andromeda-daemon/tests/gateway.rs)。
+`andromedad --config <文件>`（不带 `--check`）执行第 1–7、9、10、12 步、第 8 步的激活当前代际（及读它的预算）、会话服务、第 11 步（每次拉起 `lisa` 之前）、第 13 步与关闭。
 第 7 步（连接特权助手取握手、判定并记录姿态，T07 §4.8）放在会话服务之后，因为姿态要放进会话服务判定所用的内核上下文；
 它的输出是 `Booted.helper`（`HelperLink`：当前的助手控制连接，断开与重连时更新，`connected()` 是就绪信号）、`Booted.posture`（`PostureState`，`changes()` 给出每次生效的姿态）和内核上下文里的姿态与摘要，见 [`posture.rs`](../../../crates/andromeda-daemon/src/posture.rs)。
-其余各步在 `daemon.started.data.pending_steps` 里列出（所以仍含 8），`GET /v2/health` 的 `status` 至多为 `degraded`（执行器服务还没接入，`/v2/exec` 仍答 `sandbox_unavailable`）。
-各待做步骤的负责方（协调方，2026-12-06）：第 8 步的其余部分（启动计数、回退、恢复、出厂层更新）Track B 的 T08 系列；第 10–11 步（模型网关与 LISA 的令牌）Track C（T05）；第 14 步（调度器）Track A（T04-9）。
-第 7 步交给第 13 步的是 Track B 的助手链接（`posture::HelperLink`，会重连；第 13 步每次派生都从它取当时的客户端），第 10–11 步交的是 [`gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `GatewayStart`（`LisaEnvSource`）；
-第 10–11 步接入之前，`NoGateway` 让 `lisa` 等着。
+第 13 步在 `serve` 里运行（见下），经第 7 步的链接派生：
+第 7 步交给第 13 步的是 Track B 的助手链接（`posture::HelperLink`，会重连；第 13 步每次派生都从它取当时的客户端），第 10–11 步交的是 [`gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `GatewayStart`，由 `LisaTokens`（`LisaEnvSource`）填（`NoGateway` 只留给测试）。
+各待做步骤的负责方（协调方，2026-12-06）：第 8 步的其余部分（启动计数、回退、恢复、出厂层更新）Track B 的 T08 系列；第 14 步（调度器）Track A（T04-9）。
+其余各步（8、14）在 `daemon.started.data.pending_steps` 里列出（所以仍含 8），`GET /v2/health` 的 `status` 至多为 `degraded`（执行器服务还没接入，`/v2/exec` 仍答 `sandbox_unavailable`）。
 
 - **第 13 步**（T04-6 第二部分）：在 `serve` 里、控制 socket 绑定之后（LISA 要连它）运行，监督器存进 `Booted.supervisor`。
   它是 Track C 的 `/v2/services` 路由要读的字段，那些路由接上之前，doctor 报 `services-not-served`。
@@ -215,10 +215,13 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **请求**：由 `KernelRequests` 构造。代际里的服务按 T06 §4.3.4，没有网络；`lisa` 只有网关网络，环境按 T11 §4.2.3 **每次启动重建**，所用的令牌由第 11 步每次新签（`LisaEnvSource::for_next_start`）。
     `ServiceRequests` 因此改为异步、可失败：
     - 网关不在、或处于紧急停止（`Unavailable`）时按助手不可用处理：最长退避，不计入崩溃窗口，所以紧急停止期间操作员的重启也只是等到恢复。
+      第 11 步的 `for_next_start` 给出类型化的 `LisaEnvError`：`Unavailable`（没有网关、紧急停止、磁盘满这类会自己过去的）映射为这里的 `Unavailable`；
+      `Broken`（`lisa_web_token` 损坏、内核账户写不了令牌文件这类不会自己好的）映射为 `Refused`，计入崩溃窗口，`lisa` 因而最终 `failed` 并进入安全模式。
     - T11 拒绝的环境（`Refused`）算一次失败。
     - 拉起 `lisa` 前跑 T11 §4.2.4 的预检 P1（`InstalledLisa`：`package.json` 的版本与锁文件一致，`node --version` 与锁定的 Node 一致）。
       不一致时是 `Fatal`：服务立即 `failed` 并写明原因，审计 `service.exited{started:false, next:"failed"}`，不重试；这不是崩溃循环，所以不进安全模式。
-    - 每次尝试结束（退出、停止、失败，或请求建好后没能派生）都调用 `ServiceRequests::ended`；`lisa` 借此吊销它的令牌（`LisaEnvSource::revoke`，T11 §4.2.2），由 Track C 在 `LisaTokens` 上实现。
+    - 每次尝试结束（退出、停止、失败，或请求建好后没能派生）都调用 `ServiceRequests::ended`；`lisa` 借此吊销它的令牌（`LisaEnvSource::revoke`，T11 §4.2.2）。
+      `LisaTokens` 记着最近一次 `for_next_start` 签的令牌 ID，只吊销它（定时运行的令牌不动）；没有未吊销的就什么都不做，所以可以重复调用。
   - **紧急停止的钩子**（T04-8）：第 13 步建好监督器后装上 `KernelStopHooks`。
     - 停止时停下所有在跑、待跑或在等依赖的服务（等依赖的显示为 `stopped`、说明以 `WAITING_PREFIX` 开头；#314 复审），并记住它们。
       `stop_all` 同时停全部服务，各按自己的停止信号与宽限，所以耗时以最慢的一个为界，而不是逐个相加（钩子的期限是 60 秒）。
@@ -226,7 +229,10 @@ change_ttl_seconds = 86400              # 变更类（F04）
       被扣住的服务改登记为 `failed`、附 `HELD_DETAIL`（`Supervisor::hold`），而不是留着 `stopped`。
     - 经第 7 步的链接：`kill_agents` 是 `kill_all{tool, block_new}`（代理的执行以 tool 账户运行，00 §2.2），`kill_harness` 是 `kill_all{harness}`，恢复时先 `unblock{tool}`（T06 §4.12.8）。
       没有连着的助手时这些钩子报错，停止记为不完整（`Incomplete`），而不是声称杀掉了。
-    - 网关的开关随第 10–11 步接上；在那之前它什么都不做。
+    - 网关的开关是 `model_gateway.stop_switch()`（`GatewayStop`，可克隆）：`set_stopped(true)` 在停止的标志置位之后调用，先等 `LisaTokens` 正在签的令牌签完（同一把 `turn` 锁），
+      再在 G3 拒绝新请求、切断在途的交换、作废全部令牌（内存里立即生效，写盘重试）；`set_stopped(false)`（恢复）只清开关。
+      `for_next_start` 与 `for_run` 也持这把锁，签完后再看一次标志，置位了就作废刚签的令牌并以 `Unavailable` 拒绝，所以没有令牌活过停止。
+      `KernelStopHooks::gateway` 调用它（#315）；钩子只在第 13 步建好监督器时装上；助手没连上时第 13 步不派生，也就没有 LISA 与定时运行，不会签出令牌。
   - **要求**（`Requirements`，fail closed，T06 §4.14，#320 评审）：经链接的每次派生要求三者之并（`start::require_reported`）：
     - 请求建好时的要求，即第 13 步的下限：助手当时的报告，没有报告时是 Landlock 与 seccomp；
     - 本次连接握手时报告的全部机制（`HelperLink::handshake()`，对这次连接固定不变）；
@@ -286,7 +292,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - **启动时的两种回滚，按这个顺序，不要再接第三种**（与 Track A 商定）：
       1. 第 8 步的恢复只回滚验证记录为失败的变更，回到它替换掉的代际（T08 §4.8 第 9 步，`settle` 本该做的）。没有验证结果的不回滚。
       2. 第 8 步之后，安全模式的标记（启动计数造成的也在内）经有门槛的回滚端口回退到 `good`（#336 的 `FallbackToGood`）。
-      - 计数进入安全模式时用的服务名 `andromedad` 不是监督器的服务：第 13 步没有可拉住的，安全模式一直保持，直到 `rescue clear-safe-mode` 清除，或回退后 `lisa_ready`；`health.safe_mode.service` 显示 `andromedad`。
+      - 计数进入安全模式时用的服务名 `andromedad` 不是监督器的服务，第 13 步没有可拉住的。安全模式保持到以下任一发生：内核稳定（`SafeMode::settled` 放开它，审计 `safe_mode.cleared{how: "settled"}`）；回退做成后的 `lisa_ready`（回退还在等 `lisa.health` 时，稳定不放开它）；`rescue clear-safe-mode`。`health.safe_mode.service` 显示 `andromedad`。
     - **交给变更服务的结果**：每个被处理的日志带一个结果（`Activated{generation, previous, verified}`、`RolledBack{failures}`、`NotActivated`），放在 `Booted.recovered_changes`。变更服务在第 10 步末尾才打开，由它（Track A 的 `ChangeService::recovered`）把卡在 `applying` 或 `verifying` 的记录收尾；不是变更的日志（回滚、采纳）它忽略。
       - `start_recovery::outcome_of(store, change)` 从存储得出同样的结果：找出来源记着这次变更的代际，看它的验证结果，以及失败后是否跟着回滚。这样第 8 步之后的启动失败或崩溃不会丢掉结果，变更服务随时都能问（#345 复审次要 2）。
       - 回滚产生的代际（人提的 `rollback_to` 也是变更记录）、漂移采纳都按它自己的验证结果报告，不假定通过；回滚被 LISA 的写入挡住时报告为仍是当前、未验证，不报告为已回滚（复审次要 1）。
@@ -320,8 +326,69 @@ change_ttl_seconds = 86400              # 变更类（F04）
   只允许 operator 与 host（端点表）。`PUT`、`DELETE` 在阻塞线程里运行，审计回调同步写入 `secret.set` / `secret.deleted`，**先于**改动、在密钥库的写锁内；
   审计写不进去即 503 `storage_unavailable`，什么都不改。任何层都不记请求体。`PUT` 请求体的清零只是尽力而为：处理函数自己的副本用后清零，
   访问层与 hyper 的缓冲没有；真正的控制是第 1 步设的不可转储与无核心转储。密钥库的恢复报告（删掉的临时文件、孤立的值与元数据、被忽略的文件）只记名字与路径。
-  `--check` 也检查 `[secrets]`；设了 `import_dir` 时启动告警一次（导入还没接）。
-  `[secrets] import_dir` 的导入与网关监听（同属第 10 步）随网关接线（T05），所以 `pending_steps` 仍含 10。
+  `--check` 也检查 `[secrets]`。
+  **`[secrets] import_dir`**（T05 §4.2.2，编排平台注入的密钥）：在打开密钥库之后导入（`secrets::import`）。每导入一项写一条同步的 `secret.set`（`source` 为 `import`，`set_by` 为 `kernel`），
+  值没变的不再写；跳过的项与写不进去的项只按名字与路径记日志。目录列不出来、或某项的审计写不进去，以 `secrets_unavailable`（65）拒绝启动（#315 评审：此前只告警）。
+  **模型层**：注册表是内置的服务商表加当前代际的 `harness/models/providers.toml`（覆盖）与 `harness/models/routes.toml`（路由），文件在第 8 步读。
+  先单独编译内置表：不过是 `builtin_providers_invalid`（镜像缺陷）；加上代际的层不过是第 8 步的 `no_usable_generation`（65），说明点名 `models/`。没有路由时每个模型请求都被拒（`no_routes`，T05 §4.5）。
+- **第 10 步（模型网关与出网代理，T04-4 第四部分）**：[`gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs)。
+  - **配置**：`[gateway]` 在第 1 步与 `--check` 里校验（未知键、为 0 的上限、请求体大于内存额度、超时不一致：`config_invalid`，78）。
+    打开密钥库时一并载入网关令牌的哈希（`kernel/secrets/gateway_tokens.json`）：读不了是 `secrets_unavailable`（65）；文件损坏则丢弃全部令牌并告警，LISA 下次启动时拿新令牌（T05 §4.12）。
+  - **监听**：第 10 步自己绑定 `[listen] gateway`。绑定不上即 `gateway_bind`（69），失败文件与 `daemon.stopping` 同上。
+    `Booted::serve` 在控制 socket 绑定之后、第 13 步拉起 LISA 之前开始接受连接。关闭时它在控制 socket 停止接受的同时立即停止接受（不等 5 秒宽限，#315 评审），进行中的请求继续；
+    服务停完后作废 LISA 的令牌（LISA 已停，下次启动再签；T05 §4.12 只在崩溃时保留），先等计量把已完成的请求记进账本、再等审计队列写完（各最多 2 秒），然后写 `daemon.stopping`。
+  - **请求管线**：`Upstream`（系统根证书或 `[gateway] ca_bundle`；一张都载不进来时记错误，之后每个上游请求都失败）外面包 `Metering`。
+    - 账本是 T03 的 `UsageStore`（`KernelLedger`）：`record_model` 即 `UsageStore::record`，`totals` 按同名的键；
+      `GET /v2/usage` 的行由按小时桶聚合，只算模型来源，T03 不记的字段（失败数、缓存 token、估算请求数）为 `null`；按会话不从小时桶回答，返回错误。
+    - 预算取当前代际 `harness.toml` 的 `[budget]`，在第 8 步读。没有该文件即不设上限；校验不过以 `no_usable_generation`（65）拒绝启动，网关不会在没有代际预算的情况下运行。
+    - 审计经 T03 审计日志（`KernelAudit`）：`model.request` 为 `Batched`，其余（`budget.exceeded`）同步。`Metering` 与监听器用同一个 `AuditPipe`。
+  - **出网代理**：不是 origin-form 的请求（`CONNECT`、绝对 URI）交给 T06 的出网代理（`EgressHandoff`）。它的策略是 T02 的 `decide_egress` 与 `denied_address`（`RulesEgress`，用第 9 步的规则）。
+    凭据表是 `Booted.model_gateway.egress_credentials`，第 7 步签发 `exec-*`、`svc-*`、`harness-*` 时写入；在那之前为空，代理一律回 407。
+  - **紧急停止**：处于紧急停止时，网关在启动时就停住（G3 返回 503 `stopped`），并再次作废全部令牌。
+  - **启动时作废**：令牌库载入之后、开始接受连接之前，作废全部令牌（`revoke_all`：只会签发 LISA 与心跳两种，`probe` 从不签发；一次写盘失败也不会漏掉另一种）。
+    被管进程随助手的连接一起被杀（`on_disconnect = kill`），活不过重启。作废在内存里立即生效，所以一次没写进盘的作废不会在重启后让令牌复活（#315 评审，#321 的前提）。
+    测试 `an_unwritable_start_revocation_still_revokes_every_token`（`gateway.rs` 的单元测试：令牌目录只读时两种令牌在内存里都已作废）。
+  - **导入**（`[secrets] import_dir`）：先审计后存值。逐个写 `secret.set` 并同步，再存；记录写不进去时那一个与之后的都不存，拒绝启动（`secrets_unavailable`）；
+    记录写了却存不进去时也拒绝启动，下次启动重新导入（再写一条记录）。测试 `an_import_is_audited_before_it_is_stored`（`secrets.rs` 的单元测试）。
+  - **作废写不进去时**（T05 §4.6.2）：令牌在内存里立即作废；写盘失败时间隔 0、100、500 毫秒重试三次，仍失败则记错误日志；下次启动会再作废全部令牌，所以它活不过重启。
+    适用于紧急停止时的启动、`end_run` 与关闭时作废 LISA 的令牌。审计记录还缺一个登记的事件类型（T03 的 `EVENT_KINDS`），待定。
+  - **没有接的部分（都从严）**：
+    - A 模式（会话归属，`Metering::with_sessions`，T05-16）：模型请求都记为无归属，内核上下文的 `brokers.gateway` 仍为假。
+    - `EgressGrant::Live`（按当前代际与活着的信封逐次判定）：一律以 `live_grant_pending` 拒绝，随第 7 步签发凭据时接入。
+    - 代际切换时的 `set_models` 与 `set_budgets`（T04-11）：网关用启动时第 10 步编译的注册表与第 8 步读的预算。
+    - 探测、`/v2/models/*` 与 `/v2/usage` 端点（T05-12、T05-13）还没有路由。
+- **第 11 步（LISA 的网关令牌）**：第 13 步每次拉起 `lisa` 之前调用 `gateway.lisa.for_next_start()`（`LisaTokens`）。
+  - **令牌**：作废 LISA 之前的令牌，再签一个新的（绑定 harness 账户的 UID，无有效期、无自身预算）。
+    用它解析 T05 的 `LisaModelEnv`：其中只有指向本网关的地址与令牌，从不含服务商密钥。
+  - **web 令牌**：附上内核密钥 `lisa_web_token`，即 `kernel/secrets/lisa_web_token`：64 个小写十六进制字符加换行，0600，首次使用时原子写入，重启后不变。
+    第 10 步经描述符载入它（目录与文件都不跟随链接，属内核账户，目录 0700、文件 0600 或更严，没有硬链接，内容合法），不符即以 `secrets_unavailable` 拒绝启动，
+    并把值登记到会话服务的密钥扫描（`KernelValues`，T05 §9 第 8 条）；运行中损坏时那次 `lisa` 启动以 `Broken` 被拒，文件不覆盖；删掉后下次启动 `lisa` 时重新生成并登记。创建时的临时文件名是密钥库自己的 `.tmp-…`，中途崩溃由密钥库的恢复删掉，不留副本。
+    **放在文件里而不进 T05 的密钥库**（#315 评审要求记下决定）：库里的值只在网关 crate 内经 `expose()` 读出（T05 §4.2 列出了全部调用点），守护进程要读它就得加一条读出路径；
+    库的端点还会列出它、允许 operator `PUT`/`DELETE` 它（T11 §12 第 14 行的“保留名”尚未实现）。协调方 2026-12-12 决定保持文件，条件是登记到会话记录的密钥扫描（T03 §4.13）等四条，见 T05 §9 第 8 条。T04 的使用方（Track A）同意此做法。
+  - **出错**：只拒绝那一次 `lisa` 的启动，从不拒绝内核启动（F07 §3.5 第 11 步没有失败码）。紧急停止期间不签。`LisaEnv` 的 `Debug` 只列变量名。
+    出错分两种（`LisaEnvError`）：`Unavailable` 是等待（紧急停止、空间不足、调用被打断或忙）；`Broken` 是不会自己好的（`lisa_web_token` 内容不对、其他 I/O 错误如权限、令牌库的非 I/O 错误），算一次失败。
+  - **定时运行（第 14 步，T04-9 用）**：`gateway_start.runs`（`RunEnvSource`，同样由 `LisaTokens` 实现）给每次定时运行签一个自己的 `heartbeat` 令牌：
+    绑定 harness 账户的 UID，带清单的 `[budget]`（在会话预算之上，计在内存里），以运行的墙钟时间为有效期（为 0 拒绝），并记下这次运行的会话
+    （`LisaTokens::run_session`；A 模式（T05-16）接上后，会话查询据此拒绝这个令牌点名别的会话，在那之前请求都记为无归属）。
+    返回用它解析的 `LisaModelEnv` 与令牌的 ID；运行结束时 `end_run(ID)` 作废它（可重复调用）。LISA 的令牌与运行的令牌互不作废。紧急停止期间不签。
+  - **测试**（`tests/gateway.rs`）：
+    - 第 10 步：地址被占用时拒绝启动；内核运行时占着端口，停止后释放。
+    - 第 11 步：每次启动一个新令牌，旧的随即失效；令牌绑定 harness 账户，不含服务商密钥，磁盘上只有哈希；web 令牌跨重启不变，损坏时不覆盖。
+    - 紧急停止：令牌被作废，也不签新的（以 `Unavailable` 拒绝）；`web_token` 损坏时是 `Broken`。
+    - `lisas_token_goes_when_lisa_ends`：`revoke` 只作废 LISA 最近的令牌，运行的令牌不动；重复调用、没签过时调用都成功。
+    - `the_stop_switch_revokes_every_token_until_the_resume`：停止开关作废 LISA 与运行的令牌，恢复之前都不签；恢复后 LISA 拿到新令牌。
+    - `the_emergency_stop_reaches_the_gateway_through_the_kernels_hooks`：经第 13 步装上的 `KernelStopHooks` 走一次紧急停止，运行的令牌（停 `lisa` 时不会被 `revoke` 作废的那种）也作废了；钩子换成空操作时这个测试失败。
+    - `a_planned_shutdown_revokes_lisas_token`：关闭之后、下次启动之前直接读令牌文件，LISA 的令牌已作废（下次启动的作废会掩盖它）。
+    - `no_token_issued_around_a_stop_outlives_it`：签发与停止并发 20 轮，开关返回后签出的令牌都已作废，被拒的都是 `Unavailable`。
+    - `a_broken_token_source_is_a_counted_failure_and_a_missing_one_a_wait`：`KernelRequests` 把 `Broken` 映射为 `Refused`、`Unavailable` 映射为 `Unavailable`。
+    - `serve` 之后：无令牌的模型请求 401；`CONNECT` 无凭据 407，`Live` 授权与 `deny_host` 地址 403；停止后不再接受连接，拒绝记进了审计。
+    - `[gateway]` 在第 1 步被拒。
+    - 代际预算到达网关；记一条用量后，预算报告与按模型、按天的行都看得到。
+    - 第 13 步用第 11 步的环境拉起 `lisa`。
+    - 定时运行：各自的 `heartbeat` 令牌（预算、到期、会话、结束即作废、与 LISA 的令牌互不影响、紧急停止与无墙钟时间时不签）。
+    - 一次成功的请求：经启动时接好的网关、对着 `tests/mock-upstream` 的 TLS 模拟服务商（经 `[gateway] ca_bundle` 信任），返回 200，服务商收到存下的密钥，网关令牌没有外泄，用量进了 T03 账本，审计有 `status` 为 200 的 `model.request`。
+    - `import_dir`：导入并审计，值不变不重复，目录缺失拒绝启动。
+    - 代际路由到达网关；路由不能编译时第 8 步拒绝。计划内关闭作废 LISA 的令牌；作废写不进去时报错、内存里仍已作废；按天的用量窗口有上限（400 天）。
 - **会话服务（T04-4 第二部分）**：第 10 步打开密钥库之后建好 `Booted.session_service`（每次成功启动都是 `Some`）、`Booted.approvals`（`kernel/approvals/` 的确认代理，T04-10）与 `Booted.context`。
   它的密钥扫描要用第 10 步的密钥库，所以算作第 10 步的末尾（T03 §4.9.1 写的“第 9 步后”）。起不来（确认代理、内核上下文或会话服务）以 `sessions_unavailable`（第 10 步，65，F07 §3.5）拒绝启动，
   同样写 `startup-failure.json` 与 `daemon.stopping`（评审 #273：此前报成第 6 步的 `storage_unreadable`，而失败发生在第 10 步之后）。端口（[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs)）：
@@ -567,6 +634,7 @@ Stopped ──start──► Starting ──ready──► Ready
   `restarts_in_window` 随窗口滑动更新（读状态时按窗口重算，计入的重启时刻由服务任务发布，#197 复审），操作员重启后归零。HTTP 探测每次尝试最多 2 秒；`KILL` 之后仍等不到退出时，状态写明助手没有报告退出。
 - **与上文的差别**：
   - `on_disconnect` 暂为 `kill`（T06 §4.3.4 对服务写的是 `detach`）：在 `andromedad` 重启后经 `list`/`attach` 重新接管已有服务之前，`detach` 会让每次重启多出一份进程。接管随第二部分。
+    第 10 步的启动时作废（见第 10–11 步）依赖这一点：接管落地时，活下来的 LISA 会被切断，两者要一起改（#315 评审）。
   - 服务不受墙钟限制：请求的 `wall_seconds` 取助手的上限 14400（助手只对执行类进程设兜底）。
   - `GET /v2/services` 的 CPU、内存字段随 cgroup 读取（F06 §3.3）；`POST /v2/services/{name}/restart` 的处理函数、代际清单的载入与内置 `lisa` 清单（T11）随第二部分与 T04-4 第二部分。
 
@@ -583,7 +651,7 @@ Stopped ──start──► Starting ──ready──► Ready
 - **启动时**（第 8 步之后、第 9 步之前，`boot_with` 的 `rollback`，生产中 `boot` 用 `NoRollback`）：有标记且第 2 步的条件成立时回滚，然后重新读当前代际，第 9 步的规则是回滚后代际的。
   回滚做成不等于结束：LISA 还没运行，标记保留（`rolled_back`），`Booted.held` 为 `AtStart::Recovered`，第 13 步在 `lisa` 就绪后调用 `safe_mode.lisa_ready()` 才删除；在那之前重启，仍是 `Recovered`、不再回滚。
   否则第 13 步不得拉起标记拉住的全部服务（`AtStart::Held(Some(services))`）。发现 `started` 说明回滚中途停了，记为 `failed`（`interrupted`）。标记读不了（损坏、版本不认识、未知字段）时按处于安全模式处理，所有关键服务都不拉起，也不据此回滚（fail closed）。
-- **退出**：`SafeMode::clear(service, critical)`（`services restart <名>` 调用）放开该服务，最后一个放开时删除标记并审计 `safe_mode.cleared{how: "restarted"}`；标记读不了时只有关键服务的重启能清除。`rescue clear-safe-mode` 只删文件（T10）。
+- **退出**：`SafeMode::clear(service, critical)`（`services restart <名>` 调用）放开该服务，最后一个放开时删除标记并审计 `safe_mode.cleared{how: "restarted"}`。内核在自己的启动循环之后稳定时，`SafeMode::settled("andromedad")` 同样放开，审计 `how: "settled"`（第 8 步的启动计数，#345）。标记读不了时只有关键服务的重启能清除。`rescue clear-safe-mode` 只删文件（T10）。
 - **串行**：第 2 步、启动时的决定、`clear` 与 `lisa_ready` 经同一把异步锁串行，回滚期间的 `services restart` 等它结束；标记的每次改动（第 1 步也在内）在一把不跨 `.await` 的锁下读改写，内存与文件一起改。
 - **`GET /v2/health`**：`safe_mode` 为 `{active, since, service}`（`service` 是仍被拉住的第一个服务），状态按 F06 §3.2 的顺序排在 `stopped`、`audit_unwritable` 之后、`degraded` 之前；处理时不读文件，用内存里的状态。
 - **还没接上的**：本 PR 里生产中的回滚是 `NoRollback`。T08-11 的 `fallback_at_start` 已随 #244 合并，接它的适配层在 #336（它是同步的，返回 `drift_pending` 时要先跑漂移扫描再试，适配层负责）。`NoRollback` 不算一次尝试，所以有了真正的回滚后，同一代际仍会试一次。
