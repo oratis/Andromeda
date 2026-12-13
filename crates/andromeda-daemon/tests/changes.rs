@@ -1885,7 +1885,7 @@ async fn recovery_skips_what_is_not_being_applied() {
 async fn refused_content_is_capped() {
     let f = Fixture::new().await;
     let changes = f.reopen().with_refused_cap(16);
-    changes.admit(now()).unwrap();
+    changes.admit(Submitter::Harness, now()).unwrap();
     for n in 0..3 {
         f.judge.then(Effect::Deny, false);
         let p = f.proposal_by(Some(SessionId::new()), &format!("refused_{n} = 1\n"));
@@ -1893,12 +1893,14 @@ async fn refused_content_is_capped() {
         let rec = changes.submit(p, &ok(), &preview, now()).await.unwrap();
         assert_eq!(rec.state, ChangeState::Rejected);
     }
-    let err = changes.admit(now()).unwrap_err();
+    let err = changes.admit(Submitter::Harness, now()).unwrap_err();
     assert_eq!(err.wire(), (429, "limit_exceeded"));
     assert!(matches!(err, ChangeError::TooMuchRefused(..)), "{err:?}");
+    // The operator is not locked out by what the harness filled.
+    changes.admit(Submitter::Operator, now()).unwrap();
     // Past the keep they no longer count.
     let later = now() + TimeDelta::days(8);
-    changes.admit(later).unwrap();
+    changes.admit(Submitter::Harness, later).unwrap();
 }
 
 /// The boot seam (#345): step 8's per-change outcomes are handed over in

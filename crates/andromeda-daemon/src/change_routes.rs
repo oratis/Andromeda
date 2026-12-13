@@ -743,7 +743,7 @@ pub async fn submit(
         Err(refused) => return refused,
     };
     // Before T08-5 stages anything (T08 §4.14): no room, nothing written.
-    if let Err(e) = s.service.admit(Utc::now()) {
+    if let Err(e) = s.service.admit(submitter, Utc::now()) {
         return change_error(&e);
     }
     let (store, layout, checks) = (s.store.clone(), s.layout.clone(), Arc::clone(&s.checks));

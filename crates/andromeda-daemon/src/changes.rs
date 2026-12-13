@@ -720,11 +720,13 @@ impl ChangeService {
     /// Whether a new change may be staged now, asked before T08-5 writes
     /// its content (T08 §4.12, §4.14): fewer than [`MAX_PENDING`] waiting,
     /// and the content kept of finished changes that did not take effect
-    /// under the cap.
+    /// under the cap. An operator is not held by that cap: a harness that
+    /// filled it must not lock the person out of changing the system
+    /// (#347 review); the pending limit holds for everyone.
     ///
     /// # Errors
     /// [`ChangeError::TooManyPending`], [`ChangeError::TooMuchRefused`].
-    pub fn admit(&self, now: DateTime<Utc>) -> Result<(), ChangeError> {
+    pub fn admit(&self, by: Submitter, now: DateTime<Utc>) -> Result<(), ChangeError> {
         let records = self.book.records();
         if records.values().filter(|r| r.state.pending()).count() >= MAX_PENDING {
             return Err(ChangeError::TooManyPending);
@@ -734,7 +736,7 @@ impl ChangeService {
             .filter(|r| r.state.terminal() && r.state != ChangeState::Applied && r.live_at(now))
             .map(|r| staged_bytes(&r.proposal))
             .sum();
-        if refused >= self.refused_cap {
+        if by != Submitter::Operator && refused >= self.refused_cap {
             return Err(ChangeError::TooMuchRefused(refused, self.refused_cap));
         }
         Ok(())
