@@ -345,12 +345,17 @@ fn tracked(manifest: &Manifest, system: &BTreeMap<String, Vec<u8>>) -> BTreeMap<
 
 /// The factory's system skills (T11 §4.4.5: `system-skills/andromeda-*/`
 /// in the LISA plugin's factory directory, read-only and the kernel's),
-/// by the paths P3 gives them under `skills/`.
+/// by the paths P3 gives them under `skills/`. A missing directory is a
+/// broken install, never "no system skills": the scan, a revert and the
+/// rescue's tracked paths all refuse ([`ApplyError::SystemSkillsMissing`])
+/// rather than delete what P3 wrote (#370 review).
 fn system_skills(factory_lisa: &Path) -> Result<BTreeMap<String, Vec<u8>>, ApplyError> {
     let mut out = BTreeMap::new();
     let top = factory_lisa.join("system-skills");
     let entries = match std::fs::read_dir(&top) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ApplyError::SystemSkillsMissing(top));
+        }
         other => other.map_err(io_at(&top))?,
     };
     for entry in entries {

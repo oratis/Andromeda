@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, Step, Who,
+    ApprovalsMsg, AuditMsg, BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership,
+    Msg, OpsMsg, RescueMsg, RescueTarget, Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -188,23 +189,38 @@ pub(super) fn render(message: &Msg) -> String {
             }
             text
         }
-        Msg::ApplyUnavailable { reason } => match reason.as_deref() {
-            Some("not_wired") => "This build of andromedad cannot apply changes yet: the \
+        // `not_wired` with a part: only that part cannot apply yet, not
+        // the whole build (coordinator, 2026-12-13).
+        Msg::ApplyUnavailable {
+            reason: Some(reason),
+            part: Some(part),
+        } if reason == "not_wired" => {
+            format!("This build cannot yet apply changes to {part}; the change stays approved.")
+        }
+        Msg::ApplyUnavailable { reason, part } => {
+            let base = match reason.as_deref() {
+                Some("not_wired") => "This build of andromedad cannot apply changes yet: the \
                                   change stays approved. Applying it again will not help until \
                                   a build that can apply changes is installed."
-                .to_owned(),
-            Some("components_not_ready") => "The kernel's parts are not up yet: the change stays \
+                    .to_owned(),
+                Some("components_not_ready") => {
+                    "The kernel's parts are not up yet: the change stays \
                                              approved. Apply it again shortly; see `andromeda \
                                              doctor`."
-                .to_owned(),
-            Some(other) => format!(
-                "The approved change cannot take effect right now (reason: {other}); it stays \
+                        .to_owned()
+                }
+                Some(other) => format!(
+                    "The approved change cannot take effect right now (reason: {other}); it stays \
                  approved."
-            ),
-            None => {
-                "The approved change cannot take effect right now; it stays approved.".to_owned()
+                ),
+                None => "The approved change cannot take effect right now; it stays approved."
+                    .to_owned(),
+            };
+            match part {
+                Some(part) => format!("{base} The part that cannot take effect: {part}."),
+                None => base,
             }
-        },
+        }
         Msg::NeedsOperatorOther {
             principal,
             who: identity,
@@ -292,8 +308,11 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
         Msg::Keys(message) => keys(message),
         Msg::Ops(message) => ops(message),
+        Msg::Approvals(message) => approvals(message),
+        Msg::Audit(message) => audit(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
+        Msg::Rescue(message) => rescue(message),
     }
 }
 
@@ -807,6 +826,179 @@ fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
     }
 }
 
+fn seq_text(seq: Option<u64>) -> String {
+    seq.map(|seq| format!(" Audit seq {seq}."))
+        .unwrap_or_default()
+}
+
+// One arm per message.
+#[allow(clippy::too_many_lines)]
+fn approvals(message: &ApprovalsMsg) -> String {
+    match message {
+        ApprovalsMsg::BadId => {
+            "An approval ID, or at least its first 8 characters, is expected.".to_owned()
+        }
+        ApprovalsMsg::NoSuchItem => {
+            "No approval among the 200 newest starts with that ID.".to_owned()
+        }
+        ApprovalsMsg::Ambiguous { count } => {
+            format!("That ID starts {count} approvals; give more of it.")
+        }
+        ApprovalsMsg::NoneListed { state } => format!("No approvals ({state})."),
+        ApprovalsMsg::ListHeader => "ID\tKIND\tRISK\tTAINT\tLEFT\tSESSION\tSUMMARY".to_owned(),
+        ApprovalsMsg::Yes => "yes".to_owned(),
+        ApprovalsMsg::No => "no".to_owned(),
+        ApprovalsMsg::ListFooter { pending } => {
+            format!("{pending} pending. Details: andromeda approvals show <ID>")
+        }
+        ApprovalsMsg::WatchHeader { at } => format!("— updated {at} —"),
+        ApprovalsMsg::Title { id, state, left } => match left {
+            Some(left) => format!("Approval {id} · state {state} · {left} left"),
+            None => format!("Approval {id} · state {state}"),
+        },
+        ApprovalsMsg::Facts {
+            kind,
+            risk,
+            session,
+            origin,
+            generation,
+        } => {
+            let mut text = format!("kind {kind} · risk {risk}");
+            if let Some(session) = session {
+                let _ = write!(text, " · session {session}");
+                if let Some(origin) = origin {
+                    let _ = write!(text, " ({origin})");
+                }
+            }
+            if let Some(generation) = generation {
+                let _ = write!(text, " · generation {generation}");
+            }
+            text
+        }
+        ApprovalsMsg::Tainted { sources, dropped } => {
+            let mut text = "TAINTED: this session read untrusted content".to_owned();
+            if sources.is_empty() && *dropped == 0 {
+                text.push_str(" (sources not reported)");
+            } else if !sources.is_empty() {
+                let _ = write!(text, " — {}", sources.join("; "));
+            }
+            if *dropped > 0 {
+                let _ = write!(text, " (and {dropped} more, not listed)");
+            }
+            text
+        }
+        ApprovalsMsg::Untrusted { text } => format!("The harness says (untrusted): {text}"),
+        ApprovalsMsg::OperationsTitle => "Files the change touches:".to_owned(),
+        ApprovalsMsg::ActionsTitle => "Actions the kernel resolved:".to_owned(),
+        ApprovalsMsg::Reasons { reasons } => format!("Why it asks: {}", reasons.join("; ")),
+        ApprovalsMsg::Tool { name } => format!("Tool: {name}"),
+        ApprovalsMsg::SessionGrants { grants } => format!(
+            "--scope session would also allow, for the rest of this session: {}",
+            grants.join("; ")
+        ),
+        ApprovalsMsg::ConfirmsForSession => "Approving also confirms for this session (later \
+                                             calls like these are not asked again):"
+            .to_owned(),
+        ApprovalsMsg::ConfirmsForSessionKey { key } => format!("  - {key}"),
+        ApprovalsMsg::ConfirmsForSessionUnknown => "Whether approving also confirms anything \
+                                                    for this session: unknown (andromedad did \
+                                                    not say)"
+            .to_owned(),
+        ApprovalsMsg::Binds { text } => format!("Also bound by the digest: {text}"),
+        ApprovalsMsg::Scopes { scopes } => format!("Scopes offered: {}", scopes.join(" | ")),
+        ApprovalsMsg::Digest { short } => format!("Digest: sha256 {short}"),
+        ApprovalsMsg::AskStats {
+            asked,
+            denied,
+            minutes,
+        } => format!(
+            "This session was asked {asked} times in the last {minutes} minutes, {denied} denied."
+        ),
+        ApprovalsMsg::NotPending { state } => {
+            format!("This approval is no longer pending (it is {state}); nothing was sent.")
+        }
+        ApprovalsMsg::NotThisDigest => {
+            "The digest given is not this approval's; nothing was sent.".to_owned()
+        }
+        ApprovalsMsg::DigestDiffers => "The approval's digest does not match its actions as \
+                                        this CLI computes them; nothing was sent. Report this."
+            .to_owned(),
+        ApprovalsMsg::CannotVerify => "This CLI cannot check a change's digest yet, so it does \
+                                       not approve changes; approve it in the console. Denying \
+                                       works here."
+            .to_owned(),
+        ApprovalsMsg::Approved { scope, seq } => format!("Approved ({scope}).{}", seq_text(*seq)),
+        ApprovalsMsg::Denied { seq } => format!("Denied.{}", seq_text(*seq)),
+        ApprovalsMsg::Replaced => "The approval changed after it was shown (andromedad has \
+                                   another digest for it); look at it again."
+            .to_owned(),
+        ApprovalsMsg::AgentSurface { evidence } => format!(
+            "andromedad refused: this terminal belongs to the agent's desktop ({evidence}). \
+             Decide from an operator's own terminal."
+        ),
+        ApprovalsMsg::AgentSurfaceNoNewPrivs { evidence } => format!(
+            "andromedad refused: this shell runs with no_new_privs, as every process the agent \
+             starts does, so no decision is taken from it ({evidence}). Usual causes: a \
+             container started with --security-opt no-new-privileges (its docker exec shells \
+             inherit it), or a terminal launched from a systemd unit with NoNewPrivileges=. \
+             Approve from a shell without it."
+        ),
+        ApprovalsMsg::NeedsDigest => "Without a terminal, approve and deny need the whole ID \
+                                      and --digest (`andromeda approvals show --json <ID>` shows \
+                                      both); --yes does not stand in for them."
+            .to_owned(),
+        ApprovalsMsg::HarnessContext => "approve does not run where ANDROMEDA_SESSION is set: \
+                                         that is the harness's context, and andromedad refuses it \
+                                         too. Approve from an operator's terminal."
+            .to_owned(),
+        ApprovalsMsg::ScopeNotOffered { offered } => {
+            format!(
+                "That scope is not offered; this approval offers: {}.",
+                offered.join(", ")
+            )
+        }
+        ApprovalsMsg::CodePrompt { code, tainted } => format!(
+            "{}Type {code} to approve, or press Enter to cancel: ",
+            if *tainted {
+                "This session read untrusted content. "
+            } else {
+                ""
+            }
+        ),
+        ApprovalsMsg::Cancelled => "Nothing was decided.".to_owned(),
+        ApprovalsMsg::ReasonTooLong => "The reason is longer than 500 characters.".to_owned(),
+        ApprovalsMsg::DenyPrompt => "Press Enter to deny, or Ctrl-D to cancel: ".to_owned(),
+    }
+}
+
+fn audit(message: &AuditMsg) -> String {
+    match message {
+        AuditMsg::NoRecords => "no audit records match".to_owned(),
+        AuditMsg::More {
+            after_seq: Some(seq),
+            ..
+        } => format!(
+            "more records may match; continue with --after-seq {seq}, keeping the same filters"
+        ),
+        AuditMsg::More {
+            before_seq: Some(seq),
+            ..
+        } => format!(
+            "older records may match; continue with --before-seq {seq}, keeping the same filters"
+        ),
+        AuditMsg::More { .. } => "more records may match; narrow with --since and --until, or \
+                                  page oldest first with --after-seq or --reverse"
+            .to_owned(),
+        AuditMsg::ScanLimitHit => {
+            "andromedad stopped at its scan limit; the records shown may not be all that match"
+                .to_owned()
+        }
+        AuditMsg::Reconnecting { seconds } => {
+            format!("andromedad did not answer; trying again in {seconds} s")
+        }
+    }
+}
+
 // One arm per message.
 #[allow(clippy::too_many_lines)]
 fn doctor(message: &DoctorMsg) -> String {
@@ -1136,6 +1328,18 @@ fn doctor(message: &DoctorMsg) -> String {
                                   from cannot be checked"
             .to_owned(),
         DoctorMsg::NoProc => "no /proc here".to_owned(),
+        DoctorMsg::NoNewPrivsClear => "this shell does not run with no_new_privs".to_owned(),
+        DoctorMsg::NoNewPrivsSet => "this shell runs with no_new_privs, as the agent's \
+                                     processes do: andromedad refuses every approval decision \
+                                     from it (fail closed). Usual causes: a container started \
+                                     with --security-opt no-new-privileges (its docker exec \
+                                     shells inherit it), or a terminal launched from a systemd \
+                                     unit with NoNewPrivileges=. Approve from a shell without it"
+            .to_owned(),
+        DoctorMsg::NoNewPrivsUnknown => "NoNewPrivs cannot be read for this shell or one of its \
+                                         parents: andromedad refuses every approval decision \
+                                         from it"
+            .to_owned(),
         DoctorMsg::TerminalPrivate => "this terminal is not writable by its group".to_owned(),
         DoctorMsg::TerminalGroupWritable => {
             "other users may write to this terminal: run `mesg n`".to_owned()
@@ -1193,6 +1397,395 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("check    andromedad --check {status}: {output}")
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_lines, reason = "one arm per catalog variant")]
+fn rescue(message: &RescueMsg) -> String {
+    let or_unknown =
+        |value: Option<u64>| value.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+    let yes_no = |value: Option<bool>| match value {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    match message {
+        RescueMsg::NeedsRoot => "rescue needs root for everything but `andromeda rescue status` \
+                                 (read through andromedad): run it with sudo"
+            .to_owned(),
+        RescueMsg::Hung { pid } => format!(
+            "andromedad (or another rescue) holds the state volume{} but andromedad does not \
+             answer. Stop it first (restart the container, or `systemctl stop andromedad`), \
+             then run rescue again; rescue never works past a running andromedad.",
+            if pid.is_empty() {
+                String::new()
+            } else {
+                format!(" (pid {pid})")
+            }
+        ),
+        RescueMsg::CannotSwitch { account, error } => format!(
+            "rescue works on the state volume as the kernel account {account}, never as root, \
+             and cannot become it: {error}"
+        ),
+        RescueMsg::UnknownAccount { account } => format!(
+            "the kernel account {account} ([accounts] kernel) is not in /etc/passwd: rescue \
+             works on the state volume as that account, never as root"
+        ),
+        RescueMsg::RootAccount { account } => format!(
+            "the kernel account {account} ([accounts] kernel) is root, but andromedad never runs \
+             as root and rescue works on the state volume as that account, never as root: set \
+             [accounts] kernel to the account andromedad runs as"
+        ),
+        RescueMsg::SafeModeNoService => "Safe mode is on, but andromedad does not say which \
+                                         service it holds (its marker cannot be read): stop \
+                                         andromedad and run `andromeda rescue clear-safe-mode` \
+                                         in direct mode."
+            .to_owned(),
+        RescueMsg::PermsOwner { path, from, to } => {
+            format!("  owner  {path}: uid {from} → {to}")
+        }
+        RescueMsg::PermsMode { path, from, to } => {
+            format!("  mode   {path}: {from:04o} → {to:04o}")
+        }
+        RescueMsg::PermsRefused { path, why } => {
+            format!("  left   {path}: {why}; remove it by hand if it does not belong")
+        }
+        RescueMsg::PermsNothing => "kernel/'s owners and modes are as andromedad expects: \
+                                    nothing to fix."
+            .to_owned(),
+        RescueMsg::PermsPrompt { count } => format!("Make these {count} changes? [y/N] "),
+        RescueMsg::PermsNeedsYes => "Without a terminal, fix-perms needs --yes (or --dry-run \
+                                     to list the changes only)."
+            .to_owned(),
+        RescueMsg::PermsCancelled => "Nothing was changed.".to_owned(),
+        RescueMsg::PermsApplied { count } => format!("{count} changes made."),
+        RescueMsg::PermsRefusedLeft { count } => format!(
+            "{count} entries were left as they are (listed above). Look at them and remove them \
+             by hand if they do not belong, then run fix-perms again: andromedad's startup step 3 \
+             refuses links and special files, and a file with other names is not the kernel's \
+             alone."
+        ),
+        RescueMsg::PermsOnline => "andromedad is running, so kernel/ passed its own check: \
+                                   nothing to fix while it runs."
+            .to_owned(),
+        RescueMsg::BackupListed {
+            from,
+            to,
+            migration,
+            committed,
+            by,
+            files,
+        } => format!(
+            "Backup: schema {from} → {to} ({migration}), committed {}, by {by}, {files} files",
+            committed.as_deref().unwrap_or("not yet (unfinished)")
+        ),
+        RescueMsg::BackupUnfinished { from, to, phase } => format!(
+            "An unfinished migration {from} → {to} (stopped in {phase}): the undo restores it \
+             first"
+        ),
+        RescueMsg::NoBackups => "There is no migration to undo: it was never migrated, or the \
+                                 backup is older than 7 days. Only a `state export` made \
+                                 before the upgrade can help now."
+            .to_owned(),
+        RescueMsg::RestorePrompt { version, target } => {
+            format!("Undo schema {version} back to {target}? Type restore to go on: ")
+        }
+        RescueMsg::RestoreNeedsYes => "Without a terminal, restore-backup needs --yes.".to_owned(),
+        RescueMsg::Restored { from, to, undone } => format!(
+            "Restored: schema {from} → {to} ({undone} steps undone; what they created is kept \
+             in kernel/migrations/undone/)."
+        ),
+        RescueMsg::RestoreNext { schema } => format!(
+            "Start with an image that supports schema {schema}: a newer image migrates again."
+        ),
+        RescueMsg::RestoreOnline => "restore-backup works only with andromedad stopped (direct \
+                                     mode): stop it, then run it again."
+            .to_owned(),
+        RescueMsg::RestoreFailed { code, error } => format!(
+            "The restore did not finish ({code}): {error}. A refused restore changes nothing; \
+             one that stopped part way resumes when you run the same command again."
+        ),
+        RescueMsg::ResetEmpties { path } => format!("  empty  {path}"),
+        RescueMsg::ResetKeeps { keep_workspace } => format!(
+            "Kept: the audit log, kernel/.lock, VERSION and logs/rescue.log{}. The next start is \
+             a first start: a new kernel signing key, generation 1, an empty lisa/; the audit \
+             chain goes on.",
+            if *keep_workspace {
+                ", and the workspace"
+            } else {
+                ""
+            }
+        ),
+        RescueMsg::ResetPrompt => {
+            "Type factory-reset to delete all of this (anything else cancels): ".to_owned()
+        }
+        RescueMsg::ResetHarnessPrompt => "Make a new generation with the factory content \
+                                          (generation 1's)? Keys, audit, history, LISA's \
+                                          memory and the workspace stay. [y/N] "
+            .to_owned(),
+        RescueMsg::ResetNeedsYes => "Without a terminal, factory-reset needs --yes.".to_owned(),
+        RescueMsg::ResetLeft { path, why } => format!("  left   {path}: {why}"),
+        RescueMsg::ResetDone { removed, left: 0 } => {
+            format!("Factory reset done: {removed} entries removed.")
+        }
+        RescueMsg::ResetDone { removed, left } => format!(
+            "Factory reset done: {removed} entries removed, {left} left (listed above; remove \
+             them by hand if they belong to the volume)."
+        ),
+        RescueMsg::ResetOnlineOnlyHarness { level } => format!(
+            "factory-reset --level {level} works only with andromedad stopped (direct mode): stop \
+             it, then run it again."
+        ),
+        RescueMsg::ResetHarnessDone {
+            generation: Some(generation),
+        } => format!(
+            "Generation {generation} has the factory content (generation 1's); andromedad \
+             verifies and activates it."
+        ),
+        RescueMsg::ResetHarnessDone { generation: None } => "A generation with the factory \
+                                                             content (generation 1's) was made; \
+                                                             andromedad verifies and activates it."
+            .to_owned(),
+        RescueMsg::ResetNeedsLinux => "factory-reset --level all runs as root only on Linux: \
+                                       elsewhere nothing here tells a mount point from a \
+                                       directory, so a host's files mounted in could be emptied \
+                                       (T15 brings FreeBSD's way)"
+            .to_owned(),
+        RescueMsg::ResetRollbackNotServed => "This andromedad does not serve POST \
+                                              /v2/generations/rollback yet (T08-11's route): \
+                                              nothing was changed. Stop it and run \
+                                              `factory-reset --level harness` in direct mode once \
+                                              that is available."
+            .to_owned(),
+        RescueMsg::ResetKeepIgnored { level } => {
+            format!("--keep-workspace applies only to --level all; ignored with --level {level}.")
+        }
+        RescueMsg::SafeModeUnknown => "andromedad's health answer does not say whether it is in \
+                                       safe mode, so nothing was changed: see `andromeda rescue \
+                                       status`, or stop andromedad and run `andromeda rescue \
+                                       clear-safe-mode` in direct mode."
+            .to_owned(),
+        RescueMsg::LockUnreadable { path, error } => format!("cannot take {path}: {error}"),
+        RescueMsg::Config { path, error } => {
+            format!("cannot tell where the state volume is from {path}: {error}")
+        }
+        RescueMsg::Header {
+            direct: true,
+            locked: true,
+            home,
+        } => format!(
+            "Andromeda rescue · direct mode (andromedad is not running; the state volume is \
+             locked) · {home}"
+        ),
+        RescueMsg::Header {
+            direct: true,
+            locked: false,
+            home,
+        } => format!(
+            "Andromeda rescue · direct mode (andromedad has never started here: no lock) · {home}"
+        ),
+        RescueMsg::Header {
+            direct: false,
+            home,
+            ..
+        } => {
+            format!("Andromeda rescue · online mode (andromedad answers on {home})")
+        }
+        RescueMsg::Volume { version, free } => format!(
+            "State volume schema {} · {} free",
+            version.as_deref().unwrap_or("unknown"),
+            free.map_or_else(|| "unknown".to_owned(), super::bytes)
+        ),
+        RescueMsg::Generations { current, good } => format!(
+            "Current generation {} · last known good {}",
+            or_unknown(*current),
+            good.map_or_else(|| "none".to_owned(), |g| g.to_string())
+        ),
+        RescueMsg::Stopped { active } => {
+            format!("Emergency stop: {}", if *active { "yes" } else { "no" })
+        }
+        RescueMsg::SafeMode {
+            active: true,
+            service: Some(service),
+        } => {
+            format!("Safe mode: yes (holding {service})")
+        }
+        RescueMsg::SafeMode { active, .. } => {
+            format!("Safe mode: {}", if *active { "yes" } else { "no" })
+        }
+        RescueMsg::KernelDir { owner, mode } => format!(
+            "kernel/: owner uid {}, mode {}",
+            owner.map_or_else(|| "unknown".to_owned(), |o| o.to_string()),
+            mode.map_or_else(|| "unknown".to_owned(), |m| format!("{m:04o}"))
+        ),
+        RescueMsg::StartupFailure {
+            step,
+            code,
+            message,
+        } => format!(
+            "Last startup failure: step {} {code}: {message}",
+            or_unknown(*step)
+        ),
+        RescueMsg::NoStartupFailure => "No startup failure recorded".to_owned(),
+        RescueMsg::AuditRecord { seq, ts, kind } => format!("  audit #{seq} {ts} {kind}"),
+        RescueMsg::AuditUnreadable { error } => format!("The audit log cannot be read: {error}"),
+        RescueMsg::AuditIntact {
+            first,
+            last,
+            segments,
+            bridges,
+        } => format!(
+            "Audit chain intact: records {first}–{last} in {segments} segments, \
+             {bridges} quarantine bridges"
+        ),
+        RescueMsg::AuditBroken { error } => {
+            format!("The audit chain does not verify: {error}. Nothing was changed.")
+        }
+        RescueMsg::NothingToClear {
+            target: RescueTarget::Stop,
+        } => "There is no emergency stop to clear.".to_owned(),
+        RescueMsg::NothingToClear {
+            target: RescueTarget::SafeMode,
+        } => "There is no safe-mode marker to clear.".to_owned(),
+        RescueMsg::Cleared {
+            target: RescueTarget::Stop,
+        } => "Emergency stop cleared (kernel/stopped and kernel/stopped.resuming removed)."
+            .to_owned(),
+        RescueMsg::Cleared {
+            target: RescueTarget::SafeMode,
+        } => "Safe mode cleared (the marker is removed).".to_owned(),
+        RescueMsg::FileFailed { path, error } => format!("cannot change {path}: {error}"),
+        RescueMsg::NoLockFile { path } => format!(
+            "{path} does not exist: andromedad has never started on this state volume. Rescue \
+             does not create it (a root-owned lock would keep andromedad from starting)."
+        ),
+        RescueMsg::AuditRefused { error } => format!(
+            "rescue.invoked could not be written to the audit log ({error}), so nothing was \
+             changed. --without-audit goes on anyway and writes the record to logs/rescue.log."
+        ),
+        RescueMsg::WithoutAudit { log } => format!("Not audited: the record went to {log}."),
+        RescueMsg::NextStep => "Rescue does not start andromedad: restart the container (or let \
+                                andromeda-init start it again); on a VM, `systemctl start \
+                                andromedad`."
+            .to_owned(),
+        RescueMsg::RollbackPrompt { current, to } => format!(
+            "A new generation will have generation {to}'s content (the current one is {}). No \
+             package step runs and nothing verifies it now or at the next start. Continue? [y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::ResetRoutesPrompt { current } => format!(
+            "A new generation will put models/providers.toml and models/routes.toml back to the \
+             factory's (the current one is {}). Continue? [y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::LisaPrompt { kept } => format!(
+            "Everything under LISA_HOME that no generation tracks will be removed: LISA's memory, \
+             SOUL, sessions and tasks. The {kept} tracked paths stay. Type lisa to continue: "
+        ),
+        RescueMsg::NoGood => {
+            "No generation is marked good (generations/good is missing): name one \
+                               with --to <N>."
+                .to_owned()
+        }
+        RescueMsg::StoreRecoveryPending => {
+            "An earlier apply was interrupted; andromedad finishes it at \
+                                             its next start. Start andromedad once, then run this \
+                                             again. Nothing was changed."
+                .to_owned()
+        }
+        RescueMsg::StoreRefused { code, error } => {
+            format!("The capability store refused this ({code}): {error}")
+        }
+        RescueMsg::DriftAdopted { generation, count } => format!(
+            "Skill files LISA had changed, taken in by generation {generation} and marked \
+             tainted (LISA wrote them): {count}."
+        ),
+        RescueMsg::DriftReverted { count } => {
+            format!("Protected paths LISA had changed, put back: {count}.")
+        }
+        RescueMsg::DriftUnreverted { path, error, more } => format!(
+            "{path} could not be put back ({error}){}: the rollback did not run.",
+            if *more > 0 {
+                format!(", nor {more} more")
+            } else {
+                String::new()
+            }
+        ),
+        RescueMsg::NotRecorded { error } => format!(
+            "Its audit record could not be written ({error}). What was done stays; a new \
+             generation's journal stays too, and andromedad records it at its next start (marked \
+             recovered)."
+        ),
+        RescueMsg::RolledBack { generation, to } => {
+            format!("Generation {generation} is active, with generation {to}'s content.")
+        }
+        RescueMsg::StoreLeaves => {
+            "No package step ran and nothing verified the new generation; the \
+                                    next start does not either. Check it with `andromeda doctor` \
+                                    once andromedad is up."
+                .to_owned()
+        }
+        RescueMsg::RoutesReset { generation } => format!(
+            "Generation {generation} is active: models/providers.toml and models/routes.toml are \
+             the factory's again."
+        ),
+        RescueMsg::RoutesAlready => {
+            "The model routes are already the factory's: nothing to reset.".to_owned()
+        }
+        RescueMsg::RollbackAlready => {
+            "That generation's content is already active: nothing to roll back.".to_owned()
+        }
+        RescueMsg::LisaRemoved { path } => format!("Removed: {path}"),
+        RescueMsg::LisaCleared { count } => {
+            format!("{count} paths removed from LISA_HOME; what generations track stayed.")
+        }
+        RescueMsg::ResetRoutesOnline => "andromedad is running: reset the routes through a change \
+                                          (`andromeda change propose`), or stop andromedad and run \
+                                          `rescue reset-routes` again."
+            .to_owned(),
+        RescueMsg::RollbackOnlinePrompt { current, to } => format!(
+            "A new generation will have generation {to}'s content (the current one is {}); \
+             andromedad verifies it as for any activation. Continue? [y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::RollbackDone { generation } => format!(
+            "Generation {} is active; andromedad verifies it as for any activation.",
+            or_unknown(*generation)
+        ),
+        RescueMsg::GenerationUnknown { generation } => format!(
+            "There is no generation {generation} (never made, or pruned): see `andromeda rescue status` for the current and good ones. Nothing was changed."
+        ),
+        RescueMsg::DriftNotRecorded { error } => format!(
+            "drift.reverted could not be written ({error}): what LISA changed is put back, but the rollback did not run."
+        ),
+        RescueMsg::LisaLeft { path, why } => format!("Not removed: {path} ({why})"),
+        RescueMsg::LisaNotCleared { left } => format!(
+            "{left} of LISA's paths could not be removed (listed above): LISA_HOME is not back to its factory state. Run this again as root, or remove them by hand."
+        ),
+        RescueMsg::SafeModeStays => "Safe mode is still on (kernel/safe-mode): when andromedad starts it holds the service it names again. Once this generation is what you want, clear it with `andromeda rescue clear-safe-mode`."
+            .to_owned(),
+        RescueMsg::RollbackNeedsTarget => {
+            "rescue rollback needs --last-good or --to <N>, N at least 1.".to_owned()
+        }
+        RescueMsg::RollbackNotServed => {
+            "This andromedad does not serve POST /v2/generations/rollback \
+                                          yet: nothing was changed. Stop it and run `rescue \
+                                          rollback` in direct mode."
+                .to_owned()
+        }
+        RescueMsg::Online {
+            status,
+            generation,
+            stopped,
+            safe_mode,
+            tail_seq,
+        } => format!(
+            "andromedad {status} · generation {} · emergency stop {} · safe mode {} · audit tail {}",
+            or_unknown(*generation),
+            yes_no(*stopped),
+            yes_no(*safe_mode),
+            tail_seq.map_or_else(|| "unknown".to_owned(), |seq| format!("#{seq}"))
+        ),
     }
 }
 

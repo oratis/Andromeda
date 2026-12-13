@@ -382,10 +382,13 @@ pub const VERIFICATION_FAILED: &str = "verification_failed";
 /// `applied`, its `result` marked `verified: false` with the failure.
 pub const VERIFICATION_UNRECOVERED: &str = "verification_unrecovered";
 
-/// No production [`Applier`] in this build (T08-7 part 2, Track B's): an
-/// apply answers 503 `apply_unavailable` with this `details.reason`, and
-/// the change stays `approved`, untouched. A production build never
-/// answers it once Track B's applier is in.
+/// The applier cannot apply the change: there is none ([`Applier::wired`],
+/// the slot's [`crate::change_routes::NotWired`]), or not this part of it
+/// ([`Applier::unwired_part`], then with `details.part`). An apply answers
+/// 503 `apply_unavailable` with this `details.reason`, and the change stays
+/// `approved`, untouched. A production build answers it only for a change
+/// to `packages.toml` (`part: "packages"`), until the package step (#380)
+/// is in.
 pub const APPLY_NOT_WIRED: &str = "not_wired";
 
 /// The applier is wired but the kernel's parts it reloads are not up yet
@@ -423,6 +426,14 @@ pub trait Applier: Send + Sync + 'static {
         true
     }
 
+    /// The part of `proposal` this applier cannot apply yet (`"packages"`),
+    /// asked like [`Applier::wired`] before the change moves: the change
+    /// stays `approved`, untouched, and the apply answers 503
+    /// `apply_unavailable` with `details.part` (coordinator, 2026-12-13).
+    fn unwired_part(&self, _proposal: &Proposal) -> Option<&'static str> {
+        None
+    }
+
     /// # Errors
     /// See [`ApplyFailure`].
     fn apply<'a>(
@@ -455,6 +466,10 @@ pub enum ChangeError {
     Forbidden,
     #[error("apply failed ({code}): {message}")]
     Apply { code: String, message: String },
+    /// The applier cannot apply this part of the change yet
+    /// ([`Applier::unwired_part`]): `not_wired` with the part.
+    #[error("applying a change to its {0} is not wired in this build: it stays approved")]
+    PartNotWired(&'static str),
     /// The kernel's own inputs disagree (an unsealed proposal, a preview
     /// of other content); nothing was recorded.
     #[error("internal error: {0}")]
@@ -488,6 +503,7 @@ impl ChangeError {
                 APPLY_NOT_WIRED | COMPONENTS_NOT_READY => (503, "apply_unavailable"),
                 _ => (500, "internal_error"),
             },
+            Self::PartNotWired(_) => (503, "apply_unavailable"),
             Self::Internal(_) => (500, "internal_error"),
             Self::Unavailable(_) => (503, "storage_unavailable"),
         }
@@ -1223,6 +1239,9 @@ impl ChangeService {
                     message: "applying a change is not wired in this build: it stays approved"
                         .into(),
                 });
+            }
+            if let Some(part) = self.applier.unwired_part(&rec.proposal) {
+                return Err(ChangeError::PartNotWired(part));
             }
             let decision = rec
                 .decision
