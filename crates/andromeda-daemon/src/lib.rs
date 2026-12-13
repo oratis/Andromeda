@@ -22,6 +22,7 @@ pub mod listen;
 pub mod peer;
 pub mod posture;
 pub mod reload;
+pub mod safe_mode;
 pub mod secrets;
 pub mod startup;
 pub mod stop;
