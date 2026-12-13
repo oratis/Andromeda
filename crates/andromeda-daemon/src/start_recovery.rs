@@ -72,7 +72,7 @@ pub const KERNEL_SERVICE: &str = "andromedad";
 
 /// Skill text an interrupted fallback's drift scan takes in counts as
 /// tainted (as #336's): nobody can tell which sessions ran meanwhile.
-const ADOPTED_TAINTED: bool = true;
+const ADOPTED_TAINTED: bool = crate::drift::ADOPTED_TAINTED;
 
 /// The package step of step 8: there is none yet.
 struct NotYet;
@@ -601,22 +601,15 @@ async fn adopt_drift(
     else {
         return Ok(false);
     };
-    let generation = adopted.applied.generation;
-    record(
-        audit,
-        "drift.adopted",
-        format!("generation {generation} takes in LISA's skill text"),
-        generation,
-        None,
-        json!({
-            "generation": generation,
-            "previous": adopted.applied.previous,
-            "paths": adopted.paths,
-            "tainted": ADOPTED_TAINTED,
-        }),
-        now,
-    )
-    .await?;
+    // The same record as the running daemon's drift scan (T04-11).
+    audit
+        .append(
+            crate::drift::adopted_event(&adopted, ADOPTED_TAINTED),
+            Durability::Sync,
+            now,
+        )
+        .await
+        .map_err(|e| crate::boot::audit_failure(&e))?;
     apply::acknowledge(layout, &adopted.applied.change)
         .map_err(|e| store_failure("acknowledging the adoption", &e))?;
     Ok(true)

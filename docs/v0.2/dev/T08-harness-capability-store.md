@@ -189,7 +189,17 @@ timeout_seconds = 10
 校验：`name` 等于目录名且符合 `ItemName`；`entry.argv[0]` 指向的文件在本变更或当前代际里存在；
 `requires.secrets` 里的名称符合 `SecretName`（密钥不存在只给警告，不拒绝）；`${workspace}` 是唯一允许的变量。
 
-工具被调用时，信任内核按 `requires` 生成授权、按 `limits` 生成约束。工具自己在运行时拿不到清单之外的东西。
+工具被调用时，信任内核按 `limits` 生成约束；授权在会话信封里预置：每个暴露的命令工具一条只覆盖其入口程序的 `Exec` 授权（T02 §4.5“代际工具的授权”）。
+`requires.files`、`requires.network` 与 `requires.secrets` 在 v0.2.0 不变成会话级授权（T01 的授权不按程序限定），工具只能用会话本来就有的；按程序限定留给 v0.3。工具自己在运行时拿不到清单之外的东西。
+
+**按程序路径查工具**（T06 的出网快照用，T06 §4.9.3；协调方并入 Track B 的出网接线，2026-12-13）：
+`tool_by_program(store, layout, generation, program: &Path) -> Result<Option<ToolExecFacts>, ApplyError>`。
+- `program` 是该代际里某个 `expose_to_harness = true`、`entry.type = "command"` 工具入口的绝对路径时，返回 `ToolExecFacts { name, program, network, profile, limits, requires_secrets }`：
+  `program` 是入口的绝对路径，`network` 是 `requires.network` 排序去重后的主机（`HostPattern`，照清单写的，不按姿态或 Ring 0 收窄，由调用方做），
+  `profile` 与 `limits` 照清单，`requires_secrets` 表示 `requires.secrets` 非空；否则返回 `None`。只读这一个工具的 `tool.toml`，不缓存。
+- 只按这一代的清单判断，不信调用里的任何字段。`program` 先按字面规范化（含 `..` 或不是绝对路径即 `None`，不跟随符号链接），再与 `$ANDROMEDA_HOME/harness/tools/<名字>/<argv[0]>` 逐字节比较。
+- T06 给代际工具的 `allowlist` 执行建代理快照时用它：`network` 的主机再受姿态与 Ring 0 约束，不从调用里取；返回 `None`（不是代际工具）时照旧用信封的 `Network` 授权。
+- 实现随 T02-15（守护进程签发信封时已在读这些清单）；读不了清单时返回错误，T06 按失败关闭处理（不发出网凭据）。
 
 #### `packages.toml`
 
@@ -663,7 +673,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 | `ModelProvider`、`ModelRoute` | T05 | 重新载入；路由变化若影响 LISA 的启动参数则重启 `lisa` |
 | `Service` | T04 监督器 | 按差异启停 |
 | `Schedule` | T04 调度器 | 重新载入 |
-| `Tool` | T09、T04 监督器 | MCP 服务器发出工具列表变更通知；并重启 `lisa`（客户端不处理 `list_changed`，T11 F7、§12 #10，直到 L10） |
+| `Tool` | T09、T04 监督器 | 重启 `lisa`，这就是它的重载：MCP 服务器是 LISA 的子进程，启动时读代际的工具（T09 §4.6）；不发工具列表变更通知（LISA 客户端不处理 `list_changed`，T11 F7、§12 #10，直到 L10） |
 | `UiPanel` | T13 | 重新载入面板 |
 | `Hook`、`LisaConfig` | T04 监督器 | 重启 `lisa`（T11 §12 #10） |
 | `Channel` | T04 监督器 | 只重启对应的通道服务（T11 §12 #10） |
@@ -723,7 +733,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 **现状（T08-9）**：第 8、9 步的计划与检查的选择在 [`reload.rs`](../../../crates/andromeda-harness/src/reload.rs)（纯函数），执行在 `andromedad` 的 [`reload.rs`](../../../crates/andromeda-daemon/src/reload.rs)（经端口，T04-11）。
 - **输入** `Activation`：T08-8 的 `Affected`（受影响的类别、新增/删除/改变的服务清单、是否重启 `lisa` 与渠道），加上目录有变化的工具（`changed_tools`，比较两代在同一出厂层上的覆盖层，只改模式也算；出厂层不同则返回 `None`，由调用方视为全部工具都变了）
   与本次装上的软件包（连同包管理器；推迟到下次启动的 apt 包不算，#248 V11 已接受这种变更）。
-- **重载**（`ReloadPlan::of`）按上表，表已按 T11 §12 #10 改过（#282 评审）：`Tool` 除通知外还重启 `lisa`（LISA 不处理 `tools/list_changed`，T11 F7，直到 L10）；`Hook`、`LisaConfig` 重启 `lisa`；
+- **重载**（`ReloadPlan::of`）按上表，表已按 T11 §12 #10 改过（#282 评审）：`Tool` 重启 `lisa`，内核的 `reload.tools` 不发通知、只确认这次重启就是重载（LISA 不处理 `tools/list_changed`，T11 F7，直到 L10；T09 §10 第 4 条）；`Hook`、`LisaConfig` 重启 `lisa`；
   `Channel` 只重启通道服务；`HarnessParam` 同时通知 T05（预算只经 `reload` 装载，F05 §3.6）。每个类别一个分支（穷尽的 `match`），新加的类别不写明重载什么就编译不过。T08-8 的两个标志另外叠加。
   顺序：策略、网关、服务（先停、再重启、后启动）、调度器、工具列表、界面面板、渠道，最后 `lisa`（它读的东西都已重载）。策略重载报告 `[loop]` 变了、或网关报告 LISA 的启动参数变了，也重启 `lisa`。
 - **验证**（`checks`）只跑与本次变更有关的，顺序同上表：改变的工具中声明了自检的才跑 `tool.selftest`；新增或改变的服务才跑 `service.ready`（删除的不跑；部署的 profile 不运行的、或以 0 退出表示不适用的，端口算通过）；
@@ -815,6 +825,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 - **期望状态**：当前代际的 LISA 域条目；代际里没有的三个常在根文件（`mcp.json`、`channels.json`、`heartbeat.json`）期望是 T11 的占位内容（T11 §4.12：删除用占位内容表达）；`skills/andromeda-*` 期望正是出厂的系统技能（`defaults/lisa-plugin/system-skills/andromeda-*/`）。P3 物化的是编进二进制的同一份内容（`SYSTEM_SKILLS`），两份逐字节相同（T11 §4.4.5，#370）：扫描读出厂副本，P3 不读。
   - T08-8 的应用、恢复与 `lisa_mismatches` 用同一条规则：代际删除 `mcp.json` 时写回占位内容，不删文件，`lisa` 因此没有空档在根目录里抢建它。
+  - 出厂的 `system-skills/` 目录不存在，是安装坏了，不是没有系统技能：扫描、回退、救援的 `tracked_lisa_paths` 与 `clear_untracked_lisa` 都以 `system_skills_missing` 拒绝，从不据此删除 `skills/andromeda-*`（ADR 0007，#370 复审）。运行中扫描出错由 T04-11 升级为 `drift.reverted{failed}`，P4 随之拒绝启动 LISA（`drift_unreverted`）。
 - **`scan`**：持锁、只读，与上述期望比对，返回 `Drift { free, protected, view, unnamed, truncated }`。
   - 只看根目录下 T11 跟踪的五项（三个根文件、`skills/`、`plugins/`），逐项用 T11 的表归类。全程经以 `O_NOFOLLOW` 打开的目录句柄，不跟随任何链接。
   - **自由**：`skills/<slug>/SKILL.md` 是只有一个名字、不超过 2 MiB 的普通文件或不存在，且内容与清单不同（含新建与删除）。新建的、大小不同的不读，只有可能相同的才读来比对。
