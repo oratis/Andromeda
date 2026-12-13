@@ -215,6 +215,9 @@ pub struct Booted {
     /// [`Booted::serve`] has run steps 13 and 14: T08-7's `Applier` hands
     /// it to `activation::settle`.
     pub parts: Option<Arc<crate::activation::KernelParts>>,
+    /// The same parts, for the production applier ([`Booted::set_parts`]):
+    /// until set it answers `components_not_ready`.
+    pub parts_cell: crate::applier::PartsCell,
     /// `$NOTIFY_SOCKET` as the process found it (`main` sets it): step 14
     /// sends `READY=1` there once (T12's unit is `Type=notify`). `None`:
     /// nothing is sent.
@@ -555,7 +558,15 @@ async fn boot_locked(
     // T08-7: the change service over `kernel/changes`, judged through the
     // proposer's session (and the posture step 7 just put in force),
     // applying through the kernel's slot.
+    // The production applier (T08-7 part 2), answering
+    // `components_not_ready` until `serve` has the parts it reloads.
     let applier = crate::change_routes::ApplierSlot::default();
+    let parts_cell = crate::applier::PartsCell::default();
+    applier.set(Arc::new(crate::applier::KernelApplier::new(
+        paths.clone(),
+        storage.audit.clone(),
+        parts_cell.clone(),
+    )));
     let changes = stopping_on_failure(
         &storage,
         ChangesStart {
@@ -624,6 +635,7 @@ async fn boot_locked(
         supervisor: None,
         scheduler: None,
         parts: None,
+        parts_cell,
         notify_socket: None,
         generation,
         exec: exec
@@ -2193,7 +2205,7 @@ impl Booted {
         // the listeners serve.
         self.start_services();
         self.start_scheduler();
-        self.parts = Some(Arc::new(self.kernel_parts()));
+        self.set_parts(Arc::new(self.kernel_parts()));
         let pid_file = self.write_pid_file();
         let (tx, rx) = tokio::sync::watch::channel(false);
         let mut servers = tokio::task::JoinSet::new();
@@ -2372,6 +2384,14 @@ impl Booted {
             },
             |caps| crate::start::requirements(&caps),
         )
+    }
+
+    /// Steps 13 and 14 are up: activations reload and verify through
+    /// `parts`, the production applier's included (T08-7 part 2).
+    pub fn set_parts(&mut self, parts: Arc<crate::activation::KernelParts>) {
+        self.parts_cell
+            .set(Arc::clone(&parts) as Arc<dyn crate::activation::Parts>);
+        self.parts = Some(parts);
     }
 
     /// The parts an activation reloads (T04-11): the kernel context, and

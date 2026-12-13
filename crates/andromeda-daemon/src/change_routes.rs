@@ -17,9 +17,9 @@
 //! - **Withdraw**: the proposing session (the harness names it) or an
 //!   operator.
 //! - **Apply**: `expected_digest`, and the harness's own open session.
-//!   The applier is the kernel's [`ApplierSlot`]: until the production
-//!   applier is put in (T08-7 part 2, Track B), an apply answers 503 and
-//!   the change stays `approved`, untouched.
+//!   The applier is the kernel's [`ApplierSlot`]: boot puts the production
+//!   applier in (`applier.rs`, T08-7 part 2); with [`NotWired`] in its
+//!   place an apply answers 503 and the change stays `approved`, untouched.
 //!
 //! The broker's decisions reach the changes through `ChangeService::sync`:
 //! at start, after every change request that writes (submit, withdraw,
