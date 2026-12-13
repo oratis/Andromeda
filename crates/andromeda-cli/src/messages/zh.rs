@@ -586,6 +586,79 @@ fn keys(message: &KeysMsg) -> String {
             format!("删除 {name} 需要确认：没有可以确认的终端时请带 --yes。")
         }
         KeysMsg::Removed { name } => format!("已删除 {name}。"),
+        KeysMsg::FileNotOwned => "key 文件属于别的用户：必须属于你或 root。".to_owned(),
+        KeysMsg::SetupWizardLater => "交互式向导还没做（T10-5 第二部分）。请运行 `andromeda setup --non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]`，或 `andromeda keys add`。".to_owned(),
+        KeysMsg::SetupNeedsFlags => "setup --non-interactive 需要 --provider 与 --key-file。".to_owned(),
+        KeysMsg::SetupStopped => {
+            "Andromeda 处于紧急停止：没有写入任何东西。请先恢复（`andromeda resume`）。".to_owned()
+        }
+        KeysMsg::SetupNotServed { what } => {
+            format!("这个 andromedad 还不提供 {what}：没有写入任何东西。")
+        }
+        KeysMsg::SetupNotEnabled { provider } => format!(
+            "服务商 {provider} 未启用：setup --non-interactive 不启用服务商（交互式向导会）。没有写入任何东西。"
+        ),
+        KeysMsg::SetupNeedsModel { provider } => {
+            format!("需要 --model：内置注册表没有为 {provider} 提供推荐模型。没有写入任何东西。")
+        }
+        KeysMsg::SetupUnroutable { provider, prefix } => format!(
+            "LISA 无法把这个模型名路由到 {provider}（LISA 按 {prefix} 前缀识别该服务商）。请换一个模型。没有写入任何东西。"
+        ),
+        KeysMsg::SetupModelNotListed { provider, model } => format!(
+            "{model} 不在 {provider} 返回的模型列表中：key 已保存，路由不变（激活时的 model.route 验证会失败）。"
+        ),
+        KeysMsg::SetupRoutesKept => {
+            "已有路由，没给 --model：只录入了 key，路由不变。".to_owned()
+        }
+        KeysMsg::SetupActivated {
+            generation,
+            provider,
+            model,
+            change,
+        } => format!(
+            "已激活代际 {}（变更 {change}）：chat · plan · execute · triage · summarize → {provider} {model}。验证通过。",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string())
+        ),
+        KeysMsg::SetupNeedsApproval {
+            change,
+            reasons,
+            withdrawn,
+        } => {
+            let state = if *withdrawn {
+                "已撤回它"
+            } else {
+                "没能撤回，它在等待批准，但批准它什么都不会应用"
+            };
+            format!(
+                "andromedad 要求批准变更 {change}（{reasons}），这个 CLI 还不能批准变更：{state}。key 已保存，路由不变。"
+            )
+        }
+        KeysMsg::SetupRefused { change, reasons } => {
+            format!("andromedad 拒绝了变更 {change}（{reasons}）：key 已保存，路由不变。")
+        }
+        KeysMsg::SetupRolledBack { change, reason } => format!(
+            "变更 {change} 已回滚：新代际没有通过验证（{reason}）。key 已保存，路由保持原样。"
+        ),
+        KeysMsg::SetupSuperseded { change } => {
+            format!("变更 {change} 等待期间有别的代际生效：它没有被应用。请再运行一次。")
+        }
+        KeysMsg::SetupUnverified {
+            generation,
+            change,
+            code,
+        } => format!(
+            "代际 {}（变更 {change}）已应用，但没有通过验证，也没能回滚（{code}）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string())
+        ),
+        KeysMsg::SetupUnknown { change, why } => format!(
+            "变更 {change} 已提交，但结果不知道（{why}）：`andromeda doctor` 显示当前代际。"
+        ),
+        KeysMsg::SetupUnclear { field, change } => match change {
+            Some(change) => format!(
+                "andromedad 关于变更 {change} 的应答里没有 {field}：什么都没有应用。"
+            ),
+            None => format!("andromedad 的应答里没有 {field}：什么都没有提交。"),
+        },
         KeysMsg::KeyWorks {
             provider,
             status,

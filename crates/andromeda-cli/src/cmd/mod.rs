@@ -10,6 +10,7 @@ pub(crate) mod exec;
 pub(crate) mod keys;
 pub(crate) mod opchange;
 pub(crate) mod rescue;
+pub(crate) mod setup;
 
 use std::path::PathBuf;
 
