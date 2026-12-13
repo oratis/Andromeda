@@ -900,8 +900,8 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
   - 布局：两档渲染结果（`plugin.rs` 的 `render` 逐字节锁定的 golden，[`tests/golden/plugin/`](../../../integrations/lisa/tests/golden/plugin/)）按 `materialize` 的样子写进临时 `LISA_HOME` 的 `plugins/andromeda/`，
     LISA 自己的 `loadAllPlugins` 必须读回同一份：清单；每个钩子为 `{event, matcher, command, timeout_ms}`，文件里的 `timeout` 当作毫秒；`andromeda` 这个 stdio MCP 服务器的命令与参数（F5、F7）；没有技能、命令与子代理。
   - 运行器（LISA 的 `fireHooks`、`hookMatches`，黑盒）：钩子在 `bash` 下、在给定目录里运行，带 `TOOL_NAME` 与 `TOOL_INPUT`；PreToolUse 与 UserPromptSubmit 退出 2 即阻断、stderr 为原因；PostToolUse 退出 2 时 stdout 替换结果；
-    退出 0 与 1 放行；被信号杀死或到了超时（毫秒）被 SIGTERM 杀死都放行（F2 的失败放行：gate 自己捕获 SIGTERM 并以 2 退出）；SessionEnd 的钩子会运行、不能阻断；matcher 是正则表达式，不写锚就不锚定；钩子只对自己的事件触发。
-    超时用例像插件的钩子一样 `exec`：bash 的子进程会把管道留着，LISA 要等它们关上。
+    退出 0 与 1 放行；被信号杀死放行（F2 的失败放行）。gate 失败即阻断所靠的两点也核对：超时（毫秒）是钩子能捕获的 SIGTERM，钩子自己随后退出 2 仍然阻断（gate 捕获它）；LISA 启动不了的钩子（输入大到超出环境的限制，E2BIG）阻断，原因是 `hook error: spawn E2BIG`。
+    没捕获的超时放行（这个用例像插件的钩子一样 `exec`：bash 的子进程会把管道留着，LISA 要等它们关上）。SessionEnd 的钩子会运行、不能阻断；matcher 是正则表达式，不写锚就不锚定；钩子只对自己的事件触发。每个结果都整体比较（阻断的原因与替换的结果）。
   - 在 LISA 副本上故意改动四处（`timeout` 换个字段名读、清单目录改名、退出 1 才阻断、被信号杀死算阻断），检查都失败，各自说出哪一项不同。
 - **MCP 握手**（T09；[`mcp.mjs`](../../../integrations/lisa/conformance/upgrade/mcp.mjs)，`lisa-compat` 在插件检查之后跑它）：LISA 自己的 `connectMcpServers` 像插件的 `.mcp.json` 启动 `andromeda mcp serve` 那样启动一个替身 stdio 服务器（[`mcp-standin.mjs`](../../../integrations/lisa/conformance/upgrade/mcp-standin.mjs)），
   替身回放服务器自己的测试锁定的 golden：[`lisa-handshake.json`](../../../crates/andromeda-mcp/golden/lisa-handshake.json)（服务器讲的版本、`initialize` 应答、每个版本下 `andromeda_posture` 对 harness 的结果与对 operator 的拒绝，`the_handshake_lisa_gets_is_locked`）与 `tools-list.json`。核对：
@@ -912,7 +912,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
     改名工具、给本地服务器的结果加围栏，在 LISA 副本上也都已核对确实失败。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
 - **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件；probe 还从 LISA 构建出的 `classify.js` 读出 `*_WORDS` 词表，`check.py` 与移植里抄的词表逐个比对。所以 LISA 改了词表，两边要一起改。
-- **还没做**：钩子格式与插件布局的黑盒测试、MCP 握手（T09）、G-E2 一致性测试、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查。
+- **还没做**：MCP 握手（T09）、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查（G-E2 一致性测试见 T11-14）。
 
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3
 

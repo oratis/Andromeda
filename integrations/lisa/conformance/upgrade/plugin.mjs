@@ -14,17 +14,21 @@
 //   {event, matcher, command, timeout_ms} with the file's `timeout` as
 //   milliseconds; and the `andromeda` stdio MCP server with its command and
 //   arguments.
-// - Runner: LISA's `fireHooks` and `hookMatches`, black-box: a hook runs
-//   under bash with TOOL_NAME and TOOL_INPUT set; exit 2 blocks
-//   PreToolUse and UserPromptSubmit with stderr as the reason and replaces
-//   a PostToolUse result with stdout; exit 0 and 1 allow; a hook killed by
-//   a signal, or by its timeout (milliseconds), allows (fail-open: the gate
-//   catches SIGTERM and exits 2 itself); a SessionEnd hook runs and cannot
-//   block; matchers are regular expressions, unanchored unless written so.
+// - Runner: LISA's `fireHooks` and `hookMatches`, black-box, each result
+//   compared whole: a hook runs under bash in the given directory with
+//   TOOL_NAME and TOOL_INPUT set; exit 2 blocks PreToolUse and
+//   UserPromptSubmit with stderr as the reason and replaces a PostToolUse
+//   result with stdout; exit 0 and 1 allow; a hook killed by a signal
+//   allows (fail-open). The two ways the gate fails closed: the timeout
+//   (milliseconds) is a SIGTERM the hook can catch, and its own exit 2
+//   then still blocks (the gate traps it); a hook LISA cannot start (an
+//   input too large for the environment, E2BIG) blocks. A SessionEnd hook
+//   runs and cannot block; matchers are regular expressions, unanchored
+//   unless written so.
 //
 // One line per check (`ok` or `FAIL` with what differed), then a count.
 // Exit 0 when all pass, 1 when one fails, 2 on bad usage.
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -123,18 +127,21 @@ async function layout(profile) {
     `timeouts ${JSON.stringify(expected.map((h) => h.timeout_ms))} are not whole milliseconds`,
   );
   const want = JSON.parse(files[".mcp.json"]).mcpServers.andromeda;
+  // The whole spec, as LISA's parser makes it for a stdio server: enabled,
+  // loaded on demand, no environment of its own.
+  const spec = {
+    name: "andromeda",
+    command: want.command,
+    args: want.args,
+    env: undefined,
+    enabled: true,
+    alwaysLoad: false,
+  };
   const servers = plugin.mcpServers ?? [];
-  const andromeda = servers.find((server) => server.name === "andromeda");
   note(
-    servers.length === 1 &&
-      andromeda !== undefined &&
-      (andromeda.type === undefined || andromeda.type === "stdio") &&
-      andromeda.enabled !== false &&
-      andromeda.command === want.command &&
-      isDeepStrictEqual(andromeda.args, want.args) &&
-      andromeda.env === undefined,
+    isDeepStrictEqual(servers, [spec]),
     `${profile}.mcp_server`,
-    `LISA read ${JSON.stringify(servers)}, the file has ${JSON.stringify(want)}`,
+    `LISA read ${JSON.stringify(servers)}, the file means ${JSON.stringify([spec])}`,
   );
   note(
     isDeepStrictEqual(plugin.skills, []) && isDeepStrictEqual(plugin.commands, []) && isDeepStrictEqual(plugin.agents, []),
@@ -150,51 +157,60 @@ async function runner() {
   mkdirSync(cwd, { recursive: true });
   const env = { TOOL_NAME: "bash", TOOL_INPUT: JSON.stringify({ command: "ls -l" }) };
   const hook = (event, command, timeout_ms = 5000) => ({ event, command, timeout_ms });
-  const fire = (event, command, timeout_ms) => fireHooks(event, [hook(event, command, timeout_ms)], env, cwd);
+  const fire = (event, command, timeout_ms, toolEnv = env) =>
+    fireHooks(event, [hook(event, command, timeout_ms)], toolEnv, cwd);
+  // The whole result each time: what blocks, and what replaces a result.
+  const expect = (got, blocked, rewriteResult, id) =>
+    note(
+      isDeepStrictEqual(got, { blocked, rewriteResult }),
+      id,
+      `LISA gave ${JSON.stringify(got)}, not ${JSON.stringify({ blocked, rewriteResult })}`,
+    );
 
   let got = await fire("PreToolUse", 'printf "%s|%s" "$TOOL_NAME" "$TOOL_INPUT" >&2; exit 2');
-  note(
-    isDeepStrictEqual(got.blocked, ['bash|{"command":"ls -l"}']),
-    "pre_exit_2_blocks_with_stderr_and_the_tool_env",
-    `blocked ${JSON.stringify(got.blocked)}`,
-  );
-  got = await fire("PreToolUse", '[ -n "$BASH_VERSION" ] && [ "$PWD" = "$(cd . && pwd -P)" ] && exit 2; exit 0');
-  note(got.blocked.length === 1, "hooks_run_under_bash_in_the_cwd", `blocked ${JSON.stringify(got.blocked)}`);
+  expect(got, ['bash|{"command":"ls -l"}'], undefined, "pre_exit_2_blocks_with_stderr_and_the_tool_env");
+  got = await fire("PreToolUse", 'printf "%s|%s" "${BASH_VERSION:+bash}" "$(pwd -P)" >&2; exit 2');
+  expect(got, [`bash|${realpathSync(cwd)}`], undefined, "hooks_run_under_bash_in_the_cwd");
   for (const [code, id] of [
     [0, "pre_exit_0_allows"],
     [1, "pre_exit_1_allows"],
   ]) {
     got = await fire("PreToolUse", `exit ${code}`);
-    note(got.blocked.length === 0, id, `blocked ${JSON.stringify(got.blocked)}`);
+    expect(got, [], undefined, id);
   }
   got = await fire("PreToolUse", "kill -TERM $$; sleep 5");
-  note(got.blocked.length === 0, "pre_killed_by_a_signal_allows", `blocked ${JSON.stringify(got.blocked)}`);
-  const started = Date.now();
-  // `exec`, as the plugin's hooks run the gate: LISA's SIGTERM reaches
-  // the process itself (a child of bash would keep the pipes open, and
-  // LISA waits for them).
+  expect(got, [], undefined, "pre_killed_by_a_signal_allows");
+  // Fail-closed, as the gate does it: the timeout is a SIGTERM the hook
+  // catches, and its own exit 2 blocks.
+  let started = Date.now();
+  got = await fire("PreToolUse", "trap 'echo timeout >&2; exit 2' TERM; while :; do sleep 0.05; done", 300);
+  let took = Date.now() - started;
+  expect(got, ["timeout"], undefined, "pre_timeout_is_a_catchable_sigterm_and_exit_2_blocks");
+  note(took < 4000, "pre_timeout_is_milliseconds", `the 300 ms timeout came after ${took} ms`);
+  // Uncaught, it allows (`exec`, as the plugin's hooks run the gate:
+  // LISA's SIGTERM reaches the process itself; a child of bash would keep
+  // the pipes open, and LISA waits for them).
+  started = Date.now();
   got = await fire("PreToolUse", "exec sleep 5", 300);
-  const took = Date.now() - started;
-  note(
-    got.blocked.length === 0 && took < 4000,
-    "pre_timeout_is_milliseconds_and_allows",
-    `blocked ${JSON.stringify(got.blocked)} after ${took} ms`,
-  );
+  took = Date.now() - started;
+  expect(got, [], undefined, "pre_timeout_uncaught_allows");
+  note(took < 4000, "pre_timeout_kills_at_its_milliseconds", `the 300 ms timeout came after ${took} ms`);
+  // A hook LISA cannot start blocks: 2 MiB of input is past the
+  // environment's limit on Linux (one string over 128 KiB) and macOS.
+  got = await fire("PreToolUse", "exit 0", 5000, { TOOL_NAME: "bash", TOOL_INPUT: "x".repeat(2 * 1024 * 1024) });
+  expect(got, ["hook error: spawn E2BIG"], undefined, "a_hook_that_cannot_start_blocks");
   got = await fire("UserPromptSubmit", "echo no >&2; exit 2");
-  note(isDeepStrictEqual(got.blocked, ["no"]), "prompt_exit_2_blocks", `blocked ${JSON.stringify(got.blocked)}`);
+  expect(got, ["no"], undefined, "prompt_exit_2_blocks");
   got = await fire("PostToolUse", "printf replaced; exit 2");
-  note(
-    got.blocked.length === 0 && got.rewriteResult === "replaced",
-    "post_exit_2_replaces_the_result",
-    `blocked ${JSON.stringify(got.blocked)}, result ${JSON.stringify(got.rewriteResult)}`,
-  );
+  expect(got, [], "replaced", "post_exit_2_replaces_the_result");
   const ended = path.join(scratch, "ended");
   got = await fire("SessionEnd", `printf x > ${JSON.stringify(ended)}; exit 2`);
   let ran = false;
   try {
     ran = readFileSync(ended, "utf8") === "x";
   } catch {}
-  note(ran && got.blocked.length === 0, "session_end_runs_and_cannot_block", `ran ${ran}, blocked ${JSON.stringify(got.blocked)}`);
+  note(ran, "session_end_runs", "the SessionEnd hook did not run");
+  expect(got, [], undefined, "session_end_cannot_block");
   const minimal = JSON.parse(rendered("minimal")["hooks/hooks.json"]).hooks.PreToolUse[0].matcher;
   const matches = (matcher, tool) => hookMatches({ event: "PreToolUse", matcher, command: "true" }, "PreToolUse", tool);
   const cases = [
