@@ -6,12 +6,19 @@
 //! never covered by a grant) are the ones Warden names.
 //!
 //! The gate never sees an MCP tool's annotations (the hook carries the name
-//! and the input), so this is Warden's reading without a `readOnlyHint`:
-//! a name that implies nothing is a `write`, never a `read`. With the hint
-//! Warden could say `read` where this says `write`; never the other way.
-//! The vocabularies are LISA's, verbatim; the upgrade check compares this
-//! reading with LISA's own on `integrations/lisa/conformance/upgrade/
-//! warden-names.json` (T11 §6).
+//! and the input), so this is Warden's reading without them:
+//! - no `readOnlyHint`: a name that implies nothing is a `write`, never a
+//!   `read`. With the hint Warden could say `read` where this says `write`.
+//! - no `destructiveHint`: Warden turns a `read` or `write` into `delete`
+//!   when a server declares it; this says `write`. The one way the gate is
+//!   not the stricter: T02 treats both alike for an `ExternalCall` (both
+//!   confirm, neither is `human_only` or kept from a grant), so the
+//!   decision is the same.
+//!
+//! The vocabularies are LISA's, verbatim. The upgrade check (T11 §6)
+//! compares this reading with LISA's own on `integrations/lisa/conformance/
+//! upgrade/warden-names.json` (one name per word of every set below), and
+//! these sets with the ones in LISA's built `classify.js`.
 
 /// Words that name a credential (`CREDENTIAL_WORDS`).
 const CREDENTIAL: &[&str] = &[

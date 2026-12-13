@@ -20,12 +20,14 @@
 - Warden's category for each name in warden-names.json, from LISA's own
   classifier, is the file's: the gate's port of Warden's name reading
   (crates/andromeda-cli/src/gate/warden.rs) is tested against the same
-  file, so a changed vocabulary fails here until the port follows.
+  file, so a changed vocabulary fails here until the port follows; and the
+  word sets the port copies are LISA's, read from its classify.js;
 
 Exit 0 when all pass, 1 otherwise; what differs is printed.
 """
 import argparse
 import json
+import re
 import subprocess
 import sys
 import tomllib
@@ -34,6 +36,21 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 LISA_DIR = HERE.parents[1]
 HEADER = "X-Lisa-API-Version"
+PORT = HERE.parents[3] / "crates/andromeda-cli/src/gate/warden.rs"
+# The port's constants and the LISA sets they copy.
+PORTED = {"CREDENTIAL": "CREDENTIAL_WORDS", "MEASURE": "MEASURE_WORDS",
+          "PURCHASE": "PURCHASE_WORDS", "DELETE": "DELETE_WORDS",
+          "SEND": "SEND_WORDS", "PUBLISH": "PUBLISH_WORDS"}
+
+
+def ported_words():
+    """The word lists warden.rs copies from LISA: `const NAME: &[&str] = &[...];`."""
+    text = PORT.read_text()
+    words = {}
+    for const, name in PORTED.items():
+        found = re.search(rf"const {const}: &\[&str\] = &\[(.*?)\];", text, re.S)
+        words[name] = sorted(re.findall(r'"([^"]*)"', found.group(1))) if found else None
+    return words
 SANDBOX = {"mode": "workspace-write", "allowNetwork": True}
 # Tools with a tool-map.toml row that LISA adds outside `buildToolRegistry`
 # (cli.ts: `createTaskTool`). The probe reads each one's name from LISA.
@@ -97,6 +114,10 @@ def main():
             if got != expected:
                 failures.append(f"Warden reads the {section} tool {name!r} as {got!r}, "
                                 f"warden-names.json says {expected!r} (update the gate's port too)")
+    for name, words in ported_words().items():
+        if words != probe["warden_words"][name]:
+            failures.append(f"warden.rs's copy of {name} is {json.dumps(words)}, LISA's is "
+                            f"{json.dumps(probe['warden_words'][name])}")
     print(f"{len(tools)} tools (+{len(unregistered)} outside the registry), "
           f"API version {probe['api_version']}, {len(probe['bwrap'])} bwrap shapes")
     for failure in failures:

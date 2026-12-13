@@ -430,7 +430,7 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 `sandboxMode` 拒绝 `bash`，文案码 `danger_full_access_session`。等待批准按 F04 §4.1：期限取 `--wait-seconds` 与事项 `expires_at + 5 s` 中较早者；
 长轮询连不上或被重置视为无变化，按 1、2、5 秒退避；批准后原样重发同一个请求体；第二次仍为 `ask` 时只有原因含 `approval_stale` 才继续等，至多两次。
 `prompt` 检查 `GET /v2/health` 的 `stopped.active` 与 `GET /v2/sessions/{id}` 的 `budget`、`usage`。第 5 步（Warden 污点导入）与第 8 步（放行后的钩子侧污点）
-随 T11-8；第 6 步的翻译在 T11-7 之前按 §4.6 最后一行（未知工具 → `ExternalCall{service:"lisa", operation:<工具名>}`）处理，内核没有授权时即拒绝，仍是失败即拒绝。
+随 T11-8；第 6 步的翻译按 §4.6 的表；表里没有的工具按最后一行（`ExternalCall{service:"lisa.<工具名>", operation: Warden 对该名称的类别}`）处理，内核没有授权时即拒绝，仍是失败即拒绝。
 工具名不是合法的 `ItemName` 时本地以 `invalid_tool_name` 拒绝。
 
 现状（T11 client_ref 重试，§12 第 3 条的客户端一侧）：服务端改为**继任会话**而不是重签（T03-8，#208）：到期的 Web 根会话由 `maintain` 关闭，同一 `client_ref` 的下一次 `POST /v2/sessions` 建继任会话，
@@ -535,7 +535,7 @@ M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12
 简单命令的 `argv[0]` 含 `/` 却不是绝对路径（`./gradlew`、`bin/rails`）时不算简单命令，经 `/bin/bash -lc` 执行（T01 只接受裸名或绝对路径）。
 M1 拒绝的原生 spawn 工具在表里写 `execute_program`（程序名为 `git`、`gh`、`npm` 或占位 `lisa-native-spawn`）：在 M1 里 `pre` 在翻译前就拒绝它们，这些行描述的是 L2 落地、`m1` 改为允许之后的翻译；
 `scheduled_dispatch` 的 `list` 不派生进程，按 `Reason` 放行，只有 `add`/`remove` 在 M1 拒绝；
-第三方 `mcp__<server>__<t>` 与表里没有的工具，操作名都是 Warden 对工具名的类别（[`gate/warden.rs`](../../../crates/andromeda-cli/src/gate/warden.rs) 移植 `classify.ts` 的 `nameTokens` 与 `categoryFromName`，词表照抄）：`credential`、`purchase`、`delete`、`send`、`publish`，推断不出时为 `write`。于是 T02 的 `human_only`（`purchase`、`credential`）与授权永不覆盖这两种操作的规则，作用在 Warden 认定的那些调用上（#344 评审）。gate 看不到 MCP 工具的 annotations（钩子只带名称与输入），所以按没有 `readOnlyHint` 处理：名称像只读的工具也是 `write`；Warden 带着提示可能说 `read`，gate 只会更严，不会更松。未知工具的服务名带上工具名（`lisa.<工具名>`），一次授权只覆盖这一个工具。移植与 LISA 自己的分类器对同一份 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 比对（§6）；`mcp__andromeda__andromeda_exec`
+第三方 `mcp__<server>__<t>` 与表里没有的工具，操作名都是 Warden 对工具名的类别（[`gate/warden.rs`](../../../crates/andromeda-cli/src/gate/warden.rs) 移植 `classify.ts` 的 `nameTokens` 与 `categoryFromName`，词表照抄）：`credential`、`purchase`、`delete`、`send`、`publish`，推断不出时为 `write`。于是 T02 的 `human_only`（`purchase`、`credential`）与授权永不覆盖这两种操作的规则，作用在 Warden 认定的那些调用上（#344 评审）。gate 看不到 MCP 工具的 annotations（钩子只带名称与输入）：没有 `readOnlyHint`，名称像只读的工具也是 `write`（Warden 带着提示可能说 `read`）；没有 `destructiveHint`，Warden 会把 `read`/`write` 改成 `delete` 的地方 gate 说 `write`。后者是 gate 唯一不更严的地方，但 T02 对 `ExternalCall` 的 `delete` 与 `write` 处理相同（都要确认，都不是 `human_only`，授权都可覆盖），判定不变。未知工具的服务名带上工具名（`lisa.<工具名>`），一次授权只覆盖这一个工具。移植与 LISA 自己的分类器对同一份 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 比对（每个词表的每个词至少一个名称），词表本身也与 LISA 构建出的 `classify.js` 比对（§6）；`mcp__andromeda__andromeda_exec`
 按 T09 §4.5.1 的公式生成 `Execute`，只认 T09 §4.5.3 的输入（多余的键、`argv` 与 `command` 同时给或都不给、`timeout_seconds` 不在 1–3600、`network`/`env` 类型不对都拒绝）；
 T09 §4.5.1 封闭列表里的其余 `andromeda` 工具为 `Reason`，不在列表里的 `mcp__andromeda__<名>`（例如用户自配的同名服务器）按第三方工具处理。表里 `hook = true` 的工具集合等于 §4.4.2 的 `minimal` 匹配列表（测试锁定）。
 尚未做的（启用 `full` 档之前必须补上，T11-11）：其余工具按行声明带类型的输入白名单，未知键与类型不符一律拒绝；钩子测试改为解析随仓库提供的 `hooks.minimal.json` 的 matcher（含 `mcp__.+`），检查每个 `hook = false` 的行都匹配不上（#120 合并后）。
@@ -893,7 +893,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 - 失败的检查会说出哪一项不同，参数以 JSON 打印；probe 自己失败时打印它的 stderr；`check.py --update-snapshot` 重写 `bwrap.json`（先改垫片）；probe 用完删除它的临时目录。
   故意删掉一行 `tool-map.toml`、加一行注册表里没有的工具、改动一处快照，都已核对确实失败。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
-- **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件，所以 LISA 改了词表，两边要一起改。
+- **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件；probe 还从 LISA 构建出的 `classify.js` 读出 `*_WORDS` 词表，`check.py` 与移植里抄的词表逐个比对。所以 LISA 改了词表，两边要一起改。
 - **还没做**：钩子格式与插件布局的黑盒测试、MCP 握手（T09）、G-E2 一致性测试、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查。
 
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3

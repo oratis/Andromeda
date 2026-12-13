@@ -3,7 +3,7 @@
 //   {"api_version", "api_header", "sandbox": {mode, allowNetwork},
 //    "tools": [sorted registry names], "unregistered": [sorted names],
 //    "bwrap": {case: argv}, "warden_names": {"mcp": {name: category},
-//    "unknown": {name: category}}}
+//    "unknown": {name: category}}, "warden_words": {SET_NAME: [words]}}
 // usage: node probe.mjs <path to node_modules/@oratis/lisa>
 //
 // The sandbox settings are LISA's own: the environment is the deployed one
@@ -13,7 +13,8 @@
 // The grep argv comes from LISA's grep tool itself. Warden's categories
 // for the names in warden-names.json come from LISA's own classifier: the
 // gate's port of its name reading (crates/andromeda-cli/src/gate/warden.rs)
-// is tested against the same file.
+// is tested against the same file. The vocabularies the port copies are
+// read from LISA's classify.js as they are, for check.py to compare.
 //
 // Everything that would make the bwrap argv differ between hosts is fixed
 // here: a scratch home with LISA's protected `warden` directory, TMPDIR, a
@@ -139,6 +140,14 @@ async function probe() {
   const wardenNames = { mcp: {}, unknown: {} };
   for (const name of Object.keys(names.mcp)) wardenNames.mcp[name] = category(`mcp__server__${name}`);
   for (const name of Object.keys(names.unknown)) wardenNames.unknown[name] = category(name);
+  // The `*_WORDS` sets the port copies, as LISA's built classify.js has them.
+  const classifyJs = readFileSync(path.join(lisa, "dist/warden/classify.js"), "utf8");
+  const wardenWords = {};
+  for (const name of ["CREDENTIAL_WORDS", "MEASURE_WORDS", "PURCHASE_WORDS", "DELETE_WORDS", "SEND_WORDS", "PUBLISH_WORDS"]) {
+    const set = classifyJs.match(new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)\\]\\)`));
+    if (!set) throw new Error(`classify.js no longer declares ${name} as a Set literal`);
+    wardenWords[name] = [...set[1].matchAll(/"([^"]*)"/g)].map((m) => m[1]).sort();
+  }
   const result = {
     api_version: LISA_API_VERSION,
     api_header: LISA_API_VERSION_HEADER,
@@ -147,6 +156,7 @@ async function probe() {
     unregistered,
     bwrap,
     warden_names: wardenNames,
+    warden_words: wardenWords,
   };
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 }
