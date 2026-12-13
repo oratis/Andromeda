@@ -2,6 +2,7 @@
 
 #[cfg(unix)]
 pub mod accounts;
+pub mod activation;
 pub mod approvals;
 pub mod auth;
 pub mod boot;

@@ -28,7 +28,8 @@
 //!
 //! The last run of each schedule is kept in `kernel/scheduler/state.json`,
 //! so a restart does not run one due time twice. Schedules are read at
-//! the start; the reload after a generation is activated is T04-11's.
+//! the start, and again after a generation is activated
+//! ([`Scheduler::reload`], T04-11).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -555,7 +556,7 @@ pub struct ScheduleStatus {
 /// its own task.
 pub struct Scheduler {
     runner: Runner,
-    loaded: Loaded,
+    loaded: Mutex<Loaded>,
     state_path: PathBuf,
     state: Mutex<State>,
     next: Mutex<BTreeMap<String, DateTime<Utc>>>,
@@ -577,7 +578,7 @@ impl Scheduler {
         let state = load_state(&state_path);
         let scheduler = Arc::new(Self {
             runner,
-            loaded,
+            loaded: Mutex::new(Loaded::default()),
             state_path,
             state: Mutex::new(state),
             next: Mutex::new(BTreeMap::new()),
@@ -586,27 +587,69 @@ impl Scheduler {
             loops: Mutex::new(tokio::task::JoinSet::new()),
             runs: Mutex::new(tokio::task::JoinSet::new()),
         });
-        for m in scheduler.loaded.schedules.iter().filter(|m| m.enabled) {
-            let me = Arc::clone(&scheduler);
-            let m = m.clone();
-            lock(&scheduler.loops).spawn(async move { me.wait_and_run(m).await });
-        }
+        scheduler.install(loaded);
         scheduler
+    }
+
+    /// The waiting tasks of `loaded`'s enabled schedules, which is what
+    /// the scheduler runs from now on.
+    fn install(self: &Arc<Self>, loaded: Loaded) {
+        let mut loops = lock(&self.loops);
+        for m in loaded.schedules.iter().filter(|m| m.enabled) {
+            let me = Arc::clone(self);
+            let m = m.clone();
+            loops.spawn(async move { me.wait_and_run(m).await });
+        }
+        let names: Vec<String> = loaded
+            .schedules
+            .iter()
+            .map(|m| m.name.to_string())
+            .collect();
+        lock(&self.next).retain(|name, _| names.contains(name));
+        *lock(&self.loaded) = loaded;
+    }
+
+    /// After a generation is activated (T04-11, T08 §4.8 step 8): run
+    /// `loaded`, the new generation's schedules, from now on. Each waits
+    /// from now for its next time, as at a start: nothing is made up, and
+    /// a due time already run (`state.json`) does not run again. Runs in
+    /// progress finish on the manifest they started with; while one runs,
+    /// `skip_if_running` holds for its name in the new set too.
+    ///
+    /// # Errors
+    /// The scheduler has stopped, or a manifest of `loaded` is refused:
+    /// then the schedules in force stay (the change is not verified, and
+    /// rolled back).
+    pub async fn reload(self: &Arc<Self>, loaded: Loaded) -> Result<(), String> {
+        if *self.shutdown.borrow() {
+            return Err("the scheduler has stopped".into());
+        }
+        if !loaded.refused.is_empty() {
+            let refused: Vec<String> = loaded.refused.iter().map(|(_, why)| why.clone()).collect();
+            return Err(format!("refused: {}", refused.join("; ")));
+        }
+        // The waiting tasks only wait (a run is a task of its own), so
+        // they are aborted where they wait.
+        let mut old = std::mem::take(&mut *lock(&self.loops));
+        old.shutdown().await;
+        self.install(loaded);
+        Ok(())
     }
 
     /// The manifests refused at load, with why.
     #[must_use]
-    pub fn refused(&self) -> &[(String, String)] {
-        &self.loaded.refused
+    pub fn refused(&self) -> Vec<(String, String)> {
+        lock(&self.loaded).refused.clone()
     }
 
     /// Every schedule loaded, by name.
     #[must_use]
     pub fn status(&self) -> Vec<ScheduleStatus> {
+        let loaded = lock(&self.loaded);
         let state = lock(&self.state);
         let next = lock(&self.next);
         let running = lock(&self.running);
-        self.loaded
+        loaded
             .schedules
             .iter()
             .map(|m| {

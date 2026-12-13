@@ -748,6 +748,71 @@ async fn a_due_time_runs_once_and_never_during_a_stop() {
     kernel.stop("test").await;
 }
 
+/// T04-11: a reload runs the new generation's schedules from now on: a
+/// schedule gone no longer runs, a new one waits for its next time
+/// (nothing made up). A set with a refused manifest is not taken, and a
+/// stopped scheduler takes none.
+#[tokio::test]
+async fn a_reload_runs_the_new_schedules_from_now() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    born(&kernel);
+    let runs = Arc::new(Runs::default());
+    let helper = Helper::new(Script::Exit(0));
+    let clock = TestClock::at("2026-12-06T12:00:30Z");
+    let scheduler = Scheduler::start(
+        runner(
+            &kernel,
+            &runs,
+            &helper,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ),
+        Loaded {
+            schedules: vec![manifest("beat", "", "")],
+            refused: vec![],
+        },
+    );
+    let names = |s: &Scheduler| -> Vec<String> { s.status().into_iter().map(|s| s.name).collect() };
+    wait_for("beat waits", || {
+        scheduler.status()[0].next == Some(t("2026-12-06T12:01:00Z"))
+    })
+    .await;
+
+    let refused = Loaded {
+        schedules: vec![manifest("other", "", "")],
+        refused: vec![("harness/schedules/bad.toml".into(), "bad.toml: no".into())],
+    };
+    let err = scheduler.reload(refused).await.unwrap_err();
+    assert!(err.contains("bad.toml: no"), "{err}");
+    assert_eq!(names(&scheduler), ["beat"]);
+
+    let other = Loaded {
+        schedules: vec![manifest("other", "", "")],
+        refused: vec![],
+    };
+    scheduler.reload(other).await.unwrap();
+    assert_eq!(names(&scheduler), ["other"]);
+    wait_for("other waits", || {
+        scheduler.status()[0].next == Some(t("2026-12-06T12:01:00Z"))
+    })
+    .await;
+    clock.set("2026-12-06T12:01:00Z");
+    wait_for("a run", || !helper.spawned().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(helper.spawned().len(), 1, "beat no longer runs");
+    wait_for("its record", || scheduler.status()[0].last.is_some()).await;
+    let state = load_state(&state_path(&kernel.paths));
+    assert!(state.schedules.contains_key("other"));
+    assert!(!state.schedules.contains_key("beat"));
+
+    scheduler.stop().await;
+    assert!(
+        scheduler.reload(Loaded::default()).await.is_err(),
+        "stopped"
+    );
+    kernel.stop("test").await;
+}
+
 /// The jitter is 0 to its maximum, the same for the same schedule and
 /// time (a restart does not move a run), and spreads schedules due
 /// together; the wall time is the smaller limit, 1800 s with none, and a

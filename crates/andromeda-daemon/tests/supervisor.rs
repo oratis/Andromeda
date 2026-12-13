@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use andromeda_core::NetworkNeed;
 use andromeda_daemon::supervisor::{
-    BasicRequests, ExitInfo, Launch, OnCritical, ServiceAudit, ServiceEvent, ServiceProcess,
-    ServiceState, ServiceStatus, Supervisor, SupervisorConfig, file_present,
+    BasicRequests, ExitInfo, Installed, Launch, Membership, OnCritical, ServiceAudit, ServiceEvent,
+    ServiceProcess, ServiceState, ServiceStatus, Supervisor, SupervisorConfig, file_present,
 };
 use andromeda_executor::proto::{OnDisconnect, Requirements, Signal, SpawnKind, SpawnRequest};
 use andromeda_harness::{ServiceManifest, ServiceSource};
@@ -1026,4 +1026,160 @@ async fn the_marker_holds_a_service_before_its_failure_is_audited() {
     held.sort();
     assert_eq!(held, names);
     assert!(safe.health().active);
+}
+
+fn spawns_of(r: &Run, name: &str) -> usize {
+    let label = format!("service:{name}");
+    r.fake.spawned().iter().filter(|q| q.label == label).count()
+}
+
+/// T04-11 (T04 §4.6's reload table) while the supervisor runs: a removed
+/// service is stopped with its stop signal and forgotten; a changed one is
+/// stopped and started with its new manifest and a fresh crash window,
+/// audited `service.restarted{reason: "generation_activated"}`; a new one
+/// starts; one of another profile is only known, and a running one that
+/// moves to another profile is stopped.
+#[tokio::test]
+async fn a_reload_changes_the_services_while_running() {
+    let r = start(
+        vec![service("web", ""), service("old", "")],
+        Fake::new(Script::Run { stubborn: false }),
+        &cfg(),
+    );
+    wait_for("ready", || {
+        state(&r, "web").state == ServiceState::Ready
+            && state(&r, "old").state == ServiceState::Ready
+    })
+    .await;
+
+    assert!(r.sup.remove("old").await.unwrap());
+    assert_eq!(r.fake.signals(), [Signal::Term], "stopped as it says");
+    assert!(r.sup.status().iter().all(|s| s.name != "old"));
+    assert!(matches!(r.sup.membership("old"), Membership::Unknown));
+    assert!(!r.sup.remove("old").await.unwrap(), "nothing left to stop");
+
+    assert!(!state(&r, "web").critical);
+    let installed = r.sup.install(service("web", "critical = true\n")).await;
+    assert_eq!(installed, Ok(Installed::Restarted));
+    assert_eq!(r.fake.signals(), [Signal::Term, Signal::Term]);
+    wait_for("web again", || {
+        spawns_of(&r, "web") == 2 && state(&r, "web").state == ServiceState::Ready
+    })
+    .await;
+    assert!(state(&r, "web").critical, "the new manifest");
+    let records = r.audit.0.lock().unwrap().clone();
+    assert!(
+        records
+            .iter()
+            .any(|(k, d)| k == "service.exited" && d["service"] == "web" && d["next"] == "restart")
+    );
+    assert!(records.iter().any(|(k, d)| k == "service.restarted"
+        && d["service"] == "web"
+        && d["reason"] == "generation_activated"));
+
+    assert_eq!(
+        r.sup.install(service("fresh", "")).await,
+        Ok(Installed::Started)
+    );
+    wait_for("fresh", || state(&r, "fresh").state == ServiceState::Ready).await;
+
+    let gui = "profiles = [\"gui\"]\n";
+    assert_eq!(
+        r.sup.install(service("panel", gui)).await,
+        Ok(Installed::NotHere)
+    );
+    assert!(matches!(
+        r.sup.membership("panel"),
+        Membership::OtherProfile
+    ));
+    assert_eq!(spawns_of(&r, "panel"), 0);
+    assert_eq!(
+        r.sup.install(service("fresh", gui)).await,
+        Ok(Installed::NotHere)
+    );
+    assert!(matches!(
+        r.sup.membership("fresh"),
+        Membership::OtherProfile
+    ));
+    let names: Vec<String> = r.sup.status().into_iter().map(|s| s.name).collect();
+    assert_eq!(names, ["web"]);
+    r.sup.stop_all().await;
+}
+
+/// A service whose `after` names one the supervisor does not know yet
+/// waits for it (a reload starts new services last), and starts once it
+/// is added and ready; a cycle is refused; the built-in `lisa` is neither
+/// installed nor removed by a reload.
+#[tokio::test]
+async fn a_service_waits_for_one_a_reload_adds_later() {
+    let lisa = ServiceManifest::parse(
+        "lib/services/lisa.toml",
+        "schema = 1\nname = \"lisa\"\naccount = \"harness\"\nargv = [\"/usr/bin/lisa\"]\n\
+         cwd = \"/workspace\"\n",
+        ServiceSource::Builtin,
+    )
+    .unwrap();
+    let r = start(
+        vec![lisa.clone()],
+        Fake::new(Script::Run { stubborn: false }),
+        &cfg(),
+    );
+    wait_for("lisa", || state(&r, "lisa").state == ServiceState::Ready).await;
+    assert_eq!(
+        r.sup
+            .install(service("vnc", "after = [\"display\"]\n"))
+            .await,
+        Ok(Installed::Started)
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(spawns_of(&r, "vnc"), 0, "vnc waits for display");
+    let vnc = state(&r, "vnc");
+    assert_eq!(vnc.state, ServiceState::Stopped);
+    assert_eq!(vnc.detail.as_deref(), Some("waiting for display"));
+
+    assert_eq!(
+        r.sup.install(service("display", "")).await,
+        Ok(Installed::Started)
+    );
+    wait_for("vnc ready", || {
+        state(&r, "vnc").state == ServiceState::Ready
+    })
+    .await;
+    let labels: Vec<String> = r.fake.spawned().into_iter().map(|q| q.label).collect();
+    assert_eq!(labels, ["service:lisa", "service:display", "service:vnc"]);
+
+    assert!(
+        r.sup
+            .install(service("display", "after = [\"vnc\"]\n"))
+            .await
+            .unwrap_err()
+            .contains("cycle")
+    );
+    assert!(r.sup.install(lisa).await.is_err());
+    assert!(r.sup.remove("lisa").await.is_err());
+    assert_eq!(state(&r, "lisa").state, ServiceState::Ready);
+    r.sup.stop_all().await;
+}
+
+/// A restart someone waits on (a reload restarting `lisa`) answers once
+/// the run in progress has stopped; an unknown service is an error.
+#[tokio::test]
+async fn restart_and_wait_answers_after_the_old_run_stopped() {
+    let r = start(
+        vec![service("web", "")],
+        Fake::new(Script::Run { stubborn: false }),
+        &cfg(),
+    );
+    wait_for("ready", || state(&r, "web").state == ServiceState::Ready).await;
+    r.sup
+        .restart_and_wait("web", "generation_activated")
+        .await
+        .unwrap();
+    assert_eq!(r.fake.signals(), [Signal::Term]);
+    wait_for("again", || {
+        spawns_of(&r, "web") == 2 && state(&r, "web").state == ServiceState::Ready
+    })
+    .await;
+    assert!(r.sup.restart_and_wait("nobody", "x").await.is_err());
+    r.sup.stop_all().await;
 }

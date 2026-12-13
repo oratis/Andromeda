@@ -174,6 +174,10 @@ pub struct Booted {
     pub supervisor: Option<Arc<crate::supervisor::Supervisor>>,
     /// Step 14's scheduler, once [`Booted::serve`] has run it (T04-9).
     pub scheduler: Option<Arc<crate::scheduler::Scheduler>>,
+    /// What an activation reloads and verifies (T04-11), once
+    /// [`Booted::serve`] has run steps 13 and 14: T08-7's `Applier` hands
+    /// it to `activation::settle`.
+    pub parts: Option<Arc<crate::activation::KernelParts>>,
     /// The generation active at this start (step 8).
     pub generation: GenerationId,
     /// The executor service (T06), once boot step 7 has connected the
@@ -435,6 +439,7 @@ async fn boot_locked(
         hidden_at_spawn: Arc::default(),
         supervisor: None,
         scheduler: None,
+        parts: None,
         generation,
         exec: None,
         posture,
@@ -1338,20 +1343,16 @@ fn generation_budgets(
 /// fail only with the generation's files are the generation's
 /// (`generation_policy_invalid`, naming it), never an image defect.
 fn load_rules(paths: &Paths, active: Active) -> Result<RuleSet, StartupFailure> {
-    let policy_dir = paths.harness_view().join("policy");
-    let builtin_path = paths.builtin_policy();
-    let invalid = |message: String| {
-        StartupFailure::new(
+    let current = active.generation;
+    compile_rules(paths).map_err(|e| match e {
+        RulesError::Builtin(message) => StartupFailure::new(
             Step::Policy,
             "builtin_policy_invalid",
             message,
             "image defect (T12)",
-        )
-    };
-    let current = active.generation;
-    // T04 §4.3 says step 9 falls back as step 8 does; this build does not.
-    let generation_invalid = |message: String| {
-        StartupFailure::new(
+        ),
+        // T04 §4.3 says step 9 falls back as step 8 does; this build does not.
+        RulesError::Generation(message) => StartupFailure::new(
             Step::Policy,
             "generation_policy_invalid",
             format!("generation {current} (current): {message}"),
@@ -1361,10 +1362,35 @@ fn load_rules(paths: &Paths, active: Active) -> Result<RuleSet, StartupFailure> 
                 "an image defect (T12) if its policy/ is the factory defaults; otherwise \
                  drop the overlay with `sudo andromeda rescue factory-reset --level harness`",
             ),
-        )
-    };
+        ),
+    })
+}
+
+/// Why the rules do not compile: the image's own, or with the current
+/// generation's files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RulesError {
+    Builtin(String),
+    Generation(String),
+}
+
+impl std::fmt::Display for RulesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Builtin(m) | Self::Generation(m) => f.write_str(m),
+        }
+    }
+}
+
+/// The built-in rules with the `policy/*.toml` of the generation the
+/// `harness` link names: step 9, and the reload after an activation
+/// (T04-11). Ring 0 comes first in every evaluation, so a generation's
+/// rules cannot shadow it (T02).
+pub(crate) fn compile_rules(paths: &Paths) -> Result<RuleSet, RulesError> {
+    let policy_dir = paths.harness_view().join("policy");
+    let builtin_path = paths.builtin_policy();
     let builtin = fs::read_to_string(&builtin_path)
-        .map_err(|e| invalid(format!("cannot read {}: {e}", builtin_path.display())))?;
+        .map_err(|e| RulesError::Builtin(format!("cannot read {}: {e}", builtin_path.display())))?;
     let mut files: Vec<PathBuf> = match fs::read_dir(&policy_dir) {
         Ok(entries) => entries
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -1372,7 +1398,7 @@ fn load_rules(paths: &Paths, active: Active) -> Result<RuleSet, StartupFailure> 
             .collect(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
-            return Err(generation_invalid(format!(
+            return Err(RulesError::Generation(format!(
                 "cannot read {}: {e}",
                 policy_dir.display()
             )));
@@ -1384,7 +1410,7 @@ fn load_rules(paths: &Paths, active: Active) -> Result<RuleSet, StartupFailure> 
         .map(|p| {
             fs::read_to_string(p)
                 .map(|t| (p.display().to_string(), t))
-                .map_err(|e| generation_invalid(format!("cannot read {}: {e}", p.display())))
+                .map_err(|e| RulesError::Generation(format!("cannot read {}: {e}", p.display())))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let generation: Vec<RuleSource<'_>> = texts
@@ -1415,11 +1441,11 @@ fn load_rules(paths: &Paths, active: Active) -> Result<RuleSet, StartupFailure> 
     };
     compile(&generation).map_err(|e| match compile(&[]) {
         // The image is to blame only when its rules fail on their own.
-        Err(alone) => invalid(format!(
+        Err(alone) => RulesError::Builtin(format!(
             "{} does not compile: {alone}",
             builtin_path.display()
         )),
-        Ok(_) => generation_invalid(format!(
+        Ok(_) => RulesError::Generation(format!(
             "its policy does not compile with the built-in rules: {e}"
         )),
     })
@@ -1681,6 +1707,7 @@ impl Booted {
         // then step 14.
         self.start_services();
         self.start_scheduler();
+        self.parts = Some(Arc::new(self.kernel_parts()));
         let (tx, rx) = tokio::sync::watch::channel(false);
         let mut servers = tokio::task::JoinSet::new();
         for (kind, path, listener) in bound {
@@ -1773,6 +1800,18 @@ impl Booted {
                 cgroup: false,
             },
             |caps| crate::start::requirements(&caps),
+        )
+    }
+
+    /// The parts an activation reloads (T04-11): the kernel context, and
+    /// steps 13 and 14's supervisor and scheduler as they are now.
+    #[must_use]
+    pub fn kernel_parts(&self) -> crate::activation::KernelParts {
+        crate::activation::KernelParts::new(
+            self.paths.clone(),
+            Arc::clone(&self.context),
+            self.supervisor.clone(),
+            self.scheduler.clone(),
         )
     }
 

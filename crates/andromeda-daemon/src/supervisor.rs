@@ -40,7 +40,7 @@ use andromeda_executor::proto::{
 use andromeda_executor::spawner::{ProcessControl, ProcessEvent, SpawnerClient};
 use andromeda_harness::{
     ManifestError, ReadyKind, ReadySpec, RestartPolicy, ServiceAccount, ServiceManifest,
-    StopSignal, start_order,
+    ServiceSource, StopSignal, start_order,
 };
 use andromeda_runtime::{AuditEvent, AuditLog, Durability};
 use chrono::{DateTime, Utc};
@@ -515,10 +515,58 @@ pub struct ServiceStatus {
     pub log: String,
 }
 
+/// [`ServiceStatus::detail`] of a service that exited 0 and is not
+/// restarted: before it was ready, "this form does not apply here" (T04
+/// §4.6).
+pub const EXITED_ZERO: &str = "exited 0";
+
+/// The `service.restarted` reason of a restart a reload makes (T04-11).
+pub const RELOADED: &str = "generation_activated";
+
 enum Command {
-    /// Start it again now; the reason goes in `service.restarted`.
-    Restart(&'static str),
+    /// Start it again now; the reason goes in `service.restarted`. `done`,
+    /// when given, is told once the run in progress has ended and the next
+    /// attempt is under way: from then on the status is the new run's.
+    Restart(&'static str, Option<oneshot::Sender<()>>),
+    /// Run this manifest from now on (a reload, T04-11): the run in
+    /// progress stops as the old manifest says, and the new one starts
+    /// with a fresh crash window. `done` as for `Restart`.
+    Replace(Box<ServiceManifest>, oneshot::Sender<()>),
     Stop(oneshot::Sender<()>),
+}
+
+/// One supervised service: how to reach its task, and its state.
+struct Member {
+    commands: mpsc::Sender<Command>,
+    state: watch::Receiver<ServiceState>,
+}
+
+/// The services the supervisor knows. A reload (T04-11) changes them
+/// while it runs.
+struct Members {
+    /// Every service of the set, of this deployment's profile or not:
+    /// `start_order` is checked over the whole set, and a service that
+    /// comes after one of another profile does not wait for it.
+    specs: BTreeMap<String, ServiceManifest>,
+    /// The supervised ones (this profile's).
+    running: BTreeMap<String, Member>,
+    /// The supervised ones, in start order.
+    order: Vec<String>,
+}
+
+impl Members {
+    /// `order` again, after a service came or went.
+    fn reorder(&mut self) {
+        let running: Vec<ServiceManifest> = self
+            .running
+            .keys()
+            .filter_map(|n| self.specs.get(n).cloned())
+            .collect();
+        self.order = start_order(&services_without_absent_deps(&running)).map_or_else(
+            |_| self.running.keys().cloned().collect(),
+            |order| order.iter().map(|n| n.as_str().to_owned()).collect(),
+        );
+    }
 }
 
 struct Shared {
@@ -527,8 +575,10 @@ struct Shared {
     /// against the window when read, not only at the next failure.
     windows: StdMutex<BTreeMap<String, Vec<Instant>>>,
     crash_window: Duration,
-    commands: BTreeMap<String, mpsc::Sender<Command>>,
-    order: Vec<String>,
+    members: StdMutex<Members>,
+    /// Bumped whenever `members` changes: a service waiting for one it
+    /// comes after looks again.
+    membership: watch::Sender<u64>,
     critical: broadcast::Sender<CriticalFailure>,
     /// Made before any service task runs, so the first listener misses
     /// nothing (#314 review).
@@ -544,11 +594,124 @@ impl Shared {
     fn windows(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Vec<Instant>>> {
         self.windows.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn members(&self) -> std::sync::MutexGuard<'_, Members> {
+        self.members.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn changed(&self) {
+        self.membership.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// The task of a supervised service.
+    fn commands(&self, name: &str) -> Option<mpsc::Sender<Command>> {
+        self.members().running.get(name).map(|m| m.commands.clone())
+    }
+
+    /// The first service of `after` that is not ready yet: its state (to
+    /// wait on, already marked seen), or `None` for one the supervisor
+    /// does not know (yet): a reload adds it next. One of another profile
+    /// is not waited for.
+    fn first_pending(
+        &self,
+        after: &[andromeda_core::ItemName],
+    ) -> Option<(String, Option<watch::Receiver<ServiceState>>)> {
+        let members = self.members();
+        for dep in after {
+            let name = dep.as_str();
+            match members.running.get(name) {
+                Some(m) => {
+                    let mut state = m.state.clone();
+                    if *state.borrow_and_update() != ServiceState::Ready {
+                        return Some((name.to_owned(), Some(state)));
+                    }
+                }
+                None if members.specs.contains_key(name) => {}
+                None => return Some((name.to_owned(), None)),
+            }
+        }
+        None
+    }
+}
+
+/// What the supervisor starts a service with: [`Supervisor::start`]'s
+/// collaborators, kept for the services a reload adds (T04-11).
+struct Spawner {
+    profile: String,
+    launch: Arc<dyn Launch>,
+    requests: Arc<dyn ServiceRequests>,
+    audit: Arc<dyn ServiceAudit>,
+    cfg: SupervisorConfig,
+    logs_dir: PathBuf,
+}
+
+impl Spawner {
+    fn runs_here(&self, spec: &ServiceManifest) -> bool {
+        spec.profiles.is_empty() || spec.profiles.contains(&self.profile)
+    }
+
+    /// The task of `spec` (not yet running) and its member entry.
+    fn service(
+        &self,
+        spec: ServiceManifest,
+        shared: &Arc<Shared>,
+        parked: Option<Parked>,
+    ) -> (Service, Member) {
+        let name = spec.name.as_str().to_owned();
+        let (commands, receiver) = mpsc::channel(8);
+        let (state, watcher) = watch::channel(ServiceState::Stopped);
+        let service = Service {
+            log: LogFile::new(self.logs_dir.join(format!("{name}.log")), &self.cfg),
+            name,
+            spec,
+            launch: Arc::clone(&self.launch),
+            requests: Arc::clone(&self.requests),
+            audit: Arc::clone(&self.audit),
+            cfg: self.cfg.clone(),
+            state,
+            commands: receiver,
+            membership: shared.membership.subscribe(),
+            shared: Arc::clone(shared),
+            parked,
+            last_wait: None,
+            window: VecDeque::new(),
+            step: 0,
+        };
+        let member = Member {
+            commands,
+            state: watcher,
+        };
+        (service, member)
+    }
 }
 
 /// The running supervisor.
 pub struct Supervisor {
     shared: Arc<Shared>,
+    spawner: Spawner,
+}
+
+/// What [`Supervisor::install`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installed {
+    /// A service the supervisor did not run: started.
+    Started,
+    /// It ran: stopped as its old manifest says, started with the new one.
+    Restarted,
+    /// This deployment's profile does not run it: known, not started (and
+    /// stopped, if it ran).
+    NotHere,
+}
+
+/// Whether the supervisor runs a service ([`Supervisor::membership`]).
+#[derive(Debug)]
+pub enum Membership {
+    /// Supervised: its state.
+    Supervised(watch::Receiver<ServiceState>),
+    /// Known, but this deployment's profile does not run it.
+    OtherProfile,
+    /// Not a service the supervisor knows.
+    Unknown,
 }
 
 /// Everything one service task needs.
@@ -561,18 +724,19 @@ struct Service {
     cfg: SupervisorConfig,
     log: LogFile,
     state: watch::Sender<ServiceState>,
-    /// The services it comes after, by name.
-    deps: Vec<(String, watch::Receiver<ServiceState>)>,
     commands: mpsc::Receiver<Command>,
+    /// Bumped when services come or go: the services this one comes after
+    /// are looked up again.
+    membership: watch::Receiver<u64>,
     shared: Arc<Shared>,
-    /// Why this service is never started (a probe that would read a
-    /// kernel directory).
-    refused: Option<String>,
     /// Registered but not started until a restart.
     parked: Option<Parked>,
     /// The reason of the uncounted wait in progress: a wait audits
     /// `service.restarted` once per reason, not every backoff (#320 review).
     last_wait: Option<String>,
+    /// The restarts counted in the crash window, and the next backoff step.
+    window: VecDeque<Instant>,
+    step: usize,
 }
 
 /// A run in which the program started.
@@ -603,7 +767,10 @@ enum End {
         ran: Option<Ran>,
         ack: oneshot::Sender<()>,
     },
-    Restart(Option<Ran>, &'static str),
+    Restart(Option<Ran>, &'static str, Option<oneshot::Sender<()>>),
+    /// A new manifest (a reload): the program was stopped as the old one
+    /// says.
+    Replace(Option<Ran>, Box<ServiceManifest>, oneshot::Sender<()>),
     /// An audit record could not be written; the program was stopped.
     AuditFailed(Option<Ran>),
     /// The request can never succeed as installed ([`RequestError::Fatal`]).
@@ -620,6 +787,8 @@ enum Next {
 enum DepWait {
     Ready,
     Stop(oneshot::Sender<()>),
+    /// The supervisor no longer has the service (a reload removed it).
+    Gone,
 }
 
 impl Supervisor {
@@ -680,83 +849,71 @@ impl Supervisor {
         // Validated as a whole, then filtered, so a dependency that only
         // exists under another profile is not an error here.
         start_order(&services)?;
-        let services: Vec<ServiceManifest> = services
-            .into_iter()
-            .filter(|s| s.profiles.is_empty() || s.profiles.iter().any(|p| p == deployment_profile))
+        let spawner = Spawner {
+            profile: deployment_profile.to_owned(),
+            launch: Arc::clone(launch),
+            requests: Arc::clone(requests),
+            audit: Arc::clone(audit),
+            cfg: cfg.clone(),
+            logs_dir: logs_dir.to_owned(),
+        };
+        let specs: BTreeMap<String, ServiceManifest> = services
+            .iter()
+            .map(|s| (s.name.as_str().to_owned(), s.clone()))
             .collect();
-        let order: Vec<String> = start_order(&services_without_absent_deps(&services))?
+        let here: Vec<ServiceManifest> = services
+            .into_iter()
+            .filter(|s| spawner.runs_here(s))
+            .collect();
+        let order: Vec<String> = start_order(&services_without_absent_deps(&here))?
             .iter()
             .map(|n| n.as_str().to_owned())
             .collect();
-        let mut by_name: BTreeMap<String, ServiceManifest> = services
-            .into_iter()
-            .map(|s| (s.name.as_str().to_owned(), s))
-            .collect();
         let (critical, first_critical) = broadcast::channel(16);
-        let mut commands = BTreeMap::new();
-        let mut receivers = BTreeMap::new();
-        let mut states = BTreeMap::new();
-        let mut watchers: BTreeMap<String, watch::Receiver<ServiceState>> = BTreeMap::new();
-        let mut rows = BTreeMap::new();
-        for name in &order {
-            let (tx, rx) = mpsc::channel(8);
-            commands.insert(name.clone(), tx);
-            receivers.insert(name.clone(), rx);
-            let (state, watcher) = watch::channel(ServiceState::Stopped);
-            states.insert(name.clone(), state);
-            watchers.insert(name.clone(), watcher);
-            rows.insert(name.clone(), initial_status(&by_name[name], cfg));
-        }
+        let rows = here
+            .iter()
+            .map(|s| (s.name.as_str().to_owned(), initial_status(s, cfg)))
+            .collect();
         let shared = Arc::new(Shared {
             status: StdMutex::new(rows),
             windows: StdMutex::new(BTreeMap::new()),
             crash_window: cfg.crash_window,
-            commands,
-            order: order.clone(),
+            members: StdMutex::new(Members {
+                specs,
+                running: BTreeMap::new(),
+                order,
+            }),
+            membership: watch::channel(0).0,
             critical,
             first_critical: StdMutex::new(Some(first_critical)),
             on_critical,
         });
-        for name in &order {
-            let spec = by_name.remove(name).unwrap_or_else(|| unreachable!());
-            let deps = spec
-                .after
-                .iter()
-                .filter_map(|d| {
-                    watchers
-                        .get(d.as_str())
-                        .map(|w| (d.as_str().to_owned(), w.clone()))
-                })
-                .collect();
-            let refused = probe_refusal(&spec, cfg);
-            let service = Service {
-                log: LogFile::new(logs_dir.join(format!("{name}.log")), cfg),
-                name: name.clone(),
-                spec,
-                launch: Arc::clone(launch),
-                requests: Arc::clone(requests),
-                audit: Arc::clone(audit),
-                cfg: cfg.clone(),
-                state: states.remove(name).unwrap_or_else(|| unreachable!()),
-                deps,
-                commands: receivers.remove(name).unwrap_or_else(|| unreachable!()),
-                shared: Arc::clone(&shared),
-                refused,
-                parked: parked.get(name.as_str()).copied(),
-                last_wait: None,
-            };
+        // Every member is in place before any task looks for the services
+        // it comes after.
+        let mut tasks = Vec::new();
+        {
+            let mut members = shared.members();
+            for spec in here {
+                let name = spec.name.as_str().to_owned();
+                let (service, member) =
+                    spawner.service(spec, &shared, parked.get(name.as_str()).copied());
+                members.running.insert(name, member);
+                tasks.push(service);
+            }
+        }
+        for service in tasks {
             tokio::spawn(service.run());
         }
-        Ok(Self { shared })
+        Ok(Self { shared, spawner })
     }
 
     /// Every supervised service, in start order.
     #[must_use]
     pub fn status(&self) -> Vec<ServiceStatus> {
+        let order = self.shared.members().order.clone();
         let mut out: Vec<ServiceStatus> = {
             let status = self.shared.status();
-            self.shared
-                .order
+            order
                 .iter()
                 .filter_map(|n| status.get(n).cloned())
                 .collect()
@@ -787,16 +944,193 @@ impl Supervisor {
     /// `reason`): `"operator"` for the API, `"posture_changed"` when new
     /// personal mounts need new sandboxes (T06 §4.14).
     pub async fn restart_because(&self, name: &str, reason: &'static str) -> Option<ServiceState> {
-        let tx = self.shared.commands.get(name)?;
-        tx.send(Command::Restart(reason)).await.ok()?;
+        let tx = self.shared.commands(name)?;
+        tx.send(Command::Restart(reason, None)).await.ok()?;
         Some(ServiceState::Starting)
+    }
+
+    /// [`Supervisor::restart_because`], answering once the run in progress
+    /// has ended and the next attempt is under way (a reload restarting
+    /// `lisa`, T04-11): what [`Supervisor::status`] shows from then on is
+    /// the new run's.
+    ///
+    /// # Errors
+    /// The supervisor does not run `name`, or its task has ended.
+    pub async fn restart_and_wait(&self, name: &str, reason: &'static str) -> Result<(), String> {
+        let tx = self
+            .shared
+            .commands(name)
+            .ok_or_else(|| format!("{name} is not supervised"))?;
+        let (done, restarted) = oneshot::channel();
+        tx.send(Command::Restart(reason, Some(done)))
+            .await
+            .map_err(|_| format!("{name}: its task has ended"))?;
+        restarted
+            .await
+            .map_err(|_| format!("{name}: its task ended before the restart"))
+    }
+
+    /// Run `spec` from now on (a reload, T04-11, T04 §4.6): a service the
+    /// supervisor does not run starts; one it runs is stopped as its old
+    /// manifest says and started with this one, with a fresh crash window;
+    /// one this deployment's profile does not run is only known (and
+    /// stopped, if it ran). Answers once the new manifest is in place and
+    /// its first attempt under way: from then on [`Supervisor::status`]
+    /// shows the new run.
+    ///
+    /// The set is checked for duplicates and cycles; a service it comes
+    /// after that the supervisor does not know yet is waited for (a reload
+    /// adds new services last). Waiting services look again whenever
+    /// services come or go.
+    ///
+    /// # Errors
+    /// A built-in service (`lisa` is not a generation's), or a cycle.
+    pub async fn install(&self, spec: ServiceManifest) -> Result<Installed, String> {
+        enum Plan {
+            Replace(mpsc::Sender<Command>),
+            Remove,
+            Add,
+            Known,
+        }
+        let name = spec.name.as_str().to_owned();
+        if spec.source == ServiceSource::Builtin {
+            return Err(format!(
+                "{name}: a built-in service is not installed by a reload"
+            ));
+        }
+        let here = self.spawner.runs_here(&spec);
+        let plan = {
+            let mut members = self.shared.members();
+            if members
+                .specs
+                .get(&name)
+                .is_some_and(|s| s.source == ServiceSource::Builtin)
+            {
+                return Err(format!("{name} is a built-in service"));
+            }
+            let set: Vec<ServiceManifest> = members
+                .specs
+                .values()
+                .filter(|s| s.name != spec.name)
+                .cloned()
+                .chain([spec.clone()])
+                .collect();
+            start_order(&services_without_absent_deps(&set)).map_err(|e| e.to_string())?;
+            match (members.running.get(&name).map(|m| m.commands.clone()), here) {
+                (Some(tx), true) => {
+                    members.specs.insert(name.clone(), spec.clone());
+                    Plan::Replace(tx)
+                }
+                (Some(_), false) => Plan::Remove,
+                (None, true) => Plan::Add,
+                (None, false) => {
+                    members.specs.insert(name.clone(), spec.clone());
+                    Plan::Known
+                }
+            }
+        };
+        match plan {
+            Plan::Replace(tx) => {
+                self.shared.changed();
+                let (done, replaced) = oneshot::channel();
+                tx.send(Command::Replace(Box::new(spec), done))
+                    .await
+                    .map_err(|_| format!("{name}: its task has ended"))?;
+                replaced
+                    .await
+                    .map_err(|_| format!("{name}: its task ended before the restart"))?;
+                Ok(Installed::Restarted)
+            }
+            Plan::Remove => {
+                self.remove(&name).await?;
+                self.shared.members().specs.insert(name, spec);
+                self.shared.changed();
+                Ok(Installed::NotHere)
+            }
+            Plan::Add => {
+                self.add(spec);
+                Ok(Installed::Started)
+            }
+            Plan::Known => {
+                self.shared.changed();
+                Ok(Installed::NotHere)
+            }
+        }
+    }
+
+    /// Start supervising `spec`, which runs here and is not supervised.
+    fn add(&self, spec: ServiceManifest) {
+        let name = spec.name.as_str().to_owned();
+        self.shared
+            .status()
+            .insert(name.clone(), initial_status(&spec, &self.spawner.cfg));
+        let service = {
+            let mut members = self.shared.members();
+            let (service, member) = self.spawner.service(spec.clone(), &self.shared, None);
+            members.specs.insert(name.clone(), spec);
+            members.running.insert(name, member);
+            members.reorder();
+            service
+        };
+        self.shared.changed();
+        tokio::spawn(service.run());
+    }
+
+    /// Stop `name` with its stop signal and grace period and forget it (a
+    /// reload removed its manifest, T04-11). Nothing else reaches it once
+    /// this starts: it is no longer listed, and services that come after it
+    /// wait for it as for one not yet known. `false` when it did not run
+    /// here (another profile's, or unknown).
+    ///
+    /// # Errors
+    /// A built-in service.
+    pub async fn remove(&self, name: &str) -> Result<bool, String> {
+        let member = {
+            let mut members = self.shared.members();
+            if members
+                .specs
+                .get(name)
+                .is_some_and(|s| s.source == ServiceSource::Builtin)
+            {
+                return Err(format!("{name} is a built-in service"));
+            }
+            members.specs.remove(name);
+            let member = members.running.remove(name);
+            members.reorder();
+            member
+        };
+        self.shared.changed();
+        let Some(member) = member else {
+            return Ok(false);
+        };
+        let (ack, stopped) = oneshot::channel();
+        if member.commands.send(Command::Stop(ack)).await.is_ok() {
+            let _ = stopped.await;
+        }
+        // Its last sender: the task ends once parked.
+        drop(member);
+        self.shared.status().remove(name);
+        self.shared.windows().remove(name);
+        Ok(true)
+    }
+
+    /// Whether the supervisor runs `name`, and its state if so.
+    #[must_use]
+    pub fn membership(&self, name: &str) -> Membership {
+        let members = self.shared.members();
+        match members.running.get(name) {
+            Some(m) => Membership::Supervised(m.state.clone()),
+            None if members.specs.contains_key(name) => Membership::OtherProfile,
+            None => Membership::Unknown,
+        }
     }
 
     /// Stop every service, in reverse start order, each with its own stop
     /// signal and grace period.
     pub async fn stop_all(&self) {
-        for name in self.shared.order.iter().rev() {
-            if let Some(tx) = self.shared.commands.get(name) {
+        let order = self.shared.members().order.clone();
+        for name in order.iter().rev() {
+            if let Some(tx) = self.shared.commands(name) {
                 let (ack, done) = oneshot::channel();
                 if tx.send(Command::Stop(ack)).await.is_ok() {
                     let _ = done.await;
@@ -958,19 +1292,46 @@ impl Service {
         self.audit.record(kind, &self.name, data).await
     }
 
-    async fn run(mut self) {
-        if let Some(reason) = self.refused.take() {
-            self.set(ServiceState::Failed, |s| s.detail = Some(reason));
-            // Never started; a stop is answered, a restart changes nothing.
-            while let Some(cmd) = self.commands.recv().await {
-                if let Command::Stop(ack) = cmd {
-                    let _ = ack.send(());
-                }
-            }
-            return;
+    /// Run `spec` from now on (a reload): the status shows what it
+    /// says, and its crash window starts afresh.
+    fn adopt(&mut self, spec: ServiceManifest) {
+        let row = initial_status(&spec, &self.cfg);
+        self.spec = spec;
+        self.last_wait = None;
+        let current = *self.state.borrow();
+        self.set(current, |s| {
+            s.account = row.account;
+            s.source = row.source;
+            s.critical = row.critical;
+        });
+        self.fresh();
+    }
+
+    /// A fresh crash window (an operator's restart, a new manifest).
+    fn fresh(&mut self) {
+        self.window.clear();
+        self.publish();
+        self.step = 0;
+        // Read first: the borrow must end before `set` writes.
+        let current = *self.state.borrow();
+        self.set(current, |s| s.restarts_in_window = 0);
+    }
+
+    /// Leaving a park for a restart someone waits on: what the status
+    /// shows of the run that ended (`failed`, `exited 0`) must not be read
+    /// as the new run's.
+    fn under_way(&self, done: Option<oneshot::Sender<()>>) {
+        if let Some(done) = done {
+            self.set(ServiceState::Stopped, |s| {
+                s.pid = None;
+                s.detail = None;
+                s.next_restart_in_ms = None;
+            });
+            let _ = done.send(());
         }
-        let mut window: VecDeque<Instant> = VecDeque::new();
-        let mut step = 0usize;
+    }
+
+    async fn run(mut self) {
         let mut next = match self.parked.take() {
             None => Next::Start,
             Some(Parked::Held) => {
@@ -989,13 +1350,13 @@ impl Service {
         loop {
             if matches!(next, Next::Park) {
                 match self.commands.recv().await {
-                    Some(Command::Restart(_)) => {
-                        window.clear();
-                        self.publish(&window);
-                        step = 0;
-                        // Read first: the borrow must end before `set` writes.
-                        let current = *self.state.borrow();
-                        self.set(current, |s| s.restarts_in_window = 0);
+                    Some(Command::Restart(_, done)) => {
+                        self.fresh();
+                        self.under_way(done);
+                    }
+                    Some(Command::Replace(spec, done)) => {
+                        self.adopt(*spec);
+                        self.under_way(Some(done));
                     }
                     Some(Command::Stop(ack)) => {
                         let _ = ack.send(());
@@ -1003,6 +1364,13 @@ impl Service {
                     }
                     None => return,
                 }
+            }
+            // A probe that would read where it may not: never started, a
+            // stop answered, a restart changes nothing (a new manifest may).
+            if let Some(reason) = probe_refusal(&self.spec, &self.cfg) {
+                self.set(ServiceState::Failed, |s| s.detail = Some(reason));
+                next = Next::Park;
+                continue;
             }
             match self.wait_for_deps().await {
                 DepWait::Ready => {}
@@ -1012,43 +1380,58 @@ impl Service {
                     next = Next::Park;
                     continue;
                 }
+                DepWait::Gone => return,
             }
             let end = self.run_once().await;
-            next = self.after(end, &mut window, &mut step).await;
+            next = self.after(end).await;
         }
     }
 
     /// Wait until every service this one comes after is ready, woken by
-    /// their state changes (never polling). A stop meanwhile is answered.
+    /// their state changes and by services coming or going (never
+    /// polling). The services are looked up each time: a reload adds and
+    /// removes them (T04-11). A stop meanwhile is answered; a restart has
+    /// nothing to stop; a new manifest is taken (and its `after`).
     async fn wait_for_deps(&mut self) -> DepWait {
         loop {
-            let Some(i) = self
-                .deps
-                .iter()
-                .position(|(_, d)| *d.borrow() != ServiceState::Ready)
-            else {
+            self.membership.borrow_and_update();
+            let Some((name, state)) = self.shared.first_pending(&self.spec.after) else {
                 return DepWait::Ready;
             };
-            let waiting = format!("waiting for {}", self.deps[i].0);
+            let waiting = format!("waiting for {name}");
             self.set(ServiceState::Stopped, |s| {
                 s.detail = Some(waiting);
                 s.next_restart_in_ms = None;
             });
-            let dep = &mut self.deps[i].1;
-            let commands = &mut self.commands;
-            tokio::select! {
-                changed = dep.changed() => {
-                    if changed.is_err() {
-                        // That service's task is gone: wait for a command.
-                        if let Some(Command::Stop(ack)) = commands.recv().await {
-                            return DepWait::Stop(ack);
-                        }
+            let dep = async move {
+                // A task that ended is one a reload removed: the membership
+                // change says what to wait for next.
+                let changed = match state {
+                    Some(mut state) => state.changed().await.is_ok(),
+                    None => false,
+                };
+                if !changed {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let membership = &mut self.membership;
+            let cmd = tokio::select! {
+                () = dep => continue,
+                _ = membership.changed() => continue,
+                cmd = self.commands.recv() => cmd,
+            };
+            match cmd {
+                Some(Command::Stop(ack)) => return DepWait::Stop(ack),
+                Some(Command::Restart(_, done)) => {
+                    if let Some(done) = done {
+                        let _ = done.send(());
                     }
                 }
-                cmd = commands.recv() => match cmd {
-                    Some(Command::Stop(ack)) => return DepWait::Stop(ack),
-                    Some(Command::Restart(_)) | None => {}
+                Some(Command::Replace(spec, done)) => {
+                    self.adopt(*spec);
+                    let _ = done.send(());
                 }
+                None => return DepWait::Gone,
             }
         }
     }
@@ -1128,18 +1511,17 @@ impl Service {
                     self.stop_process(&mut process).await;
                     return End::Failed { ran: None, error: "did not start within its timeout".into() };
                 }
-                cmd = self.commands.recv() => match cmd {
-                    Some(Command::Stop(ack)) => {
-                        self.set(ServiceState::Stopping, |_| {});
-                        let exit = self.stop_process(&mut process).await;
-                        return End::Stopped { ran: started.then(|| ran(exit, ready_since)), ack };
-                    }
-                    Some(Command::Restart(reason)) => {
-                        self.set(ServiceState::Stopping, |_| {});
-                        let exit = self.stop_process(&mut process).await;
-                        return End::Restart(started.then(|| ran(exit, ready_since)), reason);
-                    }
-                    None => {}
+                cmd = self.commands.recv() => {
+                    self.set(ServiceState::Stopping, |_| {});
+                    let exit = self.stop_process(&mut process).await;
+                    let ran = started.then(|| ran(exit, ready_since));
+                    return match cmd {
+                        Some(Command::Stop(ack)) => End::Stopped { ran, ack },
+                        Some(Command::Restart(reason, done)) => End::Restart(ran, reason, done),
+                        Some(Command::Replace(spec, done)) => End::Replace(ran, spec, done),
+                        // The supervisor no longer has it: nothing may run unsupervised.
+                        None => End::Stopped { ran, ack: oneshot::channel().0 },
+                    };
                 }
             }
         }
@@ -1233,7 +1615,7 @@ impl Service {
 
     /// Decide what follows an attempt (T04 §4.6), writing exactly one
     /// `service.exited` for a run that started.
-    async fn after(&mut self, end: End, window: &mut VecDeque<Instant>, step: &mut usize) -> Next {
+    async fn after(&mut self, end: End) -> Next {
         self.requests.ended(&self.spec).await;
         let (ran, reason) = match end {
             End::Fatal(reason) => return self.fatal(reason).await,
@@ -1250,23 +1632,27 @@ impl Service {
                     self.audit_down()
                 };
             }
-            End::Restart(ran, reason) => {
-                if let Some(r) = &ran
-                    && self.exited(r, "restart").await.is_err()
-                {
-                    return self.audit_down();
+            End::Restart(ran, reason, done) => {
+                let next = self.restarted(ran, reason).await;
+                if let Some(done) = done {
+                    let _ = done.send(());
                 }
-                let restarted = self
-                    .audit(
-                        "service.restarted",
-                        json!({"reason": reason, "backoff_ms": 0}),
-                    )
-                    .await;
-                return if restarted.is_ok() {
-                    Next::Start
+                return next;
+            }
+            End::Replace(ran, spec, done) => {
+                // The old run's record first, then the new manifest.
+                let ended = match &ran {
+                    Some(r) => self.exited(r, "restart").await,
+                    None => Ok(()),
+                };
+                self.adopt(*spec);
+                let next = if ended.is_ok() {
+                    self.restarted(None, RELOADED).await
                 } else {
                     self.audit_down()
                 };
+                let _ = done.send(());
+                return next;
             }
             End::AuditFailed(ran) => {
                 if let Some(r) = &ran {
@@ -1295,7 +1681,7 @@ impl Service {
             End::NotReady(ran) => (Some(ran), "not ready within its timeout".to_owned()),
             End::Exited(ran) => {
                 if ran.ready_for.is_some_and(|d| d >= self.cfg.ready_reset) {
-                    *step = 0;
+                    self.step = 0;
                 }
                 let policy = self.spec.restart;
                 let code = ran.exit.as_ref().and_then(|e| e.code);
@@ -1310,7 +1696,7 @@ impl Service {
                         return self.audit_down();
                     }
                     self.set(ServiceState::Stopped, |s| {
-                        s.detail = clean.then(|| "exited 0".to_owned());
+                        s.detail = clean.then(|| EXITED_ZERO.to_owned());
                     });
                     return Next::Park;
                 }
@@ -1326,35 +1712,51 @@ impl Service {
                 (Some(ran), how)
             }
         };
-        self.counted_failure(ran, reason, window, step).await
+        self.counted_failure(ran, reason).await
+    }
+
+    /// An immediate restart for `reason`: the run that ended (if it
+    /// started) recorded, then `service.restarted`.
+    async fn restarted(&self, ran: Option<Ran>, reason: &'static str) -> Next {
+        if let Some(r) = &ran
+            && self.exited(r, "restart").await.is_err()
+        {
+            return self.audit_down();
+        }
+        let restarted = self
+            .audit(
+                "service.restarted",
+                json!({"reason": reason, "backoff_ms": 0}),
+            )
+            .await;
+        if restarted.is_ok() {
+            Next::Start
+        } else {
+            self.audit_down()
+        }
+    }
+
+    /// The counted restarts, for [`Supervisor::status`].
+    fn publish(&self) {
+        self.shared
+            .windows()
+            .insert(self.name.clone(), self.window.iter().copied().collect());
     }
 
     /// A failure that counts toward the crash loop: back off and retry, or
     /// `Failed` once the restart limit is reached in the window.
-    /// The counted restarts, for [`Supervisor::status`].
-    fn publish(&self, window: &VecDeque<Instant>) {
-        self.shared
-            .windows()
-            .insert(self.name.clone(), window.iter().copied().collect());
-    }
-
-    async fn counted_failure(
-        &mut self,
-        ran: Option<Ran>,
-        reason: String,
-        window: &mut VecDeque<Instant>,
-        step: &mut usize,
-    ) -> Next {
+    async fn counted_failure(&mut self, ran: Option<Ran>, reason: String) -> Next {
         let now = Instant::now();
-        while window
+        while self
+            .window
             .front()
             .is_some_and(|t| now.duration_since(*t) > self.cfg.crash_window)
         {
-            window.pop_front();
+            self.window.pop_front();
         }
-        if window.len() >= self.cfg.crash_max as usize {
+        if self.window.len() >= self.cfg.crash_max as usize {
             self.set(ServiceState::Exited, |_| {});
-            let restarts = window.len();
+            let restarts = self.window.len();
             let failure = self.spec.critical.then(|| CriticalFailure {
                 service: self.name.clone(),
                 restarts,
@@ -1398,12 +1800,13 @@ impl Service {
                 return self.audit_down();
             }
         }
-        window.push_back(now);
-        self.publish(window);
-        let delay = self.cfg.backoff(*step);
-        *step += 1;
+        self.window.push_back(now);
+        self.publish();
+        let delay = self.cfg.backoff(self.step);
+        self.step += 1;
         self.last_wait = None;
-        self.backoff(delay, reason, window.len(), true).await
+        let restarts = self.window.len();
+        self.backoff(delay, reason, restarts, true).await
     }
 
     /// The helper is unreachable or busy: retry at the longest backoff,
@@ -1452,7 +1855,19 @@ impl Service {
                     let _ = ack.send(());
                     Next::Park
                 }
-                Some(Command::Restart(_)) | None => Next::Start,
+                Some(Command::Restart(_, done)) => {
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
+                    Next::Start
+                }
+                Some(Command::Replace(spec, done)) => {
+                    self.adopt(*spec);
+                    let _ = done.send(());
+                    Next::Start
+                }
+                // The supervisor no longer has it: park, and the task ends.
+                None => Next::Park,
             }
         }
     }

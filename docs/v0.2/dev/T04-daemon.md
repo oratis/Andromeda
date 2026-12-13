@@ -351,7 +351,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **密钥扫描**：`StoredSecrets`，即 T05 密钥库的 `scan`（8 字节以上的值的原文、base64、hex），用的是 `/v2/secrets` 端点写的同一个实时密钥库，启动后新存的密钥立即生效；
     T04-5 的“落盘前替换”一项（§7）因此在生产中生效（T03 §4.13）。测试 `the_session_service_scans_with_the_stored_secrets`：经端点存下的密钥出现在会话的 `client_ref` 里时创建被拒（400），
     什么都不写，下次启动照旧；换回 `NoSecrets` 时这个测试失败（#218 的漏洞正是生产中用 `NoSecrets`）。
-  - **内核上下文**（`BootContext`，代际或姿态变化时整体替换，紧急停止标志实时读取）。先从严，第 7 步之后换成判定的结果：
+  - **内核上下文**（`BootContext`，代际或姿态变化时整体替换，紧急停止标志实时读取；规则与代际号只由 `set_generation` 换，姿态的 `replace` 保留它们，所以姿态先读后写的快照不会把重载换下的规则写回去，T04-11 第二部分）。先从严，第 7 步之后换成判定的结果：
     - 姿态：启动时为 `pending_posture`（个人、无边界、主体分离降级、出网不受控，`degraded` 含 `posture_pending`），第 7 步换成判定并记录的姿态与摘要（T07 §4.8），之后姿态变化时再换；
     - 隔离证明：执行器的证明由第 7 步按助手握手对默认档位预测（没有助手时为 `none`，需要隔离的执行一律拒绝，`posture_violation`，有测试；隔离时同一调用只是询问）；harness 的证明在 LISA 运行之前为 `none`；
     - 网关与特权执行器都不算在运行；
@@ -623,8 +623,37 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
 
 **现状（T04-11 第一部分，随 T08-9）**：重载与验证的执行在 [`reload.rs`](../../../crates/andromeda-daemon/src/reload.rs)：`reload_and_verify(activation, selftests, &dyn ReloadPorts, &dyn CheckPorts, Limits)`，
 按 T08 §4.8 的表依次通知各部件（监督器先停删除的、再重启改变的、后启动新增的），再跑验证，返回写进 `meta.json` 的结果与失败原因；`Limits::of` 取 `harness.toml` 的 `[verify]`。
-端口的实现与在应用流程里的调用随各部件与 `/v2/changes/{id}/apply` 接上（第二部分）。
 第二部分须守住的顺序（#282 评审）：只有验证通过之后才调用 T08-8 的 `acknowledge`（或把 `verifying` 持久化），否则在第 8、9 步之间崩溃会让第 N+1 代一直是当前代际、没验证过也不会回滚；`service.ready` 的端口对本部署的 profile 不运行的服务、以 0 退出表示不适用的服务算通过。
+
+**现状（T04-11 第二部分）**：[`activation.rs`](../../../crates/andromeda-daemon/src/activation.rs)，测试在 [`tests/activation.rs`](../../../crates/andromeda-daemon/tests/activation.rs)，
+监督器与调度器的部分在 `tests/supervisor.rs`（`a_reload_changes_the_services_while_running`、`a_service_waits_for_one_a_reload_adds_later`、`restart_and_wait_answers_after_the_old_run_stopped`）与 `tests/scheduler.rs`（`a_reload_runs_the_new_schedules_from_now`）。
+
+- **Track A 的端口**（`KernelParts`，`Booted::serve` 在第 13、14 步之后建好放进 `Booted.parts`；`for_generation(n)` 给出一次激活的端口）：
+  - 策略：按新代际的 `policy/*.toml` 与内置规则编译（与第 9 步同一函数 `compile_rules`；Ring 0 在每次判定中都先评估，代际的规则遮蔽不了它），连同代际号经 `BootContext::set_generation` 放进内核上下文：新会话与之后的每次授权按新规则判定。
+    `harness.toml` 的 `[loop]` 与上一次生效的不同时报告 `lisa_args_changed`（重启 `lisa`）。编译不过时上下文不动，重载失败；`policy.load` 报告这次重载的结果（没有重载也算失败）。
+  - 服务：删除的经 `Supervisor::remove` 按清单的停止信号与宽限期停下后从监督器里去掉；改变的与新增的经 `Supervisor::install` 换成新代际的清单。先把新代际的服务连同 `lisa` 整体做一次 `start_order`，重名、缺依赖、成环就一个都不动。
+  - `lisa`：`Supervisor::restart_and_wait`，旧的运行停下、下一次启动已开始时才返回，所以 `lisa.health` 看到的是新的运行。
+  - 调度器：重新 `load` 新代际的日程，`Scheduler::reload` 从此按新的一套运行（见 §4.7 的现状）；有被拒的清单时不换，重载失败。
+  - 检查：`service.ready:<名>` 等到该服务 `Ready`；本部署的 profile 不运行的、在就绪前以 0 退出（`exited 0`）的算通过；`Failed` 立即失败并带原因；到时限仍不是终态时写明最后的状态。`lisa.health` 等 `lisa` 的就绪探测（即它的健康端点，T11 §4.2.2），不适用上述两种例外。
+- **运行中增删服务**（`Supervisor`）：服务集合（全部清单，含别的 profile 的）、受监督的服务与启动顺序放在一把锁下，可在运行中改变；每次改变通知等待依赖的服务重新查找。
+  - `install(清单)`：没在运行的就启动；在运行的发 `Replace`，当前运行按旧清单的停止信号停下（`service.exited{next: "restart"}`），换成新清单、崩溃窗口重新计，写 `service.restarted{reason: "generation_activated"}` 再启动；新清单不属于本 profile 的只记下（在运行的先停）。
+    检查重名与成环；`after` 里监督器还不认识的服务会等它（重载最后才启动新增的服务，所以改变的服务可以依赖同一变更新增的服务），别的 profile 的不等。内置服务（`lisa`）不经它安装或移除。
+  - `remove(名)`：先从列表里去掉（别人再也发不了命令，等它的服务改为等一个不认识的服务），再停下，最后丢掉它的命令通道，任务在停住后结束；不认识的名字什么也不做。任务在运行中发现命令通道关闭也先停进程，不会留下无人监督的进程。
+  - `install` 与 `restart_and_wait` 在新的运行开始之后才返回；从停住状态（`failed`、`exited 0`）重启时先把状态换成 `stopped`，所以就绪检查不会把上一次运行的终态当成这次的。
+  - 安全模式拉住的服务：重载的重启与操作员的重启一样会启动它，但不清除标记（清除仍只经 `services restart` 的 `SafeMode::clear`）。
+- **调用处**（`settle(&Settle, &dyn Parts, &Applied, now)`，在 T08-8 的 `apply` 或 T08-11 的 `rollback` 之后、调用方写完 `generation.activated` 之后调用）：
+  1. 取 `generations/.lock`（阻塞的部分不在异步线程上），由 `Applied` 填 `Activation`（`Affected` 的各项；`changed_tools` 比较两代，出厂层不同时取新代际的全部工具；声明了自检的改变的工具；本次装上的包，apt 推迟到下次启动时不算），`Limits` 取新代际 `harness.toml` 的 `[verify]`；
+  2. `reload_and_verify`，结果写进该代际 `meta.json` 的 `verify`（写不进去也算失败）；
+  3. 通过：然后才 `acknowledge`，内核上下文改为这一代（`Settled::Verified`）；
+  4. 失败：结果已记下才 `acknowledge` 这次的日志（T08-11 在有未完成的日志时拒绝回滚），以 `system` 回滚到上一代的内容（第 N+2 代，`rollback` 会经 T08-10 的步骤卸掉这次装上的包），审计 `generation.rolled_back`（`from`、`to`、`content_of`、`reason: "verification_failed"`、`failures`），
+     对回滚同样重载与验证并记下结果，记录写下之后才 `acknowledge` 回滚的日志（`Settled::RolledBack`，回滚自己验证失败时只记日志，不再回滚）；
+  5. 失败的结果记不下，或回滚做不成：新代际留着（`Settled::Unrecovered`），记不下时日志也留着。
+  - 所以崩溃时：第 8、9 步中途崩溃留下日志且 `verify` 为空；回滚之前崩溃留下 `verify.ok == false` 的当前代际。启动时的恢复（第 8 步的其余部分，Track B）据此回滚到 `journal.from` 的内容，来源是 `rollback` 的代际不再回滚。
+- **别的部分的端口**一律失败并写明缺什么（`activation::missing`），而不是默认通过，所以需要它们的变更会被回滚：网关（Track C：`ModelGateway` 要保存 `GatewayDeploy` 与 LISA 启动时环境的摘要、`LisaTokens` 按新模型构造环境、出网代理的规则跟随内核上下文，才能调用 T05-14 的 `reload`）、
+  工具列表变更通知（T09：MCP 服务器是 LISA 的子进程，内核没有通道，也还不提供代际的工具）、界面面板（T13，T08-16 推迟到 v0.3）、通道服务（T11 M2，本构建不运行）、`model.route`（Track C 的连通性探测）、`tool.selftest`（T09）、`packages.present`（T08-10，Track B）。
+  `route_key_stored` 在 Track C 接上之前回答“已录入”：不知道不能成为跳过 `model.route` 的理由。
+- **还没接上的**：生产用的 `Applier`（T08-7 第二部分，Track B）在 `apply` 与写下 `generation.activated` 之后调用 `settle`，把 `Settled::RolledBack` 映射成 `rolled_back`（`ChangeService::failed` 目前把未知的失败码退回 `approved`，需要为验证失败加一个转 `rolled_back` 的码）；
+  v1 任务接口的规则（`TaskService::with_rules`）仍是启动时的；漂移扫描的接线（本行的另一半）未做。
 
 ### 4.7 调度器
 
@@ -677,7 +706,8 @@ requests = 20
 
 **现状（T04-9 第一、二部分）**：清单与 cron 在 [`andromeda-harness` 的 `manifest/schedule.rs`](../../../crates/andromeda-harness/src/manifest/schedule.rs)（`ScheduleManifest`、`Cron::next_after`、`shortest_gap`），
 加载与运行在 [`scheduler.rs`](../../../crates/andromeda-daemon/src/scheduler.rs)，测试在 `andromeda-harness/tests/schedule_manifest.rs` 与 `tests/scheduler.rs`。
-- **加载**（第一部分）：`load` 解析并以 T11-12 的 `validate` 检查，拒绝的文件连同原因留下（`Scheduler::refused`）。清单在启动时读一次；代际激活后的重载随 T04-11 第二部分。
+- **加载**（第一部分）：`load` 解析并以 T11-12 的 `validate` 检查，拒绝的文件连同原因留下（`Scheduler::refused`）。清单在启动时读一次，代际激活后由 `Scheduler::reload` 换成新代际的一套（T04-11 第二部分）：等待中的任务就地中止，新的一套从现在起各自等下一个时间点（不补跑，`state.json` 里跑过的到期时间不再跑），在跑的运行按它开始时的清单跑完，期间同名日程的 `skip_if_running` 照样生效；
+  有被拒的清单时不换，返回失败（变更不算验证通过，随之回滚）。
 - **第 14 步**：`serve` 在第 13 步之后调用 `Booted::start_scheduler`。每个启用的日程一个等待任务，每次运行一个任务（`Scheduler`）。
   - **时间**：下一个时间点（cron 或 `every`，UTC）加抖动。抖动是日程名与时间点的散列，取 0 到 `jitter_seconds`，所以同时到期的日程会错开，重启也不会挪动某次运行。
   - **不补跑**：启动时从“现在之后”的第一个时间点算起；醒得比该运行的时间晚 60 秒以上（机器休眠、时钟跳变）记为 `missed` 并跳到现在之后。
@@ -1018,7 +1048,7 @@ v0.1 的 `andromeda-taskd` 在 macOS arm64 上实测空闲约 7.7 MB，可作为
 | T04-8 | 紧急停止与恢复 | T04-6 | M1 | 2 人日 |
 | T04-9 | 调度器 | T04-6、T11 | M2 | 3 人日 |
 | T04-10 | 确认代理内部机制 | T03、F04 的对象定义 | M2 | 4 人日 |
-| T04-11 | 代际激活后的重载对接；漂移扫描的接线（T08 §4.9：启动时的 P4、定时扫描、还原失败与扫描截断时升级） | T08 | M2 | 2 人日 |
+| T04-11 | 代际激活后的重载对接（第二部分已做：Track A 的端口、运行中增删服务、调度器重载、`settle`；生产用的 `Applier` 随 T08-7 第二部分）；漂移扫描的接线（T08 §4.9：启动时的 P4、定时扫描、还原失败与扫描截断时升级） | T08 | M2 | 2 人日 |
 | T04-12 | 安全模式（第一部分已做：标记、进入与退出、启动时的决定、健康状态、回滚端口（对应 #244 的 `NeedsPerson` 与 `AlreadyFellBack`）；回滚随 T08-11，接线随第 13 步） | T04-6、T08 | M2 | 2 人日 |
 | T04-13 | 只读接口与脱敏 DTO（v0.3） | T04-3 | M3 | 2 人日 |
 | T04-14 | vsock 宿主通道（v0.3） | T14 的协议 | M3 | 3 人日 |
