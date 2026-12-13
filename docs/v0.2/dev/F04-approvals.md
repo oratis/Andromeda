@@ -179,7 +179,7 @@ gate pre（UID lisa）                              andromedad                  
 req   = 由钩子输入映射出的 CallRequest；序列化后的请求体保存在内存里，重试时原样重发
 d     = POST /v2/sessions/{sid}/authorize (req)
 allow → exit 0 ； deny → 写原因，exit 2
-ask   → A = d.approval ；restaged = 0
+ask   → A = d.approval ；restaged = 0 ；regranted = 0
         deadline = min(now + --wait-seconds, A.expires_at + 5s)     # --wait-seconds 缺省 = 不限
 loop:
   r = GET /v2/approvals/{A}?wait_seconds=min(25, deadline - now)
@@ -189,6 +189,8 @@ loop:
   r.state ∈ {denied, expired, cancelled} → 写状态、r.note 或 r.cancel_cause，exit 2
   r.state == approved  → d2 = POST …/authorize (req)
         d2 allow → exit 0
+        d2 ask 且每条 approval_stale 原因的 message 都等于 GRANTS_CHANGED（只因同会话的另一项批准重签了授权，§10 第 8 条）
+                 → regranted += 1；regranted > 8 ? exit 2 : (A = d2.approval；继续)       # 不占下面的两次
         d2 ask 且原因含 approval_stale → restaged += 1；restaged > 2 ? exit 2 : (A = d2.approval；继续)
         其他     → exit 2
 收到 SIGTERM、SIGINT、SIGHUP → 立即 exit 2（§6.1 第 1 行说明为什么必须如此）
@@ -585,7 +587,7 @@ FreeBSD 上 `LOCAL_PEERCRED` 能否给出 PID、以及等价的祖先与控制�
 8. **按会话批准让同一会话里其他的批准过时**（#309 评审，T03 §4.9.2）。追加授权的重签换了信封 ID，而摘要包含信封 ID（§5.3），
    所以此后同一会话里这些事项得到 `approval_stale`，以 `replaced` 取消并重新询问：仍待定的事项；已批准、尚未使用的事项；
    以及重启后欠着的授权在该会话第一次调用时补上（`add_owed`，同样是 `approval_grants` 重签）时，重启前询问的事项。
-   这与 §3.4（审批疲劳的缓解）相违，`gate pre` 每遇到一次也算一次重登（§4.1，至多两次）。
+   这与 §3.4（审批疲劳的缓解）相违。`gate pre` 按标记（`andromeda_runtime::sessions::GRANTS_CHANGED`，原因码仍是 `approval_stale`）认出这种重登，不计入 §4.1 的两次，另计至多八次（每次都要人批准；上限防止一个不停重签授权的会话把调用一直挂着）。
    **v0.2.0 接受（协调方，2026-12-06，2026-12-12 确认）**，摘要绑定的内容不变。理由：批准之后摘要变了，安全上必须当作新的请求，批准不能静默转到另一个信封上；
    窗口很短，只在同一会话里有事项未决或批准未用、又有一项按会话批准（或欠着的授权补上）时出现；失败是安全的，结果是多问一次，从不多放行。
    条件：
