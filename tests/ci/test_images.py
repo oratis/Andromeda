@@ -1784,8 +1784,9 @@ class AptChangeTests(unittest.TestCase):
             "op": "put", "domain": "andromeda", "path": "packages.toml", "mode": "0644",
             "content_b64": base64.b64encode(b'schema = 1\n\n[[apt]]\nname = "hello"\n').decode()}])
         self.assertEqual(seen[4][2], {"decision": "approve", "digest": "ad", "surface": "cli"})
-        self.assertEqual(seen[1][2], {"digest": "d1"})
-        self.assertEqual(seen[5][2], {"digest": "d1"})
+        # The apply route's field (change_routes::ApplyBody).
+        self.assertEqual(seen[1][2], {"expected_digest": "d1"})
+        self.assertEqual(seen[5][2], {"expected_digest": "d1"})
 
     def test_allowed_outright(self):
         verdict, seen = self.change(self.routes(**{

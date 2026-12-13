@@ -937,7 +937,7 @@ if status not in (200, 201) or change.get("state") not in ("awaiting_approval", 
     problem("POST /v2/changes", status, proposed)
 change_id = change["id"]
 apply = f"/v2/changes/{change_id}/apply"
-status, answer = call("POST", apply, {"digest": change["digest"]})
+status, answer = call("POST", apply, {"expected_digest": change["digest"]})
 details = answer.get("details") or {}
 if status == 503 and answer.get("error") == "apply_unavailable" and details.get("reason") == "not_wired":
     say("no-package-step", details.get("part", "applier"))
@@ -958,7 +958,7 @@ if change["state"] == "awaiting_approval":
                            {"decision": "approve", "digest": approval["digest"], "surface": "cli"})
     if status != 200:
         problem(f"POST /v2/approvals/{item}/decide", status, decided)
-    status, answer = call("POST", apply, {"digest": change["digest"]})
+    status, answer = call("POST", apply, {"expected_digest": change["digest"]})
 record = answer.get("change") or {}
 if status != 200 or record.get("state") != "applied":
     problem(f"POST {apply}", status, answer)
