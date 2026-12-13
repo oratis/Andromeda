@@ -673,7 +673,7 @@ class StageScriptTests(unittest.TestCase):
                              (source / name / "SKILL.md").read_bytes())
             self.assertEqual((staged / name / "SKILL.md").stat().st_mode & 0o7777, 0o644)
 
-    def test_a_skill_not_named_andromeda_is_refused(self):
+    def test_only_what_p3_writes_is_staged_as_a_system_skill(self):
         src = self.tmp / "src"
         for part in ["crates/andromeda-policy/builtin", "crates/andromeda-gateway/builtin",
                      "crates/andromeda-executor/profiles", "crates/andromeda-harness/defaults",
@@ -683,10 +683,28 @@ class StageScriptTests(unittest.TestCase):
                 (src / part).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(ROOT / part, src / part)
         (src / "LICENSE").write_text("licence\n")
-        (src / "integrations/lisa/skills/notes").mkdir()
-        refused, _ = self.stage_into(src)
-        self.assertEqual(refused.returncode, 2)
-        self.assertIn("system skills are named andromeda-*", refused.stderr)
+        ok, _ = self.stage_into(src)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        skills = src / "integrations/lisa/skills"
+        exec_skill = skills / "andromeda-exec"
+        # Anything P3 would not write: each would be drift reverted at
+        # every start (#370 review).
+        for what, make, undo, says in [
+            ("a folder not named andromeda-*", lambda: (skills / "notes").mkdir(),
+             lambda: (skills / "notes").rmdir(), "folders named andromeda-*"),
+            ("a dotfile among the skills", lambda: (skills / ".DS_Store").write_text("x"),
+             lambda: (skills / ".DS_Store").unlink(), "folders named andromeda-*"),
+            ("a second file in a skill", lambda: (exec_skill / "notes.md").write_text("x"),
+             lambda: (exec_skill / "notes.md").unlink(), "exactly one regular SKILL.md"),
+            ("a dotfile in a skill", lambda: (exec_skill / ".DS_Store").write_text("x"),
+             lambda: (exec_skill / ".DS_Store").unlink(), "exactly one regular SKILL.md"),
+        ]:
+            with self.subTest(what):
+                make()
+                refused, _ = self.stage_into(src)
+                undo()
+                self.assertEqual(refused.returncode, 2, what)
+                self.assertIn(says, refused.stderr)
 
     def test_a_symlink_in_a_copied_tree_is_refused(self):
         src = self.tmp / "src"

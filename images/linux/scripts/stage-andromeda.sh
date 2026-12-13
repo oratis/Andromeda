@@ -144,16 +144,31 @@ fi
 tree "$policy/defaults" "$libdir/defaults/harness/policy"
 tree "$src/integrations/lisa/plugin" "$libdir/defaults/lisa-plugin"
 # The system skills (T11 §4.4.5): the binary writes them into LISA_HOME
-# (P3, from the same files, include_str!), and the drift scan (T08-13)
+# (P3, compiled in from the same files), and the drift scan (T08-13)
 # counts skills/andromeda-* as factory content only where this copy has
-# them. Without it a scan deletes what P3 just wrote.
+# them. Without it a scan deletes what P3 just wrote. P3 writes exactly one
+# SKILL.md per skill and removes anything else, so this copy holds exactly
+# that too: any other entry (a dotfile, a second file, a non-andromeda-*
+# folder) would be drift reverted at every start (#370 review).
 skills=$src/integrations/lisa/skills
-for skill in "$skills"/*; do
-    case "$(basename "$skill")" in
-        andromeda-*) [ -d "$skill" ] || die "$skill: a system skill is a directory" ;;
-        *) die "$skill: system skills are named andromeda-* (T11 §4.4.5)" ;;
+entries=$(cd "$skills" && find . -mindepth 1 -maxdepth 1 -print)
+[ -n "$entries" ] || die "$skills: no system skills"
+old_ifs=$IFS
+IFS='
+'
+for entry in $entries; do
+    IFS=$old_ifs
+    name=${entry#./}
+    case "$name" in
+        andromeda-*) ;;
+        *) die "$skills/$name: system skills are folders named andromeda-* (T11 §4.4.5)" ;;
     esac
+    [ -d "$skills/$name" ] && [ ! -L "$skills/$name" ] || die "$skills/$name: a system skill is a folder"
+    inside=$(cd "$skills/$name" && find . -mindepth 1 -print)
+    [ "$inside" = ./SKILL.md ] && [ -f "$skills/$name/SKILL.md" ] && [ ! -L "$skills/$name/SKILL.md" ] \
+        || die "$skills/$name: a system skill holds exactly one regular SKILL.md, as P3 writes it"
 done
+IFS=$old_ifs
 tree "$skills" "$libdir/defaults/lisa-plugin/system-skills"
 
 # LISA execution shims (T11 §4.8.1): first on LISA's PATH, so a call that the
