@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use andromeda_core::{
@@ -282,19 +283,29 @@ impl EnvelopeIssuer for Issuer {
     }
 }
 
-/// Nothing in the benchmarks asks a person; a request stays pending.
-#[derive(Default)]
-struct Approvals(Mutex<Vec<(andromeda_core::ApprovalId, String)>>);
+/// Nothing in the benchmarks asks a person; a request stays pending. Only
+/// the session service's state holds it (through `Ports`), so its drop
+/// says that state, every session and window included, was freed.
+struct Approvals {
+    asked: Mutex<Vec<(andromeda_core::ApprovalId, String)>>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for Approvals {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
 
 impl ApprovalPort for Approvals {
     fn request(&self, req: ApprovalRequest) -> PortFuture<'_, Result<Requested, String>> {
         let id = andromeda_core::ApprovalId::new();
-        self.0.lock().expect("a lock").push((id, req.digest));
+        self.asked.lock().expect("a lock").push((id, req.digest));
         Box::pin(async move { Ok(Requested::Asked(id)) })
     }
 
     fn view(&self, id: andromeda_core::ApprovalId) -> Option<ApprovalFacts> {
-        let asked = self.0.lock().expect("a lock");
+        let asked = self.asked.lock().expect("a lock");
         let (_, digest) = asked.iter().find(|(a, _)| *a == id)?;
         Some(ApprovalFacts {
             id,
@@ -330,6 +341,8 @@ pub struct Kernel {
     pub svc: SessionService,
     writer: Writer,
     pub audit_records: u64,
+    /// Set when the session service's state is freed.
+    freed: Arc<AtomicBool>,
 }
 
 impl Volume {
@@ -405,6 +418,7 @@ impl Volume {
     }
 
     pub async fn start_service(&self, logs: Logs) -> Kernel {
+        let freed = Arc::new(AtomicBool::new(false));
         let svc = SessionService::start(
             logs.dirs,
             logs.writer.clone(),
@@ -412,7 +426,10 @@ impl Volume {
             logs.usage,
             Ports {
                 issuer: Arc::clone(&self.issuer) as Arc<dyn EnvelopeIssuer>,
-                approvals: Arc::new(Approvals::default()),
+                approvals: Arc::new(Approvals {
+                    asked: Mutex::default(),
+                    dropped: Arc::clone(&freed),
+                }),
                 ctx: context(Arc::clone(&self.rules)),
                 secrets: Arc::new(NoSecrets),
             },
@@ -426,6 +443,7 @@ impl Volume {
             svc,
             writer: logs.writer,
             audit_records: logs.audit_records,
+            freed,
         }
     }
 }
@@ -473,9 +491,13 @@ impl Kernel {
         assert_eq!(report.evicted.len(), SESSIONS, "{report:?}");
     }
 
-    pub async fn stop(self) {
+    /// Flush, drop the service and stop the writer; whether the service's
+    /// state (sessions, windows, ports) was freed by then, nothing else
+    /// holding it.
+    pub async fn stop(self) -> bool {
         self.writer.flush().await.expect("a flush");
         drop(self.svc);
         self.writer.shutdown().expect("a shutdown");
+        self.freed.load(Ordering::SeqCst)
     }
 }

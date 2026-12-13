@@ -9,8 +9,9 @@
 //!   64 sessions whose envelopes hold 256 grants; the same 8 320 calls as
 //!   `runtime.rs` (130 a session); more calls until every session's window
 //!   holds its cap of 1 024; then everything but the rules stopped and
-//!   dropped, so what stays above the rules stage is the allocator's
-//!   retention. `allocator` names the `GLIBC_TUNABLES` in force (the
+//!   dropped (`service_state_freed_before_stopped` says the session
+//!   service's state was freed, nothing else holding it), so what stays
+//!   above the rules stage is the allocator's retention. `allocator` names the `GLIBC_TUNABLES` in force (the
 //!   measurement script runs this twice, once telling glibc to return
 //!   memory eagerly: `malloc_trim` itself would need `unsafe`, which the
 //!   workspace forbids);
@@ -91,12 +92,13 @@ async fn run(base: &Path) {
     let fill = SESSIONS * RECENT_CALLS - (BATCHED_CALLS + SYNC_CALLS);
     calls(&kernel, &sessions, fill, support::write_call).await;
     stages.mark("window_full");
-    kernel.stop().await;
+    let freed = kernel.stop().await;
     stages.mark("stopped");
     report(
         "memory_stages",
         &json!({"sessions": SESSIONS, "grants_per_envelope": GRANTS,
                 "calls": BATCHED_CALLS + SYNC_CALLS, "window_cap": RECENT_CALLS,
+                "service_state_freed_before_stopped": freed,
                 "allocator": std::env::var("GLIBC_TUNABLES").unwrap_or_else(|_| "default".into()),
                 "stages": stages.to_json()}),
     );
