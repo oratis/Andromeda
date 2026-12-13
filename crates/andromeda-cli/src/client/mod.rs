@@ -231,6 +231,25 @@ impl Client {
         self.interpret(method, path, &response)
     }
 
+    /// [`Client::send`] for a request andromedad may take long to answer
+    /// (a change's apply, T09 §4.5.2): the whole exchange may last
+    /// `deadline`, and the answer may be silent that long. [`Client::send`]
+    /// gives up on 30 s of silence.
+    ///
+    /// # Errors
+    /// As [`Client::send`].
+    pub(crate) fn send_within(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        deadline: Duration,
+    ) -> Result<Value, ClientError> {
+        let body = encode(body)?;
+        let response = self.exchange_bytes(method, path, body.as_deref(), deadline, deadline)?;
+        self.interpret(method, path, &response)
+    }
+
     /// [`Client::send`] with a body already encoded as JSON bytes: the
     /// bytes go to the socket as they are, without a copy the caller cannot
     /// wipe (`keys add` sends a key this way, T10-5).
@@ -243,7 +262,7 @@ impl Client {
         path: &str,
         body: &[u8],
     ) -> Result<Value, ClientError> {
-        let response = self.exchange_bytes(method, path, Some(body), IO_TIMEOUT)?;
+        let response = self.exchange_bytes(method, path, Some(body), IO_TIMEOUT, IO_TIMEOUT)?;
         self.interpret(method, path, &response)
     }
 
@@ -281,16 +300,18 @@ impl Client {
         deadline: Duration,
     ) -> Result<HttpResponse, ClientError> {
         let body = encode(body)?;
-        self.exchange_bytes(method, path, body.as_deref(), deadline)
+        self.exchange_bytes(method, path, body.as_deref(), deadline, IO_TIMEOUT)
     }
 
-    /// [`Client::exchange`] with the body as JSON bytes.
+    /// [`Client::exchange`] with the body as JSON bytes, waiting at most
+    /// `idle` for any one read.
     fn exchange_bytes(
         &self,
         method: Method,
         path: &str,
         body: Option<&[u8]>,
         deadline: Duration,
+        idle: Duration,
     ) -> Result<HttpResponse, ClientError> {
         let started = Instant::now();
         let mut stream =
@@ -307,7 +328,7 @@ impl Client {
             }
             // macOS answers EINVAL once the peer has closed; the previous
             // (longer) timeout then simply stays in force.
-            let _ = stream.set_read_timeout(Some(remaining.min(IO_TIMEOUT)));
+            let _ = stream.set_read_timeout(Some(remaining.min(idle)));
             let read = match stream.read(&mut buffer) {
                 Ok(read) => read,
                 // A signal arrived (EINTR): keep waiting. A process that
@@ -1071,6 +1092,50 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// #306 review: an answer that is silent longer than a read may wait
+    /// fails [`Client::exchange`]'s idle limit, and arrives through
+    /// [`Client::send_within`], whose reads may wait the whole deadline.
+    #[test]
+    fn a_long_silent_answer_arrives_within_its_deadline() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("slow.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                std::thread::spawn(move || {
+                    let mut buffer = [0u8; 4096];
+                    let _ = stream.read(&mut buffer);
+                    std::thread::sleep(Duration::from_millis(600));
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nX-Andromeda-API-Version: 2\r\n\
+                          Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                    );
+                });
+            }
+        });
+        let client = Client::unix(&path);
+        let error = client
+            .exchange_bytes(
+                Method::Post,
+                "/v2/x",
+                None,
+                Duration::from_secs(5),
+                Duration::from_millis(200),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ClientError::Timeout { .. } | ClientError::Transport { .. }
+            ),
+            "{error:?}"
+        );
+        let answer = client
+            .send_within(Method::Post, "/v2/x", None, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(answer, serde_json::json!({}));
     }
 
     #[test]

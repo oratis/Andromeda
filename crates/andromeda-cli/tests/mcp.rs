@@ -60,7 +60,8 @@ fn mcp_serve_speaks_json_rpc_on_stdout_and_ends_with_stdin() {
         env!("CARGO_PKG_VERSION")
     );
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
-    // Execution (T09-5) and the query tools (T09-4), in T09 §4.5.1's order.
+    // Changes and generations (T09-6), execution (T09-5) and the query
+    // tools (T09-4), in T09 §4.5.1's order.
     let names: Vec<&str> = lines[1]["result"]["tools"]
         .as_array()
         .unwrap()
@@ -70,6 +71,15 @@ fn mcp_serve_speaks_json_rpc_on_stdout_and_ends_with_stdin() {
     assert_eq!(
         names,
         [
+            "andromeda_harness_describe",
+            "andromeda_change_propose",
+            "andromeda_change_preview",
+            "andromeda_change_apply",
+            "andromeda_change_status",
+            "andromeda_change_withdraw",
+            "andromeda_generation_list",
+            "andromeda_generation_diff",
+            "andromeda_rollback_request",
             "andromeda_exec",
             "andromeda_exec_wait",
             "andromeda_exec_signal",
