@@ -759,10 +759,18 @@ impl SessionDirs {
     /// # Errors
     /// [`SessionStoreError::NotFound`] without a log, I/O errors, and
     /// [`SessionStoreError::Corrupt`] for a log that fails the check.
+    ///
+    /// `expected_seq` is the seq of the session's state (in memory, or
+    /// read from `closed/` under the caller's lock): the log must end
+    /// there. One that ends anywhere else, a valid prefix included, is
+    /// [`SessionStoreError::Corrupt`]: cut between a call's record and its
+    /// `executed`, it would still verify and let the call run again (#367
+    /// review).
     pub fn find_call(
         &self,
         id: SessionId,
         call: CallId,
+        expected_seq: u64,
     ) -> Result<Option<CallEntry>, SessionStoreError> {
         let open = self.open_dir(id).join(EVENTS);
         let events = if exists(&open)? {
@@ -775,6 +783,15 @@ impl SessionDirs {
         }
         let (head, _) = chain::verify(&events, &ChainStart::genesis(), valid_line)
             .map_err(|e| chain_fault(id, e))?;
+        if head.seq != expected_seq {
+            return Err(corrupt(
+                id,
+                format!(
+                    "the log ends at seq {}, the session is at seq {expected_seq}",
+                    head.seq
+                ),
+            ));
+        }
         let mut state = None;
         let mut trail = CallTrail::new(call);
         each_line(&events, 0, head.offset, |line, _| {

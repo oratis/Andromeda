@@ -667,6 +667,9 @@ pub enum SessionError {
   按调用查找时（authorize 第 ① 步的重放、冲突与已有结果的判断，`record_outcome`，执行器的 `authorized_execute`，`exec_started`，`consume_execute`，启动时的 `settle_approvals`）：
   在窗口里照旧取内存；在 `older` 里才读盘：`SessionDirs::find_call` 只读该会话自己的日志（`open/` 下，否则 `closed/` 下），像其他读取一样从创世起验链，
   逐条折叠并跟着这个调用走（`CallTrail`：最后一条 `call` 记录，其后的 `outcome` 与 `executed`），得到窗口不限长时内存里会有的那一项，此后按在内存里一样作答。
+  **头部核对（#367 评审）**：走到的链尾必须正是会话状态的 `seq`（打开的取内存里的，关闭的取在其 closed 日志锁下读出的），否则按损坏处理：
+  日志被截到一个合法的前缀（例如截在某个调用的 `call` 记录与它的 `executed` 之间）照样能验过，没有这条核对，那个调用会被当作没执行过而再跑一次。
+  `older` 是精确的集合，它里面的调用日志里一定有记录：没有记录（日志被改写、链又重算过）同样按损坏处理，绝不当作新调用。
   两者都不在的 ID 是会话从未有过的调用，不读盘：新调用的热路径不变（每次未命中都扫盘会让长会话的每次授权都扫一遍）。冷路径在会话锁内读（关闭的会话在其 closed 日志锁内），没有并发追加。
   本文未对冷路径另设界限（如信封有效期内或会话打开时），只限于该会话自己的日志：已关闭的会话照样能查（执行器另按 T06 §4.12.3 的 300 秒判过时）。
   冷路径上验链失败按载入时的损坏处理（§4.3.4）：写者放开日志、会话移出内存并被搁置（审计 `session.closed{reason:"corrupt"}`、Web 链接加 `unknown` 来源），
@@ -677,7 +680,9 @@ pub enum SessionError {
   测试：`tests/session_service.rs` 的 `an_outcome_past_the_window_is_recorded_once`（第 1025 次以前的调用的结果收一次、重启后同一应答、内容不同 409；执行器查得到、只能开始一次）、
   `a_call_that_never_was_is_not_found_without_reading_the_log`（从未有过的调用 `CallNotFound`、执行器 `NotFound`，日志被就地改过一个字节也不察觉，即没读盘；
   窗口外的调用读盘时发现而搁置）、`a_replay_past_the_window_returns_its_decision_without_charging`（P5 的规则：原判定、不写不计费，重启后同样；内容不同 409）；
-  `tests/sessions.rs` 的窗口记账。
+  `tests/sessions.rs` 的窗口记账。#367 评审：`a_log_cut_between_an_old_call_and_its_execution_is_corrupt`（截到 `call` 与 `executed` 之间，执行器不能再开始一次，日志被搁置）、
+  `an_old_call_missing_from_a_rewritten_log_is_corrupt`（改写成另一个调用并重算链，结果上报不被接受，日志被搁置）、
+  `the_cold_path_reads_closed_sessions`（关闭的会话上：窗口外调用的结果收一次、执行器查得到、从未有过的调用 `NotFound`；关闭检查点以前被改的日志在冷路径读到时搁置）。
 - **已有结果的调用不再判定**：同一 `call` 已有 outcome（例如先 `Ask`、harness 照样执行并上报了 `authorized = false`），再次 authorize 返回 409，不会再发确认请求、也不会变成放行。
 - **已关闭但仍在内存里的会话**（关闭在 `closed` 落盘之后失败，会话留在打开的表里）：authorize 与已关闭的会话一样以 `envelope_expired` 拒绝（只写审计），
   `model_call`、`exec_started` 返回 `NotFound`，`consume_execute` 返回 `false`，所以 `closed` 之后不会写出 `call` 记录；再次关闭即可完成。

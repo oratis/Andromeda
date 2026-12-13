@@ -693,6 +693,18 @@ fn valid_client_ref(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
+/// A call `older` holds is one the log has (the set is exact): a log with
+/// no record for it is corrupt, never a new call (#367 review).
+fn older_found(
+    id: SessionId,
+    found: Result<Option<CallEntry>, SessionStoreError>,
+) -> Result<CallEntry, SessionStoreError> {
+    found?.ok_or_else(|| SessionStoreError::Corrupt {
+        id,
+        reason: "a call that left the window has no record in the log".into(),
+    })
+}
+
 fn line(seq: u64, ts: DateTime<Utc>, rec: SessionRec) -> SessionLine {
     SessionLine {
         v: 1,
@@ -2721,19 +2733,16 @@ impl SessionService {
         live: &mut Option<Live>,
         call: CallId,
     ) -> Result<Option<CallEntry>, SessionError> {
-        let recent = &live
-            .as_ref()
-            .ok_or(SessionError::NotFound(id))?
-            .state
-            .recent;
+        let state = &live.as_ref().ok_or(SessionError::NotFound(id))?.state;
+        let recent = &state.recent;
         if let Some(entry) = recent.get(call) {
             return Ok(Some(entry.clone()));
         }
         if !recent.is_older(call) {
             return Ok(None);
         }
-        match self.inner.dirs.find_call(id, call) {
-            Ok(found) => Ok(found),
+        match older_found(id, self.inner.dirs.find_call(id, call, state.seq)) {
+            Ok(found) => Ok(Some(found)),
             Err(SessionStoreError::Corrupt { reason, .. }) => {
                 self.inner.writer.remove_log(log_id(id)).await?;
                 *live = None;
@@ -2758,8 +2767,8 @@ impl SessionService {
         if !state.recent.is_older(call) {
             return Ok(None);
         }
-        match self.inner.dirs.find_call(id, call) {
-            Ok(found) => Ok(found),
+        match older_found(id, self.inner.dirs.find_call(id, call, state.seq)) {
+            Ok(found) => Ok(Some(found)),
             Err(SessionStoreError::Corrupt { reason, .. }) => {
                 self.set_aside_closed(id, &reason).await?;
                 Err(SessionError::NotFound(id))
