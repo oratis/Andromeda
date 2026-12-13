@@ -124,6 +124,47 @@ async fn a_closed_channel_defers_apt_and_keeps_what_is_owned() {
     booted.stop("test").await;
 }
 
+/// A record left by a discarded generation (its apply failed after the
+/// package step wrote it; generation numbers are never reused) is dropped
+/// when the next one is written, as the store says it no longer exists;
+/// an existing generation's record stays (#380 review). Adversarial:
+/// keeping it would let a later generation inherit names Andromeda
+/// already uninstalled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_discarded_generations_owned_record_is_dropped() {
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let (booted, step) = step(&f).await;
+    let path = booted.paths.kernel_dir().join("packages").join(OWNED_FILE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "v": 1,
+            "generations": {"1": ["a"], "7": ["x"]},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (result, _) = run(
+        Arc::clone(&step),
+        ChangeId::new(),
+        g(8),
+        diff("", "[[apt]]\nname = \"ripgrep\"\n"),
+    )
+    .await;
+    result.unwrap();
+    let kept: Vec<String> = owned(&booted.paths)["generations"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(kept, ["1", "8"], "7 is gone from the store");
+    booted.stop("test").await;
+}
+
 /// An undo reads the run back and checks it is this change's and this
 /// generation's: another's report is refused, never undone in its name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
