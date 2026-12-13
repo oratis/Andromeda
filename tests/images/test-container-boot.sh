@@ -73,8 +73,14 @@
 # tests/ci/check_timeout_budget.py reads it for images.yml#container.
 set -euo pipefail
 
-readonly BOOT_DEADLINE_SECONDS=600
+readonly BOOT_DEADLINE_SECONDS=900
 readonly READY_SECONDS=60
+# A start that installs item 11's apt package first: andromeda-init runs
+# `apt-get update` and the install before the privileged helper starts
+# (T12 §4.12), within its own 15 minutes; the network is the slow part.
+readonly APT_READY_SECONDS=300
+# Item 11's package: GNU hello, small, needing only libc, not in the image.
+readonly APT_PACKAGE=hello
 # The HEALTHCHECK's start period, plus slack for the probe that runs at its end.
 readonly HEALTHY_SECONDS=65
 readonly STOP_SECONDS=45
@@ -123,11 +129,18 @@ WAITING_DAEMON=''
 #           #274): cleared, so the link is a hard check. While an entry
 #           waits the link must not exist (the tripwire below).
 WAITING_GENERATION=''
+#   APPROVALS  T04-10: /v2/approvals served (#287). Until then item 11's
+#           package change, which asks a person, cannot be approved.
+WAITING_APPROVALS='T04-10'
+#   PACKAGE_STEP  T08-7 part 2 and T08-10: the production applier and its
+#           package step in andromedad (#378, #380). Until then an apply of
+#           item 11's change answers 503 apply_unavailable, not_wired.
+WAITING_PACKAGE_STEP='T08-10'
 # The unit tests (tests/ci/test_images.py) also run every check as a hard
 # one. The table can only be emptied this way, never extended.
 case "${ANDROMEDA_BOOT_WAITING:-}" in
     '') ;;
-    none) WAITING_DAEMON='' WAITING_GENERATION='' ;;
+    none) WAITING_DAEMON='' WAITING_GENERATION='' WAITING_APPROVALS='' WAITING_PACKAGE_STEP='' ;;
     *)
         echo "ANDROMEDA_BOOT_WAITING may only be 'none'" >&2
         exit 2
@@ -190,7 +203,9 @@ has_cli() {
     fail "andromeda $* --help failed with status ${status}" "${err}"
 }
 
-# start <container> <docker run options...>: the §4.6 run parameters, detached.
+# start <container> <docker run options...>: the §4.6 run parameters,
+# detached, from ${run_image} (the image under test unless item 11 says).
+run_image=''
 start() {
     local name="$1"
     shift
@@ -198,8 +213,11 @@ start() {
     current="${name}"
     require "start container ${name}" docker run --detach --name "${name}" \
         --cpus 2 --memory 6g --memory-swap 6g --stop-timeout "${STOP_SECONDS}" \
-        --tmpfs /run:rw,nosuid,nodev,mode=0755,size=16m "$@" "${image}" >/dev/null
+        --tmpfs /run:rw,nosuid,nodev,mode=0755,size=16m "$@" "${run_image:-${image}}" >/dev/null
 }
+
+# How long a start may take to be ready; item 11's starts install a package.
+ready_limit="${READY_SECONDS}"
 
 # wait_up <container> <start time>: andromeda-init steps 1-4, until the
 # privileged helper's socket is there; sets up_seconds.
@@ -212,8 +230,8 @@ wait_up() {
             fail "container ${name} stopped before the privileged helper listened" \
                 "state: $(docker inspect --format '{{.State.Status}}, exit {{.State.ExitCode}}' "${name}" 2>&1)"
         fi
-        at_most "$(since "${started}")" "${READY_SECONDS}" \
-            || fail "${run}/spawner.sock did not appear within ${READY_SECONDS}s in ${name}"
+        at_most "$(since "${started}")" "${ready_limit}" \
+            || fail "${run}/spawner.sock did not appear within ${ready_limit}s in ${name}"
         sleep 0.5
     done
     up_seconds="$(since "${started}")"
@@ -279,8 +297,8 @@ wait_ready() {
             fail "container ${name} stopped before andromeda whoami answered" \
                 "state: $(docker inspect --format '{{.State.Status}}, exit {{.State.ExitCode}}' "${name}" 2>&1)"
         fi
-        at_most "$(since "${started}")" "${READY_SECONDS}" \
-            || fail "andromeda --quiet whoami did not answer within ${READY_SECONDS}s in ${name}"
+        at_most "$(since "${started}")" "${ready_limit}" \
+            || fail "andromeda --quiet whoami did not answer within ${ready_limit}s in ${name}"
         sleep 0.5
     done
     ready_seconds="$(since "${started}")"
@@ -854,6 +872,216 @@ else
     pending_item STOP_AUDIT "no-audit-query-command"
 fi
 ok STOP "seconds=${seconds}"
+
+# --- 11. an [[apt]] package outlives the root filesystem (T12 §4.12) ----------------------------
+# The change goes through the control socket, by the Python in the image (the
+# CLI's change and approvals commands are Track C's: T10-13 #303, T10-12
+# #280). It prints one verdict line:
+#   applied <generation> <asked: yes or no> <validation finding codes,
+#           comma-separated, or ->
+#   no-package-step <part>  the apply was refused 503 not_wired before the
+#                           approval was looked at (no applier, or none for
+#                           packages)
+#   no-approvals-api        the change asks a person and /v2/approvals is not served
+#   problem <text>          anything else
+# The apply is tried once before the approval, so a package step that has
+# landed is seen even while the approvals wait: the refusal comes before the
+# approval is looked at (T08-7, #378).
+APT_CHANGE='
+import http.client, json, socket, sys
+
+path, base, content = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+
+
+class Unix(http.client.HTTPConnection):
+    def __init__(self):
+        super().__init__("andromeda", timeout=900)
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(path)
+
+
+def call(method, url, body=None):
+    conn = Unix()
+    data = None if body is None else json.dumps(body).encode()
+    conn.request(method, url, body=data, headers={"content-type": "application/json"} if data else {})
+    response = conn.getresponse()
+    raw = response.read()
+    try:
+        return response.status, json.loads(raw) if raw else {}
+    except ValueError:
+        return response.status, {"body": raw[:200].decode(errors="replace")}
+
+
+def say(*words):
+    print(" ".join(str(w) for w in words))
+    sys.exit(0)
+
+
+def problem(what, status, doc):
+    say("problem", f"{what} answered {status}: " + json.dumps(doc)[:400])
+
+
+status, proposed = call("POST", "/v2/changes", {
+    "base_generation": base,
+    "title": "test-container-boot: an apt package",
+    "rationale": "T12 6.2 item 11",
+    "operations": [{"op": "put", "domain": "andromeda", "path": "packages.toml",
+                    "mode": "0644", "content_b64": content}],
+})
+# The record comes as {"change": {...}} (the route wraps it).
+change = proposed.get("change", proposed) if isinstance(proposed, dict) else {}
+if status not in (200, 201) or change.get("state") not in ("awaiting_approval", "approved"):
+    problem("POST /v2/changes", status, proposed)
+change_id = change["id"]
+apply = f"/v2/changes/{change_id}/apply"
+status, answer = call("POST", apply, {"expected_digest": change["digest"]})
+details = answer.get("details") or {}
+if status == 503 and answer.get("error") == "apply_unavailable" and details.get("reason") == "not_wired":
+    say("no-package-step", details.get("part", "applier"))
+if change["state"] == "awaiting_approval":
+    if (status, answer.get("error")) != (422, "approval_required"):
+        problem(f"POST {apply} before the approval", status, answer)
+    status, listed = call("GET", "/v2/approvals")
+    if status == 404:
+        say("no-approvals-api")
+    if status != 200:
+        problem("GET /v2/approvals", status, listed)
+    item = change["decision"]["approval"]
+    status, shown = call("GET", f"/v2/approvals/{item}")
+    approval = shown.get("approval", shown) if isinstance(shown, dict) else {}
+    if status != 200 or "digest" not in approval:
+        problem(f"GET /v2/approvals/{item}", status, shown)
+    status, decided = call("POST", f"/v2/approvals/{item}/decide",
+                           {"decision": "approve", "digest": approval["digest"], "surface": "cli"})
+    if status != 200:
+        problem(f"POST /v2/approvals/{item}/decide", status, decided)
+    status, answer = call("POST", apply, {"expected_digest": change["digest"]})
+record = answer.get("change") or {}
+if status != 200 or record.get("state") != "applied":
+    problem(f"POST {apply}", status, answer)
+codes = [f["code"] for f in (record.get("validation") or {}).get("findings", [])]
+asked = "yes" if change["state"] == "awaiting_approval" else "no"
+say("applied", record["result"]["generation"], asked, ",".join(codes) or "-")
+'
+# installed <container>: dpkg has ${APT_PACKAGE} installed there.
+installed() {
+    [[ "$(docker exec "$1" dpkg-query -W -f '${Status}' "${APT_PACKAGE}" 2>/dev/null)" == "install ok installed" ]]
+}
+# replayed <container> <build id>: andromeda-init's report of this start
+# (packages-apply.json, T12 §4.12) names the image and installed the package.
+replayed() {
+    local report
+    report="$(docker exec "$1" cat "${run}/packages-apply.json")" \
+        || fail "andromeda-init wrote no ${run}/packages-apply.json in $1"
+    "${PYTHON}" - "${report}" "$2" "${APT_PACKAGE}" <<'PY' || fail "andromeda-init's report in $1 is not this start's install of ${APT_PACKAGE}" "${report}"
+import json, sys
+report = json.loads(sys.argv[1])
+sys.exit(not (report.get("build_id") == sys.argv[2] and sys.argv[3] in report.get("installed", [])
+              and not report.get("failed")))
+PY
+}
+build_id() { # <container>: image.json's build_id (T12 §4.6)
+    docker exec "$1" "${PYTHON_IN_IMAGE}" -c 'import json; print(json.load(open("/usr/lib/andromeda/image.json"))["build_id"])' \
+        || fail "cannot read the build id in $1"
+}
+readonly PYTHON_IN_IMAGE=/usr/bin/python3
+
+# apt_packages: item 11 once andromedad runs.
+apt_packages() {
+    local base manifest content verdict kind detail asked findings made image_id updated new_id b
+    if [[ "$(docker inspect --format '{{.State.Running}}' "${a}")" != true ]]; then
+        require "start ${a} for item 11" docker start "${a}" >/dev/null
+        wait_ready "${a}" "$(now)"
+    fi
+    current="${a}"
+    installed "${a}" && fail "${APT_PACKAGE} is installed before item 11's change: pick a package the image does not have"
+    base="$(in_container cat "${home}/generations/current")" || fail "cannot read ${home}/generations/current"
+    manifest=''
+    if in_container test -e "${home}/harness/packages.toml"; then
+        manifest="$(in_container cat "${home}/harness/packages.toml")" || fail "cannot read ${home}/harness/packages.toml"
+    fi
+    content="$("${PYTHON}" - "${manifest}" "${APT_PACKAGE}" <<'PY'
+import base64, sys, tomllib
+manifest, package = sys.argv[1], sys.argv[2]
+if any(entry.get("name") == package for entry in tomllib.loads(manifest or "").get("apt", [])):
+    sys.exit(f"packages.toml already lists {package}")
+text = (manifest.rstrip("\n") + "\n\n" if manifest.strip() else "schema = 1\n\n") + f'[[apt]]\nname = "{package}"\n'
+print(base64.b64encode(text.encode()).decode())
+PY
+    )" || fail "cannot make item 11's packages.toml" "${manifest}"
+    verdict="$(docker exec -i "${a}" "${PYTHON_IN_IMAGE}" - "${run}/andromedad.sock" "${base}" "${content}" <<<"${APT_CHANGE}")" \
+        || fail "item 11's change could not be made through the control socket" "${verdict:-}"
+    read -r kind detail asked findings <<<"${verdict}"
+    clear_hint() { printf 'If %s has landed, clear WAITING_%s in tests/images/test-container-boot.sh.' "$2" "$1"; }
+    case "${kind}" in
+        no-package-step)
+            waiting PACKAGE_STEP || fail "an apply of the package change answered 503 not_wired (${detail}): andromedad has no package step"
+            pending_item APT_PACKAGES "$(why PACKAGE_STEP "no-package-step:${detail}")"
+            ;;
+        no-approvals-api)
+            # The apply got past the package step's check, so it is there.
+            ! waiting PACKAGE_STEP || fail "the package step is there (the apply was refused only for want of an approval), yet WAITING_PACKAGE_STEP is set" \
+                "$(clear_hint PACKAGE_STEP "${WAITING_PACKAGE_STEP}")"
+            waiting APPROVALS || fail "/v2/approvals is not served, so the package change cannot be approved"
+            pending_item APT_PACKAGES "$(why APPROVALS no-approvals-api)"
+            ;;
+        applied)
+            ! waiting PACKAGE_STEP || fail "the package change applied, yet WAITING_PACKAGE_STEP is set" \
+                "$(clear_hint PACKAGE_STEP "${WAITING_PACKAGE_STEP}")"
+            # Approved by a person through /v2/approvals only when it asked one.
+            if [[ "${asked}" == yes ]] && waiting APPROVALS; then
+                fail "the package change was approved through /v2/approvals, yet WAITING_APPROVALS is set" \
+                    "$(clear_hint APPROVALS "${WAITING_APPROVALS}")"
+            fi
+            made="${detail}"
+            # Restart: the package is there afterwards, installed at the start
+            # when the change left it for the next one (package_next_start).
+            image_id="$(build_id "${a}")"
+            require "restart ${a} for item 11" docker restart "${a}" >/dev/null
+            ready_limit="${APT_READY_SECONDS}"
+            wait_ready "${a}" "$(now)"
+            installed "${a}" || fail "${APT_PACKAGE} is not installed after the restart (generation ${made})"
+            # An image of a different BUILD_ID on the same volumes: its root
+            # filesystem never had the package, so this start installed it.
+            updated="${prefix}-updated"
+            new_id="${image_id}-item11-$$"
+            image_track_image "${updated}"
+            require "build ${updated} (BUILD_ID ${new_id})" docker build --quiet --network none \
+                --build-arg "BASE=${image}" --build-arg "BUILD_ID=${new_id}" -t "${updated}" - >/dev/null <<'EOF'
+ARG BASE
+FROM ${BASE}
+ARG BUILD_ID
+RUN /usr/bin/python3 -c 'import json, sys; p = "/usr/lib/andromeda/image.json"; d = json.load(open(p)); d["build_id"] = sys.argv[1]; json.dump(d, open(p, "w"))' "${BUILD_ID}"
+LABEL io.andromeda.build-id="${BUILD_ID}"
+EOF
+            if [[ "$(docker run --rm --network none --entrypoint dpkg-query "${updated}" -W -f '${Status}' "${APT_PACKAGE}" 2>/dev/null)" == "install ok installed" ]]; then
+                fail "${updated} already has ${APT_PACKAGE}: the image change would prove nothing"
+            fi
+            require "stop ${a} for item 11" docker stop "${a}" >/dev/null
+            b="${prefix}-b"
+            run_image="${updated}"
+            start "${b}" -v "${prefix}-a-state:${home}" -v "${prefix}-a-ws:/workspace"
+            run_image=''
+            wait_ready "${b}" "$(now)"
+            ready_limit="${READY_SECONDS}"
+            [[ "$(build_id "${b}")" == "${new_id}" ]] || fail "${b} does not run the image of BUILD_ID ${new_id}"
+            installed "${b}" || fail "${APT_PACKAGE} is not installed after starting ${updated} on the same volumes"
+            replayed "${b}" "${new_id}"
+            docker rm --force "${b}" >/dev/null
+            ok APT_PACKAGES "package=${APT_PACKAGE} generation=${made} asked=${asked} findings=${findings}"
+            ;;
+        problem) fail "item 11's change failed: ${verdict#problem }" ;;
+        *) fail "item 11's change gave no verdict" "${verdict}" ;;
+    esac
+}
+if waiting DAEMON; then
+    pending_item APT_PACKAGES "$(why DAEMON no-andromedad)"
+else
+    apt_packages
+fi
 
 if ((${#pending[@]} > 0)); then
     # Never OK while anything is pending: the _PENDING lines say which and why.
