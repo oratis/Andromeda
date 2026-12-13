@@ -14,13 +14,16 @@
 //! - every string enum and every union tag list equals the Rust declaration,
 //!   guarded by an exhaustive `match`.
 //!
-//! `pattern` and `format` are read but not evaluated: this crate has no regex
-//! engine, and the tests add no dependency for one.
+//! `pattern` is evaluated (with the `regex` crate, a dev-dependency; the
+//! patterns here mean the same in it as in ECMA-262), and each identifier's
+//! pattern and length bounds are compared with its Rust decoder value by
+//! value (#322 review). `format` is an annotation: `date-time` is also a
+//! `pattern`.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use andromeda_core::{
     Action, AuditRecord, Budget, BudgetDimension, CallRequest, CapabilitySignature,
@@ -73,7 +76,7 @@ static SCHEMAS: LazyLock<Schemas> = LazyLock::new(|| {
 // A validator for the JSON Schema 2020-12 subset used in schemas/v2: type,
 // enum, const, properties, required, additionalProperties, items, minItems,
 // maxItems, uniqueItems, oneOf, anyOf, $ref (within a file or to a sibling
-// file), minimum, maximum, minLength and maxLength. Any other keyword panics,
+// file), minimum, maximum, minLength, maxLength and pattern. Any other keyword panics,
 // so a schema cannot rely on a rule these tests silently skip.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,9 +141,14 @@ impl Walk<'_> {
         };
         for (keyword, arg) in keywords {
             let failure = match keyword.as_str() {
-                // Annotations, and the unevaluated `pattern` and `format`.
-                "$schema" | "$id" | "$defs" | "title" | "description" | "format" | "pattern" => {
-                    None
+                // Annotations; `format` too (a `date-time` also has a `pattern`).
+                "$schema" | "$id" | "$defs" | "title" | "description" | "format" => None,
+                "pattern" => {
+                    let pattern = arg.as_str().expect("pattern is a string");
+                    instance
+                        .as_str()
+                        .filter(|text| !pattern_matches(pattern, text))
+                        .map(|_| format!("does not match {pattern:?}"))
                 }
                 "$ref" => {
                     let reference = arg.as_str().expect("$ref is a string");
@@ -245,6 +253,21 @@ impl Walk<'_> {
             }
         }
     }
+}
+
+// JSON Schema's `pattern`: unanchored, as ECMA-262 `test` is.
+fn pattern_matches(pattern: &str, text: &str) -> bool {
+    static COMPILED: LazyLock<Mutex<BTreeMap<String, regex::Regex>>> =
+        LazyLock::new(Mutex::default);
+    let mut compiled = COMPILED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    compiled
+        .entry(pattern.to_owned())
+        .or_insert_with(|| {
+            regex::Regex::new(pattern).unwrap_or_else(|e| panic!("pattern {pattern:?}: {e}"))
+        })
+        .is_match(text)
 }
 
 fn has_type(expected: &Value, instance: &Value) -> bool {
@@ -370,6 +393,7 @@ fn check_type<T: Serialize + DeserializeOwned>(reference: &str, examples: &[Valu
             errors.is_empty(),
             "{reference} differs from what Rust writes, {written}: {errors:?}"
         );
+        check_array_form::<T>(reference, &value);
         for document in [example, &written] {
             for pointer in objects(document) {
                 check_unknown_key::<T>(reference, document, &pointer, open);
@@ -377,6 +401,77 @@ fn check_type<T: Serialize + DeserializeOwned>(reference: &str, examples: &[Valu
             }
         }
     }
+}
+
+// Types whose derived decoders also take an object's values as a positional
+// array (`["install", ...]` for `{"kind": ..., ...}`): serde's visitors for
+// structs and internally tagged enums accept a sequence. Every schema says
+// `type: object`, so this is where the decoder is more lenient than the
+// schema (README, "What the schemas do not state"; #322 review). The list is
+// checked: a type that starts or stops taking arrays fails until it is
+// updated.
+const ARRAY_FORMS: &[&str] = &[
+    "Action",
+    "CapabilitySignature",
+    "ChangeClassification",
+    "EnvPolicy",
+    "ExecLimits",
+    "Grant",
+    "GrantSource",
+    "HostPattern",
+    "Resource",
+    "SandboxFeature",
+    "SessionOrigin",
+];
+
+// The root object's values in the order Rust writes them (struct fields as
+// declared, an internally tagged enum's tag first), which is the order those
+// visitors read a sequence in. `None` when the root is not an object.
+fn positional<T: Serialize>(value: &T) -> Option<Value> {
+    struct Ordered(Vec<Value>);
+    struct Entries;
+    impl<'de> serde::de::Visitor<'de> for Entries {
+        type Value = Ordered;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Ordered, A::Error> {
+            let mut values = Vec::new();
+            while let Some((_, value)) = map.next_entry::<String, Value>()? {
+                values.push(value);
+            }
+            Ok(Ordered(values))
+        }
+    }
+    impl<'de> serde::Deserialize<'de> for Ordered {
+        fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+            decoder.deserialize_map(Entries)
+        }
+    }
+    let text = serde_json::to_string(value).expect("the value serializes");
+    serde_json::from_str::<Ordered>(&text)
+        .ok()
+        .map(|ordered| Value::Array(ordered.0))
+}
+
+fn check_array_form<T: Serialize + DeserializeOwned>(reference: &str, value: &T) {
+    let Some(array) = positional(value) else {
+        return;
+    };
+    let name = std::any::type_name::<T>()
+        .rsplit("::")
+        .next()
+        .unwrap_or_default();
+    let by_serde = serde_json::from_value::<T>(array.clone()).is_ok();
+    assert!(
+        !SCHEMAS.accepts(reference, &array),
+        "{reference} accepts the array {array}"
+    );
+    assert_eq!(
+        by_serde,
+        ARRAY_FORMS.contains(&name),
+        "{name}: serde accepts {array}: {by_serde}; ARRAY_FORMS must list exactly the types that do"
+    );
 }
 
 // (serde accepts, schema accepts)
@@ -851,6 +946,8 @@ fn the_validator_rejects_what_each_keyword_forbids() {
             "nullable": {"type": ["integer", "null"]},
             "one": {"oneOf": [{"type": "integer"}, {"minimum": 0}]},
             "any": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "code": {"type": "string", "pattern": "^[a-z]{2}$"},
+            "line": {"type": "string", "pattern": "^[^\\r\\n\\u0085]*$"},
         },
         "$defs": {"flag": {"type": "boolean"}},
     }));
@@ -859,6 +956,7 @@ fn the_validator_rejects_what_each_keyword_forbids() {
     assert!(accepts(&json!({
         "id": u64::MAX, "name": "工工", "tag": "b", "fixed": [1], "list": [true, false],
         "small": 9, "map": {"k": "v"}, "nullable": null, "one": -1, "any": null,
+        "code": "ab", "line": "工 x",
     })));
     for bad in [
         json!([]),
@@ -882,6 +980,10 @@ fn the_validator_rejects_what_each_keyword_forbids() {
         json!({"id": 1, "one": 1}),
         json!({"id": 1, "one": -1.5}),
         json!({"id": 1, "any": 1}),
+        json!({"id": 1, "code": "abc"}),
+        json!({"id": 1, "code": "Ab"}),
+        json!({"id": 1, "line": "a\u{85}b"}),
+        json!({"id": 1, "line": "a\rb"}),
     ] {
         assert!(!accepts(&bad), "accepted {bad}");
     }
@@ -1186,6 +1288,96 @@ fn length_and_count_bounds_match_the_decoders() {
     ];
     let reference = "resource.schema.json#/$defs/package_operations";
     check_values::<PackageOperations>(reference, &json!(["install"]), "", &operations);
+}
+
+// The identifiers' patterns and length bounds, value by value against the
+// Rust decoders (`FromStr` through `try_from`; #322 review): at, inside and
+// just past each bound, and the characters each pattern allows or refuses.
+#[test]
+fn identifier_patterns_and_lengths_match_the_decoders() {
+    use andromeda_core::{ItemName, ProviderId, SecretName, SessionId};
+    let names = |limit: usize| {
+        let mut values = vec![
+            json!("a"),
+            json!("a".repeat(limit)),
+            json!("a".repeat(limit + 1)),
+            json!(format!("a{}", "9".repeat(limit - 1))),
+            json!(""),
+            json!("1a"),
+            json!("_a"),
+            json!("-a"),
+            json!("A"),
+            json!("aB"),
+            json!("a_b"),
+            json!("a-b"),
+            json!("a b"),
+            json!("a.b"),
+            json!("a\n"),
+            json!("é"),
+            json!("aé"),
+        ];
+        values.push(json!(format!("a{}", "_".repeat(limit))));
+        values
+    };
+    let common = |name: &str| format!("common.schema.json#/$defs/{name}");
+    check_values::<SecretName>(&common("secret_name"), &json!("a"), "", &names(64));
+    check_values::<ItemName>(&common("item_name"), &json!("a"), "", &names(64));
+    check_values::<ProviderId>(&common("provider_id"), &json!("a"), "", &names(32));
+
+    let uuids = [
+        json!(ID),
+        json!(ID.to_uppercase()),
+        json!(ID.replace('-', "")),
+        json!(format!("{{{ID}}}")),
+        json!(&ID[..35]),
+        json!(format!("{ID}0")),
+        json!("7979a783-3202-1c37-81e0-5504bb5f6049"),
+        json!("7979a783-3202-4c37-c1e0-5504bb5f6049"),
+        json!("7979a783-3202-4c37-71e0-5504bb5f6049"),
+        json!("00000000-0000-0000-0000-000000000000"),
+        json!("7979a783_3202_4c37_81e0_5504bb5f6049"),
+    ];
+    check_values::<SessionId>(&common("uuid_v4"), &json!(ID), "", &uuids);
+
+    let package = json!({"kind": "package_change", "manager": "apt", "operation": "install",
+        "packages": ["curl"]});
+    let packages = [
+        json!("a"),
+        json!("@org/a"),
+        json!("libstdc++6"),
+        json!("a.b_c-d"),
+        json!("A9"),
+        json!("a".repeat(128)),
+        json!("a".repeat(129)),
+        json!(""),
+        json!("-a"),
+        json!(".a"),
+        json!("+a"),
+        json!("/a"),
+        json!("a b"),
+        json!("a:b"),
+        json!("a*"),
+        json!("aé"),
+    ];
+    check_values::<Action>("action.schema.json", &package, "/packages/0", &packages);
+
+    let host = "resource.schema.json#/$defs/host_pattern";
+    let suffix = json!({"match": "suffix", "suffix": ".example.org"});
+    // At least two labels after the dot; label syntax beyond that is the
+    // decoder's alone (README, "What the schemas do not state").
+    let suffixes = [
+        json!(".a.b"),
+        json!(".EXAMPLE.org."),
+        json!(".abc"),
+        json!(".ab"),
+        json!("..ab"),
+        json!(".a..b"),
+        json!("."),
+        json!(""),
+        json!("abcd"),
+        json!("a.bc"),
+    ];
+    check_values::<HostPattern>(host, &suffix, "/suffix", &suffixes);
 }
 
 // Where the schema is deliberately stricter than the decoder: an authorize

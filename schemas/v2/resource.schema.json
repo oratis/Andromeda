@@ -169,7 +169,12 @@
           "required": ["match", "suffix"],
           "properties": {
             "match": { "const": "suffix" },
-            "suffix": { "type": "string", "minLength": 4, "pattern": "^\\." }
+            "suffix": {
+              "description": "A dot and at least two DNS labels. The decoder also checks label syntax, and lowercases and drops a trailing dot.",
+              "type": "string",
+              "minLength": 4,
+              "pattern": "^\\.[^.]+\\.[^.]"
+            }
           }
         }
       ]
