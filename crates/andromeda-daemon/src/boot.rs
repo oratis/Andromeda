@@ -1038,6 +1038,27 @@ impl ChangesStart<'_> {
 }
 
 /// The `/v2/approvals` routes (F04 §5).
+/// The T08-7 `/v2/changes` rows, by method and path (split out of
+/// `Booted::routes` as `approvals_route` is, to keep that one readable).
+fn change_route(
+    method: Option<axum::http::Method>,
+    path: &str,
+    state: &crate::change_routes::ChangesState,
+) -> Option<MethodRouter> {
+    use crate::change_routes::{apply, get_one, list, preview_one, submit, withdraw};
+    use axum::http::Method;
+    use axum::routing::post;
+    Some(match (method, path) {
+        (Some(m), "/v2/changes") if m == Method::POST => post(submit).with_state(state.clone()),
+        (Some(m), "/v2/changes") if m == Method::GET => get(list).with_state(state.clone()),
+        (_, "/v2/changes/{id}") => get(get_one).with_state(state.clone()),
+        (_, "/v2/changes/{id}/preview") => post(preview_one).with_state(state.clone()),
+        (_, "/v2/changes/{id}/withdraw") => post(withdraw).with_state(state.clone()),
+        (_, "/v2/changes/{id}/apply") => post(apply).with_state(state.clone()),
+        _ => return None,
+    })
+}
+
 fn approvals_route(
     path: &str,
     state: &crate::approvals_api::ApprovalsState,
@@ -2241,26 +2262,8 @@ impl Booted {
                         .with_state(Arc::clone(&self.emergency)),
                     (_, "/v2/resume") => axum::routing::post(crate::stop::resume)
                         .with_state(Arc::clone(&self.emergency)),
-                    (Some(m), "/v2/changes") if m == axum::http::Method::POST => {
-                        axum::routing::post(crate::change_routes::submit)
-                            .with_state(changes.clone())
-                    }
-                    (Some(m), "/v2/changes") if m == axum::http::Method::GET => {
-                        get(crate::change_routes::list).with_state(changes.clone())
-                    }
-                    (_, "/v2/changes/{id}") => {
-                        get(crate::change_routes::get_one).with_state(changes.clone())
-                    }
-                    (_, "/v2/changes/{id}/preview") => {
-                        axum::routing::post(crate::change_routes::preview_one)
-                            .with_state(changes.clone())
-                    }
-                    (_, "/v2/changes/{id}/withdraw") => {
-                        axum::routing::post(crate::change_routes::withdraw)
-                            .with_state(changes.clone())
-                    }
-                    (_, "/v2/changes/{id}/apply") => {
-                        axum::routing::post(crate::change_routes::apply).with_state(changes.clone())
+                    (method, path) if path.starts_with("/v2/changes") => {
+                        change_route(method, path, &changes)?
                     }
                     (_, "/v2/harness") => {
                         get(crate::harness_route::get).with_state(harness.clone())
