@@ -137,6 +137,11 @@ enum Command {
         #[command(subcommand)]
         command: cmd::approvals::ApprovalsCommand,
     },
+    /// Read the audit log: the newest records, or a filtered query.
+    Audit {
+        #[command(subcommand)]
+        command: cmd::audit::AuditCommand,
+    },
     /// Check andromedad, the posture, services, providers and this machine;
     /// the first stop when something is wrong.
     Doctor(cmd::doctor::DoctorArgs),
@@ -623,6 +628,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         #[cfg(feature = "console")]
         Command::Console => console::run(&context),
         Command::Resume => cmd::control::resume(&context),
+        Command::Audit { command } => cmd::audit::run(&context, &command),
         Command::Doctor(args) => cmd::doctor::run(&context, &args),
         Command::Rescue { command } => cmd::rescue::run(&context, command.as_ref()),
         Command::Exec(args) => cmd::exec::exec(&context, &args),

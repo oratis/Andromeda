@@ -43,6 +43,7 @@ dependencies = [
  "andromeda-daemon",
  "andromeda-env",
  "andromeda-harness",
+ "andromeda-lisa",
  "andromeda-mcp",
  "andromeda-policy",
  "andromeda-runtime",

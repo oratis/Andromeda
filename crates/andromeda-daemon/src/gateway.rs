@@ -40,7 +40,8 @@ use std::time::Duration;
 
 use andromeda_core::{Budget, Paths, Principal, SessionId, Usage};
 use andromeda_executor::egress::{
-    CredentialTable, Decision, EgressGrant, EgressPolicy, EgressProxy, Holder, Route, route,
+    CredentialKind, CredentialTable, Decision, EgressGrant, EgressPolicy, EgressProxy, Holder,
+    Route, route,
 };
 use andromeda_gateway::audit::{AuditEntry, AuditError, AuditFuture, AuditPipe, GatewayAudit};
 use andromeda_gateway::meter::{
@@ -54,7 +55,9 @@ use andromeda_gateway::upstream::{
 };
 use andromeda_gateway::{GatewayConfig, GatewayDeploy, SecretStore, TokenLabel, TokenStore};
 use andromeda_harness::manifest::harness::{BudgetWindow, HarnessToml};
-use andromeda_policy::{EgressDecision, RuleSet, decide_egress, denied_address};
+use andromeda_policy::{
+    EgressDecision, RuleSet, decide_egress, denied_address, generation_egress_hosts,
+};
 use andromeda_runtime::sessions::KernelContext;
 use andromeda_runtime::usage::{self, Reservation, Source};
 use andromeda_runtime::{AuditEvent, AuditLog, Durability, UsageStore};
@@ -425,24 +428,41 @@ impl RulesEgress {
     }
 }
 
-/// The rule a `Live` grant is refused by until step 7 brings what decides
-/// it (the generation's manifests, the posture, the live envelopes).
+/// The rule a `Live` grant of LISA's (`harness-*`) is refused by until its
+/// list is wired: the generation's manifest hosts and the live harness
+/// envelopes' approved `Network` grants (T06 §4.9.3; the egress wiring's
+/// second part).
 pub const LIVE_GRANT_PENDING: &str = "live_grant_pending";
 
 impl EgressPolicy for RulesEgress {
+    /// T06 §4.9.3's table: a snapshot (`Hosts`, `HostsOnPorts`) as issued;
+    /// `full` any host; `Live` decided now from the rules in force: an
+    /// operator's or the kernel's execution (`exec-*`) and a tool service
+    /// (`svc-*`) reach the current generation's `[[egress]]` entries that
+    /// need no confirmation (T02 `generation_egress_hosts`: nobody can
+    /// confirm a proxied connection). `deny_host` and the forbidden address
+    /// ranges come first in every case.
     fn decide(&self, holder: &Holder, host: &str, port: u16) -> Decision {
+        let rules = self.rules();
+        let live;
         let allowed = match &holder.grant {
             EgressGrant::Hosts(hosts) | EgressGrant::HostsOnPorts { hosts, .. } => {
                 Some(hosts.as_slice())
             }
             EgressGrant::Any => None,
-            EgressGrant::Live => {
-                return Decision::Deny {
-                    rule: LIVE_GRANT_PENDING.to_owned(),
-                };
-            }
+            EgressGrant::Live => match holder.kind {
+                CredentialKind::Exec | CredentialKind::Service => {
+                    live = generation_egress_hosts(&rules);
+                    Some(live.as_slice())
+                }
+                CredentialKind::Harness | CredentialKind::Apt => {
+                    return Decision::Deny {
+                        rule: LIVE_GRANT_PENDING.to_owned(),
+                    };
+                }
+            },
         };
-        match decide_egress(&self.rules(), allowed, host, port) {
+        match decide_egress(&rules, allowed, host, port) {
             EgressDecision::Allow { literal } => Decision::Allow { literal },
             EgressDecision::Deny { rule } => Decision::Deny { rule },
         }
