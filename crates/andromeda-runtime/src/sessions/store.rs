@@ -764,6 +764,51 @@ impl SessionDirs {
         id: SessionId,
         call: CallId,
     ) -> Result<Option<CallEntry>, SessionStoreError> {
+        let (events, end) = self.verified_events(id)?;
+        let mut state = None;
+        let mut trail = CallTrail::new(call);
+        each_line(&events, 0, end, |line, _| {
+            step(&mut state, &line)?;
+            if let Some(state) = &state {
+                trail.follow(state, &line)?;
+            }
+            Ok(true)
+        })
+        .map_err(|e| e.into_store(id, &events))?;
+        Ok(trail.into_entry())
+    }
+
+    /// `GET ?calls=n` past the window (T03 §4.7.2): the session's newest
+    /// `n` calls, newest first, as its state would hold them if its window
+    /// kept `n`: the log folded with that window, read and checked as
+    /// [`Self::find_call`] reads it.
+    ///
+    /// # Errors
+    /// As [`Self::find_call`].
+    pub fn find_newest(
+        &self,
+        id: SessionId,
+        n: usize,
+    ) -> Result<Vec<CallEntry>, SessionStoreError> {
+        let (events, end) = self.verified_events(id)?;
+        let mut state: Option<SessionState> = None;
+        each_line(&events, 0, end, |line, _| {
+            let first = state.is_none();
+            step(&mut state, &line)?;
+            if let (true, Some(state)) = (first, &mut state) {
+                state.keep_newest(n);
+            }
+            Ok(true)
+        })
+        .map_err(|e| e.into_store(id, &events))?;
+        Ok(state
+            .map(|s| s.recent.newest(n).cloned().collect())
+            .unwrap_or_default())
+    }
+
+    /// The log of `id` (in `open/`, else in `closed/`) and the end of its
+    /// chain, verified from genesis.
+    fn verified_events(&self, id: SessionId) -> Result<(PathBuf, u64), SessionStoreError> {
         let open = self.open_dir(id).join(EVENTS);
         let events = if exists(&open)? {
             open
@@ -775,17 +820,7 @@ impl SessionDirs {
         }
         let (head, _) = chain::verify(&events, &ChainStart::genesis(), valid_line)
             .map_err(|e| chain_fault(id, e))?;
-        let mut state = None;
-        let mut trail = CallTrail::new(call);
-        each_line(&events, 0, head.offset, |line, _| {
-            step(&mut state, &line)?;
-            if let Some(state) = &state {
-                trail.follow(state, &line)?;
-            }
-            Ok(true)
-        })
-        .map_err(|e| e.into_store(id, &events))?;
-        Ok(trail.into_entry())
+        Ok((events, head.offset))
     }
 
     /// The `client_ref` of a closed Web session (none for a subagent),

@@ -9,7 +9,7 @@ use crate::capability_signing::CapabilityKeyring;
 pub use crate::capability_signing::{CapabilitySignatureStatus as SignatureStatus, SignatureError};
 use crate::encoding::{canonical_json, hex};
 use crate::envelope::Envelope;
-use crate::{Capability, CapabilitySignature, Grant};
+use crate::{Capability, CapabilitySignature, Grant, SignatureHex};
 
 /// The domain is part of the signed message. Use a distinct domain per contract and version.
 pub trait Signable: Serialize {
@@ -108,7 +108,7 @@ pub(crate) fn sign_message(
 ) -> CapabilitySignature {
     CapabilitySignature {
         key_id,
-        sig: hex::encode(&key.sign(message).to_bytes()),
+        sig: SignatureHex::from_bytes(key.sign(message).to_bytes()),
     }
 }
 
@@ -132,7 +132,7 @@ pub(crate) fn verify_detached<T: Signable>(
             key_id: signature.key_id.clone(),
         };
     };
-    let signature_bytes = match hex::decode(&signature.sig) {
+    let signature_bytes = match signature.sig.decode() {
         Ok(bytes) => bytes,
         Err(error) => {
             return SignatureStatus::Malformed {

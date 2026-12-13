@@ -242,7 +242,7 @@ pub struct Grant {
     pub issued_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     pub confirmation: ConfirmationPolicy,
-    pub budget: Option<Budget>,
+    pub budget: Option<Box<Budget>>,           // 装箱：多数授权没有，信封每条省 120 B（T03-17）
     pub source: GrantSource,
     pub signature: CapabilitySignature,        // 必填：v2 里不存在未签名的授权
 }
@@ -596,6 +596,9 @@ pub fn sign<T: Signable>(key: &SigningKey, value: &T) -> Result<CapabilitySignat
 pub fn verify<T: Signable>(ring: &Keyring, value: &T, sig: &CapabilitySignature)
     -> SignatureStatus;
 ```
+
+`CapabilitySignature { key_id: String, sig: SignatureHex }`：`sig` 在线上与 `Display`、`Debug` 里都是收到的十六进制文本原样；签名产生的规范形式（128 个小写十六进制字符）
+在内存里存成 64 字节，其他文本原样存着，验签照旧判为格式错（T03-17：会话的信封每条授权一个签名）。
 
 - v1 的 [`canonical_signing_bytes`](../../../crates/andromeda-core/src/capability_signing.rs) 已使用固定域前缀 `b"andromeda-capability-v1\n"`（末字节为 LF）。前缀后直接拼接类型化 `Capability` 移除顶层 `signature` 后的规范 JSON 字节。签发和验签都保留该字节序列，历史签名继续可验。
 - 信任内核的签名密钥种子由 T04 在首次启动时生成并存入 `kernel/keys/`。本 crate 的签名接口使用调用方传入的密钥。

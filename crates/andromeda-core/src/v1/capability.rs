@@ -92,7 +92,115 @@ pub enum CapabilityResource {
 #[serde(deny_unknown_fields)]
 pub struct CapabilitySignature {
     pub key_id: String,
-    pub sig: String,
+    pub sig: SignatureHex,
+}
+
+/// [`CapabilitySignature::sig`]: hex text, on the wire and in `Display`
+/// and `Debug` exactly as received. Text in the form signing produces (128
+/// lowercase hex characters) is held as its 64 bytes, anything else as the
+/// text itself, so it still fails verification as it did. A session's
+/// envelope holds one per grant: bytes are 64 in place of a 128-byte heap
+/// string (T03-17).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct SignatureHex(SignatureRepr);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SignatureRepr {
+    Bytes([u8; 64]),
+    Text(String),
+}
+
+impl SignatureHex {
+    #[must_use]
+    pub fn from_bytes(bytes: [u8; 64]) -> Self {
+        Self(SignatureRepr::Bytes(bytes))
+    }
+
+    /// The bytes the text stands for, as
+    /// [`hex::decode`](crate::encoding::hex::decode) gives them.
+    ///
+    /// # Errors
+    /// The text is not hex.
+    pub fn decode(&self) -> Result<Vec<u8>, crate::encoding::hex::HexError> {
+        match &self.0 {
+            SignatureRepr::Bytes(bytes) => Ok(bytes.to_vec()),
+            SignatureRepr::Text(text) => crate::encoding::hex::decode(text),
+        }
+    }
+
+    fn write_hex<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        match &self.0 {
+            SignatureRepr::Bytes(bytes) => {
+                const DIGITS: &[u8; 16] = b"0123456789abcdef";
+                let mut text = [0_u8; 128];
+                for (i, byte) in bytes.iter().enumerate() {
+                    text[2 * i] = DIGITS[usize::from(byte >> 4)];
+                    text[2 * i + 1] = DIGITS[usize::from(byte & 0x0f)];
+                }
+                // Hex digits are ASCII.
+                f(std::str::from_utf8(&text).unwrap_or_default())
+            }
+            SignatureRepr::Text(text) => f(text),
+        }
+    }
+}
+
+impl From<String> for SignatureHex {
+    fn from(text: String) -> Self {
+        let canonical = text.len() == 128
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        match crate::encoding::hex::decode(&text) {
+            Ok(bytes) if canonical => match <[u8; 64]>::try_from(bytes) {
+                Ok(bytes) => Self::from_bytes(bytes),
+                Err(_) => Self(SignatureRepr::Text(text)),
+            },
+            _ => Self(SignatureRepr::Text(text)),
+        }
+    }
+}
+
+impl From<&str> for SignatureHex {
+    fn from(text: &str) -> Self {
+        Self::from(text.to_owned())
+    }
+}
+
+impl fmt::Display for SignatureHex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_hex(|text| f.write_str(text))
+    }
+}
+
+impl fmt::Debug for SignatureHex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_hex(|text| fmt::Debug::fmt(text, f))
+    }
+}
+
+impl PartialEq<str> for SignatureHex {
+    fn eq(&self, other: &str) -> bool {
+        self.write_hex(|text| text == other)
+    }
+}
+
+impl PartialEq<&str> for SignatureHex {
+    fn eq(&self, other: &&str) -> bool {
+        self == *other
+    }
+}
+
+impl Serialize for SignatureHex {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.write_hex(|text| serializer.serialize_str(text))
+    }
+}
+
+impl<'de> Deserialize<'de> for SignatureHex {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::from)
+    }
 }
 
 /// A scoped permission proposed by a plan and granted by host policy or a user.
@@ -236,6 +344,43 @@ impl IsolationLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// T03-17: a signature in the form signing produces is held as its 64
+    /// bytes; any other text is kept as it came. Either way it reads back,
+    /// prints, compares and decodes exactly as the text did.
+    #[test]
+    fn signature_hex_reads_back_exactly() {
+        let canonical = "ab".repeat(64);
+        let sig = SignatureHex::from(canonical.clone());
+        assert!(matches!(sig.0, SignatureRepr::Bytes(_)));
+        assert_eq!(sig, SignatureHex::from_bytes([0xab; 64]));
+        let others = [
+            "AB".repeat(64),
+            format!(" {canonical} "),
+            "ab".repeat(32),
+            "ab".repeat(65),
+            "not hex".to_owned(),
+            String::new(),
+        ];
+        for text in std::iter::once(&canonical).chain(&others) {
+            let sig: SignatureHex = serde_json::from_value(serde_json::json!(text)).unwrap();
+            if text != &canonical {
+                assert!(matches!(sig.0, SignatureRepr::Text(_)), "{text:?}");
+            }
+            assert_eq!(serde_json::to_value(&sig).unwrap(), serde_json::json!(text));
+            assert_eq!(sig.to_string(), *text);
+            assert_eq!(format!("{sig:?}"), format!("{text:?}"));
+            assert_eq!(sig, text.as_str());
+            assert_eq!(
+                sig.decode().ok(),
+                crate::encoding::hex::decode(text).ok(),
+                "{text:?}"
+            );
+        }
+        // Equal exactly when the texts are.
+        assert_ne!(SignatureHex::from("AB".repeat(64)), sig);
+        assert!(size_of::<CapabilitySignature>() <= 96);
+    }
 
     fn file_capability(root: &str, access: FileAccess) -> Capability {
         Capability {

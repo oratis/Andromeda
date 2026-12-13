@@ -356,8 +356,9 @@ mod tests {
         let mut capability = capability();
         key.sign_in_place(&mut capability, "issuer-2026").unwrap();
         let signature = capability.signature.clone().expect("signature");
-        assert_eq!(signature.sig.len(), 128);
-        assert!(signature.sig.bytes().all(|b| b.is_ascii_hexdigit()));
+        let text = signature.sig.to_string();
+        assert_eq!(text.len(), 128);
+        assert!(text.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_eq!(
             verify_capability_signature(&capability, &keyring_with("issuer-2026", &key)),
             CapabilitySignatureStatus::Verified {
@@ -468,7 +469,7 @@ mod tests {
         let mut capability = capability();
         capability.signature = Some(CapabilitySignature {
             key_id: "issuer-2026".to_owned(),
-            sig: "not-hex".to_owned(),
+            sig: "not-hex".into(),
         });
         assert!(matches!(
             verify_capability_signature(&capability, &keyring_with("issuer-2026", &signing_key())),
@@ -481,7 +482,7 @@ mod tests {
         let mut capability = capability();
         capability.signature = Some(CapabilitySignature {
             key_id: "issuer-2026".to_owned(),
-            sig: hex::encode(&[0u8; 32]),
+            sig: hex::encode(&[0u8; 32]).into(),
         });
         assert!(matches!(
             verify_capability_signature(&capability, &keyring_with("issuer-2026", &signing_key())),

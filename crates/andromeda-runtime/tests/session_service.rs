@@ -446,6 +446,9 @@ struct Volume {
     posture: &'static str,
     /// The free space the writer's probe needs to come back (0: any).
     probe_min_free: u64,
+    /// `Batched` records wait up to a second for a sync, in groups of up
+    /// to 4 096: for a test that writes tens of thousands of calls.
+    lazy_sync: bool,
 }
 
 impl Volume {
@@ -463,6 +466,7 @@ impl Volume {
             paths,
             posture: "disposable",
             probe_min_free: 0,
+            lazy_sync: false,
         }
     }
 
@@ -493,6 +497,11 @@ impl Volume {
         wcfg.probe_min_free_bytes = self.probe_min_free;
         wcfg.max_delay = Duration::from_millis(1);
         wcfg.probe_every = Duration::from_millis(20);
+        if self.lazy_sync {
+            wcfg.max_delay = Duration::from_secs(1);
+            wcfg.max_records = 4096;
+            wcfg.max_batch_bytes = 16 << 20;
+        }
         let writer = Writer::start(
             wcfg,
             vec![
@@ -6507,8 +6516,8 @@ async fn a_change_is_judged_through_the_proposing_session() {
     k.stop().await;
 }
 
-// The cold path (T03 §4.7.2, T03-12): calls older than the 1024 a session
-// keeps in memory are read from its log.
+// The cold path (T03 §4.7.2, T03-12): calls older than the window a
+// session keeps in memory (`RECENT_CALLS`, T03-17) are read from its log.
 
 /// `cargo test` with no network: allowed, an `Execute` the executor can run.
 fn run_tests_call() -> CallRequest {
@@ -6541,7 +6550,7 @@ async fn past_the_window(k: &Kernel) -> (SessionId, CallRequest, andromeda_core:
     fill(k, id, andromeda_runtime::sessions::RECENT_CALLS).await;
     let state = k.svc.state_in_memory(id).await.unwrap();
     assert!(state.recent.get(old.call).is_none());
-    assert!(state.recent.is_older(old.call));
+    assert!(state.recent.may_be_older(old.call));
     (id, old, decided)
 }
 
@@ -6552,7 +6561,7 @@ fn session_records(k: &Kernel, id: SessionId, kind: &str) -> usize {
         .count()
 }
 
-/// An outcome for a call 1025 calls back is found on disk and recorded
+/// An outcome for a call past the window is found on disk and recorded
 /// once: the same report again (also after a restart) gets the same
 /// answer without a second record, a different one is a conflict. The
 /// executor finds the call there too and may start it once.
@@ -6715,5 +6724,232 @@ async fn a_replay_past_the_window_returns_its_decision_without_charging() {
     );
     assert_eq!(k.view(id).await.calls_total, before.calls_total);
     assert_eq!(session_records(&k, id, "call"), records);
+    k.stop().await;
+}
+
+/// `(call, effect, audit_seq, outcome)` of each recent call a view shows.
+fn listed(
+    v: &andromeda_runtime::sessions::FullView,
+) -> Vec<(CallId, Effect, u64, Option<OutcomeStatus>)> {
+    v.recent_calls
+        .iter()
+        .map(|c| (c.call, c.effect, c.audit_seq, c.outcome))
+        .collect()
+}
+
+/// T03-17: `GET ?calls=n` reads calls past the window back exactly as a
+/// window that kept them all would show them: the newest `n` (at most
+/// 200), newest first, with their outcomes; from memory up to the window,
+/// from the log past it; open, after a restart, and closed.
+#[tokio::test]
+async fn get_reads_calls_past_the_window_back_exactly() {
+    use andromeda_runtime::sessions::RECENT_CALLS;
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let mut all = Vec::new();
+    for i in 0..250 {
+        let req = run_tests_call();
+        let d = k
+            .svc
+            .authorize(Principal::Harness, id, req.clone(), now())
+            .await
+            .unwrap();
+        let outcome = (i % 3 == 0).then_some(OutcomeStatus::Succeeded);
+        if let Some(status) = outcome {
+            k.svc
+                .record_outcome(Principal::Harness, id, report(req.call, status), now())
+                .await
+                .unwrap();
+        }
+        all.push((d.call, d.effect, d.audit_seq, outcome));
+    }
+    all.reverse();
+    let state = k.svc.state_in_memory(id).await.unwrap();
+    assert_eq!(state.recent.len(), RECENT_CALLS);
+    let check = |v: &andromeda_runtime::sessions::FullView, n: usize| {
+        let want = &all[..n.min(200)];
+        assert_eq!(listed(v), want, "calls={n}");
+    };
+    for n in [20, RECENT_CALLS, RECENT_CALLS + 1, 100, 200, 500] {
+        check(
+            &full(&k.svc.get(Principal::Operator, id, n).await.unwrap()),
+            n,
+        );
+    }
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    check(
+        &full(&k.svc.get(Principal::Operator, id, 200).await.unwrap()),
+        200,
+    );
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    for n in [20, 200] {
+        check(
+            &full(&k.svc.get(Principal::Operator, id, n).await.unwrap()),
+            n,
+        );
+    }
+    k.stop().await;
+}
+
+/// T03-17: an execution started and not reported stays in memory past the
+/// window (pinned), so it still keeps a subagent from its idle close until
+/// its own time limit, as with a window that kept every call.
+#[tokio::test]
+async fn an_execution_in_flight_past_the_window_still_holds_a_subagent() {
+    use andromeda_runtime::sessions::RECENT_CALLS;
+    let vol = Volume::new();
+    let cfg = SessionConfig {
+        subagent_idle_close_seconds: 30,
+        ..SessionConfig::default()
+    };
+    let k = vol.run(Issuer::new(7), cfg.clone()).await;
+    let parent = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(parent)).await.unwrap();
+    let call = CallId::new();
+    k.svc
+        .authorize(
+            Principal::Harness,
+            child,
+            request(call, json!([execute(&["test"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    let ExecLookup::Found(found) = k.svc.authorized_execute(child, call, now()).await.unwrap()
+    else {
+        panic!("the execution was not allowed");
+    };
+    assert!(
+        k.svc
+            .consume_execute(child, call, "exec-1".into(), now())
+            .await
+            .unwrap()
+    );
+    fill(&k, child, RECENT_CALLS + 8).await;
+    let state = k.svc.state_in_memory(child).await.unwrap();
+    assert!(state.recent.get(call).is_some(), "pinned past the window");
+    assert!(state.recent.older_count() > 0);
+    let limit = i64::from(found.constraints.limits.wall_seconds)
+        + andromeda_runtime::sessions::EXEC_OUTCOME_GRACE_SECONDS;
+    let during = now() + TimeDelta::seconds(limit - 1);
+    assert_eq!(k.svc.close_idle(during).await.unwrap(), vec![]);
+    // The same after a restart: the log folds back to it.
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), cfg).await;
+    assert_eq!(k.svc.close_idle(during).await.unwrap(), vec![]);
+    let after = now() + TimeDelta::seconds(limit + 1);
+    let closed = k.svc.close_idle(after).await.unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].session, child);
+    k.stop().await;
+}
+
+/// T03-17: the grants a session approval gave that a refused re-issue did
+/// not add stay owed past the window (pinned), and the first call after
+/// the issuer accepts again adds them.
+#[tokio::test]
+async fn grants_owed_past_the_window_are_still_added() {
+    use andromeda_runtime::sessions::RECENT_CALLS;
+    let vol = Volume::new();
+    let issuer = Issuer::new(7);
+    let k = vol.run(Arc::clone(&issuer), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    issuer
+        .refuse_reissue
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    approve_for_session(&k, id, CallId::new(), "api.example.com").await;
+    fill(&k, id, RECENT_CALLS + 8).await;
+    assert!(
+        k.svc
+            .state_in_memory(id)
+            .await
+            .unwrap()
+            .recent
+            .older_count()
+            > 0
+    );
+    assert_eq!(person_grants(&k.view(id).await), 0);
+    issuer
+        .refuse_reissue
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    fill(&k, id, 1).await;
+    assert_eq!(person_grants(&k.view(id).await), 1);
+    k.stop().await;
+}
+
+/// T03-17, release blocker 13: at the T02 worst case, `uses = 20000` (the
+/// factory templates' largest), with the filter of calls that left the
+/// window at its bound, a call that left it 20 000 calls ago is found
+/// (asked again it gets its own decision; its outcome is recorded) and an
+/// ID the session never had stays unknown, even one the filter holds (a
+/// false positive, which the log turns down).
+#[tokio::test]
+async fn at_the_uses_budget_an_old_call_is_found_and_a_stranger_stays_unknown() {
+    use andromeda_runtime::sessions::{OLDER_CAPACITY, RECENT_CALLS};
+    let vol = Volume {
+        lazy_sync: true,
+        ..Volume::new()
+    };
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    assert_eq!(k.view(id).await.budget.uses, Some(OLDER_CAPACITY));
+    let first = run_tests_call();
+    let decided = k
+        .svc
+        .authorize(Principal::Harness, id, first.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(decided.effect, Effect::Allow, "{:?}", decided.reasons);
+    // Every call is recorded, the ones past the budget refused.
+    for _ in 1..usize::try_from(OLDER_CAPACITY).unwrap() + RECENT_CALLS {
+        k.svc
+            .authorize(Principal::Harness, id, run_tests_call(), now())
+            .await
+            .unwrap();
+    }
+    let state = k.svc.state_in_memory(id).await.unwrap();
+    assert_eq!(state.recent.older_count(), OLDER_CAPACITY);
+    assert!(state.recent.get(first.call).is_none());
+    // Found: its own decision, and an outcome for it is recorded.
+    let again = k
+        .svc
+        .authorize(Principal::Harness, id, first.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(again, decided);
+    let ack = k
+        .svc
+        .record_outcome(
+            Principal::Harness,
+            id,
+            report(first.call, OutcomeStatus::Succeeded),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert!(ack.recorded && ack.authorized, "{ack:?}");
+    // Unknown: a new ID, and one the filter holds though it was never issued.
+    let held = std::iter::repeat_with(CallId::new)
+        .take(1_000_000)
+        .find(|c| state.recent.may_be_older(*c) && state.recent.get(*c).is_none())
+        .expect("a false positive within a million IDs");
+    for stranger in [CallId::new(), held] {
+        assert!(matches!(
+            k.svc
+                .record_outcome(
+                    Principal::Harness,
+                    id,
+                    report(stranger, OutcomeStatus::Succeeded),
+                    now()
+                )
+                .await,
+            Err(SessionError::CallNotFound(c)) if c == stranger
+        ));
+    }
     k.stop().await;
 }
