@@ -166,6 +166,10 @@ pub struct Booted {
     /// start that returns; an `Option` so routes can be built in tests
     /// before it.
     pub session_service: Option<SessionService>,
+    /// The origin check of a decision (F04 §6.2.2):
+    /// [`crate::origin::agent_surface`]. Tests, whose requests carry no
+    /// peer PID, replace it.
+    pub origin_check: crate::approvals_api::OriginCheck,
     /// T08-7: the change service and what `/v2/changes` needs.
     pub changes: crate::change_routes::ChangesState,
     /// The applier `/v2/changes/{id}/apply` uses: not wired until the
@@ -522,6 +526,7 @@ async fn boot_locked(
         secrets: &secrets,
         kernel_values: &model_gateway.kernel_values,
         context: &context,
+        stopped: &stopped,
     };
     let (approvals, context, session_service) =
         stopping_on_failure(&storage, sessions.start(now).await).await?;
@@ -634,6 +639,7 @@ async fn boot_locked(
         approvals,
         context,
         session_service: Some(session_service),
+        origin_check: crate::origin::agent_surface,
         changes,
         applier,
         started_at: now,
@@ -799,6 +805,8 @@ struct SessionsStart<'a> {
     /// `lisa_web_token`, kept outside the store, scanned all the same.
     kernel_values: &'a Arc<crate::gateway::KernelValues>,
     context: &'a Arc<crate::kernel::BootContext>,
+    /// The emergency stop's flag, which the approval broker reads itself.
+    stopped: &'a Arc<AtomicBool>,
 }
 
 /// A part of the session service that cannot be started. Started at the
@@ -835,6 +843,7 @@ impl SessionsStart<'_> {
             self.paths.approvals_dir(),
             usize::try_from(c.limits.max_pending_approvals).unwrap_or(usize::MAX),
         )
+        .with_stop_flag(Arc::clone(self.stopped))
         .with_call_ttl_seconds(c.approvals.call_ttl_seconds)
         .map_err(|e| fail("the approval broker", e))?;
         let audit: Arc<dyn ApprovalAudit> = Arc::new(self.storage.audit.clone());
@@ -963,6 +972,21 @@ impl ChangesStart<'_> {
             staging: Arc::default(),
         })
     }
+}
+
+/// The `/v2/approvals` routes (F04 §5).
+fn approvals_route(
+    path: &str,
+    state: &crate::approvals_api::ApprovalsState,
+) -> Option<MethodRouter> {
+    use crate::approvals_api::{cancel, decide, list};
+    Some(match path {
+        "/v2/approvals" => get(list).with_state(state.clone()),
+        "/v2/approvals/{id}" => get(crate::approvals_api::get).with_state(state.clone()),
+        "/v2/approvals/{id}/decide" => axum::routing::post(decide).with_state(state.clone()),
+        "/v2/approvals/{id}/cancel" => axum::routing::post(cancel).with_state(state.clone()),
+        _ => return None,
+    })
 }
 
 /// Best effort: `logs/startup-failure.json` (F07 §3.5).
@@ -2060,6 +2084,30 @@ impl Booted {
     }
 
     /// Each served row with its handler.
+    /// What `/v2/approvals` needs (F04 §5).
+    fn approvals_state(&self) -> crate::approvals_api::ApprovalsState {
+        crate::approvals_api::ApprovalsState {
+            broker: self.approvals.clone(),
+            owns: {
+                let sessions = self.session_service.clone();
+                Arc::new(move |id| sessions.as_ref().is_some_and(|s| s.harness_owns(id)))
+            },
+            stopped: Arc::clone(&self.stopped),
+            agents: vec![self.accounts.harness, self.accounts.tool],
+            // Check 2's base, from step 7's link at each decision (the
+            // connection current then), never copied here once: the link
+            // reconnects, and a new handshake may report another base
+            // (#287 re-review). Only a delegated helper's base counts.
+            cgroup_base: {
+                let helper = self.helper.clone();
+                Arc::new(move || {
+                    crate::approvals_api::delegated_cgroup_base(helper.handshake().as_deref())
+                })
+            },
+            origin: self.origin_check,
+        }
+    }
+
     fn routes(&self) -> Vec<(&'static endpoints::Endpoint, MethodRouter)> {
         let health_state = HealthState {
             started_at: self.started_at,
@@ -2090,6 +2138,7 @@ impl Booted {
         let exec = crate::exec::ExecState {
             exec: self.exec.clone(),
         };
+        let approvals = self.approvals_state();
         let changes = self.changes.clone();
         ENDPOINTS
             .iter()
@@ -2112,6 +2161,9 @@ impl Booted {
                         .find(|(p, _)| *p == path)
                         .map(|(_, r)| r.clone())?,
                     (_, "/v2/secrets") => get(crate::secrets::list).with_state(secrets.clone()),
+                    (_, path) if path.starts_with("/v2/approvals") => {
+                        approvals_route(path, &approvals)?
+                    }
                     (_, "/v2/audit") => get(crate::audit_api::query).with_state(audit.clone()),
                     (_, "/v2/audit/export") => {
                         axum::routing::post(crate::audit_api::export).with_state(audit.clone())
