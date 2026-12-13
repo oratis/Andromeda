@@ -32,6 +32,7 @@ pub mod kernel;
 pub mod listen;
 #[cfg(unix)]
 pub mod origin;
+pub mod packages;
 #[cfg(unix)]
 pub mod peer;
 pub mod posture;

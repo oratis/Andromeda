@@ -209,6 +209,32 @@ async fn services_are_checked_as_the_supervisor_reads_them() {
     k.booted.stop("test").await;
 }
 
+/// The egress proxy runs with the gateway (#400), and V11 reads the same
+/// fact as the package step (`executor::egress_proxy`): an npm install is
+/// no longer refused at proposal for the proxy (#380 review; coordinator
+/// 2026-12-13). Whether the host has npm is the host's: a refusal, if
+/// any, is for that, never for the proxy. V11's own tests cover the state
+/// without it (refused, the removal still accepted).
+#[tokio::test]
+async fn an_online_install_is_not_refused_for_the_proxy_once_it_runs() {
+    let k = kernel!();
+    let exec = k.booted.executor.as_ref().expect("the executor is open");
+    assert!(andromeda_daemon::executor::egress_proxy(exec));
+    let npm = "schema = 1\n[[npm]]\nname = \"left-pad\"\nversion = \"1.3.0\"\n";
+    let (status, body) = k
+        .submit(k.operator(), &k.body(None, &[put("packages.toml", npm)]))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let findings = body["change"]["validation"]["findings"].as_array().unwrap();
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["message"].as_str().unwrap_or("").contains("egress proxy")),
+        "{body}"
+    );
+    k.booted.stop("test").await;
+}
+
 /// T08 §4.5: the harness names one of its own open sessions. Another ID
 /// (unknown), a closed session, or none is refused before anything is
 /// staged or recorded; an operator names none.
@@ -1152,6 +1178,55 @@ async fn a_change_cut_short_before_the_switch_is_not_activated() {
         }]
     );
     assert_eq!(rec.state, ChangeState::Approved);
+}
+
+/// Release item 35: a client holding only what is served computes the
+/// digest an approval binds to. `GET /v2/changes/{id}` and the change
+/// item's details (`GET /v2/approvals/{id}`), read as
+/// `andromeda_harness::change::DigestInput` (every other field ignored),
+/// give the served digest, which is the item's.
+#[tokio::test]
+async fn the_digest_is_computed_from_what_is_served() {
+    let k = kernel!();
+    let session = k.session().await;
+    let (_, submitted) = k
+        .submit(
+            k.harness(),
+            &k.body(Some(session), &[put(SERVICE, WEB), put(SCHEDULE, BEAT)]),
+        )
+        .await;
+    let id = submitted["change"]["id"].as_str().unwrap().to_owned();
+    let (status, served) = call(
+        &k.router,
+        k.operator(),
+        "GET",
+        &format!("/v2/changes/{id}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{served}");
+    let change = &served["change"];
+    let digest = |v: &Value| {
+        serde_json::from_value::<andromeda_harness::change::DigestInput>(v.clone())
+            .unwrap()
+            .digest()
+            .to_string()
+    };
+    assert_eq!(digest(change), change["digest"].as_str().unwrap());
+    let approval = change["decision"]["approval"].as_str().unwrap();
+    let (status, item) = call(
+        &k.router,
+        k.operator(),
+        "GET",
+        &format!("/v2/approvals/{approval}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{item}");
+    let item = &item["approval"];
+    assert_eq!(digest(&item["details"]), change["digest"].as_str().unwrap());
+    assert_eq!(item["digest"], change["digest"]);
+    k.booted.stop("test").await;
 }
 
 /// A kernel whose operator decides here (the calls carry no PID for the
