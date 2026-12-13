@@ -781,7 +781,8 @@ arm64 的验收在 M5 之前只在夜间与手动触发时运行（成本）；M
 - `plan` 列出门与架构：拉取请求与 main 只跑 amd64，夜间跑两个架构，手动触发按输入；手动触发可以点名一个门，未强制的也行，用来试跑。
 - `image` 按架构在原生 runner 上构建 cli 镜像（与 `images.yml` 同一个 `build.sh`，只读 registry 缓存），`docker save` 后经 zstd 压缩作为制品。
 - `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传。现在没有已强制的门，`plan` 列出空表，后两个 job 跳过；手动触发点名 `G-S1/agent` 可以试跑。
-- 还没有：`footprint`（G-A1、G-A2）与 `injection`（G-S3）随各自的门接上；测试 crate 的构建等第一个用到模拟上游的门；`workflow_call` 随 T17-14、T17-15。
+- `footprint`（T17-8，G-A1、G-A2）：按门 × 架构，一个 runner 只跑一个门。`plan` 列出已强制的足迹门，手动触发可点名其中一个（未强制的也行）。它构建采样器，载入镜像，经 `run.sh` 跑 [`run-footprint.sh`](../../../tests/footprint/run-footprint.sh)：不带参数时是门模式，G-A1 以 root 跑 `measure-daemon.py`（出货的 cli 镜像、v2 内核、LISA 就绪、窗口内进程不变），对照 `[idle.cli]`（02 §10 目标值；`[idle.cli.watch]` 只警告），读数写进报告字段（[`gate-fields.py`](../../../tests/footprint/gate-fields.py)）；G-A2 的两部分是具名的待定跳过（克隆测试等 #414 与 #419，无头浏览器是 M3、gui 镜像）。带参数时仍是 M0 的 `measure-lisa`。G-A1 先手动触发跑通两个架构再置强制。
+- 还没有：`injection`（G-S3）随它的门接上；测试 crate 的构建等第一个用到模拟上游的门；`workflow_call` 随 T17-14、T17-15。
 
 #### 4.8.4 `providers-live.yml`
 
