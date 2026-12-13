@@ -1144,6 +1144,9 @@ pub struct GatewayPorts {
     secrets: Arc<SecretStore>,
     lisa: Arc<LisaTokens>,
     prober: Prober,
+    /// The kernel context, whose model routes a reload replaces (#383
+    /// review): new sessions are granted what the gateway now serves.
+    context: Arc<crate::kernel::BootContext>,
 }
 
 impl std::fmt::Debug for GatewayPorts {
@@ -1187,6 +1190,7 @@ impl GatewayPorts {
             tracing::warn!(?finding, "model routes");
         }
         let budgets = generation_budgets(paths)?;
+        let model_routes = models.model_routes();
         let started = self
             .lisa
             .started
@@ -1201,16 +1205,21 @@ impl GatewayPorts {
             models,
             budgets,
         );
+        self.context.set_model_routes(model_routes);
         Ok(started.is_some() && outcome.lisa_env_changed)
     }
 
-    /// Whether `model.route` has something to probe: the default (`chat`)
-    /// route's provider needs no key, or its key is stored (T08 §4.8).
+    /// Whether `model.route` is planned (T08 §4.8): the default (`chat`)
+    /// route's provider needs no key, or its key is stored; and when there
+    /// is no default route, so that the check fails saying so.
     #[must_use]
     pub fn route_key_stored(&self) -> bool {
         let models = self.gateway.models();
+        // No default route: `model.route` is still planned, and fails with
+        // its message rather than being dropped, so a change that removes
+        // `chat` does not verify hollow (#383 review, ADR 0007).
         let Some(route) = models.routes().strong() else {
-            return false;
+            return true;
         };
         models
             .providers()
@@ -1400,6 +1409,7 @@ impl ModelGateway {
             secrets: Arc::clone(step.secrets),
             lisa: Arc::clone(&lisa),
             prober: Prober::new(Arc::clone(&metering), Arc::clone(step.secrets)),
+            context: Arc::clone(step.context),
         });
         Ok(Self {
             gateway,
