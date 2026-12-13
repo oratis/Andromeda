@@ -682,6 +682,21 @@ andromedad 未运行，已取得状态卷锁。
 已写入 /backup/andromeda-2026-12-03.tar，sha256 4be1…9c
 ```
 
+**现状（T10-18，Track A）**：[`cmd/state.rs`](../../../crates/andromeda-cli/src/cmd/state.rs) 在 [`andromeda-state`](../../../crates/andromeda-state/src/lib.rs) 之上，归档层是自己的严格 pax（[`andromeda-pax`](../../../crates/andromeda-pax/src/lib.rs)，不引入 `tar`）。
+- 命令：`state export <PATH|-> [--include sessions] [--include workspace] [--no-audit] [--without-audit]`、`state import <PATH|-> [--without-audit]`。
+  导出写到 PATH 旁的新文件再改名到位，失败时删掉，从不覆盖已有文件，不写到状态卷上；`-` 时导出包写到 stdout、摘要写到 stderr，不能与 `--json` 同用。
+  导入要求输入 `import` 确认（`--yes` 跳过）；没有终端或导出包来自 stdin、又没有 `--yes` 时以 6 拒绝；拒绝或取消都删掉暂存副本。
+- 内容、校验与导入规则见 [F07 §5.3](./F07-recovery-update.md)：导出按描述符读、从不跟随链接；`state.exported` 与 `state.imported` 先写（`--without-audit` 时改写到 `logs/rescue.log`）；
+  导入全程持有 `kernel/.lock`，暂存、全部校验通过后才追加审计、按 journal 到位，中途中断时重跑完成或撤销，暂存期间守护进程以 `import_pending` 拒绝启动；导入的当前代际置“待复核”。
+- **密钥**：v0.2 永不导出 `kernel/secrets/`、`kernel/keys/`，也永不导出 LISA 的凭据与配对文件（T11 §4.12.1 的清单，`lisa/` 与每个 `users/*/` 下，没有包含它们的选项），
+  `EXPORT.json` 只记密钥名，输出按类给略去的个数、不列路径。代际内容原样导出，`channels.json`、`mcp.json` 里的字面密钥靠变更流程的密钥扫描（T08 校验，启发式）挡在仓外。
+  `--include workspace` 时输出提醒：工作区原样导出，里面可能有任何东西，包括凭据。
+- 输出：每行出自消息目录（中英两份，golden 锁定），来自卷或导出包的文本先净化；`--json` 时 stdout 只有一个对象，与人读的形式同一份回答。
+- 退出码：0；1 运行或读写失败、确认被拒；2 用法（`-` 与 `--json` 同用、输出在状态卷上）；4 不是 root；6 拒绝（锁被持有并给出 PID、目标卷有历史、导入或迁移未完成、需要确认而没有终端、输出已存在）；
+  7 找不到（导出包不存在、从未启动过的卷没有可导出的）；8 校验未通过（导出包被改、版本、格式或 schema 更新）。
+- 测试：`andromeda-state` 的 `tests/state.rs`（往返、凭据、每种篡改、版本、有历史的目标、出厂与从未启动的目标、中断后重跑，每个拒绝都做过变异检查），
+  `andromeda-cli` 的 `tests/state.rs`（经二进制的往返、`--json`、各退出码、无终端时的确认），`andromeda-pax` 的单元测试（每种拒绝一个）与 `tests/fuzz_smoke.rs`，以及 `fuzz/` 下的 cargo-fuzz 目标与种子语料。
+
 #### 4.6.10 `task` 与被移除的命令
 
 `task` 的六条子命令（`create-inspection`、`list`、`show`、`evaluate`、`record-outcome`、`transition`）原样保留，
@@ -1234,7 +1249,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | T10-15 | console 框架：事件循环、轮询线程、顶栏、待确认列表与两种详情 | T10-12 | M2 | 5 人日 |
 | T10-16 | console 其余各屏与 `--viewer` 模式。现状：方案 A 下 `--viewer` 属 v0.3（图形桌面的面板），其余各屏在 v0.2.0 | T10-15、T04-13 | M2（`--viewer` 在 M3） | 4 人日 |
 | T10-17 | rescue：模式判定、直接模式各步骤、在线模式 | T03 与 T08 的离线接口、F07 | M2 | 5 人日 |
-| T10-18 | `state export|import` | T03、F07 | M2 | 3 人日 |
+| T10-18 | `state export|import`（已做，Track A：§4.6.9 现状） | T03、F07 | M2 | 3 人日 |
 | T10-19 | `completions` 与镜像安装钩子。现状见 §4.6.11 | T12 | M2 | 1 人日 |
 | T10-20（cli 部分） | G-F2 核对测试的 cli 部分：§6 的那条测试，只跑 Linux、只用 `cli` profile。现状：方案 A 下留在 v0.2.0（协调者，2026-12-06）：F03-A15（M2）靠它检查。落地时把 `tests/acceptance/gates.toml` 里 G-F2 的 cli 部分单独列出（里程碑 M2），图形界面部分留在 M3 | 全部命令 | M2 | 1 人日 |
 | T10-20（viewer 部分） | G-F2 的图形界面与 console `--viewer` 部分（F08-A8、F08-A15）。现状：方案 A 下属 v0.3，不在 v0.2.0 | T10-16 的 `--viewer`、T13、T14 | M3 | 含在 T10-16 与 F08 的验收里 |
@@ -1269,4 +1284,4 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | 3 | 00 §4.3 增加状态卷在线导出的端点，或明确“导出只能离线” | 目前没有任何端点能让运行中的系统产生一致的快照 | 离线导出（§4.6.9） |
 | 4 | 00 §3.3 的 `kernel/` 清单补上 `.lock`（T04 已使用）并写明“持有它即代表守护进程在运行” | rescue 直接模式以它为依据 | 按 T04 §4.3 第 3 步 |
 | 5 | 00 §1.3 `andromeda` 一行补充：`state`、`rescue` 的直接模式需要 root | 运行身份一栏现在只写“调用者身份” | — |
-| 6 | 00 §8 允许 CLI 新增三个依赖：`ratatui`、`crossterm`、`clap_complete`（以及 `state` 用的 `tar`） | 现在的表述只约束了 HTTP 客户端，没有说 TUI | 提案，见 §4.7 |
+| 6 | 00 §8 允许 CLI 新增三个依赖：`ratatui`、`crossterm`、`clap_complete` | 现在的表述只约束了 HTTP 客户端，没有说 TUI | 提案，见 §4.7。`state` 不再需要 `tar`：归档层是自己的 `andromeda-pax`（T10-18） |

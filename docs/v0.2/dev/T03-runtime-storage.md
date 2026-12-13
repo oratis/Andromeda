@@ -121,6 +121,7 @@ pub fn restore_backup(paths: &Paths, target: u32, now: DateTime<Utc>) -> Result<
 | journal 为 `commit`、`from == VERSION` 而 `to > CURRENT` | 拒绝启动（`CommitUnfinished`，`migration_failed`）：卷的一部分可能已是新格式，本版本不认识那一级迁移。只有开始它的版本能完成它，或用 `rescue restore-backup` 撤销。v0.2.0 是以后每个版本的“旧镜像”，所以从现在起就必须这样 |
 | `VERSION < CURRENT` | 按 `MIGRATIONS` 逐级执行。每级：写 journal `{from,to,phase:"prepare"}` → 清空 `work/<to>/` → `prepare` → 写清单 → journal 改 `commit` → 提交 → 清单记 `committed_at` → 原子写 `VERSION = to` → journal 改 `done_pending_audit`。上一次未补审计的级数并入本次的 journal，审计一次写全 |
 | `VERSION > CURRENT` | 拒绝启动（`VersionTooNew`），卷内不改任何文件：不支持降级镜像。7 天内可用 `rescue restore-backup` 撤销迁移，之后用升级前的 `state export`（F07 §3.6） |
+| `$ANDROMEDA_HOME/.import-*` 存在 | 拒绝启动（`ImportPending`，`import_pending`）：`state import` 的暂存目录与 journal 还在，导入进行中、被中断或刚完成未清理；只有重跑 `state import` 能完成或撤销它（T10-18，`volume::import_pending`，先于读 `VERSION` 检查） |
 | 崩溃恢复 | journal 为 `prepare`：清空 `work/<to>/` 重做；为 `commit`：重跑提交（幂等）；为 `commit` 而 `VERSION` 已是 `to`：提交已完成，只补 journal。`VERSION` 只在提交成功后才改，所以它永远是“旧值或新值” |
 | 撤销进行中 | journal 为 `undo`：拒绝启动（`migration_failed`），提示重跑 `rescue restore-backup` |
 | journal 的阶段本版本不认识 | 拒绝启动（`JournalUnknown`，`migration_failed`）。journal 与清单都宽松读取（忽略未知字段），格式由 golden 测试冻结，供旧版本的 `rescue` 读新版本写下的记录 |
@@ -462,6 +463,8 @@ pub struct SessionState {
   `between(from, to)`、`session`、`grant`、`day`（`DayTotals`：总计、未归属、按服务商/模型、按来源、按来源类型、按小时的桶）。
 - 启动：载入快照（其中未结算的预留重新计入会话与授权），删掉快照已覆盖的残留文件（`compaction_leftovers`），校验全部保留的日文件（只有最后一个文件可以有撕裂尾并被修复），重放出合计。
   `recover()` 只结算启动时就未结算的预留（按预留量写 `"by":"recovery"`），不碰此后发出的票据。
+- 只读校验（T10-18）：`verify_ledger(dir)` 做 `open_ledger` 的全部检查（快照、跨日的链、只有最后一个文件可以有撕裂尾、以本版本的类型重放全部记录）而不修复、不删文件，
+  给出每个日文件已验证的长度；`state export` 只带到这个长度（撕裂的半条不带，已折进快照的日文件不带），`state import` 用它校验暂存的账本且不接受撕裂尾。
 - 折叠：`compact(now, raw_retain_days, aggregate_retain_days)` 要求 `raw_retain_days ≥ 2` 且聚合保留期不短于原始保留期；把早于原始保留期、早于当前文件的日文件按上述规则折进 `aggregates.json`，
   先原子替换快照，再逐个删文件并同步目录。会话与授权合计只由原始文件重建：会话存续 ≤ 24 小时，远小于原始保留期。`compact` 是阻塞 I/O，`maintain`（T03-8）在阻塞池里调用。
 - 子会话划拨（Q14 (b)）：`allocate_if(parts, now, check) -> Option<Vec<String>>`（全部或全无）、`release(id, actual, by, now)`、`allocations()`；

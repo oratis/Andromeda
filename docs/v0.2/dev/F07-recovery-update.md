@@ -115,6 +115,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 3 | `kernel_permissions` | 65 | `/var/lib/andromeda/kernel/secrets/anthropic_api_key is mode 0644, must be 0600 or stricter (and 2 more)` | 同上 |
 | 4 | `volume_version_invalid` | 65 | `/var/lib/andromeda/VERSION is not a single integer` | `rescue status` 后人工判断 |
 | 4 | `volume_unversioned` | 65 | `/var/lib/andromeda/VERSION is missing but kernel/ is not empty; refusing to guess the schema` | 同上（T03 `MigrationError::Unversioned`） |
+| 4 | `import_pending` | 65 | ``/var/lib/andromeda/.import-5e0c… holds an import in progress or interrupted; run `andromeda state import` again to finish or roll it back`` | 以 root 停机重跑 `state import`（T10-18：完成或撤销那次导入） |
 | 4 | `volume_too_new` | 65 | `state volume schema 2 is newer than this andromedad supports (up to 1); refusing to start so the volume is not damaged` | 换回较新的镜像，或运行手册 D |
 | 4 | `insufficient_space` | 65 | `migration 1→2 needs 2 × 412 MiB free; 310 MiB available` | 腾出空间（T03 的预检） |
 | 4 | `migration_failed` | 65 | `migration 1→2 ("<名称>") failed in phase prepare: <错误>; the volume is unchanged (VERSION 1); details in kernel/migrations/journal.json` | 报告缺陷；换回旧镜像 |
@@ -479,11 +480,12 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 
 | 内容 | 默认 | 说明 |
 |---|---|---|
-| `VERSION`、`generations/`（全部代际、对象、`current`、`good`、`pinned.json`，不含 `.lock`） | 包含 | — |
+| `VERSION`、`generations/`（全部代际、对象、`current`、`good`、`pinned.json`、`allocated`，不含 `.lock` 与中断写入留下的 `.<n>.tmp`、`.<n>.pruned`） | 包含 | — |
 | `kernel/audit/` | 包含 | `--no-audit` 排除 |
-| `kernel/usage/`、`kernel/tasks/` | 包含 | 预算计数延续；v0.1 任务记录 |
-| `lisa/` | 包含 | 去掉 `sessions/` 与 T11 列出的 LISA 域敏感文件（§11 第 7 条） |
-| `lisa/sessions/` | 排除 | `--include sessions` 时包含（对话记录） |
+| `kernel/usage/`、`kernel/tasks/` | 包含 | 预算计数延续；v0.1 任务记录。账本只到已验证的链头（末尾撕裂的半条不带），已折进快照的日文件不带 |
+| `lisa/` | 包含 | 去掉 `sessions/` 与 T11 §4.12.1 列出的凭据与配对文件（下一行） |
+| `lisa/` 与每个 `lisa/users/*/` 下的凭据与配对文件（T11 §4.12.1：`warden/` 的密钥库、`session-secret`、`devices.json`、`remote-link.json`、`accounts.json`、`otp.json`、`push.json`、`live-activities.json`、`sense/social/connector-accounts.json`、`mail/secrets.json`、`fleet/` 的身份、`config.env`） | **永不** | 没有包含它们的选项；按路径匹配、不跟随链接；输出只给每类的个数，不列路径 |
+| `lisa/sessions/` 与每个 `lisa/users/*/sessions/` | 排除 | `--include sessions` 时包含（对话记录） |
 | `workspace/` | 排除 | `--include workspace` 时包含 |
 | `kernel/secrets/`、`kernel/keys/`、`kernel/migrations/`、`kernel/approvers.json` | **永不** | 密钥、内核签名密钥、可能含密钥旧版本的迁移备份、设备信任关系 |
 | `kernel/sessions/`、`approvals/`、`changes/`、`scheduler/`、`packages/`、`stopped`、`safe-mode`、`boot.json`；`audit/quarantine/`；`harness.d/`、`harness`、`logs/`、`cache/` | 永不 | 运行态，或可重建 |
@@ -493,19 +495,32 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
  "andromeda_version":"0.2.0","volume_schema":1,"includes":["generations","audit","usage","tasks","lisa"],
  "generations":{"count":17,"current":17,"good":15},
  "audit":{"records":48240,"first_seq":1,"last_seq":48240,"tail_sha256":"c1d9…"},
- "secret_names":["anthropic_api_key","openrouter_api_key"],"files":2210,"bytes":88213504,"tree_sha256":"…"}
+ "usage":{"records":5120,"last_seq":5120},"posture":{"posture":{"kind":"disposable",…},"digest":"…"},
+ "secret_names":["anthropic_api_key","openrouter_api_key"],"excluded":{"lisa_secret_store":6,"lisa_sessions":31},
+ "files":2210,"bytes":88213504,"tree_sha256":"…"}
 ```
 
-`secret_names` 只有名称，导入后用来提示该重新录入哪些 key。导出开始前追加审计（§11 第 2 条），`data` 为 `EXPORT.json` 去掉 `secret_names` 后的内容。
+`secret_names` 只有名称，导入后用来提示该重新录入哪些 key。`posture` 是源机器最后一条 `posture.determined` 记下的姿态，只作记录、输出里打印，导入时不比对（下次启动在目标机器上重新判定；导入的当前代际置“待复核”）。
+`excluded` 是略去的文件按类计数（凭据只给个数）。代际内容原样导出：`channels.json`、`mcp.json` 里的字面密钥由变更流程的密钥扫描挡在仓外（T08 校验，`secret.rs`），那是启发式的，不是保证。
+导出开始前追加审计 `state.exported`（§11 第 2 条），读到导出包里的任何内容之前同步写成；`data` 为导出 ID、包含的内容、各项计数与它自己的 seq，不含树摘要、大小与链尾（这条记录本身就在导出包里，§5.2 的摘要算不进它自己）。
+写不成时拒绝，`--without-audit` 时改写到 `logs/rescue.log`（与 `rescue` 同一规则）。
+一致性：离线、持有 `kernel/.lock`；迁移进行中（journal 不在 `done_pending_audit`）或有未完成的导入时拒绝；审计按启动第 6 步的方式打开（修复撕裂尾，链断裂时拒绝）；读代际仓期间持有它的锁。
 
 **导入**的顺序与规则：
 
-1. 目标卷必须是空的（没有 `VERSION`），或只有出厂状态（只有第 1 代、`lisa/` 为空，即 `factory-reset --level all` 之后）。否则拒绝，提示先做 `all` 级重置。
-2. 先完整读一遍：`format_version` 受支持；`volume_schema` 不高于本程序的 `CURRENT`（较低则下次启动时按 §3.6 迁移）；条目只能是普通文件与目录、路径都落在上表允许的前缀内、
-   没有 `..`、绝对路径、符号链接、硬链接与设备文件；树摘要一致；对象文件的 sha256 等于文件名。任一不符即拒绝，不写任何东西。
-3. 解到 `$ANDROMEDA_HOME/.import-<export_id>/`，属主与权限按 00 §3.3 设置，再逐个 `rename` 到位；`VERSION` 取导出包的 `volume_schema`。
+导入全程持有 `kernel/.lock`，守护进程因此不能在导入中途启动。从未启动过的卷没有锁：导入先建好 `kernel/` 与 `.lock`，属主为内核账户（取自部署配置）。
+
+1. 目标卷必须是空的，或只有出厂状态：`generations/`、`kernel/usage/`、`kernel/tasks/` 各自不存在，或只是一次首次启动留下的（只有第 1 代即出厂代际、它是当前与 `good`、没有固定的；
+   账本没有记录也没有快照；没有任务记录）。否则拒绝，提示先做 `all` 级重置。这三处、`lisa/` 与 `VERSION` 整体替换，审计日志保留。
+2. 先完整读一遍：`format_version` 受支持；`andromeda_version` 不比本程序新；`volume_schema` 不高于本程序的 `CURRENT`（较低则下次启动时按 §3.6 迁移）；条目只能是普通文件与目录、路径都落在上表允许的前缀内、
+   没有 `..`、绝对路径、符号链接、硬链接与设备文件，导出包不该有的（凭据、草稿、未包含的部分）一律拒绝；树摘要与文件数、字节数一致；对象文件的 sha256 等于文件名。
+   解到暂存目录之后再以本程序的类型全部读一遍：代际仓能像守护进程那样打开（每代的元数据、清单与对象，指针都指向存在的代际），审计归档的链完整，账本的链完整且没有撕裂尾，任务记录都读得了，
+   与 `EXPORT.json` 的计数一致。任一不符即拒绝，删掉暂存目录，目标卷不变。
+3. 解到 `$ANDROMEDA_HOME/.import-<export_id>/`，属主与权限按 00 §3.3 设置（导出包按角色记属主，导入映射到部署配置的账户）；校验通过后追加导入记录，暂存目录里的 journal 转为“放置中”，
+   再逐个 `rename` 到位（被替换的旧内容先移进暂存目录）；`VERSION` 取导出包的 `volume_schema`，最后一个到位。中途断电或出错时重跑 `state import`：“暂存中”的撤销、“放置中”的接着完成；
+   暂存目录存在期间守护进程拒绝启动（§3.5 `import_pending`）。
 4. 审计不并入现有链：放到 `kernel/audit/imported/<export_id>/`（与 T03 的 `quarantine/` 一样不参与链校验），可用 `andromeda audit verify --file` 单独校验；
-   空卷上没有现有链时，下次启动从首条开始新链；已有链时继续追加。两种情况都追加一条导入记录（§11 第 2 条）。
+   空卷上没有现有链时，导入记录 `state.imported` 就是新链的第一条；已有链时继续追加（§11 第 2 条）。
 5. 当前代际的元数据置 `tainted = true`（待复核）：这些能力是在另一台机器上批准的。
 6. 打印需要重新录入的密钥名。下次启动生成新的内核签名密钥。
 
@@ -515,7 +530,8 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 |---|---|
 | `rescue` 时守护进程在跑但不应答 | 拿不到锁，打印 PID，不提供强行继续（T10 §4.8） |
 | 撤销迁移或出厂重置中途断电 | 重跑同一命令：撤销按 `migrations/journal.json` 的 `undo` 进度继续，重置的删除是幂等的；`VERSION` 与 `current` 始终原子写 |
-| 导出包被篡改 | 树摘要或对象摘要不符，导入拒绝 |
+| 导出包被篡改 | 树摘要或对象摘要不符，导入拒绝；摘要被一并重算的，由代际仓、审计归档、账本的校验与 `EXPORT.json` 计数的比对拒绝 |
+| 导入中途断电 | 暂存目录与 journal 留着，守护进程以 `import_pending` 拒绝启动；重跑 `state import`：尚未生效的撤销，已在放置的接着完成，审计记录不重复写 |
 | 导出到状态卷本身所在的文件系统且空间不足 | 写失败，删除半成品，退出 1 |
 | 镜像升级后出厂层与覆盖冲突、覆盖无法解析 | 按 T08 §4.12：停在“上一代覆盖 + 新出厂层”，仍失败则只用新出厂层并提示 |
 | 安全模式下操作员提交变更 | 允许（操作员变更不经 LISA）；变更会重启 `lisa` 时（T08 §4.8 的重载表），验证里的 `lisa.health` 通过即退出安全模式，否则安全模式保持 |
