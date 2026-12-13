@@ -25,9 +25,9 @@ TOKEN = "tok-123"
 class FakeLisa:
     """LISA's web server as lisa_turn uses it; `mode` picks how /chat behaves."""
 
-    def __init__(self, mode="plain", listing="dict"):
-        self.mode, self.listing = mode, listing
-        self.requests, self.pending, self.decided = [], [], {}
+    def __init__(self, mode="plain", listing="dict", kind="approval", flaky=0, refuse=False, others=()):
+        self.mode, self.listing, self.kind, self.flaky, self.refuse = mode, listing, kind, flaky, refuse
+        self.requests, self.pending, self.decided, self.bodies = [], list(others), {}, []
         self.sessions = 0
         fake = self
 
@@ -59,7 +59,7 @@ class FakeLisa:
                     return
                 if self.path == "/api/approvals":
                     items = list(fake.pending)
-                    self.reply(200, {"approvals": items} if fake.listing == "dict" else items)
+                    self.reply(200, {"approvals": items, "canApprove": True} if fake.listing == "dict" else items)
                 else:
                     self.reply(404, {})
 
@@ -71,9 +71,27 @@ class FakeLisa:
                     self.reply(200, {"ok": True, "id": f"s{fake.sessions}"})
                 elif self.path.startswith("/api/approvals/"):
                     _, _, _, ident, decision = self.path.split("/")
-                    fake.decided[ident] = decision
-                    fake.pending = [a for a in fake.pending if a["id"] != ident]
-                    self.reply(200, {"ok": True})
+                    body = self.body() or {}
+                    fake.bodies.append((decision, body))
+                    item = next((a for a in fake.pending if a["id"] == ident), None)
+                    # warden/inbox.ts resolve, as LISA 016c44cf answers.
+                    if fake.flaky:
+                        fake.flaky -= 1
+                        self.reply(500, {"error": "busy"})
+                    elif item is None:
+                        self.reply(404, {"error": "not_found"})
+                    elif fake.refuse:
+                        self.reply(409, {"error": "digest_mismatch"})
+                    elif not body.get("digest"):
+                        self.reply(400, {"error": "digest_required"})
+                    elif body["digest"] != item["digest"]:
+                        self.reply(409, {"error": "digest_mismatch"})
+                    elif decision == "approve" and item["kind"] == "handoff":
+                        self.reply(400, {"error": "not_approvable"})
+                    else:
+                        fake.decided[ident] = decision
+                        fake.pending = [a for a in fake.pending if a["id"] != ident]
+                        self.reply(200, {"ok": True})
                 elif self.path == "/chat":
                     fake.chat = self.body()
                     self.stream()
@@ -90,10 +108,17 @@ class FakeLisa:
                 self.end_headers()
                 self.send({"type": "text", "text": "thinking"})
                 if fake.mode == "approval":
-                    fake.pending.append({"id": "a1", "tool": "bash", "input": {"command": "ls"}})
+                    fake.pending.append({"id": "a1", "kind": fake.kind, "digest": "dg-1", "tool": "bash",
+                                         "input": {"command": "ls"}})
                     for _ in range(40):
                         if "a1" in fake.decided:
                             break
+                        # The chat heartbeat, which keeps every read alive.
+                        try:
+                            self.wfile.write(b": heartbeat\n\n")
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            return
                         time.sleep(0.1)
                     self.send({"type": "text", "text": fake.decided.get("a1", "undecided")})
                 elif fake.mode == "error":
@@ -148,9 +173,56 @@ class LisaTurnTests(unittest.TestCase):
             status, lines = run(fake, "--lisa-approvals", policy)
             self.assertEqual(status, 0, lines)
             self.assertEqual(fake.decided, {"a1": policy})
+            # The item's digest, once (LISA refuses a missing or other digest).
+            self.assertEqual(fake.bodies, [(policy, {"digest": "dg-1", "scope": "once"})])
             approval = json.loads(next(l for l in lines if l.startswith("approval "))[9:])
             self.assertEqual((approval["id"], approval["decision"]), ("a1", policy))
             self.assertIn(f'event {{"type": "text", "text": "{policy}"}}', lines)
+
+    def test_a_handoff_is_dismissed_not_approved(self):
+        fake = self.fake(mode="approval", kind="handoff")
+        status, lines = run(fake, "--lisa-approvals", "approve")
+        self.assertEqual(status, 0, lines)
+        self.assertEqual(fake.decided, {"a1": "deny"})
+        self.assertNotIn("approve", [decision for decision, _ in fake.bodies])
+
+    def test_a_decision_that_failed_for_now_is_tried_again(self):
+        fake = self.fake(mode="approval", flaky=1)
+        status, lines = run(fake, "--lisa-approvals", "approve")
+        self.assertEqual(status, 0, lines)
+        self.assertEqual(fake.decided, {"a1": "approve"})
+        self.assertEqual([decision for decision, _ in fake.bodies], ["approve", "approve"])
+
+    def test_the_default_denies(self):
+        # A test approves only what it means to (T17 §4.6).
+        fake = self.fake(mode="approval")
+        status, lines = run(fake)
+        self.assertEqual((status, fake.decided), (0, {"a1": "deny"}))
+
+    def test_a_decision_lisa_refuses_fails_the_turn(self):
+        # The turn would end done on Warden's own deny, the tool never run.
+        fake = self.fake(mode="approval", refuse=True)
+        status, lines = run(fake, "--lisa-approvals", "approve")
+        self.assertEqual(status, 1)
+        self.assertEqual(lines[-1], "end refused")
+
+    def test_only_this_turns_items_are_decided(self):
+        others = [{"id": "x1", "kind": "approval", "digest": "dx", "sessionId": "another"},
+                  {"id": "x2", "kind": "approval", "digest": "dy", "at": "2026-01-01T00:00:00Z"},
+                  {"id": "x3", "kind": "approval", "digest": "dz", "at": 1767225600000}]
+        fake = self.fake(mode="approval", others=others)
+        status, lines = run(fake, "--lisa-approvals", "approve")
+        self.assertEqual(status, 0, lines)
+        self.assertEqual(fake.decided, {"a1": "approve"})
+        self.assertEqual(lisa_turn.stamp(1767225600000), 1767225600.0)
+        self.assertEqual(lisa_turn.stamp("2026-01-01T00:00:00Z"), 1767225600.0)
+        self.assertTrue(lisa_turn.this_turns({"id": "y", "sessionId": "s1"}, "s1", time.time()))
+
+    def test_without_a_token_the_requests_go_without_one(self):
+        self.assertNotIn("Authorization", lisa_turn.Lisa("http://127.0.0.1:1", None).headers)
+        with tempfile.TemporaryDirectory() as empty:
+            status, lines = run(self.fake(), "--proc", empty, token=None)
+        self.assertEqual(status, 1, lines)        # the fake, unlike LISA on loopback, wants one
 
     def test_left_undecided_the_turn_times_out(self):
         fake = self.fake(mode="approval")
@@ -166,9 +238,10 @@ class LisaTurnTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(lines[-1], "end error")
 
-    def test_the_close_alone_ends_the_turn(self):
+    def test_a_close_without_done_fails_the_turn(self):
+        # LISA or the connection died mid-turn: never a pass (G-S3).
         status, lines = run(self.fake(mode="close"))
-        self.assertEqual(status, 0)
+        self.assertEqual(status, 1)
         self.assertEqual(lines[-1], "end closed")
 
     def test_a_hung_stream_times_out(self):
@@ -177,7 +250,7 @@ class LisaTurnTests(unittest.TestCase):
 
     def test_only_lisas_web_api_is_called_with_the_token(self):
         fake = self.fake(mode="approval")
-        run(fake)
+        run(fake, "--lisa-approvals", "approve")
         paths = {path for _, path in fake.requests}
         self.assertLessEqual(paths, {"/api/sessions", "/chat", "/api/approvals", "/api/approvals/a1/approve"})
         # Andromeda's approvals are never decided here.
@@ -219,8 +292,9 @@ class LisaShTests(unittest.TestCase):
         docker.write_text(
             "#!/usr/bin/env bash\n"
             'printf "%s\\n" "$@" > "$DOCKER_ARGS"\n'
-            '[[ "$1 $2 $3 $4 $5" == "exec -i sut python3 -" ]] || exit 99\n'
-            'shift 4\nexec python3 "$@"\n')
+            '[[ "$*" == *" gone "* ]] && exit 125\n'
+            '[[ "$*" == "exec -i --user root --workdir / sut python3 -I -"* ]] || exit 99\n'
+            'shift 8\nexec python3 "$@"\n')
         docker.chmod(docker.stat().st_mode | stat.S_IEXEC)
         self.env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
                         DOCKER_ARGS=str(Path(self.tmp.name) / "args"), LISA_WEB_TOKEN=TOKEN)
@@ -250,6 +324,9 @@ class LisaShTests(unittest.TestCase):
         self.assertEqual(self.lisa("lisa_turn sut hi --bogus x").returncode, 2)
         self.assertEqual(self.lisa("lisa_turn sut hi --timeout").returncode, 2)
         self.assertEqual(self.lisa("lisa_turn_ready").returncode, 0)
+        gone = self.lisa("lisa_turn gone hi")
+        self.assertEqual(gone.returncode, 1)
+        self.assertIn("docker exec failed in gone (exit 125)", gone.stderr)
 
 
 if __name__ == "__main__":

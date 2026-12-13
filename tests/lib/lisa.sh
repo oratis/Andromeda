@@ -10,18 +10,20 @@
 # posts the prompt and waits for the turn to end. Prints the LISA session id.
 #
 # LISA's web chat asks its own approval for every bash and MCP tool call and
-# the turn waits for it: --lisa-approvals decides each (default approve; leave
-# lets it wait). Andromeda's approvals are never decided here: an `ask` from
-# the gate keeps waiting on `/v2/approvals`, as a test decides it.
+# the turn waits for it: --lisa-approvals decides this turn's (default deny,
+# so a test approves only what it means to, T17 §4.6; leave lets it wait).
+# Andromeda's approvals are never decided here: an `ask` from the gate keeps
+# waiting on `/v2/approvals`, as a test decides it.
 #
 # --events appends the turn's record to <file>, one line each: the server's
 # `event <json>`, LISA's `approval <json>` as decided, and `end <how>`
 # (done, closed, error or timeout).
 #
-# Returns 0 when the turn ended (done, or the stream closed), 1 on an error
-# event or a failed request, 124 when --timeout (default 300) passed first,
-# 2 on bad usage. The model's replies come from the mock upstream through the
-# gateway, as the gate scripts the mock.
+# Returns 0 when the turn ended with done and every decision was taken; 1 on
+# an error event, a failed request, a decision LISA refused, a stream closed
+# mid-turn, or docker exec itself failing (125-127); 124 when --timeout
+# (default 300) passed first; 2 on bad usage. The model's replies come from
+# the mock upstream through the gateway, as the gate scripts the mock.
 
 if [[ -n "${ANDROMEDA_LISA_SH_LOADED:-}" ]]; then
     return 0
@@ -63,7 +65,12 @@ lisa_turn() {
         esac
     done
     local output status=0
-    output=$(docker exec -i "$container" python3 - "${args[@]}" <"$ANDROMEDA_LISA_TURN_PY") || status=$?
+    output=$(docker exec -i --user root --workdir / "$container" python3 -I - "${args[@]}" \
+        <"$ANDROMEDA_LISA_TURN_PY") || status=$?
+    if ((status >= 125 && status <= 127)); then
+        echo "lisa_turn: docker exec failed in ${container} (exit ${status})" >&2
+        status=1
+    fi
     if [[ -n "$events" ]]; then
         grep -E '^(event|approval|end) ' <<<"$output" >>"$events" || true
     fi

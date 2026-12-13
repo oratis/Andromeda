@@ -284,9 +284,10 @@ usage = { input_tokens = 180, output_tokens = 9 }
 - `andromeda_collect` 的第三个参数是模拟上游**容器的名字**（偏差：原写控制接口的地址，见 §4.3 的接线），给了才经 `docker exec` 取 `/_mock/requests`，并收集它的日志。
   - 收集完后把目录里每个文件（含二进制文件）中的假 key 换成 `sk-test-ANDROMEDA-CANARY-<sha256:前 8 位>`。替换失败时清空收集目录，只留一个说明文件。
 - 新增的函数：`andromeda_network [网络]`、`andromeda_network_rm`、`andromeda_mock_start <模拟上游> <expected-keys> <CA 文件> [--network] [--scenarios <目录>]`、`andromeda_mock_control <模拟上游> GET|POST </_mock/…>`、`andromeda_mock_stop`、`andromeda_test_image <被测镜像> <CA 文件> <标签>`。用法示例在 `container.sh` 开头的注释里。
-- `lisa_turn`（§10 第 6 条，Track C 2026-12-13 交给 Track B，Track C 评审）：[`tests/lib/lisa_turn.py`](../../../tests/lib/lisa_turn.py) 以 root 在容器里运行（`docker exec -i … python3 -`），从正在运行的 `lisa serve` 的环境里读 `LISA_WEB_TOKEN`，经 LISA 016c44cf 的 Web API：`POST /api/sessions` 建新会话，`POST /chat` 发提示，读 SSE 直到 `{"type":"done"}`（错误事件后关闭、或直接关闭也算结束）。
+- `lisa_turn`（§10 第 6 条，Track C 2026-12-13 交给 Track B，Track C 评审）：[`tests/lib/lisa_turn.py`](../../../tests/lib/lisa_turn.py) 以 root 在容器里运行（`docker exec -i --user root --workdir / … python3 -I -`），从正在运行的 `lisa serve` 的环境里读 `LISA_WEB_TOKEN`（找不到就不带，回环可进，F15），经 LISA 016c44cf 的 Web API：`POST /api/sessions` 建新会话，`POST /chat` 发提示，读 SSE 直到 `{"type":"done"}`。错误事件后关闭算失败；既无 done 也无错误就关闭，说明 LISA 或连接中途断了，也算失败。/chat 每 15 秒发一次心跳，所以期限在每次读之间也核对。
   LISA 的 Web 对话对每次 bash 与 MCP 工具调用都要它自己的批准，轮次会一直等：期间轮询 `GET /api/approvals`，按 `--lisa-approvals` 批准、拒绝或不管。Andromeda 自己的待确认事项（`/v2/approvals`）从不在这里决定。
-  `--events` 记下服务端事件、LISA 批准与结束方式；退出码：结束 0，错误 1，超时 124，用法 2。测试 [`tests/ci/test_lisa_turn.py`](../../../tests/ci/test_lisa_turn.py) 对着假的 LISA Web 服务。事件名按上游代码读出，第一次真跑时核对。用到它的门（G-B1、G-B2、G-C1、G-C2、G-S1/lisa、G-S3）仍各自置强制。
+  决定时带上该项的 `digest` 与 `scope: "once"`（LISA 的 `resolve` 不认缺的或别的 digest）；`handoff` 项不能批准，按 `approve` 时也拒绝（等于关掉它）；一时失败（无应答、5xx）会重试，LISA 拒绝（4xx）的不重试，而且整轮算失败（否则轮次会在 Warden 自己的拒绝之后以 done 结束，工具根本没跑）。只决定本轮的项（另一个会话的、或早于本轮的不碰）。默认 `deny`：测试只批准它想批准的（§4.6“不批准任何待确认事项”），providers-live 显式传 `approve`。
+  `--events` 记下服务端事件、LISA 批准与结束方式；退出码：done 且每项决定都成 0；错误事件、请求失败、决定被拒、中途关闭、`docker exec` 本身失败（125–127）都是 1；超时 124；用法 2（Track C 与评审 2026-12-13）。测试 [`tests/ci/test_lisa_turn.py`](../../../tests/ci/test_lisa_turn.py) 对着假的 LISA Web 服务。事件名按上游代码读出，第一次真跑时核对。用到它的门（G-B1、G-B2、G-C1、G-C2、G-S1/lisa、G-S3）仍各自置强制。
 - `report.sh`：
   - 附加字段只接受 `键=值`，键是 `[A-Za-z0-9_.-]`；值里不能有换行或回车，免得伪造出另一行 marker。门名只接受 `[A-Za-z0-9_/-]`，部分的编号 `G-D1/mock` 对应 marker `ANDROMEDA_TEST_G_D1_MOCK_OK`。
   - 写报告失败时 `report_ok`/`report_fail` 以 2 退出，不会只打印 marker 而丢掉记录。
