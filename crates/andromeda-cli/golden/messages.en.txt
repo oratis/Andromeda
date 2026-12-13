@@ -105,6 +105,14 @@
 [Keys::ProbePassed] Probing anthropic … passed (HTTP 200, 212 ms)
 [Keys::ProbePassed] Probing anthropic … passed
 [Keys::ProbeUnavailable] andromedad cannot probe providers yet, so the key for anthropic was stored but not checked.
+[Keys::KeyWorks] anthropic ✔ passed (HTTP 200, 201 ms) · claude-sonnet-4-5 is in the model list
+[Keys::KeyWorks] openrouter ✘ the key works (HTTP 200, 388 ms), but vendor/retired-model, which the routes use, is not in the provider's model list. Choose another model with `andromeda setup`.
+[Keys::KeyWorks] deepseek ✔ passed
+[Keys::NothingToTest] No provider has a stored key. Store one with `andromeda keys add <provider>`.
+[Keys::TestUnavailable] andromedad cannot probe providers yet; nothing was tested.
+[Keys::TestFailed] 1 of 2 providers did not pass.
+[Keys::ProbeRefused] openrouter ✘ andromedad refused the probe: andromedad failed: internal_error
+[Keys::NotEnabled] local – not enabled; its key was not tested
 [Keys::Header] NAME	PROVIDERS	UPDATED	LAST PROBE
 [Keys::CellPassed] passed
 [Keys::CellFailed] failed: HTTP 401
