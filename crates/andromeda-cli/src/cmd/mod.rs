@@ -3,6 +3,7 @@
 
 pub(crate) mod audit;
 mod chain;
+pub(crate) mod completions;
 pub(crate) mod control;
 pub(crate) mod doctor;
 pub(crate) mod exec;
