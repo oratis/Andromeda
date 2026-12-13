@@ -16,6 +16,10 @@ use andromeda_daemon::startup::StartupFailure;
 use chrono::Utc;
 use serde_json::Value;
 
+pub mod ports;
+
+use ports::free_port;
+
 const POLICY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../andromeda-policy/builtin");
 const PROVIDERS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -109,7 +113,9 @@ impl Fixture {
             &config,
             format!(
                 "schema = 1\n[paths]\nhome = \"{root}/home\"\nruntime_dir = \"{root}/run\"\n\
-                 lib_dir = \"{root}/lib\"\nworkspace = \"{root}/workspace\"\n"
+                 lib_dir = \"{root}/lib\"\nworkspace = \"{root}/workspace\"\n\
+                 [listen]\ngateway = \"127.0.0.1:{port}\"\n",
+                port = free_port(),
             ),
         )
         .unwrap();

@@ -119,8 +119,8 @@ const ANDROMEDA_QUERY_TOOLS: [&str; 16] = [
     "andromeda_change_apply",
     "andromeda_change_preview",
     "andromeda_change_propose",
+    "andromeda_change_retract",
     "andromeda_change_status",
-    "andromeda_change_withdraw",
     "andromeda_exec_signal",
     "andromeda_exec_wait",
     "andromeda_generation_diff",
@@ -165,9 +165,13 @@ pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Actio
         }
         from_row(tool, row, input, cwd)?
     } else {
+        // A tool the table does not list (a plugin, an executable skill, a
+        // newer builtin): Warden's reading of its name is the operation, so
+        // `purchase` and `credential` stay `human_only`; the service keeps
+        // the tool apart from every other (a grant names one service).
         vec![Action::ExternalCall {
-            service: "lisa".to_owned(),
-            operation: tool.to_owned(),
+            service: format!("lisa.{tool}"),
+            operation: super::warden::category(tool).to_owned(),
         }]
     };
     for action in &actions {
@@ -232,7 +236,12 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
             let action = input.get("action").and_then(Value::as_str).unwrap_or("");
             vec![Action::ExternalCall {
                 service: "github".to_owned(),
-                operation: if read_like(action) { "read" } else { "publish" }.to_owned(),
+                operation: if GITHUB_READS.contains(&action) {
+                    "read"
+                } else {
+                    "publish"
+                }
+                .to_owned(),
             }]
         }
         Kind::ExecuteProgram | Kind::Scheduled => vec![execute_program(row, tool, &folded()?)],
@@ -360,10 +369,20 @@ fn andromeda_mcp(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, R
     Ok(vec![action])
 }
 
+/// The `github` actions Warden counts as reads (`GITHUB_READ_ACTIONS`,
+/// `classify.ts`); any other action, an unknown one included, publishes.
+const GITHUB_READS: &[&str] = &[
+    "issue_list",
+    "issue_view",
+    "pr_view",
+    "run_list",
+    "run_view",
+    "release_list",
+];
+
 /// Third-party MCP tools: `mcp__<server>__<tool>` becomes
-/// `ExternalCall{service: "mcp.<server>", operation: <category>}`. The
-/// category follows the tool name, like Warden's name-based inference
-/// (`classify.ts`; the exact word list is to be verified, T11-14).
+/// `ExternalCall{service: "mcp.<server>", operation: <category>}`, the
+/// category Warden's name reading gives the tool ([`super::warden`]).
 fn other_mcp(rest: &str) -> Result<Vec<Action>, Refusal> {
     let (server, tool) = rest
         .split_once("__")
@@ -376,28 +395,8 @@ fn other_mcp(rest: &str) -> Result<Vec<Action>, Refusal> {
         })?;
     Ok(vec![Action::ExternalCall {
         service: format!("mcp.{server}"),
-        operation: if read_like(tool) { "read" } else { "write" }.to_owned(),
+        operation: super::warden::category(tool).to_owned(),
     }])
-}
-
-/// `get`, `get_x` and `getX` (and the other read verbs) read; anything else
-/// writes. The verb is compared without case; the camelCase boundary is
-/// checked on the original name.
-fn read_like(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        "get", "list", "read", "search", "fetch", "query", "describe", "show", "find", "view",
-        "status",
-    ]
-    .iter()
-    .any(|verb| {
-        lower == *verb
-            || lower.starts_with(&format!("{verb}_"))
-            || lower.starts_with(verb)
-                && name
-                    .get(verb.len()..)
-                    .is_some_and(|rest| rest.starts_with(char::is_uppercase))
-    })
 }
 
 fn limits(wall_seconds: u32) -> ExecLimits {
@@ -706,11 +705,11 @@ mod tests {
         assert!(TABLE.len() > 60, "{}", TABLE.len());
         for (name, row) in TABLE.iter() {
             assert!(name.parse::<andromeda_core::ItemName>().is_ok(), "{name}");
+            // One list of Warden's categories: T02's (`warden_mapping`).
             assert!(
-                [
-                    "read", "write", "delete", "exec", "self", "draft", "network", "publish"
-                ]
-                .contains(&row.warden.as_str()),
+                andromeda_policy::warden_mapping()
+                    .iter()
+                    .any(|m| m.warden == row.warden),
                 "{name}: {}",
                 row.warden
             );
@@ -944,14 +943,23 @@ mod tests {
             .is_err()
         );
 
-        assert_eq!(
-            json_of(&actions("mcp__files__read_file", &json!({}), &cwd).unwrap()),
-            json!([{"kind": "external_call", "service": "mcp.files", "operation": "read"}])
-        );
-        assert_eq!(
-            json_of(&actions("mcp__slack__post_message", &json!({}), &cwd).unwrap()),
-            json!([{"kind": "external_call", "service": "mcp.slack", "operation": "write"}])
-        );
+        // Warden's categories, so T02's `human_only` operations are the ones
+        // Warden names (#344 review); without the annotations the gate never
+        // sees, a read-sounding name is a write, as Warden reads it.
+        for (tool, service, operation) in [
+            ("mcp__vault__read_secret", "mcp.vault", "credential"),
+            ("mcp__shop__checkout_cart", "mcp.shop", "purchase"),
+            ("mcp__mail__send_email", "mcp.mail", "send"),
+            ("mcp__slack__post_message", "mcp.slack", "publish"),
+            ("mcp__files__delete_file", "mcp.files", "delete"),
+            ("mcp__files__read_file", "mcp.files", "write"),
+        ] {
+            assert_eq!(
+                json_of(&actions(tool, &json!({}), &cwd).unwrap()),
+                json!([{"kind": "external_call", "service": service, "operation": operation}]),
+                "{tool}"
+            );
+        }
         assert!(actions("mcp__nodelimiter", &json!({}), &cwd).is_err());
     }
 
@@ -974,7 +982,13 @@ mod tests {
         }
         assert_eq!(
             json_of(&actions("brand_new_tool", &json!({}), &cwd).unwrap()),
-            json!([{"kind": "external_call", "service": "lisa", "operation": "brand_new_tool"}])
+            json!([{"kind": "external_call", "service": "lisa.brand_new_tool", "operation": "write"}])
+        );
+        // An unlisted tool whose name buys something is a purchase, so
+        // T02's `human_only` holds for it (#344 review).
+        assert_eq!(
+            json_of(&actions("checkout", &json!({}), &cwd).unwrap()),
+            json!([{"kind": "external_call", "service": "lisa.checkout", "operation": "purchase"}])
         );
         let mcp_list = json_of(&actions("mcp", &json!({"action": "list"}), &cwd).unwrap());
         assert_eq!(mcp_list[0]["kind"], "inspect");
@@ -1134,17 +1148,46 @@ mod tests {
         );
         assert_eq!(
             json_of(&actions("mcp__andromeda__delete_everything", &json!({}), &root).unwrap()),
-            json!([{"kind": "external_call", "service": "mcp.andromeda", "operation": "write"}])
+            json!([{"kind": "external_call", "service": "mcp.andromeda", "operation": "delete"}])
         );
     }
 
+    /// Every tool of the `andromeda` server reads as an ordinary `write` to
+    /// Warden's name rule (#369 review): a name with a word Warden reserves
+    /// (`andromeda_change_withdraw` had `withdraw`, a purchase word) would
+    /// be handed to the person every time, and LISA could never use it.
     #[test]
-    fn camel_case_read_verbs_are_read() {
-        assert!(read_like("getUser"));
-        assert!(read_like("list_repos"));
-        assert!(read_like("SEARCH"));
-        assert!(!read_like("getaway"));
-        assert!(!read_like("delete_repo"));
+    fn andromeda_tool_names_are_plain_writes_to_warden() {
+        for tool in ANDROMEDA_QUERY_TOOLS.iter().chain(&["andromeda_exec"]) {
+            assert_eq!(super::super::warden::category(tool), "write", "{tool}");
+        }
+    }
+
+    /// `github` reads only for Warden's six read actions (#344 review): a
+    /// read-sounding action outside them publishes, as Warden says.
+    #[test]
+    fn github_reads_are_wardens_read_actions() {
+        let (_temp, cwd) = cwd();
+        for (action, operation) in [
+            ("issue_list", "read"),
+            ("release_list", "read"),
+            ("list_issues", "publish"),
+            ("create_release", "publish"),
+            ("", "publish"),
+        ] {
+            let translated = super::from_row(
+                "github",
+                row("github").unwrap(),
+                &json!({"action": action}),
+                &cwd,
+            )
+            .unwrap();
+            assert_eq!(
+                json_of(&translated),
+                json!([{"kind": "external_call", "service": "github", "operation": operation}]),
+                "{action:?}"
+            );
+        }
     }
 
     /// Every row has what its translation needs.
@@ -1161,5 +1204,141 @@ mod tests {
                 assert!(row.field.is_some(), "{name}: needs a field");
             }
         }
+    }
+
+    /// An input of one field.
+    fn one(field: &str, value: &str) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert(field.to_owned(), Value::from(value));
+        Value::Object(map)
+    }
+
+    /// The actions of a call as they will be after L2: a spawning tool that
+    /// M1 refuses before translating is translated all the same.
+    fn translated(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
+        match actions(tool, input, cwd) {
+            Err(_) if row(tool).is_some_and(|r| r.m1 == M1::Deny) => {
+                from_row(tool, row(tool).unwrap(), input, cwd)
+            }
+            other => other,
+        }
+    }
+
+    /// Rows whose translation is known not to fit their Warden category
+    /// yet, and why. Each must still fail, so closing a gap fails here
+    /// until the row leaves this list. Empty since #369: `github` reads for
+    /// Warden's six read actions.
+    const KNOWN_GAPS: [(&str, &str); 0] = [];
+
+    /// T02 §4.13 and this table agree (#344 review): every row names one of
+    /// Warden's categories, and what the gate translates the tool into is
+    /// an action that category admits. Each row is translated with an input
+    /// of the row's own category (an `apply_patch` without a delete,
+    /// `github`'s read action, `takoapi`'s `discover`); the categories that
+    /// follow the input are the mapping file's cases.
+    #[test]
+    fn every_tool_translates_into_actions_its_warden_category_admits() {
+        let (_temp, cwd) = cwd();
+        for (name, row) in TABLE.iter() {
+            let category = andromeda_policy::warden_mapping()
+                .iter()
+                .find(|m| m.warden == row.warden)
+                .unwrap_or_else(|| panic!("{name}: {} is not a Warden category", row.warden));
+            let field = row.field.as_deref().unwrap_or("path");
+            let inputs = match row.translate {
+                Kind::Bash => vec![json!({"command": "cargo test"})],
+                Kind::ReadFile | Kind::WriteFile => vec![one(field, "a.txt")],
+                Kind::Inspect | Kind::Reason | Kind::NetworkFixed | Kind::ExecuteProgram => {
+                    vec![json!({})]
+                }
+                Kind::ApplyPatch => vec![one(
+                    field,
+                    "*** Begin Patch\n*** Add File: a.txt\n+x\n*** Update File: b.txt\n\
+                     *** Move to: c.txt\n*** End Patch\n",
+                )],
+                Kind::NetworkUrl => vec![one(field, "https://example.org/x")],
+                Kind::Takoapi => vec![json!({"action": "discover"})],
+                Kind::Github => vec![json!({"action": "issue_list"})],
+                Kind::Scheduled => vec![json!({"action": "list"}), json!({"action": "add"})],
+                Kind::McpConfig => vec![json!({"action": "add"})],
+            };
+            let gap = KNOWN_GAPS.iter().find(|(tool, _)| tool == name);
+            let mut fits = true;
+            for input in inputs {
+                let actions = translated(name, &input, &cwd)
+                    .unwrap_or_else(|e| panic!("{name} {input}: {e:?}"));
+                fits &= actions.iter().all(|action| category.admits(action));
+                assert!(
+                    fits || gap.is_some(),
+                    "{name} {input}: {} is not all {} actions",
+                    json_of(&actions),
+                    row.warden
+                );
+            }
+            assert!(
+                !(fits && gap.is_some()),
+                "{name} fits its category now: remove it from KNOWN_GAPS"
+            );
+        }
+    }
+
+    /// The paths of an action as the gate spells them on this host: the
+    /// mapping file uses the Linux layout's, and macOS spells `/var` as
+    /// `/private/var`.
+    fn host_spelling(mut value: Value) -> Value {
+        match &mut value {
+            Value::Object(map) => {
+                for (key, item) in map.iter_mut() {
+                    *item = match (key.as_str(), item.take()) {
+                        ("path" | "source" | "destination" | "cwd", Value::String(path)) => {
+                            Value::String(
+                                canon(Path::new(&path))
+                                    .map_or(path, |p| p.to_string_lossy().into_owned()),
+                            )
+                        }
+                        (_, other) => host_spelling(other),
+                    };
+                }
+            }
+            Value::Array(items) => {
+                for item in items.iter_mut() {
+                    *item = host_spelling(item.take());
+                }
+            }
+            _ => {}
+        }
+        value
+    }
+
+    /// The cases of the shared mapping file (T02 §4.13,
+    /// `tests/policy-mapping.toml`) are what the gate really emits (#344
+    /// review): each case's tool and input translate into its `actions`.
+    /// A `pending` case must still translate otherwise, so closing the gap
+    /// fails here until the mark goes.
+    #[test]
+    fn the_gate_translates_every_mapping_case() {
+        let file =
+            andromeda_policy::mapping::load(include_str!("../../../../tests/policy-mapping.toml"))
+                .unwrap();
+        let mut failures = Vec::new();
+        for case in &file.case {
+            let want = host_spelling(serde_json::to_value(&case.actions).unwrap());
+            let got = translated(&case.tool, &case.input, &case.context.cwd).map(|a| json_of(&a));
+            match (&case.pending, got) {
+                (_, Err(e)) => failures.push(format!("{}: refused {e:?}", case.id)),
+                (None, Ok(got)) if got != want => {
+                    failures.push(format!(
+                        "{}: the gate gives {got}, the file {want}",
+                        case.id
+                    ));
+                }
+                (Some(why), Ok(got)) if got == want => failures.push(format!(
+                    "{}: the gate gives the file's actions now; remove pending ({why})",
+                    case.id
+                )),
+                _ => {}
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
     }
 }

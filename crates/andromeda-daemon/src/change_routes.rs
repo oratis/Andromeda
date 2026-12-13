@@ -1,0 +1,1085 @@
+//! T08-7 part 2a: `/v2/changes` in production (T08 §4.5, §4.6, §4.11).
+//!
+//! Every row is mounted through the endpoint table (`boot::routes`), so the
+//! table's principals, the emergency stop, the body limits and the viewer
+//! rule (no redactor, no viewer: these rows answer `viewer` 403) all hold.
+//!
+//! - **Submit** (`POST /v2/changes`): the body is T08-5's `ChangeRequest`,
+//!   with its limits (`propose`: 1–256 operations, 8 MiB decoded in all and
+//!   2 MiB a file, the path rules, `mode` 0644 or 0755, the title and
+//!   rationale lengths, no path twice, or `rollback_to` instead of
+//!   operations). The harness names one of its own open sessions; an
+//!   operator names none. Then T08-6's `validate` with the kernel's own
+//!   checks ([`KernelChecks`]), T08-12's `preview`, and
+//!   `ChangeService::submit`, which asks T02 ([`KernelJudge`]).
+//! - **Reads**: `GET /v2/changes?state=&limit=` and `GET /v2/changes/{id}`;
+//!   `POST /v2/changes/{id}/preview`.
+//! - **Withdraw**: the proposing session (the harness names it) or an
+//!   operator.
+//! - **Apply**: `expected_digest`, and the harness's own open session.
+//!   The applier is the kernel's [`ApplierSlot`]: until the production
+//!   applier is put in (T08-7 part 2, Track B), an apply answers 503 and
+//!   the change stays `approved`, untouched.
+//!
+//! The broker's decisions reach the changes through `ChangeService::sync`:
+//! at start, after every change request that writes (submit, withdraw,
+//! apply), and every [`SYNC_EVERY`] from [`maintain`], which also runs
+//! `retain` daily. Reads write nothing.
+
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use andromeda_core::{
+    ChangeDirection, ChangeId, HostPattern, Paths, Principal, PrincipalSeparation, SecretName,
+    SessionId,
+};
+use andromeda_gateway::SecretStore;
+use andromeda_gateway::registry::{compile_models, models_direction, upstream_hosts};
+use andromeda_harness::change::{
+    ChangeError as ProposeError, ChangeRequest, ChannelUrls, ImagePackageManagers, ModelFacts,
+    ModelRegistry, ModelsText, Operation, PolicyRules, Proposal, SecretValues, ServiceManifests,
+    Submitter, TextFile, Validators, preview, propose, validate,
+};
+use andromeda_harness::store::GenerationStore;
+use andromeda_harness::view::Layout;
+use andromeda_harness::{ManifestError, ServiceManifest, ServiceSource, start_order};
+use andromeda_policy::{
+    ChangeFacts, ChangeRule, PathVars, RuleSet, RuleSource, change_rows, rules_direction,
+};
+use andromeda_runtime::sessions::{KernelContext, SessionError, SessionService, SessionView};
+use axum::Extension;
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::changes::{
+    APPLY_NOT_WIRED, Activated, Applier, ApplyFailure, ApprovedChange, Caller, ChangeError,
+    ChangeJudge, ChangeRecord, ChangeService, ChangeState, Effect, Judgement, Reason, Recovered,
+};
+use crate::endpoints::error;
+use crate::kernel::BootContext;
+use crate::listen::Caller as Peer;
+use crate::start_recovery::ChangeOutcome;
+use andromeda_runtime::sessions::PortFuture;
+
+/// How often [`maintain`] follows the broker.
+pub const SYNC_EVERY: Duration = Duration::from_secs(30);
+
+/// How often [`maintain`] removes finished records past their keep.
+pub const RETAIN_EVERY: TimeDelta = TimeDelta::days(1);
+
+/// `GET /v2/changes` without `limit`, and its ceiling.
+pub const DEFAULT_LIST: usize = 50;
+pub const MAX_LIST: usize = 500;
+
+// ---- T02, through the proposer ----
+
+/// The production [`ChangeJudge`] (T02 §4.10, §4.12):
+/// - the harness's change is judged in the session that proposes it
+///   (`SessionService::judge_change`: its envelope, grants, mode and
+///   taint), and a session that is not open is denied;
+/// - an operator's change is the table on its own (`change_rows`):
+///   untainted, a person present, row 3 when principals are fully
+///   separate;
+/// - the kernel's own change (a drift revert, `system`) is the table as a
+///   tainted proposer.
+///
+/// A change on another base than the context's generation is denied
+/// `generation_conflict`, as `evaluate` does for a session.
+pub struct KernelJudge {
+    pub sessions: SessionService,
+    pub context: Arc<BootContext>,
+}
+
+impl std::fmt::Debug for KernelJudge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KernelJudge").finish_non_exhaustive()
+    }
+}
+
+fn reason(code: &str, message: impl Into<String>) -> Reason {
+    Reason {
+        code: code.to_owned(),
+        message: message.into(),
+    }
+}
+
+fn deny(code: &str, message: impl Into<String>) -> Judgement {
+    Judgement {
+        effect: Effect::Deny,
+        reasons: vec![reason(code, message)],
+        tainted: false,
+        taint_sources: Vec::new(),
+    }
+}
+
+/// The table's answer as a judgement: a confirmation of `never` allows.
+fn by_table(
+    proposal: &Proposal,
+    principal: Principal,
+    separation: PrincipalSeparation,
+    tainted: bool,
+) -> Judgement {
+    let rows = change_rows(&proposal.classification, principal, separation, tainted);
+    let effect = match rows.rule {
+        ChangeRule::Deny => Effect::Deny,
+        ChangeRule::Allow | ChangeRule::Confirm(andromeda_core::ConfirmationPolicy::Never) => {
+            Effect::Allow
+        }
+        ChangeRule::Confirm(_) => Effect::Ask,
+    };
+    Judgement {
+        effect,
+        reasons: rows
+            .reasons
+            .into_iter()
+            .map(|(code, message)| reason(code.as_str(), message))
+            .collect(),
+        tainted,
+        taint_sources: Vec::new(),
+    }
+}
+
+impl ChangeJudge for KernelJudge {
+    fn judge<'a>(
+        &'a self,
+        change: ChangeId,
+        proposal: &'a Proposal,
+    ) -> PortFuture<'a, Result<Judgement, String>> {
+        Box::pin(async move {
+            let snapshot = self.context.snapshot();
+            let facts = ChangeFacts {
+                id: change,
+                content_digest: proposal.digest.as_str(),
+                base_generation: proposal.base_generation,
+                classification: &proposal.classification,
+            };
+            let separation = snapshot.posture.principal_separation;
+            match proposal.proposer {
+                Submitter::Harness => {
+                    let Some(session) = proposal.session else {
+                        return Ok(deny("session_closed", "the harness named no session"));
+                    };
+                    match self
+                        .sessions
+                        .judge_change(session, &facts, Utc::now())
+                        .await
+                    {
+                        Ok(judged) => Ok(Judgement {
+                            effect: match judged.verdict.effect {
+                                andromeda_core::Effect::Allow => Effect::Allow,
+                                andromeda_core::Effect::Ask => Effect::Ask,
+                                andromeda_core::Effect::Deny => Effect::Deny,
+                            },
+                            reasons: judged
+                                .verdict
+                                .reasons
+                                .iter()
+                                .map(|r| reason(&r.code, r.message.clone()))
+                                .collect(),
+                            tainted: judged.tainted,
+                            taint_sources: judged
+                                .taint_sources
+                                .iter()
+                                .filter_map(|s| serde_json::to_value(s).ok())
+                                .collect(),
+                        }),
+                        Err(SessionError::NotFound(_)) => Ok(deny(
+                            "session_closed",
+                            "the proposing session is not an open session of the harness",
+                        )),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                proposer @ (Submitter::Operator | Submitter::System) => {
+                    if proposal.base_generation != snapshot.generation {
+                        return Ok(deny(
+                            "generation_conflict",
+                            format!(
+                                "the change is based on generation {}, the kernel runs {}",
+                                proposal.base_generation, snapshot.generation
+                            ),
+                        ));
+                    }
+                    Ok(if proposer == Submitter::Operator {
+                        by_table(proposal, Principal::Operator, separation, false)
+                    } else {
+                        // The kernel's own change counts as tainted (T02 §4.10).
+                        by_table(proposal, Principal::Kernel, separation, true)
+                    })
+                }
+            }
+        })
+    }
+}
+
+// ---- the applier slot ----
+
+/// The applier until the production one is put in: it cannot apply, so
+/// `ChangeService::apply` answers 503 before the change moves.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NotWired;
+
+impl Applier for NotWired {
+    fn wired(&self) -> bool {
+        false
+    }
+
+    fn apply<'a>(
+        &'a self,
+        _: &'a ApprovedChange,
+        _: DateTime<Utc>,
+    ) -> PortFuture<'a, Result<Activated, ApplyFailure>> {
+        Box::pin(async {
+            Err(ApplyFailure {
+                code: APPLY_NOT_WIRED.into(),
+                message: "applying a change is not wired in this build".into(),
+                activated: None,
+            })
+        })
+    }
+}
+
+/// The kernel's applier (`Booted.applier`): [`NotWired`] until the
+/// production applier is put in with [`ApplierSlot::set`] (T08-7 part 2,
+/// Track B: one line once `serve` has its parts). The change service asks
+/// it at every apply, so a swap holds from the next apply on.
+#[derive(Clone)]
+pub struct ApplierSlot(Arc<RwLock<Arc<dyn Applier>>>);
+
+impl std::fmt::Debug for ApplierSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApplierSlot")
+            .field("wired", &self.current().wired())
+            .finish()
+    }
+}
+
+impl Default for ApplierSlot {
+    fn default() -> Self {
+        Self(Arc::new(RwLock::new(Arc::new(NotWired))))
+    }
+}
+
+impl ApplierSlot {
+    /// Put in the applier every later apply uses.
+    pub fn set(&self, applier: Arc<dyn Applier>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = applier;
+    }
+
+    fn current(&self) -> Arc<dyn Applier> {
+        Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl Applier for ApplierSlot {
+    fn wired(&self) -> bool {
+        self.current().wired()
+    }
+
+    fn apply<'a>(
+        &'a self,
+        change: &'a ApprovedChange,
+        now: DateTime<Utc>,
+    ) -> PortFuture<'a, Result<Activated, ApplyFailure>> {
+        let applier = self.current();
+        Box::pin(async move { applier.apply(change, now).await })
+    }
+}
+
+// ---- T08-6's checks, the kernel's ----
+
+/// What T08-6's seams need from the kernel (T08 §4.7): T05's secret store
+/// and registry, T02's rules, T06's profile table, T04's service
+/// manifests, T11's channel table, the package managers the image has.
+/// Its fields are the crate's: the secret store's unaudited `put` and
+/// `delete` are reached only through the audited endpoints (#347 review).
+pub struct KernelChecks {
+    pub(crate) secrets: Arc<SecretStore>,
+    /// `lib/providers/builtin.toml`.
+    pub(crate) providers: String,
+    /// `lib/policy/builtin.toml`.
+    pub(crate) policy: String,
+    pub(crate) vars: PathVars,
+    /// T05's price table is on.
+    pub(crate) pricing: bool,
+    pub(crate) packages: ImagePackageManagers,
+    /// Step 13's built-in `lisa` (T11 §4.2.2), which a generation's service
+    /// may come after; `None` when the install paths make none.
+    pub(crate) lisa: Option<ServiceManifest>,
+}
+
+impl std::fmt::Debug for KernelChecks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KernelChecks").finish_non_exhaustive()
+    }
+}
+
+/// The directories of the `package-install` profile's `PATH`.
+const PACKAGE_PATH: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
+
+impl KernelChecks {
+    /// From the install: the built-in providers and rules, the path
+    /// variables, the price table, and the package managers the image has.
+    /// apt runs at the next start until T06's `privileged_executor()` is
+    /// wired here (the posture, step 7): V11 says so on the change.
+    ///
+    /// # Errors
+    /// A built-in file cannot be read.
+    pub(crate) fn of(
+        paths: &Paths,
+        secrets: Arc<SecretStore>,
+        pricing: bool,
+    ) -> Result<Self, String> {
+        let read = |path: std::path::PathBuf| {
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+        };
+        let workspace = paths.workspace();
+        let dirs: Vec<&std::path::Path> = PACKAGE_PATH.iter().map(std::path::Path::new).collect();
+        Ok(Self {
+            secrets,
+            providers: read(paths.builtin_providers())?,
+            policy: read(paths.builtin_policy())?,
+            vars: PathVars {
+                andromeda_home: paths.home().to_owned(),
+                workspace: workspace.clone(),
+                lisa_home: paths.lisa_home(),
+                aliases: paths
+                    .workspace_aliases()
+                    .into_iter()
+                    .map(|a| (a, workspace.clone()))
+                    .collect(),
+            },
+            pricing,
+            packages: ImagePackageManagers::probe(false, &dirs),
+            lisa: crate::start::lisa_manifest(paths).ok(),
+        })
+    }
+}
+
+/// T05's store: V7's scan, V10's references.
+struct StoredSecrets<'a>(&'a SecretStore);
+
+impl SecretValues for StoredSecrets<'_> {
+    fn scan(&self, haystack: &[u8]) -> Vec<SecretName> {
+        self.0.scan(haystack)
+    }
+
+    fn contains(&self, name: &SecretName) -> bool {
+        self.0.index().contains(name)
+    }
+}
+
+/// The host of an origin (`scheme://host[:port]`).
+fn origin_host(origin: &str) -> &str {
+    let rest = origin.split_once("://").map_or(origin, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if let Some(v6) = authority.strip_prefix('[') {
+        return v6.split(']').next().unwrap_or(v6);
+    }
+    authority.rsplit_once(':').map_or(authority, |(h, _)| h)
+}
+
+/// T05's registry: V5, V9, V10 (`compile_models`), V12 (`models_direction`).
+pub(crate) struct Models<'a> {
+    pub(crate) builtin: &'a str,
+    pub(crate) secrets: &'a SecretStore,
+}
+
+impl Models<'_> {
+    fn compiled(
+        &self,
+        files: ModelsText<'_>,
+    ) -> Result<
+        (
+            andromeda_gateway::registry::CompiledModels,
+            Vec<andromeda_gateway::registry::Finding>,
+        ),
+        String,
+    > {
+        compile_models(
+            self.builtin,
+            files.providers,
+            files.routes,
+            &self.secrets.index(),
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+impl ModelRegistry for Models<'_> {
+    fn compile(&self, files: ModelsText<'_>) -> Result<ModelFacts, String> {
+        let (models, findings) = self.compiled(files)?;
+        let hosts = upstream_hosts(&models)
+            .iter()
+            .map(|origin| {
+                HostPattern::exact(origin_host(origin))
+                    .map_err(|_| format!("provider origin {origin}: not a host"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let secrets = models
+            .providers()
+            .iter()
+            .filter_map(|p| p.secret.clone())
+            .collect();
+        Ok(ModelFacts {
+            hosts,
+            secrets,
+            warnings: findings.into_iter().map(|f| (f.code, f.message)).collect(),
+        })
+    }
+
+    /// What does not compile on either side cannot be shown no wider.
+    fn direction(&self, old: ModelsText<'_>, new: ModelsText<'_>) -> ChangeDirection {
+        if old == new {
+            return ChangeDirection::Neutral;
+        }
+        match (self.compiled(old), self.compiled(new)) {
+            (Ok((old, _)), Ok((new, _))) => models_direction(&old, &new).direction,
+            _ => ChangeDirection::Loosen,
+        }
+    }
+}
+
+/// T02's rules: V5 (`RuleSet::compile` with the built-in ones), V12
+/// (`rules_direction`).
+struct Rules<'a> {
+    builtin: &'a str,
+    vars: &'a PathVars,
+}
+
+impl Rules<'_> {
+    fn compiled(&self, layer: &[TextFile<'_>]) -> Result<RuleSet, String> {
+        let generation: Vec<RuleSource<'_>> = layer
+            .iter()
+            .map(|f| RuleSource {
+                name: f.path,
+                text: f.text,
+            })
+            .collect();
+        RuleSet::compile(
+            RuleSource {
+                name: "builtin.toml",
+                text: self.builtin,
+            },
+            &generation,
+            self.vars,
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+impl PolicyRules for Rules<'_> {
+    fn check(&self, layer: &[TextFile<'_>]) -> Result<(), String> {
+        self.compiled(layer).map(|_| ())
+    }
+
+    fn direction(&self, old: &[TextFile<'_>], new: &[TextFile<'_>]) -> ChangeDirection {
+        if old == new {
+            return ChangeDirection::Neutral;
+        }
+        match (self.compiled(old), self.compiled(new)) {
+            (Ok(old), Ok(new)) => rules_direction(&old, &new).direction,
+            _ => ChangeDirection::Loosen,
+        }
+    }
+}
+
+/// T04's services (V5, V6): each manifest parsed as the supervisor parses
+/// it (#197 is in: `ServiceManifest::parse` in place of `AfterOrder`), and
+/// the set's start order with step 13's built-in `lisa`, which a
+/// generation's service may come after.
+struct Services<'a> {
+    lisa: Option<&'a ServiceManifest>,
+}
+
+impl ServiceManifests for Services<'_> {
+    fn check(&self, services: &[TextFile<'_>]) -> Result<(), ManifestError> {
+        let mut set: Vec<ServiceManifest> = self.lisa.into_iter().cloned().collect();
+        for f in services {
+            set.push(ServiceManifest::parse(
+                &format!("harness/{}", f.path),
+                f.text,
+                ServiceSource::Generation,
+            )?);
+        }
+        start_order(&set).map(|_| ())
+    }
+}
+
+/// T06's profiles a harness tool may name: the factory's, but not the
+/// package channel's or LISA's own.
+fn harness_profile(profile: &str) -> bool {
+    andromeda_executor::profile::builtin::FACTORY
+        .iter()
+        .any(|(name, _)| *name == profile)
+        && !matches!(profile, "package-install" | "service-lisa")
+}
+
+// ---- the routes ----
+
+/// What the `/v2/changes` handlers share (`Booted.changes`). The checks,
+/// and through them the secret store whose `put` and `delete` are not
+/// audited, stay inside the crate (#347 review):
+///
+/// ```compile_fail
+/// fn reach(s: &andromeda_daemon::change_routes::ChangesState) {
+///     let _ = &s.checks;
+/// }
+/// ```
+#[derive(Clone)]
+pub struct ChangesState {
+    pub service: ChangeService,
+    pub sessions: SessionService,
+    pub store: GenerationStore,
+    pub layout: Layout,
+    pub(crate) checks: Arc<KernelChecks>,
+    /// One submit at a time from `admit` to `submit` (#347 re-review): a
+    /// burst that all passed `admit` would stage its content and then be
+    /// refused for the full queue, with no record to count it by.
+    pub(crate) staging: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl std::fmt::Debug for ChangesState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangesState").finish_non_exhaustive()
+    }
+}
+
+fn bad_request(message: impl Into<String>) -> Response {
+    error(StatusCode::BAD_REQUEST, "bad_request", message, None)
+}
+
+/// T08-5, T08-6, T08-12 refused or failed (00 §4.4): the path codes are
+/// `invalid_change` with the T08 code as the reason.
+fn propose_error(e: &ProposeError) -> Response {
+    let code = e.code();
+    let message = e.to_string();
+    match code {
+        "bad_request" => bad_request(message),
+        "ring0_immutable" => error(StatusCode::FORBIDDEN, code, message, None),
+        "generation_conflict" => error(StatusCode::CONFLICT, code, message, None),
+        "not_found" => error(StatusCode::NOT_FOUND, code, message, None),
+        "internal" => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            message,
+            None,
+        ),
+        reason => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_change",
+            message,
+            Some(json!({"reason": reason})),
+        ),
+    }
+}
+
+fn change_error(e: &ChangeError) -> Response {
+    let (status, code) = e.wire();
+    let details = match e {
+        ChangeError::Apply { code: reason, .. } if reason != code => {
+            Some(json!({"reason": reason}))
+        }
+        _ => None,
+    };
+    error(
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        code,
+        e.to_string(),
+        details,
+    )
+}
+
+/// The §4.5 `change` object: with `operations` as F04 §5.1's details
+/// list them (`{op, domain, path, mode, sha256, size}`, no content: what
+/// the digest covers, #347 review), `restarts` as the preview at submit
+/// gave them, `result` in a final state.
+#[must_use]
+pub fn change_view(rec: &ChangeRecord) -> Value {
+    let p = &rec.proposal;
+    let operations: Vec<Value> = p
+        .operations
+        .iter()
+        .map(|op| match op {
+            Operation::Put {
+                domain,
+                path,
+                mode,
+                sha256,
+                size,
+            } => json!({"op": "put", "domain": domain, "path": path, "mode": mode,
+                        "sha256": sha256, "size": size}),
+            Operation::Delete { domain, path } => {
+                json!({"op": "delete", "domain": domain, "path": path})
+            }
+        })
+        .collect();
+    let mut v = json!({
+        "id": rec.id,
+        "state": rec.state.as_str(),
+        "base_generation": p.base_generation,
+        "digest": p.digest,
+        "title": p.title,
+        "rationale": p.rationale,
+        "proposer": p.proposer,
+        "session": p.session,
+        "rollback_to": p.rollback_to,
+        "operations": operations,
+        "classification": p.classification,
+        "validation": rec.validation,
+        "decision": rec.decision,
+        "restarts": rec.restarts,
+        "tainted": rec.tainted,
+        "created_at": rec.created_at,
+        "updated_at": rec.updated_at,
+    });
+    if rec.state.terminal() {
+        v["result"] = json!(rec.result);
+        v["finished_at"] = json!(rec.finished_at);
+    }
+    v
+}
+
+/// One line of `GET /v2/changes`: no content.
+#[must_use]
+pub fn change_summary(rec: &ChangeRecord) -> Value {
+    let p = &rec.proposal;
+    json!({
+        "id": rec.id,
+        "state": rec.state.as_str(),
+        "base_generation": p.base_generation,
+        "digest": p.digest,
+        "title": p.title,
+        "proposer": p.proposer,
+        "session": p.session,
+        "effect": rec.decision.as_ref().map(|d| d.effect),
+        "created_at": rec.created_at,
+        "updated_at": rec.updated_at,
+        "finished_at": rec.finished_at,
+    })
+}
+
+/// `id` is an open session the harness created: the only session a
+/// harness request may name (T08 §4.5). Unknown, another's, closed and
+/// corrupt are all `false`, one answer.
+async fn own_open_session(sessions: &SessionService, id: SessionId) -> bool {
+    matches!(
+        sessions.get(Principal::Harness, id, 0).await,
+        Ok(SessionView::Full(view)) if view.closed.is_none()
+    )
+}
+
+fn not_own_session() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "the session is not an open session of the harness",
+        None,
+    )
+}
+
+/// Who calls, as the change service sees it: the harness with the
+/// session it names (one of its own open ones), or an operator, who names
+/// none. `None` from the body for an operator.
+async fn caller_of(
+    s: &ChangesState,
+    peer: Peer,
+    session: Option<SessionId>,
+) -> Result<Caller, Response> {
+    match (peer.principal, session) {
+        (Principal::Harness, Some(id)) => {
+            if own_open_session(&s.sessions, id).await {
+                Ok(Caller::Harness(id))
+            } else {
+                Err(not_own_session())
+            }
+        }
+        (Principal::Harness, None) => Err(bad_request("the harness names its session")),
+        (Principal::Operator, None) => Ok(Caller::Operator),
+        (Principal::Operator, Some(_)) => Err(bad_request("only the harness names a session")),
+        // The table admits only the harness and an operator here.
+        _ => Err(error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only the harness and an operator act on changes",
+            None,
+        )),
+    }
+}
+
+/// Follow the broker after a change request (best effort: [`maintain`]
+/// tries again).
+async fn synced(s: &ChangesState) {
+    if let Err(e) = s.service.sync(Utc::now()).await {
+        tracing::warn!(error = %e, "changes could not follow the approval broker");
+    }
+}
+
+fn blocking_failed(e: &tokio::task::JoinError) -> Response {
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal_error",
+        e.to_string(),
+        None,
+    )
+}
+
+/// `POST /v2/changes` (T08 §4.5): 201 with the change in its state after
+/// T02 (`rejected`, `approved` or `awaiting_approval`).
+pub async fn submit(
+    State(s): State<ChangesState>,
+    Extension(peer): Extension<Peer>,
+    body: Bytes,
+) -> Response {
+    let request: ChangeRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => return bad_request(format!("the change: {e}")),
+    };
+    let submitter = match caller_of(&s, peer, request.session).await {
+        Ok(Caller::Harness(_)) => Submitter::Harness,
+        Ok(Caller::Operator) => Submitter::Operator,
+        Err(refused) => return refused,
+    };
+    // From admit to record in a task of its own, holding the staging lock
+    // (#347 re-review): a request dropped mid-way (the client went away,
+    // the connection idled out) leaves the staging to finish, the change
+    // to be recorded and counted, and the lock to be released only then.
+    let task = tokio::spawn(async move {
+        let _staging = Arc::clone(&s.staging).lock_owned().await;
+        staged(&s, request, submitter).await
+    });
+    task.await.unwrap_or_else(|e| blocking_failed(&e))
+}
+
+/// [`submit`] from `admit` on, under the staging lock: before T08-5 stages
+/// anything, `admit` (T08 §4.14: no room, nothing written); the lock is
+/// held until the change is recorded, so what `admit` let in is counted
+/// before the next is asked.
+async fn staged(s: &ChangesState, request: ChangeRequest, submitter: Submitter) -> Response {
+    if let Err(e) = s.service.admit(submitter, Utc::now()) {
+        return change_error(&e);
+    }
+    let (store, layout, checks) = (s.store.clone(), s.layout.clone(), Arc::clone(&s.checks));
+    let made = tokio::task::spawn_blocking(move || {
+        let mut proposal = propose(&store, &layout, &request, submitter)?;
+        let secrets = StoredSecrets(&checks.secrets);
+        let models = Models {
+            builtin: &checks.providers,
+            secrets: &checks.secrets,
+        };
+        let rules = Rules {
+            builtin: &checks.policy,
+            vars: &checks.vars,
+        };
+        let validators = Validators {
+            secrets: &secrets,
+            models: &models,
+            policy: &rules,
+            tool_profiles: &harness_profile,
+            services: &Services {
+                lisa: checks.lisa.as_ref(),
+            },
+            channels: &ChannelUrls,
+            package_managers: &checks.packages,
+            pricing_enabled: checks.pricing,
+        };
+        let validation = validate(&store, &layout, &mut proposal, &validators)?;
+        let preview = preview(&store, &layout, &proposal)?;
+        Ok::<_, ProposeError>((proposal, validation, preview))
+    })
+    .await;
+    let (proposal, validation, preview) = match made {
+        Ok(Ok(made)) => made,
+        Ok(Err(e)) => return propose_error(&e),
+        Err(e) => return blocking_failed(&e),
+    };
+    let recorded = s
+        .service
+        .submit(proposal, &validation, &preview, Utc::now())
+        .await;
+    synced(s).await;
+    match recorded {
+        Ok(rec) => (
+            StatusCode::CREATED,
+            Json(json!({"change": change_view(&rec)})),
+        )
+            .into_response(),
+        Err(e) => change_error(&e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListQuery {
+    state: Option<ChangeState>,
+    limit: Option<usize>,
+}
+
+/// `GET /v2/changes?state=<state>&limit=<n>`: summaries, newest first.
+pub async fn list(
+    State(s): State<ChangesState>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(q) => q,
+        Err(e) => return bad_request(e.body_text()),
+    };
+    let limit = query.limit.unwrap_or(DEFAULT_LIST);
+    if limit == 0 || limit > MAX_LIST {
+        return bad_request(format!("limit is 1–{MAX_LIST}"));
+    }
+    let changes: Vec<Value> = s
+        .service
+        .list(query.state)
+        .iter()
+        .take(limit)
+        .map(change_summary)
+        .collect();
+    Json(json!({"changes": changes})).into_response()
+}
+
+fn change_id(id: &str) -> Result<ChangeId, Response> {
+    id.parse()
+        .map_err(|_| bad_request(format!("{id} is not a change id")))
+}
+
+/// `GET /v2/changes/{id}`: the §4.5 object, with `result` once final. A
+/// read writes nothing: the broker is followed by [`maintain`] and after
+/// each change request, not here (#347 review NOTE).
+pub async fn get_one(State(s): State<ChangesState>, Path(id): Path<String>) -> Response {
+    let id = match change_id(&id) {
+        Ok(id) => id,
+        Err(refused) => return refused,
+    };
+    let Some(rec) = s.service.get(id) else {
+        return change_error(&ChangeError::NotFound(id));
+    };
+    Json(json!({"change": change_view(&rec)})).into_response()
+}
+
+/// `POST /v2/changes/{id}/preview` (T08 §4.11): T08-12's preview, with
+/// the decision's `requires_confirmation` and `why`.
+pub async fn preview_one(State(s): State<ChangesState>, Path(id): Path<String>) -> Response {
+    let id = match change_id(&id) {
+        Ok(id) => id,
+        Err(refused) => return refused,
+    };
+    let Some(rec) = s.service.get(id) else {
+        return change_error(&ChangeError::NotFound(id));
+    };
+    let (store, layout, proposal) = (s.store.clone(), s.layout.clone(), rec.proposal.clone());
+    let made = tokio::task::spawn_blocking(move || preview(&store, &layout, &proposal)).await;
+    let preview = match made {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return propose_error(&e),
+        Err(e) => return blocking_failed(&e),
+    };
+    let decision = rec.decision.as_ref();
+    Json(json!({
+        "change": rec.id,
+        "digest": preview.digest,
+        "classification": preview.classification,
+        "files": preview.files,
+        "effects": preview.effects,
+        "requires_confirmation": decision.is_some_and(|d| d.effect == Effect::Ask),
+        "why": decision.map(|d| d.reasons.clone()).unwrap_or_default(),
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WithdrawBody {
+    #[serde(default)]
+    session: Option<SessionId>,
+}
+
+/// A JSON body, or the default for an empty one (an operator sends none).
+fn body_or_default<T: for<'de> Deserialize<'de> + Default>(body: &Bytes) -> Result<T, Response> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body).map_err(|e| bad_request(format!("the body: {e}")))
+}
+
+/// `POST /v2/changes/{id}/withdraw` (T08 §4.11): the proposing session or
+/// an operator; 409 once final.
+pub async fn withdraw(
+    State(s): State<ChangesState>,
+    Extension(peer): Extension<Peer>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let id = match change_id(&id) {
+        Ok(id) => id,
+        Err(refused) => return refused,
+    };
+    let body: WithdrawBody = match body_or_default(&body) {
+        Ok(b) => b,
+        Err(refused) => return refused,
+    };
+    let by = match caller_of(&s, peer, body.session).await {
+        Ok(by) => by,
+        Err(refused) => return refused,
+    };
+    let withdrawn = s.service.withdraw(id, by, Utc::now()).await;
+    synced(&s).await;
+    match withdrawn {
+        Ok(rec) => Json(json!({"change": change_view(&rec)})).into_response(),
+        Err(e) => change_error(&e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplyBody {
+    expected_digest: String,
+    #[serde(default)]
+    session: Option<SessionId>,
+}
+
+/// `POST /v2/changes/{id}/apply` (T08 §4.8): the change as applied, or
+/// why not. Until the production applier is in, 503 and the change stays
+/// `approved`.
+pub async fn apply(
+    State(s): State<ChangesState>,
+    Extension(peer): Extension<Peer>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let id = match change_id(&id) {
+        Ok(id) => id,
+        Err(refused) => return refused,
+    };
+    let body: ApplyBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(e) => return bad_request(format!("the body: {e}")),
+    };
+    let by = match caller_of(&s, peer, body.session).await {
+        Ok(by) => by,
+        Err(refused) => return refused,
+    };
+    let applied = s
+        .service
+        .apply(id, &body.expected_digest, by, Utc::now())
+        .await;
+    synced(&s).await;
+    match applied {
+        Ok(rec) => Json(json!({"change": change_view(&rec)})).into_response(),
+        Err(e) => change_error(&e),
+    }
+}
+
+/// Step 8's per-change outcomes (#345), settled right after the change
+/// service opens and before anything follows the broker: what a crash
+/// left in `applying`. Ids the service does not know, and changes not
+/// being applied, are skipped; one that cannot be settled stays as it is
+/// for the next start.
+pub async fn settle_recovered(
+    service: &ChangeService,
+    outcomes: Vec<(ChangeId, Recovered)>,
+    now: DateTime<Utc>,
+) {
+    for (change, outcome) in outcomes {
+        match service.recovered(change, outcome, now).await {
+            Ok(Some(rec)) => {
+                tracing::info!(%change, state = rec.state.as_str(), "a change a crash left being applied is settled");
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!(%change, error = %e, "a change a crash left being applied could not be settled");
+            }
+        }
+    }
+}
+
+/// #345's per-change outcome as [`ChangeService::recovered`] takes it, one
+/// arm per variant: `Unknown` (the store names no generation for it) is
+/// not evidence of anything, and is dropped.
+pub(crate) fn recovered_of(outcome: &ChangeOutcome) -> Option<Recovered> {
+    match outcome {
+        ChangeOutcome::Activated {
+            generation,
+            previous,
+            verified,
+        } => Some(Recovered::Activated {
+            generation: *generation,
+            previous: *previous,
+            verified: *verified,
+        }),
+        ChangeOutcome::RolledBack { failures } => Some(Recovered::RolledBack {
+            failures: failures.clone(),
+        }),
+        ChangeOutcome::NotActivated => Some(Recovered::NotActivated),
+        ChangeOutcome::Unknown => None,
+    }
+}
+
+/// What the generation store says of a change still being applied, for
+/// [`settle_stuck`]. Not knowing is never `NotActivated` (ADR 0007): a
+/// change activated but not recorded would go back to `approved` and
+/// could be applied twice. A store that cannot be read is logged, and the
+/// change stays for the next start.
+pub(crate) fn stuck_outcome(store: &GenerationStore, change: ChangeId) -> Option<Recovered> {
+    match crate::start_recovery::outcome_of(store, change) {
+        Ok(ChangeOutcome::Unknown) => None,
+        Ok(outcome) => recovered_of(&outcome),
+        Err(e) => {
+            tracing::warn!(%change, error = %e, "the store cannot say what became of a change being applied; it stays");
+            None
+        }
+    }
+}
+
+/// Every change a crash left in `applying` or `verifying`, settled by what
+/// the generation store says became of it: #345's
+/// `start_recovery::outcome_of`, which still knows after a crash that came
+/// once step 8 had acknowledged the journals (this start's own list does
+/// not survive that). `outcome_of` answers `None` when it cannot tell: the
+/// change stays for the next start.
+pub async fn settle_stuck(
+    service: &ChangeService,
+    outcome_of: impl Fn(ChangeId) -> Option<Recovered>,
+    now: DateTime<Utc>,
+) {
+    let stuck = service
+        .list(Some(ChangeState::Applying))
+        .into_iter()
+        .chain(service.list(Some(ChangeState::Verifying)));
+    let outcomes = stuck
+        .filter_map(|rec| outcome_of(rec.id).map(|outcome| (rec.id, outcome)))
+        .collect();
+    settle_recovered(service, outcomes, now).await;
+}
+
+/// The changes' upkeep while the kernel serves, until `stop`: follow the
+/// broker every [`SYNC_EVERY`] (decisions, expiries, items cancelled by a
+/// closed session), and remove finished records past their keep every
+/// [`RETAIN_EVERY`] (once at the start).
+pub async fn maintain(service: ChangeService, stop: impl std::future::Future<Output = ()>) {
+    tokio::pin!(stop);
+    let mut retained: Option<DateTime<Utc>> = None;
+    loop {
+        let now = Utc::now();
+        if let Err(e) = service.sync(now).await {
+            tracing::warn!(error = %e, "changes could not follow the approval broker");
+        }
+        if retained.is_none_or(|at| now - at >= RETAIN_EVERY) {
+            match service.retain(now).await {
+                Ok(_) => retained = Some(now),
+                Err(e) => tracing::warn!(error = %e, "finished changes could not be removed"),
+            }
+        }
+        tokio::select! {
+            () = tokio::time::sleep(SYNC_EVERY) => {}
+            () = &mut stop => return,
+        }
+    }
+}
