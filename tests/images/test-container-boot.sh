@@ -748,6 +748,9 @@ PENDING_SKIPS = {
     "generation": "T04-3:health-generation-null",
     "approvals": "T04-3:health-approvals-null",
     "disk": "T04-3:health-disk-null",
+    # Third-party MCP servers come from GET /v2/harness (T11-15 deferred,
+    # T11 §4.4.4), which andromedad does not route yet (T08-4).
+    "mcp_servers": "T08-4:harness-not-served",
 }
 # Posture checks that fail in a default container until a step lands, the
 # same way: a failure of anything else fails, and so does an entry that no
