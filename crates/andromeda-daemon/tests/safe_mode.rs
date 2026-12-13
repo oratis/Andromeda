@@ -544,6 +544,14 @@ async fn a_rollback_that_needs_a_person_stays_and_says_why() {
     );
     assert_eq!(on_disk(&path).auto_rollback.unwrap(), pending);
     assert!(safe.health().active);
+    // Once `to` is current (`rescue rollback` without `clear-safe-mode`),
+    // health no longer asks for that rollback; safe mode stays (#336
+    // re-review).
+    let pending_now = safe.health().as_of(g(16));
+    assert_eq!(pending_now.needs_person.map(|p| p.to), Some(15));
+    let done = safe.health().as_of(g(15));
+    assert!(done.active);
+    assert_eq!(done.needs_person, None);
     assert_eq!(
         reload(&path, &audit)
             .at_start(ungood(), &*fake)

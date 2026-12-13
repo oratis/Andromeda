@@ -274,6 +274,39 @@ pub struct KernelRequests {
     pub posture: CurrentPosture,
     /// What each spawn hid, for [`restart_on_new_mounts`].
     pub hidden: Arc<HiddenAtSpawn>,
+    /// Step 10's egress proxy: `lisa` gets a `harness-*` credential of its
+    /// own for each start (T06 §4.9.3; coordinator 2026-12-13, T11 §9
+    /// #13). A generation's service gets none: it has no network in
+    /// v0.2.0. `None`: no proxy, no proxy variables.
+    pub egress: Option<andromeda_executor::EgressConfig>,
+    /// The `harness-*` credential of the `lisa` spawn in progress.
+    pub issued: HarnessIssued,
+}
+
+/// The spawn whose `harness-*` credential is live: one at a time, revoked
+/// before the next start's is issued and whenever the attempt ends.
+///
+/// `ended` does not name the attempt, so revoking takes whatever spawn is
+/// recorded. That relies on the supervisor running a service's attempts
+/// one after another: `Service::after` calls `ended` before the next
+/// attempt's `request` (#404 review). An end processed after the next
+/// start's request would revoke the new spawn's credential: safe (LISA's
+/// proxied requests get 407 until its next start), but an outage.
+#[derive(Debug, Default)]
+pub struct HarnessIssued(std::sync::Mutex<Option<SpawnId>>);
+
+impl HarnessIssued {
+    /// Revoke the live credential, if any, in `table`.
+    fn revoke(&self, table: &andromeda_executor::egress::CredentialTable) {
+        let spawn = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(spawn) = spawn {
+            table.revoke(andromeda_executor::egress::CredentialKind::Harness, spawn);
+        }
+    }
 }
 
 /// The built-in `lisa`: only it may run as the harness account.
@@ -324,13 +357,47 @@ impl ServiceRequests for KernelRequests {
             request.env = launch::environment(&self.paths, &env.set, &unset, &env.web_token)
                 .map_err(|e| RequestError::Refused(e.to_string()))?;
             request.network = NetworkNeed::GatewayOnly;
+            // LISA's own proxied traffic (`web_fetch`): a `harness-*`
+            // credential for this spawn alone, the previous one revoked
+            // first. Model calls stay on this host: NO_PROXY keeps the
+            // loopback off the proxy for a client that honours it; one that
+            // does not (LISA 016c44cf) sends its absolute-form request to
+            // 7780, which serves its own origin as a gateway request (#403),
+            // and every other loopback destination, CONNECT included, is
+            // refused. Only the uppercase names; ALL_PROXY stays unset
+            // (T05 §4.5.4).
+            if let Some(egress) = &self.egress {
+                self.issued.revoke(&egress.credentials);
+                let andromeda_executor::envbuild::ProxyUrl(url) = egress.credentials.issue(
+                    andromeda_executor::egress::CredentialKind::Harness,
+                    spawn_id,
+                    andromeda_executor::egress::EgressGrant::Live,
+                    egress.listen,
+                );
+                *self
+                    .issued
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(spawn_id);
+                request.env.insert("HTTPS_PROXY".into(), url.clone());
+                request.env.insert("HTTP_PROXY".into(), url);
+                request
+                    .env
+                    .entry("NO_PROXY".into())
+                    .or_insert_with(|| "127.0.0.1,localhost,::1".into());
+            }
             Ok(request)
         })
     }
 
-    /// T11 §4.2.2: LISA's token goes when LISA stops, fails or is held.
+    /// T11 §4.2.2: LISA's token goes when LISA stops, fails or is held,
+    /// and its `harness-*` credential with it (every end of an attempt
+    /// comes here: an exit, a crash, a stop, a failure to start).
     fn ended(&self, service: &ServiceManifest) -> BoxFut<'_, ()> {
         let lisa = is_lisa(service);
+        if lisa && let Some(egress) = &self.egress {
+            self.issued.revoke(&egress.credentials);
+        }
         Box::pin(async move {
             if lisa && let Err(error) = self.lisa.revoke().await {
                 tracing::warn!(%error, "LISA's gateway token could not be revoked");
@@ -411,6 +478,8 @@ pub struct ServicesStart<'a> {
     pub posture: CurrentPosture,
     /// What each spawn hid.
     pub hidden: Arc<HiddenAtSpawn>,
+    /// Step 10's egress proxy, for `lisa`'s `harness-*` credential.
+    pub egress: Option<andromeda_executor::EgressConfig>,
     pub audit: Arc<dyn ServiceAudit>,
     /// Safe mode's step 1, run by a failing critical service's own task
     /// before its failure is audited (T04-12, F07 §4.3).
@@ -497,6 +566,8 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
         stopped: Arc::clone(&s.stopped),
         posture: Arc::clone(&s.posture),
         hidden: Arc::clone(&s.hidden),
+        egress: s.egress.clone(),
+        issued: HarnessIssued::default(),
     });
     let start = |services: Vec<ServiceManifest>| {
         let parked = parked(&services);
@@ -544,7 +615,8 @@ pub struct KernelStopHooks {
     /// cuts its streams and revokes every token; the resume clears it.
     gateway: crate::gateway::GatewayStop,
     /// What the stop stopped, and what step 13 registered stopped during
-    /// one: what the resume starts again.
+    /// one: what the resume starts again, with whatever is listed with the
+    /// stop's detail by then (a reload's, #340 follow-up).
     stopped: StdMutex<BTreeSet<String>>,
 }
 
@@ -683,7 +755,20 @@ impl StopHooks for KernelStopHooks {
                     .await
                     .map_err(|e| e.to_string()),
             };
-            let names = std::mem::take(&mut *self.stopped());
+            let mut names = std::mem::take(&mut *self.stopped());
+            // And what was parked with the stop's detail since it ran: a
+            // service a reload added, or kept parked, while the stop was in
+            // force (#340 follow-up).
+            names.extend(
+                self.supervisor
+                    .status()
+                    .into_iter()
+                    .filter(|s| {
+                        s.state == crate::supervisor::ServiceState::Stopped
+                            && s.detail.as_deref() == Some(crate::supervisor::STOPPED_DETAIL)
+                    })
+                    .map(|s| s.name),
+            );
             let critical: BTreeSet<String> = self
                 .supervisor
                 .status()
