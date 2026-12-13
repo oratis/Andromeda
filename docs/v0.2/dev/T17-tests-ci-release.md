@@ -401,6 +401,10 @@ ANDROMEDA_FOOTPRINT_FAILED phase=idle profile=cli form=container arch=amd64 cali
   budgets are 目标值 until calibrated: compare with the [[calibration]] records before raising a number.
 ```
 
+现状（2026-12-13，发布阻塞项）：M0 的 `m0-footprint.yml` 里测控制面的那一步原先把发布版 `andromedad` 不带 `--config` 放进 `measure-lisa` 镜像里跑，跑的是 v0.1 的任务接口，不是发布的 v2 内核（Track A 在 T03-17 发现）。
+现在 [`measure-daemon.py`](../../../tests/footprint/measure-daemon.py) 构建并启动 cli 镜像本身：`andromeda-init` 启动特权助手、`andromedad`（用镜像的 `/etc/andromeda/andromedad.toml`）与 LISA，全新的卷、同样的 cgroup 限额，等 `andromeda --quiet whoami` 经控制 socket 应答，核对只有一个 `andromedad`、以内核账户、在那份部署文件上运行（v0.1 的参数被拒，`tests/ci/test_footprint_daemon.py` 有测试），再采样空闲窗口：每次采样都要有 `base`、`kernel`、`harness` 三组，结果按 `[idle.cli]` 判定（工作集、CPU、各组 PSS，内核不超过 50 MiB）。
+负载下的稳态（会话的最近调用窗口填满）等 T03-17 定义后加上；校准记录取这个 PR 的首轮运行。G-A1（`acceptance.yml` 的 `footprint`）仍按上面的步骤由 T17-8 接上。
+
 ### 4.6 对抗测试与提示注入用例集
 
 **G-S1** 的 M1 报告必须记录 [Q3 机主接口隔离门](./T11-lisa-integration.md#411-web-服务加固) 的实际通过路径及证据。两条路径均缺失、未运行或验证失败时，整项验收失败。

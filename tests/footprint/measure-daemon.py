@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Measure the retained v1 daemon in an otherwise idle M0 container."""
+"""Measure the cli image as it ships, idle: andromeda-init starts the
+privileged helper, andromedad (the v2 kernel, on the image's own deployment
+file) and LISA, in one container on fresh volumes. Each group's PSS, the
+working set and the CPU are held to [idle.cli] in budgets.toml (02 §10:
+the kernel within 50 MiB, T04)."""
 import argparse
 import datetime
-import hashlib
 from host_sample import idle_window, output, read_sample, verified_cgroup
 import json
 import os
@@ -10,108 +13,122 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
-import tempfile
 import time
 import tomllib
-import urllib.request
 import uuid
 
 HERE = Path(__file__).resolve().parent
+# T12 §4.6's run parameters, as tests/images/test-container-boot.sh starts it.
+HOME = "/var/lib/andromeda"
+STOP_SECONDS = 45
+READY_SECONDS = 60
+# The deployment file andromeda-init hands andromedad (images/linux/config).
+CONFIG = "/etc/andromeda/andromedad.toml"
+# The groups an idle container must have (footprint.rs maps accounts to
+# them): init and the helper as root, andromedad as andromeda, LISA as lisa.
+RUNNING = ("base", "kernel", "harness")
 
 
-def check_health(token_path):
-    token = token_path.read_text().strip()
-    request = urllib.request.Request("http://127.0.0.1:7777/healthz",
-                                     headers={"Authorization": "Bearer " + token})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=1) as response:
-        if json.load(response)["api_version"] != "v1":
-            raise RuntimeError("unexpected daemon API version")
+def wait_ready(cid, start):
+    """Until `andromeda --quiet whoami` answers over the control socket,
+    which only the v2 kernel serves."""
+    while subprocess.run(["docker", "exec", cid, "andromeda", "--quiet", "whoami"],
+                         capture_output=True, timeout=10).returncode != 0:
+        if json.loads(output("docker", "inspect", cid))[0]["State"]["Running"] is not True:
+            raise RuntimeError("the container stopped before andromeda whoami answered")
+        if time.monotonic() - start > READY_SECONDS:
+            raise RuntimeError(f"andromeda --quiet whoami did not answer within {READY_SECONDS}s")
+        time.sleep(0.5)
+
+
+def kernel_argv(cid):
+    """andromedad's command line: one process, as the kernel account, on
+    the deployment file (not the v0.1 task API's flags)."""
+    rows = [line.split(None, 1) for line in output("docker", "exec", cid, "ps", "-eo", "uid=,args=").splitlines()]
+    daemons = [row for row in rows if len(row) == 2 and row[1].split()[0] == "/usr/bin/andromedad"]
+    if len(daemons) != 1:
+        raise RuntimeError(f"expected one andromedad, found {len(daemons)}")
+    uid, argv = daemons[0]
+    if output("docker", "exec", cid, "id", "-u", "andromeda") != uid:
+        raise RuntimeError(f"andromedad runs as uid {uid}, not the kernel account")
+    if f"--config {CONFIG}" not in argv:
+        raise RuntimeError(f"andromedad does not run on {CONFIG}: {argv}")
+    return argv
+
+
+def exceeded_budgets(observed, idle):
+    exceeded = [key for key in ("working_set_bytes", "cpu_percent_of_one_core") if observed[key] > idle[key]]
+    exceeded += [group["name"] + " PSS" for group in idle["groups"]
+                 if observed["group_pss_bytes"].get(group["name"], 0) > group["pss_bytes"]]
+    return exceeded
 
 
 def measure(args, report):
     budgets = tomllib.loads((HERE / "budgets.toml").read_text())
     limits, idle = budgets["limits"], budgets["idle"]["cli"]
     mem = limits["memory_bytes"]
-    binary = args.binary.resolve(strict=True)
+    info = json.loads(output("docker", "image", "inspect", args.image))[0]
     arch = {"aarch64": "arm64", "x86_64": "amd64"}[platform.machine()]
-    if output("docker", "image", "inspect", "-f", "{{.Architecture}}", args.image) != arch:
+    if info["Architecture"] != arch:
         raise ValueError("host and image architecture must match")
-    report.update(arch=arch, kernel=platform.release(), limits=limits,
-                  binary_bytes=binary.stat().st_size, binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
-    name = "m0-control-" + uuid.uuid4().hex
+    labels = info["Config"].get("Labels") or {}
+    report.update(arch=arch, kernel=platform.release(), limits=limits, image=args.image, image_id=info["Id"],
+                  build_id=labels.get("io.andromeda.build-id"), profile_label=labels.get("io.andromeda.profile"))
+    if labels.get("io.andromeda.profile") != "cli":
+        raise ValueError(f"{args.image} is not the cli image")
+    name = "footprint-cli-" + uuid.uuid4().hex
+    volumes = [name + "-state", name + "-ws"]
     try:
+        for volume in volumes:
+            output("docker", "volume", "create", volume)
         start = time.monotonic()
-        daemon_args = ["/andromedad", "--auth-token-file", "/state/token", "--state-dir", "/state/store"]
-        run = ["docker", "run", "-d", "--name", name, "--network", "none",
-               "--cpus", str(limits["cpus"]), "--memory", str(mem), "--memory-swap",
-               str(mem + limits["swap_bytes"]), "--tmpfs", "/state:uid=950,gid=950,mode=0700",
-               "--mount", f"type=bind,src={binary},dst=/andromedad,readonly", "--no-healthcheck"]
-        if args.with_lisa:
-            cid = output(*run, "-e", "LISA_BASE_URL=http://127.0.0.1:7780/v1",
-                         "-e", "LISA_API_KEY=mock-footprint", "-e", "LISA_MODEL=m0-echo",
-                         "-e", "LISA_MODEL_SMALL=m0-echo", args.image)
-            output("docker", "exec", "-d", "--user", "950:950", cid, *daemon_args)
-        else:
-            cid = output(*run, "--read-only", "--user", "950:950", "--entrypoint",
-                         daemon_args[0], args.image, *daemon_args[1:])
+        cid = output("docker", "run", "-d", "--name", name, "--network", "none",
+                     "--cpus", str(limits["cpus"]), "--memory", str(mem),
+                     "--memory-swap", str(mem + limits["swap_bytes"]), "--stop-timeout", str(STOP_SECONDS),
+                     "--tmpfs", "/run:rw,nosuid,nodev,mode=0755,size=16m",
+                     "-v", f"{volumes[0]}:{HOME}", "-v", f"{volumes[1]}:/workspace", args.image)
+        wait_ready(cid, start)
+        report["ready_seconds"] = round(time.monotonic() - start, 3)
+        report["andromedad"] = kernel_argv(cid)
         pid = output("docker", "inspect", "-f", "{{.State.Pid}}", cid)
         proc = Path("/proc") / pid
-        if args.with_lisa:
-            from measure import wait_ready
-            wait_ready(["nsenter", "-t", pid, "-n", "--", "curl", "--noproxy", "*", "--max-time", "2", "-fsS"])
-        for _ in range(30):
-            health = subprocess.run(["nsenter", "-t", pid, "-n", "--", sys.executable,
-                                     __file__, "--probe", proc / "root/state/token"],
-                                    capture_output=True, timeout=3)
-            if health.returncode == 0:
-                break
-            time.sleep(0.1)
-        else:
-            raise RuntimeError("authenticated health probe failed")
-        report["ready_seconds"] = round(time.monotonic() - start, 3)
         cg = verified_cgroup(proc, cid, limits)
-        with tempfile.NamedTemporaryFile(mode="w") as accounts:
-            accounts.write("andromeda:x:950:950::/:/usr/sbin/nologin\nlisa:x:951:951::/:/usr/sbin/nologin\n")
-            accounts.flush()
-            def sample():
-                reading = read_sample(args.sampler, cg, accounts.name)
-                groups = reading["group_pss_bytes"]
-                if groups["kernel"] == 0 or (args.with_lisa and groups["harness"] == 0):
-                    raise RuntimeError("an expected service is missing from the measured cgroup")
-                return reading
-            report["idle"] = idle_window(sample, idle)
-        if args.with_lisa:
-            limit = mem // 4
-            report["quarter_memory_limit_bytes"] = limit
-            if report["idle"]["working_set_bytes"] > limit:
-                raise RuntimeError("combined M0 working set exceeded one quarter of the memory limit")
+
+        def sample():
+            reading = read_sample(args.sampler, cg, proc / "root/etc/passwd")
+            missing = [group for group in RUNNING if reading["group_pss_bytes"].get(group, 0) == 0]
+            if missing:
+                raise RuntimeError("missing from the measured cgroup: " + ", ".join(missing))
+            return reading
+
+        report["idle"] = idle_window(sample, idle)
+        # Steady state under load (sessions with full recent-call windows)
+        # follows once T03-17 defines it.
+        report["load"] = "idle"
         state = json.loads(output("docker", "inspect", cid))[0]
         if not state["State"]["Running"] or state["State"]["OOMKilled"] or state["RestartCount"]:
-            raise RuntimeError("daemon stopped, restarted or incurred an OOM kill")
+            raise RuntimeError("the container stopped, restarted or incurred an OOM kill")
+        report["exceeded_targets"] = exceeded_budgets(report["idle"], idle)
+        if report["exceeded_targets"] and budgets["calibrated"]:
+            raise RuntimeError("idle budgets exceeded: " + ", ".join(report["exceeded_targets"]))
     finally:
-        subprocess.run(["docker", "rm", "-fv", name], capture_output=True, timeout=15)
+        subprocess.run(["docker", "rm", "-fv", name], capture_output=True, timeout=60)
+        subprocess.run(["docker", "volume", "rm", "-f", *volumes], capture_output=True, timeout=30)
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--probe":
-        check_health(Path(sys.argv[2]))
-        return 0
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--with-lisa", action="store_true", help="run LISA and andromedad in one cgroup")
-    parser.add_argument("--image", required=True)
+    parser.add_argument("--image", required=True, help="the cli image (images/linux/build.sh --target cli)")
     parser.add_argument("--sampler", required=True)
-    parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--commit", required=True)
-    parser.add_argument("--target", required=True)
     args = parser.parse_args()
-    report = {"schema": 1, "profile": "andromedad-and-lisa" if args.with_lisa else "andromedad-only", "commit": args.commit,
-              "target": args.target, "date": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+    report = {"schema": 2, "profile": "cli", "commit": args.commit,
+              "date": datetime.datetime.now(datetime.timezone.utc).isoformat()}
     try:
         if sys.platform != "linux" or os.geteuid() != 0:
             raise RuntimeError("run on the native Linux Docker host as root")
         measure(args, report)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+    except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         report["error"] = str(exc)
     print(json.dumps(report, indent=2))
     return int("error" in report)
