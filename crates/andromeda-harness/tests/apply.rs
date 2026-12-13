@@ -18,6 +18,7 @@ use andromeda_harness::apply::{
 use andromeda_harness::change::{ChangeRequest, Proposal, Submitter, propose};
 use andromeda_harness::store::{Domain, Entry, EntryOp, GenerationStore, Manifest, Meta, Source};
 use andromeda_harness::view::{Layout, ensure_active, linked_generation};
+use andromeda_lisa::{Owners, prepare_lisa_home};
 use chrono::Utc;
 use serde_json::{Value, json};
 
@@ -90,13 +91,23 @@ impl Home {
             views: dir.0.join("home/harness.d"),
             link: dir.0.join("home/harness"),
         };
+        // `LISA_HOME` as T11's preflight leaves it before LISA starts:
+        // `skills/`, `plugins/`, `.home/`, `config.env` and the three kept
+        // root files with their placeholders.
         let lisa = dir.0.join("home/lisa");
-        for sub in ["skills", "plugins"] {
-            fs::create_dir_all(lisa.join(sub)).unwrap();
-        }
+        fs::create_dir_all(&lisa).unwrap();
+        let gid = fs::metadata(&lisa).unwrap().gid();
+        prepare_lisa_home(
+            &lisa,
+            &Owners {
+                kernel_uid: rustix::process::geteuid().as_raw(),
+                kernel_gid: gid,
+                harness_gid: gid,
+            },
+        )
+        .unwrap();
         // `kernel/` exists from the start (T04 §4.11 step 3).
         fs::create_dir_all(dir.0.join("home/kernel")).unwrap();
-        let gid = fs::metadata(&lisa).unwrap().gid();
         let store = GenerationStore::open(&dir.0.join("home/generations")).unwrap();
         ensure_active(&store, &view, Utc::now()).unwrap();
         let layout = ApplyLayout {

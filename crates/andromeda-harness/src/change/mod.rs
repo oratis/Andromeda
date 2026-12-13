@@ -17,6 +17,7 @@ mod table;
 mod validate;
 mod wire;
 
+pub(crate) use base64::encode as encode_base64;
 pub use preview::{
     DIFF_TIMEOUT, Effects, FactoryStep, FileDiff, GenerationDiff, MAX_DIFF_BYTES, PackageEffects,
     Preview, generation_diff, preview,

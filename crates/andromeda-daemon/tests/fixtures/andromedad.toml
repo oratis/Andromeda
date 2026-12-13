@@ -18,7 +18,7 @@ workspace_group = "andromeda-ws"
 
 [listen]
 control = "/run/andromeda/andromedad.sock"
-viewer = "/run/andromeda/viewer.sock"   # "" switches the read-only listener off
+viewer = ""                              # off; a path, e.g. "/run/andromeda/viewer.sock", opens it
 gateway = "127.0.0.1:7780"
 legacy_tasks_tcp = ""                   # "" = no v0.1 TCP listener
 

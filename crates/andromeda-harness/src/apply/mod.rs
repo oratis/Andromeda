@@ -18,7 +18,11 @@
 //! and discards N+1. [`recover`] finishes the job after a crash: it aligns
 //! the paths of an unfinished journal to `current`, whichever side of the
 //! switch the crash fell on.
+//!
+//! The drift scan (§4.9, T08-13) is here too: [`scan`], then [`adopt`],
+//! [`revert`] and [`repair_view`] for what it finds.
 
+mod drift;
 mod history;
 mod journal;
 mod lisa;
@@ -29,6 +33,10 @@ use std::path::{Path, PathBuf};
 use andromeda_core::{ChangeId, GenerationId, HarnessKind, Paths};
 use chrono::{DateTime, Utc};
 
+pub use drift::{
+    Adopted, Drift, Found, Reverted, Reverts, UnnamedEntry, adopt, remove_unnamed, repair_view,
+    revert, scan,
+};
 pub use history::{
     Fallback, FallbackGate, Observation, Rollback, SafeMode, fallback_at_start, mark_good,
     mark_observed, observation, rollback, set_pin,
@@ -367,7 +375,6 @@ pub(crate) fn activate_new(
     packages: Packages<'_>,
 ) -> Result<Applied, ApplyError> {
     let (store, layout, previous, base) = (from.store, from.layout, from.generation, from.manifest);
-    let generation = manifest.generation;
     let changes = lisa_changes(store, &layout.view, base, manifest)?;
     let drifted = lisa::preflight(&layout.lisa_home, &changes)?;
     if !drifted.is_empty() {
@@ -376,6 +383,23 @@ pub(crate) fn activate_new(
             paths: drifted,
         });
     }
+    finish(from, change, manifest, meta, &changes, packages)
+}
+
+/// Steps 3–7 once the LISA paths to align are known: `changes`, or none
+/// when the LISA domain holds the new content already (adopted drift).
+/// The package diff and the affected parts come first, before anything is
+/// written.
+pub(crate) fn finish(
+    from: &Current<'_>,
+    change: &ChangeId,
+    manifest: &Manifest,
+    meta: &Meta,
+    changes: &[lisa::Change],
+    packages: Packages<'_>,
+) -> Result<Applied, ApplyError> {
+    let (store, layout, previous, base) = (from.store, from.layout, from.generation, from.manifest);
+    let generation = manifest.generation;
     let (package_diff, packages) = match packages {
         Packages::Run(step) => (package_diff(store, &layout.view, base, manifest)?, step),
         Packages::Leave => (None, &NoPackages as &dyn PackageStep),
@@ -391,7 +415,7 @@ pub(crate) fn activate_new(
         lock: from.lock,
         layout,
         packages,
-        changes: &changes,
+        changes,
         journal: journal::Journal {
             change: *change,
             from: previous,
@@ -704,6 +728,18 @@ fn meta_of(request: &Request<'_>, parent: GenerationId, generation: GenerationId
     }
 }
 
+/// What `manifest` puts at a LISA-domain path on disk: its content, or a
+/// kept root file's placeholder when it has none (T11 §4.12).
+fn lisa_content(
+    store: &GenerationStore,
+    layout: &Layout,
+    manifest: &Manifest,
+    path: &str,
+) -> Result<Option<(u32, Vec<u8>)>, ApplyError> {
+    let content = crate::change::effective_content(store, layout, manifest, Domain::Lisa, path)?;
+    Ok(lisa::on_disk(path, content))
+}
+
 /// The LISA-domain paths whose content differs between two generations.
 fn lisa_changes(
     store: &GenerationStore,
@@ -720,8 +756,8 @@ fn lisa_changes(
         .collect();
     let mut out = Vec::new();
     for path in paths {
-        let before = crate::change::effective_content(store, layout, from, Domain::Lisa, path)?;
-        let after = crate::change::effective_content(store, layout, to, Domain::Lisa, path)?;
+        let before = lisa_content(store, layout, from, path)?;
+        let after = lisa_content(store, layout, to, path)?;
         if before != after {
             out.push(lisa::Change {
                 path: path.to_owned(),
@@ -903,8 +939,7 @@ pub fn recover(
         let manifest = store.manifest(current)?;
         let mut targets = Vec::new();
         for p in &journal.paths {
-            let want =
-                crate::change::effective_content(store, &layout.view, &manifest, Domain::Lisa, p)?;
+            let want = lisa_content(store, &layout.view, &manifest, p)?;
             targets.push((p.clone(), want));
         }
         lisa::align(&layout.lisa_home, layout.groups, &targets)?;
@@ -988,18 +1023,24 @@ pub fn lisa_mismatches(
     generation: GenerationId,
 ) -> Result<Vec<String>, ApplyError> {
     let manifest = store.manifest(generation)?;
+    // The generation's files, and the kept root files it may not have.
+    let paths: BTreeSet<&str> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.domain == Domain::Lisa)
+        .map(|e| e.path.as_str())
+        .chain(
+            andromeda_lisa::prepare::PLACEHOLDERS
+                .iter()
+                .map(|(p, _)| *p),
+        )
+        .collect();
     let mut out = Vec::new();
-    for entry in manifest.entries.iter().filter(|e| e.domain == Domain::Lisa) {
-        let want = crate::change::effective_content(
-            store,
-            &layout.view,
-            &manifest,
-            Domain::Lisa,
-            &entry.path,
-        )?;
+    for path in paths {
+        let want = lisa_content(store, &layout.view, &manifest, path)?;
         let want = want.as_ref().map(|(_, b)| b.as_slice());
-        if !lisa::strict_holds(&layout.lisa_home, &entry.path, want)? {
-            out.push(entry.path.clone());
+        if !lisa::strict_holds(&layout.lisa_home, path, want)? {
+            out.push(path.to_owned());
         }
     }
     Ok(out)
