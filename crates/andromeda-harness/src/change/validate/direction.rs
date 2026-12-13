@@ -7,7 +7,10 @@
 //!   lower limit or a limit where there was none tightens, the opposite
 //!   loosens;
 //! - the posture overrides follow T07 §4.7 ([`PostureOverrides::direction`]);
-//! - `[loop]` is neutral;
+//! - `[loop]`: a higher `max_iterations` or turning `compact` off loosens
+//!   (more model calls per turn, longer contexts: more budget burned), the
+//!   opposite tightens (T02's owner, 2026-12-12; an untainted session's
+//!   raise was allowed unasked while it counted as neutral);
 //! - the store's own safety margins: keeping fewer generations or for
 //!   fewer days, marking a generation good sooner, scanning for drift less
 //!   often, or giving verification longer loosens.
@@ -35,6 +38,8 @@ pub fn harness_direction(old: &HarnessToml, new: &HarnessToml) -> ChangeDirectio
         ),
         budgets(&o.budget, &n.budget),
         PostureOverrides::direction(&o.posture, &n.posture),
+        lower_tightens(o.loop_.max_iterations, n.loop_.max_iterations),
+        on_tightens(o.loop_.compact, n.loop_.compact),
         higher_tightens(o.generations.keep, n.generations.keep),
         higher_tightens(o.generations.keep_days, n.generations.keep_days),
         higher_tightens(
@@ -75,6 +80,15 @@ fn lower_tightens(old: u32, new: u32) -> ChangeDirection {
 
 fn higher_tightens(old: u32, new: u32) -> ChangeDirection {
     lower_tightens(new, old)
+}
+
+/// A safety switch: turning it on tightens, off loosens.
+fn on_tightens(old: bool, new: bool) -> ChangeDirection {
+    match (old, new) {
+        (false, true) => Tighten,
+        (true, false) => Loosen,
+        _ => Neutral,
+    }
 }
 
 /// A limit where there was none, or a lower one, tightens; dropping a
@@ -167,9 +181,16 @@ mod tests {
         assert_eq!(d("[budget.origin_daily.task]\nrequests = 1\n", ""), Loosen);
         assert_eq!(d("", "[posture]\nforce_kind = \"personal\"\n"), Tighten);
         assert_eq!(d("", "[posture]\nassume_boundary = \"vm\"\n"), Loosen);
+        // `[loop]` from the defaults (32, compact on).
+        assert_eq!(d("", "[loop]\nmax_iterations = 64\n"), Loosen);
+        assert_eq!(d("", "[loop]\nmax_iterations = 8\n"), Tighten);
+        assert_eq!(d("", "[loop]\nmax_iterations = 32\n"), Neutral);
+        assert_eq!(d("", "[loop]\ncompact = false\n"), Loosen);
+        assert_eq!(d("[loop]\ncompact = false\n", ""), Tighten);
         assert_eq!(
-            d("", "[loop]\nmax_iterations = 64\ncompact = false\n"),
-            Neutral
+            d("", "[loop]\nmax_iterations = 8\ncompact = false\n"),
+            Loosen,
+            "one loosening makes the whole a loosening"
         );
         assert_eq!(d("", "[generations]\nkeep = 5\n"), Loosen);
         assert_eq!(
