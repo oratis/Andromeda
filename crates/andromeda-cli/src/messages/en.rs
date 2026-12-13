@@ -1726,8 +1726,8 @@ fn rescue(message: &RescueMsg) -> String {
         }
         RescueMsg::RoutesOnlinePrompt { current, files } => format!(
             "andromedad is running: a change will make {files} the factory's in a new generation \
-             (the current one is {}), approved here as you and verified as for any activation. \
-             Continue? [y/N] ",
+             (the current one is {}), verified as for any activation; should andromedad ask for an \
+             approval, it is given with a confirmation code. Continue? [y/N] ",
             or_unknown(*current)
         ),
         RescueMsg::RoutesOnlineRefused { change, reasons } => format!(
@@ -1738,22 +1738,39 @@ fn rescue(message: &RescueMsg) -> String {
              and the generation passed its verification.",
             or_unknown(*generation)
         ),
-        RescueMsg::RoutesOnlineEnded {
+        RescueMsg::RoutesOnlineRolledBack { change, reason } => format!(
+            "Change {change} was rolled back: the new generation failed its verification ({reason}). \
+             The model routes are as they were."
+        ),
+        RescueMsg::RoutesOnlineSuperseded { change } => format!(
+            "Another generation was activated while change {change} waited: it was not applied. \
+             Run the command again."
+        ),
+        RescueMsg::RoutesOnlineUnknown { change, why } => format!(
+            "Change {change} was submitted, but what became of it is not known ({why}): \
+             `andromeda rescue status` shows the current generation."
+        ),
+        RescueMsg::RoutesOnlineUnverified {
+            generation,
             change,
-            state,
-            reason,
+            code,
         } => format!(
-            "Change {change} ended {state}{}: the model routes are unchanged.",
-            if reason.is_empty() {
-                String::new()
-            } else {
-                format!(" ({reason})")
-            }
+            "Generation {} (change {change}) was applied, but its verification failed and it could \
+             not be rolled back ({code}): it needs a person. Run `andromeda doctor`.",
+            or_unknown(*generation)
         ),
-        RescueMsg::RoutesOnlineUnclear { field } => format!(
-            "andromedad's answer to the change did not carry {field}: nothing was applied; see \
-             `andromeda change list` for what was submitted."
+        RescueMsg::RoutesOnlineNeedsApproval { change, reasons } => format!(
+            "andromedad asks for an approval of change {change} ({reasons}). This CLI does not \
+             approve changes yet (it cannot check a change's digest): the change is left awaiting \
+             approval, for the console. Nothing was applied."
         ),
+        RescueMsg::RoutesOnlineUnclear { field, change } => match change {
+            Some(change) => format!(
+                "andromedad's answer about change {change} did not carry {field}: nothing was \
+                 applied; `andromeda rescue status` shows the current generation."
+            ),
+            None => format!("andromedad's answer did not carry {field}: nothing was submitted."),
+        },
         RescueMsg::RoutesOnlineMoved { view, current } => format!(
             "The active view is generation {}, andromedad's current one is {current}: a \
              generation is being activated. Nothing was submitted; run the command again.",

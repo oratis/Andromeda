@@ -2290,18 +2290,21 @@ fn rollback_online_tells_an_unknown_generation_from_a_missing_route() {
     }
 }
 
-/// A daemon answering by request line: the first `(prefix, status, body)`
-/// whose prefix starts the line; `GET /v2/health` is `health`. Every
-/// request is logged as `"<line> <body>"`.
-fn andromedad_routes(
+/// A daemon answering by request line: the first `(prefix, answers)` whose
+/// prefix starts the line answers with its next `(status, body)`, the last
+/// one again once they run out; status 0 closes the connection without an
+/// answer. `GET /v2/health` is `health`. Every request is logged as
+/// `"<line> <body>"`.
+fn andromedad_script(
     socket: &Path,
     health: &'static str,
-    routes: Vec<(&'static str, u16, &'static str)>,
+    routes: Vec<(String, Vec<(u16, String)>)>,
 ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
     let listener = UnixListener::bind(socket).unwrap();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let log = std::sync::Arc::clone(&seen);
     std::thread::spawn(move || {
+        let mut used = vec![0_usize; routes.len()];
         for stream in listener.incoming().flatten() {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut first = String::new();
@@ -2323,16 +2326,21 @@ fn andromedad_routes(
                 .unwrap()
                 .push(format!("{first} {}", String::from_utf8_lossy(&sent)));
             let (status, body) = if first.starts_with("GET /v2/health") {
-                (200, health)
+                (200, health.to_owned())
+            } else if let Some(i) = routes.iter().position(|(p, _)| first.starts_with(p)) {
+                let answers = &routes[i].1;
+                let answer = answers[used[i].min(answers.len() - 1)].clone();
+                used[i] += 1;
+                answer
             } else {
-                routes
-                    .iter()
-                    .find(|(prefix, _, _)| first.starts_with(prefix))
-                    .map_or(
-                        (404, r#"{"error":"not_found","message":"no route"}"#),
-                        |r| (r.1, r.2),
-                    )
+                (
+                    404,
+                    r#"{"error":"not_found","message":"no route"}"#.to_owned(),
+                )
             };
+            if status == 0 {
+                continue;
+            }
             let mut stream = stream;
             let _ = write!(
                 stream,
@@ -2344,48 +2352,92 @@ fn andromedad_routes(
     seen
 }
 
+/// The same with one fixed answer per route.
+fn andromedad_routes(
+    socket: &Path,
+    health: &'static str,
+    routes: Vec<(&'static str, u16, &'static str)>,
+) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    andromedad_script(
+        socket,
+        health,
+        routes
+            .into_iter()
+            .map(|(p, status, body)| (p.to_owned(), vec![(status, body.to_owned())]))
+            .collect(),
+    )
+}
+
 const ONLINE_HEALTH: &str = r#"{"status":"ok","stopped":{"active":false},"current":3,"good":2}"#;
 
-/// T10 §4.8, F07 §3.1 (form A, coordinator 2026-12-13): online, the
-/// operator's change makes the model files the factory's: only the file
-/// that differs is put, with the factory's bytes; the operator approves
-/// its digest (surface `cli`) and applies it; the output names the new
-/// generation and that the files now carry an overlay (the pin).
+// The shapes andromedad answers with (change_routes.rs, changes.rs
+// `submit` and `ChangeError::wire`, approvals_api.rs `decide`).
+const CHANGE: &str = "0b6f2c1e-7a2d-4c3b-9e1f-5a6b7c8d9e0f";
+const APPROVAL: &str = "7f6c9a1e-2b3d-4e5f-8a9b-0c1d2e3f4a5b";
+
+fn digest() -> String {
+    "ab".repeat(32)
+}
+
+/// `POST /v2/changes`'s 201 for a change in `state`, T02's `decision`.
+fn submitted(state: &str, decision: &Value, result: &Value) -> String {
+    json!({"change": {"id": CHANGE, "state": state, "base_generation": 3, "digest": digest(),
+        "title": "rescue reset-routes", "proposer": "operator", "session": null,
+        "decision": decision, "result": result}})
+    .to_string()
+}
+
+/// `POST /v2/changes/{id}/apply`'s 200: `applied`, unverified when given a code.
+fn applied(unverified: Option<&str>) -> String {
+    let mut result = json!({"generation": 4, "previous": 3});
+    if let Some(code) = unverified {
+        result["verified"] = json!(false);
+        result["code"] = json!(code);
+        result["message"] = json!("model.route did not answer; the rollback failed");
+    }
+    json!({"change": {"id": CHANGE, "state": "applied", "result": result}}).to_string()
+}
+
+fn error(code: &str, message: &str, details: Option<&Value>) -> String {
+    json!({"error": code, "message": message, "details": details}).to_string()
+}
+
+/// T10 §4.8, F07 §3.1 (form A): online, the operator's change makes the
+/// model files the factory's (only the file that differs, the factory's
+/// bytes). T02 allowing it, the change is applied; the output names the
+/// new generation and the pin. What was submitted, applied by the store
+/// itself on a twin volume, makes the files byte-equal to the factory's.
 #[test]
-fn reset_routes_online_submits_approves_and_applies() {
+fn reset_routes_online_submits_and_applies() {
     let v = volume();
     three_generations(&v);
     let socket = v.dir.path().join("andromedad.sock");
-    let seen = andromedad_routes(
+    let allow = json!({"effect": "allow", "reasons": [], "approval": null});
+    let seen = andromedad_script(
         &socket,
         ONLINE_HEALTH,
         vec![
             (
-                "GET /v2/generations",
-                200,
-                r#"{"current":3,"good":2,"generations":[]}"#,
+                "GET /v2/generations".to_owned(),
+                vec![(200, r#"{"current":3,"good":2}"#.to_owned())],
             ),
             (
-                "POST /v2/changes/c1/apply",
-                200,
-                r#"{"change":{"id":"c1","state":"applied","result":{"generation":4}}}"#,
+                format!("POST /v2/changes/{CHANGE}/apply"),
+                vec![(200, applied(None))],
             ),
             (
-                "POST /v2/changes",
-                201,
-                r#"{"change":{"id":"c1","digest":"d1","state":"awaiting_approval","decision":{"effect":"ask","reasons":[],"approval":"a1"}}}"#,
-            ),
-            (
-                "POST /v2/approvals/a1/decide",
-                200,
-                r#"{"id":"a1","state":"approved"}"#,
+                "POST /v2/changes".to_owned(),
+                vec![(201, submitted("approved", &allow, &Value::Null))],
             ),
         ],
     );
     let output = rescue_on(&socket, &v.config, &["--yes", "reset-routes"], true);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let out = text(&output.stdout);
-    assert!(out.contains("Generation 4 is active (change c1)"), "{out}");
+    assert!(
+        out.contains(&format!("Generation 4 is active (change {CHANGE})")),
+        "{out}"
+    );
     assert!(
         out.contains("keep an overlay equal to today's factory content"),
         "{out}"
@@ -2415,15 +2467,13 @@ fn reset_routes_online_submits_approves_and_applies() {
         Some(b64(FACTORY_ROUTES.as_bytes()).as_str()),
         "the factory's bytes"
     );
-    let decided = body("POST /v2/approvals/a1/decide");
     assert_eq!(
-        decided,
-        json!({"decision": "approve", "digest": "d1", "scope": "once", "surface": "cli",
-               "note": "rescue reset-routes"})
+        body(&format!("POST /v2/changes/{CHANGE}/apply")),
+        json!({"expected_digest": digest()})
     );
-    assert_eq!(
-        body("POST /v2/changes/c1/apply"),
-        json!({"expected_digest": "d1"})
+    assert!(
+        !requests.iter().any(|r| r.contains("/decide")),
+        "allowed: nothing to approve"
     );
 
     // What the CLI submitted, applied by the store itself on a twin
@@ -2453,50 +2503,44 @@ fn reset_routes_online_submits_approves_and_applies() {
     assert_eq!(fs::read_to_string(&secret).unwrap(), "sk-test-not-real\n");
 }
 
-/// Online: model files already equal to the factory's submit nothing, and
-/// say so; a refused change is neither approved nor applied; a change that
-/// ends rolled back says the routes are unchanged.
+/// T02 asking (coordinator, 2026-12-13): the approval is T10 §4.6.3's,
+/// and that flow does not approve a change from the CLI (`approvals
+/// approve` cannot check a change's digest): the change waits for the
+/// console, named with T02's reasons; nothing is decided or applied, and
+/// `--yes` approves nothing. An apply that meets 422 `approval_required`
+/// (the decision not yet synced into the change) waits for the sync and is
+/// sent once more.
 #[test]
-fn reset_routes_online_nothing_refused_and_rolled_back() {
-    let v = volume();
-    stored(&v, &[]);
-    let socket = v.dir.path().join("andromedad.sock");
-    let seen = andromedad_routes(
-        &socket,
-        ONLINE_HEALTH,
-        vec![("GET /v2/generations", 200, r#"{"current":1}"#)],
-    );
-    let output = rescue_on(&socket, &v.config, &["--yes", "reset-routes"], true);
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
-    assert!(
-        text(&output.stdout).contains("already the factory's"),
-        "{}",
-        text(&output.stdout)
-    );
-    assert!(!seen.lock().unwrap().iter().any(|r| r.starts_with("POST")));
-    drop(seen);
-
+fn reset_routes_online_leaves_an_ask_to_the_console_and_waits_out_a_sync() {
     let v = volume();
     three_generations(&v);
-    let socket = v.dir.path().join("andromedad.sock");
-    let seen = andromedad_routes(
+    let ask = json!({"effect": "ask", "reasons": [{"code": "adds_egress", "message": "x"}],
+                     "approval": APPROVAL});
+    let socket = v.dir.path().join("ask.sock");
+    let seen = andromedad_script(
         &socket,
         ONLINE_HEALTH,
         vec![
-            ("GET /v2/generations", 200, r#"{"current":3}"#),
             (
-                "POST /v2/changes",
-                201,
-                r#"{"change":{"id":"c2","digest":"d2","decision":{"effect":"deny","reasons":[{"code":"ring0_immutable","message":"x"}],"approval":null}}}"#,
+                "GET /v2/generations".to_owned(),
+                vec![(200, r#"{"current":3}"#.to_owned())],
+            ),
+            (
+                "POST /v2/changes".to_owned(),
+                vec![(201, submitted("awaiting_approval", &ask, &Value::Null))],
             ),
         ],
     );
     let output = rescue_on(&socket, &v.config, &["--yes", "reset-routes"], true);
-    assert_ne!(output.status.code(), Some(0));
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    let err = text(&output.stderr);
     assert!(
-        text(&output.stderr).contains("refused change c2 (ring0_immutable)"),
-        "{}",
-        text(&output.stderr)
+        err.contains(&format!("approval of change {CHANGE} (adds_egress)")),
+        "{err}"
+    );
+    assert!(
+        err.contains("left awaiting approval, for the console"),
+        "{err}"
     );
     let requests = seen.lock().unwrap().clone();
     assert!(
@@ -2506,33 +2550,264 @@ fn reset_routes_online_nothing_refused_and_rolled_back() {
         "{requests:?}"
     );
 
-    let v = volume();
-    three_generations(&v);
-    let socket = v.dir.path().join("andromedad.sock");
-    let _seen = andromedad_routes(
+    let allow = json!({"effect": "allow", "reasons": [], "approval": null});
+    let socket = v.dir.path().join("sync.sock");
+    let seen = andromedad_script(
         &socket,
         ONLINE_HEALTH,
         vec![
-            ("GET /v2/generations", 200, r#"{"current":3}"#),
             (
-                "POST /v2/changes/c3/apply",
-                200,
-                r#"{"change":{"id":"c3","state":"rolled_back","result":{"reason":"model.route failed"}}}"#,
+                "GET /v2/generations".to_owned(),
+                vec![(200, r#"{"current":3}"#.to_owned())],
             ),
             (
-                "POST /v2/changes",
-                201,
-                r#"{"change":{"id":"c3","digest":"d3","decision":{"effect":"allow","reasons":[],"approval":null}}}"#,
+                format!("POST /v2/changes/{CHANGE}/apply"),
+                vec![
+                    (422, error("approval_required", "awaiting_approval", None)),
+                    (200, applied(None)),
+                ],
+            ),
+            (
+                format!("GET /v2/changes/{CHANGE}"),
+                vec![(
+                    200,
+                    json!({"change": {"id": CHANGE, "state": "approved"}}).to_string(),
+                )],
+            ),
+            (
+                "POST /v2/changes".to_owned(),
+                vec![(201, submitted("approved", &allow, &Value::Null))],
             ),
         ],
     );
     let output = rescue_on(&socket, &v.config, &["--yes", "reset-routes"], true);
-    assert_ne!(output.status.code(), Some(0));
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert!(
-        text(&output.stderr).contains("Change c3 ended rolled_back (model.route failed)"),
+        text(&output.stdout).contains("Generation 4 is active"),
         "{}",
-        text(&output.stderr)
+        text(&output.stdout)
     );
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(
+        requests.iter().filter(|r| r.contains("/apply")).count(),
+        2,
+        "{requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.starts_with(&format!("GET /v2/changes/{CHANGE}"))),
+        "{requests:?}"
+    );
+}
+
+/// One online `reset-routes` against a daemon answering the generations,
+/// the submission and the apply as given; its output and the requests.
+fn online_once(
+    v: &Volume,
+    name: &str,
+    generations: &str,
+    submit: (u16, String),
+    apply: (u16, String),
+    args: &[&str],
+) -> (Output, Vec<String>) {
+    let socket = v.dir.path().join(format!("{name}.sock"));
+    let seen = andromedad_script(
+        &socket,
+        ONLINE_HEALTH,
+        vec![
+            (
+                "GET /v2/generations".to_owned(),
+                vec![(200, generations.to_owned())],
+            ),
+            (format!("POST /v2/changes/{CHANGE}/apply"), vec![apply]),
+            ("POST /v2/changes".to_owned(), vec![submit]),
+        ],
+    );
+    let output = rescue_on(&socket, &v.config, args, true);
+    let requests = seen.lock().unwrap().clone();
+    (output, requests)
+}
+
+/// What became of an applied change, as andromedad says it (ADR 0007):
+/// applied but unverified and not rolled back needs a person (exit 8, in
+/// `--json` too, stdout one object); a failed verification rolled back
+/// (422 `invalid_change`, `verification_failed`) and a superseded change
+/// (409) say so; a closed connection leaves it unknown, the change named.
+#[test]
+fn reset_routes_online_says_what_became_of_the_change() {
+    let v = volume();
+    three_generations(&v);
+    let allow = json!({"effect": "allow", "reasons": [], "approval": null});
+    let run =
+        |name: &str,
+         apply: (u16, String),
+         submit: (u16, String),
+         generations: &str,
+         args: &[&str]| { online_once(&v, name, generations, submit, apply, args) };
+    let ok_submit = || (201, submitted("approved", &allow, &Value::Null));
+    let current = r#"{"current":3}"#;
+
+    let (out, _) = run(
+        "unverified",
+        (200, applied(Some("verification_unrecovered"))),
+        ok_submit(),
+        current,
+        &["--yes", "reset-routes"],
+    );
+    assert_eq!(out.status.code(), Some(8), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("needs a person"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(
+        !text(&out.stdout).contains("passed its verification"),
+        "{}",
+        text(&out.stdout)
+    );
+
+    let (out, _) = run(
+        "unverified-json",
+        (200, applied(Some("verification_unrecovered"))),
+        ok_submit(),
+        current,
+        &["--json", "--yes", "reset-routes"],
+    );
+    assert_eq!(out.status.code(), Some(8), "{}", text(&out.stderr));
+    let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(printed["applied"]["change"]["result"]["verified"], false);
+
+    let (out, _) = run(
+        "rolled-back",
+        (
+            422,
+            error(
+                "invalid_change",
+                "model.route failed: no answer",
+                Some(&json!({"reason": "verification_failed"})),
+            ),
+        ),
+        ok_submit(),
+        current,
+        &["--yes", "reset-routes"],
+    );
+    assert_eq!(out.status.code(), Some(8), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("was rolled back"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    let (out, _) = run(
+        "superseded",
+        (409, error("generation_conflict", "current is 5", None)),
+        ok_submit(),
+        current,
+        &["--yes", "reset-routes"],
+    );
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("Run the command again"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    let (out, _) = run(
+        "closed",
+        (0, String::new()),
+        ok_submit(),
+        current,
+        &["--yes", "reset-routes"],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains(&format!(
+            "Change {CHANGE} was submitted, but what became of it is not known"
+        )),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+/// Rejected at submission is a refusal, nothing applied (deny 5, else 6);
+/// an answer without `current` submits nothing; model files already the
+/// factory's submit nothing, and say so.
+#[test]
+fn reset_routes_online_refusals_and_nothing_to_do() {
+    let v = volume();
+    three_generations(&v);
+    let allow = json!({"effect": "allow", "reasons": [], "approval": null});
+    let run =
+        |name: &str,
+         apply: (u16, String),
+         submit: (u16, String),
+         generations: &str,
+         args: &[&str]| { online_once(&v, name, generations, submit, apply, args) };
+    let ok_submit = || (201, submitted("approved", &allow, &Value::Null));
+    let current = r#"{"current":3}"#;
+
+    let rejected = json!({"code": "validation_failed", "message": "x"});
+    let (out, seen) = run(
+        "rejected",
+        (200, applied(None)),
+        (201, submitted("rejected", &Value::Null, &rejected)),
+        current,
+        &["--yes", "reset-routes"],
+    );
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains(&format!("refused change {CHANGE} (validation_failed)")),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!seen.iter().any(|r| r.contains("/apply")), "{seen:?}");
+
+    let deny = json!({"effect": "deny", "reasons": [{"code": "ring0_immutable", "message": "x"}], "approval": null});
+    let (out, _) = run(
+        "denied",
+        (200, applied(None)),
+        (
+            201,
+            submitted("rejected", &deny, &json!({"code": "ring0_immutable"})),
+        ),
+        current,
+        &["--yes", "reset-routes"],
+    );
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
+
+    let (out, seen) = run(
+        "no-current",
+        (200, applied(None)),
+        ok_submit(),
+        r#"{"good":2}"#,
+        &["--yes", "reset-routes"],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("did not carry current: nothing was submitted"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!seen.iter().any(|r| r.starts_with("POST")), "{seen:?}");
+
+    // Already the factory's: nothing is submitted, and it says so.
+    let w = volume();
+    stored(&w, &[]);
+    let socket = w.dir.path().join("andromedad.sock");
+    let seen = andromedad_routes(
+        &socket,
+        ONLINE_HEALTH,
+        vec![("GET /v2/generations", 200, r#"{"current":1}"#)],
+    );
+    let output = rescue_on(&socket, &w.config, &["--yes", "reset-routes"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("already the factory's"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert!(!seen.lock().unwrap().iter().any(|r| r.starts_with("POST")));
 }
 
 /// Online, the files compared are the view of the generation andromedad

@@ -1490,7 +1490,7 @@ fn rescue(message: &RescueMsg) -> String {
             format!("已从 LISA_HOME 删除 {count} 个路径；受代际跟踪的保留。")
         }
         RescueMsg::RoutesOnlinePrompt { current, files } => format!(
-            "andromedad 在运行：将经一次变更在新代际里把 {files} 换成出厂的内容（当前是 {}），由你在这里批准，并像对待任何一次生效那样验证。继续？[y/N] ",
+            "andromedad 在运行：将经一次变更在新代际里把 {files} 换成出厂的内容（当前是 {}），并像对待任何一次生效那样验证；andromedad 要求批准时，用确认码批准。继续？[y/N] ",
             or_unknown(*current)
         ),
         RescueMsg::RoutesOnlineRefused { change, reasons } => {
@@ -1500,21 +1500,32 @@ fn rescue(message: &RescueMsg) -> String {
             "代际 {} 已激活（变更 {change}）：模型路由回到出厂的内容，代际通过了验证。",
             or_unknown(*generation)
         ),
-        RescueMsg::RoutesOnlineEnded {
+        RescueMsg::RoutesOnlineRolledBack { change, reason } => {
+            format!("变更 {change} 已回滚：新代际没有通过验证（{reason}）。模型路由保持原样。")
+        }
+        RescueMsg::RoutesOnlineSuperseded { change } => {
+            format!("变更 {change} 等待期间有别的代际生效：它没有被应用。请再运行一次。")
+        }
+        RescueMsg::RoutesOnlineUnknown { change, why } => format!(
+            "变更 {change} 已提交，但结果不知道（{why}）：`andromeda rescue status` 显示当前代际。"
+        ),
+        RescueMsg::RoutesOnlineUnverified {
+            generation,
             change,
-            state,
-            reason,
+            code,
         } => format!(
-            "变更 {change} 以 {state} 结束{}：模型路由没有改动。",
-            if reason.is_empty() {
-                String::new()
-            } else {
-                format!("（{reason}）")
-            }
+            "代际 {}（变更 {change}）已应用，但没有通过验证，也没能回滚（{code}）：需要人来处理。请运行 `andromeda doctor`。",
+            or_unknown(*generation)
         ),
-        RescueMsg::RoutesOnlineUnclear { field } => format!(
-            "andromedad 对这次变更的应答里没有 {field}：什么都没有应用；已提交的内容见 `andromeda change list`。"
+        RescueMsg::RoutesOnlineNeedsApproval { change, reasons } => format!(
+            "andromedad 要求批准变更 {change}（{reasons}）。这个 CLI 还不批准变更（它无法核对变更的摘要）：变更留在待批准状态，交给 console。什么都没有应用。"
         ),
+        RescueMsg::RoutesOnlineUnclear { field, change } => match change {
+            Some(change) => format!(
+                "andromedad 关于变更 {change} 的应答里没有 {field}：什么都没有应用；`andromeda rescue status` 显示当前代际。"
+            ),
+            None => format!("andromedad 的应答里没有 {field}：什么都没有提交。"),
+        },
         RescueMsg::RoutesOnlineMoved { view, current } => format!(
             "生效中的视图是代际 {}，andromedad 的当前代际是 {current}：有代际正在激活。什么都没有提交；请再运行一次。",
             or_unknown(*view)

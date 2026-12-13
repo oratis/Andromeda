@@ -1,6 +1,6 @@
 //! `rescue reset-routes` with andromedad running (T10 §4.8, F07 §3.1;
 //! coordinator, 2026-12-13, form A): the operator's equivalent change,
-//! submitted, approved and applied through `/v2/changes`.
+//! submitted and applied through `/v2/changes`.
 //!
 //! - **What changes**: `models/providers.toml` and `models/routes.toml`,
 //!   each made byte-equal to the factory's (`defaults/harness/models/`): a
@@ -8,11 +8,16 @@
 //!   missing, a `delete` where the factory has no such file. A file already
 //!   equal is left out; with both equal, nothing is submitted. Secrets are
 //!   not touched.
-//! - **How**: `[y/N]` (or `--yes`), `POST /v2/changes` as the operator, the
-//!   operator's approval of its digest (`POST /v2/approvals/{id}/decide`,
-//!   surface `cli`), then `POST /v2/changes/{id}/apply`; andromedad
+//! - **How**: `[y/N]` (or `--yes`), `POST /v2/changes` as the operator,
+//!   then, T02 allowing it, `POST /v2/changes/{id}/apply`; andromedad
 //!   verifies the generation as for any activation (`model.route`
-//!   included, F07-A7).
+//!   included, F07-A7). Where T02 asks, the approval is T10 §4.6.3's, which
+//!   this CLI does not give a change (it cannot check a change's digest):
+//!   the change is left awaiting approval, named, and nothing is applied.
+//! - **Outcomes** (ADR 0007): applied (exit 0); applied but unverified and
+//!   not rolled back (exit 8, "needs a person"); rolled back after a failed
+//!   verification (exit 8); superseded by another generation (exit 6);
+//!   refused (deny 5, else 6); no answer (exit 1, the change named).
 //! - **Unlike the offline form**: T08's `reset_routes` drops the two
 //!   overlay entries; a change can only put or delete, so the entries stay,
 //!   equal to today's factory content. A later image update that changes
@@ -31,7 +36,7 @@ use super::{exit, failed};
 use crate::client::{Client, ClientError, Method};
 use crate::failure::CliError;
 use crate::messages::{Msg, RescueMsg};
-use crate::output::Output;
+use crate::output::{Output, sanitize_line};
 
 /// The two files reset together (T08 V5 compiles them as a pair).
 pub(super) const FILES: [&str; 2] = ["models/providers.toml", "models/routes.toml"];
@@ -219,7 +224,12 @@ fn resets(current: [Option<File>; 2], factory: &Path) -> Result<Vec<Reset>, Stri
     Ok(out)
 }
 
-/// The operator's change, approved and applied (module doc).
+/// How long the apply waits for an approval to reach its change: the
+/// decision is synced into the change at andromedad's next sync, at most
+/// its 30 s maintenance period (release item 34 syncs at once).
+const SYNC_WAIT: Duration = Duration::from_secs(40);
+
+/// The operator's change, submitted and applied (module doc).
 pub(super) fn online(context: &super::Context) -> Result<(), CliError> {
     let output = context.output;
     let volume = super::volume(output)?;
@@ -228,7 +238,7 @@ pub(super) fn online(context: &super::Context) -> Result<(), CliError> {
         .send(Method::Get, "/v2/generations?limit=1", None)
         .map_err(|e| not_served(output, &client, &e))?;
     let Some(current) = listed["current"].as_u64() else {
-        return Err(failed(output, exit::RUNTIME, RescueMsg::ChangesNotServed));
+        return Err(unclear(output, "current", None));
     };
     // The files of the generation the change is based on: a generation
     // activated after this read fails the apply's compare-and-swap
@@ -267,20 +277,66 @@ pub(super) fn online(context: &super::Context) -> Result<(), CliError> {
     let proposed = client
         .send(Method::Post, "/v2/changes", Some(&body))
         .map_err(|e| not_served(output, &client, &e))?;
-    let (id, digest) = approved(output, &client, &proposed["change"])?;
-    let applied = client
-        .send_within(
-            Method::Post,
-            &format!("/v2/changes/{id}/apply"),
-            Some(&json!({"expected_digest": digest})),
-            APPLY_DEADLINE,
-        )
-        .map_err(|e| CliError::from_client(&e, &client, output))?;
-    if output.json {
-        let both = json!({"proposed": proposed, "applied": applied});
-        return Output::raw(format!("{both}\n").as_bytes());
+    let change = &proposed["change"];
+    let id = text(&change["id"]).ok_or_else(|| unclear(output, "change.id", None))?;
+    let change_digest =
+        text(&change["digest"]).ok_or_else(|| unclear(output, "change.digest", Some(&id)))?;
+    // What T02 decided is the change's state (changes.rs `submit`).
+    match change["state"].as_str() {
+        Some("approved") => {}
+        // T02 asks (degraded principal separation, or what loosens): the
+        // approval is T10 §4.6.3's (coordinator, 2026-12-13), and that flow
+        // does not approve a change from this CLI, which cannot check a
+        // change's digest (`approvals approve`'s `CannotVerify`): the
+        // change waits, named, for the console. `--yes` approves nothing.
+        Some("awaiting_approval") => {
+            let reasons = change["decision"]["reasons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["code"].as_str())
+                .map(sanitize_line)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(failed(
+                output,
+                exit::CONFLICT,
+                RescueMsg::RoutesOnlineNeedsApproval {
+                    change: id,
+                    reasons,
+                },
+            ));
+        }
+        Some("rejected") => return Err(refused(output, change, &id)),
+        other => {
+            return Err(unknown(
+                output,
+                &id,
+                &format!(
+                    "andromedad answered state {}",
+                    sanitize_line(other.unwrap_or("(none)"))
+                ),
+            ));
+        }
     }
-    report(output, id, &applied["change"])
+    let applied = apply(output, &client, &id, &change_digest)?;
+    let outcome = outcome(output, &id, &applied["change"]);
+    if output.json {
+        let all = json!({"proposed": proposed, "applied": applied});
+        Output::raw(format!("{all}\n").as_bytes())?;
+        return outcome.map(|_| ());
+    }
+    let generation = outcome?;
+    output.line(&Msg::Rescue(RescueMsg::RoutesOnlineApplied {
+        generation,
+        change: id,
+    }))?;
+    output.line(&Msg::Rescue(RescueMsg::RoutesPinned))
+}
+
+/// A string field, sanitized, when it is one and not empty.
+fn text(value: &Value) -> Option<String> {
+    value.as_str().filter(|v| !v.is_empty()).map(sanitize_line)
 }
 
 /// A 404 from `GET /v2/generations` or `POST /v2/changes` is a daemon
@@ -293,93 +349,148 @@ fn not_served(output: Output, client: &Client, error: &ClientError) -> CliError 
     }
 }
 
-/// The submitted change's id and digest once it may be applied: `allow`
-/// as it is, `ask` approved by the operator (surface `cli`); `deny`, or an
-/// answer missing what this needs, is refused with nothing applied.
-fn approved(output: Output, client: &Client, change: &Value) -> Result<(String, String), CliError> {
-    let unclear = |field: &str| {
-        failed(
-            output,
-            exit::RUNTIME,
-            RescueMsg::RoutesOnlineUnclear {
-                field: field.to_owned(),
-            },
-        )
-    };
-    let field = |value: &Value, name: &str| {
-        value
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| unclear(name))
-    };
-    let id = field(&change["id"], "change.id")?;
-    let digest = field(&change["digest"], "change.digest")?;
-    match change["decision"]["effect"].as_str() {
-        Some("allow") => {}
-        Some("ask") => {
-            let approval = field(&change["decision"]["approval"], "change.decision.approval")?;
-            let decision = json!({
-                "decision": "approve", "digest": digest, "scope": "once", "surface": "cli",
-                "note": "rescue reset-routes",
-            });
-            client
-                .send(
-                    Method::Post,
-                    &format!("/v2/approvals/{approval}/decide"),
-                    Some(&decision),
-                )
-                .map_err(|e| CliError::from_client(&e, client, output))?;
-        }
-        Some("deny") => {
-            let reasons = change["decision"]["reasons"]
-                .as_array()
-                .map(|all| {
-                    all.iter()
-                        .filter_map(|r| r["code"].as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            return Err(failed(
-                output,
-                exit::CONFLICT,
-                RescueMsg::RoutesOnlineRefused {
-                    change: id,
-                    reasons,
-                },
-            ));
-        }
-        _ => return Err(unclear("change.decision.effect")),
-    }
-    Ok((id, digest))
+fn unclear(output: Output, field: &str, change: Option<&str>) -> CliError {
+    failed(
+        output,
+        exit::RUNTIME,
+        RescueMsg::RoutesOnlineUnclear {
+            field: field.to_owned(),
+            change: change.map(str::to_owned),
+        },
+    )
 }
 
-/// The applied change: its generation and the pin, or the state it ended
-/// in and why.
-fn report(output: Output, id: String, after: &Value) -> Result<(), CliError> {
-    let state = after["state"].as_str().unwrap_or_default();
-    if state != "applied" {
-        let reason = after["result"]["reason"]
-            .as_str()
-            .or_else(|| after["result"]["error"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        return Err(failed(
-            output,
-            exit::RUNTIME,
-            RescueMsg::RoutesOnlineEnded {
-                change: id,
-                state: state.to_owned(),
-                reason,
-            },
-        ));
+/// Submitted, but what became of the change is not known: said, with the
+/// change named (ADR 0007), never "the routes are unchanged".
+fn unknown(output: Output, change: &str, why: &str) -> CliError {
+    failed(
+        output,
+        exit::RUNTIME,
+        RescueMsg::RoutesOnlineUnknown {
+            change: change.to_owned(),
+            why: sanitize_line(why),
+        },
+    )
+}
+
+/// Rejected at submission (state `rejected`): T02's deny is exit 5, as
+/// any policy refusal (failure.rs); a validation or a broker refusal
+/// (`decision` null, or `ask` without an approval) is exit 6. The reasons
+/// are T02's codes, else the result's code.
+fn refused(output: Output, change: &Value, id: &str) -> CliError {
+    let mut reasons: Vec<String> = change["decision"]["reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["code"].as_str())
+        .map(sanitize_line)
+        .collect();
+    if reasons.is_empty()
+        && let Some(code) = text(&change["result"]["code"])
+    {
+        reasons.push(code);
     }
-    output.line(&Msg::Rescue(RescueMsg::RoutesOnlineApplied {
-        generation: after["result"]["generation"].as_u64(),
-        change: id,
-    }))?;
-    output.line(&Msg::Rescue(RescueMsg::RoutesPinned))
+    let exit = if change["decision"]["effect"] == "deny" {
+        exit::POLICY
+    } else {
+        exit::CONFLICT
+    };
+    failed(
+        output,
+        exit,
+        RescueMsg::RoutesOnlineRefused {
+            change: id.to_owned(),
+            reasons: reasons.join(", "),
+        },
+    )
+}
+
+/// `POST /v2/changes/{id}/apply`. An approval not yet in the change (422
+/// `approval_required`: the decision reaches it at the next sync) is
+/// waited for, at most [`SYNC_WAIT`], and the apply sent once more.
+fn apply(output: Output, client: &Client, id: &str, digest: &str) -> Result<Value, CliError> {
+    let path = format!("/v2/changes/{id}/apply");
+    let body = json!({"expected_digest": digest});
+    let send = || client.send_within(Method::Post, &path, Some(&body), APPLY_DEADLINE);
+    let answer = match send() {
+        Err(e) if e.status() == Some(422) && e.code() == Some("approval_required") => {
+            let deadline = std::time::Instant::now() + SYNC_WAIT;
+            loop {
+                let state = client
+                    .send(Method::Get, &format!("/v2/changes/{id}"), None)
+                    .ok()
+                    .and_then(|c| c["change"]["state"].as_str().map(str::to_owned));
+                if state.as_deref() != Some("awaiting_approval")
+                    || std::time::Instant::now() >= deadline
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            send()
+        }
+        answer => answer,
+    };
+    answer.map_err(|e| apply_failed(output, client, id, &e))
+}
+
+/// What andromedad answered when the apply did not succeed (changes.rs
+/// `ChangeError::wire`): a verification that failed is rolled back (422
+/// `invalid_change`, `details.reason: verification_failed`); another
+/// generation activated meanwhile supersedes the change (409
+/// `generation_conflict`); andromedad's other refusals are its own words;
+/// no answer at all leaves the outcome unknown, the change named.
+fn apply_failed(output: Output, client: &Client, id: &str, error: &ClientError) -> CliError {
+    let ClientError::Http(failure) = error else {
+        return unknown(output, id, &error.to_string());
+    };
+    let reason = failure.details.as_ref().map(|d| &d["reason"]);
+    match (failure.status, failure.code.as_deref()) {
+        (422, Some("invalid_change")) if reason.is_some_and(|r| r == "verification_failed") => {
+            failed(
+                output,
+                exit::CHECK_FAILED,
+                RescueMsg::RoutesOnlineRolledBack {
+                    change: id.to_owned(),
+                    reason: sanitize_line(failure.message.as_deref().unwrap_or("")),
+                },
+            )
+        }
+        (409, Some("generation_conflict")) => failed(
+            output,
+            exit::CONFLICT,
+            RescueMsg::RoutesOnlineSuperseded {
+                change: id.to_owned(),
+            },
+        ),
+        _ => CliError::from_client(error, client, output),
+    }
+}
+
+/// The applied change's outcome: the generation it made current, or why
+/// that is not a success. `applied` with `result.verified: false` is a
+/// generation that failed its verification and could not be rolled back
+/// (`verification_unrecovered`): it needs a person (coordinator,
+/// 2026-12-13). Any other state is not known to be anything.
+fn outcome(output: Output, id: &str, after: &Value) -> Result<Option<u64>, CliError> {
+    let generation = after["result"]["generation"].as_u64();
+    match after["state"].as_str() {
+        Some("applied") if after["result"]["verified"] == false => Err(failed(
+            output,
+            exit::CHECK_FAILED,
+            RescueMsg::RoutesOnlineUnverified {
+                generation,
+                change: id.to_owned(),
+                code: text(&after["result"]["code"]).unwrap_or_default(),
+            },
+        )),
+        Some("applied") => Ok(generation),
+        other => Err(unknown(
+            output,
+            id,
+            &format!("andromedad answered state {}", other.unwrap_or("none")),
+        )),
+    }
 }
 
 #[cfg(test)]

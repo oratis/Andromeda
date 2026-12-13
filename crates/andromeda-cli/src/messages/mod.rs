@@ -550,13 +550,34 @@ pub(crate) enum RescueMsg {
         generation: Option<u64>,
         change: String,
     },
-    RoutesOnlineEnded {
+    /// The verification failed and the generation was rolled back.
+    RoutesOnlineRolledBack {
         change: String,
-        state: String,
         reason: String,
+    },
+    /// Another generation was activated while the change waited.
+    RoutesOnlineSuperseded {
+        change: String,
+    },
+    /// Submitted, but what became of it is not known.
+    RoutesOnlineUnknown {
+        change: String,
+        why: String,
+    },
+    /// Applied, but its verification failed and could not be rolled back.
+    RoutesOnlineUnverified {
+        generation: Option<u64>,
+        change: String,
+        code: String,
     },
     RoutesOnlineUnclear {
         field: String,
+        change: Option<String>,
+    },
+    /// T02 asks for an approval, which this CLI cannot give a change.
+    RoutesOnlineNeedsApproval {
+        change: String,
+        reasons: String,
     },
     RoutesOnlineMoved {
         view: Option<u64>,
@@ -2908,8 +2929,12 @@ mod tests {
             RescueMsg::RoutesOnlinePrompt { .. } => "RoutesOnlinePrompt",
             RescueMsg::RoutesOnlineRefused { .. } => "RoutesOnlineRefused",
             RescueMsg::RoutesOnlineApplied { .. } => "RoutesOnlineApplied",
-            RescueMsg::RoutesOnlineEnded { .. } => "RoutesOnlineEnded",
+            RescueMsg::RoutesOnlineRolledBack { .. } => "RoutesOnlineRolledBack",
+            RescueMsg::RoutesOnlineSuperseded { .. } => "RoutesOnlineSuperseded",
+            RescueMsg::RoutesOnlineUnknown { .. } => "RoutesOnlineUnknown",
+            RescueMsg::RoutesOnlineUnverified { .. } => "RoutesOnlineUnverified",
             RescueMsg::RoutesOnlineUnclear { .. } => "RoutesOnlineUnclear",
+            RescueMsg::RoutesOnlineNeedsApproval { .. } => "RoutesOnlineNeedsApproval",
             RescueMsg::RoutesOnlineMoved { .. } => "RoutesOnlineMoved",
             RescueMsg::RoutesPinned => "RoutesPinned",
             RescueMsg::ChangesNotServed => "ChangesNotServed",
@@ -3005,11 +3030,15 @@ mod tests {
         "RootAccount",
         "RoutesAlready",
         "RoutesOnlineApplied",
-        "RoutesOnlineEnded",
         "RoutesOnlineMoved",
+        "RoutesOnlineNeedsApproval",
         "RoutesOnlinePrompt",
         "RoutesOnlineRefused",
+        "RoutesOnlineRolledBack",
+        "RoutesOnlineSuperseded",
         "RoutesOnlineUnclear",
+        "RoutesOnlineUnknown",
+        "RoutesOnlineUnverified",
         "RoutesPinned",
         "RoutesReset",
         "SafeMode",
@@ -3079,13 +3108,33 @@ mod tests {
                 generation: Some(18),
                 change: text("0b6f2c1e"),
             },
-            RescueMsg::RoutesOnlineEnded {
+            RescueMsg::RoutesOnlineRolledBack {
                 change: text("0b6f2c1e"),
-                state: text("rolled_back"),
                 reason: text("model.route failed"),
+            },
+            RescueMsg::RoutesOnlineSuperseded {
+                change: text("0b6f2c1e"),
+            },
+            RescueMsg::RoutesOnlineUnknown {
+                change: text("0b6f2c1e"),
+                why: text("the connection closed"),
+            },
+            RescueMsg::RoutesOnlineUnverified {
+                generation: Some(18),
+                change: text("0b6f2c1e"),
+                code: text("verification_unrecovered"),
             },
             RescueMsg::RoutesOnlineUnclear {
                 field: text("change.digest"),
+                change: Some(text("0b6f2c1e")),
+            },
+            RescueMsg::RoutesOnlineUnclear {
+                field: text("current"),
+                change: None,
+            },
+            RescueMsg::RoutesOnlineNeedsApproval {
+                change: text("0b6f2c1e"),
+                reasons: text("adds_egress"),
             },
             RescueMsg::RoutesOnlineMoved {
                 view: Some(17),

@@ -374,11 +374,16 @@
 [Rescue::RollbackAlready] 那个代际的内容已经在生效：没有可回滚的。
 [Rescue::LisaRemoved] 已删除：memory/notes.md
 [Rescue::LisaCleared] 已从 LISA_HOME 删除 3 个路径；受代际跟踪的保留。
-[Rescue::RoutesOnlinePrompt] andromedad 在运行：将经一次变更在新代际里把 models/providers.toml, models/routes.toml 换成出厂的内容（当前是 17），由你在这里批准，并像对待任何一次生效那样验证。继续？[y/N] 
+[Rescue::RoutesOnlinePrompt] andromedad 在运行：将经一次变更在新代际里把 models/providers.toml, models/routes.toml 换成出厂的内容（当前是 17），并像对待任何一次生效那样验证；andromedad 要求批准时，用确认码批准。继续？[y/N] 
 [Rescue::RoutesOnlineRefused] andromedad 拒绝了变更 0b6f2c1e（ring0_immutable）：模型路由没有改动。
 [Rescue::RoutesOnlineApplied] 代际 18 已激活（变更 0b6f2c1e）：模型路由回到出厂的内容，代际通过了验证。
-[Rescue::RoutesOnlineEnded] 变更 0b6f2c1e 以 rolled_back 结束（model.route failed）：模型路由没有改动。
-[Rescue::RoutesOnlineUnclear] andromedad 对这次变更的应答里没有 change.digest：什么都没有应用；已提交的内容见 `andromeda change list`。
+[Rescue::RoutesOnlineRolledBack] 变更 0b6f2c1e 已回滚：新代际没有通过验证（model.route failed）。模型路由保持原样。
+[Rescue::RoutesOnlineSuperseded] 变更 0b6f2c1e 等待期间有别的代际生效：它没有被应用。请再运行一次。
+[Rescue::RoutesOnlineUnknown] 变更 0b6f2c1e 已提交，但结果不知道（the connection closed）：`andromeda rescue status` 显示当前代际。
+[Rescue::RoutesOnlineUnverified] 代际 18（变更 0b6f2c1e）已应用，但没有通过验证，也没能回滚（verification_unrecovered）：需要人来处理。请运行 `andromeda doctor`。
+[Rescue::RoutesOnlineUnclear] andromedad 关于变更 0b6f2c1e 的应答里没有 change.digest：什么都没有应用；`andromeda rescue status` 显示当前代际。
+[Rescue::RoutesOnlineUnclear] andromedad 的应答里没有 current：什么都没有提交。
+[Rescue::RoutesOnlineNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress）。这个 CLI 还不批准变更（它无法核对变更的摘要）：变更留在待批准状态，交给 console。什么都没有应用。
 [Rescue::RoutesOnlineMoved] 生效中的视图是代际 17，andromedad 的当前代际是 18：有代际正在激活。什么都没有提交；请再运行一次。
 [Rescue::RoutesPinned] 在线完成：这两个文件保留着等于今天出厂内容的覆盖，所以之后镜像更新若改了它们，仍保留这份内容（记作出厂更新的冲突项）。停掉 andromedad 后运行 `andromeda rescue reset-routes` 则会去掉覆盖。
 [Rescue::ChangesNotServed] 这个 andromedad 还不提供 /v2/changes：什么都没有改动。
