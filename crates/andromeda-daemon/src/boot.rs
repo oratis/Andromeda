@@ -593,6 +593,7 @@ async fn boot_locked(
     let drift = Arc::new(crate::drift::DriftGuard::new(
         paths.clone(),
         storage.audit.clone(),
+        Arc::clone(&context),
         config.approvals.call_ttl_seconds,
         // What a revert finds goes to a person as the kernel's own
         // pending change (T08 §4.9, T08-7).
@@ -1901,6 +1902,8 @@ struct HealthState {
     executor_open: bool,
     /// A drift escalation (T08 §4.9) makes the status at most `degraded`.
     drift: Arc<crate::drift::DriftGuard>,
+    /// The drift scan's effective interval (`drift.interval_seconds`).
+    drift_interval: Duration,
 }
 
 /// The posture in force as `GET /v2/health` summarizes it (F06 §3.2).
@@ -1985,6 +1988,11 @@ async fn health(
             "since": drift.as_ref().map(|d| d.since),
             "unreverted": drift.as_ref().map_or(0, |d| d.unreverted.len()),
             "truncated": drift.as_ref().map_or(0, |d| d.truncated.len()),
+            // ADR 0007: clean only as of the last completed scan; `null`
+            // before the first (F06 §3.2).
+            "checked_at": s.drift.checked_at(),
+            // The effective `drift.scan_interval_seconds` (T08 §4.9).
+            "interval_seconds": s.drift_interval.as_secs(),
         },
         "audit": {"tail_seq": tail.as_ref().map(|t| t.seq), "tail_hash": tail.map(|t| t.hash),
                   "writable": writable},
@@ -2051,6 +2059,7 @@ impl Booted {
             safe_mode: self.safe_mode.clone(),
             executor_open: self.executor.is_some(),
             drift: Arc::clone(&self.drift),
+            drift_interval: self.drift_interval,
             volume_schema: match &self.volume {
                 VolumeStatus::Initialized { version } | VolumeStatus::Current { version } => {
                     *version
@@ -2273,9 +2282,6 @@ impl Booted {
         tracing::info!("shutting down");
         settling.stopped();
         let _ = tx.send(true);
-        // A pass in progress is not waited for: an adoption it leaves
-        // unacknowledged is caught up by the next start's step 8.
-        drift.abort();
         // A panic would have stopped the posture from being kept current
         // without a word (#313 review).
         if let Err(err) = maintain.await
@@ -2284,8 +2290,24 @@ impl Booted {
             tracing::error!("the posture task panicked; the posture was not kept current");
         }
         // The same for the changes' upkeep (#347 review).
-        self.shut_down(gateway, upkeep, servers, pid_file).await;
+        self.shut_down(gateway, upkeep, servers, (drift, pid_file))
+            .await;
         Ok(())
+    }
+
+    /// The drift scan at shutdown (T04-11, #372 review): the pass in
+    /// progress finishes (its reverts audited, their proposals handed
+    /// over), then the proposals on their way, all within `limit`; what is
+    /// still running then is cut short, and a proposal cut short is
+    /// audited. An adoption cut short is caught up by the next start's
+    /// step 8.
+    async fn stop_drift(&self, mut pass: tokio::task::JoinHandle<()>, limit: Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        if tokio::time::timeout_at(deadline, &mut pass).await.is_err() {
+            tracing::warn!("the drift scan's pass did not finish in time: cut short");
+            pass.abort();
+        }
+        self.drift.finish(deadline).await;
     }
 
     /// The shutdown after the listeners stopped accepting (T04 §4.3),
@@ -2295,7 +2317,7 @@ impl Booted {
         gateway: Option<tokio::task::JoinHandle<()>>,
         upkeep: tokio::task::JoinHandle<()>,
         mut servers: tokio::task::JoinSet<()>,
-        pid_file: bool,
+        (drift, pid_file): (tokio::task::JoinHandle<()>, bool),
     ) {
         // The gateway stops accepting with the control sockets, at once;
         // its requests in flight run on while the services stop.
@@ -2318,7 +2340,13 @@ impl Booted {
                 servers.abort_all();
             }
         };
-        tokio::join!(self.stop_scheduler(SCHEDULER_SHUTDOWN), requests);
+        // The drift scan's pass and proposals finish alongside, within the
+        // same 5 s.
+        tokio::join!(
+            self.stop_scheduler(SCHEDULER_SHUTDOWN),
+            requests,
+            self.stop_drift(drift, SHUTDOWN_GRACE)
+        );
         // TERM, then KILL after each service's grace, in reverse start
         // order (T04 §4.6, shutdown), within SERVICES_SHUTDOWN.
         if let Some(supervisor) = &self.supervisor

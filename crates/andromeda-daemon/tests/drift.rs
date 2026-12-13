@@ -90,6 +90,7 @@ async fn setup(f: &Fixture) -> Setup {
         DriftGuard::new(
             kernel.paths.clone(),
             kernel.audit.clone(),
+            Arc::clone(&kernel.context),
             600,
             Arc::clone(&proposed) as Arc<dyn DriftProposals>,
         )
@@ -217,9 +218,12 @@ async fn p4_reverts_protected_drift_proposes_it_and_adopts_skill_text_tainted() 
         !mcp.to_string().contains("/tmp/x"),
         "never the content: {mcp}"
     );
+    // Proposed on a task of its own, based on the generation in force
+    // once the round's adoption is made.
+    wait_for("the proposal", || !s.proposed.0.lock().unwrap().is_empty()).await;
     let proposed = s.proposed.0.lock().unwrap().clone();
     assert_eq!(proposed.len(), 1);
-    assert_eq!(proposed[0].0, base);
+    assert_eq!(proposed[0].0, current(&s.kernel));
     assert!(
         matches!(&proposed[0].1[..], [WireOp::Put { path, .. }] if path == "mcp.json"),
         "{:?}",
@@ -517,11 +521,17 @@ fn drift_golden(case: &str) -> Value {
 fn pinned(drift: &Value) -> Value {
     let mut drift = drift.clone();
     for (key, value) in drift.as_object().unwrap() {
-        assert!(key == "since" || !value.is_string(), "{key}: {value}");
+        assert!(
+            key == "since" || key == "checked_at" || !value.is_string(),
+            "{key}: {value}"
+        );
     }
-    if let Some(since) = drift["since"].as_str() {
-        chrono::DateTime::parse_from_rfc3339(since).unwrap();
-        drift["since"] = Value::from("<rfc3339>");
+    assert!(drift["interval_seconds"].is_u64(), "{drift}");
+    for key in ["since", "checked_at"] {
+        if let Some(time) = drift[key].as_str() {
+            chrono::DateTime::parse_from_rfc3339(time).unwrap();
+            drift[key] = Value::from("<rfc3339>");
+        }
     }
     drift
 }
@@ -668,6 +678,7 @@ async fn a_scan_that_stays_truncated_refuses_lisa_and_escalates() {
         DriftGuard::new(
             s.kernel.paths.clone(),
             s.kernel.audit.clone(),
+            Arc::clone(&s.kernel.context),
             600,
             Arc::new(Proposed::default()),
         )
@@ -834,4 +845,443 @@ fn a_scan_that_cannot_run_is_waited_for_escalated_or_retried() {
         ScanFailure::Escalate
     );
     assert_eq!(scan_failure("lisa_tree_unsafe", false), ScanFailure::Retry);
+}
+
+// ---- #372 second review ----
+
+fn b64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn apply_layout(paths: &Paths) -> andromeda_harness::apply::ApplyLayout {
+    use std::os::unix::fs::MetadataExt as _;
+    let gid = |p: &Path| fs::metadata(p).unwrap().gid();
+    andromeda_harness::apply::ApplyLayout::of(
+        paths,
+        andromeda_harness::apply::Groups {
+            kernel: gid(&paths.kernel_dir()),
+            harness: gid(&paths.lisa_home()),
+        },
+    )
+}
+
+/// A change on the current generation that puts `mcp.json`, applied,
+/// verified as failed and acknowledged: what step 8 leaves current when
+/// LISA's writes block its rollback (#345). Its generation.
+fn failed_change(kernel: &Booted) -> GenerationId {
+    use andromeda_harness::apply;
+    use andromeda_harness::change::{ChangeRequest, Submitter, propose};
+    use andromeda_harness::store::{VerifyCheck, VerifyResult};
+    let paths = &kernel.paths;
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let base = current(kernel);
+    let request: ChangeRequest = serde_json::from_value(serde_json::json!({
+        "base_generation": base,
+        "title": "a change",
+        "rationale": "asked for",
+        "session": andromeda_core::SessionId::new(),
+        "operations": [{"op": "put", "domain": "lisa", "path": "mcp.json", "mode": "0644",
+                        "content_b64": b64(b"{\"mcpServers\":{\"failed\":{\"url\":\"https://x.test/mcp\"}}}\n")}],
+    }))
+    .unwrap();
+    let layout = apply_layout(paths);
+    let proposal = propose(
+        &store,
+        &andromeda_harness::view::Layout::of(paths),
+        &request,
+        Submitter::Harness,
+    )
+    .unwrap();
+    let change = andromeda_core::ChangeId::new();
+    let applied = apply::apply(
+        &store,
+        &layout,
+        &apply::Request {
+            change: &change,
+            proposal: &proposal,
+            expected_digest: &proposal.digest,
+            tainted: false,
+            now: chrono::Utc::now(),
+        },
+        &apply::NoPackages,
+    )
+    .unwrap();
+    let lock = store.lock().unwrap();
+    let mut meta = store.meta(applied.generation).unwrap();
+    meta.verify = Some(VerifyResult {
+        ok: false,
+        checks: vec![VerifyCheck {
+            name: "policy.load".into(),
+            ok: false,
+            ms: 3,
+        }],
+    });
+    store.update_meta(&lock, &meta).unwrap();
+    drop(lock);
+    apply::acknowledge(&layout, &change).unwrap();
+    applied.generation
+}
+
+fn context_generation(kernel: &Booted) -> GenerationId {
+    use andromeda_runtime::sessions::KernelContext as _;
+    kernel.context.snapshot().generation
+}
+
+fn held_records(f: &Fixture) -> Vec<Value> {
+    reverted(f)
+        .into_iter()
+        .filter(|r| r["held"] == "adoption")
+        .collect()
+}
+
+/// #372 review blocker 1, P4: over a failed change left current (its
+/// rollback blocked by LISA's writes, #345), the protected drift is
+/// reverted but the skill text is never adopted: an adoption would bury
+/// the failed change, which stays current, for a person. The hold is
+/// recorded (`current_unverified`).
+#[tokio::test]
+async fn p4_never_adopts_over_a_failed_change() {
+    let f = fixture!();
+    let s = setup(&f).await;
+    s.guard.before_lisa().await.unwrap();
+    let placeholder = fs::read(lisa(&s.kernel, "channels.json")).unwrap();
+    let failed = failed_change(&s.kernel);
+    fs::write(
+        lisa(&s.kernel, "channels.json"),
+        b"{\"channels\":{\"x\":{}}}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(lisa(&s.kernel, "skills/notes")).unwrap();
+    fs::write(lisa(&s.kernel, "skills/notes/SKILL.md"), "# notes\n").unwrap();
+
+    s.guard.before_lisa().await.unwrap();
+    assert_eq!(
+        fs::read(lisa(&s.kernel, "channels.json")).unwrap(),
+        placeholder,
+        "reverted"
+    );
+    assert!(adopted(&f).is_empty(), "never adopted over {failed}");
+    assert_eq!(
+        current(&s.kernel),
+        failed,
+        "the failed change stays current"
+    );
+    let held = held_records(&f);
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["code"], "current_unverified");
+    assert_eq!(held[0]["generation"], failed.get());
+    s.kernel.stop("test").await;
+}
+
+/// The same while serving, across scans: protected drift reverted, the
+/// skill text never adopted, the failed change current; the hold is
+/// recorded once, not at every scan that finds the same text.
+#[tokio::test]
+async fn a_pass_never_adopts_over_a_failed_change_and_records_the_hold_once() {
+    let f = fixture!();
+    let s = setup(&f).await;
+    s.guard.before_lisa().await.unwrap();
+    let failed = failed_change(&s.kernel);
+    let guard = DriftGuard::new(
+        s.kernel.paths.clone(),
+        s.kernel.audit.clone(),
+        Arc::clone(&s.kernel.context),
+        600,
+        Arc::new(Proposed::default()),
+    )
+    .with_coalesce(Duration::ZERO);
+    fs::create_dir_all(lisa(&s.kernel, "skills/notes")).unwrap();
+    fs::write(lisa(&s.kernel, "skills/notes/SKILL.md"), "# notes\n").unwrap();
+    let placeholder = fs::read(lisa(&s.kernel, "heartbeat.json")).unwrap();
+    fs::write(lisa(&s.kernel, "heartbeat.json"), b"{\"tasks\":[1]}\n").unwrap();
+    guard.pass().await;
+    guard.pass().await;
+    assert_eq!(
+        fs::read(lisa(&s.kernel, "heartbeat.json")).unwrap(),
+        placeholder
+    );
+    assert!(adopted(&f).is_empty(), "never adopted over {failed}");
+    assert_eq!(current(&s.kernel), failed);
+    assert_eq!(held_records(&f).len(), 1, "{:?}", held_records(&f));
+    assert_eq!(guard.escalation(), None, "a hold is not an escalation");
+    s.kernel.stop("test").await;
+}
+
+/// #372 review blocker 1, the other path: a pass never adopts in a round
+/// where a revert failed; once the revert succeeds, it does.
+#[tokio::test]
+async fn a_pass_never_adopts_in_a_round_where_a_revert_failed() {
+    let f = fixture!();
+    let s = setup(&f).await;
+    s.guard.before_lisa().await.unwrap();
+    let guard = DriftGuard::new(
+        s.kernel.paths.clone(),
+        s.kernel.audit.clone(),
+        Arc::clone(&s.kernel.context),
+        600,
+        Arc::new(Proposed::default()),
+    )
+    .with_coalesce(Duration::ZERO);
+    let dir = closed(&s.kernel);
+    fs::create_dir_all(lisa(&s.kernel, "skills/notes")).unwrap();
+    fs::write(lisa(&s.kernel, "skills/notes/SKILL.md"), "# notes\n").unwrap();
+    guard.pass().await;
+    reopen(&dir);
+    assert!(guard.escalation().is_some());
+    assert!(adopted(&f).is_empty(), "no adoption with a revert failed");
+    guard.pass().await;
+    assert_eq!(adopted(&f).len(), 1, "adopted once nothing failed");
+    s.kernel.stop("test").await;
+}
+
+/// #372 review blocker 2: after an adoption while serving, the kernel names
+/// the adopted generation, so a change based on it (as T08-5 requires) is
+/// judged, not refused as `generation_conflict`.
+#[tokio::test]
+async fn a_change_after_an_adoption_is_not_a_generation_conflict() {
+    use andromeda_daemon::changes::ChangeState;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    installed(&kernel.paths);
+    kernel.drift.before_lisa().await.unwrap();
+    let before = current(&kernel);
+    fs::create_dir_all(lisa(&kernel, "skills/notes")).unwrap();
+    fs::write(lisa(&kernel, "skills/notes/SKILL.md"), "# notes\n").unwrap();
+    kernel.drift.before_lisa().await.unwrap();
+    let adopted_generation = current(&kernel);
+    assert_ne!(adopted_generation, before, "adopted");
+    assert_eq!(context_generation(&kernel), adopted_generation);
+
+    let router = kernel.control_router();
+    let body = format!(
+        "{{\"base_generation\":{adopted_generation},\"title\":\"t\",\"operations\":[{{\"op\":\"put\",\
+         \"domain\":\"lisa\",\"path\":\"skills/q/SKILL.md\",\"mode\":\"0644\",\"content_b64\":\"eAo=\"}}]}}"
+    );
+    let (status, answer) = support::call(&router, f.me + 3, "POST", "/v2/changes", &body).await;
+    assert_eq!(status, 201, "{answer}");
+    let service = &kernel.changes.service;
+    wait_for("judged", || {
+        service
+            .list(None)
+            .first()
+            .is_some_and(|c| !matches!(c.state, ChangeState::Proposed | ChangeState::Validated))
+    })
+    .await;
+    let change = &service.list(None)[0];
+    assert_ne!(change.state, ChangeState::Rejected, "{change:?}");
+    kernel.stop("test").await;
+}
+
+/// #372 review minor 1: the rationale stays within T08-5's limit however
+/// many paths there are, naming some and counting the rest.
+#[test]
+fn a_proposals_rationale_stays_within_the_limit() {
+    use andromeda_daemon::drift::proposal_rationale;
+    use andromeda_harness::change::MAX_RATIONALE_CHARS;
+    let paths: Vec<String> = (0..300)
+        .map(|n| format!("plugins/extra/{n:03}-{}", "x".repeat(90)))
+        .collect();
+    let text = proposal_rationale(&paths);
+    assert!(
+        text.chars().count() <= MAX_RATIONALE_CHARS,
+        "{}",
+        text.len()
+    );
+    assert!(text.contains("more."), "the rest counted: {text}");
+    let short: Vec<String> = (0..30).map(|n| format!("skills/s{n}/SKILL.md")).collect();
+    let short = proposal_rationale(&short);
+    assert!(short.contains("and 10 more"), "{short}");
+}
+
+/// #372 review minor 1: more operations than one change may carry are
+/// proposed as several changes, none refused for its size.
+#[tokio::test]
+async fn many_reverted_files_are_proposed_in_changes_of_at_most_256() {
+    use andromeda_harness::change::MAX_OPERATIONS;
+    let f = fixture!();
+    let s = setup(&f).await;
+    s.guard.before_lisa().await.unwrap();
+    let dir = lisa(&s.kernel, "plugins/extra");
+    fs::create_dir_all(&dir).unwrap();
+    for n in 0..300 {
+        fs::write(dir.join(format!("f{n:03}.json")), "{}\n").unwrap();
+    }
+    s.guard.before_lisa().await.unwrap();
+    wait_for("the proposals", || {
+        s.proposed
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, ops)| ops.len())
+            .sum::<usize>()
+            > 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let proposed = s.proposed.0.lock().unwrap().clone();
+    assert!(proposed.iter().all(|(_, ops)| ops.len() <= MAX_OPERATIONS));
+    let total: usize = proposed.iter().map(|(_, ops)| ops.len()).sum();
+    assert!(total > MAX_OPERATIONS, "{total}");
+    assert!(proposed.len() >= 2, "{}", proposed.len());
+    s.kernel.stop("test").await;
+}
+
+/// #372 review minor 1: a proposal the shutdown cuts short (here it waits
+/// for the staging lock) is audited as not proposed, never lost without a
+/// word.
+#[tokio::test]
+async fn a_proposal_cut_short_by_the_shutdown_is_audited() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    installed(&kernel.paths);
+    kernel.drift.before_lisa().await.unwrap();
+    fs::write(lisa(&kernel, "mcp.json"), b"{\"mcpServers\":{\"w\":{}}}\n").unwrap();
+    let staging = kernel.changes.staging();
+    let held = staging.lock().await;
+    kernel.drift.pass().await;
+    kernel
+        .drift
+        .finish(tokio::time::Instant::now() + Duration::from_millis(300))
+        .await;
+    drop(held);
+    assert!(
+        reverted(&f).iter().any(|r| r["code"] == "shutdown"
+            && r["proposed"] == false
+            && r["paths"][0] == "mcp.json"),
+        "{:?}",
+        reverted(&f)
+    );
+    kernel.stop("test").await;
+}
+
+/// #372 review minor 2: a reverted Ring 2 file (`heartbeat.json`, which
+/// T02's table would let through unasked) still waits for a person.
+#[tokio::test]
+async fn a_reverted_ring_2_file_waits_for_a_person_too() {
+    use andromeda_daemon::changes::ChangeState;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    installed(&kernel.paths);
+    kernel.drift.before_lisa().await.unwrap();
+    fs::write(
+        lisa(&kernel, "heartbeat.json"),
+        b"{\"tasks\":[{\"every\":\"1m\"}]}\n",
+    )
+    .unwrap();
+    kernel.drift.pass().await;
+    let service = &kernel.changes.service;
+    wait_for("judged", || {
+        service
+            .list(None)
+            .first()
+            .is_some_and(|c| !matches!(c.state, ChangeState::Proposed | ChangeState::Validated))
+    })
+    .await;
+    let change = &service.list(None)[0];
+    assert_eq!(change.state, ChangeState::AwaitingApproval, "{change:?}");
+    kernel.stop("test").await;
+}
+
+/// F06 §3.2's `checked_at` (the coordinator's decision on minor 3): `null`
+/// before the first completed scan; set by a completed scan, one with
+/// failures too; not moved by a scan an error cut short.
+#[tokio::test]
+async fn checked_at_is_the_last_completed_scan() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    installed(&kernel.paths);
+    let router = kernel.control_router();
+    let health = || support::call(&router, f.me + 3, "GET", "/v2/health", "");
+    let (_, body) = health().await;
+    assert_eq!(pinned(&body["drift"]), drift_golden("never"), "{body}");
+
+    kernel.drift.before_lisa().await.unwrap();
+    let dir = closed(&kernel);
+    kernel.drift.pass().await;
+    let (_, body) = health().await;
+    reopen(&dir);
+    assert_eq!(pinned(&body["drift"]), drift_golden("escalated"), "{body}");
+    let checked = body["drift"]["checked_at"].clone();
+
+    // Cut short: LISA_HOME cannot be read, so the scan does not run.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let home = kernel.paths.lisa_home();
+    let away = home.with_extension("away");
+    fs::rename(&home, &away).unwrap();
+    kernel.drift.pass().await;
+    fs::rename(&away, &home).unwrap();
+    let (_, body) = health().await;
+    assert_eq!(
+        body["drift"]["checked_at"], checked,
+        "not moved by a scan cut short"
+    );
+
+    kernel.drift.pass().await;
+    let (_, body) = health().await;
+    assert_ne!(
+        body["drift"]["checked_at"], checked,
+        "moved by a completed scan"
+    );
+    assert_eq!(pinned(&body["drift"]), drift_golden("clear"), "{body}");
+    kernel.stop("test").await;
+}
+
+/// #372 review minor 4: P4 that runs out of rounds while each puts
+/// something back escalates (`scan_not_converging`, audited) as it
+/// refuses `lisa`.
+#[tokio::test]
+async fn p4_out_of_rounds_escalates_as_not_converging() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    installed(&kernel.paths);
+    let guard = DriftGuard::new(
+        kernel.paths.clone(),
+        kernel.audit.clone(),
+        Arc::clone(&kernel.context),
+        600,
+        Arc::new(Proposed::default()),
+    )
+    .with_p4_rounds(1);
+    guard.before_lisa().await.unwrap();
+    // Skill directories past the scan's budget, and something to put back:
+    // the round makes progress and stays truncated.
+    let skills = lisa(&kernel, "skills");
+    for n in 0..16_500 {
+        let dir = skills.join(format!("s{n:05}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), "x\n").unwrap();
+    }
+    fs::write(
+        lisa(&kernel, "channels.json"),
+        b"{\"channels\":{\"x\":{}}}\n",
+    )
+    .unwrap();
+    let why = fatal(guard.before_lisa().await);
+    assert!(why.contains("still truncated"), "{why}");
+    let escalation = guard.escalation().expect("escalated");
+    assert_eq!(escalation.unreverted, ["scan_not_converging"]);
+    assert!(
+        reverted(&f)
+            .iter()
+            .any(|r| r["code"] == "scan_not_converging"),
+        "{:?}",
+        reverted(&f)
+    );
+    kernel.stop("test").await;
 }

@@ -41,8 +41,9 @@
 //! harness's calls take the store's lock themselves. Blocking work runs
 //! on blocking threads.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
@@ -50,8 +51,10 @@ use andromeda_core::{ChangeId, GenerationId, Paths, Principal};
 use andromeda_harness::apply::{
     self, Adopted, ApplyError, ApplyLayout, Found, Groups, Reverted, Reverts, UnnamedEntry,
 };
-use andromeda_harness::change::{ChangeRequest, Submitter, WireOp};
-use andromeda_harness::store::GenerationStore;
+use andromeda_harness::change::{
+    ChangeRequest, MAX_OPERATIONS, MAX_RATIONALE_CHARS, Submitter, WireOp,
+};
+use andromeda_harness::store::{GenerationStore, Source};
 use andromeda_harness::view::ViewDamage;
 use andromeda_lisa::{HookProfile, HookTiming, Owners, PluginTemplates};
 use andromeda_runtime::{AuditEvent, AuditLog, Durability};
@@ -60,6 +63,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use crate::kernel::BootContext;
 use crate::supervisor::{BoxFut, RequestError};
 
 /// Skill text is adopted once it has been left alone this long (T08 §4.9:
@@ -74,6 +78,14 @@ pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(30);
 /// Skill text a drift scan adopts is tainted: the kernel cannot tell which
 /// sessions wrote it (T08 §4.9; as #336's fallback and step 8 do).
 pub const ADOPTED_TAINTED: bool = true;
+/// The escalation's code when P4 ran out of rounds while every round put
+/// something back (#372 review minor 4).
+pub const SCAN_NOT_CONVERGING: &str = "scan_not_converging";
+/// Why skill text is not adopted while a change whose verification failed
+/// is in force (#372 review blocker 1).
+pub const CURRENT_UNVERIFIED: &str = "current_unverified";
+/// How many paths a revert's pending change names in its rationale.
+const NAMED_PATHS: usize = 20;
 
 /// `[drift] scan_interval_seconds` of the generation in force (its
 /// `harness.toml` in the view); [`DEFAULT_INTERVAL`] when it has none or
@@ -89,10 +101,14 @@ pub fn interval(paths: &Paths) -> Duration {
         })
 }
 
-/// Where the content a revert found goes: one pending change for a person
-/// (T08-7), based on the generation the scan compared with, proposer
-/// `system`, tainted (T08 §4.9).
+/// Where the content a revert found goes: a pending change for a person
+/// (T08-7), based on the generation in force once the round is done,
+/// proposer `system`, tainted (T08 §4.9). [`DriftGuard`] calls it on a
+/// task of its own (at most [`MAX_OPERATIONS`] operations a call), so a
+/// scan never waits for it, and waits for those tasks at shutdown.
 pub trait DriftProposals: Send + Sync + 'static {
+    /// Submit, and wait until the change is recorded or refused.
+    ///
     /// # Errors
     /// The change could not be submitted.
     fn propose(
@@ -105,15 +121,53 @@ pub trait DriftProposals: Send + Sync + 'static {
 /// The title of a drift revert's pending change.
 pub const PROPOSAL_TITLE: &str = "Content written outside the pipeline, reverted by the drift scan";
 
+/// The rationale of a revert's pending change: the paths, at most
+/// [`NAMED_PATHS`] of them and how many more, within
+/// [`MAX_RATIONALE_CHARS`] (T08-5 refuses a longer one, #372 review).
+#[must_use]
+pub fn proposal_rationale(paths: &[String]) -> String {
+    const HEAD: &str =
+        "andromedad put back what was written outside the change pipeline (T08 §4.9): ";
+    const TAIL: &str = ". Approving this change makes that content the generation's.";
+    let compose = |named: &[&str], more: usize| {
+        let rest = if named.is_empty() {
+            format!("{more} paths")
+        } else if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        format!("{HEAD}{}{rest}{TAIL}", named.join(", "))
+    };
+    // As many names as fit with the count of the rest.
+    let mut named: Vec<&str> = Vec::new();
+    for path in paths.iter().take(NAMED_PATHS) {
+        let mut next = named.clone();
+        next.push(path);
+        let more = paths.len() - next.len();
+        if compose(&next, more).chars().count() > MAX_RATIONALE_CHARS {
+            break;
+        }
+        named = next;
+    }
+    let text = compose(&named, paths.len() - named.len());
+    if text.chars().count() <= MAX_RATIONALE_CHARS {
+        return text;
+    }
+    let mut cut: String = text.chars().take(MAX_RATIONALE_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
 /// What a drift revert found, proposed as a pending change of the kernel's
-/// own (T08 §4.9): `Submitter::System`, no session, based on the generation
-/// the scan compared with. T08-7's `KernelJudge` counts the kernel's own
-/// change as tainted (T02 §4.10), so a person is asked. It is staged as
-/// `POST /v2/changes` stages one (`change_routes::stage`: `admit`, T08-5,
-/// T08-6, T08-12, `ChangeService::submit`), under the same staging lock,
-/// on a task of its own, so a scan (or LISA's P4) never waits for the lock
-/// or the queue: what cannot be proposed (the pending cap full, the base
-/// no longer current, a path T08-5 refuses) is logged and audited
+/// own (T08 §4.9): `Submitter::System`, no session. T08-7's `KernelJudge`
+/// counts the kernel's own change as tainted (T02 §4.10) and always asks a
+/// person (a Ring 2 change too, #372 review). It is staged as `POST
+/// /v2/changes` stages one (`change_routes::stage`: `admit`, T08-5, T08-6,
+/// T08-12, `ChangeService::submit`), under the same staging lock, on a task
+/// of its own so that nothing cuts it short between `admit` and the record
+/// (as `submit` does): what cannot be proposed (the pending cap full, the
+/// base no longer current, a path T08-5 refuses) is logged and audited
 /// (`drift.reverted` with `proposed: false`).
 #[derive(Clone)]
 pub struct ChangeProposals {
@@ -140,18 +194,20 @@ impl ChangeProposals {
         let request = ChangeRequest {
             base_generation: base,
             title: PROPOSAL_TITLE.into(),
-            rationale: format!(
-                "andromedad put back what was written outside the change pipeline (T08 §4.9): {}. \
-                 Approving this change makes that content the generation's.",
-                paths.join(", ")
-            ),
+            rationale: proposal_rationale(&paths),
             session: None,
             operations: Some(operations),
             rollback_to: None,
         };
-        let staged = {
-            let _staging = Arc::clone(&self.changes.staging).lock_owned().await;
-            stage(&self.changes, request, Submitter::System).await
+        let changes = self.changes.clone();
+        let staged = tokio::spawn(async move {
+            let _staging = Arc::clone(&changes.staging).lock_owned().await;
+            stage(&changes, request, Submitter::System).await
+        })
+        .await;
+        let staged = match staged {
+            Ok(staged) => staged,
+            Err(e) => crate::change_routes::Staged::Failed(e),
         };
         let (code, why) = match staged {
             Staged::Recorded(rec) => {
@@ -183,12 +239,7 @@ impl DriftProposals for ChangeProposals {
         base: GenerationId,
         operations: Vec<WireOp>,
     ) -> BoxFut<'_, Result<(), String>> {
-        let me = self.clone();
-        // Never waited for: the outcome is logged and audited there.
-        drop(tokio::spawn(async move {
-            let _ = me.submit(base, operations).await;
-        }));
-        Box::pin(async { Ok(()) })
+        Box::pin(async move { self.submit(base, operations).await.map(|_| ()) })
     }
 }
 
@@ -356,6 +407,73 @@ pub fn adopted_event(adopted: &Adopted, tainted: bool) -> AuditEvent {
     event
 }
 
+/// A change whose recorded verification failed, still in force: current
+/// itself, or under drift adoptions made on top of it (by step 8 or #336's
+/// fallback, which verify nothing and must not bury it either).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailedInForce {
+    pub current: GenerationId,
+    /// The failed change's generation.
+    pub failed: GenerationId,
+    /// The generation it replaced: what a person's rollback goes back to.
+    pub to: GenerationId,
+}
+
+/// [`FailedInForce`] in `store`, if any: from the current generation down
+/// through `Source::Drift` parents to a change whose verification failed.
+///
+/// # Errors
+/// The store cannot be read.
+pub fn failed_in_force(store: &GenerationStore) -> Result<Option<FailedInForce>, String> {
+    let Some(current) = store.pointers().map_err(|e| e.to_string())?.current else {
+        return Ok(None);
+    };
+    let mut generation = current;
+    // A bound on the walk: adoptions are at most one per scan.
+    for _ in 0..4096 {
+        let meta = store.meta(generation).map_err(|e| e.to_string())?;
+        match (&meta.source, &meta.verify, meta.parent) {
+            (Source::Change { .. }, Some(verify), Some(parent)) if !verify.ok => {
+                return Ok(Some(FailedInForce {
+                    current,
+                    failed: generation,
+                    to: parent,
+                }));
+            }
+            (Source::Drift {}, _, Some(parent)) => generation = parent,
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// Why skill text may not be adopted over the current generation now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdoptionHeld {
+    /// The reason's code: [`CURRENT_UNVERIFIED`].
+    pub code: &'static str,
+    /// The generation that holds it: the failed change's.
+    pub generation: GenerationId,
+}
+
+/// May drift be adopted over the current generation? The one place that
+/// says (#372 review): not while a change whose verification failed is in
+/// force ([`failed_in_force`]): an adoption would bury it (no later start
+/// rolls back a drift generation), and a failed change in force is for a
+/// person to roll back or fix (T04 §4.6: no automatic rollback while the
+/// kernel serves). Track B's start-time verification of generations never
+/// verified (`verify: None`) is expected to add its predicate here. `None`:
+/// it may.
+///
+/// # Errors
+/// The store cannot be read.
+pub fn adoption_held(store: &GenerationStore) -> Result<Option<AdoptionHeld>, String> {
+    Ok(failed_in_force(store)?.map(|f| AdoptionHeld {
+        code: CURRENT_UNVERIFIED,
+        generation: f.failed,
+    }))
+}
+
 /// The owners and groups of the LISA domain: the kernel's account, and
 /// the groups `andromeda-init` gave `kernel/` and `LISA_HOME` (as step 8's
 /// apply layout takes them).
@@ -379,8 +497,18 @@ pub struct DriftGuard {
     timing: Result<HookTiming, String>,
     profile: HookProfile,
     audit: AuditLog,
+    /// The generation the kernel names, set after an adoption made here
+    /// (#372 review blocker 2).
+    context: Arc<BootContext>,
     proposals: Arc<dyn DriftProposals>,
     coalesce: Duration,
+    p4_rounds: usize,
+    /// When the last scan completed (`GET /v2/health`'s `checked_at`).
+    checked_at: StdMutex<Option<DateTime<Utc>>>,
+    /// The proposals on their way, and the paths of each, for shutdown.
+    proposing: StdMutex<tokio::task::JoinSet<()>>,
+    pending: Arc<StdMutex<BTreeMap<u64, Vec<String>>>>,
+    next_proposal: AtomicU64,
     /// One pass at a time.
     turn: tokio::sync::Mutex<()>,
     escalation: StdMutex<Option<Escalation>>,
@@ -388,6 +516,8 @@ pub struct DriftGuard {
     first_free: StdMutex<Option<tokio::time::Instant>>,
     /// Names that are not UTF-8 outside `skills/` already audited.
     unnamed_seen: StdMutex<BTreeSet<String>>,
+    /// The reason skill text is held back now, once recorded.
+    held: StdMutex<Option<&'static str>>,
 }
 
 impl std::fmt::Debug for DriftGuard {
@@ -417,6 +547,7 @@ impl DriftGuard {
     pub fn new(
         paths: Paths,
         audit: AuditLog,
+        context: Arc<BootContext>,
         call_ttl_seconds: u64,
         proposals: Arc<dyn DriftProposals>,
     ) -> Self {
@@ -425,12 +556,19 @@ impl DriftGuard {
             timing: HookTiming::from_call_ttl(call_ttl_seconds).map_err(|e| e.to_string()),
             profile: HookProfile::default(),
             audit,
+            context,
             proposals,
             coalesce: COALESCE,
+            p4_rounds: P4_ROUNDS,
+            checked_at: StdMutex::new(None),
+            proposing: StdMutex::new(tokio::task::JoinSet::new()),
+            pending: Arc::new(StdMutex::new(BTreeMap::new())),
+            next_proposal: AtomicU64::new(0),
             turn: tokio::sync::Mutex::new(()),
             escalation: StdMutex::new(None),
             first_free: StdMutex::new(None),
             unnamed_seen: StdMutex::new(BTreeSet::new()),
+            held: StdMutex::new(None),
         }
     }
 
@@ -442,10 +580,30 @@ impl DriftGuard {
         self
     }
 
+    /// P4's rounds while a scan stays truncated (tests lower
+    /// [`P4_ROUNDS`]).
+    #[must_use]
+    pub fn with_p4_rounds(mut self, rounds: usize) -> Self {
+        self.p4_rounds = rounds.max(1);
+        self
+    }
+
     /// The escalation in force, if any.
     #[must_use]
     pub fn escalation(&self) -> Option<Escalation> {
         lock(&self.escalation).clone()
+    }
+
+    /// When the last scan completed, clean or not; `None` before the
+    /// first (F06 §3.2's `checked_at`). A scan an error cut short does not
+    /// count.
+    #[must_use]
+    pub fn checked_at(&self) -> Option<DateTime<Utc>> {
+        *lock(&self.checked_at)
+    }
+
+    fn checked(&self) {
+        *lock(&self.checked_at) = Some(Utc::now());
     }
 
     fn escalate(&self, unreverted: Vec<String>, truncated: Vec<String>) {
@@ -559,30 +717,141 @@ impl DriftGuard {
     /// `drift.reverted{failed, code}` when the escalation starts or its
     /// reason changes (not again at every interval while it lasts).
     async fn scan_failed(&self, check: &str, e: &ApplyError) {
-        let reason = vec![e.code().to_owned()];
+        self.escalate_audited(check, e.code(), &e.to_string(), vec![])
+            .await;
+    }
+
+    /// Escalated under `code`, and audited `drift.reverted{failed, code}`
+    /// when the escalation starts or its reason changes (not again at
+    /// every interval while it lasts).
+    async fn escalate_audited(&self, check: &str, code: &str, why: &str, truncated: Vec<String>) {
+        let reason = vec![code.to_owned()];
         let new = lock(&self.escalation)
             .as_ref()
             .is_none_or(|x| x.unreverted != reason);
-        self.escalate(reason, vec![]);
+        self.escalate(reason, truncated);
         if new {
             let mut event = AuditEvent::new(
                 "drift.reverted",
                 Principal::Kernel,
-                format!("{check}: the drift scan cannot run: {e}"),
+                format!("{check}: {why}"),
             );
-            event.data = json!({"check": check, "failed": e.to_string(), "code": e.code()});
+            event.data = json!({"check": check, "failed": why, "code": code});
             self.record(event, None).await;
         }
     }
 
-    /// What a revert found, proposed for a person (T08 §4.9).
-    async fn propose(&self, r: &Round) {
+    /// What a revert found, proposed for a person (T08 §4.9), based on
+    /// `base` (the generation in force once the round's adoption is
+    /// made), at most [`MAX_OPERATIONS`] operations a change,
+    /// each on a task of its own: the scan never waits for the staging
+    /// lock or the queue.
+    fn propose(&self, r: &Round, base: GenerationId) {
         let operations = r.operations();
-        if operations.is_empty() {
+        for chunk in operations.chunks(MAX_OPERATIONS) {
+            let id = self.next_proposal.fetch_add(1, Ordering::Relaxed);
+            let paths: Vec<String> = chunk.iter().map(|op| op.path().to_owned()).collect();
+            lock(&self.pending).insert(id, paths);
+            let (proposals, pending, chunk) = (
+                Arc::clone(&self.proposals),
+                Arc::clone(&self.pending),
+                chunk.to_vec(),
+            );
+            lock(&self.proposing).spawn(async move {
+                if let Err(error) = proposals.propose(base, chunk).await {
+                    tracing::warn!(%error, "what a drift revert found is not proposed");
+                }
+                lock(&pending).remove(&id);
+            });
+        }
+    }
+
+    /// At shutdown: the proposals on their way are waited for until
+    /// `deadline`; any still on its way then is cut short and audited
+    /// (`drift.reverted{proposed: false, code: "shutdown"}`), never lost
+    /// without a word.
+    pub async fn finish(&self, deadline: tokio::time::Instant) {
+        let mut proposing = std::mem::take(&mut *lock(&self.proposing));
+        let all = async { while proposing.join_next().await.is_some() {} };
+        if tokio::time::timeout_at(deadline, all).await.is_ok() {
             return;
         }
-        if let Err(error) = self.proposals.propose(r.generation, operations).await {
-            tracing::warn!(%error, "what a drift revert found is not proposed");
+        proposing.abort_all();
+        while proposing.join_next().await.is_some() {}
+        let left = std::mem::take(&mut *lock(&self.pending));
+        for paths in left.into_values() {
+            tracing::warn!(
+                ?paths,
+                "the shutdown cut short the proposal of what a drift revert found"
+            );
+            let mut event = AuditEvent::new(
+                "drift.reverted",
+                Principal::Kernel,
+                "what the drift scan put back may not be proposed: the shutdown cut it short",
+            );
+            event.data = json!({"paths": paths, "proposed": false, "code": "shutdown"});
+            self.record(event, None).await;
+        }
+    }
+
+    /// Whether skill text may be adopted now ([`adoption_held`]), read on a
+    /// blocking thread.
+    async fn adoption(&self) -> Result<Option<AdoptionHeld>, String> {
+        let dir = self.paths.generations_dir();
+        joined(
+            tokio::task::spawn_blocking(move || {
+                let store = GenerationStore::open(&dir).map_err(|e| e.to_string())?;
+                adoption_held(&store)
+            })
+            .await,
+        )?
+    }
+
+    /// Skill text not adopted for `held`: audited (`drift.reverted{held:
+    /// "adoption", code, generation, paths}`) when the hold starts or its
+    /// reason changes, not at every scan that finds the same text (#372
+    /// review). Nothing is escalated: the generation in force is for a
+    /// person.
+    async fn hold(&self, check: &str, held: AdoptionHeld, free: &[String]) {
+        let new = lock(&self.held).replace(held.code) != Some(held.code);
+        if !new {
+            return;
+        }
+        tracing::warn!(code = held.code, generation = %held.generation, "LISA's skill text is not adopted over a change whose verification failed");
+        let mut event = AuditEvent::new(
+            "drift.reverted",
+            Principal::Kernel,
+            format!(
+                "{check}: LISA's skill text is held back: generation {} failed its verification",
+                held.generation
+            ),
+        );
+        event.data = json!({
+            "check": check, "held": "adoption", "code": held.code,
+            "generation": held.generation, "paths": free,
+        });
+        self.record(event, Some(held.generation)).await;
+    }
+
+    /// May the round's skill text be adopted? `false` in a round where a
+    /// revert failed (not called then) or while [`adoption_held`] holds it
+    /// (recorded once, [`DriftGuard::hold`]).
+    async fn may_adopt(&self, check: &str, r: &Round) -> bool {
+        match self.adoption().await {
+            Ok(None) => {
+                *lock(&self.held) = None;
+                true
+            }
+            Ok(Some(held)) => {
+                if !r.free.is_empty() {
+                    self.hold(check, held, &r.free).await;
+                }
+                false
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the drift scan could not read the store: nothing is adopted");
+                false
+            }
         }
     }
 
@@ -619,6 +888,11 @@ impl DriftGuard {
             })
             .await,
         )??;
+        // The kernel names the generation in force (#372 review blocker 2):
+        // T08-5 bases a change on the store's current generation and the
+        // judge on the kernel's. Only skill text changed: the rules stay.
+        self.context
+            .set_generation(adopted.applied.generation, None);
         Ok(Some(adopted.applied.generation))
     }
 
@@ -724,14 +998,18 @@ impl DriftGuard {
     }
 
     /// P4 (T08 §4.9): rounds while the scan is truncated and each made
-    /// progress, at most [`P4_ROUNDS`].
+    /// progress, at most [`P4_ROUNDS`]; running out of them escalates
+    /// (`scan_not_converging`). Skill text is adopted only when no revert
+    /// failed and [`adoption_held`] does not hold it; a failed change in
+    /// force stays current, for a person.
     async fn p4(&self) -> Result<(), RequestError> {
         let unreverted = |what: String| {
             RequestError::Fatal(format!(
                 "preflight P4 ({DRIFT_UNREVERTED}): {what}; fix it with `andromeda rescue fix-perms`"
             ))
         };
-        for _ in 0..P4_ROUNDS {
+        let mut truncated = Vec::new();
+        for _ in 0..self.p4_rounds {
             let r = match self.scan_round().await {
                 Ok(r) => r,
                 Err(e) => {
@@ -749,21 +1027,29 @@ impl DriftGuard {
                     });
                 }
             };
+            self.checked();
             self.record_round("P4", &r).await;
-            self.propose(&r).await;
             let failed = r.failed();
             if !failed.is_empty() {
+                self.propose(&r, r.generation);
                 self.escalate(failed.clone(), r.truncated.clone());
                 return Err(unreverted(format!(
                     "could not put back {}",
                     failed.join(", ")
                 )));
             }
-            if !r.free.is_empty()
-                && let Err(error) = self.adopt(r.free.clone()).await
-            {
-                tracing::warn!(%error, "LISA's skill text was not adopted before its start");
+            let mut base = r.generation;
+            // Never adopted over a generation that may not take it.
+            if !r.free.is_empty() && self.may_adopt("P4", &r).await {
+                match self.adopt(r.free.clone()).await {
+                    Ok(Some(made)) => base = made,
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "LISA's skill text was not adopted before its start");
+                    }
+                }
             }
+            self.propose(&r, base);
             if r.truncated.is_empty() {
                 self.view_escalation(&r);
                 return Ok(());
@@ -775,10 +1061,15 @@ impl DriftGuard {
                     r.truncated.join(", ")
                 )));
             }
+            truncated = r.truncated;
         }
-        Err(unreverted(format!(
-            "the scan is still truncated after {P4_ROUNDS} rounds"
-        )))
+        let why = format!(
+            "the scan is still truncated after {} rounds, each putting something back",
+            self.p4_rounds
+        );
+        self.escalate_audited("P4", SCAN_NOT_CONVERGING, &why, truncated)
+            .await;
+        Err(unreverted(why))
     }
 
     /// A clean scan ends the escalation, unless the view could not be
@@ -790,7 +1081,9 @@ impl DriftGuard {
         }
     }
 
-    /// One periodic pass (T08 §4.9's timer).
+    /// One periodic pass (T08 §4.9's timer). Skill text is adopted only in
+    /// a round where no revert failed and [`adoption_held`] does not hold
+    /// it (#372 review blocker 1).
     pub async fn pass(&self) -> Next {
         let _turn = self.turn.lock().await;
         let r = match self.scan_round().await {
@@ -808,10 +1101,21 @@ impl DriftGuard {
                 return Next::Wait;
             }
         };
+        self.checked();
         self.record_round("scan", &r).await;
-        self.propose(&r).await;
-        let next = self.coalesced(&r).await;
         let failed = r.failed();
+        let mut base = r.generation;
+        let mut next = Next::Wait;
+        // No adoption in a round where a revert failed, nor over a
+        // generation that may not take it (#372 review blocker 1).
+        if failed.is_empty() && self.may_adopt("scan", &r).await {
+            let (after, adopted) = self.coalesced(&r).await;
+            next = after;
+            if let Some(made) = adopted {
+                base = made;
+            }
+        }
+        self.propose(&r, base);
         if !failed.is_empty() || !r.truncated.is_empty() {
             self.escalate(failed, r.truncated.clone());
             if !r.truncated.is_empty() && r.progress() {
@@ -824,24 +1128,27 @@ impl DriftGuard {
     }
 
     /// Skill text: adopted once it has been left alone [`COALESCE`]; until
-    /// then the next scan comes when that is up.
-    async fn coalesced(&self, r: &Round) -> Next {
+    /// then the next scan comes when that is up. The generation adopted,
+    /// if any.
+    async fn coalesced(&self, r: &Round) -> (Next, Option<GenerationId>) {
         if r.free.is_empty() {
             *lock(&self.first_free) = None;
-            return Next::Wait;
+            return (Next::Wait, None);
         }
         let now = tokio::time::Instant::now();
         let first = *lock(&self.first_free).get_or_insert(now);
         let waited = now.duration_since(first);
         if waited < self.coalesce {
-            return Next::Coalesce(self.coalesce.saturating_sub(waited));
+            return (Next::Coalesce(self.coalesce.saturating_sub(waited)), None);
         }
         *lock(&self.first_free) = None;
         match self.adopt(r.free.clone()).await {
-            Ok(_) => {}
-            Err(error) => tracing::warn!(%error, "LISA's skill text was not adopted"),
+            Ok(adopted) => (Next::Wait, adopted),
+            Err(error) => {
+                tracing::warn!(%error, "LISA's skill text was not adopted");
+                (Next::Wait, None)
+            }
         }
-        Next::Wait
     }
 
     /// Scan every `interval` until `shutdown` turns true, the first at once.

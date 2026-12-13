@@ -120,6 +120,18 @@ fn deny(code: &str, message: impl Into<String>) -> Judgement {
 }
 
 /// The table's answer as a judgement: a confirmation of `never` allows.
+/// The kernel's own change goes to a person: an allow becomes a question.
+fn kernel_asks(mut judged: Judgement) -> Judgement {
+    if judged.effect == Effect::Allow {
+        judged.effect = Effect::Ask;
+        judged.reasons.push(reason(
+            "kernel_change_asks",
+            "content the kernel found outside the pipeline: a person decides (T08 §4.9)",
+        ));
+    }
+    judged
+}
+
 fn by_table(
     proposal: &Proposal,
     principal: Principal,
@@ -210,8 +222,13 @@ impl ChangeJudge for KernelJudge {
                     Ok(if proposer == Submitter::Operator {
                         by_table(proposal, Principal::Operator, separation, false)
                     } else {
-                        // The kernel's own change counts as tainted (T02 §4.10).
-                        by_table(proposal, Principal::Kernel, separation, true)
+                        // The kernel's own change counts as tainted (T02
+                        // §4.10), and it is content found outside the
+                        // pipeline (a drift revert, T08 §4.9): a person
+                        // decides, even where T02's table would let a
+                        // tainted Ring 2 change through unasked (#372
+                        // review). A denial stays a denial.
+                        kernel_asks(by_table(proposal, Principal::Kernel, separation, true))
                     })
                 }
             }

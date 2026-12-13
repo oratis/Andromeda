@@ -798,34 +798,48 @@ T08 §4.9 的守护进程一侧与 T11 §4.2.4 的 P2–P4，在 [`drift.rs`](..
 - **P4**（每次拉起 `lisa` 之前，经第 13 步的预检）：扫描，修复视图，还原受保护的漂移，删除 `skills/` 下不是 UTF-8 的名字，收编技能正文。
   - `revert` 或 `remove_unnamed` 有 `failed`、扫描报 `lisa_tree_unsafe`：不启动 `lisa`，`Fatal`，原因写 `drift_unreverted` 并提示 `andromeda rescue fix-perms`，同时升级（见下）。
   - 扫描截断：照常还原、删除后再扫；某一轮没有进展（没有还原或删除任何东西），或 8 轮之后仍截断，同样 `Fatal`（`drift_unreverted`）。
+    8 轮都有进展却仍截断时还升级并审计 `drift.reverted{failed, code: "scan_not_converging"}`（#372 复审次要 4，`p4_out_of_rounds_escalates_as_not_converging`）。
   - 出厂的系统技能缺失（T08-13 在 #376 之后答 `system_skills_missing`，什么都不删）：同样 `Fatal`（`drift_unreverted`）并升级。
   - 有应用日志没确认（`recovery_pending`，某次应用正在进行）：等待（`Unavailable`），不计入崩溃窗口。存储的其他错误算一次失败（`Refused`）。
   - 扫描跑不了时怎么办由 `drift::scan_failure(code, before_lisa)` 一处决定（`ScanFailure::{Wait, Escalate, Retry}`），P4 与定时扫描都用它（测试 `a_scan_that_cannot_run_is_waited_for_escalated_or_retried`）。
+  - **收编的闸门**（#372 复审阻塞 1）：“漂移能不能收编进当前代际”只由 `drift::adoption_held` 一处回答。验证失败的变更在生效（它本身是当前代际，或在它上面只有漂移收编的代际，`failed_in_force`）时不收编：
+    收编出的代际（来源 `Drift`）会把它盖住，之后的启动就不会再回滚它（#345 的 `failed_current` 只认 `Source::Change`）。它保持当前，等人回滚或批准修正：守护进程运行中不自动回滚（§4.6），health 上的显示随协调方的后续工作（`generation.current_verified`）。
+    还原照做。被扣住的技能正文审计 `drift.reverted{held: "adoption", code: "current_unverified", generation, paths}`，只在扣住开始或原因变化时写一次，不是每次扫描都写；扣住不算升级。
+    还原有失败的那一轮也不收编（P4 那一轮直接拒绝启动；定时扫描先看失败）。Track B 计划在启动时验证从没验证过的当前代际（`verify: None`），那时收编多半也要等它，只需在 `adoption_held` 里加一行。
+    测试 `p4_never_adopts_over_a_failed_change`、`a_pass_never_adopts_over_a_failed_change_and_records_the_hold_once`、`a_pass_never_adopts_in_a_round_where_a_revert_failed`。
+  - **收编之后内核报的代际**（#372 复审阻塞 2）：收编确认之后调用 `BootContext::set_generation(收编出的代际, None)`（规则不变：只有技能正文变了）。
+    否则 T08-5 要求变更以存储的当前代际为基，而 `KernelJudge` 与策略比的是内核上下文里的代际，收编之后所有变更都以 `generation_conflict` 失败，直到重启（`a_change_after_an_adoption_is_not_a_generation_conflict`）。
   - 测试：`p4_reverts_protected_drift_proposes_it_and_adopts_skill_text_tainted`、`p4_never_starts_lisa_over_drift_it_cannot_revert`、`a_scan_that_stays_truncated_refuses_lisa_and_escalates`、
     `step_13_never_spawns_lisa_over_unreverted_drift`（`lisa` `failed`、从不派生、没有签出令牌）、`step_13_reverts_drift_before_lisa_is_spawned`；P2、P3 的是 `p2_to_p4_make_a_home_and_a_second_start_puts_nothing_back`、`p3_puts_back_a_changed_plugin_and_audits_it`、`p2_refuses_a_lisa_home_that_is_a_link`、`p3_refuses_without_the_installed_templates`。
 - **定时扫描**（`DriftGuard::watch`，`serve` 启动、关闭时停下）：间隔取启动时所用代际 `harness.toml` 的 `[drift] scan_interval_seconds`（读不到时 30 秒；激活新代际后的重新读取随第二部分的重载）。
   第一次扫描在 `serve` 一开始就做，所以没有拉起 `lisa` 的启动（被安全模式扣住、紧急停止）也扫描了。同一时刻只有一轮（P4 与定时扫描共用一把锁）。每一轮按 T08 §4.9 的顺序：
   1. 视图受损：立即 `repair_view`，审计 `drift.reverted`（`view`、`link`）。
   2. 受保护的：立即 `revert`，每项审计 `drift.reverted`（`found` 只记种类、大小、权限位与链接数，从不记内容；`restored`、`metadata_only`、`reason`；失败的记 `failed` 与 `code`）。
-     各项的 `operation()` 交给 `DriftProposals`，以扫描比对的代际为基，作为一个待定变更交给人（T08-7）。
+     各项的 `operation()` 交给 `DriftProposals`，以这一轮收编之后生效的代际为基，作为待定变更交给人（T08-7）：每个变更至多 `MAX_OPERATIONS`（256）项，多的分成几个变更；
+     说明文字列出至多 20 个路径、再写还有多少，不超过 `MAX_RATIONALE_CHARS`（`drift::proposal_rationale`，#372 复审次要 1）。
+     提交在 `DriftGuard` 管着的任务里进行；关闭时与请求的 5 秒宽限同时等这一轮扫描和这些任务（`Booted::stop_drift`），到时还没提交上的审计 `drift.reverted{proposed: false, code: "shutdown", paths}`，不会悄悄丢掉。
      生产中是 `drift::ChangeProposals`：`Submitter::System`、不带会话，经 `change_routes::stage`（与 `POST /v2/changes` 同一段：`admit`、T08-5、T08-6、T08-12、`ChangeService::submit`，持同一把暂存锁）提交；
-     #347 的 `KernelJudge` 把内核自己的变更按带污点判定，所以要人确认（`awaiting_approval`）。提交在单独的任务里进行，扫描（以及 `lisa` 的 P4）从不等暂存锁或队列；
+     #347 的 `KernelJudge` 把内核自己的变更按带污点判定；T02 的表对没有可执行内容的带污点 Ring 2 变更给 `Confirm(Never)`（允许），这里对内核自己的变更一律改为询问（`kernel_asks`，#372 复审次要 2），
+     所以总是要人确认（`awaiting_approval`，`heartbeat.json` 也是：`a_reverted_ring_2_file_waits_for_a_person_too`）。提交在单独的任务里进行，扫描（以及 `lisa` 的 P4）从不等暂存锁或队列；
      提不上的（待定上限已满、基准代际已不是当前的、T08-5 拒绝的路径）记日志并审计 `drift.reverted{proposed: false, code, why, paths}`。
-     测试 `reverted_drift_becomes_a_change_awaiting_a_person`（植入的 `mcp.json` 被还原，成为带着原内容、等人确认的变更）、`a_full_queue_never_holds_the_scan_and_is_audited`。
+     测试 `reverted_drift_becomes_a_change_awaiting_a_person`（植入的 `mcp.json` 被还原，成为带着原内容、等人确认的变更）、`a_full_queue_never_holds_the_scan_and_is_audited`、
+     `many_reverted_files_are_proposed_in_changes_of_at_most_256`、`a_proposals_rationale_stays_within_the_limit`、`a_proposal_cut_short_by_the_shutdown_is_audited`。
   3. 技能正文（自由）：首次发现后再等 10 秒（`COALESCE`）再扫一次，然后以带污点收编（`drift.adopted`，与第 8 步、#336 的回退同一形状：`drift::adopted_event`），记下审计之后才 `acknowledge`。
   4. `skills/` 下不是 UTF-8 的名字交给 `remove_unnamed`，结果像还原一样审计；删不掉的（在别处）每个路径审计一次。
   5. 截断：照常处理上报的，升级；这一轮有进展就立即再扫，否则等下一个间隔。
 - **升级**（`Escalation`）：还原或删除失败、视图修不好、扫描截断、`system_skills_missing` 时置位（扫描跑不了的这种在升级开始或原因变化时审计一次 `drift.reverted{failed, code}`，不是每个间隔一次；P4 遇到 `lisa_tree_unsafe` 也置位；运行中扫描遇到它按 T08 只告警，还没准备过的家目录本来就没有 `skills/`、`plugins/`），直到一轮看到全部、什么都没失败的扫描为止。
-  审计是上面那些 `drift.reverted`（失败项带 `failed`）；`GET /v2/health` 在此期间至多 `degraded`，并多一项 `drift: {escalated, since, unreverted, truncated}`
+  审计是上面那些 `drift.reverted`（失败项带 `failed`）；`GET /v2/health` 在此期间至多 `degraded`，并多一项 `drift: {escalated, since, unreverted, truncated, checked_at, interval_seconds}`
   （只有标志、计数与时间戳，F06 §3.2；形状由 golden `tests/golden/health_drift.json` 锁定）。清除规则同 F06 §3.2：只有干净的扫描清除，待定的还原变更怎样了不影响；连续失败时 `since` 不变。
   测试 `a_failed_revert_while_serving_escalates_to_health_until_a_clean_scan`（置位、连续失败保持 `since`、干净的扫描清除且保持清除）、`a_pass_reverts_at_once_and_adopts_skill_text_after_coalescing`。
+  `checked_at` 是最近一次跑完的扫描（P4 或定时扫描，干净与否）的时间，第一次跑完之前为 `null`；被可重试的错误打断的扫描不改它（`checked_at_is_the_last_completed_scan`）。
+  `interval_seconds` 是这个守护进程实际用的 `drift.scan_interval_seconds`。两者都按协调方（F06 的 owner）2026-12-13 的决定加入；扫描过期不加新的 `degraded` 触发条件（会来回跳），由 Track C 的 doctor 在 `checked_at` 为空或早于两个扫描周期时告警。
 - **与 T08 §4.9 的出入**：
   - T08 写的是“姿态降级”。姿态由 T07 的评估器（Track B）从环境报告得出，这里不往里加原因，而是让 health 降级并给出 `drift`；把漂移并入姿态要 Track B 在评估器的输入里留出位置。
   - 运行中扫描遇到 `recovery_pending` 时 T08 写的是先 `recover` 再扫。这里只告警、等下一轮：日志在应用完成之后、调用方 `acknowledge` 之前也在，这时 `recover` 会与调用方重复补写记录；崩溃留下的日志由下次启动的第 8 步恢复。
 - **还没有的**：
-  - **收编之后的待定变更**：`KernelJudge` 把内核自己的变更与内核上下文里的代际比对，而收编会让存储的当前代际前进、上下文要等激活后的重载（T04-11 第二部分，#340）才跟上。
-    在那之前，收编之后的还原提出的变更会以 `generation_conflict` 被拒（记录仍在，内容保留到记录过期）。
-  - **#336**：它的 `FallbackToGood::adopt_drift` 与这里的收编是同一件事；它与本 PR 谁后合入，谁就改为调用 `drift::adopted_event`（第 8 步已经这样做）。
+  - **提案与收编之间的竞争**：提案以这一轮收编之后的代际为基，但它在自己的任务里排暂存锁，排队期间若又有收编或应用，`KernelJudge` 会以 `generation_conflict` 拒绝它；
+    记录与内容仍在（保留到记录过期），审计里能找到，但不会自动以新的基准重提。
+  - **#336**：已合入；它的 `FallbackToGood::adopt_drift` 改为调用 `drift::adopted_event`（第 8 步也是），三处的 `drift.adopted` 同一形状。#336 的回退在安全模式下运行，它的收编目前不调 `set_generation`（那是 #336 一侧的事）。
   - **系统技能的出厂副本**：T08-13 的扫描按 `defaults/lisa-plugin/system-skills/` 判断 `skills/andromeda-*` 是不是出厂的，P3 写的是编进二进制的 `SYSTEM_SKILLS`。
     镜像里没有这份出厂副本时，每次 P4 都会把 P3 写的系统技能当作植入的内容删掉。#370（Track B）让 `stage-andromeda.sh` 把 `integrations/lisa/skills/` 装成 `defaults/lisa-plugin/system-skills/`（测试的夹具也这样装），
     #376 让 T08-13 在没有它时答 `system_skills_missing`、什么都不删（这里按上面升级、P4 拒绝启动）。本 PR 在 #370、#376 之后合入；#376 合入后补一个去掉出厂副本、P4 拒绝启动的端到端测试。
