@@ -135,7 +135,6 @@
 [Keys::RemoveNeedsYes] Deleting anthropic_api_key needs a confirmation: pass --yes when there is no terminal to confirm on.
 [Keys::Removed] Deleted anthropic_api_key.
 [Keys::FileNotOwned] The key file belongs to another user: it must be yours or root's.
-[Keys::SetupWizardLater] The interactive wizard is not built yet (T10-5 part 2). Run `andromeda setup --non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]`, or `andromeda keys add`.
 [Keys::SetupNeedsFlags] setup --non-interactive needs --provider and --key-file.
 [Keys::SetupStopped] Andromeda is in emergency stop: nothing was written. Resume it first (`andromeda resume`).
 [Keys::SetupNotServed] This andromedad does not serve GET /v2/models/routes yet: nothing was written.
@@ -156,6 +155,44 @@
 [Keys::SetupUnclear] andromedad's answer about change 0b6f2c1e did not carry change.digest: the key is stored; nothing was applied.
 [Keys::SetupUnclear] andromedad answered the change without change.id: the key is stored; whether the change was submitted is not known, and nothing was applied.
 [Keys::SetupUnclear] andromedad's answer did not carry generation: nothing was written.
+[Keys::SetupNeedsTerminal] setup asks its questions on a terminal; in a script use setup --non-interactive.
+[Keys::WizardTitle] Andromeda 0.2.0 · first configuration
+[Keys::WizardIdentity] Identity   operator (uid 0)
+[Keys::WizardPostureNote]            setup does not change the posture. To tighten it to personal: set [posture] force_kind in /opt/example/andromedad.toml, then restart andromedad.
+[Keys::WizardState] Now       no key stored, no default model.
+[Keys::WizardStep] Step 1 of 4  choose providers (andromeda keys add adds more later)
+[Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   not enabled; choosing it enables it in step 4
+[Keys::WizardChooseProviders] Numbers, several separated by commas: 
+[Keys::WizardBadChoice] Not one of the choices; try again.
+[Keys::WizardNoKeyNeeded] local needs no key.
+[Keys::WizardRetryOptions]   r) type it again   k) keep it and go on (check later with andromeda keys test openrouter)   s) delete this key and skip the provider
+[Keys::WizardRetryPrompt] Choose [r]: 
+[Keys::WizardNoKeyedProvider] No chosen provider has a key: there is no default model to choose.
+[Keys::WizardDefaultProvider] Default provider  1) anthropic   2) openrouter
+[Keys::WizardDefaultPrompt] Choose [1]: 
+[Keys::WizardModelListTitle] anthropic's models (from the provider, 9):
+[Keys::WizardModelRow]   2) claude-mock-b      ← the release's recommendation
+[Keys::WizardModelHint]   m) type a model id      / type a keyword to filter
+[Keys::WizardModelListUnavailable] local gave no model list: type the model id.
+[Keys::WizardStrongPrompt] Chat, planning and execution (strong tier) [2]: 
+[Keys::WizardSmallPrompt] Small background work (small tier: triage, classification, summaries; Enter = the same as above): 
+[Keys::WizardManualPrompt] Model id: 
+[Keys::WizardUnroutable] LISA cannot route this model to anthropic (it recognises the provider by the claude- prefix). Choose another model.
+[Keys::WizardNotListed] claude-mock-x is not in the model list anthropic returned; use it anyway? [y/N]: 
+[Keys::WizardPlanTitle] A new generation will hold:
+[Keys::WizardPlanStrong]   models/routes.toml   chat · plan · execute   anthropic   claude-mock-b
+[Keys::WizardPlanSmall]                        triage · summarize      anthropic   claude-mock-a
+[Keys::WizardPlanEnable]   models/providers.toml   local enabled
+[Keys::WizardPlanRestart] LISA restarts once to use the new routes; conversations in progress are resumed by LISA.
+[Keys::WizardConfirm] Continue? [Y/n]: 
+[Keys::WizardActivated] Generation 2 is active (change 0b6f2c1e); it passed its verification.
+[Keys::WizardDone] Done. Model usage: andromeda usage. Keys: andromeda keys list.
+[Keys::WizardEnded] Stopped: the keys stored stay (anthropic_api_key); no routes were written. Run andromeda setup again to choose the default model.
+[Keys::WizardCannotEnable] local cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite.
+[Keys::WizardMenu] 1) add a provider  2) change the default model  3) test every key  q) quit
+[Keys::WizardMenuPrompt] Choose: 
+[Keys::WizardCurrentProvider]   anthropic    key stored
+[Keys::WizardCurrentRoute]   route chat       → anthropic claude-mock-b
 [Keys::ProbeFailed auth_failed] openrouter ✘ authentication failed (HTTP 401): the key is invalid or revoked. Enter it again with `andromeda keys add openrouter`.
 [Keys::ProbeFailed auth_failed] openrouter ✘ authentication failed: the key is invalid or revoked. Enter it again with `andromeda keys add openrouter`.
 [Keys::ProbeFailed network] openrouter ✘ network error: could not resolve openrouter.ai. Check this machine's DNS and outbound network; the key itself was not checked.

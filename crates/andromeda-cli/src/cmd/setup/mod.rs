@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use andromeda_core::ProviderId;
 use serde_json::{Value, json};
 
+mod wizard;
+
 use super::Context;
 use super::keys::{self, failed, note};
 use super::opchange::{self, Applied, SubmitError, Submitted};
@@ -67,7 +69,10 @@ pub(crate) fn run(context: &Context, args: &SetupArgs) -> Result<(), CliError> {
         return Err(failed(output, exit::USAGE, &KeysMsg::OnCommandLine));
     }
     if !args.non_interactive {
-        return Err(failed(output, exit::USAGE, &KeysMsg::SetupWizardLater));
+        if args.provider.is_some() || args.key_file.is_some() || args.model.is_some() {
+            return Err(failed(output, exit::USAGE, &KeysMsg::SetupNeedsFlags));
+        }
+        return wizard::run(context);
     }
     let (Some(provider), Some(key_file)) = (&args.provider, &args.key_file) else {
         return Err(failed(output, exit::USAGE, &KeysMsg::SetupNeedsFlags));
@@ -120,7 +125,13 @@ pub(crate) fn run(context: &Context, args: &SetupArgs) -> Result<(), CliError> {
         }
         return output.line(&Msg::Keys(KeysMsg::SetupRoutesKept));
     };
-    let (change, generation) = match write_routes(output, &client, &plan.view, &provider, &model) {
+    let choice = Choice {
+        provider: provider.clone(),
+        strong: model.clone(),
+        small: model.clone(),
+        enable: false,
+    };
+    let (change, generation) = match write_routes(output, &client, &plan.view, &choice) {
         Ok(done) => done,
         Err(not) => {
             if output.json {
@@ -151,7 +162,7 @@ pub(crate) fn run(context: &Context, args: &SetupArgs) -> Result<(), CliError> {
 
 /// The key, as `keys add` takes it, stored under `secret`; whether it is
 /// new.
-fn store_key(
+pub(super) fn store_key(
     context: &Context,
     client: &Client,
     secret: &str,
@@ -204,10 +215,10 @@ fn probe_refusal(provider: &ProviderId, model: Option<&str>, result: &Value) -> 
 /// Why the routes were not written, with what the report names: the
 /// change, if one was submitted, and the generation, if one was applied
 /// (unverified).
-struct NotWritten {
+pub(super) struct NotWritten {
     change: Option<String>,
     generation: Option<u64>,
-    error: CliError,
+    pub(super) error: CliError,
 }
 
 impl NotWritten {
@@ -220,22 +231,56 @@ impl NotWritten {
     }
 }
 
-/// The routes to `provider`/`model` as the operator's change, applied:
-/// the change and the generation it made current, or why not.
-fn write_routes(
+/// What the routes will name: the provider, its strong and small models,
+/// and whether the change enables the provider too.
+pub(super) struct Choice {
+    pub(super) provider: ProviderId,
+    pub(super) strong: String,
+    pub(super) small: String,
+    pub(super) enable: bool,
+}
+
+/// `models/providers.toml` enabling `provider`, written only when no
+/// provider carries an override today (the factory file is `schema = 1`
+/// alone): `[[provider]]` with the built-in's id overrides `enabled`
+/// field by field (T05 §4.4.1).
+fn enabling(provider: &ProviderId) -> String {
+    format!(
+        "schema = 1\n\n[[provider]]\nid = {}\nenabled = true\n",
+        quoted(provider.as_str())
+    )
+}
+
+/// Whether the providers file holds no override today, so [`enabling`]
+/// replaces nothing: every listed provider is the built-in's, unchanged.
+pub(super) fn no_overrides(providers: &[Value]) -> bool {
+    providers.iter().all(|entry| {
+        entry["source"] == "builtin" && entry["overridden"].as_array().is_some_and(Vec::is_empty)
+    })
+}
+
+/// The routes as the operator's change, applied: the change and the
+/// generation it made current, or why not.
+pub(super) fn write_routes(
     output: Output,
     client: &Client,
     view: &Value,
-    provider: &ProviderId,
-    model: &str,
+    choice: &Choice,
 ) -> Result<(String, Option<u64>), NotWritten> {
-    let routes_file = routes_toml(view, provider, model);
+    let routes_file = routes_toml(view, &choice.provider, &choice.strong, &choice.small);
+    let mut operations = vec![json!({"op": "put", "domain": "andromeda",
+        "path": "models/routes.toml", "mode": "0644",
+        "content_b64": opchange::base64(routes_file.as_bytes())})];
+    if choice.enable {
+        operations.push(json!({"op": "put", "domain": "andromeda",
+            "path": "models/providers.toml", "mode": "0644",
+            "content_b64": opchange::base64(enabling(&choice.provider).as_bytes())}));
+    }
     let body = json!({
         "base_generation": view["generation"],
-        "title": format!("setup: {provider} {model}"),
+        "title": format!("setup: {} {}", choice.provider, choice.strong),
         "rationale": "The operator chose the default model (andromeda setup).",
-        "operations": [{"op": "put", "domain": "andromeda", "path": "models/routes.toml",
-                        "mode": "0644", "content_b64": opchange::base64(routes_file.as_bytes())}],
+        "operations": operations,
     });
     let (_, submitted) = opchange::submit(client, &body).map_err(|error| match error {
         SubmitError::Unclear { field, change } => {
@@ -313,7 +358,7 @@ struct Plan {
 
 /// The emergency stop is not in force: ADR 0007, only a health that says
 /// so (`stopped.active` exactly `false`) goes on.
-fn not_stopped(context: &Context, client: &Client) -> Result<(), CliError> {
+pub(super) fn not_stopped(context: &Context, client: &Client) -> Result<(), CliError> {
     let output = context.output;
     let health = context.request(client, Method::Get, "/v2/health", None)?;
     match health["stopped"]["active"].as_bool() {
@@ -433,7 +478,7 @@ fn plan(
 
 /// `POST /v2/models/probe` with the model the routes will name: its
 /// result, or `None` (noted) when andromedad does not probe yet.
-fn probe(
+pub(super) fn probe(
     context: &Context,
     client: &Client,
     provider: &ProviderId,
@@ -459,7 +504,7 @@ fn probe(
 }
 
 /// A TOML basic string.
-fn quoted(text: &str) -> String {
+pub(super) fn quoted(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for c in text.chars() {
@@ -476,10 +521,10 @@ fn quoted(text: &str) -> String {
     out
 }
 
-/// `models/routes.toml` routing `chat` and `triage` (so every purpose) to
-/// `provider`/`model`, keeping the other routes written today and the
+/// `models/routes.toml` routing `chat` (strong) and `triage` (small) to
+/// `provider`'s models, so every purpose, keeping the other routes written today and the
 /// fallback and allow entries as andromedad compiled them.
-fn routes_toml(view: &Value, provider: &ProviderId, model: &str) -> String {
+fn routes_toml(view: &Value, provider: &ProviderId, strong: &str, small: &str) -> String {
     let target = |provider: &str, model: &str| {
         format!(
             "{{ provider = {}, model = {} }}",
@@ -488,8 +533,8 @@ fn routes_toml(view: &Value, provider: &ProviderId, model: &str) -> String {
         )
     };
     let mut out = String::from("schema = 1\n\n[routes]\n");
-    let _ = writeln!(out, "chat = {}", target(provider.as_str(), model));
-    let _ = writeln!(out, "triage = {}", target(provider.as_str(), model));
+    let _ = writeln!(out, "chat = {}", target(provider.as_str(), strong));
+    let _ = writeln!(out, "triage = {}", target(provider.as_str(), small));
     for route in view["routes"].as_array().into_iter().flatten() {
         let purpose = route["purpose"].as_str().unwrap_or_default();
         let replaced = ["chat", "plan", "execute", "triage", "summarize"].contains(&purpose);
@@ -585,7 +630,12 @@ fn approved(output: Output, submitted: Submitted) -> Result<(String, String), No
 
 /// An answer without `field`: before the key was stored, or after
 /// (`stored`).
-fn unclear(output: Output, field: &str, change: Option<String>, stored: bool) -> CliError {
+pub(super) fn unclear(
+    output: Output,
+    field: &str,
+    change: Option<String>,
+    stored: bool,
+) -> CliError {
     failed(
         output,
         exit::RUNTIME,
@@ -601,7 +651,7 @@ fn unclear(output: Output, field: &str, change: Option<String>, stored: bool) ->
 /// it (ADR 0007: an unreadable view is not "no routes"): the generation,
 /// each route's purpose, provider, model and `inherited`, each fallback
 /// target, each allow entry.
-fn unreadable(view: &Value) -> Option<&'static str> {
+pub(super) fn unreadable(view: &Value) -> Option<&'static str> {
     let string = |value: &Value| value.as_str().is_some();
     if view["generation"].as_u64().is_none() {
         return Some("generation");
@@ -642,7 +692,7 @@ fn unreadable(view: &Value) -> Option<&'static str> {
 }
 
 /// Submitted, but what became of it is not known: the change named.
-fn unknown(output: Output, change: String, why: &str) -> CliError {
+pub(super) fn unknown(output: Output, change: String, why: &str) -> CliError {
     failed(
         output,
         exit::RUNTIME,
@@ -671,7 +721,7 @@ mod tests {
             "fallback": [{"provider": "openrouter", "model": "vendor/model"}],
             "allow": [{"provider": "anthropic", "models": ["claude-*"]}]});
         let provider = ProviderId::new("anthropic").unwrap();
-        let text = routes_toml(&view, &provider, "claude-x\"y");
+        let text = routes_toml(&view, &provider, "claude-x\"y", "claude-x\"y");
         let parsed: toml::Table = toml::from_str(&text).unwrap();
         assert_eq!(parsed["schema"].as_integer(), Some(1));
         let routes = parsed["routes"].as_table().unwrap();
@@ -686,7 +736,7 @@ mod tests {
             Some("vendor/model")
         );
         assert_eq!(parsed["allow"][0]["models"][0].as_str(), Some("claude-*"));
-        let bare = routes_toml(&json!({"generation": 1}), &provider, "claude-x");
+        let bare = routes_toml(&json!({"generation": 1}), &provider, "claude-x", "claude-x");
         assert_eq!(
             bare,
             "schema = 1\n\n[routes]\nchat = { provider = \"anthropic\", model = \"claude-x\" }\n\

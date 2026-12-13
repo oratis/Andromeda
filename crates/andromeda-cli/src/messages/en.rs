@@ -677,10 +677,6 @@ fn keys(message: &KeysMsg) -> String {
         KeysMsg::Removed { name } => format!("Deleted {name}."),
         KeysMsg::FileNotOwned => "The key file belongs to another user: it must be yours or root's."
             .to_owned(),
-        KeysMsg::SetupWizardLater => "The interactive wizard is not built yet (T10-5 part 2). Run \
-                                      `andromeda setup --non-interactive --provider <ID> --key-file \
-                                      <PATH|-> [--model <NAME>]`, or `andromeda keys add`."
-            .to_owned(),
         KeysMsg::SetupNeedsFlags => "setup --non-interactive needs --provider and --key-file."
             .to_owned(),
         KeysMsg::SetupStopped => "Andromeda is in emergency stop: nothing was written. Resume it \
@@ -768,6 +764,63 @@ fn keys(message: &KeysMsg) -> String {
             "Change {change} was submitted, but what became of it is not known ({why}): \
              `andromeda doctor` shows the current generation."
         ),
+        KeysMsg::SetupNeedsTerminal => "setup asks its questions on a terminal; in a script use setup --non-interactive.".to_owned(),
+        KeysMsg::WizardTitle { version, first } => if *first { format!("Andromeda {version} · first configuration") } else { format!("Andromeda {version} · configuration") },
+        KeysMsg::WizardIdentity { principal, uid } => match uid { Some(uid) => format!("Identity   {principal} (uid {uid})"), None => format!("Identity   {principal}") },
+        KeysMsg::WizardPostureNote { config } => format!("           setup does not change the posture. To tighten it to personal: set [posture] force_kind in {config}, then restart andromedad."),
+        KeysMsg::WizardState { keys, routed } => format!("Now       {}, {}.", if *keys == 0 { "no key stored".to_owned() } else { format!("{keys} provider(s) with a key") }, if *routed { "a default model is set" } else { "no default model" }),
+        KeysMsg::WizardStep { step, total } => format!("Step {step} of {total}  {}", match step { 1 => "choose providers (andromeda keys add adds more later)", 2 => "enter the keys", 3 => "choose the default model", _ => "confirm" }),
+        KeysMsg::WizardProviderRow { index, display, id, enabled } => format!("  {index}) {display:<24} {id}{}", if *enabled { "" } else { "   not enabled; choosing it enables it in step 4" }),
+        KeysMsg::WizardChooseProviders => "Numbers, several separated by commas: ".to_owned(),
+        KeysMsg::WizardBadChoice => "Not one of the choices; try again.".to_owned(),
+        KeysMsg::WizardNoKeyNeeded { provider } => format!("{provider} needs no key."),
+        KeysMsg::WizardRetryOptions { provider } => format!(
+            "  r) type it again   k) keep it and go on (check later with andromeda keys test \
+             {provider})   s) delete this key and skip the provider"
+        ),
+        KeysMsg::WizardRetryPrompt => "Choose [r]: ".to_owned(),
+        KeysMsg::WizardNoKeyedProvider => "No chosen provider has a key: there is no default model to choose.".to_owned(),
+        KeysMsg::WizardDefaultProvider { names } => format!(
+            "Default provider  {}",
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| format!("{}) {n}", i + 1))
+                .collect::<Vec<_>>()
+                .join("   ")
+        ),
+        KeysMsg::WizardDefaultPrompt => "Choose [1]: ".to_owned(),
+        KeysMsg::WizardModelListTitle { provider, count, page, pages } => if *pages > 1 { format!("{provider}'s models (from the provider, {count}), page {page} of {pages} (n next, p previous):") } else { format!("{provider}'s models (from the provider, {count}):") },
+        KeysMsg::WizardModelRow { index, model, recommended } => format!("  {index}) {model}{}", if *recommended { "      ← the release's recommendation" } else { "" }),
+        KeysMsg::WizardModelHint => "  m) type a model id      / type a keyword to filter".to_owned(),
+        KeysMsg::WizardModelListUnavailable { provider } => format!("{provider} gave no model list: type the model id."),
+        KeysMsg::WizardStrongPrompt { default } => match default { Some(d) => format!("Chat, planning and execution (strong tier) [{d}]: "), None => "Chat, planning and execution (strong tier): ".to_owned() },
+        KeysMsg::WizardSmallPrompt => "Small background work (small tier: triage, classification, summaries; Enter = the same as above): ".to_owned(),
+        KeysMsg::WizardManualPrompt => "Model id: ".to_owned(),
+        KeysMsg::WizardUnroutable { provider, prefix } => format!("LISA cannot route this model to {provider} (it recognises the provider by the {prefix} prefix). Choose another model."),
+        KeysMsg::WizardNotListed { provider, model } => format!("{model} is not in the model list {provider} returned; use it anyway? [y/N]: "),
+        KeysMsg::WizardPlanTitle => "A new generation will hold:".to_owned(),
+        KeysMsg::WizardPlanStrong { provider, model } => {
+            format!("  models/routes.toml   chat · plan · execute   {provider}   {model}")
+        }
+        KeysMsg::WizardPlanSmall { provider, model } => {
+            format!("                       triage · summarize      {provider}   {model}")
+        }
+        KeysMsg::WizardPlanEnable { provider } => {
+            format!("  models/providers.toml   {provider} enabled")
+        }
+        KeysMsg::WizardPlanRestart => "LISA restarts once to use the new routes; conversations in \
+                                       progress are resumed by LISA."
+            .to_owned(),
+        KeysMsg::WizardConfirm => "Continue? [Y/n]: ".to_owned(),
+        KeysMsg::WizardActivated { generation, change } => format!("Generation {} is active (change {change}); it passed its verification.", generation.map_or_else(|| "?".to_owned(), |g| g.to_string())),
+        KeysMsg::WizardDone => "Done. Model usage: andromeda usage. Keys: andromeda keys list.".to_owned(),
+        KeysMsg::WizardEnded { stored } => if stored.is_empty() { "Stopped: nothing was stored and no routes were written. Run andromeda setup again to continue.".to_owned() } else { format!("Stopped: the keys stored stay ({}); no routes were written. Run andromeda setup again to choose the default model.", stored.join(", ")) },
+        KeysMsg::WizardCannotEnable { provider } => format!("{provider} cannot be enabled here: models/providers.toml already holds other overrides, which setup does not rewrite."),
+        KeysMsg::WizardMenuPrompt => "Choose: ".to_owned(),
+        KeysMsg::WizardMenu => "1) add a provider  2) change the default model  3) test every key  q) quit".to_owned(),
+        KeysMsg::WizardCurrentProvider { id, key, enabled } => format!("  {id:<12} {}{}", if *key { "key stored" } else { "no key" }, if *enabled { "" } else { " · not enabled" }),
+        KeysMsg::WizardCurrentRoute { purpose, provider, model } => format!("  route {purpose:<10} → {provider} {model}"),
         KeysMsg::SetupUnclear {
             field,
             change,

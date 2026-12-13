@@ -304,7 +304,7 @@ fn without_a_model_the_suggestion_or_the_routes_as_they_are() {
 }
 
 /// Everything that refuses without writing does so before the key is read
-/// or anything is stored (F01 §3.4, F01-A15): the wizard not built yet, a
+/// or anything is stored (F01 §3.4, F01-A15): the wizard without a terminal, a
 /// key on the command line, the emergency stop, a provider not enabled or
 /// not listed, no model to route to, a model LISA cannot route to it, a
 /// key file others can read or another user owns.
@@ -332,7 +332,15 @@ fn refusals_write_nothing() {
             provider(true, ""),
             vec![],
             2,
-            "interactive wizard is not built yet",
+            "asks its questions on a terminal",
+        ),
+        (
+            "flags without --non-interactive",
+            vec!["setup".into(), "--provider".into(), "anthropic".into()],
+            provider(true, ""),
+            vec![],
+            2,
+            "setup --non-interactive needs --provider and --key-file",
         ),
         (
             "stray",
@@ -784,4 +792,466 @@ fn json_reports_a_failure_after_the_key_is_stored() {
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["change"], CHANGE);
     assert_eq!(report["generation"], 4);
+}
+
+/// The wizard on a pseudo-terminal: the child's stdin, stdout and stderr
+/// are the terminal; what it shows is read as it comes, and each answer
+/// is typed only once its prompt is there.
+struct Terminal {
+    master: std::fs::File,
+    slave: std::fs::File,
+    child: std::process::Child,
+    shown: std::sync::mpsc::Receiver<Vec<u8>>,
+    seen: Vec<u8>,
+    /// Where the next [`Terminal::expect`] starts looking.
+    cursor: usize,
+}
+
+impl Terminal {
+    fn start(socket: &Path) -> Self {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let name = ptsname(&master, Vec::new()).unwrap();
+        let slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(name.to_str().unwrap())
+            .unwrap();
+        let master = std::fs::File::from(master);
+        let child = Command::new(env!("CARGO_BIN_EXE_andromeda"))
+            .arg("--socket")
+            .arg(socket)
+            .arg("setup")
+            .env_remove("ANDROMEDA_SOCKET")
+            .env_remove("LC_ALL")
+            .env_remove("LC_MESSAGES")
+            .env_remove("LANG")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let mut reader = master.try_clone().unwrap();
+        let (sender, shown) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut chunk = [0_u8; 4096];
+            while let Ok(read) = reader.read(&mut chunk) {
+                if read == 0 || sender.send(chunk[..read].to_vec()).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            master,
+            slave,
+            child,
+            shown,
+            seen: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    /// Waits until `text` is shown after what was already matched.
+    fn expect(&mut self, text: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let after = String::from_utf8_lossy(&self.seen[self.cursor..]).into_owned();
+            if let Some(at) = after.find(text) {
+                self.cursor += after[..at + text.len()].len();
+                return;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let chunk = self
+                .shown
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("{text:?} never shown; the terminal: {after}"));
+            self.seen.extend(chunk);
+        }
+    }
+
+    /// Types `line` and Enter.
+    fn type_line(&mut self, line: &str) {
+        self.master
+            .write_all(format!("{line}\n").as_bytes())
+            .unwrap();
+    }
+
+    /// Ends the input (^D at the start of a line).
+    fn end_input(&mut self) {
+        self.master.write_all(&[4]).unwrap();
+    }
+
+    /// The exit code and everything the terminal showed.
+    fn finish(mut self) -> (Option<i32>, String) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "still running; the terminal: {}",
+                String::from_utf8_lossy(&self.seen)
+            );
+            while let Ok(chunk) = self
+                .shown
+                .recv_timeout(std::time::Duration::from_millis(50))
+            {
+                self.seen.extend(chunk);
+            }
+        };
+        while let Ok(chunk) = self
+            .shown
+            .recv_timeout(std::time::Duration::from_millis(300))
+        {
+            self.seen.extend(chunk);
+        }
+        let echo = rustix::termios::tcgetattr(&self.slave)
+            .unwrap()
+            .local_modes
+            .contains(rustix::termios::LocalModes::ECHO);
+        assert!(echo, "echo is back on");
+        (
+            status.code(),
+            String::from_utf8_lossy(&self.seen).into_owned(),
+        )
+    }
+}
+
+/// A probe that passes, with the provider's models (`gpt-4o` is not one
+/// the `claude-*` pattern allows, so it is not listed).
+fn probe_ok() -> (u16, Value) {
+    (
+        200,
+        json!({"provider": "anthropic", "ok": true, "http_status": 200, "latency_ms": 190,
+               "models_sample": ["claude-mock-a", "claude-mock-b", "gpt-4o"]}),
+    )
+}
+
+fn probe_failed() -> (u16, Value) {
+    (
+        200,
+        json!({"provider": "anthropic", "ok": false, "http_status": 401,
+               "error": {"kind": "auth", "message": "invalid x-api-key"}}),
+    )
+}
+
+/// The routes file the one change put, decoded, and how many operations
+/// it had.
+fn routes_put(log: &Log) -> (String, usize) {
+    let changes = sent(log, "POST /v2/changes HTTP");
+    assert_eq!(changes.len(), 1, "one change: {changes:?}");
+    let operations = changes[0].as_ref().unwrap()["operations"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let routes = operations
+        .iter()
+        .find(|op| op["path"] == "models/routes.toml")
+        .unwrap();
+    (
+        decoded(routes["content_b64"].as_str().unwrap()),
+        operations.len(),
+    )
+}
+
+/// F01 §3.2, F01-A1: on a first run the wizard's four steps. A provider
+/// is chosen, its key is typed (never echoed), stored and probed, the
+/// strong model is the release's recommendation on Enter and the small one
+/// is picked by number, and the plan, once confirmed, becomes the
+/// operator's change: generation 4.
+#[test]
+fn the_wizard_stores_a_key_and_writes_the_routes_chosen() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("w.sock");
+    let mut anthropic = provider(true, "claude-mock-b");
+    anthropic["suggested"]["small"] = json!("claude-mock-a");
+    let log = daemon(
+        &socket,
+        routes(
+            vec![("POST /v2/models/probe", vec![probe_ok()])],
+            &anthropic,
+            false,
+        ),
+    );
+    let mut terminal = Terminal::start(&socket);
+    terminal.expect("first configuration");
+    terminal.expect("Step 1 of 4");
+    terminal.expect("1) Anthropic");
+    terminal.expect("Numbers, several separated by commas: ");
+    terminal.type_line("1");
+    terminal.expect("Step 2 of 4");
+    terminal.expect("(input is not echoed): ");
+    terminal.type_line(KEY);
+    terminal.expect("Step 3 of 4");
+    terminal.expect("anthropic's models");
+    terminal.expect("2) claude-mock-b      ← the release's recommendation");
+    terminal.expect("(strong tier) [2]: ");
+    terminal.type_line("");
+    terminal.expect("1) claude-mock-a      ← the release's recommendation");
+    terminal.expect("(small tier");
+    terminal.type_line("1");
+    terminal.expect("A new generation will hold:");
+    terminal.expect("chat · plan · execute   anthropic   claude-mock-b");
+    terminal.expect("triage · summarize      anthropic   claude-mock-a");
+    terminal.expect("Continue? [Y/n]: ");
+    terminal.type_line("y");
+    terminal.expect("Generation 4 is active");
+    terminal.expect("Done.");
+    let (code, shown) = terminal.finish();
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains(KEY), "echoed: {shown}");
+    assert!(!shown.contains("gpt-4o"), "{shown}");
+    assert_eq!(
+        sent(&log, "PUT /v2/secrets/anthropic_api_key"),
+        [Some(json!({"value": KEY, "source": "tty"}))]
+    );
+    let (file, operations) = routes_put(&log);
+    assert_eq!(operations, 1, "an enabled provider needs no providers.toml");
+    assert!(
+        file.contains(r#"chat = { provider = "anthropic", model = "claude-mock-b" }"#),
+        "{file}"
+    );
+    assert!(
+        file.contains(r#"triage = { provider = "anthropic", model = "claude-mock-a" }"#),
+        "{file}"
+    );
+}
+
+/// F01 §3.2 step 2: a key whose probe fails is typed again (`r`), kept
+/// (`k`: no model list then, so the model is typed), or deleted and the
+/// provider skipped (`s`). Ended early, the wizard writes no routes and
+/// says which keys stay stored.
+#[test]
+fn a_failed_probe_offers_retype_keep_or_skip() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // r, then the second key passes; the input ends at the strong model.
+    let socket = dir.path().join("r.sock");
+    let log = daemon(
+        &socket,
+        routes(
+            vec![("POST /v2/models/probe", vec![probe_failed(), probe_ok()])],
+            &provider(true, ""),
+            false,
+        ),
+    );
+    let mut terminal = Terminal::start(&socket);
+    terminal.expect("commas: ");
+    terminal.type_line("1");
+    terminal.expect("(input is not echoed): ");
+    terminal.type_line("sk-wrong-0123456789");
+    terminal.expect("r) type it again");
+    terminal.expect("Choose [r]: ");
+    terminal.type_line("r");
+    terminal.expect("(input is not echoed): ");
+    terminal.type_line(KEY);
+    terminal.expect("(strong tier): ");
+    terminal.end_input();
+    let (code, shown) = terminal.finish();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("anthropic_api_key"), "{shown}");
+    assert!(
+        !shown.contains("sk-wrong") && !shown.contains(KEY),
+        "{shown}"
+    );
+    assert_eq!(sent(&log, "PUT /v2/secrets/").len(), 2);
+    assert_eq!(sent(&log, "POST /v2/changes"), Vec::<Option<Value>>::new());
+
+    // k: kept without a model list, so both models are typed.
+    let socket = dir.path().join("k.sock");
+    let log = daemon(
+        &socket,
+        routes(
+            vec![("POST /v2/models/probe", vec![probe_failed()])],
+            &provider(true, ""),
+            false,
+        ),
+    );
+    let mut terminal = Terminal::start(&socket);
+    terminal.expect("commas: ");
+    terminal.type_line("1");
+    terminal.expect("(input is not echoed): ");
+    terminal.type_line(KEY);
+    terminal.expect("Choose [r]: ");
+    terminal.type_line("k");
+    terminal.expect("gave no model list");
+    terminal.expect("Model id: ");
+    terminal.type_line("gpt-4o");
+    terminal.expect("LISA cannot route this model to anthropic");
+    terminal.expect("Model id: ");
+    terminal.type_line("claude-typed");
+    terminal.expect("Model id: ");
+    terminal.type_line("claude-typed-small");
+    terminal.expect("Continue? [Y/n]: ");
+    terminal.type_line("");
+    terminal.expect("Generation 4 is active");
+    let (code, shown) = terminal.finish();
+    assert_eq!(code, Some(0), "{shown}");
+    let (file, _) = routes_put(&log);
+    assert!(file.contains(r#"model = "claude-typed" }"#), "{file}");
+    assert!(file.contains(r#"model = "claude-typed-small" }"#), "{file}");
+
+    // s: the key is deleted; with no keyed provider nothing is written.
+    let socket = dir.path().join("s.sock");
+    let log = daemon(
+        &socket,
+        routes(
+            vec![
+                ("POST /v2/models/probe", vec![probe_failed()]),
+                (
+                    "DELETE /v2/secrets/anthropic_api_key",
+                    vec![(200, json!({"deleted": "anthropic_api_key"}))],
+                ),
+            ],
+            &provider(true, ""),
+            false,
+        ),
+    );
+    let mut terminal = Terminal::start(&socket);
+    terminal.expect("commas: ");
+    terminal.type_line("1");
+    terminal.expect("(input is not echoed): ");
+    terminal.type_line(KEY);
+    terminal.expect("Choose [r]: ");
+    terminal.type_line("s");
+    terminal.expect("No chosen provider has a key");
+    let (code, shown) = terminal.finish();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("nothing was stored"), "{shown}");
+    assert_eq!(sent(&log, "DELETE /v2/secrets/anthropic_api_key").len(), 1);
+    assert_eq!(sent(&log, "POST /v2/changes"), Vec::<Option<Value>>::new());
+}
+
+/// F01 §3.1: once a machine is configured, the menu. A wrong choice is
+/// said; `2` changes the default model, here found by a keyword and then
+/// its number, the small tier the same on Enter.
+#[test]
+fn the_menu_changes_the_default_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("m.sock");
+    let mut anthropic = provider(true, "");
+    anthropic["secret_present"] = json!(true);
+    let log = daemon(
+        &socket,
+        routes(
+            vec![("POST /v2/models/probe", vec![probe_ok()])],
+            &anthropic,
+            true,
+        ),
+    );
+    let mut terminal = Terminal::start(&socket);
+    terminal.expect("· configuration");
+    terminal.expect("route chat");
+    terminal.expect("claude-old");
+    terminal.expect("1) add a provider");
+    terminal.expect("Choose: ");
+    terminal.type_line("x");
+    terminal.expect("Not one of the choices");
+    terminal.expect("Choose: ");
+    terminal.type_line("2");
+    terminal.expect("(strong tier): ");
+    terminal.type_line("mock-b");
+    terminal.expect("anthropic's models (from the provider, 1)");
+    terminal.expect("(strong tier): ");
+    terminal.type_line("1");
+    terminal.expect("(small tier");
+    terminal.type_line("");
+    terminal.expect("Continue? [Y/n]: ");
+    terminal.type_line("yes");
+    terminal.expect("Generation 4 is active");
+    let (code, shown) = terminal.finish();
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(sent(&log, "PUT /v2/secrets/").is_empty(), "no key typed");
+    let (file, _) = routes_put(&log);
+    assert!(
+        file.contains(r#"chat = { provider = "anthropic", model = "claude-mock-b" }"#),
+        "{file}"
+    );
+    assert!(
+        file.contains(r#"triage = { provider = "anthropic", model = "claude-mock-b" }"#),
+        "{file}"
+    );
+}
+
+/// F01 §3.2: `local` needs no key and is enabled by the same change
+/// (`models/providers.toml`), but only while no provider carries an
+/// override setup would have to rewrite; then it says so before any model
+/// is chosen, and writes nothing.
+#[test]
+fn the_wizard_enables_local_only_over_no_overrides() {
+    let local = |source: &str| {
+        json!({"id": "local", "display_name": "Local", "family": "openai-compatible",
+               "enabled": false, "secret": null, "secret_present": null, "models": [],
+               "source": source, "overridden": [], "suggested": {"strong": "", "small": ""}})
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("l.sock");
+    let log = daemon(&socket, routes(vec![], &local("builtin"), false));
+    let mut terminal = Terminal::start(&socket);
+    terminal.expect("not enabled; choosing it enables it in step 4");
+    terminal.expect("commas: ");
+    terminal.type_line("1");
+    terminal.expect("local needs no key.");
+    terminal.expect("Model id: ");
+    terminal.type_line("llama3.1:8b");
+    terminal.expect("Model id: ");
+    terminal.type_line("llama3.1:8b");
+    terminal.expect("models/providers.toml   local enabled");
+    terminal.expect("Continue? [Y/n]: ");
+    terminal.type_line("y");
+    terminal.expect("Generation 4 is active");
+    let (code, shown) = terminal.finish();
+    assert_eq!(code, Some(0), "{shown}");
+    let changes = sent(&log, "POST /v2/changes HTTP");
+    let operations = changes[0].as_ref().unwrap()["operations"].clone();
+    assert_eq!(operations[1]["path"], "models/providers.toml");
+    assert_eq!(
+        decoded(operations[1]["content_b64"].as_str().unwrap()),
+        "schema = 1\n\n[[provider]]\nid = \"local\"\nenabled = true\n"
+    );
+
+    let socket = dir.path().join("o.sock");
+    let log = daemon(&socket, routes(vec![], &local("overlay"), false));
+    let mut terminal = Terminal::start(&socket);
+    terminal.expect("commas: ");
+    terminal.type_line("1");
+    terminal.expect("local cannot be enabled here");
+    let (code, shown) = terminal.finish();
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(!shown.contains("Model id: "), "{shown}");
+    assert_eq!(sent(&log, "POST /v2/changes"), Vec::<Option<Value>>::new());
+}
+
+/// F01-A15 on a terminal too: under the emergency stop the wizard asks
+/// nothing (exit 9), and an unreadable health is no "not stopped" (1).
+#[test]
+fn the_wizard_asks_nothing_under_the_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, health, exit) in [
+        (
+            "stopped",
+            json!({"status": "ok", "stopped": {"active": true}}),
+            9,
+        ),
+        ("unknown", json!({"status": "ok"}), 1),
+    ] {
+        let socket = dir.path().join(format!("{name}.sock"));
+        let log = daemon(
+            &socket,
+            routes(
+                vec![("GET /v2/health", vec![(200, health)])],
+                &provider(true, ""),
+                false,
+            ),
+        );
+        let terminal = Terminal::start(&socket);
+        let (code, shown) = terminal.finish();
+        assert_eq!(code, Some(exit), "{name}: {shown}");
+        assert!(!shown.contains("commas"), "{name}: {shown}");
+        let requests: Vec<String> = log.lock().unwrap().iter().map(|(l, _)| l.clone()).collect();
+        assert_eq!(requests.len(), 1, "{name}: {requests:?}");
+    }
 }

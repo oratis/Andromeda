@@ -268,9 +268,9 @@ andromeda keys test [<PROVIDER>]
 - `--from-file` 拒绝组或其他用户可读的文件，并提示用完删除。
 - 向导的步骤与文案在 F01；本文只定参数。`--non-interactive` 用于镜像初始化与 CI。
 
-现状（T10-5，[`cmd/keys.rs`](../../../crates/andromeda-cli/src/cmd/keys.rs)）：`keys add`、`keys list`、`keys rm`、`keys test` 已实现；`setup` 的非交互形式在 CLI 一侧已实现（见下面的 **`setup`**），交互式向导（F01 §3.2）与已配置后的菜单是 T10-5 第二部分。
-**依赖（#434 评审）**：`setup` 要用的 `GET /v2/models/providers`、`GET /v2/models/routes` 与 `POST /v2/models/probe` 在 `endpoints.rs` 里登记了，但 `andromedad` 还没有路由它们（T04 §4.3 第 10 步“没有接的部分”；端点本身是 T05-12、T05-13），今天回 404，所以 `setup` 总在读服务商列表处停下，退出码 7，什么都不写。路由它们之后才能端到端使用，CLI 不必再改。与上文不同或补充之处：
-- **`setup`**（[`cmd/setup.rs`](../../../crates/andromeda-cli/src/cmd/setup.rs)，F01 §3.4）：`setup --non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]`。不带 `--non-interactive` 时说明向导是第二部分，退出码 2。
+现状（T10-5，[`cmd/keys.rs`](../../../crates/andromeda-cli/src/cmd/keys.rs)）：`keys add`、`keys list`、`keys rm`、`keys test` 已实现；`setup` 的非交互形式、交互式向导（F01 §3.2）与已配置后的菜单（F01 §3.1）在 CLI 一侧已实现（见下面的 **`setup`** 与 **向导**）。
+**依赖（#434 评审）**：`setup` 要用的 `GET /v2/models/providers`、`GET /v2/models/routes` 与 `POST /v2/models/probe` 在 `endpoints.rs` 里登记了，但 `andromedad` 还没有路由它们（T04 §4.3 第 10 步“没有接的部分”；端点本身是 T05-12、T05-13），今天回 404，所以 `setup`（向导也一样）总在读服务商列表处停下，退出码 7，什么都不写。路由它们之后才能端到端使用，CLI 不必再改。与上文不同或补充之处：
+- **`setup`**（[`cmd/setup/mod.rs`](../../../crates/andromeda-cli/src/cmd/setup/mod.rs)，F01 §3.4）：`setup --non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]`。不带 `--non-interactive` 时是下面的 **向导**；只给了 `--provider`、`--key-file` 或 `--model` 而没有 `--non-interactive` 时退出码 2（要求一起给出）。
   - 不需要写入就能拒绝的先查，读 key 之前：紧急停止（`GET /v2/health` 的 `stopped.active`，退出码 9，F01-A15；只有明确为 `false` 才继续，缺失或不是布尔时退出码 1，ADR 0007）；服务商须在 `GET /v2/models/providers` 里（否则退出码 7）且已启用（否则退出码 2：非交互形式不启用服务商，`local` 的启用随向导）；
     要写路由时须有模型：`--model`，否则在还没有显式路由时取注册表的 `suggested.strong`，都没有则退出码 2（“需要 --model”）；已有路由而没给 `--model` 时只录 key、路由不变。
     `GET /v2/models/routes` 须是读得懂的形状：`generation`；`routes`、`fallback`、`allow` 是数组，每条路由有字符串的 `purpose`、`provider`、`model` 与布尔的 `inherited`，每个 fallback 有 `provider`、`model`，每个 allow 有 `provider` 与字符串数组 `models`；否则说出缺了哪项、退出码 1、什么都不写（缺了 `inherited` 会把显式路由当成继承的，从而改掉已有路由）。模型须能被 LISA 路由到该服务商（T05 §4.5.3：`anthropic` 族要 `claude-`、`gemini` 族要 `gemini-` 前缀，否则退出码 2）。
@@ -282,9 +282,29 @@ andromeda keys test [<PROVIDER>]
   - `--json`：stdout 一个对象 `{"secret","created","probe","change","generation","routes"}`（`routes` 为之后的 `GET /v2/models/routes`；只录 key 时为之前的、`change` 与 `generation` 为 `null`）。
     key 存入之后的每种失败（探测出错或失败、变更被拒、被取代、回滚、未验证、没有应答）也先输出这个对象，`change` 为提交了的变更（没有则 `null`），`generation` 为已应用但未验证的代际（否则 `null`），`routes` 为 `null`，再以对应的退出码结束。
   - 测试（`tests/setup.rs`，真实二进制 + UNIX socket 上脚本化的 andromedad）：录 key（来源 `file`）、带模型探测、路由变更的内容与 `expected_digest`、生成代际 4，`--json` 的形状，key 不出现在任何输出；没给 `--model` 时取推荐、已有路由时只录 key；
-    十种不写入的拒绝（向导未做、参数里的 key、紧急停止、`health` 没有 `stopped.active`、未启用、未注册、没有模型、LISA 无法路由、路由视图缺 `inherited`、文件组可读），每种都没有 `PUT` 也没有变更；探测失败与模型不在列表时 key 保留、不提交变更；要求批准时撤回、退出码 5；验证失败回滚、退出码 8；
+    十一种不写入的拒绝（没有终端时的向导、没有 `--non-interactive` 却给了参数、参数里的 key、紧急停止、`health` 没有 `stopped.active`、未启用、未注册、没有模型、LISA 无法路由、路由视图缺 `inherited`、文件组可读），每种都没有 `PUT` 也没有变更；探测失败与模型不在列表时 key 保留、不提交变更；要求批准时撤回、退出码 5；验证失败回滚、退出码 8；
     `every_outcome_of_the_change_has_its_exit`：变更的每种结果与退出码（过期基准 6、校验 1、deny 5、未知状态 1、409 取代 6、未验证 8），每种都只 `PUT` 一次 key；`json_reports_a_failure_after_the_key_is_stored`：`--json` 在回滚时输出点名变更的报告、在未验证时带上代际。
     去掉紧急停止检查、`stopped.active` 缺失时的拒绝、前缀检查、`model_listed` 检查、`inherited` 的检查、过期基准的映射、未验证时的代际，各有测试失败。单元测试 `a_key_file_is_the_callers_or_roots`（root 的或调用者自己的，别的用户的拒绝，root 运行时也一样）。单元测试 `routes_toml_routes_every_purpose_and_keeps_the_rest`（解析回读、保留 embed/fallback/allow、引号转义）。
+- **向导**（[`cmd/setup/wizard.rs`](../../../crates/andromeda-cli/src/cmd/setup/wizard.rs)，F01 §3.1–§3.2，T10-5 第二部分）：`andromeda setup`。
+  - stdin 不是终端时退出码 2（“脚本里请用 `setup --non-interactive`”）。先查紧急停止（同上：明确为 `false` 才继续，否则 9 或 1），读 `GET /v2/models/providers` 与 `GET /v2/models/routes`（同上，视图须读得懂）。
+    抬头：版本、`GET /v2/whoami` 的身份、`GET /v2/posture` 的姿态（与 `doctor` 同一行）加“向导不修改姿态”的说明（其中 `andromedad.toml` 的位置按安装布局取，`ANDROMEDA_CONFIG` 优先，与 `rescue` 相同）、现状（有 key 的服务商数、有没有默认模型）。
+  - **首次运行**（F01 §3.1：没有启用且有 key 的服务商，也没有显式的 `chat` 路由）走四步：
+    1. 列出服务商（未启用的注明“选择它会在第 4 步一并启用”），输入编号、逗号分隔；
+    2. 逐个录入 key：与 `keys add` 同样关回显读入、本地预检、`PUT`（`source` 为 `tty`）、探测；不需要 key 的服务商（`secret` 为空，如 `local`）跳过。探测失败给 `r`（重输，默认）、`k`（保留并继续）、`s`（`DELETE` 这个 key 并跳过服务商；删除失败时说出原因，key 仍算已保存）；
+    3. 有几个带 key 的服务商时先选默认服务商；模型列表是这一次探测的 `models_sample` 按服务商 `models` 模式（精确或末尾 `*`）过滤的结果，每页 20 项（`n`、`p` 翻页），输入非数字的词即按它过滤，`m` 手动输入，标出发行版的推荐（`suggested.strong`、`suggested.small`）；
+       strong 档回车取推荐（在列表里时），small 档回车与 strong 相同；没有列表（探测未通过而保留，或探测端点不存在）时直接手动输入。模型要能被 LISA 路由（前缀规则同上），不在列表里的要确认 `[y/N]`。
+       所选服务商未启用而 `models/providers.toml` 已有覆盖（有服务商的 `source` 不是 `builtin` 或 `overridden` 非空）时，在选模型之前就说无法在这里启用，什么都不写：向导只写“只启用这一个”的整份文件，不改写别人的覆盖；
+    4. 列出新代际的内容（两档路由；启用时加上 `models/providers.toml`；LISA 重启一次），`[Y/n]` 后与非交互形式同一条路径提交并应用（`write_routes`，结果与退出码相同）；启用时变更里另有 `models/providers.toml`：`schema = 1` 加这个服务商的 `[[provider]] id = … enabled = true`。
+  - **已配置后**（F01 §3.1）：列出服务商（有无 key、是否启用）与显式路由，菜单 `1) 添加服务商  2) 更换默认模型  3) 测试全部 key  q) 退出`：`1` 是第 1–2 步；`2` 对已有 key 的服务商各探测一次再走第 3–4 步；`3` 同 `keys test`；输入结束或 `q` 退出 0。
+  - **中途退出**（输入结束，或第 4 步回答 `n`）：已保存的 key 保留，没有新代际；说出保留了哪些 key 与再运行 `andromeda setup`，退出码 1（`已取消`）。
+  - 与 F01 §3.2 的样例不同之处：激活一行是“已激活代际 N（变更 …），验证通过。”（不列验证项与审计序号）；完成一行不提 `lisa`（F02 未接）；读 key 时的 Ctrl-C 恢复终端后以 130 退出（`keys add` 的处理），其他时候 Ctrl-C 结束整个命令，而不是只中止当前步骤（已保存的 key 同样保留）。
+  - 测试（`tests/setup.rs`，伪终端上的真实二进制 + 脚本化的 andromedad，每个回答都等提示出现再输入）：
+    `the_wizard_stores_a_key_and_writes_the_routes_chosen`（四步；key 不回显、`source` 为 `tty`；回车取 strong 的推荐、编号选 small；不在 `models` 模式里的模型不列出；路由文件与生成代际 4；结束后终端回显恢复）、
+    `a_failed_probe_offers_retype_keep_or_skip`（`r` 后第二个 key 通过、输入结束时不写路由并说出保留的 key、退出 1；`k` 后没有列表，手动输入，LISA 无法路由的被拒；`s` 发 `DELETE`，没有带 key 的服务商时什么都不写）、
+    `the_menu_changes_the_default_model`（已配置的菜单，错误选项提示，关键字过滤后按编号选，small 回车同 strong）、
+    `the_wizard_enables_local_only_over_no_overrides`（`local` 不要 key，变更里另有启用它的 `models/providers.toml`；有覆盖时选模型之前就拒绝、不提交）、
+    `the_wizard_asks_nothing_under_the_stop`（紧急停止 9、`stopped.active` 缺失 1，都只发了 `GET /v2/health`）；没有终端时的拒绝在 `refusals_write_nothing` 里。
+    去掉终端检查、紧急停止检查、启用前的覆盖检查、`s` 后从保留列表移除、`k` 的保留、模型的路由检查，或把 small 的推荐标在 strong 上，各有测试失败。
 - **`--yes`**：按 T10 §4.4 是全局参数（`andromeda --yes keys rm x` 与 `keys rm x --yes` 等价，#235 评审后改）。替换已有 key、删除 key 在终端上先问 `[y/N]`；没有终端（或用 `--stdin`、`--from-file`）时必须带 `--yes`，否则退出码 6。回答“否”或输入结束：`已取消`，退出码 1。
 - **密钥名**：`--name`；否则取 `GET /v2/models/providers` 里该服务商引用的 `secret`；拿不到服务商列表时才用 `<ID 中 - 换成 _>_api_key`。服务商 ID 与密钥名先在本地按 `ProviderId`、`SecretName` 校验（退出码 2），所以 `keys rm ../health` 之类不会发出任何请求。
 - **参数里的值一概不回显**（#235 评审后）：服务商 ID、`--name`、`keys rm` 的名称、`--from-file` 的路径不合法或读不了时，错误信息不引用这个值（它可能是放错位置的 key）；未注册的服务商也不引用。
