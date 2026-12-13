@@ -25,7 +25,7 @@ clap.workspace = true
 # control (`keys add`, T10-5). Already in the lockfile through tempfile.
 rustix = { version = "1.1.6", features = ["fs", "process", "termios"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 # Wipes the buffers that hold a key in `keys add` (T10-5); already in the
 # lockfile (andromeda-core, andromedad).
 zeroize = "1.9.0"

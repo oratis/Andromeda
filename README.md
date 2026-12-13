@@ -67,7 +67,8 @@ event history and accepts `--events` to select a larger window.
 cargo run --locked --bin andromeda -- doctor --probe
 ```
 
-With andromedad running, `doctor --probe` prints the environment report
+With andromedad running and serving `GET /v2/posture` (it arrives with
+startup step 7), `doctor --probe` prints the environment report
 andromedad collected (operator and host only): the boundary, mounts,
 cgroup limits, kernel facts and the sandbox's facts as its privileged
 helper reports them. Missing observations are explicit nulls. The report

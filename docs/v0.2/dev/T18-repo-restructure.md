@@ -294,7 +294,7 @@ T01、T02、T08 指向 `reviews/`、威胁模型、AI 专题研究的链接；04
 
 | 命令 | 在哪个 PR | 之后的行为 |
 |---|---|---|
-| `hardware probe` | 保留到 T10-9（M1） | PR-4 后经 `andromeda-env` 实现，输出不变；T10-9 引入 `doctor --probe` 后它也变成占位 |
+| `hardware probe` | 保留到 T10-6 的 `doctor --probe`（#327） | PR-4 后经 `andromeda-env` 实现，输出不变；`doctor --probe` 接替后它成了指向它的隐藏占位（退出 2，`replaced`） |
 | `hardware diagnose`、`check`、`keygen`、`sign` | PR-4 | 隐藏占位 |
 | `migration scan` | PR-5 | 隐藏占位 |
 

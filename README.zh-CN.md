@@ -51,7 +51,7 @@ cargo run --locked --bin andromeda -- \
 cargo run --locked --bin andromeda -- doctor --probe
 ```
 
-andromedad 运行时，`doctor --probe` 输出它采集的环境报告（只给 operator 与 host）：边界、挂载、cgroup 限额、内核事实，以及特权助手报告的沙箱事实。缺失的观测值显式为 null，报告省略序列号与稳定的设备标识。不带 `--probe` 的 `andromeda doctor` 运行各项检查。`hardware probe` 现在指向这里；v0.1 的硬件认证与资料迁移工具可在桌面归档中查阅。
+andromedad 运行并提供 `GET /v2/posture` 时（随启动第 7 步接入），`doctor --probe` 输出它采集的环境报告（只给 operator 与 host）：边界、挂载、cgroup 限额、内核事实，以及特权助手报告的沙箱事实。缺失的观测值显式为 null，报告省略序列号与稳定的设备标识。不带 `--probe` 的 `andromeda doctor` 运行各项检查。`hardware probe` 现在指向这里；v0.1 的硬件认证与资料迁移工具可在桌面归档中查阅。
 
 ## 实现状态
 
