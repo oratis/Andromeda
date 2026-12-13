@@ -308,13 +308,17 @@ async fn a_recorded_failure_is_rolled_back_but_never_a_rollback() {
     assert_eq!(records(&f, "generation.rolled_back").len(), rolled.len());
 }
 
-/// An apply interrupted after its package step ran is undone, but the
-/// packages are not (the executor starts after step 8): its journal stays,
-/// the only record of what may be installed, and the start goes on.
-/// Adversarial: undoing nothing and dropping the journal would forget the
-/// packages.
+/// An apply interrupted after its package step ran is undone at step 8,
+/// but not its packages (the executor starts after step 8). Once the
+/// executor serves, they are undone with the real package step, or, when
+/// that fails (no helper here), recorded for the operator
+/// (`generation.rolled_back`, `interrupted_apply`, `packages_left`) and the
+/// journal acknowledged, so no later apply is refused `recovery_pending`
+/// for good (#380 review blocker). Adversarial: dropping the journal
+/// without that record would forget the packages; keeping it would block
+/// every apply.
 #[tokio::test]
-async fn an_interrupted_package_run_keeps_its_journal() {
+async fn an_interrupted_package_run_is_left_for_the_operator_once_the_executor_serves() {
     let f = fixture!();
     let paths = started(&f).await;
     let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
@@ -342,7 +346,108 @@ async fn an_interrupted_package_run_keeps_its_journal() {
     );
     kernel.stop("test").await;
     assert_eq!(current(&paths), g(1));
-    assert_eq!(journals(&paths), 1, "the packages are still to undo");
+    let left = records(&f, "generation.rolled_back")
+        .into_iter()
+        .find(|r| r["data"]["reason"] == "interrupted_apply")
+        .expect("the packages are recorded for the operator");
+    assert_eq!(left["change"], json!(change));
+    assert_eq!(left["data"]["recovered"], json!(true));
+    assert!(
+        !left["data"]["packages_left"].as_array().unwrap().is_empty(),
+        "{left}"
+    );
+    assert_eq!(journals(&paths), 0, "no later apply is refused for it");
+}
+
+/// A package step whose undo works.
+struct Undoes;
+
+impl apply::PackageStep for Undoes {
+    fn run(
+        &self,
+        _: &ChangeId,
+        _: GenerationId,
+        _: &andromeda_harness::PackageDiff,
+        _: &mut dyn FnMut(&apply::PackageRun) -> Result<(), String>,
+    ) -> Result<apply::PackageRun, apply::PackageFailure> {
+        unreachable!("recovery only undoes")
+    }
+
+    fn undo(
+        &self,
+        _: &ChangeId,
+        _: GenerationId,
+        _: &apply::PackageRun,
+    ) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+}
+
+/// Once the executor serves, an interrupted package run whose undo works is
+/// simply undone: its journal goes, nothing is left for the operator.
+#[tokio::test]
+async fn an_interrupted_package_run_is_undone_once_the_executor_serves() {
+    let f = fixture!();
+    let paths = started(&f).await;
+    // The kernel serves; then an apply is left interrupted in its package
+    // step, and step 8's recovery (no executor) keeps its journal.
+    let kernel = f.boot().await.unwrap();
+    let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
+    let path = paths.changes_dir().join(change.to_string()).join(JOURNAL);
+    let mut journal: Journal = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    journal.phase = Phase::Packages;
+    journal.packages_planned = vec!["install npm:left-pad".into()];
+    journal.packages = Some(apply::PackageRun(json!({"installed": ["left-pad"]})));
+    fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    {
+        let store = store(&paths);
+        {
+            let lock = store.lock().unwrap();
+            store.set_current(&lock, g(1)).unwrap();
+            switch_to(&store, &lock, &Layout::of(&paths), g(1)).unwrap();
+        }
+        apply::recover(&store, &layout(&paths), &NoUndo).unwrap();
+    }
+    assert_eq!(journals(&paths), 1, "step 8 kept it");
+    let before = records(&f, "generation.rolled_back").len();
+    andromeda_daemon::start_recovery::recover_packages(
+        &paths,
+        &kernel.audit,
+        std::sync::Arc::new(Undoes),
+        Utc::now(),
+    )
+    .await;
+    kernel.stop("test").await;
+    assert_eq!(journals(&paths), 0, "undone, so gone");
+    assert_eq!(
+        records(&f, "generation.rolled_back").len(),
+        before,
+        "nothing left for the operator"
+    );
+}
+
+/// Step 8's package step: nothing can be undone yet.
+struct NoUndo;
+
+impl apply::PackageStep for NoUndo {
+    fn run(
+        &self,
+        _: &ChangeId,
+        _: GenerationId,
+        _: &andromeda_harness::PackageDiff,
+        _: &mut dyn FnMut(&apply::PackageRun) -> Result<(), String>,
+    ) -> Result<apply::PackageRun, apply::PackageFailure> {
+        unreachable!("recovery only undoes")
+    }
+
+    fn undo(
+        &self,
+        _: &ChangeId,
+        _: GenerationId,
+        _: &apply::PackageRun,
+    ) -> Result<Vec<String>, String> {
+        Err("the executor is not up".into())
+    }
 }
 
 /// A rollback to generation 1 as T08-11's makes one: a new generation

@@ -188,6 +188,12 @@ const POLICY_CODES: [&str; 6] = [
     "authorization_stale",
 ];
 
+/// Whether a code means "refused by policy or needs approval first" (exit
+/// 5), as for an HTTP failure carrying it.
+pub(crate) fn is_policy_code(code: &str) -> bool {
+    POLICY_CODES.contains(&code)
+}
+
 fn daemon_message(error: &ClientError) -> Option<String> {
     match error {
         ClientError::Http(failure) => failure.message.as_deref().map(sanitize),

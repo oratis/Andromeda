@@ -589,10 +589,31 @@ async fn boot_locked(
     // `components_not_ready` until `serve` has the parts it reloads.
     let applier = crate::change_routes::ApplierSlot::default();
     let parts_cell = crate::applier::PartsCell::default();
+    let packages = exec.as_ref().map(|service| {
+        Arc::new(crate::packages::ExecPackages::new(
+            Arc::clone(service),
+            paths.clone(),
+            Arc::clone(&context),
+            crate::executor::egress_proxy(service),
+        ))
+    });
+    // An interrupted apply's packages, which step 8 could not undo
+    // without the executor (#380 review): undone now, or left for the
+    // operator, so its journal does not refuse every later apply.
+    if let Some(packages) = &packages {
+        crate::start_recovery::recover_packages(
+            paths,
+            &storage.audit,
+            Arc::clone(packages) as Arc<dyn andromeda_harness::apply::PackageStep + Send + Sync>,
+            now,
+        )
+        .await;
+    }
     applier.set(Arc::new(crate::applier::KernelApplier::new(
         paths.clone(),
         storage.audit.clone(),
         parts_cell.clone(),
+        packages,
     )));
     let changes = stopping_on_failure(
         &storage,
@@ -604,6 +625,12 @@ async fn boot_locked(
             context: &context,
             secrets: &secrets,
             pricing: models.providers().pricing().enabled,
+            package_channels: crate::change_routes::PackageChannels {
+                privileged_executor: exec.as_ref().is_some_and(|s| s.privileged_executor()),
+                egress_proxy: exec
+                    .as_ref()
+                    .is_some_and(|s| crate::executor::egress_proxy(s)),
+            },
             applier: &applier,
             // Step 8's per-change outcomes (#345): what a crash left in
             // `applying` settled; `Unknown` is dropped.
@@ -970,6 +997,9 @@ struct ChangesStart<'a> {
     context: &'a Arc<crate::kernel::BootContext>,
     secrets: &'a Arc<andromeda_gateway::SecretStore>,
     pricing: bool,
+    /// What V11 says about package managers: the same facts the package
+    /// step reads (#380 review).
+    package_channels: crate::change_routes::PackageChannels,
     applier: &'a crate::change_routes::ApplierSlot,
     /// Step 8's per-change outcomes (#345), settled before the first sync.
     recovered: Vec<(andromeda_core::ChangeId, crate::changes::Recovered)>,
@@ -1024,8 +1054,18 @@ impl ChangesStart<'_> {
         if let Err(e) = service.sync(now).await {
             tracing::warn!(error = %e, "changes could not follow the approval broker at start");
         }
-        let checks =
-            KernelChecks::of(self.paths, Arc::clone(self.secrets), self.pricing).map_err(fail)?;
+        // From here a decision, a cancel, an expiry or a closed session
+        // moves its change before the broker answers (#409 review), not at
+        // the next periodic follow.
+        let follower: Arc<dyn crate::approvals::ChangeFollower> = Arc::new(service.clone());
+        self.approvals.follow_changes(Arc::downgrade(&follower));
+        let checks = KernelChecks::of(
+            self.paths,
+            Arc::clone(self.secrets),
+            self.pricing,
+            self.package_channels,
+        )
+        .map_err(fail)?;
         Ok(ChangesState {
             service,
             sessions: self.sessions.clone(),
@@ -1033,6 +1073,7 @@ impl ChangesStart<'_> {
             layout: Layout::of(self.paths),
             checks: Arc::new(checks),
             staging: Arc::default(),
+            _follower: follower,
         })
     }
 }
@@ -2698,8 +2739,14 @@ impl Booted {
         )
         .with_gateway(self.model_gateway.ports());
         match &self.executor {
-            Some(executor) => parts
-                .with_selftests(Arc::clone(executor) as Arc<dyn crate::selftest::SelftestRunner>),
+            Some(exec) => parts
+                .with_selftests(Arc::clone(exec) as Arc<dyn crate::selftest::SelftestRunner>)
+                .with_present(Arc::new(crate::packages::ExecPackages::new(
+                    Arc::clone(exec),
+                    self.paths.clone(),
+                    Arc::clone(&self.context),
+                    crate::executor::egress_proxy(exec),
+                ))),
             None => parts,
         }
     }
