@@ -50,6 +50,7 @@ case "$gate" in
             fields+=("$line")
         done < <(python3 "$here/gate-fields.py" "$out")
         if ((status != 0)) || [[ "${fields[0]}" != ok ]]; then
+            python3 "$here/gate-fields.py" --table "$out" >&2 || true
             report_fail "$gate" "arch=${arch}" "${fields[@]:1}"
             exit 1
         fi

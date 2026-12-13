@@ -5,9 +5,9 @@ name: Acceptance
 # enforced part of this workflow's `gates` job runs, each through
 # tests/acceptance/run.sh against the cli image this run builds.
 #
-# Not yet: the footprint job (G-A1, G-A2) and the injection job (G-S3) come
-# with their gates, and workflow_call for release.yml (G-P1) with T17-14
-# and T17-15. arm64 runs nightly and on dispatch only until M5 (cost).
+# The footprint job runs G-A1 and G-A2 (run-footprint.sh's gate mode). Not
+# yet: the injection job (G-S3) with its gate, and workflow_call for
+# release.yml (G-P1) with T17-14 and T17-15. arm64 runs nightly and on dispatch only until M5 (cost).
 on:
   pull_request:
     paths:
@@ -78,8 +78,13 @@ jobs:
             cat "$GITHUB_OUTPUT"
             exit 0
           fi
-          python3 tests/ci/list_gates.py --enforced --workflow acceptance.yml --job footprint \
-            | sed 's/^gates=/footprint=/' >> "$GITHUB_OUTPUT"
+          if [[ -n "$GATE" ]]; then
+            # A gate named for the gates job runs alone (#422 review).
+            echo 'footprint=[]' >> "$GITHUB_OUTPUT"
+          else
+            python3 tests/ci/list_gates.py --enforced --workflow acceptance.yml --job footprint \
+              | sed 's/^gates=/footprint=/' >> "$GITHUB_OUTPUT"
+          fi
           if [[ -n "$GATE" ]]; then
             # A named gate must be a part the registry lists for this job.
             python3 tests/ci/list_gates.py --workflow acceptance.yml --job gates --plain | grep -Fxq -- "$GATE" \
@@ -131,6 +136,9 @@ jobs:
 
   gates:
     needs: [plan, image]
+    # An empty matrix fails the workflow (#422 review): the image job also
+    # runs for the footprint gates alone.
+    if: needs.plan.outputs.gates != '[]'
     strategy:
       fail-fast: false
       matrix:
@@ -198,6 +206,12 @@ jobs:
         run: zstd -dc "out/andromeda-cli-$ARCH.tar.zst" | docker load
       - name: Run the gate
         run: tests/acceptance/run.sh --gate "$GATE" --image "andromeda:cli-$ARCH" --arch "$ARCH"
+      - name: Summarize the footprint (the watch layer warns only)
+        if: always()
+        run: |
+          report="reports/footprint-cli-$ARCH.json"
+          [[ -f "$report" ]] || exit 0
+          python3 tests/footprint/gate-fields.py --summary "$report" >> "$GITHUB_STEP_SUMMARY"
       - name: Name the report
         if: always()
         id: name

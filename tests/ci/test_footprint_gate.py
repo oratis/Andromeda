@@ -37,6 +37,27 @@ class GateFieldsTests(unittest.TestCase):
             self.assertEqual(verdict, "fail", report)
             self.assertIn(needle, fields)
 
+    def test_the_failure_output_names_what_is_over(self):
+        budgets = {"calibrated": True, "idle": {"cli": {
+            "working_set_bytes": 600 * MIB, "cpu_percent_of_one_core": 1.0,
+            "groups": [{"name": "kernel", "pss_bytes": 50 * MIB}, {"name": "harness", "pss_bytes": 350 * MIB}]}}}
+        report = dict(GOOD, idle=dict(GOOD["idle"], group_pss_bytes={"kernel": 62 * MIB, "harness": 129 * MIB}))
+        text = gate_fields.table(report, budgets)
+        lines = text.splitlines()
+        self.assertTrue(lines[0].startswith("ANDROMEDA_FOOTPRINT_FAILED phase=idle profile=cli form=container arch=amd64"))
+        self.assertIn("calibrated=true", lines[0])
+        over = [l for l in lines if l.strip().startswith("kernel")]
+        self.assertEqual(len(over), 1)
+        self.assertIn("+12.0 MiB", over[0])
+        self.assertFalse(any(l.strip().startswith("harness") for l in lines), "only what is over")
+
+    def test_the_summary_shows_the_watch_layer(self):
+        text = gate_fields.summary(dict(GOOD, watch_exceeded=["harness PSS"]))
+        self.assertIn("### Footprint (amd64)", text)
+        self.assertIn("kernel_pss_mib 17.0", text)
+        self.assertIn("harness PSS", text)
+        self.assertIn("nothing", gate_fields.summary(GOOD))
+
     def test_the_watch_layer_warns_without_failing(self):
         verdict, fields = gate_fields.fields(dict(GOOD, watch_exceeded=["harness PSS"]))
         self.assertEqual(verdict, "ok")
