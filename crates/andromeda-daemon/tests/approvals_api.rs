@@ -85,6 +85,8 @@ struct Fixture {
     theirs: SessionId,
     stopped: Arc<AtomicBool>,
     origin: approvals_api::OriginCheck,
+    /// The helper's cgroup base, as step 7's link would report it now.
+    cgroup_base: Arc<Mutex<Option<String>>>,
     /// How often ownership was asked.
     owns_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -106,6 +108,7 @@ impl Fixture {
             theirs: SessionId::new(),
             stopped: Arc::new(AtomicBool::new(false)),
             origin: |_, _, _| None,
+            cgroup_base: Arc::default(),
             owns_calls: Arc::default(),
         }
     }
@@ -130,24 +133,39 @@ impl Fixture {
                 id == mine
             }),
             stopped: Arc::clone(&self.stopped),
-            origin_facts: andromeda_daemon::origin::OriginFacts {
-                agents: vec![951, 1000],
-                cgroup_base: None,
+            agents: vec![951, 1000],
+            cgroup_base: {
+                let base = Arc::clone(&self.cgroup_base);
+                Arc::new(move || base.lock().unwrap().clone())
             },
             origin: self.origin,
         }
     }
 
-    async fn call_as(&self, caller: Caller, method: &str, path: &str, body: &str) -> (u16, Value) {
-        use http_body_util::BodyExt as _;
-        use tower::ServiceExt as _;
-        let router = Router::new()
+    fn router(&self, caller: Caller) -> Router {
+        Router::new()
             .route("/v2/approvals", get(approvals_api::list))
             .route("/v2/approvals/{id}", get(approvals_api::get))
             .route("/v2/approvals/{id}/decide", post(approvals_api::decide))
             .route("/v2/approvals/{id}/cancel", post(approvals_api::cancel))
             .with_state(self.state())
-            .layer(axum::Extension(caller));
+            .layer(axum::Extension(caller))
+    }
+
+    async fn call_as(&self, caller: Caller, method: &str, path: &str, body: &str) -> (u16, Value) {
+        send(self.router(caller), method, path, body).await
+    }
+
+    async fn call(&self, who: Principal, method: &str, path: &str, body: &str) -> (u16, Value) {
+        self.call_as(caller(who, ListenerKind::Control), method, path, body)
+            .await
+    }
+}
+
+async fn send(router: Router, method: &str, path: &str, body: &str) -> (u16, Value) {
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+    {
         let request = axum::http::Request::builder()
             .method(method)
             .uri(path)
@@ -160,11 +178,6 @@ impl Fixture {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         )
-    }
-
-    async fn call(&self, who: Principal, method: &str, path: &str, body: &str) -> (u16, Value) {
-        self.call_as(caller(who, ListenerKind::Control), method, path, body)
-            .await
     }
 }
 
@@ -846,4 +859,61 @@ impl CallDetailsJson {
             envelope_mode: self.envelope_mode,
         }
     }
+}
+
+/// Check 2 (F04 §6.2.2, #287 re-review): the origin check gets the
+/// helper's cgroup base as it is at each decision, through one router
+/// whose state was built before the base changed (the link reconnects,
+/// and a new handshake may report another base).
+#[tokio::test]
+async fn check_2_gets_the_helpers_cgroup_base_at_each_decision() {
+    let mut f = Fixture::new().await;
+    f.origin = |_, _, facts| {
+        facts
+            .cgroup_base
+            .as_ref()
+            .map(|base| format!("cgroup below {base}"))
+    };
+    let router = f.router(caller(Principal::Operator, ListenerKind::Control));
+    let path = format!("/v2/approvals/{}/decide", CallId::new());
+    let body = approve(&"0".repeat(64));
+    // No base (no helper, or cgroups not delegated): check 2 has no
+    // evidence, and the unknown item is not found.
+    let (status, _) = send(router.clone(), "POST", &path, &body).await;
+    assert_eq!(status, 404);
+    *f.cgroup_base.lock().unwrap() = Some("/sys/fs/cgroup/system.slice/andromeda".into());
+    let (status, reply) = send(router.clone(), "POST", &path, &body).await;
+    assert_eq!(status, 403, "{reply}");
+    assert_eq!(
+        reply["details"]["evidence"],
+        "cgroup below /sys/fs/cgroup/system.slice/andromeda"
+    );
+    *f.cgroup_base.lock().unwrap() = None;
+    let (status, _) = send(router, "POST", &path, &body).await;
+    assert_eq!(status, 404);
+}
+
+/// Check 2's evidence from a handshake: the base only when the helper's
+/// cgroups are delegated; an undelegated helper's own cgroup is no
+/// spawn's; no handshake, no base.
+#[test]
+fn only_a_delegated_helpers_cgroup_base_is_evidence() {
+    use andromeda_daemon::approvals_api::delegated_cgroup_base;
+    use andromeda_executor::proto::{HelloOk, HelperCapabilities};
+    let mut wire: Value = serde_json::from_str(include_str!(
+        "../../andromeda-executor/tests/golden/hello_ok.json"
+    ))
+    .unwrap();
+    wire.as_object_mut().unwrap().remove("type");
+    let hello: HelloOk = serde_json::from_value(wire).unwrap();
+    let mut caps: HelperCapabilities = *hello.capabilities.unwrap();
+    caps.cgroup.base = Some("/sys/fs/cgroup/system.slice/andromeda".into());
+    caps.cgroup.delegated = true;
+    assert_eq!(
+        delegated_cgroup_base(Some(&caps)).as_deref(),
+        Some("/sys/fs/cgroup/system.slice/andromeda")
+    );
+    caps.cgroup.delegated = false;
+    assert_eq!(delegated_cgroup_base(Some(&caps)), None);
+    assert_eq!(delegated_cgroup_base(None), None);
 }
