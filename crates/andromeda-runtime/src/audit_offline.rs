@@ -176,9 +176,55 @@ impl VolumeLock {
     /// errors of the drop.
     pub fn as_owner<T: Send>(&self, f: impl FnOnce() -> T + Send) -> io::Result<T> {
         if rustix::process::geteuid().is_root() && self.owner.0 != 0 {
-            return on_dropped_thread(self.owner, f);
+            return on_dropped_thread(self.owner, &[], f);
         }
         self.kernel_account()?;
+        Ok(f())
+    }
+
+    /// [`VolumeLock::as_owner`], with `groups` as the thread's supplementary
+    /// groups: `rescue` writes LISA-domain files, which need the harness
+    /// account's group (T08 §4.10, #339). The caller passes the configured
+    /// harness account's group, nothing else.
+    /// - When this thread is root, the new thread sets exactly `groups`
+    ///   before it drops its group and user.
+    /// - When it already is the kernel account, it cannot change its groups:
+    ///   each of `groups` must already be its group or one of its
+    ///   supplementary groups, and `f` does not run otherwise.
+    /// - Group 0 is never given, even to root's thread.
+    ///
+    /// # Errors
+    /// As [`VolumeLock::as_owner`]; [`io::ErrorKind::PermissionDenied`] for
+    /// group 0, or for a group the kernel account does not have.
+    pub fn as_owner_with_groups<T: Send>(
+        &self,
+        groups: &[u32],
+        f: impl FnOnce() -> T + Send,
+    ) -> io::Result<T> {
+        if groups.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the root group is never given for work on the volume",
+            ));
+        }
+        if rustix::process::geteuid().is_root() && self.owner.0 != 0 {
+            return on_dropped_thread(self.owner, groups, f);
+        }
+        self.kernel_account()?;
+        let egid = rustix::process::getegid().as_raw();
+        let have: Vec<u32> = rustix::process::getgroups()?
+            .into_iter()
+            .map(rustix::process::Gid::as_raw)
+            .collect();
+        if let Some(missing) = groups.iter().find(|g| **g != egid && !have.contains(g)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "the kernel account (uid {}) is not in group {missing}: add it to the group, or run this as root",
+                    self.owner.0
+                ),
+            ));
+        }
         Ok(f())
     }
 
@@ -207,19 +253,22 @@ impl VolumeLock {
     }
 }
 
-/// Run `f` on a new thread that dropped to `(uid, gid)` first. Linux keeps
-/// credentials per thread; rustix's calls change only the calling one.
+/// Run `f` on a new thread that dropped to `(uid, gid)`, with exactly
+/// `groups` as its supplementary groups, first. Linux keeps credentials per
+/// thread; rustix's calls change only the calling one.
 #[cfg(target_os = "linux")]
 fn on_dropped_thread<T: Send>(
     (uid, gid): (u32, u32),
+    groups: &[u32],
     f: impl FnOnce() -> T + Send,
 ) -> io::Result<T> {
     use rustix::thread::{Gid, Uid};
+    let groups: Vec<Gid> = groups.iter().map(|g| Gid::from_raw(*g)).collect();
     std::thread::scope(|scope| {
         scope
             .spawn(move || -> io::Result<T> {
                 let (uid, gid) = (Uid::from_raw(uid), Gid::from_raw(gid));
-                rustix::thread::set_thread_groups(&[])?;
+                rustix::thread::set_thread_groups(&groups)?;
                 rustix::thread::set_thread_res_gid(gid, gid, gid)?;
                 rustix::thread::set_thread_res_uid(uid, uid, uid)?;
                 Ok(f())
@@ -230,7 +279,11 @@ fn on_dropped_thread<T: Send>(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn on_dropped_thread<T: Send>(_: (u32, u32), _: impl FnOnce() -> T + Send) -> io::Result<T> {
+fn on_dropped_thread<T: Send>(
+    _: (u32, u32),
+    _: &[u32],
+    _: impl FnOnce() -> T + Send,
+) -> io::Result<T> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "root works on the volume only on Linux, by dropping to its kernel account",

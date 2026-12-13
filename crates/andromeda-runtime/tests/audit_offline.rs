@@ -620,6 +620,80 @@ async fn what_an_offline_tool_writes_as_root_is_the_kernel_accounts() {
     }
 }
 
+/// `as_owner_with_groups` (#339's rescue writes LISA-domain files) as the
+/// kernel account itself: a group it already has is fine; one it lacks, or
+/// group 0, is refused and `f` never runs. As root see the next test.
+#[test]
+fn the_kernel_account_works_only_with_groups_it_has() {
+    if is_root() {
+        return;
+    }
+    let v = volume();
+    let lock = VolumeLock::take(&v.paths).unwrap();
+    let mine = rustix::process::getegid().as_raw();
+    assert_eq!(lock.as_owner_with_groups(&[mine], || 7).unwrap(), 7);
+    let have: Vec<u32> = rustix::process::getgroups()
+        .unwrap()
+        .into_iter()
+        .map(rustix::process::Gid::as_raw)
+        .collect();
+    let lacking = (1..u32::MAX - 1)
+        .rev()
+        .find(|g| *g != mine && !have.contains(g))
+        .unwrap();
+    for groups in [vec![lacking], vec![mine, lacking], vec![0]] {
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let err = lock
+            .as_owner_with_groups(&groups, || {
+                ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{groups:?}"
+        );
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "{groups:?}");
+        // Group 0 is refused as such, not only because the account lacks it.
+        if groups == [0] {
+            assert!(err.to_string().contains("root group"), "{err}");
+        }
+    }
+}
+
+/// As root, `as_owner_with_groups` gives the dropped thread exactly the
+/// groups asked for (`as_owner`: none), never group 0, and the calling
+/// thread stays root. Needs root (the Linux container).
+#[test]
+fn as_root_the_dropped_thread_has_exactly_the_groups_asked_for() {
+    if !is_root() {
+        return;
+    }
+    let v = volume();
+    kernel_owned(&v);
+    let lock = VolumeLock::take(&v.paths).unwrap();
+    let ids = || {
+        let groups: Vec<u32> = rustix::process::getgroups()
+            .unwrap()
+            .into_iter()
+            .map(rustix::process::Gid::as_raw)
+            .collect();
+        (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+            groups,
+        )
+    };
+    assert_eq!(
+        lock.as_owner_with_groups(&[4545], ids).unwrap(),
+        (KERNEL.0, KERNEL.1, vec![4545])
+    );
+    assert_eq!(lock.as_owner(ids).unwrap(), (KERNEL.0, KERNEL.1, vec![]));
+    let err = lock.as_owner_with_groups(&[4545, 0], ids).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(is_root());
+}
+
 /// Root itself never works on the log (#302 B2): with the lock taken as
 /// root, opening the log without dropping to the kernel account is refused
 /// and nothing under `audit/` changes; and a volume whose `kernel/` is
