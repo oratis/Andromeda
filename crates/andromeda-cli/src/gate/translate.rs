@@ -691,6 +691,7 @@ fn apply_patch(patches: Option<&Value>, cwd: &Path) -> Result<Vec<Action>, Refus
     }
     let mut actions = Vec::new();
     for (index, patch) in patches.iter().enumerate() {
+        patch_entry(patch).map_err(|why| invalid(format!("patches[{index}]{why}")))?;
         let path = patch
             .get("path")
             .and_then(Value::as_str)
@@ -714,6 +715,50 @@ fn apply_patch(patches: Option<&Value>, cwd: &Path) -> Result<Vec<Action>, Refus
         }
     }
     Ok(actions)
+}
+
+/// T11-11 below the top level: an `apply_patch` entry names only the keys
+/// of LISA's item schema (`tools/apply_patch.ts:28-47` at the pinned
+/// commit), each of its type, a null reading as absent: `path`, `action`,
+/// `content` (a string), `edits` (a list of `{old_string, new_string,
+/// replace_all}`, the first two required strings, the last a boolean).
+/// The upgrade check holds only the top level; a key LISA adds here is
+/// refused until this list has it.
+fn patch_entry(patch: &Value) -> Result<(), String> {
+    let entry = patch.as_object().ok_or(" must be an object")?;
+    for (key, value) in entry {
+        let fits = value.is_null()
+            || match key.as_str() {
+                "path" | "action" | "content" => value.is_string(),
+                "edits" => value.is_array(),
+                _ => return Err(format!(" takes no key {key:?}")),
+            };
+        if !fits {
+            return Err(format!(".{key} is not of LISA's type"));
+        }
+    }
+    let edits = entry.get("edits").and_then(Value::as_array);
+    for (index, edit) in edits.into_iter().flatten().enumerate() {
+        let edit = edit
+            .as_object()
+            .ok_or(format!(".edits[{index}] must be an object"))?;
+        for (key, value) in edit {
+            let fits = match key.as_str() {
+                "old_string" | "new_string" => value.is_string(),
+                "replace_all" => value.is_null() || value.is_boolean(),
+                _ => return Err(format!(".edits[{index}] takes no key {key:?}")),
+            };
+            if !fits {
+                return Err(format!(".edits[{index}].{key} is not of LISA's type"));
+            }
+        }
+        for key in ["old_string", "new_string"] {
+            if !edit.contains_key(key) {
+                return Err(format!(".edits[{index}] has no {key}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `NetworkRequest{host, port}` from `scheme://host[:port]/…`.
@@ -850,6 +895,44 @@ mod tests {
             ),
             ("read", json!("a")),
             ("read", json!(["a"])),
+            // Neither has a translation that reads its input: before the
+            // allowlist both were Reason whatever they carried.
+            ("memory_search", json!("x")),
+            (
+                "soul_journal",
+                json!({"entry": "a good day", "extra": true}),
+            ),
+            // `apply_patch` entries are LISA's item schema too.
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "create", "content": "x", "mode": "0777"}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "create", "content": 7}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "update", "edits": "x"}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "update",
+                                    "edits": [{"old_string": "a", "new_string": "b", "regex": true}]}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "update",
+                                    "edits": [{"old_string": "a", "new_string": 2}]}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "update", "edits": [{"old_string": "a"}]}]}),
+            ),
+            ("apply_patch", json!({"patches": ["a"]})),
+            // A spawning tool's bad input is refused as bad input, not as
+            // M1's spawn rule.
+            ("pr_status", json!({"number": 42})),
         ] {
             assert_eq!(
                 refused(tool, &input, &cwd),
@@ -867,6 +950,24 @@ mod tests {
             .is_ok()
         );
         assert!(actions("mcp__other__fetch", &json!({"anything": [1, 2]}), &cwd).is_ok());
+        assert!(
+            actions(
+                "apply_patch",
+                &json!({"patches": [
+                    {"path": "a", "action": "update", "content": null,
+                     "edits": [{"old_string": "a", "new_string": "b", "replace_all": true}]},
+                    {"path": "b", "action": "create", "content": "x"}]}),
+                &cwd
+            )
+            .is_ok()
+        );
+        assert!(translated("pr_status", &json!({"mine": true}), &cwd).is_ok());
+        assert_eq!(
+            translated("pr_status", &json!({"number": 42}), &cwd)
+                .unwrap_err()
+                .0,
+            "invalid_tool_input"
+        );
     }
 
     /// The `minimal` hook profile of T11 §4.4.2, from the table's `hook` flags.
@@ -1514,10 +1615,15 @@ mod tests {
     }
 
     /// The actions of a call as they will be after L2: a spawning tool that
-    /// M1 refuses before translating is translated all the same.
+    /// M1 refuses before translating is translated all the same. Only that
+    /// refusal is passed over: an input outside LISA's schema is still
+    /// refused (#399 review).
     fn translated(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
         match actions(tool, input, cwd) {
-            Err(_) if row(tool).is_some_and(|r| r.m1 == M1::Deny) => {
+            Err(e)
+                if e.0 == "deny_rule: lisa_unconfined_spawn"
+                    && row(tool).is_some_and(|r| r.m1 == M1::Deny) =>
+            {
                 from_row(tool, row(tool).unwrap(), input, cwd)
             }
             other => other,
