@@ -1030,7 +1030,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - **工作区与另设的 `cache/` 由配置点名**，在列出要清空的项之前各找一次、此后只经描述符操作（`place`）：那里是目录就用它；是链接就只读一次，
     只有工作区的链接、它和它所在的目录都属 root（或调用者）、且恰好指向 `$ANDROMEDA_HOME/workspace`（单卷布局的 `/workspace`）时才跟随，
     随后从卷根的描述符以不跟随链接的方式打开 `workspace` 清空，链接保留。**从不按路径解析**：`$ANDROMEDA_HOME` 属内核账户，它能把 `workspace` 换成指向 `/etc` 的链接（#342 复审）；
-    指向别处的链接、被换掉的 `$ANDROMEDA_HOME/workspace`、别人可能放的链接、另设 `cache/` 处的链接都不跟随，列为留下并附原因。
+    指向别处的链接、被换掉的 `$ANDROMEDA_HOME/workspace`、别人可能放的链接、另设 `cache/` 处的链接（属 root 的也一样）都不跟随，列为留下并附原因；这些原因在确认提示之前就列出。
     `rescue.invoked` 的 `args.delete` 与屏幕上列出的是找到的真正位置。Linux 以外没有挂载信息可依，root 运行 `all` 时以 `ResetNeedsLinux` 拒绝（FreeBSD 的做法由 T15 提供）。卷内的链接（`harness`、被换成链接的 `lisa/`）删掉链接本身，从不碰它指向的东西。
 - **`harness`**：在线时 `[y/N]`（或 `--yes`）后 `POST /v2/generations/rollback {"to": 1}`（守护进程还没有这条路由时回 404，说明后退出 7，`ResetRollbackNotServed`）；直接模式与 **`lisa`**（只在直接模式）等 T08 的离线入口（Track B：`rollback_leaving_packages`、`clear_untracked_lisa`），
   在那之前以 `ResetDirectPending` 拒绝、什么都不改。在线时 `lisa` 与 `all` 退出 6。`--keep-workspace` 与 `all` 以外的级别同用时提示后忽略。

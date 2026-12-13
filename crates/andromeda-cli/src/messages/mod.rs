@@ -406,6 +406,13 @@ pub(crate) enum RescueMsg {
     },
     ResetRollbackNotServed,
     /// `all` as root off Linux: nothing there tells a mount point apart.
+    #[cfg_attr(
+        all(target_os = "linux", not(test)),
+        expect(
+            dead_code,
+            reason = "refused only off Linux; the catalog's samples build it in tests"
+        )
+    )]
     ResetNeedsLinux,
     PermsRefusedLeft {
         count: usize,

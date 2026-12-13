@@ -570,6 +570,14 @@ pub(super) fn factory_reset(
         }))?;
     }
     output.line(&Msg::Rescue(RescueMsg::ResetKeeps { keep_workspace }))?;
+    // What will not be followed is said before the question, not only after.
+    let located = removal.left.len();
+    for (path, why) in &removal.left {
+        output.line(&Msg::Rescue(RescueMsg::ResetLeft {
+            path: sanitize_line(&path.display().to_string()),
+            why: sanitize_line(why),
+        }))?;
+    }
     if !confirmed(output, RescueMsg::ResetPrompt, "factory-reset", yes)? {
         return Err(failed(output, exit::RUNTIME, RescueMsg::PermsCancelled));
     }
@@ -613,7 +621,7 @@ pub(super) fn factory_reset(
     for place in &places {
         reset_place(place, &mut walk);
     }
-    for (path, why) in &removal.left {
+    for (path, why) in &removal.left[located..] {
         output.line(&Msg::Rescue(RescueMsg::ResetLeft {
             path: sanitize_line(&path.display().to_string()),
             why: sanitize_line(why),
@@ -691,7 +699,30 @@ mod tests {
 
     use rustix::fs::Mode;
 
-    use super::{Mounts, Removal, Walk, dir_flags, empty, judged};
+    use super::{Mounts, Removal, Walk, dir_flags, empty, judged, mount_point};
+
+    /// mountinfo writes a space, tab, newline and backslash in a mount
+    /// point as octal escapes; they are undone, so `/mnt/my code` is
+    /// matched as the path it is.
+    #[test]
+    fn mountinfo_escapes_are_undone() {
+        let line =
+            |point: &str| format!("36 35 98:0 / {point} rw,noatime master:1 - ext4 /dev/root rw");
+        for (written, meant) in [
+            (r"/mnt/my\040code", "/mnt/my code"),
+            (r"/mnt/a\011b", "/mnt/a\tb"),
+            (r"/mnt/a\012b", "/mnt/a\nb"),
+            (r"/mnt/a\134b", "/mnt/a\\b"),
+            ("/workspace", "/workspace"),
+        ] {
+            assert_eq!(
+                mount_point(&line(written)),
+                Some(std::path::PathBuf::from(meant)),
+                "{written}"
+            );
+        }
+        assert_eq!(mount_point("36 35 98:0"), None);
+    }
 
     /// The kernel's word first, then mountinfo; neither is "cannot tell",
     /// never "not a mount" (ADR 0007).
