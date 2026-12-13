@@ -427,6 +427,9 @@ impl Audit {
 struct Context {
     stopped: AtomicBool,
     posture: Mutex<Posture>,
+    /// Put in force right after the next read of the posture: a posture
+    /// change that lands while a request is checked.
+    after_next_read: Mutex<Option<Posture>>,
     generation: Mutex<u64>,
 }
 
@@ -444,7 +447,11 @@ impl ExecContext for Context {
         self.stopped.load(Ordering::SeqCst)
     }
     fn posture(&self) -> Posture {
-        self.posture.lock().unwrap().clone()
+        let read = self.posture.lock().unwrap().clone();
+        if let Some(next) = self.after_next_read.lock().unwrap().take() {
+            *self.posture.lock().unwrap() = next;
+        }
+        read
     }
     fn posture_digest(&self) -> String {
         self.posture().digest().unwrap()
@@ -543,6 +550,7 @@ async fn world_custom(
     let audit = Arc::new(Audit::default());
     let ctx = Arc::new(Context {
         stopped: AtomicBool::new(false),
+        after_next_read: Mutex::new(None),
         posture: Mutex::new(posture(&[])),
         generation: Mutex::new(7),
     });
@@ -1296,6 +1304,78 @@ async fn emergency_stop_marks_running_executions_stopped() {
         last_exit(&collect(&mut stream).await).reason,
         ExitReason::Stopped
     );
+}
+
+/// T06 §4.14, #349 review: a personal mount that appears ends every
+/// execution whose sandbox was decided without it, `posture_changed`.
+/// Adversarial: `sleep 3000; cat /mnt/new/*` started before the mount would
+/// otherwise read it for its whole wall clock. One decided against the
+/// mount goes on, and a re-evaluation that lists only known mounts ends
+/// nothing.
+#[tokio::test]
+async fn a_new_personal_mount_ends_the_executions_that_do_not_hide_it() {
+    let w = world().await;
+    let photos = w.root.join("photos");
+    let music = w.root.join("music");
+    *w.ctx.posture.lock().unwrap() = posture(std::slice::from_ref(&photos));
+    let sleep = || request(execute(&w, "sleep", &[]), None);
+    let mut before = w
+        .service
+        .start(ExecOrigin::Operator, sleep())
+        .await
+        .unwrap();
+    *w.ctx.posture.lock().unwrap() = posture(&[photos.clone(), music.clone()]);
+    let mut after = w
+        .service
+        .start(ExecOrigin::Operator, sleep())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        w.service
+            .posture_changed(std::slice::from_ref(&photos))
+            .await,
+        0
+    );
+    assert_eq!(w.service.posture_changed(&[photos, music]).await, 1);
+    assert_eq!(
+        last_exit(&collect(&mut before).await).reason,
+        ExitReason::PostureChanged
+    );
+    w.service
+        .signal(
+            after.id,
+            Principal::Operator,
+            Signal::Kill,
+            SignalTarget::Group,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        last_exit(&collect(&mut after).await).reason,
+        ExitReason::Killed
+    );
+}
+
+/// A mount that appears while a request is checked: the request read the
+/// posture before it, and `posture_changed` may have run before it was
+/// registered, so it is refused rather than started blind to the mount.
+#[tokio::test]
+async fn a_mount_that_appears_while_a_request_is_checked_refuses_it() {
+    let w = world().await;
+    let music = w.root.join("music");
+    *w.ctx.after_next_read.lock().unwrap() = Some(posture(&[music]));
+    let refused = w
+        .service
+        .start(
+            ExecOrigin::Operator,
+            request(execute(&w, "echo", &[]), None),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.body().error, "posture_violation");
+    assert_eq!(w.backend.spawned.lock().unwrap().len(), 0);
 }
 
 #[tokio::test]
@@ -2837,7 +2917,7 @@ mod apt {
         AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest,
         PackageManagerMode, PackageManagerReport,
     };
-    use andromeda_executor::service::{AptDiff, AptRun, EgressConfig, PackageEgress};
+    use andromeda_executor::service::{AptDiff, AptPurpose, AptRun, EgressConfig, PackageEgress};
 
     /// Plays the helper for apt runs: every phase of the operation runs as
     /// promised (or, for `weak`, without its capability record).
@@ -3064,6 +3144,14 @@ mod apt {
             remove: remove.iter().map(|p| (*p).to_owned()).collect(),
             change: "chg-0007".into(),
             generation: 7,
+            purpose: AptPurpose::Apply,
+        }
+    }
+
+    fn undo(install: &[&str]) -> AptDiff {
+        AptDiff {
+            purpose: AptPurpose::Undo,
+            ..diff(install, &["vim"])
         }
     }
 
@@ -3217,7 +3305,7 @@ mod apt {
             // The approval the run carries out (#187 review).
             assert_eq!(
                 record.data["approval"],
-                serde_json::json!({"change": "chg-0007", "generation": 7})
+                serde_json::json!({"change": "chg-0007", "generation": 7, "purpose": "apply"})
             );
         }
         assert_eq!(started.data["packages"], serde_json::json!(["jq"]));
@@ -3235,6 +3323,53 @@ mod apt {
             a.w.service
                 .apt(&run(AptOperation::Install, &["jq"], diff(&["jq"], &[])));
         assert!(again.is_ok(), "the first run has ended");
+    }
+
+    /// An undo removes only what its approved change installed, and its
+    /// audit records say it is an undo (#225 NOTE: it was audited as an
+    /// approved removal).
+    #[tokio::test]
+    async fn an_undo_removes_only_what_its_change_installed_and_says_so() {
+        let a = apt_world(PackageManagerMode::On, true, true).await;
+        for bad in [
+            // Not one of the change's installs: one of its removals, or none.
+            run(AptOperation::Remove, &["vim"], undo(&["jq"])),
+            run(AptOperation::Remove, &["curl"], undo(&["jq"])),
+            run(AptOperation::Remove, &["jq", "curl"], undo(&["jq"])),
+            // Nothing, a name twice, or not a removal.
+            run(AptOperation::Remove, &[], undo(&["jq"])),
+            run(AptOperation::Remove, &["jq", "jq"], undo(&["jq"])),
+            run(AptOperation::Install, &["jq"], undo(&["jq"])),
+            run(AptOperation::Update, &[], undo(&["jq"])),
+        ] {
+            let err = a.w.service.apt(&bad).unwrap_err();
+            assert!(matches!(err, ExecError::BadRequest(_)), "{bad:?}: {err}");
+        }
+        let mut approved = undo(&["jq"]);
+        approved.change.clear();
+        let err =
+            a.w.service
+                .apt(&run(AptOperation::Remove, &["jq"], approved))
+                .unwrap_err();
+        assert!(matches!(err, ExecError::BadRequest(_)), "{err}");
+        assert!(a.backend.requests.lock().unwrap().is_empty());
+
+        // Some of the installs, in any order.
+        let mut stream =
+            a.w.service
+                .apt(&run(AptOperation::Remove, &["curl"], undo(&["jq", "curl"])))
+                .unwrap();
+        events(&mut stream).await;
+        let audit = a.w.audit.events.lock().unwrap().clone();
+        for kind in ["exec.started", "exec.finished"] {
+            let record = audit.iter().find(|e| e.kind == kind).unwrap();
+            assert_eq!(
+                record.data["approval"],
+                serde_json::json!({"change": "chg-0007", "generation": 7, "purpose": "undo"}),
+                "{kind}"
+            );
+            assert_eq!(record.data["operation"], "remove");
+        }
     }
 
     /// The #187 review, minor 8: an install or remove that names no

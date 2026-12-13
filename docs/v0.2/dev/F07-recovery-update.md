@@ -125,14 +125,18 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 6 | `audit_unwritable` | 65 | `cannot append to the audit log: No space left on device` | 腾出空间 |
 | 6 | `audit_chain_broken` | 65 | `audit chain broken at seq 31877 (segment kernel/audit/00000000000000000001.jsonl)` | `sudo andromeda rescue audit-verify` 定位；隔离按 T03 §4.4.3（`[audit] on_broken_chain = "quarantine"` 时不会失败，而是隔离后以降级姿态继续） |
 | 6 | `storage_unreadable` | 65 | `cannot open the session logs: <错误>`（或 `the usage ledger`、`the migration journal`、`the storage writer`） | `andromeda rescue status`；腾出空间或修好权限后再启动 |
+| 7 | `posture_config_invalid` | 78 | `[posture] force_kind: only "" or "personal" (an override can only tighten the kind), found "disposable"`（第 1 步的配置校验已拒绝这种值，这里只是兜底） | 改部署配置的 `[posture]` |
+| 7 | `posture_unrecordable` | 65 | `cannot record the posture: the audit log refused posture.determined: <错误>`（或环境报告收集不了、摘要算不出）。第 7 步在会话服务之后执行（T04 §4.3） | 腾出空间；`andromeda doctor` 看姿态 |
 | 8 | `no_usable_generation` | 65 | `no usable generation: current 17 is corrupt (object 77ab… missing) and good 15 cannot be materialized` | `rescue factory-reset --level harness` 或 `restore-backup`（回退到 `good` 接上之前，`good` 不是当前代际时 `good` 没有试过，提示的是 `rescue rollback --last-good`，T04 §4.3 现状） |
+| 8 | `boot_count_unwritable` | 65 | `cannot write /var/lib/andromeda/kernel/boot.json: <系统错误>`：启动记不下自己，崩溃循环就会无人察觉（#345 评审） | 检查 `kernel/` 的属主与剩余空间，`sudo andromeda rescue fix-perms` |
 | 9 | `builtin_policy_invalid` | 65 | `built-in policy /usr/lib/andromeda/policy/builtin.toml does not compile: <错误>` | 镜像缺陷 |
 | 9 | `generation_policy_invalid` | 65 | `generation 17 (current): its policy does not compile with the built-in rules: <文件与错误>`（内置规则单独能编译，加上当前代际的 `policy/*.toml` 才失败；读不了这个目录也是）。T04 §4.3 要求此时按第 8 步回退，回退接上之前拒绝启动 | `good` 不是当前代际时：`rescue rollback --last-good`；否则出厂默认有误是镜像缺陷，overlay 有误用 `rescue factory-reset --level harness` |
 | 10 | `gateway_bind` | 69 | `cannot listen on 127.0.0.1:7780: address in use` | 找出占用端口的进程 |
 | 10 | `secrets_config_invalid` | 78 | `[secrets]: <错误>`，或 `[secrets] backend = "host" is not available in this build` | 改正部署配置的 `[secrets]` 段 |
 | 10 | `secrets_unavailable` | 65 | `cannot open the secret store /var/lib/andromeda/kernel/secrets: <错误>` | `sudo andromeda rescue fix-perms`；文件损坏时从备份恢复 `kernel/secrets/` |
+| 10 | `secrets_unavailable` | 65 | `/var/lib/andromeda/kernel/secrets/lisa_web_token is not 64 lowercase hex characters; remove it and a new one is created`，或 `… has other names (hard links)`、`… is a symbolic link`、`… is not a regular file`（T05 §9 第 8 条） | 删除 `kernel/secrets/lisa_web_token`（有硬链接时连同它的其他名字），LISA 下次启动时重新生成；属主或权限不对（第 3 步通常已先拦下）时 `sudo andromeda rescue fix-perms` |
 | 10 | `builtin_providers_invalid` | 65 | `/usr/lib/andromeda/providers/builtin.toml does not compile: <错误>` | 镜像缺陷（T12） |
-| 10 | `sessions_unavailable` | 65 | `cannot start the session service: <错误>`（或 `the approval broker`、`the kernel context`）。会话服务在第 10 步打开密钥库之后启动（它的密钥扫描要用密钥库，T04 §4.3 现状） | `andromeda rescue status`；腾出空间或修好 `kernel/approvals/`、`kernel/sessions/` 的权限后再启动 |
+| 10 | `sessions_unavailable` | 65 | `cannot start the session service: <错误>`（或 `the approval broker`、`the kernel context`、`the change service`）。会话服务在第 10 步打开密钥库之后启动（它的密钥扫描要用密钥库，T04 §4.3 现状） | `andromeda rescue status`；腾出空间或修好 `kernel/approvals/`、`kernel/sessions/` 的权限后再启动 |
 | 12 | `socket_in_use` | 75 | `/run/andromeda/andromedad.sock is in use by another process` | 同 `instance_running` |
 
 退出码 78（配置）与 65（数据）表示重试无用：`andromeda-init` 遇到它们不再按退避重启，直接保持容器存活等操作员；VM 的 systemd 单元以 `RestartPreventExitStatus=65 78` 达到同样效果（§11 第 3 条）。
@@ -216,6 +220,14 @@ current 不可物化（对象缺失、摘要不符） → 回退到 good；good 
 
 于是只有崩溃（panic、信号）和代际相关的失败会累计启动次数，端口被占之类的问题不会让系统莫名回滚。
 
+现状（T08，Track B，#345 评审后）：andromedad 第 8 步按上面的顺序实现（[`start_recovery.rs`](../../../crates/andromeda-daemon/src/start_recovery.rs)，细节见 T04 §4.3 第 8 步的现状）。与上文的差别：
+- **回退的方式**：`attempts ≥ 3` 且当前代际不是 `good` 时，这次内核自己的崩溃循环进入安全模式（服务名 `andromedad`），由 §4.3 第 2 步的决定经同一个回滚端口回退到 `good`。这样每个代际只试一次，要人时有待处理项。
+- **计数读不了时**：挪开并按已达阈值计；计数或标记写不进去时拒绝启动（`boot_count_unwritable`）。进入安全模式的那次启动把计数清零；稳定后（60 秒内标记没有新增服务）计数清零，`andromedad` 也从标记里放开，这次循环的安全模式结束。
+- **清零的起点**：第 14 步还没有，所以从第 12 步开始服务算起（第 13 步紧随其后），60 秒内没有关键服务失败（标记没有新增服务）即清零。
+- **退回计数**：在清零之前优雅停止（TERM），或第 12 步绑不上套接字，也退回本次计数。前者既不是崩溃也与代际无关，后者是 F07-A6。
+- **被打断的激活**：保持 `current`，补写记录，没有验证结果的不回滚（不经 #244 的门槛）。验证记录为失败的变更由 `system` 回滚（T08 §4.8 第 9 步）。
+- **没做到的**：当前代际不可物化时回退到 `good`；生产中的回滚端口等 #336。
+
 ### 4.2 迁移
 
 T03 §4.2 的 `ensure_volume`，从操作员角度展开：
@@ -249,6 +261,21 @@ v <  CURRENT → 预检：可用空间 ≥ 2 × 待迁移数据量，否则 insu
 守护进程启动时发现标记 → 按第 2 步的条件决定是否回滚；不回滚则第 13 步不拉起该服务
 退出：services restart <名> → 删除标记并拉起 │ 回滚后的代际验证通过 → 删除标记 │ rescue clear-safe-mode → 删除文件
 ```
+
+现状（T04-12 第一部分，T04 §4.6）：标记、进入、启动时的决定、退出与健康状态已实现；标记读不了时按处于安全模式处理，所有关键服务都不拉起，只有关键服务的重启能清除它。
+关键服务的崩溃循环要等启动序列第 13 步运行监督器后才会触发进入。与上面流程的差别与补充（#311 review）：
+
+- **第 1 步**在失败服务自己的任务里做（监督器的 `OnCritical`）：先写标记，再审计这条 `service.exited{safe_mode: true}`，不经可能丢消息的通道。标记写不进去时内存里照样处于安全模式（`health.status = safe_mode`）。
+  第二个关键服务失败时加入同一个标记（§5.1 的 `services`），不覆盖前一个；`services restart <名>` 只放开它自己，最后一个放开时删除标记。
+- **第 2 步的条件**另加一条：`current` 本身就是回滚到 `good` 的代际（来源 `rollback`、`to = good`）时不回滚。否则 LISA 因与代际无关的原因（磁盘满）崩溃时，每次 `lisa.health` 通过、标记删除后又会回滚一次，每次生成一个新代际。
+- **回滚**是 T08-11 的 `fallback_at_start`（#244，已合并；接它的适配层 `fallback::FallbackToGood` 在 #336。本 PR 里生产仍是 `NoRollback`：不尝试，也不记为尝试过）。它自己的条件（T08 §4.10）：
+  - 只在不需要人时回退：要撤销的每一代都由 harness 或 system 提出，且回到 `good` 的变更是 T02 允许 `system` 不经询问就做的。否则什么都不改，回答 `NeedsPerson {good, why}`：
+    停在安全模式，标记记下 `result = needs_person` 与 `why`，这就是给人的待处理项（控制台的待处理列表与 `doctor` 显示）。
+  - 不再回退（`AlreadyFellBack`）：已为 `current` 回退过、上一次回退失败，或 `current` 本身就是回退到 `good` 的结果。回退不动软件包。
+- **这次尝试**在回滚之前写进标记（`result = started`），中途崩溃也只算一次；交给 #244 的却是写入之前的 `auto_rollback`（`attempted_for`、`result == failed`），否则它会对这次尝试本身回答 `AlreadyFellBack`。
+- **启动时的回滚**在第 9 步之前：规则是回滚后代际的。此时 LISA 还没运行，`lisa.health` 不可能通过，所以回滚做成后标记保留（`result = rolled_back`），不拉住任何服务，
+  第 13 步在 `lisa` 就绪后调用 `SafeMode::lisa_ready` 才删除标记；LISA 先崩溃循环则记为 `failed`，按第 3 步停住。运行中的回滚，验证里有 `lisa.health` 通过就直接删除。
+- **进入与退出串行**：回滚期间到来的 `services restart` 等回滚结束再清除，回滚的最后一次写入不会把标记写回来。
 
 ### 4.4 镜像升级后的首次启动
 
@@ -401,13 +428,21 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 ```
 
 `auto_rollback` 为 `null` 表示没有尝试（当前已是良好代际，或没有 `good`）；`result` 取 `recovered`、`failed`。`attempted_for` 防止对同一代际重复回滚。
+
+现状（T04-12，#311 review）：格式由 `crates/andromeda-daemon/tests/golden/safe_mode.json` 锁定，比上面多两个字段，上面的写法仍能读：
+
+- `services`：标记拉住的全部关键服务，按失败先后，第一个就是 `service`（`service` 及其后各字段描述进入安全模式的那次失败）。没有这个字段时只拉住 `service`。
+- `auto_rollback.why`：`result = needs_person` 时给人的说明（T08-11 的 `NeedsPerson.why`，原样）。
+- `result` 取 `started`（回滚前写入；启动时发现它说明回滚中途停了，记为 `failed`、`failed_checks = ["interrupted"]`）、`rolled_back`（已回滚，等 `lisa.health`）、`failed`、`needs_person`。
+  没有 `recovered`：`lisa.health` 通过时标记即被删除。回滚后、`lisa.health` 通过前又有关键服务崩溃循环，记为 `failed`，`failed_checks` 为 `<服务>.crash_loop`。
+- 未知字段使标记读不了：按处于安全模式处理，拉住所有关键服务（fail closed）。
 `rescue status` 的“最近一次故障”一行（T10 §4.8）由它与 `logs/startup-failure.json` 生成。
 
 ### 5.2 启动计数、软件包重放记录与迁移清单
 
 | 文件 | 所属 | 内容 |
 |---|---|---|
-| `kernel/boot.json` | 本文、T04 | `{"v":1,"generation":17,"attempts":1,"last_attempt_at":"…"}`（§4.1） |
+| `kernel/boot.json` | 本文、T04 | `{"v":1,"generation":17,"attempts":1,"last_attempt_at":"…"}`（§4.1）。回退的尝试记在安全模式的标记里，不在这里 |
 | `kernel/packages/state.json` | T12 §4.12 提议、T08 | 上一次重放时的 `build_id` 与结果（§4.4） |
 | `kernel/migrations/journal.json`、`work/<to>/`、`backup/<from>/` | T03 §4.2 | 迁移进度、暂存与被替换的原文件 |
 | `kernel/migrations/backup/<from>/manifest.json` | 本文向 T03 提议 | 撤销迁移所需的清单，见下 |

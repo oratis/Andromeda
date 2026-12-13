@@ -8,6 +8,10 @@
 [Refused] andromedad refused this from the agent's own desktop or terminal: an operator decision must come from a separate terminal, an SSH session, a container exec or the host app. Evidence: pty /dev/pts/3 belongs to uid 1000.
 [Refused] andromedad refused this request (reason: quota).
 [Refused] andromedad refused this from the agent's own desktop or terminal: an operator decision must come from a separate terminal, an SSH session, a container exec or the host app.
+[ApplyUnavailable] This build of andromedad cannot apply changes yet: the change stays approved. Applying it again will not help until a build that can apply changes is installed.
+[ApplyUnavailable] The kernel's parts are not up yet: the change stays approved. Apply it again shortly; see `andromeda doctor`.
+[ApplyUnavailable] The approved change cannot take effect right now (reason: something_else); it stays approved.
+[ApplyUnavailable] The approved change cannot take effect right now; it stays approved.
 [NeedsOperatorOther] This command is not available to the host_app principal (uid=1000(ada)). Run it as an operator.
 [Ring0Immutable] This change touches the trust kernel itself and cannot go through the change pipeline; it is only updated with a release.
 [Stopped] The system is in emergency stop (since 2026-12-04T10:00:00Z, triggered by operator). Resume it with `andromeda resume`.
@@ -70,6 +74,7 @@
 [Code budget_exhausted] The budget is exhausted: see `andromeda usage`.
 [Code limit_exceeded] A count limit was reached (sessions, pending items and the like): finish or close some first.
 [Code sandbox_unavailable] No sandbox backend is available and degrading is not allowed: see `andromeda doctor`.
+[Code apply_unavailable] The approved change cannot take effect right now; it stays approved.
 [Code storage_unavailable] The state volume cannot be written (a full disk?), so nothing that must be audited can run: free space, then see `andromeda doctor`.
 [Code internal_error] andromedad failed internally: see its log, or run `andromeda doctor`.
 [Keys::OnCommandLine] A key is not accepted on the command line: it would stay in the shell history and the process list. Drop that argument and type the key when asked, or use --stdin or --from-file. Consider removing that line from your shell history.
@@ -105,6 +110,14 @@
 [Keys::ProbePassed] Probing anthropic … passed (HTTP 200, 212 ms)
 [Keys::ProbePassed] Probing anthropic … passed
 [Keys::ProbeUnavailable] andromedad cannot probe providers yet, so the key for anthropic was stored but not checked.
+[Keys::KeyWorks] anthropic ✔ passed (HTTP 200, 201 ms) · claude-sonnet-4-5 is in the model list
+[Keys::KeyWorks] openrouter ✘ the key works (HTTP 200, 388 ms), but vendor/retired-model, which the routes use, is not in the provider's model list. Choose another model with `andromeda setup`.
+[Keys::KeyWorks] deepseek ✔ passed
+[Keys::NothingToTest] No provider has a stored key. Store one with `andromeda keys add <provider>`.
+[Keys::TestUnavailable] andromedad cannot probe providers yet; nothing was tested.
+[Keys::TestFailed] 1 of 2 providers did not pass.
+[Keys::ProbeRefused] openrouter ✘ andromedad refused the probe: andromedad failed: internal_error
+[Keys::NotEnabled] local – not enabled; its key was not tested
 [Keys::Header] NAME	PROVIDERS	UPDATED	LAST PROBE
 [Keys::CellPassed] passed
 [Keys::CellFailed] failed: HTTP 401
@@ -192,6 +205,26 @@
 [Doctor::Identity] operator (uid 1001)
 [Doctor::Identity] harness: an operator sees more of this report
 [Doctor::PostureMissing] andromedad answered without a posture: nothing about isolation can be vouched for
+[Doctor::PostureLine] Posture    disposable · boundary container · principal separation full · egress control cooperative
+[Doctor::PostureLine] Posture    unknown · boundary vm · principal separation unknown · egress control unknown
+[Doctor::PostureBasis] Boundary   PID 1 is andromeda-init (high) · /.dockerenv (high) · the root is overlay (medium)
+[Doctor::PostureBasis] Boundary   the vsock host channel (high, declared by the deployment configuration); overridden: assume_boundary
+[Doctor::PostureBasis] Boundary   no signal; overrides unknown
+[Doctor::PostureBasis] Boundary   signals unknown
+[Doctor::PostureSandbox] Sandbox    linux-landlock: uid_separation, landlock(abi 2), seccomp
+[Doctor::PostureSandbox] Sandbox    none: none
+[Doctor::PostureSandbox] Sandbox    unknown: unknown
+[Doctor::PostureLimits] Limits     CPU 2000m (cgroup v2) · memory 6.0 GiB (cgroup v2; host MemTotal 15.6 GiB)
+[Doctor::PostureLimits] Limits     CPU unknown · memory 6.0 GiB
+[Doctor::PostureLimits] Limits     CPU 2000m (source unknown) · memory unknown (source unknown)
+[Doctor::PosturePersonal] Personal   none
+[Doctor::PosturePersonal] Personal   /home/alice, /mnt/host/Projects (not hidden from tools)
+[Doctor::PosturePersonal] Personal   /mnt/host/Projects (whether hidden from tools is unknown)
+[Doctor::PosturePersonal] Personal   unknown
+[Doctor::PostureDegraded] Degraded   egress_not_enforced, cgroup_not_delegated
+[Doctor::PostureDegraded] Degraded   none
+[Doctor::PostureDegraded] Degraded   unknown
+[Doctor::PostureUnknown] Posture    unknown (see the checks below)
 [Doctor::Boundary] disposable · boundary container
 [Doctor::Boundary] personal · boundary none: no machine boundary, so commands are refused
 [Doctor::Separation] principals separated (full)

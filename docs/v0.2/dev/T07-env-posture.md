@@ -426,11 +426,26 @@ assume_boundary = ""       # "" | "container" | "vm"
 
 审计里不放 `EnvReport` 全文（它含挂载的 root 字段，可能出现宿主用户名），只放其规范化 JSON 的摘要；全文通过 `GET /v2/posture` 向 operator、host 提供。`report_digest` 不含 `collected_at`（§4.2），所以姿态摘要不变时周期性重新采集只更新内存里的报告，只要事实没变，`GET /v2/posture` 返回的报告与审计里的 `report_digest` 仍对得上。姿态摘要不变而报告里别的事实变了（例如多了一个 `Other` 类挂载、`notes` 多了一条）时，不写审计，内存里的报告就不再对应审计里的 `report_digest`：审计只证明“判定当时依据的是哪份报告”。
 
-实现（T07-9 的库部分）：[`evaluate.rs`](../../../crates/andromeda-env/src/evaluate.rs)。`Evaluator::evaluate(trigger, report, cfg, now)` 判定并比较摘要：相同时只换掉内存里的报告与 `explain`（`explain` 不进摘要，可能单独变化；姿态保留原来的 `determined_at`），返回 `Unchanged`，`startup` 例外；不同时返回 `Determined`：`record` 即上面 `posture.determined` 的 `data`（`PostureDetermined`，`deny_unknown_fields`；`changed` 是与上一份姿态不同的字段，按字母排序（显式排序，不依赖 serde_json 的键序），不含 `determined_at`，启动时为全部字段；`boundary_signals` 只记信号的 `id`；golden 为 [`tests/golden/posture_determined.json`](../../../crates/andromeda-env/tests/golden/posture_determined.json)），`summary` 形如 `disposable · container · full · enforced`（线上的名字），`new_personal_mounts` 是新增的个人数据挂载，交给 T06 重建沙箱。`MountWatch::changed(fs)` 比较两次读到的 `/proc/self/mountinfo`（上限与采集相同），变了才返回真；读不了算一次变化，恢复可读时再算一次。`MountWatch::new` 要在启动采集之前建，这样两者之间新加的挂载会在下一次比对时被发现，而不是进了基线、等 300 秒的复查。`Trigger` 是上表的 `trigger`。守护进程一侧（T04 启动第 7 步：何时采集、写审计、原子替换姿态、通知 T03 与 T06、60 秒的挂载比对与 300 秒的复查）在 T04-4（#274）合并后接入；在那之前守护进程用 `pending_posture`（最严的姿态，带 `posture_pending`）。
+实现（T07-9 的库部分）：[`evaluate.rs`](../../../crates/andromeda-env/src/evaluate.rs)。`Evaluator::evaluate(trigger, report, cfg, now)` 判定并比较摘要：相同时只换掉内存里的报告与 `explain`（`explain` 不进摘要，可能单独变化；姿态保留原来的 `determined_at`），返回 `Unchanged`，`startup` 例外；不同时返回 `Determined`：`record` 即上面 `posture.determined` 的 `data`（`PostureDetermined`，`deny_unknown_fields`；`changed` 是与上一份姿态不同的字段，按字母排序（显式排序，不依赖 serde_json 的键序），不含 `determined_at`，启动时为全部字段；`boundary_signals` 只记信号的 `id`；golden 为 [`tests/golden/posture_determined.json`](../../../crates/andromeda-env/tests/golden/posture_determined.json)），`summary` 形如 `disposable · container · full · enforced`（线上的名字），`new_personal_mounts` 是新增的个人数据挂载，交给 T06 重建沙箱。`MountWatch::changed(fs)` 比较两次读到的 `/proc/self/mountinfo`（上限与采集相同），变了才返回真；读不了算一次变化，恢复可读时再算一次。`MountWatch::new` 要在启动采集之前建，这样两者之间新加的挂载会在下一次比对时被发现，而不是进了基线、等 300 秒的复查。`Trigger` 是上表的 `trigger`。守护进程一侧在 [`andromeda-daemon/src/posture.rs`](../../../crates/andromeda-daemon/src/posture.rs)：
+- 启动在会话服务起来之后做第 7 步（它要放进会话服务判定所用的内核上下文）：
+  - 先连特权助手取握手（5 秒内连不上就当作没有沙箱，`exec` 仍是 `sandbox_unavailable`），把握手按字段搬进 `SandboxFacts`；
+  - `MountWatch` 先于第一次采集建立；
+  - 采集报告，按部署配置与当前代际 `harness.toml` 的 `[posture]` 判定（`harness.toml` 读不了、解析不了或取值被拒时按最严处理，即 `force_kind = "personal"`，原因写进报告的 `notes`）；
+  - 写 `posture.determined`；
+  - 把姿态、摘要和按默认档位预测的执行器证明整体换进内核上下文。审计写不进去时启动失败。
+- 运行中 60 秒比一次挂载表，变了按 `mounts_changed` 重判；每 300 秒按 `periodic` 重判；助手推送新能力时为 `helper_changed`，断开时为 `helper_lost`，重新连上时为 `helper_connected`。摘要变了才写审计、换上下文。
+  - 先记录、后发布：重连的 client、调低的 `reported()` 都在它带来的姿态记录下来之后才发布；断开时先撤下 client 再记录。
+  - 审计拒绝的记录在之后每次查看（挂载间隔与周期）时带着它的助手输入重试，直到写进去；更新的助手输入替换它（#313 re-review）。否则断开或降级会被忘掉，姿态一直声称原来的保护。
+  - 握手里没有能力的 helper 不发布（fail closed：无从预测，spawn 照旧被拒），按挂载间隔重连。
+- 还没接的：
+  - 新增个人数据挂载时结束工具执行、重启服务（T06 §4.14），等执行器服务在本进程里接入；
+  - 旧摘要下待批事项的取消，等 `ApprovalBroker::cancel_stale`（#298）；
+  - 旧摘要下信封的重新签发，等 T03（#308）；在那之前旧信封以 `envelope_stale` 被拒；
+  - `generation_activated`、`host_shares_changed`、`harness_restarted` 三个触发，分别等 T08-7、T14、T11。
 
 ### 4.9 `GET /v2/posture`
 
-允许全部主体（00 §4.3）；`report` 字段只对 `operator`、`host` 返回，其他主体省略。
+允许 `operator`、`host`、`harness`、`tool`、`kernel`（00 §4.3）；`viewer` 在登记脱敏器之前是 403（00 §4.3 表前的说明）。`report` 字段只对 `operator`、`host` 返回，其他主体省略。
 
 ```json
 {
@@ -464,7 +479,7 @@ assume_boundary = ""       # "" | "container" | "vm"
 
 响应 DTO 有 golden 测试；`posture` 部分逐字节等于 T01 `Posture` 的序列化。示例数字只是示意。
 
-实现（T07-10 的库部分）：`evaluate::view(evaluated, principal)` 给出 `PostureView`（`deny_unknown_fields`）；`report` 只对 `operator`、`host` 给出，其他主体的响应里没有这个键。golden 为 [`tests/golden/posture_views.json`](../../../crates/andromeda-env/tests/golden/posture_views.json)：六种主体各自的响应体（由测试报告的 golden 判定而来）。路由（`endpoints.rs` 里已登记为全部主体可读）的处理函数随第 7 步一起接入。
+实现（T07-10 的库部分）：`evaluate::view(evaluated, principal)` 给出 `PostureView`（`deny_unknown_fields`）；`report` 只对 `operator`、`host` 给出，其他主体的响应里没有这个键。golden 为 [`tests/golden/posture_views.json`](../../../crates/andromeda-env/tests/golden/posture_views.json)：六种主体各自的响应体（由测试报告的 golden 判定而来）。路由（`endpoints.rs` 里已登记为全部主体可读）由 `posture::get` 处理，按调用方的主体给出视图。
 
 ### 4.10 `andromeda doctor` 的姿态部分
 
@@ -494,7 +509,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 | `posture.lisa_web` | — | 没有 `lisa_web_loopback_trusted` 时为 skip（“尚未报告”）：在 T07 报告这个码之前（T11-10），它不出现证明不了什么 | `lisa_web_loopback_trusted`：工具进程能连到 LISA 回环上的 Web 服务，而固定的 LISA 把回环客户端当作机主（T11 §4.11，T11-10） |
 | `posture.package_channel` | 有通道报告，且没有 `package_channel_detection_only` 与 `package_channel_withdrawn` | `package_channel_detection_only`（个人姿态下强制开启了 root 包管理通道，且没有 T06-18 的命名空间，受保护文件只靠检测与恢复）；或没有通道报告（`package_channel` 为 `null`，`unknown`，§4.2） | `package_channel_withdrawn`：通道已撤回。doctor 先看 `report.sandbox.package_channel.withdrawn`（operator、host 看得到），否则看 `message` 末尾的 `(integrity)` 或 `(integrity_unknown)`，显示为“integrity”或“integrity unknown”（其余一律按 unknown），并给出 `withdrawn.json` 的位置 |
 
-现状（T10-6，#245 评审后；T11-10 加上 `posture.lisa_web`）：十项 `posture.*` 检查已由 `andromeda doctor` 按上表判定（[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs) 的 `posture`），名称与状态进入 `doctor --json` 的 `checks`；`posture.limits` 看特性里有没有 `cgroup_limits`，`posture.harness` 与 `posture.package_channel` 的“通过”要看 `report`（只给 operator、host），看不到时为 `warn`。上面的 6 行姿态块排版还没有（T07-11 余下部分）。#245 复审后：姿态里没有 `degraded` 列表时，读它的 `posture.personal_data` 与 `posture.lisa_web` 一律失败（失败关闭），不当作“没有降级”。
+现状（T10-6，#245 评审后；T11-10 加上 `posture.lisa_web`）：十项 `posture.*` 检查已由 `andromeda doctor` 按上表判定（[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs) 的 `posture`），名称与状态进入 `doctor --json` 的 `checks`；`posture.limits` 看特性里有没有 `cgroup_limits`，`posture.harness` 与 `posture.package_channel` 的“通过”要看 `report`（只给 operator、host），看不到时为 `warn`。人读输出在标题行之后、检查之前打印上面的 6 行姿态块（T07-11，[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs) 的 `posture_block`，中英文各一套文字，下面示例 (a)(b)(c) 的 6 行逐字对上）：边界依据取可靠度最高的 3 个信号（可靠度相同时保持守护进程给的顺序），按信号 `id` 给出说法（`host_channel_vsock` 注明“部署配置声明”）；限额的来源与宿主 `MemTotal` 来自 `report`，只有 operator、host 看得到，其余主体只显示数值；守护进程给的文字一律经 `sanitize_line`。没有姿态时只打印一行“姿态 未知（见下面的检查）”，原因由下面的检查说明（daemon 回答了时是 `posture` 检查，否则是 `daemon`、`api_version` 或 `identity`）。body 缺少某个值或列表，或列表里有读不了的条目时，那一处显示“未知”而不是“无”（ADR 0007，#296 评审）；`report` 给出的来源为 `unknown` 时显示“来源未知”。#245 复审后：姿态里没有 `degraded` 列表时，读它的 `posture.personal_data` 与 `posture.lisa_web` 一律失败（失败关闭），不当作“没有降级”。
 
 **(a) 能力完整的容器**（有 `CAP_NET_ADMIN`、cgroup 已委派、宿主内核 6.12）：
 
@@ -544,7 +559,7 @@ T10 §4.6.2 负责渲染与非姿态检查；本节规定姿态块的行与 `pos
 边界依据   宿主通道 vsock（高，部署配置声明）· virtio 总线（中）
 沙箱       linux-landlock：uid_separation、no_new_privs、rlimits、cgroup_limits、landlock(abi 6)、seccomp、personal_data_hidden
 限额       CPU 2000m（在线 CPU）· 内存 5.8 GiB（MemTotal）
-个人数据   /mnt/host/Projects（virtiofs，共享目录）· 已对工具隐藏
+个人数据   /mnt/host/Projects（已对工具隐藏）
 降级       无
 姿态检查 9 项：9 通过
 ```

@@ -97,12 +97,13 @@ pub(crate) enum Code {
     BudgetExhausted,
     LimitExceeded,
     SandboxUnavailable,
+    ApplyUnavailable,
     StorageUnavailable,
     InternalError,
 }
 
 impl Code {
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::BadRequest,
         Self::ExecNotAuthorized,
         Self::HostManaged,
@@ -122,6 +123,7 @@ impl Code {
         Self::BudgetExhausted,
         Self::LimitExceeded,
         Self::SandboxUnavailable,
+        Self::ApplyUnavailable,
         Self::StorageUnavailable,
         Self::InternalError,
     ];
@@ -148,6 +150,7 @@ impl Code {
             Self::BudgetExhausted => "budget_exhausted",
             Self::LimitExceeded => "limit_exceeded",
             Self::SandboxUnavailable => "sandbox_unavailable",
+            Self::ApplyUnavailable => "apply_unavailable",
             Self::StorageUnavailable => "storage_unavailable",
             Self::InternalError => "internal_error",
         }
@@ -232,6 +235,10 @@ pub(crate) enum Msg {
     VersionDaemonRefused { status: u16 },
     /// `andromeda version` when the daemon answered something else.
     VersionDaemonFailed,
+    /// 503 `apply_unavailable` (00 §4.4, T08): the approved change cannot
+    /// take effect now, by `details.reason` (`not_wired`,
+    /// `components_not_ready`, or another, escaped).
+    ApplyUnavailable { reason: Option<String> },
     /// A daemon error code from 00 §4.4 (the four above excepted).
     Code { code: Code },
     /// A daemon error whose code this CLI does not know, or none.
@@ -414,6 +421,35 @@ pub(crate) enum KeysMsg {
     ProbeUnavailable {
         provider: String,
     },
+    /// `keys test`: the key works; the routed model, when there is one,
+    /// and whether the provider lists it (a check failure when it does
+    /// not).
+    KeyWorks {
+        provider: String,
+        status: Option<u16>,
+        latency_ms: Option<u64>,
+        model: Option<String>,
+        listed: Option<bool>,
+    },
+    /// `keys test` without a provider, and no stored key serves one.
+    NothingToTest,
+    /// andromedad does not probe (yet): nothing was tested.
+    TestUnavailable,
+    /// `keys test` of every provider: andromedad refused this one's probe.
+    ProbeRefused {
+        provider: String,
+        detail: String,
+    },
+    /// `keys test` of every provider: this one is not enabled, so it was
+    /// not tested (not a failure).
+    NotEnabled {
+        provider: String,
+    },
+    /// `keys test`: `failed` of `total` providers did not pass.
+    TestFailed {
+        failed: usize,
+        total: usize,
+    },
     /// `keys list` column titles, separated by tabs.
     Header,
     CellPassed,
@@ -525,10 +561,65 @@ impl ExecEnd {
     }
 }
 
+/// One boundary signal the posture rests on (T07 §4.3.1), for the
+/// posture block. Daemon text, sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BasisSignal {
+    pub(crate) id: String,
+    pub(crate) observed: String,
+    /// `high`, `medium` or `low`.
+    pub(crate) reliability: String,
+}
+
 /// The lines and check messages of `andromeda doctor`. Daemon text is
 /// sanitized by the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DoctorMsg {
+    /// The posture block (T07 §4.10), six lines: the posture itself. In
+    /// every line, `None` is a value the body did not carry, or carried in
+    /// a shape that cannot be read, and is shown as unknown, never as none
+    /// (ADR 0007).
+    PostureLine {
+        kind: Option<String>,
+        boundary: Option<String>,
+        separation: Option<String>,
+        egress: Option<String>,
+    },
+    /// The signals the boundary rests on (at most three), and the
+    /// overrides applied.
+    PostureBasis {
+        signals: Option<Vec<BasisSignal>>,
+        overrides: Option<Vec<String>>,
+    },
+    /// The sandbox backend and its features (`landlock(abi 6)`).
+    PostureSandbox {
+        backend: Option<String>,
+        features: Option<Vec<String>>,
+    },
+    /// The limits, with their sources and the host's `MemTotal` when the
+    /// report shows them (operator, host). A source the report gives as
+    /// `unknown` is shown as such; `None` is one the principal cannot see.
+    PostureLimits {
+        cpu_millis: Option<u64>,
+        cpu_source: Option<String>,
+        memory_bytes: Option<u64>,
+        memory_source: Option<String>,
+        host_memory_bytes: Option<u64>,
+    },
+    /// The personal mounts, and whether they are hidden from tools
+    /// (`None`: the sandbox features are unknown).
+    PosturePersonal {
+        mounts: Option<Vec<String>>,
+        hidden: Option<bool>,
+    },
+    /// The degraded reasons' codes.
+    PostureDegraded {
+        codes: Option<Vec<String>>,
+    },
+    /// In place of the block when the body has no posture (not served,
+    /// refused, malformed, or no answer at all): the checks below say why,
+    /// `posture` among them only when the daemon answered (#296 re-review).
+    PostureUnknown,
     Header {
         cli: String,
         daemon: Option<String>,
@@ -787,6 +878,7 @@ mod tests {
             Msg::VersionDaemonMismatch { .. } => "VersionDaemonMismatch",
             Msg::VersionDaemonRefused { .. } => "VersionDaemonRefused",
             Msg::VersionDaemonFailed => "VersionDaemonFailed",
+            Msg::ApplyUnavailable { .. } => "ApplyUnavailable",
             Msg::Code { .. } => "Code",
             Msg::HttpFailed { .. } => "HttpFailed",
             Msg::SocketMissing { .. } => "SocketMissing",
@@ -850,6 +942,12 @@ mod tests {
             KeysMsg::ProbePassed { .. } => "Keys::ProbePassed",
             KeysMsg::ProbeFailed { .. } => "Keys::ProbeFailed",
             KeysMsg::ProbeUnavailable { .. } => "Keys::ProbeUnavailable",
+            KeysMsg::KeyWorks { .. } => "Keys::KeyWorks",
+            KeysMsg::NothingToTest => "Keys::NothingToTest",
+            KeysMsg::TestUnavailable => "Keys::TestUnavailable",
+            KeysMsg::TestFailed { .. } => "Keys::TestFailed",
+            KeysMsg::ProbeRefused { .. } => "Keys::ProbeRefused",
+            KeysMsg::NotEnabled { .. } => "Keys::NotEnabled",
             KeysMsg::Header => "Keys::Header",
             KeysMsg::CellPassed => "Keys::CellPassed",
             KeysMsg::CellFailed { .. } => "Keys::CellFailed",
@@ -882,7 +980,23 @@ mod tests {
         }
     }
 
-    const EXEC_VARIANTS: usize = 12;
+    /// Every `exec` message's name, sorted, so a missing sample is
+    /// reported by name (and two branches adding names rarely touch
+    /// the same line).
+    const EXEC_NAMES: &[&str] = &[
+        "Ended",
+        "Forwarded",
+        "Interrupted",
+        "Invalid",
+        "KillSent",
+        "NoExit",
+        "NotRun",
+        "SignalFailed",
+        "SpawnFailed",
+        "SpillDropped",
+        "Truncated",
+        "Undecodable",
+    ];
 
     /// One sample of every `exec` message and every branch inside one:
     /// each end reason, with and without the optional fields.
@@ -954,90 +1068,98 @@ mod tests {
         samples
     }
 
-    /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 82] = [
-        "PrincipalUnknown",
-        "NeedsOperatorTool",
-        "NeedsOperatorHarness",
-        "OperatorNotAllowed",
-        "Refused",
-        "NeedsOperatorOther",
-        "Ring0Immutable",
-        "Stopped",
-        "DaemonSaid",
-        "WhoamiLine",
-        "VersionCli",
-        "VersionDaemon",
-        "VersionDaemonUnreachable",
-        "VersionDaemonMismatch",
-        "VersionDaemonRefused",
-        "VersionDaemonFailed",
-        "Code",
-        "HttpFailed",
-        "SocketMissing",
-        "NotListening",
-        "ConnectFailed",
-        "TimedOut",
-        "TransportFailed",
-        "ClosedWithoutAnswer",
-        "StreamInterrupted",
+    /// Every variant name, sorted, so a missing sample is reported by name
+    /// (and two branches adding names rarely touch the same line).
+    const VARIANTS: &[&str] = &[
         "ApiVersionMismatch",
-        "UnreadableResponse",
+        "ApplyUnavailable",
+        "ClosedWithoutAnswer",
+        "Code",
+        "ConnectFailed",
+        "DaemonSaid",
+        "Doctor",
+        "Exec",
+        "HttpFailed",
         "InvalidRequest",
-        "Keys::OnCommandLine",
-        "Keys::NeedsInput",
-        "Keys::Prompt",
-        "Keys::Empty",
-        "Keys::TooLong",
         "Keys::BadByte",
-        "Keys::FileExposed",
-        "Keys::FileUnreadable",
-        "Keys::DeleteFile",
-        "Keys::BadProvider",
         "Keys::BadName",
-        "Keys::ProviderUnverified",
-        "Keys::StdinIsTerminal",
-        "Keys::ProbeSkipped",
-        "Keys::ProviderNotRegistered",
-        "Keys::ProvidersUnchecked",
-        "Keys::ProviderDisabled",
-        "Keys::NameNotReferenced",
-        "Keys::ReplacePrompt",
-        "Keys::ExistsNeedsYes",
+        "Keys::BadProvider",
         "Keys::Cancelled",
-        "Keys::Stored",
-        "Keys::ProbePassed",
-        "Keys::ProbeFailed",
-        "Keys::ProbeUnavailable",
-        "Keys::Header",
-        "Keys::CellPassed",
         "Keys::CellFailed",
         "Keys::CellNotProbed",
+        "Keys::CellPassed",
         "Keys::CellUnreferenced",
+        "Keys::DeleteFile",
+        "Keys::Empty",
+        "Keys::ExistsNeedsYes",
+        "Keys::FileExposed",
+        "Keys::FileUnreadable",
         "Keys::Footer",
+        "Keys::Header",
+        "Keys::KeyWorks",
+        "Keys::NameNotReferenced",
+        "Keys::NeedsInput",
+        "Keys::NotEnabled",
         "Keys::NotFound",
+        "Keys::NothingToTest",
+        "Keys::OnCommandLine",
+        "Keys::ProbeFailed",
+        "Keys::ProbePassed",
+        "Keys::ProbeRefused",
+        "Keys::ProbeSkipped",
+        "Keys::ProbeUnavailable",
+        "Keys::Prompt",
+        "Keys::ProviderDisabled",
+        "Keys::ProviderNotRegistered",
+        "Keys::ProviderUnverified",
+        "Keys::ProvidersUnchecked",
         "Keys::RemoveImpact",
-        "Keys::RemovePrompt",
         "Keys::RemoveNeedsYes",
+        "Keys::RemovePrompt",
         "Keys::Removed",
-        "Ops::ServicesHeader",
-        "Ops::ServicesFooter",
-        "Ops::Restarting",
-        "Ops::StopOn",
-        "Ops::StopEffects",
-        "Ops::ReasonDropped",
+        "Keys::ReplacePrompt",
+        "Keys::StdinIsTerminal",
+        "Keys::Stored",
+        "Keys::TestFailed",
+        "Keys::TestUnavailable",
+        "Keys::TooLong",
+        "NeedsOperatorHarness",
+        "NeedsOperatorOther",
+        "NeedsOperatorTool",
+        "NotListening",
+        "OperatorNotAllowed",
+        "Ops::BadService",
         "Ops::NotStopped",
-        "Ops::ResumePrompt",
+        "Ops::ReasonDropped",
+        "Ops::Restarting",
         "Ops::ResumeCancelled",
+        "Ops::ResumeIncomplete",
         "Ops::ResumeNeedsYes",
+        "Ops::ResumePrompt",
         "Ops::Resumed",
+        "Ops::ServicesFooter",
+        "Ops::ServicesHeader",
+        "Ops::StillStopped",
+        "Ops::StopEffects",
         "Ops::StopIncomplete",
         "Ops::StopNotOn",
-        "Ops::StillStopped",
-        "Ops::ResumeIncomplete",
-        "Ops::BadService",
-        "Exec",
-        "Doctor",
+        "Ops::StopOn",
+        "PrincipalUnknown",
+        "Refused",
+        "Ring0Immutable",
+        "SocketMissing",
+        "Stopped",
+        "StreamInterrupted",
+        "TimedOut",
+        "TransportFailed",
+        "UnreadableResponse",
+        "VersionCli",
+        "VersionDaemon",
+        "VersionDaemonFailed",
+        "VersionDaemonMismatch",
+        "VersionDaemonRefused",
+        "VersionDaemonUnreachable",
+        "WhoamiLine",
     ];
 
     /// One sample of every variant and every branch inside one: each
@@ -1091,6 +1213,16 @@ mod tests {
                 reason: "agent_surface".into(),
                 evidence: None,
             },
+            Msg::ApplyUnavailable {
+                reason: Some("not_wired".into()),
+            },
+            Msg::ApplyUnavailable {
+                reason: Some("components_not_ready".into()),
+            },
+            Msg::ApplyUnavailable {
+                reason: Some("something_else".into()),
+            },
+            Msg::ApplyUnavailable { reason: None },
             Msg::NeedsOperatorOther {
                 principal: "host_app".into(),
                 who: user(),
@@ -1360,6 +1492,40 @@ mod tests {
             KeysMsg::ProbeUnavailable {
                 provider: "anthropic".into(),
             },
+            KeysMsg::KeyWorks {
+                provider: "anthropic".into(),
+                status: Some(200),
+                latency_ms: Some(201),
+                model: Some("claude-sonnet-4-5".into()),
+                listed: Some(true),
+            },
+            KeysMsg::KeyWorks {
+                provider: "openrouter".into(),
+                status: Some(200),
+                latency_ms: Some(388),
+                model: Some("vendor/retired-model".into()),
+                listed: Some(false),
+            },
+            KeysMsg::KeyWorks {
+                provider: "deepseek".into(),
+                status: None,
+                latency_ms: None,
+                model: None,
+                listed: None,
+            },
+            KeysMsg::NothingToTest,
+            KeysMsg::TestUnavailable,
+            KeysMsg::TestFailed {
+                failed: 1,
+                total: 2,
+            },
+            KeysMsg::ProbeRefused {
+                provider: "openrouter".into(),
+                detail: "andromedad failed: internal_error".into(),
+            },
+            KeysMsg::NotEnabled {
+                provider: "local".into(),
+            },
             KeysMsg::Header,
             KeysMsg::CellPassed,
             KeysMsg::CellFailed {
@@ -1418,6 +1584,13 @@ mod tests {
     /// The doctor variant's name, for the coverage test.
     fn doctor_variant(message: &DoctorMsg) -> &'static str {
         match message {
+            DoctorMsg::PostureLine { .. } => "PostureLine",
+            DoctorMsg::PostureBasis { .. } => "PostureBasis",
+            DoctorMsg::PostureSandbox { .. } => "PostureSandbox",
+            DoctorMsg::PostureLimits { .. } => "PostureLimits",
+            DoctorMsg::PosturePersonal { .. } => "PosturePersonal",
+            DoctorMsg::PostureDegraded { .. } => "PostureDegraded",
+            DoctorMsg::PostureUnknown => "PostureUnknown",
             DoctorMsg::Header { .. } => "Header",
             DoctorMsg::HeaderOffline { .. } => "HeaderOffline",
             DoctorMsg::DaemonAnswers { .. } => "DaemonAnswers",
@@ -1490,7 +1663,87 @@ mod tests {
         }
     }
 
-    const DOCTOR_VARIANTS: usize = 69;
+    /// Every `doctor` message's name, sorted, so a missing sample is
+    /// reported by name (and two branches adding names rarely touch
+    /// the same line).
+    const DOCTOR_NAMES: &[&str] = &[
+        "ApiVersion",
+        "ApiVersionMismatch",
+        "Approvals",
+        "AuditUnwritable",
+        "AuditWritable",
+        "Boundary",
+        "ChannelDetectionOnly",
+        "ChannelReported",
+        "ChannelUnknown",
+        "ChannelWithdrawn",
+        "ChecksFailed",
+        "CliPath",
+        "CliPathMissing",
+        "CliPathOther",
+        "DaemonAnswers",
+        "DaemonFailed",
+        "DaemonUnreachable",
+        "DegradedMissing",
+        "Disk",
+        "Egress",
+        "Generation",
+        "HarnessSandboxed",
+        "HarnessUnknown",
+        "HarnessUnsandboxed",
+        "Header",
+        "HeaderOffline",
+        "Identity",
+        "LimitsDelegated",
+        "LimitsNotDelegated",
+        "LisaWebNotReported",
+        "LisaWebReachable",
+        "NoProc",
+        "NoSandbox",
+        "NoTerminal",
+        "NotRecognized",
+        "NotReported",
+        "NotServed",
+        "NotStopped",
+        "NotVisible",
+        "OfflineCheck",
+        "OfflineIdentity",
+        "OfflineSocket",
+        "OfflineStartupFailure",
+        "OfflineVolume",
+        "PersonalDataHidden",
+        "PersonalDataUnhidden",
+        "PostureBasis",
+        "PostureDegraded",
+        "PostureLimits",
+        "PostureLine",
+        "PostureMissing",
+        "PosturePersonal",
+        "PostureSandbox",
+        "PostureUnknown",
+        "ProcHidden",
+        "ProcReadable",
+        "ProvidersFailed",
+        "ProvidersNoKey",
+        "ProvidersNotProbed",
+        "ProvidersOk",
+        "RequestFailed",
+        "Resources",
+        "SafeMode",
+        "Sandbox",
+        "SandboxReady",
+        "SandboxUnavailable",
+        "Separation",
+        "ServicesFailed",
+        "ServicesNotReady",
+        "ServicesReady",
+        "ServicesUnlisted",
+        "Stopped",
+        "Summary",
+        "TerminalGroupWritable",
+        "TerminalPrivate",
+        "Unreachable",
+    ];
 
     #[allow(clippy::too_many_lines)] // One literal per sample.
     fn doctor_samples() -> Vec<DoctorMsg> {
@@ -1549,6 +1802,118 @@ mod tests {
                 uid: None,
             },
             DoctorMsg::PostureMissing,
+            DoctorMsg::PostureLine {
+                kind: Some("disposable".into()),
+                boundary: Some("container".into()),
+                separation: Some("full".into()),
+                egress: Some("cooperative".into()),
+            },
+            DoctorMsg::PostureLine {
+                kind: None,
+                boundary: Some("vm".into()),
+                separation: None,
+                egress: None,
+            },
+            DoctorMsg::PostureBasis {
+                signals: Some(vec![
+                    BasisSignal {
+                        id: "pid1_andromeda_init".into(),
+                        observed: "andromeda-init".into(),
+                        reliability: "high".into(),
+                    },
+                    BasisSignal {
+                        id: "dockerenv".into(),
+                        observed: "/.dockerenv".into(),
+                        reliability: "high".into(),
+                    },
+                    BasisSignal {
+                        id: "overlay_root".into(),
+                        observed: "overlay".into(),
+                        reliability: "medium".into(),
+                    },
+                ]),
+                overrides: Some(vec![]),
+            },
+            DoctorMsg::PostureBasis {
+                signals: Some(vec![BasisSignal {
+                    id: "host_channel_vsock".into(),
+                    observed: "host_channel.kind = vsock".into(),
+                    reliability: "high".into(),
+                }]),
+                overrides: Some(vec!["assume_boundary".into()]),
+            },
+            DoctorMsg::PostureBasis {
+                signals: Some(vec![]),
+                overrides: None,
+            },
+            DoctorMsg::PostureBasis {
+                signals: None,
+                overrides: Some(vec![]),
+            },
+            DoctorMsg::PostureSandbox {
+                backend: Some("linux-landlock".into()),
+                features: Some(vec![
+                    "uid_separation".into(),
+                    "landlock(abi 2)".into(),
+                    "seccomp".into(),
+                ]),
+            },
+            DoctorMsg::PostureSandbox {
+                backend: Some("none".into()),
+                features: Some(vec![]),
+            },
+            DoctorMsg::PostureSandbox {
+                backend: None,
+                features: None,
+            },
+            DoctorMsg::PostureLimits {
+                cpu_millis: Some(2000),
+                cpu_source: Some("cgroup_v2".into()),
+                memory_bytes: Some(6_442_450_944),
+                memory_source: Some("cgroup_v2".into()),
+                host_memory_bytes: Some(16_750_372_864),
+            },
+            DoctorMsg::PostureLimits {
+                cpu_millis: None,
+                cpu_source: None,
+                memory_bytes: Some(6_442_450_944),
+                memory_source: None,
+                host_memory_bytes: None,
+            },
+            DoctorMsg::PostureLimits {
+                cpu_millis: Some(2000),
+                cpu_source: Some("unknown".into()),
+                memory_bytes: None,
+                memory_source: Some("unknown".into()),
+                host_memory_bytes: None,
+            },
+            DoctorMsg::PosturePersonal {
+                mounts: Some(vec![]),
+                hidden: Some(true),
+            },
+            DoctorMsg::PosturePersonal {
+                mounts: Some(vec!["/home/alice".into(), "/mnt/host/Projects".into()]),
+                hidden: Some(false),
+            },
+            DoctorMsg::PosturePersonal {
+                mounts: Some(vec!["/mnt/host/Projects".into()]),
+                hidden: None,
+            },
+            DoctorMsg::PosturePersonal {
+                mounts: None,
+                hidden: Some(true),
+            },
+            DoctorMsg::PostureDegraded {
+                codes: Some(vec![
+                    "egress_not_enforced".into(),
+                    "cgroup_not_delegated".into(),
+                ]),
+            },
+            DoctorMsg::PostureDegraded {
+                codes: Some(vec![]),
+            },
+            DoctorMsg::PostureDegraded { codes: None },
+            DoctorMsg::PostureUnknown,
             DoctorMsg::Boundary {
                 boundary: "container".into(),
                 kind: "disposable".into(),
@@ -1755,7 +2120,7 @@ mod tests {
     #[test]
     fn every_doctor_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = doctor_samples().iter().map(doctor_variant).collect();
-        assert_eq!(sampled.len(), DOCTOR_VARIANTS, "{sampled:?}");
+        assert_eq!(sampled, name_set(DOCTOR_NAMES));
     }
 
     fn catalog(lang: Lang) -> String {
@@ -1784,14 +2149,26 @@ mod tests {
     #[test]
     fn every_exec_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = exec_samples().iter().map(exec_variant).collect();
-        assert_eq!(sampled.len(), EXEC_VARIANTS, "{sampled:?}");
+        assert_eq!(sampled, name_set(EXEC_NAMES));
+    }
+
+    /// A list of names as a set; a name listed twice is a mistake.
+    fn name_set(list: &'static [&'static str]) -> BTreeSet<&'static str> {
+        let set: BTreeSet<&str> = list.iter().copied().collect();
+        assert_eq!(set.len(), list.len(), "a name is listed twice");
+        set
+    }
+
+    #[test]
+    #[should_panic(expected = "a name is listed twice")]
+    fn a_name_listed_twice_is_caught() {
+        name_set(&["Stopped", "Refused", "Stopped"]);
     }
 
     #[test]
     fn every_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = samples().iter().map(variant).collect();
-        let all: BTreeSet<&str> = VARIANTS.into_iter().collect();
-        assert_eq!(sampled, all);
+        assert_eq!(sampled, name_set(VARIANTS));
     }
 
     /// The Chinese catalog is Chinese: every message has CJK text, apart

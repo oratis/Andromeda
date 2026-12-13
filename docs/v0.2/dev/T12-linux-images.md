@@ -363,12 +363,12 @@ exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.j
 | `/etc/fonts/conf.d/60-andromeda-cjk.conf`（仅 `gui`） | 0644 | T13 |
 | `/usr/share/doc/andromeda/LICENSE`、`third-party/**` | 0644 | §4.13 |
 | `/etc/ld.so.preload`（空） | 0644 | `os-cli` 阶段建账户的那一层。ld.so 为每个程序读它；apt 通道的只读锚点只绑定已存在的路径（T06 §4.4.3，T06-18），所以镜像自带一个空的，从第一次运行起就被绑定。2026-12-06 对同一基础镜像加 `cli.txt` 的包核对过：锚点（`/etc/apt`、`/etc/pam.d`、`/usr/sbin/policy-rc.d`）里没有符号链接，也没有硬链接 |
-| 各 shell 的补全文件 | 0644 | `andromeda completions bash|zsh|fish`（T10-19 之后） |
+| 各 shell 的补全文件 | 0644 | `andromeda completions bash|zsh|fish`（T10-19）：`/usr/share/bash-completion/completions/andromeda`、`/usr/share/zsh/vendor-completions/_andromeda`、`/usr/share/fish/vendor_completions.d/andromeda.fish`（Debian 的目录），由 `stage-andromeda.sh` 生成 |
 
 `/usr/lib/andromeda/**` 整体属于 Ring 0（T08 §4.2），Node 与 LISA 的升级只能换镜像，与 03 §2.5 一致。
 内置 Node 的全局配置 `/usr/lib/andromeda/node/etc/npmrc`（来自 `config/npmrc`）把全局前缀设为 `${HOME}/.npm-global`，
 所以 `agent` 的 `npm i -g` 落在 `${agent_home}/.npm-global`，不再去写只读的 `/usr/lib/andromeda/node`（#167 review：此前没有任何地方设置前缀，
-`npm i -g` 以 `EACCES` 失败）。agent 的用户级 npm、pip、cargo 安装都落在 `${agent_home}` 下（T06 §4.2 的 `package-install` 档位、§4.12.4 的 `PATH`）。
+`npm i -g` 以 `EACCES` 失败）。agent 的用户级 npm、pip、cargo 安装都落在 `${agent_home}` 下（T06 §4.2 的 `package-install` 档位、§4.12.4 的 `PATH`）。v0.2 的 `cli` 镜像只带 npm（随 Node）；pip 与 cargo 不在镜像里，用前先经一次 apt 变更装上 `python3-pip` 或 `cargo`，在那之前写了它们的变更在校验时以 `manager_unavailable` 拒绝（T08 §4.7 V11，协调方 2026-12-06）。
 Debian 的 `/etc/profile` 会为非 root 的登录 shell 重置 `PATH`，而复合命令以 `bash -lc` 运行（T11 §4.8.1）；
 `/etc/profile.d/andromeda-user-bin.sh`（来自 `config/andromeda-user-bin.sh`）把 `~/.local/bin`、`~/.npm-global/bin`、`~/.cargo/bin`
 按 T06 最小环境的顺序放回 `PATH` 前面。两者由 `test_linux_image.py` 检查：安装位置、前缀，以及以非 root 身份执行片段后的 `PATH` 与执行器的一致。
@@ -1025,8 +1025,10 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 
 运行期的配置是 `/etc/andromeda/andromedad.toml`（T04 §4.2）与 `gui` 的 `/etc/andromeda/desktop.toml`（T13），按 profile 与平台各一份；
 `andromedad.toml` 各份之间只有 `profile`、`[host_channel]` 与 `listen.viewer` 不同：`cli` 设 `viewer = ""`，不开只读 viewer socket。
-它是 0666、无认证的（00 §4.2），`agent` 在上面被当作 `viewer`，能读到在控制 socket 上作为 `tool` 被拒绝的审计、待确认事项、变更与用量（00 §2.3）；
-它唯一的使用者是 Console 面板，`cli` 镜像里没有。`gui` 保留它（T13），在 T04-13 的脱敏响应落地之前 viewer 读到的内容与操作员相同（T12-3 评审后）。
+它是 0666、无认证的（00 §4.2），`agent` 在上面被当作 `viewer`，能读到它作为 `tool` 在控制 socket 上被拒绝的东西：脱敏后的审计与待确认事项（00 §2.3）；
+它唯一的使用者是 Console 面板，`cli` 镜像里没有（T12-3 评审后）。
+v0.2.0 的 `andromedad` 本身也默认不开它（协调方决定，2026-12-06，T04 §4.2）：省略或为空都不开，`cli` 的 `viewer = ""` 只是写明；`gui` 要给 Console 面板用，须在自己那份里写上套接字路径（T13）。
+开着时 viewer 也只拿得到登记了脱敏器的行：`/v2/health`、`/v2/whoami`，审计按 F06 的白名单，待确认事项按 F04 §5.4；其余行对 viewer 一律 403（T04 §4.5）。
 
 ## 6. 测试计划
 
@@ -1162,7 +1164,6 @@ ANDROMEDA_VM_E2E_OK
 |---|---|---|
 | `/usr/bin/andromeda-init` | T04-7 | 没有该文件；不放占位程序 |
 | `andromeda lisa-shim` 子命令 | T11-9 | 七个垫片已装，调用时以用法错误退出（失败即拒绝，不会落到真实程序） |
-| `andromeda completions`（bash、zsh、fish） | T10-19 | 没有补全文件 |
 
 不在本批范围、也未装入的：`gui` 与 VM 目标（T12-9 起）。T12-6 装入了 `/usr/share/doc/andromeda/third-party/**`，并补上了 SBOM 的内容断言（§4.13 的现状）。
 T12-5 补上了 `tests/images/`（§6.2 的现状）。在 T04-7 落地之前，启动测试一直以 77（pending）退出。

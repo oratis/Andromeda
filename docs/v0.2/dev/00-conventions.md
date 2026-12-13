@@ -215,15 +215,21 @@ Android 单 UID，无法用对端凭据区分，改用按主体发放的令牌�
 | `127.0.0.1:5900` | RFB | 远程查看（仅 `gui` profile） | 默认开启密码认证，见 T13 | T13 |
 | vsock 端口 7790 | 握手后为 HTTP | 宿主通道（仅 macOS guest） | 握手核对宿主身份，之后识别为 `host` | T04 §4.10、T14 |
 
+`viewer.sock` 在 v0.2.0 **默认关闭**（协调方决定，2026-12-06：它是 0666、不认证的）：部署配置的 `[listen] viewer` 写上套接字路径才开，省略或为空都不开（T04 §4.2）。
+
 ### 4.3 端点注册表
 
 “主体”一栏是**允许调用的主体**；未列出的主体一律 403 `forbidden`。请求与响应体的定义在所属模块文档里。
+
+**`viewer` 的例外（v0.2.0，协调方决定，2026-12-06）**：一行列了 `viewer` 还不够，只有处理函数为 `viewer` 脱敏、并已登记脱敏器的行才对它提供服务，其余行对 `viewer` 一律 403 `forbidden`（T04 §4.5）。
+v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名单）、`/v2/approvals` 与 `/v2/approvals/{id}`（F04 §5.4）；
+下表其余列了 `viewer` 的行（变更、代际、harness、模型、用量、服务、事件）在登记脱敏器之前对它都是 403。§2.3 的 viewer 一栏同样以此为准。
 
 | 方法 | 路径 | 主体 | 作用 | 模块 |
 |---|---|---|---|---|
 | GET | `/v2/health` | 全部 | 存活、版本、是否处于紧急停止 | T04 |
 | GET | `/v2/whoami` | 全部 | 返回被识别成的主体 | T04 |
-| GET | `/v2/posture` | 全部 | 姿态报告 | T07 |
+| GET | `/v2/posture` | operator、host、harness、tool、kernel | 姿态报告 | T07 |
 | POST | `/v2/sessions` | harness | 创建会话并签发信封；按 `client_ref` 幂等 | T04 / T03 |
 | GET | `/v2/sessions` | operator、host | 列出会话 | T03 |
 | POST | `/v2/sessions/claim` | harness | 按工具入参摘要或 argv 认领一次调用（钩子与垫片拿不到调用 ID 时用） | T11 / T03 |
@@ -238,9 +244,9 @@ Android 单 UID，无法用对端凭据区分，改用按主体发放的令牌�
 | GET | `/v2/approvals/{id}` | 同上 | 详情，含参数摘要与差异；支持 `wait_seconds` | F04 / T04 |
 | POST | `/v2/approvals/{id}/decide` | operator、host | 批准或拒绝，须回传摘要（调用：T02 §4.12 的 `approval_digest`；变更：T08 §4.5 的变更摘要） | F04 / T04 |
 | POST | `/v2/approvals/{id}/cancel` | harness（仅自己会话）、operator、host | 撤销尚未决定的事项（例如等待它的钩子已超时） | F04 |
-| POST | `/v2/approvals/{id}/signed-decide` | operator、host、harness（仅自己会话） | 提交已登记设备签名的决定；凭据是签名，调用方只是信使（M5） | F04 |
-| GET、POST | `/v2/approvers` | operator、host | 列出、登记审批设备（M5） | F04 |
-| POST | `/v2/approvers/{id}/revoke` | operator、host | 吊销审批设备（M5） | F04 |
+| POST | `/v2/approvals/{id}/signed-decide` | operator、host、harness（仅自己会话） | 提交已登记设备签名的决定；凭据是签名，调用方只是信使（推迟到 v0.4，F04 §10 第 5 条） | F04 |
+| GET、POST | `/v2/approvers` | operator、host | 列出、登记审批设备（推迟到 v0.4，F04 §10 第 5 条） | F04 |
+| POST | `/v2/approvers/{id}/revoke` | operator、host | 吊销审批设备（推迟到 v0.4，F04 §10 第 5 条） | F04 |
 | POST | `/v2/changes` | harness、operator | 提出变更 | T08 |
 | GET | `/v2/changes`、`/v2/changes/{id}` | harness、operator、host、viewer | 查询变更 | T08 |
 | POST | `/v2/changes/{id}/preview` | harness、operator | 预览差异与校验结果 | T08 |
@@ -270,7 +276,8 @@ Android 单 UID，无法用对端凭据区分，改用按主体发放的令牌�
 补充约定：
 
 - 长轮询参数 `wait_seconds` 上限 25（守护进程单连接读超时为 30 秒）。
-- `GET /v2/posture` 的 `report` 字段（原始探测细节）只返回给 operator 与 host。
+- `GET /v2/posture` 的 `report` 字段（原始探测细节）只返回给 operator 与 host。viewer 暂不能读 `/v2/posture`（403）：
+  viewer 监听口不认证，按协调方对 viewer 的决定，没有脱敏器（#300）就不给它端点；精简视图里也有挂载点与边界信号的观测值（#313 评审）。
 - 状态卷的导出与导入只能离线进行（`andromeda state export|import`，需要 root），没有对应端点（T10、F07）。
 
 模型网关在 `127.0.0.1:7780` 上的路径（`/anthropic/…`、`/openai/…`、`/gemini/…`、`/compat/<provider>/…`，
@@ -305,6 +312,7 @@ Android 单 UID，无法用对端凭据区分，改用按主体发放的令牌�
 | 429 | `limit_exceeded` | 数量上限（会话数、待定事项数等），与预算无关（T03） |
 | 503 | `stopped` | 处于紧急停止状态 |
 | 503 | `sandbox_unavailable` | 没有可用的沙箱后端且不允许降级 |
+| 503 | `apply_unavailable` | 已批准的变更暂时无法生效：生效组件未接线或内核部件未就绪；变更保持 `approved`，可稍后重试（T08）。`details.reason` 为 `not_wired` 或 `components_not_ready` |
 | 503 | `storage_unavailable` | 状态卷不可写（例如磁盘满），拒绝一切会产生审计的操作（T03、T04 §4.12） |
 | 500 | `internal_error` | 内部错误 |
 

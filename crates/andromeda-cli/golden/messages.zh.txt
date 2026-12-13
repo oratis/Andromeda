@@ -8,6 +8,10 @@
 [Refused] andromedad 拒绝了来自智能体自己的桌面或终端的请求：操作员的决定必须来自另一个终端、SSH 会话、容器 exec 或宿主应用。依据：pty /dev/pts/3 belongs to uid 1000。
 [Refused] andromedad 拒绝了这个请求（原因：quota）。
 [Refused] andromedad 拒绝了来自智能体自己的桌面或终端的请求：操作员的决定必须来自另一个终端、SSH 会话、容器 exec 或宿主应用。
+[ApplyUnavailable] 这个版本的 andromedad 还不能应用变更：变更保持已批准。在装上能应用变更的版本之前，再次应用也没有用。
+[ApplyUnavailable] 内核的部件还没有就绪：变更保持已批准。稍后再应用一次；参见 `andromeda doctor`。
+[ApplyUnavailable] 已批准的变更暂时无法生效（原因：something_else），变更保持已批准。
+[ApplyUnavailable] 已批准的变更暂时无法生效，变更保持已批准。
 [NeedsOperatorOther] host_app 主体（uid=1000(ada)）不能使用本命令。请以操作员身份运行。
 [Ring0Immutable] 这项变更触及信任内核本身，不能走变更流水线；它只随版本发布更新。
 [Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起，由 operator 触发）。恢复：`andromeda resume`
@@ -70,6 +74,7 @@
 [Code budget_exhausted] 预算已用尽：参见 `andromeda usage`。
 [Code limit_exceeded] 达到了数量上限（会话数、待定事项数等）：先结束或关闭一些。
 [Code sandbox_unavailable] 没有可用的沙箱后端，且不允许降级：参见 `andromeda doctor`。
+[Code apply_unavailable] 已批准的变更暂时无法生效，变更保持已批准。
 [Code storage_unavailable] 状态卷不可写（磁盘满？），所有需要审计的操作都无法进行：腾出空间后参见 `andromeda doctor`。
 [Code internal_error] andromedad 内部出错：查看它的日志，或运行 `andromeda doctor`。
 [Keys::OnCommandLine] 不接受在命令行里给出 key：它会留在 shell 历史和进程列表里。去掉这个参数后按提示输入，或使用 --stdin / --from-file。建议清理这条 shell 历史。
@@ -105,6 +110,14 @@
 [Keys::ProbePassed] 正在探测 anthropic … 通过（HTTP 200，212 ms）
 [Keys::ProbePassed] 正在探测 anthropic … 通过
 [Keys::ProbeUnavailable] andromedad 还不能探测服务商：anthropic 的 key 已保存，但没有验证。
+[Keys::KeyWorks] anthropic ✔ 通过（HTTP 200，201 ms）· claude-sonnet-4-5 在模型列表中
+[Keys::KeyWorks] openrouter ✘ key 可用（HTTP 200，388 ms），但路由使用的 vendor/retired-model 不在服务商的模型列表中。运行 `andromeda setup` 换一个模型。
+[Keys::KeyWorks] deepseek ✔ 通过
+[Keys::NothingToTest] 没有已录入 key 的服务商。先运行 `andromeda keys add <服务商>`。
+[Keys::TestUnavailable] andromedad 还不能探测服务商，没有测试任何 key。
+[Keys::TestFailed] 2 个服务商中有 1 个未通过。
+[Keys::ProbeRefused] openrouter ✘ andromedad 拒绝了探测：andromedad failed: internal_error
+[Keys::NotEnabled] local – 未启用，没有测试它的 key
 [Keys::Header] 名称	服务商	录入时间	最近探测
 [Keys::CellPassed] 通过
 [Keys::CellFailed] 失败：HTTP 401
@@ -192,6 +205,26 @@
 [Doctor::Identity] 主体 operator（uid 1001）
 [Doctor::Identity] 主体 harness：operator 能看到本报告的更多内容
 [Doctor::PostureMissing] andromedad 的应答里没有姿态：无法为隔离作任何担保
+[Doctor::PostureLine] 姿态       disposable · 边界 container · 主体分离 full · 出网控制 cooperative
+[Doctor::PostureLine] 姿态       未知 · 边界 vm · 主体分离 未知 · 出网控制 未知
+[Doctor::PostureBasis] 边界依据   PID 1 为 andromeda-init（高）· /.dockerenv（高）· overlay 根（中）
+[Doctor::PostureBasis] 边界依据   宿主通道 vsock（高，部署配置声明）；覆盖：assume_boundary
+[Doctor::PostureBasis] 边界依据   没有信号；覆盖未知
+[Doctor::PostureBasis] 边界依据   信号未知
+[Doctor::PostureSandbox] 沙箱       linux-landlock：uid_separation、landlock(abi 2)、seccomp
+[Doctor::PostureSandbox] 沙箱       none：无
+[Doctor::PostureSandbox] 沙箱       未知：未知
+[Doctor::PostureLimits] 限额       CPU 2000m（cgroup v2）· 内存 6.0 GiB（cgroup v2；宿主 MemTotal 15.6 GiB）
+[Doctor::PostureLimits] 限额       CPU 未知 · 内存 6.0 GiB
+[Doctor::PostureLimits] 限额       CPU 2000m（来源未知）· 内存未知（来源未知）
+[Doctor::PosturePersonal] 个人数据   无
+[Doctor::PosturePersonal] 个人数据   /home/alice、/mnt/host/Projects（未对工具隐藏）
+[Doctor::PosturePersonal] 个人数据   /mnt/host/Projects（是否已对工具隐藏未知）
+[Doctor::PosturePersonal] 个人数据   未知
+[Doctor::PostureDegraded] 降级       egress_not_enforced、cgroup_not_delegated
+[Doctor::PostureDegraded] 降级       无
+[Doctor::PostureDegraded] 降级       未知
+[Doctor::PostureUnknown] 姿态       未知（见下面的检查）
 [Doctor::Boundary] disposable · 边界 container
 [Doctor::Boundary] personal · 边界 none：没有机器边界，命令执行会被拒绝
 [Doctor::Separation] 主体分离（full）

@@ -4,7 +4,7 @@
 //! never part of a generation, and a conversation cannot change it. Every
 //! table rejects unknown keys. Sections owned by other modules are carried as
 //! raw tables and validated by their owners when they are wired in (T05 for
-//! `[secrets]` and `[gateway]`, T06 for `[executor]`).
+//! `[secrets]`, at step 10, and `[gateway]`, here; T06 for `[executor]`).
 
 use std::fs::File;
 use std::io::Read as _;
@@ -101,8 +101,10 @@ section!(
 );
 
 section!(
-    /// Listeners. Absent sockets take the layout's path; an empty `viewer` or
-    /// `legacy_tasks_tcp` switches that listener off.
+    /// Listeners. An absent `control` takes the layout's path. The
+    /// read-only `viewer` listener is off unless `viewer` names its socket
+    /// (v0.2.0, coordinator 2026-12-06: it is 0666 and unauthenticated); an
+    /// empty `viewer` or `legacy_tasks_tcp` is off too.
     Listen {
         control: Option<PathBuf> = None,
         viewer: Option<String> = None,
@@ -502,12 +504,12 @@ impl DeploymentConfig {
             .unwrap_or_else(|| paths.control_socket())
     }
 
-    /// Read-only viewer socket; `None` when switched off with an empty string.
+    /// Read-only viewer socket: off (`None`) unless `listen.viewer` names
+    /// it (v0.2.0, coordinator 2026-12-06).
     #[must_use]
-    pub fn viewer_socket(&self, paths: &Paths) -> Option<PathBuf> {
+    pub fn viewer_socket(&self, _paths: &Paths) -> Option<PathBuf> {
         match self.listen.viewer.as_deref() {
-            None => Some(paths.viewer_socket()),
-            Some("") => None,
+            None | Some("") => None,
             Some(path) => Some(PathBuf::from(path)),
         }
     }
@@ -543,6 +545,20 @@ impl DeploymentConfig {
         loopback("listen.gateway", &self.listen.gateway)
     }
 
+    /// `[gateway]` (T05 §4.6), checked: unknown keys, zero limits, a body
+    /// larger than the body memory, inconsistent timeouts.
+    ///
+    /// # Errors
+    /// The first violated rule, naming the key. Never after
+    /// [`DeploymentConfig::validate`] has succeeded.
+    pub fn gateway_settings(&self) -> Result<andromeda_gateway::GatewayConfig, String> {
+        let settings: andromeda_gateway::GatewayConfig = toml::Value::Table(self.gateway.clone())
+            .try_into()
+            .map_err(|e: toml::de::Error| format!("[gateway]: {}", e.message().trim()))?;
+        settings.validate().map_err(|e| format!("[gateway]: {e}"))?;
+        Ok(settings)
+    }
+
     /// The v0.1 TCP task listener, off unless explicitly configured.
     ///
     /// # Errors
@@ -570,6 +586,7 @@ impl DeploymentConfig {
         let paths = Paths::resolve(layout, &self.paths_config()).map_err(|e| e.to_string())?;
 
         self.validate_listeners(&paths)?;
+        self.gateway_settings()?;
         self.validate_posture()?;
         self.validate_numbers()?;
         self.validate_retention()?;
