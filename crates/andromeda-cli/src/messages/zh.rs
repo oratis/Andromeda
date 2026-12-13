@@ -4,8 +4,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg, RescueMsg,
-    RescueTarget, Step, Who,
+    ApprovalsMsg, AuditMsg, BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership,
+    Msg, OpsMsg, RescueMsg, RescueTarget, Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -251,6 +251,8 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
         Msg::Keys(message) => keys(message),
         Msg::Ops(message) => ops(message),
+        Msg::Approvals(message) => approvals(message),
+        Msg::Audit(message) => audit(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
         Msg::Rescue(message) => rescue(message),
@@ -704,6 +706,152 @@ fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
     }
 }
 
+fn seq_text(seq: Option<u64>) -> String {
+    seq.map(|seq| format!("审计序号 {seq}。"))
+        .unwrap_or_default()
+}
+
+// 每条消息一个分支。
+#[allow(clippy::too_many_lines)]
+fn approvals(message: &ApprovalsMsg) -> String {
+    match message {
+        ApprovalsMsg::BadId => "需要待确认事项的 ID，或至少它的前 8 个字符。".to_owned(),
+        ApprovalsMsg::NoSuchItem => "最近 200 个待确认事项里没有以此开头的 ID。".to_owned(),
+        ApprovalsMsg::Ambiguous { count } => format!("有 {count} 个事项以此开头；请多给几位。"),
+        ApprovalsMsg::NoneListed { state } => format!("没有待确认事项（{state}）。"),
+        ApprovalsMsg::ListHeader => "ID\t种类\t风险\t污点\t剩余\t会话\t摘要".to_owned(),
+        ApprovalsMsg::Yes => "是".to_owned(),
+        ApprovalsMsg::No => "否".to_owned(),
+        ApprovalsMsg::ListFooter { pending } => {
+            format!("{pending} 项待确认。详情：andromeda approvals show <ID>")
+        }
+        ApprovalsMsg::WatchHeader { at } => format!("— 更新于 {at} —"),
+        ApprovalsMsg::Title { id, state, left } => match left {
+            Some(left) => format!("待确认事项 {id}  状态 {state} · 剩余 {left}"),
+            None => format!("待确认事项 {id}  状态 {state}"),
+        },
+        ApprovalsMsg::Facts {
+            kind,
+            risk,
+            session,
+            origin,
+            generation,
+        } => {
+            let mut text = format!("种类 {kind} · 风险 {risk}");
+            if let Some(session) = session {
+                let _ = write!(text, " · 会话 {session}");
+                if let Some(origin) = origin {
+                    let _ = write!(text, "（{origin}）");
+                }
+            }
+            if let Some(generation) = generation {
+                let _ = write!(text, " · 代际 {generation}");
+            }
+            text
+        }
+        ApprovalsMsg::Tainted { sources, dropped } => {
+            let mut text = "污点：该会话读入过不可信内容".to_owned();
+            if sources.is_empty() && *dropped == 0 {
+                text.push_str("（来源未报告）");
+            } else if !sources.is_empty() {
+                let _ = write!(text, " —— {}", sources.join("；"));
+            }
+            if *dropped > 0 {
+                let _ = write!(text, "（另有 {dropped} 个来源未列出）");
+            }
+            text
+        }
+        ApprovalsMsg::Untrusted { text } => format!("harness 自述（不可信）  {text}"),
+        ApprovalsMsg::OperationsTitle => "变更涉及的文件：".to_owned(),
+        ApprovalsMsg::ActionsTitle => "内核解析出的动作：".to_owned(),
+        ApprovalsMsg::Reasons { reasons } => format!("需要确认的原因  {}", reasons.join("；")),
+        ApprovalsMsg::Tool { name } => format!("工具            {name}"),
+        ApprovalsMsg::SessionGrants { grants } => {
+            format!("选 --scope session 时本会话内还将允许  {}", grants.join("；"))
+        }
+        ApprovalsMsg::ConfirmsForSession => {
+            "批准同时为本会话确认下列各项（之后同样的调用不再询问）：".to_owned()
+        }
+        ApprovalsMsg::ConfirmsForSessionKey { key } => format!("  - {key}"),
+        ApprovalsMsg::ConfirmsForSessionUnknown => {
+            "批准是否还为本会话确认了别的：未知（andromedad 没有说）".to_owned()
+        }
+        ApprovalsMsg::Binds { text } => format!("摘要还绑定了    {text}"),
+        ApprovalsMsg::Scopes { scopes } => format!("可选范围        {}", scopes.join(" | ")),
+        ApprovalsMsg::Digest { short } => format!("摘要            sha256 {short}"),
+        ApprovalsMsg::AskStats {
+            asked,
+            denied,
+            minutes,
+        } => format!("本会话最近 {minutes} 分钟内被询问 {asked} 次，拒绝 {denied} 次。"),
+        ApprovalsMsg::NotPending { state } => {
+            format!("该事项已不是待确认状态（现在是 {state}）；没有发出任何决定。")
+        }
+        ApprovalsMsg::NotThisDigest => "给出的摘要不是该事项的；没有发出任何决定。".to_owned(),
+        ApprovalsMsg::DigestDiffers => {
+            "该事项的摘要与本 CLI 按其动作算出的不符；没有发出任何决定。请报告此问题。".to_owned()
+        }
+        ApprovalsMsg::CannotVerify => {
+            "本 CLI 还不能核对变更的摘要，所以不批准变更；请在 console 里批准。拒绝可以在这里做。"
+                .to_owned()
+        }
+        ApprovalsMsg::Approved { scope, seq } => format!("已批准（{scope}）。{}", seq_text(*seq)),
+        ApprovalsMsg::Denied { seq } => format!("已拒绝。{}", seq_text(*seq)),
+        ApprovalsMsg::Replaced => {
+            "该事项在显示之后变了（andromedad 记的摘要不同）；请重新查看。".to_owned()
+        }
+        ApprovalsMsg::AgentSurface { evidence } => format!(
+            "andromedad 拒绝了：这个终端属于 agent 的桌面（{evidence}）。请在操作员自己的终端里决定。"
+        ),
+        ApprovalsMsg::AgentSurfaceNoNewPrivs { evidence } => format!(
+            "andromedad 拒绝了：当前 shell 带着 no_new_privs，与 agent 起的每个进程一样，所以不接受从这里\
+             做出的决定（{evidence}）。常见原因：容器以 --security-opt no-new-privileges 启动（docker \
+             exec 进来的 shell 会继承），或终端是从带 NoNewPrivileges= 的 systemd 单元里起的。请换一个\
+             不带它的 shell 来批准。"
+        ),
+        ApprovalsMsg::NeedsDigest => "没有终端时，approve 与 deny 必须给出完整 ID 与 --digest\
+                                      （`andromeda approvals show --json <ID>` 里都有）；--yes 不能代替。"
+            .to_owned(),
+        ApprovalsMsg::HarnessContext => "设置了 ANDROMEDA_SESSION 的环境里不运行 approve：那是 \
+                                         harness 的上下文，andromedad 同样会拒绝。请在操作员的终端里批准。"
+            .to_owned(),
+        ApprovalsMsg::ScopeNotOffered { offered } => {
+            format!("没有提供这个范围；该事项提供：{}。", offered.join("、"))
+        }
+        ApprovalsMsg::CodePrompt { code, tainted } => format!(
+            "{}输入确认码 {code} 批准，直接回车取消: ",
+            if *tainted {
+                "该会话读入过不可信内容。"
+            } else {
+                ""
+            }
+        ),
+        ApprovalsMsg::Cancelled => "没有做出任何决定。".to_owned(),
+        ApprovalsMsg::ReasonTooLong => "原因超过 500 个字符。".to_owned(),
+        ApprovalsMsg::DenyPrompt => "按回车拒绝，Ctrl-D 取消: ".to_owned(),
+    }
+}
+
+fn audit(message: &AuditMsg) -> String {
+    match message {
+        AuditMsg::NoRecords => "没有匹配的审计记录".to_owned(),
+        AuditMsg::More {
+            after_seq: Some(seq),
+            ..
+        } => format!("可能还有匹配的记录；保持同样的过滤条件，用 --after-seq {seq} 继续"),
+        AuditMsg::More {
+            before_seq: Some(seq),
+            ..
+        } => format!("可能还有更早的匹配记录；保持同样的过滤条件，用 --before-seq {seq} 继续"),
+        AuditMsg::More { .. } => {
+            "可能还有匹配的记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页"
+                .to_owned()
+        }
+        AuditMsg::ScanLimitHit => "andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录".to_owned(),
+        AuditMsg::Reconnecting { seconds } => format!("andromedad 没有应答；{seconds} 秒后重试"),
+    }
+}
+
 // 每条消息一个分支。
 #[allow(clippy::too_many_lines)]
 fn doctor(message: &DoctorMsg) -> String {
@@ -1030,6 +1178,16 @@ fn doctor(message: &DoctorMsg) -> String {
         DoctorMsg::ProcReadable => "/proc 能看到其他进程".to_owned(),
         DoctorMsg::ProcHidden => "/proc 以 hidepid 挂载，无法核对批准来自哪里".to_owned(),
         DoctorMsg::NoProc => "这里没有 /proc".to_owned(),
+        DoctorMsg::NoNewPrivsClear => "当前 shell 没有 no_new_privs".to_owned(),
+        DoctorMsg::NoNewPrivsSet => "当前 shell 带着 no_new_privs，与 agent 的进程一样：andromedad \
+                                     会拒绝从这里做出的每个批准决定（失败关闭）。常见原因：容器以 \
+                                     --security-opt no-new-privileges 启动（docker exec 进来的 shell \
+                                     会继承），或终端是从带 NoNewPrivileges= 的 systemd 单元里起的。\
+                                     请换一个不带它的 shell 来批准"
+            .to_owned(),
+        DoctorMsg::NoNewPrivsUnknown => "读不到当前 shell 或其某个上级进程的 NoNewPrivs：andromedad 会拒绝\
+                                         从这里做出的每个批准决定"
+            .to_owned(),
         DoctorMsg::TerminalPrivate => "当前终端的属组不可写".to_owned(),
         DoctorMsg::TerminalGroupWritable => "其他用户可以写入当前终端：运行 `mesg n`".to_owned(),
         DoctorMsg::NoTerminal => "不是在终端里运行".to_owned(),

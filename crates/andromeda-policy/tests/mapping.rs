@@ -89,6 +89,7 @@ fn issued(
             posture,
             parent: None,
             model_routes: &routes,
+            replaces: None,
             now: now(),
         },
     )

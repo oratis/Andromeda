@@ -681,8 +681,10 @@ ok STATELESS
 
 # --- 8. LISA version (the setuid and secret scans are their own scripts) ---------------------
 lock="$(toml_value "${root}/integrations/lisa/lisa.lock.toml" lisa version)"
-package="$(in_container cat /usr/lib/andromeda/lisa/current/package.json)" \
-    || fail "cannot read /usr/lib/andromeda/lisa/current/package.json"
+# Where andromedad's preflight reads it (launch.rs `lisa_package`): runtime/
+# installed by npm ci (T11 §4.2.1).
+package="$(in_container cat /usr/lib/andromeda/lisa/node_modules/@oratis/lisa/package.json)" \
+    || fail "cannot read /usr/lib/andromeda/lisa/node_modules/@oratis/lisa/package.json"
 installed="$("${PYTHON}" -c 'import json, sys; print(json.loads(sys.argv[1])["version"])' "${package}")"
 [[ "${installed}" == "${lock}" ]] || fail "LISA ${installed} is installed; lisa.lock.toml pins ${lock}"
 ok LISA_VERSION "version=${installed}"
