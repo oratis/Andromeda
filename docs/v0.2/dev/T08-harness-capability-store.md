@@ -209,7 +209,8 @@ global = true
 
 **何时生效、何时拒绝（协调方，2026-12-06；依据 owner 于 2026-12-05 批准的 T06 §4.4.3）**：
 - **apt**：root 软件包通道能运行时（T06 的 `privileged_executor()`：通道可用，且 mode 为 `on`，或 mode 为 `auto` 且姿态为 disposable）随变更执行；通道关着或不可用时**接受，推迟到下次启动**（容器里由 `andromeda-init`、VM 上由一次性的 systemd 单元安装 `[[apt]]`），审批详情写明“下次启动时生效”。跨过 apt 新增的 `rollback_to` 同样推迟，不拒绝。
-- **npm、pip、cargo**：照 T06 走 `package-install` 档位。只有运行中的镜像里没有该管理器的程序时，V11 才拒绝（`manager_unavailable`），这是镜像事实，不是策略。v0.2 的 `cli` 镜像只带 npm；要用 pip 或 cargo，先用一次 apt 变更装上 `python3-pip` 或 `cargo`（T12）。
+- **npm、pip、cargo**：照 T06 走 `package-install` 档位。运行中的镜像里没有该管理器的程序时，V11 拒绝（`manager_unavailable`），这是镜像事实，不是策略。v0.2 的 `cli` 镜像只带 npm；要用 pip 或 cargo，先用一次 apt 变更装上 `python3-pip` 或 `cargo`（T12）。
+  **安装还需要出网代理**（协调方 2026-12-13，#380 review）：安装要经 T06-11 的出网代理取得白名单网络。代理没有运行时（本构建 `ExecConfig.egress` 为 `None`），V11 在提议时就拒绝安装（`manager_unavailable`，"npm installs need the egress proxy, which this build doesn't run yet"），不让人批准一个注定在包步骤里失败的变更；删除离线运行，照常接受。这个事实只有一处：`andromedad` 的 `executor::egress_proxy()`，包步骤（`ExecPackages`）和 V11（`KernelChecks`）都读它，代理接上时两边一起放开。
 - **`pkg`、`other`**：本平台没有通道，拒绝（`manager_unavailable`）。
 
 #### 现状（T08-2）
@@ -543,7 +544,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
 | V8 | 可执行内容检测：模式 0755、以 `#!` 开头、工具入口、服务的命令、带 `command` 动作的界面项、HTML 面板、插件与 MCP 服务器配置 | 不失败，置 `executable` |
 | V9 | 出网检测：服务商上游主机、通道、工具的 `requires.network`、HTTP 类 MCP 服务器，与当前代际比对出新增项 | 不失败，填 `adds_egress` |
 | V10 | 密钥引用检测：与当前代际比对出新增项 | 不失败，填 `adds_secret_refs` |
-| V11 | 软件包差异；镜像里没有的管理器；apt 通道执行不了的写法 | 填 `packages`；没有该管理器时 `manager_unavailable`；apt 带版本号、名字不合 Debian 规则、一次超过 256 个名字时 `manifest_invalid`；apt 推迟到下次启动时给 `package_next_start` 警告；要卸的 apt 包不是 Andromeda 装的不是失败：只去掉清单里的这一行，包留在系统上（#225 re-review） |
+| V11 | 软件包差异；镜像里没有的管理器；apt 通道执行不了的写法 | 填 `packages`；没有该管理器时 `manager_unavailable`；出网代理没有运行时，npm、pip、cargo 的安装（不含删除）也是 `manager_unavailable`；apt 带版本号、名字不合 Debian 规则、一次超过 256 个名字时 `manifest_invalid`；apt 推迟到下次启动时给 `package_next_start` 警告；要卸的 apt 包不是 Andromeda 装的不是失败：只去掉清单里的这一行，包留在系统上（#225 re-review） |
 | V12 | Ring 1 的方向：调用 T02 的比较器，对每个受影响的规则给出收紧、放宽或中性 | 不失败，填 `direction` |
 
 归类结果组成 `Action::HarnessChange`，连同会话的信封（含污点状态）交给 T02 判定。
@@ -625,7 +626,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   - `services: ServiceManifests`：默认 `AfterOrder`，只做 V5、V6 点名的部分：`schema = 1`，名称等于文件名且不是保留名，`account = "tool"`，`after` 只指向本代际的服务或 `lisa`，不成环。#197 合入后换成 `ServiceManifest::parse` 加 `start_order`。
   - **andromedad 的实现（T08-7 第二部分 a，`change_routes::KernelChecks`）**：密钥为 T05 的实时密钥库；模型为 `compile_models`（出厂服务商文件）、`upstream_hosts`（取源站的主机）、服务商的密钥名与 `models_direction`；
     策略为 `RuleSet::compile`（出厂规则与路径变量）与 `rules_direction`，两边任一编译不过按放宽；档位为出厂档位里除 `package-install`、`service-lisa` 之外的；服务为 `ServiceManifest::parse` 加 `start_order`（连同内置 `lisa`，可以排在它之后）；
-    通道为 `ChannelUrls`；软件包为 `ImagePackageManagers::probe`，apt 通道在 T06 的 `privileged_executor()` 接进来之前按关闭算（apt 下次启动生效，V11 的警告随之）；`pricing_enabled` 取出厂价格表。
+    通道为 `ChannelUrls`；软件包为 `ImagePackageManagers::probe`：apt 通道取 T06 的 `privileged_executor()` 且出网代理在运行（否则 apt 下次启动生效，V11 的警告随之），npm、pip、cargo 的安装取出网代理在运行（`executor::egress_proxy()`，与包步骤同一事实）；`pricing_enabled` 取出厂价格表。
   - `channels: ChannelHosts`：默认 `ChannelUrls`，取通道配置里每个 URL 的主机；没有 URL 的通道拒绝，因为新增通道必须记入 `adds_egress`，而 T02 对没有任何标记的 Ring 2 变更直接放行。T11 给出通道表后替换。
   - `pricing_enabled`：成本预算的警告用。
 - **留给后续**：

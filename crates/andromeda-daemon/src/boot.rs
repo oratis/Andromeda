@@ -567,8 +567,7 @@ async fn boot_locked(
             Arc::clone(service),
             paths.clone(),
             Arc::clone(&context),
-            // No egress proxy runs in this build (T06-11).
-            false,
+            crate::executor::egress_proxy(),
         ))
     });
     // An interrupted apply's packages, which step 8 could not undo
@@ -599,6 +598,10 @@ async fn boot_locked(
             context: &context,
             secrets: &secrets,
             pricing: models.providers().pricing().enabled,
+            package_channels: crate::change_routes::PackageChannels {
+                privileged_executor: exec.as_ref().is_some_and(|s| s.privileged_executor()),
+                egress_proxy: crate::executor::egress_proxy(),
+            },
             applier: &applier,
             // Step 8's per-change outcomes (#345): what a crash left in
             // `applying` settled; `Unknown` is dropped.
@@ -895,6 +898,9 @@ struct ChangesStart<'a> {
     context: &'a Arc<crate::kernel::BootContext>,
     secrets: &'a Arc<andromeda_gateway::SecretStore>,
     pricing: bool,
+    /// What V11 says about package managers: the same facts the package
+    /// step reads (#380 review).
+    package_channels: crate::change_routes::PackageChannels,
     applier: &'a crate::change_routes::ApplierSlot,
     /// Step 8's per-change outcomes (#345), settled before the first sync.
     recovered: Vec<(andromeda_core::ChangeId, crate::changes::Recovered)>,
@@ -949,8 +955,13 @@ impl ChangesStart<'_> {
         if let Err(e) = service.sync(now).await {
             tracing::warn!(error = %e, "changes could not follow the approval broker at start");
         }
-        let checks =
-            KernelChecks::of(self.paths, Arc::clone(self.secrets), self.pricing).map_err(fail)?;
+        let checks = KernelChecks::of(
+            self.paths,
+            Arc::clone(self.secrets),
+            self.pricing,
+            self.package_channels,
+        )
+        .map_err(fail)?;
         Ok(ChangesState {
             service,
             sessions: self.sessions.clone(),

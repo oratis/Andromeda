@@ -209,6 +209,33 @@ async fn services_are_checked_as_the_supervisor_reads_them() {
     k.booted.stop("test").await;
 }
 
+/// While no egress proxy runs (`executor::egress_proxy`, the one fact the
+/// package step reads too), an npm install is refused at proposal
+/// (`manager_unavailable`), never approved only to fail in the package
+/// step (#380 review; coordinator 2026-12-13). Tripwire: wiring the proxy
+/// fails the first assertion; this test then flips to accepted (V11's own
+/// tests cover both states).
+#[tokio::test]
+async fn an_online_install_is_refused_at_proposal_while_no_proxy_runs() {
+    let k = kernel!();
+    assert!(
+        !andromeda_daemon::executor::egress_proxy(),
+        "the egress proxy runs: npm, pip and cargo installs open; flip this test"
+    );
+    let npm = "schema = 1\n[[npm]]\nname = \"left-pad\"\nversion = \"1.3.0\"\n";
+    let (status, body) = k
+        .submit(k.operator(), &k.body(None, &[put("packages.toml", npm)]))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["change"]["state"], "rejected", "{body}");
+    let findings = body["change"]["validation"]["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| f["code"] == "manager_unavailable"),
+        "{body}"
+    );
+    k.booted.stop("test").await;
+}
+
 /// T08 §4.5: the harness names one of its own open sessions. Another ID
 /// (unknown), a closed session, or none is refused before anything is
 /// staged or recorded; an operator names none.

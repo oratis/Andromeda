@@ -300,6 +300,21 @@ pub fn kill_on_new_mounts(
     })
 }
 
+/// The executor's egress proxy (T06-11, `ExecConfig.egress`): none in this
+/// build. The one place that says so: [`egress_proxy`] is read by the
+/// package step (`ExecPackages`) and by V11 (`KernelChecks`), so npm, pip
+/// and cargo installs are refused at proposal while it is `None`, and both
+/// open together when it is set (#380 review).
+fn egress() -> Option<andromeda_executor::service::EgressConfig> {
+    None
+}
+
+/// Whether the executor runs with the egress proxy ([`egress`]).
+#[must_use]
+pub fn egress_proxy() -> bool {
+    egress().is_some()
+}
+
 /// What the executor service is made of at startup.
 pub struct Parts<'a> {
     pub paths: &'a andromeda_core::Paths,
@@ -350,7 +365,7 @@ pub async fn open(parts: Parts<'_>) -> Result<ExecService, String> {
         // T06 §10 #6: the tool account's HOME, kept with the workspace.
         tool_home: paths.workspace().join(".home"),
         kernel_uid: parts.accounts.kernel,
-        egress: None,
+        egress: egress(),
     };
     let profiles = ProfileSet::from_texts(
         profile::builtin::FACTORY,
