@@ -6,6 +6,10 @@ on:
         description: Measure the standalone release daemon after the LISA run
         type: boolean
         default: true
+      benchmarks:
+        description: Run the T02 and T03 benchmarks (T03-13) instead of the footprint
+        type: boolean
+        default: false
   pull_request:
     paths:
       - '.github/workflows/m0-footprint.yml'
@@ -21,6 +25,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   measure:
+    if: github.event_name == 'pull_request' || !inputs.benchmarks
     strategy:
       fail-fast: false
       matrix:
@@ -65,4 +70,30 @@ jobs:
             measure-${{ matrix.arch }}.json
             daemon-${{ matrix.arch }}.json
             combined-${{ matrix.arch }}.json
+          if-no-files-found: error
+  # T03-13 and T02 §4.14: the runtime and policy benchmarks under the same
+  # 2 CPU / 6 GiB limits ([limits] in tests/footprint/budgets.toml), on the
+  # runner's volume. Dispatch only.
+  bench:
+    if: github.event_name == 'workflow_dispatch' && inputs.benchmarks
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          set -o pipefail
+          tests/footprint/run-bench.sh "$RUNNER_TEMP" | tee "bench-${{ matrix.arch }}.txt"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: m0-bench-${{ matrix.arch }}
+          path: bench-${{ matrix.arch }}.txt
           if-no-files-found: error

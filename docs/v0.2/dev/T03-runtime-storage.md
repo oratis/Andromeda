@@ -1122,6 +1122,14 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | 全量验链 | ≥ 50 MB/s（单核 sha256） | 目标值，arm64 无 SHA 扩展时待实测 |
 | T03 常驻内存合计 | ≤ 20 MiB（在 `andromedad` 的 50 MB 之内） | 目标值 |
 
+**现状（T03-13）**：基准在 [`benches/runtime.rs`](../../../crates/andromeda-runtime/benches/runtime.rs)（`cargo bench -p andromeda-runtime`），每项在 stdout 打一行 `BENCH {json}`：
+`fdatasync`（卷上 4 KiB 追加加 `fdatasync` 的分布，上表第二行据它的 p99 定数）；`authorize_batched`、`authorize_sync`（64 个打开会话、信封 256 条授权，轮流调用 `SessionService::authorize`：
+放行的文件写入按 `Batched` 落盘，放行的 L3 调用按 `Sync`）；`resident_memory`（Linux：装好 64 个会话后的进程常驻内存减去建运行时之前，含策略与信封，是 T03 的上界）；
+`writer_throughput_batched`、`writer_throughput_sync`（16 个并发提交方，直到全部落盘）；`startup_recovery`（64 个有检查点的会话、约 8 400 条审计，从打开审计日志到会话服务启动）；`chain_verify`（`verify_all`，MB/s）。
+测量环境是 [`m0-footprint.yml`](../../../.github/workflows/m0-footprint.yml) 的 `bench` 作业（手动触发，输入 `benchmarks`）：托管的 amd64 与 arm64 runner 上，
+[`run-bench.sh`](../../../tests/footprint/run-bench.sh) 在与足迹测量相同的 2 CPU / 6 GiB 限制（`budgets.toml` 的 `[limits]`，在 cgroup 里核对）下运行本基准与 T02 的基准，卷是 runner 的 `$RUNNER_TEMP`。
+数值待该作业第一次运行后写回本表；顺序 `fdatasync` 是否改为并发（§4.11）、审计段内的稀疏索引（§4.4）是否需要，也据这次结果决定。
+
 **每 1000 次工具调用的磁盘增长（估算）**。单条大小是按本文记录格式构造的样例的紧凑 JSON 长度（含换行；ID、哈希取完整长度，摘要取典型长度）：
 会话 `call` 649 B（文件类）/ 843 B（执行类）、`outcome` 600 B（一条证据）；审计 `call.authorized` 627 B、`call.outcome` 446 B、`exec.started` 493 B、`exec.finished` 约 500 B、`model.request` 445 B；
 账本模型 `reserve` 437 B + `settle` 266 B，执行 `reserve` 405 B + `settle` 254 B。假设：一半调用是执行类、每次工具调用伴随一次模型请求、每次调用都有结果上报。
@@ -1210,7 +1218,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | T03-10 | wire DTO 与 golden 测试（8 个端点）；错误映射 | T03-7、T03-5 | M1 | 3 人日 |
 | T03-11 | 审计查询的主体范围（harness 仅自己的会话）、长轮询 | T03-5 | M1 | 1.5 人日 |
 | T03-12 | 崩溃注入套件、属性测试、并发压测；污点向祖先的传播改为一个多日志事务（现为每个会话一个事务，中途崩溃会让较高的祖先缺这条污点，§4.7.2）并测崩溃点；§4.9.2 被写者失败截掉的 batched 放行必须重新判定的故障注入测试 | T03-4 至 T03-9 | M1 | 4 人日 |
-| T03-13 | 基准：在 M0 测量环境跑并写回 §4.12 | T03-7、T17 的测量环境 | M1 | 1.5 人日 |
+| T03-13 | 基准：在 M0 测量环境跑并写回 §4.12（**基准与测量作业已就绪**：§4.12 现状；数值待第一次运行） | T03-7、T17 的测量环境 | M1 | 1.5 人日 |
 | T03-14 | 导出（NDJSON、CSV）与 viewer 脱敏 | T03-5 | M2 | 2 人日 |
 | T03-15 | 离线接口（T10 rescue、`state export`）：离线追加、验链、隔离 | T03-5 | M2 | 1.5 人日 |
 | T03-16 | 按会话追加批准的授权、启动时的 consume 对账 | T03-8、T04-10 | M2 | 1.5 人日 |
