@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use super::{
     ApprovalsMsg, BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg,
-    Step, Who,
+    RescueMsg, RescueTarget, Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -296,6 +296,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::Approvals(message) => approvals(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
+        Msg::Rescue(message) => rescue(message),
     }
 }
 
@@ -1333,6 +1334,295 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("check    andromedad --check {status}: {output}")
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_lines, reason = "one arm per catalog variant")]
+fn rescue(message: &RescueMsg) -> String {
+    let or_unknown =
+        |value: Option<u64>| value.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+    let yes_no = |value: Option<bool>| match value {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    match message {
+        RescueMsg::NeedsRoot => "rescue needs root for everything but `andromeda rescue status` \
+                                 (read through andromedad): run it with sudo"
+            .to_owned(),
+        RescueMsg::Hung { pid } => format!(
+            "andromedad (or another rescue) holds the state volume{} but andromedad does not \
+             answer. Stop it first (restart the container, or `systemctl stop andromedad`), \
+             then run rescue again; rescue never works past a running andromedad.",
+            if pid.is_empty() {
+                String::new()
+            } else {
+                format!(" (pid {pid})")
+            }
+        ),
+        RescueMsg::CannotSwitch { account, error } => format!(
+            "rescue works on the state volume as the kernel account {account}, never as root, \
+             and cannot become it: {error}"
+        ),
+        RescueMsg::UnknownAccount { account } => format!(
+            "the kernel account {account} ([accounts] kernel) is not in /etc/passwd: rescue \
+             works on the state volume as that account, never as root"
+        ),
+        RescueMsg::RootAccount { account } => format!(
+            "the kernel account {account} ([accounts] kernel) is root, but andromedad never runs \
+             as root and rescue works on the state volume as that account, never as root: set \
+             [accounts] kernel to the account andromedad runs as"
+        ),
+        RescueMsg::SafeModeNoService => "Safe mode is on, but andromedad does not say which \
+                                         service it holds (its marker cannot be read): stop \
+                                         andromedad and run `andromeda rescue clear-safe-mode` \
+                                         in direct mode."
+            .to_owned(),
+        RescueMsg::PermsOwner { path, from, to } => {
+            format!("  owner  {path}: uid {from} → {to}")
+        }
+        RescueMsg::PermsMode { path, from, to } => {
+            format!("  mode   {path}: {from:04o} → {to:04o}")
+        }
+        RescueMsg::PermsRefused { path, why } => {
+            format!("  left   {path}: {why}; remove it by hand if it does not belong")
+        }
+        RescueMsg::PermsNothing => "kernel/'s owners and modes are as andromedad expects: \
+                                    nothing to fix."
+            .to_owned(),
+        RescueMsg::PermsPrompt { count } => format!("Make these {count} changes? [y/N] "),
+        RescueMsg::PermsNeedsYes => "Without a terminal, fix-perms needs --yes (or --dry-run \
+                                     to list the changes only)."
+            .to_owned(),
+        RescueMsg::PermsCancelled => "Nothing was changed.".to_owned(),
+        RescueMsg::PermsApplied { count } => format!("{count} changes made."),
+        RescueMsg::PermsRefusedLeft { count } => format!(
+            "{count} entries were left as they are (listed above). Look at them and remove them \
+             by hand if they do not belong, then run fix-perms again: andromedad's startup step 3 \
+             refuses links and special files, and a file with other names is not the kernel's \
+             alone."
+        ),
+        RescueMsg::PermsOnline => "andromedad is running, so kernel/ passed its own check: \
+                                   nothing to fix while it runs."
+            .to_owned(),
+        RescueMsg::BackupListed {
+            from,
+            to,
+            migration,
+            committed,
+            by,
+            files,
+        } => format!(
+            "Backup: schema {from} → {to} ({migration}), committed {}, by {by}, {files} files",
+            committed.as_deref().unwrap_or("not yet (unfinished)")
+        ),
+        RescueMsg::BackupUnfinished { from, to, phase } => format!(
+            "An unfinished migration {from} → {to} (stopped in {phase}): the undo restores it \
+             first"
+        ),
+        RescueMsg::NoBackups => "There is no migration to undo: it was never migrated, or the \
+                                 backup is older than 7 days. Only a `state export` made \
+                                 before the upgrade can help now."
+            .to_owned(),
+        RescueMsg::RestorePrompt { version, target } => {
+            format!("Undo schema {version} back to {target}? Type restore to go on: ")
+        }
+        RescueMsg::RestoreNeedsYes => "Without a terminal, restore-backup needs --yes.".to_owned(),
+        RescueMsg::Restored { from, to, undone } => format!(
+            "Restored: schema {from} → {to} ({undone} steps undone; what they created is kept \
+             in kernel/migrations/undone/)."
+        ),
+        RescueMsg::RestoreNext { schema } => format!(
+            "Start with an image that supports schema {schema}: a newer image migrates again."
+        ),
+        RescueMsg::RestoreOnline => "restore-backup works only with andromedad stopped (direct \
+                                     mode): stop it, then run it again."
+            .to_owned(),
+        RescueMsg::RestoreFailed { code, error } => format!(
+            "The restore did not finish ({code}): {error}. A refused restore changes nothing; \
+             one that stopped part way resumes when you run the same command again."
+        ),
+        RescueMsg::ResetEmpties { path } => format!("  empty  {path}"),
+        RescueMsg::ResetKeeps { keep_workspace } => format!(
+            "Kept: the audit log, kernel/.lock, VERSION and logs/rescue.log{}. The next start is \
+             a first start: a new kernel signing key, generation 1, an empty lisa/; the audit \
+             chain goes on.",
+            if *keep_workspace {
+                ", and the workspace"
+            } else {
+                ""
+            }
+        ),
+        RescueMsg::ResetPrompt => {
+            "Type factory-reset to delete all of this (anything else cancels): ".to_owned()
+        }
+        RescueMsg::ResetHarnessPrompt => "Make a new generation with the factory content \
+                                          (generation 1's)? Keys, audit, history, LISA's \
+                                          memory and the workspace stay. [y/N] "
+            .to_owned(),
+        RescueMsg::ResetNeedsYes => "Without a terminal, factory-reset needs --yes.".to_owned(),
+        RescueMsg::ResetLeft { path, why } => format!("  left   {path}: {why}"),
+        RescueMsg::ResetDone { removed, left: 0 } => {
+            format!("Factory reset done: {removed} entries removed.")
+        }
+        RescueMsg::ResetDone { removed, left } => format!(
+            "Factory reset done: {removed} entries removed, {left} left (listed above; remove \
+             them by hand if they belong to the volume)."
+        ),
+        RescueMsg::ResetDirectPending { level } => format!(
+            "factory-reset --level {level} in direct mode needs T08's offline generation entry \
+             points, not in this build yet: nothing was changed. With andromedad running, \
+             --level harness works online."
+        ),
+        RescueMsg::ResetOnlineOnlyHarness { level } => format!(
+            "factory-reset --level {level} works only with andromedad stopped (direct mode): stop \
+             it, then run it again."
+        ),
+        RescueMsg::ResetHarnessDone {
+            generation: Some(generation),
+        } => format!(
+            "Generation {generation} has the factory content (generation 1's); andromedad \
+             verifies and activates it."
+        ),
+        RescueMsg::ResetHarnessDone { generation: None } => "A generation with the factory \
+                                                             content (generation 1's) was made; \
+                                                             andromedad verifies and activates it."
+            .to_owned(),
+        RescueMsg::ResetNeedsLinux => "factory-reset --level all runs as root only on Linux: \
+                                       elsewhere nothing here tells a mount point from a \
+                                       directory, so a host's files mounted in could be emptied \
+                                       (T15 brings FreeBSD's way)"
+            .to_owned(),
+        RescueMsg::ResetRollbackNotServed => "This andromedad does not serve POST \
+                                              /v2/generations/rollback yet (T08-11's route): \
+                                              nothing was changed. Stop it and run \
+                                              `factory-reset --level harness` in direct mode once \
+                                              that is available."
+            .to_owned(),
+        RescueMsg::ResetKeepIgnored { level } => {
+            format!("--keep-workspace applies only to --level all; ignored with --level {level}.")
+        }
+        RescueMsg::SafeModeUnknown => "andromedad's health answer does not say whether it is in \
+                                       safe mode, so nothing was changed: see `andromeda rescue \
+                                       status`, or stop andromedad and run `andromeda rescue \
+                                       clear-safe-mode` in direct mode."
+            .to_owned(),
+        RescueMsg::LockUnreadable { path, error } => format!("cannot take {path}: {error}"),
+        RescueMsg::Config { path, error } => {
+            format!("cannot tell where the state volume is from {path}: {error}")
+        }
+        RescueMsg::Header {
+            direct: true,
+            locked: true,
+            home,
+        } => format!(
+            "Andromeda rescue · direct mode (andromedad is not running; the state volume is \
+             locked) · {home}"
+        ),
+        RescueMsg::Header {
+            direct: true,
+            locked: false,
+            home,
+        } => format!(
+            "Andromeda rescue · direct mode (andromedad has never started here: no lock) · {home}"
+        ),
+        RescueMsg::Header {
+            direct: false,
+            home,
+            ..
+        } => {
+            format!("Andromeda rescue · online mode (andromedad answers on {home})")
+        }
+        RescueMsg::Volume { version, free } => format!(
+            "State volume schema {} · {} free",
+            version.as_deref().unwrap_or("unknown"),
+            free.map_or_else(|| "unknown".to_owned(), super::bytes)
+        ),
+        RescueMsg::Generations { current, good } => format!(
+            "Current generation {} · last known good {}",
+            or_unknown(*current),
+            good.map_or_else(|| "none".to_owned(), |g| g.to_string())
+        ),
+        RescueMsg::Stopped { active } => {
+            format!("Emergency stop: {}", if *active { "yes" } else { "no" })
+        }
+        RescueMsg::SafeMode {
+            active: true,
+            service: Some(service),
+        } => {
+            format!("Safe mode: yes (holding {service})")
+        }
+        RescueMsg::SafeMode { active, .. } => {
+            format!("Safe mode: {}", if *active { "yes" } else { "no" })
+        }
+        RescueMsg::KernelDir { owner, mode } => format!(
+            "kernel/: owner uid {}, mode {}",
+            owner.map_or_else(|| "unknown".to_owned(), |o| o.to_string()),
+            mode.map_or_else(|| "unknown".to_owned(), |m| format!("{m:04o}"))
+        ),
+        RescueMsg::StartupFailure {
+            step,
+            code,
+            message,
+        } => format!(
+            "Last startup failure: step {} {code}: {message}",
+            or_unknown(*step)
+        ),
+        RescueMsg::NoStartupFailure => "No startup failure recorded".to_owned(),
+        RescueMsg::AuditRecord { seq, ts, kind } => format!("  audit #{seq} {ts} {kind}"),
+        RescueMsg::AuditUnreadable { error } => format!("The audit log cannot be read: {error}"),
+        RescueMsg::AuditIntact {
+            first,
+            last,
+            segments,
+            bridges,
+        } => format!(
+            "Audit chain intact: records {first}–{last} in {segments} segments, \
+             {bridges} quarantine bridges"
+        ),
+        RescueMsg::AuditBroken { error } => {
+            format!("The audit chain does not verify: {error}. Nothing was changed.")
+        }
+        RescueMsg::NothingToClear {
+            target: RescueTarget::Stop,
+        } => "There is no emergency stop to clear.".to_owned(),
+        RescueMsg::NothingToClear {
+            target: RescueTarget::SafeMode,
+        } => "There is no safe-mode marker to clear.".to_owned(),
+        RescueMsg::Cleared {
+            target: RescueTarget::Stop,
+        } => "Emergency stop cleared (kernel/stopped and kernel/stopped.resuming removed)."
+            .to_owned(),
+        RescueMsg::Cleared {
+            target: RescueTarget::SafeMode,
+        } => "Safe mode cleared (the marker is removed).".to_owned(),
+        RescueMsg::FileFailed { path, error } => format!("cannot change {path}: {error}"),
+        RescueMsg::NoLockFile { path } => format!(
+            "{path} does not exist: andromedad has never started on this state volume. Rescue \
+             does not create it (a root-owned lock would keep andromedad from starting)."
+        ),
+        RescueMsg::AuditRefused { error } => format!(
+            "rescue.invoked could not be written to the audit log ({error}), so nothing was \
+             changed. --without-audit goes on anyway and writes the record to logs/rescue.log."
+        ),
+        RescueMsg::WithoutAudit { log } => format!("Not audited: the record went to {log}."),
+        RescueMsg::NextStep => "Rescue does not start andromedad: restart the container (or let \
+                                andromeda-init start it again); on a VM, `systemctl start \
+                                andromedad`."
+            .to_owned(),
+        RescueMsg::Online {
+            status,
+            generation,
+            stopped,
+            safe_mode,
+            tail_seq,
+        } => format!(
+            "andromedad {status} · generation {} · emergency stop {} · safe mode {} · audit tail {}",
+            or_unknown(*generation),
+            yes_no(*stopped),
+            yes_no(*safe_mode),
+            tail_seq.map_or_else(|| "unknown".to_owned(), |seq| format!("#{seq}"))
+        ),
     }
 }
 

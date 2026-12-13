@@ -13,7 +13,7 @@ Apply a change in state "approved": it becomes a new generation and is verified,
 === description andromeda_change_status
 Get the current state of one change, including the resulting generation or the failed checks, or list recent changes filtered by state.
 
-=== description andromeda_change_withdraw
+=== description andromeda_change_retract
 Withdraw a change you proposed that has not been applied (for example when the user changed their mind).
 
 === description andromeda_generation_list
