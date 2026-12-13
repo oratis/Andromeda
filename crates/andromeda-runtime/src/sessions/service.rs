@@ -656,24 +656,53 @@ struct Inner {
     ports: Ports,
     cfg: SessionConfig,
     open: StdMutex<Open>,
-    /// [`COLD_READS`] permits: the cold path's log reads, one at a time.
-    cold_reads: tokio::sync::Semaphore,
-    /// Test hook (`fault-injection`): cold reads in flight now, and the
-    /// most ever at once.
+    /// [`COLD_READS`] permits: the cold path's whole-log reads, one at a
+    /// time.
+    cold_reads: Arc<tokio::sync::Semaphore>,
+    /// [`INDEX_READS`] permits: lookups through a call index.
+    index_reads: Arc<tokio::sync::Semaphore>,
+    /// Test hook (`fault-injection`): whole-log reads in flight now, and
+    /// the most ever at once.
     #[cfg(feature = "fault-injection")]
     cold_gauge: (
         std::sync::atomic::AtomicUsize,
         std::sync::atomic::AtomicUsize,
     ),
+    /// The same for index lookups.
+    #[cfg(feature = "fault-injection")]
+    index_gauge: (
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    ),
+    /// Test hook (`fault-injection`): while set, a whole-log read waits,
+    /// holding its permit, before it reads.
+    #[cfg(feature = "fault-injection")]
+    cold_hold: (StdMutex<bool>, std::sync::Condvar),
 }
 
-/// The cold path's log reads (`find_call`, `find_newest`) in flight at
-/// once, across all sessions. Each holds about 1 MiB while it verifies and
-/// folds a log (the 256-grant envelope parsed, the fold's state), and the
-/// allocator keeps the most ever held; one at a time bounds that to one
-/// read's worth however many sessions need the cold path together (T03
-/// §4.12, #398 review). A read waits for the one before it.
+/// The cold path's whole-log reads in flight at once, across all
+/// sessions: `find_newest` (`GET ?calls=` past the window), `find_call`
+/// (a closed session) and `find_call_building` (the call index's
+/// fallback). Each holds about 1 MiB while it verifies and folds a log
+/// (the 256-grant envelope parsed, the fold's state), and the allocator
+/// keeps the most ever held; one at a time bounds that to one read's
+/// worth however many sessions need the cold path together (T03 §4.12,
+/// #398 review). A read waits for the one before it.
 pub const COLD_READS: usize = 1;
+
+/// Lookups through a call index in flight at once (T03 §4.4.6): one or two
+/// blocks and the tail, a few milliseconds and a small working set. Their
+/// own permit, so a whole-log read (0.3 s at 20 000 calls, e.g. a looping
+/// `GET ?calls=200`) never holds up another session's lookup by ID; the
+/// memory bound is one whole-log read and one index lookup (#406 review).
+pub const INDEX_READS: usize = 1;
+
+/// Which permit a cold read takes ([`COLD_READS`] or [`INDEX_READS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColdRead {
+    WholeLog,
+    Index,
+}
 
 /// Handle to the session service, cheap to clone.
 #[derive(Clone)]
@@ -853,9 +882,14 @@ impl SessionService {
                         .collect(),
                     ..Open::default()
                 }),
-                cold_reads: tokio::sync::Semaphore::new(COLD_READS),
+                cold_reads: Arc::new(tokio::sync::Semaphore::new(COLD_READS)),
+                index_reads: Arc::new(tokio::sync::Semaphore::new(INDEX_READS)),
                 #[cfg(feature = "fault-injection")]
                 cold_gauge: Default::default(),
+                #[cfg(feature = "fault-injection")]
+                index_gauge: Default::default(),
+                #[cfg(feature = "fault-injection")]
+                cold_hold: Default::default(),
             }),
         };
         service.reconcile_allocations(now).await?;
@@ -2006,7 +2040,10 @@ impl SessionService {
                         };
                         // Under the session's lock: nothing is appended.
                         let seq = live.state.seq;
-                        match self.read_log(id, move |d| d.find_newest(id, n, seq)).await {
+                        match self
+                            .read_log(id, ColdRead::WholeLog, move |d| d.find_newest(id, n, seq))
+                            .await
+                        {
                             Ok(read) => return Ok(self.view(&live.state, calls, Some(&read))),
                             Err(SessionStoreError::Corrupt { reason, .. }) => {
                                 self.inner.writer.remove_log(log_id(id)).await?;
@@ -2075,7 +2112,9 @@ impl SessionService {
         let read = {
             let _held = lock.lock().await;
             match self
-                .read_log(id, move |d| d.find_newest(id, n, expected_seq))
+                .read_log(id, ColdRead::WholeLog, move |d| {
+                    d.find_newest(id, n, expected_seq)
+                })
                 .await
             {
                 Ok(read) => Ok(Some(read)),
@@ -2947,8 +2986,10 @@ impl SessionService {
         let held = state.calls.get().cloned();
         let looked = match held {
             Some(index) => Some(
-                self.read_log(id, move |d| Ok(index.lookup(&d.open_dir(id), call)))
-                    .await?,
+                self.read_log(id, ColdRead::Index, move |d| {
+                    Ok(index.lookup(&d.open_dir(id), call))
+                })
+                .await?,
             ),
             None => None,
         };
@@ -2967,7 +3008,9 @@ impl SessionService {
             None => (0, 0),
         };
         match self
-            .read_log(id, move |d| d.find_call_building(id, call, seq))
+            .read_log(id, ColdRead::WholeLog, move |d| {
+                d.find_call_building(id, call, seq)
+            })
             .await
         {
             Ok((found, builder)) => {
@@ -3055,7 +3098,10 @@ impl SessionService {
             return Ok(None);
         }
         let seq = state.seq;
-        match self.read_log(id, move |d| d.find_call(id, call, seq)).await {
+        match self
+            .read_log(id, ColdRead::WholeLog, move |d| d.find_call(id, call, seq))
+            .await
+        {
             Ok(found) => Ok(found),
             Err(SessionStoreError::Corrupt { reason, .. }) => {
                 self.set_aside_closed(id, &reason).await?;
@@ -3066,26 +3112,49 @@ impl SessionService {
         }
     }
 
-    /// The cold path's reads (`find_call`, `find_newest`) verify and fold a
-    /// whole log, about 0.3 s at 20 000 calls: on the blocking pool, so they
-    /// hold no runtime worker, and [`COLD_READS`] at a time, so their memory
-    /// is bounded. The caller still holds the session's lock, so that
+    /// The cold path's reads: on the blocking pool, so they hold no runtime
+    /// worker, and under their permit ([`COLD_READS`] for a whole-log read,
+    /// about 0.3 s at 20 000 calls; [`INDEX_READS`] for an index lookup), so
+    /// their memory is bounded. The permit belongs to the blocking read,
+    /// not to this future: a caller that is cancelled (its future dropped)
+    /// leaves the read running and the permit held until it ends (#406
+    /// review). The caller still holds the session's lock, so that
     /// session's other requests wait (T03 §4.7.2).
     async fn read_log<T: Send + 'static>(
         &self,
         id: SessionId,
+        kind: ColdRead,
         read: impl FnOnce(&SessionDirs) -> Result<T, SessionStoreError> + Send + 'static,
     ) -> Result<T, SessionStoreError> {
         let closed = |e: tokio::sync::AcquireError| SessionStoreError::Io {
             path: self.inner.dirs.open_dir(id),
             source: std::io::Error::other(e),
         };
-        // Never closed; held until the read is done.
-        let _permit = self.inner.cold_reads.acquire().await.map_err(closed)?;
-        #[cfg(feature = "fault-injection")]
-        let _gauge = ColdGauge::enter(&self.inner.cold_gauge);
-        let dirs = self.inner.dirs.clone();
-        match tokio::task::spawn_blocking(move || read(&dirs)).await {
+        let permits = match kind {
+            ColdRead::WholeLog => &self.inner.cold_reads,
+            ColdRead::Index => &self.inner.index_reads,
+        };
+        // Never closed.
+        let permit = Arc::clone(permits).acquire_owned().await.map_err(closed)?;
+        let inner = Arc::clone(&self.inner);
+        let blocking = move || {
+            let _permit = permit;
+            #[cfg(feature = "fault-injection")]
+            let _gauge = ColdGauge::enter(match kind {
+                ColdRead::WholeLog => &inner.cold_gauge,
+                ColdRead::Index => &inner.index_gauge,
+            });
+            #[cfg(feature = "fault-injection")]
+            if kind == ColdRead::WholeLog {
+                let (held, released) = &inner.cold_hold;
+                let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+                while *held {
+                    held = released.wait(held).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            read(&inner.dirs)
+        };
+        match tokio::task::spawn_blocking(blocking).await {
             Ok(result) => result,
             Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             // Cancelled: only when the runtime shuts down.
@@ -4772,7 +4841,7 @@ impl SessionService {
     /// is not open or not in memory (evicted, or not used since the
     /// start). The property tests compare it with the fold of the
     /// session's log (T03 §6 P1).
-    /// Test hook (`fault-injection`): the most cold-path reads ever in
+    /// Test hook (`fault-injection`): the most whole-log reads ever in
     /// flight at once (at most [`COLD_READS`]).
     #[cfg(feature = "fault-injection")]
     #[must_use]
@@ -4781,6 +4850,36 @@ impl SessionService {
             .cold_gauge
             .1
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Test hook (`fault-injection`): whole-log reads running now.
+    #[cfg(feature = "fault-injection")]
+    #[must_use]
+    pub fn cold_reads_now(&self) -> usize {
+        self.inner
+            .cold_gauge
+            .0
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Test hook (`fault-injection`): the most index lookups ever in
+    /// flight at once (at most [`INDEX_READS`]).
+    #[cfg(feature = "fault-injection")]
+    #[must_use]
+    pub fn index_reads_at_once(&self) -> usize {
+        self.inner
+            .index_gauge
+            .1
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Test hook (`fault-injection`): while `on`, every whole-log read
+    /// waits before it reads, holding its permit; off lets them go.
+    #[cfg(feature = "fault-injection")]
+    pub fn hold_whole_log_reads(&self, on: bool) {
+        let (held, released) = &self.inner.cold_hold;
+        *held.lock().unwrap_or_else(PoisonError::into_inner) = on;
+        released.notify_all();
     }
 
     #[cfg(feature = "fault-injection")]

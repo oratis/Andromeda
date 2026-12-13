@@ -22,7 +22,7 @@ pub use record::{
 };
 pub use service::{
     AuthorizedCall, COLD_READS, ChangeJudgement, CloseAck, CreateSession, Created,
-    EXEC_OUTCOME_GRACE_SECONDS, ExecLookup, FullView, GRANTS_CHANGED, MaintainFailure,
+    EXEC_OUTCOME_GRACE_SECONDS, ExecLookup, FullView, GRANTS_CHANGED, INDEX_READS, MaintainFailure,
     MaintainReport, ModelCallGrant, OutcomeAck, OutcomeReport, RecentCallView, SessionConfig,
     SessionError, SessionService, SessionView, StoreError, TaintAck, TaintInput, TaintView,
     request_digest,

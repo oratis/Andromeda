@@ -7471,14 +7471,17 @@ async fn start_execution(k: &Kernel, id: SessionId) -> CallId {
     call
 }
 
-/// #398 review: the cold path's log reads run [`COLD_READS`] (one) at a
-/// time across sessions, so the memory they hold is one read's worth
-/// however many sessions need the cold path together (T03 §4.12). Eight
-/// sessions ask a call long out of their window at the same moment: each
-/// gets its own decision back, and no two reads were ever in flight.
+/// #398 review: the cold path's reads run one at a time across sessions,
+/// per permit, so the memory they hold is bounded however many sessions
+/// need the cold path together (T03 §4.12). Eight sessions ask a call long
+/// out of their window at the same moment: each gets its own decision back
+/// through its call index, and no two index lookups were ever in flight
+/// ([`INDEX_READS`]); no whole-log read was needed. Then all eight read
+/// `?calls=200` past the window at once: no two whole-log reads were ever
+/// in flight ([`COLD_READS`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cold_reads_run_one_at_a_time() {
-    use andromeda_runtime::sessions::COLD_READS;
+    use andromeda_runtime::sessions::{COLD_READS, INDEX_READS};
     let vol = Volume {
         lazy_sync: true,
         ..Volume::new()
@@ -7497,6 +7500,7 @@ async fn cold_reads_run_one_at_a_time() {
         old.push((id, first, decided));
     }
     assert_eq!(k.svc.cold_reads_at_once(), 0);
+    let ids: Vec<SessionId> = old.iter().map(|(id, _, _)| *id).collect();
     let mut together = tokio::task::JoinSet::new();
     for (id, first, decided) in old {
         let svc = k.svc.clone();
@@ -7511,6 +7515,144 @@ async fn cold_reads_run_one_at_a_time() {
     while let Some(done) = together.join_next().await {
         done.unwrap();
     }
+    assert_eq!(k.svc.index_reads_at_once(), INDEX_READS);
+    assert_eq!(k.svc.cold_reads_at_once(), 0, "the index answered");
+    let mut together = tokio::task::JoinSet::new();
+    for id in ids {
+        let svc = k.svc.clone();
+        together.spawn(async move {
+            let SessionView::Full(view) = svc.get(Principal::Operator, id, 200).await.unwrap()
+            else {
+                panic!("corrupt")
+            };
+            assert_eq!(view.recent_calls.len(), 200);
+        });
+    }
+    while let Some(done) = together.join_next().await {
+        done.unwrap();
+    }
     assert_eq!(k.svc.cold_reads_at_once(), COLD_READS);
+    k.stop().await;
+}
+
+/// A session whose window has dropped calls (`?calls=200` reads its whole
+/// log, `find_newest`), with the call it made first, long out of its window
+/// (asked again, it is looked up through its call index), and that call's
+/// decision.
+async fn cold_session(k: &Kernel) -> (SessionId, CallRequest, andromeda_core::Decision) {
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let first = run_tests_call();
+    let decided = k
+        .svc
+        .authorize(Principal::Harness, id, first.clone(), now())
+        .await
+        .unwrap();
+    fill(k, id, 300).await;
+    (id, first, decided)
+}
+
+/// Holds every whole-log read before it reads while alive, and lets them
+/// go when dropped, also when the test fails: a held blocking read would
+/// otherwise keep the runtime from shutting down, and the test would hang
+/// instead of failing.
+struct Held<'a>(&'a andromeda_runtime::sessions::SessionService);
+
+impl<'a> Held<'a> {
+    fn on(svc: &'a andromeda_runtime::sessions::SessionService) -> Self {
+        svc.hold_whole_log_reads(true);
+        Self(svc)
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.hold_whole_log_reads(false);
+    }
+}
+
+/// Wait (at most 10 s) until `pred` holds.
+async fn eventually(what: &str, pred: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !pred() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting: {what}"));
+}
+
+/// #406 review: a cold read's permit belongs to the blocking read, not to
+/// the caller's future. A caller is cancelled (its future dropped) while
+/// its whole-log read runs: the read keeps the permit until it ends, so a
+/// second whole-log read waits instead of running beside it (two such
+/// reads at once is what [`COLD_READS`] bounds, T03 §4.12).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_cold_read_keeps_its_permit_until_it_ends() {
+    let vol = Volume {
+        lazy_sync: true,
+        ..Volume::new()
+    };
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (first, _, _) = cold_session(&k).await;
+    let (second, _, _) = cold_session(&k).await;
+    let held = Held::on(&k.svc);
+    let svc = k.svc.clone();
+    let cancelled = tokio::spawn(async move { svc.get(Principal::Operator, first, 200).await });
+    eventually("the first read runs", || k.svc.cold_reads_now() == 1).await;
+    cancelled.abort();
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+    let svc = k.svc.clone();
+    let waiting = tokio::spawn(async move { svc.get(Principal::Operator, second, 200).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        k.svc.cold_reads_now(),
+        1,
+        "the cancelled read still holds the permit; the second waits"
+    );
+    assert!(!waiting.is_finished());
+    drop(held);
+    let SessionView::Full(view) = waiting.await.unwrap().unwrap() else {
+        panic!("corrupt")
+    };
+    assert_eq!(view.recent_calls.len(), 200);
+    eventually("the cancelled read ended", || k.svc.cold_reads_now() == 0).await;
+    assert_eq!(k.svc.cold_reads_at_once(), 1);
+    k.stop().await;
+}
+
+/// #406 review: index lookups have their own permit ([`INDEX_READS`]), so
+/// a whole-log read in progress (here a `?calls=200` held mid-read, as a
+/// long one would be at 20 000 calls) does not hold up another session's
+/// lookup of an old call by ID: it is answered, with its decision, while
+/// the whole-log read still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_log_read_does_not_hold_up_an_index_lookup() {
+    let vol = Volume {
+        lazy_sync: true,
+        ..Volume::new()
+    };
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (long, _, _) = cold_session(&k).await;
+    let (other, old, decided) = cold_session(&k).await;
+    let held = Held::on(&k.svc);
+    let svc = k.svc.clone();
+    let reading = tokio::spawn(async move { svc.get(Principal::Operator, long, 200).await });
+    eventually("the whole-log read runs", || k.svc.cold_reads_now() == 1).await;
+    let again = tokio::time::timeout(
+        Duration::from_secs(5),
+        k.svc.authorize(Principal::Harness, other, old, now()),
+    )
+    .await
+    .expect("the lookup is not held up")
+    .unwrap();
+    assert_eq!(again, decided);
+    assert_eq!(
+        k.svc.cold_reads_now(),
+        1,
+        "the whole-log read is still running"
+    );
+    assert_eq!(k.svc.index_reads_at_once(), 1);
+    drop(held);
+    reading.await.unwrap().unwrap();
     k.stop().await;
 }
