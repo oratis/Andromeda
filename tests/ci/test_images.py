@@ -689,7 +689,7 @@ class SbomTests(unittest.TestCase):
 # The doctor checks a running container still skips, in the order the run
 # reports them (sorted), each a pending step with its reason (#245).
 DOCTOR_PENDING = ",".join("DOCTOR_" + name for name in
-                          ["APPROVALS", "DISK", "GENERATION", "POSTURE_EGRESS", "POSTURE_LISA_WEB",
+                          ["APPROVALS", "DISK", "GENERATION", "POSTURE_LISA_WEB",
                            "PROVIDERS", "SANDBOX", "SERVICES"])
 
 FAKE_DOCKER = r'''#!PYTHON
@@ -927,8 +927,10 @@ if command == "exec":
         # fail in a default container until their steps land.
         if doctor != "posture_not_served":
             checks += [{"name": "posture.boundary", "status": "pass", "message": ""},
+                       # The egress proxy runs: cooperative without
+                       # CAP_NET_ADMIN, a warning (T07 §4.2).
                        {"name": "posture.egress",
-                        "status": "warn" if doctor == "egress_enforced" else "fail", "message": ""},
+                        "status": "fail" if doctor == "egress_uncontrolled" else "warn", "message": ""},
                        {"name": "posture.lisa_web", "status": "fail", "message": ""},
                        {"name": "posture.harness", "status": "warn", "message": ""}]
         say(json.dumps({"health": {}, "checks": checks}) + "\n", 8)
@@ -1187,8 +1189,8 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("ANDROMEDA_TEST_CONTAINER_BOOT_PARTIAL image=andromeda:cli-amd64 pending=" + DOCTOR_PENDING,
                       result.stdout)
         self.assertNotIn("CONTAINER_BOOT_OK", result.stdout)
-        self.assertRegex(result.stdout,
-                         r"(?m)^ANDROMEDA_TEST_DOCTOR_POSTURE_EGRESS_PENDING reason=T06-11:egress-proxy-not-started$")
+        # The egress proxy runs (T06 §4.9.3): posture.egress only warns.
+        self.assertNotIn("DOCTOR_POSTURE_EGRESS", result.stdout)
         self.assertNotIn("DOCTOR_POSTURE_PENDING", result.stdout)
         self.assertNotIn("OPERATOR_TTY", result.stdout + result.stderr)
         self.assertIn("exec unit-boot-", "\n".join(c for c in self.calls() if "audit verify" in c))
@@ -1313,8 +1315,8 @@ class ScriptTests(unittest.TestCase):
             # does a pending failure that no longer fails.
             ({"FAKE_DOCTOR": "posture_not_served"}, "complete", complete,
              "skipped without a pending step: posture"),
-            ({"FAKE_DOCTOR": "egress_enforced"}, "complete", complete,
-             "no longer failing, clear PENDING_FAILS: posture.egress"),
+            ({"FAKE_DOCTOR": "egress_uncontrolled"}, "complete", complete,
+             "failed: posture.egress"),
         ]
         for env, name, run, message in cases:
             with self.subTest(env=env, run=name):
