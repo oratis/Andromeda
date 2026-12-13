@@ -36,7 +36,7 @@ use crate::safe_mode::{AtStart, SafeMode};
 use crate::stop::{HookFuture, StopHooks};
 use crate::supervisor::{
     BasicRequests, BoxFut, Launch, OnCritical, Parked, RequestError, STOPPED_DETAIL, ServiceAudit,
-    ServiceRequests, ServiceState, Supervisor, SupervisorConfig,
+    ServiceRequests, ServiceState, Supervisor, SupervisorConfig, WAITING_PREFIX,
 };
 
 /// Step 13 spawns through step 7's link: whichever helper client is
@@ -602,11 +602,20 @@ impl StopHooks for KernelStopHooks {
     /// after its grace) and remembered for the resume.
     fn stop_services(&self) -> HookFuture<'_, Result<(), String>> {
         Box::pin(async move {
+            // What runs or would run: not failed, and not stopped unless it
+            // only waits for a service it comes after (#314 re-review).
             let running = self
                 .supervisor
                 .status()
                 .into_iter()
-                .filter(|s| !matches!(s.state, ServiceState::Stopped | ServiceState::Failed));
+                .filter(|s| match s.state {
+                    ServiceState::Failed => false,
+                    ServiceState::Stopped => s
+                        .detail
+                        .as_deref()
+                        .is_some_and(|d| d.starts_with(WAITING_PREFIX)),
+                    _ => true,
+                });
             let names: Vec<String> = running.map(|s| s.name).collect();
             self.stopped().extend(names);
             self.supervisor.stop_all().await;
@@ -665,6 +674,7 @@ impl StopHooks for KernelStopHooks {
                     && held.as_ref().is_none_or(|list| list.contains(&name));
                 if holds {
                     tracing::warn!(service = %name, "held by safe mode: not started by the resume");
+                    self.supervisor.hold(&name).await;
                     continue;
                 }
                 self.supervisor.restart_because(&name, "resumed").await;

@@ -258,7 +258,7 @@ v <  CURRENT → 预检：可用空间 ≥ 2 × 待迁移数据量，否则 insu
 - **第 1 步**在失败服务自己的任务里做（监督器的 `OnCritical`）：先写标记，再审计这条 `service.exited{safe_mode: true}`，不经可能丢消息的通道。标记写不进去时内存里照样处于安全模式（`health.status = safe_mode`）。
   第二个关键服务失败时加入同一个标记（§5.1 的 `services`），不覆盖前一个；`services restart <名>` 只放开它自己，最后一个放开时删除标记。
 - **第 2 步的条件**另加一条：`current` 本身就是回滚到 `good` 的代际（来源 `rollback`、`to = good`）时不回滚。否则 LISA 因与代际无关的原因（磁盘满）崩溃时，每次 `lisa.health` 通过、标记删除后又会回滚一次，每次生成一个新代际。
-- **回滚**是 T08-11 的 `fallback_at_start`（#244，未合并；在此之前生产中不尝试，也不记为尝试过）。它自己的条件（T08 §4.10）：
+- **回滚**是 T08-11 的 `fallback_at_start`（#244，已合并；接它的适配层 `fallback::FallbackToGood` 在 #336。本 PR 里生产仍是 `NoRollback`：不尝试，也不记为尝试过）。它自己的条件（T08 §4.10）：
   - 只在不需要人时回退：要撤销的每一代都由 harness 或 system 提出，且回到 `good` 的变更是 T02 允许 `system` 不经询问就做的。否则什么都不改，回答 `NeedsPerson {good, why}`：
     停在安全模式，标记记下 `result = needs_person` 与 `why`，这就是给人的待处理项（控制台的待处理列表与 `doctor` 显示）。
   - 不再回退（`AlreadyFellBack`）：已为 `current` 回退过、上一次回退失败，或 `current` 本身就是回退到 `good` 的结果。回退不动软件包。
