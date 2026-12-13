@@ -71,6 +71,7 @@ name = "andromeda-daemon"
 version = "0.1.0"
 dependencies = [
  "andromeda-core",
+ "andromeda-env",
  "andromeda-executor",
  "andromeda-gateway",
  "andromeda-harness",
