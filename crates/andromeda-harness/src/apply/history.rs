@@ -53,15 +53,71 @@ pub fn rollback(
     rollback: &Rollback<'_>,
     packages: &dyn PackageStep,
 ) -> Result<Applied, ApplyError> {
-    rollback_with(store, layout, rollback, Packages::Run(packages))
+    rollback_with(store, layout, rollback, Packages::Run(packages), None)
 }
 
-/// [`rollback`], with the package step or without it (the fallback).
+/// [`rollback`], only while `expected` is current (checked under the
+/// lock): the kernel rolling back a generation that failed its
+/// verification (T04-11) must not undo an activation that took the lock
+/// first (#340 review).
+///
+/// # Errors
+/// `generation_conflict` when another generation is current; otherwise as
+/// [`rollback`].
+pub fn rollback_if_current(
+    store: &GenerationStore,
+    layout: &ApplyLayout,
+    rollback: &Rollback<'_>,
+    expected: GenerationId,
+    packages: &dyn PackageStep,
+) -> Result<Applied, ApplyError> {
+    rollback_with(
+        store,
+        layout,
+        rollback,
+        Packages::Run(packages),
+        Some(expected),
+    )
+}
+
+/// The start's rollback of an activation that was never verified, or
+/// whose verification failed (F07 §4.1, T08 §4.8 step 9): back to `to`
+/// (the generation it replaced), proposed by `system`. No package step:
+/// startup step 8 runs before the executor (step 7 and after), so what the
+/// change installed stays until its packages are next aligned; nothing is
+/// verified here either, the rest of the start does that. The journal
+/// stays for [`super::acknowledge`] once `generation.rolled_back` is
+/// recorded.
+///
+/// # Errors
+/// As [`rollback`].
+pub fn rollback_unverified(
+    store: &GenerationStore,
+    layout: &ApplyLayout,
+    to: GenerationId,
+    now: DateTime<Utc>,
+) -> Result<Applied, ApplyError> {
+    rollback_with(
+        store,
+        layout,
+        &Rollback {
+            to,
+            proposer: "system",
+            now,
+        },
+        Packages::Leave,
+        None,
+    )
+}
+
+/// [`rollback`], with the package step or without it (the fallback), and
+/// the generation that must be current, if any.
 pub(super) fn rollback_with(
     store: &GenerationStore,
     layout: &ApplyLayout,
     rollback: &Rollback<'_>,
     packages: Packages<'_>,
+    expected: Option<GenerationId>,
 ) -> Result<Applied, ApplyError> {
     let lock = store.lock()?;
     super::no_journal(layout)?;
@@ -70,6 +126,14 @@ pub(super) fn rollback_with(
         .pointers()?
         .current
         .ok_or_else(|| StoreError::Invalid("no current generation".into()))?;
+    if let Some(expected) = expected
+        && current != expected
+    {
+        return Err(ApplyError::GenerationConflict {
+            base: expected,
+            current: Some(current),
+        });
+    }
     // A target whose objects do not match is corrupt and cannot be used
     // (§4.12).
     store.check(rollback.to)?;
@@ -387,6 +451,7 @@ pub fn fallback_at_start(
             now,
         },
         Packages::Leave,
+        None,
     )?;
     Ok(Fallback::RolledBack(Box::new(applied)))
 }

@@ -31,6 +31,11 @@ pub fn rules_with(extra: &str) -> RuleSet {
         lisa_home: "/vol/lisa".into(),
         aliases: vec![("/vol/workspace".into(), "/workspace".into())],
     };
+    factory_rules_with(extra, &vars)
+}
+
+/// The built-in and factory rule files, plus extra generation text, under `vars`.
+pub fn factory_rules_with(extra: &str, vars: &PathVars) -> RuleSet {
     let mut sources = vec![
         RuleSource {
             name: "10",
@@ -65,7 +70,7 @@ pub fn rules_with(extra: &str) -> RuleSet {
             text: include_str!("../../builtin/builtin.toml"),
         },
         &sources,
-        &vars,
+        vars,
     )
     .unwrap()
 }
