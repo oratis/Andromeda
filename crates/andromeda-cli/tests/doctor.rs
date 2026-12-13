@@ -111,7 +111,9 @@ fn complete() -> Vec<(&'static str, StatusCode, Value)> {
         "stopped": {"active": false}, "safe_mode": {"active": false},
         "generation": {"current": 3, "good": 3, "current_tainted": false},
         "approvals": {"pending": 0, "oldest_pending_age_seconds": null},
-        "audit": {"writable": true}, "disk": {"home_free_bytes": 44_236_001_280u64}});
+        "audit": {"writable": true}, "disk": {"home_free_bytes": 44_236_001_280u64},
+        "drift": {"escalated": false, "since": null, "unreverted": 0, "truncated": 0,
+                  "checked_at": chrono::Utc::now().to_rfc3339(), "interval_seconds": 30}});
     routes.extend([
         ("/v2/posture", StatusCode::OK, posture()),
         (
@@ -201,6 +203,7 @@ fn a_healthy_system_passes_and_reports_json() {
             "stopped",
             "audit",
             "disk",
+            "drift",
             "cli_path",
             "approval_provenance",
             "operator_tty"
@@ -278,6 +281,7 @@ fn what_andromedad_does_not_report_yet_is_skipped() {
         "generation",
         "approvals",
         "disk",
+        "drift",
     ] {
         assert_eq!(status_of(&checks, name), "skip", "{name}");
     }

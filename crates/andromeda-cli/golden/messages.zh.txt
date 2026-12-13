@@ -271,6 +271,14 @@
 [Doctor::Generation] 17（已标记良好）
 [Doctor::Generation] 17（最近已知良好 15），待复核
 [Doctor::Generation] 1（还没有标记良好的代际）
+[Doctor::Generation] 18（最近已知良好 17），尚未验证
+[Doctor::GenerationUnverified] 当前代际 18 没通过验证，回滚也失败了：需要人来回滚（`andromeda gen rollback --last-good`），或批准一个修好它的变更
+[Doctor::DriftEscalated] LISA 的文件自 2026-12-13T10:00:00Z 起一直在变更流水线之外被改动：2 个路径没能还原，1 次扫描中途截断。审计日志里的 drift.reverted 记录点名了它们；找出并停掉一直写它们的东西
+[Doctor::DriftEscalated] LISA 的文件一直在变更流水线之外被改动：0 个路径没能还原，0 次扫描中途截断。审计日志里的 drift.reverted 记录点名了它们；找出并停掉一直写它们的东西
+[Doctor::DriftNotVerified] 还没有完成过一次漂移扫描：andromedad 刚启动，或扫描一直失败（查看它的日志）
+[Doctor::DriftStale] 漂移扫描自 2026-12-13T10:00:00Z 起就没有更新：超过两个扫描周期（30 秒）没有完成过扫描；查看 andromedad 的日志
+[Doctor::DriftStale] 漂移扫描自 2026-12-13T10:00:00Z 起就没有更新：超过两个扫描周期（30 秒，缺省值：andromedad 没有报告它的周期）没有完成过扫描；查看 andromedad 的日志
+[Doctor::DriftChecked] 最近一次扫描 2026-12-13T10:00:00Z
 [Doctor::Approvals] 没有待确认事项
 [Doctor::Approvals] 2 项待确认，最早的已等 5m 1s
 [Doctor::NotStopped] 未处于紧急停止

@@ -1097,6 +1097,7 @@ fn doctor(message: &DoctorMsg) -> String {
             current,
             good,
             tainted,
+            unverified_yet,
         } => {
             let mut line = match good {
                 Some(good) if good == current => format!("{current} (marked good)"),
@@ -1106,8 +1107,47 @@ fn doctor(message: &DoctorMsg) -> String {
             if *tainted {
                 line.push_str(", awaiting review");
             }
+            if *unverified_yet {
+                line.push_str(", not verified yet");
+            }
             line
         }
+        DoctorMsg::GenerationUnverified { current } => format!(
+            "current generation {current} failed verification and its rollback failed too: a \
+             person must roll back (`andromeda gen rollback --last-good`) or approve a change \
+             that fixes it"
+        ),
+        DoctorMsg::DriftEscalated {
+            since,
+            unreverted,
+            truncated,
+        } => format!(
+            "LISA's files keep changing outside the change pipeline{}: {unreverted} path(s) \
+             could not be put back, {truncated} scan(s) were cut short. The drift.reverted \
+             records in the audit log name them; stop what keeps writing them",
+            since
+                .as_deref()
+                .map(|since| format!(" since {since}"))
+                .unwrap_or_default()
+        ),
+        DoctorMsg::DriftNotVerified => "no drift scan has completed yet: andromedad started \
+                                        recently, or its scans fail (see its log)"
+            .to_owned(),
+        DoctorMsg::DriftStale {
+            since,
+            interval_seconds,
+            assumed,
+        } => format!(
+            "drift scan stale since {since}: none completed for over two scan periods ({}s{}); \
+             see andromedad's log",
+            interval_seconds,
+            if *assumed {
+                ", the default: andromedad does not report its period"
+            } else {
+                ""
+            }
+        ),
+        DoctorMsg::DriftChecked { at } => format!("last scan {at}"),
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,

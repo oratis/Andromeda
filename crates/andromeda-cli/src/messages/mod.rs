@@ -747,6 +747,31 @@ pub(crate) enum DoctorMsg {
         current: u64,
         good: Option<u64>,
         tainted: bool,
+        /// `current_verified` reported as `null`: not verified yet.
+        unverified_yet: bool,
+    },
+    /// `current_verified: false`: it failed verification and stays current
+    /// (its rollback failed too); a person must act.
+    GenerationUnverified {
+        current: u64,
+    },
+    /// `health.drift` (T08 §4.9): LISA's changes could not be put back.
+    DriftEscalated {
+        since: Option<String>,
+        unreverted: u64,
+        truncated: u64,
+    },
+    /// No drift scan has completed yet.
+    DriftNotVerified,
+    /// The last scan is older than two scan periods; `assumed` when the
+    /// period is the default because andromedad did not report it.
+    DriftStale {
+        since: String,
+        interval_seconds: u64,
+        assumed: bool,
+    },
+    DriftChecked {
+        at: String,
     },
     Approvals {
         pending: u64,
@@ -1638,6 +1663,11 @@ mod tests {
             DoctorMsg::ProvidersNotProbed { .. } => "ProvidersNotProbed",
             DoctorMsg::ProvidersNoKey => "ProvidersNoKey",
             DoctorMsg::Generation { .. } => "Generation",
+            DoctorMsg::GenerationUnverified { .. } => "GenerationUnverified",
+            DoctorMsg::DriftEscalated { .. } => "DriftEscalated",
+            DoctorMsg::DriftNotVerified => "DriftNotVerified",
+            DoctorMsg::DriftStale { .. } => "DriftStale",
+            DoctorMsg::DriftChecked { .. } => "DriftChecked",
             DoctorMsg::Approvals { .. } => "Approvals",
             DoctorMsg::NotStopped => "NotStopped",
             DoctorMsg::Stopped { .. } => "Stopped",
@@ -1686,8 +1716,13 @@ mod tests {
         "DaemonUnreachable",
         "DegradedMissing",
         "Disk",
+        "DriftChecked",
+        "DriftEscalated",
+        "DriftNotVerified",
+        "DriftStale",
         "Egress",
         "Generation",
+        "GenerationUnverified",
         "HarnessSandboxed",
         "HarnessUnknown",
         "HarnessUnsandboxed",
@@ -2022,16 +2057,50 @@ mod tests {
                 current: 17,
                 good: Some(17),
                 tainted: false,
+                unverified_yet: false,
             },
             DoctorMsg::Generation {
                 current: 17,
                 good: Some(15),
                 tainted: true,
+                unverified_yet: false,
             },
             DoctorMsg::Generation {
                 current: 1,
                 good: None,
                 tainted: false,
+                unverified_yet: false,
+            },
+            DoctorMsg::Generation {
+                current: 18,
+                good: Some(17),
+                tainted: false,
+                unverified_yet: true,
+            },
+            DoctorMsg::GenerationUnverified { current: 18 },
+            DoctorMsg::DriftEscalated {
+                since: Some("2026-12-13T10:00:00Z".into()),
+                unreverted: 2,
+                truncated: 1,
+            },
+            DoctorMsg::DriftEscalated {
+                since: None,
+                unreverted: 0,
+                truncated: 0,
+            },
+            DoctorMsg::DriftNotVerified,
+            DoctorMsg::DriftStale {
+                since: "2026-12-13T10:00:00Z".into(),
+                interval_seconds: 30,
+                assumed: false,
+            },
+            DoctorMsg::DriftStale {
+                since: "2026-12-13T10:00:00Z".into(),
+                interval_seconds: 30,
+                assumed: true,
+            },
+            DoctorMsg::DriftChecked {
+                at: "2026-12-13T10:00:00Z".into(),
             },
             DoctorMsg::Approvals {
                 pending: 0,
@@ -2381,8 +2450,9 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 4] = [
+    const PLANNED: [(&str, &str); 5] = [
         ("approvals", "T10-12"),
+        ("gen", "T10-13"),
         ("rescue", "T10-17"),
         ("setup", "T10-5"),
         ("usage", "T10-11"),
