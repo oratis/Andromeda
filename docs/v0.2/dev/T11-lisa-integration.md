@@ -122,8 +122,8 @@ desktop_view = false                # §6.1 的 LD 检查结果；T12 据此生�
 - **实装核对**（2026-12-13）：`npm ci --omit=dev --omit=optional --ignore-scripts` 逐个按上游的 integrity 校验并装出 178 个包，node-pty 不在其中，npm 没有改写锁文件；`npm-licenses.py`（#267 的 GPL 原生插件检查）通过。
   许可：MIT 142、BSD-3-Clause 14、Apache-2.0 11（另有 1 个写作 `Apache 2.0`）、ISC 8，BSD-2-Clause、Unlicense 与 `(MIT OR EUPL-1.1+)` 各 1；版本有变或新增的 41 个包是 MIT、Apache-2.0 与 BSD-3-Clause。
 - **升级时**：换 LISA 的 commit 后，从新 commit 的 `package-lock.json` 按同样的规则重新生成（非开发项加 `@oratis/lisa` 一项），不在注册表上重新解析。
-- **还没做，也还没有工作项**：镜像仍从源码构建 LISA、按 LISA 自己的锁文件装依赖，装在 `lisa/<版本>`；而 [`launch.rs`](../../../integrations/lisa/src/launch.rs) 期望 `lisa/node_modules/@oratis/lisa`，也就是把本目录 `npm ci` 到 `/usr/lib/andromeda/lisa` 的结果。
-  Containerfile 改为安装本目录、`lisa-prune.txt` 及其裁剪后的可用性验证，T12 的工作项里都没有（T12-4 是多架构），由协调方指派；T12 §4.2 的现状记着这个缺口。
+- **镜像安装本目录**（协调方 2026-12-13 指派给 Track B，T12 §4.2 的现状）：Containerfile 的 `lisa` 阶段把本目录 `npm ci` 到 `/usr/lib/andromeda/lisa`，LISA 在 [`launch.rs`](../../../integrations/lisa/src/launch.rs) 期望的 `lisa/node_modules/@oratis/lisa`，不再从源码构建。
+  裁剪按 T12 的 [`lisa-prune.txt`](../../../images/linux/lisa-prune.txt)（`packaging/` 与 Web 房间的背景音乐）；G-E1 的“除清单所列路径外与上游 tarball 逐文件一致”由 [`verify-lisa.py`](../../../images/linux/scripts/verify-lisa.py) 证明（本节原先计划的 `verify-lisa-pristine.sh`），它同时核对装出的树等于锁文件。删除后 Web 界面是否正常仍待 T11-1 确认。
 
 #### 4.2.2 服务清单
 
@@ -934,7 +934,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
 |---|---|---|---|---|
 | T11-1 | 对接验证：假网关、钩子阻断、MCP 注册、`bwrap` 垫片原型、核对本文“待核实”项 | — | M0 | 3 人日 |
-| T11-2 | `runtime/package.json` 与锁文件、`lisa.lock.toml`、与 T12 的 `lisa-prune.txt` 对齐并验证裁剪后可用。现状见 §4.2.1：锁文件与 CI 核对已有；镜像改装本目录与裁剪还没有工作项 | T12-4 | M1 | 1.5 人日 |
+| T11-2 | `runtime/package.json` 与锁文件、`lisa.lock.toml`、与 T12 的 `lisa-prune.txt` 对齐并验证裁剪后可用。现状见 §4.2.1：锁文件与 CI 核对已有；镜像改装本目录、裁剪与 G-E1 校验已由 Track B 完成（T12 §4.2） | T12-4 | M1 | 1.5 人日 |
 | T11-3 | `lisa` 服务清单、环境注入、预检 P1–P5 | T04-6、T05 | M1 | 3 人日 |
 | T11-4 | LISA_HOME 布局初始化、占位文件、属主与模式 | T04-7 | M1 | 2 人日 |
 | T11-5 | 插件内容：`plugin.json`、两档 `hooks.json`、`.mcp.json` | T11-4 | M1 | 1 人日 |
@@ -988,7 +988,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 10 | T08 §4.8 | 重载表按本文结论改：`Tool`（经 MCP 暴露）需重启 `lisa`（客户端不处理 `list_changed`，F7）；`Channel` 只重启对应通道服务；`Schedule`（`heartbeat.json`）不重启；`Hook`、`LisaConfig` 重启 `lisa` |
 | 11 | T02 | `builtin.toml` 增加 `[[deny_tool]]`（Ring 0，Ring 1 可追加），出厂含 `lisa_unconfined_spawn`；增加 harness 对 `${lisa_home}` 受保护文件的只拒写规则；§4.13 的 `read` 类可映射到 `Reason`；`policy-mapping.toml` 的 `bash` 用例改为 `input = {command = "cargo test"}`、新增 `context.cwd`、`limits` 中未请求的维度为 null、`network` 为 `allowlist`。**后两项已随 T02-12（#344）做好**：见 [`tests/policy-mapping.toml`](../../../tests/policy-mapping.toml) 与 T02 §4.13 现状（`read` 可映射到 `Reason`、`Execute`、`NetworkRequest`）；`[[deny_tool]]` 与受保护文件的拒写未做 |
 | 12 | T05 §4.7 | A 模式另接受 `X-Lisa-Session`（加 `X-Lisa-Parent-Session`、`X-Lisa-Purpose`），按会话 `client_ref` 解析：多会话的 `serve --web` 不知道 Andromeda 的 `SessionId`，只能发 LISA 自己的对话 ID；`X-Andromeda-Session` 的直接形式留给单会话进程（L8 接口 a） |
-| 13 | T05 §4.5.4 与 T06 | **冲突**：T05 要求 LISA 环境不含任何代理变量，而 T06 若对 `lisa` 只能做协作式出网控制，就需要代理变量让 `web_fetch` 走代理。须二选一：协作式出网对 `lisa` 改用透明方式，或 T05 放宽为“允许 `HTTPS_PROXY`，`NO_PROXY` 必须覆盖回环” |
+| 13 | T05 §4.5.4 与 T06 | ~~**冲突**：T05 要求 LISA 环境不含任何代理变量，而 T06 若对 `lisa` 只能做协作式出网控制，就需要代理变量让 `web_fetch` 走代理~~ **已决定**（协调方 2026-12-13，选项 a）：LISA 的环境可以带 `HTTPS_PROXY`、`HTTP_PROXY`（T06 的 harness-* 凭据，`127.0.0.1:7780`），`NO_PROXY=127.0.0.1,localhost,::1` 必须同在，`ALL_PROXY` 与小写形式仍不设；只有签发了 harness-* 凭据时才设，见 T05 §4.5.4 |
 | 14 | T05 | 网关令牌按 `sock_diag` 取得的对端 UID 绑定主体（LISA 的 `read /proc/self/environ` 可把令牌读进模型上下文，§4.9）；保留密钥名 `lisa_web_token`；§4.5.3 的待核实项已核：`@` 别名在本地 edition 不影响功能，只影响 LISA 自己的费用估算（F25） |
 | 15 | T01 §4.7 | `SessionOrigin::Task` 允许外部引用（如 `{task: Option<TaskId>, external: Option<String>}`），用于 LISA 任务与日程提示 |
 | 16 | 02 §6.4 | 上游改动编号定为：L8 模型请求带会话归属（T05 提出）、L9 钩子覆盖与失败即拒绝（含不用登录 shell）、L10 插件技能与 MCP 热更新；L1、L4 的验收条件并入 T13 的 LD1–LD3 |
