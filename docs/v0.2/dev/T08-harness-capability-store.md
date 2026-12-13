@@ -603,7 +603,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   - apt 通道执行不了、批准后才会失败的写法在这里就拒绝（`manifest_invalid`）：带版本号（通道只按名字安装）、名字不合 Debian 规则（同 T06 的 `debian_package_name`）、一次安装或卸载超过 256 个名字（T06 的 `MAX_APT_PACKAGES`）。
 - **V12**：各 Ring 1 部件的方向用 `ChangeDirection::combine` 合并；只涉及 Ring 2 时为 `neutral`。
   - **夹带的 Ring 2 内容**（#248 review 阻塞 1，协调方 2026-12-06）：Ring 1 变更只要同时带有可执行内容、任何新增出网或密钥引用、或软件包，方向一律为 `loosen`。否则一个收紧（比如缩短漂移扫描间隔）会让 T02 第 6 行不问人放行它夹带的工具与软件包；T02 第 6 行另行修正（Track A）。
-  - **`harness.toml`**：本模块按 T02 §4.10 计算（`harness_direction`）。默认权限模式、会话有效期、预算按 `template` 行；姿态覆盖用 `PostureOverrides::direction`；`[loop]` 中性。以下算放宽：保留的代际数与天数减少，自动标记良好提前，漂移扫描间隔加长，验证超时加长。任一侧解析不了按放宽。
+  - **`harness.toml`**：本模块按 T02 §4.10 计算（`harness_direction`）。默认权限模式、会话有效期、预算按 `template` 行；姿态覆盖用 `PostureOverrides::direction`。以下算放宽：`[loop]` 的 `max_iterations` 调高、`compact` 关掉（每轮更多模型调用、更长的上下文，烧掉更多预算；T02 负责方 2026-12-12，此前按中性，未污染会话调高不被询问），反方向算收紧；保留的代际数与天数减少，自动标记良好提前，漂移扫描间隔加长，验证超时加长。任一侧解析不了按放宽。
   - **策略层、模型文件**：来自接缝。
 - **接缝（`Validators`，andromedad 在 T08-7 接线）**：
   - `secrets: SecretValues`：T05 `SecretStore::scan` 与按名查询。
