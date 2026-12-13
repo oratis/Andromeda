@@ -373,6 +373,9 @@ pub enum Parked {
 
 /// [`ServiceStatus::detail`] of a service safe mode holds.
 pub const HELD_DETAIL: &str = "held by safe mode: an operator's restart starts it";
+/// How [`ServiceStatus::detail`] begins while a service waits for one it
+/// comes `after` (its state is `stopped` meanwhile).
+pub const WAITING_PREFIX: &str = "waiting for ";
 /// [`ServiceStatus::detail`] of a service parked by an emergency stop.
 pub const STOPPED_DETAIL: &str = "an emergency stop is in force";
 
@@ -533,6 +536,10 @@ enum Command {
     /// with a fresh crash window. `done` as for `Restart`.
     Replace(Box<ServiceManifest>, oneshot::Sender<()>),
     Stop(oneshot::Sender<()>),
+    /// A parked service safe mode holds now: listed `failed` with
+    /// [`HELD_DETAIL`] (the resume, #314 re-review). Nothing for one that
+    /// runs.
+    Hold,
 }
 
 /// One supervised service: how to reach its task, and its state.
@@ -1128,15 +1135,29 @@ impl Supervisor {
     /// Stop every service, in reverse start order, each with its own stop
     /// signal and grace period.
     pub async fn stop_all(&self) {
+        // All at once, each with its own signal and grace: the slowest
+        // bounds the whole, not their sum (#314 re-review: the stop hook
+        // has 60 s, and `lisa`, started first, used to stop last).
+        let mut stopping: Vec<oneshot::Receiver<()>> = Vec::new();
         let order = self.shared.members().order.clone();
         for name in order.iter().rev() {
             if let Some(tx) = self.shared.commands(name) {
                 let (ack, done) = oneshot::channel();
                 if tx.send(Command::Stop(ack)).await.is_ok() {
-                    let _ = done.await;
+                    stopping.push(done);
                 }
             }
         }
+        for done in stopping {
+            let _ = done.await;
+        }
+    }
+
+    /// A parked service that safe mode holds now: listed `failed` with
+    /// [`HELD_DETAIL`]. `None` for an unknown service.
+    pub async fn hold(&self, name: &str) -> Option<()> {
+        let tx = self.shared.commands(name)?;
+        tx.send(Command::Hold).await.ok()
     }
 
     /// Critical services that reached `Failed` (T04-12), after safe mode's
@@ -1362,6 +1383,12 @@ impl Service {
                         let _ = ack.send(());
                         continue;
                     }
+                    Some(Command::Hold) => {
+                        self.set(ServiceState::Failed, |s| {
+                            s.detail = Some(HELD_DETAIL.into());
+                        });
+                        continue;
+                    }
                     None => return,
                 }
             }
@@ -1375,7 +1402,11 @@ impl Service {
             match self.wait_for_deps().await {
                 DepWait::Ready => {}
                 DepWait::Stop(ack) => {
-                    self.set(ServiceState::Stopped, |s| s.pid = None);
+                    // No longer waiting: the detail must not say so.
+                    self.set(ServiceState::Stopped, |s| {
+                        s.pid = None;
+                        s.detail = None;
+                    });
                     let _ = ack.send(());
                     next = Next::Park;
                     continue;
@@ -1398,7 +1429,7 @@ impl Service {
             let Some((name, state)) = self.shared.first_pending(&self.spec.after) else {
                 return DepWait::Ready;
             };
-            let waiting = format!("waiting for {name}");
+            let waiting = format!("{WAITING_PREFIX}{name}");
             self.set(ServiceState::Stopped, |s| {
                 s.detail = Some(waiting);
                 s.next_restart_in_ms = None;
@@ -1431,6 +1462,8 @@ impl Service {
                     self.adopt(*spec);
                     let _ = done.send(());
                 }
+                // Not parked: nothing to hold.
+                Some(Command::Hold) => {}
                 None => return DepWait::Gone,
             }
         }
@@ -1512,6 +1545,10 @@ impl Service {
                     return End::Failed { ran: None, error: "did not start within its timeout".into() };
                 }
                 cmd = self.commands.recv() => {
+                    // Running: there is nothing to hold.
+                    if matches!(cmd, Some(Command::Hold)) {
+                        continue;
+                    }
                     self.set(ServiceState::Stopping, |_| {});
                     let exit = self.stop_process(&mut process).await;
                     let ran = started.then(|| ran(exit, ready_since));
@@ -1520,7 +1557,7 @@ impl Service {
                         Some(Command::Restart(reason, done)) => End::Restart(ran, reason, done),
                         Some(Command::Replace(spec, done)) => End::Replace(ran, spec, done),
                         // The supervisor no longer has it: nothing may run unsupervised.
-                        None => End::Stopped { ran, ack: oneshot::channel().0 },
+                        Some(Command::Hold) | None => End::Stopped { ran, ack: oneshot::channel().0 },
                     };
                 }
             }
@@ -1853,6 +1890,13 @@ impl Service {
                 Some(Command::Stop(ack)) => {
                     self.set(ServiceState::Stopped, |s| s.next_restart_in_ms = None);
                     let _ = ack.send(());
+                    Next::Park
+                }
+                Some(Command::Hold) => {
+                    self.set(ServiceState::Failed, |s| {
+                        s.next_restart_in_ms = None;
+                        s.detail = Some(HELD_DETAIL.into());
+                    });
                     Next::Park
                 }
                 Some(Command::Restart(_, done)) => {

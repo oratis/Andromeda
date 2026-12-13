@@ -291,9 +291,9 @@ async fn boot_locked(
     write_started(&started, now).await?;
     // Step 8 (the active generation), then safe mode's decision at the
     // start, whose rollback to `good` makes a new current generation: so
-    // before step 9, and the budgets and rules are those of the generation
-    // that runs (#311 review minor 1). Then step 9 (its rules) and step
-    // 10's secret store with the gateway tokens' hashes.
+    // before step 9, and the rules, budgets and models are those of the
+    // generation that runs (#311 review minor 1). Then step 9 (its rules)
+    // and step 10's secret store with the gateway tokens' hashes.
     let loaded = async {
         let active = activate_generation(paths, now)?;
         let (safe_mode, held, active) = safe_mode_at_start(paths, &storage, active, rollback).await;
@@ -1769,8 +1769,8 @@ impl Booted {
         if let Some(supervisor) = &self.supervisor {
             supervisor.stop_all().await;
         }
-        // LISA is stopped: its token goes with it (T05 §4.12 keeps it only
-        // across a crash), and LISA gets a new one at its next start.
+        // LISA is stopped: its token goes with it now (the next start would
+        // revoke it anyway), and LISA gets a new one at its next start.
         self.model_gateway.revoke_lisa().await;
         self.model_gateway.drain().await;
         stop(&self.writer, &self.audit, "signal", None).await;
@@ -1911,6 +1911,7 @@ impl Booted {
                     crate::start::KernelStopHooks::new(
                         Arc::clone(&supervisor),
                         self.safe_mode.clone(),
+                        self.model_gateway.stop_switch(),
                         &parked,
                     )
                     .with_helper(self.helper.clone()),

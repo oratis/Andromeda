@@ -216,16 +216,24 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **请求**：由 `KernelRequests` 构造。代际里的服务按 T06 §4.3.4，没有网络；`lisa` 只有网关网络，环境按 T11 §4.2.3 **每次启动重建**，所用的令牌由第 11 步每次新签（`LisaEnvSource::for_next_start`）。
     `ServiceRequests` 因此改为异步、可失败：
     - 网关不在、或处于紧急停止（`Unavailable`）时按助手不可用处理：最长退避，不计入崩溃窗口，所以紧急停止期间操作员的重启也只是等到恢复。
+      第 11 步的 `for_next_start` 给出类型化的 `LisaEnvError`：`Unavailable`（没有网关、紧急停止、磁盘满这类会自己过去的）映射为这里的 `Unavailable`；
+      `Broken`（`lisa_web_token` 损坏、内核账户写不了令牌文件这类不会自己好的）映射为 `Refused`，计入崩溃窗口，`lisa` 因而最终 `failed` 并进入安全模式。
     - T11 拒绝的环境（`Refused`）算一次失败。
     - 拉起 `lisa` 前跑 T11 §4.2.4 的预检 P1（`InstalledLisa`：`package.json` 的版本与锁文件一致，`node --version` 与锁定的 Node 一致）。
       不一致时是 `Fatal`：服务立即 `failed` 并写明原因，审计 `service.exited{started:false, next:"failed"}`，不重试；这不是崩溃循环，所以不进安全模式。
-    - 每次尝试结束（退出、停止、失败，或请求建好后没能派生）都调用 `ServiceRequests::ended`；`lisa` 借此吊销它的令牌（`LisaEnvSource::revoke`，T11 §4.2.2），由 Track C 在 `LisaTokens` 上实现。
+    - 每次尝试结束（退出、停止、失败，或请求建好后没能派生）都调用 `ServiceRequests::ended`；`lisa` 借此吊销它的令牌（`LisaEnvSource::revoke`，T11 §4.2.2）。
+      `LisaTokens` 记着最近一次 `for_next_start` 签的令牌 ID，只吊销它（定时运行的令牌不动）；没有未吊销的就什么都不做，所以可以重复调用。
   - **紧急停止的钩子**（T04-8）：第 13 步建好监督器后装上 `KernelStopHooks`。
-    - 停止时停下所有在跑或待跑的服务，并记住它们。
+    - 停止时停下所有在跑、待跑或在等依赖的服务（等依赖的显示为 `stopped`、说明以 `WAITING_PREFIX` 开头；#314 复审），并记住它们。
+      `stop_all` 同时停全部服务，各按自己的停止信号与宽限，所以耗时以最慢的一个为界，而不是逐个相加（钩子的期限是 60 秒）。
     - 恢复时只重新拉起这些服务，以及启动时因停止而登记的服务，绝不拉起恢复那一刻安全模式扣住的关键服务（F07 §6）。
+      被扣住的服务改登记为 `failed`、附 `HELD_DETAIL`（`Supervisor::hold`），而不是留着 `stopped`。
     - 经第 7 步的链接：`kill_agents` 是 `kill_all{tool, block_new}`（代理的执行以 tool 账户运行，00 §2.2），`kill_harness` 是 `kill_all{harness}`，恢复时先 `unblock{tool}`（T06 §4.12.8）。
       没有连着的助手时这些钩子报错，停止记为不完整（`Incomplete`），而不是声称杀掉了。
-    - 网关的开关随第 10–11 步接上；在那之前它什么都不做。
+    - 网关的开关是 `model_gateway.stop_switch()`（`GatewayStop`，可克隆）：`set_stopped(true)` 在停止的标志置位之后调用，先等 `LisaTokens` 正在签的令牌签完（同一把 `turn` 锁），
+      再在 G3 拒绝新请求、切断在途的交换、作废全部令牌（内存里立即生效，写盘重试）；`set_stopped(false)`（恢复）只清开关。
+      `for_next_start` 与 `for_run` 也持这把锁，签完后再看一次标志，置位了就作废刚签的令牌并以 `Unavailable` 拒绝，所以没有令牌活过停止。
+      `KernelStopHooks::gateway` 调用它（#315）；钩子只在第 13 步建好监督器时装上，没有助手时也就没有 LISA 与定时运行，不会签出令牌。
   - **要求**（`Requirements`，fail closed，T06 §4.14，#320 评审）：经链接的每次派生要求三者之并（`start::require_reported`）：
     - 请求建好时的要求，即第 13 步的下限：助手当时的报告，没有报告时是 Landlock 与 seccomp；
     - 本次连接握手时报告的全部机制（`HelperLink::handshake()`，对这次连接固定不变）；
@@ -244,7 +252,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
     `lisa`、已停止或失败的服务不动。
   - **等待的审计**：同一原因的等待只写一条 `service.restarted`，原因变了或服务启动过之后才再写，不再是每次退避一条（#320 评审：网关没接上时每分钟一条）。
   - **关闭**：在请求结束之后经助手停止全部服务，再写 `daemon.stopping`。
-  - **测试**：在 `tests/boot.rs`（`step_13_*`、`personal_mounts_are_hidden_and_new_ones_restart_tool_services`、`a_spawn_requires_what_the_helper_reports`、`a_stop_stops_the_services_and_the_resume_starts_them_unless_held`、`a_lisa_that_fails_preflight_is_failed_and_not_retried`、`a_critical_crash_loop_under_step_13_enters_safe_mode`、`lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment`）与 `tests/supervisor.rs`（`the_first_critical_listener_misses_nothing`）。
+  - **测试**：在 `tests/boot.rs`（`step_13_*`、`personal_mounts_are_hidden_and_new_ones_restart_tool_services`、`a_spawn_requires_what_the_helper_reports`、`a_stop_stops_the_services_and_the_resume_starts_them_unless_held`、`a_lisa_that_fails_preflight_is_failed_and_not_retried`、`a_critical_crash_loop_under_step_13_enters_safe_mode`、`lisa_waits_for_the_gateway_and_never_starts_with_a_refused_environment`）与 `tests/supervisor.rs`（`the_first_critical_listener_misses_nothing`、`every_service_is_stopped_at_once`）、`tests/link_spawn.rs`（经链接的派生本身：对着假助手，推送撤回 Landlock 与 seccomp 后派生不发出、点名等待）。
   - **没有做**：
     - T11 §4.2.4 的 P2–P4（结构目录、Ring 0 重新物化、漂移检查），随 T08 的漂移检查；
     - P5（就绪后的 API 版本），随 Track C 的 T11 接线；
@@ -310,13 +318,17 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **出网代理**：不是 origin-form 的请求（`CONNECT`、绝对 URI）交给 T06 的出网代理（`EgressHandoff`）。它的策略是 T02 的 `decide_egress` 与 `denied_address`（`RulesEgress`，用第 9 步的规则）。
     凭据表是 `Booted.model_gateway.egress_credentials`，第 7 步签发 `exec-*`、`svc-*`、`harness-*` 时写入；在那之前为空，代理一律回 407。
   - **紧急停止**：处于紧急停止时，网关在启动时就停住（G3 返回 503 `stopped`），并再次作废全部令牌。
-  - **作废写不进去时**（T05 §4.6.2）：令牌在内存里立即作废；写盘失败时间隔 0、100、500 毫秒重试三次，仍失败则记错误日志（重启会让它复活）。
+  - **启动时作废**：令牌库载入之后、开始接受连接之前，作废全部令牌（`revoke_all`：只会签发 LISA 与心跳两种，`probe` 从不签发；一次写盘失败也不会漏掉另一种）。
+    被管进程随助手的连接一起被杀（`on_disconnect = kill`），活不过重启。作废在内存里立即生效，所以一次没写进盘的作废不会在重启后让令牌复活（#315 评审，#321 的前提）。
+    测试 `an_unwritable_start_revocation_still_revokes_every_token`（`gateway.rs` 的单元测试：令牌目录只读时两种令牌在内存里都已作废）。
+  - **导入**（`[secrets] import_dir`）：先审计后存值。逐个写 `secret.set` 并同步，再存；记录写不进去时那一个与之后的都不存，拒绝启动（`secrets_unavailable`）；
+    记录写了却存不进去时也拒绝启动，下次启动重新导入（再写一条记录）。测试 `an_import_is_audited_before_it_is_stored`（`secrets.rs` 的单元测试）。
+  - **作废写不进去时**（T05 §4.6.2）：令牌在内存里立即作废；写盘失败时间隔 0、100、500 毫秒重试三次，仍失败则记错误日志；下次启动会再作废全部令牌，所以它活不过重启。
     适用于紧急停止时的启动、`end_run` 与关闭时作废 LISA 的令牌。审计记录还缺一个登记的事件类型（T03 的 `EVENT_KINDS`），待定。
   - **没有接的部分（都从严）**：
     - A 模式（会话归属，`Metering::with_sessions`，T05-16）：模型请求都记为无归属，内核上下文的 `brokers.gateway` 仍为假。
     - `EgressGrant::Live`（按当前代际与活着的信封逐次判定）：一律以 `live_grant_pending` 拒绝，随第 7 步签发凭据时接入。
     - 代际切换时的 `set_models` 与 `set_budgets`（T04-11）：网关用启动时第 10 步编译的注册表与第 8 步读的预算。
-    - 运行时的紧急停止端点：接上时要调用 `model_gateway.gateway.set_stopped`。
     - 探测、`/v2/models/*` 与 `/v2/usage` 端点（T05-12、T05-13）还没有路由。
 - **第 11 步（LISA 的网关令牌）**：第 13 步每次拉起 `lisa` 之前调用 `gateway.lisa.for_next_start()`（`LisaTokens`）。
   - **令牌**：作废 LISA 之前的令牌，再签一个新的（绑定 harness 账户的 UID，无有效期、无自身预算）。
@@ -326,6 +338,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
     **放在文件里而不进 T05 的密钥库**（#315 评审要求记下决定）：库里的值只在网关 crate 内经 `expose()` 读出（T05 §4.2 列出了全部调用点），守护进程要读它就得加一条读出路径；
     库的端点还会列出它、允许 operator `PUT`/`DELETE` 它（T11 §12 第 14 行的“保留名”尚未实现）。代价是会话记录的密钥扫描（T03 §4.13）不覆盖它，作为后续项。T04 的使用方（Track A）同意此做法。
   - **出错**：只拒绝那一次 `lisa` 的启动，从不拒绝内核启动（F07 §3.5 第 11 步没有失败码）。紧急停止期间不签。`LisaEnv` 的 `Debug` 只列变量名。
+    出错分两种（`LisaEnvError`）：`Unavailable` 是等待（紧急停止、空间不足、调用被打断或忙）；`Broken` 是不会自己好的（`lisa_web_token` 内容不对、其他 I/O 错误如权限、令牌库的非 I/O 错误），算一次失败。
   - **定时运行（第 14 步，T04-9 用）**：`gateway_start.runs`（`RunEnvSource`，同样由 `LisaTokens` 实现）给每次定时运行签一个自己的 `heartbeat` 令牌：
     绑定 harness 账户的 UID，带清单的 `[budget]`（在会话预算之上，计在内存里），以运行的墙钟时间为有效期（为 0 拒绝），并记下这次运行的会话
     （`LisaTokens::run_session`；A 模式（T05-16）接上后，会话查询据此拒绝这个令牌点名别的会话，在那之前请求都记为无归属）。
@@ -333,7 +346,13 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **测试**（`tests/gateway.rs`）：
     - 第 10 步：地址被占用时拒绝启动；内核运行时占着端口，停止后释放。
     - 第 11 步：每次启动一个新令牌，旧的随即失效；令牌绑定 harness 账户，不含服务商密钥，磁盘上只有哈希；web 令牌跨重启不变，损坏时不覆盖。
-    - 紧急停止：令牌被作废，也不签新的。
+    - 紧急停止：令牌被作废，也不签新的（以 `Unavailable` 拒绝）；`web_token` 损坏时是 `Broken`。
+    - `lisas_token_goes_when_lisa_ends`：`revoke` 只作废 LISA 最近的令牌，运行的令牌不动；重复调用、没签过时调用都成功。
+    - `the_stop_switch_revokes_every_token_until_the_resume`：停止开关作废 LISA 与运行的令牌，恢复之前都不签；恢复后 LISA 拿到新令牌。
+    - `the_emergency_stop_reaches_the_gateway_through_the_kernels_hooks`：经第 13 步装上的 `KernelStopHooks` 走一次紧急停止，运行的令牌（停 `lisa` 时不会被 `revoke` 作废的那种）也作废了；钩子换成空操作时这个测试失败。
+    - `a_planned_shutdown_revokes_lisas_token`：关闭之后、下次启动之前直接读令牌文件，LISA 的令牌已作废（下次启动的作废会掩盖它）。
+    - `no_token_issued_around_a_stop_outlives_it`：签发与停止并发 20 轮，开关返回后签出的令牌都已作废，被拒的都是 `Unavailable`。
+    - `a_broken_token_source_is_a_counted_failure_and_a_missing_one_a_wait`：`KernelRequests` 把 `Broken` 映射为 `Refused`、`Unavailable` 映射为 `Unavailable`。
     - `serve` 之后：无令牌的模型请求 401；`CONNECT` 无凭据 407，`Live` 授权与 `deny_host` 地址 403；停止后不再接受连接，拒绝记进了审计。
     - `[gateway]` 在第 1 步被拒。
     - 代际预算到达网关；记一条用量后，预算报告与按模型、按天的行都看得到。
@@ -584,6 +603,7 @@ Stopped ──start──► Starting ──ready──► Ready
   `restarts_in_window` 随窗口滑动更新（读状态时按窗口重算，计入的重启时刻由服务任务发布，#197 复审），操作员重启后归零。HTTP 探测每次尝试最多 2 秒；`KILL` 之后仍等不到退出时，状态写明助手没有报告退出。
 - **与上文的差别**：
   - `on_disconnect` 暂为 `kill`（T06 §4.3.4 对服务写的是 `detach`）：在 `andromedad` 重启后经 `list`/`attach` 重新接管已有服务之前，`detach` 会让每次重启多出一份进程。接管随第二部分。
+    第 10 步的启动时作废（见第 10–11 步）依赖这一点：接管落地时，活下来的 LISA 会被切断，两者要一起改（#315 评审）。
   - 服务不受墙钟限制：请求的 `wall_seconds` 取助手的上限 14400（助手只对执行类进程设兜底）。
   - `GET /v2/services` 的 CPU、内存字段随 cgroup 读取（F06 §3.3）；`POST /v2/services/{name}/restart` 的处理函数、代际清单的载入与内置 `lisa` 清单（T11）随第二部分与 T04-4 第二部分。
 
@@ -603,7 +623,10 @@ Stopped ──start──► Starting ──ready──► Ready
 - **退出**：`SafeMode::clear(service, critical)`（`services restart <名>` 调用）放开该服务，最后一个放开时删除标记并审计 `safe_mode.cleared{how: "restarted"}`；标记读不了时只有关键服务的重启能清除。`rescue clear-safe-mode` 只删文件（T10）。
 - **串行**：第 2 步、启动时的决定、`clear` 与 `lisa_ready` 经同一把异步锁串行，回滚期间的 `services restart` 等它结束；标记的每次改动（第 1 步也在内）在一把不跨 `.await` 的锁下读改写，内存与文件一起改。
 - **`GET /v2/health`**：`safe_mode` 为 `{active, since, service}`（`service` 是仍被拉住的第一个服务），状态按 F06 §3.2 的顺序排在 `stopped`、`audit_unwritable` 之后、`degraded` 之前；处理时不读文件，用内存里的状态。
-- **还没接上的**：生产中的回滚是 `NoRollback`（T08-11 的 `fallback_at_start` 在 #244，未合并；它是同步的，返回 `drift_pending` 时要先跑漂移扫描再试，适配器的事）。它不算一次尝试，所以有了真正的回滚后，同一代际仍会试一次。
+- **还没接上的**：本 PR 里生产中的回滚是 `NoRollback`。T08-11 的 `fallback_at_start` 已随 #244 合并，接它的适配层在 #336（它是同步的，返回 `drift_pending` 时要先跑漂移扫描再试，适配层负责）。`NoRollback` 不算一次尝试，所以有了真正的回滚后，同一代际仍会试一次。
+  随适配层一起要落地、本 PR 还没有的（#311 复审）：
+  - `NeedsPerson` 的待处理项（`why`、`to`）目前只在标记里（`SafeMode::marker()`），`health.safe_mode` 仍是 `{active, since, service}`，doctor 也只读它；#244 决定要求的“控制台与 doctor 上的待处理项”要在回滚能回答 `NeedsPerson` 时一起接上。
+  - 运行中验证通过的回滚（以及启动后的 `lisa_ready`）删除整个标记：回滚期间另一个关键服务失败、被加进 `services` 时，它也会被一并抹掉。生产中两条路都还走不到（运行中是 `NoRollback`，启动时 #336 的门槛先一律 `NeedsPerson`）；能验证的回滚接上时，要改为只放开尝试时就在标记里的服务。
   第 13 步把 `Entry` 交给监督器（`ServicesStart.on_critical`），把 `Booted.held` 里的服务登记为 `failed`（不拉起），`AtStart::Recovered` 时等 `lisa` 就绪后调用 `lisa_ready()`；
   紧急停止的恢复看的是当时的标记（它拉住的全部服务），不是启动时的副本。`services restart` 端点、待处理列表与调度器暂停随 Track C 的 `/v2/services`、T04-9 与控制台。
 
@@ -696,8 +719,8 @@ requests = 20
 - `harness/schedules/` 不存在即没有日程。目录本身或其中某一项读不了、`.toml` 文件名不是 UTF-8 时，各记一条拒绝并写日志，不当作没有日程（[ADR 0007](../../adr/0007-posture-evidence.md)：缺失的观测必须显式表示；#316 review）。
 - `[budget]` 只接受：
   - `requests`、`tokens_in`、`tokens_out`、`cost_usd_micros`：F05 §3.3 的模型维度，计在本次运行的 `heartbeat` 令牌上；
-  - `wall_seconds`：本次运行的墙钟上限，取它与会话预算的 `wall_seconds` 中较小的那个，0 表示不设（由第二部分执行）。
-    F05 §3.3 对日程只列了前四个维度，并把 `wall_seconds` 算作校验错误；这里多出这一项（#316 review）。
+  - `wall_seconds`：本次运行的墙钟上限，1 到 14 400 秒（`MAX_RUN_WALL_SECONDS`，助手对一个进程的上限），0 或越界在加载时拒绝；
+    运行时取它与会话预算的 `wall_seconds` 中较小的正值，再不超过 14 400 秒（会话预算可以更大；`scheduler::wall_seconds`）。它不是会话累计，也不经网关计；F05 §3.3 已随本 PR 写明（#316 复审）。
 - cron 为 5 段、UTC：`*`、数字、区间 `a-b`、步长 `*/n` 与 `a-b/n`、它们的列表；星期 0–6（0 与 7 都是星期日），不认名字。
   - 两个日期字段都受限时任一满足即可，有一个不受限时只看另一个。
   - 只有恰好写成 `*` 的日期字段才算不受限，`*/2` 也算受限。这与 Vixie cron 不同：它把以 `*` 开头的字段都当作不受限，所以 `0 0 */2 * 1` 在那里是“奇数日且是周一”，这里是“奇数日或周一”（#316 review）。
@@ -860,8 +883,10 @@ impl ApprovalBroker {
   - 第 5 步失败或超时返回 503 `sandbox_unavailable`（已恢复，但服务没回来）。改名后的文件删不掉返回 503 `storage_unavailable`（已恢复，但重启会回到停止）。
   - 恢复只结束它读到的那次停止：执行期间进来的新停止保留，新停止的钩子在恢复的钩子之后运行。
   - 未处于停止时 `resume` 返回当前状态，不写审计。
-- **接线**：`StopHooks` 有五个钩子：`gateway(stopped)`、`kill_agents`（助手 `kill_all{account: agent, block_new: true}`）、`stop_services`（监督器）、
-  `kill_harness`（助手 `kill_all{account: harness}`）、`resume`（`unblock` 与第 13、14 步）。它们随 T04-4 第二部分接入 `andromedad`；在此之前是什么也不做的 `NoHooks`。
+- **接线**：`StopHooks` 有五个钩子：`gateway(stopped)`、`kill_agents`、`stop_services`（监督器）、`kill_harness`、`resume`（`unblock` 与第 13、14 步）。
+  第 13 步建好监督器后装上生产实现 `start::KernelStopHooks`（§4.3 第 13 步）。经助手的部分随第 7 步的链接：
+  代理的执行以 tool 账户运行（00 §2.2），所以 `kill_agents` 是 `kill_all{tool, block_new}`，`kill_harness` 是 `kill_all{harness}`，恢复时先 `unblock{tool}`。
+  网关的开关随第 10–11 步接上。
   **在接上之前，T04-8 不算完成**：T04 §8 的“停止后不剩 `agent` 进程、恢复后服务回来”与 F07-A16 都还达不到。
   在动作发生的那一刻检查标志的还有：执行与 apt（目前只在准备时检查一次，之后靠助手的派生冻结，所以依赖 `kill_agents` 成功），
   以及审批的决定与使用、变更的应用、调度器，它们合入时各自接上。

@@ -324,6 +324,29 @@ async fn a_service_starts_logs_and_stops() {
     assert_eq!(r.audit.0.lock().unwrap()[1].1["next"], "stopped");
 }
 
+/// `stop_all` stops every service at once (#314 re-review): two that
+/// ignore TERM are killed after one grace period, not one after the
+/// other.
+#[tokio::test]
+async fn every_service_is_stopped_at_once() {
+    let fake = Fake::new(Script::Run { stubborn: true });
+    let grace = "[stop]\ngrace_seconds = 1\n";
+    let r = start(
+        vec![service("a", grace), service("b", grace)],
+        Arc::clone(&fake),
+        &cfg(),
+    );
+    wait_for("both started", || fake.spawned().len() == 2).await;
+    let started = std::time::Instant::now();
+    r.sup.stop_all().await;
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(1), "{took:?}");
+    assert!(
+        took < Duration::from_millis(1800),
+        "one grace, not two: {took:?}"
+    );
+}
+
 /// The first listener of `critical_failures` hears a failure that came
 /// before it listened: its receiver was made before any service task ran
 /// (#314 review: safe mode's `watch` subscribes after `start`).
