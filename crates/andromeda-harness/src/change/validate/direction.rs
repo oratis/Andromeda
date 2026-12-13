@@ -17,7 +17,7 @@
 
 use andromeda_core::{ChangeDirection, PermissionMode};
 
-use crate::manifest::harness::{BudgetWindow, Budgets};
+use crate::manifest::harness::{BudgetWindow, Budgets, Loop};
 use crate::{HarnessToml, PostureOverrides};
 
 use ChangeDirection::{Loosen, Neutral, Tighten};
@@ -26,6 +26,17 @@ use ChangeDirection::{Loosen, Neutral, Tighten};
 #[must_use]
 pub fn harness_direction(old: &HarnessToml, new: &HarnessToml) -> ChangeDirection {
     let (o, n) = (old, new);
+    // Every `[loop]` key by name: a new one must be given a direction here
+    // or this does not compile, instead of counting as neutral (#354
+    // review).
+    let Loop {
+        max_iterations: old_iterations,
+        compact: old_compact,
+    } = o.loop_;
+    let Loop {
+        max_iterations: new_iterations,
+        compact: new_compact,
+    } = n.loop_;
     [
         mode(o.session.default_mode, n.session.default_mode),
         lower_tightens(
@@ -38,8 +49,8 @@ pub fn harness_direction(old: &HarnessToml, new: &HarnessToml) -> ChangeDirectio
         ),
         budgets(&o.budget, &n.budget),
         PostureOverrides::direction(&o.posture, &n.posture),
-        lower_tightens(o.loop_.max_iterations, n.loop_.max_iterations),
-        on_tightens(o.loop_.compact, n.loop_.compact),
+        lower_tightens(old_iterations, new_iterations),
+        on_tightens(old_compact, new_compact),
         higher_tightens(o.generations.keep, n.generations.keep),
         higher_tightens(o.generations.keep_days, n.generations.keep_days),
         higher_tightens(
