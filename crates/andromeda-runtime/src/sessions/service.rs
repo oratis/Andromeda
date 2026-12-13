@@ -174,9 +174,14 @@ pub struct CreateSession {
 /// still counts as work in flight for the idle close.
 pub const EXEC_OUTCOME_GRACE_SECONDS: i64 = 60;
 
-/// What `approval_stale` says when another approval's grants for the
-/// session, not the call, made the approval stale (T03 §4.9.2).
-const GRANTS_CHANGED: &str = "another approval in this session changed the session's grants";
+/// The `message` of the `approval_stale` reason when only an
+/// `approval_grants` re-issue (another approval's grants for the session),
+/// not the call, made the approval stale (T03 §4.9.2, F04 §5.1).
+///
+/// It is stable: `gate pre` (T11) matches it exactly, so that such a
+/// re-stage does not count against its budget. Changing it is a contract
+/// change.
+pub const GRANTS_CHANGED: &str = "another approval in this session changed the session's grants";
 
 /// [`SessionService::judge_change`]'s answer.
 #[derive(Debug, Clone)]

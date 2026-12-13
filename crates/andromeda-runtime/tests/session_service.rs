@@ -5413,8 +5413,9 @@ async fn a_session_approval_makes_the_sessions_other_approvals_stale() {
 }
 
 /// What `approval_stale` says when a session approval, not the call,
-/// made an approval stale (T03 §4.9.2).
-const GRANTS_CHANGED: &str = "another approval in this session changed the session's grants";
+/// made an approval stale (T03 §4.9.2): the exported, stable message that
+/// `gate pre` matches, so this test pins the same value.
+use andromeda_runtime::sessions::GRANTS_CHANGED;
 /// What it says otherwise (T02).
 const CALL_CHANGED: &str = "the call changed since it was approved";
 

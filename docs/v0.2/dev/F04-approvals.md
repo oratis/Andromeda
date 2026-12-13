@@ -293,6 +293,7 @@ files, effects, warnings, why, taint_sources, ask_stats}`，其中 `files`、`ef
 | `consumed_at` | 批准被一次放行用掉的时间；用掉之后永不再当作 `approved` 交给 T02 |
 | `cancel_cause` | `session_closed`、`change_withdrawn`、`change_superseded`、`change_rejected`（提交中途崩溃留下的变更被拒，T08 §4.6）、`replaced`、`generation_changed`、`posture_changed`、`abandoned`（`POST …/cancel`：等待它的一方放弃了，例如 `gate pre` 超时，T04-10 第二部分） |
 | `challenge` | 启用签名批准时为 `{"nonce":"…","expires_at_ms":…}`，否则 `null` |
+| `details.reasons` | T02 的原因码与说明，按顺序。只因同一会话的另一项批准追加授权、重签了信封而过时时，`approval_stale` 的说明是常量 `andromeda_runtime::sessions::GRANTS_CHANGED`，它是稳定的：`gate pre`（T11）按它精确匹配，改它是契约变更 |
 | `details.taint_dropped` | 会话没有保留的污点来源个数：会话最多保留 64 个来源（T01 `TaintState`），之后的只计数、不保留，而被丢掉的恰是最新的。非零时界面在来源列表后注明“另有 N 个没有保留”，不能让审批人以为列表是全的（#298 评审，ADR 0007） |
 
 `details` 全部由内核从类型化数据生成；harness 能影响的只有 `summary`、`title`、`rationale` 三个标注为不可信的字段。
@@ -589,7 +590,7 @@ FreeBSD 上 `LOCAL_PEERCRED` 能否给出 PID、以及等价的祖先与控制�
    窗口很短，只在同一会话里有事项未决或批准未用、又有一项按会话批准（或欠着的授权补上）时出现；失败是安全的，结果是多问一次，从不多放行。
    条件：
    - 重新询问的事项说明原因：调用没变、信封其间只因追加授权而重签时，`approval_stale` 的说明是“another approval in this session changed the session's grants”，
-     判定与新事项的 `details.reasons`（§5.1）都带它（T03-16 已实现）；
+     判定与新事项的 `details.reasons`（§5.1）都带它（T03-16 已实现）；这句说明即 `andromeda_runtime::sessions::GRANTS_CHANGED`，是稳定的，`gate pre` 按它精确匹配；
    - 这样重登的 `gate pre` 不计入它的重登额度（§4.1，T11；Track C 跟进）。
    **v0.2 之后的后续**：重签只追加了 `source = Approval` 的授权时，把该会话待定与已批准未用的事项重新绑定到新信封（re-bind），而不是取消重问；
    另一个选项是摘要不再绑定信封 ID，只绑定与本次调用相关的授权（bind only the call-relevant grants）。

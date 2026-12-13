@@ -1012,6 +1012,7 @@ LISA 钩子            T04 api            SessionService                    T02 
   或者摘要不再绑定信封 ID，只绑定与本次调用相关的授权。
 - **重新询问时说明原因**（上一条的条件）：调用没变（`request_digest` 与上次判定时相同），而上次判定时的信封此后只被 `approval_grants` 重签替换过时，
   `approval_stale` 的说明是“another approval in this session changed the session's grants”，判定与新事项的 `details.reasons`（F04 §5.1）都带它；
+  这句说明是导出的常量 `andromeda_runtime::sessions::GRANTS_CHANGED`，是稳定的：`gate pre`（T11）按它精确匹配，这样的重登不计入额度，改它是契约变更；
   原因码不变，`gate pre` 仍据它重登（F04 §4.1）。调用变了、或其间有代际或姿态重签（它们本身也让批准过时）时，仍是 T02 的“the call changed since it was approved”。
   为此 `CallEntry` 另记判定时的信封 ID，会话状态另记上次代际或姿态重签以来被 `approval_grants` 重签替换掉的信封（`replaced_for_grants`，代际或姿态重签时清空）。
   两者都由日志折叠得出（日志记录不变），存进检查点；旧检查点里没有，缺省为空，只少了这句说明。
