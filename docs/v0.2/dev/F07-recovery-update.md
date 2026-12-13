@@ -586,5 +586,5 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 | 4 | T04 §4.5 | 紧急停止期间放行 `POST /v2/sessions/{id}/close`（它只会收紧） | 运行手册 E 里在恢复后关闭 |
 | 5 | T04 §4.9 | `POST /v2/resume` 的响应体为 `{"stopped":false,"since":null,"by":null}`；重复的 `stop` 幂等且不写审计 | §3.9 |
 | 6 | T08 §4.10 | 第 1 代（出厂）与当前、`good`、固定代际一样不参与清理；按 T12 §4.12 增加镜像变化后的软件包重放，失败不触发回滚；导入的当前代际置 `tainted` | §3.2、§4.4、§5.3 |
-| 7 | T11 | 给出 LISA 域敏感文件清单（如 LISA 的 Warden 摘要密钥、网关令牌文件），供导出排除；并列出 `lisa` 级重置清除的目录 | §5.3 |
+| 7 | T11 | 给出 LISA 域敏感文件清单（如 LISA 的 Warden 摘要密钥、网关令牌文件），供导出排除；并列出 `lisa` 级重置清除的目录。**已给出**：[T11 §4.12.1](./T11-lisa-integration.md#4121-凭据与配对状态状态导出排除f07-11-第-7-条)（没有网关令牌文件） | §5.3 |
 | 8 | T03 §4.2（清单、撤销与“迁移不改写审计”已在 T03-2 采纳；`audit/imported/` 随 T03-15） | 每级迁移在 `prepare` 时写 `backup/<from>/manifest.json`（§5.2，格式跨版本稳定），并提供撤销（journal 的 `undo` 阶段，供 `rescue restore-backup`）；迁移永不改写已有审计记录（T03 现在写“审计在迁移时可能也在被迁移”）；`audit/imported/` 与 `quarantine/` 一样不参与链校验；T03 §4.2 “回退要用 state export 的备份”改为“7 天内撤销迁移，之后用 state export” | §3.6、§4.2、§4.5 |
