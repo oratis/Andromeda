@@ -112,6 +112,20 @@ fn only_the_covered_fields_count() {
         with(&|s| s["classification"]["executable"] = json!(false)),
         with(&|s| s["classification"]["packages"] = json!(["curl", "git"])),
         with(&|s| s["classification"]["adds_secret_refs"] = json!([])),
+        with(&|s| s["classification"]["ring"] = json!("ring2")),
+        with(&|s| s["classification"]["direction"] = json!("tighten")),
+        with(&|s| {
+            s["classification"]["kinds"] = json!(["service"]);
+        }),
+        with(&|s| {
+            s["classification"]["adds_egress"] = json!(["api.example.com"]);
+        }),
+        with(&|s| {
+            s["operations"][2] = json!({"op": "put", "domain": "lisa",
+                "path": s["operations"][2]["path"], "mode": "0644",
+                "sha256": "2".repeat(64), "size": 1});
+        }),
+        with(&|s| s["operations"][2]["path"] = json!("skills/日记 ete/SKILL.md")),
     ] {
         assert_ne!(other, expected);
     }

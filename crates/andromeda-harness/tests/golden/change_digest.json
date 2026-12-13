@@ -1,5 +1,5 @@
 {
-  "about": "The digest an approval binds to (T08 §4.5), computed from a change as GET /v2/changes/{id} serves it: andromeda_harness::change::DigestInput read from `served` (other fields ignored), then .digest() (change_digest). `canonical` is the exact input hashed: keys sorted, no whitespace, a put's size left out, kinds in HarnessKind's declaration order.",
+  "about": "The digest an approval binds to (T08 §4.5), computed from a change as GET /v2/changes/{id} serves it: andromeda_harness::change::DigestInput read from `served` (other fields ignored), then .digest() (change_digest). `canonical` is the exact input hashed: keys sorted, no whitespace, a put's size left out, kinds in HarnessKind's declaration order; strings are UTF-8 with non-ASCII unescaped and serde_json's escapes for control characters (one path here is non-ASCII).",
   "served": {
     "base_generation": 7,
     "proposer": "harness",
@@ -23,7 +23,7 @@
       {
         "op": "delete",
         "domain": "lisa",
-        "path": "skills/old/SKILL.md"
+        "path": "skills/日记 été/SKILL.md"
       }
     ],
     "classification": {
@@ -51,8 +51,8 @@
     "rationale": "asked for",
     "state": "awaiting_approval",
     "session": "3f2a9c4e-1b7d-4e6a-8c5f-9d0e2a1b3c4d",
-    "digest": "2cda52bf99d0264c2e053e53b18f33e3a98b5788a5407a043c0fcc478b439464"
+    "digest": "cf21642620a13c65f27ff07b83c9ae0927720b1028ea09a065b9c8f34766c6c8"
   },
-  "canonical": "{\"base_generation\":7,\"classification\":{\"adds_egress\":[\"api.example.com\",\"cdn.example.com\"],\"adds_secret_refs\":[\"api_key\"],\"direction\":\"loosen\",\"executable\":true,\"kinds\":[\"service\",\"model_route\"],\"packages\":[\"git\",\"curl\"],\"ring\":\"ring1\"},\"operations\":[{\"domain\":\"andromeda\",\"mode\":\"0644\",\"op\":\"put\",\"path\":\"models/routes.toml\",\"sha256\":\"b23f2568b67c0b7e06fa11e2af1dc73663212137c19ab1f4edfc7912c8a9a924\"},{\"domain\":\"andromeda\",\"mode\":\"0755\",\"op\":\"put\",\"path\":\"services/web.toml\",\"sha256\":\"16f4181f4674de1f6d7088af2b5700f4112065ec18095fcdca37be75de6c5ad7\"},{\"domain\":\"lisa\",\"op\":\"delete\",\"path\":\"skills/old/SKILL.md\"}],\"proposer\":\"harness\"}",
-  "digest": "2cda52bf99d0264c2e053e53b18f33e3a98b5788a5407a043c0fcc478b439464"
+  "canonical": "{\"base_generation\":7,\"classification\":{\"adds_egress\":[\"api.example.com\",\"cdn.example.com\"],\"adds_secret_refs\":[\"api_key\"],\"direction\":\"loosen\",\"executable\":true,\"kinds\":[\"service\",\"model_route\"],\"packages\":[\"git\",\"curl\"],\"ring\":\"ring1\"},\"operations\":[{\"domain\":\"andromeda\",\"mode\":\"0644\",\"op\":\"put\",\"path\":\"models/routes.toml\",\"sha256\":\"b23f2568b67c0b7e06fa11e2af1dc73663212137c19ab1f4edfc7912c8a9a924\"},{\"domain\":\"andromeda\",\"mode\":\"0755\",\"op\":\"put\",\"path\":\"services/web.toml\",\"sha256\":\"16f4181f4674de1f6d7088af2b5700f4112065ec18095fcdca37be75de6c5ad7\"},{\"domain\":\"lisa\",\"op\":\"delete\",\"path\":\"skills/日记 été/SKILL.md\"}],\"proposer\":\"harness\"}",
+  "digest": "cf21642620a13c65f27ff07b83c9ae0927720b1028ea09a065b9c8f34766c6c8"
 }

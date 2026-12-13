@@ -426,6 +426,8 @@ put 取 `{op,domain,path,mode,sha256}`，delete 只取 `{op,domain,path}`；标�
 唯一的实现是 `andromeda_harness::change::change_digest`（`Proposal::content_digest` 调用它）；客户端拿到上面的变更记录（或变更事项的 `details`）时，
 读成 `andromeda_harness::change::DigestInput`（其余字段忽略）再调 `.digest()`，就得到与内核相同的摘要，可在批准前核对（发布第 35 项，Track C 的 `approvals approve`）。
 记录里摘要需要的字段都已给出：每个 put（文本文件也一样）的 `mode` 与 `sha256`、`proposer`、与 `ChangeClassification` 的 serde 形式相同的 `classification`。
+规范化 JSON 的写法：对象的键按字节序排序，没有空白；字符串按 UTF-8 写出，非 ASCII 字符不转义，控制字符与 `"`、`\` 按 serde_json 转义（`\n`、`\u001f` 这类小写十六进制）；
+集合字段（`kinds`、`adds_egress` 等）按记录里给出的顺序，读成类型后的顺序与内核写出的相同。
 测试向量（另行计算）在 [`tests/golden/change_digest.json`](../../../crates/andromeda-harness/tests/golden/change_digest.json)，
 守护进程侧的 `the_digest_is_computed_from_what_is_served` 从 `GET /v2/changes/{id}` 与事项详情算出同一摘要。
 
