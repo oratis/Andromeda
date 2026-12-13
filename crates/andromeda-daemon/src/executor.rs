@@ -1,0 +1,296 @@
+//! The executor service inside `andromedad` (T06-10, T06 §4.12; Track B,
+//! coordinator 2026-12-12): Track B's `ExecService` over startup step 7's
+//! [`HelperLink`], filling [`crate::boot::Booted::exec`] for `/v2/exec`
+//! (Track C's routes) and the kernel's own runs (T08's package step and
+//! `packages.present`).
+//!
+//! - **The backend** ([`LinkBackend`]) takes the helper's client from the
+//!   link on every call, as the stop hooks do, so a reconnect needs no
+//!   swap; without a helper every call is `sandbox_unavailable`. Its
+//!   capabilities are the connection's handshake, the floor for spawn
+//!   requirements (#313 review): a push lowers the posture, never what a
+//!   spawn must have.
+//! - **The context** ([`KernelExec`]) is the kernel context's snapshot:
+//!   the stop flag, the posture and its digest, the generation, and the
+//!   `[exec]` and `[ceiling]` rules of the generation in force.
+//! - **Authorization** stays with the callers: the harness's executions
+//!   name the call T02 allowed (`ExecOrigin::Authorized`, checked against
+//!   the session service's calls), an operator's are the operator's, and
+//!   the kernel's own runs are `ExecOrigin::Kernel`.
+//! - **Not yet**: the egress proxy (T06-11) does not run, so no proxy
+//!   credential is handed out (`egress: None`), and the deployment
+//!   configuration's `[executor]` section (T06 §5) is not parsed: its
+//!   defaults apply.
+
+use std::sync::Arc;
+
+use andromeda_core::{GenerationId, NetworkNeed, Posture, PostureKind};
+use andromeda_executor::backend::{BackendError, BoxFut, SandboxBackend};
+use andromeda_executor::profile::{self, PathContext, ProfileSet};
+use andromeda_executor::proto::{
+    Account, AptRequest, HelperCapabilities, KillAllOk, LiveSpawn, ProfileName, SpawnId,
+    SpawnRequest,
+};
+use andromeda_executor::spawner::{ControlEvent, ProcessConnection, SpawnerClient};
+use andromeda_executor::store::{
+    AuditEvent, AuditSink, ExecContext, ExecRules, PolicyLimits, StoreError,
+};
+use andromeda_executor::{ExecConfig, ExecService};
+use andromeda_policy::RuleSet;
+use andromeda_runtime::sessions::{KernelContext as _, SessionService};
+use andromeda_runtime::{AuditLog, Durability};
+use chrono::Utc;
+use tokio::sync::broadcast;
+
+use crate::kernel::BootContext;
+use crate::posture::HelperLink;
+
+/// T06 §5's `[executor]` defaults, until the section is parsed.
+pub mod defaults {
+    use std::time::Duration;
+
+    pub const MAX_CONCURRENT_EXEC_PER_SESSION: usize = 4;
+    pub const KILL_GRACE: Duration = Duration::from_secs(5);
+    pub const KEEPALIVE: Duration = Duration::from_secs(15);
+    pub const AUTHORIZATION_TTL_SECONDS: i64 = 300;
+    pub const SPILL_MAX_BYTES: u64 = 256 * 1024 * 1024;
+    pub const SPILL_RETENTION: Duration = Duration::from_secs(24 * 3600);
+    /// T06 §4.12.6: the client gives up after 120 s.
+    pub const CLIENT_STALL: Duration = Duration::from_secs(120);
+    /// T06 §4.12.10.
+    pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(30);
+    /// How long a finished execution answers `/signal`.
+    pub const RETENTION: Duration = Duration::from_secs(600);
+}
+
+/// Step 7's helper link as the executor's backend (see the module).
+pub struct LinkBackend {
+    link: HelperLink,
+    /// `subscribe` never takes a client's control events: `maintain` must
+    /// be their first subscriber (#313). `ExecService` does not use them.
+    events: broadcast::Sender<ControlEvent>,
+}
+
+impl LinkBackend {
+    #[must_use]
+    pub fn new(link: HelperLink) -> Self {
+        Self {
+            link,
+            events: broadcast::channel(1).0,
+        }
+    }
+
+    fn client(&self) -> Result<Arc<SpawnerClient>, BackendError> {
+        self.link.current().ok_or(BackendError::Unavailable)
+    }
+}
+
+impl SandboxBackend for LinkBackend {
+    fn name(&self) -> String {
+        self.link
+            .handshake()
+            .map_or_else(|| "none".to_owned(), |caps| caps.backend.clone())
+    }
+
+    fn capabilities(&self) -> Option<HelperCapabilities> {
+        self.link.handshake().map(|caps| (*caps).clone())
+    }
+
+    fn spawn(&self, request: SpawnRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        Box::pin(async move { Ok(self.client()?.spawn(request).await?) })
+    }
+
+    fn apt(&self, request: AptRequest) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        Box::pin(async move { Ok(self.client()?.apt(request).await?) })
+    }
+
+    fn attach(&self, id: SpawnId) -> BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        Box::pin(async move { Ok(self.client()?.attach(id).await?) })
+    }
+
+    fn list(&self) -> BoxFut<'_, Result<Vec<LiveSpawn>, BackendError>> {
+        Box::pin(async move { Ok(self.client()?.list().await?) })
+    }
+
+    fn kill_all(
+        &self,
+        accounts: Vec<Account>,
+        block_new: bool,
+    ) -> BoxFut<'_, Result<KillAllOk, BackendError>> {
+        Box::pin(async move { Ok(self.client()?.kill_all(&accounts, block_new).await?) })
+    }
+
+    fn unblock(&self, accounts: Vec<Account>) -> BoxFut<'_, Result<(), BackendError>> {
+        Box::pin(async move { Ok(self.client()?.unblock(&accounts).await?) })
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<ControlEvent> {
+        self.events.subscribe()
+    }
+}
+
+/// The kernel context as the executor reads it (see the module).
+pub struct KernelExec {
+    context: Arc<BootContext>,
+}
+
+impl KernelExec {
+    #[must_use]
+    pub const fn new(context: Arc<BootContext>) -> Self {
+        Self { context }
+    }
+}
+
+impl ExecContext for KernelExec {
+    fn stopped(&self) -> bool {
+        self.context.snapshot().stopped
+    }
+
+    fn posture(&self) -> Posture {
+        (*self.context.snapshot().posture).clone()
+    }
+
+    fn posture_digest(&self) -> String {
+        self.context.snapshot().posture_digest.clone()
+    }
+
+    fn generation(&self) -> GenerationId {
+        self.context.snapshot().generation
+    }
+
+    fn rules(&self) -> ExecRules {
+        let snapshot = self.context.snapshot();
+        exec_rules(&snapshot.rules, snapshot.posture.kind)
+    }
+}
+
+/// T02's `[exec]` and `[ceiling]` as `ExecService` enforces them. Without
+/// an `[exec]` section the default profile is the factory one and the
+/// ceiling is the maximum.
+#[must_use]
+pub fn exec_rules(rules: &RuleSet, kind: PostureKind) -> ExecRules {
+    let compiled = rules.compiled();
+    let limits = |l: &andromeda_policy::rules::schema::ExecLimits| PolicyLimits {
+        wall_seconds: l.wall_seconds,
+        memory_bytes: l.memory_bytes,
+        max_processes: l.max_processes,
+        output_bytes: l.output_bytes,
+    };
+    let ceiling = limits(&compiled.ceiling.exec);
+    let (default_profile, max) = compiled.exec.as_ref().map_or_else(
+        || (profile::DEFAULT_PROFILE.to_owned(), ceiling),
+        |exec| (exec.default_profile.clone(), limits(&exec.max)),
+    );
+    let max_network: NetworkNeed = match kind {
+        PostureKind::Disposable => compiled.ceiling.exec_max_network.disposable,
+        PostureKind::Personal => compiled.ceiling.exec_max_network.personal,
+    };
+    ExecRules {
+        // The rules compiled only with a valid profile name (T02 §4.7).
+        default_profile: ProfileName::new(&default_profile)
+            .or_else(|_| ProfileName::new(profile::DEFAULT_PROFILE))
+            .unwrap_or_else(|_| unreachable!("the factory profile name is valid")),
+        max,
+        ceiling,
+        max_network,
+    }
+}
+
+/// T03's audit log as the executor's sink.
+pub struct ExecAudit {
+    log: AuditLog,
+}
+
+impl ExecAudit {
+    #[must_use]
+    pub const fn new(log: AuditLog) -> Self {
+        Self { log }
+    }
+}
+
+impl AuditSink for ExecAudit {
+    fn append(&self, event: AuditEvent) -> BoxFut<'_, Result<u64, StoreError>> {
+        Box::pin(async move {
+            let mut record =
+                andromeda_runtime::AuditEvent::new(event.kind, event.principal, event.summary);
+            record.session = event.session;
+            record.call = event.call;
+            record.data = event.data;
+            self.log
+                .append(record, Durability::Sync, Utc::now())
+                .await
+                .map_err(|e| StoreError::Unavailable(e.to_string()))
+        })
+    }
+}
+
+/// What the executor service is made of at startup.
+pub struct Parts<'a> {
+    pub paths: &'a andromeda_core::Paths,
+    pub config: &'a crate::config::DeploymentConfig,
+    pub accounts: &'a crate::accounts::ResolvedAccounts,
+    pub context: Arc<BootContext>,
+    pub sessions: SessionService,
+    pub audit: AuditLog,
+    pub helper: HelperLink,
+}
+
+/// Open the executor service over step 7's link (see the module). It
+/// settles what a previous instance left in its in-flight table
+/// (`exec.finished`, `orphaned`).
+///
+/// # Errors
+/// Its directories cannot be made, or the audit log refuses a record.
+pub async fn open(parts: Parts<'_>) -> Result<ExecService, String> {
+    let paths = parts.paths;
+    let spill_dir = paths.cache_dir().join("exec");
+    let inflight_dir = paths.kernel_dir().join("exec");
+    for (dir, mode) in [(&spill_dir, 0o750), (&inflight_dir, 0o700)] {
+        crate::boot::create_dirs(dir, mode).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    // Spill files get the harness's group (T06 §4.12.7), so LISA can read
+    // an execution's full output; `LISA_HOME`'s group is that group. Without
+    // it (`andromeda-init` makes it) they stay the kernel's alone.
+    let spill_gid = std::fs::metadata(paths.lisa_home())
+        .map(|m| std::os::unix::fs::MetadataExt::gid(&m))
+        .ok();
+    let config = ExecConfig {
+        max_concurrent_exec: usize::try_from(parts.config.limits.max_concurrent_exec)
+            .unwrap_or(usize::MAX),
+        max_concurrent_exec_per_session: defaults::MAX_CONCURRENT_EXEC_PER_SESSION,
+        kill_grace: defaults::KILL_GRACE,
+        keepalive: defaults::KEEPALIVE,
+        authorization_ttl: chrono::Duration::seconds(defaults::AUTHORIZATION_TTL_SECONDS),
+        spill_max_bytes: defaults::SPILL_MAX_BYTES,
+        spill_retention: defaults::SPILL_RETENTION,
+        spill_gid,
+        client_stall: defaults::CLIENT_STALL,
+        spawn_timeout: defaults::SPAWN_TIMEOUT,
+        retention: defaults::RETENTION,
+        spill_dir,
+        inflight_path: inflight_dir.join("inflight.json"),
+        control_socket: parts.config.control_socket(paths),
+        tool_account: parts.config.accounts.tool.clone(),
+        // T06 §10 #6: the tool account's HOME, kept with the workspace.
+        tool_home: paths.workspace().join(".home"),
+        kernel_uid: parts.accounts.kernel,
+        egress: None,
+    };
+    let profiles = ProfileSet::from_texts(
+        profile::builtin::FACTORY,
+        &PathContext {
+            paths: paths.clone(),
+            tool_uid: parts.accounts.tool,
+        },
+    );
+    ExecService::open(
+        Arc::new(LinkBackend::new(parts.helper)),
+        profiles,
+        Arc::new(KernelExec::new(parts.context)),
+        Arc::new(crate::calls::SessionCalls::new(parts.sessions)),
+        Arc::new(ExecAudit::new(parts.audit)),
+        config,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}

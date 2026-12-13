@@ -25,8 +25,9 @@
 //! After step 8, before step 9, the safe-mode marker is read (T04-12):
 //! [`Booted::held`] is what step 13 must not start, and after a rollback
 //! it made, step 13 calls `SafeMode::lisa_ready` once LISA is ready. The
-//! executor service over the helper (T06-10) is not a step of its own:
-//! `/v2/exec` answers `sandbox_unavailable` until it is wired.
+//! executor service over the helper (T06-10, [`crate::executor`]) is not
+//! a step of its own: it opens right after step 7, over its helper link,
+//! and serves `/v2/exec` and the kernel's own runs.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -178,10 +179,15 @@ pub struct Booted {
     pub supervisor: Option<Arc<crate::supervisor::Supervisor>>,
     /// The generation active at this start (step 8).
     pub generation: GenerationId,
-    /// The executor service (T06), once boot step 7 has connected the
-    /// helper. `None` until then: `/v2/exec` answers 503
-    /// `sandbox_unavailable`.
+    /// The executor service (T06-10, [`crate::executor`]) over step 7's
+    /// helper link, opened after step 7 whether or not the helper is
+    /// connected: without one every run is 503 `sandbox_unavailable`.
+    /// `None` only when it could not open (logged); `/v2/exec` then
+    /// answers the same.
     pub exec: Option<Arc<dyn crate::exec::ExecPort>>,
+    /// The same service, for the kernel's own runs (T08's package step and
+    /// `packages.present`, through `andromeda_harness`'s `ExecRunner`).
+    pub executor: Option<Arc<andromeda_executor::ExecService>>,
     /// Step 7: the posture in force (T07), behind `GET /v2/posture`, and
     /// kept current while serving.
     pub posture: Arc<crate::posture::PostureState>,
@@ -398,6 +404,28 @@ async fn boot_locked(
         posture_step(paths, &config, &resolved, &context, &storage, now).await,
     )
     .await?;
+    let helper = crate::posture::HelperLink::new(helper);
+    // The executor service over the link (T06-10): it serves `/v2/exec`
+    // and the kernel's own runs whether or not the helper is connected yet
+    // (without one, every run is `sandbox_unavailable`). One that cannot
+    // open leaves executions refused, not the kernel down.
+    let exec = match crate::executor::open(crate::executor::Parts {
+        paths,
+        config: &config,
+        accounts: &resolved,
+        context: Arc::clone(&context),
+        sessions: session_service.clone(),
+        audit: storage.audit.clone(),
+        helper: helper.clone(),
+    })
+    .await
+    {
+        Ok(service) => Some(Arc::new(service)),
+        Err(error) => {
+            tracing::error!(%error, "the executor service could not open: executions are refused");
+            None
+        }
+    };
     Ok(Booted {
         paths: paths.clone(),
         config,
@@ -438,9 +466,12 @@ async fn boot_locked(
         hidden_at_spawn: Arc::default(),
         supervisor: None,
         generation,
-        exec: None,
+        exec: exec
+            .clone()
+            .map(|service| service as Arc<dyn crate::exec::ExecPort>),
+        executor: exec,
         posture,
-        helper: crate::posture::HelperLink::new(helper),
+        helper,
         _lock: lock,
     })
 }
@@ -921,7 +952,7 @@ fn remove_key_leftovers(kernel: &Path) -> std::io::Result<()> {
 
 /// Create `path` and every missing parent with exactly `mode` (the umask
 /// is 0077, which would make missing parents 0700).
-fn create_dirs(path: &Path, mode: u32) -> std::io::Result<()> {
+pub(crate) fn create_dirs(path: &Path, mode: u32) -> std::io::Result<()> {
     let missing: Vec<&Path> = path.ancestors().take_while(|p| !p.exists()).collect();
     for dir in missing.into_iter().rev() {
         create_dir(dir, mode)?;
@@ -1492,8 +1523,8 @@ async fn health(State(s): State<HealthState>) -> Json<Value> {
     } else if safe_mode.active {
         "safe_mode"
     } else {
-        // The executor service is not wired yet (T06-10): commands cannot
-        // run whatever the posture says, so never "ok".
+        // Steps 10–11 and 14 are not run yet: never "ok" (the executor
+        // service runs, but nothing a tool needs besides it does).
         "degraded"
     };
     let tail = s

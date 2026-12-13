@@ -1302,6 +1302,16 @@ POST /v2/exec/{id}/resize   {"rows":50,"cols":132}         → ExecService::resi
 - **后端**：`HelperBackend` 在控制连接断开后不再报告能力，新请求得到 503 `sandbox_unavailable`；能力推送丢失（lagged）时继续监听。T04 重连后用 `ExecService::replace_backend` 换上新的后端，进行中的执行保留原连接。`spawn` 最多等待 `spawn_timeout`（30 秒）。
 - **路径**：`cwd` 与 `write_roots` 在 `andromedad` 里解析符号链接，但路径可以尚不存在，工具进程可能在启动器打开它之前放一个符号链接进去；启动器打开写授予时不跟随符号链接（§4.7，T06-4），挡住这一点。
 
+**在 `andromedad` 里接入**（协调方 2026-12-12：Track B；[`crates/andromeda-daemon/src/executor.rs`](../../../crates/andromeda-daemon/src/executor.rs)，测试在 [`tests/executor.rs`](../../../crates/andromeda-daemon/tests/executor.rs)）：
+- **何时打开**：启动第 7 步之后紧接着打开，填进 `Booted.exec`（Track C 的 `/v2/exec` 路由经 `ExecPort` 用它）与 `Booted.executor`（内核自己的运行：T08 的软件包步骤与 `packages.present`，经 `ExecRunner`）。助手连没连上都打开：没连上时每次运行都是 `sandbox_unavailable`。打不开（目录建不成、审计拒绝写在途表的残留项）时记日志，执行一律被拒，内核照常运行。
+- **后端 `LinkBackend`**：每次调用都从第 7 步的 `HelperLink` 取当前连接（与停止钩子一样），重连不用换后端。能力取连接的握手：这是 spawn 要求的下限（#313 评审），推送只能调低姿态，不能调低 spawn 必须具备的东西；有对抗测试。`subscribe` 从不取连接的控制事件（`maintain` 必须第一个订阅，#313）。
+- **上下文 `KernelExec`**：取内核上下文的快照，包括停止标志、姿态与摘要、代际，以及当前代际的 `[exec]`（缺省档位、`max`）与内置 `[ceiling]`（`exec`、按姿态的 `exec_max_network`）。没有 `[exec]` 时缺省档位是出厂的 `workspace`，上限取天花板。
+- **审计 `ExecAudit`**：写进 T03 的审计日志，同步落盘。
+- **还没有的**：
+  - 出网代理（T06-11）还没跑，所以不发代理凭据（`egress: None`）；
+  - 部署配置的 `[executor]` 段（§5）还不解析，用它的缺省值；
+  - 落盘文件的组取 `LISA_HOME` 的组，没有时只属内核。
+
 测试：[`tests/exec_service.rs`](../../../crates/andromeda-executor/tests/exec_service.rs)，用脚本化的假后端覆盖 A14、A15 与 §4.12 的各条失败路径。另有：
 - 客户端不读时墙钟仍然生效，卡住超过 `client_stall` 后被断开；
 - 截断后仍发保活，宽限期后发 KILL，关闭响应即关闭进程连接；
