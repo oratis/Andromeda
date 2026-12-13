@@ -245,7 +245,7 @@ pub enum Marker {
 
 /// Read `anchors.jsonl`. A partial last line (a crash during an append) is
 /// ignored, and cut off when `repair` is set; any other bad line is an error.
-fn read_anchors(dir: &Path, repair: bool) -> Result<Vec<Anchor>, AuditError> {
+pub(crate) fn read_anchors(dir: &Path, repair: bool) -> Result<Vec<Anchor>, AuditError> {
     let path = dir.join(ANCHORS);
     let bytes = match fs::read(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -293,7 +293,7 @@ fn append_anchor(dir: &Path, anchor: &Anchor) -> Result<(), AuditError> {
     sync_dir(dir)
 }
 
-fn latest_pruned(anchors: &[Anchor]) -> Option<(u64, String)> {
+pub(crate) fn latest_pruned(anchors: &[Anchor]) -> Option<(u64, String)> {
     anchors.iter().rev().find_map(|a| match a {
         Anchor::Pruned(p) => Some((p.pruned_through_seq, p.last_hash.clone())),
         Anchor::Marker(_) => None,
@@ -347,11 +347,11 @@ fn write_head(dir: &Path, head: &HeadFile) -> Result<(), AuditError> {
     sync_dir(dir)
 }
 
-fn read_head(dir: &Path) -> Option<HeadFile> {
+pub(crate) fn read_head(dir: &Path) -> Option<HeadFile> {
     serde_json::from_slice(&fs::read(dir.join(HEAD)).ok()?).ok()
 }
 
-fn remove_head(dir: &Path) -> Result<(), AuditError> {
+pub(crate) fn remove_head(dir: &Path) -> Result<(), AuditError> {
     match fs::remove_file(dir.join(HEAD)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(AuditError::Io {
             path: dir.join(HEAD),
@@ -461,6 +461,47 @@ fn opened_at(path: &Path, now: DateTime<Utc>) -> DateTime<Utc> {
         .map_or(now, |(_, _, ts)| ts)
 }
 
+/// The stored line of `event` as record `seq` after `prev`, checked: what
+/// the writer appends online, and the offline interface (§4.7.4) the same.
+pub(crate) fn record_line(
+    event: AuditEvent,
+    seq: u64,
+    prev: &str,
+    ts: DateTime<Utc>,
+) -> Result<Vec<u8>, String> {
+    let record = AuditRecord {
+        v: 1,
+        seq,
+        ts,
+        prev: prev.to_owned(),
+        kind: event.kind.to_owned(),
+        principal: event.principal,
+        session: event.session,
+        call: event.call,
+        change: event.change,
+        generation: event.generation,
+        summary: event.summary.chars().take(200).collect(),
+        data: event.data,
+    };
+    record.validate().map_err(|e| e.to_string())?;
+    serde_json::to_vec(&record).map_err(|e| e.to_string())
+}
+
+/// The highest sequence number known to have been used (quarantine
+/// anchors, `head.json`), at least `start`: a quarantine never reuses one.
+pub(crate) fn known_max(anchors: &[Anchor], head: Option<&HeadFile>, start: u64) -> u64 {
+    anchors
+        .iter()
+        .filter_map(|a| match a {
+            Anchor::Marker(Marker::Quarantined { resume_seq, .. }) => {
+                Some(resume_seq.saturating_sub(1))
+            }
+            _ => None,
+        })
+        .chain(head.map(|h| h.seq))
+        .fold(start, u64::max)
+}
+
 /// Startup step 6 (T03 §4.4.3): finish an interrupted quarantine or
 /// retention, check segment continuity, walk the active segment (from
 /// `head.json` when it is valid), repair a torn tail, and handle a broken
@@ -485,16 +526,7 @@ pub fn open_audit(
     let head = read_head(dir);
     let start = pruned.unwrap_or_else(|| (0, GENESIS_HASH.to_owned()));
     // Numbers known to have been used, so a quarantine never reuses one.
-    let known_max = anchors
-        .iter()
-        .filter_map(|a| match a {
-            Anchor::Marker(Marker::Quarantined { resume_seq, .. }) => {
-                Some(resume_seq.saturating_sub(1))
-            }
-            _ => None,
-        })
-        .chain(head.as_ref().map(|h| h.seq))
-        .fold(start.0, u64::max);
+    let known_max = known_max(&anchors, head.as_ref(), start.0);
     let refuse = settings.on_broken_chain == OnBrokenChain::Refuse;
 
     let Some((last_first, last_path)) = segments.last().cloned() else {
@@ -735,7 +767,7 @@ fn finish_prune(dir: &Path, pruned: Option<&(u64, String)>) -> Result<usize, Aud
 
 /// The last record before segment `index`: the end of the previous segment,
 /// or the newest pruning anchor, or the genesis.
-fn expected_before(
+pub(crate) fn expected_before(
     segments: &[(u64, PathBuf)],
     index: usize,
     start: &(u64, String),
@@ -799,7 +831,7 @@ fn move_quarantined(dir: &Path, marker: &Marker) -> Result<(), AuditError> {
 /// Quarantine `segments[index..]`: the anchor first, then `head.json` goes,
 /// then the moves, then the segment the chain resumes in.
 #[allow(clippy::too_many_arguments)]
-fn quarantine(
+pub(crate) fn quarantine(
     dir: &Path,
     anchors: &mut Vec<Anchor>,
     segments: &[(u64, PathBuf)],
@@ -1044,22 +1076,7 @@ impl AuditLog {
             return Err(AuditError::UnknownKind(event.kind.to_owned()));
         }
         Ok(Append::new(LogId::new(AUDIT_LOG), move |ctx| {
-            let record = AuditRecord {
-                v: 1,
-                seq: ctx.seq,
-                ts,
-                prev: ctx.prev.to_owned(),
-                kind: event.kind.to_owned(),
-                principal: event.principal,
-                session: event.session,
-                call: event.call,
-                change: event.change,
-                generation: event.generation,
-                summary: event.summary.chars().take(200).collect(),
-                data: event.data,
-            };
-            record.validate().map_err(|e| e.to_string())?;
-            serde_json::to_vec(&record).map_err(|e| e.to_string())
+            record_line(event, ctx.seq, ctx.prev, ts)
         }))
     }
 

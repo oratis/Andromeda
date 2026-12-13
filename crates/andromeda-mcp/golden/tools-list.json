@@ -214,7 +214,7 @@
         ],
         "type": "object"
       },
-      "name": "andromeda_change_withdraw"
+      "name": "andromeda_change_retract"
     },
     {
       "annotations": {

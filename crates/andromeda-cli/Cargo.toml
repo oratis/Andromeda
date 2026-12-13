@@ -14,6 +14,9 @@ path = "src/main.rs"
 [dependencies]
 andromeda-core.workspace = true
 andromeda-env.workspace = true
+# rescue's direct mode works on the capability store through T08's offline
+# entry points (`apply::rescue`, T10 §4.8): no format is reimplemented.
+andromeda-harness.workspace = true
 # The MCP server of T09 (`andromeda mcp serve`, T10-10). It has no transport,
 # HTTP or async dependency (serde_json, andromeda-core, sha2), so the CLI
 # gains none (tests/ci/check-cli-deps.sh).
@@ -21,10 +24,16 @@ andromeda-mcp.workspace = true
 andromeda-policy.workspace = true
 andromeda-runtime.workspace = true
 chrono.workspace = true
-clap.workspace = true
+# `string`: the completions rebuild the command without its hidden entry
+# points, with names that are not `'static` (no extra crate).
+clap = { workspace = true, features = ["string"] }
+# `andromeda completions bash|zsh|fish` (T10 §4.6.11, T10-19): the version
+# the owner approved for download (coordinator, 2026-12-12), pinned.
+clap_complete = "=4.6.12"
 # Safe wrappers for getuid (the 401 explanation, T10 §4.3) and terminal echo
 # control (`keys add`, T10-5). Already in the lockfile through tempfile.
-rustix = { version = "1.1.6", features = ["fs", "process", "termios"] }
+# `thread`: rescue's direct mode becomes the kernel account (T10-17).
+rustix = { version = "1.1.6", features = ["fs", "process", "termios", "thread"] }
 serde.workspace = true
 serde_json.workspace = true
 # Wipes the buffers that hold a key in `keys add` (T10-5); already in the
@@ -53,6 +62,9 @@ signal-hook = "0.4"
 # header included) rather than a stub that could agree with a wrong client.
 # Every entry below is already in the lockfile, so this adds no package.
 andromeda-daemon.workspace = true
+# rescue's store steps (T10-17) are tested on a real capability store, laid
+# out as andromedad's preflight lays out LISA_HOME.
+andromeda-lisa.workspace = true
 # The rescue tests build volumes through the runtime's fault hooks
 # (`volume::{Faults, Options, ensure_volume_with}`), which are compiled only
 # with `fault-injection` (T03-12). Test builds only: the shipped CLI keeps
