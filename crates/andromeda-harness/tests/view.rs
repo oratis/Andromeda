@@ -517,7 +517,7 @@ fn the_view_names_lisas_mcp_servers() {
     assert_eq!(item("tools", "mcp").mcp_servers, names(&["alpha", "zeta"]));
     assert_eq!(item("hooks", "notes").mcp_servers, names(&["notes-db"]));
     assert_eq!(item("hooks", "table").mcp_servers, names(&["bare"]));
-    assert_eq!(item("hooks", "quiet").mcp_servers, None);
+    assert_eq!(item("hooks", "quiet").mcp_servers, Some(Vec::new()));
     assert_eq!(item("hooks", "andromeda").mcp_servers, None);
     assert_eq!(item("tools", "repo_digest").mcp_servers, None);
     let broken = item("hooks", "broken");

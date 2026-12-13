@@ -1132,7 +1132,15 @@ fn doctor(message: &DoctorMsg) -> String {
             line
         }
         DoctorMsg::McpServersNone => "LISA 没有配置第三方 MCP 服务器".to_owned(),
-        DoctorMsg::McpServersUnsandboxed { servers, unnamed } => {
+        DoctorMsg::McpServersUnreported { plugins } => format!(
+            "andromedad 没有说 {} 是否配置了 MCP 服务器（`mcp_servers` 之前的 andromedad）",
+            plugins.join("、")
+        ),
+        DoctorMsg::McpServersUnsandboxed {
+            servers,
+            unnamed,
+            unreported,
+        } => {
             let mut line = if servers.is_empty() {
                 String::from("LISA 有第三方 MCP 配置")
             } else {
@@ -1150,8 +1158,11 @@ fn doctor(message: &DoctorMsg) -> String {
                     unnamed.join("、")
                 );
             }
+            if !unreported.is_empty() {
+                let _ = write!(line, "；andromedad 没有说 {}", unreported.join("、"));
+            }
             line.push_str(
-                "。本版本里它们不在执行器的沙箱中：本地服务器作为 LISA 自己的子进程运行，带着 LISA 的权限与环境，直到 `andromeda mcp wrap`（v0.2.x）；它们的结果会给会话打上污点",
+                "。本版本里它们不在执行器的沙箱中：本地服务器作为 LISA 自己的子进程运行，带着 LISA 的权限、网络与环境（模型网关令牌与 LISA_WEB_TOKEN 在内），直到 `andromeda mcp wrap`（v0.2.x）；它们的结果会给会话打上污点",
             );
             line
         }

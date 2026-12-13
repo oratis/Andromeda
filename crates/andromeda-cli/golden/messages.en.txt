@@ -329,9 +329,10 @@
 [Doctor::Approvals] none pending
 [Doctor::Approvals] 2 pending, the oldest for 5m 1s
 [Doctor::McpServersNone] no third-party MCP server is configured for LISA
-[Doctor::McpServersUnsandboxed] 2 third-party MCP server(s): github, notes-db (plugin notes). In this version they are not sandboxed by the executor: a local server runs as LISA's own child, with LISA's privileges and environment, until `andromeda mcp wrap` (v0.2.x); their results taint the session
-[Doctor::McpServersUnsandboxed] 1 third-party MCP server(s): github; also in plugins/broken (servers not named here). In this version they are not sandboxed by the executor: a local server runs as LISA's own child, with LISA's privileges and environment, until `andromeda mcp wrap` (v0.2.x); their results taint the session
-[Doctor::McpServersUnsandboxed] LISA has third-party MCP configuration in mcp.json (servers not named here). In this version they are not sandboxed by the executor: a local server runs as LISA's own child, with LISA's privileges and environment, until `andromeda mcp wrap` (v0.2.x); their results taint the session
+[Doctor::McpServersUnsandboxed] 2 third-party MCP server(s): github, notes-db (plugin notes). In this version they are not sandboxed by the executor: a local server runs as LISA's own child with LISA's privileges, network and environment, the model gateway token and LISA_WEB_TOKEN included, until `andromeda mcp wrap` (v0.2.x); their results taint the session
+[Doctor::McpServersUnsandboxed] 1 third-party MCP server(s): github; also in plugins/broken (servers not named here); andromedad did not say about plugins/old. In this version they are not sandboxed by the executor: a local server runs as LISA's own child with LISA's privileges, network and environment, the model gateway token and LISA_WEB_TOKEN included, until `andromeda mcp wrap` (v0.2.x); their results taint the session
+[Doctor::McpServersUnsandboxed] LISA has third-party MCP configuration in mcp.json (servers not named here). In this version they are not sandboxed by the executor: a local server runs as LISA's own child with LISA's privileges, network and environment, the model gateway token and LISA_WEB_TOKEN included, until `andromeda mcp wrap` (v0.2.x); their results taint the session
+[Doctor::McpServersUnreported] andromedad did not say whether plugins/notes, plugins/quiet configure(s) MCP servers (an andromedad from before `mcp_servers`)
 [Doctor::NotStopped] not in emergency stop
 [Doctor::Stopped] The system is in emergency stop (since 2026-12-04T10:00:00Z, triggered by operator). Resume it with `andromeda resume`.
 [Doctor::Stopped] The system is in emergency stop. Resume it with `andromeda resume`.

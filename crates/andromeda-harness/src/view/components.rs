@@ -59,9 +59,11 @@ pub struct Item {
     /// `drift`, `factory_update`).
     pub source: &'static str,
     pub summary: String,
-    /// LISA's `mcp.json`, or a plugin with a `.mcp.json`: the MCP servers
-    /// it configures, by name only (no command, argument, environment or
-    /// URL, which may carry secrets), sorted. Absent for every other item.
+    /// LISA's `mcp.json`, or a plugin: the MCP servers it configures, by
+    /// name only (no command, argument, environment or URL, which may carry
+    /// secrets), sorted; empty for a plugin without a `.mcp.json`. Absent
+    /// for every other item, and where the configuration does not parse
+    /// (`summary` says why), so that absent never reads as "none".
     /// Third-party servers run as LISA's own children in v0.2.0 (T11-15,
     /// `mcp wrap`, is v0.2.x), so `doctor` lists them.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -256,7 +258,8 @@ impl Builder {
     }
 
     /// The LISA domain, from the overlay; the factory plugin is Ring 0.
-    /// `mcp.json` and a plugin's `.mcp.json` give their servers' names.
+    /// `mcp.json` and a plugin's `.mcp.json` give their servers' names; a
+    /// plugin without one, none.
     fn lisa(&mut self, store: &GenerationStore, layout: &Layout) {
         if layout.factory_lisa.is_dir() {
             self.add(Found {
@@ -306,6 +309,7 @@ impl Builder {
                             Err(e) => (None, format!("{file}: {e}")),
                         }
                     }
+                    Some((_, true)) => (Some(Vec::new()), String::new()),
                     _ => (None, String::new()),
                 };
                 self.add(Found {

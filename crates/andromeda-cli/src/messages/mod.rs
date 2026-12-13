@@ -1172,6 +1172,12 @@ pub(crate) enum DoctorMsg {
     McpServersUnsandboxed {
         servers: Vec<String>,
         unnamed: Vec<String>,
+        /// Plugins the answer does not say about.
+        unreported: Vec<String>,
+    },
+    /// Plugins andromedad does not say about, and nothing else to warn of.
+    McpServersUnreported {
+        plugins: Vec<String>,
     },
     Approvals {
         pending: u64,
@@ -2322,6 +2328,7 @@ mod tests {
             DoctorMsg::Generation { .. } => "Generation",
             DoctorMsg::McpServersNone => "McpServersNone",
             DoctorMsg::McpServersUnsandboxed { .. } => "McpServersUnsandboxed",
+            DoctorMsg::McpServersUnreported { .. } => "McpServersUnreported",
             DoctorMsg::Approvals { .. } => "Approvals",
             DoctorMsg::NotStopped => "NotStopped",
             DoctorMsg::Stopped { .. } => "Stopped",
@@ -2386,6 +2393,7 @@ mod tests {
         "LisaWebNotReported",
         "LisaWebReachable",
         "McpServersNone",
+        "McpServersUnreported",
         "McpServersUnsandboxed",
         "NoNewPrivsClear",
         "NoNewPrivsSet",
@@ -2737,14 +2745,20 @@ mod tests {
             DoctorMsg::McpServersUnsandboxed {
                 servers: vec!["github".into(), "notes-db (plugin notes)".into()],
                 unnamed: vec![],
+                unreported: vec![],
             },
             DoctorMsg::McpServersUnsandboxed {
                 servers: vec!["github".into()],
                 unnamed: vec!["plugins/broken".into()],
+                unreported: vec!["plugins/old".into()],
             },
             DoctorMsg::McpServersUnsandboxed {
                 servers: vec![],
                 unnamed: vec!["mcp.json".into()],
+                unreported: vec![],
+            },
+            DoctorMsg::McpServersUnreported {
+                plugins: vec!["plugins/notes".into(), "plugins/quiet".into()],
             },
             DoctorMsg::NotStopped,
             DoctorMsg::Stopped {

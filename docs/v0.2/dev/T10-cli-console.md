@@ -396,10 +396,11 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   从带 `NoNewPrivileges=` 的 systemd 单元里起的终端），并让操作员换一个不带它的 shell 批准；读不到、没有这一行或层数过深时也是 `warn`（“未知”，andromedad 同样拒绝）；只有根本没有 `/proc` 时 `skip`（#318 评审）。CLI 自己从不设置这个标志（`src/privs.rs`；测试见下）；
   `cli_path` 的期望路径取自安装布局（`Paths::bin(Andromeda)`）；离线信息与 `cli_path` 用安装布局的缺省路径，不读部署配置的 `[paths]` 覆盖。
 - **`mcp_servers`**（T11-15 推迟到 v0.2.x，协调方 2026-12-13；T11 §4.4.4 末尾）：读 `GET /v2/harness`，列出 LISA 域条目的 `mcp_servers`（`mcp.json` 的服务器照名字列，插件的写成 `名字 (plugin 插件)`；出厂的 `plugins/andromeda` 不算）。
-  有任何一个就 `warn`：本版本里它们不在执行器的沙箱中，本地服务器作为 LISA 自己的子进程、带着 LISA 的权限与环境运行，直到 `andromeda mcp wrap`（v0.2.x），结果会给会话打污点；没有就 `pass`；404、403 为 `skip`。
+  有任何一个就 `warn`：本版本里它们不在执行器的沙箱中，本地服务器作为 LISA 自己的子进程、带着 LISA 的权限、网络与环境（模型网关令牌与 `LISA_WEB_TOKEN` 在内）运行，直到 `andromeda mcp wrap`（v0.2.x），结果会给会话打污点；没有就 `pass`；404、403 为 `skip`。
+  说不清的不算“没有”（ADR 0007）：应答没有 `components`，或有插件条目没有 `mcp_servers`（新的守护进程对没有 `.mcp.json` 的插件给空列表），且没有别的可警告时为 `skip`；有可警告的时，警告里另列出这些插件。插件名取自守护进程，经净化。
   andromedad 还没有路由 `GET /v2/harness`（T08-4），所以今天这一项是 `skip`，容器启动检查把它记作待完成步骤 `T08-4:harness-not-served`（`tests/images/test-container-boot.sh` 的 `PENDING_SKIPS`）。
   给不出服务器名的配置（`.mcp.json` 不能解析时条目的 `summary` 说明原因，或没有 `mcp_servers` 字段的旧守护进程上的 `mcp.json`）按路径列出，同样 `warn`。
-  测试：`mcp_servers_are_named_and_said_to_run_unsandboxed`（没有时 `pass`；三个名字、不解析的插件按路径、没有 `.mcp.json` 的插件与出厂插件不列；旧守护进程的 `mcp.json`；404 为 `skip`），以及 `every_daemon_string_is_sanitized` 里的服务器名。
+  测试：`mcp_servers_are_named_and_said_to_run_unsandboxed`（没有时 `pass`；三个名字、不解析的插件按路径、空列表的插件与出厂插件不列；旧守护进程的 `mcp.json`；没说的插件单独为 `skip`、与服务器同在时列进警告；插件名经净化；没有 `components` 与 404 为 `skip`），以及 `every_daemon_string_is_sanitized` 里的服务器名。
 - **未实现**：`--probe`（T07 的探测需要守护进程才有的上下文：特权助手的沙箱事实与部署姿态，待 `GET /v2/posture` 的 `report` 接入后由它给出；随 T07-10 之后的 T10-6 后续）与 `--footprint`（M2，F06 §3.10），`hardware probe` 暂留。
 - 测试：`tests/doctor.rs`（真实二进制 + UNIX socket 上的模拟 `andromedad`：健康、今天的 `andromedad`、失败、姿态降级与撤回、401、其他主体、守护进程各处字符串的净化、离线），
   单元测试覆盖每项的判定（T07 §4.10 每一行失败条件各一例）。容器启动测试的 `DOCTOR` 随本项改为硬检查（T12 §6.2）。

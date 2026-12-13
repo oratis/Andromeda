@@ -198,7 +198,6 @@ fn every_case_gets_the_expected_verdict_under_the_factory_rules() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
-/// A decision's strictness: deny over ask over allow.
 /// T11-15 (`mcp wrap`) is deferred to v0.2.x (coordinator, 2026-12-13):
 /// in v0.2.0 a third-party MCP server runs as LISA's own child, so adding
 /// one always needs a person. Every write LISA's tools can make to its MCP
@@ -263,6 +262,7 @@ fn writes_to_lisas_mcp_configuration_always_need_a_person() {
     assert!(judged >= 4 * 2 * actions.len(), "only {judged} judged");
 }
 
+/// A decision's strictness: deny over ask over allow.
 fn strictness(effect: Effect) -> u8 {
     match effect {
         Effect::Allow => 0,
