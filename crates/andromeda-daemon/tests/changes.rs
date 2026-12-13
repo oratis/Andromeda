@@ -1694,6 +1694,42 @@ async fn an_unwired_applier_moves_nothing() {
     );
 }
 
+/// The second half of 00 §4.4's `apply_unavailable` row (coordinator,
+/// 2026-12-12): a wired applier that answers `components_not_ready` (the
+/// kernel's parts not up yet) puts the change back to `approved`, its item
+/// unused, and a second apply goes through.
+#[tokio::test]
+async fn components_not_ready_leaves_the_change_approved_to_retry() {
+    let f = Fixture::new().await;
+    f.judge.then(Effect::Ask, false);
+    let session = SessionId::new();
+    let rec = f.submit(session, "a = 1\n").await;
+    let x = approval_of(&rec);
+    f.approve(x).await;
+    f.changes.sync(now()).await.unwrap();
+    f.apply
+        .fail
+        .lock()
+        .unwrap()
+        .push_back("components_not_ready");
+    let err = f
+        .changes
+        .apply(rec.id, &digest_of(&rec), Caller::Harness(session), now())
+        .await
+        .unwrap_err();
+    assert_eq!(err.wire(), (503, "apply_unavailable"));
+    assert_eq!(f.changes.get(rec.id).unwrap().state, ChangeState::Approved);
+    assert_eq!(f.on_disk(rec.id).state, ChangeState::Approved);
+    assert_eq!(f.broker.get(x).unwrap().consumed_at, None);
+    let done = f
+        .changes
+        .apply(rec.id, &digest_of(&rec), Caller::Harness(session), now())
+        .await
+        .unwrap();
+    assert_eq!(done.state, ChangeState::Applied);
+    assert!(f.broker.get(x).unwrap().consumed_at.is_some());
+}
+
 /// #347 review NOTE: `verification_unrecovered` without the generation it
 /// made current is refused (500, ADR 0007): the change stays `applying`,
 /// for step 8's recovery to settle, and nothing is recorded as applied.
