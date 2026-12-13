@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::app::{App, Command};
 use crate::client::http::percent_encode;
 use crate::cmd::approvals;
-use crate::messages::{ConsoleMsg, ConsoleState};
+use crate::messages::ConsoleMsg;
 use crate::output::sanitize_line;
 
 /// The tabs, by number (T10 §4.7).
@@ -32,6 +32,8 @@ pub(crate) struct Feed {
     pub(crate) answer: Option<Value>,
     /// Answered 404: this andromedad does not serve the route.
     pub(crate) not_served: bool,
+    /// Answered with another error: its status and code.
+    pub(crate) error: Option<(u16, String)>,
     pub(crate) selected: usize,
 }
 
@@ -49,9 +51,11 @@ impl Feed {
 pub(crate) struct Audit {
     pub(crate) records: Vec<Value>,
     pub(crate) not_served: bool,
+    pub(crate) error: Option<(u16, String)>,
     pub(crate) selected: usize,
     pub(crate) follow: bool,
-    /// Shown records' `kind` contains this.
+    /// The kind filter andromedad applies (F06 §3.4: `kind=`, patterns
+    /// like `call.*`), as typed.
     pub(crate) filter: Option<String>,
 }
 
@@ -60,6 +64,7 @@ impl Default for Audit {
         Self {
             records: Vec::new(),
             not_served: false,
+            error: None,
             selected: 0,
             follow: true,
             filter: None,
@@ -87,20 +92,12 @@ impl Audit {
         fresh.truncate(AUDIT_KEPT);
         self.records = fresh;
         self.not_served = false;
+        self.error = None;
     }
 
+    /// The records shown: andromedad filtered them already.
     pub(crate) fn visible(&self) -> Vec<&Value> {
-        let needle = self.filter.as_deref().map(str::to_lowercase);
-        self.records
-            .iter()
-            .filter(|record| {
-                needle.as_deref().is_none_or(|needle| {
-                    record["kind"]
-                        .as_str()
-                        .is_some_and(|kind| kind.to_lowercase().contains(needle))
-                })
-            })
-            .collect()
+        self.records.iter().collect()
     }
 }
 
@@ -166,6 +163,14 @@ pub(crate) fn gauge(used: u64, limit: Option<u64>) -> String {
             )
         }
         _ => amount(used),
+    }
+}
+
+/// `$3.12/$20.00` against a cost limit, else `$3.12`; `—` without a cost.
+pub(crate) fn cost(used: Option<u64>, limit: Option<u64>) -> String {
+    match (used, limit) {
+        (Some(used), Some(limit)) => format!("{}/{}", dollars(Some(used)), dollars(Some(limit))),
+        (used, _) => dollars(used),
     }
 }
 
@@ -297,6 +302,10 @@ pub(crate) fn json_lines(value: &Value) -> Vec<String> {
 pub(crate) struct Watch {
     pub(crate) tab: std::sync::atomic::AtomicUsize,
     pub(crate) follow: std::sync::atomic::AtomicBool,
+    /// The audit screen's kind filter, sent to andromedad (F06 §3.4), and
+    /// how many times it changed: the thread starts over on a change.
+    pub(crate) kind: std::sync::Mutex<Option<String>>,
+    pub(crate) kind_changes: std::sync::atomic::AtomicU64,
 }
 
 impl Default for Watch {
@@ -304,19 +313,33 @@ impl Default for Watch {
         Self {
             tab: std::sync::atomic::AtomicUsize::new(1),
             follow: std::sync::atomic::AtomicBool::new(true),
+            kind: std::sync::Mutex::new(None),
+            kind_changes: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+}
+
+impl Watch {
+    /// The audit kind filter as it is now.
+    pub(crate) fn kind(&self) -> Option<String> {
+        self.kind.lock().ok().and_then(|kind| kind.clone())
     }
 }
 
 /// The route a screen reads, for its not-served line and its poll; the
 /// audit's depends on where following is.
-pub(crate) fn route(tab: usize, after: Option<u64>) -> Option<String> {
+pub(crate) fn route(tab: usize, after: Option<u64>, kind: Option<&str>) -> Option<String> {
     Some(match tab {
         TASKS => "/v1/tasks".to_owned(),
-        AUDIT => after.map_or_else(
-            || "/v2/audit?limit=100".to_owned(),
-            |seq| format!("/v2/audit?after_seq={seq}&limit=100&wait_seconds=25"),
-        ),
+        AUDIT => {
+            let kind = kind.map_or_else(String::new, |kind| {
+                format!("&kind={}", percent_encode(kind))
+            });
+            after.map_or_else(
+                || format!("/v2/audit?limit=100{kind}"),
+                |seq| format!("/v2/audit?after_seq={seq}&limit=100&wait_seconds=25{kind}"),
+            )
+        }
         BUDGET => "/v2/usage".to_owned(),
         GENERATIONS => "/v2/generations?limit=50".to_owned(),
         SERVICES => "/v2/services".to_owned(),
@@ -325,19 +348,38 @@ pub(crate) fn route(tab: usize, after: Option<u64>) -> Option<String> {
 }
 
 impl App {
-    /// Shows `tab`; the visible-tab thread follows it.
+    /// Shows `tab`; the visible-tab thread follows it. A tab with no route
+    /// of its own (1, 7) has no screen request to fail.
     pub(crate) fn set_tab(&mut self, tab: usize) {
         self.tab = tab;
         self.overlay = None;
         self.tab_prompt = None;
         self.watch.tab.store(tab, Ordering::Relaxed);
+        if route(tab, None, None).is_none() {
+            self.lost.screen = false;
+        }
     }
 
-    /// A screen's answer from the visible-tab thread or a refresh.
-    pub(crate) fn on_screen(&mut self, tab: usize, answer: Value) {
+    /// [`App::set_tab`], and the new screen asked for at once rather than
+    /// after the thread's wait (an audit long poll can take 25 s).
+    pub(crate) fn switch(&mut self, tab: usize) -> Vec<Command> {
+        self.set_tab(tab);
+        if route(tab, None, None).is_some() {
+            vec![Command::Refresh]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// A screen's answer from the visible-tab thread or a refresh; an
+    /// audit page asked with an older filter is dropped.
+    pub(crate) fn on_screen(&mut self, tab: usize, answer: Value, changes: u64) {
         self.lost.screen = false;
         let feed = match tab {
             AUDIT => {
+                if changes != self.watch.kind_changes.load(Ordering::Relaxed) {
+                    return;
+                }
                 self.audit.add(&answer);
                 self.audit.selected = self
                     .audit
@@ -352,6 +394,7 @@ impl App {
             _ => return,
         };
         feed.not_served = false;
+        feed.error = None;
         feed.answer = Some(answer);
         let count = self.count(tab);
         if let Some(feed) = self.feed_mut(tab) {
@@ -359,7 +402,20 @@ impl App {
         }
     }
 
+    /// A screen's route answered with an error: shown on the screen; the
+    /// connection is fine.
+    pub(crate) fn on_screen_error(&mut self, tab: usize, status: u16, code: &str) {
+        self.lost.screen = false;
+        let error = Some((status, sanitize_line(code)));
+        if tab == AUDIT {
+            self.audit.error = error;
+        } else if let Some(feed) = self.feed_mut(tab) {
+            feed.error = error;
+        }
+    }
+
     pub(crate) fn screen_not_served(&mut self, tab: usize) {
+        self.lost.screen = false;
         if tab == AUDIT {
             self.audit.not_served = true;
         } else if let Some(feed) = self.feed_mut(tab) {
@@ -456,9 +512,11 @@ impl App {
         match key.code {
             KeyCode::Char('q') => return vec![Command::Quit],
             KeyCode::Char('?') => self.help = true,
-            KeyCode::Char(c @ '1'..='7') => self.set_tab(c.to_digit(10).map_or(1, |d| d as usize)),
-            KeyCode::Tab => self.set_tab(self.tab % 7 + 1),
-            KeyCode::BackTab => self.set_tab((self.tab + 5) % 7 + 1),
+            KeyCode::Char(c @ '1'..='7') => {
+                return self.switch(c.to_digit(10).map_or(1, |d| d as usize));
+            }
+            KeyCode::Tab => return self.switch(self.tab % 7 + 1),
+            KeyCode::BackTab => return self.switch((self.tab + 5) % 7 + 1),
             KeyCode::Char('r') => return vec![Command::Refresh],
             KeyCode::Char('j') | KeyCode::Down => self.select(at + 1),
             KeyCode::Char('k') | KeyCode::Up => self.select(at.saturating_sub(1)),
@@ -503,6 +561,15 @@ impl App {
                     .get(at)
                     .and_then(|s| s["name"].as_str())
                 {
+                    // `.` and `..` would pass percent-encoding as path steps.
+                    if name.is_empty() || name.chars().all(|c| c == '.') {
+                        self.status = Some(ConsoleMsg::Refused {
+                            reason: self.output.render(&crate::messages::Msg::Ops(
+                                crate::messages::OpsMsg::BadService,
+                            )),
+                        });
+                        return Vec::new();
+                    }
                     let service = name.to_owned();
                     self.code_prompt(|code| TabPrompt::Restart {
                         service,
@@ -517,21 +584,21 @@ impl App {
                 Vec::new()
             }
             (STOP, KeyCode::Char('S')) => {
-                if self.state() == ConsoleState::Stopped {
-                    self.status = Some(ConsoleMsg::AlreadyStopped);
-                } else {
-                    self.tab_prompt = Some(TabPrompt::Stop);
+                match self.stop_state() {
+                    Some(true) => self.status = Some(ConsoleMsg::AlreadyStopped),
+                    Some(false) => self.tab_prompt = Some(TabPrompt::Stop),
+                    None => self.status = Some(ConsoleMsg::StopUnknown),
                 }
                 Vec::new()
             }
             (STOP, KeyCode::Char('U')) => {
-                if self.state() == ConsoleState::Stopped {
-                    self.code_prompt(|code| TabPrompt::Resume {
+                match self.stop_state() {
+                    Some(true) => self.code_prompt(|code| TabPrompt::Resume {
                         code,
                         typed: String::new(),
-                    });
-                } else {
-                    self.status = Some(ConsoleMsg::NotStopped);
+                    }),
+                    Some(false) => self.status = Some(ConsoleMsg::NotStopped),
+                    None => self.status = Some(ConsoleMsg::StopUnknown),
                 }
                 Vec::new()
             }
@@ -626,10 +693,15 @@ impl App {
         match prompt {
             P::Stop => {
                 if key.code == KeyCode::Char('S') {
-                    return vec![act("/v2/stop-all", None, ConsoleMsg::StoppedNow)];
+                    return vec![act_checked(
+                        "/v2/stop-all",
+                        ConsoleMsg::StoppedNow,
+                        "/stopped",
+                        Value::Bool(true),
+                    )];
                 }
             }
-            P::AuditFilter { typed } => self.filter_key(typed, key.code),
+            P::AuditFilter { typed } => return self.filter_key(typed, key.code),
             P::Rollback { .. } | P::Restart { .. } | P::Resume { .. } => {
                 return self.typed_code_key(prompt, key.code);
             }
@@ -640,19 +712,27 @@ impl App {
         Vec::new()
     }
 
-    /// `/` on the audit screen: typing, Enter applies, Esc clears.
-    fn filter_key(&mut self, mut typed: String, code: KeyCode) {
-        match code {
-            KeyCode::Esc => self.audit.filter = None,
-            KeyCode::Enter => {
-                self.audit.filter = Some(typed).filter(|t| !t.is_empty());
-                self.audit.selected = 0;
-            }
+    /// `/` on the audit screen: typing; Enter sends the filter to
+    /// andromedad (`kind=`), Esc clears it; either way the screen starts
+    /// over from the newest records.
+    fn filter_key(&mut self, mut typed: String, code: KeyCode) -> Vec<Command> {
+        let filter = match code {
+            KeyCode::Esc => None,
+            KeyCode::Enter => Some(typed).filter(|t| !t.is_empty()),
             code => {
                 edit(&mut typed, code, 64);
                 self.tab_prompt = Some(TabPrompt::AuditFilter { typed });
+                return Vec::new();
             }
+        };
+        if let Ok(mut kind) = self.watch.kind.lock() {
+            kind.clone_from(&filter);
         }
+        self.watch.kind_changes.fetch_add(1, Ordering::Relaxed);
+        self.audit.filter = filter;
+        self.audit.records.clear();
+        self.audit.selected = 0;
+        vec![Command::Refresh]
     }
 
     /// A prompt Enter confirms and Esc cancels.
@@ -718,7 +798,12 @@ impl App {
                         service: sanitize_line(&service),
                     },
                 ),
-                _ => act("/v2/resume", None, ConsoleMsg::ResumedNow),
+                _ => act_checked(
+                    "/v2/resume",
+                    ConsoleMsg::ResumedNow,
+                    "/stopped",
+                    Value::Bool(false),
+                ),
             }],
             pressed => {
                 let mut prompt = prompt;
@@ -761,7 +846,24 @@ fn act(path: &str, body: Option<Value>, done: ConsoleMsg) -> Command {
         path: path.to_owned(),
         body,
         done,
+        expect: None,
     }
+}
+
+/// A POST whose answer must say it was done: `pointer` holds `value`
+/// (the stop's and the resume's `stopped`; #352 review).
+fn act_checked(path: &str, done: ConsoleMsg, pointer: &'static str, value: Value) -> Command {
+    Command::Act {
+        path: path.to_owned(),
+        body: None,
+        done,
+        expect: Some((pointer, value)),
+    }
+}
+
+/// Whether an action's answer says what `expect` asks.
+pub(crate) fn confirmed(answer: &Value, expect: Option<&(&'static str, Value)>) -> bool {
+    expect.is_none_or(|(pointer, value)| answer.pointer(pointer) == Some(value))
 }
 
 /// A typed prompt's text: Backspace, or a character up to `most`.

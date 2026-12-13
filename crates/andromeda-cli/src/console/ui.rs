@@ -12,7 +12,7 @@ use serde_json::Value;
 use super::app::{App, Detail, ListPrompt, Prompt, View};
 use super::screens::{self, Overlay, TabPrompt};
 use crate::cmd::approvals;
-use crate::messages::{ConsoleMsg, ConsoleState};
+use crate::messages::ConsoleMsg;
 use crate::output::sanitize_line;
 
 /// The top bar's posture: kind/separation/egress, as T07 names them.
@@ -294,9 +294,10 @@ fn screen(app: &App, width: usize) -> (Vec<String>, ConsoleMsg) {
         screens::SERVICES => (services(app), ConsoleMsg::ServicesKeys),
         _ => (
             stop(app, width),
-            ConsoleMsg::StopKeys {
-                stopped: app.state() == ConsoleState::Stopped,
-            },
+            app.stop_state()
+                .map_or(ConsoleMsg::RefreshKeys, |stopped| ConsoleMsg::StopKeys {
+                    stopped,
+                }),
         ),
     }
 }
@@ -323,8 +324,14 @@ fn eight(value: &Value) -> String {
 
 /// What a screen shows before its rows: not served, or not answered yet.
 fn waiting(app: &App, feed: &screens::Feed, tab: usize) -> Option<Vec<String>> {
+    if let Some((status, code)) = &feed.error {
+        return Some(vec![app.render(ConsoleMsg::ScreenRefused {
+            status: *status,
+            code: code.clone(),
+        })]);
+    }
     if feed.not_served {
-        let route = screens::route(tab, None).unwrap_or_default();
+        let route = screens::route(tab, None, None).unwrap_or_default();
         let route = route.split('?').next().unwrap_or_default().to_owned();
         return Some(vec![app.render(ConsoleMsg::NotServedRoute { route })]);
     }
@@ -338,10 +345,19 @@ fn tasks(app: &App) -> Vec<String> {
         return lines;
     }
     let rows = app.tasks.rows("tasks");
-    if rows.is_empty() {
-        return vec![app.render(ConsoleMsg::TasksEmpty)];
+    // Records andromedad could not read: "no tasks" would not be true.
+    let unreadable = app.tasks.rows("warnings").len();
+    let mut lines = Vec::new();
+    if unreadable > 0 {
+        lines.push(app.render(ConsoleMsg::TasksUnreadable { count: unreadable }));
     }
-    let mut lines = vec![app.render(ConsoleMsg::TasksHeader)];
+    if rows.is_empty() {
+        if unreadable == 0 {
+            lines.push(app.render(ConsoleMsg::TasksEmpty));
+        }
+        return lines;
+    }
+    lines.push(app.render(ConsoleMsg::TasksHeader));
     for (i, task) in rows.iter().enumerate() {
         let row = app.render(ConsoleMsg::TaskRow {
             id: approvals::short(&task["task_id"]),
@@ -362,6 +378,12 @@ fn audit(app: &App) -> Vec<String> {
     if audit.not_served {
         return vec![app.render(ConsoleMsg::NotServedRoute {
             route: "/v2/audit".to_owned(),
+        })];
+    }
+    if let Some((status, code)) = &audit.error {
+        return vec![app.render(ConsoleMsg::ScreenRefused {
+            status: *status,
+            code: code.clone(),
         })];
     }
     let mut lines = vec![app.render(ConsoleMsg::AuditHeader {
@@ -403,6 +425,12 @@ fn budget(app: &App) -> Vec<String> {
         return lines;
     }
     let budgets = app.budget.rows("budgets");
+    // Without a price table there is no cost to show, not $0.00 (F05-A8).
+    let priced = app
+        .budget
+        .answer
+        .as_ref()
+        .is_some_and(|answer| answer["pricing_enabled"] != false);
     let mut lines = vec![app.render(ConsoleMsg::BudgetHeader)];
     if budgets.is_empty() {
         lines.push(app.render(ConsoleMsg::BudgetNone));
@@ -421,7 +449,14 @@ fn budget(app: &App) -> Vec<String> {
             requests: gauge("requests"),
             tokens_in: gauge("tokens_in"),
             tokens_out: gauge("tokens_out"),
-            cost: screens::dollars(used["cost_usd_micros"].as_u64()),
+            cost: if priced {
+                screens::cost(
+                    used["cost_usd_micros"].as_u64(),
+                    limit["cost_usd_micros"].as_u64(),
+                )
+            } else {
+                "—".to_owned()
+            },
             exhausted: budget["exhausted"].as_str().map(sanitize_line),
         }));
     }
@@ -484,6 +519,9 @@ fn generations(app: &App) -> Vec<String> {
             current: n.is_some() && n == answer["current"].as_u64(),
             good: n.is_some() && n == answer["good"].as_u64(),
             pinned: n.is_some_and(|n| pinned.contains(&n)),
+            // T08 §4.9: a tainted generation waits for a person's review
+            // until it is marked good.
+            review: generation["tainted"] == true && generation["marked_good_at"].is_null(),
             time: screens::day_clock(&generation["created_at"]),
             source: origin,
             title: cell(&generation["title"]),
@@ -537,14 +575,19 @@ fn services(app: &App) -> Vec<String> {
 /// The stop screen, its sentences wrapped to the body's width.
 fn stop(app: &App, width: usize) -> Vec<String> {
     let stopped = &app.health.as_ref().unwrap_or(&Value::Null)["stopped"];
-    let lines = [
-        app.render(ConsoleMsg::StopState {
-            stopped: app.state() == ConsoleState::Stopped,
+    // What health says, never the top bar's mix of states (#352 review).
+    let state = match app.stop_state() {
+        Some(active) => ConsoleMsg::StopState {
+            stopped: active,
             since: stopped["since"]
                 .as_str()
                 .map(|_| screens::clock(&stopped["since"])),
             by: stopped["by"].as_str().map(sanitize_line),
-        }),
+        },
+        None => ConsoleMsg::StopUnknown,
+    };
+    let lines = [
+        app.render(state),
         app.render(ConsoleMsg::StopWill),
         app.render(ConsoleMsg::StopWont),
     ];

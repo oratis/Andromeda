@@ -825,12 +825,21 @@ fn on_tab(tab: usize, answer: Value) -> App {
         )],
     );
     assert_eq!(app.tab, tab);
-    app.on_polled(Polled::Screen { tab, answer });
+    app.on_polled(Polled::Screen {
+        tab,
+        answer,
+        changes: 0,
+    });
     app
 }
 
 fn act(commands: &[Command]) -> (&str, Option<&Value>, &ConsoleMsg) {
-    let [Command::Act { path, body, done }] = commands else {
+    let [
+        Command::Act {
+            path, body, done, ..
+        },
+    ] = commands
+    else {
         panic!("{commands:?}")
     };
     (path.as_str(), body.as_ref(), done)
@@ -848,11 +857,11 @@ fn screens_ask_only_for_what_they_show() {
     }
     press(&mut app, &[KeyCode::Tab, KeyCode::Tab]);
     assert_eq!(app.watch.tab.load(Ordering::Relaxed), 3);
-    assert_eq!(screens::route(1, None), None);
-    assert_eq!(screens::route(7, None), None);
-    assert_eq!(screens::route(4, None).as_deref(), Some("/v2/usage"));
+    assert_eq!(screens::route(1, None, None), None);
+    assert_eq!(screens::route(7, None, None), None);
+    assert_eq!(screens::route(4, None, None).as_deref(), Some("/v2/usage"));
     assert_eq!(
-        screens::route(3, Some(48236)).as_deref(),
+        screens::route(3, Some(48236), None).as_deref(),
         Some("/v2/audit?after_seq=48236&limit=100&wait_seconds=25")
     );
 }
@@ -872,6 +881,7 @@ fn the_audit_screen_follows_and_filters() {
     );
     app.on_polled(Polled::Screen {
         tab: 3,
+        changes: 0,
         answer: json!({"records": [record(2, "call.authorized"), record(3, "approval.decided")]}),
     });
     let seqs: Vec<u64> = app
@@ -881,12 +891,33 @@ fn the_audit_screen_follows_and_filters() {
         .map(|r| r["seq"].as_u64().unwrap())
         .collect();
     assert_eq!(seqs, [3, 2, 1]);
+    // The filter goes to andromedad (F06 §3.4): the screen starts over
+    // from the newest records of that kind, asked for at once.
     press(&mut app, &[KeyCode::Char('/')]);
-    typed(&mut app, "approval.");
-    press(&mut app, &[KeyCode::Enter]);
+    typed(&mut app, "approval.*");
+    assert_eq!(press(&mut app, &[KeyCode::Enter]), vec![Command::Refresh]);
+    assert_eq!(app.watch.kind().as_deref(), Some("approval.*"));
+    assert_eq!(app.audit.records, Vec::<Value>::new());
+    assert_eq!(
+        screens::route(3, None, app.watch.kind().as_deref()).as_deref(),
+        Some("/v2/audit?limit=100&kind=approval.%2A")
+    );
+    // A page asked with the old filter is dropped.
+    app.on_polled(Polled::Screen {
+        tab: 3,
+        changes: 0,
+        answer: json!({"records": [record(9, "call.authorized")]}),
+    });
+    assert_eq!(app.audit.records, Vec::<Value>::new());
+    let changes = app.watch.kind_changes.load(Ordering::Relaxed);
+    app.on_polled(Polled::Screen {
+        tab: 3,
+        changes,
+        answer: json!({"records": [record(3, "approval.decided"), record(1, "approval.requested")]}),
+    });
     assert_eq!(app.audit.visible().len(), 2);
     let text = draw(&mut app);
-    assert!(text.contains("filter approval."), "{text}");
+    assert!(text.contains("filter approval.*"), "{text}");
     press(&mut app, &[KeyCode::Char('f')]);
     assert!(!app.watch.follow.load(Ordering::Relaxed));
     press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
@@ -905,6 +936,7 @@ fn the_audit_screen_follows_and_filters() {
         .collect();
     app.on_polled(Polled::Screen {
         tab: 3,
+        changes: app.watch.kind_changes.load(Ordering::Relaxed),
         answer: json!({"records": many}),
     });
     assert_eq!(app.audit.records.len(), screens::AUDIT_KEPT);
@@ -1157,7 +1189,11 @@ fn screen_snapshots() {
                 char::from_digit(u32::try_from(tab).unwrap(), 10).unwrap(),
             )],
         );
-        app.on_polled(Polled::Screen { tab, answer });
+        app.on_polled(Polled::Screen {
+            tab,
+            answer,
+            changes: 0,
+        });
         crate::golden::assert_golden(
             &format!("console/{name}.en.txt"),
             &screen_text(&mut app, 110, 12, now),
@@ -1233,4 +1269,148 @@ fn the_terminal_is_hardened_and_given_back() {
         rustix::io::Errno::AGAIN,
         "flushed"
     );
+}
+
+/// Tab 7 says what health says about the stop, not the top bar's mix:
+/// before an answer, or while health fails, it does not know, and neither
+/// stops nor resumes; a screen's error or a failed screen request elsewhere
+/// does not change it (#352 review).
+#[test]
+fn the_stop_screen_says_what_health_says() {
+    let mut app = app();
+    press(&mut app, &[KeyCode::Char('7')]);
+    assert!(draw(&mut app).contains("not known yet"));
+    press(&mut app, &[KeyCode::Char('U')]);
+    assert_eq!(app.status, Some(ConsoleMsg::StopUnknown));
+    press(&mut app, &[KeyCode::Char('S')]);
+    assert_eq!(app.status, Some(ConsoleMsg::StopUnknown));
+    assert_eq!(app.tab_prompt, None);
+
+    app.on_polled(Polled::Health(json!({"stopped": {"active": true}})));
+    // A screen request that failed earlier, on tab 2, is not the stop's.
+    app.on_polled(Polled::ScreenLost);
+    assert_eq!(app.stop_state(), Some(true));
+    assert!(draw(&mut app).contains("State: ■ stopped"));
+    press(&mut app, &[KeyCode::Char('U')]);
+    assert!(matches!(app.tab_prompt, Some(TabPrompt::Resume { .. })));
+    press(&mut app, &[KeyCode::Esc]);
+    app.on_polled(Polled::Lost);
+    assert_eq!(app.stop_state(), None, "health failing: not known");
+
+    // Screen errors are the screen's; a route-less tab clears the
+    // screen's lost flag.
+    let mut app = on_tab(2, json!({"tasks": [], "warnings": []}));
+    app.on_polled(Polled::ScreenError {
+        tab: 2,
+        status: 503,
+        code: "storage_unavailable".into(),
+    });
+    assert_eq!(app.state(), ConsoleState::Running);
+    assert!(draw(&mut app).contains("andromedad answered 503 storage_unavailable"));
+    app.on_polled(Polled::ScreenLost);
+    assert_eq!(app.state(), ConsoleState::Lost);
+    press(&mut app, &[KeyCode::Char('7')]);
+    assert!(!app.lost.screen);
+}
+
+/// The stop and the resume count only when the answer says so.
+#[test]
+fn an_action_counts_when_its_answer_says_so() {
+    let expect = ("/stopped", json!(true));
+    assert!(screens::confirmed(&json!({"stopped": true}), Some(&expect)));
+    assert!(!screens::confirmed(
+        &json!({"stopped": false}),
+        Some(&expect)
+    ));
+    assert!(!screens::confirmed(&json!({}), Some(&expect)));
+    assert!(screens::confirmed(&json!({}), None));
+    let mut app = app();
+    app.on_polled(Polled::Health(json!({"stopped": {"active": false}})));
+    press(&mut app, &[KeyCode::Char('7')]);
+    let commands = press(&mut app, &[KeyCode::Char('S'), KeyCode::Char('S')]);
+    let [Command::Act { expect, .. }] = commands.as_slice() else {
+        panic!("{commands:?}")
+    };
+    assert_eq!(expect, &Some(("/stopped", json!(true))));
+}
+
+/// The screens keep the console's promises: no code, no prompt; a code
+/// prompt drops what was typed ahead; a paste cancels it; text from
+/// andromedad is escaped; `.` is no service name (#352 review).
+#[test]
+fn the_screens_keep_the_consoles_promises() {
+    let mut app = App::new(output(), "alice".into(), Box::new(|| None));
+    app.on_polled(Polled::Health(json!({"stopped": {"active": true}})));
+    press(&mut app, &[KeyCode::Char('7'), KeyCode::Char('U')]);
+    assert_eq!(app.status, Some(ConsoleMsg::NoCode));
+    assert_eq!(app.tab_prompt, None);
+    press(&mut app, &[KeyCode::Char('5')]);
+    app.on_polled(Polled::Screen {
+        tab: 5,
+        answer: generations(),
+        changes: 0,
+    });
+    press(&mut app, &[KeyCode::Char('R')]);
+    assert_eq!(app.status, Some(ConsoleMsg::NoCode));
+
+    let mut app = on_tab(5, generations());
+    press(&mut app, &[KeyCode::Char('R')]);
+    assert!(std::mem::take(&mut app.flush_input));
+    app.on_paste();
+    assert_eq!(app.tab_prompt, None);
+    assert_eq!(app.status, Some(ConsoleMsg::PasteCancelled));
+
+    let mut app = on_tab(
+        6,
+        json!({"services": [{"name": ".", "state": "ready"}], "components": []}),
+    );
+    press(&mut app, &[KeyCode::Char('R')]);
+    assert_eq!(app.tab_prompt, None);
+    assert!(matches!(app.status, Some(ConsoleMsg::Refused { .. })));
+
+    let mut app = on_tab(
+        2,
+        json!({"tasks": [{"task_id": "4c1d9e20-aaaa", "state": "running", "revision": 1,
+                          "intent_summary": "fine\u{1b}]52;c;cm0gLXJmIC8=\u{7}"}],
+               "warnings": [{"path": "x", "reason": "unreadable"}]}),
+    );
+    let text = screen_text(&mut app, 120, 10, Utc::now());
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{7}'),
+        "{text:?}"
+    );
+    assert!(text.contains("1 task records could not be read"), "{text}");
+}
+
+/// A generation from a tainted session waits for review until marked
+/// good; without a price table the cost is "—", with one it is drawn
+/// against its limit; the audit's next cursor (#352 review).
+#[test]
+fn review_marks_costs_and_the_audit_cursor() {
+    let mut answer = generations();
+    answer["generations"][0]["tainted"] = json!(true);
+    answer["generations"][0]["marked_good_at"] = json!(null);
+    let mut app = on_tab(5, answer);
+    assert!(draw(&mut app).contains("current, review"));
+
+    let budget = |priced: bool| {
+        json!({"pricing_enabled": priced, "budgets": [{"scope": "day", "key": "2026-12-03",
+            "limit": {"requests": 2000, "cost_usd_micros": 20_000_000},
+            "used": {"requests": 2, "cost_usd_micros": 0}, "exhausted": null}], "rows": []})
+    };
+    let mut app = on_tab(4, budget(false));
+    let text = draw(&mut app);
+    assert!(text.contains('—') && !text.contains("$0.00"), "{text}");
+    let mut app = on_tab(4, budget(true));
+    assert!(draw(&mut app).contains("$0.00/$20.00"));
+
+    assert_eq!(
+        super::poll::newest(&json!({"records": [{"seq": 4}, {"seq": 9}], "tail_seq": 12})),
+        Some(9)
+    );
+    assert_eq!(
+        super::poll::newest(&json!({"records": [], "tail_seq": 12})),
+        Some(12)
+    );
+    assert_eq!(super::poll::newest(&json!({})), None);
 }

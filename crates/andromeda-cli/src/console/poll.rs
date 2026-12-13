@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::app::Polled;
 use super::screens::{self, Watch};
-use crate::client::{Client, Method};
+use crate::client::{Client, ClientError, Method};
 
 /// The backoff after a failed request, by consecutive failures.
 const BACKOFF: [u64; 4] = [1, 2, 5, 10];
@@ -35,22 +35,37 @@ pub(crate) fn start(socket: &Path, tx: &Sender<Polled>, watch: &Arc<Watch>) {
     std::thread::spawn(move || screens_loop(&shown.0, &shown.1, &shown.2));
 }
 
-/// One request for screen `tab` at `path`.
-fn screen(client: &Client, tab: usize, path: &str) -> Polled {
+/// One request for screen `tab` at `path`, asked with the audit filter
+/// as of `changes`. A 404 is a route not served; any other answer that
+/// is not a success is the screen's error, shown on it (andromedad did
+/// answer); only no answer at all is the connection lost (#352 review).
+fn screen(client: &Client, tab: usize, path: &str, changes: u64) -> Polled {
     match client.send(Method::Get, path, None) {
-        Ok(answer) => Polled::Screen { tab, answer },
-        Err(error) if error.status() == Some(404) => Polled::ScreenNotServed { tab },
+        Ok(answer) => Polled::Screen {
+            tab,
+            answer,
+            changes,
+        },
+        Err(ClientError::Http(failure)) if failure.status == 404 => Polled::ScreenNotServed { tab },
+        Err(ClientError::Http(failure)) => Polled::ScreenError {
+            tab,
+            status: failure.status,
+            code: failure.code.clone().unwrap_or_default(),
+        },
         Err(_) => Polled::ScreenLost,
     }
 }
 
-/// Screen `tab` now, without waiting (`r`); `None` for tabs 1 and 7.
-pub(crate) fn screen_now(client: &Client, tab: usize) -> Option<Polled> {
-    screens::route(tab, None).map(|path| screen(client, tab, &path))
+/// Screen `tab` now, without waiting (`r`, a newly shown screen); `None`
+/// for tabs 1 and 7.
+pub(crate) fn screen_now(client: &Client, tab: usize, watch: &Watch) -> Option<Polled> {
+    let changes = watch.kind_changes.load(Ordering::Relaxed);
+    screens::route(tab, None, watch.kind().as_deref())
+        .map(|path| screen(client, tab, &path, changes))
 }
 
 /// The newest `seq` an audit answer brings, else its `tail_seq`.
-fn newest(answer: &Value) -> Option<u64> {
+pub(crate) fn newest(answer: &Value) -> Option<u64> {
     answer["records"]
         .as_array()
         .into_iter()
@@ -66,19 +81,26 @@ fn screens_loop(socket: &PathBuf, tx: &Sender<Polled>, watch: &Watch) {
     let client = Client::unix(socket);
     let mut after: Option<u64> = None;
     let mut failures: usize = 0;
+    let mut asked_with = 0;
     loop {
         let tab = watch.tab.load(Ordering::Relaxed);
         let following = watch.follow.load(Ordering::Relaxed);
+        // A new audit filter: start over from the newest records.
+        let changes = watch.kind_changes.load(Ordering::Relaxed);
+        if changes != asked_with {
+            asked_with = changes;
+            after = None;
+        }
         let path = match tab {
             // Not following: what was read stays as it is.
             screens::AUDIT if !following && after.is_some() => None,
-            _ => screens::route(tab, after),
+            _ => screens::route(tab, after, watch.kind().as_deref()),
         };
         let Some(path) = path else {
             std::thread::sleep(Duration::from_millis(250));
             continue;
         };
-        let polled = screen(&client, tab, &path);
+        let polled = screen(&client, tab, &path, changes);
         let mut wait = Duration::from_secs(2);
         match &polled {
             Polled::Screen { answer, .. } => {
@@ -91,7 +113,7 @@ fn screens_loop(socket: &PathBuf, tx: &Sender<Polled>, watch: &Watch) {
                     }
                 }
             }
-            Polled::ScreenNotServed { .. } => failures = 0,
+            Polled::ScreenNotServed { .. } | Polled::ScreenError { .. } => failures = 0,
             _ => {
                 failures += 1;
                 wait = backoff(failures - 1);

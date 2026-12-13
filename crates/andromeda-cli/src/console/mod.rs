@@ -345,9 +345,18 @@ fn run_keys(client: &Client, output: Output, app: &mut App, key: event::KeyEvent
                 Ok(answer) => app.fetched(&what, &answer),
                 Err(error) => app.failed(screen_failure(output, client, &error)),
             },
-            Command::Act { path, body, done } => {
+            Command::Act {
+                path,
+                body,
+                done,
+                expect,
+            } => {
                 match client.send(Method::Post, &path, body.as_ref()) {
-                    Ok(_) => app.status = Some(done),
+                    // A 200 that does not say it was done is no success.
+                    Ok(answer) if screens::confirmed(&answer, expect.as_ref()) => {
+                        app.status = Some(done);
+                    }
+                    Ok(_) => app.status = Some(ConsoleMsg::NotConfirmed),
                     Err(error) => app.failed(screen_failure(output, client, &error)),
                 }
                 // What the action changed shows at once.
@@ -373,7 +382,7 @@ fn run_keys(client: &Client, output: Output, app: &mut App, key: event::KeyEvent
 fn refresh(client: &Client, app: &mut App) {
     if app.tab == 1 {
         app.on_polled(poll::pending_now(client));
-    } else if let Some(polled) = poll::screen_now(client, app.tab) {
+    } else if let Some(polled) = poll::screen_now(client, app.tab, &app.watch) {
         app.on_polled(polled);
     }
 }

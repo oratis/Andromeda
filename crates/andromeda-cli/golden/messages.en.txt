@@ -411,7 +411,7 @@
 [Console::BudgetProviders]    By provider: anthropic 198 · openrouter 14 (failed 14)
 [Console::BudgetNone]    No budget has a limit.
 [Console::GenerationsHeader]     GEN   TIME         SOURCE                          MARKS              TITLE
-[Console::GenerationRow] *17    12-03 15:20  change 5d21aa07 (harness)       current            repo_digest
+[Console::GenerationRow] *17    12-03 15:20  change 5d21aa07 (harness)       current, review    repo_digest
 [Console::GenerationRow]  16    12-03 11:02  change 91c04e2b (operator)      good, pinned       routes
 [Console::GenerationsEmpty]    No generations.
 [Console::GenerationsKeys]  Enter details   = compare with current   R roll back to this   p pin/unpin   m mark good
@@ -449,3 +449,7 @@
 [Console::AlreadyStopped]  Already stopped
 [Console::NotStopped]  Nothing is stopped
 [Console::LogsLater]  andromedad does not serve service logs yet: see logs/ on the volume
+[Console::StopUnknown]  State: not known yet (andromedad has not answered): neither stop nor resume
+[Console::ScreenRefused]    andromedad answered 503 storage_unavailable
+[Console::TasksUnreadable]    2 task records could not be read (andromedad's warnings)
+[Console::NotConfirmed]  andromedad answered, but its answer does not say it was done

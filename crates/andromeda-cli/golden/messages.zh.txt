@@ -411,7 +411,7 @@
 [Console::BudgetProviders]    按服务商：anthropic 198 · openrouter 14 (failed 14)
 [Console::BudgetNone]    没有设了上限的预算。
 [Console::GenerationsHeader]     代际  时间         来源                            标记               标题
-[Console::GenerationRow] *17    12-03 15:20  change 5d21aa07 (harness)       当前               repo_digest
+[Console::GenerationRow] *17    12-03 15:20  change 5d21aa07 (harness)       当前、待复核       repo_digest
 [Console::GenerationRow]  16    12-03 11:02  change 91c04e2b (operator)      良好、已固定       routes
 [Console::GenerationsEmpty]    没有代际。
 [Console::GenerationsKeys]  Enter 详情   = 与当前对比   R 回滚到此   p 固定/取消   m 标记良好
@@ -449,3 +449,7 @@
 [Console::AlreadyStopped]  已经是停止状态
 [Console::NotStopped]  没有处于停止状态
 [Console::LogsLater]  andromedad 还不提供服务日志：请看状态卷上的 logs/
+[Console::StopUnknown]  状态：尚不知道（andromedad 还没有回答），既不停止也不恢复
+[Console::ScreenRefused]    andromedad 回答 503 storage_unavailable
+[Console::TasksUnreadable]    有 2 条任务记录读不了（andromedad 的警告）
+[Console::NotConfirmed]  andromedad 回答了，但回答里没有说已经完成

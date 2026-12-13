@@ -1222,18 +1222,6 @@ fn console(message: &ConsoleMsg) -> String {
             },
             if *files { "   Tab 切换文件" } else { "" }
         ),
-        ConsoleMsg::ChangeBase {
-            proposer,
-            base_generation,
-        } => format!("提出者 {proposer}，基于第 {base_generation} 代"),
-        ConsoleMsg::ChangeClassification { text } => format!("归类（计入摘要）：{text}"),
-        ConsoleMsg::ChangeEffects { text } => format!("影响：{text}"),
-        ConsoleMsg::ChangeWarning { text } => format!("警告：{text}"),
-        ConsoleMsg::PasteCancelled => " 粘贴会取消提示：请手动输入确认码".to_owned(),
-        ConsoleMsg::NoCode => " 无法生成确认码：不能批准".to_owned(),
-        ConsoleMsg::MesgFailed { error } => {
-            format!(" 其他用户仍能向这个终端写入（mesg n 失败：{error}）")
-        }
         ConsoleMsg::ApprovePrompt { .. }
         | ConsoleMsg::DenyPrompt
         | ConsoleMsg::DenyMarkedPrompt { .. }
@@ -1496,6 +1484,7 @@ fn generation_row(message: &ConsoleMsg) -> String {
         current,
         good,
         pinned,
+        review,
         time,
         source,
         title,
@@ -1503,10 +1492,15 @@ fn generation_row(message: &ConsoleMsg) -> String {
     else {
         return String::new();
     };
-    let marks: Vec<&str> = [(*current, "当前"), (*good, "良好"), (*pinned, "已固定")]
-        .into_iter()
-        .filter_map(|(on, word)| on.then_some(word))
-        .collect();
+    let marks: Vec<&str> = [
+        (*current, "当前"),
+        (*good, "良好"),
+        (*pinned, "已固定"),
+        (*review, "待复核"),
+    ]
+    .into_iter()
+    .filter_map(|(on, word)| on.then_some(word))
+    .collect();
     let marks = if marks.is_empty() {
         "-".to_owned()
     } else {
@@ -1564,6 +1558,26 @@ fn console_act(message: &ConsoleMsg) -> String {
         ConsoleMsg::AlreadyStopped => " 已经是停止状态".to_owned(),
         ConsoleMsg::NotStopped => " 没有处于停止状态".to_owned(),
         ConsoleMsg::LogsLater => " andromedad 还不提供服务日志：请看状态卷上的 logs/".to_owned(),
+        ConsoleMsg::StopUnknown => {
+            " 状态：尚不知道（andromedad 还没有回答），既不停止也不恢复".to_owned()
+        }
+        ConsoleMsg::ScreenRefused { status, code } => format!("   andromedad 回答 {status} {code}"),
+        ConsoleMsg::TasksUnreadable { count } => {
+            format!("   有 {count} 条任务记录读不了（andromedad 的警告）")
+        }
+        ConsoleMsg::NotConfirmed => " andromedad 回答了，但回答里没有说已经完成".to_owned(),
+        ConsoleMsg::ChangeBase {
+            proposer,
+            base_generation,
+        } => format!("提出者 {proposer}，基于第 {base_generation} 代"),
+        ConsoleMsg::ChangeClassification { text } => format!("归类（计入摘要）：{text}"),
+        ConsoleMsg::ChangeEffects { text } => format!("影响：{text}"),
+        ConsoleMsg::ChangeWarning { text } => format!("警告：{text}"),
+        ConsoleMsg::PasteCancelled => " 粘贴会取消提示：请手动输入确认码".to_owned(),
+        ConsoleMsg::NoCode => " 无法生成确认码：不能批准".to_owned(),
+        ConsoleMsg::MesgFailed { error } => {
+            format!(" 其他用户仍能向这个终端写入（mesg n 失败：{error}）")
+        }
         _ => String::new(),
     }
 }

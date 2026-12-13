@@ -643,6 +643,7 @@ pub(crate) enum ConsoleMsg {
         current: bool,
         good: bool,
         pinned: bool,
+        review: bool,
         time: String,
         source: String,
         title: String,
@@ -730,6 +731,15 @@ pub(crate) enum ConsoleMsg {
     AlreadyStopped,
     NotStopped,
     LogsLater,
+    StopUnknown,
+    ScreenRefused {
+        status: u16,
+        code: String,
+    },
+    TasksUnreadable {
+        count: usize,
+    },
+    NotConfirmed,
 }
 
 /// The lines of `andromeda keys`. Every text that came from the daemon or
@@ -1446,6 +1456,10 @@ mod tests {
             ConsoleMsg::AlreadyStopped => "Console::AlreadyStopped",
             ConsoleMsg::NotStopped => "Console::NotStopped",
             ConsoleMsg::LogsLater => "Console::LogsLater",
+            ConsoleMsg::StopUnknown => "Console::StopUnknown",
+            ConsoleMsg::ScreenRefused { .. } => "Console::ScreenRefused",
+            ConsoleMsg::TasksUnreadable { .. } => "Console::TasksUnreadable",
+            ConsoleMsg::NotConfirmed => "Console::NotConfirmed",
         }
     }
 
@@ -1587,7 +1601,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 218] = [
+    const VARIANTS: [&str; 222] = [
         "Console::NotServedRoute",
         "Console::Loading",
         "Console::RefreshKeys",
@@ -1638,6 +1652,10 @@ mod tests {
         "Console::AlreadyStopped",
         "Console::NotStopped",
         "Console::LogsLater",
+        "Console::StopUnknown",
+        "Console::ScreenRefused",
+        "Console::TasksUnreadable",
+        "Console::NotConfirmed",
         "Console::NotOperator",
         "Console::NotTerminal",
         "Console::DumbTerminal",
@@ -2411,6 +2429,7 @@ mod tests {
                     current: true,
                     good: false,
                     pinned: false,
+                    review: true,
                     time: "12-03 15:20".into(),
                     source: "change 5d21aa07 (harness)".into(),
                     title: "repo_digest".into(),
@@ -2420,6 +2439,7 @@ mod tests {
                     current: false,
                     good: true,
                     pinned: true,
+                    review: false,
                     time: "12-03 11:02".into(),
                     source: "change 91c04e2b (operator)".into(),
                     title: "routes".into(),
@@ -2513,6 +2533,13 @@ mod tests {
                 ConsoleMsg::AlreadyStopped,
                 ConsoleMsg::NotStopped,
                 ConsoleMsg::LogsLater,
+                ConsoleMsg::StopUnknown,
+                ConsoleMsg::ScreenRefused {
+                    status: 503,
+                    code: "storage_unavailable".into(),
+                },
+                ConsoleMsg::TasksUnreadable { count: 2 },
+                ConsoleMsg::NotConfirmed,
             ]
             .into_iter()
             .map(Msg::Console),

@@ -33,13 +33,29 @@ pub(crate) enum Polled {
     /// The visible screen's request failed.
     ScreenLost,
     /// A screen's answer (tabs 2–6).
-    Screen { tab: usize, answer: Value },
+    /// A screen's answer; `changes` is the audit filter it was asked with.
+    Screen {
+        tab: usize,
+        answer: Value,
+        changes: u64,
+    },
+    /// A screen's route answered with an error (not 404): andromedad is
+    /// there, the screen says what it answered.
+    ScreenError {
+        tab: usize,
+        status: u16,
+        code: String,
+    },
     /// A screen's route answered 404.
     ScreenNotServed { tab: usize },
 }
 
 /// What the event loop must do for a key.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a command lives for one key press"
+)]
 pub(crate) enum Command {
     Quit,
     /// `GET /v2/approvals/{id}`: a list item has no subject or details
@@ -61,11 +77,13 @@ pub(crate) enum Command {
         what: Fetch,
         path: String,
     },
-    /// A screen's action: `POST path`; `done` shows when it went through.
+    /// A screen's action: `POST path`; `done` shows when it went through
+    /// and, with `expect`, the answer says so (`pointer` holds `value`).
     Act {
         path: String,
         body: Option<Value>,
         done: ConsoleMsg,
+        expect: Option<(&'static str, Value)>,
     },
 }
 
@@ -481,6 +499,18 @@ impl App {
     }
 
     /// The top bar's state.
+    /// The emergency stop as the last health answer says: `None` before
+    /// one, or while health requests fail (the stop screen then says it
+    /// does not know, and neither stops nor resumes; #352 review).
+    pub(crate) fn stop_state(&self) -> Option<bool> {
+        if self.lost.health {
+            return None;
+        }
+        self.health
+            .as_ref()
+            .and_then(|health| health["stopped"]["active"].as_bool())
+    }
+
     pub(crate) fn state(&self) -> ConsoleState {
         if self.lost.health || self.lost.pending || self.lost.screen {
             ConsoleState::Lost
@@ -551,7 +581,12 @@ impl App {
             Polled::Lost => self.lost.health = true,
             Polled::PendingLost => self.lost.pending = true,
             Polled::ScreenLost => self.lost.screen = true,
-            Polled::Screen { tab, answer } => self.on_screen(tab, answer),
+            Polled::Screen {
+                tab,
+                answer,
+                changes,
+            } => self.on_screen(tab, answer, changes),
+            Polled::ScreenError { tab, status, code } => self.on_screen_error(tab, status, &code),
             Polled::ScreenNotServed { tab } => self.screen_not_served(tab),
         }
     }
@@ -638,9 +673,11 @@ impl App {
         match key.code {
             KeyCode::Char('q') => return vec![Command::Quit],
             KeyCode::Char('?') => self.help = true,
-            KeyCode::Char(c @ '1'..='7') => self.set_tab(c.to_digit(10).map_or(1, |d| d as usize)),
-            KeyCode::Tab => self.set_tab(self.tab % 7 + 1),
-            KeyCode::BackTab => self.set_tab((self.tab + 5) % 7 + 1),
+            KeyCode::Char(c @ '1'..='7') => {
+                return self.switch(c.to_digit(10).map_or(1, |d| d as usize));
+            }
+            KeyCode::Tab => return self.switch(self.tab % 7 + 1),
+            KeyCode::BackTab => return self.switch((self.tab + 5) % 7 + 1),
             KeyCode::Char('r') => return vec![Command::Refresh],
             KeyCode::Char('j') | KeyCode::Down => {
                 self.selected = (self.selected + 1).min(count.saturating_sub(1));

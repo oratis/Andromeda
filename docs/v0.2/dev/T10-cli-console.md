@@ -932,13 +932,13 @@ TUI 放在 cargo feature `console` 之后（默认开启），空间敏感的平
 - **快照**：`golden/console/{list,call,change}.en.txt`，按固定的时间画出。
 - **未做**：打开与决定仍在 UI 线程上进行，andromedad 挂住时屏幕最多冻 30 秒（客户端超时）。客户端的祖先检查读不了 `/proc` 时不拦，只看 real uid；真正的关卡是内核一侧的 F04 §6.2.2。
 - **其余各屏（T10-16）**：[`console/screens.rs`](../../../crates/andromeda-cli/src/console/screens.rs)。第三个轮询线程只问当前可见的屏，每 2 秒一次；审计屏在跟随时按 `after_seq` 长轮询（`wait_seconds=25`），不跟随时不再请求；第 1、7 屏没有自己的路由。
-  每个路由答 404 时都在该屏说明“这个 andromedad 还不提供 <路由>”，不当作空。
-  - **2 任务**：`GET /v1/tasks`；Enter 看 `GET /v1/tasks/{id}?events=50`；`c` 按 v1 生命周期取消（`running`、`verifying` 转 `cancelling`，`awaiting_approval`、`ready` 转 `cancelled`，其余说明不能取消），带看到的 `expected_revision`，回车确认。
-  - **3 审计**：`GET /v2/audit`，先取最新 100 条，之后跟随；每条 `seq` 只留一份，新的在上，至多 1000 条。`f` 切换跟随，`/` 按种类过滤，Enter 看整条记录。
-  - **4 预算**：`GET /v2/usage` 的 `budgets` 画成“已用/上限 ██░░”，用尽时注明维度；`rows` 按服务商汇总，失败数单列。
-  - **5 代际**：`GET /v2/generations?limit=50`，标出当前、良好、已固定。Enter 看 `GET /v2/generations/{n}`，`=` 看与当前的差异（`/{current}/diff/{n}`，按变更详情的文件格式换行显示）。`R` 回滚到此（`POST /v2/generations/rollback {"to": n}`）要输入确认码；`p` 固定或取消固定、`m` 标记良好要回车确认。
-  - **6 服务**：`GET /v2/services` 与内部组件；`R` 重启所选（`POST /v2/services/{name}/restart`）要输入确认码；`l` 说明 andromedad 还不提供服务日志。
-  - **7 紧急停止**：状态取健康应答的 `stopped`。`S` 按两次才停（`POST /v2/stop-all`），按别的键取消；已停止时 `U` 输入确认码后恢复（`POST /v2/resume`）。在不合适的状态下说明原因，不发请求。
+  每个路由答 404 时都在该屏说明“这个 andromedad 还不提供 <路由>”，不当作空；答别的错误时在该屏显示状态码与错误码，连接没断，顶栏不报中断。切换到有路由的屏时主线程立即取一次，不等第三个线程（审计长轮询最多占住它 25 秒）。
+  - **2 任务**：`GET /v1/tasks`；Enter 看 `GET /v1/tasks/{id}?events=50`；andromedad 读不了的任务记录（`warnings`）照实说出条数，不说“没有任务”；`c` 按 v1 生命周期取消（`running`、`verifying` 转 `cancelling`，`awaiting_approval`、`ready` 转 `cancelled`，其余说明不能取消），带看到的 `expected_revision`，回车确认。
+  - **3 审计**：`GET /v2/audit`，先取最新 100 条，之后跟随；每条 `seq` 只留一份，新的在上，至多 1000 条。`f` 切换跟随；`/` 的过滤交给 andromedad（`kind=`，可写 `call.*` 这样的模式，F06 §3.4），过滤一变就从最新的记录重新开始，按旧过滤取回的页丢弃。Enter 看整条记录。
+  - **4 预算**：`GET /v2/usage` 的 `budgets` 画成“已用/上限 ██░░”，用尽时注明维度；没有价格表（`pricing_enabled` 为假）时花费显示“—”而不是 $0.00（F05-A8），有花费上限时画成“已用/上限”；`rows` 按服务商汇总，失败数单列。
+  - **5 代际**：`GET /v2/generations?limit=50`，标出当前、良好、已固定，以及待复核（`tainted` 为真且没有标记良好，T08 §4.9）。Enter 看 `GET /v2/generations/{n}`，`=` 看与当前的差异（`/{current}/diff/{n}`，按变更详情的文件格式换行显示）。`R` 回滚到此（`POST /v2/generations/rollback {"to": n}`）要输入确认码；`p` 固定或取消固定、`m` 标记良好要回车确认。
+  - **6 服务**：`GET /v2/services` 与内部组件；`R` 重启所选（`POST /v2/services/{name}/restart`）要输入确认码；`l` 说明 andromedad 还不提供服务日志。名字为空或全是 `.` 的服务不发请求。
+  - **7 紧急停止**：状态只取健康应答的 `stopped.active`；还没有健康应答、或健康请求正在失败时显示“尚不知道”，既不停止也不恢复（不看顶栏，顶栏混着其他线程的中断）。`S` 按两次才停（`POST /v2/stop-all`），按别的键取消；已停止时 `U` 输入确认码后恢复（`POST /v2/resume`）。两者都要回答里的 `stopped` 与所求一致才算成功，否则说明没有确认。在不合适的状态下说明原因，不发请求。
   - 每个动作之后立即刷新健康与当前屏。屏上的详情与正文一样按宽度换行。要输入确认码的提示同样遵守 F04 §6.2.1（先丢掉预先键入的输入，粘贴即取消），生成不了码就不打开提示。
   - 测试：`screens_ask_only_for_what_they_show`、`the_audit_screen_follows_and_filters`、`a_task_is_cancelled_by_its_lifecycle`、`generations_roll_back_only_with_the_code`、`the_stop_takes_two_presses_and_the_resume_a_code`、`the_budget_screen_and_routes_not_served`，快照 `golden/console/{tasks,audit,budget,generations,services,stop}.en.txt`。
   - `--viewer` 按 T10 §8 属 v0.3，不在这里。

@@ -1381,22 +1381,6 @@ fn console(message: &ConsoleMsg) -> String {
             },
             if *files { "   Tab next file" } else { "" }
         ),
-        ConsoleMsg::ChangeBase {
-            proposer,
-            base_generation,
-        } => format!("Proposed by {proposer}, on generation {base_generation}"),
-        ConsoleMsg::ChangeClassification { text } => {
-            format!("Classification (bound by the digest): {text}")
-        }
-        ConsoleMsg::ChangeEffects { text } => format!("Effects: {text}"),
-        ConsoleMsg::ChangeWarning { text } => format!("Warning: {text}"),
-        ConsoleMsg::PasteCancelled => " A paste cancels the prompt: type the code".to_owned(),
-        ConsoleMsg::MesgFailed { error } => {
-            format!(" Other users can still write to this terminal (mesg n failed: {error})")
-        }
-        ConsoleMsg::NoCode => {
-            " No confirmation code could be made: nothing can be approved".to_owned()
-        }
         ConsoleMsg::ApprovePrompt { .. }
         | ConsoleMsg::DenyPrompt
         | ConsoleMsg::DenyMarkedPrompt { .. }
@@ -1659,6 +1643,7 @@ fn generation_row(message: &ConsoleMsg) -> String {
         current,
         good,
         pinned,
+        review,
         time,
         source,
         title,
@@ -1666,10 +1651,15 @@ fn generation_row(message: &ConsoleMsg) -> String {
     else {
         return String::new();
     };
-    let marks: Vec<&str> = [(*current, "current"), (*good, "good"), (*pinned, "pinned")]
-        .into_iter()
-        .filter_map(|(on, word)| on.then_some(word))
-        .collect();
+    let marks: Vec<&str> = [
+        (*current, "current"),
+        (*good, "good"),
+        (*pinned, "pinned"),
+        (*review, "review"),
+    ]
+    .into_iter()
+    .filter_map(|(on, word)| on.then_some(word))
+    .collect();
     let marks = if marks.is_empty() {
         "-".to_owned()
     } else {
@@ -1733,6 +1723,35 @@ fn console_act(message: &ConsoleMsg) -> String {
         ConsoleMsg::NotStopped => " Nothing is stopped".to_owned(),
         ConsoleMsg::LogsLater => {
             " andromedad does not serve service logs yet: see logs/ on the volume".to_owned()
+        }
+        ConsoleMsg::StopUnknown => {
+            " State: not known yet (andromedad has not answered): neither stop nor resume"
+                .to_owned()
+        }
+        ConsoleMsg::ScreenRefused { status, code } => {
+            format!("   andromedad answered {status} {code}")
+        }
+        ConsoleMsg::TasksUnreadable { count } => {
+            format!("   {count} task records could not be read (andromedad's warnings)")
+        }
+        ConsoleMsg::NotConfirmed => {
+            " andromedad answered, but its answer does not say it was done".to_owned()
+        }
+        ConsoleMsg::ChangeBase {
+            proposer,
+            base_generation,
+        } => format!("Proposed by {proposer}, on generation {base_generation}"),
+        ConsoleMsg::ChangeClassification { text } => {
+            format!("Classification (bound by the digest): {text}")
+        }
+        ConsoleMsg::ChangeEffects { text } => format!("Effects: {text}"),
+        ConsoleMsg::ChangeWarning { text } => format!("Warning: {text}"),
+        ConsoleMsg::PasteCancelled => " A paste cancels the prompt: type the code".to_owned(),
+        ConsoleMsg::MesgFailed { error } => {
+            format!(" Other users can still write to this terminal (mesg n failed: {error})")
+        }
+        ConsoleMsg::NoCode => {
+            " No confirmation code could be made: nothing can be approved".to_owned()
         }
         _ => String::new(),
     }
