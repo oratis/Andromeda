@@ -6,6 +6,7 @@ pub mod approvals;
 pub mod auth;
 pub mod boot;
 pub mod calls;
+pub mod changes;
 #[cfg(unix)]
 pub mod check;
 #[cfg(unix)]
