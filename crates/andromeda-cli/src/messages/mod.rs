@@ -553,6 +553,9 @@ pub(crate) enum ConsoleMsg {
     },
     PasteCancelled,
     NoCode,
+    MesgFailed {
+        error: String,
+    },
     ApprovePrompt {
         scope: String,
         code: String,
@@ -814,6 +817,35 @@ pub(crate) enum KeysMsg {
     /// andromedad does not probe (yet): the key was stored, not checked.
     ProbeUnavailable {
         provider: String,
+    },
+    /// `keys test`: the key works; the routed model, when there is one,
+    /// and whether the provider lists it (a check failure when it does
+    /// not).
+    KeyWorks {
+        provider: String,
+        status: Option<u16>,
+        latency_ms: Option<u64>,
+        model: Option<String>,
+        listed: Option<bool>,
+    },
+    /// `keys test` without a provider, and no stored key serves one.
+    NothingToTest,
+    /// andromedad does not probe (yet): nothing was tested.
+    TestUnavailable,
+    /// `keys test` of every provider: andromedad refused this one's probe.
+    ProbeRefused {
+        provider: String,
+        detail: String,
+    },
+    /// `keys test` of every provider: this one is not enabled, so it was
+    /// not tested (not a failure).
+    NotEnabled {
+        provider: String,
+    },
+    /// `keys test`: `failed` of `total` providers did not pass.
+    TestFailed {
+        failed: usize,
+        total: usize,
     },
     /// `keys list` column titles, separated by tabs.
     Header,
@@ -1351,6 +1383,7 @@ mod tests {
             ConsoleMsg::ChangeWarning { .. } => "Console::ChangeWarning",
             ConsoleMsg::PasteCancelled => "Console::PasteCancelled",
             ConsoleMsg::NoCode => "Console::NoCode",
+            ConsoleMsg::MesgFailed { .. } => "Console::MesgFailed",
             ConsoleMsg::ApprovePrompt { .. } => "Console::ApprovePrompt",
             ConsoleMsg::DenyPrompt => "Console::DenyPrompt",
             ConsoleMsg::DenyMarkedPrompt { .. } => "Console::DenyMarkedPrompt",
@@ -1443,6 +1476,12 @@ mod tests {
             KeysMsg::ProbePassed { .. } => "Keys::ProbePassed",
             KeysMsg::ProbeFailed { .. } => "Keys::ProbeFailed",
             KeysMsg::ProbeUnavailable { .. } => "Keys::ProbeUnavailable",
+            KeysMsg::KeyWorks { .. } => "Keys::KeyWorks",
+            KeysMsg::NothingToTest => "Keys::NothingToTest",
+            KeysMsg::TestUnavailable => "Keys::TestUnavailable",
+            KeysMsg::TestFailed { .. } => "Keys::TestFailed",
+            KeysMsg::ProbeRefused { .. } => "Keys::ProbeRefused",
+            KeysMsg::NotEnabled { .. } => "Keys::NotEnabled",
             KeysMsg::Header => "Keys::Header",
             KeysMsg::CellPassed => "Keys::CellPassed",
             KeysMsg::CellFailed { .. } => "Keys::CellFailed",
@@ -1548,7 +1587,7 @@ mod tests {
     }
 
     /// Every variant name, so a missing sample is reported by name.
-    const VARIANTS: [&str; 211] = [
+    const VARIANTS: [&str; 218] = [
         "Console::NotServedRoute",
         "Console::Loading",
         "Console::RefreshKeys",
@@ -1626,6 +1665,7 @@ mod tests {
         "Console::ChangeWarning",
         "Console::PasteCancelled",
         "Console::NoCode",
+        "Console::MesgFailed",
         "Console::ApprovePrompt",
         "Console::DenyPrompt",
         "Console::DenyMarkedPrompt",
@@ -1691,6 +1731,12 @@ mod tests {
         "Keys::ProbePassed",
         "Keys::ProbeFailed",
         "Keys::ProbeUnavailable",
+        "Keys::KeyWorks",
+        "Keys::NothingToTest",
+        "Keys::TestUnavailable",
+        "Keys::TestFailed",
+        "Keys::ProbeRefused",
+        "Keys::NotEnabled",
         "Keys::Header",
         "Keys::CellPassed",
         "Keys::CellFailed",
@@ -2262,6 +2308,9 @@ mod tests {
                 },
                 ConsoleMsg::PasteCancelled,
                 ConsoleMsg::NoCode,
+                ConsoleMsg::MesgFailed {
+                    error: "Operation not permitted (os error 1)".into(),
+                },
                 ConsoleMsg::DenyMarkedPrompt { count: 3 },
                 ConsoleMsg::FilterPrompt {
                     typed: "git".into(),
@@ -2553,6 +2602,40 @@ mod tests {
             },
             KeysMsg::ProbeUnavailable {
                 provider: "anthropic".into(),
+            },
+            KeysMsg::KeyWorks {
+                provider: "anthropic".into(),
+                status: Some(200),
+                latency_ms: Some(201),
+                model: Some("claude-sonnet-4-5".into()),
+                listed: Some(true),
+            },
+            KeysMsg::KeyWorks {
+                provider: "openrouter".into(),
+                status: Some(200),
+                latency_ms: Some(388),
+                model: Some("vendor/retired-model".into()),
+                listed: Some(false),
+            },
+            KeysMsg::KeyWorks {
+                provider: "deepseek".into(),
+                status: None,
+                latency_ms: None,
+                model: None,
+                listed: None,
+            },
+            KeysMsg::NothingToTest,
+            KeysMsg::TestUnavailable,
+            KeysMsg::TestFailed {
+                failed: 1,
+                total: 2,
+            },
+            KeysMsg::ProbeRefused {
+                provider: "openrouter".into(),
+                detail: "andromedad failed: internal_error".into(),
+            },
+            KeysMsg::NotEnabled {
+                provider: "local".into(),
             },
             KeysMsg::Header,
             KeysMsg::CellPassed,
