@@ -157,18 +157,33 @@ pub(super) fn render(message: &Msg) -> String {
             }
             text
         }
-        Msg::ApplyUnavailable { reason } => match reason.as_deref() {
-            Some("not_wired") => "这个版本的 andromedad 还不能应用变更：变更保持已批准。\
+        // `not_wired` 带 part：只有那一部分还不能生效，不是整个版本。
+        Msg::ApplyUnavailable {
+            reason: Some(reason),
+            part: Some(part),
+        } if reason == "not_wired" => {
+            format!("这个版本还不能应用对 {part} 的变更；变更保持已批准。")
+        }
+        Msg::ApplyUnavailable { reason, part } => {
+            let base = match reason.as_deref() {
+                Some("not_wired") => "这个版本的 andromedad 还不能应用变更：变更保持已批准。\
                                   在装上能应用变更的版本之前，再次应用也没有用。"
-                .to_owned(),
-            Some("components_not_ready") => {
-                "内核的部件还没有就绪：变更保持已批准。稍后再应用一次；\
+                    .to_owned(),
+                Some("components_not_ready") => {
+                    "内核的部件还没有就绪：变更保持已批准。稍后再应用一次；\
                                              参见 `andromeda doctor`。"
-                    .to_owned()
+                        .to_owned()
+                }
+                Some(other) => {
+                    format!("已批准的变更暂时无法生效（原因：{other}），变更保持已批准。")
+                }
+                None => "已批准的变更暂时无法生效，变更保持已批准。".to_owned(),
+            };
+            match part {
+                Some(part) => format!("{base}不能生效的部分：{part}。"),
+                None => base,
             }
-            Some(other) => format!("已批准的变更暂时无法生效（原因：{other}），变更保持已批准。"),
-            None => "已批准的变更暂时无法生效，变更保持已批准。".to_owned(),
-        },
+        }
         Msg::NeedsOperatorOther {
             principal,
             who: identity,
@@ -571,6 +586,90 @@ fn keys(message: &KeysMsg) -> String {
             format!("删除 {name} 需要确认：没有可以确认的终端时请带 --yes。")
         }
         KeysMsg::Removed { name } => format!("已删除 {name}。"),
+        KeysMsg::FileNotOwned => "key 文件属于别的用户：必须属于你或 root。".to_owned(),
+        KeysMsg::SetupWizardLater => "交互式向导还没做（T10-5 第二部分）。请运行 `andromeda setup --non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]`，或 `andromeda keys add`。".to_owned(),
+        KeysMsg::SetupNeedsFlags => "setup --non-interactive 需要 --provider 与 --key-file。".to_owned(),
+        KeysMsg::SetupStopped => {
+            "Andromeda 处于紧急停止：没有写入任何东西。请先恢复（`andromeda resume`）。".to_owned()
+        }
+        KeysMsg::SetupNotServed { what, stored } => {
+            if *stored {
+                format!("这个 andromedad 还不提供 {what}：key 已保存，路由不变。")
+            } else {
+                format!("这个 andromedad 还不提供 {what}：没有写入任何东西。")
+            }
+        }
+        KeysMsg::SetupNotEnabled { provider } => format!(
+            "服务商 {provider} 未启用：setup --non-interactive 不启用服务商（交互式向导会）。没有写入任何东西。"
+        ),
+        KeysMsg::SetupNeedsModel { provider } => {
+            format!("需要 --model：内置注册表没有为 {provider} 提供推荐模型。没有写入任何东西。")
+        }
+        KeysMsg::SetupUnroutable { provider, prefix } => format!(
+            "LISA 无法把这个模型名路由到 {provider}（LISA 按 {prefix} 前缀识别该服务商）。请换一个模型。没有写入任何东西。"
+        ),
+        KeysMsg::SetupModelNotListed { provider, model } => format!(
+            "{model} 不在 {provider} 返回的模型列表中：key 已保存，路由不变（激活时的 model.route 验证会失败）。"
+        ),
+        KeysMsg::SetupRoutesKept => {
+            "已有路由，没给 --model：只录入了 key，路由不变。".to_owned()
+        }
+        KeysMsg::SetupActivated {
+            generation,
+            provider,
+            model,
+            change,
+        } => format!(
+            "已激活代际 {}（变更 {change}）：chat · plan · execute · triage · summarize → {provider} {model}。验证通过。",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string())
+        ),
+        KeysMsg::SetupNeedsApproval {
+            change,
+            reasons,
+            withdrawn,
+        } => {
+            let state = if *withdrawn {
+                "已撤回它"
+            } else {
+                "没能撤回，它在等待批准，但批准它什么都不会应用"
+            };
+            format!(
+                "andromedad 要求批准变更 {change}（{reasons}），这个 CLI 还不能批准变更：{state}。key 已保存，路由不变。"
+            )
+        }
+        KeysMsg::SetupRefused { change, reasons } => {
+            format!("andromedad 拒绝了变更 {change}（{reasons}）：key 已保存，路由不变。")
+        }
+        KeysMsg::SetupRolledBack { change, reason } => format!(
+            "变更 {change} 已回滚：新代际没有通过验证（{reason}）。key 已保存，路由保持原样。"
+        ),
+        KeysMsg::SetupSuperseded { change } => {
+            format!("变更 {change} 等待期间有别的代际生效：它没有被应用。请再运行一次。")
+        }
+        KeysMsg::SetupUnverified {
+            generation,
+            change,
+            code,
+        } => format!(
+            "代际 {}（变更 {change}）已应用，但没有通过验证，也没能回滚（{code}）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string())
+        ),
+        KeysMsg::SetupUnknown { change, why } => format!(
+            "变更 {change} 已提交，但结果不知道（{why}）：`andromeda doctor` 显示当前代际。"
+        ),
+        KeysMsg::SetupUnclear {
+            field,
+            change,
+            stored,
+        } => match (change, stored) {
+            (Some(change), _) => format!(
+                "andromedad 关于变更 {change} 的应答里没有 {field}：key 已保存，什么都没有应用。"
+            ),
+            (None, true) => format!(
+                "andromedad 对变更的应答里没有 {field}：key 已保存，不知道变更是否已提交，什么都没有应用。"
+            ),
+            (None, false) => format!("andromedad 的应答里没有 {field}：没有写入任何东西。"),
+        },
         KeysMsg::KeyWorks {
             provider,
             status,
@@ -1489,8 +1588,68 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::LisaCleared { count } => {
             format!("已从 LISA_HOME 删除 {count} 个路径；受代际跟踪的保留。")
         }
-        RescueMsg::ResetRoutesOnline => {
-            "andromedad 在运行：经变更重置路由（`andromeda change propose`），或停掉 andromedad 后再运行 `rescue reset-routes`。".to_owned()
+        RescueMsg::RoutesOnlinePrompt { current, files } => format!(
+            "andromedad 在运行：将经一次变更在新代际里把 {files} 换成出厂的内容（当前是 {}），并像对待任何一次生效那样验证；andromedad 要求批准时撤回变更，什么都不应用。继续？[y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::RoutesOnlineRefused { change, reasons } => {
+            format!("andromedad 拒绝了变更 {change}（{reasons}）：模型路由没有改动。")
+        }
+        RescueMsg::RoutesOnlineApplied { generation, change } => format!(
+            "代际 {} 已激活（变更 {change}）：模型路由回到出厂的内容，代际通过了验证。",
+            or_unknown(*generation)
+        ),
+        RescueMsg::RoutesOnlineRolledBack { change, reason } => {
+            format!("变更 {change} 已回滚：新代际没有通过验证（{reason}）。模型路由保持原样。")
+        }
+        RescueMsg::RoutesOnlineSuperseded { change } => {
+            format!("变更 {change} 等待期间有别的代际生效：它没有被应用。请再运行一次。")
+        }
+        RescueMsg::RoutesOnlineUnknown { change, why } => format!(
+            "变更 {change} 已提交，但结果不知道（{why}）：`andromeda rescue status` 显示当前代际。"
+        ),
+        RescueMsg::RoutesOnlineUnverified {
+            generation,
+            change,
+            code,
+        } => format!(
+            "代际 {}（变更 {change}）已应用，但没有通过验证，也没能回滚（{code}）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。",
+            or_unknown(*generation)
+        ),
+        RescueMsg::RoutesOnlineNeedsApproval {
+            change,
+            reasons,
+            withdrawn,
+        } => {
+            let state = if *withdrawn {
+                "已撤回它"
+            } else {
+                "没能撤回，它在等待批准，但批准它什么都不会应用"
+            };
+            format!(
+                "andromedad 要求批准变更 {change}（{reasons}），这个 CLI 还不能批准变更（它无法核对变更的摘要）：{state}。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。"
+            )
+        }
+        RescueMsg::RoutesOnlineUnclear {
+            field,
+            change,
+            submitted,
+        } => match change {
+            Some(change) => format!(
+                "andromedad 关于变更 {change} 的应答里没有 {field}：什么都没有应用；`andromeda rescue status` 显示当前代际。"
+            ),
+            None if *submitted => format!(
+                "andromedad 对变更的应答里没有 {field}：不知道它是否已提交，什么都没有应用。"
+            ),
+            None => format!("andromedad 的应答里没有 {field}：什么都没有提交。"),
+        },
+        RescueMsg::RoutesOnlineMoved { view, current } => format!(
+            "生效中的视图是代际 {}，andromedad 的当前代际是 {current}：有代际正在激活。什么都没有提交；请再运行一次。",
+            or_unknown(*view)
+        ),
+        RescueMsg::RoutesPinned => "在线完成：这两个文件保留着等于今天出厂内容的覆盖，所以之后镜像更新若改了它们，仍保留这份内容（记作出厂更新的冲突项）。停掉 andromedad 后运行 `andromeda rescue reset-routes` 则会去掉覆盖。".to_owned(),
+        RescueMsg::ChangesNotServed => {
+            "这个 andromedad 还不提供 /v2/changes：什么都没有改动。".to_owned()
         }
         RescueMsg::RollbackOnlinePrompt { current, to } => format!(
             "将生成一个新代际，内容等于代际 {to}（当前是 {}）；andromedad 像对待任何一次生效那样验证它。继续？[y/N] ",

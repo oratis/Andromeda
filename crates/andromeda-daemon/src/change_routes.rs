@@ -17,9 +17,9 @@
 //! - **Withdraw**: the proposing session (the harness names it) or an
 //!   operator.
 //! - **Apply**: `expected_digest`, and the harness's own open session.
-//!   The applier is the kernel's [`ApplierSlot`]: until the production
-//!   applier is put in (T08-7 part 2, Track B), an apply answers 503 and
-//!   the change stays `approved`, untouched.
+//!   The applier is the kernel's [`ApplierSlot`]: boot puts the production
+//!   applier in (`applier.rs`, T08-7 part 2); with [`NotWired`] in its
+//!   place an apply answers 503 and the change stays `approved`, untouched.
 //!
 //! The broker's decisions reach the changes through `ChangeService::sync`:
 //! at start, after every change request that writes (submit, withdraw,
@@ -300,6 +300,10 @@ impl Applier for ApplierSlot {
         self.current().wired()
     }
 
+    fn unwired_part(&self, proposal: &Proposal) -> Option<&'static str> {
+        self.current().unwired_part(proposal)
+    }
+
     fn apply<'a>(
         &'a self,
         change: &'a ApprovedChange,
@@ -561,6 +565,9 @@ pub struct ChangesState {
     /// burst that all passed `admit` would stage its content and then be
     /// refused for the full queue, with no record to count it by.
     pub(crate) staging: Arc<tokio::sync::Mutex<()>>,
+    /// The broker's [`crate::approvals::ChangeFollower`], which it holds
+    /// only weakly: kept alive with the routes.
+    pub(crate) _follower: Arc<dyn crate::approvals::ChangeFollower>,
 }
 
 impl std::fmt::Debug for ChangesState {
@@ -613,6 +620,7 @@ fn change_error(e: &ChangeError) -> Response {
         ChangeError::Apply { code: reason, .. } if reason != code => {
             Some(json!({"reason": reason}))
         }
+        ChangeError::PartNotWired(part) => Some(json!({"reason": APPLY_NOT_WIRED, "part": part})),
         _ => None,
     };
     error(
@@ -1096,6 +1104,11 @@ pub(crate) fn stuck_outcome(store: &GenerationStore, change: ChangeId) -> Option
 /// once step 8 had acknowledged the journals (this start's own list does
 /// not survive that). `outcome_of` answers `None` when it cannot tell: the
 /// change stays for the next start.
+///
+/// Also every `applied` change marked `verified: false` whose generation
+/// the store says was rolled back (step 8's `failed_current`): it becomes
+/// `rolled_back`, even when this start's own list was lost to a crash
+/// after step 8. Any other answer leaves it applied.
 pub async fn settle_stuck(
     service: &ChangeService,
     outcome_of: impl Fn(ChangeId) -> Option<Recovered>,
@@ -1105,9 +1118,23 @@ pub async fn settle_stuck(
         .list(Some(ChangeState::Applying))
         .into_iter()
         .chain(service.list(Some(ChangeState::Verifying)));
-    let outcomes = stuck
+    let mut outcomes: Vec<_> = stuck
         .filter_map(|rec| outcome_of(rec.id).map(|outcome| (rec.id, outcome)))
         .collect();
+    let unverified = service
+        .list(Some(ChangeState::Applied))
+        .into_iter()
+        .filter(|rec| {
+            rec.result
+                .as_ref()
+                .and_then(|r| r.get("verified"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+        });
+    outcomes.extend(unverified.filter_map(|rec| match outcome_of(rec.id) {
+        Some(rolled @ Recovered::RolledBack { .. }) => Some((rec.id, rolled)),
+        _ => None,
+    }));
     settle_recovered(service, outcomes, now).await;
 }
 
