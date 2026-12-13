@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use andromeda_core::NetworkNeed;
 use andromeda_daemon::supervisor::{
-    BasicRequests, ExitInfo, Launch, OnCritical, ServiceAudit, ServiceEvent, ServiceProcess,
-    ServiceState, ServiceStatus, Supervisor, SupervisorConfig, file_present,
+    BasicRequests, ExitInfo, Installed, Launch, Membership, OnCritical, ServiceAudit, ServiceEvent,
+    ServiceProcess, ServiceState, ServiceStatus, Supervisor, SupervisorConfig, file_present,
 };
 use andromeda_executor::proto::{OnDisconnect, Requirements, Signal, SpawnKind, SpawnRequest};
 use andromeda_harness::{ServiceManifest, ServiceSource};
@@ -39,6 +39,8 @@ struct Fake {
     default: Mutex<Script>,
     spawns: Mutex<Vec<SpawnRequest>>,
     signals: Arc<Mutex<Vec<Signal>>>,
+    /// Each running process's events, for [`Fake::kill_all`].
+    live: Mutex<Vec<mpsc::Sender<ServiceEvent>>>,
 }
 
 impl Fake {
@@ -48,7 +50,17 @@ impl Fake {
             default: Mutex::new(default),
             spawns: Mutex::new(vec![]),
             signals: Arc::new(Mutex::new(vec![])),
+            live: Mutex::new(vec![]),
         })
+    }
+
+    /// The helper's `kill_all`: every running process ends with KILL,
+    /// without the supervisor asking.
+    async fn kill_all(&self) {
+        let live: Vec<_> = std::mem::take(&mut *self.live.lock().unwrap());
+        for tx in live {
+            let _ = tx.send(exit_signal(Signal::Kill)).await;
+        }
     }
 
     fn spawned(&self) -> Vec<SpawnRequest> {
@@ -113,6 +125,7 @@ impl Launch for Fake {
                     signals,
                 });
             }
+            self.live.lock().unwrap().push(tx.clone());
             tokio::spawn(async move {
                 let _ = tx.send(ServiceEvent::Started { pid: Some(42) }).await;
                 let _ = tx
@@ -253,12 +266,24 @@ fn start_with(
     audit: Arc<Audit>,
     on_critical: Option<Arc<dyn OnCritical>>,
 ) -> Run {
+    start_requests(services, fake, cfg, audit, on_critical, &(requests() as _))
+}
+
+/// [`start_with`] with these requests.
+fn start_requests(
+    services: Vec<ServiceManifest>,
+    fake: Arc<Fake>,
+    cfg: &SupervisorConfig,
+    audit: Arc<Audit>,
+    on_critical: Option<Arc<dyn OnCritical>>,
+    requests: &Arc<dyn andromeda_daemon::supervisor::ServiceRequests>,
+) -> Run {
     let logs = tempfile::tempdir().unwrap();
     let sup = Supervisor::start(
         services,
         "cli",
         &(Arc::clone(&fake) as Arc<dyn Launch>),
-        &(requests() as Arc<dyn andromeda_daemon::supervisor::ServiceRequests>),
+        requests,
         &(Arc::clone(&audit) as Arc<dyn ServiceAudit>),
         cfg,
         logs.path(),
@@ -345,6 +370,187 @@ async fn every_service_is_stopped_at_once() {
         took < Duration::from_millis(1800),
         "one grace, not two: {took:?}"
     );
+}
+
+/// The daemon's shutdown stops in reverse start order, one after the other
+/// (T04 §4.6, #320 re-review): `b` comes after `a`, so `a` is asked to stop
+/// only once `b` has, and `b` never loses `a` during its own grace.
+#[tokio::test]
+async fn the_shutdown_stops_in_reverse_start_order() {
+    let fake = Fake::new(Script::Run { stubborn: true });
+    let grace = "[stop]\ngrace_seconds = 1\n";
+    let r = start(
+        vec![
+            service("a", grace),
+            service("b", &format!("after = [\"a\"]\n{grace}")),
+        ],
+        Arc::clone(&fake),
+        &cfg(),
+    );
+    wait_for("both ready", || {
+        state(&r, "a").state == ServiceState::Ready && state(&r, "b").state == ServiceState::Ready
+    })
+    .await;
+    let started = std::time::Instant::now();
+    assert!(r.sup.shutdown(Duration::from_secs(30)).await);
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "one grace each, in turn"
+    );
+    let at = |name: &str| state(&r, name).last_exit.unwrap().at;
+    assert!(at("b") < at("a"), "b first: {} {}", at("b"), at("a"));
+}
+
+/// The shutdown keeps to its limit (#320 re-review: the graces add up past
+/// init's 30 s). Past it, the services not yet stopped are asked at once
+/// and not waited for; they still stop.
+#[tokio::test]
+async fn the_shutdown_keeps_to_its_limit() {
+    let fake = Fake::new(Script::Run { stubborn: true });
+    let grace = "[stop]\ngrace_seconds = 2\n";
+    let r = start(
+        vec![service("a", grace), service("b", grace)],
+        Arc::clone(&fake),
+        &cfg(),
+    );
+    wait_for("both started", || fake.spawned().len() == 2).await;
+    let started = std::time::Instant::now();
+    assert!(!r.sup.shutdown(Duration::from_secs(1)).await);
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+    wait_for("both stopped", || {
+        state(&r, "a").state == ServiceState::Stopped
+            && state(&r, "b").state == ServiceState::Stopped
+    })
+    .await;
+}
+
+/// [`BasicRequests`] with the kernel's stop flag.
+struct Stoppable(Arc<BasicRequests>, Arc<std::sync::atomic::AtomicBool>);
+
+impl andromeda_daemon::supervisor::ServiceRequests for Stoppable {
+    fn request(
+        &self,
+        service: &ServiceManifest,
+        spawn_id: andromeda_executor::proto::SpawnId,
+    ) -> BoxFut<'_, Result<SpawnRequest, andromeda_daemon::supervisor::RequestError>> {
+        self.0.request(service, spawn_id)
+    }
+
+    fn stopping(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The emergency stop's `kill_all{tool}` comes before it stops the
+/// services, and ends the generation's tool services too (#320
+/// re-review): while the stop is in force that exit is the stop's, not a
+/// crash. A critical service one failure from its limit is parked
+/// `stopped` for the resume, and safe mode is not entered. The same kill
+/// with no stop in force is a crash that fails it.
+#[tokio::test]
+async fn a_kill_during_an_emergency_stop_is_not_a_crash() {
+    use andromeda_daemon::safe_mode::{Entry, Generations, NoRollback, SafeMode};
+    use andromeda_daemon::supervisor::{STOPPED_DETAIL, resumable};
+    let fake = Fake::new(Script::Run { stubborn: false });
+    // One crash first: the next counted failure reaches the limit.
+    let crash = Script::Exit {
+        code: 1,
+        after: Duration::ZERO,
+    };
+    fake.scripts.lock().unwrap().push_back(crash.clone());
+    let audit = Arc::new(Audit::default());
+    let dir = tempfile::tempdir().unwrap();
+    let safe = SafeMode::load(
+        dir.path().join("safe-mode"),
+        Arc::clone(&audit) as Arc<dyn ServiceAudit>,
+    );
+    let g = andromeda_core::GenerationId::new(1).unwrap();
+    let entry = Entry::new(
+        safe.clone(),
+        Arc::new(move || Generations {
+            current: g,
+            good: Some(g),
+            rolled_back_to: None,
+        }),
+        Arc::new(NoRollback),
+    );
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cfg = SupervisorConfig {
+        crash_max: 1,
+        ..cfg()
+    };
+    let r = start_requests(
+        vec![service("svc", "critical = true\n")],
+        Arc::clone(&fake),
+        &cfg,
+        audit,
+        Some(Arc::new(entry)),
+        &(Arc::new(Stoppable(requests(), Arc::clone(&flag))) as _),
+    );
+    // The first spawn may look ready before its exit is seen: wait for the
+    // second one.
+    wait_for("ready after one crash", || {
+        fake.spawned().len() == 2 && state(&r, "svc").state == ServiceState::Ready
+    })
+    .await;
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    fake.kill_all().await;
+    wait_for("parked by the stop", || {
+        state(&r, "svc").detail.as_deref() == Some(STOPPED_DETAIL)
+    })
+    .await;
+    let s = state(&r, "svc");
+    assert_eq!(s.state, ServiceState::Stopped);
+    assert!(resumable(&s), "the resume starts it again");
+    assert!(!safe.health().active);
+    assert_eq!(
+        r.audit.0.lock().unwrap().last().unwrap().1["next"],
+        "stopped"
+    );
+    assert_eq!(fake.spawned().len(), 2, "not restarted while stopped");
+
+    // The resume: the flag clears, then the service starts again.
+    flag.store(false, std::sync::atomic::Ordering::SeqCst);
+    r.sup.restart("svc").await;
+    wait_for("ready again", || {
+        state(&r, "svc").state == ServiceState::Ready
+    })
+    .await;
+    // Control: with no stop in force, the same kill is a crash (and the
+    // restart after it crashes too, if the operator's restart cleared the
+    // window).
+    fake.scripts.lock().unwrap().push_back(crash);
+    fake.kill_all().await;
+    wait_for("failed", || state(&r, "svc").state == ServiceState::Failed).await;
+    assert!(!resumable(&state(&r, "svc")));
+    wait_for("safe mode", || safe.health().active).await;
+}
+
+/// A `restart = "never"` service the stop's `kill_all` ends comes back with
+/// the resume (#320 re-review): the stop's exit is checked before the
+/// restart policy, so it is parked with the stop's detail, not as done.
+#[tokio::test]
+async fn a_never_service_ended_by_a_stop_is_resumed() {
+    use andromeda_daemon::supervisor::{STOPPED_DETAIL, resumable};
+    let fake = Fake::new(Script::Run { stubborn: false });
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let r = start_requests(
+        vec![service("once", "restart = \"never\"\n")],
+        Arc::clone(&fake),
+        &cfg(),
+        Arc::new(Audit::default()),
+        None,
+        &(Arc::new(Stoppable(requests(), Arc::clone(&flag))) as _),
+    );
+    wait_for("ready", || state(&r, "once").state == ServiceState::Ready).await;
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    fake.kill_all().await;
+    wait_for("parked by the stop", || {
+        state(&r, "once").detail.as_deref() == Some(STOPPED_DETAIL)
+    })
+    .await;
+    assert!(resumable(&state(&r, "once")));
 }
 
 /// The first listener of `critical_failures` hears a failure that came
@@ -551,7 +757,7 @@ async fn services_wait_for_their_dependencies() {
     .await;
     assert_eq!(r.fake.spawned()[1].label, "service:vnc");
     r.sup.stop_all().await;
-    // Stopped in reverse order.
+    // Both stopped (all at once; the shutdown keeps the order).
     assert_eq!(state(&r, "vnc").state, ServiceState::Stopped);
     assert_eq!(state(&r, "display").state, ServiceState::Stopped);
 }
@@ -1049,4 +1255,199 @@ async fn the_marker_holds_a_service_before_its_failure_is_audited() {
     held.sort();
     assert_eq!(held, names);
     assert!(safe.health().active);
+}
+
+fn spawns_of(r: &Run, name: &str) -> usize {
+    let label = format!("service:{name}");
+    r.fake.spawned().iter().filter(|q| q.label == label).count()
+}
+
+/// T04-11 (T04 §4.6's reload table) while the supervisor runs: a removed
+/// service is stopped with its stop signal and forgotten; a changed one is
+/// stopped and started with its new manifest and a fresh crash window,
+/// audited `service.restarted{reason: "generation_activated"}`; a new one
+/// starts; one of another profile is only known, and a running one that
+/// moves to another profile is stopped.
+#[tokio::test]
+async fn a_reload_changes_the_services_while_running() {
+    let r = start(
+        vec![service("web", ""), service("old", "")],
+        Fake::new(Script::Run { stubborn: false }),
+        &cfg(),
+    );
+    wait_for("ready", || {
+        state(&r, "web").state == ServiceState::Ready
+            && state(&r, "old").state == ServiceState::Ready
+    })
+    .await;
+
+    assert!(r.sup.remove("old").await.unwrap());
+    assert_eq!(r.fake.signals(), [Signal::Term], "stopped as it says");
+    assert!(r.sup.status().iter().all(|s| s.name != "old"));
+    assert!(matches!(r.sup.membership("old"), Membership::Unknown));
+    assert!(!r.sup.remove("old").await.unwrap(), "nothing left to stop");
+
+    assert!(!state(&r, "web").critical);
+    let web = service("web", "critical = true\n");
+    let installed = r.sup.install(web.clone(), std::slice::from_ref(&web)).await;
+    assert_eq!(installed, Ok(Installed::Restarted));
+    assert_eq!(r.fake.signals(), [Signal::Term, Signal::Term]);
+    wait_for("web again", || {
+        spawns_of(&r, "web") == 2 && state(&r, "web").state == ServiceState::Ready
+    })
+    .await;
+    assert!(state(&r, "web").critical, "the new manifest");
+    let records = r.audit.0.lock().unwrap().clone();
+    assert!(
+        records
+            .iter()
+            .any(|(k, d)| k == "service.exited" && d["service"] == "web" && d["next"] == "restart")
+    );
+    assert!(records.iter().any(|(k, d)| k == "service.restarted"
+        && d["service"] == "web"
+        && d["reason"] == "generation_activated"));
+
+    let fresh = service("fresh", "");
+    assert_eq!(
+        r.sup
+            .install(fresh.clone(), &[web.clone(), fresh.clone()])
+            .await,
+        Ok(Installed::Started)
+    );
+    wait_for("fresh", || state(&r, "fresh").state == ServiceState::Ready).await;
+
+    let gui = "profiles = [\"gui\"]\n";
+    let panel = service("panel", gui);
+    let set = [web.clone(), fresh, panel.clone()];
+    assert_eq!(r.sup.install(panel, &set).await, Ok(Installed::NotHere));
+    assert!(matches!(
+        r.sup.membership("panel"),
+        Membership::OtherProfile
+    ));
+    assert_eq!(spawns_of(&r, "panel"), 0);
+    let moved = service("fresh", gui);
+    let set = [web, service("panel", gui), moved.clone()];
+    assert_eq!(r.sup.install(moved, &set).await, Ok(Installed::NotHere));
+    assert!(matches!(
+        r.sup.membership("fresh"),
+        Membership::OtherProfile
+    ));
+    let names: Vec<String> = r.sup.status().into_iter().map(|s| s.name).collect();
+    assert_eq!(names, ["web"]);
+    r.sup.stop_all().await;
+}
+
+/// A service whose `after` names one the supervisor does not know yet
+/// waits for it (a reload starts new services last), and starts once it
+/// is added and ready; a cycle is refused; the built-in `lisa` is neither
+/// installed nor removed by a reload.
+#[tokio::test]
+async fn a_service_waits_for_one_a_reload_adds_later() {
+    let lisa = ServiceManifest::parse(
+        "lib/services/lisa.toml",
+        "schema = 1\nname = \"lisa\"\naccount = \"harness\"\nargv = [\"/usr/bin/lisa\"]\n\
+         cwd = \"/workspace\"\n",
+        ServiceSource::Builtin,
+    )
+    .unwrap();
+    let r = start(
+        vec![lisa.clone()],
+        Fake::new(Script::Run { stubborn: false }),
+        &cfg(),
+    );
+    wait_for("lisa", || state(&r, "lisa").state == ServiceState::Ready).await;
+    let vnc = service("vnc", "after = [\"display\"]\n");
+    let display = service("display", "");
+    let set = [lisa.clone(), vnc.clone(), display.clone()];
+    assert_eq!(r.sup.install(vnc, &set).await, Ok(Installed::Started));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(spawns_of(&r, "vnc"), 0, "vnc waits for display");
+    let vnc = state(&r, "vnc");
+    assert_eq!(vnc.state, ServiceState::Stopped);
+    assert_eq!(vnc.detail.as_deref(), Some("waiting for display"));
+
+    assert_eq!(r.sup.install(display, &set).await, Ok(Installed::Started));
+    wait_for("vnc ready", || {
+        state(&r, "vnc").state == ServiceState::Ready
+    })
+    .await;
+    let labels: Vec<String> = r.fake.spawned().into_iter().map(|q| q.label).collect();
+    assert_eq!(labels, ["service:lisa", "service:display", "service:vnc"]);
+
+    let cyclic = service("display", "after = [\"vnc\"]\n");
+    let set = [
+        lisa.clone(),
+        service("vnc", "after = [\"display\"]\n"),
+        cyclic.clone(),
+    ];
+    let err = r.sup.install(cyclic, &set).await.unwrap_err();
+    assert!(err.contains("cycle"), "{err}");
+    let outside = service("other", "");
+    assert!(
+        r.sup.install(outside, &set).await.is_err(),
+        "not in its set"
+    );
+    assert!(
+        r.sup
+            .install(lisa.clone(), std::slice::from_ref(&lisa))
+            .await
+            .is_err()
+    );
+    assert!(r.sup.remove("lisa").await.is_err());
+    assert_eq!(state(&r, "lisa").state, ServiceState::Ready);
+    r.sup.stop_all().await;
+}
+
+/// The new set is what is checked, not the others' old manifests (#340
+/// review): two services swapping their `after` is no cycle, and each
+/// restarts with its new manifest.
+#[tokio::test]
+async fn swapping_after_between_two_services_is_no_cycle() {
+    let r = start(
+        vec![service("a", ""), service("b", "after = [\"a\"]\n")],
+        Fake::new(Script::Run { stubborn: false }),
+        &cfg(),
+    );
+    wait_for("both", || {
+        state(&r, "a").state == ServiceState::Ready && state(&r, "b").state == ServiceState::Ready
+    })
+    .await;
+    let a = service("a", "after = [\"b\"]\n");
+    let b = service("b", "");
+    let set = [a.clone(), b.clone()];
+    assert_eq!(r.sup.install(a, &set).await, Ok(Installed::Restarted));
+    assert_eq!(r.sup.install(b, &set).await, Ok(Installed::Restarted));
+    wait_for("both again", || {
+        spawns_of(&r, "a") == 2
+            && spawns_of(&r, "b") == 2
+            && state(&r, "a").state == ServiceState::Ready
+            && state(&r, "b").state == ServiceState::Ready
+    })
+    .await;
+    let names: Vec<String> = r.sup.status().into_iter().map(|s| s.name).collect();
+    assert_eq!(names, ["b", "a"], "in the new order");
+    r.sup.stop_all().await;
+}
+
+/// A restart someone waits on (a reload restarting `lisa`) answers once
+/// the run in progress has stopped; an unknown service is an error.
+#[tokio::test]
+async fn restart_and_wait_answers_after_the_old_run_stopped() {
+    let r = start(
+        vec![service("web", "")],
+        Fake::new(Script::Run { stubborn: false }),
+        &cfg(),
+    );
+    wait_for("ready", || state(&r, "web").state == ServiceState::Ready).await;
+    r.sup
+        .restart_and_wait("web", "generation_activated")
+        .await
+        .unwrap();
+    assert_eq!(r.fake.signals(), [Signal::Term]);
+    wait_for("again", || {
+        spawns_of(&r, "web") == 2 && state(&r, "web").state == ServiceState::Ready
+    })
+    .await;
+    assert!(r.sup.restart_and_wait("nobody", "x").await.is_err());
+    r.sup.stop_all().await;
 }

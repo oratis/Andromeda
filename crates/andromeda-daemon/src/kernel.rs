@@ -15,7 +15,10 @@
 //! - **brokers**: neither the gateway nor the privileged executor counts as
 //!   running yet.
 //!
-//! [`BootContext::replace`] swaps the snapshot whole.
+//! [`BootContext::replace`] swaps the snapshot whole, except the rules and
+//! the generation: those are [`BootContext::set_generation`]'s (a reload
+//! after an activation, T04-11), so a snapshot built from an earlier read
+//! (the posture's) cannot put back rules a reload replaced meanwhile.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -107,9 +110,29 @@ impl BootContext {
         })
     }
 
-    /// A new snapshot (a generation activated, the posture changed).
+    /// A new snapshot (the posture changed). Its rules and generation are
+    /// not taken: those in force stay ([`BootContext::set_generation`]).
     pub fn replace(&self, snapshot: ContextSnapshot) {
-        *self.base.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
+        let mut base = self.base.write().unwrap_or_else(PoisonError::into_inner);
+        *base = Arc::new(ContextSnapshot {
+            rules: Arc::clone(&base.rules),
+            generation: base.generation,
+            ..snapshot
+        });
+    }
+
+    /// A generation activated (T04-11, T08 §4.8 step 8): its number, and
+    /// its rules when they were reloaded. New sessions and every later
+    /// authorization decide with them; envelopes already issued are judged
+    /// by them at their next authorization.
+    pub fn set_generation(&self, generation: GenerationId, rules: Option<Arc<RuleSet>>) {
+        let mut base = self.base.write().unwrap_or_else(PoisonError::into_inner);
+        let mut next = (**base).clone();
+        next.generation = generation;
+        if let Some(rules) = rules {
+            next.rules = rules;
+        }
+        *base = Arc::new(next);
     }
 }
 
@@ -252,8 +275,12 @@ impl EnvelopeIssuer for KernelIssuer {
 }
 
 /// T03 §4.13's scan for stored secret values in session text, over the
-/// T05 store (literal, base64 and hex forms, T05's own matching).
-pub struct StoredSecrets(pub Arc<andromeda_gateway::SecretStore>);
+/// T05 store (literal, base64 and hex forms, T05's own matching) and the
+/// values the kernel keeps outside it (`lisa_web_token`, T05 §9).
+pub struct StoredSecrets {
+    pub store: Arc<andromeda_gateway::SecretStore>,
+    pub kernel: Arc<crate::gateway::KernelValues>,
+}
 
 impl std::fmt::Debug for StoredSecrets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -263,10 +290,13 @@ impl std::fmt::Debug for StoredSecrets {
 
 impl SecretScan for StoredSecrets {
     fn secrets_in(&self, text: &str) -> Vec<String> {
-        self.0
+        let mut names: Vec<String> = self
+            .store
             .scan(text.as_bytes())
             .into_iter()
             .map(|n| n.to_string())
-            .collect()
+            .collect();
+        names.extend(self.kernel.names_in(text.as_bytes()));
+        names
     }
 }

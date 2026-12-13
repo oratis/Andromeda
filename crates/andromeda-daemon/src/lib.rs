@@ -2,6 +2,7 @@
 
 #[cfg(unix)]
 pub mod accounts;
+pub mod activation;
 pub mod approvals;
 pub mod auth;
 pub mod boot;
@@ -23,6 +24,7 @@ pub mod listen;
 #[cfg(unix)]
 pub mod peer;
 pub mod posture;
+pub mod ready;
 pub mod reload;
 pub mod safe_mode;
 pub mod scheduler;

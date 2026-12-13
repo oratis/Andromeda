@@ -24,7 +24,7 @@ pub(crate) use file::atomic_write;
 pub use file::{FileBackend, RecoveryReport};
 pub use import::{ImportPlan, Pending, plan_import};
 pub use meta::{ProbeErrorKind, ProbeErrorRecord, ProbeRecord, SecretMeta, SecretSource};
-pub use store::{Audited, PutOutcome, SecretIndex, SecretStore};
+pub use store::{Audited, PutOutcome, SecretIndex, SecretStore, appears_in};
 pub use value::{InvalidSecretValue, MAX_SECRET_BYTES, SecretValue};
 
 use std::path::{Path, PathBuf};

@@ -53,15 +53,41 @@ pub fn rollback(
     rollback: &Rollback<'_>,
     packages: &dyn PackageStep,
 ) -> Result<Applied, ApplyError> {
-    rollback_with(store, layout, rollback, Packages::Run(packages))
+    rollback_with(store, layout, rollback, Packages::Run(packages), None)
 }
 
-/// [`rollback`], with the package step or without it (the fallback).
+/// [`rollback`], only while `expected` is current (checked under the
+/// lock): the kernel rolling back a generation that failed its
+/// verification (T04-11) must not undo an activation that took the lock
+/// first (#340 review).
+///
+/// # Errors
+/// `generation_conflict` when another generation is current; otherwise as
+/// [`rollback`].
+pub fn rollback_if_current(
+    store: &GenerationStore,
+    layout: &ApplyLayout,
+    rollback: &Rollback<'_>,
+    expected: GenerationId,
+    packages: &dyn PackageStep,
+) -> Result<Applied, ApplyError> {
+    rollback_with(
+        store,
+        layout,
+        rollback,
+        Packages::Run(packages),
+        Some(expected),
+    )
+}
+
+/// [`rollback`], with the package step or without it (the fallback), and
+/// the generation that must be current, if any.
 fn rollback_with(
     store: &GenerationStore,
     layout: &ApplyLayout,
     rollback: &Rollback<'_>,
     packages: Packages<'_>,
+    expected: Option<GenerationId>,
 ) -> Result<Applied, ApplyError> {
     let lock = store.lock()?;
     super::no_journal(layout)?;
@@ -70,6 +96,14 @@ fn rollback_with(
         .pointers()?
         .current
         .ok_or_else(|| StoreError::Invalid("no current generation".into()))?;
+    if let Some(expected) = expected
+        && current != expected
+    {
+        return Err(ApplyError::GenerationConflict {
+            base: expected,
+            current: Some(current),
+        });
+    }
     // A target whose objects do not match is corrupt and cannot be used
     // (§4.12).
     store.check(rollback.to)?;
@@ -387,6 +421,7 @@ pub fn fallback_at_start(
             now,
         },
         Packages::Leave,
+        None,
     )?;
     Ok(Fallback::RolledBack(Box::new(applied)))
 }
