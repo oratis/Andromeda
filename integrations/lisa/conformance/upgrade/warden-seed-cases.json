@@ -1,16 +1,199 @@
 {
-  "_doc": "T11 §4.10: Warden's verdict under the seeded rules.json (integrations/lisa/warden-rules.seed.json) for calls LISA makes in Andromeda's environment (workspace /workspace, LISA_SANDBOX_MODE=workspace-write). probe.mjs evaluates each with LISA's own buildActionRequest and evaluate; check.py requires these verdicts, so a LISA whose classification or matrix changes fails here.",
+  "_doc": "T11 §4.10: Warden's verdict under the seeded rules.json (integrations/lisa/warden-rules.seed.json) for calls LISA makes in Andromeda's environment (workspace /workspace, LISA_SANDBOX_MODE=workspace-write). probe.mjs evaluates each with LISA's own buildActionRequest and evaluate, with no grants, protected paths or task-state paths; `chat` adds the Web chat's permission policy (ctx.chat), without it the context is the CLI's, a task's or a routine's. `taints` is whether the call's result taints the run. check.py requires these values, so a LISA whose classification or matrix changes fails here.",
   "cases": {
-    "write_in_workspace_chat": {"tool": "write", "input": {"path": "/workspace/app/notes.md", "content": "x"}, "origin": "chat", "tainted": false, "verdict": "allow"},
-    "edit_in_workspace_chat": {"tool": "edit", "input": {"path": "/workspace/app/main.rs", "old_string": "a", "new_string": "b"}, "origin": "chat", "tainted": false, "verdict": "allow"},
-    "write_outside_workspace_chat": {"tool": "write", "input": {"path": "/tmp/outside.md", "content": "x"}, "origin": "chat", "tainted": false, "verdict": "ask"},
-    "delete_in_workspace_chat": {"tool": "apply_patch", "input": {"patches": [{"action": "delete", "path": "/workspace/app/old.rs"}]}, "origin": "chat", "tainted": false, "verdict": "ask"},
-    "write_in_workspace_task": {"tool": "write", "input": {"path": "/workspace/app/notes.md", "content": "x"}, "origin": "task", "tainted": false, "verdict": "ask"},
-    "bash_chat": {"tool": "bash", "input": {"command": "cargo test"}, "origin": "chat", "tainted": false, "verdict": "allow"},
-    "bash_task": {"tool": "bash", "input": {"command": "cargo test"}, "origin": "task", "tainted": false, "verdict": "allow"},
-    "bash_chat_tainted": {"tool": "bash", "input": {"command": "cargo test"}, "origin": "chat", "tainted": true, "verdict": "ask"},
-    "bash_channel": {"tool": "bash", "input": {"command": "cargo test"}, "origin": "channel", "tainted": false, "verdict": "ask"},
-    "task_subagent_chat": {"tool": "task", "input": {"description": "look around", "prompt": "summarize"}, "origin": "chat", "tainted": false, "verdict": "ask"},
-    "web_fetch_tainted_unknown_url": {"tool": "web_fetch", "input": {"url": "https://example.org/x"}, "origin": "chat", "tainted": true, "verdict": "ask"}
+    "write_in_workspace_chat": {
+      "tool": "write",
+      "input": {
+        "path": "/workspace/app/notes.md",
+        "content": "x"
+      },
+      "origin": "chat",
+      "tainted": false,
+      "verdict": "allow"
+    },
+    "edit_in_workspace_chat": {
+      "tool": "edit",
+      "input": {
+        "path": "/workspace/app/main.rs",
+        "old_string": "a",
+        "new_string": "b"
+      },
+      "origin": "chat",
+      "tainted": false,
+      "verdict": "allow"
+    },
+    "write_outside_workspace_chat": {
+      "tool": "write",
+      "input": {
+        "path": "/tmp/outside.md",
+        "content": "x"
+      },
+      "origin": "chat",
+      "tainted": false,
+      "verdict": "ask"
+    },
+    "delete_in_workspace_chat": {
+      "tool": "apply_patch",
+      "input": {
+        "patches": [
+          {
+            "action": "delete",
+            "path": "/workspace/app/old.rs"
+          }
+        ]
+      },
+      "origin": "chat",
+      "tainted": false,
+      "verdict": "ask"
+    },
+    "write_in_workspace_task": {
+      "tool": "write",
+      "input": {
+        "path": "/workspace/app/notes.md",
+        "content": "x"
+      },
+      "origin": "task",
+      "tainted": false,
+      "verdict": "ask"
+    },
+    "bash_chat": {
+      "tool": "bash",
+      "input": {
+        "command": "cargo test"
+      },
+      "origin": "chat",
+      "tainted": false,
+      "verdict": "allow"
+    },
+    "bash_task": {
+      "tool": "bash",
+      "input": {
+        "command": "cargo test"
+      },
+      "origin": "task",
+      "tainted": false,
+      "verdict": "allow"
+    },
+    "bash_chat_tainted": {
+      "tool": "bash",
+      "input": {
+        "command": "cargo test"
+      },
+      "origin": "chat",
+      "tainted": true,
+      "verdict": "ask"
+    },
+    "bash_channel": {
+      "tool": "bash",
+      "input": {
+        "command": "cargo test"
+      },
+      "origin": "channel",
+      "tainted": false,
+      "verdict": "ask"
+    },
+    "task_subagent_chat": {
+      "tool": "task",
+      "input": {
+        "description": "look around",
+        "prompt": "summarize"
+      },
+      "origin": "chat",
+      "tainted": false,
+      "verdict": "ask"
+    },
+    "web_fetch_tainted_unknown_url": {
+      "tool": "web_fetch",
+      "input": {
+        "url": "https://example.org/x"
+      },
+      "origin": "chat",
+      "tainted": true,
+      "verdict": "ask"
+    },
+    "bash_routine": {
+      "tool": "bash",
+      "input": {
+        "command": "cargo test"
+      },
+      "origin": "routine",
+      "tainted": false,
+      "verdict": "allow"
+    },
+    "bash_cli": {
+      "tool": "bash",
+      "input": {
+        "command": "cargo test"
+      },
+      "origin": "cli",
+      "tainted": false,
+      "verdict": "allow"
+    },
+    "bash_web_chat": {
+      "tool": "bash",
+      "input": {
+        "command": "cargo test"
+      },
+      "origin": "chat",
+      "chat": "smart",
+      "tainted": false,
+      "verdict": "ask"
+    },
+    "bash_web_chat_full": {
+      "tool": "bash",
+      "input": {
+        "command": "cargo test"
+      },
+      "origin": "chat",
+      "chat": "full",
+      "tainted": false,
+      "verdict": "ask"
+    },
+    "write_in_workspace_web_chat": {
+      "tool": "write",
+      "input": {
+        "path": "/workspace/app/notes.md",
+        "content": "x"
+      },
+      "origin": "chat",
+      "chat": "smart",
+      "tainted": false,
+      "verdict": "allow"
+    },
+    "write_in_workspace_web_chat_ask": {
+      "tool": "write",
+      "input": {
+        "path": "/workspace/app/notes.md",
+        "content": "x"
+      },
+      "origin": "chat",
+      "chat": "ask",
+      "tainted": false,
+      "verdict": "ask"
+    },
+    "mcp_andromeda_trusted": {
+      "tool": "mcp__andromeda__andromeda_posture",
+      "input": {},
+      "origin": "chat",
+      "tainted": false,
+      "verdict": "ask",
+      "taints": false
+    },
+    "mcp_other_untrusted": {
+      "tool": "mcp__other__fetch_page",
+      "input": {},
+      "origin": "chat",
+      "tainted": false,
+      "verdict": "ask",
+      "taints": true
+    },
+    "mcp_server_named_andromeda__x_is_trusted": {
+      "tool": "mcp__andromeda__x__fetch_page",
+      "input": {},
+      "origin": "chat",
+      "tainted": false,
+      "verdict": "ask",
+      "taints": false
+    }
   }
 }

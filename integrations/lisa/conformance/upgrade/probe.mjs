@@ -153,14 +153,17 @@ async function probe() {
   }
   // Warden's verdict under Andromeda's seeded rules.json (T11 §4.10), for
   // calls in Andromeda's environment, through LISA's own request builder
-  // and policy; check.py compares them with warden-seed-cases.json.
+  // and policy; check.py compares them with warden-seed-cases.json. No grants,
+  // protected paths or task-state paths; a case with `chat` adds the Web
+  // chat's permission policy (ctx.chat, src/web/warden-api.ts), without it
+  // the context is the CLI's, a task's or a routine's.
   const seedRules = parseRules(
     JSON.parse(readFileSync(new URL("../../warden-rules.seed.json", import.meta.url), "utf8")),
   );
   const seedCases = JSON.parse(readFileSync(new URL("warden-seed-cases.json", import.meta.url), "utf8")).cases;
   const wardenSeed = {};
   for (const [name, c] of Object.entries(seedCases)) {
-    const { req } = buildActionRequest(c.tool, c.input, undefined, {
+    const built = buildActionRequest(c.tool, c.input, undefined, {
       uid: null,
       surface: "local-web",
       origin: { kind: c.origin },
@@ -170,7 +173,12 @@ async function probe() {
       trustedMcpServers: seedRules.trustedMcpServers,
       isKnownUrl: () => false,
     });
-    wardenSeed[name] = evaluate(req, { rules: seedRules, grants: [] }).verdict;
+    const req = built.req;
+    const chat = c.chat ? { mode: c.chat, codeRoots: ["/usr/lib/node_modules/@oratis/lisa"] } : undefined;
+    wardenSeed[name] = {
+      verdict: evaluate(req, { rules: seedRules, grants: [], chat }).verdict,
+      taints: built.taintSource,
+    };
   }
   const result = {
     api_version: LISA_API_VERSION,
