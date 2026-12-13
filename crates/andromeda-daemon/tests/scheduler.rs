@@ -774,6 +774,8 @@ fn jitter_and_wall_time() {
     // 0 is "may not execute" (a personal posture), not a wall time.
     assert_eq!(wall_seconds(&budget(Some(0)), None), 1800);
     assert_eq!(wall_seconds(&budget(Some(0)), Some(&budget(Some(60)))), 60);
+    // A session's budget may allow more than the helper runs one process.
+    assert_eq!(wall_seconds(&budget(Some(86_400)), None), 14_400);
 }
 
 /// A state file that cannot be read starts afresh.
