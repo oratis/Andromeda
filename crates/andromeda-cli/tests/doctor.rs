@@ -549,6 +549,19 @@ fn with_audit(status: StatusCode, body: Value) -> Vec<(&'static str, StatusCode,
     routes
 }
 
+/// `routes` with health's current generation set to `current`.
+fn with_current(
+    mut routes: Vec<(&'static str, StatusCode, Value)>,
+    current: u64,
+) -> Vec<(&'static str, StatusCode, Value)> {
+    for (path, _, body) in &mut routes {
+        if *path == "/v2/health" {
+            body["generation"]["current"] = json!(current);
+        }
+    }
+    routes
+}
+
 /// `factory_update`'s status and message from `--json doctor`, and its
 /// human line.
 fn factory_check(server: &Server) -> (String, String, String) {
@@ -584,39 +597,69 @@ fn factory_check(server: &Server) -> (String, String, String) {
 fn factory_update_names_the_files_the_overlay_kept() {
     let mut paths = vec![json!("andromeda:models/routes.toml")];
     paths.extend((1..32).map(|n| json!(format!("lisa:skills/s{n:02}/SKILL.md"))));
-    let server = serve(with_audit(
-        StatusCode::OK,
-        audit_page(
-            vec![
-                activated(90, json!({"generation": 9, "source": "change"})),
-                activated(
-                    80,
-                    json!({"generation": 8, "previous": 7, "source": "factory_update",
+    // A change (generation 9) came after the update: said as history.
+    let server = serve(with_current(
+        with_audit(
+            StatusCode::OK,
+            audit_page(
+                vec![
+                    activated(90, json!({"generation": 9, "source": "change"})),
+                    activated(
+                        80,
+                        json!({"generation": 8, "previous": 7, "source": "factory_update",
                            "overlay_dropped": null, "conflicts": 34, "conflict_paths": paths,
                            "conflicts_unlisted": 2}),
-                ),
-                activated(
-                    40,
-                    json!({"generation": 4, "source": "factory_update",
+                    ),
+                    activated(
+                        40,
+                        json!({"generation": 4, "source": "factory_update",
                            "overlay_dropped": null, "conflicts": 0, "conflict_paths": [],
                            "conflicts_unlisted": 0}),
-                ),
-            ],
-            None,
+                    ),
+                ],
+                None,
+            ),
         ),
+        9,
     ));
     let (status, message, line) = factory_check(&server);
     assert_eq!(status, "warn", "{message}");
     for part in [
-        "generation 8",
-        "34 file(s) keep the overlay's content",
+        "the image update to generation 8 kept the overlay's content in 34 file(s)",
         "andromeda:models/routes.toml, lisa:skills/s01/SKILL.md",
         "lisa:skills/s31/SKILL.md and 2 more",
+        "that was then: generation 9 is current now",
         "rescue reset-routes",
     ] {
         assert!(message.contains(part), "{part}: {message}");
     }
+    assert!(!message.contains("may count files"), "{message}");
     assert!(line.starts_with("! factory_update "), "{line}");
+
+    // Still current, and counted without an earlier factory list (#410).
+    let server = serve(with_current(
+        with_audit(
+            StatusCode::OK,
+            audit_page(
+                vec![activated(
+                    80,
+                    json!({"generation": 8, "source": "factory_update", "overlay": "kept",
+                           "overlay_dropped": null, "conflicts": 1,
+                           "conflict_paths": ["andromeda:models/routes.toml"],
+                           "conflicts_unlisted": 0, "conflicts_exact": false}),
+                )],
+                None,
+            ),
+        ),
+        8,
+    ));
+    let (status, message, _) = factory_check(&server);
+    assert_eq!(status, "warn", "{message}");
+    assert!(
+        message.contains("may count files it did not change"),
+        "{message}"
+    );
+    assert!(!message.contains("is current now"), "{message}");
 
     let server = serve(with_audit(
         StatusCode::OK,
@@ -667,7 +710,13 @@ fn factory_update_without_kept_files() {
             "pass",
             "no image update recorded",
         ),
-        (vec![], "pass", "no image update recorded"),
+        // Records run out before the first start: pruned, so unknown.
+        (vec![], "skip", "older records were pruned"),
+        (
+            vec![activated(20, json!({"generation": 2, "source": "change"}))],
+            "skip",
+            "older records were pruned",
+        ),
         (
             vec![activated(
                 80,

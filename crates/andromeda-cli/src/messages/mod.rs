@@ -1171,11 +1171,17 @@ pub(crate) enum DoctorMsg {
         count: u64,
         paths: Vec<String>,
         unlisted: u64,
+        /// The current generation, when it is a later one than the update's.
+        since: Option<u64>,
+        /// `false` when the update had no earlier factory list (#410).
+        exact: bool,
     },
     /// The same counted, for a principal not shown the paths (a viewer).
     FactoryCounted {
         generation: Option<u64>,
         count: u64,
+        since: Option<u64>,
+        exact: bool,
     },
     /// The image update dropped the overlay: it did not pass the check on
     /// the new factory layer, so every overlay file is the factory's.
@@ -1191,6 +1197,8 @@ pub(crate) enum DoctorMsg {
         generation: Option<u64>,
     },
     FactoryNoUpdate,
+    /// No image update and no first start in what the log still holds.
+    FactoryPruned,
     /// Not among the latest `looked` generation activations.
     FactoryNotRecent {
         looked: u64,
@@ -2350,6 +2358,7 @@ mod tests {
             DoctorMsg::FactoryOverlayDropped { .. } => "FactoryOverlayDropped",
             DoctorMsg::FactoryKept { .. } => "FactoryKept",
             DoctorMsg::FactoryNoUpdate => "FactoryNoUpdate",
+            DoctorMsg::FactoryPruned => "FactoryPruned",
             DoctorMsg::FactoryNotRecent { .. } => "FactoryNotRecent",
             DoctorMsg::FactoryNotRecorded => "FactoryNotRecorded",
             DoctorMsg::Approvals { .. } => "Approvals",
@@ -2411,6 +2420,7 @@ mod tests {
         "FactoryNotRecorded",
         "FactoryOverlayDropped",
         "FactoryPinned",
+        "FactoryPruned",
         "Generation",
         "HarnessSandboxed",
         "HarnessUnknown",
@@ -2776,16 +2786,28 @@ mod tests {
                     "lisa:skills/demo/SKILL.md".into(),
                 ],
                 unlisted: 2,
+                since: None,
+                exact: true,
             },
             DoctorMsg::FactoryPinned {
                 generation: Some(7),
                 count: 1,
                 paths: vec!["andromeda:models/routes.toml".into()],
                 unlisted: 0,
+                since: Some(9),
+                exact: false,
             },
             DoctorMsg::FactoryCounted {
                 generation: Some(7),
                 count: 3,
+                since: None,
+                exact: true,
+            },
+            DoctorMsg::FactoryCounted {
+                generation: Some(7),
+                count: 3,
+                since: Some(9),
+                exact: false,
             },
             DoctorMsg::FactoryOverlayDropped {
                 generation: Some(7),
@@ -2801,6 +2823,7 @@ mod tests {
                 generation: Some(7),
             },
             DoctorMsg::FactoryNoUpdate,
+            DoctorMsg::FactoryPruned,
             DoctorMsg::FactoryNotRecent { looked: 5000 },
             DoctorMsg::FactoryNotRecorded,
             DoctorMsg::NotStopped,

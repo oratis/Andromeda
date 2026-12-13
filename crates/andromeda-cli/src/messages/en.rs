@@ -478,6 +478,25 @@ fn list_or_none(items: Option<&[String]>) -> String {
     }
 }
 
+/// The note on a factory update's count when it had no earlier list.
+fn inexact(exact: bool) -> &'static str {
+    if exact {
+        ""
+    } else {
+        " (the update had no earlier factory list, so this may count files it did not change)"
+    }
+}
+
+/// The note when a later generation is current: what the update did then.
+fn later(since: Option<u64>) -> String {
+    since.map_or_else(String::new, |now| {
+        format!(
+            "; that was then: generation {now} is current now, and whether they still differ is \
+             not checked"
+        )
+    })
+}
+
 /// A number, or "unknown".
 fn known(value: Option<u64>) -> String {
     value.map_or_else(|| "unknown".to_owned(), |v| v.to_string())
@@ -1295,6 +1314,8 @@ fn doctor(message: &DoctorMsg) -> String {
             count,
             paths,
             unlisted,
+            since,
+            exact,
         } => {
             let more = if *unlisted == 0 {
                 String::new()
@@ -1302,17 +1323,26 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!(" and {unlisted} more")
             };
             format!(
-                "after the image update (generation {}), {count} file(s) keep the overlay's content \
-                 over the newer factory version: {}{more}; review them against the new defaults \
+                "the image update to generation {} kept the overlay's content in {count} file(s) \
+                 over the newer factory version: {}{more}{}{}; review them against the new defaults \
                  (`andromeda rescue reset-routes` takes the factory's model routes)",
                 known(*generation),
-                paths.join(", ")
+                paths.join(", "),
+                inexact(*exact),
+                later(*since)
             )
         }
-        DoctorMsg::FactoryCounted { generation, count } => format!(
-            "after the image update (generation {}), {count} file(s) keep the overlay's content \
-             over the newer factory version; the operator's `andromeda doctor` names them",
-            known(*generation)
+        DoctorMsg::FactoryCounted {
+            generation,
+            count,
+            since,
+            exact,
+        } => format!(
+            "the image update to generation {} kept the overlay's content in {count} file(s) over \
+             the newer factory version{}{}; the operator's `andromeda doctor` names them",
+            known(*generation),
+            inexact(*exact),
+            later(*since)
         ),
         DoctorMsg::FactoryOverlayDropped {
             generation,
@@ -1338,6 +1368,10 @@ fn doctor(message: &DoctorMsg) -> String {
             known(*generation)
         ),
         DoctorMsg::FactoryNoUpdate => "no image update recorded".to_owned(),
+        DoctorMsg::FactoryPruned => "neither an image update nor the first start is in what the \
+                                     audit log still holds: older records were pruned, so what an \
+                                     image update kept is not known"
+            .to_owned(),
         DoctorMsg::FactoryNotRecent { looked } => format!(
             "no image update among the latest {looked} generation activations; older ones were \
              not read"

@@ -635,7 +635,7 @@ fn from_health(health: &Value) -> Vec<Check> {
 /// first `factory_update` is the one; reaching `factory` (the first start)
 /// means there was none. Other activations (changes, rollbacks, recovery,
 /// rescue) are passed over.
-fn factory_update(client: &Client, output: Output, principal: &str) -> Check {
+fn factory_update(client: &Client, output: Output, principal: &str, current: Option<u64>) -> Check {
     const NAME: &str = "factory_update";
     let mut cursor = None;
     for _ in 0..ACTIVATION_PAGES {
@@ -653,14 +653,17 @@ fn factory_update(client: &Client, output: Output, principal: &str) -> Check {
         for record in body["records"].as_array().into_iter().flatten() {
             let data = &record["data"];
             match data["source"].as_str() {
-                Some("factory_update") => return factory_conflicts(NAME, data),
+                Some("factory_update") => return factory_conflicts(NAME, data, current),
                 Some("factory") => return check(NAME, Status::Pass, DoctorMsg::FactoryNoUpdate),
                 _ => {}
             }
         }
         cursor = body["next"]["before_seq"].as_u64();
         if cursor.is_none() {
-            return check(NAME, Status::Pass, DoctorMsg::FactoryNoUpdate);
+            // Neither an image update nor the first start in what the log
+            // still holds: retention pruned the older records (ADR 0007:
+            // unknown, never "none").
+            return check(NAME, Status::Skip, DoctorMsg::FactoryPruned);
         }
     }
     check(
@@ -677,7 +680,7 @@ fn factory_update(client: &Client, output: Output, principal: &str) -> Check {
 /// the overlay files that kept their content over a changed factory file
 /// (0 when dropped). `conflict_paths` and the `overlay_dropped` reason are
 /// the operator's only: without them only the count is said.
-fn factory_conflicts(name: &'static str, data: &Value) -> Check {
+fn factory_conflicts(name: &'static str, data: &Value, current: Option<u64>) -> Check {
     let generation = data["generation"].as_u64();
     if data["overlay"] == "dropped" || !data["overlay_dropped"].is_null() {
         return check(
@@ -696,11 +699,22 @@ fn factory_conflicts(name: &'static str, data: &Value) -> Check {
     if count == 0 {
         return check(name, Status::Pass, DoctorMsg::FactoryKept { generation });
     }
+    // The record says what the update did then; a later generation is
+    // said, since a rollback or a reset may have changed it since. The count
+    // is exact unless the old factory list was missing (#410: every path of
+    // the new layer then counts as changed).
+    let since = current.filter(|now| Some(*now) != generation);
+    let exact = data["conflicts_exact"] != false;
     let Some(listed) = data.get("conflict_paths").and_then(Value::as_array) else {
         return check(
             name,
             Status::Warn,
-            DoctorMsg::FactoryCounted { generation, count },
+            DoctorMsg::FactoryCounted {
+                generation,
+                count,
+                since,
+                exact,
+            },
         );
     };
     let paths = listed.iter().filter_map(text).collect::<Vec<_>>();
@@ -718,6 +732,8 @@ fn factory_conflicts(name: &'static str, data: &Value) -> Check {
             count,
             paths,
             unlisted,
+            since,
+            exact,
         },
     )
 }
@@ -1084,7 +1100,12 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     checks.extend(services(&services_answer, &principal, &health));
     checks.push(providers(&providers_answer, &principal));
     checks.extend(from_health(&health));
-    checks.push(factory_update(&client, output, &principal));
+    checks.push(factory_update(
+        &client,
+        output,
+        &principal,
+        health["generation"]["current"].as_u64(),
+    ));
     checks.extend(local_checks());
     let mut bodies = Map::new();
     for (key, answer) in [

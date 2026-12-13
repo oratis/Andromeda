@@ -420,6 +420,22 @@ fn list_or_none(items: Option<&[String]>) -> String {
     }
 }
 
+/// 出厂更新没有之前的清单时，对计数的说明。
+fn inexact(exact: bool) -> &'static str {
+    if exact {
+        ""
+    } else {
+        "（这次更新没有之前的出厂清单，所以可能把它没改动的文件也算进去）"
+    }
+}
+
+/// 当前已是更新之后的代际时：说的是当时的情形。
+fn later(since: Option<u64>) -> String {
+    since.map_or_else(String::new, |now| {
+        format!("；那是当时的情形：现在的当前代际是 {now}，它们是否仍不同没有核对")
+    })
+}
+
 /// A number, or "未知".
 fn known(value: Option<u64>) -> String {
     value.map_or_else(|| "未知".to_owned(), |v| v.to_string())
@@ -1141,6 +1157,8 @@ fn doctor(message: &DoctorMsg) -> String {
             count,
             paths,
             unlisted,
+            since,
+            exact,
         } => {
             let more = if *unlisted == 0 {
                 String::new()
@@ -1148,14 +1166,23 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!(" 等，另有 {unlisted} 个")
             };
             format!(
-                "镜像更新（代际 {}）之后，{count} 个文件保留着覆盖的内容，没有用较新的出厂版本：{}{more}；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）",
+                "镜像更新到代际 {} 时，{count} 个文件保留了覆盖的内容，没有用较新的出厂版本：{}{more}{}{}；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）",
                 known(*generation),
-                paths.join("、")
+                paths.join("、"),
+                inexact(*exact),
+                later(*since)
             )
         }
-        DoctorMsg::FactoryCounted { generation, count } => format!(
-            "镜像更新（代际 {}）之后，{count} 个文件保留着覆盖的内容，没有用较新的出厂版本；operator 的 `andromeda doctor` 会列出它们",
-            known(*generation)
+        DoctorMsg::FactoryCounted {
+            generation,
+            count,
+            since,
+            exact,
+        } => format!(
+            "镜像更新到代际 {} 时，{count} 个文件保留了覆盖的内容，没有用较新的出厂版本{}{}；operator 的 `andromeda doctor` 会列出它们",
+            known(*generation),
+            inexact(*exact),
+            later(*since)
         ),
         DoctorMsg::FactoryOverlayDropped {
             generation,
@@ -1174,6 +1201,9 @@ fn doctor(message: &DoctorMsg) -> String {
             known(*generation)
         ),
         DoctorMsg::FactoryNoUpdate => "没有记录到镜像更新".to_owned(),
+        DoctorMsg::FactoryPruned => {
+            "审计日志现存的记录里既没有镜像更新，也没有首次启动：更早的记录已被清理，镜像更新保留了什么无从知道".to_owned()
+        }
         DoctorMsg::FactoryNotRecent { looked } => {
             format!("最近 {looked} 次代际激活里没有镜像更新；更早的没有读")
         }
