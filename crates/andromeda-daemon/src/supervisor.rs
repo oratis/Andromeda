@@ -323,12 +323,61 @@ impl ServiceAudit for AuditLog {
     }
 }
 
-/// Builds the spawn request for a service (the boot sequence supplies one
-/// that knows the posture, the helper's capabilities and LISA's
-/// environment, T11).
-pub trait ServiceRequests: Send + Sync + 'static {
-    fn request(&self, service: &ServiceManifest, spawn_id: SpawnId) -> SpawnRequest;
+/// Why a spawn request could not be built for one attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestError {
+    /// Something the request needs is not there yet (the model gateway for
+    /// LISA's environment): retried at the longest backoff, not counted as
+    /// a crash, like an unreachable helper.
+    Unavailable(String),
+    /// The request would be wrong (an environment T11 refuses): a failed
+    /// attempt, counted toward the crash loop.
+    Refused(String),
+    /// It cannot succeed as things are installed (T11 §4.2.4 P1: not the
+    /// locked LISA or Node): `failed` at once with the reason, no retries,
+    /// until an operator restarts it. Not a crash loop, so not safe mode.
+    Fatal(String),
 }
+
+/// Builds the spawn request for each start of a service (the boot sequence
+/// supplies one that knows the posture and LISA's environment, T11, which
+/// is new for every start).
+pub trait ServiceRequests: Send + Sync + 'static {
+    /// # Errors
+    /// The request cannot be built for this attempt.
+    fn request(
+        &self,
+        service: &ServiceManifest,
+        spawn_id: SpawnId,
+    ) -> BoxFut<'_, Result<SpawnRequest, RequestError>>;
+
+    /// An attempt of `service` ended, however (exited, stopped, failed, or
+    /// never spawned after its request was built): what the request issued
+    /// for it can go (T11 §4.2.2: LISA's gateway token is revoked when LISA
+    /// stops). Best effort, and called when nothing was issued too.
+    fn ended(&self, _service: &ServiceManifest) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Why step 13 registers a service without starting it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parked {
+    /// Safe mode holds it (F07 §3.3): listed `failed`, started only by an
+    /// operator's restart.
+    Held,
+    /// An emergency stop is in force (T04 §4.9): listed `stopped`, started
+    /// by the resume.
+    Stopped,
+}
+
+/// [`ServiceStatus::detail`] of a service safe mode holds.
+pub const HELD_DETAIL: &str = "held by safe mode: an operator's restart starts it";
+/// How [`ServiceStatus::detail`] begins while a service waits for one it
+/// comes `after` (its state is `stopped` meanwhile).
+pub const WAITING_PREFIX: &str = "waiting for ";
+/// [`ServiceStatus::detail`] of a service parked by an emergency stop.
+pub const STOPPED_DETAIL: &str = "an emergency stop is in force";
 
 /// The plain request of T06 §4.3.4 for a service: `kind = service`,
 /// `label = service:<name>`, the manifest's program, arguments, directory
@@ -348,7 +397,20 @@ pub struct BasicRequests {
 const SERVICE_WALL_SECONDS: u32 = 14_400;
 
 impl ServiceRequests for BasicRequests {
-    fn request(&self, service: &ServiceManifest, spawn_id: SpawnId) -> SpawnRequest {
+    fn request(
+        &self,
+        service: &ServiceManifest,
+        spawn_id: SpawnId,
+    ) -> BoxFut<'_, Result<SpawnRequest, RequestError>> {
+        let request = self.plain(service, spawn_id);
+        Box::pin(async move { Ok(request) })
+    }
+}
+
+impl BasicRequests {
+    /// The request T06 §4.3.4 describes for `service`.
+    #[must_use]
+    pub fn plain(&self, service: &ServiceManifest, spawn_id: SpawnId) -> SpawnRequest {
         let (account, default_profile) = match service.account {
             ServiceAccount::Harness => (Account::Harness, "service-lisa"),
             ServiceAccount::Tool => (Account::Tool, "desktop"),
@@ -459,6 +521,10 @@ pub struct ServiceStatus {
 enum Command {
     Restart,
     Stop(oneshot::Sender<()>),
+    /// A parked service safe mode holds now: listed `failed` with
+    /// [`HELD_DETAIL`] (the resume, #314 re-review). Nothing for one that
+    /// runs.
+    Hold,
 }
 
 struct Shared {
@@ -470,6 +536,9 @@ struct Shared {
     commands: BTreeMap<String, mpsc::Sender<Command>>,
     order: Vec<String>,
     critical: broadcast::Sender<CriticalFailure>,
+    /// Made before any service task runs, so the first listener misses
+    /// nothing (#314 review).
+    first_critical: StdMutex<Option<broadcast::Receiver<CriticalFailure>>>,
     on_critical: Option<Arc<dyn OnCritical>>,
 }
 
@@ -505,6 +574,8 @@ struct Service {
     /// Why this service is never started (a probe that would read a
     /// kernel directory).
     refused: Option<String>,
+    /// Registered but not started until a restart.
+    parked: Option<Parked>,
 }
 
 /// A run in which the program started.
@@ -538,6 +609,8 @@ enum End {
     Restart(Option<Ran>),
     /// An audit record could not be written; the program was stopped.
     AuditFailed(Option<Ran>),
+    /// The request can never succeed as installed ([`RequestError::Fatal`]).
+    Fatal(String),
 }
 
 /// What to do after an attempt.
@@ -576,6 +649,37 @@ impl Supervisor {
         logs_dir: &Path,
         on_critical: Option<Arc<dyn OnCritical>>,
     ) -> Result<Self, ManifestError> {
+        Self::start_parked(
+            services,
+            deployment_profile,
+            launch,
+            requests,
+            audit,
+            cfg,
+            logs_dir,
+            &BTreeMap::new(),
+            on_critical,
+        )
+    }
+
+    /// [`Supervisor::start`], with the services in `parked` registered but
+    /// not started (step 13: safe mode's held services, everything during
+    /// an emergency stop). A restart starts one.
+    ///
+    /// # Errors
+    /// As [`Supervisor::start`].
+    #[allow(clippy::too_many_arguments)] // `start`'s, and what is parked
+    pub fn start_parked(
+        services: Vec<ServiceManifest>,
+        deployment_profile: &str,
+        launch: &Arc<dyn Launch>,
+        requests: &Arc<dyn ServiceRequests>,
+        audit: &Arc<dyn ServiceAudit>,
+        cfg: &SupervisorConfig,
+        logs_dir: &Path,
+        parked: &BTreeMap<String, Parked>,
+        on_critical: Option<Arc<dyn OnCritical>>,
+    ) -> Result<Self, ManifestError> {
         // Validated as a whole, then filtered, so a dependency that only
         // exists under another profile is not an error here.
         start_order(&services)?;
@@ -591,7 +695,7 @@ impl Supervisor {
             .into_iter()
             .map(|s| (s.name.as_str().to_owned(), s))
             .collect();
-        let (critical, _) = broadcast::channel(16);
+        let (critical, first_critical) = broadcast::channel(16);
         let mut commands = BTreeMap::new();
         let mut receivers = BTreeMap::new();
         let mut states = BTreeMap::new();
@@ -613,6 +717,7 @@ impl Supervisor {
             commands,
             order: order.clone(),
             critical,
+            first_critical: StdMutex::new(Some(first_critical)),
             on_critical,
         });
         for name in &order {
@@ -640,6 +745,7 @@ impl Supervisor {
                 commands: receivers.remove(name).unwrap_or_else(|| unreachable!()),
                 shared: Arc::clone(&shared),
                 refused,
+                parked: parked.get(name.as_str()).copied(),
             };
             tokio::spawn(service.run());
         }
@@ -684,21 +790,41 @@ impl Supervisor {
     /// Stop every service, in reverse start order, each with its own stop
     /// signal and grace period.
     pub async fn stop_all(&self) {
+        // All at once, each with its own signal and grace: the slowest
+        // bounds the whole, not their sum (#314 re-review: the stop hook
+        // has 60 s, and `lisa`, started first, used to stop last).
+        let mut stopping: Vec<oneshot::Receiver<()>> = Vec::new();
         for name in self.shared.order.iter().rev() {
             if let Some(tx) = self.shared.commands.get(name) {
                 let (ack, done) = oneshot::channel();
                 if tx.send(Command::Stop(ack)).await.is_ok() {
-                    let _ = done.await;
+                    stopping.push(done);
                 }
             }
         }
+        for done in stopping {
+            let _ = done.await;
+        }
+    }
+
+    /// A parked service that safe mode holds now: listed `failed` with
+    /// [`HELD_DETAIL`]. `None` for an unknown service.
+    pub async fn hold(&self, name: &str) -> Option<()> {
+        let tx = self.shared.commands.get(name)?;
+        tx.send(Command::Hold).await.ok()
     }
 
     /// Critical services that reached `Failed` (T04-12), after safe mode's
     /// step 1 (`on_critical`) recorded each.
     #[must_use]
     pub fn critical_failures(&self) -> broadcast::Receiver<CriticalFailure> {
-        self.shared.critical.subscribe()
+        // The first listener gets the receiver made before any task ran.
+        self.shared
+            .first_critical
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| self.shared.critical.subscribe())
     }
 }
 
@@ -854,7 +980,21 @@ impl Service {
         }
         let mut window: VecDeque<Instant> = VecDeque::new();
         let mut step = 0usize;
-        let mut next = Next::Start;
+        let mut next = match self.parked.take() {
+            None => Next::Start,
+            Some(Parked::Held) => {
+                self.set(ServiceState::Failed, |s| {
+                    s.detail = Some(HELD_DETAIL.into());
+                });
+                Next::Park
+            }
+            Some(Parked::Stopped) => {
+                self.set(ServiceState::Stopped, |s| {
+                    s.detail = Some(STOPPED_DETAIL.into());
+                });
+                Next::Park
+            }
+        };
         loop {
             if matches!(next, Next::Park) {
                 match self.commands.recv().await {
@@ -870,13 +1010,23 @@ impl Service {
                         let _ = ack.send(());
                         continue;
                     }
+                    Some(Command::Hold) => {
+                        self.set(ServiceState::Failed, |s| {
+                            s.detail = Some(HELD_DETAIL.into());
+                        });
+                        continue;
+                    }
                     None => return,
                 }
             }
             match self.wait_for_deps().await {
                 DepWait::Ready => {}
                 DepWait::Stop(ack) => {
-                    self.set(ServiceState::Stopped, |s| s.pid = None);
+                    // No longer waiting: the detail must not say so.
+                    self.set(ServiceState::Stopped, |s| {
+                        s.pid = None;
+                        s.detail = None;
+                    });
                     let _ = ack.send(());
                     next = Next::Park;
                     continue;
@@ -898,7 +1048,7 @@ impl Service {
             else {
                 return DepWait::Ready;
             };
-            let waiting = format!("waiting for {}", self.deps[i].0);
+            let waiting = format!("{WAITING_PREFIX}{}", self.deps[i].0);
             self.set(ServiceState::Stopped, |s| {
                 s.detail = Some(waiting);
                 s.next_restart_in_ms = None;
@@ -916,7 +1066,7 @@ impl Service {
                 }
                 cmd = commands.recv() => match cmd {
                     Some(Command::Stop(ack)) => return DepWait::Stop(ack),
-                    Some(Command::Restart) | None => {}
+                    Some(Command::Restart | Command::Hold) | None => {}
                 }
             }
         }
@@ -930,10 +1080,20 @@ impl Service {
             s.next_restart_in_ms = None;
             s.detail = None;
         });
-        let request = self.requests.request(&self.spec, SpawnId::new());
+        let request = match self.requests.request(&self.spec, SpawnId::new()).await {
+            Ok(request) => request,
+            Err(RequestError::Unavailable(why)) => return End::Unavailable(why),
+            Err(RequestError::Refused(why)) => {
+                return End::Failed {
+                    ran: None,
+                    error: format!("the request was refused: {why}"),
+                };
+            }
+            Err(RequestError::Fatal(why)) => return End::Fatal(why),
+        };
         let mut process = match self.launch.spawn(request).await {
             Ok(p) => p,
-            Err(e) => return End::Unavailable(e),
+            Err(e) => return End::Unavailable(format!("the helper is unavailable: {e}")),
         };
         let timeout = Duration::from_secs(u64::from(self.spec.ready.timeout_seconds));
         let start_deadline = Instant::now() + timeout;
@@ -997,7 +1157,7 @@ impl Service {
                         let exit = self.stop_process(&mut process).await;
                         return End::Restart(started.then(|| ran(exit, ready_since)));
                     }
-                    None => {}
+                    Some(Command::Hold) | None => {}
                 }
             }
         }
@@ -1064,6 +1224,22 @@ impl Service {
         self.audit("service.exited", data).await
     }
 
+    /// [`RequestError::Fatal`]: `failed` at once, audited, not retried.
+    async fn fatal(&mut self, reason: String) -> Next {
+        let audited = self
+            .audit(
+                "service.exited",
+                json!({"started": false, "next": "failed", "detail": reason}),
+            )
+            .await;
+        self.set(ServiceState::Failed, |s| s.detail = Some(reason));
+        if audited.is_ok() {
+            Next::Park
+        } else {
+            self.audit_down()
+        }
+    }
+
     /// Park after an audit failure: never run unaudited.
     fn audit_down(&self) -> Next {
         self.set(ServiceState::Failed, |s| {
@@ -1076,7 +1252,9 @@ impl Service {
     /// Decide what follows an attempt (T04 §4.6), writing exactly one
     /// `service.exited` for a run that started.
     async fn after(&mut self, end: End, window: &mut VecDeque<Instant>, step: &mut usize) -> Next {
+        self.requests.ended(&self.spec).await;
         let (ran, reason) = match end {
+            End::Fatal(reason) => return self.fatal(reason).await,
             End::Stopped { ran, ack } => {
                 let audited = match &ran {
                     Some(r) => self.exited(r, "stopped").await,
@@ -1128,9 +1306,7 @@ impl Service {
                     .await;
             }
             End::Unavailable(error) => {
-                return self
-                    .retry_uncounted(format!("the helper is unavailable: {error}"))
-                    .await;
+                return self.retry_uncounted(error).await;
             }
             End::Refused { code, message } => (None, format!("refused ({code}): {message}")),
             End::Failed { ran, error } => (ran, error),
@@ -1282,6 +1458,13 @@ impl Service {
                 Some(Command::Stop(ack)) => {
                     self.set(ServiceState::Stopped, |s| s.next_restart_in_ms = None);
                     let _ = ack.send(());
+                    Next::Park
+                }
+                Some(Command::Hold) => {
+                    self.set(ServiceState::Failed, |s| {
+                        s.next_restart_in_ms = None;
+                        s.detail = Some(HELD_DETAIL.into());
+                    });
                     Next::Park
                 }
                 Some(Command::Restart) | None => Next::Start,
