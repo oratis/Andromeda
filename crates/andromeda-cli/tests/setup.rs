@@ -1203,6 +1203,25 @@ fn preview(digest: &str, diff: &str) -> (u16, Value) {
 const ADDS_ONLY: &str = "--- a/models/providers.toml\n+++ b/models/providers.toml\n\
     @@ -1 +1,5 @@\n schema = 1\n+\n+[[provider]]\n+id = \"local\"\n+enabled = true\n";
 
+/// The factory `models/providers.toml` as the image installs it: comments,
+/// `schema = 1`, a commented-out example.
+const FACTORY: &str = include_str!("../../andromeda-harness/defaults/models/providers.toml");
+
+/// What setup puts to enable `local`.
+const ENABLING_LOCAL: &str = "schema = 1\n\n[[provider]]\nid = \"local\"\nenabled = true\n";
+
+/// The diff andromedad's preview shows for `before` → setup's file: T08's
+/// `preview.rs` (`file_diff`), `similar`'s unified line diff with the same
+/// timeout and headers (#435 re-review: from real bytes, not a fake).
+fn preview_diff(before: &str) -> String {
+    similar::TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(500))
+        .diff_lines(before, ENABLING_LOCAL)
+        .unified_diff()
+        .header("a/models/providers.toml", "b/models/providers.toml")
+        .to_string()
+}
+
 /// Enabling would take a price table with it.
 const REMOVES: &str = "--- a/models/providers.toml\n+++ b/models/providers.toml\n\
     @@ -1,5 +1,5 @@\n schema = 1\n \n-[[price]]\n-provider = \"anthropic\"\n+[[provider]]\n+id = \"local\"\n";
@@ -1275,10 +1294,14 @@ fn the_wizard_enables_local_only_over_the_factory_file() {
     let withdraw_route = format!("POST /v2/changes/{CHANGE}/withdraw");
     let withdrawn = (200, json!({"change": {"id": CHANGE, "state": "withdrawn"}}));
 
+    // Over the real factory file: its comments and example go, which is
+    // no loss.
+    let factory = preview_diff(FACTORY);
+    assert!(factory.contains("\n-# [[provider]]\n"), "{factory}");
     let (code, shown, log) = enable_local(
         dir.path(),
         "clean",
-        vec![(preview_route.as_str(), vec![preview(&digest, ADDS_ONLY)])],
+        vec![(preview_route.as_str(), vec![preview(&digest, &factory)])],
     );
     assert_eq!(code, Some(0), "{shown}");
     assert!(shown.contains("Generation 4 is active"), "{shown}");
@@ -1299,14 +1322,26 @@ fn the_wizard_enables_local_only_over_the_factory_file() {
     truncated.1["files"][1]["truncated"] = json!(true);
     let mut binary = preview(&digest, ADDS_ONLY);
     binary.1["files"][1]["is_text"] = json!(false);
-    for (name, answer) in [
-        ("removes", preview(&digest, REMOVES)),
-        ("other digest", preview(&"cd".repeat(32), ADDS_ONLY)),
-        ("truncated", truncated),
-        ("binary", binary),
+    // An administrator's price table below the factory's text.
+    let priced = preview_diff(&format!(
+        "{FACTORY}\n[pricing]\nenabled = false\n\n[[price]]\nprovider = \"anthropic\"\n\
+         models = [\"claude-*\"]\ninput_usd_micros_per_mtok = 1\noutput_usd_micros_per_mtok = 1\n"
+    ));
+    for (name, answer, exit) in [
+        ("removes", preview(&digest, REMOVES), 1),
+        ("price table", preview(&digest, &priced), 1),
+        ("other digest", preview(&"cd".repeat(32), ADDS_ONLY), 1),
+        ("truncated", truncated, 1),
+        ("binary", binary, 1),
         (
             "no preview",
             (404, json!({"error": "not_found", "message": "x"})),
+            7,
+        ),
+        (
+            "stopped meanwhile",
+            (503, json!({"error": "stopped", "message": "x"})),
+            9,
         ),
     ] {
         let (code, shown, log) = enable_local(
@@ -1317,9 +1352,9 @@ fn the_wizard_enables_local_only_over_the_factory_file() {
                 (withdraw_route.as_str(), vec![withdrawn.clone()]),
             ],
         );
-        assert_eq!(code, Some(1), "{name}: {shown}");
+        assert_eq!(code, Some(exit), "{name}: {shown}");
         assert!(
-            shown.contains("would remove lines from it"),
+            shown.contains("would remove settings from it"),
             "{name}: {shown}"
         );
         assert!(
@@ -1738,4 +1773,48 @@ fn failures_in_step_2_are_said_as_they_are() {
         "{shown}"
     );
     assert!(!shown.contains("nothing was changed"), "{shown}");
+}
+
+/// #435 re-review: the menu's `2` can enable a provider too, so it says,
+/// as step 1 does, that without full principal separation that needs an
+/// approval setup cannot give.
+#[test]
+fn the_menu_says_enabling_needs_an_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("menu-degraded.sock");
+    let mut anthropic = provider(true, "");
+    anthropic["secret_present"] = json!(true);
+    let _log = daemon(
+        &socket,
+        routes(
+            vec![
+                (
+                    "GET /v2/models/providers",
+                    vec![(
+                        200,
+                        json!({"generation": 3, "pricing_enabled": false,
+                                      "providers": [anthropic, local("builtin")]}),
+                    )],
+                ),
+                (
+                    "GET /v2/posture",
+                    vec![(
+                        200,
+                        json!({"posture": {"kind": "disposable", "boundary": "container",
+                        "principal_separation": "degraded", "egress_control": "enforced"}}),
+                    )],
+                ),
+            ],
+            &provider(true, ""),
+            true,
+        ),
+    );
+    let mut terminal = Terminal::start(&socket);
+    terminal.expect("Choose: ");
+    terminal.type_line("2");
+    terminal.expect("With principal separation degraded, enabling a provider needs an approval");
+    terminal.expect("Choose [1]: ");
+    terminal.end_input();
+    let (code, shown) = terminal.finish();
+    assert_eq!(code, Some(1), "{shown}");
 }

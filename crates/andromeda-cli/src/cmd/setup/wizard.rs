@@ -338,15 +338,8 @@ fn add_providers(
             menu,
         }));
     }
-    // Enabling is a Ring 1 loosening (T05 §4.4.4): T02 lets it through
-    // without asking only under full principal separation (#435 review).
-    let disabled = state.providers.iter().any(|entry| entry["enabled"] != true);
-    if !menu
-        && disabled
-        && let Some(separation) = state.separation()
-        && separation != "full"
-    {
-        note(output, KeysMsg::WizardEnableNeedsApproval { separation });
+    if !menu {
+        warn_enabling(output, state, state.providers.iter());
     }
     let chosen: Vec<Value> = loop {
         let answer = ask(output, &KeysMsg::WizardChooseProviders)?;
@@ -385,6 +378,19 @@ fn add_providers(
         }
     }
     Ok(keyed)
+}
+
+/// Enabling is a Ring 1 loosening (T05 §4.4.4): T02 lets it through
+/// without asking only under full principal separation, so when one of
+/// `offered` is not enabled and the separation is not full, it is said
+/// before anything is chosen (#435 review: step 1 and the menu's `2`).
+fn warn_enabling<'a>(output: Output, state: &State, mut offered: impl Iterator<Item = &'a Value>) {
+    if offered.any(|entry| entry["enabled"] != true)
+        && let Some(separation) = state.separation()
+        && separation != "full"
+    {
+        note(output, KeysMsg::WizardEnableNeedsApproval { separation });
+    }
 }
 
 /// What became of one provider's key in step 2.
@@ -852,6 +858,11 @@ fn change_model(
             (entry.clone(), result)
         })
         .collect();
+    warn_enabling(
+        context.output,
+        state,
+        candidates.iter().map(|(entry, _)| entry),
+    );
     let Some(choice) = choose(context, client, state, &candidates, false)? else {
         return Ok(None);
     };

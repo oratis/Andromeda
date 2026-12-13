@@ -75,6 +75,10 @@ axum.workspace = true
 # exit-time input flush (T10-8); `thread`: a test thread sets
 # `no_new_privs` to start the CLI as a hardened shell would (F04 §6.2.2).
 rustix = { version = "1.1.6", features = ["fs", "process", "pty", "termios", "thread"] }
+# `setup`'s wizard test builds the preview andromedad would show from the
+# real factory `models/providers.toml`, with the diff T08's preview uses
+# (#435 re-review). Already in the lockfile (andromeda-harness).
+similar.workspace = true
 tempfile = "3.20.0"
 tokio.workspace = true
 

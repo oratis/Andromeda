@@ -793,7 +793,7 @@ fn keys(message: &KeysMsg) -> String {
             let kept = if *stored { " The key is stored." } else { "" };
             format!(
                 "Enabling the provider replaces the whole of models/providers.toml, and the \
-                 preview of change {change} would remove lines from it (or could not be read): \
+                 preview of change {change} would remove settings from it, not only comments (or could not be read): \
                  setup does not replace a file that holds more than the factory's. {state}; \
                  nothing was applied.{kept}"
             )

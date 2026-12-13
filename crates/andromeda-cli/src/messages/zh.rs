@@ -676,7 +676,7 @@ fn keys(message: &KeysMsg) -> String {
             };
             let kept = if *stored { "key 已保存。" } else { "" };
             format!(
-                "启用服务商会替换整个 models/providers.toml，而变更 {change} 的预览显示会删去其中的行（或读不到预览）：setup 不替换一个不只有出厂内容的文件。{state}，什么都没有应用。{kept}"
+                "启用服务商会替换整个 models/providers.toml，而变更 {change} 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。{state}，什么都没有应用。{kept}"
             )
         }
         KeysMsg::SetupSuperseded { change } => {

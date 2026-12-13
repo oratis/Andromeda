@@ -278,7 +278,9 @@ pub(super) fn enable_refusal(
     view: &Value,
     provider: &ProviderId,
 ) -> Option<CliError> {
-    let providers = listing["providers"].as_array()?;
+    let Some(providers) = listing["providers"].as_array() else {
+        return Some(unclear(output, "providers", None, false));
+    };
     let Some(generation) = listing["generation"].as_u64() else {
         return Some(unclear(output, "generation", None, false));
     };
@@ -317,9 +319,11 @@ pub(super) fn enable_refusal(
 /// The proof that enabling replaces only the factory's providers file:
 /// the approved change's preview (against its base generation, the one it
 /// applies over or not at all) shows `models/providers.toml` as text,
-/// whole, bound to `digest`, and removing no line. Otherwise the change
-/// is withdrawn and nothing is applied (#435 review: a price table and a
-/// cost cap would go with the file).
+/// whole, bound to `digest`, and removing nothing but blank lines and
+/// comments (the factory file's are). Otherwise the change is withdrawn
+/// and nothing is applied, with exit 1, or the preview's own exit when it
+/// could not be had (#435 review: a price table and a cost cap would go
+/// with the file).
 fn factory_only(
     output: Output,
     client: &Client,
@@ -327,9 +331,11 @@ fn factory_only(
     digest: &str,
     stored: bool,
 ) -> Result<(), NotWritten> {
-    let preview = client
-        .send(Method::Post, &format!("/v2/changes/{id}/preview"), None)
-        .ok();
+    let (preview, unread) =
+        match client.send(Method::Post, &format!("/v2/changes/{id}/preview"), None) {
+            Ok(preview) => (Some(preview), None),
+            Err(error) => (None, Some(CliError::from_client(&error, client, output))),
+        };
     let proven = preview.as_ref().is_some_and(|preview| {
         preview["digest"] == digest
             && preview["files"].as_array().is_some_and(|files| {
@@ -341,7 +347,7 @@ fn factory_only(
                             && file["op"] == "put"
                             && file["is_text"] == true
                             && file["truncated"] != true
-                            && file["diff"].as_str().is_some_and(removes_nothing)
+                            && file["diff"].as_str().is_some_and(removes_only_comments)
                     })
                     && files
                         .iter()
@@ -356,18 +362,32 @@ fn factory_only(
         withdrawn: opchange::withdraw(client, id),
         stored,
     };
-    Err(NotWritten::new(
-        Some(id.to_owned()),
-        failed(output, exit::RUNTIME, &message),
-    ))
+    // A preview andromedad would not give keeps its exit (a stop that
+    // began meanwhile is 9) and says why.
+    let mut error = failed(
+        output,
+        unread.as_ref().map_or(exit::RUNTIME, |error| error.exit),
+        &message,
+    );
+    error.causes.extend(unread.map(|unread| unread.message));
+    Err(NotWritten::new(Some(id.to_owned()), error))
 }
 
-/// Whether a unified diff removes no line: past the `---`/`+++` header
-/// (everything before the first hunk), no line starts with `-`.
-fn removes_nothing(diff: &str) -> bool {
+/// Whether a unified diff removes nothing with meaning: past the header
+/// (everything before the first hunk), every removed line is blank or a
+/// TOML comment. The factory file's header and commented-out example go
+/// (#435 re-review); a key, a table header or a value never begins with
+/// `#`, and a multi-line string or array opens on a line that is one of
+/// those, so nothing that means something leaves without a removed line
+/// that is not a comment.
+fn removes_only_comments(diff: &str) -> bool {
     diff.lines()
         .skip_while(|line| !line.starts_with("@@"))
-        .all(|line| !line.starts_with('-'))
+        .filter_map(|line| line.strip_prefix('-'))
+        .all(|removed| {
+            let removed = removed.trim();
+            removed.is_empty() || removed.starts_with('#')
+        })
 }
 
 /// The first field of `GET /v2/models/providers` that is not as setup
@@ -894,6 +914,57 @@ pub(super) fn unknown(output: Output, change: String, why: &str) -> CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #435 re-review: a providers view without its `providers` array is
+    /// refused, not taken as "no override in the way".
+    #[test]
+    fn enabling_refuses_a_view_without_providers() {
+        let output = Output {
+            json: false,
+            quiet: false,
+            lang: crate::messages::Lang::En,
+        };
+        let provider = ProviderId::new("local").unwrap();
+        let view = json!({"generation": 3});
+        let refusal = enable_refusal(
+            output,
+            &json!({"generation": 3, "pricing_enabled": false}),
+            &view,
+            &provider,
+        )
+        .expect("refused");
+        assert!(
+            refusal.message.contains("did not carry providers:"),
+            "{}",
+            refusal.message
+        );
+        let listing = json!({"generation": 3, "pricing_enabled": false, "providers": [
+            {"source": "builtin", "overridden": []}]});
+        assert!(enable_refusal(output, &listing, &view, &provider).is_none());
+    }
+
+    /// #435 re-review: the factory file's comments and blank lines may go;
+    /// a setting may not, nor is the header (before the first hunk) read
+    /// as a removal.
+    #[test]
+    fn only_comments_and_blank_lines_may_be_removed() {
+        let diff = |body: &str| {
+            format!("--- a/models/providers.toml\n+++ b/models/providers.toml\n{body}")
+        };
+        assert!(removes_only_comments(&diff(
+            "@@ -1,3 +1,4 @@\n-# a comment\n-   # indented\n-\n- \t\n schema = 1\n+[[provider]]\n"
+        )));
+        assert!(!removes_only_comments(&diff(
+            "@@ -1,2 +1,1 @@\n schema = 1\n-[pricing]\n"
+        )));
+        assert!(!removes_only_comments(&diff(
+            "@@ -1 +1 @@\n-enabled = true # a comment\n"
+        )));
+        assert!(!removes_only_comments(&diff(
+            "@@ -1,3 +1,1 @@\n-display_name = \"\"\"\n-# inside the string\n-\"\"\"\n+x\n"
+        )));
+        assert!(removes_only_comments("--- a/x\n+++ b/x\n"));
+    }
 
     /// The routes file setup writes is the one T05 §4.5.1 describes, keeps
     /// what it does not replace, and quotes what it writes.
