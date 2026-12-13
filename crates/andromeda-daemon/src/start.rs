@@ -359,9 +359,13 @@ impl ServiceRequests for KernelRequests {
             request.network = NetworkNeed::GatewayOnly;
             // LISA's own proxied traffic (`web_fetch`): a `harness-*`
             // credential for this spawn alone, the previous one revoked
-            // first. Model calls stay direct: NO_PROXY keeps the loopback
-            // off the proxy, and the proxy refuses 127.0.0.1:7780 anyway.
-            // Only the uppercase names; ALL_PROXY stays unset (T05 §4.5.4).
+            // first. Model calls stay on this host: NO_PROXY keeps the
+            // loopback off the proxy for a client that honours it; one that
+            // does not (LISA 016c44cf) sends its absolute-form request to
+            // 7780, which serves its own origin as a gateway request (#403),
+            // and every other loopback destination, CONNECT included, is
+            // refused. Only the uppercase names; ALL_PROXY stays unset
+            // (T05 §4.5.4).
             if let Some(egress) = &self.egress {
                 self.issued.revoke(&egress.credentials);
                 let andromeda_executor::envbuild::ProxyUrl(url) = egress.credentials.issue(

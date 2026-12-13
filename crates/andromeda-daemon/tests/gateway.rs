@@ -1508,11 +1508,14 @@ async fn lisas_credential_reaches_no_loopback_and_is_void_after_its_end() {
         .await;
         assert!(reply.starts_with("HTTP/1.1 403"), "{line}: {reply}");
     }
+    // Revoked: a destination the listener would otherwise judge (not
+    // loopback, which #403 refuses before any credential is read) now
+    // answers 407.
     requests.ended(&lisa).await;
     let reply = exchange(
         addr,
         format!(
-            "CONNECT 127.0.0.1:7780 HTTP/1.1\r\nHost: 127.0.0.1:7780\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
         ),
     )
     .await;
@@ -1587,6 +1590,35 @@ async fn lisas_live_list_is_the_generations_hosts_and_the_approved_grants() {
         policy.decide(&lisa, "127.0.0.1", 7780),
         denied("local_control_surfaces")
     );
+    // On a personal posture the generation's own `[[egress]]` hosts
+    // (factory `os_packages`) are an execution's, never LISA's: T02 gives
+    // LISA the manifest alone there.
+    assert_eq!(
+        kernel.context.snapshot().posture.kind,
+        andromeda_core::PostureKind::Personal
+    );
+    assert_eq!(
+        policy.decide(&lisa, "deb.debian.org", 80),
+        denied("not_granted")
+    );
+    // The generation's hosts cannot be read (the provider registry gone):
+    // refused, even the tool's host (fail closed).
+    let registry = kernel.paths.builtin_providers();
+    let aside = registry.with_extension("aside");
+    fs::rename(&registry, &aside).unwrap();
+    let (backend, _) = FileBackend::open(&f.kernel().join("secrets")).unwrap();
+    let blind = RulesEgress::new(
+        std::sync::Arc::clone(&kernel.context) as std::sync::Arc<dyn KernelContext>
+    )
+    .with_harness(HarnessEgress::new(
+        kernel.paths.clone(),
+        std::sync::Arc::new(SecretStore::open(Box::new(backend)).unwrap()),
+        std::sync::Arc::new(Approved),
+    ));
+    let unknown = denied(andromeda_daemon::gateway::HARNESS_HOSTS_UNKNOWN);
+    assert_eq!(blind.decide(&lisa, "tool.example.test", 443), unknown);
+    assert_eq!(blind.decide(&lisa, "approved.example.test", 443), unknown);
+    fs::rename(&aside, &registry).unwrap();
     kernel.stop("test").await;
 }
 
