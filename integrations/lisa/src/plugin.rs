@@ -736,6 +736,35 @@ mod tests {
         serde_json::from_slice(&file.content).unwrap()
     }
 
+    /// #370 review: the skills folder the image stages as the factory copy
+    /// (`defaults/lisa-plugin/system-skills/`, which the drift scan reads)
+    /// is exactly what P3 writes: the folders are the [`SYSTEM_SKILLS`], each
+    /// holds one `SKILL.md`, byte for byte the compiled-in text.
+    #[test]
+    fn the_skills_folder_is_exactly_the_compiled_in_skills() {
+        let top = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
+        let mut folders: Vec<String> = fs::read_dir(&top)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        folders.sort();
+        let mut compiled: Vec<String> =
+            SYSTEM_SKILLS.iter().map(|(n, _)| (*n).to_owned()).collect();
+        compiled.sort();
+        assert_eq!(folders, compiled);
+        for (name, content) in SYSTEM_SKILLS {
+            let inside: Vec<_> = fs::read_dir(top.join(name))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(inside, ["SKILL.md"], "{name}");
+            assert_eq!(
+                fs::read_to_string(top.join(name).join("SKILL.md")).unwrap(),
+                content
+            );
+        }
+    }
+
     #[test]
     fn default_timing_matches_the_document() {
         let timing = HookTiming::from_call_ttl(600).unwrap();
