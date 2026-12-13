@@ -24,6 +24,7 @@ pub mod exec;
 pub mod executor;
 pub mod fallback;
 pub mod gateway;
+pub mod harness_route;
 pub mod health_generation;
 pub mod init;
 pub mod kernel;

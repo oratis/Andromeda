@@ -867,6 +867,9 @@ async fn every_served_viewer_row_is_redacted_or_refused() {
         .collect();
     assert!(bare.contains(&"/v2/changes"), "{bare:?}");
     assert!(bare.contains(&"/v2/changes/{id}"), "{bare:?}");
+    // 00 §4.3 opens it to every principal but `tool`; no redactor yet
+    // (T04-13, v0.3), so `viewer` is refused.
+    assert!(bare.contains(&"/v2/harness"), "{bare:?}");
     let viewer = kernel.router_on(andromeda_daemon::peer::ListenerKind::Viewer);
     for path in bare {
         let path = path.replace("{id}", "7979a783-3202-4c37-81e0-5504bb5f6049");
@@ -877,6 +880,92 @@ async fn every_served_viewer_row_is_redacted_or_refused() {
             "{path}"
         );
     }
+    kernel.stop("test").await;
+}
+
+/// `GET /v2/harness` (00 §4.3, T08 §4.11): every principal but `tool` on
+/// the control socket gets the current generation's view, exactly as
+/// `harness_view` gives it (its wire shape is `andromeda-harness`'s golden
+/// `harness_view.json`); `tool` is refused by the table (`viewer`: see
+/// `every_served_viewer_row_is_redacted_or_refused`). A view that cannot
+/// be read answers 503 `storage_unavailable` (`details.reason`
+/// `harness_view`), never a 500, and without the kernel's paths.
+#[tokio::test]
+async fn get_harness_serves_the_view_to_every_principal_but_tool() {
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, harness_view};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let store = GenerationStore::open(&kernel.paths.generations_dir()).unwrap();
+    let current = store.pointers().unwrap().current.unwrap();
+    let want =
+        serde_json::to_value(harness_view(&store, &Layout::of(&kernel.paths)).unwrap()).unwrap();
+    assert_eq!(want["generation"], current.get());
+    let components: Vec<&str> = want["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["component"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        components,
+        [
+            "tools",
+            "skills",
+            "models",
+            "policy",
+            "schedules",
+            "services",
+            "channels",
+            "ui",
+            "packages",
+            "hooks",
+            "params"
+        ]
+    );
+    // The factory layer's policy defaults are listed (keys checked as a
+    // subset: T08 may add fields, e.g. #412's `mcp_servers`).
+    let item = &want["components"][3]["items"][0];
+    for key in [
+        "kind",
+        "name",
+        "domain",
+        "path",
+        "ring",
+        "since_generation",
+        "source",
+        "summary",
+    ] {
+        assert!(item.get(key).is_some(), "{key}: {item}");
+    }
+    assert_eq!(item["source"], "factory", "{item}");
+    for (who, uid) in [
+        ("operator", f.me + 3),
+        ("harness", f.me + 1),
+        ("kernel", f.me),
+    ] {
+        let (status, body) = call(&router, uid, "GET", "/v2/harness", "").await;
+        assert_eq!(status, 200, "{who}: {body}");
+        assert_eq!(body, want, "{who}");
+    }
+    let (status, body) = call(&router, f.me + 2, "GET", "/v2/harness", "").await;
+    assert_eq!(status, 403, "tool: {body}");
+    assert_eq!(body["error"], "forbidden");
+    // The store's `current` pointer is unreadable: 503, not 500.
+    fs::write(
+        kernel.paths.generations_dir().join("current"),
+        "not a number",
+    )
+    .unwrap();
+    let (status, body) = call(&router, f.me + 3, "GET", "/v2/harness", "").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "storage_unavailable", "{body}");
+    assert_eq!(body["details"]["reason"], "harness_view", "{body}");
+    assert_eq!(
+        body["message"], "the harness view cannot be read now",
+        "the kernel's error is logged, not sent"
+    );
     kernel.stop("test").await;
 }
 
