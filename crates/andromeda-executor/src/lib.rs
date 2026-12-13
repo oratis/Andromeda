@@ -15,6 +15,7 @@ pub mod envbuild;
 #[doc(hidden)]
 pub mod fuzzing;
 pub mod launcher;
+pub mod origin;
 pub mod output;
 pub mod package;
 pub mod profile;
