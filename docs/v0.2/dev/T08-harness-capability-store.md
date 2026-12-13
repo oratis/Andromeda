@@ -575,7 +575,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   - apt 通道执行不了、批准后才会失败的写法在这里就拒绝（`manifest_invalid`）：带版本号（通道只按名字安装）、名字不合 Debian 规则（同 T06 的 `debian_package_name`）、一次安装或卸载超过 256 个名字（T06 的 `MAX_APT_PACKAGES`）。
 - **V12**：各 Ring 1 部件的方向用 `ChangeDirection::combine` 合并；只涉及 Ring 2 时为 `neutral`。
   - **夹带的 Ring 2 内容**（#248 review 阻塞 1，协调方 2026-12-06）：Ring 1 变更只要同时带有可执行内容、任何新增出网或密钥引用、或软件包，方向一律为 `loosen`。否则一个收紧（比如缩短漂移扫描间隔）会让 T02 第 6 行不问人放行它夹带的工具与软件包；T02 第 6 行另行修正（Track A）。
-  - **`harness.toml`**：本模块按 T02 §4.10 计算（`harness_direction`）。默认权限模式、会话有效期、预算按 `template` 行；姿态覆盖用 `PostureOverrides::direction`；`[loop]` 中性。以下算放宽：保留的代际数与天数减少，自动标记良好提前，漂移扫描间隔加长，验证超时加长。任一侧解析不了按放宽。
+  - **`harness.toml`**：本模块按 T02 §4.10 计算（`harness_direction`）。默认权限模式、会话有效期、预算按 `template` 行；姿态覆盖用 `PostureOverrides::direction`。以下算放宽：`[loop]` 的 `max_iterations` 调高、`compact` 关掉（每轮更多模型调用、更长的上下文，烧掉更多预算；T02 负责方 2026-12-12，此前按中性，未污染会话调高不被询问），反方向算收紧；保留的代际数与天数减少，自动标记良好提前，漂移扫描间隔加长，验证超时加长。任一侧解析不了按放宽。
   - **策略层、模型文件**：来自接缝。
 - **接缝（`Validators`，andromedad 在 T08-7 接线）**：
   - `secrets: SecretValues`：T05 `SecretStore::scan` 与按名查询。
@@ -835,6 +835,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - 两者都只在被标记的代际比现有 `good` 更新时才移动 `good`，不会后退。
 - **`set_pin`** 用于 `pin` 与 `unpin`。
 - **`observation(store, now, auto_mark_good_after_minutes, started_at)`**：观察期从代际写入的时间与本次守护进程启动的时间中较晚的那个算起，所以关机的时间不算作"没有故障的时间"。阶段为已标记良好、观察到某时、已到期。到期后，没有关键服务进入 `Failed` 时调用 `mark_observed`。
+- **`rollback_unverified(store, layout, to, now)`**：启动第 8 步回滚一次没有验证结果或验证失败的激活（F07 §4.1）：回到它替换掉的代际，提出者 `system`，不跑软件包步骤（执行器在第 8 步时还没起来，所以这次变更装的包留着，直到下次对齐软件包）。日志留到 `generation.rolled_back` 写完再确认。调用方是 andromedad 的 `start_recovery`。
 - **`fallback_at_start(store, layout, safe_mode, now, gate)`**：守护进程发现关键服务失败时调用，并传入 `kernel/safe-mode` 里 `auto_rollback` 的状态（F07 §5.1）。失败的依据是安全模式标记，或同一代际启动 3 次都没完成（F07 §4.1）。
   - 当前代际未标记良好时，回滚到 `good`，提出者记为 `system`。
   - **只在不需要人的时候自动回退**（#244 review 第 3 条；owner 决定，协调方 2026-12-06）：要撤销的每一代（`current` 一线上 `good` 之后的各代）都由 LISA、漂移或系统提出（`proposer` 为 `harness` 或 `system`），**并且**回到 `good` 的那个变更（以 `system` 提出的 `rollback_to`，经 T08-5 暂存与分类）是 T02 允许 `system` 不经询问就做的（接缝 `FallbackGate`：守护进程跑 V5–V12 并问策略引擎，除了直接允许都算否）。途中有读不出来的代际（被清理或损坏）也算要人：无法证明它是 harness 的（#244 review NOTE）。否则什么都不改，返回 `NeedsPerson { good, why }`：守护进程留在安全模式，并为人生成一个待处理项，控制台的待处理列表与 `andromeda doctor` 都显示它（`why` 原样给出）。这样自动回退不会撤销人做的收紧，也不会在没人看的情况下放宽策略。
@@ -842,7 +843,23 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - 回退不动软件包（T10 的救援回滚不碰包，F07 §4.4 软件包不阻止启动）：新代际的 `packages.toml` 是 `good` 的，已装的包留到下一次变更或 `--apply-apt`。回退根本不跑第 4 步（`Packages::Leave`），日志里也没有任何软件包记录：回退的第 5–7 步失败或崩溃时，恢复不会把一份不是 T08-10 产生的报告交给它的撤销（#244 re-review：原来回退返回一份 `{"skipped"}` 报告，以 `packages` 阶段记进日志，T08-10 的严格解析读不了它，每次启动的恢复都会失败）。
   - 返回 `drift_pending` 时，守护进程先跑漂移扫描（T08-13）再重试。
   - 出厂的第 1 代从一开始就是 `good`，而且 T08-15 不会清理它。
+- **`andromeda rescue` 的直接模式**（T10 §4.8、F07 §3.8；Track C 的要求，#339 评审后）：没有守护进程，也没有执行器。实现在 [`apply/rescue.rs`](../../../crates/andromeda-harness/src/apply/rescue.rs)。
+  - **调用前提**：调用方持有 `kernel/.lock`，并在调用的线程上降到内核账户：先设附加组（含 `lisa`，对齐和清理 LISA 树要改组、删 `lisa` 的文件），再把真实、有效、保存的 GID 与 UID 设为 `andromeda`（#187）。以 root 调用时每个入口都失败即拒绝：存储拒绝属主不是有效 UID 的目录，LISA 树同样。这些检查防的是跟随 `lisa` 植入的东西，rescue 不能为此放宽。
+  - 每个入口都先拿存储锁，日志未处理时拒绝（`recovery_pending`）。生成的代际提出者一律是 `operator`（写死：rescue 的代际不能被当成系统提出的，#244 的回退会不经询问撤销那种）。
+  - **`rollback_leaving_packages(store, layout, to, now)`**：同 `rollback`，只是不跑软件包步骤。`factory-reset --level harness` 就是回滚到第 1 代。回滚要读当前代际的清单与对象，当前代际本身损坏时会失败，即下面 F07 §4.1 那一项。
+    - 经过有漂移的 LISA 文件时与在线一样返回 `drift_pending`：直接模式先 `scan`，对 `free` 调 `adopt`、对 `protected` 调 `revert`，写审计（`drift.adopted`、`drift.reverted`）并确认采纳的日志，再重试（有测试）。
+  - **`reset_routes(store, layout, now)`** 用于 `rescue reset-routes`（F07 §3.1）：写出第 N+1 代，覆盖项是当前代际的去掉 `models/providers.toml` 与 `models/routes.toml` 两处的 Andromeda 域条目（写入与 `whiteout` 都去掉），两个文件一起回到出厂层的内容。V5 把两者当一对编译，只重置一个可能留下编译不过的代际，所以不接受任意路径。
+    - 来源记为 `change`，和在线模式提交的操作者变更一样（T10 §4.8）；它的 `ChangeId` 没有对应的变更记录，读来源的一方（T08-7）要容忍记录不存在。
+    - 待复核标记沿用当前代际的：剩下的覆盖还是同样的内容。标题只列实际被重置的文件。两处都不在覆盖里时拒绝（`nothing_to_reset`）。
+  - **`tracked_lisa_paths(store, layout)`**：当前代际在 `LISA_HOME` 里跟踪的路径（相对 `LISA_HOME`），与漂移扫描（§4.9）看到的一致：LISA 域的文件、保留根文件的占位内容、出厂的系统技能。用于显示 `--level lisa` 保留什么。
+  - **`clear_untracked_lisa(store, layout)`** 用于 `factory-reset --level lisa`：删掉 `LISA_HOME` 下除跟踪的路径、`config.env` 与 `.home/`（andromedad 每次启动 `lisa` 前重写的固定文件）以及通往它们的目录之外的一切；`skills/`、`plugins/` 作为目录保留。记忆、SOUL、会话、任务和 LISA 自己的 Warden 状态都删掉；下次启动重新播种 `warden/`，并按当前代际对齐跟踪的文件。
+    - 全程经目录描述符、不跟随链接（§4.8 的删除器）：链接只删它自己；`lisa` 对内核账户关闭的目录移到 `.andromeda-removing-aside-*`（下次漂移扫描会报告）。返回每棵被删子树的顶层路径。中断后重跑即可（有测试，含指向外部的链接）。
+  - **`recover_leaving_packages(store, layout)`**：直接模式的恢复。没有执行器撤销软件包：被打断的应用照常回滚或前滚；跑过软件包步骤的，软件包记为撤销失败（可能还装着），日志保留，它是唯一的记录。调用方写审计，操作员看过可能留下的软件包后再 `acknowledge`；在那之前上面的入口都拒绝。不要在这里用 `NoPackages` 恢复：它的撤销会报告什么都没留下（有测试）。
+  - 和任何激活一样，`rollback_leaving_packages` 与 `reset_routes` 的日志留到调用方写完审计（直接模式写离线审计，T03-15）再用 `Applied.change` 调用 `acknowledge`；在那之前存储不接受下一次激活。
+  - **留到以后的**：不跑软件包步骤，此前变更装的包一直留着，直到下一次跑软件包步骤的变更或 `andromeda-init --apply-apt`，启动时没有东西对齐它们；新代际现在不验证，下次启动也不验证（`Started::unverified_update` 只认出厂更新），见下面"还没有覆盖的"。
+  - **重跑**：完成后再跑，回滚返回 `nothing_to_roll_back`、重置返回 `nothing_to_reset`，CLI 都按已完成处理（F07 §6）。
 - **还没有覆盖的**：
+  - rescue 直接模式生成的代际（来源 `rollback` 或 `change`，`verify` 为空）在启动时不验证：`unverified_update` 只认 `factory_update`。要么放宽这个标记，要么由 rescue 在下次启动前提示运维跑验证（#339 评审）。
   - F07 §4.1 的"当前代际不可物化"（对象缺失、摘要不符）需要一种不读当前代际内容的回退：目前 `rollback` 要读当前代际来做 LISA 预检与差异。
 
 ### 4.11 其余端点
