@@ -25,11 +25,12 @@ extra=()
 anchors=detection
 sys_admin=0
 # The state volume's root tests (T03-15's offline audit log and T10-17's
-# rescue, #319 review) need no capability: they run once, in the default
-# container, the way most users run the image.
+# rescue, #319 review) need no capability: they run in the default
+# container, the way most users run the image, and again with
+# CAP_SYS_ADMIN, where rescue's bind-mount test can mount (#342 review).
 volume=0
 case ${ANDROMEDA_DOCKER_SYS_ADMIN:-0} in
-  1) extra=(--cap-add SYS_ADMIN --security-opt apparmor=unconfined); anchors=read_only; sys_admin=1 ;;
+  1) extra=(--cap-add SYS_ADMIN --security-opt apparmor=unconfined); anchors=read_only; sys_admin=1; volume=1 ;;
   fallback) extra=(--cap-add SYS_ADMIN); sys_admin=1 ;;
   0) volume=1 ;;
   *) echo "ANDROMEDA_DOCKER_SYS_ADMIN=${ANDROMEDA_DOCKER_SYS_ADMIN}: expected 0, 1 or fallback" >&2; exit 2 ;;

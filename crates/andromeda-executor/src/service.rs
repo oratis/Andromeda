@@ -430,6 +430,13 @@ fn canonical(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 impl ExecService {
+    /// Where `allowlist` and `full` executions get their proxy credential
+    /// (`None`: no proxy, no proxy variables).
+    #[must_use]
+    pub fn egress(&self) -> Option<&EgressConfig> {
+        self.inner.config.egress.as_ref()
+    }
+
     /// Build the service and settle executions left in the in-flight table
     /// by a previous instance (`exec.finished` with `orphaned`).
     ///
