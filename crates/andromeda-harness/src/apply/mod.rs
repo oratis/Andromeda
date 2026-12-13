@@ -26,6 +26,7 @@ mod drift;
 mod history;
 mod journal;
 mod lisa;
+mod rescue;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -39,10 +40,14 @@ pub use drift::{
 };
 pub use history::{
     Fallback, FallbackGate, Observation, Rollback, SafeMode, fallback_at_start, mark_good,
-    mark_observed, observation, rollback, set_pin,
+    mark_observed, observation, rollback, rollback_if_current, rollback_unverified, set_pin,
 };
 pub use journal::{JOURNAL, Journal, PackageRun, Phase};
 pub use lisa::{Groups, LisaError};
+pub use rescue::{
+    clear_untracked_lisa, recover_leaving_packages, reset_routes, rollback_leaving_packages,
+    tracked_lisa_paths,
+};
 
 use crate::change::{ChangeError, Operation, Proposal, classify_path};
 use crate::store::{
@@ -127,6 +132,9 @@ pub struct PackageFailure {
 }
 
 /// For a deployment without a package channel: any package change fails.
+/// Not for recovering a journal a real package step wrote: its undo
+/// reports nothing left behind; direct mode has
+/// [`recover_leaving_packages`] (#339 review).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoPackages;
 
@@ -224,6 +232,9 @@ pub enum ApplyError {
     UnknownGeneration(GenerationId),
     #[error("generation {0} is current already")]
     NothingToRollBack(GenerationId),
+    /// [`reset_routes`]: the overlay has neither models file.
+    #[error("generation {0} overlays no models file: they have the factory content already")]
+    NothingToReset(GenerationId),
     #[error(transparent)]
     Lisa(#[from] LisaError),
     /// Undoing a failed step failed too. The journal stays, and
@@ -256,6 +267,7 @@ impl ApplyError {
             Self::Packages(_) => "package_failed",
             Self::UnknownGeneration(_) => "generation_unknown",
             Self::NothingToRollBack(_) => "nothing_to_roll_back",
+            Self::NothingToReset(_) => "nothing_to_reset",
             Self::Lisa(LisaError::Unsafe { .. } | LisaError::NotTracked { .. }) => {
                 "lisa_tree_unsafe"
             }

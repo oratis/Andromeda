@@ -1007,7 +1007,7 @@ T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
 | Rust 工具链 | `rust-toolchain.toml`、Containerfile 标签、workflow 注释 | A | 版本号 | 手动 PR，三处一起改，`check-toolchain-pins.sh` 核对 |
 | Debian 软件包 | `DEBIAN_SNAPSHOT` | B | 快照日期 | `pins.yml`（bot App 就绪前手动触发，之后每周） |
 | Node 运行时 | `integrations/lisa/lisa.lock.toml` 的 `[node]`（版本 + 每架构 sha256，T11 §4.2.1） | A | 校验和 | `pins.yml`：取 24.x 最新补丁，用 Node 发布者的 GPG 公钥校验 `SHASUMS256.txt.sig` 后写入 |
-| LISA 与其 npm 依赖 | `lisa.lock.toml` 的 `[lisa]`（tag + 完整 commit）；依赖由 LISA 仓库自己的 `package-lock.json`（sha512 integrity）固定 | A | tag、commit、integrity | **手动**，按 T11 的升级流程：升级 LISA 是有意为之（G-E1、`policy-mapping.toml` 的 `lisa_version`） |
+| LISA 与其 npm 依赖 | `lisa.lock.toml` 的 `[lisa]`（tag + 完整 commit）；依赖由 LISA 仓库自己的 `package-lock.json`（sha512 integrity）固定：[`integrations/lisa/runtime/package-lock.json`](../../../integrations/lisa/runtime/package-lock.json) 取它在固定 commit 上的非开发项加 `@oratis/lisa` 一项（T11 §4.2.1，来源 `https://raw.githubusercontent.com/oratis/LISA/016c44cfbb052d82f49e8f15c3247ad26446549a/package-lock.json`） | A | tag、commit、integrity | **手动**，按 T11 的升级流程：升级 LISA 是有意为之（G-E1、`policy-mapping.toml` 的 `lisa_version`） |
 | Rust crate | `Cargo.lock` | — | 锁文件 | 启用 Renovate cargo manager，每周一组，**不自动合并**（supply-chain.md 曾刻意不接管，v0.2 依路线图风险 R11 改为接管） |
 | Cargo 依赖 | `Cargo.toml`、`Cargo.lock` | A | 锁文件 | Dependabot 每周检查，变更经过 T17-1 审计 |
 | GitHub Actions | `.github/workflows/*` | A | 三方 SHA / 一方主版本 | Dependabot 每周检查 |

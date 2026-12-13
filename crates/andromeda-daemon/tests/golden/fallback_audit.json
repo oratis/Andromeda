@@ -1,0 +1,2 @@
+{"generation.rolled_back":{"generation":3,"previous":2,"to":1,"proposer":"system","reason":"safe_mode","warnings":[]},
+ "drift.adopted":{"generation":3,"previous":2,"paths":["skills/a/SKILL.md"],"tainted":true}}
