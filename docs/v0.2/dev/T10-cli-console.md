@@ -697,6 +697,10 @@ stderr 的目标横幅保留，写明连的是哪个 socket、被识别成了哪
 
 `andromeda completions bash|zsh|fish` 把补全脚本写到 stdout，用 `clap_complete` 生成（新依赖，MIT 或 Apache-2.0）。
 镜像构建时生成并安装到各 shell 的标准目录（T12）。只补全子命令与参数，不做 ID 的动态补全。
+现状（T10-19）：[`cmd/completions.rs`](../../../crates/andromeda-cli/src/cmd/completions.rs)，`clap_complete` 钉在 `=4.6.12`（MIT 或 Apache-2.0，锁文件只多它一个包）。
+生成前按 `--help` 的口径去掉隐藏的入口（`gate`、`lisa-shim`、`mcp` 与归档的 v0.1 命令）及隐藏参数，逐层去掉：`clap_complete` 自己在三种 shell 里都会把它们列出来。
+只接受 `bash`、`zsh`、`fish`，其余是用法错误（退出 2）。测试在 [`tests/completions.rs`](../../../crates/andromeda-cli/tests/completions.rs)；bash 与 zsh 载入生成的脚本已手工核对。
+`stage-andromeda.sh` 原有的探测钩子随之装上三个文件（T12 §4.4 的文件表）。
 `andromeda version [--json]` 输出 CLI 版本、构建提交、目标三元组；连得上时附带守护进程版本。
 现状（T10-3）：目标三元组由 `build.rs` 记录；构建提交取构建时的环境变量 `ANDROMEDA_BUILD_COMMIT`（T17 的发布流水线设置），没有则为 `unknown`；
 守护进程版本取 `GET /v2/health` 的 `version` 字段，连不上时照常以 0 退出。`--json` 形状：`{"cli_version","build_commit","target","daemon_version"}`。
@@ -1038,7 +1042,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | T10-16 | console 其余各屏与 `--viewer` 模式。现状：方案 A 下 `--viewer` 属 v0.3（图形桌面的面板），其余各屏在 v0.2.0 | T10-15、T04-13 | M2（`--viewer` 在 M3） | 4 人日 |
 | T10-17 | rescue：模式判定、直接模式各步骤、在线模式 | T03 与 T08 的离线接口、F07 | M2 | 5 人日 |
 | T10-18 | `state export|import` | T03、F07 | M2 | 3 人日 |
-| T10-19 | `completions` 与镜像安装钩子 | T12 | M2 | 1 人日 |
+| T10-19 | `completions` 与镜像安装钩子。现状见 §4.6.11 | T12 | M2 | 1 人日 |
 | T10-20（cli 部分） | G-F2 核对测试的 cli 部分：§6 的那条测试，只跑 Linux、只用 `cli` profile。现状：方案 A 下留在 v0.2.0（协调者，2026-12-06）：F03-A15（M2）靠它检查。落地时把 `tests/acceptance/gates.toml` 里 G-F2 的 cli 部分单独列出（里程碑 M2），图形界面部分留在 M3 | 全部命令 | M2 | 1 人日 |
 | T10-20（viewer 部分） | G-F2 的图形界面与 console `--viewer` 部分（F08-A8、F08-A15）。现状：方案 A 下属 v0.3，不在 v0.2.0 | T10-16 的 `--viewer`、T13、T14 | M3 | 含在 T10-16 与 F08 的验收里 |
 | T10-21 | 已登记设备的管理命令 `approvers add|list|revoke`（取决于 F04 §11 的建议是否被接受）。现状：签名批准不进入 v0.2.0，随 T16 推迟到 v0.4（协调者，2026-12-06），见 F04 §10 第 5 条 | F04 | M5 | 1.5 人日 |
