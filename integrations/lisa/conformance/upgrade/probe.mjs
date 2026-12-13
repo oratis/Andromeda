@@ -24,7 +24,7 @@
 // in the image that is Andromeda's shim), and `process.platform` "linux".
 // The scratch directory, and its real path where they differ, are written
 // as `<home>` and `<tmp>`; it is removed on exit.
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, chmodSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { readFileSync } from "node:fs";
@@ -67,7 +67,7 @@ async function probe() {
   const { resolveSandboxMode } = await load("dist/sandbox/mode.js");
   const { grepTool } = await load("dist/tools/grep.js");
   const { createTaskTool } = await load("dist/tools/task.js");
-  const { classifyToolCall } = await load("dist/warden/classify.js");
+  const { classifyToolCall, fileMutationTargets } = await load("dist/warden/classify.js");
 
   // A renamed LISA_SANDBOX_MODE would leave new sessions unconfined (LISA
   // would not call bwrap, so the shim would not see the call): stop here.
@@ -190,6 +190,21 @@ async function probe() {
     category: patchClass.category,
     targets: [...new Set(patchClass.targets)].sort(),
   };
+  // What a LISA file tool's path touches (path-resolution.json): LISA's
+  // Warden on a tree with links, built under the scratch directory.
+  const resolution = JSON.parse(readFileSync(new URL("path-resolution.json", import.meta.url), "utf8"));
+  mkdirSync(path.join(scratch, "tree"));
+  const root = realpathSync(path.join(scratch, "tree"));
+  for (const dir of resolution.tree.dirs) mkdirSync(path.join(root, dir), { recursive: true });
+  for (const file of resolution.tree.files) writeFileSync(path.join(root, file), "x");
+  for (const [link, target] of Object.entries(resolution.tree.links)) {
+    symlinkSync(path.join(root, target), path.join(root, link));
+  }
+  const pathTargets = {};
+  for (const [name, c] of Object.entries(resolution.cases)) {
+    const found = fileMutationTargets("write", { path: c.path.replace("<root>", root) }, path.join(root, resolution.cwd)) ?? [];
+    pathTargets[name] = [...new Set(found.map((p) => path.relative(root, p)))].sort();
+  }
   const result = {
     api_version: LISA_API_VERSION,
     api_header: LISA_API_VERSION_HEADER,
@@ -200,6 +215,7 @@ async function probe() {
     warden_names: wardenNames,
     warden_words: wardenWords,
     input_fields: inputFields,
+    path_targets: pathTargets,
     apply_patch: applyPatch,
   };
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");

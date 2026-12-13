@@ -145,7 +145,15 @@ pub(crate) fn run(command: GateCommand, socket: &Path) -> ! {
 fn translate_command(tool: &str, input: &str, cwd: &std::path::Path) -> ! {
     let input: Value = serde_json::from_str(input)
         .unwrap_or_else(|error| finish(2, &format!("--input is not JSON: {error}")));
-    let cwd = hook::physical(cwd).unwrap_or_else(|reason| finish(2, &reason));
+    // As the hook: the directory as given, absolute (the translator resolves
+    // links itself where the kernel will).
+    let cwd = if cwd.is_absolute() {
+        cwd.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|error| finish(2, &format!("no working directory: {error}")))
+            .join(cwd)
+    };
     match translate::actions(tool, &input, &cwd) {
         Ok(actions) => {
             println!(
@@ -227,13 +235,16 @@ fn pre(
     let input = env
         .input()
         .unwrap_or_else(|reason| finish(2, &unavailable(&reason)));
+    // LISA's working directory as LISA gives it (`CLAUDE_PROJECT_DIR`, the
+    // session's cwd), not resolved: LISA resolves a file tool's path
+    // textually against it (`path.resolve`), and the translator resolves
+    // links itself where the kernel or the file system will (T11 §4.6).
     let cwd = env
         .project_dir
         .clone()
+        .filter(|dir| dir.is_absolute())
         .or_else(|| std::env::current_dir().ok())
-        .ok_or_else(|| "no working directory".to_owned())
-        .and_then(|dir| hook::physical(&dir))
-        .unwrap_or_else(|reason| finish(2, &unavailable(&reason)));
+        .unwrap_or_else(|| finish(2, &unavailable("no working directory")));
     let session = session_or_exit(client, flag, env, 2);
     // Only a session mapped from LISA's SESSION_ID may be renewed (T03-8);
     // one named by --session or ANDROMEDA_SESSION is never swapped.

@@ -119,6 +119,12 @@ def main():
                 if name in fields and field not in fields[name]:
                     failures.append(f"tool-map.toml reads input.{field} of {name!r}; LISA's schema "
                                     f"has {fields[name]}")
+    resolution = json.loads((HERE / "path-resolution.json").read_text())
+    for name, case in resolution["cases"].items():
+        got = probe["path_targets"].get(name)
+        if got != case["targets"]:
+            failures.append(f"LISA's Warden says {case['path']!r} touches {got}, path-resolution.json "
+                            f"says {case['targets']} (T11 §4.6)")
     patch_case = json.loads((HERE / "apply-patch-input.json").read_text())
     patch = probe["apply_patch"]
     # Both ways (#393 review): a key or action LISA adds that the gate does

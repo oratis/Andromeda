@@ -9,7 +9,7 @@
 //! guessed.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use andromeda_core::paths::{InstallLayout, Paths, install_layout};
@@ -17,7 +17,7 @@ use andromeda_core::{Action, EnvPolicy, ExecLimits, NetworkNeed};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::hook::{canon, fold};
+use super::hook::{canon, fold, physical};
 
 /// The table, compiled in.
 const TOOL_MAP: &str = include_str!("../../../../integrations/lisa/tool-map.toml");
@@ -184,7 +184,8 @@ pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Actio
 
 fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
     let field = row.field.as_deref().unwrap_or("path");
-    let folded = || fold(cwd).map_err(|reason| refuse("invalid_tool_input", reason));
+    // A command runs where the kernel resolves `cwd`: links and all.
+    let folded = || canon(cwd).map_err(|reason| refuse("invalid_tool_input", reason));
     Ok(match row.translate {
         Kind::Bash => {
             let command = string(input, "command")?;
@@ -205,15 +206,18 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
                 wall,
             )]
         }
-        Kind::ReadFile => vec![Action::ReadFile {
-            path: path(input, field, cwd)?,
-        }],
-        Kind::Inspect => vec![Action::Inspect {
-            path: optional_path(input, field, cwd)?,
-        }],
-        Kind::WriteFile => vec![Action::WriteFile {
-            path: path(input, field, cwd)?,
-        }],
+        Kind::ReadFile => paths(input, field, cwd)?
+            .into_iter()
+            .map(|path| Action::ReadFile { path })
+            .collect(),
+        Kind::Inspect => optional_paths(input, field, cwd)?
+            .into_iter()
+            .map(|path| Action::Inspect { path })
+            .collect(),
+        Kind::WriteFile => paths(input, field, cwd)?
+            .into_iter()
+            .map(|path| Action::WriteFile { path })
+            .collect(),
         Kind::ApplyPatch => apply_patch(input.get(field), cwd)?,
         Kind::NetworkUrl => vec![network_url(string(input, field)?)?],
         Kind::NetworkFixed => vec![Action::NetworkRequest {
@@ -518,18 +522,18 @@ fn string<'a>(input: &'a Value, field: &str) -> Result<&'a str, Refusal> {
     })
 }
 
-fn path(input: &Value, field: &str, cwd: &Path) -> Result<PathBuf, Refusal> {
-    resolve(string(input, field)?, cwd)
+fn paths(input: &Value, field: &str, cwd: &Path) -> Result<Vec<PathBuf>, Refusal> {
+    lisa_paths(string(input, field)?, cwd)
 }
 
 /// A path that defaults to the working directory, as LISA's `ls` and `grep`
 /// do: the action then names exactly what the tool reads.
-fn optional_path(input: &Value, field: &str, cwd: &Path) -> Result<PathBuf, Refusal> {
+fn optional_paths(input: &Value, field: &str, cwd: &Path) -> Result<Vec<PathBuf>, Refusal> {
     match input.get(field) {
-        None | Some(Value::Null) => {
-            fold(cwd).map_err(|reason| refuse("invalid_tool_input", reason))
-        }
-        Some(_) => path(input, field, cwd),
+        None | Some(Value::Null) => Ok(vec![
+            canon(cwd).map_err(|reason| refuse("invalid_tool_input", reason))?,
+        ]),
+        Some(_) => paths(input, field, cwd),
     }
 }
 
@@ -546,35 +550,91 @@ fn reject_tilde(text: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Resolves a path from a tool input against the physical `cwd`
-/// (`hook::physical`: links before `..`), then folds the aliases. No
-/// textual `..` folding happens first: through a link, `a/link/..` is not
-/// `a`.
-fn resolve(text: &str, cwd: &Path) -> Result<PathBuf, Refusal> {
+/// `path` collapsed as Node's `path.resolve` collapses it: `.` dropped and
+/// `..` removing the component before it (never above `/`), with no link
+/// looked at.
+fn collapse(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => out = PathBuf::from("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => out.push(name),
+        }
+    }
+    out
+}
+
+/// The files a LISA file tool's path touches, as policy paths (v0.2.0
+/// blocker, #393 review).
+///
+/// LISA resolves the path textually, `path.resolve(cwd, p)`
+/// (`capabilities/local.ts`), so `..` is collapsed before any link is
+/// followed: `l/..` is the directory holding `l`, wherever `l` points.
+/// `cwd` is LISA's working directory as LISA gives it, not resolved. Then,
+/// as LISA's Warden judges a file mutation (`fileMutationTargets`,
+/// `classify.ts:288-307`), two files:
+/// - the directory entry: the real parent and the final name, the final
+///   component not followed, since LISA writes by temp file and `rename`
+///   and deletes by `unlink`, both on the entry;
+/// - when the entry is a link, what it leads to, since a read (and an
+///   edit's read) follows it. A link that leads nowhere is refused.
+///
+/// Each is folded onto `/workspace`; the same file twice is one.
+fn lisa_paths(text: &str, cwd: &Path) -> Result<Vec<PathBuf>, Refusal> {
+    let invalid = |reason: String| refuse("invalid_tool_input", reason);
     if text.is_empty() || text.contains('\0') {
-        return Err(refuse(
-            "invalid_tool_input",
-            "an empty path or one with NUL",
-        ));
+        return Err(invalid("an empty path or one with NUL".to_owned()));
     }
     reject_tilde(text)?;
     let raw = Path::new(text);
-    let joined = if raw.is_absolute() {
+    let written = collapse(&if raw.is_absolute() {
         raw.to_path_buf()
     } else {
         cwd.join(raw)
+    });
+    let entry = match (written.parent(), written.file_name()) {
+        (Some(parent), Some(name)) => physical(parent).map_err(invalid)?.join(name),
+        _ => physical(&written).map_err(invalid)?,
     };
-    canon(&joined).map_err(|reason| refuse("invalid_tool_input", reason))
+    let mut found = vec![entry.clone()];
+    if std::fs::symlink_metadata(&entry).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        match std::fs::canonicalize(&entry) {
+            Ok(target) => found.push(target),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(invalid(format!(
+                    "{} is a dangling symbolic link",
+                    entry.display()
+                )));
+            }
+            Err(error) => {
+                return Err(invalid(format!(
+                    "cannot resolve {}: {error}",
+                    entry.display()
+                )));
+            }
+        }
+    }
+    let mut folded = Vec::with_capacity(found.len());
+    for path in found {
+        let path = fold(&path).map_err(invalid)?;
+        if !folded.contains(&path) {
+            folded.push(path);
+        }
+    }
+    Ok(folded)
 }
 
 /// LISA's `apply_patch` (`src/tools/apply_patch.ts`): `{"patches": [{path,
 /// action, content?, edits?}]}`. Every patch is judged: `create` and
 /// `update` write their file, `delete` deletes it, so a multi-file patch is
-/// one action per file. A relative path is resolved against the working
-/// directory the way the other file tools' paths are; that resolution does
-/// not yet match LISA's textual `path.resolve` (links followed before `..`),
-/// a separate v0.2.0 blocker (T11 §4.6). An action LISA does not know (which
-/// it would skip) and anything not shaped like a patch are refused.
+/// one action per file, for each file its path touches ([`lisa_paths`]: the
+/// entry LISA renames or unlinks, and a link's target). An action LISA does
+/// not know (which it would skip) and anything not shaped like a patch are
+/// refused.
 fn apply_patch(patches: Option<&Value>, cwd: &Path) -> Result<Vec<Action>, Refusal> {
     let invalid = |message: String| refuse("invalid_tool_input", message);
     let patches = patches
@@ -583,25 +643,31 @@ fn apply_patch(patches: Option<&Value>, cwd: &Path) -> Result<Vec<Action>, Refus
     if patches.is_empty() {
         return Err(invalid("the patch names no file".to_owned()));
     }
-    patches
-        .iter()
-        .enumerate()
-        .map(|(index, patch)| {
-            let path = patch
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid(format!("patches[{index}].path must be a string")))?;
-            let path = resolve(path, cwd)?;
-            match patch.get("action").and_then(Value::as_str) {
-                Some("create" | "update") => Ok(Action::WriteFile { path }),
-                Some("delete") => Ok(Action::DeleteFile { path }),
-                other => Err(invalid(format!(
+    let mut actions = Vec::new();
+    for (index, patch) in patches.iter().enumerate() {
+        let path = patch
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid(format!("patches[{index}].path must be a string")))?;
+        let deletes = match patch.get("action").and_then(Value::as_str) {
+            Some("create" | "update") => false,
+            Some("delete") => true,
+            other => {
+                return Err(invalid(format!(
                     "patches[{index}].action {} is not create, update or delete",
                     other.map_or_else(|| "(missing)".to_owned(), |a| format!("{a:?}"))
-                ))),
+                )));
             }
-        })
-        .collect()
+        };
+        for path in lisa_paths(path, cwd)? {
+            actions.push(if deletes {
+                Action::DeleteFile { path }
+            } else {
+                Action::WriteFile { path }
+            });
+        }
+    }
+    Ok(actions)
 }
 
 /// `NetworkRequest{host, port}` from `scheme://host[:port]/…`.
@@ -1004,28 +1070,103 @@ mod tests {
         actions(tool, input, cwd).unwrap_err().0
     }
 
-    /// Adversarial (#132 review): `..` after a link is taken against the
-    /// link target's parent, so the policy sees where the write lands.
+    /// The v0.2.0 blocker from the #393 review: a LISA file tool's path is
+    /// what LISA touches. LISA collapses `..` textually (`path.resolve`)
+    /// before any link is followed, then renames or unlinks the entry and
+    /// reads through a final link; the gate judges the entry (real parent
+    /// and final name) and a final link's target, as LISA's Warden does.
+    /// The cases are `path-resolution.json`, which the compat check holds
+    /// against LISA's own `fileMutationTargets` at 016c44cf: the review's
+    /// `l/../..` (once judged a workspace write while LISA wrote outside), a
+    /// final link, a linked parent, `..` across a link, an outside link
+    /// into the workspace. Every file tool, `apply_patch`'s delete
+    /// included, names the same files.
     #[test]
-    fn dot_dot_through_a_link_is_resolved_physically() {
+    fn lisa_file_paths_touch_what_lisa_touches() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../integrations/lisa/conformance/upgrade/path-resolution.json"
+        ))
+        .unwrap();
+        let (_temp, root) = cwd();
+        let tree = &fixture["tree"];
+        for dir in tree["dirs"].as_array().unwrap() {
+            std::fs::create_dir_all(root.join(dir.as_str().unwrap())).unwrap();
+        }
+        for file in tree["files"].as_array().unwrap() {
+            std::fs::write(root.join(file.as_str().unwrap()), "x").unwrap();
+        }
+        for (link, target) in tree["links"].as_object().unwrap() {
+            std::os::unix::fs::symlink(root.join(target.as_str().unwrap()), root.join(link))
+                .unwrap();
+        }
+        let cwd = root.join(fixture["cwd"].as_str().unwrap());
+        let touched = |actions: &[Action], kind: &str| -> Vec<String> {
+            let mut found: Vec<String> = json_of(actions)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|action| {
+                    assert_eq!(action["kind"], kind, "{action}");
+                    let path = PathBuf::from(action["path"].as_str().unwrap());
+                    path.strip_prefix(&root).unwrap().display().to_string()
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        for (name, case) in fixture["cases"].as_object().unwrap() {
+            let path = case["path"]
+                .as_str()
+                .unwrap()
+                .replace("<root>", &root.display().to_string());
+            let expected: Vec<String> = case["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t.as_str().unwrap().to_owned())
+                .collect();
+            for (tool, input, kind) in [
+                ("write", json!({"path": path, "content": "x"}), "write_file"),
+                (
+                    "edit",
+                    json!({"path": path, "old_string": "a", "new_string": "b"}),
+                    "write_file",
+                ),
+                ("read", json!({"path": path}), "read_file"),
+                (
+                    "apply_patch",
+                    json!({"patches": [{"path": path, "action": "delete"}]}),
+                    "delete_file",
+                ),
+            ] {
+                let translated = actions(tool, &input, &cwd).unwrap();
+                assert_eq!(touched(&translated, kind), expected, "{name} via {tool}");
+            }
+        }
+    }
+
+    /// A final link that leads nowhere is refused: what a write through it
+    /// replaces is the link, but what a read would open cannot be named.
+    /// A working directory LISA reached through a link is LISA's own
+    /// spelling: `..` leaves it textually, as `path.resolve` does.
+    #[test]
+    fn dangling_links_are_refused_and_the_working_directory_is_lisas() {
         let (_temp, root) = cwd();
         std::fs::create_dir_all(root.join("elsewhere/sub")).unwrap();
-        std::fs::create_dir(root.join("work")).unwrap();
-        std::os::unix::fs::symlink(root.join("elsewhere/sub"), root.join("work/link")).unwrap();
-        let written = actions("write", &json!({"path": "link/../f"}), &root.join("work")).unwrap();
+        std::os::unix::fs::symlink(root.join("missing"), root.join("dangling")).unwrap();
         assert_eq!(
-            json_of(&written),
-            json!([{"kind": "write_file", "path": root.join("elsewhere/f")}])
+            refused("write", &json!({"path": "dangling", "content": "x"}), &root),
+            "invalid_tool_input"
         );
-        // The working directory itself reached through a link: `..` leaves
-        // the link's target, not the link's parent.
         std::os::unix::fs::symlink(root.join("elsewhere/sub"), root.join("alias")).unwrap();
-        let physical = crate::gate::hook::physical(&root.join("alias")).unwrap();
-        let read = actions("read", &json!({"path": "../x"}), &physical).unwrap();
+        let read = actions("read", &json!({"path": "../x"}), &root.join("alias")).unwrap();
         assert_eq!(
             json_of(&read),
-            json!([{"kind": "read_file", "path": root.join("elsewhere/x")}])
+            json!([{"kind": "read_file", "path": root.join("x")}])
         );
+        // A command still runs where the kernel resolves its directory.
+        let ran = actions("bash", &json!({"command": "ls"}), &root.join("alias")).unwrap();
+        assert_eq!(json_of(&ran)[0]["cwd"], json!(root.join("elsewhere/sub")));
     }
 
     #[test]

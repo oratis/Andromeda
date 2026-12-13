@@ -527,8 +527,15 @@ M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12
 
 现状（T11-7，[`tool-map.toml`](../../../integrations/lisa/tool-map.toml)、[`gate/translate.rs`](../../../crates/andromeda-cli/src/gate/translate.rs)）：每行给 `names`、`translate`（翻译器种类）、
 可选的 `field`/`host`/`port`/`program`、`warden`、`taint`、`hook`、`m1`；表编进 `andromeda` 二进制，`gate translate --tool T --input J --cwd C` 打印翻译结果。
-补充的实现规则：输入里的路径相对钩子的**物理** cwd 解析，逐个分量处理：已存在的分量先解析符号链接，之后的 `..` 取其真实父目录；尚不存在的分量按原文追加，其后的 `..` 只去掉它；
-悬空的符号链接拒绝；最后才折叠工作区别名（`hook::physical` 再 `hook::fold`），不做先于链接解析的词法 `..` 折叠，策略看到的是写入真正到达的路径（T11-7 评审后修正）。路径超过 4096 字节拒绝；以 `~` 开头的路径拒绝；
+补充的实现规则：
+- **LISA 文件工具的路径**（`read`、`write`、`edit`、`ls`/`grep` 的 `path`、`apply_patch` 的每个 patch、`transcribe`；#393 评审后的 v0.2.0 阻断修复，协调方 2026-12-13）按 LISA 自己的方式解析：
+  相对 LISA 给的工作目录（`CLAUDE_PROJECT_DIR`，即会话的 cwd，**不**先物理解析）拼接后**按文字合并** `..`，与 `path.resolve`（`capabilities/local.ts`）一致，`l/..` 就是 `l` 所在的目录，不管 `l` 指向哪里。
+  然后像 LISA 的 Warden（`fileMutationTargets`，`classify.ts:288-307`）一样判定两个文件：**目录项**（真实的父目录加最后一级名字，最后一级不跟随：LISA 用临时文件加 `rename` 写、用 `unlink` 删，都作用在目录项上），
+  以及目录项是符号链接时它**指向的文件**（读会跟随它）。两者各成一个动作，再折叠工作区别名。最后一级是悬空链接时拒绝。
+  此前的规则先跟随链接再处理 `..`（T11-7 评审后为内核解析的路径定的），对 LISA 的 Node 工具是错的：`l -> /workspace/app/x/y/z` 时，`l/../../../var/lib/andromeda/lisa/mcp.json` 被判定为工作区内的写，LISA 实际写到工作区外。
+  [`path-resolution.json`](../../../integrations/lisa/conformance/upgrade/path-resolution.json) 的用例（`..` 跨过链接、最后一级是链接、父目录是链接、工作区外指回工作区的链接……）由升级检查对照 LISA 016c44cf 的 `fileMutationTargets` 核对，gate 的测试翻译同一组用例。
+- **内核解析的路径**（`bash` 与执行类工具的 cwd、`andromeda_exec` 的 `cwd`）照旧按 `hook::physical`：逐个分量，已存在的分量先解析符号链接，之后的 `..` 取其真实父目录；尚不存在的分量按原文追加；悬空的符号链接拒绝；最后折叠工作区别名。
+路径超过 4096 字节拒绝；以 `~` 开头的路径拒绝；
 路径字段不是字符串、URL 不是 http(s)、补丁不是 `{path, action}` 的列表等一律本地拒绝（`invalid_tool_input`），不做猜测；`bash` 的超时只读输入的 `timeout_ms`（LISA 的 schema 是 `command`、`timeout_ms`，升级检查核对；LISA 不读的 `timeout` 不算，#393 评审）；
 `apply_patch` 读 LISA 自己的输入 `{"patches": [{path, action, content?, edits?}]}`（`src/tools/apply_patch.ts`），每个 patch 一个动作：`create`、`update` → `WriteFile`，`delete` → `DeleteFile`，相对路径与其他文件工具一样按工作目录解析（这种解析先跟随链接再处理 `..`，与 LISA 按文字的 `path.resolve` 不同，是另一项 v0.2.0 阻断，见下）；
 缺 `patches`、空列表、某项没有字符串 `path`、`action` 不是这三个之一（LISA 会跳过）都拒绝。此前 gate 读的是 `input.patch` 里的 `*** Add File:` 文本格式，LISA 从不发它，于是每次真实的 `apply_patch` 都被拒绝（失败关闭，但 LISA 的主要编辑工具用不了；协调方 2026-12-13 列为 v0.2.0 阻断项）。
