@@ -7300,3 +7300,43 @@ async fn an_old_call_missing_from_a_rewritten_log_is_unknown() {
     assert!(!k.dirs.is_corrupt(id));
     k.stop().await;
 }
+
+/// #398 review: `GET ?calls=n` past the window reads the log as the cold
+/// path does (`find_newest`), so a log cut to a valid prefix (here before
+/// its newest call records) is corrupt there too: set aside, never a
+/// shorter list of calls.
+#[tokio::test]
+async fn get_past_the_window_refuses_a_log_cut_to_a_prefix() {
+    use andromeda_runtime::sessions::RECENT_CALLS;
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    fill(&k, id, RECENT_CALLS + 20).await;
+    let log = k.dirs.open_dir(id).join("events.jsonl");
+    let text = fs_read(&log);
+    let last_call = text
+        .split_inclusive('\n')
+        .scan(0, |at, line| {
+            let start = *at;
+            *at += line.len();
+            Some((start, line))
+        })
+        .filter(|(_, line)| line.contains(r#""type":"call""#))
+        .map(|(start, _)| start)
+        .last()
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&log)
+        .unwrap()
+        .set_len(last_call as u64)
+        .unwrap();
+    let read = k.svc.get(Principal::Operator, id, 200).await;
+    assert!(matches!(read, Err(SessionError::NotFound(_))), "{read:?}");
+    assert!(k.dirs.is_corrupt(id));
+    assert_eq!(
+        k.svc.get(Principal::Operator, id, 5).await.unwrap(),
+        SessionView::Corrupt { id }
+    );
+    k.stop().await;
+}

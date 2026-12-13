@@ -693,6 +693,7 @@ pub enum SessionError {
   `at_the_uses_budget_an_old_call_is_found_and_a_stranger_stays_unknown`（`uses = 20000`：2 万次以前的调用查得到、得到原判定、结果收下；新 ID 与过滤器误报的 ID 都 `CallNotFound`），
   `tests/sessions.rs` 的 `the_older_filter_never_misses_a_call_at_the_uses_budget`（2 万个挤出的调用一个不漏，10 万个陌生 ID 误报低于 0.2%，再多 1 000 次大小不变，检查点原样读回）、
   #367、#398 评审：`a_log_cut_between_an_old_call_and_its_execution_is_corrupt`（截到 `call` 与 `executed` 之间，执行器不能再开始一次，日志被搁置）、
+  `get_past_the_window_refuses_a_log_cut_to_a_prefix`（`?calls=200` 读到截短的日志时搁置，不答一个更短的列表）、
   `an_old_call_missing_from_a_rewritten_log_is_unknown`（改写成另一个调用并重算链：答 `CallNotFound`，不判定、不执行）、
   `the_cold_path_reads_closed_sessions`（关闭的会话上：窗口外调用的结果收一次、执行器查得到、从未有过的调用 `NotFound`；关闭检查点以前被改的日志在冷路径读到时搁置）。
 - **已有结果的调用不再判定**：同一 `call` 已有 outcome（例如先 `Ask`、harness 照样执行并上报了 `authorized = false`），再次 authorize 返回 409，不会再发确认请求、也不会变成放行。
