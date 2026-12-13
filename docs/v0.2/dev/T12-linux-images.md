@@ -176,21 +176,13 @@ RUN --mount=type=bind,source=images/linux/scripts/fetch-node.sh,target=/tmp/fetc
     sh /tmp/fetch-node.sh "${NODE_VERSION}" "${TARGETARCH}" \
       "${NODE_SHA256_AMD64}" "${NODE_SHA256_ARM64}" /opt/node   # 内含 node --version 校验
 
-FROM node AS lisa-build                     # T11 §4.2.1 的构建阶段；G-E1 检查的内容由 T11-2 提供
-ARG LISA_REPO LISA_TAG LISA_COMMIT
-RUN git clone --depth 1 --branch "${LISA_TAG}" "${LISA_REPO}" /src/lisa \
- && test "$(git -C /src/lisa rev-parse HEAD)" = "${LISA_COMMIT}" \
- && cd /src/lisa && export PATH=/opt/node/bin:$PATH \
- && npm ci --no-audit --no-fund && npm run build \
- && git -C /src/lisa diff --exit-code       # 构建不得改动受跟踪的源码（G-E1）
-
-FROM node AS lisa                           # 运行阶段：只装生产依赖，不执行安装脚本
-COPY --from=lisa-build /src/lisa/package.json /src/lisa/package-lock.json /opt/lisa/
-RUN cd /opt/lisa && PATH=/opt/node/bin:$PATH \
-      npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund
-COPY --from=lisa-build /src/lisa/dist /opt/lisa/dist
-COPY --from=lisa-build /src/lisa/contracts /opt/lisa/contracts
-COPY --from=lisa-build /src/lisa/src/web/assets /opt/lisa/src/web/assets   # dist/web/assets 是指向这里的符号链接
+FROM node AS lisa                           # T11 §4.2.1：装 npm 发布包，不从源码构建
+WORKDIR /opt/lisa
+COPY integrations/lisa/runtime/package.json integrations/lisa/runtime/package-lock.json ./
+COPY images/linux/lisa-prune.txt /tmp/lisa-prune.txt
+RUN npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund --cache /tmp/npm-cache \
+ && …按 lisa-prune.txt 删除… \
+ && …从 npm 的内容寻址缓存按锁文件的 integrity 取出发布 tarball，放到 /pristine/lisa.tgz…   # 留在本阶段，供 verify-lisa.py
 
 FROM debian-base AS os-cli
 RUN --mount=type=bind,source=images/linux/packages/cli.txt,target=/tmp/cli.txt \
@@ -218,10 +210,10 @@ RUN groupadd --system --gid "${UID_ANDROMEDA}" andromeda \
 # 两个挂载点在镜像里是空目录：镜像不向状态卷写任何东西（00 §3.3）
 ARG LISA_VERSION                            # 在 apt 层之后声明，LISA 升级不连带 apt 层失效
 COPY --from=node /opt/node /usr/lib/andromeda/node
-COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa/${LISA_VERSION}
+COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa
 COPY --chmod=0755 images/linux/config/lisa.sh /usr/bin/lisa
-RUN test "$(cd /usr/lib/andromeda/lisa/"$LISA_VERSION" && /usr/lib/andromeda/node/bin/node -p 'require("./package.json").version')" = "$LISA_VERSION" \
- && ln -s "${LISA_VERSION}" /usr/lib/andromeda/lisa/current \
+RUN test "$(/usr/lib/andromeda/node/bin/node -p 'require("/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/package.json").version')" = "$LISA_VERSION" \
+ && python3 /tmp/verify-lisa.py /usr/lib/andromeda/lisa …/package-lock.json /tmp/pristine/lisa.tgz /tmp/lisa-prune.txt \   # G-E1
  && ln -s /usr/lib/andromeda/node/bin/node /usr/bin/node \
  && ln -s /usr/lib/andromeda/node/bin/npm  /usr/bin/npm \
  && ln -s /usr/lib/andromeda/node/bin/npx  /usr/bin/npx
@@ -291,14 +283,18 @@ FROM debian-base AS measure-base
 FROM measure-base AS measure-lisa
 USER lisa
 ENV HOME=/var/lib/lisa LISA_HOME=/var/lib/lisa NODE_ENV=production
-ENTRYPOINT ["/usr/lib/andromeda/node/bin/node", "--max-old-space-size=256", "/usr/lib/andromeda/lisa/current/dist/cli.js"]
+ENTRYPOINT ["/usr/lib/andromeda/node/bin/node", "--max-old-space-size=256", "/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/dist/cli.js"]
 CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]   # 与 T11 §4.2.2 的参数一致
 ```
 
-**现状（T11-2 之后，尚无工作项）**：[`integrations/lisa/runtime/`](../../../integrations/lisa/runtime/package.json) 有了固定 LISA 及其依赖的锁文件（T11 §4.2.1），但上面的草图与 Containerfile 仍从源码构建 LISA、按 LISA 自己的锁文件装依赖，装在 `lisa/<版本>`；
-`launch.rs` 期望的是 `lisa/node_modules/@oratis/lisa`（把 `runtime/` `npm ci` 到 `/usr/lib/andromeda/lisa`）。改为安装 `runtime/`、`lisa-prune.txt` 与裁剪后的验证还没有对应的 T12 工作项。
+**现状（T11-2 之后，协调方 2026-12-13 指派给 Track B）**：镜像改为安装 [`integrations/lisa/runtime/`](../../../integrations/lisa/runtime/package.json)：`lisa` 阶段对它 `npm ci --omit=dev --omit=optional --ignore-scripts`，装到 `/usr/lib/andromeda/lisa`，LISA 在 `node_modules/@oratis/lisa`，正是 `launch.rs` 的 `lisa_package` 读的位置（此前的 `lisa/<版本>` 布局让启动第 13 步的预检 P1 读不到 `package.json`，`lisa` 从未启动，#391 的 footprint 因此缺 `harness` 组）。
+不再从源码构建，`lisa-build` 阶段与它的 `git` 依赖去掉；`LISA_REPO`、`LISA_COMMIT` 只作记录。
+- **裁剪**：[`lisa-prune.txt`](../../../images/linux/lisa-prune.txt) 删除 `packaging/`（macOS 专用的 Swift 源码，`dist/` 不加载）和 Web 房间的六首背景音乐（约 20 MiB，`manifest.json` 与 `CREDITS.md` 保留）。`dist/sandbox/macos.js` 被 `sandbox.js` 等静态导入，不能删。删除后 Web 界面是否正常由 T11-1 确认。
+- **校验**（G-E1，`os-cli` 层）：[`verify-lisa.py`](../../../images/linux/scripts/verify-lisa.py) 核对三件事：装出的包正好是锁文件里非开发、非可选的各项（路径与版本，不多不少）；发布 tarball 的 sha512 等于锁文件对 `@oratis/lisa` 的 integrity（从 npm 的内容寻址缓存取出，不再下载）；LISA 包与 tarball 逐文件一致，只少裁剪清单所列，清单每一行都必须匹配到东西。锁文件用仓库里的那份（bind 挂载），不读装进镜像的副本。之后加载一次 LISA（`dist/cli.js --version` 必须等于 `LISA_VERSION`），裁剪删坏了 LISA 时构建失败。
+- **回归检查**（`tests/ci/test_linux_image.py` 的 `LisaInstallTests`）：从 `launch.rs` 的 `lisa_package` 读出路径，断言 Containerfile、`/usr/bin/lisa` 与启动测试都用 `/usr/lib/andromeda/` 加这个路径，哪里都不再有 `lisa/current`；`lisa` 阶段只有 `npm ci`，带 `--omit=dev --omit=optional --ignore-scripts`，不用 `git`。
+- 本地按镜像的命令装过一遍（2026-12-13，Node 26 / npm 11，只下载锁文件固定的 tarball）：锁文件没被改写，`verify-lisa.py` 通过，裁剪后 `dist/cli.js --version` 输出 `0.34.0`，LISA 包从约 86 MiB 降到 66 MiB。
 
-**现状（T12-2）**：[`Containerfile`](../../../images/linux/Containerfile) 已有 `debian-base`、`rust-builder`、`node`、`lisa-build`、`lisa`、
+**现状（T12-2）**：[`Containerfile`](../../../images/linux/Containerfile) 已有 `debian-base`、`rust-builder`、`node`、`lisa`（#413 起不再有 `lisa-build`）、
 `measure-base`、`measure-lisa`、`os-cli`、`payload-cli`、`cli`。与上面草图的出入：
 
 - 不写 `# syntax=` 指令：它会让 BuildKit 拉取一个未按 digest 固定的前端镜像；所用的 `RUN --mount`、`COPY --chmod` 内置前端都支持。
@@ -315,7 +311,7 @@ CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]   #
 
 ```sh
 #!/bin/sh
-exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.js "$@"
+exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/node_modules/@oratis/lisa/dist/cli.js "$@"
 ```
 
 ### 4.3 `cli` 软件包清单
@@ -359,7 +355,7 @@ exec /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/current/dist/cli.j
 | `/usr/lib/andromeda/defaults/lisa-plugin/**` | 同上 | `integrations/lisa/plugin/`（T11 §4.1） |
 | `/usr/lib/andromeda/defaults/lisa-plugin/system-skills/andromeda-*/**` | 同上 | `integrations/lisa/skills/`（T11 §4.4.5）。二进制按同一份文件把它们写进 `LISA_HOME`（P3），漂移扫描（T08-13）只把这里有的 `skills/andromeda-*` 算作出厂内容；少了它，扫描会删掉 P3 刚写的系统技能。只收 `andromeda-*` 目录，别的名字中止暂存 |
 | `/usr/lib/andromeda/lisa-shim/bin/{bwrap,git,gh,npm,npx,pnpm,yarn}` | 0755 | 按 T11 §4.8.1 生成：`#!/bin/sh` + `exec /usr/bin/andromeda lisa-shim <名> -- "$@"` |
-| `/usr/lib/andromeda/node/`、`/usr/lib/andromeda/lisa/<版本>/`、`lisa/current` | 目录 0755，文件保持上游模式 | §4.2 |
+| `/usr/lib/andromeda/node/`、`/usr/lib/andromeda/lisa/`（`runtime/` 的 `npm ci` 结果，LISA 在 `node_modules/@oratis/lisa`） | 目录 0755，文件保持上游模式 | §4.2 |
 | `/usr/lib/andromeda/image.json` | 0644 | §4.6 |
 | `/usr/lib/andromeda/footprint/budgets.toml` | 0644 | `tests/footprint/budgets.toml` 原样复制（F06 §3.10） |
 | `/etc/andromeda/andromedad.toml` | 0644 | `config/andromedad.<profile>.toml`；T04 要求属主 root 且组与其他用户不可写 |
@@ -446,7 +442,7 @@ docker exec -it andromeda andromeda setup
 
 Kubernetes 的要点：`terminationGracePeriodSeconds: 45`；`runAsUser: 0`（`andromeda-init` 必须是 root）；
 **不要设 `fsGroup`**（它会递归改写状态卷的属主，破坏 `kernel/` 的 0700）；`readOnlyRootFilesystem: false`（§4.12 的 apt 包在启动时装进根文件系统）；
-`allowPrivilegeEscalation: false` 可以用（no_new_privs 不妨碍 root 向下降权，与 T06 是否冲突待核实）；存活探针 `exec: ["/usr/bin/andromeda", "--quiet", "whoami"]`；镜像按 digest 引用。
+`allowPrivilegeEscalation: false` 可以用（no_new_privs 不妨碍 root 向下降权，与 T06 是否冲突待核实），但设了它时 `kubectl exec` 进来的进程也带 `no_new_privs`，从那里来的批准一律被来源检查拒绝（F04 §6.2.2 第 4 条 (a)）；存活探针 `exec: ["/usr/bin/andromeda", "--quiet", "whoami"]`；镜像按 digest 引用。
 
 ### 4.7 多架构构建
 
@@ -946,7 +942,7 @@ GPL 类组件的源码提供（§9 问题 5，已决定；以下做法是设计�
 | 情况 | 行为 |
 |---|---|
 | Node 校验和不符 | `fetch-node.sh` 失败，构建中止，打印期望值与实际值 |
-| LISA 的 tag 与 commit 不符、构建改动了源码、运行阶段锁文件 integrity 不符 | `lisa-build` 或 `lisa` 阶段失败（G-E1） |
+| 某个 tarball 的 integrity 与 `runtime/package-lock.json` 不符；装出的树与锁文件不一致；LISA 包与发布 tarball 除 `lisa-prune.txt` 所列外有任何不同；裁剪清单有一行什么也没匹配到 | `lisa` 阶段（`npm ci`）或 `os-cli` 层（`verify-lisa.py`）失败（G-E1） |
 | 固定的 Debian digest 被上游删除 | 构建中止于 `FROM`；`check-pin-freshness.sh` 应在此之前报 UNRESOLVABLE。恢复同 supply-chain.md：等刷新 PR，或手工换成脚本打印的引用 |
 | 快照服务不可用或限流 | `apt-get update` 重试三次后失败。不自动退回滚动源，避免同一提交产出不同内容（§9 问题 4） |
 | `andromedad --check` 在构建时失败 | 构建中止：部署配置写错了 |
@@ -1043,7 +1039,7 @@ v0.2.0 的 `andromedad` 本身也默认不开它（协调方决定，2026-12-06�
 | 测试 | 内容 |
 |---|---|
 | `test-layer-budget.sh static` | §4.8 |
-| G-E1 | `lisa-build` 阶段内执行（检查内容由 T11-2 维护） |
+| G-E1 | `lisa` 阶段的 `npm ci`（逐个 tarball 按锁文件的 sha512 校验）与 `os-cli` 层的 [`verify-lisa.py`](../../../images/linux/scripts/verify-lisa.py)（树等于锁文件；发布 tarball 是锁定的那个；LISA 包与它逐文件一致，只少 [`lisa-prune.txt`](../../../images/linux/lisa-prune.txt) 所列）；测试 `tests/ci/test_verify_lisa.py` |
 | `andromedad --check` | 在构建中执行 |
 | 单元文件测试 | `crates/andromeda-daemon/tests/unit_file.rs`（§4.10） |
 | shellcheck | `images/linux/**/*.sh`、`vm/rootfs/usr/libexec/andromeda/*`、生成器脚本 |
@@ -1062,7 +1058,7 @@ v0.2.0 的 `andromedad` 本身也默认不开它（协调方决定，2026-12-06�
 | 5 | 两卷场景：`$ANDROMEDA_HOME/workspace` 是指向 `/workspace` 的符号链接；另跑一次单卷场景：`/workspace` 是符号链接 |
 | 6 | G-F1：`dpkg-query -W -f '${Package}\n'` 与 `tests/images/display-packages.deny` 无交集 |
 | 7 | 无状态：同一镜像、全新的卷再起一个容器，首次初始化成功；助手的启动自检结束后，`docker diff` 的改动只落在 `/run`、`/tmp` 与两个卷 |
-| 8 | setuid 白名单；镜像内密钥特征扫描为空；`/usr/lib/andromeda/lisa/current/package.json` 的版本等于 lock |
+| 8 | setuid 白名单；镜像内密钥特征扫描为空；`/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/package.json` 的版本等于 lock |
 | 9 | `docker restart` 后当前代际不变；`andromeda audit verify`（M2 起）通过 |
 | 10 | `docker stop` 在 45 秒内结束，退出码 0，审计里有 `daemon.stopping`。第 5 步已由 T04-7 落地，所以要求 0。`DAEMON` 等待期间 `andromedad` 从没运行，`andromeda-init` 以 128 + TERM 即 143 退出（T04 §4.11），那时要求 143、把退出码 0 记为 pending（`STOP_EXIT`） |
 | 11 | （M2）`packages.toml` 含一个 `[[apt]]` 包：重启容器后已安装；换成 `BUILD_ID` 不同的镜像、挂同一组卷再启动后仍已安装 |
@@ -1142,7 +1138,7 @@ ANDROMEDA_VM_E2E_OK
 
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
 |---|---|---|---|---|
-| T12-1 | `measure-lisa` 目标：`debian-base`、`node`、`lisa-build`、`lisa` 与最小 `os-cli`；`read-lock.py`；供 T17 足迹脚本使用 | T11 的 `lisa.lock.toml` | M0 | 2 人日 |
+| T12-1 | `measure-lisa` 目标：`debian-base`、`node`、`lisa`（#413 前还有 `lisa-build`）与最小 `os-cli`；`read-lock.py`；供 T17 足迹脚本使用 | T11 的 `lisa.lock.toml` | M0 | 2 人日 |
 | T12-2 | `images/linux` 骨架、`build.sh`、`.dockerignore`；`rust-builder`、`payload-cli`、`cli` 目标；`apt-sources.sh`、`fetch-node.sh` | T04-1、T06 的二进制、T18 | M1 | 3 人日 |
 | T12-3 | `cli.txt`、账户、目录、只读文件布局、垫片、`stage-andromeda.sh`、`image.json`、标签、入口、健康检查 | T12-2、T11 | M1 | 2.5 人日 |
 | T12-4 | 多架构：原生 runner 构建、按 digest 推送、合并清单；缓存配置 | T12-2、T17-5 | M1 | 2 人日 |

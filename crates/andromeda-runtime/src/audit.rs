@@ -1264,6 +1264,7 @@ impl AuditLog {
                 ts: now,
             }),
         )?;
+        crash_point!(P1);
         for path in &chosen {
             fs::remove_file(path).map_err(io(path))?;
             sync_dir(&self.dir)?;

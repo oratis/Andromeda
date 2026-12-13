@@ -11,9 +11,9 @@ pub mod store;
 pub mod wire;
 
 pub use ports::{
-    ApprovalPort, ApprovalRequest, ContextSnapshot, EnvelopeIssuer, GrantLending, IssueError,
-    IssueRequest, Issued, KernelContext, NoSecrets, ParentUsage, PortFuture, Ports, Requested,
-    SecretScan,
+    ApprovalPort, ApprovalRequest, CallDetails, ContextSnapshot, EnvelopeIssuer, GrantLending,
+    IssueError, IssueRequest, Issued, KernelContext, NoSecrets, ParentUsage, PortFuture, Ports,
+    Requested, SecretScan,
 };
 pub use record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
@@ -21,12 +21,13 @@ pub use record::{
 };
 pub use service::{
     AuthorizedCall, ChangeJudgement, CloseAck, CreateSession, Created, EXEC_OUTCOME_GRACE_SECONDS,
-    ExecLookup, FullView, MaintainFailure, MaintainReport, ModelCallGrant, OutcomeAck,
-    OutcomeReport, RecentCallView, SessionConfig, SessionError, SessionService, SessionView,
-    StoreError, TaintAck, TaintInput, TaintView, request_digest,
+    ExecLookup, FullView, GRANTS_CHANGED, MaintainFailure, MaintainReport, ModelCallGrant,
+    OutcomeAck, OutcomeReport, RecentCallView, SessionConfig, SessionError, SessionService,
+    SessionView, StoreError, TaintAck, TaintInput, TaintView, request_digest,
 };
 pub use state::{
-    CallEntry, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState, merge_taint, with_dropped,
+    CallEntry, CallTrail, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState, merge_taint,
+    with_dropped,
 };
 pub use store::{
     ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, RefLink, SessionCache, SessionDirs,
