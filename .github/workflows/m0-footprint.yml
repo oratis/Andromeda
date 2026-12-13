@@ -8,12 +8,16 @@ on:
         default: true
   pull_request:
     paths:
+      # Everything the measured cli image is built from (#391 review): the
+      # daemon and CLI crates, the lockfile, LISA's runtime and plugin.
       - '.github/workflows/m0-footprint.yml'
       - 'images/linux/**'
-      - 'integrations/lisa/lisa.lock.toml'
+      - 'integrations/lisa/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'tests/footprint/**'
       - 'tests/tools/**'
-      - 'crates/andromeda-env/src/footprint.rs'
 permissions:
   contents: read
 concurrency:

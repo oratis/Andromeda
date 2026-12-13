@@ -1,7 +1,9 @@
 """tests/footprint/measure-daemon.py: what makes its idle run a gate on the
 kernel that ships. The run itself needs root and a native Linux Docker host
 (the m0-footprint workflow); these check its judgements."""
+import contextlib
 import importlib.util
+import io
 import sys
 import tomllib
 import unittest
@@ -80,6 +82,53 @@ class BudgetTests(unittest.TestCase):
         observed["cpu_percent_of_one_core"] = IDLE["cpu_percent_of_one_core"] + 0.1
         self.assertEqual(measure_daemon.exceeded_budgets(observed, IDLE),
                          ["working_set_bytes", "cpu_percent_of_one_core", "harness PSS"])
+
+
+class WindowTests(unittest.TestCase):
+    """#391 review: the window measures LISA serving, the same processes
+    throughout, and the uploaded report never holds LISA's web token."""
+
+    PS = ("    1     0 /usr/bin/andromeda-init\n"
+          "    8     0 /usr/bin/andromeda-sandbox spawner --config /etc/andromeda/andromedad.toml\n"
+          "   24   950 /usr/bin/andromedad --config /etc/andromeda/andromedad.toml\n"
+          "   40   951 /usr/lib/andromeda/node/bin/node --max-old-space-size=256 "
+          "/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/dist/cli.js serve --web --host 127.0.0.1\n")
+
+    def test_one_andromedad_and_one_lisa_server(self):
+        self.assertEqual(measure_daemon.watched(self.PS, "950", "951"), {"andromedad": "24", "lisa": "40"})
+        # Not LISA's server: a hand-run /usr/bin/lisa, or one as another account.
+        hand = self.PS + "   77   951 /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/node_modules/@oratis/lisa/dist/cli.js chat\n"
+        self.assertEqual(measure_daemon.watched(hand, "950", "951")["lisa"], "40")
+        for broken in (self.PS.replace("   951 ", "  1000 "),              # LISA as the wrong account
+                       self.PS + self.PS.splitlines()[3] + "\n",            # two LISA servers
+                       "\n".join(self.PS.splitlines()[:3])):                # no LISA
+            with self.assertRaises(RuntimeError):
+                measure_daemon.watched(broken, "950", "951")
+
+    def test_the_token_is_read_and_kept_out_of_the_report(self):
+        token = measure_daemon.token_from_environ(b"HOME=/x\0LISA_WEB_TOKEN=s3cret-token\0PATH=/bin\0")
+        self.assertEqual(token, "s3cret-token")
+        self.assertIsNone(measure_daemon.token_from_environ(b"HOME=/x\0"))
+        clean = {"idle": {"samples": 1}, "doctor": "posture ok"}
+        self.assertEqual(measure_daemon.leaked(clean, [token, None]), [])
+        dirty = dict(clean, service_logs=f"LISA_WEB_TOKEN={token}")
+        self.assertEqual(measure_daemon.leaked(dirty, [token]), [token])
+
+    def test_main_withholds_a_report_that_holds_the_token(self):
+        def fake_measure(args, report, secrets):
+            secrets.append("s3cret-token")
+            report["service_logs"] = "… s3cret-token …"
+        argv = ["measure-daemon.py", "--image", "i", "--sampler", "s", "--commit", "c"]
+        out = io.StringIO()
+        with mock.patch.object(measure_daemon, "measure", fake_measure), \
+                mock.patch.object(measure_daemon.sys, "argv", argv), \
+                mock.patch.object(measure_daemon.sys, "platform", "linux"), \
+                mock.patch.object(measure_daemon.os, "geteuid", return_value=0), \
+                contextlib.redirect_stdout(out):
+            status = measure_daemon.main()
+        self.assertEqual(status, 1)
+        self.assertNotIn("s3cret-token", out.getvalue())
+        self.assertIn("withheld", out.getvalue())
 
 
 if __name__ == "__main__":

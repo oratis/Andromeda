@@ -390,7 +390,7 @@ p99_ms = 5                              # 逐次授权判定，判法见 T03 §4
 [[calibration]]                         # M0 起追加：date、run_url、arch、profile、各项观测值
 ```
 
-`[authorize]` 不按单次运行判：T03 §4.12 写明这个数随卷而变（写者轮流同步约 33 个脏日志，`Batched` 的 p99 取决于磁盘），以 `m0-footprint.yml` 的 bench 作业（T03-13，`repeats = 5`）在同一 2 CPU / 6 GiB 约束下 5 次托管运行的中位数为准。T17 不另定方法，数值与判法以 T03 §4.12 为准（Track A，#377 review）。
+`[authorize]` 不按单次运行判：T03 §4.12（#377 起；在 #377 合并前，本段引用的文字只在那个 PR 里）写明这个数随卷而变（写者轮流同步约 33 个脏日志，`Batched` 的 p99 取决于磁盘），以 `m0-footprint.yml` 的 bench 作业（T03-13，`repeats = 5`）在同一 2 CPU / 6 GiB 约束下 5 次托管运行的中位数为准。T17 不另定方法，数值与判法以 T03 §4.12 为准（Track A，#377 review）。
 
 **失败输出**（示例格式，数字是示意）：
 
@@ -405,7 +405,11 @@ ANDROMEDA_FOOTPRINT_FAILED phase=idle profile=cli form=container arch=amd64 cali
 
 现状（2026-12-13，发布阻塞项）：M0 的 `m0-footprint.yml` 里测控制面的那一步原先把发布版 `andromedad` 不带 `--config` 放进 `measure-lisa` 镜像里跑，跑的是 v0.1 的任务接口，不是发布的 v2 内核（Track A 在 T03-17 发现）。
 现在 [`measure-daemon.py`](../../../tests/footprint/measure-daemon.py) 构建并启动 cli 镜像本身：`andromeda-init` 启动特权助手、`andromedad`（用镜像的 `/etc/andromeda/andromedad.toml`）与 LISA，全新的卷、同样的 cgroup 限额，等 `andromeda --quiet whoami` 经控制 socket 应答，核对只有一个 `andromedad`、以内核账户、在那份部署文件上运行（v0.1 的参数被拒，`tests/ci/test_footprint_daemon.py` 有测试），再采样空闲窗口：每次采样都要有 `base`、`kernel`、`harness` 三组，结果按 `[idle.cli]` 判定（工作集、CPU、各组 PSS，内核不超过 50 MiB）。
-负载下的稳态（会话的最近调用窗口填满）等 T03-17 定义后加上；校准记录取这个 PR 的首轮运行。G-A1（`acceptance.yml` 的 `footprint`）仍按上面的步骤由 T17-8 接上。
+窗口之前还要等 LISA 的就绪探针（容器里 `GET 127.0.0.1:5757/healthz` 答 `{"ok":true}`，至多 120 秒），窗口前后 `andromedad` 与 `lisa serve` 的 PID 必须不变（`andromeda-init` 或 supervisor 的重启 `RestartCount` 看不到），`docker run` 带 `--no-healthcheck`（镜像的 HEALTHCHECK 会在被测 cgroup 里跑 `andromeda whoami`）。上传的报告里不得有 LISA 的 Web 令牌（失败时附的日志与 `doctor` 输出也算），否则只留报告头并写明已扣下（#391 review）。
+- **与上面步骤的出入**：第 2 步（录入假 key、经模拟上游跑一轮对话）不做。空闲足迹不需要 key：没有 key 也没有路由时 LISA 照常启动（Track C 核对过启动第 13 步），窗口里没有对话。对话后的峰值（`chat_sampled_peak_bytes` 一类）仍只有 M0 的 `measure-lisa` 有，T17-8 接 G-A1 时用 `lisa_turn`（#414）补上。
+- **校准**（`budgets.toml` 的 `profile = "cli"` 两条，报告在 `tests/footprint/calibration/2026-12-13-hosted-*-cli.json`，运行 49120655028）：内核 14.6–17.3 MiB、harness 127.5–129.4 MiB、base 6.3–7.7 MiB、工作集约 81 MiB、CPU 0.16–0.38%。`[idle.cli]` 仍是 02 §10 的目标值（内核 50 MiB 是 T03-17 的发布阻塞项），不按读数加余量收紧；是否另加一层按读数收紧的预算由协调方定。
+- 负载下的稳态（会话的最近调用窗口填满）等 T03-17 定义后加上。G-A1（`acceptance.yml` 的 `footprint`）仍按上面的步骤由 T17-8 接上。
+- 本 PR 依赖 #413（镜像把 LISA 装在 `andromedad` 读的位置；之前预检 P1 找不到 LISA，`harness` 组为空）。
 
 ### 4.6 对抗测试与提示注入用例集
 
