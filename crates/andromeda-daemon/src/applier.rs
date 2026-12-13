@@ -24,8 +24,10 @@
 //! - before steps 13 and 14 have parts to reload ([`PartsCell`] empty):
 //!   [`COMPONENTS_NOT_READY`], the change still `approved`.
 //!
-//! **Not yet:** a change that touches `packages.toml` answers
-//! [`APPLY_NOT_WIRED`] and stays `approved`: T08-10's package step in
+//! **Not yet:** a change that touches `packages.toml` is refused before it
+//! moves ([`Applier::unwired_part`]: 503 `apply_unavailable`,
+//! `details.part: "packages"`), and stays `approved`, untouched; the check
+//! in `run` is a second line. T08-10's package step in
 //! `andromedad` (a [`PackageStep`] over `ExecRunner`, and the apt packages
 //! each generation owns) is a later PR. Without it the step could not run,
 //! and a rollback could not undo what a package step installed.
@@ -35,6 +37,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use andromeda_core::{Paths, Principal};
 use andromeda_harness::apply::{self, Applied, ApplyLayout, Groups, NoPackages, PackageStep};
+use andromeda_harness::change::Proposal;
 use andromeda_harness::store::{Domain, GenerationStore};
 use andromeda_runtime::sessions::PortFuture;
 use andromeda_runtime::{AuditEvent, AuditLog, Durability};
@@ -103,7 +106,7 @@ impl KernelApplier {
                  and 14): apply it again once the kernel serves",
             ));
         };
-        if touches_packages(change) {
+        if touches_packages(change.proposal()) {
             return Err(failure(
                 APPLY_NOT_WIRED,
                 "a change to packages.toml cannot be applied yet: the package step in \
@@ -187,6 +190,13 @@ impl KernelApplier {
 }
 
 impl Applier for KernelApplier {
+    /// A change to `packages.toml` is refused before it moves (see the
+    /// module): it stays `approved`, no journal, no generation, its
+    /// approval unused.
+    fn unwired_part(&self, proposal: &Proposal) -> Option<&'static str> {
+        touches_packages(proposal).then_some("packages")
+    }
+
     fn apply<'a>(
         &'a self,
         change: &'a ApprovedChange,
@@ -218,9 +228,8 @@ fn failures(v: &crate::reload::Verification) -> String {
 
 /// Whether the change puts or deletes `packages.toml`: T08-8 then runs the
 /// package step whenever the file's content changes.
-fn touches_packages(change: &ApprovedChange) -> bool {
-    change
-        .proposal()
+fn touches_packages(proposal: &Proposal) -> bool {
+    proposal
         .operations
         .iter()
         .any(|op| op.domain() == Domain::Andromeda && op_path(op) == "packages.toml")

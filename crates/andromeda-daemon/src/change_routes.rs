@@ -283,6 +283,10 @@ impl Applier for ApplierSlot {
         self.current().wired()
     }
 
+    fn unwired_part(&self, proposal: &Proposal) -> Option<&'static str> {
+        self.current().unwired_part(proposal)
+    }
+
     fn apply<'a>(
         &'a self,
         change: &'a ApprovedChange,
@@ -587,6 +591,7 @@ fn change_error(e: &ChangeError) -> Response {
         ChangeError::Apply { code: reason, .. } if reason != code => {
             Some(json!({"reason": reason}))
         }
+        ChangeError::PartNotWired(part) => Some(json!({"reason": APPLY_NOT_WIRED, "part": part})),
         _ => None,
     };
     error(

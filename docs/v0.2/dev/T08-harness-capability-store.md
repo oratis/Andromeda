@@ -507,14 +507,13 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
     `verification_unrecovered`（验证失败且回滚不成）转 `applied`：那一代就是当前代际，所以变更确实生效了，`result` 记 `verified: false`、失败原因与 `ApplyFailure.activated` 给出的新旧代际，照常写 `change.applied`、用掉事项、取代旧基础上的待定变更；`apply` 返回 200。
     不带 `activated` 的 `verification_unrecovered` 被拒绝（500，ADR 0007：没有代际号的 `applied` 说得比知道的少），变更留在 `applying`，由下次启动第 8 步的恢复收尾（下）。
     `Settled::Superseded` 由生产 `Applier` 报为 `generation_conflict`，转 `superseded`（已有）。部件未就绪（`components_not_ready`）与 `not_wired` 同答 503 `apply_unavailable`，变更退回 `approved`、可稍后重试。
-    Track B 的生产 `Applier` 接上之后，生产构建不会再答 `not_wired`，只剩 `components_not_ready`（第 13、14 步之前）。
+    Track B 的生产 `Applier` 接上之后，生产构建只对改 `packages.toml` 的变更答 `not_wired`（`details.part: "packages"`；在变更进入 `applying` 之前判定，变更原样停在 `approved`，没有日志、没有代际、事项不用），直到 andromedad 的软件包步骤（T08-10 接线的 PR）合并为止（协调方 2026-12-13）；其余只剩 `components_not_ready`（第 13、14 步之前）。
   - **生产 `Applier`（T08-7 第二部分，[`applier.rs`](../../../crates/andromeda-daemon/src/applier.rs)，测试在 [`tests/applier.rs`](../../../crates/andromeda-daemon/tests/applier.rs)）**：启动时由 `applier.set(…)` 放进槽里。对一个 `ApprovedChange` 依次做三件事：
     1. 在 `spawn_blocking` 里跑 T08-8 的 `apply`；
     2. 同步写 `generation.activated`（带变更、所用事项、调用方、污点）。写不进去时日志保留，答 `verification_unrecovered` 并带上代际，下次启动补记（#345）；
     3. 调 T04-11 的 `activation::settle`。
     - 结果对照：验证通过答 `Ok`；回滚了答 `verification_failed`；没验证也没回滚答 `verification_unrecovered`（带代际）；被别的激活抢先答 `generation_conflict`；T08-8 拒绝时答它自己的代码，什么都没切换。
     - 第 13、14 步的部件经 `PartsCell` 交给它（`Booted::set_parts`，`serve` 在拉起服务与调度器之后调用）。在那之前答 `components_not_ready`，变更退回 `approved`。
-    - **还没有**：改 `packages.toml` 的变更答 `not_wired`、停在 `approved`。T08-10 的软件包步骤在 andromedad 里还没接：既要 `ExecRunner` 之上的 `PackageStep`，也要记下每个代际拥有的 apt 包（`owned_after`）。没有它，步骤跑不了，回滚也撤不掉软件包步骤装上的东西。
   - **跟随代理**：启动时、每个变更请求之后、以及运行期间每 30 秒（`change_routes::maintain`）调用 `sync`；`retain` 每天一次（启动时先一次）。`/v2/approvals` 还没挂（#287）：它的 `decide` 之后、会话关闭之后应当调用 `Booted.changes.service.sync(now)`，在那之前由每 30 秒一次的跟随补上。
   - **启动时收尾**（`ChangeService::recovered(change, Recovered, now)`，接缝给 #345 的第 8 步恢复）：`Recovered` 的变体与字段就是 #345 的 `ChangeOutcome`：
     `Activated { generation, previous, verified }` 转 `applied`（未验证时 `result.verified: false`），由 kernel 写 `change.applied`、用掉事项、按激活取代旧基础上的待定变更；

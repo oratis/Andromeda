@@ -302,10 +302,14 @@ async fn before_the_parts_are_up_the_change_waits() {
 
 /// A change to `packages.toml` (any content change runs T08-8's package
 /// step, even one with no package in it) waits for T08-10's package step in
-/// andromedad (not wired yet): 503 `apply_unavailable` (`not_wired`), the
-/// change still `approved`, nothing switched. Adversarial: running it with
-/// no package step would fail it as `package_failed` (rolled back) for
-/// want of wiring, and a rollback could not undo a real package step.
+/// andromedad (not wired yet; coordinator, 2026-12-13): 503
+/// `apply_unavailable` with `details.reason: not_wired` and
+/// `details.part: packages`, decided before the change moves. The record
+/// is exactly as it was (not even `applying`), no journal, no generation,
+/// its approval unused; an otherwise identical change without packages
+/// applies. This asserts the refusal: a package change does not apply.
+/// Adversarial: running it with no package step would fail it as
+/// `package_failed` (rolled back) for want of wiring.
 #[tokio::test]
 async fn a_package_change_waits_for_the_package_step() {
     let mut k = kernel!();
@@ -344,17 +348,43 @@ async fn a_package_change_waits_for_the_package_step() {
             .unwrap();
         k.booted.changes.service.sync(Utc::now()).await.unwrap();
     }
-    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
+    let held = k.booted.changes.service.get(id).unwrap();
+    let record = serde_json::to_value(&held).unwrap();
     assert_eq!(record["state"], "approved", "{record}");
+    let item = record["decision"]["approval"]
+        .as_str()
+        .map(|a| a.parse().unwrap());
     let (status, answer) = k
         .apply(&json!({"id": record["id"], "digest": record["proposal"]["digest"]}))
         .await;
     assert_eq!(status, 503, "{answer}");
+    assert_eq!(answer["error"], "apply_unavailable");
     assert_eq!(answer["details"]["reason"], "not_wired");
+    assert_eq!(answer["details"]["part"], "packages");
     assert_eq!(k.generation(), before, "nothing switched");
     assert_eq!(
-        serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap()["state"],
-        "approved"
+        k.store().list().unwrap().len() as u64,
+        before,
+        "no generation"
     );
+    assert_eq!(k.booted.changes.service.get(id).unwrap(), held, "untouched");
+    assert!(
+        !k.booted
+            .paths
+            .changes_dir()
+            .join(id.to_string())
+            .join("journal.json")
+            .exists(),
+        "no journal"
+    );
+    if let Some(item) = item {
+        let approval = k.booted.approvals.get(item).unwrap();
+        assert!(approval.consumed_at.is_none(), "the approval is unused");
+    }
+    // An otherwise identical change, without packages, applies.
+    let schedule = k.submit(SCHEDULE, BEAT).await;
+    let (status, answer) = k.apply(&schedule).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["change"]["state"], "applied");
     k.booted.stop("test").await;
 }
