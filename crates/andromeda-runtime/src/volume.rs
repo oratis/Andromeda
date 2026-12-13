@@ -280,6 +280,11 @@ pub enum MigrationError {
     BackupMissing { from: u32 },
     #[error("backup of {path} cannot be restored: {reason}")]
     BackupMismatch { path: String, reason: String },
+    #[error(
+        "{} holds an import in progress or interrupted; run `andromeda state import` again to finish or roll it back",
+        .0.display()
+    )]
+    ImportPending(PathBuf),
     #[error("I/O error on {}: {source}", .path.display())]
     Io { path: PathBuf, source: io::Error },
 }
@@ -293,6 +298,7 @@ impl MigrationError {
             Self::VersionInvalid(_) => "volume_version_invalid",
             Self::Unversioned(_) => "volume_unversioned",
             Self::VersionTooNew { .. } => "volume_too_new",
+            Self::ImportPending(_) => "import_pending",
             Self::InsufficientSpace { .. } => "insufficient_space",
             Self::Failed { .. }
             | Self::CommitUnfinished { .. }
@@ -854,6 +860,44 @@ pub fn ensure_volume(paths: &Paths, now: DateTime<Utc>) -> Result<VolumeStatus, 
     )
 }
 
+/// The prefix of `state import`'s staging directory in `$ANDROMEDA_HOME`
+/// (`.import-<export_id>`, F07 §5.3, T10-18). It holds the import's
+/// journal; while one exists andromedad does not start (startup step 4,
+/// `import_pending`).
+pub const IMPORT_STAGING_PREFIX: &str = ".import-";
+
+/// The staging directory of an import in progress or interrupted, if any.
+///
+/// # Errors
+/// `$ANDROMEDA_HOME` cannot be listed.
+pub fn import_pending(paths: &Paths) -> Result<Option<PathBuf>, MigrationError> {
+    let home = paths.home();
+    let entries = match fs::read_dir(home) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(MigrationError::Io {
+                path: home.to_owned(),
+                source,
+            });
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|source| MigrationError::Io {
+            path: home.to_owned(),
+            source,
+        })?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(IMPORT_STAGING_PREFIX))
+        {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
 /// [`ensure_volume`] with an explicit migration list, target schema, free
 /// space probe and crash points.
 ///
@@ -865,6 +909,9 @@ pub fn ensure_volume_with(
     options: &Options<'_>,
 ) -> Result<VolumeStatus, MigrationError> {
     check_chain(options.migrations, options.current)?;
+    if let Some(staging) = import_pending(paths)? {
+        return Err(MigrationError::ImportPending(staging));
+    }
     let layout = Layout::new(paths);
     let Some(found) = read_version(paths)? else {
         return initialize(&layout, options.current);

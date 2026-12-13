@@ -270,6 +270,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "andromeda-state"
+version = "0.1.0"
+dependencies = [
+ "andromeda-core",
+ "andromeda-harness",
+ "andromeda-pax",
+ "andromeda-runtime",
+ "andromeda-state",
+ "chrono",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "andromeda-testtools"
 version = "0.1.0"
 dependencies = [
