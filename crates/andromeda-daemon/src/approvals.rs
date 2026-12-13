@@ -13,6 +13,7 @@
 //! change kind (with T08-7).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -316,6 +317,135 @@ impl Approval {
     fn short(&self) -> String {
         self.id.to_string().chars().take(8).collect()
     }
+
+    /// What the audit record says was asked, rendered by the kernel from
+    /// the subject (F04 §5.7: `0b6f2c1e execute: /usr/bin/git push origin
+    /// main`), never the harness's summary. The first action's main target:
+    /// the program's full path and its arguments, the host (and port when
+    /// one is given), the path, the package, the key; at most
+    /// [`SUMMARY_CHARS`] characters and then `…`, so a cut is never hidden;
+    /// controls and characters that hide or reorder text escaped (F04 §3.2
+    /// item 4; #298 review).
+    fn rendered(&self) -> String {
+        let actions = self
+            .subject
+            .as_ref()
+            .and_then(|s| s.get("actions"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let Some(first) = actions.first() else {
+            return format!("{} {}", self.short(), self.kind);
+        };
+        let kind = first["kind"].as_str().unwrap_or("action");
+        let what = target(kind, first);
+        let mut line = format!("{} {}", self.short(), shown(kind, SUMMARY_CHARS));
+        if !what.is_empty() {
+            line.push_str(": ");
+            line.push_str(&shown(&what, SUMMARY_CHARS));
+        }
+        if actions.len() > 1 {
+            let _ = write!(line, " (+{} more)", actions.len() - 1);
+        }
+        line
+    }
+}
+
+/// How much of an action an `approval.requested` summary shows.
+const SUMMARY_CHARS: usize = 120;
+
+/// The main target of one action of a subject, as text (`kind` is its
+/// `kind`): what a person would need to see to know what is asked.
+fn target(kind: &str, action: &Value) -> String {
+    let word = |key: &str| match &action[key] {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    let words = |key: &str| -> Vec<String> {
+        action[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
+            .collect()
+    };
+    match kind {
+        "execute" => std::iter::once(word("program"))
+            .chain(words("args"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        "network_request" => match action["port"].as_u64() {
+            Some(port) => format!("{}:{port}", word("host")),
+            None => word("host"),
+        },
+        "move_file" => format!("{} -> {}", word("source"), word("destination")),
+        "package_change" => std::iter::once(word("manager"))
+            .chain(std::iter::once(word("operation")))
+            .chain(words("packages"))
+            .collect::<Vec<_>>()
+            .join(" "),
+        "model_call" => format!("{} {}", word("provider"), word("model")),
+        "system_change" => word("key"),
+        "harness_change" => word("change"),
+        "external_call" => format!("{} {}", word("service"), word("operation")),
+        // inspect, read_file, write_file, create_directory, delete_file,
+        // parse_untrusted_content; reason has nothing more.
+        _ => word("path"),
+    }
+}
+
+/// `text` on one line, at most `max` characters of it, then `…` if there
+/// was more. Controls and characters that hide or reorder text become
+/// visible escapes (`\u{202e}`), counted as the characters they show.
+fn shown(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    for c in text.chars() {
+        let piece = if c.is_control() || hides(c) {
+            format!("\\u{{{:x}}}", u32::from(c))
+        } else {
+            c.to_string()
+        };
+        let n = piece.chars().count();
+        if count + n > max {
+            out.push('…');
+            return out;
+        }
+        count += n;
+        out.push_str(&piece);
+    }
+    out
+}
+
+/// Characters that hide or reorder text (the console's set, T10 §4.4
+/// item 7): bidirectional controls, zero-width and invisible formatting
+/// characters, tag characters, variation selectors, Hangul fillers, line
+/// and paragraph separators.
+fn hides(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x202a..=0x202e
+            | 0x2066..=0x2069
+            | 0x200b..=0x200f
+            | 0x061c
+            | 0x2060..=0x2064
+            | 0xfeff
+            | 0x00ad
+            | 0x180e
+            | 0x034f
+            | 0x17b4
+            | 0x17b5
+            | 0x2028
+            | 0x2029
+            | 0xfe00..=0xfe0f
+            | 0xe0100..=0xe01ef
+            | 0xe0000..=0xe007f
+            | 0x115f
+            | 0x1160
+            | 0x3164
+            | 0xffa0
+    )
 }
 
 /// Why a decision or cancellation was refused (F04 §4.2).
@@ -622,6 +752,20 @@ impl ApprovalBroker {
             .ok_or("the approval's expiry is out of range")?;
         let subject = serde_json::to_value(&req.subject).map_err(|e| e.to_string())?;
         let reason_codes = req.subject.reason_codes.clone();
+        // F04 §5.1, all typed: `ask_stats` is added when the item is placed.
+        let d = &req.details;
+        let details = json!({
+            "reasons": d.reasons.iter()
+                .map(|r| json!({"code": r.code, "message": r.message}))
+                .collect::<Vec<_>>(),
+            "taint_sources": d.taint_sources,
+            "taint_dropped": d.taint_dropped,
+            "session_origin": d.session_origin,
+            "envelope_mode": d.envelope_mode,
+            // What the person also confirms for the rest of the session (F04
+            // §3.3; T02 §9 item 12's keys, as `ConfirmKey::describe` words them).
+            "confirms_for_session": req.confirms,
+        });
         Ok(Approval {
             id: ApprovalId::new(),
             rev: 0,
@@ -654,7 +798,7 @@ impl ApprovalBroker {
             cancel_cause: None,
             audit: AuditSeqs::default(),
             subject: Some(subject),
-            details: Value::Null,
+            details,
             challenge: None,
         })
     }
@@ -671,9 +815,6 @@ impl ApprovalBroker {
         now: DateTime<Utc>,
     ) -> Result<Requested, String> {
         let _w = self.inner.writes.lock().await;
-        // What the person also confirms for the rest of the session (F04
-        // §3.3; T02 §9 item 12's keys, as `ConfirmKey::describe` words them).
-        let confirms = req.confirms.clone();
         let mut item = Self::new_item(req, self.inner.cfg.call_ttl, now)?;
         let fingerprint = item.fingerprint();
         let (earlier, cooled, pending_here, pending_all, asked_hour, denied_hour) = {
@@ -739,11 +880,24 @@ impl ApprovalBroker {
             self.cancel_inner(e, "replaced", Some(item.id), Principal::Kernel, now)
                 .await?;
         }
-        item.details = json!({
-            "reason_codes": item.reason_codes,
-            "confirms_for_session": confirms,
-            "ask_stats": {"window_seconds": 3600, "asked": asked_hour + 1, "denied": denied_hour},
-        });
+        item.details["ask_stats"] =
+            json!({"window_seconds": 3600, "asked": asked_hour + 1, "denied": denied_hour});
+        // Each kind once, in the order the sources came; sources the
+        // session did not keep are of a kind no one knows any more, so
+        // they show as `unknown` rather than not at all (#298 review).
+        let taint_dropped = item.details["taint_dropped"].as_u64().unwrap_or(0);
+        let mut taint_kinds: Vec<Value> = Vec::new();
+        for kind in item.details["taint_sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("kind"))
+            .chain((taint_dropped > 0).then_some(&json!("unknown")))
+        {
+            if !taint_kinds.contains(kind) {
+                taint_kinds.push(kind.clone());
+            }
+        }
         let entry = AuditEntry {
             kind: "approval.requested",
             principal: Principal::Harness,
@@ -751,11 +905,12 @@ impl ApprovalBroker {
             call: item.call,
             change: None,
             generation: None,
-            summary: format!("{} approval requested", item.short()),
+            summary: item.rendered(),
             data: json!({"approval": item.id, "kind": item.kind, "digest_kind": item.digest_kind,
                          "digest": item.digest, "risk": item.risk, "reason_codes": item.reason_codes,
-                         "tainted": item.tainted, "scopes": item.scopes, "generation": item.generation,
-                         "expires_at": item.expires_at}),
+                         "tainted": item.tainted, "taint_kinds": taint_kinds,
+                         "taint_dropped": taint_dropped, "scopes": item.scopes,
+                         "generation": item.generation, "expires_at": item.expires_at}),
         };
         let done = self.commit(item, entry, Seq::Requested).await?;
         Ok(Requested::Asked(done.id))
@@ -1103,6 +1258,55 @@ impl ApprovalBroker {
         Ok(out)
     }
 
+    /// At start (T04-10 part 2b): the live items of sessions that closed
+    /// while the kernel was down are cancelled as `session_closed`, and
+    /// call items asked under another generation or posture than the one
+    /// now in force as `generation_changed` or `posture_changed`: their
+    /// digests can never match again (F04 §5.1). Also the reload's, once a
+    /// generation or the posture changes while running (T04-11).
+    ///
+    /// # Errors
+    /// One could not be stored or audited.
+    pub async fn cancel_stale(
+        &self,
+        is_open: impl Fn(SessionId) -> bool,
+        generation: GenerationId,
+        posture_digest: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ApprovalId>, String> {
+        let _w = self.inner.writes.lock().await;
+        let live: Vec<(Approval, &'static str)> = self
+            .book()
+            .items
+            .values()
+            .filter(|a| a.live())
+            .filter_map(|a| {
+                let subject = a.subject.as_ref();
+                let cause = if a.session.is_some_and(|s| !is_open(s)) {
+                    "session_closed"
+                } else if a.kind == "call" && a.generation != Some(generation) {
+                    "generation_changed"
+                } else if a.kind == "call"
+                    && subject.and_then(|s| s["posture_digest"].as_str()) != Some(posture_digest)
+                {
+                    "posture_changed"
+                } else {
+                    return None;
+                };
+                Some((a.clone(), cause))
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (a, cause) in live {
+            out.push(
+                self.cancel_inner(a, cause, None, Principal::Kernel, now)
+                    .await?
+                    .id,
+            );
+        }
+        Ok(out)
+    }
+
     /// Pending items past their time become `expired`, which is a refusal
     /// (F04 §3.5). `late` marks those found at start.
     ///
@@ -1226,6 +1430,15 @@ impl ApprovalPort for ApprovalBroker {
 
     fn view(&self, id: ApprovalId) -> Option<ApprovalFacts> {
         self.get(id).map(|a| a.facts())
+    }
+
+    /// The session's live items are cancelled as `session_closed`.
+    fn session_closed(&self, session: SessionId) -> PortFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            ApprovalBroker::cancel_session(self, session, Utc::now())
+                .await
+                .map(|_| ())
+        })
     }
 
     /// [`ApprovalBroker::consume_at`] now.
