@@ -7340,3 +7340,107 @@ async fn get_past_the_window_refuses_a_log_cut_to_a_prefix() {
     );
     k.stop().await;
 }
+
+/// #398 review: past [`PINNED_CALLS`] pinned calls, an execution in flight
+/// is kept before owed grants. One execution started (the oldest call),
+/// then eight approvals whose grants a refused re-issue leaves owed: once
+/// all nine are past the window, the oldest owed one leaves and the
+/// execution stays. A replay of the log (no checkpoint) keeps the same.
+#[tokio::test]
+async fn past_eight_pinned_calls_an_execution_in_flight_stays_before_owed_grants() {
+    use andromeda_runtime::sessions::{PINNED_CALLS, RECENT_CALLS};
+    let vol = Volume::new();
+    let issuer = Issuer::new(7);
+    let k = vol.run(Arc::clone(&issuer), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let exec = start_execution(&k, id).await;
+    issuer
+        .refuse_reissue
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut owed = Vec::new();
+    for n in 0..PINNED_CALLS {
+        let call = CallId::new();
+        approve_for_session(&k, id, call, &format!("h{n}.example.com")).await;
+        owed.push(call);
+    }
+    fill(&k, id, RECENT_CALLS).await;
+    let check = |state: &andromeda_runtime::sessions::SessionState| {
+        assert!(state.recent.get(exec).is_some(), "the execution stays");
+        assert!(
+            state.recent.get(owed[0]).is_none(),
+            "the oldest owed leaves"
+        );
+        assert!(state.recent.may_be_older(owed[0]));
+        for call in &owed[1..] {
+            assert!(state.recent.get(*call).is_some());
+        }
+        assert_eq!(state.recent.len(), RECENT_CALLS + PINNED_CALLS);
+    };
+    check(&k.svc.state_in_memory(id).await.unwrap());
+    let checkpoint = k.dirs.open_dir(id).join("checkpoint.json");
+    k.stop().await;
+    // Replayed from the log, not read back from a checkpoint.
+    let _ = std::fs::remove_file(&checkpoint);
+    assert!(!checkpoint.exists());
+    let k = vol.run(Arc::clone(&issuer), SessionConfig::default()).await;
+    k.svc.get(Principal::Operator, id, 5).await.unwrap();
+    check(&k.svc.state_in_memory(id).await.unwrap());
+    k.stop().await;
+}
+
+/// #398 review: nine executions in flight past the window: the newest
+/// eight stay, the oldest leaves the window (its subagent's idle close no
+/// longer sees it; its outcome is still found on the cold path).
+#[tokio::test]
+async fn the_ninth_execution_in_flight_past_the_window_leaves() {
+    use andromeda_runtime::sessions::{PINNED_CALLS, RECENT_CALLS};
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let mut started = Vec::new();
+    for _ in 0..=PINNED_CALLS {
+        started.push(start_execution(&k, id).await);
+    }
+    fill(&k, id, RECENT_CALLS).await;
+    let state = k.svc.state_in_memory(id).await.unwrap();
+    assert!(state.recent.get(started[0]).is_none(), "the oldest leaves");
+    for call in &started[1..] {
+        assert!(state.recent.get(*call).is_some());
+    }
+    assert_eq!(state.recent.len(), RECENT_CALLS + PINNED_CALLS);
+    let ack = k
+        .svc
+        .record_outcome(
+            Principal::Harness,
+            id,
+            report(started[0], OutcomeStatus::Succeeded),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert!(ack.recorded && ack.authorized, "{ack:?}");
+    k.stop().await;
+}
+
+/// An allowed `Execute` started (`executed` written), not reported.
+async fn start_execution(k: &Kernel, id: SessionId) -> CallId {
+    let call = CallId::new();
+    let d = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            id,
+            request(call, json!([execute(&["test"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    assert!(
+        k.svc
+            .consume_execute(id, call, format!("exec-{call}"), now())
+            .await
+            .unwrap()
+    );
+    call
+}

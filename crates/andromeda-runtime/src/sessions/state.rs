@@ -24,9 +24,11 @@ use super::service::EXEC_OUTCOME_GRACE_SECONDS;
 /// cache: a smaller window costs time on old lookups, never an answer.
 pub const RECENT_CALLS: usize = 32;
 
-/// Older calls a session still keeps whole past [`RECENT_CALLS`], newest
-/// first, while it needs them (`CallEntry::pinned`): an execution started
-/// and not reported, an approval's grants not yet in the envelope.
+/// Older calls a session still keeps whole past [`RECENT_CALLS`] while it
+/// needs them (`CallEntry::pin`): an execution started and not reported,
+/// an approval's grants not yet in the envelope. Past this many, executions
+/// in flight are kept before owed grants, newest first within each, and
+/// the rest leave the window like any call (T03 §4.7.2).
 pub const PINNED_CALLS: usize = 8;
 
 /// The calls [`OlderCalls`] is sized for: the largest `uses` budget of the
@@ -102,20 +104,26 @@ impl CallEntry {
         Ok(())
     }
 
-    /// Whether the session still needs this entry in memory at `ts` under
+    /// Why the session still needs this entry in memory at `ts` under
     /// `envelope`, whatever its age: an execution started and not reported
     /// within its wall time and [`EXEC_OUTCOME_GRACE_SECONDS`] (work in
     /// flight, which keeps a subagent session from its idle close), or an
     /// approval's grants for the rest of the session that `envelope` does
-    /// not hold yet (owed, T03-16).
+    /// not hold yet (owed, T03-16). `None` when it does not.
     #[must_use]
-    pub fn pinned(&self, ts: DateTime<Utc>, envelope: &Envelope) -> bool {
+    pub fn pin(&self, ts: DateTime<Utc>, envelope: &Envelope) -> Option<Pin> {
         let in_flight =
             self.consumed_by.is_some() && self.outcome.is_none() && ts < self.in_flight_until();
         let owed = self.decision.effect == Effect::Allow
             && !self.session_grants.is_empty()
             && self.used_approval.is_some_and(|a| !holds(envelope, a));
-        in_flight || owed
+        if in_flight {
+            Some(Pin::InFlight)
+        } else if owed {
+            Some(Pin::Owed)
+        } else {
+            None
+        }
     }
 
     /// Until when a started execution counts as work in flight.
@@ -129,6 +137,18 @@ impl CallEntry {
         self.executed_at.unwrap_or(self.at)
             + chrono::TimeDelta::seconds(wall + EXEC_OUTCOME_GRACE_SECONDS)
     }
+}
+
+/// Why an older call stays in memory ([`CallEntry::pin`]), in the order
+/// [`PINNED_CALLS`] keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    /// An execution started and not reported: dropped, its subagent could
+    /// be closed idle while it runs.
+    InFlight,
+    /// An approval's grants not yet in the envelope: dropped, they are not
+    /// added, and the person is asked again (fails closed).
+    Owed,
 }
 
 /// `env` holds grants from `approval`.
@@ -378,22 +398,27 @@ impl RecentCalls {
     }
 
     /// After each record (at `ts`, under `envelope`): of the calls before
-    /// the newest `keep`, keep the newest [`PINNED_CALLS`] still pinned;
-    /// the rest leave for the filter.
+    /// the newest `keep`, keep at most [`PINNED_CALLS`] still pinned,
+    /// executions in flight before owed grants and newest first within
+    /// each (#398 review); the rest leave for the filter.
     fn trim(&mut self, ts: DateTime<Utc>, envelope: &Envelope) {
-        let mut i = self.order.len().saturating_sub(self.keep);
-        let mut pinned = 0;
+        let older = self.order.len().saturating_sub(self.keep);
+        let mut stay: Vec<CallId> = Vec::with_capacity(PINNED_CALLS);
+        for kind in [Pin::InFlight, Pin::Owed] {
+            for call in self.order.range(..older).rev() {
+                if stay.len() == PINNED_CALLS {
+                    break;
+                }
+                if self.entries.get(call).and_then(|e| e.pin(ts, envelope)) == Some(kind) {
+                    stay.push(*call);
+                }
+            }
+        }
+        let mut i = older;
         while i > 0 {
             i -= 1;
             let call = self.order[i];
-            if pinned < PINNED_CALLS
-                && self
-                    .entries
-                    .get(&call)
-                    .is_some_and(|e| e.pinned(ts, envelope))
-            {
-                pinned += 1;
-            } else {
+            if !stay.contains(&call) {
                 self.order.remove(i);
                 self.entries.remove(&call);
                 self.older.insert(call);
