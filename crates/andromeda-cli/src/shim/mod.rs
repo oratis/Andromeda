@@ -109,11 +109,31 @@ fn install(dir: &Path, andromeda: Option<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `bwrap` as LISA calls it (`src/sandbox/sandbox.ts`, T11 F9/F10).
-fn bwrap(client: &Client, argv: &[String]) -> ! {
+/// What a `bwrap` invocation from LISA asks for (`src/sandbox/sandbox.ts`,
+/// T11 F9/F10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BwrapCall {
+    /// `bwrap --version`: LISA's probe for a sandbox.
+    Version,
+    /// `/bin/bash -lc <command>` in the `--chdir` directory.
+    Shell { cwd: String, command: String },
+    /// LISA's own `grep`, from the `--chdir` directory.
+    Grep {
+        args: Vec<String>,
+        chdir: Option<String>,
+    },
+}
+
+/// Reads LISA's `bwrap` argv: only LISA's own options (the mounts are the
+/// executor's business, not LISA's), then a program the shim runs; the
+/// reason otherwise. `--unshare-net` is not among them: LISA adds it only
+/// when `LISA_SANDBOX_NETWORK=0`, which Andromeda never sets (T11 §4.2.3),
+/// so meeting it means the environment is not the one the kernel built.
+/// Checked against the argv the pinned LISA builds
+/// (`integrations/lisa/conformance/upgrade/bwrap.json`, T11-11).
+pub(crate) fn bwrap_call(argv: &[String]) -> Result<BwrapCall, String> {
     if argv == ["--version"] {
-        println!("bubblewrap 0.11.0 (andromeda-lisa-shim)");
-        std::process::exit(0);
+        return Ok(BwrapCall::Version);
     }
     let mut chdir: Option<String> = None;
     let mut index = 0;
@@ -123,32 +143,51 @@ fn bwrap(client: &Client, argv: &[String]) -> ! {
             "--ro-bind" | "--bind" => 2,
             "--dev" | "--proc" | "--tmpfs" | "--chdir" => 1,
             "--die-with-parent" => 0,
-            _ if option.starts_with('-') => refuse(&format!(
-                "bwrap option {option} is not supported (only LISA's own set)"
-            )),
+            _ if option.starts_with('-') => {
+                return Err(format!(
+                    "bwrap option {option} is not supported (only LISA's own set)"
+                ));
+            }
             _ => break,
         };
         if operands > 0 && index + operands >= argv.len() {
-            refuse(&format!("bwrap option {option} is missing its operand"));
+            return Err(format!("bwrap option {option} is missing its operand"));
         }
         if option == "--chdir" {
             chdir = Some(argv[index + 1].clone());
         }
         index += 1 + operands;
     }
-    let program = &argv[index..];
-    match program {
-        [bash, flag, command] if bash == "/bin/bash" && flag == "-lc" => {
-            let cwd = chdir.unwrap_or_else(|| refuse("bwrap was called without --chdir"));
+    match &argv[index..] {
+        [bash, flag, command] if bash == "/bin/bash" && flag == "-lc" => Ok(BwrapCall::Shell {
+            cwd: chdir.ok_or_else(|| "bwrap was called without --chdir".to_owned())?,
+            command: command.clone(),
+        }),
+        // A relative target is resolved where bwrap would have run it.
+        [grep, rest @ ..] if grep == "grep" && lisa_grep(rest) => Ok(BwrapCall::Grep {
+            args: rest.to_vec(),
+            chdir,
+        }),
+        _ => Err("bwrap may only run /bin/bash -lc <command> or LISA's grep".to_owned()),
+    }
+}
+
+/// `bwrap` as LISA calls it ([`bwrap_call`]).
+fn bwrap(client: &Client, argv: &[String]) -> ! {
+    match bwrap_call(argv) {
+        Ok(BwrapCall::Version) => {
+            println!("bubblewrap 0.11.0 (andromeda-lisa-shim)");
+            std::process::exit(0);
+        }
+        Ok(BwrapCall::Shell { cwd, command }) => {
             let cwd = hook::physical(Path::new(&cwd)).unwrap_or_else(|reason| refuse(&reason));
             refuse_lisa_home(&cwd);
-            run::through_executor(client, &run::Command::Shell(command.clone()), &cwd, true)
+            run::through_executor(client, &run::Command::Shell(command), &cwd, true)
         }
-        // A relative target is resolved where bwrap would have run it.
-        [grep, rest @ ..] if grep == "grep" && lisa_grep(rest) => {
-            run::exec_real("grep", rest, chdir.as_deref().map(Path::new))
+        Ok(BwrapCall::Grep { args, chdir }) => {
+            run::exec_real("grep", &args, chdir.as_deref().map(Path::new))
         }
-        _ => refuse("bwrap may only run /bin/bash -lc <command> or LISA's grep"),
+        Err(reason) => refuse(&reason),
     }
 }
 
@@ -291,6 +330,50 @@ fn fallback_session(client: &Client) -> Result<andromeda_core::SessionId, String
 
 #[cfg(test)]
 mod tests {
+
+    /// The argv the pinned LISA builds for the deployed configuration
+    /// (T11-11's snapshot, refreshed by the upgrade check): the shim reads
+    /// each shape, and refuses the one Andromeda's environment rules out.
+    #[test]
+    fn the_pinned_lisas_bwrap_argv_is_read() {
+        use super::{BwrapCall, bwrap_call};
+        let snapshot: std::collections::BTreeMap<String, Vec<String>> = serde_json::from_str(
+            include_str!("../../../../integrations/lisa/conformance/upgrade/bwrap.json"),
+        )
+        .unwrap();
+        let call = |case: &str| {
+            let argv = &snapshot[case];
+            assert_eq!(argv[0], "bwrap", "{case}");
+            bwrap_call(&argv[1..])
+        };
+        assert_eq!(
+            call("chat_bash"),
+            Ok(BwrapCall::Shell {
+                cwd: "/workspace/repo".into(),
+                command: "cargo test".into()
+            })
+        );
+        assert_eq!(
+            call("read_only_bash"),
+            Ok(BwrapCall::Shell {
+                cwd: "/workspace/repo".into(),
+                command: "ls".into()
+            })
+        );
+        assert!(
+            matches!(call("grep"), Ok(BwrapCall::Grep { chdir: Some(dir), .. }) if dir == "/workspace/repo")
+        );
+        assert_eq!(
+            call("no_network_bash"),
+            Err("bwrap option --unshare-net is not supported (only LISA's own set)".to_owned())
+        );
+        assert_eq!(snapshot.len(), 4, "a new shape needs a case here");
+        assert_eq!(
+            bwrap_call(&["--version".to_owned()]),
+            Ok(BwrapCall::Version)
+        );
+    }
+
     use super::*;
 
     fn strings(items: &[&str]) -> Vec<String> {

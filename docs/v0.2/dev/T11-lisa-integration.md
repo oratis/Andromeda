@@ -866,6 +866,17 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 2. 镜像首次启动生成 `factory_update` 代际（T08 §4.1），走预检 P1–P6 与验证 `lisa.health`。
 3. 失败即回到上一镜像；状态卷里的 LISA 数据由 LISA 自己迁移（**待核实**其向下兼容策略），升级前用状态卷导出兜底（F07）。
 
+**现状（T11-11 第一部分）**：CI 作业 `lisa-compat` 按镜像的方式安装固定的 LISA（`runtime/`，`npm ci --omit=dev --omit=optional --ignore-scripts`，Node 用 `lisa.lock.toml` 固定的版本与校验和，经 `fetch-node.sh`），然后跑 [`conformance/upgrade/check.py`](../../../integrations/lisa/conformance/upgrade/check.py)：
+- **版本**：包的 `version` 与 `X-Lisa-API-Version`（`dist/web/api-contract.generated.js`）都要等于 `lisa.lock.toml`。
+- **注册表差异**：[`probe.mjs`](../../../integrations/lisa/conformance/upgrade/probe.mjs) 导出 `buildToolRegistry({includeVoice: true})` 的工具名（v0.34.0 是 60 个）。
+  `tool-map.toml` 缺哪一行就失败；有行而注册表里没有的只报告（现在是 `task`，它不由 `buildToolRegistry` 注册）。
+- **bwrap 参数快照**：probe 用部署时的配置（`workspace-write`、网络开、`/workspace` 下的目录）调用 `wrapForSandbox` 与 `wrapArgvForSandbox`。
+  它固定了会让参数随主机变化的一切：受保护的 `warden` 目录、`TMPDIR`、一个回答 `--version` 的 `bwrap` 替身、`process.platform`，临时路径写作 `<home>`、`<tmp>`。
+  结果必须等于 [`bwrap.json`](../../../integrations/lisa/conformance/upgrade/bwrap.json)；垫片的解析器 `shim::bwrap_call` 对同一份快照有单元测试 `the_pinned_lisas_bwrap_argv_is_read`，所以参数一变，两边要一起改。
+  快照里的 `no_network_bash` 带 `--unshare-net`，垫片拒绝它：LISA 只在 `LISA_SANDBOX_NETWORK=0` 时加这个参数，而这个变量在 `NEVER` 名单里，部署里不会出现。
+- 失败的检查会说出哪一项不同；故意删掉一行 `tool-map.toml`、改动一处快照，都已核对确实失败。
+- **还没做**：钩子格式与插件布局的黑盒测试、MCP 握手（T09）、G-E2 一致性测试、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查。
+
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3
 
 - **在哪判**：CI 的 `integrations/lisa/conformance/ld/`，对固定版本的 LISA 以 `LISA_EDITION=andromeda`（或 L4 的 `LISA_WEB_REQUIRE_TOKEN=1`）启动，跑 §5.1 的 A1–A5 黑盒用例（用真实 HTTP 请求，回环无令牌、带令牌、`Host` 为非回环名三种来源）。
@@ -909,7 +920,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-8 | 污点导入与钩子侧污点 | T11-6 | M1 | 1.5 人日 |
 | T11-9 | `bwrap` 垫片、程序垫片、认领、自授权、兜底会话 | T06 `/v2/exec`、认领端点 | M1 | 5 人日 |
 | T11-10 | Web 服务加固、`lisa_web_token`、姿态降级原因 | T05、T07 | M1 | 1.5 人日 |
-| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照） | T11-2、T17 | M1 | 2 人日 |
+| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异与 bwrap 快照已有，其余检查待做 | T11-2、T17 | M1 | 2 人日 |
 | T11-12 | 调度器动作命令行、出生检查 | T04-9 | M2 | 1.5 人日 |
 | T11-13 | 六个系统技能 | T09-6 | M2 | 3 人日 |
 | T11-14 | G-E2 一致性测试（LISA 侧） | T02-12 | M2 | 3 人日 |
