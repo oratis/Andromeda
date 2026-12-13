@@ -6,6 +6,7 @@
 
 pub mod harness;
 pub mod packages;
+pub mod schedule;
 pub mod service;
 pub mod tool;
 
