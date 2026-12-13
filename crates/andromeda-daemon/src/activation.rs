@@ -674,21 +674,27 @@ struct Verified {
 async fn verify(s: &Settle, parts: &dyn Parts, applied: &Applied) -> Verified {
     let store = s.store.clone();
     // It may wait for another holder: off the async threads.
-    let lock = match tokio::task::spawn_blocking(move || store.lock()).await {
-        Ok(Ok(lock)) => lock,
-        Ok(Err(e)) => {
-            return Verified {
-                v: not_verified(nothing(), "verify.lock", e.to_string()),
-                recorded: false,
-            };
-        }
-        Err(e) => {
-            return Verified {
-                v: not_verified(nothing(), "verify.lock", e.to_string()),
-                recorded: false,
-            };
-        }
-    };
+    match tokio::task::spawn_blocking(move || store.lock()).await {
+        Ok(Ok(lock)) => verify_with(s, parts, applied, lock).await,
+        Ok(Err(e)) => Verified {
+            v: not_verified(nothing(), "verify.lock", e.to_string()),
+            recorded: false,
+        },
+        Err(e) => Verified {
+            v: not_verified(nothing(), "verify.lock", e.to_string()),
+            recorded: false,
+        },
+    }
+}
+
+/// [`verify`] with the store's lock already held (`lock`), kept until the
+/// result is recorded.
+async fn verify_with(
+    s: &Settle,
+    parts: &dyn Parts,
+    applied: &Applied,
+    lock: andromeda_harness::store::StoreLock,
+) -> Verified {
     let (store, layout, of) = (s.store.clone(), s.layout.clone(), applied.clone());
     let apt_deferred = s.apt_deferred;
     let read = tokio::task::spawn_blocking(move || facts(&store, &layout, &of, apt_deferred)).await;
@@ -764,10 +770,23 @@ pub async fn settle(
     applied: &Applied,
     now: DateTime<Utc>,
 ) -> Settled {
+    let first = verify(s, parts, applied).await;
+    settle_after(s, parts, applied, first, now).await
+}
+
+/// [`settle`] from its first verification on: recorded or not, then the
+/// acknowledgement, or the rollback and its own verification.
+async fn settle_after(
+    s: &Settle,
+    parts: &dyn Parts,
+    applied: &Applied,
+    first: Verified,
+    now: DateTime<Utc>,
+) -> Settled {
     let Verified {
         v: failed,
         recorded,
-    } = verify(s, parts, applied).await;
+    } = first;
     if failed.result.ok {
         acknowledge_logged(&s.layout, applied).await;
         parts.settled(applied.generation);
@@ -982,12 +1001,18 @@ pub async fn verify_at_start(
         parts,
         generation: meta.generation,
     };
-    tracing::info!(generation = %meta.generation, "verifying the current generation at the start");
+    // Under the store's lock, held until the result is recorded: still
+    // current and still unverified (#395 review), so a concurrent
+    // activation never gets this start's result on its generation.
+    let generation = meta.generation;
+    let lock = still_unverified(s, generation).await?;
+    tracing::info!(%generation, "verifying the current generation at the start");
+    let first = verify_with(s, &fresh, &applied, lock).await;
     if let Some(change) = change {
-        let settled = settle(s, &fresh, &applied, now).await;
+        let settled = settle_after(s, &fresh, &applied, first, now).await;
         return Some(AtStart::Change { change, settled });
     }
-    let Verified { v, .. } = verify(s, &fresh, &applied).await;
+    let Verified { v, .. } = first;
     parts.settled(meta.generation);
     if v.result.ok {
         return Some(AtStart::FactoryUpdate(v));
@@ -998,6 +1023,42 @@ pub async fn verify_at_start(
         "the factory update failed its verification: it stays current, for a person (a rollback would make the same content)"
     );
     Some(AtStart::FactoryUpdateFailed(v))
+}
+
+/// The store's lock, when `generation` is still current and still needs
+/// the start's verification once it is held; `None` otherwise (another
+/// activation came first, or the store cannot be read: logged).
+async fn still_unverified(
+    s: &Settle,
+    generation: GenerationId,
+) -> Option<andromeda_harness::store::StoreLock> {
+    let store = s.store.clone();
+    let locked = tokio::task::spawn_blocking(move || -> Result<Option<_>, String> {
+        let lock = store.lock().map_err(|e| e.to_string())?;
+        let current = store.pointers().map_err(|e| e.to_string())?.current;
+        let still = current == Some(generation)
+            && store
+                .meta(generation)
+                .map_err(|e| e.to_string())?
+                .needs_start_verify();
+        Ok(still.then_some(lock))
+    })
+    .await;
+    match locked {
+        Ok(Ok(Some(lock))) => Some(lock),
+        Ok(Ok(None)) => {
+            tracing::info!(%generation, "another activation came first: nothing to verify at the start");
+            None
+        }
+        Ok(Err(why)) => {
+            tracing::error!(error = %why, "the start's verification could not lock the store");
+            None
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "the start's verification could not lock the store");
+            None
+        }
+    }
 }
 
 /// [`Parts`] for a start's verification: the generation every part was
@@ -1031,8 +1092,12 @@ fn done<T: Send + 'static>(value: T) -> PortFuture<'static, Result<T, String>> {
 }
 
 impl ReloadPorts for Started<'_> {
+    /// The real reload: it compiles the generation's rules with the
+    /// built-in ones again (what step 9 did) and puts them in force, which
+    /// is what `policy.load` checks (#395 review blocker: answered here, the
+    /// check found nothing reloaded and failed every start).
     fn policy(&self) -> PortFuture<'_, Result<PolicyReloaded, String>> {
-        done(PolicyReloaded::default())
+        self.0.policy()
     }
     fn gateway(&self) -> PortFuture<'_, Result<GatewayReloaded, String>> {
         done(GatewayReloaded {

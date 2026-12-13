@@ -2448,6 +2448,14 @@ impl Booted {
                     }
                     tracing::error!(%change, %why, "the current generation failed its verification at the start and was not rolled back: it stays, for a person");
                 }
+                AtStart::Change {
+                    change,
+                    settled: Settled::Verified(_),
+                } => {
+                    if let Err(e) = changes.verified_at_start(change, Utc::now()).await {
+                        tracing::error!(%change, error = %e, "the verified change's record could not say so");
+                    }
+                }
                 other => tracing::info!(outcome = ?other, "the start's verification is done"),
             }
         }))

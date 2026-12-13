@@ -337,8 +337,11 @@ change_ttl_seconds = 86400              # 变更类（F04）
       - 第 12 步绑不上套接字（`socket_in_use`）退回本次的计数；
       - 其他启动被拒，除非是代际自己的原因（第 8 步，或 `generation_policy_invalid`），也退回本次的计数（F07-A6）。
     - **启动时的验证**（T08 §4.8 第 9 步，Track A 的 T04-12 回答，协调方 2026-12-13）：内核开始服务之后（第 13、14 步之后，LISA 与各服务刚按这一代拉起），当前代际没有验证结果、来源是变更或出厂层更新、又不是第 1 代时（`Meta::needs_start_verify`），后台跑一次与激活相同的检查：`policy.load`、这一代每个服务的 `service.ready`、`lisa.health`、相对父代际变了的工具的 `tool.selftest`，模型可能变了且录入了 key 时的 `model.route`。什么都不重载（每个部件已经跑着这一代），结果写进 `meta.json`。实现在 [`activation.rs`](../../../crates/andromeda-daemon/src/activation.rs) 的 `verify_at_start`，由 `serve` 调用，测试在 `tests/step8.rs`。
-      - 变更的代际按 `settle` 收尾：失败时在它仍是当前时回滚到它替换掉的代际（`rollback_if_current`，提出者 `system`，审计 `generation.rolled_back`），变更记录随之转 `rolled_back`；回滚不成时保持当前、内核上下文指向它，失败记录是给人的待处理项。
-      - **出厂层更新失败不回滚**：回滚用的是当前镜像的出厂层（F07 §3），回到它的父代际只会再做出相同的内容。失败记录写进 `meta.json`，就是给人的待处理项（T04-12），内核上下文指向它。
+      - 变更的代际按 `settle` 收尾：失败时在它仍是当前时回滚到它替换掉的代际（`rollback_if_current`，提出者 `system`，审计 `generation.rolled_back`），变更记录随之转 `rolled_back`；通过时记录的 `result` 改为 `verified: true`（`verified_at: "start"`），之后的启动不再当它未验证；回滚不成时保持当前、内核上下文指向它，失败记录是给人的待处理项。
+      - `policy.load` 用真实的重载（重新编译这一代的规则并生效，即第 9 步做过的），不是假答；当前代际在存储锁下重新确认（仍是当前、仍未验证）后才开始检查，锁一直持有到结果写下，并发的激活不会让结果记到别的代际上（#395 评审）。
+      - **已知缺口**：LISA 预检 P4（#372）在第 13 步拉起 `lisa` 之前采纳自由漂移，可能盖过还没验证的出厂层更新或变更代际，新的当前代际是漂移代际，不再在启动时验证。由 Track A 在 #372 与本 PR 都合并后补上（`drift::adoption_held` 在当前代际 `needs_start_verify` 时暂缓采纳，协调方的第 17 项）。
+      - **出厂层更新失败不回滚**：回滚用的是当前镜像的出厂层（F07 §3），回到它的父代际只会再做出相同的内容（`factory_digest` 不变，还可能把失败的覆盖带回来）。失败记录写进 `meta.json`，就是给人的待处理项（T04-12），内核上下文指向它；健康检查里看得到它要等 Track A 的 #385（`current_verified`），在那之前只有日志与 `meta.json`。
+        - **人能做的**：覆盖在新出厂层上出问题时（例如一个操作员加的工具的自检、一个变更带来的服务），`sudo andromeda rescue factory-reset --level harness` 回到只有出厂层的代际（回滚到第 1 代，`tests/step8.rs` 有测试），修好后再回滚到带覆盖的代际。`rescue rollback --last-good` 在这里**没用**：更新原样带着覆盖，回滚会再做出相同的内容。出厂层本身有问题（镜像缺陷）时，换回上一个镜像、挂同一组卷启动（手工步骤，没有测试）。
       - 安全模式拉住服务时不跑（它们的 `service.ready` 会因被拉住而失败，与代际无关）；停止时还在跑的验证被打断，结果没写下，下次启动再验。回滚产生的代际、回退、漂移采纳都不在启动时验证。
       - 回滚这里不跑软件包步骤（`NoPackages`）：执行器的软件包步骤随 T08-10（#380）接上。
     - **下次启动回滚的变更记录**：运行中验证失败、没回滚成的变更是 `applied`（`verified: false`）；下次启动第 8 步的 `failed_current` 回滚它的代际时，`ChangeService::recovered` 把这条记录转 `rolled_back`（`result` 保留它做出的代际，`rolled_back_at: "start"`，内核审计 `change.rejected`）。这是"终态不再变"唯一的例外，只对未验证的 `applied`；验证过的 `applied` 从不在恢复时变动。这一轮的列表因崩溃丢了时，`settle_stuck` 也会按存储的回答处理这样的记录。

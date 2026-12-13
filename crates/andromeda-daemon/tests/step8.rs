@@ -1236,7 +1236,16 @@ async fn an_unverified_change_is_verified_at_the_start() {
     assert_eq!(verified, change);
     assert!(store(&paths).meta(g(2)).unwrap().verify.unwrap().ok);
     assert_eq!(current(&paths), g(2));
-    assert!(seen.reloads.lock().unwrap().is_empty(), "nothing reloads");
+    // Only the rules are read again (what `policy.load` checks): nothing
+    // else reloads, every other part just started on it.
+    let reloads: Vec<String> = seen
+        .reloads
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, r)| r.clone())
+        .collect();
+    assert_eq!(reloads, ["policy"]);
     let checks: Vec<String> = seen
         .checks
         .lock()
@@ -1294,13 +1303,14 @@ async fn an_unverified_change_that_fails_at_the_start_is_rolled_back() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].kind, "generation.rolled_back");
     assert_eq!(entries[0].change, Some(change));
-    // Only the rollback's generation reloaded.
+    // The failed generation only read its rules again (`policy.load`);
+    // the rollback's generation reloaded as any activation does.
     assert!(
         seen.reloads
             .lock()
             .unwrap()
             .iter()
-            .all(|(g3, _)| *g3 == g(3))
+            .all(|(n, what)| *n == g(3) || what == "policy")
     );
     assert_eq!(*seen.settled.lock().unwrap(), [g(3)]);
 }
@@ -1329,6 +1339,22 @@ async fn a_factory_update_that_fails_at_the_start_stays_current() {
     assert_eq!(
         verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now()).await,
         None
+    );
+    // The person's way out when the overlay is what fails on the new
+    // factory layer: `rescue factory-reset --level harness`, a rollback to
+    // generation 1 (the factory layer alone). `rollback --last-good` would
+    // make the same content again, the update having carried the overlay.
+    let reset = andromeda_harness::apply::rollback_leaving_packages(
+        &store(&paths),
+        &layout(&paths),
+        g(1),
+        Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(current(&paths), reset.generation);
+    assert_eq!(
+        store(&paths).manifest(reset.generation).unwrap().entries,
+        Vec::new()
     );
 }
 
@@ -1426,5 +1452,65 @@ async fn a_current_generation_that_cannot_be_materialized_has_a_way_back() {
         store.meta(g(3)).unwrap().source,
         Source::Rollback { to: g(1) }
     );
+    kernel.stop("test").await;
+}
+
+/// #395 review blocker, with the kernel's real parts: the start's
+/// verification of a factory update and of `rescue reset-routes`'s
+/// generation (a change's, no classification) runs `policy.load` against
+/// the rules really reloaded, and it passes. Adversarial: answering the
+/// policy reload without doing it made `policy.load` fail every start,
+/// rolling back every reset-routes generation and recording every factory
+/// update failed. The other checks (LISA, the routes) are not running here
+/// and may fail: only `policy.load` is asserted.
+#[tokio::test]
+async fn the_start_verifies_policy_load_with_the_real_parts() {
+    let f = fixture!();
+    let (paths, _) = unverified_change(&f).await;
+    set_source(&paths, 2, Source::FactoryUpdate {}, None);
+    let kernel = f.boot().await.unwrap();
+    let audit = Audit::default();
+    let parts = kernel.kernel_parts();
+    verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .unwrap();
+    let policy_load = |n: u64| {
+        store(&paths)
+            .meta(g(n))
+            .unwrap()
+            .verify
+            .unwrap()
+            .checks
+            .into_iter()
+            .find(|c| c.name == "policy.load")
+    };
+    assert_eq!(policy_load(2).map(|c| c.ok), Some(true), "factory update");
+    kernel.stop("test").await;
+
+    // `rescue reset-routes`: overlaid routes reset, a change of no record.
+    let routes = apply_at(
+        &paths,
+        current(&paths).get(),
+        "models/routes.toml",
+        "schema = 1\n",
+    );
+    apply::acknowledge(&layout(&paths), &routes).unwrap();
+    set_verify(&paths, current(&paths).get(), true);
+    let reset = andromeda_harness::apply::reset_routes(&store(&paths), &layout(&paths), Utc::now())
+        .unwrap();
+    apply::acknowledge(&layout(&paths), &reset.change).unwrap();
+    let made = reset.generation.get();
+    assert!(
+        store(&paths)
+            .meta(reset.generation)
+            .unwrap()
+            .needs_start_verify()
+    );
+    let kernel = f.boot().await.unwrap();
+    let parts = kernel.kernel_parts();
+    verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(policy_load(made).map(|c| c.ok), Some(true), "reset-routes");
     kernel.stop("test").await;
 }

@@ -1386,6 +1386,36 @@ impl ChangeService {
         }))
     }
 
+    /// An `applied` record marked `verified: false` whose generation the
+    /// start's verification passed (T04 §4.3 step 8, #395 review): its
+    /// `result` says `verified: true` from now on (`verified_at: "start"`),
+    /// so it is not taken for unverified at every later start. Any other
+    /// record is left as it is: `Ok(None)`.
+    ///
+    /// # Errors
+    /// The record could not be stored.
+    pub async fn verified_at_start(
+        &self,
+        change: ChangeId,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ChangeRecord>, ChangeError> {
+        let _w = self.writes.lock().await;
+        let Some(mut rec) = self.get(change) else {
+            return Ok(None);
+        };
+        if !unverified_applied(&rec) {
+            return Ok(None);
+        }
+        if let Some(result) = rec.result.as_mut().and_then(Value::as_object_mut) {
+            result.remove("code");
+            result.remove("message");
+            result.insert("verified".into(), json!(true));
+            result.insert("verified_at".into(), json!("start"));
+        }
+        rec.updated_at = now;
+        self.book.store(rec).map(Some)
+    }
+
     /// An `applied` record marked `verified: false` whose generation a
     /// start rolled back (step 8's `failed_current`, T04-12's person's
     /// item, coordinator 2026-12-13): `rolled_back`, its `result` keeping
