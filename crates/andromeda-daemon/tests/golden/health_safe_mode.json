@@ -1,3 +1,8 @@
-{"inactive":{"active":false,"since":null,"service":null},
- "marker":{"active":true,"since":"2026-12-06T12:00:00Z","service":"lisa"},
- "unreadable":{"active":true,"since":null,"service":null}}
+{"inactive":{"active":false,"since":null,"service":null,"needs_person":null},
+ "marker":{"active":true,"since":"2026-12-06T12:00:00Z","service":"lisa","needs_person":null},
+ "unreadable":{"active":true,"since":null,"service":null,"needs_person":null},
+ "needs_person":{"active":true,"since":"2026-12-06T12:00:00Z","service":"lisa",
+                 "needs_person":{"generation":2,"to":1,
+                                 "why":"the change back is not one the system may make without asking (T02)"}},
+ "needs_person_viewer":{"active":true,"since":"2026-12-06T12:00:00Z","service":"lisa",
+                        "needs_person":{"generation":2,"to":1,"why":null}}}
