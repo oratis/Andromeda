@@ -777,8 +777,10 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
   `model.route` 由网关的 `Prober` 以内核主体探测缺省（`chat`）路由的服务商，模型须在其列表里（`ProbeResult::route_ok`）；`route_key_stored` 看缺省路由的服务商是否不需要 key 或 key 已录入；没有缺省路由时也计划这项检查，让它报错失败，而不是被跳过（#383 评审，ADR 0007）。没有网关的 `KernelParts`（部分测试）对这两项写明缺网关。
 - **工具的端口**：`reload.tools` 没有东西要发：MCP 服务器（T09）是 LISA 的子进程，启动时读代际的工具（T09 §4.6；LISA 不处理 `list_changed`，T11 §12 第 10 条），而每个 `Tool` 变更都重启 `lisa`（`ReloadPlan`），这次重启就是它的重载。
 - **`tool.selftest`**（[`selftest.rs`](../../../crates/andromeda-daemon/src/selftest.rs)）：改变的工具声明了自检时，经内核自己的执行路径（`Booted.executor`，`ExecService::start` 以 `ExecOrigin::Kernel`，与 T08 的软件包步骤相同，`KernelParts::with_selftests`）运行，
-  按工具被调用时的样子（T09 §4.6）：程序在新代际的工具目录里（视图解析一次，不跟着链接走）、`cwd` 为工作区、最小环境、`requires.files` 给出的写根、`requires.network` 非空才走白名单、它的 profile 与内存和输出上限、自检的 `timeout_seconds` 作墙钟；
+  按工具被调用时的样子（T09 §4.6）：程序在新代际的工具目录里（视图解析一次，不跟着链接走）、`cwd` 为工作区、最小环境、`requires.files` 给出的写根、它的 profile 与内存和输出上限、自检的 `timeout_seconds` 作墙钟；
   退出码 0 才通过，其余结束方式（非零、超时、被杀）与起不来都失败并带上 stderr 的末尾。没有执行器时失败并说明，变更回滚。
+  **不联网**（#387 评审）：内核来源的执行带不了主机（`ExecOrigin::Kernel` 没有这一项），`allowlist` 只能得到 T06 的 `Live` 出网授权：今天网关一律拒绝（`live_grant_pending`），将来判定时又会比工具的 `requires.network` 宽。
+  所以自检一律离线运行，需要联网的自检会失败，直到执行器能带上主机（T06 后续）；它不会拿到清单之外的东西。
 - **别的部分的端口**一律失败并写明缺什么（`activation::missing`），而不是默认通过，所以需要它们的变更会被回滚：界面面板（T13，T08-16 推迟到 v0.3）、通道服务（T11 M2，本构建不运行）、`packages.present`（T08-10，Track B）。
 - **还没接上的**：生产用的 `Applier`（T08-7 第二部分，Track B）在 `apply` 与写下 `generation.activated` 之后调用 `settle`，把 `Settled::RolledBack` 映射成 `rolled_back`（`ChangeService::failed` 目前把未知的失败码退回 `approved`，需要为验证失败加一个转 `rolled_back` 的码），`Settled::Superseded` 同样不是 `applied`；
   v1 任务接口的规则（`TaskService::with_rules`）仍是启动时的（v0.2 里没有东西信任 v1 的任务）；漂移扫描的接线（本行的另一半）未做。

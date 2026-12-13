@@ -8,10 +8,17 @@
 //! the tool's own manifest, as it runs when the harness calls it (T09
 //! §4.6): the program inside the new generation's tool directory, `cwd`
 //! the workspace, the minimal environment, the write roots its
-//! `requires.files` grants, network only when `requires.network` names
-//! hosts, its profile, its memory and output limits, and the selftest's
-//! `timeout_seconds` as the wall clock. Without an executor the check
-//! fails (the change rolls back), saying so.
+//! `requires.files` grants, its profile, its memory and output limits, and
+//! the selftest's `timeout_seconds` as the wall clock. Without an executor
+//! the check fails (the change rolls back), saying so.
+//!
+//! **No network** (#387 review): a kernel-origin execution cannot name
+//! hosts (`ExecOrigin::Kernel` carries none), so an `allowlist` run would
+//! get T06's `Live` egress grant, which the gateway refuses today
+//! (`live_grant_pending`) and which, once it is decided, would reach beyond
+//! the tool's `requires.network`. The selftest runs offline instead: one
+//! that needs its hosts fails until the executor can carry them (a T06
+//! follow-up); it never gets more than its manifest.
 
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -113,11 +120,8 @@ pub fn request(paths: &Paths, view: &Path, name: &str) -> Result<ExecRequest, St
         .filter(|need| matches!(need.access, Access::Write | Access::ReadWrite))
         .map(|need| PathBuf::from(need.root.replace("${workspace}", &workspace_text)))
         .collect();
-    let network = if manifest.requires.network.is_empty() {
-        NetworkNeed::None
-    } else {
-        NetworkNeed::Allowlist
-    };
+    // Offline, whatever `requires.network` names (module doc).
+    let network = NetworkNeed::None;
     let profile = manifest
         .requires
         .profile
@@ -253,9 +257,10 @@ timeout_seconds = 10
 
     /// The selftest runs as the tool runs (T09 §4.6): its program in the
     /// tool directory, `cwd` the workspace, minimal environment, the write
-    /// roots `requires.files` grants (not the read ones), an allowlist when
-    /// `requires.network` names hosts, its profile and limits, the
-    /// selftest's timeout as the wall clock; no session, no terminal.
+    /// roots `requires.files` grants (not the read ones), its profile and
+    /// limits, the selftest's timeout as the wall clock; no session, no
+    /// terminal; and no network even when `requires.network` names hosts
+    /// (#387 review: a kernel-origin run cannot carry them).
     #[test]
     fn the_selftest_runs_under_the_tools_own_manifest() {
         let (_dir, paths, view) = volume(TOOL);
@@ -282,7 +287,7 @@ timeout_seconds = 10
         assert_eq!(args, &["--selftest", "quick"]);
         assert_eq!(cwd, &paths.workspace());
         assert_eq!(*env, EnvPolicy::Minimal);
-        assert_eq!(*network, NetworkNeed::Allowlist);
+        assert_eq!(*network, NetworkNeed::None, "offline despite .example.org");
         assert_eq!(write_roots, &[paths.workspace().join("out")]);
         assert_eq!(limits.wall_seconds, 10);
         assert_eq!(limits.memory_bytes, Some(268_435_456));
