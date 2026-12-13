@@ -639,5 +639,61 @@ fn parse_pax(mut records: &[u8]) -> Result<(Option<String>, Option<u64>), String
     Ok((path, size))
 }
 
+/// The fuzz targets' entry point (`fuzz/`, and `tests/fuzz_smoke.rs` on
+/// stable): never panics, whatever `data` is. An archive the reader
+/// accepts is written back and read again, and must give the same entries.
+#[doc(hidden)]
+pub mod fuzzing {
+    use super::{Entry, Kind, Reader, Writer};
+
+    /// Every entry of `data` with its bytes, or `None` once the reader
+    /// refuses it.
+    #[must_use]
+    pub fn entries(data: &[u8]) -> Option<Vec<(Entry, Vec<u8>)>> {
+        let mut reader = Reader::new(data);
+        let mut out = Vec::new();
+        while let Some(entry) = reader.next_entry().ok()? {
+            let mut bytes = Vec::new();
+            if entry.kind == Kind::File {
+                reader.copy_data(&mut bytes).ok()?;
+            }
+            out.push((entry, bytes));
+        }
+        Some(out)
+    }
+
+    /// The reader on `data`; an accepted archive round-trips through the
+    /// writer.
+    ///
+    /// # Panics
+    /// When an accepted archive does not read back the same after the
+    /// writer writes it: the writer and the reader disagree.
+    pub fn read(data: &[u8]) {
+        let Some(first) = entries(data) else {
+            return;
+        };
+        let mut writer = Writer::new(Vec::new());
+        for (entry, bytes) in &first {
+            let written = match entry.kind {
+                Kind::Dir => writer.dir(&entry.path, entry.mode, &entry.owner),
+                Kind::File => writer.file(
+                    &entry.path,
+                    entry.mode,
+                    &entry.owner,
+                    entry.size,
+                    &mut &bytes[..],
+                ),
+            };
+            // The writer is stricter on owners (at most 31 graphic bytes);
+            // what it refuses is not a disagreement.
+            if written.is_err() {
+                return;
+            }
+        }
+        let again = writer.finish().expect("writing to memory");
+        assert_eq!(entries(&again).as_ref(), Some(&first), "round trip");
+    }
+}
+
 #[cfg(test)]
 mod tests;

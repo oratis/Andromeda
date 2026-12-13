@@ -331,3 +331,107 @@ fn pax_records_count_their_own_length() {
         assert_eq!(len, record.len(), "{}", value.len());
     }
 }
+
+/// The fuzz seeds (`fuzz/seeds/reader/`): one archive per refusal, and
+/// accepted ones (`valid-*`). Run with `--ignored` to write them again.
+#[test]
+#[ignore = "writes fuzz/seeds/reader"]
+fn write_fuzz_seeds() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/reader");
+    std::fs::create_dir_all(&dir).unwrap();
+    let valid = archive(|w| {
+        w.dir("andromeda-state", 0o700, "kernel").unwrap();
+        w.file(
+            "andromeda-state/EXPORT.json",
+            0o600,
+            "kernel",
+            2,
+            &mut &b"{}"[..],
+        )
+        .unwrap();
+        w.file(
+            &format!("andromeda-state/{}", "d".repeat(150)),
+            0o600,
+            "harness",
+            600,
+            &mut &[7_u8; 600][..],
+        )
+        .unwrap();
+    });
+    let empty = archive(|_| {});
+    let mut padded = valid.clone();
+    padded.extend_from_slice(&[0; 4 * BLOCK]);
+    let mut garbage = valid.clone();
+    garbage.extend_from_slice(b"garbage");
+    let mut short = archive(|w| {
+        w.file("a", 0o600, "kernel", 600, &mut &[1_u8; 600][..])
+            .unwrap();
+    });
+    short.truncate(BLOCK + 100);
+    let mut no_end = archive(|w| w.file("a", 0o600, "kernel", 3, &mut &b"abc"[..]).unwrap());
+    no_end.truncate(2 * BLOCK);
+    let mut bad_pad = archive(|w| w.file("a", 0o600, "kernel", 3, &mut &b"abc"[..]).unwrap());
+    bad_pad[BLOCK + 10] = b'!';
+    let mut bad_sum = raw("x", b'0', 0, |_| {});
+    bad_sum[0] = b'y';
+    let pax = |record: Vec<u8>| {
+        let header = raw("PaxHeader", b'x', record.len() as u64, |_| {});
+        blocks(&[&header, &record, &raw("x", b'0', 0, |_| {})])
+    };
+    let seeds: Vec<(&str, Vec<u8>)> = vec![
+        ("valid-archive", valid),
+        ("valid-empty", empty),
+        ("valid-padded", padded),
+        ("hardlink", blocks(&[&raw("x", b'1', 0, |_| {})])),
+        (
+            "symlink",
+            blocks(&[&raw("x", b'2', 0, |h| {
+                h[157..168].copy_from_slice(b"/etc/shadow");
+            })]),
+        ),
+        ("chardev", blocks(&[&raw("x", b'3', 0, |_| {})])),
+        ("blockdev", blocks(&[&raw("x", b'4', 0, |_| {})])),
+        ("fifo", blocks(&[&raw("x", b'6', 0, |_| {})])),
+        ("gnu-sparse", blocks(&[&raw("x", b'S', 0, |_| {})])),
+        (
+            "gnu-longname",
+            blocks(&[&raw("././@LongLink", b'L', 0, |_| {})]),
+        ),
+        ("global-header", blocks(&[&raw("x", b'g', 0, |_| {})])),
+        ("pax-sparse", pax(pax_record("GNU.sparse.map", "0,10"))),
+        ("pax-linkpath", pax(pax_record("linkpath", "/etc/shadow"))),
+        ("pax-dotdot", pax(pax_record("path", "../outside"))),
+        (
+            "pax-oversize",
+            pax(pax_record("size", &(MAX_FILE + 1).to_string())),
+        ),
+        ("absolute", blocks(&[&raw("/etc/passwd", b'0', 0, |_| {})])),
+        ("dotdot", blocks(&[&raw("a/../../b", b'0', 0, |_| {})])),
+        (
+            "duplicate",
+            blocks(&[&raw("a", b'0', 0, |_| {}), &raw("a", b'0', 0, |_| {})]),
+        ),
+        ("bad-checksum", blocks(&[&bad_sum])),
+        (
+            "gnu-magic",
+            blocks(&[&raw("x", b'0', 0, |h| {
+                h[257..263].copy_from_slice(b"ustar ");
+            })]),
+        ),
+        (
+            "base256-size",
+            blocks(&[&raw("x", b'0', 0, |h| h[124] = 0x80)]),
+        ),
+        (
+            "dir-with-data",
+            blocks(&[&raw("d/", b'5', 1, |_| {}), b"x"]),
+        ),
+        ("size-mismatch", short),
+        ("no-end-marker", no_end),
+        ("nonzero-padding", bad_pad),
+        ("trailing-garbage", garbage),
+    ];
+    for (name, bytes) in seeds {
+        std::fs::write(dir.join(format!("{name}.tar")), bytes).unwrap();
+    }
+}
