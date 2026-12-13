@@ -214,8 +214,8 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 | 2 | 用法错误（clap 的默认值）。`gate pre` 的“阻断”也是 2：解析失败必须等同于阻断 |
 | 3 | 连不上 `andromedad` |
 | 4 | 主体无权：401、403 `forbidden` |
-| 5 | 被策略拒绝或需要先获批准：403 `ring0_immutable`、422 `approval_required`、`posture_violation`、等待的批准被拒绝或过期 |
-| 6 | 冲突：409 的各个码 |
+| 5 | 被策略拒绝，或调用需要先获批准：403 `ring0_immutable`、422 `approval_required`、`posture_violation`、等待的批准被拒绝或过期（操作员的变更要求批准时是 6，见下一行） |
+| 6 | 冲突：409 的各个码；操作员的变更留着等待批准（`rescue reset-routes` 在线形式与 `setup`：T02 要求批准时不撤回，说出 `andromeda approvals approve` 与 `andromeda change apply`，协调方 2026-12-13，发布事项 35 之后）。`--json` 的错误码分开：等待批准为 `awaiting_approval`，被别的代际取代为 `generation_conflict` |
 | 7 | 不存在：404 |
 | 8 | 检查未通过：`doctor` 有失败项、`audit verify` 链损坏、`keys test` 探测失败、`rescue reset-routes` 在线应用的新代际没有通过验证（已回滚，或没能回滚、需要人处理） |
 | 9 | 系统处于紧急停止，或预算用尽（429） |
@@ -277,7 +277,9 @@ andromeda keys test [<PROVIDER>]
   - key 照 `keys add` 的方式取：参数里的 key 拒绝且不回显；`--key-file <PATH>` 须是普通文件、属主为调用者或 root、属组与其他用户不可读，在打开的文件上检查；`-` 从 stdin 读到结束（stdin 是终端时拒绝）。存在服务商引用的名称下（`PUT /v2/secrets/{name}`，`source` 为 `file` 或 `stdin`），文件来源时提示删除。
   - 探测带上路由要用的模型（`POST /v2/models/probe {"provider","model"}`）：失败，或服务商列表里没有这个模型（`model_listed: false`，激活的 `model.route` 验证同样会失败），key 保留、不写路由，退出码 8；探测端点不存在（404）时说明未验证并继续。
   - 路由（T05 §4.5.1）：`chat` 与 `triage` 都是这个服务商与模型（plan、execute、summarize 继承它们），今天显式写着的其他用途（如 `embed`）保留，`[fallback]` 与 `[[allow]]` 照 `GET /v2/models/routes` 编译出的样子保留；以文本写出（CLI 的 `toml` 只解析）。
-    作为 operator 的变更提交与应用（与 `rescue reset-routes` 在线形式共用的 [`opchange`](../../../crates/andromeda-cli/src/cmd/opchange.rs)）：主体分离完整时由 andromedad 自己批准（T02 §4.10 第 3 行）；T02 要求批准时（发布事项 35 之后）变更留着等待批准、不撤回，说出要批准的审批项（`andromeda approvals approve <审批 id>`，取自决定的 `approval`；没有或不像一个 id 时指向 `andromeda approvals list`）与之后要应用的变更（`andromeda change apply <变更 id>`），退出码 6，不等待也不轮询，路由在变更应用之后才改变；
+    作为 operator 的变更提交与应用（与 `rescue reset-routes` 在线形式共用的 [`opchange`](../../../crates/andromeda-cli/src/cmd/opchange.rs)）：主体分离完整时由 andromedad 自己批准（T02 §4.10 第 3 行）；T02 要求批准时（发布事项 35 之后）变更留着等待批准、不撤回，说出要批准的审批项（`andromeda approvals approve <审批 id>`，取自决定的 `approval`，须是 v4 UUID，否则指向 `andromeda approvals list`）与之后要应用的变更（`andromeda change apply <变更 id>`），退出码 6（`--json` 的错误码 `awaiting_approval`），不等待也不轮询，路由在变更应用之后才改变；
+    已有一个同样的变更在等待（`GET /v2/changes?state=awaiting_approval` 里摘要相同，摘要覆盖基准、提议者、操作与分类，再 `GET` 一次核对仍在等待、摘要相同）时撤回这次的副本、说出先前那个（等待的变更计入批准的待处理上限，与 LISA 共用，重跑不会越积越多）；
+    启用服务商时，等待批准的变更同样先过 `models/providers.toml` 的预览证明（预览在任何状态都可取），不过就撤回、退出码 1，不会让人去批准一个未经核对的整文件替换；变更 id 与审批 id 都须是 v4 UUID 才会写进命令（#439 评审）；
     被拒绝时退出码 5（deny 或策略码）或 1（校验）；提交时基准代际已过期（`rejected` 且原因码为 `generation_conflict`）与应用时 409 一样算被取代，退出码 6、重新运行；验证失败已回滚 8；被别的代际取代 6；已应用但验证失败且没能回滚 8（给出 `doctor` 与 `rescue rollback --last-good`）；没有应答 1，点名变更。key 存入之后的失败都说 key 已保存、路由不变（不说“什么都没有写入”）；应答缺字段时，提交之后的说不知道变更是否已提交、什么都没有应用。成功时 `已激活代际 N（变更 …）：chat · plan · execute · triage · summarize → <服务商> <模型>。验证通过。`
   - `--json`：stdout 一个对象 `{"secret","created","probe","change","generation","routes"}`（`routes` 为之后的 `GET /v2/models/routes`；只录 key 时为之前的、`change` 与 `generation` 为 `null`）。
     key 存入之后的每种失败（探测出错或失败、变更被拒、被取代、回滚、未验证、没有应答）也先输出这个对象，`change` 为提交了的变更（没有则 `null`），`generation` 为已应用但未验证的代际（否则 `null`），`routes` 为 `null`，再以对应的退出码结束。
@@ -317,7 +319,9 @@ andromeda keys test [<PROVIDER>]
     预览删去设置（合成的，或出厂文件下面接着管理员的价格表）、摘要不同、截断、不是文本时撤回变更、不应用、退出 1；预览端点不存在时退出 7，期间开始紧急停止时退出 9）、
     `the_menu_says_enabling_needs_an_approval`（主体分离不是 `full` 时菜单 `2` 也先说明）、
     `the_wizard_refuses_to_enable_what_the_view_shows_in_the_way`（覆盖、开了计价、缺 `pricing_enabled`、服务商与路由不是同一代际，都在选模型之前拒绝、不提交）、
-    `enabling_without_full_separation_is_said_and_left_waiting`（主体分离不是 `full`：第 1 步说明，要求批准时变更留着、说出审批项与 `change apply`、退出 6，说明点名启用、不说 key 已保存）、
+    `enabling_without_full_separation_is_said_and_left_waiting`（主体分离不是 `full`：第 1 步说明，要求批准时先过预览证明，再留着、说出审批项与 `change apply`、退出 6，说明点名启用、不说 key 已保存，不发 `decide`；预览显示会删去价格表时撤回、退出 1，不叫人去批准）、
+    `a_waiting_change_has_its_own_json_code`（`--json` 下等待批准为 `awaiting_approval`、过期基准为 `generation_conflict`，都是退出 6）、
+    `a_rerun_names_the_change_already_waiting`（已有同样的变更在等待：说出它与它的审批项、撤回这次的副本、不应用；变更 id 不是 v4 UUID 时退出 1、之后什么都不发）、
     `an_unreadable_provider_list_asks_nothing`（缺 `providers` 数组、`secret` 是数字、不合法或缺失、缺 `enabled`、`secret_present` 不是布尔：终端上与非交互形式都退出 1、什么都不问不写）、
     `failures_in_step_2_are_said_as_they_are`（探测请求出错时给 r/k/s；`PUT` 被 403 拒绝时退出 4；`s` 的 `DELETE` 失败时说 key 仍保存着、结束时列出它；结束只给一条说明，不说“什么都没有改”）、
     `the_wizard_asks_nothing_under_the_stop`（紧急停止 9、`stopped.active` 缺失 1，都只发了 `GET /v2/health`）；没有终端时的拒绝在 `refusals_write_nothing` 里。
@@ -1215,7 +1219,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
     - `approved`：接着应用；
     - `awaiting_approval`（主体分离降级，或放宽了什么）：批准走 §4.6.3 的流程（协调方 2026-12-13）；发布事项 35 之后 `approvals approve` 能批准变更（与 console 同样核对），没有自动应用，所以变更**留着等待批准**，不撤回、不决定、不应用（#409 的后续）：
       说出变更 id、T02 的原因码、要批准的审批项（`andromeda approvals approve <审批 id>`，取自决定的 `approval`；没有或不像一个 id 时指向 `andromeda approvals list`）与之后的 `andromeda change apply <变更 id>`，并指出直接模式：停掉 andromedad，再 `sudo andromeda rescue reset-routes`；
-      什么都还没有应用，退出 6，不等待也不轮询。`--yes` 不批准任何东西。（发布事项 35 之前的过渡做法是撤回变更、退出 5。）
+      什么都还没有应用，退出 6（`--json` 的错误码 `awaiting_approval`；被取代仍是 6，错误码 `generation_conflict`），不等待也不轮询。已有同样的变更在等待时撤回这次的副本、说出先前那个（同 `setup`）。`--yes` 不批准任何东西。（发布事项 35 之前的过渡做法是撤回变更、退出 5。）
     - `rejected`：原因码为 `generation_conflict`（提交时基准代际已过期，#434 评审）时与应用时的 409 相同，没有应用、退出 6、重新运行；否则 `decision.effect` 为 `deny` 或原因码是策略码（`failure.rs`）时退出 5；否则（`decision` 为空，如校验失败）退出 1，与 422 `invalid_change` 相同；原因码取 `decision.reasons`，没有时取 `result.code`；不应用；
     - 其他状态说结果不知道、点名变更、退出 1。
     应答缺 `current`、`id` 或 `digest` 时说出缺了哪项（有变更 id 时点名它）、退出 1；缺 `current` 时什么都没有提交，提交的应答缺 `id` 或 `digest` 时说不知道变更是否已提交、什么都没有应用。
@@ -1235,7 +1239,8 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   `an_unrecorded_activation_leaves_its_journal`（审计日志对内核账户关闭时新代际生效、日志留着、退出 1，`rescue.invoked` 进了 `rescue.log`）、
   `reset_routes_puts_the_factory_routes_back`（模型文件回到出厂层，其余保留；`generation.activated`；再跑没有可重置的；在线读同一视图、什么都不提交）、
   `reset_routes_online_submits_and_applies`（只 `put` 不同的那个文件，内容是出厂层的字节；T02 允许时不经批准直接应用，应用带 `expected_digest`；输出新代际与覆盖留着的说明；把提交的操作交给存储本身在孪生卷上提议并生效，模型文件与出厂层逐字节相同、其余与密钥不变）、
-  `reset_routes_online_leaves_a_change_that_needs_an_approval_waiting`（`awaiting_approval` 时不撤回、不发 `decide`、不应用，`--yes` 下也一样；点名变更与原因码、`approvals approve <审批 id>`、`change apply <变更 id>` 与直接模式，退出 6；决定里没有审批 id 时指向 `approvals list`）、
+  `reset_routes_online_leaves_a_change_that_needs_an_approval_waiting`（`awaiting_approval` 时不撤回、不发 `decide`、不应用，`--yes` 下也一样；点名变更与原因码、`approvals approve <审批 id>`、`change apply <变更 id>` 与直接模式，退出 6；决定里没有审批 id 或不是 v4 UUID（如 `7d1e`）时指向 `approvals list`；`--json` 的错误码为 `awaiting_approval`）、
+  `reset_routes_online_names_an_equivalent_waiting_change`（已有摘要相同的变更在等待：撤回这次的副本，说出先前那个与它的审批项）、
   `reset_routes_online_says_what_became_of_the_change`（都用守护进程真实的应答形状：`verified: false` 退出 8，`--json` 也是 8、stdout 一个对象；422 `verification_failed` 说已回滚、退出 8；409 `generation_conflict` 退出 6；连接断开说结果不知道并点名变更）、
   `reset_routes_online_refusals_and_nothing_to_do`（201 `rejected` 不应用，校验失败退出 1，`deny` 或策略码退出 5，`generation_conflict` 退出 6、说重新运行；缺 `current` 什么都不提交；已等于出厂层时不提交）、
   `reset_routes_online_reads_only_the_current_generations_view`（`harness` 链接是另一代的视图时退出 6、什么都不提交）；单元测试 `resets_make_the_files_the_factorys`、`view_name_is_the_current_generations`（别的代际、`harness.d` 之外、不直接在里面的目标都拒绝）、`view_files_trust_nothing_they_meet`（链接的文件、`models/` 或视图本身，FIFO 不阻塞，目录，超过 1 MiB，都拒绝；去掉 `O_NOFOLLOW` 时它失败）、`base64_is_rfc_4648`、

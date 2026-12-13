@@ -725,9 +725,16 @@ fn keys(message: &KeysMsg) -> String {
             change,
             reasons,
             approval,
+            again,
             stored,
             enabling,
         } => {
+            let earlier = if *again {
+                " The same change was already waiting from an earlier run, so this run's copy was \
+                 withdrawn."
+            } else {
+                ""
+            };
             let approve = approval.as_ref().map_or_else(
                 || "the change's approval (`andromeda approvals list` shows it)".to_owned(),
                 |approval| format!("it with `andromeda approvals approve {approval}`"),
@@ -745,7 +752,7 @@ fn keys(message: &KeysMsg) -> String {
             };
             format!(
                 "andromedad asks for an approval of change {change} ({reasons}); the change is left \
-                 waiting.{why} Approve {approve}, then apply it with `andromeda change apply \
+                 waiting.{earlier}{why} Approve {approve}, then apply it with `andromeda change apply \
                  {change}`. {kept}"
             )
         }
@@ -2030,14 +2037,21 @@ fn rescue(message: &RescueMsg) -> String {
             change,
             reasons,
             approval,
+            again,
         } => {
+            let earlier = if *again {
+                " The same change was already waiting from an earlier run, so this run's copy was \
+                 withdrawn."
+            } else {
+                ""
+            };
             let approve = approval.as_ref().map_or_else(
                 || "the change's approval (`andromeda approvals list` shows it)".to_owned(),
                 |approval| format!("it with `andromeda approvals approve {approval}`"),
             );
             format!(
                 "andromedad asks for an approval of change {change} ({reasons}); the change is left \
-                 waiting and nothing was applied. Approve {approve}, then apply it with \
+                 waiting and nothing was applied.{earlier} Approve {approve}, then apply it with \
                  `andromeda change apply {change}`. Or stop andromedad (restart the container, or \
                  `systemctl stop andromedad`) and run `sudo andromeda rescue reset-routes`."
             )

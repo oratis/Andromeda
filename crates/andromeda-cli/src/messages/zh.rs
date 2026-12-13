@@ -626,9 +626,15 @@ fn keys(message: &KeysMsg) -> String {
             change,
             reasons,
             approval,
+            again,
             stored,
             enabling,
         } => {
+            let earlier = if *again {
+                "之前一次运行提交的同样变更已在等待批准，这次的副本已撤回。"
+            } else {
+                ""
+            };
             let approve = approval.as_ref().map_or_else(
                 || "批准该变更的审批项（`andromeda approvals list` 可以看到）".to_owned(),
                 |approval| format!("用 `andromeda approvals approve {approval}` 批准它"),
@@ -642,7 +648,7 @@ fn keys(message: &KeysMsg) -> String {
                 "变更应用之后路由才改变。"
             };
             format!(
-                "andromedad 要求批准变更 {change}（{reasons}）；变更留着等待批准。{why}请{approve}，再用 `andromeda change apply {change}` 应用它。{kept}"
+                "andromedad 要求批准变更 {change}（{reasons}）；变更留着等待批准。{earlier}{why}请{approve}，再用 `andromeda change apply {change}` 应用它。{kept}"
             )
         }
         KeysMsg::SetupRefused {
@@ -1741,13 +1747,19 @@ fn rescue(message: &RescueMsg) -> String {
             change,
             reasons,
             approval,
+            again,
         } => {
+            let earlier = if *again {
+                "之前一次运行提交的同样变更已在等待批准，这次的副本已撤回。"
+            } else {
+                ""
+            };
             let approve = approval.as_ref().map_or_else(
                 || "批准该变更的审批项（`andromeda approvals list` 可以看到）".to_owned(),
                 |approval| format!("用 `andromeda approvals approve {approval}` 批准它"),
             );
             format!(
-                "andromedad 要求批准变更 {change}（{reasons}）；变更留着等待批准，什么都还没有应用。请{approve}，再用 `andromeda change apply {change}` 应用它。或者停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。"
+                "andromedad 要求批准变更 {change}（{reasons}）；变更留着等待批准，什么都还没有应用。{earlier}请{approve}，再用 `andromeda change apply {change}` 应用它。或者停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。"
             )
         }
         RescueMsg::RoutesOnlineUnclear {

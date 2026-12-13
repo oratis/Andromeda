@@ -9,7 +9,11 @@
 //!   §4.6.3; release item 35 lets `approvals approve` approve a change,
 //!   checked as the console checks it). Nothing applies it on its own, so
 //!   each command names the approval to approve and the change to apply
-//!   then (`andromeda change apply`), and exits 6 without waiting.
+//!   then (`andromeda change apply`), and exits 6 without waiting. A rerun
+//!   does not pile up waiting changes (they count toward the approvals'
+//!   pending limit, shared with LISA): when an equivalent change (the same
+//!   digest: base, proposer, operations, classification) is already
+//!   waiting, this run's copy is withdrawn and the earlier one is named.
 //! - **Rejected**: T02's deny or a policy code is exit 5; a validation
 //!   refusal (`decision` null) is exit 1, as 422 `invalid_change` is (T10
 //!   §4.4); a stale base (`generation_conflict`) is no refusal of the
@@ -22,6 +26,7 @@
 
 use std::time::Duration;
 
+use andromeda_core::{ApprovalId, ChangeId};
 use serde_json::{Value, json};
 
 use crate::client::{Client, ClientError, Method};
@@ -37,12 +42,16 @@ pub(crate) enum Submitted {
         id: String,
         digest: String,
     },
-    /// T02 asks; the change waits for the approval `approval` (the
-    /// decision's, when andromedad gave one).
+    /// T02 asks; the change `id` (digest `digest`) waits for the approval
+    /// `approval` (the decision's, when it is an approval id). `again`:
+    /// an equivalent change was already waiting from an earlier run, so
+    /// this run's copy was withdrawn and `id` is the earlier one.
     NeedsApproval {
         id: String,
+        digest: String,
         reasons: String,
         approval: Option<String>,
+        again: bool,
     },
     /// Rejected at submission: `policy` when T02 denied it or its code is
     /// a policy code.
@@ -102,16 +111,21 @@ pub(crate) fn text(value: &Value) -> Option<String> {
 }
 
 /// `POST /v2/changes` with `body`; andromedad's answer and what T02 made
-/// of it. A change T02 asks about is withdrawn here (module doc).
+/// of it. A change T02 asks about is left waiting, or, when an equivalent
+/// one already waits, withdrawn for it (module doc).
 pub(crate) fn submit(client: &Client, body: &Value) -> Result<(Value, Submitted), SubmitError> {
     let proposed = client
         .send(Method::Post, "/v2/changes", Some(body))
         .map_err(SubmitError::Client)?;
     let change = &proposed["change"];
-    let id = text(&change["id"]).ok_or(SubmitError::Unclear {
-        field: "change.id",
-        change: None,
-    })?;
+    // A change id is printed in commands and put in request paths: only a
+    // real one is taken (#439 review).
+    let id = text(&change["id"])
+        .filter(|id| id.parse::<ChangeId>().is_ok())
+        .ok_or(SubmitError::Unclear {
+            field: "change.id",
+            change: None,
+        })?;
     let digest = text(&change["digest"]).ok_or_else(|| SubmitError::Unclear {
         field: "change.digest",
         change: Some(id.clone()),
@@ -127,10 +141,21 @@ pub(crate) fn submit(client: &Client, body: &Value) -> Result<(Value, Submitted)
     };
     let submitted = match change["state"].as_str() {
         Some("approved") => Submitted::Approved { id, digest },
-        Some("awaiting_approval") => Submitted::NeedsApproval {
-            id,
-            reasons: reasons(change).join(", "),
-            approval: text(&change["decision"]["approval"]).filter(|approval| whole(approval)),
+        Some("awaiting_approval") => match equivalent_waiting(client, &id, &digest) {
+            Some((earlier, record)) if withdraw(client, &id) => Submitted::NeedsApproval {
+                id: earlier,
+                digest,
+                reasons: reasons(&record).join(", "),
+                approval: approval_of(&record),
+                again: true,
+            },
+            _ => Submitted::NeedsApproval {
+                id,
+                digest,
+                reasons: reasons(change).join(", "),
+                approval: approval_of(change),
+                again: false,
+            },
         },
         Some("rejected") => {
             let mut why = reasons(change);
@@ -164,13 +189,35 @@ pub(crate) fn submit(client: &Client, body: &Value) -> Result<(Value, Submitted)
     Ok((proposed, submitted))
 }
 
-/// An id printed in a command to run: one token, nothing a terminal or a
-/// shell would read as more.
-fn whole(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+/// The decision's approval, when it is an approval id (a v4 UUID, as
+/// `approvals approve` resolves it): printed in a command to run.
+fn approval_of(change: &Value) -> Option<String> {
+    text(&change["decision"]["approval"]).filter(|approval| approval.parse::<ApprovalId>().is_ok())
+}
+
+/// Another change already waiting with the same digest as `id`'s, and its
+/// record (`GET /v2/changes/{id}`, still waiting, the digest checked
+/// again); `None` when there is none, or andromedad would not say.
+fn equivalent_waiting(client: &Client, id: &str, digest: &str) -> Option<(String, Value)> {
+    let listed = client
+        .send(
+            Method::Get,
+            "/v2/changes?state=awaiting_approval&limit=500",
+            None,
+        )
+        .ok()?;
+    listed["changes"].as_array()?.iter().find_map(|summary| {
+        let earlier = summary["id"].as_str()?;
+        if earlier == id || summary["digest"] != digest || earlier.parse::<ChangeId>().is_err() {
+            return None;
+        }
+        let record = client
+            .send(Method::Get, &format!("/v2/changes/{earlier}"), None)
+            .ok()?["change"]
+            .clone();
+        (record["state"] == "awaiting_approval" && record["digest"] == digest)
+            .then(|| (earlier.to_owned(), record))
+    })
 }
 
 /// `POST /v2/changes/{id}/withdraw`: whether andromedad says the change

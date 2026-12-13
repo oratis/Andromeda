@@ -11,16 +11,17 @@
 //! - **How**: `[y/N]` (or `--yes`), `POST /v2/changes` as the operator,
 //!   then, T02 allowing it, `POST /v2/changes/{id}/apply`; andromedad
 //!   verifies the generation as for any activation (`model.route`
-//!   included, F07-A7). Where T02 asks, the approval is T10 §4.6.3's, which
-//!   this CLI does not give a change yet (it cannot check a change's
-//!   digest): the change is withdrawn (an approval in the console would
-//!   apply nothing, and a rerun would submit another), and the output
-//!   names the offline form.
-//! - **Outcomes** (ADR 0007; exits per T10 §4.4): applied (0); approval
-//!   needed or denied by policy (5); superseded by another generation
-//!   (409, 6); applied but unverified and not rolled back, or rolled back
-//!   after a failed verification (8); refused by validation, or no answer
-//!   (1, the change named).
+//!   included, F07-A7). Where T02 asks, the change is left waiting for the
+//!   approval (T10 §4.6.3; release item 35): the output names the approval
+//!   to approve, the change to apply then (`andromeda change apply`), and
+//!   the offline form; an equivalent change already waiting from an
+//!   earlier run is named instead of a second one (`opchange`).
+//! - **Outcomes** (ADR 0007; exits per T10 §4.4): applied (0); denied by
+//!   policy (5); left waiting for an approval, or superseded by another
+//!   generation (409), each with its own `--json` code (6); applied but
+//!   unverified and not rolled back, or rolled back after a failed
+//!   verification (8); refused by validation, or no answer (1, the change
+//!   named).
 //! - **Unlike the offline form**: T08's `reset_routes` drops the two
 //!   overlay entries; a change can only put or delete, so the entries stay,
 //!   equal to today's factory content. A later image update that changes
@@ -290,14 +291,20 @@ fn approved(output: Output, submitted: Submitted) -> Result<(String, String), Cl
             id,
             reasons,
             approval,
-        } => Err(failed(
-            output,
-            exit::CONFLICT,
-            RescueMsg::RoutesOnlineNeedsApproval {
-                change: id,
-                reasons,
-                approval,
-            },
+            again,
+            ..
+        } => Err(coded(
+            failed(
+                output,
+                exit::CONFLICT,
+                RescueMsg::RoutesOnlineNeedsApproval {
+                    change: id,
+                    reasons,
+                    approval,
+                    again,
+                },
+            ),
+            "awaiting_approval",
         )),
         Submitted::Refused {
             id,
@@ -311,13 +318,23 @@ fn approved(output: Output, submitted: Submitted) -> Result<(String, String), Cl
                 reasons,
             },
         )),
-        Submitted::Superseded { id } => Err(failed(
-            output,
-            exit::CONFLICT,
-            RescueMsg::RoutesOnlineSuperseded { change: id },
+        Submitted::Superseded { id } => Err(coded(
+            failed(
+                output,
+                exit::CONFLICT,
+                RescueMsg::RoutesOnlineSuperseded { change: id },
+            ),
+            "generation_conflict",
         )),
         Submitted::Unknown { id, why } => Err(unknown(output, &id, &why)),
     }
+}
+
+/// `error` with a `--json` code of its own: exit 6 is both "left waiting"
+/// and "superseded", which a script tells apart by it (#439 review).
+fn coded(mut error: CliError, code: &str) -> CliError {
+    error.code = Some(code.to_owned());
+    error
 }
 
 /// An answer without `field`: before anything was submitted, or about a
@@ -367,10 +384,13 @@ fn said(output: Output, id: &str, applied: Applied) -> Result<Option<u64>, CliEr
             exit::CHECK_FAILED,
             RescueMsg::RoutesOnlineRolledBack { change, reason },
         )),
-        Applied::Superseded => Err(failed(
-            output,
-            exit::CONFLICT,
-            RescueMsg::RoutesOnlineSuperseded { change },
+        Applied::Superseded => Err(coded(
+            failed(
+                output,
+                exit::CONFLICT,
+                RescueMsg::RoutesOnlineSuperseded { change },
+            ),
+            "generation_conflict",
         )),
         Applied::Unknown { why } => Err(unknown(output, id, &why)),
     }

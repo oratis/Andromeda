@@ -589,6 +589,9 @@ pub(crate) enum RescueMsg {
         reasons: String,
         /// The approval to approve, when andromedad named it.
         approval: Option<String>,
+        /// An equivalent change was already waiting; this run's copy was
+        /// withdrawn.
+        again: bool,
     },
     RoutesOnlineMoved {
         view: Option<u64>,
@@ -994,6 +997,9 @@ pub(crate) enum KeysMsg {
         reasons: String,
         /// The approval to approve, when andromedad named it.
         approval: Option<String>,
+        /// An equivalent change was already waiting; this run's copy was
+        /// withdrawn.
+        again: bool,
         /// A key was stored by this command.
         stored: bool,
         /// The provider the change enables too, when it does.
@@ -2677,6 +2683,7 @@ mod tests {
                 change: "0b6f2c1e".into(),
                 reasons: "adds_egress".into(),
                 approval: Some("7d1e".into()),
+                again: false,
                 stored: true,
                 enabling: None,
             },
@@ -2684,6 +2691,7 @@ mod tests {
                 change: "0b6f2c1e".into(),
                 reasons: "adds_egress".into(),
                 approval: None,
+                again: true,
                 stored: true,
                 enabling: None,
             },
@@ -2691,6 +2699,7 @@ mod tests {
                 change: "0b6f2c1e".into(),
                 reasons: "ring1_loosen".into(),
                 approval: Some("7d1e".into()),
+                again: false,
                 stored: false,
                 enabling: Some("local".into()),
             },
@@ -3739,11 +3748,13 @@ mod tests {
                 change: text("0b6f2c1e"),
                 reasons: text("adds_egress"),
                 approval: Some(text("7d1e")),
+                again: false,
             },
             RescueMsg::RoutesOnlineNeedsApproval {
                 change: text("0b6f2c1e"),
                 reasons: text("adds_egress"),
                 approval: None,
+                again: true,
             },
             RescueMsg::RoutesOnlineMoved {
                 view: Some(17),
