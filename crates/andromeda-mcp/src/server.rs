@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::exec::ExecSupport;
 use crate::protocol::{
     INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Incoming, METHOD_NOT_FOUND, NOT_INITIALIZED,
     UNREACHABLE, error, negotiate, parse, result,
 };
 use crate::result::{ToolError, failure, redact_value};
 use crate::session::CallTable;
-use crate::{ControlApi, Method};
+use crate::{ApiError, ControlApi, Frames, Method};
 
 /// What one tool call can see.
 pub struct CallContext<'a> {
@@ -30,6 +31,10 @@ pub struct CallContext<'a> {
     pub cancelled: &'a AtomicBool,
     /// Calls remembered per input, shared by every call of this server.
     calls: &'a CallTable,
+    /// The same interface, owned, for a request that may outlive the call
+    /// ([`CallContext::request_detached`]); `None` in tests that build a
+    /// context by hand.
+    owned: Option<Arc<dyn ControlApi>>,
 }
 
 /// Wait before the one retry of a daemon that could not be reached (T09
@@ -50,6 +55,79 @@ impl<'a> CallContext<'a> {
             protocol,
             cancelled,
             calls,
+            owned: None,
+        }
+    }
+
+    /// Gives the context an owned handle on its interface, for
+    /// [`CallContext::request_detached`].
+    #[must_use]
+    pub(crate) fn owning(mut self, api: Arc<dyn ControlApi>) -> Self {
+        self.owned = Some(api);
+        self
+    }
+
+    /// Sends a request that keeps going after `wait` (T09 §4.5.2's apply):
+    /// `Some` with its outcome when it answered in time, `None` when it is
+    /// still running, in the background, or the call was cancelled (T09
+    /// §4.8: the wait stops; the request goes on). The request itself may
+    /// take `deadline` ([`ControlApi::request_within`]); a daemon that could
+    /// not be reached is tried once more after 1 s, as
+    /// [`CallContext::request`] does. Without an owned handle it waits for
+    /// the answer.
+    ///
+    /// # Errors
+    /// The [`ToolError`] for a failure that came in time.
+    pub fn request_detached(
+        &self,
+        method: Method,
+        path: &str,
+        body: Value,
+        wait: Duration,
+        deadline: Duration,
+    ) -> Option<Result<Value, ToolError>> {
+        let Some(api) = self.owned.clone() else {
+            return Some(
+                self.retrying(|| self.api.request_within(method, path, Some(&body), deadline)),
+            );
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let path = path.to_owned();
+        let spawned = std::thread::Builder::new()
+            .name("mcp-detached".to_owned())
+            .spawn(move || {
+                let send = || api.request_within(method, &path, Some(&body), deadline);
+                let outcome = match send() {
+                    Err(error) if error.code.as_deref() == Some(UNREACHABLE) => {
+                        std::thread::sleep(RETRY_DELAY);
+                        send()
+                    }
+                    outcome => outcome,
+                };
+                let _ = sender.send(outcome);
+            });
+        if spawned.is_err() {
+            return Some(Err(ToolError::new(
+                "internal",
+                "could not start the background request",
+            )));
+        }
+        let started = Instant::now();
+        loop {
+            let left = wait.saturating_sub(started.elapsed());
+            if left.is_zero() || self.cancelled.load(Ordering::SeqCst) {
+                return None;
+            }
+            match receiver.recv_timeout(left.min(Duration::from_millis(50))) {
+                Ok(outcome) => return Some(outcome.map_err(ToolError::from)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Some(Err(ToolError::new(
+                        "internal",
+                        "the background request ended without an answer",
+                    )));
+                }
+            }
         }
     }
 
@@ -102,7 +180,22 @@ impl<'a> CallContext<'a> {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, ToolError> {
-        match self.api.request(method, path, body) {
+        self.retrying(|| self.api.request(method, path, body))
+    }
+
+    /// [`CallContext::request`] for an NDJSON answer ([`ControlApi::stream`]),
+    /// with the same single retry when nothing was sent.
+    ///
+    /// # Errors
+    /// The [`ToolError`] for the failure (T09 §4.4.4).
+    pub fn stream(&self, method: Method, path: &str, body: &Value) -> Result<Frames, ToolError> {
+        self.retrying(|| self.api.stream(method, path, Some(body)))
+    }
+
+    /// Sends once, and once more after [`RETRY_DELAY`] only when nothing
+    /// was sent the first time; a cancellation meanwhile ends the wait.
+    fn retrying<T>(&self, send: impl Fn() -> Result<T, ApiError>) -> Result<T, ToolError> {
+        match send() {
             Err(error) if error.code.as_deref() == Some(UNREACHABLE) => {
                 let deadline = Instant::now() + RETRY_DELAY;
                 while Instant::now() < deadline {
@@ -111,9 +204,7 @@ impl<'a> CallContext<'a> {
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                self.api
-                    .request(method, path, body)
-                    .map_err(ToolError::from)
+                send().map_err(ToolError::from)
             }
             outcome => outcome.map_err(ToolError::from),
         }
@@ -191,14 +282,51 @@ impl Tool {
     /// The `tools/list` entry. No `outputSchema`: LISA validates
     /// `structuredContent` against it and fails the call on any mismatch
     /// (T09 §3).
-    fn listing(&self) -> Value {
+    fn listing(&self, offered: &[&str]) -> Value {
         json!({
             "name": self.name,
-            "description": self.description,
+            "description": refer(self.description, offered),
             "inputSchema": self.input_schema,
             "annotations": {"readOnlyHint": self.read_only},
         })
     }
+}
+
+/// A text with its references to other tools rendered for the tools this
+/// server offers: `{andromeda_x|text}` is `text` when `andromeda_x` is
+/// offered and nothing otherwise; `{andromeda_x|text|other}` is `other`
+/// otherwise. A description names another tool only this way, so the
+/// model is never pointed at a tool it cannot call (T09 §4.5.1). Braces
+/// that do not start with a tool name stay as written.
+#[must_use]
+pub fn refer(text: &str, offered: &[&str]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        let Some(length) = rest[open..].find('}') else {
+            break;
+        };
+        let inner = &rest[open + 1..open + length];
+        let mut parts = inner.splitn(3, '|');
+        let name = parts.next().unwrap_or_default();
+        let after = &rest[open + length + 1..];
+        if !name.starts_with("andromeda_") || !inner.contains('|') {
+            out.push_str(&rest[..=open + length]);
+            rest = after;
+            continue;
+        }
+        out.push_str(&rest[..open]);
+        let with = parts.next().unwrap_or_default();
+        let without = parts.next().unwrap_or_default();
+        out.push_str(if offered.contains(&name) {
+            with
+        } else {
+            without
+        });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Server configuration.
@@ -213,6 +341,9 @@ pub struct Config {
     pub tokens: Vec<String>,
     /// The tools offered.
     pub tools: Vec<Tool>,
+    /// What the execution tools need from the binary; `None` in a server
+    /// that offers none (T09-5).
+    pub exec: Option<ExecSupport>,
 }
 
 /// Never prints the token values, only how many there are.
@@ -224,6 +355,7 @@ impl std::fmt::Debug for Config {
             .field("session", &self.session)
             .field("tokens", &format_args!("<{} redacted>", self.tokens.len()))
             .field("tools", &self.tools)
+            .field("exec", &self.exec)
             .finish()
     }
 }
@@ -322,6 +454,8 @@ struct Shared {
 /// Runs when `serve` returns for any reason (end of input, a read error):
 /// every running call is cancelled, then given [`SHUTDOWN_GRACE`] to finish
 /// (execution tools send TERM to their process on cancellation, T09-5).
+/// Then every process still running gets TERM, waited on by a call or not
+/// (T09 §4.8).
 impl Drop for Shared {
     fn drop(&mut self) {
         self.shutdown.close();
@@ -333,6 +467,9 @@ impl Drop for Shared {
             if handle.is_finished() {
                 let _ = handle.join();
             }
+        }
+        if let Some(exec) = &self.config.exec {
+            exec.table.terminate_all(&*self.api);
         }
     }
 }
@@ -464,7 +601,13 @@ fn dispatch(shared: &mut Shared, protocol: &mut Option<&'static str>, incoming: 
                 &error(&id, NOT_INITIALIZED, "the server has not been initialized"),
             ),
             "tools/list" => {
-                let tools: Vec<Value> = shared.config.tools.iter().map(Tool::listing).collect();
+                let offered: Vec<&str> = shared.config.tools.iter().map(|tool| tool.name).collect();
+                let tools: Vec<Value> = shared
+                    .config
+                    .tools
+                    .iter()
+                    .map(|tool| tool.listing(&offered))
+                    .collect();
                 send(writer, &result(&id, &json!({"tools": tools})));
             }
             "tools/call" => call(
@@ -581,7 +724,8 @@ fn call(shared: &mut Shared, protocol: &'static str, id: &Value, params: &Value)
         .name(format!("mcp-call-{}", tool.name))
         .spawn(move || {
             let _entry = entry;
-            let context = CallContext::new(api.as_ref(), &config, protocol, &flag, &calls);
+            let context = CallContext::new(api.as_ref(), &config, protocol, &flag, &calls)
+                .owning(Arc::clone(&api));
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Every tool, whatever it does, runs only as the harness.
                 match harness.verify(&context) {
@@ -653,6 +797,16 @@ mod tests {
     }
 
     impl ControlApi for FakeApi {
+        fn request_within(
+            &self,
+            method: Method,
+            path: &str,
+            body: Option<&Value>,
+            _: std::time::Duration,
+        ) -> Result<Value, ApiError> {
+            self.request(method, path, body)
+        }
+
         fn request(
             &self,
             method: Method,
@@ -760,6 +914,7 @@ mod tests {
             session: None,
             tokens: Vec::new(),
             tools,
+            exec: None,
         }
     }
 

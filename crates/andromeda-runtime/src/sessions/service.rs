@@ -173,6 +173,16 @@ pub struct CreateSession {
 /// still counts as work in flight for the idle close.
 pub const EXEC_OUTCOME_GRACE_SECONDS: i64 = 60;
 
+/// [`SessionService::judge_change`]'s answer.
+#[derive(Debug, Clone)]
+pub struct ChangeJudgement {
+    pub verdict: Verdict,
+    /// The proposing session is tainted (T02 §4.10 rows 4 and 7).
+    pub tainted: bool,
+    /// What tainted it, for the person asked (F04 §5.1 `taint_sources`).
+    pub taint_sources: Vec<TaintSource>,
+}
+
 /// What `maintain` did (T03 §4.9.4).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MaintainReport {
@@ -1306,11 +1316,14 @@ impl SessionService {
     }
 
     /// A Web session (a `client_ref`, no parent) under its reference's link
-    /// lock: with a link, the new session continues the conversation whose
-    /// session closed (for whatever reason) and starts with all of its
-    /// taint (T03 §4.8); a link that cannot be read refuses the creation
-    /// (503), never starts it clean. Without a link nothing was ever closed
-    /// under the reference: a new conversation.
+    /// lock: with a link, the new session continues the conversation under
+    /// the reference and starts with all of its taint (T03 §4.8); a link
+    /// that cannot be read refuses the creation (503), never starts it
+    /// clean. Every reference has a link from its first session's creation
+    /// on (the holder marker, written before that session's first record;
+    /// a creation that fails before it puts back what was there), so
+    /// without one no session was ever created under the reference, or an
+    /// operator deleted the link: a new conversation, clean.
     ///
     /// The reference is free here (no open session holds it), so a holder
     /// the link still names that never closed cleanly was lost with its
@@ -1632,6 +1645,79 @@ impl SessionService {
                 })
                 .collect(),
         }))
+    }
+
+    /// T02's verdict on a harness change for the session that proposes it
+    /// (T08-7, T08 §4.7): the session's envelope, mode, grants and taint,
+    /// with the change's facts from T08 (never the request's own). Nothing
+    /// is asked and nothing is recorded in the session: the change
+    /// pipeline asks a person through a `change` item and keeps its own
+    /// record. A session the harness did not create, or that is closed
+    /// (still in memory or not) or unknown, is `NotFound` (one answer, no
+    /// hint which). An open session whose envelope has expired gets a Deny
+    /// verdict (`envelope_expired`), as everything does during an
+    /// emergency stop (`stopped`).
+    ///
+    /// # Errors
+    /// `NotFound`; storage failures.
+    pub async fn judge_change(
+        &self,
+        id: SessionId,
+        change: &andromeda_policy::ChangeFacts<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<ChangeJudgement, SessionError> {
+        let Some((slot, index)) = self.slot(id) else {
+            return Err(SessionError::NotFound(id));
+        };
+        if index.created_by != Principal::Harness {
+            return Err(SessionError::NotFound(id));
+        }
+        let mut guard = slot.lock().await;
+        self.ready(id, &mut guard).await?;
+        let live = guard.as_ref().ok_or(SessionError::NotFound(id))?;
+        let state = &live.state;
+        if state.closed.is_some() {
+            return Err(SessionError::NotFound(id));
+        }
+        let req = CallRequest {
+            call: CallId::new(),
+            tool: "harness_change".into(),
+            actions: vec![Action::HarnessChange {
+                change: change.id,
+                content_digest: change.content_digest.to_owned(),
+                classification: change.classification.clone(),
+            }],
+            summary: format!("harness change {}", change.id),
+            input_digest: change.content_digest.to_owned(),
+        };
+        let snap = self.inner.ports.ctx.snapshot();
+        let session_usage = self.usage_of(state);
+        let grant_usage = self.grant_usage_of(state);
+        let mut ectx = Self::eval_ctx(&snap, state, &session_usage, &grant_usage, None, now);
+        ectx.change = Some(change);
+        let verdict = evaluate(&snap.rules, &state.envelope, &req, &ectx);
+        Ok(ChangeJudgement {
+            verdict,
+            tainted: state.taint.is_tainted(),
+            taint_sources: state.taint.sources().to_vec(),
+        })
+    }
+
+    /// Whether the harness may read `id`'s audit (T03 §4.4.4): a session
+    /// it created, open, or closed and readable. Anything else is `false`
+    /// (someone else's, none, corrupt, unreadable), one answer for all, so
+    /// the caller never learns that a session exists.
+    #[must_use]
+    pub fn harness_owns(&self, id: SessionId) -> bool {
+        if let Some((_, index)) = self.slot(id) {
+            return index.created_by == Principal::Harness;
+        }
+        !self.inner.dirs.is_corrupt(id)
+            && self
+                .inner
+                .dirs
+                .load_closed(id)
+                .is_ok_and(|state| state.created_by == Principal::Harness)
     }
 
     /// `GET /v2/sessions/{id}?calls=<n>`: the harness sees the sessions it
@@ -2266,7 +2352,10 @@ impl SessionService {
     /// reference's link (under the link's lock, so a successor being
     /// created reads it or is registered before), then to the session that
     /// holds the reference now, if any (`via_predecessor`). Returns that
-    /// session. Without a link nothing is passed on.
+    /// session. The link is there from the reference's first creation on
+    /// (the holder marker) and every close writes it, so it is missing only
+    /// when an operator deleted it, which restarts the conversation clean
+    /// (T03 §4.8): then nothing is passed on and no link is made.
     async fn pass_on(
         &self,
         client_ref: &str,
@@ -2293,7 +2382,7 @@ impl SessionService {
         }
         .await;
         self.release_link_lock(client_ref, lock);
-        // No link: nothing was ever closed under this reference.
+        // No link: deleted by an operator, the conversation restarted.
         if !linked? {
             return Ok(None);
         }

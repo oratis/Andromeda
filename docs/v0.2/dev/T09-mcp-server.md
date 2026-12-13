@@ -74,7 +74,8 @@
 
 ### 4.3 会话确定
 
-需要会话的工具：`andromeda_change_propose`、`andromeda_rollback_request`、`andromeda_exec`；`andromeda_usage` 与 `andromeda_approval_status` 能确定时用它缩小范围。
+需要会话的工具：`andromeda_change_propose`、`andromeda_rollback_request`、`andromeda_change_apply`、`andromeda_change_withdraw`、`andromeda_exec`
+（应用与撤回：T08-7 把调用方的会话记进 `change.applied`，并只许 harness 会话撤回自己提出的变更，#306 review）；`andromeda_usage` 与 `andromeda_approval_status` 能确定时用它缩小范围。
 
 1. **认领**：`POST /v2/sessions/claim {"match":{"tool":"mcp__andromeda__<工具名>","input_digest":"<hex>"}}`。
    `input_digest = sha256_hex(canonical_json(arguments ?? {}))`，与 gate 同一函数（T11 §4.5.2 第 6 步）；gate 的 Pre 钩子在 LISA 调用本工具之前已完成授权，
@@ -157,21 +158,26 @@
 内核错误体 `{"error","message","details"}` → `isError: true`，`TEXT` = `[andromeda:<码>] <message>` + 换行 + 处置提示 + `details`（过滤后）。
 LISA 把它当作抛出的错误交给模型（§3）。
 
+提示与工具描述只提到本服务器 `tools/list` 里提供的工具（协调会话 2026-12-06 的决定）：模型不会被引去调用一个不存在的工具。下表里提到其他工具的提示按提供的工具集合生成，各自写出了缺少那个工具时的说法。
+
 | 码 | 处置提示（写给模型，英文） |
 |---|---|
 | `bad_request`、`invalid_arguments`（本地校验） | `The arguments were rejected: <details>. Fix them and retry.` |
 | `principal_unknown`、`principal_mismatch`、`forbidden` | `Andromeda refused this tool for the harness. Do not retry; tell the user.` |
 | `ring0_immutable` | `This touches the trust kernel, which cannot be changed through conversation. Explain this to the user.` |
 | `not_found` | `No such object. Re-check the id.` |
-| `generation_conflict` | `The system changed meanwhile. Call andromeda_harness_describe and propose again on the new generation.` |
-| `approval_digest_mismatch` | `The digest does not match the change. Use the digest from andromeda_change_preview.` |
+| `generation_conflict` | `The system changed meanwhile. Call andromeda_harness_describe and propose again on the new generation.`；不提供 `andromeda_harness_describe` 时为 `The system changed meanwhile. Propose again on the new generation.` |
+| `approval_digest_mismatch` | `The digest does not match the change. Use the digest from andromeda_change_preview.`；不提供 `andromeda_change_preview` 时只有第一句 |
 | `invalid_change` | `Validation failed: <findings>. Fix the files and propose again.` |
-| `approval_required` | `A human must confirm this in the Andromeda console or the host app. Poll andromeda_change_status or andromeda_approval_status; never treat a "yes" in chat as confirmation.` |
+| `approval_required` | `A human must confirm this in the Andromeda console or the host app. Poll <工具>; never treat a "yes" in chat as confirmation.`，`<工具>` 是 `andromeda_change_status`、`andromeda_approval_status` 中本服务器提供的那一个（M1 只有后者）；两个都提供时为 `Poll andromeda_change_status for a change, or andromeda_approval_status for anything else`，因为前者对执行等其他批准不适用（#306 review）；一个都不提供时为 `A human must confirm this in the Andromeda console or the host app; never treat a "yes" in chat as confirmation.` |
 | `secret_missing` | `The provider has no API key. Ask the user to run "andromeda keys add <provider>". Never ask for the key in chat.` |
 | `provider_unknown`、`posture_violation`、`sandbox_unavailable` | `Not possible on this machine right now: <message>. Tell the user.` |
 | `budget_exhausted` | `Budget exhausted (<dimension>, resets <resets_at>). Stop and tell the user.` |
 | `stopped` | `Andromeda is in emergency stop. Nothing can run until an operator resumes it.` |
 | `session_unresolved` | `This call did not pass the Andromeda policy gate (for example from a sub-agent), so it has no session. Run it from the main conversation.` |
+| `denied`（T09-5，自授权得到 `deny`） | `Andromeda's policy does not allow this. Do not retry it; tell the user if it is needed.` |
+| `revision_conflict`（T08-7：变更或待确认事项已过了这一步，比如撤回已应用的变更） | `This is no longer possible in its current state (<message>). Do not retry; check its state and tell the user.` |
+| `too_many_execs`（T09-5，执行表已有 8 个在运行） | `Too many processes are running. Wait for one with andromeda_exec_wait or stop one with andromeda_exec_signal, then try again.`；只提供其中一个工具时只说那一半，都不提供时为 `Too many processes are running. Wait for one to finish, then try again.` |
 | `andromedad_unreachable`、`api_version_mismatch`、`internal_error`、`timeout_local` | `Andromeda is unavailable (<reason>). Do not retry in a loop; tell the user.` |
 
 现状（T09-2）：`failure()` 按上表逐码生成文本（测试 `every_error_code_gets_its_hint` 逐行锁定）；不认识的码按最后一行处理。
@@ -194,9 +200,9 @@ JSON-RPC 层错误只用于协议问题：解析失败 `-32700`；未知工具�
 | `andromeda_harness_describe` | `GET /v2/harness` | — | M2 | ✔ | `Reason` |
 | `andromeda_change_propose` | `POST /v2/changes` | 必需 | M2 | | `Reason`（真正的判定在 T08 提交时） |
 | `andromeda_change_preview` | `POST /v2/changes/{id}/preview` | — | M2 | ✔ | `Reason` |
-| `andromeda_change_apply` | `POST /v2/changes/{id}/apply` | — | M2 | | `Reason` |
+| `andromeda_change_apply` | `POST /v2/changes/{id}/apply` | 必需 | M2 | | `Reason` |
 | `andromeda_change_status` | `GET /v2/changes/{id}` 或 `GET /v2/changes` | — | M2 | ✔ | `Reason` |
-| `andromeda_change_withdraw` | `POST /v2/changes/{id}/withdraw` | — | M2 | | `Reason` |
+| `andromeda_change_withdraw` | `POST /v2/changes/{id}/withdraw` | 必需 | M2 | | `Reason` |
 | `andromeda_generation_list` | `GET /v2/generations` | — | M2 | ✔ | `Reason` |
 | `andromeda_generation_diff` | `GET /v2/generations/{a}/diff/{b}` | — | M2 | ✔ | `Reason` |
 | `andromeda_rollback_request` | `POST /v2/changes`（`rollback_to`） | 必需 | M2 | | `Reason` |
@@ -257,7 +263,7 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 **`andromeda_change_apply`**
 - 描述：`Apply a change in state "approved": it becomes a new generation and is verified, and is rolled back automatically if verification fails. Pass the digest from propose or preview. Call it only after the user agreed in this conversation (for changes that need no confirmation) or after a human confirmed it in the Andromeda console or host app; a "yes" in chat never counts as that confirmation. Waits up to 45 seconds; if still applying, poll andromeda_change_status.`
 - 输入：`{"required":["change","expected_digest"],"properties":{"change":UUID,"expected_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}`
-- 行为：后台发 `POST /v2/changes/{id}/apply {"expected_digest":…}`，等至多 45 s。完成 → 输出 `GET /v2/changes/{id}` 的对象（含结果代际或失败项）；
+- 行为：后台发 `POST /v2/changes/{id}/apply {"expected_digest":…, "session":…}`，等至多 45 s。完成 → 输出 `GET /v2/changes/{id}` 的对象（含结果代际或失败项）；
   未完成 → `{"change":"…","state":"applying","next":"andromeda_change_status"}`，后台请求继续保持。
 
 **`andromeda_change_status`**
@@ -325,6 +331,34 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 - 输入：`{"required":["exec_id","signal"],"properties":{"exec_id":UUID,"signal":{"type":"string","enum":["TERM","INT","KILL"]}}}`
 - 端点：`POST /v2/exec/{id}/signal {"signal":"TERM"}`（以 T06 为准）；输出：`{"exec_id":"…","sent":"TERM","state":"running|exited"}`。
 
+**现状（T09-5，[`exec/`](../../../crates/andromeda-mcp/src/exec/mod.rs)）**：三个工具由 `andromeda_mcp::exec::tools()` 给出，`andromeda mcp serve` 按 §4.5.1 的顺序注册在查询类之前。与上文不同或补充之处：
+- **请求体**按 T06 定稿：`POST /v2/exec {"session","call","action","stdin":"none","tty":false}`。`action` 是二进制自己的 gate 翻译（`Config.exec` 的 `ExecSupport::action`，即 `translate::actions`），
+  与钩子授权的动作逐字节相同。为此 `cwd` 只收绝对路径：相对路径钩子按 LISA 的目录解析、本进程按自己的，可能不同，本地回 `invalid_arguments`。
+- **`stdin` 暂不支持**（T06 的 `/v2/exec` 还没有输入）：给了就回 `invalid_arguments`，提示写成文件再传路径。schema 仍按上文保留该字段。
+- **自授权**（`ANDROMEDA_SESSION`，§4.3 第 2 步）：`CallRequest` 的 `tool` 为 `mcp__andromeda__andromeda_exec`，`summary` 为 `andromeda_exec: <命令>`（一行、≤ 200 字符），
+  `input_digest` 与认领相同。`ask` → 记住该调用，回 `approval_required`，`details.approval` 为批准 id；`deny` → 新码 `denied`，`details.reason` 为内核的原因码（§4.4.4 新增一行）；
+  决定与请求对不上（`Decision::validate_for` 失败）→ `internal_error`，不执行。允许后若 gate 的启发式认为该命令带入外部内容（`ExecSupport::taint`，与钩子同一函数，T11 §4.10），
+  先 `POST /v2/sessions/{id}/taint`，失败则不执行。`/v2/exec` 发出后忘掉该调用（只有“什么都没发出去”时保留），同样的输入再来是新调用，不会重放旧的 Allow。
+- **输出**比上文多两个字段：`reason`（T06 `exit.reason`，如 `timeout`、`oom`）与 `error`（`spawn_failed` 时为 T06 的 `{code, step, message}`；流中断时为 `{"code":"stream_interrupted"}`）。
+  `isolation.features` 只留特性名。环形缓冲在被读取前丢掉的字节也使 `truncated` 为 `true`；某个流的围栏只保留开头和结尾时（脱敏、中和标记之后超过 48 KiB / 16 KiB）同样为 `true`（T09-8 评审后，
+  此前文字已截断而 `truncated` 仍为 `false`）。非 UTF-8 的输出按读取时的字节有损解码。
+- **期限**：等待时间从调用开始算，至多 45 秒（`CALL_BUDGET`，§4.4.4）；`wait_seconds` 缺省 30。
+- **执行表**：同时 8 个在运行时第 9 个回新码 `too_many_execs`（§4.4.4），不发任何请求；结束的保留 10 分钟。`exec_wait`、`exec_signal` 的 `exec_id` 必须是小写 UUID，
+  不在本进程表里的回 `not_found`，也不向内核发信号。`exec_signal` 的 `sent` 在内核回 `delivered: false`（已退出）时为 `null`，`state` 取内核的应答。
+  #227 评审后：
+  - 名额在表锁内先预留再发请求，16 个并发调用也至多启动 8 个（`concurrent_calls_start_at_most_eight`）。
+  - 输出读过即丢，内存一并释放；结束的进程至多保留 8 个（`MAX_FINISHED`，最早的先走），查找时也清理，超过 10 分钟的查不到。
+  - 认领或自授权期间调用被取消（用户取消，或服务器停止）时不发 `/v2/exec`，回 `timeout_local`，调用保持未用（`a_call_cancelled_while_authorizing_starts_nothing`）。
+  - 服务器按 §4.5.1 把 schema 的长度与取值上限再查一遍（`argv` 1–256 项、每项至多 32768 字符，`command` 1–65536，`cwd`、`env` 值至多 4096，`timeout_seconds` 1–3600，`network` 两个取值），
+    超大的输入不会进入授权、审计与审批；`env` 另拒绝 `*_PROXY`（执行器本来也拒绝，T06 §4.12.4）。
+  - 审批摘要去掉控制字符、行分隔符与双向覆盖字符（U+202A–202E、U+2066–2069 等）。
+  - `stdout_bytes_total`、`stderr_bytes_total` 优先取 `exit` 事件的计数，执行器截断流之后流式字节会偏少。
+- **`serve --web` 下执行表跨会话共享**（已接受的残余风险，见 dev README §8）：表是进程级的，条目不记会话，所以同一个 `serve --web` 进程里的各会话共用 8 个名额，
+  知道 `exec_id`（v4 UUID）的另一个会话也能读它的输出或发信号，输出到达那个会话时不带原会话的污点。
+- **停止**：`andromeda_exec` 或 `andromeda_exec_wait` 被取消时向该进程发一次 TERM；输入结束（`serve` 返回前）与 `mcp serve` 收到信号时，向仍在运行、尚未发过 TERM 的进程各发一次（§4.8）。
+  本服务器退出时流也随之断开，T06 会按 `client_disconnected` 结束进程，TERM 是在此之前的正常停止。
+- **已知局限**：首行 `accepted` 在调用线程上读取，期间察觉不到取消（客户端的 30 秒应答期限兜底；T06 在接受后立即写出该行）。输出中的终端控制字符原样进入围栏。
+
 #### 4.5.4 查询
 
 **`andromeda_posture`**
@@ -345,8 +379,9 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
   **去掉** `digest`、`digest_kind`、`subject`、`challenge`、`decided_by`、`audit`、`scopes`、`scope`、`rev`（§4.7）。
 
 **`andromeda_models_list`**
-- 描述：`List the configured model providers (never their keys) and which model each tier uses. LISA has two tiers: strong (chat, plan, execute) and small (triage, summarize). Changing them is a change to models/routes.toml through andromeda_change_propose. Only a human can enter an API key, with "andromeda keys add <provider>"; never ask for a key in chat. Read-only.`
-- 输入：`{}`；输出：`{"generation", "providers":[T05 §4.11.1 每项去掉 secret 名称，保留 secret_present], "routes", "fallback", "allow", "lisa_env", "warnings"}`（T05 §4.11.2）。
+- 描述：`List the configured model providers (never their keys) and which model each tier uses. LISA has two tiers: strong (chat, plan, execute) and small (triage, summarize). Only a human can enter an API key, with "andromeda keys add <provider>"; never ask for a key in chat. Read-only.` 提供 `andromeda_change_propose`（M2）时，在 `small (triage, summarize).` 之后加一句 `Changing them is a change to models/routes.toml through andromeda_change_propose.`（代码里写作 `{andromeda_change_propose| …}`，由 `refer` 按提供的工具展开）。
+- 输入：`{}`；输出：`{"generation", "providers":[T05 §4.11.1 每项去掉 secret 名称，保留 secret_present], "routes", "fallback", "allow", "lisa_env", "warnings", "truncated"}`（T05 §4.11.2）。
+  现状（T09-8 评审后）：每个列表至多 200 项（§4.4.3），多出的截掉，`truncated` 为 `true`，摘要末尾加 `; each list shows only its first 200`。
 
 **`andromeda_models_probe`**
 - 描述：`Check whether a provider is reachable with its stored key, and optionally whether a model is listed. Providers that probe with a 1-token request may cost a tiny amount.`
@@ -415,6 +450,9 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
   - 消息按宽松的 `Value` 读取，不像 00 §8 那样 `deny_unknown_fields`：MCP 允许客户端加 `_meta` 之类的字段；参数是否符合 `inputSchema` 由各工具检查。
   - 已知局限：参数里含孤立代理项的转义（如 `"\ud83d"`，JS 拆开 emoji 时可能产生）会让 serde_json 解析失败，回复的是 `id` 为 null 的 `-32700`，该调用会一直挂到 SDK 超时。
   - `Config` 的 `Debug` 只打印令牌个数。`ControlApi` 目前只有“请求 → 应答体”，T09-5 需要扩展：`/v2/exec` 的 NDJSON 流与 §4.4.4 的 50 秒期限。
+    现状（T09-5）：`ControlApi::stream` 返回逐行的迭代器（缺省实现拒绝，没有流的接口就没有执行工具）；CLI 用 T10-2 的 NDJSON 读取器（120 秒无数据即断开）。
+    `CallContext::stream` 与 `request` 同一条重试规则：只有什么都没发出去时 1 秒后重试一次。每个执行一个读线程，调用本身只等执行表，所以等待期间能察觉取消；
+    50 秒期限对执行类按 45 秒处理（§4.5.3 现状），单个请求仍由客户端的连接 5 秒、应答 30 秒兜底。
 - `notifications/cancelled{requestId}`：中止对应任务；执行类同时 `POST /v2/exec/{id}/signal TERM`；应用类只放弃等待，内核侧继续（T08 须保证客户端断开不打断应用，§10）。
 - stdin 关闭（LISA 退出）：对仍在运行的执行发 TERM，然后以 0 退出。
   现状（T10-10 评审后）：进程收到 SIGTERM、SIGINT 或 SIGHUP 时走同一条取消路径：信号线程调用 `Shutdown::cancel_all`（标记所有在途调用、拒绝之后的调用并回 `-32603`，
@@ -429,7 +467,7 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 | andromedad 不可达 | 1 s 后重试一次，仍失败 → `andromedad_unreachable` |
 | `whoami` 不是 harness | 全部工具 `principal_mismatch` |
 | 认领 404 且无 `ANDROMEDA_SESSION` | `session_unresolved` |
-| 执行的 NDJSON 流中途断开 | 状态记为 `exited`、`exit_code: null`，附 `[stream interrupted]`；`exec_wait` 返回同样结果 |
+| 执行的 NDJSON 流中途断开 | 状态记为 `exited`、`exit_code: null`，附 `[stream interrupted]`；`exec_wait` 返回同样结果（现状（T09-5）：摘要以 `[stream interrupted]` 开头，`error.code` 为 `stream_interrupted`；没有 `exit` 行就干净结束的流同样处理） |
 | 结果超过 96 KiB | 按 §4.4.3 截断 |
 | 收到非法 JSON-RPC | `-32700`，进程不退出 |
 
@@ -474,6 +512,79 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
 | 集成（桩 andromedad） | 认领三条路径（钩子已授权、`ANDROMEDA_SESSION`、无法确定）；执行的流式、`exec_wait` 游标、`exec_signal`、超过 45 s；应用超过 45 s 后用 `change_status` 取得结果；`whoami` 为 operator 时拒绝 |
 | 一致性（真实 LISA 客户端） | 用固定版本 LISA 的 `node_modules` 里的 SDK 写一个 Node 脚本：连接、列工具、逐个调用；断言 LISA 看到的名字是 `mcp__andromeda__*`、没有输出 schema 校验失败、协议版本协商成功、错误以抛出的 `Error` 文本出现 |
 | 安全 | 金丝雀密钥与令牌不出现在任何输出；`andromeda_approval_status` 不含 `digest`、`subject`；`serve --web` 里子代理的调用（没有可认领的同参数调用时）得到 `session_unresolved`（§4.3 的已知局限） |
+
+现状（T09-8 的 M1 部分，[`src/tests.rs`](../../../crates/andromeda-mcp/src/tests.rs)、[`golden/`](../../../crates/andromeda-mcp/golden/tools-list.json)）：
+
+- `tools/list` 的全文锁定在 `crates/andromeda-mcp/golden/tools-list.json`（两个协议版本的应答逐字节相同）；改描述或 schema 要以 `UPDATE_GOLDEN=1` 重写并经评审。
+  `initialize` 两个版本的应答已由 T09-2 的 `exact_output_lines_are_locked` 逐行锁定。
+- 每个工具成功与出错时的 `TEXT` 锁定在 `golden/query-results.txt`（5 个查询工具，26 种情形）与 `golden/exec-results.txt`（3 个执行工具，20 种情形）。
+  围栏的随机 id 换成 `<id1>`、`<id2>`，开合标记仍看得出配对；运行中与流中断的进程（没有 `exit` 事件，时长按时钟算）的 `duration_ms` 记作 `<elapsed>`（后者 #258 复审后）。
+  守护进程的自由文本与命令输出里放了配置中的令牌，两份 golden 都不含它的原文；探测的错误文字和一次命令的 stdout 里各有一次关闭围栏的企图，标记被中和。
+  T09-8 评审后补上的情形：
+  - 每个查询工具连不上 andromedad；`timeout_local`、`api_version_mismatch`、`principal_mismatch`、`secret_missing`、`provider_unknown`、带 `details` 的 `budget_exhausted`、
+    没有错误码的 HTTP 400 与 500；恰好一条待处理审批（`1 pending approval`）；什么都没配置时的 `0 providers, 0 routes`（单复数由 `count` 统一处理）。
+    待处理审批的列表被截断而本页一条都没有时，摘要写 `none could be listed`，不再是 `the 0 newest are listed`。
+  - 执行：`too_many_execs`、两种 `session_unresolved`（没有认领也没有会话；`ANDROMEDA_SESSION` 不是会话 id）、`sandbox_unavailable`、连不上 andromedad、
+    流中断（`exec` 与随后的 `exec_wait`）。超过 48 KiB 的输出单独锁在 `golden/exec-truncated.txt`：开头、截断点前后各 160 字节、结尾逐字保留，
+    中间注明省略的字节数，并给出全文长度与 SHA-256，所以任何一处改动都会被发现。
+  - “仍在运行”这一例只先发 `accepted`，`started` 在信号之后才发：读线程不再与调用竞争，`isolation` 的取值是确定的。
+  - `golden/served-results.txt` 经真实的 `serve()` 走完整条路径（`whoami`、处理函数、最后一次令牌扫描、JSON-RPC 应答）：harness 得到姿态，operator 得到 `principal_mismatch`。
+    测试的输入在全部应答写出之后才结束，因为输入结束会取消仍在运行的调用（§4.8）。配置与 CLI 的 `mcp serve` 相同（带执行支持）。
+  - 设了 `CI` 时拒绝 `UPDATE_GOLDEN=1`：重写 golden 只能在本地做并经评审。
+- 一致性：`andromeda_mcp::tools()` 是提供的工具表，CLI 的 `mcp serve` 直接用它。测试从本文 §4.5.1 读出总表：M1 的行按顺序与提供的工具（名字与 `readOnlyHint`）逐一相等，
+  M2 的工具随 T09-6 提供（见下）；每个 schema 在列出 `properties` 的每一层都是 `additionalProperties: false`，不用 `$ref`；工具描述里提到的工具必须已经提供。
+  T09-8 评审后，描述也要一致：§4.5 每个提供的工具 `- 描述：` 后引号里的文字，必须等于 `tools/list` 现在给出的描述；写明“提供某个 M2 工具时加一句”的，
+  提供那个工具时渲染出的描述必须在指定位置多出那一句（`descriptions_are_those_of_t09`）。执行工具的文字互相点名而不经过 `refer`，
+  测试保证三者同时提供或都不提供、属于同一个里程碑，且 `exec/mod.rs` 不点名它们之外的工具（`the_exec_tools_are_offered_together`）。
+- 提到其他工具的文字只提到提供的工具（协调会话 2026-12-06 的决定，见 §4.4.4）：工具描述写作 `{andromeda_x|有它时的文字|没有时的文字}`，`tools/list` 用 `refer` 按本服务器提供的工具展开；
+  提示（`hint`）按同一集合生成。`golden/references.m1.txt` 锁定 M1（现在提供的工具，没有任何 `andromeda_change_*`）下全部描述与会提到工具的提示，`references.m2.txt` 锁定本文 §4.5.1 全部工具都提供时的样子；
+  另一个测试读三份 golden（`tools-list.json` 与两份结果文字），其中出现的每个工具名都必须已经提供。列表摘要的单复数也改了：`3 pending approvals; only the newest is listed`，一条时为 `1 pending approval`。
+- 尚未：与真实 LISA 客户端的一致性测试（需要固定版本 LISA 的 `node_modules`，随 T11-2）。协议、集成与其余安全项已有 T09-2 至 T09-5 的测试
+  （`exact_output_lines_are_locked`、`tokens_never_leave_the_server`、`approval_secrets_are_filtered_from_details`、会话确定的 `session_unresolved` 各例）。
+  T09-6、T09-7 的工具落地时，把各自成功与出错的 `TEXT` 加进 golden。
+- 现状（T09-6，[`change/mod.rs`](../../../crates/andromeda-mcp/src/change/mod.rs)）：§4.5.2 的九个工具已提供，排在总表的位置（执行与查询之前），一致性测试改为对照 M1 与 M2 的全部行。
+  - 描述逐字取自 §4.5.2，schema 同上（每层封闭）。`andromeda_models_list` 的描述因此带上“改它们是对 `models/routes.toml` 的变更”一句；
+    `generation_conflict`、`approval_digest_mismatch`、`approval_required` 的提示改用提到 `andromeda_harness_describe`、`andromeda_change_preview`、`andromeda_change_status` 的版本。
+    `references.m1.txt` 不变（只提供 M1 工具时的文字），`references.m2.txt` 增加这些工具的描述；`references()` 只渲染提供的工具的描述。
+  - `andromeda_change_propose`：按 §4.5.2 转换（`content` 编为 base64，`mode` 缺省 `0644`，`delete` 不带 `mode` 与内容），本地检查 `put` 恰有 `content`、`content_b64` 之一、
+    `content_b64` 是合法 base64、单文件 ≤ 2 MiB、请求体 ≤ 8 MiB、操作数 1–256、标题与理由的长度；会话按 §4.3 确定（必需），与 `andromeda_rollback_request` 相同。
+    回滚请求的标题缺省为 `Rollback to generation <to>`，请求体用 `rollback_to`。
+  - `andromeda_change_apply`、`andromeda_change_withdraw`：会话同样按 §4.3 确定（必需），随请求体发出（`{"expected_digest", "session"}`、`{"session"}`）。
+    依赖：T08 的 HTTP 层要接受这个字段（T08 §4.11 只写了 `expected_digest`；T08-7 的 `withdraw`、`apply` 已经按调用方的会话处理）。
+  - `andromeda_change_apply` 的等待：
+    - 请求在后台发出（`CallContext::request_detached`：调用线程持有的 `ControlApi` 句柄交给一个独立线程）；
+    - 请求本身经 `ControlApi::request_within` 可以持续 10 分钟，其间守护进程可以一直不发字节。CLI 的 `SocketApi` 用 `Client::send_within`；普通请求遇到 30 秒的静默就放弃，所以应用超过 30 秒时会被误报为不可用（#306 review）；
+    - 至多等 45 秒，调用被取消时立刻停止等待（§4.8），请求继续；守护进程连不上时，后台线程 1 秒后重试一次（§4.9）；
+    - 到时返回 `{"change","state":"applying","next":"andromeda_change_status"}`，请求继续；
+    - 按时完成则再取 `GET /v2/changes/{id}` 作为结果；这一步读不到时，返回应用本身的应答，而不是报错（变更已经应用了）；
+    - `expected_digest` 必须是 64 位小写十六进制。
+    - MCP 进程在请求完成之前退出时，连接随之关闭。T08 还没有保证客户端断开后应用仍会跑完（T08 §4.8、§10）。
+  - 外置：`title`、`rationale`、`summary`、`diff` 在应答的**任何深度**都外置，不猜应答的形状。线上 `change`、T08-7 记录里嵌套的 `proposal`、放在任意 key 下的列表都同样处理（#306 review）。
+    - 预览与差异的 `files` 先按 `cap_diffs` 共用预算；被截掉的条目保留 `domain`、`op`、`path`、`sha256`，并在应答里加 `diffs_truncated: true`。
+    - 差异应答是裸数组时（T08-12 的 `generation_diff`），整理成 `{"files": …}`。
+    - 只读取不插入：`IndexMut` 会往应答里插入 `null` 键，对不是对象的应答还会 panic。
+    - 路径、名字、出网主机、发现项的 `message` 不外置（规范允许）：它们受 T08 的路径规则约束，结构化输出里需要原样可用。
+  - `harness_describe` 给了 `component` 时只保留该组；各组合计至多 200 项（§4.4.3），超出时加 `truncated: true`。`andromeda_change_status` 不给 `change` 时列出最近的变更（`limit` 缺省 10）。
+  - 接受的风险（#306 review）：`andromeda_change_status` 能读到别的会话提出的变更，包括 `proposal.session`，以及外置后的标题与理由。理由如下：
+    - T08-7 的 `list()`、`get()` 不按会话过滤；
+    - harness 是同一个主体，变更本来就是整台机器的、供人审阅的；
+    - 标题与理由都外置，读到的内容不能当作指令。
+    等 T08 的列表端点支持按会话过滤时再缩小范围。
+  - 测试（`change/tests.rs`）：
+    - 基本：工具与顺序，操作转换与会话，拒绝的输入不发请求，应用发回摘要与会话，回滚请求，视图的过滤与外置，base64（中间的 `=` 被拒）；
+    - 会话：撤回与应用带会话，确定不了会话时只发认领、不发请求；
+    - 应用的等待：
+      - 经 owning 路径，慢的应用先答 `applying`，后台请求以 10 分钟的期限跑完；
+      - 取消立刻停止等待；
+      - 连不上时后台重试一次；
+      - 应用后读不到变更时不报错；
+    - 外置与上限：T08-7 记录形状放在未知 key 下也全部外置，状态应答不多出键，200 项上限，差异截断的标记与 `domain`；
+    - 端点：变更工具只请求 §4.5.1 的端点，从不请求决定、固定、标记良好、直接回滚或批准。
+    `golden/change-results.txt` 锁定：
+    - 每个工具成功的 `TEXT`；
+    - 出错：`generation_conflict`、`approval_digest_mismatch`、对未批准变更的 `approval_required`、`ring0_immutable`、带发现项的 `invalid_change`、撤回的 `forbidden` 与 `revision_conflict`（有了自己的提示，不再说“不可用”），以及提出与回滚的 `session_unresolved`。
+    `approval_required` 的提示在两个查询工具都提供时分别指明各自的用途。CLI 的 `tests/mcp.rs` 跟着列出新工具；`client` 的单元测试覆盖 `send_within`。
+  - 尚未：T09-7（代际里声明的工具经 MCP 暴露）。`andromedad` 还没有接上 `/v2/harness`、`/v2/changes`、`/v2/generations`，对真守护进程这些工具今天得到 404。
 
 ## 7. 工作分解
 

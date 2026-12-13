@@ -13,6 +13,8 @@ pub mod spec;
 #[cfg(target_os = "linux")]
 mod apt;
 #[cfg(target_os = "linux")]
+mod apt_ns;
+#[cfg(target_os = "linux")]
 pub mod landlock;
 #[cfg(target_os = "linux")]
 pub mod seccomp;
@@ -50,6 +52,22 @@ pub fn run_apt(dir: &Path, id: &SpawnId) -> ExitCode {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (dir, id);
+        eprintln!("andromeda-sandbox: the launcher is only available on Linux");
+        ExitCode::from(spec::EXIT_LAUNCH_FAILED)
+    }
+}
+
+/// The apt channel's namespace init (T06-18): `andromeda-sandbox run
+/// --apt-init <id>`, started by the launcher's root mode as pid 1 of a new
+/// PID namespace, with the spec on standard input.
+pub fn run_apt_init(id: &SpawnId) -> ExitCode {
+    #[cfg(target_os = "linux")]
+    {
+        apt::run_init(id)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = id;
         eprintln!("andromeda-sandbox: the launcher is only available on Linux");
         ExitCode::from(spec::EXIT_LAUNCH_FAILED)
     }

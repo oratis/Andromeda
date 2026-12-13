@@ -1,0 +1,19 @@
+{"shape":"400 BadRequest","body":{"error":"bad_request","message":"bad request: x"}}
+{"shape":"403 Forbidden","body":{"error":"forbidden","message":"forbidden"}}
+{"shape":"404 NotFound","body":{"details":{"reason":"session"},"error":"not_found","message":"session 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 not found"}}
+{"shape":"404 CallNotFound","body":{"details":{"reason":"call"},"error":"not_found","message":"call 7979a783-3202-4c37-81e0-5504bb5f6049 not found in this session"}}
+{"shape":"404 ParentUnavailable","body":{"details":{"reason":"parent_unavailable"},"error":"not_found","message":"parent session 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 is closed or not found"}}
+{"shape":"409 CallConflict","body":{"details":{"reason":"call_conflict"},"error":"already_exists","message":"call 7979a783-3202-4c37-81e0-5504bb5f6049 was already allowed with different content"}}
+{"shape":"409 OutcomeConflict","body":{"details":{"reason":"outcome_conflict"},"error":"already_exists","message":"outcome for call 7979a783-3202-4c37-81e0-5504bb5f6049 already recorded with different content"}}
+{"shape":"409 ClientRefInUse","body":{"details":{"reason":"client_ref_in_use"},"error":"already_exists","message":"client_ref lisa:sess_g belongs to an open session with another origin or mode"}}
+{"shape":"422 NoTemplate","body":{"error":"posture_violation","message":"no envelope template for this origin and posture"}}
+{"shape":"429 OverBudget","body":{"details":{"dimension":"session"},"error":"budget_exhausted","message":"session 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 has no budget left for this reservation"}}
+{"shape":"429 ParentBudget","body":{"details":{"dimension":"parent_budget"},"error":"budget_exhausted","message":"parent session 3f0c9a1e-6b0e-4d1a-9a55-2c8f1d7b6e10 cannot lend this budget now"}}
+{"shape":"429 TooManySessions","body":{"details":{"dimension":"sessions","limit":64},"error":"limit_exceeded","message":"open session limit 64 reached"}}
+{"shape":"429 TooDeep","body":{"details":{"dimension":"subagent_depth"},"error":"limit_exceeded","message":"subagent depth exceeds the policy ceiling"}}
+{"shape":"503 Approval","body":{"details":{"reason":"approval_broker"},"error":"storage_unavailable","message":"the approval broker did not take the request"}}
+{"shape":"503 Store(Writer)","body":{"details":{"reason":"writer"},"error":"storage_unavailable","message":"the state volume cannot take this record now"}}
+{"shape":"503 Store(Session)","body":{"details":{"reason":"session_log"},"error":"storage_unavailable","message":"the state volume cannot take this record now"}}
+{"shape":"503 Store(Usage)","body":{"details":{"reason":"ledger"},"error":"storage_unavailable","message":"the state volume cannot take this record now"}}
+{"shape":"503 Store(Audit)","body":{"details":{"reason":"audit"},"error":"storage_unavailable","message":"the state volume cannot take this record now"}}
+{"shape":"500 Issue","body":{"error":"internal_error","message":"the envelope could not be issued"}}

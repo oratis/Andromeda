@@ -858,7 +858,8 @@ async fn queries_filter_page_and_stop_at_the_scan_bound() {
         page.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
         (15..=20).collect::<Vec<_>>()
     );
-    assert_eq!(page.next_after_seq, None);
+    // At the end: continue after the last record read (#226 review).
+    assert_eq!(page.next_after_seq, Some(20));
     let page = audit
         .query(&AuditQuery {
             after_seq: 0,
@@ -892,5 +893,710 @@ async fn queries_filter_page_and_stop_at_the_scan_bound() {
         .await
         .unwrap();
     assert_eq!(page.records.len(), 0);
+    writer.shutdown().unwrap();
+}
+
+/// T03-11: every filter of `GET /v2/audit`, kind prefixes, and the
+/// newest-first pages (`before_seq`), across several segments.
+#[tokio::test]
+async fn queries_filter_by_every_field_and_page_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &small());
+    let session = andromeda_core::SessionId::default();
+    for i in 0..30_usize {
+        let kind = [
+            "call.authorized",
+            "call.outcome",
+            "exec.started",
+            "session.created",
+        ][i % 4];
+        let mut e = event(kind, i);
+        if i % 3 == 0 {
+            e.session = Some(session);
+            e.principal = Principal::Harness;
+        }
+        let at = now() + chrono::TimeDelta::minutes(i64::try_from(i).unwrap());
+        audit.append(e, Durability::Batched, at).await.unwrap();
+    }
+    assert!(list_segments(dir.path()).unwrap().len() > 2);
+    let q = |f: &dyn Fn(&mut AuditQuery)| {
+        let mut q = AuditQuery {
+            limit: 1000,
+            ..Default::default()
+        };
+        f(&mut q);
+        q
+    };
+    let seqs =
+        |p: &andromeda_runtime::AuditPage| p.records.iter().map(|r| r.seq).collect::<Vec<_>>();
+    let page = audit
+        .query(&q(&|q| q.kinds = vec!["call.*".into()]))
+        .await
+        .unwrap();
+    assert!(page.records.iter().all(|r| r.kind.starts_with("call.")));
+    assert_eq!(page.records.len(), 16);
+    // `call.*` is a prefix of a dotted name: never `callback.sent`.
+    let mut other = page.records[0].clone();
+    other.kind = "callback.sent".into();
+    assert!(!q(&|q| q.kinds = vec!["call.*".into()]).matches(&other));
+    other.kind = "call".into();
+    assert!(!q(&|q| q.kinds = vec!["call.*".into()]).matches(&other));
+    let page = audit
+        .query(&q(&|q| {
+            q.principal = Some(Principal::Harness);
+            q.session = Some(session);
+        }))
+        .await
+        .unwrap();
+    assert_eq!(page.records.len(), 10);
+    // `since` included, `until` excluded.
+    let page = audit
+        .query(&q(&|q| {
+            q.since = Some(now() + chrono::TimeDelta::minutes(5));
+            q.until = Some(now() + chrono::TimeDelta::minutes(8));
+        }))
+        .await
+        .unwrap();
+    assert_eq!(seqs(&page), [6, 7, 8]);
+    assert_eq!(page.tail_seq, 30);
+    // Newest first, five at a time, to the start.
+    let mut before = Some(u64::MAX);
+    let mut all = Vec::new();
+    while let Some(b) = before {
+        let page = audit
+            .query(&q(&|q| {
+                q.before_seq = Some(b);
+                q.limit = 5;
+            }))
+            .await
+            .unwrap();
+        assert!(page.records.len() <= 5);
+        all.extend(seqs(&page));
+        before = page.next_before_seq;
+    }
+    assert_eq!(all, (1..=30).rev().collect::<Vec<_>>());
+    // Newest first with a filter: the newest matches only.
+    let page = audit
+        .query(&q(&|q| {
+            q.before_seq = Some(u64::MAX);
+            q.kinds = vec!["session.created".into()];
+            q.limit = 2;
+        }))
+        .await
+        .unwrap();
+    assert_eq!(seqs(&page), [28, 24]);
+    writer.shutdown().unwrap();
+}
+
+/// #226 review blocker 1: newest first with a filter, where the scan
+/// bound stops inside one segment: every page, an empty one included,
+/// gives a cursor, and paging reaches the old matches. Each page
+/// considers at most the bound.
+#[tokio::test]
+async fn newest_first_pages_never_dead_end_at_the_scan_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = AuditSettings {
+        query_scan_max_records: 8,
+        ..settings()
+    };
+    let (audit, writer, _) = start(dir.path(), &settings);
+    // Two old matches, then 40 that do not match, in one segment.
+    for i in 0..42_usize {
+        let kind = if i < 2 {
+            "call.outcome"
+        } else {
+            "service.started"
+        };
+        audit
+            .append(event(kind, i), Durability::Batched, now())
+            .await
+            .unwrap();
+    }
+    assert_eq!(list_segments(dir.path()).unwrap().len(), 1);
+    let mut before = Some(u64::MAX);
+    let mut found = Vec::new();
+    let mut pages = 0;
+    while let Some(b) = before {
+        let page = audit
+            .query(&AuditQuery {
+                before_seq: Some(b),
+                kinds: vec!["call.outcome".into()],
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        pages += 1;
+        assert!(pages < 20, "no progress");
+        if page.records.is_empty() && page.scan_limit_hit {
+            let next = page.next_before_seq.expect("an empty page still continues");
+            assert!(
+                b == u64::MAX || b - next <= 8,
+                "{b} → {next}: more than the bound"
+            );
+        }
+        found.extend(page.records.iter().map(|r| r.seq));
+        before = page.next_before_seq;
+    }
+    assert_eq!(found, [2, 1]);
+    assert!(pages >= 42 / 8, "the bound was not applied: {pages} pages");
+    writer.shutdown().unwrap();
+}
+
+/// #226 re-review minor 1: a `before_seq` past the tail pages from the
+/// tail. Uncapped, the scan window sat above every record, nothing counted
+/// against the bound, and the walk passed the segment by as if it had been
+/// scanned: every record was skipped and paging ended at once.
+#[tokio::test]
+async fn a_cursor_past_the_tail_pages_from_the_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = AuditSettings {
+        query_scan_max_records: 8,
+        ..settings()
+    };
+    let (audit, writer, _) = start(dir.path(), &settings);
+    fill(&audit, 42).await;
+    let tail = audit.tail_seq().await.unwrap();
+    assert_eq!(tail, 42);
+    let mut before = Some(tail + 30);
+    let mut all = Vec::new();
+    let mut pages = 0;
+    while let Some(b) = before {
+        let page = audit
+            .query(&AuditQuery {
+                before_seq: Some(b),
+                limit: 5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        pages += 1;
+        assert!(pages < 30, "no progress");
+        all.extend(page.records.iter().map(|r| r.seq));
+        before = page.next_before_seq;
+    }
+    assert_eq!(all, (1..=42).rev().collect::<Vec<_>>());
+    writer.shutdown().unwrap();
+}
+
+/// #226 review blocker 2: an ascending page that reaches the end without a
+/// match still continues after the last record read, so a filtered
+/// follower never reads the same unmatched records again.
+#[tokio::test]
+async fn an_ascending_follower_moves_past_unmatched_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &settings());
+    fill(&audit, 5).await;
+    let page = audit
+        .query(&AuditQuery {
+            after_seq: 0,
+            kinds: vec!["call.outcome".into()],
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.records.len(), 0);
+    assert_eq!(page.next_after_seq, Some(5));
+    audit
+        .append(event("call.outcome", 6), Durability::Batched, now())
+        .await
+        .unwrap();
+    let page = audit
+        .query(&AuditQuery {
+            after_seq: 5,
+            kinds: vec!["call.outcome".into()],
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.records.iter().map(|r| r.seq).collect::<Vec<_>>(), [6]);
+    // Nothing after the tail: no cursor to move to.
+    let page = audit
+        .query(&AuditQuery {
+            after_seq: 6,
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.next_after_seq, None);
+    writer.shutdown().unwrap();
+}
+
+// --- T03-14: POST /v2/audit/export ------------------------------------------
+
+async fn exported(
+    audit: &AuditLog,
+    by: Principal,
+    body: &str,
+) -> Result<(String, Vec<u8>), (u16, String)> {
+    let mut e = andromeda_runtime::audit_export::export(by, body.as_bytes(), audit, now())
+        .await
+        .map_err(|e| (e.status, e.code.to_owned()))?;
+    let mut out = Vec::new();
+    while let Some(chunk) = e.chunks.recv().await {
+        out.extend(chunk.unwrap());
+    }
+    Ok((e.content_type.to_owned(), out))
+}
+
+/// The stored record lines, in order, without their LF.
+fn stored_lines(dir: &Path) -> Vec<Vec<u8>> {
+    list_segments(dir)
+        .unwrap()
+        .iter()
+        .flat_map(|(_, p)| {
+            fs::read(p)
+                .unwrap()
+                .split(|b| *b == b'\n')
+                .filter(|l| !l.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// T03 §4.8: an NDJSON export copies the stored lines byte for byte
+/// between a header and an end line, after recording `audit.exported`;
+/// without a `kinds` filter it verifies offline: the anchor, each `prev`,
+/// `last_hash`, and the `sha256` of everything before the end line.
+#[tokio::test]
+async fn an_ndjson_export_copies_the_chain_and_verifies_offline() {
+    use sha2::Digest as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &small());
+    fill(&audit, 20).await;
+    assert!(list_segments(dir.path()).unwrap().len() > 2);
+    let (ctype, body) = exported(&audit, Principal::Operator, r#"{"format":"ndjson"}"#)
+        .await
+        .unwrap();
+    assert_eq!(ctype, "application/x-ndjson");
+    let lines: Vec<&[u8]> = body
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
+    let header: serde_json::Value = serde_json::from_slice(lines[0]).unwrap();
+    let end: serde_json::Value = serde_json::from_slice(lines[lines.len() - 1]).unwrap();
+    let records = &lines[1..lines.len() - 1];
+    // Byte for byte, the exported record included (it was written first).
+    let stored = stored_lines(dir.path());
+    assert_eq!(
+        records.iter().map(|l| l.to_vec()).collect::<Vec<_>>(),
+        stored
+    );
+    let last: AuditRecord = serde_json::from_slice(records[records.len() - 1]).unwrap();
+    assert_eq!(last.kind, "audit.exported");
+    assert_eq!(last.data["format"], "ndjson");
+    assert_eq!(last.data["by"], "operator");
+    // Offline verification.
+    let h = &header["export"];
+    assert_eq!(h["v"], 1);
+    assert_eq!(h["chain_verifiable"], true);
+    assert_eq!(h["first_seq"], 1);
+    assert_eq!(h["anchor_prev"], GENESIS_HASH);
+    let mut prev = h["anchor_prev"].as_str().unwrap().to_owned();
+    for line in records {
+        let r: AuditRecord = serde_json::from_slice(line).unwrap();
+        assert_eq!(r.prev, prev, "seq {}", r.seq);
+        prev = previous_line_hash(line);
+    }
+    let e = &end["export_end"];
+    assert_eq!(e["records"], records.len());
+    assert_eq!(e["last_seq"], last.seq);
+    assert_eq!(e["last_hash"], prev);
+    let before_end = &body[..body.len() - lines[lines.len() - 1].len() - 1];
+    assert_eq!(
+        e["sha256"],
+        andromeda_core::encoding::hex::encode(&sha2::Sha256::digest(before_end))
+    );
+    writer.shutdown().unwrap();
+}
+
+/// T03 §4.8: `kinds` leaves gaps (`chain_verifiable: false`); `from_seq`
+/// and `to_seq` bound the run; `since` and `until` select a contiguous
+/// run, so a record whose clock went back inside it stays in.
+#[tokio::test]
+async fn export_filters_select_runs_and_kinds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &settings());
+    for i in 0..10_usize {
+        let kind = if i % 2 == 0 {
+            "call.outcome"
+        } else {
+            "service.started"
+        };
+        // Record 6 (i = 5) has a clock set back by an hour.
+        let minutes = if i == 5 {
+            -60
+        } else {
+            i64::try_from(i).unwrap()
+        };
+        let at = now() + TimeDelta::minutes(minutes);
+        audit
+            .append(event(kind, i), Durability::Batched, at)
+            .await
+            .unwrap();
+    }
+    let seqs = |body: &[u8]| -> (serde_json::Value, Vec<u64>) {
+        let lines: Vec<&[u8]> = body
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .collect();
+        let header: serde_json::Value = serde_json::from_slice(lines[0]).unwrap();
+        let seqs = lines[1..lines.len() - 1]
+            .iter()
+            .map(|l| serde_json::from_slice::<AuditRecord>(l).unwrap().seq)
+            .collect();
+        (header, seqs)
+    };
+    let (_, body) = exported(
+        &audit,
+        Principal::Host,
+        r#"{"format":"ndjson","kinds":["call.*"]}"#,
+    )
+    .await
+    .unwrap();
+    let (header, got) = seqs(&body);
+    assert_eq!(header["export"]["chain_verifiable"], false);
+    assert_eq!(got, [1, 3, 5, 7, 9]);
+    let (_, body) = exported(
+        &audit,
+        Principal::Operator,
+        r#"{"format":"ndjson","from_seq":3,"to_seq":6}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(seqs(&body).1, [3, 4, 5, 6]);
+    let (_, body) = exported(
+        &audit,
+        Principal::Operator,
+        r#"{"format":"ndjson","since":"2026-12-04T00:03:00Z","until":"2026-12-04T00:08:00Z"}"#,
+    )
+    .await
+    .unwrap();
+    let (header, got) = seqs(&body);
+    assert_eq!(
+        got,
+        [4, 5, 6, 7, 8],
+        "a contiguous run, the set-back record included"
+    );
+    assert_eq!(header["export"]["chain_verifiable"], true);
+    // Nothing selected: a header and an end line, no records.
+    let (_, body) = exported(
+        &audit,
+        Principal::Operator,
+        r#"{"format":"ndjson","from_seq":500}"#,
+    )
+    .await
+    .unwrap();
+    let (header, got) = seqs(&body);
+    assert_eq!(got, Vec::<u64>::new());
+    assert_eq!(header["export"]["first_seq"], serde_json::Value::Null);
+    writer.shutdown().unwrap();
+}
+
+/// T03 §4.8: CSV with the documented columns, RFC 4180 quoting, and a
+/// summary that a spreadsheet would run as a formula defused with `'`.
+#[tokio::test]
+async fn a_csv_export_quotes_and_defuses_formulas() {
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &settings());
+    let hostile = "=HYPERLINK(\"http://x.test\",\"a, b\")";
+    let mut e = AuditEvent::new("service.started", Principal::Harness, hostile);
+    e.data = serde_json::json!({"note": "line\nbreak"});
+    audit.append(e, Durability::Sync, now()).await.unwrap();
+    let (ctype, body) = exported(
+        &audit,
+        Principal::Operator,
+        r#"{"format":"csv","to_seq":1}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ctype, "text/csv");
+    let text = String::from_utf8(body).unwrap();
+    let mut rows = text.split("\r\n");
+    assert_eq!(
+        rows.next().unwrap(),
+        "seq,ts,kind,principal,session,call,change,generation,summary,data_json"
+    );
+    let row = rows.next().unwrap();
+    assert!(
+        row.starts_with("1,2026-12-04T00:00:00Z,service.started,harness,,,,,"),
+        "{row}"
+    );
+    assert!(
+        row.contains(r#","'=HYPERLINK(""http://x.test"",""a, b"")","#),
+        "the formula is defused and quoted: {row}"
+    );
+    assert!(row.ends_with(r#""{""note"":""line\nbreak""}""#), "{row}");
+    // The end row (#272 review): without it a CSV is incomplete. Its
+    // `sha256` covers every byte before it.
+    let end = rows.next().unwrap();
+    let lead = ",2026-12-04T00:00:00Z,export_end,,,,,,,\"";
+    assert!(end.starts_with(lead), "{end}");
+    let data: serde_json::Value =
+        serde_json::from_str(&end[lead.len()..end.len() - 1].replace("\"\"", "\"")).unwrap();
+    assert_eq!(data["records"], 1);
+    assert_eq!(data["last_seq"], 1);
+    let before_end = &text[..text.len() - end.len() - 2];
+    assert_eq!(
+        data["sha256"],
+        andromeda_core::encoding::hex::encode(&<sha2::Sha256 as sha2::Digest>::digest(
+            before_end.as_bytes()
+        ))
+    );
+    assert_eq!(rows.next(), Some(""));
+    assert_eq!(rows.next(), None);
+    writer.shutdown().unwrap();
+}
+
+/// T03 §4.8: only the operator and the host export; a bad body is 400;
+/// neither writes `audit.exported`. An `audit.exported` that cannot be
+/// written means no export (503): nothing leaves unrecorded.
+#[tokio::test]
+async fn only_operators_export_and_never_unrecorded() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &settings());
+    fill(&audit, 3).await;
+    for by in [
+        Principal::Harness,
+        Principal::Viewer,
+        Principal::Tool,
+        Principal::Kernel,
+    ] {
+        assert_eq!(
+            exported(&audit, by, r#"{"format":"ndjson"}"#)
+                .await
+                .unwrap_err(),
+            (403, "forbidden".into())
+        );
+    }
+    let many = serde_json::json!({"format": "csv",
+        "kinds": (0..33).map(|i| format!("a{}", "x".repeat(i))).collect::<Vec<_>>()});
+    for bad in [
+        r#"{"format":"xml"}"#.to_owned(),
+        r#"{"format":"csv","color":"red"}"#.to_owned(),
+        r#"{"format":"csv","kinds":["Call"]}"#.to_owned(),
+        r#"{"format":"csv","since":"2026-12-05T00:00:00Z","until":"2026-12-04T00:00:00Z"}"#
+            .to_owned(),
+        r#"{"format":"csv","from_seq":9,"to_seq":2}"#.to_owned(),
+        many.to_string(),
+    ] {
+        assert_eq!(
+            exported(&audit, Principal::Operator, &bad)
+                .await
+                .unwrap_err()
+                .0,
+            400,
+            "{bad}"
+        );
+    }
+    writer.faults().fail_write_in.store(1, Ordering::SeqCst);
+    assert_eq!(
+        exported(&audit, Principal::Operator, r#"{"format":"ndjson"}"#)
+            .await
+            .unwrap_err(),
+        (503, "storage_unavailable".into())
+    );
+    let kinds: Vec<String> = stored_lines(dir.path())
+        .iter()
+        .filter_map(|l| serde_json::from_slice::<AuditRecord>(l).ok())
+        .map(|r| r.kind)
+        .collect();
+    assert!(!kinds.iter().any(|k| k == "audit.exported"), "{kinds:?}");
+    // The injected fault failed the writer on purpose.
+    let _ = writer.shutdown();
+}
+
+/// An export read to its end: the bytes, and the error it ended with.
+async fn export_ending(audit: &AuditLog, body: &str) -> (Vec<u8>, Option<String>) {
+    let mut e =
+        andromeda_runtime::audit_export::export(Principal::Operator, body.as_bytes(), audit, now())
+            .await
+            .unwrap();
+    let mut out = Vec::new();
+    while let Some(chunk) = e.chunks.recv().await {
+        match chunk {
+            Ok(bytes) => out.extend(bytes),
+            Err(message) => {
+                assert!(e.chunks.recv().await.is_none(), "nothing after the error");
+                return (out, Some(message));
+            }
+        }
+    }
+    (out, None)
+}
+
+/// #272 review minor 1: a stored line in the range that is not a readable
+/// record is never skipped. The export ends with an error and no end line,
+/// in either format and through a `kinds` filter, after the records before
+/// it. Each case defeats one guard: not JSON; no record behind the `seq`,
+/// or one that does not validate; no LF; longer than a record may be.
+#[tokio::test]
+async fn an_unreadable_line_ends_the_export_without_its_end_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &small());
+    fill(&audit, 20).await;
+    let segments = list_segments(dir.path()).unwrap();
+    assert!(segments.len() > 2);
+    // The last line of a sealed segment, so nothing after it in the
+    // segment could reveal the gap.
+    let (_, sealed) = segments[1].clone();
+    let original = fs::read(&sealed).unwrap();
+    let text = String::from_utf8(original.clone()).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    let last = lines.pop().unwrap();
+    let record: serde_json::Value = serde_json::from_str(last).unwrap();
+    let seq = record["seq"].as_u64().unwrap();
+    let with = |key: &str, value: serde_json::Value| {
+        let mut r = record.clone();
+        r[key] = value;
+        r.to_string()
+    };
+    let huge = with(
+        "data",
+        serde_json::json!({"pad": "x".repeat(andromeda_runtime::chain::MAX_RECORD_BYTES)}),
+    );
+    assert!(
+        serde_json::from_str::<AuditRecord>(&huge)
+            .unwrap()
+            .validate()
+            .is_ok()
+    );
+    let cases = [
+        ("not json", format!("{}\nnot json\n", lines.join("\n"))),
+        (
+            "only a seq",
+            format!("{}\n{{\"seq\":{seq}}}\n", lines.join("\n")),
+        ),
+        (
+            "invalid",
+            format!("{}\n{}\n", lines.join("\n"), with("v", 2.into())),
+        ),
+        ("no LF", text.trim_end_matches('\n').to_owned()),
+        ("over-long", format!("{}\n{huge}\n", lines.join("\n"))),
+    ];
+    for (case, bytes) in cases {
+        fs::write(&sealed, bytes).unwrap();
+        for body in [
+            r#"{"format":"ndjson"}"#,
+            r#"{"format":"csv"}"#,
+            r#"{"format":"csv","kinds":["call.*"]}"#,
+        ] {
+            let (out, error) = export_ending(&audit, body).await;
+            let error = error.unwrap_or_else(|| panic!("{case}, {body}: the export completed"));
+            assert!(
+                error.contains(&format!("seq {seq}")),
+                "{case}, {body}: {error}"
+            );
+            let out = String::from_utf8_lossy(&out);
+            assert!(!out.contains("export_end"), "{case}, {body}: an end line");
+            if body.contains("ndjson") {
+                // The records before it were sent.
+                assert!(out.contains(&format!("\"seq\":{},", seq - 1)), "{case}");
+            }
+        }
+    }
+    fs::write(&sealed, &original).unwrap();
+    let (out, error) = export_ending(&audit, r#"{"format":"csv"}"#).await;
+    assert_eq!(error, None);
+    assert!(String::from_utf8(out).unwrap().contains(",export_end,"));
+    writer.shutdown().unwrap();
+}
+
+/// #272 review NOTE: a run that crosses a quarantine skips sequence
+/// numbers, which the online `audit verify` reads as a break, so the
+/// header does not claim it verifies; a run that stops before the
+/// quarantine, or starts after it, still does.
+#[tokio::test]
+async fn an_export_across_a_quarantine_does_not_claim_to_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = AuditSettings {
+        on_broken_chain: OnBrokenChain::Quarantine,
+        ..small()
+    };
+    written(dir.path(), &s, 30).await;
+    let (resume, _, _) = quarantined_volume(dir.path(), &s);
+    let (audit, writer, _) = start(dir.path(), &s);
+    fill(&audit, 2).await;
+    let verifiable = |body: Vec<u8>| {
+        let first = body.split(|b| *b == b'\n').next().unwrap().to_vec();
+        serde_json::from_slice::<serde_json::Value>(&first).unwrap()["export"]["chain_verifiable"]
+            .clone()
+    };
+    for (body, expected) in [
+        (r#"{"format":"ndjson"}"#.to_owned(), false),
+        (format!(r#"{{"format":"ndjson","to_seq":{resume}}}"#), false),
+        (r#"{"format":"ndjson","to_seq":5}"#.to_owned(), true),
+        (
+            format!(r#"{{"format":"ndjson","from_seq":{resume}}}"#),
+            true,
+        ),
+    ] {
+        let (_, out) = exported(&audit, Principal::Operator, &body).await.unwrap();
+        assert_eq!(verifiable(out), expected, "{body}");
+    }
+    writer.shutdown().unwrap();
+}
+
+/// Track C's request (the `/v2/audit` long poll): `wait_after` wakes when
+/// a record after the given sequence is published, through `append` or
+/// written inside another transaction (`AuditLog::op`), and gives up at
+/// its deadline; it answers at once when the tail is already past.
+#[tokio::test]
+async fn wait_after_wakes_on_a_new_record_without_polling() {
+    use std::time::Duration;
+    use tokio::time::Instant;
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &settings());
+    fill(&audit, 3).await;
+    assert!(audit.wait_after(2, Instant::now()).await.unwrap());
+    let at = Instant::now();
+    assert!(
+        !audit
+            .wait_after(3, at + Duration::from_millis(300))
+            .await
+            .unwrap()
+    );
+    assert!(at.elapsed() >= Duration::from_millis(300));
+    // Through append.
+    let (a, b) = (audit.clone(), Instant::now());
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        a.append(event("service.started", 9), Durability::Batched, now())
+            .await
+            .unwrap();
+    });
+    assert!(
+        audit
+            .wait_after(3, b + Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    assert!(b.elapsed() < Duration::from_secs(5));
+    late.await.unwrap();
+    // Inside another transaction.
+    let (w, b) = (writer.clone(), Instant::now());
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let op = AuditLog::op(event("service.started", 10), now()).unwrap();
+        w.write(andromeda_runtime::Txn {
+            appends: vec![op],
+            durability: Durability::Batched,
+        })
+        .await
+        .unwrap();
+    });
+    assert!(
+        audit
+            .wait_after(4, b + Duration::from_secs(10))
+            .await
+            .unwrap()
+    );
+    assert!(b.elapsed() < Duration::from_secs(5));
+    late.await.unwrap();
     writer.shutdown().unwrap();
 }

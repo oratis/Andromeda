@@ -8,6 +8,7 @@ pub mod record;
 mod service;
 pub mod state;
 pub mod store;
+pub mod wire;
 
 pub use ports::{
     ApprovalPort, ApprovalRequest, ContextSnapshot, EnvelopeIssuer, GrantLending, IssueError,
@@ -19,10 +20,10 @@ pub use record::{
     RecordDurability, ResignReason, ResignedRec, SessionLine, SessionRec, TaintedRec, UsageCarry,
 };
 pub use service::{
-    AuthorizedCall, CloseAck, CreateSession, Created, EXEC_OUTCOME_GRACE_SECONDS, ExecLookup,
-    FullView, MaintainFailure, MaintainReport, ModelCallGrant, OutcomeAck, OutcomeReport,
-    RecentCallView, SessionConfig, SessionError, SessionService, SessionView, StoreError, TaintAck,
-    TaintInput, TaintView, request_digest,
+    AuthorizedCall, ChangeJudgement, CloseAck, CreateSession, Created, EXEC_OUTCOME_GRACE_SECONDS,
+    ExecLookup, FullView, MaintainFailure, MaintainReport, ModelCallGrant, OutcomeAck,
+    OutcomeReport, RecentCallView, SessionConfig, SessionError, SessionService, SessionView,
+    StoreError, TaintAck, TaintInput, TaintView, request_digest,
 };
 pub use state::{
     CallEntry, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState, merge_taint, with_dropped,

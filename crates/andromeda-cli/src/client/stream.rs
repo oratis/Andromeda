@@ -362,21 +362,20 @@ pub(crate) struct NdjsonStream {
 
 impl NdjsonStream {
     /// Ends the iteration with `error`.
-    fn fail(&mut self, error: ClientError) -> Result<Value, ClientError> {
+    fn fail<T>(&mut self, error: ClientError) -> Result<T, ClientError> {
         self.finished = true;
         Err(error)
     }
 
-    fn interrupted(&mut self, reason: String) -> Result<Value, ClientError> {
+    fn interrupted<T>(&mut self, reason: String) -> Result<T, ClientError> {
         let target = self.target.clone();
         self.fail(ClientError::StreamInterrupted { target, reason })
     }
-}
 
-impl Iterator for NdjsonStream {
-    type Item = Result<Value, ClientError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    /// The next line, parsed and as it arrived (without its line ending),
+    /// for a caller that passes the stream on byte for byte (`exec --json`,
+    /// T10 §4.6.7). The same checks and errors as the iterator.
+    pub(crate) fn next_line(&mut self) -> Option<Result<(Value, Vec<u8>), ClientError>> {
         while !self.finished {
             let mut line = Vec::new();
             // Room for the longest line plus CRLF.
@@ -426,7 +425,11 @@ impl Iterator for NdjsonStream {
                 continue;
             }
             return Some(match serde_json::from_slice(text) {
-                Ok(value) => Ok(value),
+                Ok(value) => {
+                    let length = text.len();
+                    line.truncate(length);
+                    Ok((value, line))
+                }
                 Err(error) => {
                     let error = ClientError::Response(format!(
                         "{} sent an NDJSON line that is not JSON ({error}): {}",
@@ -438,6 +441,14 @@ impl Iterator for NdjsonStream {
             });
         }
         None
+    }
+}
+
+impl Iterator for NdjsonStream {
+    type Item = Result<Value, ClientError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_line().map(|line| line.map(|(value, _)| value))
     }
 }
 

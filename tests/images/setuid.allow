@@ -2,11 +2,12 @@
 # fails on any other setuid or setgid file and on a different mode or owner;
 # an entry that is no longer in the image is reported, not failed.
 #
-# Empty: the image keeps no setuid or setgid program (T12 §9 question 7 and
-# T06 §10 item 9, decided under the owner's delegation on 2026-12-06). The
-# Containerfile strips the bits from the 13 files Debian trixie and
-# openssh-client install (su, mount, umount, passwd, chfn, chsh, gpasswd,
-# newgrp, chage, expiry, unix_chkpwd, ssh-keysign, ssh-agent). Adding a line
-# here needs the same kind of decision.
+# Empty by decision Q7: the image keeps no setuid or setgid program (T12 §9
+# question 7 and T06 §10 item 9, decided by the repository owner on
+# 2026-12-06), so test-setuid.sh fails on every such file. The Containerfile
+# strips the bits from the 13 files Debian trixie and openssh-client install
+# (su, mount, umount, passwd, chfn, chsh, gpasswd, newgrp, chage, expiry,
+# unix_chkpwd, ssh-keysign, ssh-agent) and fails the build on any other one.
+# Adding a line here needs the same kind of decision.
 #
 # mode  owner:group  path                       # package: reason

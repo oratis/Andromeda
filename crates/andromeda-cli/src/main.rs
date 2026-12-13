@@ -17,9 +17,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use andromeda_core::paths::v1::{
-    DEV_STATE_DIR, DEV_TOKEN_PATH, SYSTEM_STATE_DIR, SYSTEM_TOKEN_PATH,
-};
+use andromeda_core::paths::v1::{DEV_TOKEN_PATH, SYSTEM_TOKEN_PATH};
 use andromeda_core::{
     ActionId, ActionKind, ActionOutcome, ActionPlan, ActionSpec, Capability, CapabilityId,
     CapabilityResource, Evidence, FileAccess, Intent, IsolationLevel, OutcomeStatus,
@@ -50,20 +48,22 @@ struct Cli {
     /// Do not print notes on stderr; errors are still printed.
     #[arg(short, long, global = true)]
     quiet: bool,
+    /// Answer yes to confirmations: replace or delete keys, and lift an
+    /// emergency stop (`resume`), without asking.
+    #[arg(long, global = true)]
+    yes: bool,
     /// Language of human-readable text: `zh` or `en`. Defaults to the
     /// locale (`LC_ALL`, `LC_MESSAGES`, `LANG`): Chinese when it starts with
     /// `zh`, English otherwise. JSON, error codes, commands and flags are
     /// never translated.
     #[arg(long, value_name = "zh|en", value_parser = ["zh", "en"], global = true)]
     lang: Option<String>,
-    /// Read and drive the tasks of a running andromedad over its HTTP
-    /// API, for example `http://127.0.0.1:7777`.
+    /// The v0.1 loopback TCP listener, for example `http://127.0.0.1:7777`,
+    /// instead of andromedad's control socket (the default).
     ///
-    /// This is the mode that matches an installed system: the daemon owns
-    /// its state directory under a systemd `DynamicUser`, so its
-    /// records are not merely elsewhere, they are unreadable to anyone else.
-    /// Only loopback endpoints are accepted, because the request carries the
-    /// local bearer token.
+    /// It answers only where the deployment turned on `legacy_tasks_tcp`
+    /// (T10 §4.6.10). Only loopback endpoints are accepted, because the
+    /// request carries the local bearer token.
     ///
     /// Not a clap `conflicts_with = "state_dir"`: clap counts an
     /// environment-supplied value as present, so a developer who exports
@@ -102,6 +102,31 @@ enum Command {
     Whoami,
     /// Show the CLI version, build commit and target, and the daemon's version.
     Version,
+    /// Store, list and delete the providers' API keys (operator).
+    Keys {
+        #[command(subcommand)]
+        command: cmd::keys::KeysCommand,
+    },
+    /// The supervised processes: list them, restart one (operator).
+    Services {
+        #[command(subcommand)]
+        command: cmd::control::ServicesCommand,
+    },
+    /// Emergency stop: end every agent process, stop lisa and the services,
+    /// refuse every model request. Takes effect at once, without asking.
+    Stop {
+        /// Why, for the audit log.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+    },
+    /// Lift the emergency stop (asks for a confirmation code; `--yes` skips it).
+    Resume,
+    /// Check andromedad, the posture, services, providers and this machine;
+    /// the first stop when something is wrong.
+    Doctor(cmd::doctor::DoctorArgs),
+    /// Run a command as `agent` through the executor; its output and exit
+    /// code pass through.
+    Exec(cmd::exec::ExecArgs),
     /// LISA hook entry points (run by LISA's hooks, not by people).
     #[command(hide = true)]
     Gate {
@@ -332,16 +357,19 @@ impl From<CliTaskState> for TaskState {
 /// Which set of tasks a `task` subcommand acts on, decided before anything is
 /// opened or connected.
 ///
-/// There is no third option and no default. Architecture review #5 records what
-/// a default cost: the CLI opened `.andromeda/state` under the working
-/// directory while the installed daemon kept its records in
-/// its private state directory under a `DynamicUser` at mode 0700, so
-/// `andromeda task list` on a real machine printed an empty list that looked
-/// exactly like "there are no tasks". Requiring the choice makes that
-/// particular silence unreachable; naming the resolved target on every command
-/// makes any remaining confusion visible.
+/// The default is andromedad itself, over its control socket (T10 §4.6.10,
+/// T10-9). Architecture review #5 records what a default *local store* cost:
+/// the CLI opened `.andromeda/state` under the working directory while the
+/// installed daemon kept its records in its private state directory under a
+/// `DynamicUser` at mode 0700, so `andromeda task list` on a real machine
+/// printed an empty list that looked exactly like "there are no tasks". v0.1
+/// therefore had no default. With the daemon as the default that silence
+/// cannot happen: the tasks are the daemon's own, and the banner names the
+/// socket and the principal it took the caller for.
 #[derive(Debug, PartialEq, Eq)]
 enum TaskTargetChoice {
+    /// andromedad's control socket (`--socket`, `ANDROMEDA_SOCKET`).
+    Socket,
     Local(PathBuf),
     Connected {
         url: String,
@@ -385,25 +413,24 @@ fn resolve_task_target(
             }
             Ok(TaskTargetChoice::Local(state_dir))
         }
-        (None, None) => Err(format!(
-            "choose which tasks to act on: --connect <URL> (ANDROMEDA_TASKD_URL) drives a \
-             running andromedad, and --state-dir <PATH> (ANDROMEDA_STATE_DIR) opens a task \
-             store in this process.\n\nThere is no default. An installed system keeps its tasks \
-             in {SYSTEM_STATE_DIR}, owned by the daemon's DynamicUser and readable \
-             by nobody else, so a defaulted local store answered `task list` with an empty list \
-             that meant \"you are looking at the wrong store\", not \"there are no tasks\".\n\n\
-             On an installed system:   andromeda --connect http://127.0.0.1:{DEFAULT_TASKD_PORT} \
-             task list   (as root, for the token)\nFor local development:     andromeda \
-             --state-dir {DEV_STATE_DIR} task list"
-        )),
+        (None, None) => {
+            if let Some(path) = auth_token_file {
+                return Err(format!(
+                    "--auth-token-file {} only applies to --connect: andromedad's socket knows \
+                     the caller by its uid and takes no token. Drop it (or unset \
+                     ANDROMEDA_AUTH_TOKEN_FILE), or pass --connect <URL> for the legacy TCP \
+                     listener",
+                    path.display()
+                ));
+            }
+            Ok(TaskTargetChoice::Socket)
+        }
     }
 }
 
-/// Port used in the guidance above; `andromedad`'s own `--listen` default.
-const DEFAULT_TASKD_PORT: u16 = 7777;
-
 /// What the CLI acts on once the choice has been carried out.
 enum TaskTarget {
+    Socket(SocketTasks),
     Local {
         service: TaskService,
         state_dir: PathBuf,
@@ -411,9 +438,37 @@ enum TaskTarget {
     Connected(taskd::Client),
 }
 
+/// andromedad's tasks over its control socket, as the principal `whoami`
+/// named. Failures keep T10 §4.4's exit codes and explanations.
+struct SocketTasks {
+    context: cmd::Context,
+    client: client::Client,
+    principal: String,
+}
+
 impl TaskTarget {
-    fn open(choice: TaskTargetChoice) -> Result<Self, Box<dyn std::error::Error>> {
+    fn open(
+        choice: TaskTargetChoice,
+        context: &cmd::Context,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         match choice {
+            TaskTargetChoice::Socket => {
+                let client = context.client();
+                // Asked first so the banner can say who the caller was taken
+                // for, and so an unreachable or refusing daemon is reported
+                // before anything else.
+                let whoami = context.request(&client, client::Method::Get, "/v2/whoami", None)?;
+                let principal = output::sanitize_line(
+                    whoami["principal"]
+                        .as_str()
+                        .unwrap_or("an unknown principal"),
+                );
+                Ok(Self::Socket(SocketTasks {
+                    context: context.clone(),
+                    client,
+                    principal,
+                }))
+            }
             TaskTargetChoice::Local(state_dir) => {
                 let store = FileTaskStore::open(&state_dir)?;
                 // The store is reported by its absolute path, because the whole
@@ -453,9 +508,14 @@ impl TaskTarget {
 /// empty.
 fn target_banner(target: &TaskTarget) -> String {
     match target {
+        TaskTarget::Socket(tasks) => format!(
+            "reading andromedad at {} as {}",
+            tasks.context.socket.display(),
+            tasks.principal
+        ),
         TaskTarget::Local { state_dir, .. } => format!(
             "reading the local task store at {} (in process; this is NOT andromedad's \
-             store — pass --connect <URL> for the daemon's tasks)",
+             store — drop --state-dir (and ANDROMEDA_STATE_DIR) for the daemon's tasks)",
             state_dir.display()
         ),
         TaskTarget::Connected(client) => format!(
@@ -525,6 +585,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
     let context = cmd::Context {
         output,
         socket: cli.socket.clone().unwrap_or_else(client::default_socket),
+        yes: cli.yes,
     };
     match cli.command {
         Command::Gate { command } => gate::run(command, &context.socket),
@@ -532,14 +593,24 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Mcp { command } => mcp::run(&command, &context.socket),
         Command::Whoami => cmd::whoami(&context),
         Command::Version => cmd::version(&context),
+        Command::Keys { command } => cmd::keys::run(&context, &command),
+        Command::Services { command } => cmd::control::services(&context, &command),
+        Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
+        Command::Resume => cmd::control::resume(&context),
+        Command::Doctor(args) => cmd::doctor::run(&context, &args),
+        Command::Exec(args) => cmd::exec::exec(&context, &args),
         Command::Task { command } => run_task(
+            &context,
             cli.connect,
             cli.state_dir,
             cli.auth_token_file,
             command,
-            output.quiet,
         )
-        .map_err(|error| CliError::from_error(error.as_ref())),
+        .map_err(|error| match error.downcast::<CliError>() {
+            // Socket failures were explained where they happened.
+            Ok(explained) => *explained,
+            Err(other) => CliError::from_error(other.as_ref()),
+        }),
         Command::Hardware { command } => {
             handle_hardware(&command, output).map_err(|error| CliError::from_error(error.as_ref()))
         }
@@ -550,22 +621,83 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
 }
 
 fn run_task(
+    context: &cmd::Context,
     connect: Option<String>,
     state_dir: Option<PathBuf>,
     auth_token_file: Option<PathBuf>,
     command: TaskCommand,
-    quiet: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let choice = resolve_task_target(connect, state_dir, auth_token_file)?;
-    let target = TaskTarget::open(choice)?;
+    let quiet = context.output.quiet;
+    // A contradiction in the flags is a usage error: exit 2 (T10 §4.4).
+    let choice = resolve_task_target(connect, state_dir, auth_token_file).map_err(|message| {
+        Box::new(CliError {
+            exit: 2,
+            code: Some("usage".to_owned()),
+            message,
+            causes: Vec::new(),
+        }) as Box<dyn std::error::Error>
+    })?;
+    let target = TaskTarget::open(choice, context)?;
     if !quiet {
         eprintln!("andromeda task: {}", target_banner(&target));
     }
     match &target {
+        TaskTarget::Socket(tasks) => handle_task_connected(tasks, command, quiet)?,
         TaskTarget::Local { service, .. } => handle_task(service, command)?,
         TaskTarget::Connected(client) => handle_task_connected(client, command, quiet)?,
     }
     Ok(())
+}
+
+/// What a `task` subcommand asks of andromedad, over its socket or over the
+/// legacy TCP listener (`--connect`): the same paths and bodies either way.
+trait TaskApi {
+    fn get(&self, path: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>>;
+    fn post_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>>;
+    fn post(
+        &self,
+        path: &str,
+        body: &impl serde::Serialize,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>>
+    where
+        Self: Sized,
+    {
+        self.post_json(path, &serde_json::to_value(body)?)
+    }
+}
+
+impl TaskApi for taskd::Client {
+    fn get(&self, path: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        Ok(Self::get(self, path)?)
+    }
+    fn post_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        Ok(Self::post(self, path, body)?)
+    }
+}
+
+impl TaskApi for SocketTasks {
+    fn get(&self, path: &str) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        Ok(self
+            .context
+            .request(&self.client, client::Method::Get, path, None)?)
+    }
+    fn post_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        Ok(self
+            .context
+            .request(&self.client, client::Method::Post, path, Some(body))?)
+    }
 }
 
 fn handle_hardware(
@@ -598,9 +730,10 @@ fn handle_task(
             // truth about how much history they are looking at.
             if events.is_some() {
                 return Err(
-                    "--events applies to --connect only: it asks taskd for a window of \
-                            its bounded event history, and a local store read returns the whole \
-                            record, with no window to set"
+                    "--events applies to andromedad only (its socket, the default, or \
+                            --connect): it asks the daemon for a window of its bounded event \
+                            history, and a local store read returns the whole record, with no \
+                            window to set"
                         .into(),
                 );
             }
@@ -663,7 +796,7 @@ fn handle_task(
 /// two modes cannot drift into two different contracts: `taskd` deserializes
 /// exactly these structs.
 fn handle_task_connected(
-    client: &taskd::Client,
+    client: &impl TaskApi,
     command: TaskCommand,
     quiet: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -863,20 +996,19 @@ mod tests {
             .all(|name| std::env::var_os(name).is_none())
     }
 
+    /// T10 §4.6.10: with neither flag, the daemon's own tasks over its
+    /// socket. A token file means nothing there, so it is refused rather
+    /// than ignored.
     #[test]
-    fn neither_mode_is_refused_with_both_options_spelled_out() {
-        let error = resolve_task_target(None, None, None)
-            .expect_err("an unnamed task store is what caused the two-universe failure");
-        for expected in [
-            "--connect",
-            "--state-dir",
-            "ANDROMEDA_TASKD_URL",
-            "ANDROMEDA_STATE_DIR",
-            "/var/lib/andromeda-taskd/state",
-            "There is no default",
-        ] {
-            assert!(error.contains(expected), "{expected} missing from: {error}");
-        }
+    fn neither_mode_means_the_daemons_socket() {
+        assert_eq!(
+            resolve_task_target(None, None, None),
+            Ok(TaskTargetChoice::Socket)
+        );
+        let error = resolve_task_target(None, None, Some(PathBuf::from("/run/token")))
+            .expect_err("the socket takes no token");
+        assert!(error.contains("--auth-token-file /run/token"), "{error}");
+        assert!(error.contains("--connect"), "{error}");
     }
 
     #[test]
@@ -961,7 +1093,7 @@ mod tests {
         .expect_err("--events must not be silently dropped");
         let message = error.to_string();
         assert!(
-            message.contains("--events applies to --connect only"),
+            message.contains("--events applies to andromedad only"),
             "{message}"
         );
 
@@ -1018,9 +1150,17 @@ mod tests {
     /// an empty answer can never be mistaken for "there are no tasks".
     #[test]
     fn the_banner_names_the_store_or_the_endpoint() {
-        let local = TaskTarget::open(TaskTargetChoice::Local(
-            std::env::temp_dir().join(format!("andromeda-cli-banner-{}", std::process::id())),
-        ))
+        let context = cmd::Context {
+            output: Output::default(),
+            socket: PathBuf::from("/nonexistent/andromedad.sock"),
+            yes: false,
+        };
+        let local = TaskTarget::open(
+            TaskTargetChoice::Local(
+                std::env::temp_dir().join(format!("andromeda-cli-banner-{}", std::process::id())),
+            ),
+            &context,
+        )
         .expect("open local store");
         let banner = target_banner(&local);
         assert!(banner.contains("local task store"), "{banner}");

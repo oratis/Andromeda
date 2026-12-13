@@ -55,7 +55,7 @@ fn the_reference_file_spells_out_exactly_the_defaults() {
 
     let paths = Paths::for_layout(&LINUX).unwrap();
     assert_eq!(full.control_socket(&paths), paths.control_socket());
-    assert_eq!(full.viewer_socket(&paths), Some(paths.viewer_socket()));
+    assert_eq!(full.viewer_socket(&paths), None);
     assert_eq!(full.spawner_socket(&paths), paths.spawner_socket());
     assert_eq!(minimal.control_socket(&paths), paths.control_socket());
     assert_eq!(full.paths_config().home.as_deref(), Some(paths.home()));
@@ -112,11 +112,22 @@ fn the_cli_image_opens_no_viewer_socket() {
     assert_eq!(c.legacy_tasks_addr().unwrap(), None);
 }
 
+/// v0.2.0 (coordinator, 2026-12-06): the read-only listener is off unless
+/// the deployment names its socket. It is 0666 and unauthenticated.
 #[test]
-fn an_empty_viewer_switches_the_read_only_listener_off() {
+fn the_read_only_listener_is_off_unless_named() {
     let paths = Paths::for_layout(&LINUX).unwrap();
+    let c = parse("schema = 1").unwrap();
+    assert_eq!(c.viewer_socket(&paths), None);
     let c = parse("schema = 1\n[listen]\nviewer = \"\"").unwrap();
     assert_eq!(c.viewer_socket(&paths), None);
+    let at = paths.viewer_socket();
+    let c = parse(&format!(
+        "schema = 1\n[listen]\nviewer = {:?}",
+        at.display().to_string()
+    ))
+    .unwrap();
+    assert_eq!(c.viewer_socket(&paths), Some(at));
     let c = parse("schema = 1\n[listen]\nlegacy_tasks_tcp = \"127.0.0.1:7777\"").unwrap();
     assert_eq!(c.legacy_tasks_addr().unwrap().map(|a| a.port()), Some(7777));
 }
@@ -739,10 +750,12 @@ fn the_failure_code_table_is_pinned() {
         ("storage_unreadable", 6, 65),
         ("no_usable_generation", 8, 65),
         ("builtin_policy_invalid", 9, 65),
+        ("generation_policy_invalid", 9, 65),
         ("gateway_bind", 10, 69),
         ("secrets_config_invalid", 10, 78),
         ("secrets_unavailable", 10, 65),
         ("builtin_providers_invalid", 10, 65),
+        ("sessions_unavailable", 10, 65),
         ("socket_in_use", 12, 75),
     ];
     let actual: Vec<_> = registered_codes()

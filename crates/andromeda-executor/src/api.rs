@@ -259,6 +259,10 @@ pub struct AptExit {
     pub integrity: Vec<IntegrityFinding>,
     pub audited: Vec<IntegrityFinding>,
     pub new_privileged: Vec<PrivilegedFile>,
+    /// The read-only anchors the run's output shows were in the way
+    /// (T06-18, D4): best effort, a hint rather than evidence.
+    #[serde(default)]
+    pub read_only_anchor: Vec<String>,
     pub error: Option<ExitError>,
     pub audit_seq: Option<u64>,
 }

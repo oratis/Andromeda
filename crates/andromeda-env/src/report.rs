@@ -217,6 +217,22 @@ pub struct PackageChannelFacts {
     /// it is not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn: Option<PackageChannelWithdrawn>,
+    /// How the channel protects its integrity anchors (T06-18, the
+    /// helper's `root_package_manager.anchors`); `detection` when the
+    /// report does not say.
+    #[serde(default)]
+    pub anchors: PackageChannelAnchors,
+}
+
+/// T06's `AnchorMode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageChannelAnchors {
+    /// Bound read-only in each phase's mount namespace: prevention.
+    ReadOnly,
+    /// Only snapshotted, checked and restored after a run.
+    #[default]
+    Detection,
 }
 
 /// T06's `ChannelWithdrawn`.

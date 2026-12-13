@@ -46,6 +46,9 @@ pub enum TokenLabel {
     Lisa,
     /// One scheduled `lisa heartbeat run` / prompt run. Always has a TTL.
     Heartbeat,
+    /// The gateway's own provider probe (T05 §4.11.3, T05-12). Never
+    /// issued as a token: it only labels a probe's metered request.
+    Probe,
 }
 
 impl TokenLabel {
@@ -54,6 +57,7 @@ impl TokenLabel {
         match self {
             Self::Lisa => "lisa",
             Self::Heartbeat => "heartbeat",
+            Self::Probe => "probe",
         }
     }
 }
@@ -63,6 +67,8 @@ impl TokenLabel {
 pub enum TokenError {
     #[error("a heartbeat token needs a time limit (T05 §4.6.2)")]
     HeartbeatWithoutTtl,
+    #[error("probe is the gateway's own label, never a token's (T05-12)")]
+    ProbeIsNotIssued,
     #[error("a token lifetime of {0:?} cannot be represented")]
     TtlOutOfRange(Duration),
     #[error(transparent)]
@@ -254,7 +260,7 @@ impl TokenStore {
     /// revoked and is refused for [`TokenLabel::Heartbeat`].
     ///
     /// # Errors
-    /// Returns [`TokenError::HeartbeatWithoutTtl`], [`TokenError::TtlOutOfRange`]
+    /// Returns [`TokenError::HeartbeatWithoutTtl`], [`TokenError::ProbeIsNotIssued`], [`TokenError::TtlOutOfRange`]
     /// for a lifetime that overflows the clock, or [`TokenError::Store`] when
     /// the hash cannot be persisted; no token is issued in those cases.
     pub fn issue(
@@ -267,6 +273,11 @@ impl TokenStore {
     ) -> Result<IssuedToken, TokenError> {
         if label == TokenLabel::Heartbeat && ttl.is_none() {
             return Err(TokenError::HeartbeatWithoutTtl);
+        }
+        // Only the gateway's probes carry this label; a token with it could
+        // pass for one.
+        if label == TokenLabel::Probe {
+            return Err(TokenError::ProbeIsNotIssued);
         }
         let expires_at = ttl
             .map(|ttl| {
@@ -649,6 +660,24 @@ mod tests {
             store.issue(TokenLabel::Heartbeat, LISA_UID, None, None, now()),
             Err(TokenError::HeartbeatWithoutTtl)
         ));
+    }
+
+    /// Adversarial (T05-12): no token can carry the probe's label, so no
+    /// client can pass its requests off as the gateway's probes.
+    #[test]
+    fn no_token_is_issued_as_a_probe() {
+        let (_temp, _dir, store) = store();
+        assert!(matches!(
+            store.issue(
+                TokenLabel::Probe,
+                LISA_UID,
+                Some(std::time::Duration::from_secs(60)),
+                None,
+                now()
+            ),
+            Err(TokenError::ProbeIsNotIssued)
+        ));
+        assert_eq!(store.live(now()), 0);
     }
 
     #[test]

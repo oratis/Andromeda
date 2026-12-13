@@ -1,0 +1,76 @@
+{
+  "allow": [],
+  "fallback": [],
+  "generation": 17,
+  "lisa_env": {
+    "LISA_MODEL": "claude-a",
+    "LISA_MODEL_SMALL": "gpt-small"
+  },
+  "lisa_env_digest": "5048fcfb5ddf307f5b7caacbf52462c0609b780226b1b331b1df5a01ec6c14ae",
+  "model_grants": [
+    {
+      "models": [
+        "claude-a"
+      ],
+      "provider": "anthropic"
+    },
+    {
+      "models": [
+        "gpt-small"
+      ],
+      "provider": "openai"
+    }
+  ],
+  "routes": [
+    {
+      "inherited": false,
+      "lisa_model": "claude-a",
+      "model": "claude-a",
+      "provider": "anthropic",
+      "purpose": "chat",
+      "tier": "strong"
+    },
+    {
+      "inherited": true,
+      "lisa_model": "claude-a",
+      "model": "claude-a",
+      "provider": "anthropic",
+      "purpose": "plan",
+      "tier": "strong"
+    },
+    {
+      "inherited": true,
+      "lisa_model": "claude-a",
+      "model": "claude-a",
+      "provider": "anthropic",
+      "purpose": "execute",
+      "tier": "strong"
+    },
+    {
+      "inherited": false,
+      "lisa_model": "gpt-small",
+      "model": "gpt-small",
+      "provider": "openai",
+      "purpose": "triage",
+      "tier": "small"
+    },
+    {
+      "inherited": true,
+      "lisa_model": "gpt-small",
+      "model": "gpt-small",
+      "provider": "openai",
+      "purpose": "summarize",
+      "tier": "small"
+    }
+  ],
+  "warnings": [
+    {
+      "code": "embed_not_routed",
+      "message": "LISA's embedder only talks to a local Ollama"
+    },
+    {
+      "code": "secret_missing",
+      "message": "provider openai has no key; run \"andromeda keys add openai\""
+    }
+  ]
+}

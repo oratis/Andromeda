@@ -14,7 +14,7 @@
 //! `$LISA_HOME/kb` (LISA's own repositories), and `--version` probes (run
 //! in `/`, so no project configuration is read).
 
-mod run;
+pub(crate) mod run;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

@@ -7,12 +7,18 @@
 //! restore. It talks only to the helper, accepts only `run`, `selfcheck`
 //! and `signal`, and runs one apt run at a time, from the snapshot to the
 //! check. Each phase is a launcher in root mode (`run --apt`).
+//!
+//! When the environment grants `SYS_ADMIN`, the worker keeps it (permitted
+//! and bounding, never effective) and decides at its first good selfcheck
+//! whether the channel's integrity anchors are `read_only` (every phase in
+//! a mount and PID namespace, T06-18) or stay `detection` only.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::time::Duration;
 
@@ -27,17 +33,19 @@ use super::codec::{read_frame, write_frame};
 use super::config::SpawnerConfig;
 use super::process::{self, Launch, Placement};
 use crate::launcher::selfcheck::{self, SelfcheckArgs, SelfcheckReport};
+use crate::package::blocked::BlockedScan;
 use crate::package::integrity::{self, Anchors};
 use crate::package::journal::{self, Journal, Pending, PolicyOriginal, Withdrawal};
 use crate::package::preflight::{self, Protected};
 use crate::package::{
-    self, APT_CAPS, APT_GET, ARCHIVES, AptResolved, AptSpec, DPKG_DEB, POLICY_RC_D, inventory,
+    self, APT_CAPS, APT_GET, ARCHIVES, AptResolved, AptSpec, DPKG_DEB, POLICY_RC_D,
+    READ_ONLY_ANCHORS, inventory,
 };
 use crate::profile::{DenySet, deny_set};
 use crate::proto::{
-    AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest, ChannelWithdrawn,
-    Direction, ExitUsage, Frame, IntegrityFinding, PreflightFinding, Signal, SignalTarget, SpawnId,
-    SpawnLimits,
+    AnchorMode, AppliedMountNs, AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted,
+    AptRequest, ChannelWithdrawn, Direction, ExitUsage, Frame, IntegrityFinding, PreflightFinding,
+    Signal, SignalTarget, SpawnId, SpawnLimits,
 };
 
 /// The `/etc` anchors whose content a snapshot keeps (T06 §4.4.3).
@@ -71,6 +79,14 @@ struct Ctx {
     exclude_strict: Vec<PathBuf>,
     inventory_skip: Vec<PathBuf>,
     standing: Standing,
+    /// The deployment's own anchors bound read-only under the namespace:
+    /// its configuration and library directories and its executables.
+    read_only: Vec<PathBuf>,
+    /// `SYS_ADMIN` was granted and is kept (T06-18 D1 (a)).
+    namespace: bool,
+    /// The anchors' protection, decided at the first selfcheck that
+    /// passes; the same for every phase of the worker's life.
+    anchor_mode: Option<AnchorMode>,
 }
 
 /// The journal and the standing withdrawal: what outlives a worker
@@ -121,7 +137,9 @@ fn resolve(config: &SpawnerConfig) -> Result<Ctx, String> {
     let mut restorable: Vec<PathBuf> = ETC_ANCHORS.iter().map(PathBuf::from).collect();
     restorable.push(config_dir.clone());
     let mut detect_only = vec![paths.lib_dir().to_owned()];
-    detect_only.extend(binaries);
+    detect_only.extend(binaries.iter().cloned());
+    let mut read_only = vec![config_dir.clone(), paths.lib_dir().to_owned()];
+    read_only.extend(binaries);
     let mut protected_groups = BTreeSet::new();
     for name in [
         &config.accounts.kernel,
@@ -181,6 +199,9 @@ fn resolve(config: &SpawnerConfig) -> Result<Ctx, String> {
             journal: None,
             withdrawn: None,
         },
+        read_only,
+        namespace: false,
+        anchor_mode: None,
     })
 }
 
@@ -232,10 +253,13 @@ pub fn main(config_path: &Path) -> ExitCode {
         return ExitCode::from(1);
     }
     // First of all: the worker's own narrowing.
-    if let Err(err) = caps::narrow_apt_worker() {
-        eprintln!("andromeda-sandbox apt-worker: capabilities: {err}");
-        return ExitCode::from(1);
-    }
+    let namespace = match caps::narrow_apt_worker() {
+        Ok(namespace) => namespace,
+        Err(err) => {
+            eprintln!("andromeda-sandbox apt-worker: capabilities: {err}");
+            return ExitCode::from(1);
+        }
+    };
     let _ = rustix::thread::set_no_new_privs(true);
     let _ = rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
     rustix::process::umask(Mode::from_raw_mode(0o077));
@@ -253,6 +277,7 @@ pub fn main(config_path: &Path) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    ctx.namespace = namespace;
     let link = std::io::stdin()
         .as_fd()
         .try_clone_to_owned()
@@ -376,11 +401,12 @@ async fn serve(ctx: &mut Ctx, link: tokio::net::UnixStream, problems: Vec<String
             }
             ToWorker::Selfcheck { seccomp_base } => {
                 let result = if problems.is_empty() {
-                    run_selfcheck(ctx, seccomp_base, &mut inbox, &out).await
+                    selfcheck(ctx, seccomp_base, &mut inbox, &out).await
                 } else {
                     Err(problems.join("; "))
                 };
-                send(&out, &FromWorker::Selfcheck { result }).await;
+                let anchors = ctx.anchor_mode.unwrap_or_default();
+                send(&out, &FromWorker::Selfcheck { result, anchors }).await;
             }
             ToWorker::Signal { .. } => {}
         }
@@ -419,6 +445,7 @@ fn failed_before_start(request: &AptRequest, error: String) -> AptDone {
         audited: Vec::new(),
         new_privileged: Vec::new(),
         inventory_truncated: false,
+        read_only_anchor: Vec::new(),
         error: Some(error),
     }
 }
@@ -704,6 +731,34 @@ struct RunState {
     leftovers: u32,
     refused: Vec<PreflightFinding>,
     error: Option<String>,
+    /// What the phases' forwarded output says about the read-only anchors
+    /// (D4); only under `read_only`.
+    blocked: Option<BlockedScan>,
+}
+
+impl RunState {
+    fn new(blocked: Option<BlockedScan>) -> Self {
+        Self {
+            unsettled: false,
+            killed: false,
+            backstop: false,
+            failed: false,
+            phase: None,
+            exit_code: None,
+            signal: None,
+            leftovers: 0,
+            refused: Vec::new(),
+            error: None,
+            blocked,
+        }
+    }
+
+    /// Forwarded output of stream 0 (standard output) or 1 (standard error).
+    fn saw(&mut self, stream: usize, bytes: &[u8]) {
+        if let Some(scan) = &mut self.blocked {
+            scan.push(stream, bytes);
+        }
+    }
 }
 
 /// One apt run, from the snapshot to the check.
@@ -724,6 +779,25 @@ async fn run(
     if let Err(err) = request.validate_shape() {
         return failed_before_start(request, err.to_string());
     }
+    let anchors = ctx.anchor_mode.unwrap_or_default();
+    // A bind covers a path, not a file: another name of an anchor's file,
+    // or a link in an anchor to a path outside them, would be a writable
+    // alias (T06-18).
+    if anchors == AnchorMode::ReadOnly
+        && let Some(why) = raised(|| anchor_alias(&ctx.read_only))
+    {
+        return failed_before_start(request, format!("integrity: {why}"));
+    }
+    // An anchor that does not exist is not bound (a bind needs a mount
+    // point), and `/etc/ld.so.preload` matters most: ld.so reads it for
+    // every program started on the host while the run goes on. Under
+    // `read_only` it is made empty, root's, 0644 before the snapshot, so it
+    // is bound like the others (#262 review; T12 ships it from then on).
+    if anchors == AnchorMode::ReadOnly
+        && let Err(err) = raised(ensure_empty_preload)
+    {
+        return failed_before_start(request, format!("{LD_SO_PRELOAD}: {err}"));
+    }
     let tmpdir = ctx.apt_root.join(format!("tmp-{}", request.spawn_id));
     if let Err(err) = std::fs::DirBuilder::new().mode(0o700).create(&tmpdir) {
         return failed_before_start(request, format!("{}: {err}", tmpdir.display()));
@@ -742,18 +816,15 @@ async fn run(
     let roots = inventory::roots();
     let before = raised(|| inventory::take(&roots, &ctx.inventory_skip));
     let mut journaled = false;
-    let mut st = RunState {
-        unsettled: false,
-        killed: false,
-        backstop: false,
-        failed: false,
-        phase: None,
-        exit_code: None,
-        signal: None,
-        leftovers: 0,
-        refused: Vec::new(),
-        error: None,
-    };
+    // Every anchor the launcher binds: the system's and the deployment's.
+    let mut st = RunState::new((anchors == AnchorMode::ReadOnly).then(|| {
+        BlockedScan::new(
+            READ_ONLY_ANCHORS
+                .iter()
+                .map(PathBuf::from)
+                .chain(ctx.read_only.iter().cloned()),
+        )
+    }));
     let mut policy = None;
     let phases: &[AptPhase] = match request.operation {
         AptOperation::Update => &[AptPhase::Update],
@@ -766,6 +837,8 @@ async fn run(
         cgroup_dir: cgroup_dir.as_deref(),
         tmpdir: &tmpdir,
         deadline,
+        anchors,
+        ro_probe: None,
     };
     for phase in phases {
         // An unsettled phase ends the run: the next must not start while
@@ -880,8 +953,33 @@ async fn run(
         audited: report.audited,
         new_privileged: after.new_since(&before),
         inventory_truncated: before.truncated || after.truncated,
+        read_only_anchor: st.blocked.map(BlockedScan::finish).unwrap_or_default(),
         error: st.error,
     }
+}
+
+/// The ld.so preload list (an anchor, [`READ_ONLY_ANCHORS`]).
+const LD_SO_PRELOAD: &str = "/etc/ld.so.preload";
+
+/// Create [`LD_SO_PRELOAD`] empty, `root:root` 0644, unless something is
+/// there already (a file the snapshot and the bind then cover, or a
+/// symbolic link, which the launcher refuses as an anchor).
+fn ensure_empty_preload() -> std::io::Result<()> {
+    use rustix::fs::{Gid, OFlags, Uid};
+    match std::fs::symlink_metadata(LD_SO_PRELOAD) {
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let fd = rustix::fs::open(
+        LD_SO_PRELOAD,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    )?;
+    // The worker's umask is 077.
+    rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o644))?;
+    rustix::fs::fchown(&fd, Some(Uid::ROOT), Some(Gid::ROOT))?;
+    Ok(())
 }
 
 /// How a run's phases ended, as far as its end needs to know.
@@ -979,6 +1077,175 @@ fn conclude(
     }
     report
 }
+
+/// Why a read-only anchor cannot be trusted to its bind, if it cannot
+/// (T06-18): a writable alias of a path below it, or a part that cannot be
+/// checked. An alias is a regular file below it with more than one name (a
+/// hard link), or a symbolic link below it that leads out of the bound
+/// anchors: `/etc/apt/trusted.gpg.d/x.gpg` to `/usr/share/keyrings/x.gpg`
+/// would let a run replace a key apt trusts. A part that cannot be checked
+/// is an unreadable entry, or a tree deeper than [`ANCHOR_DEPTH`]. Fails
+/// closed (#262 review: read errors and deep trees used to pass).
+fn anchor_alias(own: &[PathBuf]) -> Option<String> {
+    let anchors: Vec<PathBuf> = READ_ONLY_ANCHORS
+        .iter()
+        .map(PathBuf::from)
+        .chain(own.iter().cloned())
+        .collect();
+    anchor_alias_in(&anchors)
+}
+
+fn anchor_alias_in(anchors: &[PathBuf]) -> Option<String> {
+    fn walk(path: &Path, depth: usize, bound: &[&Path]) -> Option<String> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            // An anchor that does not exist is not bound; an entry gone
+            // since its directory was read has no other name either.
+            Err(err) if err.kind() == ErrorKind::NotFound => return None,
+            Err(err) => return Some(format!("{} cannot be checked: {err}", path.display())),
+        };
+        if meta.file_type().is_symlink() {
+            if depth == 0 {
+                return Some(format!(
+                    "the anchor {} is a symbolic link (a bind would follow it)",
+                    path.display()
+                ));
+            }
+            return link_leaves(path, bound).map(|why| {
+                format!(
+                    "{} is a symbolic link that {why}, which the read-only bind does not cover",
+                    path.display()
+                )
+            });
+        }
+        if meta.is_file() && meta.nlink() > 1 {
+            return Some(format!(
+                "{} has another name (a hard link), which the read-only bind does not cover",
+                path.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return None;
+        }
+        if depth >= ANCHOR_DEPTH {
+            return Some(format!("{} is nested too deep to check", path.display()));
+        }
+        let entries = std::fs::read_dir(path).and_then(|dir| {
+            dir.map(|e| e.map(|e| e.path()))
+                .collect::<std::io::Result<Vec<_>>>()
+        });
+        let mut entries = match entries {
+            Ok(entries) => entries,
+            Err(err) => return Some(format!("{} cannot be checked: {err}", path.display())),
+        };
+        entries.sort();
+        entries.iter().find_map(|e| walk(e, depth + 1, bound))
+    }
+    // Only an anchor that exists is bound: a link into one that does not
+    // leads to a path the run can create.
+    let bound: Vec<&Path> = anchors
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink()))
+        .collect();
+    anchors.iter().find_map(|p| walk(p, 0, &bound))
+}
+
+/// Why the symbolic link `link`, below a bound anchor, is not confined to
+/// the bound anchors, if it is not. It is followed as the kernel would,
+/// and checked at every step: each path it passes through is in a bound
+/// anchor, where nothing changes during a run, or above one that the run
+/// cannot rename (the anchors' own premise: the host reads them by those
+/// paths), and is not a link outside the anchors; where it ends is in a
+/// bound anchor. A run cannot rename `/` or what is in it (`/` is not
+/// writable); deeper directories above an anchor (`/usr/lib`) it can (T06
+/// §4.4.3), so a link passes through one only if it is below it itself and
+/// shares that weakness already (#291 review: a link from `/etc/apt/x`
+/// into the kernel's install root below `/usr/lib` made the `/etc` anchor
+/// as weak as `/usr`'s).
+/// Links are followed, `link` included, at most [`LINK_HOPS`] of them.
+fn link_leaves(link: &Path, bound: &[&Path]) -> Option<String> {
+    enum Step {
+        Root,
+        Parent,
+        Name(OsString),
+    }
+    /// `target`'s steps onto `left`, the first on top.
+    fn push(target: &Path, left: &mut Vec<Step>) {
+        let mut steps: Vec<Step> = target
+            .components()
+            .filter_map(|c| match c {
+                Component::RootDir => Some(Step::Root),
+                Component::ParentDir => Some(Step::Parent),
+                Component::Normal(name) => Some(Step::Name(name.to_owned())),
+                Component::CurDir | Component::Prefix(_) => None,
+            })
+            .collect();
+        steps.reverse();
+        left.extend(steps);
+    }
+    let inside = |p: &Path| bound.iter().any(|a| p.starts_with(a));
+    let fixed = |p: &Path| p.parent().is_none_or(|up| up == Path::new("/")) || link.starts_with(p);
+    let above = |p: &Path| fixed(p) && bound.iter().any(|a| a.starts_with(p));
+    let mut at = link.parent().unwrap_or(Path::new("/")).to_path_buf();
+    let mut left = Vec::new();
+    match std::fs::read_link(link) {
+        Ok(target) => push(&target, &mut left),
+        Err(err) => return Some(format!("cannot be read: {err}")),
+    }
+    let mut hops = 1;
+    while let Some(step) = left.pop() {
+        match step {
+            Step::Root => at = PathBuf::from("/"),
+            Step::Parent => {
+                at.pop();
+            }
+            Step::Name(name) => at.push(name),
+        }
+        if !inside(&at) && !above(&at) {
+            return Some(format!(
+                "leads through {}, outside the read-only anchors",
+                at.display()
+            ));
+        }
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if !inside(&at) {
+                    return Some(format!(
+                        "leads through the symbolic link {}, outside the read-only anchors",
+                        at.display()
+                    ));
+                }
+                hops += 1;
+                if hops > LINK_HOPS {
+                    return Some("does not resolve (too many links)".into());
+                }
+                match std::fs::read_link(&at) {
+                    Ok(next) => push(&next, &mut left),
+                    Err(err) => {
+                        return Some(format!("cannot be followed at {}: {err}", at.display()));
+                    }
+                }
+                at.pop();
+            }
+            Ok(_) => {}
+            // Nothing can be made there: a missing path in an anchor stays
+            // missing, and above one the walk goes on only into an anchor.
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Some(format!("cannot be followed at {}: {err}", at.display()));
+            }
+        }
+    }
+    (!inside(&at)).then(|| format!("leads to {}, outside the read-only anchors", at.display()))
+}
+
+/// How many links [`link_leaves`] follows, as the kernel's `MAXSYMLINKS`.
+const LINK_HOPS: usize = 40;
+
+/// How deep [`anchor_alias`] walks an anchor; a deeper tree refuses the
+/// run. `/etc/apt` and the deployment's directories are a few levels.
+const ANCHOR_DEPTH: usize = 32;
 
 /// Downloaded archives of earlier runs go first, so that every archive
 /// present after `download` belongs to this run and is preflighted.
@@ -1102,6 +1369,10 @@ struct Launcher<'a> {
     cgroup_dir: Option<&'a Path>,
     tmpdir: &'a Path,
     deadline: tokio::time::Instant,
+    /// What every phase's launcher sets up (T06-18).
+    anchors: AnchorMode,
+    /// The read-only probe of a selfcheck in the namespace.
+    ro_probe: Option<&'a Path>,
 }
 
 impl Launcher<'_> {
@@ -1117,6 +1388,13 @@ impl Launcher<'_> {
                 exclude_strict: self.ctx.exclude_strict.clone(),
                 archive: archive.map(Path::to_path_buf),
                 selfcheck,
+                anchors: self.anchors,
+                ro_probe: self.ro_probe.map(Path::to_path_buf),
+                read_only: if self.anchors == AnchorMode::ReadOnly {
+                    self.ctx.read_only.clone()
+                } else {
+                    Vec::new()
+                },
             },
         }
     }
@@ -1216,7 +1494,10 @@ impl Launcher<'_> {
                 if applied.launch_digest == digest
                     && applied.spawn_id == self.request.spawn_id
                     && applied.uid == 0
-                    && applied.caps == APT_CAPS =>
+                    && applied.caps == APT_CAPS
+                    && applied.mount_ns
+                        == (self.anchors == AnchorMode::ReadOnly)
+                            .then(AppliedMountNs::read_only) =>
             {
                 applied
             }
@@ -1253,12 +1534,18 @@ impl Launcher<'_> {
                     Ok(n) if n > 0 => match capture.as_deref_mut() {
                         Some(buf) if buf.len() < MAX_LISTING => buf.extend_from_slice(&out_buf[..n]),
                         Some(_) => {}
-                        None => { let _ = out.send(Frame::Stdout(out_buf[..n].to_vec())).await; }
+                        None => {
+                            st.saw(0, &out_buf[..n]);
+                            let _ = out.send(Frame::Stdout(out_buf[..n].to_vec())).await;
+                        }
                     },
                     _ => stdout = None,
                 },
                 read = process::read_some(&mut stderr, &mut err_buf) => match read {
-                    Ok(n) if n > 0 => { let _ = out.send(Frame::Stderr(err_buf[..n].to_vec())).await; }
+                    Ok(n) if n > 0 => {
+                        st.saw(1, &err_buf[..n]);
+                        let _ = out.send(Frame::Stderr(err_buf[..n].to_vec())).await;
+                    }
                     _ => stderr = None,
                 },
                 message = inbox.recv() => match message {
@@ -1288,12 +1575,18 @@ impl Launcher<'_> {
                         Ok(n) if n > 0 => match capture.as_deref_mut() {
                             Some(buf) if buf.len() < MAX_LISTING => buf.extend_from_slice(&out_buf[..n]),
                             Some(_) => {}
-                            None => { let _ = out.send(Frame::Stdout(out_buf[..n].to_vec())).await; }
+                            None => {
+                                st.saw(0, &out_buf[..n]);
+                                let _ = out.send(Frame::Stdout(out_buf[..n].to_vec())).await;
+                            }
                         },
                         _ => stdout = None,
                     },
                     read = process::read_some(&mut stderr, &mut err_buf) => match read {
-                        Ok(n) if n > 0 => { let _ = out.send(Frame::Stderr(err_buf[..n].to_vec())).await; }
+                        Ok(n) if n > 0 => {
+                            st.saw(1, &err_buf[..n]);
+                            let _ = out.send(Frame::Stderr(err_buf[..n].to_vec())).await;
+                        }
                         _ => stderr = None,
                     },
                 }
@@ -1465,9 +1758,56 @@ fn write_root_file(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()
 
 /// The channel's selfcheck: the launcher's root mode with the network plan
 /// running `andromeda-sandbox selfcheck --package-manager`.
+/// The channel's selfcheck in the mode decided, deciding it the first time
+/// a selfcheck passes: `read_only` when `SYS_ADMIN` was kept and the same
+/// selfcheck passes in the namespace (its probe refused there and
+/// unchanged on the host); otherwise `detection`, and `SYS_ADMIN` goes.
+async fn selfcheck(
+    ctx: &mut Ctx,
+    seccomp_base: Option<u32>,
+    inbox: &mut mpsc::Receiver<ToWorker>,
+    out: &mpsc::Sender<Frame>,
+) -> Result<crate::proto::SelftestResult, String> {
+    if let Some(mode) = ctx.anchor_mode {
+        return run_selfcheck(ctx, seccomp_base, mode, inbox, out).await;
+    }
+    let plain = run_selfcheck(ctx, seccomp_base, AnchorMode::Detection, inbox, out).await;
+    if !plain.as_ref().is_ok_and(|r| r.ok) {
+        return plain;
+    }
+    if ctx.namespace {
+        match run_selfcheck(ctx, seccomp_base, AnchorMode::ReadOnly, inbox, out).await {
+            Ok(result) if result.ok => {
+                ctx.anchor_mode = Some(AnchorMode::ReadOnly);
+                return Ok(result);
+            }
+            Ok(result) => eprintln!(
+                "andromeda-sandbox apt-worker: the anchors stay detection only; the namespace selfcheck failed: {}",
+                result.failed.join(", ")
+            ),
+            Err(err) => eprintln!(
+                "andromeda-sandbox apt-worker: the anchors stay detection only; the namespace selfcheck failed: {err}"
+            ),
+        }
+    }
+    if ctx.namespace
+        && let Err(err) = caps::drop_namespace()
+    {
+        return Err(format!("dropping CAP_SYS_ADMIN: {err}"));
+    }
+    ctx.namespace = false;
+    ctx.anchor_mode = Some(AnchorMode::Detection);
+    plain
+}
+
+/// What the selfcheck's read-only probe holds: unchanged on the host after
+/// a selfcheck in the namespace, or the namespace did not hold.
+const RO_PROBE: &[u8] = b"andromeda apt namespace probe\n";
+
 async fn run_selfcheck(
     ctx: &Ctx,
     seccomp_base: Option<u32>,
+    anchors: AnchorMode,
     inbox: &mut mpsc::Receiver<ToWorker>,
     out: &mpsc::Sender<Frame>,
 ) -> Result<crate::proto::SelftestResult, String> {
@@ -1494,6 +1834,10 @@ async fn run_selfcheck(
     // Landlock refuses a file here.
     let probe = PathBuf::from(format!("/var/tmp/andromeda-pm-probe-{}", SpawnId::new()));
     let made = std::fs::DirBuilder::new().mode(0o700).create(&probe);
+    let ro_probe = (anchors == AnchorMode::ReadOnly).then(|| tmpdir.join("ro-probe"));
+    if let Some(path) = &ro_probe {
+        write_root_file(path, RO_PROBE, 0o644).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     let args = SelfcheckArgs {
         kernel_dir: ctx.paths.kernel_dir(),
         spawner_sock: ctx.socket.clone(),
@@ -1503,6 +1847,7 @@ async fn run_selfcheck(
         egress: false,
         dns: false,
         package_manager: Some(SELFCHECK_PORT),
+        namespace: ro_probe.clone(),
     };
     let launcher = Launcher {
         ctx,
@@ -1510,25 +1855,20 @@ async fn run_selfcheck(
         cgroup_dir: None,
         tmpdir: &tmpdir,
         deadline: tokio::time::Instant::now() + Duration::from_secs(20),
+        anchors,
+        ro_probe: ro_probe.as_deref(),
     };
     let spec = launcher.spec(AptPhase::Selfcheck, None, args.to_args());
     let mut stdout = Vec::new();
-    let mut st = RunState {
-        unsettled: false,
-        killed: false,
-        backstop: false,
-        failed: false,
-        phase: None,
-        exit_code: None,
-        signal: None,
-        leftovers: 0,
-        refused: Vec::new(),
-        error: None,
-    };
+    let mut st = RunState::new(None);
     // The selfcheck exits 1 when a check fails; the report says which.
     let _ = launcher
         .launch(spec, Some(&mut stdout), &mut st, inbox, out)
         .await;
+    // Read back from the host: a write the namespace let through shows.
+    let held = ro_probe
+        .as_ref()
+        .is_none_or(|path| std::fs::read(path).is_ok_and(|b| b == RO_PROBE));
     let _ = std::fs::remove_dir_all(&probe);
     let _ = std::fs::remove_dir_all(&tmpdir);
     let requested = args.checks();
@@ -1545,6 +1885,10 @@ async fn run_selfcheck(
             if made.is_err() {
                 result.ok = false;
                 result.failed.push(selfcheck::LANDLOCK_WRITE.to_owned());
+            }
+            if !held {
+                result.ok = false;
+                result.failed.push(selfcheck::PM_NS_READ_ONLY.to_owned());
             }
             Ok(result)
         }
@@ -1722,6 +2066,184 @@ mod tests {
         );
         assert!(j.pending().is_none());
         assert_eq!(j.held().unwrap().unwrap().run, run);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Anchors in a fresh directory: `a` (with `a/sub` and `a/file`), `b`
+    /// and `deep/c` bound, `missing` not there, `real/inner` bound by way of
+    /// the link `via` (`via/inner`); `other` outside them. `deep` stands for
+    /// `/usr/lib`: above an anchor, and a run could rename it.
+    fn link_fixture() -> (PathBuf, Vec<PathBuf>) {
+        let base = std::env::temp_dir().join(format!("andromeda-links-{}", SpawnId::new()));
+        for dir in ["a/sub", "b", "other", "real/inner", "deep/c"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        // The temporary directory's own path may pass through a link (macOS).
+        let base = base.canonicalize().unwrap();
+        std::fs::write(base.join("a/file"), "x").unwrap();
+        std::fs::write(base.join("other/file"), "x").unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("via")).unwrap();
+        let anchors = ["a", "b", "missing", "via/inner", "deep/c"]
+            .map(|a| base.join(a))
+            .to_vec();
+        (base, anchors)
+    }
+
+    /// What [`anchor_alias_in`] finds with `links` (name in `a`, target)
+    /// added.
+    fn with_links(base: &Path, anchors: &[PathBuf], links: &[(&str, String)]) -> Option<String> {
+        for (name, target) in links {
+            std::os::unix::fs::symlink(target, base.join("a").join(name)).unwrap();
+        }
+        let found = anchor_alias_in(anchors);
+        for (name, _) in links {
+            std::fs::remove_file(base.join("a").join(name)).unwrap();
+        }
+        found
+    }
+
+    #[test]
+    fn a_link_in_an_anchor_may_lead_only_into_the_bound_anchors() {
+        let (base, anchors) = link_fixture();
+        let at = |p: &str| base.join(p).display().to_string();
+        assert_eq!(anchor_alias_in(&anchors), None);
+        for (name, target) in [
+            ("absolute", at("a/file")),
+            ("relative", "file".into()),
+            ("down-and-up", "sub/../file".into()),
+            ("a-directory", "sub".into()),
+            ("missing-inside", "nothing".into()),
+            ("another-anchor", at("b/x")),
+            ("above-and-into-another", "../b/x".into()),
+        ] {
+            assert_eq!(
+                with_links(&base, &anchors, &[(name, target.clone())]),
+                None,
+                "{name} -> {target}"
+            );
+        }
+        // A link in an anchor is followed: one to another confined link is
+        // confined.
+        assert_eq!(
+            with_links(
+                &base,
+                &anchors,
+                &[("hop", "sub".into()), ("through-hop", "hop/../file".into())]
+            ),
+            None
+        );
+        for (links, why) in [
+            (
+                vec![("out", at("other/file"))],
+                format!(
+                    "{} is a symbolic link that leads through {}, outside the read-only anchors",
+                    at("a/out"),
+                    at("other")
+                ),
+            ),
+            (
+                vec![("out", "../other/file".into())],
+                format!("leads through {}, outside", at("other")),
+            ),
+            // Out and back in: `other` could change during the run.
+            (
+                vec![("out", format!("{}/../a/file", at("other")))],
+                format!("leads through {}, outside", at("other")),
+            ),
+            // An anchor that is not there is not bound.
+            (
+                vec![("out", at("missing/x"))],
+                format!("leads through {}, outside", at("missing")),
+            ),
+            (
+                vec![("out", "/etc/passwd".into())],
+                "leads through /etc, outside".into(),
+            ),
+            // Through a link in an anchor to a path outside them.
+            (
+                vec![("chain", "sub2/file".into()), ("sub2", at("other"))],
+                format!(
+                    "{} is a symbolic link that leads through {}",
+                    at("a/chain"),
+                    at("other")
+                ),
+            ),
+            // Through a directory above an anchor that a run could rename,
+            // from an anchor not below it (#291 review): `/etc/apt/x` to
+            // `/usr/lib/andromeda/x`.
+            (
+                vec![("out", at("deep/c/x"))],
+                format!("leads through {}, outside", at("deep")),
+            ),
+            (
+                vec![("out", at("via/inner/x"))],
+                format!("leads through {}, outside", at("via")),
+            ),
+            (
+                vec![("l1", "l2".into()), ("l2", "l1".into())],
+                format!(
+                    "{} is a symbolic link that does not resolve (too many links)",
+                    at("a/l1")
+                ),
+            ),
+        ] {
+            let found = with_links(&base, &anchors, &links);
+            assert!(
+                found.as_deref().is_some_and(|f| f.contains(&why)),
+                "{links:?}: {found:?}, not {why}"
+            );
+        }
+        // An anchor that is itself a link, and a hard link, are refused as
+        // before.
+        std::os::unix::fs::symlink(base.join("b"), base.join("c")).unwrap();
+        let found = anchor_alias_in(&[base.join("c")]);
+        assert!(
+            found.is_some_and(|f| f.contains("the anchor") && f.contains("is a symbolic link"))
+        );
+        std::fs::hard_link(base.join("a/file"), base.join("other/alias")).unwrap();
+        let found = anchor_alias_in(&anchors);
+        assert!(found.is_some_and(|f| f.contains("has another name (a hard link)")));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// #291 review: a link passes through a directory above an anchor that
+    /// a run could rename only from below it; a link above an anchor is
+    /// refused; 40 links at most, the first one counted.
+    #[test]
+    fn links_cross_renameable_directories_only_from_below_and_end_at_40() {
+        let (base, anchors) = link_fixture();
+        let at = |p: &str| base.join(p).display().to_string();
+        // A link below such a directory may pass through it: it shares that
+        // weakness already. Unless the directory is a link itself.
+        std::os::unix::fs::symlink(base.join("deep/c/x"), base.join("deep/c/y")).unwrap();
+        assert_eq!(anchor_alias_in(&anchors), None);
+        std::fs::remove_file(base.join("deep/c/y")).unwrap();
+        std::os::unix::fs::symlink(base.join("via/inner/x"), base.join("via/inner/y")).unwrap();
+        let found = anchor_alias_in(&anchors);
+        assert!(
+            found.as_deref().is_some_and(|f| f.contains(&format!(
+                "leads through the symbolic link {}, outside",
+                at("via")
+            ))),
+            "{found:?}"
+        );
+        std::fs::remove_file(base.join("via/inner/y")).unwrap();
+        // 40 links at most, the first one counted (#291 review NOTE): a
+        // chain of 40 resolves, one of 41 does not.
+        let chain = |n: usize| -> Option<String> {
+            for i in 1..n {
+                std::os::unix::fs::symlink(format!("h{}", i + 1), base.join(format!("a/h{i}")))
+                    .unwrap();
+            }
+            std::os::unix::fs::symlink("file", base.join(format!("a/h{n}"))).unwrap();
+            let found = anchor_alias_in(&anchors);
+            for i in 1..=n {
+                std::fs::remove_file(base.join(format!("a/h{i}"))).unwrap();
+            }
+            found
+        };
+        assert_eq!(chain(40), None);
+        assert!(chain(41).is_some_and(|f| f.contains("too many links")));
         let _ = std::fs::remove_dir_all(base);
     }
 }

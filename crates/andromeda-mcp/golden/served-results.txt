@@ -1,0 +1,29 @@
+=== andromeda_posture via serve: ok (isError: false)
+andromeda: this machine's posture
+{
+  "boundary": {
+    "kind": "container"
+  },
+  "degraded": [],
+  "egress": "enforced",
+  "personal_data_unhidden": false,
+  "posture": "disposable",
+  "principal_separation": "full",
+  "sandbox": {
+    "backend": "linux-landlock",
+    "features": [
+      "landlock",
+      "seccomp"
+    ]
+  }
+}
+
+
+structuredContent: true
+
+=== andromeda_posture via serve: not the harness (isError: true)
+[andromeda:principal_mismatch] this MCP server is connected as operator, not as the harness
+Andromeda refused this tool for the harness. Do not retry; tell the user.
+
+structuredContent: false
+

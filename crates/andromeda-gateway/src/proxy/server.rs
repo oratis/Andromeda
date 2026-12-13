@@ -338,7 +338,7 @@ impl Gateway {
                         request.status = Some(refusal.status);
                         request.outcome = "refused";
                         request.error = Some(refusal.code);
-                        request.reason = refusal.reason;
+                        request.reason = refusal.reason.map(str::to_owned);
                         audit.send(request.entry());
                     }
                     None => audit.unauthenticated(),

@@ -81,9 +81,9 @@ macro_rules! string_enum {
 mod apt;
 
 pub use apt::{
-    AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted, AptRequest, ChannelWithdrawn,
-    IntegrityFinding, MAX_APT_PACKAGES, PackageManagerMode, PackageManagerReport, PreflightFinding,
-    PrivilegedFile, debian_package_name, proxy_port,
+    AnchorMode, AppliedMountNs, AptDone, AptOperation, AptOutcome, AptPhase, AptPhaseStarted,
+    AptRequest, ChannelWithdrawn, IntegrityFinding, MAX_APT_PACKAGES, PackageManagerMode,
+    PackageManagerReport, PreflightFinding, PrivilegedFile, debian_package_name, proxy_port,
 };
 
 string_enum! {
@@ -773,6 +773,11 @@ pub struct CgroupReport {
     /// `Some(2)` for cgroup v2, `Some(1)` for v1 or hybrid, `None` when absent.
     pub version: Option<u8>,
     pub delegated: bool,
+    /// Delegated: the base of the spawn tree (`<base>/{supervisor,lisa,
+    /// exec,services}`). Not delegated: the helper's own cgroup, where
+    /// spawns stay with everything else started there (`/sys/fs/cgroup`,
+    /// the root, in a default container); never a spawn root then.
+    /// `None` off a cgroup v2 hierarchy.
     pub base: Option<PathBuf>,
     pub controllers: Vec<String>,
     pub kill: bool,
@@ -908,6 +913,10 @@ pub struct Applied {
     /// every spawn, the package-manager set for an apt phase (§4.4.3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caps: Vec<String>,
+    /// The mount and PID namespace an apt phase ran in (T06-18); absent
+    /// for every spawn and for an apt phase under detection only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_ns: Option<AppliedMountNs>,
 }
 
 /// `spawned`: the launcher process exists.
@@ -1064,7 +1073,7 @@ pub enum HelperMessage {
 // Decoding
 // ---------------------------------------------------------------------------
 
-const CLIENT_TYPES: &[&str] = &[
+pub(crate) const CLIENT_TYPES: &[&str] = &[
     "hello",
     "capabilities",
     "list",
@@ -1078,7 +1087,7 @@ const CLIENT_TYPES: &[&str] = &[
     "resize",
     "hangup",
 ];
-const HELPER_TYPES: &[&str] = &[
+pub(crate) const HELPER_TYPES: &[&str] = &[
     "hello_ok",
     "capabilities_ok",
     "capabilities_changed",

@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use serde_json::{Map, Value, json};
 
 use crate::Method;
-use crate::result::{Output, ToolError, failure};
+use crate::result::{LIST_ITEMS, Output, ToolError, failure};
 use crate::server::{CallContext, Tool};
 use crate::session::Resolution;
 
@@ -63,9 +63,9 @@ pub fn tools() -> Vec<Tool> {
             name: "andromeda_models_list",
             description: "List the configured model providers (never their keys) and which model \
                           each tier uses. LISA has two tiers: strong (chat, plan, execute) and \
-                          small (triage, summarize). Changing them is a change to \
-                          models/routes.toml through andromeda_change_propose. Only a human can \
-                          enter an API key, with \"andromeda keys add <provider>\"; never ask for \
+                          small (triage, summarize).{andromeda_change_propose| Changing them is a \
+                          change to models/routes.toml through andromeda_change_propose.} Only a \
+                          human can enter an API key, with \"andromeda keys add <provider>\"; never ask for \
                           a key in chat. Read-only.",
             input_schema: schema(&json!({}), &[]),
             read_only: true,
@@ -372,13 +372,12 @@ fn approval_status(context: &CallContext<'_>, input: &Value) -> Value {
                 .unwrap_or(items.len())
                 .max(items.len());
             let truncated = total > items.len() || !answer["next_before_rev"].is_null();
-            let summary = if truncated {
-                format!(
-                    "{total} pending approvals; the {} newest are listed",
-                    items.len()
-                )
-            } else {
-                format!("{total} pending approvals")
+            let approvals = count(total, "pending approval");
+            let summary = match (truncated, items.len()) {
+                (false, _) => approvals,
+                (true, 0) => format!("{approvals}; none could be listed"),
+                (true, 1) => format!("{approvals}; only the newest is listed"),
+                (true, listed) => format!("{approvals}; the {listed} newest are listed"),
             };
             output.success(
                 context,
@@ -387,6 +386,15 @@ fn approval_status(context: &CallContext<'_>, input: &Value) -> Value {
             )
         }
         Err(error) => failure(context, &error),
+    }
+}
+
+/// `n` and `noun`, in the plural unless `n` is 1: "1 route", "0 routes".
+fn count(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
     }
 }
 
@@ -415,20 +423,33 @@ fn models_list(context: &CallContext<'_>, input: &Value) -> Value {
                         .collect()
                 })
                 .unwrap_or_default();
-            let summary = format!(
-                "{} providers, {} routes",
-                listed.len(),
-                routes["routes"].as_array().map_or(0, Vec::len)
+            let mut summary = format!(
+                "{}, {}",
+                count(listed.len(), "provider"),
+                count(routes["routes"].as_array().map_or(0, Vec::len), "route")
             );
+            // T09 §4.4.3: each list at most LIST_ITEMS long.
+            let mut truncated = false;
+            let mut first = |list: &Value| match list.as_array() {
+                Some(items) if items.len() > LIST_ITEMS => {
+                    truncated = true;
+                    Value::Array(items[..LIST_ITEMS].to_vec())
+                }
+                _ => list.clone(),
+            };
             let view = json!({
                 "generation": routes.get("generation").or_else(|| providers.get("generation")),
-                "providers": listed,
-                "routes": routes["routes"],
-                "fallback": routes["fallback"],
-                "allow": routes["allow"],
+                "providers": first(&Value::Array(listed)),
+                "routes": first(&routes["routes"]),
+                "fallback": first(&routes["fallback"]),
+                "allow": first(&routes["allow"]),
                 "lisa_env": routes["lisa_env"],
-                "warnings": routes["warnings"],
+                "warnings": first(&routes["warnings"]),
+                "truncated": truncated,
             });
+            if truncated {
+                let _ = write!(summary, "; each list shows only its first {LIST_ITEMS}");
+            }
             Output::new("andromeda_models_list").success(context, &summary, &view)
         }
         Err(error) => failure(context, &error),

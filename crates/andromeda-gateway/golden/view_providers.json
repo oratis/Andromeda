@@ -1,0 +1,184 @@
+{
+  "degraded": null,
+  "generation": 17,
+  "pricing_enabled": false,
+  "providers": [
+    {
+      "base_url": "https://api.anthropic.com",
+      "display_name": "Anthropic",
+      "enabled": true,
+      "family": "anthropic",
+      "gateway_path": "/anthropic",
+      "id": "anthropic",
+      "last_probe": {
+        "at": "2026-12-03T15:21:44Z",
+        "error": {
+          "kind": "auth_failed",
+          "message": "the key was refused"
+        },
+        "http_status": 401,
+        "latency_ms": 212,
+        "ok": false
+      },
+      "models": [
+        "claude-*"
+      ],
+      "network": "public",
+      "overridden": [],
+      "secret": "anthropic_api_key",
+      "secret_present": true,
+      "source": "builtin",
+      "suggested": {
+        "small": null,
+        "strong": null
+      }
+    },
+    {
+      "base_url": "https://api.deepseek.com/v1",
+      "display_name": "DeepSeek",
+      "enabled": true,
+      "family": "openai",
+      "gateway_path": "/compat/deepseek",
+      "id": "deepseek",
+      "last_probe": null,
+      "models": [
+        "*"
+      ],
+      "network": "public",
+      "overridden": [],
+      "secret": "deepseek_api_key",
+      "secret_present": false,
+      "source": "builtin",
+      "suggested": {
+        "small": null,
+        "strong": null
+      }
+    },
+    {
+      "base_url": "https://generativelanguage.googleapis.com",
+      "display_name": "Google Gemini",
+      "enabled": true,
+      "family": "gemini",
+      "gateway_path": "/gemini",
+      "id": "gemini",
+      "last_probe": null,
+      "models": [
+        "gemini-*"
+      ],
+      "network": "public",
+      "overridden": [],
+      "secret": "gemini_api_key",
+      "secret_present": false,
+      "source": "builtin",
+      "suggested": {
+        "small": null,
+        "strong": null
+      }
+    },
+    {
+      "base_url": "http://127.0.0.1:11434/v1",
+      "display_name": "Local OpenAI-compatible endpoint",
+      "enabled": false,
+      "family": "openai",
+      "gateway_path": "/compat/local",
+      "id": "local",
+      "last_probe": null,
+      "models": [
+        "*"
+      ],
+      "network": "local",
+      "overridden": [],
+      "secret": null,
+      "secret_present": null,
+      "source": "builtin",
+      "suggested": {
+        "small": null,
+        "strong": null
+      }
+    },
+    {
+      "base_url": "https://api.moonshot.cn/v1",
+      "display_name": "Moonshot (Kimi)",
+      "enabled": true,
+      "family": "openai",
+      "gateway_path": "/compat/moonshot",
+      "id": "moonshot",
+      "last_probe": null,
+      "models": [
+        "*"
+      ],
+      "network": "public",
+      "overridden": [],
+      "secret": "moonshot_api_key",
+      "secret_present": false,
+      "source": "builtin",
+      "suggested": {
+        "small": null,
+        "strong": null
+      }
+    },
+    {
+      "base_url": "https://api.openai.com/v1",
+      "display_name": "OpenAI",
+      "enabled": true,
+      "family": "openai",
+      "gateway_path": "/openai",
+      "id": "openai",
+      "last_probe": null,
+      "models": [
+        "*"
+      ],
+      "network": "public",
+      "overridden": [],
+      "secret": "openai_api_key",
+      "secret_present": false,
+      "source": "builtin",
+      "suggested": {
+        "small": null,
+        "strong": null
+      }
+    },
+    {
+      "base_url": "https://openrouter.ai/api/v1",
+      "display_name": "OpenRouter",
+      "enabled": true,
+      "family": "openai",
+      "gateway_path": "/compat/openrouter",
+      "id": "openrouter",
+      "last_probe": null,
+      "models": [
+        "*"
+      ],
+      "network": "public",
+      "overridden": [],
+      "secret": "openrouter_api_key",
+      "secret_present": false,
+      "source": "builtin",
+      "suggested": {
+        "small": null,
+        "strong": null
+      }
+    },
+    {
+      "base_url": "https://api.x.ai/v1",
+      "display_name": "xAI",
+      "enabled": true,
+      "family": "openai",
+      "gateway_path": "/compat/xai",
+      "id": "xai",
+      "last_probe": null,
+      "models": [
+        "*"
+      ],
+      "network": "public",
+      "overridden": [],
+      "secret": "xai_api_key",
+      "secret_present": false,
+      "source": "builtin",
+      "suggested": {
+        "small": null,
+        "strong": null
+      }
+    }
+  ]
+}

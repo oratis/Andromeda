@@ -21,14 +21,12 @@ use crate::output::{Output, sanitize, sanitize_line};
 
 pub(crate) mod exit {
     pub(crate) const RUNTIME: u8 = 1;
-    #[allow(dead_code)] // Used by `gate` (T10-7).
     pub(crate) const USAGE: u8 = 2;
     pub(crate) const UNREACHABLE: u8 = 3;
     pub(crate) const PRINCIPAL: u8 = 4;
     pub(crate) const POLICY: u8 = 5;
     pub(crate) const CONFLICT: u8 = 6;
     pub(crate) const NOT_FOUND: u8 = 7;
-    #[allow(dead_code)] // Used by `doctor` and `keys test` (T10-5, T10-6).
     pub(crate) const CHECK_FAILED: u8 = 8;
     pub(crate) const STOPPED: u8 = 9;
 }
@@ -42,6 +40,16 @@ pub(crate) struct CliError {
     pub(crate) message: String,
     pub(crate) causes: Vec<String>,
 }
+
+/// So an explained failure can travel through `Box<dyn Error>` (the `task`
+/// paths) and be recovered whole by downcasting.
+impl std::fmt::Display for CliError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliError {}
 
 impl CliError {
     pub(crate) fn runtime(message: impl Into<String>) -> Self {

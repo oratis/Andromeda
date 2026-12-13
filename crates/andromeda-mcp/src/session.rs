@@ -215,6 +215,16 @@ mod tests {
     }
 
     impl ControlApi for Claims {
+        fn request_within(
+            &self,
+            method: Method,
+            path: &str,
+            body: Option<&Value>,
+            _: std::time::Duration,
+        ) -> Result<Value, ApiError> {
+            self.request(method, path, body)
+        }
+
         fn request(&self, _: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
             assert_eq!(path, "/v2/sessions/claim");
             self.bodies.lock().unwrap().push(body.cloned().unwrap());
@@ -244,6 +254,7 @@ mod tests {
             session: session.map(str::to_owned),
             tokens: Vec::new(),
             tools: Vec::new(),
+            exec: None,
         };
         let cancelled = AtomicBool::new(false);
         let calls = CallTable::default();
@@ -365,6 +376,7 @@ mod tests {
             session: None,
             tokens: Vec::new(),
             tools: Vec::new(),
+            exec: None,
         };
         let cancelled = AtomicBool::new(false);
         let calls = CallTable::default();
@@ -418,6 +430,7 @@ mod tests {
             session: Some(SESSION.to_owned()),
             tokens: Vec::new(),
             tools: Vec::new(),
+            exec: None,
         };
         let cancelled = AtomicBool::new(true);
         let calls = CallTable::default();
