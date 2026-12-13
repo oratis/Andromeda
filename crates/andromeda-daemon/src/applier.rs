@@ -14,10 +14,15 @@
 //!
 //! Its answers, as the change service maps them (`changes.rs`):
 //! - verified: `Ok`, the change `applied`;
-//! - rolled back: [`VERIFICATION_FAILED`], `rolled_back`;
-//! - not verified and not rolled back, or switched but its record refused:
-//!   [`VERIFICATION_UNRECOVERED`] with the generation, `applied` unverified
-//!   (a refused record leaves the journal: the next start records it, #345);
+//! - rolled back: [`VERIFICATION_FAILED`], `rolled_back` (a rollback whose
+//!   own verification failed too is said so: it stays current, for a
+//!   person);
+//! - not verified and not rolled back: [`VERIFICATION_UNRECOVERED`] with
+//!   the generation, `applied` unverified, the kernel context naming it;
+//! - switched but `generation.activated` refused twice: the same answer,
+//!   and not settled: the journal stays, so the kernel is not reloaded and
+//!   later applies meet `recovery_pending` until the next start, which
+//!   records the activation (#345);
 //! - superseded by another activation: `generation_conflict`;
 //! - T08-8 refused (`drift_pending`, `generation_conflict`, …): its code,
 //!   nothing switched;
@@ -157,17 +162,28 @@ impl KernelApplier {
             generation: applied.generation,
             previous: applied.previous,
         };
-        // Recorded before anything acknowledges the journal. Refused (the
-        // audit log has failed, which health shows), the activation is
-        // settled all the same: left unsettled, its journal would refuse
-        // every later apply (`recovery_pending`) until a restart, and the
-        // kernel would not reload (#378 review). The record is tried again
-        // once settled.
-        let unrecorded = record_activated(&self.audit, change, &applied, now)
-            .await
-            .err();
-        if let Some(e) = &unrecorded {
-            tracing::error!(generation = %applied.generation, error = %e, "generation.activated could not be recorded: settling the activation all the same");
+        // Recorded before anything acknowledges the journal (T08 §4.8 step
+        // 7), tried twice. Still refused (the audit log has failed, which
+        // health shows), the activation is not settled, which would
+        // acknowledge the journal and lose the record for good: the journal
+        // stays for step 8's recovery to record it, and the context names
+        // the generation, which is current (#378 re-review).
+        let mut recorded = record_activated(&self.audit, change, &applied, now).await;
+        if recorded.is_err() {
+            recorded = record_activated(&self.audit, change, &applied, now).await;
+        }
+        if let Err(e) = recorded {
+            tracing::error!(generation = %applied.generation, error = %e, "generation.activated could not be recorded: the journal stays for the next start");
+            parts.settled(applied.generation);
+            return Err(ApplyFailure {
+                code: VERIFICATION_UNRECOVERED.into(),
+                message: format!(
+                    "generation {} is current but its activation could not be audited ({e}): \
+                     it is not verified, and the next start records it",
+                    applied.generation
+                ),
+                activated: Some(activated),
+            });
         }
         let settle = Settle {
             store,
@@ -178,11 +194,6 @@ impl KernelApplier {
             apt_deferred: false,
         };
         let settled = activation::settle(&settle, &*parts, &applied, now).await;
-        if unrecorded.is_some()
-            && let Err(e) = record_activated(&self.audit, change, &applied, now).await
-        {
-            tracing::error!(generation = %applied.generation, error = %e, "generation.activated is still not recorded");
-        }
         answer(settled, activated, &*parts)
     }
 }
@@ -190,9 +201,16 @@ impl KernelApplier {
 /// The change service's answer for how the activation settled (T08-9).
 /// A generation left current with its verification failed is the person's
 /// item (T04-12's owner, 2026-12-13): its own failed `verify` record in
-/// `meta.json`, which `settle` wrote, durable across restarts and cleared
-/// when another generation becomes current. No safe mode, no marker, no
-/// runtime rollback of its own (the port stays `NoRollback`, T04 §4.6).
+/// `meta.json`, which `settle` wrote, gone when another generation becomes
+/// current. No safe mode, no marker, no runtime rollback of its own (the
+/// port stays `NoRollback`, T04 §4.6). What the next start does with it
+/// (step 8, `start_recovery::failed_current`):
+/// - a change's generation (`Unrecovered`) is rolled back where it can be,
+///   but the change's record still says `applied`: a known gap, closed by
+///   step 8's PR (the record settled `rolled_back`);
+/// - a rollback whose own verification failed (`RolledBack`, `again`
+///   failed) is not a change's: it stays current, and nothing shows it
+///   until Track A's health check (`generation.current_verified`).
 fn answer(
     settled: Settled,
     activated: Activated,
