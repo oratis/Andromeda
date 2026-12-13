@@ -98,6 +98,13 @@ impl std::io::Read for UntilAnswered {
 /// (ids from 2), from `serve` as `mcp serve` configures it, with the caller
 /// known as `principal`.
 fn exchange(principal: &'static str, protocol: &str, requests: &[Value]) -> Vec<String> {
+    let mut answers = answers(principal, protocol, requests);
+    answers.remove(0);
+    answers
+}
+
+/// [`exchange`], with the answer to `initialize` first.
+fn answers(principal: &'static str, protocol: &str, requests: &[Value]) -> Vec<String> {
     let mut input = format!(
         "{}\n",
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -130,14 +137,13 @@ fn exchange(principal: &'static str, protocol: &str, requests: &[Value]) -> Vec<
     };
     serve(std::io::BufReader::new(input), sink.clone(), config, &api).unwrap();
     let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-    ids.skip(1)
-        .map(|id| {
-            text.lines()
-                .find(|line| serde_json::from_str::<Value>(line).is_ok_and(|m| m["id"] == id))
-                .unwrap_or_else(|| panic!("no answer {id}: {text}"))
-                .to_owned()
-        })
-        .collect()
+    ids.map(|id| {
+        text.lines()
+            .find(|line| serde_json::from_str::<Value>(line).is_ok_and(|m| m["id"] == id))
+            .unwrap_or_else(|| panic!("no answer {id}: {text}"))
+            .to_owned()
+    })
+    .collect()
 }
 
 /// The `tools/list` answer line after `initialize` at `protocol`.
@@ -168,6 +174,50 @@ fn results_through_serve_are_locked() {
         );
     }
     crate::golden::assert_golden("served-results.txt", &rendered);
+}
+
+/// T11 §6, T11-11: what this server answers LISA, for the compat check's
+/// stand-in (`integrations/lisa/conformance/upgrade/mcp.mjs` replays it to
+/// the pinned LISA's own MCP client): the versions it speaks; its
+/// `initialize` answer, which differs between them only in
+/// `protocolVersion`; and, at each version, a tool's answer to the harness
+/// and the refusal an operator gets. `tools-list.json` is the listing.
+#[test]
+fn the_handshake_lisa_gets_is_locked() {
+    let initialize = |protocol: &str| -> Value {
+        let line = answers("harness", protocol, &[json!({"method": "ping"})]).remove(0);
+        serde_json::from_str::<Value>(&line).unwrap()["result"].take()
+    };
+    // A version this server does not speak gets the newest it does.
+    let template = initialize("2099-01-01");
+    assert_eq!(template["protocolVersion"], crate::PROTOCOL_VERSIONS[0]);
+    let mut calls = serde_json::Map::new();
+    for version in crate::PROTOCOL_VERSIONS {
+        let mut expected = template.clone();
+        expected["protocolVersion"] = json!(version);
+        assert_eq!(initialize(version), expected, "{version}");
+        let call = json!({"method": "tools/call",
+                          "params": {"name": "andromeda_posture", "arguments": {}}});
+        let results: Vec<Value> = ["harness", "operator"]
+            .into_iter()
+            .map(|principal| {
+                let line = exchange(principal, version, std::slice::from_ref(&call)).remove(0);
+                serde_json::from_str::<Value>(&line).unwrap()["result"].take()
+            })
+            .collect();
+        assert_eq!(results[0]["isError"], false);
+        assert_eq!(results[1]["isError"], true);
+        calls.insert(version.to_owned(), json!(results));
+    }
+    let golden = json!({
+        "about": "What the andromeda MCP server answers LISA (T11 §6, T11-11), from serve as mcp serve configures it: the versions it speaks (newest first; a client asking for another gets the newest), its initialize answer at the newest (the others differ only in protocolVersion), and at each version the answers to tools/call andromeda_posture from the harness (a result) and from an operator (a refusal). The compat check's stand-in replays them to the pinned LISA's MCP client.",
+        "protocol_versions": crate::PROTOCOL_VERSIONS,
+        "initialize": template,
+        "calls": calls,
+    });
+    let mut pretty = serde_json::to_string_pretty(&golden).unwrap();
+    pretty.push('\n');
+    crate::golden::assert_golden("lisa-handshake.json", &pretty);
 }
 
 /// T09 §6: the whole `tools/list` answer, descriptions and schemas

@@ -148,6 +148,12 @@ jobs:
         run: >-
           "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/plugin.mjs
           --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # T11 §6, T11-11: the MCP handshake (T09) between this LISA's own MCP
+      # client and the andromeda server, replayed from the server's goldens.
+      - name: MCP handshake (T11 §6)
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/mcp.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
       - name: Upgrade checks (T11 §6)
         run: >-
           python3 integrations/lisa/conformance/upgrade/check.py

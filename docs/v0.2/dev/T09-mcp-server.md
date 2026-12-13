@@ -517,6 +517,8 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
 现状（T09-8 的 M1 部分，[`src/tests.rs`](../../../crates/andromeda-mcp/src/tests.rs)、[`golden/`](../../../crates/andromeda-mcp/golden/tools-list.json)）：
 
 - `tools/list` 的全文锁定在 `crates/andromeda-mcp/golden/tools-list.json`（两个协议版本的应答逐字节相同）；改描述或 schema 要以 `UPDATE_GOLDEN=1` 重写并经评审。
+- LISA 见到的握手锁定在 `crates/andromeda-mcp/golden/lisa-handshake.json`（`the_handshake_lisa_gets_is_locked`）：讲的版本、`initialize` 应答（各版本只有 `protocolVersion` 不同）、每个版本下 `andromeda_posture` 对 harness 的结果与对 operator 的拒绝。
+  T11 §6 的兼容检查（`integrations/lisa/conformance/upgrade/mcp.mjs`）把它与 `tools-list.json` 回放给固定的 LISA 自己的 MCP 客户端。
   `initialize` 两个版本的应答已由 T09-2 的 `exact_output_lines_are_locked` 逐行锁定。
 - 每个工具成功与出错时的 `TEXT` 锁定在 `golden/query-results.txt`（5 个查询工具，26 种情形）与 `golden/exec-results.txt`（3 个执行工具，20 种情形）。
   围栏的随机 id 换成 `<id1>`、`<id2>`，开合标记仍看得出配对；运行中与流中断的进程（没有 `exit` 事件，时长按时钟算）的 `duration_ms` 记作 `<elapsed>`（后者 #258 复审后）。

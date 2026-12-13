@@ -903,6 +903,13 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
     退出 0 与 1 放行；被信号杀死或到了超时（毫秒）被 SIGTERM 杀死都放行（F2 的失败放行：gate 自己捕获 SIGTERM 并以 2 退出）；SessionEnd 的钩子会运行、不能阻断；matcher 是正则表达式，不写锚就不锚定；钩子只对自己的事件触发。
     超时用例像插件的钩子一样 `exec`：bash 的子进程会把管道留着，LISA 要等它们关上。
   - 在 LISA 副本上故意改动四处（`timeout` 换个字段名读、清单目录改名、退出 1 才阻断、被信号杀死算阻断），检查都失败，各自说出哪一项不同。
+- **MCP 握手**（T09；[`mcp.mjs`](../../../integrations/lisa/conformance/upgrade/mcp.mjs)，`lisa-compat` 在插件检查之后跑它）：LISA 自己的 `connectMcpServers` 像插件的 `.mcp.json` 启动 `andromeda mcp serve` 那样启动一个替身 stdio 服务器（[`mcp-standin.mjs`](../../../integrations/lisa/conformance/upgrade/mcp-standin.mjs)），
+  替身回放服务器自己的测试锁定的 golden：[`lisa-handshake.json`](../../../crates/andromeda-mcp/golden/lisa-handshake.json)（服务器讲的版本、`initialize` 应答、每个版本下 `andromeda_posture` 对 harness 的结果与对 operator 的拒绝，`the_handshake_lisa_gets_is_locked`）与 `tools-list.json`。核对：
+  - 握手：LISA 以客户端名 `lisa` 询问，服务器按 `negotiate` 应答它讲的版本，LISA 接受，并在别的消息之前发 `notifications/initialized`，服务器连上；
+  - 工具：每个列出的工具都成为 `mcp__andromeda__<名>`，在模型服务商的 `^[a-zA-Z0-9_-]{1,64}$` 之内，描述前缀 `[mcp:andromeda]`，输入 schema 与 annotations 不变；
+  - 结果（F7）：工具的文本原样、不加围栏地到达 LISA；拒绝（`isError`）以原文抛出，所以 `[andromeda:<码>]` 按服务器写的样子到达模型。
+  - 现状：固定的 LISA 带的 MCP SDK 1.32.2 询问 `2025-11-25`；服务器不讲这个版本，按 `negotiate` 应答最新的 `2025-06-18`，SDK 仍支持它，所以能连上。SDK 不再接受 `2025-06-18` 与 `2025-03-26` 时，这项检查会以 SDK 的原话失败（“Server's protocol version is not supported”）。
+    改名工具、给本地服务器的结果加围栏，在 LISA 副本上也都已核对确实失败。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
 - **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件；probe 还从 LISA 构建出的 `classify.js` 读出 `*_WORDS` 词表，`check.py` 与移植里抄的词表逐个比对。所以 LISA 改了词表，两边要一起改。
 - **还没做**：钩子格式与插件布局的黑盒测试、MCP 握手（T09）、G-E2 一致性测试、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查。
@@ -950,7 +957,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-8 | 污点导入与钩子侧污点 | T11-6 | M1 | 1.5 人日 |
 | T11-9 | `bwrap` 垫片、程序垫片、认领、自授权、兜底会话 | T06 `/v2/exec`、认领端点 | M1 | 5 人日 |
 | T11-10 | Web 服务加固、`lisa_web_token`、姿态降级原因 | T05、T07 | M1 | 1.5 人日 |
-| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异、bwrap 快照、插件布局与钩子语义已有；MCP 握手、F24/F25 与 §6.1 的 LD 检查待做（G-E2 见 T11-14） | T11-2、T17 | M1 | 2 人日 |
+| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异、bwrap 快照、插件布局与钩子语义、MCP 握手已有；F24/F25 与 §6.1 的 LD 检查待做（G-E2 见 T11-14） | T11-2、T17 | M1 | 2 人日 |
 | T11-12 | 调度器动作命令行、出生检查 | T04-9 | M2 | 1.5 人日 |
 | T11-13 | 六个系统技能 | T09-6 | M2 | 3 人日 |
 | T11-14 | G-E2 一致性测试（LISA 侧） | T02-12 | M2 | 3 人日 |
