@@ -908,6 +908,10 @@ async fn a_broken_token_source_is_a_counted_failure_and_a_missing_one_a_wait() {
         lisa: std::sync::Arc::new(Refusing(refusal)),
         preflight: std::sync::Arc::new(Installed),
         stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        posture: std::sync::Arc::new(|| {
+            std::sync::Arc::new(andromeda_daemon::kernel::pending_posture(chrono::Utc::now()))
+        }),
+        hidden: std::sync::Arc::default(),
     };
     let broken = requests(LisaEnvError::Broken("lisa_web_token is damaged".into()))
         .request(&lisa, SpawnId::new())
