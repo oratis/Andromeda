@@ -1990,3 +1990,154 @@ async fn changes_still_being_applied_are_settled_from_the_store() {
     );
     assert_eq!(asked.len(), 2);
 }
+
+/// A change applied as `recovered` says, `verified` or not.
+async fn applied(f: &Fixture, verified: bool) -> ChangeRecord {
+    let (rec, _) = left_applying(f).await;
+    f.changes
+        .recovered(
+            rec.id,
+            Recovered::Activated {
+                generation: g(2),
+                previous: g(1),
+                verified,
+            },
+            now(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn rolled_back() -> Recovered {
+    Recovered::RolledBack {
+        failures: vec!["lisa.health".into()],
+    }
+}
+
+/// Coordinator 2026-12-13 (#378 re-review): an `applied` change whose
+/// generation stayed current unverified, and which the next start rolled
+/// back (step 8's `failed_current`), is `rolled_back`, not left `applied`:
+/// the one exception to a final state never changing. Its result keeps
+/// the generation it made; the kernel records `change.rejected`.
+#[tokio::test]
+async fn an_unverified_applied_change_a_start_rolled_back_is_rolled_back() {
+    let f = Fixture::new().await;
+    let rec = applied(&f, false).await;
+    let settled = f
+        .changes
+        .recovered(rec.id, rolled_back(), now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.state, ChangeState::RolledBack);
+    let result = settled.result.as_ref().unwrap();
+    assert_eq!(result["generation"], json!(2));
+    assert_eq!(result["failures"][0], "lisa.health");
+    assert_eq!(result["rolled_back_at"], "start");
+    assert_eq!(f.on_disk(rec.id).state, ChangeState::RolledBack);
+    let entry = f.audit.last("change.rejected");
+    assert_eq!(
+        (entry.change, entry.principal),
+        (Some(rec.id), Principal::Kernel)
+    );
+    // Once: rolled back stays rolled back.
+    assert_eq!(
+        f.changes
+            .recovered(rec.id, rolled_back(), now())
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// Adversarial: an applied change that verified is never moved by a
+/// recovery, rolled back or otherwise (a person's rollback is a change of
+/// its own).
+#[tokio::test]
+async fn a_verified_applied_change_is_never_rolled_back_by_recovery() {
+    let f = Fixture::new().await;
+    let rec = applied(&f, true).await;
+    let before = f.changes.get(rec.id).unwrap();
+    assert_eq!(
+        f.changes
+            .recovered(rec.id, rolled_back(), now())
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(f.changes.get(rec.id).unwrap(), before);
+}
+
+/// Even when this start's own list is lost (a crash after step 8), the
+/// store's answer settles an unverified applied change it says was rolled
+/// back; any other answer leaves it, and verified ones are not asked about.
+#[tokio::test]
+async fn an_unverified_applied_change_is_settled_from_the_store() {
+    let f = Fixture::new().await;
+    let back = applied(&f, false).await;
+    let stands = applied(&f, false).await;
+    let verified = applied(&f, true).await;
+    let asked = std::sync::Mutex::new(Vec::new());
+    andromeda_daemon::change_routes::settle_stuck(
+        &f.changes,
+        |id| {
+            asked.lock().unwrap().push(id);
+            Some(if id == back.id {
+                rolled_back()
+            } else {
+                Recovered::Activated {
+                    generation: g(2),
+                    previous: g(1),
+                    verified: false,
+                }
+            })
+        },
+        now(),
+    )
+    .await;
+    assert_eq!(
+        f.changes.get(back.id).unwrap().state,
+        ChangeState::RolledBack
+    );
+    assert_eq!(
+        f.changes.get(stands.id).unwrap().state,
+        ChangeState::Applied
+    );
+    assert!(!asked.into_inner().unwrap().contains(&verified.id));
+}
+
+/// #395 review: an unverified applied change whose generation the start's
+/// verification passed says `verified: true` from then on, so it is not
+/// taken for unverified at every later start; anything else is left.
+#[tokio::test]
+async fn a_change_verified_at_the_start_says_so() {
+    let f = Fixture::new().await;
+    let rec = applied(&f, false).await;
+    let done = f
+        .changes
+        .verified_at_start(rec.id, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.state, ChangeState::Applied);
+    let result = done.result.as_ref().unwrap();
+    assert_eq!(result["verified"], json!(true));
+    assert_eq!(result["verified_at"], "start");
+    assert_eq!(result.get("code"), None);
+    assert_eq!(result["generation"], json!(2));
+    assert_eq!(f.on_disk(rec.id).result.unwrap()["verified"], json!(true));
+    // Not again, and never for one verified already.
+    assert_eq!(
+        f.changes.verified_at_start(rec.id, now()).await.unwrap(),
+        None
+    );
+    let verified = applied(&f, true).await;
+    assert_eq!(
+        f.changes
+            .verified_at_start(verified.id, now())
+            .await
+            .unwrap(),
+        None
+    );
+}
