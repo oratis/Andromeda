@@ -404,6 +404,9 @@ pub(crate) enum RescueMsg {
     ResetKeepIgnored {
         level: String,
     },
+    PermsRefusedLeft {
+        count: usize,
+    },
     SafeModeUnknown,
     Volume {
         version: Option<String>,
@@ -2168,6 +2171,7 @@ mod tests {
             RescueMsg::ResetOnlineOnlyHarness { .. } => "ResetOnlineOnlyHarness",
             RescueMsg::ResetHarnessDone { .. } => "ResetHarnessDone",
             RescueMsg::ResetKeepIgnored { .. } => "ResetKeepIgnored",
+            RescueMsg::PermsRefusedLeft { .. } => "PermsRefusedLeft",
             RescueMsg::SafeModeUnknown => "SafeModeUnknown",
             RescueMsg::Volume { .. } => "Volume",
             RescueMsg::Generations { .. } => "Generations",
@@ -2191,7 +2195,7 @@ mod tests {
         }
     }
 
-    const RESCUE_VARIANTS: usize = 58;
+    const RESCUE_VARIANTS: usize = 59;
 
     #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
     fn rescue_samples() -> Vec<RescueMsg> {
@@ -2326,6 +2330,7 @@ mod tests {
                 code: text("restore_refused"),
                 error: text("backup/1/sessions.json does not match its manifest"),
             },
+            RescueMsg::PermsRefusedLeft { count: 2 },
             RescueMsg::SafeModeUnknown,
             RescueMsg::Volume {
                 version: Some(text("2")),

@@ -130,27 +130,7 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
         };
     }
     if answers {
-        return match command {
-            RescueCommand::Status => online::status(context),
-            RescueCommand::ClearStop(_) => super::control::resume(context),
-            RescueCommand::ClearSafeMode(_) => online::clear_safe_mode(context),
-            // andromedad running means its own check passed (T10 §4.8).
-            RescueCommand::FixPerms(_) => output.line(&Msg::Rescue(RescueMsg::PermsOnline)),
-            RescueCommand::RestoreBackup(_) => {
-                Err(failed(output, exit::CONFLICT, RescueMsg::RestoreOnline))
-            }
-            RescueCommand::FactoryReset(args) => {
-                keep_ignored(output, args);
-                reset::online(context, args.level)
-            }
-            // andromedad holds the lock; the chain is read only.
-            RescueCommand::AuditVerify => {
-                let volume = volume(output)?;
-                as_account(output, &volume.account, || {
-                    direct::audit_verify(output, &volume.paths)
-                })
-            }
-        };
+        return online_step(context, command);
     }
     let volume = volume(output)?;
     // As root, before anything on the volume is touched.
@@ -229,6 +209,33 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
     };
     lock.as_owner(step)
         .map_err(|error| cannot_switch(output, &volume.account, &error))?
+}
+
+/// andromedad answers (T10 §4.8 step 2): each step through its endpoints,
+/// or refused where it needs andromedad stopped.
+fn online_step(context: &Context, command: &RescueCommand) -> Result<(), CliError> {
+    let output = context.output;
+    match command {
+        RescueCommand::Status => online::status(context),
+        RescueCommand::ClearStop(_) => super::control::resume(context),
+        RescueCommand::ClearSafeMode(_) => online::clear_safe_mode(context),
+        // andromedad running means its own check passed (T10 §4.8).
+        RescueCommand::FixPerms(_) => output.line(&Msg::Rescue(RescueMsg::PermsOnline)),
+        RescueCommand::RestoreBackup(_) => {
+            Err(failed(output, exit::CONFLICT, RescueMsg::RestoreOnline))
+        }
+        RescueCommand::FactoryReset(args) => {
+            keep_ignored(output, args);
+            reset::online(context, args.level)
+        }
+        // andromedad holds the lock; the chain is read only.
+        RescueCommand::AuditVerify => {
+            let volume = volume(output)?;
+            as_account(output, &volume.account, || {
+                direct::audit_verify(output, &volume.paths)
+            })
+        }
+    }
 }
 
 /// F07 §3.8: `--keep-workspace` means something only with `--level all`.

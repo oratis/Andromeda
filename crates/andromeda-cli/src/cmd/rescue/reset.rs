@@ -373,12 +373,12 @@ pub(super) fn factory_reset(
     // `rescue.invoked` first, as the kernel account; this thread stays
     // root for the removal.
     let delete: Vec<String> = listed.iter().map(|p| p.display().to_string()).collect();
-    let data = direct::invoked_data_with(
+    let mut data = direct::invoked_data_with(
         "factory_reset",
         invoked,
         &json!({"level": "all", "keep_workspace": keep_workspace, "delete": delete}),
     );
-    let audited = match lock.as_owner(|| direct::append_invoked(lock, "factory_reset", &data)) {
+    let audited = match lock.as_owner(|| direct::append_invoked(lock, "factory_reset", &mut data)) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(error.to_string()),
         Err(error) => Err(error.to_string()),

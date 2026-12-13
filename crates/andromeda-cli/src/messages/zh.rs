@@ -1059,6 +1059,9 @@ fn rescue(message: &RescueMsg) -> String {
         }
         RescueMsg::PermsCancelled => "什么都没有改动。".to_owned(),
         RescueMsg::PermsApplied { count } => format!("已做 {count} 处改动。"),
+        RescueMsg::PermsRefusedLeft { count } => format!(
+            "有 {count} 项保持原样（见上）：andromedad 启动第 3 步照样会拒绝它们。不该在的请手工删除，再运行一次 fix-perms。"
+        ),
         RescueMsg::PermsOnline => {
             "andromedad 在运行，说明 kernel/ 通过了它自己的检查：运行期间没有要修的。".to_owned()
         }
@@ -1092,7 +1095,9 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::RestoreOnline => {
             "restore-backup 只在 andromedad 停止时（直接模式）可用：请先停掉它再运行。".to_owned()
         }
-        RescueMsg::RestoreFailed { code, error } => format!("没有还原（{code}）：{error}"),
+        RescueMsg::RestoreFailed { code, error } => format!(
+            "还原没有完成（{code}）：{error}。被拒绝的还原什么都没改；做到一半停下的，再运行同一条命令即从停下处继续。"
+        ),
         RescueMsg::ResetEmpties { path } => format!("  清空  {path}"),
         RescueMsg::ResetKeeps { keep_workspace } => format!(
             "保留：审计、kernel/.lock、VERSION 与 logs/rescue.log{}。下次启动等同首次启动：生成新的内核签名密钥、第 1 代、空的 lisa/，审计链接着原链。",

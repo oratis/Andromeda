@@ -25,6 +25,21 @@ fn is_root() -> bool {
     rustix::process::geteuid().is_root()
 }
 
+/// A root-only test: skipped when not root, unless the job says it must
+/// run (`ANDROMEDA_TEST_EXPECT`, set by the root test scripts), then a
+/// failure rather than a silent skip.
+fn needs_root() -> bool {
+    if is_root() {
+        return true;
+    }
+    assert!(
+        std::env::var_os("ANDROMEDA_TEST_EXPECT").is_none(),
+        "this root-only test must run as root here"
+    );
+    eprintln!("skipped: needs root");
+    false
+}
+
 struct Volume {
     dir: tempfile::TempDir,
     config: PathBuf,
@@ -528,8 +543,7 @@ fn online_clear_safe_mode_restarts_the_held_service() {
 /// container job).
 #[test]
 fn as_root_rescue_works_as_the_kernel_account() {
-    if !is_root() {
-        eprintln!("skipped: needs root");
+    if !needs_root() {
         return;
     }
     let v = volume();
@@ -690,8 +704,10 @@ fn fix_perms_lists_then_fixes_audited_first() {
     assert_eq!(v.records().len(), before + 1);
 }
 
-/// Links and anything but files and directories are reported, never
-/// followed and never opened (a FIFO would hang an open).
+/// Links, other names for a file (hard links) and anything but files and
+/// directories are reported, never followed, changed or opened (a FIFO
+/// would hang an open). What is left keeps andromedad out at step 3, so
+/// fix-perms says so and exits 1 (#323 review), never "nothing to fix".
 #[test]
 fn fix_perms_never_follows_or_opens_the_rest() {
     let v = volume();
@@ -699,6 +715,7 @@ fn fix_perms_never_follows_or_opens_the_rest() {
     fs::write(&outside, "x").unwrap();
     fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).unwrap();
     std::os::unix::fs::symlink(&outside, v.paths.kernel_dir().join("link")).unwrap();
+    fs::hard_link(&outside, v.paths.kernel_dir().join("hard")).unwrap();
     let fifo = v.paths.kernel_dir().join("fifo");
     assert!(
         Command::new("mkfifo")
@@ -710,14 +727,20 @@ fn fix_perms_never_follows_or_opens_the_rest() {
     let started = std::time::Instant::now();
     let output = v.rescue(&["fix-perms", "--yes"], true);
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
     let stdout = text(&output.stdout);
     assert!(stdout.contains("link: a symbolic link"), "{stdout}");
+    assert!(stdout.contains("hard: has other names"), "{stdout}");
     assert!(
         stdout.contains("fifo: not a regular file or directory"),
         "{stdout}"
     );
-    assert_eq!(mode_of(&outside), 0o644, "never through the link");
+    assert!(text(&output.stderr).contains("left as they are"));
+    assert_eq!(mode_of(&outside), 0o644, "never through either link");
+    // Only refused entries left: still exit 1, not "nothing to fix".
+    let again = v.rescue(&["fix-perms", "--yes"], true);
+    assert_eq!(again.status.code(), Some(1), "{}", text(&again.stdout));
+    assert!(!text(&again.stdout).contains("nothing to fix"));
 }
 
 /// Online there is nothing to fix: andromedad running means its own
@@ -756,8 +779,7 @@ fn fix_perms_online_has_nothing_to_do() {
 /// the kernel account's. Runs only as root (the container job).
 #[test]
 fn as_root_fix_perms_changes_owners_by_descriptor_only() {
-    if !is_root() {
-        eprintln!("skipped: needs root");
+    if !needs_root() {
         return;
     }
     let v = volume();
@@ -766,7 +788,19 @@ fn as_root_fix_perms_changes_owners_by_descriptor_only() {
     fs::write(&stray, "root's").unwrap();
     let target = v.dir.path().join("root-file");
     fs::write(&target, "x").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
     std::os::unix::fs::symlink(&target, v.paths.kernel_dir().join("link")).unwrap();
+    // Another name for root's file (`ln /etc/shadow kernel/x` with
+    // protected_hardlinks off, #323 review): never chowned or chmodded.
+    let hard = v.paths.kernel_dir().join("hard");
+    fs::hard_link(&target, &hard).unwrap();
+    let output = v.rescue(&["fix-perms", "--yes"], false);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert_eq!(uid(&target), 0, "root's file keeps its owner");
+    assert_eq!(mode_of(&target), 0o644, "and its mode");
+    // Removed by hand, as the message says: then it goes through.
+    fs::remove_file(&hard).unwrap();
+    fs::remove_file(v.paths.kernel_dir().join("link")).unwrap();
     let output = v.rescue(&["fix-perms", "--yes"], false);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(uid(&stray), KERNEL.0);
@@ -783,6 +817,16 @@ fn as_root_fix_perms_changes_owners_by_descriptor_only() {
     assert!(text(&refused.stderr).contains("--without-audit"));
     assert_eq!(uid(&v.paths.kernel_dir()), 0, "nothing changed");
     assert_eq!(v.records().len(), records.len());
+    // `logs/rescue.log` as another name for root's file: refused before
+    // anything is written to it or handed over (#323 review).
+    let log = v.paths.logs_dir().join("rescue.log");
+    fs::hard_link(&target, &log).unwrap();
+    let linked = v.rescue(&["fix-perms", "--yes", "--without-audit"], false);
+    assert_eq!(linked.status.code(), Some(1), "{}", text(&linked.stderr));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "x", "nothing written");
+    assert_eq!((uid(&target), mode_of(&target)), (0, 0o644));
+    assert_eq!(uid(&v.paths.kernel_dir()), 0, "nothing fixed unrecorded");
+    fs::remove_file(&log).unwrap();
     let fixed = v.rescue(&["fix-perms", "--yes", "--without-audit"], false);
     assert_eq!(fixed.status.code(), Some(0), "{}", text(&fixed.stderr));
     assert_eq!(uid(&v.paths.kernel_dir()), KERNEL.0);
@@ -949,13 +993,13 @@ fn factory_reset_all_leaves_the_audit_log_and_version() {
     assert_eq!(names(&home.join("kernel")), [".lock", "audit"]);
     assert_eq!(names(&home.join("logs")), ["rescue.log"]);
     for dir in ["generations", "harness.d", "lisa", "cache"] {
-        assert!(names(&home.join(dir)).is_empty(), "{dir}");
+        assert_eq!(names(&home.join(dir)), Vec::<String>::new(), "{dir}");
     }
     assert!(
         fs::symlink_metadata(home.join("harness")).is_err(),
         "the view link goes"
     );
-    assert!(names(&workspace).is_empty());
+    assert_eq!(names(&workspace), Vec::<String>::new());
     assert_eq!(fs::read_to_string(home.join("VERSION")).unwrap(), "2\n");
     verify_all(&v.paths.audit_dir()).unwrap();
     let records = v.records();
@@ -1067,4 +1111,86 @@ fn factory_reset_levels_where_they_can_run() {
             .any(|r| r.starts_with("POST /v2/generations/rollback")),
         "{requests:?}"
     );
+}
+
+/// Opening the log for `rescue.invoked` repairs a torn tail as startup
+/// step 6 would; the next start sees a clean log, so the record says what
+/// was cut (T03 §4.7.4, #319 re-review): `data.recovered`.
+#[test]
+fn a_torn_tail_rescue_cuts_is_recorded() {
+    let v = volume();
+    v.stop();
+    let (_, active) = list_segments(&v.paths.audit_dir()).unwrap().pop().unwrap();
+    let torn = b"{\"seq\":4,\"ts\":\"2026";
+    let mut file = fs::OpenOptions::new().append(true).open(&active).unwrap();
+    file.write_all(torn).unwrap();
+    drop(file);
+    let output = v.rescue(&["clear-stop"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let records = v.records();
+    let last = records.last().unwrap();
+    assert_eq!(last["kind"], "rescue.invoked");
+    assert_eq!(
+        last["data"]["recovered"]["audit_truncated_bytes"],
+        torn.len()
+    );
+    assert_eq!(last["data"]["recovered"]["audit_pruned_leftovers"], 0);
+    verify_all(&v.paths.audit_dir()).unwrap();
+}
+
+/// #326 review: a backup that no longer matches its manifest is refused
+/// and nothing changes (VERSION stays, the migrated file stays); a journal
+/// that cannot be read is not "never migrated" (ADR 0007); a migration
+/// left part way is listed; online, restore-backup is refused (exit 6).
+#[test]
+fn restore_backup_refuses_what_it_cannot_trust() {
+    let v = volume();
+    migrated(&v);
+    let backup = v.paths.migrations_dir().join("backup");
+    let tampered = walk(&backup)
+        .into_iter()
+        .find(|p| p.is_file() && !p.ends_with("manifest.json"))
+        .expect("a backed-up file");
+    fs::write(&tampered, "tampered").unwrap();
+    let output = v.rescue(&["restore-backup", "--yes"], true);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("restore_refused"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(text(&output.stderr).contains("changes nothing"));
+    assert_eq!(fs::read_to_string(v.paths.version_file()).unwrap(), "2\n");
+    assert!(
+        fs::read_to_string(v.paths.kernel_dir().join("usage/aggregates.json"))
+            .unwrap()
+            .starts_with("v2:")
+    );
+
+    let journal = v.paths.migrations_dir().join("journal.json");
+    fs::write(&journal, "{not json").unwrap();
+    let output = v.rescue(&["restore-backup", "--yes"], true);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("journal_unreadable"));
+    assert!(
+        !text(&output.stderr).contains("state export"),
+        "not \"never migrated\""
+    );
+
+    fs::write(
+        &journal,
+        r#"{"from":2,"to":3,"phase":"commit","started_from":2,"started_at":"2026-12-06T12:00:00Z"}"#,
+    )
+    .unwrap();
+    let output = v.rescue(&["restore-backup"], true);
+    assert!(
+        text(&output.stdout).contains("2 → 3") && text(&output.stdout).contains("commit"),
+        "{}",
+        text(&output.stdout)
+    );
+
+    let socket = v.dir.path().join("andromedad.sock");
+    let _seen = andromedad(&socket, r#"{"status":"ok","stopped":{"active":false}}"#);
+    let online = rescue_on(&socket, &v.config, &["restore-backup", "--yes"], true);
+    assert_eq!(online.status.code(), Some(6), "{}", text(&online.stderr));
 }
