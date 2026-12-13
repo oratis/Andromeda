@@ -657,6 +657,7 @@ impl Paths {
 | 兼容 | v1 → v2 动作转换的正反例；v1 的任务记录仍能解析 |
 | 属性测试 | 路径归一化、主机匹配（既有评审建议的 property test 目标） |
 | 事件名 | 代码中出现的审计事件名都在注册表里 |
+| Schema 漂移 | `schemas/v2/` 的 JSON Schema 与 Rust 类型逐项比对（T01-12，见 §6 现状） |
 
 对应验收门：间接支撑 G-S1、G-S3、G-S4（类型层面让违规状态不可表示）。
 
@@ -678,6 +679,24 @@ impl Paths {
 | T01-12 | `schemas/v2/` 下的 JSON Schema 与漂移测试 | T01-6、T01-10 | M2 | 2 人日 |
 | T01-13 | `Paths` 与 `InstallLayout`；硬编码路径的 CI 检查 | T01-1 | M1 | 1.5 人日 |
 | T01-14 | `coverage_units`、严格度比较函数、`ProgramSelector`、保留环境变量名校验 | T01-3、T01-4 | M1 | 1.5 人日 |
+
+**现状（T01-12）**：[`schemas/v2/`](../../../schemas/v2/README.md) 下 15 个 JSON Schema（2020-12）文件。14 个对应 §4 的线上类型：`Action`、`ChangeClassification`、`Resource`、`Grant`、`Budget`、`Usage`、`Envelope`、`CallRequest`、`Decision`、`IsolationAttestation`、`Posture`、`TaintSource`、`TaintState`、`AuditRecord`；
+`common.schema.json` 只放共用定义（00 §5 的标识与名称、整数宽度、时间、绝对路径、`Principal`、签名）。文件之间用相对 `$ref` 引用。
+
+漂移测试在 [`tests/v2_schemas.rs`](../../../crates/andromeda-core/tests/v2_schemas.rs)，沿用 v0.1 对 HCM schema 的做法，只加一个开发依赖 `regex`（`Cargo.lock` 里已有）。测试自带一个校验器，只实现这些文件用到的关键字，遇到其他关键字直接报错。对每个类型取 golden 的完整与最小样例，检查：
+
+- 样例通过 schema 且能反序列化；Rust 再序列化的结果须带齐 schema 声明的每个属性，也不能多出字段；
+- 每层对象加一个未知键，serde 与 schema 都拒绝（`vars`、`data` 这类开放映射除外）；逐个删键，serde 接受当且仅当 schema 接受，以此锁定必填与可选，含 schema 能表达的跨字段规则（任务来源至少有 `task` 或 `external_ref`，`ask` 判定必带 `approval`，审计 `seq` 为 1 时 `prev` 全为 0）；
+- 测试列出的边界两侧两边结论一致：整数宽度（`u8`、`u16`、`u32`、`u64`），`summary`、污点 `reference`、`external_ref` 的长度，授权、污点来源、软件包操作的数量；
+- 标识的 `pattern` 与长度边界逐值对照 Rust 解码器（#322 评审）：`secret_name`、`item_name`、`provider_id`、`uuid_v4`、包名、主机后缀，取边界上、内、外的值和模式允许或拒绝的字符；
+- 解码器也接受位置数组的类型正好是测试里 `ARRAY_FORMS` 列出的那些（见下）；
+- 字符串枚举与联合标签的取值表等于 Rust 的变体，靠穷尽 `match` 保证新增变体在测试和 schema 列入之前编译不过。
+
+`pattern` 用 `regex` 求值（这些模式在它与 ECMA-262 里含义相同）；`format` 只是注记（`date-time` 另有 `pattern`）。路径归一化、保留环境变量名、主机与后缀的标签语法（后缀以点开头、至少两个标签已写进 schema）、环与类的一致、`expires_at` 晚于 `issued_at`、未评级拒绝的原因码、签名等由解码器检查，schema 不表达。
+schema 比解码器更严的有四处，前三处是有意的：`CallRequest` 的动作按提议解码，数量与动作不变量由 `validate_actions` 判为拒绝（§4.8）；`ChangeClassification` 按解码 `Action` 时 `validate()` 的要求写（`kinds` 非空、包名合法、出网条目非空），单独解码归类不调用 `validate()`；时间戳须以 `Z` 结尾（00 §4.1）。
+第四处是已知的宽松：schema 都写 `type: object`，而 serde 为结构体与内部标签枚举派生的解码也接受按字段顺序排列的数组。
+`Action`、`CapabilitySignature`、`ChangeClassification`、`EnvPolicy`、`ExecLimits`、`Grant`、`GrantSource`、`HostPattern`、`Resource`、`SandboxFeature`、`SessionOrigin` 这 11 个类型如此（嵌套在哪里都一样）。
+两种写法过同样的检查，摘要按 Rust 再序列化的对象计算，所以结论不变；这不是契约，客户端须发送对象。测试的 `ARRAY_FORMS` 锁定这张表。
 
 ## 7. 完成定义
 
