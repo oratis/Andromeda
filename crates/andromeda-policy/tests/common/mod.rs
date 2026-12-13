@@ -8,8 +8,8 @@ use andromeda_core::{
     GenerationId, Grant, IsolationAttestation, Posture, Principal, TaintState, Usage,
 };
 use andromeda_policy::{
-    ApprovalFacts, BrokerFacts, ChangeFacts, EvalContext, IsolationFacts, PathVars, RuleSet,
-    RuleSource, Verdict, evaluate,
+    ApprovalFacts, BrokerFacts, ChangeFacts, ConfirmKey, ConfirmOrigin, EvalContext,
+    IsolationFacts, PathVars, RuleSet, RuleSource, Verdict, evaluate,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -31,6 +31,11 @@ pub fn rules_with(extra: &str) -> RuleSet {
         lisa_home: "/vol/lisa".into(),
         aliases: vec![("/vol/workspace".into(), "/workspace".into())],
     };
+    factory_rules_with(extra, &vars)
+}
+
+/// The built-in and factory rule files, plus extra generation text, under `vars`.
+pub fn factory_rules_with(extra: &str, vars: &PathVars) -> RuleSet {
     let mut sources = vec![
         RuleSource {
             name: "10",
@@ -65,7 +70,7 @@ pub fn rules_with(extra: &str) -> RuleSet {
             text: include_str!("../../builtin/builtin.toml"),
         },
         &sources,
-        &vars,
+        vars,
     )
     .unwrap()
 }
@@ -163,7 +168,7 @@ pub struct Fixture {
     pub taint: TaintState,
     pub session_usage: Usage,
     pub grant_usage: BTreeMap<CapabilityId, Usage>,
-    pub confirmed: BTreeSet<CapabilityId>,
+    pub confirmed: BTreeSet<ConfirmKey>,
     pub principal: Principal,
     pub stopped: bool,
     pub tool_profile: Option<&'static str>,
@@ -249,7 +254,7 @@ impl Fixture {
             taint: &self.taint,
             session_usage: &self.session_usage,
             grant_usage: &self.grant_usage,
-            confirmed_grants: &self.confirmed,
+            confirmed: &self.confirmed,
             approval: self.approval.as_ref(),
             change: self.change.as_ref(),
             tool_profile: self.tool_profile,
@@ -299,4 +304,22 @@ pub fn exec(program: &str, args: &[&str], cwd: &str) -> Value {
 }
 pub fn net(host: &str, port: Option<u16>) -> Value {
     json!({"kind":"network_request","host":host,"port":port})
+}
+
+/// A confirmed key under a grant.
+pub fn grant_key(id: CapabilityId, kind: &str, target: &str) -> ConfirmKey {
+    ConfirmKey {
+        origin: ConfirmOrigin::Grant(id),
+        kind: kind.into(),
+        target: target.into(),
+    }
+}
+
+/// A confirmed key under a rule (`mode_ask_mutating` for the mode).
+pub fn rule_key(rule: &str, kind: &str, target: &str) -> ConfirmKey {
+    ConfirmKey {
+        origin: ConfirmOrigin::Rule(rule.into()),
+        kind: kind.into(),
+        target: target.into(),
+    }
 }
