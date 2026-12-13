@@ -995,7 +995,7 @@ fn andromeda_recorded(server: &Server, args: &[&str], no_new_privs: bool) -> Out
     .unwrap()
 }
 
-/// F04 §6.2.2 check 5: andromedad refuses decisions from processes with
+/// F04 §6.2.2 check 4(a): andromedad refuses decisions from processes with
 /// `no_new_privs`, so the CLI must never set it on itself. While its
 /// decision is in flight, the CLI's own status says `NoNewPrivs: 0`. The
 /// record is not vacuous: a CLI started with the flag shows it, and its

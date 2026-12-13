@@ -663,7 +663,7 @@ pub(crate) enum ApprovalsMsg {
     AgentSurface {
         evidence: String,
     },
-    /// The refusal is `no_new_privs` (F04 §6.2.2 check 5): this shell has
+    /// The refusal is `no_new_privs` (F04 §6.2.2 check 4(a)): this shell has
     /// the flag the agent's processes have.
     AgentSurfaceNoNewPrivs {
         evidence: String,

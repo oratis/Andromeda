@@ -824,7 +824,7 @@ fn decision_failed(output: Output, client: &Client, error: &ClientError) -> CliE
         (409, Some("approval_digest_mismatch")) => Some((exit::CONFLICT, ApprovalsMsg::Replaced)),
         (403, _) if details["reason"] == "agent_surface" => {
             let evidence = sanitize_line(details["evidence"].as_str().unwrap_or(""));
-            // F04 §6.2.2 check 5: this shell has the flag every agent
+            // F04 §6.2.2 check 4(a): this shell has the flag every agent
             // process has, so the cause is its own environment.
             let no_new_privs = matches!(
                 crate::privs::chain(),

@@ -491,7 +491,7 @@ fn every_daemon_string_is_sanitized() {
     assert!(stdout.contains("x\\x1b[2Jy"), "{stdout}");
 }
 
-/// F04 §6.2.2 check 5: from a shell with `no_new_privs` (here a thread
+/// F04 §6.2.2 check 4(a): from a shell with `no_new_privs` (here a thread
 /// that set it, as `--security-opt no-new-privileges` would), every
 /// approval decision is refused; `doctor` warns and names the usual
 /// causes, never fails. Without the flag the check passes.

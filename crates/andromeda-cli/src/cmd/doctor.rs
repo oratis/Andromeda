@@ -674,7 +674,7 @@ fn approval_provenance(mountinfo: Option<&str>) -> Check {
     }
 }
 
-/// `approval_no_new_privs` (F04 §6.2.2 check 5): andromedad refuses every
+/// `approval_no_new_privs` (F04 §6.2.2 check 4(a)): andromedad refuses every
 /// approval decision from a process with `no_new_privs`, the flag every
 /// process the agent starts has. This shell has it only when its own
 /// environment sets it; a warning, since everything else still works.
@@ -1673,7 +1673,7 @@ mod tests {
             Status::Fail
         );
         assert_eq!(approval_provenance(None).status, Status::Skip);
-        // F04 §6.2.2 check 5: warn, never fail; unknown warns too.
+        // F04 §6.2.2 check 4(a): warn, never fail; unknown warns too.
         let nnp = |chain| approval_no_new_privs(chain).status;
         assert_eq!(nnp(crate::privs::Chain::Set), Status::Warn);
         assert_eq!(nnp(crate::privs::Chain::Clear), Status::Pass);

@@ -1,4 +1,4 @@
-//! Whether this process runs with `no_new_privs` (F04 §6.2.2 check 5).
+//! Whether this process runs with `no_new_privs` (F04 §6.2.2 check 4(a)).
 //!
 //! Every process the privileged helper starts for the agent runs with the
 //! flag, it is inherited and can never be cleared, so andromedad refuses
