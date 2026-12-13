@@ -780,13 +780,14 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
 - **别的部分的端口**一律失败并写明缺什么（`activation::missing`），而不是默认通过，所以需要它们的变更会被回滚：网关（Track C：`ModelGateway` 要保存 `GatewayDeploy` 与 LISA 启动时环境的摘要、`LisaTokens` 按新模型构造环境，才能调用 T05-14 的 `reload`；出网代理的规则已跟随内核上下文）、
   工具列表变更通知（T09：MCP 服务器是 LISA 的子进程，内核没有通道，也还不提供代际的工具）、界面面板（T13，T08-16 推迟到 v0.3）、通道服务（T11 M2，本构建不运行）、`model.route`（Track C 的连通性探测）、`tool.selftest`（T09）、`packages.present`（T08-10，Track B）。
   `route_key_stored` 在 Track C 接上之前回答“已录入”：不知道不能成为跳过 `model.route` 的理由。
-- **还没接上的**：生产用的 `Applier`（T08-7 第二部分，Track B）在 `apply` 与写下 `generation.activated` 之后调用 `settle`，把 `Settled::RolledBack` 映射成 `rolled_back`（`ChangeService::failed` 目前把未知的失败码退回 `approved`，需要为验证失败加一个转 `rolled_back` 的码），`Settled::Superseded` 同样不是 `applied`；
-  v1 任务接口的规则（`TaskService::with_rules`）仍是启动时的（v0.2 里没有东西信任 v1 的任务）；漂移扫描的接线（本行的另一半）未做。
+- **生产用的 `Applier`**（T08-7 第二部分，#378，[`applier.rs`](../../../crates/andromeda-daemon/src/applier.rs)）：在 `apply` 与写下 `generation.activated` 之后调用 `settle`。`RolledBack` 转 `rolled_back`（`verification_failed`），`Superseded` 转 `superseded`（`generation_conflict`），`Unrecovered` 转 `applied` 未验证并让内核上下文指向这一代。
+- **还没接上的**：v1 任务接口的规则（`TaskService::with_rules`）仍是启动时的（v0.2 里没有东西信任 v1 的任务）；漂移扫描的接线（本行的另一半）未做。
 - **已知的限制**（#340 评审的 NOTE，未改）：
   - 在 Track C 接上网关与工具端口之前，`HarnessParam`、模型、`Tool`、`Channel` 的变更都会因这些端口失败而回滚：失败关闭是安全的，但也挡住了工具的自我修改（F03）。
-  - `Unrecovered`、`Superseded` 与回滚自己验证失败都不进入安全模式，也不另建待处理项：待处理项就是当前代际自己失败的验证记录，不论来源（含回滚产生的代际）。
+  - `Unrecovered`、`Superseded` 与回滚自己验证失败都不进入安全模式，也不另建待处理项：待处理项就是当前代际自己失败的验证记录，不论来源（含回滚产生的代际）；生产 `Applier`（#378）留在当前、验证失败的代际就这样交给人（T04-12 负责方 2026-12-13）。
     健康状态把它显示为 `generation.current_verified = false` 与 `degraded`，见 **T04-16（v0.2.0 发布阻塞**，协调方 2026-12-13）；落地之前 `generation` 为 `null`，doctor 跳过这项检查，这个待处理项看不见。
     另外：一个在就绪前挂住的 `lisa` 不会崩溃循环，也就触发不了安全模式（F07 §3.2）。升级由调用方处理。
+    下次启动时：第 8 步的 `failed_current` 把验证失败的**变更**代际回滚（能回滚时），但那个变更的记录仍写着 `applied`，这是已知的缺口，由第 8 步的 PR 补上（经 `ChangeService::recovered` 记为 `rolled_back`）；回滚自己验证失败时，那个回滚代际不是变更的代际，`failed_current` 不管它，它留在当前，在 Track A 的健康检查（`generation.current_verified`，v0.2.0 的发布阻塞项）之前没有地方显示它。
   - ADR 0007（缺失的观测要显式表示）：`KernelParts::new` 读不了当前的 `[loop]` 时取默认值，应当记为未知、下一次策略重载当作已变化；`all_tools` 读不了 `tools/` 时得到空集合，于是出厂层更新后一个自检都不跑。
   - `settle` 在 `restart_lisa` 期间持有 `generations/.lock`：等 LISA 的预检 P2–P4 也拿这把锁时会死锁，届时预检要在锁外做，或由 `settle` 把锁交给它。
   - 运行中安全模式的回滚端口仍是 `NoRollback`（第 13 步的 `Entry`；启动时是 #336 的 `FallbackToGood`）：#311 与 #336 的潜在问题（运行中回滚无条件删标记；`Verified{lisa_health: false}` 留下没人结束的 `rolled_back`）因此仍在休眠，运行中换成能回滚的端口（可以用本节的端口验证）时必须先修掉。
@@ -1296,7 +1297,7 @@ v0.1 的 `andromeda-taskd` 在 macOS arm64 上实测空闲约 7.7 MB，可作为
 | T04-8 | 紧急停止与恢复 | T04-6 | M1 | 2 人日 |
 | T04-9 | 调度器 | T04-6、T11 | M2 | 3 人日 |
 | T04-10 | 确认代理内部机制 | T03、F04 的对象定义 | M2 | 4 人日 |
-| T04-11 | 代际激活后的重载对接（第二部分已做：Track A 的端口、运行中增删服务、调度器重载、`settle`；生产用的 `Applier` 随 T08-7 第二部分）；漂移扫描的接线（T08 §4.9：启动时的 P4、定时扫描、还原失败与扫描截断时升级）；给第 13 步真正的回滚之前先修 #311 的两个潜伏问题（#336 review NOTE，tripwire `the_running_kernel_does_not_roll_back_yet`）：运行中验证通过的回滚无条件删除整个标记（其中可能还有别的服务），运行中的 `Verified { lisa_health: false }` 留下没人结束的 `rolled_back`（`lisa_ready` 只在启动后调用） | T08 | M2 | 2 人日 |
+| T04-11 | 代际激活后的重载对接（第二部分已做：Track A 的端口、运行中增删服务、调度器重载、`settle`；生产用的 `Applier` 已随 T08-7 第二部分，#378）；漂移扫描的接线（T08 §4.9：启动时的 P4、定时扫描、还原失败与扫描截断时升级）；给第 13 步真正的回滚之前先修 #311 的两个潜伏问题（#336 review NOTE，tripwire `the_running_kernel_does_not_roll_back_yet`）：运行中验证通过的回滚无条件删除整个标记（其中可能还有别的服务），运行中的 `Verified { lisa_health: false }` 留下没人结束的 `rolled_back`（`lisa_ready` 只在启动后调用） | T08 | M2 | 2 人日 |
 | T04-12 | 安全模式（第一部分已做：标记、进入与退出、启动时的决定、健康状态、回滚端口（对应 #244 的 `NeedsPerson` 与 `AlreadyFellBack`）；第二部分已做：启动时经 T08-11 的 `fallback_at_start` 回退（生产闸门 `AskFirst`，V5–V12 与 T02 接上前都要人）；运行中的回滚随 T04-11 第二部分） | T04-6、T08 | M2 | 2 人日 |
 | T04-13 | 只读接口与脱敏 DTO（v0.3） | T04-3 | M3 | 2 人日 |
 | T04-14 | vsock 宿主通道（v0.3） | T14 的协议 | M3 | 3 人日 |

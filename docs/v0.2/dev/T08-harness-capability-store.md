@@ -517,7 +517,14 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
     `verification_unrecovered`（验证失败且回滚不成）转 `applied`：那一代就是当前代际，所以变更确实生效了，`result` 记 `verified: false`、失败原因与 `ApplyFailure.activated` 给出的新旧代际，照常写 `change.applied`、用掉事项、取代旧基础上的待定变更；`apply` 返回 200。
     不带 `activated` 的 `verification_unrecovered` 被拒绝（500，ADR 0007：没有代际号的 `applied` 说得比知道的少），变更留在 `applying`，由下次启动第 8 步的恢复收尾（下）。
     `Settled::Superseded` 由生产 `Applier` 报为 `generation_conflict`，转 `superseded`（已有）。部件未就绪（`components_not_ready`）与 `not_wired` 同答 503 `apply_unavailable`，变更退回 `approved`、可稍后重试。
-    Track B 的生产 `Applier` 接上之后，生产构建不会再答 `not_wired`，只剩 `components_not_ready`（第 13、14 步之前）。
+    Track B 的生产 `Applier` 接上之后，生产构建只对改 `packages.toml` 的变更答 `not_wired`（`details.part: "packages"`；在变更进入 `applying` 之前判定，变更原样停在 `approved`，没有日志、没有代际、事项不用），直到 andromedad 的软件包步骤（#380）合并为止（协调方 2026-12-13）；其余只剩 `components_not_ready`（第 13、14 步之前）。
+  - **生产 `Applier`（T08-7 第二部分，[`applier.rs`](../../../crates/andromeda-daemon/src/applier.rs)，测试在 [`tests/applier.rs`](../../../crates/andromeda-daemon/tests/applier.rs)）**：启动时由 `applier.set(…)` 放进槽里。对一个 `ApprovedChange` 依次做三件事：
+    1. 在 `spawn_blocking` 里跑 T08-8 的 `apply`；
+    2. 同步写 `generation.activated`（带变更、所用事项、调用方、污点、`source: "change"`）。试两次仍写不进去时不 `settle`（`settle` 会确认日志，记录就永远丢了）：日志保留，内核上下文指向这一代但不重载，下次启动之前之后的 `apply` 都答 `recovery_pending`；答 `verification_unrecovered` 并带上代际，变更转 `applied`（未验证），下次启动补记（#345）；
+    3. 调 T04-11 的 `activation::settle`。
+    - 结果对照：验证通过答 `Ok`；回滚了答 `verification_failed`（回滚自己验证也失败时如实说明，那个回滚代际留在当前等人处理）；没验证也没回滚答 `verification_unrecovered`（带代际，内核上下文指向它）；被别的激活抢先答 `generation_conflict`；T08-8 拒绝时答它自己的代码，什么都没切换。
+    - 留在当前、验证失败的代际就是给人的待处理项（T04-12，见 T04 §4.6“代际激活后的重载”的已知限制）：下次启动时变更代际会被回滚，但变更记录仍是 `applied`（已知缺口，第 8 步的 PR 补上）；验证失败的回滚代际留在当前，在 Track A 的健康检查之前看不到。
+    - 第 13、14 步的部件经 `PartsCell` 交给它（`Booted::set_parts`，`serve` 在拉起服务与调度器之后调用）。在那之前答 `components_not_ready`，变更退回 `approved`。
   - **跟随代理**：启动时、每个变更请求之后、以及运行期间每 30 秒（`change_routes::maintain`）调用 `sync`；`retain` 每天一次（启动时先一次）。`/v2/approvals` 还没挂（#287）：它的 `decide` 之后、会话关闭之后应当调用 `Booted.changes.service.sync(now)`，在那之前由每 30 秒一次的跟随补上。
   - **启动时收尾**（`ChangeService::recovered(change, Recovered, now)`，接缝给 #345 的第 8 步恢复）：`Recovered` 的变体与字段就是 #345 的 `ChangeOutcome`：
     `Activated { generation, previous, verified }` 转 `applied`（未验证时 `result.verified: false`），由 kernel 写 `change.applied`、用掉事项、按激活取代旧基础上的待定变更；
@@ -1062,7 +1069,7 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 | T08-4 | 物化与符号链接切换；`GET /v2/harness` | T08-3 | M1 | 3 人日 |
 | T08-5 | 变更提交、路径约束、归类表 | T08-2、T01-10 | M2 | 4 人日 |
 | T08-6 | 校验 V5–V12，含嵌入密钥扫描与 Ring 1 方向 | T08-5、T02、T05 | M2 | 4 人日 |
-| T08-7 | 与策略、确认代理对接；变更状态机（第一部分已做；第二部分 a 已做：`/v2/changes` 挂上、T02 经提出者判定、应用槽与 T08-9 的结果码；生产 `Applier` 随 Track B） | T02、T04-10 | M2 | 3 人日 |
+| T08-7 | 与策略、确认代理对接；变更状态机（第一部分已做；第二部分 a 已做：`/v2/changes` 挂上、T02 经提出者判定、应用槽与 T08-9 的结果码；生产 `Applier` 已做，#378。#244 的门（V5–V12 加上回退的 T02 判定）仍是 `AskFirst`） | T02、T04-10 | M2 | 3 人日 |
 | T08-8 | 应用：比较并交换、日志、LISA 域对齐、崩溃恢复 | T08-3、T11 的路径清单 | M2 | 5 人日 |
 | T08-9 | 重载通知与验证项 | T04-11、T05、T06 | M2 | 4 人日 |
 | T08-10 | 软件包差异的执行与回滚时的尽力卸载 | T06 | M2 | 3 人日 |
