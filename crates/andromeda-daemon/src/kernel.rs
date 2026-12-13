@@ -160,8 +160,8 @@ pub struct KernelIssuer {
     tools: Option<GenerationTools>,
 }
 
-/// The exposed command tools of a generation, read from the generation
-/// store (T08 §4.3, `tool_exec::exposed_command_tools`) the first time an
+/// The exposed command tools of a generation, read from its sealed view
+/// (T08 §4.3, `tool_exec::exposed_command_tools`) the first time an
 /// envelope is issued for that generation, a session's or T03-8's re-issue
 /// after a generation change, and kept for it.
 struct GenerationTools {
@@ -182,16 +182,11 @@ impl GenerationTools {
         {
             return Arc::clone(tools);
         }
-        let read = andromeda_harness::store::GenerationStore::open(&self.paths.generations_dir())
-            .map_err(|e| e.to_string())
-            .and_then(|store| {
-                andromeda_harness::tool_exec::exposed_command_tools(
-                    &store,
-                    &andromeda_harness::view::Layout::of(&self.paths),
-                    generation,
-                )
-                .map_err(|e| e.to_string())
-            });
+        let read = andromeda_harness::tool_exec::exposed_command_tools(
+            &andromeda_harness::view::Layout::of(&self.paths),
+            generation,
+        )
+        .map_err(|e| e.to_string());
         let tools = match read {
             Ok(found) => Arc::new(
                 found

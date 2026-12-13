@@ -242,14 +242,22 @@ async fn a_generation_whose_tools_cannot_be_read_gets_no_tool_grants_until_they_
     assert_eq!(issue(2), BTreeSet::from([program(&kernel, "weather")]));
     let notes = tool("notes", "", "");
     generation(&kernel, 3, &[("notes", notes.clone())], &[]);
-    let store = GenerationStore::open(&kernel.paths.generations_dir()).unwrap();
-    let object = store
-        .objects()
-        .path(&store.objects().put(notes.as_bytes()).unwrap());
-    let aside = object.with_extension("aside");
-    std::fs::rename(&object, &aside).unwrap();
+    // The manifest in generation 3's sealed view (where the tools are read
+    // from) made unreadable as TOML, then put back.
+    let manifest = andromeda_harness::view::Layout::of(&kernel.paths)
+        .views
+        .join("000003/tools/notes/tool.toml");
+    let writable = |on: bool| {
+        let _ = std::process::Command::new("chmod")
+            .arg(if on { "u+w" } else { "a-w" })
+            .arg(&manifest)
+            .status();
+    };
+    writable(true);
+    std::fs::write(&manifest, "not toml [").unwrap();
     assert_eq!(issue(3), BTreeSet::new(), "no tool grants");
-    std::fs::rename(&aside, &object).unwrap();
+    std::fs::write(&manifest, &notes).unwrap();
+    writable(false);
     assert_eq!(
         issue(3),
         BTreeSet::from([program(&kernel, "notes")]),

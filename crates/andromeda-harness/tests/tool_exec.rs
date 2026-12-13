@@ -217,7 +217,7 @@ fn a_generation_is_read_as_it_is() {
     };
     generation(&store, &layout, 2, vec![put, gone]);
     let names = |n| -> Vec<String> {
-        exposed_command_tools(&store, &layout, g(n))
+        exposed_command_tools(&layout, g(n))
             .unwrap()
             .into_iter()
             .map(|f| f.name)
@@ -250,23 +250,23 @@ fn a_generation_is_read_as_it_is() {
 }
 
 /// A manifest that does not parse is an error (the callers fail closed),
-/// not a tool that is not there.
+/// not a tool that is not there. It is read from the generation's view.
 #[test]
 fn a_manifest_that_does_not_parse_is_an_error() {
     let (dir, layout, store) = home();
-    let broken = dir.0.join("lib/defaults/harness/tools/weather/tool.toml");
+    let broken = layout.views.join("000001/tools/weather/tool.toml");
     let _ = std::process::Command::new("chmod")
         .args(["-R", "u+w"])
         .arg(&dir.0)
         .status();
     fs::write(&broken, "not toml [").unwrap();
     assert!(tool_by_program(&store, &layout, g(1), &program(&layout, "weather/bin/run")).is_err());
-    assert!(exposed_command_tools(&store, &layout, g(1)).is_err());
+    assert!(exposed_command_tools(&layout, g(1)).is_err());
 }
 
 /// #386 review: a stray file in the factory layer's `tools/` (`README`,
-/// `.DS_Store`) is not a tool: the read does not fail on it, and a program
-/// under it is no tool either.
+/// `.DS_Store`), and so in a view made from it, is not a tool: the read
+/// does not fail on it, and a program under it is no tool either.
 #[test]
 fn a_stray_file_among_the_tools_is_not_a_tool() {
     let (dir, layout, store) = home();
@@ -277,16 +277,74 @@ fn a_stray_file_among_the_tools_is_not_a_tool() {
         .status();
     fs::write(tools.join("README"), "tools live here\n").unwrap();
     fs::write(tools.join(".DS_Store"), [0u8, 1, 2]).unwrap();
-    let names: Vec<String> = exposed_command_tools(&store, &layout, g(1))
+    generation(&store, &layout, 2, Vec::new());
+    assert!(
+        layout.views.join("000002/tools/README").is_file(),
+        "in the view"
+    );
+    let names: Vec<String> = exposed_command_tools(&layout, g(2))
         .unwrap()
         .into_iter()
         .map(|f| f.name)
         .collect();
     assert_eq!(names, ["vault", "weather"]);
     assert_eq!(
-        tool_by_program(&store, &layout, g(1), &program(&layout, "README/run")).unwrap(),
+        tool_by_program(&store, &layout, g(2), &program(&layout, "README/run")).unwrap(),
         None
     );
+}
+
+/// #386 round 4 (Track B): the facts come from the generation's own sealed
+/// view, the one `sealed_program` is in. The installed factory layer
+/// replaced on disk under a running daemon (an image update) changes
+/// nothing for generation 1: its facts still match its view. A generation
+/// made after it is materialized from the new factory layer and says so.
+#[test]
+fn the_facts_come_from_the_generations_view_not_the_installed_factory() {
+    let (dir, layout, store) = home();
+    let _ = std::process::Command::new("chmod")
+        .args(["-R", "u+w"])
+        .arg(&dir.0)
+        .status();
+    fs::write(
+        dir.0.join("lib/defaults/harness/tools/weather/tool.toml"),
+        tool(
+            "weather",
+            "command",
+            "./bin/run",
+            true,
+            "\"changed.example.com\"",
+            "\"api_key\"",
+        ),
+    )
+    .unwrap();
+    let weather = program(&layout, "weather/bin/run");
+    let written = [
+        HostPattern::suffix(".a.example.com").unwrap(),
+        HostPattern::exact("b.example.com").unwrap(),
+    ];
+    let one = tool_by_program(&store, &layout, g(1), &weather)
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.network, written, "generation 1's view");
+    assert!(!one.requires_secrets);
+    let listed = exposed_command_tools(&layout, g(1)).unwrap();
+    let listed = listed.iter().find(|f| f.name == "weather").unwrap();
+    assert_eq!(listed.network, written);
+
+    generation(&store, &layout, 2, Vec::new());
+    let two = tool_by_program(&store, &layout, g(2), &weather)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        two.network,
+        [HostPattern::exact("changed.example.com").unwrap()]
+    );
+    assert!(two.requires_secrets);
+    let still = tool_by_program(&store, &layout, g(1), &weather)
+        .unwrap()
+        .unwrap();
+    assert_eq!(still.network, written, "generation 1 is still its own");
 }
 
 fn put(store: &GenerationStore, path: &str, content: &str, mode: u32) -> Entry {
@@ -375,7 +433,7 @@ fn the_facts_name_the_generations_own_sealed_file() {
         [HostPattern::exact("three.example.com").unwrap()]
     );
     assert_eq!(two.argv, ["fetch", "--json"]);
-    let listed = exposed_command_tools(&store, &layout, g(2)).unwrap();
+    let listed = exposed_command_tools(&layout, g(2)).unwrap();
     let listed = listed.iter().find(|f| f.name == "fetcher").unwrap();
     assert_eq!(listed.sealed_program, two.sealed_program);
     assert_eq!(listed.argv, ["fetch", "--json"]);
@@ -388,7 +446,7 @@ fn the_facts_name_the_generations_own_sealed_file() {
         tool_by_program(&store, &layout, g(2), &fetch).is_err(),
         "no view of 2"
     );
-    assert!(exposed_command_tools(&store, &layout, g(2)).is_err());
+    assert!(exposed_command_tools(&layout, g(2)).is_err());
     assert_eq!(
         tool_by_program(&store, &layout, g(2), &program(&layout, "nosuch/run")).unwrap(),
         None,
@@ -446,10 +504,28 @@ fn an_overlay_tool_replaces_the_factory_one_and_a_whiteout_hides_it() {
     generation(&store, &layout, 3, vec![hidden]);
     assert_eq!(tool_by_program(&store, &layout, g(3), &old).unwrap(), None);
     assert_eq!(tool_by_program(&store, &layout, g(3), &new).unwrap(), None);
-    let names: Vec<String> = exposed_command_tools(&store, &layout, g(3))
+    let names: Vec<String> = exposed_command_tools(&layout, g(3))
         .unwrap()
         .into_iter()
         .map(|f| f.name)
         .collect();
     assert_eq!(names, ["vault"]);
+}
+
+/// `materialize` writes no links: a `tool.toml` in a view that is a link
+/// (to text that would parse) is an error, not followed.
+#[test]
+fn a_link_in_the_view_is_an_error() {
+    let (dir, layout, store) = home();
+    let _ = std::process::Command::new("chmod")
+        .args(["-R", "u+w"])
+        .arg(&dir.0)
+        .status();
+    let manifest = layout.views.join("000001/tools/weather/tool.toml");
+    let elsewhere = dir.0.join("elsewhere.toml");
+    fs::copy(&manifest, &elsewhere).unwrap();
+    fs::remove_file(&manifest).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &manifest).unwrap();
+    assert!(tool_by_program(&store, &layout, g(1), &program(&layout, "weather/bin/run")).is_err());
+    assert!(exposed_command_tools(&layout, g(1)).is_err());
 }

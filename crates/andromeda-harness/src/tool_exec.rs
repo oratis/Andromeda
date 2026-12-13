@@ -1,6 +1,7 @@
 //! The command tools a generation exposes to the harness (T08 §4.3
-//! `tool_by_program`, T02 §4.5, T02-15): read from that generation, the
-//! factory layer with its Andromeda-domain overlay, never from a call.
+//! `tool_by_program`, T02 §4.5, T02-15): read from that generation's own
+//! sealed view (the factory layer with its Andromeda-domain overlay, as
+//! `materialize` made it), never from a call.
 //!
 //! - [`tool_by_program`]: the facts of the tool whose entry is `program`,
 //!   for T06's egress snapshot of an `allowlist` execution. One manifest is
@@ -18,13 +19,15 @@
 //! `entry.type = "command"`. A manifest that cannot be read or does not
 //! parse is an error: the callers fail closed.
 //!
-//! The facts are the generation's, but the `harness` link may name another
-//! generation by the time the program runs. So the facts also carry
-//! `sealed_program`, the same file inside that generation's own sealed view
-//! (`harness.d/<view>/tools/<name>/<argv[0]>`, `view_of`): whoever runs
-//! the tool under these facts runs that file, never the link path (#386
-//! review, Track B). A generation with no view kept (neither linked nor
-//! the previous one, T08 §4.4) is an error: it cannot be run as itself.
+//! The `harness` link may name another generation by the time the program
+//! runs, and the installed factory layer may be replaced under a running
+//! daemon. So the manifest is read from the generation's own sealed view
+//! (`harness.d/<view>/tools/<name>/tool.toml`, `view_of`), and the facts
+//! carry `sealed_program`, the program in that same view: whoever runs the
+//! tool under these facts runs that file, never the link path (#386 review,
+//! Track B). Facts and file come from one place. A generation with no view
+//! kept (neither linked nor the previous one, T08 §4.4) is an error for one
+//! of its tools: it cannot be run as itself.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -143,12 +146,14 @@ pub fn exposed_program(layout: &Layout, name: &str, tool: &ToolManifest) -> Opti
 /// The view directory of `generation` (see [`view_of`]), or an error when
 /// none is kept.
 fn view_dir(layout: &Layout, generation: GenerationId) -> Result<PathBuf, ApplyError> {
-    let name = view_of(layout, generation)?.ok_or_else(|| {
-        ApplyError::View(ViewError::Invalid(format!(
-            "generation {generation} has no materialized view: its tools cannot be run as its own"
-        )))
-    })?;
+    let name = view_of(layout, generation)?.ok_or_else(|| no_view(generation))?;
     Ok(layout.views.join(name))
+}
+
+fn no_view(generation: GenerationId) -> ApplyError {
+    ApplyError::View(ViewError::Invalid(format!(
+        "generation {generation} has no materialized view: its tools cannot be run as its own"
+    )))
 }
 
 /// Tool `name`'s manifest from its text.
@@ -199,15 +204,52 @@ fn facts(
     }))
 }
 
+/// The text of `tools/<name>/tool.toml` in the sealed view `view`, or
+/// `None` when the view has no such file (`NotADirectory`: `tools/<name>`
+/// is a stray file). A link there is an error: `materialize` writes none.
+fn view_manifest(view: &Path, name: &str) -> Result<Option<String>, ApplyError> {
+    let file = view.join("tools").join(name).join("tool.toml");
+    let io = |source| ApplyError::Io {
+        path: file.clone(),
+        source,
+    };
+    match std::fs::symlink_metadata(&file) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(io(e)),
+        Ok(meta) if !meta.is_file() => {
+            return Err(corrupt(
+                file.display().to_string(),
+                &"not a file in the sealed view",
+            ));
+        }
+        Ok(_) => {}
+    }
+    std::fs::read_to_string(&file).map(Some).map_err(io)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    OsStr::as_bytes(a.as_os_str()) == OsStr::as_bytes(b.as_os_str())
+}
+
 /// The exposed command tool whose entry is `program` in `generation`, or
 /// `None` (not absolute, a `..`, outside `harness/tools/`, no such tool,
-/// not exposed, not a command, another `argv[0]`). One manifest is read,
-/// the one the `<name>` segment names.
+/// not exposed, not a command, another `argv[0]`). The manifest is read
+/// from the generation's own sealed view, the one `sealed_program` is in,
+/// so the facts and the file to run come from one place, whatever the
+/// installed factory layer or the link say by now (#386 round 4). One
+/// manifest is read and parsed, the one the `<name>` segment names.
 ///
 /// # Errors
-/// The generation's manifest, or the tool's, cannot be read or parsed; or
-/// `program` is one of its tools but the generation has no view kept, so
-/// there is no `sealed_program` to run (fail closed).
+/// The tool's manifest cannot be read or parsed; or `program` is one of
+/// the generation's tools but the generation has no view kept, so there is
+/// nothing to run as it (fail closed). Only that case reads the store.
 pub fn tool_by_program(
     store: &GenerationStore,
     layout: &Layout,
@@ -230,81 +272,63 @@ pub fn tool_by_program(
     let Some(name) = name.to_str() else {
         return Ok(None);
     };
-    let manifest = store.manifest(generation)?;
-    let Some(text) = manifest_text(store, layout, &manifest, name)? else {
+    let Some(view) = view_of(layout, generation)?.map(|v| layout.views.join(v)) else {
+        // No view kept: an error for one of its tools, `None` otherwise.
+        let manifest = store.manifest(generation)?;
+        let named = match manifest_text(store, layout, &manifest, name)? {
+            Some(text) => exposed_program(layout, name, &parsed(name, &text)?)
+                .is_some_and(|p| same_path(&p, &program)),
+            None => false,
+        };
+        return if named {
+            Err(no_view(generation))
+        } else {
+            Ok(None)
+        };
+    };
+    let Some(text) = view_manifest(&view, name)? else {
         return Ok(None);
     };
     let tool = parsed(name, &text)?;
-    let named = exposed_program(layout, name, &tool)
-        .is_some_and(|p| OsStr::as_bytes(p.as_os_str()) == OsStr::as_bytes(program.as_os_str()));
-    if !named {
+    if !exposed_program(layout, name, &tool).is_some_and(|p| same_path(&p, &program)) {
         return Ok(None);
     }
-    // Only for one of its tools: anything else stays `None` with no view.
-    let view = view_dir(layout, generation)?;
     facts(layout, &view, name, &tool)
 }
 
-/// Every exposed command tool of `generation`, by name.
+/// Every exposed command tool of `generation`, by name, read from its
+/// sealed view like [`tool_by_program`].
 ///
 /// # Errors
-/// The generation's manifest, the factory layer, or a tool's manifest
-/// cannot be read or parsed, or the generation has no view kept.
+/// The generation has no view kept, or the view or a tool's manifest in it
+/// cannot be read or parsed.
 pub fn exposed_command_tools(
-    store: &GenerationStore,
     layout: &Layout,
     generation: GenerationId,
 ) -> Result<Vec<ToolExecFacts>, ApplyError> {
-    let manifest = store.manifest(generation)?;
+    let view = view_dir(layout, generation)?;
+    let dir = view.join("tools");
+    let io = |path: PathBuf| move |source| ApplyError::Io { path, source };
     let mut names = BTreeSet::new();
-    let factory = layout.factory_harness.join("tools");
-    match std::fs::read_dir(&factory) {
+    match std::fs::read_dir(&dir) {
         Ok(entries) => {
             for entry in entries {
-                let entry = entry.map_err(|source| ApplyError::Io {
-                    path: factory.clone(),
-                    source,
-                })?;
+                let entry = entry.map_err(io(dir.clone()))?;
                 // A tool is a directory; a stray file (`README`,
-                // `.DS_Store`) is not one (#386 review).
-                let is_dir = entry
-                    .file_type()
-                    .map_err(|source| ApplyError::Io {
-                        path: entry.path(),
-                        source,
-                    })?
-                    .is_dir();
+                // `.DS_Store`) is not one (#386 review). `view_manifest`
+                // also reads one as no tool: two guards on purpose.
+                let is_dir = entry.file_type().map_err(io(entry.path()))?.is_dir();
                 if is_dir && let Some(name) = entry.file_name().to_str() {
                     names.insert(name.to_owned());
                 }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(ApplyError::Io {
-                path: factory,
-                source,
-            });
-        }
+        Err(source) => return Err(io(dir)(source)),
     }
-    for entry in manifest
-        .entries
-        .iter()
-        .filter(|e| e.domain == Domain::Andromeda)
-    {
-        if let Some(name) = entry
-            .path
-            .strip_prefix("tools/")
-            .and_then(|rest| rest.strip_suffix("/tool.toml"))
-            .filter(|n| !n.contains('/'))
-        {
-            names.insert(name.to_owned());
-        }
-    }
-    let view = view_dir(layout, generation)?;
     let mut out = Vec::new();
     for name in names {
-        if let Some(text) = manifest_text(store, layout, &manifest, &name)?
+        if let Some(text) = view_manifest(&view, &name)?
             && let Some(f) = facts(layout, &view, &name, &parsed(&name, &text)?)?
         {
             out.push(f);
