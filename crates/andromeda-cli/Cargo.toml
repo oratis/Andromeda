@@ -53,6 +53,11 @@ signal-hook = "0.4"
 # header included) rather than a stub that could agree with a wrong client.
 # Every entry below is already in the lockfile, so this adds no package.
 andromeda-daemon.workspace = true
+# The rescue tests build volumes through the runtime's fault hooks
+# (`volume::{Faults, Options, ensure_volume_with}`), which are compiled only
+# with `fault-injection` (T03-12). Test builds only: the shipped CLI keeps
+# the plain dependency above.
+andromeda-runtime = { workspace = true, features = ["fault-injection"] }
 axum.workspace = true
 # A pseudo-terminal for the `keys add` echo test (T10-5) and `exec`'s
 # exit-time input flush (T10-8).
