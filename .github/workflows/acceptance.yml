@@ -5,6 +5,8 @@ name: Acceptance
 # enforced part of this workflow's `gates` job runs, each through
 # tests/acceptance/run.sh against the cli image this run builds.
 #
+# `tools` builds the mock upstream the gates run as every provider.
+#
 # Not yet: the footprint job (G-A1, G-A2) and the injection job (G-S3) come
 # with their gates, and workflow_call for release.yml (G-P1) with T17-14
 # and T17-15. arm64 runs nightly and on dispatch only until M5 (cost).
@@ -114,8 +116,32 @@ jobs:
           retention-days: 1
           compression-level: 0
 
+  # The mock upstream the gates run as every provider (T17 §4.3), built on
+  # the runner of each architecture: tests/lib/container.sh runs it in the
+  # Debian base of the image.
+  tools:
+    needs: plan
+    if: needs.plan.outputs.gates != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.plan.outputs.arches) }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the mock upstream
+        run: cargo build --release --locked -p andromeda-mock-upstream
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mock-upstream-${{ matrix.arch }}
+          path: target/release/andromeda-mock-upstream
+          retention-days: 1
+
   gates:
-    needs: [plan, image]
+    needs: [plan, image, tools]
     strategy:
       fail-fast: false
       matrix:
@@ -134,8 +160,14 @@ jobs:
         with:
           name: image-cli-${{ matrix.arch }}
           path: out
+      - uses: actions/download-artifact@v8
+        with:
+          name: mock-upstream-${{ matrix.arch }}
+          path: target/release
       - name: Load the image
-        run: zstd -dc "out/andromeda-cli-$ARCH.tar.zst" | docker load
+        run: |
+          zstd -dc "out/andromeda-cli-$ARCH.tar.zst" | docker load
+          chmod +x target/release/andromeda-mock-upstream   # artifacts drop the mode
       - name: Run the gate
         run: tests/acceptance/run.sh --gate "$GATE" --image "andromeda:cli-$ARCH" --arch "$ARCH"
       - name: Name the report
