@@ -2,11 +2,13 @@
 
 #[cfg(unix)]
 pub mod accounts;
+pub mod activation;
 pub mod approvals;
 pub mod audit_api;
 pub mod auth;
 pub mod boot;
 pub mod calls;
+pub mod change_routes;
 pub mod changes;
 #[cfg(unix)]
 pub mod check;
@@ -15,6 +17,8 @@ pub mod config;
 #[cfg(unix)]
 pub mod endpoints;
 pub mod exec;
+pub mod executor;
+pub mod fallback;
 pub mod gateway;
 pub mod init;
 pub mod kernel;
@@ -23,6 +27,7 @@ pub mod listen;
 #[cfg(unix)]
 pub mod peer;
 pub mod posture;
+pub mod ready;
 pub mod reload;
 pub mod safe_mode;
 pub mod scheduler;

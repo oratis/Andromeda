@@ -527,19 +527,25 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
 }
 
 /// The emergency stop's hooks in production (T04-8, T04 §4.9): what a stop
-/// and a resume do to step 13's services. The helper's `kill_all` and
-/// `unblock` come with step 7's link, and the gateway's switch with steps
-/// 10–11's gateway; until then those hooks do nothing.
+/// and a resume do to step 13's services: the helper's `kill_all` and
+/// `unblock` through step 7's link (with no helper connected they fail,
+/// and the stop is recorded incomplete), and the gateway's switch
+/// (`GatewayStop`, #315).
 pub struct KernelStopHooks {
     supervisor: Arc<Supervisor>,
     safe_mode: SafeMode,
     /// Step 7's link: `kill_all` and `unblock` (T06 §4.12.8).
     helper: Option<crate::posture::HelperLink>,
+    /// The executor service: the stop's `kill_all{tool}` goes through it,
+    /// so the executions it ends are recorded `stopped` (§4.12.8, #349
+    /// review), not `signaled`.
+    executor: Option<Arc<andromeda_executor::ExecService>>,
     /// Step 10's switch (#315): the stop refuses the gateway's requests,
     /// cuts its streams and revokes every token; the resume clears it.
     gateway: crate::gateway::GatewayStop,
     /// What the stop stopped, and what step 13 registered stopped during
-    /// one: what the resume starts again.
+    /// one: what the resume starts again, with whatever is listed with the
+    /// stop's detail by then (a reload's, #340 follow-up).
     stopped: StdMutex<BTreeSet<String>>,
 }
 
@@ -562,6 +568,7 @@ impl KernelStopHooks {
             supervisor,
             safe_mode,
             helper: None,
+            executor: None,
             gateway,
             stopped: StdMutex::new(stopped),
         }
@@ -571,6 +578,13 @@ impl KernelStopHooks {
     #[must_use]
     pub fn with_helper(mut self, link: crate::posture::HelperLink) -> Self {
         self.helper = Some(link);
+        self
+    }
+
+    /// The stop's `kill_all{tool}` goes through `executor` when there is one.
+    #[must_use]
+    pub fn with_executor(mut self, executor: Option<Arc<andromeda_executor::ExecService>>) -> Self {
+        self.executor = executor;
         self
     }
 
@@ -607,8 +621,22 @@ impl StopHooks for KernelStopHooks {
     /// generation's tool services: the supervisor counts their exits as
     /// the stop's, not crashes (`KernelRequests::stopping`), and the next
     /// hook remembers them for the resume.
+    ///
+    /// Through the executor service when there is one: it marks its running
+    /// executions `stopped` first (T06 §4.12.8), then asks the same helper.
     fn kill_agents(&self) -> HookFuture<'_, Result<u64, String>> {
-        Box::pin(self.kill(&[Account::Tool], true))
+        Box::pin(async move {
+            match &self.executor {
+                Some(executor) => {
+                    let ok = executor
+                        .kill_all(&[Account::Tool], true)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(u64::from(ok.killed_spawns) + u64::from(ok.swept_pids.unwrap_or(0)))
+                }
+                None => self.kill(&[Account::Tool], true).await,
+            }
+        })
     }
 
     /// Every service that runs or would run is stopped (TERM, then KILL
@@ -656,7 +684,20 @@ impl StopHooks for KernelStopHooks {
                     .await
                     .map_err(|e| e.to_string()),
             };
-            let names = std::mem::take(&mut *self.stopped());
+            let mut names = std::mem::take(&mut *self.stopped());
+            // And what was parked with the stop's detail since it ran: a
+            // service a reload added, or kept parked, while the stop was in
+            // force (#340 follow-up).
+            names.extend(
+                self.supervisor
+                    .status()
+                    .into_iter()
+                    .filter(|s| {
+                        s.state == crate::supervisor::ServiceState::Stopped
+                            && s.detail.as_deref() == Some(crate::supervisor::STOPPED_DETAIL)
+                    })
+                    .map(|s| s.name),
+            );
             let critical: BTreeSet<String> = self
                 .supervisor
                 .status()

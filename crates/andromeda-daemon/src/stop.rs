@@ -22,7 +22,9 @@
 //! record cannot be written, the file is renamed back; if even that fails,
 //! the `.resuming` file still keeps the next start stopped. Then the flag
 //! is cleared, the gateway told, the helper's spawn block lifted and
-//! startup steps 13 and 14 run again, within [`HOOK_TIMEOUT`]. A stop that
+//! startup step 13 runs again for what the stop stopped, within
+//! [`HOOK_TIMEOUT`] (step 14's scheduler never stops: it skips every run
+//! while the flag is set, so it needs nothing from the resume). A stop that
 //! came in while the resume held the lock takes the resume's place
 //! instead: the flag stays set, no resume hook runs, and the stop runs
 //! once it has the lock. Stops wait in line, each with its own place: a
@@ -83,8 +85,9 @@ pub trait StopHooks: Send + Sync {
     /// Once `lisa` has stopped: `kill_all{account: harness}`, for LISA's
     /// hooks and MCP children (T06 §4.12.8). Returns how many were killed.
     fn kill_harness(&self) -> HookFuture<'_, Result<u64, String>>;
-    /// After a resume: lift the spawn block, then startup steps 13 and 14
-    /// (the supervised services, the scheduler).
+    /// After a resume: lift the spawn block, then startup step 13 again
+    /// for the services the stop stopped (the scheduler kept running,
+    /// skipping every run while the flag was set).
     fn resume(&self) -> HookFuture<'_, Result<(), String>>;
 }
 
@@ -658,7 +661,7 @@ impl EmergencyStop {
         .await
         .unwrap_or_else(|_| Err(format!("timed out after {limit:?}")));
         if let Err(e) = lifted {
-            tracing::error!(error = %e, "startup steps 13 and 14 did not complete after a resume");
+            tracing::error!(error = %e, "startup step 13 did not complete after a resume");
             return Err(StopError::ResumedIncomplete {
                 code: "sandbox_unavailable",
                 message: format!("the services did not come back ({e})"),
