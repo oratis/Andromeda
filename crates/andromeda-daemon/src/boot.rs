@@ -1546,19 +1546,24 @@ async fn health(
     let stop = s.stop.view();
     let stopped = stop.stopped;
     let writable = s.writer.failure().is_none();
-    let safe_mode = s.safe_mode.health();
-    // The pending item's `why` is free text: not for `viewer` (F06 §3.7).
-    let safe_mode = if caller.principal == Principal::Viewer {
-        safe_mode.for_viewer()
+    let safe_mode = {
+        use andromeda_runtime::sessions::KernelContext as _;
+        s.safe_mode.health().as_of(s.context.snapshot().generation)
+    };
+    let in_safe_mode = safe_mode.active;
+    // The pending item's `why` is free text: an allowlist for `viewer`
+    // and `tool` (F06 §3.7).
+    let safe_mode = if matches!(caller.principal, Principal::Viewer | Principal::Tool) {
+        json!(safe_mode.for_viewer())
     } else {
-        safe_mode
+        json!(safe_mode)
     };
     // F06 §3.2: the first that holds.
     let status = if stopped {
         "stopped"
     } else if !writable {
         "audit_unwritable"
-    } else if safe_mode.active {
+    } else if in_safe_mode {
         "safe_mode"
     } else {
         // The executor service is not wired yet (T06-10): commands cannot

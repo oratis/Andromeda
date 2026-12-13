@@ -2772,6 +2772,9 @@ async fn a_fallback_that_needs_a_person_holds_lisa_and_says_why() {
     let (_, viewed) = call(&kernel.viewer_router(), f.me + 3, "GET", "/v2/health", "").await;
     assert_eq!(viewed["status"], "safe_mode");
     assert_eq!(viewed["safe_mode"], health_golden("needs_person_viewer"));
+    // `tool` gets the same allowlist (#336 re-review NOTE).
+    let (_, by_tool) = call(&router, f.me + 2, "GET", "/v2/health", "").await;
+    assert_eq!(by_tool["safe_mode"], health_golden("needs_person_viewer"));
     let gate = Gate::allowing();
     let fallback = FallbackToGood::new(
         paths.clone(),

@@ -364,20 +364,61 @@ pub struct HealthView {
 pub struct NeedsPersonView {
     pub generation: u64,
     pub to: u64,
-    /// `None` for `viewer` ([`HealthView::for_viewer`]).
     pub why: Option<String>,
 }
 
 impl HealthView {
-    /// What `viewer` sees: no `why`. It is free text (an error may carry a
-    /// path), and F06 §3.7 gives `viewer` no reasons.
+    /// Without a pending item whose rollback has been made: `to` is
+    /// current already (`rescue rollback --to <good>` without
+    /// `clear-safe-mode`; #336 re-review). Safe mode stays until the marker
+    /// is cleared, but nobody is told to roll back again.
     #[must_use]
-    pub fn for_viewer(mut self) -> Self {
-        if let Some(pending) = &mut self.needs_person {
-            pending.why = None;
+    pub fn as_of(mut self, current: GenerationId) -> Self {
+        if self
+            .needs_person
+            .as_ref()
+            .is_some_and(|p| p.to == current.get())
+        {
+            self.needs_person = None;
         }
         self
     }
+
+    /// What `viewer` and `tool` see: an allowlist, copied field by field
+    /// (the coordinator's rule for what viewer reads, #266; #336
+    /// re-review). T08-11's `why` is never copied: it is free text, an
+    /// error may carry a path, and F06 §3.7 gives `viewer` no reasons.
+    #[must_use]
+    pub fn for_viewer(&self) -> ViewerHealth {
+        ViewerHealth {
+            active: self.active,
+            since: self.since,
+            service: self.service.clone(),
+            needs_person: self.needs_person.as_ref().map(|p| ViewerNeedsPerson {
+                generation: p.generation,
+                to: p.to,
+                why: (),
+            }),
+        }
+    }
+}
+
+/// [`HealthView`] for `viewer` and `tool` ([`HealthView::for_viewer`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ViewerHealth {
+    pub active: bool,
+    pub since: Option<DateTime<Utc>>,
+    pub service: Option<String>,
+    pub needs_person: Option<ViewerNeedsPerson>,
+}
+
+/// [`NeedsPersonView`] without the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ViewerNeedsPerson {
+    pub generation: u64,
+    pub to: u64,
+    /// Always `null`: the key stays, so the shape is the one the others see.
+    pub why: (),
 }
 
 /// What the start does about a marker it finds (F07 §4.3, last line).
