@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""T11 §6, T11-11: the checks an upgrade of LISA must pass, against an installed package.
+
+    check.py --node <node binary> --lisa <node_modules/@oratis/lisa> [--update-snapshot]
+
+- the package's version and `X-Lisa-API-Version` are lisa.lock.toml's, and
+  the header is still named `X-Lisa-API-Version`;
+- LISA's own sandbox settings, in the environment launch.rs gives it, are
+  still `workspace-write` with the network on (the shim refuses
+  `--unshare-net`, and a mode that no longer resolves would leave LISA
+  unconfined);
+- every tool in LISA's registry, and every tool LISA adds outside it
+  (UNREGISTERED, names read from LISA by the probe), has a row in
+  tool-map.toml (a missing row fails: `andromeda gate` could not translate
+  the tool); a row for any other tool fails too;
+- the bwrap argv LISA builds for the deployed configuration is the snapshot
+  in bwrap.json, which the shim's parser is tested against
+  (crates/andromeda-cli/src/shim): a new argv fails here until the shim and
+  the snapshot are updated together (`--update-snapshot` rewrites the file).
+
+Exit 0 when all pass, 1 otherwise; what differs is printed.
+"""
+import argparse
+import json
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+LISA_DIR = HERE.parents[1]
+HEADER = "X-Lisa-API-Version"
+SANDBOX = {"mode": "workspace-write", "allowNetwork": True}
+# Tools with a tool-map.toml row that LISA adds outside `buildToolRegistry`
+# (cli.ts: `createTaskTool`). The probe reads each one's name from LISA.
+UNREGISTERED = {"task"}
+
+
+def run_probe(node, lisa):
+    done = subprocess.run([node, str(HERE / "probe.mjs"), str(lisa)],
+                          capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        sys.stderr.write(done.stderr)
+        sys.exit(f"FAIL: probe.mjs exited {done.returncode} (its stderr is above)")
+    return json.loads(done.stdout)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--node", required=True)
+    parser.add_argument("--lisa", required=True, type=Path)
+    parser.add_argument("--update-snapshot", action="store_true",
+                        help="write the probe's bwrap argv to bwrap.json (after updating the shim)")
+    args = parser.parse_args()
+    lock = tomllib.loads((LISA_DIR / "lisa.lock.toml").read_text())["lisa"]
+    tool_map = tomllib.loads((LISA_DIR / "tool-map.toml").read_text())
+    probe = run_probe(args.node, args.lisa)
+    failures = []
+    version = json.loads((args.lisa / "package.json").read_text())["version"]
+    if version != lock["version"]:
+        failures.append(f"@oratis/lisa is {version}, lisa.lock.toml says {lock['version']}")
+    if probe["api_header"] != HEADER:
+        failures.append(f"the API version header is {probe['api_header']!r}, not {HEADER!r}")
+    if probe["api_version"] != lock["api_version"]:
+        failures.append(f"{HEADER} is {probe['api_version']}, "
+                        f"lisa.lock.toml says {lock['api_version']}")
+    if probe["sandbox"] != SANDBOX:
+        failures.append(f"LISA's sandbox settings under launch.rs's environment are "
+                        f"{json.dumps(probe['sandbox'])}, not {json.dumps(SANDBOX)}")
+    rows = {name for row in tool_map["tool"] for name in row["names"]}
+    tools = set(probe["tools"])
+    unregistered = set(probe["unregistered"])
+    for name in sorted((tools | unregistered) - rows):
+        failures.append(f"tool {name!r} has no row in tool-map.toml")
+    for name in sorted(UNREGISTERED - unregistered):
+        failures.append(f"LISA no longer adds a tool named {name!r} outside its registry")
+    for name in sorted(rows - tools - (UNREGISTERED & unregistered)):
+        failures.append(f"tool-map.toml has a row for {name!r}, which LISA no longer has")
+    expected = json.loads((HERE / "bwrap.json").read_text())
+    if args.update_snapshot:
+        (HERE / "bwrap.json").write_text(json.dumps(probe["bwrap"], indent=2) + "\n")
+        print("bwrap.json rewritten from the probe; run the shim's tests against it")
+    else:
+        for case in sorted(set(expected) | set(probe["bwrap"])):
+            was, now = expected.get(case), probe["bwrap"].get(case)
+            if was != now:
+                failures.append(f"bwrap argv for {case} changed (check the shim, then "
+                                f"--update-snapshot):\n  was {json.dumps(was)}\n  now {json.dumps(now)}")
+    print(f"{len(tools)} tools (+{len(unregistered)} outside the registry), "
+          f"API version {probe['api_version']}, {len(probe['bwrap'])} bwrap shapes")
+    for failure in failures:
+        print(f"FAIL: {failure}", file=sys.stderr)
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
