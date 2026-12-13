@@ -270,6 +270,10 @@ pub struct Inputs {
     /// Every spelling of the workspace (rule M5h).
     pub workspace: Vec<PathBuf>,
     pub host_channel_vsock: bool,
+    /// Step 10's listener carries T06's egress proxy, and executions get
+    /// their credentials from it (T06 §4.9.3): without the kernel's packet
+    /// filter, egress is at least `cooperative` (T07 §4.2), not `none`.
+    pub egress_proxy_running: bool,
     /// The default sandbox profile (`workspace`), which the handshake's
     /// features and the executor's attestation are predicted for; why it
     /// is unavailable otherwise.
@@ -466,7 +470,7 @@ impl PostureState {
                 sandbox: facts.as_ref(),
                 // LISA is not started by this process yet (T11).
                 harness_attestation: None,
-                egress_proxy_running: false,
+                egress_proxy_running: inputs.egress_proxy_running,
                 host_channel_vsock: inputs.host_channel_vsock,
                 deploy: &inputs.deploy,
                 identity: inputs.identity.clone(),
