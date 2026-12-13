@@ -675,6 +675,116 @@ fn keys(message: &KeysMsg) -> String {
              confirm on."
         ),
         KeysMsg::Removed { name } => format!("Deleted {name}."),
+        KeysMsg::FileNotOwned => "The key file belongs to another user: it must be yours or root's."
+            .to_owned(),
+        KeysMsg::SetupWizardLater => "The interactive wizard is not built yet (T10-5 part 2). Run \
+                                      `andromeda setup --non-interactive --provider <ID> --key-file \
+                                      <PATH|-> [--model <NAME>]`, or `andromeda keys add`."
+            .to_owned(),
+        KeysMsg::SetupNeedsFlags => "setup --non-interactive needs --provider and --key-file."
+            .to_owned(),
+        KeysMsg::SetupStopped => "Andromeda is in emergency stop: nothing was written. Resume it \
+                                  first (`andromeda resume`)."
+            .to_owned(),
+        KeysMsg::SetupNotServed { what, stored } => {
+            if *stored {
+                format!(
+                    "This andromedad does not serve {what} yet: the key is stored; the routes are \
+                     unchanged."
+                )
+            } else {
+                format!("This andromedad does not serve {what} yet: nothing was written.")
+            }
+        }
+        KeysMsg::SetupNotEnabled { provider } => format!(
+            "Provider {provider} is not enabled: setup --non-interactive does not enable providers \
+             (the interactive wizard will). Nothing was written."
+        ),
+        KeysMsg::SetupNeedsModel { provider } => format!(
+            "--model is needed: the built-in registry suggests no model for {provider}. Nothing was \
+             written."
+        ),
+        KeysMsg::SetupUnroutable { provider, prefix } => format!(
+            "LISA cannot route this model to {provider} (it recognises the provider by the {prefix} \
+             prefix). Choose another model. Nothing was written."
+        ),
+        KeysMsg::SetupModelNotListed { provider, model } => format!(
+            "{model} is not in the model list {provider} returned: the key is stored, the routes \
+             are unchanged (the activation's model.route check would fail)."
+        ),
+        KeysMsg::SetupRoutesKept => "Routes exist and no --model was given: only the key was stored; \
+                                     the routes are unchanged."
+            .to_owned(),
+        KeysMsg::SetupActivated {
+            generation,
+            provider,
+            model,
+            change,
+        } => format!(
+            "Generation {} is active (change {change}): chat · plan · execute · triage · summarize → \
+             {provider} {model}. It passed its verification.",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string())
+        ),
+        KeysMsg::SetupNeedsApproval {
+            change,
+            reasons,
+            withdrawn,
+        } => {
+            let state = if *withdrawn {
+                "it was withdrawn"
+            } else {
+                "it could not be withdrawn and waits for an approval, but approving it applies \
+                 nothing"
+            };
+            format!(
+                "andromedad asks for an approval of change {change} ({reasons}), which this CLI \
+                 does not give a change yet: {state}. The key is stored; the routes are unchanged."
+            )
+        }
+        KeysMsg::SetupRefused { change, reasons } => format!(
+            "andromedad refused change {change} ({reasons}): the key is stored; the routes are \
+             unchanged."
+        ),
+        KeysMsg::SetupRolledBack { change, reason } => format!(
+            "Change {change} was rolled back: the new generation failed its verification \
+             ({reason}). The key is stored; the routes are as they were."
+        ),
+        KeysMsg::SetupSuperseded { change } => format!(
+            "Another generation was activated while change {change} waited: it was not applied. \
+             Run the command again."
+        ),
+        KeysMsg::SetupUnverified {
+            generation,
+            change,
+            code,
+        } => format!(
+            "Generation {} (change {change}) was applied, but its verification failed and it could \
+             not be rolled back ({code}): the current generation needs a person. `andromeda doctor` \
+             shows what fails; `sudo andromeda rescue rollback --last-good` returns to the last \
+             good generation.",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string())
+        ),
+        KeysMsg::SetupUnknown { change, why } => format!(
+            "Change {change} was submitted, but what became of it is not known ({why}): \
+             `andromeda doctor` shows the current generation."
+        ),
+        KeysMsg::SetupUnclear {
+            field,
+            change,
+            stored,
+        } => match (change, stored) {
+            (Some(change), _) => format!(
+                "andromedad's answer about change {change} did not carry {field}: the key is \
+                 stored; nothing was applied."
+            ),
+            (None, true) => format!(
+                "andromedad answered the change without {field}: the key is stored; whether the \
+                 change was submitted is not known, and nothing was applied."
+            ),
+            (None, false) => {
+                format!("andromedad's answer did not carry {field}: nothing was written.")
+            }
+        },
         KeysMsg::KeyWorks {
             provider,
             status,
@@ -1739,10 +1849,90 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::LisaCleared { count } => {
             format!("{count} paths removed from LISA_HOME; what generations track stayed.")
         }
-        RescueMsg::ResetRoutesOnline => "andromedad is running: reset the routes through a change \
-                                          (`andromeda change propose`), or stop andromedad and run \
-                                          `rescue reset-routes` again."
+        RescueMsg::RoutesOnlinePrompt { current, files } => format!(
+            "andromedad is running: a change will make {files} the factory's in a new generation \
+             (the current one is {}), verified as for any activation; should andromedad ask for an \
+             approval, the change is withdrawn and nothing is applied. Continue? [y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::RoutesOnlineRefused { change, reasons } => format!(
+            "andromedad refused change {change} ({reasons}): the model routes are unchanged."
+        ),
+        RescueMsg::RoutesOnlineApplied { generation, change } => format!(
+            "Generation {} is active (change {change}): the model routes are the factory's again, \
+             and the generation passed its verification.",
+            or_unknown(*generation)
+        ),
+        RescueMsg::RoutesOnlineRolledBack { change, reason } => format!(
+            "Change {change} was rolled back: the new generation failed its verification ({reason}). \
+             The model routes are as they were."
+        ),
+        RescueMsg::RoutesOnlineSuperseded { change } => format!(
+            "Another generation was activated while change {change} waited: it was not applied. \
+             Run the command again."
+        ),
+        RescueMsg::RoutesOnlineUnknown { change, why } => format!(
+            "Change {change} was submitted, but what became of it is not known ({why}): \
+             `andromeda rescue status` shows the current generation."
+        ),
+        RescueMsg::RoutesOnlineUnverified {
+            generation,
+            change,
+            code,
+        } => format!(
+            "Generation {} (change {change}) was applied, but its verification failed and it could \
+             not be rolled back ({code}): the current generation needs a person. `andromeda doctor` \
+             shows what fails; `sudo andromeda rescue rollback --last-good` returns to the last \
+             good generation.",
+            or_unknown(*generation)
+        ),
+        RescueMsg::RoutesOnlineNeedsApproval {
+            change,
+            reasons,
+            withdrawn,
+        } => {
+            let state = if *withdrawn {
+                "it was withdrawn"
+            } else {
+                "it could not be withdrawn and waits for an approval, but approving it applies \
+                 nothing"
+            };
+            format!(
+                "andromedad asks for an approval of change {change} ({reasons}), which this CLI \
+                 does not give a change yet (it cannot check a change's digest): {state}. Nothing \
+                 was applied. To reset the routes, stop andromedad (restart the container, or \
+                 `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`."
+            )
+        }
+        RescueMsg::RoutesOnlineUnclear {
+            field,
+            change,
+            submitted,
+        } => match change {
+            Some(change) => format!(
+                "andromedad's answer about change {change} did not carry {field}: nothing was \
+                 applied; `andromeda rescue status` shows the current generation."
+            ),
+            None if *submitted => format!(
+                "andromedad answered the change without {field}: whether it was submitted is not \
+                 known, and nothing was applied."
+            ),
+            None => format!("andromedad's answer did not carry {field}: nothing was submitted."),
+        },
+        RescueMsg::RoutesOnlineMoved { view, current } => format!(
+            "The active view is generation {}, andromedad's current one is {current}: a \
+             generation is being activated. Nothing was submitted; run the command again.",
+            or_unknown(*view)
+        ),
+        RescueMsg::RoutesPinned => "Done online: the two files keep an overlay equal to today's \
+                                     factory content, so a later image update that changes them keeps \
+                                     this content (listed as a factory-update conflict). With \
+                                     andromedad stopped, `andromeda rescue reset-routes` removes the \
+                                     overlay instead."
             .to_owned(),
+        RescueMsg::ChangesNotServed => {
+            "This andromedad does not serve /v2/changes yet: nothing was changed.".to_owned()
+        }
         RescueMsg::RollbackOnlinePrompt { current, to } => format!(
             "A new generation will have generation {to}'s content (the current one is {}); \
              andromedad verifies it as for any activation. Continue? [y/N] ",
