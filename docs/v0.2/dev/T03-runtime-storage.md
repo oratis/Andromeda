@@ -280,11 +280,16 @@ pub struct SessionState {
 
 #### 4.3.5 按需校验全部会话日志（T03-19，发布项 21）
 
-`andromeda_runtime::sessions::verify_session_logs(&paths) -> Result<SessionsVerifyReport, SessionStoreError>`，供 `audit verify --sessions`（在线与 `rescue audit-verify`，CLI 由 Track C 加）
-与 `audit::verify_all` 一样直接读卷：只读，andromedad 写着时也安全，不经守护进程，没有新的端点。它把卷上每个会话的日志（`open/` 与 `closed/`）从头到尾查一遍：
-链从创世起按启动恢复与每次完整读取用的同一个检查走（`chain::verify` 加 `valid_line`），再像完整读取那样把校验过的记录折叠成会话状态；`closed/` 下的日志必须有 `closed` 记录。
+`andromeda_runtime::sessions::verify_session_logs(&paths, &keyring) -> Result<SessionsVerifyReport, SessionStoreError>`，供 `sudo andromeda rescue audit-verify --sessions`（CLI 由 Track C 加）。
+**v0.2.0 只在 rescue 里**（协调方裁定）：以内核账户运行，守护进程起着或停着都行，没有端点；在线的 `audit verify` 只校验 `kernel/audit/`，因为 operator 读不了 `kernel/`（0700）。
+会话日志因此由三处校验：启动恢复（每个打开的会话从创世起，T03-6）、每次完整读取（§4.3.3），以及这个按需的入口。
+与 `audit::verify_all` 一样直接读卷：只读，andromedad 写着时也安全。它把卷上每个会话的日志（`open/` 与 `closed/`）从头到尾查一遍：
+链从创世起按启动恢复与每次完整读取用的同一个检查走（`chain::verify_open` 加 `valid_line`），再像完整读取那样把校验过的记录折叠成会话状态；`closed/` 下的日志必须有 `closed` 记录；
+每个信封（`opened` 与每条 `resigned` 的）与它的每条授权都要带内核的签名（`keyring` 是内核的公钥，rescue 以内核账户读得到），与载入会话时（`ready`）的检查相同。
+已关闭的会话不会再载入，所以伪造的信封加重算的链只有这里能发现（#408 评审）。
 
 - **报告**：`{"sessions": N, "records": N, "intact": bool, "broken": [{"session": "<id>", "code": "<code>"}]}`，按会话 ID 排序；只有 ID、计数与代码，没有路径，也没有记录内容。
+  另有 `"torn_tails": ["<id>", …]`：日志在最后一条完整记录之后还有半条的会话（写到一半，或崩溃留下的撕裂尾部，启动恢复会截掉）；不算坏，也不校验（还不是记录），列出来是为了不悄悄丢掉。
   `records` 是校验通过的记录数（坏日志里算到出问题之前）。代码是稳定的：
 
 | 代码 | 意思 |
@@ -297,15 +302,23 @@ pub struct SessionState {
 | `missing_log` | 检查点在，日志不在 |
 | `set_aside` | 之前已按损坏搁置（启动时或读取时），只留 `events.corrupt.jsonl` 作证据，不再读 |
 | `unreadable` | 日志读不了（I/O 错误，如权限） |
+| `signature_invalid` | 某个信封（`opened` 或 `resigned` 的）或它的某条授权没有内核的签名：载入会话时拒绝的那种（§4.3.4）；授权超过 256 条的信封读不成记录，报 `invalid_record` |
 
-- **写着的日志不算坏**：每个日志只走到开始走时的最后一条完整记录，写到一半的那一行算撕裂的尾部，与每个读者一样（`chain::verify` 现在只读开始时文件里已有的字节，
+- **写着的日志不算坏**：每个日志只走到开始走时的最后一条完整记录，写到一半的那一行算撕裂的尾部（列进 `torn_tails`），与每个读者一样（`chain::verify` 现在只读开始时文件里已有的字节，
   走的途中追加的记录不读：此前文件在走的途中变长会让头部越过开始时的长度，计算撕裂尾部的长度时下溢，`audit::verify_all` 校验活动分段时同样可能遇到）。
-  会话在校验中从 `open/` 移到 `closed/` 时在新位置读；目录在校验中消失（已关闭的会话被保留期删除）的不再存在，不计；还没有日志的目录（正在创建）算完好、0 条。
+- **每个日志只打开一次**：链、折叠与断点的分类都用同一个文件句柄，不再按路径重开；所以正常的关闭（会话目录改名进 `closed/`）或保留期删除在走的途中发生，读的仍是打开时那份，不会报坏（#408 评审）。
+  打开时先试 `open/` 再试 `closed/`，所以在列目录与打开之间移走的在新位置读；打开之前目录已消失（被保留期删除）的不再存在，不计；还没有日志的目录（正在创建）算完好、0 条。
 - **什么都不悄悄跳过**：已搁置的会话报 `set_aside`，丢了日志的报 `missing_log`，读不了的报 `unreadable`，不中止整次校验；只有列不出 `open/` 或 `closed/` 本身时返回错误。
 - **它证明不了什么**：与审计链一样，链挡不住能重写整条日志的人（00 §7）；最后一条记录被改了链看不出（后面没有记录给它作哈希），与每个读者一样。
+  **截掉尾部**也证明不了：截到一个合法前缀的日志验链、折叠都通过，没有内核持有的链头就分不出（运行中的内核有，§4.4.6）；检查点（`checkpoint.json`）不拿来比，
+  它本身就可以合法地落后或作废（§4.3.3 载入时丢弃不符的检查点），比出不同也不能当作损坏。
+- **调用索引的附属文件不在内**：`calls/`（§4.4.6，T03-20）不由它校验；那是 T03-20 的，`calls/` 损坏只让查找回退到整条扫描并记 `session.index_rebuilt`。T03-20 的后续会把它们加进来（逐个封口块比对附属文件与日志的块，报告不符但不算日志损坏）。
 - 测试（`tests/sessions.rs`）：`verifying_an_intact_volume_counts_every_session_and_record`（打开的与已关闭的会话都计入，条数正确，`intact` 为真；空卷同样完好）、
   `verifying_names_each_broken_log_with_its_code`（打开的日志改了内容、删了一条、插了非 JSON 行、插了非链对象，已搁置、丢了日志、读不了、折叠不成，以及已关闭的日志改了内容，
-  逐个报会话与代码；报告只有 ID、计数与代码，没有路径或内容）、`a_log_being_written_is_not_reported_broken`（写到一半的记录不算坏；写者一路追加时每次报告都完好、计数只增）。
+  逐个报会话与代码；报告只有 ID、计数与代码，没有路径或内容）、`a_log_being_written_is_not_reported_broken`（写到一半的记录不算坏、列进 `torn_tails`；写者一路追加时每次报告都完好、计数只增）、
+  `a_forged_envelope_with_a_recomputed_chain_is_signature_invalid`（打开的与已关闭的会话信封被改、链重算：`signature_invalid`；换一把钥匙校验，签名正确的也是）、
+  `unsigned_grants_and_too_many_grants_are_reported`（授权没签名：`signature_invalid`；257 条授权：`invalid_record`）、
+  `a_log_moved_or_deleted_mid_walk_is_not_damage`（两遍之间把会话移进 `closed/`、或删掉：都完好）。以上每条都做过变异检验。
 
 ### 4.4 审计日志
 
@@ -1302,7 +1315,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | T03-15 | 离线接口（T10 rescue、`state export`）：离线追加、验链、隔离 | T03-5 | M2 | 1.5 人日 |
 | T03-16 | 按会话追加批准的授权、启动时的 consume 对账 | T03-8、T04-10 | M2 | 1.5 人日 |
 | T03-17 | 常驻内存超出 §4.12（M0：64 个会话 23.7 / 23.3 MiB > 20 MiB）：先量清去向（256 条授权的信封、最近调用窗口、`older` 的 ID 等），再削减，或附理由修订目标（由仓库所有者决定） | T03-13 | M1 | 1 人日 |
-| T03-19 | 发布项 21：按需校验全部会话日志（`verify_session_logs`，§4.3.5），供 `audit verify --sessions`（CLI 由 Track C 加）；发布项 18 让窗口外查找不再顺带发现坏日志，这是按需发现的途径。**已做**（§4.3.5） | T03-3、T03-12 | v0.2.0 | 1 人日 |
+| T03-19 | 发布项 21：按需校验全部会话日志（`verify_session_logs`，§4.3.5），供 `sudo andromeda rescue audit-verify --sessions`（v0.2.0 只在 rescue 里，CLI 由 Track C 加）；链、折叠与信封签名，每个日志一个句柄，报告撕裂尾部；发布项 18 让窗口外查找不再顺带发现坏日志，这是按需发现的途径。**已做**（§4.3.5） | T03-3、T03-12 | v0.2.0 | 1 人日 |
 
 合计约 46 人日。
 

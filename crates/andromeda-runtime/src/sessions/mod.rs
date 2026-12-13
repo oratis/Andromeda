@@ -28,6 +28,8 @@ pub use service::{
 pub use state::{
     CallEntry, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState, merge_taint, with_dropped,
 };
+#[cfg(feature = "fault-injection")]
+pub use store::on_verify_between_passes;
 pub use store::{
     BrokenLogCode, BrokenSession, ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, RefLink,
     SessionCache, SessionDirs, SessionStoreError, SessionsVerifyReport, children_of, log_id, op,

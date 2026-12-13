@@ -1378,6 +1378,28 @@ fn the_link_file_is_golden() {
 // T03-19 (release item 21): `verify_session_logs`, every session log end to
 // end on demand (`audit verify --sessions`).
 
+/// The kernel key the verification tests sign envelopes with.
+fn kernel_key() -> andromeda_core::SigningKey {
+    andromeda_core::SigningKey::from_bytes(&[9; 32])
+}
+
+/// What `verify_session_logs` checks envelopes against: `kernel_key`.
+fn ring() -> andromeda_core::Keyring {
+    let mut ring = andromeda_core::Keyring::new();
+    ring.insert(kernel_key().verifying_key());
+    ring
+}
+
+/// `opened` with its envelope signed by the kernel key, as the kernel's
+/// issuer signs it.
+fn signed_opened(session: &str, parent: Option<&str>, audit_seq: u64) -> SessionRec {
+    let SessionRec::Opened(mut rec) = opened(session, parent, audit_seq) else {
+        unreachable!()
+    };
+    rec.envelope.signature = andromeda_core::sign(&kernel_key(), &rec.envelope).unwrap();
+    SessionRec::Opened(rec)
+}
+
 fn sid(n: u32) -> String {
     format!("7979a783-3202-4c37-81e0-5504bb5f{n:04x}")
 }
@@ -1391,7 +1413,7 @@ async fn written_closed(v: &Volume, w: &Writer, id: &str, records: Vec<SessionRe
 }
 
 fn checked(v: &Volume) -> andromeda_runtime::sessions::SessionsVerifyReport {
-    andromeda_runtime::sessions::verify_session_logs(&v.paths).unwrap()
+    andromeda_runtime::sessions::verify_session_logs(&v.paths, &ring()).unwrap()
 }
 
 /// An intact volume: every open and closed session counted with its
@@ -1406,7 +1428,7 @@ async fn verifying_an_intact_volume_counts_every_session_and_record() {
         &w,
         &first,
         vec![
-            opened(&first, None, 1),
+            signed_opened(&first, None, 1),
             call(1, "allow", 2),
             call(2, "allow", 3),
             tainted(4),
@@ -1417,14 +1439,18 @@ async fn verifying_an_intact_volume_counts_every_session_and_record() {
         &v,
         &w,
         &second,
-        vec![opened(&second, Some(&first), 5), call(3, "allow", 6)],
+        vec![signed_opened(&second, Some(&first), 5), call(3, "allow", 6)],
     )
     .await;
     written_closed(
         &v,
         &w,
         &third,
-        vec![opened(&third, None, 7), call(4, "allow", 8), closed(9)],
+        vec![
+            signed_opened(&third, None, 7),
+            call(4, "allow", 8),
+            closed(9),
+        ],
     )
     .await;
     w.shutdown().unwrap();
@@ -1454,7 +1480,7 @@ async fn verifying_names_each_broken_log_with_its_code() {
     let ids: Vec<String> = (10..19).map(sid).collect();
     let basic = |id: &str, from: u64| {
         vec![
-            opened(id, None, from),
+            signed_opened(id, None, from),
             call(1, "allow", from + 1),
             call(2, "allow", from + 2),
             tainted(from + 3),
@@ -1470,7 +1496,10 @@ async fn verifying_names_each_broken_log_with_its_code() {
         &v,
         &w,
         &ids[7],
-        vec![opened(&ids[7], None, 90), opened(&ids[7], None, 91)],
+        vec![
+            signed_opened(&ids[7], None, 90),
+            signed_opened(&ids[7], None, 91),
+        ],
     )
     .await;
     // A closed session.
@@ -1478,7 +1507,11 @@ async fn verifying_names_each_broken_log_with_its_code() {
         &v,
         &w,
         &ids[8],
-        vec![opened(&ids[8], None, 95), call(5, "allow", 96), closed(97)],
+        vec![
+            signed_opened(&ids[8], None, 95),
+            call(5, "allow", 96),
+            closed(97),
+        ],
     )
     .await;
     checkpoint_now(&v, &w, &ids[5]).await;
@@ -1559,7 +1592,10 @@ async fn verifying_names_each_broken_log_with_its_code() {
     // IDs, counts and codes only.
     let wire = serde_json::to_value(&report).unwrap();
     let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-    assert_eq!(keys(&wire), ["broken", "intact", "records", "sessions"]);
+    assert_eq!(
+        keys(&wire),
+        ["broken", "intact", "records", "sessions", "torn_tails"]
+    );
     assert_eq!(keys(&wire["broken"][0]), ["code", "session"]);
     assert_eq!(wire["broken"][1]["code"], "seq_gap");
     let text = wire.to_string();
@@ -1583,7 +1619,13 @@ async fn a_log_being_written_is_not_reported_broken() {
     let v = volume();
     let w = writer(&v);
     let id = sid(30);
-    written(&v, &w, &id, vec![opened(&id, None, 1), call(1, "allow", 2)]).await;
+    written(
+        &v,
+        &w,
+        &id,
+        vec![signed_opened(&id, None, 1), call(1, "allow", 2)],
+    )
+    .await;
     // Half of the next record, as a write in progress leaves it.
     let path = events(&v, &id);
     let next = fs::read_to_string(&path)
@@ -1602,6 +1644,8 @@ async fn a_log_being_written_is_not_reported_broken() {
     let report = checked(&v);
     assert!(report.intact, "{report:?}");
     assert_eq!(report.records, 2);
+    // Reported, not dropped: the incomplete record after the last one.
+    assert_eq!(report.torn_tails, [sid_of(&id)]);
     // Back to whole records, then the writer appends while a thread verifies.
     let text = fs::read_to_string(&path).unwrap();
     let whole = text.rsplit_once('\n').unwrap().0.to_owned() + "\n";
@@ -1615,7 +1659,9 @@ async fn a_log_being_written_is_not_reported_broken() {
         std::thread::spawn(move || {
             let mut reports = Vec::new();
             while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                reports.push(andromeda_runtime::sessions::verify_session_logs(&paths).unwrap());
+                reports.push(
+                    andromeda_runtime::sessions::verify_session_logs(&paths, &ring()).unwrap(),
+                );
             }
             reports
         })
@@ -1638,5 +1684,216 @@ async fn a_log_being_written_is_not_reported_broken() {
         assert!(report.records >= last);
         last = report.records;
     }
-    assert_eq!(checked(&v).records, 400);
+    let report = checked(&v);
+    assert_eq!(report.records, 400);
+    assert_eq!(report.torn_tails, Vec::<SessionId>::new());
+}
+
+fn sid_of(id: &str) -> SessionId {
+    id.parse().unwrap()
+}
+
+/// #408 review: an envelope that does not carry the kernel's signature
+/// (here its budget raised after signing, the chain recomputed after it so
+/// the log verifies from genesis) is `signature_invalid`, open or closed,
+/// as loading the session refuses it; a closed session is never loaded
+/// again, so only this finds it. A properly signed one is intact.
+#[tokio::test]
+async fn a_forged_envelope_with_a_recomputed_chain_is_signature_invalid() {
+    use andromeda_runtime::sessions::BrokenLogCode as Code;
+    let v = volume();
+    let w = writer(&v);
+    let (open, shut, fine) = (sid(40), sid(41), sid(42));
+    written(
+        &v,
+        &w,
+        &open,
+        vec![signed_opened(&open, None, 1), call(1, "allow", 2)],
+    )
+    .await;
+    written_closed(
+        &v,
+        &w,
+        &shut,
+        vec![
+            signed_opened(&shut, None, 3),
+            call(2, "allow", 4),
+            closed(5),
+        ],
+    )
+    .await;
+    written(
+        &v,
+        &w,
+        &fine,
+        vec![signed_opened(&fine, None, 6), call(3, "allow", 7)],
+    )
+    .await;
+    w.shutdown().unwrap();
+    let forge = |path: &Path| {
+        let mut lines: Vec<String> = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines[0] = lines[0].replacen("\"uses\":100", "\"uses\":100000", 1);
+        for i in 1..lines.len() {
+            let mut line: Value = serde_json::from_str(&lines[i]).unwrap();
+            line["prev"] = json!(andromeda_core::audit::previous_line_hash(
+                lines[i - 1].as_bytes()
+            ));
+            lines[i] = line.to_string();
+        }
+        fs::write(path, lines.join("\n") + "\n").unwrap();
+    };
+    forge(&events(&v, &open));
+    forge(&v.dirs.closed_dir(sid_of(&shut)).join("events.jsonl"));
+    let report = checked(&v);
+    let got: Vec<(SessionId, Code)> = report.broken.iter().map(|b| (b.session, b.code)).collect();
+    assert_eq!(
+        got,
+        [
+            (sid_of(&open), Code::SignatureInvalid),
+            (sid_of(&shut), Code::SignatureInvalid),
+        ]
+    );
+    assert_eq!(report.sessions, 3);
+    // Signed by another key: the same.
+    let other = {
+        let mut ring = andromeda_core::Keyring::new();
+        ring.insert(andromeda_core::SigningKey::from_bytes(&[3; 32]).verifying_key());
+        ring
+    };
+    let report = andromeda_runtime::sessions::verify_session_logs(&v.paths, &other).unwrap();
+    assert!(
+        report
+            .broken
+            .iter()
+            .any(|b| b.session == sid_of(&fine) && b.code == Code::SignatureInvalid),
+        "{report:?}"
+    );
+}
+
+/// `opened` whose envelope holds `grants` grants (each signed by the kernel
+/// key when `signed_grants`), the envelope itself signed.
+fn opened_with_grants(
+    session: &str,
+    audit_seq: u64,
+    grants: usize,
+    signed_grants: bool,
+) -> SessionRec {
+    let SessionRec::Opened(mut rec) = opened(session, None, audit_seq) else {
+        unreachable!()
+    };
+    rec.envelope.grants = (0..grants)
+        .map(|n| {
+            let mut grant: andromeda_core::Grant = serde_json::from_value(json!({
+                "id": format!("7979a783-3202-4c37-8300-{n:012x}"),
+                "resource": {"type": "files", "root": "/workspace", "access": "read"},
+                "issued_to": "harness", "session": session,
+                "issued_at": "2026-12-03T00:00:00Z", "expires_at": null,
+                "confirmation": "never", "budget": null,
+                "source": {"from": "generation", "generation": 1},
+                "signature": {"key_id": "kernel", "sig": "ab".repeat(64)}}))
+            .unwrap();
+            if signed_grants {
+                grant.signature = andromeda_core::sign(&kernel_key(), &grant).unwrap();
+            }
+            grant
+        })
+        .collect();
+    rec.envelope.signature = andromeda_core::sign(&kernel_key(), &rec.envelope).unwrap();
+    SessionRec::Opened(rec)
+}
+
+/// #408 review: what loading a session refuses of its envelope beyond the
+/// envelope's own signature. A grant not signed by the kernel is
+/// `signature_invalid`; one signed grant is intact. More than 256 grants
+/// (here 257, each signed, written past the writer, which refuses them) is
+/// no record at all: `invalid_record`.
+#[tokio::test]
+async fn unsigned_grants_and_too_many_grants_are_reported() {
+    use andromeda_runtime::sessions::BrokenLogCode as Code;
+    let v = volume();
+    let w = writer(&v);
+    let (unsigned, many, one) = (sid(60), sid(61), sid(62));
+    written(
+        &v,
+        &w,
+        &unsigned,
+        vec![opened_with_grants(&unsigned, 1, 1, false)],
+    )
+    .await;
+    written(&v, &w, &many, vec![opened_with_grants(&many, 2, 1, true)]).await;
+    written(&v, &w, &one, vec![opened_with_grants(&one, 3, 1, true)]).await;
+    w.shutdown().unwrap();
+    // `many`'s envelope given 257 signed grants, as its only record.
+    let SessionRec::Opened(big) = opened_with_grants(&many, 2, 257, true) else {
+        unreachable!()
+    };
+    let path = events(&v, &many);
+    let first = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    let mut line: Value = serde_json::from_str(&first).unwrap();
+    line["rec"]["envelope"] = serde_json::to_value(&big.envelope).unwrap();
+    fs::write(&path, line.to_string() + "\n").unwrap();
+    let report = checked(&v);
+    let got: Vec<(SessionId, Code)> = report.broken.iter().map(|b| (b.session, b.code)).collect();
+    assert_eq!(
+        got,
+        [
+            (sid_of(&unsigned), Code::SignatureInvalid),
+            (sid_of(&many), Code::InvalidRecord),
+        ]
+    );
+    assert_eq!(report.sessions, 3);
+}
+
+/// #408 review: each log is opened once and that handle serves both
+/// passes, so a normal close (the session directory renamed into `closed/`)
+/// or retention (the directory deleted) between the chain pass and the
+/// fold is not damage: the log is verified as it was when opened, intact.
+#[tokio::test]
+async fn a_log_moved_or_deleted_mid_walk_is_not_damage() {
+    let v = volume();
+    let w = writer(&v);
+    let (moved, deleted) = (sid(50), sid(51));
+    written(
+        &v,
+        &w,
+        &moved,
+        vec![signed_opened(&moved, None, 1), call(1, "allow", 2)],
+    )
+    .await;
+    written(
+        &v,
+        &w,
+        &deleted,
+        vec![signed_opened(&deleted, None, 3), call(2, "allow", 4)],
+    )
+    .await;
+    w.shutdown().unwrap();
+    let (open_dir, closed_dir) = (v.paths.open_sessions(), v.paths.closed_sessions());
+    let (moved_id, deleted_id) = (moved.clone(), deleted.clone());
+    andromeda_runtime::sessions::on_verify_between_passes(Some(Box::new(move |events: &Path| {
+        let Some(dir) = events.parent() else { return };
+        if dir == open_dir.join(&moved_id) {
+            fs::rename(dir, closed_dir.join(&moved_id)).unwrap();
+        } else if dir == open_dir.join(&deleted_id) {
+            fs::remove_dir_all(dir).unwrap();
+        }
+    })));
+    let report = checked(&v);
+    andromeda_runtime::sessions::on_verify_between_passes(None);
+    assert!(report.intact, "{report:?}");
+    assert_eq!((report.sessions, report.records), (2, 4));
+    assert!(v.dirs.closed_dir(sid_of(&moved)).exists(), "moved mid-walk");
+    assert!(
+        !v.dirs.open_dir(sid_of(&deleted)).exists(),
+        "deleted mid-walk"
+    );
 }

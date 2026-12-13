@@ -284,9 +284,19 @@ fn each_line(
     path: &Path,
     from: u64,
     end: u64,
-    mut f: impl FnMut(SessionLine, ChainHead) -> Result<bool, String>,
+    f: impl FnMut(SessionLine, ChainHead) -> Result<bool, String>,
 ) -> Result<(), LineError> {
     let mut file = File::open(path).map_err(LineError::Io)?;
+    each_line_in(&mut file, from, end, f)
+}
+
+/// [`each_line`] on a file already open.
+fn each_line_in(
+    file: &mut File,
+    from: u64,
+    end: u64,
+    mut f: impl FnMut(SessionLine, ChainHead) -> Result<bool, String>,
+) -> Result<(), LineError> {
     file.seek(SeekFrom::Start(from)).map_err(LineError::Io)?;
     let mut reader = BufReader::new(file).take(end.saturating_sub(from));
     let mut offset = from;
@@ -1117,6 +1127,12 @@ pub struct SessionsVerifyReport {
     pub intact: bool,
     /// The sessions whose logs failed, by ID.
     pub broken: Vec<BrokenSession>,
+    /// The sessions whose log ends with an incomplete record after its
+    /// last complete one: a write in progress (the walk saw the log while
+    /// andromedad appended) or a crash's torn tail, which startup recovery
+    /// cuts. Not damage, and not verified (it is not a record yet); listed
+    /// so nothing is dropped silently.
+    pub torn_tails: Vec<SessionId>,
 }
 
 /// One session whose log failed [`verify_session_logs`].
@@ -1152,25 +1168,39 @@ pub enum BrokenLogCode {
     SetAside,
     /// The log could not be read (an I/O error, e.g. permissions).
     Unreadable,
+    /// An envelope in the log (`opened`, or a `resigned` one) or one of its
+    /// grants does not carry this kernel's signature: what loading the
+    /// session refuses (T03 §4.3.4), checked for every envelope, open and
+    /// closed. (An envelope with more than 256 grants never reads as a
+    /// record, `Envelope::validate_wire`: `invalid_record`.)
+    SignatureInvalid,
 }
 
 /// T03 §4.3.5: verify every session log on the volume, open and closed,
-/// end to end and on demand (`audit verify --sessions`): the chain from
-/// genesis with the check startup recovery and every full read use, then
-/// the fold a full read does. Read-only, so safe while andromedad writes:
-/// each log is walked up to its last complete record when the walk began,
-/// so a record being appended is not a problem (it is a torn tail, as for
-/// every reader). Nothing is skipped silently: a session set aside as
-/// corrupt is reported as such; a session directory that disappears while
-/// this runs (closed sessions deleted by retention) no longer exists and
-/// is not counted; one with no log yet (being created) is intact with no
-/// records. The chain cannot tell a changed last record (no record after
-/// it hashes it), as for every reader.
+/// end to end and on demand (`sudo andromeda rescue audit-verify
+/// --sessions`, andromedad up or down): the chain from genesis with the
+/// check startup recovery and every full read use, the fold a full read
+/// does, and every envelope's signatures against `ring` (the kernel's
+/// key) as loading a session checks them. Read-only, so safe while
+/// andromedad writes: each log is opened once and that handle serves every
+/// pass, so a close (the directory renamed to `closed/`) or retention
+/// (deleted) during the walk changes nothing it reads; the walk stops at
+/// the last complete record when it began, and an incomplete one after it
+/// is a torn tail (`torn_tails`), not damage. Nothing is skipped silently:
+/// a session set aside as corrupt is reported as such; a session directory
+/// gone before its log was opened (deleted by retention) is not counted;
+/// one with no log yet (being created) is intact with no records. The
+/// chain cannot tell a changed last record (no record after it hashes it),
+/// nor a log cut to a valid prefix, as for every reader without the
+/// kernel's own head (T03 §4.3.5).
 ///
 /// # Errors
 /// I/O errors listing `open/` or `closed/`. A session's own log that
 /// cannot be read is reported (`unreadable`), not returned.
-pub fn verify_session_logs(paths: &Paths) -> Result<SessionsVerifyReport, SessionStoreError> {
+pub fn verify_session_logs(
+    paths: &Paths,
+    ring: &andromeda_core::Keyring,
+) -> Result<SessionsVerifyReport, SessionStoreError> {
     let dirs = SessionDirs::new(paths);
     let mut ids: BTreeSet<SessionId> = session_ids(&dirs.open)?.into_iter().collect();
     ids.extend(session_ids(&dirs.closed)?);
@@ -1179,82 +1209,174 @@ pub fn verify_session_logs(paths: &Paths) -> Result<SessionsVerifyReport, Sessio
         records: 0,
         intact: true,
         broken: Vec::new(),
+        torn_tails: Vec::new(),
     };
     for id in ids {
-        let Some((records, problem)) = dirs.verify_one(id) else {
+        let Some(found) = dirs.verify_one(id, ring) else {
             continue;
         };
         report.sessions += 1;
-        report.records += records;
-        if let Some(code) = problem {
+        report.records += found.records;
+        if let Some(code) = found.problem {
             report.broken.push(BrokenSession { session: id, code });
+        }
+        if found.torn {
+            report.torn_tails.push(id);
         }
     }
     report.intact = report.broken.is_empty();
     Ok(report)
 }
 
+/// One session's result in [`verify_session_logs`].
+struct Verified {
+    records: u64,
+    problem: Option<BrokenLogCode>,
+    torn: bool,
+}
+
+impl Verified {
+    fn broken(records: u64, code: BrokenLogCode) -> Self {
+        Self {
+            records,
+            problem: Some(code),
+            torn: false,
+        }
+    }
+}
+
 impl SessionDirs {
-    /// One session for [`verify_session_logs`], wherever it is now (a close
-    /// moves it from `open/` to `closed/`): the records verified and the
-    /// problem, if any; `None` when it is gone.
-    fn verify_one(&self, id: SessionId) -> Option<(u64, Option<BrokenLogCode>)> {
+    /// One session for [`verify_session_logs`], wherever it is when its log
+    /// is opened (a close moves it from `open/` to `closed/`: `open/` is
+    /// tried first, then `closed/`, so a log moved in between is found
+    /// where it went); `None` when it is gone.
+    fn verify_one(&self, id: SessionId, ring: &andromeda_core::Keyring) -> Option<Verified> {
         let places = [(self.open_dir(id), false), (self.closed_dir(id), true)];
         for (dir, closed) in &places {
-            match fs::symlink_metadata(dir.join(EVENTS)) {
-                Ok(_) => return Some(verify_log(&dir.join(EVENTS), *closed)),
+            let events = dir.join(EVENTS);
+            match File::open(&events) {
+                Ok(mut file) => return Some(verify_log(&mut file, &events, *closed, ring)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Some((0, Some(BrokenLogCode::Unreadable))),
+                Err(_) => return Some(Verified::broken(0, BrokenLogCode::Unreadable)),
             }
         }
         let found = |name: &str| places.iter().any(|(dir, _)| dir.join(name).exists());
         if found(CORRUPT) {
-            return Some((0, Some(BrokenLogCode::SetAside)));
+            return Some(Verified::broken(0, BrokenLogCode::SetAside));
         }
         if found(CHECKPOINT) {
-            return Some((0, Some(BrokenLogCode::MissingLog)));
+            return Some(Verified::broken(0, BrokenLogCode::MissingLog));
         }
         places
             .iter()
             .any(|(dir, _)| dir.exists())
-            .then_some((0, None))
+            .then_some(Verified {
+                records: 0,
+                problem: None,
+                torn: false,
+            })
     }
 }
 
-/// One log: the chain from genesis, then the fold up to the verified head.
-fn verify_log(events: &Path, closed: bool) -> (u64, Option<BrokenLogCode>) {
-    let head = match chain::verify(events, &ChainStart::genesis(), valid_line) {
-        Ok((head, _)) => head,
-        Err(ChainError::Broken {
-            offset,
-            expected_seq,
-            ..
-        }) => {
-            let code = break_code(events, offset, expected_seq);
-            return (expected_seq.saturating_sub(1), Some(code));
-        }
-        Err(_) => return (0, Some(BrokenLogCode::Unreadable)),
-    };
+/// Test hook (`fault-injection`): run between [`verify_session_logs`]'s
+/// chain pass and its fold over one log, with the log's path (so a test
+/// can move or delete it mid-walk).
+#[cfg(feature = "fault-injection")]
+type BetweenPasses = Box<dyn Fn(&Path) + Send>;
+
+#[cfg(feature = "fault-injection")]
+static VERIFY_BETWEEN_PASSES: std::sync::Mutex<Option<BetweenPasses>> = std::sync::Mutex::new(None);
+
+/// Test hook (`fault-injection`): set (or clear) what runs between
+/// [`verify_session_logs`]'s two passes over each log. It sees every log
+/// any verification walks, so a test acts only on paths of its own volume.
+#[cfg(feature = "fault-injection")]
+pub fn on_verify_between_passes(hook: Option<BetweenPasses>) {
+    *VERIFY_BETWEEN_PASSES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+}
+
+/// What loading a session checks of its envelope (T03 §4.3.4): the
+/// envelope and every grant signed by a key of `ring`. (Its 256-grant limit
+/// holds already: a record whose envelope has more does not parse.)
+fn envelope_signed(envelope: &andromeda_core::Envelope, ring: &andromeda_core::Keyring) -> bool {
+    use andromeda_core::verify;
+    verify(ring, envelope, &envelope.signature).is_verified()
+        && envelope
+            .grants
+            .iter()
+            .all(|g| verify(ring, g, &g.signature).is_verified())
+}
+
+/// One log, through its one handle (`events` names it): the chain from
+/// genesis, then the fold up to the verified head with every envelope's
+/// signatures checked.
+fn verify_log(
+    file: &mut File,
+    events: &Path,
+    closed: bool,
+    ring: &andromeda_core::Keyring,
+) -> Verified {
+    let (head, recovery) =
+        match chain::verify_open(file, events, &ChainStart::genesis(), valid_line) {
+            Ok(found) => found,
+            Err(ChainError::Broken {
+                offset,
+                expected_seq,
+                ..
+            }) => {
+                let code = break_code(file, offset, expected_seq);
+                return Verified::broken(expected_seq.saturating_sub(1), code);
+            }
+            Err(_) => return Verified::broken(0, BrokenLogCode::Unreadable),
+        };
+    let torn = matches!(recovery, Recovery::TornTail { .. });
+    #[cfg(feature = "fault-injection")]
+    if let Some(hook) = VERIFY_BETWEEN_PASSES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        hook(events);
+    }
     let mut state = None;
-    match each_line(events, 0, head.offset, |line, _| {
+    let mut unsigned = false;
+    match each_line_in(file, 0, head.offset, |line, _| {
+        let envelope = match &line.rec {
+            SessionRec::Opened(o) => Some(&o.envelope),
+            SessionRec::Resigned(r) => Some(&r.envelope),
+            _ => None,
+        };
+        if envelope.is_some_and(|e| !envelope_signed(e, ring)) {
+            unsigned = true;
+            return Ok(false);
+        }
         step(&mut state, &line)?;
         Ok(true)
     }) {
         Ok(()) => {}
-        Err(LineError::Io(_)) => return (head.seq, Some(BrokenLogCode::Unreadable)),
-        Err(LineError::Bad(_)) => return (head.seq, Some(BrokenLogCode::FoldError)),
+        Err(LineError::Io(_)) => return Verified::broken(head.seq, BrokenLogCode::Unreadable),
+        Err(LineError::Bad(_)) => return Verified::broken(head.seq, BrokenLogCode::FoldError),
+    }
+    if unsigned {
+        return Verified::broken(head.seq, BrokenLogCode::SignatureInvalid);
     }
     // A log in closed/ was moved there after its `closed` record; one in
     // open/ with no record yet is a session being created.
     if closed && state.is_none_or(|s: SessionState| s.closed.is_none()) {
-        return (head.seq, Some(BrokenLogCode::FoldError));
+        return Verified::broken(head.seq, BrokenLogCode::FoldError);
     }
-    (head.seq, None)
+    Verified {
+        records: head.seq,
+        problem: None,
+        torn,
+    }
 }
 
 /// The code for the line where the chain broke (at byte `offset`, where
 /// record `expected_seq` should be).
-fn break_code(events: &Path, offset: u64, expected_seq: u64) -> BrokenLogCode {
+fn break_code(file: &mut File, offset: u64, expected_seq: u64) -> BrokenLogCode {
     #[derive(Deserialize)]
     struct Link {
         seq: u64,
@@ -1262,10 +1384,9 @@ fn break_code(events: &Path, offset: u64, expected_seq: u64) -> BrokenLogCode {
         prev: String,
     }
     let mut line = Vec::new();
-    let read = File::open(events).and_then(|mut file| {
-        file.seek(SeekFrom::Start(offset))?;
+    let read = file.seek(SeekFrom::Start(offset)).and_then(|_| {
         let limit = u64::try_from(chain::MAX_RECORD_BYTES + 1).unwrap_or(u64::MAX);
-        BufReader::new(file)
+        BufReader::new(&mut *file)
             .take(limit)
             .read_until(b'\n', &mut line)
     });

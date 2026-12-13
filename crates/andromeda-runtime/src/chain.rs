@@ -478,6 +478,21 @@ pub fn verify(
     scan(&mut file, path, &start.head(), accept)
 }
 
+/// [`verify`] on a file already open (`path` names it in errors): a reader
+/// that must check the same file it reads next uses one handle for both,
+/// whatever a rename or an unlink does to the path meanwhile.
+///
+/// # Errors
+/// As [`verify`].
+pub fn verify_open(
+    file: &mut File,
+    path: &Path,
+    start: &ChainStart,
+    accept: Accept,
+) -> Result<(ChainHead, Recovery), ChainError> {
+    scan(file, path, &start.head(), accept)
+}
+
 /// Confirm that `head` ends a record of this file: the byte before its
 /// offset is LF and that line has its seq and hash. Offset 0 is the start.
 fn check_head(file: &mut File, path: &Path, head: &ChainHead) -> Result<(), ChainError> {
