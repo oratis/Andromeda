@@ -1283,6 +1283,11 @@ fn rescue(message: &RescueMsg) -> String {
                                                              content (generation 1's) was made; \
                                                              andromedad verifies and activates it."
             .to_owned(),
+        RescueMsg::ResetNeedsLinux => "factory-reset --level all runs as root only on Linux: \
+                                       elsewhere nothing here tells a mount point from a \
+                                       directory, so a host's files mounted in could be emptied \
+                                       (T15 brings FreeBSD's way)"
+            .to_owned(),
         RescueMsg::ResetRollbackNotServed => "This andromedad does not serve POST \
                                               /v2/generations/rollback yet (T08-11's route): \
                                               nothing was changed. Stop it and run \

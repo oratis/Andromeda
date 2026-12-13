@@ -1125,6 +1125,7 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::ResetHarnessDone { generation: None } => {
             "已生成一个内容等于出厂（第 1 代）的代际；andromedad 验证后生效。".to_owned()
         }
+        RescueMsg::ResetNeedsLinux => "factory-reset --level all 只在 Linux 上以 root 运行：在别的系统上这里分不出挂载点与目录，挂进来的宿主文件可能被清空（FreeBSD 的做法由 T15 提供）".to_owned(),
         RescueMsg::ResetRollbackNotServed => {
             "这个 andromedad 还不提供 POST /v2/generations/rollback（T08-11 的路由）：什么都没改。待直接模式可用后，停掉它再运行 `factory-reset --level harness`。".to_owned()
         }

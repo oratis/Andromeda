@@ -405,6 +405,8 @@ pub(crate) enum RescueMsg {
         level: String,
     },
     ResetRollbackNotServed,
+    /// `all` as root off Linux: nothing there tells a mount point apart.
+    ResetNeedsLinux,
     PermsRefusedLeft {
         count: usize,
     },
@@ -2173,6 +2175,7 @@ mod tests {
             RescueMsg::ResetHarnessDone { .. } => "ResetHarnessDone",
             RescueMsg::ResetKeepIgnored { .. } => "ResetKeepIgnored",
             RescueMsg::ResetRollbackNotServed => "ResetRollbackNotServed",
+            RescueMsg::ResetNeedsLinux => "ResetNeedsLinux",
             RescueMsg::PermsRefusedLeft { .. } => "PermsRefusedLeft",
             RescueMsg::SafeModeUnknown => "SafeModeUnknown",
             RescueMsg::Volume { .. } => "Volume",
@@ -2197,7 +2200,7 @@ mod tests {
         }
     }
 
-    const RESCUE_VARIANTS: usize = 60;
+    const RESCUE_VARIANTS: usize = 61;
 
     #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
     fn rescue_samples() -> Vec<RescueMsg> {
@@ -2239,6 +2242,7 @@ mod tests {
                 level: text("harness"),
             },
             RescueMsg::ResetRollbackNotServed,
+            RescueMsg::ResetNeedsLinux,
             RescueMsg::NeedsRoot,
             RescueMsg::Hung { pid: text("4242") },
             RescueMsg::LockUnreadable {

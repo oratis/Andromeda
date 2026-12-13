@@ -301,6 +301,7 @@
 [Rescue::ResetHarnessDone] 已生成一个内容等于出厂（第 1 代）的代际；andromedad 验证后生效。
 [Rescue::ResetKeepIgnored] --keep-workspace 只对 --level all 有意义；与 --level harness 同用时忽略。
 [Rescue::ResetRollbackNotServed] 这个 andromedad 还不提供 POST /v2/generations/rollback（T08-11 的路由）：什么都没改。待直接模式可用后，停掉它再运行 `factory-reset --level harness`。
+[Rescue::ResetNeedsLinux] factory-reset --level all 只在 Linux 上以 root 运行：在别的系统上这里分不出挂载点与目录，挂进来的宿主文件可能被清空（FreeBSD 的做法由 T15 提供）
 [Rescue::NeedsRoot] 除 `andromeda rescue status`（经 andromedad 读取）外，rescue 都需要 root：请用 sudo 运行
 [Rescue::Hung] andromedad（或另一个 rescue）持有状态卷（pid 4242），而 andromedad 不应答。请先停掉它（重启容器，或 `systemctl stop andromedad`），再运行 rescue；rescue 从不绕过正在运行的 andromedad。
 [Rescue::LockUnreadable] 无法取得 /srv/andromeda/kernel/.lock：Permission denied (os error 13)

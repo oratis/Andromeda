@@ -1027,15 +1027,22 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
     另一个文件系统上的目录与挂载点不进入，列为“留下”：挂载点在打开的描述符上判断（`statx(AT_EMPTY_PATH)` 的 `MOUNT_ROOT`），内核不报告时（5.8 之前）查 `/proc/self/mountinfo`，
     两者都说不清时**也留下**（ADR 0007：不知道不等于不是挂载点）——同一文件系统上的绑定挂载（`-v /home/u/code:/workspace/code`）设备号相同，只能这样认出来。嵌套超过 256 层的同样留下。
     哪一项删不掉都记为“留下”并附原因，其余照删；有留下的项时最后以退出码 1 结束（卷还不是首次启动的样子）。删除是幂等的，中断后重跑即可完成。
-  - **工作区与另设的 `cache/` 由配置点名**：单卷布局里 `/workspace` 是指向 `$ANDROMEDA_HOME/workspace` 的链接——这样的顶层链接在它和它所在的目录都属 root（或调用者）时才跟随，清空真正的目录、链接保留；
-    别人可能放的链接不跟随，列为留下。卷内的链接（`harness`、被换成链接的 `lisa/`）删掉链接本身，从不碰它指向的东西。
-- **`harness`**：在线时 `[y/N]`（或 `--yes`）后 `POST /v2/generations/rollback {"to": 1}`（守护进程还没有这条路由时回 404，说明后退出 7，`ResetRollbackNotServed`）；直接模式与 **`lisa`**（只在直接模式）等 T08 的离线入口（Track B：`rollback_leaving_packages`、`tracked_lisa_paths`），
+  - **工作区与另设的 `cache/` 由配置点名**，在列出要清空的项之前各找一次、此后只经描述符操作（`place`）：那里是目录就用它；是链接就只读一次，
+    只有工作区的链接、它和它所在的目录都属 root（或调用者）、且恰好指向 `$ANDROMEDA_HOME/workspace`（单卷布局的 `/workspace`）时才跟随，
+    随后从卷根的描述符以不跟随链接的方式打开 `workspace` 清空，链接保留。**从不按路径解析**：`$ANDROMEDA_HOME` 属内核账户，它能把 `workspace` 换成指向 `/etc` 的链接（#342 复审）；
+    指向别处的链接、被换掉的 `$ANDROMEDA_HOME/workspace`、别人可能放的链接、另设 `cache/` 处的链接都不跟随，列为留下并附原因。
+    `rescue.invoked` 的 `args.delete` 与屏幕上列出的是找到的真正位置。Linux 以外没有挂载信息可依，root 运行 `all` 时以 `ResetNeedsLinux` 拒绝（FreeBSD 的做法由 T15 提供）。卷内的链接（`harness`、被换成链接的 `lisa/`）删掉链接本身，从不碰它指向的东西。
+- **`harness`**：在线时 `[y/N]`（或 `--yes`）后 `POST /v2/generations/rollback {"to": 1}`（守护进程还没有这条路由时回 404，说明后退出 7，`ResetRollbackNotServed`）；直接模式与 **`lisa`**（只在直接模式）等 T08 的离线入口（Track B：`rollback_leaving_packages`、`clear_untracked_lisa`），
   在那之前以 `ResetDirectPending` 拒绝、什么都不改。在线时 `lisa` 与 `all` 退出 6。`--keep-workspace` 与 `all` 以外的级别同用时提示后忽略。
 - **测试**（`tests/rescue.rs`）：`factory_reset_all_leaves_the_audit_log_and_version`（无终端要 `--yes`；先审计再清空；只剩审计、`.lock`、`VERSION` 与 `rescue.log`；链仍通过；重跑删除 0 项）、
   `factory_reset_keeps_the_workspace_and_never_follows_a_link`（`--keep-workspace`；`generations/` 与 `logs/` 里指向卷外的链接被删除而目标不动）、
   `factory_reset_levels_where_they_can_run`（直接模式的 `harness`、`lisa` 拒绝；在线 `all` 退出 6，`harness` 发出请求体为 `{"to":1}` 的回滚）、
   `factory_reset_empties_the_real_workspace_behind_its_link`（单卷布局：真正的工作区连同 `.home/` 与点文件清空，链接保留）、
   `factory_reset_trusts_nothing_it_meets`（审计写不进去时拒绝；`kernel/x/audit` 不算保留的 `kernel/audit`；换成链接的 `lisa` 删链接不删目标；FIFO 与 socket 不打开就删）、
+  `factory_reset_follows_the_workspace_link_only_to_its_place`（指向别处的链接、被换成指向 `/etc` 的 `$ANDROMEDA_HOME/workspace` 都留下、退出 1，目标原样，其余照清、`kernel/` 最后）、
+  `factory_reset_leaves_a_link_it_cannot_trust`（属内核账户的链接即使指对也不跟随；需要 root）、
+  `factory_reset_without_audit_keeps_its_record`（审计拒绝时 `--without-audit` 照做，记录写进保留的 `logs/rescue.log`）、
+  `factory_reset_harness_online_needs_the_rollback_route`（在线遇 404 什么都不改，退出 7）；单元测试 `a_mount_point_is_known_or_unknown_never_guessed`、`a_directory_nothing_can_place_is_left`（说不清是不是挂载点的目录不进入、留下）、
   `factory_reset_leaves_a_bind_mount_alone`（同一文件系统上的绑定挂载不进入、列为留下、退出 1，挂载的目录原样；需要 root 与 `CAP_SYS_ADMIN`，由 `run-root-tests-docker.sh` 的 `ANDROMEDA_DOCKER_SYS_ADMIN=1` 作业运行；把挂载判断换成“永远不是”时它失败）。
 
 ### 4.9 消息目录

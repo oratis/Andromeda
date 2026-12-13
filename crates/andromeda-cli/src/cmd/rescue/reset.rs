@@ -21,16 +21,24 @@
 //! listed as left ([`Mounts`]: `statx`'s `MOUNT_ROOT` on the opened
 //! descriptor, else `/proc/self/mountinfo`, else "cannot tell", and left
 //! too). The workspace and an overridden cache are named by the
-//! configuration: a link there (the single-volume `/workspace`) is followed
-//! when root's ([`real_place`]), never removed. Nothing stops the walk;
-//! anything left makes the step exit 1. Its
-//! `rescue.invoked` (with the paths to empty) is written as the kernel
+//! configuration and found once, before anything is listed ([`place`]):
+//! a directory there is used as it is; a link is read once and followed
+//! only when it is the single-volume `/workspace`, root's (or the
+//! caller's), in a directory of root's, and names exactly
+//! `$ANDROMEDA_HOME/workspace`, which is then opened from the volume's
+//! descriptor without following a link. Nothing is ever resolved by path
+//! (`$ANDROMEDA_HOME` is the kernel account's: it could swap its
+//! `workspace` for a link to `/etc`; #342 review). Anything else is left,
+//! with why. Nothing stops the walk; anything left makes the step exit 1.
+//! Its `rescue.invoked` (with the places found) is written as the kernel
 //! account first, before anything is removed; removing is idempotent, so
-//! running it again finishes an interrupted reset.
+//! running it again finishes an interrupted reset. Off Linux there is no
+//! mount information to go by, so root is refused `all` there.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal as _, Write as _};
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use andromeda_core::paths::Paths;
@@ -74,6 +82,9 @@ struct Target {
     name: OsString,
     /// Names kept at its top.
     keep: &'static [&'static str],
+    /// The one place a link there may name (the single-volume
+    /// `/workspace` → `$ANDROMEDA_HOME/workspace`); any other link is left.
+    link_to: Option<&'static str>,
 }
 
 enum Parent {
@@ -84,7 +95,7 @@ enum Parent {
 /// What `all` empties, in order: the workspace first, `kernel/` last.
 fn targets(paths: &Paths, keep_workspace: bool) -> Vec<Target> {
     let mut out = Vec::new();
-    let own = |path: PathBuf, keep: &'static [&'static str]| {
+    let own = |path: PathBuf, link_to: Option<&'static str>| {
         let name = path
             .file_name()
             .map(OsStr::to_os_string)
@@ -95,20 +106,22 @@ fn targets(paths: &Paths, keep_workspace: bool) -> Vec<Target> {
         Target {
             parent: Parent::Own(parent),
             name,
-            keep,
+            keep: &[],
+            link_to,
         }
     };
     if !keep_workspace {
-        out.push(own(paths.workspace(), &[]));
+        out.push(own(paths.workspace(), Some("workspace")));
     }
     let cache = paths.cache_dir();
     if cache.parent() != Some(paths.home()) {
-        out.push(own(cache, &[]));
+        out.push(own(cache, None));
     }
     let home = |name: &str, keep: &'static [&'static str]| Target {
         parent: Parent::Home,
         name: name.into(),
         keep,
+        link_to: None,
     };
     out.extend([
         home("cache", &[]),
@@ -120,13 +133,6 @@ fn targets(paths: &Paths, keep_workspace: bool) -> Vec<Target> {
         home("kernel", &["audit", ".lock"]),
     ]);
     out
-}
-
-fn shown(target: &Target, paths: &Paths) -> PathBuf {
-    match &target.parent {
-        Parent::Home => paths.home().join(&target.name),
-        Parent::Own(parent) => parent.join(&target.name),
-    }
 }
 
 /// What was removed and what was left, with why.
@@ -156,6 +162,9 @@ fn dir_flags() -> rustix::fs::OFlags {
 struct Mounts {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only"))]
     listed: Option<std::collections::HashSet<PathBuf>>,
+    /// The tests' stand-in for a kernel and a `/proc` that say nothing.
+    #[cfg(test)]
+    unknown: bool,
 }
 
 impl Mounts {
@@ -164,6 +173,8 @@ impl Mounts {
             listed: std::fs::read_to_string("/proc/self/mountinfo")
                 .ok()
                 .map(|text| text.lines().filter_map(mount_point).collect()),
+            #[cfg(test)]
+            unknown: false,
         }
     }
 
@@ -172,11 +183,15 @@ impl Mounts {
     #[cfg(target_os = "linux")]
     fn is_mount(&self, dir: &OwnedFd, path: &Path) -> Option<bool> {
         use rustix::fs::{StatxAttributes, StatxFlags};
+        #[cfg(test)]
+        if self.unknown {
+            return judged(None, None, path);
+        }
         let reported = rustix::fs::statx(dir, "", AtFlags::EMPTY_PATH, StatxFlags::empty())
             .ok()
             .filter(|r| r.stx_attributes_mask.contains(StatxAttributes::MOUNT_ROOT))
             .map(|r| r.stx_attributes.contains(StatxAttributes::MOUNT_ROOT));
-        reported.or_else(|| self.listed.as_ref().map(|listed| listed.contains(path)))
+        judged(reported, self.listed.as_ref(), path)
     }
 
     /// Elsewhere the device number alone (no bind mounts on macOS).
@@ -187,8 +202,23 @@ impl Mounts {
         reason = "the Linux version reads it and can be unsure"
     )]
     fn is_mount(&self, _: &OwnedFd, _: &Path) -> Option<bool> {
+        #[cfg(test)]
+        if self.unknown {
+            return None;
+        }
         Some(false)
     }
+}
+
+/// The kernel's answer if it gave one, else whether mountinfo lists the
+/// path, else nothing (unknown, so the directory is left).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux only"))]
+fn judged(
+    reported: Option<bool>,
+    listed: Option<&std::collections::HashSet<PathBuf>>,
+    path: &Path,
+) -> Option<bool> {
+    reported.or_else(|| listed.map(|listed| listed.contains(path)))
 }
 
 /// A mountinfo line's mount point (its fifth field, octal escapes undone).
@@ -346,93 +376,129 @@ fn trusted(uid: u32) -> bool {
     uid == 0 || uid == rustix::process::getuid().as_raw()
 }
 
-/// A workspace or cache named by the deployment configuration: where it
-/// really is. The single-volume layout makes `/workspace` a link to
-/// `$ANDROMEDA_HOME/workspace`: that link is followed (never removed) when
-/// it and its directory are root's (or the caller's); a link anyone else
-/// could have planted is left, with why. `None` when there is nothing.
-fn real_place(parent: &Path, name: &OsStr) -> Result<Option<PathBuf>, String> {
-    let dir = match rustix::fs::open(parent, dir_flags(), Mode::empty()) {
-        Ok(dir) => dir,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(e) => return Err(format!("its directory cannot be opened: {e}")),
-    };
-    let seen = match statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(seen) => seen,
-        Err(rustix::io::Errno::NOENT) => return Ok(None),
-        Err(e) => return Err(format!("cannot be inspected: {e}")),
-    };
-    let path = parent.join(name);
-    if FileType::from_raw_mode(seen.st_mode) != FileType::Symlink {
-        return Ok(Some(path));
-    }
-    let held = fstat(&dir).map_err(|e| format!("its directory cannot be inspected: {e}"))?;
-    if !trusted(seen.st_uid) || !trusted(held.st_uid) {
-        return Err(format!(
-            "a link owned by uid {} in a directory of uid {}: not followed",
-            seen.st_uid, held.st_uid
-        ));
-    }
-    match std::fs::canonicalize(&path) {
-        Ok(real) => Ok(Some(real)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("its link cannot be followed: {e}")),
-    }
+/// A place `all` empties, found once and held by descriptor: the entry
+/// `name` in the directory open as `parent`, shown as `path`.
+struct Place {
+    parent: OwnedFd,
+    name: OsString,
+    path: PathBuf,
+    keep: &'static [&'static str],
+    /// In the volume: anything but a directory there goes (a link itself,
+    /// never what it names). Outside it, it is left.
+    in_volume: bool,
 }
 
-/// Empty one target; a missing one is nothing to do.
-fn reset_target(home: &OwnedFd, home_path: &Path, target: &Target, walk: &mut Walk<'_>) {
-    let (parent, name, path) = match &target.parent {
-        Parent::Home => (None, target.name.clone(), home_path.join(&target.name)),
-        Parent::Own(dir) => {
-            let shown = dir.join(&target.name);
-            let real = match real_place(dir, &target.name) {
-                Ok(Some(real)) => real,
-                Ok(None) => return,
-                Err(why) => return walk.removal.leave(&shown, why),
-            };
-            let (Some(up), Some(name)) = (real.parent(), real.file_name()) else {
-                return walk.removal.leave(&real, "not a directory to empty");
-            };
-            let up = match rustix::fs::open(up, dir_flags(), Mode::empty()) {
-                Ok(up) => up,
-                Err(e) => return walk.removal.leave(&real, format!("cannot be opened: {e}")),
-            };
-            (Some(up), name.to_os_string(), real.clone())
-        }
+/// Where `target` is. `Ok(None)` when there is nothing; `Err` (why) when
+/// it is not followed. Never resolves a path: a configured place's link
+/// is read once ([`Target::link_to`]) and the place it may name is opened
+/// from the volume's descriptor (#342 review).
+fn place(
+    target: &Target,
+    home: &OwnedFd,
+    home_path: &Path,
+    shown_home: &Path,
+) -> Result<Option<Place>, (PathBuf, String)> {
+    let Parent::Own(dir_path) = &target.parent else {
+        let parent = home
+            .try_clone()
+            .map_err(|e| (shown_home.join(&target.name), e.to_string()))?;
+        return Ok(Some(Place {
+            parent,
+            name: target.name.clone(),
+            path: shown_home.join(&target.name),
+            keep: target.keep,
+            in_volume: true,
+        }));
     };
-    let own = parent.is_some();
-    let parent = parent.as_ref().unwrap_or(home);
-    let seen = match statat(parent, &name, AtFlags::SYMLINK_NOFOLLOW) {
+    let path = dir_path.join(&target.name);
+    let left = |why: String| (path.clone(), why);
+    let dir = match rustix::fs::open(dir_path, dir_flags(), Mode::empty()) {
+        Ok(dir) => dir,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(left(format!("its directory cannot be opened: {e}"))),
+    };
+    let seen = match statat(&dir, &target.name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(seen) => seen,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(left(format!("cannot be inspected: {e}"))),
+    };
+    match FileType::from_raw_mode(seen.st_mode) {
+        FileType::Directory => {
+            return Ok(Some(Place {
+                parent: dir,
+                name: target.name.clone(),
+                path,
+                keep: target.keep,
+                in_volume: false,
+            }));
+        }
+        FileType::Symlink => {}
+        _ => return Err(left("not a directory".to_owned())),
+    }
+    let Some(link_to) = target.link_to else {
+        return Err(left("a link: not followed".to_owned()));
+    };
+    let held = fstat(&dir).map_err(|e| left(format!("its directory cannot be inspected: {e}")))?;
+    if !trusted(seen.st_uid) || !trusted(held.st_uid) {
+        return Err(left(format!(
+            "a link owned by uid {} in a directory of uid {}: not followed",
+            seen.st_uid, held.st_uid
+        )));
+    }
+    let named = rustix::fs::readlinkat(&dir, &target.name, Vec::new())
+        .map_err(|e| left(format!("its link cannot be read: {e}")))?;
+    let expected = home_path.join(link_to);
+    if Path::new(OsStr::from_bytes(named.as_bytes())) != expected {
+        return Err(left(format!(
+            "a link to {}: only {} is followed",
+            named.to_string_lossy(),
+            expected.display()
+        )));
+    }
+    let parent = home.try_clone().map_err(|e| left(e.to_string()))?;
+    Ok(Some(Place {
+        parent,
+        name: link_to.into(),
+        path: shown_home.join(link_to),
+        keep: target.keep,
+        in_volume: false,
+    }))
+}
+
+/// Empty one place; a missing one is nothing to do.
+fn reset_place(place: &Place, walk: &mut Walk<'_>) {
+    let (parent, name, path) = (&place.parent, &place.name, &place.path);
+    let seen = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(seen) => seen,
         Err(rustix::io::Errno::NOENT) => return,
         Err(e) => {
             return walk
                 .removal
-                .leave(&path, format!("cannot be inspected: {e}"));
+                .leave(path, format!("cannot be inspected: {e}"));
         }
     };
     if FileType::from_raw_mode(seen.st_mode) != FileType::Directory {
-        if own {
-            // Resolved already: anything but a directory here is not ours.
-            return walk.removal.leave(&path, "not a directory");
+        if !place.in_volume {
+            // Found as a directory (or the link's one place): anything
+            // else there now is not ours, a link to `/etc` included.
+            return walk.removal.leave(path, "not a directory");
         }
         // In the volume: `harness` (a link to the view), a link planted
         // in place of `lisa/`, a file where a directory was. The link
         // goes, never what it points at.
-        match unlinkat(parent, &name, AtFlags::empty()) {
+        match unlinkat(parent, name, AtFlags::empty()) {
             Ok(()) => walk.removal.removed += 1,
             Err(rustix::io::Errno::NOENT) => {}
-            Err(e) => walk.removal.leave(&path, format!("cannot be removed: {e}")),
+            Err(e) => walk.removal.leave(path, format!("cannot be removed: {e}")),
         }
         return;
     }
-    match openat(parent, &name, dir_flags(), Mode::empty()) {
-        Ok(dir) => empty(&dir, &path, target.keep, walk, 0),
+    match openat(parent, name, dir_flags(), Mode::empty()) {
+        Ok(dir) => empty(&dir, path, place.keep, walk, 0),
         Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
-            walk.removal.leave(&path, "changed while it was removed");
+            walk.removal.leave(path, "changed while it was removed");
         }
-        Err(e) => walk.removal.leave(&path, format!("cannot be opened: {e}")),
+        Err(e) => walk.removal.leave(path, format!("cannot be opened: {e}")),
     }
 }
 
@@ -452,7 +518,9 @@ fn confirmed(output: Output, prompt: RescueMsg, word: &str, yes: bool) -> Result
     std::io::stdin()
         .read_line(&mut answer)
         .map_err(|e| CliError::runtime(e.to_string()))?;
-    Ok(answer.trim() == word)
+    let answer = answer.trim();
+    // `[y/N]` takes y or yes, either case; the reset's word is exact.
+    Ok(answer == word || (word == "y" && ["y", "yes"].contains(&answer.to_lowercase().as_str())))
 }
 
 /// `rescue factory-reset` in direct mode, as root under `lock`.
@@ -474,12 +542,28 @@ pub(super) fn factory_reset(
             },
         ));
     }
+    // Off Linux nothing tells a mount point (a nullfs or bind mount) from a
+    // directory, and root would empty a host's files through one.
+    #[cfg(not(target_os = "linux"))]
+    if rustix::process::geteuid().is_root() {
+        return Err(failed(output, exit::RUNTIME, RescueMsg::ResetNeedsLinux));
+    }
     let paths = lock.paths();
     let home_path = paths.home().to_path_buf();
     let home = rustix::fs::open(&home_path, dir_flags(), Mode::empty())
         .map_err(|e| perms::io_failed(output, &home_path, &e.into()))?;
-    let targets = targets(paths, keep_workspace);
-    let listed: Vec<PathBuf> = targets.iter().map(|t| shown(t, paths)).collect();
+    // Paths as mountinfo writes them.
+    let shown_home = std::fs::canonicalize(&home_path).unwrap_or_else(|_| home_path.clone());
+    let mut removal = Removal::default();
+    let mut places = Vec::new();
+    for target in &targets(paths, keep_workspace) {
+        match place(target, &home, &home_path, &shown_home) {
+            Ok(Some(place)) => places.push(place),
+            Ok(None) => {}
+            Err((path, why)) => removal.leave(&path, why),
+        }
+    }
+    let listed: Vec<&PathBuf> = places.iter().map(|p| &p.path).collect();
     for path in &listed {
         output.line(&Msg::Rescue(RescueMsg::ResetEmpties {
             path: sanitize_line(&path.display().to_string()),
@@ -521,16 +605,13 @@ pub(super) fn factory_reset(
             log: sanitize_line(&log.display().to_string()),
         }));
     }
-    let mut removal = Removal::default();
     let mounts = Mounts::load();
-    // Paths as mountinfo writes them.
-    let home_real = std::fs::canonicalize(&home_path).unwrap_or_else(|_| home_path.clone());
     let mut walk = Walk {
         mounts: &mounts,
         removal: &mut removal,
     };
-    for target in &targets {
-        reset_target(&home, &home_real, target, &mut walk);
+    for place in &places {
+        reset_place(place, &mut walk);
     }
     for (path, why) in &removal.left {
         output.line(&Msg::Rescue(RescueMsg::ResetLeft {
@@ -601,4 +682,58 @@ pub(super) fn online(context: &super::Context, level: Level) -> Result<(), CliEr
     output.line(&Msg::Rescue(RescueMsg::ResetHarnessDone {
         generation: made,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    use rustix::fs::Mode;
+
+    use super::{Mounts, Removal, Walk, dir_flags, empty, judged};
+
+    /// The kernel's word first, then mountinfo; neither is "cannot tell",
+    /// never "not a mount" (ADR 0007).
+    #[test]
+    fn a_mount_point_is_known_or_unknown_never_guessed() {
+        let point = Path::new("/workspace/code");
+        let listed: HashSet<PathBuf> = [point.to_path_buf()].into();
+        let none = HashSet::new();
+        assert_eq!(judged(Some(false), Some(&listed), point), Some(false));
+        assert_eq!(judged(Some(true), Some(&none), point), Some(true));
+        assert_eq!(judged(None, Some(&listed), point), Some(true));
+        assert_eq!(judged(None, Some(&none), point), Some(false));
+        assert_eq!(judged(None, None, point), None);
+    }
+
+    /// Where nothing can tell, a directory is left with why, unentered;
+    /// files beside it still go.
+    #[test]
+    fn a_directory_nothing_can_place_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("code")).unwrap();
+        std::fs::write(dir.path().join("code/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(dir.path().join("notes"), "x\n").unwrap();
+        let opened = rustix::fs::open(dir.path(), dir_flags(), Mode::empty()).unwrap();
+        let mounts = Mounts {
+            listed: None,
+            unknown: true,
+        };
+        let mut removal = Removal::default();
+        let mut walk = Walk {
+            mounts: &mounts,
+            removal: &mut removal,
+        };
+        empty(&opened, dir.path(), &[], &mut walk, 0);
+        assert_eq!(removal.removed, 1);
+        assert_eq!(
+            removal.left,
+            [(
+                dir.path().join("code"),
+                "cannot tell whether it is a mount point".to_owned()
+            )]
+        );
+        assert!(dir.path().join("code/main.rs").exists());
+    }
 }

@@ -461,6 +461,19 @@ fn andromedad(
     socket: &Path,
     health: &'static str,
 ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    andromedad_posting(
+        socket,
+        health,
+        (200, r#"{"service":"web","state":"starting"}"#),
+    )
+}
+
+/// The same, a POST answered with `post`'s status and body.
+fn andromedad_posting(
+    socket: &Path,
+    health: &'static str,
+    post: (u16, &'static str),
+) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
     let listener = UnixListener::bind(socket).unwrap();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let log = std::sync::Arc::clone(&seen);
@@ -488,15 +501,15 @@ fn andromedad(
                 first.trim(),
                 String::from_utf8_lossy(&sent)
             ));
-            let body = if first.starts_with("POST") {
-                r#"{"service":"web","state":"starting"}"#
+            let (status, body) = if first.starts_with("POST") {
+                post
             } else {
-                health
+                (200, health)
             };
             let mut stream = stream;
             let _ = write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nX-Andromeda-API-Version: 2\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                "HTTP/1.1 {status} X\r\nX-Andromeda-API-Version: 2\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
         }
@@ -1245,6 +1258,18 @@ fn factory_reset_empties_the_real_workspace_behind_its_link() {
             .is_symlink(),
         "the link stays"
     );
+    // The audit names the place emptied, not the link (#342 re-review).
+    let records = v.records();
+    let deleted = records.last().unwrap()["data"]["args"]["delete"].clone();
+    let real_shown = fs::canonicalize(v.paths.home()).unwrap().join("workspace");
+    assert!(
+        deleted
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d == &serde_json::json!(real_shown.display().to_string())),
+        "{deleted}"
+    );
 }
 
 /// What it cannot trust it leaves, and says so with exit 1; the rest goes
@@ -1338,5 +1363,158 @@ fn factory_reset_leaves_a_bind_mount_alone() {
     assert_eq!(
         fs::read_to_string(host.join("main.rs")).unwrap(),
         "fn main() {}\n"
+    );
+}
+
+/// The workspace's link is read once and followed only to
+/// `$ANDROMEDA_HOME/workspace`, which is then opened from the volume
+/// without following a link (#342 re-review): `$ANDROMEDA_HOME` is the
+/// kernel account's, so it could put a link to `/etc` there. A link
+/// elsewhere, or a swapped `$ANDROMEDA_HOME/workspace`, is left with why
+/// (exit 1); what they name stays, and the rest of the volume is still
+/// emptied, `kernel/` last.
+#[test]
+fn factory_reset_follows_the_workspace_link_only_to_its_place() {
+    for swapped in [false, true] {
+        let v = volume();
+        lived_in(&v);
+        let outside = v.dir.path().join("etc");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("passwd"), "root:x:0:0\n").unwrap();
+        let link = v.dir.path().join("workspace");
+        fs::remove_dir_all(&link).unwrap();
+        let real = v.paths.home().join("workspace");
+        if swapped {
+            // The right link, but its place is now a link to /etc.
+            std::os::unix::fs::symlink(&outside, &real).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+        }
+        v.kernel_owned();
+        let output = v.rescue(&["--yes", "factory-reset", "--level", "all"], true);
+        let stdout = text(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{stdout}{}",
+            text(&output.stderr)
+        );
+        let why = if swapped { "not a directory" } else { "only " };
+        assert!(stdout.contains(why), "{stdout}");
+        assert_eq!(
+            fs::read_to_string(outside.join("passwd")).unwrap(),
+            "root:x:0:0\n",
+            "swapped: {swapped}"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let home = v.paths.home();
+        assert_eq!(names(&home.join("kernel")), [".lock", "audit"]);
+        assert_eq!(names(&home.join("lisa")), Vec::<String>::new());
+    }
+}
+
+/// The workspace's link to the right place, but owned by the kernel
+/// account: not followed, left with why, the workspace untouched. Root
+/// only (the link is handed to `nobody`).
+#[test]
+fn factory_reset_leaves_a_link_it_cannot_trust() {
+    if !needs_root() {
+        return;
+    }
+    let v = volume();
+    lived_in(&v);
+    let link = v.dir.path().join("workspace");
+    fs::remove_dir_all(&link).unwrap();
+    let real = v.paths.home().join("workspace");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("main.rs"), "fn main() {}\n").unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    v.kernel_owned();
+    std::os::unix::fs::lchown(&link, Some(KERNEL.0), Some(KERNEL.1)).unwrap();
+    let output = v.rescue(&["--yes", "factory-reset", "--level", "all"], false);
+    let stdout = text(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{stdout}{}",
+        text(&output.stderr)
+    );
+    assert!(stdout.contains("a link owned by uid 65534"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(real.join("main.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+}
+
+/// With the audit log refusing, `--without-audit` resets anyway; the
+/// record goes to `logs/rescue.log`, which the reset keeps (with what was
+/// there before).
+#[test]
+fn factory_reset_without_audit_keeps_its_record() {
+    let v = volume();
+    lived_in(&v);
+    let (_, active) = list_segments(&v.paths.audit_dir()).unwrap().pop().unwrap();
+    fs::set_permissions(&active, fs::Permissions::from_mode(0o400)).unwrap();
+    let output = v.rescue(
+        &[
+            "--yes",
+            "factory-reset",
+            "--level",
+            "all",
+            "--without-audit",
+        ],
+        true,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("Not audited"));
+    let logs = v.paths.logs_dir();
+    assert_eq!(names(&logs), ["rescue.log"]);
+    let log = fs::read_to_string(logs.join("rescue.log")).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    let line: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(line["data"]["action"], "factory_reset");
+    assert_eq!(line["data"]["args"]["without_audit"], true);
+    assert_eq!(names(&v.paths.home().join("kernel")), [".lock", "audit"]);
+}
+
+/// Online, an andromedad without `POST /v2/generations/rollback` (404)
+/// changes nothing and says so: exit 7.
+#[test]
+fn factory_reset_harness_online_needs_the_rollback_route() {
+    let v = volume();
+    lived_in(&v);
+    let socket = v.dir.path().join("andromedad.sock");
+    let seen = andromedad_posting(
+        &socket,
+        r#"{"status":"ok","stopped":{"active":false}}"#,
+        (
+            404,
+            r#"{"error":{"code":"not_found","message":"no such route"}}"#,
+        ),
+    );
+    let output = rescue_on(
+        &socket,
+        &v.config,
+        &["--yes", "factory-reset", "--level", "harness"],
+        true,
+    );
+    assert_eq!(output.status.code(), Some(7), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("does not serve POST /v2/generations/rollback"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("POST /v2/generations/rollback"))
     );
 }
