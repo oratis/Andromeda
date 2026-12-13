@@ -349,7 +349,8 @@ $ANDROMEDA_HOME/
   - **`source`**：只来自出厂层的项为 `factory`；其余取 `since_generation` 那一代的来源。
 - **接线（Track A，T04）**：
   - 启动第 8 步打开存储后调用 `ensure_active(&store, &Layout::of(&paths), now)`，错误映射到启动失败码。
-  - `GET /v2/harness` 已在 andromedad 的端点表里，处理函数返回 `harness_view(&store, &layout)`（不依赖 axum）。
+  - `GET /v2/harness` 已挂上（T04 §4.3 第 12 步，[`harness_route.rs`](../../../crates/andromeda-daemon/src/harness_route.rs)）：处理函数在阻塞线程上调用 `harness_view(&store, &layout)` 并原样序列化，
+    读不出答 503 `storage_unavailable`（`details.reason` 为 `harness_view`）。主体按 00 §4.3（tool 以外都可以）；`viewer` 还没有脱敏器，中间件答 403（T04-13，v0.3）。
   - 线上格式见 [`tests/golden/harness_view.json`](../../../crates/andromeda-harness/tests/golden/harness_view.json)。
 
 **实现（T08-15）**：`GenerationStore::prune`（[`store/prune.rs`](../../../crates/andromeda-harness/src/store/prune.rs)），测试在 [`tests/prune.rs`](../../../crates/andromeda-harness/tests/prune.rs)。
@@ -421,8 +422,16 @@ $ANDROMEDA_HOME/
 }
 ```
 
-**摘要**：对 `{base_generation, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 取 sha256。
+**摘要**：对 `{base_generation, proposer, operations, classification}` 的规范化 JSON（键排序、无空白）取 sha256；`operations` 按提案的顺序（域与路径排序），
+put 取 `{op,domain,path,mode,sha256}`，delete 只取 `{op,domain,path}`；标题、理由、会话与大小不在内。
 待确认事项绑定的就是它；人批准的是这个摘要对应的内容，之后内容变一个字节摘要就不同。
+唯一的实现是 `andromeda_harness::change::change_digest`（`Proposal::content_digest` 调用它）；客户端拿到上面的变更记录（或变更事项的 `details`）时，
+读成 `andromeda_harness::change::DigestInput`（其余字段忽略）再调 `.digest()`，就得到与内核相同的摘要，可在批准前核对（发布第 35 项，Track C 的 `approvals approve`）。
+记录里摘要需要的字段都已给出：每个 put（文本文件也一样）的 `mode` 与 `sha256`、`proposer`、与 `ChangeClassification` 的 serde 形式相同的 `classification`。
+规范化 JSON 的写法：对象的键按字节序排序，没有空白；字符串按 UTF-8 写出，非 ASCII 字符不转义，控制字符与 `"`、`\` 按 serde_json 转义（`\n`、`\u001f` 这类小写十六进制）；
+集合字段（`kinds`、`adds_egress` 等）按记录里给出的顺序，读成类型后的顺序与内核写出的相同。
+测试向量（另行计算）在 [`tests/golden/change_digest.json`](../../../crates/andromeda-harness/tests/golden/change_digest.json)，
+守护进程侧的 `the_digest_is_computed_from_what_is_served` 从 `GET /v2/changes/{id}` 与事项详情算出同一摘要。
 
 **现状（T08-7 第二部分 a）**：生产中挂上了，经端点表（[`change_routes.rs`](../../../crates/andromeda-daemon/src/change_routes.rs)，测试在 [`tests/change_routes.rs`](../../../crates/andromeda-daemon/tests/change_routes.rs)）。
 请求体超过 `[limits] change_body_bytes`（8 MiB）时在中间件里 400（`body_too_large`）；其余限制是 T08-5 `propose` 的，按 00 §4.4 回答：路径、模式、数量、大小、标题与理由的长度、重复路径为 422 `invalid_change`（`details.reason` 给出 T08 的码，如 `path_invalid`），
@@ -587,7 +596,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   - **方向**：Ring 1 的变更先记为 `loosen`，其余为 `neutral`。T02 规定无法证明没有变宽的按放宽处理；在 V12（T08-6）用 T02 的比较器给出真正的方向之前，删除规则文件或回滚到一次收紧之前，都不会以 `neutral` 不问人就放行。V12 会替换这个值。
   - 其余字段（新增出网、密钥引用、软件包）由 T08-6 的 V8–V12 补全。
   - 最后用 T01-10 的 `ChangeClassification::validate` 核对。
-- **摘要**：对 `{base_generation, proposer, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 取 sha256。T08-6 改动归类后调用 `seal()` 重新计算。标题与理由不在摘要里。应用时（T08-8）重新计算并与批准所绑定的摘要比较。
+- **摘要**：对 `{base_generation, proposer, operations:[{op,domain,path,mode,sha256}], classification}` 的规范化 JSON 取 sha256，delete 只取 `{op,domain,path}`（`change_digest`，§4.5）。T08-6 改动归类后调用 `seal()` 重新计算。标题与理由不在摘要里。应用时（T08-8）重新计算并与批准所绑定的摘要比较。
 - **暂存的内容**：提出时就存进对象库。等待批准超过清理宽限期的变更，由 T08-7 把仍有效的变更的摘要作为根传给 `prune`（§4.10 的 T08-15），否则内容会在批准前被回收。待定变更的数量上限（§4.12，64 个）同样由 T08-7 执行。
 - **线上格式**：请求与提案见 [`tests/golden/change_request.json`](../../../crates/andromeda-harness/tests/golden/change_request.json) 与 [`tests/golden/proposal.json`](../../../crates/andromeda-harness/tests/golden/proposal.json)；每一层（包括每个操作内部）都拒绝未知字段。
 - **`rollback_to`**：对两代覆盖涉及的每个路径，比较当前代际与目标代际的生效内容。生效内容取覆盖，否则取出厂层的文件；LISA 域没有出厂内容。两者不同就生成一个 put（目标的内容，出厂文件的权限归一为 0644 或 0755）或一个 delete。生成的操作照常归类，所以放宽照样要确认。没有可改的内容时拒绝。出厂层里读不出的文件或符号链接是错误，不当作"不存在"去生成删除。
@@ -824,6 +833,8 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 | `harness.d/` 内的物化文件被改 | 立即重新物化 | `drift.reverted` |
 
 收编产生的代际不重启任何进程，也不跑验证。
+**什么时候不收编**（`drift::adoption_held`，T04 §4.6）：验证失败的代际在生效时（不论来源，`current_unverified`，#385；验证失败的出厂层更新不回滚、等人处理），以及生效的代际还没在启动时验证时
+（`verify_pending`，发布项 17：T04 第 13 步的 P4 早于第 8 步启动时的验证，收编出的漂移代际会让它不再验证）。“生效的代际”是当前代际，或在它上面只有漂移收编时的下面那一代。技能正文留着，下一次扫描再看；验证记下结果后恢复收编。
 
 **待复核标记**：代际元数据里的 `tainted` 为真时，该代际进入 console 的复核列表，并在 `gen list` 里带标记。
 两种情况会置真：经管线生效、但提出它的会话带污点的无可执行内容变更；以及收编发生时存在任何带污点的 harness 会话
@@ -1019,6 +1030,7 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 ```
 
 `component` 的取值与 [目标架构 §4.2](../02-target-architecture.md) 的映射表一致。出厂层的条目 `source` 为 `factory`。
+**现状**：andromedad 已挂上这一行，原样返回 `harness_view` 的结果；`viewer` 暂答 403（还没有脱敏器，T04-13）。其余 `/v2/generations*` 读接口仍是 404。
 
 ### 4.12 失败路径
 
