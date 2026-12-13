@@ -299,6 +299,7 @@ usage = { input_tokens = 180, output_tokens = 9 }
 **施加约束**：容器以 `--cpus 2 --memory 6g --memory-swap 6g`（无 swap）运行，由 cgroup v2 强制；VM 以 `-smp 2 -m 6144`。
 runner 本身的规格（托管 Linux runner 一般为 4 vCPU、16 GiB，**待核实**）高于约束，测量互不干扰。镜像的 `HEALTHCHECK`
 在测量时关闭（`--no-healthcheck`），与 Kubernetes 的部署方式一致；另跑一次带健康检查的只记录不判定。
+T03 的写者基准在托管 runner 上随共用宿主的磁盘波动，按每个架构 5 次运行的中位数判（T03 §4.12）；专用或自托管 runner 是一个选项，但要用户自己搭，不是 v0.2.0 的依赖。
 
 **测量从宿主侧进行**：在容器里 `docker exec` 一个采样器会把采样本身算进容器的 cgroup，扰动空闲 CPU。
 `andromeda-testtools footprint-sample`（以 sudo 在 runner 上运行）读取：
