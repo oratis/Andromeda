@@ -987,6 +987,101 @@ fn stale_approvals_are_followed_at_most_twice() {
     assert_eq!(authorizations, 4);
 }
 
+fn ask_saying(code: &str, message: &str) -> Value {
+    json!({"effect": "ask", "risk": "auto", "reasons": [{"code": code, "message": message}], "approval": APPROVAL, "constraints": null, "audit_seq": 3})
+}
+
+/// The daemon's marker (#309): this approval went stale only because
+/// another approval in the session changed its grants.
+fn grants_changed() -> Value {
+    ask_saying(
+        "approval_stale",
+        andromeda_runtime::sessions::GRANTS_CHANGED,
+    )
+}
+
+fn authorizations(server: &Server) -> usize {
+    server
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(line, _)| line.ends_with("/authorize"))
+        .count()
+}
+
+fn approved(mut script: Script) -> Script {
+    script.approvals = Arc::new(Mutex::new(vec![Some(
+        json!({"approval": {"state": "approved"}}),
+    )]));
+    script
+}
+
+/// #309, F04 §4.1: re-stages that only another approval's grants caused do
+/// not use up the two `approval_stale` re-stages; two session-scope
+/// approvals answered while this call waits leave both for other causes.
+#[test]
+fn grant_restages_do_not_use_up_the_stale_restages() {
+    let server = serve(approved(script(vec![
+        ask("needs_confirmation"),
+        grants_changed(),
+        grants_changed(),
+        ask("approval_stale"),
+        ask("approval_stale"),
+        allow(),
+    ])));
+    let output = run(&server.path, &["pre"], &BASH);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(authorizations(&server), 6);
+}
+
+/// They are bounded on their own: a session that keeps re-issuing its
+/// grants cannot hold the call forever.
+#[test]
+fn grant_restages_are_bounded() {
+    let mut decisions = vec![ask("needs_confirmation")];
+    decisions.extend((0..9).map(|_| grants_changed()));
+    decisions.push(allow());
+    let server = serve(approved(script(decisions)));
+    let output = run(&server.path, &["pre"], &BASH);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("kept changing its grants"),
+        "{}",
+        stderr(&output)
+    );
+    // The first ask, eight grant re-stages followed, the ninth refused.
+    assert_eq!(authorizations(&server), 10);
+}
+
+/// Only the exact marker is exempt: a stale reason that merely resembles
+/// it, or a marker on another code, counts as usual.
+#[test]
+fn only_the_exact_marker_is_exempt() {
+    let near = format!("{}.", andromeda_runtime::sessions::GRANTS_CHANGED);
+    let server = serve(approved(script(vec![
+        ask("needs_confirmation"),
+        ask_saying("approval_stale", &near),
+        ask_saying("approval_stale", &near),
+        ask_saying("approval_stale", &near),
+        allow(),
+    ])));
+    let output = run(&server.path, &["pre"], &BASH);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(authorizations(&server), 4);
+    let server = serve(approved(script(vec![
+        ask("needs_confirmation"),
+        ask_saying(
+            "needs_confirmation",
+            andromeda_runtime::sessions::GRANTS_CHANGED,
+        ),
+        allow(),
+    ])));
+    let output = run(&server.path, &["pre"], &BASH);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert_eq!(authorizations(&server), 2);
+}
+
 /// Reads one whole HTTP request: the header block, then `Content-Length`
 /// bytes of body. A single `read` can return the headers before the body
 /// arrives on a loaded runner, which made the restarting server parse an
