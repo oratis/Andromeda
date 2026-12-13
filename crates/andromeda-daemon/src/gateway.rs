@@ -513,45 +513,228 @@ pub fn generation_budgets(paths: &Paths) -> Result<Budgets, String> {
     })
 }
 
-/// `kernel/secrets/lisa_web_token`, created on first use (T11 §4.2.3).
-///
-/// # Errors
-/// The file cannot be read or written ([`LisaEnvError::io`]), or does not
-/// hold a token ([`LisaEnvError::Broken`]): it is never replaced, so a
-/// damaged one refuses LISA's start until removed.
-pub fn web_token(path: &Path) -> Result<String, LisaEnvError> {
-    let shown = path.display();
-    let mut file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let seed = crate::boot::random_seed();
-            let token = hex(&seed);
-            write_new(path, format!("{token}\n").as_bytes())
-                .map_err(|e| LisaEnvError::io(&e, format!("cannot create {shown}: {e}")))?;
-            return Ok(token);
+/// The secret values the kernel keeps outside the T05 store, which the
+/// session service's scan (T03 §4.13) looks for too: LISA's web token (T05
+/// §9 item 8). Registered when step 10 loads it and when it is created.
+/// `Debug` shows the names only.
+#[derive(Default)]
+pub struct KernelValues(std::sync::RwLock<BTreeMap<&'static str, zeroize::Zeroizing<Vec<u8>>>>);
+
+impl std::fmt::Debug for KernelValues {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let values = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f.debug_tuple("KernelValues")
+            .field(&values.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl KernelValues {
+    /// `name`'s value is now `value` (a new one replaces the old).
+    pub fn register(&self, name: &'static str, value: &[u8]) {
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name, zeroize::Zeroizing::new(value.to_vec()));
+    }
+
+    /// The names whose value appears in `haystack`, as T05's scan finds
+    /// stored ones (`appears_in`).
+    #[must_use]
+    pub fn names_in(&self, haystack: &[u8]) -> Vec<String> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, value)| andromeda_gateway::secrets::appears_in(haystack, value))
+            .map(|(name, _)| (*name).to_owned())
+            .collect()
+    }
+}
+
+/// Why `lisa_web_token` was refused: an I/O error, or a file that is not
+/// the kernel's (`io` empty).
+struct WebTokenFault {
+    why: String,
+    io: Option<std::io::Error>,
+    /// What the operator does about it (F07 §3.5's `fix`).
+    fix: &'static str,
+}
+
+/// Owner or mode: what `rescue fix-perms` puts right.
+const FIX_PERMS: &str = "sudo andromeda rescue fix-perms";
+/// Anything else about the file: it is made anew when missing.
+const FIX_REMOVE: &str = "remove kernel/secrets/lisa_web_token; a new one is created at LISA's \
+                          next start";
+
+impl WebTokenFault {
+    fn mismatch(why: String, fix: &'static str) -> Self {
+        Self { why, io: None, fix }
+    }
+
+    fn io(what: &str, error: std::io::Error) -> Self {
+        Self {
+            why: format!("{what}: {error}"),
+            io: Some(error),
+            fix: FIX_PERMS,
         }
-        Err(e) => return Err(LisaEnvError::io(&e, format!("cannot read {shown}: {e}"))),
+    }
+
+    fn for_start(self) -> LisaEnvError {
+        match &self.io {
+            Some(error) => LisaEnvError::io(error, self.why),
+            None => LisaEnvError::Broken(self.why),
+        }
+    }
+}
+
+/// `kernel/secrets/lisa_web_token`, read as only the kernel's own file is
+/// (T05 §9 item 8, the coordinator's conditions): its directory opened
+/// without following a link, the kernel account's and 0700 or stricter;
+/// the file opened in it without following a link, a regular file, the
+/// kernel account's, 0600 or stricter, with no other name, holding 64
+/// lowercase hex characters and a newline. `None` when there is none.
+fn read_web_token(path: &Path) -> Result<Option<zeroize::Zeroizing<String>>, WebTokenFault> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    let shown = path.display();
+    let dir_path = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .ok_or_else(|| WebTokenFault::mismatch(format!("{shown} names no file"), FIX_REMOVE))?;
+    let euid = rustix::process::geteuid().as_raw();
+    #[allow(
+        clippy::useless_conversion,
+        reason = "st_mode's width differs by platform"
+    )]
+    let mode_of = |st: &rustix::fs::Stat| u32::from(st.st_mode) & 0o7777;
+    let dir = rustix::fs::open(
+        dir_path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| WebTokenFault::io(&format!("cannot open {}", dir_path.display()), e.into()))?;
+    let held = rustix::fs::fstat(&dir).map_err(|e| {
+        WebTokenFault::io(&format!("cannot inspect {}", dir_path.display()), e.into())
+    })?;
+    if held.st_uid != euid || mode_of(&held) & 0o077 != 0 {
+        return Err(WebTokenFault::mismatch(
+            format!(
+                "{} must be the kernel account's (uid {euid}) and 0700, is uid {} mode {:04o}",
+                dir_path.display(),
+                held.st_uid,
+                mode_of(&held)
+            ),
+            FIX_PERMS,
+        ));
+    }
+    let fd = match rustix::fs::openat(
+        &dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(WebTokenFault::mismatch(
+                format!("{shown} is a symbolic link"),
+                FIX_REMOVE,
+            ));
+        }
+        Err(e) => return Err(WebTokenFault::io(&format!("cannot open {shown}"), e.into())),
     };
-    let mut text = String::new();
-    file.by_ref()
+    let st = rustix::fs::fstat(&fd)
+        .map_err(|e| WebTokenFault::io(&format!("cannot inspect {shown}"), e.into()))?;
+    let problem = if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        Some(("is not a regular file".to_owned(), FIX_REMOVE))
+    } else if st.st_uid != euid {
+        Some((
+            format!(
+                "is owned by uid {}, not the kernel account (uid {euid})",
+                st.st_uid
+            ),
+            FIX_PERMS,
+        ))
+    } else if mode_of(&st) & !0o600 != 0 {
+        Some((
+            format!("is mode {:04o}, must be 0600", mode_of(&st)),
+            FIX_PERMS,
+        ))
+    } else if st.st_nlink != 1 {
+        Some((
+            "has other names (hard links)".to_owned(),
+            "remove kernel/secrets/lisa_web_token and every other name it has (`find <volume> \
+             -samefile kernel/secrets/lisa_web_token`); a new one is created at LISA's next start",
+        ))
+    } else {
+        None
+    };
+    if let Some((problem, fix)) = problem {
+        return Err(WebTokenFault::mismatch(format!("{shown} {problem}"), fix));
+    }
+    let mut text = zeroize::Zeroizing::new(String::new());
+    std::fs::File::from(fd)
         .take(128)
         .read_to_string(&mut text)
-        .map_err(|e| LisaEnvError::io(&e, format!("cannot read {shown}: {e}")))?;
+        .map_err(|e| WebTokenFault::io(&format!("cannot read {shown}"), e))?;
     let token = text.strip_suffix('\n').unwrap_or(&text);
     if token.len() == 64
         && token
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
-        Ok(token.to_owned())
+        Ok(Some(zeroize::Zeroizing::new(token.to_owned())))
     } else {
-        Err(LisaEnvError::Broken(format!(
-            "{shown} is not 64 lowercase hex characters; remove it and a new one is created"
-        )))
+        Err(WebTokenFault::mismatch(
+            format!(
+                "{shown} is not 64 lowercase hex characters; remove it and a new one is created"
+            ),
+            FIX_REMOVE,
+        ))
+    }
+}
+
+/// `kernel/secrets/lisa_web_token` for a start of `lisa` (T11 §4.2.3):
+/// read as [`read_web_token`] checks it, created on first use (or after it
+/// was removed), and registered with the session scan either way.
+///
+/// # Errors
+/// An I/O error ([`LisaEnvError::io`]), or a file that is not the kernel's
+/// or does not hold a token ([`LisaEnvError::Broken`]): it is never
+/// replaced, so a damaged one refuses LISA's start until removed.
+pub fn web_token(path: &Path, values: &KernelValues) -> Result<String, LisaEnvError> {
+    let token = if let Some(token) = read_web_token(path).map_err(WebTokenFault::for_start)? {
+        token.to_string()
+    } else {
+        let token = hex(&crate::boot::random_seed());
+        write_new(path, format!("{token}\n").as_bytes())
+            .map_err(|e| LisaEnvError::io(&e, format!("cannot create {}: {e}", path.display())))?;
+        token
+    };
+    values.register(WEB_TOKEN_FILE, token.as_bytes());
+    Ok(token)
+}
+
+/// Step 10: an existing `lisa_web_token` is loaded and registered with the
+/// session scan before any session is created; one that is not the
+/// kernel's (owner, mode, a link, another name, its content, its
+/// directory) refuses the start in F07 §3.5's shape.
+fn load_web_token(path: &Path, values: &KernelValues) -> Result<(), StartupFailure> {
+    match read_web_token(path) {
+        Ok(Some(token)) => {
+            values.register(WEB_TOKEN_FILE, token.as_bytes());
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(fault) => Err(StartupFailure::new(
+            Step::Gateway,
+            "secrets_unavailable",
+            fault.why,
+            fault.fix,
+        )),
     }
 }
 
@@ -664,6 +847,8 @@ pub struct LisaTokens {
     /// The LISA token the last [`LisaEnvSource::for_next_start`] issued,
     /// until [`LisaEnvSource::revoke`].
     last: std::sync::Mutex<Option<Uuid>>,
+    /// Where the web token is registered for the session scan.
+    values: Arc<KernelValues>,
 }
 
 impl LisaTokens {
@@ -714,9 +899,10 @@ impl LisaEnvSource for LisaTokens {
             }
             let tokens = Arc::clone(&self.tokens);
             let path = self.web_token.clone();
+            let values = Arc::clone(&self.values);
             let uid = self.harness_uid;
             let (web_token, token) = tokio::task::spawn_blocking(move || {
-                let web_token = web_token(&path)?;
+                let web_token = web_token(&path, &values)?;
                 tokens.revoke_label(TokenLabel::Lisa).map_err(|e| {
                     LisaEnvError::secret(&e, "cannot revoke LISA's previous gateway token")
                 })?;
@@ -929,6 +1115,8 @@ pub struct ModelGateway {
     /// every proxied connection is refused (407).
     pub egress_credentials: Arc<CredentialTable>,
     pub lisa: Arc<LisaTokens>,
+    /// The secrets kept outside the T05 store, for the session scan.
+    pub kernel_values: Arc<KernelValues>,
     audit: Arc<AuditPipe>,
     listener: Option<TcpListener>,
 }
@@ -1047,17 +1235,21 @@ impl ModelGateway {
             })
             .await;
         }
+        let web_token = step.paths.secrets_dir().join(WEB_TOKEN_FILE);
+        let kernel_values = Arc::new(KernelValues::default());
+        load_web_token(&web_token, &kernel_values)?;
         let lisa = Arc::new(LisaTokens {
             tokens: Arc::clone(&tokens),
             models: Arc::clone(step.models),
             deploy,
             harness_uid: step.harness_uid,
-            web_token: step.paths.secrets_dir().join(WEB_TOKEN_FILE),
+            web_token,
             stopped: Arc::clone(step.stopped),
             metering: Arc::clone(&metering),
             runs: std::sync::Mutex::new(BTreeMap::new()),
             turn: tokio::sync::Mutex::new(()),
             last: std::sync::Mutex::new(None),
+            values: Arc::clone(&kernel_values),
         });
         Ok(Self {
             gateway,
@@ -1066,6 +1258,7 @@ impl ModelGateway {
             metering,
             egress_credentials,
             lisa,
+            kernel_values,
             audit,
             listener: Some(listener),
         })

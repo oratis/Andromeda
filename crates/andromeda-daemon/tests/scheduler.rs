@@ -6,7 +6,8 @@ mod support;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
-use std::sync::atomic::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +19,8 @@ use andromeda_daemon::scheduler::{
     Clock, LastRun, Loaded, Outcome, Runner, Scheduler, State, SystemClock, jitter, load,
     load_state, save_state, state_path, wall_seconds,
 };
+use andromeda_daemon::start::LisaPreflight;
+use andromeda_daemon::stop::{HookFuture, StopHooks};
 use andromeda_daemon::supervisor::{
     BasicRequests, BoxFut, ExitInfo, Launch, ServiceEvent, ServiceProcess,
 };
@@ -230,12 +233,24 @@ enum Script {
     Fail(&'static str),
     /// The helper cannot be reached.
     Unreachable,
+    /// The spawn never answers.
+    Stuck,
+}
+
+fn exited(code: Option<i32>, signal: Option<&str>) -> ServiceEvent {
+    ServiceEvent::Exited(ExitInfo {
+        code,
+        signal: signal.map(str::to_owned),
+        oom_kill: false,
+    })
 }
 
 struct Helper {
     script: Script,
     spawns: Mutex<Vec<SpawnRequest>>,
     signals: Arc<Mutex<Vec<Signal>>>,
+    /// The processes running (`Hang`), for [`Helper::kill_all`].
+    live: Arc<Mutex<Vec<mpsc::Sender<ServiceEvent>>>>,
 }
 
 impl Helper {
@@ -244,11 +259,22 @@ impl Helper {
             script,
             spawns: Mutex::new(Vec::new()),
             signals: Arc::new(Mutex::new(Vec::new())),
+            live: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
     fn spawned(&self) -> Vec<SpawnRequest> {
         self.spawns.lock().unwrap().clone()
+    }
+
+    /// `kill_all{harness}`: every process running is killed (the helper
+    /// reports each exit by `KILL`); how many.
+    async fn kill_all(&self) -> u64 {
+        let live: Vec<_> = std::mem::take(&mut *self.live.lock().unwrap());
+        for process in &live {
+            let _ = process.send(exited(None, Some("KILL"))).await;
+        }
+        live.len() as u64
     }
 }
 
@@ -257,20 +283,19 @@ impl Launch for Helper {
         self.spawns.lock().unwrap().push(request);
         let script = self.script;
         let seen = Arc::clone(&self.signals);
+        let live = Arc::clone(&self.live);
         Box::pin(async move {
-            if matches!(script, Script::Unreachable) {
-                return Err("connection refused".into());
+            match script {
+                Script::Unreachable => return Err("connection refused".into()),
+                Script::Stuck => return std::future::pending().await,
+                _ => {}
             }
             let (tx, rx) = mpsc::channel(16);
+            if matches!(script, Script::Hang) {
+                live.lock().unwrap().push(tx.clone());
+            }
             let (signals, mut signal_rx) = mpsc::channel(4);
             tokio::spawn(async move {
-                let exited = |code, signal: Option<&str>| {
-                    ServiceEvent::Exited(ExitInfo {
-                        code,
-                        signal: signal.map(str::to_owned),
-                        oom_kill: false,
-                    })
-                };
                 match script {
                     Script::Exit(code) => {
                         let _ = tx.send(ServiceEvent::Started { pid: Some(9) }).await;
@@ -300,7 +325,7 @@ impl Launch for Helper {
                     Script::Fail(why) => {
                         let _ = tx.send(ServiceEvent::Failed(why.into())).await;
                     }
-                    Script::Unreachable => {}
+                    Script::Unreachable | Script::Stuck => {}
                 }
                 // Keep the channel open as a helper would.
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -346,18 +371,44 @@ impl Clock for TestClock {
     }
 }
 
+/// T11 §4.2.4's P1, passing (no LISA is installed here) or failing.
+struct Preflight(Option<&'static str>);
+
+impl LisaPreflight for Preflight {
+    fn check(&self, _paths: &Paths) -> BoxFut<'_, Result<(), String>> {
+        let out = self.0.map_or(Ok(()), |why| Err(why.to_owned()));
+        Box::pin(async move { out })
+    }
+}
+
 fn runner(
     kernel: &Booted,
     runs: &Arc<Runs>,
     helper: &Arc<Helper>,
     clock: Arc<dyn Clock>,
 ) -> Runner {
+    runner_with(
+        kernel,
+        Arc::clone(runs) as Arc<dyn RunEnvSource>,
+        Arc::clone(helper) as Arc<dyn Launch>,
+        clock,
+    )
+}
+
+fn runner_with(
+    kernel: &Booted,
+    runs: Arc<dyn RunEnvSource>,
+    launch: Arc<dyn Launch>,
+    clock: Arc<dyn Clock>,
+) -> Runner {
     Runner {
         paths: kernel.paths.clone(),
         sessions: kernel.session_service.clone().unwrap(),
-        runs: Arc::clone(runs) as Arc<dyn RunEnvSource>,
-        launch: Arc::clone(helper) as Arc<dyn Launch>,
+        runs,
+        launch,
         stopped: Arc::clone(&kernel.stopped),
+        safe_mode: kernel.safe_mode.clone(),
+        preflight: Arc::new(Preflight(None)),
         basic: BasicRequests {
             path: "/usr/bin:/bin".into(),
             network: NetworkNeed::GatewayOnly,
@@ -652,7 +703,7 @@ async fn the_scheduler_runs_on_time_skips_and_never_makes_up() {
     .await;
     assert_eq!(helper.spawned().len(), 1, "missed runs are not made up");
 
-    scheduler.stop().await;
+    scheduler.stop(Duration::from_secs(5)).await;
     let killed = last(&scheduler).unwrap();
     assert_eq!(killed.outcome, Outcome::Killed, "{killed:?}");
     assert_eq!(killed.due, t("2026-12-06T12:01:00Z"));
@@ -742,9 +793,14 @@ async fn a_due_time_runs_once_and_never_during_a_stop() {
         last(&scheduler).due == t("2026-12-06T12:03:00Z")
     })
     .await;
-    assert_eq!(last(&scheduler).outcome, Outcome::Ran);
+    assert_eq!(
+        last(&scheduler).outcome,
+        Outcome::Ran,
+        "{:?}",
+        last(&scheduler)
+    );
     assert_eq!(helper.spawned().len(), 1);
-    scheduler.stop().await;
+    scheduler.stop(Duration::from_secs(5)).await;
     kernel.stop("test").await;
 }
 
@@ -805,7 +861,7 @@ async fn a_reload_runs_the_new_schedules_from_now() {
     assert!(state.schedules.contains_key("other"));
     assert!(!state.schedules.contains_key("beat"));
 
-    scheduler.stop().await;
+    scheduler.stop(Duration::from_secs(5)).await;
     assert!(
         scheduler.reload(Loaded::default()).await.is_err(),
         "stopped"
@@ -852,4 +908,540 @@ fn an_unreadable_state_starts_afresh() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, "{ not json").unwrap();
     assert_eq!(load_state(&path), State::default());
+}
+
+// ---- #325 review: safe mode, the preflight, a stop or shutdown that
+// comes during a run, abandoned runs, step 14's wiring ----
+
+/// Safe mode entered for `lisa` (as its crash loop would), no rollback.
+async fn enter_safe_mode(kernel: &Booted) {
+    let failure = andromeda_daemon::supervisor::CriticalFailure {
+        service: "lisa".into(),
+        restarts: 5,
+        window_seconds: 300,
+        last_exit: None,
+        reason: "test".into(),
+    };
+    let generations = andromeda_daemon::safe_mode::Generations {
+        current: kernel.generation,
+        good: Some(kernel.generation),
+        rolled_back_to: None,
+    };
+    kernel
+        .safe_mode
+        .enter(
+            &failure,
+            generations,
+            &andromeda_daemon::safe_mode::NoRollback,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+}
+
+/// The schedule's next time is `at`, then the clock is set to it.
+async fn come(scheduler: &Scheduler, clock: &TestClock, at: &str) {
+    wait_for(at, || scheduler.status()[0].next == Some(t(at))).await;
+    clock.set(at);
+}
+
+/// The schedule's last run is the one due at `due`.
+async fn last_due(scheduler: &Scheduler, due: &str) -> LastRun {
+    wait_for(due, || {
+        scheduler.status()[0]
+            .last
+            .as_ref()
+            .is_some_and(|l| l.due == t(due))
+    })
+    .await;
+    scheduler.status()[0].last.clone().unwrap()
+}
+
+/// F07 §4.3 step 3 (#325 review blocker 2): while safe mode is active the
+/// scheduler is paused. A run due then makes nothing (no session, no
+/// token, no spawn) and is recorded skipped with the reason, as other
+/// skips are (`state.json` and the log); once safe mode is over, the next
+/// one runs.
+#[tokio::test]
+async fn safe_mode_pauses_the_scheduler() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    born(&kernel);
+    enter_safe_mode(&kernel).await;
+    assert!(kernel.safe_mode.health().active);
+    let runs = Arc::new(Runs::default());
+    let helper = Helper::new(Script::Exit(0));
+    let clock = TestClock::at("2026-12-06T12:00:30Z");
+    let scheduler = Scheduler::start(
+        runner(
+            &kernel,
+            &runs,
+            &helper,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ),
+        Loaded {
+            schedules: vec![manifest("beat", "", "")],
+            refused: vec![],
+        },
+    );
+    come(&scheduler, &clock, "2026-12-06T12:01:00Z").await;
+    let skipped = last_due(&scheduler, "2026-12-06T12:01:00Z").await;
+    assert_eq!(skipped.outcome, Outcome::Skipped, "{skipped:?}");
+    assert!(
+        skipped.detail.as_deref().unwrap().contains("safe mode"),
+        "{skipped:?}"
+    );
+    assert_eq!(skipped.session, None, "no session");
+    assert!(runs.tokens().is_empty(), "no token");
+    assert!(helper.spawned().is_empty(), "nothing spawned");
+    wait_for("the skip on disk", || {
+        load_state(&state_path(&kernel.paths))
+            .schedules
+            .get("beat")
+            .is_some_and(|l| l.detail.as_deref().is_some_and(|d| d.contains("safe mode")))
+    })
+    .await;
+
+    assert!(kernel.safe_mode.clear("lisa", true).await.unwrap());
+    come(&scheduler, &clock, "2026-12-06T12:02:00Z").await;
+    let ran = last_due(&scheduler, "2026-12-06T12:02:00Z").await;
+    assert_eq!(ran.outcome, Outcome::Ran, "{ran:?}");
+    assert_eq!(helper.spawned().len(), 1);
+    scheduler.stop(Duration::from_secs(5)).await;
+    kernel.stop("test").await;
+}
+
+/// T11 §4.2.4's P1 before each run, as step 13 runs it before each start
+/// of `lisa` (#325 review minor 3): a LISA that is not the locked one is
+/// never run; the run is skipped with the reason, nothing made.
+#[tokio::test]
+async fn a_lisa_that_fails_preflight_is_never_run() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    born(&kernel);
+    let runs = Arc::new(Runs::default());
+    let helper = Helper::new(Script::Exit(0));
+    let mut r = runner(&kernel, &runs, &helper, Arc::new(SystemClock));
+    r.preflight = Arc::new(Preflight(Some(
+        "preflight P1: expected LISA 0.34.0, found LISA 0.33.0",
+    )));
+    let last = r
+        .run_once(
+            &manifest("beat", "", ""),
+            t("2026-12-06T12:01:00Z"),
+            no_cancel(),
+        )
+        .await;
+    assert_eq!(last.outcome, Outcome::Skipped, "{last:?}");
+    let detail = last.detail.unwrap();
+    assert!(
+        detail.contains("preflight") && detail.contains("0.33.0"),
+        "{detail}"
+    );
+    assert_eq!(last.session, None);
+    assert!(runs.tokens().is_empty(), "no token");
+    assert!(helper.spawned().is_empty(), "never run");
+    kernel.stop("test").await;
+}
+
+/// Steps 10–11's run tokens, with something that happens while one is
+/// being issued (a stop, the shutdown).
+struct During {
+    runs: Arc<Runs>,
+    then: Box<dyn Fn() + Send + Sync>,
+}
+
+impl RunEnvSource for During {
+    fn for_run(
+        &self,
+        session: SessionId,
+        budget: Option<andromeda_core::Budget>,
+        ttl: Duration,
+    ) -> BoxFut<'_, Result<RunEnv, String>> {
+        (self.then)();
+        self.runs.for_run(session, budget, ttl)
+    }
+
+    fn end_run(&self, token: Uuid) -> BoxFut<'_, Result<(), String>> {
+        self.runs.end_run(token)
+    }
+}
+
+/// #325 review minors 1, 2: a stop or the shutdown that comes after the
+/// run's first check (here: while its token is issued) is seen again just
+/// before the spawn. Nothing is spawned, the token is revoked and the
+/// session closed.
+#[tokio::test]
+async fn a_stop_or_shutdown_during_the_runs_setup_spawns_nothing() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    born(&kernel);
+    let m = manifest("beat", "", "");
+    let due = t("2026-12-06T12:01:00Z");
+
+    // The stop.
+    let runs = Arc::new(Runs::default());
+    let flag = Arc::clone(&kernel.stopped);
+    let during = Arc::new(During {
+        runs: Arc::clone(&runs),
+        then: Box::new(move || flag.store(true, Ordering::SeqCst)),
+    });
+    let helper = Helper::new(Script::Exit(0));
+    let r = runner_with(
+        &kernel,
+        during,
+        Arc::clone(&helper) as Arc<dyn Launch>,
+        Arc::new(SystemClock),
+    );
+    let last = r.run_once(&m, due, no_cancel()).await;
+    assert_eq!(last.outcome, Outcome::Skipped, "{last:?}");
+    assert!(last.detail.as_deref().unwrap().contains("emergency stop"));
+    assert!(helper.spawned().is_empty(), "nothing spawned");
+    assert_eq!((runs.tokens().len(), runs.ended()), (1, runs.tokens()));
+    assert!(view(&kernel, last.session.unwrap()).await.closed.is_some());
+    kernel.stopped.store(false, Ordering::SeqCst);
+
+    // The shutdown.
+    let runs = Arc::new(Runs::default());
+    let (cancel, cancelled) = watch::channel(false);
+    let cancel = Arc::new(cancel);
+    let during = Arc::new(During {
+        runs: Arc::clone(&runs),
+        then: Box::new(move || {
+            cancel.send_replace(true);
+        }),
+    });
+    let r = runner_with(
+        &kernel,
+        during,
+        Arc::clone(&helper) as Arc<dyn Launch>,
+        Arc::new(SystemClock),
+    );
+    let last = r.run_once(&m, due, cancelled).await;
+    assert_eq!(last.outcome, Outcome::Skipped, "{last:?}");
+    assert!(last.detail.as_deref().unwrap().contains("shutting down"));
+    assert!(helper.spawned().is_empty(), "nothing spawned");
+    assert_eq!((runs.tokens().len(), runs.ended()), (1, runs.tokens()));
+    assert!(view(&kernel, last.session.unwrap()).await.closed.is_some());
+    kernel.stop("test").await;
+}
+
+/// A helper whose spawn returns only after the stop's flag was set (the
+/// stop came while the spawn was on its way).
+struct StopAsSpawned {
+    helper: Arc<Helper>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Launch for StopAsSpawned {
+    fn spawn(&self, request: SpawnRequest) -> BoxFut<'_, Result<ServiceProcess, String>> {
+        let spawned = self.helper.spawn(request);
+        Box::pin(async move {
+            let process = spawned.await;
+            self.stopped.store(true, Ordering::SeqCst);
+            process
+        })
+    }
+}
+
+/// #325 review minor 1: a stop whose `kill_harness` ran before the
+/// process existed cannot miss it. The flag is looked at again when the
+/// spawn returns, and the run kills its own process: recorded `stopped`,
+/// its token revoked and session closed, long before its wall time.
+#[tokio::test]
+async fn a_run_spawned_as_a_stop_comes_is_killed_and_recorded_stopped() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    born(&kernel);
+    let runs = Arc::new(Runs::default());
+    let helper = Helper::new(Script::Hang);
+    let launch = Arc::new(StopAsSpawned {
+        helper: Arc::clone(&helper),
+        stopped: Arc::clone(&kernel.stopped),
+    });
+    let r = runner_with(
+        &kernel,
+        Arc::clone(&runs) as Arc<dyn RunEnvSource>,
+        launch,
+        Arc::new(SystemClock),
+    );
+    let m = manifest("beat", "", "[budget]\nwall_seconds = 1\n");
+    let last = r.run_once(&m, t("2026-12-06T12:01:00Z"), no_cancel()).await;
+    assert_eq!(last.outcome, Outcome::Stopped, "{last:?}");
+    assert!(
+        last.detail.as_deref().unwrap().contains("emergency stop"),
+        "{last:?}"
+    );
+    assert_eq!(*helper.signals.lock().unwrap(), [Signal::Kill]);
+    assert_eq!(runs.ended(), runs.tokens());
+    assert!(view(&kernel, last.session.unwrap()).await.closed.is_some());
+    kernel.stop("test").await;
+}
+
+/// The stop as the kernel drives it, its gateway hook the real switch
+/// (`GatewayStop`) and its `kill_harness` the fake helper's `kill_all`.
+struct TestHooks {
+    gateway: andromeda_daemon::gateway::GatewayStop,
+    helper: Arc<Helper>,
+}
+
+impl StopHooks for TestHooks {
+    fn gateway(&self, stopped: bool) -> HookFuture<'_, Result<(), String>> {
+        Box::pin(self.gateway.set_stopped(stopped))
+    }
+    fn kill_agents(&self) -> HookFuture<'_, Result<u64, String>> {
+        Box::pin(async { Ok(0) })
+    }
+    fn stop_services(&self) -> HookFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn kill_harness(&self) -> HookFuture<'_, Result<u64, String>> {
+        Box::pin(async { Ok(self.helper.kill_all().await) })
+    }
+    fn resume(&self) -> HookFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// #325 review minor 1: a run an emergency stop ends mid-run (its
+/// `kill_harness` kills LISA, which the helper reports as an exit by
+/// `KILL`) is recorded `stopped`, never `ran` with no exit code; the
+/// stop's gateway hook revoked its real token while it still ran.
+#[tokio::test]
+async fn a_stop_mid_run_revokes_its_token_and_is_recorded_stopped() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    born(&kernel);
+    let helper = Helper::new(Script::Hang);
+    kernel.emergency.set_hooks(Arc::new(TestHooks {
+        gateway: kernel.model_gateway.stop_switch(),
+        helper: Arc::clone(&helper),
+    }));
+    let r = Arc::new(runner_with(
+        &kernel,
+        Arc::clone(&kernel.gateway_start.runs),
+        Arc::clone(&helper) as Arc<dyn Launch>,
+        Arc::new(SystemClock),
+    ));
+    let run = {
+        let r = Arc::clone(&r);
+        tokio::spawn(async move {
+            r.run_once(
+                &manifest("beat", "", ""),
+                t("2026-12-06T12:01:00Z"),
+                no_cancel(),
+            )
+            .await
+        })
+    };
+    wait_for("the spawn", || helper.spawned().len() == 1).await;
+    let token = helper.spawned()[0].env["ANTHROPIC_API_KEY"].clone();
+    let tokens = &kernel.model_gateway.tokens;
+    assert!(
+        tokens.verify(token.as_bytes(), Utc::now()).is_some(),
+        "live"
+    );
+
+    let _ = kernel
+        .emergency
+        .stop(Principal::Operator, Some("test".into()), Utc::now())
+        .await;
+    assert!(
+        tokens.verify(token.as_bytes(), Utc::now()).is_none(),
+        "revoked by the stop"
+    );
+    let last = run.await.unwrap();
+    assert_eq!(last.outcome, Outcome::Stopped, "{last:?}");
+    assert_eq!(last.exit_code, None);
+    assert_eq!(last.detail.as_deref(), Some("ended by an emergency stop"));
+    assert!(view(&kernel, last.session.unwrap()).await.closed.is_some());
+    kernel.stop("test").await;
+}
+
+/// #325 review minor 2: a run the shutdown abandons after its limit (here
+/// a spawn that never answers) still has its token revoked and its session
+/// closed, by the scheduler itself, within the limit; it is recorded
+/// `killed`, abandoned.
+#[tokio::test]
+async fn a_run_abandoned_at_shutdown_still_gives_back_its_token_and_session() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    born(&kernel);
+    let runs = Arc::new(Runs::default());
+    let helper = Helper::new(Script::Stuck);
+    let clock = TestClock::at("2026-12-06T12:00:30Z");
+    let scheduler = Scheduler::start(
+        runner(
+            &kernel,
+            &runs,
+            &helper,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        ),
+        Loaded {
+            schedules: vec![manifest("beat", "", "")],
+            refused: vec![],
+        },
+    );
+    come(&scheduler, &clock, "2026-12-06T12:01:00Z").await;
+    wait_for("the spawn", || helper.spawned().len() == 1).await;
+    assert_eq!(runs.tokens().len(), 1);
+    assert!(runs.ended().is_empty(), "still held");
+
+    let started = std::time::Instant::now();
+    scheduler.stop(Duration::from_millis(800)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "within its limit"
+    );
+    assert_eq!(runs.ended(), runs.tokens(), "revoked");
+    let last = scheduler.status()[0].last.clone().unwrap();
+    assert_eq!(last.outcome, Outcome::Killed, "{last:?}");
+    assert!(last.detail.as_deref().unwrap().contains("abandoned"));
+    assert!(view(&kernel, last.session.unwrap()).await.closed.is_some());
+    assert_eq!(
+        load_state(&state_path(&kernel.paths)).schedules["beat"],
+        last
+    );
+    kernel.stop("test").await;
+}
+
+/// A new generation with `files` (paths under `harness/`) made current.
+fn write_generation_files(home: &Path, n: u64, files: &[(&str, &str)]) -> Vec<PathBuf> {
+    use andromeda_core::{ChangeId, GenerationId};
+    use andromeda_harness::store::{
+        Domain, Entry, EntryOp, GenerationStore, Manifest, Meta, Source,
+    };
+    let g = |n| GenerationId::new(n).unwrap();
+    let store = GenerationStore::open(&home.join("generations")).unwrap();
+    let mut objects = Vec::new();
+    let mut entries = Vec::new();
+    for (path, content) in files {
+        let sha256 = store.objects().put(content.as_bytes()).unwrap();
+        objects.push(store.objects().path(&sha256));
+        entries.push(Entry {
+            domain: Domain::Andromeda,
+            path: (*path).into(),
+            op: EntryOp::Put {
+                sha256,
+                mode: 0o644,
+                size: content.len() as u64,
+            },
+        });
+    }
+    let lock = store.lock().unwrap();
+    let manifest = Manifest {
+        generation: g(n),
+        factory_digest: store.manifest(g(1)).unwrap().factory_digest,
+        entries,
+    };
+    let meta = Meta {
+        generation: g(n),
+        parent: Some(g(n - 1)),
+        created_at: Utc::now(),
+        source: Source::Change {
+            change: ChangeId::new(),
+        },
+        proposer: "harness".into(),
+        session: None,
+        tainted: false,
+        classification: None,
+        title: format!("generation {n}"),
+        verify: None,
+        factory_conflicts: Vec::new(),
+        marked_good_at: None,
+    };
+    store.write(&lock, &manifest, &meta).unwrap();
+    store.set_current(&lock, g(n)).unwrap();
+    objects
+}
+
+/// Step 14 wired as `serve` wires it (#325 review minors 4, 5): the
+/// generation's `harness/schedules/`, read at the start (one that does not
+/// parse refused, the failure injected here), runs with a real `heartbeat`
+/// token from steps 10–11 bound to its session; an emergency stop mid-run,
+/// through the hooks step 13 installed, revokes that token at once; the
+/// shutdown ends the run and closes its session.
+#[tokio::test]
+async fn step_14_runs_the_generations_schedules_with_real_tokens() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[
+            ("schedules/bad.toml", "this is not toml ["),
+            (
+                "schedules/beat.toml",
+                "schema = 1\nname = \"beat\"\nevery = \"1m\"\n\
+                 [action]\nkind = \"lisa_heartbeat\"\n[budget]\nwall_seconds = 600\n",
+            ),
+        ],
+    );
+    let mut kernel = f.boot().await.unwrap();
+    kernel.lisa_preflight = Arc::new(Preflight(None));
+    born(&kernel);
+    // Step 13 first: its supervisor's start installs the stop's hooks.
+    let services = Helper::new(Script::Hang);
+    kernel.start_services_with(Some(Arc::clone(&services) as Arc<dyn Launch>));
+    assert!(kernel.supervisor.is_some());
+    let helper = Helper::new(Script::Hang);
+    let clock = TestClock::at("2026-12-06T12:00:30Z");
+    kernel.start_scheduler_with(
+        Arc::clone(&helper) as Arc<dyn Launch>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    );
+    let scheduler = kernel.scheduler.clone().expect("step 14 ran");
+    let refused: Vec<String> = scheduler.refused().into_iter().map(|(f, _)| f).collect();
+    assert_eq!(refused, ["harness/schedules/bad.toml"]);
+    assert_eq!(scheduler.status()[0].name, "beat");
+
+    come(&scheduler, &clock, "2026-12-06T12:01:00Z").await;
+    wait_for("the run", || helper.spawned().len() == 1).await;
+    let spawn = helper.spawned()[0].clone();
+    assert_eq!(spawn.label, "schedule:beat");
+    let tokens = &kernel.model_gateway.tokens;
+    let token = spawn.env["ANTHROPIC_API_KEY"].clone();
+    let live = tokens.verify(token.as_bytes(), Utc::now()).unwrap();
+    assert_eq!(live.label, andromeda_gateway::TokenLabel::Heartbeat);
+    let session: SessionId = spawn.env["ANDROMEDA_SESSION"].parse().unwrap();
+    assert_eq!(
+        kernel.model_gateway.lisa.run_session(live.id),
+        Some(session)
+    );
+
+    kernel.emergency.set_hook_timeout(Duration::from_secs(5));
+    let _ = kernel
+        .emergency
+        .stop(Principal::Operator, Some("test".into()), Utc::now())
+        .await;
+    assert!(
+        tokens.verify(token.as_bytes(), Utc::now()).is_none(),
+        "the stop revoked the run's token"
+    );
+
+    scheduler
+        .stop(andromeda_daemon::boot::SCHEDULER_SHUTDOWN)
+        .await;
+    let last = scheduler.status()[0].last.clone().unwrap();
+    assert_eq!(last.session, Some(session));
+    assert!(view(&kernel, session).await.closed.is_some());
+    assert_eq!(kernel.model_gateway.lisa.run_session(live.id), None);
+    kernel.stop("test").await;
+}
+
+/// T04 §4.3 step 13 (#325 review, #315 re-review): when step 13 started no
+/// supervisor, its start installed none of the stop's hooks, so no
+/// schedule runs: no run token is issued that a stop could not revoke.
+#[tokio::test]
+async fn no_schedule_runs_without_step_13s_supervisor() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    kernel.start_services_with(None);
+    assert!(kernel.supervisor.is_none());
+    kernel.start_scheduler_with(
+        Helper::new(Script::Exit(0)) as Arc<dyn Launch>,
+        Arc::new(SystemClock),
+    );
+    assert!(kernel.scheduler.is_none(), "step 14 ran without step 13");
+    kernel.stop("test").await;
 }

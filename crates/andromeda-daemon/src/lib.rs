@@ -23,6 +23,7 @@ pub mod listen;
 #[cfg(unix)]
 pub mod peer;
 pub mod posture;
+pub mod ready;
 pub mod reload;
 pub mod safe_mode;
 pub mod scheduler;

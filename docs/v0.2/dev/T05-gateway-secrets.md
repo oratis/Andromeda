@@ -1394,9 +1394,18 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
 5. **M1 的路由写入路径。** F01 的 `setup` 需要在 M1 写 `routes.toml`，而 T08 的完整变更管线在 M2。需要 T08 在 M1 先提供“operator 提交并应用 `models/*.toml`”的子集。
 6. **`local` 服务商默认关闭** 是否过严：本地模型用户首次配置要多一次 Ring 1 放宽（operator 提交时自动放行，见 T02 §4.10 第 3 行）。
 7. **用量的保留期。** 小时桶保留多久（倾向 400 天，覆盖跨年的月度视图）由 T03 与 F05 共同确定。
-8. **`lisa_web_token` 不进密钥库（#315，待所有者或协调方签字）。** T04-4 把它放在 `kernel/secrets/lisa_web_token`（0600，原子写入，损坏不覆盖），
+8. **`lisa_web_token` 不进密钥库。已决定：文件，并登记到扫描（协调方，2026-12-12）。** T04-4 把它放在 `kernel/secrets/lisa_web_token`（0600，原子写入，损坏不覆盖），
    而不是本库的一个值：库里的值只在网关 crate 内经 `expose()` 读出，守护进程要读就得多一条读出路径；库的端点还会列出它、允许 operator `PUT`/`DELETE` 它
-   （T11 §12 第 14 行的“保留名”尚未实现）。代价：会话记录的密钥扫描（T03 §4.13）不覆盖它。倾向：保持文件；若改进库，先实现保留名并给守护进程一条只读路径。
+   （T11 §12 第 14 行的“保留名”尚未实现）。协调方的四个条件与落实（#315）：
+   1. **登记到会话记录的密钥扫描**（T03 §4.13）：`gateway::KernelValues` 在第 10 步载入它、或首次使用（删掉之后）创建它时登记；会话服务的 `StoredSecrets` 同时扫本库与它，
+      写法与本库相同（`secrets::appears_in`：字面、十六进制、base64）。测试 `the_web_token_is_scanned_like_a_stored_secret`（字面与 base64 的 `client_ref` 都以 400 拒绝，创建它的那次启动与下次启动都如此）。
+   2. **失败关闭的载入检查**：第 10 步经描述符读它：`kernel/secrets` 不跟随链接打开，属内核账户、0700 或更严；文件不跟随链接打开，是普通文件、属内核账户、0600 或更严、没有别的名字（硬链接）、
+      内容是 64 个小写十六进制字符。任一不符即按 F07 §3.5 的形状拒绝启动（`secrets_unavailable`，65）；属主、链接与权限第 3 步（`kernel_permissions`）已先拦下，与 `kernel/` 下每个文件一样。
+      每次拉起 `lisa` 时读它也走同样的检查（不符为 `Broken`）。测试 `a_web_token_that_is_not_the_kernels_refuses_the_start`、`step_11_issues_a_new_lisa_token_for_every_start`。
+   3. **备份、还原与 rescue 与 `kernel/secrets/` 下的其他文件一样**：`state export` 永不包含 `kernel/secrets/`（F07 §5.3 的表）；`rescue fix-perms` 遍历整个 `kernel/`，
+      它的属主与权限随之修复；`rescue factory-reset --level all` 清空 `kernel/` 除 `audit/` 与 `.lock` 外的一切，它在其中；`restore-backup` 只动迁移碰过的文件；rescue 从不读取或显示它（与其他密钥一样）。
+   4. 本条即记录。
+   **v0.2 之后**：把它移进本库需要三件事一起做：实现保留名（T11 §12 第 14 行，端点不列出、不允许 `PUT`/`DELETE`）、给守护进程一条只读的读出路径、迁移现有文件。v0.2 不做。
 
 ## 10. 对共享约定的修改建议
 

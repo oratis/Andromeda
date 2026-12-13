@@ -11,10 +11,13 @@
 //! Part 2: running them (startup step 14, [`Scheduler`]). Each enabled
 //! schedule waits for its next time (cron or `every`, UTC) plus its
 //! jitter, then [`Runner::run_once`]:
-//! - skipped during an emergency stop, while LISA is not born
-//!   (`schedule::born`), or while its previous run still runs and
-//!   `skip_if_running` is set; a run due while the scheduler could not
-//!   wake (the machine slept, the clock jumped) is missed, never made up;
+//! - skipped at shutdown, during an emergency stop, while safe mode is
+//!   active (the scheduler is paused, F07 §4.3 step 3), while LISA is not
+//!   born (`schedule::born`), when LISA fails T11 §4.2.4's preflight P1 (as
+//!   step 13 checks before each start of `lisa`), or while its previous
+//!   run still runs and `skip_if_running` is set; a run due while the
+//!   scheduler could not wake (the machine slept, the clock jumped) is
+//!   missed, never made up;
 //! - a `Heartbeat` session created for the harness, tainted
 //!   `unknown: taint-untracked:<surface>` (T11 §4.3, §4.10);
 //! - a `heartbeat` gateway token bound to it, with the manifest's
@@ -23,13 +26,21 @@
 //! - LISA's command line spawned through the helper as `harness`
 //!   (`kind = exec`, so the helper's own backstop applies too), its output
 //!   to `logs/schedule-<name>.log`, killed (process group) at the wall
-//!   time: the smaller of the session's and the manifest's `wall_seconds`;
+//!   time: the smaller of the session's and the manifest's `wall_seconds`.
+//!   The stop flag and the shutdown are looked at again just before the
+//!   spawn (nothing is spawned) and just after it (the run is killed): a
+//!   stop's `kill_harness` cannot miss a run spawned around it (#325
+//!   review). A run a stop ends is recorded `stopped`;
 //! - then, whatever happened, the token revoked and the session closed.
+//!   What a run holds is also noted in [`Scheduler`], so a run the
+//!   shutdown abandons after its limit is given back all the same.
 //!
-//! The last run of each schedule is kept in `kernel/scheduler/state.json`,
-//! so a restart does not run one due time twice. Schedules are read at
-//! the start, and again after a generation is activated
-//! ([`Scheduler::reload`], T04-11).
+//! The last run of each schedule is kept in `kernel/scheduler/state.json`
+//! (written off the runtime's threads). Only the latest due time is kept:
+//! that one never runs again, but a clock set back by more than an
+//! interval can run an earlier one again. Schedules are read at the start,
+//! and again after a generation is activated ([`Scheduler::reload`],
+//! T04-11).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -38,7 +49,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use andromeda_core::{Budget, NetworkNeed, Paths, Principal, SessionId, TaintKind};
-use andromeda_executor::proto::{Signal, SpawnId, SpawnKind};
+use andromeda_executor::proto::{Signal, SpawnId, SpawnKind, SpawnRequest};
 use andromeda_harness::{ScheduleAction, ScheduleManifest};
 use andromeda_lisa::schedule::{self, Action};
 use andromeda_runtime::sessions::{CreateSession, SessionService, SessionView, TaintInput};
@@ -46,8 +57,11 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
+use uuid::Uuid;
 
 use crate::gateway::{RunEnv, RunEnvSource};
+use crate::safe_mode::SafeMode;
+use crate::start::LisaPreflight;
 use crate::supervisor::{BasicRequests, BoxFut, Launch, LogFile, ServiceEvent};
 
 /// The current generation's schedules, and the files refused.
@@ -142,6 +156,9 @@ pub const MISSED_AFTER: TimeDelta = TimeDelta::seconds(60);
 pub const TOKEN_GRACE: Duration = Duration::from_secs(60);
 /// How long a killed run may take to report its exit.
 pub const KILL_WAIT: Duration = Duration::from_secs(10);
+/// The most of [`Scheduler::stop`]'s limit kept for giving back what the
+/// runs it abandons hold (at most half the limit).
+pub const ABANDON_WAIT: Duration = Duration::from_secs(1);
 /// The wall time when neither the session nor the manifest limits it: the
 /// heartbeat template's (T02 table A).
 pub const DEFAULT_WALL_SECONDS: u64 = 1800;
@@ -211,8 +228,11 @@ pub fn wall_seconds(session: &Budget, manifest: Option<&Budget>) -> u64 {
 pub enum Outcome {
     /// LISA ran and exited (`exit_code`).
     Ran,
-    /// Killed at its wall time, or at shutdown.
+    /// Killed at its wall time, or at shutdown (or abandoned then).
     Killed,
+    /// Ended by an emergency stop: killed by the stop's `kill_harness`, or
+    /// by the run itself when the stop came as it was spawned.
+    Stopped,
     /// Not started, for the reason in `detail`.
     Skipped,
     /// Could not be run, for the reason in `detail`.
@@ -326,12 +346,67 @@ pub struct Runner {
     pub launch: Arc<dyn Launch>,
     /// The emergency stop's flag.
     pub stopped: Arc<AtomicBool>,
+    /// Safe mode (T04-12): while it is active the scheduler is paused
+    /// (F07 §4.3 step 3).
+    pub safe_mode: SafeMode,
+    /// T11 §4.2.4's preflight, the one step 13 runs before each start of
+    /// `lisa` (P1, `start::InstalledLisa`).
+    pub preflight: Arc<dyn LisaPreflight>,
     /// The request each run starts from: `lisa`'s (T06 §4.3.4).
     pub basic: BasicRequests,
     pub logs_dir: PathBuf,
     pub log_max_bytes: u64,
     pub log_keep: usize,
     pub clock: Arc<dyn Clock>,
+}
+
+/// Why a run is not started: an emergency stop.
+const STOP_IN_FORCE: &str = "an emergency stop is in force";
+/// Why a run is not started: the shutdown.
+const SHUTTING_DOWN: &str = "andromedad is shutting down";
+
+/// How a run that is to be killed ends: by when the helper must report the
+/// exit, the outcome and why.
+type Kill = (tokio::time::Instant, Outcome, &'static str);
+
+/// What runs in progress hold: each one's session and, once issued, its
+/// token, until the run gives them back itself. The shutdown gives back
+/// what the runs it abandons still hold (#325 review).
+#[derive(Debug, Default)]
+struct Held(Mutex<BTreeMap<SessionId, HeldRun>>);
+
+#[derive(Debug, Clone)]
+struct HeldRun {
+    schedule: String,
+    due: DateTime<Utc>,
+    at: DateTime<Utc>,
+    token: Option<Uuid>,
+}
+
+impl Held {
+    fn session(&self, schedule: &str, last: &LastRun, session: SessionId) {
+        let run = HeldRun {
+            schedule: schedule.to_owned(),
+            due: last.due,
+            at: last.at,
+            token: None,
+        };
+        lock(&self.0).insert(session, run);
+    }
+
+    fn token(&self, session: SessionId, token: Option<Uuid>) {
+        if let Some(run) = lock(&self.0).get_mut(&session) {
+            run.token = token;
+        }
+    }
+
+    fn release(&self, session: SessionId) {
+        lock(&self.0).remove(&session);
+    }
+
+    fn take(&self) -> BTreeMap<SessionId, HeldRun> {
+        std::mem::take(&mut *lock(&self.0))
+    }
 }
 
 impl Runner {
@@ -345,19 +420,49 @@ impl Runner {
         due: DateTime<Utc>,
         cancel: watch::Receiver<bool>,
     ) -> LastRun {
-        let last = LastRun::new(due, self.clock.now(), Outcome::Skipped);
+        self.run_held(m, due, cancel, &Held::default()).await
+    }
+
+    /// Why a run due now must not start, if it must not: the shutdown, an
+    /// emergency stop, safe mode, LISA unborn, then T11 §4.2.4's P1. Before
+    /// anything is created.
+    async fn not_now(&self, cancel: &watch::Receiver<bool>) -> Option<String> {
+        if *cancel.borrow() {
+            return Some(SHUTTING_DOWN.into());
+        }
         if self.stopped.load(Ordering::SeqCst) {
-            return last.because(Outcome::Skipped, "an emergency stop is in force");
+            return Some(STOP_IN_FORCE.into());
+        }
+        // F07 §4.3 step 3: a crash-looping `lisa` stays stopped; the
+        // scheduler must not keep running the same LISA (#325 review).
+        if self.safe_mode.health().active {
+            return Some("safe mode is active: the scheduler is paused (F07 §4.3)".into());
         }
         match schedule::born(&self.paths) {
             Ok(true) => {}
-            Ok(false) => return last.because(Outcome::Skipped, "LISA has not been born yet"),
-            Err(e) => {
-                return last.because(
-                    Outcome::Skipped,
-                    format!("cannot tell whether LISA has been born: {e}"),
-                );
-            }
+            Ok(false) => return Some("LISA has not been born yet".into()),
+            Err(e) => return Some(format!("cannot tell whether LISA has been born: {e}")),
+        }
+        // As step 13 does before each start of `lisa`: a package that is
+        // not the locked LISA, or the wrong Node, never runs.
+        if let Err(e) = self.preflight.check(&self.paths).await {
+            return Some(format!("LISA failed its preflight (T11 §4.2.4): {e}"));
+        }
+        None
+    }
+
+    /// [`Runner::run_once`], noting what the run holds in `held` until it
+    /// gives it back.
+    async fn run_held(
+        &self,
+        m: &ScheduleManifest,
+        due: DateTime<Utc>,
+        cancel: watch::Receiver<bool>,
+        held: &Held,
+    ) -> LastRun {
+        let last = LastRun::new(due, self.clock.now(), Outcome::Skipped);
+        if let Some(why) = self.not_now(&cancel).await {
+            return last.because(Outcome::Skipped, why);
         }
         let act = action(m);
         let created = self
@@ -385,8 +490,9 @@ impl Runner {
             }
         };
         let session = view.id;
+        held.session(m.name.as_str(), &last, session);
         let mut last = self
-            .in_session(m, &act, session, &view.budget, last, cancel)
+            .in_session(m, &act, (session, held), &view.budget, last, cancel)
             .await;
         last.session = Some(session);
         let message = format!("scheduled run of {}: {:?}", m.name, last.outcome);
@@ -397,6 +503,7 @@ impl Runner {
         {
             tracing::warn!(%error, %session, "a scheduled run's session could not be closed");
         }
+        held.release(session);
         last
     }
 
@@ -404,7 +511,7 @@ impl Runner {
         &self,
         m: &ScheduleManifest,
         act: &Action<'_>,
-        session: SessionId,
+        (session, held): (SessionId, &Held),
         budget: &Budget,
         last: LastRun,
         cancel: watch::Receiver<bool>,
@@ -430,13 +537,54 @@ impl Runner {
             Ok(env) => env,
             Err(e) => return last.because(Outcome::Skipped, format!("no gateway token: {e}")),
         };
+        held.token(session, Some(env.token));
         let last = self
             .spawn_and_wait(m, act, session, &env, wall, last, cancel)
             .await;
         if let Err(error) = self.runs.end_run(env.token).await {
             tracing::warn!(%error, token = %env.token, "a scheduled run's token could not be revoked");
         }
+        held.token(session, None);
         last
+    }
+
+    /// An emergency stop or the shutdown that came since the run began:
+    /// how a run to be killed now ends.
+    fn halted(&self, cancel: &watch::Receiver<bool>) -> Option<(Outcome, &'static str)> {
+        if self.stopped.load(Ordering::SeqCst) {
+            Some((Outcome::Stopped, STOP_IN_FORCE))
+        } else if *cancel.borrow() {
+            Some((Outcome::Killed, SHUTTING_DOWN))
+        } else {
+            None
+        }
+    }
+
+    /// The run's spawn request: LISA's command line for `act` as
+    /// `harness`, `kind = exec`, the gateway only, the wall time its limit.
+    fn request(
+        &self,
+        m: &ScheduleManifest,
+        act: &Action<'_>,
+        session: SessionId,
+        env: &RunEnv,
+        wall: u64,
+    ) -> Result<SpawnRequest, String> {
+        let argv = schedule::argv(&self.paths, act).map_err(|e| e.to_string())?;
+        let unset: Vec<&str> = env.unset.iter().map(String::as_str).collect();
+        let vars = schedule::environment(&self.paths, &env.set, &unset, &session, act)
+            .map_err(|e| e.to_string())?;
+        let lisa = crate::start::lisa_manifest(&self.paths)?;
+        let mut request = self.basic.plain(&lisa, SpawnId::new());
+        request.kind = SpawnKind::Exec;
+        request.program.clone_from(&argv[0]);
+        request.args = argv[1..].to_vec();
+        request.env = vars;
+        request.cwd = schedule::cwd(&self.paths);
+        request.network = NetworkNeed::GatewayOnly;
+        request.limits.wall_seconds = u32::try_from(wall).unwrap_or(u32::MAX);
+        request.label = format!("schedule:{}", m.name);
+        Ok(request)
     }
 
     #[allow(clippy::too_many_arguments)] // one run's facts, in order
@@ -450,27 +598,15 @@ impl Runner {
         mut last: LastRun,
         mut cancel: watch::Receiver<bool>,
     ) -> LastRun {
-        let request = (|| {
-            let argv = schedule::argv(&self.paths, act).map_err(|e| e.to_string())?;
-            let unset: Vec<&str> = env.unset.iter().map(String::as_str).collect();
-            let vars = schedule::environment(&self.paths, &env.set, &unset, &session, act)
-                .map_err(|e| e.to_string())?;
-            let lisa = crate::start::lisa_manifest(&self.paths)?;
-            let mut request = self.basic.plain(&lisa, SpawnId::new());
-            request.kind = SpawnKind::Exec;
-            request.program.clone_from(&argv[0]);
-            request.args = argv[1..].to_vec();
-            request.env = vars;
-            request.cwd = schedule::cwd(&self.paths);
-            request.network = NetworkNeed::GatewayOnly;
-            request.limits.wall_seconds = u32::try_from(wall).unwrap_or(u32::MAX);
-            request.label = format!("schedule:{}", m.name);
-            Ok::<_, String>(request)
-        })();
-        let request = match request {
+        let request = match self.request(m, act, session, env, wall) {
             Ok(request) => request,
             Err(e) => return last.because(Outcome::Failed, e),
         };
+        // A stop or the shutdown that came while the session and the token
+        // were made: nothing is spawned (#325 review minors 1, 2).
+        if let Some((_, why)) = self.halted(&cancel) {
+            return last.because(Outcome::Skipped, why);
+        }
         let mut process = match self.launch.spawn(request).await {
             Ok(process) => process,
             Err(e) => {
@@ -486,17 +622,33 @@ impl Runner {
             self.log_keep,
         );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wall);
-        let mut killed: Option<(tokio::time::Instant, &'static str)> = None;
+        let mut killed: Option<Kill> = None;
+        // ...or while the spawn was on its way: the stop's `kill_harness`
+        // may have come before this process existed, so it is killed here.
+        if let Some((outcome, _)) = self.halted(&cancel) {
+            let _ = process.signals.send(Signal::Kill).await;
+            let why = if outcome == Outcome::Stopped {
+                "killed: an emergency stop came as it was spawned"
+            } else {
+                "killed at shutdown"
+            };
+            killed = Some((tokio::time::Instant::now() + KILL_WAIT, outcome, why));
+        }
         loop {
-            let kill_by = killed.map_or(deadline, |(by, _)| by);
+            let kill_by = killed.map_or(deadline, |(by, _, _)| by);
             tokio::select! {
                 event = process.events.recv() => match event {
                     Some(ServiceEvent::Started { .. }) => {}
                     Some(ServiceEvent::Output { bytes, .. }) => log.write(&bytes),
                     Some(ServiceEvent::Exited(exit)) => {
                         last.exit_code = exit.code;
-                        if let Some((_, why)) = killed {
-                            return last.because(Outcome::Killed, why);
+                        if let Some((_, outcome, why)) = killed {
+                            return last.because(outcome, why);
+                        }
+                        // Killed while a stop is in force: the stop's
+                        // `kill_harness`, not a run that ran.
+                        if exit.code.is_none() && self.stopped.load(Ordering::SeqCst) {
+                            return last.because(Outcome::Stopped, "ended by an emergency stop");
                         }
                         last.outcome = Outcome::Ran;
                         return last;
@@ -513,24 +665,25 @@ impl Runner {
                     }
                     Some(ServiceEvent::Failed(e)) => return last.because(Outcome::Failed, e),
                     None => {
-                        let why = killed.map_or("the helper connection closed before the exit", |(_, why)| why);
-                        let outcome = if killed.is_some() { Outcome::Killed } else { Outcome::Failed };
-                        return last.because(outcome, why);
+                        return match killed {
+                            Some((_, outcome, why)) => last.because(outcome, why),
+                            None => last.because(Outcome::Failed, "the helper connection closed before the exit"),
+                        };
                     }
                 },
                 () = tokio::time::sleep_until(kill_by), if killed.is_none() => {
                     let _ = process.signals.send(Signal::Kill).await;
-                    killed = Some((tokio::time::Instant::now() + KILL_WAIT, "killed at its wall time"));
+                    killed = Some((tokio::time::Instant::now() + KILL_WAIT, Outcome::Killed, "killed at its wall time"));
                 }
                 Ok(()) = cancel.changed(), if killed.is_none() => {
                     if *cancel.borrow() {
                         let _ = process.signals.send(Signal::Kill).await;
-                        killed = Some((tokio::time::Instant::now() + KILL_WAIT, "killed at shutdown"));
+                        killed = Some((tokio::time::Instant::now() + KILL_WAIT, Outcome::Killed, "killed at shutdown"));
                     }
                 }
                 () = tokio::time::sleep_until(kill_by), if killed.is_some() => {
-                    let why = killed.map_or("", |(_, why)| why);
-                    return last.because(Outcome::Killed, format!("{why}; the helper reported no exit"));
+                    let (outcome, why) = killed.map_or((Outcome::Killed, ""), |(_, o, why)| (o, why));
+                    return last.because(outcome, format!("{why}; the helper reported no exit"));
                 }
             }
         }
@@ -563,11 +716,17 @@ pub struct Scheduler {
     loaded: Mutex<Loaded>,
     state_path: PathBuf,
     state: Mutex<State>,
+    /// One write of the state file at a time, off the runtime's threads;
+    /// each writes the state as it is when its turn comes, so a later
+    /// write never carries less than an earlier one.
+    writes: tokio::sync::Mutex<()>,
     next: Mutex<BTreeMap<String, DateTime<Utc>>>,
     running: Mutex<BTreeMap<String, usize>>,
     shutdown: watch::Sender<bool>,
     loops: Mutex<tokio::task::JoinSet<()>>,
     runs: Mutex<tokio::task::JoinSet<()>>,
+    /// What the runs in progress hold, for the shutdown.
+    held: Held,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -585,11 +744,13 @@ impl Scheduler {
             loaded: Mutex::new(Loaded::default()),
             state_path,
             state: Mutex::new(state),
+            writes: tokio::sync::Mutex::new(()),
             next: Mutex::new(BTreeMap::new()),
             running: Mutex::new(BTreeMap::new()),
             shutdown: watch::channel(false).0,
             loops: Mutex::new(tokio::task::JoinSet::new()),
             runs: Mutex::new(tokio::task::JoinSet::new()),
+            held: Held::default(),
         });
         scheduler.install(loaded);
         scheduler
@@ -669,24 +830,89 @@ impl Scheduler {
             .collect()
     }
 
-    /// Shutdown (T04 §4.3): no new run; runs in progress are killed, their
-    /// tokens revoked and sessions closed, within [`KILL_WAIT`] and a
-    /// little more.
-    pub async fn stop(&self) {
+    /// Shutdown (T04 §4.3), within `limit`: no new run; runs in progress
+    /// are killed, their tokens revoked and sessions closed. Runs that have
+    /// not ended when only [`ABANDON_WAIT`] (at most half of `limit`) is
+    /// left are abandoned: what they hold is given back here (tokens
+    /// revoked, sessions closed, recorded `killed`) in the time left, and
+    /// the helper kills what they spawned when `andromedad` disconnects.
+    pub async fn stop(&self, limit: Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        let reserve = ABANDON_WAIT.min(limit / 2);
         self.shutdown.send_replace(true);
+        // The loops first, so every run one of them started is in `runs`.
         let mut loops = std::mem::take(&mut *lock(&self.loops));
-        while loops.join_next().await.is_some() {}
-        let mut runs = std::mem::take(&mut *lock(&self.runs));
-        let all = async { while runs.join_next().await.is_some() {} };
-        if tokio::time::timeout(KILL_WAIT + Duration::from_secs(5), all)
+        let looped = async { while loops.join_next().await.is_some() {} };
+        if tokio::time::timeout_at(deadline - reserve, looped)
             .await
             .is_err()
         {
-            tracing::warn!("scheduled runs did not end in time; abandoning them");
+            loops.abort_all();
+            while loops.join_next().await.is_some() {}
+        }
+        let mut runs = std::mem::take(&mut *lock(&self.runs));
+        let all = async { while runs.join_next().await.is_some() {} };
+        if tokio::time::timeout_at(deadline - reserve, all)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        runs.abort_all();
+        let aborted = async { while runs.join_next().await.is_some() {} };
+        let given_back = async {
+            aborted.await;
+            self.give_back().await;
+        };
+        if tokio::time::timeout_at(deadline, given_back).await.is_err() {
+            tracing::error!(
+                "abandoned scheduled runs could not all be given back in time; their tokens are \
+                 revoked at the next start"
+            );
         }
     }
 
-    fn record(&self, name: &str, last: LastRun) {
+    /// What the runs abandoned at shutdown hold: every token revoked first,
+    /// then each session closed and the run recorded.
+    async fn give_back(&self) {
+        let left = self.held.take();
+        if left.is_empty() {
+            return;
+        }
+        tracing::warn!(
+            runs = left.len(),
+            "scheduled runs did not end in time; revoking their tokens and closing their sessions"
+        );
+        for token in left.values().filter_map(|run| run.token) {
+            if let Err(error) = self.runner.runs.end_run(token).await {
+                tracing::warn!(%error, %token, "an abandoned run's token could not be revoked");
+            }
+        }
+        for (session, run) in left {
+            let message = format!("scheduled run of {}: abandoned at shutdown", run.schedule);
+            if let Err(error) = self
+                .runner
+                .sessions
+                .close(
+                    Principal::Kernel,
+                    session,
+                    Some(message),
+                    self.runner.clock.now(),
+                )
+                .await
+            {
+                tracing::warn!(%error, %session, "an abandoned run's session could not be closed");
+            }
+            let mut last = LastRun::new(run.due, run.at, Outcome::Killed).because(
+                Outcome::Killed,
+                "abandoned at shutdown: it had not ended in time",
+            );
+            last.session = Some(session);
+            self.record(&run.schedule, last).await;
+        }
+    }
+
+    async fn record(&self, name: &str, last: LastRun) {
         match last.outcome {
             Outcome::Ran => {
                 tracing::info!(schedule = name, code = ?last.exit_code, "scheduled run ended");
@@ -695,10 +921,16 @@ impl Scheduler {
                 tracing::warn!(schedule = name, outcome = ?last.outcome, detail = ?last.detail, "scheduled run");
             }
         }
-        let mut state = lock(&self.state);
-        state.schedules.insert(name.to_owned(), last);
-        if let Err(error) = save_state(&self.state_path, &state) {
-            tracing::warn!(%error, "the scheduler's state could not be written");
+        lock(&self.state).schedules.insert(name.to_owned(), last);
+        // The file is written and synced on a blocking thread, never under
+        // the std lock (#325 review NOTE).
+        let _turn = self.writes.lock().await;
+        let state = lock(&self.state).clone();
+        let path = self.state_path.clone();
+        match tokio::task::spawn_blocking(move || save_state(&path, &state)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "the scheduler's state could not be written"),
+            Err(error) => tracing::warn!(%error, "the scheduler's state was not written"),
         }
     }
 
@@ -747,10 +979,13 @@ impl Scheduler {
                         Outcome::Missed,
                         "the scheduler could not wake in time; not made up",
                     ),
-                );
+                )
+                .await;
                 after = now;
                 continue;
             }
+            // Only the latest due time is kept: this one has run (a clock
+            // that went back, or a restart, within one interval).
             let ran = lock(&self.state)
                 .schedules
                 .get(&name)
@@ -764,20 +999,34 @@ impl Scheduler {
                     &name,
                     LastRun::new(due, now, Outcome::Skipped)
                         .because(Outcome::Skipped, "its previous run is still running"),
-                );
+                )
+                .await;
                 continue;
             }
             *lock(&self.running).entry(name.clone()).or_default() += 1;
             let me = Arc::clone(&self);
             let manifest = m.clone();
+            // The run checks this before it spawns, so a shutdown that came
+            // before this subscription is not missed.
             let cancel = self.shutdown.subscribe();
             let key = name.clone();
-            lock(&self.runs).spawn(async move {
-                let last = me.runner.run_once(&manifest, due, cancel).await;
-                me.record(&key, last);
+            let mut runs = lock(&self.runs);
+            // Finished runs are reaped here, not kept until shutdown.
+            while let Some(done) = runs.try_join_next() {
+                if let Err(error) = done
+                    && error.is_panic()
+                {
+                    tracing::error!(%error, "a scheduled run panicked");
+                }
+            }
+            runs.spawn(async move {
+                let last = me.runner.run_held(&manifest, due, cancel, &me.held).await;
+                // Ended, token revoked and session closed: no longer
+                // running, before the state file is written.
                 if let Some(n) = lock(&me.running).get_mut(&key) {
                     *n = n.saturating_sub(1);
                 }
+                me.record(&key, last).await;
             });
         }
     }

@@ -434,14 +434,18 @@ assume_boundary = ""       # "" | "container" | "vm"
   - 写 `posture.determined`；
   - 把姿态、摘要和按默认档位预测的执行器证明整体换进内核上下文。审计写不进去时启动失败。
 - 运行中 60 秒比一次挂载表，变了按 `mounts_changed` 重判；每 300 秒按 `periodic` 重判；助手推送新能力时为 `helper_changed`，断开时为 `helper_lost`，重新连上时为 `helper_connected`。摘要变了才写审计、换上下文。
+  - 先记录、后发布：重连的 client、调低的 `reported()` 都在它带来的姿态记录下来之后才发布；断开时先撤下 client 再记录。
+  - 审计拒绝的记录在之后每次查看（挂载间隔与周期）时带着它的助手输入重试，直到写进去；更新的助手输入替换它（#313 re-review）。否则断开或降级会被忘掉，姿态一直声称原来的保护。
+  - 握手里没有能力的 helper 不发布（fail closed：无从预测，spawn 照旧被拒），按挂载间隔重连。
 - 还没接的：
   - 新增个人数据挂载时结束工具执行、重启服务（T06 §4.14），等执行器服务在本进程里接入；
   - 旧摘要下待批事项的取消，等 `ApprovalBroker::cancel_stale`（#298）；
+  - 旧摘要下信封的重新签发，等 T03（#308）；在那之前旧信封以 `envelope_stale` 被拒；
   - `generation_activated`、`host_shares_changed`、`harness_restarted` 三个触发，分别等 T08-7、T14、T11。
 
 ### 4.9 `GET /v2/posture`
 
-允许全部主体（00 §4.3）；`report` 字段只对 `operator`、`host` 返回，其他主体省略。
+允许 `operator`、`host`、`harness`、`tool`、`kernel`（00 §4.3）；`viewer` 在登记脱敏器之前是 403（00 §4.3 表前的说明）。`report` 字段只对 `operator`、`host` 返回，其他主体省略。
 
 ```json
 {

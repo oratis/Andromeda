@@ -10,8 +10,11 @@
 //! revoked (`gateway::LisaTokens`, step 13's `LisaEnvSource`).
 //! [`Booted::serve`] runs step 12, serves the gateway, runs step 13 (the
 //! supervisor, [`Booted::start_services`], spawning through the helper
-//! link) and step 14 (the scheduler, [`Booted::start_scheduler`]), keeps
-//! the helper link and the posture current, and shuts down.
+//! link) and step 14 (the scheduler, [`Booted::start_scheduler`], only
+//! with step 13's supervisor; the pid file; `READY=1` to
+//! `$NOTIFY_SOCKET`, [`crate::ready`]), keeps the helper link and the
+//! posture current, and shuts down within init's 30 s
+//! ([`SERVICES_SHUTDOWN`] has the budget).
 //! Every refusal is a [`StartupFailure`] in the F07 §3.5 shape, also
 //! written to `logs/startup-failure.json` once the layout is known. There
 //! is no path that continues in a weaker configuration.
@@ -22,11 +25,11 @@
 //! - the rest of 8, the boot counter, the fallback to `good`, recovery
 //!   and factory updates: Track B (the T08 stack).
 //!
-//! The executor service over the helper (T06-10) is not a step of its
-//! own: `/v2/exec` answers `sandbox_unavailable` until it is wired. After
-//! step 8, before step 9, the safe-mode marker is read (T04-12):
+//! After step 8, before step 9, the safe-mode marker is read (T04-12):
 //! [`Booted::held`] is what step 13 must not start, and after a rollback
-//! it made, step 13 calls `SafeMode::lisa_ready` once LISA is ready.
+//! it made, step 13 calls `SafeMode::lisa_ready` once LISA is ready. The
+//! executor service over the helper (T06-10) is not a step of its own:
+//! `/v2/exec` answers `sandbox_unavailable` until it is wired.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -65,6 +68,19 @@ use crate::startup::{StartupFailure, Step};
 
 /// How long requests in flight may take once shutdown starts (T04 §4.3).
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long the shutdown gives the scheduler (T04-9): its runs killed,
+/// their tokens revoked and sessions closed, and what is still running
+/// then given back by the scheduler itself. It runs alongside the
+/// requests' [`SHUTDOWN_GRACE`], not after it.
+pub const SCHEDULER_SHUTDOWN: Duration = Duration::from_secs(5);
+/// How long the shutdown waits for the services, in all (T04 §4.6).
+///
+/// Init gives the daemon 30 s after TERM (T12 §4.6; `TimeoutStopSec=30`).
+/// The shutdown keeps to it: the scheduler and the requests together
+/// (5 s), then the services (this), then LISA's token revoked (its retries
+/// take 0.6 s) and the gateway drained (`gateway::DRAIN_LIMIT` twice,
+/// 4 s), then `daemon.stopping`: at most about 25 s.
+pub const SERVICES_SHUTDOWN: Duration = Duration::from_secs(15);
 
 /// The steps this build does not run yet (owners in the module doc).
 pub const PENDING_STEPS: [u8; 1] = [8];
@@ -172,12 +188,17 @@ pub struct Booted {
     /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
     /// with no helper or during an emergency stop (T04-6 part 2).
     pub supervisor: Option<Arc<crate::supervisor::Supervisor>>,
-    /// Step 14's scheduler, once [`Booted::serve`] has run it (T04-9).
+    /// Step 14's scheduler, once [`Booted::serve`] has run it (T04-9);
+    /// `None` when step 13 started no supervisor.
     pub scheduler: Option<Arc<crate::scheduler::Scheduler>>,
     /// What an activation reloads and verifies (T04-11), once
     /// [`Booted::serve`] has run steps 13 and 14: T08-7's `Applier` hands
     /// it to `activation::settle`.
     pub parts: Option<Arc<crate::activation::KernelParts>>,
+    /// `$NOTIFY_SOCKET` as the process found it (`main` sets it): step 14
+    /// sends `READY=1` there once (T12's unit is `Type=notify`). `None`:
+    /// nothing is sent.
+    pub notify_socket: Option<std::ffi::OsString>,
     /// The generation active at this start (step 8).
     pub generation: GenerationId,
     /// The executor service (T06), once boot step 7 has connected the
@@ -407,6 +428,7 @@ async fn boot_locked(
         storage: &storage,
         key: &key,
         secrets: &secrets,
+        kernel_values: &model_gateway.kernel_values,
         context: &context,
     };
     let (approvals, context, session_service) =
@@ -460,6 +482,7 @@ async fn boot_locked(
         supervisor: None,
         scheduler: None,
         parts: None,
+        notify_socket: None,
         generation,
         exec: None,
         posture,
@@ -590,6 +613,8 @@ struct SessionsStart<'a> {
     storage: &'a Storage,
     key: &'a KernelKey,
     secrets: &'a Arc<andromeda_gateway::SecretStore>,
+    /// `lisa_web_token`, kept outside the store, scanned all the same.
+    kernel_values: &'a Arc<crate::gateway::KernelValues>,
     context: &'a Arc<crate::kernel::BootContext>,
 }
 
@@ -638,7 +663,10 @@ impl SessionsStart<'_> {
             issuer: Arc::new(KernelIssuer::new(self.key.key.clone())),
             approvals: Arc::new(broker.clone()),
             ctx: Arc::clone(&context) as Arc<dyn andromeda_runtime::sessions::KernelContext>,
-            secrets: Arc::new(StoredSecrets(Arc::clone(self.secrets))),
+            secrets: Arc::new(StoredSecrets {
+                store: Arc::clone(self.secrets),
+                kernel: Arc::clone(self.kernel_values),
+            }),
         };
         let cfg = SessionConfig {
             max_sessions: usize::try_from(c.limits.max_sessions).unwrap_or(usize::MAX),
@@ -1715,10 +1743,12 @@ impl Booted {
         // starts LISA, whose model requests go through it.
         let gateway = self.model_gateway.serve();
         // Step 13, once the control socket is bound (LISA connects to it),
-        // then step 14.
+        // then step 14: the scheduler and the pid file, and READY=1 once
+        // the listeners serve.
         self.start_services();
         self.start_scheduler();
         self.parts = Some(Arc::new(self.kernel_parts()));
+        let pid_file = self.write_pid_file();
         let (tx, rx) = tokio::sync::watch::channel(false);
         let mut servers = tokio::task::JoinSet::new();
         for (kind, path, listener) in bound {
@@ -1750,6 +1780,7 @@ impl Booted {
                 },
             ))
         };
+        self.notify_ready();
         shutdown.await;
         tracing::info!("shutting down");
         let _ = tx.send(true);
@@ -1760,32 +1791,93 @@ impl Booted {
         {
             tracing::error!("the posture task panicked; the posture was not kept current");
         }
-        self.stop_scheduler().await;
+        self.shut_down(gateway, servers, pid_file).await;
+        Ok(())
+    }
+
+    /// The shutdown after the listeners stopped accepting (T04 §4.3),
+    /// within init's 30 s ([`SERVICES_SHUTDOWN`] has the budget).
+    async fn shut_down(
+        &self,
+        gateway: Option<tokio::task::JoinHandle<()>>,
+        mut servers: tokio::task::JoinSet<()>,
+        pid_file: bool,
+    ) {
         // The gateway stops accepting with the control sockets, at once;
         // its requests in flight run on while the services stop.
         if let Some(gateway) = gateway {
             gateway.abort();
             let _ = gateway.await;
         }
-        if tokio::time::timeout(SHUTDOWN_GRACE, async {
-            while servers.join_next().await.is_some() {}
-        })
-        .await
-        .is_err()
+        // The scheduler stops (no new run, its runs killed and given back)
+        // while the requests in flight get their grace: both within 5 s.
+        let requests = async {
+            if tokio::time::timeout(SHUTDOWN_GRACE, async {
+                while servers.join_next().await.is_some() {}
+            })
+            .await
+            .is_err()
+            {
+                tracing::warn!("requests still running after the grace period; closing them");
+                servers.abort_all();
+            }
+        };
+        tokio::join!(self.stop_scheduler(SCHEDULER_SHUTDOWN), requests);
+        // TERM, then KILL after each service's grace, in reverse start
+        // order (T04 §4.6, shutdown), within SERVICES_SHUTDOWN.
+        if let Some(supervisor) = &self.supervisor
+            && !supervisor.shutdown(SERVICES_SHUTDOWN).await
         {
-            tracing::warn!("requests still running after the grace period; closing them");
-            servers.abort_all();
-        }
-        // TERM, then KILL after each service's grace (T04 §4.3, shutdown).
-        if let Some(supervisor) = &self.supervisor {
-            supervisor.stop_all().await;
+            tracing::warn!(
+                "services still stopping after {}s; the helper kills them when the daemon disconnects",
+                SERVICES_SHUTDOWN.as_secs()
+            );
         }
         // LISA is stopped: its token goes with it now (the next start would
         // revoke it anyway), and LISA gets a new one at its next start.
         self.model_gateway.revoke_lisa().await;
         self.model_gateway.drain().await;
+        if pid_file {
+            Self::remove_pid_file(&self.paths.pid_file());
+        }
         stop(&self.writer, &self.audit, "signal", None).await;
-        Ok(())
+    }
+
+    /// Step 14: `Paths::pid_file()`, for doctor's offline branch (F06 §4,
+    /// T10 §4.8) once the scheduler has started. One that cannot be written
+    /// is logged; the start goes on (step 14 has no failure of its own).
+    /// `true` when written, so the shutdown removes it.
+    fn write_pid_file(&self) -> bool {
+        let path = self.paths.pid_file();
+        let written = path
+            .parent()
+            .map_or(Ok(()), |dir| create_dirs(dir, RUNTIME_MODE))
+            .and_then(|()| crate::ready::write_pid_file(&path, std::process::id()));
+        match written {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, path = %path.display(), "the pid file could not be written");
+                false
+            }
+        }
+    }
+
+    /// At shutdown, before `daemon.stopping`: the pid file goes if it is
+    /// still this process's.
+    fn remove_pid_file(path: &Path) {
+        if let Err(error) = crate::ready::remove_pid_file(path, std::process::id()) {
+            tracing::warn!(%error, path = %path.display(), "the pid file could not be removed");
+        }
+    }
+
+    /// Step 14's last part: `READY=1` to `$NOTIFY_SOCKET`, once, after the
+    /// scheduler, the pid file and the listeners. Nothing when unset.
+    fn notify_ready(&self) {
+        match crate::ready::notify_ready(self.notify_socket.as_deref()) {
+            Ok(true) => tracing::info!("READY=1 sent to $NOTIFY_SOCKET"),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "READY=1 could not be sent to $NOTIFY_SOCKET"),
+        }
     }
 
     /// Startup step 13 (T04-6 part 2): the supervisor over `lisa` and the
@@ -1827,17 +1919,22 @@ impl Booted {
     }
 
     /// Shutdown: no new scheduled run; those running are killed, their
-    /// tokens revoked and their sessions closed.
-    async fn stop_scheduler(&self) {
+    /// tokens revoked and their sessions closed, within `limit`.
+    async fn stop_scheduler(&self, limit: Duration) {
         if let Some(scheduler) = &self.scheduler {
-            scheduler.stop().await;
+            scheduler.stop(limit).await;
         }
     }
 
     /// Startup step 14 (T04-9): the current generation's schedules, each
     /// run spawned through step 7's helper link with a token from steps
     /// 10–11. It runs during an emergency stop too, skipping every run
-    /// while the stop lasts, so a resume needs nothing from it.
+    /// while the stop lasts, so a resume needs nothing from it; likewise
+    /// while safe mode is active. Only after step 13 started its
+    /// supervisor, whose start installs the stop's hooks (the gateway's
+    /// revokes every run token): without them no schedule runs (#325
+    /// review), so no run token is ever issued that a stop could not
+    /// revoke.
     pub fn start_scheduler(&mut self) {
         let link = Arc::new(self.helper.clone()) as Arc<dyn crate::supervisor::Launch>;
         self.start_scheduler_with(link, Arc::new(crate::scheduler::SystemClock));
@@ -1850,6 +1947,13 @@ impl Booted {
         launch: Arc<dyn crate::supervisor::Launch>,
         clock: Arc<dyn crate::scheduler::Clock>,
     ) {
+        if self.supervisor.is_none() {
+            tracing::error!(
+                "step 13 started no supervisor, so the emergency stop's hooks are not installed: \
+                 step 14 runs no schedule"
+            );
+            return;
+        }
         let Some(sessions) = self.session_service.clone() else {
             tracing::error!("no session service: step 14 runs no schedule");
             return;
@@ -1863,6 +1967,8 @@ impl Booted {
             runs: Arc::clone(&self.gateway_start.runs),
             launch,
             stopped: Arc::clone(&self.stopped),
+            safe_mode: self.safe_mode.clone(),
+            preflight: Arc::clone(&self.lisa_preflight),
             basic: crate::supervisor::BasicRequests {
                 path: "/usr/local/bin:/usr/bin:/bin".into(),
                 network: andromeda_core::NetworkNeed::GatewayOnly,
