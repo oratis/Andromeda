@@ -7,7 +7,10 @@
 set -euo pipefail
 
 if [[ $# -eq 0 ]]; then
-  set -- andromeda-executor:launcher_linux andromeda-executor:spawner_linux
+  # T03-15's offline audit tests drop from root to the kernel account per
+  # thread; their root cases only prove anything run as root (#302 review).
+  set -- andromeda-executor:launcher_linux andromeda-executor:spawner_linux \
+    andromeda-runtime:audit_offline
 fi
 
 # The helper tests sweep and kill every process of the harness and tool
