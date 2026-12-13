@@ -217,7 +217,7 @@ andromedad 先在内部创建会话（来源见下）并写入污点 `unknown: t
 | `lisa_heartbeat` | `N heartbeat run`；清单带 `task` 时追加任务名 | `ANDROMEDA_LISA_SURFACE=heartbeat` | `heartbeat` |
 | `lisa_prompt` | `N --approval auto --no-idle --no-reflect "<前缀>\n<prompt>"`，前缀固定为 `[Andromeda 日程 <name>]`，保证不等于子命令名、不以 `--` 开头（F23） | `ANDROMEDA_LISA_SURFACE=prompt` | `heartbeat`（`task` 需要 T01 改动，见 §12） |
 
-墙钟上限取所生成信封的 `wall_seconds`（心跳模板 1800 s，T02 表 A）；超时由 andromedad 经特权助手终止进程组。
+墙钟上限取会话预算与日程清单 `[budget]` 的 `wall_seconds` 中较小的正值，不超过 14 400 秒；两者都没有正值时取 1800 秒（`DEFAULT_WALL_SECONDS`，T04 §4.7）。信封的 `wall_seconds` 限定的是会话里执行命令的时长，个人姿态下心跳模板的 0 表示会话不可执行命令，不是 LISA 进程的上限。超时由 andromedad 经特权助手终止进程组。
 `lisa heartbeat run` 自带运行锁与“主动模式”开关（`src/heartbeat/runner.ts:79-101`），重复触发会被 LISA 自己跳过。
 通道（M2 起）：每个启用的通道一个被监督服务 `N serve --channels <name>`，`ANDROMEDA_LISA_SURFACE=channel`，会话来源 `channel{name}`，由 andromedad 在服务启动时创建并经 `ANDROMEDA_SESSION` 传入。
 

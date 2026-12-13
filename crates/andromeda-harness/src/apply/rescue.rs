@@ -82,6 +82,7 @@ pub fn rollback_leaving_packages(
             now,
         },
         Packages::Leave,
+        None,
     )
 }
 
