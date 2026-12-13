@@ -121,6 +121,12 @@ def main():
                                     f"has {fields[name]}")
     patch_case = json.loads((HERE / "apply-patch-input.json").read_text())
     patch = probe["apply_patch"]
+    # Both ways (#393 review): a key or action LISA adds that the gate does
+    # not know fails, not only a key of the fixture LISA lacks.
+    known = patch_case["schema"]
+    if patch["properties"] != known["properties"] or patch["actions"] != known["actions"]:
+        failures.append(f"LISA's apply_patch entry has properties {patch['properties']} and actions "
+                        f"{patch['actions']}; the gate knows {known['properties']} and {known['actions']}")
     for problem in patch["problems"]:
         failures.append(f"apply-patch-input.json is not LISA's apply_patch input: {problem}")
     if {"category": patch["category"], "targets": patch["targets"]} != patch_case["warden"]:

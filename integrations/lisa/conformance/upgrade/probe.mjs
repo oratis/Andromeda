@@ -184,6 +184,8 @@ async function probe() {
     sandboxMode: workspace.mode,
   });
   const applyPatch = {
+    properties: Object.keys(item?.properties ?? {}).sort(),
+    actions: [...(item?.properties?.action?.enum ?? [])].sort(),
     problems,
     category: patchClass.category,
     targets: [...new Set(patchClass.targets)].sort(),

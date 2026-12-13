@@ -24,7 +24,7 @@ const TOOL_MAP: &str = include_str!("../../../../integrations/lisa/tool-map.toml
 
 /// Output kept in a response; the rest is written to disk (T11 §4.6 `bash`).
 const OUTPUT_BYTES: u64 = 1_048_576;
-/// `bash` without a `timeout`: 60 s, plus 5 s for the executor (T11 §4.6).
+/// `bash` without a `timeout_ms`: 60 s, plus 5 s for the executor (T11 §4.6).
 const DEFAULT_BASH_WALL_SECONDS: u32 = 65;
 /// `andromeda_exec` without `timeout_seconds` (T09 §4.5.3).
 const DEFAULT_EXEC_WALL_SECONDS: u32 = 120;
@@ -188,9 +188,11 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
     Ok(match row.translate {
         Kind::Bash => {
             let command = string(input, "command")?;
+            // `timeout_ms` only: LISA reads nothing else (`tools/bash.ts`),
+            // so a decoy `timeout` must not shorten what is budgeted
+            // (#393 review).
             let wall = input
-                .get("timeout")
-                .or_else(|| input.get("timeout_ms"))
+                .get("timeout_ms")
                 .and_then(Value::as_u64)
                 .map_or(DEFAULT_BASH_WALL_SECONDS, |ms| {
                     u32::try_from(ms.div_ceil(1000).saturating_add(5)).unwrap_or(u32::MAX)
@@ -569,9 +571,10 @@ fn resolve(text: &str, cwd: &Path) -> Result<PathBuf, Refusal> {
 /// action, content?, edits?}]}`. Every patch is judged: `create` and
 /// `update` write their file, `delete` deletes it, so a multi-file patch is
 /// one action per file. A relative path is resolved against the working
-/// directory, as LISA's `fs.resolvePath(ctx.cwd, path)` does. An action LISA
-/// does not know (which it would skip) and anything not shaped like a patch
-/// are refused.
+/// directory the way the other file tools' paths are; that resolution does
+/// not yet match LISA's textual `path.resolve` (links followed before `..`),
+/// a separate v0.2.0 blocker (T11 §4.6). An action LISA does not know (which
+/// it would skip) and anything not shaped like a patch are refused.
 fn apply_patch(patches: Option<&Value>, cwd: &Path) -> Result<Vec<Action>, Refusal> {
     let invalid = |message: String| refuse("invalid_tool_input", message);
     let patches = patches
@@ -783,7 +786,7 @@ mod tests {
         );
         let shell = actions(
             "bash",
-            &json!({"command": "make && make test", "timeout": 120_500}),
+            &json!({"command": "make && make test", "timeout_ms": 120_500}),
             &cwd,
         )
         .unwrap();
@@ -791,6 +794,14 @@ mod tests {
         assert_eq!(shell[0]["program"], "/bin/bash");
         assert_eq!(shell[0]["args"], json!(["-lc", "make && make test"]));
         assert_eq!(shell[0]["limits"]["wall_seconds"], 126);
+        // A decoy `timeout` LISA ignores does not shorten the budget.
+        let decoy = actions(
+            "bash",
+            &json!({"command": "make", "timeout": 1000, "timeout_ms": 600_000}),
+            &cwd,
+        )
+        .unwrap();
+        assert_eq!(json_of(&decoy)[0]["limits"]["wall_seconds"], 605);
         assert!(actions("bash", &json!({}), &cwd).is_err());
     }
 

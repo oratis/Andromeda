@@ -1,21 +1,76 @@
 {
-  "_doc": "T11 §4.6: an apply_patch input in LISA's own shape (src/tools/apply_patch.ts at 016c44cf: {patches: [{path, action, content?, edits?}]}). probe.mjs checks it against the tool's inputSchema and classifies it with LISA's classifier (workspace /workspace); check.py requires `warden`. The gate's test (crates/andromeda-cli/src/gate/translate.rs, apply_patch_judges_every_file_of_lisas_input) translates the same input and requires `actions`, paths relative to the working directory.",
+  "_doc": "T11 §4.6: an apply_patch input in LISA's own shape (src/tools/apply_patch.ts at 016c44cf: {patches: [{path, action, content?, edits?}]}). probe.mjs checks it against the tool's inputSchema and classifies it with LISA's classifier (workspace /workspace); check.py requires `warden`. The gate's test (crates/andromeda-cli/src/gate/translate.rs, apply_patch_judges_every_file_of_lisas_input) translates the same input and requires `actions`, paths relative to the working directory. `schema` is what the gate knows of a patch entry: probe.mjs reports LISA's entry properties and actions, and check.py requires them to be exactly these, so a new key (a move, say) that the gate would ignore fails here.",
   "input": {
     "patches": [
-      {"path": "src/new.rs", "action": "create", "content": "fn main() {}\n"},
-      {"path": "src/lib.rs", "action": "update", "edits": [{"old_string": "old()", "new_string": "new()"}, {"old_string": "a", "new_string": "b", "replace_all": true}]},
-      {"path": "README.md", "action": "update", "content": "# app\n"},
-      {"path": "old/obsolete.rs", "action": "delete"}
+      {
+        "path": "src/new.rs",
+        "action": "create",
+        "content": "fn main() {}\n"
+      },
+      {
+        "path": "src/lib.rs",
+        "action": "update",
+        "edits": [
+          {
+            "old_string": "old()",
+            "new_string": "new()"
+          },
+          {
+            "old_string": "a",
+            "new_string": "b",
+            "replace_all": true
+          }
+        ]
+      },
+      {
+        "path": "README.md",
+        "action": "update",
+        "content": "# app\n"
+      },
+      {
+        "path": "old/obsolete.rs",
+        "action": "delete"
+      }
     ]
   },
   "warden": {
     "category": "delete",
-    "targets": ["/workspace/README.md", "/workspace/old/obsolete.rs", "/workspace/src/lib.rs", "/workspace/src/new.rs"]
+    "targets": [
+      "/workspace/README.md",
+      "/workspace/old/obsolete.rs",
+      "/workspace/src/lib.rs",
+      "/workspace/src/new.rs"
+    ]
   },
   "actions": [
-    ["write_file", "src/new.rs"],
-    ["write_file", "src/lib.rs"],
-    ["write_file", "README.md"],
-    ["delete_file", "old/obsolete.rs"]
-  ]
+    [
+      "write_file",
+      "src/new.rs"
+    ],
+    [
+      "write_file",
+      "src/lib.rs"
+    ],
+    [
+      "write_file",
+      "README.md"
+    ],
+    [
+      "delete_file",
+      "old/obsolete.rs"
+    ]
+  ],
+  "schema": {
+    "properties": [
+      "action",
+      "content",
+      "edits",
+      "path"
+    ],
+    "actions": [
+      "create",
+      "delete",
+      "update"
+    ]
+  }
 }
