@@ -49,7 +49,10 @@ use crate::reload::{
     reload_and_verify,
 };
 use crate::scheduler::Scheduler;
-use crate::supervisor::{EXITED_ZERO, Membership, RELOADED, ServiceState, Supervisor};
+use crate::supervisor::{
+    BLOCKED_PREFIX, EXITED_ZERO, HELD_DETAIL, Membership, RELOADED, STOPPED_DETAIL, ServiceState,
+    Supervisor,
+};
 
 /// A port of another track that has no API to call yet: it fails, so the
 /// change is rolled back, and says what it waits for.
@@ -218,6 +221,14 @@ impl KernelParts {
                 return Err(format!("{name} is no longer supervised"));
             };
             let detail = row.detail.clone().unwrap_or_default();
+            // Kept parked by the reload (`Supervisor::install`): safe mode
+            // holds it, or an emergency stop parked it. Its next start (an
+            // operator's restart, the resume) runs the new manifest; until
+            // then there is no run to verify, and the change is not rolled
+            // back for it (#340 follow-up).
+            if kept_parked(row.state, &detail) {
+                return Ok(());
+            }
             match row.state {
                 ServiceState::Ready => return Ok(()),
                 ServiceState::Stopped if not_run_passes && detail == EXITED_ZERO => return Ok(()),
@@ -236,6 +247,16 @@ impl KernelParts {
                 }
             }
         }
+    }
+}
+
+/// Whether a status row is one a reload keeps parked: held by safe mode,
+/// or parked by an emergency stop.
+fn kept_parked(state: ServiceState, detail: &str) -> bool {
+    match state {
+        ServiceState::Failed => detail == HELD_DETAIL,
+        ServiceState::Stopped => detail == STOPPED_DETAIL || detail.starts_with(BLOCKED_PREFIX),
+        _ => false,
     }
 }
 
