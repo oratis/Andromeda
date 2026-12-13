@@ -367,85 +367,7 @@ fn settle_drift(
 ) -> Result<(), CliError> {
     let drift = apply::scan(store, layout).map_err(|e| store_failed(output, &e))?;
     if !drift.protected.is_empty() {
-        let reverts =
-            apply::revert(store, layout, &drift.protected).map_err(|e| store_failed(output, &e))?;
-        let current = drift.generation;
-        for reverted in &reverts.reverted {
-            append(
-                lock,
-                Record {
-                    kind: "drift.reverted",
-                    summary: format!(
-                        "{} put back to generation {current} (rescue)",
-                        reverted.path
-                    ),
-                    generation: current,
-                    change: None,
-                    data: json!({
-                        "generation": current,
-                        "path": reverted.path,
-                        "found": found(&reverted.found),
-                        "restored": reverted.restored,
-                        "metadata_only": reverted.metadata_only,
-                        "reason": reverted.reason,
-                    }),
-                },
-            )
-            .map_err(|error| {
-                failed(
-                    output,
-                    exit::RUNTIME,
-                    RescueMsg::DriftNotRecorded {
-                        error: sanitize_line(&error),
-                    },
-                )
-            })?;
-        }
-        // A path that could not be put back is recorded too (T08 §4.9,
-        // #373 re-review): `restored: false` and why.
-        for (path, error) in &reverts.failed {
-            append(
-                lock,
-                Record {
-                    kind: "drift.reverted",
-                    summary: format!(
-                        "{path} could not be put back to generation {current} (rescue)"
-                    ),
-                    generation: current,
-                    change: None,
-                    data: json!({
-                        "generation": current,
-                        "path": path,
-                        "restored": false,
-                        "error": error.to_string(),
-                        "code": error.code(),
-                    }),
-                },
-            )
-            .map_err(|error| {
-                failed(
-                    output,
-                    exit::RUNTIME,
-                    RescueMsg::DriftNotRecorded {
-                        error: sanitize_line(&error),
-                    },
-                )
-            })?;
-        }
-        output.line(&Msg::Rescue(RescueMsg::DriftReverted {
-            count: reverts.reverted.len(),
-        }))?;
-        if let Some((path, error)) = reverts.failed.first() {
-            return Err(failed(
-                output,
-                exit::RUNTIME,
-                RescueMsg::DriftUnreverted {
-                    path: sanitize_line(path),
-                    error: sanitize_line(&error.to_string()),
-                    more: reverts.failed.len() - 1,
-                },
-            ));
-        }
+        revert_protected(output, lock, store, layout, &drift)?;
     }
     if !drift.free.is_empty()
         && let Some(adopted) = apply::adopt(store, layout, &drift.free, true, Utc::now())
@@ -474,6 +396,95 @@ fn settle_drift(
             generation: generation.get(),
             count: adopted.paths.len(),
         }))?;
+    }
+    Ok(())
+}
+
+/// The protected half of [`settle_drift`]: every path put back or not is
+/// recorded as `drift.reverted`; one not put back stops the rollback.
+fn revert_protected(
+    output: Output,
+    lock: &VolumeLock,
+    store: &GenerationStore,
+    layout: &ApplyLayout,
+    drift: &apply::Drift,
+) -> Result<(), CliError> {
+    let reverts =
+        apply::revert(store, layout, &drift.protected).map_err(|e| store_failed(output, &e))?;
+    let current = drift.generation;
+    for reverted in &reverts.reverted {
+        append(
+            lock,
+            Record {
+                kind: "drift.reverted",
+                summary: format!(
+                    "{} put back to generation {current} (rescue)",
+                    reverted.path
+                ),
+                generation: current,
+                change: None,
+                data: json!({
+                    "generation": current,
+                    "path": reverted.path,
+                    "found": found(&reverted.found),
+                    "restored": reverted.restored,
+                    "metadata_only": reverted.metadata_only,
+                    "reason": reverted.reason,
+                }),
+            },
+        )
+        .map_err(|error| {
+            failed(
+                output,
+                exit::RUNTIME,
+                RescueMsg::DriftNotRecorded {
+                    error: sanitize_line(&error),
+                },
+            )
+        })?;
+    }
+    // A path that could not be put back is recorded too (T08 §4.9,
+    // #373 re-review): `restored: false` and why.
+    for (path, error) in &reverts.failed {
+        append(
+            lock,
+            Record {
+                kind: "drift.reverted",
+                summary: format!("{path} could not be put back to generation {current} (rescue)"),
+                generation: current,
+                change: None,
+                data: json!({
+                    "generation": current,
+                    "path": path,
+                    "restored": false,
+                    "error": error.to_string(),
+                    "code": error.code(),
+                }),
+            },
+        )
+        .map_err(|error| {
+            failed(
+                output,
+                exit::RUNTIME,
+                RescueMsg::DriftNotRecorded {
+                    error: sanitize_line(&error),
+                },
+            )
+        })?;
+    }
+    output.line(&Msg::Rescue(RescueMsg::DriftReverted {
+        count: reverts.reverted.len(),
+    }))?;
+    if let Some((path, error)) = reverts.failed.first() {
+        return Err(failed(
+            output,
+            exit::RUNTIME,
+            RescueMsg::DriftUnreverted {
+                path: sanitize_line(path),
+                error: sanitize_line(&error.to_string()),
+                more: reverts.failed.len() - 1,
+            },
+        ));
     }
     Ok(())
 }
