@@ -970,8 +970,15 @@ fn restore_backup_refuses_what_it_cannot_trust() {
         .find(|p| p.is_file() && !p.ends_with("manifest.json"))
         .expect("a backed-up file");
     fs::write(&tampered, "tampered").unwrap();
+    let before = v.records().len();
     let output = v.rescue(&["restore-backup", "--yes"], true);
     assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    // The record comes before validation (F07 §4.5's current deviation):
+    // one rescue.invoked for the refused restore, nothing else changed.
+    let records = v.records();
+    assert_eq!(records.len(), before + 1);
+    assert_eq!(records.last().unwrap()["kind"], "rescue.invoked");
+    assert_eq!(records.last().unwrap()["data"]["action"], "restore_backup");
     assert!(
         text(&output.stderr).contains("restore_refused"),
         "{}",

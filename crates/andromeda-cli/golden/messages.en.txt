@@ -316,7 +316,7 @@
 [Rescue::RestoreNext] Start with an image that supports schema 1: a newer image migrates again.
 [Rescue::RestoreOnline] restore-backup works only with andromedad stopped (direct mode): stop it, then run it again.
 [Rescue::RestoreFailed] The restore did not finish (restore_refused): backup/1/sessions.json does not match its manifest. A refused restore changes nothing; one that stopped part way resumes when you run the same command again.
-[Rescue::PermsRefusedLeft] 2 entries were left as they are (listed above): andromedad's startup step 3 refuses them all the same. Remove them by hand if they do not belong, then run fix-perms again.
+[Rescue::PermsRefusedLeft] 2 entries were left as they are (listed above). Look at them and remove them by hand if they do not belong, then run fix-perms again: andromedad's startup step 3 refuses links and special files, and a file with other names is not the kernel's alone.
 [Rescue::SafeModeUnknown] andromedad's health answer does not say whether it is in safe mode, so nothing was changed: see `andromeda rescue status`, or stop andromedad and run `andromeda rescue clear-safe-mode` in direct mode.
 [Rescue::Volume] State volume schema 2 · 41.2 GiB free
 [Rescue::Volume] State volume schema unknown · unknown free
