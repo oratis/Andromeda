@@ -4369,3 +4369,98 @@ async fn health_answers_without_the_generation_store() {
     assert_eq!(body["generation"], Value::Null, "{body}");
     kernel.stop("test").await;
 }
+
+/// A generation `n` on top of the current one with `source`, made current,
+/// its recorded verification `verify`; the kernel then names it.
+fn generation_from(
+    f: &Fixture,
+    kernel: &Booted,
+    n: u64,
+    source: andromeda_harness::store::Source,
+    verify: Option<bool>,
+) {
+    use andromeda_harness::store::{GenerationStore, Manifest, Meta, VerifyCheck, VerifyResult};
+    let g = |n| andromeda_core::GenerationId::new(n).unwrap();
+    let store = GenerationStore::open(&f.home().join("generations")).unwrap();
+    let lock = store.lock().unwrap();
+    let manifest = Manifest {
+        generation: g(n),
+        factory_digest: store.manifest(g(1)).unwrap().factory_digest,
+        entries: Vec::new(),
+    };
+    let meta = Meta {
+        generation: g(n),
+        parent: Some(g(n - 1)),
+        created_at: Utc::now(),
+        source,
+        proposer: "system".into(),
+        session: None,
+        tainted: false,
+        classification: None,
+        title: format!("generation {n}"),
+        verify: verify.map(|ok| VerifyResult {
+            ok,
+            checks: vec![VerifyCheck {
+                name: "policy.load".into(),
+                ok,
+                ms: 3,
+            }],
+        }),
+        factory_conflicts: Vec::new(),
+        marked_good_at: None,
+    };
+    store.write(&lock, &manifest, &meta).unwrap();
+    store.set_current(&lock, g(n)).unwrap();
+    drop(lock);
+    kernel.context.set_generation(g(n), None);
+}
+
+/// T04-16 (a v0.2.0 release blocker): any current generation whose
+/// recorded verification failed degrades the status, whatever its
+/// source: a rollback's own failed verification (`settle` records it
+/// through the same `verify()`), and a drift adoption made on top of a
+/// failed change (an adoption verifies nothing; the failed change is still
+/// in force). A later generation that is not failed clears it.
+#[tokio::test]
+async fn any_failed_current_generation_degrades_whatever_its_source() {
+    use andromeda_daemon::health_generation::{StatusFacts, status};
+    use andromeda_harness::store::Source;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let reported = || async {
+        let (_, body) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+        let verified = body["generation"]["current_verified"].as_bool();
+        let facts = StatusFacts {
+            audit_writable: true,
+            executor_open: true,
+            current_verified: verified,
+            ..StatusFacts::default()
+        };
+        (body["generation"].clone(), status(&facts))
+    };
+    let one = andromeda_core::GenerationId::new(1).unwrap();
+
+    generation_from(&f, &kernel, 2, Source::Rollback { to: one }, Some(false));
+    let (generation, degraded) = reported().await;
+    assert_eq!(generation["current"], 2);
+    assert_eq!(generation["current_verified"], false, "a failed rollback");
+    assert_eq!(degraded, "degraded");
+
+    let change = andromeda_core::ChangeId::new();
+    generation_from(&f, &kernel, 3, Source::Change { change }, Some(false));
+    generation_from(&f, &kernel, 4, Source::Drift {}, None);
+    let (generation, degraded) = reported().await;
+    assert_eq!(generation["current"], 4);
+    assert_eq!(
+        generation["current_verified"], false,
+        "a drift adoption over a failed change"
+    );
+    assert_eq!(degraded, "degraded");
+
+    generation_from(&f, &kernel, 5, Source::Rollback { to: one }, None);
+    let (generation, ok) = reported().await;
+    assert_eq!(generation["current_verified"], Value::Null, "cleared");
+    assert_eq!(ok, "ok");
+    kernel.stop("test").await;
+}

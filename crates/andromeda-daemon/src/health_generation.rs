@@ -2,7 +2,11 @@
 //!
 //! - [`GenerationHealth`]: the current generation, the one `good` points
 //!   at, the current one's review flag (`tainted`, T08 §4.9) and its
-//!   recorded verification (`verify.ok`; `null` before one is recorded).
+//!   recorded verification (`verify.ok`, whatever the generation's source:
+//!   a change, a rollback, a factory update; `null` before one is
+//!   recorded). A drift adoption verifies nothing, so one made on top of a
+//!   change whose verification failed reports that failure
+//!   (`drift::failed_in_force`): the failed change is still in force.
 //!   Generation numbers and flags only: no change contents and no failure
 //!   details, so `viewer` and `tool` get the same object (F06 §3.7).
 //! - [`GenerationView`]: the object read from the store on a blocking
@@ -36,8 +40,9 @@ pub struct GenerationHealth {
     pub good: Option<GenerationId>,
     /// The current generation's review flag (T08 §4.9).
     pub current_tainted: bool,
-    /// The current generation's recorded verification: `None` before one
-    /// is recorded.
+    /// The current generation's recorded verification, whatever its
+    /// source; `false` too while a failed change is in force under drift
+    /// adoptions; `None` before one is recorded.
     pub current_verified: Option<bool>,
 }
 
@@ -52,11 +57,19 @@ pub fn read(store: &GenerationStore) -> Result<Option<GenerationHealth>, String>
         return Ok(None);
     };
     let meta = store.meta(current).map_err(|e| e.to_string())?;
+    let recorded = meta.verify.as_ref().map(|v| v.ok);
+    // Drift adoptions over a failed change: it is still in force.
+    let current_verified =
+        if recorded == Some(false) || crate::drift::failed_in_force(store)?.is_some() {
+            Some(false)
+        } else {
+            recorded
+        };
     Ok(Some(GenerationHealth {
         current,
         good: pointers.good,
         current_tainted: meta.tainted,
-        current_verified: meta.verify.as_ref().map(|v| v.ok),
+        current_verified,
     }))
 }
 
