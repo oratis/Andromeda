@@ -67,6 +67,11 @@ andromeda-daemon.workspace = true
 # rescue's store steps (T10-17) are tested on a real capability store, laid
 # out as andromedad's preflight lays out LISA_HOME.
 andromeda-lisa.workspace = true
+# The rescue tests build volumes through the runtime's fault hooks
+# (`volume::{Faults, Options, ensure_volume_with}`), which are compiled only
+# with `fault-injection` (T03-12). Test builds only: the shipped CLI keeps
+# the plain dependency above.
+andromeda-runtime = { workspace = true, features = ["fault-injection"] }
 # `state import`'s tests cut an import short as a crash would
 # (`go_live_interrupted`); a feature, no new package.
 andromeda-state = { workspace = true, features = ["fault-injection"] }

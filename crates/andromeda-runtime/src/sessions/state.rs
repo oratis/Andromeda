@@ -46,19 +46,65 @@ pub struct CallEntry {
     pub session_grants: Vec<Resource>,
 }
 
+impl CallEntry {
+    /// The entry of a `call` record folded in at `at` under `envelope`.
+    #[must_use]
+    pub fn decided(call: &CallRec, at: DateTime<Utc>, envelope: &Envelope) -> Self {
+        Self {
+            tool: call.tool.clone(),
+            request_digest: call.request_digest.clone(),
+            decision: call.decision.clone(),
+            at,
+            outcome: None,
+            execute: call.execute.clone(),
+            generation: envelope.generation,
+            posture_digest: envelope.posture_digest.clone(),
+            envelope: Some(envelope.id),
+            consumed_by: None,
+            executed_at: None,
+            used_approval: call.used_approval,
+            session_grants: call.session_grants.clone(),
+        }
+    }
+
+    /// An `executed` record for this call, at `at`.
+    fn executed(&mut self, executed: &ExecutedRec, at: DateTime<Utc>) -> Result<(), String> {
+        if self.decision.effect != Effect::Allow || self.execute.is_none() {
+            return Err("`executed` for a call that may not run".into());
+        }
+        if self.consumed_by.is_some() {
+            return Err("a call executed twice".into());
+        }
+        self.consumed_by = Some(executed.exec.clone());
+        self.executed_at = Some(at);
+        Ok(())
+    }
+}
+
 /// The most recent calls, oldest first; a call decided again (an `Ask`
-/// later allowed) moves to the end.
+/// later allowed) moves to the end. The calls that left the window are
+/// remembered by ID only (`older`): their records are in the log, where
+/// the cold path reads them (T03 §4.7.2); any other ID is a call the
+/// session never had, known without reading anything.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecentCalls {
     order: VecDeque<CallId>,
     entries: BTreeMap<CallId, CallEntry>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    older: BTreeSet<CallId>,
 }
 
 impl RecentCalls {
     #[must_use]
     pub fn get(&self, call: CallId) -> Option<&CallEntry> {
         self.entries.get(&call)
+    }
+
+    /// `call` left the window: its entry is only in the log.
+    #[must_use]
+    pub fn is_older(&self, call: CallId) -> bool {
+        self.older.contains(&call)
     }
 
     #[must_use]
@@ -84,10 +130,13 @@ impl RecentCalls {
         if self.entries.insert(call, entry).is_some() {
             self.order.retain(|c| *c != call);
         }
+        // An older call decided again is back in the window.
+        self.older.remove(&call);
         self.order.push_back(call);
         while self.order.len() > RECENT_CALLS {
             if let Some(old) = self.order.pop_front() {
                 self.entries.remove(&old);
+                self.older.insert(old);
             }
         }
     }
@@ -98,21 +147,59 @@ impl RecentCalls {
         }
     }
 
-    /// A call older than the kept calls cannot be checked here; its
-    /// authorization is stale for the executor anyway (T06 §4.12.3).
+    /// A call older than the kept calls is not checked here: the cold path
+    /// checks it (`CallTrail`), which the service consults before it writes
+    /// `executed` for such a call.
     fn set_executed(&mut self, executed: &ExecutedRec, at: DateTime<Utc>) -> Result<(), String> {
-        let Some(entry) = self.entries.get_mut(&executed.call) else {
-            return Ok(());
-        };
-        if entry.decision.effect != Effect::Allow || entry.execute.is_none() {
-            return Err("`executed` for a call that may not run".into());
+        match self.entries.get_mut(&executed.call) {
+            Some(entry) => entry.executed(executed, at),
+            None => Ok(()),
         }
-        if entry.consumed_by.is_some() {
-            return Err("a call executed twice".into());
+    }
+}
+
+/// One call followed through a whole log (the cold path, T03 §4.7.2): its
+/// entry as `SessionState::recent` would hold it if the window kept every
+/// call. Feed it each line after the state has folded it in.
+#[derive(Debug, Clone)]
+pub struct CallTrail {
+    call: CallId,
+    entry: Option<CallEntry>,
+}
+
+impl CallTrail {
+    #[must_use]
+    pub fn new(call: CallId) -> Self {
+        Self { call, entry: None }
+    }
+
+    /// Follow `line`, which `state` has just folded in.
+    ///
+    /// # Errors
+    /// An `executed` record the call does not allow (as the fold refuses it).
+    pub fn follow(&mut self, state: &SessionState, line: &SessionLine) -> Result<(), String> {
+        match &line.rec {
+            SessionRec::Call(c) if c.decision.call == self.call => {
+                self.entry = Some(CallEntry::decided(c, line.ts, &state.envelope));
+            }
+            SessionRec::Outcome(o) if o.call == self.call => {
+                if let Some(entry) = &mut self.entry {
+                    entry.outcome = Some((**o).clone());
+                }
+            }
+            SessionRec::Executed(e) if e.call == self.call => {
+                if let Some(entry) = &mut self.entry {
+                    entry.executed(e, line.ts)?;
+                }
+            }
+            _ => {}
         }
-        entry.consumed_by = Some(executed.exec.clone());
-        entry.executed_at = Some(at);
         Ok(())
+    }
+
+    #[must_use]
+    pub fn into_entry(self) -> Option<CallEntry> {
+        self.entry
     }
 }
 
@@ -350,21 +437,7 @@ impl SessionState {
         self.confirmed.extend(call.newly_confirmed.iter().cloned());
         self.recent.put(
             call.decision.call,
-            CallEntry {
-                tool: call.tool.clone(),
-                request_digest: call.request_digest.clone(),
-                decision: call.decision.clone(),
-                at,
-                outcome: None,
-                execute: call.execute.clone(),
-                generation: self.envelope.generation,
-                posture_digest: self.envelope.posture_digest.clone(),
-                envelope: Some(self.envelope.id),
-                consumed_by: None,
-                executed_at: None,
-                used_approval: call.used_approval,
-                session_grants: call.session_grants.clone(),
-            },
+            CallEntry::decided(call, at, &self.envelope),
         );
     }
 }
