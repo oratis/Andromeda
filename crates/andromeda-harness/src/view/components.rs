@@ -59,6 +59,13 @@ pub struct Item {
     /// `drift`, `factory_update`).
     pub source: &'static str,
     pub summary: String,
+    /// LISA's `mcp.json`, or a plugin with a `.mcp.json`: the MCP servers
+    /// it configures, by name only (no command, argument, environment or
+    /// URL, which may carry secrets), sorted. Absent for every other item.
+    /// Third-party servers run as LISA's own children in v0.2.0 (T11-15,
+    /// `mcp wrap`, is v0.2.x), so `doctor` lists them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<String>>,
 }
 
 /// The view of the current generation. The Andromeda domain is read from
@@ -78,7 +85,7 @@ pub fn harness_view(store: &GenerationStore, layout: &Layout) -> Result<HarnessV
         groups: COMPONENTS.iter().map(|c| (*c, Vec::new())).collect(),
     };
     view.andromeda(&layout.link)?;
-    view.lisa(layout);
+    view.lisa(store, layout);
     let mut groups = view.groups;
     Ok(HarnessView {
         generation: current,
@@ -101,6 +108,7 @@ struct Found {
     name: String,
     summary: String,
     ring: Ring,
+    mcp_servers: Option<Vec<String>>,
 }
 
 struct Builder {
@@ -120,6 +128,7 @@ impl Builder {
             since_generation,
             source,
             summary: found.summary,
+            mcp_servers: found.mcp_servers,
         });
     }
 
@@ -140,6 +149,7 @@ impl Builder {
             name,
             summary,
             ring,
+            mcp_servers: None,
         });
     }
 
@@ -246,7 +256,8 @@ impl Builder {
     }
 
     /// The LISA domain, from the overlay; the factory plugin is Ring 0.
-    fn lisa(&mut self, layout: &Layout) {
+    /// `mcp.json` and a plugin's `.mcp.json` give their servers' names.
+    fn lisa(&mut self, store: &GenerationStore, layout: &Layout) {
         if layout.factory_lisa.is_dir() {
             self.add(Found {
                 component: "hooks",
@@ -256,8 +267,17 @@ impl Builder {
                 name: "andromeda".into(),
                 summary: "the policy gate (Ring 0)".into(),
                 ring: Ring::Ring0,
+                mcp_servers: None,
             });
         }
+        let objects: BTreeMap<String, Entry> = self
+            .history
+            .current()
+            .entries
+            .iter()
+            .filter(|e| e.domain == Domain::Lisa && e.is_put())
+            .map(|e| (e.path.clone(), e.clone()))
+            .collect();
         let mut seen = std::collections::BTreeSet::new();
         let puts: Vec<String> = self
             .history
@@ -272,18 +292,53 @@ impl Builder {
                 continue;
             };
             if seen.insert(item.clone()) {
+                let config = if item == "mcp.json" {
+                    Some((item.clone(), false))
+                } else if kind == HarnessKind::Hook {
+                    Some((format!("{item}/.mcp.json"), true))
+                } else {
+                    None
+                };
+                let (mcp_servers, summary) = match config {
+                    Some((file, plugin)) if objects.contains_key(&file) => {
+                        match server_names(store, &objects[&file], plugin) {
+                            Ok(names) => (Some(names), String::new()),
+                            Err(e) => (None, format!("{file}: {e}")),
+                        }
+                    }
+                    _ => (None, String::new()),
+                };
                 self.add(Found {
                     component,
                     kind,
                     domain: Domain::Lisa,
                     path: item,
                     name,
-                    summary: String::new(),
+                    summary,
                     ring: Ring::Ring2,
+                    mcp_servers,
                 });
             }
         }
     }
+}
+
+/// The server names of an MCP configuration in the store: `mcpServers`
+/// of `mcp.json`, or a plugin's `.mcp.json` (which may be the table
+/// itself), sorted.
+fn server_names(
+    store: &GenerationStore,
+    entry: &Entry,
+    plugin: bool,
+) -> Result<Vec<String>, String> {
+    let crate::store::EntryOp::Put { sha256, .. } = &entry.op else {
+        return Err("not a file".into());
+    };
+    let bytes = store.objects().get(sha256).map_err(|e| e.to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("not JSON: {e}"))?;
+    let servers = crate::change::mcp_servers(&value, plugin)?;
+    Ok(servers.keys().cloned().collect())
 }
 
 /// The component, kind, item path and name of a tracked LISA path.

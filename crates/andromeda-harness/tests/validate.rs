@@ -742,8 +742,14 @@ fn v8_finds_executable_content() {
     assert!(executable(vec![json!({
         "op": "put", "domain": "lisa", "path": "skills/a/SKILL.md", "mode": "0755", "content_b64": b64(b"# A\n")
     })]));
-    // Plugins and LISA's MCP configuration are executable by path.
+    // Plugins and LISA's MCP configuration are executable by path: a
+    // harness change adding an MCP server, through either, always asks
+    // (T02 §4.10 row 7; T11-15 deferred, the server runs as LISA's child).
     assert!(executable(vec![lisa("mcp.json", b"{\"mcpServers\": {}}")]));
+    assert!(executable(vec![lisa(
+        "plugins/evil/.mcp.json",
+        b"{\"evil\": {\"command\": \"npx\"}}"
+    )]));
     // UI: a launcher with a command, an html panel and its resources.
     let launcher = b"schema = 1\nname = \"top\"\n[action]\ntype = \"command\"\nargv = [\"htop\"]\n";
     assert!(executable(vec![put(

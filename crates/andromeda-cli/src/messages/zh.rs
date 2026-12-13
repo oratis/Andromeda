@@ -983,6 +983,30 @@ fn doctor(message: &DoctorMsg) -> String {
             }
             line
         }
+        DoctorMsg::McpServersNone => "LISA 没有配置第三方 MCP 服务器".to_owned(),
+        DoctorMsg::McpServersUnsandboxed { servers, unnamed } => {
+            let mut line = if servers.is_empty() {
+                String::from("LISA 有第三方 MCP 配置")
+            } else {
+                format!(
+                    "{} 个第三方 MCP 服务器：{}",
+                    servers.len(),
+                    servers.join("、")
+                )
+            };
+            if !unnamed.is_empty() {
+                let _ = write!(
+                    line,
+                    "{}{}（这里列不出服务器名）",
+                    if servers.is_empty() { "，在 " } else { "；另在 " },
+                    unnamed.join("、")
+                );
+            }
+            line.push_str(
+                "。本版本里它们不在执行器的沙箱中：本地服务器作为 LISA 自己的子进程运行，带着 LISA 的权限与环境，直到 `andromeda mcp wrap`（v0.2.x）；它们的结果会给会话打上污点",
+            );
+            line
+        }
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,

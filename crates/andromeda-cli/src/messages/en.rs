@@ -1110,6 +1110,36 @@ fn doctor(message: &DoctorMsg) -> String {
             }
             line
         }
+        DoctorMsg::McpServersNone => "no third-party MCP server is configured for LISA".to_owned(),
+        DoctorMsg::McpServersUnsandboxed { servers, unnamed } => {
+            let mut line = if servers.is_empty() {
+                String::from("LISA has third-party MCP configuration")
+            } else {
+                format!(
+                    "{} third-party MCP server(s): {}",
+                    servers.len(),
+                    servers.join(", ")
+                )
+            };
+            if !unnamed.is_empty() {
+                let _ = write!(
+                    line,
+                    "{} {} (servers not named here)",
+                    if servers.is_empty() {
+                        " in"
+                    } else {
+                        "; also in"
+                    },
+                    unnamed.join(", ")
+                );
+            }
+            line.push_str(
+                ". In this version they are not sandboxed by the executor: a local server runs \
+                 as LISA's own child, with LISA's privileges and environment, until `andromeda \
+                 mcp wrap` (v0.2.x); their results taint the session",
+            );
+            line
+        }
         DoctorMsg::Approvals {
             pending,
             oldest_seconds,

@@ -623,6 +623,55 @@ fn from_health(health: &Value) -> Vec<Check> {
     vec![generation, approvals, stopped, audit, disk]
 }
 
+/// `mcp_servers` (T11-15 deferred to v0.2.x, coordinator 2026-12-13): the
+/// third-party MCP servers the current generation configures for LISA,
+/// by name, from `GET /v2/harness` (`mcp_servers` on `mcp.json` and on
+/// plugins with a `.mcp.json`; the factory plugin is never among them).
+/// Any warns: in v0.2.0 they are not sandboxed by the executor. A
+/// configuration the answer does not name servers for (it does not parse,
+/// or an andromedad from before the field) is said too, by path.
+fn mcp_servers(answer: &Answer, principal: &str) -> Check {
+    const NAME: &str = "mcp_servers";
+    if let Some(skip) = unanswered(NAME, answer, principal) {
+        return skip;
+    }
+    let Answer::Body(body) = answer else {
+        return check(NAME, Status::Skip, DoctorMsg::NotReported);
+    };
+    let mut servers = Vec::new();
+    let mut unnamed = Vec::new();
+    let items = body["components"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|c| c["items"].as_array().into_iter().flatten());
+    for item in items {
+        if item["domain"] != "lisa" || item["path"] == "plugins/andromeda" {
+            continue;
+        }
+        let path = item["path"].as_str().unwrap_or_default();
+        let plugin = path.strip_prefix("plugins/");
+        if let Some(names) = item.get("mcp_servers").and_then(Value::as_array) {
+            servers.extend(names.iter().filter_map(text).map(|name| {
+                plugin.map_or_else(|| name.clone(), |p| format!("{name} (plugin {p})"))
+            }));
+        } else {
+            let summary = item["summary"].as_str().unwrap_or_default();
+            if path == "mcp.json" || summary.contains(".mcp.json: ") {
+                unnamed.push(sanitize_line(path));
+            }
+        }
+    }
+    if servers.is_empty() && unnamed.is_empty() {
+        return check(NAME, Status::Pass, DoctorMsg::McpServersNone);
+    }
+    check(
+        NAME,
+        Status::Warn,
+        DoctorMsg::McpServersUnsandboxed { servers, unnamed },
+    )
+}
+
 /// `cli_path`: where `andromeda` resolves on `PATH`, against the install
 /// layout's `expected` (T10 §4.12).
 fn cli_path(path: Option<&std::ffi::OsStr>, expected: &Path) -> Check {
@@ -944,6 +993,7 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     let posture_answer = ask(&client, output, "/v2/posture");
     let services_answer = ask(&client, output, "/v2/services");
     let providers_answer = ask(&client, output, "/v2/models/providers");
+    let harness_answer = ask(&client, output, "/v2/harness");
     let (identity, principal) = identity(&whoami);
     let mut checks = vec![
         check(
@@ -966,6 +1016,7 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     checks.extend(posture(&posture_answer, &principal, &withdrawn_file()));
     checks.extend(services(&services_answer, &principal, &health));
     checks.push(providers(&providers_answer, &principal));
+    checks.push(mcp_servers(&harness_answer, &principal));
     checks.extend(from_health(&health));
     checks.extend(local_checks());
     let mut bodies = Map::new();
