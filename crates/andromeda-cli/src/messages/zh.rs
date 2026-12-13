@@ -1204,11 +1204,16 @@ fn console(message: &ConsoleMsg) -> String {
         ConsoleMsg::Refused { reason } => format!(" 没有做：{reason}"),
         ConsoleMsg::Help => "   1–7 Tab：切换屏 · j k ↑ ↓ g G PgUp PgDn：移动 · Enter Esc：详情、返回 · \
                              a s d：批准一次、本会话内允许、拒绝 · Space D：标记、拒绝已标记（没有批量批准）· \
-                             / 过滤 · h 已处理 · x 原始 JSON · r 刷新 · q 退出 · 按任意键关闭"
+                             / 过滤 · h 已处理 · x 原始 JSON · c 取消任务 · f 跟随审计 · = 与当前代际对比 · \
+                             R 回滚、重启 · p 固定 · m 标记良好 · S S 紧急停止 · U 恢复 · r 刷新 · q 退出 · 按任意键关闭"
             .to_owned(),
-        ConsoleMsg::Later { tab } => {
-            format!("   第 {tab} 屏随下一个 console 工作项（T10-16）提供。")
-        }
+        // The screens' lines (T10-16): each helper answers its own and
+        // leaves the rest empty; `no_message_renders_empty` holds them to it.
+        _ => [console_screen, console_state, console_act]
+            .iter()
+            .map(|render| render(message))
+            .find(|text| !text.is_empty())
+            .unwrap_or_default(),
     }
 }
 
@@ -1313,6 +1318,207 @@ fn console_prompt(message: &ConsoleMsg) -> String {
             format!(" 拒绝已标记的 {count} 项：回车拒绝，Esc 取消")
         }
         ConsoleMsg::FilterPrompt { typed } => format!(" 过滤（回车应用，Esc 清除）：{typed}"),
+        _ => String::new(),
+    }
+}
+
+fn console_screen(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::NotServedRoute { route } => format!("   这个 andromedad 还不提供 {route}。"),
+        ConsoleMsg::Loading => "   正在询问 andromedad……".to_owned(),
+        ConsoleMsg::RefreshKeys => " r 刷新   q 退出".to_owned(),
+        ConsoleMsg::TasksHeader => {
+            "   任务      状态                修订  动作  事件   更新时间 意图".to_owned()
+        }
+        ConsoleMsg::TaskRow {
+            id,
+            state,
+            revision,
+            actions,
+            events,
+            updated,
+            intent,
+        } => format!(
+            "{id:<9} {state:<19} {revision:<5} {actions:<5} {events:<6} {updated:<8} {intent}"
+        ),
+        ConsoleMsg::TasksEmpty => "   没有任务。".to_owned(),
+        ConsoleMsg::TasksKeys => {
+            " Enter 详情（最近 50 条事件）   c 取消（转 cancelling）   r 刷新".to_owned()
+        }
+        ConsoleMsg::AuditHeader { follow, filter } => format!(
+            " 跟随 {} · 过滤 {}",
+            if *follow { "●" } else { "○" },
+            filter.as_deref().unwrap_or("无")
+        ),
+        ConsoleMsg::AuditRow {
+            seq,
+            ts,
+            principal,
+            kind,
+            session,
+            summary,
+        } => format!("{seq:<7} {ts:<10} {principal:<9} {kind:<20} {session:<9} {summary}"),
+        ConsoleMsg::AuditEmpty => "   还没有审计记录。".to_owned(),
+        ConsoleMsg::AuditKeys => " f 跟随开关   / 过滤   Enter 记录详情   g/G 首尾".to_owned(),
+        ConsoleMsg::BudgetHeader => {
+            "   范围               请求              输入 token             输出 token             花费"
+                .to_owned()
+        }
+        ConsoleMsg::BudgetScope { scope, key } => match scope.as_str() {
+            "day" => "今日合计".to_owned(),
+            "month" => "本月合计".to_owned(),
+            "session" => format!("会话 {key}"),
+            "source" => format!("来源 {key}"),
+            _ => format!("{scope} {key}"),
+        },
+        ConsoleMsg::BudgetRow {
+            scope,
+            requests,
+            tokens_in,
+            tokens_out,
+            cost,
+            exhausted,
+        } => format!(
+            "   {} {requests:<17} {tokens_in:<22} {tokens_out:<22} {cost}{}",
+            pad_columns(scope, 18),
+            exhausted
+                .as_ref()
+                .map_or_else(String::new, |d| format!("   {d} 已用尽"))
+        ),
+        ConsoleMsg::BudgetProviders { text } => format!("   按服务商：{text}"),
+        ConsoleMsg::BudgetNone => "   没有设了上限的预算。".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn console_state(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::GenerationsHeader => {
+            "    代际  时间         来源                            标记               标题".to_owned()
+        }
+        ConsoleMsg::GenerationRow { .. } => generation_row(message),
+        ConsoleMsg::GenerationsEmpty => "   没有代际。".to_owned(),
+        ConsoleMsg::GenerationsKeys => {
+            " Enter 详情   = 与当前对比   R 回滚到此   p 固定/取消   m 标记良好".to_owned()
+        }
+        ConsoleMsg::ServicesHeader => {
+            "   名称      账户     状态       PID     已运行   窗口内重启 内存".to_owned()
+        }
+        ConsoleMsg::ServiceRow {
+            name,
+            account,
+            state,
+            pid,
+            uptime,
+            restarts,
+            memory,
+        } => format!(
+            "{name:<9} {account:<8} {state:<10} {pid:<7} {uptime:<8} {restarts:<10} {memory}"
+        ),
+        ConsoleMsg::ServicesInternal { text } => format!("   内部：{text}"),
+        ConsoleMsg::ServicesEmpty => "   没有服务。".to_owned(),
+        ConsoleMsg::ServicesKeys => " R 重启所选   l 查看日志尾部   r 刷新".to_owned(),
+        ConsoleMsg::StopState { stopped, since, by } => match (stopped, since, by) {
+            (false, ..) => " 状态：● 运行中".to_owned(),
+            (true, since, by) => format!(
+                " 状态：■ 已停止（{} 起，{}）",
+                since.as_deref().unwrap_or("?"),
+                by.as_deref().unwrap_or("?")
+            ),
+        },
+        ConsoleMsg::StopWill => {
+            " 紧急停止会：终止全部 agent 身份的进程；停止 lisa 与常驻服务；模型网关拒绝一切请求；暂停日程。"
+                .to_owned()
+        }
+        ConsoleMsg::StopWont => {
+            " 不会：删除任何数据、回滚代际、撤销已发出的外部请求。停止状态跨重启保持。".to_owned()
+        }
+        ConsoleMsg::StopKeys { stopped } => if *stopped {
+            " U 恢复（输入确认码）"
+        } else {
+            " S 立即停止（再按一次 S 确认）"
+        }
+        .to_owned(),
+        ConsoleMsg::OverlayKeys => " j/k PgUp/PgDn 移动   Esc 返回".to_owned(),
+        ConsoleMsg::DiffNone => "   没有差异。".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn generation_row(message: &ConsoleMsg) -> String {
+    let ConsoleMsg::GenerationRow {
+        generation,
+        current,
+        good,
+        pinned,
+        time,
+        source,
+        title,
+    } = message
+    else {
+        return String::new();
+    };
+    let marks: Vec<&str> = [(*current, "当前"), (*good, "良好"), (*pinned, "已固定")]
+        .into_iter()
+        .filter_map(|(on, word)| on.then_some(word))
+        .collect();
+    let marks = if marks.is_empty() {
+        "-".to_owned()
+    } else {
+        marks.join("、")
+    };
+    let star = if *current { "*" } else { " " };
+    format!(
+        "{star}{generation:<5} {time:<12} {source:<31} {} {title}",
+        pad_columns(&marks, 18)
+    )
+}
+
+fn console_act(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::CancelPrompt { id, to } => {
+            format!(" 把任务 {id} 转为 {to}：回车确认，Esc 取消")
+        }
+        ConsoleMsg::CannotCancel { state } => format!(" {state} 状态的任务不能取消"),
+        ConsoleMsg::RollbackPrompt {
+            generation,
+            code,
+            typed,
+        } => format!(" 回滚到第 {generation} 代：输入 {code} 后回车，Esc 取消：{typed}"),
+        ConsoleMsg::PinPrompt { generation, pin } => format!(
+            " {}第 {generation} 代：回车确认，Esc 取消",
+            if *pin { "固定" } else { "取消固定" }
+        ),
+        ConsoleMsg::MarkGoodPrompt { generation } => {
+            format!(" 把第 {generation} 代标记为良好（并清除待复核）：回车确认，Esc 取消")
+        }
+        ConsoleMsg::RestartPrompt {
+            service,
+            code,
+            typed,
+        } => format!(" 重启 {service}：输入 {code} 后回车，Esc 取消：{typed}"),
+        ConsoleMsg::StopPrompt => " 再按一次 S 立即全部停止，按其他键取消".to_owned(),
+        ConsoleMsg::ResumePrompt { code, typed } => {
+            format!(" 恢复：输入 {code} 后回车，Esc 取消：{typed}")
+        }
+        ConsoleMsg::AuditFilterPrompt { typed } => {
+            format!(" 按种类过滤（回车应用，Esc 清除）：{typed}")
+        }
+        ConsoleMsg::TaskMoved { id, to } => format!(" 任务 {id} 已转为 {to}"),
+        ConsoleMsg::RolledBack { generation } => {
+            format!(" 已回滚：生成了内容同第 {generation} 代的新代际")
+        }
+        ConsoleMsg::PinDone { generation, pin } => format!(
+            " 第 {generation} 代已{}",
+            if *pin { "固定" } else { "取消固定" }
+        ),
+        ConsoleMsg::MarkedGood { generation } => format!(" 第 {generation} 代已标记为良好"),
+        ConsoleMsg::Restarting { service } => format!(" 正在重启 {service}"),
+        ConsoleMsg::StoppedNow => " 已停止。按 U 恢复。".to_owned(),
+        ConsoleMsg::ResumedNow => " 已恢复".to_owned(),
+        ConsoleMsg::AlreadyStopped => " 已经是停止状态".to_owned(),
+        ConsoleMsg::NotStopped => " 没有处于停止状态".to_owned(),
+        ConsoleMsg::LogsLater => " andromedad 还不提供服务日志：请看状态卷上的 logs/".to_owned(),
         _ => String::new(),
     }
 }

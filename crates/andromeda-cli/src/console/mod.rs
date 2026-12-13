@@ -1,7 +1,8 @@
-//! `andromeda console` (T10 §4.7; T10-15): the operator's terminal view of
-//! andromedad. This part has the frame (event loop, polling threads, top
-//! bar, tabs) and the pending screen with the call and change details; the
-//! other screens and `--viewer` come with T10-16.
+//! `andromeda console` (T10 §4.7; T10-15, T10-16): the operator's terminal
+//! view of andromedad: the frame (event loop, polling threads, top bar,
+//! tabs), the pending screen with the call and change details (T10-15),
+//! and tasks, audit, budget, generations, services and the emergency stop
+//! ([`screens`], T10-16). `--viewer` is v0.3 (T10-16's note in T10 §8).
 //!
 //! It starts only for the operator (`GET /v2/whoami`), on a terminal
 //! (stdin and stdout, not `TERM=dumb`), and never in the agent's working
@@ -9,7 +10,7 @@
 //! running as the harness or tool account (Linux, `/proc/<pid>/status`).
 //! The kernel checks a decision's surface as well (F04 §6.2).
 //!
-//! The main thread reads keys and draws; two threads poll ([`poll`]).
+//! The main thread reads keys and draws; three threads poll ([`poll`]).
 //! Drawing follows events (data, keys, a resize), and once a second for the
 //! countdowns. Decisions go through the same checks as `approvals approve`
 //! (the digest recomputed, a code typed, only after the whole item was on
@@ -17,6 +18,7 @@
 
 mod app;
 mod poll;
+mod screens;
 mod ui;
 
 use std::io::IsTerminal as _;
@@ -277,7 +279,7 @@ pub(crate) fn run(context: &Context) -> Result<(), CliError> {
     let codes = Box::new(|| crate::cmd::control::code().ok());
     let mut app = App::new(output, operator, codes);
     let (tx, rx) = mpsc::channel();
-    poll::start(&context.socket, &tx);
+    poll::start(&context.socket, &tx, &app.watch);
     drop(tx);
     let client = context.client();
     loop {
@@ -319,7 +321,22 @@ fn run_keys(client: &Client, output: Output, app: &mut App, key: event::KeyEvent
                     Err(error) => app.failed(failure_text(output, client, &error)),
                 }
             }
-            Command::Refresh => app.on_polled(poll::pending_now(client)),
+            Command::Refresh => refresh(client, app),
+            Command::Fetch { what, path } => match client.send(Method::Get, &path, None) {
+                Ok(answer) => app.fetched(&what, &answer),
+                Err(error) => app.failed(screen_failure(output, client, &error)),
+            },
+            Command::Act { path, body, done } => {
+                match client.send(Method::Post, &path, body.as_ref()) {
+                    Ok(_) => app.status = Some(done),
+                    Err(error) => app.failed(screen_failure(output, client, &error)),
+                }
+                // What the action changed shows at once.
+                if let Ok(health) = client.send(Method::Get, "/v2/health", None) {
+                    app.on_polled(app::Polled::Health(health));
+                }
+                refresh(client, app);
+            }
             Command::Handled => handled(client, app),
             Command::Decide { id, body } => outcomes.push(decide(client, output, &id, &body)),
         }
@@ -331,6 +348,20 @@ fn run_keys(client: &Client, output: Output, app: &mut App, key: event::KeyEvent
         }
     }
     false
+}
+
+/// `r`: the shown screen now.
+fn refresh(client: &Client, app: &mut App) {
+    if app.tab == 1 {
+        app.on_polled(poll::pending_now(client));
+    } else if let Some(polled) = poll::screen_now(client, app.tab) {
+        app.on_polled(polled);
+    }
+}
+
+/// A screen's failed request in one line, in the CLI's words.
+fn screen_failure(output: Output, client: &Client, error: &ClientError) -> String {
+    sanitize_line(&CliError::from_client(error, client, output).message)
 }
 
 /// The handled section's items (`h`).

@@ -543,8 +543,9 @@ fn the_frame_shows_what_andromedad_says() {
     press(&mut app, &[KeyCode::Char('3')]);
     assert_eq!(app.tab, 3);
     let text = draw(&mut app);
-    assert!(text.contains("T10-16"), "{text}");
+    assert!(text.contains("Following"), "{text}");
     assert!(text.contains("connection lost"), "{text}");
+    press(&mut app, &[KeyCode::Char('1')]);
     press(&mut app, &[KeyCode::Char('?')]);
     assert!(draw(&mut app).contains("no batch approval"));
     press(&mut app, &[KeyCode::Char('z')]);
@@ -808,4 +809,367 @@ fn snapshots() {
     press(&mut app, &[KeyCode::Esc]);
     app.opened(fixed(change()), now);
     crate::golden::assert_golden("console/change.en.txt", &screen_text(&mut app, 80, 40, now));
+}
+
+// Screens 2–7 (T10-16).
+
+use super::screens::{self, Fetch, TabPrompt};
+use std::sync::atomic::Ordering;
+
+fn on_tab(tab: usize, answer: Value) -> App {
+    let mut app = app();
+    press(
+        &mut app,
+        &[KeyCode::Char(
+            char::from_digit(u32::try_from(tab).unwrap(), 10).unwrap(),
+        )],
+    );
+    assert_eq!(app.tab, tab);
+    app.on_polled(Polled::Screen { tab, answer });
+    app
+}
+
+fn act(commands: &[Command]) -> (&str, Option<&Value>, &ConsoleMsg) {
+    let [Command::Act { path, body, done }] = commands else {
+        panic!("{commands:?}")
+    };
+    (path.as_str(), body.as_ref(), done)
+}
+
+/// The visible-tab thread asks only for the screen shown: it follows the
+/// tab, and tabs 1 and 7 have no route of their own (T10 §4.7: screens
+/// not shown are not asked).
+#[test]
+fn screens_ask_only_for_what_they_show() {
+    let mut app = app();
+    for (key, tab) in [('2', 2), ('5', 5), ('7', 7), ('1', 1)] {
+        press(&mut app, &[KeyCode::Char(key)]);
+        assert_eq!(app.watch.tab.load(Ordering::Relaxed), tab);
+    }
+    press(&mut app, &[KeyCode::Tab, KeyCode::Tab]);
+    assert_eq!(app.watch.tab.load(Ordering::Relaxed), 3);
+    assert_eq!(screens::route(1, None), None);
+    assert_eq!(screens::route(7, None), None);
+    assert_eq!(screens::route(4, None).as_deref(), Some("/v2/usage"));
+    assert_eq!(
+        screens::route(3, Some(48236)).as_deref(),
+        Some("/v2/audit?after_seq=48236&limit=100&wait_seconds=25")
+    );
+}
+
+/// The audit screen keeps each record once, newest first, at most 1000;
+/// `/` filters by kind; `f` stops and starts following; Enter shows the
+/// record whole.
+#[test]
+fn the_audit_screen_follows_and_filters() {
+    let record = |seq: u64, kind: &str| {
+        json!({"seq": seq, "kind": kind, "principal": "harness",
+        "ts": "2026-12-03T15:21:07.104Z", "summary": format!("record {seq}")})
+    };
+    let mut app = on_tab(
+        3,
+        json!({"records": [record(2, "call.authorized"), record(1, "approval.requested")]}),
+    );
+    app.on_polled(Polled::Screen {
+        tab: 3,
+        answer: json!({"records": [record(2, "call.authorized"), record(3, "approval.decided")]}),
+    });
+    let seqs: Vec<u64> = app
+        .audit
+        .records
+        .iter()
+        .map(|r| r["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(seqs, [3, 2, 1]);
+    press(&mut app, &[KeyCode::Char('/')]);
+    typed(&mut app, "approval.");
+    press(&mut app, &[KeyCode::Enter]);
+    assert_eq!(app.audit.visible().len(), 2);
+    let text = draw(&mut app);
+    assert!(text.contains("filter approval."), "{text}");
+    press(&mut app, &[KeyCode::Char('f')]);
+    assert!(!app.watch.follow.load(Ordering::Relaxed));
+    press(&mut app, &[KeyCode::Down, KeyCode::Enter]);
+    assert!(
+        app.overlay
+            .as_ref()
+            .unwrap()
+            .lines
+            .iter()
+            .any(|l| l.contains("\"seq\": 1"))
+    );
+    press(&mut app, &[KeyCode::Esc]);
+    assert!(app.overlay.is_none());
+    let many: Vec<Value> = (10..1200)
+        .map(|seq| record(seq, "call.authorized"))
+        .collect();
+    app.on_polled(Polled::Screen {
+        tab: 3,
+        answer: json!({"records": many}),
+    });
+    assert_eq!(app.audit.records.len(), screens::AUDIT_KEPT);
+    assert_eq!(app.audit.records[0]["seq"], 1199);
+}
+
+/// `c` follows the v1 lifecycle: running work goes to `cancelling`, work
+/// not started to `cancelled`, a finished task cannot be cancelled; the
+/// transition carries the revision seen. Enter reads the task's last 50
+/// events.
+#[test]
+fn a_task_is_cancelled_by_its_lifecycle() {
+    let task = |id: &str, state: &str, revision: u64| {
+        json!({"task_id": id, "state": state,
+        "revision": revision, "intent_summary": "Inspect /workspace/repo", "action_count": 3,
+        "event_count": 12, "updated_at": "2026-12-03T15:20:00Z"})
+    };
+    let mut app = on_tab(
+        2,
+        json!({"tasks": [task("4c1d9e20-aaaa", "running", 7), task("b83f6a11-bbbb", "succeeded", 2),
+                         task("c0ffee00-cccc", "awaiting_approval", 1)], "warnings": []}),
+    );
+    assert!(draw(&mut app).contains("Inspect /workspace/repo"));
+    press(&mut app, &[KeyCode::Char('c')]);
+    let commands = press(&mut app, &[KeyCode::Enter]);
+    let (path, body, done) = act(&commands);
+    assert_eq!(path, "/v1/tasks/4c1d9e20-aaaa/transition");
+    let body = body.unwrap();
+    assert_eq!(body["to"], "cancelling");
+    assert_eq!(body["expected_revision"], 7);
+    assert!(matches!(done, ConsoleMsg::TaskMoved { .. }));
+    press(&mut app, &[KeyCode::Down, KeyCode::Char('c')]);
+    assert_eq!(app.tab_prompt, None);
+    assert!(matches!(app.status, Some(ConsoleMsg::CannotCancel { .. })));
+    press(&mut app, &[KeyCode::Down, KeyCode::Char('c')]);
+    assert!(matches!(
+        app.tab_prompt,
+        Some(TabPrompt::Cancel {
+            to: "cancelled",
+            ..
+        })
+    ));
+    assert_eq!(press(&mut app, &[KeyCode::Esc]), NONE);
+    assert_eq!(
+        press(&mut app, &[KeyCode::Enter]),
+        vec![Command::Fetch {
+            what: Fetch::Task,
+            path: "/v1/tasks/c0ffee00-cccc?events=50".into()
+        }]
+    );
+}
+
+fn generations() -> Value {
+    json!({"current": 17, "good": 16, "pinned": [16],
+           "generations": [
+             {"generation": 17, "created_at": "2026-12-03T15:20:00Z", "title": "repo_digest",
+              "source": {"type": "change", "change": "5d21aa07-3b0e"}, "proposer": "harness"},
+             {"generation": 16, "created_at": "2026-12-03T11:02:00Z", "title": "routes",
+              "source": {"type": "change", "change": "91c04e2b-0000"}, "proposer": "operator"}]})
+}
+
+/// A rollback needs the code typed; a pinned generation is unpinned; the
+/// diff is against the current one; Enter reads the generation.
+#[test]
+fn generations_roll_back_only_with_the_code() {
+    let mut app = on_tab(5, generations());
+    let text = draw(&mut app);
+    assert!(text.contains("current"), "{text}");
+    assert!(text.contains("change 5d21aa07 (harness)"), "{text}");
+    press(&mut app, &[KeyCode::Down, KeyCode::Char('R')]);
+    typed(&mut app, "KQTX");
+    assert_eq!(press(&mut app, &[KeyCode::Enter]), NONE);
+    assert!(matches!(app.status, Some(ConsoleMsg::Refused { .. })));
+    press(&mut app, &[KeyCode::Char('R')]);
+    typed(&mut app, "kqtw");
+    let commands = press(&mut app, &[KeyCode::Enter]);
+    let (path, body, _) = act(&commands);
+    assert_eq!(path, "/v2/generations/rollback");
+    assert_eq!(body, Some(&json!({"to": 16})));
+    press(&mut app, &[KeyCode::Char('p')]);
+    assert_eq!(
+        app.tab_prompt,
+        Some(TabPrompt::Pin {
+            generation: 16,
+            pin: false
+        })
+    );
+    let commands = press(&mut app, &[KeyCode::Enter]);
+    assert_eq!(act(&commands).0, "/v2/generations/16/unpin");
+    let commands = press(&mut app, &[KeyCode::Char('m'), KeyCode::Enter]);
+    assert_eq!(act(&commands).0, "/v2/generations/16/mark-good");
+    assert_eq!(
+        press(&mut app, &[KeyCode::Char('=')]),
+        vec![Command::Fetch {
+            what: Fetch::Diff,
+            path: "/v2/generations/17/diff/16".into()
+        }]
+    );
+    app.fetched(&Fetch::Diff, &json!({"files": []}));
+    assert!(draw(&mut app).contains("No differences"));
+    press(&mut app, &[KeyCode::Esc]);
+    app.fetched(
+        &Fetch::Diff,
+        &json!({"files": [{"domain": "andromeda", "path": "routes.toml", "op": "put",
+                           "is_text": true, "mode": "0644", "diff": "-a\n+b"}]}),
+    );
+    let text = draw(&mut app);
+    assert!(text.contains("put andromeda:routes.toml 0644"), "{text}");
+    assert!(text.contains("+b"), "{text}");
+}
+
+/// The stop takes S twice (any other key cancels); the resume a code;
+/// neither is offered in the wrong state. A restart takes a code.
+#[test]
+fn the_stop_takes_two_presses_and_the_resume_a_code() {
+    let mut app = app();
+    app.on_polled(Polled::Health(json!({"stopped": {"active": false}})));
+    press(&mut app, &[KeyCode::Char('7')]);
+    assert!(draw(&mut app).contains("State: ● running"));
+    press(&mut app, &[KeyCode::Char('U')]);
+    assert_eq!(app.status, Some(ConsoleMsg::NotStopped));
+    assert_eq!(
+        press(&mut app, &[KeyCode::Char('S'), KeyCode::Char('x')]),
+        NONE
+    );
+    assert_eq!(app.tab_prompt, None);
+    let commands = press(&mut app, &[KeyCode::Char('S'), KeyCode::Char('S')]);
+    assert_eq!(act(&commands).0, "/v2/stop-all");
+    app.on_polled(Polled::Health(
+        json!({"stopped": {"active": true, "since": "2026-12-03T15:02:00Z", "by": "operator"}}),
+    ));
+    assert!(draw(&mut app).contains("stopped since 15:02Z by operator"));
+    press(&mut app, &[KeyCode::Char('S')]);
+    assert_eq!(app.status, Some(ConsoleMsg::AlreadyStopped));
+    press(&mut app, &[KeyCode::Char('U')]);
+    typed(&mut app, "KQTW");
+    let commands = press(&mut app, &[KeyCode::Enter]);
+    assert_eq!(act(&commands).0, "/v2/resume");
+
+    let mut app = on_tab(
+        6,
+        json!({"services": [{"name": "lisa", "account": "harness", "state": "ready", "pid": 412,
+                             "uptime_seconds": 7980, "restarts_in_window": 0,
+                             "memory_bytes": 222_298_112_u64}],
+               "components": [{"name": "gateway", "state": "ready"}]}),
+    );
+    let text = draw(&mut app);
+    assert!(text.contains("2h13m") && text.contains("212 MiB"), "{text}");
+    assert!(text.contains("Internal: gateway ready"), "{text}");
+    press(&mut app, &[KeyCode::Char('R')]);
+    typed(&mut app, "KQTW");
+    let commands = press(&mut app, &[KeyCode::Enter]);
+    assert_eq!(act(&commands).0, "/v2/services/lisa/restart");
+}
+
+/// The budget screen draws gauges against the limits; a route this
+/// andromedad lacks says so.
+#[test]
+fn the_budget_screen_and_routes_not_served() {
+    let mut app = on_tab(
+        4,
+        json!({"budgets": [{"scope": "day", "key": "2026-12-03",
+                            "limit": {"requests": 2000, "tokens_in": 10_000_000},
+                            "used": {"requests": 212, "tokens_in": 1_840_000, "tokens_out": 96000,
+                                     "cost_usd_micros": 3_120_000},
+                            "exhausted": null}],
+               "rows": [{"key": {"provider": "anthropic"}, "requests": 198, "failed": 0},
+                        {"key": {"provider": "openrouter"}, "requests": 14, "failed": 14}]}),
+    );
+    let text = draw(&mut app);
+    for part in [
+        "Today",
+        "212/2k",
+        "1.84M/10M",
+        "96k",
+        "$3.12",
+        "anthropic 198",
+        "openrouter 14 (14 ✗)",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    app.on_polled(Polled::ScreenNotServed { tab: 4 });
+    assert!(draw(&mut app).contains("does not serve /v2/usage"));
+    assert_eq!(screens::gauge(5, Some(10)), "5/10 ████░░░░");
+    assert_eq!(screens::gauge(20, Some(10)), "20/10 ████████");
+    assert_eq!(screens::amount(1_500), "1.5k");
+}
+
+/// Snapshots of screens 2–7, as drawn (T10's acceptance asks for one per
+/// screen).
+#[test]
+fn screen_snapshots() {
+    let now = at("2026-12-03T15:21:44Z");
+    let health = json!({"stopped": {"active": false}, "generation": {"current": 17},
+        "posture": {"kind": "disposable", "principal_separation": "full",
+                    "egress_control": "enforced"}});
+    let screens: [(usize, &str, Value); 5] = [
+        (
+            2,
+            "tasks",
+            json!({"tasks": [
+            {"task_id": "4c1d9e20-aaaa", "state": "running", "revision": 7, "action_count": 3,
+             "event_count": 12, "updated_at": "2026-12-03T15:20:00Z",
+             "intent_summary": "Inspect /workspace/repo"},
+            {"task_id": "b83f6a11-bbbb", "state": "awaiting_approval", "revision": 2,
+             "action_count": 1, "event_count": 3, "updated_at": "2026-12-03T14:02:00Z",
+             "intent_summary": "Publish release notes"}], "warnings": []}),
+        ),
+        (
+            3,
+            "audit",
+            json!({"records": [
+            {"seq": 48236, "ts": "2026-12-03T15:21:07.104Z", "principal": "harness",
+             "kind": "call.authorized", "session": "7979a783-3202", "summary": "execute: cargo test → allow"},
+            {"seq": 48231, "ts": "2026-12-03T15:20:52.000Z", "principal": "operator",
+             "kind": "approval.decided", "session": "7979a783-3202", "summary": "0b6f2c1e approve (once)"}]}),
+        ),
+        (
+            4,
+            "budget",
+            json!({"budgets": [
+            {"scope": "day", "key": "2026-12-03", "limit": {"requests": 2000, "tokens_in": 10_000_000,
+             "tokens_out": 1_000_000}, "used": {"requests": 212, "tokens_in": 1_840_000,
+             "tokens_out": 96000, "cost_usd_micros": 3_120_000}, "exhausted": null},
+            {"scope": "session", "key": "7979a783-3202", "limit": {"requests": 200},
+             "used": {"requests": 200, "tokens_in": 402_000, "tokens_out": 18000}, "exhausted": "requests"}],
+            "rows": [{"key": {"provider": "anthropic"}, "requests": 198, "failed": 0},
+                     {"key": {"provider": "openrouter"}, "requests": 14, "failed": 14}]}),
+        ),
+        (5, "generations", generations()),
+        (
+            6,
+            "services",
+            json!({"services": [
+            {"name": "lisa", "account": "harness", "state": "ready", "pid": 412, "uptime_seconds": 7980,
+             "restarts_in_window": 0, "memory_bytes": 222_298_112_u64}],
+            "components": [{"name": "gateway", "state": "ready"}, {"name": "spawner", "state": "ready"}]}),
+        ),
+    ];
+    for (tab, name, answer) in screens {
+        let mut app = App::new(
+            output(),
+            "alice".into(),
+            Box::new(|| Some("KQTW".to_owned())),
+        );
+        app.on_polled(Polled::Health(health.clone()));
+        press(
+            &mut app,
+            &[KeyCode::Char(
+                char::from_digit(u32::try_from(tab).unwrap(), 10).unwrap(),
+            )],
+        );
+        app.on_polled(Polled::Screen { tab, answer });
+        crate::golden::assert_golden(
+            &format!("console/{name}.en.txt"),
+            &screen_text(&mut app, 110, 12, now),
+        );
+    }
+    let mut app = App::new(
+        output(),
+        "alice".into(),
+        Box::new(|| Some("KQTW".to_owned())),
+    );
+    app.on_polled(Polled::Health(json!({"stopped": {"active": true,
+        "since": "2026-12-03T15:02:00Z", "by": "operator"}})));
+    press(&mut app, &[KeyCode::Char('7')]);
+    crate::golden::assert_golden("console/stop.en.txt", &screen_text(&mut app, 110, 12, now));
 }

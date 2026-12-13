@@ -379,5 +379,64 @@
 [Console::ReadToTheEnd]  Page through all of it first (PgDn): only then can it be approved
 [Console::ScopeNotOffered]  This item does not offer the session scope
 [Console::Refused]  Not done: the item is no longer pending (approved)
-[Console::Help]    1–7 Tab: screens · j k ↑ ↓ g G PgUp PgDn: move · Enter Esc: open, back · a s d: approve once, for the session, deny · Space D: mark, deny marked (there is no batch approval) · / filter · h handled · x raw JSON · r refresh · q quit · any key closes this
-[Console::Later]    Screen 3 comes with the next console work item (T10-16).
+[Console::Help]    1–7 Tab: screens · j k ↑ ↓ g G PgUp PgDn: move · Enter Esc: open, back · a s d: approve once, for the session, deny · Space D: mark, deny marked (there is no batch approval) · / filter · h handled · x raw JSON · c cancel a task · f follow the audit · = compare with the current generation · R roll back, restart · p pin · m mark good · S S stop · U resume · r refresh · q quit · any key closes this
+[Console::NotServedRoute]    This andromedad does not serve /v2/usage yet.
+[Console::Loading]    Asking andromedad…
+[Console::RefreshKeys]  r refresh   q quit
+[Console::TasksHeader]    TASK      STATE               REV   ACTS  EVENTS UPDATED  INTENT
+[Console::TaskRow] 4c1d9e20  running             7     3     12     15:20Z   Inspect /workspace/repo
+[Console::TasksEmpty]    No tasks.
+[Console::TasksKeys]  Enter details (last 50 events)   c cancel   r refresh
+[Console::AuditHeader]  Following ● · filter call.
+[Console::AuditHeader]  Following ○ · filter none
+[Console::AuditRow] 48236   15:21:07Z  harness   call.authorized      7979a783  execute: cargo test → allow
+[Console::AuditEmpty]    No audit records yet.
+[Console::AuditKeys]  f follow on/off   / filter   Enter record   g/G first/last
+[Console::BudgetHeader]    SCOPE              REQUESTS          TOKENS IN              TOKENS OUT             COST
+[Console::BudgetScope] Today
+[Console::BudgetScope] This month
+[Console::BudgetScope] Session 7979a783
+[Console::BudgetScope] Source heartbeat
+[Console::BudgetRow]    Today              212/2k            1.84M/10M ██░░░░░░     96k/1M █░░░░░░░        $3.12
+[Console::BudgetRow]    Session 7979a783   200/200           402k                   18k                    —   requests used up
+[Console::BudgetProviders]    By provider: anthropic 198 · openrouter 14 (failed 14)
+[Console::BudgetNone]    No budget has a limit.
+[Console::GenerationsHeader]     GEN   TIME         SOURCE                          MARKS              TITLE
+[Console::GenerationRow] *17    12-03 15:20  change 5d21aa07 (harness)       current            repo_digest
+[Console::GenerationRow]  16    12-03 11:02  change 91c04e2b (operator)      good, pinned       routes
+[Console::GenerationsEmpty]    No generations.
+[Console::GenerationsKeys]  Enter details   = compare with current   R roll back to this   p pin/unpin   m mark good
+[Console::ServicesHeader]    NAME      ACCOUNT  STATE      PID     UP       RESTARTS  MEMORY
+[Console::ServiceRow] lisa      harness  ready      412     2h13m    0         212 MiB
+[Console::ServicesInternal]    Internal: gateway ready · spawner ready
+[Console::ServicesEmpty]    No services.
+[Console::ServicesKeys]  R restart the selected one   l log tail   r refresh
+[Console::StopState]  State: ● running
+[Console::StopState]  State: ■ stopped since 15:02Z by operator
+[Console::StopWill]  A stop kills every process of the agent account, stops lisa and the resident services, makes the model gateway refuse every request and pauses the schedules.
+[Console::StopWont]  It does not delete data, roll back a generation or take back requests already sent. The stop holds across restarts.
+[Console::StopKeys]  S stop now (S again to confirm)
+[Console::StopKeys]  U resume (type the code)
+[Console::OverlayKeys]  j/k PgUp/PgDn move   Esc back
+[Console::DiffNone]    No differences.
+[Console::CancelPrompt]  Move task 4c1d9e20 to cancelling: Enter, Esc cancels
+[Console::CannotCancel]  A task that is succeeded cannot be cancelled
+[Console::RollbackPrompt]  Roll back to generation 15: type KQTW and Enter, Esc cancels: K
+[Console::PinPrompt]  Pin generation 16: Enter, Esc cancels
+[Console::PinPrompt]  Unpin generation 16: Enter, Esc cancels
+[Console::MarkGoodPrompt]  Mark generation 17 good (clears the review mark): Enter, Esc cancels
+[Console::RestartPrompt]  Restart lisa: type KQTW and Enter, Esc cancels: 
+[Console::StopPrompt]  Press S again to stop everything now; any other key cancels
+[Console::ResumePrompt]  Resume: type KQTW and Enter, Esc cancels: KQT
+[Console::AuditFilterPrompt]  Filter by kind (Enter applies, Esc clears): approval.
+[Console::TaskMoved]  Task 4c1d9e20 is now cancelling
+[Console::RolledBack]  Rolled back: a new generation with generation 15's content
+[Console::PinDone]  Generation 16 pinned
+[Console::PinDone]  Generation 16 unpinned
+[Console::MarkedGood]  Generation 17 marked good
+[Console::Restarting]  Restarting lisa
+[Console::StoppedNow]  Stopped. U resumes.
+[Console::ResumedNow]  Resumed
+[Console::AlreadyStopped]  Already stopped
+[Console::NotStopped]  Nothing is stopped
+[Console::LogsLater]  andromedad does not serve service logs yet: see logs/ on the volume

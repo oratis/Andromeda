@@ -899,7 +899,7 @@ TUI 放在 cargo feature `console` 之后（默认开启），空间敏感的平
 - **运行条件**按上文的顺序，先于碰终端：`ANDROMEDA_SESSION`；祖先链（Linux 读 `/proc/<pid>/status`，至多 64 层；harness 与 tool 账户名取部署配置 `ANDROMEDA_CONFIG` 的 `[accounts]`，缺省 `lisa`、`agent`，uid 取自 `/etc/passwd`）；stdin 与 stdout 是终端；`TERM` 不是 `dumb`；最后才问 `GET /v2/whoami`。
   agent 环境与非 operator 退出 4，没有终端退出 2。终端由 `Restore` 守卫恢复（退出、出错与 panic 都经过它）。
 - **轮询**：待确认线程先取一次，再按响应的 `rev` 长轮询（`wait_seconds=25`）；答 404 时显示“这个 andromedad 还不提供 /v2/approvals”，每 10 秒再试。
-  健康线程每 5 秒一次。失败按 1、2、5、10 秒退避，顶栏显示“连接中断，重试中”。主线程每秒至少重绘一次，倒计时因此是活的。第 2–7 屏的轮询随 T10-16。
+  健康线程每 5 秒一次。失败按 1、2、5、10 秒退避，顶栏显示“连接中断，重试中”。主线程每秒至少重绘一次，倒计时因此是活的。
 - **列表**：
   - Enter 取 `GET /v2/approvals/{id}` 的完整事项，因为列表项没有 `subject` 与 `details`（F04 §5.4），所以从不凭列表里的那份做决定。
   - `d` 拒绝所选；Space 标记，`D` 拒绝已标记。拒绝回传列表里的 `digest`（F04 §5.4 为此保留），不需要 `subject`。**没有批量批准键**，测试逐个按过 `a`、`s`、`A`、`S`。
@@ -920,6 +920,17 @@ TUI 放在 cargo feature `console` 之后（默认开启），空间敏感的平
   健康线程与待确认线程的“连接中断”各自清除，一个线程的正常回答不会盖掉另一个的失败，所以顶栏不闪。
 - **快照**：`golden/console/{list,call,change}.en.txt`，按固定的时间画出。
 - **未做**：打开与决定仍在 UI 线程上进行，andromedad 挂住时屏幕最多冻 30 秒（客户端超时）。客户端的祖先检查读不了 `/proc` 时不拦，只看 real uid；真正的关卡是内核一侧的 F04 §6.2.2。
+- **其余各屏（T10-16）**：[`console/screens.rs`](../../../crates/andromeda-cli/src/console/screens.rs)。第三个轮询线程只问当前可见的屏，每 2 秒一次；审计屏在跟随时按 `after_seq` 长轮询（`wait_seconds=25`），不跟随时不再请求；第 1、7 屏没有自己的路由。
+  每个路由答 404 时都在该屏说明“这个 andromedad 还不提供 <路由>”，不当作空。
+  - **2 任务**：`GET /v1/tasks`；Enter 看 `GET /v1/tasks/{id}?events=50`；`c` 按 v1 生命周期取消（`running`、`verifying` 转 `cancelling`，`awaiting_approval`、`ready` 转 `cancelled`，其余说明不能取消），带看到的 `expected_revision`，回车确认。
+  - **3 审计**：`GET /v2/audit`，先取最新 100 条，之后跟随；每条 `seq` 只留一份，新的在上，至多 1000 条。`f` 切换跟随，`/` 按种类过滤，Enter 看整条记录。
+  - **4 预算**：`GET /v2/usage` 的 `budgets` 画成“已用/上限 ██░░”，用尽时注明维度；`rows` 按服务商汇总，失败数单列。
+  - **5 代际**：`GET /v2/generations?limit=50`，标出当前、良好、已固定。Enter 看 `GET /v2/generations/{n}`，`=` 看与当前的差异（`/{current}/diff/{n}`，按变更详情的文件格式换行显示）。`R` 回滚到此（`POST /v2/generations/rollback {"to": n}`）要输入确认码；`p` 固定或取消固定、`m` 标记良好要回车确认。
+  - **6 服务**：`GET /v2/services` 与内部组件；`R` 重启所选（`POST /v2/services/{name}/restart`）要输入确认码；`l` 说明 andromedad 还不提供服务日志。
+  - **7 紧急停止**：状态取健康应答的 `stopped`。`S` 按两次才停（`POST /v2/stop-all`），按别的键取消；已停止时 `U` 输入确认码后恢复（`POST /v2/resume`）。在不合适的状态下说明原因，不发请求。
+  - 每个动作之后立即刷新健康与当前屏。屏上的详情与正文一样按宽度换行。要输入确认码的提示同样遵守 F04 §6.2.1（先丢掉预先键入的输入，粘贴即取消），生成不了码就不打开提示。
+  - 测试：`screens_ask_only_for_what_they_show`、`the_audit_screen_follows_and_filters`、`a_task_is_cancelled_by_its_lifecycle`、`generations_roll_back_only_with_the_code`、`the_stop_takes_two_presses_and_the_resume_a_code`、`the_budget_screen_and_routes_not_served`，快照 `golden/console/{tasks,audit,budget,generations,services,stop}.en.txt`。
+  - `--viewer` 按 T10 §8 属 v0.3，不在这里。
 - **crate**：`ratatui` 0.30.2（`default-features = false, features = ["crossterm"]`）与 `crossterm` 0.29.0，都用 `=` 钉住，放在 feature `console` 之后（默认开启）。
   锁文件新增 46 个包，许可证都在 `deny.toml` 的允许列表内；镜像的许可声明（`images/linux/scripts/about.toml`）为 foldhash 加了 `Zlib`。signal-hook 0.3 与 0.4 并存，`multiple-versions = "warn"`。release 二进制实测（macOS arm64，2026-12-12）5.07 MiB，关掉 `console` 是 4.61 MiB，目标不超过 6 MB（上文的 2.8 MB 是更早的实测）。
 
@@ -1094,7 +1105,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | T10-13 | `gen`、`change`、`session` | T08-5 至 T08-12 | M2 | 3 人日 |
 | T10-14 | `audit verify|export`、`doctor --footprint` | T03、F06 | M2 | 2.5 人日 |
 | T10-15 | console 框架：事件循环、轮询线程、顶栏、待确认列表与两种详情。现状见 §4.7 | T10-12 | M2 | 5 人日 |
-| T10-16 | console 其余各屏与 `--viewer` 模式。现状：方案 A 下 `--viewer` 属 v0.3（图形桌面的面板），其余各屏在 v0.2.0 | T10-15、T04-13 | M2（`--viewer` 在 M3） | 4 人日 |
+| T10-16 | console 其余各屏与 `--viewer` 模式。现状：方案 A 下 `--viewer` 属 v0.3（图形桌面的面板），其余各屏在 v0.2.0；各屏的现状见 §4.7 | T10-15、T04-13 | M2（`--viewer` 在 M3） | 4 人日 |
 | T10-17 | rescue：模式判定、直接模式各步骤、在线模式 | T03 与 T08 的离线接口、F07 | M2 | 5 人日 |
 | T10-18 | `state export|import` | T03、F07 | M2 | 3 人日 |
 | T10-19 | `completions` 与镜像安装钩子 | T12 | M2 | 1 人日 |
