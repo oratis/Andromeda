@@ -2,30 +2,37 @@
 //! recovery decisions (T04 §4.3, T08 §4.8, §4.10).
 //!
 //! - [`recover`], first, before anything reads the LISA tree or the view:
-//!   T08-8's recovery of an interrupted apply. An activation it finds
-//!   switched but not acknowledged is settled as T04-11's `settle` would
-//!   have: verified, or a rollback's own generation, it is acknowledged;
-//!   not verified, its verification is recorded as failed (`interrupted`),
-//!   it is acknowledged, and the generation it replaced comes back
-//!   (proposer `system`, `generation.rolled_back`). A current generation
-//!   whose recorded verification failed before its rollback was made is
-//!   rolled back the same way, journal or not. A rollback's own generation
-//!   is never rolled back.
+//!   T08-8's recovery of an interrupted apply, which restores the LISA
+//!   domain to `current`. An activation it finds switched but not
+//!   acknowledged keeps `current` (F07 §4.1), and what its maker would
+//!   have recorded before acknowledging is caught up first: a rollback's
+//!   `generation.rolled_back`, a drift adoption's `drift.adopted`, a
+//!   change's `generation.activated` (marked `verified: false` when its
+//!   verification has no result; the start itself runs what verification
+//!   checks, and the boot counter catches a generation that does not
+//!   settle). Only a change whose verification is recorded as failed is
+//!   rolled back here, T08 §4.8 step 9's rollback the interrupted `settle`
+//!   did not get to: to the generation it replaced, proposed by `system`,
+//!   journal or not. A rollback's own generation never is.
 //! - [`count`], after the current generation is active: the boot counter
-//!   in `kernel/boot.json`. The same generation started three times
-//!   without settling falls back to `good` through the start's
-//!   [`Rollback`] port (T08-11's fallback with its gate), tried once per
-//!   generation; [`settled`] clears the count once the kernel has served a
-//!   while without safe mode, and [`forgive`] takes back the attempt of a
-//!   start that ended for a reason the generation is not to blame for.
+//!   in `kernel/boot.json`. When the same generation has started three
+//!   times without settling, the kernel's own crash loop enters safe mode
+//!   (service `andromedad`), so the safe-mode decision that follows makes
+//!   the fallback to `good` through the start's rollback port, T08-11's
+//!   with its gate, once per generation, and a fallback that needs a
+//!   person is a pending item there (#345 review). [`settled`] clears the
+//!   count once the kernel has served a while without safe mode;
+//!   [`forgive`] takes back the attempt of a start that ended for a reason
+//!   the generation is not to blame for.
 //!
 //! The executor starts after step 8 (step 7 and later), so nothing here
 //! runs the package step: an interrupted apply's packages stay as they are
-//! (its journal says so, and stays until they are undone), and a rollback
-//! made here leaves what the change installed.
+//! (its journal says so and stays until they are undone), and a rollback
+//! made here leaves what the change installed, and says so.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use andromeda_core::{ChangeId, GenerationId, Paths, Principal};
@@ -33,14 +40,15 @@ use andromeda_harness::PackageDiff;
 use andromeda_harness::apply::{
     self, Applied, ApplyLayout, Groups, Journal, PackageFailure, PackageRun, PackageStep, Recovery,
 };
-use andromeda_harness::store::{GenerationStore, Source, VerifyCheck, VerifyResult};
+use andromeda_harness::store::{GenerationStore, Source};
 use andromeda_runtime::{AuditEvent, AuditLog, Durability};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::safe_mode::{Earlier, Outcome, Rollback};
+use crate::safe_mode::{Generations, Rollback, SafeMode};
 use crate::startup::{StartupFailure, Step};
+use crate::supervisor::CriticalFailure;
 
 /// Starts of the same generation before it falls back (F07 §4.1).
 pub const FALLBACK_AFTER: u32 = 3;
@@ -50,9 +58,13 @@ pub const FALLBACK_AFTER: u32 = 3;
 /// so after step 12 here).
 pub const SETTLED_AFTER: Duration = Duration::from_secs(60);
 
-/// The check a verification recorded at the start names: the activation
-/// was interrupted before its verification had a result.
-pub const INTERRUPTED: &str = "interrupted";
+/// The service name a boot loop enters safe mode under: the kernel's own
+/// crash loop. No supervised service has it.
+pub const KERNEL_SERVICE: &str = "andromedad";
+
+/// Skill text an interrupted fallback's drift scan takes in counts as
+/// tainted (as #336's): nobody can tell which sessions ran meanwhile.
+const ADOPTED_TAINTED: bool = true;
 
 /// The package step of step 8: there is none yet.
 struct NotYet;
@@ -126,8 +138,8 @@ fn journals(dir: &Path) -> Result<bool, StartupFailure> {
     Ok(false)
 }
 
-/// The current generation, when its recorded verification failed and it
-/// is not a rollback's own: with the generation it replaced.
+/// The current generation, when it is a change whose recorded
+/// verification failed: with the generation it replaced.
 fn failed_current(
     store: &GenerationStore,
 ) -> Result<Option<(GenerationId, GenerationId)>, StartupFailure> {
@@ -142,8 +154,9 @@ fn failed_current(
         .meta(current)
         .map_err(|e| store_failure(&format!("generation {current}"), &e))?;
     Ok(match (&meta.source, &meta.verify, meta.parent) {
-        (Source::Rollback { .. }, _, _) => None,
-        (_, Some(verify), Some(parent)) if !verify.ok => Some((current, parent)),
+        (Source::Change { .. }, Some(verify), Some(parent)) if !verify.ok => {
+            Some((current, parent))
+        }
         _ => None,
     })
 }
@@ -173,7 +186,7 @@ pub(crate) async fn recover(
                 tracing::warn!(
                     change = %done.journal.change,
                     ?packages,
-                    "an interrupted apply is undone, but its packages are not: its journal stays"
+                    "an interrupted apply is undone, but its packages are not: its journal stays until the executor can undo them"
                 );
             }
             Recovery::RolledBack { .. } => tracing::info!(
@@ -184,18 +197,19 @@ pub(crate) async fn recover(
         }
     }
     if let Some((current, parent)) = failed_current(&store)? {
-        roll_back(
-            &store,
-            &layout,
-            current,
-            parent,
-            "verification_failed",
-            audit,
-            now,
-        )
-        .await?;
+        roll_back(&store, &layout, current, parent, &[], audit, now).await?;
     }
     Ok(())
+}
+
+/// The packages a journal's change may have installed: its plan, when the
+/// package step ran.
+fn packages_of(journal: &Journal) -> Vec<String> {
+    if journal.packages.is_some() {
+        journal.packages_planned.clone()
+    } else {
+        Vec::new()
+    }
 }
 
 /// An activation switched but not acknowledged (see the module).
@@ -207,17 +221,17 @@ async fn settle(
     now: DateTime<Utc>,
 ) -> Result<(), StartupFailure> {
     let generation = journal.to;
-    let mut meta = store
+    let meta = store
         .meta(generation)
         .map_err(|e| store_failure(&format!("generation {generation}"), &e))?;
     let acknowledge = || {
         apply::acknowledge(layout, &journal.change)
             .map_err(|e| store_failure("acknowledging an interrupted apply", &e))
     };
-    match (&meta.source.clone(), &meta.verify.clone()) {
-        (Source::Rollback { to }, _) => {
-            // Its maker records it before acknowledging; the start does
-            // when it could not (a record may come twice, marked).
+    // Its maker records it before acknowledging; the start does when it
+    // could not (a record may come twice, marked `recovered`).
+    match &meta.source {
+        Source::Rollback { to } => {
             record(
                 audit,
                 "generation.rolled_back",
@@ -225,7 +239,7 @@ async fn settle(
                     "generation {generation} is generation {to} again (recovered at the start)"
                 ),
                 generation,
-                journal.change,
+                Some(journal.change),
                 json!({
                     "generation": generation,
                     "previous": journal.from,
@@ -238,71 +252,101 @@ async fn settle(
             .await?;
             acknowledge()
         }
-        (_, Some(verify)) if verify.ok => acknowledge(),
-        (_, verify) => {
-            let unverified = verify.is_none();
-            if unverified {
+        Source::Drift {} => {
+            record(
+                audit,
+                "drift.adopted",
+                format!(
+                    "generation {generation} takes in LISA's skill text (recovered at the start)"
+                ),
+                generation,
+                None,
+                json!({
+                    "generation": generation,
+                    "previous": journal.from,
+                    "paths": journal.paths,
+                    "tainted": meta.tainted,
+                    "recovered": true,
+                }),
+                now,
+            )
+            .await?;
+            acknowledge()
+        }
+        Source::Change { .. } => match &meta.verify {
+            Some(verify) if verify.ok => acknowledge(),
+            Some(_) => {
+                // T08 §4.8 step 9: the failed change goes, as `settle` would
+                // have made it go. The packages its step ran stay installed:
+                // the record says which.
+                acknowledge()?;
+                roll_back(
+                    store,
+                    layout,
+                    generation,
+                    journal.from,
+                    &packages_of(journal),
+                    audit,
+                    now,
+                )
+                .await
+            }
+            None => {
                 record(
                     audit,
                     "generation.activated",
                     format!("generation {generation} was activated (recovered at the start, not verified)"),
                     generation,
-                    journal.change,
+                    Some(journal.change),
                     json!({
                         "generation": generation,
                         "previous": journal.from,
                         "recovered": true,
                         "verified": false,
+                        "packages": packages_of(journal),
                     }),
                     now,
                 )
                 .await?;
-                // Recorded before the journal goes: a crash from here on
-                // still finds a failed verification to roll back.
-                meta.verify = Some(VerifyResult {
-                    ok: false,
-                    checks: vec![VerifyCheck {
-                        name: INTERRUPTED.into(),
-                        ok: false,
-                        ms: 0,
-                    }],
-                });
-                let lock = store
-                    .lock()
-                    .map_err(|e| store_failure("generations/.lock", &e))?;
-                store
-                    .update_meta(&lock, &meta)
-                    .map_err(|e| store_failure(&format!("generation {generation}"), &e))?;
+                acknowledge()
             }
-            acknowledge()?;
-            let reason = if unverified {
-                "unverified_at_start"
-            } else {
-                "verification_failed"
-            };
-            roll_back(store, layout, generation, journal.from, reason, audit, now).await
-        }
+        },
+        _ => acknowledge(),
     }
 }
 
-/// Back from `from` to `to` (T08-11, proposer `system`), recorded, then
-/// acknowledged. LISA's writes on the way (`drift_pending`) leave `from`
-/// current with its failed verification, for the next start; the drift
-/// scan handles them.
+/// Back from `from`, whose verification failed, to `to` (T08-11, proposer
+/// `system`), recorded, then acknowledged. LISA's writes on the way
+/// (`drift_pending`) are scanned first and its skill text taken in, as
+/// T08-13's `adopt` does (#336's way), then the rollback is asked once
+/// more; still in the way, `from` stays current with its failed
+/// verification for the next start, and the start goes on.
 async fn roll_back(
     store: &GenerationStore,
     layout: &ApplyLayout,
     from: GenerationId,
     to: GenerationId,
-    reason: &str,
+    packages_left: &[String],
     audit: &AuditLog,
     now: DateTime<Utc>,
 ) -> Result<(), StartupFailure> {
     let applied: Applied = match apply::rollback_unverified(store, layout, to, now) {
         Ok(applied) => applied,
         Err(err) if err.code() == "drift_pending" => {
-            tracing::error!(error = %err, %from, %to, "generation {from} failed its verification, but LISA's writes stand in the way of the rollback: it stays current until they are scanned");
-            return Ok(());
+            adopt_drift(store, layout, audit, now).await?;
+            match apply::rollback_unverified(store, layout, to, now) {
+                Ok(applied) => applied,
+                Err(err) if err.code() == "drift_pending" => {
+                    tracing::error!(error = %err, %from, %to, "generation {from} failed its verification, but LISA's writes stand in the way of the rollback: it stays current until they are handled");
+                    return Ok(());
+                }
+                Err(err) => {
+                    return Err(store_failure(
+                        &format!("rolling generation {from} back to {to}"),
+                        &err,
+                    ));
+                }
+            }
         }
         Err(err) => {
             return Err(store_failure(
@@ -315,22 +359,18 @@ async fn roll_back(
         audit,
         "generation.rolled_back",
         format!(
-            "generation {} is generation {to} again: generation {from} {}",
-            applied.generation,
-            if reason == "verification_failed" {
-                "failed its verification"
-            } else {
-                "was never verified"
-            }
+            "generation {} is generation {to} again: generation {from} failed its verification",
+            applied.generation
         ),
         applied.generation,
-        applied.change,
+        Some(applied.change),
         json!({
             "generation": applied.generation,
             "previous": applied.previous,
             "to": to,
             "proposer": "system",
-            "reason": reason,
+            "reason": "verification_failed",
+            "packages_left": packages_left,
             "warnings": applied.warnings,
         }),
         now,
@@ -340,18 +380,56 @@ async fn roll_back(
         .map_err(|e| store_failure("acknowledging the rollback", &e))
 }
 
+/// T08-13 before the rollback is asked again: scan, and take in the skill
+/// text LISA wrote (free drift), as tainted, recorded before its journal
+/// is acknowledged. Protected drift is not reverted here.
+async fn adopt_drift(
+    store: &GenerationStore,
+    layout: &ApplyLayout,
+    audit: &AuditLog,
+    now: DateTime<Utc>,
+) -> Result<(), StartupFailure> {
+    let drift = apply::scan(store, layout).map_err(|e| store_failure("the drift scan", &e))?;
+    if drift.free.is_empty() {
+        return Ok(());
+    }
+    let Some(adopted) = apply::adopt(store, layout, &drift.free, ADOPTED_TAINTED, now)
+        .map_err(|e| store_failure("adopting LISA's skill text", &e))?
+    else {
+        return Ok(());
+    };
+    let generation = adopted.applied.generation;
+    record(
+        audit,
+        "drift.adopted",
+        format!("generation {generation} takes in LISA's skill text"),
+        generation,
+        None,
+        json!({
+            "generation": generation,
+            "previous": adopted.applied.previous,
+            "paths": adopted.paths,
+            "tainted": ADOPTED_TAINTED,
+        }),
+        now,
+    )
+    .await?;
+    apply::acknowledge(layout, &adopted.applied.change)
+        .map_err(|e| store_failure("acknowledging the adoption", &e))
+}
+
 async fn record(
     audit: &AuditLog,
     kind: &'static str,
     summary: String,
     generation: GenerationId,
-    change: ChangeId,
+    change: Option<ChangeId>,
     data: serde_json::Value,
     now: DateTime<Utc>,
 ) -> Result<(), StartupFailure> {
     let mut event = AuditEvent::new(kind, Principal::Kernel, summary);
     event.generation = Some(generation);
-    event.change = Some(change);
+    event.change = change;
     event.data = data;
     audit
         .append(event, Durability::Sync, now)
@@ -372,166 +450,145 @@ pub struct BootCount {
     /// When the last start counted itself: a start that ends for a reason
     /// the generation is not to blame for takes back only its own.
     pub last_attempt_at: DateTime<Utc>,
-    /// The last fallback this counter tried, for the generation it names:
-    /// never twice for the same one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback: Option<FallbackAttempt>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FallbackAttempt {
-    pub attempted_for: u64,
-    pub to: u64,
-    pub result: FallbackResult,
-    /// The generation the rollback wrote, when it got that far.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generation: Option<u64>,
-    /// For a person: why it was not made, or failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub why: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FallbackResult {
-    /// Written before the port is called: a crash in the middle counts.
-    Started,
-    RolledBack,
-    Failed,
-    NeedsPerson,
-    NotMade,
-}
-
-const COUNT_VERSION: u8 = 1;
+/// The counter's format version.
+pub const COUNT_VERSION: u8 = 1;
 
 /// `kernel/boot.json`, or `None` when there is none.
 ///
 /// # Errors
-/// It cannot be read or is not a counter.
+/// It cannot be read, is not a counter, or is of another version.
 pub fn read(path: &Path) -> Result<Option<BootCount>, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+    let count: BootCount = match std::fs::read(path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if count.v != COUNT_VERSION {
+        return Err(format!(
+            "{}: version {} is not {COUNT_VERSION}",
+            path.display(),
+            count.v
+        ));
     }
+    Ok(Some(count))
 }
 
-fn write(path: &Path, count: &BootCount) {
-    let written = serde_json::to_vec(count)
-        .map_err(std::io::Error::other)
-        .and_then(|bytes| crate::boot::write_private(path, &bytes));
-    if let Err(error) = written {
-        // A counter that cannot be written only loses the fallback after
-        // repeated failed starts; it does not refuse this one.
-        tracing::error!(%error, path = %path.display(), "the boot counter could not be written");
-    }
+fn write(path: &Path, count: &BootCount) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(count).map_err(std::io::Error::other)?;
+    crate::boot::write_private(path, &bytes)
 }
 
-/// The current generation after the count: `current`, or the generation
-/// the fallback made current (see the module).
+/// The boot counter for this start (see the module): a boot loop enters
+/// safe mode.
+///
+/// # Errors
+/// As [`record_attempt`].
 pub(crate) async fn count(
     paths: &Paths,
     current: GenerationId,
-    good: Option<GenerationId>,
+    audit: &AuditLog,
     rollback: &dyn Rollback,
     now: DateTime<Utc>,
-) -> GenerationId {
-    let path = paths.boot_file();
-    let file = read(&path).unwrap_or_else(|why| {
-        tracing::warn!(%why, "the boot counter cannot be read: counting again from this start");
-        None
-    });
-    let mut fallback = file.as_ref().and_then(|f| f.fallback.clone());
-    let attempts = file
-        .as_ref()
-        .filter(|f| f.generation == current.get())
-        .map_or(0, |f| f.attempts);
-    let mut next = BootCount {
+) -> Result<(), StartupFailure> {
+    let attempts = record_attempt(&paths.boot_file(), current, now)?;
+    if attempts >= FALLBACK_AFTER {
+        enter_safe_mode(paths, current, attempts, audit, rollback, now).await;
+    }
+    Ok(())
+}
+
+/// Count this start of `current` in the counter at `path`, and return the
+/// starts of it before this one that did not settle. An unreadable
+/// counter is kept aside and counts as the threshold reached: its
+/// attempts are unknown, and unknown is not safe (ADR 0007).
+///
+/// # Errors
+/// `boot_count_unwritable` when the counter cannot be written: a start
+/// that cannot count itself could crash-loop unseen.
+pub(crate) fn record_attempt(
+    path: &Path,
+    current: GenerationId,
+    now: DateTime<Utc>,
+) -> Result<u32, StartupFailure> {
+    let attempts = match read(path) {
+        Ok(file) => file
+            .filter(|f| f.generation == current.get())
+            .map_or(0, |f| f.attempts),
+        Err(why) => {
+            let aside = path.with_extension(format!("json.unreadable-{}", now.timestamp()));
+            let kept = std::fs::rename(path, &aside).is_ok();
+            tracing::error!(%why, kept, aside = %aside.display(), "the boot counter cannot be read: counting as if generation {current} had not settled {FALLBACK_AFTER} times");
+            FALLBACK_AFTER
+        }
+    };
+    let next = BootCount {
         v: COUNT_VERSION,
         generation: current.get(),
         attempts: attempts.saturating_add(1),
         last_attempt_at: now,
-        fallback: fallback.clone(),
     };
-    let to = good.filter(|g| *g != current);
-    let tried = fallback
-        .as_ref()
-        .is_some_and(|f| f.attempted_for == current.get());
-    match to {
-        Some(to) if attempts >= FALLBACK_AFTER && !tried && rollback.available() => {
-            let earlier = Earlier {
-                attempted_for: fallback
-                    .as_ref()
-                    .and_then(|f| GenerationId::new(f.attempted_for).ok()),
-                failed: fallback
-                    .as_ref()
-                    .is_some_and(|f| f.result == FallbackResult::Failed),
-            };
-            tracing::warn!(%current, %to, attempts, "generation {current} did not settle in {attempts} starts: falling back to good");
-            let mut attempt = FallbackAttempt {
-                attempted_for: current.get(),
-                to: to.get(),
-                result: FallbackResult::Started,
-                generation: None,
-                why: None,
-            };
-            next.fallback = Some(attempt.clone());
-            write(&path, &next);
-            let made = match rollback.roll_back(to, earlier).await {
-                Ok(Outcome::Verified { generation, .. }) => {
-                    attempt.result = FallbackResult::RolledBack;
-                    attempt.generation = Some(generation.get());
-                    Some(generation)
-                }
-                Ok(Outcome::Failed {
-                    generation,
-                    failed_checks,
-                }) => {
-                    attempt.result = FallbackResult::Failed;
-                    attempt.generation = Some(generation.get());
-                    attempt.why = Some(failed_checks.join(", "));
-                    Some(generation)
-                }
-                Ok(Outcome::NeedsPerson { why, .. }) => {
-                    attempt.result = FallbackResult::NeedsPerson;
-                    attempt.why = Some(why);
-                    None
-                }
-                Ok(Outcome::NotMade(why)) => {
-                    attempt.result = FallbackResult::NotMade;
-                    attempt.why = Some(why);
-                    None
-                }
-                Err(why) => {
-                    attempt.result = FallbackResult::Failed;
-                    attempt.why = Some(why);
-                    None
-                }
-            };
-            tracing::warn!(?attempt, "the boot counter's fallback");
-            fallback = Some(attempt);
-            next.fallback = fallback;
-            if let Some(generation) = made {
-                // A new current generation: its own first start.
-                next.generation = generation.get();
-                next.attempts = 1;
-                write(&path, &next);
-                return generation;
-            }
-        }
-        Some(_) if attempts >= FALLBACK_AFTER && tried => {
-            tracing::error!(%current, attempts, ?fallback, "generation {current} keeps failing to start and its fallback was tried already: a person decides");
-        }
-        Some(_) if attempts >= FALLBACK_AFTER => {
-            tracing::error!(%current, attempts, "generation {current} keeps failing to start, and this build cannot fall back");
-        }
-        _ => {}
+    write(path, &next).map_err(|e| {
+        StartupFailure::new(
+            Step::Generation,
+            "boot_count_unwritable",
+            format!("cannot write {}: {e}", path.display()),
+            "check that kernel/ is the kernel account's and has free space; \
+             `sudo andromeda rescue fix-perms`",
+        )
+    })?;
+    Ok(attempts)
+}
+
+/// The kernel's own crash loop enters safe mode, unless the marker holds
+/// it already: the start's safe-mode decision then rolls back to `good`
+/// when it may, or leaves the pending item (F07 §4.3).
+async fn enter_safe_mode(
+    paths: &Paths,
+    current: GenerationId,
+    attempts: u32,
+    audit: &AuditLog,
+    rollback: &dyn Rollback,
+    now: DateTime<Utc>,
+) {
+    let safe_mode = SafeMode::load(
+        paths.safe_mode_file(),
+        Arc::new(audit.clone()) as Arc<dyn crate::supervisor::ServiceAudit>,
+    );
+    if safe_mode
+        .marker()
+        .is_some_and(|m| m.held().iter().any(|s| s == KERNEL_SERVICE))
+    {
+        return;
     }
-    write(&path, &next);
-    current
+    let generations = GenerationStore::open(&paths.generations_dir())
+        .ok()
+        .and_then(|s| Generations::read(&s).ok())
+        .unwrap_or(Generations {
+            current,
+            good: None,
+            rolled_back_to: None,
+        });
+    // F07 §4.1: only a generation that is not `good` has one to fall back
+    // to; a person handles the good one failing.
+    if generations.good.is_none_or(|good| good == current) {
+        tracing::error!(%current, attempts, "generation {current} keeps failing to start, and there is no other good generation");
+        return;
+    }
+    tracing::warn!(%current, attempts, "generation {current} did not settle in {attempts} starts: safe mode");
+    let failure = CriticalFailure {
+        service: KERNEL_SERVICE.into(),
+        restarts: usize::try_from(attempts).unwrap_or(usize::MAX),
+        window_seconds: 0,
+        last_exit: None,
+        reason: format!("generation {current} did not settle in {attempts} starts"),
+    };
+    if let Err(error) = safe_mode.mark(&failure, generations, rollback, now).await {
+        tracing::error!(%error, "the boot loop could not enter safe mode");
+    }
 }
 
 /// The kernel served [`SETTLED_AFTER`] without safe mode: the attempts
@@ -542,7 +599,9 @@ pub fn settled(paths: &Paths) {
         && file.attempts != 0
     {
         file.attempts = 0;
-        write(&path, &file);
+        if let Err(error) = write(&path, &file) {
+            tracing::error!(%error, "the boot counter could not be cleared");
+        }
     }
 }
 
@@ -557,8 +616,21 @@ pub fn forgive(paths: &Paths, started_at: DateTime<Utc>) {
         && file.attempts != 0
     {
         file.attempts -= 1;
-        write(&path, &file);
+        if let Err(error) = write(&path, &file) {
+            tracing::error!(%error, "the boot counter could not take back this start's attempt");
+        }
     }
+}
+
+/// After [`SETTLED_AFTER`] serving without safe mode, [`settled`]
+/// (started at step 12; steps 13 and 14 are not run yet).
+pub(crate) fn settle_later(paths: Paths, safe_mode: SafeMode) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::time::sleep(SETTLED_AFTER).await;
+        if !safe_mode.health().active {
+            settled(&paths);
+        }
+    })
 }
 
 /// Whether a refused start is the generation's to answer for: then its
@@ -566,4 +638,37 @@ pub fn forgive(paths: &Paths, started_at: DateTime<Utc>) {
 #[must_use]
 pub fn counts(failure: &StartupFailure) -> bool {
     failure.step == Step::Generation || failure.code == "generation_policy_invalid"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn g(n: u64) -> GenerationId {
+        GenerationId::new(n).unwrap()
+    }
+
+    /// #345 review minor 3: an unreadable counter is kept aside and counts
+    /// as the threshold reached; a counter that cannot be written refuses
+    /// the start. Adversarial: ignoring the write failure lets a start
+    /// that could crash-loop go on uncounted.
+    #[test]
+    fn the_counter_fails_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boot.json");
+        let now = Utc::now();
+        assert_eq!(record_attempt(&path, g(2), now).unwrap(), 0);
+        assert_eq!(record_attempt(&path, g(2), now).unwrap(), 1);
+        std::fs::write(&path, b"{\"v\":7}").unwrap();
+        assert_eq!(record_attempt(&path, g(2), now).unwrap(), FALLBACK_AFTER);
+        assert_eq!(read(&path).unwrap().unwrap().attempts, FALLBACK_AFTER + 1);
+        if rustix::process::geteuid().is_root() {
+            return; // root writes anyway
+        }
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failure = record_attempt(&path, g(2), now).unwrap_err();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(failure.code, "boot_count_unwritable");
+    }
 }

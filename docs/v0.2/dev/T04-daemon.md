@@ -223,21 +223,28 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - **偏差：不尝试 `good`**（评审 #274）。本节的表与 F07 §4.1 要求当前代际不可物化时回退到 `good`（按协调方的决定，结果应是有条件回退，或安全模式加待处理项）；
     本版直接拒绝启动。为此失败的说明点名当前代际，`good` 存在且不是当前代际时修复提示是回滚到它（`rescue rollback --last-good`），**不**给 F07 §3.5 这一行的
     `factory-reset` 或 `restore-backup`；只有 `good` 就是当前代际（或没有 `good`）时才给（测试 `a_damaged_current_generation_points_at_good_not_at_a_reset`，当前代际缺对象）。
-  - **第 8 步的其余部分（T08，Track B，协调方 2026-12-06、2026-12-12）**：按 F07 §4.1 的顺序实现在 [`start_recovery.rs`](../../../crates/andromeda-daemon/src/start_recovery.rs)，测试在 [`tests/step8.rs`](../../../crates/andromeda-daemon/tests/step8.rs)。`pending_steps` 不再含 8。
-    - **先恢复**（`ensure_active` 之前，在任何东西读 LISA 树或视图之前）：T08-8 的 `recover`。这时执行器还没起来（第 7 步在后），所以软件包步骤的撤销一律失败：被打断的应用照常回滚，但跑过软件包步骤的保留日志，等执行器能撤销时再处理（随 ExecService 接入）。
-    - **切换了但没确认的激活**（T04-11 第二部分的 `settle` 中途崩溃）：
-      - 已验证通过的，或本身就是回滚产生的代际：只确认日志（回滚的记录若没写成，补写 `generation.rolled_back`，带 `recovered: true`）；
-      - 没有验证结果的：补写 `generation.activated`（`recovered: true`、`verified: false`），先把验证记为失败（检查名 `interrupted`），再确认日志，然后由 `system` 回滚到它替换掉的代际（T08-11 的 `rollback_unverified`，不跑软件包步骤），审计 `generation.rolled_back`（`reason: unverified_at_start`）后确认回滚的日志。
-    - **当前代际的验证记录为失败、回滚还没做**：不论有没有日志都回滚到它的父代际（`reason: verification_failed`）。回滚产生的代际永不回滚。LISA 的写入挡住回滚（`drift_pending`）时不拒绝启动，失败记录留到下次启动再试。
+  - **第 8 步的其余部分（T08，Track B，协调方 2026-12-06、2026-12-12；#345 评审后）**：按 F07 §4.1 的顺序实现在 [`start_recovery.rs`](../../../crates/andromeda-daemon/src/start_recovery.rs)，测试在 [`tests/step8.rs`](../../../crates/andromeda-daemon/tests/step8.rs)。`pending_steps` 仍含 8，原因见本条最后的"还没有的"。
+    - **先恢复**（`ensure_active` 之前，在任何东西读 LISA 树或视图之前）：T08-8 的 `recover`，把 LISA 域还原到 `current`。这时执行器还没起来（第 7 步在后），软件包步骤的撤销一律失败：被打断的应用照常回滚，跑过软件包步骤的保留日志，等执行器能撤销时再处理（随 ExecService 接入）。
+    - **切换了但没确认的激活**（例如 T04-11 第二部分的 `settle` 中途崩溃）保持 `current`（F07 §4.1）。先补写它的制造者在确认前本该写的记录，再确认日志：
+      - 回滚产生的代际：补写 `generation.rolled_back`；
+      - 漂移采纳：补写 `drift.adopted`；
+      - 变更：补写 `generation.activated`，验证没有结果时标 `verified: false`。
+      - 都带 `recovered: true`，记录可能重复一次。
+    - **不经 #244 的门槛就不回滚**（#345 评审次要 1）：没有验证结果的变更不回滚。启动本身会跑验证所查的东西，稳定不下来的代际由启动计数接住。
+    - **只回滚验证记录为失败的变更**：这是 T08 §4.8 第 9 步的回滚，被打断的 `settle` 没来得及做。由 `system` 回滚到它替换掉的代际（不论有没有日志），审计 `generation.rolled_back`（`reason: verification_failed`），这次变更跑过的软件包写进 `packages_left`。回滚产生的代际永不回滚。
+      - LISA 的写入挡住回滚（`drift_pending`）时，先扫描、把自由类漂移按带污点采纳（`drift.adopted`），再试一次；仍挡住就不拒绝启动，失败记录留到下次。
     - **激活的审计**：首次启动写第 1 代、出厂层更新写新代际，各记一条 `generation.activated`（`source` 为 `factory` 或 `factory_update`）。覆盖层被丢弃时带 `overlay_dropped`，这条记录就是给 operator 的通知（另有日志）。
-    - **启动计数**（`kernel/boot.json`，0600，原子写）：每次启动在激活当前代际之后计一次。同一代际已有 3 次没稳定、且 `good` 存在而不是当前代际时，经启动的回滚端口回退到 `good`（与安全模式同一个端口，即 #336 的 T08-11 回退及其门槛），回退在第 9 步之前，第 9 步起跑回退后的代际。
-      - 尝试先写进计数文件再调端口，每个代际只试一次。`NeedsPerson`、`NotMade`、失败都记下结果与原因。
-      - 端口不可用（生产中的 `NoRollback`，直到 #336 合并）时不试、不记，只写日志。
+    - **启动计数**（`kernel/boot.json`，F07 §5.1 的格式，0600，原子写）：每次启动在激活当前代际之后计一次。
+      - 同一代际已有 3 次没稳定、且 `good` 存在而不是当前代际时，这次内核自己的崩溃循环进入安全模式（服务名 `andromedad`）。紧接着的安全模式决定按 F07 §4.3 第 2 步经启动的回滚端口回退到 `good`：每个代际一次，要人时是标记里的待处理项（#345 评审阻塞 1）。
+      - `good` 就是当前代际时没有可回退的，只写日志。
+      - **失败即关闭**：计数读不了或版本不认识时挪到 `boot.json.unreadable-<时间>`，按已达阈值计（ADR 0007）；写不进去时以 `boot_count_unwritable`（第 8 步，65）拒绝启动，记不下自己的启动可能崩溃循环而无人察觉。
     - **清零与退回**：
       - 运行 60 秒且不在安全模式就清零（第 13、14 步还没有，所以从第 12 步算起）；
-      - 优雅停止发生在清零之前，退回本次的计数；
-      - 启动被拒时，除非是代际自己的原因（第 8 步，或 `generation_policy_invalid`），退回本次的计数（F07-A6）。
-    - **还没有的**：
+      - 在那之前优雅停止，退回本次的计数；
+      - 第 12 步绑不上套接字（`socket_in_use`）退回本次的计数；
+      - 其他启动被拒，除非是代际自己的原因（第 8 步，或 `generation_policy_invalid`），也退回本次的计数（F07-A6）。
+    - **还没有的**（所以 `pending_steps` 仍含 8）：
+      - 生产中的回滚端口还是 `NoRollback`：安全模式会进入，但回退等 #336 接上 T08-11；
       - 当前代际不可物化时回退到 `good`（F07 §4.1 第 4 行；T08 §4.10 的已知缺口：回滚要读当前代际）。本版仍按上文拒绝启动并提示回滚；
       - 出厂层更新的验证（`unverified_update`）要等重载端口在启动时运行（#340）。在那之前每次启动写警告。
 - **第 9 步**：规则 = 内置规则（`lib/policy/builtin.toml`）+ 当前代际的 `policy/*.toml`（经第 8 步的 `harness` 链接读，按文件名排序；没有这个目录就只用内置规则）。

@@ -9,13 +9,15 @@
 //! written to `logs/startup-failure.json` once the layout is known. There
 //! is no path that continues in a weaker configuration.
 //!
-//! Step 8 is F07 §4.1's: an interrupted apply recovered before anything
-//! reads the LISA tree or the view, the current generation activated (the
-//! first, or a factory update, audited as `generation.activated`), and
-//! the boot counter, which falls back to `good` after repeated failed
-//! starts ([`crate::start_recovery`]). Steps 10–11 (gateway and its
-//! token), 13 (supervisor) and 14 (scheduler) come with T05, T04-6 and
-//! T04-9; `daemon.started.data.pending_steps` lists them, so the audit
+//! Step 8 follows F07 §4.1 ([`crate::start_recovery`]): an interrupted
+//! apply recovered before anything reads the LISA tree or the view, the
+//! current generation activated (the first, or a factory update, audited
+//! as `generation.activated`), and the boot counter, whose boot loop
+//! enters safe mode so the decision after it falls back to `good`. Still
+//! pending in step 8: the fallback when the current generation cannot be
+//! materialized, and verifying a factory update at the start (T04-11's
+//! reload ports); steps 10–11 (gateway and its token), 13 (supervisor)
+//! and 14 (scheduler) come with T05, T04-6 and T04-9; `daemon.started.data.pending_steps` lists them, so the audit
 //! says what this start did not do. After step 8, before step 9, the
 //! safe-mode marker is read (T04-12): [`Booted::held`] is what step 13
 //! must not start, and after a rollback it made, step 13 calls
@@ -62,7 +64,7 @@ use crate::startup::{StartupFailure, Step};
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// The steps this build does not run yet.
-pub const PENDING_STEPS: [u8; 4] = [10, 11, 13, 14];
+pub const PENDING_STEPS: [u8; 5] = [8, 10, 11, 13, 14];
 
 /// The file under `kernel/keys/` that holds the kernel's Ed25519 seed.
 pub const SIGNING_KEY_FILE: &str = "signing.key";
@@ -281,17 +283,9 @@ async fn boot_locked(
         if let Some(activated) = activated {
             record_activation(&storage.audit, &activated, now).await?;
         }
-        let current =
-            crate::start_recovery::count(paths, active.generation, active.good, rollback, now)
-                .await;
-        let active = if current == active.generation {
-            active
-        } else {
-            reread_active(paths).unwrap_or(Active {
-                generation: current,
-                good: active.good,
-            })
-        };
+        // A boot loop enters safe mode here; the decision below falls back.
+        crate::start_recovery::count(paths, active.generation, &storage.audit, rollback, now)
+            .await?;
         let (safe_mode, held, active) = safe_mode_at_start(paths, &storage, active, rollback).await;
         let rules = load_rules(paths, active)?;
         crate::secrets::open(paths, &config)
@@ -1283,16 +1277,6 @@ async fn record_activation(
         .map_err(|e| audit_failure(&e))
 }
 
-/// The store's current and good generations now.
-fn reread_active(paths: &Paths) -> Option<Active> {
-    let store = andromeda_harness::store::GenerationStore::open(&paths.generations_dir()).ok()?;
-    let pointers = store.pointers().ok()?;
-    Some(Active {
-        generation: pointers.current?,
-        good: pointers.good,
-    })
-}
-
 /// Step 9: the built-in rules and the active generation's `policy/*.toml`
 /// (read through the `harness` link step 8 set; none is fine). Rules that
 /// fail only with the generation's files are the generation's
@@ -1628,6 +1612,8 @@ impl Booted {
                 Ok(l) => bound.push((kind, path, l)),
                 Err(failure) => {
                     record_failure(&self.paths, &failure, Utc::now());
+                    // Not the generation's to answer for (F07-A6).
+                    crate::start_recovery::forgive(&self.paths, self.started_at);
                     stop(&self.writer, &self.audit, "startup_failed", Some(&failure)).await;
                     return Err(failure);
                 }
@@ -1652,18 +1638,9 @@ impl Booted {
                 }
             });
         }
-        // F07 §4.1: serving a while without safe mode settles this start
-        // (steps 13 and 14 are not run yet, so it is timed from here).
-        let settle = {
-            let paths = self.paths.clone();
-            let safe_mode = self.safe_mode.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(crate::start_recovery::SETTLED_AFTER).await;
-                if !safe_mode.health().active {
-                    crate::start_recovery::settled(&paths);
-                }
-            })
-        };
+        // F07 §4.1: serving a while without safe mode settles this start.
+        let settle =
+            crate::start_recovery::settle_later(self.paths.clone(), self.safe_mode.clone());
         // The posture kept current (T07 §4.8) until shutdown.
         let maintain = {
             let mut rx = rx.clone();

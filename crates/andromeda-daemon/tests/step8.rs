@@ -1,6 +1,6 @@
 //! Startup step 8's recovery decisions (F07 §4.1): an interrupted apply
-//! settled before anything reads the LISA tree, and the boot counter with
-//! its fallback to `good`.
+//! settled before anything reads the LISA tree, and the boot counter whose
+//! boot loop enters safe mode, which falls back to `good`.
 
 #![allow(clippy::unwrap_used)]
 
@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use andromeda_core::{ChangeId, GenerationId, Paths, SessionId};
 use andromeda_daemon::boot;
-use andromeda_daemon::safe_mode::{Earlier, Outcome, Rollback};
-use andromeda_daemon::start_recovery::{
-    BootCount, FALLBACK_AFTER, FallbackResult, INTERRUPTED, read, settled,
+use andromeda_daemon::safe_mode::{
+    AtStart, Earlier, OnDisk, Outcome, Rollback, RollbackResult, load,
 };
+use andromeda_daemon::start_recovery::{BootCount, FALLBACK_AFTER, KERNEL_SERVICE, read, settled};
 use andromeda_daemon::supervisor::BoxFut;
 use andromeda_harness::apply::{self, ApplyLayout, Groups, JOURNAL, Journal, NoPackages, Phase};
 use andromeda_harness::change::{ChangeRequest, Submitter, propose};
@@ -154,32 +154,22 @@ fn records(f: &Fixture, kind: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// F07 §4.1, #340: an activation switched but never verified (a crash
-/// before `settle` recorded a result) is recorded, its verification is
-/// marked failed (`interrupted`), and the generation it replaced comes
-/// back before step 9, proposed by `system`; no journal is left.
-/// Adversarial: acknowledging it as it is would run an unverified
-/// generation.
+/// F07 §4.1: an activation switched but never verified (a crash before
+/// `settle` recorded a result) keeps `current`; what its maker would have
+/// recorded is caught up, marked unverified, and the journal goes. No
+/// rollback is made without the #244 gate (#345 review minor 1); the start
+/// runs what verification checks, and the boot counter catches a
+/// generation that does not settle.
 #[tokio::test]
-async fn an_unverified_activation_found_at_the_start_is_rolled_back() {
+async fn an_unverified_activation_found_at_the_start_is_kept_and_recorded() {
     let f = fixture!();
     let paths = started(&f).await;
     let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
     assert_eq!((current(&paths), journals(&paths)), (g(2), 1));
 
-    let kernel = f.boot().await.unwrap();
-    let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
-    kernel.stop("test").await;
-    assert_eq!(current(&paths), g(3));
-    assert_eq!(snapshot.generation, g(3), "steps 9 on run the rollback");
-    assert_eq!(journals(&paths), 0);
-    let store = store(&paths);
-    let back = store.meta(g(3)).unwrap();
-    assert_eq!(back.source, Source::Rollback { to: g(1) });
-    assert_eq!(back.proposer, "system");
-    let verify = store.meta(g(2)).unwrap().verify.unwrap();
-    assert!(!verify.ok);
-    assert_eq!(verify.checks[0].name, INTERRUPTED);
+    f.boot().await.unwrap().stop("test").await;
+    assert_eq!((current(&paths), journals(&paths)), (g(2), 0));
+    assert_eq!(store(&paths).meta(g(2)).unwrap().verify, None);
     let activated = records(&f, "generation.activated");
     let recovered = activated.last().unwrap();
     assert_eq!(recovered["change"], change.to_string());
@@ -190,10 +180,34 @@ async fn an_unverified_activation_found_at_the_start_is_rolled_back() {
         ),
         (&json!(true), &json!(false))
     );
-    let rolled = records(&f, "generation.rolled_back");
-    assert_eq!(rolled.len(), 1);
-    assert_eq!(rolled[0]["data"]["reason"], "unverified_at_start");
-    assert_eq!(rolled[0]["data"]["to"], 1);
+    assert_eq!(records(&f, "generation.rolled_back").len(), 0);
+}
+
+/// #345 review blocker 4: an interrupted drift adoption (its journal stays
+/// until `drift.adopted` is recorded) is caught up as an adoption, not
+/// taken for an unverified change, and is never rolled back.
+#[tokio::test]
+async fn an_interrupted_adoption_is_caught_up_as_one() {
+    let f = fixture!();
+    let paths = started(&f).await;
+    apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
+    // As T08-13's `adopt` writes it: source `drift`.
+    let meta_path = paths.generations_dir().join("000002").join("meta.json");
+    let mut meta: Meta = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    meta.source = Source::Drift {};
+    fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+    f.boot().await.unwrap().stop("test").await;
+    assert_eq!((current(&paths), journals(&paths)), (g(2), 0));
+    let adopted = records(&f, "drift.adopted");
+    assert_eq!(adopted.len(), 1);
+    assert_eq!(adopted[0]["data"]["recovered"], true);
+    assert_eq!(records(&f, "generation.rolled_back").len(), 0);
+    assert!(
+        !records(&f, "generation.activated")
+            .iter()
+            .any(|r| r["data"]["recovered"] == true)
+    );
 }
 
 /// A verified activation whose journal a crash left (between `settle`'s
@@ -228,6 +242,7 @@ async fn a_recorded_failure_is_rolled_back_but_never_a_rollback() {
         rolled.last().unwrap()["data"]["reason"],
         "verification_failed"
     );
+    assert_eq!(rolled.last().unwrap()["data"]["packages_left"], json!([]));
 
     // Generation 3 is the rollback; it failed its own verification. It
     // stays: undoing the way back would only go round.
@@ -397,18 +412,27 @@ async fn a_graceful_stop_takes_its_attempt_back() {
     assert_eq!(count(&paths).attempts, 1);
 }
 
-/// F07 §4.1: the same generation started [`FALLBACK_AFTER`] times without
-/// settling falls back to `good` through the start's rollback port, before
-/// step 9; the new current generation starts its own count, and the
-/// attempt is recorded. Adversarial: not counting, or not asking the port,
-/// leaves the kernel on generation 2.
+fn marker(paths: &Paths) -> andromeda_daemon::safe_mode::Marker {
+    match load(&paths.safe_mode_file()) {
+        OnDisk::Present(m) => *m,
+        other => panic!("no marker: {other:?}"),
+    }
+}
+
+/// F07 §4.1, #345 review blocker 1: the same generation started
+/// [`FALLBACK_AFTER`] times without settling is the kernel's own crash
+/// loop: it enters safe mode (`andromedad`), and the safe-mode decision
+/// right after falls back to `good` through the start's port, before step
+/// 9. The marker records the attempt, so it is tried once per generation.
+/// Adversarial: not counting, or not entering safe mode, leaves the kernel
+/// on generation 2 with nothing to show for it.
 #[tokio::test]
-async fn unsettled_starts_fall_back_to_good() {
+async fn unsettled_starts_fall_back_to_good_through_safe_mode() {
     let f = fixture!();
     let paths = started(&f).await;
     generation_two(&paths);
     set_count(&paths, 2, FALLBACK_AFTER - 1);
-    // One more start below the threshold does not fall back.
+    // One more start below the threshold: no safe mode.
     let below = ToGood::new(&paths, false);
     boot::boot_with(&f.config, f.env_as(f.me), &below)
         .await
@@ -416,6 +440,7 @@ async fn unsettled_starts_fall_back_to_good() {
         .stop("test")
         .await;
     assert_eq!(below.calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(load(&paths.safe_mode_file()), OnDisk::Absent));
     assert_eq!(count(&paths).attempts, FALLBACK_AFTER);
 
     let rollback = ToGood::new(&paths, false);
@@ -423,15 +448,16 @@ async fn unsettled_starts_fall_back_to_good() {
         .await
         .unwrap();
     let snapshot = andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context);
+    assert_eq!(kernel.held, AtStart::Recovered);
     kernel.stop("test").await;
     assert_eq!(rollback.calls.load(Ordering::SeqCst), 1);
     let (to, earlier) = rollback.earlier.lock().unwrap()[0];
     assert_eq!(to, g(1));
     assert_eq!((earlier.attempted_for, earlier.failed), (None, false));
     assert_eq!(snapshot.generation, g(3), "steps 9 on run good's content");
-    let file = count(&paths);
-    assert_eq!((file.generation, file.attempts), (3, 1));
-    let attempt = file.fallback.unwrap();
+    let m = marker(&paths);
+    assert_eq!(m.service, KERNEL_SERVICE);
+    let attempt = m.auto_rollback.unwrap();
     assert_eq!(
         (
             attempt.attempted_for,
@@ -439,31 +465,34 @@ async fn unsettled_starts_fall_back_to_good() {
             attempt.result,
             attempt.generation
         ),
-        (2, 1, FallbackResult::RolledBack, Some(3))
+        (2, 1, RollbackResult::RolledBack, Some(3))
     );
+    assert_eq!(records(&f, "safe_mode.entered").len(), 1);
 }
 
-/// A fallback T08-11 leaves to a person (the production gate asks first)
-/// changes nothing, is recorded with its reason, and is never tried again
-/// for that generation; the starts go on counting.
+/// A fallback T08-11 leaves to a person (production's gate asks first)
+/// changes nothing; safe mode holds and its marker says why (the pending
+/// item #336 shows), and it is never tried again for that generation.
 #[tokio::test]
-async fn a_fallback_that_needs_a_person_is_not_tried_again() {
+async fn a_boot_loop_that_needs_a_person_stays_in_safe_mode() {
     let f = fixture!();
     let paths = started(&f).await;
     generation_two(&paths);
     set_count(&paths, 2, FALLBACK_AFTER);
     let asking = ToGood::new(&paths, true);
-    boot::boot_with(&f.config, f.env_as(f.me), &asking)
+    let kernel = boot::boot_with(&f.config, f.env_as(f.me), &asking)
         .await
-        .unwrap()
-        .stop("test")
-        .await;
+        .unwrap();
+    assert!(kernel.safe_mode.health().active);
+    assert_eq!(
+        kernel.held,
+        AtStart::Held(Some(vec![KERNEL_SERVICE.to_owned()]))
+    );
+    kernel.stop("test").await;
     assert_eq!(asking.calls.load(Ordering::SeqCst), 1);
     assert_eq!(current(&paths), g(2));
-    let file = count(&paths);
-    assert_eq!((file.generation, file.attempts), (2, FALLBACK_AFTER + 1));
-    let attempt = file.fallback.unwrap();
-    assert_eq!(attempt.result, FallbackResult::NeedsPerson);
+    let attempt = marker(&paths).auto_rollback.unwrap();
+    assert_eq!(attempt.result, RollbackResult::NeedsPerson);
     assert_eq!(
         attempt.why.as_deref(),
         Some("a person proposed generation 2")
@@ -476,7 +505,61 @@ async fn a_fallback_that_needs_a_person_is_not_tried_again() {
         .stop("test")
         .await;
     assert_eq!(again.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(records(&f, "safe_mode.entered").len(), 1, "entered once");
     assert_eq!(count(&paths).attempts, FALLBACK_AFTER + 2);
+}
+
+/// A boot loop of the good generation itself has nothing to fall back to:
+/// no safe mode (F07 §4.1's condition), only the log.
+#[tokio::test]
+async fn a_boot_loop_of_good_has_nothing_to_fall_back_to() {
+    let f = fixture!();
+    let paths = started(&f).await;
+    set_count(&paths, 1, FALLBACK_AFTER + 5);
+    f.boot().await.unwrap().stop("test").await;
+    assert!(matches!(load(&paths.safe_mode_file()), OnDisk::Absent));
+}
+
+/// #345 review minor 3: a counter that cannot be read is kept aside and
+/// counts as the threshold reached (ADR 0007): the boot loop enters safe
+/// mode. (A counter that cannot be written refusing the start is the
+/// module's unit test.)
+#[tokio::test]
+async fn an_unreadable_counter_fails_closed() {
+    let f = fixture!();
+    let paths = started(&f).await;
+    generation_two(&paths);
+    fs::write(paths.boot_file(), b"{\"v\":7}").unwrap();
+    f.boot().await.unwrap().stop("test").await;
+    assert_eq!(marker(&paths).service, KERNEL_SERVICE);
+    let aside = fs::read_dir(paths.kernel_dir())
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("boot.json.unreadable-")
+        })
+        .count();
+    assert_eq!(aside, 1);
+}
+
+/// #345 review blocker 2: a listener that cannot be bound at step 12 is
+/// not the generation's failure (F07-A6): the attempt is taken back.
+#[tokio::test]
+async fn a_busy_socket_takes_its_attempt_back() {
+    let f = fixture!();
+    let paths = started(&f).await;
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(count(&paths).attempts, 2);
+    fs::create_dir_all(f.control()).unwrap();
+    let failure = kernel
+        .serve(async {})
+        .await
+        .expect_err("the control socket path is taken");
+    assert_eq!(failure.code, "socket_in_use");
+    assert_eq!(count(&paths).attempts, 1);
 }
 
 /// F07 §4.1, F07-A6: a start refused for a reason the generation is not

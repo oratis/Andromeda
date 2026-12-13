@@ -128,6 +128,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 7 | `posture_config_invalid` | 78 | `[posture] force_kind: only "" or "personal" (an override can only tighten the kind), found "disposable"`（第 1 步的配置校验已拒绝这种值，这里只是兜底） | 改部署配置的 `[posture]` |
 | 7 | `posture_unrecordable` | 65 | `cannot record the posture: the audit log refused posture.determined: <错误>`（或环境报告收集不了、摘要算不出）。第 7 步在会话服务之后执行（T04 §4.3） | 腾出空间；`andromeda doctor` 看姿态 |
 | 8 | `no_usable_generation` | 65 | `no usable generation: current 17 is corrupt (object 77ab… missing) and good 15 cannot be materialized` | `rescue factory-reset --level harness` 或 `restore-backup`（回退到 `good` 接上之前，`good` 不是当前代际时 `good` 没有试过，提示的是 `rescue rollback --last-good`，T04 §4.3 现状） |
+| 8 | `boot_count_unwritable` | 65 | `cannot write /var/lib/andromeda/kernel/boot.json: <系统错误>`：启动记不下自己，崩溃循环就会无人察觉（#345 评审） | 检查 `kernel/` 的属主与剩余空间，`sudo andromeda rescue fix-perms` |
 | 9 | `builtin_policy_invalid` | 65 | `built-in policy /usr/lib/andromeda/policy/builtin.toml does not compile: <错误>` | 镜像缺陷 |
 | 9 | `generation_policy_invalid` | 65 | `generation 17 (current): its policy does not compile with the built-in rules: <文件与错误>`（内置规则单独能编译，加上当前代际的 `policy/*.toml` 才失败；读不了这个目录也是）。T04 §4.3 要求此时按第 8 步回退，回退接上之前拒绝启动 | `good` 不是当前代际时：`rescue rollback --last-good`；否则出厂默认有误是镜像缺陷，overlay 有误用 `rescue factory-reset --level harness` |
 | 10 | `gateway_bind` | 69 | `cannot listen on 127.0.0.1:7780: address in use` | 找出占用端口的进程 |
@@ -218,12 +219,13 @@ current 不可物化（对象缺失、摘要不符） → 回退到 good；good 
 
 于是只有崩溃（panic、信号）和代际相关的失败会累计启动次数，端口被占之类的问题不会让系统莫名回滚。
 
-现状（T08，Track B）：andromedad 第 8 步按上面的顺序实现（[`start_recovery.rs`](../../../crates/andromeda-daemon/src/start_recovery.rs)，细节见 T04 §4.3 第 8 步的现状）。与上文的差别：
-- **回退的方式**：`attempts ≥ 3` 时的回退经启动的回滚端口，即安全模式用的同一个 T08-11 回退及其门槛（#336；门槛在有真正的 T02 判定之前一律要人）。每个代际只试一次，结果记进 `boot.json` 的 `fallback`。
+现状（T08，Track B，#345 评审后）：andromedad 第 8 步按上面的顺序实现（[`start_recovery.rs`](../../../crates/andromeda-daemon/src/start_recovery.rs)，细节见 T04 §4.3 第 8 步的现状）。与上文的差别：
+- **回退的方式**：`attempts ≥ 3` 且当前代际不是 `good` 时，这次内核自己的崩溃循环进入安全模式（服务名 `andromedad`），由 §4.3 第 2 步的决定经同一个回滚端口回退到 `good`。这样每个代际只试一次，要人时有待处理项。
+- **计数读不了时**：挪开并按已达阈值计；写不进去时拒绝启动（`boot_count_unwritable`）。
 - **清零的起点**：第 13、14 步还没有，所以从第 12 步开始服务算起，60 秒内不在安全模式即清零。
-- **优雅停止**：在清零之前优雅停止（TERM）也退回本次计数。它既不是崩溃，也与代际无关。
-- **先恢复**：被打断的应用先恢复。没有验证结果或验证失败的激活由 `system` 回滚，不跑软件包步骤，执行器在第 8 步时还没起来。
-- **没做到的**：当前代际不可物化时回退到 `good` 还没有（仍拒绝启动并提示回滚）。
+- **退回计数**：在清零之前优雅停止（TERM），或第 12 步绑不上套接字，也退回本次计数。前者既不是崩溃也与代际无关，后者是 F07-A6。
+- **被打断的激活**：保持 `current`，补写记录，没有验证结果的不回滚（不经 #244 的门槛）。验证记录为失败的变更由 `system` 回滚（T08 §4.8 第 9 步）。
+- **没做到的**：当前代际不可物化时回退到 `good`；生产中的回滚端口等 #336。
 
 ### 4.2 迁移
 
