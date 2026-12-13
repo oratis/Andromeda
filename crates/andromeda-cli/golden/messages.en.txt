@@ -350,6 +350,33 @@
 [Doctor::OfflineStartupFailure] startup  the last start failed: config_invalid: bad toml.
 [Doctor::OfflineCheck] check    andromedad --check exited 78: andromedad.toml: unknown key
 [Doctor::OfflineCheck] check    andromedad --check did not finish
+[Rescue::RollbackPrompt] A new generation will have generation 15's content (the current one is 17). No package step runs and nothing verifies it now or at the next start. Continue? [y/N] 
+[Rescue::ResetRoutesPrompt] A new generation will put models/providers.toml and models/routes.toml back to the factory's (the current one is 17). Continue? [y/N] 
+[Rescue::LisaPrompt] Everything under LISA_HOME that no generation tracks will be removed: LISA's memory, SOUL, sessions and tasks. The 12 tracked paths stay. Type lisa to continue: 
+[Rescue::NoGood] No generation is marked good (generations/good is missing): name one with --to <N>.
+[Rescue::StoreRecoveryPending] An earlier apply was interrupted; andromedad finishes it at its next start. Start andromedad once, then run this again. Nothing was changed.
+[Rescue::StoreRefused] The capability store refused this (not_found): generation 40 does not exist
+[Rescue::DriftAdopted] Skill files LISA had changed, taken in by generation 18 and marked tainted (LISA wrote them): 2.
+[Rescue::DriftReverted] Protected paths LISA had changed, put back: 1.
+[Rescue::DriftUnreverted] tools/web.toml could not be put back (permission denied), nor 1 more: the rollback did not run.
+[Rescue::NotRecorded] Its audit record could not be written (disk full). What was done stays; a new generation's journal stays too, and andromedad records it at its next start (marked recovered).
+[Rescue::RolledBack] Generation 18 is active, with generation 15's content.
+[Rescue::StoreLeaves] No package step ran and nothing verified the new generation; the next start does not either. Check it with `andromeda doctor` once andromedad is up.
+[Rescue::RoutesReset] Generation 18 is active: models/providers.toml and models/routes.toml are the factory's again.
+[Rescue::RoutesAlready] The model routes are already the factory's: nothing to reset.
+[Rescue::RollbackAlready] That generation's content is already active: nothing to roll back.
+[Rescue::LisaRemoved] Removed: memory/notes.md
+[Rescue::LisaCleared] 3 paths removed from LISA_HOME; what generations track stayed.
+[Rescue::ResetRoutesOnline] andromedad is running: reset the routes through a change (`andromeda change propose`), or stop andromedad and run `rescue reset-routes` again.
+[Rescue::RollbackDone] Generation 18 is active; andromedad verifies it as for any activation.
+[Rescue::RollbackOnlinePrompt] A new generation will have generation 15's content (the current one is 17); andromedad verifies it as for any activation. Continue? [y/N] 
+[Rescue::RollbackNotServed] This andromedad does not serve POST /v2/generations/rollback yet: nothing was changed. Stop it and run `rescue rollback` in direct mode.
+[Rescue::GenerationUnknown] There is no generation 40 (never made, or pruned): see `andromeda rescue status` for the current and good ones. Nothing was changed.
+[Rescue::DriftNotRecorded] drift.reverted could not be written (disk full): what LISA changed is put back, but the rollback did not run.
+[Rescue::LisaLeft] Not removed: /srv/andromeda/lisa/.andromeda-removing-aside-7-0 (cannot be opened: permission denied)
+[Rescue::LisaNotCleared] 1 of LISA's paths could not be removed (listed above): LISA_HOME is not back to its factory state. Run this again as root, or remove them by hand.
+[Rescue::SafeModeStays] Safe mode is still on (kernel/safe-mode): when andromedad starts it holds the service it names again. Once this generation is what you want, clear it with `andromeda rescue clear-safe-mode`.
+[Rescue::RollbackNeedsTarget] rescue rollback needs --last-good or --to <N>, N at least 1.
 [Rescue::ResetEmpties]   empty  /srv/andromeda/generations
 [Rescue::ResetKeeps] Kept: the audit log, kernel/.lock, VERSION and logs/rescue.log. The next start is a first start: a new kernel signing key, generation 1, an empty lisa/; the audit chain goes on.
 [Rescue::ResetKeeps] Kept: the audit log, kernel/.lock, VERSION and logs/rescue.log, and the workspace. The next start is a first start: a new kernel signing key, generation 1, an empty lisa/; the audit chain goes on.
@@ -359,7 +386,6 @@
 [Rescue::ResetLeft]   left   /srv/workspace/mnt: another filesystem or a mount point
 [Rescue::ResetDone] Factory reset done: 412 entries removed.
 [Rescue::ResetDone] Factory reset done: 410 entries removed, 1 left (listed above; remove them by hand if they belong to the volume).
-[Rescue::ResetDirectPending] factory-reset --level lisa in direct mode needs T08's offline generation entry points, not in this build yet: nothing was changed. With andromedad running, --level harness works online.
 [Rescue::ResetOnlineOnlyHarness] factory-reset --level all works only with andromedad stopped (direct mode): stop it, then run it again.
 [Rescue::ResetHarnessDone] Generation 18 has the factory content (generation 1's); andromedad verifies and activates it.
 [Rescue::ResetHarnessDone] A generation with the factory content (generation 1's) was made; andromedad verifies and activates it.

@@ -1365,9 +1365,6 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::ResetDone { removed, left } => format!(
             "出厂重置完成：删除了 {removed} 项，留下 {left} 项（见上；属于状态卷的请手工删除）。"
         ),
-        RescueMsg::ResetDirectPending { level } => format!(
-            "直接模式下的 factory-reset --level {level} 需要 T08 的离线代际接口，本版还没有：什么都没改。andromedad 运行时可以在线做 --level harness。"
-        ),
         RescueMsg::ResetOnlineOnlyHarness { level } => {
             format!("factory-reset --level {level} 只在 andromedad 停止时（直接模式）可用：请先停掉它再运行。")
         }
@@ -1484,6 +1481,82 @@ fn rescue(message: &RescueMsg) -> String {
             "rescue 不负责拉起 andromedad：重启容器（或让 andromeda-init 重新拉起）；\
                                 VM 上运行 `systemctl start andromedad`。"
                 .to_owned()
+        }
+        RescueMsg::RollbackPrompt { current, to } => format!(
+            "将生成一个新代际，内容等于代际 {to}（当前是 {}）。不跑软件包步骤，现在和下次启动都不验证它。继续？[y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::ResetRoutesPrompt { current } => format!(
+            "将生成一个新代际，把 models/providers.toml 与 models/routes.toml 换回出厂层的内容（当前是 {}）。继续？[y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::LisaPrompt { kept } => format!(
+            "LISA_HOME 下所有不受代际跟踪的内容都会被删除：LISA 的记忆、SOUL、会话与任务。受跟踪的 {kept} 个路径保留。输入 lisa 继续："
+        ),
+        RescueMsg::NoGood => "没有标记为良好的代际（generations/good 不存在）：用 --to <N> 指定一个。".to_owned(),
+        RescueMsg::StoreRecoveryPending => {
+            "之前有一次生效被中断，andromedad 下次启动时会把它做完。先启动一次 andromedad，再重新运行这一步。什么都没有改动。".to_owned()
+        }
+        RescueMsg::StoreRefused { code, error } => format!("能力存储拒绝了这一步（{code}）：{error}"),
+        RescueMsg::DriftAdopted { generation, count } => format!(
+            "LISA 改过 {count} 个技能文件：代际 {generation} 把它们收进来，并标记为有污点（是 LISA 写的）。"
+        ),
+        RescueMsg::DriftReverted { count } => format!("LISA 改过的 {count} 个受保护路径已还原。"),
+        RescueMsg::DriftUnreverted { path, error, more } => format!(
+            "{path} 没能还原（{error}）{}：回滚没有执行。",
+            if *more > 0 {
+                format!("，另有 {more} 个也没有")
+            } else {
+                String::new()
+            }
+        ),
+        RescueMsg::NotRecorded { error } => format!(
+            "它的审计记录写不进去（{error}）。已做的不会撤回；新代际的日志也留着，andromedad 下次启动时补记（标为 recovered）。"
+        ),
+        RescueMsg::RolledBack { generation, to } => {
+            format!("代际 {generation} 已激活，内容等于代际 {to}。")
+        }
+        RescueMsg::StoreLeaves => {
+            "没有跑软件包步骤，也没有验证新代际，下次启动也不会。andromedad 起来后用 `andromeda doctor` 检查。".to_owned()
+        }
+        RescueMsg::RoutesReset { generation } => format!(
+            "代际 {generation} 已激活：models/providers.toml 与 models/routes.toml 已换回出厂层的内容。"
+        ),
+        RescueMsg::RoutesAlready => "模型路由已经是出厂层的内容：没有可重置的。".to_owned(),
+        RescueMsg::RollbackAlready => "那个代际的内容已经在生效：没有可回滚的。".to_owned(),
+        RescueMsg::LisaRemoved { path } => format!("已删除：{path}"),
+        RescueMsg::LisaCleared { count } => {
+            format!("已从 LISA_HOME 删除 {count} 个路径；受代际跟踪的保留。")
+        }
+        RescueMsg::ResetRoutesOnline => {
+            "andromedad 在运行：经变更重置路由（`andromeda change propose`），或停掉 andromedad 后再运行 `rescue reset-routes`。".to_owned()
+        }
+        RescueMsg::RollbackOnlinePrompt { current, to } => format!(
+            "将生成一个新代际，内容等于代际 {to}（当前是 {}）；andromedad 像对待任何一次生效那样验证它。继续？[y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::RollbackDone { generation } => format!(
+            "代际 {} 已激活；andromedad 像对待任何一次生效那样验证它。",
+            or_unknown(*generation)
+        ),
+        RescueMsg::GenerationUnknown { generation } => format!(
+            "没有代际 {generation}（从未生成，或已被清理）：当前与良好的代际见 `andromeda rescue status`。什么都没有改动。"
+        ),
+        RescueMsg::DriftNotRecorded { error } => format!(
+            "drift.reverted 写不进审计日志（{error}）：LISA 改过的内容已还原，但回滚没有执行。"
+        ),
+        RescueMsg::LisaLeft { path, why } => format!("没有删除：{path}（{why}）"),
+        RescueMsg::LisaNotCleared { left } => format!(
+            "LISA 的 {left} 个路径删不掉（见上）：LISA_HOME 还没有回到出厂状态。以 root 重新运行，或手工删除它们。"
+        ),
+        RescueMsg::SafeModeStays => {
+            "安全模式仍然开着（kernel/safe-mode）：andromedad 启动后仍会扣住它点名的服务。确认这个代际是你要的之后，用 `andromeda rescue clear-safe-mode` 清除。".to_owned()
+        }
+        RescueMsg::RollbackNeedsTarget => {
+            "rescue rollback 需要 --last-good 或 --to <N>（N 至少为 1）。".to_owned()
+        }
+        RescueMsg::RollbackNotServed => {
+            "这个 andromedad 还不提供 POST /v2/generations/rollback：什么都没改。停掉它，在直接模式里运行 `rescue rollback`。".to_owned()
         }
         RescueMsg::Online {
             status,
