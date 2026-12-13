@@ -1,44 +1,39 @@
 //! LISA Warden categories mapped to Andromeda actions and risks (T02 §4.13),
 //! and the loader for the shared test file `tests/policy-mapping.toml`.
 //!
-//! The eleven category names come from research. They are **待核实**: not yet
-//! checked one by one against LISA's code. T11's integration check confirms them.
-//! The loader takes text; reading the file is the caller's job.
+//! The eleven categories are LISA's (`src/warden/types.ts`), checked by
+//! Track C against `classify.ts` at the pinned commit. A category admits
+//! the actions T11's gate translates its tools into (T11 §4.6), which is
+//! not always the action Warden had in mind: `task` (exec) becomes
+//! `Reason`, the spawning read tools become `Execute`. An MCP tool of
+//! category C becomes `ExternalCall{service: "mcp.<server>", operation: C}`
+//! (T11 §4.6), so a category that admits `ExternalCall` admits only its own
+//! name as the operation. The loader takes text; reading the file is the
+//! caller's job.
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use andromeda_core::{Action, Effect, EgressControl, PermissionMode, PostureKind, RiskLevel};
 use serde::Deserialize;
 
 use crate::evaluate::kind;
-use crate::paths::path_starts_with;
 use crate::reason::ReasonCode;
-use crate::rules::PathVars;
 use crate::rules::schema::ActionKind;
-
-/// Where the file actions of a category must fall.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Within {
-    /// Inside `${lisa_home}`.
-    LisaHome,
-}
 
 /// One row of the T02 §4.13 table. Its default verdict is not part of the
 /// row: it is what `evaluate` decides under the factory rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WardenMapping {
-    /// The Warden category name (**待核实**, see the module docs).
+    /// The Warden category name.
     pub warden: &'static str,
     /// The action kinds a call of this category may become.
     pub actions: &'static [ActionKind],
-    /// The `ExternalCall.operation` the category names, if any.
+    /// For a category that admits `ExternalCall`: the operation it must
+    /// name, the category's own name.
     pub operation: Option<&'static str>,
-    /// Where the category's file actions must fall, if anywhere in particular.
-    pub within: Option<Within>,
-    /// The risk levels its actions are rated, lowest first.
+    /// The risk levels of those action kinds (T01 `minimum_risk`), lowest first.
     pub risk: &'static [RiskLevel],
 }
 
@@ -46,28 +41,54 @@ use ActionKind as K;
 use RiskLevel as R;
 
 static WARDEN_MAPPING: [WardenMapping; 11] = [
-    row("read", &[K::Inspect, K::ReadFile], &[R::L1Sandboxed]),
-    WardenMapping {
-        within: Some(Within::LisaHome),
-        ..row(
-            "self",
-            &[K::Reason, K::ReadFile, K::WriteFile],
-            &[R::L0Reasoning, R::L1Sandboxed],
-        )
-    },
-    row("draft", &[K::Reason], &[R::L0Reasoning]),
-    row(
-        "write",
-        &[K::WriteFile, K::CreateDirectory, K::MoveFile],
-        &[R::L1Sandboxed],
+    external(
+        "read",
+        &[
+            K::Reason,
+            K::Inspect,
+            K::ReadFile,
+            K::Execute,
+            K::NetworkRequest,
+            K::ExternalCall,
+        ],
+        &[
+            R::L0Reasoning,
+            R::L1Sandboxed,
+            R::L2StrongIsolation,
+            R::L3ExternalSideEffect,
+        ],
     ),
-    row("delete", &[K::DeleteFile], &[R::L1Sandboxed]),
-    row("exec", &[K::Execute], &[R::L2StrongIsolation]),
+    row(
+        "self",
+        &[K::Reason, K::NetworkRequest],
+        &[R::L0Reasoning, R::L3ExternalSideEffect],
+    ),
+    row("draft", &[K::Reason], &[R::L0Reasoning]),
+    external(
+        "write",
+        &[
+            K::WriteFile,
+            K::CreateDirectory,
+            K::MoveFile,
+            K::ExternalCall,
+        ],
+        &[R::L1Sandboxed, R::L3ExternalSideEffect],
+    ),
+    external(
+        "delete",
+        &[K::DeleteFile, K::ExternalCall],
+        &[R::L1Sandboxed, R::L3ExternalSideEffect],
+    ),
+    row(
+        "exec",
+        &[K::Reason, K::Execute],
+        &[R::L0Reasoning, R::L2StrongIsolation],
+    ),
     row("network", &[K::NetworkRequest], &[R::L3ExternalSideEffect]),
-    external("send"),
-    external("publish"),
-    external("purchase"),
-    external("credential"),
+    external("send", &[K::ExternalCall], &[R::L3ExternalSideEffect]),
+    external("publish", &[K::ExternalCall], &[R::L3ExternalSideEffect]),
+    external("purchase", &[K::ExternalCall], &[R::L3ExternalSideEffect]),
+    external("credential", &[K::ExternalCall], &[R::L3ExternalSideEffect]),
 ];
 
 const fn row(
@@ -79,19 +100,24 @@ const fn row(
         warden,
         actions,
         operation: None,
-        within: None,
         risk,
     }
 }
 
-const fn external(operation: &'static str) -> WardenMapping {
+/// A category whose `ExternalCall` names the category as its operation.
+const fn external(
+    warden: &'static str,
+    actions: &'static [ActionKind],
+    risk: &'static [RiskLevel],
+) -> WardenMapping {
     WardenMapping {
-        operation: Some(operation),
-        ..row(operation, &[K::ExternalCall], &[R::L3ExternalSideEffect])
+        operation: Some(warden),
+        ..row(warden, actions, risk)
     }
 }
 
-/// The Warden category table, in T02 §4.13 order.
+/// The Warden category table, in T02 §4.13 order. The gate (T11) and the
+/// conformance tests take the category names from here.
 #[must_use]
 pub fn warden_mapping() -> &'static [WardenMapping] {
     &WARDEN_MAPPING
@@ -99,42 +125,15 @@ pub fn warden_mapping() -> &'static [WardenMapping] {
 
 impl WardenMapping {
     /// Whether `action` is one a call of this category may become: one of
-    /// its kinds, its operation, and its file paths where they must fall.
-    /// Paths compare as policy paths (normalized, aliases folded).
+    /// its kinds and, for an `ExternalCall`, its operation.
     #[must_use]
-    pub fn admits(&self, action: &Action, paths: &PathVars) -> bool {
-        let operation_fits = match (self.operation, action) {
-            (None, _) => true,
-            (Some(want), Action::ExternalCall { operation, .. }) => operation == want,
-            (Some(_), _) => false,
+    pub fn admits(&self, action: &Action) -> bool {
+        let operation_fits = match action {
+            Action::ExternalCall { operation, .. } => self.operation == Some(operation.as_str()),
+            _ => true,
         };
-        let inside = |path: &Path| match self.within {
-            None => true,
-            Some(Within::LisaHome) => paths
-                .policy_path(path)
-                .ok()
-                .zip(paths.policy_path(&paths.lisa_home).ok())
-                .is_some_and(|(path, home)| path_starts_with(&path, &home)),
-        };
-        self.actions.contains(&kind(action)) && operation_fits && file_paths(action).all(inside)
+        self.actions.contains(&kind(action)) && operation_fits
     }
-}
-
-fn file_paths(action: &Action) -> impl Iterator<Item = &Path> {
-    let (first, second) = match action {
-        Action::Inspect { path }
-        | Action::ReadFile { path }
-        | Action::WriteFile { path }
-        | Action::CreateDirectory { path }
-        | Action::DeleteFile { path }
-        | Action::ParseUntrustedContent { path } => (Some(path), None),
-        Action::MoveFile {
-            source,
-            destination,
-        } => (Some(source), Some(destination)),
-        _ => (None, None),
-    };
-    first.into_iter().chain(second).map(PathBuf::as_path)
 }
 
 /// The two layers together (T02 §4.13): a call runs only when both allow
@@ -167,8 +166,6 @@ pub struct CategoryRecord {
     pub actions: Vec<ActionKind>,
     #[serde(default)]
     pub operation: Option<String>,
-    #[serde(default)]
-    pub within: Option<Within>,
     pub risk: Vec<RiskLevel>,
 }
 
@@ -178,7 +175,6 @@ impl From<&WardenMapping> for CategoryRecord {
             warden: m.warden.to_owned(),
             actions: m.actions.to_vec(),
             operation: m.operation.map(str::to_owned),
-            within: m.within,
             risk: m.risk.to_vec(),
         }
     }
@@ -196,6 +192,12 @@ pub struct MappingCase {
     pub context: CaseContext,
     pub actions: Vec<Action>,
     pub expect: Expectation,
+    /// Set when the gate does not translate `tool` and `input` into
+    /// `actions` yet: why, and whose work closes the gap. `actions` is the
+    /// translation the design gives (T11 §4.6), and Andromeda's verdict is
+    /// checked against it.
+    #[serde(default)]
+    pub pending: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -251,8 +253,8 @@ pub const MAPPING_SCHEMA: u32 = 1;
 /// # Errors
 /// Fails on TOML or field errors (unknown keys included), an action T01
 /// rejects, another schema version, an empty LISA version, a repeated
-/// category or case ID, or a reason code that §4.8 does not register or
-/// that a case lists twice.
+/// category or case ID, an empty `pending`, or a reason code that §4.8
+/// does not register or that a case lists twice.
 pub fn load(text: &str) -> Result<MappingFile, MappingError> {
     let file: MappingFile = toml::from_str(text).map_err(|e| MappingError(e.to_string()))?;
     let fail = |message: String| Err(MappingError(message));
@@ -270,6 +272,13 @@ pub fn load(text: &str) -> Result<MappingFile, MappingError> {
     for case in &file.case {
         if case.id.is_empty() || !seen.insert(&case.id) {
             return fail(format!("case id {:?} is empty or repeated", case.id));
+        }
+        if case
+            .pending
+            .as_deref()
+            .is_some_and(|why| why.trim().is_empty())
+        {
+            return fail(format!("case {}: pending says nothing", case.id));
         }
         let mut codes = BTreeSet::new();
         for code in &case.expect.reasons {

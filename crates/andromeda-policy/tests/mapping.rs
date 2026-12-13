@@ -1,9 +1,11 @@
 //! The Rust side of the shared Warden mapping file `tests/policy-mapping.toml`
 //! (T02 §4.13, gate G-E2). Each case runs through `evaluate` with an
 //! envelope the factory rules issue for its context, so the expected
-//! verdicts are checked against the evaluator, not restated. The category
-//! records must equal `warden_mapping()`, and the file must cover what
-//! §4.13 asks for.
+//! verdicts are checked against the evaluator, not restated, and
+//! Andromeda must be at least as strict as Warden. The category records
+//! must equal `warden_mapping()`, their risks must be T01's, and the file
+//! must cover what §4.13 asks for. (That the gate really translates each
+//! case's tool into its actions is `andromeda-cli`'s test.)
 mod common;
 
 use std::collections::BTreeSet;
@@ -195,10 +197,48 @@ fn every_case_gets_the_expected_verdict_under_the_factory_rules() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+/// A decision's strictness: deny over ask over allow.
+fn strictness(effect: Effect) -> u8 {
+    match effect {
+        Effect::Allow => 0,
+        Effect::Ask => 1,
+        Effect::Deny => 2,
+    }
+}
+
+/// Where Andromeda is looser than Warden, the gate would let through what
+/// LISA's own layer stops, and `combined` would hide it.
+#[test]
+fn andromeda_is_at_least_as_strict_as_warden_in_every_case() {
+    let looser: Vec<String> = file()
+        .case
+        .iter()
+        .filter(|c| strictness(c.expect.andromeda) < strictness(c.expect.warden))
+        .map(|c| c.id.clone())
+        .collect();
+    assert_eq!(looser, Vec::<String>::new());
+}
+
+/// The mapping was checked against the pinned LISA: moving the pin fails
+/// here until the mapping is checked again (T11 §4.6) and `lisa_version`
+/// follows it.
+#[test]
+fn the_mapping_names_the_pinned_lisa() {
+    let lock: toml::Table = include_str!("../../../integrations/lisa/lisa.lock.toml")
+        .parse()
+        .unwrap();
+    assert_eq!(
+        file().lisa_version,
+        lock["lisa"]["version"].as_str().unwrap(),
+        "the pinned LISA changed: check Warden's categories again and update lisa_version"
+    );
+}
+
 #[test]
 fn the_category_records_equal_the_warden_mapping() {
     let table: Vec<CategoryRecord> = warden_mapping().iter().map(CategoryRecord::from).collect();
     assert_eq!(file().category, table);
+    // LISA's eleven categories (`src/warden/types.ts`).
     let names: Vec<&str> = warden_mapping().iter().map(|m| m.warden).collect();
     assert_eq!(
         names,
@@ -218,19 +258,51 @@ fn the_category_records_equal_the_warden_mapping() {
     );
 }
 
-/// A case's actions are ones its category may become, and the risks the
-/// evaluator rates a category's cases are exactly the category's risks.
+/// One action of each kind a category can admit.
+fn sample(kind: andromeda_policy::rules::schema::ActionKind) -> Action {
+    use andromeda_policy::rules::schema::ActionKind as K;
+    let path = "/workspace/a";
+    serde_json::from_value(match kind {
+        K::Reason => json!({"kind":"reason"}),
+        K::Inspect => json!({"kind":"inspect","path":path}),
+        K::ReadFile => json!({"kind":"read_file","path":path}),
+        K::WriteFile => json!({"kind":"write_file","path":path}),
+        K::CreateDirectory => json!({"kind":"create_directory","path":path}),
+        K::MoveFile => json!({"kind":"move_file","source":path,"destination":"/workspace/b"}),
+        K::DeleteFile => json!({"kind":"delete_file","path":path}),
+        K::Execute => common::exec("cargo", &["test"], "/workspace"),
+        K::NetworkRequest => json!({"kind":"network_request","host":"github.com","port":443}),
+        K::ExternalCall => json!({"kind":"external_call","service":"mcp.mail","operation":"send"}),
+        other => panic!("no category admits {other:?}"),
+    })
+    .unwrap()
+}
+
+/// A category's risks are T01's minimum risks of the kinds it admits, not
+/// restated by hand.
+#[test]
+fn a_categorys_risks_are_those_of_its_kinds() {
+    for m in warden_mapping() {
+        let risks: BTreeSet<_> = m
+            .actions
+            .iter()
+            .map(|k| sample(*k).minimum_risk().unwrap())
+            .collect();
+        assert!(risks.iter().eq(m.risk), "{}: {risks:?}", m.warden);
+    }
+}
+
+/// A case's actions are ones its category may become, and the evaluator
+/// rates it at one of the category's risks.
 #[test]
 fn every_case_stays_inside_its_category() {
     let rules = factory();
-    let paths = &rules.compiled().paths;
     let file = file();
     let mut failures = Vec::new();
     for m in warden_mapping() {
-        let mut rated = BTreeSet::new();
         for case in file.case.iter().filter(|c| c.warden == m.warden) {
             for action in &case.actions {
-                if !m.admits(action, paths) {
+                if !m.admits(action) {
                     failures.push(format!(
                         "{}: {} is not a {} action",
                         case.id,
@@ -239,13 +311,14 @@ fn every_case_stays_inside_its_category() {
                     ));
                 }
             }
-            rated.extend(verdict(&rules, case).ok().and_then(|v| v.risk));
-        }
-        if !rated.iter().eq(m.risk) {
-            failures.push(format!(
-                "{}: cases are rated {rated:?}, the table says {:?}",
-                m.warden, m.risk
-            ));
+            if let Some(risk) = verdict(&rules, case).ok().and_then(|v| v.risk)
+                && !m.risk.contains(&risk)
+            {
+                failures.push(format!(
+                    "{}: rated {risk:?}, not a {} risk",
+                    case.id, m.warden
+                ));
+            }
         }
     }
     for case in &file.case {
@@ -406,6 +479,10 @@ fn the_loader_refuses_malformed_files() {
             MAPPING.replacen("origin = \"task\"", "origin = \"subagent\"", 1),
         ),
         (
+            "empty pending",
+            MAPPING.replacen("pending = \"T11", "pending = \" \" # \"T11", 1),
+        ),
+        (
             "missing expect",
             without(
                 MAPPING,
@@ -433,30 +510,40 @@ fn one_changed_cell_breaks_the_consistency_checks() {
             .collect()
     };
     assert_eq!(run(MAPPING), Vec::<String>::new());
-    for (from, to) in [
+    // Within one case: the first `from` after its id.
+    let in_case = |id: &str, from: &str, to: &str| -> String {
+        let at = MAPPING.find(&format!("id = \"{id}\"\n")).unwrap();
+        let (head, tail) = MAPPING.split_at(at);
+        assert!(tail.contains(from), "{id}: {from}");
+        format!("{head}{}", tail.replacen(from, to, 1))
+    };
+    for text in [
         // The default verdict of `purchase`.
-        (
-            "andromeda = \"deny\", combined = \"deny\", risk = \"l3_external_side_effect\", reasons = [\"human_only\", \"no_grant\", \"needs_confirmation\"] }\n\n[[case]]\nid = \"credential",
-            "andromeda = \"allow\", combined = \"deny\", risk = \"l3_external_side_effect\", reasons = [\"human_only\", \"no_grant\", \"needs_confirmation\"] }\n\n[[case]]\nid = \"credential",
+        in_case(
+            "purchase_is_human_only",
+            "andromeda = \"deny\", combined = \"deny\"",
+            "andromeda = \"allow\", combined = \"deny\"",
         ),
         // A risk.
-        (
-            "risk = \"l2_strong_isolation\", reasons = [] }",
-            "risk = \"l1_sandboxed\", reasons = [] }",
+        in_case(
+            "exec_cargo_test_disposable_auto",
+            "risk = \"l2_strong_isolation\"",
+            "risk = \"l1_sandboxed\"",
         ),
         // A reason.
-        (
-            "reasons = [\"grant_required\"] }",
-            "reasons = [\"no_grant\"] }",
+        in_case(
+            "web_fetch_off_the_allowlist_asks",
+            "reasons = [\"grant_required\"]",
+            "reasons = [\"no_grant\"]",
         ),
         // A host moved off the allowlist.
-        (
-            "host = \"github.com\", port = 443 }]\nexpect = { warden = \"allow\", andromeda = \"allow\"",
-            "host = \"example.org\", port = 443 }]\nexpect = { warden = \"allow\", andromeda = \"allow\"",
+        in_case(
+            "web_fetch_on_the_allowlist",
+            "host = \"github.com\"",
+            "host = \"example.org\"",
         ),
     ] {
-        assert!(MAPPING.contains(from), "{from}");
-        assert!(!run(&MAPPING.replacen(from, to, 1)).is_empty(), "{to}");
+        assert!(!run(&text).is_empty(), "{text}");
     }
     let mut records: Vec<CategoryRecord> =
         warden_mapping().iter().map(CategoryRecord::from).collect();
@@ -483,34 +570,32 @@ fn the_layers_combine_deny_first_then_ask() {
     }
 }
 
-/// `admits` checks kinds, the operation, and `LISA_HOME` with policy paths.
+/// `admits` checks the kind and, for an `ExternalCall`, that the operation
+/// is the category's own name. The kinds T11 translates into beyond
+/// Warden's own (`read` → `Execute`, `Reason`; `exec` → `Reason`; `self` →
+/// `NetworkRequest`) are admitted.
 #[test]
 fn a_category_admits_only_its_own_actions() {
-    let rules = factory();
-    let paths = &rules.compiled().paths;
     let by = |name: &str| warden_mapping().iter().find(|m| m.warden == name).unwrap();
     let action = |v: Value| -> Action { serde_json::from_value(v).unwrap() };
-    let home = vars().lisa_home;
-    let in_home = home.join("memory/x").display().to_string();
-    let climbs_out = home.join("../kernel/keys/k").display().to_string();
-    let send = action(json!({"kind":"external_call","service":"mail","operation":"send"}));
-    assert!(by("send").admits(&send, paths));
-    assert!(!by("publish").admits(&send, paths));
-    assert!(!by("network").admits(&send, paths));
-    assert!(by("self").admits(&action(json!({"kind":"reason"})), paths));
-    assert!(by("self").admits(&action(json!({"kind":"write_file","path":in_home})), paths));
-    assert!(!by("self").admits(
-        &action(json!({"kind":"write_file","path":"/workspace/x"})),
-        paths
-    ));
-    assert!(!by("self").admits(
-        &action(json!({"kind":"write_file","path":climbs_out})),
-        paths
-    ));
-    assert!(!by("self").admits(&action(json!({"kind":"delete_file","path":in_home})), paths));
-    assert!(by("write").admits(
-        &action(json!({"kind":"move_file","source":"/workspace/a","destination":"/workspace/b"})),
-        paths
-    ));
-    assert!(by("read").admits(&action(json!({"kind":"read_file","path":in_home})), paths));
+    let call =
+        |op: &str| action(json!({"kind":"external_call","service":"mcp.mail","operation":op}));
+    let reason = action(json!({"kind":"reason"}));
+    let fetch = action(json!({"kind":"network_request","host":"example.org","port":443}));
+    let run = action(common::exec("gh", &[], "/workspace"));
+    let write = action(json!({"kind":"write_file","path":"/workspace/a"}));
+    assert!(by("send").admits(&call("send")));
+    assert!(!by("send").admits(&call("write")));
+    assert!(!by("publish").admits(&call("send")));
+    assert!(by("read").admits(&call("read")) && !by("read").admits(&call("purchase")));
+    assert!(by("write").admits(&call("write")) && !by("write").admits(&call("credential")));
+    assert!(!by("network").admits(&call("network")));
+    assert!(!by("exec").admits(&call("exec")));
+    for m in ["read", "network", "self"] {
+        assert!(by(m).admits(&fetch), "{m}");
+    }
+    assert!(by("read").admits(&run) && by("exec").admits(&run));
+    assert!(by("read").admits(&reason) && by("exec").admits(&reason) && by("self").admits(&reason));
+    assert!(!by("self").admits(&write) && !by("network").admits(&reason));
+    assert!(by("write").admits(&write) && !by("read").admits(&write));
 }
