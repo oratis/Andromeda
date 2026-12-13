@@ -145,10 +145,14 @@ pub const PLACEHOLDERS: [(&str, &str); 3] = [
     ("heartbeat.json", "{\"tasks\":[]}\n"),
 ];
 
-/// The Warden rules seed: trust the `andromeda` MCP server so its results do
-/// not taint every session (T11 §4.10).
-pub const WARDEN_RULES_SEED: &str = "{\"version\":1,\"categories\":{},\"tools\":{},\"targets\":{},\
-\"trustedMcpServers\":[\"andromeda\"]}\n";
+/// The Warden rules seed (T11 §4.10), written once at first initialization:
+/// trust the `andromeda` MCP server so its results do not taint every
+/// session, and let `bash` run unasked in the chat and in tasks, since it
+/// always runs through Andromeda's executor (the shim). Nothing else is
+/// loosened: Warden cannot scope a rule to the workspace, and LISA's own file
+/// tools run outside the executor (02 §6.3). The upgrade check evaluates
+/// it with LISA's own policy (`conformance/upgrade/warden-seed-cases.json`).
+pub const WARDEN_RULES_SEED: &str = include_str!("../warden-rules.seed.json");
 
 /// Prepares `home` (`LISA_HOME`).
 ///
@@ -570,6 +574,19 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(home.join("warden/rules.json")).unwrap())
                 .unwrap();
         assert_eq!(seed["trustedMcpServers"], serde_json::json!(["andromeda"]));
+        // Exactly what 02 §6.3 allows (coordinator, 2026-12-13): bash, for
+        // the chat and tasks; no category, no target, nothing else.
+        assert_eq!(
+            seed,
+            serde_json::json!({
+                "version": 1,
+                "categories": {},
+                "tools": {"bash": "auto"},
+                "targets": {},
+                "trustedMcpServers": ["andromeda"],
+                "origins": {"tools": {"bash": ["chat", "task"]}},
+            })
+        );
 
         let again = prepare_lisa_home(&home, &owners).unwrap();
         assert!(again.is_clean(), "{again:?}");

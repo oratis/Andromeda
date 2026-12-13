@@ -700,7 +700,15 @@ LISA 的 `childEnv()` 把 API key、base URL 与 `LISA_WEB_TOKEN` 传给每个�
 | 看不全污点来源的表面 | 会话创建时带污点（§4.7） | `unknown` |
 | 桌面级 Web 访问（T13 LD2） | 会话创建时带污点 | `channel`，reference `desktop-console` |
 
-Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则的 `trustedMcpServers` 里（`src/warden/classify.ts:871-889`）。不处理的话，任何一次 `andromeda_harness_describe` 都会经 `tainted.json` 污染会话。因此 LISA_HOME 首次初始化时，andromedad 预建 `warden/`（`andromeda:lisa 2770`）并写入种子 `warden/rules.json`：`{"version":1,"categories":{},"tools":{},"targets":{},"trustedMcpServers":["andromeda"]}`（0660；格式见 `src/warden/rules.ts:27-72`）。之后它归 LISA 所有、不跟踪；`andromeda` 服务器里会带回外部内容的工具（`andromeda_exec` 等）由 gate 自己按上表打污点，不依赖 Warden。
+Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则的 `trustedMcpServers` 里（`src/warden/classify.ts:871-889`）。不处理的话，任何一次 `andromeda_harness_describe` 都会经 `tainted.json` 污染会话。因此 LISA_HOME 首次初始化时，andromedad 预建 `warden/`（`andromeda:lisa 2770`）并写入种子 `warden/rules.json`（[`warden-rules.seed.json`](../../../integrations/lisa/warden-rules.seed.json)：`{"version":1,"categories":{},"tools":{"bash":"auto"},"targets":{},"trustedMcpServers":["andromeda"],"origins":{"tools":{"bash":["chat","task"]}}}`，0660；格式见 `src/warden/rules.ts:27-72`）。之后它归 LISA 所有、不跟踪（已有的 LISA_HOME 保留原来的文件）；`andromeda` 服务器里会带回外部内容的工具（`andromeda_exec` 等）由 gate 自己按上表打污点，不依赖 Warden。
+
+**种子按 02 §6.3 放宽什么、不放宽什么**（协调方 2026-12-13，按 LISA 016c44cf 的源码核对）：
+- `bash` 在对话与任务里自动放行：它总是经执行垫片走 Andromeda 的执行器（§4.8），与 §6.3 的 `exec` 一行一致。对话里它本来就自动放行（有界模式、工作区不宽，`classify.ts:919` 的 `confined` 成立，于是 `bash` 算 `sandboxed`）；种子只把任务里的“预先批准才做”改成放行。
+- **工作区内的写入不用种子**：`write`、`edit`、`apply_patch` 的路径都在工作区内时 Warden 也算 `sandboxed`（`classify.ts:1182`），未带污点的对话里本来就自动放行（`policy.ts:158-163`，F02 第 ① 行）。
+- **不放宽 `write`、`delete` 类别**：Warden 的规则不能按路径限定（`targets` 是精确的收件人、主机或路径，`rules.ts:47-49`），类别规则会同样放行工作区外 `lisa` 能写的地方（LISA_HOME 的自由部分、`/tmp`）。LISA 自己的文件工具在它的进程里运行，不经执行器、不受 Landlock 写根约束（§4.9），只有 LISA 自己的沙箱与 DAC，所以无范围的放宽会比 §6.3 的“工作区内”宽。
+- 不碰：`send`、`publish`（每次确认）、`purchase`、`credential`（Warden 锁定，交还给人）、污点（`floorFor`、`isTaintedEgress`）、远程来源与 Warden 自己的不变量。
+- **已知缺口**：工作区内的删除仍会询问（`delete` 没有沙箱捷径，Warden 不能只放行工作区内的，§6.3 的 `delete` 一行要上游支持按路径限定的规则，底稿见 [addenda.md](../../../integrations/lisa/upstream/addenda.md) 的 L11，未发布）；任务里工作区内的写入是“预先批准才做”，要有确认过的任务信封。
+- **核对**：升级检查（§6）用 LISA 自己的 `buildActionRequest` 与 `evaluate` 按种子评估 [`warden-seed-cases.json`](../../../integrations/lisa/conformance/upgrade/warden-seed-cases.json) 的 11 个调用（工作区内写入放行、工作区外写入与删除询问、任务里的 `bash` 放行、带污点或远程来源询问……），结果必须一致；LISA 改了 `confined` 或判定矩阵就会失败。种子本身由 `prepare.rs` 的测试逐键锁定。
 
 现状（T11-8，[`gate/taint.rs`](../../../crates/andromeda-cli/src/gate/taint.rs)）：Warden 导入只在 `ANDROMEDA_LISA_SURFACE=web` 时做；`tainted.json` 不存在视为无污点，
 读不出、不是 JSON、没有 `ids` 数组都按有污点处理。钩子侧污点按 `tool-map.toml` 的 `taint` 列，放行后立即上报并带上本次 `call`；`bash` 与 `andromeda_exec`

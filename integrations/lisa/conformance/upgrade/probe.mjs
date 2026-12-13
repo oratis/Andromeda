@@ -66,6 +66,9 @@ async function probe() {
   const { grepTool } = await load("dist/tools/grep.js");
   const { createTaskTool } = await load("dist/tools/task.js");
   const { classifyToolCall } = await load("dist/warden/classify.js");
+  const { buildActionRequest } = await load("dist/warden/request.js");
+  const { evaluate } = await load("dist/warden/policy.js");
+  const { parseRules } = await load("dist/warden/rules.js");
 
   // A renamed LISA_SANDBOX_MODE would leave new sessions unconfined (LISA
   // would not call bwrap, so the shim would not see the call): stop here.
@@ -148,6 +151,27 @@ async function probe() {
     if (!set) throw new Error(`classify.js no longer declares ${name} as a Set literal`);
     wardenWords[name] = [...set[1].matchAll(/"([^"]*)"/g)].map((m) => m[1]).sort();
   }
+  // Warden's verdict under Andromeda's seeded rules.json (T11 §4.10), for
+  // calls in Andromeda's environment, through LISA's own request builder
+  // and policy; check.py compares them with warden-seed-cases.json.
+  const seedRules = parseRules(
+    JSON.parse(readFileSync(new URL("../../warden-rules.seed.json", import.meta.url), "utf8")),
+  );
+  const seedCases = JSON.parse(readFileSync(new URL("warden-seed-cases.json", import.meta.url), "utf8")).cases;
+  const wardenSeed = {};
+  for (const [name, c] of Object.entries(seedCases)) {
+    const { req } = buildActionRequest(c.tool, c.input, undefined, {
+      uid: null,
+      surface: "local-web",
+      origin: { kind: c.origin },
+      workspaceRoot: "/workspace",
+      sandboxMode: workspace.mode,
+      tainted: c.tainted,
+      trustedMcpServers: seedRules.trustedMcpServers,
+      isKnownUrl: () => false,
+    });
+    wardenSeed[name] = evaluate(req, { rules: seedRules, grants: [] }).verdict;
+  }
   const result = {
     api_version: LISA_API_VERSION,
     api_header: LISA_API_VERSION_HEADER,
@@ -157,6 +181,7 @@ async function probe() {
     bwrap,
     warden_names: wardenNames,
     warden_words: wardenWords,
+    warden_seed: wardenSeed,
   };
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 }

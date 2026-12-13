@@ -114,6 +114,12 @@ def main():
             if got != expected:
                 failures.append(f"Warden reads the {section} tool {name!r} as {got!r}, "
                                 f"warden-names.json says {expected!r} (update the gate's port too)")
+    seed_cases = json.loads((HERE / "warden-seed-cases.json").read_text())["cases"]
+    for name, case in seed_cases.items():
+        got = probe["warden_seed"].get(name)
+        if got != case["verdict"]:
+            failures.append(f"under the seeded rules.json Warden answers {got!r} for {name}, "
+                            f"warden-seed-cases.json says {case['verdict']!r} (T11 §4.10)")
     for name, words in ported_words().items():
         if words != probe["warden_words"][name]:
             failures.append(f"warden.rs's copy of {name} is {json.dumps(words)}, LISA's is "

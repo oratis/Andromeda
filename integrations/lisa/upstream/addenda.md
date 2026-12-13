@@ -101,3 +101,37 @@ environment variable (about 128 KiB on Linux). Passing hook payloads on stdin
 Posted 2026-12-06: [comment](https://github.com/oratis/LISA/issues/558#issuecomment-7457831003).
 
 No new requirement; T11-16 (the Improve bridge) stays blocked on this issue.
+
+---
+
+## L11 · path-scoped Warden rules (draft, **not posted**)
+
+> Draft only (T11 §4.10, coordinator 2026-12-13). Posting it on oratis/LISA is
+> an outward action that needs the user's own yes; it has not been posted.
+
+Checked against v0.34.0 (016c44c).
+
+A host that already confines what a tool can touch would like to say "write and
+delete inside the workspace don't ask" without saying it for every path the
+LISA process can write. Today `rules.json` can't express that:
+
+- `categories.write` / `categories.delete` apply to the category wherever the
+  call lands (`src/warden/rules.ts:45`);
+- `targets` match an exact recipient, host or path (`rules.ts:47-49`), so a
+  directory can't be named once for everything below it;
+- `delete` has no sandboxed shortcut in `defaultBehavior` (`policy.ts:151-153`),
+  so even a delete inside a bounded workspace asks in the attended chat, while a
+  write there is auto (`policy.ts:158-163`).
+
+Proposal: a path-scoped rule, e.g.
+
+```json
+{ "paths": [{ "root": "/workspace", "categories": { "write": "auto", "delete": "auto" } }] }
+```
+
+matched on the call's resolved targets (all of them inside `root`, after the
+same realpath handling `classify.ts` already does for `withinWorkspace`),
+loosening only when every target is inside, never applying to Warden's own state
+or the task files, and keeping the taint and remote-origin floors. With it,
+Andromeda's seed could implement its "write and delete in the workspace: allow"
+row exactly instead of leaving workspace deletes asking.
