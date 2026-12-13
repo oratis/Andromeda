@@ -73,8 +73,10 @@ const MAX_CALL_TTL_SECONDS: u64 = 7 * 24 * 3600;
 /// import` renders the plugin with (#424).
 pub const DEFAULT_CALL_TTL_SECONDS: u64 = 600;
 
-/// The `[approvals] call_ttl_seconds` andromedad accepts (F04 §3.5).
-pub const CALL_TTL_SECONDS: std::ops::RangeInclusive<u64> = 60..=3600;
+/// The bounds of `[approvals] call_ttl_seconds`: the values andromedad
+/// accepts (F04 §3.5), as opposed to [`DEFAULT_CALL_TTL_SECONDS`], the
+/// value it takes when the field is unset.
+pub const CALL_TTL_SECONDS_RANGE: std::ops::RangeInclusive<u64> = 60..=3600;
 
 /// `[approvals] call_ttl_seconds` as andromedad accepts it (F04 §3.5): its
 /// configuration check and approval broker take it from here, and so does
@@ -82,15 +84,15 @@ pub const CALL_TTL_SECONDS: std::ops::RangeInclusive<u64> = 60..=3600;
 /// so a TTL the daemon refuses is never rendered.
 ///
 /// # Errors
-/// Outside [`CALL_TTL_SECONDS`]: why, naming the field.
+/// Outside [`CALL_TTL_SECONDS_RANGE`]: why, naming the field.
 pub fn check_call_ttl_seconds(seconds: u64) -> Result<u64, String> {
-    if CALL_TTL_SECONDS.contains(&seconds) {
+    if CALL_TTL_SECONDS_RANGE.contains(&seconds) {
         Ok(seconds)
     } else {
         Err(format!(
             "approvals.call_ttl_seconds must be within {}–{}, not {seconds}",
-            CALL_TTL_SECONDS.start(),
-            CALL_TTL_SECONDS.end()
+            CALL_TTL_SECONDS_RANGE.start(),
+            CALL_TTL_SECONDS_RANGE.end()
         ))
     }
 }
@@ -525,7 +527,30 @@ pub fn materialize(
     files: &[PluginFile],
     owners: &Owners,
 ) -> Result<MaterializeReport, PluginError> {
-    materialize_inner(lisa_home, files, owners)
+    check_plugins_dir(lisa_home, owners)?;
+    let modes = tree_modes(owners);
+    let mut report = MaterializeReport::default();
+    let root = lisa_home.join(ANDROMEDA_PLUGIN);
+    let mut wanted_dirs = BTreeSet::from([root.clone()]);
+    for file in files {
+        let mut parent = root.join(file.path);
+        while let Some(next) = parent.parent() {
+            if !next.starts_with(&root) {
+                break;
+            }
+            wanted_dirs.insert(next.to_path_buf());
+            parent = next.to_path_buf();
+        }
+    }
+    for dir in &wanted_dirs {
+        ensure_plain_dir(dir, &modes, &mut report)?;
+    }
+    let wanted_files: BTreeSet<PathBuf> = files.iter().map(|file| root.join(file.path)).collect();
+    remove_extras(&root, &wanted_dirs, &wanted_files, &mut report)?;
+    for file in files {
+        ensure_plugin_file(&root.join(file.path), &file.content, &modes, &mut report)?;
+    }
+    Ok(report)
 }
 
 /// P3 (T11 §4.2.4) as `andromedad` runs it before every start of `lisa`,
@@ -577,37 +602,6 @@ pub fn p3_files(
         )
     }));
     Ok(out)
-}
-
-fn materialize_inner(
-    lisa_home: &Path,
-    files: &[PluginFile],
-    owners: &Owners,
-) -> Result<MaterializeReport, PluginError> {
-    check_plugins_dir(lisa_home, owners)?;
-    let modes = tree_modes(owners);
-    let mut report = MaterializeReport::default();
-    let root = lisa_home.join(ANDROMEDA_PLUGIN);
-    let mut wanted_dirs = BTreeSet::from([root.clone()]);
-    for file in files {
-        let mut parent = root.join(file.path);
-        while let Some(next) = parent.parent() {
-            if !next.starts_with(&root) {
-                break;
-            }
-            wanted_dirs.insert(next.to_path_buf());
-            parent = next.to_path_buf();
-        }
-    }
-    for dir in &wanted_dirs {
-        ensure_plain_dir(dir, &modes, &mut report)?;
-    }
-    let wanted_files: BTreeSet<PathBuf> = files.iter().map(|file| root.join(file.path)).collect();
-    remove_extras(&root, &wanted_dirs, &wanted_files, &mut report)?;
-    for file in files {
-        ensure_plugin_file(&root.join(file.path), &file.content, &modes, &mut report)?;
-    }
-    Ok(report)
 }
 
 /// The six system skills (T11 §4.4.5): name and `SKILL.md`, compiled in.
@@ -809,6 +803,7 @@ fn remove_extras(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use andromeda_core::paths::{InstallLayout, PathsConfig};
@@ -1148,6 +1143,97 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    /// Every regular file below `dir`, by path relative to `home`.
+    fn files_below(home: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                files_below(home, &path, out);
+            } else {
+                let rel = path
+                    .strip_prefix(home)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+
+    /// #424 follow-up (Track C's review): [`p3_files`] is exactly what [`p3`]
+    /// writes. P3 is run into a prepared `LISA_HOME`, with the shipped
+    /// templates installed where the image puts them; every file it leaves
+    /// under `plugins/andromeda/` and `skills/` equals the listed one byte
+    /// for byte, and neither side has a file the other lacks.
+    #[test]
+    fn p3_files_is_what_p3_writes() {
+        let temp = TempDir::new().unwrap();
+        let owners = owners(&temp);
+        let paths = Paths::resolve(
+            &InstallLayout::LinuxFhs,
+            &PathsConfig {
+                home: Some(temp.path().join("home")),
+                lib_dir: Some(temp.path().join("lib")),
+                ..PathsConfig::default()
+            },
+        )
+        .unwrap();
+        let installed = paths.defaults_lisa_plugin();
+        for relative in [
+            ".lisa-plugin/plugin.json",
+            "hooks/hooks.minimal.json",
+            "hooks/hooks.full.json",
+            ".mcp.json",
+        ] {
+            let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("plugin")
+                .join(relative);
+            fs::create_dir_all(installed.join(relative).parent().unwrap()).unwrap();
+            fs::copy(from, installed.join(relative)).unwrap();
+        }
+        let home = temp.path().join("lisa");
+        crate::prepare::prepare_lisa_home(&home, &owners).unwrap();
+        let inputs = P3Inputs::from_deployment(DEFAULT_CALL_TTL_SECONDS).unwrap();
+        p3(
+            &home,
+            &paths,
+            inputs.profile,
+            inputs.timing,
+            "0.2.0",
+            &owners,
+        )
+        .unwrap();
+        let mut written = BTreeMap::new();
+        files_below(&home, &home.join(ANDROMEDA_PLUGIN), &mut written);
+        files_below(&home, &home.join("skills"), &mut written);
+        let listed: BTreeMap<String, Vec<u8>> =
+            p3_files(&paths, inputs.profile, inputs.timing, "0.2.0")
+                .unwrap()
+                .into_iter()
+                .collect();
+        let missing: Vec<&String> = written
+            .keys()
+            .filter(|k| !listed.contains_key(*k))
+            .collect();
+        let extra: Vec<&String> = listed
+            .keys()
+            .filter(|k| !written.contains_key(*k))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "written by p3, not in p3_files: {missing:?}"
+        );
+        assert!(
+            extra.is_empty(),
+            "in p3_files, not written by p3: {extra:?}"
+        );
+        for (path, bytes) in &written {
+            assert!(listed[path] == *bytes, "{path} differs");
+        }
+        assert!(!written.is_empty());
     }
 
     /// T11 §4.4.5: the six system skills, kernel-owned and read-only to

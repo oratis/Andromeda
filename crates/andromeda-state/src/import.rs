@@ -328,7 +328,7 @@ pub use andromeda_lisa::DEFAULT_CALL_TTL_SECONDS;
 /// `[approvals] call_ttl_seconds` checked as andromedad checks it: the CLI
 /// refuses a deployment configuration the daemon would refuse (#424
 /// review).
-pub use andromeda_lisa::{CALL_TTL_SECONDS, check_call_ttl_seconds};
+pub use andromeda_lisa::{CALL_TTL_SECONDS_RANGE, check_call_ttl_seconds};
 
 /// The deployment's settings the target check needs to render what
 /// andromedad's start writes into `lisa/` (P3), as the daemon does.

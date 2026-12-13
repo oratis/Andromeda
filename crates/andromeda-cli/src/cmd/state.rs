@@ -166,8 +166,8 @@ fn call_ttl_seconds(table: &toml::Table) -> Result<u64, String> {
     let seconds = u64::try_from(seconds).map_err(|_| {
         format!(
             "approvals.call_ttl_seconds must be within {}–{}, not {seconds}",
-            import::CALL_TTL_SECONDS.start(),
-            import::CALL_TTL_SECONDS.end()
+            import::CALL_TTL_SECONDS_RANGE.start(),
+            import::CALL_TTL_SECONDS_RANGE.end()
         )
     })?;
     import::check_call_ttl_seconds(seconds)

@@ -26,7 +26,7 @@ pub use layout::{
     Account, Category, Classification, Ownership, PathError, Restart, classify, valid_skill_slug,
 };
 pub use plugin::{
-    CALL_TTL_SECONDS, DEFAULT_CALL_TTL_SECONDS, HookProfile, HookTiming, MaterializeReport,
+    CALL_TTL_SECONDS_RANGE, DEFAULT_CALL_TTL_SECONDS, HookProfile, HookTiming, MaterializeReport,
     P3Inputs, PluginError, PluginFile, PluginTemplates, SYSTEM_SKILLS, check_call_ttl_seconds,
     materialize, materialize_skills, p3, p3_files, render,
 };

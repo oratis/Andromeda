@@ -56,10 +56,11 @@ pub struct BrokerConfig {
     pub change_ttl: TimeDelta,
 }
 
-/// `[approvals] call_ttl_seconds` bounds (F04 §3.5), kept with
-/// `andromeda_lisa::check_call_ttl_seconds`, which `andromeda state import`
-/// checks the same configuration with (#424 review).
-pub use andromeda_lisa::CALL_TTL_SECONDS;
+/// `[approvals] call_ttl_seconds` bounds (F04 §3.5): the daemon's own name
+/// (beside `CHANGE_TTL_SECONDS`) for `andromeda_lisa::CALL_TTL_SECONDS_RANGE`,
+/// which `andromeda_lisa::check_call_ttl_seconds` and `andromeda state
+/// import` use (#424 review).
+pub use andromeda_lisa::CALL_TTL_SECONDS_RANGE as CALL_TTL_SECONDS;
 
 /// `[approvals] change_ttl_seconds` bounds (F04 §3.5).
 pub const CHANGE_TTL_SECONDS: std::ops::RangeInclusive<u64> = 600..=604_800;
