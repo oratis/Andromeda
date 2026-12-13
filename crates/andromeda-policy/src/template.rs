@@ -346,14 +346,17 @@ impl Grants<'_> {
     /// for exactly its program (`List([path])`), in the workspace, at its
     /// network level (`none`, or `allowlist` with hosts). Only where one of
     /// the template's own `Exec` grants (already narrowed by the posture's
-    /// ceiling) covers it: that program (`any`, or a list naming that exact
-    /// path), the workspace inside its `cwd_roots`, that network level or
-    /// higher. So a tool grant never reaches past the template. It takes
-    /// that grant's confirmation (the strictest, should several cover it)
-    /// and goes through [`Grants::scoped`] like any grant (the ring
-    /// ceilings). A tool that needs secrets gets nothing; nothing but
-    /// `Exec` is ever added. Past the grant ceiling the remaining tools get
-    /// no grant (their calls are judged uncovered) rather than failing the
+    /// ceiling) has the workspace inside its `cwd_roots`, that network level
+    /// or higher, and no budget: a tool grant carries none, so one under a
+    /// budgeted template grant would outlast that budget (#386 review). The
+    /// template grant's `programs` need not name the tool (T02 owner, #382):
+    /// the tool's program was approved with its tool change, and covering
+    /// what the template's list lacks is what the tool grant is for. It
+    /// takes that grant's confirmation (the strictest, should several
+    /// qualify) and goes through [`Grants::scoped`] like any grant (the
+    /// ceilings). A tool that needs secrets gets nothing; nothing but `Exec`
+    /// is ever added. Past the grant ceiling the remaining tools get no
+    /// grant (their calls are judged uncovered) rather than failing the
     /// envelope.
     fn tools(&mut self, policy: &Compiled, tools: &[ToolExec]) -> Result<(), TemplateError> {
         let workspace = &policy.paths.workspace;
@@ -372,15 +375,10 @@ impl Grants<'_> {
                 .iter()
                 .filter_map(|g| match &g.resource {
                     Resource::Exec {
-                        programs,
-                        cwd_roots,
-                        network,
-                    } if need.narrower(*network) == need
-                        && cwd_roots.iter().any(|root| workspace.starts_with(root))
-                        && match programs {
-                            ProgramSelector::Any => true,
-                            ProgramSelector::List(list) => list.iter().any(|p| p == program),
-                        } =>
+                        cwd_roots, network, ..
+                    } if g.budget.is_none()
+                        && need.narrower(*network) == need
+                        && cwd_roots.iter().any(|root| workspace.starts_with(root)) =>
                     {
                         Some(g.confirmation)
                     }
@@ -579,6 +577,8 @@ pub fn envelope_spec(
         .find(|t| t.origin == origin && t.posture == request.posture.kind)
         .ok_or(TemplateError::NoTemplate)?;
     grants.expand_template(policy, template, request.origin)?;
+    // #309's `continued(...)` must run after this, or a re-issue gives the
+    // tool grants new IDs every time.
     grants.tools(policy, request.tools)?;
     Ok(EnvelopeSpec {
         mode: template

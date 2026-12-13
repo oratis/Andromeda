@@ -203,3 +203,50 @@ async fn a_reissue_after_a_generation_change_follows_the_tools() {
     assert!(Path::new(&program(&kernel, "notes")).is_absolute());
     kernel.stop("test").await;
 }
+
+/// #386 review: the issuer, holding generation N's tools, issues for N+1
+/// whose tool manifest cannot be read: the envelope is issued with no tool
+/// grants (fail closed, no error), and the failure is not kept: once the
+/// manifest reads again, the next issue has the tool's grant.
+#[tokio::test]
+async fn a_generation_whose_tools_cannot_be_read_gets_no_tool_grants_until_they_can() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let issuer = KernelIssuer::new(kernel.key.key.clone()).with_tools(kernel.paths.clone());
+    let issue = |n: u64| {
+        let mut ctx = (*kernel.context.snapshot()).clone();
+        ctx.generation = g(n);
+        let out = issuer
+            .issue(&IssueRequest {
+                ctx: &ctx,
+                session: SessionId::new(),
+                origin: &SessionOrigin::Interactive,
+                requested_mode: None,
+                parent: None,
+                created_at: Utc::now(),
+                not_after: None,
+                carry_grants: &[],
+                now: Utc::now(),
+            })
+            .expect("issued even when the tools cannot be read");
+        tool_programs(&out.envelope)
+    };
+    generation(&kernel, 2, &[("weather", tool("weather", "", ""))], &[]);
+    assert_eq!(issue(2), BTreeSet::from([program(&kernel, "weather")]));
+    let notes = tool("notes", "", "");
+    generation(&kernel, 3, &[("notes", notes.clone())], &[]);
+    let store = GenerationStore::open(&kernel.paths.generations_dir()).unwrap();
+    let object = store
+        .objects()
+        .path(&store.objects().put(notes.as_bytes()).unwrap());
+    let aside = object.with_extension("aside");
+    std::fs::rename(&object, &aside).unwrap();
+    assert_eq!(issue(3), BTreeSet::new(), "no tool grants");
+    std::fs::rename(&aside, &object).unwrap();
+    assert_eq!(
+        issue(3),
+        BTreeSet::from([program(&kernel, "notes")]),
+        "read again: the failure was not kept"
+    );
+    kernel.stop("test").await;
+}

@@ -930,7 +930,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - `restarts` 按 §4.8 的重载表：钩子、LISA 配置、通道改动重启 `lisa`；每个改动的服务记为 `service:<名>`。
   - `new_egress`、`new_secret_refs` 取自归类（由 T08-6 填）。
   - `packages` 按 T08-2 的 `PackagesToml::diff` 给出 `<管理器>:<名>`。
-- **`requires_confirmation` 与 `why`**：来自策略判定，由变更记录给出（T08-7），不在这里算。
+- **`requires_confirmation` 与 `why`**：来自策略判定，由变更记录给出（T08-7），不在这里算。放入暴露给 harness 的命令工具的变更，`why` 里另有 `tool_program_exposed`：harness 会话将能执行的确切程序路径（T02 §4.5 的代际工具授权，T02-15）。
 - **`generation_diff(store, layout, a, b)`**：给 `GET /v2/generations/{a}/diff/{b}` 用，对两代覆盖涉及的路径比较生效内容与权限位，返回 `{"factory": {"from","to"}?, "files": [...]}`，`files` 的格式与预览相同。两代基于不同的出厂层时给出 `factory`：只能读到现在装着的出厂层，`files` 只是覆盖那部分，出厂层也变了要明说（ADR 0007）。代际不存在时错误码为 `not_found`（404），不是 `internal`（#222 review）。
 
 `GET /v2/changes?state=<状态>&limit=<n>`：返回变更摘要列表（不含文件内容）。

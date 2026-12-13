@@ -892,6 +892,8 @@ impl ChangesStart<'_> {
             )
         };
         let audit: Arc<dyn crate::approvals::ApprovalAudit> = Arc::new(self.storage.audit.clone());
+        let store = GenerationStore::open(&self.paths.generations_dir())
+            .map_err(|e| fail(e.to_string()))?;
         let service = crate::changes::ChangeService::open(
             self.paths.changes_dir(),
             self.approvals.clone(),
@@ -899,12 +901,12 @@ impl ChangesStart<'_> {
             Arc::new(KernelJudge {
                 sessions: self.sessions.clone(),
                 context: Arc::clone(self.context),
+                store: store.clone(),
+                layout: Layout::of(self.paths),
             }),
             Arc::new(self.applier.clone()),
         )
         .map_err(fail)?;
-        let store = GenerationStore::open(&self.paths.generations_dir())
-            .map_err(|e| fail(e.to_string()))?;
         crate::change_routes::settle_recovered(&service, self.recovered, now).await;
         // Then what the store says of every change still being applied
         // (#345's `start_recovery::outcome_of`): it still knows after a

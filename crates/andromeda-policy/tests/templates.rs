@@ -1120,10 +1120,12 @@ fn tool_grants(spec: &andromeda_policy::EnvelopeSpec) -> Vec<&andromeda_policy::
         .collect()
 }
 
-/// T02 §4.5: the template's `Exec` grant must cover the tool itself: the
-/// workspace inside its `cwd_roots` (not only `/tmp`), and its program
-/// (`any`, or a list naming that path; another program's list is not
-/// enough). The tool grant takes that grant's confirmation.
+/// T02 §4.5 (corrected by the T02 owner, #382): the template's `Exec`
+/// grant must have the workspace inside its `cwd_roots` (not only `/tmp`),
+/// but its `programs` need not name the tool: under a template that lists
+/// only `/usr/bin/git` each tool gets one grant for exactly its own path,
+/// which covers neither `/usr/bin/curl` nor a sibling of that path. The
+/// tool grant takes the template grant's confirmation.
 #[test]
 fn a_tool_grant_stays_inside_the_templates_exec_grant() {
     let tmp_only = interactive_with_exec(
@@ -1136,18 +1138,33 @@ fn a_tool_grant_stays_inside_the_templates_exec_grant() {
     let git_only = interactive_with_exec(
         r#"resources = [{type="exec", programs={list=["/usr/bin/git"]}, cwd_roots=["${workspace}"], network="allowlist"}]"#,
     );
+    let granted = tool_grants(&git_only);
+    let programs: Vec<&andromeda_core::ProgramSelector> = granted
+        .iter()
+        .filter_map(|g| match &g.resource {
+            Resource::Exec { programs, .. } => Some(programs),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
-        tool_grants(&git_only),
-        Vec::<&andromeda_policy::GrantSpec>::new()
+        programs,
+        [
+            &andromeda_core::ProgramSelector::List(vec![TOOL.into()]),
+            &andromeda_core::ProgramSelector::List(vec![NET_TOOL.into()]),
+        ],
+        "exactly the tools' own paths, not the template's list"
     );
-    let listed = interactive_with_exec(&format!(
-        r#"resources = [{{type="exec", programs={{list=["{TOOL}"]}}, cwd_roots=["${{workspace}}"], network="allowlist"}}]"#
-    ));
-    assert_eq!(
-        tool_grants(&listed).len(),
-        2,
-        "the template's own and the tool's"
-    );
+    for g in &granted {
+        let g = signed_grant(&g.resource);
+        for other in [
+            "/usr/bin/curl",
+            "/usr/bin/git",
+            "/vol/harness/tools/weather/bin/other",
+            "/vol/harness/tools/fetcher/other",
+        ] {
+            assert!(!runs(&g, other, "none"), "{other}");
+        }
+    }
     let always = interactive_with_exec(
         "resources = [{type=\"exec\", programs=\"any\", cwd_roots=[\"${workspace}\"], network=\"allowlist\"}]\nconfirmation = \"always\"",
     );
@@ -1159,4 +1176,86 @@ fn a_tool_grant_stays_inside_the_templates_exec_grant() {
             .all(|g| g.confirmation == ConfirmationPolicy::Always),
         "{granted:?}"
     );
+}
+
+/// #386 review: a tool grant carries no budget, so it is never made under a
+/// budgeted template `Exec` grant (it would outlast that budget); an
+/// unbudgeted one gives it. A subagent of a session under the budgeted
+/// template gains none either: a child copies its parent's grants and never
+/// looks at the tools.
+#[test]
+fn no_tool_grant_under_a_budgeted_exec_grant_nor_in_a_subagent() {
+    let budgeted_set = r#"resources = [{type="exec", programs="any", cwd_roots=["${workspace}"], network="allowlist"}]
+budget = { uses = 20 }"#;
+    let budgeted = interactive_with_exec(budgeted_set);
+    assert_eq!(
+        tool_grants(&budgeted),
+        Vec::<&andromeda_policy::GrantSpec>::new()
+    );
+    assert!(
+        budgeted
+            .grants
+            .iter()
+            .any(|g| matches!(g.resource, Resource::Exec { .. })
+                && g.budget.as_ref().is_some_and(|b| b.uses == Some(20))),
+        "the template's own grant keeps its budget"
+    );
+    let unbudgeted = interactive_with_exec(
+        r#"resources = [{type="exec", programs="any", cwd_roots=["${workspace}"], network="allowlist"}]"#,
+    );
+    assert_eq!(tool_grants(&unbudgeted).len(), 2);
+
+    let p = posture(PostureKind::Disposable);
+    let parent = issue_from_spec(&budgeted, &SessionOrigin::Interactive, &p);
+    let old = "[grant_set.exec_workspace]\nresources = [{type=\"exec\", programs=\"any\", cwd_roots=[\"${workspace}\", \"/tmp\"], network=\"allowlist\"}]\n";
+    let rules = rules(
+        BUILTIN,
+        &TEMPLATES.replace(
+            old,
+            &format!("[grant_set.exec_workspace]\n{budgeted_set}\n"),
+        ),
+    );
+    let tools = tools();
+    let (usage, grant_usage, cap) = (Usage::default(), BTreeMap::new(), Budget::default());
+    let child_of = |rules: &RuleSet, parent: &Envelope| {
+        envelope_spec(
+            rules,
+            &EnvelopeRequest {
+                origin: &SessionOrigin::Subagent {
+                    parent: parent.session,
+                },
+                parent: Some(ParentFacts {
+                    envelope: parent,
+                    usage: &usage,
+                    grant_usage: &grant_usage,
+                    template_budget: &cap,
+                    generation: andromeda_core::GenerationId::new(1).unwrap(),
+                    depth: 0,
+                }),
+                tools: &tools,
+                ..request(&SessionOrigin::Interactive, &p, &[])
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        tool_grants(&child_of(&rules, &parent)),
+        Vec::<&andromeda_policy::GrantSpec>::new()
+    );
+    // A child copies its parent's grants and never looks at the tools: a
+    // parent issued without any (the unbudgeted template, no tools then)
+    // gives a child without any, whatever tools its request carries.
+    let bare = issue_from_spec(
+        &with_tools(&SessionOrigin::Interactive, PostureKind::Disposable, &[]),
+        &SessionOrigin::Interactive,
+        &p,
+    );
+    assert_eq!(
+        tool_grants(&child_of(&rules_of_default(), &bare)),
+        Vec::<&andromeda_policy::GrantSpec>::new()
+    );
+}
+
+fn rules_of_default() -> RuleSet {
+    rules(BUILTIN, TEMPLATES)
 }

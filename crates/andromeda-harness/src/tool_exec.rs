@@ -9,6 +9,10 @@
 //!   byte with `$ANDROMEDA_HOME/harness/tools/<name>/<argv[0]>`.
 //! - [`exposed_command_tools`]: every such tool of the generation, for the
 //!   envelope's tool grants (T02 §4.5).
+//! - [`exposed_program`]: the program path of one manifest, the one both
+//!   of those use; the daemon shows it in a tool change's approval details
+//!   (`tool_program_exposed`), so what a person approves is byte for byte
+//!   the path the grant names.
 //!
 //! A tool counts when its manifest says `expose_to_harness = true` and
 //! `entry.type = "command"`. A manifest that cannot be read or does not
@@ -95,22 +99,37 @@ fn manifest_text(
     let file = layout.factory_harness.join(&path);
     match std::fs::read_to_string(&file) {
         Ok(text) => Ok(Some(text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // No such tool; `NotADirectory`: `tools/<name>` is a stray file.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(source) => Err(ApplyError::Io { path: file, source }),
     }
+}
+
+/// `$ANDROMEDA_HOME/harness/tools/<name>/<argv[0]>`, lexically
+/// normalized, when `tool` (the manifest of directory `name`) is an exposed
+/// command tool; `None` otherwise (not exposed, an MCP tool, no `argv[0]`,
+/// a path with `..`).
+#[must_use]
+pub fn exposed_program(layout: &Layout, name: &str, tool: &ToolManifest) -> Option<PathBuf> {
+    if !tool.expose_to_harness || tool.entry.kind != EntryType::Command {
+        return None;
+    }
+    let argv0 = tool.entry.argv.first()?;
+    lexical(&layout.link.join("tools").join(name).join(argv0))
 }
 
 /// The facts of tool `name` from its manifest text, when it is an exposed
 /// command tool.
 fn facts(layout: &Layout, name: &str, text: &str) -> Result<Option<ToolExecFacts>, ApplyError> {
     let tool = ToolManifest::parse(name, text).map_err(|e| corrupt(format!("tools/{name}"), &e))?;
-    if !tool.expose_to_harness || tool.entry.kind != EntryType::Command {
-        return Ok(None);
-    }
-    let Some(argv0) = tool.entry.argv.first() else {
-        return Ok(None);
-    };
-    let Some(program) = lexical(&layout.link.join("tools").join(name).join(argv0)) else {
+    let Some(program) = exposed_program(layout, name, &tool) else {
         return Ok(None);
     };
     let written: BTreeSet<&str> = tool.requires.network.iter().map(String::as_str).collect();
@@ -192,7 +211,16 @@ pub fn exposed_command_tools(
                     path: factory.clone(),
                     source,
                 })?;
-                if let Some(name) = entry.file_name().to_str() {
+                // A tool is a directory; a stray file (`README`,
+                // `.DS_Store`) is not one (#386 review).
+                let is_dir = entry
+                    .file_type()
+                    .map_err(|source| ApplyError::Io {
+                        path: entry.path(),
+                        source,
+                    })?
+                    .is_dir();
+                if is_dir && let Some(name) = entry.file_name().to_str() {
                     names.insert(name.to_owned());
                 }
             }

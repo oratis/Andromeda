@@ -260,3 +260,28 @@ fn a_manifest_that_does_not_parse_is_an_error() {
     assert!(tool_by_program(&store, &layout, g(1), &program(&layout, "weather/bin/run")).is_err());
     assert!(exposed_command_tools(&store, &layout, g(1)).is_err());
 }
+
+/// #386 review: a stray file in the factory layer's `tools/` (`README`,
+/// `.DS_Store`) is not a tool: the read does not fail on it, and a program
+/// under it is no tool either.
+#[test]
+fn a_stray_file_among_the_tools_is_not_a_tool() {
+    let (dir, layout, store) = home();
+    let tools = dir.0.join("lib/defaults/harness/tools");
+    let _ = std::process::Command::new("chmod")
+        .args(["-R", "u+w"])
+        .arg(&dir.0)
+        .status();
+    fs::write(tools.join("README"), "tools live here\n").unwrap();
+    fs::write(tools.join(".DS_Store"), [0u8, 1, 2]).unwrap();
+    let names: Vec<String> = exposed_command_tools(&store, &layout, g(1))
+        .unwrap()
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    assert_eq!(names, ["vault", "weather"]);
+    assert_eq!(
+        tool_by_program(&store, &layout, g(1), &program(&layout, "README/run")).unwrap(),
+        None
+    );
+}

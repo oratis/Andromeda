@@ -371,12 +371,17 @@ pub fn warden_mapping() -> &'static [WardenMapping];                       // §
 信封签名不在这里验（T03 载入会话时验一次）；本模块把传入的 `Envelope` 视为已验。
 
 **现状（T02-15，代际工具的授权）**：[`template.rs`](../../../crates/andromeda-policy/src/template.rs) 的 `Grants::tools`，在模板展开之后：
-每个 `requires_secrets` 为假的工具加一条 `Exec{programs: List([程序路径]), cwd_roots: [工作区], network}`，只当模板自己的某条 `Exec` 授权（已按姿态上限收窄）覆盖它：
-`programs` 为 `any` 或列出这条确切路径、工作区在其 `cwd_roots` 之内、`network` 不低于工具所需。所以工具的授权不会超出模板；确认策略取那条授权的（几条都覆盖时取最严的），再照常经环与姿态的上限。
+每个 `requires_secrets` 为假的工具加一条 `Exec{programs: List([程序路径]), cwd_roots: [工作区], network}`，只当模板自己的某条 `Exec` 授权（已按姿态上限收窄）满足：
+工作区在其 `cwd_roots` 之内、`network` 不低于工具所需、**没有预算**（工具的授权不带预算，挂在有预算的模板授权下会比那份预算活得久，#386 评审）。
+模板授权的 `programs` 不必列出该工具（T02 所有者，#382）：工具的程序已随它的工具变更批准，补上模板清单里没有的正是工具授权的用处；工具授权只覆盖它自己的确切路径。
+确认策略取那条授权的（几条都满足时取最严的），再照常经环与姿态的上限。
+工具变更的审批详情列出确切的程序路径与这条含义：变更判定（[`change_routes.rs`](../../../crates/andromeda-daemon/src/change_routes.rs) 的 `tool_program_reasons`）为提案里每个放入的、暴露给 harness 的命令工具加一条原因 `tool_program_exposed`，
+路径与授权里的逐字节相同（同一个 `tool_exec::exposed_program`）；它出现在变更记录与 T08 §4.11 预览的 `why` 里，不改变效果（含可执行内容的工具变更本来就询问）。
 超过授权数上限时其余工具不加授权（调用按未覆盖判定），不让整份信封失败。`tools` 为空时结果与原来逐字节相同（golden 不变）。
 工具由守护进程的签发方（[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs) 的 `KernelIssuer::with_tools`）按信封所属代际从代际存储读出（`andromeda_harness::tool_exec::exposed_command_tools`，按代际 ID 缓存）；
 读不出时记错误日志、不加工具授权（失败关闭）。代际变化后的重签用新快照的代际，所以已删除工具的授权消失、新工具的出现。T08 §4.3 的 `tool_by_program` 在同一模块。
-测试：`tests/templates.rs` 的 `a_tool_grant_covers_exactly_its_program`、`no_tool_grant_beyond_what_the_template_grants`、`tools_add_nothing_but_exec`、`a_tool_grant_stays_inside_the_templates_exec_grant`；
+测试：`tests/templates.rs` 的 `a_tool_grant_covers_exactly_its_program`、`no_tool_grant_beyond_what_the_template_grants`、`tools_add_nothing_but_exec`、`a_tool_grant_stays_inside_the_templates_exec_grant`、`no_tool_grant_under_a_budgeted_exec_grant_nor_in_a_subagent`；
+`andromeda-daemon` 的 `tests/change_routes.rs` 的 `a_tool_change_names_the_program_sessions_may_run`；
 `andromeda-harness` 的 `tests/tool_exec.rs`；`andromeda-daemon` 的 `tests/tool_grants.rs`。
 
 ### 4.7 判定算法

@@ -571,6 +571,8 @@ async fn the_judge_follows_the_proposer() {
     let judge = KernelJudge {
         sessions: sessions.clone(),
         context: std::sync::Arc::clone(&k.booted.context),
+        store: k.booted.changes.store.clone(),
+        layout: k.booted.changes.layout.clone(),
     };
     let proposal = |submitter: Submitter, session: Option<SessionId>| {
         let request: ChangeRequest =
@@ -1148,4 +1150,125 @@ async fn a_change_cut_short_before_the_switch_is_not_activated() {
         }]
     );
     assert_eq!(rec.state, ChangeState::Approved);
+}
+
+fn tool_toml(name: &str, kind: &str, argv0: &str, expose: bool) -> String {
+    format!(
+        "schema = 1\nname = \"{name}\"\ndescription = \"d\"\nexpose_to_harness = {expose}\n\
+         [entry]\ntype = \"{kind}\"\nargv = [\"{argv0}\"]\n\
+         [limits]\nwall_seconds = 60\nmemory_bytes = 268435456\noutput_bytes = 1048576\n"
+    )
+}
+
+fn put_program(path: &str) -> Value {
+    json!({"op": "put", "domain": "andromeda", "path": path, "mode": "0755",
+           "content_b64": b64(b"#!/bin/sh\nexit 0\n")})
+}
+
+/// The `tool_program_exposed` messages of a change's decision.
+fn exposed_programs(change: &Value) -> Vec<String> {
+    change["decision"]["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["code"] == "tool_program_exposed")
+        .map(|r| r["message"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// #386 (the coordinator's condition for "the template's `programs` need
+/// not list the tool"): a tool change that puts an exposed command tool
+/// says, in its approval details (the decision's reasons and the preview's
+/// `why`), the exact program harness sessions will be able to run: the
+/// absolute path its grant names (`./bin/run` resolved), the new one when
+/// `argv[0]` changes. A tool not exposed, or an MCP one, gets no such
+/// reason. The effect is unchanged (executable content asks already).
+#[tokio::test]
+async fn a_tool_change_names_the_program_sessions_may_run() {
+    let k = kernel!();
+    let tools = k.booted.paths.harness_view().join("tools");
+    let message = |path: &std::path::Path| {
+        format!(
+            "harness 会话可以执行 {}（代际工具，T02 §4.5），即使会话的 Exec 模板限定了 programs",
+            path.display()
+        )
+    };
+    let mut submitted = Vec::new();
+    for ops in [
+        vec![
+            put(
+                "tools/notes/tool.toml",
+                &tool_toml("notes", "command", "./bin/run", true),
+            ),
+            put_program("tools/notes/bin/run"),
+        ],
+        vec![
+            put(
+                "tools/notes/tool.toml",
+                &tool_toml("notes", "command", "other", true),
+            ),
+            put_program("tools/notes/other"),
+        ],
+        vec![
+            put(
+                "tools/hidden/tool.toml",
+                &tool_toml("hidden", "command", "run", false),
+            ),
+            put_program("tools/hidden/run"),
+        ],
+        vec![
+            put(
+                "tools/local/tool.toml",
+                &tool_toml("local", "mcp_stdio", "server", true),
+            ),
+            put_program("tools/local/server"),
+        ],
+    ] {
+        let (status, body) = k.submit(k.operator(), &k.body(None, &ops)).await;
+        assert_eq!(status, 201, "{body}");
+        submitted.push(body["change"].clone());
+    }
+    assert_eq!(
+        exposed_programs(&submitted[0]),
+        [message(&tools.join("notes/bin/run"))],
+        "the resolved absolute path"
+    );
+    assert_eq!(
+        exposed_programs(&submitted[1]),
+        [message(&tools.join("notes/other"))],
+        "argv[0] changed: the new path"
+    );
+    assert_eq!(
+        exposed_programs(&submitted[2]),
+        Vec::<String>::new(),
+        "not exposed"
+    );
+    assert_eq!(
+        exposed_programs(&submitted[3]),
+        Vec::<String>::new(),
+        "mcp_stdio"
+    );
+    assert_eq!(
+        submitted[0]["decision"]["effect"], "ask",
+        "the effect is unchanged"
+    );
+    let id = submitted[0]["id"].as_str().unwrap();
+    let (_, preview) = call(
+        &k.router,
+        k.operator(),
+        "POST",
+        &format!("/v2/changes/{id}/preview"),
+        "",
+    )
+    .await;
+    assert!(
+        preview["why"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "tool_program_exposed"
+                && r["message"] == message(&tools.join("notes/bin/run"))),
+        "{preview}"
+    );
+    k.booted.stop("test").await;
 }
