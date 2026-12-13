@@ -20,13 +20,15 @@ use andromeda_daemon::boot::Booted;
 use andromeda_daemon::gateway::KernelLedger;
 use andromeda_daemon::gateway::LisaEnv;
 use andromeda_daemon::gateway::LisaEnvError;
+use andromeda_daemon::gateway::RulesEgress;
 use andromeda_daemon::startup::StartupFailure;
-use andromeda_executor::egress::{CredentialKind, EgressGrant};
+use andromeda_executor::egress::{CredentialKind, Decision, EgressGrant, EgressPolicy, Holder};
 use andromeda_executor::proto::SpawnId;
 use andromeda_gateway::meter::{Attribution, ModelUsageRecord, UsageBy, UsageLedger, UsageQuery};
 use andromeda_gateway::upstream::Outcome;
 use andromeda_gateway::usage::{Source, Tokens};
 use andromeda_gateway::{FileBackend, SecretSource, SecretStore, SecretValue, TokenLabel};
+use andromeda_runtime::sessions::KernelContext;
 use chrono::{DurationRound as _, Utc};
 use support::Fixture;
 
@@ -356,6 +358,61 @@ async fn the_kernel_serves_the_gateway_and_the_egress_proxy() {
     let request = kinds.iter().position(|k| k == "model.request");
     let stopping = kinds.iter().rposition(|k| k == "daemon.stopping");
     assert!(request.is_some() && request < stopping, "{kinds:?}");
+}
+
+/// A `deny_host` that a reload puts in force (T04-11) holds at the egress
+/// proxy step 10 built, for the next connection: the proxy decides with
+/// the kernel context's rules, not a copy taken at the start (#340
+/// review: a tightening would go unenforced until a restart).
+#[tokio::test]
+async fn a_reloaded_deny_host_holds_at_the_egress_proxy() {
+    use andromeda_daemon::reload::ReloadPorts as _;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let addr = kernel.model_gateway.addr;
+    let granted = kernel.model_gateway.egress_credentials.issue(
+        CredentialKind::Exec,
+        SpawnId::new(),
+        EgressGrant::Hosts(vec!["blocked.test".into()]),
+        addr,
+    );
+    // The next generation's view: the current policy and one more file.
+    let link = kernel.paths.harness_view();
+    let next = f.dir.path().join("next-view");
+    fs::create_dir_all(next.join("policy")).unwrap();
+    for entry in fs::read_dir(link.join("policy")).unwrap() {
+        let path = entry.unwrap().path();
+        fs::copy(&path, next.join("policy").join(path.file_name().unwrap())).unwrap();
+    }
+    fs::write(
+        next.join("policy/90-deny.toml"),
+        "schema = 1\n\n[[deny_host]]\nid = \"t04_11_deny\"\nhosts = [\"blocked.test\"]\n",
+    )
+    .unwrap();
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&next, &link).unwrap();
+    let parts = kernel.kernel_parts();
+    let generation = andromeda_core::GenerationId::new(2).unwrap();
+    parts.for_generation(generation).policy().await.unwrap();
+
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(kernel.serve(async {
+        let _ = stopped.await;
+    }));
+    wait_for(&f.control()).await;
+    let reply = exchange(
+        addr,
+        format!(
+            "CONNECT blocked.test:443 HTTP/1.1\r\nHost: blocked.test:443\r\n\
+             Proxy-Authorization: Basic {}\r\n\r\n",
+            basic(&granted.0)
+        ),
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    assert!(reply.contains("t04_11_deny"), "{reply}");
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
 }
 
 /// `[gateway]` is checked at step 1, so `--check` and the start refuse
@@ -1218,5 +1275,89 @@ async fn a_restart_revokes_every_lisa_and_run_token() {
         "the run's"
     );
     assert_eq!(tokens.live(Utc::now()), 0);
+    kernel.stop("test").await;
+}
+
+/// The egress wiring (T06 §4.9.3), part 1: the executor hands out its
+/// `exec-*` credentials from the very table the proxy behind step 10's
+/// listener authenticates against, and points them at that listener.
+/// Adversarial: a table of its own (or none) would make every proxied
+/// request of an execution a 407.
+#[tokio::test]
+async fn executions_get_their_credentials_from_the_proxys_table() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    if let Some(executor) = &kernel.executor {
+        let egress = executor.egress().expect("the executor has the proxy");
+        assert!(std::sync::Arc::ptr_eq(
+            &egress.credentials,
+            &kernel.model_gateway.egress_credentials
+        ));
+        assert_eq!(egress.listen, kernel.model_gateway.addr);
+    }
+    kernel.stop("test").await;
+}
+
+/// A `Live` grant (T06 §4.9.3's table): an operator's or the kernel's
+/// execution (`exec-*`) and a tool service (`svc-*`) reach the current
+/// generation's `[[egress]]` entries that need no confirmation, on their
+/// ports; anything else is `not_granted`, and `deny_host` comes first.
+/// LISA's (`harness-*`) waits for its own list (`live_grant_pending`); the
+/// apt channel never holds a `Live` grant. Adversarial: treating `Live` as
+/// `full` would let every operator execution reach any host.
+#[tokio::test]
+async fn a_live_grant_reaches_the_generations_egress_hosts() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let policy =
+        RulesEgress(std::sync::Arc::clone(&kernel.context) as std::sync::Arc<dyn KernelContext>);
+    let holder = |kind| Holder {
+        user: "x".into(),
+        kind,
+        spawn_id: SpawnId::new(),
+        grant: EgressGrant::Live,
+    };
+    let denied = |rule: &str| Decision::Deny { rule: rule.into() };
+    let allowed = Decision::Allow { literal: None };
+    for kind in [CredentialKind::Exec, CredentialKind::Service] {
+        let h = holder(kind);
+        assert_eq!(policy.decide(&h, "deb.debian.org", 80), allowed, "{kind:?}");
+        assert_eq!(policy.decide(&h, "registry.npmjs.org", 443), allowed);
+        assert_eq!(
+            policy.decide(&h, "registry.npmjs.org", 80),
+            denied("not_granted")
+        );
+        assert_eq!(policy.decide(&h, "example.com", 443), denied("not_granted"));
+        assert_eq!(
+            policy.decide(&h, "169.254.169.254", 80),
+            denied("cloud_metadata")
+        );
+    }
+    for kind in [CredentialKind::Harness, CredentialKind::Apt] {
+        assert_eq!(
+            policy.decide(&holder(kind), "deb.debian.org", 443),
+            denied("live_grant_pending"),
+            "{kind:?}"
+        );
+    }
+    kernel.stop("test").await;
+}
+
+/// With the proxy behind step 10's listener and executions given its
+/// credentials, the posture's `egress_control` is `cooperative` where no
+/// packet filter forces traffic through it (T07 §4.2), not `none`: T02
+/// then lets an `allowlist` execution run (through the proxy) instead of
+/// refusing it as unconfined. Adversarial: reporting `none` keeps every
+/// networked execution, a package install included, refused.
+#[tokio::test]
+async fn the_posture_knows_the_egress_proxy_runs() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let posture = kernel.context.snapshot().posture.clone();
+    assert_ne!(
+        posture.egress_control,
+        andromeda_core::EgressControl::None,
+        "{posture:?}"
+    );
     kernel.stop("test").await;
 }

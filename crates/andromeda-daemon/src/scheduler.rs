@@ -38,8 +38,9 @@
 //! The last run of each schedule is kept in `kernel/scheduler/state.json`
 //! (written off the runtime's threads). Only the latest due time is kept:
 //! that one never runs again, but a clock set back by more than an
-//! interval can run an earlier one again. Schedules are read at the start;
-//! the reload after a generation is activated is T04-11's.
+//! interval can run an earlier one again. Schedules are read at the start,
+//! and again after a generation is activated ([`Scheduler::reload`],
+//! T04-11).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -697,6 +698,25 @@ fn is_e2big(error: &str) -> bool {
             .contains("argument list too long")
 }
 
+/// `write` on a blocking thread, holding `turn` until it is done. The turn
+/// goes with the write, not with the future awaiting it: a task aborted
+/// while its record is being written (a reload's waiting tasks, T04-11;
+/// the runs a shutdown abandons) leaves the write to finish alone, and
+/// the next waits for it, so two never write `.state.json.tmp` at once.
+///
+/// # Errors
+/// The blocking task panicked.
+pub async fn write_alone<T: Send + 'static>(
+    turn: tokio::sync::OwnedMutexGuard<()>,
+    write: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        write()
+    })
+    .await
+}
+
 /// What `GET` of a schedule would show.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScheduleStatus {
@@ -712,13 +732,14 @@ pub struct ScheduleStatus {
 /// its own task.
 pub struct Scheduler {
     runner: Runner,
-    loaded: Loaded,
+    loaded: Mutex<Loaded>,
     state_path: PathBuf,
     state: Mutex<State>,
     /// One write of the state file at a time, off the runtime's threads;
     /// each writes the state as it is when its turn comes, so a later
-    /// write never carries less than an earlier one.
-    writes: tokio::sync::Mutex<()>,
+    /// write never carries less than an earlier one. The turn goes with
+    /// the write ([`write_alone`]).
+    writes: Arc<tokio::sync::Mutex<()>>,
     next: Mutex<BTreeMap<String, DateTime<Utc>>>,
     running: Mutex<BTreeMap<String, usize>>,
     shutdown: watch::Sender<bool>,
@@ -740,10 +761,10 @@ impl Scheduler {
         let state = load_state(&state_path);
         let scheduler = Arc::new(Self {
             runner,
-            loaded,
+            loaded: Mutex::new(Loaded::default()),
             state_path,
             state: Mutex::new(state),
-            writes: tokio::sync::Mutex::new(()),
+            writes: Arc::new(tokio::sync::Mutex::new(())),
             next: Mutex::new(BTreeMap::new()),
             running: Mutex::new(BTreeMap::new()),
             shutdown: watch::channel(false).0,
@@ -751,27 +772,69 @@ impl Scheduler {
             runs: Mutex::new(tokio::task::JoinSet::new()),
             held: Held::default(),
         });
-        for m in scheduler.loaded.schedules.iter().filter(|m| m.enabled) {
-            let me = Arc::clone(&scheduler);
-            let m = m.clone();
-            lock(&scheduler.loops).spawn(async move { me.wait_and_run(m).await });
-        }
+        scheduler.install(loaded);
         scheduler
+    }
+
+    /// The waiting tasks of `loaded`'s enabled schedules, which is what
+    /// the scheduler runs from now on.
+    fn install(self: &Arc<Self>, loaded: Loaded) {
+        let mut loops = lock(&self.loops);
+        for m in loaded.schedules.iter().filter(|m| m.enabled) {
+            let me = Arc::clone(self);
+            let m = m.clone();
+            loops.spawn(async move { me.wait_and_run(m).await });
+        }
+        let names: Vec<String> = loaded
+            .schedules
+            .iter()
+            .map(|m| m.name.to_string())
+            .collect();
+        lock(&self.next).retain(|name, _| names.contains(name));
+        *lock(&self.loaded) = loaded;
+    }
+
+    /// After a generation is activated (T04-11, T08 §4.8 step 8): run
+    /// `loaded`, the new generation's schedules, from now on. Each waits
+    /// from now for its next time, as at a start: nothing is made up, and
+    /// a due time already run (`state.json`) does not run again. Runs in
+    /// progress finish on the manifest they started with; while one runs,
+    /// `skip_if_running` holds for its name in the new set too.
+    ///
+    /// # Errors
+    /// The scheduler has stopped, or a manifest of `loaded` is refused:
+    /// then the schedules in force stay (the change is not verified, and
+    /// rolled back).
+    pub async fn reload(self: &Arc<Self>, loaded: Loaded) -> Result<(), String> {
+        if *self.shutdown.borrow() {
+            return Err("the scheduler has stopped".into());
+        }
+        if !loaded.refused.is_empty() {
+            let refused: Vec<String> = loaded.refused.iter().map(|(_, why)| why.clone()).collect();
+            return Err(format!("refused: {}", refused.join("; ")));
+        }
+        // The waiting tasks only wait (a run is a task of its own), so
+        // they are aborted where they wait.
+        let mut old = std::mem::take(&mut *lock(&self.loops));
+        old.shutdown().await;
+        self.install(loaded);
+        Ok(())
     }
 
     /// The manifests refused at load, with why.
     #[must_use]
-    pub fn refused(&self) -> &[(String, String)] {
-        &self.loaded.refused
+    pub fn refused(&self) -> Vec<(String, String)> {
+        lock(&self.loaded).refused.clone()
     }
 
     /// Every schedule loaded, by name.
     #[must_use]
     pub fn status(&self) -> Vec<ScheduleStatus> {
+        let loaded = lock(&self.loaded);
         let state = lock(&self.state);
         let next = lock(&self.next);
         let running = lock(&self.running);
-        self.loaded
+        loaded
             .schedules
             .iter()
             .map(|m| {
@@ -881,10 +944,10 @@ impl Scheduler {
         lock(&self.state).schedules.insert(name.to_owned(), last);
         // The file is written and synced on a blocking thread, never under
         // the std lock (#325 review NOTE).
-        let _turn = self.writes.lock().await;
+        let turn = Arc::clone(&self.writes).lock_owned().await;
         let state = lock(&self.state).clone();
         let path = self.state_path.clone();
-        match tokio::task::spawn_blocking(move || save_state(&path, &state)).await {
+        match write_alone(turn, move || save_state(&path, &state)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, "the scheduler's state could not be written"),
             Err(error) => tracing::warn!(%error, "the scheduler's state was not written"),

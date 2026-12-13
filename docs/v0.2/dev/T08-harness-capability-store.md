@@ -189,7 +189,17 @@ timeout_seconds = 10
 校验：`name` 等于目录名且符合 `ItemName`；`entry.argv[0]` 指向的文件在本变更或当前代际里存在；
 `requires.secrets` 里的名称符合 `SecretName`（密钥不存在只给警告，不拒绝）；`${workspace}` 是唯一允许的变量。
 
-工具被调用时，信任内核按 `requires` 生成授权、按 `limits` 生成约束。工具自己在运行时拿不到清单之外的东西。
+工具被调用时，信任内核按 `limits` 生成约束；授权在会话信封里预置：每个暴露的命令工具一条只覆盖其入口程序的 `Exec` 授权（T02 §4.5“代际工具的授权”）。
+`requires.files`、`requires.network` 与 `requires.secrets` 在 v0.2.0 不变成会话级授权（T01 的授权不按程序限定），工具只能用会话本来就有的；按程序限定留给 v0.3。工具自己在运行时拿不到清单之外的东西。
+
+**按程序路径查工具**（T06 的出网快照用，T06 §4.9.3；协调方并入 Track B 的出网接线，2026-12-13）：
+`tool_by_program(store, layout, generation, program: &Path) -> Result<Option<ToolExecFacts>, ApplyError>`。
+- `program` 是该代际里某个 `expose_to_harness = true`、`entry.type = "command"` 工具入口的绝对路径时，返回 `ToolExecFacts { name, program, network, profile, limits, requires_secrets }`：
+  `program` 是入口的绝对路径，`network` 是 `requires.network` 排序去重后的主机（`HostPattern`，照清单写的，不按姿态或 Ring 0 收窄，由调用方做），
+  `profile` 与 `limits` 照清单，`requires_secrets` 表示 `requires.secrets` 非空；否则返回 `None`。只读这一个工具的 `tool.toml`，不缓存。
+- 只按这一代的清单判断，不信调用里的任何字段。`program` 先按字面规范化（含 `..` 或不是绝对路径即 `None`，不跟随符号链接），再与 `$ANDROMEDA_HOME/harness/tools/<名字>/<argv[0]>` 逐字节比较。
+- T06 给代际工具的 `allowlist` 执行建代理快照时用它：`network` 的主机再受姿态与 Ring 0 约束，不从调用里取；返回 `None`（不是代际工具）时照旧用信封的 `Network` 授权。
+- 实现随 T02-15（守护进程签发信封时已在读这些清单）；读不了清单时返回错误，T06 按失败关闭处理（不发出网凭据）。
 
 #### `packages.toml`
 
@@ -720,6 +730,8 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   （#243 合并后可直接包一层 `Affected`，工具变化改用它按路径的 `effective_content`，出厂层更新后也有确切结果）。
   测试：`tests/reload.rs`（harness：重载表逐类、只跑有关的检查、只改预算不探测路由、结果汇总与 golden、工具比较含只改模式）与 `andromeda-daemon` 的 `tests/reload.rs`
   （顺序、失败的重载、启动参数或 `[loop]` 变化重启 `lisa`、重启失败仍查健康、自检、共用期限、期限后的重载不启动）。
+  T04-11 第二部分已接上内核这边：策略、监督器、`lisa`、调度器的端口与 `policy.load`、`service.ready`、`lisa.health`，以及 `andromedad` 的 `activation::settle`（填 `Activation`、跑第 8、9 步、写 `meta.json` 的 `verify`、通过才 `acknowledge`、失败则回滚并对回滚再验证）；
+  网关、工具、面板、通道与 `model.route`、`tool.selftest`、`packages.present` 的端口失败并写明缺什么。生产用的 `Applier` 调用 `settle` 的方式见 T04 §4.6 的现状。
 
 **崩溃恢复**：守护进程启动时若发现未完成的 `apply.journal`，按日志把 LISA 域还原到 `current` 指向的代际；
 随后对两个域各做一次“对齐到清单”的检查。不变量是：**磁盘上受跟踪的内容始终等于 `current` 那一代的清单**。
@@ -796,7 +808,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 **实现（T08-13）**：[`apply/drift.rs`](../../../crates/andromeda-harness/src/apply/drift.rs)，测试在 [`tests/drift.rs`](../../../crates/andromeda-harness/tests/drift.rs)。计时、10 秒合并、审计、升级与待定变更由守护进程（T04-11）与 T08-7 负责，接法见本节末尾。
 
-- **期望状态**：当前代际的 LISA 域条目；代际里没有的三个常在根文件（`mcp.json`、`channels.json`、`heartbeat.json`）期望是 T11 的占位内容（T11 §4.12：删除用占位内容表达）；`skills/andromeda-*` 期望正是出厂的系统技能（`defaults/lisa-plugin/system-skills/andromeda-*/`，P3 按此物化）。
+- **期望状态**：当前代际的 LISA 域条目；代际里没有的三个常在根文件（`mcp.json`、`channels.json`、`heartbeat.json`）期望是 T11 的占位内容（T11 §4.12：删除用占位内容表达）；`skills/andromeda-*` 期望正是出厂的系统技能（`defaults/lisa-plugin/system-skills/andromeda-*/`）。P3 物化的是编进二进制的同一份内容（`SYSTEM_SKILLS`），两份逐字节相同（T11 §4.4.5，#370）：扫描读出厂副本，P3 不读。
   - T08-8 的应用、恢复与 `lisa_mismatches` 用同一条规则：代际删除 `mcp.json` 时写回占位内容，不删文件，`lisa` 因此没有空档在根目录里抢建它。
 - **`scan`**：持锁、只读，与上述期望比对，返回 `Drift { free, protected, view, unnamed, truncated }`。
   - 只看根目录下 T11 跟踪的五项（三个根文件、`skills/`、`plugins/`），逐项用 T11 的表归类。全程经以 `O_NOFOLLOW` 打开的目录句柄，不跟随任何链接。
@@ -873,6 +885,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - 不再回退的情况（`AlreadyFellBack`）：已经为当前代际回退过，上一次回退失败（F07 §4.3 第 3 步：停在安全模式），或当前代际本身就是回退到 `good` 的结果。守护进程在回退后记下 `attempted_for` 并跑验证。
   - 回退不动软件包（T10 的救援回滚不碰包，F07 §4.4 软件包不阻止启动）：新代际的 `packages.toml` 是 `good` 的，已装的包留到下一次变更或 `--apply-apt`。回退根本不跑第 4 步（`Packages::Leave`），日志里也没有任何软件包记录：回退的第 5–7 步失败或崩溃时，恢复不会把一份不是 T08-10 产生的报告交给它的撤销（#244 re-review：原来回退返回一份 `{"skipped"}` 报告，以 `packages` 阶段记进日志，T08-10 的严格解析读不了它，每次启动的恢复都会失败）。
   - 返回 `drift_pending` 时，守护进程先跑漂移扫描（T08-13）再重试。
+  - 守护进程一侧（T04-12 第二部分，#336）：生产中的闸门暂为 `AskFirst`（从不放行），每次回退都要人。真正的闸门（T08-7 第二部分：V5–V12 加 T02 的判断）仍是 v0.2.0 的工作项；若推迟，`AskFirst` 保留（fail safe；协调方，2026-12-12）。
   - 出厂的第 1 代从一开始就是 `good`，而且 T08-15 不会清理它。
 - **`andromeda rescue` 的直接模式**（T10 §4.8、F07 §3.8；Track C 的要求，#339 评审后）：没有守护进程，也没有执行器。实现在 [`apply/rescue.rs`](../../../crates/andromeda-harness/src/apply/rescue.rs)。
   - **调用前提**：调用方持有 `kernel/.lock`，并在调用的线程上降到内核账户：先设附加组（含 `lisa`，对齐和清理 LISA 树要改组、删 `lisa` 的文件），再把真实、有效、保存的 GID 与 UID 设为 `andromeda`（#187）。以 root 调用时每个入口都失败即拒绝：存储拒绝属主不是有效 UID 的目录，LISA 树同样。这些检查防的是跟随 `lisa` 植入的东西，rescue 不能为此放宽。

@@ -1262,6 +1262,8 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 4. 子代理污点向上传播到全部祖先是本文的从严选择；T01 只规定了创建时向下继承。
 5. 模型请求输入 token 的上界取请求体字节数，是否对全部服务商成立待 T05 核实；不成立时“不少计”要换别的上界。
 6. 关闭会话的日志保留 7 天：日志里只有摘要与元数据，不含内容，但仍可还原工具使用的时间线。是否需要更短或可配置为 0。
+7. `restore_backup` 没有只校验、不改动的入口，T10 的 `rescue restore-backup` 因此只能在确认与 `rescue.invoked` 之后校验（F07 §4.5 的现状偏差，#326）。
+   建议加 `check_restore(paths, target) -> Result<Plan, MigrationError>`，与 `restore_backup` 做同样的检查。
 
 ## 10. 对共享约定的修改建议
 
