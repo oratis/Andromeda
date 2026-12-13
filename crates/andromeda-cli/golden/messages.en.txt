@@ -449,7 +449,7 @@
 [Console::AlreadyStopped]  Already stopped
 [Console::NotStopped]  Nothing is stopped
 [Console::LogsLater]  andromedad does not serve service logs yet: see logs/ on the volume
-[Console::StopUnknown]  State: not known yet (andromedad has not answered): neither stop nor resume
+[Console::StopUnknown]  State: not known (no current answer from andromedad): S and U do nothing
 [Console::ScreenRefused]    andromedad answered 503 storage_unavailable
 [Console::TasksUnreadable]    2 task records could not be read (andromedad's warnings)
 [Console::NotConfirmed]  andromedad answered, but its answer does not say it was done

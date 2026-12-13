@@ -52,7 +52,7 @@ fn screen(client: &Client, tab: usize, path: &str, changes: u64) -> Polled {
             status: failure.status,
             code: failure.code.clone().unwrap_or_default(),
         },
-        Err(_) => Polled::ScreenLost,
+        Err(_) => Polled::ScreenLost { tab },
     }
 }
 

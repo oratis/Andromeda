@@ -332,9 +332,15 @@ pub(crate) fn route(tab: usize, after: Option<u64>, kind: Option<&str>) -> Optio
     Some(match tab {
         TASKS => "/v1/tasks".to_owned(),
         AUDIT => {
-            let kind = kind.map_or_else(String::new, |kind| {
-                format!("&kind={}", percent_encode(kind))
-            });
+            // `call.*,approval.*`: one `kind=` each (F06 §3.4).
+            let kind = kind
+                .into_iter()
+                .flat_map(|kind| kind.split(','))
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+                .map(|kind| format!("&kind={}", percent_encode(kind)))
+                .collect::<Vec<_>>()
+                .concat();
             after.map_or_else(
                 || format!("/v2/audit?limit=100{kind}"),
                 |seq| format!("/v2/audit?after_seq={seq}&limit=100&wait_seconds=25{kind}"),
@@ -418,8 +424,10 @@ impl App {
         self.lost.screen = false;
         if tab == AUDIT {
             self.audit.not_served = true;
+            self.audit.error = None;
         } else if let Some(feed) = self.feed_mut(tab) {
             feed.not_served = true;
+            feed.error = None;
             feed.answer = None;
         }
     }

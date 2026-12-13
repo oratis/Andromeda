@@ -449,7 +449,7 @@
 [Console::AlreadyStopped]  已经是停止状态
 [Console::NotStopped]  没有处于停止状态
 [Console::LogsLater]  andromedad 还不提供服务日志：请看状态卷上的 logs/
-[Console::StopUnknown]  状态：尚不知道（andromedad 还没有回答），既不停止也不恢复
+[Console::StopUnknown]  状态：不知道（andromedad 当前没有回答），S 与 U 都不起作用
 [Console::ScreenRefused]    andromedad 回答 503 storage_unavailable
 [Console::TasksUnreadable]    有 2 条任务记录读不了（andromedad 的警告）
 [Console::NotConfirmed]  andromedad 回答了，但回答里没有说已经完成

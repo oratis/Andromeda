@@ -902,6 +902,10 @@ fn the_audit_screen_follows_and_filters() {
         screens::route(3, None, app.watch.kind().as_deref()).as_deref(),
         Some("/v2/audit?limit=100&kind=approval.%2A")
     );
+    assert_eq!(
+        screens::route(3, Some(7), Some("call.*, approval.*,")).as_deref(),
+        Some("/v2/audit?after_seq=7&limit=100&wait_seconds=25&kind=call.%2A&kind=approval.%2A")
+    );
     // A page asked with the old filter is dropped.
     app.on_polled(Polled::Screen {
         tab: 3,
@@ -1279,7 +1283,7 @@ fn the_terminal_is_hardened_and_given_back() {
 fn the_stop_screen_says_what_health_says() {
     let mut app = app();
     press(&mut app, &[KeyCode::Char('7')]);
-    assert!(draw(&mut app).contains("not known yet"));
+    assert!(draw(&mut app).contains("State: not known"));
     press(&mut app, &[KeyCode::Char('U')]);
     assert_eq!(app.status, Some(ConsoleMsg::StopUnknown));
     press(&mut app, &[KeyCode::Char('S')]);
@@ -1288,8 +1292,9 @@ fn the_stop_screen_says_what_health_says() {
 
     app.on_polled(Polled::Health(json!({"stopped": {"active": true}})));
     // A screen request that failed earlier, on tab 2, is not the stop's.
-    app.on_polled(Polled::ScreenLost);
+    app.on_polled(Polled::ScreenLost { tab: 2 });
     assert_eq!(app.stop_state(), Some(true));
+    assert!(!app.lost.screen, "tab 2's request, tab 7 shown");
     assert!(draw(&mut app).contains("State: ■ stopped"));
     press(&mut app, &[KeyCode::Char('U')]);
     assert!(matches!(app.tab_prompt, Some(TabPrompt::Resume { .. })));
@@ -1307,7 +1312,7 @@ fn the_stop_screen_says_what_health_says() {
     });
     assert_eq!(app.state(), ConsoleState::Running);
     assert!(draw(&mut app).contains("andromedad answered 503 storage_unavailable"));
-    app.on_polled(Polled::ScreenLost);
+    app.on_polled(Polled::ScreenLost { tab: 2 });
     assert_eq!(app.state(), ConsoleState::Lost);
     press(&mut app, &[KeyCode::Char('7')]);
     assert!(!app.lost.screen);
@@ -1371,14 +1376,13 @@ fn the_screens_keep_the_consoles_promises() {
     let mut app = on_tab(
         2,
         json!({"tasks": [{"task_id": "4c1d9e20-aaaa", "state": "running", "revision": 1,
-                          "intent_summary": "fine\u{1b}]52;c;cm0gLXJmIC8=\u{7}"}],
+                          "intent_summary": "fine\u{1b}]52;c;cm0gLXJmIC8=\u{7}\u{202e}gpj.exe\u{9b}31m"}],
                "warnings": [{"path": "x", "reason": "unreadable"}]}),
     );
     let text = screen_text(&mut app, 120, 10, Utc::now());
-    assert!(
-        !text.contains('\u{1b}') && !text.contains('\u{7}'),
-        "{text:?}"
-    );
+    for control in ['\u{1b}', '\u{7}', '\u{202e}', '\u{9b}'] {
+        assert!(!text.contains(control), "{control:?} in {text:?}");
+    }
     assert!(text.contains("1 task records could not be read"), "{text}");
 }
 
@@ -1389,7 +1393,8 @@ fn the_screens_keep_the_consoles_promises() {
 fn review_marks_costs_and_the_audit_cursor() {
     let mut answer = generations();
     answer["generations"][0]["tainted"] = json!(true);
-    answer["generations"][0]["marked_good_at"] = json!(null);
+    // Passing observation sets marked_good_at; the mark stays (T08 §4.9).
+    answer["generations"][0]["marked_good_at"] = json!("2026-12-03T16:00:00Z");
     let mut app = on_tab(5, answer);
     assert!(draw(&mut app).contains("current, review"));
 

@@ -1559,7 +1559,7 @@ fn console_act(message: &ConsoleMsg) -> String {
         ConsoleMsg::NotStopped => " 没有处于停止状态".to_owned(),
         ConsoleMsg::LogsLater => " andromedad 还不提供服务日志：请看状态卷上的 logs/".to_owned(),
         ConsoleMsg::StopUnknown => {
-            " 状态：尚不知道（andromedad 还没有回答），既不停止也不恢复".to_owned()
+            " 状态：不知道（andromedad 当前没有回答），S 与 U 都不起作用".to_owned()
         }
         ConsoleMsg::ScreenRefused { status, code } => format!("   andromedad 回答 {status} {code}"),
         ConsoleMsg::TasksUnreadable { count } => {

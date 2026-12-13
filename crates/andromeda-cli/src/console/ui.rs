@@ -519,9 +519,10 @@ fn generations(app: &App) -> Vec<String> {
             current: n.is_some() && n == answer["current"].as_u64(),
             good: n.is_some() && n == answer["good"].as_u64(),
             pinned: n.is_some_and(|n| pinned.contains(&n)),
-            // T08 §4.9: a tainted generation waits for a person's review
-            // until it is marked good.
-            review: generation["tainted"] == true && generation["marked_good_at"].is_null(),
+            // T08 §4.9: a tainted generation is marked for review; passing
+            // observation keeps the mark, only a person's mark-good clears
+            // `tainted`.
+            review: generation["tainted"] == true,
             time: screens::day_clock(&generation["created_at"]),
             source: origin,
             title: cell(&generation["title"]),

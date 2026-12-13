@@ -1725,8 +1725,7 @@ fn console_act(message: &ConsoleMsg) -> String {
             " andromedad does not serve service logs yet: see logs/ on the volume".to_owned()
         }
         ConsoleMsg::StopUnknown => {
-            " State: not known yet (andromedad has not answered): neither stop nor resume"
-                .to_owned()
+            " State: not known (no current answer from andromedad): S and U do nothing".to_owned()
         }
         ConsoleMsg::ScreenRefused { status, code } => {
             format!("   andromedad answered {status} {code}")

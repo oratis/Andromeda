@@ -31,7 +31,7 @@ pub(crate) enum Polled {
     /// so a good health answer does not make the top bar flicker.
     PendingLost,
     /// The visible screen's request failed.
-    ScreenLost,
+    ScreenLost { tab: usize },
     /// A screen's answer (tabs 2–6).
     /// A screen's answer; `changes` is the audit filter it was asked with.
     Screen {
@@ -580,7 +580,13 @@ impl App {
             }
             Polled::Lost => self.lost.health = true,
             Polled::PendingLost => self.lost.pending = true,
-            Polled::ScreenLost => self.lost.screen = true,
+            // Only the shown screen's: a long poll that ends after the tab
+            // changed must not mark a route-less tab lost.
+            Polled::ScreenLost { tab } => {
+                if tab == self.tab {
+                    self.lost.screen = true;
+                }
+            }
             Polled::Screen {
                 tab,
                 answer,
