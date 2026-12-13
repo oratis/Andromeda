@@ -455,7 +455,7 @@ pub struct SessionState {
   行的形状见上；预留的各字段放在嵌套的 `reservation` 里（serde 的 `flatten` 与 `deny_unknown_fields` 不能同用）。
 - `reserve_if(what, now, check)`：在账本锁内对已含全部先前预留的合计运行 `check`（`LedgerView` 给出会话、授权与 `totals(&[LedgerKey])`），通过即先计入内存再同步落盘，
   写不进去就撤回，所以并发的调用方不会同时通过一个只够一份的上限；`reserve` 是不带检查的版本。写入在独立任务里完成，调用方中途放弃也不会让内存与文件不一致。
-  `record(charge, at)` 记事后计量的用量：立即计入内存，写入为 `Batched`；写入失败也不撤回（用量已经发生）。
+  `record(charge, at)` 记事后计量的用量：立即计入内存，写入为 `Sync`（#363 评审：没有预留兜底，断电丢了就少计）；写入失败也不撤回（用量已经发生）。
 - 结算：`UsageTicket::settle(self, actual, by, now) -> Result<(), UsageError>`（比上文接口多了结算方与时间），在独立任务里完成；同一预留同时只能有一个结算在写（`settling` 集合），
   第二个得到 `NotOpen`。实际值超过预留量照实记录并置 `exceeded_reservation`，同时记一条告警日志。票据未结算就被丢弃时，在有 tokio 运行时的情况下补写 `"by":"dropped"`。
 - 合计以 `u128` 累加，对外饱和到 `u64`：一个按 `u64::MAX` 预留、按 0 结算的请求不会抹掉同一天的其他花费。窗口：`totals(&[LedgerKey])`（`Day`、`Month`、`UnattributedDay`、`OriginDay`，T05 §4.8.4），
@@ -1109,7 +1109,7 @@ LISA 钩子            T04 api            SessionService                    T02 
   收紧生效（模板去掉授权、预算变小、姿态 kind 由 disposable 变为 personal，`a_reissue_takes_what_the_generation_or_posture_tightens`）；
   污点保留、旧信封下批准的审批过时（`a_reissue_keeps_the_taint_and_an_earlier_approval_goes_stale`）；重启后重签的信封验签通过、确认仍有效
   （`a_reissued_envelope_loads_after_a_restart_with_its_confirmations`）；到期时间提前后按新时间关闭（`maintain_expires_a_session_at_its_reissued_end`）；
-  T02 的收窄沿用（`templates.rs` 的 `a_reissue_continues_a_grant_the_posture_or_the_routes_narrowed`）。G1 的崩溃测试已做（T03-12 第二部分，§6 现状），性质测试 P7 随 T03-12 第三部分（§7）。
+  T02 的收窄沿用（`templates.rs` 的 `a_reissue_continues_a_grant_the_posture_or_the_routes_narrowed`）。G1 的崩溃测试已做（T03-12 第二部分），性质测试 P7 已做（T03-12 第三部分）；两者见 §6 现状。
 
 #### 4.9.4 过期与清理（`maintain`，每 60 秒）
 
@@ -1149,8 +1149,13 @@ T02 的 `evaluate` 是纯 CPU 计算，在请求所在的工作线程内联执�
 
 | 等级 | 记录 |
 |---|---|
-| `Sync` | `Deny`、`Ask`；风险为 L3 或含 `HarnessChange` 的放行；因批准而放行；`opened`、`tainted`、`resigned`、`closed`；L3、变更类或 `authorized = false` 的结果；账本 `reserve`；其他模块的审计事件默认全部同步 |
-| `Batched` | 风险 ≤ L2 且无批准的放行；其余结果；账本 `settle`；审计事件 `exec.started`、`exec.finished`、`model.request` |
+| `Sync` | `Deny`、`Ask`；风险为 L3 或含 `HarnessChange` 的放行；因批准而放行；`opened`、`tainted`、`resigned`、`closed`；L3、变更类或 `authorized = false` 的结果；账本 `reserve`；账本中超出预留的 `settle`（`exceeded_reservation`）与 `record`（事后计量、没有预留的用量）；其他模块的审计事件默认全部同步 |
+| `Batched` | 风险 ≤ L2 且无批准的放行；其余结果；账本中不超出预留的 `settle`；审计事件 `exec.started`、`exec.finished`、`model.request` |
+
+账本的结算分两种（#363 评审，T03 负责人决定）：不超出预留的结算断电丢了也无妨，恢复按整个上界计入，不会少于实际用量；超出预留的结算丢了，恢复会按上界计入、低于实际用量，
+而账本绝不能少计，所以它与 `record` 一样同步写入，确认之前已落盘。超出预留的结算少见；`record` 却是每个计费的模型请求一次
+（网关的 `KernelLedger::record_model`，[`meter/mod.rs`](../../../crates/andromeda-gateway/src/meter/mod.rs) 对每个计费请求调用）。它同步写入，事后计量的用量因此不会丢，丢了就少计；
+代价是每个计费的模型请求一次账本 `fdatasync`，在响应之后、在网关 10 秒的写入时限之内完成，相对于模型请求本身的延迟很小。
 
 **组提交**：写者每轮取一批（≤ 64 条或 256 KiB），按序写入各文件；批内有 `Sync` 项、或最早一条未落盘的 `Batched` 记录已等待 10 ms、或未落盘条数 ≥ 64 时，
 对本批涉及的文件并发执行 `sync_data`（两个辅助线程；同一文件系统日志常把并发的 fdatasync 合成一次提交，**待实测**），然后应答全部 `Sync` 项。
@@ -1314,8 +1319,43 @@ I5 账本按日总量与按会话用量（减去为子代理持有的划拨）�
 C1 临时文件被清掉、C2 后状态与日志一致，S1 关闭被完成（目录移到 `closed/`、划拨归还），A1/A2 链在旧段或空的新段上继续，P1 锚点覆盖的段被删掉，U1/U2 未结算的预留按整个上界计入，G1 重启后仍是旧信封、下一次调用重签且用量不变。
 新增的注入点：W1–W4（写者）、C1/C2（`write_checkpoint`）、S1（`close_one` 移目录前）、A1/A2（写者 `replace`）、P1（`prune` 写锚点后）、U2（`settle_id` 写结算前）、G1（`resign` 写记录前），以及卷的 `crash_before_version`（M3）。
 **限制**：以 `abort()` 杀进程看不到同步的先后：未同步的写入仍在内核的页缓存里，杀掉的进程在 W2、W3、W4 留下的文件逐字节相同，
-三个点只证明“写下的都不丢”，分不出哪份日志已落盘；要分开它们得模拟断电（把每个日志截回写者最后同步的头部），本套件没有做。
-“崩溃注入（断电近似）”一行在 `ChainedLog` 层由 T03-3 的截断、补零与翻转测试覆盖。余下：属性测试 P1–P7（第三部分）；内存里最近 1024 次以前的调用的冷路径扫盘（§4.7.2）仍未做。
+三个点只证明“写下的都不丢”，分不出哪份日志已落盘；要分开它们得模拟断电（把每个日志截回写者最后同步的头部）：W2 上有了（`fault::arm_power_loss`，见下面第三部分的 U3），W3、W4 没有。
+“崩溃注入（断电近似）”一行在 `ChainedLog` 层由 T03-3 的截断、补零与翻转测试覆盖，第三部分的 P2、P3 再以随机记录与卷上的日志覆盖。内存里最近 1024 次以前的调用的冷路径扫盘（§4.7.2）仍未做。
+
+**现状（T03-12 第三部分）**：属性测试 P1–P7 在 [`tests/properties.rs`](../../../crates/andromeda-runtime/tests/properties.rs)，用 `proptest`（dev-dependency）。每条性质默认 48–256 个用例、固定种子、不写失败文件，
+所以 CI 的 `cargo test --workspace --locked` 照常运行且失败原样重现；`PROPTEST_CASES=<n> PROPTEST_RNG_SEED=<n>` 跑更多、别的用例。P1 与 P2、P3 的卷级测试共用一个随机操作序列：
+建根会话（可为 `ask_mutating`）与子代理，放行、询问、拒绝的调用，重放，批准后重发，结果，污点，预留并结算的模型请求，关闭，过几分钟（或 13 小时）后 `maintain`，新代际，姿态变化，重启。
+- **P1** `p1_the_fold_of_every_log_is_the_state_in_memory`（根会话可挂在两个 Web 对话之一的 `client_ref` 下：引用被占时拒绝，否则成为该引用下最后关闭的会话的继任，带它的污点）：每一步之后，每个会话日志从创世的折叠等于服务持有的状态（内存里的；被逐出或重启后未载入的取载入结果，即检查点加其后的记录；关闭的取 `load_closed`），
+  折叠与逐条读记录的结果一致（seq、信封、调用数与计费、每个调用的最后判定与其后有无结果、污点来源、关闭原因、确认键及重签保留的键），每个应答都在日志里（放行与询问的判定、污点及其传到的祖先、关闭及级联、记下的结果）。
+  内存状态由 `fault-injection` 下的测试钩子 `SessionService::state_in_memory` 读出（不载入、不写）。
+- **P2** `p2_a_chained_log_cut_anywhere_reopens_to_its_prefix`：随机记录的 `ChainedLog` 在任一字节截断，其后可有补零或半条正在写的记录，打开后恰为截断点之前的完整记录、文件截到那里、能继续追加；
+  `p2_a_session_log_cut_anywhere_restarts_to_a_prefix`：随机操作后把一个打开会话的日志在任一字节截断（有子代理的不截进 `opened`：建子会话之前它已同步），重启后状态等于该前缀的折叠，
+  再判定一次调用并重启，前缀不变、日志可读，I2、I3、I6、I7 成立。审计在 `head.json` 记下的序号以下被截断时按 §4.4.3 判为断裂（已同步的记录不见了），不在本性质内；审计与账本未同步的尾部由 `ChainedLog` 层覆盖，账本另见 P6。
+- **P3** `p3_a_changed_byte_in_a_chained_log_is_detected`：改动任一非尾部记录（含其换行）的任一字节，改为任意值，或把一位十六进制数字换成另一位（ID、摘要、数字仍可读，只有链能发现），
+  `verify` 与 `open` 都报中段断裂、文件不被修复；`p3_a_changed_byte_in_a_kernel_log_is_detected`：随机操作后先重启一次（每个打开会话在链头留下检查点），再改审计分段（`verify_all` 报错）、
+  账本（`open_ledger` 报错）、打开会话的日志（重启时判为损坏）或关闭会话的日志（重启时只从关闭时的检查点验链，读取时 `load_closed` 从创世验链而拒绝）。
+- **P4** `p4_a_viewer_sees_only_whitelisted_keys_and_no_summary`：`EVENT_KINDS` 中任一事件、任意 `data`（白名单键、与之相近的键、viewer 不可见的键、嵌套与非对象）经 `GET /v2/audit` 给 viewer：
+  `summary` 为 `null`、无 `prev`、`redacted: true`、只有记录本身的字段；`data` 只含 §4.4.4 白名单的键（测试按本文的表另写一份，不取被测代码的）且值不变，白名单内的键也不被藏掉。
+- **P5** `p5_a_replayed_call_gets_its_decision_and_is_charged_once`：一个会话上随机的调用在批准、逐出、重启、新代际之间重发：已放行的拿回原判定，审计与账本的链头、会话日志与状态都不动；
+  其余重新判定，只有此刻放行才计费，且恰为其 `call` 记录的计费；最后每个调用至多一条放行记录，会话用量等于这些记录的计费之和。
+  **限制**：每个用例至多 20 步，重放是一次一个地顺序发出，没有并发的重放（同一调用同时发两次由会话锁串行，本性质不覆盖）。
+- **P6** `p6_recovered_usage_covers_what_was_used`：两个会话上随机的预留（上界与真实用量，真实用量为上界的 0–150%，超过 100% 即超出预留）、结算与崩溃（不结算、不 flush；一部分再丢掉账本最后一次同步之后的任意一段，近似断电；
+  每次预留与每次超出预留的结算都同步，所以截断不越过它们），每次重启后 I5 成立（账本按会话、按日覆盖真实用量），没有留下未结算的预留，计入的不超过每个请求的上界（超出的按真实用量）之和。
+  超出上界却在崩溃前没结算的请求只能按上界计入（账本从没得知更多，即 U2），P6 对它只要求上界。
+- **P7** `p7_a_reissue_keeps_usage_and_confirmations_and_never_extends`：personal 姿态的会话与子代理确认并计费授权（出网授权的每会话一次确认、写文件的模式确认），其间新代际与姿态变化触发重签。
+  跨任一操作，授权的用量（会话里与账本里）不减；重签保留旧信封里每条未过期授权的 ID、授权来源的确认键、同一代际内的规则键与跨代际的模式键，模式不放宽，到期时间不延后；没有重签时确认只增不减；
+  重签失败（会话以 `resign_failed` 关闭）不再被跳过，而是判为失败。**限制**：每次重签用的是同一套规则，姿态只在 personal 之内变（CPU 上限），没有触发 `approval_grants` 重签，
+  所以 P7 生成的重签从不放宽什么，“不放宽”一半只在不放宽的输入上成立；放宽的规则变化、跨种类的姿态变化与按会话批准的重签由 T02 与 `session_service.rs` 的定向测试覆盖。
+- **变异检查**（改坏代码、见到最小反例、从备份恢复）：折叠跳过 `tainted`（P1）；检查点丢掉 `grant_usage`（P1）；撕裂的尾部不截掉（两条 P2）；启动恢复把尾部撕裂的会话当作不存在（P2 卷级）；
+  扫描不查 `prev`（两条 P3）；启动时打开会话的日志只从检查点验链（P3 卷级）；`load_closed` 不验链（P3 卷级）；viewer 白名单按前缀匹配（P4）；已放行的重放重新判定（P5）；
+  恢复按 0 结算遗留的预留（P6）；重签不带旧的到期时间、不带 `replaces`（授权换新 ID）、丢掉授权来源的确认键（P7）。
+- **U3**（#363 评审）`u3_a_settlement_past_its_bound_survives_a_power_cut`（`tests/crash.rs`）：超出预留的结算之后断电：`fault::arm_power_loss(W2)` 让写者在下一次（`Batched`）写入的 W2 先把每个日志截回最后一次同步的头部、再中止，
+  于是没同步的写入都没了，断电的近似（`Boot.lazy_sync` 让 `Batched` 记录只随 `Sync` 记录同步）。重启后账本按真实用量计入，不按低于它的上界；把这条结算改回 `Batched` 时它被截掉，I5 报出。
+  这个断电方式目前只在 W2 上有（§6 现状第二部分的限制：W2–W4 只以杀进程测，分不出同步先后）。
+- **U4**（#363 复审）`u4_usage_recorded_after_the_fact_survives_a_power_cut`：同样的断电，在一次 `record()`（事后计量的用量，网关每个计费请求都写）之后：重启后账本含这 700 个 token；
+  把 `record()` 改回 `Batched` 时它被截掉，I5 报出账本少于实际用量。
+- **P3 与 P7 找到的两处**：关闭会话的日志在关闭检查点以前被改，启动只从那个检查点验链而放过，读取时每次都答 503；重签信任签发器遵守 `not_after`。
+  两处都在 #364（`v0.2/T03-12-hardening`）修了：读取时按损坏搁置（§4.9.1），重签检查到期时间（§4.9.3），P3 的卷级测试在那里收紧为每次读取都答 `Corrupt`。
 
 对应验收门：G-C2（崩溃与故障下可恢复、每次变更有审计）、G-D2（会话与审计中无密钥）、G-S1 间接（审计可见工具越权），以及 02 §10 的授权延迟预算。
 
@@ -1334,7 +1374,7 @@ C1 临时文件被清掉、C2 后状态与日志一致，S1 关闭被完成（�
 | T03-9 | 用量账本：预留与结算、恢复、聚合、`model_call`、`exec_started`、`UsageTicket` | T03-4、T01-5 | M1 | 3 人日 |
 | T03-10 | wire DTO 与 golden 测试（8 个端点）；错误映射 | T03-7、T03-5 | M1 | 3 人日 |
 | T03-11 | 审计查询的主体范围（harness 仅自己的会话）、长轮询 | T03-5 | M1 | 1.5 人日 |
-| T03-12 | 崩溃注入套件、属性测试、并发压测；污点向祖先的传播改为一个多日志事务（现为每个会话一个事务，中途崩溃会让较高的祖先缺这条污点，§4.7.2）并测崩溃点；§4.9.2 被写者失败截掉的 batched 放行必须重新判定的故障注入测试。第一部分已做：污点的单一事务与其写失败、被杀两类测试，批量放行重新判定（随之修正写者：审计记录丢失时跟在它后面的会话记录一起截掉），§6 并发三项。第二部分已做：`fault-injection` 特性，§6 的每个崩溃注入点（W1–W4、C1、C2、S1、A1、A2、P1、U1、U2、G1 为子进程 `abort()`，M1–M4 为卷的崩溃点）在重启后检查 I1–I7（§6 现状）；余下属性测试 P1–P7 与冷路径扫盘（§4.7.2） | T03-4 至 T03-9 | M1 | 4 人日 |
+| T03-12 | 崩溃注入套件、属性测试、并发压测；污点向祖先的传播改为一个多日志事务（现为每个会话一个事务，中途崩溃会让较高的祖先缺这条污点，§4.7.2）并测崩溃点；§4.9.2 被写者失败截掉的 batched 放行必须重新判定的故障注入测试。第一部分已做：污点的单一事务与其写失败、被杀两类测试，批量放行重新判定（随之修正写者：审计记录丢失时跟在它后面的会话记录一起截掉），§6 并发三项。第二部分已做：`fault-injection` 特性，§6 的每个崩溃注入点（W1–W4、C1、C2、S1、A1、A2、P1、U1、U2、G1 为子进程 `abort()`，M1–M4 为卷的崩溃点）在重启后检查 I1–I7（§6 现状）。第三部分已做：属性测试 P1–P7 进 CI（§6 现状）；余下冷路径扫盘（§4.7.2） | T03-4 至 T03-9 | M1 | 4 人日 |
 | T03-13 | 基准：在 M0 测量环境跑并写回 §4.12（**已运行并写回**：§4.12 现状，[run 49086965654](https://github.com/oratis/Andromeda/actions/runs/49086965654)，单次运行；常驻内存未达标，见 T03-17；冷路径查找、各组件内存上限、§6 的 tmpfs 与磁盘两种卷及 hdrhistogram 没有量，列为后续） | T03-7、T17 的测量环境 | M1 | 1.5 人日 |
 | T03-14 | 导出（NDJSON、CSV）与 viewer 脱敏 | T03-5 | M2 | 2 人日 |
 | T03-15 | 离线接口（T10 rescue、`state export`）：离线追加、验链、隔离 | T03-5 | M2 | 1.5 人日 |

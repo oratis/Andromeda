@@ -4243,6 +4243,18 @@ impl SessionService {
     pub fn open_sessions(&self) -> BTreeSet<SessionId> {
         self.open().sessions.keys().copied().collect()
     }
+
+    /// Test hook (`fault-injection`): the state an open session has in
+    /// memory, as it is (nothing loaded, nothing written); `None` when it
+    /// is not open or not in memory (evicted, or not used since the
+    /// start). The property tests compare it with the fold of the
+    /// session's log (T03 §6 P1).
+    #[cfg(feature = "fault-injection")]
+    pub async fn state_in_memory(&self, id: SessionId) -> Option<SessionState> {
+        let (slot, _) = self.slot(id)?;
+        let guard = slot.lock().await;
+        guard.as_ref().map(|live| live.state.clone())
+    }
 }
 
 #[cfg(test)]
