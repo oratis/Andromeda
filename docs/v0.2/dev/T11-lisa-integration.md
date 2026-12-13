@@ -122,8 +122,8 @@ desktop_view = false                # §6.1 的 LD 检查结果；T12 据此生�
 - **实装核对**（2026-12-13）：`npm ci --omit=dev --omit=optional --ignore-scripts` 逐个按上游的 integrity 校验并装出 178 个包，node-pty 不在其中，npm 没有改写锁文件；`npm-licenses.py`（#267 的 GPL 原生插件检查）通过。
   许可：MIT 142、BSD-3-Clause 14、Apache-2.0 11（另有 1 个写作 `Apache 2.0`）、ISC 8，BSD-2-Clause、Unlicense 与 `(MIT OR EUPL-1.1+)` 各 1；版本有变或新增的 41 个包是 MIT、Apache-2.0 与 BSD-3-Clause。
 - **升级时**：换 LISA 的 commit 后，从新 commit 的 `package-lock.json` 按同样的规则重新生成（非开发项加 `@oratis/lisa` 一项），不在注册表上重新解析。
-- **还没做，也还没有工作项**：镜像仍从源码构建 LISA、按 LISA 自己的锁文件装依赖，装在 `lisa/<版本>`；而 [`launch.rs`](../../../integrations/lisa/src/launch.rs) 期望 `lisa/node_modules/@oratis/lisa`，也就是把本目录 `npm ci` 到 `/usr/lib/andromeda/lisa` 的结果。
-  Containerfile 改为安装本目录、`lisa-prune.txt` 及其裁剪后的可用性验证，T12 的工作项里都没有（T12-4 是多架构），由协调方指派；T12 §4.2 的现状记着这个缺口。
+- **镜像安装本目录**（协调方 2026-12-13 指派给 Track B，T12 §4.2 的现状）：Containerfile 的 `lisa` 阶段把本目录 `npm ci` 到 `/usr/lib/andromeda/lisa`，LISA 在 [`launch.rs`](../../../integrations/lisa/src/launch.rs) 期望的 `lisa/node_modules/@oratis/lisa`，不再从源码构建。
+  裁剪按 T12 的 [`lisa-prune.txt`](../../../images/linux/lisa-prune.txt)（`packaging/` 与 Web 房间的背景音乐）；G-E1 的“除清单所列路径外与上游 tarball 逐文件一致”由 [`verify-lisa.py`](../../../images/linux/scripts/verify-lisa.py) 证明（本节原先计划的 `verify-lisa-pristine.sh`），它同时核对装出的树等于锁文件。删除后 Web 界面是否正常仍待 T11-1 确认。
 
 #### 4.2.2 服务清单
 
@@ -432,7 +432,7 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 会话：`--session` → `ANDROMEDA_SESSION` → `SESSION_ID`（`POST /v2/sessions`，`client_ref = lisa:<SESSION_ID>`；Web 以外的表面在返回 201 新建时，先写
 `unknown: taint-untracked:<表面>` 的污点再做任何授权；`ANDROMEDA_LISA_SURFACE` 缺失或不认识时按看不全污点来源处理）。第 4a 步按 LISA 会话日志首行的
 `sandboxMode` 拒绝 `bash`，文案码 `danger_full_access_session`。等待批准按 F04 §4.1：期限取 `--wait-seconds` 与事项 `expires_at + 5 s` 中较早者；
-长轮询连不上或被重置视为无变化，按 1、2、5 秒退避；批准后原样重发同一个请求体；第二次仍为 `ask` 时只有原因含 `approval_stale` 才继续等，至多两次。
+长轮询连不上或被重置视为无变化，按 1、2、5 秒退避；批准后原样重发同一个请求体；第二次仍为 `ask` 时只有原因含 `approval_stale` 才继续等，至多两次；只因同会话另一项批准重签了授权而过时的（每条 `approval_stale` 原因的 message 都等于 `andromeda_runtime::sessions::GRANTS_CHANGED`，F04 §10 第 8 条）不计入这两次，另计至多八次（`GRANTS_RESTAGES`）。
 `prompt` 检查 `GET /v2/health` 的 `stopped.active` 与 `GET /v2/sessions/{id}` 的 `budget`、`usage`。第 5 步（Warden 污点导入）与第 8 步（放行后的钩子侧污点）
 随 T11-8；第 6 步的翻译按 §4.6 的表；表里没有的工具按最后一行（`ExternalCall{service:"lisa.<工具名>", operation: Warden 对该名称的类别}`）处理，内核没有授权时即拒绝，仍是失败即拒绝。
 工具名不是合法的 `ItemName` 时本地以 `invalid_tool_name` 拒绝。
@@ -934,7 +934,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
 |---|---|---|---|---|
 | T11-1 | 对接验证：假网关、钩子阻断、MCP 注册、`bwrap` 垫片原型、核对本文“待核实”项 | — | M0 | 3 人日 |
-| T11-2 | `runtime/package.json` 与锁文件、`lisa.lock.toml`、与 T12 的 `lisa-prune.txt` 对齐并验证裁剪后可用。现状见 §4.2.1：锁文件与 CI 核对已有；镜像改装本目录与裁剪还没有工作项 | T12-4 | M1 | 1.5 人日 |
+| T11-2 | `runtime/package.json` 与锁文件、`lisa.lock.toml`、与 T12 的 `lisa-prune.txt` 对齐并验证裁剪后可用。现状见 §4.2.1：锁文件与 CI 核对已有；镜像改装本目录、裁剪与 G-E1 校验已由 Track B 完成（T12 §4.2） | T12-4 | M1 | 1.5 人日 |
 | T11-3 | `lisa` 服务清单、环境注入、预检 P1–P5 | T04-6、T05 | M1 | 3 人日 |
 | T11-4 | LISA_HOME 布局初始化、占位文件、属主与模式 | T04-7 | M1 | 2 人日 |
 | T11-5 | 插件内容：`plugin.json`、两档 `hooks.json`、`.mcp.json` | T11-4 | M1 | 1 人日 |

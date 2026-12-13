@@ -946,7 +946,7 @@ pub trait UsageLedger: Send + Sync {
 
 账本写入失败时（磁盘满）网关拒绝新请求并返回 500 `internal_error`（`details.reason = "ledger_unavailable"`），与 T04 §4.12 “宁可不可用，不可无审计”同一原则。
 
-**T03 的实现（T03-9，见 T03 §4.5 现状）**：`record_model` 对应 `UsageStore::record(charge, at)`，是 async（经存储写者，`Batched` 落盘，内存立即生效且写失败不撤回）；
+**T03 的实现（T03-9，见 T03 §4.5 现状）**：`record_model` 对应 `UsageStore::record(charge, at)`，是 async（经存储写者，`Sync` 落盘（T03 §4.11，#363），内存立即生效且写失败不撤回）；
 `totals(&[LedgerKey])` 同名同义；`query` 的按小时桶（来源类型 × 服务商 × 模型 × 来源）由 `UsageStore::day(d).hours` 提供，折叠后仍保留在 `aggregates.json` 里。
 `TokenDetail` 与 `Outcome` 不进账本，写进 `model.request` 审计事件。A 模式下 T03 另有“先预留、后结算”的路径（`reserve_if` 与 `UsageTicket`），会话预算据此不少计。
 
