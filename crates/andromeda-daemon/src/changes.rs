@@ -937,6 +937,13 @@ impl ChangeService {
                         ChangeState::AwaitingApproval
                     }
                     Requested::Refused { code, message } => {
+                        // The approval details are for the person who
+                        // would approve (T02 §4.5): a request the broker
+                        // refused has none, so they leave the reasons as
+                        // they do for a denied change.
+                        decision.reasons.retain(|r| {
+                            r.code != andromeda_policy::ReasonCode::ToolProgramExposed.as_str()
+                        });
                         decision.reasons.push(Reason {
                             code: code.as_str().to_owned(),
                             message,

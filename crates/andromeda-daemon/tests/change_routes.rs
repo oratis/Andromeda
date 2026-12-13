@@ -1335,6 +1335,45 @@ async fn a_denied_tool_change_records_its_own_code() {
     k.booted.stop("test").await;
 }
 
+/// #386 round 6: a tool change the approval broker refuses to ask about
+/// (here too many approvals waiting: `max_pending_approvals = 1`, one
+/// change already waiting) is rejected with the broker's code as its
+/// result, and its reasons carry no `tool_program_exposed`: there is no
+/// person approving it (T02 §4.5), as for a change T02 denies.
+#[tokio::test]
+async fn a_refused_tool_change_carries_no_approval_detail() {
+    let Some(f) = Fixture::new() else {
+        return;
+    };
+    pin_posture(&f);
+    let mut config = std::fs::read_to_string(&f.config).unwrap();
+    config.push_str("[limits]\nmax_pending_approvals = 1\n");
+    std::fs::write(&f.config, config).unwrap();
+    let booted = f.boot().await.unwrap();
+    let router = booted.control_router();
+    let k = Kernel { f, booted, router };
+    let (status, body) = k
+        .submit(k.operator(), &k.body(None, &[put(SERVICE, WEB)]))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["change"]["state"], "awaiting_approval", "{body}");
+    let ops = [
+        put(
+            "tools/notes/tool.toml",
+            &tool_toml("notes", "command", "./bin/run", true),
+        ),
+        put_program("tools/notes/bin/run"),
+    ];
+    let (status, body) = k.submit(k.operator(), &k.body(None, &ops)).await;
+    assert_eq!(status, 201, "{body}");
+    let change = &body["change"];
+    assert_eq!(change["state"], "rejected", "{body}");
+    assert_eq!(change["decision"]["effect"], "ask");
+    assert_eq!(change["result"]["code"], "too_many_pending", "{body}");
+    assert_eq!(exposed_programs(change), Vec::<String>::new(), "{body}");
+    k.booted.stop("test").await;
+}
+
 /// #386 round 5: changing an exposed tool counts, not only its manifest: a
 /// change that puts anything under `tools/notes/` (its program, a file
 /// beside it) names the program, from the base generation's manifest.
