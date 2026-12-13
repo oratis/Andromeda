@@ -502,9 +502,107 @@ fn reset_place(place: &Place, walk: &mut Walk<'_>) {
     }
 }
 
+/// The names T08's remover parks and moves aside under (`apply/lisa.rs`):
+/// `.andromeda-removing-aside-*` for a directory `lisa` closed to the
+/// kernel account, `.andromeda-removing-*` for one a crash left parked.
+const PARKED: &[u8] = b".andromeda-removing-";
+
+/// What of T08's parked entries could not be removed as root.
+pub(super) struct Parked {
+    /// What stays, with why.
+    pub(super) left: Vec<(PathBuf, String)>,
+}
+
+/// `factory-reset --level lisa`, after T08's `clear_untracked_lisa`: what
+/// that could not remove as the kernel account (`lisa`'s own directories,
+/// closed to it: `memory/`, `soul/`, `sessions/`, `tasks/`) it moved aside
+/// in the directory that held it, which is the kernel account's. Those are
+/// removed here as root by descriptor, as `all` removes: never through a
+/// link, never into another filesystem or a mount point (#373 review). They
+/// can only be in `LISA_HOME` itself or in `dirs` (relative to it: the
+/// kernel account's directories on the way to the tracked paths), so only
+/// those are listed; each is opened from `LISA_HOME`'s descriptor one
+/// component at a time, without following a link.
+pub(super) fn remove_parked(lisa_home: &Path, dirs: &[PathBuf]) -> Parked {
+    let mounts = Mounts::load();
+    let mut removal = Removal::default();
+    let home = match rustix::fs::open(lisa_home, dir_flags(), Mode::empty()) {
+        Ok(home) => home,
+        Err(e) => {
+            removal.leave(lisa_home, format!("cannot be opened: {e}"));
+            return Parked { left: removal.left };
+        }
+    };
+    let mut listed = std::collections::BTreeSet::new();
+    for dir in std::iter::once(Path::new("")).chain(dirs.iter().map(PathBuf::as_path)) {
+        if !listed.insert(dir.to_path_buf()) {
+            continue;
+        }
+        let fd = match open_below(&home, dir) {
+            Ok(Some(fd)) => fd,
+            // Gone: nothing of T08's can be in it.
+            Ok(None) => continue,
+            // Anything else is not taken as absent (#373 re-review).
+            Err(why) => {
+                removal.leave(&lisa_home.join(dir), why);
+                continue;
+            }
+        };
+        let dev = match fstat(&fd) {
+            Ok(st) => dev_of(&st),
+            Err(e) => {
+                removal.leave(&lisa_home.join(dir), format!("cannot be inspected: {e}"));
+                continue;
+            }
+        };
+        let entries = match names(&fd) {
+            Ok(entries) => entries,
+            Err(e) => {
+                removal.leave(&lisa_home.join(dir), format!("cannot be listed: {e}"));
+                continue;
+            }
+        };
+        for name in entries.iter().filter(|n| n.as_bytes().starts_with(PARKED)) {
+            let path = lisa_home.join(dir).join(name);
+            let mut walk = Walk {
+                mounts: &mounts,
+                removal: &mut removal,
+            };
+            remove(&fd, name, &path, dev, &mut walk, 0);
+        }
+    }
+    Parked { left: removal.left }
+}
+
+/// `dir` (relative) below `home`, each component opened from the last
+/// without following a link: `None` when a component does not exist; why,
+/// when it cannot be opened otherwise (a link, not a directory, closed).
+fn open_below(home: &OwnedFd, dir: &Path) -> Result<Option<OwnedFd>, String> {
+    let mut fd = rustix::io::dup(home).map_err(|e| format!("cannot be opened: {e}"))?;
+    for component in dir.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err("not a plain relative path".to_owned());
+        };
+        fd = match openat(&fd, name, dir_flags(), Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Err("not a directory reached without a link".to_owned());
+            }
+            Err(e) => return Err(format!("cannot be opened: {e}")),
+        };
+    }
+    Ok(Some(fd))
+}
+
 /// F07 §3.8's confirmation: `word` typed on the terminal after `prompt`;
 /// without one, `--yes`.
-fn confirmed(output: Output, prompt: RescueMsg, word: &str, yes: bool) -> Result<bool, CliError> {
+pub(super) fn confirmed(
+    output: Output,
+    prompt: RescueMsg,
+    word: &str,
+    yes: bool,
+) -> Result<bool, CliError> {
     if yes {
         return Ok(true);
     }
@@ -533,15 +631,9 @@ pub(super) fn factory_reset(
     invoked: direct::Invoked,
     yes: bool,
 ) -> Result<(), CliError> {
-    if level != Level::All {
-        return Err(failed(
-            output,
-            exit::RUNTIME,
-            RescueMsg::ResetDirectPending {
-                level: level.name().to_owned(),
-            },
-        ));
-    }
+    // `harness` and `lisa` are steps on the capability store
+    // (`store::run`); only `all` comes here.
+    debug_assert_eq!(level, Level::All);
     // Off Linux nothing tells a mount point (a nullfs or bind mount) from a
     // directory, and root would empty a host's files through one.
     #[cfg(not(target_os = "linux"))]
@@ -644,7 +736,6 @@ pub(super) fn factory_reset(
 /// through `POST /v2/generations/rollback {"to": 1}`; `[y/N]` first. The
 /// other levels need andromedad stopped.
 pub(super) fn online(context: &super::Context, level: Level) -> Result<(), CliError> {
-    use crate::client::Method;
     let output = context.output;
     if level != Level::Harness {
         return Err(failed(
@@ -655,41 +746,92 @@ pub(super) fn online(context: &super::Context, level: Level) -> Result<(), CliEr
             },
         ));
     }
-    let yes = context.yes;
-    if !confirmed(output, RescueMsg::ResetHarnessPrompt, "y", yes)? {
+    if !confirmed(output, RescueMsg::ResetHarnessPrompt, "y", context.yes)? {
         return Err(failed(output, exit::RUNTIME, RescueMsg::PermsCancelled));
     }
+    post_rollback(context, 1, RescueMsg::ResetRollbackNotServed, |made| {
+        RescueMsg::ResetHarnessDone { generation: made }
+    })
+}
+
+/// `rescue rollback` online (T10 §4.8): `POST /v2/generations/rollback`
+/// after `[y/N]`, andromedad verifying the generation as for any
+/// activation. `--last-good` and the question read `GET /v2/generations`.
+pub(super) fn online_rollback(
+    context: &super::Context,
+    target: super::store::Target,
+) -> Result<(), CliError> {
+    use crate::client::Method;
+    let output = context.output;
     let client = context.client();
-    let body = json!({"to": 1});
+    let listed = match client.send(Method::Get, "/v2/generations?limit=1", None) {
+        Ok(listed) => listed,
+        Err(error) if error.status() == Some(404) => {
+            return Err(failed(
+                output,
+                exit::NOT_FOUND,
+                RescueMsg::RollbackNotServed,
+            ));
+        }
+        Err(error) => return Err(CliError::from_client(&error, &client, output)),
+    };
+    let to = match target {
+        super::store::Target::To(to) => to.get(),
+        super::store::Target::LastGood => listed["good"]
+            .as_u64()
+            .ok_or_else(|| failed(output, exit::CONFLICT, RescueMsg::NoGood))?,
+    };
+    let prompt = RescueMsg::RollbackOnlinePrompt {
+        current: listed["current"].as_u64(),
+        to,
+    };
+    if !confirmed(output, prompt, "y", context.yes)? {
+        return Err(failed(output, exit::RUNTIME, RescueMsg::PermsCancelled));
+    }
+    post_rollback(context, to, RescueMsg::RollbackNotServed, |made| {
+        RescueMsg::RollbackDone { generation: made }
+    })
+}
+
+/// `POST /v2/generations/rollback {"to": to}`; `done` says what came of
+/// it. A 404 is told apart by its code (#373 review): T08's
+/// `generation_unknown` names a target that does not exist; any other 404
+/// is a daemon without the route (`not_served`). Nothing changed either way.
+fn post_rollback(
+    context: &super::Context,
+    to: u64,
+    not_served: RescueMsg,
+    done: impl FnOnce(Option<u64>) -> RescueMsg,
+) -> Result<(), CliError> {
+    use crate::client::Method;
+    let output = context.output;
+    let client = context.client();
+    let body = json!({"to": to});
+    let not_found = |error: &crate::client::ClientError, not_served: RescueMsg| {
+        let message = if error.code() == Some("generation_unknown") {
+            RescueMsg::GenerationUnknown { generation: to }
+        } else {
+            not_served
+        };
+        failed(output, exit::NOT_FOUND, message)
+    };
     if output.json {
         return match client.send_raw(Method::Post, "/v2/generations/rollback", Some(&body)) {
             Ok(answer) => Output::raw(&answer),
-            Err(error) if error.status() == Some(404) => Err(failed(
-                output,
-                exit::NOT_FOUND,
-                RescueMsg::ResetRollbackNotServed,
-            )),
+            Err(error) if error.status() == Some(404) => Err(not_found(&error, not_served)),
             Err(error) => Err(CliError::from_client(&error, &client, output)),
         };
     }
     let answer = match client.send(Method::Post, "/v2/generations/rollback", Some(&body)) {
         Ok(answer) => answer,
-        Err(error) if error.status() == Some(404) => {
-            return Err(failed(
-                output,
-                exit::NOT_FOUND,
-                RescueMsg::ResetRollbackNotServed,
-            ));
-        }
+        Err(error) if error.status() == Some(404) => return Err(not_found(&error, not_served)),
         Err(error) => return Err(CliError::from_client(&error, &client, output)),
     };
     let made = answer["generation"]
         .as_u64()
         .or_else(|| answer["meta"]["generation"].as_u64())
         .or_else(|| answer["current"].as_u64());
-    output.line(&Msg::Rescue(RescueMsg::ResetHarnessDone {
-        generation: made,
-    }))
+    output.line(&Msg::Rescue(done(made)))
 }
 
 #[cfg(test)]

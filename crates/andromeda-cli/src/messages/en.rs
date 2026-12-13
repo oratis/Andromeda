@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    ApprovalsMsg, BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg,
-    RescueMsg, RescueTarget, Step, Who,
+    ApprovalsMsg, AuditMsg, BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership,
+    Msg, OpsMsg, RescueMsg, RescueTarget, Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -294,6 +294,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::Keys(message) => keys(message),
         Msg::Ops(message) => ops(message),
         Msg::Approvals(message) => approvals(message),
+        Msg::Audit(message) => audit(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
         Msg::Rescue(message) => rescue(message),
@@ -948,6 +949,34 @@ fn approvals(message: &ApprovalsMsg) -> String {
     }
 }
 
+fn audit(message: &AuditMsg) -> String {
+    match message {
+        AuditMsg::NoRecords => "no audit records match".to_owned(),
+        AuditMsg::More {
+            after_seq: Some(seq),
+            ..
+        } => format!(
+            "more records may match; continue with --after-seq {seq}, keeping the same filters"
+        ),
+        AuditMsg::More {
+            before_seq: Some(seq),
+            ..
+        } => format!(
+            "older records may match; continue with --before-seq {seq}, keeping the same filters"
+        ),
+        AuditMsg::More { .. } => "more records may match; narrow with --since and --until, or \
+                                  page oldest first with --after-seq or --reverse"
+            .to_owned(),
+        AuditMsg::ScanLimitHit => {
+            "andromedad stopped at its scan limit; the records shown may not be all that match"
+                .to_owned()
+        }
+        AuditMsg::Reconnecting { seconds } => {
+            format!("andromedad did not answer; trying again in {seconds} s")
+        }
+    }
+}
+
 // One arm per message.
 #[allow(clippy::too_many_lines)]
 fn doctor(message: &DoctorMsg) -> String {
@@ -1469,11 +1498,6 @@ fn rescue(message: &RescueMsg) -> String {
             "Factory reset done: {removed} entries removed, {left} left (listed above; remove \
              them by hand if they belong to the volume)."
         ),
-        RescueMsg::ResetDirectPending { level } => format!(
-            "factory-reset --level {level} in direct mode needs T08's offline generation entry \
-             points, not in this build yet: nothing was changed. With andromedad running, \
-             --level harness works online."
-        ),
         RescueMsg::ResetOnlineOnlyHarness { level } => format!(
             "factory-reset --level {level} works only with andromedad stopped (direct mode): stop \
              it, then run it again."
@@ -1610,6 +1634,111 @@ fn rescue(message: &RescueMsg) -> String {
                                 andromeda-init start it again); on a VM, `systemctl start \
                                 andromedad`."
             .to_owned(),
+        RescueMsg::RollbackPrompt { current, to } => format!(
+            "A new generation will have generation {to}'s content (the current one is {}). No \
+             package step runs and nothing verifies it now or at the next start. Continue? [y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::ResetRoutesPrompt { current } => format!(
+            "A new generation will put models/providers.toml and models/routes.toml back to the \
+             factory's (the current one is {}). Continue? [y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::LisaPrompt { kept } => format!(
+            "Everything under LISA_HOME that no generation tracks will be removed: LISA's memory, \
+             SOUL, sessions and tasks. The {kept} tracked paths stay. Type lisa to continue: "
+        ),
+        RescueMsg::NoGood => {
+            "No generation is marked good (generations/good is missing): name one \
+                               with --to <N>."
+                .to_owned()
+        }
+        RescueMsg::StoreRecoveryPending => {
+            "An earlier apply was interrupted; andromedad finishes it at \
+                                             its next start. Start andromedad once, then run this \
+                                             again. Nothing was changed."
+                .to_owned()
+        }
+        RescueMsg::StoreRefused { code, error } => {
+            format!("The capability store refused this ({code}): {error}")
+        }
+        RescueMsg::DriftAdopted { generation, count } => format!(
+            "Skill files LISA had changed, taken in by generation {generation} and marked \
+             tainted (LISA wrote them): {count}."
+        ),
+        RescueMsg::DriftReverted { count } => {
+            format!("Protected paths LISA had changed, put back: {count}.")
+        }
+        RescueMsg::DriftUnreverted { path, error, more } => format!(
+            "{path} could not be put back ({error}){}: the rollback did not run.",
+            if *more > 0 {
+                format!(", nor {more} more")
+            } else {
+                String::new()
+            }
+        ),
+        RescueMsg::NotRecorded { error } => format!(
+            "Its audit record could not be written ({error}). What was done stays; a new \
+             generation's journal stays too, and andromedad records it at its next start (marked \
+             recovered)."
+        ),
+        RescueMsg::RolledBack { generation, to } => {
+            format!("Generation {generation} is active, with generation {to}'s content.")
+        }
+        RescueMsg::StoreLeaves => {
+            "No package step ran and nothing verified the new generation; the \
+                                    next start does not either. Check it with `andromeda doctor` \
+                                    once andromedad is up."
+                .to_owned()
+        }
+        RescueMsg::RoutesReset { generation } => format!(
+            "Generation {generation} is active: models/providers.toml and models/routes.toml are \
+             the factory's again."
+        ),
+        RescueMsg::RoutesAlready => {
+            "The model routes are already the factory's: nothing to reset.".to_owned()
+        }
+        RescueMsg::RollbackAlready => {
+            "That generation's content is already active: nothing to roll back.".to_owned()
+        }
+        RescueMsg::LisaRemoved { path } => format!("Removed: {path}"),
+        RescueMsg::LisaCleared { count } => {
+            format!("{count} paths removed from LISA_HOME; what generations track stayed.")
+        }
+        RescueMsg::ResetRoutesOnline => "andromedad is running: reset the routes through a change \
+                                          (`andromeda change propose`), or stop andromedad and run \
+                                          `rescue reset-routes` again."
+            .to_owned(),
+        RescueMsg::RollbackOnlinePrompt { current, to } => format!(
+            "A new generation will have generation {to}'s content (the current one is {}); \
+             andromedad verifies it as for any activation. Continue? [y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::RollbackDone { generation } => format!(
+            "Generation {} is active; andromedad verifies it as for any activation.",
+            or_unknown(*generation)
+        ),
+        RescueMsg::GenerationUnknown { generation } => format!(
+            "There is no generation {generation} (never made, or pruned): see `andromeda rescue status` for the current and good ones. Nothing was changed."
+        ),
+        RescueMsg::DriftNotRecorded { error } => format!(
+            "drift.reverted could not be written ({error}): what LISA changed is put back, but the rollback did not run."
+        ),
+        RescueMsg::LisaLeft { path, why } => format!("Not removed: {path} ({why})"),
+        RescueMsg::LisaNotCleared { left } => format!(
+            "{left} of LISA's paths could not be removed (listed above): LISA_HOME is not back to its factory state. Run this again as root, or remove them by hand."
+        ),
+        RescueMsg::SafeModeStays => "Safe mode is still on (kernel/safe-mode): when andromedad starts it holds the service it names again. Once this generation is what you want, clear it with `andromeda rescue clear-safe-mode`."
+            .to_owned(),
+        RescueMsg::RollbackNeedsTarget => {
+            "rescue rollback needs --last-good or --to <N>, N at least 1.".to_owned()
+        }
+        RescueMsg::RollbackNotServed => {
+            "This andromedad does not serve POST /v2/generations/rollback \
+                                          yet: nothing was changed. Stop it and run `rescue \
+                                          rollback` in direct mode."
+                .to_owned()
+        }
         RescueMsg::Online {
             status,
             generation,
