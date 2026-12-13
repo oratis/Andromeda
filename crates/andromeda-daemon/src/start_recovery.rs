@@ -115,7 +115,7 @@ fn store_failure(what: &str, e: &dyn std::fmt::Display) -> StartupFailure {
 
 /// The groups LISA-domain files get are those `andromeda-init` gave the
 /// volume: the kernel's (`kernel/`) and the harness's (`LISA_HOME`).
-fn layout(paths: &Paths) -> Result<ApplyLayout, StartupFailure> {
+pub(crate) fn layout(paths: &Paths) -> Result<ApplyLayout, StartupFailure> {
     let gid = |p: &Path| {
         std::fs::metadata(p)
             .map(|m| m.gid())

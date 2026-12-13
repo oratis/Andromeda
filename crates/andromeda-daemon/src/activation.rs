@@ -71,8 +71,6 @@ pub mod missing {
     pub const UI_PANELS: &str = "interface panels are T13's (T08-16, deferred to v0.3)";
     /// `reload.channels` (T11).
     pub const CHANNELS: &str = "this build runs no channel service (T11 M2 `serve --channels`)";
-    /// `tool.selftest:<name>` (T09, T06).
-    pub const SELFTEST: &str = "running a tool's selftest through the executor (T09)";
     /// `packages.present` without the executor (T08-10).
     pub const PACKAGES: &str = "querying installed packages needs the executor, which is not \
         open here";
@@ -142,6 +140,8 @@ pub struct KernelParts {
     lisa_loop: StdMutex<Loop>,
     /// Step 10's model gateway: `reload.gateway` and `model.route`.
     gateway: Option<Arc<crate::gateway::GatewayPorts>>,
+    /// The kernel's executor, for `tool.selftest` (T08 §4.8).
+    selftests: Option<Arc<dyn crate::selftest::SelftestRunner>>,
     /// `packages.present`'s query; none without the executor (no package
     /// step runs then either).
     present: Option<Arc<dyn PresentProbe>>,
@@ -163,6 +163,7 @@ impl std::fmt::Debug for KernelParts {
             .field("supervisor", &self.supervisor.is_some())
             .field("scheduler", &self.scheduler.is_some())
             .field("gateway", &self.gateway.is_some())
+            .field("selftests", &self.selftests.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -174,6 +175,14 @@ impl KernelParts {
     #[must_use]
     pub fn with_gateway(mut self, gateway: Arc<crate::gateway::GatewayPorts>) -> Self {
         self.gateway = Some(gateway);
+        self
+    }
+
+    /// With the kernel's executor (`Booted.executor`): a changed tool's
+    /// selftest runs there (`tool.selftest`, [`crate::selftest`]).
+    #[must_use]
+    pub fn with_selftests(mut self, runner: Arc<dyn crate::selftest::SelftestRunner>) -> Self {
+        self.selftests = Some(runner);
         self
     }
 
@@ -199,6 +208,7 @@ impl KernelParts {
             scheduler,
             lisa_loop: StdMutex::new(lisa_loop),
             gateway: None,
+            selftests: None,
             present: None,
         }
     }
@@ -565,7 +575,11 @@ impl CheckPorts for KernelPorts<'_> {
                 Some(gateway) => Box::pin(async move { gateway.check_route().await }),
                 None => not_wired(missing::GATEWAY),
             },
-            Check::ToolSelftest(_) => not_wired(missing::SELFTEST),
+            // Through the kernel's executor; without one it fails, saying so.
+            Check::ToolSelftest(name) => Box::pin(async move {
+                crate::selftest::check(self.parts.selftests.as_deref(), &self.parts.paths, &name)
+                    .await
+            }),
             Check::PackagesPresent(added) => match &self.parts.present {
                 Some(present) => Box::pin(async move { present.present(&added).await }),
                 None => not_wired(missing::PACKAGES),
@@ -730,21 +744,27 @@ struct Verified {
 async fn verify(s: &Settle, parts: &dyn Parts, applied: &Applied) -> Verified {
     let store = s.store.clone();
     // It may wait for another holder: off the async threads.
-    let lock = match tokio::task::spawn_blocking(move || store.lock()).await {
-        Ok(Ok(lock)) => lock,
-        Ok(Err(e)) => {
-            return Verified {
-                v: not_verified(nothing(), "verify.lock", e.to_string()),
-                recorded: false,
-            };
-        }
-        Err(e) => {
-            return Verified {
-                v: not_verified(nothing(), "verify.lock", e.to_string()),
-                recorded: false,
-            };
-        }
-    };
+    match tokio::task::spawn_blocking(move || store.lock()).await {
+        Ok(Ok(lock)) => verify_with(s, parts, applied, lock).await,
+        Ok(Err(e)) => Verified {
+            v: not_verified(nothing(), "verify.lock", e.to_string()),
+            recorded: false,
+        },
+        Err(e) => Verified {
+            v: not_verified(nothing(), "verify.lock", e.to_string()),
+            recorded: false,
+        },
+    }
+}
+
+/// [`verify`] with the store's lock already held (`lock`), kept until the
+/// result is recorded.
+async fn verify_with(
+    s: &Settle,
+    parts: &dyn Parts,
+    applied: &Applied,
+    lock: andromeda_harness::store::StoreLock,
+) -> Verified {
     let (store, layout, of) = (s.store.clone(), s.layout.clone(), applied.clone());
     let apt_deferred = s.apt_deferred;
     let read = tokio::task::spawn_blocking(move || facts(&store, &layout, &of, apt_deferred)).await;
@@ -820,10 +840,23 @@ pub async fn settle(
     applied: &Applied,
     now: DateTime<Utc>,
 ) -> Settled {
+    let first = verify(s, parts, applied).await;
+    settle_after(s, parts, applied, first, now).await
+}
+
+/// [`settle`] from its first verification on: recorded or not, then the
+/// acknowledgement, or the rollback and its own verification.
+async fn settle_after(
+    s: &Settle,
+    parts: &dyn Parts,
+    applied: &Applied,
+    first: Verified,
+    now: DateTime<Utc>,
+) -> Settled {
     let Verified {
         v: failed,
         recorded,
-    } = verify(s, parts, applied).await;
+    } = first;
     if failed.result.ok {
         acknowledge_logged(&s.layout, applied).await;
         parts.settled(applied.generation);
@@ -914,6 +947,268 @@ pub async fn settle(
         failed,
         generation: back.generation,
         again,
+    }
+}
+
+/// What a start's verification of the current generation came to
+/// ([`verify_at_start`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtStart {
+    /// A change's generation, settled as [`settle`] settles an activation:
+    /// verified, or rolled back to the generation it replaced (proposer
+    /// `system`), or left current for a person.
+    Change {
+        change: andromeda_core::ChangeId,
+        settled: Settled,
+    },
+    /// A factory update, verified (recorded).
+    FactoryUpdate(Verification),
+    /// A factory update that failed its verification (recorded): not rolled
+    /// back. A rollback uses this image's factory layer (F07 §3), so going
+    /// back to the generation it came from makes the same content again;
+    /// the failed verification is the person's item (T04-12), the kernel
+    /// context naming the generation.
+    FactoryUpdateFailed(Verification),
+}
+
+/// The kinds a start's verification runs the checks of when the generation
+/// does not say which changed (a factory update: any may have): the policy
+/// (`policy.load`), the model files (`model.route`, when a key is stored)
+/// and the tools (their `tool.selftest`).
+const ALL_CHECKED: [andromeda_core::HarnessKind; 5] = [
+    andromeda_core::HarnessKind::PolicyRule,
+    andromeda_core::HarnessKind::HarnessParam,
+    andromeda_core::HarnessKind::ModelProvider,
+    andromeda_core::HarnessKind::ModelRoute,
+    andromeda_core::HarnessKind::Tool,
+];
+
+/// T08 §4.8 step 9 at the start (T04 §4.3 step 8; Track A's T04-12
+/// answer, 2026-12-13), once the kernel serves (steps 13 and 14 ran, so
+/// LISA and the services were just started on this generation): the
+/// current generation, when it needs it
+/// ([`andromeda_harness::store::Meta::needs_start_verify`]), is checked
+/// as an activation would be, with nothing reloaded (every part already
+/// runs this generation). The checks: `policy.load`, `service.ready` for
+/// every service of the generation, `lisa.health`, `tool.selftest` for the
+/// tools that changed from the generation it came from, `model.route` when
+/// the models may have changed and a key is stored.
+///
+/// A change's generation then settles as [`settle`] does: rolled back to
+/// the generation it replaced while it is still current (T08-11's
+/// `rollback_if_current`), audited `generation.rolled_back`. A factory
+/// update is never rolled back ([`AtStart::FactoryUpdateFailed`]).
+/// `None`: nothing to verify, or the store could not be read (logged).
+///
+/// The caller skips this while safe mode holds services: their
+/// `service.ready` would fail for being held, not for the generation.
+pub async fn verify_at_start(
+    s: &Settle,
+    parts: &dyn Parts,
+    paths: &Paths,
+    now: DateTime<Utc>,
+) -> Option<AtStart> {
+    let store = s.store.clone();
+    let paths_owned = paths.clone();
+    let read = tokio::task::spawn_blocking(move || -> Result<Option<_>, String> {
+        let current = store
+            .pointers()
+            .map_err(|e| e.to_string())?
+            .current
+            .ok_or("no current generation")?;
+        let meta = store.meta(current).map_err(|e| e.to_string())?;
+        if !meta.needs_start_verify() {
+            return Ok(None);
+        }
+        let previous = meta
+            .parent
+            .ok_or("a generation past the first has a parent")?;
+        let services: Vec<String> = generation_set(&paths_owned)?
+            .into_iter()
+            .map(|m| m.name.to_string())
+            .collect();
+        Ok(Some((meta, previous, services)))
+    })
+    .await;
+    let (meta, previous, services) = match read {
+        Ok(Ok(Some(found))) => found,
+        Ok(Ok(None)) => return None,
+        Ok(Err(why)) => {
+            tracing::error!(error = %why, "the start's verification could not read the current generation");
+            return None;
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "the start's verification could not read the current generation");
+            return None;
+        }
+    };
+    let kinds = meta
+        .classification
+        .as_ref()
+        .map_or_else(|| ALL_CHECKED.into_iter().collect(), |c| c.kinds.clone());
+    let change = match meta.source {
+        andromeda_harness::store::Source::Change { change } => Some(change),
+        _ => None,
+    };
+    let applied = Applied {
+        // A factory update has no change: its id names no journal.
+        change: change.unwrap_or_default(),
+        generation: meta.generation,
+        previous,
+        view: String::new(),
+        affected: andromeda_harness::apply::Affected {
+            kinds,
+            services_added: services,
+            services_removed: Vec::new(),
+            services_changed: Vec::new(),
+            restart_lisa: true,
+            restart_channels: false,
+        },
+        packages: None,
+        warnings: Vec::new(),
+    };
+    let fresh = Fresh {
+        parts,
+        generation: meta.generation,
+    };
+    // Under the store's lock, held until the result is recorded: still
+    // current and still unverified (#395 review), so a concurrent
+    // activation never gets this start's result on its generation.
+    let generation = meta.generation;
+    let lock = still_unverified(s, generation).await?;
+    tracing::info!(%generation, "verifying the current generation at the start");
+    let first = verify_with(s, &fresh, &applied, lock).await;
+    if let Some(change) = change {
+        let settled = settle_after(s, &fresh, &applied, first, now).await;
+        return Some(AtStart::Change { change, settled });
+    }
+    let Verified { v, .. } = first;
+    parts.settled(meta.generation);
+    if v.result.ok {
+        return Some(AtStart::FactoryUpdate(v));
+    }
+    tracing::error!(
+        generation = %meta.generation,
+        failures = ?v.failures,
+        "the factory update failed its verification: it stays current, for a person (a rollback would make the same content)"
+    );
+    Some(AtStart::FactoryUpdateFailed(v))
+}
+
+/// The store's lock, when `generation` is still current and still needs
+/// the start's verification once it is held; `None` otherwise (another
+/// activation came first, or the store cannot be read: logged).
+async fn still_unverified(
+    s: &Settle,
+    generation: GenerationId,
+) -> Option<andromeda_harness::store::StoreLock> {
+    let store = s.store.clone();
+    let locked = tokio::task::spawn_blocking(move || -> Result<Option<_>, String> {
+        let lock = store.lock().map_err(|e| e.to_string())?;
+        let current = store.pointers().map_err(|e| e.to_string())?.current;
+        let still = current == Some(generation)
+            && store
+                .meta(generation)
+                .map_err(|e| e.to_string())?
+                .needs_start_verify();
+        Ok(still.then_some(lock))
+    })
+    .await;
+    match locked {
+        Ok(Ok(Some(lock))) => Some(lock),
+        Ok(Ok(None)) => {
+            tracing::info!(%generation, "another activation came first: nothing to verify at the start");
+            None
+        }
+        Ok(Err(why)) => {
+            tracing::error!(error = %why, "the start's verification could not lock the store");
+            None
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "the start's verification could not lock the store");
+            None
+        }
+    }
+}
+
+/// [`Parts`] for a start's verification: the generation every part was
+/// just started on reloads nothing; any other (a rollback's, made after a
+/// failure) reloads as usual.
+struct Fresh<'a> {
+    parts: &'a dyn Parts,
+    generation: GenerationId,
+}
+
+impl Parts for Fresh<'_> {
+    fn ports(&self, generation: GenerationId) -> Box<dyn Ports + '_> {
+        let ports = self.parts.ports(generation);
+        if generation == self.generation {
+            Box::new(Started(ports))
+        } else {
+            ports
+        }
+    }
+
+    fn settled(&self, generation: GenerationId) {
+        self.parts.settled(generation);
+    }
+}
+
+/// Ports whose reloads are done already: the part runs this generation.
+struct Started<'a>(Box<dyn Ports + 'a>);
+
+fn done<T: Send + 'static>(value: T) -> PortFuture<'static, Result<T, String>> {
+    Box::pin(async move { Ok(value) })
+}
+
+impl ReloadPorts for Started<'_> {
+    /// The real reload: it compiles the generation's rules with the
+    /// built-in ones again (what step 9 did) and puts them in force, which
+    /// is what `policy.load` checks (#395 review blocker: answered here, the
+    /// check found nothing reloaded and failed every start).
+    fn policy(&self) -> PortFuture<'_, Result<PolicyReloaded, String>> {
+        self.0.policy()
+    }
+    fn gateway(&self) -> PortFuture<'_, Result<GatewayReloaded, String>> {
+        done(GatewayReloaded {
+            lisa_args_changed: false,
+        })
+    }
+    fn stop_service(&self, _: String) -> PortFuture<'_, Result<(), String>> {
+        done(())
+    }
+    fn restart_service(&self, _: String) -> PortFuture<'_, Result<(), String>> {
+        done(())
+    }
+    fn start_service(&self, _: String) -> PortFuture<'_, Result<(), String>> {
+        done(())
+    }
+    fn schedules(&self) -> PortFuture<'_, Result<(), String>> {
+        done(())
+    }
+    fn tools(&self) -> PortFuture<'_, Result<(), String>> {
+        done(())
+    }
+    fn ui_panels(&self) -> PortFuture<'_, Result<(), String>> {
+        done(())
+    }
+    fn restart_channels(&self) -> PortFuture<'_, Result<(), String>> {
+        done(())
+    }
+    fn restart_lisa(&self) -> PortFuture<'_, Result<(), String>> {
+        done(())
+    }
+}
+
+impl CheckPorts for Started<'_> {
+    fn route_key_stored(&self) -> bool {
+        self.0.route_key_stored()
+    }
+    fn run(&self, check: Check, limit: Duration) -> PortFuture<'_, Result<(), String>> {
+        self.0.run(check, limit)
+    }
+    fn not_run(&self) -> Vec<(String, String)> {
+        self.0.not_run()
     }
 }
 

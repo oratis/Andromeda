@@ -217,7 +217,7 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 | 5 | 被策略拒绝或需要先获批准：403 `ring0_immutable`、422 `approval_required`、`posture_violation`、等待的批准被拒绝或过期 |
 | 6 | 冲突：409 的各个码 |
 | 7 | 不存在：404 |
-| 8 | 检查未通过：`doctor` 有失败项、`audit verify` 链损坏、`keys test` 探测失败 |
+| 8 | 检查未通过：`doctor` 有失败项、`audit verify` 链损坏、`keys test` 探测失败、`rescue reset-routes` 在线应用的新代际没有通过验证（已回滚，或没能回滚、需要人处理） |
 | 9 | 系统处于紧急停止，或预算用尽（429） |
 | — | `exec` 透传子进程退出码；自身的失败用 125（连接或内部）、126（被拒绝）、127（程序不存在）、128+n（被信号 n 终止） |
 
@@ -976,7 +976,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 |---|---|---|---|
 | `rescue status [--json]` | 读 `VERSION`、`generations/{current,good}`、`kernel/stopped` 与 `kernel/stopped.resuming`（任一存在即为紧急停止）、安全模式标记、`kernel/` 权限、磁盘余量、日志尾部、最后 20 条审计；运行 `andromedad --check` | 读各 GET 端点 | 否 |
 | `rescue rollback (--last-good \| --to <N>)` | T08 离线回滚：生成来源为 `rollback` 的新代际、物化、对齐 LISA 域、切换指针。**不跑验证，不动软件包**，留待下次启动 | `POST /v2/generations/rollback` | 是 |
-| `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更并应用（**待实现**，负责 Track C，T10-17 后续：目前在线时拒绝、退出 6，见第三部分现状） | 是 |
+| `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更，T02 允许时应用，由守护进程验证（T02 要求批准时暂时撤回变更、指向直接模式；发布事项 35 让 `approvals approve` 能批准变更后，改为留着待批准、打印 `andromeda approvals approve <id>` 与 `andromeda change apply <id>`、退出 6）；与直接模式不同，两处覆盖条目留着、等于今天的出厂内容（见第三部分现状） | 是 |
 | `rescue fix-perms [--dry-run]` | 按 [00 §3.3](./00-conventions.md) 的表逐项比对 `kernel/` 的属主与权限，先列出将要做的修改，确认后执行（现状见下） | 不适用（守护进程在跑说明权限没问题） | 是 |
 | `rescue audit-verify` | 直接读 `kernel/audit/` 校验（F06 §3.5） | 等同 `audit verify` | 否 |
 | `rescue clear-stop` | 删除 `kernel/stopped` 与 `kernel/stopped.resuming`（两者都在或只剩一个都删；中途断开时重跑即可） | `POST /v2/resume` | 是 |
@@ -1149,12 +1149,39 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
     生成新代际的步骤最后说明没有跑软件包步骤、也没有验证，下次启动同样不验证（T08 §4.10 尚未覆盖的一项），起来后用 `andromeda doctor` 检查；`kernel/safe-mode` 还在时另说一句：安全模式仍开着，确认后用 `rescue clear-safe-mode` 清除（回滚不结束安全模式，F07 §3.3）。
 - **在线模式**：`rollback` 先 `GET /v2/generations?limit=1` 取 `current` 与 `good`（`--last-good` 用后者），`[y/N]` 后 `POST /v2/generations/rollback {"to": N}`，由守护进程照常验证；
   404 按错误码区分：`generation_unknown` 说没有这个代际，其余说守护进程还没有这条路由，都什么都不改、退出 7。
-  `reset-routes` 在线时**目前**拒绝（退出 6）：应提交等价的变更（`andromeda change propose`），或停掉守护进程再做；在线提交并应用、经 `model.route` 验证（F07 §3.4、F07-A7）是待实现项，负责 Track C。
+  `reset-routes`（[`cmd/rescue/routes.rs`](../../../crates/andromeda-cli/src/cmd/rescue/routes.rs)，协调方 2026-12-13 定的做法 A）：提交 operator 的等价变更，经 `/v2/changes` 应用，不改内核。
+  - 先 `GET /v2/generations?limit=1` 取 `current`，再以 root 比较**这一代**的视图（`harness` 链接的目标，名字 `{:06}` 或 `{:06}.k` 必须是 `current` 的；不是时说有代际正在激活、什么都不提交、退出 6）与出厂层的 `models/providers.toml`、`models/routes.toml`。
+    视图是内核账户的目录，root 只经描述符读：`harness.d`、视图与 `models/` 都不跟随链接地打开（链接目标必须直接在 `harness.d` 里），每个文件只读普通文件（`O_NONBLOCK`，植入的 FIFO 卡不住）、至多 1 MiB；碰到链接、FIFO、目录或过大的文件就拒绝、退出 1，不经它读。两个文件出自同一个视图（视图生成后不再改动）。
+  - 不同或缺的文件 `put` 出厂层的字节（权限位按 `rollback_to` 的规整：有执行位为 `0755`，否则 `0644`），出厂层没有的 `delete`，已相等的不列；两个都相等时说“已经是出厂的”、退出 0，**什么都不提交**。密钥不动。
+  - `[y/N]`（或 `--yes`，提示里列出文件与当前代际）后 `POST /v2/changes`（`base_generation` 为上面的 `current`：之后又有代际生效时，应用的比较并交换以 `generation_conflict` 拒绝，不会按别的内容重置）。
+  - T02 的决定看 201 应答里变更的 `state`（`changes.rs` 的 `submit`）：
+    - `approved`：接着应用；
+    - `awaiting_approval`（主体分离降级，或放宽了什么）：批准走 §4.6.3 的流程（协调方 2026-12-13），而那个流程**还不在本 CLI 批准变更**（变更的摘要含守护进程的分类，CLI 核对不了，见 `approvals approve`；在 CLI 批准变更是后续工作）。
+      在 console 批准它什么都不会应用（没有自动应用，也还没有 `change apply`），重跑又会提交一个新变更，所以暂时 `POST /v2/changes/{id}/withdraw` 撤回它（协调方 2026-12-13 定为过渡做法；发布事项 35 落地后改为留着待批准，打印 `andromeda approvals approve <id>`、再 `andromeda change apply <id>`，退出 6，不等待也不轮询）；
+      说出变更 id、T02 的原因码与是否撤回（没能撤回时说它在等待批准、但批准它什么都不应用），并指向直接模式：停掉 andromedad，再 `sudo andromeda rescue reset-routes`；什么都不应用、退出 5（§4.4 第 5 行）。`--yes` 不批准任何东西；
+    - `rejected`：`decision.effect` 为 `deny` 或原因码是策略码（`failure.rs`）时退出 5；否则（`decision` 为空，如校验失败）退出 1，与 422 `invalid_change` 相同；原因码取 `decision.reasons`，没有时取 `result.code`；不应用；
+    - 其他状态说结果不知道、点名变更、退出 1。
+    应答缺 `current`、`id` 或 `digest` 时说出缺了哪项（有变更 id 时点名它）、退出 1。
+  - 然后（变更已是 `approved`，不会再回到待批准）`POST /v2/changes/{id}/apply {"expected_digest"}`（时限 15 分钟：激活、重载与验证，`model.route` 在内，F07-A7）。结果按 ADR 0007 照实说：
+    - 200 `applied`：给出新代际，退出 0；`result.verified` 为 `false`（验证失败且没能回滚，`verification_unrecovered`）时说“已应用但验证失败，当前代际需要人来处理”，并给出 `andromeda doctor` 与回到最近良好代际的 `sudo andromeda rescue rollback --last-good`，退出 8；
+    - 422 `invalid_change` 且 `details.reason` 为 `verification_failed`：验证失败、已回滚，路由保持原样，退出 8；
+    - 409 `generation_conflict`：等待期间别的代际生效、没有应用，退出 6；
+    - 没有应答（连接断开、超时）：说变更已提交但结果不知道、点名变更、退出 1；守护进程的其他拒绝照它的说明转述。
+    `--json` 在 stdout 输出 `{"proposed": …, "applied": …}` 一个对象，退出码与上面相同（错误另以 JSON 行写到 stderr）。
+    成功时说明**这两个文件留着覆盖**：
+    变更只能 `put`/`delete`，覆盖条目等于今天的出厂内容；之后镜像更新若改了它们，仍保留这份内容（T08-14：覆盖优先，记作冲突项）；停掉守护进程后运行 `rescue reset-routes`（T08 的 `reset_routes`）则去掉覆盖。
+  - 404 说守护进程还没有 `/v2/changes`、退出 7；#378 之前应用返回 503 `apply_unavailable`，照守护进程的说明转述。
+  - **后续（v0.2.0 之后）**：变更 API 有了去掉覆盖条目的 `revert` 操作（T08）后，在线也去掉条目，与直接模式一致（协调方的做法 B）。
 - **测试**（`tests/rescue.rs`，在真实的能力存储上：出厂层、按 T11 预检布置的 `LISA_HOME`、第 1 代，再经 T08 的提议与生效得到第 2、3 代）：
   `rollback_activates_an_earlier_generation_recorded_first`（先 `rescue.invoked` 后 `generation.rolled_back`；第 4 代的视图等于第 1 代；日志已确认；链仍通过；再跑一次没有可回滚的）、
   `rollback_last_good_and_its_refusals`（没有 `good` 时退出 6、不写审计；缺目标、`--to 0`、两者同给都是用法错误；`--last-good` 回到第 2 代的内容）、
   `an_unrecorded_activation_leaves_its_journal`（审计日志对内核账户关闭时新代际生效、日志留着、退出 1，`rescue.invoked` 进了 `rescue.log`）、
-  `reset_routes_puts_the_factory_routes_back`（模型文件回到出厂层，其余保留；`generation.activated`；再跑没有可重置的；在线退出 6）、
+  `reset_routes_puts_the_factory_routes_back`（模型文件回到出厂层，其余保留；`generation.activated`；再跑没有可重置的；在线读同一视图、什么都不提交）、
+  `reset_routes_online_submits_and_applies`（只 `put` 不同的那个文件，内容是出厂层的字节；T02 允许时不经批准直接应用，应用带 `expected_digest`；输出新代际与覆盖留着的说明；把提交的操作交给存储本身在孪生卷上提议并生效，模型文件与出厂层逐字节相同、其余与密钥不变）、
+  `reset_routes_online_withdraws_a_change_that_needs_an_approval`（`awaiting_approval` 时撤回变更、点名变更与原因码并指向直接模式、退出 5，`--yes` 下也不发 `decide`、不应用；撤回被拒时说批准它什么都不应用）、
+  `reset_routes_online_says_what_became_of_the_change`（都用守护进程真实的应答形状：`verified: false` 退出 8，`--json` 也是 8、stdout 一个对象；422 `verification_failed` 说已回滚、退出 8；409 `generation_conflict` 退出 6；连接断开说结果不知道并点名变更）、
+  `reset_routes_online_refusals_and_nothing_to_do`（201 `rejected` 不应用，校验失败退出 1，`deny` 或策略码退出 5；缺 `current` 什么都不提交；已等于出厂层时不提交）、
+  `reset_routes_online_reads_only_the_current_generations_view`（`harness` 链接是另一代的视图时退出 6、什么都不提交）；单元测试 `resets_make_the_files_the_factorys`、`view_name_is_the_current_generations`（别的代际、`harness.d` 之外、不直接在里面的目标都拒绝）、`view_files_trust_nothing_they_meet`（链接的文件、`models/` 或视图本身，FIFO 不阻塞，目录，超过 1 MiB，都拒绝；去掉 `O_NOFOLLOW` 时它失败）、`base64_is_rfc_4648`、
   `factory_reset_harness_and_lisa_in_direct_mode`（无终端无 `--yes` 拒绝；`lisa` 删掉未跟踪的 `memory/`、保留受跟踪的技能，`--keep-workspace` 提示后忽略；`harness` 回到第 1 代）、
   `a_rollback_over_drifted_skill_text_takes_it_in_first`（`drift.adopted` 的代际标记有污点，然后回滚）、
   `a_rollback_over_changed_protected_content_puts_it_back_first`（`drift.reverted`，LISA 改的 `mcp.json` 不会留下）、
@@ -1165,6 +1192,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   `as_root_factory_reset_lisa_removes_lisas_own_directories`（属另一个 uid、`0700` 的 `memory/`、`soul/` 删掉，不留任何 `.andromeda-removing-*`，重跑删除 0 项）与
   `as_root_the_harness_group_must_be_the_kernel_accounts`（`LISA_HOME` 属内核账户不在的组 100 时，什么都不做就拒绝，连 `rescue.invoked` 也不写）。
   以 root 运行时（`run-root-tests-docker.sh`）状态卷属 `nobody`，同样的测试走真正的降权与补充组。
+  在线 `reset-routes` 经守护进程真正应用的端到端（`model.route` 验证通过、密钥不变，F07-A7）随 #378 的应用端到端补上。
 
 ### 4.9 消息目录
 

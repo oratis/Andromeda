@@ -1504,8 +1504,61 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::LisaCleared { count } => {
             format!("已从 LISA_HOME 删除 {count} 个路径；受代际跟踪的保留。")
         }
-        RescueMsg::ResetRoutesOnline => {
-            "andromedad 在运行：经变更重置路由（`andromeda change propose`），或停掉 andromedad 后再运行 `rescue reset-routes`。".to_owned()
+        RescueMsg::RoutesOnlinePrompt { current, files } => format!(
+            "andromedad 在运行：将经一次变更在新代际里把 {files} 换成出厂的内容（当前是 {}），并像对待任何一次生效那样验证；andromedad 要求批准时撤回变更，什么都不应用。继续？[y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::RoutesOnlineRefused { change, reasons } => {
+            format!("andromedad 拒绝了变更 {change}（{reasons}）：模型路由没有改动。")
+        }
+        RescueMsg::RoutesOnlineApplied { generation, change } => format!(
+            "代际 {} 已激活（变更 {change}）：模型路由回到出厂的内容，代际通过了验证。",
+            or_unknown(*generation)
+        ),
+        RescueMsg::RoutesOnlineRolledBack { change, reason } => {
+            format!("变更 {change} 已回滚：新代际没有通过验证（{reason}）。模型路由保持原样。")
+        }
+        RescueMsg::RoutesOnlineSuperseded { change } => {
+            format!("变更 {change} 等待期间有别的代际生效：它没有被应用。请再运行一次。")
+        }
+        RescueMsg::RoutesOnlineUnknown { change, why } => format!(
+            "变更 {change} 已提交，但结果不知道（{why}）：`andromeda rescue status` 显示当前代际。"
+        ),
+        RescueMsg::RoutesOnlineUnverified {
+            generation,
+            change,
+            code,
+        } => format!(
+            "代际 {}（变更 {change}）已应用，但没有通过验证，也没能回滚（{code}）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。",
+            or_unknown(*generation)
+        ),
+        RescueMsg::RoutesOnlineNeedsApproval {
+            change,
+            reasons,
+            withdrawn,
+        } => {
+            let state = if *withdrawn {
+                "已撤回它"
+            } else {
+                "没能撤回，它在等待批准，但批准它什么都不会应用"
+            };
+            format!(
+                "andromedad 要求批准变更 {change}（{reasons}），这个 CLI 还不能批准变更（它无法核对变更的摘要）：{state}。什么都没有应用。要重置路由，请先停掉 andromedad（重启容器，或 `systemctl stop andromedad`），再运行 `sudo andromeda rescue reset-routes`。"
+            )
+        }
+        RescueMsg::RoutesOnlineUnclear { field, change } => match change {
+            Some(change) => format!(
+                "andromedad 关于变更 {change} 的应答里没有 {field}：什么都没有应用；`andromeda rescue status` 显示当前代际。"
+            ),
+            None => format!("andromedad 的应答里没有 {field}：什么都没有提交。"),
+        },
+        RescueMsg::RoutesOnlineMoved { view, current } => format!(
+            "生效中的视图是代际 {}，andromedad 的当前代际是 {current}：有代际正在激活。什么都没有提交；请再运行一次。",
+            or_unknown(*view)
+        ),
+        RescueMsg::RoutesPinned => "在线完成：这两个文件保留着等于今天出厂内容的覆盖，所以之后镜像更新若改了它们，仍保留这份内容（记作出厂更新的冲突项）。停掉 andromedad 后运行 `andromeda rescue reset-routes` 则会去掉覆盖。".to_owned(),
+        RescueMsg::ChangesNotServed => {
+            "这个 andromedad 还不提供 /v2/changes：什么都没有改动。".to_owned()
         }
         RescueMsg::RollbackOnlinePrompt { current, to } => format!(
             "将生成一个新代际，内容等于代际 {to}（当前是 {}）；andromedad 像对待任何一次生效那样验证它。继续？[y/N] ",
