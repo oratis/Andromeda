@@ -87,7 +87,10 @@ Four differences go the other way. The first three are on purpose:
   (`["files", "/work", "read"]` for a `files` resource). Eleven types do:
   `Action`, `CapabilitySignature`, `ChangeClassification`, `EnvPolicy`,
   `ExecLimits`, `Grant`, `GrantSource`, `HostPattern`, `Resource`,
-  `SandboxFeature` and `SessionOrigin`, wherever they are nested. The values
+  `SandboxFeature` and `SessionOrigin`, decoded on their own or nested. Two
+  nested fields read through `encoding::object` and refuse an array there:
+  `ExecLimits` inside `Action::Execute` and `ExecConstraints`, and
+  `CapabilitySignature` as `Envelope.signature`. The values
   pass the same checks either way, and digests are taken over what Rust
   writes back (an object), so the array form decides nothing differently. It
   is a known leniency, not a contract: a client must send objects. The test
