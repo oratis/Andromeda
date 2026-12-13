@@ -867,7 +867,7 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 | `exec-*`，`allowlist` | 执行开始时信封里 `Resource::Network` 授权的快照（T02 §4.11） |
 | `exec-*`，`full` | 任意主机 |
 | `harness-*` | T02 `harness_egress_hosts`：当前代际 harness 清单声明的主机（T08 V9，含 T11 的通道主机），加上该姿态下没有模板对 `@egress` 要求确认时的当前代际 `[[egress]]`（个人姿态不加，T02 §9 第 14 条）∪ 存活 harness 信封里来源为 `Approval` 的 `Network` 授权；随代际与信封变化刷新 |
-| `svc-*` | 当前代际 `[[egress]]` |
+| `svc-*` | 当前代际 `[[egress]]`（v0.2.0 不签发，见下） |
 | `apt-*` | apt 通道的一次运行（§4.4.3）：T02 `os_packages` 的主机与端口（`EgressGrant::HostsOnPorts`，端口由代理检查） |
 
 - **检查顺序**：主机按 T02 `hosts.rs` 归一化 → `deny_host`（Ring 0 + Ring 1）→ 授权匹配（精确 / 后缀；代理请求的端口总是显式的：`CONNECT` 自带，绝对 URI 缺省 80）→ 在 `andromedad` 内解析 DNS → 每个解析结果再对 `deny_host` 判一次（T02 的 `denied_address`）→ 任一解析结果不是公网单播地址（与 T05 的 `is_public_unicast` 同一判断：回环、链路本地、RFC 1918、ULA、组播、`0.0.0.0/8`、文档与基准网段、保留网段，以及 NAT64、6to4、SIIT、Teredo 等内嵌 IPv4 的形式）即拒绝，授权条目本身就是该 IP 字面量时除外；云元数据地址（T05 的 `METADATA_ADDRESSES`）连这个例外也没有 → 只连接已检查过的地址（防 DNS 重绑定）。拒绝时返回 `403`，响应体 `{"error":"forbidden","message":"…","details":{"host":"…","rule":"…"}}`。
@@ -1313,7 +1313,10 @@ POST /v2/exec/{id}/resize   {"rows":50,"cols":132}         → ExecService::resi
 - **紧急停止**：停止钩子的 `kill_all{tool}` 经 `ExecService::kill_all`。它先把在跑的执行标成 `stopped` 再请助手杀，所以记录是 `stopped` 而不是 `signaled`（§4.12.8，#349 复审）。
 - **还没有的**：
   - **出网代理已接上（出网接线第一部分，协调方 2026-12-13）**：`andromedad` 把第 10 步监听口后面那个代理的凭据表交给执行器（`executor::Parts::egress`，`ExecService::egress` 可读），`allowlist` 与 `full` 的执行拿到指向 `127.0.0.1:7780` 的 `exec-*` 凭据。`EgressGrant::Live` 由 `RulesEgress` 按当时的规则判定：operator 与内核自己的执行（软件包安装、自检）以及 `svc-*` 只放行当前代际 `[[egress]]` 里不需确认的条目（T02 `generation_egress_hosts`），`deny_host` 与禁止网段照样在前。姿态随之知道代理在跑（`posture::Inputs::egress_proxy_running`）：没有包过滤时 `egress_control` 是 `cooperative` 而不是 `none`，T02 不再把 `allowlist` 的执行当作无约束而拒绝。测试在 `tests/gateway.rs`。
-  - 还没有的（第二、三部分）：`svc-*` 与 `harness-*` 在派生服务与 LISA 时签发、退出时作废（经监督器）；`harness-*` 的 `Live`（当前代际清单声明的主机，加上存活 harness 信封里批准的 `Network` 授权）在那之前答 `live_grant_pending`；代际工具的执行按清单的 `requires.network` 拿主机快照、执行封存的程序（`tool_by_program`，等 #386）；`Budget.egress_bytes` 的字节上限（`set_byte_limit`）还没按会话设置；
+  - **LISA 的 `harness-*`**（出网接线第二部分；协调方 2026-12-13，T11 §9 #13 选 a）：第 13 步每次拉起 `lisa` 都由 `KernelRequests` 为这次派生签发一个 `harness-*` 凭据（`EgressGrant::Live`），以 `HTTPS_PROXY` 与 `HTTP_PROXY` 放进它的环境（只有大写形式，`ALL_PROXY` 不设），`NO_PROXY` 覆盖回环，所以模型请求直连网关。下一次启动先作废上一个；这次尝试一结束（退出、崩溃、停止、拉起失败，都经 `Service::after` 调 `ended`）就作废。凭据表只在内存里、第 10 步新建，`andromedad` 重启后不会留下任何凭据。固定版本的 LISA 不理会 `NO_PROXY`，把模型请求以绝对 URI 发给 7780：监听器把发往它自己源的绝对 URI 还原成普通的网关请求（丢掉 `Proxy-Authorization`，照常校验网关令牌，从不转发，#403）；对回环的 `CONNECT` 与发往其他回环目的地的绝对 URI 一律 403。所以本 PR 要与 #403 一起或在它之后合并。执行的环境只由请求本身构造、不继承调用方，请求里点名任何 `*_PROXY` 变量都被拒，所以 LISA 的变量到不了 `exec-*` 的子进程。
+    - **`Live` 列表**（`RulesEgress::with_harness`、`HarnessEgress`）：T02 `harness_egress_hosts`，取当前代际清单声明的主机（T08 V9 `generation_hosts`，每个代际读一次）与姿态，加上存活 harness 信封里来源为 `Approval` 的 `Network` 授权（T03 `SessionService::approved_network(now)`，#401，按端口）。代际的主机读不了时拒绝（`harness_hosts_unknown`，失败即关闭）。#401 合并之前批准的授权这一半是空的（`NoApproved`）。
+  - **`svc-*` 不签发（v0.3 的缺口，协调方 2026-12-13）**：代际里的服务在 v0.2.0 没有网络（`NetworkNeed::None`，T04）。`svc-*` 只有在服务能连到代理时才有用，也就是 `allowlist`；而没有包过滤时（任何缺 `CAP_NET_ADMIN` 的容器）那只是协作式的，服务可以不理 `HTTPS_PROXY` 直接连任何地方，比现在的完全没有网络更宽。`RulesEgress` 对 `svc-*` 的 `Live` 规则（当前代际 `[[egress]]`）已经备好、没有用上；`tests/gateway.rs` 断言服务的派生不带任何出网凭据。
+  - 还没有的：代际工具的执行按清单的 `requires.network` 拿主机快照、执行封存的程序（`tool_by_program`，等 #386）；`Budget.egress_bytes` 的字节上限（`set_byte_limit`）还没按会话设置；
   - 部署配置的 `[executor]` 段（§5）还不解析，用它的缺省值；
   - 落盘文件的组取 `LISA_HOME` 的组，没有时只属内核；
   - 新个人挂载时只杀各执行的进程组：在没有 cgroup 委派的主机上，`setsid` 脱离了进程组的后代能活下来（助手在执行退出时按 cgroup 清理剩余进程，没有 cgroup 就清不到）。规范原来的 `kill_all{tool}` 按账户扫进程，能杀到它们，但会连带结束 `tool` 的服务。待定：没有 cgroup 委派时补一次 `kill_all{tool, block_new: false}`，监督器再按新的 `hidden_paths` 重启服务（#349 复审）。
