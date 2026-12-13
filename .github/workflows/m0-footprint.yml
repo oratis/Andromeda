@@ -41,18 +41,20 @@ jobs:
             --sampler "$PWD/target/release/andromeda-testtools" \
             --report - > "$PWD/measure-${{ matrix.arch }}.json"
       # The kernel as it ships (T04, 02 §10): the cli image, andromeda-init
-      # starting the helper, andromedad on /etc/andromeda/andromedad.toml
-      # and LISA, idle on fresh volumes, against [idle.cli].
+      # starting the helper, andromedad on the image's deployment file and
+      # LISA, idle on fresh volumes, against [idle.cli]. The report is also
+      # printed, so a failure says why in the log.
       - name: Build the cli image
         if: github.event_name == 'pull_request' || inputs.include_control_plane
         run: images/linux/build.sh --target cli --arch ${{ matrix.arch }}
       - name: Measure the cli image idle
         if: github.event_name == 'pull_request' || inputs.include_control_plane
         run: |
+          set -o pipefail
           sudo python3 tests/footprint/measure-daemon.py \
             --image andromeda:cli-${{ matrix.arch }} \
             --sampler "$PWD/target/release/andromeda-testtools" \
-            --commit "$GITHUB_SHA" > "cli-${{ matrix.arch }}.json"
+            --commit "$GITHUB_SHA" | tee "cli-${{ matrix.arch }}.json"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

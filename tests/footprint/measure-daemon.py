@@ -111,6 +111,12 @@ def measure(args, report):
         report["exceeded_targets"] = exceeded_budgets(report["idle"], idle)
         if report["exceeded_targets"] and budgets["calibrated"]:
             raise RuntimeError("idle budgets exceeded: " + ", ".join(report["exceeded_targets"]))
+    except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError):
+        # What the container said, for the report (the run fails anyway).
+        logs = subprocess.run(["docker", "logs", "--tail", "60", name], capture_output=True,
+                              text=True, timeout=30)
+        report["container_log_tail"] = (logs.stdout + logs.stderr)[-6000:]
+        raise
     finally:
         subprocess.run(["docker", "rm", "-fv", name], capture_output=True, timeout=60)
         subprocess.run(["docker", "volume", "rm", "-f", *volumes], capture_output=True, timeout=30)
