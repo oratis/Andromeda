@@ -392,13 +392,37 @@ async fn the_shutdown_stops_in_reverse_start_order() {
     })
     .await;
     let started = std::time::Instant::now();
-    r.sup.shutdown().await;
+    assert!(r.sup.shutdown(Duration::from_secs(30)).await);
     assert!(
         started.elapsed() >= Duration::from_secs(2),
         "one grace each, in turn"
     );
     let at = |name: &str| state(&r, name).last_exit.unwrap().at;
     assert!(at("b") < at("a"), "b first: {} {}", at("b"), at("a"));
+}
+
+/// The shutdown keeps to its limit (#320 re-review: the graces add up past
+/// init's 30 s). Past it, the services not yet stopped are asked at once
+/// and not waited for; they still stop.
+#[tokio::test]
+async fn the_shutdown_keeps_to_its_limit() {
+    let fake = Fake::new(Script::Run { stubborn: true });
+    let grace = "[stop]\ngrace_seconds = 2\n";
+    let r = start(
+        vec![service("a", grace), service("b", grace)],
+        Arc::clone(&fake),
+        &cfg(),
+    );
+    wait_for("both started", || fake.spawned().len() == 2).await;
+    let started = std::time::Instant::now();
+    assert!(!r.sup.shutdown(Duration::from_secs(1)).await);
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+    wait_for("both stopped", || {
+        state(&r, "a").state == ServiceState::Stopped
+            && state(&r, "b").state == ServiceState::Stopped
+    })
+    .await;
 }
 
 /// [`BasicRequests`] with the kernel's stop flag.
@@ -501,6 +525,32 @@ async fn a_kill_during_an_emergency_stop_is_not_a_crash() {
     wait_for("failed", || state(&r, "svc").state == ServiceState::Failed).await;
     assert!(!resumable(&state(&r, "svc")));
     wait_for("safe mode", || safe.health().active).await;
+}
+
+/// A `restart = "never"` service the stop's `kill_all` ends comes back with
+/// the resume (#320 re-review): the stop's exit is checked before the
+/// restart policy, so it is parked with the stop's detail, not as done.
+#[tokio::test]
+async fn a_never_service_ended_by_a_stop_is_resumed() {
+    use andromeda_daemon::supervisor::{STOPPED_DETAIL, resumable};
+    let fake = Fake::new(Script::Run { stubborn: false });
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let r = start_requests(
+        vec![service("once", "restart = \"never\"\n")],
+        Arc::clone(&fake),
+        &cfg(),
+        Arc::new(Audit::default()),
+        None,
+        &(Arc::new(Stoppable(requests(), Arc::clone(&flag))) as _),
+    );
+    wait_for("ready", || state(&r, "once").state == ServiceState::Ready).await;
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    fake.kill_all().await;
+    wait_for("parked by the stop", || {
+        state(&r, "once").detail.as_deref() == Some(STOPPED_DETAIL)
+    })
+    .await;
+    assert!(resumable(&state(&r, "once")));
 }
 
 /// The first listener of `critical_failures` hears a failure that came
@@ -707,7 +757,7 @@ async fn services_wait_for_their_dependencies() {
     .await;
     assert_eq!(r.fake.spawned()[1].label, "service:vnc");
     r.sup.stop_all().await;
-    // Stopped in reverse order.
+    // Both stopped (all at once; the shutdown keeps the order).
     assert_eq!(state(&r, "vnc").state, ServiceState::Stopped);
     assert_eq!(state(&r, "display").state, ServiceState::Stopped);
 }

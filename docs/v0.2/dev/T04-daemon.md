@@ -527,7 +527,7 @@ Stopped ──start──► Starting ──ready──► Ready
   `crash_loop_max_restarts` 次后再失败即 `Failed`。`critical` 的服务此时先在自己的任务里运行 `Supervisor::start` 的 `on_critical`（`OnCritical`，安全模式的第 1 步：写标记），再写这一条带 `safe_mode: true` 的 `service.exited`，然后经 `critical_failures()` 通知（`CriticalFailure`：服务、窗口内重启次数、窗口秒数、最后一次退出、原因；安全模式见下面 T04-12 的现状）；操作员 `restart` 从 `Failed` 以新的窗口重来。
   助手的拒绝保留错误码：`blocked`（紧急停止冻结了账户）让服务停在 `Stopped` 并写明原因，不算崩溃、不通知安全模式，`restart`（恢复，T04-8）后再启动；
   `too_many_spawns` 与助手连不上按最长的退避重试，不计入崩溃窗口；其他拒绝算失败。
-  停止：清单的停止信号，等 `grace_seconds`，再 `KILL`，最多再等 5 秒。守护进程关闭时 `shutdown` 按启动顺序的逆序逐个停止，排在别人之后的服务不会在自己的宽限期里失去它；
+  停止：清单的停止信号，等 `grace_seconds`，再 `KILL`，最多再等 5 秒。守护进程关闭时 `shutdown` 按启动顺序的逆序逐个停止，排在别人之后的服务不会在自己的宽限期里失去它；总共至多 15 秒（`SERVICES_SHUTDOWN`；init 在 TERM 后只给 30 秒，T12 §4.6，之后还要写 `daemon.stopping`），超时后其余服务同时收到停止、不再等待，守护进程退出时由助手按 `on_disconnect = kill` 杀掉剩下的；
   紧急停止的 `stop_all` 同时停全部服务（§4.9），所以期间可能失去依赖，那时一切都在停（#320 复审）。派生被拒或连接断开按失败处理。
   紧急停止生效期间（内核的停止标志置位，`ServiceRequests::stopping`）结束的运行算停止造成的，不算崩溃：审计 `next: "stopped"`，登记 `stopped`（`STOPPED_DETAIL`），恢复时重新拉起
   （`supervisor::resumable`）。停止的 `kill_all{tool}` 在停服务之前，也会结束生成的 tool 服务；算作崩溃的话，到了上限的服务会转为 `failed`，关键服务还会让紧急停止把系统带进安全模式（#320 复审）。

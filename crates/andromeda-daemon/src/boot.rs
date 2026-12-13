@@ -20,9 +20,7 @@
 //!   then `gateway::NoGateway` stands in, and `lisa` waits for it;
 //! - 14, the scheduler: Track A (T04-9).
 //!
-//! The executor service over the helper (T06-10) is not a step of its
-//! own: `/v2/exec` answers `sandbox_unavailable` until it is wired. After
-//! step 8, before step 9, the safe-mode marker is read (T04-12):
+//! After step 8, before step 9, the safe-mode marker is read (T04-12):
 //! [`Booted::held`] is what step 13 must not start, and after a rollback
 //! it made, step 13 calls `SafeMode::lisa_ready` once LISA is ready. The
 //! executor service over the helper (T06-10) is not a step of its own:
@@ -65,6 +63,10 @@ use crate::startup::{StartupFailure, Step};
 
 /// How long requests in flight may take once shutdown starts (T04 §4.3).
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long the shutdown waits for the services, in all (T04 §4.6). Init
+/// gives the daemon 30 s after TERM (T12 §4.6): 5 s for the requests, this,
+/// and the rest for the scheduler's runs and `daemon.stopping`.
+pub const SERVICES_SHUTDOWN: Duration = Duration::from_secs(15);
 
 /// The steps this build does not run yet (owners in the module doc).
 pub const PENDING_STEPS: [u8; 4] = [8, 10, 11, 14];
@@ -1614,9 +1616,14 @@ impl Booted {
             servers.abort_all();
         }
         // TERM, then KILL after each service's grace, in reverse start
-        // order (T04 §4.6, shutdown).
-        if let Some(supervisor) = &self.supervisor {
-            supervisor.shutdown().await;
+        // order (T04 §4.6, shutdown), within SERVICES_SHUTDOWN.
+        if let Some(supervisor) = &self.supervisor
+            && !supervisor.shutdown(SERVICES_SHUTDOWN).await
+        {
+            tracing::warn!(
+                "services still stopping after {}s; the helper kills them when the daemon disconnects",
+                SERVICES_SHUTDOWN.as_secs()
+            );
         }
         stop(&self.writer, &self.audit, "signal", None).await;
         Ok(())

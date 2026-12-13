@@ -850,15 +850,35 @@ impl Supervisor {
     /// with its own stop signal and grace period: the daemon's shutdown
     /// (T04 §4.6). A service that comes `after` another does not lose it
     /// during its own grace (#320 re-review).
-    pub async fn shutdown(&self) {
-        for name in self.shared.order.iter().rev() {
-            if let Some(tx) = self.shared.commands.get(name) {
-                let (ack, done) = oneshot::channel();
-                if tx.send(Command::Stop(ack)).await.is_ok() {
-                    let _ = done.await;
+    ///
+    /// Within `limit` in all, since the sum of the graces can exceed what
+    /// init gives the daemon (T12 §4.6: 30 s after TERM, and
+    /// `daemon.stopping` comes after this). Past it, the services not yet
+    /// stopped are all asked at once and not waited for: when the daemon
+    /// exits, the helper kills what is left (their `on_disconnect` is
+    /// `kill`). Returns whether every service stopped in time.
+    pub async fn shutdown(&self, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        let order: Vec<&String> = self.shared.order.iter().rev().collect();
+        for (i, name) in order.iter().enumerate() {
+            let Some(tx) = self.shared.commands.get(*name) else {
+                continue;
+            };
+            let (ack, done) = oneshot::channel();
+            if tx.send(Command::Stop(ack)).await.is_err() {
+                continue;
+            }
+            if tokio::time::timeout_at(deadline, done).await.is_err() {
+                for rest in &order[i + 1..] {
+                    if let Some(tx) = self.shared.commands.get(*rest) {
+                        let (ack, _) = oneshot::channel();
+                        let _ = tx.try_send(Command::Stop(ack));
+                    }
                 }
+                return false;
             }
         }
+        true
     }
 
     /// A parked service that safe mode holds now: listed `failed` with
@@ -1308,6 +1328,10 @@ impl Service {
     /// `service.exited` for a run that started.
     async fn after(&mut self, end: End, window: &mut VecDeque<Instant>, step: &mut usize) -> Next {
         self.requests.ended(&self.spec).await;
+        let end = match self.stops(end) {
+            Ok(end) => end,
+            Err(ran) => return self.ended_by_stop(ran.as_ref()).await,
+        };
         let (ran, reason) = match end {
             End::Fatal(reason) => return self.fatal(reason).await,
             End::Stopped { ran, ack } => {
@@ -1403,6 +1427,22 @@ impl Service {
             return self.ended_by_stop(ran.as_ref()).await;
         }
         self.counted_failure(ran, reason, window, step).await
+    }
+
+    /// `end` itself when no emergency stop is in force; otherwise, for an
+    /// exit or a failure, the run it ended: that is the stop's, whatever the
+    /// restart policy would make of it (#320 re-review: a `never` service
+    /// took the `done` branch, parked without the stop's detail, and the
+    /// resume left it stopped).
+    fn stops(&self, end: End) -> Result<End, Option<Ran>> {
+        if !self.requests.stopping() {
+            return Ok(end);
+        }
+        match end {
+            End::Exited(ran) | End::NotReady(ran) => Err(Some(ran)),
+            End::Failed { ran, .. } => Err(ran),
+            other => Ok(other),
+        }
     }
 
     /// An attempt that ended while an emergency stop is in force: the
