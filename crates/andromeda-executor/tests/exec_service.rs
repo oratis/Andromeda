@@ -574,8 +574,9 @@ async fn world_custom(
         kernel_uid: 950,
         egress: None,
         tools: None,
-        tool_run_homes: std::env::temp_dir(),
+        tool_run_homes: root.join("homes"),
     };
+    std::fs::create_dir_all(root.join("homes")).unwrap();
     let mut config = config;
     edit(&mut config);
     let service = ExecService::open(
@@ -1011,7 +1012,7 @@ fn config_like(w: &World) -> ExecConfig {
         kernel_uid: 950,
         egress: None,
         tools: None,
-        tool_run_homes: std::env::temp_dir(),
+        tool_run_homes: w.root.join("homes"),
     }
 }
 
@@ -3512,6 +3513,38 @@ async fn tool_run_shaped(
     ),
     ExecError,
 > {
+    tool_run_while(
+        tools,
+        program,
+        args,
+        origin_operator,
+        need,
+        shape,
+        config,
+        |_, _| {},
+    )
+    .await
+}
+
+/// As [`tool_run_shaped`], calling `during` while the process runs.
+#[allow(clippy::too_many_arguments)]
+async fn tool_run_while(
+    tools: Arc<FakeTools>,
+    program: &str,
+    args: &[&str],
+    origin_operator: bool,
+    need: NetworkNeed,
+    shape: impl FnOnce(&mut Action),
+    config: impl FnOnce(&mut ExecConfig) + Send + 'static,
+    during: impl FnOnce(&andromeda_executor::proto::SpawnRequest, &World),
+) -> Result<
+    (
+        andromeda_executor::proto::SpawnRequest,
+        Option<andromeda_executor::egress::EgressGrant>,
+        World,
+    ),
+    ExecError,
+> {
     use andromeda_executor::egress::CredentialTable;
     let fake = Arc::clone(&tools);
     let table = Arc::new(CredentialTable::default());
@@ -3547,6 +3580,7 @@ async fn tool_run_shaped(
     let mut stream = w.service.start(origin, request(action, call)).await?;
     while !matches!(stream.events.recv().await, Some(ExecEvent::Started { .. })) {}
     let spawned = w.backend.spawned.lock().unwrap().last().cloned().unwrap();
+    during(&spawned, &w);
     let grant = spawned.env.get("HTTPS_PROXY").map(|url| {
         let rest = url.strip_prefix("http://").unwrap();
         let (user, rest) = rest.split_once(':').unwrap();
@@ -3653,7 +3687,7 @@ async fn a_tools_selftest_runs_in_a_tool_runs_environment() {
     };
     let selftest = start(ExecOrigin::KernelTool).await;
     let home = PathBuf::from(&selftest.env["HOME"]);
-    assert!(home.starts_with(std::env::temp_dir()), "{home:?}");
+    assert!(home.starts_with(w.root.join("homes")), "{home:?}");
     assert!(!home.exists(), "removed when the run ended");
     assert_eq!(
         selftest.env.get("PYTHONNOUSERSITE").map(String::as_str),
@@ -3665,6 +3699,47 @@ async fn a_tools_selftest_runs_in_a_tool_runs_environment() {
         w.root.join("ws/.home").display().to_string()
     );
     assert!(!install.env.contains_key("PYTHONNOUSERSITE"));
+}
+
+/// A tool run whose HOME cannot be made is the kernel's failure, not the
+/// caller's (500 `internal_error`, #402 review), and nothing is spawned.
+#[tokio::test]
+async fn a_tool_run_without_a_home_is_an_internal_error() {
+    let refused = tool_run_shaped(
+        fake_tools(false),
+        ENTRY,
+        &["--quiet", "{}"],
+        false,
+        NetworkNeed::Allowlist,
+        |_| {},
+        |c| c.tool_run_homes = c.tool_run_homes.join("missing/deeper"),
+    )
+    .await
+    .map(|_| ())
+    .unwrap_err();
+    assert_eq!(
+        (refused.status(), refused.body().error.as_str()),
+        (500, "internal_error")
+    );
+}
+
+/// The private homes a killed kernel left go when the service opens; other
+/// entries, and another account's, stay (#402 review).
+#[tokio::test]
+async fn opening_the_service_sweeps_leftover_run_homes() {
+    use std::os::unix::fs::MetadataExt as _;
+    let planted = std::sync::Arc::new(std::sync::Mutex::new(PathBuf::new()));
+    let seen = Arc::clone(&planted);
+    let w = world_custom(8, None, move |c| {
+        c.kernel_uid = std::fs::metadata(&c.tool_run_homes).unwrap().uid();
+        let left = c.tool_run_homes.join("andromeda-tool-home-left");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(c.tool_run_homes.join("unrelated")).unwrap();
+        *seen.lock().unwrap() = left;
+    })
+    .await;
+    assert!(!planted.lock().unwrap().exists());
+    assert!(w.root.join("homes/unrelated").exists());
 }
 
 /// A change to an action before it is authorized.
@@ -3735,8 +3810,13 @@ async fn the_tools_arguments_with_another_env_or_cwd_get_no_tool_hosts() {
 /// is not imported under the run's environment.
 #[tokio::test]
 async fn a_tools_own_run_gets_a_private_home_and_no_user_site() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let tools = fake_tools(false);
-    let (spawned, _grant, w) = tool_run_shaped(
+    // While the tool runs (#402 review): its HOME exists, is empty, the
+    // kernel's, 0555, and Python run with the tool's environment does not
+    // import a module planted in the shared tool home's user site.
+    let checked = std::cell::Cell::new(false);
+    let (spawned, _grant, w) = tool_run_while(
         Arc::clone(&tools),
         ENTRY,
         &["--quiet", "{}"],
@@ -3744,11 +3824,22 @@ async fn a_tools_own_run_gets_a_private_home_and_no_user_site() {
         NetworkNeed::Allowlist,
         |_| {},
         |_| {},
+        |spawned, w| {
+            let home = PathBuf::from(&spawned.env["HOME"]);
+            let meta = std::fs::metadata(&home).expect("the HOME exists while the tool runs");
+            assert!(meta.is_dir());
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o555);
+            assert_eq!(meta.uid(), std::fs::metadata(&w.root).unwrap().uid());
+            assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0, "empty");
+            planted_user_site_is_not_imported(&w.root.join("ws/.home"), &spawned.env);
+            checked.set(true);
+        },
     )
     .await
     .unwrap();
+    assert!(checked.get());
     let home = PathBuf::from(&spawned.env["HOME"]);
-    assert!(home.starts_with(std::env::temp_dir()), "{home:?}");
+    assert!(home.starts_with(w.root.join("homes")), "{home:?}");
     assert!(
         home.file_name()
             .unwrap()
@@ -3769,37 +3860,46 @@ async fn a_tools_own_run_gets_a_private_home_and_no_user_site() {
         spawned.env["PATH"]
     );
     assert_eq!(*tools.generations.lock().unwrap(), [w.ctx.generation()]);
+}
 
-    // A planted user-site module in the shared tool home is not imported.
-    let shared = w.root.join("ws/.home");
+/// Plant a module in `shared`'s user site: it imports with `HOME=shared`
+/// (the control), and not with `env`. Needs `python3`, which every CI
+/// runner has: its absence fails the test rather than skipping the check.
+fn planted_user_site_is_not_imported(
+    shared: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+) {
+    const PATH: &str = "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin";
     let probe = std::process::Command::new("python3")
-        .args(["-c", "import site, sys; print(site.getusersitepackages())"])
+        .args(["-c", "import site; print(site.getusersitepackages())"])
         .env_clear()
-        .env("HOME", &shared)
-        .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
-        .output();
-    let Ok(probe) = probe else { return };
+        .env("HOME", shared)
+        .env("PATH", PATH)
+        .output()
+        .expect("python3 runs");
+    assert!(probe.status.success(), "{probe:?}");
     let site = PathBuf::from(String::from_utf8_lossy(&probe.stdout).trim());
+    assert!(site.starts_with(shared), "{}", site.display());
     std::fs::create_dir_all(&site).unwrap();
     std::fs::write(site.join("andromeda_planted.py"), "PLANTED = True\n").unwrap();
-    let run = |env: &std::collections::BTreeMap<String, String>| {
+    let imports = |env: &std::collections::BTreeMap<String, String>| {
         std::process::Command::new("python3")
             .args(["-c", "import andromeda_planted"])
             .env_clear()
             .envs(env)
-            .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+            .env("PATH", PATH)
             .current_dir("/")
             .status()
-            .unwrap()
+            .expect("python3 runs")
             .success()
     };
     let mut shared_env = std::collections::BTreeMap::new();
     shared_env.insert("HOME".to_owned(), shared.display().to_string());
     assert!(
-        run(&shared_env),
+        imports(&shared_env),
         "the control: the planted module imports with the shared home"
     );
-    assert!(!run(&spawned.env), "a tool run does not import it");
+    assert!(!imports(env), "a tool run does not import it");
 }
 
 /// A manifest that cannot be read refuses the run (fail closed, #402

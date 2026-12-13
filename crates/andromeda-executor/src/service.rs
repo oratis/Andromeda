@@ -153,18 +153,48 @@ pub const TOOL_RUN_UNSET: [&str; 9] = [
     "ENV",
 ];
 
+/// The name of a tool run's private `HOME` under `ExecConfig::tool_run_homes`.
+const RUN_HOME_PREFIX: &str = "andromeda-tool-home-";
+
 /// A tool run's private `HOME`: created empty and read-only to the tool
 /// (mode 0555, the kernel's), so nothing planted in the shared tool home
 /// (a user site, `~/.local/bin`) is read; removed when the job ends or is
-/// dropped.
+/// dropped, and any a killed kernel left behind when the service opens.
 struct RunHome(PathBuf);
 
 impl RunHome {
     fn create(parent: &Path, id: ExecId) -> std::io::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt as _;
-        let path = parent.join(format!("andromeda-tool-home-{id}"));
-        std::fs::DirBuilder::new().mode(0o555).create(&path)?;
-        Ok(Self(path))
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = parent.join(format!("{RUN_HOME_PREFIX}{id}"));
+        // `mkdir` fails if the name exists, so a directory someone else
+        // made first is never used. The mode is set after: `mkdir`'s goes
+        // through the umask (andromedad's is 0077, which would leave the
+        // tool unable to enter its HOME, #402 review).
+        std::fs::create_dir(&path)?;
+        let home = Self(path);
+        std::fs::set_permissions(&home.0, std::fs::Permissions::from_mode(0o555))?;
+        Ok(home)
+    }
+}
+
+/// Remove the empty private homes a killed kernel left behind (their
+/// owner is the kernel's account, `uid`; nothing else under `dir` is
+/// touched).
+fn sweep_run_homes(dir: &Path, uid: u32) {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let ours = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(RUN_HOME_PREFIX)
+            && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir() && m.uid() == uid);
+        if ours {
+            // Only an empty directory goes (`rmdir`).
+            let _ = std::fs::remove_dir(entry.path());
+        }
     }
 }
 
@@ -229,6 +259,9 @@ pub enum ExecError {
     /// (T06 §4.4.3).
     #[error("the root apt channel is not available")]
     PackageManagerUnavailable,
+    /// The kernel could not set up what the run needs (a tool run's HOME).
+    #[error("{0}")]
+    Internal(String),
 }
 
 impl ExecError {
@@ -248,6 +281,7 @@ impl ExecError {
                 422
             }
             Self::Concurrency => 429,
+            Self::Internal(_) => 500,
         }
     }
 
@@ -275,6 +309,7 @@ impl ExecError {
             Self::Storage(_) => ("storage_unavailable", vec![]),
             Self::NotFound => ("not_found", vec![]),
             Self::PackageManagerUnavailable => ("package_manager_unavailable", vec![]),
+            Self::Internal(_) => ("internal_error", vec![]),
         };
         ErrorBody {
             error: code.to_owned(),
@@ -573,6 +608,7 @@ impl ExecService {
             aside
         });
         sweep_spills(&config.spill_dir, config.spill_retention);
+        sweep_run_homes(&config.tool_run_homes, config.kernel_uid);
         let service = Self {
             inner: Arc::new(Inner {
                 backend: std::sync::RwLock::new(backend),
@@ -1101,7 +1137,7 @@ impl ExecService {
         let run_home = if own_run {
             Some(
                 RunHome::create(&inner.config.tool_run_homes, id)
-                    .map_err(|e| ExecError::BadRequest(format!("the tool run's home: {e}")))?,
+                    .map_err(|e| ExecError::Internal(format!("the tool run's home: {e}")))?,
             )
         } else {
             None
@@ -2229,6 +2265,86 @@ mod tests {
 
     use super::*;
     use crate::proto::{AppliedLandlock, AppliedRlimits, AppliedSeccomp, HelperMessage, SpawnId};
+
+    /// A tool run's HOME is 0555 under andromedad's umask (0077), and the
+    /// tool account can enter it (#402 review). The umask is the process's,
+    /// so the check runs in a child process the shell gives umask 0077
+    /// (`run_home_under_umask_0077`).
+    #[test]
+    fn a_run_home_is_0555_whatever_the_umask() {
+        let dir = std::env::temp_dir().join(format!("andromeda-umask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 0077 && [ \"$(umask)\" = 0077 ] && exec \"$0\" \"$@\"",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "service::tests::run_home_under_umask_0077",
+                "--exact",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env("ANDROMEDA_RUN_HOME_DIR", &dir)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && out.contains("1 passed"), "{out}");
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "run by a_run_home_is_0555_whatever_the_umask, in a child process"]
+    fn run_home_under_umask_0077() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = PathBuf::from(std::env::var_os("ANDROMEDA_RUN_HOME_DIR").unwrap());
+        // Under this umask a plain mkdir gets no bits for group or others.
+        let plain = dir.join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(
+            std::fs::metadata(&plain).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        std::fs::remove_dir(&plain).unwrap();
+        let home = RunHome::create(&dir, ExecId::new()).unwrap();
+        let meta = std::fs::metadata(&home.0).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o555);
+        assert_eq!(meta.uid(), std::fs::metadata(&dir).unwrap().uid());
+        let path = home.0.clone();
+        drop(home);
+        assert!(!path.exists(), "removed with the job");
+        // A directory someone made first under the name is never used.
+        let id = ExecId::new();
+        let first = dir.join(format!("{RUN_HOME_PREFIX}{id}"));
+        std::fs::create_dir(&first).unwrap();
+        assert!(RunHome::create(&dir, id).is_err());
+        std::fs::remove_dir(&first).unwrap();
+    }
+
+    /// A killed kernel's leftover homes go when the service opens; nothing
+    /// else under the directory does, nor another account's.
+    #[test]
+    fn leftover_run_homes_are_swept() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = std::env::temp_dir().join(format!("andromeda-sweep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let left = RunHome::create(&dir, ExecId::new()).unwrap();
+        let path = left.0.clone();
+        std::mem::forget(left);
+        let other = dir.join("andromeda-something-else");
+        std::fs::create_dir_all(&other).unwrap();
+        let full = dir.join(format!("{RUN_HOME_PREFIX}not-empty"));
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(full.join("x"), "").unwrap();
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        sweep_run_homes(&dir, uid + 1);
+        assert!(path.exists(), "not this kernel's");
+        sweep_run_homes(&dir, uid);
+        assert!(!path.exists());
+        assert!(other.exists() && full.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn caps(installed: bool, verified: bool) -> HelperCapabilities {
         let text = include_str!("../tests/golden/hello_ok.json");
