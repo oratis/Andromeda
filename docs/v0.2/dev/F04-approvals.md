@@ -293,6 +293,7 @@ files, effects, warnings, why, taint_sources, ask_stats}`，其中 `files`、`ef
 | `consumed_at` | 批准被一次放行用掉的时间；用掉之后永不再当作 `approved` 交给 T02 |
 | `cancel_cause` | `session_closed`、`change_withdrawn`、`change_superseded`、`change_rejected`（提交中途崩溃留下的变更被拒，T08 §4.6）、`replaced`、`generation_changed`、`posture_changed`、`abandoned`（`POST …/cancel`：等待它的一方放弃了，例如 `gate pre` 超时，T04-10 第二部分） |
 | `challenge` | 启用签名批准时为 `{"nonce":"…","expires_at_ms":…}`，否则 `null` |
+| `details.reasons` | T02 的原因码与说明，按顺序。只因同一会话的另一项批准追加授权、重签了信封而过时时，`approval_stale` 的说明是常量 `andromeda_runtime::sessions::GRANTS_CHANGED`，它是稳定的：`gate pre`（T11）按它精确匹配，改它是契约变更 |
 | `details.taint_dropped` | 会话没有保留的污点来源个数：会话最多保留 64 个来源（T01 `TaintState`），之后的只计数、不保留，而被丢掉的恰是最新的。非零时界面在来源列表后注明“另有 N 个没有保留”，不能让审批人以为列表是全的（#298 评审，ADR 0007） |
 
 `details` 全部由内核从类型化数据生成；harness 能影响的只有 `summary`、`title`、`rationale` 三个标注为不可信的字段。
@@ -581,6 +582,18 @@ FreeBSD 上 `LOCAL_PEERCRED` 能否给出 PID、以及等价的祖先与控制�
    只有 CLI 软件密钥则等于新增一条授权路径，背后却没有真正带外的设备。随 T16 移到 v0.4；T10-21、`/v2/approvers`、`signed-decide` 一并推迟。
 6. Android 上 host 的决定是否强制叠加 BiometricPrompt，以弥补单 UID 的降级。
 7. 重复拒绝冷却的 600 秒与“5 次批准后建议规则”的阈值，需要 M2 用真实会话校准。
+8. **按会话批准让同一会话里其他的批准过时**（#309 评审，T03 §4.9.2）。追加授权的重签换了信封 ID，而摘要包含信封 ID（§5.3），
+   所以此后同一会话里这些事项得到 `approval_stale`，以 `replaced` 取消并重新询问：仍待定的事项；已批准、尚未使用的事项；
+   以及重启后欠着的授权在该会话第一次调用时补上（`add_owed`，同样是 `approval_grants` 重签）时，重启前询问的事项。
+   这与 §3.4（审批疲劳的缓解）相违，`gate pre` 每遇到一次也算一次重登（§4.1，至多两次）。
+   **v0.2.0 接受（协调方，2026-12-06，2026-12-12 确认）**，摘要绑定的内容不变。理由：批准之后摘要变了，安全上必须当作新的请求，批准不能静默转到另一个信封上；
+   窗口很短，只在同一会话里有事项未决或批准未用、又有一项按会话批准（或欠着的授权补上）时出现；失败是安全的，结果是多问一次，从不多放行。
+   条件：
+   - 重新询问的事项说明原因：调用没变、信封其间只因追加授权而重签时，`approval_stale` 的说明是“another approval in this session changed the session's grants”，
+     判定与新事项的 `details.reasons`（§5.1）都带它（T03-16 已实现）；这句说明即 `andromeda_runtime::sessions::GRANTS_CHANGED`，是稳定的，`gate pre` 按它精确匹配；
+   - 这样重登的 `gate pre` 不计入它的重登额度（§4.1，T11；Track C 跟进）。
+   **v0.2 之后的后续**：重签只追加了 `source = Approval` 的授权时，把该会话待定与已批准未用的事项重新绑定到新信封（re-bind），而不是取消重问；
+   另一个选项是摘要不再绑定信封 ID，只绑定与本次调用相关的授权（bind only the call-relevant grants）。
 
 ## 11. 对共享约定的修改建议
 

@@ -1346,6 +1346,20 @@ impl ApprovalBroker {
         Ok(())
     }
 
+    /// Call items approved but not marked used, with the session and call
+    /// each was asked for: what T03-16 settles at start, before
+    /// [`Self::cancel_stale`] (an approval that allowed its call before the
+    /// kernel stopped is used, not stale).
+    #[must_use]
+    pub fn approved_unused(&self) -> Vec<(ApprovalId, SessionId, CallId)> {
+        self.book()
+            .items
+            .values()
+            .filter(|a| a.state == State::Approved && a.consumed_at.is_none())
+            .filter_map(|a| Some((a.id, a.session?, a.call?)))
+            .collect()
+    }
+
     /// At start (T04-10 part 2b): the live items of sessions that closed
     /// while the kernel was down are cancelled as `session_closed`, and
     /// call items asked under another generation or posture than the one
@@ -1546,6 +1560,11 @@ impl ApprovalPort for ApprovalBroker {
 
     fn view(&self, id: ApprovalId) -> Option<ApprovalFacts> {
         self.get(id).map(|a| a.facts())
+    }
+
+    fn for_session(&self, id: ApprovalId) -> bool {
+        self.get(id)
+            .is_some_and(|a| a.state == State::Approved && a.scope == Some(Scope::Session))
     }
 
     /// The session's live items are cancelled as `session_closed`.

@@ -114,6 +114,25 @@ fn a_reissue_continues_grants_and_keeps_what_this_kernel_signed() {
     assert!(again.grants.contains(&mine));
     assert_eq!(again.grants.len(), first.grants.len() + 1);
 
+    // T03-16: grants a person gave for the session, signed here, are
+    // carried like any other of this kernel's.
+    let resource = first.grants[0].resource.clone();
+    let approval = andromeda_core::ApprovalId::new();
+    let given = issuer
+        .sign_grants(session, approval, std::slice::from_ref(&resource), later)
+        .unwrap();
+    assert_eq!(given.len(), 1);
+    assert_eq!(given[0].resource, resource);
+    assert_eq!(given[0].source, GrantSource::Approval { approval });
+    assert_eq!(given[0].session, Some(session));
+    assert_eq!(
+        given[0].confirmation,
+        andromeda_core::ConfirmationPolicy::Never
+    );
+    let with = request(Some(&again), &given, None, later).unwrap().envelope;
+    assert!(issuer.verify_envelope(&with));
+    assert!(with.grants.contains(&given[0]));
+
     // A grant another key signed is never carried into an envelope.
     let foreign = approved(&SigningKey::from_bytes(&[8; 32]), &first.grants[0]);
     assert!(matches!(

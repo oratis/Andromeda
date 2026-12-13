@@ -890,18 +890,28 @@ impl SessionsStart<'_> {
     }
 }
 
-/// Items that cannot be decided any more (T04-10 part 2b): those past
-/// their time, those of sessions closed while the kernel was down, and
-/// calls asked under another generation or posture. They could never be
-/// used again, so a failure here is logged, not fatal. It runs after step
-/// 7: before it the context holds a provisional posture, under which every
-/// item would look stale.
+/// Approvals that allowed their call before the kernel stopped, not yet
+/// marked used (T03-16), are settled first, so they are neither expired
+/// nor cancelled as stale. Then the items that cannot be decided any more
+/// (T04-10 part 2b): those past their time, those of sessions closed while
+/// the kernel was down, and calls asked under another generation or
+/// posture. They could never be used again, so a failure here is logged,
+/// not fatal. It runs after step 7: before it the context holds a
+/// provisional posture, under which every item would look stale.
 async fn catch_up_approvals(
     broker: &crate::approvals::ApprovalBroker,
     service: &SessionService,
     context: &crate::kernel::BootContext,
     now: DateTime<Utc>,
 ) {
+    match service
+        .settle_approvals(broker.approved_unused(), now)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "approvals used before the stop were settled"),
+        Err(e) => tracing::warn!(error = %e, "used approvals could not be settled at start"),
+    }
     if let Err(e) = broker.expire(now, true).await {
         tracing::warn!(error = %e, "overdue approvals could not be expired at start");
     }
