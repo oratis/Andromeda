@@ -536,6 +536,10 @@ pub struct KernelStopHooks {
     safe_mode: SafeMode,
     /// Step 7's link: `kill_all` and `unblock` (T06 §4.12.8).
     helper: Option<crate::posture::HelperLink>,
+    /// The executor service: the stop's `kill_all{tool}` goes through it,
+    /// so the executions it ends are recorded `stopped` (§4.12.8, #349
+    /// review), not `signaled`.
+    executor: Option<Arc<andromeda_executor::ExecService>>,
     /// Step 10's switch (#315): the stop refuses the gateway's requests,
     /// cuts its streams and revokes every token; the resume clears it.
     gateway: crate::gateway::GatewayStop,
@@ -564,6 +568,7 @@ impl KernelStopHooks {
             supervisor,
             safe_mode,
             helper: None,
+            executor: None,
             gateway,
             stopped: StdMutex::new(stopped),
         }
@@ -573,6 +578,13 @@ impl KernelStopHooks {
     #[must_use]
     pub fn with_helper(mut self, link: crate::posture::HelperLink) -> Self {
         self.helper = Some(link);
+        self
+    }
+
+    /// The stop's `kill_all{tool}` goes through `executor` when there is one.
+    #[must_use]
+    pub fn with_executor(mut self, executor: Option<Arc<andromeda_executor::ExecService>>) -> Self {
+        self.executor = executor;
         self
     }
 
@@ -609,8 +621,22 @@ impl StopHooks for KernelStopHooks {
     /// generation's tool services: the supervisor counts their exits as
     /// the stop's, not crashes (`KernelRequests::stopping`), and the next
     /// hook remembers them for the resume.
+    ///
+    /// Through the executor service when there is one: it marks its running
+    /// executions `stopped` first (T06 §4.12.8), then asks the same helper.
     fn kill_agents(&self) -> HookFuture<'_, Result<u64, String>> {
-        Box::pin(self.kill(&[Account::Tool], true))
+        Box::pin(async move {
+            match &self.executor {
+                Some(executor) => {
+                    let ok = executor
+                        .kill_all(&[Account::Tool], true)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(u64::from(ok.killed_spawns) + u64::from(ok.swept_pids.unwrap_or(0)))
+                }
+                None => self.kill(&[Account::Tool], true).await,
+            }
+        })
     }
 
     /// Every service that runs or would run is stopped (TERM, then KILL

@@ -69,6 +69,7 @@
   "approvals": {"pending": 2, "oldest_pending_age_seconds": 79},
   "posture": {"kind": "disposable", "boundary": "container", "principal_separation": "full",
               "egress_control": "enforced", "degraded_count": 0, "digest": "a03c…"},
+  "executor": {"open": true},
   "audit": {"tail_seq": 48239, "tail_hash": "c1d9…", "writable": true},
   "disk": {"home_free_bytes": 44236001280, "home_total_bytes": 64424509440}
 }
@@ -76,7 +77,7 @@
 
 - `image` 取自 `/usr/lib/andromeda/image.json`（T12 §4.6），启动时读一次；文件不存在（开发环境）时为 `null`。
 - `status` 取第一个成立的：`stopped`（紧急停止）→ `audit_unwritable`（T03 写者处于失败态）→ `safe_mode`（F07 §5.1 的标记存在）→
-  `degraded`（姿态有降级原因、特权助手断开、或任一非关键服务 `failed`）→ `ok`。
+  `degraded`（姿态有降级原因、特权助手断开、执行器服务没有打开（`executor.open = false`，T06-10）、或任一非关键服务 `failed`）→ `ok`。
 - 现状（T04-12，#336 review）：`safe_mode` 多一个 `needs_person`：安全模式要人回滚时（F07 §4.3，T08-11 的 `NeedsPerson`）为
   `{"generation": 17, "to": 15, "why": "…"}`（从哪一代回到哪一代、T08-11 给人的说明），否则为 `null`。`why` 是自由文本，可能带路径，viewer 与 tool 得到 `null`（§3.7；按白名单逐字段构造，不是去掉字段）；`to` 已是当前代际时（`rescue rollback` 之后还没 `clear-safe-mode`）不再报这一项，安全模式本身保留，
   这是"响应体对所有主体相同"唯一的例外。doctor 的 `services` 一项据此给出要执行的命令（T10）。

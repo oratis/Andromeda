@@ -71,14 +71,24 @@ fn mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// A loopback port nothing listens on now: each kernel's gateway gets its
-/// own (`[listen] gateway` refuses port 0), so tests run in parallel.
+/// A loopback port nothing listens on now, for a kernel's `[listen]
+/// gateway` (which refuses port 0), so tests run in parallel. Taken below
+/// the ephemeral ranges (Linux from 32768, macOS from 49152): a port the
+/// system hands out for `bind(0)` elsewhere in a test (a mock upstream)
+/// is never this one between picking it and the kernel binding it, which
+/// a port picked with `bind(0)` and released could be (#348's CI). Each
+/// process starts at its own offset; within one, no port is given twice.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let offset = std::process::id() % 4000 * 3;
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = u16::try_from(20_000 + (offset + n) % 12_000).expect("below 32000");
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 impl Fixture {
@@ -242,6 +252,7 @@ fn assert_failure(
 /// writes `daemon.started`, serves the control socket and, on shutdown,
 /// writes `daemon.stopping`; the next start reuses the same key.
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one first start, served, stopped and restarted
 async fn a_first_start_initializes_serves_and_stops_cleanly() {
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
@@ -279,7 +290,7 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(who["principal"], "kernel");
     let (status, health) = get(&socket, "/v2/health").await;
     assert_eq!(status, 200);
-    // No executor service yet (T06-10): never reported as "ok".
+    // Steps not run yet (`PENDING_STEPS`): never reported as "ok".
     assert_eq!(health["status"], "degraded");
     assert_eq!(health["volume_schema"], 1);
     // F06 §3.2 keys this build cannot fill yet are present as null.
@@ -304,9 +315,10 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
 
     stop.send(()).unwrap();
     served.await.unwrap().unwrap();
-    // Step 7 records the posture it determined (T07 §4.8). Step 13 ran:
-    // no LISA is installed here, so P1 fails it (`service.exited`), and it
-    // never starts.
+    // Step 8 wrote generation 1, and says so (F07 §4.1, T04 §4.3); step 7
+    // records the posture it determined (T07 §4.8). Step 13 ran: no LISA
+    // is installed here, so P1 fails it (`service.exited`), and it never
+    // starts.
     let lifecycle = || -> Vec<Value> {
         f.audit()
             .into_iter()
@@ -327,16 +339,22 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     let records = lifecycle();
     assert_eq!(
         kinds(&records),
-        ["daemon.started", "posture.determined", "daemon.stopping"]
+        [
+            "daemon.started",
+            "generation.activated",
+            "posture.determined",
+            "daemon.stopping"
+        ]
     );
+    assert_eq!(records[1]["data"]["source"], "factory");
     assert!(!f.kinds().iter().any(|k| k == "service.started"));
     let started = &records[0]["data"];
     assert_eq!(started["volume"]["status"], "initialized");
     assert_eq!(started["signing_key"]["id"], key_id.as_str());
     assert_eq!(started["signing_key"]["generated"], true);
     assert_eq!(started["recovered"]["sessions_recovered"], 0);
-    assert_eq!(records[1]["data"]["trigger"], "startup");
-    assert_eq!(records[2]["data"]["reason"], "signal");
+    assert_eq!(records[2]["data"]["trigger"], "startup");
+    assert_eq!(records[3]["data"]["reason"], "signal");
     assert!(f.failure_file().is_none());
 
     // A restart finds the volume current and keeps the key.
@@ -349,6 +367,7 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
         kinds(&lifecycle()),
         [
             "daemon.started",
+            "generation.activated",
             "posture.determined",
             "daemon.stopping",
             "daemon.started",
@@ -489,8 +508,11 @@ async fn a_failure_after_daemon_started_is_audited() {
     fs::write(&builtin, "schema = 1\n[ceiling]\n").unwrap();
     assert_failure(f.boot().await, 9, "builtin_policy_invalid", 65);
     let audit = f.audit();
-    assert_eq!(f.kinds(), ["daemon.started", "daemon.stopping"]);
-    let data = &audit[1]["data"];
+    assert_eq!(
+        f.kinds(),
+        ["daemon.started", "generation.activated", "daemon.stopping"]
+    );
+    let data = &audit[2]["data"];
     assert_eq!(
         (&data["reason"], &data["step"], &data["code"]),
         (
@@ -4120,4 +4142,59 @@ async fn a_reload_during_a_stop_leaves_its_services_for_the_resume() {
     );
     supervisor.stop_all().await;
     kernel.stop("test").await;
+}
+
+/// #345 and #336 together (the merge plan): production's start gives the
+/// boot counter's safe mode the same rollback port as safe mode's decision
+/// right after, #336's `FallbackToGood`. A kernel that did not settle in
+/// `FALLBACK_AFTER` starts of generation 2 enters safe mode as
+/// `andromedad`, its record naming the fallback to `good` (`rollback: 1`,
+/// not `null` as with `NoRollback`); the decision then asks T08-11
+/// through production's `AskFirst` gate, which needs a person.
+#[tokio::test]
+async fn a_boot_loop_reaches_the_fallback_through_the_start_port() {
+    use andromeda_daemon::safe_mode::{AtStart, RollbackResult};
+    use andromeda_daemon::start_recovery::{BootCount, FALLBACK_AFTER, KERNEL_SERVICE, read};
+    use andromeda_harness::change::Submitter;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let s = Store::of(&f, &paths);
+    s.change(
+        Submitter::Harness,
+        &[put("lisa", "skills/a/SKILL.md", b"two\n")],
+    );
+    let counted: BootCount = read(&paths.boot_file()).unwrap().unwrap();
+    let looping = BootCount {
+        generation: 2,
+        attempts: FALLBACK_AFTER,
+        ..counted
+    };
+    fs::write(paths.boot_file(), serde_json::to_vec(&looping).unwrap()).unwrap();
+
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(s.current(), 2, "a person decides");
+    assert!(matches!(kernel.held, AtStart::Held(_)), "{:?}", kernel.held);
+    kernel.stop("test").await;
+    let m = safe_mode_marker(&f);
+    assert_eq!(m.service, KERNEL_SERVICE);
+    let attempt = m.auto_rollback.unwrap();
+    assert_eq!(
+        (attempt.attempted_for, attempt.to, attempt.result),
+        (2, 1, RollbackResult::NeedsPerson)
+    );
+    let entered: Vec<Value> = f
+        .audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "safe_mode.entered")
+        .collect();
+    assert_eq!(entered.len(), 1, "{entered:?}");
+    assert_eq!(
+        (
+            &entered[0]["data"]["service"],
+            &entered[0]["data"]["rollback"]
+        ),
+        (&serde_json::json!(KERNEL_SERVICE), &serde_json::json!(1))
+    );
 }

@@ -343,6 +343,9 @@ pub enum Cleared {
     Restarted,
     /// The automatic rollback verified, `lisa.health` included.
     RolledBack,
+    /// The kernel settled after its own boot loop (F07 §4.1,
+    /// `start_recovery`): served a while with no critical service failing.
+    Settled,
 }
 
 /// `GET /v2/health`'s `safe_mode` (F06 §3.2).
@@ -854,6 +857,44 @@ impl SafeMode {
     /// The marker could not be written or deleted, or the record not
     /// audited.
     pub async fn clear(&self, service: &str, critical: bool) -> Result<bool, String> {
+        self.release(service, critical, Cleared::Restarted).await
+    }
+
+    /// The kernel settled after its boot loop (`start_recovery`, F07
+    /// §4.1): `service` (`andromedad`) is released as [`Self::clear`]
+    /// does, audited `safe_mode.cleared{how: "settled"}`. Three markers
+    /// stay: one whose automatic rollback is made but still waits for
+    /// `lisa.health`, left to [`Self::lisa_ready`] (F07 §4.3 step 2); one
+    /// whose fallback needs a person: its pending item must not vanish
+    /// while the generation that looped stays current (#244, #345 review);
+    /// and one whose fallback wrote a generation that then failed its
+    /// checks or was interrupted (F07 §4.3 step 3, stay in safe mode). One
+    /// with no attempt (a build that cannot roll back) or a fallback that
+    /// wrote nothing (`NotMade`) is released. `false` when nothing was.
+    ///
+    /// # Errors
+    /// As [`Self::clear`].
+    pub async fn settled(&self, service: &str) -> Result<bool, String> {
+        let waiting = matches!(
+            self.marker().and_then(|m| m.auto_rollback),
+            Some(
+                AutoRollback {
+                    result: RollbackResult::RolledBack | RollbackResult::NeedsPerson,
+                    ..
+                } | AutoRollback {
+                    result: RollbackResult::Failed,
+                    generation: Some(_),
+                    ..
+                }
+            )
+        );
+        if waiting {
+            return Ok(false);
+        }
+        self.release(service, false, Cleared::Settled).await
+    }
+
+    async fn release(&self, service: &str, critical: bool, how: Cleared) -> Result<bool, String> {
         let _ops = self.ops.lock().await;
         // Decided and done on the marker as it is under the lock: a failure
         // recorded meanwhile (step 1 does not wait for `ops`) is never
@@ -890,7 +931,7 @@ impl SafeMode {
             }
         };
         if deleted {
-            self.cleared(service, Cleared::Restarted).await?;
+            self.cleared(service, how).await?;
         }
         Ok(true)
     }
