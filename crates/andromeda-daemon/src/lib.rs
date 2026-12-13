@@ -18,6 +18,7 @@ pub mod config;
 pub mod endpoints;
 pub mod exec;
 pub mod executor;
+pub mod fallback;
 pub mod gateway;
 pub mod init;
 pub mod kernel;

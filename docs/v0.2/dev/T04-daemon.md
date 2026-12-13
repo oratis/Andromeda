@@ -338,7 +338,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
       - 其他启动被拒，除非是代际自己的原因（第 8 步，或 `generation_policy_invalid`），也退回本次的计数（F07-A6）。
     - **还没有的**（所以 `pending_steps` 仍含 8）：
       - 启动时对未验证的当前代际重新验证（T08 §4.8 第 9 步）；
-      - 生产中的回滚端口还是 `NoRollback`：安全模式会进入，但回退等 #336 接上 T08-11；
+      - 启动时的回滚端口是 #336 的 `FallbackToGood`，启动计数进入的安全模式（`start_recovery::count`）与紧接着的安全模式决定共用这一个端口；生产闸门是 `AskFirst`，所以回退都要人（见 T04-12 的现状）；
       - 当前代际不可物化时回退到 `good`（F07 §4.1 第 4 行；T08 §4.10 的已知缺口：回滚要读当前代际）。本版仍按上文拒绝启动并提示回滚；
       - 出厂层更新的验证（`unverified_update`）要等重载端口在启动时运行（#340）。在那之前每次启动写警告。
 - **第 9 步**：规则 = 内置规则（`lib/policy/builtin.toml`）+ 当前代际的 `policy/*.toml`（经第 8 步的 `harness` 链接读，按文件名排序；没有这个目录就只用内置规则）。
@@ -677,18 +677,44 @@ Stopped ──start──► Starting ──ready──► Ready
   且标记里没有为当前代际试过。先把这次尝试写进标记（`result = started`）再调 `Rollback` 端口，中途崩溃也只算一次；端口拿到的 `Earlier`（`attempted_for`、`failed`）是写入之前的，正是 #244 的 `SafeMode`，所以不会让它对这次尝试本身回答 `AlreadyFellBack`。
   端口的回答（`Outcome`）对应 #244 的 `Fallback` 加验证：`Verified`（`lisa_health` 为真时删除标记并审计 `safe_mode.cleared{how: "rolled_back"}`，否则记 `rolled_back` 等 `lisa_ready`）、`Failed`（记新代际号与失败的检查）、
   `NeedsPerson {good, why}`（什么都没改；记 `needs_person` 与 `why`，即给人的待处理项，`SafeMode::marker()` 可读）、`NotMade`（`AlreadyFellBack` 等，记为 `failed`）。#244 的条件见 F07 §4.3 的现状。
-- **启动时**（第 8 步之后、第 9 步之前，`boot_with` 的 `rollback`，生产中 `boot` 用 `NoRollback`）：有标记且第 2 步的条件成立时回滚，然后重新读当前代际，第 9 步的规则是回滚后代际的。
+- **启动时**（第 8 步之后、第 9 步之前，`boot_with` 的 `StartRollback`：生产中 `boot` 用 T08-11 的回退，见下面的第二部分，测试可换闸门或整个端口）：有标记且第 2 步的条件成立时回滚，然后重新读当前代际，第 9 步的规则是回滚后代际的。
   回滚做成不等于结束：LISA 还没运行，标记保留（`rolled_back`），`Booted.held` 为 `AtStart::Recovered`，第 13 步在 `lisa` 就绪后调用 `safe_mode.lisa_ready()` 才删除；在那之前重启，仍是 `Recovered`、不再回滚。
   否则第 13 步不得拉起标记拉住的全部服务（`AtStart::Held(Some(services))`）。发现 `started` 说明回滚中途停了，记为 `failed`（`interrupted`）。标记读不了（损坏、版本不认识、未知字段）时按处于安全模式处理，所有关键服务都不拉起，也不据此回滚（fail closed）。
 - **退出**：`SafeMode::clear(service, critical)`（`services restart <名>` 调用）放开该服务，最后一个放开时删除标记并审计 `safe_mode.cleared{how: "restarted"}`。内核在自己的启动循环之后稳定时，`SafeMode::settled("andromedad")` 同样放开，审计 `how: "settled"`（第 8 步的启动计数，#345）。标记读不了时只有关键服务的重启能清除。`rescue clear-safe-mode` 只删文件（T10）。
 - **串行**：第 2 步、启动时的决定、`clear` 与 `lisa_ready` 经同一把异步锁串行，回滚期间的 `services restart` 等它结束；标记的每次改动（第 1 步也在内）在一把不跨 `.await` 的锁下读改写，内存与文件一起改。
-- **`GET /v2/health`**：`safe_mode` 为 `{active, since, service}`（`service` 是仍被拉住的第一个服务），状态按 F06 §3.2 的顺序排在 `stopped`、`audit_unwritable` 之后、`degraded` 之前；处理时不读文件，用内存里的状态。
-- **还没接上的**：本 PR 里生产中的回滚是 `NoRollback`。T08-11 的 `fallback_at_start` 已随 #244 合并，接它的适配层在 #336（它是同步的，返回 `drift_pending` 时要先跑漂移扫描再试，适配层负责）。`NoRollback` 不算一次尝试，所以有了真正的回滚后，同一代际仍会试一次。
-  随适配层一起要落地、本 PR 还没有的（#311 复审）：
-  - `NeedsPerson` 的待处理项（`why`、`to`）目前只在标记里（`SafeMode::marker()`），`health.safe_mode` 仍是 `{active, since, service}`，doctor 也只读它；#244 决定要求的“控制台与 doctor 上的待处理项”要在回滚能回答 `NeedsPerson` 时一起接上。
-  - 运行中验证通过的回滚（以及启动后的 `lisa_ready`）删除整个标记：回滚期间另一个关键服务失败、被加进 `services` 时，它也会被一并抹掉。生产中两条路都还走不到（运行中是 `NoRollback`，启动时 #336 的门槛先一律 `NeedsPerson`）；能验证的回滚接上时，要改为只放开尝试时就在标记里的服务。
-  第 13 步把 `Entry` 交给监督器（`ServicesStart.on_critical`），把 `Booted.held` 里的服务登记为 `failed`（不拉起），`AtStart::Recovered` 时等 `lisa` 就绪后调用 `lisa_ready()`；
-  紧急停止的恢复看的是当时的标记（它拉住的全部服务），不是启动时的副本。`services restart` 端点与待处理列表随 Track C 的 `/v2/services` 与控制台。
+- **`GET /v2/health`**：`safe_mode` 为 `{active, since, service, needs_person}`（`service` 是仍被拉住的第一个服务），状态按 F06 §3.2 的顺序排在 `stopped`、`audit_unwritable` 之后、`degraded` 之前；处理时不读文件，用内存里的状态。
+  `needs_person` 是给人的待处理项（#336 review 阻塞）：标记的 `auto_rollback.result = needs_person` 时为 `{generation, to, why}`（`generation` 是 `attempted_for`，`to` 是 `good`，`why` 是 T08-11 的原话），否则为 `null`。
+  `why` 是自由文本（错误里可能有路径），viewer 看到的是 `null`（F06 §3.7 不给 viewer 理由文本）；其余主体相同。golden 在 `tests/golden/health_safe_mode.json`（`needs_person`、`needs_person_viewer`）。
+  doctor 的显示与建议的命令随 Track C（T10），控制台的待处理列表随控制台。
+- **回滚（T04-12 第二部分）**：启动时的端口是 [`fallback.rs`](../../../crates/andromeda-daemon/src/fallback.rs) 的 `FallbackToGood`，即 T08-11 的 `fallback_at_start`（#244）；
+  测试在 `tests/boot.rs` 的 `a_crash_loop_on_a_harness_generation_falls_back_to_good_at_the_start`、`a_fallback_that_needs_a_person_holds_lisa_and_says_why`、`a_fallback_takes_in_lisas_skill_text_first`、
+  `a_good_generation_the_start_would_refuse_is_not_gone_back_to`，用真实的代际库与 `LISA_HOME`。
+  - 交给它的 `SafeMode` 就是 `Earlier`，回退与否由它自己判断（条件见 F07 §4.3 的现状）。它是同步的、持代际库的锁，放在阻塞线程上跑；LISA 域文件的属组取 `kernel/` 与 `LISA_HOME` 的属组（`andromeda-init` 给的）。
+  - 返回 `drift_pending` 时先跑漂移扫描（T08-13 的 `scan`）：LISA 自己写的技能正文（自由漂移）按 `adopt` 收编，记为带污点（这里分不清期间有哪些会话，待复核标记把它交给人），
+    审计 `drift.adopted` 后 `acknowledge`，再问一次。其他漂移不在这里还原（还原的内容要作为待定变更交给人，T08-7 第二部分）：挡在路上就不回退，由启动时的 P4 或人处理。
+  - **问 T08-11 之前先查启动能不能接受 `good`**（#336 review 次要 1）：把 `good` 的覆盖层叠在现装的出厂层上物化一份视图（正是回退会做出的那一份），按第 8–10 步检查它：
+    `harness.toml` 能解析（预算）、规则与内置规则一起编译（第 9 步的 `load_rules`，同一份代码）、模型文件在内置注册表上编译（密钥是否录入只是警告），然后删掉这份视图（崩溃留下的由 T08 下一次清理视图时删）。
+    不通过就什么都不写、不问 T08-11，回答 `NotMade`（标记记 `failed`，`failed_checks` 说明是哪一步、为什么）：否则回退出来的代际会让这次和之后每次启动都在第 9 步失败，`unusable_generation_fix` 还会叫人回滚到已经是当前的那一代。
+    测试 `a_good_generation_the_start_would_refuse_is_not_gone_back_to`。
+  - 做成（`RolledBack`）后先审计 `generation.rolled_back`（顶层 `generation`、`change`；`data` 含 `previous`、`to`、`proposer`、`reason: "safe_mode"`、`warnings`），再 `acknowledge` 应用日志；`drift.adopted` 的 `data` 为 `generation`、`previous`、`paths`、`tainted`；
+    两者由 `tests/golden/fallback_audit.json` 锁定。审计写不进去时日志保留，回退照样算做成。
+    启动时什么都还没运行，T08 §4.8 第 9 步的检查除了上面那些只有 `lisa.health` 适用，由第 13 步在 `lisa` 就绪后给出（`lisa_ready`），所以回答 `Verified { lisa_health: false }`，标记保留到那时。新代际的 `meta.json` 不写 `verify`。
+  - `NeedsPerson` 原样传回（标记记 `needs_person` 与 `why`）；`AlreadyFellBack`、`NoGood`、`CurrentIsGood` 为 `NotMade`（记为 `failed`）。
+  - **偏差：生产中的闸门是 `AskFirst`，从不放行**。T08-11 的 `FallbackGate` 要对回到 `good` 的变更跑 V5–V12 并问 T02 对系统变更的判断，守护进程里这两样都还没有（V5–V12 的端口随 T08-7 第二部分）；
+    除了直接允许都算否，所以生产中 T08-11 本会做的回退都回答 `NeedsPerson`（`why` 是它的原话），标记拉住服务，等人回滚。闸门是 `StartRollback::Fallback` 的参数。
+    协调方已接受 v0.2.0 以 `AskFirst` 为过渡（2026-12-12）：条件是待处理项进入 `/v2/health`（上面）并由 doctor 显示（Track C）；真正的闸门（T08-7 第二部分）仍是 v0.2.0 的工作项，推迟时 `AskFirst` 保留（T08 §4.10）。
+  - **偏差：`AskFirst` 也记下一次尝试**（#336 review 次要 3）：`needs_person` 带 `attempted_for = N`，可 T02 从没被问过，这与 `Rollback::available()` 的约定（不让标记说一个以后的构建仍能回滚的代际已经试过）相反。
+    这是 fail safe 的：升级到有真正闸门的构建后，留下的标记仍挡住对 N 的回退（`why` 也把原因归给了没被问过的 T02），要人回滚或清除标记（`services restart`、`rescue clear-safe-mode`）；不会多做一次回退。
+  - **换掉 `AskFirst` 的前提**（#336 review 次要 2），三条都要有：
+    1. 启动时的应用日志恢复已接上（第 8 步待办的 T08-8 `recover()`，在 `ensure_active` 之前）。否则 `generation.rolled_back` 或 `drift.adopted` 写不进去、或切换后崩溃留下的日志会让之后每次应用、回滚与漂移扫描都得到 `recovery_pending`，那条审计也永远补不上；
+       第 5–7 步之间崩溃会让 LISA 域半对齐，标记从 `started` 变成 `failed(interrupted)` 拉住 `lisa`，重启 `lisa` 就跑在那棵半对齐的树上。
+    2. 闸门对回到 `good` 的变更跑 V5–V12 并问 T02（T08 §4.10），除了直接允许都算否。
+    3. 上面的路径（审计失败、中途崩溃后的恢复）有测试。
+  - **运行中不回滚**：第 13 步给监督器的仍是 `NoRollback`。运行中的内核要经 T04-11 第二部分的重载（`activation::settle`）才接得住新代际的规则、服务与日程，安全模式的回滚端口还没这样接，回滚到它底下只会让它继续执行刚离开的那一代；
+    本版里运行中的回滚也不会更早结束安全模式（`lisa_ready` 只在启动后调用）。`NoRollback` 不记为尝试，所以下一次启动在第 9 步之前回退。
+    tripwire `the_running_kernel_does_not_roll_back_yet`：换掉这个端口时它会失败，先修 #311 的两个潜伏问题（见 §7 的 T04-11）。
+- **第 13 步**（已接上）：把 `Entry` 交给监督器（`ServicesStart.on_critical`），把 `Booted.held` 里的服务登记为 `failed`（不拉起），`AtStart::Recovered` 时等 `lisa` 就绪后调用 `lisa_ready()`；
+  紧急停止的恢复看的是当时的标记（它拉住的全部服务），不是启动时的副本。**还没接上的**：`services restart` 端点与待处理列表随 Track C 的 `/v2/services` 与控制台。
   调度器暂停已随 T04-9 第二部分接上：安全模式生效（`safe_mode.health().active`）时到期的运行被跳过，见 §4.7。
 
 #### 代际激活后的重载
@@ -756,7 +782,7 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
   - `Unrecovered`、`Superseded` 与回滚自己验证失败都不进入安全模式，也不建待处理项；一个在就绪前挂住的 `lisa` 不会崩溃循环，也就触发不了安全模式（F07 §3.2）。升级由调用方处理。
   - ADR 0007（缺失的观测要显式表示）：`KernelParts::new` 读不了当前的 `[loop]` 时取默认值，应当记为未知、下一次策略重载当作已变化；`all_tools` 读不了 `tools/` 时得到空集合，于是出厂层更新后一个自检都不跑。
   - `settle` 在 `restart_lisa` 期间持有 `generations/.lock`：等 LISA 的预检 P2–P4 也拿这把锁时会死锁，届时预检要在锁外做，或由 `settle` 把锁交给它。
-  - 安全模式的回滚端口仍是 `NoRollback`（`boot.rs` 与第 13 步的 `Entry`，#336 留下）：#311 与 #336 的潜在问题（运行中回滚无条件删标记；`Verified{lisa_health: false}` 留下没人结束的 `rolled_back`）因此仍在休眠，换成 T08-11 的 `fallback::FallbackToGood`（可以用本节的端口验证）时必须先修掉。
+  - 运行中安全模式的回滚端口仍是 `NoRollback`（第 13 步的 `Entry`；启动时是 #336 的 `FallbackToGood`）：#311 与 #336 的潜在问题（运行中回滚无条件删标记；`Verified{lisa_health: false}` 留下没人结束的 `rolled_back`）因此仍在休眠，运行中换成能回滚的端口（可以用本节的端口验证）时必须先修掉。
 
 ### 4.7 调度器
 
@@ -1171,8 +1197,8 @@ v0.1 的 `andromeda-taskd` 在 macOS arm64 上实测空闲约 7.7 MB，可作为
 | T04-8 | 紧急停止与恢复 | T04-6 | M1 | 2 人日 |
 | T04-9 | 调度器 | T04-6、T11 | M2 | 3 人日 |
 | T04-10 | 确认代理内部机制 | T03、F04 的对象定义 | M2 | 4 人日 |
-| T04-11 | 代际激活后的重载对接（第二部分已做：Track A 的端口、运行中增删服务、调度器重载、`settle`；生产用的 `Applier` 随 T08-7 第二部分）；漂移扫描的接线（T08 §4.9：启动时的 P4、定时扫描、还原失败与扫描截断时升级） | T08 | M2 | 2 人日 |
-| T04-12 | 安全模式（第一部分已做：标记、进入与退出、启动时的决定、健康状态、回滚端口（对应 #244 的 `NeedsPerson` 与 `AlreadyFellBack`）；回滚随 T08-11，接线随第 13 步） | T04-6、T08 | M2 | 2 人日 |
+| T04-11 | 代际激活后的重载对接（第二部分已做：Track A 的端口、运行中增删服务、调度器重载、`settle`；生产用的 `Applier` 随 T08-7 第二部分）；漂移扫描的接线（T08 §4.9：启动时的 P4、定时扫描、还原失败与扫描截断时升级）；给第 13 步真正的回滚之前先修 #311 的两个潜伏问题（#336 review NOTE，tripwire `the_running_kernel_does_not_roll_back_yet`）：运行中验证通过的回滚无条件删除整个标记（其中可能还有别的服务），运行中的 `Verified { lisa_health: false }` 留下没人结束的 `rolled_back`（`lisa_ready` 只在启动后调用） | T08 | M2 | 2 人日 |
+| T04-12 | 安全模式（第一部分已做：标记、进入与退出、启动时的决定、健康状态、回滚端口（对应 #244 的 `NeedsPerson` 与 `AlreadyFellBack`）；第二部分已做：启动时经 T08-11 的 `fallback_at_start` 回退（生产闸门 `AskFirst`，V5–V12 与 T02 接上前都要人）；运行中的回滚随 T04-11 第二部分） | T04-6、T08 | M2 | 2 人日 |
 | T04-13 | 只读接口与脱敏 DTO（v0.3） | T04-3 | M3 | 2 人日 |
 | T04-14 | vsock 宿主通道（v0.3） | T14 的协议 | M3 | 3 人日 |
 | T04-15 | 令牌式主体识别（Android，v0.4） | T16 | M4 | 2 人日 |

@@ -798,7 +798,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 **实现（T08-13）**：[`apply/drift.rs`](../../../crates/andromeda-harness/src/apply/drift.rs)，测试在 [`tests/drift.rs`](../../../crates/andromeda-harness/tests/drift.rs)。计时、10 秒合并、审计、升级与待定变更由守护进程（T04-11）与 T08-7 负责，接法见本节末尾。
 
-- **期望状态**：当前代际的 LISA 域条目；代际里没有的三个常在根文件（`mcp.json`、`channels.json`、`heartbeat.json`）期望是 T11 的占位内容（T11 §4.12：删除用占位内容表达）；`skills/andromeda-*` 期望正是出厂的系统技能（`defaults/lisa-plugin/system-skills/andromeda-*/`，P3 按此物化）。
+- **期望状态**：当前代际的 LISA 域条目；代际里没有的三个常在根文件（`mcp.json`、`channels.json`、`heartbeat.json`）期望是 T11 的占位内容（T11 §4.12：删除用占位内容表达）；`skills/andromeda-*` 期望正是出厂的系统技能（`defaults/lisa-plugin/system-skills/andromeda-*/`）。P3 物化的是编进二进制的同一份内容（`SYSTEM_SKILLS`），两份逐字节相同（T11 §4.4.5，#370）：扫描读出厂副本，P3 不读。
   - T08-8 的应用、恢复与 `lisa_mismatches` 用同一条规则：代际删除 `mcp.json` 时写回占位内容，不删文件，`lisa` 因此没有空档在根目录里抢建它。
   - 出厂的 `system-skills/` 目录不存在，是安装坏了，不是没有系统技能：扫描、回退、救援的 `tracked_lisa_paths` 与 `clear_untracked_lisa` 都以 `system_skills_missing` 拒绝，从不据此删除 `skills/andromeda-*`（ADR 0007，#370 复审）。运行中扫描出错由 T04-11 升级为 `drift.reverted{failed}`，P4 随之拒绝启动 LISA（`drift_unreverted`）。
 - **`scan`**：持锁、只读，与上述期望比对，返回 `Drift { free, protected, view, unnamed, truncated }`。
@@ -876,6 +876,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - 不再回退的情况（`AlreadyFellBack`）：已经为当前代际回退过，上一次回退失败（F07 §4.3 第 3 步：停在安全模式），或当前代际本身就是回退到 `good` 的结果。守护进程在回退后记下 `attempted_for` 并跑验证。
   - 回退不动软件包（T10 的救援回滚不碰包，F07 §4.4 软件包不阻止启动）：新代际的 `packages.toml` 是 `good` 的，已装的包留到下一次变更或 `--apply-apt`。回退根本不跑第 4 步（`Packages::Leave`），日志里也没有任何软件包记录：回退的第 5–7 步失败或崩溃时，恢复不会把一份不是 T08-10 产生的报告交给它的撤销（#244 re-review：原来回退返回一份 `{"skipped"}` 报告，以 `packages` 阶段记进日志，T08-10 的严格解析读不了它，每次启动的恢复都会失败）。
   - 返回 `drift_pending` 时，守护进程先跑漂移扫描（T08-13）再重试。
+  - 守护进程一侧（T04-12 第二部分，#336）：生产中的闸门暂为 `AskFirst`（从不放行），每次回退都要人。真正的闸门（T08-7 第二部分：V5–V12 加 T02 的判断）仍是 v0.2.0 的工作项；若推迟，`AskFirst` 保留（fail safe；协调方，2026-12-12）。
   - 出厂的第 1 代从一开始就是 `good`，而且 T08-15 不会清理它。
 - **`andromeda rescue` 的直接模式**（T10 §4.8、F07 §3.8；Track C 的要求，#339 评审后）：没有守护进程，也没有执行器。实现在 [`apply/rescue.rs`](../../../crates/andromeda-harness/src/apply/rescue.rs)。
   - **调用前提**：调用方持有 `kernel/.lock`，并在调用的线程上降到内核账户：先设附加组（含 `lisa`，对齐和清理 LISA 树要改组、删 `lisa` 的文件），再把真实、有效、保存的 GID 与 UID 设为 `andromeda`（#187）。以 root 调用时每个入口都失败即拒绝：存储拒绝属主不是有效 UID 的目录，LISA 树同样。这些检查防的是跟随 `lisa` 植入的东西，rescue 不能为此放宽。
