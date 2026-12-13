@@ -458,7 +458,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
 - **第 12 步**：绑定控制口与只读口（均 0666，按 §4.4 识别），挂上已有处理函数的端点（目前 `GET /v2/health`、`GET /v2/whoami`、`GET /v2/posture`、第 10 步的三个密钥端点、`/v2/exec` 两行、`/v2/audit` 两行、紧急停止两行、v1 任务两行、T08-7 的 `/v2/changes` 六行与 `GET /v2/harness`），其余端点为 404。
   `GET /v2/harness`（[`harness_route.rs`](../../../crates/andromeda-daemon/src/harness_route.rs)）在阻塞线程上读 `/v2/changes` 用的同一个代际存储与布局，原样序列化 T08 的 `harness_view`（T08 §4.11）；
   读不出（存储、`harness` 链接后的树，或没有当前代际）答 503 `storage_unavailable`、`details.reason` 为 `harness_view`，原始错误只进日志（含内核路径）。测试 `get_harness_serves_the_view_to_every_principal_but_tool`。
-  `/v2/changes` 的服务（`Booted.changes`）在第 10 步末尾、会话服务之后打开，读不出的变更记录让启动以 `sessions_unavailable` 失败；`serve` 期间每 30 秒跟随一次确认代理、每天清理一次结束的变更（T08 §4.6 的现状）。
+  `/v2/changes` 的服务（`Booted.changes`）在第 10 步末尾、会话服务之后打开，读不出的变更记录让启动以 `sessions_unavailable` 失败；`serve` 期间每 30 秒跟随一次确认代理、每天清理一次结束的变更；确认代理的决定、取消、过期与会话关闭在回答之前就推进对应的变更（`ChangeFollower`，T08 §4.6 的现状）。
   全部监听口共用 `limits.max_connections`（默认 256，§4.13）个连接，每个对端 UID 最多占其中四分之一（至少 1），超出的连接一接受就关闭；
   所以任何一个本地账户都占不满 0666 的控制口，operator 与 LISA 总有名额。一个连接 30 秒内两个方向都没有字节即关闭
   （[`listen.rs`](../../../crates/andromeda-daemon/src/listen.rs) 的 `ConnLimits` 与 `LimitedListener`）。这个超时也会切断一个 30 秒内不读不写的正在处理的请求
