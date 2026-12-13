@@ -79,7 +79,7 @@ LISA 连不上任何模型时无法经对话自修复（02 §3）。原因与恢
 | 紧急停止中 | 503 `stopped` | `andromeda resume` |
 
 `rescue reset-routes`：生成一个新代际，去掉 `models/providers.toml` 与 `models/routes.toml` 两个文件的覆盖，使其等于出厂层；**密钥不动**。
-在线模式下等价于操作员提交并应用这项变更（操作员提出的变更不需确认，T02 §4.10 第 3 行），验证项 `model.route` 会立即探测默认路由；
+在线模式下等价于操作员提交并应用这项变更（操作员提出的变更不需确认，T02 §4.10 第 3 行），验证项 `model.route` 会立即探测默认路由（**待实现**，负责 Track C：`rescue reset-routes` 目前在线时拒绝，T10 §4.8）；
 直接模式下不跑验证，留待下次启动（T10 §4.8）。之后若出厂路由用到的服务商没有 key，`doctor` 会指明该录入哪一个。
 
 ### 3.5 `andromedad` 起不来
@@ -128,13 +128,15 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 | 7 | `posture_config_invalid` | 78 | `[posture] force_kind: only "" or "personal" (an override can only tighten the kind), found "disposable"`（第 1 步的配置校验已拒绝这种值，这里只是兜底） | 改部署配置的 `[posture]` |
 | 7 | `posture_unrecordable` | 65 | `cannot record the posture: the audit log refused posture.determined: <错误>`（或环境报告收集不了、摘要算不出）。第 7 步在会话服务之后执行（T04 §4.3） | 腾出空间；`andromeda doctor` 看姿态 |
 | 8 | `no_usable_generation` | 65 | `no usable generation: current 17 is corrupt (object 77ab… missing) and good 15 cannot be materialized` | `rescue factory-reset --level harness` 或 `restore-backup`（回退到 `good` 接上之前，`good` 不是当前代际时 `good` 没有试过，提示的是 `rescue rollback --last-good`，T04 §4.3 现状） |
+| 8 | `boot_count_unwritable` | 65 | `cannot write /var/lib/andromeda/kernel/boot.json: <系统错误>`：启动记不下自己，崩溃循环就会无人察觉（#345 评审） | 检查 `kernel/` 的属主与剩余空间，`sudo andromeda rescue fix-perms` |
 | 9 | `builtin_policy_invalid` | 65 | `built-in policy /usr/lib/andromeda/policy/builtin.toml does not compile: <错误>` | 镜像缺陷 |
 | 9 | `generation_policy_invalid` | 65 | `generation 17 (current): its policy does not compile with the built-in rules: <文件与错误>`（内置规则单独能编译，加上当前代际的 `policy/*.toml` 才失败；读不了这个目录也是）。T04 §4.3 要求此时按第 8 步回退，回退接上之前拒绝启动 | `good` 不是当前代际时：`rescue rollback --last-good`；否则出厂默认有误是镜像缺陷，overlay 有误用 `rescue factory-reset --level harness` |
 | 10 | `gateway_bind` | 69 | `cannot listen on 127.0.0.1:7780: address in use` | 找出占用端口的进程 |
 | 10 | `secrets_config_invalid` | 78 | `[secrets]: <错误>`，或 `[secrets] backend = "host" is not available in this build` | 改正部署配置的 `[secrets]` 段 |
 | 10 | `secrets_unavailable` | 65 | `cannot open the secret store /var/lib/andromeda/kernel/secrets: <错误>` | `sudo andromeda rescue fix-perms`；文件损坏时从备份恢复 `kernel/secrets/` |
+| 10 | `secrets_unavailable` | 65 | `/var/lib/andromeda/kernel/secrets/lisa_web_token is not 64 lowercase hex characters; remove it and a new one is created`，或 `… has other names (hard links)`、`… is a symbolic link`、`… is not a regular file`（T05 §9 第 8 条） | 删除 `kernel/secrets/lisa_web_token`（有硬链接时连同它的其他名字），LISA 下次启动时重新生成；属主或权限不对（第 3 步通常已先拦下）时 `sudo andromeda rescue fix-perms` |
 | 10 | `builtin_providers_invalid` | 65 | `/usr/lib/andromeda/providers/builtin.toml does not compile: <错误>` | 镜像缺陷（T12） |
-| 10 | `sessions_unavailable` | 65 | `cannot start the session service: <错误>`（或 `the approval broker`、`the kernel context`）。会话服务在第 10 步打开密钥库之后启动（它的密钥扫描要用密钥库，T04 §4.3 现状） | `andromeda rescue status`；腾出空间或修好 `kernel/approvals/`、`kernel/sessions/` 的权限后再启动 |
+| 10 | `sessions_unavailable` | 65 | `cannot start the session service: <错误>`（或 `the approval broker`、`the kernel context`、`the change service`）。会话服务在第 10 步打开密钥库之后启动（它的密钥扫描要用密钥库，T04 §4.3 现状） | `andromeda rescue status`；腾出空间或修好 `kernel/approvals/`、`kernel/sessions/` 的权限后再启动 |
 | 12 | `socket_in_use` | 75 | `/run/andromeda/andromedad.sock is in use by another process` | 同 `instance_running` |
 
 退出码 78（配置）与 65（数据）表示重试无用：`andromeda-init` 遇到它们不再按退避重启，直接保持容器存活等操作员；VM 的 systemd 单元以 `RestartPreventExitStatus=65 78` 达到同样效果（§11 第 3 条）。
@@ -173,7 +175,7 @@ andromedad: startup failed at step 3 (state volume): /var/lib/andromeda/kernel/s
 |---|---|---|---|---|
 | `harness` | 全部能力覆盖：生成一个内容等于第 1 代（出厂层、覆盖为空）的新代际，LISA 域的受跟踪文件随之对齐 | 密钥、审计、代际历史、LISA 的记忆、SOUL 与会话、工作区 | 在线（`POST /v2/generations/rollback {"to": 1}`）或直接模式 | `[y/N]` |
 | `lisa` | `lisa/` 下除受跟踪配置外的一切：记忆、SOUL、会话、任务、LISA 自己的 Warden 状态；下次启动时按当前代际重新对齐受跟踪文件 | 密钥、审计、代际、Andromeda 域、工作区 | 只限直接模式 | 输入 `lisa` |
-| `all` | `generations/`、`harness.d/`、`harness`、`lisa/`、`cache/`、`logs/`；`kernel/` 下除 `audit/` 与 `.lock` 外的全部（密钥、内核签名密钥、已登记设备、会话、任务、待确认事项、变更、日程状态、用量、软件包重放记录、迁移暂存与备份、停止标志、安全模式标记、启动计数）；`workspace/`，除非 `--keep-workspace` | 审计（`rescue` 从不删除审计）、`VERSION` | 只限直接模式 | 输入 `factory-reset` |
+| `all` | `generations/`、`harness.d/`、`harness`、`lisa/`、`cache/`、`logs/`（`logs/rescue.log` 除外）；`kernel/` 下除 `audit/` 与 `.lock` 外的全部（密钥、内核签名密钥、已登记设备、会话、任务、待确认事项、变更、日程状态、用量、软件包重放记录、迁移暂存与备份、停止标志、安全模式标记、启动计数）；`workspace/`，除非 `--keep-workspace` | 审计（`rescue` 从不删除审计）、`VERSION`、`logs/rescue.log`（审计拒绝写入时 rescue 自己的记录） | 只限直接模式 | 输入 `factory-reset` |
 
 `--keep-workspace` 只对 `all` 有意义，与其他级别同用时忽略并提示。每个级别开始前追加 `rescue.invoked`（`data.args` 列出将删除的顶层路径）；删除都是幂等的，中断后重跑同一命令即可完成。
 `all` 之后的第一次启动等同首次启动：生成新的内核签名密钥、第 1 代、空的 `lisa/`，审计链在原链之后继续。
@@ -218,6 +220,14 @@ current 不可物化（对象缺失、摘要不符） → 回退到 good；good 
 
 于是只有崩溃（panic、信号）和代际相关的失败会累计启动次数，端口被占之类的问题不会让系统莫名回滚。
 
+现状（T08，Track B，#345 评审后）：andromedad 第 8 步按上面的顺序实现（[`start_recovery.rs`](../../../crates/andromeda-daemon/src/start_recovery.rs)，细节见 T04 §4.3 第 8 步的现状）。与上文的差别：
+- **回退的方式**：`attempts ≥ 3` 且当前代际不是 `good` 时，这次内核自己的崩溃循环进入安全模式（服务名 `andromedad`），由 §4.3 第 2 步的决定经同一个回滚端口回退到 `good`。这样每个代际只试一次，要人时有待处理项。
+- **计数读不了时**：挪开并按已达阈值计；计数或标记写不进去时拒绝启动（`boot_count_unwritable`）。进入安全模式的那次启动把计数清零；稳定后（60 秒内标记没有新增服务）计数清零，`andromedad` 也从标记里放开，这次循环的安全模式结束。
+- **清零的起点**：第 14 步还没有，所以从第 12 步开始服务算起（第 13 步紧随其后），60 秒内没有关键服务失败（标记没有新增服务）即清零。
+- **退回计数**：在清零之前优雅停止（TERM），或第 12 步绑不上套接字，也退回本次计数。前者既不是崩溃也与代际无关，后者是 F07-A6。
+- **被打断的激活**：保持 `current`，补写记录，没有验证结果的不回滚（不经 #244 的门槛）。验证记录为失败的变更由 `system` 回滚（T08 §4.8 第 9 步）。
+- **没做到的**：当前代际不可物化时回退到 `good`；生产中的回滚端口等 #336。
+
 ### 4.2 迁移
 
 T03 §4.2 的 `ensure_volume`，从操作员角度展开：
@@ -252,19 +262,28 @@ v <  CURRENT → 预检：可用空间 ≥ 2 × 待迁移数据量，否则 insu
 退出：services restart <名> → 删除标记并拉起 │ 回滚后的代际验证通过 → 删除标记 │ rescue clear-safe-mode → 删除文件
 ```
 
-现状（T04-12 第一部分，T04 §4.6）：标记、进入、启动时的决定、退出与健康状态已实现；标记读不了时按处于安全模式处理，所有关键服务都不拉起，只有关键服务的重启能清除它。
+现状（T04-12 第一、二部分，T04 §4.6）：标记、进入、启动时的决定与回滚、退出与健康状态已实现；标记读不了时按处于安全模式处理，所有关键服务都不拉起，只有关键服务的重启能清除它。
 关键服务的崩溃循环要等启动序列第 13 步运行监督器后才会触发进入。与上面流程的差别与补充（#311 review）：
 
 - **第 1 步**在失败服务自己的任务里做（监督器的 `OnCritical`）：先写标记，再审计这条 `service.exited{safe_mode: true}`，不经可能丢消息的通道。标记写不进去时内存里照样处于安全模式（`health.status = safe_mode`）。
   第二个关键服务失败时加入同一个标记（§5.1 的 `services`），不覆盖前一个；`services restart <名>` 只放开它自己，最后一个放开时删除标记。
 - **第 2 步的条件**另加一条：`current` 本身就是回滚到 `good` 的代际（来源 `rollback`、`to = good`）时不回滚。否则 LISA 因与代际无关的原因（磁盘满）崩溃时，每次 `lisa.health` 通过、标记删除后又会回滚一次，每次生成一个新代际。
-- **回滚**是 T08-11 的 `fallback_at_start`（#244，已合并；接它的适配层 `fallback::FallbackToGood` 在 #336。本 PR 里生产仍是 `NoRollback`：不尝试，也不记为尝试过）。它自己的条件（T08 §4.10）：
+- **回滚**是 T08-11 的 `fallback_at_start`（#244），经 T04-12 第二部分的适配器（`FallbackToGood`），**只在启动时做**（第 9 步之前）。
+  运行中的内核不回滚，也不记为尝试过，留给下一次启动：T04-11 第二部分的重载端口之前，它接不住新代际的规则、服务与日程，回滚到它底下只会让它继续执行刚离开的那一代。它自己的条件（T08 §4.10）：
   - 只在不需要人时回退：要撤销的每一代都由 harness 或 system 提出，且回到 `good` 的变更是 T02 允许 `system` 不经询问就做的。否则什么都不改，回答 `NeedsPerson {good, why}`：
-    停在安全模式，标记记下 `result = needs_person` 与 `why`，这就是给人的待处理项（控制台的待处理列表与 `doctor` 显示）。
+    停在安全模式，标记记下 `result = needs_person` 与 `why`，这就是给人的待处理项。它在 `GET /v2/health` 的 `safe_mode.needs_person`（`{generation, to, why}`，viewer 看不到 `why`；F06 §3.2 的现状）。
+    `doctor` 的显示随 Track C（T10），控制台的待处理列表随控制台；在它们接上之前，看得到它的只有 `/v2/health` 与 0600 的标记文件。
+  - **偏差：生产中的闸门从不放行**（`AskFirst`）。"T02 允许"要对回到 `good` 的变更跑 V5–V12 再问 T02，两样在守护进程里都还没接上（T08-7 第二部分），除了直接允许都算否；
+    所以生产中 T08-11 本会做的回退都回答 `NeedsPerson`（`why` 是它的原话），由人回滚（`rescue rollback --last-good`）。协调方已接受 v0.2.0 以此过渡（2026-12-12），条件见 T04 §4.6 的 T04-12 现状。
+    这次 `NeedsPerson` 也记下 `attempted_for`，可 T02 没被问过：升级到有真正闸门的构建后，留下的标记仍挡住对该代际的回退（fail safe），要人处理。
+    换掉 `AskFirst` 的前提：启动时的应用日志恢复已接上（T04 §4.3 第 8 步的待办），闸门跑 V5–V12 并问 T02，审计失败与中途崩溃的路径有测试（T04 §4.6）。
+  - 问 T08-11 之前，先按第 8–10 步检查启动能否接受叠在现装出厂层上的 `good`（规则、`harness.toml`、模型文件）；不能就不回退（记为 `failed`，说明原因），免得之后每次启动都在第 9 步失败。
   - 不再回退（`AlreadyFellBack`）：已为 `current` 回退过、上一次回退失败，或 `current` 本身就是回退到 `good` 的结果。回退不动软件包。
+  - 返回 `drift_pending`（LISA 写了扫描还没处理的受跟踪内容）时先跑漂移扫描：LISA 的技能正文按 T08-13 收编（带污点），再问一次；其他漂移不在这里还原，挡在路上就不回退（记为 `failed`），由启动时的 P4 或人处理。
+  - 做成后先审计 `generation.rolled_back`，再确认应用日志（`acknowledge`）。
 - **这次尝试**在回滚之前写进标记（`result = started`），中途崩溃也只算一次；交给 #244 的却是写入之前的 `auto_rollback`（`attempted_for`、`result == failed`），否则它会对这次尝试本身回答 `AlreadyFellBack`。
 - **启动时的回滚**在第 9 步之前：规则是回滚后代际的。此时 LISA 还没运行，`lisa.health` 不可能通过，所以回滚做成后标记保留（`result = rolled_back`），不拉住任何服务，
-  第 13 步在 `lisa` 就绪后调用 `SafeMode::lisa_ready` 才删除标记；LISA 先崩溃循环则记为 `failed`，按第 3 步停住。运行中的回滚，验证里有 `lisa.health` 通过就直接删除。
+  第 13 步在 `lisa` 就绪后调用 `SafeMode::lisa_ready` 才删除标记；LISA 先崩溃循环则记为 `failed`，按第 3 步停住。运行中的回滚（随 T04-11 第二部分），验证里有 `lisa.health` 通过就直接删除。
 - **进入与退出串行**：回滚期间到来的 `services restart` 等回滚结束再清除，回滚的最后一次写入不会把标记写回来。
 
 ### 4.4 镜像升级后的首次启动
@@ -293,6 +312,9 @@ v <  CURRENT → 预检：可用空间 ≥ 2 × 待迁移数据量，否则 insu
 | 3 | 要求输入 `restore` 确认；追加审计 `rescue.invoked`（`action = "restore_backup"`，带当前 `VERSION` 与 `NAME`） | 审计写不进去：不执行（`--without-audit` 见 T10） |
 | 4 | 从高到低逐级撤销：journal 记 `{from,to,phase:"undo"}` → 清单里迁移新建的文件移到 `migrations/undone/<to>-<UTC 时间>/` → 被替换的原文件从 `backup/<from>/` `rename` 回原位 → 原子写 `VERSION = from` | 中断后重跑同一命令：journal 记着进度，每个 `rename` 都幂等 |
 | 5 | 打印下一步：应当用支持该 schema 的镜像启动；“用更新的镜像启动会再次迁移” | — |
+
+现状偏差（T10-17，#326）：T03 的 `restore_backup` 在一次调用里先校验再撤销，没有只校验的入口，所以 v0.2 的 `rescue restore-backup` 在第 3 步（确认与 `rescue.invoked`）之后才做第 2 步的校验；
+被拒时什么都不改，但审计里已有一条 `rescue.invoked`。T03 提供只校验的入口后改回上表的顺序（T03 §9 第 7 条）。
 
 审计与 `lisa/` 不参与撤销：迁移不改写审计（§3.6），也不碰 LISA 域。局限要写清楚：迁移之后由新版本**新写入**、旧版本不认识的数据（例如新格式的会话记录）不在清单里，
 撤销后由旧版本按各模块的损坏规则处理（T03 §4.3.4：会话日志损坏即关闭并保留证据）。所以撤销应在发现问题后尽快做。
@@ -432,7 +454,7 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 
 | 文件 | 所属 | 内容 |
 |---|---|---|
-| `kernel/boot.json` | 本文、T04 | `{"v":1,"generation":17,"attempts":1,"last_attempt_at":"…"}`（§4.1） |
+| `kernel/boot.json` | 本文、T04 | `{"v":1,"generation":17,"attempts":1,"last_attempt_at":"…"}`（§4.1）。回退的尝试记在安全模式的标记里，不在这里 |
 | `kernel/packages/state.json` | T12 §4.12 提议、T08 | 上一次重放时的 `build_id` 与结果（§4.4） |
 | `kernel/migrations/journal.json`、`work/<to>/`、`backup/<from>/` | T03 §4.2 | 迁移进度、暂存与被替换的原文件 |
 | `kernel/migrations/backup/<from>/manifest.json` | 本文向 T03 提议 | 撤销迁移所需的清单，见下 |

@@ -480,6 +480,125 @@ async fn proxy_requests_are_handed_off() {
     assert!(all.contains("not a gateway request"), "{all}");
 }
 
+/// T11 §9 #13 (way 1): LISA's model call through its proxy agent, the line
+/// `lisa-proxy-call.json` pins against LISA 016c44cf (absolute form to the
+/// gateway's own origin, the proxy credential in `Proxy-Authorization`),
+/// is the gateway's: the token decides, the forwarder gets it, the egress
+/// hand-off never sees it, and the credential is not forwarded.
+/// Adversarial: were it handed off (classified as the proxy's), the answer
+/// would be the proxy's.
+#[tokio::test]
+async fn lisas_proxied_model_call_is_the_gateways() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../integrations/lisa/conformance/upgrade/lisa-proxy-call.json"
+    ))
+    .unwrap();
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let port = harness.address.port().to_string();
+    let line = fixture["line"].as_str().unwrap().replace("<port>", &port);
+    let body = r#"{"model":"claude-sonnet-4-5","messages":[]}"#;
+    let request = format!(
+        "{line}\r\nhost: 127.0.0.1:{port}\r\nproxy-authorization: Basic aGFybmVzcy14OnB3\r\n\
+         x-api-key: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        harness.token,
+        body.len()
+    );
+    let (status, answer) = exchange(harness.address, request.as_bytes()).await;
+    assert_eq!(status, 200, "{answer}");
+    assert!(!answer.starts_with("proxy got"), "{answer}");
+    let seen = json_body(&answer);
+    assert_eq!(seen["provider"], "anthropic");
+    assert_eq!(seen["body"], body);
+    let headers: Vec<&str> = seen["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h.as_str().unwrap())
+        .collect();
+    assert!(!headers.contains(&"proxy-authorization"), "{headers:?}");
+    // Without the token, the proxy credential is no substitute: 401.
+    let anonymous = format!(
+        "{line}\r\nhost: 127.0.0.1:{port}\r\nproxy-authorization: Basic aGFybmVzcy14OnB3\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (status, answer) = exchange(harness.address, anonymous.as_bytes()).await;
+    assert_eq!(status, 401, "{answer}");
+    // `localhost` names the same origin.
+    let named = String::from_utf8(post(
+        &format!("http://localhost:{port}/anthropic/v1/messages"),
+        &[
+            ("x-api-key", &harness.token),
+            ("content-type", "application/json"),
+        ],
+        body,
+    ))
+    .unwrap();
+    let (status, answer) = exchange(harness.address, named.as_bytes()).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(json_body(&answer)["provider"], "anthropic");
+}
+
+/// T11 §9 #13 (way 1), adversarial: nothing loops back into a local
+/// service through the listener. `CONNECT` to the gateway's own origin or
+/// any loopback address, and absolute form to another loopback port,
+/// `localhost` elsewhere or `[::1]`, are 403 from the gateway, never handed
+/// to the proxy; another host still is. On a kept-alive gateway
+/// connection, a later absolute-form request to the own origin is served,
+/// one to elsewhere is not the gateway's, one to loopback is 403.
+#[tokio::test]
+async fn loopback_destinations_never_reach_the_proxy() {
+    let harness = start(Some(PEER), GatewayConfig::default()).await;
+    let port = harness.address.port();
+    let other = port.wrapping_add(1);
+    for request in [
+        format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\n\r\n"),
+        format!("CONNECT localhost:{port} HTTP/1.1\r\nhost: localhost\r\n\r\n"),
+        "CONNECT [::1]:22 HTTP/1.1\r\nhost: x\r\n\r\n".to_owned(),
+        format!("GET http://127.0.0.1:{other}/ HTTP/1.1\r\nhost: x\r\n\r\n"),
+        "GET http://localhost:6379/ HTTP/1.1\r\nhost: x\r\n\r\n".to_owned(),
+        format!("GET http://[::1]:{port}/ HTTP/1.1\r\nhost: x\r\n\r\n"),
+        format!("GET http://harness-x:pw@127.0.0.1:{port}/ HTTP/1.1\r\nhost: x\r\n\r\n"),
+    ] {
+        let (status, answer) = exchange(harness.address, request.as_bytes()).await;
+        assert_eq!(status, 403, "{request}: {answer}");
+        assert!(!answer.contains("proxy got"), "{request}: {answer}");
+        assert_eq!(json_body(&answer)["error"], "forbidden", "{answer}");
+    }
+    let (status, answer) = exchange(
+        harness.address,
+        b"GET http://example.com/ HTTP/1.1\r\nhost: example.com\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    assert!(answer.starts_with("proxy got"), "{answer}");
+
+    let pipelined = format!(
+        "GET http://127.0.0.1:{port}/openai/models HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\n\r\n\
+         GET http://127.0.0.1:{port}/openai/models HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {token}\r\n\r\n\
+         GET http://127.0.0.1:{other}/ HTTP/1.1\r\nhost: x\r\n\r\n\
+         GET http://example.com/ HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n",
+        token = harness.token
+    );
+    let mut stream = TcpStream::connect(harness.address).await.unwrap();
+    stream.write_all(pipelined.as_bytes()).await.unwrap();
+    let mut all = String::new();
+    tokio::time::timeout(Duration::from_secs(15), stream.read_to_string(&mut all))
+        .await
+        .unwrap()
+        .unwrap();
+    let statuses: Vec<&str> = all
+        .match_indices("HTTP/1.1 ")
+        .map(|(i, _)| &all[i + 9..i + 12])
+        .collect();
+    // The first two are the gateway's own answer (this harness stores no
+    // OpenAI key): served, not handed off.
+    assert_eq!(statuses, ["422", "422", "403", "400"], "{all}");
+    assert!(all.matches("secret_missing").count() >= 2, "{all}");
+    assert!(!all.contains("proxy got"), "{all}");
+}
+
 /// Linux: `/proc/net/tcp` names the uid of the client end of a loopback
 /// connection: this process's own.
 #[cfg(target_os = "linux")]

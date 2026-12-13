@@ -7,10 +7,10 @@
 //!   restart the services when personal mounts appear (T06 §4.14);
 //! - the rest of step 8 (the boot counter, the fallback, recovery,
 //!   factory updates): Track B's T08 stack;
-//! - steps 10–11 (the model gateway and LISA's token): Track C, T05,
-//!   through [`crate::gateway::LisaEnvSource`]; until they land,
-//!   `gateway::NoGateway` stands in and `lisa` waits;
 //! - step 13 (this module) and step 14 (the scheduler, T04-9): Track A.
+//!
+//! Steps 10–11 hand step 13 [`crate::gateway::LisaEnvSource`]
+//! (`gateway::LisaTokens`): a new token for every start of `lisa`.
 //!
 //! Step 13 ([`start_services`]) runs the supervisor over the built-in
 //! `lisa` (T11 §4.2.2) and the current generation's
@@ -274,6 +274,39 @@ pub struct KernelRequests {
     pub posture: CurrentPosture,
     /// What each spawn hid, for [`restart_on_new_mounts`].
     pub hidden: Arc<HiddenAtSpawn>,
+    /// Step 10's egress proxy: `lisa` gets a `harness-*` credential of its
+    /// own for each start (T06 §4.9.3; coordinator 2026-12-13, T11 §9
+    /// #13). A generation's service gets none: it has no network in
+    /// v0.2.0. `None`: no proxy, no proxy variables.
+    pub egress: Option<andromeda_executor::EgressConfig>,
+    /// The `harness-*` credential of the `lisa` spawn in progress.
+    pub issued: HarnessIssued,
+}
+
+/// The spawn whose `harness-*` credential is live: one at a time, revoked
+/// before the next start's is issued and whenever the attempt ends.
+///
+/// `ended` does not name the attempt, so revoking takes whatever spawn is
+/// recorded. That relies on the supervisor running a service's attempts
+/// one after another: `Service::after` calls `ended` before the next
+/// attempt's `request` (#404 review). An end processed after the next
+/// start's request would revoke the new spawn's credential: safe (LISA's
+/// proxied requests get 407 until its next start), but an outage.
+#[derive(Debug, Default)]
+pub struct HarnessIssued(std::sync::Mutex<Option<SpawnId>>);
+
+impl HarnessIssued {
+    /// Revoke the live credential, if any, in `table`.
+    fn revoke(&self, table: &andromeda_executor::egress::CredentialTable) {
+        let spawn = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(spawn) = spawn {
+            table.revoke(andromeda_executor::egress::CredentialKind::Harness, spawn);
+        }
+    }
 }
 
 /// The built-in `lisa`: only it may run as the harness account.
@@ -316,22 +349,55 @@ impl ServiceRequests for KernelRequests {
                 .check(&self.paths)
                 .await
                 .map_err(RequestError::Fatal)?;
-            let env = self
-                .lisa
-                .for_next_start()
-                .await
-                .map_err(RequestError::Unavailable)?;
+            let env = self.lisa.for_next_start().await.map_err(|e| match e {
+                crate::gateway::LisaEnvError::Unavailable(why) => RequestError::Unavailable(why),
+                crate::gateway::LisaEnvError::Broken(why) => RequestError::Refused(why),
+            })?;
             let unset: Vec<&str> = env.unset.iter().map(String::as_str).collect();
             request.env = launch::environment(&self.paths, &env.set, &unset, &env.web_token)
                 .map_err(|e| RequestError::Refused(e.to_string()))?;
             request.network = NetworkNeed::GatewayOnly;
+            // LISA's own proxied traffic (`web_fetch`): a `harness-*`
+            // credential for this spawn alone, the previous one revoked
+            // first. Model calls stay on this host: NO_PROXY keeps the
+            // loopback off the proxy for a client that honours it; one that
+            // does not (LISA 016c44cf) sends its absolute-form request to
+            // 7780, which serves its own origin as a gateway request (#403),
+            // and every other loopback destination, CONNECT included, is
+            // refused. Only the uppercase names; ALL_PROXY stays unset
+            // (T05 §4.5.4).
+            if let Some(egress) = &self.egress {
+                self.issued.revoke(&egress.credentials);
+                let andromeda_executor::envbuild::ProxyUrl(url) = egress.credentials.issue(
+                    andromeda_executor::egress::CredentialKind::Harness,
+                    spawn_id,
+                    andromeda_executor::egress::EgressGrant::Live,
+                    egress.listen,
+                );
+                *self
+                    .issued
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(spawn_id);
+                request.env.insert("HTTPS_PROXY".into(), url.clone());
+                request.env.insert("HTTP_PROXY".into(), url);
+                request
+                    .env
+                    .entry("NO_PROXY".into())
+                    .or_insert_with(|| "127.0.0.1,localhost,::1".into());
+            }
             Ok(request)
         })
     }
 
-    /// T11 §4.2.2: LISA's token goes when LISA stops, fails or is held.
+    /// T11 §4.2.2: LISA's token goes when LISA stops, fails or is held,
+    /// and its `harness-*` credential with it (every end of an attempt
+    /// comes here: an exit, a crash, a stop, a failure to start).
     fn ended(&self, service: &ServiceManifest) -> BoxFut<'_, ()> {
         let lisa = is_lisa(service);
+        if lisa && let Some(egress) = &self.egress {
+            self.issued.revoke(&egress.credentials);
+        }
         Box::pin(async move {
             if lisa && let Err(error) = self.lisa.revoke().await {
                 tracing::warn!(%error, "LISA's gateway token could not be revoked");
@@ -412,6 +478,8 @@ pub struct ServicesStart<'a> {
     pub posture: CurrentPosture,
     /// What each spawn hid.
     pub hidden: Arc<HiddenAtSpawn>,
+    /// Step 10's egress proxy, for `lisa`'s `harness-*` credential.
+    pub egress: Option<andromeda_executor::EgressConfig>,
     pub audit: Arc<dyn ServiceAudit>,
     /// Safe mode's step 1, run by a failing critical service's own task
     /// before its failure is audited (T04-12, F07 §4.3).
@@ -498,6 +566,8 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
         stopped: Arc::clone(&s.stopped),
         posture: Arc::clone(&s.posture),
         hidden: Arc::clone(&s.hidden),
+        egress: s.egress.clone(),
+        issued: HarnessIssued::default(),
     });
     let start = |services: Vec<ServiceManifest>| {
         let parked = parked(&services);
@@ -528,16 +598,25 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
 }
 
 /// The emergency stop's hooks in production (T04-8, T04 §4.9): what a stop
-/// and a resume do to step 13's services. The helper's `kill_all` and
-/// `unblock` come with step 7's link, and the gateway's switch with steps
-/// 10–11's gateway; until then those hooks do nothing.
+/// and a resume do to step 13's services: the helper's `kill_all` and
+/// `unblock` through step 7's link (with no helper connected they fail,
+/// and the stop is recorded incomplete), and the gateway's switch
+/// (`GatewayStop`, #315).
 pub struct KernelStopHooks {
     supervisor: Arc<Supervisor>,
     safe_mode: SafeMode,
     /// Step 7's link: `kill_all` and `unblock` (T06 §4.12.8).
     helper: Option<crate::posture::HelperLink>,
+    /// The executor service: the stop's `kill_all{tool}` goes through it,
+    /// so the executions it ends are recorded `stopped` (§4.12.8, #349
+    /// review), not `signaled`.
+    executor: Option<Arc<andromeda_executor::ExecService>>,
+    /// Step 10's switch (#315): the stop refuses the gateway's requests,
+    /// cuts its streams and revokes every token; the resume clears it.
+    gateway: crate::gateway::GatewayStop,
     /// What the stop stopped, and what step 13 registered stopped during
-    /// one: what the resume starts again.
+    /// one: what the resume starts again, with whatever is listed with the
+    /// stop's detail by then (a reload's, #340 follow-up).
     stopped: StdMutex<BTreeSet<String>>,
 }
 
@@ -548,6 +627,7 @@ impl KernelStopHooks {
     pub fn new(
         supervisor: Arc<Supervisor>,
         safe_mode: SafeMode,
+        gateway: crate::gateway::GatewayStop,
         parked: &BTreeMap<String, Parked>,
     ) -> Self {
         let stopped = parked
@@ -559,6 +639,8 @@ impl KernelStopHooks {
             supervisor,
             safe_mode,
             helper: None,
+            executor: None,
+            gateway,
             stopped: StdMutex::new(stopped),
         }
     }
@@ -567,6 +649,13 @@ impl KernelStopHooks {
     #[must_use]
     pub fn with_helper(mut self, link: crate::posture::HelperLink) -> Self {
         self.helper = Some(link);
+        self
+    }
+
+    /// The stop's `kill_all{tool}` goes through `executor` when there is one.
+    #[must_use]
+    pub fn with_executor(mut self, executor: Option<Arc<andromeda_executor::ExecService>>) -> Self {
+        self.executor = executor;
         self
     }
 
@@ -592,8 +681,10 @@ impl KernelStopHooks {
 }
 
 impl StopHooks for KernelStopHooks {
-    fn gateway(&self, _stopped: bool) -> HookFuture<'_, Result<(), String>> {
-        Box::pin(async { Ok(()) })
+    /// The stop's flag is already set (cleared, for the resume): a token
+    /// being issued is revoked with the rest (`GatewayStop::set_stopped`).
+    fn gateway(&self, stopped: bool) -> HookFuture<'_, Result<(), String>> {
+        Box::pin(async move { self.gateway.set_stopped(stopped).await })
     }
 
     /// `kill_all{account: tool, block_new: true}` (T06 §4.12.8): agent
@@ -601,8 +692,22 @@ impl StopHooks for KernelStopHooks {
     /// generation's tool services: the supervisor counts their exits as
     /// the stop's, not crashes (`KernelRequests::stopping`), and the next
     /// hook remembers them for the resume.
+    ///
+    /// Through the executor service when there is one: it marks its running
+    /// executions `stopped` first (T06 §4.12.8), then asks the same helper.
     fn kill_agents(&self) -> HookFuture<'_, Result<u64, String>> {
-        Box::pin(self.kill(&[Account::Tool], true))
+        Box::pin(async move {
+            match &self.executor {
+                Some(executor) => {
+                    let ok = executor
+                        .kill_all(&[Account::Tool], true)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(u64::from(ok.killed_spawns) + u64::from(ok.swept_pids.unwrap_or(0)))
+                }
+                None => self.kill(&[Account::Tool], true).await,
+            }
+        })
     }
 
     /// Every service that runs or would run is stopped (TERM, then KILL
@@ -650,7 +755,20 @@ impl StopHooks for KernelStopHooks {
                     .await
                     .map_err(|e| e.to_string()),
             };
-            let names = std::mem::take(&mut *self.stopped());
+            let mut names = std::mem::take(&mut *self.stopped());
+            // And what was parked with the stop's detail since it ran: a
+            // service a reload added, or kept parked, while the stop was in
+            // force (#340 follow-up).
+            names.extend(
+                self.supervisor
+                    .status()
+                    .into_iter()
+                    .filter(|s| {
+                        s.state == crate::supervisor::ServiceState::Stopped
+                            && s.detail.as_deref() == Some(crate::supervisor::STOPPED_DETAIL)
+                    })
+                    .map(|s| s.name),
+            );
             let critical: BTreeSet<String> = self
                 .supervisor
                 .status()
