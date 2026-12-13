@@ -1196,6 +1196,13 @@ mod tests {
             refused("write", &json!({"path": "dangling", "content": "x"}), &root),
             "invalid_tool_input"
         );
+        // Below a regular file nothing can be told (lstat: ENOTDIR): refused,
+        // not taken for a new file (#394 review).
+        std::fs::write(root.join("file"), "x").unwrap();
+        assert_eq!(
+            refused("write", &json!({"path": "file/x", "content": "x"}), &root),
+            "invalid_tool_input"
+        );
         std::os::unix::fs::symlink(root.join("elsewhere/sub"), root.join("alias")).unwrap();
         let read = actions("read", &json!({"path": "../x"}), &root.join("alias")).unwrap();
         assert_eq!(

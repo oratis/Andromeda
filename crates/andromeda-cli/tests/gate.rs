@@ -620,6 +620,7 @@ fn a_lisa_session_id_maps_to_a_session_and_untracked_surfaces_start_tainted() {
 
     // A Web session starts untainted when Warden has nothing on it.
     let home = warden_home(None);
+    session_log(home.path(), "1764774000-a1b2c3");
     let server = serve(script(vec![allow()]));
     let web = [
         ("TOOL_NAME", "bash"),
@@ -906,6 +907,9 @@ fn sessions_resolve_in_the_documented_order() {
         ("TOOL_INPUT", "{\"command\":\"ls\"}"),
         ("ANDROMEDA_SESSION", SESSION),
         ("SESSION_ID", "lisa-1"),
+        // The surface does not matter here; one not set would read LISA's
+        // log, which this test has none of (`hook::lisa_cwd`).
+        ("ANDROMEDA_LISA_SURFACE", "cli"),
     ];
     assert_eq!(
         run(&server.path, &["pre", "--session", OTHER], &env)
@@ -1129,6 +1133,7 @@ fn a_warden_tainted_web_session_is_tainted_before_authorization() {
     // A new Web session (201, mapped from SESSION_ID): no untracked taint,
     // but Warden's record is imported before the authorization.
     let home = warden_home(Some(&["s9"]));
+    session_log(home.path(), "s9");
     let server = serve(script(vec![allow()]));
     let env = [
         ("TOOL_NAME", "bash"),
@@ -1158,6 +1163,7 @@ fn an_unreliable_warden_record_taints_the_web_session() {
     let directory = warden_home(None);
     std::fs::create_dir(directory.path().join("warden/tainted.json")).unwrap();
     for home in [&missing, &directory] {
+        session_log(home.path(), "s9");
         let server = serve(script(vec![allow()]));
         let env = [
             ("TOOL_NAME", "bash"),
@@ -1298,7 +1304,22 @@ fn expired() -> Value {
 
 /// A Web conversation mapped through `client_ref`, with Warden's record of
 /// it as tainted.
+/// LISA's log of session `id` under `home`, its first line the header
+/// (`hook::lisa_cwd` requires it on the Web surface, #394 review).
+fn session_log(home: &Path, id: &str) {
+    std::fs::create_dir_all(home.join("sessions")).unwrap();
+    std::fs::write(
+        home.join(format!("sessions/{id}.jsonl")),
+        format!(
+            "{}\n",
+            json!({"type": "session", "id": id, "cwd": "/workspace"})
+        ),
+    )
+    .unwrap();
+}
+
 fn mapped_web(home: &Path) -> Vec<(&'static str, String)> {
+    session_log(home, "1764774000-a1b2c3");
     vec![
         ("TOOL_NAME", "bash".into()),
         ("TOOL_INPUT", "{\"command\":\"cargo test\"}".into()),

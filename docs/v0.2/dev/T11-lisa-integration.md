@@ -396,7 +396,8 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
  0 安装 SIGTERM、SIGINT、SIGHUP 处理（signal-hook，安全接口；具体 API 待核实）：收到即写 TIMEOUT 文案并 exit(2)；
    安装 panic 钩子：exit(2)；起算总期限 deadline0 = 启动时刻 + <W>
  1 解析环境；TOOL_NAME 缺失 → 退出 2
- 2 cwd = LISA 运行本次文件工具的目录（hook::lisa_cwd，§4.6 的实现规则）：Web 表面取会话头的 cwd、按 resolveChatWorkspaceRoot 解析，会话头读不出 → 退出 2；其他表面取 CLAUDE_PROJECT_DIR 原样
+ 2 cwd = LISA 运行本次文件工具的目录（hook::lisa_cwd，§4.6 的实现规则）：Web 表面取会话头的 cwd、按 resolveChatWorkspaceRoot 解析，日志不存在、首行不是本会话的头（{"type":"session","id":SESSION_ID}）或读不出 → 退出 2；
+   CLI、prompt、heartbeat、channel 取 CLAUDE_PROJECT_DIR 原样；表面未设或不认识 → 两种读法都算，不一致 → 退出 2
  3 会话 S（顺序即 T10 §4.6.8 外壳的会话解析，见 §12）：
      --session → ANDROMEDA_SESSION → 由 SESSION_ID 映射：
      POST /v2/sessions {origin, client_ref:"lisa:<SESSION_ID>"}（T03 §4.8；同一 client_ref 返回已有会话，见 §4.5.4）
@@ -533,7 +534,8 @@ M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12
   这个目录（#394 评审）：CLI 等表面是 `CLAUDE_PROJECT_DIR`（会话的 cwd，`cli.ts:961`），**不**先物理解析；**Web 表面**上 LISA 的服务器不在 `CLAUDE_PROJECT_DIR`（它的 `process.cwd()`，`server.ts:6555`）里运行工具，
   而在 `resolveChatWorkspaceRoot(会话头的 cwd || process.cwd())`（`server.ts:6446`，`warden/paths.ts:95-118`）里，而且 Web 能打开任何已存的会话（CLI 建的也行）。所以 Web 上 gate 读会话头的 `cwd`，按同一规则解析：
   不宽时取其真实路径；宽（`/`、家目录、LISA_HOME 或其祖先、相对路径）时取 `LISA_CHAT_WORKSPACE`（启动时设为工作区，gate 从安装布局取，不信钩子的环境），它自己也宽或在 LISA_HOME 内时退回 cwd 的真实路径；
-  会话头读不出或没有会话 id 就拒绝。[`chat-workspace.json`](../../../integrations/lisa/conformance/upgrade/chat-workspace.json) 的 9 个用例由升级检查对照 LISA 016c44cf 的 `resolveChatWorkspaceRoot` 核对，gate 的测试用同一组。
+  会话头的 `cwd` 按原文传入（相对路径按 LISA 的规则算宽，取工作区）。Web 上被挂钩的调用之前日志一定已经存在，所以日志不存在、首行不是本会话的头（`{"type":"session","id":SESSION_ID}`）、读不出或没有会话 id 都拒绝（ADR 0007）。
+  表面未设或不认识时（例如没带 `ANDROMEDA_LISA_SURFACE` 启动的 `lisa serve --web`），两种读法都算，不一致就拒绝，否则那个缺口会回来（#394 复审）。[`chat-workspace.json`](../../../integrations/lisa/conformance/upgrade/chat-workspace.json) 的 9 个用例由升级检查对照 LISA 016c44cf 的 `resolveChatWorkspaceRoot` 核对，gate 的测试用同一组。
   路径是否为符号链接读不出（`lstat` 报 NotFound 以外的错）时拒绝，不当作“不是链接”。
   然后像 LISA 的 Warden（`fileMutationTargets`，`classify.ts:288-307`）一样判定两个文件：**目录项**（真实的父目录加最后一级名字，最后一级不跟随：LISA 用临时文件加 `rename` 写、用 `unlink` 删，都作用在目录项上），
   以及目录项是符号链接时它**指向的文件**（读会跟随它）。两者各成一个动作，再折叠工作区别名。最后一级是悬空链接时拒绝。
