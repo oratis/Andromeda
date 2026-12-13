@@ -117,7 +117,7 @@ fn the_change_tools_are_listed_in_order() {
             "andromeda_change_preview",
             "andromeda_change_apply",
             "andromeda_change_status",
-            "andromeda_change_withdraw",
+            "andromeda_change_retract",
             "andromeda_generation_list",
             "andromeda_generation_diff",
             "andromeda_rollback_request",
@@ -270,7 +270,7 @@ fn withdraw_and_apply_send_the_session() {
     };
     let result = call(
         &daemon,
-        "andromeda_change_withdraw",
+        "andromeda_change_retract",
         &json!({"change": CHANGE}),
     );
     assert_eq!(result["isError"], false, "{result}");
@@ -281,7 +281,7 @@ fn withdraw_and_apply_send_the_session() {
 
     let unclaimed = Daemon::default();
     for (tool, input) in [
-        ("andromeda_change_withdraw", json!({"change": CHANGE})),
+        ("andromeda_change_retract", json!({"change": CHANGE})),
         (
             "andromeda_change_apply",
             json!({"change": CHANGE, "expected_digest": DIGEST}),
@@ -486,7 +486,7 @@ fn the_change_tools_ask_only_for_their_endpoints() {
         ),
         ("andromeda_change_status", json!({"change": CHANGE})),
         ("andromeda_change_status", json!({"state": "approved"})),
-        ("andromeda_change_withdraw", json!({"change": CHANGE})),
+        ("andromeda_change_retract", json!({"change": CHANGE})),
         ("andromeda_generation_list", json!({"before": 9})),
         ("andromeda_generation_diff", json!({"from": 17, "to": 15})),
         (
@@ -900,13 +900,13 @@ fn change_results_are_locked() {
         ),
         (
             &rules,
-            "andromeda_change_withdraw",
+            "andromeda_change_retract",
             "forbidden",
             json!({"change": CHANGE}),
         ),
         (
             &invalid,
-            "andromeda_change_withdraw",
+            "andromeda_change_retract",
             "revision_conflict",
             json!({"change": CHANGE}),
         ),
@@ -970,7 +970,7 @@ fn change_results_are_locked() {
         ),
         (
             &ok,
-            "andromeda_change_withdraw",
+            "andromeda_change_retract",
             "ok",
             json!({"change": CHANGE}),
         ),
