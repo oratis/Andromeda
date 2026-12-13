@@ -326,7 +326,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
       - 回滚产生的代际（人提的 `rollback_to` 也是变更记录）、漂移采纳都按它自己的验证结果报告，不假定通过；回滚被 LISA 的写入挡住时报告为仍是当前、未验证，不报告为已回滚（复审次要 1）。
       - 没有日志时，变更的软件包步骤装了什么不知道，`packages_left` 记 `null`，不记空（ADR 0007，复审次要 4）。
     - **激活的审计**：首次启动写第 1 代、出厂层更新写新代际，各记一条 `generation.activated`（`source` 为 `factory` 或 `factory_update`）。覆盖层被丢弃时带 `overlay_dropped`，这条记录就是给 operator 的通知（另有日志）。
-      出厂层更新里覆盖仍压着新出厂内容的文件（冲突项）记在同一条的 `conflicts`、`conflict_paths`（前 32 条）、`conflicts_unlisted`，覆盖保留与否记在 `overlay`（`kept` / `dropped`；丢弃时冲突项为 0）（T08 T08-14 的“冲突项”，发布项 30），另记一条警告日志；
+      出厂层更新里覆盖仍压着新出厂内容的文件（冲突项）记在同一条的 `conflicts`、`conflict_paths`（前 32 条）、`conflicts_unlisted`，覆盖保留与否记在 `overlay`（`kept` / `dropped`；丢弃时冲突项为 0）（T08 T08-14 的“冲突项”，发布项 30），
+      冲突项是否确切记在 `conflicts_exact`（旧出厂列表读不了时为 `false`，是上限），另记一条警告日志；当前代际是 `factory_update` 而审计里没有它的这条记录时（上次启动在激活与记录之间结束），按元数据补写一次（#410 评审）；
       激活结果是 `Booted.activated`（`Activation`，带全部冲突项）。
     - **启动计数**（`kernel/boot.json`，F07 §5.1 的格式，0600，原子写）：每次启动在激活当前代际之后计一次。
       - 同一代际已有 3 次没稳定、且 `good` 存在而不是当前代际时，这次内核自己的崩溃循环进入安全模式（服务名 `andromedad`）。紧接着的安全模式决定按 F07 §4.3 第 2 步经启动的回滚端口回退到 `good`：每个代际一次，要人时是标记里的待处理项（#345 评审阻塞 1）。

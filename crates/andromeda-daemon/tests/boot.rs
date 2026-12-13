@@ -4216,6 +4216,215 @@ fn last_activation(f: &Fixture) -> Value {
         .expect("a generation.activated record")
 }
 
+/// The `generation.activated` records for generation `n`.
+fn activations_of(f: &Fixture, n: u64) -> Vec<Value> {
+    f.audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "generation.activated" && r["data"]["generation"] == n)
+        .collect()
+}
+
+/// A factory update over an overlay (generation 2) that keeps its own
+/// `policy/50-confirm.toml`, which the new factory layer also changes (one
+/// conflict), with another factory file changed too.
+fn stage_factory_update(f: &Fixture) {
+    let factory = f.dir.path().join("lib/defaults/harness/policy");
+    let confirm = fs::read_to_string(factory.join("50-confirm.toml")).unwrap();
+    write_generation(
+        &f.home(),
+        2,
+        "policy/50-confirm.toml",
+        &format!("{confirm}\n# pinned by the operator\n"),
+    );
+    fs::write(
+        factory.join("50-confirm.toml"),
+        format!("{confirm}\n# a newer factory version\n"),
+    )
+    .unwrap();
+    let egress = fs::read_to_string(factory.join("10-egress.toml")).unwrap();
+    fs::write(
+        factory.join("10-egress.toml"),
+        format!("{egress}\n# newer too\n"),
+    )
+    .unwrap();
+}
+
+/// #410 review: a start that made a factory update current and ended (or
+/// had the append refused) before `generation.activated` was written. Here
+/// the update is made current outside the kernel, exactly that state. The
+/// next start finds the current generation a factory update with no record
+/// and writes it from the generation's metadata (the same fields and
+/// summary); a start after that writes no second one.
+#[tokio::test]
+async fn a_factory_update_without_its_record_gets_it_from_the_metadata_once() {
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, ensure_active};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    stage_factory_update(&f);
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let started = ensure_active(&store, &Layout::of(&paths), Utc::now()).unwrap();
+    let update = started.factory_update.expect("the update, made current");
+    assert_eq!(update.generation.get(), 3);
+    assert!(activations_of(&f, 3).is_empty(), "not recorded");
+
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.activated, None, "nothing made current at this start");
+    kernel.stop("test").await;
+    let records = activations_of(&f, 3);
+    assert_eq!(records.len(), 1, "{records:?}");
+    let data = &records[0]["data"];
+    assert_eq!(data["source"], "factory_update");
+    assert_eq!(data["previous"], 2);
+    assert_eq!(data["overlay"], "kept");
+    assert_eq!(data["conflicts"], 1);
+    assert_eq!(
+        data["conflict_paths"],
+        serde_json::json!(["andromeda:policy/50-confirm.toml"])
+    );
+    assert_eq!(data["conflicts_exact"], true);
+    assert!(
+        records[0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("keeps its own content in 1 file(s)"),
+        "{}",
+        records[0]
+    );
+
+    f.boot().await.unwrap().stop("test").await;
+    assert_eq!(activations_of(&f, 3).len(), 1, "no second record");
+}
+
+/// #410 review (ADR 0007): when the earlier factory layer's listing cannot
+/// be read (here it is damaged), every overlay path the new layer has is
+/// counted: the record says so (`conflicts_exact: false`, a flag viewers
+/// see too) and its summary gives the count as an upper bound.
+#[tokio::test]
+async fn a_damaged_factory_listing_makes_the_conflicts_an_upper_bound() {
+    use andromeda_core::GenerationId;
+    use andromeda_harness::store::GenerationStore;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let digest = store
+        .manifest(GenerationId::new(1).unwrap())
+        .unwrap()
+        .factory_digest;
+    stage_factory_update(&f);
+    fs::write(
+        paths
+            .generations_dir()
+            .join("factory")
+            .join(format!("{digest}.json")),
+        "not a listing",
+    )
+    .unwrap();
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel.activated.clone().expect("a factory update");
+    assert!(!activation.conflicts_exact);
+    let (status, viewed) = call(
+        &kernel.viewer_router(),
+        f.me + 3,
+        "GET",
+        "/v2/audit?kind=generation.activated&limit=1",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{viewed}");
+    assert_eq!(
+        viewed["records"][0]["data"]["conflicts_exact"], false,
+        "{viewed}"
+    );
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["conflicts_exact"], false);
+    assert_eq!(record["data"]["conflicts"], 1);
+    assert!(
+        record["summary"].as_str().unwrap().contains(
+            "may keep its own content in up to 1 file(s) it also changed (the earlier factory listing could not be read)"
+        ),
+        "{record}"
+    );
+}
+
+/// #410 review: the record's data, locked for Track C (#411): the first
+/// start, a factory update that keeps the overlay (one conflict), one that
+/// drops it, and one whose conflicts are an upper bound. A dropped
+/// overlay's reason is the check's text, so it is shown as `<reason>`.
+#[tokio::test]
+async fn the_activation_record_is_golden() {
+    use andromeda_core::GenerationId;
+    use andromeda_harness::store::GenerationStore;
+    let data = |record: Value| {
+        let mut data = record["data"].clone();
+        if data["overlay_dropped"].is_string() {
+            data["overlay_dropped"] = Value::from("<reason>");
+        }
+        data
+    };
+    let mut cases = serde_json::Map::new();
+
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    cases.insert("first_start".into(), data(last_activation(&f)));
+    stage_factory_update(&f);
+    f.boot().await.unwrap().stop("test").await;
+    cases.insert("kept".into(), data(last_activation(&f)));
+
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[
+            ("harness.toml", "not toml ["),
+            ("notes/kept.txt", "the overlay's\n"),
+        ],
+    );
+    let notes = f.dir.path().join("lib/defaults/harness/notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("kept.txt"), "the factory's\n").unwrap();
+    f.boot().await.unwrap().stop("test").await;
+    cases.insert("dropped".into(), data(last_activation(&f)));
+
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let digest = store
+        .manifest(GenerationId::new(1).unwrap())
+        .unwrap()
+        .factory_digest;
+    stage_factory_update(&f);
+    fs::write(
+        paths
+            .generations_dir()
+            .join("factory")
+            .join(format!("{digest}.json")),
+        "not a listing",
+    )
+    .unwrap();
+    f.boot().await.unwrap().stop("test").await;
+    cases.insert("inexact".into(), data(last_activation(&f)));
+
+    let got = Value::Object(cases);
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/golden/generation_activated.json"
+    );
+    if std::env::var_os("ANDROMEDA_UPDATE_GOLDEN").is_some() {
+        fs::write(path, serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
+    }
+    let want: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(got, want);
+}
+
 /// Release item 30 (ADR 0007): at a factory update the overlay keeps its
 /// own content in files the new factory layer also changed. That is said
 /// in the start's `generation.activated` record (the count, the paths, how

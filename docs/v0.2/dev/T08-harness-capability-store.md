@@ -64,11 +64,15 @@ Andromeda 仓库里没有对应实现。可借鉴的两处：
 - **新代际**：写第 N+1 代，来源 `factory_update`，覆盖原样照抄，`factory_digest` 为新摘要，待复核标记 `tainted` 也从父代际照抄（§4.9）。
   - **冲突项**：覆盖条目与新旧两份列表里有变化的路径相交，记作 `<域>:<路径>`。相交包括同一路径、变化发生在条目之下（对整个目录的 `whiteout` 或 `put`），以及条目在一个变成了文件的路径之下。覆盖优先；`whiteout` 保持删除（§9 第 2 条）。
     **它们不再只在元数据里**（发布项 30，ADR 0007）：守护进程启动时（T04 第 8 步）把这次出厂层升级写进 `generation.activated` 的 `data`：
-    `overlay`（出厂层升级为 `"kept"` 或 `"dropped"`，首次启动没有覆盖，为 `null`），以及冲突项三项：`conflicts`（数）、`conflict_paths`（排序后的前 32 条 `<域>:<路径>`）、`conflicts_unlisted`（其余的条数）。
+    `overlay`（出厂层升级为 `"kept"` 或 `"dropped"`，首次启动没有覆盖，为 `null`），以及冲突项三项：`conflicts`（数）、`conflict_paths`（排序后的前 32 条 `<域>:<路径>`）、`conflicts_unlisted`（其余的条数），
+    另有 `conflicts_exact`：平常为 `true`；旧出厂层的列表读不了时（见下）凡新出厂层里有的覆盖路径都计入，冲突项只是上限，为 `false`，`summary` 也写成“可能在至多 K 个文件里保留自己的内容（旧的出厂列表读不了）”（ADR 0007，#410 评审）。
     冲突项三项**只指**“覆盖在出厂层改过的文件上保留了自己的内容”的条目：没有冲突、首次启动、以及覆盖被丢弃（什么都没保留）时都是 `0`、`[]`、`0`；丢弃的情形由 `overlay: "dropped"` 与只给 operator 的 `overlay_dropped`（原因）说明（Track C，#410）。
-    `summary` 写出保留的文件数，丢弃时写明覆盖被丢弃；启动日志另记一条警告。激活结果 `andromeda_daemon::boot::Activation`（`Booted.activated`）带全部冲突项（丢弃时为空）。
-    viewer 看到 `source`、`overlay` 与两个数 `conflicts`、`conflicts_unlisted`（T03 §4.4.4、F06 §3.7）；`conflict_paths`（路径）与 `overlay_dropped`（原因，可能带路径）不给 viewer。
-  - **没有可用的旧列表**（列表出现之前的存储，或列表已损坏）：凡新出厂层里有的路径都算变化。这份列表只用来生成参考性的冲突项，损坏不会让启动失败。
+    `summary` 写出保留的文件数，丢弃时写明覆盖被丢弃；启动日志另记一条警告。激活结果 `andromeda_daemon::boot::Activation`（`Booted.activated`）带全部冲突项（丢弃时为空）与 `conflicts_exact`。
+    viewer 看到 `source`、`overlay`、两个数 `conflicts`、`conflicts_unlisted` 与 `conflicts_exact`（T03 §4.4.4、F06 §3.7）；`conflict_paths`（路径）与 `overlay_dropped`（原因，可能带路径）不给 viewer。
+    **启动在两者之间结束时**（`ensure_active` 已让升级成为当前代际，记录还没写，或追加被拒）：之后的启动摘要不变、不再写；所以第 8 步在当前代际是 `factory_update` 时查审计里有没有它的 `generation.activated`
+    （从 `created_at` 之前最新的一条往后读），没有就按该代际的元数据补写一条（同样的字段与 `summary`，`conflicts_exact` 按父代际的出厂列表此刻能否读出；`andromeda_harness::view::factory_update_of`），只补一次（#410 评审，同 #219 的做法）。
+    数据的形状锁在 andromedad 的 [`tests/golden/generation_activated.json`](../../../crates/andromeda-daemon/tests/golden/generation_activated.json)（首次启动、保留、丢弃、上限四种）。
+  - **没有可用的旧列表**（列表出现之前的存储，或列表已损坏）：凡新出厂层里有的路径都算变化，冲突项只是上限（记录里 `conflicts_exact: false`）。这份列表只用来生成参考性的冲突项，损坏不会让启动失败。
 - **检查**：物化后检查一遍，缺省只检查本模块定义的清单能否解析（`harness.toml`、`packages.toml`、各 `tool.toml`，V5）；调用方可以换一个检查。
   - **通过**：激活。
   - **不通过**（§4.12），或者覆盖根本无法带过来：覆盖的对象损坏（第 N+1 代写不进去），或在新出厂层上物化失败。这时再写一代，只有新出厂层、覆盖为空，冲突项列出被丢弃的全部覆盖，标题写明原因，然后激活。覆盖仍在之前的代际里，修好后可以回滚过去。启动照常继续，不会每次启动都失败、各留下一个代际。

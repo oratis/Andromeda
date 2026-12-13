@@ -388,9 +388,17 @@ async fn boot_locked(
         // the LISA tree or the view; the current generation; the boot
         // counter, whose fallback makes a new current generation.
         let recovered_changes = crate::start_recovery::recover(paths, &storage.audit, now).await?;
-        let (active, activated) = activate_generation(paths, now)?;
+        let (active, activated, unrecorded) = activate_generation(paths, now)?;
         if let Some(activated) = &activated {
             record_activation(&storage.audit, activated, now).await?;
+        }
+        // A factory update an earlier start made current but did not
+        // record (it ended, or the append was refused, in between): its
+        // record from the generation's metadata, once (#410 review).
+        if let Some((activation, created_at)) = &unrecorded
+            && !activation_recorded(&storage.audit, activation.generation, *created_at).await?
+        {
+            record_activation(&storage.audit, activation, now).await?;
         }
         // A boot loop enters safe mode here; the decision below falls back.
         crate::start_recovery::count(paths, active.generation, &storage.audit, rollback, now)
@@ -1522,12 +1530,20 @@ fn unusable_generation_fix(
 /// materialized current generation of this image's factory layer. A
 /// failure refuses the start: the harness never runs on whatever the old
 /// directory holds. No fallback to `good` yet (T04 §4.3 status).
+#[allow(clippy::type_complexity)]
 fn activate_generation(
     paths: &Paths,
     now: DateTime<Utc>,
-) -> Result<(Active, Option<Activation>), StartupFailure> {
+) -> Result<
+    (
+        Active,
+        Option<Activation>,
+        Option<(Activation, DateTime<Utc>)>,
+    ),
+    StartupFailure,
+> {
     use andromeda_harness::store::GenerationStore;
-    use andromeda_harness::view::{Layout, ensure_active};
+    use andromeda_harness::view::{Layout, ensure_active, factory_update_of};
     const CHECK: &str = "check generations/ and harness.d/ on the state volume (T08 §4.4)";
     let fail = |message: String, fix: String| {
         StartupFailure::new(Step::Generation, "no_usable_generation", message, fix)
@@ -1586,6 +1602,20 @@ fn activate_generation(
         );
     }
     let good = store.pointers().ok().and_then(|p| p.good);
+    let of_update = |update: &andromeda_harness::view::FactoryUpdate| Activation {
+        generation: update.generation,
+        previous: store.meta(update.generation).ok().and_then(|m| m.parent),
+        source: "factory_update",
+        overlay_dropped: update.overlay_dropped.clone(),
+        // Entries the overlay kept over a changed factory file: none
+        // when it was dropped (`overlay_dropped` says that case).
+        conflicts: if update.overlay_dropped.is_some() {
+            Vec::new()
+        } else {
+            update.conflicts.clone()
+        },
+        conflicts_exact: update.conflicts_exact,
+    };
     let activated = if first {
         Some(Activation {
             generation: started.current,
@@ -1593,21 +1623,24 @@ fn activate_generation(
             source: "factory",
             overlay_dropped: None,
             conflicts: Vec::new(),
+            conflicts_exact: true,
         })
     } else {
-        started.factory_update.as_ref().map(|update| Activation {
-            generation: update.generation,
-            previous: store.meta(update.generation).ok().and_then(|m| m.parent),
-            source: "factory_update",
-            overlay_dropped: update.overlay_dropped.clone(),
-            // Entries the overlay kept over a changed factory file: none
-            // when it was dropped (`overlay_dropped` says that case).
-            conflicts: if update.overlay_dropped.is_some() {
-                Vec::new()
-            } else {
-                update.conflicts.clone()
-            },
-        })
+        started.factory_update.as_ref().map(of_update)
+    };
+    // The current generation is a factory update made at an earlier start:
+    // its record is checked for (and re-derived if missing) by the caller.
+    // Metadata that cannot be read gives no record, as before.
+    let unrecorded = if activated.is_none() {
+        factory_update_of(&store, started.current)
+            .ok()
+            .flatten()
+            .and_then(|update| {
+                let created_at = store.meta(update.generation).ok()?.created_at;
+                Some((of_update(&update), created_at))
+            })
+    } else {
+        None
     };
     Ok((
         Active {
@@ -1615,7 +1648,48 @@ fn activate_generation(
             good,
         },
         activated,
+        unrecorded,
     ))
+}
+
+/// Whether the audit log holds `generation.activated` for `generation`,
+/// made current at `created_at`: read forward from the newest record
+/// before `created_at`, so only what was written since. With more than a
+/// scan's worth of records since then (`query_scan_max_records`), it
+/// counts as recorded: a missing record is re-derived at the start right
+/// after the one that missed it, so only a build without this check could
+/// have left one that old (#410 review).
+async fn activation_recorded(
+    audit: &AuditLog,
+    generation: GenerationId,
+    created_at: DateTime<Utc>,
+) -> Result<bool, StartupFailure> {
+    use andromeda_runtime::AuditQuery;
+    let before = audit
+        .query(&AuditQuery {
+            before_seq: Some(u64::MAX),
+            until: Some(created_at),
+            limit: 1,
+            ..AuditQuery::default()
+        })
+        .await
+        .map_err(|e| audit_failure(&e))?;
+    let from = match before.records.first() {
+        Some(record) => record.seq,
+        None if before.scan_limit_hit => return Ok(true),
+        None => 0,
+    };
+    let found = audit
+        .query(&AuditQuery {
+            after_seq: from,
+            kinds: vec!["generation.activated".into()],
+            generation: Some(generation),
+            limit: 1,
+            ..AuditQuery::default()
+        })
+        .await
+        .map_err(|e| audit_failure(&e))?;
+    Ok(!found.records.is_empty() || found.scan_limit_hit)
 }
 
 /// A generation step 8 made current itself: generation 1 on the first
@@ -1634,6 +1708,10 @@ pub struct Activation {
     /// §4.1, release item 30). Sorted; empty when there are none, at the
     /// first start, and when the overlay was dropped (nothing was kept).
     pub conflicts: Vec<String>,
+    /// `conflicts` is exact; false when the earlier factory layer's listing
+    /// could not be read and every overlay path the new layer has was
+    /// counted (an upper bound, ADR 0007).
+    pub conflicts_exact: bool,
 }
 
 /// How many conflicts `generation.activated` lists by path; the rest are
@@ -1654,6 +1732,9 @@ async fn record_activation(
         ("factory", _) => format!("generation {generation}: the factory layer, on the first start"),
         (_, Some(_)) => format!(
             "generation {generation}: a new factory layer; the overlay was dropped (it did not pass the check)"
+        ),
+        _ if conflicts > 0 && !activated.conflicts_exact => format!(
+            "generation {generation}: a new factory layer; the overlay may keep its own content in up to {conflicts} file(s) it also changed (the earlier factory listing could not be read)"
         ),
         _ if conflicts > 0 => format!(
             "generation {generation}: a new factory layer; the overlay keeps its own content in {conflicts} file(s) it also changed"
@@ -1677,6 +1758,9 @@ async fn record_activation(
         "conflicts": conflicts,
         "conflict_paths": activated.conflicts.iter().take(CONFLICTS_LISTED).collect::<Vec<_>>(),
         "conflicts_unlisted": conflicts.saturating_sub(CONFLICTS_LISTED),
+        // False: `conflicts` counts every overlay path the new layer has
+        // (the earlier listing could not be read), an upper bound.
+        "conflicts_exact": activated.conflicts_exact,
     });
     audit
         .append(event, Durability::Sync, now)
