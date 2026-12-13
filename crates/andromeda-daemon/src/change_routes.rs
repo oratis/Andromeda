@@ -980,6 +980,27 @@ pub async fn settle_recovered(
     }
 }
 
+/// Every change a crash left in `applying` or `verifying`, settled by what
+/// the generation store says became of it: #345's
+/// `start_recovery::outcome_of`, which still knows after a crash that came
+/// once step 8 had acknowledged the journals (this start's own list does
+/// not survive that). `outcome_of` answers `None` when it cannot tell: the
+/// change stays for the next start.
+pub async fn settle_stuck(
+    service: &ChangeService,
+    outcome_of: impl Fn(ChangeId) -> Option<Recovered>,
+    now: DateTime<Utc>,
+) {
+    let stuck = service
+        .list(Some(ChangeState::Applying))
+        .into_iter()
+        .chain(service.list(Some(ChangeState::Verifying)));
+    let outcomes = stuck
+        .filter_map(|rec| outcome_of(rec.id).map(|outcome| (rec.id, outcome)))
+        .collect();
+    settle_recovered(service, outcomes, now).await;
+}
+
 /// The changes' upkeep while the kernel serves, until `stop`: follow the
 /// broker every [`SYNC_EVERY`] (decisions, expiries, items cancelled by a
 /// closed session), and remove finished records past their keep every

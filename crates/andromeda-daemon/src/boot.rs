@@ -685,6 +685,10 @@ impl ChangesStart<'_> {
         )
         .map_err(fail)?;
         crate::change_routes::settle_recovered(&service, self.recovered, now).await;
+        // What the store says of every change still being applied (#345's
+        // `start_recovery::outcome_of`, mapped to `Recovered`, goes here
+        // when #345 and this meet; until then nothing is known).
+        crate::change_routes::settle_stuck(&service, |_| None, now).await;
         if let Err(e) = service.sync(now).await {
             tracing::warn!(error = %e, "changes could not follow the approval broker at start");
         }

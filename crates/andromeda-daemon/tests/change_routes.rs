@@ -489,8 +489,8 @@ async fn apply_without_an_applier_is_503_and_moves_nothing() {
     )
     .await;
     assert_eq!(status, 503, "{answer}");
-    assert_eq!(answer["error"], "sandbox_unavailable");
-    assert_eq!(answer["details"]["reason"], "apply_not_wired");
+    assert_eq!(answer["error"], "apply_unavailable");
+    assert_eq!(answer["details"]["reason"], "not_wired");
     let after = k.booted.changes.service.get(id.parse().unwrap()).unwrap();
     assert_eq!(after, before, "untouched");
     let kinds = k.f.kinds();

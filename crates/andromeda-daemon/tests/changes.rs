@@ -1653,7 +1653,7 @@ async fn verification_outcomes_reach_the_change() {
 /// anything moves. The approved change stays as it was (not `applying`,
 /// on disk and in memory), the applier is never called, its item is
 /// neither examined nor used, and nothing is audited; 503
-/// `sandbox_unavailable` (`apply_not_wired`).
+/// `apply_unavailable` (`details.reason` `not_wired`).
 #[tokio::test]
 async fn an_unwired_applier_moves_nothing() {
     let f = Fixture::new().await;
@@ -1673,9 +1673,9 @@ async fn an_unwired_applier_moves_nothing() {
         .apply(rec.id, &digest_of(&rec), Caller::Harness(session), later)
         .await
         .unwrap_err();
-    assert_eq!(err.wire(), (503, "sandbox_unavailable"));
+    assert_eq!(err.wire(), (503, "apply_unavailable"));
     assert!(
-        matches!(&err, ChangeError::Apply { code, .. } if code == "apply_not_wired"),
+        matches!(&err, ChangeError::Apply { code, .. } if code == "not_wired"),
         "{err:?}"
     );
     assert_eq!(f.changes.get(rec.id).unwrap(), before);
@@ -1683,14 +1683,14 @@ async fn an_unwired_applier_moves_nothing() {
     assert!(f.apply.calls.lock().unwrap().is_empty());
     assert_eq!(f.broker.get(x).unwrap().consumed_at, None);
     assert_eq!(f.audit.records.lock().unwrap().len(), audited);
-    // `unavailable` (the parts not up yet) is the same answer.
+    // `components_not_ready` (the parts not up yet) is the same answer.
     assert_eq!(
         ChangeError::Apply {
-            code: "unavailable".into(),
+            code: "components_not_ready".into(),
             message: String::new(),
         }
         .wire(),
-        (503, "sandbox_unavailable")
+        (503, "apply_unavailable")
     );
 }
 
@@ -1920,4 +1920,37 @@ async fn the_boot_seam_settles_each_outcome() {
     )
     .await;
     assert_eq!(f.changes.get(rec.id).unwrap().state, ChangeState::Approved);
+}
+
+/// #345 review: what a crash left being applied is settled from the store
+/// (`outcome_of`), for every such change and only those; one it cannot
+/// tell about stays.
+#[tokio::test]
+async fn changes_still_being_applied_are_settled_from_the_store() {
+    let f = Fixture::new().await;
+    let (told, _) = left_applying(&f).await;
+    let (untold, _) = left_applying(&f).await;
+    f.judge.then(Effect::Allow, false);
+    let other = f.submit(SessionId::new(), "b = 1\n").await;
+    let asked = std::sync::Mutex::new(Vec::new());
+    andromeda_daemon::change_routes::settle_stuck(
+        &f.changes,
+        |id| {
+            asked.lock().unwrap().push(id);
+            (id == told.id).then_some(Recovered::NotActivated)
+        },
+        now(),
+    )
+    .await;
+    assert_eq!(f.changes.get(told.id).unwrap().state, ChangeState::Approved);
+    assert_eq!(
+        f.changes.get(untold.id).unwrap().state,
+        ChangeState::Applying
+    );
+    let asked = asked.into_inner().unwrap();
+    assert!(
+        !asked.contains(&other.id),
+        "only changes being applied are asked about"
+    );
+    assert_eq!(asked.len(), 2);
 }

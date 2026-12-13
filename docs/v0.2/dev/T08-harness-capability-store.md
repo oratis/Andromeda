@@ -501,12 +501,13 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
 - **第二部分 a（已做）**：守护进程在第 10 步末尾、会话服务之后打开 `ChangeService`（`kernel/changes`；读不出的记录让启动以 `sessions_unavailable` 失败，变更不能悄悄消失），随即 `sync` 一次，留在 `Booted.changes`；`/v2/changes` 的六行经端点表挂上（§4.5、§4.11）。
   - **T02**（`KernelJudge`，T02 §4.10、§4.12）：harness 的变更在提出它的会话里判定（`SessionService::judge_change`：信封、授权、模式与污点，`taint_sources` 交给事项），会话已不是 harness 的未关闭会话时 `Deny`（`session_closed`）；
     operator 的变更直接查表（`change_rows`，无污点，有人在场；主体完全分离时才是第 3 行）；内核自己的变更（漂移还原，`system`）按带污点查表。后两者基础代际不是上下文的代际时 `Deny`（`generation_conflict`），与 `evaluate` 对会话一致。
-  - **应用**：`Applier` 是内核的槽（`Booted.applier`，`ApplierSlot`），默认 `NotWired`。`ChangeService::apply` 在摘要核对之后、看事项之前先问 `Applier::wired()`：没有接线就返回 503（`sandbox_unavailable`，`details.reason` 为 `apply_not_wired`；00 §4.4 没有合适的码，#347 评审指出 `sandbox_unavailable` 会让人去查沙箱，专门的码 `apply_unavailable` 要经架构评审，待协调方决定），
+  - **应用**：`Applier` 是内核的槽（`Booted.applier`，`ApplierSlot`），默认 `NotWired`。`ChangeService::apply` 在摘要核对之后、看事项之前先问 `Applier::wired()`：没有接线就返回 503 `apply_unavailable`（`details.reason` 为 `not_wired`；00 §4.4，协调方 2026-12-12 定：`sandbox_unavailable` 会让人去查沙箱），
     变更原样停在 `approved`（连 `applying` 都不进），事项不看也不用，什么都不审计（协调方的第 1 条护栏，有测试）。Track B 的生产 `Applier` 一行 `applier.set(…)` 换上。
   - **T08-9 的结果**：`verification_failed`（已回滚）转 `rolled_back`，事项算用过，与 `package_failed` 相同（422 `invalid_change`）；
     `verification_unrecovered`（验证失败且回滚不成）转 `applied`：那一代就是当前代际，所以变更确实生效了，`result` 记 `verified: false`、失败原因与 `ApplyFailure.activated` 给出的新旧代际，照常写 `change.applied`、用掉事项、取代旧基础上的待定变更；`apply` 返回 200。
     不带 `activated` 的 `verification_unrecovered` 被拒绝（500，ADR 0007：没有代际号的 `applied` 说得比知道的少），变更留在 `applying`，由下次启动第 8 步的恢复收尾（下）。
-    `Settled::Superseded` 由生产 `Applier` 报为 `generation_conflict`，转 `superseded`（已有）。`unavailable`（部件未就绪）与 `apply_not_wired` 同答 503，变更退回 `approved`。
+    `Settled::Superseded` 由生产 `Applier` 报为 `generation_conflict`，转 `superseded`（已有）。部件未就绪（`components_not_ready`）与 `not_wired` 同答 503 `apply_unavailable`，变更退回 `approved`、可稍后重试。
+    Track B 的生产 `Applier` 接上之后，生产构建不会再答 `not_wired`，只剩 `components_not_ready`（第 13、14 步之前）。
   - **跟随代理**：启动时、每个变更请求之后、以及运行期间每 30 秒（`change_routes::maintain`）调用 `sync`；`retain` 每天一次（启动时先一次）。`/v2/approvals` 还没挂（#287）：它的 `decide` 之后、会话关闭之后应当调用 `Booted.changes.service.sync(now)`，在那之前由每 30 秒一次的跟随补上。
   - **启动时收尾**（`ChangeService::recovered(change, Recovered, now)`，接缝给 #345 的第 8 步恢复）：`Recovered` 的变体与字段就是 #345 的 `ChangeOutcome`：
     `Activated { generation, previous, verified }` 转 `applied`（未验证时 `result.verified: false`），由 kernel 写 `change.applied`、用掉事项、按激活取代旧基础上的待定变更；

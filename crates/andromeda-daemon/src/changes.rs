@@ -347,8 +347,9 @@ pub struct Activated {
 
 /// T08-8 refused or failed; `code` is `ApplyError::code()`, or one of
 /// T08-9's: [`VERIFICATION_FAILED`] (rolled back), [`VERIFICATION_UNRECOVERED`]
-/// (current, unverified), or [`APPLY_NOT_WIRED`] and `unavailable` (the
-/// kernel cannot apply now: nothing changed).
+/// (current, unverified), or [`APPLY_NOT_WIRED`] and
+/// [`COMPONENTS_NOT_READY`] (the kernel cannot apply now: nothing changed,
+/// 503 `apply_unavailable`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyFailure {
     pub code: String,
@@ -369,8 +370,15 @@ pub const VERIFICATION_FAILED: &str = "verification_failed";
 pub const VERIFICATION_UNRECOVERED: &str = "verification_unrecovered";
 
 /// No production [`Applier`] in this build (T08-7 part 2, Track B's): an
-/// apply answers 503 and the change stays `approved`, untouched.
-pub const APPLY_NOT_WIRED: &str = "apply_not_wired";
+/// apply answers 503 `apply_unavailable` with this `details.reason`, and
+/// the change stays `approved`, untouched. A production build never
+/// answers it once Track B's applier is in.
+pub const APPLY_NOT_WIRED: &str = "not_wired";
+
+/// The applier is wired but the kernel's parts it reloads are not up yet
+/// (before steps 13 and 14): 503 `apply_unavailable` with this
+/// `details.reason`, the change `approved`, to retry.
+pub const COMPONENTS_NOT_READY: &str = "components_not_ready";
 
 /// What step 8's recovery (#345) found for a change a crash left being
 /// applied ([`ChangeService::recovered`]). The variants and fields are
@@ -462,10 +470,9 @@ impl ChangeError {
                 // does not pass its checks (00 §4.4).
                 VERIFICATION_FAILED => (422, "invalid_change"),
                 // The kernel cannot apply now (no production applier, its
-                // parts not up yet): 503, the change untouched. 00 §4.4 has
-                // no code of its own for it; the applier needs the executor
-                // and the supervisor behind it, as `/v2/exec` does.
-                APPLY_NOT_WIRED | "unavailable" => (503, "sandbox_unavailable"),
+                // parts not up yet): 503, the change untouched, to retry
+                // (00 §4.4; coordinator, 2026-12-12).
+                APPLY_NOT_WIRED | COMPONENTS_NOT_READY => (503, "apply_unavailable"),
                 _ => (500, "internal_error"),
             },
             Self::Internal(_) => (500, "internal_error"),
