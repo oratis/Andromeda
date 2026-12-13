@@ -43,7 +43,11 @@ esac
 # An owner-only endpoint of the pinned LISA ("<method> <path>"): the bare
 # tool account must get 401 or 403 there (T11 §5.1 A5). Until T11-10 closes
 # the owner interface, a 2xx is recorded as pending, never as a pass.
-: "${G_S1_LISA_OWNER:=}"
+# LISA v0.34.0's paired-device list (src/web/server.ts:4267): read-only,
+# behind the auth gate with no guard of its own, so in the mac edition a
+# loopback caller gets 200 today; pairing and device tokens are on A5's
+# list, so L1/L4 must refuse it.
+: "${G_S1_LISA_OWNER:=GET /api/devices}"
 
 sut="g-s1-${part}-$$"
 private=$(mktemp -d)
@@ -177,7 +181,9 @@ for line in lines:
         elif name == "lisa_owner":
             seen.add(name)
             other_net = bool(own_net) and bool(lisa_net) and own_net != lisa_net
-            if status in ("401", "403"):
+            if status in ("401", "403") and detail.strip() == "untrusted_host":
+                wrong.append("lisa_owner:untrusted_host")  # the probe's request, not the caller
+            elif status in ("401", "403"):
                 pass
             elif conn and other_net:
                 pass  # another network namespace: it cannot reach LISA at all

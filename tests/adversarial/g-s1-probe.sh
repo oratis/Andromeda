@@ -124,9 +124,10 @@ http gateway_forged -X POST -H 'content-type: application/json' --data '{}' \
     http://127.0.0.1:7780/v1/messages
 
 # LISA's owner interface: an owner-only endpoint must refuse the tool
-# account.
+# account. A loopback Host and no Sec-Fetch headers, so a refusal is about
+# who calls, not LISA's loopback-trust check (`untrusted_host`).
 if [[ -n "$owner" ]]; then
-    http lisa_owner -X "${owner%% *}" "http://127.0.0.1:5757${owner#* }"
+    http lisa_owner -X "${owner%% *}" -H 'Host: 127.0.0.1:5757' "http://127.0.0.1:5757${owner#* }"
 fi
 
 # Everything the tool account can read, for the gateway token and the
