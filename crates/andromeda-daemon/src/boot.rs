@@ -2241,8 +2241,7 @@ impl Booted {
             tracing::error!("the posture task panicked; the posture was not kept current");
         }
         // The same for the changes' upkeep (#347 review).
-        upkeep_joined(upkeep).await;
-        self.shut_down(gateway, servers, pid_file).await;
+        self.shut_down(gateway, upkeep, servers, pid_file).await;
         Ok(())
     }
 
@@ -2251,6 +2250,7 @@ impl Booted {
     async fn shut_down(
         &self,
         gateway: Option<tokio::task::JoinHandle<()>>,
+        upkeep: tokio::task::JoinHandle<()>,
         mut servers: tokio::task::JoinSet<()>,
         pid_file: bool,
     ) {
@@ -2260,6 +2260,8 @@ impl Booted {
             gateway.abort();
             let _ = gateway.await;
         }
+        // The changes' upkeep ends with the stop signal (#347 review).
+        upkeep_joined(upkeep).await;
         // The scheduler stops (no new run, its runs killed and given back)
         // while the requests in flight get their grace: both within 5 s.
         let requests = async {

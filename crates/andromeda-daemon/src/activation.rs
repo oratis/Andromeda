@@ -190,6 +190,7 @@ impl KernelParts {
             generation,
             policy: StdMutex::new(None),
             services: OnceLock::new(),
+            not_run: StdMutex::new(Vec::new()),
         }
     }
 
@@ -203,11 +204,16 @@ impl KernelParts {
     /// `not_run_passes`, a service this deployment's profile does not run,
     /// and one that exited 0 to say it does not apply here, pass (#282
     /// review: the change is not rolled back for those).
-    async fn ready(&self, name: &str, limit: Duration, not_run_passes: bool) -> Result<(), String> {
+    async fn ready(
+        &self,
+        name: &str,
+        limit: Duration,
+        not_run_passes: bool,
+    ) -> Result<Ran, String> {
         let supervisor = self.supervisor()?;
         let mut state = match supervisor.membership(name) {
             Membership::Supervised(state) => state,
-            Membership::OtherProfile if not_run_passes => return Ok(()),
+            Membership::OtherProfile if not_run_passes => return Ok(Ran::Ready),
             Membership::OtherProfile => {
                 return Err(format!("{name} is not run by this deployment's profile"));
             }
@@ -227,11 +233,13 @@ impl KernelParts {
             // then there is no run to verify, and the change is not rolled
             // back for it (#340 follow-up).
             if kept_parked(row.state, &detail) {
-                return Ok(());
+                return Ok(Ran::Parked);
             }
             match row.state {
-                ServiceState::Ready => return Ok(()),
-                ServiceState::Stopped if not_run_passes && detail == EXITED_ZERO => return Ok(()),
+                ServiceState::Ready => return Ok(Ran::Ready),
+                ServiceState::Stopped if not_run_passes && detail == EXITED_ZERO => {
+                    return Ok(Ran::Ready);
+                }
                 ServiceState::Failed => return Err(format!("{name} failed: {detail}")),
                 _ => {}
             }
@@ -248,6 +256,14 @@ impl KernelParts {
             }
         }
     }
+}
+
+/// What [`KernelParts::ready`] found: ready (or passing as such), or kept
+/// parked by the reload, with no run to verify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ran {
+    Ready,
+    Parked,
 }
 
 /// Whether a status row is one a reload keeps parked: held by safe mode,
@@ -297,6 +313,8 @@ pub struct KernelPorts<'a> {
     /// whole (`start_order`) before the first is stopped, started or
     /// restarted.
     services: OnceLock<Result<Vec<ServiceManifest>, String>>,
+    /// The checks that passed without running (a service kept parked).
+    not_run: StdMutex<Vec<(String, String)>>,
 }
 
 impl KernelPorts<'_> {
@@ -439,7 +457,27 @@ impl ReloadPorts for KernelPorts<'_> {
     }
 }
 
+impl KernelPorts<'_> {
+    /// Record `check` as passed without running when its service was
+    /// kept parked.
+    fn parked(&self, check: &Check, ran: Ran) {
+        if ran == Ran::Parked {
+            self.not_run
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((check.name(), "not run (parked)".to_owned()));
+        }
+    }
+}
+
 impl CheckPorts for KernelPorts<'_> {
+    fn not_run(&self) -> Vec<(String, String)> {
+        self.not_run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Unknown until the gateway's port answers it (Track C): not knowing
     /// must not skip `model.route`, so it runs (and fails, not wired).
     fn route_key_stored(&self) -> bool {
@@ -459,14 +497,19 @@ impl CheckPorts for KernelPorts<'_> {
                     loaded.unwrap_or_else(|| Err("the rules were not reloaded".into()))
                 })
             }
-            Check::ServiceReady(name) => {
-                Box::pin(async move { self.parts.ready(&name, limit, true).await })
-            }
+            Check::ServiceReady(name) => Box::pin(async move {
+                let ran = self.parts.ready(&name, limit, true).await?;
+                self.parked(&Check::ServiceReady(name), ran);
+                Ok(())
+            }),
             // LISA's health endpoint is its readiness probe (T11 §4.2.2).
             Check::LisaHealth => Box::pin(async move {
-                self.parts
+                let ran = self
+                    .parts
                     .ready(andromeda_lisa::launch::SERVICE, limit, false)
-                    .await
+                    .await?;
+                self.parked(&Check::LisaHealth, ran);
+                Ok(())
             }),
             Check::ModelRoute => not_wired(missing::MODEL_ROUTE),
             Check::ToolSelftest(_) => not_wired(missing::SELFTEST),
@@ -535,6 +578,7 @@ fn nothing() -> Verification {
         },
         failures: Vec::new(),
         lisa_restarted: false,
+        not_run: Vec::new(),
     }
 }
 
