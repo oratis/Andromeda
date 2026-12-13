@@ -1,4 +1,4 @@
-"""T17-12: the pinned syft install and the SBOM steps of images.yml (T17 §4.8.2, §4.9).
+"""T17-12: the pinned syft install and the SBOM steps of the image checks (T17 §4.8.2, §4.9).
 
 The installer runs against stand-in `uname` and `curl`, so nothing is downloaded.
 """
@@ -14,6 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "tests/ci/install-syft.sh"
 WORKFLOW = ROOT / ".github/workflows/images.yml"
+ACTION = ROOT / ".github/actions/image-checks/action.yml"
 # The matchStrings of the `# renovate:` regex manager in .github/renovate.json
 # (T17-4, #172), with Python's (?P<name>...) for Renovate's (?<name>...).
 RENOVATE = re.compile(r'#\s*renovate:\s*datasource=(?P<datasource>\S+)\s+depName=(?P<depName>\S+)\s*\n'
@@ -102,14 +103,18 @@ class InstallSyftTests(unittest.TestCase):
 
 class WorkflowTests(unittest.TestCase):
     def test_container_job_builds_and_checks_the_sbom(self):
-        text = WORKFLOW.read_text()
+        # The steps live in the composite action images.yml and release.yml share (T17-14).
+        text = ACTION.read_text()
         steps = ["tests/ci/install-syft.sh", 'syft" scan "docker:$IMAGE"', "spdx-json=out/sbom/",
                  "tests/images/test-sbom.sh"]
         positions = [text.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
-        self.assertIn("            out/sbom/\n", text)
-        # Signing and SBOM attestation wait for Q9: no cosign command, no id-token.
-        commands = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        workflow = WORKFLOW.read_text()
+        self.assertIn("      - uses: ./.github/actions/image-checks\n", workflow)
+        self.assertIn("            out/sbom/\n", workflow)
+        # Decision Q9: images.yml never signs; only release.yml's release job
+        # does (test_release_workflow.py). No cosign command, no id-token.
+        commands = "\n".join(line for line in workflow.splitlines() if not line.lstrip().startswith("#"))
         self.assertNotIn("cosign", commands)
         self.assertNotIn("id-token", commands)
 
