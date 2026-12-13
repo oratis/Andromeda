@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use andromeda_core::{
-    Budget, CallId, CallRequest, CapabilityId, Decision, Envelope, EnvelopeId, Grant,
-    InstallLayout, Keyring, Paths, PathsConfig, Posture, Principal, SessionId, SessionOrigin,
-    SigningKey, sign, verify,
+    ApprovalId, Budget, CallId, CallRequest, CapabilityId, Decision, Envelope, EnvelopeId, Grant,
+    InstallLayout, Keyring, Paths, PathsConfig, Posture, Principal, Resource, SessionId,
+    SessionOrigin, SigningKey, sign, verify,
 };
 use andromeda_policy::{
     ApprovalFacts, ApprovalStatus, BrokerFacts, EnvelopeRequest, ParentFacts, PathVars, RuleSet,
@@ -224,31 +224,6 @@ impl Issuer {
 }
 
 impl EnvelopeIssuer for Issuer {
-    /// Grants a session approval gave (T03 §4.9.2 ⑨): none in this
-    /// benchmark, signed as the test issuers sign them should one come.
-    fn sign_grants(
-        &self,
-        session: SessionId,
-        approval: andromeda_core::ApprovalId,
-        resources: &[andromeda_core::Resource],
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Vec<Grant>, IssueError> {
-        Ok(resources
-            .iter()
-            .map(|resource| {
-                let mut grant: Grant = serde_json::from_value(json!({
-                    "id": CapabilityId::new(), "resource": resource, "issued_to": "harness",
-                    "session": session, "issued_at": now, "expires_at": null,
-                    "confirmation": "never", "budget": null,
-                    "source": {"from": "approval", "approval": approval},
-                    "signature": {"key_id":"pending","sig":"00".repeat(64)}}))
-                .expect("a grant");
-                grant.signature = sign(&self.key, &grant).expect("a signature");
-                grant
-            })
-            .collect())
-    }
-
     fn issue(&self, req: &IssueRequest<'_>) -> Result<Issued, IssueError> {
         let unlimited = Budget::default();
         let spec = envelope_spec(
@@ -298,6 +273,29 @@ impl EnvelopeIssuer for Issuer {
             allocation: spec.allocation,
             lendings: vec![],
         })
+    }
+
+    fn sign_grants(
+        &self,
+        session: SessionId,
+        approval: ApprovalId,
+        resources: &[Resource],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Grant>, IssueError> {
+        Ok(resources
+            .iter()
+            .map(|r| {
+                let mut grant: Grant = serde_json::from_value(json!({
+                    "id": CapabilityId::new(), "resource": r, "issued_to": "harness",
+                    "session": session, "issued_at": now, "expires_at": null,
+                    "confirmation": "never", "budget": null,
+                    "source": {"from": "approval", "approval": approval},
+                    "signature": {"key_id":"pending","sig":"00".repeat(64)}}))
+                .expect("a grant");
+                grant.signature = sign(&self.key, &grant).expect("a signature");
+                grant
+            })
+            .collect())
     }
 
     fn verify_envelope(&self, env: &Envelope) -> bool {

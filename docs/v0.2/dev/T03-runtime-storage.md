@@ -190,7 +190,7 @@ v0.1 的 taskd 状态在 `/var/lib/andromeda-taskd`，不在状态卷内，不�
 
 | `type` | 何时写 | 字段（全部必填，可空的写 `null`） | 持久性 |
 |---|---|---|---|
-| `opened` | 创建 | `session`、`origin`、`requested_mode`、`parent`、`created_by`、`client_ref`、`rules_digest`、`inherited_taint`、`envelope`、`audit_seq`；接续已关闭 Web 会话（任何关闭原因）的另有 `predecessor` 与 `inherited_dropped`（§4.8，没有时省略） | 同步 |
+| `opened` | 创建 | `session`、`origin`、`requested_mode`、`parent`、`created_by`、`client_ref`、`rules_digest`、`inherited_taint`、`envelope`、`audit_seq`；接续已关闭 Web 会话（任何关闭原因）的另有 `predecessor` 与 `inherited_dropped`（§4.8，没有时省略）；`call_key`（32 个十六进制字符，创建时随机，窗口外调用的过滤器的密钥，§4.7.2；T03-17 之前写的日志没有） | 同步 |
 | `call` | 每次授权判定 | `tool`、`request_digest`、`input_digest`、`durability`、`charges[{grant,usage}]`、`newly_confirmed[{origin,kind,target}]`（T02 `ConfirmKey`，§9 第 12 条）、`decision`（完整 T01 `Decision`，含 `audit_seq`）、`execute`（放行且含 `Execute` 时为 `{action, egress_hosts, granted_personal}`，否则 `null`）；经批准放行时另有 `used_approval`（所用的批准）与 `session_grants`（按会话批准时追加的资源，§4.9.2 第 ⑨ 步，T03-16），没有时省略 | 见 §4.11 |
 | `outcome` | 结果上报 | `call`、`status`、`authorized`、`started_at`、`finished_at`、`exec`、`exit_code`、`output_bytes`、`output_digest`、`evidence[]`（v1 `Evidence`，清洗后）、`error`、`audit_seq` | 见 §4.11 |
 | `tainted` | 标记污点 | `sources[]`（T01 `TaintSource`）、`via_child`、`dropped_total`、`audit_seq`；由已关闭前任（或其子代理）的迟到污点转来的另有 `via_predecessor`（§4.8，没有时省略） | 同步 |
@@ -276,7 +276,7 @@ pub struct SessionState {
   启动开销因此与打开会话的日志总量成正比（§4.9.1 原写“从检查点头部建索引”，为了 §6 P3 改为从头校验），T03-13 的基准会量 64 个会话的启动时间（M0：0.34 / 0.43 s，amd64 / arm64，§4.12 现状）。
   返回仍打开会话的索引（ID、创建者、父会话、到期时间、`client_ref`、最后一条记录的时刻 `active_at`）与 `RecoveryReport`（`daemon.started.data.recovered` 用）。
 - **缓存**：`SessionCache` 记每个会话最后一次使用的时刻，`to_evict` 先选闲置满 `idle` 的，再按最久未用选到不超过上限；逐出时写检查点、释放写者日志由 T03-7 做。
-  内存上限暂按会话个数计，按字节估算留给 T03-13 的基准（M0：64 个会话、信封各 256 条授权、每会话约 130 次调用时整体约 23.5 MiB，即每个会话约 0.37 MiB；这不是上界：1 024 条的调用窗口远未满，且 VmRSS 含代码页。超出 §4.12 的目标，见 T03-17）。
+  内存上限暂按会话个数计，按字节估算留给 T03-13 的基准（M0：64 个会话、信封各 256 条授权、每会话约 130 次调用时整体约 23.5 MiB，即每个会话约 0.37 MiB；这不是上界：1 024 条的调用窗口远未满，且 VmRSS 含代码页。超出 §4.12 的目标；T03-17 第二步削减之后见 §4.12）。
 - **留给 T03-7**：载入会话时验信封签名与 `grants.len() ≤ 256`（§4.3.4）；恢复只比较 `audit_seq` 与审计 tail，核对该 seq 上的审计记录确是对应的调用或会话事件由 T03-7 做；
   污点的 `dropped` 由折叠时逐条 `record` 重新算出（`TaintedRec.dropped_total` 只作记录），所以 T03-7 写 `tainted` 时要写入全部提交的来源（含超过 64 条而被丢弃的），折叠才能还原同一个计数。
 
@@ -663,25 +663,50 @@ pub enum SessionError {
   在该会话的迟到追加锁内进行，并且一律同步写入（关闭后的日志写完即释放，审计行必须先落盘）。
   证据 ≤ 16 条，`kind` ≤ 64、`summary` ≤ 200 字符，属性 ≤ 16 对、键 ≤ 64、值 ≤ 256 字符；`exec`、`output_digest` ≤ 128 字符；`error` ≤ 2000 字符、落盘截到 512。
   `error` 与证据的各文本落盘前去掉控制字符并按已存密钥脱敏（§4.13，T04-5）。更早的调用走冷路径（下一条）。
-- **冷路径（T03-12）**：内存里每个会话只留最近 1024 次调用；挤出窗口的调用只按 ID 记在 `RecentCalls` 的 `older` 集合里（折叠与检查点都带着，空时不写，旧检查点照常可读）。
+- **冷路径（T03-12）与窗口（T03-17）**：内存里每个会话留最近 `RECENT_CALLS = 32` 次调用的完整条目（不少于 `GET` 默认的 20 条），
+  另留至多 `PINNED_CALLS = 8` 条更早而仍要用的（`CallEntry::pin`）：已开始、未上报、未过其墙钟上限加宽限的执行（闲置关闭据此不关子代理），会话批准给的、信封还没有的授权（T03-16 的欠账）。
+  **超过 8 条时（#398 评审）**：先留执行、再留欠账，各自从新到旧，其余照常离开窗口进 `older`，不报错、不写记录。被挤出的执行不再让闲置关闭跳过它的子代理（子代理可能在执行还在跑时被闲置关闭，
+  执行的结果仍按 §4.8 收进已关闭的会话），它的结果与查询走冷路径，照样正确；被挤出的欠账不再在下次重签时补上，那次批准给的会话级授权就此丢了，下次同样的调用再询问一次（失败时更严）。
+  执行优先，因为丢掉它会关掉正在进行的工作，丢掉欠账只是多问一次。要挤出，得有 9 条以上同时仍要用、且每条之后又来了 32 次调用。
+  测试：`past_eight_pinned_calls_an_execution_in_flight_stays_before_owed_grants`（最早的执行加 8 条欠账，全部挤出窗口后最早的欠账离开、执行留下，从日志重放也一样）、
+  `the_ninth_execution_in_flight_past_the_window_leaves`（9 个执行，最早的离开，它的结果仍从冷路径收下）。
+  每条记录折叠之后修剪一次（`RecentCalls::trim`，按该记录的时刻判断；内存与重放走同一条路径，检查点照存）。条目里的 `outcome`、`execute` 装箱，条目本身也装箱（B 树节点不论用满与否都占 11 格），
+  `CallEntry` 由 776 B 降到 384 B，每条连同字符串约 0.6 KB（第一步测得每条 1.28 KB）。挤出窗口的调用记在 `RecentCalls` 的 `older` 里：一个大小固定的布隆过滤器（`OlderCalls`），
+  按出厂模板 `uses` 的最大预算 2 万次（`OLDER_CAPACITY`）、误报 0.1% 设计：287 552 位（35.1 KiB）、10 个哈希，第一次有调用挤出时分配，之后调用再多也不长；超过 2 万次仍不漏报，只是误报变多。
+  哈希是 SHA-256，以会话自己的密钥打头（`opened` 记录的 `call_key`，创建时随机，只在内核的日志里；没有它的旧日志由会话 ID 推出），harness 选不出在其中相撞的 ID。
+  检查点必带 `older`（密钥、计数、位图）：#367 的 ID 集合与更早的检查点不再能解析，按坏检查点忽略，会话从日志重放。
   按调用查找时（authorize 第 ① 步的重放、冲突与已有结果的判断，`record_outcome`，执行器的 `authorized_execute`，`exec_started`，`consume_execute`，启动时的 `settle_approvals`）：
-  在窗口里照旧取内存；在 `older` 里才读盘：`SessionDirs::find_call` 只读该会话自己的日志（`open/` 下，否则 `closed/` 下），像其他读取一样从创世起验链，
+  在窗口里照旧取内存；`older` 说可能有才读盘：`SessionDirs::find_call` 只读该会话自己的日志（`open/` 下，否则 `closed/` 下），像其他读取一样从创世起验链，
   逐条折叠并跟着这个调用走（`CallTrail`：最后一条 `call` 记录，其后的 `outcome` 与 `executed`），得到窗口不限长时内存里会有的那一项，此后按在内存里一样作答。
-  **头部核对（#367 评审）**：走到的链尾必须正是会话状态的 `seq`（打开的取内存里的，关闭的取在其 closed 日志锁下读出的），否则按损坏处理：
-  日志被截到一个合法的前缀（例如截在某个调用的 `call` 记录与它的 `executed` 之间）照样能验过，没有这条核对，那个调用会被当作没执行过而再跑一次。
-  `older` 是精确的集合，它里面的调用日志里一定有记录：没有记录（日志被改写、链又重算过）同样按损坏处理，绝不当作新调用。
-  两者都不在的 ID 是会话从未有过的调用，不读盘：新调用的热路径不变（每次未命中都扫盘会让长会话的每次授权都扫一遍）。冷路径在会话锁内读（关闭的会话在其 closed 日志锁内），没有并发追加。
+  **头部核对（#367、#398 评审）**：`find_call` 与 `find_newest`（`GET ?calls=` 窗口以外）走到的链尾必须正是会话状态的 `seq`（打开的取内存里的，关闭的取在其 closed 日志锁下读出的），否则按损坏处理：
+  日志被截到一个合法的前缀（例如截在某个调用的 `call` 记录与它的 `executed` 之间）照样能验过，没有这条核对，过滤器说“也许”、日志说“没有”就会被当作新调用，那个调用会再跑一次。
+  `older` 说没有的 ID 是会话从未有过的调用（过滤器不漏报），不读盘：新调用的热路径不变（每次未命中都扫盘会让长会话的每次授权都扫一遍）；误报的 ID 读一次盘，日志读到会话自己的 `seq` 而没有就答不知道（与误报分不出的还有改写后重算了链的日志：任何读者都发现不了，§4.3.3）。冷路径在会话锁内读（关闭的会话在其 closed 日志锁内），没有并发追加。
   本文未对冷路径另设界限（如信封有效期内或会话打开时），只限于该会话自己的日志：已关闭的会话照样能查（执行器另按 T06 §4.12.3 的 300 秒判过时）。
   冷路径上验链失败按载入时的损坏处理（§4.3.4）：写者放开日志、会话移出内存并被搁置（审计 `session.closed{reason:"corrupt"}`、Web 链接加 `unknown` 来源），
-  本次请求答 `NotFound`，`GET` 答 `Corrupt` 视图；关闭的会话按 §4.9.1 的读取时搁置。没有 503。代价：`older` 每个 ID 16 字节（检查点里约 40 字节），只有超过 1024 次调用的会话才有；
-  **已知缺口**：`older` 没有上限，会话活多久就长多久（每次挤出窗口的调用一个 ID）。按 T02 交互会话 `uses = 20000` 的预算，每个会话最多约 0.6 MB，64 个会话约 37 MiB；
-  窗口变小还会更多。由 **T03-17 第二步**（v0.2.0 发布阻塞）给它加上限，且查找保持精确（很久前挤出的调用仍能查到，从没发过的 ID 仍答不知道），不要当作已完成。
-  读盘本身与日志长度成正比（§4.11 的目标 ≤ 50 ms / 2 万条）。窗口外的 `executed` 记录不在内存里校验，由冷路径（`CallTrail`）校验，`consume_execute` 先经冷路径确认未执行过。
-  测试：`tests/session_service.rs` 的 `an_outcome_past_the_window_is_recorded_once`（第 1025 次以前的调用的结果收一次、重启后同一应答、内容不同 409；执行器查得到、只能开始一次）、
+  本次请求答 `NotFound`，`GET` 答 `Corrupt` 视图；关闭的会话按 §4.9.1 的读取时搁置。没有 503。
+  **上限（T03-17 第二步）**：`older` 每个会话至多 35.1 KiB，64 个会话至多 2.2 MiB，与调用多少无关（#367 按集合存 ID，`uses = 20000` 时 64 个会话约 37 MiB）。
+  查找仍精确：很久前挤出的调用照样从日志查到；从未有过的 ID 答不知道，过滤器误报的也一样（日志里没有）。2 万次调用时 10 万个从未发过的 ID 测得误报 0.09%–0.11%。
+  代价在时间：窗口外的查找与误报的新调用各读一次盘，与日志长度成正比（§4.11 的目标 ≤ 50 ms / 2 万条）；2 万次调用的会话一次 0.29 / 0.34 s（M0，amd64 / arm64，§4.12），
+  超出这个目标。这是 #367 起冷路径本身的代价，本步没有改，修法见 §4.11 的现状（发布项 18）。过滤器说没有的 ID 不读盘（M0 一次结果上报 0.03–0.24 ms）。
+  `GET ?calls=n` 在 n 大于窗口且已有调用挤出时，从日志按窗口为 n 折叠一遍取最新的 n 条（`SessionDirs::find_newest`，同样在会话锁内读，验链失败同样搁置），与窗口不限长时内存里的相同；默认的 20 条走内存。
+  **它的代价（#398 评审）**：`?calls=33..200` 每次都验链并折叠整条日志，2 万次调用时约 0.3 s（与上面一次冷路径查找相同），期间持有该会话的锁，同一会话的其他请求（authorize、结果、执行器查询）等它；
+  别的会话不受影响：冷路径的两种读（`find_call`、`find_newest`）在阻塞线程池里跑（`SessionService::read_log`），不占运行时的工作线程。没有挪到锁外：那要在锁内取写者给出的链头、
+  在锁外只验到那个链头为止（`chain::verify` 现在验到文件末尾，锁外有新的追加就会对不上而误判为损坏），验出损坏时再取锁、确认会话还是那个状态之后搁置；
+  误判会把一个好好的会话当作损坏关掉，所以这一步留给冷路径的修法一并做（§4.11 的现状，发布项 18）。#406 的索引让按 ID 查找变便宜，取最新 n 条仍要折叠，所以这笔代价两种情况下都在。
+  **同一时刻至多一次（#398 评审）**：冷路径的读跨会话排队，至多 `COLD_READS = 1` 次同时进行（信号量，读完才放）。每次读约占 1 MiB，分配器留住用过的最高点，
+  不设上限时 N 个会话同时走冷路径就留住 N 份（§4.12）；代价是一个会话的冷路径读要等别的会话的那次读完（2 万次调用时每次约 0.3 s）。
+  测试 `cold_reads_run_one_at_a_time`（8 个会话同时查各自很久以前的调用，各自拿回原判定，同时进行的读从未超过一次；去掉上限时测得 8 次同时）。
+  已知限制：执行在其调用挤出窗口之后才开始的（`executed` 落在窗口外的调用上），折叠不把它放回内存，闲置关闭看不到它；#367 起即如此，窗口从 1 024 变成 32 之后更容易遇到。窗口外的 `executed` 记录不在内存里校验，由冷路径（`CallTrail`）校验，`consume_execute` 先经冷路径确认未执行过。
+  测试：`tests/session_service.rs` 的 `an_outcome_past_the_window_is_recorded_once`（窗口以前的调用的结果收一次、重启后同一应答、内容不同 409；执行器查得到、只能开始一次）、
   `a_call_that_never_was_is_not_found_without_reading_the_log`（从未有过的调用 `CallNotFound`、执行器 `NotFound`，日志被就地改过一个字节也不察觉，即没读盘；
   窗口外的调用读盘时发现而搁置）、`a_replay_past_the_window_returns_its_decision_without_charging`（P5 的规则：原判定、不写不计费，重启后同样；内容不同 409）；
-  `tests/sessions.rs` 的窗口记账。#367 评审：`a_log_cut_between_an_old_call_and_its_execution_is_corrupt`（截到 `call` 与 `executed` 之间，执行器不能再开始一次，日志被搁置）、
-  `an_old_call_missing_from_a_rewritten_log_is_corrupt`（改写成另一个调用并重算链，结果上报不被接受，日志被搁置）、
+  `tests/sessions.rs` 的窗口记账。T03-17：`get_reads_calls_past_the_window_back_exactly`（`?calls=` 20、32、33、100、200、500 与窗口不限长时一致，重启后、关闭后同样）、
+  `an_execution_in_flight_past_the_window_still_holds_a_subagent` 与 `grants_owed_past_the_window_are_still_added`（钉住的两种，重启后同样）、
+  `at_the_uses_budget_an_old_call_is_found_and_a_stranger_stays_unknown`（`uses = 20000`：2 万次以前的调用查得到、得到原判定、结果收下；新 ID 与过滤器误报的 ID 都 `CallNotFound`），
+  `tests/sessions.rs` 的 `the_older_filter_never_misses_a_call_at_the_uses_budget`（2 万个挤出的调用一个不漏，10 万个陌生 ID 误报低于 0.2%，再多 1 000 次大小不变，检查点原样读回）、
+  #367、#398 评审：`a_log_cut_between_an_old_call_and_its_execution_is_corrupt`（截到 `call` 与 `executed` 之间，执行器不能再开始一次，日志被搁置）、
+  `get_past_the_window_refuses_a_log_cut_to_a_prefix`（`?calls=200` 读到截短的日志时搁置，不答一个更短的列表）、
+  `an_old_call_missing_from_a_rewritten_log_is_unknown`（改写成另一个调用并重算链：答 `CallNotFound`，不判定、不执行）、
   `the_cold_path_reads_closed_sessions`（关闭的会话上：窗口外调用的结果收一次、执行器查得到、从未有过的调用 `NotFound`；关闭检查点以前被改的日志在冷路径读到时搁置）。
 - **已有结果的调用不再判定**：同一 `call` 已有 outcome（例如先 `Ask`、harness 照样执行并上报了 `authorized = false`），再次 authorize 返回 409，不会再发确认请求、也不会变成放行。
 - **已关闭但仍在内存里的会话**（关闭在 `closed` 落盘之后失败，会话留在打开的表里）：authorize 与已关闭的会话一样以 `envelope_expired` 拒绝（只写审计），
@@ -1223,11 +1248,14 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 
 | 项 | 上限 | 手段 |
 |---|---|---|
-| 会话缓存 | 16 MiB | 每会话最近调用 1024 条；闲置 600 秒逐出；超过上限按最久未用逐出（先写检查点） |
-| 更早调用的查找（重放、结果上报） | 每个挤出窗口的 ID 16 字节 | 挤出窗口（`older`）的 `CallId` 从磁盘扫描该会话日志（冷路径，目标 ≤ 50 ms / 2 万条，§4.7.2）；其他不在内存的 ID 不读盘 |
+| 会话缓存 | 16 MiB | 每会话最近调用 32 条（另至多 8 条钉住的，§4.7.2）；闲置 600 秒逐出；超过上限按最久未用逐出（先写检查点） |
+| 更早调用的查找（重放、结果上报、`GET ?calls=`） | 每会话 35.1 KiB，固定 | 挤出窗口的调用记在布隆过滤器 `older` 里，命中才扫描该会话日志（冷路径，目标 ≤ 50 ms / 2 万条，§4.7.2）；其他 ID 不读盘 |
 | 审计索引 | 2 MiB | 每 1000 条一个偏移点 |
 | 用量聚合 | 2 MiB | 按日 × 服务商/模型；会话维度只保留存续中的会话 |
 | 写者队列 | 1024 条 | 有界通道 |
+
+**现状（T03-17）**：冷路径一次查找在 2 万次调用（20 032 条）的会话上，M0 测得 0.29 / 0.34 s（amd64 / arm64，[run 49104276719](https://github.com/oratis/Andromeda/actions/runs/49104276719)，§4.12；本地 arm64 容器 0.17–0.18 s），
+超出上表 ≤ 50 ms / 2 万条的目标：每次都从创世起验链并折叠整条会话日志。修法是给会话日志加 §4.4 那样的段内稀疏索引（每 1000 条一个偏移点），让查找不必从头折叠；记为**发布项 18**（在第 17 项之后）。
 
 ### 4.12 性能预算与磁盘增长
 
@@ -1255,7 +1283,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | 写者吞吐（16 个并发提交方，`Batched` / `Sync`） | ≥ 5 000 条/秒 | 31 800 / 9 080 ※ | 29 970 / 5 290 ※ | 达标（`Sync` 见 ※） |
 | 启动恢复（64 个有检查点的会话，会话日志 29.7 MB，8 384 条审计） | ≤ 1 秒 | 0.34 s | 0.43 s | 达标 |
 | 全量验链（40 000 条，10.7 MB） | ≥ 50 MB/s | 96 MB/s | 82 MB/s | 达标 |
-| 常驻内存（装好 64 个会话、每会话约 130 次调用后减去之前） | ≤ 20 MiB | 23.7 MiB | 23.3 MiB | **未达标**，见 T03-17 |
+| 常驻内存（装好 64 个会话、每会话约 130 次调用后减去之前） | ≤ 20 MiB | 23.7 MiB | 23.3 MiB | 本次未达标；T03-17 第二步之后 14.7 / 14.4 MiB，达标（run 49104276719，见下） |
 
 - ※ 这些卷以 `nobarrier` 挂载，`fdatasync` 不刷盘的写缓存，标 ※ 的数偏乐观：部署卷上的 `fdatasync` 与 `Sync` 调用会更慢，上表第二行按部署卷自己的分布计。
 - `Batched` 的 p99 是 p50 的 10–15 倍（p99.9 5.8 / 8.9 ms，最大 6.2 / 10.8 ms），比 `Sync` 的尾部高：写者每轮对约 33 个脏日志**顺序** `sync_all`（§4.11），`Batched` 的应答排在这一轮后面。
@@ -1296,6 +1324,81 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 - **以上结论都来自单次运行**（全量验链取 3 次里最好的一次）：例如 arm64 的 `Sync` 5 290 条/秒来自约 1.5 秒的一次突发，与 5 000 的目标只差 6%。托管机器的磁盘波动很大，单次不足以判定，按 T03-17 的 5 次中位数方法重看。
 - `authorize` 的计时直接调会话服务，不含 HTTP 往返；`cpu.stat` 的限流计数这次没有记录，以后的运行应记下。
 - **这次没有量的**（列为后续）：冷路径查找（窗口外按 ID 查调用，T03-12 的冷路径之后才有）、各组件的内存上限、§6 设想的 tmpfs 加磁盘两种卷与 hdrhistogram 分布。
+
+**T03-17 第二步（削减）**：[run 49104276719](https://github.com/oratis/Andromeda/actions/runs/49104276719)，2026-12-13，提交 `46147b7a`（#398）；amd64 为 Intel Xeon 6975P-C（Linux 7.0.0-1018-aws），
+arm64 为 Neoverse-N2（Linux 7.0.0-1020-azure），glibc 2.39，限制同上。原始报告：[amd64](../evidence/m0-footprint/2026-12-13-hosted-memory-cut-amd64.txt)、[arm64](../evidence/m0-footprint/2026-12-13-hosted-memory-cut-arm64.txt)。
+- **第一步问的“每个会话 0.23 MiB 去哪了”**（本地用 dhat 量）：64 个会话的活堆是 6.1 MiB（每个 95 KB），几乎全是授权：`Grant` 数组 51 KB（256 × 200 B，`Budget` 已装箱时），
+  签名与密钥 ID 的字符串 37 KB，主机名 5 KB；没有原始 JSON 常驻。常驻（约 12.5 MiB）比活堆多出的一倍是分配器：多个 arena（只开一个 arena 时少约 3 MiB）与碎片。
+- **削减**：窗口 1 024 → 32 条，另至多 8 条钉住的，条目装箱（§4.7.2）；`older` 是固定 35.1 KiB 的布隆过滤器（§4.7.2）；
+  信封里 `Grant.budget` 装箱（`Option<Box<Budget>>`：大多数授权没有预算，每条省 120 B），`CapabilitySignature.sig` 改为 `SignatureHex`（签名产生的规范形式在内存里存 64 字节，
+  代替 128 字节的堆字符串，线上与读回不变，T01），`Grant` 320 → 248 B、每条少一次堆分配（T01 核心类型的变更，经架构评审，附条件，见 #398）；创建会话时信封移进状态，不再多拷一份。
+
+| 阶段（`VmRSS` 的增长，默认分配器） | 第一步 amd64 / arm64 | 第二步 amd64 / arm64 |
+|---|---|---|
+| 固定部分（规则、写者与日志、空的会话服务） | 2.0 / 2.1 MiB | 2.2 / 2.0 MiB |
+| 64 个会话（信封各 256 条授权） | +14.9 / +14.7 MiB | +11.1 / +11.1 MiB |
+| 8 320 次调用（每会话 130 条；第二步时每个窗口已满、64 个过滤器都已分配，即稳态） | +6.8 / +6.9 MiB | +1.4 / +1.5 MiB |
+| **稳态小计（§4.12 的测量条件）** | 23.7 / 23.7 MiB | **14.8 / 14.6 MiB** |
+| 其中 2 个会话再各到 20 032 次调用（`older` 到上限，2 万次以前的调用查得到、陌生 ID 不知道） | — | +0.9 / +0.9 MiB |
+| **合计** | 93.8 / 93.5 MiB（窗口填满到 1 024 条） | **15.7 / 15.5 MiB** |
+| 全部停下之后 | +0.1 / +0.1 MiB | −0.9 / −1.0 MiB |
+| 让 glibc 立即归还内存（`trim_threshold=0`、单个 arena）：会话 / 合计 | +11.5 / +11.3 MiB / — | +7.9 / +7.9 MiB / 13.9 / 13.6 MiB |
+
+- **“到上限”一行的 +0.9 MiB 去哪了（#398 评审）**：本地 arm64 容器（colima，2 CPU，glibc 2.41；设计测量，不是 M0 的数）把这一段拆开，每个会话的调用与查找各记一次（`bound_<n>_calls`、`bound_<n>_lookups`）：
+  它来自**第一次冷路径读取**，不随会话、不随调用：第一次读（显式的查找，或接近上限时过滤器误报引起的那次）+1.25–1.29 MiB，之后每个会话再到 20 032 次调用、再查一次只多 0.00–0.05 MiB。
+  一次冷路径读取验链并折叠整条日志（解析 256 条授权的信封、折叠的状态），工作集约 1 MiB，分配器留住用过的最高点；让 glibc 立即归还也只少一点（+1.16–1.24 MiB），停下时随服务释放（默认分配器 −1.2 至 −1.8 MiB）。
+  它随**同时进行的冷路径读取**增长：4 个会话同时查一次，不设上限时 +3.8 MiB（单个 arena 也 +3.4 MiB），每个读一份。所以冷路径的读改为跨会话同一时刻至多一次（`COLD_READS = 1`，§4.7.2），
+  同样 4 个同时查只多 0.05 MiB。64 个会话全部到上限（`ANDROMEDA_BENCH_BOUND_SESSIONS=64`，本地一次）：比稳态多 1 个 1.29、2 个 1.34、4 个 1.39、8 个 1.50、16 个 1.58、32 个 1.64、64 个 1.70 MiB，
+  第 2 到第 64 个会话一共 0.40 MiB（每个约 6.5 KiB，越来越少），64 个会话同时查（排队一次一个）再 0.48 MiB。
+- **对照目标的算术**（20 MiB 留 15%，即 ≤ 17 MiB；64 个会话，每个都到 `uses = 20000` 的上限）：稳态 14.8 / 14.6 MiB（M0，64 个窗口全满、64 个过滤器都已分配，过滤器大小与调用多少无关），
+  第一次冷路径读取 0.9 / 0.9 MiB（M0 的“到上限”一行），另 63 个会话到上限 0.4 MiB 与 64 个同时查 0.5 MiB（本地的增量），钉住的条目按最坏每会话 8 条、每条约 0.6 KB 另 0.3 MiB：
+  合计约 **16.9 / 16.7 MiB ≤ 17 MiB**，只余 0.1–0.3 MiB（上一版的 16.0 / 15.8 没有算后两项）。本地这次 64 个会话到上限是 16.6 MiB（基线以上，含同时查），本地的稳态 14.4 MiB。
+  这几项有一半是本地的增量，余量又小，所以由 M0 的一次运行确认：`m0-footprint.yml` 派发时 `benchmarks = true`、`memory_bound_sessions = 64`（基准默认 4 个会话）。
+- **M0 的确认**（64 个会话都到 `uses = 20000` 的上限，`memory_bound_sessions = 64`，默认分配器，基线以上，amd64 / arm64）：
+  - **#398 单独**（[run 49124717067](https://github.com/oratis/Andromeda/actions/runs/49124717067)）：16.9 / 16.4 MiB；加最坏的钉住条目 0.3 MiB，amd64 约 **17.2 MiB，超出 17 MiB**（arm64 约 16.7）。
+  - **连同 T03-20**（#406 的调用索引，§4.4.6；[run 49127740932](https://github.com/oratis/Andromeda/actions/runs/49127740932)，提交 `f633be5b`）：**16.2 / 15.7 MiB**；第一个到上限的会话的冷路径读取只再加 0.09 / 0.23 MiB（#398 单独时 1.25 / 1.29），
+    索引去掉了一次冷路径读取留住的工作集；加最坏的钉住条目约 **16.5 / 16.0 MiB ≤ 17 MiB**，两个架构都达标。
+  - 同一次运行让 glibc 立即归还内存（trim 参数）是 13.98 / 13.26 MiB，只作记录，结论按默认分配器。
+  - **所以 §4.12 的内存目标按 #398 与 #406 一起算**：两者配对合并，#406 紧随 #398（协调方的配对规则）；#398 单独合并时 amd64 的最坏情况超出约 0.2 MiB。
+- **停下之后**：基准断言会话服务的状态在停下时已释放（`service_state_freed_before_stopped`，否则失败），常驻不降的部分是分配器的保留，不是泄漏。
+- **查找的时间**：2 万次以前的调用一次 0.29 / 0.34 s（验链加折叠整条日志），超出 §4.11 的 ≤ 50 ms / 2 万条（§4.11 的现状，发布项 18）；
+  过滤器说没有的 ID 一次结果上报 0.03–0.24 ms；10 万个从未发过的 ID 误报 91–110 个（0.09%–0.11%）。
+- **整个守护进程**（`daemon_memory`，PSS，对照 50 MiB）：启动后 11.8 / 10.1 MiB，64 个会话后 13.6 / 11.8 MiB，8 320 次调用后 17.3 / 15.6 MiB（第一步 25.8 / 23.8 MiB）。
+- **同次运行的其余各项**（`runtime.rs`，对照上表 run 49086965654）：T03-13 的常驻内存一行 14.7 / 14.4 MiB（上表 23.7 / 23.3）；`Sync` 的 `authorize` p99 0.51 / 1.01 ms；
+  启动恢复 0.37 / 0.45 s；验链 94 / 82 MB/s。写者吞吐与 `Batched` 的尾部见下一段。
+
+**写者目标的判法（协调方 2026-12-13，目标不变）**：T03 的写者目标（`Sync` 写者吞吐 ≥ 5 000 条/秒、`Batched` 的 `authorize` p99 ≤ 5 ms）按每个架构 **5 次托管运行的中位数**判
+（`m0-footprint.yml` 的 `repeats` 输入，一次派发每个架构各跑 5 次，产物 `m0-bench-<arch>-<n>`）。记下分布：最小、最大，以及每次的 `fdatasync` p99.9；比较两个分支时在同一时间窗口跑一次基线。
+单次未达标而同窗口的基线也未达标，是 runner 的波动，不是回归。原因：托管 runner 共用宿主，两项都排在写者线程的 `fdatasync` 后面（§4.11），而 `fdatasync` p99.9 在几次运行之间从 1.5 ms 摆到 33 ms（arm64）。
+2026-12-13 的几次（amd64 / arm64；`Sync` 为写者吞吐，`Batched` 为 `authorize` p99）：
+
+| 运行 | 分支 | runner（amd64 / arm64） | `Sync` 条/秒 | `Batched` p99 | `fdatasync` p99.9 |
+|---|---|---|---|---|---|
+| [49086965654](https://github.com/oratis/Andromeda/actions/runs/49086965654) | T03-13（上表） | Xeon 6975P-C / Neoverse-N2 | 9 080 / 5 290 | 1.55 / 3.05 ms | 0.85 / 1.7 ms |
+| [49104276719](https://github.com/oratis/Andromeda/actions/runs/49104276719) | #398 | Xeon 6975P-C / Neoverse-N2 | 9 066 / 4 028 | 1.56 / 4.61 ms | 0.38 / 33.0 ms |
+| [49106736662](https://github.com/oratis/Andromeda/actions/runs/49106736662) | #398（重跑） | EPYC 9V45 / Neoverse-N2 | 4 577 / 2 585 | 3.46 / 8.40 ms | 0.67 / 1.51 ms |
+| [49107344629](https://github.com/oratis/Andromeda/actions/runs/49107344629) | 基线 `v0.2/T03-13-bench`（#377，不含 #398），同窗口 | — | 4 853 / 2 519 | 2.74 / 6.39 ms | 5.7 / 1.5 ms |
+| [49107347369](https://github.com/oratis/Andromeda/actions/runs/49107347369) | #398，同窗口 | — | 9 332 / 2 711 | 1.53 / 5.48 ms | 0.5 / 27.8 ms |
+
+结论，问题在此了结：#398 不改写者（`writer.rs`、`chain.rs`、`benches/runtime.rs` 与 `benches/support` 自 #367 起的差异为空，这个基准只经审计写者写 `AuditEvent`）；
+同一窗口里没有 #398 的基线同样下滑，那一次 arm64 上连基线也低于 `Sync` ≥ 5 000 与 `Batched` p99 ≤ 5 ms，早先的达标是磁盘好的那几次。
+专用或自托管 runner 是一个选项，要用户自己搭，不是 v0.2.0 的依赖（T17 §4.5）。
+
+**按判法的 5 次运行（同窗口）**：基线 [run 49110563051](https://github.com/oratis/Andromeda/actions/runs/49110563051)（#377 的基准加上 `repeats` 那一个提交，临时分支 `tmp/T03-bench-baseline-repeats`，
+分支随后删除，运行的链接仍然有效），#398 [run 49110565156](https://github.com/oratis/Andromeda/actions/runs/49110565156)；另有 #398 的第一次 5 次运行 [run 49109850059](https://github.com/oratis/Andromeda/actions/runs/49109850059)。
+中位数（括号里为最小–最大），amd64 / arm64：
+
+| 项 | 基线 | #398 |
+|---|---|---|
+| `Sync` 写者吞吐，条/秒 | 4 341（2 646–9 785）/ 5 170（4 810–5 379） | 4 145（2 681–9 191）/ 5 122（4 567–5 518） |
+| `Batched` 的 `authorize` p99 | 3.24 / 3.53 ms | 3.61 / 3.62 ms |
+| `Sync` 的 `authorize` p99 | 1.07 / 1.04 ms | 1.13 / 1.04 ms |
+| `fdatasync` p99.9 | 1.08 / 1.24 ms | 1.02 / 1.11 ms |
+
+- **按中位数，#398 与基线一致，没有回归**（协调方 2026-12-13 定论）。
+- **托管 amd64 上 `Sync` ≥ 5 000 条/秒在中位数上未达标，基线也一样**（4 341 / 4 145 条/秒，分布 2 646–9 785）；arm64 达标。慢的几次多数 `fdatasync` p99.9 并不高，所以这不只是磁盘的尾部。
+  `Batched` p99 ≤ 5 ms 两个架构都达标。提高托管 amd64 上的 `Sync` 吞吐记为 §7 的 T03-18。
+- **`Sync` 的判定**：协调方 2026-12-13：不阻塞 v0.2.0；托管 amd64 的中位数未达标与 #398 无关（同窗口基线同样未达标），另开 T03 工作项放到 v0.2.x，须保持 §4.11 的持久性保证。
 
 **每 1000 次工具调用的磁盘增长（估算）**。单条大小是按本文记录格式构造的样例的紧凑 JSON 长度（含换行；ID、哈希取完整长度，摘要取典型长度）：
 会话 `call` 649 B（文件类）/ 843 B（执行类）、`outcome` 600 B（一条证据）；审计 `call.authorized` 627 B、`call.outcome` 446 B、`exec.started` 493 B、`exec.finished` 约 500 B、`model.request` 445 B；
@@ -1348,7 +1451,7 @@ fdatasync 覆盖文件里此前的全部写入，所以 `Sync` 记录同时让�
 | 段 | 键 = 默认 |
 |---|---|
 | `[storage]` | `group_commit_max_delay_ms = 10`（`Batched` 最长未落盘时间）、`group_commit_max_records = 64`、`writer_queue = 1024` |
-| `[sessions]` | `checkpoint_every_records = 1000`、`cache_bytes = 16777216`、`recent_calls_in_memory = 1024`、`idle_evict_seconds = 600`、`retain_closed_days = 7`、`retain_closed_max_bytes = 536870912`、`call_approval_ttl_seconds = 900`（F04 定稿后以其为准）、`subagent_idle_close_seconds = 900`（0 为不按闲置关闭） |
+| `[sessions]` | `checkpoint_every_records = 1000`、`cache_bytes = 16777216`、`idle_evict_seconds = 600`、`retain_closed_days = 7`、`retain_closed_max_bytes = 536870912`、`call_approval_ttl_seconds = 900`（F04 定稿后以其为准）、`subagent_idle_close_seconds = 900`（0 为不按闲置关闭） |
 | `[audit]` | `segment_max_bytes = 67108864`、`segment_max_age_hours = 24`、`head_every_records = 10000`、`retain_days = 90`、`retain_max_bytes = 1073741824`、`on_broken_chain = "refuse"`（或 `"quarantine"`）、`query_scan_max_records = 50000` |
 | `[usage]` | `raw_retain_days = 14`（≥ 2）、`aggregate_retain_days = 400`（≥ `raw_retain_days`）、`egress_reserve_chunk_bytes = 1048576` |
 
@@ -1385,7 +1488,7 @@ C1 临时文件被清掉、C2 后状态与日志一致，S1 关闭被完成（�
 新增的注入点：W1–W4（写者）、C1/C2（`write_checkpoint`）、S1（`close_one` 移目录前）、A1/A2（写者 `replace`）、P1（`prune` 写锚点后）、U2（`settle_id` 写结算前）、G1（`resign` 写记录前），以及卷的 `crash_before_version`（M3）。
 **限制**：以 `abort()` 杀进程看不到同步的先后：未同步的写入仍在内核的页缓存里，杀掉的进程在 W2、W3、W4 留下的文件逐字节相同，
 三个点只证明“写下的都不丢”，分不出哪份日志已落盘；要分开它们得模拟断电（把每个日志截回写者最后同步的头部）：W2 上有了（`fault::arm_power_loss`，见下面第三部分的 U3），W3、W4 没有。
-“崩溃注入（断电近似）”一行在 `ChainedLog` 层由 T03-3 的截断、补零与翻转测试覆盖，第三部分的 P2、P3 再以随机记录与卷上的日志覆盖。内存里最近 1024 次以前的调用的冷路径扫盘见 §4.7.2。
+“崩溃注入（断电近似）”一行在 `ChainedLog` 层由 T03-3 的截断、补零与翻转测试覆盖，第三部分的 P2、P3 再以随机记录与卷上的日志覆盖。内存窗口（最近 32 次）以前的调用的冷路径扫盘见 §4.7.2。
 
 **现状（T03-12 第三部分）**：属性测试 P1–P7 在 [`tests/properties.rs`](../../../crates/andromeda-runtime/tests/properties.rs)，用 `proptest`（dev-dependency）。每条性质默认 48–256 个用例、固定种子、不写失败文件，
 所以 CI 的 `cargo test --workspace --locked` 照常运行且失败原样重现；`PROPTEST_CASES=<n> PROPTEST_RNG_SEED=<n>` 跑更多、别的用例。P1 与 P2、P3 的卷级测试共用一个随机操作序列：
@@ -1444,9 +1547,15 @@ C1 临时文件被清掉、C2 后状态与日志一致，S1 关闭被完成（�
 | T03-14 | 导出（NDJSON、CSV）与 viewer 脱敏 | T03-5 | M2 | 2 人日 |
 | T03-15 | 离线接口（T10 rescue、`state export`）：离线追加、验链、隔离 | T03-5 | M2 | 1.5 人日 |
 | T03-16 | 按会话追加批准的授权、启动时的 consume 对账（已做，§4.9.2 现状） | T03-8、T04-10 | M2 | 1.5 人日 |
-| T03-17 | 常驻内存超出 §4.12（M0：64 个会话 23.7 / 23.3 MiB > 20 MiB）：先量清去向（256 条授权的信封、最近调用窗口、`older` 的 ID 等），再削减，或附理由修订目标（由仓库所有者决定）。**第一步（测量）已完成**：§4.12 现状，[run 49094725385](https://github.com/oratis/Andromeda/actions/runs/49094725385)；稳态（窗口全满）约 94 MiB，其中窗口约 70 MiB。协调方 2026-12-13 决定削减、不修订目标（第二步） | T03-13 | M1 | 1 人日 |
+| T03-17 | 常驻内存超出 §4.12（M0：64 个会话 23.7 / 23.3 MiB > 20 MiB）：先量清去向（256 条授权的信封、最近调用窗口、`older` 的 ID 等），再削减，或附理由修订目标（由仓库所有者决定）。**第一步（测量）已完成**：§4.12 现状，[run 49094725385](https://github.com/oratis/Andromeda/actions/runs/49094725385)；稳态（窗口全满）约 94 MiB，其中窗口约 70 MiB。协调方 2026-12-13 决定削减、不修订目标（第二步）。**第二步（削减）已做**：窗口 32 条加至多 8 条钉住的、条目装箱，`older` 为固定 35.1 KiB 的布隆过滤器，
+信封里预算装箱、签名存字节（T01 核心类型，经架构评审，附条件，见 #398）；M0（[run 49104276719](https://github.com/oratis/Andromeda/actions/runs/49104276719)）稳态 14.8 / 14.6 MiB、`older` 到上限后 15.7 / 15.5 MiB，
+M0 上 64 个会话都到 `uses = 20000` 的上限（默认分配器）：连同 T03-20（#406）16.2 / 15.7 MiB、算上最坏的钉住条目约 16.5 / 16.0 MiB ≤ 17 MiB（[run 49127740932](https://github.com/oratis/Andromeda/actions/runs/49127740932)）；#398 单独 16.9 / 16.4 MiB、最坏约 17.2 MiB（amd64，超出；[run 49124717067](https://github.com/oratis/Andromeda/actions/runs/49124717067)），所以 #398 与 #406 一起合并（§4.12 现状，§4.7.2；trim 参数下的 13.98 / 13.26 只作记录）。未解决：冷路径一次查找在 2 万次调用时 0.29 / 0.34 s，超出 §4.11 的 50 ms（#367 起即如此），由发布项 18 的段内稀疏索引处理 | T03-13 | M1 | 1 人日 |
+| T03-18 | 提高托管 amd64 上的 `Sync` 写者吞吐（§4.12 现状：5 次运行的中位数 4 341 / 4 145 条/秒，基线与 #398 都低于 5 000；arm64 达标，`Batched` p99 两个架构都达标）。
+必须原样保持 §4.11 的持久性保证，有崩溃测试，按中位数的判法在两个架构上测。候选：§4.11 留下的对不同文件并发 `fdatasync`，或更大的 `Sync` 组提交窗口。
+**不阻塞 v0.2.0**：`Sync` 记录是低频的一路（`Deny`、`Ask`、批准、L3、会话的开关），真实负载比 4 000 条/秒低几个数量级；arm64 达标、`Batched` p99 两个架构都达标；
+临发布前改 `fdatasync` 的并发或组提交的语义，是拿持久性去换一个基准数字 | T03-4、T03-13 | v0.2.x | 2 人日 |
 
-合计约 45 人日。
+合计约 47 人日（其中 T03-18 的 2 人日属 v0.2.x）。
 
 ## 8. 完成定义
 

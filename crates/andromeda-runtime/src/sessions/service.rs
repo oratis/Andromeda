@@ -653,7 +653,24 @@ struct Inner {
     ports: Ports,
     cfg: SessionConfig,
     open: StdMutex<Open>,
+    /// [`COLD_READS`] permits: the cold path's log reads, one at a time.
+    cold_reads: tokio::sync::Semaphore,
+    /// Test hook (`fault-injection`): cold reads in flight now, and the
+    /// most ever at once.
+    #[cfg(feature = "fault-injection")]
+    cold_gauge: (
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    ),
 }
+
+/// The cold path's log reads (`find_call`, `find_newest`) in flight at
+/// once, across all sessions. Each holds about 1 MiB while it verifies and
+/// folds a log (the 256-grant envelope parsed, the fold's state), and the
+/// allocator keeps the most ever held; one at a time bounds that to one
+/// read's worth however many sessions need the cold path together (T03
+/// §4.12, #398 review). A read waits for the one before it.
+pub const COLD_READS: usize = 1;
 
 /// Handle to the session service, cheap to clone.
 #[derive(Clone)]
@@ -693,16 +710,30 @@ fn valid_client_ref(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
-/// A call `older` holds is one the log has (the set is exact): a log with
-/// no record for it is corrupt, never a new call (#367 review).
-fn older_found(
-    id: SessionId,
-    found: Result<Option<CallEntry>, SessionStoreError>,
-) -> Result<CallEntry, SessionStoreError> {
-    found?.ok_or_else(|| SessionStoreError::Corrupt {
-        id,
-        reason: "a call that left the window has no record in the log".into(),
-    })
+/// Counts a cold read in flight while it lives (`fault-injection`).
+#[cfg(feature = "fault-injection")]
+struct ColdGauge<'a>(&'a std::sync::atomic::AtomicUsize);
+
+#[cfg(feature = "fault-injection")]
+impl<'a> ColdGauge<'a> {
+    fn enter(
+        (now, most): &'a (
+            std::sync::atomic::AtomicUsize,
+            std::sync::atomic::AtomicUsize,
+        ),
+    ) -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        let at_once = now.fetch_add(1, SeqCst) + 1;
+        most.fetch_max(at_once, SeqCst);
+        Self(now)
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+impl Drop for ColdGauge<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 fn line(seq: u64, ts: DateTime<Utc>, rec: SessionRec) -> SessionLine {
@@ -812,6 +843,9 @@ impl SessionService {
                         .collect(),
                     ..Open::default()
                 }),
+                cold_reads: tokio::sync::Semaphore::new(COLD_READS),
+                #[cfg(feature = "fault-injection")]
+                cold_gauge: Default::default(),
             }),
         };
         service.reconcile_allocations(now).await?;
@@ -1364,7 +1398,7 @@ impl SessionService {
         }
         state.active_at = state.active_at.max(now);
         self.touch(state);
-        Ok(Existing::Open(self.view(state, 20)))
+        Ok(Existing::Open(self.view(state, 20, None)))
     }
 
     async fn create_inner(
@@ -1524,6 +1558,9 @@ impl SessionService {
         if let Some((p, _)) = parent {
             held = self.lend(p, id, &issued, now).await?;
         }
+        // The event first: the record then takes the envelope itself, not a
+        // copy (T03-17: every copy is churn the allocator keeps).
+        let event = created_event(by, req, parent.map(|(p, _)| p), link, &issued, &snap);
         let opened = SessionRec::Opened(Box::new(OpenedRec {
             session: id,
             origin: req.origin.clone(),
@@ -1538,10 +1575,12 @@ impl SessionService {
                 .unwrap_or_default(),
             inherited_dropped: link.map_or(0, |l| l.taint.dropped()),
             predecessor: link.and_then(|l| l.predecessor),
-            envelope: issued.envelope.clone(),
+            envelope: issued.envelope,
             audit_seq: 0,
+            call_key: Some(andromeda_core::encoding::hex::encode(
+                uuid::Uuid::new_v4().as_bytes(),
+            )),
         }));
-        let event = created_event(by, req, parent.map(|(p, _)| p), link, &issued, &snap);
         // A Web session is named as its reference's holder before its first
         // record: lost later with its log and its checkpoint, it still
         // never frees the reference clean (#208).
@@ -1552,8 +1591,9 @@ impl SessionService {
         }
         match self.write_opened(id, event, opened.clone(), now).await {
             Ok((audit_seq, seq)) => {
-                let state = SessionState::first(&line(seq, now, opened.with_audit_seq(audit_seq)))
-                    .map_err(|reason| SessionStoreError::Corrupt { id, reason })?;
+                let state =
+                    SessionState::first_owned(line(seq, now, opened.with_audit_seq(audit_seq)))
+                        .map_err(|reason| SessionStoreError::Corrupt { id, reason })?;
                 Ok(self.register(state))
             }
             Err(e) => {
@@ -1590,7 +1630,7 @@ impl SessionService {
             client_ref: state.client_ref.clone(),
             active_at: state.active_at,
         };
-        let view = self.view(&state, 20);
+        let view = self.view(&state, 20, None);
         let live = Live {
             state,
             epoch: self.inner.writer.epoch(),
@@ -1646,7 +1686,7 @@ impl SessionService {
             .envelope
             .grants
             .iter()
-            .filter_map(|g| g.budget.clone().map(|b| (g.id, b)))
+            .filter_map(|g| g.budget.as_deref().map(|b| (g.id, b.clone())))
             .collect();
         let calls = parent.usage.clone();
         let grant_calls = parent.grant_usage.clone();
@@ -1714,7 +1754,10 @@ impl SessionService {
         }
     }
 
-    fn view(&self, state: &SessionState, calls: usize) -> SessionView {
+    /// `calls` of the newest calls, at most 200: from memory, or from
+    /// `read` (the log's, `SessionDirs::find_newest`) when the caller had to
+    /// read them ([`Self::past_window`]).
+    fn view(&self, state: &SessionState, calls: usize, read: Option<&[CallEntry]>) -> SessionView {
         let snap = self.inner.ports.ctx.snapshot();
         let env = &state.envelope;
         SessionView::Full(Box::new(FullView {
@@ -1745,9 +1788,12 @@ impl SessionService {
             usage: self.usage_of(state),
             budget: env.budget.clone(),
             calls_total: state.calls_total,
-            recent_calls: state
-                .recent
-                .newest(calls.min(200))
+            recent_calls: read
+                .map_or_else(
+                    || state.recent.newest(calls.min(200)).collect::<Vec<_>>(),
+                    |read| read.iter().collect(),
+                )
+                .into_iter()
                 .map(|c| RecentCallView {
                     call: c.decision.call,
                     at: c.at,
@@ -1858,7 +1904,20 @@ impl SessionService {
             match self.ready(id, &mut guard).await {
                 Ok(()) => {
                     if let Some(live) = guard.as_ref() {
-                        return Ok(self.view(&live.state, calls));
+                        let Some(n) = Self::past_window(&live.state, calls) else {
+                            return Ok(self.view(&live.state, calls, None));
+                        };
+                        // Under the session's lock: nothing is appended.
+                        let seq = live.state.seq;
+                        match self.read_log(id, move |d| d.find_newest(id, n, seq)).await {
+                            Ok(read) => return Ok(self.view(&live.state, calls, Some(&read))),
+                            Err(SessionStoreError::Corrupt { reason, .. }) => {
+                                self.inner.writer.remove_log(log_id(id)).await?;
+                                *guard = None;
+                                return Err(self.set_aside(id, &reason).await);
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
                     }
                 }
                 // Closed while this request waited: read it from `closed/`.
@@ -1872,7 +1931,14 @@ impl SessionService {
         match self.read_closed(id).await? {
             Some(state) => {
                 Self::may_see(by, state.created_by)?;
-                let mut view = self.view(&state, calls);
+                let read = match Self::past_window(&state, calls) {
+                    None => None,
+                    Some(n) => match self.closed_newest(id, n, state.seq).await? {
+                        Some(read) => Some(read),
+                        None => return Ok(SessionView::Corrupt { id }),
+                    },
+                };
+                let mut view = self.view(&state, calls, read.as_deref());
                 if let (SessionView::Full(v), Some(r)) = (&mut view, web_ref(&state)) {
                     // Informational: a link that cannot be read shows none.
                     v.successor = self
@@ -1890,6 +1956,40 @@ impl SessionService {
             None if self.inner.dirs.is_corrupt(id) => Ok(SessionView::Corrupt { id }),
             None => Err(SessionError::NotFound(id)),
         }
+    }
+
+    /// `GET ?calls=n` needs the log when `n` (at most 200) is more than the
+    /// window keeps and calls have left it: the number to read.
+    fn past_window(state: &SessionState, calls: usize) -> Option<usize> {
+        let n = calls.min(200);
+        (n > RECENT_CALLS && state.recent.older_count() > 0).then_some(n)
+    }
+
+    /// [`SessionDirs::find_newest`] for a closed session, under its
+    /// closed-log lock; `None` when its log fails the check (set aside, as
+    /// a read does).
+    async fn closed_newest(
+        &self,
+        id: SessionId,
+        n: usize,
+        expected_seq: u64,
+    ) -> Result<Option<Vec<CallEntry>>, SessionError> {
+        let lock = self.closed_lock(id);
+        let read = {
+            let _held = lock.lock().await;
+            match self
+                .read_log(id, move |d| d.find_newest(id, n, expected_seq))
+                .await
+            {
+                Ok(read) => Ok(Some(read)),
+                Err(SessionStoreError::Corrupt { reason, .. }) => {
+                    self.set_aside_closed(id, &reason).await.map(|()| None)
+                }
+                Err(e) => Err(e.into()),
+            }
+        };
+        self.release_closed_lock(id, lock);
+        read
     }
 
     /// `POST /v2/sessions/{id}/close`: closes the session and every open
@@ -2010,18 +2110,14 @@ impl SessionService {
     /// [`EXEC_OUTCOME_GRACE_SECONDS`] has passed (a killed shim or a crashed
     /// harness never reports, and must not hold the share until the
     /// envelope expires); or a reservation not settled (a model request,
-    /// an execution's bound).
+    /// an execution's bound). The calls in memory are the window and the
+    /// older ones pinned for this (`CallEntry::pinned`, T03 §4.7.2).
     fn busy(&self, state: &SessionState, now: DateTime<Utc>) -> bool {
-        state.recent.newest(RECENT_CALLS).any(|c| {
-            let wall = c
-                .decision
-                .constraints
-                .as_ref()
-                .map_or(0, |k| i64::from(k.limits.wall_seconds));
-            let until = c.executed_at.unwrap_or(c.at)
-                + chrono::TimeDelta::seconds(wall + EXEC_OUTCOME_GRACE_SECONDS);
-            c.consumed_by.is_some() && c.outcome.is_none() && now < until
-        }) || self.inner.usage.has_open_reservation(state.id)
+        state
+            .recent
+            .all()
+            .any(|c| c.consumed_by.is_some() && c.outcome.is_none() && now < c.in_flight_until())
+            || self.inner.usage.has_open_reservation(state.id)
     }
 
     /// Close the subagent sessions that have had no record for
@@ -2720,10 +2816,11 @@ impl SessionService {
     }
 
     /// `call`'s entry in an open session: in memory, or, for a call the
-    /// window dropped (`RecentCalls::is_older`), read from its log (the
-    /// cold path, T03 §4.7.2). Any other ID is a call the session never
-    /// had, known without reading anything, so a new call costs what it
-    /// did before. A log that fails the check on the cold path is handled
+    /// window may have dropped (`RecentCalls::may_be_older`), read from
+    /// its log (the cold path, T03 §4.7.2). Any other ID is a call the
+    /// session never had, known without reading anything, so a new call
+    /// costs what it did before (but for the filter's rare false positive,
+    /// which reads the log and finds nothing). A log that fails the check on the cold path is handled
     /// as at load (§4.3.4): the writer lets go of it, the session leaves
     /// memory and is set aside (audited, a Web link given an `unknown`
     /// source), and the caller gets `NotFound`.
@@ -2738,11 +2835,14 @@ impl SessionService {
         if let Some(entry) = recent.get(call) {
             return Ok(Some(entry.clone()));
         }
-        if !recent.is_older(call) {
+        if !recent.may_be_older(call) {
             return Ok(None);
         }
-        match older_found(id, self.inner.dirs.find_call(id, call, state.seq)) {
-            Ok(found) => Ok(Some(found)),
+        // The filter may hold a call the session never had (a false
+        // positive): the log, read to the session's own seq, decides.
+        let seq = state.seq;
+        match self.read_log(id, move |d| d.find_call(id, call, seq)).await {
+            Ok(found) => Ok(found),
             Err(SessionStoreError::Corrupt { reason, .. }) => {
                 self.inner.writer.remove_log(log_id(id)).await?;
                 *live = None;
@@ -2764,17 +2864,48 @@ impl SessionService {
         if let Some(entry) = state.recent.get(call) {
             return Ok(Some(entry.clone()));
         }
-        if !state.recent.is_older(call) {
+        if !state.recent.may_be_older(call) {
             return Ok(None);
         }
-        match older_found(id, self.inner.dirs.find_call(id, call, state.seq)) {
-            Ok(found) => Ok(Some(found)),
+        let seq = state.seq;
+        match self.read_log(id, move |d| d.find_call(id, call, seq)).await {
+            Ok(found) => Ok(found),
             Err(SessionStoreError::Corrupt { reason, .. }) => {
                 self.set_aside_closed(id, &reason).await?;
                 Err(SessionError::NotFound(id))
             }
             Err(SessionStoreError::NotFound(_)) => Err(SessionError::NotFound(id)),
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The cold path's reads (`find_call`, `find_newest`) verify and fold a
+    /// whole log, about 0.3 s at 20 000 calls: on the blocking pool, so they
+    /// hold no runtime worker, and [`COLD_READS`] at a time, so their memory
+    /// is bounded. The caller still holds the session's lock, so that
+    /// session's other requests wait (T03 §4.7.2).
+    async fn read_log<T: Send + 'static>(
+        &self,
+        id: SessionId,
+        read: impl FnOnce(&SessionDirs) -> Result<T, SessionStoreError> + Send + 'static,
+    ) -> Result<T, SessionStoreError> {
+        let closed = |e: tokio::sync::AcquireError| SessionStoreError::Io {
+            path: self.inner.dirs.open_dir(id),
+            source: std::io::Error::other(e),
+        };
+        // Never closed; held until the read is done.
+        let _permit = self.inner.cold_reads.acquire().await.map_err(closed)?;
+        #[cfg(feature = "fault-injection")]
+        let _gauge = ColdGauge::enter(&self.inner.cold_gauge);
+        let dirs = self.inner.dirs.clone();
+        match tokio::task::spawn_blocking(move || read(&dirs)).await {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // Cancelled: only when the runtime shuts down.
+            Err(e) => Err(SessionStoreError::Io {
+                path: self.inner.dirs.open_dir(id),
+                source: std::io::Error::other(e),
+            }),
         }
     }
 
@@ -3373,9 +3504,7 @@ impl SessionService {
 
     /// `env` holds the grants the approval `approval` gave.
     fn holds(env: &Envelope, approval: andromeda_core::ApprovalId) -> bool {
-        env.grants
-            .iter()
-            .any(|g| matches!(g.source, GrantSource::Approval { approval: a } if a == approval))
+        super::state::holds(env, approval)
     }
 
     /// `env` is valid now and of `snap`'s generation and posture.
@@ -3413,12 +3542,12 @@ impl SessionService {
     }
 
     /// The grants approvals gave this session for the rest of it (the
-    /// `call` records of the calls they allowed, still among the recent
-    /// ones) that its envelope does not hold: an add that failed, or one
-    /// put off at start (T03-16).
+    /// `call` records of the calls they allowed, kept in memory while owed:
+    /// `CallEntry::pinned`) that its envelope does not hold: an add that
+    /// failed, or one put off at start (T03-16).
     fn owed(state: &SessionState) -> Vec<(andromeda_core::ApprovalId, Vec<Resource>)> {
         let mut owed: Vec<(andromeda_core::ApprovalId, Vec<Resource>)> = Vec::new();
-        for c in state.recent.newest(RECENT_CALLS) {
+        for c in state.recent.all() {
             if let Some(a) = c.used_approval
                 && c.decision.effect == Effect::Allow
                 && !c.session_grants.is_empty()
@@ -3907,7 +4036,7 @@ impl SessionService {
             let same = OutcomeRec {
                 audit_seq: existing.audit_seq,
                 ..rec
-            } == existing;
+            } == *existing;
             return if same {
                 Ok(OutcomeAck {
                     call,
@@ -4440,6 +4569,17 @@ impl SessionService {
     /// is not open or not in memory (evicted, or not used since the
     /// start). The property tests compare it with the fold of the
     /// session's log (T03 §6 P1).
+    /// Test hook (`fault-injection`): the most cold-path reads ever in
+    /// flight at once (at most [`COLD_READS`]).
+    #[cfg(feature = "fault-injection")]
+    #[must_use]
+    pub fn cold_reads_at_once(&self) -> usize {
+        self.inner
+            .cold_gauge
+            .1
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     #[cfg(feature = "fault-injection")]
     pub async fn state_in_memory(&self, id: SessionId) -> Option<SessionState> {
         let (slot, _) = self.slot(id)?;

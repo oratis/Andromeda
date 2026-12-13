@@ -54,8 +54,13 @@ fn opened(session: &str, parent: Option<&str>, audit_seq: u64) -> SessionRec {
         predecessor: None,
         envelope: serde_json::from_value(envelope(session, 1)).unwrap(),
         audit_seq,
+        call_key: Some(CALL_KEY.into()),
     }))
 }
+
+/// A fixed key for the filter of calls that left the window, so two folds
+/// of one log compare equal.
+const CALL_KEY: &str = "00112233445566778899aabbccddeeff";
 
 fn call(n: u32, effect: &str, audit_seq: u64) -> SessionRec {
     SessionRec::Call(Box::new(CallRec {
@@ -353,11 +358,12 @@ fn recent_calls_keep_the_newest_and_move_a_redecided_call() {
     }
     assert_eq!(state.recent.len(), RECENT_CALLS);
     assert!(state.recent.get(call_id(0).parse().unwrap()).is_none());
-    // The calls that left are remembered by ID for the cold path.
+    // The calls that left are held by the filter, for the cold path; the
+    // window's own calls were never put in.
     for n in 0..extra {
-        assert!(state.recent.is_older(call_id(n).parse().unwrap()));
+        assert!(state.recent.may_be_older(call_id(n).parse().unwrap()));
     }
-    assert!(!state.recent.is_older(call_id(extra).parse().unwrap()));
+    assert!(!state.recent.may_be_older(call_id(extra).parse().unwrap()));
     // A call asked and later allowed moves to the newest place.
     state
         .apply(&line(state.seq + 1, call(extra + 1, "allow", 3)))
@@ -368,9 +374,60 @@ fn recent_calls_keep_the_newest_and_move_a_redecided_call() {
     state
         .apply(&line(state.seq + 1, call(0, "allow", 3)))
         .unwrap();
+    // The filter cannot forget it, which only means a lookup that missed
+    // the window would read the log: the window answers first.
     assert!(state.recent.get(call_id(0).parse().unwrap()).is_some());
-    assert!(!state.recent.is_older(call_id(0).parse().unwrap()));
-    assert!(state.recent.is_older(call_id(1).parse().unwrap()));
+    assert!(state.recent.may_be_older(call_id(1).parse().unwrap()));
+}
+
+/// T03-17 (T03 §4.7.2): at the largest factory `uses` budget, every call
+/// that left the window is still held by the filter (no false negatives,
+/// so a lookup never answers "unknown" for a real call), an ID never issued
+/// is held only rarely (false positives, each one log read, under 0.2 %),
+/// its size stays fixed, and it survives a checkpoint unchanged.
+#[test]
+fn the_older_filter_never_misses_a_call_at_the_uses_budget() {
+    use andromeda_runtime::sessions::OLDER_CAPACITY;
+    let mut state = fold(vec![opened(SESSION, None, 1)]).unwrap();
+    let total = u32::try_from(OLDER_CAPACITY).unwrap() + u32::try_from(RECENT_CALLS).unwrap();
+    let id = |n: u32| -> andromeda_core::CallId { call_id(n).parse().unwrap() };
+    for n in 0..total {
+        state
+            .apply(&line(state.seq + 1, call(n, "allow", 2)))
+            .unwrap();
+    }
+    let size = state.recent.older_bytes();
+    assert_eq!(state.recent.older_count(), OLDER_CAPACITY);
+    assert_eq!(state.recent.len(), RECENT_CALLS);
+    let left = u32::try_from(OLDER_CAPACITY).unwrap();
+    for n in 0..left {
+        assert!(state.recent.get(id(n)).is_none());
+        assert!(state.recent.may_be_older(id(n)), "call {n} was missed");
+    }
+    for n in left..total {
+        assert!(state.recent.get(id(n)).is_some());
+    }
+    let strangers = 100_000;
+    let held = (0..strangers)
+        .filter(|_| state.recent.may_be_older(andromeda_core::CallId::new()))
+        .count();
+    assert!(
+        held * 500 < strangers,
+        "{held} of {strangers} IDs never issued are held"
+    );
+    // Fixed size: more calls do not grow it.
+    for n in total..total + 1_000 {
+        state
+            .apply(&line(state.seq + 1, call(n, "allow", 2)))
+            .unwrap();
+    }
+    assert_eq!(state.recent.older_bytes(), size);
+    assert!(size < 40 * 1024, "{size}");
+    // A checkpoint keeps it exactly.
+    let back: andromeda_runtime::sessions::SessionState =
+        serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+    assert_eq!(back, state);
+    assert!((0..left).all(|n| back.recent.may_be_older(id(n))));
 }
 
 #[tokio::test]
@@ -1066,7 +1123,8 @@ async fn records_lines_and_checkpoints_are_golden() {
             opened(SESSION, None, 1),
             json!({"type":"opened","session":SESSION,"origin":{"origin":"interactive"},
                    "requested_mode":null,"parent":null,"created_by":"harness","client_ref":"lisa-1",
-                   "rules_digest":"b".repeat(64),"inherited_taint":[],"envelope":env1,"audit_seq":1}),
+                   "rules_digest":"b".repeat(64),"inherited_taint":[],"envelope":env1,"audit_seq":1,
+                   "call_key":CALL_KEY}),
         ),
         (
             // Review (#208): a successor's `opened` names its predecessor
@@ -1082,7 +1140,7 @@ async fn records_lines_and_checkpoints_are_golden() {
             json!({"type":"opened","session":SESSION,"origin":{"origin":"interactive"},
                    "requested_mode":null,"parent":null,"created_by":"harness","client_ref":"lisa-1",
                    "rules_digest":"b".repeat(64),"inherited_taint":[],"inherited_dropped":3,
-                   "predecessor":CHILD,"envelope":env1,"audit_seq":1}),
+                   "predecessor":CHILD,"envelope":env1,"audit_seq":1,"call_key":CALL_KEY}),
         ),
         (
             call(1, "allow", 2),

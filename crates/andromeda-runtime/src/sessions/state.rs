@@ -9,14 +9,36 @@ use andromeda_core::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use super::record::{
     AuthorizedExec, CallRec, CloseReason, ExecutedRec, OpenedRec, OutcomeRec, ResignReason,
     SessionLine, SessionRec,
 };
+use super::service::EXEC_OUTCOME_GRACE_SECONDS;
 
-/// How many calls a session keeps in memory for replay and `GET`.
-pub const RECENT_CALLS: usize = 1024;
+/// How many of its newest calls a session keeps whole in memory, for
+/// replay, outcomes, executions and `GET` (T03 §4.7.2): at least `GET`'s
+/// default of 20. An older call is read back from the log
+/// (`SessionDirs::find_call`, `SessionDirs::find_newest`), so this is a
+/// cache: a smaller window costs time on old lookups, never an answer.
+pub const RECENT_CALLS: usize = 32;
+
+/// Older calls a session still keeps whole past [`RECENT_CALLS`] while it
+/// needs them (`CallEntry::pin`): an execution started and not reported,
+/// an approval's grants not yet in the envelope. Past this many, executions
+/// in flight are kept before owed grants, newest first within each, and
+/// the rest leave the window like any call (T03 §4.7.2).
+pub const PINNED_CALLS: usize = 8;
+
+/// The calls [`OlderCalls`] is sized for: the largest `uses` budget of the
+/// factory templates (T02 §4.3). Past it the filter still never misses a
+/// call; only its false positives (each one log read) grow more frequent.
+pub const OLDER_CAPACITY: u64 = 20_000;
+/// m = -n ln p / ln²2 bits and k = (m / n) ln 2 hashes for p = 0.1 % at
+/// `OLDER_CAPACITY`: 287 552 bits (35.1 KiB), 10 hashes.
+const OLDER_WORDS: usize = 4_493;
+const OLDER_HASHES: u64 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,8 +47,10 @@ pub struct CallEntry {
     pub request_digest: String,
     pub decision: Decision,
     pub at: DateTime<Utc>,
-    pub outcome: Option<OutcomeRec>,
-    pub execute: Option<AuthorizedExec>,
+    /// Boxed, as `execute`: most entries have neither, and each is larger
+    /// than the rest of the entry (T03-17).
+    pub outcome: Option<Box<OutcomeRec>>,
+    pub execute: Option<Box<AuthorizedExec>>,
     /// The envelope the call was decided under.
     pub generation: GenerationId,
     pub posture_digest: String,
@@ -56,7 +80,7 @@ impl CallEntry {
             decision: call.decision.clone(),
             at,
             outcome: None,
-            execute: call.execute.clone(),
+            execute: call.execute.clone().map(Box::new),
             generation: envelope.generation,
             posture_digest: envelope.posture_digest.clone(),
             envelope: Some(envelope.id),
@@ -79,32 +103,262 @@ impl CallEntry {
         self.executed_at = Some(at);
         Ok(())
     }
+
+    /// Why the session still needs this entry in memory at `ts` under
+    /// `envelope`, whatever its age: an execution started and not reported
+    /// within its wall time and [`EXEC_OUTCOME_GRACE_SECONDS`] (work in
+    /// flight, which keeps a subagent session from its idle close), or an
+    /// approval's grants for the rest of the session that `envelope` does
+    /// not hold yet (owed, T03-16). `None` when it does not.
+    #[must_use]
+    pub fn pin(&self, ts: DateTime<Utc>, envelope: &Envelope) -> Option<Pin> {
+        let in_flight =
+            self.consumed_by.is_some() && self.outcome.is_none() && ts < self.in_flight_until();
+        let owed = self.decision.effect == Effect::Allow
+            && !self.session_grants.is_empty()
+            && self.used_approval.is_some_and(|a| !holds(envelope, a));
+        if in_flight {
+            Some(Pin::InFlight)
+        } else if owed {
+            Some(Pin::Owed)
+        } else {
+            None
+        }
+    }
+
+    /// Until when a started execution counts as work in flight.
+    #[must_use]
+    pub fn in_flight_until(&self) -> DateTime<Utc> {
+        let wall = self
+            .decision
+            .constraints
+            .as_ref()
+            .map_or(0, |k| i64::from(k.limits.wall_seconds));
+        self.executed_at.unwrap_or(self.at)
+            + chrono::TimeDelta::seconds(wall + EXEC_OUTCOME_GRACE_SECONDS)
+    }
+}
+
+/// Why an older call stays in memory ([`CallEntry::pin`]), in the order
+/// [`PINNED_CALLS`] keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    /// An execution started and not reported: dropped, its subagent could
+    /// be closed idle while it runs.
+    InFlight,
+    /// An approval's grants not yet in the envelope: dropped, they are not
+    /// added, and the person is asked again (fails closed).
+    Owed,
+}
+
+/// `env` holds grants from `approval`.
+#[must_use]
+pub fn holds(env: &Envelope, approval: ApprovalId) -> bool {
+    env.grants
+        .iter()
+        .any(|g| matches!(g.source, andromeda_core::GrantSource::Approval { approval: a } if a == approval))
+}
+
+/// The calls that left a session's window (T03 §4.7.2), as a Bloom
+/// filter of fixed size: bounded whatever the number of calls. It never
+/// misses a call put in, so a call it does not hold is one the session
+/// never had, known without reading anything; a call it holds is read
+/// from the log, which finds nothing for a false positive (at most 0.1 %
+/// up to [`OLDER_CAPACITY`] calls). Hashed with SHA-256 under the
+/// session's own key (`OpenedRec::call_key`), which only the kernel's log
+/// holds, so a harness cannot choose call IDs that collide in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OlderCalls {
+    key: [u8; 16],
+    /// Empty until the first call leaves the window.
+    bits: Vec<u64>,
+    /// Calls put in.
+    count: u64,
+}
+
+impl OlderCalls {
+    fn keyed(key: [u8; 16]) -> Self {
+        Self {
+            key,
+            ..Self::default()
+        }
+    }
+
+    fn positions(&self, call: CallId) -> impl Iterator<Item = usize> + use<> {
+        use std::io::Write as _;
+        let mut text = [0_u8; 36];
+        // A v4 UUID is 36 characters: the write cannot fail.
+        let _ = write!(&mut text[..], "{call}");
+        let digest = Sha256::new()
+            .chain_update(b"andromeda.older-calls.v1\n")
+            .chain_update(self.key)
+            .chain_update(text)
+            .finalize();
+        let word = |at: usize| {
+            let mut bytes = [0_u8; 8];
+            bytes.copy_from_slice(&digest[at..at + 8]);
+            u64::from_le_bytes(bytes)
+        };
+        // Double hashing (Kirsch and Mitzenmacher): h1 + i h2.
+        let (h1, h2) = (word(0), word(8) | 1);
+        let bits = OLDER_WORDS as u64 * 64;
+        (0..OLDER_HASHES)
+            .map(move |i| usize::try_from(h1.wrapping_add(i.wrapping_mul(h2)) % bits).unwrap_or(0))
+    }
+
+    fn insert(&mut self, call: CallId) {
+        if self.bits.is_empty() {
+            self.bits = vec![0; OLDER_WORDS];
+        }
+        for at in self.positions(call) {
+            self.bits[at / 64] |= 1 << (at % 64);
+        }
+        self.count += 1;
+    }
+
+    fn may_contain(&self, call: CallId) -> bool {
+        !self.bits.is_empty()
+            && self
+                .positions(call)
+                .all(|at| self.bits[at / 64] & (1 << (at % 64)) != 0)
+    }
+}
+
+/// The checkpoint form: the key always, the bits once there are any.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OlderWire {
+    key: String,
+    count: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    bits: String,
+}
+
+impl Serialize for OlderCalls {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let bytes: Vec<u8> = self.bits.iter().flat_map(|w| w.to_le_bytes()).collect();
+        OlderWire {
+            key: andromeda_core::encoding::hex::encode(&self.key),
+            count: self.count,
+            bits: andromeda_core::encoding::hex::encode(&bytes),
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for OlderCalls {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let wire = OlderWire::deserialize(d)?;
+        let key: [u8; 16] = unhex(&wire.key)
+            .and_then(|k| k.try_into().ok())
+            .ok_or_else(|| D::Error::custom("older-calls key: 32 hex characters"))?;
+        let bytes = unhex(&wire.bits).ok_or_else(|| D::Error::custom("older-calls bits"))?;
+        if !(bytes.is_empty() || bytes.len() == OLDER_WORDS * 8)
+            || bytes.is_empty() != (wire.count == 0)
+        {
+            return Err(D::Error::custom("older-calls bits do not match the filter"));
+        }
+        let bits = bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect();
+        Ok(Self {
+            key,
+            bits,
+            count: wire.count,
+        })
+    }
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    andromeda_core::encoding::hex::decode(text).ok()
+}
+
+/// The key of a session's [`OlderCalls`]: its `opened` record's, or, for
+/// a log written before there was one, one derived from the session ID.
+///
+/// # Errors
+/// A `call_key` that is not 16 bytes of hex.
+fn call_key(rec: &OpenedRec) -> Result<[u8; 16], String> {
+    if let Some(text) = &rec.call_key {
+        return unhex(text)
+            .and_then(|k| k.try_into().ok())
+            .ok_or_else(|| "the call key is not 32 hex characters".into());
+    }
+    let digest = Sha256::new()
+        .chain_update(b"andromeda.older-calls.unkeyed\n")
+        .chain_update(rec.session.to_string())
+        .finalize();
+    let mut key = [0_u8; 16];
+    key.copy_from_slice(&digest[..16]);
+    Ok(key)
 }
 
 /// The most recent calls, oldest first; a call decided again (an `Ask`
-/// later allowed) moves to the end. The calls that left the window are
-/// remembered by ID only (`older`): their records are in the log, where
-/// the cold path reads them (T03 §4.7.2); any other ID is a call the
-/// session never had, known without reading anything.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// later allowed) moves to the end. After each record the window keeps
+/// the newest [`RECENT_CALLS`] and up to [`PINNED_CALLS`] older ones still
+/// pinned; the calls that leave it are held in `older`, a filter that
+/// never misses one: their records are in the log, where the cold path
+/// reads them (T03 §4.7.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecentCalls {
     order: VecDeque<CallId>,
-    entries: BTreeMap<CallId, CallEntry>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    older: BTreeSet<CallId>,
+    /// Boxed: a B-tree node holds 11 values, used or not (T03-17).
+    entries: BTreeMap<CallId, Box<CallEntry>>,
+    /// Required: a checkpoint from before it (or with #367's set of IDs)
+    /// does not parse, and the session is replayed from its log.
+    older: OlderCalls,
+    /// The newest calls kept: [`RECENT_CALLS`], more only in a fold that
+    /// reads a log for `GET` (`SessionDirs::find_newest`).
+    #[serde(skip, default = "window")]
+    keep: usize,
+}
+
+fn window() -> usize {
+    RECENT_CALLS
+}
+
+impl Default for RecentCalls {
+    fn default() -> Self {
+        Self {
+            order: VecDeque::new(),
+            entries: BTreeMap::new(),
+            older: OlderCalls::default(),
+            keep: RECENT_CALLS,
+        }
+    }
 }
 
 impl RecentCalls {
     #[must_use]
     pub fn get(&self, call: CallId) -> Option<&CallEntry> {
-        self.entries.get(&call)
+        self.entries.get(&call).map(AsRef::as_ref)
     }
 
-    /// `call` left the window: its entry is only in the log.
+    /// `call` may have left the window: true for every call that did (its
+    /// entry is then only in the log), and for a rare call the session
+    /// never had. False means the session never had `call` or holds it in
+    /// the window.
     #[must_use]
-    pub fn is_older(&self, call: CallId) -> bool {
-        self.older.contains(&call)
+    pub fn may_be_older(&self, call: CallId) -> bool {
+        self.older.may_contain(call)
+    }
+
+    /// Calls that left the window so far.
+    #[must_use]
+    pub fn older_count(&self) -> u64 {
+        self.older.count
+    }
+
+    /// The filter's bit array: none until the first call leaves the window,
+    /// then a fixed 35.1 KiB however many follow.
+    #[must_use]
+    pub fn older_bytes(&self) -> usize {
+        self.older.bits.len() * 8
     }
 
     #[must_use]
@@ -117,33 +371,64 @@ impl RecentCalls {
         self.entries.is_empty()
     }
 
-    /// The newest `n` calls, newest first.
+    /// The newest `n` calls in memory, newest first: the session's newest
+    /// `n` calls when `n` is at most [`RECENT_CALLS`] or no call has left
+    /// the window (otherwise pinned older calls follow the newest ones).
     pub fn newest(&self, n: usize) -> impl Iterator<Item = &CallEntry> {
         self.order
             .iter()
             .rev()
             .take(n)
-            .filter_map(|c| self.entries.get(c))
+            .filter_map(|c| self.entries.get(c).map(AsRef::as_ref))
+    }
+
+    /// Every call in memory, newest first: the window and the pinned calls.
+    pub fn all(&self) -> impl Iterator<Item = &CallEntry> {
+        self.newest(usize::MAX)
     }
 
     fn put(&mut self, call: CallId, entry: CallEntry) {
-        if self.entries.insert(call, entry).is_some() {
+        if self.entries.insert(call, Box::new(entry)).is_some() {
             self.order.retain(|c| *c != call);
         }
-        // An older call decided again is back in the window.
-        self.older.remove(&call);
+        // An older call decided again is back in the window; the filter
+        // keeps it too, which only sends a lookup that misses the window to
+        // the log.
         self.order.push_back(call);
-        while self.order.len() > RECENT_CALLS {
-            if let Some(old) = self.order.pop_front() {
-                self.entries.remove(&old);
-                self.older.insert(old);
+    }
+
+    /// After each record (at `ts`, under `envelope`): of the calls before
+    /// the newest `keep`, keep at most [`PINNED_CALLS`] still pinned,
+    /// executions in flight before owed grants and newest first within
+    /// each (#398 review); the rest leave for the filter.
+    fn trim(&mut self, ts: DateTime<Utc>, envelope: &Envelope) {
+        let older = self.order.len().saturating_sub(self.keep);
+        let mut stay: Vec<CallId> = Vec::with_capacity(PINNED_CALLS);
+        for kind in [Pin::InFlight, Pin::Owed] {
+            for call in self.order.range(..older).rev() {
+                if stay.len() == PINNED_CALLS {
+                    break;
+                }
+                if self.entries.get(call).and_then(|e| e.pin(ts, envelope)) == Some(kind) {
+                    stay.push(*call);
+                }
+            }
+        }
+        let mut i = older;
+        while i > 0 {
+            i -= 1;
+            let call = self.order[i];
+            if !stay.contains(&call) {
+                self.order.remove(i);
+                self.entries.remove(&call);
+                self.older.insert(call);
             }
         }
     }
 
     fn set_outcome(&mut self, outcome: &OutcomeRec) {
         if let Some(entry) = self.entries.get_mut(&outcome.call) {
-            entry.outcome = Some(outcome.clone());
+            entry.outcome = Some(Box::new(outcome.clone()));
         }
     }
 
@@ -184,7 +469,7 @@ impl CallTrail {
             }
             SessionRec::Outcome(o) if o.call == self.call => {
                 if let Some(entry) = &mut self.entry {
-                    entry.outcome = Some((**o).clone());
+                    entry.outcome = Some(o.clone());
                 }
             }
             SessionRec::Executed(e) if e.call == self.call => {
@@ -298,6 +583,22 @@ impl SessionState {
         Self::opened(rec, line.ts)
     }
 
+    /// [`Self::first`] for a line the caller owns: the envelope's grants
+    /// move into the state instead of being copied (the session create
+    /// path, T03-17).
+    ///
+    /// # Errors
+    /// As [`Self::first`].
+    pub fn first_owned(mut line: SessionLine) -> Result<Self, String> {
+        let grants = match &mut line.rec {
+            SessionRec::Opened(rec) => std::mem::take(&mut rec.envelope.grants),
+            _ => Vec::new(),
+        };
+        let mut state = Self::first(&line)?;
+        state.envelope.grants = grants;
+        Ok(state)
+    }
+
     fn opened(rec: &OpenedRec, at: DateTime<Utc>) -> Result<Self, String> {
         if rec.envelope.session != rec.session {
             return Err("the envelope belongs to another session".into());
@@ -331,7 +632,10 @@ impl SessionState {
             usage: Usage::default(),
             grant_usage: BTreeMap::new(),
             confirmed: BTreeSet::new(),
-            recent: RecentCalls::default(),
+            recent: RecentCalls {
+                older: OlderCalls::keyed(call_key(rec)?),
+                ..RecentCalls::default()
+            },
             calls_total: 0,
             replaced_for_grants: BTreeSet::new(),
         })
@@ -352,9 +656,16 @@ impl SessionState {
             ));
         }
         self.apply_rec(&line.rec, line.ts)?;
+        self.recent.trim(line.ts, &self.envelope);
         self.seq = line.seq;
         self.active_at = self.active_at.max(line.ts);
         Ok(())
+    }
+
+    /// Keep the newest `n` calls (at least [`RECENT_CALLS`]) from here on:
+    /// for a fold that reads a log to answer `GET ?calls=n`.
+    pub fn keep_newest(&mut self, n: usize) {
+        self.recent.keep = n.max(RECENT_CALLS);
     }
 
     fn apply_rec(&mut self, rec: &SessionRec, at: DateTime<Utc>) -> Result<(), String> {
