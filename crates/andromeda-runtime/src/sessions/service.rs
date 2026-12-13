@@ -468,6 +468,9 @@ type Slot = Arc<Mutex<Option<Live>>>;
 struct Entry {
     index: IndexEntry,
     slot: Slot,
+    /// Its envelope's approved `Network` grants (T06 §4.9.3), kept here so
+    /// [`SessionService::approved_network`] reads them without the slot.
+    approved: Vec<super::approved::ApprovedNet>,
 }
 
 #[derive(Debug, Default)]
@@ -485,6 +488,9 @@ struct Open {
     /// Locks for the link of a `client_ref` (T03 §4.8): every change to it
     /// is a read, a merge and a write under its lock.
     link_locks: HashMap<String, Arc<Mutex<()>>>,
+    /// [`SessionService::approved_network`] as last collected: dropped
+    /// whenever a session comes, goes or its approved grants change.
+    approved: Option<super::approved::Memo>,
 }
 
 /// What a `client_ref` lookup found.
@@ -524,10 +530,13 @@ enum RefSlot {
 impl Open {
     /// Forget an open session and the `client_ref` it holds.
     fn remove(&mut self, id: SessionId) {
-        if let Some(e) = self.sessions.remove(&id)
-            && let Some(r) = e.index.client_ref
-        {
-            self.drop_ref(&r, id);
+        if let Some(e) = self.sessions.remove(&id) {
+            if !e.approved.is_empty() {
+                self.approved = None;
+            }
+            if let Some(r) = e.index.client_ref {
+                self.drop_ref(&r, id);
+            }
         }
     }
 
@@ -728,12 +737,28 @@ impl SessionService {
                 }
             }
         }
+        // The approved `Network` grants of each open session, read from its
+        // checkpoint and log now rather than at its first use, so the Live
+        // list is whole from the start; a session that cannot be read or
+        // whose envelope does not verify has none (its first use sets it
+        // aside).
+        let primed = |id: SessionId| match dirs.read_open(id) {
+            Ok((state, _))
+                if state.closed.is_none()
+                    && state.envelope.grants.len() <= 256
+                    && ports.issuer.verify_envelope(&state.envelope) =>
+            {
+                super::approved::of(&state.envelope)
+            }
+            _ => Vec::new(),
+        };
         let sessions = index
             .into_iter()
             .map(|e| {
                 (
                     e.id,
                     Entry {
+                        approved: primed(e.id),
                         index: e,
                         slot: Arc::new(Mutex::new(None)),
                     },
@@ -946,6 +971,7 @@ impl SessionService {
             // The writer held the log through its failure: read, never repair.
             Some(l) => {
                 let (state, _) = i.dirs.read_open(id)?;
+                self.note_envelope(&state);
                 *l = Live { state, epoch };
                 return Ok(());
             }
@@ -983,6 +1009,7 @@ impl SessionService {
                 .await);
         }
         i.writer.add_log(log_id(id), loaded.log).await?;
+        self.note_envelope(&loaded.state);
         *live = Some(Live {
             state: loaded.state,
             epoch,
@@ -1071,6 +1098,26 @@ impl SessionService {
     fn touch(&self, state: &SessionState) {
         if let Some(e) = self.open().sessions.get_mut(&state.id) {
             e.index.active_at = state.active_at;
+        }
+        // After every record: a re-issue or approval grants change the
+        // envelope.
+        self.note_envelope(state);
+    }
+
+    /// Keep the approved `Network` grants of `state`'s envelope (none once
+    /// it is closed) for [`Self::approved_network`].
+    fn note_envelope(&self, state: &SessionState) {
+        let approved = if state.closed.is_some() {
+            Vec::new()
+        } else {
+            super::approved::of(&state.envelope)
+        };
+        let mut open = self.open();
+        if let Some(e) = open.sessions.get_mut(&state.id)
+            && e.approved != approved
+        {
+            e.approved = approved;
+            open.approved = None;
         }
     }
 
@@ -1484,10 +1531,15 @@ impl SessionService {
         if let Some(r) = &index.client_ref {
             open.refs.insert(r.clone(), RefSlot::Open(id));
         }
+        let approved = super::approved::of(&live.state.envelope);
+        if !approved.is_empty() {
+            open.approved = None;
+        }
         open.sessions.insert(
             id,
             Entry {
                 index,
+                approved,
                 slot: Arc::new(Mutex::new(Some(live))),
             },
         );
@@ -3486,6 +3538,27 @@ impl SessionService {
     #[must_use]
     pub fn open_sessions(&self) -> BTreeSet<SessionId> {
         self.open().sessions.keys().copied().collect()
+    }
+
+    /// The harness proxy's Live list, its envelope half (T06 §4.9.3): the
+    /// `Network` grants with source `Approval` of the open sessions'
+    /// envelopes issued to the harness (subagents' too), valid at `now`
+    /// (the grant and its envelope), without a finite budget; each host and
+    /// port once, sorted. Generation and Operator grants are not in it:
+    /// `harness_egress_hosts` gives what the generation allows. Synchronous
+    /// and cheap, for every proxy connection: no slot is locked, no file
+    /// read, and the list is kept between changes (shared, not copied).
+    #[must_use]
+    pub fn approved_network(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Arc<[(andromeda_core::HostPattern, Option<u16>)]> {
+        let open = &mut *self.open();
+        super::approved::live(
+            &mut open.approved,
+            open.sessions.values().map(|e| e.approved.as_slice()),
+            now,
+        )
     }
 }
 

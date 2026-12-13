@@ -667,6 +667,11 @@ pub enum SessionError {
   `consume_execute(session, call, exec, now) -> bool` 在会话锁内写一条同步的 `executed` 记录，同一调用只能成功一次，重启后仍然有效。
   `andromedad` 的 [`calls.rs`](../../../crates/andromeda-daemon/src/calls.rs) 用它们实现执行器的 `CallStore`（T06 §4.12.3）；执行器的 `AuthorizedExecute` 加上 `egress_hosts`（T06 #158）后由适配器一并传过去。
 
+- **harness 代理的 Live 名单（信封一半，T06 §4.9.3）**：`approved_network(now) -> Arc<[(HostPattern, Option<u16>)]>`，同步且不锁会话、不读文件，供 T06 的 `RulesEgress` 在每个代理连接上调用：
+  打开的会话里签发给 harness 的信封（子代理的也算）中来源为 `Approval` 的 `Network` 授权，在 `now` 时授权与信封都有效、且没有有限预算（代理流量不计入授权的预算，带预算的会在那里用不完），每个主机与端口一次、排好序；
+  `Generation` 与 `Operator` 来源的不在里面（`harness_egress_hosts` 给代际允许的）。每个会话在创建、载入（启动时就从检查点读出并验签，不等第一次使用）与每条记录之后记下自己信封里的这些授权；
+  合并的结果保留到有会话来去或其授权变化、或某条授权开始或到期为止（64 个会话 × 每个 256 条时合并一次约 0.9 ms，保留时每次约 4 ns）。
+
 **变更的判定（T08-7 第二部分 a）**：`SessionService::judge_change(session, &ChangeFacts, now) -> ChangeJudgement { verdict, tainted, taint_sources }`。
 以提出变更的会话的信封、模式、授权与污点，带上 T08 给的变更事实（从不取请求自报的），调用 T02 `evaluate` 判定 `HarnessChange`。
 不发起确认、不在会话里记任何东西：变更管线经 `change` 类事项问人，并有自己的记录。不是 harness 自己的会话、已关闭（无论已移出内存，还是关闭写下 `closed` 后失败、仍在内存里）或不存在，一律 `NotFound`。

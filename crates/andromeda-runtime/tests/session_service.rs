@@ -123,6 +123,10 @@ fn context() -> Arc<Context> {
 struct Issuer {
     key: SigningKey,
     ring: Keyring,
+    /// Grants added to every envelope it issues, signed like the others:
+    /// each a `resource` and a `source`, with `expires_at` and `budget` if
+    /// set (the approved `Network` grants of T06 §4.9.3's Live list).
+    extra: Mutex<Vec<serde_json::Value>>,
 }
 
 impl Issuer {
@@ -130,7 +134,11 @@ impl Issuer {
         let key = SigningKey::from_bytes(&[seed; 32]);
         let mut ring = Keyring::new();
         ring.insert(key.verifying_key());
-        Arc::new(Self { key, ring })
+        Arc::new(Self {
+            key,
+            ring,
+            extra: Mutex::new(Vec::new()),
+        })
     }
 }
 
@@ -164,7 +172,7 @@ impl EnvelopeIssuer for Issuer {
         })?;
         let placeholder = json!({"key_id":"pending","sig":"00".repeat(64)});
         let mut lendings = Vec::new();
-        let grants: Vec<Grant> = spec
+        let mut grants: Vec<Grant> = spec
             .grants
             .iter()
             .map(|g| {
@@ -186,6 +194,16 @@ impl EnvelopeIssuer for Issuer {
                 grant
             })
             .collect();
+        for extra in self.extra.lock().unwrap().iter() {
+            let mut grant: Grant = serde_json::from_value(json!({
+                "id": CapabilityId::new(), "resource": extra["resource"], "issued_to": "harness",
+                "session": req.session, "issued_at": req.now, "expires_at": extra["expires_at"],
+                "confirmation": "never", "budget": extra["budget"], "source": extra["source"],
+                "signature": placeholder}))
+            .unwrap();
+            grant.signature = sign(&self.key, &grant).unwrap();
+            grants.push(grant);
+        }
         let mut envelope: Envelope = serde_json::from_value(json!({
             "id": EnvelopeId::new(), "session": req.session, "issued_to": "harness",
             "generation": req.ctx.generation, "mode": spec.mode, "origin": req.origin,
@@ -4358,5 +4376,160 @@ async fn a_change_is_judged_through_the_proposing_session() {
             Err(SessionError::NotFound(_))
         ));
     }
+    k.stop().await;
+}
+
+// ---- T06 §4.9.3: the approved `Network` grants of live harness envelopes ----
+
+fn approved(host: serde_json::Value, port: Option<u16>) -> serde_json::Value {
+    json!({"resource": {"type": "network", "host": host, "port": port},
+           "source": {"from": "approval", "approval": CapabilityId::new()},
+           "expires_at": null, "budget": null})
+}
+
+fn exact(host: &str) -> serde_json::Value {
+    json!({"match": "exact", "host": host})
+}
+
+/// `exact:<host>` or `suffix:<.suffix>` and the port, for comparing.
+fn listed(list: &[(andromeda_core::HostPattern, Option<u16>)]) -> Vec<(String, Option<u16>)> {
+    list.iter()
+        .map(|(h, p)| {
+            let wire = serde_json::to_value(h).unwrap();
+            let name = wire.get("host").or_else(|| wire.get("suffix")).unwrap();
+            (
+                format!(
+                    "{}:{}",
+                    wire["match"].as_str().unwrap(),
+                    name.as_str().unwrap()
+                ),
+                *p,
+            )
+        })
+        .collect()
+}
+
+fn entry(key: &str, port: Option<u16>) -> (String, Option<u16>) {
+    (key.to_owned(), port)
+}
+
+/// T06 §4.9.3's Live list, its envelope half: the `Network` grants with
+/// source `Approval` of the open sessions' harness envelopes, live at the
+/// moment asked (the grant and its envelope), without a finite budget,
+/// each host and port once, sorted. Not a Generation or Operator grant, an
+/// expired one, a budgeted one, or another resource. A new session's grants
+/// appear and a closed session's disappear at once (the kept list is
+/// dropped), and a grant that ends drops out when it ends.
+#[tokio::test]
+async fn the_approved_network_list_holds_the_live_approval_network_grants() {
+    let vol = Volume::new();
+    let issuer = Issuer::new(7);
+    *issuer.extra.lock().unwrap() = vec![
+        approved(exact("approved.example.com"), Some(443)),
+        approved(exact("approved.example.com"), Some(443)),
+        approved(
+            json!({"match": "suffix", "suffix": ".suffix.example.com"}),
+            None,
+        ),
+        json!({"resource": {"type": "network", "host": exact("generation.example.com"), "port": null},
+               "source": {"from": "generation", "generation": 1}, "expires_at": null, "budget": null}),
+        json!({"resource": {"type": "network", "host": exact("operator.example.com"), "port": null},
+               "source": {"from": "operator"}, "expires_at": null, "budget": null}),
+        {
+            let mut g = approved(exact("expired.example.com"), None);
+            g["expires_at"] = json!(now() - TimeDelta::minutes(1));
+            g
+        },
+        {
+            let mut g = approved(exact("later.example.com"), None);
+            g["expires_at"] = json!(now() + TimeDelta::hours(1));
+            g
+        },
+        {
+            let mut g = approved(exact("budgeted.example.com"), None);
+            g["budget"] = json!({"uses": 1, "requests": null, "tokens_in": null, "tokens_out": null,
+                "cost_usd_micros": null, "wall_seconds": null, "cpu_seconds": null, "egress_bytes": null});
+            g
+        },
+        json!({"resource": {"type": "exec", "programs": "any", "cwd_roots": ["/workspace"], "network": "none"},
+               "source": {"from": "approval", "approval": CapabilityId::new()}, "expires_at": null, "budget": null}),
+    ];
+    let k = vol.run(Arc::clone(&issuer), SessionConfig::default()).await;
+    assert_eq!(listed(&k.svc.approved_network(now())), [], "no session yet");
+    let a = k.create(SessionOrigin::Interactive).await.unwrap();
+    let first = [
+        entry("exact:approved.example.com", Some(443)),
+        entry("exact:later.example.com", None),
+        entry("suffix:.suffix.example.com", None),
+    ];
+    assert_eq!(listed(&k.svc.approved_network(now())), first);
+    assert_eq!(
+        listed(&k.svc.approved_network(now() + TimeDelta::hours(2))),
+        [
+            entry("exact:approved.example.com", Some(443)),
+            entry("suffix:.suffix.example.com", None),
+        ],
+        "later.example.com ended"
+    );
+    let ends = k.view(a).await.expires_at;
+    assert_eq!(
+        listed(&k.svc.approved_network(ends)),
+        [],
+        "the envelope ended: its grants with it"
+    );
+
+    *issuer.extra.lock().unwrap() = vec![approved(exact("second.example.com"), Some(443))];
+    let b = k.create(SessionOrigin::Interactive).await.unwrap();
+    assert_eq!(
+        listed(&k.svc.approved_network(now())),
+        [
+            entry("exact:approved.example.com", Some(443)),
+            entry("exact:later.example.com", None),
+            entry("exact:second.example.com", Some(443)),
+            entry("suffix:.suffix.example.com", None),
+        ],
+        "a new session's grants appear"
+    );
+    k.svc
+        .close(Principal::Harness, a, None, now())
+        .await
+        .unwrap();
+    assert_eq!(
+        listed(&k.svc.approved_network(now())),
+        [entry("exact:second.example.com", Some(443))],
+        "a closed session's grants are gone"
+    );
+    k.svc
+        .close(Principal::Harness, b, None, now())
+        .await
+        .unwrap();
+    assert_eq!(listed(&k.svc.approved_network(now())), []);
+    k.stop().await;
+}
+
+/// The list is whole from the start: a restart reads the open sessions'
+/// approved grants before any of them is used, from envelopes that verify
+/// only (one this kernel did not sign gives none).
+#[tokio::test]
+async fn the_approved_network_list_is_whole_after_a_restart() {
+    let vol = Volume::new();
+    let issuer = Issuer::new(7);
+    *issuer.extra.lock().unwrap() = vec![approved(exact("approved.example.com"), Some(443))];
+    let k = vol.run(Arc::clone(&issuer), SessionConfig::default()).await;
+    k.create(SessionOrigin::Interactive).await.unwrap();
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert_eq!(
+        listed(&k.svc.approved_network(now())),
+        [entry("exact:approved.example.com", Some(443))],
+        "before the session is used"
+    );
+    k.stop().await;
+    let k = vol.run(Issuer::new(8), SessionConfig::default()).await;
+    assert_eq!(
+        listed(&k.svc.approved_network(now())),
+        [],
+        "not signed by this kernel"
+    );
     k.stop().await;
 }
