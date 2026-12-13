@@ -344,6 +344,8 @@ pub struct Boot {
     /// Stop (as if killed) after step 6 settled the ledger and before it
     /// audits a finished migration (§6 M4, the step after `VERSION`).
     pub die_before_migration_audit: bool,
+    /// Records per call-index block (T03 §4.4.6); tests use small ones.
+    pub call_block: u64,
 }
 
 impl Default for Boot {
@@ -355,6 +357,7 @@ impl Default for Boot {
             audit: AuditSettings::default(),
             release: None,
             die_before_migration_audit: false,
+            call_block: andromeda_runtime::sessions::callindex::CALL_BLOCK,
         }
     }
 }
@@ -432,7 +435,7 @@ impl Kernel {
             .map_err(|e| e.to_string())
             .map_err(failed("the ledger"))?
             .into_parts();
-        let dirs = SessionDirs::new(paths);
+        let dirs = SessionDirs::new(paths).with_call_block(boot.call_block);
         let (index, _) = dirs
             .recover(audit_tail)
             .map_err(|e| e.to_string())

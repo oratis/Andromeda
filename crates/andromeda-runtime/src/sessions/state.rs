@@ -72,6 +72,25 @@ impl CallEntry {
     /// The entry of a `call` record folded in at `at` under `envelope`.
     #[must_use]
     pub fn decided(call: &CallRec, at: DateTime<Utc>, envelope: &Envelope) -> Self {
+        Self::decided_under(
+            call,
+            at,
+            envelope.id,
+            envelope.generation,
+            &envelope.posture_digest,
+        )
+    }
+
+    /// The same from what it takes of the envelope in force: its ID,
+    /// generation and posture digest (the call index's `EnvMark`).
+    #[must_use]
+    pub fn decided_under(
+        call: &CallRec,
+        at: DateTime<Utc>,
+        envelope: EnvelopeId,
+        generation: GenerationId,
+        posture_digest: &str,
+    ) -> Self {
         Self {
             tool: call.tool.clone(),
             request_digest: call.request_digest.clone(),
@@ -79,9 +98,9 @@ impl CallEntry {
             at,
             outcome: None,
             execute: call.execute.clone().map(Box::new),
-            generation: envelope.generation,
-            posture_digest: envelope.posture_digest.clone(),
-            envelope: Some(envelope.id),
+            generation,
+            posture_digest: posture_digest.to_owned(),
+            envelope: Some(envelope),
             consumed_by: None,
             executed_at: None,
             used_approval: call.used_approval,
@@ -438,9 +457,32 @@ impl CallTrail {
     /// # Errors
     /// An `executed` record the call does not allow (as the fold refuses it).
     pub fn follow(&mut self, state: &SessionState, line: &SessionLine) -> Result<(), String> {
+        let env = &state.envelope;
+        self.follow_under(env.id, env.generation, &env.posture_digest, line)
+    }
+
+    /// Follow `line` under the envelope in force given by its ID,
+    /// generation and posture digest (the call index reads only the blocks
+    /// that name the call, and knows the envelope at each block's start).
+    ///
+    /// # Errors
+    /// As [`Self::follow`].
+    pub fn follow_under(
+        &mut self,
+        envelope: EnvelopeId,
+        generation: GenerationId,
+        posture_digest: &str,
+        line: &SessionLine,
+    ) -> Result<(), String> {
         match &line.rec {
             SessionRec::Call(c) if c.decision.call == self.call => {
-                self.entry = Some(CallEntry::decided(c, line.ts, &state.envelope));
+                self.entry = Some(CallEntry::decided_under(
+                    c,
+                    line.ts,
+                    envelope,
+                    generation,
+                    posture_digest,
+                ));
             }
             SessionRec::Outcome(o) if o.call == self.call => {
                 if let Some(entry) = &mut self.entry {
@@ -514,6 +556,10 @@ pub struct SessionState {
     /// added the session's grants since (T03 §4.9.2).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub replaced_for_grants: BTreeSet<EnvelopeId>,
+    /// The call index (T03 §4.4.6): kernel-held anchors, never written to
+    /// a checkpoint and never read from one.
+    #[serde(skip)]
+    pub calls: super::callindex::CallIndexCell,
 }
 
 /// `taint` with its `dropped` count set: `TaintState` only counts drops
@@ -613,6 +659,7 @@ impl SessionState {
             },
             calls_total: 0,
             replaced_for_grants: BTreeSet::new(),
+            calls: super::callindex::CallIndexCell::default(),
         })
     }
 

@@ -3,6 +3,7 @@
 //! recovery and the in-memory cache; and the session service (T03-7) over
 //! them.
 
+pub mod callindex;
 pub mod ports;
 pub mod record;
 mod service;

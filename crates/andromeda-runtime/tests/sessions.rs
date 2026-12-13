@@ -643,6 +643,7 @@ fn children_are_grouped_by_parent() {
         expires_at: now(),
         client_ref: None,
         active_at: now(),
+        calls: None,
     }];
     assert_eq!(
         children_of(&index)[&parent],

@@ -218,6 +218,9 @@ pub struct IndexEntry {
     pub client_ref: Option<String>,
     /// The time of its last record.
     pub active_at: DateTime<Utc>,
+    /// Its call index from startup recovery's genesis pass (T03 §4.4.6),
+    /// for its first load; `None` when recovery made none.
+    pub calls: Option<std::sync::Arc<super::callindex::CallIndex>>,
 }
 
 /// One directory in `closed/`.
@@ -344,6 +347,7 @@ pub struct SessionDirs {
     open: PathBuf,
     closed: PathBuf,
     links: PathBuf,
+    call_block: u64,
 }
 
 impl SessionDirs {
@@ -353,7 +357,20 @@ impl SessionDirs {
             open: paths.open_sessions(),
             closed: paths.closed_sessions(),
             links: paths.sessions_dir().join(LINKS),
+            call_block: super::callindex::CALL_BLOCK,
         }
+    }
+
+    /// Records per call-index block (tests use small ones).
+    #[must_use]
+    pub fn with_call_block(mut self, records: u64) -> Self {
+        self.call_block = records.max(1);
+        self
+    }
+
+    #[must_use]
+    pub fn call_block(&self) -> u64 {
+        self.call_block
     }
 
     #[must_use]
@@ -778,6 +795,35 @@ impl SessionDirs {
         Ok(trail.into_entry())
     }
 
+    /// [`Self::find_call`] for an open session that also builds its call
+    /// index from the same verified genesis pass (T03 §4.4.6): the full
+    /// scan a lookup falls back to when the session has no index or a
+    /// sidecar block did not hash to the held value. The caller compares
+    /// the anchors with any it holds, then writes the ID lists.
+    ///
+    /// # Errors
+    /// As [`Self::find_call`].
+    pub fn find_call_building(
+        &self,
+        id: SessionId,
+        call: CallId,
+    ) -> Result<(Option<CallEntry>, super::callindex::Builder), SessionStoreError> {
+        let (events, end) = self.verified_events(id)?;
+        let mut state = None;
+        let mut trail = CallTrail::new(call);
+        let mut builder = super::callindex::Builder::new(self.call_block);
+        each_line(&events, 0, end, |line, head| {
+            step(&mut state, &line)?;
+            if let Some(state) = &state {
+                trail.follow(state, &line)?;
+            }
+            builder.visit(&line, &head);
+            Ok(true)
+        })
+        .map_err(|e| e.into_store(id, &events))?;
+        Ok((trail.into_entry(), builder))
+    }
+
     /// `GET ?calls=n` past the window (T03 §4.7.2): the session's newest
     /// `n` calls, newest first, as its state would hold them if its window
     /// kept `n`: the log folded with that window, read and checked as
@@ -1022,6 +1068,7 @@ impl SessionDirs {
         let dir = self.open_dir(id);
         let events = dir.join(EVENTS);
         remove_stale_temporaries(&dir)?;
+        super::callindex::remove_stale_temporaries(&dir).map_err(io(&dir))?;
         if !exists(&events)? {
             if exists(&dir.join(CORRUPT))? {
                 // Set aside before a crash, not moved yet.
@@ -1043,6 +1090,9 @@ impl SessionDirs {
         let end = log.head().clone();
         let mut state = None;
         let mut kept = ChainStart::genesis().head();
+        // The call index's anchors from this same pass over records the
+        // open above verified from genesis (no second pass, T03 §4.4.6).
+        let mut builder = super::callindex::Builder::new(self.call_block);
         each_line(&events, 0, end.offset, |line, head| {
             // The first record whose audit record is not on disk, and every
             // record after it, goes.
@@ -1050,6 +1100,7 @@ impl SessionDirs {
                 return Ok(false);
             }
             step(&mut state, &line)?;
+            builder.visit(&line, &head);
             kept = head;
             Ok(true)
         })
@@ -1080,6 +1131,16 @@ impl SessionDirs {
         if !current {
             self.write_checkpoint(&state, &kept)?;
         }
+        // Its ID lists are written (or rewritten) now; one that cannot be
+        // leaves the session without an index, to be built by its first
+        // lookup's full scan.
+        let calls = match builder.finish(Some(&dir)) {
+            Ok(calls) => calls.map(std::sync::Arc::new),
+            Err(e) => {
+                tracing::warn!(session = %id, error = ?e, "the call index could not be written at start");
+                None
+            }
+        };
         Ok(Some(IndexEntry {
             id,
             created_by: state.created_by,
@@ -1087,6 +1148,7 @@ impl SessionDirs {
             expires_at: state.envelope.expires_at,
             client_ref: state.client_ref.clone(),
             active_at: state.active_at,
+            calls,
         }))
     }
 

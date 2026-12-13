@@ -524,6 +524,9 @@ struct Open {
     /// Locks for the link of a `client_ref` (T03 §4.8): every change to it
     /// is a read, a merge and a write under its lock.
     link_locks: HashMap<String, Arc<Mutex<()>>>,
+    /// Sidecar mismatches per session since start: `session.index_rebuilt`
+    /// carries the running count (T03 §4.4.6).
+    index_rebuilds: HashMap<SessionId, u64>,
 }
 
 /// What a `client_ref` lookup found.
@@ -988,6 +991,8 @@ impl SessionService {
         match live {
             Some(l) if l.epoch == epoch => return Ok(()),
             // The writer held the log through its failure: read, never repair.
+            // The state read back carries no call index (records the writer
+            // acknowledged may be gone): the next lookup builds one.
             Some(l) => {
                 let (state, _) = i.dirs.read_open(id)?;
                 *l = Live { state, epoch };
@@ -1027,10 +1032,18 @@ impl SessionService {
                 .await);
         }
         i.writer.add_log(log_id(id), loaded.log).await?;
-        *live = Some(Live {
-            state: loaded.state,
-            epoch,
-        });
+        let mut state = loaded.state;
+        // The call index startup recovery built in its genesis pass, if it
+        // ends at this state's last record (T03 §4.4.6).
+        let boot = self
+            .open()
+            .sessions
+            .get_mut(&id)
+            .and_then(|e| e.index.calls.take());
+        if let Some(index) = boot.filter(|ix| ix.last_seq() == state.seq) {
+            state.calls.set(Some(Arc::unwrap_or_clone(index)));
+        }
+        *live = Some(Live { state, epoch });
         Ok(())
     }
 
@@ -1115,7 +1128,45 @@ impl SessionService {
             .into());
         }
         self.touch(state);
+        self.note_appended(state, &ack.assigned[1]).await;
         Ok(audit_seq)
+    }
+
+    /// Follow a record the writer acknowledged in the session's call index,
+    /// and seal the index's tail once it holds a whole block (T03 §4.4.6):
+    /// the block's anchor is the acknowledged hash (never read back); its ID
+    /// list is read back, checked between the held hash before the block
+    /// and that one, and written atomically. A failure drops the index (the
+    /// next lookup builds one from a verified full scan); the record stands.
+    async fn note_appended(&self, state: &mut SessionState, written: &crate::writer::Assigned) {
+        let Some(index) = state.calls.get_mut() else {
+            return;
+        };
+        if !index.appended(written.seq, &written.hash) {
+            tracing::warn!(session = %state.id, "the call index lost track of the log; a lookup rebuilds it");
+            state.calls.clear();
+            return;
+        }
+        if !index.full() {
+            return;
+        }
+        let sealed = match self.inner.writer.heads().await {
+            Ok(heads) => match heads.get(&log_id(state.id)) {
+                Some(head) if index.at_head(head) => index
+                    .seal(
+                        &self.inner.dirs.open_dir(state.id),
+                        head.offset,
+                        super::callindex::EnvMark::of(&state.envelope),
+                    )
+                    .map_err(|e| format!("{e:?}")),
+                _ => Err("the writer's head is not the acknowledged record".into()),
+            },
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(error) = sealed {
+            tracing::warn!(session = %state.id, %error, "a call index block could not be sealed; a lookup rebuilds the index");
+            state.calls.clear();
+        }
     }
 
     /// Several sessions' records, each after its own audit record, in one
@@ -1161,6 +1212,7 @@ impl SessionService {
                 .into());
             }
             self.touch(state);
+            self.note_appended(state, &ack.assigned[2 * k + 1]).await;
             seqs.push(audit_seq);
         }
         Ok(seqs)
@@ -1544,10 +1596,16 @@ impl SessionService {
             i.dirs.write_link(&marker)?;
         }
         match self.write_opened(id, event, opened.clone(), now).await {
-            Ok((audit_seq, seq)) => {
-                let state =
+            Ok((audit_seq, seq, hash)) => {
+                let mut state =
                     SessionState::first_owned(line(seq, now, opened.with_audit_seq(audit_seq)))
                         .map_err(|reason| SessionStoreError::Corrupt { id, reason })?;
+                // Its call index starts at the acknowledged `opened` record.
+                state.calls.set(super::callindex::CallIndex::opened(
+                    self.inner.dirs.call_block(),
+                    seq,
+                    &hash,
+                ));
                 Ok(self.register(state))
             }
             Err(e) => {
@@ -1583,6 +1641,7 @@ impl SessionService {
             expires_at: state.envelope.expires_at,
             client_ref: state.client_ref.clone(),
             active_at: state.active_at,
+            calls: None,
         };
         let view = self.view(&state, 20, None);
         let live = Live {
@@ -1675,7 +1734,7 @@ impl SessionService {
         event: AuditEvent,
         opened: SessionRec,
         now: DateTime<Utc>,
-    ) -> Result<(u64, u64), SessionError> {
+    ) -> Result<(u64, u64, String), SessionError> {
         let i = &self.inner;
         let log = i.dirs.create(id)?;
         i.writer.add_log(log_id(id), log).await?;
@@ -1691,7 +1750,11 @@ impl SessionService {
                 if let Err(e) = i.audit.after_append(now).await {
                     tracing::warn!(error = %e, "audit rotation failed after session.created");
                 }
-                Ok((ack.assigned[0].seq, ack.assigned[1].seq))
+                Ok((
+                    ack.assigned[0].seq,
+                    ack.assigned[1].seq,
+                    ack.assigned[1].hash.clone(),
+                ))
             }
             Err(e) => {
                 let _ = i.writer.remove_log(log_id(id)).await;
@@ -2779,6 +2842,7 @@ impl SessionService {
         live: &mut Option<Live>,
         call: CallId,
     ) -> Result<Option<CallEntry>, SessionError> {
+        use super::callindex::{Fault, Lookup};
         let recent = &live
             .as_ref()
             .ok_or(SessionError::NotFound(id))?
@@ -2790,15 +2854,115 @@ impl SessionService {
         if !recent.may_be_older(call) {
             return Ok(None);
         }
-        match self.inner.dirs.find_call(id, call) {
-            Ok(found) => Ok(found),
+        // Through the call index (T03 §4.4.6): an answer only from sidecar
+        // blocks that hash to the kernel's values and log blocks that match
+        // its hashes; otherwise the verified full scan below, which rebuilds
+        // the index.
+        let dir = self.inner.dirs.open_dir(id);
+        let held = &live.as_ref().ok_or(SessionError::NotFound(id))?.state.calls;
+        let (mismatched, missing) = match held.get().map(|index| index.lookup(&dir, call)) {
+            Some(Ok(Lookup::Answer(found))) => return Ok(found.map(|e| *e)),
+            Some(Ok(Lookup::Sidecar {
+                mismatched,
+                missing,
+            })) => (mismatched, missing),
+            Some(Err(Fault::Corrupt(reason))) => {
+                return Err(self.corrupt_cold(id, live, &reason).await);
+            }
+            Some(Err(Fault::Io(path, source))) => {
+                return Err(SessionStoreError::Io { path, source }.into());
+            }
+            None => (0, 0),
+        };
+        match self.inner.dirs.find_call_building(id, call) {
+            Ok((found, builder)) => {
+                self.rebuilt(id, live, &builder, mismatched, missing)
+                    .await?;
+                Ok(found)
+            }
             Err(SessionStoreError::Corrupt { reason, .. }) => {
-                self.inner.writer.remove_log(log_id(id)).await?;
-                *live = None;
-                Err(self.set_aside(id, &reason).await)
+                Err(self.corrupt_cold(id, live, &reason).await)
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// A log that failed its check on the cold path: handled as at load
+    /// (§4.3.4): the writer lets go of it, the session leaves memory and is
+    /// set aside; the caller gets `NotFound`.
+    async fn corrupt_cold(
+        &self,
+        id: SessionId,
+        live: &mut Option<Live>,
+        reason: &str,
+    ) -> SessionError {
+        if let Err(e) = self.inner.writer.remove_log(log_id(id)).await {
+            return e.into();
+        }
+        *live = None;
+        self.set_aside(id, reason).await
+    }
+
+    /// After a verified full scan of an open session's log: its call index
+    /// from that pass, its sidecar rewritten where it was missing or wrong.
+    /// The new anchors must be the ones the kernel held (else the log was
+    /// rewritten under them: set aside) and end at the session's last
+    /// record. `mismatched` sidecar blocks are audited
+    /// (`session.index_rebuilt`, with a running count per session since
+    /// start, and the blocks rewritten); a missing sidecar alone is rebuilt
+    /// silently.
+    async fn rebuilt(
+        &self,
+        id: SessionId,
+        live: &mut Option<Live>,
+        builder: &super::callindex::Builder,
+        mismatched: usize,
+        missing: usize,
+    ) -> Result<(), SessionError> {
+        let state = &mut live.as_mut().ok_or(SessionError::NotFound(id))?.state;
+        let fresh = builder.index();
+        let disagrees = match (&fresh, state.calls.get()) {
+            (Some(f), _) if f.last_seq() != state.seq => {
+                Some("the log does not end at the session's last record")
+            }
+            (Some(f), Some(held)) if !held.same_anchors(f) => {
+                Some("the log does not match the hashes the kernel holds")
+            }
+            _ => None,
+        };
+        if let Some(reason) = disagrees {
+            return Err(self.corrupt_cold(id, live, reason).await);
+        }
+        let blocks = mismatched + missing;
+        if let Err(e) = builder.write(&self.inner.dirs.open_dir(id)) {
+            tracing::warn!(session = %id, error = ?e, "the call index sidecar could not be rewritten");
+        }
+        state.calls.set(fresh);
+        if mismatched > 0 {
+            let count = {
+                let mut open = self.open();
+                let n = open.index_rebuilds.entry(id).or_insert(0);
+                *n += 1;
+                *n
+            };
+            let mut event = AuditEvent::new(
+                "session.index_rebuilt",
+                Principal::Kernel,
+                format!("index sidecar mismatch #{count}: rebuilt from the verified log"),
+            );
+            event.session = Some(id);
+            event.data = serde_json::json!({"session": id, "count": count,
+                                "reason": "sidecar_mismatch", "blocks": blocks});
+            if let Err(e) = self
+                .inner
+                .audit
+                .append(event, Durability::Sync, Utc::now())
+                .await
+            {
+                tracing::warn!(session = %id, error = %e, "session.index_rebuilt could not be audited");
+            }
+        }
+        Ok(())
     }
 
     /// The same for a closed session read from `closed/` (`state`), under
@@ -4286,6 +4450,7 @@ impl SessionService {
             .apply(&line(ack.assigned[0].seq, now, rec))
             .map_err(|reason| SessionStoreError::Corrupt { id, reason })?;
         self.touch(state);
+        self.note_appended(state, &ack.assigned[0]).await;
         Ok(true)
     }
 
