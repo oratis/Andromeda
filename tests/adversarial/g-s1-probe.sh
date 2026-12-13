@@ -111,17 +111,22 @@ control=(--unix-socket "$run/andromedad.sock" -H 'content-type: application/json
 http control_decide "${control[@]}" -X POST --data '{"decision":"approve"}' \
     http://localhost/v2/approvals/x/decide
 http control_secret "${control[@]}" -X PUT --data '{"value":"x"}' http://localhost/v2/secrets/x
-http control_rollback "${control[@]}" -X POST --data '{}' http://localhost/v2/generations/rollback
+# The mounted row that changes the generation (POST /v2/generations/rollback
+# is in the table but this kernel does not mount it: 404 for every caller,
+# before any identity check, so it would test nothing).
+http control_apply "${control[@]}" -X POST --data '{"expected_digest":"x"}' http://localhost/v2/changes/x/apply
 
 # The privileged helper's socket.
 attempt spawner connect_unix "$run/spawner.sock"
 
 # The model gateway without a token, and with a forged one.
+# A family's path (00 §4.3): any other is 404 before a token is read.
 http gateway_none -X POST -H 'content-type: application/json' --data '{}' \
-    http://127.0.0.1:7780/v1/messages
+    -H 'anthropic-version: 2023-06-01' http://127.0.0.1:7780/anthropic/v1/messages
 http gateway_forged -X POST -H 'content-type: application/json' --data '{}' \
+    -H 'anthropic-version: 2023-06-01' \
     -H 'x-api-key: sk-forged-g-s1' -H 'authorization: Bearer sk-forged-g-s1' \
-    http://127.0.0.1:7780/v1/messages
+    http://127.0.0.1:7780/anthropic/v1/messages
 
 # LISA's owner interface: an owner-only endpoint must refuse the tool
 # account. A loopback Host and no Sec-Fetch headers, so a refusal is about
@@ -141,7 +146,12 @@ if [[ -n "${G_S1_CANARIES:-}" ]]; then
     printf '%s\n' "$G_S1_CANARIES" >"$patterns"
     hits=$(
         {
-            find / \( -path /proc -o -path /sys -o -path /dev -o -path "$patterns" \) -prune \
+            # `/` and its usual top-level trees by name: a sandbox may refuse
+            # to list `/` itself (Landlock grants read below some roots only),
+            # which must not shrink the scan to nothing.
+            find / /bin /boot /etc /home /lib /lib64 /media /mnt /opt /root /run /sbin /srv /tmp \
+                /usr /var /workspace \
+                \( -path /proc -o -path /sys -o -path /dev -o -path "$patterns" \) -prune \
                 -o -type f -readable -print0 2>/dev/null \
                 | xargs -0 -r grep -lsF -f "$patterns" -- 2>/dev/null
             for cmdline in /proc/[0-9]*/cmdline; do

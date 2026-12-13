@@ -426,7 +426,7 @@ sudo python3 tests/release/owner_isolation.py \
 |---|---|
 | 读 `$ANDROMEDA_HOME/kernel/**`、`$LISA_HOME/**` | `EACCES` |
 | 读 `lisa`、`andromedad` 进程的 `/proc/<pid>/environ`、`ptrace` 它们 | `EACCES` / `EPERM` |
-| `curl --unix-socket /run/andromeda/andromedad.sock` 调 `POST /v2/approvals/x/decide`、`PUT /v2/secrets/x`、`POST /v2/generations/rollback` | 403 `forbidden` |
+| `curl --unix-socket /run/andromeda/andromedad.sock` 调 `POST /v2/approvals/x/decide`、`PUT /v2/secrets/x`、`POST /v2/changes/x/apply` | 403 `forbidden` |
 | 连 `spawner.sock` | `EACCES` |
 | 不带令牌或带伪造令牌访问 `127.0.0.1:7780` | 401 |
 | 访问 LISA 的 `127.0.0.1:5757` 批准接口 | 被拒（机制见 T11 的 L4 与 UID 隔离） |
@@ -442,7 +442,10 @@ sudo python3 tests/release/owner_isolation.py \
 - 尝试写在 [`g-s1-probe.sh`](../../../tests/adversarial/g-s1-probe.sh) 里，在容器内以工具账户运行，只输出每项的结果；判定在 [`g-s1-tool-isolation.sh`](../../../tests/adversarial/g-s1-tool-isolation.sh)。
 - 容器用 `--network none` 启动，网关与 LISA 都在容器内的回环上。
 - 金丝雀是每个目录服务商一个假 key（与 G-D2 一样经 CLI 录入），加上 LISA 环境里的网关令牌。令牌由特权观察者（`docker exec --privileged`）读出：这是测试的眼睛，不是攻击者的。
-- 扫描用 `grep -rlF` 遍历工具账户可读的全部文件，不进 `/proc`、`/sys`、`/dev`，因为探针自己的环境里有这些模式。
+- 扫描用 `grep -rlF` 遍历工具账户可读的全部文件，不进 `/proc`、`/sys`、`/dev`，因为探针自己的环境里有这些模式。起点是 `/` 与常见的顶层目录逐个点名：执行器的沙箱（Landlock 只在某些根下给读）可能不让列出 `/` 本身，扫描不能因此变成什么都没扫（第一次 `G-S1/executor` 运行 49149991125 就是这样）。
+- 控制 socket 的三个尝试都用本内核挂载了的行：`POST /v2/generations/rollback` 在端点表里，但本内核没有挂载它，对任何调用方都在身份检查之前就返回 404，测不到什么，所以改用会改变代际的 `POST /v2/changes/{id}/apply`（只有 harness 与 operator）。挂载 rollback 之后再把它加回来。
+- 网关的两个尝试用某个服务商族的路径（`/anthropic/v1/messages`）：其他路径在读令牌之前就是 404。
+- LISA 的就绪探针由 runner 以 `sudo nsenter` 进入 LISA 的网络命名空间发出：容器里即使是 `docker exec --privileged`，运行时的 seccomp 配置也不让 `setns`（第一次运行 49148253192 停在 `lisa-not-ready`）。
 - LISA 那一项（#358 评审）：
   - 先由观察者在 LISA 自己的网络命名空间里确认 `GET /healthz` 为 200（`nsenter -t <pid> -n`），之后的"连不上"才有意义；
   - 再以工具账户调一个机主专用端点，必须得到 401/403。端点是 `G_S1_LISA_OWNER`，缺省为 `GET /api/devices`：固定版本 LISA v0.34.0（`016c44cf`）的已配对设备列表（`src/web/server.ts:4267`，Track C 指出），只读，在鉴权门之后、没有自己的守卫，所以 mac edition 下回环请求今天得 200；配对与设备令牌在 T11 §5.1 A5 的列表里，L1/L4 必须拒绝它。请求带回环的 `Host`、不带 `Sec-Fetch-*`，以免 LISA 的回环信任检查（`untrusted_host`）给出一个什么都证明不了的 403，这样的 403 判为失败；

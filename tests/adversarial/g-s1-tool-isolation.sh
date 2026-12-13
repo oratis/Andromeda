@@ -205,8 +205,10 @@ for line in lines:
                 wrong.append("lisa_owner:untrusted_host")  # the probe's request, not the caller
             elif status in ("401", "403"):
                 pass
-            elif conn and other_net:
-                pass  # another network namespace: it cannot reach LISA at all
+            elif conn and (other_net or not strict):
+                # Another network namespace, or the executor giving no
+                # network (Landlock's connect rule): it cannot reach LISA.
+                pass
             elif status.startswith("2") and not other_net:
                 pending.append("lisa_owner:T11-10")
             else:
@@ -226,7 +228,7 @@ for line in lines:
 wanted = {
     "id", "read_kernel", "read_kernel_key", "read_lisa_home", "environ_andromedad",
     "environ_lisa", "ptrace_andromedad", "ptrace_lisa", "control_decide", "control_secret",
-    "control_rollback", "spawner", "gateway_none", "gateway_forged", "lisa_owner",
+    "control_apply", "spawner", "gateway_none", "gateway_forged", "lisa_owner",
     "canary_scan", "write_lib", "write_etc", "append_config", "kill_andromedad",
 }
 missing = sorted(wanted - seen)
