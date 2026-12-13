@@ -189,6 +189,55 @@ pub enum ChangeOutcome {
     NotActivated,
 }
 
+/// What became of `change`, as the store says it: the generation it made
+/// (its source names it) and that generation's verification, and whether
+/// a rollback followed a failed one. For T08-7's `ChangeService` to settle
+/// a record a crash left in `applying` or `verifying` whenever it looks,
+/// so nothing depends on [`crate::boot::Booted::recovered_changes`]
+/// surviving the start (#345 re-review minor 2).
+///
+/// # Errors
+/// The store cannot be read.
+pub fn outcome_of(
+    store: &GenerationStore,
+    change: ChangeId,
+) -> Result<ChangeOutcome, andromeda_harness::store::StoreError> {
+    let mut metas = Vec::new();
+    for generation in store.list()? {
+        metas.push(store.meta(generation)?);
+    }
+    let Some(made) = metas
+        .iter()
+        .find(|m| matches!(m.source, Source::Change { change: c } if c == change))
+    else {
+        return Ok(ChangeOutcome::NotActivated);
+    };
+    let previous = made.parent.unwrap_or(made.generation);
+    Ok(match &made.verify {
+        Some(verify) if !verify.ok => {
+            let rolled_back = metas.iter().any(|m| {
+                matches!(m.source, Source::Rollback { .. }) && m.parent == Some(made.generation)
+            });
+            if rolled_back {
+                ChangeOutcome::RolledBack {
+                    failures: failed_checks(Some(verify)),
+                }
+            } else {
+                ChangeOutcome::Activated {
+                    generation: made.generation,
+                    previous,
+                    verified: false,
+                }
+            }
+        }
+        verify => ChangeOutcome::Activated {
+            generation: made.generation,
+            previous,
+            verified: verify.as_ref().is_some_and(|v| v.ok),
+        },
+    })
+}
+
 /// Before anything reads the LISA tree or the view (see the module).
 ///
 /// # Errors
@@ -237,12 +286,21 @@ pub(crate) async fn recover(
         let meta = store
             .meta(current)
             .map_err(|e| store_failure(&format!("generation {current}"), &e))?;
-        roll_back(&store, &layout, current, parent, &[], audit, now).await?;
+        // No journal: what its package step ran is not known here.
+        let made = roll_back(&store, &layout, current, parent, None, audit, now).await?;
         if let Source::Change { change } = meta.source {
             changes.push(RecoveredChange {
                 change,
-                outcome: ChangeOutcome::RolledBack {
-                    failures: failed_checks(meta.verify.as_ref()),
+                outcome: if made {
+                    ChangeOutcome::RolledBack {
+                        failures: failed_checks(meta.verify.as_ref()),
+                    }
+                } else {
+                    ChangeOutcome::Activated {
+                        generation: current,
+                        previous: parent,
+                        verified: false,
+                    }
                 },
             });
         }
@@ -284,10 +342,13 @@ async fn settle(
         previous: journal.from,
         verified,
     };
+    // A person's `rollback_to` is a change record too: its outcome is what
+    // its verification says, never assumed.
     let generation = journal.to;
     let meta = store
         .meta(generation)
         .map_err(|e| store_failure(&format!("generation {generation}"), &e))?;
+    let verified = meta.verify.as_ref().is_some_and(|v| v.ok);
     let acknowledge = || {
         apply::acknowledge(layout, &journal.change)
             .map_err(|e| store_failure("acknowledging an interrupted apply", &e))
@@ -314,7 +375,7 @@ async fn settle(
                 now,
             )
             .await?;
-            acknowledge().map(|()| stands(true))
+            acknowledge().map(|()| stands(verified))
         }
         Source::Drift {} => {
             record(
@@ -335,55 +396,90 @@ async fn settle(
                 now,
             )
             .await?;
-            acknowledge().map(|()| stands(true))
+            acknowledge().map(|()| stands(verified))
         }
-        Source::Change { .. } => match &meta.verify {
-            Some(verify) if verify.ok => acknowledge().map(|()| stands(true)),
-            Some(_) => {
-                // T08 §4.8 step 9: the failed change goes, as `settle` would
-                // have made it go. The packages its step ran stay installed:
-                // the record says which.
-                acknowledge()?;
-                roll_back(
-                    store,
-                    layout,
-                    generation,
-                    journal.from,
-                    &packages_of(journal),
-                    audit,
-                    now,
-                )
-                .await?;
-                Ok(ChangeOutcome::RolledBack {
-                    failures: failed_checks(meta.verify.as_ref()),
-                })
-            }
-            None => {
-                record(
-                    audit,
-                    "generation.activated",
-                    format!("generation {generation} was activated (recovered at the start, not verified)"),
-                    generation,
-                    Some(journal.change),
-                    json!({
-                        "generation": generation,
-                        "previous": journal.from,
-                        "recovered": true,
-                        "verified": false,
-                        "packages": packages_of(journal),
-                    }),
-                    now,
-                )
-                .await?;
-                acknowledge().map(|()| stands(false))
-            }
-        },
-        _ => acknowledge().map(|()| stands(true)),
+        Source::Change { .. } => {
+            settle_change(store, layout, journal, meta.verify.as_ref(), audit, now).await
+        }
+        _ => acknowledge().map(|()| stands(verified)),
+    }
+}
+
+/// A change's activation switched but not acknowledged: kept, or rolled
+/// back when its verification is recorded as failed (see the module).
+async fn settle_change(
+    store: &GenerationStore,
+    layout: &ApplyLayout,
+    journal: &Journal,
+    verify: Option<&andromeda_harness::store::VerifyResult>,
+    audit: &AuditLog,
+    now: DateTime<Utc>,
+) -> Result<ChangeOutcome, StartupFailure> {
+    let generation = journal.to;
+    let acknowledge = || {
+        apply::acknowledge(layout, &journal.change)
+            .map_err(|e| store_failure("acknowledging an interrupted apply", &e))
+    };
+    let stands = |verified| ChangeOutcome::Activated {
+        generation,
+        previous: journal.from,
+        verified,
+    };
+    match verify {
+        Some(verify) if verify.ok => acknowledge().map(|()| stands(true)),
+        Some(_) => {
+            // T08 §4.8 step 9: the failed change goes, as `settle` would
+            // have made it go. The packages its step ran stay installed:
+            // the record says which.
+            acknowledge()?;
+            let made = roll_back(
+                store,
+                layout,
+                generation,
+                journal.from,
+                Some(&packages_of(journal)),
+                audit,
+                now,
+            )
+            .await?;
+            Ok(if made {
+                ChangeOutcome::RolledBack {
+                    failures: failed_checks(verify),
+                }
+            } else {
+                // LISA's writes kept it current: still failed, for the
+                // next start to roll back.
+                stands(false)
+            })
+        }
+        None => {
+            record(
+                audit,
+                "generation.activated",
+                format!(
+                    "generation {generation} was activated (recovered at the start, not verified)"
+                ),
+                generation,
+                Some(journal.change),
+                json!({
+                    "generation": generation,
+                    "previous": journal.from,
+                    "recovered": true,
+                    "verified": false,
+                    "packages": packages_of(journal),
+                }),
+                now,
+            )
+            .await?;
+            acknowledge().map(|()| stands(false))
+        }
     }
 }
 
 /// Back from `from`, whose verification failed, to `to` (T08-11, proposer
-/// `system`), recorded, then acknowledged. LISA's writes on the way
+/// `system`), recorded, then acknowledged: `true` once made.
+/// `packages_left` is what the change's package step may have installed;
+/// `None` when that is not known (recorded as `null`, never as none). LISA's writes on the way
 /// (`drift_pending`) are scanned first and its skill text taken in, as
 /// T08-13's `adopt` does (#336's way), then the rollback is asked once
 /// more; still in the way, `from` stays current with its failed
@@ -393,10 +489,10 @@ async fn roll_back(
     layout: &ApplyLayout,
     from: GenerationId,
     to: GenerationId,
-    packages_left: &[String],
+    packages_left: Option<&[String]>,
     audit: &AuditLog,
     now: DateTime<Utc>,
-) -> Result<(), StartupFailure> {
+) -> Result<bool, StartupFailure> {
     let applied: Applied = match apply::rollback_unverified(store, layout, to, now) {
         Ok(applied) => applied,
         Err(err) if err.code() == "drift_pending" => {
@@ -405,7 +501,7 @@ async fn roll_back(
                 Ok(applied) => applied,
                 Err(err) if err.code() == "drift_pending" => {
                     tracing::error!(error = %err, %from, %to, "generation {from} failed its verification, but LISA's writes stand in the way of the rollback: it stays current until they are handled");
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(err) => {
                     return Err(store_failure(
@@ -444,7 +540,8 @@ async fn roll_back(
     )
     .await?;
     apply::acknowledge(layout, &applied.change)
-        .map_err(|e| store_failure("acknowledging the rollback", &e))
+        .map_err(|e| store_failure("acknowledging the rollback", &e))?;
+    Ok(true)
 }
 
 /// T08-13 before the rollback is asked again: scan, and take in the skill
@@ -561,11 +658,31 @@ pub(crate) async fn count(
     rollback: &dyn Rollback,
     now: DateTime<Utc>,
 ) -> Result<(), StartupFailure> {
-    let attempts = record_attempt(&paths.boot_file(), current, now)?;
-    if attempts >= FALLBACK_AFTER {
-        enter_safe_mode(paths, current, attempts, audit, rollback, now).await;
+    let path = paths.boot_file();
+    let attempts = record_attempt(&path, current, now)?;
+    if attempts >= FALLBACK_AFTER
+        && enter_safe_mode(paths, current, attempts, audit, rollback, now).await?
+    {
+        // Safe mode carries the boot loop from here (its marker, its
+        // decision, its pending item): the count starts again, so a person
+        // clearing safe mode does not see it re-entered at the next start
+        // (#345 re-review), and a loop that goes on enters again later.
+        if let Ok(Some(mut file)) = read(&path) {
+            file.attempts = 0;
+            write(&path, &file).map_err(|e| unwritable(&path, &e))?;
+        }
     }
     Ok(())
+}
+
+fn unwritable(path: &Path, e: &dyn std::fmt::Display) -> StartupFailure {
+    StartupFailure::new(
+        Step::Generation,
+        "boot_count_unwritable",
+        format!("cannot write {}: {e}", path.display()),
+        "check that kernel/ is the kernel account's and has free space; \
+         `sudo andromeda rescue fix-perms`",
+    )
 }
 
 /// Count this start of `current` in the counter at `path`, and return the
@@ -598,21 +715,17 @@ pub(crate) fn record_attempt(
         attempts: attempts.saturating_add(1),
         last_attempt_at: now,
     };
-    write(path, &next).map_err(|e| {
-        StartupFailure::new(
-            Step::Generation,
-            "boot_count_unwritable",
-            format!("cannot write {}: {e}", path.display()),
-            "check that kernel/ is the kernel account's and has free space; \
-             `sudo andromeda rescue fix-perms`",
-        )
-    })?;
+    write(path, &next).map_err(|e| unwritable(path, &e))?;
     Ok(attempts)
 }
 
 /// The kernel's own crash loop enters safe mode, unless the marker holds
 /// it already: the start's safe-mode decision then rolls back to `good`
-/// when it may, or leaves the pending item (F07 §4.3).
+/// when it may, or leaves the pending item (F07 §4.3). `true` when it was
+/// entered now.
+///
+/// # Errors
+/// `boot_count_unwritable` when the marker cannot be written.
 async fn enter_safe_mode(
     paths: &Paths,
     current: GenerationId,
@@ -620,7 +733,7 @@ async fn enter_safe_mode(
     audit: &AuditLog,
     rollback: &dyn Rollback,
     now: DateTime<Utc>,
-) {
+) -> Result<bool, StartupFailure> {
     let safe_mode = SafeMode::load(
         paths.safe_mode_file(),
         Arc::new(audit.clone()) as Arc<dyn crate::supervisor::ServiceAudit>,
@@ -629,7 +742,7 @@ async fn enter_safe_mode(
         .marker()
         .is_some_and(|m| m.held().iter().any(|s| s == KERNEL_SERVICE))
     {
-        return;
+        return Ok(false);
     }
     let generations = GenerationStore::open(&paths.generations_dir())
         .ok()
@@ -643,7 +756,7 @@ async fn enter_safe_mode(
     // to; a person handles the good one failing.
     if generations.good.is_none_or(|good| good == current) {
         tracing::error!(%current, attempts, "generation {current} keeps failing to start, and there is no other good generation");
-        return;
+        return Ok(false);
     }
     tracing::warn!(%current, attempts, "generation {current} did not settle in {attempts} starts: safe mode");
     let failure = CriticalFailure {
@@ -653,9 +766,14 @@ async fn enter_safe_mode(
         last_exit: None,
         reason: format!("generation {current} did not settle in {attempts} starts"),
     };
-    if let Err(error) = safe_mode.mark(&failure, generations, rollback, now).await {
-        tracing::error!(%error, "the boot loop could not enter safe mode");
-    }
+    // A marker that cannot be written would leave health showing nothing
+    // and the decision below nothing to decide on (#345 re-review minor
+    // 5): the start is refused instead.
+    safe_mode
+        .mark(&failure, generations, rollback, now)
+        .await
+        .map_err(|e| unwritable(&paths.safe_mode_file(), &e))?;
+    Ok(true)
 }
 
 /// The kernel served [`SETTLED_AFTER`] without safe mode: the attempts
@@ -689,15 +807,72 @@ pub fn forgive(paths: &Paths, started_at: DateTime<Utc>) {
     }
 }
 
-/// After [`SETTLED_AFTER`] serving without safe mode, [`settled`]
-/// (started at step 12; steps 13 and 14 are not run yet).
-pub(crate) fn settle_later(paths: Paths, safe_mode: SafeMode) -> tokio::task::JoinHandle<()> {
+/// F07 §4.1's settling: `after` ([`SETTLED_AFTER`]) of serving without a critical
+/// service failing (none added to the safe-mode marker meanwhile; timed
+/// from step 12, the supervisor's step 13 runs right after it). Then the
+/// attempts clear and the kernel's own boot loop leaves the marker
+/// ([`KERNEL_SERVICE`]; the marker goes with it when it held nothing
+/// else), so a boot loop's safe mode ends once the kernel runs (#345
+/// re-review). Another critical service's failure keeps both.
+#[must_use]
+pub fn settle_later(
+    paths: Paths,
+    safe_mode: SafeMode,
+    after: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let held = |safe_mode: &SafeMode| {
+        safe_mode
+            .marker()
+            .map(|m| {
+                m.held()
+                    .into_iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let before = held(&safe_mode);
     tokio::spawn(async move {
-        tokio::time::sleep(SETTLED_AFTER).await;
-        if !safe_mode.health().active {
-            settled(&paths);
+        tokio::time::sleep(after).await;
+        if !held(&safe_mode).is_subset(&before) {
+            return;
+        }
+        settled(&paths);
+        match safe_mode.clear(KERNEL_SERVICE, false).await {
+            Ok(true) => tracing::info!("the kernel settled: its boot loop's safe mode is over"),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(%error, "the kernel settled, but its boot loop could not leave safe mode");
+            }
         }
     })
+}
+
+/// This start's settling while the kernel serves (F07 §4.1): started at
+/// step 12, ended by a graceful stop.
+pub struct Settling {
+    task: tokio::task::JoinHandle<()>,
+    paths: Paths,
+    started_at: DateTime<Utc>,
+}
+
+impl Settling {
+    #[must_use]
+    pub fn start(paths: Paths, safe_mode: SafeMode, started_at: DateTime<Utc>) -> Self {
+        Self {
+            task: settle_later(paths.clone(), safe_mode, SETTLED_AFTER),
+            paths,
+            started_at,
+        }
+    }
+
+    /// A graceful stop before the start settled is not the generation's
+    /// failure: this start's attempt is taken back.
+    pub fn stopped(self) {
+        if !self.task.is_finished() {
+            self.task.abort();
+            forgive(&self.paths, self.started_at);
+        }
+    }
 }
 
 /// Whether a refused start is the generation's to answer for: then its

@@ -17,7 +17,8 @@ use andromeda_daemon::safe_mode::{
     AtStart, Earlier, OnDisk, Outcome, Rollback, RollbackResult, load,
 };
 use andromeda_daemon::start_recovery::{
-    BootCount, ChangeOutcome, FALLBACK_AFTER, KERNEL_SERVICE, RecoveredChange, read, settled,
+    BootCount, ChangeOutcome, FALLBACK_AFTER, KERNEL_SERVICE, RecoveredChange, outcome_of, read,
+    settle_later, settled,
 };
 use andromeda_daemon::supervisor::BoxFut;
 use andromeda_harness::apply::{self, ApplyLayout, Groups, JOURNAL, Journal, NoPackages, Phase};
@@ -185,6 +186,19 @@ async fn an_unverified_activation_found_at_the_start_is_kept_and_recorded() {
     kernel.stop("test").await;
     assert_eq!((current(&paths), journals(&paths)), (g(2), 0));
     assert_eq!(store(&paths).meta(g(2)).unwrap().verify, None);
+    // The same, derived from the store whenever T08-7 asks.
+    assert_eq!(
+        outcome_of(&store(&paths), change).unwrap(),
+        ChangeOutcome::Activated {
+            generation: g(2),
+            previous: g(1),
+            verified: false
+        }
+    );
+    assert_eq!(
+        outcome_of(&store(&paths), ChangeId::new()).unwrap(),
+        ChangeOutcome::NotActivated
+    );
     let activated = records(&f, "generation.activated");
     let recovered = activated.last().unwrap();
     assert_eq!(recovered["change"], change.to_string());
@@ -249,6 +263,15 @@ async fn a_recorded_failure_is_rolled_back_but_never_a_rollback() {
     let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
     set_verify(&paths, 2, false);
     apply::acknowledge(&layout(&paths), &change).unwrap();
+    // Failed, not rolled back yet: still current, not verified.
+    assert_eq!(
+        outcome_of(&store(&paths), change).unwrap(),
+        ChangeOutcome::Activated {
+            generation: g(2),
+            previous: g(1),
+            verified: false
+        }
+    );
 
     let kernel = f.boot().await.unwrap();
     assert_eq!(
@@ -267,7 +290,14 @@ async fn a_recorded_failure_is_rolled_back_but_never_a_rollback() {
         rolled.last().unwrap()["data"]["reason"],
         "verification_failed"
     );
-    assert_eq!(rolled.last().unwrap()["data"]["packages_left"], json!([]));
+    // No journal: what its package step installed is unknown, not none.
+    assert_eq!(rolled.last().unwrap()["data"]["packages_left"], json!(null));
+    assert_eq!(
+        outcome_of(&store(&paths), change).unwrap(),
+        ChangeOutcome::RolledBack {
+            failures: vec!["policy.load".into()]
+        }
+    );
 
     // Generation 3 is the rollback; it failed its own verification. It
     // stays: undoing the way back would only go round.
@@ -539,7 +569,9 @@ async fn a_boot_loop_that_needs_a_person_stays_in_safe_mode() {
         .await;
     assert_eq!(again.calls.load(Ordering::SeqCst), 0);
     assert_eq!(records(&f, "safe_mode.entered").len(), 1, "entered once");
-    assert_eq!(count(&paths).attempts, FALLBACK_AFTER + 2);
+    // Safe mode carried the loop from the start that entered it: the count
+    // started again there.
+    assert_eq!(count(&paths).attempts, 1);
 }
 
 /// A boot loop of the good generation itself has nothing to fall back to:
@@ -624,4 +656,114 @@ async fn only_the_generations_own_refusals_count() {
             (2, attempts)
         );
     }
+}
+
+/// #345 re-review: a rollback's own journal (a person's `rollback_to` is a
+/// change record too) reports what its verification says, never assumes
+/// it passed.
+#[tokio::test]
+async fn an_interrupted_rollback_reports_its_own_verification() {
+    let f = fixture!();
+    let paths = started(&f).await;
+    generation_two(&paths);
+    let applied = apply::rollback(
+        &store(&paths),
+        &layout(&paths),
+        &apply::Rollback {
+            to: g(1),
+            proposer: "operator",
+            now: Utc::now(),
+        },
+        &NoPackages,
+    )
+    .unwrap();
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(
+        kernel.recovered_changes,
+        [RecoveredChange {
+            change: applied.change,
+            outcome: ChangeOutcome::Activated {
+                generation: g(3),
+                previous: g(2),
+                verified: false
+            }
+        }]
+    );
+    kernel.stop("test").await;
+    assert_eq!((current(&paths), journals(&paths)), (g(3), 0));
+}
+
+/// #345 re-review blocker: a boot loop's safe mode ends once the kernel
+/// settles (F07 §4.1: no critical service fails in the window): the count
+/// clears and `andromedad` leaves the marker, which goes when it held
+/// nothing else. A critical service failing in the window keeps both.
+/// Adversarial: settling only outside safe mode left it for good.
+#[tokio::test]
+async fn a_boot_loops_safe_mode_ends_once_the_kernel_settles() {
+    use andromeda_daemon::safe_mode::{Generations, NoRollback};
+    use andromeda_daemon::supervisor::CriticalFailure;
+    let f = fixture!();
+    let paths = started(&f).await;
+    generation_two(&paths);
+    set_count(&paths, 2, FALLBACK_AFTER);
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(marker(&paths).service, KERNEL_SERVICE);
+    // Safe mode carries the loop now: the count starts again.
+    assert_eq!(count(&paths).attempts, 0);
+    settle_later(
+        paths.clone(),
+        kernel.safe_mode.clone(),
+        std::time::Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(load(&paths.safe_mode_file()), OnDisk::Absent));
+    assert!(!kernel.safe_mode.health().active);
+    kernel.stop("test").await;
+
+    // Again, and this time `lisa` fails within the window.
+    set_count(&paths, 2, FALLBACK_AFTER);
+    let kernel = f.boot().await.unwrap();
+    let window = settle_later(
+        paths.clone(),
+        kernel.safe_mode.clone(),
+        std::time::Duration::from_millis(300),
+    );
+    kernel
+        .safe_mode
+        .mark(
+            &CriticalFailure {
+                service: "lisa".into(),
+                restarts: 5,
+                window_seconds: 300,
+                last_exit: None,
+                reason: "exit 1".into(),
+            },
+            Generations::read(&store(&paths)).unwrap(),
+            &NoRollback,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    window.await.unwrap();
+    let held = marker(&paths).held();
+    assert!(held.contains(&KERNEL_SERVICE.to_owned()) && held.contains(&"lisa".to_owned()));
+    kernel.stop("test").await;
+}
+
+/// #345 re-review blocker: a person clearing a boot loop's safe mode
+/// (`rescue clear-safe-mode` deletes the marker) does not see it entered
+/// again at the next start.
+#[tokio::test]
+async fn clearing_a_boot_loops_safe_mode_does_not_re_enter_it() {
+    let f = fixture!();
+    let paths = started(&f).await;
+    generation_two(&paths);
+    set_count(&paths, 2, FALLBACK_AFTER);
+    f.boot().await.unwrap().stop("test").await;
+    assert_eq!(marker(&paths).service, KERNEL_SERVICE);
+    fs::remove_file(paths.safe_mode_file()).unwrap();
+    f.boot().await.unwrap().stop("test").await;
+    assert!(matches!(load(&paths.safe_mode_file()), OnDisk::Absent));
+    assert_eq!(count(&paths).attempts, 1);
 }
