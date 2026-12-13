@@ -11,7 +11,7 @@ use andromeda_core::{ChangeId, GenerationId, Principal, SessionId, SessionOrigin
 use andromeda_daemon::boot::Booted;
 use andromeda_daemon::change_routes::KernelJudge;
 use andromeda_daemon::changes::{
-    Activated, Applier, ApplyFailure, ApprovedChange, ChangeJudge as _, Effect,
+    Activated, Applier, ApplyFailure, ApprovedChange, ChangeJudge as _, ChangeState, Effect,
 };
 use andromeda_harness::change::{ChangeRequest, Submitter, propose};
 use andromeda_runtime::sessions::PortFuture;
@@ -112,6 +112,7 @@ impl Kernel {
 
 async fn kernel() -> Option<Kernel> {
     let f = Fixture::new()?;
+    pin_posture(&f);
     let kernel = f.boot().await.unwrap();
     let router = kernel.control_router();
     Some(Kernel {
@@ -119,6 +120,18 @@ async fn kernel() -> Option<Kernel> {
         booted: kernel,
         router,
     })
+}
+
+/// The posture the kernel decides with, the same on every host (#347
+/// re-review): its kind picks the session template, whose mode is in the
+/// decisions (`mode_ask_mutating`). Left to the host, a Linux runner or a
+/// container is `disposable` (template mode `auto`) and a Mac `personal`
+/// (`ask_mutating`). The override can only tighten, so `personal`
+/// everywhere; without a helper the principals are `degraded` everywhere.
+fn pin_posture(f: &Fixture) {
+    let mut config = std::fs::read_to_string(&f.config).unwrap();
+    config.push_str("[posture]\nforce_kind = \"personal\"\n");
+    std::fs::write(&f.config, config).unwrap();
 }
 
 macro_rules! kernel {
@@ -899,4 +912,236 @@ async fn the_wire_shapes_are_golden() {
     let (_, preview) = call(&k.router, k.operator(), "POST", &path, "").await;
     golden("change_preview.json", &normalized(preview, &names));
     k.booted.stop("test").await;
+}
+
+/// #347 re-review: a submit whose request is dropped while its content is
+/// being staged (the client went away, the connection idled out) runs to
+/// the end in its own task: the change is recorded, so what it staged is
+/// counted, and the staging lock is released only then.
+#[tokio::test]
+async fn a_dropped_submit_still_records_what_it_staged() {
+    let k = kernel!();
+    // About 5.7 MB in three files: staging takes long enough to be cut.
+    let filler = |n: u32| format!("{n} {}\n", "x".repeat(1_900_000));
+    let body = json!({
+        "base_generation": k.generation(),
+        "title": "dropped mid-stage",
+        "rationale": "asked for",
+        "operations": (0..3)
+            .map(|n| put(&format!("ui/panel/part{n}.txt"), &filler(n)))
+            .collect::<Vec<_>>(),
+    })
+    .to_string();
+    let before = objects(&k);
+    let (router, uid) = (k.router.clone(), k.operator());
+    let request =
+        tokio::spawn(async move { call(&router, uid, "POST", "/v2/changes", &body).await });
+    for _ in 0..2000 {
+        if objects(&k) > before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert!(objects(&k) > before, "staging began");
+    request.abort();
+    assert!(
+        request.await.is_err_and(|e| e.is_cancelled()),
+        "dropped before it answered"
+    );
+    let recorded = || {
+        k.booted
+            .changes
+            .service
+            .list(None)
+            .into_iter()
+            .any(|r| r.proposal.title == "dropped mid-stage")
+    };
+    for _ in 0..500 {
+        if recorded() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(recorded(), "what it staged is recorded, and counted");
+    k.booted.stop("test").await;
+}
+
+/// An apply a crash cut short (#345's seam). With `activate`, T08-8's
+/// apply makes the change's generation current; its journal is then
+/// acknowledged (`acknowledged`, as step 8 of a start before a later crash
+/// would have) or left, at `phase`. Either way the applier then reports
+/// `verification_unrecovered` without the generation, which the service
+/// refuses: the record stays `applying`, as after a crash.
+struct CutShort {
+    paths: andromeda_core::Paths,
+    activate: bool,
+    acknowledged: bool,
+    phase: Option<andromeda_harness::apply::Phase>,
+}
+
+impl Applier for CutShort {
+    fn apply<'a>(
+        &'a self,
+        change: &'a ApprovedChange,
+        now: chrono::DateTime<Utc>,
+    ) -> PortFuture<'a, Result<Activated, ApplyFailure>> {
+        use andromeda_harness::apply::{self, ApplyLayout, Groups, JOURNAL, Journal, NoPackages};
+        use std::os::unix::fs::MetadataExt as _;
+        Box::pin(async move {
+            if self.activate {
+                let paths = &self.paths;
+                let store =
+                    andromeda_harness::store::GenerationStore::open(&paths.generations_dir())
+                        .unwrap();
+                let gid = |p: &std::path::Path| std::fs::metadata(p).unwrap().gid();
+                let layout = ApplyLayout::of(
+                    paths,
+                    Groups {
+                        kernel: gid(&paths.kernel_dir()),
+                        harness: gid(&paths.lisa_home()),
+                    },
+                );
+                let id = change.change();
+                apply::apply(
+                    &store,
+                    &layout,
+                    &apply::Request {
+                        change: &id,
+                        proposal: change.proposal(),
+                        expected_digest: change.digest(),
+                        tainted: change.tainted(),
+                        now,
+                    },
+                    &NoPackages,
+                )
+                .unwrap();
+                if self.acknowledged {
+                    apply::acknowledge(&layout, &id).unwrap();
+                } else if let Some(phase) = self.phase {
+                    // Cut short before the switch: the journal says so, and
+                    // the previous generation is still the one in force.
+                    let path = paths.changes_dir().join(id.to_string()).join(JOURNAL);
+                    let mut journal: Journal =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    journal.phase = phase;
+                    std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+                    let lock = store.lock().unwrap();
+                    let previous = change.proposal().base_generation;
+                    store.set_current(&lock, previous).unwrap();
+                    andromeda_harness::view::switch_to(
+                        &store,
+                        &lock,
+                        &andromeda_harness::view::Layout::of(paths),
+                        previous,
+                    )
+                    .unwrap();
+                }
+            }
+            Err(ApplyFailure {
+                code: andromeda_daemon::changes::VERIFICATION_UNRECOVERED.into(),
+                message: "cut short".into(),
+                activated: None,
+            })
+        })
+    }
+}
+
+/// An operator's change left `applying` by `cut`, the kernel stopped, and
+/// the next start: what that start made of the change.
+async fn cut_short(
+    activate: bool,
+    acknowledged: bool,
+    phase: Option<andromeda_harness::apply::Phase>,
+) -> Option<(
+    andromeda_daemon::changes::ChangeRecord,
+    Vec<andromeda_daemon::start_recovery::RecoveredChange>,
+)> {
+    let k = kernel().await?;
+    let paths = k.booted.paths.clone();
+    // `andromeda-init` makes `LISA_HOME` (T11 P2); the fixture does not.
+    std::fs::create_dir_all(paths.lisa_home()).unwrap();
+    let (_, body) = k
+        .submit(k.operator(), &k.body(None, &[put(SCHEDULE, BEAT)]))
+        .await;
+    assert_eq!(body["change"]["state"], "approved", "{body}");
+    let id: ChangeId = body["change"]["id"].as_str().unwrap().parse().unwrap();
+    k.booted.applier.set(std::sync::Arc::new(CutShort {
+        paths,
+        activate,
+        acknowledged,
+        phase,
+    }));
+    let apply = json!({"expected_digest": body["change"]["digest"]}).to_string();
+    let (status, answer) = call(
+        &k.router,
+        k.operator(),
+        "POST",
+        &format!("/v2/changes/{id}/apply"),
+        &apply,
+    )
+    .await;
+    assert_eq!(status, 500, "{answer}");
+    assert_eq!(
+        k.booted.changes.service.get(id).unwrap().state,
+        ChangeState::Applying
+    );
+    let Kernel { f, booted, .. } = k;
+    booted.stop("test").await;
+    let again = f.boot().await.unwrap();
+    let rec = again.changes.service.get(id).unwrap();
+    let recovered = again.recovered_changes.clone();
+    again.stop("test").await;
+    Some((rec, recovered))
+}
+
+/// #345's seam: a change whose generation a crash left current, its
+/// journal already acknowledged (step 8 of an earlier start), is settled
+/// from the store at the next start: `applied`, unverified.
+#[tokio::test]
+async fn a_change_a_crash_left_applying_is_applied_at_the_next_start() {
+    let Some((rec, recovered)) = cut_short(true, true, None).await else {
+        return;
+    };
+    assert_eq!(recovered, [], "no journal: the store says it");
+    assert_eq!(rec.state, ChangeState::Applied);
+    let result = rec.result.unwrap();
+    assert_eq!(
+        (
+            &result["generation"],
+            &result["previous"],
+            &result["verified"]
+        ),
+        (&json!(2), &json!(1), &json!(false))
+    );
+}
+
+/// #345's seam: a change the store names no generation for is not known
+/// to be anything, so it stays `applying` (never back to `approved`: it
+/// could have been activated and would be applied twice, ADR 0007).
+#[tokio::test]
+async fn a_change_the_store_names_nothing_for_stays_applying() {
+    let Some((rec, recovered)) = cut_short(false, false, None).await else {
+        return;
+    };
+    assert_eq!(recovered, []);
+    assert_eq!(rec.state, ChangeState::Applying);
+}
+
+/// #345's seam: step 8's own outcome for a journal cut short before the
+/// switch (undone): the change is `approved` again, for the retry.
+#[tokio::test]
+async fn a_change_cut_short_before_the_switch_is_not_activated() {
+    let Some((rec, recovered)) =
+        cut_short(true, false, Some(andromeda_harness::apply::Phase::Written)).await
+    else {
+        return;
+    };
+    assert_eq!(
+        recovered,
+        [andromeda_daemon::start_recovery::RecoveredChange {
+            change: rec.id,
+            outcome: andromeda_daemon::start_recovery::ChangeOutcome::NotActivated,
+        }]
+    );
+    assert_eq!(rec.state, ChangeState::Approved);
 }

@@ -65,6 +65,7 @@ use crate::changes::{
 use crate::endpoints::error;
 use crate::kernel::BootContext;
 use crate::listen::Caller as Peer;
+use crate::start_recovery::ChangeOutcome;
 use andromeda_runtime::sessions::PortFuture;
 
 /// How often [`maintain`] follows the broker.
@@ -746,10 +747,22 @@ pub async fn submit(
         Ok(Caller::Operator) => Submitter::Operator,
         Err(refused) => return refused,
     };
-    // Before T08-5 stages anything (T08 §4.14): no room, nothing written.
-    // Held until the change is recorded, so what `admit` let in is counted
-    // before the next is asked.
-    let _staging = s.staging.lock().await;
+    // From admit to record in a task of its own, holding the staging lock
+    // (#347 re-review): a request dropped mid-way (the client went away,
+    // the connection idled out) leaves the staging to finish, the change
+    // to be recorded and counted, and the lock to be released only then.
+    let task = tokio::spawn(async move {
+        let _staging = Arc::clone(&s.staging).lock_owned().await;
+        staged(&s, request, submitter).await
+    });
+    task.await.unwrap_or_else(|e| blocking_failed(&e))
+}
+
+/// [`submit`] from `admit` on, under the staging lock: before T08-5 stages
+/// anything, `admit` (T08 §4.14: no room, nothing written); the lock is
+/// held until the change is recorded, so what `admit` let in is counted
+/// before the next is asked.
+async fn staged(s: &ChangesState, request: ChangeRequest, submitter: Submitter) -> Response {
     if let Err(e) = s.service.admit(submitter, Utc::now()) {
         return change_error(&e);
     }
@@ -791,7 +804,7 @@ pub async fn submit(
         .service
         .submit(proposal, &validation, &preview, Utc::now())
         .await;
-    synced(&s).await;
+    synced(s).await;
     match recorded {
         Ok(rec) => (
             StatusCode::CREATED,
@@ -983,6 +996,44 @@ pub async fn settle_recovered(
             Err(e) => {
                 tracing::error!(%change, error = %e, "a change a crash left being applied could not be settled");
             }
+        }
+    }
+}
+
+/// #345's per-change outcome as [`ChangeService::recovered`] takes it, one
+/// arm per variant: `Unknown` (the store names no generation for it) is
+/// not evidence of anything, and is dropped.
+pub(crate) fn recovered_of(outcome: &ChangeOutcome) -> Option<Recovered> {
+    match outcome {
+        ChangeOutcome::Activated {
+            generation,
+            previous,
+            verified,
+        } => Some(Recovered::Activated {
+            generation: *generation,
+            previous: *previous,
+            verified: *verified,
+        }),
+        ChangeOutcome::RolledBack { failures } => Some(Recovered::RolledBack {
+            failures: failures.clone(),
+        }),
+        ChangeOutcome::NotActivated => Some(Recovered::NotActivated),
+        ChangeOutcome::Unknown => None,
+    }
+}
+
+/// What the generation store says of a change still being applied, for
+/// [`settle_stuck`]. Not knowing is never `NotActivated` (ADR 0007): a
+/// change activated but not recorded would go back to `approved` and
+/// could be applied twice. A store that cannot be read is logged, and the
+/// change stays for the next start.
+pub(crate) fn stuck_outcome(store: &GenerationStore, change: ChangeId) -> Option<Recovered> {
+    match crate::start_recovery::outcome_of(store, change) {
+        Ok(ChangeOutcome::Unknown) => None,
+        Ok(outcome) => recovered_of(&outcome),
+        Err(e) => {
+            tracing::warn!(%change, error = %e, "the store cannot say what became of a change being applied; it stays");
+            None
         }
     }
 }

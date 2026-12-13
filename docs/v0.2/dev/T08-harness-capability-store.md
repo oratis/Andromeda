@@ -512,7 +512,11 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   - **启动时收尾**（`ChangeService::recovered(change, Recovered, now)`，接缝给 #345 的第 8 步恢复）：`Recovered` 的变体与字段就是 #345 的 `ChangeOutcome`：
     `Activated { generation, previous, verified }` 转 `applied`（未验证时 `result.verified: false`），由 kernel 写 `change.applied`、用掉事项、按激活取代旧基础上的待定变更；
     `RolledBack { failures }` 转 `rolled_back`，事项算用过；`NotActivated` 退回 `approved`，事项不用。服务不认识的变更 ID（回滚与收编漂移的日志也会列出）、不在 `applying`/`verifying` 的变更跳过（debug 日志）。
-    守护进程在 `ChangeService::open` 之后、第一次 `sync` 之前把第 8 步给出的列表交给它（`ChangesStart.recovered`，本分支上为空；#345 与本 PR 后合入的一方把它换成 `Booted.recovered_changes` 映射过来）。
+    守护进程在 `ChangeService::open` 之后、第一次 `sync` 之前先交给它第 8 步给出的列表（`Booted.recovered_changes` 逐个变体映射，`Unknown` 丢掉，`change_routes::recovered_of`），
+    再对仍在 `applying`/`verifying` 的每个变更问代际库（#345 的 `start_recovery::outcome_of`，`change_routes::stuck_outcome`，代际库在这之前打开）：第 8 步已确认日志之后的崩溃也查得到。
+    代际库没指向任何代际（`Unknown`）或读不了（记日志）时变更留着、等下次启动，**绝不**当作 `NotActivated`：一个已激活而没记下的变更回到 `approved` 会被应用两次（ADR 0007）。
+    测试：`tests/change_routes.rs` 的 `a_change_a_crash_left_applying_is_applied_at_the_next_start`（日志已确认，从代际库得出 `applied`、未验证）、
+    `a_change_the_store_names_nothing_for_stays_applying`、`a_change_cut_short_before_the_switch_is_not_activated`（第 8 步撤销切换之前的日志，变更回到 `approved`）。
   - **还没接的**：`live_objects` 交给 T08-15 的 `prune`（`prune` 在生产中还没有调用方，见 §4.14 的缺口）。
   被拒的变更没有冷却期，LISA 可以立即重新提交（评审 #269 的 NOTE 指出这与 F04 §3.4 的防审批疲劳措施有张力，需要 owner 决定）。
 
@@ -1003,7 +1007,7 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 | 绕过管线直接改文件 | 受保护路径对 `lisa` 只读；漂移扫描兜底 |
 | 移除策略门插件 | `plugins/andromeda/**` 属于 Ring 0 |
 | 用回滚把收紧过的规则放宽 | harness 的回滚请求走归类，放宽照样要确认 |
-| 用大量提案耗尽磁盘 | 待定数量与大小上限；终态暂存内容定期清理。**现状（T08-7 第二部分 a）**：暂存之前先查待定数（64）与“结束而未生效的变更保留着的内容”（256 MiB，`MAX_REFUSED_BYTES`），超过即 429、不写对象；<br>**缺口**：记录 7 天后由 `retain` 删去，但它们暂存的对象要等 T08-15 的 `prune`，而 `prune` 在生产中还没有调用方，所以上限只管住 7 天之内，更长时间仍会累积<br>同一时刻只有一个提交从 `admit` 走到记录（`staging` 锁，#347 复审）：在 63 个待定时同时到来的一批提交只暂存被放进来的那一个，其余在暂存之前就被拒，不会写了内容又因队列已满而没有记录。<br>**已知限制**：harness 的会话（含被注入的会话）用被拒的提案填满 256 MiB 后，LISA 自己的提案也被拒，至多 7 天（被拒的内容保留期），operator 没有清除它的命令；operator 自己的提交不受这条限制。待 `prune` 有调用方、或 `rescue` 加清除命令时解决。 |
+| 用大量提案耗尽磁盘 | 待定数量与大小上限；终态暂存内容定期清理。**现状（T08-7 第二部分 a）**：暂存之前先查待定数（64）与“结束而未生效的变更保留着的内容”（256 MiB，`MAX_REFUSED_BYTES`），超过即 429、不写对象；<br>**缺口**：记录 7 天后由 `retain` 删去，但它们暂存的对象要等 T08-15 的 `prune`，而 `prune` 在生产中还没有调用方，所以上限只管住 7 天之内，更长时间仍会累积<br>同一时刻只有一个提交从 `admit` 走到记录（`staging` 锁，#347 复审），而且这一段在自己的任务里运行、由它持锁：请求中途被丢掉（客户端断开、连接空闲超时）时暂存照样做完、变更照样记下并计数，锁在那之后才放开（`a_dropped_submit_still_records_what_it_staged`）；在 63 个待定时同时到来的一批提交只暂存被放进来的那一个，其余在暂存之前就被拒，不会写了内容又因队列已满而没有记录。<br>**已知限制**：harness 的会话（含被注入的会话）用被拒的提案填满 256 MiB 后，LISA 自己的提案也被拒，至多 7 天（被拒的内容保留期），operator 没有清除它的命令；operator 自己的提交不受这条限制。待 `prune` 有调用方、或 `rescue` 加清除命令时解决。 |
 
 ### 4.15 平台差异
 

@@ -454,10 +454,13 @@ async fn boot_locked(
             pricing: models.providers().pricing().enabled,
             applier: &applier,
             // Step 8's per-change outcomes (#345): what a crash left in
-            // `applying` settled. Empty here; whichever of #345 and #347
-            // merges second makes it `recovered_changes` (#345's
-            // `Booted.recovered_changes`) mapped to `changes::Recovered`.
-            recovered: Vec::new(),
+            // `applying` settled; `Unknown` is dropped.
+            recovered: recovered_changes
+                .iter()
+                .filter_map(|r| {
+                    crate::change_routes::recovered_of(&r.outcome).map(|o| (r.change, o))
+                })
+                .collect(),
         }
         .open(now)
         .await,
@@ -785,16 +788,21 @@ impl ChangesStart<'_> {
             Arc::new(self.applier.clone()),
         )
         .map_err(fail)?;
+        let store = GenerationStore::open(&self.paths.generations_dir())
+            .map_err(|e| fail(e.to_string()))?;
         crate::change_routes::settle_recovered(&service, self.recovered, now).await;
-        // What the store says of every change still being applied (#345's
-        // `start_recovery::outcome_of`, mapped to `Recovered`, goes here
-        // when #345 and this meet; until then nothing is known).
-        crate::change_routes::settle_stuck(&service, |_| None, now).await;
+        // Then what the store says of every change still being applied
+        // (#345's `start_recovery::outcome_of`): it still knows after a
+        // crash that came once step 8 had acknowledged the journals.
+        crate::change_routes::settle_stuck(
+            &service,
+            |id| crate::change_routes::stuck_outcome(&store, id),
+            now,
+        )
+        .await;
         if let Err(e) = service.sync(now).await {
             tracing::warn!(error = %e, "changes could not follow the approval broker at start");
         }
-        let store = GenerationStore::open(&self.paths.generations_dir())
-            .map_err(|e| fail(e.to_string()))?;
         let checks =
             KernelChecks::of(self.paths, Arc::clone(self.secrets), self.pricing).map_err(fail)?;
         Ok(ChangesState {
