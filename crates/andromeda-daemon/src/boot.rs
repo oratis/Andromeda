@@ -362,6 +362,11 @@ async fn boot_locked(
             secrets: &secrets,
             pricing: models.providers().pricing().enabled,
             applier: &applier,
+            // Step 8's per-change outcomes (#345): what a crash left in
+            // `applying` settled. Empty here; whichever of #345 and #347
+            // merges second makes it `recovered_changes` (#345's
+            // `Booted.recovered_changes`) mapped to `changes::Recovered`.
+            recovered: Vec::new(),
         }
         .open(now)
         .await,
@@ -619,6 +624,16 @@ impl SessionsStart<'_> {
     }
 }
 
+/// The changes' upkeep at shutdown: a panic, which stopped the changes
+/// from following the broker, is logged, never swallowed (#347 review).
+async fn upkeep_joined(upkeep: tokio::task::JoinHandle<()>) {
+    if let Err(err) = upkeep.await
+        && err.is_panic()
+    {
+        tracing::error!("the changes' upkeep panicked; changes did not follow the broker");
+    }
+}
+
 /// What the change service is made of (T08-7 part 2a): `kernel/changes`,
 /// the approval broker, the audit log, T02 through the session service and
 /// the kernel context, the kernel's applier slot; and T08-6's checks.
@@ -631,14 +646,17 @@ struct ChangesStart<'a> {
     secrets: &'a Arc<andromeda_gateway::SecretStore>,
     pricing: bool,
     applier: &'a crate::change_routes::ApplierSlot,
+    /// Step 8's per-change outcomes (#345), settled before the first sync.
+    recovered: Vec<(andromeda_core::ChangeId, crate::changes::Recovered)>,
 }
 
 impl ChangesStart<'_> {
     /// Open the records (one that cannot be read refuses the start: a
-    /// change must not disappear), then follow the broker once, which
-    /// also rejects what an interrupted submit left.
+    /// change must not disappear), settle what step 8's recovery found for
+    /// changes a crash left being applied, then follow the broker once,
+    /// which also rejects what an interrupted submit left.
     async fn open(
-        &self,
+        self,
         now: DateTime<Utc>,
     ) -> Result<crate::change_routes::ChangesState, StartupFailure> {
         use andromeda_harness::store::GenerationStore;
@@ -666,6 +684,7 @@ impl ChangesStart<'_> {
             Arc::new(self.applier.clone()),
         )
         .map_err(fail)?;
+        crate::change_routes::settle_recovered(&service, self.recovered, now).await;
         if let Err(e) = service.sync(now).await {
             tracing::warn!(error = %e, "changes could not follow the approval broker at start");
         }
@@ -1715,17 +1734,7 @@ impl Booted {
                 },
             ))
         };
-        // T08-7: the changes follow the broker and are retained while the
-        // kernel serves.
-        let upkeep = {
-            let mut rx = rx.clone();
-            tokio::spawn(crate::change_routes::maintain(
-                self.changes.service.clone(),
-                async move {
-                    let _ = rx.wait_for(|s| *s).await;
-                },
-            ))
-        };
+        let upkeep = self.change_upkeep(&rx);
         shutdown.await;
         tracing::info!("shutting down");
         let _ = tx.send(true);
@@ -1737,11 +1746,7 @@ impl Booted {
             tracing::error!("the posture task panicked; the posture was not kept current");
         }
         // The same for the changes' upkeep (#347 review).
-        if let Err(err) = upkeep.await
-            && err.is_panic()
-        {
-            tracing::error!("the changes' upkeep panicked; changes did not follow the broker");
-        }
+        upkeep_joined(upkeep).await;
         if tokio::time::timeout(SHUTDOWN_GRACE, async {
             while servers.join_next().await.is_some() {}
         })
@@ -1763,6 +1768,21 @@ impl Booted {
         }
         stop(&self.writer, &self.audit, "signal", None).await;
         Ok(())
+    }
+
+    /// T08-7: the changes follow the broker and are retained while the
+    /// kernel serves, until `stop` turns true.
+    fn change_upkeep(
+        &self,
+        stop: &tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut stop = stop.clone();
+        tokio::spawn(crate::change_routes::maintain(
+            self.changes.service.clone(),
+            async move {
+                let _ = stop.wait_for(|s| *s).await;
+            },
+        ))
     }
 
     /// Startup step 13 (T04-6 part 2): the supervisor over `lisa` and the

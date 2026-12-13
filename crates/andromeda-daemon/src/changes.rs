@@ -57,6 +57,13 @@ pub const RECORD: &str = "change.json";
 /// At most this many changes wait for a person or an apply (T08 §4.12).
 pub const MAX_PENDING: usize = 64;
 
+/// The content of finished changes that did not take effect (`rejected`,
+/// `withdrawn`, `superseded`, `rolled_back`) kept at most: past it a new
+/// change is refused (429) before its content is staged (T08 §4.14: a
+/// harness looping on refused proposals cannot fill the volume within the
+/// keep).
+pub const MAX_REFUSED_BYTES: u64 = 256 << 20;
+
 /// Finished changes, and the content they staged, are kept this long
 /// (T08 §4.6).
 pub const KEEP_FINISHED: TimeDelta = TimeDelta::days(7);
@@ -182,6 +189,21 @@ pub struct ChangeRecord {
     /// In a final state: the generation made, or why not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
+    /// What the change restarts when activated (T08-12's preview at
+    /// submit), so a read need not preview it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restarts: Option<Vec<String>>,
+}
+
+/// The bytes a proposal staged in `objects/`.
+fn staged_bytes(p: &Proposal) -> u64 {
+    p.operations
+        .iter()
+        .map(|op| match op {
+            Operation::Put { size, .. } => *size,
+            Operation::Delete { .. } => 0,
+        })
+        .sum()
 }
 
 impl ChangeRecord {
@@ -350,6 +372,25 @@ pub const VERIFICATION_UNRECOVERED: &str = "verification_unrecovered";
 /// apply answers 503 and the change stays `approved`, untouched.
 pub const APPLY_NOT_WIRED: &str = "apply_not_wired";
 
+/// What step 8's recovery (#345) found for a change a crash left being
+/// applied ([`ChangeService::recovered`]). The variants and fields are
+/// #345's `ChangeOutcome`, so mapping it is one `match`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recovered {
+    /// The switch happened: the generation is current, verified or not.
+    Activated {
+        generation: GenerationId,
+        previous: GenerationId,
+        verified: bool,
+    },
+    /// Its verification failed and is recorded (with or without a
+    /// journal): rolled back.
+    RolledBack { failures: Vec<String> },
+    /// Never switched, and undone (a package run whose journal stays until
+    /// the executor undoes it included).
+    NotActivated,
+}
+
 /// T08-8's `apply`, under the store lock. Part 2's implementation takes
 /// everything from the [`ApprovedChange`], and records
 /// `generation.activated` (with its approval) before `acknowledge`.
@@ -377,6 +418,12 @@ pub enum ChangeError {
     NotFound(ChangeId),
     #[error("more than {MAX_PENDING} changes are waiting")]
     TooManyPending,
+    /// The content kept of changes that did not take effect is at the cap
+    /// ([`MAX_REFUSED_BYTES`]).
+    #[error(
+        "{0} bytes of changes that did not take effect are kept (at most {1}): no new change until they are retained away"
+    )]
+    TooMuchRefused(u64, u64),
     #[error("the change is {0}, not approved")]
     ApprovalRequired(&'static str),
     #[error("the change is {0}")]
@@ -401,7 +448,7 @@ impl ChangeError {
     pub fn wire(&self) -> (u16, &str) {
         match self {
             Self::NotFound(_) => (404, "not_found"),
-            Self::TooManyPending => (429, "limit_exceeded"),
+            Self::TooManyPending | Self::TooMuchRefused(..) => (429, "limit_exceeded"),
             Self::ApprovalRequired(_) => (422, "approval_required"),
             Self::Finished(_) => (409, "revision_conflict"),
             Self::DigestMismatch => (409, "approval_digest_mismatch"),
@@ -605,6 +652,8 @@ pub struct ChangeService {
     audit: Arc<dyn ApprovalAudit>,
     judge: Arc<dyn ChangeJudge>,
     applier: Arc<dyn Applier>,
+    /// [`MAX_REFUSED_BYTES`], or a test's.
+    refused_cap: u64,
 }
 
 impl std::fmt::Debug for ChangeService {
@@ -656,7 +705,39 @@ impl ChangeService {
             audit,
             judge,
             applier,
+            refused_cap: MAX_REFUSED_BYTES,
         })
+    }
+
+    /// The cap of [`ChangeService::admit`] in place of
+    /// [`MAX_REFUSED_BYTES`] (tests).
+    #[must_use]
+    pub fn with_refused_cap(mut self, bytes: u64) -> Self {
+        self.refused_cap = bytes;
+        self
+    }
+
+    /// Whether a new change may be staged now, asked before T08-5 writes
+    /// its content (T08 §4.12, §4.14): fewer than [`MAX_PENDING`] waiting,
+    /// and the content kept of finished changes that did not take effect
+    /// under the cap.
+    ///
+    /// # Errors
+    /// [`ChangeError::TooManyPending`], [`ChangeError::TooMuchRefused`].
+    pub fn admit(&self, now: DateTime<Utc>) -> Result<(), ChangeError> {
+        let records = self.book.records();
+        if records.values().filter(|r| r.state.pending()).count() >= MAX_PENDING {
+            return Err(ChangeError::TooManyPending);
+        }
+        let refused: u64 = records
+            .values()
+            .filter(|r| r.state.terminal() && r.state != ChangeState::Applied && r.live_at(now))
+            .map(|r| staged_bytes(&r.proposal))
+            .sum();
+        if refused >= self.refused_cap {
+            return Err(ChangeError::TooMuchRefused(refused, self.refused_cap));
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -779,6 +860,7 @@ impl ChangeService {
             updated_at: now,
             finished_at: None,
             result: None,
+            restarts: Some(preview.effects.restarts.clone()),
         };
         self.audit
             .record(proposed_entry(&rec, validation))
@@ -1093,6 +1175,15 @@ impl ChangeService {
         let approved = {
             let _w = self.writes.lock().await;
             let rec = self.get(id).ok_or(ChangeError::NotFound(id))?;
+            // As for withdraw (#347 review NOTE): the harness applies only
+            // what it proposed, in the session that proposed it; another
+            // session would use that session's approval in its own name.
+            if let Caller::Harness(session) = by
+                && (rec.proposal.proposer != Submitter::Harness
+                    || rec.proposal.session != Some(session))
+            {
+                return Err(ChangeError::Forbidden);
+            }
             match rec.state {
                 ChangeState::Approved => {}
                 s if s.terminal() => return Err(ChangeError::Finished(s.as_str())),
@@ -1150,16 +1241,114 @@ impl ChangeService {
         // in memory is the one to advance.
         let rec = self.get(id).ok_or(ChangeError::NotFound(id))?;
         match outcome {
-            Ok(done) => Ok(self.activated(rec, &approved, Some(&done), None, now).await),
+            Ok(done) => Ok(self
+                .activated(rec, Some(approved.by), approved.approval, &done, None, now)
+                .await),
             // Current, but not verified: applied all the same, and said so.
+            Err(ApplyFailure {
+                code,
+                message,
+                activated: Some(done),
+            }) if code == VERIFICATION_UNRECOVERED => Ok(self
+                .activated(
+                    rec,
+                    Some(approved.by),
+                    approved.approval,
+                    &done,
+                    Some((code, message)),
+                    now,
+                )
+                .await),
+            // Unverified without the generation it made current: refused
+            // (#347 review NOTE, ADR 0007: an `applied` record without its
+            // generation would say less than is known). The change stays
+            // `applying`, for step 8's recovery to settle (`recovered`).
             Err(failure) if failure.code == VERIFICATION_UNRECOVERED => {
-                let done = failure.activated.clone();
-                Ok(self
-                    .activated(rec, &approved, done.as_ref(), Some(&failure), now)
-                    .await)
+                tracing::error!(change = %id, "an unverified activation names no generation: the change stays applying");
+                Err(ChangeError::Internal(format!(
+                    "{VERIFICATION_UNRECOVERED} without the generation it made current: {}",
+                    failure.message
+                )))
             }
             Err(failure) => Err(self.failed(rec, failure, now).await),
         }
+    }
+
+    /// Settle a record a crash left in `applying` (T08 §4.8; step 8's
+    /// recovery, #345), from what recovery found. A change the service has
+    /// no record of (a rollback's or a drift adoption's journal is listed
+    /// too) and one that is not in `applying` or `verifying` are skipped
+    /// (logged at debug): `Ok(None)`.
+    /// - [`Recovered::Activated`]: as an activation, `applied` (marked
+    ///   `verified: false` when not verified), `change.applied` (by the
+    ///   kernel), its approval used, older changes superseded;
+    /// - [`Recovered::RolledBack`]: `rolled_back` with the failures, its
+    ///   approval used;
+    /// - [`Recovered::NotActivated`]: back to `approved`, its item unused.
+    ///
+    /// # Errors
+    /// A record could not be stored or audited.
+    pub async fn recovered(
+        &self,
+        change: ChangeId,
+        outcome: Recovered,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ChangeRecord>, ChangeError> {
+        let _w = self.writes.lock().await;
+        let Some(rec) = self.get(change) else {
+            tracing::debug!(%change, "recovered: not a change of ours (a rollback or an adoption)");
+            return Ok(None);
+        };
+        if !matches!(rec.state, ChangeState::Applying | ChangeState::Verifying) {
+            tracing::debug!(%change, state = rec.state.as_str(), "recovered: not being applied");
+            return Ok(None);
+        }
+        let approval = rec.decision.as_ref().and_then(|d| d.approval);
+        Ok(Some(match outcome {
+            Recovered::Activated {
+                generation,
+                previous,
+                verified,
+            } => {
+                let unverified = (!verified).then(|| {
+                    (
+                        "recovered_unverified".to_owned(),
+                        "the activation was recovered at start without a verification result"
+                            .to_owned(),
+                    )
+                });
+                self.activated(
+                    rec,
+                    None,
+                    approval,
+                    &Activated {
+                        generation,
+                        previous,
+                    },
+                    unverified,
+                    now,
+                )
+                .await
+            }
+            Recovered::RolledBack { failures } => {
+                let mut rec = rec;
+                rec.result = Some(json!({"code": VERIFICATION_FAILED, "failures": failures}));
+                let rec = self.end(rec, ChangeState::RolledBack, None, now).await?;
+                if let Some(approval) = approval
+                    && let Err(e) = self.broker.consume_at(approval, now).await
+                {
+                    tracing::warn!(%change, %approval, error = %e, "a rolled-back change's approval could not be marked consumed");
+                }
+                rec
+            }
+            Recovered::NotActivated => {
+                if rec.state == ChangeState::Verifying {
+                    tracing::warn!(%change, "recovered: verifying, but not activated; left as it is");
+                    return Ok(None);
+                }
+                self.advance(rec, ChangeState::Approved, now)?
+            }
+        }))
     }
 
     /// The generation `done` is active: the change is applied, whatever
@@ -1169,47 +1358,47 @@ impl ChangeService {
     /// on disk, for part 2's recovery at start (T08-8 `recover` reports
     /// the activation); memory has the truth meanwhile.
     ///
-    /// `unverified` is T08-9's [`VERIFICATION_UNRECOVERED`]: the generation
-    /// failed its verification and could not be rolled back, so it is
+    /// `unverified` (code, why) is T08-9's [`VERIFICATION_UNRECOVERED`],
+    /// or a recovered activation without its result: the generation is
     /// current and the change applied, its `result` marked
-    /// `verified: false` with the failure (`done`, when the applier names
-    /// the generation, as it should).
+    /// `verified: false`. `by` is `None` for the kernel (a recovery).
     async fn activated(
         &self,
         rec: ChangeRecord,
-        approved: &ApprovedChange,
-        done: Option<&Activated>,
-        unverified: Option<&ApplyFailure>,
+        by: Option<Caller>,
+        approval: Option<ApprovalId>,
+        done: &Activated,
+        unverified: Option<(String, String)>,
         now: DateTime<Utc>,
     ) -> ChangeRecord {
         let id = rec.id;
         let from = rec.state;
         let mut rec = rec;
-        let mut result = json!({});
-        if let Some(done) = done {
-            result["generation"] = json!(done.generation);
-            result["previous"] = json!(done.previous);
-        }
-        if let Some(failure) = unverified {
+        let mut result = json!({"generation": done.generation, "previous": done.previous});
+        if let Some((code, message)) = unverified {
             result["verified"] = json!(false);
-            result["code"] = json!(failure.code);
-            result["message"] = json!(failure.message);
+            result["code"] = json!(code);
+            result["message"] = json!(message);
         }
         rec.result = Some(result);
-        let rec = match Self::moved(rec.clone(), ChangeState::Verifying, now)
-            .and_then(|r| Self::moved(r, ChangeState::Applied, now))
-        {
+        // A recovered record may be `verifying` already.
+        let verifying = if rec.state == ChangeState::Verifying {
+            Ok(rec.clone())
+        } else {
+            Self::moved(rec.clone(), ChangeState::Verifying, now)
+        };
+        let rec = match verifying.and_then(|r| Self::moved(r, ChangeState::Applied, now)) {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!(change = %id, error = %e, "an activated change is not applying");
                 return rec;
             }
         };
-        let entry = final_entry(&rec, from, Some(approved.by), done.map(|d| d.generation));
+        let entry = final_entry(&rec, from, by, Some(done.generation));
         if let Err(e) = self.audit.record(entry).await {
             tracing::error!(change = %id, error = %e, "change.applied could not be recorded");
         }
-        if let Some(approval) = approved.approval
+        if let Some(approval) = approval
             && let Err(e) = self.broker.consume_at(approval, now).await
         {
             tracing::warn!(%approval, error = %e, "a used change approval could not be marked consumed");
@@ -1218,15 +1407,8 @@ impl ChangeService {
             tracing::error!(change = %id, error = %e, "an applied change is stored as applying");
             self.book.records().insert(id, rec.clone());
         }
-        match done {
-            Some(done) => {
-                if let Err(e) = self.supersede_locked(done.generation, now).await {
-                    tracing::warn!(change = %id, error = %e, "older changes are not all superseded yet");
-                }
-            }
-            None => {
-                tracing::warn!(change = %id, "applied without its generation named: older changes are superseded at the next activation");
-            }
+        if let Err(e) = self.supersede_locked(done.generation, now).await {
+            tracing::warn!(change = %id, error = %e, "older changes are not all superseded yet");
         }
         rec
     }

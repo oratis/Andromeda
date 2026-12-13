@@ -7,11 +7,14 @@
 
 mod support;
 
-use andromeda_core::{ChangeId, Principal, SessionId, SessionOrigin, TaintKind};
+use andromeda_core::{ChangeId, GenerationId, Principal, SessionId, SessionOrigin, TaintKind};
 use andromeda_daemon::boot::Booted;
 use andromeda_daemon::change_routes::KernelJudge;
-use andromeda_daemon::changes::{ChangeJudge as _, Effect};
+use andromeda_daemon::changes::{
+    Activated, Applier, ApplyFailure, ApprovedChange, ChangeJudge as _, Effect,
+};
 use andromeda_harness::change::{ChangeRequest, Submitter, propose};
+use andromeda_runtime::sessions::PortFuture;
 use andromeda_runtime::sessions::{CreateSession, KernelContext as _, SessionView, TaintInput};
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -407,6 +410,16 @@ async fn only_the_proposer_or_an_operator_withdraws() {
         .await;
     let first = first["change"]["id"].as_str().unwrap().to_owned();
     let second = second["change"]["id"].as_str().unwrap().to_owned();
+    // The harness cannot withdraw an operator's change.
+    let (status, body) = call(
+        &k.router,
+        k.harness(),
+        "POST",
+        &format!("/v2/changes/{second}/withdraw"),
+        &json!({"session": session}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
     // Another open session of the harness is not the proposer.
     let other = k.session().await;
     let (status, body) = call(
@@ -498,6 +511,7 @@ async fn apply_without_an_applier_is_503_and_moves_nothing() {
     )
     .await;
     assert_eq!(status, 403);
+    // Its own open session, but the operator's change: not its to apply.
     let session = k.session().await;
     let (status, _) = call(
         &k.router,
@@ -507,7 +521,7 @@ async fn apply_without_an_applier_is_503_and_moves_nothing() {
         &json!({"expected_digest": digest, "session": session}).to_string(),
     )
     .await;
-    assert_eq!(status, 503);
+    assert_eq!(status, 403);
     assert_eq!(
         k.booted.changes.service.get(id.parse().unwrap()).unwrap(),
         before
@@ -607,5 +621,240 @@ async fn the_judge_follows_the_proposer() {
         .unwrap();
     assert_eq!(closed.effect, Effect::Deny);
     assert_eq!(closed.reasons[0].code, "session_closed");
+    k.booted.stop("test").await;
+}
+
+/// #347 review: a session the harness did not create (the kernel's, open)
+/// is refused with the very answer an unknown one gets: the 403 does not
+/// tell them apart.
+#[tokio::test]
+async fn a_session_the_harness_did_not_create_is_refused_alike() {
+    let k = kernel!();
+    let sessions = k.booted.session_service.as_ref().unwrap();
+    let created = sessions
+        .create(
+            Principal::Kernel,
+            CreateSession {
+                origin: SessionOrigin::Heartbeat,
+                requested_mode: None,
+                client_ref: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let SessionView::Full(view) = created.view else {
+        panic!("corrupt");
+    };
+    assert!(view.closed.is_none(), "open");
+    let ops = [put(SCHEDULE, BEAT)];
+    let theirs = k.submit(k.harness(), &k.body(Some(view.id), &ops)).await;
+    let unknown = k
+        .submit(k.harness(), &k.body(Some(SessionId::new()), &ops))
+        .await;
+    assert_eq!(theirs.0, 403, "{}", theirs.1);
+    assert_eq!(theirs, unknown);
+    k.booted.stop("test").await;
+}
+
+/// Ring 0 is refused with its own code (00 §4.4): 403 `ring0_immutable`.
+#[tokio::test]
+async fn ring0_is_refused_with_its_code() {
+    let k = kernel!();
+    let op = json!({"op": "put", "domain": "lisa", "path": "config.env", "mode": "0644",
+                    "content_b64": b64(b"A=1\n")});
+    let (status, body) = k.submit(k.operator(), &k.body(None, &[op])).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (403, Some("ring0_immutable")),
+        "{body}"
+    );
+    k.booted.stop("test").await;
+}
+
+/// Activates the change as T08-8 would: the next generation.
+struct Activates;
+
+impl Applier for Activates {
+    fn apply<'a>(
+        &'a self,
+        change: &'a ApprovedChange,
+        _: chrono::DateTime<Utc>,
+    ) -> PortFuture<'a, Result<Activated, ApplyFailure>> {
+        let previous = change.proposal().base_generation;
+        Box::pin(async move {
+            Ok(Activated {
+                generation: GenerationId::new(previous.get() + 1).unwrap(),
+                previous,
+            })
+        })
+    }
+}
+
+/// Guard 1's other half: once an applier is put in the kernel's slot, the
+/// same approved change goes through on the retry (200, `applied`). The
+/// harness applies only what it proposed, in the proposing session
+/// (#347 review NOTE, as for withdraw): another of its sessions, or an
+/// operator's change, is refused.
+#[tokio::test]
+async fn the_retry_goes_through_once_an_applier_is_in() {
+    let k = kernel!();
+    let (_, body) = k
+        .submit(k.operator(), &k.body(None, &[put(SCHEDULE, BEAT)]))
+        .await;
+    assert_eq!(body["change"]["state"], "approved");
+    let id = body["change"]["id"].as_str().unwrap().to_owned();
+    let path = format!("/v2/changes/{id}/apply");
+    let apply = json!({"expected_digest": body["change"]["digest"]}).to_string();
+    let (status, _) = call(&k.router, k.operator(), "POST", &path, &apply).await;
+    assert_eq!(status, 503, "not wired yet");
+
+    k.booted.applier.set(std::sync::Arc::new(Activates));
+    let session = k.session().await;
+    let other_beat = BEAT.replace("beat", "other");
+    let (_, theirs) = k
+        .submit(
+            k.harness(),
+            &k.body(Some(session), &[put("schedules/other.toml", &other_beat)]),
+        )
+        .await;
+    let theirs_path = format!(
+        "/v2/changes/{}/apply",
+        theirs["change"]["id"].as_str().unwrap()
+    );
+    let by = |session: SessionId, digest: &Value| {
+        json!({"expected_digest": digest, "session": session}).to_string()
+    };
+    let other = k.session().await;
+    let (status, answer) = call(
+        &k.router,
+        k.harness(),
+        "POST",
+        &theirs_path,
+        &by(other, &theirs["change"]["digest"]),
+    )
+    .await;
+    assert_eq!(status, 403, "another session of the harness: {answer}");
+    let (status, answer) = call(
+        &k.router,
+        k.harness(),
+        "POST",
+        &path,
+        &by(session, &body["change"]["digest"]),
+    )
+    .await;
+    assert_eq!(status, 403, "the operator's change: {answer}");
+
+    let (status, answer) = call(&k.router, k.operator(), "POST", &path, &apply).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["change"]["state"], "applied");
+    assert_eq!(answer["change"]["result"]["generation"], k.generation() + 1);
+    k.booted.stop("test").await;
+}
+
+fn objects(k: &Kernel) -> usize {
+    fn count(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |d| {
+            d.flatten()
+                .map(|e| {
+                    let p = e.path();
+                    if p.is_dir() { count(&p) } else { 1 }
+                })
+                .sum()
+        })
+    }
+    count(&k.booted.paths.generations_dir().join("objects"))
+}
+
+/// T08 §4.12, §4.14: past 64 waiting changes a new one is refused (429)
+/// before its content is staged: `objects/` does not grow.
+#[tokio::test]
+async fn a_full_queue_stages_nothing() {
+    let k = kernel!();
+    for n in 0..64 {
+        let web = WEB.replace("\"web\"", &format!("\"w{n}\""));
+        let path = format!("services/w{n}.toml");
+        let (status, body) = k
+            .submit(k.operator(), &k.body(None, &[put(&path, &web)]))
+            .await;
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["change"]["state"], "awaiting_approval");
+    }
+    let before = objects(&k);
+    let fresh = put("schedules/new.toml", "schema = 1\n# new content\n");
+    let (status, body) = k.submit(k.operator(), &k.body(None, &[fresh])).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (429, Some("limit_exceeded")),
+        "{body}"
+    );
+    assert_eq!(objects(&k), before, "nothing staged");
+    k.booted.stop("test").await;
+}
+
+/// Every string that is a known value, or a time, by its name.
+fn normalized(v: Value, names: &[(&str, String)]) -> Value {
+    match v {
+        Value::String(s) => {
+            if let Some((name, _)) = names.iter().find(|(_, value)| *value == s) {
+                json!(name)
+            } else if chrono::DateTime::parse_from_rfc3339(&s).is_ok() {
+                json!("<time>")
+            } else {
+                Value::String(s)
+            }
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(|x| normalized(x, names)).collect()),
+        Value::Object(o) => Value::Object(
+            o.into_iter()
+                .map(|(k, x)| (k, normalized(x, names)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn golden(name: &str, value: &Value) {
+    let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
+    if std::env::var_os("ANDROMEDA_UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, serde_json::to_string_pretty(value).unwrap() + "\n").unwrap();
+    }
+    let want: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(value, &want, "{name}");
+}
+
+/// 00 §8: the wire shapes #303 parses are locked: the `change` object
+/// (with `operations`, no content), the list body and its summaries, and
+/// the preview body.
+#[tokio::test]
+async fn the_wire_shapes_are_golden() {
+    let k = kernel!();
+    let session = k.session().await;
+    let (_, submitted) = k
+        .submit(k.harness(), &k.body(Some(session), &[put(SERVICE, WEB)]))
+        .await;
+    let change = &submitted["change"];
+    let id = change["id"].as_str().unwrap().to_owned();
+    let mut names = vec![
+        ("<change>", id.clone()),
+        ("<session>", session.to_string()),
+        ("<digest>", change["digest"].as_str().unwrap().to_owned()),
+        (
+            "<sha256>",
+            change["operations"][0]["sha256"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ),
+    ];
+    if let Some(approval) = change["decision"]["approval"].as_str() {
+        names.push(("<approval>", approval.to_owned()));
+    }
+    golden("change.json", &normalized(submitted.clone(), &names));
+    let (_, list) = call(&k.router, k.operator(), "GET", "/v2/changes", "").await;
+    golden("change_list.json", &normalized(list, &names));
+    let path = format!("/v2/changes/{id}/preview");
+    let (_, preview) = call(&k.router, k.operator(), "POST", &path, "").await;
+    golden("change_preview.json", &normalized(preview, &names));
     k.booted.stop("test").await;
 }

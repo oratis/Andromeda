@@ -22,8 +22,9 @@
 //!   the change stays `approved`, untouched.
 //!
 //! The broker's decisions reach the changes through `ChangeService::sync`:
-//! at start, after every change request, and every
-//! [`SYNC_EVERY`] from [`maintain`], which also runs `retain` daily.
+//! at start, after every change request that writes (submit, withdraw,
+//! apply), and every [`SYNC_EVERY`] from [`maintain`], which also runs
+//! `retain` daily. Reads write nothing.
 
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -36,8 +37,8 @@ use andromeda_gateway::SecretStore;
 use andromeda_gateway::registry::{compile_models, models_direction, upstream_hosts};
 use andromeda_harness::change::{
     ChangeError as ProposeError, ChangeRequest, ChannelUrls, ImagePackageManagers, ModelFacts,
-    ModelRegistry, ModelsText, PolicyRules, Proposal, SecretValues, ServiceManifests, Submitter,
-    TextFile, Validators, preview, propose, validate,
+    ModelRegistry, ModelsText, Operation, PolicyRules, Proposal, SecretValues, ServiceManifests,
+    Submitter, TextFile, Validators, preview, propose, validate,
 };
 use andromeda_harness::store::GenerationStore;
 use andromeda_harness::view::Layout;
@@ -59,7 +60,7 @@ use serde_json::{Value, json};
 
 use crate::changes::{
     APPLY_NOT_WIRED, Activated, Applier, ApplyFailure, ApprovedChange, Caller, ChangeError,
-    ChangeJudge, ChangeRecord, ChangeService, ChangeState, Effect, Judgement, Reason,
+    ChangeJudge, ChangeRecord, ChangeService, ChangeState, Effect, Judgement, Reason, Recovered,
 };
 use crate::endpoints::error;
 use crate::kernel::BootContext;
@@ -296,16 +297,21 @@ impl Applier for ApplierSlot {
 /// What T08-6's seams need from the kernel (T08 §4.7): T05's secret store
 /// and registry, T02's rules, T06's profile table, T04's service
 /// manifests, T11's channel table, the package managers the image has.
+/// Its fields are the crate's: the secret store's unaudited `put` and
+/// `delete` are reached only through the audited endpoints (#347 review).
 pub struct KernelChecks {
-    pub secrets: Arc<SecretStore>,
+    pub(crate) secrets: Arc<SecretStore>,
     /// `lib/providers/builtin.toml`.
-    pub providers: String,
+    pub(crate) providers: String,
     /// `lib/policy/builtin.toml`.
-    pub policy: String,
-    pub vars: PathVars,
+    pub(crate) policy: String,
+    pub(crate) vars: PathVars,
     /// T05's price table is on.
-    pub pricing: bool,
-    pub packages: ImagePackageManagers,
+    pub(crate) pricing: bool,
+    pub(crate) packages: ImagePackageManagers,
+    /// Step 13's built-in `lisa` (T11 §4.2.2), which a generation's service
+    /// may come after; `None` when the install paths make none.
+    pub(crate) lisa: Option<ServiceManifest>,
 }
 
 impl std::fmt::Debug for KernelChecks {
@@ -325,7 +331,11 @@ impl KernelChecks {
     ///
     /// # Errors
     /// A built-in file cannot be read.
-    pub fn of(paths: &Paths, secrets: Arc<SecretStore>, pricing: bool) -> Result<Self, String> {
+    pub(crate) fn of(
+        paths: &Paths,
+        secrets: Arc<SecretStore>,
+        pricing: bool,
+    ) -> Result<Self, String> {
         let read = |path: std::path::PathBuf| {
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
         };
@@ -347,6 +357,7 @@ impl KernelChecks {
             },
             pricing,
             packages: ImagePackageManagers::probe(false, &dirs),
+            lisa: crate::start::lisa_manifest(paths).ok(),
         })
     }
 }
@@ -481,21 +492,15 @@ impl PolicyRules for Rules<'_> {
 
 /// T04's services (V5, V6): each manifest parsed as the supervisor parses
 /// it (#197 is in: `ServiceManifest::parse` in place of `AfterOrder`), and
-/// the set's start order with the built-in `lisa`, which a generation's
-/// service may come after.
-struct Services;
+/// the set's start order with step 13's built-in `lisa`, which a
+/// generation's service may come after.
+struct Services<'a> {
+    lisa: Option<&'a ServiceManifest>,
+}
 
-/// The built-in `lisa` as far as `start_order` needs it.
-const LISA: &str = "schema = 1\nname = \"lisa\"\naccount = \"harness\"\n\
-                    argv = [\"/lisa\"]\ncwd = \"/\"\n";
-
-impl ServiceManifests for Services {
+impl ServiceManifests for Services<'_> {
     fn check(&self, services: &[TextFile<'_>]) -> Result<(), ManifestError> {
-        let mut set = vec![ServiceManifest::parse(
-            "lib/services/lisa.toml",
-            LISA,
-            ServiceSource::Builtin,
-        )?];
+        let mut set: Vec<ServiceManifest> = self.lisa.into_iter().cloned().collect();
         for f in services {
             set.push(ServiceManifest::parse(
                 &format!("harness/{}", f.path),
@@ -518,14 +523,22 @@ fn harness_profile(profile: &str) -> bool {
 
 // ---- the routes ----
 
-/// What the `/v2/changes` handlers share (`Booted.changes`).
+/// What the `/v2/changes` handlers share (`Booted.changes`). The checks,
+/// and through them the secret store whose `put` and `delete` are not
+/// audited, stay inside the crate (#347 review):
+///
+/// ```compile_fail
+/// fn reach(s: &andromeda_daemon::change_routes::ChangesState) {
+///     let _ = &s.checks;
+/// }
+/// ```
 #[derive(Clone)]
 pub struct ChangesState {
     pub service: ChangeService,
     pub sessions: SessionService,
     pub store: GenerationStore,
     pub layout: Layout,
-    pub checks: Arc<KernelChecks>,
+    pub(crate) checks: Arc<KernelChecks>,
 }
 
 impl std::fmt::Debug for ChangesState {
@@ -579,10 +592,30 @@ fn change_error(e: &ChangeError) -> Response {
     )
 }
 
-/// The §4.5 `change` object; `restarts` when a preview was made, `result`
-/// in a final state.
-fn change_view(rec: &ChangeRecord, restarts: Option<&[String]>) -> Value {
+/// The §4.5 `change` object: with `operations` as F04 §5.1's details
+/// list them (`{op, domain, path, mode, sha256, size}`, no content: what
+/// the digest covers, #347 review), `restarts` as the preview at submit
+/// gave them, `result` in a final state.
+#[must_use]
+pub fn change_view(rec: &ChangeRecord) -> Value {
     let p = &rec.proposal;
+    let operations: Vec<Value> = p
+        .operations
+        .iter()
+        .map(|op| match op {
+            Operation::Put {
+                domain,
+                path,
+                mode,
+                sha256,
+                size,
+            } => json!({"op": "put", "domain": domain, "path": path, "mode": mode,
+                        "sha256": sha256, "size": size}),
+            Operation::Delete { domain, path } => {
+                json!({"op": "delete", "domain": domain, "path": path})
+            }
+        })
+        .collect();
     let mut v = json!({
         "id": rec.id,
         "state": rec.state.as_str(),
@@ -593,16 +626,15 @@ fn change_view(rec: &ChangeRecord, restarts: Option<&[String]>) -> Value {
         "proposer": p.proposer,
         "session": p.session,
         "rollback_to": p.rollback_to,
+        "operations": operations,
         "classification": p.classification,
         "validation": rec.validation,
         "decision": rec.decision,
+        "restarts": rec.restarts,
         "tainted": rec.tainted,
         "created_at": rec.created_at,
         "updated_at": rec.updated_at,
     });
-    if let Some(restarts) = restarts {
-        v["restarts"] = json!(restarts);
-    }
     if rec.state.terminal() {
         v["result"] = json!(rec.result);
         v["finished_at"] = json!(rec.finished_at);
@@ -611,7 +643,8 @@ fn change_view(rec: &ChangeRecord, restarts: Option<&[String]>) -> Value {
 }
 
 /// One line of `GET /v2/changes`: no content.
-fn change_summary(rec: &ChangeRecord) -> Value {
+#[must_use]
+pub fn change_summary(rec: &ChangeRecord) -> Value {
     let p = &rec.proposal;
     json!({
         "id": rec.id,
@@ -709,6 +742,10 @@ pub async fn submit(
         Ok(Caller::Operator) => Submitter::Operator,
         Err(refused) => return refused,
     };
+    // Before T08-5 stages anything (T08 §4.14): no room, nothing written.
+    if let Err(e) = s.service.admit(Utc::now()) {
+        return change_error(&e);
+    }
     let (store, layout, checks) = (s.store.clone(), s.layout.clone(), Arc::clone(&s.checks));
     let made = tokio::task::spawn_blocking(move || {
         let mut proposal = propose(&store, &layout, &request, submitter)?;
@@ -726,7 +763,9 @@ pub async fn submit(
             models: &models,
             policy: &rules,
             tool_profiles: &harness_profile,
-            services: &Services,
+            services: &Services {
+                lisa: checks.lisa.as_ref(),
+            },
             channels: &ChannelUrls,
             package_managers: &checks.packages,
             pricing_enabled: checks.pricing,
@@ -749,7 +788,7 @@ pub async fn submit(
     match recorded {
         Ok(rec) => (
             StatusCode::CREATED,
-            Json(json!({"change": change_view(&rec, Some(&preview.effects.restarts))})),
+            Json(json!({"change": change_view(&rec)})),
         )
             .into_response(),
         Err(e) => change_error(&e),
@@ -776,7 +815,6 @@ pub async fn list(
     if limit == 0 || limit > MAX_LIST {
         return bad_request(format!("limit is 1–{MAX_LIST}"));
     }
-    synced(&s).await;
     let changes: Vec<Value> = s
         .service
         .list(query.state)
@@ -792,29 +830,18 @@ fn change_id(id: &str) -> Result<ChangeId, Response> {
         .map_err(|_| bad_request(format!("{id} is not a change id")))
 }
 
-/// The restarts of `rec`'s preview, when it can still be made (its base
-/// generation may be gone).
-async fn restarts_of(s: &ChangesState, rec: &ChangeRecord) -> Option<Vec<String>> {
-    let (store, layout, proposal) = (s.store.clone(), s.layout.clone(), rec.proposal.clone());
-    tokio::task::spawn_blocking(move || preview(&store, &layout, &proposal))
-        .await
-        .ok()?
-        .ok()
-        .map(|p| p.effects.restarts)
-}
-
-/// `GET /v2/changes/{id}`: the §4.5 object, with `result` once final.
+/// `GET /v2/changes/{id}`: the §4.5 object, with `result` once final. A
+/// read writes nothing: the broker is followed by [`maintain`] and after
+/// each change request, not here (#347 review NOTE).
 pub async fn get_one(State(s): State<ChangesState>, Path(id): Path<String>) -> Response {
     let id = match change_id(&id) {
         Ok(id) => id,
         Err(refused) => return refused,
     };
-    synced(&s).await;
     let Some(rec) = s.service.get(id) else {
         return change_error(&ChangeError::NotFound(id));
     };
-    let restarts = restarts_of(&s, &rec).await;
-    Json(json!({"change": change_view(&rec, restarts.as_deref())})).into_response()
+    Json(json!({"change": change_view(&rec)})).into_response()
 }
 
 /// `POST /v2/changes/{id}/preview` (T08 §4.11): T08-12's preview, with
@@ -885,7 +912,7 @@ pub async fn withdraw(
     let withdrawn = s.service.withdraw(id, by, Utc::now()).await;
     synced(&s).await;
     match withdrawn {
-        Ok(rec) => Json(json!({"change": change_view(&rec, None)})).into_response(),
+        Ok(rec) => Json(json!({"change": change_view(&rec)})).into_response(),
         Err(e) => change_error(&e),
     }
 }
@@ -925,8 +952,31 @@ pub async fn apply(
         .await;
     synced(&s).await;
     match applied {
-        Ok(rec) => Json(json!({"change": change_view(&rec, None)})).into_response(),
+        Ok(rec) => Json(json!({"change": change_view(&rec)})).into_response(),
         Err(e) => change_error(&e),
+    }
+}
+
+/// Step 8's per-change outcomes (#345), settled right after the change
+/// service opens and before anything follows the broker: what a crash
+/// left in `applying`. Ids the service does not know, and changes not
+/// being applied, are skipped; one that cannot be settled stays as it is
+/// for the next start.
+pub async fn settle_recovered(
+    service: &ChangeService,
+    outcomes: Vec<(ChangeId, Recovered)>,
+    now: DateTime<Utc>,
+) {
+    for (change, outcome) in outcomes {
+        match service.recovered(change, outcome, now).await {
+            Ok(Some(rec)) => {
+                tracing::info!(%change, state = rec.state.as_str(), "a change a crash left being applied is settled");
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!(%change, error = %e, "a change a crash left being applied could not be settled");
+            }
+        }
     }
 }
 
