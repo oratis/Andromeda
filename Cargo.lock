@@ -247,6 +247,7 @@ dependencies = [
  "andromeda-runtime",
  "chrono",
  "fs4",
+ "proptest",
  "serde",
  "serde_json",
  "sha2",

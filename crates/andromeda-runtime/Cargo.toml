@@ -25,8 +25,10 @@ uuid.workspace = true
 [features]
 # Crash and failure injection for tests (T03 §6): the writer's `Faults`,
 # `ChainedLog`'s write and sync hooks, the volume's crash points with
-# `ensure_volume_with` and `restore_backup_with`, and the named crash points
-# of `fault` (a test child process aborts at one). Off by default, so no
+# `ensure_volume_with` and `restore_backup_with`, the named crash points
+# of `fault` (a test child process aborts at one), and
+# `SessionService::state_in_memory` (the property tests compare it with
+# the fold of the session's log, P1). Off by default, so no
 # production build compiles them; this crate's tests turn it on through the
 # dev-dependency on itself below, which `cargo test --workspace` and
 # `cargo clippy --all-targets` pick up.
@@ -34,6 +36,8 @@ fault-injection = []
 
 [dev-dependencies]
 andromeda-runtime = { workspace = true, features = ["fault-injection"] }
+# The property tests P1–P7 (T03 §6, `tests/properties.rs`).
+proptest.workspace = true
 tempfile = "3.20.0"
 
 [lints]

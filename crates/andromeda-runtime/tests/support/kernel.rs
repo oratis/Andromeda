@@ -95,8 +95,8 @@ impl KernelContext for Context {
 }
 
 impl Context {
-    fn new(generation: u64) -> Arc<Self> {
-        let posture: Posture = serde_json::from_value(json!({"kind":"disposable","boundary":"vm",
+    fn new(generation: u64, posture: &str) -> Arc<Self> {
+        let posture: Posture = serde_json::from_value(json!({"kind":posture,"boundary":"vm",
           "principal_separation":"full","egress_control":"enforced","sandbox_backend":"linux",
           "sandbox_features":[],"personal_mounts":[],"cpu_limit_millis":null,
           "memory_limit_bytes":null,"degraded":[],"determined_at":now()}))
@@ -123,10 +123,27 @@ impl Context {
 
     /// A generation is activated.
     pub fn activate(&self, generation: u64) {
+        self.change(|s| s.generation = GenerationId::new(generation).unwrap());
+    }
+
+    /// T04 swaps the snapshot: a generation activated, the posture changed.
+    pub fn change(&self, f: impl FnOnce(&mut ContextSnapshot)) {
         let mut current = self.0.lock().unwrap();
         let mut next = (**current).clone();
-        next.generation = GenerationId::new(generation).unwrap();
+        f(&mut next);
         *current = Arc::new(next);
+    }
+
+    /// The posture changes without changing its kind (its CPU limit):
+    /// another digest, so open envelopes are re-issued at their next call.
+    pub fn set_cpu_limit(&self, millis: u64) {
+        self.change(|s| {
+            let mut p = serde_json::to_value(&*s.posture).unwrap();
+            p["cpu_limit_millis"] = json!(millis);
+            let p: Posture = serde_json::from_value(p).unwrap();
+            s.posture_digest = p.digest().unwrap();
+            s.posture = Arc::new(p);
+        });
     }
 }
 
@@ -252,10 +269,24 @@ impl EnvelopeIssuer for Issuer {
     }
 }
 
-/// T04's approval broker in miniature: every request stays pending.
+/// T04's approval broker in miniature: every request stays pending until
+/// a test approves it.
 #[derive(Default)]
-struct Approvals {
+pub struct Approvals {
     asked: Mutex<BTreeMap<ApprovalId, String>>,
+    status: Mutex<BTreeMap<ApprovalId, ApprovalStatus>>,
+}
+
+impl Approvals {
+    /// A person approves `id` (for its call only).
+    pub fn approve(&self, id: ApprovalId) {
+        if self.asked.lock().unwrap().contains_key(&id) {
+            self.status
+                .lock()
+                .unwrap()
+                .insert(id, ApprovalStatus::Approved);
+        }
+    }
 }
 
 impl ApprovalPort for Approvals {
@@ -271,14 +302,21 @@ impl ApprovalPort for Approvals {
 
     fn view(&self, id: ApprovalId) -> Option<ApprovalFacts> {
         let digest = self.asked.lock().unwrap().get(&id)?.clone();
-        Some(ApprovalFacts {
-            id,
-            digest,
-            status: ApprovalStatus::Pending,
-        })
+        let status = self
+            .status
+            .lock()
+            .unwrap()
+            .get(&id)
+            .copied()
+            .unwrap_or(ApprovalStatus::Pending);
+        Some(ApprovalFacts { id, digest, status })
     }
 
-    fn consume(&self, _: ApprovalId) -> PortFuture<'_, Result<(), String>> {
+    fn consume(&self, id: ApprovalId) -> PortFuture<'_, Result<(), String>> {
+        self.status
+            .lock()
+            .unwrap()
+            .insert(id, ApprovalStatus::Consumed);
         Box::pin(async { Ok(()) })
     }
 }
@@ -298,6 +336,8 @@ pub struct Boot {
     pub at: DateTime<Utc>,
     /// The active generation.
     pub generation: u64,
+    /// The posture's kind (`disposable` or `personal`).
+    pub posture: &'static str,
     pub audit: AuditSettings,
     /// `None`: this release's own migrations (`ensure_volume`).
     pub release: Option<Release>,
@@ -311,6 +351,7 @@ impl Default for Boot {
         Self {
             at: now(),
             generation: 1,
+            posture: "disposable",
             audit: AuditSettings::default(),
             release: None,
             die_before_migration_audit: false,
@@ -328,6 +369,7 @@ pub struct Kernel {
     pub paths: Paths,
     pub svc: SessionService,
     pub ctx: Arc<Context>,
+    pub approvals: Arc<Approvals>,
     pub audit: AuditLog,
     pub writer: Writer,
     pub usage: UsageStore,
@@ -336,6 +378,26 @@ pub struct Kernel {
 
 fn failed(step: &str) -> impl FnOnce(String) -> String + '_ {
     move |e| format!("{step}: {e}")
+}
+
+/// The last part of startup step 6: a finished migration's audit record
+/// (`volume.migrated`), then its journal cleared.
+async fn audit_migration(paths: &Paths, audit: &AuditLog, boot: &Boot) -> Result<(), String> {
+    let Some(journal) = volume::pending_audit(paths).unwrap() else {
+        return Ok(());
+    };
+    if boot.die_before_migration_audit {
+        return Err("died before auditing the migration".into());
+    }
+    let mut event = AuditEvent::new("volume.migrated", Principal::Kernel, "volume migrated");
+    event.data = journal.audit_data();
+    audit
+        .append(event, Durability::Sync, boot.at)
+        .await
+        .map_err(|e| e.to_string())
+        .map_err(failed("the migration's audit record"))?;
+    volume::clear_pending_audit(paths).unwrap();
+    Ok(())
 }
 
 impl Kernel {
@@ -400,21 +462,9 @@ impl Kernel {
             .await
             .map_err(|e| e.to_string())
             .map_err(failed("the ledger's recovery"))?;
-        if let Some(journal) = volume::pending_audit(paths).unwrap() {
-            if boot.die_before_migration_audit {
-                return Err("died before auditing the migration".into());
-            }
-            let mut event =
-                AuditEvent::new("volume.migrated", Principal::Kernel, "volume migrated");
-            event.data = journal.audit_data();
-            audit
-                .append(event, Durability::Sync, boot.at)
-                .await
-                .map_err(|e| e.to_string())
-                .map_err(failed("the migration's audit record"))?;
-            volume::clear_pending_audit(paths).unwrap();
-        }
-        let ctx = Context::new(boot.generation);
+        audit_migration(paths, &audit, boot).await?;
+        let ctx = Context::new(boot.generation, boot.posture);
+        let approvals = Arc::new(Approvals::default());
         let svc = SessionService::start(
             dirs.clone(),
             writer.clone(),
@@ -422,7 +472,7 @@ impl Kernel {
             usage.clone(),
             Ports {
                 issuer: Issuer::new(),
-                approvals: Arc::new(Approvals::default()),
+                approvals: Arc::clone(&approvals) as Arc<dyn ApprovalPort>,
                 ctx: Arc::clone(&ctx) as Arc<dyn KernelContext>,
                 secrets: Arc::new(NoSecrets),
             },
@@ -437,6 +487,7 @@ impl Kernel {
             paths: paths.clone(),
             svc,
             ctx,
+            approvals,
             audit,
             writer,
             usage,

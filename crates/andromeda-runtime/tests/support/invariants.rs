@@ -169,7 +169,7 @@ fn call_of(rec: &SessionRec) -> Option<CallId> {
 }
 
 /// `have` is at least `want` in every dimension.
-fn covers(have: &Usage, want: &Usage) -> bool {
+pub fn covers(have: &Usage, want: &Usage) -> bool {
     let (have, want) = (
         serde_json::to_value(have).unwrap(),
         serde_json::to_value(want).unwrap(),
@@ -180,7 +180,7 @@ fn covers(have: &Usage, want: &Usage) -> bool {
         .all(|(field, w)| have.get(field).and_then(serde_json::Value::as_u64) >= w.as_u64())
 }
 
-fn sum<'a>(usages: impl IntoIterator<Item = &'a Usage>) -> Usage {
+pub fn sum<'a>(usages: impl IntoIterator<Item = &'a Usage>) -> Usage {
     usages
         .into_iter()
         .fold(Usage::default(), |acc, u| acc.saturating_add(u))
