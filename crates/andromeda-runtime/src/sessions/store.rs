@@ -749,6 +749,24 @@ impl SessionDirs {
         }
     }
 
+    /// The `client_ref` of a closed Web session (none for a subagent),
+    /// for its link when its log turns out to fail a check.
+    #[must_use]
+    pub fn closed_web_ref(&self, id: SessionId) -> Option<String> {
+        Self::web_ref_in(id, &self.closed_dir(id))
+    }
+
+    /// Keep a closed session's log that failed a check as evidence, in
+    /// place, as startup recovery does: renamed `events.corrupt.jsonl`,
+    /// its checkpoint dropped (T03 §4.3.4). The session then reads as
+    /// corrupt ([`SessionDirs::is_corrupt`]).
+    ///
+    /// # Errors
+    /// I/O errors.
+    pub fn set_aside_closed(&self, id: SessionId) -> Result<(), SessionStoreError> {
+        set_aside(&self.closed_dir(id))
+    }
+
     /// A closed session marked corrupt: its directory holds only the
     /// renamed log.
     #[must_use]
