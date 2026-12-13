@@ -59,7 +59,7 @@
 | F22 | `GET /healthz` 无鉴权返回 `{"ok":true}`；API 响应头 `X-Lisa-API-Version: 1` | `src/web/server.ts:2121-2125`、`src/web/api-contract.generated.ts:2-3` | 就绪探针与兼容检查 |
 | F23 | 一次性提示用位置参数拼接；第一个位置参数恰为子命令名时被当作子命令 | `src/cli-args.ts:318-363` | 调度器给提示加固定前缀 |
 | F24 | 用途路由只有两档：chat、plan、execute → strong（`LISA_MODEL`）；triage、classify、summarize、watch → small（`LISA_MODEL_SMALL`，未设时按族自动选小模型）；`LISA_EMBED_MODEL` 只构造直连 Ollama 的嵌入器 | `src/model/router.ts:34-48,173-200`、`src/memory/embedding.ts:98` | 与 T05 §3、§4.5.2 一致；“用途 → 模型”只能落到两档 |
-| F25 | 不在价格表里的模型按 `FALLBACK` 费率估算；`LISA_MODEL_SMALL` 只要有凭据即被采用（价格比较只在 hosted edition 做）；`@x/y` 这类名字不命中任何内置前缀，经 `LISA_BASE_URL` 路由并取 `LISA_API_KEY` 作凭据 | `src/billing/prices.ts:256-287`、`src/model/router.ts:190-196`、`src/providers/registry.ts:146-170,240-258` | T05 的 `@<provider>/<model>` 别名在本地 edition 不影响功能，只影响 LISA 自己的费用估算（T05 §4.5.3 的待核实项） |
+| F25 | 不在价格表里的模型按 `FALLBACK` 费率估算；`LISA_MODEL_SMALL` 只要有凭据即被采用（价格比较只在 hosted edition 做）；`@x/y` 这类名字不命中任何内置前缀，经 `LISA_BASE_URL` 路由并取 `LISA_API_KEY` 作凭据 | `src/billing/prices.ts:256-287`、`src/model/router.ts:190-196`、`src/providers/registry.ts:146-170,240-258` | T05 的 `@<provider>/<model>` 别名在本地 edition 不影响功能，只影响 LISA 自己的费用估算（T05 §4.5.3；已由 T11-11 的 `models.mjs` 核实，§6） |
 | F26 | 模型调用出错时发 `error` 事件；Web 对话转成 `provider_error` 并带上错误文本 | `src/web/server.ts:6535-6538` | 网关的 `[andromeda:<码>]` 文案（T05 §4.9）会原样出现在界面 |
 
 ## 4. 设计
@@ -912,15 +912,16 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
     改名工具、给本地服务器的结果加围栏，在 LISA 副本上也都已核对确实失败。
   - 回放不覆盖的：真实的 `mcp serve` 进程本身——它的令牌与环境（`tokens_never_leave_the_server`、CLI 的 `tests/mcp.rs` 里缺 `LISA_WEB_TOKEN` 时的警告）、到 andromedad 的 socket（`tests/mcp.rs` 以真实二进制走管道与 `--socket`）、
     `whoami` 的主体（`a_harness_connection_asks_whoami_once`、`served-results.txt` 里 operator 得到 `principal_mismatch`）、会话认领（`session.rs` 的 `a_claimed_call_is_used_as_is` 等）。这些在 andromeda-mcp 与 andromeda-cli 的测试里，不在这项检查里；逐个调用每个工具也不在（T09 §6，待补）。
-- **模型变量**（F24、F25，T05 §4.5.2–§4.5.4；[`models.mjs`](../../../integrations/lisa/conformance/upgrade/models.mjs)，`lisa-compat` 在 MCP 检查之后跑它）：环境取网关的 golden [`lisa_model_env.json`](../../../crates/andromeda-gateway/golden/lisa_model_env.json)——`set` 的每个变量（基址指向本地的模拟网关、令牌是测试值），`unset` 的一个都不留。
+- **模型变量**（F24、F25，T05 §4.5.2–§4.5.4；[`models.mjs`](../../../integrations/lisa/conformance/upgrade/models.mjs)，`lisa-compat` 在 MCP 检查之后跑它）：环境取网关的 golden [`lisa_model_env.json`](../../../crates/andromeda-gateway/golden/lisa_model_env.json)——`set` 的每个变量（基址指向本地的模拟网关，源地址从 golden 解析；每个 key 变量一个不同的测试令牌，到达的是哪一个就说明 LISA 读了哪个变量），`unset` 的一个都不留。
   - 两档（F24）：LISA 的 `resolveRoute` 把 chat、plan、execute 交给 `LISA_MODEL`，把 triage、classify、summarize、watch 交给按原样采用的 `LISA_MODEL_SMALL`（`source = configured`，不是自动选的小模型、也不是退回 strong 档），网关给出的每一族名字都核对（`claude-*`、`gemini-*`、`gpt-*`/`o3`、`@<服务商>/<模型>`）。
-  - 名字去哪里（T05 §4.5.3、F25）：每种名字经 LISA 自己的 provider 发一次请求，模拟网关记下路径、凭据头与请求里的模型：`claude-*` → `/anthropic/v1/messages`，`x-api-key`；`gemini-*` → `/gemini/v1beta/models/<模型>:streamGenerateContent?alt=sse`，`x-goog-api-key`；
-    `gpt-*`、`o3-*` 与 `@<服务商>/<模型>` → `/compat/_auto/chat/completions`（即 `LISA_BASE_URL`，不是 `OPENAI_BASE_URL`），`Authorization: Bearer`，别名在请求体里原样不变；令牌只出现在该出现的头里。T05 §4.5.4 写的“SDK 在其后拼 `/v1/messages`（待核实）”由此核实。
+  - 名字去哪里（T05 §4.5.3、F25）：每种名字经 LISA 自己的 provider 发一次请求，模拟网关保留原始请求，逐条核对：`POST`，路径连同查询串完全相等，哪个头带令牌、带的是哪个变量的令牌，原始请求的其余地方（其他头、URL 与查询串、请求体）都没有任何令牌，以及请求里的模型。
+    `claude-*` → `/anthropic/v1/messages`，`x-api-key` 带 `ANTHROPIC_API_KEY`；`gemini-*` → `/gemini/v1beta/models/<模型>:streamGenerateContent?alt=sse`，`x-goog-api-key` 带 `GEMINI_API_KEY`，名字被 LISA 转成小写（`Gemini-2.5-Pro` 一例锁定这一点；网关按大小写比较名字，T05-5 的后续）；
+    `gpt-*`、`o3-*` 与 `@<服务商>/<模型>` → `/compat/_auto/chat/completions`（即 `LISA_BASE_URL`，不是 `OPENAI_BASE_URL`），`Authorization: Bearer` 带 `LISA_API_KEY`（不是 `OPENAI_API_KEY`），别名在请求体里原样不变。T05 §4.5.4 写的“SDK 在其后拼 `/v1/messages`（待核实）”由此核实。
   - 计价（F25）：别名在 LISA 的价格表里没有行，按兜底费率估算，与任何未知模型相同。
-  - 在 LISA 副本上故意改动三处（summarize 改到 strong 档、`LISA_BASE_URL` 不再接住未知名字、别名不再算有凭据），检查都失败。
+  - 在 LISA 副本上故意改动四处（summarize 改到 strong 档、`LISA_BASE_URL` 不再接住未知名字、别名不再算有凭据、`LISA_BASE_URL` 这条路改用 `OPENAI_API_KEY`），检查都失败。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
 - **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件；probe 还从 LISA 构建出的 `classify.js` 读出 `*_WORDS` 词表，`check.py` 与移植里抄的词表逐个比对。所以 LISA 改了词表，两边要一起改。
-- **还没做**：§6.1 的 LD 检查（G-E2 一致性测试见 T11-14）。
+- **还没做**：§6.1 的 LD 检查；G-E2 的 LISA 侧已由 T11-14 接上（§8）。
 
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3
 

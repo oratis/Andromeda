@@ -490,7 +490,8 @@ LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每
 `@<provider>/<model>` 是网关的**模型别名**：`@` 不命中 LISA 任何内置前缀，于是落到 `LISA_BASE_URL` 兜底；网关在 `/compat/_auto`
 上按第一个 `/` 拆出服务商与上游模型名，并改写请求体的 `model` 字段（§4.6.4）。这就是 [02 §6.4](../02-target-architecture.md) L3 的退路，
 也让 xAI、Moonshot、DeepSeek 这些写死地址的预设**不需要等 L3**。LISA 对含 `@` 的模型名的表现已由 T11-11 的 `models.mjs` 核实：
-按兜底费率估算（价格表里没有行），经 `LISA_BASE_URL` 以 `LISA_API_KEY` 发到 `/compat/_auto`，请求体里的名字原样不变，`LISA_MODEL_SMALL` 设成别名时照样采用。L3 落地后本约定继续有效，不必迁移。
+按兜底费率估算（价格表里没有行），经 `LISA_BASE_URL` 以 `LISA_API_KEY` 发到 `/compat/_auto`，请求体里的名字原样不变，`LISA_MODEL_SMALL` 设成别名时照样采用。
+同一检查还锁定：LISA 发送 Gemini 名字之前把它转成小写（`normalizeModelId`），而网关按大小写比较模型名，所以路由里的 `gemini-*` 名字应写小写（校验或比较时按小写处理，T05-5 的后续）。L3 落地后本约定继续有效，不必迁移。
 
 #### 4.5.4 注入 LISA 的模型相关环境（T11 启动规格的一部分）
 
