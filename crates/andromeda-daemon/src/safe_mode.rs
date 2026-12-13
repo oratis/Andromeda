@@ -778,23 +778,31 @@ impl SafeMode {
 
     /// The kernel settled after its boot loop (`start_recovery`, F07
     /// §4.1): `service` (`andromedad`) is released as [`Self::clear`]
-    /// does, audited `safe_mode.cleared{how: "settled"}`. Two markers stay:
-    /// one whose automatic rollback is made but still waits for
-    /// `lisa.health`, left to [`Self::lisa_ready`] (F07 §4.3 step 2), and
-    /// one whose fallback needs a person: its pending item must not vanish
-    /// while the generation that looped stays current (#244, #345 review).
-    /// One with no attempt (a build that cannot roll back) or a fallback
-    /// that was not made or failed is released. `false` when nothing was.
+    /// does, audited `safe_mode.cleared{how: "settled"}`. Three markers
+    /// stay: one whose automatic rollback is made but still waits for
+    /// `lisa.health`, left to [`Self::lisa_ready`] (F07 §4.3 step 2); one
+    /// whose fallback needs a person: its pending item must not vanish
+    /// while the generation that looped stays current (#244, #345 review);
+    /// and one whose fallback wrote a generation that then failed its
+    /// checks or was interrupted (F07 §4.3 step 3, stay in safe mode). One
+    /// with no attempt (a build that cannot roll back) or a fallback that
+    /// wrote nothing (`NotMade`) is released. `false` when nothing was.
     ///
     /// # Errors
     /// As [`Self::clear`].
     pub async fn settled(&self, service: &str) -> Result<bool, String> {
         let waiting = matches!(
             self.marker().and_then(|m| m.auto_rollback),
-            Some(AutoRollback {
-                result: RollbackResult::RolledBack | RollbackResult::NeedsPerson,
-                ..
-            })
+            Some(
+                AutoRollback {
+                    result: RollbackResult::RolledBack | RollbackResult::NeedsPerson,
+                    ..
+                } | AutoRollback {
+                    result: RollbackResult::Failed,
+                    generation: Some(_),
+                    ..
+                }
+            )
         );
         if waiting {
             return Ok(false);
