@@ -614,6 +614,29 @@ class StageScriptTests(unittest.TestCase):
             self.assertEqual((dest / "usr/bin" / name).stat().st_mode & 0o7777, 0o755)
         self.assertEqual((dest / "usr/lib/andromeda/policy/builtin.toml").stat().st_mode & 0o7777, 0o644)
 
+    def test_completions_are_installed_for_each_shell(self):
+        # A CLI that has `completions` (T10-19): the probe finds it and each
+        # shell's script is installed where that shell looks, read-only.
+        cli = self.stage / "andromeda"
+        cli.write_text('#!/bin/sh\n[ "$1" = --version ] && exit 0\n'
+                       '[ "$1" = completions ] && case "$2" in bash|zsh|fish) '
+                       'echo "# andromeda completion for $2"; exit 0;; esac\nexit 2\n')
+        result, dest = self.stage_into()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("shell completions", result.stderr)
+        for shell, path in [("bash", "usr/share/bash-completion/completions/andromeda"),
+                            ("zsh", "usr/share/zsh/vendor-completions/_andromeda"),
+                            ("fish", "usr/share/fish/vendor_completions.d/andromeda.fish")]:
+            with self.subTest(shell=shell):
+                self.assertEqual((dest / path).read_text(), f"# andromeda completion for {shell}\n")
+                self.assertEqual((dest / path).stat().st_mode & 0o7777, 0o644)
+
+    def test_without_completions_the_gap_is_reported(self):
+        # The stand-in of setUp knows only --version.
+        result, dest = self.stage_into()
+        self.assertIn("T10-19: andromeda completions bash|zsh|fish", result.stderr)
+        self.assertFalse((dest / "usr/share/bash-completion").exists())
+
     def test_shims_exec_the_cli(self):
         _, dest = self.stage_into()
         shims = sorted(p.name for p in (dest / "usr/lib/andromeda/lisa-shim/bin").iterdir())
