@@ -906,7 +906,7 @@ impl ApprovalBroker {
   第 13 步建好监督器后装上生产实现 `start::KernelStopHooks`（§4.3 第 13 步）。经助手的部分随第 7 步的链接：
   代理的执行以 tool 账户运行（00 §2.2），所以 `kill_agents` 是 `kill_all{tool, block_new}`，`kill_harness` 是 `kill_all{harness}`，恢复时先 `unblock{tool}`。
   `kill_agents` 结束的 tool 服务不算崩溃（§4.6），`stop_services` 记下它们，恢复时拉起。
-  **还没接上的只剩网关的开关**（#315，第 10–11 步）：在它之前 T04-8 不算完成，F07-A16 的“停止期间没有模型请求”还达不到。
+  网关的开关也已接上（#315：`KernelStopHooks::gateway` 调 `GatewayStop::set_stopped`），钩子在第 13 步建好监督器时装上。
   在动作发生的那一刻检查标志的还有：执行与 apt（目前只在准备时检查一次，之后靠助手的派生冻结，所以依赖 `kill_agents` 成功），
   以及审批的决定与使用、变更的应用，它们合入时各自接上。调度器已接上：每次运行开始时、派生之前、派生返回之后各查一次（之后的那次查到就杀掉这次运行），见 §4.7。
 - **阻塞 I/O**：标志文件的写、改名与目录 fsync 在 `spawn_blocking` 里执行。

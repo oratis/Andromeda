@@ -527,9 +527,10 @@ pub fn start_services(s: &ServicesStart<'_>) -> Services {
 }
 
 /// The emergency stop's hooks in production (T04-8, T04 §4.9): what a stop
-/// and a resume do to step 13's services. The helper's `kill_all` and
-/// `unblock` come with step 7's link, and the gateway's switch with steps
-/// 10–11's gateway; until then those hooks do nothing.
+/// and a resume do to step 13's services: the helper's `kill_all` and
+/// `unblock` through step 7's link (with no helper connected they fail,
+/// and the stop is recorded incomplete), and the gateway's switch
+/// (`GatewayStop`, #315).
 pub struct KernelStopHooks {
     supervisor: Arc<Supervisor>,
     safe_mode: SafeMode,
