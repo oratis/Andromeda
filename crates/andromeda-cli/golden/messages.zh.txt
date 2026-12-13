@@ -211,6 +211,12 @@
 [Approvals::Cancelled] 没有做出任何决定。
 [Approvals::ReasonTooLong] 原因超过 500 个字符。
 [Approvals::DenyPrompt] 按回车拒绝，Ctrl-D 取消: 
+[Audit::NoRecords] 没有匹配的审计记录
+[Audit::More] 可能还有匹配的记录；保持同样的过滤条件，用 --after-seq 48236 继续
+[Audit::More] 可能还有更早的匹配记录；保持同样的过滤条件，用 --before-seq 48236 继续
+[Audit::More] 可能还有匹配的记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页
+[Audit::ScanLimitHit] andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录
+[Audit::Reconnecting] andromedad 没有应答；5 秒后重试
 [Exec::NotRun] 命令没有运行。
 [Exec::Invalid] 命令无法交给执行器：invalid or reserved environment variable name or value
 [Exec::Forwarded] 已向命令发送 SIGINT；再按一次 Ctrl-C 将其杀掉
@@ -395,6 +401,33 @@
 [Console::Refused]  没有做：the item is no longer pending (approved)
 [Console::Help]    1–7 Tab：切换屏 · j k ↑ ↓ g G PgUp PgDn：移动 · Enter Esc：详情、返回 · a s d：批准一次、本会话内允许、拒绝 · Space D：标记、拒绝已标记（没有批量批准）· / 过滤 · h 已处理 · x 原始 JSON · r 刷新 · q 退出 · 按任意键关闭
 [Console::Later]    第 3 屏随下一个 console 工作项（T10-16）提供。
+[Rescue::RollbackPrompt] 将生成一个新代际，内容等于代际 15（当前是 17）。不跑软件包步骤，现在和下次启动都不验证它。继续？[y/N] 
+[Rescue::ResetRoutesPrompt] 将生成一个新代际，把 models/providers.toml 与 models/routes.toml 换回出厂层的内容（当前是 17）。继续？[y/N] 
+[Rescue::LisaPrompt] LISA_HOME 下所有不受代际跟踪的内容都会被删除：LISA 的记忆、SOUL、会话与任务。受跟踪的 12 个路径保留。输入 lisa 继续：
+[Rescue::NoGood] 没有标记为良好的代际（generations/good 不存在）：用 --to <N> 指定一个。
+[Rescue::StoreRecoveryPending] 之前有一次生效被中断，andromedad 下次启动时会把它做完。先启动一次 andromedad，再重新运行这一步。什么都没有改动。
+[Rescue::StoreRefused] 能力存储拒绝了这一步（not_found）：generation 40 does not exist
+[Rescue::DriftAdopted] LISA 改过 2 个技能文件：代际 18 把它们收进来，并标记为有污点（是 LISA 写的）。
+[Rescue::DriftReverted] LISA 改过的 1 个受保护路径已还原。
+[Rescue::DriftUnreverted] tools/web.toml 没能还原（permission denied），另有 1 个也没有：回滚没有执行。
+[Rescue::NotRecorded] 它的审计记录写不进去（disk full）。已做的不会撤回；新代际的日志也留着，andromedad 下次启动时补记（标为 recovered）。
+[Rescue::RolledBack] 代际 18 已激活，内容等于代际 15。
+[Rescue::StoreLeaves] 没有跑软件包步骤，也没有验证新代际，下次启动也不会。andromedad 起来后用 `andromeda doctor` 检查。
+[Rescue::RoutesReset] 代际 18 已激活：models/providers.toml 与 models/routes.toml 已换回出厂层的内容。
+[Rescue::RoutesAlready] 模型路由已经是出厂层的内容：没有可重置的。
+[Rescue::RollbackAlready] 那个代际的内容已经在生效：没有可回滚的。
+[Rescue::LisaRemoved] 已删除：memory/notes.md
+[Rescue::LisaCleared] 已从 LISA_HOME 删除 3 个路径；受代际跟踪的保留。
+[Rescue::ResetRoutesOnline] andromedad 在运行：经变更重置路由（`andromeda change propose`），或停掉 andromedad 后再运行 `rescue reset-routes`。
+[Rescue::RollbackDone] 代际 18 已激活；andromedad 像对待任何一次生效那样验证它。
+[Rescue::RollbackOnlinePrompt] 将生成一个新代际，内容等于代际 15（当前是 17）；andromedad 像对待任何一次生效那样验证它。继续？[y/N] 
+[Rescue::RollbackNotServed] 这个 andromedad 还不提供 POST /v2/generations/rollback：什么都没改。停掉它，在直接模式里运行 `rescue rollback`。
+[Rescue::GenerationUnknown] 没有代际 40（从未生成，或已被清理）：当前与良好的代际见 `andromeda rescue status`。什么都没有改动。
+[Rescue::DriftNotRecorded] drift.reverted 写不进审计日志（disk full）：LISA 改过的内容已还原，但回滚没有执行。
+[Rescue::LisaLeft] 没有删除：/srv/andromeda/lisa/.andromeda-removing-aside-7-0（cannot be opened: permission denied）
+[Rescue::LisaNotCleared] LISA 的 1 个路径删不掉（见上）：LISA_HOME 还没有回到出厂状态。以 root 重新运行，或手工删除它们。
+[Rescue::SafeModeStays] 安全模式仍然开着（kernel/safe-mode）：andromedad 启动后仍会扣住它点名的服务。确认这个代际是你要的之后，用 `andromeda rescue clear-safe-mode` 清除。
+[Rescue::RollbackNeedsTarget] rescue rollback 需要 --last-good 或 --to <N>（N 至少为 1）。
 [Rescue::ResetEmpties]   清空  /srv/andromeda/generations
 [Rescue::ResetKeeps] 保留：审计、kernel/.lock、VERSION 与 logs/rescue.log。下次启动等同首次启动：生成新的内核签名密钥、第 1 代、空的 lisa/，审计链接着原链。
 [Rescue::ResetKeeps] 保留：审计、kernel/.lock、VERSION 与 logs/rescue.log，以及工作区。下次启动等同首次启动：生成新的内核签名密钥、第 1 代、空的 lisa/，审计链接着原链。
@@ -404,7 +437,6 @@
 [Rescue::ResetLeft]   留下  /srv/workspace/mnt：another filesystem or a mount point
 [Rescue::ResetDone] 出厂重置完成：删除了 412 项。
 [Rescue::ResetDone] 出厂重置完成：删除了 410 项，留下 1 项（见上；属于状态卷的请手工删除）。
-[Rescue::ResetDirectPending] 直接模式下的 factory-reset --level lisa 需要 T08 的离线代际接口，本版还没有：什么都没改。andromedad 运行时可以在线做 --level harness。
 [Rescue::ResetOnlineOnlyHarness] factory-reset --level all 只在 andromedad 停止时（直接模式）可用：请先停掉它再运行。
 [Rescue::ResetHarnessDone] 第 18 代的内容等于出厂（第 1 代）；andromedad 验证后生效。
 [Rescue::ResetHarnessDone] 已生成一个内容等于出厂（第 1 代）的代际；andromedad 验证后生效。
