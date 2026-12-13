@@ -134,6 +134,28 @@
 [Keys::RemovePrompt] Deleting cannot be undone (rolling back a generation does not restore keys). Continue? [y/N] 
 [Keys::RemoveNeedsYes] Deleting anthropic_api_key needs a confirmation: pass --yes when there is no terminal to confirm on.
 [Keys::Removed] Deleted anthropic_api_key.
+[Keys::FileNotOwned] The key file belongs to another user: it must be yours or root's.
+[Keys::SetupWizardLater] The interactive wizard is not built yet (T10-5 part 2). Run `andromeda setup --non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]`, or `andromeda keys add`.
+[Keys::SetupNeedsFlags] setup --non-interactive needs --provider and --key-file.
+[Keys::SetupStopped] Andromeda is in emergency stop: nothing was written. Resume it first (`andromeda resume`).
+[Keys::SetupNotServed] This andromedad does not serve GET /v2/models/routes yet: nothing was written.
+[Keys::SetupNotServed] This andromedad does not serve POST /v2/changes yet: the key is stored; the routes are unchanged.
+[Keys::SetupNotEnabled] Provider local is not enabled: setup --non-interactive does not enable providers (the interactive wizard will). Nothing was written.
+[Keys::SetupNeedsModel] --model is needed: the built-in registry suggests no model for anthropic. Nothing was written.
+[Keys::SetupUnroutable] LISA cannot route this model to anthropic (it recognises the provider by the claude- prefix). Choose another model. Nothing was written.
+[Keys::SetupModelNotListed] claude-mock-x is not in the model list anthropic returned: the key is stored, the routes are unchanged (the activation's model.route check would fail).
+[Keys::SetupRoutesKept] Routes exist and no --model was given: only the key was stored; the routes are unchanged.
+[Keys::SetupActivated] Generation 2 is active (change 0b6f2c1e): chat · plan · execute · triage · summarize → anthropic claude-mock-x. It passed its verification.
+[Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet: it was withdrawn. The key is stored; the routes are unchanged.
+[Keys::SetupNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet: it could not be withdrawn and waits for an approval, but approving it applies nothing. The key is stored; the routes are unchanged.
+[Keys::SetupRefused] andromedad refused change 0b6f2c1e (manifest_invalid): the key is stored; the routes are unchanged.
+[Keys::SetupRolledBack] Change 0b6f2c1e was rolled back: the new generation failed its verification (model.route failed). The key is stored; the routes are as they were.
+[Keys::SetupSuperseded] Another generation was activated while change 0b6f2c1e waited: it was not applied. Run the command again.
+[Keys::SetupUnverified] Generation 2 (change 0b6f2c1e) was applied, but its verification failed and it could not be rolled back (verification_unrecovered): the current generation needs a person. `andromeda doctor` shows what fails; `sudo andromeda rescue rollback --last-good` returns to the last good generation.
+[Keys::SetupUnknown] Change 0b6f2c1e was submitted, but what became of it is not known (the connection closed): `andromeda doctor` shows the current generation.
+[Keys::SetupUnclear] andromedad's answer about change 0b6f2c1e did not carry change.digest: the key is stored; nothing was applied.
+[Keys::SetupUnclear] andromedad answered the change without change.id: the key is stored; whether the change was submitted is not known, and nothing was applied.
+[Keys::SetupUnclear] andromedad's answer did not carry generation: nothing was written.
 [Keys::ProbeFailed auth_failed] openrouter ✘ authentication failed (HTTP 401): the key is invalid or revoked. Enter it again with `andromeda keys add openrouter`.
 [Keys::ProbeFailed auth_failed] openrouter ✘ authentication failed: the key is invalid or revoked. Enter it again with `andromeda keys add openrouter`.
 [Keys::ProbeFailed network] openrouter ✘ network error: could not resolve openrouter.ai. Check this machine's DNS and outbound network; the key itself was not checked.
@@ -384,6 +406,7 @@
 [Rescue::RoutesOnlineUnknown] Change 0b6f2c1e was submitted, but what became of it is not known (the connection closed): `andromeda rescue status` shows the current generation.
 [Rescue::RoutesOnlineUnverified] Generation 18 (change 0b6f2c1e) was applied, but its verification failed and it could not be rolled back (verification_unrecovered): the current generation needs a person. `andromeda doctor` shows what fails; `sudo andromeda rescue rollback --last-good` returns to the last good generation.
 [Rescue::RoutesOnlineUnclear] andromedad's answer about change 0b6f2c1e did not carry change.digest: nothing was applied; `andromeda rescue status` shows the current generation.
+[Rescue::RoutesOnlineUnclear] andromedad answered the change without change.id: whether it was submitted is not known, and nothing was applied.
 [Rescue::RoutesOnlineUnclear] andromedad's answer did not carry current: nothing was submitted.
 [Rescue::RoutesOnlineNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet (it cannot check a change's digest): it was withdrawn. Nothing was applied. To reset the routes, stop andromedad (restart the container, or `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`.
 [Rescue::RoutesOnlineNeedsApproval] andromedad asks for an approval of change 0b6f2c1e (adds_egress), which this CLI does not give a change yet (it cannot check a change's digest): it could not be withdrawn and waits for an approval, but approving it applies nothing. Nothing was applied. To reset the routes, stop andromedad (restart the container, or `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`.

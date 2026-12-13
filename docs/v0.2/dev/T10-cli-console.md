@@ -268,7 +268,23 @@ andromeda keys test [<PROVIDER>]
 - `--from-file` 拒绝组或其他用户可读的文件，并提示用完删除。
 - 向导的步骤与文案在 F01；本文只定参数。`--non-interactive` 用于镜像初始化与 CI。
 
-现状（T10-5，[`cmd/keys.rs`](../../../crates/andromeda-cli/src/cmd/keys.rs)）：`keys add`、`keys list`、`keys rm`、`keys test` 已实现；`setup` 仍待做（第 4 步写路由要用 T08 的变更管线，F01 §8 第 1 条）。与上文不同或补充之处：
+现状（T10-5，[`cmd/keys.rs`](../../../crates/andromeda-cli/src/cmd/keys.rs)）：`keys add`、`keys list`、`keys rm`、`keys test` 已实现；`setup` 的非交互形式在 CLI 一侧已实现（见下面的 **`setup`**），交互式向导（F01 §3.2）与已配置后的菜单是 T10-5 第二部分。
+**依赖（#434 评审）**：`setup` 要用的 `GET /v2/models/providers`、`GET /v2/models/routes` 与 `POST /v2/models/probe` 在 `endpoints.rs` 里登记了，但 `andromedad` 还没有路由它们（T04 §4.3 第 10 步“没有接的部分”；端点本身是 T05-12、T05-13），今天回 404，所以 `setup` 总在读服务商列表处停下，退出码 7，什么都不写。路由它们之后才能端到端使用，CLI 不必再改。与上文不同或补充之处：
+- **`setup`**（[`cmd/setup.rs`](../../../crates/andromeda-cli/src/cmd/setup.rs)，F01 §3.4）：`setup --non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]`。不带 `--non-interactive` 时说明向导是第二部分，退出码 2。
+  - 不需要写入就能拒绝的先查，读 key 之前：紧急停止（`GET /v2/health` 的 `stopped.active`，退出码 9，F01-A15；只有明确为 `false` 才继续，缺失或不是布尔时退出码 1，ADR 0007）；服务商须在 `GET /v2/models/providers` 里（否则退出码 7）且已启用（否则退出码 2：非交互形式不启用服务商，`local` 的启用随向导）；
+    要写路由时须有模型：`--model`，否则在还没有显式路由时取注册表的 `suggested.strong`，都没有则退出码 2（“需要 --model”）；已有路由而没给 `--model` 时只录 key、路由不变。
+    `GET /v2/models/routes` 须是读得懂的形状：`generation`；`routes`、`fallback`、`allow` 是数组，每条路由有字符串的 `purpose`、`provider`、`model` 与布尔的 `inherited`，每个 fallback 有 `provider`、`model`，每个 allow 有 `provider` 与字符串数组 `models`；否则说出缺了哪项、退出码 1、什么都不写（缺了 `inherited` 会把显式路由当成继承的，从而改掉已有路由）。模型须能被 LISA 路由到该服务商（T05 §4.5.3：`anthropic` 族要 `claude-`、`gemini` 族要 `gemini-` 前缀，否则退出码 2）。
+  - key 照 `keys add` 的方式取：参数里的 key 拒绝且不回显；`--key-file <PATH>` 须是普通文件、属主为调用者或 root、属组与其他用户不可读，在打开的文件上检查；`-` 从 stdin 读到结束（stdin 是终端时拒绝）。存在服务商引用的名称下（`PUT /v2/secrets/{name}`，`source` 为 `file` 或 `stdin`），文件来源时提示删除。
+  - 探测带上路由要用的模型（`POST /v2/models/probe {"provider","model"}`）：失败，或服务商列表里没有这个模型（`model_listed: false`，激活的 `model.route` 验证同样会失败），key 保留、不写路由，退出码 8；探测端点不存在（404）时说明未验证并继续。
+  - 路由（T05 §4.5.1）：`chat` 与 `triage` 都是这个服务商与模型（plan、execute、summarize 继承它们），今天显式写着的其他用途（如 `embed`）保留，`[fallback]` 与 `[[allow]]` 照 `GET /v2/models/routes` 编译出的样子保留；以文本写出（CLI 的 `toml` 只解析）。
+    作为 operator 的变更提交与应用（与 `rescue reset-routes` 在线形式共用的 [`opchange`](../../../crates/andromeda-cli/src/cmd/opchange.rs)）：主体分离完整时由 andromedad 自己批准（T02 §4.10 第 3 行）；T02 要求批准时撤回变更、退出码 5，路由不变；
+    被拒绝时退出码 5（deny 或策略码）或 1（校验）；提交时基准代际已过期（`rejected` 且原因码为 `generation_conflict`）与应用时 409 一样算被取代，退出码 6、重新运行；验证失败已回滚 8；被别的代际取代 6；已应用但验证失败且没能回滚 8（给出 `doctor` 与 `rescue rollback --last-good`）；没有应答 1，点名变更。key 存入之后的失败都说 key 已保存、路由不变（不说“什么都没有写入”）；应答缺字段时，提交之后的说不知道变更是否已提交、什么都没有应用。成功时 `已激活代际 N（变更 …）：chat · plan · execute · triage · summarize → <服务商> <模型>。验证通过。`
+  - `--json`：stdout 一个对象 `{"secret","created","probe","change","generation","routes"}`（`routes` 为之后的 `GET /v2/models/routes`；只录 key 时为之前的、`change` 与 `generation` 为 `null`）。
+    key 存入之后的每种失败（探测出错或失败、变更被拒、被取代、回滚、未验证、没有应答）也先输出这个对象，`change` 为提交了的变更（没有则 `null`），`generation` 为已应用但未验证的代际（否则 `null`），`routes` 为 `null`，再以对应的退出码结束。
+  - 测试（`tests/setup.rs`，真实二进制 + UNIX socket 上脚本化的 andromedad）：录 key（来源 `file`）、带模型探测、路由变更的内容与 `expected_digest`、生成代际 4，`--json` 的形状，key 不出现在任何输出；没给 `--model` 时取推荐、已有路由时只录 key；
+    十种不写入的拒绝（向导未做、参数里的 key、紧急停止、`health` 没有 `stopped.active`、未启用、未注册、没有模型、LISA 无法路由、路由视图缺 `inherited`、文件组可读），每种都没有 `PUT` 也没有变更；探测失败与模型不在列表时 key 保留、不提交变更；要求批准时撤回、退出码 5；验证失败回滚、退出码 8；
+    `every_outcome_of_the_change_has_its_exit`：变更的每种结果与退出码（过期基准 6、校验 1、deny 5、未知状态 1、409 取代 6、未验证 8），每种都只 `PUT` 一次 key；`json_reports_a_failure_after_the_key_is_stored`：`--json` 在回滚时输出点名变更的报告、在未验证时带上代际。
+    去掉紧急停止检查、`stopped.active` 缺失时的拒绝、前缀检查、`model_listed` 检查、`inherited` 的检查、过期基准的映射、未验证时的代际，各有测试失败。单元测试 `a_key_file_is_the_callers_or_roots`（root 的或调用者自己的，别的用户的拒绝，root 运行时也一样）。单元测试 `routes_toml_routes_every_purpose_and_keeps_the_rest`（解析回读、保留 embed/fallback/allow、引号转义）。
 - **`--yes`**：按 T10 §4.4 是全局参数（`andromeda --yes keys rm x` 与 `keys rm x --yes` 等价，#235 评审后改）。替换已有 key、删除 key 在终端上先问 `[y/N]`；没有终端（或用 `--stdin`、`--from-file`）时必须带 `--yes`，否则退出码 6。回答“否”或输入结束：`已取消`，退出码 1。
 - **密钥名**：`--name`；否则取 `GET /v2/models/providers` 里该服务商引用的 `secret`；拿不到服务商列表时才用 `<ID 中 - 换成 _>_api_key`。服务商 ID 与密钥名先在本地按 `ProviderId`、`SecretName` 校验（退出码 2），所以 `keys rm ../health` 之类不会发出任何请求。
 - **参数里的值一概不回显**（#235 评审后）：服务商 ID、`--name`、`keys rm` 的名称、`--from-file` 的路径不合法或读不了时，错误信息不引用这个值（它可能是放错位置的 key）；未注册的服务商也不引用。
@@ -1159,9 +1175,9 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
     - `awaiting_approval`（主体分离降级，或放宽了什么）：批准走 §4.6.3 的流程（协调方 2026-12-13），而那个流程**还不在本 CLI 批准变更**（变更的摘要含守护进程的分类，CLI 核对不了，见 `approvals approve`；在 CLI 批准变更是后续工作）。
       在 console 批准它什么都不会应用（没有自动应用，也还没有 `change apply`），重跑又会提交一个新变更，所以暂时 `POST /v2/changes/{id}/withdraw` 撤回它（协调方 2026-12-13 定为过渡做法；发布事项 35 落地后改为留着待批准，打印 `andromeda approvals approve <id>`、再 `andromeda change apply <id>`，退出 6，不等待也不轮询）；
       说出变更 id、T02 的原因码与是否撤回（没能撤回时说它在等待批准、但批准它什么都不应用），并指向直接模式：停掉 andromedad，再 `sudo andromeda rescue reset-routes`；什么都不应用、退出 5（§4.4 第 5 行）。`--yes` 不批准任何东西；
-    - `rejected`：`decision.effect` 为 `deny` 或原因码是策略码（`failure.rs`）时退出 5；否则（`decision` 为空，如校验失败）退出 1，与 422 `invalid_change` 相同；原因码取 `decision.reasons`，没有时取 `result.code`；不应用；
+    - `rejected`：原因码为 `generation_conflict`（提交时基准代际已过期，#434 评审）时与应用时的 409 相同，没有应用、退出 6、重新运行；否则 `decision.effect` 为 `deny` 或原因码是策略码（`failure.rs`）时退出 5；否则（`decision` 为空，如校验失败）退出 1，与 422 `invalid_change` 相同；原因码取 `decision.reasons`，没有时取 `result.code`；不应用；
     - 其他状态说结果不知道、点名变更、退出 1。
-    应答缺 `current`、`id` 或 `digest` 时说出缺了哪项（有变更 id 时点名它）、退出 1。
+    应答缺 `current`、`id` 或 `digest` 时说出缺了哪项（有变更 id 时点名它）、退出 1；缺 `current` 时什么都没有提交，提交的应答缺 `id` 或 `digest` 时说不知道变更是否已提交、什么都没有应用。
   - 然后（变更已是 `approved`，不会再回到待批准）`POST /v2/changes/{id}/apply {"expected_digest"}`（时限 15 分钟：激活、重载与验证，`model.route` 在内，F07-A7）。结果按 ADR 0007 照实说：
     - 200 `applied`：给出新代际，退出 0；`result.verified` 为 `false`（验证失败且没能回滚，`verification_unrecovered`）时说“已应用但验证失败，当前代际需要人来处理”，并给出 `andromeda doctor` 与回到最近良好代际的 `sudo andromeda rescue rollback --last-good`，退出 8；
     - 422 `invalid_change` 且 `details.reason` 为 `verification_failed`：验证失败、已回滚，路由保持原样，退出 8；
@@ -1180,7 +1196,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   `reset_routes_online_submits_and_applies`（只 `put` 不同的那个文件，内容是出厂层的字节；T02 允许时不经批准直接应用，应用带 `expected_digest`；输出新代际与覆盖留着的说明；把提交的操作交给存储本身在孪生卷上提议并生效，模型文件与出厂层逐字节相同、其余与密钥不变）、
   `reset_routes_online_withdraws_a_change_that_needs_an_approval`（`awaiting_approval` 时撤回变更、点名变更与原因码并指向直接模式、退出 5，`--yes` 下也不发 `decide`、不应用；撤回被拒时说批准它什么都不应用）、
   `reset_routes_online_says_what_became_of_the_change`（都用守护进程真实的应答形状：`verified: false` 退出 8，`--json` 也是 8、stdout 一个对象；422 `verification_failed` 说已回滚、退出 8；409 `generation_conflict` 退出 6；连接断开说结果不知道并点名变更）、
-  `reset_routes_online_refusals_and_nothing_to_do`（201 `rejected` 不应用，校验失败退出 1，`deny` 或策略码退出 5；缺 `current` 什么都不提交；已等于出厂层时不提交）、
+  `reset_routes_online_refusals_and_nothing_to_do`（201 `rejected` 不应用，校验失败退出 1，`deny` 或策略码退出 5，`generation_conflict` 退出 6、说重新运行；缺 `current` 什么都不提交；已等于出厂层时不提交）、
   `reset_routes_online_reads_only_the_current_generations_view`（`harness` 链接是另一代的视图时退出 6、什么都不提交）；单元测试 `resets_make_the_files_the_factorys`、`view_name_is_the_current_generations`（别的代际、`harness.d` 之外、不直接在里面的目标都拒绝）、`view_files_trust_nothing_they_meet`（链接的文件、`models/` 或视图本身，FIFO 不阻塞，目录，超过 1 MiB，都拒绝；去掉 `O_NOFOLLOW` 时它失败）、`base64_is_rfc_4648`、
   `factory_reset_harness_and_lisa_in_direct_mode`（无终端无 `--yes` 拒绝；`lisa` 删掉未跟踪的 `memory/`、保留受跟踪的技能，`--keep-workspace` 提示后忽略；`harness` 回到第 1 代）、
   `a_rollback_over_drifted_skill_text_takes_it_in_first`（`drift.adopted` 的代际标记有污点，然后回滚）、
@@ -1208,7 +1224,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - 守护进程不可达、连接失败、超时、传输中断、无应答、流中断、版本不符、应答不可读、请求无法构造这些本地失败也走目录（`failure::local_message`）；
     `ClientError` 的 `Display` 仍是英文，只给 `gate`（写给模型的固定英文，T11 §4.5.3）与日志用。
   - T10-4 评审后：消息里让用户运行的命令一律写在反引号里；测试从两种语言的全部样例里取出每个 `andromeda <命令>`，对照 clap 的命令树，
-    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `rescue` T10-17、`usage` T10-11、`setup` T10-5），
+    还没实现的必须列在带工作项编号的 `PLANNED` 里（目前 `change` T10-13、`usage` T10-11），
     命令落地时测试会要求把它从列表里删掉；`approval_required` 的说明改为 `andromeda approvals list`（T10 §4.6.3 的合法形式）。
   - golden 框架：`crates/andromeda-cli/golden/`，`UPDATE_GOLDEN=1` 时重写（`src/golden.rs`）；两种语言的全部消息各锁定为一个文件，每个变体与其中每个分支至少一个样例
     （变体名由一个穷尽匹配给出，缺样例时测试点名）；版本号在 golden 里写作 `<version>`。

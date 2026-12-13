@@ -2722,7 +2722,7 @@ fn reset_routes_online_says_what_became_of_the_change() {
 
 /// Rejected at submission is a refusal, nothing applied, with T10 §4.4's
 /// exits: T02's deny, or a policy code, 5; a validation refusal 1 (as 422
-/// `invalid_change`); an answer without `current` submits nothing; model
+/// `invalid_change`); a stale base (`generation_conflict`) superseded, 6; an answer without `current` submits nothing; model
 /// files already the factory's submit nothing, and say so.
 #[test]
 fn reset_routes_online_refusals_and_nothing_to_do() {
@@ -2775,6 +2775,26 @@ fn reset_routes_online_refusals_and_nothing_to_do() {
         &["--yes", "reset-routes"],
     );
     assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
+    // A stale base is no refusal of the change: superseded, run it again.
+    let stale = json!({"effect": "deny", "reasons": [{"code": "generation_conflict", "message": "x"}],
+                       "approval": null});
+    let (out, seen) = run(
+        "stale",
+        (200, applied(None)),
+        (
+            201,
+            submitted("rejected", &stale, &json!({"code": "generation_conflict"})),
+        ),
+        current,
+        &["--yes", "reset-routes"],
+    );
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("Run the command again"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(!seen.iter().any(|r| r.contains("/apply")), "{seen:?}");
 
     let (out, seen) = run(
         "no-current",
