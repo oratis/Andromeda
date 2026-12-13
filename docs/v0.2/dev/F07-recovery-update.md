@@ -79,7 +79,7 @@ LISA 连不上任何模型时无法经对话自修复（02 §3）。原因与恢
 | 紧急停止中 | 503 `stopped` | `andromeda resume` |
 
 `rescue reset-routes`：生成一个新代际，去掉 `models/providers.toml` 与 `models/routes.toml` 两个文件的覆盖，使其等于出厂层；**密钥不动**。
-在线模式下等价于操作员提交并应用这项变更（操作员提出的变更不需确认，T02 §4.10 第 3 行），验证项 `model.route` 会立即探测默认路由；
+在线模式下等价于操作员提交并应用这项变更（操作员提出的变更不需确认，T02 §4.10 第 3 行），验证项 `model.route` 会立即探测默认路由（**待实现**，负责 Track C：`rescue reset-routes` 目前在线时拒绝，T10 §4.8）；
 直接模式下不跑验证，留待下次启动（T10 §4.8）。之后若出厂路由用到的服务商没有 key，`doctor` 会指明该录入哪一个。
 
 ### 3.5 `andromedad` 起不来
