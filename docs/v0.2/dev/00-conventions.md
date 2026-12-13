@@ -215,9 +215,15 @@ Android 单 UID，无法用对端凭据区分，改用按主体发放的令牌�
 | `127.0.0.1:5900` | RFB | 远程查看（仅 `gui` profile） | 默认开启密码认证，见 T13 | T13 |
 | vsock 端口 7790 | 握手后为 HTTP | 宿主通道（仅 macOS guest） | 握手核对宿主身份，之后识别为 `host` | T04 §4.10、T14 |
 
+`viewer.sock` 在 v0.2.0 **默认关闭**（协调方决定，2026-12-06：它是 0666、不认证的）：部署配置的 `[listen] viewer` 写上套接字路径才开，省略或为空都不开（T04 §4.2）。
+
 ### 4.3 端点注册表
 
 “主体”一栏是**允许调用的主体**；未列出的主体一律 403 `forbidden`。请求与响应体的定义在所属模块文档里。
+
+**`viewer` 的例外（v0.2.0，协调方决定，2026-12-06）**：一行列了 `viewer` 还不够，只有处理函数为 `viewer` 脱敏、并已登记脱敏器的行才对它提供服务，其余行对 `viewer` 一律 403 `forbidden`（T04 §4.5）。
+v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名单）、`/v2/approvals` 与 `/v2/approvals/{id}`（F04 §5.4）、`/v2/services`（每个服务只有名称、是否关键与状态，#266）；
+下表其余列了 `viewer` 的行（姿态、变更、代际、harness、模型、用量、事件）在登记脱敏器之前对它都是 403。§2.3 的 viewer 一栏同样以此为准。
 
 | 方法 | 路径 | 主体 | 作用 | 模块 |
 |---|---|---|---|---|
@@ -238,9 +244,9 @@ Android 单 UID，无法用对端凭据区分，改用按主体发放的令牌�
 | GET | `/v2/approvals/{id}` | 同上 | 详情，含参数摘要与差异；支持 `wait_seconds` | F04 / T04 |
 | POST | `/v2/approvals/{id}/decide` | operator、host | 批准或拒绝，须回传摘要（调用：T02 §4.12 的 `approval_digest`；变更：T08 §4.5 的变更摘要） | F04 / T04 |
 | POST | `/v2/approvals/{id}/cancel` | harness（仅自己会话）、operator、host | 撤销尚未决定的事项（例如等待它的钩子已超时） | F04 |
-| POST | `/v2/approvals/{id}/signed-decide` | operator、host、harness（仅自己会话） | 提交已登记设备签名的决定；凭据是签名，调用方只是信使（M5） | F04 |
-| GET、POST | `/v2/approvers` | operator、host | 列出、登记审批设备（M5） | F04 |
-| POST | `/v2/approvers/{id}/revoke` | operator、host | 吊销审批设备（M5） | F04 |
+| POST | `/v2/approvals/{id}/signed-decide` | operator、host、harness（仅自己会话） | 提交已登记设备签名的决定；凭据是签名，调用方只是信使（推迟到 v0.4，F04 §10 第 5 条） | F04 |
+| GET、POST | `/v2/approvers` | operator、host | 列出、登记审批设备（推迟到 v0.4，F04 §10 第 5 条） | F04 |
+| POST | `/v2/approvers/{id}/revoke` | operator、host | 吊销审批设备（推迟到 v0.4，F04 §10 第 5 条） | F04 |
 | POST | `/v2/changes` | harness、operator | 提出变更 | T08 |
 | GET | `/v2/changes`、`/v2/changes/{id}` | harness、operator、host、viewer | 查询变更 | T08 |
 | POST | `/v2/changes/{id}/preview` | harness、operator | 预览差异与校验结果 | T08 |

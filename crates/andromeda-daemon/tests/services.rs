@@ -142,6 +142,7 @@ fn supervisor(kernel: &andromeda_daemon::boot::Booted, logs: &std::path::Path) -
             &(Arc::new(kernel.audit.clone()) as Arc<dyn ServiceAudit>),
             &cfg,
             logs,
+            None,
         )
         .unwrap(),
     )
@@ -293,4 +294,54 @@ async fn only_humans_reach_services_and_a_stop_blocks_restarts() {
     assert_eq!((status, body["error"].as_str()), (503, Some("stopped")));
     let (status, _) = call(&router, f.me + 3, "GET", "/v2/services", "").await;
     assert_eq!(status, 200);
+}
+
+/// The viewer's view (`VIEWER_REDACTORS`, coordinator 2026-12-06): each
+/// service's name, criticality and state, and nothing else (no pid, exit
+/// details, reason or log path); the operator gets the whole record.
+#[tokio::test]
+async fn the_viewer_sees_names_criticality_and_states_only() {
+    use andromeda_daemon::listen::Caller;
+    use andromeda_daemon::peer::ListenerKind;
+    use axum::extract::{Extension, State};
+    use http_body_util::BodyExt as _;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let logs = tempfile::tempdir().unwrap();
+    let sup = supervisor(&kernel, logs.path());
+    let list = |principal, listener| {
+        let state = andromeda_daemon::services::ServicesState {
+            supervisor: Some(Arc::clone(&sup)),
+            audit: kernel.audit.clone(),
+        };
+        let caller = Caller {
+            principal,
+            uid: None,
+            listener,
+        };
+        async move {
+            let response = andromeda_daemon::services::list(State(state), Extension(caller)).await;
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    let viewer = list(andromeda_core::Principal::Viewer, ListenerKind::Viewer).await;
+    for service in viewer["services"].as_array().unwrap() {
+        let mut keys: Vec<&str> = service
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["critical", "name", "state"], "{service}");
+    }
+    assert_eq!(
+        viewer["services"].as_array().map(Vec::len),
+        Some(1),
+        "{viewer}"
+    );
+    let operator = list(andromeda_core::Principal::Operator, ListenerKind::Control).await;
+    assert!(operator["services"][0].get("log").is_some(), "{operator}");
+    kernel.stop("test").await;
 }

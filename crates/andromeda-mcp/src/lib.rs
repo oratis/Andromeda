@@ -11,6 +11,7 @@
 //! an async runtime (T10 §9 Q1): the `andromeda` binary stays free of a
 //! runtime, and the server never handles more than a few calls at once.
 
+pub mod change;
 pub mod exec;
 #[cfg(test)]
 mod golden;
@@ -32,13 +33,14 @@ pub use session::{CALL_REUSE, Resolution, input_digest};
 
 use serde_json::Value;
 
-/// Every tool this server offers, in T09 §4.5.1's order: execution (T09-5)
-/// and the queries (T09-4). Changes and generations (T09-6, T09-7) join at
-/// M2. Their names, descriptions and schemas are what the model reads, so
+/// Every tool this server offers, in T09 §4.5.1's order: changes and
+/// generations (T09-6), execution (T09-5) and the queries (T09-4). Their
+/// names, descriptions and schemas are what the model reads, so
 /// `golden/tools-list.json` locks them (T09 §6).
 #[must_use]
 pub fn tools() -> Vec<Tool> {
-    let mut tools = exec::tools();
+    let mut tools = change::tools();
+    tools.extend(exec::tools());
     tools.extend(query::tools());
     tools
 }
@@ -78,6 +80,23 @@ pub trait ControlApi: Send + Sync {
     /// Returns an [`ApiError`] for any failure; the server maps it to a tool
     /// error (T09 §4.4.4).
     fn request(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError>;
+
+    /// [`ControlApi::request`] for a request the daemon may take long to
+    /// answer (a change's apply, T09 §4.5.2): the whole exchange may last
+    /// `deadline`, silent in between. Required, with no default: a client
+    /// that fell back to [`ControlApi::request`] would give up on a long
+    /// apply after the ordinary limit, and every test would stay green
+    /// (#306 re-review).
+    ///
+    /// # Errors
+    /// As [`ControlApi::request`].
+    fn request_within(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        deadline: std::time::Duration,
+    ) -> Result<Value, ApiError>;
 
     /// Sends one request whose 2xx answer is NDJSON (`POST /v2/exec`, T06
     /// §4.12.6) and returns its lines as they arrive. A stream that breaks

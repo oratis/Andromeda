@@ -59,16 +59,28 @@ fn unavailable() -> Response {
     )
 }
 
-/// `GET /v2/services`.
-pub async fn list(State(s): State<ServicesState>) -> Response {
+/// `GET /v2/services`. The viewer (`VIEWER_REDACTORS`) sees each
+/// service's name, criticality and state only: no pids, exit details,
+/// reasons or log paths, which can name files and accounts.
+pub async fn list(
+    State(s): State<ServicesState>,
+    Extension(caller): Extension<Caller>,
+) -> Response {
     let Some(supervisor) = s.supervisor else {
         return unavailable();
     };
     let now = Utc::now();
+    let viewer = caller.principal == andromeda_core::Principal::Viewer;
     let services: Vec<Value> = supervisor
         .status()
         .iter()
-        .map(|status| service(status, now))
+        .map(|status| {
+            if viewer {
+                json!({"name": status.name, "critical": status.critical, "state": status.state})
+            } else {
+                service(status, now)
+            }
+        })
         .collect();
     Json(json!({
         "sampled_at": now.to_rfc3339_opts(SecondsFormat::Secs, true),

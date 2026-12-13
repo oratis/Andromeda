@@ -155,6 +155,9 @@ RUN --mount=type=bind,source=images/linux/packages/cli.txt,target=/tmp/cli.txt \
 # Accounts (00 §2.2, T12 §4.4). The numbers are defaults a build may move; the
 # code looks accounts up by name only. Every account is created locked (no
 # password); only agent has a shell, the one the executor runs commands with.
+# /etc/ld.so.preload ships empty, root's, 0644: ld.so reads it for every
+# program, and the apt channel binds it read-only only if it exists (T06
+# §4.4.3, T06-18), so it must be there from the first run.
 ARG UID_ANDROMEDA=950
 ARG UID_LISA=951
 ARG GID_OPERATORS=952
@@ -175,7 +178,8 @@ RUN groupadd --system --gid "$UID_ANDROMEDA" andromeda \
  && install -d -m 0750 -o root -g andromeda /etc/andromeda \
  && install -d -m 0755 -o andromeda -g andromeda /var/lib/andromeda \
  && install -d -m 0700 -o root -g root /var/lib/andromeda-sandbox \
- && install -d -m 2775 -o agent -g andromeda-ws /workspace
+ && install -d -m 2775 -o agent -g andromeda-ws /workspace \
+ && install -m 0644 -o root -g root /dev/null /etc/ld.so.preload
 # The state volume and the workspace stay empty mount points: the image never
 # writes into either (00 §3.3); andromeda-init and andromedad initialize them.
 # /var/lib/andromeda-sandbox is the helper's [spawner] state_dir (T06

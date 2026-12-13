@@ -7,6 +7,7 @@
 
 pub mod collect;
 pub mod decide;
+pub mod evaluate;
 pub mod footprint;
 mod hardware;
 pub mod hostfs;
@@ -18,6 +19,10 @@ pub mod report;
 
 pub use collect::{EnvProbe, LinuxProbe, ProbeContext, probe_for_current_platform};
 pub use decide::{Explain, PostureDecision, determine};
+pub use evaluate::{
+    Determined, Evaluated, Evaluator, MountWatch, Outcome, PostureDetermined, PostureView, Trigger,
+    view,
+};
 pub use hardware::{
     BootInfo, CpuInfo, DeviceInfo, HardwareIdentity, HardwareReport, MemoryInfo, OsFamily,
 };
