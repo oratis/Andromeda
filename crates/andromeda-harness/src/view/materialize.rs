@@ -695,10 +695,13 @@ fn update_factory(
 /// What making `generation` current as a factory update found (T08-14),
 /// re-derived from the store: for a start that made it current and ended
 /// before its `generation.activated` record was written (#410 review). The
-/// conflicts and a dropped overlay's reason are its metadata's;
-/// `conflicts_exact` is whether its parent's factory listing reads now (as
-/// at the update: listings are written once). `None` unless it is a
-/// `factory_update` generation.
+/// conflicts and a dropped overlay's reason are its metadata's.
+/// `conflicts_exact` is only claimed when known (ADR 0007): a dropped
+/// overlay's record has no conflicts, so exact; otherwise both factory
+/// listings must read now and the conflicts recomputed from them must be
+/// the stored ones, so an upper bound stored at an update whose old listing
+/// failed to read (even transiently) is never called exact. `None` unless
+/// it is a `factory_update` generation.
 ///
 /// # Errors
 /// Its metadata cannot be read.
@@ -711,19 +714,34 @@ pub fn factory_update_of(
         return Ok(None);
     }
     let overlay_dropped = meta.title.strip_prefix(DROPPED).map(str::to_owned);
-    let conflicts_exact = overlay_dropped.is_some()
-        || meta
-            .parent
-            .and_then(|parent| store.manifest(parent).ok())
-            .is_some_and(|parent| {
-                matches!(store.factory_index(&parent.factory_digest), Ok(Some(_)))
-            });
+    // A dropped overlay stores the whole dropped list, not `conflicting`:
+    // it re-derives as exact (zero conflicts), as when it was recorded.
+    let conflicts_exact = overlay_dropped.is_some() || recomputed_equal(store, generation, &meta);
     Ok(Some(FactoryUpdate {
         generation,
         conflicts: meta.factory_conflicts,
         overlay_dropped,
         conflicts_exact,
     }))
+}
+
+/// Whether `meta.factory_conflicts` (of the factory update `generation`) is
+/// what the parent's overlay and both factory listings give now; false
+/// when anything of that cannot be read.
+fn recomputed_equal(store: &GenerationStore, generation: GenerationId, meta: &Meta) -> bool {
+    let Some(parent) = meta.parent else {
+        return false;
+    };
+    let (Ok(parent), Ok(this)) = (store.manifest(parent), store.manifest(generation)) else {
+        return false;
+    };
+    let (Ok(Some(old)), Ok(Some(new))) = (
+        store.factory_index(&parent.factory_digest),
+        store.factory_index(&this.factory_digest),
+    ) else {
+        return false;
+    };
+    conflicting(&parent.entries, &old.changed(&new)) == meta.factory_conflicts
 }
 
 /// The `factory_update` generation an earlier start wrote for this layer

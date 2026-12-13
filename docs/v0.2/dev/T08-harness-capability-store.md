@@ -70,7 +70,7 @@ Andromeda 仓库里没有对应实现。可借鉴的两处：
     `summary` 写出保留的文件数，丢弃时写明覆盖被丢弃；启动日志另记一条警告。激活结果 `andromeda_daemon::boot::Activation`（`Booted.activated`）带全部冲突项（丢弃时为空）与 `conflicts_exact`。
     viewer 看到 `source`、`overlay`、两个数 `conflicts`、`conflicts_unlisted` 与 `conflicts_exact`（T03 §4.4.4、F06 §3.7）；`conflict_paths`（路径）与 `overlay_dropped`（原因，可能带路径）不给 viewer。
     **启动在两者之间结束时**（`ensure_active` 已让升级成为当前代际，记录还没写，或追加被拒）：之后的启动摘要不变、不再写；所以第 8 步在当前代际是 `factory_update` 时查审计里有没有它的 `generation.activated`
-    （从 `created_at` 之前最新的一条往后读），没有就按该代际的元数据补写一条（同样的字段与 `summary`，`conflicts_exact` 按父代际的出厂列表此刻能否读出；`andromeda_harness::view::factory_update_of`），只补一次（#410 评审，同 #219 的做法）。
+    （从 `created_at` 之前最新的一条往后读），没有就按该代际的元数据补写一条（同样的字段与 `summary`；`andromeda_harness::view::factory_update_of`）。补写时 `conflicts_exact` 只在确知时为 `true`：覆盖被丢弃的为 `true`（没有冲突项）；否则两份出厂列表此刻都要读得出，且由它们与父代际的覆盖重算的冲突项要与元数据里存的相同，任一读不出或存的是上限（升级时旧列表读不了，哪怕只是一时）都为 `false`（ADR 0007，Track B），只补一次（#410 评审，同 #219 的做法）。
     数据的形状锁在 andromedad 的 [`tests/golden/generation_activated.json`](../../../crates/andromeda-daemon/tests/golden/generation_activated.json)（首次启动、保留、丢弃、上限四种）。
   - **没有可用的旧列表**（列表出现之前的存储，或列表已损坏）：凡新出厂层里有的路径都算变化，冲突项只是上限（记录里 `conflicts_exact: false`）。这份列表只用来生成参考性的冲突项，损坏不会让启动失败。
 - **检查**：物化后检查一遍，缺省只检查本模块定义的清单能否解析（`harness.toml`、`packages.toml`、各 `tool.toml`，V5）；调用方可以换一个检查。

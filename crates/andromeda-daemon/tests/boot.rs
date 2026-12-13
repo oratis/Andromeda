@@ -4298,6 +4298,108 @@ async fn a_factory_update_without_its_record_gets_it_from_the_metadata_once() {
     assert_eq!(activations_of(&f, 3).len(), 1, "no second record");
 }
 
+/// #410 review (Track B, ADR 0007): a re-derived record claims exact
+/// conflicts only when known. Here the update ran while the old factory
+/// listing could not be read (a transient failure: it reads again by the
+/// next start), so the generation stores the upper bound (both overlay
+/// files under the new layer, though the update changed only one): the
+/// listings read now, but the conflicts recomputed from them differ, so
+/// the re-derived record says `conflicts_exact: false`.
+#[tokio::test]
+async fn a_re_derived_upper_bound_is_not_called_exact() {
+    use andromeda_core::GenerationId;
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, ensure_active};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let factory = f.dir.path().join("lib/defaults/harness/policy");
+    let confirm = fs::read_to_string(factory.join("50-confirm.toml")).unwrap();
+    let exec = fs::read_to_string(factory.join("30-exec.toml")).unwrap();
+    write_generation_files(
+        &f.home(),
+        2,
+        &[
+            (
+                "policy/30-exec.toml",
+                &format!("{exec}\n# the operator's\n"),
+            ),
+            (
+                "policy/50-confirm.toml",
+                &format!("{confirm}\n# the operator's\n"),
+            ),
+        ],
+    );
+    fs::write(
+        factory.join("50-confirm.toml"),
+        format!("{confirm}\n# a newer factory version\n"),
+    )
+    .unwrap();
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let digest = store
+        .manifest(GenerationId::new(1).unwrap())
+        .unwrap()
+        .factory_digest;
+    let listing = paths
+        .generations_dir()
+        .join("factory")
+        .join(format!("{digest}.json"));
+    let kept = fs::read(&listing).unwrap();
+    fs::write(&listing, "unreadable for now").unwrap();
+    let started = ensure_active(&store, &Layout::of(&paths), Utc::now()).unwrap();
+    let update = started.factory_update.expect("the update");
+    assert!(!update.conflicts_exact);
+    assert_eq!(update.conflicts.len(), 2, "the upper bound: {update:?}");
+    fs::write(&listing, kept).unwrap();
+
+    f.boot().await.unwrap().stop("test").await;
+    let records = activations_of(&f, update.generation.get());
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["data"]["conflicts"], 2);
+    assert_eq!(
+        records[0]["data"]["conflicts_exact"], false,
+        "{}",
+        records[0]
+    );
+}
+
+/// #410 review (Track B): a dropped overlay's generation stores the whole
+/// dropped list, not the recomputed conflicts; its re-derived record is
+/// what it reports when dropped: no conflicts, exact.
+#[tokio::test]
+async fn a_re_derived_dropped_overlay_is_exact() {
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, ensure_active};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[
+            ("harness.toml", "not toml ["),
+            ("notes/kept.txt", "the overlay's\n"),
+        ],
+    );
+    let notes = f.dir.path().join("lib/defaults/harness/notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("kept.txt"), "the factory's\n").unwrap();
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let started = ensure_active(&store, &Layout::of(&paths), Utc::now()).unwrap();
+    let update = started.factory_update.expect("the update");
+    assert!(update.overlay_dropped.is_some(), "{update:?}");
+
+    f.boot().await.unwrap().stop("test").await;
+    let records = activations_of(&f, update.generation.get());
+    assert_eq!(records.len(), 1, "{records:?}");
+    let data = &records[0]["data"];
+    assert_eq!(data["overlay"], "dropped");
+    assert_eq!(data["conflicts"], 0);
+    assert_eq!(data["conflicts_exact"], true, "{}", records[0]);
+}
+
 /// #410 review (ADR 0007): when the earlier factory layer's listing cannot
 /// be read (here it is damaged), every overlay path the new layer has is
 /// counted: the record says so (`conflicts_exact: false`, a flag viewers
