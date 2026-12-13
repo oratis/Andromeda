@@ -21,9 +21,17 @@
 //! `audit-verify`, a volume without a lock file) the reads run the same
 //! way as `[accounts] kernel`. A kernel account that is root is refused.
 //!
-//! Part 1 has `status`, `audit-verify`, `clear-stop` and
-//! `clear-safe-mode`; `rollback`, `reset-routes`, `fix-perms`,
-//! `restore-backup`, `factory-reset` and the menu come later (T10-17).
+//! `rescue fix-perms` is the one step that stays root (it changes owners,
+//! by descriptor only), with its `rescue.invoked` still written as the
+//! kernel account.
+//!
+//! It has `status`, `audit-verify`, `clear-stop`, `clear-safe-mode`,
+//! `fix-perms`, `restore-backup`, `factory-reset`, `rollback` and
+//! `reset-routes`. The steps on the capability store (`rollback`,
+//! `reset-routes`, `factory-reset --level harness|lisa`) go through T08's
+//! offline entry points in direct mode ([`store`]); online, `rollback` and
+//! `factory-reset --level harness` are `POST /v2/generations/rollback`.
+//! The menu comes later (T10-17).
 //! Every step that changes the volume first appends `rescue.invoked` to
 //! the audit log through T03's offline interface; when that cannot be
 //! written the step is not taken, unless `--without-audit` (then the
@@ -31,6 +39,10 @@
 
 mod direct;
 mod online;
+mod perms;
+mod reset;
+mod restore;
+mod store;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -57,6 +69,84 @@ pub(crate) enum RescueCommand {
     ClearStop(Audited),
     /// Remove the safe-mode marker (F07 §5.1).
     ClearSafeMode(Audited),
+    /// Put `kernel/`'s owners and modes back to what andromedad accepts
+    /// (00 §3.3): lists the changes, then asks (`--yes` skips).
+    FixPerms(FixPerms),
+    /// Undo committed migrations down to schema NAME (default VERSION − 1),
+    /// from the pre-migration backup (F07 §4.5; direct mode only).
+    RestoreBackup(RestoreBackup),
+    /// Back to the factory state at a level (F07 §3.8): `harness` (the
+    /// capability overlay), `lisa` (LISA's memory and sessions) or `all`
+    /// (a first start; the audit log stays).
+    FactoryReset(FactoryReset),
+    /// Activate an earlier generation's content as a new generation (T08
+    /// §4.10). In direct mode no package step runs and nothing verifies it.
+    Rollback(Rollback),
+    /// A new generation whose model providers and routes are the factory's
+    /// (F07 §3.1; direct mode only).
+    ResetRoutes(Audited),
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct Rollback {
+    #[command(flatten)]
+    to: RollbackTo,
+    #[command(flatten)]
+    audited: Audited,
+}
+
+#[derive(Debug, clap::Args)]
+#[group(required = true, multiple = false)]
+pub(crate) struct RollbackTo {
+    /// The generation marked good (`generations/good`).
+    #[arg(long)]
+    last_good: bool,
+    /// The generation whose content becomes current again.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    to: Option<u64>,
+}
+
+impl RollbackTo {
+    /// The target clap's group guarantees; never a silent `--last-good`
+    /// (#373 review): without one, a usage error.
+    fn target(&self, output: Output) -> Result<store::Target, CliError> {
+        if self.last_good {
+            return Ok(store::Target::LastGood);
+        }
+        self.to
+            .and_then(|n| andromeda_core::GenerationId::new(n).ok())
+            .map(store::Target::To)
+            .ok_or_else(|| failed(output, exit::USAGE, RescueMsg::RollbackNeedsTarget))
+    }
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct FactoryReset {
+    #[arg(long, value_enum)]
+    level: reset::Level,
+    /// With `--level all`: keep the workspace.
+    #[arg(long)]
+    keep_workspace: bool,
+    #[command(flatten)]
+    audited: Audited,
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct RestoreBackup {
+    /// The schema to go back to.
+    #[arg(value_name = "NAME")]
+    target: Option<u32>,
+    #[command(flatten)]
+    audited: Audited,
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct FixPerms {
+    /// List the changes only.
+    #[arg(long)]
+    dry_run: bool,
+    #[command(flatten)]
+    audited: Audited,
 }
 
 #[derive(Debug, clap::Args)]
@@ -82,18 +172,7 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
         };
     }
     if answers {
-        return match command {
-            RescueCommand::Status => online::status(context),
-            RescueCommand::ClearStop(_) => super::control::resume(context),
-            RescueCommand::ClearSafeMode(_) => online::clear_safe_mode(context),
-            // andromedad holds the lock; the chain is read only.
-            RescueCommand::AuditVerify => {
-                let volume = volume(output)?;
-                as_account(output, &volume.account, || {
-                    direct::audit_verify(output, &volume.paths)
-                })
-            }
-        };
+        return online_step(context, command);
     }
     let volume = volume(output)?;
     // As root, before anything on the volume is touched.
@@ -103,19 +182,48 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
     let invoker = rustix::process::getuid().as_raw();
     // Held until exit.
     let Some(lock) = direct::probe(output, &volume.paths)? else {
-        // Never started here: read only, and nothing is changed.
-        return match command {
-            RescueCommand::Status => as_account(output, &volume.account, || {
-                direct::status(output, &volume.paths, false, check)
-            }),
-            RescueCommand::AuditVerify => as_account(output, &volume.account, || {
-                direct::audit_verify(output, &volume.paths)
-            }),
-            RescueCommand::ClearStop(_) | RescueCommand::ClearSafeMode(_) => {
-                Err(direct::no_lock_file(output, &volume.paths))
-            }
-        };
+        return never_started(output, &volume, command, check);
     };
+    // The one step that stays root: it changes owners, by descriptor only;
+    // its `rescue.invoked` is written as the kernel account.
+    if let RescueCommand::FixPerms(fix) = command {
+        return perms::fix(
+            output,
+            &lock,
+            &volume.account,
+            fix.dry_run,
+            direct::Invoked::new(invoker, fix.audited.without_audit),
+            context.yes,
+        );
+    }
+    // The capability store: as the kernel account with the harness
+    // account's group, which only root can give (`store::run`).
+    if let Some((step, audited)) = store_step(output, command)? {
+        if let RescueCommand::FactoryReset(args) = command {
+            keep_ignored(output, args);
+        }
+        return store::run(
+            output,
+            &lock,
+            step,
+            direct::Invoked::new(invoker, audited.without_audit),
+            context.yes,
+        );
+    }
+    // Like fix-perms: `all` removes what every account owns, as root by
+    // descriptor only, its `rescue.invoked` written as the kernel account.
+    if let RescueCommand::FactoryReset(args) = command {
+        keep_ignored(output, args);
+        return reset::factory_reset(
+            output,
+            &lock,
+            &volume.account,
+            args.level,
+            args.keep_workspace,
+            direct::Invoked::new(invoker, args.audited.without_audit),
+            context.yes,
+        );
+    }
     let step = || match command {
         RescueCommand::Status => direct::status(output, lock.paths(), true, check),
         RescueCommand::AuditVerify => direct::audit_verify(output, lock.paths()),
@@ -131,9 +239,107 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             direct::Target::SafeMode,
             direct::Invoked::new(invoker, audited.without_audit),
         ),
+        RescueCommand::RestoreBackup(args) => restore::restore(
+            output,
+            &lock,
+            args.target,
+            direct::Invoked::new(invoker, args.audited.without_audit),
+            context.yes,
+        ),
+        RescueCommand::FixPerms(_)
+        | RescueCommand::FactoryReset(_)
+        | RescueCommand::Rollback(_)
+        | RescueCommand::ResetRoutes(_) => {
+            unreachable!("handled above, as root")
+        }
     };
     lock.as_owner(step)
         .map_err(|error| cannot_switch(output, &volume.account, &error))?
+}
+
+/// No lock file: andromedad never started on this volume. Read only, and
+/// nothing is changed.
+fn never_started(
+    output: Output,
+    volume: &Volume,
+    command: &RescueCommand,
+    check: Option<serde_json::Value>,
+) -> Result<(), CliError> {
+    match command {
+        RescueCommand::Status => as_account(output, &volume.account, || {
+            direct::status(output, &volume.paths, false, check)
+        }),
+        RescueCommand::AuditVerify => as_account(output, &volume.account, || {
+            direct::audit_verify(output, &volume.paths)
+        }),
+        RescueCommand::ClearStop(_)
+        | RescueCommand::ClearSafeMode(_)
+        | RescueCommand::FixPerms(_)
+        | RescueCommand::RestoreBackup(_)
+        | RescueCommand::FactoryReset(_)
+        | RescueCommand::Rollback(_)
+        | RescueCommand::ResetRoutes(_) => Err(direct::no_lock_file(output, &volume.paths)),
+    }
+}
+
+/// andromedad answers (T10 §4.8 step 2): each step through its endpoints,
+/// or refused where it needs andromedad stopped.
+fn online_step(context: &Context, command: &RescueCommand) -> Result<(), CliError> {
+    let output = context.output;
+    match command {
+        RescueCommand::Status => online::status(context),
+        RescueCommand::ClearStop(_) => super::control::resume(context),
+        RescueCommand::ClearSafeMode(_) => online::clear_safe_mode(context),
+        // andromedad running means its own check passed (T10 §4.8).
+        RescueCommand::FixPerms(_) => output.line(&Msg::Rescue(RescueMsg::PermsOnline)),
+        RescueCommand::RestoreBackup(_) => {
+            Err(failed(output, exit::CONFLICT, RescueMsg::RestoreOnline))
+        }
+        RescueCommand::FactoryReset(args) => {
+            keep_ignored(output, args);
+            reset::online(context, args.level)
+        }
+        RescueCommand::Rollback(args) => reset::online_rollback(context, args.to.target(output)?),
+        RescueCommand::ResetRoutes(_) => {
+            Err(failed(output, exit::CONFLICT, RescueMsg::ResetRoutesOnline))
+        }
+        // andromedad holds the lock; the chain is read only.
+        RescueCommand::AuditVerify => {
+            let volume = volume(output)?;
+            as_account(output, &volume.account, || {
+                direct::audit_verify(output, &volume.paths)
+            })
+        }
+    }
+}
+
+/// The step on the capability store `command` is in direct mode, if any.
+fn store_step(
+    output: Output,
+    command: &RescueCommand,
+) -> Result<Option<(store::Step, &Audited)>, CliError> {
+    Ok(match command {
+        RescueCommand::Rollback(args) => Some((
+            store::Step::Rollback(args.to.target(output)?),
+            &args.audited,
+        )),
+        RescueCommand::ResetRoutes(audited) => Some((store::Step::ResetRoutes, audited)),
+        RescueCommand::FactoryReset(args) => match args.level {
+            reset::Level::Harness => Some((store::Step::FactoryHarness, &args.audited)),
+            reset::Level::Lisa => Some((store::Step::ClearLisa, &args.audited)),
+            reset::Level::All => None,
+        },
+        _ => None,
+    })
+}
+
+/// F07 §3.8: `--keep-workspace` means something only with `--level all`.
+fn keep_ignored(output: Output, args: &FactoryReset) {
+    if args.keep_workspace && args.level != reset::Level::All {
+        output.note(&Msg::Rescue(RescueMsg::ResetKeepIgnored {
+            level: args.level.name().to_owned(),
+        }));
+    }
 }
 
 /// The account rescue works on the volume as.

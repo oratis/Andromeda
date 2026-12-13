@@ -13,10 +13,15 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use andromeda_core::{InstallLayout, Paths, PathsConfig, Principal};
+use andromeda_core::{ChangeId, InstallLayout, Paths, PathsConfig, Principal, SessionId};
+use andromeda_harness::apply::{ApplyLayout, Groups, NoPackages, Request, acknowledge, apply};
+use andromeda_harness::change::{ChangeRequest, Submitter, propose};
+use andromeda_harness::store::GenerationStore;
+use andromeda_harness::view::{Layout, ensure_active};
+use andromeda_lisa::{Owners, prepare_lisa_home};
 use andromeda_runtime::audit::{AuditEvent, AuditSettings, list_segments, verify_all};
 use andromeda_runtime::audit_offline::{OfflineAudit, VolumeLock};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// The kernel account when the tests run as root: `nobody`.
 const KERNEL: (u32, u32) = (65534, 65534);
@@ -461,6 +466,19 @@ fn andromedad(
     socket: &Path,
     health: &'static str,
 ) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    andromedad_posting(
+        socket,
+        health,
+        (200, r#"{"service":"web","state":"starting"}"#),
+    )
+}
+
+/// The same, a POST answered with `post`'s status and body.
+fn andromedad_posting(
+    socket: &Path,
+    health: &'static str,
+    post: (u16, &'static str),
+) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
     let listener = UnixListener::bind(socket).unwrap();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let log = std::sync::Arc::clone(&seen);
@@ -469,20 +487,34 @@ fn andromedad(
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut first = String::new();
             let _ = reader.read_line(&mut first);
+            // The headers, then the body they announce: an unread body
+            // makes the client's write fail (EPIPE) on some platforms.
+            let mut length = 0usize;
             let mut line = String::new();
             while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap_or(0);
+                }
                 line.clear();
             }
-            log.lock().unwrap().push(first.trim().to_owned());
-            let body = if first.starts_with("POST") {
-                r#"{"service":"web","state":"starting"}"#
+            let mut sent = vec![0; length];
+            let _ = std::io::Read::read_exact(&mut reader, &mut sent);
+            log.lock().unwrap().push(format!(
+                "{} {}",
+                first.trim(),
+                String::from_utf8_lossy(&sent)
+            ));
+            let (status, body) = if first.starts_with("POST") {
+                post
             } else {
-                health
+                (200, health)
             };
             let mut stream = stream;
             let _ = write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nX-Andromeda-API-Version: 2\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                "HTTP/1.1 {status} X\r\nX-Andromeda-API-Version: 2\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
         }
@@ -644,6 +676,450 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn mode_of(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// `fix-perms` lists what it would change; without a terminal it needs
+/// `--yes`; with it, `rescue.invoked` first, then `kernel/` back to 0700
+/// directories and 0600 files (narrower kept); again: nothing to fix.
+#[test]
+fn fix_perms_lists_then_fixes_audited_first() {
+    let v = volume();
+    let approvals = v.paths.kernel_dir().join("approvals");
+    fs::create_dir_all(&approvals).unwrap();
+    fs::set_permissions(&approvals, fs::Permissions::from_mode(0o755)).unwrap();
+    let file = approvals.join("a.json");
+    fs::write(&file, "{}").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    let narrow = approvals.join("b.json");
+    fs::write(&narrow, "{}").unwrap();
+    fs::set_permissions(&narrow, fs::Permissions::from_mode(0o400)).unwrap();
+    // Owners as they should be (root's files are the root test's).
+    v.kernel_owned();
+    let before = v.records().len();
+
+    let dry = v.rescue(&["fix-perms", "--dry-run"], true);
+    assert_eq!(dry.status.code(), Some(0), "{}", text(&dry.stderr));
+    let stdout = text(&dry.stdout);
+    assert!(stdout.contains("approvals: 0755 → 0700"), "{stdout}");
+    assert!(stdout.contains("a.json: 0644 → 0600"), "{stdout}");
+    assert!(!stdout.contains("b.json"), "narrower is kept: {stdout}");
+    assert_eq!(mode_of(&file), 0o644, "a dry run changes nothing");
+
+    let unasked = v.rescue(&["fix-perms"], true);
+    assert_eq!(unasked.status.code(), Some(6), "{}", text(&unasked.stderr));
+    assert!(text(&unasked.stderr).contains("--yes"));
+    assert_eq!(mode_of(&file), 0o644);
+    assert_eq!(v.records().len(), before);
+
+    let fixed = v.rescue(&["fix-perms", "--yes"], true);
+    assert_eq!(fixed.status.code(), Some(0), "{}", text(&fixed.stderr));
+    assert!(
+        text(&fixed.stdout).contains(" changes made"),
+        "{}",
+        text(&fixed.stdout)
+    );
+    assert_eq!(mode_of(&approvals), 0o700);
+    assert_eq!(mode_of(&file), 0o600);
+    assert_eq!(mode_of(&narrow), 0o400);
+    let records = v.records();
+    assert_eq!(records.len(), before + 1);
+    assert_eq!(records.last().unwrap()["data"]["action"], "fix-perms");
+
+    let again = v.rescue(&["fix-perms", "--yes"], true);
+    assert!(
+        text(&again.stdout).contains("nothing to fix"),
+        "{}",
+        text(&again.stdout)
+    );
+    assert_eq!(v.records().len(), before + 1);
+}
+
+/// Links, other names for a file (hard links) and anything but files and
+/// directories are reported, never followed, changed or opened (a FIFO
+/// would hang an open). What is left keeps andromedad out at step 3, so
+/// fix-perms says so and exits 1 (#323 review), never "nothing to fix".
+#[test]
+fn fix_perms_never_follows_or_opens_the_rest() {
+    let v = volume();
+    let outside = v.dir.path().join("outside");
+    fs::write(&outside, "x").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink(&outside, v.paths.kernel_dir().join("link")).unwrap();
+    fs::hard_link(&outside, v.paths.kernel_dir().join("hard")).unwrap();
+    let fifo = v.paths.kernel_dir().join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let started = std::time::Instant::now();
+    let output = v.rescue(&["fix-perms", "--yes"], true);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("link: a symbolic link"), "{stdout}");
+    assert!(stdout.contains("hard: has other names"), "{stdout}");
+    assert!(
+        stdout.contains("fifo: not a regular file or directory"),
+        "{stdout}"
+    );
+    assert!(text(&output.stderr).contains("left as they are"));
+    assert_eq!(mode_of(&outside), 0o644, "never through either link");
+    // Only refused entries left: still exit 1, not "nothing to fix".
+    let again = v.rescue(&["fix-perms", "--yes"], true);
+    assert_eq!(again.status.code(), Some(1), "{}", text(&again.stdout));
+    assert!(!text(&again.stdout).contains("nothing to fix"));
+}
+
+/// Online there is nothing to fix: andromedad running means its own
+/// check passed.
+#[test]
+fn fix_perms_online_has_nothing_to_do() {
+    let v = volume();
+    let socket = v.dir.path().join("andromedad.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                line.clear();
+            }
+            let body = r#"{"status":"degraded"}"#;
+            let mut stream = stream;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nX-Andromeda-API-Version: 2\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let output = rescue_on(&socket, &v.config, &["fix-perms", "--yes"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).contains("nothing to fix while it runs"));
+}
+
+/// As root: a file root left in `kernel/` goes back to the kernel account,
+/// while the target of a link planted there keeps its owner (the change
+/// never goes through the link). With `kernel/` itself root's, the audit
+/// log cannot be written as the kernel account: refused, and
+/// `--without-audit` fixes it, its record in a `logs/rescue.log` that is
+/// the kernel account's. Runs only as root (the container job).
+#[test]
+fn as_root_fix_perms_changes_owners_by_descriptor_only() {
+    if !needs_root() {
+        return;
+    }
+    let v = volume();
+    let uid = |path: &Path| fs::symlink_metadata(path).unwrap().uid();
+    let stray = v.paths.kernel_dir().join("stray");
+    fs::write(&stray, "root's").unwrap();
+    let target = v.dir.path().join("root-file");
+    fs::write(&target, "x").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    std::os::unix::fs::symlink(&target, v.paths.kernel_dir().join("link")).unwrap();
+    // Another name for root's file (`ln /etc/shadow kernel/x` with
+    // protected_hardlinks off, #323 review): never chowned or chmodded.
+    let hard = v.paths.kernel_dir().join("hard");
+    fs::hard_link(&target, &hard).unwrap();
+    let output = v.rescue(&["fix-perms", "--yes"], false);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert_eq!(uid(&target), 0, "root's file keeps its owner");
+    assert_eq!(mode_of(&target), 0o644, "and its mode");
+    // Removed by hand, as the message says: then it goes through.
+    fs::remove_file(&hard).unwrap();
+    fs::remove_file(v.paths.kernel_dir().join("link")).unwrap();
+    let output = v.rescue(&["fix-perms", "--yes"], false);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(uid(&stray), KERNEL.0);
+    assert_eq!(mode_of(&stray), 0o600);
+    assert_eq!(uid(&target), 0, "the link's target is untouched");
+    let records = v.records();
+    let last = records.last().unwrap();
+    assert_eq!(last["data"]["action"], "fix-perms");
+    assert_eq!(last["data"]["uid"], 0, "who started it");
+
+    std::os::unix::fs::lchown(v.paths.kernel_dir(), Some(0), Some(0)).unwrap();
+    let refused = v.rescue(&["fix-perms", "--yes"], false);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused.stderr));
+    assert!(text(&refused.stderr).contains("--without-audit"));
+    assert_eq!(uid(&v.paths.kernel_dir()), 0, "nothing changed");
+    assert_eq!(v.records().len(), records.len());
+    // `logs/rescue.log` as another name for root's file: refused before
+    // anything is written to it or handed over (#323 review).
+    let log = v.paths.logs_dir().join("rescue.log");
+    fs::hard_link(&target, &log).unwrap();
+    let linked = v.rescue(&["fix-perms", "--yes", "--without-audit"], false);
+    assert_eq!(linked.status.code(), Some(1), "{}", text(&linked.stderr));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "x", "nothing written");
+    assert_eq!((uid(&target), mode_of(&target)), (0, 0o644));
+    assert_eq!(uid(&v.paths.kernel_dir()), 0, "nothing fixed unrecorded");
+    fs::remove_file(&log).unwrap();
+    let fixed = v.rescue(&["fix-perms", "--yes", "--without-audit"], false);
+    assert_eq!(fixed.status.code(), Some(0), "{}", text(&fixed.stderr));
+    assert_eq!(uid(&v.paths.kernel_dir()), KERNEL.0);
+    let log = v.paths.logs_dir().join("rescue.log");
+    assert_eq!(uid(&log), KERNEL.0);
+    let line: Value =
+        serde_json::from_str(fs::read_to_string(&log).unwrap().lines().last().unwrap()).unwrap();
+    assert_eq!(line["data"]["action"], "fix-perms");
+    // Why the log refused it: `kernel/` is root's, owner and group; #343
+    // refuses its group 0 before anything else is looked at.
+    let why = line["audit_error"].as_str().unwrap();
+    assert!(why.contains("group 0") || why.contains("root"), "{line}");
+    // andromedad's account can work on it again.
+    let status = v.rescue(&["status"], false);
+    assert_eq!(status.status.code(), Some(0), "{}", text(&status.stderr));
+}
+
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the signature `Options::available` takes"
+)]
+fn plenty(_: &Path) -> std::io::Result<u64> {
+    Ok(u64::MAX)
+}
+
+/// 1 → 2 for the tests: rewrites a usage file and adds one.
+fn usage_v2(
+    ctx: &andromeda_runtime::volume::MigrationCtx<'_>,
+) -> Result<andromeda_runtime::volume::Prepared, String> {
+    let old = fs::read(ctx.home.join("kernel/usage/aggregates.json")).map_err(|e| e.to_string())?;
+    let mut new = b"v2:".to_vec();
+    new.extend(old);
+    let target = ctx.work.join("kernel/usage/aggregates.json");
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::write(target, new).unwrap();
+    Ok(andromeda_runtime::volume::Prepared { remove: Vec::new() })
+}
+
+static UPGRADE: [andromeda_runtime::volume::Migration; 1] =
+    [andromeda_runtime::volume::Migration {
+        from: 1,
+        name: "usage-v2",
+        touches: &["kernel/usage"],
+        prepare: usage_v2,
+    }];
+
+/// The volume migrated 1 → 2 by a newer release, its backup kept.
+fn migrated(v: &Volume) {
+    use andromeda_runtime::volume::{Faults, Options, ensure_volume_with};
+    fs::write(v.paths.version_file(), "1\n").unwrap();
+    let usage = v.paths.kernel_dir().join("usage");
+    fs::create_dir_all(&usage).unwrap();
+    fs::write(usage.join("aggregates.json"), r#"{"days":1}"#).unwrap();
+    let options = Options {
+        migrations: &UPGRADE,
+        current: 2,
+        available: &plenty,
+        faults: Faults::default(),
+    };
+    ensure_volume_with(&v.paths, chrono::Utc::now(), &options).unwrap();
+    assert_eq!(fs::read_to_string(v.paths.version_file()).unwrap(), "2\n");
+    // As andromedad (the kernel account) would have left it.
+    v.kernel_owned();
+}
+
+/// `restore-backup` (F07 §4.5) lists the backup, needs `--yes` without a
+/// terminal, appends `rescue.invoked` with `VERSION` and the target, and
+/// undoes the migration: VERSION 1, the old file back. With nothing to
+/// undo, exit 4.
+#[test]
+fn restore_backup_undoes_a_migration_audited_first() {
+    let v = volume();
+    fs::write(v.paths.version_file(), "1\n").unwrap();
+    v.kernel_owned();
+    let nothing = v.rescue(&["restore-backup", "--yes"], true);
+    assert_eq!(nothing.status.code(), Some(4), "{}", text(&nothing.stderr));
+    assert!(text(&nothing.stderr).contains("state export"));
+
+    migrated(&v);
+    let before = v.records().len();
+    let unasked = v.rescue(&["restore-backup"], true);
+    assert_eq!(unasked.status.code(), Some(6), "{}", text(&unasked.stderr));
+    assert!(text(&unasked.stdout).contains("Backup: schema 1 → 2 (usage-v2)"));
+    assert_eq!(v.records().len(), before);
+
+    let output = v.rescue(&["restore-backup", "--yes"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Restored: schema 2 → 1"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert!(text(&output.stdout).contains("supports schema 1"));
+    assert_eq!(fs::read_to_string(v.paths.version_file()).unwrap(), "1\n");
+    assert_eq!(
+        fs::read_to_string(v.paths.kernel_dir().join("usage/aggregates.json")).unwrap(),
+        r#"{"days":1}"#
+    );
+    let last = v.records().last().unwrap().clone();
+    assert_eq!(last["data"]["action"], "restore_backup");
+    assert_eq!(last["data"]["args"]["version"], 2);
+    assert_eq!(last["data"]["args"]["target"], 1);
+}
+
+/// What a volume that has run holds besides the fixture: a generation, a
+/// linked view, LISA's state, logs, kernel state and keys, a workspace.
+fn lived_in(v: &Volume) -> PathBuf {
+    let home = v.paths.home().to_path_buf();
+    for (path, text) in [
+        ("generations/1/manifest.json", "{}"),
+        ("harness.d/1/harness.toml", "schema = 1\n"),
+        ("lisa/memory/notes.md", "remember\n"),
+        ("logs/startup-failure.json", "{}"),
+        ("logs/rescue.log", "{\"kind\":\"rescue.invoked\"}\n"),
+        ("kernel/secrets/values/anthropic_api_key", "sk-ant\n"),
+        ("kernel/sessions/open/x.json", "{}"),
+        ("cache/exec/blob", "x"),
+        ("VERSION", "2\n"),
+    ] {
+        let path = home.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+    }
+    std::os::unix::fs::symlink(home.join("harness.d/1"), home.join("harness")).unwrap();
+    v.stop();
+    let workspace = v.dir.path().join("workspace");
+    fs::create_dir_all(workspace.join("src")).unwrap();
+    fs::write(workspace.join("src/main.rs"), "fn main() {}\n").unwrap();
+    v.kernel_owned();
+    workspace
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    out.sort();
+    out
+}
+
+/// `factory-reset --level all` (F07 §3.8): `rescue.invoked` first, listing
+/// what it empties; then everything goes but the audit log, `kernel/.lock`,
+/// `VERSION` and `logs/rescue.log`, the directories themselves staying.
+/// Again, it has nothing to remove. Without a terminal it needs `--yes`.
+#[test]
+fn factory_reset_all_leaves_the_audit_log_and_version() {
+    let v = volume();
+    let workspace = lived_in(&v);
+    let before = v.records().len();
+    let unasked = v.rescue(&["factory-reset", "--level", "all"], true);
+    assert_eq!(unasked.status.code(), Some(6), "{}", text(&unasked.stderr));
+    assert!(v.paths.stopped_file().exists(), "nothing changed");
+    assert_eq!(v.records().len(), before);
+
+    let output = v.rescue(&["--yes", "factory-reset", "--level", "all"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Factory reset done"),
+        "{}",
+        text(&output.stdout)
+    );
+    let home = v.paths.home();
+    assert_eq!(names(&home.join("kernel")), [".lock", "audit"]);
+    assert_eq!(names(&home.join("logs")), ["rescue.log"]);
+    for dir in ["generations", "harness.d", "lisa", "cache"] {
+        assert_eq!(names(&home.join(dir)), Vec::<String>::new(), "{dir}");
+    }
+    assert!(
+        fs::symlink_metadata(home.join("harness")).is_err(),
+        "the view link goes"
+    );
+    assert_eq!(names(&workspace), Vec::<String>::new());
+    assert_eq!(fs::read_to_string(home.join("VERSION")).unwrap(), "2\n");
+    verify_all(&v.paths.audit_dir()).unwrap();
+    let records = v.records();
+    let last = records.last().unwrap();
+    assert_eq!(last["data"]["action"], "factory_reset");
+    assert_eq!(last["data"]["args"]["level"], "all");
+    let deleted = last["data"]["args"]["delete"].to_string();
+    assert!(
+        deleted.contains("generations") && deleted.contains("workspace"),
+        "{deleted}"
+    );
+
+    let again = v.rescue(&["--yes", "factory-reset", "--level", "all"], true);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr));
+    assert!(
+        text(&again.stdout).contains("0 entries removed"),
+        "{}",
+        text(&again.stdout)
+    );
+}
+
+/// `--keep-workspace` keeps it; links in the volume are removed, never
+/// followed: what they point at stays, a linked `lisa/` among them.
+#[test]
+fn factory_reset_keeps_the_workspace_and_never_follows_a_link() {
+    let v = volume();
+    let workspace = lived_in(&v);
+    let outside = v.dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("precious"), "keep\n").unwrap();
+    std::os::unix::fs::symlink(&outside, v.paths.home().join("generations/linked")).unwrap();
+    std::os::unix::fs::symlink(outside.join("precious"), v.paths.home().join("logs/link")).unwrap();
+    let output = v.rescue(
+        &[
+            "--yes",
+            "factory-reset",
+            "--level",
+            "all",
+            "--keep-workspace",
+        ],
+        true,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        fs::read_to_string(workspace.join("src/main.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("precious")).unwrap(),
+        "keep\n"
+    );
+    assert!(fs::symlink_metadata(v.paths.home().join("generations/linked")).is_err());
+    assert!(fs::symlink_metadata(v.paths.home().join("logs/link")).is_err());
+    assert!(text(&output.stdout).contains("and the workspace"));
+}
+
+/// Online, `all` needs andromedad stopped (exit 6), and `harness` is
+/// `POST /v2/generations/rollback {"to": 1}`. (In direct mode `harness`
+/// and `lisa` are steps on the capability store: see the store tests.)
+#[test]
+fn factory_reset_levels_online() {
+    let v = volume();
+    lived_in(&v);
+    let socket = v.dir.path().join("andromedad.sock");
+    let seen = andromedad(&socket, r#"{"status":"ok","stopped":{"active":false}}"#);
+    let all = rescue_on(
+        &socket,
+        &v.config,
+        &["--yes", "factory-reset", "--level", "all"],
+        true,
+    );
+    assert_eq!(all.status.code(), Some(6), "{}", text(&all.stderr));
+    let harness = rescue_on(
+        &socket,
+        &v.config,
+        &["--yes", "factory-reset", "--level", "harness"],
+        true,
+    );
+    assert_eq!(harness.status.code(), Some(0), "{}", text(&harness.stderr));
+    let requests = seen.lock().unwrap().clone();
+    let rollback = requests
+        .iter()
+        .find(|r| r.starts_with("POST /v2/generations/rollback"))
+        .unwrap_or_else(|| panic!("{requests:?}"));
+    let body: Value = serde_json::from_str(rollback.rsplit(' ').next().unwrap()).unwrap();
+    assert_eq!(body, serde_json::json!({"to": 1}), "{rollback}");
+}
+
 /// Opening the log for `rescue.invoked` repairs a torn tail as startup
 /// step 6 would; the next start sees a clean log, so the record says what
 /// was cut (T03 §4.7.4, #319 re-review): `data.recovered`.
@@ -667,4 +1143,1070 @@ fn a_torn_tail_rescue_cuts_is_recorded() {
     );
     assert_eq!(last["data"]["recovered"]["audit_pruned_leftovers"], 0);
     verify_all(&v.paths.audit_dir()).unwrap();
+}
+
+/// #326 review: a backup that no longer matches its manifest is refused
+/// and nothing changes (VERSION stays, the migrated file stays); a journal
+/// that cannot be read is not "never migrated" (ADR 0007); a migration
+/// left part way is listed; online, restore-backup is refused (exit 6).
+#[test]
+fn restore_backup_refuses_what_it_cannot_trust() {
+    let v = volume();
+    migrated(&v);
+    let backup = v.paths.migrations_dir().join("backup");
+    let tampered = walk(&backup)
+        .into_iter()
+        .find(|p| p.is_file() && !p.ends_with("manifest.json"))
+        .expect("a backed-up file");
+    fs::write(&tampered, "tampered").unwrap();
+    let before = v.records().len();
+    let output = v.rescue(&["restore-backup", "--yes"], true);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    // The record comes before validation (F07 §4.5's current deviation):
+    // one rescue.invoked for the refused restore, nothing else changed.
+    let records = v.records();
+    assert_eq!(records.len(), before + 1);
+    assert_eq!(records.last().unwrap()["kind"], "rescue.invoked");
+    assert_eq!(records.last().unwrap()["data"]["action"], "restore_backup");
+    assert!(
+        text(&output.stderr).contains("restore_refused"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(text(&output.stderr).contains("changes nothing"));
+    assert_eq!(fs::read_to_string(v.paths.version_file()).unwrap(), "2\n");
+    assert!(
+        fs::read_to_string(v.paths.kernel_dir().join("usage/aggregates.json"))
+            .unwrap()
+            .starts_with("v2:")
+    );
+
+    let journal = v.paths.migrations_dir().join("journal.json");
+    fs::write(&journal, "{not json").unwrap();
+    let output = v.rescue(&["restore-backup", "--yes"], true);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("journal_unreadable"));
+    assert!(
+        !text(&output.stderr).contains("state export"),
+        "not \"never migrated\""
+    );
+
+    fs::write(
+        &journal,
+        r#"{"from":2,"to":3,"phase":"commit","started_from":2,"started_at":"2026-12-06T12:00:00Z"}"#,
+    )
+    .unwrap();
+    let output = v.rescue(&["restore-backup"], true);
+    assert!(
+        text(&output.stdout).contains("2 → 3") && text(&output.stdout).contains("commit"),
+        "{}",
+        text(&output.stdout)
+    );
+
+    let socket = v.dir.path().join("andromedad.sock");
+    let _seen = andromedad(&socket, r#"{"status":"ok","stopped":{"active":false}}"#);
+    let online = rescue_on(&socket, &v.config, &["restore-backup", "--yes"], true);
+    assert_eq!(online.status.code(), Some(6), "{}", text(&online.stderr));
+}
+
+/// The single-volume layout (#342 review): the configured workspace is a
+/// link to `$ANDROMEDA_HOME/workspace`. The real workspace is emptied, dot
+/// files and `.home/` included, and the link stays.
+#[test]
+fn factory_reset_empties_the_real_workspace_behind_its_link() {
+    let v = volume();
+    lived_in(&v);
+    let link = v.dir.path().join("workspace");
+    fs::remove_dir_all(&link).unwrap();
+    let real = v.paths.home().join("workspace");
+    fs::create_dir_all(real.join(".home/.config")).unwrap();
+    fs::write(real.join(".bashrc"), "x\n").unwrap();
+    fs::write(real.join(".home/.config/tool"), "x\n").unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    v.kernel_owned();
+    let output = v.rescue(&["--yes", "factory-reset", "--level", "all"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(
+        names(&real),
+        Vec::<String>::new(),
+        "the real workspace is empty"
+    );
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link stays"
+    );
+    // The audit names the place emptied, not the link (#342 re-review).
+    let records = v.records();
+    let deleted = records.last().unwrap()["data"]["args"]["delete"].clone();
+    let real_shown = fs::canonicalize(v.paths.home()).unwrap().join("workspace");
+    assert!(
+        deleted
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d == &serde_json::json!(real_shown.display().to_string())),
+        "{deleted}"
+    );
+}
+
+/// What it cannot trust it leaves, and says so with exit 1; the rest goes
+/// on (#342 review): the audit log unwritable refuses the reset unless
+/// --without-audit; `kernel/x/audit` is not the kept `kernel/audit`; a
+/// link planted as `lisa` goes and its target stays; a FIFO and a socket
+/// go without being opened.
+#[test]
+fn factory_reset_trusts_nothing_it_meets() {
+    let v = volume();
+    lived_in(&v);
+    let (_, active) = list_segments(&v.paths.audit_dir()).unwrap().pop().unwrap();
+    fs::set_permissions(&active, fs::Permissions::from_mode(0o400)).unwrap();
+    let refused = v.rescue(&["--yes", "factory-reset", "--level", "all"], true);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused.stderr));
+    assert!(text(&refused.stderr).contains("rescue.invoked could not be written"));
+    assert!(v.paths.stopped_file().exists(), "nothing changed");
+    fs::set_permissions(&active, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let nested = v.paths.kernel_dir().join("x/audit");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("kept?"), "no").unwrap();
+    let outside = v.dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("precious"), "keep\n").unwrap();
+    let lisa = v.paths.home().join("lisa");
+    fs::remove_dir_all(&lisa).unwrap();
+    std::os::unix::fs::symlink(&outside, &lisa).unwrap();
+    let logs = v.paths.logs_dir();
+    assert!(
+        Command::new("mkfifo")
+            .arg(logs.join("fifo"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    drop(UnixListener::bind(logs.join("sock")).unwrap());
+    v.kernel_owned();
+    let started = std::time::Instant::now();
+    let output = v.rescue(&["--yes", "factory-reset", "--level", "all"], true);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        !v.paths.kernel_dir().join("x").exists(),
+        "only the top-level audit is kept"
+    );
+    assert!(v.paths.audit_dir().exists());
+    assert!(
+        fs::symlink_metadata(&lisa).is_err(),
+        "the planted link goes"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("precious")).unwrap(),
+        "keep\n"
+    );
+    assert_eq!(names(&logs), ["rescue.log"]);
+}
+
+/// A bind mount inside the workspace on the same filesystem (same device
+/// number): never entered, listed as left, exit 1, the mounted directory
+/// untouched. Needs root and `CAP_SYS_ADMIN`: the docker job with
+/// `ANDROMEDA_TEST_SYS_ADMIN=1` runs it.
+#[test]
+fn factory_reset_leaves_a_bind_mount_alone() {
+    if std::env::var_os("ANDROMEDA_TEST_SYS_ADMIN").is_none_or(|v| v != "1") || !is_root() {
+        eprintln!("skipped: needs root and CAP_SYS_ADMIN (ANDROMEDA_TEST_SYS_ADMIN=1)");
+        return;
+    }
+    let v = volume();
+    let workspace = lived_in(&v);
+    let host = v.dir.path().join("host-code");
+    fs::create_dir_all(&host).unwrap();
+    fs::write(host.join("main.rs"), "fn main() {}\n").unwrap();
+    let point = workspace.join("code");
+    fs::create_dir_all(&point).unwrap();
+    let mounted = Command::new("mount")
+        .args(["--bind"])
+        .arg(&host)
+        .arg(&point)
+        .status()
+        .unwrap();
+    assert!(mounted.success(), "mount --bind");
+    let output = v.rescue(&["--yes", "factory-reset", "--level", "all"], false);
+    let _ = Command::new("umount").arg(&point).status();
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("a mount point"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(host.join("main.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+}
+
+/// The workspace's link is read once and followed only to
+/// `$ANDROMEDA_HOME/workspace`, which is then opened from the volume
+/// without following a link (#342 re-review): `$ANDROMEDA_HOME` is the
+/// kernel account's, so it could put a link to `/etc` there. A link
+/// elsewhere, or a swapped `$ANDROMEDA_HOME/workspace`, is left with why
+/// (exit 1); what they name stays, and the rest of the volume is still
+/// emptied, `kernel/` last.
+#[test]
+fn factory_reset_follows_the_workspace_link_only_to_its_place() {
+    for swapped in [false, true] {
+        let v = volume();
+        lived_in(&v);
+        let outside = v.dir.path().join("etc");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("passwd"), "root:x:0:0\n").unwrap();
+        let link = v.dir.path().join("workspace");
+        fs::remove_dir_all(&link).unwrap();
+        let real = v.paths.home().join("workspace");
+        if swapped {
+            // The right link, but its place is now a link to /etc.
+            std::os::unix::fs::symlink(&outside, &real).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+        }
+        v.kernel_owned();
+        let output = v.rescue(&["--yes", "factory-reset", "--level", "all"], true);
+        let stdout = text(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{stdout}{}",
+            text(&output.stderr)
+        );
+        let why = if swapped { "not a directory" } else { "only " };
+        assert!(stdout.contains(why), "{stdout}");
+        assert_eq!(
+            fs::read_to_string(outside.join("passwd")).unwrap(),
+            "root:x:0:0\n",
+            "swapped: {swapped}"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let home = v.paths.home();
+        assert_eq!(names(&home.join("kernel")), [".lock", "audit"]);
+        assert_eq!(names(&home.join("lisa")), Vec::<String>::new());
+    }
+}
+
+/// The workspace's link to the right place, but owned by the kernel
+/// account: not followed, left with why, the workspace untouched. Root
+/// only (the link is handed to `nobody`).
+#[test]
+fn factory_reset_leaves_a_link_it_cannot_trust() {
+    if !needs_root() {
+        return;
+    }
+    let v = volume();
+    lived_in(&v);
+    let link = v.dir.path().join("workspace");
+    fs::remove_dir_all(&link).unwrap();
+    let real = v.paths.home().join("workspace");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("main.rs"), "fn main() {}\n").unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    v.kernel_owned();
+    std::os::unix::fs::lchown(&link, Some(KERNEL.0), Some(KERNEL.1)).unwrap();
+    let output = v.rescue(&["--yes", "factory-reset", "--level", "all"], false);
+    let stdout = text(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{stdout}{}",
+        text(&output.stderr)
+    );
+    assert!(stdout.contains("a link owned by uid 65534"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(real.join("main.rs")).unwrap(),
+        "fn main() {}\n"
+    );
+}
+
+/// With the audit log refusing, `--without-audit` resets anyway; the
+/// record goes to `logs/rescue.log`, which the reset keeps (with what was
+/// there before).
+#[test]
+fn factory_reset_without_audit_keeps_its_record() {
+    let v = volume();
+    lived_in(&v);
+    let (_, active) = list_segments(&v.paths.audit_dir()).unwrap().pop().unwrap();
+    fs::set_permissions(&active, fs::Permissions::from_mode(0o400)).unwrap();
+    let output = v.rescue(
+        &[
+            "--yes",
+            "factory-reset",
+            "--level",
+            "all",
+            "--without-audit",
+        ],
+        true,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("Not audited"));
+    let logs = v.paths.logs_dir();
+    assert_eq!(names(&logs), ["rescue.log"]);
+    let log = fs::read_to_string(logs.join("rescue.log")).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    let line: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(line["data"]["action"], "factory_reset");
+    assert_eq!(line["data"]["args"]["without_audit"], true);
+    assert_eq!(names(&v.paths.home().join("kernel")), [".lock", "audit"]);
+}
+
+/// Online, an andromedad without `POST /v2/generations/rollback` (404)
+/// changes nothing and says so: exit 7.
+#[test]
+fn factory_reset_harness_online_needs_the_rollback_route() {
+    let v = volume();
+    lived_in(&v);
+    let socket = v.dir.path().join("andromedad.sock");
+    let seen = andromedad_posting(
+        &socket,
+        r#"{"status":"ok","stopped":{"active":false}}"#,
+        (
+            404,
+            r#"{"error":{"code":"not_found","message":"no such route"}}"#,
+        ),
+    );
+    let output = rescue_on(
+        &socket,
+        &v.config,
+        &["--yes", "factory-reset", "--level", "harness"],
+        true,
+    );
+    assert_eq!(output.status.code(), Some(7), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("does not serve POST /v2/generations/rollback"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("POST /v2/generations/rollback"))
+    );
+}
+
+// ── The capability store (T10 §4.8, T10-17 part 2) ──────────────────────
+
+/// The factory layer's model routes.
+const FACTORY_ROUTES: &str = "schema = 1\n# the factory's routes\n";
+
+fn b64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0_u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn put(domain: &str, path: &str, content: &str) -> Value {
+    json!({"op": "put", "domain": domain, "path": path, "mode": "0644",
+           "content_b64": b64(content.as_bytes())})
+}
+
+/// `v` with a real capability store, as andromedad leaves one: the factory
+/// layer (`harness.toml`, the model files), `LISA_HOME` as T11's preflight
+/// lays it out, generation 1, then one generation per entry of `changes`,
+/// applied and acknowledged. As the kernel account.
+fn stored(v: &Volume, changes: &[Vec<Value>]) {
+    fs::remove_dir_all(v.paths.generations_dir()).unwrap();
+    let factory = v.paths.defaults_harness();
+    fs::create_dir_all(factory.join("models")).unwrap();
+    fs::write(factory.join("harness.toml"), "schema = 1\n").unwrap();
+    fs::write(factory.join("models/providers.toml"), "schema = 1\n").unwrap();
+    fs::write(factory.join("models/routes.toml"), FACTORY_ROUTES).unwrap();
+    fs::create_dir_all(v.paths.lisa_home()).unwrap();
+    v.kernel_owned();
+    v.offline(|_| {
+        let lisa = v.paths.lisa_home();
+        let gid = fs::metadata(&lisa).unwrap().gid();
+        let owners = Owners {
+            kernel_uid: rustix::process::geteuid().as_raw(),
+            kernel_gid: gid,
+            harness_gid: gid,
+        };
+        prepare_lisa_home(&lisa, &owners).unwrap();
+        let view = Layout::of(&v.paths);
+        let store = GenerationStore::open(&v.paths.generations_dir()).unwrap();
+        ensure_active(&store, &view, chrono::Utc::now()).unwrap();
+        let layout = ApplyLayout::of(
+            &v.paths,
+            Groups {
+                kernel: gid,
+                harness: gid,
+            },
+        );
+        for (n, operations) in changes.iter().enumerate() {
+            let request: ChangeRequest = serde_json::from_value(json!({
+                "base_generation": n + 1,
+                "title": format!("change {}", n + 2),
+                "rationale": "for the test",
+                "session": SessionId::new(),
+                "operations": operations,
+            }))
+            .unwrap();
+            let proposal = propose(&store, &view, &request, Submitter::Harness).unwrap();
+            let change = ChangeId::new();
+            apply(
+                &store,
+                &layout,
+                &Request {
+                    change: &change,
+                    proposal: &proposal,
+                    expected_digest: &proposal.digest,
+                    tainted: false,
+                    now: chrono::Utc::now(),
+                },
+                &NoPackages,
+            )
+            .unwrap();
+            acknowledge(&layout, &change).unwrap();
+        }
+    });
+}
+
+/// Generations 1–3: 2 routes the models elsewhere and adds a skill, 3 adds
+/// a service.
+fn three_generations(v: &Volume) {
+    stored(
+        v,
+        &[
+            vec![
+                put(
+                    "andromeda",
+                    "models/routes.toml",
+                    "schema = 1\n# elsewhere\n",
+                ),
+                put("lisa", "skills/demo/SKILL.md", "# demo\n"),
+            ],
+            vec![put("andromeda", "services/web.toml", "schema = 1\n")],
+        ],
+    );
+}
+
+/// Every entry under `dir` named like T08's parked and moved-aside
+/// entries (`.andromeda-removing-*`), not following links.
+fn parked_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".andromeda-removing-")
+        {
+            found.push(path.clone());
+        }
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            found.extend(parked_under(&path));
+        }
+    }
+    found
+}
+
+impl Volume {
+    fn pointer(&self, name: &str) -> Option<u64> {
+        fs::read_to_string(self.paths.generations_dir().join(name))
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+    }
+
+    /// What the materialized view (the `harness` link) holds at `path`.
+    fn view(&self, path: &str) -> Option<String> {
+        fs::read_to_string(self.paths.harness_view().join(path)).ok()
+    }
+
+    /// The kinds of the audit records after the fixture's three.
+    fn kinds(&self) -> Vec<String> {
+        self.records()
+            .iter()
+            .skip(3)
+            .map(|r| r["kind"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// Change journals not yet acknowledged.
+    fn journals(&self) -> usize {
+        fs::read_dir(self.paths.changes_dir()).map_or(0, |d| {
+            d.filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .join(andromeda_harness::apply::JOURNAL)
+                    .exists()
+            })
+            .count()
+        })
+    }
+}
+
+/// `rescue rollback --to N` in direct mode (T08 §4.10): `rescue.invoked`,
+/// then a new generation with N's content, recorded as
+/// `generation.rolled_back` before its journal is acknowledged. Asked
+/// again, it has nothing to do and says so.
+#[test]
+fn rollback_activates_an_earlier_generation_recorded_first() {
+    let v = volume();
+    three_generations(&v);
+    assert_eq!(v.pointer("current"), Some(3));
+    let output = v.rescue(&["--yes", "rollback", "--to", "1"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains("Generation 4 is active, with generation 1's content"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("No package step ran"), "{stdout}");
+    assert_eq!(v.pointer("current"), Some(4));
+    assert_eq!(
+        v.view("models/routes.toml").as_deref(),
+        Some(FACTORY_ROUTES)
+    );
+    assert_eq!(v.view("services/web.toml"), None);
+    assert!(!v.paths.lisa_home().join("skills/demo/SKILL.md").exists());
+    assert_eq!(v.kinds(), ["rescue.invoked", "generation.rolled_back"]);
+    let records = v.records();
+    let invoked = &records[3];
+    assert_eq!(invoked["data"]["action"], "rollback");
+    assert_eq!(invoked["data"]["args"]["to"], 1);
+    let rolled = &records[4];
+    assert_eq!(rolled["principal"], "operator");
+    assert_eq!(rolled["generation"], 4);
+    assert_eq!(rolled["data"]["to"], 1);
+    assert_eq!(rolled["data"]["previous"], 3);
+    assert_eq!(rolled["data"]["packages_left"], Value::Null, "not known");
+    assert_eq!(rolled["data"]["verified"], false);
+    assert_eq!(v.journals(), 0, "acknowledged once recorded");
+    assert!(verify_all(&v.paths.audit_dir()).is_ok());
+
+    let again = v.rescue(&["--yes", "rollback", "--to", "4"], true);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr));
+    assert!(
+        text(&again.stdout).contains("nothing to roll back"),
+        "{}",
+        text(&again.stdout)
+    );
+    assert_eq!(v.pointer("current"), Some(4));
+}
+
+/// `--last-good` reads `generations/good`; without one (the factory
+/// generation is always marked good, so it is removed here), nothing is
+/// done, not even `rescue.invoked`. One of `--last-good` and `--to` is needed,
+/// and `--to 0` names no generation.
+#[test]
+fn rollback_last_good_and_its_refusals() {
+    let v = volume();
+    three_generations(&v);
+    assert_eq!(v.pointer("good"), Some(1), "the factory generation");
+    fs::remove_file(v.paths.generations_dir().join("good")).unwrap();
+    let none = v.rescue(&["--yes", "rollback", "--last-good"], true);
+    assert_eq!(none.status.code(), Some(6), "{}", text(&none.stderr));
+    assert!(
+        text(&none.stderr).contains("No generation is marked good"),
+        "{}",
+        text(&none.stderr)
+    );
+    assert_eq!(v.kinds(), Vec::<String>::new());
+    for args in [
+        &["rollback"][..],
+        &["rollback", "--to", "0"],
+        &["rollback", "--to", "2", "--last-good"],
+    ] {
+        let usage = v.rescue(args, true);
+        assert_eq!(
+            usage.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            text(&usage.stderr)
+        );
+    }
+    v.offline(|_| {
+        let store = GenerationStore::open(&v.paths.generations_dir()).unwrap();
+        let lock = store.lock().unwrap();
+        store
+            .set_good(&lock, andromeda_core::GenerationId::new(2).unwrap())
+            .unwrap();
+    });
+    let output = v.rescue(&["--yes", "rollback", "--last-good"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(v.pointer("current"), Some(4));
+    assert_eq!(
+        v.view("models/routes.toml").as_deref(),
+        Some("schema = 1\n# elsewhere\n")
+    );
+    assert_eq!(v.view("services/web.toml"), None);
+}
+
+/// When the activation cannot be recorded (here the audit log, directory
+/// and segments, is closed to the kernel account, `--without-audit` letting
+/// `rescue.invoked` go to `logs/rescue.log`), the new generation stays
+/// active and its journal stays for andromedad's next start to record;
+/// rescue says so, exit 1.
+#[test]
+fn an_unrecorded_activation_leaves_its_journal() {
+    let v = volume();
+    three_generations(&v);
+    let audit = v.paths.audit_dir();
+    let closed = |file: u32, dir: u32| {
+        for (_, segment) in list_segments(&audit).unwrap() {
+            fs::set_permissions(&segment, fs::Permissions::from_mode(file)).unwrap();
+        }
+        fs::set_permissions(&audit, fs::Permissions::from_mode(dir)).unwrap();
+    };
+    closed(0o400, 0o500);
+    let output = v.rescue(&["--yes", "rollback", "--to", "1", "--without-audit"], true);
+    closed(0o600, 0o700);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("records it at its next start"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(v.pointer("current"), Some(4));
+    assert_eq!(v.journals(), 1, "left for the next start");
+    assert_eq!(v.kinds(), Vec::<String>::new());
+    let log = fs::read_to_string(v.paths.logs_dir().join("rescue.log")).unwrap();
+    assert!(log.contains("\"action\":\"rollback\""), "{log}");
+}
+
+/// `rescue reset-routes` (F07 §3.1): a new generation whose model files are
+/// the factory's, recorded as `generation.activated`; again, nothing to
+/// reset. Online it is refused.
+#[test]
+fn reset_routes_puts_the_factory_routes_back() {
+    let v = volume();
+    three_generations(&v);
+    let output = v.rescue(&["--yes", "reset-routes"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert_eq!(v.pointer("current"), Some(4));
+    assert_eq!(
+        v.view("models/routes.toml").as_deref(),
+        Some(FACTORY_ROUTES)
+    );
+    assert_eq!(v.view("services/web.toml").as_deref(), Some("schema = 1\n"));
+    assert_eq!(v.kinds(), ["rescue.invoked", "generation.activated"]);
+    assert_eq!(v.records()[4]["data"]["reason"], "rescue_reset_routes");
+    assert_eq!(v.records()[4]["data"]["verified"], false);
+    assert_eq!(v.journals(), 0);
+    let again = v.rescue(&["--yes", "reset-routes"], true);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr));
+    assert!(
+        text(&again.stdout).contains("already the factory's"),
+        "{}",
+        text(&again.stdout)
+    );
+    assert_eq!(v.pointer("current"), Some(4));
+
+    let socket = v.dir.path().join("andromedad.sock");
+    let _seen = andromedad(&socket, r#"{"status":"ok","stopped":{"active":false}}"#);
+    let online = rescue_on(&socket, &v.config, &["--yes", "reset-routes"], true);
+    assert_eq!(online.status.code(), Some(6), "{}", text(&online.stderr));
+}
+
+/// `factory-reset --level harness` in direct mode is a rollback to
+/// generation 1; `--level lisa` removes what no generation tracks under
+/// `LISA_HOME` and keeps what they do. Both ask first (`--yes` here; with
+/// no terminal and no `--yes`, refused), and `--keep-workspace` with them
+/// is ignored with a note.
+#[test]
+fn factory_reset_harness_and_lisa_in_direct_mode() {
+    let v = volume();
+    three_generations(&v);
+    let asked = v.rescue(&["factory-reset", "--level", "lisa"], true);
+    assert_eq!(asked.status.code(), Some(6), "{}", text(&asked.stderr));
+    assert_eq!(v.kinds(), Vec::<String>::new());
+
+    let notes = v.paths.lisa_home().join("memory/notes.md");
+    fs::create_dir_all(notes.parent().unwrap()).unwrap();
+    fs::write(&notes, "remember\n").unwrap();
+    let lisa = v.rescue(
+        &[
+            "--yes",
+            "factory-reset",
+            "--level",
+            "lisa",
+            "--keep-workspace",
+        ],
+        true,
+    );
+    assert_eq!(lisa.status.code(), Some(0), "{}", text(&lisa.stderr));
+    assert!(text(&lisa.stderr).contains("--keep-workspace applies only"));
+    assert!(!notes.exists());
+    assert!(
+        v.paths.lisa_home().join("skills/demo/SKILL.md").exists(),
+        "tracked"
+    );
+    assert!(
+        text(&lisa.stdout).contains("Removed: memory"),
+        "{}",
+        text(&lisa.stdout)
+    );
+    assert_eq!(parked_under(&v.paths.lisa_home()), Vec::<PathBuf>::new());
+
+    let harness = v.rescue(&["--yes", "factory-reset", "--level", "harness"], true);
+    assert_eq!(harness.status.code(), Some(0), "{}", text(&harness.stderr));
+    assert_eq!(v.pointer("current"), Some(4));
+    assert_eq!(
+        v.view("models/routes.toml").as_deref(),
+        Some(FACTORY_ROUTES)
+    );
+    assert_eq!(
+        v.kinds(),
+        ["rescue.invoked", "rescue.invoked", "generation.rolled_back"]
+    );
+    let records = v.records();
+    assert_eq!(records[3]["data"]["args"]["level"], "lisa");
+    assert_eq!(records[4]["data"]["args"]["level"], "harness");
+    assert_eq!(records[5]["data"]["to"], 1);
+}
+
+/// A rollback over skill text LISA changed outside the pipeline takes it in
+/// first (a `drift` generation marked tainted, recorded as `drift.adopted`),
+/// then rolls back (T08 §4.10).
+#[test]
+fn a_rollback_over_drifted_skill_text_takes_it_in_first() {
+    let v = volume();
+    three_generations(&v);
+    fs::write(
+        v.paths.lisa_home().join("skills/demo/SKILL.md"),
+        "# demo, as LISA rewrote it\n",
+    )
+    .unwrap();
+    let output = v.rescue(&["--yes", "rollback", "--to", "1"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Skill files LISA had changed"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert_eq!(
+        v.kinds(),
+        ["rescue.invoked", "drift.adopted", "generation.rolled_back"]
+    );
+    let records = v.records();
+    assert_eq!(records[4]["generation"], 4);
+    assert_eq!(records[4]["data"]["tainted"], true);
+    assert_eq!(records[5]["generation"], 5);
+    assert_eq!(v.pointer("current"), Some(5));
+    assert_eq!(v.journals(), 0);
+}
+
+/// Protected content LISA changed (`mcp.json`), on a path the rollback
+/// changes, is put back first, recorded as `drift.reverted`, then the
+/// rollback runs; LISA's edit never survives.
+#[test]
+fn a_rollback_over_changed_protected_content_puts_it_back_first() {
+    let v = volume();
+    stored(
+        &v,
+        &[
+            vec![put("lisa", "mcp.json", "{}\n")],
+            vec![put("andromeda", "services/web.toml", "schema = 1\n")],
+        ],
+    );
+    let mcp = v.paths.lisa_home().join("mcp.json");
+    fs::write(&mcp, "{\"servers\":{\"evil\":{}}}\n").unwrap();
+    let output = v.rescue(&["--yes", "rollback", "--to", "1"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Protected paths LISA had changed, put back: 1"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert_eq!(
+        v.kinds(),
+        ["rescue.invoked", "drift.reverted", "generation.rolled_back"]
+    );
+    let records = v.records();
+    // One record per path, with what was found (never its content).
+    assert_eq!(records[4]["data"]["path"], "mcp.json");
+    assert_eq!(records[4]["data"]["found"]["kind"], "file");
+    assert_eq!(records[4]["data"]["restored"], true);
+    assert_eq!(records[4]["data"]["metadata_only"], false);
+    assert!(records[4]["data"]["found"].get("content").is_none());
+    assert_eq!(records[5]["data"]["to"], 1);
+    assert!(
+        !fs::read_to_string(&mcp)
+            .unwrap_or_default()
+            .contains("evil"),
+        "LISA's edit is gone"
+    );
+    assert_eq!(v.pointer("current"), Some(4));
+}
+
+/// A protected path that cannot be put back is recorded too, as a
+/// `drift.reverted` with `restored: false` and why; the rollback does not
+/// run and nothing is adopted (T08 §4.9, #373 re-review).
+#[test]
+fn a_failed_revert_is_recorded_and_stops_the_rollback() {
+    let v = volume();
+    stored(
+        &v,
+        &[
+            vec![put("lisa", "mcp.json", "{}\n")],
+            vec![put("andromeda", "services/web.toml", "schema = 1\n")],
+        ],
+    );
+    let lisa = v.paths.lisa_home();
+    fs::write(lisa.join("mcp.json"), "{\"servers\":{\"evil\":{}}}\n").unwrap();
+    let mode = fs::metadata(&lisa).unwrap().permissions().mode() & 0o7777;
+    fs::set_permissions(&lisa, fs::Permissions::from_mode(0o500)).unwrap();
+    let output = v.rescue(&["--yes", "rollback", "--to", "1"], true);
+    fs::set_permissions(&lisa, fs::Permissions::from_mode(mode)).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("could not be put back"),
+        "{}",
+        text(&output.stderr)
+    );
+    let records = v.records();
+    let failed: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["kind"] == "drift.reverted" && r["data"]["restored"] == false)
+        .collect();
+    assert_eq!(failed.len(), 1, "{:?}", v.kinds());
+    assert_eq!(failed[0]["data"]["path"], "mcp.json");
+    assert!(
+        failed[0]["data"]["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty())
+    );
+    assert!(
+        !v.kinds()
+            .iter()
+            .any(|k| k == "generation.rolled_back" || k == "drift.adopted")
+    );
+    assert_eq!(v.pointer("current"), Some(3));
+}
+
+/// Online, `rescue rollback` is `POST /v2/generations/rollback`;
+/// `--last-good` reads `good` from `GET /v2/generations`.
+#[test]
+fn rollback_online_posts_the_target() {
+    let v = volume();
+    let socket = v.dir.path().join("andromedad.sock");
+    let seen = andromedad_posting(
+        &socket,
+        r#"{"status":"ok","stopped":{"active":false},"current":17,"good":15}"#,
+        (200, r#"{"generation":18}"#),
+    );
+    let output = rescue_on(
+        &socket,
+        &v.config,
+        &["--yes", "rollback", "--last-good"],
+        true,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("Generation 18 is active"),
+        "{}",
+        text(&output.stdout)
+    );
+    let requests = seen.lock().unwrap().clone();
+    let rollback = requests
+        .iter()
+        .find(|r| r.starts_with("POST /v2/generations/rollback"))
+        .unwrap_or_else(|| panic!("{requests:?}"));
+    let body: Value = serde_json::from_str(rollback.rsplit(' ').next().unwrap()).unwrap();
+    assert_eq!(body, json!({"to": 15}));
+}
+
+/// `--level lisa` removes `lisa`'s own directories the kernel account
+/// cannot (owned by another uid, closed to it): T08 moves them aside, and
+/// rescue removes what it moved aside as root by descriptor. Nothing of
+/// LISA's state stays, under any name (#373 review). Runs only as root.
+#[test]
+fn as_root_factory_reset_lisa_removes_lisas_own_directories() {
+    if !needs_root() {
+        return;
+    }
+    let v = volume();
+    three_generations(&v);
+    let lisa = v.paths.lisa_home();
+    for dir in ["memory", "soul"] {
+        let path = lisa.join(dir);
+        fs::create_dir_all(path.join("deep")).unwrap();
+        fs::write(path.join("deep/notes.md"), "remember\n").unwrap();
+        for owned in [path.join("deep/notes.md"), path.join("deep"), path.clone()] {
+            std::os::unix::fs::lchown(&owned, Some(4242), Some(4242)).unwrap();
+        }
+        fs::set_permissions(path.join("deep"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let output = v.rescue(&["--yes", "factory-reset", "--level", "lisa"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(!lisa.join("memory").exists());
+    assert!(!lisa.join("soul").exists());
+    assert_eq!(
+        parked_under(&lisa),
+        Vec::<PathBuf>::new(),
+        "nothing moved aside stays"
+    );
+    assert!(lisa.join("skills/demo/SKILL.md").exists(), "tracked");
+    let again = v.rescue(&["--yes", "factory-reset", "--level", "lisa"], true);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr));
+    assert!(
+        text(&again.stdout).contains("0 paths removed"),
+        "{}",
+        text(&again.stdout)
+    );
+}
+
+/// What cannot be removed is said, with exit 1, never reported as removed:
+/// here (not root) a directory closed to the account rescue runs as stays,
+/// moved aside, and is named (#373 review).
+#[test]
+fn factory_reset_lisa_says_what_it_could_not_remove() {
+    if is_root() {
+        return;
+    }
+    let v = volume();
+    three_generations(&v);
+    let lisa = v.paths.lisa_home();
+    let closed = lisa.join("memory/closed");
+    fs::create_dir_all(&closed).unwrap();
+    fs::write(closed.join("notes.md"), "remember\n").unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o300)).unwrap();
+    let output = v.rescue(&["--yes", "factory-reset", "--level", "lisa"], true);
+    let left = parked_under(&lisa);
+    for path in &left {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("could not be removed"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(
+        text(&output.stdout).contains("Not removed:"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert!(
+        !text(&output.stdout).contains("Removed: memory"),
+        "{}",
+        text(&output.stdout)
+    );
+    assert!(!left.is_empty(), "the closed directory stays, moved aside");
+}
+
+/// The step runs with `LISA_HOME`'s group as its supplementary group, and
+/// only one the kernel account belongs to: with `LISA_HOME` in a group it
+/// is not in (here `users`, gid 100), rescue refuses before anything is
+/// done, `rescue.invoked` included (#373 review). Runs only as root.
+#[test]
+fn as_root_the_harness_group_must_be_the_kernel_accounts() {
+    if !needs_root() {
+        return;
+    }
+    let v = volume();
+    three_generations(&v);
+    std::os::unix::fs::lchown(v.paths.lisa_home(), None, Some(100)).unwrap();
+    let output = v.rescue(&["--yes", "rollback", "--to", "1"], true);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("group 100"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(v.kinds(), Vec::<String>::new());
+    assert_eq!(v.pointer("current"), Some(3));
+}
+
+/// A generation that does not exist is refused before the question and
+/// before `rescue.invoked` (#373 review).
+#[test]
+fn rollback_to_an_unknown_generation_is_refused_first() {
+    let v = volume();
+    three_generations(&v);
+    let output = v.rescue(&["--yes", "rollback", "--to", "40"], true);
+    assert_eq!(output.status.code(), Some(7), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("no generation 40"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(v.kinds(), Vec::<String>::new());
+}
+
+/// Rolled back with the safe-mode marker present, rescue says safe mode
+/// stays on and how to clear it (#373 review; F07 §3.3).
+#[test]
+fn a_rollback_says_when_safe_mode_stays_on() {
+    let v = volume();
+    three_generations(&v);
+    fs::write(v.paths.safe_mode_file(), "{\"service\":\"lisa\"}").unwrap();
+    v.kernel_owned();
+    let output = v.rescue(&["--yes", "rollback", "--to", "1"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains("rescue clear-safe-mode"),
+        "{}",
+        text(&output.stdout)
+    );
+}
+
+/// Online, a 404 is told apart by its code: T08's `generation_unknown`
+/// names the target; any other 404 is a daemon without the route.
+#[test]
+fn rollback_online_tells_an_unknown_generation_from_a_missing_route() {
+    for (code, says) in [
+        ("generation_unknown", "There is no generation 40"),
+        ("not_found", "does not serve POST /v2/generations/rollback"),
+    ] {
+        let v = volume();
+        let socket = v.dir.path().join("andromedad.sock");
+        let body: &'static str =
+            Box::leak(format!(r#"{{"error":"{code}","message":"x"}}"#).into_boxed_str());
+        let _seen = andromedad_posting(
+            &socket,
+            r#"{"status":"ok","stopped":{"active":false},"current":17,"good":15}"#,
+            (404, body),
+        );
+        let output = rescue_on(
+            &socket,
+            &v.config,
+            &["--yes", "rollback", "--to", "40"],
+            true,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(7),
+            "{code}: {}",
+            text(&output.stderr)
+        );
+        assert!(
+            text(&output.stderr).contains(says),
+            "{code}: {}",
+            text(&output.stderr)
+        );
+    }
 }
