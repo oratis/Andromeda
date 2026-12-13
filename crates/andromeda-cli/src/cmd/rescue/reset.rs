@@ -181,7 +181,11 @@ impl Mounts {
 
     /// Elsewhere the device number alone (no bind mounts on macOS).
     #[cfg(not(target_os = "linux"))]
-    #[allow(clippy::unused_self, reason = "the Linux version reads it")]
+    #[allow(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the Linux version reads it and can be unsure"
+    )]
     fn is_mount(&self, _: &OwnedFd, _: &Path) -> Option<bool> {
         Some(false)
     }
