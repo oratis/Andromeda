@@ -457,7 +457,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   格式由 golden 锁定（[`tests/golden/change_record.json`](../../../crates/andromeda-daemon/tests/golden/change_record.json)）。
   文件改名到位就算存下：之后只是目录 fsync 失败时只记警告，内存随之更新，与确认代理的事项相同（评审 #269 次要 5）；改名之前失败则内存与磁盘都不变。
   启动时全部读回；读不出的记录让启动失败，不跳过（变更不能悄悄消失）；只有日志没有记录的目录不算变更。
-- **状态**：`ChangeState::may_become` 就是上图的箭头，测试逐对锁定全部 121 个组合。只有 `approved` 能进 `applying`，终态不再变。
+- **状态**：`ChangeState::may_become` 就是上图的箭头，测试逐对锁定全部 121 个组合。只有 `approved` 能进 `applying`，终态不再变。唯一的例外不经 `may_become`：未验证的 `applied`（`result.verified: false`），它的代际在下次启动被第 8 步回滚时，由 `ChangeService::recovered` 转 `rolled_back`（协调方 2026-12-13，见 T04 §4.3 第 8 步）。
   比上图多一条 `approved → rejected`：人批准的事项在使用前被取消（会话关闭，F04 §5.2）时，变更随之被拒。
   应用没有改动任何东西就失败的（`drift_pending`、内部错误）退回 `approved`（§4.8 第 3 步）。`generation_conflict` 转 `superseded`，`package_failed` 转 `rolled_back`。
 - **审计**（00 §7）：提交时写 `change.proposed`（主体为提出者：harness、operator，内核自己的变更为 kernel；`data` 是摘要、基础代际、操作数、归类与校验发现的代码，不含标题等 harness 的原话），之后每进入一个终态写一条：
@@ -672,7 +672,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 | `ModelProvider`、`ModelRoute` | T05 | 重新载入；路由变化若影响 LISA 的启动参数则重启 `lisa` |
 | `Service` | T04 监督器 | 按差异启停 |
 | `Schedule` | T04 调度器 | 重新载入 |
-| `Tool` | T09、T04 监督器 | MCP 服务器发出工具列表变更通知；并重启 `lisa`（客户端不处理 `list_changed`，T11 F7、§12 #10，直到 L10） |
+| `Tool` | T09、T04 监督器 | 重启 `lisa`，这就是它的重载：MCP 服务器是 LISA 的子进程，启动时读代际的工具（T09 §4.6）；不发工具列表变更通知（LISA 客户端不处理 `list_changed`，T11 F7、§12 #10，直到 L10） |
 | `UiPanel` | T13 | 重新载入面板 |
 | `Hook`、`LisaConfig` | T04 监督器 | 重启 `lisa`（T11 §12 #10） |
 | `Channel` | T04 监督器 | 只重启对应的通道服务（T11 §12 #10） |
@@ -725,7 +725,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 **现状（T08-9）**：第 8、9 步的计划与检查的选择在 [`reload.rs`](../../../crates/andromeda-harness/src/reload.rs)（纯函数），执行在 `andromedad` 的 [`reload.rs`](../../../crates/andromeda-daemon/src/reload.rs)（经端口，T04-11）。
 - **输入** `Activation`：T08-8 的 `Affected`（受影响的类别、新增/删除/改变的服务清单、是否重启 `lisa` 与渠道），加上目录有变化的工具（`changed_tools`，比较两代在同一出厂层上的覆盖层，只改模式也算；出厂层不同则返回 `None`，由调用方视为全部工具都变了）
   与本次装上的软件包（连同包管理器；推迟到下次启动的 apt 包不算，#248 V11 已接受这种变更）。
-- **重载**（`ReloadPlan::of`）按上表，表已按 T11 §12 #10 改过（#282 评审）：`Tool` 除通知外还重启 `lisa`（LISA 不处理 `tools/list_changed`，T11 F7，直到 L10）；`Hook`、`LisaConfig` 重启 `lisa`；
+- **重载**（`ReloadPlan::of`）按上表，表已按 T11 §12 #10 改过（#282 评审）：`Tool` 重启 `lisa`，内核的 `reload.tools` 不发通知、只确认这次重启就是重载（LISA 不处理 `tools/list_changed`，T11 F7，直到 L10；T09 §10 第 4 条）；`Hook`、`LisaConfig` 重启 `lisa`；
   `Channel` 只重启通道服务；`HarnessParam` 同时通知 T05（预算只经 `reload` 装载，F05 §3.6）。每个类别一个分支（穷尽的 `match`），新加的类别不写明重载什么就编译不过。T08-8 的两个标志另外叠加。
   顺序：策略、网关、服务（先停、再重启、后启动）、调度器、工具列表、界面面板、渠道，最后 `lisa`（它读的东西都已重载）。策略重载报告 `[loop]` 变了、或网关报告 LISA 的启动参数变了，也重启 `lisa`。
 - **验证**（`checks`）只跑与本次变更有关的，顺序同上表：改变的工具中声明了自检的才跑 `tool.selftest`；新增或改变的服务才跑 `service.ready`（删除的不跑；部署的 profile 不运行的、或以 0 退出表示不适用的，端口算通过）；
@@ -738,7 +738,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   测试：`tests/reload.rs`（harness：重载表逐类、只跑有关的检查、只改预算不探测路由、结果汇总与 golden、工具比较含只改模式）与 `andromeda-daemon` 的 `tests/reload.rs`
   （顺序、失败的重载、启动参数或 `[loop]` 变化重启 `lisa`、重启失败仍查健康、自检、共用期限、期限后的重载不启动）。
   T04-11 第二部分已接上内核这边：策略、监督器、`lisa`、调度器的端口与 `policy.load`、`service.ready`、`lisa.health`，以及 `andromedad` 的 `activation::settle`（填 `Activation`、跑第 8、9 步、写 `meta.json` 的 `verify`、通过才 `acknowledge`、失败则回滚并对回滚再验证）；
-  网关、工具、面板、通道与 `model.route`、`tool.selftest`、`packages.present` 的端口失败并写明缺什么。生产用的 `Applier` 调用 `settle` 的方式见 T04 §4.6 的现状。
+  网关与工具的端口、`model.route`（#383）与 `tool.selftest`（经内核的执行器，T04 §4.6）已接上；面板、通道与 `packages.present` 的端口失败并写明缺什么。生产用的 `Applier` 调用 `settle` 的方式见 T04 §4.6 的现状。
 
 **崩溃恢复**：守护进程启动时若发现未完成的 `apply.journal`，按日志把 LISA 域还原到 `current` 指向的代际；
 随后对两个域各做一次“对齐到清单”的检查。不变量是：**磁盘上受跟踪的内容始终等于 `current` 那一代的清单**。
@@ -898,7 +898,7 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 - **`andromeda rescue` 的直接模式**（T10 §4.8、F07 §3.8；Track C 的要求，#339 评审后）：没有守护进程，也没有执行器。实现在 [`apply/rescue.rs`](../../../crates/andromeda-harness/src/apply/rescue.rs)。
   - **调用前提**：调用方持有 `kernel/.lock`，并在调用的线程上降到内核账户：先设附加组（含 `lisa`，对齐和清理 LISA 树要改组、删 `lisa` 的文件），再把真实、有效、保存的 GID 与 UID 设为 `andromeda`（#187）。以 root 调用时每个入口都失败即拒绝：存储拒绝属主不是有效 UID 的目录，LISA 树同样。这些检查防的是跟随 `lisa` 植入的东西，rescue 不能为此放宽。
   - 每个入口都先拿存储锁，日志未处理时拒绝（`recovery_pending`）。生成的代际提出者一律是 `operator`（写死：rescue 的代际不能被当成系统提出的，#244 的回退会不经询问撤销那种）。
-  - **`rollback_leaving_packages(store, layout, to, now)`**：同 `rollback`，只是不跑软件包步骤。`factory-reset --level harness` 就是回滚到第 1 代。回滚要读当前代际的清单与对象，当前代际本身损坏时会失败，即下面 F07 §4.1 那一项。
+  - **`rollback_leaving_packages(store, layout, to, now)`**：同 `rollback`，只是不跑软件包步骤。`factory-reset --level harness` 就是回滚到第 1 代。当前代际本身损坏（对象缺失或摘要不符，F07 §4.1 的"不可物化"）时不读它的对象：读不出的路径算作变了，LISA 路径的 `before` 取磁盘上现有的内容（回滚写目标的内容，撤销时放回磁盘原样；分不清 `lisa` 自己在那里的修改，一并替换，这正是救援的意思）。这就是启动拒绝时 `no_usable_generation` 提示的回路（`rescue rollback --last-good`），测试在 harness 的 `tests/apply.rs` 与 andromedad 的 `tests/step8.rs`（协调方 2026-12-13）。
     - 经过有漂移的 LISA 文件时与在线一样返回 `drift_pending`：直接模式先 `scan`，对 `free` 调 `adopt`、对 `protected` 调 `revert`，写审计（`drift.adopted`、`drift.reverted`）并确认采纳的日志，再重试（有测试）。
   - **`reset_routes(store, layout, now)`** 用于 `rescue reset-routes`（F07 §3.1）：写出第 N+1 代，覆盖项是当前代际的去掉 `models/providers.toml` 与 `models/routes.toml` 两处的 Andromeda 域条目（写入与 `whiteout` 都去掉），两个文件一起回到出厂层的内容。V5 把两者当一对编译，只重置一个可能留下编译不过的代际，所以不接受任意路径。
     - 来源记为 `change`，和在线模式提交的操作者变更一样（T10 §4.8）；它的 `ChangeId` 没有对应的变更记录，读来源的一方（T08-7）要容忍记录不存在。
@@ -913,8 +913,8 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - **留到以后的**：不跑软件包步骤，此前变更装的包一直留着，直到下一次跑软件包步骤的变更或 `andromeda-init --apply-apt`，启动时没有东西对齐它们；新代际现在不验证，下次启动也不验证（`Started::unverified_update` 只认出厂更新），见下面"还没有覆盖的"。
   - **重跑**：完成后再跑，回滚返回 `nothing_to_roll_back`、重置返回 `nothing_to_reset`，CLI 都按已完成处理（F07 §6）。
 - **还没有覆盖的**：
-  - rescue 直接模式生成的代际（来源 `rollback` 或 `change`，`verify` 为空）在启动时不验证：`unverified_update` 只认 `factory_update`。要么放宽这个标记，要么由 rescue 在下次启动前提示运维跑验证（#339 评审）。
-  - F07 §4.1 的"当前代际不可物化"（对象缺失、摘要不符）需要一种不读当前代际内容的回退：目前 `rollback` 要读当前代际来做 LISA 预检与差异。
+  - rescue 直接模式生成的代际：来源 `change` 的（`reset-routes`）在下次启动时验证（`Meta::needs_start_verify`，T04 §4.3 第 8 步）；来源 `rollback` 的不验证，回滚与回退的结果都不在启动时再验（Track A 的 T04-12 决定）。
+  - F07 §4.1 的"当前代际不可物化"时**自动**回退到 `good`（v0.3）：本版启动拒绝并提示回滚，回滚在损坏的当前代际上能做（上文）。自动回退要经 #244 的门（生产是 `AskFirst`，本来就要人），而且回退之前没有可用的视图让启动继续，所以留到门槛定下之后。
 
 ### 4.11 其余端点
 

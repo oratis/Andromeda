@@ -1029,3 +1029,488 @@ async fn free_drift_is_adopted_and_the_rollback_still_found() {
         }
     );
 }
+
+// --- T08 §4.8 step 9 at the start (the rest of step 8) ------------------------
+
+use andromeda_daemon::activation::{
+    AtStart as Verified, Parts, Ports, Settle, Settled, verify_at_start,
+};
+use andromeda_daemon::approvals::{ApprovalAudit, AuditEntry};
+use andromeda_daemon::reload::{
+    CheckPorts, GatewayReloaded, PolicyReloaded, PortFuture, ReloadPorts,
+};
+use andromeda_harness::reload::Check;
+
+/// What the fake parts saw: reloads and checks per generation, and which
+/// generations were settled.
+#[derive(Default)]
+struct Seen {
+    reloads: Mutex<Vec<(GenerationId, String)>>,
+    checks: Mutex<Vec<(GenerationId, String)>>,
+    settled: Mutex<Vec<GenerationId>>,
+}
+
+/// Parts whose checks fail when named in `failing` (for any generation).
+struct FakeParts {
+    seen: std::sync::Arc<Seen>,
+    failing: Vec<&'static str>,
+}
+
+struct FakePorts<'a> {
+    parts: &'a FakeParts,
+    generation: GenerationId,
+}
+
+fn ok<T: Send + 'static>(value: T) -> PortFuture<'static, Result<T, String>> {
+    Box::pin(async move { Ok(value) })
+}
+
+impl FakePorts<'_> {
+    fn reloaded(&self, what: &str) {
+        self.parts
+            .seen
+            .reloads
+            .lock()
+            .unwrap()
+            .push((self.generation, what.into()));
+    }
+}
+
+impl ReloadPorts for FakePorts<'_> {
+    fn policy(&self) -> PortFuture<'_, Result<PolicyReloaded, String>> {
+        self.reloaded("policy");
+        ok(PolicyReloaded::default())
+    }
+    fn gateway(&self) -> PortFuture<'_, Result<GatewayReloaded, String>> {
+        self.reloaded("gateway");
+        ok(GatewayReloaded {
+            lisa_args_changed: false,
+        })
+    }
+    fn stop_service(&self, name: String) -> PortFuture<'_, Result<(), String>> {
+        self.reloaded(&format!("stop:{name}"));
+        ok(())
+    }
+    fn restart_service(&self, name: String) -> PortFuture<'_, Result<(), String>> {
+        self.reloaded(&format!("restart:{name}"));
+        ok(())
+    }
+    fn start_service(&self, name: String) -> PortFuture<'_, Result<(), String>> {
+        self.reloaded(&format!("start:{name}"));
+        ok(())
+    }
+    fn schedules(&self) -> PortFuture<'_, Result<(), String>> {
+        self.reloaded("schedules");
+        ok(())
+    }
+    fn tools(&self) -> PortFuture<'_, Result<(), String>> {
+        self.reloaded("tools");
+        ok(())
+    }
+    fn ui_panels(&self) -> PortFuture<'_, Result<(), String>> {
+        self.reloaded("ui_panels");
+        ok(())
+    }
+    fn restart_channels(&self) -> PortFuture<'_, Result<(), String>> {
+        self.reloaded("channels");
+        ok(())
+    }
+    fn restart_lisa(&self) -> PortFuture<'_, Result<(), String>> {
+        self.reloaded("lisa");
+        ok(())
+    }
+}
+
+impl CheckPorts for FakePorts<'_> {
+    fn route_key_stored(&self) -> bool {
+        false
+    }
+    fn run(&self, check: Check, _: std::time::Duration) -> PortFuture<'_, Result<(), String>> {
+        let name = check.name();
+        self.parts
+            .seen
+            .checks
+            .lock()
+            .unwrap()
+            .push((self.generation, name.clone()));
+        let fails = self.parts.failing.iter().any(|f| *f == name);
+        Box::pin(async move {
+            if fails {
+                Err(format!("{name} failed"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+impl Parts for FakeParts {
+    fn ports(&self, generation: GenerationId) -> Box<dyn Ports + '_> {
+        Box::new(FakePorts {
+            parts: self,
+            generation,
+        })
+    }
+    fn settled(&self, generation: GenerationId) {
+        self.seen.settled.lock().unwrap().push(generation);
+    }
+}
+
+/// The audit records `settle` writes (`generation.rolled_back`).
+#[derive(Default, Clone)]
+struct Audit(std::sync::Arc<Mutex<Vec<AuditEntry>>>);
+
+impl ApprovalAudit for Audit {
+    fn record(&self, entry: AuditEntry) -> PortFuture<'_, Result<u64, String>> {
+        self.0.lock().unwrap().push(entry);
+        ok(1)
+    }
+}
+
+fn settle_for(paths: &Paths, audit: &Audit) -> Settle {
+    Settle {
+        store: store(paths),
+        layout: layout(paths),
+        packages: std::sync::Arc::new(NoPackages),
+        audit: std::sync::Arc::new(audit.clone()),
+        apt_deferred: true,
+    }
+}
+
+/// Rewrite generation `n`'s source on disk (the store refuses it: only
+/// `verify`, `tainted` and `marked_good_at` change), as another maker
+/// would have written it.
+fn set_source(paths: &Paths, n: u64, source: Source, verify: Option<VerifyResult>) {
+    let file = paths
+        .generations_dir()
+        .join(format!("{n:06}"))
+        .join("meta.json");
+    let mut meta: Meta = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    meta.source = source;
+    meta.classification = None;
+    meta.verify = verify;
+    fs::write(&file, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+}
+
+/// Generation 2, a change's, current with its journal acknowledged and no
+/// verification result: what a recovered activation leaves.
+async fn unverified_change(f: &Fixture) -> (Paths, ChangeId) {
+    let paths = started(f).await;
+    let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
+    apply::acknowledge(&layout(&paths), &change).unwrap();
+    assert_eq!(store(&paths).meta(g(2)).unwrap().verify, None);
+    (paths, change)
+}
+
+fn fake(failing: Vec<&'static str>) -> (FakeParts, std::sync::Arc<Seen>) {
+    let seen = std::sync::Arc::new(Seen::default());
+    (
+        FakeParts {
+            seen: std::sync::Arc::clone(&seen),
+            failing,
+        },
+        seen,
+    )
+}
+
+/// A change's generation without a verification result is verified once
+/// the kernel serves: the checks run (LISA's health among them), nothing
+/// reloads (every part just started on it), the result is recorded and the
+/// generation settled.
+#[tokio::test]
+async fn an_unverified_change_is_verified_at_the_start() {
+    let f = fixture!();
+    let (paths, change) = unverified_change(&f).await;
+    let audit = Audit::default();
+    let (parts, seen) = fake(Vec::new());
+    let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .unwrap();
+    let Verified::Change {
+        change: verified,
+        settled: Settled::Verified(_),
+    } = done
+    else {
+        panic!("{done:?}");
+    };
+    assert_eq!(verified, change);
+    assert!(store(&paths).meta(g(2)).unwrap().verify.unwrap().ok);
+    assert_eq!(current(&paths), g(2));
+    // Only the rules are read again (what `policy.load` checks): nothing
+    // else reloads, every other part just started on it.
+    let reloads: Vec<String> = seen
+        .reloads
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, r)| r.clone())
+        .collect();
+    assert_eq!(reloads, ["policy"]);
+    let checks: Vec<String> = seen
+        .checks
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, c)| c.clone())
+        .collect();
+    assert!(checks.contains(&"lisa.health".to_owned()), "{checks:?}");
+    assert!(checks.contains(&"policy.load".to_owned()), "{checks:?}");
+    assert_eq!(*seen.settled.lock().unwrap(), [g(2)]);
+    // Verified once: the next start has nothing to do.
+    let (parts, _) = fake(Vec::new());
+    assert_eq!(
+        verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now()).await,
+        None
+    );
+}
+
+/// One that fails is rolled back to the generation it replaced while it is
+/// still current (proposer `system`, `generation.rolled_back`), as `settle`
+/// does; the rollback's own verification reloads (it changed what runs).
+#[tokio::test]
+async fn an_unverified_change_that_fails_at_the_start_is_rolled_back() {
+    let f = fixture!();
+    let (paths, change) = unverified_change(&f).await;
+    let audit = Audit::default();
+    let (parts, seen) = fake(vec!["lisa.health"]);
+    let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .unwrap();
+    let Verified::Change {
+        change: failed,
+        settled:
+            Settled::RolledBack {
+                generation,
+                failed: v,
+                ..
+            },
+    } = done
+    else {
+        panic!("{done:?}");
+    };
+    assert_eq!(failed, change);
+    assert_eq!(generation, g(3));
+    assert!(v.failures.iter().any(|(c, _)| c == "lisa.health"));
+    let store = store(&paths);
+    assert!(!store.meta(g(2)).unwrap().verify.unwrap().ok);
+    assert_eq!(
+        store.meta(g(3)).unwrap().source,
+        Source::Rollback { to: g(1) }
+    );
+    assert_eq!(store.meta(g(3)).unwrap().proposer, "system");
+    assert_eq!(current(&paths), g(3));
+    let entries = audit.0.lock().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].kind, "generation.rolled_back");
+    assert_eq!(entries[0].change, Some(change));
+    // The failed generation only read its rules again (`policy.load`);
+    // the rollback's generation reloaded as any activation does.
+    assert!(
+        seen.reloads
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(n, what)| *n == g(3) || what == "policy")
+    );
+    assert_eq!(*seen.settled.lock().unwrap(), [g(3)]);
+}
+
+/// A factory update that fails is not rolled back: a rollback uses this
+/// image's factory layer, so it would make the same content again. Its
+/// failed verification is recorded (the person's item) and the context
+/// names it.
+#[tokio::test]
+async fn a_factory_update_that_fails_at_the_start_stays_current() {
+    let f = fixture!();
+    let (paths, _) = unverified_change(&f).await;
+    set_source(&paths, 2, Source::FactoryUpdate {}, None);
+    let audit = Audit::default();
+    let (parts, seen) = fake(vec!["lisa.health"]);
+    let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .unwrap();
+    assert!(matches!(done, Verified::FactoryUpdateFailed(_)), "{done:?}");
+    assert_eq!(current(&paths), g(2));
+    assert!(!store(&paths).meta(g(2)).unwrap().verify.unwrap().ok);
+    assert!(audit.0.lock().unwrap().is_empty(), "nothing rolled back");
+    assert_eq!(*seen.settled.lock().unwrap(), [g(2)]);
+    // Recorded, so not again at the next start.
+    let (parts, _) = fake(Vec::new());
+    assert_eq!(
+        verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now()).await,
+        None
+    );
+    // The person's way out when the overlay is what fails on the new
+    // factory layer: `rescue factory-reset --level harness`, a rollback to
+    // generation 1 (the factory layer alone). `rollback --last-good` would
+    // make the same content again, the update having carried the overlay.
+    let reset = andromeda_harness::apply::rollback_leaving_packages(
+        &store(&paths),
+        &layout(&paths),
+        g(1),
+        Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(current(&paths), reset.generation);
+    assert_eq!(
+        store(&paths).manifest(reset.generation).unwrap().entries,
+        Vec::new()
+    );
+}
+
+/// Nothing to verify: generation 1, a verified generation, a rollback's.
+#[tokio::test]
+async fn only_an_unverified_change_or_factory_update_is_verified_at_the_start() {
+    let f = fixture!();
+    let paths = started(&f).await;
+    let audit = Audit::default();
+    let none = |paths: Paths| {
+        let audit = audit.clone();
+        async move {
+            let (parts, seen) = fake(Vec::new());
+            let done =
+                verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now()).await;
+            assert!(seen.checks.lock().unwrap().is_empty());
+            done
+        }
+    };
+    assert_eq!(none(paths.clone()).await, None, "generation 1");
+    generation_two(&paths);
+    assert_eq!(none(paths.clone()).await, None, "verified");
+    set_source(&paths, 2, Source::Rollback { to: g(1) }, None);
+    assert_eq!(none(paths.clone()).await, None, "a rollback's");
+}
+
+// --- the current generation cannot be materialized (F07 §4.1, T08 §4.10) ----
+
+/// F07 §4.1's "current cannot be materialized" (an object missing): the
+/// start refuses with `no_usable_generation`, and its fix names the way
+/// back, `rescue rollback --last-good`. That rollback (direct mode's
+/// `rollback_leaving_packages`) works on the damaged current, and the next
+/// start runs the good generation's content (coordinator 2026-12-13: the
+/// hint's path proved on a damaged current).
+#[tokio::test]
+async fn a_current_generation_that_cannot_be_materialized_has_a_way_back() {
+    let f = fixture!();
+    let paths = started(&f).await;
+    generation_two(&paths);
+    let store = store(&paths);
+    assert_eq!(store.pointers().unwrap().good, Some(g(1)));
+    // Damage generation 2: its harness.toml object, which nothing else has.
+    let digest = store
+        .manifest(g(2))
+        .unwrap()
+        .entries
+        .iter()
+        .find_map(|e| match &e.op {
+            andromeda_harness::store::EntryOp::Put { sha256, .. } if e.path == "harness.toml" => {
+                Some(sha256.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    fs::remove_file(store.objects().path(&digest)).unwrap();
+    // The view the link names is rebuilt at the start: drop it, so the
+    // start has to materialize generation 2 again.
+    let view = fs::read_link(paths.harness_view()).unwrap();
+    let view = if view.is_absolute() {
+        view
+    } else {
+        paths.home().join(view)
+    };
+    // Views are sealed read-only.
+    assert!(
+        std::process::Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(&view)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_dir_all(&view).unwrap();
+
+    let failure = f.boot().await.unwrap_err();
+    assert_eq!(failure.code, "no_usable_generation", "{failure:?}");
+    assert!(
+        failure.fix.contains("rescue rollback --last-good"),
+        "{}",
+        failure.fix
+    );
+
+    // What `rescue rollback --last-good` runs, on the damaged current.
+    let back = andromeda_harness::apply::rollback_leaving_packages(
+        &store,
+        &layout(&paths),
+        g(1),
+        Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(back.generation, g(3));
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(current(&paths), g(3));
+    assert_eq!(
+        store.meta(g(3)).unwrap().source,
+        Source::Rollback { to: g(1) }
+    );
+    kernel.stop("test").await;
+}
+
+/// #395 review blocker, with the kernel's real parts: the start's
+/// verification of a factory update and of `rescue reset-routes`'s
+/// generation (a change's, no classification) runs `policy.load` against
+/// the rules really reloaded, and it passes. Adversarial: answering the
+/// policy reload without doing it made `policy.load` fail every start,
+/// rolling back every reset-routes generation and recording every factory
+/// update failed. The other checks (LISA, the routes) are not running here
+/// and may fail: only `policy.load` is asserted.
+#[tokio::test]
+async fn the_start_verifies_policy_load_with_the_real_parts() {
+    let f = fixture!();
+    let (paths, _) = unverified_change(&f).await;
+    set_source(&paths, 2, Source::FactoryUpdate {}, None);
+    let kernel = f.boot().await.unwrap();
+    let audit = Audit::default();
+    let parts = kernel.kernel_parts();
+    verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .unwrap();
+    let policy_load = |n: u64| {
+        store(&paths)
+            .meta(g(n))
+            .unwrap()
+            .verify
+            .unwrap()
+            .checks
+            .into_iter()
+            .find(|c| c.name == "policy.load")
+    };
+    assert_eq!(policy_load(2).map(|c| c.ok), Some(true), "factory update");
+    kernel.stop("test").await;
+
+    // `rescue reset-routes`: overlaid routes reset, a change of no record.
+    let routes = apply_at(
+        &paths,
+        current(&paths).get(),
+        "models/routes.toml",
+        "schema = 1\n",
+    );
+    apply::acknowledge(&layout(&paths), &routes).unwrap();
+    set_verify(&paths, current(&paths).get(), true);
+    let reset = andromeda_harness::apply::reset_routes(&store(&paths), &layout(&paths), Utc::now())
+        .unwrap();
+    apply::acknowledge(&layout(&paths), &reset.change).unwrap();
+    let made = reset.generation.get();
+    assert!(
+        store(&paths)
+            .meta(reset.generation)
+            .unwrap()
+            .needs_start_verify()
+    );
+    let kernel = f.boot().await.unwrap();
+    let parts = kernel.kernel_parts();
+    verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(policy_load(made).map(|c| c.ok), Some(true), "reset-routes");
+    kernel.stop("test").await;
+}

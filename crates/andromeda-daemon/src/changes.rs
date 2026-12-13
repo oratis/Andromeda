@@ -141,6 +141,19 @@ impl ChangeState {
     }
 }
 
+/// `applied`, but its generation was never verified (T08-9
+/// `verification_unrecovered`, or recovered at start without a result):
+/// `result.verified` is `false`.
+fn unverified_applied(rec: &ChangeRecord) -> bool {
+    rec.state == ChangeState::Applied
+        && rec
+            .result
+            .as_ref()
+            .and_then(|r| r.get("verified"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+}
+
 /// T02's effect on a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1311,7 +1324,12 @@ impl ChangeService {
     ///   `verified: false` when not verified), `change.applied` (by the
     ///   kernel), its approval used, older changes superseded;
     /// - [`Recovered::RolledBack`]: `rolled_back` with the failures, its
-    ///   approval used;
+    ///   approval used; also for an `applied` record marked
+    ///   `verified: false` (its generation stayed current unverified, T08-9
+    ///   `verification_unrecovered`, or was recovered without a result),
+    ///   whose generation a later start rolled back (step 8's
+    ///   `failed_current`): the one exception to "a final state never
+    ///   changes" ([`Self::unverified_rolled_back`]);
     /// - [`Recovered::NotActivated`]: back to `approved`, its item unused.
     ///
     /// # Errors
@@ -1327,6 +1345,14 @@ impl ChangeService {
             tracing::debug!(%change, "recovered: not a change of ours (a rollback or an adoption)");
             return Ok(None);
         };
+        if let Recovered::RolledBack { failures } = &outcome
+            && unverified_applied(&rec)
+        {
+            return self
+                .unverified_rolled_back(rec, failures.clone(), now)
+                .await
+                .map(Some);
+        }
         if !matches!(rec.state, ChangeState::Applying | ChangeState::Verifying) {
             tracing::debug!(%change, state = rec.state.as_str(), "recovered: not being applied");
             return Ok(None);
@@ -1377,6 +1403,69 @@ impl ChangeService {
                 self.advance(rec, ChangeState::Approved, now)?
             }
         }))
+    }
+
+    /// An `applied` record marked `verified: false` whose generation the
+    /// start's verification passed (T04 §4.3 step 8, #395 review): its
+    /// `result` says `verified: true` from now on (`verified_at: "start"`),
+    /// so it is not taken for unverified at every later start. Any other
+    /// record is left as it is: `Ok(None)`.
+    ///
+    /// # Errors
+    /// The record could not be stored.
+    pub async fn verified_at_start(
+        &self,
+        change: ChangeId,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ChangeRecord>, ChangeError> {
+        let _w = self.writes.lock().await;
+        let Some(mut rec) = self.get(change) else {
+            return Ok(None);
+        };
+        if !unverified_applied(&rec) {
+            return Ok(None);
+        }
+        if let Some(result) = rec.result.as_mut().and_then(Value::as_object_mut) {
+            result.remove("code");
+            result.remove("message");
+            result.insert("verified".into(), json!(true));
+            result.insert("verified_at".into(), json!("start"));
+        }
+        rec.updated_at = now;
+        self.book.store(rec).map(Some)
+    }
+
+    /// An `applied` record marked `verified: false` whose generation a
+    /// start rolled back (step 8's `failed_current`, T04-12's person's
+    /// item, coordinator 2026-12-13): `rolled_back`, its `result` keeping
+    /// the generation it made, audited `change.rejected` by the kernel.
+    /// The only way out of a final state, and only from this one: an
+    /// applied change that verified is never rolled back here (a person's
+    /// rollback is a change of its own). Its approval was used when it
+    /// applied.
+    async fn unverified_rolled_back(
+        &self,
+        mut rec: ChangeRecord,
+        failures: Vec<String>,
+        now: DateTime<Utc>,
+    ) -> Result<ChangeRecord, ChangeError> {
+        debug_assert!(unverified_applied(&rec));
+        let from = rec.state;
+        let made = rec.result.as_ref().map(|r| r["generation"].clone());
+        rec.result = Some(json!({
+            "code": VERIFICATION_FAILED,
+            "failures": failures,
+            "generation": made,
+            "rolled_back_at": "start",
+        }));
+        rec.state = ChangeState::RolledBack;
+        rec.updated_at = now;
+        rec.finished_at = Some(now);
+        self.audit
+            .record(final_entry(&rec, from, None, None))
+            .await
+            .map_err(unavailable)?;
+        self.book.store(rec)
     }
 
     /// The generation `done` is active: the change is applied, whatever
