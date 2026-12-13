@@ -811,7 +811,7 @@ async fn clearing_a_boot_loops_safe_mode_does_not_re_enter_it() {
 
 /// Change operations, applied and never acknowledged, as
 /// [`apply_unacknowledged`] does.
-fn apply_ops(paths: &Paths, base: u64, operations: serde_json::Value) -> ChangeId {
+fn apply_ops(paths: &Paths, base: u64, operations: &serde_json::Value) -> ChangeId {
     let store = store(paths);
     let request: ChangeRequest = serde_json::from_value(json!({
         "base_generation": base,
@@ -857,7 +857,7 @@ async fn failed_lisa_change(f: &Fixture) -> (Paths, ChangeId) {
     let change = apply_ops(
         &paths,
         1,
-        json!([
+        &json!([
             {"op": "put", "domain": "lisa", "path": "mcp.json", "mode": "0644",
              "content_b64": b64(b"{\"mcpServers\":{\"x\":{\"url\":\"https://x.test/mcp\"}}}\n")},
             {"op": "put", "domain": "lisa", "path": "skills/demo/SKILL.md", "mode": "0644",
