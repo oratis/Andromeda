@@ -323,17 +323,44 @@ pub struct Activated {
     pub previous: GenerationId,
 }
 
-/// T08-8 refused or failed; `code` is `ApplyError::code()`.
+/// T08-8 refused or failed; `code` is `ApplyError::code()`, or one of
+/// T08-9's: [`VERIFICATION_FAILED`] (rolled back), [`VERIFICATION_UNRECOVERED`]
+/// (current, unverified), or [`APPLY_NOT_WIRED`] and `unavailable` (the
+/// kernel cannot apply now: nothing changed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyFailure {
     pub code: String,
     pub message: String,
+    /// With [`VERIFICATION_UNRECOVERED`]: the generation T08-8 made
+    /// current, which stays current unverified (`activation::settle`'s
+    /// `Unrecovered`). `None` otherwise.
+    pub activated: Option<Activated>,
 }
+
+/// The generation failed T08-9's verification and was rolled back
+/// (`activation::Settled::RolledBack`): the change is `rolled_back`.
+pub const VERIFICATION_FAILED: &str = "verification_failed";
+
+/// The generation failed its verification and was not rolled back
+/// (`activation::Settled::Unrecovered`): it is current, so the change is
+/// `applied`, its `result` marked `verified: false` with the failure.
+pub const VERIFICATION_UNRECOVERED: &str = "verification_unrecovered";
+
+/// No production [`Applier`] in this build (T08-7 part 2, Track B's): an
+/// apply answers 503 and the change stays `approved`, untouched.
+pub const APPLY_NOT_WIRED: &str = "apply_not_wired";
 
 /// T08-8's `apply`, under the store lock. Part 2's implementation takes
 /// everything from the [`ApprovedChange`], and records
 /// `generation.activated` (with its approval) before `acknowledge`.
 pub trait Applier: Send + Sync + 'static {
+    /// Whether this applier can apply at all. One that cannot (the slot's
+    /// default before the production applier is put in) is asked before
+    /// the change moves: the change stays `approved` and its item unused.
+    fn wired(&self) -> bool {
+        true
+    }
+
     /// # Errors
     /// See [`ApplyFailure`].
     fn apply<'a>(
@@ -384,6 +411,14 @@ impl ChangeError {
                     (409, code.as_str())
                 }
                 "package_failed" => (422, code.as_str()),
+                // The verification failed: rolled back, like a change that
+                // does not pass its checks (00 §4.4).
+                VERIFICATION_FAILED => (422, "invalid_change"),
+                // The kernel cannot apply now (no production applier, its
+                // parts not up yet): 503, the change untouched. 00 §4.4 has
+                // no code of its own for it; the applier needs the executor
+                // and the supervisor behind it, as `/v2/exec` does.
+                APPLY_NOT_WIRED | "unavailable" => (503, "sandbox_unavailable"),
                 _ => (500, "internal_error"),
             },
             Self::Internal(_) => (500, "internal_error"),
@@ -1067,6 +1102,15 @@ impl ChangeService {
             if content != rec.proposal.digest || content.as_str() != expected_digest {
                 return Err(ChangeError::DigestMismatch);
             }
+            // Before anything moves (coordinator's guard 1): with no applier
+            // the change stays `approved`, its item unused and unexamined.
+            if !self.applier.wired() {
+                return Err(ChangeError::Apply {
+                    code: APPLY_NOT_WIRED.into(),
+                    message: "applying a change is not wired in this build: it stays approved"
+                        .into(),
+                });
+            }
             let decision = rec
                 .decision
                 .as_ref()
@@ -1106,7 +1150,14 @@ impl ChangeService {
         // in memory is the one to advance.
         let rec = self.get(id).ok_or(ChangeError::NotFound(id))?;
         match outcome {
-            Ok(done) => Ok(self.activated(rec, &approved, &done, now).await),
+            Ok(done) => Ok(self.activated(rec, &approved, Some(&done), None, now).await),
+            // Current, but not verified: applied all the same, and said so.
+            Err(failure) if failure.code == VERIFICATION_UNRECOVERED => {
+                let done = failure.activated.clone();
+                Ok(self
+                    .activated(rec, &approved, done.as_ref(), Some(&failure), now)
+                    .await)
+            }
             Err(failure) => Err(self.failed(rec, failure, now).await),
         }
     }
@@ -1117,17 +1168,34 @@ impl ChangeService {
     /// marked (F04 §5.2). A record that cannot be stored stays `applying`
     /// on disk, for part 2's recovery at start (T08-8 `recover` reports
     /// the activation); memory has the truth meanwhile.
+    ///
+    /// `unverified` is T08-9's [`VERIFICATION_UNRECOVERED`]: the generation
+    /// failed its verification and could not be rolled back, so it is
+    /// current and the change applied, its `result` marked
+    /// `verified: false` with the failure (`done`, when the applier names
+    /// the generation, as it should).
     async fn activated(
         &self,
         rec: ChangeRecord,
         approved: &ApprovedChange,
-        done: &Activated,
+        done: Option<&Activated>,
+        unverified: Option<&ApplyFailure>,
         now: DateTime<Utc>,
     ) -> ChangeRecord {
         let id = rec.id;
         let from = rec.state;
         let mut rec = rec;
-        rec.result = Some(json!({"generation": done.generation, "previous": done.previous}));
+        let mut result = json!({});
+        if let Some(done) = done {
+            result["generation"] = json!(done.generation);
+            result["previous"] = json!(done.previous);
+        }
+        if let Some(failure) = unverified {
+            result["verified"] = json!(false);
+            result["code"] = json!(failure.code);
+            result["message"] = json!(failure.message);
+        }
+        rec.result = Some(result);
         let rec = match Self::moved(rec.clone(), ChangeState::Verifying, now)
             .and_then(|r| Self::moved(r, ChangeState::Applied, now))
         {
@@ -1137,7 +1205,7 @@ impl ChangeService {
                 return rec;
             }
         };
-        let entry = final_entry(&rec, from, Some(approved.by), Some(done.generation));
+        let entry = final_entry(&rec, from, Some(approved.by), done.map(|d| d.generation));
         if let Err(e) = self.audit.record(entry).await {
             tracing::error!(change = %id, error = %e, "change.applied could not be recorded");
         }
@@ -1150,8 +1218,15 @@ impl ChangeService {
             tracing::error!(change = %id, error = %e, "an applied change is stored as applying");
             self.book.records().insert(id, rec.clone());
         }
-        if let Err(e) = self.supersede_locked(done.generation, now).await {
-            tracing::warn!(change = %id, error = %e, "older changes are not all superseded yet");
+        match done {
+            Some(done) => {
+                if let Err(e) = self.supersede_locked(done.generation, now).await {
+                    tracing::warn!(change = %id, error = %e, "older changes are not all superseded yet");
+                }
+            }
+            None => {
+                tracing::warn!(change = %id, "applied without its generation named: older changes are superseded at the next activation");
+            }
         }
         rec
     }
@@ -1179,7 +1254,9 @@ impl ChangeService {
         let id = rec.id;
         let next = match failure.code.as_str() {
             "generation_conflict" => ChangeState::Superseded,
-            "package_failed" => ChangeState::RolledBack,
+            // T08-9: rolled back after its verification failed; the
+            // approval was used, as for a package step that failed.
+            "package_failed" | VERIFICATION_FAILED => ChangeState::RolledBack,
             _ => ChangeState::Approved,
         };
         let back = rec.clone();

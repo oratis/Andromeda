@@ -163,6 +163,8 @@ struct Apply {
     calls: Mutex<Vec<Seen>>,
     fail: Mutex<VecDeque<&'static str>>,
     during: Mutex<Option<Hook>>,
+    /// No production applier (the kernel's slot before it is put in).
+    unwired: AtomicBool,
 }
 
 impl Apply {
@@ -172,6 +174,10 @@ impl Apply {
 }
 
 impl Applier for Apply {
+    fn wired(&self) -> bool {
+        !self.unwired.load(Ordering::SeqCst)
+    }
+
     fn apply<'a>(
         &'a self,
         change: &'a ApprovedChange,
@@ -188,13 +194,20 @@ impl Applier for Apply {
             if let Some(hook) = self.during.lock().unwrap().take() {
                 hook();
             }
+            let previous = change.proposal().base_generation;
             if let Some(code) = self.fail.lock().unwrap().pop_front() {
+                // T08-9's unrecovered verification names the generation
+                // that stays current.
+                let activated = (code == "verification_unrecovered").then(|| Activated {
+                    generation: GenerationId::new(previous.get() + 1).unwrap(),
+                    previous,
+                });
                 return Err(ApplyFailure {
                     code: code.into(),
                     message: format!("{code} (stand-in)"),
+                    activated,
                 });
             }
-            let previous = change.proposal().base_generation;
             Ok(Activated {
                 generation: GenerationId::new(previous.get() + 1).unwrap(),
                 previous,
@@ -1568,4 +1581,109 @@ fn the_transition_matrix_is_pinned() {
             "{from:?}"
         );
     }
+}
+
+/// T08-9 through the applier (T08-7 part 2a): a verification that failed
+/// and was rolled back makes the change `rolled_back`, its approval used
+/// (422 `invalid_change`, the reason `verification_failed`). One that
+/// failed and could not be rolled back leaves its generation current: the
+/// change is `applied`, its result marked `verified: false` with the
+/// generation and why, and older changes on the old base are superseded.
+#[tokio::test]
+async fn verification_outcomes_reach_the_change() {
+    let f = Fixture::new().await;
+    f.judge.then(Effect::Ask, false);
+    let session = SessionId::new();
+    let rec = f.submit(session, "a = 1\n").await;
+    let x = approval_of(&rec);
+    f.approve(x).await;
+    f.changes.sync(now()).await.unwrap();
+    f.apply
+        .fail
+        .lock()
+        .unwrap()
+        .push_back("verification_failed");
+    let err = f
+        .changes
+        .apply(rec.id, &digest_of(&rec), Caller::Harness(session), now())
+        .await
+        .unwrap_err();
+    assert_eq!(err.wire(), (422, "invalid_change"));
+    let rolled = f.changes.get(rec.id).unwrap();
+    assert_eq!(rolled.state, ChangeState::RolledBack);
+    assert_eq!(
+        rolled.result.as_ref().unwrap()["code"],
+        "verification_failed"
+    );
+    assert!(f.broker.get(x).unwrap().consumed_at.is_some(), "used");
+
+    let rec = f.submit(SessionId::new(), "b = 2\n").await;
+    let older = f.submit(SessionId::new(), "c = 3\n").await;
+    f.apply
+        .fail
+        .lock()
+        .unwrap()
+        .push_back("verification_unrecovered");
+    let applied = f
+        .changes
+        .apply(rec.id, &digest_of(&rec), Caller::Operator, now())
+        .await
+        .unwrap();
+    assert_eq!(applied.state, ChangeState::Applied);
+    let result = applied.result.as_ref().unwrap();
+    assert_eq!(result["verified"], false);
+    assert_eq!(result["code"], "verification_unrecovered");
+    assert_eq!(result["generation"], 2);
+    assert_eq!(f.on_disk(rec.id).state, ChangeState::Applied);
+    assert_eq!(f.audit.last("change.applied").change, Some(rec.id));
+    assert_eq!(
+        f.changes.get(older.id).unwrap().state,
+        ChangeState::Superseded,
+        "its generation is current"
+    );
+}
+
+/// The coordinator's guard 1: an applier that is not wired is asked before
+/// anything moves. The approved change stays as it was (not `applying`,
+/// on disk and in memory), the applier is never called, its item is
+/// neither examined nor used, and nothing is audited; 503
+/// `sandbox_unavailable` (`apply_not_wired`).
+#[tokio::test]
+async fn an_unwired_applier_moves_nothing() {
+    let f = Fixture::new().await;
+    f.judge.then(Effect::Ask, false);
+    let session = SessionId::new();
+    let rec = f.submit(session, "a = 1\n").await;
+    let x = approval_of(&rec);
+    f.approve(x).await;
+    f.changes.sync(now()).await.unwrap();
+    let before = f.changes.get(rec.id).unwrap();
+    assert_eq!(before.state, ChangeState::Approved);
+    let audited = f.audit.records.lock().unwrap().len();
+    f.apply.unwired.store(true, Ordering::SeqCst);
+    let later = now() + TimeDelta::seconds(5);
+    let err = f
+        .changes
+        .apply(rec.id, &digest_of(&rec), Caller::Harness(session), later)
+        .await
+        .unwrap_err();
+    assert_eq!(err.wire(), (503, "sandbox_unavailable"));
+    assert!(
+        matches!(&err, ChangeError::Apply { code, .. } if code == "apply_not_wired"),
+        "{err:?}"
+    );
+    assert_eq!(f.changes.get(rec.id).unwrap(), before);
+    assert_eq!(f.on_disk(rec.id), before);
+    assert!(f.apply.calls.lock().unwrap().is_empty());
+    assert_eq!(f.broker.get(x).unwrap().consumed_at, None);
+    assert_eq!(f.audit.records.lock().unwrap().len(), audited);
+    // `unavailable` (the parts not up yet) is the same answer.
+    assert_eq!(
+        ChangeError::Apply {
+            code: "unavailable".into(),
+            message: String::new(),
+        }
+        .wire(),
+        (503, "sandbox_unavailable")
+    );
 }
