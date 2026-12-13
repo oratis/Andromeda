@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    BasisSignal, ChangeMsg, Code, DoctorMsg, ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg,
-    Membership, Msg, OpsMsg, RescueMsg, RescueTarget, Step, Who,
+    AuditMsg, BasisSignal, ChangeMsg, Code, DoctorMsg, ExecEnd, ExecMsg, GenMsg, GenSource,
+    KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget, Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -295,6 +295,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::Gen(message) => generation(message),
         Msg::Change(message) => change(message),
         Msg::Ops(message) => ops(message),
+        Msg::Audit(message) => audit(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
         Msg::Rescue(message) => rescue(message),
@@ -808,6 +809,34 @@ fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
         (Some(since), None) => format!(" (since {since})"),
         (None, Some(by)) => format!(" (by {by})"),
         (None, None) => String::new(),
+    }
+}
+
+fn audit(message: &AuditMsg) -> String {
+    match message {
+        AuditMsg::NoRecords => "no audit records match".to_owned(),
+        AuditMsg::More {
+            after_seq: Some(seq),
+            ..
+        } => format!(
+            "more records may match; continue with --after-seq {seq}, keeping the same filters"
+        ),
+        AuditMsg::More {
+            before_seq: Some(seq),
+            ..
+        } => format!(
+            "older records may match; continue with --before-seq {seq}, keeping the same filters"
+        ),
+        AuditMsg::More { .. } => "more records may match; narrow with --since and --until, or \
+                                  page oldest first with --after-seq or --reverse"
+            .to_owned(),
+        AuditMsg::ScanLimitHit => {
+            "andromedad stopped at its scan limit; the records shown may not be all that match"
+                .to_owned()
+        }
+        AuditMsg::Reconnecting { seconds } => {
+            format!("andromedad did not answer; trying again in {seconds} s")
+        }
     }
 }
 
