@@ -540,6 +540,12 @@ async fn boot_locked(
         sessions: session_service.clone(),
         audit: storage.audit.clone(),
         helper: helper.clone(),
+        // The table the proxy behind step 10's listener authenticates
+        // against (T06 §4.9.3).
+        egress: Some(andromeda_executor::EgressConfig {
+            credentials: Arc::clone(&model_gateway.egress_credentials),
+            listen: model_gateway.addr,
+        }),
     })
     .await
     {
@@ -567,7 +573,7 @@ async fn boot_locked(
             Arc::clone(service),
             paths.clone(),
             Arc::clone(&context),
-            crate::executor::egress_proxy(),
+            crate::executor::egress_proxy(service),
         ))
     });
     // An interrupted apply's packages, which step 8 could not undo
@@ -600,7 +606,9 @@ async fn boot_locked(
             pricing: models.providers().pricing().enabled,
             package_channels: crate::change_routes::PackageChannels {
                 privileged_executor: exec.as_ref().is_some_and(|s| s.privileged_executor()),
-                egress_proxy: crate::executor::egress_proxy(),
+                egress_proxy: exec
+                    .as_ref()
+                    .is_some_and(|s| crate::executor::egress_proxy(s)),
             },
             applier: &applier,
             // Step 8's per-change outcomes (#345): what a crash left in
@@ -755,6 +763,10 @@ async fn posture_step(
         ours,
         workspace,
         host_channel_vsock: config.host_channel.kind == config::HostChannelKind::Vsock,
+        // Step 10 ran before this step (`ModelGateway::start` always puts
+        // the egress proxy behind its listener), and the executor hands out
+        // credentials from it.
+        egress_proxy_running: true,
         profile,
         fs: Arc::new(andromeda_env::hostfs::RealFs),
         sys: Arc::new(andromeda_env::hostfs::RealSys),
@@ -2442,7 +2454,7 @@ impl Booted {
                 Arc::clone(exec),
                 self.paths.clone(),
                 Arc::clone(&self.context),
-                crate::executor::egress_proxy(),
+                crate::executor::egress_proxy(exec),
             ))),
             None => parts,
         }

@@ -25,10 +25,17 @@
 //!   [`forgive`] takes back the attempt of a start that ended for a reason
 //!   the generation is not to blame for.
 //!
-//! The executor starts after step 8 (step 7 and later), so nothing here
-//! runs the package step: an interrupted apply's packages stay as they are
-//! (its journal says so and stays until they are undone), and a rollback
-//! made here leaves what the change installed, and says so.
+//! The executor starts after step 8 (step 7 and later), so step 8 itself
+//! runs no package step: an interrupted apply whose package step ran keeps
+//! its journal, and a rollback made here leaves what the change installed,
+//! and says so. Once the executor is open, [`recover_packages`] (boot,
+//! before the change service) recovers those journals again with the real
+//! step (#380 review): an undo that works clears the journal; one that
+//! fails, or packages nobody can tell about, are recorded for the operator
+//! (`generation.rolled_back`, reason `interrupted_apply`, `packages_left`)
+//! and the journal is acknowledged. That is one try per start: with the
+//! helper not connected the undo fails and the packages go to the operator
+//! at once, so no journal refuses every later apply.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;

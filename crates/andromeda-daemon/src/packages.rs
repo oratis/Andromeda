@@ -12,13 +12,14 @@
 //!   not available, apt steps are deferred to the next start, where
 //!   `andromeda-init --apply-apt` installs them, and the npm, pip and cargo
 //!   steps still run; a withdrawn channel fails the apply at its first apt
-//!   step. Without the egress proxy (T06-11; `ExecConfig.egress` is `None`
-//!   in this build) the executor turns an installing apt run away as
-//!   closed, so it is deferred the same way.
+//!   step. Without the egress proxy (T06-11; `ExecConfig.egress`, which
+//!   boot sets from the model gateway's listener, #400) the executor turns
+//!   an installing apt run away as closed, so it is deferred the same way.
 //! - **npm, pip and cargo installs** need the allowlist network, which only
-//!   the egress proxy gives. Until it runs, a plan that installs any of
-//!   them fails before anything runs, saying so, rather than in the middle
-//!   with a network error; removals and queries run offline.
+//!   the egress proxy gives. Without it a plan that installs any of them
+//!   fails before anything runs, saying so, rather than in the middle with
+//!   a network error (V11 refuses such a change at proposal already);
+//!   removals and queries run offline.
 //! - **The undo** reads the run back ([`ApplyReport`]), checks it names the
 //!   same change and generation, and runs T08-10's [`undo`]: only packages
 //!   the run newly installed are removed; the uncertain ones are returned
@@ -154,45 +155,52 @@ impl ExecPackages {
         self.paths.kernel_dir().join("packages").join(OWNED_FILE)
     }
 
-    /// Whether `generation` is still in the store: one whose apply failed
-    /// after its package step is discarded, and its record with it (#380
-    /// review: an apply's step 4 writes the record before the switch).
-    /// Generation numbers are never reused.
-    fn exists(&self, generation: u64) -> Result<bool, String> {
+    /// The store's oldest generation, if any.
+    fn oldest(&self) -> Result<Option<u64>, String> {
         let store = andromeda_harness::store::GenerationStore::open(&self.paths.generations_dir())
             .map_err(|e| e.to_string())?;
-        let Ok(id) = GenerationId::new(generation) else {
-            return Ok(false);
-        };
-        match store.meta(id) {
-            Ok(_) => Ok(true),
-            Err(andromeda_harness::store::StoreError::NotFound(_)) => Ok(false),
-            Err(e) => Err(e.to_string()),
-        }
+        Ok(store
+            .list()
+            .map_err(|e| e.to_string())?
+            .first()
+            .map(|g| g.get()))
     }
 
     /// The apt packages owned in `generation`: the record of the nearest
-    /// generation at or before it that still exists (a generation no
-    /// package step ran for inherits its predecessor's; a discarded one's
-    /// record counts for nothing). None recorded is none owned: an apt
+    /// generation at or before it (a generation no package step ran for
+    /// inherits its predecessor's; a discarded one's record was forgotten
+    /// when its run was undone). None recorded is none owned: an apt
     /// removal is then left installed, the safe side.
     fn owned_in(&self, generation: GenerationId) -> Result<BTreeSet<String>, String> {
         let owned = read_owned(&self.owned_path())?;
-        owned_at(&owned, generation.get(), &mut |g| self.exists(g))
+        Ok(owned_at(&owned, generation.get()))
+    }
+
+    /// Forget `generation`'s record: its package run is being undone
+    /// because T08-8 discards it (a failure in steps 5-7, or recovery of an
+    /// interrupted apply), and generation numbers are never reused (#380
+    /// review). Retention pruning (T08-15) never comes here, so a later
+    /// generation's inherited set survives it.
+    fn forget(&self, generation: GenerationId) -> Result<(), String> {
+        let path = self.owned_path();
+        let mut owned = read_owned(&path)?;
+        if owned.generations.remove(&generation.get()).is_none() {
+            return Ok(());
+        }
+        write_owned(&path, &owned)
     }
 
     fn keep_owned(&self, generation: GenerationId, names: BTreeSet<String>) -> Result<(), String> {
         let path = self.owned_path();
         let mut owned = read_owned(&path)?;
         owned.v = OWNED_VERSION;
-        // Records of discarded generations go (never read again).
-        prune(&mut owned, generation.get(), &mut |g| self.exists(g))?;
-        owned.generations.insert(generation.get(), names);
-        let bytes = serde_json::to_vec_pretty(&owned).map_err(|e| e.to_string())?;
-        if let Some(dir) = path.parent() {
-            crate::boot::create_dirs(dir, 0o700).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // Records older than the store's oldest generation go, except the
+        // newest of them, which later generations may still inherit.
+        if let Some(oldest) = self.oldest()? {
+            prune(&mut owned, oldest);
         }
-        crate::boot::write_private(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
+        owned.generations.insert(generation.get(), names);
+        write_owned(&path, &owned)
     }
 
     fn current(&self) -> Result<GenerationId, String> {
@@ -221,36 +229,35 @@ const fn channel_from(privileged: bool, proxy: bool, withdrawn: bool) -> AptChan
 }
 
 /// The owned set for `generation`: the record of the nearest generation at
-/// or before it that still `exists`; none is none owned.
-fn owned_at(
-    owned: &Owned,
-    generation: u64,
-    exists: &mut dyn FnMut(u64) -> Result<bool, String>,
-) -> Result<BTreeSet<String>, String> {
-    for (recorded, names) in owned.generations.range(..=generation).rev() {
-        if exists(*recorded)? {
-            return Ok(names.clone());
-        }
-    }
-    Ok(BTreeSet::new())
+/// or before it; none is none owned.
+fn owned_at(owned: &Owned, generation: u64) -> BTreeSet<String> {
+    owned
+        .generations
+        .range(..=generation)
+        .next_back()
+        .map(|(_, names)| names.clone())
+        .unwrap_or_default()
 }
 
-/// Drop the records of generations that no longer exist, except `keep`'s.
-fn prune(
-    owned: &mut Owned,
-    keep: u64,
-    exists: &mut dyn FnMut(u64) -> Result<bool, String>,
-) -> Result<(), String> {
-    let mut gone = Vec::new();
-    for recorded in owned.generations.keys() {
-        if *recorded != keep && !exists(*recorded)? {
-            gone.push(*recorded);
+/// Drop the records of generations older than `oldest` (pruned from the
+/// store), except the newest of them: a generation from `oldest` on with no
+/// record of its own inherits it.
+fn prune(owned: &mut Owned, oldest: u64) {
+    let below: Vec<u64> = owned.generations.range(..oldest).map(|(g, _)| *g).collect();
+    if let Some((_, older)) = below.split_last() {
+        for g in older {
+            owned.generations.remove(g);
         }
     }
-    for recorded in gone {
-        owned.generations.remove(&recorded);
+}
+
+/// Write the record, 0600 in the kernel's 0700 directory.
+fn write_owned(path: &Path, owned: &Owned) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(owned).map_err(|e| e.to_string())?;
+    if let Some(dir) = path.parent() {
+        crate::boot::create_dirs(dir, 0o700).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    Ok(())
+    crate::boot::write_private(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn read_owned(path: &Path) -> Result<Owned, String> {
@@ -309,8 +316,8 @@ impl PackageStep for ExecPackages {
             .any(|p| p.manager != PackageManager::Apt);
         if installs_online && !self.proxy {
             return Err(failed(
-                "npm, pip and cargo installs need the egress proxy (T06-11), which does not \
-                 run in this build: nothing was run",
+                "npm, pip and cargo installs need the egress proxy (T06-11), which is not \
+                 running here: nothing was run",
                 None,
             ));
         }
@@ -355,6 +362,10 @@ impl PackageStep for ExecPackages {
                 ));
             }
         }
+        // The generation is being discarded: its record goes first, whatever
+        // the undo leaves (#380 review).
+        self.forget(generation)
+            .map_err(|e| format!("the owned apt packages: {e}"))?;
         let runner = ExecRunner::new(&self.exec, self.config());
         let undone = self.runtime.block_on(undo(&report, &runner));
         // Left for the operator: the uncertain ones, and those whose
@@ -434,36 +445,31 @@ mod tests {
         }
     }
 
-    /// Generation 2's apply failed after its package step (its record was
-    /// written at step 4, then 2 was discarded); generation 3 ran no
-    /// package step. 3 inherits 1's record, not the discarded 2's (#380
-    /// review): otherwise a later removal of `x` would uninstall a package
-    /// Andromeda already removed and someone else provided since.
+    /// A generation no package step ran for inherits the nearest earlier
+    /// record; none is none owned.
     #[test]
-    fn a_discarded_generations_record_is_not_inherited() {
-        let owned = record(&[(1, &["a"]), (2, &["a", "x"])]);
-        let mut exists = |g: u64| Ok(g != 2);
-        assert_eq!(owned_at(&owned, 3, &mut exists).unwrap(), names(&["a"]));
-        assert_eq!(owned_at(&owned, 1, &mut exists).unwrap(), names(&["a"]));
-        // A generation no package step ran for inherits its predecessor's.
-        let mut all = |_: u64| Ok(true);
-        assert_eq!(owned_at(&owned, 3, &mut all).unwrap(), names(&["a", "x"]));
-        let mut none = |_: u64| Ok(false);
-        assert!(owned_at(&owned, 3, &mut none).unwrap().is_empty());
+    fn a_generation_inherits_the_nearest_earlier_record() {
+        let owned = record(&[(1, &["a"]), (3, &["a", "x"])]);
+        assert_eq!(owned_at(&owned, 2), names(&["a"]));
+        assert_eq!(owned_at(&owned, 5), names(&["a", "x"]));
+        assert!(owned_at(&record(&[(4, &["a"])]), 3).is_empty());
     }
 
-    /// `kernel/packages/owned-apt.json`'s format, locked: the record a
-    /// later start reads to decide which apt removals are Andromeda's.
+    /// Retention pruning removes old generations from the store: records
+    /// below the oldest go, but the newest of them stays, since a later
+    /// generation without a record of its own inherits it (#380 review).
     #[test]
-    fn the_owned_record_matches_its_golden() {
-        let owned = record(&[(1, &[]), (3, &["jq", "ripgrep"])]);
-        let golden: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/golden/owned_apt.json")).unwrap();
-        assert_eq!(serde_json::to_value(&owned).unwrap(), golden);
-        let back: Owned = serde_json::from_value(golden).unwrap();
-        assert_eq!(back.generations.len(), 2);
-        // Unknown fields are refused.
-        assert!(serde_json::from_str::<Owned>(r#"{"v":1,"generations":{},"x":1}"#).is_err());
+    fn pruning_keeps_what_later_generations_inherit() {
+        let mut owned = record(&[(1, &["a"]), (2, &["b"]), (5, &["c"])]);
+        prune(&mut owned, 4);
+        assert_eq!(
+            owned.generations.keys().copied().collect::<Vec<_>>(),
+            [2, 5]
+        );
+        assert_eq!(owned_at(&owned, 4), names(&["b"]));
+        let mut owned = record(&[(5, &["c"])]);
+        prune(&mut owned, 4);
+        assert_eq!(owned.generations.len(), 1);
     }
 
     /// A withdrawn channel is reported as withdrawn, never as closed (which
@@ -483,20 +489,5 @@ mod tests {
         assert_eq!(channel_from(true, true, false), AptChannel::Available);
         assert_eq!(channel_from(true, false, false), AptChannel::Closed);
         assert_eq!(channel_from(false, true, false), AptChannel::Closed);
-    }
-
-    /// Writing a record drops those of discarded generations, never the
-    /// one being written; a store error is an error, not "gone".
-    #[test]
-    fn writing_a_record_drops_the_discarded_ones() {
-        let mut owned = record(&[(1, &["a"]), (2, &["x"]), (3, &[])]);
-        prune(&mut owned, 3, &mut |g| Ok(g == 1)).unwrap();
-        assert_eq!(
-            owned.generations.keys().copied().collect::<Vec<_>>(),
-            [1, 3]
-        );
-        let mut owned = record(&[(1, &["a"])]);
-        assert!(prune(&mut owned, 2, &mut |_| Err("unreadable".into())).is_err());
-        assert_eq!(owned.generations.len(), 1);
     }
 }

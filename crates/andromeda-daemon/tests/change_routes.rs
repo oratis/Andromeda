@@ -209,28 +209,27 @@ async fn services_are_checked_as_the_supervisor_reads_them() {
     k.booted.stop("test").await;
 }
 
-/// While no egress proxy runs (`executor::egress_proxy`, the one fact the
-/// package step reads too), an npm install is refused at proposal
-/// (`manager_unavailable`), never approved only to fail in the package
-/// step (#380 review; coordinator 2026-12-13). Tripwire: wiring the proxy
-/// fails the first assertion; this test then flips to accepted (V11's own
-/// tests cover both states).
+/// The egress proxy runs with the gateway (#400), and V11 reads the same
+/// fact as the package step (`executor::egress_proxy`): an npm install is
+/// no longer refused at proposal for the proxy (#380 review; coordinator
+/// 2026-12-13). Whether the host has npm is the host's: a refusal, if
+/// any, is for that, never for the proxy. V11's own tests cover the state
+/// without it (refused, the removal still accepted).
 #[tokio::test]
-async fn an_online_install_is_refused_at_proposal_while_no_proxy_runs() {
+async fn an_online_install_is_not_refused_for_the_proxy_once_it_runs() {
     let k = kernel!();
-    assert!(
-        !andromeda_daemon::executor::egress_proxy(),
-        "the egress proxy runs: npm, pip and cargo installs open; flip this test"
-    );
+    let exec = k.booted.executor.as_ref().expect("the executor is open");
+    assert!(andromeda_daemon::executor::egress_proxy(exec));
     let npm = "schema = 1\n[[npm]]\nname = \"left-pad\"\nversion = \"1.3.0\"\n";
     let (status, body) = k
         .submit(k.operator(), &k.body(None, &[put("packages.toml", npm)]))
         .await;
     assert_eq!(status, 201, "{body}");
-    assert_eq!(body["change"]["state"], "rejected", "{body}");
     let findings = body["change"]["validation"]["findings"].as_array().unwrap();
     assert!(
-        findings.iter().any(|f| f["code"] == "manager_unavailable"),
+        !findings
+            .iter()
+            .any(|f| f["message"].as_str().unwrap_or("").contains("egress proxy")),
         "{body}"
     );
     k.booted.stop("test").await;

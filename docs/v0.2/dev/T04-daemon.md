@@ -308,7 +308,7 @@ change_ttl_seconds = 86400              # 变更类（F04）
     本版直接拒绝启动。为此失败的说明点名当前代际，`good` 存在且不是当前代际时修复提示是回滚到它（`rescue rollback --last-good`），**不**给 F07 §3.5 这一行的
     `factory-reset` 或 `restore-backup`；只有 `good` 就是当前代际（或没有 `good`）时才给（测试 `a_damaged_current_generation_points_at_good_not_at_a_reset`，当前代际缺对象）。
   - **第 8 步的其余部分（T08，Track B，协调方 2026-12-06、2026-12-12；#345 评审后）**：按 F07 §4.1 的顺序实现在 [`start_recovery.rs`](../../../crates/andromeda-daemon/src/start_recovery.rs)，测试在 [`tests/step8.rs`](../../../crates/andromeda-daemon/tests/step8.rs)。`pending_steps` 仍含 8，原因见本条最后的"还没有的"。
-    - **先恢复**（`ensure_active` 之前，在任何东西读 LISA 树或视图之前）：T08-8 的 `recover`，把 LISA 域还原到 `current`。这时执行器还没起来（第 7 步在后），软件包步骤的撤销一律失败：被打断的应用照常回滚，跑过软件包步骤的保留日志，等执行器能撤销时再处理（随 ExecService 接入）。
+    - **先恢复**（`ensure_active` 之前，在任何东西读 LISA 树或视图之前）：T08-8 的 `recover`，把 LISA 域还原到 `current`。这时执行器还没起来（第 7 步在后），软件包步骤的撤销一律失败：被打断的应用照常回滚，跑过软件包步骤的保留日志。执行器打开后（`ExecPackages` 建好、变更服务开门之前），`start_recovery::recover_packages` 用真正的包步骤再恢复一次这些日志（#380 review）：撤销成功就清掉日志；撤销失败或包的状态说不清时，审计 `generation.rolled_back`（`reason: "interrupted_apply"`、`recovered: true`、`packages_left`），留给运维，再确认日志，免得之后每次应用都答 `recovery_pending`。每次启动只试一次：助手没连上时撤销失败，包立即交给运维。
     - **切换了但没确认的激活**（例如 T04-11 第二部分的 `settle` 中途崩溃）保持 `current`（F07 §4.1）。先补写它的制造者在确认前本该写的记录，再确认日志：
       - 回滚产生的代际：补写 `generation.rolled_back`；
       - 漂移采纳：补写 `drift.adopted`；

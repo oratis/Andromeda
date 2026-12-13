@@ -1,7 +1,8 @@
 //! T08-10's package step in andromedad (`packages.rs`), driven directly
 //! as T08-8 drives it: on a blocking thread, over the booted kernel's
-//! executor service (no helper here, so the root apt channel is closed and
-//! no egress proxy runs).
+//! executor service (no helper here, so the root apt channel is closed),
+//! the step built without the egress proxy, as when `ExecConfig.egress` is
+//! `None`.
 
 mod support;
 
@@ -62,8 +63,8 @@ fn owned(paths: &andromeda_core::Paths) -> serde_json::Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-/// An npm, pip or cargo install needs the egress proxy (T06-11), which
-/// does not run: the step fails before anything runs, saying so, with
+/// An npm, pip or cargo install needs the egress proxy (T06-11); a step
+/// built without it fails before anything runs, saying so, with
 /// nothing recorded and nothing to undo. Adversarial: running it would
 /// fail in the middle with a network error, after the plan was journaled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -124,14 +125,15 @@ async fn a_closed_channel_defers_apt_and_keeps_what_is_owned() {
     booted.stop("test").await;
 }
 
-/// A record left by a discarded generation (its apply failed after the
-/// package step wrote it; generation numbers are never reused) is dropped
-/// when the next one is written, as the store says it no longer exists;
-/// an existing generation's record stays (#380 review). Adversarial:
-/// keeping it would let a later generation inherit names Andromeda
-/// already uninstalled.
+/// A generation T08-8 discards after its package step ran (a failure in
+/// steps 5-7, or the recovery of an interrupted apply) has its run undone,
+/// and its owned record goes with it: generation numbers are never
+/// reused, so a later generation without a record would otherwise inherit
+/// it (#380 review). The earlier record stays. Adversarial: keeping it
+/// would let later generations remove packages Andromeda already
+/// uninstalled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_discarded_generations_owned_record_is_dropped() {
+async fn a_discarded_generations_owned_record_goes_with_its_undo() {
     let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
         return;
     };
@@ -140,28 +142,34 @@ async fn a_discarded_generations_owned_record_is_dropped() {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(
         &path,
-        serde_json::to_vec(&serde_json::json!({
-            "v": 1,
-            "generations": {"1": ["a"], "7": ["x"]},
-        }))
-        .unwrap(),
+        serde_json::to_vec(&serde_json::json!({"v": 1, "generations": {"1": ["a"]}})).unwrap(),
     )
     .unwrap();
+    let change = ChangeId::new();
     let (result, _) = run(
         Arc::clone(&step),
-        ChangeId::new(),
-        g(8),
+        change,
+        g(2),
         diff("", "[[apt]]\nname = \"ripgrep\"\n"),
     )
     .await;
-    result.unwrap();
+    let made = result.unwrap();
+    assert_eq!(
+        owned(&booted.paths)["generations"]["2"],
+        serde_json::json!(["a"])
+    );
+    let undo = Arc::clone(&step);
+    tokio::task::spawn_blocking(move || undo.undo(&change, g(2), &made))
+        .await
+        .unwrap()
+        .unwrap();
     let kept: Vec<String> = owned(&booted.paths)["generations"]
         .as_object()
         .unwrap()
         .keys()
         .cloned()
         .collect();
-    assert_eq!(kept, ["1", "8"], "7 is gone from the store");
+    assert_eq!(kept, ["1"], "2 is discarded");
     booted.stop("test").await;
 }
 

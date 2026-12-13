@@ -292,7 +292,7 @@ impl PackageManagers for ImagePackageManagers {
                     ) =>
             {
                 PackageAvailability::Unavailable(format!(
-                    "{} installs need the egress proxy, which this build doesn't run yet",
+                    "{} installs need the egress proxy, which is not running here",
                     manager_name(manager)
                 ))
             }
