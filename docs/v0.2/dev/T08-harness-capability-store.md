@@ -189,7 +189,17 @@ timeout_seconds = 10
 校验：`name` 等于目录名且符合 `ItemName`；`entry.argv[0]` 指向的文件在本变更或当前代际里存在；
 `requires.secrets` 里的名称符合 `SecretName`（密钥不存在只给警告，不拒绝）；`${workspace}` 是唯一允许的变量。
 
-工具被调用时，信任内核按 `requires` 生成授权、按 `limits` 生成约束。工具自己在运行时拿不到清单之外的东西。
+工具被调用时，信任内核按 `limits` 生成约束；授权在会话信封里预置：每个暴露的命令工具一条只覆盖其入口程序的 `Exec` 授权（T02 §4.5“代际工具的授权”）。
+`requires.files`、`requires.network` 与 `requires.secrets` 在 v0.2.0 不变成会话级授权（T01 的授权不按程序限定），工具只能用会话本来就有的；按程序限定留给 v0.3。工具自己在运行时拿不到清单之外的东西。
+
+**按程序路径查工具**（T06 的出网快照用，T06 §4.9.3；协调方并入 Track B 的出网接线，2026-12-13）：
+`tool_by_program(store, layout, generation, program: &Path) -> Result<Option<ToolExecFacts>, ApplyError>`。
+- `program` 是该代际里某个 `expose_to_harness = true`、`entry.type = "command"` 工具入口的绝对路径时，返回 `ToolExecFacts { name, program, network, profile, limits, requires_secrets }`：
+  `program` 是入口的绝对路径，`network` 是 `requires.network` 排序去重后的主机（`HostPattern`，照清单写的，不按姿态或 Ring 0 收窄，由调用方做），
+  `profile` 与 `limits` 照清单，`requires_secrets` 表示 `requires.secrets` 非空；否则返回 `None`。只读这一个工具的 `tool.toml`，不缓存。
+- 只按这一代的清单判断，不信调用里的任何字段。`program` 先按字面规范化（含 `..` 或不是绝对路径即 `None`，不跟随符号链接），再与 `$ANDROMEDA_HOME/harness/tools/<名字>/<argv[0]>` 逐字节比较。
+- T06 给代际工具的 `allowlist` 执行建代理快照时用它：`network` 的主机再受姿态与 Ring 0 约束，不从调用里取；返回 `None`（不是代际工具）时照旧用信封的 `Network` 授权。
+- 实现随 T02-15（守护进程签发信封时已在读这些清单）；读不了清单时返回错误，T06 按失败关闭处理（不发出网凭据）。
 
 #### `packages.toml`
 
@@ -805,8 +815,9 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 **实现（T08-13）**：[`apply/drift.rs`](../../../crates/andromeda-harness/src/apply/drift.rs)，测试在 [`tests/drift.rs`](../../../crates/andromeda-harness/tests/drift.rs)。计时、10 秒合并、审计、升级与待定变更由守护进程（T04-11）与 T08-7 负责，接法见本节末尾。
 
-- **期望状态**：当前代际的 LISA 域条目；代际里没有的三个常在根文件（`mcp.json`、`channels.json`、`heartbeat.json`）期望是 T11 的占位内容（T11 §4.12：删除用占位内容表达）；`skills/andromeda-*` 期望正是出厂的系统技能（`defaults/lisa-plugin/system-skills/andromeda-*/`，P3 按此物化）。
+- **期望状态**：当前代际的 LISA 域条目；代际里没有的三个常在根文件（`mcp.json`、`channels.json`、`heartbeat.json`）期望是 T11 的占位内容（T11 §4.12：删除用占位内容表达）；`skills/andromeda-*` 期望正是出厂的系统技能（`defaults/lisa-plugin/system-skills/andromeda-*/`）。P3 物化的是编进二进制的同一份内容（`SYSTEM_SKILLS`），两份逐字节相同（T11 §4.4.5，#370）：扫描读出厂副本，P3 不读。
   - T08-8 的应用、恢复与 `lisa_mismatches` 用同一条规则：代际删除 `mcp.json` 时写回占位内容，不删文件，`lisa` 因此没有空档在根目录里抢建它。
+  - 出厂的 `system-skills/` 目录不存在，是安装坏了，不是没有系统技能：扫描、回退、救援的 `tracked_lisa_paths` 与 `clear_untracked_lisa` 都以 `system_skills_missing` 拒绝，从不据此删除 `skills/andromeda-*`（ADR 0007，#370 复审）。运行中扫描出错由 T04-11 升级为 `drift.reverted{failed}`，P4 随之拒绝启动 LISA（`drift_unreverted`）。
 - **`scan`**：持锁、只读，与上述期望比对，返回 `Drift { free, protected, view, unnamed, truncated }`。
   - 只看根目录下 T11 跟踪的五项（三个根文件、`skills/`、`plugins/`），逐项用 T11 的表归类。全程经以 `O_NOFOLLOW` 打开的目录句柄，不跟随任何链接。
   - **自由**：`skills/<slug>/SKILL.md` 是只有一个名字、不超过 2 MiB 的普通文件或不存在，且内容与清单不同（含新建与删除）。新建的、大小不同的不读，只有可能相同的才读来比对。

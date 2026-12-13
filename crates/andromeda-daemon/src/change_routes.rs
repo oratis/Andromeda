@@ -391,9 +391,9 @@ fn origin_host(origin: &str) -> &str {
 }
 
 /// T05's registry: V5, V9, V10 (`compile_models`), V12 (`models_direction`).
-struct Models<'a> {
-    builtin: &'a str,
-    secrets: &'a SecretStore,
+pub(crate) struct Models<'a> {
+    pub(crate) builtin: &'a str,
+    pub(crate) secrets: &'a SecretStore,
 }
 
 impl Models<'_> {

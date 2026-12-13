@@ -540,6 +540,12 @@ async fn boot_locked(
         sessions: session_service.clone(),
         audit: storage.audit.clone(),
         helper: helper.clone(),
+        // The table the proxy behind step 10's listener authenticates
+        // against (T06 §4.9.3).
+        egress: Some(andromeda_executor::EgressConfig {
+            credentials: Arc::clone(&model_gateway.egress_credentials),
+            listen: model_gateway.addr,
+        }),
     })
     .await
     {
@@ -730,6 +736,10 @@ async fn posture_step(
         ours,
         workspace,
         host_channel_vsock: config.host_channel.kind == config::HostChannelKind::Vsock,
+        // Step 10 ran before this step (`ModelGateway::start` always puts
+        // the egress proxy behind its listener), and the executor hands out
+        // credentials from it.
+        egress_proxy_running: true,
         profile,
         fs: Arc::new(andromeda_env::hostfs::RealFs),
         sys: Arc::new(andromeda_env::hostfs::RealSys),
@@ -2499,6 +2509,11 @@ impl Booted {
                 Arc::new(move || Arc::clone(&context.snapshot().posture))
             },
             hidden: Arc::clone(&hidden),
+            // The proxy behind step 10's listener: `lisa`'s `harness-*`.
+            egress: Some(andromeda_executor::EgressConfig {
+                credentials: Arc::clone(&self.model_gateway.egress_credentials),
+                listen: self.model_gateway.addr,
+            }),
             audit: Arc::new(self.audit.clone()) as Arc<dyn crate::supervisor::ServiceAudit>,
             // The running kernel does not roll back (T04-12): until T04-11
             // part 2's reload ports it cannot take a new generation's rules
