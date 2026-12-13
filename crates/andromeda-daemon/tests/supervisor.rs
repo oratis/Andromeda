@@ -39,6 +39,8 @@ struct Fake {
     default: Mutex<Script>,
     spawns: Mutex<Vec<SpawnRequest>>,
     signals: Arc<Mutex<Vec<Signal>>>,
+    /// Each running process's events, for [`Fake::kill_all`].
+    live: Mutex<Vec<mpsc::Sender<ServiceEvent>>>,
 }
 
 impl Fake {
@@ -48,7 +50,17 @@ impl Fake {
             default: Mutex::new(default),
             spawns: Mutex::new(vec![]),
             signals: Arc::new(Mutex::new(vec![])),
+            live: Mutex::new(vec![]),
         })
+    }
+
+    /// The helper's `kill_all`: every running process ends with KILL,
+    /// without the supervisor asking.
+    async fn kill_all(&self) {
+        let live: Vec<_> = std::mem::take(&mut *self.live.lock().unwrap());
+        for tx in live {
+            let _ = tx.send(exit_signal(Signal::Kill)).await;
+        }
     }
 
     fn spawned(&self) -> Vec<SpawnRequest> {
@@ -113,6 +125,7 @@ impl Launch for Fake {
                     signals,
                 });
             }
+            self.live.lock().unwrap().push(tx.clone());
             tokio::spawn(async move {
                 let _ = tx.send(ServiceEvent::Started { pid: Some(42) }).await;
                 let _ = tx
@@ -253,12 +266,24 @@ fn start_with(
     audit: Arc<Audit>,
     on_critical: Option<Arc<dyn OnCritical>>,
 ) -> Run {
+    start_requests(services, fake, cfg, audit, on_critical, &(requests() as _))
+}
+
+/// [`start_with`] with these requests.
+fn start_requests(
+    services: Vec<ServiceManifest>,
+    fake: Arc<Fake>,
+    cfg: &SupervisorConfig,
+    audit: Arc<Audit>,
+    on_critical: Option<Arc<dyn OnCritical>>,
+    requests: &Arc<dyn andromeda_daemon::supervisor::ServiceRequests>,
+) -> Run {
     let logs = tempfile::tempdir().unwrap();
     let sup = Supervisor::start(
         services,
         "cli",
         &(Arc::clone(&fake) as Arc<dyn Launch>),
-        &(requests() as Arc<dyn andromeda_daemon::supervisor::ServiceRequests>),
+        requests,
         &(Arc::clone(&audit) as Arc<dyn ServiceAudit>),
         cfg,
         logs.path(),
@@ -345,6 +370,136 @@ async fn every_service_is_stopped_at_once() {
         took < Duration::from_millis(1800),
         "one grace, not two: {took:?}"
     );
+}
+
+/// The daemon's shutdown stops in reverse start order, one after the other
+/// (T04 §4.6, #320 re-review): `b` comes after `a`, so `a` is asked to stop
+/// only once `b` has, and `b` never loses `a` during its own grace.
+#[tokio::test]
+async fn the_shutdown_stops_in_reverse_start_order() {
+    let fake = Fake::new(Script::Run { stubborn: true });
+    let grace = "[stop]\ngrace_seconds = 1\n";
+    let r = start(
+        vec![
+            service("a", grace),
+            service("b", &format!("after = [\"a\"]\n{grace}")),
+        ],
+        Arc::clone(&fake),
+        &cfg(),
+    );
+    wait_for("both ready", || {
+        state(&r, "a").state == ServiceState::Ready && state(&r, "b").state == ServiceState::Ready
+    })
+    .await;
+    let started = std::time::Instant::now();
+    r.sup.shutdown().await;
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "one grace each, in turn"
+    );
+    let at = |name: &str| state(&r, name).last_exit.unwrap().at;
+    assert!(at("b") < at("a"), "b first: {} {}", at("b"), at("a"));
+}
+
+/// [`BasicRequests`] with the kernel's stop flag.
+struct Stoppable(Arc<BasicRequests>, Arc<std::sync::atomic::AtomicBool>);
+
+impl andromeda_daemon::supervisor::ServiceRequests for Stoppable {
+    fn request(
+        &self,
+        service: &ServiceManifest,
+        spawn_id: andromeda_executor::proto::SpawnId,
+    ) -> BoxFut<'_, Result<SpawnRequest, andromeda_daemon::supervisor::RequestError>> {
+        self.0.request(service, spawn_id)
+    }
+
+    fn stopping(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The emergency stop's `kill_all{tool}` comes before it stops the
+/// services, and ends the generation's tool services too (#320
+/// re-review): while the stop is in force that exit is the stop's, not a
+/// crash. A critical service one failure from its limit is parked
+/// `stopped` for the resume, and safe mode is not entered. The same kill
+/// with no stop in force is a crash that fails it.
+#[tokio::test]
+async fn a_kill_during_an_emergency_stop_is_not_a_crash() {
+    use andromeda_daemon::safe_mode::{Entry, Generations, NoRollback, SafeMode};
+    use andromeda_daemon::supervisor::{STOPPED_DETAIL, resumable};
+    let fake = Fake::new(Script::Run { stubborn: false });
+    // One crash first: the next counted failure reaches the limit.
+    let crash = Script::Exit {
+        code: 1,
+        after: Duration::ZERO,
+    };
+    fake.scripts.lock().unwrap().push_back(crash.clone());
+    let audit = Arc::new(Audit::default());
+    let dir = tempfile::tempdir().unwrap();
+    let safe = SafeMode::load(
+        dir.path().join("safe-mode"),
+        Arc::clone(&audit) as Arc<dyn ServiceAudit>,
+    );
+    let g = andromeda_core::GenerationId::new(1).unwrap();
+    let entry = Entry::new(
+        safe.clone(),
+        Arc::new(move || Generations {
+            current: g,
+            good: Some(g),
+            rolled_back_to: None,
+        }),
+        Arc::new(NoRollback),
+    );
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cfg = SupervisorConfig {
+        crash_max: 1,
+        ..cfg()
+    };
+    let r = start_requests(
+        vec![service("svc", "critical = true\n")],
+        Arc::clone(&fake),
+        &cfg,
+        audit,
+        Some(Arc::new(entry)),
+        &(Arc::new(Stoppable(requests(), Arc::clone(&flag))) as _),
+    );
+    wait_for("ready after one crash", || {
+        state(&r, "svc").state == ServiceState::Ready
+    })
+    .await;
+    assert_eq!(fake.spawned().len(), 2);
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    fake.kill_all().await;
+    wait_for("parked by the stop", || {
+        state(&r, "svc").detail.as_deref() == Some(STOPPED_DETAIL)
+    })
+    .await;
+    let s = state(&r, "svc");
+    assert_eq!(s.state, ServiceState::Stopped);
+    assert!(resumable(&s), "the resume starts it again");
+    assert!(!safe.health().active);
+    assert_eq!(
+        r.audit.0.lock().unwrap().last().unwrap().1["next"],
+        "stopped"
+    );
+    assert_eq!(fake.spawned().len(), 2, "not restarted while stopped");
+
+    // The resume: the flag clears, then the service starts again.
+    flag.store(false, std::sync::atomic::Ordering::SeqCst);
+    r.sup.restart("svc").await;
+    wait_for("ready again", || {
+        state(&r, "svc").state == ServiceState::Ready
+    })
+    .await;
+    // Control: with no stop in force, the same kill is a crash (and the
+    // restart after it crashes too, if the operator's restart cleared the
+    // window).
+    fake.scripts.lock().unwrap().push_back(crash);
+    fake.kill_all().await;
+    wait_for("failed", || state(&r, "svc").state == ServiceState::Failed).await;
+    assert!(!resumable(&state(&r, "svc")));
+    wait_for("safe mode", || safe.health().active).await;
 }
 
 /// The first listener of `critical_failures` hears a failure that came

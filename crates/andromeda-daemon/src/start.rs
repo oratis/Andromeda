@@ -36,7 +36,7 @@ use crate::safe_mode::{AtStart, SafeMode};
 use crate::stop::{HookFuture, StopHooks};
 use crate::supervisor::{
     BasicRequests, BoxFut, Launch, OnCritical, Parked, RequestError, STOPPED_DETAIL, ServiceAudit,
-    ServiceRequests, ServiceState, Supervisor, SupervisorConfig, WAITING_PREFIX,
+    ServiceRequests, ServiceState, Supervisor, SupervisorConfig,
 };
 
 /// Step 13 spawns through step 7's link: whichever helper client is
@@ -338,6 +338,11 @@ impl ServiceRequests for KernelRequests {
             }
         })
     }
+    /// The kernel's stop flag: set before the stop's hooks run, cleared by
+    /// the resume before it starts anything.
+    fn stopping(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
 }
 
 /// How long the mount watcher lets a burst of posture changes settle
@@ -593,7 +598,9 @@ impl StopHooks for KernelStopHooks {
 
     /// `kill_all{account: tool, block_new: true}` (T06 §4.12.8): agent
     /// executions run as the tool account (00 §2.2), and so do the
-    /// generation's tool services, which the next hook stops anyway.
+    /// generation's tool services: the supervisor counts their exits as
+    /// the stop's, not crashes (`KernelRequests::stopping`), and the next
+    /// hook remembers them for the resume.
     fn kill_agents(&self) -> HookFuture<'_, Result<u64, String>> {
         Box::pin(self.kill(&[Account::Tool], true))
     }
@@ -602,21 +609,15 @@ impl StopHooks for KernelStopHooks {
     /// after its grace) and remembered for the resume.
     fn stop_services(&self) -> HookFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            // What runs or would run: not failed, and not stopped unless it
-            // only waits for a service it comes after (#314 re-review).
-            let running = self
+            // What runs or would run, including what the stop's
+            // `kill_all{tool}` already ended (`supervisor::resumable`).
+            let names: Vec<String> = self
                 .supervisor
                 .status()
                 .into_iter()
-                .filter(|s| match s.state {
-                    ServiceState::Failed => false,
-                    ServiceState::Stopped => s
-                        .detail
-                        .as_deref()
-                        .is_some_and(|d| d.starts_with(WAITING_PREFIX)),
-                    _ => true,
-                });
-            let names: Vec<String> = running.map(|s| s.name).collect();
+                .filter(crate::supervisor::resumable)
+                .map(|s| s.name)
+                .collect();
             self.stopped().extend(names);
             self.supervisor.stop_all().await;
             Ok(())

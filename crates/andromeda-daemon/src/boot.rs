@@ -1611,9 +1611,10 @@ impl Booted {
             tracing::warn!("requests still running after the grace period; closing them");
             servers.abort_all();
         }
-        // TERM, then KILL after each service's grace (T04 §4.3, shutdown).
+        // TERM, then KILL after each service's grace, in reverse start
+        // order (T04 §4.6, shutdown).
         if let Some(supervisor) = &self.supervisor {
-            supervisor.stop_all().await;
+            supervisor.shutdown().await;
         }
         stop(&self.writer, &self.audit, "signal", None).await;
         Ok(())
