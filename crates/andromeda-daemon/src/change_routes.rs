@@ -105,54 +105,100 @@ pub struct KernelJudge {
     pub layout: Layout,
 }
 
-/// The reason code of [`tool_program_reasons`].
-pub const TOOL_PROGRAM_EXPOSED: &str = "tool_program_exposed";
+/// The reason code of [`tool_program_reasons`], registered in T02 §4.8
+/// (`ReasonCode::ToolProgramExposed`, an approval detail).
+pub const TOOL_PROGRAM_EXPOSED: &str = andromeda_policy::ReasonCode::ToolProgramExposed.as_str();
 
-/// T02 §4.5's approval detail (#386): one reason per
-/// `tools/<name>/tool.toml` that `proposal` puts whose new content is an
-/// exposed command tool (`expose_to_harness = true`, `entry.type =
+/// T02 §4.5's approval detail (#386): one reason per tool whose files the
+/// proposal puts anything under (`tools/<name>/…`) when the resulting tool
+/// (the base generation's, with the proposal's `tool.toml` if it puts one)
+/// is an exposed command tool (`expose_to_harness = true`, `entry.type =
 /// "command"`), naming the exact program harness sessions will be able to
 /// run: the path its envelope grant names, resolved the same way
-/// (`tool_exec::exposed_program`). Nothing for a tool removed, no longer
-/// exposed, or `mcp_*`, nor for content that does not parse (V5 refuses it).
-#[must_use]
+/// (`tool_exec::exposed_program`). Nothing for a tool the proposal
+/// deletes, one not exposed, or `mcp_*`.
+///
+/// # Errors
+/// A manifest that cannot be read or parsed (ADR 0007: the detail is not
+/// left out silently; the judgement fails, `policy_unavailable`).
 pub fn tool_program_reasons(
     store: &GenerationStore,
     layout: &Layout,
     proposal: &Proposal,
-) -> Vec<Reason> {
+) -> Result<Vec<Reason>, String> {
     use andromeda_harness::ToolManifest;
     use andromeda_harness::change::Operation;
     use andromeda_harness::store::Domain;
-    proposal
-        .operations
-        .iter()
-        .filter_map(|op| {
-            let Operation::Put {
+    use andromeda_harness::tool_exec::{exposed_program, generation_tool};
+    let tool_of = |path: &str| -> Option<String> {
+        let rest = path.strip_prefix("tools/")?;
+        let (name, _) = rest.split_once('/')?;
+        (!name.is_empty()).then(|| name.to_owned())
+    };
+    let mut names = std::collections::BTreeSet::new();
+    let mut manifests = std::collections::BTreeMap::new();
+    let mut deleted = std::collections::BTreeSet::new();
+    for op in &proposal.operations {
+        match op {
+            Operation::Put {
                 domain: Domain::Andromeda,
                 path,
                 sha256,
                 ..
-            } = op
-            else {
-                return None;
-            };
-            let name = path
-                .strip_prefix("tools/")?
-                .strip_suffix("/tool.toml")
-                .filter(|n| !n.contains('/'))?;
-            let bytes = store.objects().get(sha256).ok()?;
-            let tool = ToolManifest::parse(name, std::str::from_utf8(&bytes).ok()?).ok()?;
-            let program = andromeda_harness::tool_exec::exposed_program(layout, name, &tool)?;
-            let program = program.to_str()?;
-            Some(reason(
-                TOOL_PROGRAM_EXPOSED,
-                format!(
-                    "harness 会话可以执行 {program}（代际工具，T02 §4.5），即使会话的 Exec 模板限定了 programs"
-                ),
-            ))
-        })
-        .collect()
+            } => {
+                let Some(name) = tool_of(path) else { continue };
+                if path == &format!("tools/{name}/tool.toml") {
+                    manifests.insert(name.clone(), sha256.clone());
+                }
+                names.insert(name);
+            }
+            Operation::Delete {
+                domain: Domain::Andromeda,
+                path,
+            } => {
+                if let Some(name) = path
+                    .strip_prefix("tools/")
+                    .map(|rest| rest.strip_suffix("/tool.toml").unwrap_or(rest))
+                    .filter(|n| !n.is_empty() && !n.contains('/'))
+                {
+                    deleted.insert(name.to_owned());
+                }
+            }
+            Operation::Put { .. } | Operation::Delete { .. } => {}
+        }
+    }
+    let mut reasons = Vec::new();
+    for name in names.difference(&deleted) {
+        let tool = match manifests.get(name) {
+            Some(sha256) => {
+                let bytes = store
+                    .objects()
+                    .get(sha256)
+                    .map_err(|e| format!("tools/{name}/tool.toml: {e}"))?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|e| format!("tools/{name}/tool.toml: {e}"))?;
+                Some(ToolManifest::parse(name, text).map_err(|e| e.to_string())?)
+            }
+            None => {
+                generation_tool(store, layout, proposal.base_generation, name).map_err(|e| {
+                    format!(
+                        "tools/{name}/tool.toml in generation {}: {e}",
+                        proposal.base_generation
+                    )
+                })?
+            }
+        };
+        let Some(program) = tool.and_then(|t| exposed_program(layout, name, &t)) else {
+            continue;
+        };
+        let program = program
+            .to_str()
+            .ok_or_else(|| format!("tools/{name}: the program path is not UTF-8"))?;
+        reasons.push(reason(TOOL_PROGRAM_EXPOSED, format!(
+            "harness sessions will be able to run {program} (a generation tool, T02 §4.5), even where the session's Exec template restricts programs"
+        )));
+    }
+    Ok(reasons)
 }
 
 impl std::fmt::Debug for KernelJudge {
@@ -212,12 +258,17 @@ impl ChangeJudge for KernelJudge {
     ) -> PortFuture<'a, Result<Judgement, String>> {
         Box::pin(async move {
             let mut judgement = self.judged(change, proposal).await?;
+            // A detail for the person approving: a denied change has no
+            // one to approve it, and its own code stays its result.
+            if judgement.effect == Effect::Deny {
+                return Ok(judgement);
+            }
             let (store, layout, staged) =
                 (self.store.clone(), self.layout.clone(), proposal.clone());
             let exposed =
                 tokio::task::spawn_blocking(move || tool_program_reasons(&store, &layout, &staged))
                     .await
-                    .map_err(|e| format!("reading the proposal's tools: {e}"))?;
+                    .map_err(|e| format!("reading the proposal's tools: {e}"))??;
             judgement.reasons.extend(exposed);
             Ok(judgement)
         })

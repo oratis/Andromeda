@@ -296,6 +296,28 @@ pub fn tool_by_program(
     facts(layout, &view, name, &tool)
 }
 
+/// The manifest of tool `name` in `generation`, or `None` when it has no
+/// such tool: from its sealed view when one is kept, otherwise as the
+/// store and the factory layer give it (a generation a change is based on
+/// is normally the current one, whose view is kept). For judging a change
+/// that touches the tool's files but not its manifest (#386).
+///
+/// # Errors
+/// The manifest or the generation cannot be read, or the manifest does not
+/// parse.
+pub fn generation_tool(
+    store: &GenerationStore,
+    layout: &Layout,
+    generation: GenerationId,
+    name: &str,
+) -> Result<Option<ToolManifest>, ApplyError> {
+    let text = match view_of(layout, generation)? {
+        Some(view) => view_manifest(&layout.views.join(view), name)?,
+        None => manifest_text(store, layout, &store.manifest(generation)?, name)?,
+    };
+    text.map(|t| parsed(name, &t)).transpose()
+}
+
 /// Every exposed command tool of `generation`, by name, read from its
 /// sealed view like [`tool_by_program`].
 ///
