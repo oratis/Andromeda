@@ -379,7 +379,7 @@ pub fn warden_mapping() -> &'static [WardenMapping];                       // §
 路径与授权里的逐字节相同（同一个 `tool_exec::exposed_program`）；它出现在变更记录与 T08 §4.11 预览的 `why` 里，不改变效果（含可执行内容的工具变更本来就询问）。
 超过授权数上限时其余工具不加授权（调用按未覆盖判定），不让整份信封失败。`tools` 为空时结果与原来逐字节相同（golden 不变）。
 工具由守护进程的签发方（[`kernel.rs`](../../../crates/andromeda-daemon/src/kernel.rs) 的 `KernelIssuer::with_tools`）按信封所属代际从代际存储读出（`andromeda_harness::tool_exec::exposed_command_tools`，按代际 ID 缓存）；
-读不出时记错误日志、不加工具授权（失败关闭）。代际变化后的重签用新快照的代际，所以已删除工具的授权消失、新工具的出现。T08 §4.3 的 `tool_by_program` 在同一模块。
+读不出（含该代际没有保留的视图）时记错误日志、不加工具授权（失败关闭）。代际变化后的重签用新快照的代际，所以已删除工具的授权消失、新工具的出现。T08 §4.3 的 `tool_by_program` 在同一模块；它的 `ToolExecFacts` 另有 `argv`（清单的 `entry.argv` 原样）与 `sealed_program`（该代际自己的封存视图 `harness.d/<视图>/tools/<名字>/<argv[0]>` 里的同一文件：按这些事实执行的一方执行它，不经此刻可能已指向别的代际的 `harness` 链接；该代际没有保留视图时返回错误，#386 评审）。
 测试：`tests/templates.rs` 的 `a_tool_grant_covers_exactly_its_program`、`no_tool_grant_beyond_what_the_template_grants`、`tools_add_nothing_but_exec`、`a_tool_grant_stays_inside_the_templates_exec_grant`、`no_tool_grant_under_a_budgeted_exec_grant_nor_in_a_subagent`；
 `andromeda-daemon` 的 `tests/change_routes.rs` 的 `a_tool_change_names_the_program_sessions_may_run`；
 `andromeda-harness` 的 `tests/tool_exec.rs`；`andromeda-daemon` 的 `tests/tool_grants.rs`。

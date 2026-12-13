@@ -17,6 +17,14 @@
 //! A tool counts when its manifest says `expose_to_harness = true` and
 //! `entry.type = "command"`. A manifest that cannot be read or does not
 //! parse is an error: the callers fail closed.
+//!
+//! The facts are the generation's, but the `harness` link may name another
+//! generation by the time the program runs. So the facts also carry
+//! `sealed_program`, the same file inside that generation's own sealed view
+//! (`harness.d/<view>/tools/<name>/<argv[0]>`, `view_of`): whoever runs
+//! the tool under these facts runs that file, never the link path (#386
+//! review, Track B). A generation with no view kept (neither linked nor
+//! the previous one, T08 §4.4) is an error: it cannot be run as itself.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -28,15 +36,22 @@ use andromeda_core::{GenerationId, HostPattern};
 use crate::apply::ApplyError;
 use crate::manifest::tool::{EntryType, ToolLimits, ToolManifest};
 use crate::store::{Domain, EntryOp, GenerationStore, Manifest, StoreError};
-use crate::view::Layout;
+use crate::view::{Layout, ViewError, view_of};
 
 /// What a caller needs of one exposed command tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolExecFacts {
     pub name: String,
     /// `$ANDROMEDA_HOME/harness/tools/<name>/<argv[0]>`, lexically
-    /// normalized.
+    /// normalized: the path the envelope grant and the gate match on.
     pub program: PathBuf,
+    /// The same file in this generation's sealed view,
+    /// `$ANDROMEDA_HOME/harness.d/<view>/tools/<name>/<argv[0]>`: what to
+    /// run under these facts, whatever the link names by then.
+    pub sealed_program: PathBuf,
+    /// The manifest's `entry.argv` as written (`argv[0]` first, relative to
+    /// the tool directory).
+    pub argv: Vec<String>,
     /// The manifest's `requires.network`, as written (validated), sorted
     /// and deduplicated. Not capped: callers intersect it with the
     /// posture's `exec_max_network` and Ring 0's `deny_host`.
@@ -125,11 +140,39 @@ pub fn exposed_program(layout: &Layout, name: &str, tool: &ToolManifest) -> Opti
     lexical(&layout.link.join("tools").join(name).join(argv0))
 }
 
-/// The facts of tool `name` from its manifest text, when it is an exposed
-/// command tool.
-fn facts(layout: &Layout, name: &str, text: &str) -> Result<Option<ToolExecFacts>, ApplyError> {
-    let tool = ToolManifest::parse(name, text).map_err(|e| corrupt(format!("tools/{name}"), &e))?;
-    let Some(program) = exposed_program(layout, name, &tool) else {
+/// The view directory of `generation` (see [`view_of`]), or an error when
+/// none is kept.
+fn view_dir(layout: &Layout, generation: GenerationId) -> Result<PathBuf, ApplyError> {
+    let name = view_of(layout, generation)?.ok_or_else(|| {
+        ApplyError::View(ViewError::Invalid(format!(
+            "generation {generation} has no materialized view: its tools cannot be run as its own"
+        )))
+    })?;
+    Ok(layout.views.join(name))
+}
+
+/// Tool `name`'s manifest from its text.
+fn parsed(name: &str, text: &str) -> Result<ToolManifest, ApplyError> {
+    ToolManifest::parse(name, text).map_err(|e| corrupt(format!("tools/{name}"), &e))
+}
+
+/// The facts of tool `name` (its parsed manifest `tool`), when it is an
+/// exposed command tool; `view` is its generation's view directory.
+fn facts(
+    layout: &Layout,
+    view: &Path,
+    name: &str,
+    tool: &ToolManifest,
+) -> Result<Option<ToolExecFacts>, ApplyError> {
+    let Some(program) = exposed_program(layout, name, tool) else {
+        return Ok(None);
+    };
+    let Some(sealed_program) = tool
+        .entry
+        .argv
+        .first()
+        .and_then(|argv0| lexical(&view.join("tools").join(name).join(argv0)))
+    else {
         return Ok(None);
     };
     let written: BTreeSet<&str> = tool.requires.network.iter().map(String::as_str).collect();
@@ -147,6 +190,8 @@ fn facts(layout: &Layout, name: &str, text: &str) -> Result<Option<ToolExecFacts
     Ok(Some(ToolExecFacts {
         name: name.to_owned(),
         program,
+        sealed_program,
+        argv: tool.entry.argv.clone(),
         network,
         profile: tool.requires.profile.clone(),
         limits: tool.limits.clone(),
@@ -160,7 +205,9 @@ fn facts(layout: &Layout, name: &str, text: &str) -> Result<Option<ToolExecFacts
 /// the one the `<name>` segment names.
 ///
 /// # Errors
-/// The generation's manifest, or the tool's, cannot be read or parsed.
+/// The generation's manifest, or the tool's, cannot be read or parsed; or
+/// `program` is one of its tools but the generation has no view kept, so
+/// there is no `sealed_program` to run (fail closed).
 pub fn tool_by_program(
     store: &GenerationStore,
     layout: &Layout,
@@ -187,15 +234,22 @@ pub fn tool_by_program(
     let Some(text) = manifest_text(store, layout, &manifest, name)? else {
         return Ok(None);
     };
-    Ok(facts(layout, name, &text)?
-        .filter(|f| OsStr::as_bytes(f.program.as_os_str()) == OsStr::as_bytes(program.as_os_str())))
+    let tool = parsed(name, &text)?;
+    let named = exposed_program(layout, name, &tool)
+        .is_some_and(|p| OsStr::as_bytes(p.as_os_str()) == OsStr::as_bytes(program.as_os_str()));
+    if !named {
+        return Ok(None);
+    }
+    // Only for one of its tools: anything else stays `None` with no view.
+    let view = view_dir(layout, generation)?;
+    facts(layout, &view, name, &tool)
 }
 
 /// Every exposed command tool of `generation`, by name.
 ///
 /// # Errors
 /// The generation's manifest, the factory layer, or a tool's manifest
-/// cannot be read or parsed.
+/// cannot be read or parsed, or the generation has no view kept.
 pub fn exposed_command_tools(
     store: &GenerationStore,
     layout: &Layout,
@@ -247,10 +301,11 @@ pub fn exposed_command_tools(
             names.insert(name.to_owned());
         }
     }
+    let view = view_dir(layout, generation)?;
     let mut out = Vec::new();
     for name in names {
         if let Some(text) = manifest_text(store, layout, &manifest, &name)?
-            && let Some(f) = facts(layout, &name, &text)?
+            && let Some(f) = facts(layout, &view, &name, &parsed(&name, &text)?)?
         {
             out.push(f);
         }

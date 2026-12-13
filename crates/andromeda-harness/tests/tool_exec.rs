@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use andromeda_core::{ChangeId, GenerationId, HostPattern};
 use andromeda_harness::store::{Domain, Entry, EntryOp, GenerationStore, Manifest, Meta, Source};
 use andromeda_harness::tool_exec::{exposed_command_tools, tool_by_program};
-use andromeda_harness::view::{Layout, ensure_active};
+use andromeda_harness::view::{Layout, ensure_active, switch_to};
 use chrono::{TimeZone, Utc};
 
 struct Dir(PathBuf);
@@ -103,7 +103,9 @@ fn program(layout: &Layout, rest: &str) -> PathBuf {
     layout.link.join("tools").join(rest)
 }
 
-fn generation(store: &GenerationStore, n: u64, mut entries: Vec<Entry>) {
+/// Generation `n` (parent `n - 1`) with `entries`, made current and its
+/// view materialized and linked, as an activation does.
+fn generation(store: &GenerationStore, layout: &Layout, n: u64, mut entries: Vec<Entry>) {
     entries.sort_by(|a, b| (a.domain, &a.path).cmp(&(b.domain, &b.path)));
     let lock = store.lock().unwrap();
     let factory = store.manifest(g(1)).unwrap().factory_digest;
@@ -134,6 +136,7 @@ fn generation(store: &GenerationStore, n: u64, mut entries: Vec<Entry>) {
         )
         .unwrap();
     store.set_current(&lock, g(n)).unwrap();
+    switch_to(store, &lock, layout, g(n)).unwrap();
 }
 
 /// The exact entry of an exposed command tool gives its facts: the hosts
@@ -212,7 +215,7 @@ fn a_generation_is_read_as_it_is() {
         path: "tools/weather".into(),
         op: EntryOp::Whiteout,
     };
-    generation(&store, 2, vec![put, gone]);
+    generation(&store, &layout, 2, vec![put, gone]);
     let names = |n| -> Vec<String> {
         exposed_command_tools(&store, &layout, g(n))
             .unwrap()
@@ -284,4 +287,169 @@ fn a_stray_file_among_the_tools_is_not_a_tool() {
         tool_by_program(&store, &layout, g(1), &program(&layout, "README/run")).unwrap(),
         None
     );
+}
+
+fn put(store: &GenerationStore, path: &str, content: &str, mode: u32) -> Entry {
+    Entry {
+        domain: Domain::Andromeda,
+        path: path.into(),
+        op: EntryOp::Put {
+            sha256: store.objects().put(content.as_bytes()).unwrap(),
+            mode,
+            size: content.len() as u64,
+        },
+    }
+}
+
+/// #386 review (Track B), the link and the generation: the facts of
+/// generation N name N's own sealed file (`harness.d/<N's view>/…`) while
+/// N+1 is linked, with N's hosts, and N+1's name its own; `program` stays
+/// the link path both times. A generation whose view is no longer kept is
+/// an error for one of its tools (nothing to run as it), not for a path
+/// that is no tool. `argv` is the manifest's, as written.
+#[test]
+fn the_facts_name_the_generations_own_sealed_file() {
+    let (_dir, layout, store) = home();
+    let fetcher = |hosts: &str| {
+        tool("fetcher", "command", "fetch", true, hosts, "")
+            .replace("argv = [\"fetch\"]", "argv = [\"fetch\", \"--json\"]")
+    };
+    generation(
+        &store,
+        &layout,
+        2,
+        vec![
+            put(
+                &store,
+                "tools/fetcher/tool.toml",
+                &fetcher("\"two.example.com\""),
+                0o644,
+            ),
+            put(&store, "tools/fetcher/fetch", "#!/bin/sh\n# two\n", 0o755),
+        ],
+    );
+    generation(
+        &store,
+        &layout,
+        3,
+        vec![
+            put(
+                &store,
+                "tools/fetcher/tool.toml",
+                &fetcher("\"three.example.com\""),
+                0o644,
+            ),
+            put(&store, "tools/fetcher/fetch", "#!/bin/sh\n# three\n", 0o755),
+        ],
+    );
+    let fetch = program(&layout, "fetcher/fetch");
+    let two = tool_by_program(&store, &layout, g(2), &fetch)
+        .unwrap()
+        .unwrap();
+    let three = tool_by_program(&store, &layout, g(3), &fetch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (&two.program, &three.program),
+        (&fetch, &fetch),
+        "the link path"
+    );
+    assert_eq!(
+        two.sealed_program,
+        layout.views.join("000002/tools/fetcher/fetch")
+    );
+    assert_eq!(
+        three.sealed_program,
+        layout.views.join("000003/tools/fetcher/fetch")
+    );
+    assert_eq!(
+        fs::read_to_string(&two.sealed_program).unwrap(),
+        "#!/bin/sh\n# two\n"
+    );
+    assert_eq!(
+        two.network,
+        [HostPattern::exact("two.example.com").unwrap()]
+    );
+    assert_eq!(
+        three.network,
+        [HostPattern::exact("three.example.com").unwrap()]
+    );
+    assert_eq!(two.argv, ["fetch", "--json"]);
+    let listed = exposed_command_tools(&store, &layout, g(2)).unwrap();
+    let listed = listed.iter().find(|f| f.name == "fetcher").unwrap();
+    assert_eq!(listed.sealed_program, two.sealed_program);
+    assert_eq!(listed.argv, ["fetch", "--json"]);
+
+    // Two more activations: generation 2's view is pruned (§4.4 keeps the
+    // current and the previous generation's).
+    generation(&store, &layout, 4, Vec::new());
+    generation(&store, &layout, 5, Vec::new());
+    assert!(
+        tool_by_program(&store, &layout, g(2), &fetch).is_err(),
+        "no view of 2"
+    );
+    assert!(exposed_command_tools(&store, &layout, g(2)).is_err());
+    assert_eq!(
+        tool_by_program(&store, &layout, g(2), &program(&layout, "nosuch/run")).unwrap(),
+        None,
+        "no tool: no view needed"
+    );
+}
+
+/// #386 review (Track B): a generation's `tools/<name>/tool.toml` replaces
+/// the factory tool of that name (its argv and hosts, its program path),
+/// and a whiteout of the manifest hides the factory tool.
+#[test]
+fn an_overlay_tool_replaces_the_factory_one_and_a_whiteout_hides_it() {
+    let (_dir, layout, store) = home();
+    let replaced = tool(
+        "weather",
+        "command",
+        "./bin/run2",
+        true,
+        "\"z.example.com\"",
+        "",
+    )
+    .replace("argv = [\"./bin/run2\"]", "argv = [\"./bin/run2\", \"-v\"]");
+    generation(
+        &store,
+        &layout,
+        2,
+        vec![put(&store, "tools/weather/tool.toml", &replaced, 0o644)],
+    );
+    let new = program(&layout, "weather/bin/run2");
+    let old = program(&layout, "weather/bin/run");
+    let facts = tool_by_program(&store, &layout, g(2), &new)
+        .unwrap()
+        .unwrap();
+    assert_eq!(facts.argv, ["./bin/run2", "-v"]);
+    assert_eq!(
+        facts.network,
+        [HostPattern::exact("z.example.com").unwrap()]
+    );
+    assert_eq!(
+        tool_by_program(&store, &layout, g(2), &old).unwrap(),
+        None,
+        "the factory's"
+    );
+    assert!(
+        tool_by_program(&store, &layout, g(1), &old)
+            .unwrap()
+            .is_some()
+    );
+
+    let hidden = Entry {
+        domain: Domain::Andromeda,
+        path: "tools/weather/tool.toml".into(),
+        op: EntryOp::Whiteout,
+    };
+    generation(&store, &layout, 3, vec![hidden]);
+    assert_eq!(tool_by_program(&store, &layout, g(3), &old).unwrap(), None);
+    assert_eq!(tool_by_program(&store, &layout, g(3), &new).unwrap(), None);
+    let names: Vec<String> = exposed_command_tools(&store, &layout, g(3))
+        .unwrap()
+        .into_iter()
+        .map(|f| f.name)
+        .collect();
+    assert_eq!(names, ["vault"]);
 }

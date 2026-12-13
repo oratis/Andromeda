@@ -36,8 +36,8 @@ fn g(n: u64) -> GenerationId {
 }
 
 /// Generation `n` on top of `n - 1` with `puts` (tool names and manifest
-/// texts) and `gone` (tool directories whited out), made current, and named
-/// by the kernel, as an activation does.
+/// texts) and `gone` (tool directories whited out), made current, its view
+/// materialized and linked, and named by the kernel, as an activation does.
 fn generation(kernel: &Booted, n: u64, puts: &[(&str, String)], gone: &[&str]) {
     let store = GenerationStore::open(&kernel.paths.generations_dir()).unwrap();
     let mut entries: Vec<Entry> = puts
@@ -87,6 +87,13 @@ fn generation(kernel: &Booted, n: u64, puts: &[(&str, String)], gone: &[&str]) {
         )
         .unwrap();
     store.set_current(&lock, g(n)).unwrap();
+    andromeda_harness::view::switch_to(
+        &store,
+        &lock,
+        &andromeda_harness::view::Layout::of(&kernel.paths),
+        g(n),
+    )
+    .unwrap();
     drop(lock);
     kernel.context.set_generation(g(n), None);
 }
