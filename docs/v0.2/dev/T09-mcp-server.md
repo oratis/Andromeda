@@ -74,7 +74,7 @@
 
 ### 4.3 会话确定
 
-需要会话的工具：`andromeda_change_propose`、`andromeda_rollback_request`、`andromeda_change_apply`、`andromeda_change_withdraw`、`andromeda_exec`
+需要会话的工具：`andromeda_change_propose`、`andromeda_rollback_request`、`andromeda_change_apply`、`andromeda_change_retract`、`andromeda_exec`
 （应用与撤回：T08-7 把调用方的会话记进 `change.applied`，并只许 harness 会话撤回自己提出的变更，#306 review）；`andromeda_usage` 与 `andromeda_approval_status` 能确定时用它缩小范围。
 
 1. **认领**：`POST /v2/sessions/claim {"match":{"tool":"mcp__andromeda__<工具名>","input_digest":"<hex>"}}`。
@@ -202,7 +202,7 @@ JSON-RPC 层错误只用于协议问题：解析失败 `-32700`；未知工具�
 | `andromeda_change_preview` | `POST /v2/changes/{id}/preview` | — | M2 | ✔ | `Reason` |
 | `andromeda_change_apply` | `POST /v2/changes/{id}/apply` | 必需 | M2 | | `Reason` |
 | `andromeda_change_status` | `GET /v2/changes/{id}` 或 `GET /v2/changes` | — | M2 | ✔ | `Reason` |
-| `andromeda_change_withdraw` | `POST /v2/changes/{id}/withdraw` | 必需 | M2 | | `Reason` |
+| `andromeda_change_retract` | `POST /v2/changes/{id}/withdraw` | 必需 | M2 | | `Reason` |
 | `andromeda_generation_list` | `GET /v2/generations` | — | M2 | ✔ | `Reason` |
 | `andromeda_generation_diff` | `GET /v2/generations/{a}/diff/{b}` | — | M2 | ✔ | `Reason` |
 | `andromeda_rollback_request` | `POST /v2/changes`（`rollback_to`） | 必需 | M2 | | `Reason` |
@@ -271,9 +271,10 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
 - 输入：`{"properties":{"change":UUID,"state":{"type":"string","enum":["proposed","validated","approved","awaiting_approval","applying","verifying","applied","rolled_back","rejected","withdrawn","superseded"]},"limit":{"type":"integer","minimum":1,"maximum":50}}}`
 - 有 `change` → `GET /v2/changes/{id}`；否则 `GET /v2/changes?state=&limit=`（缺省 10）。输出原样，外置规则同上。
 
-**`andromeda_change_withdraw`**
+**`andromeda_change_retract`**
 - 描述：`Withdraw a change you proposed that has not been applied (for example when the user changed their mind).`
 - 输入：`{"required":["change"],"properties":{"change":UUID}}`；输出：更新后的 `change` 对象。
+- 名称：曾叫 `andromeda_change_withdraw`：`withdraw` 在 Warden 的购买词表里，LISA 的 Warden 会把它当作购买、每次都交还给人，LISA 永远用不了。`andromeda` 服务器的工具名都不得含 Warden 保留的词，gate 的测试 `andromeda_tool_names_are_plain_writes_to_warden` 锁定，T11 §4.6。
 
 **`andromeda_generation_list`**
 - 描述：`List recent generations (immutable snapshots of the system's capabilities) with source, title and review flag, and which one is current and last-known-good. Use it to pick a rollback target. Read-only.`
@@ -549,7 +550,7 @@ T09-3 至 T09-7 只改这个 crate。进程那一层全部归 `andromeda mcp ser
   - `andromeda_change_propose`：按 §4.5.2 转换（`content` 编为 base64，`mode` 缺省 `0644`，`delete` 不带 `mode` 与内容），本地检查 `put` 恰有 `content`、`content_b64` 之一、
     `content_b64` 是合法 base64、单文件 ≤ 2 MiB、请求体 ≤ 8 MiB、操作数 1–256、标题与理由的长度；会话按 §4.3 确定（必需），与 `andromeda_rollback_request` 相同。
     回滚请求的标题缺省为 `Rollback to generation <to>`，请求体用 `rollback_to`。
-  - `andromeda_change_apply`、`andromeda_change_withdraw`：会话同样按 §4.3 确定（必需），随请求体发出（`{"expected_digest", "session"}`、`{"session"}`）。
+  - `andromeda_change_apply`、`andromeda_change_retract`：会话同样按 §4.3 确定（必需），随请求体发出（`{"expected_digest", "session"}`、`{"session"}`）。
     依赖：T08 的 HTTP 层要接受这个字段（T08 §4.11 只写了 `expected_digest`；T08-7 的 `withdraw`、`apply` 已经按调用方的会话处理）。
   - `andromeda_change_apply` 的等待：
     - 请求在后台发出（`CallContext::request_detached`：调用线程持有的 `ControlApi` 句柄交给一个独立线程）；
