@@ -750,11 +750,11 @@ PENDING_SKIPS = {
 }
 # Posture checks that fail in a default container until a step lands, the
 # same way: a failure of anything else fails, and so does an entry that no
-# longer fails. Without CAP_NET_ADMIN there is no egress control until the
-# egress proxy runs (T06-11), and tool processes reach the LISA web server on
-# the loopback (T07 reports it) until T11-10 hardens it.
+# longer fails. Tool processes reach the LISA web server on the loopback
+# (T07 reports it) until T11-10 hardens it. Without CAP_NET_ADMIN egress is
+# cooperative now that the egress proxy runs (T06 §4.9.3): posture.egress
+# warns, and a failure of it fails.
 PENDING_FAILS = {
-    "posture.egress": "T06-11:egress-proxy-not-started",
     "posture.lisa_web": "T11-10:lisa-web-loopback-trusted",
 }
 # Skips that are not a pending step: docker exec gives doctor no terminal.
