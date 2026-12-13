@@ -4,21 +4,27 @@
 //! step 10's secret store and the session service, then step 7: the link
 //! to the privileged helper and the posture (T07, [`crate::posture`]; it
 //! goes into the context the session service decides against, so it comes
-//! after it). [`Booted::serve`] runs step 12, keeps the helper link and
-//! the posture current, and shuts down. Every refusal is a
-//! [`StartupFailure`] in the F07 §3.5 shape, also written to
+//! after it). [`Booted::serve`] runs step 12, step 13 (the supervisor,
+//! [`Booted::start_services`], spawning through the helper link), keeps
+//! the helper link and the posture current, and shuts down. Every refusal
+//! is a [`StartupFailure`] in the F07 §3.5 shape, also written to
 //! `logs/startup-failure.json` once the layout is known. There is no path
 //! that continues in a weaker configuration.
 //!
-//! The rest of step 8 (the boot counter, the fallback to `good`, recovery,
-//! factory updates), 10–11 (gateway and its token), 13 (supervisor) and 14
-//! (scheduler) come with T08, T05, T04-6 and T04-9;
-//! `daemon.started.data.pending_steps` lists them, so the audit says what
-//! this start did not do. After step 8, before step 9, the safe-mode marker
-//! is read (T04-12): [`Booted::held`] is what step 13 must not start, and
-//! after a rollback it made, step 13 calls `SafeMode::lisa_ready` once LISA
-//! is ready. The executor service over the helper (T06-10) is not a step
-//! of its own: `/v2/exec` answers `sandbox_unavailable` until it is wired.
+//! The steps still pending, and who brings each (coordinator,
+//! 2026-12-06); `daemon.started.data.pending_steps` lists them, so the
+//! audit says what this start did not do:
+//! - the rest of 8, the boot counter, the fallback to `good`, recovery
+//!   and factory updates: Track B (the T08 stack);
+//! - 10–11, the model gateway and LISA's token: Track C (T05). Until
+//!   then `gateway::NoGateway` stands in, and `lisa` waits for it;
+//! - 14, the scheduler: Track A (T04-9).
+//!
+//! After step 8, before step 9, the safe-mode marker is read (T04-12):
+//! [`Booted::held`] is what step 13 must not start, and after a rollback
+//! it made, step 13 calls `SafeMode::lisa_ready` once LISA is ready. The
+//! executor service over the helper (T06-10) is not a step of its own:
+//! `/v2/exec` answers `sandbox_unavailable` until it is wired.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -57,12 +63,16 @@ use crate::startup::{StartupFailure, Step};
 
 /// How long requests in flight may take once shutdown starts (T04 §4.3).
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long the shutdown waits for the services, in all (T04 §4.6). Init
+/// gives the daemon 30 s after TERM (T12 §4.6): 5 s for the requests, this,
+/// and the rest for the scheduler's runs and `daemon.stopping`.
+pub const SERVICES_SHUTDOWN: Duration = Duration::from_secs(15);
 
 /// How often [`Booted::maintain`] runs while serving (T03 §4.9.4).
 pub const MAINTAIN_EVERY: Duration = Duration::from_secs(60);
 
-/// The steps this build does not run yet.
-pub const PENDING_STEPS: [u8; 5] = [8, 10, 11, 13, 14];
+/// The steps this build does not run yet (owners in the module doc).
+pub const PENDING_STEPS: [u8; 4] = [8, 10, 11, 14];
 
 /// The file under `kernel/keys/` that holds the kernel's Ed25519 seed.
 pub const SIGNING_KEY_FILE: &str = "signing.key";
@@ -157,6 +167,19 @@ pub struct Booted {
     /// calls `safe_mode.lisa_ready()` once LISA is ready: that ends safe
     /// mode (F07 §4.3 step 2, `lisa.health`).
     pub held: crate::safe_mode::AtStart,
+    /// Steps 10–11's part for step 13 (Track C, T05): until they land,
+    /// `gateway::NoGateway`.
+    pub gateway_start: crate::gateway::GatewayStart,
+    /// T11 §4.2.4's checks before each start of `lisa` (P1; tests that
+    /// have no LISA installed put their own).
+    pub lisa_preflight: Arc<dyn crate::start::LisaPreflight>,
+    /// What each of step 13's spawns hid (T06 §4.14).
+    pub hidden_at_spawn: Arc<crate::start::HiddenAtSpawn>,
+    /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
+    /// with no helper or during an emergency stop (T04-6 part 2).
+    pub supervisor: Option<Arc<crate::supervisor::Supervisor>>,
+    /// The generation active at this start (step 8).
+    pub generation: GenerationId,
     /// The executor service (T06), once boot step 7 has connected the
     /// helper. `None` until then: `/v2/exec` answers 503
     /// `sandbox_unavailable`.
@@ -359,6 +382,11 @@ async fn boot_locked(
         stopped,
         safe_mode,
         held,
+        gateway_start: crate::gateway::GatewayStart::unavailable(),
+        lisa_preflight: Arc::new(crate::start::InstalledLisa),
+        hidden_at_spawn: Arc::default(),
+        supervisor: None,
+        generation,
         exec: None,
         posture,
         helper: crate::posture::HelperLink::new(helper),
@@ -1600,7 +1628,7 @@ impl Booted {
     /// `socket_in_use` when a listener cannot be bound (after
     /// `daemon.stopping` is written).
     pub async fn serve(
-        self,
+        mut self,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<(), StartupFailure> {
         let limits = &self.config.limits;
@@ -1639,6 +1667,8 @@ impl Booted {
             }
         }
         let _ = fs::remove_file(self.paths.logs_dir().join("startup-failure.json"));
+        // Step 13, once the control socket is bound (LISA connects to it).
+        self.start_services();
         let (tx, rx) = tokio::sync::watch::channel(false);
         let mut servers = tokio::task::JoinSet::new();
         // Maintenance every minute until the stop (T03 §4.9.4, F04 §5.2).
@@ -1691,8 +1721,111 @@ impl Booted {
             tracing::warn!("requests still running after the grace period; closing them");
             servers.abort_all();
         }
+        // TERM, then KILL after each service's grace, in reverse start
+        // order (T04 §4.6, shutdown), within SERVICES_SHUTDOWN.
+        if let Some(supervisor) = &self.supervisor
+            && !supervisor.shutdown(SERVICES_SHUTDOWN).await
+        {
+            tracing::warn!(
+                "services still stopping after {}s; the helper kills them when the daemon disconnects",
+                SERVICES_SHUTDOWN.as_secs()
+            );
+        }
         stop(&self.writer, &self.audit, "signal", None).await;
         Ok(())
+    }
+
+    /// Startup step 13 (T04-6 part 2): the supervisor over `lisa` and the
+    /// generation's services, spawning through step 7's helper link, with
+    /// safe mode watching its critical failures, the emergency stop's hooks
+    /// on it, and new personal mounts restarting what runs (T06 §4.14).
+    /// While no helper is connected the services wait for one (the longest
+    /// backoff, uncounted); during an emergency stop every service is
+    /// registered `stopped`, and the resume starts it.
+    pub fn start_services(&mut self) {
+        let link = Arc::new(self.helper.clone()) as Arc<dyn crate::supervisor::Launch>;
+        self.start_services_with(Some(link));
+    }
+
+    /// [`Booted::start_services`] spawning through `launch` (tests give a
+    /// helper of their own).
+    pub fn start_services_with(&mut self, launch: Option<Arc<dyn crate::supervisor::Launch>>) {
+        use crate::start::{Services, ServicesStart, start_services};
+        // Every mechanism the helper reports it has; without a helper yet,
+        // Landlock and seccomp. Through the link, each spawn requires what
+        // the helper connected at that moment reports instead.
+        let hidden = Arc::clone(&self.hidden_at_spawn);
+        let reqs = self.helper.handshake().map_or(
+            andromeda_executor::proto::Requirements {
+                landlock: true,
+                seccomp: true,
+                cgroup: false,
+            },
+            |caps| crate::start::requirements(&caps),
+        );
+        let paths = self.paths.clone();
+        let fallback = self.generation;
+        let logs = self.paths.logs_dir();
+        let started = start_services(&ServicesStart {
+            paths: &self.paths,
+            deployment_profile: match self.config.profile {
+                crate::config::Profile::Cli => "cli",
+                crate::config::Profile::Gui => "gui",
+            },
+            cfg: crate::supervisor::SupervisorConfig::from_config(
+                &self.config.supervisor,
+                &self.paths,
+            ),
+            launch,
+            requirements: reqs,
+            lisa: Arc::clone(&self.gateway_start.lisa),
+            preflight: Arc::clone(&self.lisa_preflight),
+            posture: {
+                use andromeda_runtime::sessions::KernelContext as _;
+                let context = Arc::clone(&self.context);
+                Arc::new(move || Arc::clone(&context.snapshot().posture))
+            },
+            hidden: Arc::clone(&hidden),
+            audit: Arc::new(self.audit.clone()) as Arc<dyn crate::supervisor::ServiceAudit>,
+            on_critical: Some(Arc::new(crate::safe_mode::Entry::new(
+                self.safe_mode.clone(),
+                Arc::new(move || generations_now(&paths, fallback)),
+                Arc::new(crate::safe_mode::NoRollback),
+            ))),
+            held: &self.held,
+            stopped: Arc::clone(&self.stopped),
+            logs_dir: &logs,
+        });
+        match started {
+            Services::Started(supervisor, parked) => {
+                // An emergency stop and its resume reach the services now.
+                self.emergency.set_hooks(Arc::new(
+                    crate::start::KernelStopHooks::new(
+                        Arc::clone(&supervisor),
+                        self.safe_mode.clone(),
+                        &parked,
+                    )
+                    .with_helper(self.helper.clone()),
+                ));
+                if self.held == crate::safe_mode::AtStart::Recovered {
+                    lisa_ready_ends_safe_mode(self.safe_mode.clone(), Arc::clone(&supervisor));
+                }
+                // Runs as long as the posture does (the daemon's life).
+                drop(crate::start::restart_on_new_mounts(
+                    self.posture.changes(),
+                    Arc::clone(&supervisor),
+                    hidden,
+                    crate::start::MOUNT_SETTLE,
+                ));
+                self.supervisor = Some(supervisor);
+            }
+            Services::NoHelper => {
+                tracing::warn!("no privileged helper (step 7): no service is started");
+            }
+            Services::Failed(e) => {
+                tracing::error!(error = %e, "step 13 started no service");
+            }
+        }
     }
 }
 
@@ -1758,3 +1891,45 @@ impl Maintainer {
         }
     }
 }
+
+/// The current and good generations as the store says now (and whether
+/// the current one is a rollback); the start's own generation, with no
+/// `good`, if the store cannot be read: then no rollback is decided.
+fn generations_now(paths: &Paths, fallback: GenerationId) -> crate::safe_mode::Generations {
+    andromeda_harness::store::GenerationStore::open(&paths.generations_dir())
+        .ok()
+        .and_then(|store| crate::safe_mode::Generations::read(&store).ok())
+        .unwrap_or(crate::safe_mode::Generations {
+            current: fallback,
+            good: None,
+            rolled_back_to: None,
+        })
+}
+
+/// After a rollback the start made (F07 §4.3, `AtStart::Recovered`): the
+/// marker goes once `lisa` is ready (`SafeMode::lisa_ready`), not before.
+fn lisa_ready_ends_safe_mode(
+    safe_mode: crate::safe_mode::SafeMode,
+    supervisor: Arc<crate::supervisor::Supervisor>,
+) {
+    tokio::spawn(async move {
+        loop {
+            let ready = supervisor.status().into_iter().any(|s| {
+                s.name == andromeda_lisa::launch::SERVICE
+                    && s.state == crate::supervisor::ServiceState::Ready
+            });
+            if ready {
+                match safe_mode.lisa_ready().await {
+                    Ok(_) => return,
+                    Err(error) => {
+                        tracing::warn!(%error, "safe mode could not be ended after lisa became ready");
+                    }
+                }
+            }
+            tokio::time::sleep(LISA_READY_POLL).await;
+        }
+    });
+}
+
+/// How often step 13 looks whether `lisa` became ready after a rollback.
+const LISA_READY_POLL: Duration = Duration::from_millis(500);
