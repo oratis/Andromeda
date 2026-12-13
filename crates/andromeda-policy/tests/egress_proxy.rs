@@ -243,8 +243,10 @@ fn a_grant_that_would_ask_stays_out_of_the_snapshot() {
         !hosts.iter().any(|h| h.starts_with("always.test")),
         "{hosts:?}"
     );
-    f.confirmed.insert(once.id);
-    f.confirmed.insert(always.id);
+    f.confirmed
+        .insert(grant_key(once.id, "network_request", "once.test:443"));
+    f.confirmed
+        .insert(grant_key(always.id, "network_request", "always.test:443"));
     let hosts = snapshot(&f);
     assert!(hosts.iter().any(|h| h == "once.test:443"), "{hosts:?}");
     assert!(
