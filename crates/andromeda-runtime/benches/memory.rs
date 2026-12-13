@@ -10,8 +10,14 @@
 //!   64 sessions whose envelopes hold 256 grants; the same 8 320 calls as
 //!   `runtime.rs` (130 a session: every window full at `RECENT_CALLS`,
 //!   every filter allocated, so this row is the steady state of 64 busy
-//!   sessions); a few sessions driven until their filters hold
-//!   `OLDER_CAPACITY` calls; then everything but the rules stopped and
+//!   sessions); one session at a time driven until its filter holds
+//!   `OLDER_CAPACITY` calls (`bound_<n>_calls`), then its long-evicted
+//!   call asked again and an unknown ID reported (`bound_<n>_lookups`), so
+//!   the rows show whether that growth comes with sessions, with calls or
+//!   with the cold-path reads (`ANDROMEDA_BENCH_BOUND_SESSIONS`, default
+//!   4, up to all 64); then every one of those calls asked again at once
+//!   (`bound_concurrent_lookups`: cold reads on several threads at a
+//!   time); then everything but the rules stopped and
 //!   dropped (`service_state_freed_before_stopped`: the session service's
 //!   state was freed, nothing else holding it; the bench fails otherwise),
 //!   so what stays above the rules stage is the allocator's retention. `allocator` names the
@@ -50,8 +56,9 @@ use support::{GRANTS, Kernel, SESSIONS, Volume, pss_bytes, report, resident_byte
 /// The calls of `runtime.rs`: written `Batched`, then `Sync`.
 const BATCHED_CALLS: usize = 6_400;
 const SYNC_CALLS: usize = 1_920;
-/// Sessions driven to the filter's bound.
-const BOUND_SESSIONS: usize = 2;
+/// Sessions driven to the filter's bound, one after another, unless
+/// `ANDROMEDA_BENCH_BOUND_SESSIONS` says how many (at most all of them).
+const BOUND_SESSIONS: usize = 4;
 /// IDs never issued, for the filter's false positives.
 const STRANGERS: usize = 100_000;
 
@@ -60,11 +67,11 @@ fn main() {
 }
 
 #[derive(Default)]
-struct Stages(Vec<(&'static str, Option<u64>, Option<u64>)>);
+struct Stages(Vec<(String, Option<u64>, Option<u64>)>);
 
 impl Stages {
-    fn mark(&mut self, stage: &'static str) {
-        self.0.push((stage, resident_bytes(), pss_bytes()));
+    fn mark(&mut self, stage: impl Into<String>) {
+        self.0.push((stage.into(), resident_bytes(), pss_bytes()));
     }
 
     fn to_json(&self) -> Value {
@@ -103,8 +110,12 @@ async fn run(base: &Path) {
     calls(&kernel, &sessions, BATCHED_CALLS, support::write_call).await;
     calls(&kernel, &sessions, SYNC_CALLS, support::network_call).await;
     stages.mark("calls");
-    let bound = older_at_bound(&kernel, &sessions[..BOUND_SESSIONS]).await;
-    stages.mark("older_at_bound");
+    let bound_sessions = std::env::var("ANDROMEDA_BENCH_BOUND_SESSIONS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(BOUND_SESSIONS)
+        .min(sessions.len());
+    let bound = older_at_bound(&kernel, &sessions[..bound_sessions], &mut stages).await;
     let freed = kernel.stop().await;
     stages.mark("stopped");
     assert!(
@@ -115,7 +126,7 @@ async fn run(base: &Path) {
         "memory_stages",
         &json!({"sessions": SESSIONS, "grants_per_envelope": GRANTS,
                 "calls": BATCHED_CALLS + SYNC_CALLS, "window_cap": RECENT_CALLS,
-                "older_capacity": OLDER_CAPACITY, "bound_sessions": BOUND_SESSIONS,
+                "older_capacity": OLDER_CAPACITY, "bound_sessions": bound_sessions,
                 "service_state_freed_before_stopped": freed,
                 "allocator": std::env::var("GLIBC_TUNABLES").unwrap_or_else(|_| "default".into()),
                 "stages": stages.to_json()}),
@@ -154,16 +165,20 @@ async fn to_the_budget(kernel: &Kernel, id: SessionId, n: usize) {
 
 /// Drive each session until `OLDER_CAPACITY` calls have left its window,
 /// its first call among them; then ask that call again and report an
-/// outcome for an ID never issued.
-async fn older_at_bound(kernel: &Kernel, sessions: &[SessionId]) -> Value {
+/// outcome for an ID never issued. A stage after each session's calls and
+/// after its lookups.
+async fn older_at_bound(kernel: &Kernel, sessions: &[SessionId], stages: &mut Stages) -> Value {
     let already = (BATCHED_CALLS + SYNC_CALLS) / SESSIONS;
     let mut found = Vec::new();
     let mut unknown = Vec::new();
-    for id in sessions {
+    let mut firsts = Vec::new();
+    for (n, id) in sessions.iter().enumerate() {
         let first = support::write_call();
         let decided = kernel.authorize(*id, first.clone()).await;
         let total = usize::try_from(OLDER_CAPACITY).expect("capacity") + RECENT_CALLS;
         to_the_budget(kernel, *id, total - already - 1).await;
+        stages.mark(format!("bound_{}_calls", n + 1));
+        firsts.push((*id, first.clone(), decided.clone()));
         let start = Instant::now();
         let again = kernel.authorize(*id, first).await;
         found.push(start.elapsed().as_secs_f64() * 1e3);
@@ -194,7 +209,23 @@ async fn older_at_bound(kernel: &Kernel, sessions: &[SessionId]) -> Value {
             matches!(answer, Err(SessionError::CallNotFound(c)) if c == call),
             "an ID never issued stays unknown: {answer:?}"
         );
+        stages.mark(format!("bound_{}_lookups", n + 1));
     }
+    let mut together = tokio::task::JoinSet::new();
+    for (id, first, decided) in firsts {
+        let svc = kernel.svc.clone();
+        together.spawn(async move {
+            let again = svc
+                .authorize(Principal::Harness, id, first, Utc::now())
+                .await
+                .expect("authorize");
+            assert_eq!(again, decided, "found together as alone");
+        });
+    }
+    while let Some(done) = together.join_next().await {
+        done.expect("a lookup");
+    }
+    stages.mark("bound_concurrent_lookups");
     json!({"sessions": sessions.len(), "calls_per_session": usize::try_from(OLDER_CAPACITY)
                .expect("capacity") + RECENT_CALLS,
            "long_evicted_call_found": true, "never_issued_id_unknown": true,

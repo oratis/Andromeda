@@ -225,10 +225,14 @@ fn call_request(call: CallId, act: Act) -> CallRequest {
 #[derive(Debug, Clone)]
 enum Op {
     /// A root session (`ask_mutating` or the template's mode), or a
-    /// subagent of a session made earlier.
+    /// subagent of a session made earlier. A root may name one of two Web
+    /// conversations (`client_ref`): refused while that reference's session
+    /// is open, and a successor of the session that last closed under it
+    /// otherwise (#363 review: P1 covers successors).
     Create {
         parent: Option<Index>,
         ask_mutating: bool,
+        web: Option<u8>,
     },
     Call {
         session: Index,
@@ -256,8 +260,8 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        2 => (proptest::option::of(any::<Index>()), any::<bool>())
-            .prop_map(|(parent, ask_mutating)| Op::Create { parent, ask_mutating }),
+        2 => (proptest::option::of(any::<Index>()), any::<bool>(), proptest::option::of(0..2_u8))
+            .prop_map(|(parent, ask_mutating, web)| Op::Create { parent, ask_mutating, web }),
         6 => (any::<Index>(), act()).prop_map(|(session, act)| Op::Call { session, act }),
         2 => any::<Index>().prop_map(Op::Replay),
         2 => any::<Index>().prop_map(Op::Approve),
@@ -279,6 +283,7 @@ fn ops(max: usize) -> impl Strategy<Value = Vec<Op>> {
         let mut all = vec![Op::Create {
             parent: None,
             ask_mutating,
+            web: None,
         }];
         all.extend(rest);
         all
@@ -417,13 +422,25 @@ impl World {
         parent: Option<SessionId>,
         ask_mutating: bool,
     ) -> Result<(), TestCaseError> {
+        self.create_web(parent, ask_mutating, None).await
+    }
+
+    /// [`Self::create`], a root under Web conversation `web` if named.
+    async fn create_web(
+        &mut self,
+        parent: Option<SessionId>,
+        ask_mutating: bool,
+        web: Option<u8>,
+    ) -> Result<(), TestCaseError> {
         let origin = parent.map_or(SessionOrigin::Interactive, |parent| {
             SessionOrigin::Subagent { parent }
         });
         let req = CreateSession {
             origin,
             requested_mode: ask_mutating.then_some(PermissionMode::AskMutating),
-            client_ref: None,
+            client_ref: web
+                .filter(|_| parent.is_none())
+                .map(|n| format!("lisa:web-{n}")),
         };
         let created = self
             .k()
@@ -545,9 +562,10 @@ impl World {
             Op::Create {
                 parent,
                 ask_mutating,
+                web,
             } => {
                 let parent = parent.as_ref().and_then(session);
-                self.create(parent, *ask_mutating).await?;
+                self.create_web(parent, *ask_mutating, *web).await?;
             }
             Op::Call { session: i, act } => {
                 if let Some(id) = session(i) {
@@ -1599,7 +1617,8 @@ fn p5_a_replayed_call_gets_its_decision_and_is_charged_once() {
 #[derive(Debug, Clone)]
 enum Use {
     /// A model request on one of two sessions: its bound, and the share of
-    /// it (percent, in each dimension) it really uses.
+    /// it (percent, in each dimension) it really uses: past 100, more than
+    /// it reserved (#363 review).
     Reserve {
         second: bool,
         tokens_in: u32,
@@ -1616,7 +1635,7 @@ enum Use {
 
 fn usage_step() -> impl Strategy<Value = Use> {
     prop_oneof![
-        4 => (any::<bool>(), 0..100_000_u32, 1..10_000_u32, 0..=100_u8).prop_map(
+        4 => (any::<bool>(), 0..100_000_u32, 1..10_000_u32, 0..=150_u8).prop_map(
             |(second, tokens_in, tokens_out, used)| Use::Reserve { second, tokens_in, tokens_out, used }
         ),
         3 => any::<Index>().prop_map(Use::Settle),
@@ -1640,11 +1659,24 @@ fn file_len(path: &Path) -> u64 {
 
 struct Ledger {
     w: World,
-    open: Vec<(andromeda_runtime::UsageTicket, SessionId, Usage)>,
-    /// Real usage and reserved bounds, by session.
+    /// Open reservations: the ticket, its session, its real usage, its
+    /// bound, and its entry in `real`.
+    open: Vec<(
+        andromeda_runtime::UsageTicket,
+        SessionId,
+        Usage,
+        Usage,
+        usize,
+    )>,
+    /// What the ledger must cover, by request: its real usage, except for a
+    /// request that used more than its bound and was not settled before a
+    /// crash: the ledger never learned more than the bound (U2), so that.
+    /// And the most the ledger may count, by session: each request's bound,
+    /// or its real usage where that is more.
     real: Vec<(SessionId, Usage)>,
     bound: BTreeMap<SessionId, Usage>,
-    /// The ledger is synced up to here (each reservation is synced).
+    /// The ledger is synced up to here: each reservation is synced, and so
+    /// is a settlement past its bound.
     synced: u64,
 }
 
@@ -1673,19 +1705,28 @@ impl Ledger {
             .await
             .map_err(fail)?;
         self.synced = file_len(&ledger_file(&self.w.paths));
+        let most = if invariants::covers(&bound, &real) {
+            bound.clone()
+        } else {
+            real.clone()
+        };
         let slot = self.bound.entry(session).or_default();
-        *slot = slot.saturating_add(&bound);
+        *slot = slot.saturating_add(&most);
         self.real.push((session, real.clone()));
-        self.open.push((ticket, session, real));
+        self.open
+            .push((ticket, session, real, bound, self.real.len() - 1));
         Ok(())
     }
 
     /// Kill the kernel, maybe lose the unsynced tail, start again and
     /// check the ledger.
     async fn crash(&mut self, cut: Option<&Index>) -> Result<(), TestCaseError> {
-        for (ticket, _, _) in self.open.drain(..) {
+        for (ticket, _, real, bound, at) in self.open.drain(..) {
             // A killed process settles nothing (a dropped ticket would).
             std::mem::forget(ticket);
+            if !invariants::covers(&bound, &real) {
+                self.real[at].1 = bound;
+            }
         }
         let k = self.w.k.take().unwrap();
         let writer = k.writer.clone();
@@ -1708,7 +1749,8 @@ impl Ledger {
     }
 
     /// I5 (the ledger covers the real usage, per session and per day), no
-    /// reservation left open, and no more than the reserved bounds.
+    /// reservation left open, and no more than the bounds (or the real
+    /// usage, where a request used more than its bound).
     async fn covered(&self) -> Result<(), TestCaseError> {
         let k = self.w.k();
         let mut expect = Expect::new(&[CURRENT_VOLUME_VERSION]);
@@ -1786,11 +1828,16 @@ fn p6_recovered_usage_covers_what_was_used() {
                             .await?;
                     }
                     Use::Settle(i) if !l.open.is_empty() => {
-                        let (ticket, _, real) = l.open.remove(i.index(l.open.len()));
+                        let (ticket, _, real, bound, _) = l.open.remove(i.index(l.open.len()));
+                        let past = !invariants::covers(&bound, &real);
                         ticket
                             .settle(real, SettledBy::Gateway, l.w.at())
                             .await
                             .map_err(fail)?;
+                        if past {
+                            // Synced before it was acknowledged.
+                            l.synced = file_len(&ledger_file(&l.w.paths));
+                        }
                     }
                     Use::Settle(_) => {}
                     Use::Crash(cut) => l.crash(cut.as_ref()).await?,
@@ -1822,7 +1869,7 @@ fn p7_act() -> impl Strategy<Value = Act> {
 fn p7_op() -> impl Strategy<Value = Op> {
     prop_oneof![
         1 => proptest::option::of(any::<Index>())
-            .prop_map(|parent| Op::Create { parent, ask_mutating: false }),
+            .prop_map(|parent| Op::Create { parent, ask_mutating: false, web: None }),
         6 => (any::<Index>(), p7_act()).prop_map(|(session, act)| Op::Call { session, act }),
         4 => any::<Index>().prop_map(Op::Approve),
         1 => (any::<Index>(), 2..4096_u16).prop_map(|(session, tokens)| Op::Model { session, tokens }),
@@ -1931,6 +1978,16 @@ fn p7_holds(before: &Seen, after: &Seen, now: DateTime<Utc>) -> Result<(), TestC
     Ok(())
 }
 
+/// Whether `id` was closed because its envelope could not be re-issued.
+async fn resign_failed(w: &World, id: SessionId) -> bool {
+    match w.k().svc.get(Principal::Operator, id, 0).await {
+        Ok(SessionView::Full(v)) => v
+            .closed
+            .is_some_and(|c| c.reason == andromeda_runtime::sessions::CloseReason::ResignFailed),
+        _ => false,
+    }
+}
+
 #[test]
 fn p7_a_reissue_keeps_usage_and_confirmations_and_never_extends() {
     let strategy = proptest::collection::vec(p7_op(), 1..16);
@@ -1949,6 +2006,9 @@ fn p7_a_reissue_keeps_usage_and_confirmations_and_never_extends() {
                 for (id, b) in &before {
                     if let Some(a) = after.get(id) {
                         p7_holds(b, a, w.at())?;
+                    } else if resign_failed(&w, *id).await {
+                        // Not skipped: a re-issue P7 cannot judge (#363 review).
+                        return Err(fail(format!("{id}: a re-issue failed (resign_failed)")));
                     }
                 }
             }

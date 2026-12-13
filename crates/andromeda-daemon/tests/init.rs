@@ -1105,6 +1105,10 @@ fn every_child_is_reaped_with_wait_any() {
         let tmp = tempfile::tempdir().unwrap();
         let mut c = cfg(false, tmp.path().join("s"));
         c.reap_orphans = true;
+        // A long backoff: the stop (polled every 10 ms) must land before a
+        // third start, or that start is ended by the stop and init exits
+        // 143, not 1 (macOS CI, #319: 10 ms and 20 ms raced the poll).
+        c.backoff_unit = Duration::from_millis(500);
         // The daemon leaves an orphan behind, which ends at once, and
         // exits 1 later: every orphan has ended while init runs. (One
         // still running when init stops is not reaped by it: as PID 1,

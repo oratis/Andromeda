@@ -67,6 +67,14 @@ fn read_lines(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The seq the log of `id` ends at (the session's, while nothing is
+/// rewritten): what the store's full reads check the log against.
+fn head_seq(k: &Kernel, id: SessionId) -> u64 {
+    let lines = read_lines(&events(k, id));
+    let last: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+    last["seq"].as_u64().unwrap()
+}
+
 fn write_lines(path: &Path, lines: &[String]) {
     std::fs::write(path, lines.join("\n") + "\n").unwrap();
 }
@@ -146,7 +154,10 @@ async fn the_index_answers_as_the_full_scan() {
         assert!(block_file(&k, id, n).is_file(), "block {n} sealed");
     }
     assert!(!block_file(&k, id, 6).exists());
-    let (_, builder) = k.dirs.find_call_building(id, CallId::new()).unwrap();
+    let (_, builder) = k
+        .dirs
+        .find_call_building(id, CallId::new(), head_seq(&k, id))
+        .unwrap();
     let index = builder.index().unwrap();
     let session_dir = k.dirs.open_dir(id);
     let asked: Vec<CallId> = calls
@@ -157,7 +168,12 @@ async fn the_index_answers_as_the_full_scan() {
     for call in asked {
         assert_eq!(
             index.lookup(&session_dir, call).unwrap(),
-            Lookup::Answer(k.dirs.find_call(id, call).unwrap().map(Box::new)),
+            Lookup::Answer(
+                k.dirs
+                    .find_call(id, call, head_seq(&k, id))
+                    .unwrap()
+                    .map(Box::new)
+            ),
             "{call}"
         );
     }
@@ -196,7 +212,10 @@ async fn a_mismatched_sidecar_never_decides_and_is_counted() {
     let k = start(dir.path()).await;
     let (id, calls) = session(&k, CALLS).await;
     let session_dir = k.dirs.open_dir(id);
-    let (_, builder) = k.dirs.find_call_building(id, CallId::new()).unwrap();
+    let (_, builder) = k
+        .dirs
+        .find_call_building(id, CallId::new(), head_seq(&k, id))
+        .unwrap();
     let index = builder.index().unwrap();
 
     // Block 0 without the first call's ID: a valid-looking list that would
@@ -226,7 +245,12 @@ async fn a_mismatched_sidecar_never_decides_and_is_counted() {
             "no answer from a mismatched sidecar"
         );
     }
-    assert_eq!(k.dirs.find_call(id, CallId::new()).unwrap(), None);
+    assert_eq!(
+        k.dirs
+            .find_call(id, CallId::new(), head_seq(&k, id))
+            .unwrap(),
+        None
+    );
 
     replays(&k, id, &calls[0]).await;
     assert_eq!(
@@ -403,7 +427,9 @@ async fn a_log_rewritten_to_its_end_fails_the_kernels_anchors_in_the_full_scan()
     write_lines(&path, &lines);
     std::fs::remove_dir_all(k.dirs.open_dir(id).join("calls")).unwrap();
     assert!(
-        k.dirs.find_call(id, calls[0].0.call).is_ok(),
+        k.dirs
+            .find_call(id, calls[0].0.call, head_seq(&k, id))
+            .is_ok(),
         "a genesis check alone passes"
     );
     is_corrupt(&k, id, &calls[0]).await;
@@ -442,7 +468,9 @@ async fn an_evicted_session_reloads_with_its_anchors() {
     rechain(&mut lines, at + 1);
     write_lines(&path, &lines);
     assert!(
-        k.dirs.find_call(id, calls[0].0.call).is_ok(),
+        k.dirs
+            .find_call(id, calls[0].0.call, head_seq(&k, id))
+            .is_ok(),
         "a genesis check passes"
     );
     is_corrupt(&k, id, &calls[0]).await;
@@ -480,12 +508,15 @@ async fn resigned_records_inside_and_at_a_seal_mark_the_envelope() {
             .expect("a resigned record");
         assert_eq!(resigned + 1, before + 2, "where the resign is");
 
-        let (_, builder) = k.dirs.find_call_building(id, CallId::new()).unwrap();
+        let (_, builder) = k
+            .dirs
+            .find_call_building(id, CallId::new(), head_seq(&k, id))
+            .unwrap();
         let index = builder.index().unwrap();
         let session_dir = k.dirs.open_dir(id);
         let mut generations = std::collections::BTreeSet::new();
         for (req, _) in &calls {
-            let full = k.dirs.find_call(id, req.call).unwrap();
+            let full = k.dirs.find_call(id, req.call, head_seq(&k, id)).unwrap();
             assert_eq!(
                 index.lookup(&session_dir, req.call).unwrap(),
                 Lookup::Answer(full.clone().map(Box::new)),
@@ -495,7 +526,11 @@ async fn resigned_records_inside_and_at_a_seal_mark_the_envelope() {
         }
         assert_eq!(generations.len(), 2, "calls on both sides of the resign");
         for (req, _) in &calls[..calls.len() - 32] {
-            let full = k.dirs.find_call(id, req.call).unwrap().unwrap();
+            let full = k
+                .dirs
+                .find_call(id, req.call, head_seq(&k, id))
+                .unwrap()
+                .unwrap();
             let Ok(andromeda_runtime::sessions::ExecLookup::Found(found)) =
                 k.svc.authorized_execute(id, req.call, now()).await
             else {
@@ -524,7 +559,7 @@ async fn a_writer_failure_after_a_seal_leaves_no_stale_anchors() {
         &paths(dir.path()),
         &Boot {
             call_block: 64,
-            writer_max_delay: std::time::Duration::from_secs(60),
+            lazy_sync: true,
             writer_max_batch_bytes: 64 << 20,
             writer_max_records: 1 << 20,
             ..Boot::default()

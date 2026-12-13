@@ -48,11 +48,17 @@ shift 3
 exec "$@"' sh "$quota" "$memory" "$swap" env ANDROMEDA_BENCH_DIR="$dir" "$@" --bench
 }
 
+# The memory benchmark's sessions driven to the filter's bound (T03-17):
+# passed by name, as sudo does not keep the environment.
+bound="ANDROMEDA_BENCH_BOUND_SESSIONS=${ANDROMEDA_BENCH_BOUND_SESSIONS:-4}"
 for bench in "${benches[@]}"; do
-    limited "$bench"
+    case "$(basename "$bench")" in
+        memory-*) limited "$bound" "$bench" ;;
+        *) limited "$bench" ;;
+    esac
 done
 for bench in "${benches[@]}"; do
     case "$(basename "$bench")" in
-        memory-*) limited GLIBC_TUNABLES=glibc.malloc.trim_threshold=0:glibc.malloc.arena_max=1 "$bench" ;;
+        memory-*) limited "$bound" GLIBC_TUNABLES=glibc.malloc.trim_threshold=0:glibc.malloc.arena_max=1 "$bench" ;;
     esac
 done
