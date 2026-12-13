@@ -507,7 +507,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
     `verification_unrecovered`（验证失败且回滚不成）转 `applied`：那一代就是当前代际，所以变更确实生效了，`result` 记 `verified: false`、失败原因与 `ApplyFailure.activated` 给出的新旧代际，照常写 `change.applied`、用掉事项、取代旧基础上的待定变更；`apply` 返回 200。
     不带 `activated` 的 `verification_unrecovered` 被拒绝（500，ADR 0007：没有代际号的 `applied` 说得比知道的少），变更留在 `applying`，由下次启动第 8 步的恢复收尾（下）。
     `Settled::Superseded` 由生产 `Applier` 报为 `generation_conflict`，转 `superseded`（已有）。部件未就绪（`components_not_ready`）与 `not_wired` 同答 503 `apply_unavailable`，变更退回 `approved`、可稍后重试。
-    Track B 的生产 `Applier` 接上之后，生产构建只对改 `packages.toml` 的变更答 `not_wired`（`details.part: "packages"`；在变更进入 `applying` 之前判定，变更原样停在 `approved`，没有日志、没有代际、事项不用），直到 andromedad 的软件包步骤（T08-10 接线的 PR）合并为止（协调方 2026-12-13）；其余只剩 `components_not_ready`（第 13、14 步之前）。
+    Track B 的生产 `Applier` 接上之后，生产构建只对改 `packages.toml` 的变更答 `not_wired`（`details.part: "packages"`；在变更进入 `applying` 之前判定，变更原样停在 `approved`，没有日志、没有代际、事项不用），直到 andromedad 的软件包步骤（#380）合并为止（协调方 2026-12-13）；其余只剩 `components_not_ready`（第 13、14 步之前）。
   - **生产 `Applier`（T08-7 第二部分，[`applier.rs`](../../../crates/andromeda-daemon/src/applier.rs)，测试在 [`tests/applier.rs`](../../../crates/andromeda-daemon/tests/applier.rs)）**：启动时由 `applier.set(…)` 放进槽里。对一个 `ApprovedChange` 依次做三件事：
     1. 在 `spawn_blocking` 里跑 T08-8 的 `apply`；
     2. 同步写 `generation.activated`（带变更、所用事项、调用方、污点）。写不进去时日志保留，答 `verification_unrecovered` 并带上代际，下次启动补记（#345）；
