@@ -542,7 +542,57 @@ pub(crate) enum RescueMsg {
     LisaCleared {
         count: usize,
     },
-    ResetRoutesOnline,
+    /// Online `reset-routes` (form A): the change to confirm.
+    RoutesOnlinePrompt {
+        current: Option<u64>,
+        files: String,
+    },
+    RoutesOnlineRefused {
+        change: String,
+        reasons: String,
+    },
+    RoutesOnlineApplied {
+        generation: Option<u64>,
+        change: String,
+    },
+    /// The verification failed and the generation was rolled back.
+    RoutesOnlineRolledBack {
+        change: String,
+        reason: String,
+    },
+    /// Another generation was activated while the change waited.
+    RoutesOnlineSuperseded {
+        change: String,
+    },
+    /// Submitted, but what became of it is not known.
+    RoutesOnlineUnknown {
+        change: String,
+        why: String,
+    },
+    /// Applied, but its verification failed and could not be rolled back.
+    RoutesOnlineUnverified {
+        generation: Option<u64>,
+        change: String,
+        code: String,
+    },
+    RoutesOnlineUnclear {
+        field: String,
+        change: Option<String>,
+    },
+    /// T02 asks for an approval, which this CLI cannot give a change; the
+    /// change is withdrawn (or could not be).
+    RoutesOnlineNeedsApproval {
+        change: String,
+        reasons: String,
+        withdrawn: bool,
+    },
+    RoutesOnlineMoved {
+        view: Option<u64>,
+        current: u64,
+    },
+    /// The online form keeps the overlay entries, equal to the factory's.
+    RoutesPinned,
+    ChangesNotServed,
     RollbackOnlinePrompt {
         current: Option<u64>,
         to: u64,
@@ -2897,7 +2947,18 @@ mod tests {
             RescueMsg::RollbackAlready => "RollbackAlready",
             RescueMsg::LisaRemoved { .. } => "LisaRemoved",
             RescueMsg::LisaCleared { .. } => "LisaCleared",
-            RescueMsg::ResetRoutesOnline => "ResetRoutesOnline",
+            RescueMsg::RoutesOnlinePrompt { .. } => "RoutesOnlinePrompt",
+            RescueMsg::RoutesOnlineRefused { .. } => "RoutesOnlineRefused",
+            RescueMsg::RoutesOnlineApplied { .. } => "RoutesOnlineApplied",
+            RescueMsg::RoutesOnlineRolledBack { .. } => "RoutesOnlineRolledBack",
+            RescueMsg::RoutesOnlineSuperseded { .. } => "RoutesOnlineSuperseded",
+            RescueMsg::RoutesOnlineUnknown { .. } => "RoutesOnlineUnknown",
+            RescueMsg::RoutesOnlineUnverified { .. } => "RoutesOnlineUnverified",
+            RescueMsg::RoutesOnlineUnclear { .. } => "RoutesOnlineUnclear",
+            RescueMsg::RoutesOnlineNeedsApproval { .. } => "RoutesOnlineNeedsApproval",
+            RescueMsg::RoutesOnlineMoved { .. } => "RoutesOnlineMoved",
+            RescueMsg::RoutesPinned => "RoutesPinned",
+            RescueMsg::ChangesNotServed => "ChangesNotServed",
             RescueMsg::RollbackDone { .. } => "RollbackDone",
             RescueMsg::RollbackOnlinePrompt { .. } => "RollbackOnlinePrompt",
             RescueMsg::RollbackNotServed => "RollbackNotServed",
@@ -2923,6 +2984,7 @@ mod tests {
         "BackupListed",
         "BackupUnfinished",
         "CannotSwitch",
+        "ChangesNotServed",
         "Cleared",
         "Config",
         "DriftAdopted",
@@ -2972,7 +3034,6 @@ mod tests {
         "ResetOnlineOnlyHarness",
         "ResetPrompt",
         "ResetRollbackNotServed",
-        "ResetRoutesOnline",
         "ResetRoutesPrompt",
         "RestoreFailed",
         "RestoreNeedsYes",
@@ -2989,6 +3050,17 @@ mod tests {
         "RolledBack",
         "RootAccount",
         "RoutesAlready",
+        "RoutesOnlineApplied",
+        "RoutesOnlineMoved",
+        "RoutesOnlineNeedsApproval",
+        "RoutesOnlinePrompt",
+        "RoutesOnlineRefused",
+        "RoutesOnlineRolledBack",
+        "RoutesOnlineSuperseded",
+        "RoutesOnlineUnclear",
+        "RoutesOnlineUnknown",
+        "RoutesOnlineUnverified",
+        "RoutesPinned",
         "RoutesReset",
         "SafeMode",
         "SafeModeNoService",
@@ -3045,7 +3117,58 @@ mod tests {
                 path: text("memory/notes.md"),
             },
             RescueMsg::LisaCleared { count: 3 },
-            RescueMsg::ResetRoutesOnline,
+            RescueMsg::RoutesOnlinePrompt {
+                current: Some(17),
+                files: text("models/providers.toml, models/routes.toml"),
+            },
+            RescueMsg::RoutesOnlineRefused {
+                change: text("0b6f2c1e"),
+                reasons: text("ring0_immutable"),
+            },
+            RescueMsg::RoutesOnlineApplied {
+                generation: Some(18),
+                change: text("0b6f2c1e"),
+            },
+            RescueMsg::RoutesOnlineRolledBack {
+                change: text("0b6f2c1e"),
+                reason: text("model.route failed"),
+            },
+            RescueMsg::RoutesOnlineSuperseded {
+                change: text("0b6f2c1e"),
+            },
+            RescueMsg::RoutesOnlineUnknown {
+                change: text("0b6f2c1e"),
+                why: text("the connection closed"),
+            },
+            RescueMsg::RoutesOnlineUnverified {
+                generation: Some(18),
+                change: text("0b6f2c1e"),
+                code: text("verification_unrecovered"),
+            },
+            RescueMsg::RoutesOnlineUnclear {
+                field: text("change.digest"),
+                change: Some(text("0b6f2c1e")),
+            },
+            RescueMsg::RoutesOnlineUnclear {
+                field: text("current"),
+                change: None,
+            },
+            RescueMsg::RoutesOnlineNeedsApproval {
+                change: text("0b6f2c1e"),
+                reasons: text("adds_egress"),
+                withdrawn: true,
+            },
+            RescueMsg::RoutesOnlineNeedsApproval {
+                change: text("0b6f2c1e"),
+                reasons: text("adds_egress"),
+                withdrawn: false,
+            },
+            RescueMsg::RoutesOnlineMoved {
+                view: Some(17),
+                current: 18,
+            },
+            RescueMsg::RoutesPinned,
+            RescueMsg::ChangesNotServed,
             RescueMsg::RollbackDone {
                 generation: Some(18),
             },
