@@ -90,11 +90,69 @@ pub const MAX_LIST: usize = 500;
 /// - the kernel's own change (a drift revert, `system`) is the table as a
 ///   tainted proposer.
 ///
+/// Whatever the proposer, each exposed command tool the proposal puts gets
+/// a `tool_program_exposed` reason ([`tool_program_reasons`]): an approval
+/// detail, not a change of the effect.
+///
 /// A change on another base than the context's generation is denied
 /// `generation_conflict`, as `evaluate` does for a session.
 pub struct KernelJudge {
     pub sessions: SessionService,
     pub context: Arc<BootContext>,
+    /// Where a proposal's staged content is read from, and the layout its
+    /// tool paths resolve in.
+    pub store: GenerationStore,
+    pub layout: Layout,
+}
+
+/// The reason code of [`tool_program_reasons`].
+pub const TOOL_PROGRAM_EXPOSED: &str = "tool_program_exposed";
+
+/// T02 §4.5's approval detail (#386): one reason per
+/// `tools/<name>/tool.toml` that `proposal` puts whose new content is an
+/// exposed command tool (`expose_to_harness = true`, `entry.type =
+/// "command"`), naming the exact program harness sessions will be able to
+/// run: the path its envelope grant names, resolved the same way
+/// (`tool_exec::exposed_program`). Nothing for a tool removed, no longer
+/// exposed, or `mcp_*`, nor for content that does not parse (V5 refuses it).
+#[must_use]
+pub fn tool_program_reasons(
+    store: &GenerationStore,
+    layout: &Layout,
+    proposal: &Proposal,
+) -> Vec<Reason> {
+    use andromeda_harness::ToolManifest;
+    use andromeda_harness::change::Operation;
+    use andromeda_harness::store::Domain;
+    proposal
+        .operations
+        .iter()
+        .filter_map(|op| {
+            let Operation::Put {
+                domain: Domain::Andromeda,
+                path,
+                sha256,
+                ..
+            } = op
+            else {
+                return None;
+            };
+            let name = path
+                .strip_prefix("tools/")?
+                .strip_suffix("/tool.toml")
+                .filter(|n| !n.contains('/'))?;
+            let bytes = store.objects().get(sha256).ok()?;
+            let tool = ToolManifest::parse(name, std::str::from_utf8(&bytes).ok()?).ok()?;
+            let program = andromeda_harness::tool_exec::exposed_program(layout, name, &tool)?;
+            let program = program.to_str()?;
+            Some(reason(
+                TOOL_PROGRAM_EXPOSED,
+                format!(
+                    "harness 会话可以执行 {program}（代际工具，T02 §4.5），即使会话的 Exec 模板限定了 programs"
+                ),
+            ))
+        })
+        .collect()
 }
 
 impl std::fmt::Debug for KernelJudge {
@@ -153,6 +211,23 @@ impl ChangeJudge for KernelJudge {
         proposal: &'a Proposal,
     ) -> PortFuture<'a, Result<Judgement, String>> {
         Box::pin(async move {
+            let mut judgement = self.judged(change, proposal).await?;
+            let (store, layout, staged) =
+                (self.store.clone(), self.layout.clone(), proposal.clone());
+            let exposed =
+                tokio::task::spawn_blocking(move || tool_program_reasons(&store, &layout, &staged))
+                    .await
+                    .map_err(|e| format!("reading the proposal's tools: {e}"))?;
+            judgement.reasons.extend(exposed);
+            Ok(judgement)
+        })
+    }
+}
+
+impl KernelJudge {
+    /// The judgement by the proposer, before the approval details.
+    async fn judged(&self, change: ChangeId, proposal: &Proposal) -> Result<Judgement, String> {
+        {
             let snapshot = self.context.snapshot();
             let facts = ChangeFacts {
                 id: change,
@@ -215,7 +290,7 @@ impl ChangeJudge for KernelJudge {
                     })
                 }
             }
-        })
+        }
     }
 }
 
