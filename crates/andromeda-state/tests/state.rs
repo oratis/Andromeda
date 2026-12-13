@@ -49,10 +49,13 @@ fn empty_volume() -> Vol {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir(&home).unwrap();
-    let paths = Paths::for_layout(&InstallLayout::LinuxFhs)
-        .unwrap()
-        .with_home(&home)
-        .unwrap();
+    // The install's own files (the factory system skills) beside it.
+    let config = andromeda_core::paths::PathsConfig {
+        home: Some(home),
+        lib_dir: Some(dir.path().join("lib")),
+        ..andromeda_core::paths::PathsConfig::default()
+    };
+    let paths = Paths::resolve(&InstallLayout::LinuxFhs, &config).unwrap();
     Vol { _dir: dir, paths }
 }
 
@@ -1215,4 +1218,183 @@ fn the_workspace_is_never_writable_by_others() {
     assert_eq!(error.kind(), Kind::Verification, "{error}");
     assert!(error.to_string().contains("wider than allowed"), "{error}");
     assert_target_untouched(&target);
+}
+
+/// What andromedad's first start writes into `lisa/`, by its own code
+/// (`andromeda_lisa::prepare_lisa_home`), the tests' user standing for
+/// both accounts.
+fn first_start(v: &Vol) {
+    let owners = andromeda_lisa::Owners {
+        kernel_uid: rustix::process::getuid().as_raw(),
+        kernel_gid: rustix::process::getgid().as_raw(),
+        harness_gid: rustix::process::getgid().as_raw(),
+    };
+    andromeda_lisa::prepare_lisa_home(&v.paths.lisa_home(), &owners).unwrap();
+}
+
+/// The coordinator's ruling (#424): what andromedad's first start seeds
+/// into `lisa/` is factory-fresh, as a first start's `generations/`,
+/// `usage/` and `tasks/` are. A started but untouched volume imports.
+#[test]
+fn a_started_but_untouched_volume_imports() {
+    let source = used_volume();
+    let (archive, _) = exported(&source, &export_options());
+    let target = fresh_volume();
+    first_start(&target);
+    assert!(target.paths.lisa_home().join("warden/rules.json").exists());
+    import::refuse_configured_lisa(&target.paths).unwrap();
+    import_into(&target, &archive).unwrap();
+    assert_nothing_pending(&target);
+}
+
+/// A seeded file counts only byte-equal to what the first start writes:
+/// Warden rules changed since are user state (refused before the lock,
+/// named), and so is a changed placeholder no generation tracks (refused
+/// under the lock, where the tracked paths are known).
+#[test]
+fn an_edited_seed_file_is_refused_by_name() {
+    let target = fresh_volume();
+    first_start(&target);
+    let rules = target.paths.lisa_home().join("warden/rules.json");
+    let edited = fs::read_to_string(&rules)
+        .unwrap()
+        .replace("\"andromeda\"", "\"andromeda\",\"mine\"");
+    write(&rules, &edited, 0o660);
+    let error = import::refuse_configured_lisa(&target.paths).unwrap_err();
+    assert!(
+        matches!(&error, StateError::LisaInUse(c) if c == &vec![(andromeda_state::LisaClass::WardenRules, 1)]),
+        "{error}"
+    );
+    assert!(error.to_string().contains("warden_rules"), "{error}");
+    assert!(
+        error.to_string().contains("factory-reset --level lisa"),
+        "{error}"
+    );
+
+    // With no store (so no generation tracks it, and no tracked paths
+    // need reading).
+    let target = empty_volume();
+    first_start(&target);
+    write(
+        &target.paths.lisa_home().join("mcp.json"),
+        "{\"mcpServers\":{\"mine\":{}}}\n",
+        0o640,
+    );
+    import::refuse_configured_lisa(&target.paths).unwrap();
+    let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
+    let error = import::check_target(&lock).unwrap_err();
+    assert!(
+        matches!(&error, StateError::LisaInUse(c) if c == &vec![(andromeda_state::LisaClass::Settings, 1)]),
+        "{error}"
+    );
+}
+
+/// A paired volume, seeded or not, is refused as ruled.
+#[test]
+fn a_paired_started_volume_is_refused() {
+    let target = fresh_volume();
+    first_start(&target);
+    let lisa = target.paths.lisa_home();
+    write(&lisa.join("session-secret"), CANARY, 0o600);
+    write(&lisa.join("devices.json"), "{}", 0o600);
+    let error = import::refuse_configured_lisa(&target.paths).unwrap_err();
+    assert!(
+        matches!(&error, StateError::LisaInUse(c) if c == &vec![
+            (andromeda_state::LisaClass::Pairing, 1),
+            (andromeda_state::LisaClass::Devices, 1),
+        ]),
+        "{error}"
+    );
+}
+
+/// #424 re-review: a rollback cut short (the journal says rolling back,
+/// nothing undone yet) is finished by the rerun, and recorded then: once,
+/// with why the move failed.
+#[test]
+fn a_rollback_cut_short_is_finished_and_recorded() {
+    let source = used_volume();
+    let (archive, summary) = exported(&source, &export_options());
+    let target = fresh_volume();
+    write(
+        &target.paths.lisa_home().join("config.env"),
+        "LISA=1\n",
+        0o640,
+    );
+    let before = state_of(&target);
+    let (lock, staged) = staged(&target, &archive);
+    let stopped = import::go_live_interrupted(
+        &lock,
+        &accounts(),
+        staged,
+        &import_options(),
+        import::Interrupt::FailBeforeRollback(3),
+    );
+    assert!(stopped.is_err());
+    assert!(matches!(
+        import::resume(&lock, &accounts()).unwrap(),
+        Resumed::RolledBack(_)
+    ));
+    assert_eq!(
+        import::resume(&lock, &accounts()).unwrap(),
+        Resumed::Nothing
+    );
+    drop(lock);
+    assert_eq!(state_of(&target), before);
+    assert_nothing_pending(&target);
+    let imported = imported_records(&target.paths);
+    assert_eq!(imported.len(), 2, "{imported:?}");
+    assert_eq!(
+        imported[1]["data"]["export_id"],
+        summary.info.export_id.to_string()
+    );
+    assert_eq!(imported[1]["data"]["outcome"], "rolled_back");
+    assert_eq!(imported[1]["data"]["imported_seq"], imported[0]["seq"]);
+    assert_eq!(
+        imported[1]["data"]["error"],
+        "a move failed at step 3 (a test)"
+    );
+}
+
+/// #424 re-review: "factory-fresh" is the reset's own: a `lisa/` cleared by
+/// `clear_untracked_lisa`, with a store and a tracked file present (a
+/// factory system skill), qualifies; before the reset it did not.
+#[test]
+fn a_lisa_cleared_by_the_reset_qualifies() {
+    let target = fresh_volume();
+    let skill = format!("{}demo", andromeda_lisa::layout::SYSTEM_SKILL_PREFIX);
+    let factory = target
+        .paths
+        .defaults_lisa_plugin()
+        .join("system-skills")
+        .join(&skill);
+    write(&factory.join("SKILL.md"), "# demo\n", 0o644);
+    first_start(&target);
+    let lisa = target.paths.lisa_home();
+    write(
+        &lisa.join("skills").join(&skill).join("SKILL.md"),
+        "# demo\n",
+        0o640,
+    );
+    write(&lisa.join("memory/notes.md"), "milk\n", 0o600);
+    write(&lisa.join("SOUL.md"), "me\n", 0o600);
+    {
+        let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
+        assert!(matches!(
+            import::check_target(&lock),
+            Err(StateError::LisaInUse(_))
+        ));
+    }
+    let store = GenerationStore::open(&target.paths.generations_dir()).unwrap();
+    let gid = rustix::process::getgid().as_raw();
+    let layout = andromeda_harness::apply::ApplyLayout::of(
+        &target.paths,
+        andromeda_harness::apply::Groups {
+            kernel: gid,
+            harness: gid,
+        },
+    );
+    andromeda_harness::apply::clear_untracked_lisa(&store, &layout).unwrap();
+    assert!(lisa.join("skills").join(&skill).join("SKILL.md").exists());
+    let (lock, _) = import::lock_volume(&target.paths, &accounts()).unwrap();
+    import::check_target(&lock).unwrap();
 }

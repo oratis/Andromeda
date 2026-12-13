@@ -57,8 +57,6 @@ const PROBE: &str = ".andromeda-import-probe";
 const EXTRA_DIRS: u64 = 65_536;
 /// Free space kept beyond the archive's bytes when staging it.
 const SPACE_MARGIN: u64 = 64 << 20;
-/// The most entries walked in a target's `lisa/` to count what is there.
-const MAX_LISA_ENTRIES: usize = 100_000;
 
 /// How the import is recorded.
 #[derive(Debug, Clone)]
@@ -127,6 +125,9 @@ struct Journal {
     /// a rollback undoes only these.
     #[serde(default)]
     planned: Vec<usize>,
+    /// Why a move failed, once rolling back: the rollback record's `error`.
+    #[serde(default)]
+    failure: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +208,14 @@ pub fn resume(lock: &VolumeLock, accounts: &Accounts) -> Result<Resumed, StateEr
         }
         JournalPhase::RollingBack => {
             roll_back(accounts, &home, &name, &journal)?;
+            // Once: a rollback cut short after its record has it already.
+            if !rollback_recorded(lock, journal.export_id)? {
+                record_rollback(lock, &journal).map_err(|e| {
+                    StateError::Audit(format!(
+                        "the import was rolled back, but the rollback could not be recorded: {e}"
+                    ))
+                })?;
+            }
             remove(&home, &name)?;
             Ok(Resumed::RolledBack(name))
         }
@@ -241,6 +250,25 @@ fn read_journal(staging: &OwnedFd, path: &Path) -> Result<Option<Journal>, State
 /// staging is there, so nothing comes after it). A torn last line is not a
 /// record.
 fn recorded(lock: &VolumeLock, export_id: uuid::Uuid) -> Result<Option<u64>, StateError> {
+    Ok(last_record(lock)?.and_then(|record| {
+        let ours = record["kind"] == "state.imported"
+            && record["data"]["export_id"] == export_id.to_string()
+            && record["data"].get("outcome").is_none();
+        ours.then(|| record["seq"].as_u64()).flatten()
+    }))
+}
+
+/// The live audit log's last record is this import's rollback.
+fn rollback_recorded(lock: &VolumeLock, export_id: uuid::Uuid) -> Result<bool, StateError> {
+    Ok(last_record(lock)?.is_some_and(|record| {
+        record["kind"] == "state.imported"
+            && record["data"]["export_id"] == export_id.to_string()
+            && record["data"]["outcome"] == "rolled_back"
+    }))
+}
+
+/// The live audit log's last whole record, read as the kernel account.
+fn last_record(lock: &VolumeLock) -> Result<Option<serde_json::Value>, StateError> {
     let dir = lock.paths().audit_dir();
     let last = lock
         .as_owner(|| -> Result<Option<serde_json::Value>, String> {
@@ -261,12 +289,7 @@ fn recorded(lock: &VolumeLock, export_id: uuid::Uuid) -> Result<Option<u64>, Sta
         })
         .map_err(|e| StateError::Refused(format!("cannot work as the kernel account: {e}")))?
         .map_err(|e| StateError::Refused(format!("the audit log: {e}")))?;
-    Ok(last.and_then(|record| {
-        let ours = record["kind"] == "state.imported"
-            && record["data"]["export_id"] == export_id.to_string()
-            && record["data"].get("outcome").is_none();
-        ours.then(|| record["seq"].as_u64()).flatten()
-    }))
+    Ok(last)
 }
 
 fn write_journal(
@@ -309,8 +332,9 @@ pub struct Target {
 /// Before the lock (nothing on the volume changes, not even the lock's
 /// pid): the target's `lisa/` holds none of the named classes (pairing,
 /// devices, the Warden store, accounts, memory, sessions, other
-/// credentials). [`check_target`] checks the rest under the lock, when the
-/// tracked paths can be read. Read by descriptor, never following a link.
+/// credentials, Warden rules changed from their seed). [`check_target`]
+/// checks the rest under the lock, when the tracked paths can be read.
+/// Read by descriptor, never following a link.
 ///
 /// # Errors
 /// [`StateError::LisaInUse`]: what is there, by class and count; I/O.
@@ -324,12 +348,18 @@ pub fn refuse_configured_lisa(paths: &Paths) -> Result<(), StateError> {
 }
 
 /// What the target's `lisa/` holds beyond what `rescue factory-reset
-/// --level lisa` leaves (the paths the current generation tracks,
-/// `config.env`, `.home/`, the directories on the way to them, and
-/// `skills/` and `plugins/` as directories), by class. With `tracked`
-/// `None` (before the lock) only the named classes are counted. A leftover
-/// directory counts the files below it (itself when empty). Absent `lisa/`
-/// holds nothing.
+/// --level lisa` or andromedad's first start leaves, by class (#424, the
+/// coordinator's ruling). Both from their own code, not a list here: what
+/// the reset would remove is `andromeda_harness::apply::untracked_lisa`
+/// (its keeps, the tracked paths and its walk), less what the first start
+/// writes (`andromeda_lisa::seed_files`, the list `prepare_lisa_home`
+/// writes from: its fixed files whatever they hold, as they too are
+/// rewritten before every start; its placeholders and the Warden rules
+/// seed only byte-equal to what it writes, else they are user state) and
+/// its directories (`andromeda_lisa::SEED_DIRS`). Each file counts once, a
+/// directory only when empty. With `tracked` `None` (before the lock) only
+/// the named classes are counted, as nothing tells a tracked file yet.
+/// Absent `lisa/` holds nothing.
 fn lisa_leftovers(
     paths: &Paths,
     tracked: Option<&[String]>,
@@ -340,84 +370,66 @@ fn lisa_leftovers(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(StateError::io(&paths.lisa_home().display())(e)),
     };
-    let on_the_way = |rel: &str| {
-        rel == "skills"
-            || rel == "plugins"
-            || tracked.is_some_and(|t| {
-                t.iter()
-                    .any(|p| p.strip_prefix(rel).is_some_and(|r| r.starts_with('/')))
-            })
-    };
+    let found = andromeda_harness::apply::untracked_lisa(&paths.lisa_home(), tracked.unwrap_or(&[]))
+        .map_err(|e| {
+            StateError::Target(format!(
+                "the target's lisa/ cannot be looked through ({e}); run `sudo andromeda rescue factory-reset --level lisa` first"
+            ))
+        })?;
+    let seeds = andromeda_lisa::seed_files();
     let mut counts: BTreeMap<LisaClass, u64> = BTreeMap::new();
-    let mut walked = 0_usize;
-    let mut stack: Vec<(OwnedFd, String)> = vec![(lisa, String::new())];
-    let refused =
-        |rel: &str, e: &dyn std::fmt::Display| StateError::Refused(format!("lisa/{rel}: {e}"));
-    while let Some((dir, prefix)) = stack.pop() {
-        for name in fsx::list(dir.as_fd()).map_err(|e| refused(&prefix, &e))? {
-            walked += 1;
-            if walked > MAX_LISA_ENTRIES {
-                return Err(StateError::Target(format!(
-                    "the target's lisa/ holds more than {MAX_LISA_ENTRIES} entries; run `sudo andromeda rescue factory-reset --level lisa` first"
-                )));
+    for (rel, is_dir) in &found {
+        if *is_dir {
+            let below = found.iter().any(|(p, _)| {
+                p.strip_prefix(rel.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+            });
+            if below || andromeda_lisa::SEED_DIRS.contains(&rel.as_str()) {
+                continue;
             }
-            let rel = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}/{name}")
+        } else if let Some((_, seed, kind)) = seeds.iter().find(|(p, ..)| p == rel) {
+            let class = match kind {
+                andromeda_lisa::Seeded::Fixed => continue,
+                _ if same_bytes_at(&lisa, rel, seed) => continue,
+                // A placeholder a generation may track: told under the lock.
+                andromeda_lisa::Seeded::Placeholder if tracked.is_none() => continue,
+                andromeda_lisa::Seeded::Placeholder => LisaClass::Settings,
+                andromeda_lisa::Seeded::Warden => LisaClass::WardenRules,
             };
-            if rel == "config.env" || rel == ".home" {
-                continue;
-            }
-            let Some(stat) = fsx::stat_at(dir.as_fd(), &name).map_err(|e| refused(&rel, &e))?
-            else {
-                continue;
-            };
-            let is_dir = fsx::kind(&stat) == FileType::Directory;
-            if !is_dir && tracked.is_some_and(|t| t.contains(&rel)) {
-                continue;
-            }
-            let class = LisaClass::of(&rel);
-            let unknown_yet = tracked.is_none() && class == LisaClass::Other;
-            if is_dir && (on_the_way(&rel) || unknown_yet) {
-                let sub = fsx::open_dir_at(dir.as_fd(), &name).map_err(|e| refused(&rel, &e))?;
-                stack.push((sub, rel));
-                continue;
-            }
-            if unknown_yet {
-                continue;
-            }
-            let n = if is_dir {
-                let sub = fsx::open_dir_at(dir.as_fd(), &name).map_err(|e| refused(&rel, &e))?;
-                files_below(&sub, &mut walked)
-                    .map_err(|e| refused(&rel, &e))?
-                    .max(1)
-            } else {
-                1
-            };
-            *counts.entry(class).or_default() += n;
+            *counts.entry(class).or_default() += 1;
+            continue;
         }
+        let class = LisaClass::of(rel);
+        if tracked.is_none() && class == LisaClass::Other {
+            continue;
+        }
+        *counts.entry(class).or_default() += 1;
     }
     Ok(counts.into_iter().collect())
 }
 
-/// The entries below `dir` that are not directories, by descriptor.
-fn files_below(dir: &OwnedFd, walked: &mut usize) -> io::Result<u64> {
-    let mut n = 0;
-    for name in fsx::list(dir.as_fd())? {
-        *walked += 1;
-        if *walked > MAX_LISA_ENTRIES {
-            return Err(io::Error::other("too many entries"));
-        }
-        match fsx::stat_at(dir.as_fd(), &name)? {
-            Some(stat) if fsx::kind(&stat) == FileType::Directory => {
-                n += files_below(&fsx::open_dir_at(dir.as_fd(), &name)?, walked)?;
-            }
-            Some(_) => n += 1,
-            None => {}
-        }
+/// `rel` below `lisa` is a regular file with one name holding exactly
+/// `want`, opened by descriptor.
+fn same_bytes_at(lisa: &OwnedFd, rel: &str, want: &[u8]) -> bool {
+    let (parent, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    match open_rel(lisa.as_fd(), parent) {
+        Ok(dir) => same_bytes(&dir, name, want),
+        Err(_) => false,
     }
-    Ok(n)
+}
+
+/// `name` in `dir` is a regular file with one name holding exactly `want`.
+fn same_bytes(dir: &OwnedFd, name: &str, want: &[u8]) -> bool {
+    let Ok((file, stat)) = fsx::open_file_at(dir.as_fd(), name) else {
+        return false;
+    };
+    if u64::try_from(stat.st_size).ok() != u64::try_from(want.len()).ok() {
+        return false;
+    }
+    let mut have = Vec::with_capacity(want.len());
+    file.take(want.len() as u64 + 1)
+        .read_to_end(&mut have)
+        .is_ok_and(|_| have == want)
 }
 
 /// The target may be replaced (T10-18 (c)): `generations/`, `kernel/usage/`
@@ -499,14 +511,20 @@ pub fn check_target(lock: &VolumeLock) -> Result<Target, StateError> {
 
 /// [`lisa_leftovers`] with the tracked paths: the current generation's
 /// (read as the kernel account), none without a store. They are read only
-/// when `lisa/` holds more than `config.env` and `.home/`.
+/// when `lisa/` holds more than a reset or a fresh start leaves.
 fn check_lisa(lock: &VolumeLock, store_present: bool) -> Result<(), StateError> {
     let paths = lock.paths();
     let named = lisa_leftovers(paths, None)?;
     if !named.is_empty() {
         return Err(StateError::LisaInUse(named));
     }
-    let tracked = if store_present && lisa_has_more(paths)? {
+    // What a reset or a fresh start leaves needs no tracked paths; they are
+    // read only when something else is there.
+    let untracked = lisa_leftovers(paths, Some(&[]))?;
+    if untracked.is_empty() {
+        return Ok(());
+    }
+    let tracked = if store_present {
         let generations = paths.generations_dir();
         let (_, gid) = lock.owner();
         let layout = andromeda_harness::apply::ApplyLayout::of(
@@ -537,19 +555,6 @@ fn check_lisa(lock: &VolumeLock, store_present: bool) -> Result<(), StateError> 
         Ok(())
     } else {
         Err(StateError::LisaInUse(found))
-    }
-}
-
-/// `lisa/` holds something besides `config.env` and `.home/`.
-fn lisa_has_more(paths: &Paths) -> Result<bool, StateError> {
-    let home = fsx::open_dir(paths.home()).map_err(StateError::io(&paths.home().display()))?;
-    match fsx::open_dir_at(home.as_fd(), "lisa") {
-        Ok(lisa) => Ok(fsx::list(lisa.as_fd())
-            .map_err(StateError::io(&paths.lisa_home().display()))?
-            .iter()
-            .any(|n| n != "config.env" && n != ".home")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(StateError::io(&paths.lisa_home().display())(e)),
     }
 }
 
@@ -621,6 +626,7 @@ pub fn stage(
                 audit_seq: None,
                 includes: staged.info.includes.clone(),
                 planned: Vec::new(),
+                failure: None,
             },
         )?;
         unpack(&mut reader, &staging, accounts, &staged.info)?;
@@ -647,8 +653,13 @@ fn room_for(home: &OwnedFd, path: &Path, info: &ExportInfo) -> Result<(), StateE
             info.bytes
         )));
     }
+    // `f_favail`, the free inodes an unprivileged writer may use, as
+    // `f_bavail` for the blocks: the import writes as root, but andromedad
+    // works the volume as the kernel account afterwards, so the root
+    // reserve is not counted on. `f_files` 0 is a filesystem that does not
+    // count inodes (btrfs, some network filesystems): nothing to compare.
     let inodes = info.files.saturating_mul(3).saturating_add(EXTRA_DIRS);
-    if st.f_favail != 0 && st.f_favail < inodes {
+    if st.f_files != 0 && st.f_favail < inodes {
         return Err(StateError::Refused(format!(
             "the volume has {} free inodes; the archive may need {inodes}",
             st.f_favail
@@ -1124,6 +1135,10 @@ pub enum Interrupt {
     /// Stop once `state.imported` is written, before the journal says
     /// placing.
     AfterRecord,
+    /// Fail at this step as [`Interrupt::Fail`] does, then stop once the
+    /// journal says rolling back, before anything is undone (a crash
+    /// there): [`resume`] finishes the rollback and records it.
+    FailBeforeRollback(usize),
 }
 
 /// [`go_live`] cut short where `at` says (`fault-injection`, tests).
@@ -1163,6 +1178,7 @@ fn go_live_until(
         audit_seq: None,
         includes: info.includes.clone(),
         planned: Vec::new(),
+        failure: None,
     };
     // A refusal here records nothing, and the staged copy goes.
     journal.planned = match preflight(&home, &staging, &journal) {
@@ -1434,9 +1450,15 @@ fn finish(
             let staging = fsx::open_dir_at(home.as_fd(), name).map_err(StateError::io(&name))?;
             let mut rolling = journal.clone();
             rolling.phase = JournalPhase::RollingBack;
+            rolling.failure = Some(error.to_string());
             write_journal(&staging, accounts, &rolling)?;
+            if matches!(at, Some(Interrupt::FailBeforeRollback(_))) {
+                return Err(StateError::Refused(
+                    "stopped before the rollback (a test)".into(),
+                ));
+            }
             roll_back(accounts, home, name, &rolling)?;
-            let noted = record_rollback(lock, journal, &error);
+            let noted = record_rollback(lock, &rolling);
             remove(home, name)?;
             Err(StateError::Refused(format!(
                 "the import could not be put in place ({error}); every step was undone and the target is as it was{}",
@@ -1450,13 +1472,14 @@ fn finish(
 }
 
 /// `state.imported` again, its `outcome` `rolled_back`, naming the first
-/// record's seq: the import recorded did not take effect.
-fn record_rollback(lock: &VolumeLock, journal: &Journal, error: &StateError) -> Result<(), String> {
+/// record's seq and why the move failed (the journal keeps it, so a
+/// resumed rollback says it too): the import recorded did not take effect.
+fn record_rollback(lock: &VolumeLock, journal: &Journal) -> Result<(), String> {
     let mut data = json!({
         "export_id": journal.export_id,
         "outcome": "rolled_back",
         "imported_seq": journal.audit_seq,
-        "error": error.to_string(),
+        "error": journal.failure,
     });
     lock.as_owner(|| {
         append(
@@ -1526,7 +1549,7 @@ fn place(
             fsx::rename_at(to.as_fd(), &step.live.1, old.as_fd(), &aside)
                 .map_err(io_at(&step.live.1))?;
         }
-        if at == Some(Interrupt::Fail(done)) {
+        if at == Some(Interrupt::Fail(done)) || at == Some(Interrupt::FailBeforeRollback(done)) {
             return Err(failed(StateError::Refused(format!(
                 "a move failed at step {done} (a test)"
             ))));

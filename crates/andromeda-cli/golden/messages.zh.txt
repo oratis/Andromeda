@@ -428,6 +428,7 @@
 [Rescue::Restored] 已还原：schema 2 → 1（撤销了 1 级；它们新建的文件留在 kernel/migrations/undone/）。
 [Rescue::RestoreNext] 请用支持 schema 1 的镜像启动：用更新的镜像启动会再次迁移。
 [Rescue::RestoreOnline] restore-backup 只在 andromedad 停止时（直接模式）可用：请先停掉它再运行。
+[Rescue::ResetImportPending] 有一次导入中断了（/tmp/t/home/.import-5e0c）；现在重置可能清掉它已放好的内容：请先运行 `sudo andromeda state import --resume`
 [Rescue::RestoreFailed] 还原没有完成（restore_refused）：backup/1/sessions.json does not match its manifest。被拒绝的还原什么都没改；做到一半停下的，再运行同一条命令即从停下处继续。
 [Rescue::PermsRefusedLeft] 有 2 项保持原样（见上）。请逐项查看，不该在的手工删除，再运行一次 fix-perms：andromedad 启动第 3 步会拒绝链接与特殊文件，而有别的名字的文件不只属于内核。
 [Rescue::SafeModeUnknown] andromedad 的健康状态没有说是否处于安全模式，所以什么都没改：请看 `andromeda rescue status`，或停掉 andromedad，在直接模式下运行 `andromeda rescue clear-safe-mode`。
@@ -502,7 +503,8 @@
 [State::AuditArchive] 导出包里的审计日志单独放在 kernel/audit/imported/5e0c
 [State::ReenterKeys] 需要重新录入的密钥：anthropic_api_key, openrouter_api_key（andromeda keys add）
 [State::NewSigningKey] andromedad 下次启动时生成新的签名密钥
-[State::LisaInUse] 目标卷的 lisa/ 正在使用（设备 1 · Warden 存储 4 · 记忆 12）；它只能有 `sudo andromeda rescue factory-reset --level lisa` 留下的内容（--yes 不能越过这一条）
+[State::LisaInUse] 目标卷的 lisa/ 正在使用（设备 1 · Warden 存储 4 · Warden 规则 1 · 记忆 12 · 设置 1）；它只能有 `sudo andromeda rescue factory-reset --level lisa` 留下的内容（--yes 不能越过这一条）
 [State::UnknownGroup] [accounts] workspace_group 指定的 andromeda-ws 在本机不是一个组
 [State::NothingToResume] 没有中断的导入：无需继续
 [State::FinishedEarlier] 之前的一次导入（.import-5e0c）已完成，现在卷上就是它；这个导出包没有导入
+[State::ResumeFirst] 有一次导入中断了（/tmp/t/home/.import-5e0c）：请先运行 `sudo andromeda state import --resume`，它会完成或撤销那次导入

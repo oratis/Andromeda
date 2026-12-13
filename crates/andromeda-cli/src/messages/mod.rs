@@ -423,6 +423,10 @@ pub(crate) enum StateMsg {
     FinishedEarlier {
         staging: String,
     },
+    /// An import was cut short: `state import --resume` first.
+    ResumeFirst {
+        staging: String,
+    },
 }
 
 /// What `rescue clear-*` clears.
@@ -519,6 +523,11 @@ pub(crate) enum RescueMsg {
     RestoreFailed {
         code: String,
         error: String,
+    },
+    /// A factory reset while an import was cut short (`state import
+    /// --resume` first).
+    ResetImportPending {
+        staging: String,
     },
     ResetEmpties {
         path: String,
@@ -2261,6 +2270,7 @@ mod tests {
             StateMsg::UnknownGroup { .. } => "UnknownGroup",
             StateMsg::NothingToResume => "NothingToResume",
             StateMsg::FinishedEarlier { .. } => "FinishedEarlier",
+            StateMsg::ResumeFirst { .. } => "ResumeFirst",
         }
     }
 
@@ -2304,6 +2314,7 @@ mod tests {
         "UnknownGroup",
         "NothingToResume",
         "FinishedEarlier",
+        "ResumeFirst",
     ];
 
     #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
@@ -2440,7 +2451,9 @@ mod tests {
                 classes: vec![
                     (text("devices"), 1),
                     (text("warden_store"), 4),
+                    (text("warden_rules"), 1),
                     (text("memory"), 12),
+                    (text("settings"), 1),
                 ],
             },
             StateMsg::UnknownGroup {
@@ -2449,6 +2462,9 @@ mod tests {
             StateMsg::NothingToResume,
             StateMsg::FinishedEarlier {
                 staging: text(".import-5e0c"),
+            },
+            StateMsg::ResumeFirst {
+                staging: text("/tmp/t/home/.import-5e0c"),
             },
         ]
     }
@@ -3205,6 +3221,7 @@ mod tests {
             RescueMsg::Restored { .. } => "Restored",
             RescueMsg::RestoreNext { .. } => "RestoreNext",
             RescueMsg::RestoreOnline => "RestoreOnline",
+            RescueMsg::ResetImportPending { .. } => "ResetImportPending",
             RescueMsg::RestoreFailed { .. } => "RestoreFailed",
             RescueMsg::ResetEmpties { .. } => "ResetEmpties",
             RescueMsg::ResetKeeps { .. } => "ResetKeeps",
@@ -3336,6 +3353,7 @@ mod tests {
         "RestoreNeedsYes",
         "RestoreNext",
         "RestoreOnline",
+        "ResetImportPending",
         "RestorePrompt",
         "Restored",
         "RollbackAlready",
@@ -3547,6 +3565,9 @@ mod tests {
             },
             RescueMsg::RestoreNext { schema: 1 },
             RescueMsg::RestoreOnline,
+            RescueMsg::ResetImportPending {
+                staging: "/tmp/t/home/.import-5e0c".into(),
+            },
             RescueMsg::RestoreFailed {
                 code: text("restore_refused"),
                 error: text("backup/1/sessions.json does not match its manifest"),

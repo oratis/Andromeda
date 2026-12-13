@@ -196,6 +196,20 @@ pub(crate) fn run(context: &Context, command: Option<&RescueCommand>) -> Result<
             context.yes,
         );
     }
+    // A factory reset while an import is cut short would clear what the
+    // import already put in place (its lisa/, #424 re-review): refused,
+    // pointing to `state import --resume`. A guard only.
+    if matches!(command, RescueCommand::FactoryReset(_))
+        && let Ok(Some(staging)) = andromeda_runtime::volume::import_pending(lock.paths())
+    {
+        return Err(failed(
+            output,
+            exit::CONFLICT,
+            RescueMsg::ResetImportPending {
+                staging: sanitize_line(&staging.display().to_string()),
+            },
+        ));
+    }
     // The capability store: as the kernel account with the harness
     // account's group, which only root can give (`store::run`).
     if let Some((step, audited)) = store_step(output, command)? {

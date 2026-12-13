@@ -213,12 +213,19 @@ pub(crate) fn rename_at(
 }
 
 /// Remove `name` in `dir` and everything below it, by descriptor; absent is
-/// fine. A link is removed, never followed.
+/// fine. A link is removed, never followed, and a mount point is never
+/// descended into (#424 review): what is mounted there is another
+/// filesystem's, and the removal stops with an error.
 pub(crate) fn remove_tree_at(dir: BorrowedFd<'_>, name: &str) -> io::Result<()> {
     let Some(stat) = stat_at(dir, name)? else {
         return Ok(());
     };
     if kind(&stat) == FileType::Directory {
+        if is_mount_point(dir, name, &stat)? {
+            return Err(io::Error::other(format!(
+                "{name} is a mount point, which is never removed"
+            )));
+        }
         let sub = open_dir_at(dir, name)?;
         for child in list(sub.as_fd())? {
             remove_tree_at(sub.as_fd(), &child)?;

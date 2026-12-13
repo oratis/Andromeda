@@ -511,12 +511,15 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 导入全程持有 `kernel/.lock`，守护进程因此不能在导入中途启动。从未启动过的卷没有锁：导入先建好 `kernel/` 与 `.lock`，属主为内核账户（取自部署配置）。
 
 1. 目标卷必须是空的，或只有出厂状态：`generations/`、`kernel/usage/`、`kernel/tasks/` 各自不存在，或只是一次首次启动留下的（只有第 1 代即出厂代际、它是当前与 `good`、没有固定的；
-   账本没有记录也没有快照；没有任务记录），并且 **`lisa/` 为空**：不存在，或只有 `rescue factory-reset --level lisa` 留下的内容（当前代际跟踪的路径、`config.env`、`.home/`，
-   以及通往它们的目录和作为目录的 `skills/`、`plugins/`），别的任何东西都不行（协调方对 #424 的裁定）。否则拒绝，提示先做 `all` 级重置。
-   `lisa/` 不合格时的拒绝按类给出个数（配对、设备、Warden 存储、账户、记忆、会话、其他凭据、其他文件），不列文件名，提示 `sudo andromeda rescue factory-reset --level lisa`，`--yes` 也越不过；
+   账本没有记录也没有快照；没有任务记录），并且 **`lisa/` 里只有出厂重置或一次全新启动留下的内容**：重置会删的（`andromeda_harness::apply::untracked_lisa`，
+   与 `clear_untracked_lisa` 同一份保留清单与同一种遍历，空跑不删），减去守护进程首次启动写入的文件与目录（就是 `prepare_lisa_home` 写入时用的同一份清单 `andromeda_lisa::seed_files` 与 `SEED_DIRS`：
+   每次启动前都会重写的固定文件 `config.env` 与 `.home/` 里的那些，内容不论；占位文件 `mcp.json`、`channels.json`、`heartbeat.json` 与 Warden 规则种子 `warden/rules.json`
+   须与首次启动写入的逐字节相同，改过的就是用户状态，占位文件被某代际跟踪时除外），什么都不剩（协调方对 #424 的裁定：与 `generations/`、`usage/`、`tasks/` 一样，首次启动留下的算出厂状态）。
+   这两份清单都不在导入里另写一遍。否则拒绝，提示先做 `all` 级重置。
+   `lisa/` 不合格时的拒绝按类给出个数（配对、设备、Warden 存储、Warden 规则、账户、记忆、会话、其他凭据、改过的设置、其他文件），不列文件名，提示 `sudo andromeda rescue factory-reset --level lisa`，`--yes` 也越不过；
    能命名的几类在取锁之前就查（卷上什么都不变，连锁里的 pid 都不写），其余在锁内对照当前代际的跟踪路径再查一遍。
    这三处、`lisa/` 与 `VERSION` 整体替换，审计日志保留。
-2. 暂存之前先看卷上的空间（导出包的字节数加 64 MiB 余量，以及足够的 inode）；读的过程中文件数、字节数一超过 `EXPORT.json` 所说就拒绝，目录数不超过文件数的两倍加 65536。
+2. 暂存之前先看卷上的空间（导出包的字节数加 64 MiB 余量，按非特权写者可用的 `f_bavail`；以及足够的 inode，按 `f_favail`，`f_files` 为 0 的文件系统不计 inode）；读的过程中文件数、字节数一超过 `EXPORT.json` 所说就拒绝，目录数不超过文件数的两倍加 65536。
    先完整读一遍：`format_version` 受支持；`andromeda_version` 不比本程序新；`volume_schema` 不高于本程序的 `CURRENT`（较低则下次启动时按 §3.6 迁移）；条目只能是普通文件与目录、路径都落在上表允许的前缀内、
    没有 `..`、绝对路径、符号链接、硬链接与设备文件，导出包不该有的（凭据、草稿、未包含的部分）一律拒绝；树摘要与文件数、字节数一致；对象文件的 sha256 等于文件名。
    解到暂存目录之后再以本程序的类型全部读一遍：代际仓能像守护进程那样打开（每代的元数据、清单与对象，指针都指向存在的代际），审计归档的链完整，账本的链完整且没有撕裂尾，任务记录都读得了，
@@ -527,10 +530,13 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
    要挪开的现有目录都不能是挂载点（`rename` 会 EBUSY）；每个目标目录都要能从暂存目录 `rename` 进去再挪回来（用一个探测文件试，另一个文件系统或挂载点会 EXDEV）。任一不符即拒绝，不写记录，删掉暂存目录。
    然后 journal 转为“记录中”，追加导入记录 `state.imported`（每次导入只写一次：重跑时按导入 ID 在链尾找它），journal 转为“放置中”，再逐个 `rename` 到位：
    被替换的旧内容（包括旧的 `lisa/`）先移进暂存目录的 `old/`，导入完成之后才随暂存目录删掉；`VERSION` 取导出包的 `volume_schema`，最后一个到位。
-   某一步移动失败时逐步撤回（journal 转为“撤回中”）：已放好的移回暂存目录，旧内容从 `old/` 放回原处，目标卷回到导入之前，再追加一条 `state.imported`（`outcome: "rolled_back"`，
-   `imported_seq` 指向前一条），删掉暂存目录并报告失败。中途断电或出错时运行 `sudo andromeda state import --resume`（不读导出包）：“暂存中”的撤销，“记录中”的找到记录就接着放置、
-   找不到就撤销，“放置中”的接着完成，“撤回中”的接着撤回；journal 读不了时拒绝并保留暂存目录（ADR 0007：读不了的东西不删），由人查看后处理。
-   带导出包重跑时也先做这一步；若它完成了之前那次导入，这次的导出包不再导入（卷上已是那次导入的内容）。暂存目录存在期间守护进程拒绝启动（§3.5 `import_pending`）。
+   某一步移动失败时逐步撤回（journal 转为“撤回中”，并记下失败原因）：已放好的移回暂存目录，旧内容从 `old/` 放回原处，目标卷回到导入之前，再追加一条 `state.imported`，
+   `data` 为 `export_id`、`outcome: "rolled_back"`、`imported_seq`（指向前一条导入记录）与 `error`（那一步为什么失败），删掉暂存目录并报告失败。
+   中途断电或出错时运行 `sudo andromeda state import --resume`（不读导出包）：“暂存中”的撤销，“记录中”的找到记录就接着放置、找不到就撤销，“放置中”的接着完成，
+   “撤回中”的接着撤回并写那条撤回记录（每次导入只写一次：链尾已是这次导入的撤回记录时不再写）；journal 读不了时拒绝并保留暂存目录（ADR 0007：读不了的东西不删），由人查看后处理。
+   有中断的导入时，带导出包运行 `state import` 不查 `lisa/`（那时的 `lisa/` 可能已是导出包的），直接提示先 `--resume`；`rescue factory-reset` 也拒绝并给出同样的提示，免得清掉导入已放好的内容。
+   `--resume` 完成了之前那次导入时，这次的导出包不再导入（卷上已是那次导入的内容）。暂存目录存在期间守护进程拒绝启动（§3.5 `import_pending`）。
+   删除暂存目录时不进入挂载点（另一个文件系统的东西）：遇到就停下报错。
 4. 审计不并入现有链：放到 `kernel/audit/imported/<export_id>/`（与 T03 的 `quarantine/` 一样不参与链校验），可用 `andromeda audit verify --file` 单独校验；
    空卷上没有现有链时，导入记录 `state.imported` 就是新链的第一条；已有链时继续追加（§11 第 2 条）。
 5. 当前代际的元数据置 `tainted = true`（待复核）：这些能力是在另一台机器上批准的。

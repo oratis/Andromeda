@@ -424,7 +424,9 @@ fn a_lisa_in_use_is_refused_even_with_yes_and_changes_nothing() {
     let archive = exported(&source);
     let target = volume(true);
     fs::write(target.paths.lisa_home().join("devices.json"), "{}").unwrap();
-    sentinels(&target);
+    // The lock's pid only: a leftover staging would now be resumed first
+    // (#424 re-review), which `an_import_cut_short_is_resumed_first` tests.
+    fs::write(target.paths.kernel_lock(), "4242\n").unwrap();
     let out = target.state(&["import", archive.to_str().unwrap(), "--yes"], true);
     assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
     let stderr = text(&out.stderr);
@@ -434,7 +436,17 @@ fn a_lisa_in_use_is_refused_even_with_yes_and_changes_nothing() {
     );
     assert!(stderr.contains("factory-reset --level lisa"), "{stderr}");
     assert!(!stderr.contains("notes.md"), "{stderr}");
-    untouched(&target);
+    assert_eq!(
+        fs::read_to_string(target.paths.kernel_lock()).unwrap(),
+        "4242\n",
+        "the lock was taken"
+    );
+    let stagings: Vec<String> = fs::read_dir(target.paths.home())
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with(".import-"))
+        .collect();
+    assert!(stagings.is_empty(), "staged: {stagings:?}");
 }
 
 /// `state import --resume`: no archive is read; an import cut short is
@@ -470,4 +482,69 @@ fn resume_needs_no_archive() {
     // An archive and --resume together are a usage error.
     let out = target.state(&["import", "x.tar", "--resume"], true);
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+}
+
+/// #424 re-review: after an import cut short once it had moved the
+/// archive's lisa/ in, `state import <archive>` points to `--resume`, not
+/// to a lisa/ "in use" and the reset that would clear it; `--resume` then
+/// finishes the import.
+#[test]
+fn an_import_cut_short_is_resumed_first() {
+    use andromeda_state::import::{self, ImportOptions, Interrupt};
+    if skip_as_root() {
+        return;
+    }
+    let source = volume(true);
+    let archive = exported(&source);
+    let target = volume(true);
+    target.reset_lisa();
+    let me = andromeda_state::Id {
+        uid: rustix::process::getuid().as_raw(),
+        gid: rustix::process::getgid().as_raw(),
+    };
+    let accounts = andromeda_state::Accounts {
+        kernel: me,
+        harness: me,
+        tool: me,
+        workspace_gid: me.gid,
+    };
+    let options = ImportOptions {
+        without_audit: false,
+        invoker: 0,
+        sudo_user: None,
+        andromeda_version: "0.2.0".into(),
+        now: chrono::Utc::now(),
+    };
+    {
+        let (lock, _) = import::lock_volume(&target.paths, &accounts).unwrap();
+        import::check_target(&lock).unwrap();
+        let staged = import::stage(
+            &lock,
+            &accounts,
+            &mut fs::File::open(&archive).unwrap(),
+            &options,
+        )
+        .unwrap();
+        // generations, usage, tasks, lisa: four moves.
+        let stopped =
+            import::go_live_interrupted(&lock, &accounts, staged, &options, Interrupt::Stop(4));
+        assert!(stopped.is_err());
+    }
+    assert!(target.paths.lisa_home().join("memory/notes.md").exists());
+    let out = target.state(&["import", archive.to_str().unwrap(), "--yes"], true);
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("state import --resume"), "{stderr}");
+    assert!(!stderr.contains("in use"), "{stderr}");
+    let out = target.state(&["import", "--resume"], true);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        andromeda_runtime::volume::import_pending(&target.paths)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        fs::read_to_string(target.paths.lisa_home().join("memory/notes.md")).unwrap(),
+        "milk\n"
+    );
 }

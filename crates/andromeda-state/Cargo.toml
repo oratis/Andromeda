@@ -10,6 +10,9 @@ rust-version.workspace = true
 [dependencies]
 andromeda-core.workspace = true
 andromeda-harness.workspace = true
+# What andromedad's first start seeds into lisa/ (prepare_lisa_home's own
+# list), for the target check (#424).
+andromeda-lisa.workspace = true
 andromeda-pax.workspace = true
 andromeda-runtime.workspace = true
 chrono.workspace = true

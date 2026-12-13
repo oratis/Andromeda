@@ -161,6 +161,12 @@ pub enum LisaClass {
     Sessions,
     /// Push registrations, connector tokens, the fleet identity.
     OtherCredentials,
+    /// `warden/rules.json` no longer as andromedad's first start seeds it.
+    WardenRules,
+    /// A placeholder andromedad's first start writes (`mcp.json`,
+    /// `channels.json`, `heartbeat.json`) since changed, and no generation
+    /// tracks it.
+    Settings,
     /// Anything else no generation tracks.
     Other,
 }
@@ -176,6 +182,8 @@ impl LisaClass {
             Self::Memory => "memory",
             Self::Sessions => "sessions",
             Self::OtherCredentials => "other_credentials",
+            Self::WardenRules => "warden_rules",
+            Self::Settings => "settings",
             Self::Other => "other",
         }
     }

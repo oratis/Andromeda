@@ -494,3 +494,32 @@ fn a_live_directory_on_another_mount_is_refused_before_going_live() {
     let error = refused_before_going_live(&a, &target, &archive);
     assert!(error.to_string().contains("another filesystem"), "{error}");
 }
+
+/// #424 re-review: removing a staging directory never goes through a mount
+/// inside it. A staging that a rerun throws away holds a tmpfs here: the
+/// removal stops at it, and what is mounted there is untouched.
+#[test]
+fn a_mount_inside_a_staging_is_never_emptied() {
+    if !needs_root() {
+        return;
+    }
+    let Some(a) = accounts() else {
+        return;
+    };
+    let target = volume(&a, false);
+    let staging = target.paths.home().join(".import-5e0c");
+    dir(&staging, (a.kernel.uid, a.kernel.gid), 0o700);
+    let inside = staging.join("generations");
+    dir(&inside, (a.kernel.uid, a.kernel.gid), 0o700);
+    let Some(_mounted) = Mounted::tmpfs(&inside) else {
+        return;
+    };
+    fs::write(inside.join("theirs.txt"), "not ours\n").unwrap();
+    let lock = take(&target.paths);
+    let error = import::resume(&lock, &a).unwrap_err();
+    assert!(error.to_string().contains("mount point"), "{error}");
+    assert_eq!(
+        fs::read_to_string(inside.join("theirs.txt")).unwrap(),
+        "not ours\n"
+    );
+}

@@ -29,4 +29,6 @@ pub use plugin::{
     HookProfile, HookTiming, MaterializeReport, PluginError, PluginFile, PluginTemplates,
     SYSTEM_SKILLS, materialize, materialize_skills, render,
 };
-pub use prepare::{Owners, PrepareError, PrepareReport, prepare_lisa_home};
+pub use prepare::{
+    Owners, PrepareError, PrepareReport, SEED_DIRS, Seeded, prepare_lisa_home, seed_files,
+};

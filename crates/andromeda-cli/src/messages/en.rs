@@ -1487,6 +1487,9 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::RestoreOnline => "restore-backup works only with andromedad stopped (direct \
                                      mode): stop it, then run it again."
             .to_owned(),
+        RescueMsg::ResetImportPending { staging } => format!(
+            "an import was cut short ({staging}); a reset now could clear what it already put in place: run `sudo andromeda state import --resume` first"
+        ),
         RescueMsg::RestoreFailed { code, error } => format!(
             "The restore did not finish ({code}): {error}. A refused restore changes nothing; \
              one that stopped part way resumes when you run the same command again."
@@ -1810,6 +1813,8 @@ fn lisa_class(class: &str) -> &str {
         "memory" => "memory",
         "sessions" => "sessions",
         "other_credentials" => "other credentials",
+        "warden_rules" => "the Warden rules",
+        "settings" => "settings",
         "other" => "other files",
         other => other,
     }
@@ -1933,6 +1938,9 @@ fn state(message: &StateMsg) -> String {
         StateMsg::NothingToResume => "no import was cut short: nothing to resume".to_owned(),
         StateMsg::FinishedEarlier { staging } => format!(
             "an earlier import ({staging}) was finished and is now the volume's; this archive was not imported"
+        ),
+        StateMsg::ResumeFirst { staging } => format!(
+            "an import was cut short ({staging}): run `sudo andromeda state import --resume` first, which finishes or rolls it back"
         ),
     }
 }

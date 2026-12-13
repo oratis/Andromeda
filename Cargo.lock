@@ -276,6 +276,7 @@ version = "0.1.0"
 dependencies = [
  "andromeda-core",
  "andromeda-harness",
+ "andromeda-lisa",
  "andromeda-pax",
  "andromeda-runtime",
  "andromeda-state",

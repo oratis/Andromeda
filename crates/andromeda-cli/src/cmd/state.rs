@@ -484,10 +484,7 @@ fn import(
     if let Some(refused) = cannot_confirm(context.yes, from_stdin) {
         return Err(failed(output, exit::CONFLICT, refused));
     }
-    // So is a target whose lisa/ is in use (pairing, devices, the Warden
-    // store, accounts, memory): before the lock, nothing on the volume
-    // changes; `--yes` does not override it (the coordinator's ruling).
-    import::refuse_configured_lisa(paths).map_err(|e| explained(output, &e))?;
+    target_before_the_lock(output, paths)?;
     // Before the lock: a missing archive changes nothing on the volume.
     let mut input: Box<dyn Read> = if from_stdin {
         Box::new(std::io::stdin().lock())
@@ -582,6 +579,26 @@ fn import(
     let summary =
         import::go_live(&lock, accounts, staged, &options).map_err(|e| explained(output, &e))?;
     report_import(output, &say, &info, &summary, resumed_json.as_ref())
+}
+
+/// What is refused about the target before the lock, so that nothing on
+/// the volume changes: an import cut short first (its lisa/ may already
+/// be the archive's, which the next check would call in use, pointing to
+/// a reset that would clear it, #424 re-review: `--resume` finishes or
+/// rolls it back); then a lisa/ in use (pairing, devices, the Warden
+/// store, accounts, memory), which `--yes` does not override (the
+/// coordinator's ruling).
+fn target_before_the_lock(output: Output, paths: &Paths) -> Result<(), CliError> {
+    if let Ok(Some(staging)) = andromeda_runtime::volume::import_pending(paths) {
+        return Err(failed(
+            output,
+            exit::CONFLICT,
+            StateMsg::ResumeFirst {
+                staging: sanitize_line(&staging.display().to_string()),
+            },
+        ));
+    }
+    import::refuse_configured_lisa(paths).map_err(|e| explained(output, &e))
 }
 
 /// `state import --resume`: finish or roll back an import that was cut

@@ -1309,6 +1309,9 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::RestoreOnline => {
             "restore-backup 只在 andromedad 停止时（直接模式）可用：请先停掉它再运行。".to_owned()
         }
+        RescueMsg::ResetImportPending { staging } => format!(
+            "有一次导入中断了（{staging}）；现在重置可能清掉它已放好的内容：请先运行 `sudo andromeda state import --resume`"
+        ),
         RescueMsg::RestoreFailed { code, error } => format!(
             "还原没有完成（{code}）：{error}。被拒绝的还原什么都没改；做到一半停下的，再运行同一条命令即从停下处继续。"
         ),
@@ -1571,6 +1574,8 @@ fn lisa_class(class: &str) -> &str {
         "memory" => "记忆",
         "sessions" => "会话",
         "other_credentials" => "其他凭据",
+        "warden_rules" => "Warden 规则",
+        "settings" => "设置",
         "other" => "其他文件",
         other => other,
     }
@@ -1713,5 +1718,8 @@ fn state(message: &StateMsg) -> String {
         StateMsg::FinishedEarlier { staging } => {
             format!("之前的一次导入（{staging}）已完成，现在卷上就是它；这个导出包没有导入")
         }
+        StateMsg::ResumeFirst { staging } => format!(
+            "有一次导入中断了（{staging}）：请先运行 `sudo andromeda state import --resume`，它会完成或撤销那次导入"
+        ),
     }
 }

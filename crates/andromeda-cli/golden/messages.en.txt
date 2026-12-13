@@ -428,6 +428,7 @@
 [Rescue::Restored] Restored: schema 2 → 1 (1 steps undone; what they created is kept in kernel/migrations/undone/).
 [Rescue::RestoreNext] Start with an image that supports schema 1: a newer image migrates again.
 [Rescue::RestoreOnline] restore-backup works only with andromedad stopped (direct mode): stop it, then run it again.
+[Rescue::ResetImportPending] an import was cut short (/tmp/t/home/.import-5e0c); a reset now could clear what it already put in place: run `sudo andromeda state import --resume` first
 [Rescue::RestoreFailed] The restore did not finish (restore_refused): backup/1/sessions.json does not match its manifest. A refused restore changes nothing; one that stopped part way resumes when you run the same command again.
 [Rescue::PermsRefusedLeft] 2 entries were left as they are (listed above). Look at them and remove them by hand if they do not belong, then run fix-perms again: andromedad's startup step 3 refuses links and special files, and a file with other names is not the kernel's alone.
 [Rescue::SafeModeUnknown] andromedad's health answer does not say whether it is in safe mode, so nothing was changed: see `andromeda rescue status`, or stop andromedad and run `andromeda rescue clear-safe-mode` in direct mode.
@@ -502,7 +503,8 @@
 [State::AuditArchive] The archive's audit log is kept apart in kernel/audit/imported/5e0c
 [State::ReenterKeys] Keys to enter again: anthropic_api_key, openrouter_api_key (andromeda keys add)
 [State::NewSigningKey] andromedad makes a new signing key at its next start
-[State::LisaInUse] the target's lisa/ is in use (devices 1 · the Warden store 4 · memory 12); it must hold only what `sudo andromeda rescue factory-reset --level lisa` leaves (--yes does not override this)
+[State::LisaInUse] the target's lisa/ is in use (devices 1 · the Warden store 4 · the Warden rules 1 · memory 12 · settings 1); it must hold only what `sudo andromeda rescue factory-reset --level lisa` leaves (--yes does not override this)
 [State::UnknownGroup] [accounts] workspace_group names andromeda-ws, which is no group on this host
 [State::NothingToResume] no import was cut short: nothing to resume
 [State::FinishedEarlier] an earlier import (.import-5e0c) was finished and is now the volume's; this archive was not imported
+[State::ResumeFirst] an import was cut short (/tmp/t/home/.import-5e0c): run `sudo andromeda state import --resume` first, which finishes or rolls it back
