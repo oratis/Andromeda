@@ -643,7 +643,7 @@ LISA 不再执行该工具，复用 `src/agent.ts:588-594` 已有的 `cachedResu
 | 文件工具 | 不经执行器（§4.9） | 不变；可在 L2 第二阶段委托 |
 | LISA 的 `read-only` 沙箱模式 | 不传达：垫片忽略 bwrap 的挂载，`read-only` 会话的 `bash` 当作普通 `Shell` 调用经执行器运行（快照测试 `the_pinned_lisas_bwrap_argv_is_read` 锁住这一点），只读意图不到达执行器。部署固定 `workspace-write`，只有 LISA 自己选 `read-only` 的会话受影响 | 待定：要执行请求能带只读意图（T06） |
 | 钩子失败即拒绝 | SIGTERM、panic、不可达：是；SIGKILL/OOM：否 | 是 |
-| 导入的 `danger-full-access` 旧会话 | 钩子表面拒绝 `bash`；无钩子表面不能拦截，且 Warden 种子的 `bash` 规则不看 `sandboxed`，此后 Warden 也不询问（§4.10） | L1 edition 下不可用 |
+| 导入的 `danger-full-access` 旧会话 | 钩子表面拒绝 `bash`；无钩子表面不能拦截，只剩 Warden 的默认询问；`rules.json` 里放宽 `bash` 的规则不看 `sandboxed`，会连这道询问也去掉（§4.10） | L1 edition 下不可用 |
 | 任务引擎里的 `bash` | 拒绝（cwd 在 LISA_HOME） | L9 提供宿主指定的任务工作根 |
 | 子进程拿不到模型凭据与 `LISA_WEB_TOKEN` | 是，见 §4.8.4；例外是未垫片的原生 spawn 程序（镜像里不安装） | 是（L2 改 `childEnv()`） |
 
@@ -700,23 +700,25 @@ LISA 的 `childEnv()` 把 API key、base URL 与 `LISA_WEB_TOKEN` 传给每个�
 | 看不全污点来源的表面 | 会话创建时带污点（§4.7） | `unknown` |
 | 桌面级 Web 访问（T13 LD2） | 会话创建时带污点 | `channel`，reference `desktop-console` |
 
-Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则的 `trustedMcpServers` 里（`src/warden/classify.ts:871-889`）。不处理的话，任何一次 `andromeda_harness_describe` 都会经 `tainted.json` 污染会话。因此 LISA_HOME 首次初始化时，andromedad 预建 `warden/`（`andromeda:lisa 2770`）并写入种子 `warden/rules.json`（[`warden-rules.seed.json`](../../../integrations/lisa/warden-rules.seed.json)：`{"version":1,"categories":{},"tools":{"bash":"auto"},"targets":{},"trustedMcpServers":["andromeda"],"origins":{"tools":{"bash":["chat","task"]}}}`，0660；格式见 `src/warden/rules.ts:27-72`）。之后它归 LISA 所有、不跟踪（已有的 LISA_HOME 保留原来的文件）；`andromeda` 服务器里会带回外部内容的工具（`andromeda_exec` 等）由 gate 自己按上表打污点，不依赖 Warden。
+Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则的 `trustedMcpServers` 里（`src/warden/classify.ts:871-889`）。不处理的话，任何一次 `andromeda_harness_describe` 都会经 `tainted.json` 污染会话。因此 LISA_HOME 首次初始化时，andromedad 预建 `warden/`（`andromeda:lisa 2770`）并写入种子 `warden/rules.json`（[`warden-rules.seed.json`](../../../integrations/lisa/warden-rules.seed.json)：`{"version":1,"categories":{},"tools":{},"targets":{},"trustedMcpServers":["andromeda"]}`，0660；格式见 `src/warden/rules.ts:27-72`）。之后它归 LISA 所有、不跟踪（已有的 LISA_HOME 保留原来的文件）；`andromeda` 服务器里会带回外部内容的工具（`andromeda_exec` 等）由 gate 自己按上表打污点，不依赖 Warden。
 
-**种子按 02 §6.3 放宽什么、不放宽什么**（协调方 2026-12-13，按 LISA 016c44cf 的源码核对）：
-- `bash` 在 Warden 的对话列（`chat`、`cli`）与任务列（`task`、`routine`、`watcher`：任务、例行与观察者，heartbeat 的例行也在内，`types.ts:68-84` 的 `originColumn`）不经询问：它经执行垫片走 Andromeda 的执行器（§4.8，导入的 `danger-full-access` 会话除外，见下），与 §6.3 的 `exec` 一行一致。
-  没有对话策略时，Warden 的默认矩阵在有界模式下本来就放行对话里的 `bash`（工作区不宽，`classify.ts:919` 的 `confined` 成立，于是 `bash` 算 `sandboxed`）；种子把任务列的“预先批准才做”改成放行。
-  **Web 对话不受影响**：LISA 每轮都带对话权限（F8，缺省 `smart`），`chatApprovalReason` 对每个 exec 类调用都要逐次批准（`chat-permissions.ts:107-108`），在规则之前判定、规则压不掉，`full` 也一样。所以种子实际改变的是 CLI、任务与例行里的 `bash`；任务引擎里的 `bash` 仍被钩子拒绝（cwd 在 LISA_HOME，§4.4 的表）。
-  **残余风险**：放宽的规则只看来源列，不看 `sandboxed`（`policy.ts:317-323` 的 `ruleAppliesTo`）。导入的 `danger-full-access` 会话（F13）里 `bash` 绕过垫片、不受执行器约束；钩子表面拒绝它，但在无钩子表面（子代理）上，此前 Warden 的默认“询问”（不 `confined`）是最后一道，种子之后它以 `lisa` 身份不经询问运行（§4.4 的表同一行）。
+**种子不放宽任何调用**（协调方 2026-12-13 复议：先前提议的 `tools.bash: auto` 不采用；按 LISA 016c44cf 的源码核对）。各类调用照 Warden 自己的默认：
+- `bash`：没有对话策略时（CLI），对话列（`chat`、`cli`）里本来就放行：有界模式、工作区不宽，`classify.ts:919` 的 `confined` 成立，`bash` 算 `sandboxed`。
+  任务列（`task`、`routine`、`watcher`：任务、例行与观察者，heartbeat 的例行也在内，`types.ts:68-84` 的 `originColumn`）是“预先批准才做”，没有确认过的任务信封就询问（见下面的已知缺口）。
+  **Web 对话**：LISA 每轮都带对话权限（F8，缺省 `smart`），`chatApprovalReason` 对每个 exec 类调用都要逐次批准（`chat-permissions.ts:107-108`），在规则之前判定，`full` 也一样。
+  **残余风险**：导入的 `danger-full-access` 会话（F13）里 `bash` 绕过垫片、不受执行器约束；钩子表面拒绝它，无钩子表面（子代理）上只剩 Warden 的默认询问（不 `confined`），那不是 Andromeda 的控制点。
+  而且放宽的规则只看来源列、不看 `sandboxed`（`policy.ts:317-323` 的 `ruleAppliesTo`）：`rules.json` 归 LISA、不跟踪，日后谁在其中加上 `tools.bash: auto`，这道询问也没了（§4.4 的表同一行）。
 - **工作区内的写入不用种子**：`write`、`edit`、`apply_patch` 的路径都在工作区内时 Warden 也算 `sandboxed`（`classify.ts:1182`），未带污点的对话里本来就自动放行（`policy.ts:158-163`，F02 第 ① 行）。
 - **不放宽 `write`、`delete` 类别**：Warden 的规则不能按路径限定（`targets` 是精确的收件人、主机或路径，`rules.ts:47-49`），类别规则会同样放行工作区外 `lisa` 能写的地方（LISA_HOME 的自由部分、`/tmp`）。LISA 自己的文件工具在它的进程里运行，不经执行器、不受 Landlock 写根约束（§4.9），只有 LISA 自己的沙箱与 DAC，所以无范围的放宽会比 §6.3 的“工作区内”宽。
 - 不碰：`send`、`publish`（每次确认）、`purchase`、`credential`（Warden 锁定，交还给人）、污点（`floorFor`、`isTaintedEgress`）、远程来源与 Warden 自己的不变量。
-- **已知缺口**：工作区内的删除仍会询问（`delete` 没有沙箱捷径，Warden 不能只放行工作区内的，§6.3 的 `delete` 一行要上游支持按路径限定的规则，底稿见 [addenda.md](../../../integrations/lisa/upstream/addenda.md) 的 L11，未发布）；任务里工作区内的写入是“预先批准才做”，要有确认过的任务信封。
+- **已知缺口**：工作区内的删除仍会询问（`delete` 没有沙箱捷径，Warden 不能只放行工作区内的，§6.3 的 `delete` 一行要上游支持按路径限定的规则，底稿见 [addenda.md](../../../integrations/lisa/upstream/addenda.md) 的 L11，未发布）；
+  任务列里的 `bash` 与工作区内的写入都是“预先批准才做”，要有确认过的任务信封，否则询问。
 - **MCP**：`trustedMcpServers` 只决定结果是否污染（`classify.ts:871`），不放行调用：MCP 调用对 Warden 总是外发，名字里没有读词的（`andromeda_exec`、`andromeda_posture`……）算 `write`，没有对话策略时也询问；Web 对话里每个 MCP 工具都逐次批准（F8）。
   信任按服务器名认：LISA 取 `mcp__` 之后第一个 `__` 之前的部分（`classify.ts:849-851`），所以名为 `andromeda__x` 或 `andromeda_` 的 stdio 服务器（工具名 `mcp__andromeda__x__…`、`mcp__andromeda___…`）也被当作 `andromeda`，结果不污染。
   `mcp.json` 受保护，只有经批准的变更能加服务器；T11-15 的校验应拒绝以 `andromeda_` 开头或含 `andromeda__` 的服务器名（待做）。
 - **核对**：升级检查（§6）用 LISA 自己的 `buildActionRequest` 与 `evaluate` 按种子评估 [`warden-seed-cases.json`](../../../integrations/lisa/conformance/upgrade/warden-seed-cases.json) 的调用，判定与“结果是否污染”都必须一致；LISA 改了 `confined`、来源列、对话保护或判定矩阵就会失败。
   上下文：没有授权、受保护路径与任务状态路径；带 `chat` 的用例加上 Web 对话的权限策略（`ctx.chat`），不带的是没有对话策略的上下文（CLI、任务、例行）。
-  用例：工作区内写入放行（Web 对话 `smart` 也放行，`ask` 询问）、工作区外写入与删除询问、对话列（`chat`、`cli`）与任务列（`task`、`routine`）的 `bash` 放行、Web 对话的 `bash` 询问（`smart`、`full`）、带污点或远程来源询问、
+  用例：工作区内写入放行（Web 对话 `smart` 也放行，`ask` 询问）、工作区外写入与删除询问、对话列（`chat`、`cli`）的 `bash` 放行、任务列（`task`、`routine`）的 `bash` 询问、Web 对话的 `bash` 询问（`smart`、`full`）、带污点或远程来源询问、
   `andromeda` 与别的服务器的 MCP 调用（询问；前者不污染、后者污染）、名为 `andromeda__x` 的服务器被当作 `andromeda`。种子本身由 `prepare.rs` 的测试逐键锁定。
 
 现状（T11-8，[`gate/taint.rs`](../../../crates/andromeda-cli/src/gate/taint.rs)）：Warden 导入只在 `ANDROMEDA_LISA_SURFACE=web` 时做；`tainted.json` 不存在视为无污点，

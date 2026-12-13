@@ -72,7 +72,7 @@
       },
       "origin": "task",
       "tainted": false,
-      "verdict": "allow"
+      "verdict": "ask"
     },
     "bash_chat_tainted": {
       "tool": "bash",
@@ -118,7 +118,7 @@
       },
       "origin": "routine",
       "tainted": false,
-      "verdict": "allow"
+      "verdict": "ask"
     },
     "bash_cli": {
       "tool": "bash",
