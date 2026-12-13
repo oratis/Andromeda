@@ -15,7 +15,10 @@
 //! - **brokers**: neither the gateway nor the privileged executor counts as
 //!   running yet.
 //!
-//! [`BootContext::replace`] swaps the snapshot whole.
+//! [`BootContext::replace`] swaps the snapshot whole, except the rules and
+//! the generation: those are [`BootContext::set_generation`]'s (a reload
+//! after an activation, T04-11), so a snapshot built from an earlier read
+//! (the posture's) cannot put back rules a reload replaced meanwhile.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -107,9 +110,29 @@ impl BootContext {
         })
     }
 
-    /// A new snapshot (a generation activated, the posture changed).
+    /// A new snapshot (the posture changed). Its rules and generation are
+    /// not taken: those in force stay ([`BootContext::set_generation`]).
     pub fn replace(&self, snapshot: ContextSnapshot) {
-        *self.base.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(snapshot);
+        let mut base = self.base.write().unwrap_or_else(PoisonError::into_inner);
+        *base = Arc::new(ContextSnapshot {
+            rules: Arc::clone(&base.rules),
+            generation: base.generation,
+            ..snapshot
+        });
+    }
+
+    /// A generation activated (T04-11, T08 §4.8 step 8): its number, and
+    /// its rules when they were reloaded. New sessions and every later
+    /// authorization decide with them; envelopes already issued are judged
+    /// by them at their next authorization.
+    pub fn set_generation(&self, generation: GenerationId, rules: Option<Arc<RuleSet>>) {
+        let mut base = self.base.write().unwrap_or_else(PoisonError::into_inner);
+        let mut next = (**base).clone();
+        next.generation = generation;
+        if let Some(rules) = rules {
+            next.rules = rules;
+        }
+        *base = Arc::new(next);
     }
 }
 
