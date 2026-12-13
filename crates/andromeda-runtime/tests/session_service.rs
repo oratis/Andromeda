@@ -7257,25 +7257,17 @@ async fn the_cold_path_reads_closed_sessions() {
     k.stop().await;
 }
 
-/// #367 review, as it stands with the filter (T03-17 step 2): a log
-/// rewritten without an old call's record (the record names another call
-/// and the chain is recomputed after it, so it verifies and still ends
-/// where the session is) cannot be told from a filter false positive, and
-/// no reader can find a recomputed chain (§4.3.3). The call is unknown:
-/// refused (`CallNotFound`), never decided or run as one the log has.
-#[tokio::test]
-async fn an_old_call_missing_from_a_rewritten_log_is_unknown() {
-    let vol = Volume::new();
-    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
-    let (id, old, _) = past_the_window(&k).await;
-    let log = k.dirs.open_dir(id).join("events.jsonl");
-    let text = fs_read(&log);
+/// `log` with the record of `call` made to name another call and the
+/// chain recomputed after it: it verifies from genesis and still ends at
+/// the same seq.
+fn rewrite_without(log: &std::path::Path, call: CallId) {
+    let text = fs_read(log);
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let at = lines
         .iter()
-        .position(|l| l.contains(r#""type":"call""#) && l.contains(&old.call.to_string()))
+        .position(|l| l.contains(r#""type":"call""#) && l.contains(&call.to_string()))
         .unwrap();
-    lines[at] = lines[at].replace(&old.call.to_string(), &CallId::new().to_string());
+    lines[at] = lines[at].replace(&call.to_string(), &CallId::new().to_string());
     for i in at + 1..lines.len() {
         let mut v: serde_json::Value = serde_json::from_str(&lines[i]).unwrap();
         v["prev"] = json!(andromeda_core::audit::previous_line_hash(
@@ -7283,21 +7275,55 @@ async fn an_old_call_missing_from_a_rewritten_log_is_unknown() {
         ));
         lines[i] = v.to_string();
     }
-    std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+    std::fs::write(log, lines.join("\n") + "\n").unwrap();
+}
+
+/// #367 and #398 reviews, with the call index (T03-20): a log rewritten
+/// without an old call's record (the record names another call and the
+/// chain is recomputed after it, so it verifies and still ends where the
+/// session is). The running kernel holds the log's anchors (T03 §4.4.6),
+/// so the cold path catches the rewrite: the session is set aside and the
+/// call is never decided or run. Rewritten while the kernel is down, no
+/// reader can find a recomputed chain (§4.3.3): after the restart the call
+/// is unknown (`CallNotFound`), as a filter false positive would be, never
+/// decided or run as one the log has.
+#[tokio::test]
+async fn an_old_call_missing_from_a_rewritten_log_is_never_decided() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (running, old, _) = past_the_window(&k).await;
+    let (stopped, old_stopped, _) = past_the_window(&k).await;
+    let stopped_log = k.dirs.open_dir(stopped).join("events.jsonl");
+    rewrite_without(&k.dirs.open_dir(running).join("events.jsonl"), old.call);
     let ack = k
         .svc
         .record_outcome(
             Principal::Harness,
-            id,
+            running,
             report(old.call, OutcomeStatus::Succeeded),
             now(),
         )
         .await;
+    assert!(matches!(ack, Err(SessionError::NotFound(_))), "{ack:?}");
+    assert!(k.dirs.is_corrupt(running));
+    k.stop().await;
+
+    rewrite_without(&stopped_log, old_stopped.call);
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let ack = k
+        .svc
+        .record_outcome(
+            Principal::Harness,
+            stopped,
+            report(old_stopped.call, OutcomeStatus::Succeeded),
+            now(),
+        )
+        .await;
     assert!(
-        matches!(ack, Err(SessionError::CallNotFound(c)) if c == old.call),
+        matches!(ack, Err(SessionError::CallNotFound(c)) if c == old_stopped.call),
         "{ack:?}"
     );
-    assert!(!k.dirs.is_corrupt(id));
+    assert!(!k.dirs.is_corrupt(stopped));
     k.stop().await;
 }
 
