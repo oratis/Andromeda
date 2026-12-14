@@ -171,7 +171,7 @@
 [Gen::Verified] 失败
 [Gen::Verified] 未验证
 [Gen::Marks] 待复核、已固定、良好
-[Gen::Marks] 
+[Gen::Marks] -
 [Gen::Marks] 待复核：?、良好
 [Gen::NoGenerations] andromedad 没有列出任何代际
 [Gen::Unreadable] 无法读取 andromedad 的应答：其中没有 `files` 列表

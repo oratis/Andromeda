@@ -171,7 +171,7 @@
 [Gen::Verified] failed
 [Gen::Verified] not verified
 [Gen::Marks] pending review, pinned, good
-[Gen::Marks] 
+[Gen::Marks] -
 [Gen::Marks] pending review: ?, good
 [Gen::NoGenerations] andromedad lists no generations
 [Gen::Unreadable] cannot read andromedad's answer: it has no `files` list

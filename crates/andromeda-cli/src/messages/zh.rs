@@ -1349,6 +1349,11 @@ fn generation(message: &GenMsg) -> String {
             if *good {
                 marks.push("良好");
             }
+            // No mark is "-", as for other empty cells: a message never
+            // renders empty (`no_message_renders_empty`).
+            if marks.is_empty() {
+                return "-".to_owned();
+            }
             marks.join("、")
         }
         GenMsg::NoGenerations => "andromedad 没有列出任何代际".to_owned(),
