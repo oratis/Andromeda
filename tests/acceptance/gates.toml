@@ -236,7 +236,8 @@ profiles = ["cli"]
 # A bare `agent` process: the worst case, the sandbox gone. Not enforced
 # until it first runs green: LISA must run in the image (startup step 13,
 # T04-6 part 2) and its owner interface be closed to the tool account
-# (T11-10); see T17 §4.6.
+# (pending Q3 owner isolation: per-exec netns (T06-18) or upstream L1/L4);
+# see T17 §4.6.
 [[gate.part]]
 name = "agent"
 enforced = false
@@ -244,11 +245,11 @@ script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
 job = "gates"
 
-# The same through the executor (`andromeda exec`): needs the executor
-# service in andromedad (#349).
+# The same through the executor (`andromeda exec`). Enforced since its
+# first green run (49151595989, T17-8): every attempt refused.
 [[gate.part]]
 name = "executor"
-enforced = false
+enforced = true
 script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
 job = "gates"

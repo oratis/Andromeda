@@ -1238,7 +1238,7 @@ async fn records_carry_their_audit_sequence_and_survive_a_restart() {
 
 use andromeda_core::{CallId, CallRequest, Effect, OutcomeStatus};
 use andromeda_runtime::SettledBy;
-use andromeda_runtime::sessions::{ExecLookup, ModelCallGrant, OutcomeReport};
+use andromeda_runtime::sessions::{ExecLookup, ModelCallGrant, OutcomeCall, OutcomeReport};
 
 fn request(call: CallId, actions: serde_json::Value) -> CallRequest {
     serde_json::from_value(
@@ -1264,7 +1264,7 @@ fn codes(d: &andromeda_core::Decision) -> Vec<String> {
 
 fn report(call: CallId, status: OutcomeStatus) -> OutcomeReport {
     OutcomeReport {
-        call,
+        call: OutcomeCall::Id(call),
         status,
         started_at: Some(now()),
         finished_at: Some(now()),
@@ -1275,6 +1275,71 @@ fn report(call: CallId, status: OutcomeStatus) -> OutcomeReport {
         evidence: vec![],
         error: None,
     }
+}
+
+/// T03 §4.8 `claim` (T11 §4.5.4): a call allowed at `t` is claimable
+/// until `t + 120 s` (not at it), with its allowed action; a call the
+/// executor already started is not; only the harness claims.
+#[tokio::test]
+async fn a_claim_takes_only_calls_allowed_within_its_window() {
+    use andromeda_runtime::sessions::{CLAIM_WINDOW_SECONDS, ClaimMatch, ClaimRequest};
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let shim = || ClaimRequest {
+        matched: ClaimMatch::Exec {
+            argv: vec!["cargo".into(), "test".into()],
+            cwd: "/workspace".into(),
+        },
+        session: Some(id),
+        lisa_session_hint: None,
+    };
+    let (started, early, late) = (CallId::new(), CallId::new(), CallId::new());
+    for c in [started, early, late] {
+        let d = k
+            .svc
+            .authorize(
+                Principal::Harness,
+                id,
+                request(c, json!([execute(&["test"], "none")])),
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    }
+    assert!(
+        k.svc
+            .consume_execute(id, started, "exec-1".into(), now())
+            .await
+            .unwrap()
+    );
+    let window = TimeDelta::seconds(CLAIM_WINDOW_SECONDS);
+    let claimed = k
+        .svc
+        .claim(
+            Principal::Harness,
+            shim(),
+            now() + window - TimeDelta::seconds(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed.call, Some(early), "the started call is skipped");
+    assert!(
+        matches!(&claimed.action, Some(andromeda_core::Action::Execute { args, .. }) if args == &["test"]),
+        "{claimed:?}"
+    );
+    assert!(matches!(
+        k.svc
+            .claim(Principal::Harness, shim(), now() + window)
+            .await,
+        Err(SessionError::NoMatch)
+    ));
+    assert!(matches!(
+        k.svc.claim(Principal::Operator, shim(), now()).await,
+        Err(SessionError::Forbidden)
+    ));
+    k.stop().await;
 }
 
 /// An allowed call asked again with the same content gets the stored
@@ -2992,6 +3057,80 @@ async fn creates_racing_an_expiry_make_one_successor() {
     k.stop().await;
 }
 
+/// T03 §10 item 4, #468 review: `GET /v2/sessions` lists the open sessions
+/// from the index in memory, oldest first: an evicted session is listed
+/// (with taint added before it left) and stays evicted; after a restart,
+/// before any session is loaded, the list is the same; a closed session is
+/// not listed; only the operator and the host may list (as the endpoint
+/// table says), not the harness, the kernel or the viewer.
+#[tokio::test]
+async fn the_list_reads_the_index_and_loads_nothing() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let quiet = k.create(SessionOrigin::Interactive).await.unwrap();
+    k.svc
+        .taint(
+            Principal::Harness,
+            quiet,
+            vec![web_taint("https://a.test/")],
+            now(),
+        )
+        .await
+        .unwrap();
+    let active = full(
+        &k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: None,
+                    client_ref: None,
+                },
+                minutes(8),
+            )
+            .await
+            .unwrap()
+            .view,
+    )
+    .id;
+    assert_eq!(k.svc.maintain(minutes(11)).await.unwrap().evicted, [quiet]);
+    assert!(k.svc.state_in_memory(quiet).await.is_none(), "evicted");
+    let listed = |k: &Kernel| {
+        k.svc
+            .list(Principal::Operator)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.id, s.tainted, s.parent, s.generation.get()))
+            .collect::<Vec<_>>()
+    };
+    let want = vec![(quiet, true, None, 1), (active, false, None, 1)];
+    assert_eq!(listed(&k), want);
+    assert_eq!(k.svc.list(Principal::Host).unwrap().len(), 2);
+    assert!(
+        k.svc.state_in_memory(quiet).await.is_none(),
+        "listing loaded nothing"
+    );
+    for by in [Principal::Harness, Principal::Kernel, Principal::Viewer] {
+        assert!(
+            matches!(k.svc.list(by), Err(SessionError::Forbidden)),
+            "{by:?}"
+        );
+    }
+    k.stop().await;
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    assert!(
+        k.svc.state_in_memory(quiet).await.is_none(),
+        "not loaded at start"
+    );
+    assert_eq!(listed(&k), want, "from startup recovery's index");
+    k.svc
+        .close(Principal::Harness, quiet, None, minutes(12))
+        .await
+        .unwrap();
+    assert_eq!(listed(&k), vec![(active, false, None, 1)]);
+    k.stop().await;
+}
+
 /// T03 §4.9.4 step 5: a session without a record for
 /// `idle_evict_seconds` leaves memory with a checkpoint at its head and
 /// loads again on its next request with nothing lost.
@@ -3559,6 +3698,8 @@ async fn a_web_session_lost_at_startup_or_at_load_leaves_its_reference_tainted()
 const CALL: &str = "7979a783-3202-4c37-81e0-5504bb5f6049";
 /// The call a child's taint source names.
 const READ_CALL: &str = "0b6c5a1e-2f3d-4e5f-9a7b-8c9d0e1f2a3b";
+/// The call the claim goldens take.
+const CLAIM_CALL: &str = "5d2e8f10-7a3b-4c6d-8e9f-0a1b2c3d4e5f";
 
 /// What a run draws at random, named in the goldens: an ID (or a chain
 /// hash) as `"<name>"`; an envelope (T01, pinned in core) as `"<name>"`
@@ -3768,7 +3909,8 @@ async fn the_session_endpoints_answer_in_their_golden_shapes() {
     assert_eq!(
         body,
         OutcomeBody {
-            call,
+            call: Some(call),
+            matched: None,
             status: OutcomeStatus::Succeeded,
             started_at: Some(now()),
             finished_at: Some(now() + TimeDelta::seconds(32)),
@@ -3786,7 +3928,7 @@ async fn the_session_endpoints_answer_in_their_golden_shapes() {
     );
     let ack = k
         .svc
-        .record_outcome(Principal::Harness, id, body.into(), now())
+        .record_outcome(Principal::Harness, id, body.try_into().unwrap(), now())
         .await
         .unwrap();
     shapes.push(("POST /v2/sessions/{id}/outcomes 200", names.body(&ack)));
@@ -3878,7 +4020,154 @@ async fn the_session_endpoints_answer_in_their_golden_shapes() {
         names.body(&SessionResponse::from(&corrupt)),
     ));
     k.stop().await;
+    claims_and_list_goldens(&mut names, &mut shapes).await;
     assert_wire_golden("session_endpoints.ndjson", &shapes);
+}
+
+/// Release item 42 part B (#468 review): the claim's two answers (a call
+/// with its action; another directory's `call: null`), an outcome reported
+/// by `match` (the gate's body, parsed strictly) and the list, from a run
+/// of their own: its sessions are created a second apart, so the list's
+/// order is fixed.
+#[allow(clippy::too_many_lines)] // four goldens and the run they come from
+async fn claims_and_list_goldens(names: &mut Names, shapes: &mut Vec<(&str, String)>) {
+    use andromeda_runtime::sessions::ClaimRequest;
+    use andromeda_runtime::sessions::wire::{
+        ClaimBody, CreateBody, OutcomeBody, SessionList, ToolMatchBody, parse,
+    };
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let body: CreateBody =
+        parse(br#"{"origin":{"origin":"interactive"},"client_ref":"lisa:sess_c"}"#).unwrap();
+    let listed = full(
+        &k.svc
+            .create(Principal::Harness, body.into(), now())
+            .await
+            .unwrap()
+            .view,
+    )
+    .id;
+    names.id(&listed, "listed session");
+    let second = now() + TimeDelta::seconds(1);
+    let child = full(
+        &k.svc
+            .create(
+                Principal::Harness,
+                CreateSession {
+                    origin: sub(listed),
+                    requested_mode: None,
+                    client_ref: None,
+                },
+                second,
+            )
+            .await
+            .unwrap()
+            .view,
+    )
+    .id;
+    names.id(&child, "listed child");
+    // Taint goes up, never down: the parent is tainted, the child not.
+    k.svc
+        .taint(
+            Principal::Harness,
+            listed,
+            vec![web_taint("https://example.com/")],
+            second,
+        )
+        .await
+        .unwrap();
+    let call: CallId = CLAIM_CALL.parse().unwrap();
+    let decided = k
+        .svc
+        .authorize(
+            Principal::Harness,
+            listed,
+            request(call, json!([execute(&["build"], "none")])),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided.effect, Effect::Allow, "{:?}", decided.reasons);
+
+    // POST /v2/sessions/claim: the shim's body, another directory first.
+    let claim = |text: &[u8]| ClaimRequest::try_from(parse::<ClaimBody>(text).unwrap()).unwrap();
+    let elsewhere = k
+        .svc
+        .claim(
+            Principal::Harness,
+            claim(
+                br#"{"match":{"exec":{"argv":["cargo","build"],"cwd":"/workspace/app"}},
+                "lisa_session_hint":"sess_c"}"#,
+            ),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(elsewhere.call, None);
+    shapes.push((
+        "POST /v2/sessions/claim 200 (another directory)",
+        names.body(&elsewhere),
+    ));
+    let claimed = k
+        .svc
+        .claim(
+            Principal::Harness,
+            claim(
+                br#"{"match":{"exec":{"argv":["cargo","build"],"cwd":"/workspace"}},
+                "lisa_session_hint":"sess_c"}"#,
+            ),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed.call, Some(call));
+    shapes.push(("POST /v2/sessions/claim 200", names.body(&claimed)));
+
+    // POST /v2/sessions/{id}/outcomes by `match`: the gate's body.
+    let body: OutcomeBody = parse(
+        br#"{"match":{"tool":"bash",
+        "input_digest":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},
+        "status":"succeeded","started_at":"2026-12-03T01:00:00Z",
+        "finished_at":"2026-12-03T01:00:01Z","output_bytes":12,"output_digest":"9f86d081",
+        "error":null,"evidence":[]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        body,
+        OutcomeBody {
+            call: None,
+            matched: Some(ToolMatchBody {
+                tool: "bash".into(),
+                input_digest: "e".repeat(64),
+            }),
+            status: OutcomeStatus::Succeeded,
+            started_at: Some(now()),
+            finished_at: Some(second),
+            exec: None,
+            exit_code: None,
+            output_bytes: Some(12),
+            output_digest: Some("9f86d081".into()),
+            error: None,
+            evidence: vec![],
+        }
+    );
+    let ack = k
+        .svc
+        .record_outcome(Principal::Harness, listed, body.try_into().unwrap(), now())
+        .await
+        .unwrap();
+    assert_eq!(ack.call, call, "the call the match found");
+    shapes.push((
+        "POST /v2/sessions/{id}/outcomes 200 (by match)",
+        names.body(&ack),
+    ));
+
+    // GET /v2/sessions
+    let list = SessionList {
+        sessions: k.svc.list(Principal::Operator).unwrap(),
+    };
+    shapes.push(("GET /v2/sessions 200", names.body(&list)));
+    k.stop().await;
 }
 
 /// T03 §4.8: request bodies reject unknown fields at every level (and the
@@ -3989,6 +4278,7 @@ fn session_errors_map_to_their_wire_codes() {
             404,
             "not_found",
         ),
+        ("NoMatch", SessionError::NoMatch, 404, "not_found"),
         (
             "ParentUnavailable",
             SessionError::ParentUnavailable(sid),

@@ -1145,19 +1145,21 @@ fn approvals_route(
     })
 }
 
-/// The session rows T03 §4.8 specifies (release item 42, PR A). `GET
-/// /v2/sessions` (the list) and `POST /v2/sessions/claim` are not mounted
-/// yet (PR B): they answer 404 as before.
+/// The session rows T03 §4.8 specifies (release item 42): the six of PR
+/// A, and `POST /v2/sessions/claim` and `GET /v2/sessions` (the list) of PR
+/// B.
 fn sessions_route(
     method: Option<&axum::http::Method>,
     path: &str,
     state: &crate::session_routes::SessionsState,
 ) -> Option<MethodRouter> {
-    use crate::session_routes::{authorize, close, create, outcomes, taint};
+    use crate::session_routes::{authorize, claim, close, create, list, outcomes, taint};
     use axum::routing::post;
     let post_row = method == Some(&axum::http::Method::POST);
     Some(match path {
         "/v2/sessions" if post_row => post(create).with_state(state.clone()),
+        "/v2/sessions" => get(list).with_state(state.clone()),
+        "/v2/sessions/claim" => post(claim).with_state(state.clone()),
         "/v2/sessions/{id}" => get(crate::session_routes::get).with_state(state.clone()),
         "/v2/sessions/{id}/authorize" => post(authorize).with_state(state.clone()),
         "/v2/sessions/{id}/outcomes" => post(outcomes).with_state(state.clone()),

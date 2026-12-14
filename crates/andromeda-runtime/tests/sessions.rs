@@ -645,6 +645,14 @@ fn children_are_grouped_by_parent() {
         active_at: now(),
         calls: None,
         rewritten: andromeda_runtime::sessions::callindex::Rewritten::default(),
+        summary: andromeda_runtime::sessions::SessionSummary {
+            origin: andromeda_core::SessionOrigin::Subagent { parent },
+            created_at: now(),
+            mode: andromeda_core::PermissionMode::Auto,
+            tainted: false,
+            generation: andromeda_core::GenerationId::new(1).unwrap(),
+            closed: false,
+        },
     }];
     assert_eq!(
         children_of(&index)[&parent],
