@@ -1175,7 +1175,8 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 - **`audit-verify`**：两种模式都以内核账户直接读 `kernel/audit/`（T03 `verify_all`，只读，守护进程在写时也安全）；完整 → 退出 0，不完整 → 退出 8。
   - **`--sessions`**（发布项 21，T03 §4.3.5、T03-19）：链之后再以内核账户读 `kernel/keys/signing.key` 推出内核的验证密钥（`kernel_keyring`，只返回公钥），用 `verify_session_logs` 从创世起校验每个打开与关闭的会话日志（链、折叠、每个信封与授权的签名），同样只读。
     人读输出先给链的那一行（完整时），再给“会话日志：N 个会话、R 条记录”与损坏的个数，每个损坏的会话一行：会话 ID、稳定码（`chain_break`、`seq_gap`、`invalid_record`、`unreadable_line`、`fold_error`、`missing_log`、`set_aside`、`unreadable`、`signature_invalid`）与它的说明；
-    之后是只供参考、不算发现的几行：以不完整记录结尾的日志（正在写入，或启动恢复会截掉的残尾）、缺少的调用索引文件个数（下次读取时重建）、与日志不符的调用索引文件（会话、块、应有与实有的 ID 个数；日志仍然完好，下次读取时重建）。
+    之后是只供参考、不算发现的几行：以不完整记录结尾的日志（正在写入，或启动恢复会截掉的残尾）、缺少的调用索引文件个数（调用索引出现之前就关闭的会话不计）、与日志不符的调用索引文件（会话、块、应有与实有的 ID 个数，数不出时为 `null`；日志仍然完好）。
+    两者都只说明情况：打开的会话在下次启动或查找回退到整条扫描时重写这些文件，已关闭的会话从不重写，不对应任何块的多余文件也从不删除（T03 §4.3.5，#457 审查）。
     `--json` 在原有的链字段（链不完整时为 `{"intact": false, "error": …}`）之外加 `sessions`：T03 的 `SessionsVerifyReport` 原样（`sessions`、`records`、`intact`、`broken[]`、`torn_tails[]`、`sidecars_missing`、`index_mismatches[]`）；读不了内核密钥或列不出会话目录时 `sessions` 为 `{"intact": false, "error": …}`，链字段照样给出。
     链先报告、先判定，与会话日志的结果无关：链不完整 → 退出 8，报链的错误，读不了内核密钥或列不出会话目录时把它作为原因（`caused by:`、`--json` 的 `causes`）附上（#457 审查）；
     链完整时：读不了内核密钥或列不出会话目录 → 退出 1，不把任何日志当作已校验；有会话日志不完整 → 退出 8。

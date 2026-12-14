@@ -659,9 +659,9 @@
 [Rescue::SessionBroken]   会话 7979a783-3202-4c37-81e0-5504bb5f0001：chain_break（有记录的 prev 不是前一条的哈希）
 [Rescue::SessionBroken]   会话 7979a783-3202-4c37-81e0-5504bb5f0002：signature_invalid（有信封或授权不带本内核的签名）
 [Rescue::SessionsTorn] 1 个日志以不完整的记录结尾（正在写入，或启动恢复会截掉的残尾；不算损坏，也不校验）：7979a783-3202-4c37-81e0-5504bb5f0003
-[Rescue::SidecarsMissing] 缺少 3 个调用索引文件（下次读取时重建）。
-[Rescue::IndexMismatch] 会话 7979a783-3202-4c37-81e0-5504bb5f0004 第 2 块的调用索引与日志不符（应有 4096 个 ID，实有 4090 个）；仅供参考：日志完好，andromedad 下次读取时重建索引文件。
-[Rescue::IndexMismatch] 会话 7979a783-3202-4c37-81e0-5504bb5f0004 第 3 块的调用索引与日志不符（应有 120 个 ID，文件不是整数个 ID 或读不了）；仅供参考：日志完好，andromedad 下次读取时重建索引文件。
+[Rescue::SidecarsMissing] 缺少 3 个调用索引文件（仅供参考）：打开的会话在下次启动或查找回退到整条扫描时重写；已关闭的会话不会重写。调用索引出现之前就关闭的会话从来没有这些文件，不计在内。
+[Rescue::IndexMismatch] 会话 7979a783-3202-4c37-81e0-5504bb5f0004 第 2 块的调用索引与日志不符（应有 4096 个 ID，实有 4090 个）。仅供参考：日志完好。打开的会话在下次启动或查找回退到整条扫描时重写这个文件；已关闭的会话从不重写，不对应任何块的文件也从不删除。
+[Rescue::IndexMismatch] 会话 7979a783-3202-4c37-81e0-5504bb5f0004 第 3 块的调用索引与日志不符（应有 120 个 ID，文件不是整数个 ID 或读不了）。仅供参考：日志完好。打开的会话在下次启动或查找回退到整条扫描时重写这个文件；已关闭的会话从不重写，不对应任何块的文件也从不删除。
 [Rescue::SessionsKeyUnreadable] 读不了内核的验证密钥（kernel/keys/signing.key）：not a regular file。没有校验任何会话日志。
 [Rescue::SessionsUnreadable] 列不出会话日志：permission denied。没有校验任何会话日志。
 [Rescue::SessionsNotIntact] 14 个会话日志中有 2 个校验不通过。什么都没有改动。

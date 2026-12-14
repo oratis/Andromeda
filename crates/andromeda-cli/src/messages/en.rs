@@ -1950,9 +1950,12 @@ fn rescue(message: &RescueMsg) -> String {
             sessions.len(),
             sessions.join(", ")
         ),
-        RescueMsg::SidecarsMissing { count } => {
-            format!("{count} call-index file(s) missing (rebuilt on the next read).")
-        }
+        RescueMsg::SidecarsMissing { count } => format!(
+            "{count} call-index file(s) missing (informational): an open session's are \
+             rewritten at its next start or when a lookup falls back to a full scan; a closed \
+             session's are not. Sessions closed before the call index never had them and are \
+             not counted."
+        ),
         RescueMsg::IndexMismatch {
             session,
             block,
@@ -1965,8 +1968,10 @@ fn rescue(message: &RescueMsg) -> String {
             );
             format!(
                 "The call index of session {session}, block {block}, does not match its log \
-                 ({expected} ID(s) expected, {found}); informational: the log is intact, and \
-                 andromedad rebuilds the index file on the next read."
+                 ({expected} ID(s) expected, {found}). Informational: the log is intact. An open \
+                 session's file is rewritten at its next start or when a lookup falls back to a \
+                 full scan; a closed session's is never rewritten, and a file for no block is \
+                 never removed."
             )
         }
         RescueMsg::SessionsKeyUnreadable { error } => format!(

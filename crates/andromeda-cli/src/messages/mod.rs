@@ -635,11 +635,16 @@ pub(crate) enum RescueMsg {
     SessionsTorn {
         sessions: Vec<String>,
     },
-    /// Call-index files missing (rebuilt on the next read; informational).
+    /// Call-index files missing (informational: an open session's are
+    /// rewritten at its next start or on a lookup fallback, a closed
+    /// session's never).
     SidecarsMissing {
         count: u64,
     },
-    /// A call-index file that does not match its log (informational).
+    /// A call-index file that does not match its log (informational: the
+    /// log is intact; an open session's file is rewritten at its next start
+    /// or on a lookup fallback, a closed session's never, and a file for no
+    /// block is never removed).
     IndexMismatch {
         session: String,
         block: u64,

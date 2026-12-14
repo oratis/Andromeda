@@ -659,9 +659,9 @@
 [Rescue::SessionBroken]   session 7979a783-3202-4c37-81e0-5504bb5f0001: chain_break (a record does not hash the one before it)
 [Rescue::SessionBroken]   session 7979a783-3202-4c37-81e0-5504bb5f0002: signature_invalid (an envelope or grant does not carry this kernel's signature)
 [Rescue::SessionsTorn] 1 log(s) end with an incomplete record, a write in progress or a torn tail startup recovery cuts (not damage, not verified): 7979a783-3202-4c37-81e0-5504bb5f0003
-[Rescue::SidecarsMissing] 3 call-index file(s) missing (rebuilt on the next read).
-[Rescue::IndexMismatch] The call index of session 7979a783-3202-4c37-81e0-5504bb5f0004, block 2, does not match its log (4096 ID(s) expected, 4090 found); informational: the log is intact, and andromedad rebuilds the index file on the next read.
-[Rescue::IndexMismatch] The call index of session 7979a783-3202-4c37-81e0-5504bb5f0004, block 3, does not match its log (120 ID(s) expected, the file holds no whole number of IDs or cannot be read); informational: the log is intact, and andromedad rebuilds the index file on the next read.
+[Rescue::SidecarsMissing] 3 call-index file(s) missing (informational): an open session's are rewritten at its next start or when a lookup falls back to a full scan; a closed session's are not. Sessions closed before the call index never had them and are not counted.
+[Rescue::IndexMismatch] The call index of session 7979a783-3202-4c37-81e0-5504bb5f0004, block 2, does not match its log (4096 ID(s) expected, 4090 found). Informational: the log is intact. An open session's file is rewritten at its next start or when a lookup falls back to a full scan; a closed session's is never rewritten, and a file for no block is never removed.
+[Rescue::IndexMismatch] The call index of session 7979a783-3202-4c37-81e0-5504bb5f0004, block 3, does not match its log (120 ID(s) expected, the file holds no whole number of IDs or cannot be read). Informational: the log is intact. An open session's file is rewritten at its next start or when a lookup falls back to a full scan; a closed session's is never rewritten, and a file for no block is never removed.
 [Rescue::SessionsKeyUnreadable] Cannot read the kernel's verifying key (kernel/keys/signing.key): not a regular file. No session log was verified.
 [Rescue::SessionsUnreadable] Cannot list the session logs: permission denied. No session log was verified.
 [Rescue::SessionsNotIntact] 2 of 14 session log(s) do not verify. Nothing was changed.

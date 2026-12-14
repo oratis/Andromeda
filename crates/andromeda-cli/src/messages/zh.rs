@@ -1683,9 +1683,9 @@ fn rescue(message: &RescueMsg) -> String {
             sessions.len(),
             sessions.join("、")
         ),
-        RescueMsg::SidecarsMissing { count } => {
-            format!("缺少 {count} 个调用索引文件（下次读取时重建）。")
-        }
+        RescueMsg::SidecarsMissing { count } => format!(
+            "缺少 {count} 个调用索引文件（仅供参考）：打开的会话在下次启动或查找回退到整条扫描时重写；已关闭的会话不会重写。调用索引出现之前就关闭的会话从来没有这些文件，不计在内。"
+        ),
         RescueMsg::IndexMismatch {
             session,
             block,
@@ -1697,7 +1697,7 @@ fn rescue(message: &RescueMsg) -> String {
                 |f| format!("实有 {f} 个"),
             );
             format!(
-                "会话 {session} 第 {block} 块的调用索引与日志不符（应有 {expected} 个 ID，{found}）；仅供参考：日志完好，andromedad 下次读取时重建索引文件。"
+                "会话 {session} 第 {block} 块的调用索引与日志不符（应有 {expected} 个 ID，{found}）。仅供参考：日志完好。打开的会话在下次启动或查找回退到整条扫描时重写这个文件；已关闭的会话从不重写，不对应任何块的文件也从不删除。"
             )
         }
         RescueMsg::SessionsKeyUnreadable { error } => format!(
