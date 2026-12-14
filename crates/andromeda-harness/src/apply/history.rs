@@ -137,6 +137,10 @@ pub(super) fn rollback_with(
     // A target whose objects do not match is corrupt and cannot be used
     // (§4.12).
     store.check(rollback.to)?;
+    // A current generation whose own objects are missing or do not match
+    // (F07 §4.1's "cannot be materialized") is rolled back from without
+    // reading what it held (T08 §4.10; coordinator 2026-12-13).
+    let damaged = store.check(current).is_err();
     let base = store.manifest(current)?;
     let target = store.manifest(rollback.to)?;
     if current == rollback.to || target.entries == base.entries {
@@ -176,6 +180,7 @@ pub(super) fn rollback_with(
             layout,
             generation: current,
             manifest: &base,
+            damaged,
         },
         &ChangeId::new(),
         &manifest,

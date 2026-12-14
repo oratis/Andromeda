@@ -23,7 +23,10 @@ pub use preview::{
     Preview, generation_diff, preview,
 };
 pub(crate) use propose::effective as effective_content;
-pub use propose::{ChangeError, Operation, Proposal, Submitter, effective_operations, propose};
+pub use propose::{
+    ChangeError, DigestInput, DigestOp, Operation, Proposal, Submitter, change_digest,
+    effective_operations, propose,
+};
 pub use table::{Category, PathClass, PathError, classify_path};
 pub use validate::{
     AfterOrder, ChannelHosts, ChannelUrls, Finding, ImagePackageManagers, MAX_PACKAGES,

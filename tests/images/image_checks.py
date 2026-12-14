@@ -586,7 +586,7 @@ def image_facts(stream):
             facts["files"].add(path)
             under_lisa = path.startswith(LISA + "/") and path.endswith("/package.json")
             name = PurePosixPath(path).name
-            if path in TEXTS or (under_lisa and NPM_PACKAGE.fullmatch(path.split("/", 6)[-1])) \
+            if path in TEXTS or (under_lisa and NPM_PACKAGE.fullmatch(path[len(LISA) + 1:])) \
                     or (path.startswith("/usr/bin/") and name in BINARIES):
                 data = tar.extractfile(member).read()
                 if path.startswith("/usr/bin/"):
@@ -610,12 +610,17 @@ def spdx_components(document):
     return found
 
 
+LISA_PACKAGE = "node_modules/@oratis/lisa"
+
+
 def lisa_packages(facts):
-    """[(name, version, path relative to LISA's directory)] for the LISA version `current` points at."""
-    root = resolve(LISA + "/current", facts["links"])
+    """[(name, version, path relative to LISA's directory)]: every npm package installed under
+    LISA's directory, where `npm ci` put integrations/lisa/runtime/ (T11 §4.2.1); the
+    directory's own package.json is that runtime wrapper (Andromeda's, private), not one."""
+    root = LISA
     packages = []
     for path, data in sorted(facts["npm"].items()):
-        if not path.startswith(root + "/"):
+        if not path.startswith(root + "/") or path == root + "/package.json":
             continue
         try:
             manifest = json.loads(data)
@@ -635,7 +640,7 @@ def check_sbom(facts, document, lock):
     texts = facts["texts"]
     dpkg = dpkg_installed(texts.get("/var/lib/dpkg/status", ""))
     lisa = lisa_packages(facts)
-    root = [(name, version) for name, version, path in lisa if path == "."]
+    root = [(name, version) for name, version, path in lisa if path == LISA_PACKAGE]
     binaries = {name: packages for name, packages in sorted(facts["binaries"].items())}
     crates = sorted({(p["name"], p["version"], p.get("source", "")) for packages in binaries.values()
                      for p in packages or []})
