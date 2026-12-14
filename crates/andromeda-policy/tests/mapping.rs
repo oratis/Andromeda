@@ -1,8 +1,9 @@
 //! The Rust side of the shared Warden mapping file `tests/policy-mapping.toml`
 //! (T02 §4.13, gate G-E2). Each case runs through `evaluate` with an
 //! envelope the factory rules issue for its context, so the expected
-//! verdicts are checked against the evaluator, not restated, and
-//! Andromeda must be at least as strict as Warden. The category records
+//! verdicts are checked against the evaluator, not restated. Andromeda is
+//! at least as strict as Warden except in the cases `WARDEN_STRICTER` lists
+//! with their reasons (`combined` still takes the stricter). The category records
 //! must equal `warden_mapping()`, their risks must be T01's, and the file
 //! must cover what §4.13 asks for. (That the gate really translates each
 //! case's tool into its actions is `andromeda-cli`'s test.)
@@ -90,6 +91,7 @@ fn issued(
             parent: None,
             model_routes: &routes,
             tools: &[],
+            replaces: None,
             now: now(),
         },
     )
@@ -207,17 +209,56 @@ fn strictness(effect: Effect) -> u8 {
     }
 }
 
-/// Where Andromeda is looser than Warden, the gate would let through what
-/// LISA's own layer stops, and `combined` would hide it.
+/// The cases where Warden is stricter than Andromeda on purpose, with the
+/// reason. `combined` still takes the stricter answer, so these ask; the list
+/// keeps them from hiding there (T02 §4.13).
+const WARDEN_STRICTER: &[(&str, &str)] = &[
+    (
+        "delete_workspace_file",
+        "02 §6.3: disposable allows workspace deletes; Warden has no path scope, so delete asks",
+    ),
+    (
+        "patch_adding_and_deleting_is_delete",
+        "02 §6.3: as above, a patch that deletes is delete as a whole",
+    ),
+    (
+        "task_is_reasoning",
+        "the subagent runs under its own session's envelope (T11 §4.7); Warden asks for non-bash exec",
+    ),
+    (
+        "exec_in_a_task_session",
+        "02 §6.3 exec row: sandboxed exec is allowed in disposable; in the task column Warden's \
+         preapproved needs a confirmed envelope, which the case does not have, so it asks",
+    ),
+    (
+        "exec_in_a_tainted_session",
+        "T02 §4.7 taint_floor covers only network = full executions, so sandboxed exec stays \
+         allowed in a tainted session (02 §6.3 exec row); Warden's tainted floor asks",
+    ),
+    (
+        "web_fetch_on_the_allowlist_in_a_tainted_session",
+        "02 §6.3 network row allows a host on the allowlist, and T02 §4.7 taint_floor covers a \
+         NetworkRequest only when its grant's source is not Generation; Warden asks for a chosen \
+         destination the conversation has not shown (isTaintedEgress)",
+    ),
+];
+
+/// Anywhere else Andromeda is at least as strict as Warden: a new case where
+/// it is looser must be listed above with its reason, and a listed case that
+/// is no longer looser must leave the list.
 #[test]
-fn andromeda_is_at_least_as_strict_as_warden_in_every_case() {
+fn andromeda_is_looser_than_warden_only_where_listed() {
     let looser: Vec<String> = file()
         .case
         .iter()
         .filter(|c| strictness(c.expect.andromeda) < strictness(c.expect.warden))
         .map(|c| c.id.clone())
         .collect();
-    assert_eq!(looser, Vec::<String>::new());
+    let listed: Vec<String> = WARDEN_STRICTER
+        .iter()
+        .map(|(id, _)| (*id).to_string())
+        .collect();
+    assert_eq!(looser, listed);
 }
 
 /// The mapping was checked against the pinned LISA: moving the pin fails

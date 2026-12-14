@@ -1,0 +1,3 @@
+{"never":{"escalated":false,"since":null,"unreverted":0,"truncated":0,"checked_at":null,"interval_seconds":30},
+ "clear":{"escalated":false,"since":null,"unreverted":0,"truncated":0,"checked_at":"<rfc3339>","interval_seconds":30},
+ "escalated":{"escalated":true,"since":"<rfc3339>","unreverted":1,"truncated":0,"checked_at":"<rfc3339>","interval_seconds":30}}

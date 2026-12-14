@@ -17,9 +17,9 @@
 //! - **Withdraw**: the proposing session (the harness names it) or an
 //!   operator.
 //! - **Apply**: `expected_digest`, and the harness's own open session.
-//!   The applier is the kernel's [`ApplierSlot`]: until the production
-//!   applier is put in (T08-7 part 2, Track B), an apply answers 503 and
-//!   the change stays `approved`, untouched.
+//!   The applier is the kernel's [`ApplierSlot`]: boot puts the production
+//!   applier in (`applier.rs`, T08-7 part 2); with [`NotWired`] in its
+//!   place an apply answers 503 and the change stays `approved`, untouched.
 //!
 //! The broker's decisions reach the changes through `ChangeService::sync`:
 //! at start, after every change request that writes (submit, withdraw,
@@ -243,6 +243,18 @@ fn deny(code: &str, message: impl Into<String>) -> Judgement {
 }
 
 /// The table's answer as a judgement: a confirmation of `never` allows.
+/// The kernel's own change goes to a person: an allow becomes a question.
+fn kernel_asks(mut judged: Judgement) -> Judgement {
+    if judged.effect == Effect::Allow {
+        judged.effect = Effect::Ask;
+        judged.reasons.push(reason(
+            "kernel_change_asks",
+            "content the kernel found outside the pipeline: a person decides (T08 §4.9)",
+        ));
+    }
+    judged
+}
+
 fn by_table(
     proposal: &Proposal,
     principal: Principal,
@@ -355,8 +367,13 @@ impl KernelJudge {
                     Ok(if proposer == Submitter::Operator {
                         by_table(proposal, Principal::Operator, separation, false)
                     } else {
-                        // The kernel's own change counts as tainted (T02 §4.10).
-                        by_table(proposal, Principal::Kernel, separation, true)
+                        // The kernel's own change counts as tainted (T02
+                        // §4.10), and it is content found outside the
+                        // pipeline (a drift revert, T08 §4.9): a person
+                        // decides, even where T02's table would let a
+                        // tainted Ring 2 change through unasked (#372
+                        // review). A denial stays a denial.
+                        kernel_asks(by_table(proposal, Principal::Kernel, separation, true))
                     })
                 }
             }
@@ -428,6 +445,10 @@ impl Applier for ApplierSlot {
         self.current().wired()
     }
 
+    fn unwired_part(&self, proposal: &Proposal) -> Option<&'static str> {
+        self.current().unwired_part(proposal)
+    }
+
     fn apply<'a>(
         &'a self,
         change: &'a ApprovedChange,
@@ -466,14 +487,26 @@ impl std::fmt::Debug for KernelChecks {
     }
 }
 
+/// What the executor can run for packages now, as the package step
+/// (`ExecPackages`) sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackageChannels {
+    /// T06's `privileged_executor()`.
+    pub privileged_executor: bool,
+    /// The egress proxy runs ([`crate::executor::egress_proxy`]).
+    pub egress_proxy: bool,
+}
+
 /// The directories of the `package-install` profile's `PATH`.
 const PACKAGE_PATH: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
 
 impl KernelChecks {
     /// From the install: the built-in providers and rules, the path
-    /// variables, the price table, and the package managers the image has.
-    /// apt runs at the next start until T06's `privileged_executor()` is
-    /// wired here (the posture, step 7): V11 says so on the change.
+    /// variables, the price table, and the package managers the image has
+    /// with what the executor can run now (`channels`): apt now only with
+    /// the root executor and the egress proxy (else at the next start, and
+    /// V11 says so on the change); npm, pip and cargo installs only with
+    /// the proxy (else refused at proposal).
     ///
     /// # Errors
     /// A built-in file cannot be read.
@@ -481,6 +514,7 @@ impl KernelChecks {
         paths: &Paths,
         secrets: Arc<SecretStore>,
         pricing: bool,
+        channels: PackageChannels,
     ) -> Result<Self, String> {
         let read = |path: std::path::PathBuf| {
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
@@ -502,7 +536,11 @@ impl KernelChecks {
                     .collect(),
             },
             pricing,
-            packages: ImagePackageManagers::probe(false, &dirs),
+            packages: ImagePackageManagers::probe(
+                channels.privileged_executor && channels.egress_proxy,
+                channels.egress_proxy,
+                &dirs,
+            ),
             lisa: crate::start::lisa_manifest(paths).ok(),
         })
     }
@@ -689,11 +727,23 @@ pub struct ChangesState {
     /// burst that all passed `admit` would stage its content and then be
     /// refused for the full queue, with no record to count it by.
     pub(crate) staging: Arc<tokio::sync::Mutex<()>>,
+    /// The broker's [`crate::approvals::ChangeFollower`], which it holds
+    /// only weakly: kept alive with the routes.
+    pub(crate) _follower: Arc<dyn crate::approvals::ChangeFollower>,
 }
 
 impl std::fmt::Debug for ChangesState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChangesState").finish_non_exhaustive()
+    }
+}
+
+impl ChangesState {
+    /// The staging lock, held from `admit` to the record (tests hold it to
+    /// show who waits for it and who does not).
+    #[must_use]
+    pub fn staging(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.staging)
     }
 }
 
@@ -732,6 +782,7 @@ fn change_error(e: &ChangeError) -> Response {
         ChangeError::Apply { code: reason, .. } if reason != code => {
             Some(json!({"reason": reason}))
         }
+        ChangeError::PartNotWired(part) => Some(json!({"reason": APPLY_NOT_WIRED, "part": part})),
         _ => None,
     };
     error(
@@ -903,13 +954,29 @@ pub async fn submit(
     task.await.unwrap_or_else(|e| blocking_failed(&e))
 }
 
-/// [`submit`] from `admit` on, under the staging lock: before T08-5 stages
-/// anything, `admit` (T08 §4.14: no room, nothing written); the lock is
-/// held until the change is recorded, so what `admit` let in is counted
-/// before the next is asked.
-async fn staged(s: &ChangesState, request: ChangeRequest, submitter: Submitter) -> Response {
+/// What staging a change came to ([`stage`]).
+pub(crate) enum Staged {
+    Recorded(Box<ChangeRecord>),
+    /// `admit` or `ChangeService::submit` refused it (the pending cap, …).
+    Refused(ChangeError),
+    /// T08-5, T08-6 or T08-12 refused or failed.
+    Invalid(ProposeError),
+    Failed(tokio::task::JoinError),
+}
+
+/// From `admit` to the record, under the staging lock the caller holds:
+/// before T08-5 stages anything, `admit` (T08 §4.14: no room, nothing
+/// written); the lock is held until the change is recorded, so what
+/// `admit` let in is counted before the next is asked. Used by
+/// [`submit`] and by the drift scan's proposals (`drift::ChangeProposals`,
+/// T08 §4.9).
+pub(crate) async fn stage(
+    s: &ChangesState,
+    request: ChangeRequest,
+    submitter: Submitter,
+) -> Staged {
     if let Err(e) = s.service.admit(submitter, Utc::now()) {
-        return change_error(&e);
+        return Staged::Refused(e);
     }
     let (store, layout, checks) = (s.store.clone(), s.layout.clone(), Arc::clone(&s.checks));
     let made = tokio::task::spawn_blocking(move || {
@@ -942,8 +1009,8 @@ async fn staged(s: &ChangesState, request: ChangeRequest, submitter: Submitter) 
     .await;
     let (proposal, validation, preview) = match made {
         Ok(Ok(made)) => made,
-        Ok(Err(e)) => return propose_error(&e),
-        Err(e) => return blocking_failed(&e),
+        Ok(Err(e)) => return Staged::Invalid(e),
+        Err(e) => return Staged::Failed(e),
     };
     let recorded = s
         .service
@@ -951,12 +1018,22 @@ async fn staged(s: &ChangesState, request: ChangeRequest, submitter: Submitter) 
         .await;
     synced(s).await;
     match recorded {
-        Ok(rec) => (
+        Ok(rec) => Staged::Recorded(Box::new(rec)),
+        Err(e) => Staged::Refused(e),
+    }
+}
+
+/// [`submit`]'s answer for what [`stage`] came to.
+async fn staged(s: &ChangesState, request: ChangeRequest, submitter: Submitter) -> Response {
+    match stage(s, request, submitter).await {
+        Staged::Recorded(rec) => (
             StatusCode::CREATED,
             Json(json!({"change": change_view(&rec)})),
         )
             .into_response(),
-        Err(e) => change_error(&e),
+        Staged::Refused(e) => change_error(&e),
+        Staged::Invalid(e) => propose_error(&e),
+        Staged::Failed(e) => blocking_failed(&e),
     }
 }
 
@@ -1189,6 +1266,11 @@ pub(crate) fn stuck_outcome(store: &GenerationStore, change: ChangeId) -> Option
 /// once step 8 had acknowledged the journals (this start's own list does
 /// not survive that). `outcome_of` answers `None` when it cannot tell: the
 /// change stays for the next start.
+///
+/// Also every `applied` change marked `verified: false` whose generation
+/// the store says was rolled back (step 8's `failed_current`): it becomes
+/// `rolled_back`, even when this start's own list was lost to a crash
+/// after step 8. Any other answer leaves it applied.
 pub async fn settle_stuck(
     service: &ChangeService,
     outcome_of: impl Fn(ChangeId) -> Option<Recovered>,
@@ -1198,9 +1280,23 @@ pub async fn settle_stuck(
         .list(Some(ChangeState::Applying))
         .into_iter()
         .chain(service.list(Some(ChangeState::Verifying)));
-    let outcomes = stuck
+    let mut outcomes: Vec<_> = stuck
         .filter_map(|rec| outcome_of(rec.id).map(|outcome| (rec.id, outcome)))
         .collect();
+    let unverified = service
+        .list(Some(ChangeState::Applied))
+        .into_iter()
+        .filter(|rec| {
+            rec.result
+                .as_ref()
+                .and_then(|r| r.get("verified"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(false)
+        });
+    outcomes.extend(unverified.filter_map(|rec| match outcome_of(rec.id) {
+        Some(rolled @ Recovered::RolledBack { .. }) => Some((rec.id, rolled)),
+        _ => None,
+    }));
     settle_recovered(service, outcomes, now).await;
 }
 

@@ -34,7 +34,9 @@ use crate::startup::{StartupFailure, Step};
 #[derive(Clone)]
 pub struct SecretsState {
     pub store: Arc<SecretStore>,
-    pub models: Arc<CompiledModels>,
+    /// The model gateway: which providers name a key is read from the
+    /// registry it serves now, a reloaded generation's included (T05-14).
+    pub gateway: Arc<andromeda_gateway::proxy::Gateway>,
     pub audit: AuditLog,
 }
 
@@ -286,7 +288,8 @@ fn audit_with(
 
 /// `GET /v2/secrets`.
 pub async fn list(State(s): State<SecretsState>) -> Response {
-    let view = api::list(&s.store, s.models.providers());
+    let models = s.gateway.models();
+    let view = api::list(&s.store, models.providers());
     Json(view).into_response()
 }
 
@@ -299,9 +302,10 @@ pub async fn put(
 ) -> Response {
     let body = Zeroizing::new(body.to_vec());
     let done = tokio::task::spawn_blocking(move || {
+        let models = s.gateway.models();
         api::put(
             &s.store,
-            s.models.providers(),
+            models.providers(),
             &name,
             &body,
             caller.principal,
@@ -325,9 +329,10 @@ pub async fn delete(
     Path(name): Path<String>,
 ) -> Response {
     let done = tokio::task::spawn_blocking(move || {
+        let models = s.gateway.models();
         api::delete(
             &s.store,
-            s.models.providers(),
+            models.providers(),
             &name,
             caller.principal,
             |record| audit_with(&s.audit, caller.principal, record),
