@@ -354,6 +354,7 @@ pub fn apply(
             layout,
             generation: previous,
             manifest: &base,
+            damaged: false,
         },
         request.change,
         &manifest,
@@ -369,6 +370,11 @@ pub(crate) struct Current<'a> {
     pub layout: &'a ApplyLayout,
     pub generation: GenerationId,
     pub manifest: &'a Manifest,
+    /// Its objects are missing or do not match (F07 §4.1's "cannot be
+    /// materialized"): only a rollback sets it. What it held cannot be
+    /// read, so each path it cannot say counts as changed, and a LISA path's
+    /// `before` is what is on disk (T08 §4.10).
+    pub damaged: bool,
 }
 
 /// Whether an activation runs the package step.
@@ -394,7 +400,8 @@ pub(crate) fn activate_new(
     packages: Packages<'_>,
 ) -> Result<Applied, ApplyError> {
     let (store, layout, previous, base) = (from.store, from.layout, from.generation, from.manifest);
-    let changes = lisa_changes(store, &layout.view, base, manifest)?;
+    let disk = from.damaged.then_some(layout.lisa_home.as_path());
+    let changes = lisa_changes(store, &layout.view, base, manifest, disk)?;
     let drifted = lisa::preflight(&layout.lisa_home, &changes)?;
     if !drifted.is_empty() {
         return Err(ApplyError::Drift {
@@ -425,7 +432,7 @@ pub(crate) fn finish(
     };
     // Computed before the switch: after it, only the switch itself may fail
     // the apply.
-    let affected = affected(store, &layout.view, base, manifest)?;
+    let affected = affected(store, &layout.view, base, manifest, from.damaged)?;
     // Step 3, and the journal from here on: from now on things change
     // outside the store.
     store.write(from.lock, manifest, meta)?;
@@ -760,11 +767,17 @@ fn lisa_content(
 }
 
 /// The LISA-domain paths whose content differs between two generations.
+/// `disk`, for a damaged `from` (a rollback from it): a path whose content
+/// in `from` cannot be read takes what is on disk under it as `before`, so
+/// the rollback writes the target's content and an undo puts back what was
+/// there. Nothing can tell `lisa`'s own edits there from the damaged
+/// generation's content: they are replaced, as the rescue means.
 fn lisa_changes(
     store: &GenerationStore,
     layout: &Layout,
     from: &Manifest,
     to: &Manifest,
+    disk: Option<&Path>,
 ) -> Result<Vec<lisa::Change>, ApplyError> {
     let paths: BTreeSet<&str> = from
         .entries
@@ -775,7 +788,11 @@ fn lisa_changes(
         .collect();
     let mut out = Vec::new();
     for path in paths {
-        let before = lisa_content(store, layout, from, path)?;
+        let before = match (lisa_content(store, layout, from, path), disk) {
+            (Ok(before), _) => before,
+            (Err(_), Some(root)) => lisa::disk_content(root, path)?,
+            (Err(e), None) => return Err(e),
+        };
         let after = lisa_content(store, layout, to, path)?;
         if before != after {
             out.push(lisa::Change {
@@ -816,11 +833,14 @@ fn package_diff(
 }
 
 /// §4.8's reload table, from what differs between the two generations.
+/// `damaged`: `from`'s content cannot be read (a rollback from a damaged
+/// generation); a path it cannot say counts as changed.
 fn affected(
     store: &GenerationStore,
     layout: &Layout,
     from: &Manifest,
     to: &Manifest,
+    damaged: bool,
 ) -> Result<Affected, ApplyError> {
     let paths: BTreeSet<(Domain, &str)> = from
         .entries
@@ -830,9 +850,14 @@ fn affected(
         .collect();
     let mut out = Affected::default();
     for (domain, path) in paths {
-        let before = crate::change::effective_content(store, layout, from, domain, path)?;
         let after = crate::change::effective_content(store, layout, to, domain, path)?;
-        if before == after {
+        // `None`: not known (`from` is damaged), so changed.
+        let before = match crate::change::effective_content(store, layout, from, domain, path) {
+            Ok(before) => Some(before),
+            Err(_) if damaged => None,
+            Err(e) => return Err(e.into()),
+        };
+        if before.as_ref() == Some(&after) {
             continue;
         }
         if let Ok(class) = classify_path(domain, path) {
@@ -845,8 +870,10 @@ fn affected(
                     .and_then(|f| f.strip_suffix(".toml"))
                     .filter(|name| !name.contains('/'));
                 if let Some(name) = service {
+                    // Unknown before: a service there is restarted, or
+                    // stopped when the target has none.
                     let list = match (&before, &after) {
-                        (None, _) => &mut out.services_added,
+                        (Some(None), _) => &mut out.services_added,
                         (_, None) => &mut out.services_removed,
                         _ => &mut out.services_changed,
                     };

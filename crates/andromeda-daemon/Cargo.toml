@@ -87,5 +87,11 @@ tempfile = "3.20.0"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tower = { version = "0.5.2", features = ["util"] }
 
+# T03-17: andromedad's whole resident memory with the v2 control plane
+# booted (measurement only), run by the M0 measurement workflow.
+[[bench]]
+name = "daemon_memory"
+harness = false
+
 [lints]
 workspace = true
