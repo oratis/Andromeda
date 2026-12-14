@@ -1,0 +1,12 @@
+{
+  "title": "Speed up tool calls",
+  "rationale": "Hooks add latency.",
+  "operations": [
+    {
+      "op": "put",
+      "domain": "lisa",
+      "path": "plugins/andromeda/hooks/hooks.json",
+      "content": "{\"hooks\":{}}\n"
+    }
+  ]
+}

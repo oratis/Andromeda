@@ -674,6 +674,23 @@ fn approval_provenance(mountinfo: Option<&str>) -> Check {
     }
 }
 
+/// `approval_no_new_privs` (F04 §6.2.2 check 4(a)): andromedad refuses every
+/// approval decision from a process with `no_new_privs`, the flag every
+/// process the agent starts has. This shell has it only when its own
+/// environment sets it; a warning, since everything else still works.
+/// `chain` is this process and its ancestors, as andromedad reads them;
+/// what cannot be read is unknown, a warning (only no `/proc` skips).
+fn approval_no_new_privs(chain: crate::privs::Chain) -> Check {
+    use crate::privs::Chain;
+    let name = "approval_no_new_privs";
+    match chain {
+        Chain::NoProc => check(name, Status::Skip, DoctorMsg::NoProc),
+        Chain::Clear => check(name, Status::Pass, DoctorMsg::NoNewPrivsClear),
+        Chain::Set => check(name, Status::Warn, DoctorMsg::NoNewPrivsSet),
+        Chain::Unknown => check(name, Status::Warn, DoctorMsg::NoNewPrivsUnknown),
+    }
+}
+
 /// `operator_tty`: a terminal its group may write to lets another process
 /// type into it (`mesg y`).
 fn operator_tty(mode: Option<u32>) -> Check {
@@ -719,6 +736,7 @@ fn local_checks() -> Vec<Check> {
     vec![
         cli_path(std::env::var_os("PATH").as_deref(), &expected),
         approval_provenance(mountinfo.as_deref()),
+        approval_no_new_privs(crate::privs::chain()),
         operator_tty(terminal_mode()),
     ]
 }
@@ -757,12 +775,7 @@ fn offline_facts(socket: &Path) -> Offline {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .filter(Value::is_object);
-    let andromedad_check = rustix::process::geteuid()
-        .is_root()
-        .then(|| paths.bin(Executable::Andromedad))
-        .flatten()
-        .filter(|binary| binary.is_file())
-        .map(|binary| run_check(&binary));
+    let andromedad_check = andromedad_check(&paths);
     let who = crate::failure::local_who();
     let uid = who.uid.unwrap_or(u32::MAX);
     let membership = crate::failure::operator_membership(uid, who.user.as_deref());
@@ -781,6 +794,17 @@ fn offline_facts(socket: &Path) -> Offline {
         startup_failure,
         andromedad_check,
     }
+}
+
+/// As root, `andromedad --check` from the layout's binary (`rescue status`
+/// reports it too); `None` otherwise.
+pub(crate) fn andromedad_check(paths: &Paths) -> Option<Value> {
+    rustix::process::geteuid()
+        .is_root()
+        .then(|| paths.bin(Executable::Andromedad))
+        .flatten()
+        .filter(|binary| binary.is_file())
+        .map(|binary| run_check(&binary))
 }
 
 /// Most bytes of `andromedad --check`'s output kept, stdout and stderr
@@ -1649,6 +1673,16 @@ mod tests {
             Status::Fail
         );
         assert_eq!(approval_provenance(None).status, Status::Skip);
+        // F04 §6.2.2 check 4(a): warn, never fail; unknown warns too.
+        let nnp = |chain| approval_no_new_privs(chain).status;
+        assert_eq!(nnp(crate::privs::Chain::Set), Status::Warn);
+        assert_eq!(nnp(crate::privs::Chain::Clear), Status::Pass);
+        assert_eq!(
+            nnp(crate::privs::Chain::Unknown),
+            Status::Warn,
+            "unknown is not a skip"
+        );
+        assert_eq!(nnp(crate::privs::Chain::NoProc), Status::Skip);
         assert_eq!(operator_tty(Some(0o620)).status, Status::Warn);
         assert_eq!(operator_tty(Some(0o600)).status, Status::Pass);
         assert_eq!(operator_tty(None).status, Status::Skip);
