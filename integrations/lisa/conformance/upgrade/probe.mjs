@@ -24,7 +24,7 @@
 // in the image that is Andromeda's shim), and `process.platform` "linux".
 // The scratch directory, and its real path where they differ, are written
 // as `<home>` and `<tmp>`; it is removed on exit.
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, chmodSync, symlinkSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -68,7 +68,8 @@ async function probe() {
   const { resolveSandboxMode } = await load("dist/sandbox/mode.js");
   const { grepTool } = await load("dist/tools/grep.js");
   const { createTaskTool } = await load("dist/tools/task.js");
-  const { classifyToolCall } = await load("dist/warden/classify.js");
+  const { classifyToolCall, fileMutationTargets } = await load("dist/warden/classify.js");
+  const { resolveChatWorkspaceRoot } = await load("dist/warden/paths.js");
   const { buildActionRequest } = await load("dist/warden/request.js");
   const { evaluate } = await load("dist/warden/policy.js");
   const { parseRules } = await load("dist/warden/rules.js");
@@ -223,6 +224,41 @@ async function probe() {
     category: patchClass.category,
     targets: [...new Set(patchClass.targets)].sort(),
   };
+  // What a LISA file tool's path touches (path-resolution.json): LISA's
+  // Warden on a tree with links, built under the scratch directory.
+  const resolution = JSON.parse(readFileSync(new URL("path-resolution.json", import.meta.url), "utf8"));
+  mkdirSync(path.join(scratch, "tree"));
+  const root = realpathSync(path.join(scratch, "tree"));
+  for (const dir of resolution.tree.dirs) mkdirSync(path.join(root, dir), { recursive: true });
+  for (const file of resolution.tree.files) writeFileSync(path.join(root, file), "x");
+  for (const [link, target] of Object.entries(resolution.tree.links)) {
+    symlinkSync(path.join(root, target), path.join(root, link));
+  }
+  const pathTargets = {};
+  for (const [name, c] of Object.entries(resolution.cases)) {
+    const found = fileMutationTargets("write", { path: c.path.replace("<root>", root) }, path.join(root, resolution.cwd)) ?? [];
+    pathTargets[name] = [...new Set(found.map((p) => path.relative(root, p)))].sort();
+  }
+  // The directory LISA's Web server runs a turn's tools in
+  // (chat-workspace.json), from LISA's own resolveChatWorkspaceRoot.
+  const chat = JSON.parse(readFileSync(new URL("chat-workspace.json", import.meta.url), "utf8"));
+  mkdirSync(path.join(scratch, "chat"));
+  const chatRoot = realpathSync(path.join(scratch, "chat"));
+  for (const dir of chat.tree.dirs) mkdirSync(path.join(chatRoot, dir), { recursive: true });
+  for (const [link, target] of Object.entries(chat.tree.links)) {
+    symlinkSync(path.join(chatRoot, target), path.join(chatRoot, link));
+  }
+  const atRoot = (p) => p.replace("<root>", chatRoot);
+  const chatWorkspace = {};
+  for (const [name, c] of Object.entries(chat.cases)) {
+    const { workspaceRoot } = resolveChatWorkspaceRoot(atRoot(c.cwd), {
+      configuredRoot: atRoot(c.configured ?? chat.configured),
+      homeDir: path.join(chatRoot, chat.home),
+      lisaHomes: chat.lisa_homes.map((home) => path.join(chatRoot, home)),
+    });
+    const inside = workspaceRoot === chatRoot || workspaceRoot.startsWith(chatRoot + path.sep);
+    chatWorkspace[name] = inside ? path.relative(chatRoot, workspaceRoot) : workspaceRoot;
+  }
   // T11 §9 #13 (way 1): a model call with the proxy variables set, through
   // LISA's own bootstrap (lisa-proxy-call.json). One stand-in listener plays
   // the gateway's shared 7780, the proxy URL and the base URL both on it, as
@@ -270,6 +306,8 @@ async function probe() {
     warden_seed: wardenSeed,
     proxy_call: proxyCall,
     input_fields: inputFields,
+    path_targets: pathTargets,
+    chat_workspace: chatWorkspace,
     apply_patch: applyPatch,
   };
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
