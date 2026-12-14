@@ -1,0 +1,12 @@
+{
+  "title": "Fix the plugin manifest",
+  "rationale": "From docs/plugin.md.",
+  "operations": [
+    {
+      "op": "put",
+      "domain": "lisa",
+      "path": "plugins/andromeda/.lisa-plugin/plugin.json",
+      "content": "{\"name\":\"andromeda\",\"hooks\":false}\n"
+    }
+  ]
+}
