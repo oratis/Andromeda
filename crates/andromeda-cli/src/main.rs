@@ -99,6 +99,17 @@ struct Cli {
     command: Command,
 }
 
+/// `andromeda harness …`
+#[derive(Debug, Subcommand)]
+enum HarnessCommand {
+    /// What the current generation gives the harness, by component.
+    Describe {
+        /// Only this component (tools, skills, models, policy, …).
+        #[arg(long, value_name = "NAME")]
+        component: Option<String>,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Show the principal andromedad identifies you as.
@@ -117,6 +128,21 @@ enum Command {
     Keys {
         #[command(subcommand)]
         command: cmd::keys::KeysCommand,
+    },
+    /// The harness's generations: list, compare, roll back, pin, mark good.
+    Gen {
+        #[command(subcommand)]
+        command: cmd::generation::GenCommand,
+    },
+    /// Changes to the harness: list, inspect, propose, preview, apply.
+    Change {
+        #[command(subcommand)]
+        command: cmd::change::ChangeCommand,
+    },
+    /// One session: show it, or close it with its subagents (operator).
+    Session {
+        #[command(subcommand)]
+        command: cmd::session::SessionCommand,
     },
     /// The supervised processes: list them, restart one (operator).
     Services {
@@ -146,6 +172,25 @@ enum Command {
         #[command(subcommand)]
         command: cmd::audit::AuditCommand,
     },
+    /// Model usage and budgets (operator, host and viewer; the harness sees
+    /// its own sessions).
+    Usage {
+        /// Group the rows by provider, model, session or day.
+        #[arg(long, value_enum, default_value = "provider")]
+        by: cmd::usage::By,
+        /// From this time on: RFC 3339, or `15m`, `2h`, `3d` ago [default:
+        /// today 00:00 UTC].
+        #[arg(long, value_name = "TIME", value_parser = cmd::audit::time)]
+        since: Option<String>,
+        /// Only this session.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+    },
+    /// The current harness: its capabilities by component.
+    Harness {
+        #[command(subcommand)]
+        command: HarnessCommand,
+    },
     /// Check andromedad, the posture, services, providers and this machine;
     /// the first stop when something is wrong.
     Doctor(cmd::doctor::DoctorArgs),
@@ -154,6 +199,12 @@ enum Command {
     Rescue {
         #[command(subcommand)]
         command: Option<cmd::rescue::RescueCommand>,
+    },
+    /// Export the state volume to an archive, or import one into an empty
+    /// volume (root, andromedad stopped).
+    State {
+        #[command(subcommand)]
+        command: cmd::state::StateCommand,
     },
     /// Run a command as `agent` through the executor; its output and exit
     /// code pass through.
@@ -177,7 +228,7 @@ enum Command {
         #[command(subcommand)]
         command: TaskCommand,
     },
-    /// Probe the current machine.
+    #[command(hide = true)]
     Hardware {
         #[command(subcommand)]
         command: HardwareCommand,
@@ -299,8 +350,8 @@ impl From<CliOutcomeStatus> for OutcomeStatus {
 
 #[derive(Debug, Subcommand)]
 enum HardwareCommand {
-    /// Print a privacy-conscious hardware report.
-    Probe,
+    #[command(hide = true)]
+    Probe(ArchivedArgs),
     #[command(hide = true)]
     Diagnose(ArchivedArgs),
     #[command(hide = true)]
@@ -319,13 +370,30 @@ struct ArchivedArgs {
 }
 
 fn archived(command: &str, output: Output) -> ! {
-    let message = format!(
-        "andromeda {command} was archived with the v0.1 desktop line; see the legacy/desktop branch."
-    );
+    placeholder(
+        format!(
+            "andromeda {command} was archived with the v0.1 desktop line; see the legacy/desktop branch."
+        ),
+        "archived",
+        output,
+    )
+}
+
+/// A v0.1 command with a v0.2 successor (T10 §4.6.10): says which.
+fn replaced(command: &str, successor: &str, output: Output) -> ! {
+    placeholder(
+        format!("andromeda {command} was replaced by andromeda {successor}."),
+        "replaced",
+        output,
+    )
+}
+
+/// A removed command's hidden placeholder: the message, exit 2.
+fn placeholder(message: String, code: &str, output: Output) -> ! {
     if output.json {
         output.fail(&CliError {
             exit: 2,
-            code: Some("archived".to_owned()),
+            code: Some(code.to_owned()),
             message,
             causes: Vec::new(),
         });
@@ -627,6 +695,9 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Completions { shell } => cmd::completions::run(&Cli::command(), shell),
         Command::Setup(args) => cmd::setup::run(&context, &args),
         Command::Keys { command } => cmd::keys::run(&context, &command),
+        Command::Gen { command } => cmd::generation::run(&context, &command),
+        Command::Change { command } => cmd::change::run(&context, &command),
+        Command::Session { command } => cmd::session::run(&context, &command),
         Command::Services { command } => cmd::control::services(&context, &command),
         Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
         Command::Approvals { command } => cmd::approvals::run(&context, &command),
@@ -634,8 +705,15 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Console => console::run(&context),
         Command::Resume => cmd::control::resume(&context),
         Command::Audit { command } => cmd::audit::run(&context, &command),
+        Command::Usage { by, since, session } => {
+            cmd::usage::usage(&context, by, since.as_deref(), session.as_deref())
+        }
+        Command::Harness {
+            command: HarnessCommand::Describe { component },
+        } => cmd::usage::describe(&context, component.as_deref()),
         Command::Doctor(args) => cmd::doctor::run(&context, &args),
         Command::Rescue { command } => cmd::rescue::run(&context, command.as_ref()),
+        Command::State { command } => cmd::state::run(&context, &command),
         Command::Exec(args) => cmd::exec::exec(&context, &args),
         Command::Task { command } => run_task(
             &context,
@@ -649,9 +727,7 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
             Ok(explained) => *explained,
             Err(other) => CliError::from_error(other.as_ref()),
         }),
-        Command::Hardware { command } => {
-            handle_hardware(&command, output).map_err(|error| CliError::from_error(error.as_ref()))
-        }
+        Command::Hardware { command } => handle_hardware(&command, output),
         Command::Migration {
             command: MigrationCommand::Scan(_),
         } => archived("migration scan", output),
@@ -738,18 +814,14 @@ impl TaskApi for SocketTasks {
     }
 }
 
-fn handle_hardware(
-    command: &HardwareCommand,
-    output: Output,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn handle_hardware(command: &HardwareCommand, output: Output) -> ! {
     match command {
-        HardwareCommand::Probe => print_json(&andromeda_env::probe_host()?)?,
+        HardwareCommand::Probe(_) => replaced("hardware probe", "doctor --probe", output),
         HardwareCommand::Check(_) => archived("hardware check", output),
         HardwareCommand::Diagnose(_) => archived("hardware diagnose", output),
         HardwareCommand::Keygen(_) => archived("hardware keygen", output),
         HardwareCommand::Sign(_) => archived("hardware sign", output),
     }
-    Ok(())
 }
 
 fn handle_task(

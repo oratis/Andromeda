@@ -1062,4 +1062,25 @@ async fn the_selftest_runner_reads_the_executions_end() {
         "{}",
         spawned[0].program
     );
+    // A tool run's environment (ExecOrigin::KernelTool, #402): its own
+    // private HOME, never the shared tool home, and no Python user site, so
+    // a tool that needs a writable HOME fails at its Tool change.
+    for run in spawned.iter() {
+        let home = std::path::Path::new(&run.env["HOME"]);
+        assert!(
+            home.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("andromeda-tool-home-"),
+            "{}",
+            home.display()
+        );
+        assert_eq!(
+            run.env.get("PYTHONNOUSERSITE").map(String::as_str),
+            Some("1")
+        );
+        for name in andromeda_executor::service::TOOL_RUN_UNSET {
+            assert!(!run.env.contains_key(name), "{name}");
+        }
+    }
 }
