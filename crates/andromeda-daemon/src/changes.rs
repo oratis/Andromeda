@@ -474,6 +474,32 @@ pub trait Applier: Send + Sync + 'static {
         change: &'a ApprovedChange,
         now: DateTime<Utc>,
     ) -> PortFuture<'a, Result<Activated, ApplyFailure>>;
+
+    /// `POST /v2/generations/rollback` for `by` (T08 §4.10): generation
+    /// `to`'s content current again as a new generation (T08-11's
+    /// `rollback`), recorded and settled as an apply is, answered the
+    /// same way. One that cannot (the slot's default) refuses with
+    /// [`APPLY_NOT_WIRED`], nothing changed.
+    ///
+    /// # Errors
+    /// See [`ApplyFailure`]; T08-11's own refusals by their codes
+    /// (`generation_unknown`, `nothing_to_roll_back`, `recovery_pending`,
+    /// …).
+    fn roll_back(
+        &self,
+        to: GenerationId,
+        by: Principal,
+        now: DateTime<Utc>,
+    ) -> PortFuture<'_, Result<Activated, ApplyFailure>> {
+        let _ = (to, by, now);
+        Box::pin(async {
+            Err(ApplyFailure {
+                code: APPLY_NOT_WIRED.into(),
+                message: "rolling back is not wired in this build".into(),
+                activated: None,
+            })
+        })
+    }
 }
 
 /// Why a change operation was refused.

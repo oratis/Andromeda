@@ -82,6 +82,9 @@ fn code(code: Code) -> &'static str {
              the guest."
         }
         Code::NotFound => "No such object: check the id.",
+        Code::GenerationUnknown => {
+            "No such generation: it never existed, or was pruned. Nothing was changed."
+        }
         Code::AlreadyExists => "It already exists.",
         Code::RevisionConflict => {
             "It changed meanwhile (or is no longer pending): fetch it again and retry."
@@ -93,6 +96,17 @@ fn code(code: Code) -> &'static str {
         Code::ApprovalDigestMismatch => {
             "The item changed or was replaced since you looked at it: open it again and \
              confirm what it says now."
+        }
+        Code::NothingToRollBack => {
+            "Nothing to roll back: that generation is current, or has the same content."
+        }
+        Code::DriftPending => {
+            "Files were changed outside the change pipeline and are not adopted yet: \
+             andromedad adopts or reverts them first. Try again shortly; see `andromeda doctor`."
+        }
+        Code::RecoveryPending => {
+            "An earlier activation was interrupted and is not recovered yet: andromedad \
+             recovers it when it next starts. Restart it, then try again."
         }
         Code::InvalidTask => "The task is not valid.",
         Code::InvalidChange => "The change did not pass validation.",
@@ -117,6 +131,10 @@ fn code(code: Code) -> &'static str {
         Code::LimitExceeded => {
             "A count limit was reached (sessions, pending items and the like): finish or \
              close some first."
+        }
+        Code::PackageFailed => {
+            "The package step failed, so nothing took effect: see the change's result and \
+             `andromeda doctor`."
         }
         Code::SandboxUnavailable => {
             "No sandbox backend is available and degrading is not allowed: see `andromeda \

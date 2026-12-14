@@ -296,10 +296,14 @@ v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名
 | 403 | `exec_not_authorized` | `/v2/exec` 引用的调用没有放行判定（T06） |
 | 403 | `host_managed` | 该平台的密钥由宿主应用管理，guest 内不能录入或删除（F01、T05） |
 | 404 | `not_found` | 资源不存在 |
+| 404 | `generation_unknown` | 回滚的目标代际不存在或已被清理（`POST /v2/generations/rollback`，T08 §4.10）；客户端据此与没有这条路由的 404 区分 |
 | 409 | `already_exists` | 资源已存在 |
 | 409 | `revision_conflict` | v0.1 任务的乐观并发冲突；也用于待确认事项已不在待定状态 |
 | 409 | `generation_conflict` | 变更基于的代际已不是当前代际 |
 | 409 | `approval_digest_mismatch` | 批准时回传的摘要与待确认事项不符 |
+| 409 | `nothing_to_roll_back` | 回滚的目标就是当前代际，或覆盖与当前代际相同（`POST /v2/generations/rollback`，T08 §4.10） |
+| 409 | `drift_pending` | 有尚未收编或还原的管线外修改，生效与回滚都先等它处理（`POST /v2/changes/{id}/apply`、`POST /v2/generations/rollback`，T08 §4.8、T08-13） |
+| 409 | `recovery_pending` | 上一次生效中断、日志还没有处理，要先由启动恢复（同上两个端点，T08 §4.8 第 8 步） |
 | 422 | `invalid_task` | 沿用 v0.1 |
 | 422 | `invalid_change` | 变更未通过校验 |
 | 422 | `approval_required` | 该操作需要先获批准 |
@@ -308,6 +312,7 @@ v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名
 | 422 | `posture_violation` | 当前姿态不允许该操作 |
 | 422 | `action_mismatch` | 实际要执行的动作与已放行的动作不一致（T06） |
 | 422 | `authorization_stale` | 放行判定已超过执行时限（T06） |
+| 422 | `package_failed` | 软件包步骤失败，没有生效（`POST /v2/changes/{id}/apply`、`POST /v2/generations/rollback`，T08-10） |
 | 429 | `budget_exhausted` | 预算用尽 |
 | 429 | `limit_exceeded` | 数量上限（会话数、待定事项数等），与预算无关（T03） |
 | 503 | `stopped` | 处于紧急停止状态 |
