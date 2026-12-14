@@ -158,6 +158,14 @@ jobs:
           python3 integrations/lisa/conformance/upgrade/check.py
           --node "$RUNNER_TEMP/node/bin/node"
           --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # G-E2, the LISA side (T11 §8, T11-14): every case of the shared
+      # mapping file through this LISA's own Warden; the Rust side is the
+      # rust job's `mapping` test.
+      - name: G-E2, the LISA side (T11 §8)
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/run.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+          --mapping tests/policy-mapping.toml
 
   supply-chain:
     runs-on: ubuntu-24.04
