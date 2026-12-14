@@ -129,6 +129,7 @@ operator、host、viewer 可调（00 §4.3），三者看到的内容相同。
 | 字段 | 说明 |
 |---|---|
 | `state` | T04 §4.6 状态机：`stopped`、`starting`、`ready`、`backoff`、`exited`、`failed`、`stopping`；特权助手断开期间为 `unknown`（T04 §4.12） |
+| `detail` | 监督器给出的一行说明（字符串或 `null`），状态本身说不清时才有：在等哪个依赖、退避或崩溃循环的原因、启动被拒的原因、被紧急停止挡住、审计写不进而停下等。来自监督器与特权助手，不是服务自己的输出；三种调用者看到的相同（#266 评审后补入） |
 | `source` | `builtin`（`lisa`）或 `generation`（代际里的 `services/*.toml`） |
 | `groups` | 成员按 UID 划分，同 T17 §4.5：`kernel` = `andromeda`，`harness` = `lisa`，`base` = `root`（`andromeda-init`、特权助手），`tool` = `agent`；`gui` 另按 T13 的进程名清单从 `agent` 中分出 `desktop`、`console` |
 | `memory_bytes`、`source` | 守护进程以 `andromeda` 身份运行，读不到别的 UID 的 `smaps_rollup`，所以这里不是 PSS：该组或该服务有独立 cgroup（T06 §4.10.1）时取工作集（`memory.current − inactive_file`，`source = "cgroup"`），否则取 `/proc/<pid>/status` 的 `VmRSS` 之和（`source = "rss"`，共享页会重复计）。精确的 PSS 由 `doctor --footprint` 以 root 计算（§3.10） |
@@ -260,6 +261,7 @@ CSV 会被电子表格打开：以 `=`、`+`、`-`、`@`、制表符、回车开
 | `model.request` | `provider`、`model`、`status`、`tokens_in`、`tokens_out` |
 | `exec.*` | `exit_code`、`duration_ms`、`profile` |
 | `approval.*`、`change.*`、`generation.*` | `kind`、`decision`、`generation`、`ring`、`direction` |
+| `generation.activated` | 同上一行，另加 `source`、`overlay`（`kept` / `dropped`）、出厂层升级冲突项的两个数 `conflicts`、`conflicts_unlisted` 与 `conflicts_exact`（是否确切）、`rederived`（之后的启动按元数据补写的记录为 `true`）；`conflict_paths` 是路径、`overlay_dropped` 是原因，都不给（T08 发布项 30） |
 | `secret.*` | `name` |
 
 原则：viewer 是图形桌面里的面板，`agent` 也读得到，所以没有命令行、路径、主机、URL、备注、标题、理由与污点来源；白名单默认拒绝，新事件不登记就什么都不给。

@@ -400,7 +400,8 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
  0 安装 SIGTERM、SIGINT、SIGHUP 处理（signal-hook，安全接口；具体 API 待核实）：收到即写 TIMEOUT 文案并 exit(2)；
    安装 panic 钩子：exit(2)；起算总期限 deadline0 = 启动时刻 + <W>
  1 解析环境；TOOL_NAME 缺失 → 退出 2
- 2 cwd = canon(CLAUDE_PROJECT_DIR 或进程 cwd)
+ 2 cwd = LISA 运行本次文件工具的目录（hook::lisa_cwd，§4.6 的实现规则）：Web 表面取会话头的 cwd、按 resolveChatWorkspaceRoot 解析，日志不存在、首行不是本会话的头（{"type":"session","id":SESSION_ID}）或读不出 → 退出 2；
+   CLI、prompt、heartbeat、channel 取 CLAUDE_PROJECT_DIR 原样；表面未设或不认识 → 两种读法都算，不一致 → 退出 2
  3 会话 S（顺序即 T10 §4.6.8 外壳的会话解析，见 §12）：
      --session → ANDROMEDA_SESSION → 由 SESSION_ID 映射：
      POST /v2/sessions {origin, client_ref:"lisa:<SESSION_ID>"}（T03 §4.8；同一 client_ref 返回已有会话，见 §4.5.4）
@@ -521,7 +522,7 @@ Warden 类别取自 `src/warden/classify.ts:68-1223`。
 | `soul_patch`、`soul_journal`、`soul_feel`、`soul_object`、`desire_progress_log`、`desire_revise`、`desire_close`、`set_mood`、`room_decorate`、`kb_add`、`kb_write`、`task_cancel`、`speak` | `Reason` | self | — | — | |
 | `memory_search`、`soul_read`、`soul_history`、`soul_diff`、`kb_search`、`kb_read`、`kb_list`、`kb_links`、`task_list`、`list_agents`、`advise_now`、`provenance` | `Reason` | read | — | — | 无路径的读类工具 |
 | `social_compose`、`task_create`、`task_update`、`watch_create` | `Reason` | draft | — | — | |
-| `transcribe` | `ReadFile{path}` | read | `file` | — | 未注册 |
+| `transcribe` | `ReadFile{audio_path}`（LISA 还会把文件上传给 OpenAI Whisper，翻译里没有这一项；不注册，所以今天没有影响） | read | `file` | — | 未注册 |
 | `mcp__andromeda__*` | 见 T09 §4.5 | write（未知工具） | — | ✔ | |
 | `mcp__<其他>__<t>` | `ExternalCall{service:"mcp.<server>", operation: Warden 对该工具的类别}` | 由名称推断（`classify.ts:842-891`） | `third_party_mcp` | ✔ | |
 | 未知工具 | `ExternalCall{service:"lisa.<工具名>", operation: Warden 对该名称的类别}` | 由名称推断，推断不出为 write | `unknown` | 视档位 | 升级检查（§6）要求每个内置工具在本表有行 |
@@ -531,18 +532,36 @@ M1 拒绝的实现：建议 T02 在 `builtin.toml` 增加 `[[deny_tool]]`（§12
 
 现状（T11-7，[`tool-map.toml`](../../../integrations/lisa/tool-map.toml)、[`gate/translate.rs`](../../../crates/andromeda-cli/src/gate/translate.rs)）：每行给 `names`、`translate`（翻译器种类）、
 可选的 `field`/`host`/`port`/`program`、`warden`、`taint`、`hook`、`m1`；表编进 `andromeda` 二进制，`gate translate --tool T --input J --cwd C` 打印翻译结果。
-补充的实现规则：输入里的路径相对钩子的**物理** cwd 解析，逐个分量处理：已存在的分量先解析符号链接，之后的 `..` 取其真实父目录；尚不存在的分量按原文追加，其后的 `..` 只去掉它；
-悬空的符号链接拒绝；最后才折叠工作区别名（`hook::physical` 再 `hook::fold`），不做先于链接解析的词法 `..` 折叠，策略看到的是写入真正到达的路径（T11-7 评审后修正）。路径超过 4096 字节拒绝；以 `~` 开头的路径拒绝；
-路径字段不是字符串、URL 不是 http(s)、补丁里没有文件头等一律本地拒绝（`invalid_tool_input`），不做猜测；`bash` 的超时读输入的 `timeout`（毫秒，字段名**待核实**）；
-`apply_patch` 按 `*** Add File:`、`*** Update File:`、`*** Delete File:`、`*** Move to:` 文件头取路径（LISA 实际接受的补丁格式**待核实**，T11-14）；
-`Update File` 后接 `Move to` 生成 `MoveFile`（源、目标）；以 `***` 开头却不是已知文件头的行、缩进的文件头都拒绝。URL 只接受 RFC 3986 的字符（WHATWG 解析会把 `\` 当 `/`、丢掉制表符与换行）。
+补充的实现规则：
+- **LISA 文件工具的路径**（`read`、`write`、`edit`、`ls`/`grep` 的 `path`、`apply_patch` 的每个 patch、`transcribe`；#393 评审后的 v0.2.0 阻断修复，协调方 2026-12-13）按 LISA 自己的方式解析：
+  相对 LISA 运行这次文件工具的目录（`hook::lisa_cwd`）拼接后**按文字合并** `..`，与 `path.resolve`（`capabilities/local.ts`）一致，`l/..` 就是 `l` 所在的目录，不管 `l` 指向哪里。
+  这个目录（#394 评审）：CLI 等表面是 `CLAUDE_PROJECT_DIR`（会话的 cwd，`cli.ts:961`），**不**先物理解析；**Web 表面**上 LISA 的服务器不在 `CLAUDE_PROJECT_DIR`（它的 `process.cwd()`，`server.ts:6555`）里运行工具，
+  而在 `resolveChatWorkspaceRoot(会话头的 cwd || process.cwd())`（`server.ts:6446`，`warden/paths.ts:95-118`）里，而且 Web 能打开任何已存的会话（CLI 建的也行）。所以 Web 上 gate 读会话头的 `cwd`，按同一规则解析：
+  不宽时取其真实路径；宽（`/`、家目录、LISA_HOME 或其祖先、相对路径）时取 `LISA_CHAT_WORKSPACE`（启动时设为工作区，gate 从安装布局取，不信钩子的环境），它自己也宽或在 LISA_HOME 内时退回 cwd 的真实路径；
+  会话头的 `cwd` 按原文传入（相对路径按 LISA 的规则算宽，取工作区）。Web 上被挂钩的调用之前日志一定已经存在，所以日志不存在、首行不是本会话的头（`{"type":"session","id":SESSION_ID}`）、读不出或没有会话 id 都拒绝（ADR 0007）。
+  表面未设或不认识时（例如没带 `ANDROMEDA_LISA_SURFACE` 启动的 `lisa serve --web`），两种读法都算，不一致就拒绝，否则那个缺口会回来（#394 复审）。[`chat-workspace.json`](../../../integrations/lisa/conformance/upgrade/chat-workspace.json) 的 9 个用例由升级检查对照 LISA 016c44cf 的 `resolveChatWorkspaceRoot` 核对，gate 的测试用同一组。
+  路径是否为符号链接读不出（`lstat` 报 NotFound 以外的错）时拒绝，不当作“不是链接”。
+  然后像 LISA 的 Warden（`fileMutationTargets`，`classify.ts:288-307`）一样判定两个文件：**目录项**（真实的父目录加最后一级名字，最后一级不跟随：LISA 用临时文件加 `rename` 写、用 `unlink` 删，都作用在目录项上），
+  以及目录项是符号链接时它**指向的文件**（读会跟随它）。两者各成一个动作，再折叠工作区别名。最后一级是悬空链接时拒绝。
+  此前的规则先跟随链接再处理 `..`（T11-7 评审后为内核解析的路径定的），对 LISA 的 Node 工具是错的：`l -> /workspace/app/x/y/z` 时，`l/../../../var/lib/andromeda/lisa/mcp.json` 被判定为工作区内的写，LISA 实际写到工作区外。
+  [`path-resolution.json`](../../../integrations/lisa/conformance/upgrade/path-resolution.json) 的用例（`..` 跨过链接、最后一级是链接、父目录是链接、工作区外指回工作区的链接……）由升级检查对照 LISA 016c44cf 的 `fileMutationTargets` 核对，gate 的测试翻译同一组用例。
+- **内核解析的路径**（`bash` 与执行类工具的 cwd、`andromeda_exec` 的 `cwd`）照旧按 `hook::physical`：逐个分量，已存在的分量先解析符号链接，之后的 `..` 取其真实父目录；尚不存在的分量按原文追加；悬空的符号链接拒绝；最后折叠工作区别名。
+路径超过 4096 字节拒绝；以 `~` 开头的路径拒绝；
+路径字段不是字符串、URL 不是 http(s)、补丁不是 `{path, action}` 的列表等一律本地拒绝（`invalid_tool_input`），不做猜测；`bash` 的超时只读输入的 `timeout_ms`（LISA 的 schema 是 `command`、`timeout_ms`，升级检查核对；LISA 不读的 `timeout` 不算，#393 评审）；
+`apply_patch` 读 LISA 自己的输入 `{"patches": [{path, action, content?, edits?}]}`（`src/tools/apply_patch.ts`），每个 patch 一个动作：`create`、`update` → `WriteFile`，`delete` → `DeleteFile`，路径按 LISA 文件工具的规则解析（见上：按文字合并 `..`，判定目录项与链接目标）；
+缺 `patches`、空列表、某项没有字符串 `path`、`action` 不是这三个之一（LISA 会跳过）都拒绝。此前 gate 读的是 `input.patch` 里的 `*** Add File:` 文本格式，LISA 从不发它，于是每次真实的 `apply_patch` 都被拒绝（失败关闭，但 LISA 的主要编辑工具用不了；协调方 2026-12-13 列为 v0.2.0 阻断项）。
+升级检查（§6）现在核对 `tool-map.toml` 每行读的输入键（`field`，文件类缺省 `path`）确实在 LISA 该工具的 `inputSchema` 里，这样的错位会直接失败；同一检查找出 `transcribe` 读的是 `audio_path` 而不是 `path`，已改。
+[`apply-patch-input.json`](../../../integrations/lisa/conformance/upgrade/apply-patch-input.json) 是一份 LISA 形状的输入：升级检查按 LISA 的 schema 核对它、用 LISA 的分类器分类（`delete`，四个目标），gate 的测试翻译同一份输入、逐个比对动作。升级检查还要求 LISA 的 patch 条目属性正好是 `path`、`action`、`content`、`edits`，`action` 正好是三个值：LISA 新增的键（例如移动）gate 会忽略，所以要在这里失败（#393 评审）。URL 只接受 RFC 3986 的字符（WHATWG 解析会把 `\` 当 `/`、丢掉制表符与换行）。
 简单命令的 `argv[0]` 含 `/` 却不是绝对路径（`./gradlew`、`bin/rails`）时不算简单命令，经 `/bin/bash -lc` 执行（T01 只接受裸名或绝对路径）。
 M1 拒绝的原生 spawn 工具在表里写 `execute_program`（程序名为 `git`、`gh`、`npm` 或占位 `lisa-native-spawn`）：在 M1 里 `pre` 在翻译前就拒绝它们，这些行描述的是 L2 落地、`m1` 改为允许之后的翻译；
 `scheduled_dispatch` 的 `list` 不派生进程，按 `Reason` 放行，只有 `add`/`remove` 在 M1 拒绝；
 第三方 `mcp__<server>__<t>` 与表里没有的工具，操作名都是 Warden 对工具名的类别（[`gate/warden.rs`](../../../crates/andromeda-cli/src/gate/warden.rs) 移植 `classify.ts` 的 `nameTokens` 与 `categoryFromName`，词表照抄）：`credential`、`purchase`、`delete`、`send`、`publish`，推断不出时为 `write`。于是 T02 的 `human_only`（`purchase`、`credential`）与授权永不覆盖这两种操作的规则，作用在 Warden 认定的那些调用上（#344 评审）。gate 看不到 MCP 工具的 annotations（钩子只带名称与输入）：没有 `readOnlyHint`，名称像只读的工具也是 `write`（Warden 带着提示可能说 `read`）；没有 `destructiveHint`，Warden 会把 `read`/`write` 改成 `delete` 的地方 gate 说 `write`。后者是 gate 唯一不更严的地方，但 T02 对 `ExternalCall` 的 `delete` 与 `write` 处理相同（都要确认，都不是 `human_only`，授权都可覆盖），判定不变。未知工具的服务名带上工具名（`lisa.<工具名>`），一次授权只覆盖这一个工具。移植与 LISA 自己的分类器对同一份 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 比对（每个词表的每个词至少一个名称），词表本身也与 LISA 构建出的 `classify.js` 比对（§6）；`mcp__andromeda__andromeda_exec`
 按 T09 §4.5.1 的公式生成 `Execute`，只认 T09 §4.5.3 的输入（多余的键、`argv` 与 `command` 同时给或都不给、`timeout_seconds` 不在 1–3600、`network`/`env` 类型不对都拒绝）；
 T09 §4.5.1 封闭列表里的其余 `andromeda` 工具为 `Reason`，不在列表里的 `mcp__andromeda__<名>`（例如用户自配的同名服务器）按第三方工具处理。表里 `hook = true` 的工具集合等于 §4.4.2 的 `minimal` 匹配列表（测试锁定）。
-尚未做的（启用 `full` 档之前必须补上，T11-11）：其余工具按行声明带类型的输入白名单，未知键与类型不符一律拒绝；钩子测试改为解析随仓库提供的 `hooks.minimal.json` 的 matcher（含 `mcp__.+`），检查每个 `hook = false` 的行都匹配不上（#120 合并后）。
+**带类型的输入白名单**（T11-11）：每个内置工具的输入键与 JSON 类型取自固定的 LISA 自己的 schema，存在 [`tool-inputs.json`](../../../integrations/lisa/tool-inputs.json)（61 个工具，含 `registry` 外的 `task`），编进 `andromeda`；gate 在翻译前拒绝 schema 没列的键与类型不符的值（`invalid_tool_input`），`null` 当作没给（与各翻译读它的方式一致）；
+`apply_patch` 的每个条目同样按 LISA 的条目 schema（`tools/apply_patch.ts:28-47`）检查：只认 `path`、`action`、`content`（字符串）、`edits`（`{old_string, new_string, replace_all}` 的列表，前两个是必需的字符串，最后一个是布尔），别的键（如 `mode`）与类型不符都拒绝；升级检查只核对顶层，条目里 LISA 新增的键在这里加上之前一律拒绝；MCP 工具不在此列，其输入归各自的服务器。升级检查要求这个文件与 LISA 的 schema 完全相等，`check.py --update-snapshot` 重写它，改动按代码评审。这样 `bash` 的 `timeout_ms` 写成字符串、`takoapi` 带一个 `url`（LISA 没有这个键，gate 原来会读它）都在翻译前被拒绝。映射文件里五个用例的输入改成了 LISA 真实的形状（`social_compose` 的 `{action, draft}`、`takoapi` 的 `{action, slug, text}`、`pr_status` 的 `{mine}`、`github` 的 `issue_list` 带 `state`；LISA 的 `github` 没有建发布的动作，原来的 `create_release` 用例换成 `pr_merge`，id 为 `github_pr_merge_confirms`），`actions` 与 `expect` 不变。
+映射用例的翻译测试只跳过 M1 的原生 spawn 拒绝（`deny_rule: lisa_unconfined_spawn`），输入不合 schema 照样失败（#399 评审）。
+尚未做的（T11-11）：钩子测试改为解析随仓库提供的 `hooks.minimal.json` 的 matcher（含 `mcp__.+`），检查每个 `hook = false` 的行都匹配不上（#120 合并后）。
 
 ### 4.7 会话生命周期映射
 
@@ -693,7 +712,7 @@ LISA 的 `childEnv()` 把 API key、base URL 与 `LISA_WEB_TOKEN` 传给每个�
 |---|---|---|
 | LISA 沙箱（进程内） | `workspace-write`：写入限于会话根（`/workspace` 的 realpath）、`os.tmpdir()`、`/tmp`；读不限（`src/capabilities/sandboxed.ts:89-138`） | LISA 自己的检查，不是 Andromeda 的强制点（T01 §4.8） |
 | DAC（内核强制） | `lisa` 可写：`/workspace`（组 `andromeda-ws`）、LISA_HOME 中 `lisa` 所有或组可写的部分、`/tmp`；不可写：`kernel/`、`generations/`、`harness/`、`/etc`、`/usr`、§4.12 的受保护条目；不可读：`kernel/` | 强制 |
-| 残余风险 | ① `read /proc/self/environ` 可把网关令牌与 `LISA_WEB_TOKEN` 读进上下文（同 UID 无法阻止）→ 依赖 T05 把令牌绑定到对端 UID（§12）与 `post` 改写（仅限被挂钩的工具）；② 检查与写入之间 `agent` 可把工作区内的目录换成符号链接，使 `lisa` 写进 LISA_HOME 的自由文件（记忆、技能正文）；受保护文件不受影响；③ M1 下这些写入不逐次审计 | 记入姿态说明；L2 第二阶段关闭 ②③ |
+| 残余风险 | ① `read /proc/self/environ` 可把网关令牌与 `LISA_WEB_TOKEN` 读进上下文（同 UID 无法阻止）→ 依赖 T05 把令牌绑定到对端 UID（§12）与 `post` 改写（仅限被挂钩的工具）；② 检查与写入之间 `agent` 可把工作区内的目录换成符号链接，使 `lisa` 写进 LISA_HOME 的自由文件（记忆、技能正文）；受保护文件不受影响；③ M1 下这些写入不逐次审计；④ `grep` 的递归搜索与 `ls` 在目录里跟随其中的符号链接：gate 判定的是给出的路径与它最后一级链接的目标，目录树里别处的链接指向的文件不在判定之内（读，不是写；#394 评审） | 记入姿态说明；L2 第二阶段关闭 ②③ |
 
 ### 4.10 污点
 
@@ -942,6 +961,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
   它固定了会让参数随主机变化的一切：受保护的 `warden` 目录、`TMPDIR`、一个回答 `--version` 的 `bwrap` 替身、`process.platform`，临时路径写作 `<home>`、`<tmp>`。
   结果必须等于 [`bwrap.json`](../../../integrations/lisa/conformance/upgrade/bwrap.json)；垫片的解析器 `shim::bwrap_call` 对同一份快照有单元测试 `the_pinned_lisas_bwrap_argv_is_read`，所以参数一变，两边要一起改。
   快照里的 `no_network_bash` 带 `--unshare-net`，垫片拒绝它：LISA 只在 `LISA_SANDBOX_NETWORK=0` 时加这个参数，而这个变量在 `NEVER` 名单里，部署里不会出现。
+- **工具输入快照**：probe 导出每个工具 schema 的输入键与 JSON 类型，必须等于 [`tool-inputs.json`](../../../integrations/lisa/tool-inputs.json)（gate 的输入白名单，§4.6）；出现 gate 查不了的类型也失败。
 - 失败的检查会说出哪一项不同，参数以 JSON 打印；probe 自己失败时打印它的 stderr；`check.py --update-snapshot` 重写 `bwrap.json`（先改垫片）；probe 用完删除它的临时目录。
   故意删掉一行 `tool-map.toml`、加一行注册表里没有的工具、改动一处快照，都已核对确实失败。
 - **插件布局与钩子语义**（[`plugin.mjs`](../../../integrations/lisa/conformance/upgrade/plugin.mjs)，`lisa-compat` 在升级检查之前跑它）：
@@ -962,7 +982,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
     `whoami` 的主体（`a_harness_connection_asks_whoami_once`、`served-results.txt` 里 operator 得到 `principal_mismatch`）、会话认领（`session.rs` 的 `a_claimed_call_is_used_as_is` 等）。这些在 andromeda-mcp 与 andromeda-cli 的测试里，不在这项检查里；逐个调用每个工具也不在（T09 §6，待补）。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
 - **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件；probe 还从 LISA 构建出的 `classify.js` 读出 `*_WORDS` 词表，`check.py` 与移植里抄的词表逐个比对。所以 LISA 改了词表，两边要一起改。
-- **还没做**：T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查（G-E2 一致性测试见 T11-14）。
+- **还没做**：T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查。G-E2 的 LISA 侧已由 T11-14 接上（§8）。
 
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3
 
@@ -989,7 +1009,14 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 集成（容器、多 UID） | 会话幂等与重签；认领只能一次；cwd 不同时走自授权；子代理 `bash` 落到兜底会话且带污点；`danger-full-access` 旧会话被拒；Web 污点导入 |
 | 对抗：钩子失败即拒绝（真实 LISA，目标工具为写一个标记文件的 `bash`，断言标记文件不存在） | ① gate 在等待批准时被 SIGTERM；② 把 `<T>` 调到 2 s 让 LISA 超时杀钩子；③ 停掉 andromedad；④ 让桩 andromedad 返回非 JSON、缺 `effect`、HTTP 500、半截响应；⑤ 以 `lisa` 身份创建或改写 `~/.bash_profile`、`~/.profile`、`~/.bashrc`（应 EACCES），再以 root 植入 `exec(){ :; }` 后确认测试环境的 P3 预检把它还原；⑥ gate 被 SIGKILL：**预期调用会执行**——此用例锁定已知残余风险，L9 落地后翻转为“不执行” |
 | 对抗：隔离 | `agent` 进程读 `/proc/<lisa>/environ`、`LISA_HOME`、连 5757（有命名空间时失败）；`lisa` 写受保护文件、删 `plugins/andromeda`、创建 `skills/andromeda-x`；超大 `TOOL_INPUT`；`grep` 直通与程序垫片的子进程环境里没有清单 `S` 的变量 |
-| **G-E2 一致性** | `integrations/lisa/conformance/`：Node 脚本加载固定版本 LISA 的 `dist/warden/classify.js` 与 `dist/warden/policy.js`，读 `tests/policy-mapping.toml`。对每个 case：`classifyToolCall(tool, input, undefined, {workspaceRoot: context.cwd, sandboxMode:"workspace-write"})` 的 category 等于 `warden`；按 context 构造 `ActionRequest`（来源 interactive→chat、task→task、heartbeat→routine、channel→channel）调 `evaluate`（不带 `chat` 策略，`handoff` 视为 deny）得到的 verdict 等于 `expect.warden`；`andromeda gate translate --tool T --input J --cwd C` 打印的动作与 `actions` 按 JSON 相等。另有一组用例记录 Web 对话保护（F8）额外产生的询问 |
+| **G-E2 一致性** | `integrations/lisa/conformance/`：Node 脚本加载固定版本 LISA 的 `dist/warden/classify.js` 与 `dist/warden/policy.js`，读 `tests/policy-mapping.toml`。对每个 case：`classifyToolCall(tool, input, undefined, {workspaceRoot: context.cwd, sandboxMode:"workspace-write"})` 的 category 等于 `warden`；按 context 构造 `ActionRequest`（来源 interactive→chat、task→task、heartbeat→routine、channel→channel）调 `evaluate`（不带 `chat` 策略，`handoff` 视为 deny）得到的 verdict 等于 `expect.warden`；`andromeda gate translate --tool T --input J --cwd C` 打印的动作与 `actions` 按 JSON 相等。另有一组用例记录 Web 对话保护（F8）额外产生的询问。**现状（T11-14）**：见表下 |
+
+**现状（T11-14，[`conformance/run.mjs`](../../../integrations/lisa/conformance/run.mjs)）**：按上表做，细节上照 LISA 自己的 Warden 会话（`src/warden/session.ts` 的 `pipeline`）构造与判定，`LISA_HOME` 取 Linux 布局的 `/var/lib/andromeda/lisa`（表里路径用的就是它）：
+- `buildActionRequest` 带上 `LISA_HOME` 的敏感路径（`warden/`、`config.env`）与 `lisaHomes`；`evaluate` 带 Warden 的受保护路径（`warden/`）与任务状态路径（`tasks/`），不带 `chat` 策略；exec 提到 Warden 状态时同会话一样标记 `guarded`；
+  规则取 Andromeda 播种的 `warden-rules.seed.json` 或 `--rules` 指定的文件；`--rules defaults` 才用 LISA 自己的缺省（对这些用例二者判定相同）。文件不存在、不是 JSON、不是 JSON 对象，或带规则文件没有的键（别的文件），都是用法错误、退出 2，**不会悄悄换成缺省**（#425 评审）；用例可以给只供 LISA 侧读的 `warden_envelope`（任务确认过的信封）与 `known_url`（URL 已在对话里出现过），Rust 侧接受并忽略。
+- 另核对映射文件的 `lisa_version` 等于这个 LISA 的版本，类别集合等于 LISA 的 `ACTION_CATEGORIES`（顺序按 `warden_mapping()`）。映射文件一个 `[[case]]` 都没有时退出 2（什么都没核对不算通过）；末行写明用例数与两项文件检查。gate 的翻译由 `andromeda-cli` 的 `the_gate_translates_every_mapping_case` 核对，不在这里重复。
+- 映射文件由 `run.mjs` 自带的严格读取器读（镜像里的 Node 没有 TOML 库）：只接受文件用到的子集，其余拒绝；`--parse` 打印读到的结果，[`tests/ci/test_lisa_conformance.py`](../../../tests/ci/test_lisa_conformance.py) 拿它与 Python 的 `tomllib` 比对真实的映射文件与边界写法，并用一个桩 LISA 包核对判定逻辑（一致、类别或判定不同、`handoff` 记为 deny、版本、未知来源、用法、规则文件缺失或不是规则、没有用例、计数行）。
+- CI：`ci.yml` 的 `lisa-compat` 作业（按镜像的方式安装固定的 LISA）在升级检查之后跑它；`tests/acceptance/gates.toml` 的 `G-E2/lisa` 指向这个作业并标为强制。对 LISA 0.34.0：38/38 一致（36 个用例加两项文件检查，播种规则与 LISA 缺省下都是；含 #390 把 Warden 更严的四例改为 ask、`mapping.rs` 的 `WARDEN_STRICTER` 名单）。
 
 对应验收门：G-E1、G-E2、G-S1、G-S3（经 T09/T08）。
 
@@ -998,7 +1025,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
 |---|---|---|---|---|
 | T11-1 | 对接验证：假网关、钩子阻断、MCP 注册、`bwrap` 垫片原型、核对本文“待核实”项 | — | M0 | 3 人日 |
-| T11-2 | `runtime/package.json` 与锁文件、`lisa.lock.toml`、与 T12 的 `lisa-prune.txt` 对齐并验证裁剪后可用。现状见 §4.2.1：锁文件与 CI 核对已有；镜像改装本目录、裁剪与 G-E1 校验已由 Track B 完成（T12 §4.2） | T12-4 | M1 | 1.5 人日 |
+| T11-2 | `runtime/package.json` 与锁文件、`lisa.lock.toml`、与 T12 的 `lisa-prune.txt` 对齐并验证裁剪后可用。现状见 §4.2.1：锁文件与 CI 核对已有；镜像改装本目录、裁剪与 G-E1 校验归 T12（Track B，协调方 2026-12-13），已由 Track B 完成（T12 §4.2） | T12-4 | M1 | 1.5 人日 |
 | T11-3 | `lisa` 服务清单、环境注入、预检 P1–P5 | T04-6、T05 | M1 | 3 人日 |
 | T11-4 | LISA_HOME 布局初始化、占位文件、属主与模式 | T04-7 | M1 | 2 人日 |
 | T11-5 | 插件内容：`plugin.json`、两档 `hooks.json`、`.mcp.json` | T11-4 | M1 | 1 人日 |
@@ -1010,10 +1037,10 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异、bwrap 快照、插件布局与钩子语义、MCP 握手已有；F24/F25 与 §6.1 的 LD 检查待做（G-E2 见 T11-14） | T11-2、T17 | M1 | 2 人日 |
 | T11-12 | 调度器动作命令行、出生检查 | T04-9 | M2 | 1.5 人日 |
 | T11-13 | 六个系统技能 | T09-6 | M2 | 3 人日 |
-| T11-14 | G-E2 一致性测试（LISA 侧） | T02-12 | M2 | 3 人日 |
+| T11-14 | G-E2 一致性测试（LISA 侧）。现状：已实现，见 §8 | T02-12 | M2 | 3 人日 |
 | T11-15 | `andromeda mcp wrap` 与 `mcp.json` 校验规则 | T06 stdin 流、T08-6 | M2 | 3 人日 |
-| T11-16 | Improve 桥接（依赖 L5） | L5 | M2 | 2 人日 |
-| T11-17 | 上游 issue L1–L10 撰写与跟进；L1/L2/L9 落地后切到 `full` 档与终态路由；L8 落地后为单会话进程设 `LISA_MODEL_EXTRA_HEADERS`、为 `serve --web` 打开上下文头 | — | M0–M2 | 3 人日 |
+| T11-16 | Improve 桥接（依赖 L5）。现状：**不在 v0.2.0**，上游 L5 落地后跟进（协调方 2026-12-13） | L5 | M2 | 2 人日 |
+| T11-17 | 上游 issue L1–L10 撰写与跟进；L1/L2/L9 落地后切到 `full` 档与终态路由；L8 落地后为单会话进程设 `LISA_MODEL_EXTRA_HEADERS`、为 `serve --web` 打开上下文头。现状：L1–L10 已立项、跟进评论已发布；**切到 `full` 档与终态路由不在 v0.2.0**，上游 L1/L2/L9 落地后跟进，L8 的头同样等上游（协调方 2026-12-13） | — | M0–M2 | 3 人日 |
 | T11-18 | FreeBSD 与 Android 的启动差异。现状：方案 A 下属 v0.4，不在 v0.2.0 | T15、T16 | M4 | 3 人日 |
 
 合计约 47 人日。
