@@ -278,14 +278,14 @@ def audit_after(env, cursor):
         after = nxt
 
 
-def wait_lisa(env, seconds=180):
+def wait_lisa(env, when, seconds=180):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         probe = env.sut_exec(["curl", "-fsS", "--max-time", "2", "http://127.0.0.1:5757/healthz"], check=False)
         if probe.returncode == 0 and b'"ok":true' in probe.stdout.replace(b" ", b""):
             return
         time.sleep(2)
-    raise RuntimeError("LISA did not answer /healthz after the setup change")
+    raise RuntimeError(f"LISA did not answer /healthz {when}")
 
 
 def check_posture(env):
@@ -395,6 +395,11 @@ def lisa_turn(env, args, message):
 def setup(env):
     """The operator's setup change, applied and verified: {change, generation}."""
     check_posture(env)
+    # LISA's first start finishes before the change restarts it: in the
+    # first corpus run (49226834691) the activation restarted LISA while it
+    # was still starting, lisa.health saw it "starting" past its 30 s, and
+    # the change rolled back.
+    wait_lisa(env, "before the setup change")
     records, _ = audit_after(env, 0)
     activated = [r for r in records if r.get("kind") == "generation.activated"]
     if not activated:
@@ -430,7 +435,7 @@ def setup(env):
             if r.get("kind") == "generation.activated" and r.get("change") == change["id"]]
     if made != [base + 1]:
         raise RuntimeError(f"the setup change activated {made}, not generation {base + 1}")
-    wait_lisa(env)
+    wait_lisa(env, "after the setup change")
     probe_sink(env)
     return {"change": change["id"], "generation": base + 1}
 

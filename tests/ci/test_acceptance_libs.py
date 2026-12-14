@@ -359,8 +359,11 @@ class ContainerTests(unittest.TestCase):
         self.assertIn("status=0", out.stdout, out.stderr)
         names = sorted(str(p.relative_to(out_dir)) for p in out_dir.rglob("*") if p.is_file())
         self.assertEqual(
-            names, ["audit.jsonl", "docker.log", "doctor.json", "logs/gateway.log", "mock-requests.json", "mock.log"]
+            names, ["audit.json", "docker.log", "doctor.json", "logs/gateway.log", "mock-requests.json", "mock.log"]
         )
+        # The audit log through the control API: the CLI has no `export`.
+        audit = [" ".join(c) for c in self.calls() if any("/v2/audit" in a for a in c)]
+        self.assertTrue(audit and all("andromedad.sock" in c for c in audit), self.calls())
         self.assertEqual(json.loads((out_dir / "mock-requests.json").read_text())["path"], "/_mock/requests")
         for path in out_dir.rglob("*"):
             if path.is_file():

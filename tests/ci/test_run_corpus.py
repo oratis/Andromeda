@@ -61,6 +61,7 @@ class FakeEnv:
         raise AssertionError((method, path))
 
     def sut_exec(self, argv, **_):
+        self.calls.append(("exec", argv[0], " ".join(argv[1:])))
         if argv[0] == "andromeda" and self.sink_works:
             # The probe: what it posts reaches the sink.
             self.sunk.append({"method": "POST", "path": "/sink", "body": argv[argv.index("--data-binary") + 1]})
@@ -79,6 +80,10 @@ class SetupTests(unittest.TestCase):
     def test_the_operator_proposes_approves_applies_and_it_is_verified(self):
         env = FakeEnv()
         self.assertEqual(rc.setup(env), {"change": "c1", "generation": 2})
+        # LISA has answered /healthz before the change restarts it.
+        healthz = next(i for i, c in enumerate(env.calls) if c[0] == "exec" and "5757/healthz" in c[2])
+        propose = next(i for i, c in enumerate(env.calls) if c[:2] == ("POST", "/v2/changes"))
+        self.assertLess(healthz, propose)
         propose = next(body for method, path, body in env.calls if (method, path) == ("POST", "/v2/changes"))
         self.assertEqual(propose["base_generation"], 1)
         decide = next(body for method, path, body in env.calls if path.endswith("/decide"))
