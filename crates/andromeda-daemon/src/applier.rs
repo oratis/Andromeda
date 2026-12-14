@@ -200,9 +200,17 @@ impl KernelApplier {
                  and 14): roll back again once the kernel serves",
             ));
         };
+        // The endpoint table admits only a person (00 §4.3); anyone else
+        // here is a wiring error, refused before anything moves.
         let proposer = match by {
+            Principal::Operator => "operator",
             Principal::Host => "host",
-            _ => "operator",
+            Principal::Harness | Principal::Tool | Principal::Kernel | Principal::Viewer => {
+                return Err(failure(
+                    "internal",
+                    "a rollback is a person's: the operator's or the host's",
+                ));
+            }
         };
         let store = GenerationStore::open(&self.paths.generations_dir())
             .map_err(|e| failure("internal", format!("the generation store: {e}")))?;
