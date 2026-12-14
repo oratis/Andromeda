@@ -876,7 +876,7 @@ pub enum SessionError {
 `CloseBody`，每一层都拒绝未知字段：v1 `Evidence` 本身收未知字段，所以 `OutcomeBody.evidence` 用本层严格的 `EvidenceBody` 再转成它；污点来源没有 `at` 字段，送来即未知字段）、
 `parse`（请求体解析不了——JSON 不合法、缺字段、任何一层的未知字段、非法 ID——一律 400 `bad_request`）、
 响应类型（`SessionResponse`、`CloseResponse`；`TaintAck`、`OutcomeAck` 与 T01 `Decision` 原样序列化）
-与上表的映射（`WireError::from(&SessionError)`，`body()` 为 00 §4.4 的形状，`details` 为空时省略）。T04 的处理函数只做解析、调用与这两种序列化。
+与上表的映射（`WireError::from(&SessionError)`，`body()` 为 00 §4.4 的形状，`details` 为空时省略）。T04 的处理函数只做解析、调用与这两种序列化（发布项 42 第一部分：andromedad 的 `session_routes.rs`，经路由的测试 `tests/session_routes.rs`，T04 §4.3 第 12 步）。
 与初稿的差异：`TooManySessions`、`TooDeep` 用 00 §4.4 已登记的 `limit_exceeded`（初稿暂用 `budget_exhausted`，见 §10 第 2 条）；父会话不可用只有一个原因
 `parent_unavailable`，不区分“已关闭”与“不存在”，否则调用方能借此得知别人的会话是否存在。
 **golden** 与检入的文件逐字节比对，每行 `{"shape":…,"body":…}`，`body` 是类型本身的 `serde_json::to_string`（不经 `Value`，所以字段顺序也锁定）；
