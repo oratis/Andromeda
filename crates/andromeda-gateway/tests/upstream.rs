@@ -2047,3 +2047,128 @@ async fn the_probe_cache_does_not_cross_generations() {
         .unwrap();
     assert_eq!(asked(), after_first + 1, "a new generation asks again");
 }
+
+/// A coordinator finding (item 39): a `models` probe's list request names no
+/// model, so G11 never saw the probed one, and the harness was told
+/// `model_listed` for any name, routed or not. Now, for a caller admitted
+/// as a route, the list request carries the probed model:
+/// - unrouted: refused before anything is sent, audited as the harness's
+///   (`model_not_routed`); the result has no `model_listed`, and the key's
+///   `last_probe` is left alone;
+/// - routed: listed as before;
+/// - no model: the list alone, nothing to judge;
+/// - the operator's probe of the same unrouted model is still asked (G11 is
+///   not its), and its cached list never answers the harness.
+#[tokio::test]
+async fn a_harness_list_probe_is_route_admitted_by_its_model() {
+    use andromeda_core::ProviderId;
+    use andromeda_gateway::probe::Prober;
+
+    let ledger = Arc::new(Kept::default());
+    let audit = Arc::new(Audited::default());
+    let harness = start_metered(
+        Arc::clone(&ledger) as Arc<dyn UsageLedger>,
+        Arc::clone(&audit) as Arc<dyn GatewayAudit>,
+    )
+    .await;
+    let metering = Arc::clone(harness.metering.as_ref().unwrap());
+    let prober = Prober::new(Arc::clone(&metering), Arc::clone(&harness.secrets));
+    let anthropic = ProviderId::new("anthropic").unwrap();
+    let now = Utc::now();
+    let lists = || {
+        harness
+            .mock
+            .requests()
+            .iter()
+            .filter(|request| request.host == "api.anthropic.com")
+            .count()
+    };
+    let key = SecretName::new("anthropic_api_key").unwrap();
+
+    // The operator's list (G11 is not its) is cached for every model.
+    let operator = prober
+        .probe(
+            &harness.models,
+            &anthropic,
+            Some("claude-not-routed"),
+            Principal::Operator,
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(operator.ok, "{operator:?}");
+    assert!(operator.model_listed.is_some(), "{operator:?}");
+    let last_probe = harness.secrets.meta(&key).unwrap().last_probe;
+
+    // The harness, an unrouted model: refused, nothing sent, nothing listed.
+    let before = lists();
+    let refused = prober
+        .probe(
+            &harness.models,
+            &anthropic,
+            Some("claude-not-routed"),
+            Principal::Harness,
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(!refused.ok, "{refused:?}");
+    assert_eq!(refused.model_listed, None, "{refused:?}");
+    assert_eq!(lists(), before, "nothing reached the provider");
+    assert_eq!(
+        harness.secrets.meta(&key).unwrap().last_probe,
+        last_probe,
+        "a probe the gateway refused itself is not the key's last probe"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let entry = audit
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry.principal == Principal::Harness
+                && entry.data["token_label"] == "probe"
+                && entry.data["reason"] == "model_not_routed"
+        })
+        .map(|entry| entry.data.clone())
+        .expect("the harness's refused list probe is audited as the harness's");
+    assert_eq!(entry["model"], "claude-not-routed");
+
+    // The harness, the routed model: the list, and the model in it.
+    let routed = prober
+        .probe(
+            &harness.models,
+            &anthropic,
+            Some("claude-mock-smoke"),
+            Principal::Harness,
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(routed.ok, "{routed:?}");
+    assert_eq!(routed.model_listed, Some(true), "{routed:?}");
+
+    // The harness, no model: the list alone, nothing to judge or claim.
+    let bare = prober
+        .probe(&harness.models, &anthropic, None, Principal::Harness, now)
+        .await
+        .unwrap();
+    assert!(bare.ok, "{bare:?}");
+    assert_eq!(bare.model_listed, None, "{bare:?}");
+
+    // Asked again within 5 s, the unrouted model is still refused: no list
+    // fetched for another model (or by the operator) answers it.
+    let again = prober
+        .probe(
+            &harness.models,
+            &anthropic,
+            Some("claude-not-routed"),
+            Principal::Harness,
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(!again.ok, "{again:?}");
+    assert_eq!(again.model_listed, None, "{again:?}");
+}
