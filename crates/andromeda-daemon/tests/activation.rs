@@ -217,8 +217,10 @@ async fn a_posture_snapshot_keeps_the_reloaded_rules() {
 
 /// The ports other tracks bring fail, each saying what it waits for, so
 /// a change that needs one is rolled back rather than taken as verified;
-/// not knowing whether the route's key is stored does not skip
-/// `model.route`.
+/// parts without a model gateway say so for `reload.gateway` and
+/// `model.route`, and not knowing whether the route's key is stored does
+/// not skip `model.route`. `reload.tools` passes: the restart of `lisa`
+/// every tool change plans is its reload (T09 §4.6).
 #[tokio::test]
 async fn other_tracks_ports_fail_and_say_what_is_missing() {
     let k = Kernel::new();
@@ -230,18 +232,20 @@ async fn other_tracks_ports_fail_and_say_what_is_missing() {
         assert!(err.ends_with(what), "{err}");
     };
     not_wired(answers.gateway().await.map(|_| ()), missing::GATEWAY);
-    not_wired(answers.tools().await, missing::TOOLS);
+    assert_eq!(answers.tools().await, Ok(()));
     not_wired(answers.ui_panels().await, missing::UI_PANELS);
     not_wired(answers.restart_channels().await, missing::CHANNELS);
     let limit = Duration::from_secs(1);
     not_wired(
         answers.run(Check::ModelRoute, limit).await,
-        missing::MODEL_ROUTE,
+        missing::GATEWAY,
     );
-    not_wired(
-        answers.run(Check::ToolSelftest("t".into()), limit).await,
-        missing::SELFTEST,
-    );
+    // No executor in these parts: the selftest cannot run, and says so.
+    let selftest = answers
+        .run(Check::ToolSelftest("t".into()), limit)
+        .await
+        .unwrap_err();
+    assert!(selftest.contains("no executor"), "{selftest}");
     not_wired(
         answers.run(Check::PackagesPresent(vec![]), limit).await,
         missing::PACKAGES,
@@ -253,6 +257,55 @@ async fn other_tracks_ports_fail_and_say_what_is_missing() {
     assert!(answers.restart_lisa().await.is_err());
     assert!(answers.schedules().await.is_err());
     assert!(answers.run(Check::LisaHealth, limit).await.is_err());
+}
+
+/// `packages.present` with the kernel's package step: the query answers
+/// for the activation's added packages, its error kept (#380 review: it
+/// was never wired, so every real install would fail verification).
+#[tokio::test]
+async fn packages_present_asks_the_package_step() {
+    use andromeda_core::PackageManager;
+    use andromeda_daemon::activation::PresentProbe;
+    use andromeda_daemon::reload::PortFuture;
+    use andromeda_harness::PackageEntry;
+    struct Probe(Mutex<Vec<String>>);
+    impl PresentProbe for Probe {
+        fn present<'a>(
+            &'a self,
+            added: &'a [(PackageManager, PackageEntry)],
+        ) -> PortFuture<'a, Result<(), String>> {
+            let names: Vec<String> = added.iter().map(|(_, e)| e.name.clone()).collect();
+            self.0.lock().unwrap().extend(names.clone());
+            Box::pin(async move {
+                if names.iter().any(|n| n == "gone") {
+                    Err("not installed: npm:gone (Absent)".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+    let k = Kernel::new();
+    let probe = Arc::new(Probe(Mutex::new(Vec::new())));
+    let parts = KernelParts::new(k.paths.clone(), k.context(), None, None)
+        .with_present(Arc::clone(&probe) as Arc<dyn PresentProbe>);
+    let answers = parts.for_generation(g(2));
+    let entry = |name: &str| {
+        let entry: PackageEntry =
+            toml::from_str(&format!("name = \"{name}\"\nversion = \"1.0.0\"\n")).unwrap();
+        (PackageManager::Npm, entry)
+    };
+    let limit = Duration::from_secs(1);
+    answers
+        .run(Check::PackagesPresent(vec![entry("here")]), limit)
+        .await
+        .unwrap();
+    let err = answers
+        .run(Check::PackagesPresent(vec![entry("gone")]), limit)
+        .await
+        .unwrap_err();
+    assert!(err.contains("npm:gone"), "{err}");
+    assert_eq!(*probe.0.lock().unwrap(), ["here", "gone"]);
 }
 
 // ---- the services, through a supervisor ----
