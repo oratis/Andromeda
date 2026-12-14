@@ -308,13 +308,17 @@ async fn a_recorded_failure_is_rolled_back_but_never_a_rollback() {
     assert_eq!(records(&f, "generation.rolled_back").len(), rolled.len());
 }
 
-/// An apply interrupted after its package step ran is undone, but the
-/// packages are not (the executor starts after step 8): its journal stays,
-/// the only record of what may be installed, and the start goes on.
-/// Adversarial: undoing nothing and dropping the journal would forget the
-/// packages.
+/// An apply interrupted after its package step ran is undone at step 8,
+/// but not its packages (the executor starts after step 8). Once the
+/// executor serves, they are undone with the real package step, or, when
+/// that fails (no helper here), recorded for the operator
+/// (`generation.rolled_back`, `interrupted_apply`, `packages_left`) and the
+/// journal acknowledged, so no later apply is refused `recovery_pending`
+/// for good (#380 review blocker). Adversarial: dropping the journal
+/// without that record would forget the packages; keeping it would block
+/// every apply.
 #[tokio::test]
-async fn an_interrupted_package_run_keeps_its_journal() {
+async fn an_interrupted_package_run_is_left_for_the_operator_once_the_executor_serves() {
     let f = fixture!();
     let paths = started(&f).await;
     let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
@@ -342,7 +346,108 @@ async fn an_interrupted_package_run_keeps_its_journal() {
     );
     kernel.stop("test").await;
     assert_eq!(current(&paths), g(1));
-    assert_eq!(journals(&paths), 1, "the packages are still to undo");
+    let left = records(&f, "generation.rolled_back")
+        .into_iter()
+        .find(|r| r["data"]["reason"] == "interrupted_apply")
+        .expect("the packages are recorded for the operator");
+    assert_eq!(left["change"], json!(change));
+    assert_eq!(left["data"]["recovered"], json!(true));
+    assert!(
+        !left["data"]["packages_left"].as_array().unwrap().is_empty(),
+        "{left}"
+    );
+    assert_eq!(journals(&paths), 0, "no later apply is refused for it");
+}
+
+/// A package step whose undo works.
+struct Undoes;
+
+impl apply::PackageStep for Undoes {
+    fn run(
+        &self,
+        _: &ChangeId,
+        _: GenerationId,
+        _: &andromeda_harness::PackageDiff,
+        _: &mut dyn FnMut(&apply::PackageRun) -> Result<(), String>,
+    ) -> Result<apply::PackageRun, apply::PackageFailure> {
+        unreachable!("recovery only undoes")
+    }
+
+    fn undo(
+        &self,
+        _: &ChangeId,
+        _: GenerationId,
+        _: &apply::PackageRun,
+    ) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+}
+
+/// Once the executor serves, an interrupted package run whose undo works is
+/// simply undone: its journal goes, nothing is left for the operator.
+#[tokio::test]
+async fn an_interrupted_package_run_is_undone_once_the_executor_serves() {
+    let f = fixture!();
+    let paths = started(&f).await;
+    // The kernel serves; then an apply is left interrupted in its package
+    // step, and step 8's recovery (no executor) keeps its journal.
+    let kernel = f.boot().await.unwrap();
+    let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
+    let path = paths.changes_dir().join(change.to_string()).join(JOURNAL);
+    let mut journal: Journal = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    journal.phase = Phase::Packages;
+    journal.packages_planned = vec!["install npm:left-pad".into()];
+    journal.packages = Some(apply::PackageRun(json!({"installed": ["left-pad"]})));
+    fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    {
+        let store = store(&paths);
+        {
+            let lock = store.lock().unwrap();
+            store.set_current(&lock, g(1)).unwrap();
+            switch_to(&store, &lock, &Layout::of(&paths), g(1)).unwrap();
+        }
+        apply::recover(&store, &layout(&paths), &NoUndo).unwrap();
+    }
+    assert_eq!(journals(&paths), 1, "step 8 kept it");
+    let before = records(&f, "generation.rolled_back").len();
+    andromeda_daemon::start_recovery::recover_packages(
+        &paths,
+        &kernel.audit,
+        std::sync::Arc::new(Undoes),
+        Utc::now(),
+    )
+    .await;
+    kernel.stop("test").await;
+    assert_eq!(journals(&paths), 0, "undone, so gone");
+    assert_eq!(
+        records(&f, "generation.rolled_back").len(),
+        before,
+        "nothing left for the operator"
+    );
+}
+
+/// Step 8's package step: nothing can be undone yet.
+struct NoUndo;
+
+impl apply::PackageStep for NoUndo {
+    fn run(
+        &self,
+        _: &ChangeId,
+        _: GenerationId,
+        _: &andromeda_harness::PackageDiff,
+        _: &mut dyn FnMut(&apply::PackageRun) -> Result<(), String>,
+    ) -> Result<apply::PackageRun, apply::PackageFailure> {
+        unreachable!("recovery only undoes")
+    }
+
+    fn undo(
+        &self,
+        _: &ChangeId,
+        _: GenerationId,
+        _: &apply::PackageRun,
+    ) -> Result<Vec<String>, String> {
+        Err("the executor is not up".into())
+    }
 }
 
 /// A rollback to generation 1 as T08-11's makes one: a new generation
@@ -1513,4 +1618,383 @@ async fn the_start_verifies_policy_load_with_the_real_parts() {
         .unwrap();
     assert_eq!(policy_load(made).map(|c| c.ok), Some(true), "reset-routes");
     kernel.stop("test").await;
+}
+
+// --- Release item 17: drift adoption waits for the start's verification ------
+
+/// What T12 installs and `andromeda-init` makes, as `tests/drift.rs` sets it
+/// up: the plugin templates and system skills, and `LISA_HOME`.
+fn lisa_installed(paths: &Paths) {
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let factory = paths.defaults_lisa_plugin();
+    copy_tree(
+        std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../integrations/lisa/plugin"
+        )),
+        &factory,
+    );
+    for (name, text) in andromeda_lisa::SYSTEM_SKILLS {
+        let dir = factory.join("system-skills").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), text).unwrap();
+    }
+    fs::create_dir_all(paths.lisa_home()).unwrap();
+}
+
+/// Reverted drift proposed nowhere: there is none here.
+struct NoProposals;
+
+impl andromeda_daemon::drift::DriftProposals for NoProposals {
+    fn propose(
+        &self,
+        _: GenerationId,
+        _: Vec<andromeda_harness::change::WireOp>,
+    ) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn audit_data(f: &Fixture, kind: &str) -> Vec<serde_json::Value> {
+    records(f, kind)
+        .into_iter()
+        .map(|r| r["data"].clone())
+        .collect()
+}
+
+/// `GET /v2/health`'s `generation` (F06 §3.2, #385) and `status`, as an
+/// operator sees them.
+async fn health(f: &Fixture, router: &axum::Router) -> (serde_json::Value, serde_json::Value) {
+    let (status, body) = support::call(router, f.me + 3, "GET", "/v2/health", "").await;
+    assert_eq!(status, 200, "{body}");
+    (body["generation"].clone(), body["status"].clone())
+}
+
+/// Release item 17: P4 (step 13) runs before the start's verification
+/// (after steps 13 and 14), which checks the current generation only. Over
+/// an image update not verified yet (an unverified factory update), free
+/// drift (skill text) is not adopted at P4: an adoption on top would leave
+/// the update never verified. The hold is recorded (`verify_pending`).
+/// `verify_at_start` then records the update's result, and adoption
+/// resumes: the skill text becomes a drift generation on top of the
+/// verified update. Health reflects the result both ways (#385): the
+/// update's `current_verified` is `null` while it waits, `true` once the
+/// start's verification passed.
+#[tokio::test]
+async fn drift_is_adopted_only_after_the_start_verifies_an_image_update() {
+    use andromeda_daemon::drift::DriftGuard;
+    use andromeda_daemon::health_generation::GENERATION_TTL;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let paths = kernel.paths.clone();
+    lisa_installed(&paths);
+    let guard = DriftGuard::new(
+        paths.clone(),
+        kernel.audit.clone(),
+        std::sync::Arc::clone(&kernel.context),
+        600,
+        std::sync::Arc::new(NoProposals),
+    );
+    guard.before_lisa().await.unwrap();
+    // An image update, not verified yet: generation 2, a factory update.
+    let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
+    apply::acknowledge(&layout(&paths), &change).unwrap();
+    set_source(&paths, 2, Source::FactoryUpdate {}, None);
+    assert!(store(&paths).meta(g(2)).unwrap().needs_start_verify());
+    // The kernel names the update throughout, as one started on it does:
+    // a verification that passes names nothing new.
+    kernel.context.set_generation(g(2), None);
+    // Free drift: skill text.
+    let skill = paths.lisa_home().join("skills/notes");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "# notes\n").unwrap();
+
+    guard.before_lisa().await.unwrap();
+    assert!(
+        audit_data(&f, "drift.adopted").is_empty(),
+        "not adopted at P4"
+    );
+    assert_eq!(current(&paths), g(2), "the update stays current");
+    let held: Vec<_> = audit_data(&f, "drift.reverted")
+        .into_iter()
+        .filter(|r| r["held"] == "adoption")
+        .collect();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["code"], "verify_pending");
+    assert_eq!(held[0]["generation"], 2);
+    let (generation, status) = health(&f, &router).await;
+    assert_eq!(generation["current"], 2, "{generation}");
+    assert_eq!(
+        generation["current_verified"],
+        serde_json::Value::Null,
+        "not verified yet: {generation}"
+    );
+    assert_eq!(status, "ok", "a hold is not degraded");
+
+    let audit = Audit::default();
+    let (parts, _) = fake(Vec::new());
+    let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .expect("the update is verified at the start");
+    assert!(matches!(done, Verified::FactoryUpdate(_)), "{done:?}");
+    assert!(
+        store(&paths).meta(g(2)).unwrap().verify.unwrap().ok,
+        "recorded"
+    );
+    // The health object is re-read once its TTL is over (#385): the pass
+    // shows within it, with the kernel naming the same generation.
+    let deadline = std::time::Instant::now() + GENERATION_TTL * 5;
+    loop {
+        let (generation, _) = health(&f, &router).await;
+        assert_eq!(generation["current"], 2, "{generation}");
+        if generation["current_verified"] == true {
+            break;
+        }
+        assert_eq!(
+            generation["current_verified"],
+            serde_json::Value::Null,
+            "{generation}"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "health never showed the pass: {generation}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    guard.before_lisa().await.unwrap();
+    let adopted = audit_data(&f, "drift.adopted");
+    assert_eq!(adopted.len(), 1, "adoption resumes: {adopted:?}");
+    assert_eq!(adopted[0]["previous"], 2);
+    let now = current(&paths);
+    assert_eq!(now, g(3));
+    assert!(matches!(
+        store(&paths).meta(now).unwrap().source,
+        Source::Drift {}
+    ));
+    kernel.stop("test").await;
+}
+
+/// Release item 17: the hold looks through drift adoptions already on top
+/// (made before this build, or caught up by step 8): over generation 3, a
+/// drift adoption on an image update (generation 2) not verified yet, drift
+/// is held for generation 2; once 2's verification is recorded, it is not.
+#[tokio::test]
+async fn the_hold_looks_through_drift_adoptions_to_the_generation_in_force() {
+    use andromeda_daemon::drift::{AdoptionHeld, VERIFY_PENDING, adoption_held};
+    let f = fixture!();
+    let paths = started(&f).await;
+    let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
+    apply::acknowledge(&layout(&paths), &change).unwrap();
+    set_source(&paths, 2, Source::FactoryUpdate {}, None);
+    let change = apply_unacknowledged(&paths, 2, "schema = 1\n# three\n");
+    apply::acknowledge(&layout(&paths), &change).unwrap();
+    set_source(&paths, 3, Source::Drift {}, None);
+    assert_eq!(current(&paths), g(3));
+    assert_eq!(
+        adoption_held(&store(&paths)).unwrap(),
+        Some(AdoptionHeld {
+            code: VERIFY_PENDING,
+            generation: g(2),
+        })
+    );
+    set_verify(&paths, 2, true);
+    assert_eq!(adoption_held(&store(&paths)).unwrap(), None);
+}
+
+/// Release item 17 (fail closed): a factory update whose verification at
+/// the start recorded a failure stays current, for a person; free drift is
+/// not adopted on top of it (`current_unverified`: #385's `failed_in_force`
+/// holds a failed generation of any source), scan after scan. The hold is
+/// recorded once per reason: `verify_pending` while the update waits, then
+/// `current_unverified` once its verification failed (#436 review).
+/// Health shows the failure (#385): `current_verified: false`, `degraded`.
+#[tokio::test]
+async fn drift_is_never_adopted_over_a_factory_update_that_failed() {
+    use andromeda_daemon::drift::DriftGuard;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let paths = kernel.paths.clone();
+    lisa_installed(&paths);
+    let guard = DriftGuard::new(
+        paths.clone(),
+        kernel.audit.clone(),
+        std::sync::Arc::clone(&kernel.context),
+        600,
+        std::sync::Arc::new(NoProposals),
+    );
+    guard.before_lisa().await.unwrap();
+    let change = apply_unacknowledged(&paths, 1, "schema = 1\n# two\n");
+    apply::acknowledge(&layout(&paths), &change).unwrap();
+    set_source(&paths, 2, Source::FactoryUpdate {}, None);
+    let skill = paths.lisa_home().join("skills/notes");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "# notes\n").unwrap();
+    guard.before_lisa().await.unwrap();
+    let audit = Audit::default();
+    let (parts, _) = fake(vec!["lisa.health"]);
+    let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .expect("verified at the start");
+    assert!(matches!(done, Verified::FactoryUpdateFailed(_)), "{done:?}");
+
+    for _ in 0..2 {
+        guard.before_lisa().await.unwrap();
+        assert!(audit_data(&f, "drift.adopted").is_empty(), "never adopted");
+        assert_eq!(current(&paths), g(2), "the failed update stays current");
+    }
+    let held: Vec<_> = audit_data(&f, "drift.reverted")
+        .into_iter()
+        .filter(|r| r["held"] == "adoption")
+        .collect();
+    assert_eq!(held.len(), 2, "once per reason: {held:?}");
+    assert_eq!(held[0]["code"], "verify_pending");
+    assert_eq!(held[1]["code"], "current_unverified");
+    assert!(held.iter().all(|h| h["generation"] == 2), "{held:?}");
+    let (generation, status) = health(&f, &router).await;
+    assert_eq!(generation["current"], 2, "{generation}");
+    assert_eq!(generation["current_verified"], false, "{generation}");
+    assert_eq!(status, "degraded");
+    kernel.stop("test").await;
+}
+
+/// #436 review: a change's generation waiting for the start's verification
+/// (a recovered activation) holds adoption as an image update does, until
+/// its result is recorded.
+#[tokio::test]
+async fn a_change_waiting_for_the_starts_verification_holds_adoption() {
+    use andromeda_daemon::drift::{AdoptionHeld, VERIFY_PENDING, adoption_held};
+    let f = fixture!();
+    let (paths, _) = unverified_change(&f).await;
+    assert!(matches!(
+        store(&paths).meta(g(2)).unwrap().source,
+        Source::Change { .. }
+    ));
+    assert_eq!(
+        adoption_held(&store(&paths)).unwrap(),
+        Some(AdoptionHeld {
+            code: VERIFY_PENDING,
+            generation: g(2),
+        })
+    );
+    set_verify(&paths, 2, true);
+    assert_eq!(adoption_held(&store(&paths)).unwrap(), None);
+}
+
+/// #436 review (ADR 0007, fail closed): a chain of drift generations longer
+/// than the walks read never reads as "nothing in force", which would
+/// adopt: both walks fail, and a failure holds the adoption (`may_adopt`).
+/// One generation shorter, the walk reaches the factory generation.
+#[tokio::test]
+async fn a_drift_chain_past_the_walk_bound_holds() {
+    use andromeda_daemon::drift::{DRIFT_WALK_LIMIT, adoption_held, failed_in_force};
+    let f = fixture!();
+    let paths = started(&f).await;
+    let dir = paths.generations_dir();
+    let first: Meta =
+        serde_json::from_slice(&fs::read(dir.join("000001/meta.json")).unwrap()).unwrap();
+    let top = DRIFT_WALK_LIMIT as u64 + 1;
+    for n in 2..=top {
+        let mut meta = first.clone();
+        meta.generation = g(n);
+        meta.parent = Some(g(n - 1));
+        meta.source = Source::Drift {};
+        meta.classification = None;
+        meta.verify = None;
+        let at = dir.join(format!("{n:06}"));
+        fs::create_dir(&at).unwrap();
+        fs::write(at.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+    fs::write(dir.join("current"), format!("{top}\n")).unwrap();
+    let error = adoption_held(&store(&paths)).unwrap_err();
+    assert!(
+        error.contains("drift generations on top of each other"),
+        "{error}"
+    );
+    assert!(failed_in_force(&store(&paths)).is_err());
+    fs::write(dir.join("current"), format!("{}\n", top - 1)).unwrap();
+    assert_eq!(adoption_held(&store(&paths)).unwrap(), None);
+    assert_eq!(failed_in_force(&store(&paths)).unwrap(), None);
+}
+
+// --- egress: a generation tool's facts for its runs (T06 §4.9.3) --------------
+
+/// `andromedad`'s tool lookup (egress wiring part 3): the link path of a
+/// current generation's exposed command tool gives its manifest's hosts in
+/// the allowlist's form, the entry inside the generation's sealed view, and
+/// its argv; any other path is not a tool. Adversarial: a sealed path
+/// outside `harness.d`, or hosts not the manifest's, would let a run reach
+/// what no person approved.
+#[tokio::test]
+async fn the_kernel_looks_a_tool_up_by_its_entry() {
+    use andromeda_executor::ToolLookup as _;
+    let f = fixture!();
+    let paths = started(&f).await;
+    let tool = "schema = 1\nname = \"hello\"\ndescription = \"Say hello\"\nexpose_to_harness = true\n\n\
+        [entry]\ntype = \"command\"\nargv = [\"run.sh\", \"--quiet\"]\n\n[input]\nschema = \"schema/input.json\"\n\n\
+        [requires]\nprofile = \"workspace\"\nnetwork = [\"api.example.test\", \".cdn.example.test\"]\n\n\
+        [limits]\nwall_seconds = 60\nmemory_bytes = 268435456\noutput_bytes = 1048576\n";
+    let first = apply_ops(
+        &paths,
+        1,
+        &json!([
+            {"op": "put", "domain": "andromeda", "path": "tools/hello/tool.toml", "mode": "0644",
+             "content_b64": b64(tool.as_bytes())},
+            {"op": "put", "domain": "andromeda", "path": "tools/hello/run.sh", "mode": "0755",
+             "content_b64": b64(b"#!/bin/sh\necho hello\n")},
+            {"op": "put", "domain": "andromeda", "path": "tools/hello/schema/input.json", "mode": "0644",
+             "content_b64": b64(b"{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}\n")},
+        ]),
+    );
+    let lookup = andromeda_daemon::executor::KernelTools::new(paths.clone());
+    let entry = paths.harness_view().join("tools/hello/run.sh");
+    let found = lookup.tool(&entry, g(2)).unwrap().unwrap();
+    assert_eq!(found.cwd, paths.workspace());
+    let mut hosts = found.hosts.clone();
+    hosts.sort();
+    assert_eq!(hosts, [".cdn.example.test", "api.example.test"]);
+    assert_eq!(found.argv, ["run.sh", "--quiet"]);
+    assert!(
+        found.sealed_program.starts_with(paths.harness_views_dir()),
+        "{}",
+        found.sealed_program.display()
+    );
+    assert!(found.sealed_program.ends_with("tools/hello/run.sh"));
+    assert!(found.sealed_program.is_file());
+    // Not a tool's entry: another file of it, a path elsewhere.
+    for other in [
+        paths.harness_view().join("tools/hello/schema/input.json"),
+        paths.workspace().join("run.sh"),
+    ] {
+        assert_eq!(
+            lookup.tool(&other, g(2)).unwrap(),
+            None,
+            "{}",
+            other.display()
+        );
+    }
+    apply::acknowledge(&layout(&paths), &first).unwrap();
+    // The generation the execution was authorized in, not the store's
+    // current one (#402 review): generation 3 drops the tool; looked up in
+    // 2 it is still 2's, in 3 it is none.
+    apply_ops(
+        &paths,
+        2,
+        &json!([{"op": "delete", "domain": "andromeda", "path": "tools/hello/tool.toml"}]),
+    );
+    assert_eq!(lookup.tool(&entry, g(2)).unwrap(), Some(found));
+    assert_eq!(lookup.tool(&entry, g(3)).unwrap(), None);
 }

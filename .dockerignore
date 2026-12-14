@@ -10,6 +10,7 @@
 !integrations/lisa
 !tests/mock-upstream
 !tests/tools
+!tests/injection
 !tests/footprint/budgets.toml
 !images/linux
 **/target

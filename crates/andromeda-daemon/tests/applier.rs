@@ -311,47 +311,42 @@ async fn before_the_parts_are_up_the_change_waits() {
     k.booted.stop("test").await;
 }
 
-/// A change to `packages.toml` (any content change runs T08-8's package
-/// step, even one with no package in it) waits for T08-10's package step in
-/// andromedad (not wired yet; coordinator, 2026-12-13): 503
-/// `apply_unavailable` with `details.reason: not_wired` and
-/// `details.part: packages`, decided before the change moves. The record
-/// is exactly as it was (not even `applying`), no journal, no generation,
-/// its approval unused; an otherwise identical change without packages
-/// applies. This asserts the refusal: a package change does not apply.
-/// Adversarial: running it with no package step would fail it as
-/// `package_failed` (rolled back) for want of wiring.
+/// A change to `packages.toml` is no longer refused once the kernel has its
+/// package step (`packages.rs`, over the executor): here one adding an apt
+/// package, which asks a person, is approved and applies end to end, the
+/// package left for the next start (no root channel here), the approval
+/// used and the journal acknowledged. Adversarial: answering it
+/// `not_wired` with an executor in place would keep every package change
+/// from applying.
 #[tokio::test]
-async fn a_package_change_waits_for_the_package_step() {
+async fn a_package_change_runs_the_package_step() {
     let mut k = kernel!();
     k.serve_parts(true);
     let before = k.generation();
-    // Names a package (apt is accepted for the next start here), so it
-    // always asks a person: the approval is there to stay unused.
+    // Names a package, so it always asks a person.
     let change = k
         .submit("packages.toml", "schema = 1\n[[apt]]\nname = \"jq\"\n")
         .await;
     assert_eq!(change["state"], "awaiting_approval", "{change}");
-    // The operator approves it.
     let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
     let item = approve(&k, &change).await;
-    let held = k.booted.changes.service.get(id).unwrap();
-    let record = serde_json::to_value(&held).unwrap();
+    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
     assert_eq!(record["state"], "approved", "{record}");
     let (status, answer) = k
         .apply(&json!({"id": record["id"], "digest": record["proposal"]["digest"]}))
         .await;
-    assert_eq!(status, 503, "{answer}");
-    assert_eq!(answer["error"], "apply_unavailable");
-    assert_eq!(answer["details"]["reason"], "not_wired");
-    assert_eq!(answer["details"]["part"], "packages");
-    assert_eq!(k.generation(), before, "nothing switched");
-    assert_eq!(
-        k.store().list().unwrap().len() as u64,
-        before,
-        "no generation"
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["change"]["state"], "applied");
+    let made = before + 1;
+    assert_eq!(k.generation(), made);
+    // No root package channel here: apt is installed at the next start.
+    let findings = answer["change"]["validation"]["findings"]
+        .as_array()
+        .unwrap();
+    assert!(
+        findings.iter().any(|f| f["code"] == "package_next_start"),
+        "{answer}"
     );
-    assert_eq!(k.booted.changes.service.get(id).unwrap(), held, "untouched");
     assert!(
         !k.booted
             .paths
@@ -359,17 +354,110 @@ async fn a_package_change_waits_for_the_package_step() {
             .join(id.to_string())
             .join(andromeda_harness::apply::JOURNAL)
             .exists(),
-        "no journal"
+        "the journal is acknowledged"
     );
     assert!(
-        k.booted.approvals.get(item).unwrap().consumed_at.is_none(),
-        "the approval is unused"
+        k.booted.approvals.get(item).unwrap().consumed_at.is_some(),
+        "the approval is used"
     );
-    // An otherwise identical change, without packages, applies.
-    let schedule = k.submit(SCHEDULE, BEAT).await;
-    let (status, answer) = k.apply(&schedule).await;
-    assert_eq!(status, 200, "{answer}");
-    assert_eq!(answer["change"]["state"], "applied");
+    k.booted.stop("test").await;
+}
+
+/// A change with a package diff whose verification fails is rolled back
+/// through the real package step run backwards (#380 review): the
+/// rollback's own package run keeps its owned apt record (none: the apt
+/// install was deferred, so nothing is Andromeda's to remove), and the
+/// change ends `verification_failed`, not unrecovered. Adversarial: a
+/// rollback that skipped the package step, or failed it, would leave no
+/// record or end unrecovered.
+#[tokio::test]
+async fn a_package_change_that_fails_verification_rolls_its_packages_back() {
+    let mut k = kernel!();
+    k.serve_parts(false);
+    let before = k.generation();
+    let change = k
+        .submit_all(&[
+            (SCHEDULE, BEAT, "0644"),
+            (
+                "packages.toml",
+                "schema = 1\n[[apt]]\nname = \"jq\"\n",
+                "0644",
+            ),
+        ])
+        .await;
+    let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
+    approve(&k, &change).await;
+    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
+    let (status, answer) = k
+        .apply(&json!({"id": record["id"], "digest": record["proposal"]["digest"]}))
+        .await;
+    assert_eq!(status, 422, "{answer}");
+    assert_eq!(
+        answer["details"]["reason"], "verification_failed",
+        "{answer}"
+    );
+    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
+    assert_eq!(record["state"], "rolled_back", "{record}");
+    let rollback = before + 2;
+    assert_eq!(k.generation(), rollback);
+    let owned: Value = serde_json::from_slice(
+        &std::fs::read(
+            k.booted
+                .paths
+                .kernel_dir()
+                .join("packages")
+                .join(andromeda_daemon::packages::OWNED_FILE),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        owned["generations"][rollback.to_string()],
+        json!([]),
+        "{owned}"
+    );
+    k.booted.stop("test").await;
+}
+
+/// Without the executor there is no package step: a change to
+/// `packages.toml` is answered 503 `apply_unavailable`, details
+/// `{reason: not_wired, part: packages}`, before anything moves (#378
+/// condition 2; #380 review): it stays approved, its approval unused, no
+/// generation made. Adversarial: running it with no package step would
+/// make the generation and skip its packages.
+#[tokio::test]
+async fn without_the_executor_a_package_change_is_not_wired_before_applying() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    k.booted
+        .applier
+        .set(Arc::new(andromeda_daemon::applier::KernelApplier::new(
+            k.booted.paths.clone(),
+            k.booted.audit.clone(),
+            k.booted.parts_cell.clone(),
+            None,
+        )));
+    let before = k.generation();
+    let change = k
+        .submit("packages.toml", "schema = 1\n[[apt]]\nname = \"jq\"\n")
+        .await;
+    let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
+    let item = approve(&k, &change).await;
+    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
+    let (status, answer) = k
+        .apply(&json!({"id": record["id"], "digest": record["proposal"]["digest"]}))
+        .await;
+    assert_eq!(status, 503, "{answer}");
+    assert_eq!(answer["error"], "apply_unavailable", "{answer}");
+    assert_eq!(
+        answer["details"],
+        json!({"reason": "not_wired", "part": "packages"}),
+        "{answer}"
+    );
+    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
+    assert_eq!(record["state"], "approved", "{record}");
+    assert!(k.booted.approvals.get(item).unwrap().consumed_at.is_none());
+    assert_eq!(k.generation(), before);
     k.booted.stop("test").await;
 }
 

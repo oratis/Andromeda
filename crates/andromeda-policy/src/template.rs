@@ -3,12 +3,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    path::PathBuf,
 };
 
 use andromeda_core::{
     Budget, CapabilityId, ConfirmationPolicy, EgressControl, Envelope, GenerationId, Grant,
     GrantSource, HostPattern, NetworkNeed, PackageManager, PermissionMode, Posture, PostureKind,
-    Principal, ProviderId, Resource, SessionId, SessionOrigin, Usage, grant::valid_model_pattern,
+    Principal, ProgramSelector, ProviderId, Resource, SessionId, SessionOrigin, Usage,
+    grant::valid_model_pattern,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
@@ -39,11 +41,31 @@ pub struct EnvelopeRequest<'a> {
     pub parent: Option<ParentFacts<'a>>,
     /// Effective model routes from the gateway, never from a harness request.
     pub model_routes: &'a [(ProviderId, Vec<String>)],
+    /// The current generation's exposed command tools (T02 §4.5 "代际工具的
+    /// 授权", T09 §4.6), as the issuer read them from the generation, never
+    /// from a harness request. A subagent copies its parent's grants
+    /// instead; these are not looked at for it.
+    pub tools: &'a [ToolExec],
     /// The envelope a re-issue replaces (T03 §4.9.3), already verified: a
     /// grant for a resource it held continues that grant, and a subagent
     /// keeps what it was lent instead of taking a new share.
     pub replaces: Option<&'a Envelope>,
     pub now: DateTime<Utc>,
+}
+
+/// One command tool the current generation exposes to the harness
+/// (`expose_to_harness = true`, `entry.type = "command"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolExec {
+    pub name: String,
+    /// `$ANDROMEDA_HOME/harness/tools/<name>/<argv[0]>`, absolute.
+    pub program: PathBuf,
+    /// `none` when the manifest's `requires.network` is empty, otherwise
+    /// `allowlist`.
+    pub network: NetworkNeed,
+    /// The manifest's `requires.secrets` is not empty: v0.2.0 grants such a
+    /// tool nothing (no per-program secret channel yet).
+    pub requires_secrets: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -332,6 +354,70 @@ impl Grants<'_> {
     }
 }
 
+impl Grants<'_> {
+    /// T02 §4.5 "代际工具的授权": one `Exec` grant per exposed command tool,
+    /// for exactly its program (`List([path])`), in the workspace, at its
+    /// network level (`none`, or `allowlist` with hosts). Only where one of
+    /// the template's own `Exec` grants (already narrowed by the posture's
+    /// ceiling) has the workspace inside its `cwd_roots`, that network level
+    /// or higher, and no budget: a tool grant carries none, so one under a
+    /// budgeted template grant would outlast that budget (#386 review). The
+    /// template grant's `programs` need not name the tool (T02 owner, #382):
+    /// the tool's program was approved with its tool change, and covering
+    /// what the template's list lacks is what the tool grant is for. It
+    /// takes that grant's confirmation (the strictest, should several
+    /// qualify) and goes through [`Grants::scoped`] like any grant (the
+    /// ceilings). A tool that needs secrets gets nothing; nothing but `Exec`
+    /// is ever added. Past the grant ceiling the remaining tools get no
+    /// grant (their calls are judged uncovered) rather than failing the
+    /// envelope.
+    fn tools(&mut self, policy: &Compiled, tools: &[ToolExec]) -> Result<(), TemplateError> {
+        let workspace = &policy.paths.workspace;
+        for tool in tools.iter().filter(|t| !t.requires_secrets) {
+            let need = tool.network;
+            if !matches!(need, NetworkNeed::None | NetworkNeed::Allowlist)
+                || !tool.program.is_absolute()
+            {
+                continue;
+            }
+            let Some(program) = tool.program.to_str() else {
+                continue;
+            };
+            let confirmation = self
+                .items
+                .iter()
+                .filter_map(|g| match &g.resource {
+                    Resource::Exec {
+                        cwd_roots, network, ..
+                    } if g.budget.is_none()
+                        && need.narrower(*network) == need
+                        && cwd_roots.iter().any(|root| workspace.starts_with(root)) =>
+                    {
+                        Some(g.confirmation)
+                    }
+                    _ => None,
+                })
+                .reduce(ConfirmationPolicy::stricter);
+            let Some(confirmation) = confirmation else {
+                continue;
+            };
+            if self.items.len() >= self.limit {
+                break;
+            }
+            self.scoped(
+                Resource::Exec {
+                    programs: ProgramSelector::List(vec![program.to_owned()]),
+                    cwd_roots: vec![workspace.clone()],
+                    network: need,
+                },
+                confirmation,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 fn inherited(
     policy: &Compiled,
     request: &EnvelopeRequest<'_>,
@@ -396,7 +482,7 @@ fn inherited(
             .as_ref()
             .map(|b| b.half_remaining(parent.grant_usage.get(&g.id).unwrap_or(&zero)));
         if grants.scoped(g.resource.clone(), floor, budget.clone())? {
-            if let (Some(lent), Some(own)) = (&budget, &g.budget)
+            if let (Some(lent), Some(own)) = (&budget, g.budget.as_deref())
                 && own != &Budget::default()
                 && let Some(last) = grants.items.last_mut()
             {
@@ -622,6 +708,9 @@ pub fn envelope_spec(
         .find(|t| t.origin == origin && t.posture == request.posture.kind)
         .ok_or(TemplateError::NoTemplate)?;
     grants.expand_template(policy, template, request.origin)?;
+    // #309's `continued(...)` must run after this, or a re-issue gives the
+    // tool grants new IDs every time.
+    grants.tools(policy, request.tools)?;
     if let Some(old) = request.replaces {
         continued(&mut grants.items, old);
     }

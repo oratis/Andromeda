@@ -259,6 +259,7 @@ impl Default for World {
             packages: ImagePackageManagers {
                 apt_channel: true,
                 programs: vec![PackageManager::Npm],
+                egress_proxy: true,
             },
         }
     }
@@ -742,8 +743,14 @@ fn v8_finds_executable_content() {
     assert!(executable(vec![json!({
         "op": "put", "domain": "lisa", "path": "skills/a/SKILL.md", "mode": "0755", "content_b64": b64(b"# A\n")
     })]));
-    // Plugins and LISA's MCP configuration are executable by path.
+    // Plugins and LISA's MCP configuration are executable by path: a
+    // harness change adding an MCP server, through either, always asks
+    // (T02 §4.10 row 7; T11-15 deferred, the server runs as LISA's child).
     assert!(executable(vec![lisa("mcp.json", b"{\"mcpServers\": {}}")]));
+    assert!(executable(vec![lisa(
+        "plugins/evil/.mcp.json",
+        b"{\"evil\": {\"command\": \"npx\"}}"
+    )]));
     // UI: a launcher with a command, an html panel and its resources.
     let launcher = b"schema = 1\nname = \"top\"\n[action]\ntype = \"command\"\nargv = [\"htop\"]\n";
     assert!(executable(vec![put(
@@ -1154,6 +1161,64 @@ fn v12_gives_the_ring1_direction() {
     );
 }
 
+/// V11 without T06-11's egress proxy (coordinator 2026-12-13, #380
+/// review): an npm, pip or cargo install is refused at proposal
+/// (`manager_unavailable`, saying the proxy is what is missing), not after
+/// approval in the package step; a removal still runs (offline), and apt
+/// is unaffected here. With the proxy the same install is accepted.
+#[test]
+fn v11_refuses_online_installs_without_the_egress_proxy() {
+    let (_dir, layout, store) = home();
+    let mut w = World::default();
+    w.packages.programs = vec![
+        PackageManager::Npm,
+        PackageManager::Pip,
+        PackageManager::Cargo,
+    ];
+    let with = |extra: &str| format!("schema = 1\n[[apt]]\nname = \"jq\"\n{extra}");
+    let installs = [
+        "[[npm]]\nname = \"left-pad\"\nversion = \"1.3.0\"\n",
+        "[[pip]]\nname = \"requests\"\nversion = \"2.32.3\"\n",
+        "[[cargo]]\nname = \"ripgrep\"\nversion = \"14.1.1\"\n",
+    ];
+    for extra in installs {
+        ok(
+            &store,
+            &layout,
+            &w,
+            vec![put("packages.toml", "0644", with(extra).as_bytes())],
+        );
+    }
+    w.packages.egress_proxy = false;
+    for extra in installs {
+        let (code, message) = rejected(
+            &store,
+            &layout,
+            &w,
+            vec![put("packages.toml", "0644", with(extra).as_bytes())],
+        );
+        assert_eq!(code, "manager_unavailable", "{message}");
+        assert!(message.contains("egress proxy"), "{message}");
+    }
+    // The current generation has an npm package; removing it runs offline.
+    commit(
+        &store,
+        vec![entry(
+            &store,
+            Domain::Andromeda,
+            "packages.toml",
+            0o644,
+            with(installs[0]).as_bytes(),
+        )],
+    );
+    ok(
+        &store,
+        &layout,
+        &w,
+        vec![put("packages.toml", "0644", with("").as_bytes())],
+    );
+}
+
 /// V11 (T06 §4.4.3; coordinator, 2026-12-06): pip and cargo run on the
 /// `package-install` profile, but only where the running image has them
 /// (`manager_unavailable` otherwise; the v0.2 `cli` image ships npm only);
@@ -1213,6 +1278,12 @@ fn v11_defers_apt_and_refuses_what_cannot_run() {
             .expect("a next-start warning");
         assert_eq!(warning.severity, Severity::Warning);
         assert!(warning.message.contains("apt:"), "{}", warning.message);
+        // The next start installs; it never removes (#380 review).
+        assert!(
+            warning.message.contains("stays installed"),
+            "{}",
+            warning.message
+        );
         assert!(
             !p.classification.packages.is_empty(),
             "{:?}",

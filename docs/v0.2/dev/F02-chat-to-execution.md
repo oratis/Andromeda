@@ -194,6 +194,7 @@ LISA            G                                  D
 | `bash` 输入或结果超过约 128 KiB | 输入过大：`[hook blocked] hook error: spawn E2BIG`；结果过大：照常显示（被 LISA 截到 64 KB） | LISA 用环境变量传钩子载荷（T11 F1）；系统技能提示分块；L9 修复 |
 | 任务引擎里的命令 | 任务运行中的 `bash` 报错“工作目录在 LISA_HOME” | M1 限制（T11 F18、§4.8.3） |
 | 导入的旧会话以 `danger-full-access` 创建 | `bash` 被拒，提示新建对话 | T11 §4.5.2 第 4a 步 |
+| **第三方 MCP 服务器（v0.2.0）** | `andromeda doctor` 的 `mcp_servers` 一项列出它们的名字并警告：本版本里它们**不在执行器的沙箱中**，本地服务器作为 LISA 自己的子进程、不经沙箱运行，拿得到 LISA 的模型网关令牌与 `LISA_WEB_TOKEN`，能连 LISA 的 Web 服务（机主级）、模型网关与 LISA 能连的一切；让 LISA 新增一个总会先问你 | 每次工具调用照常经 gate 判定、结果给会话打污点（`third_party_mcp`）；服务器进程本身内核看不见，`andromeda mcp wrap` 在 v0.2.x（T11 §4.4.4 末尾） |
 
 ## 7. 平台差异
 
