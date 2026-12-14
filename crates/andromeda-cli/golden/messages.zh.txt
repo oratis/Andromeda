@@ -277,6 +277,82 @@
 [Gen::Source] 出厂层更新
 [Gen::Source] imported
 [Gen::Source] 未知
+[Change::ListColumns] ID	状态	基于代际	提出者	标题
+[Change::NoChanges] 没有匹配的变更
+[Change::Head] 变更 5d21aa07-0000-4000-8000-000000000000 · awaiting_approval · 新增 repo_digest 工具
+[Change::Head] 变更 5d21aa07 · applied
+[Change::Facts] 基于代际 17 · 提出者 harness（会话 ses_01J） · 来自有污点的会话
+[Change::Facts] 基于代际 ? · 提出者 ?
+[Change::Facts] 基于代际 17 · 提出者 operator · 污点：?
+[Change::Rationale] 理由：用户要求能快速了解陌生仓库
+[Change::Classification] ring2 · 既不放宽也不收紧 · tool · 含可执行内容 · 新增出网：api.github.com · 新引用的密钥：github_token · 软件包：apt:ripgrep
+[Change::Classification] ring1 · 放宽 · policy_rule · 不含可执行内容 · 新增出网：无 · 新引用的密钥：无 · 软件包：无
+[Change::Classification] ring1 · 收紧 · ? · 是否含可执行内容：? · 新增出网：? · 新引用的密钥：? · 软件包：?
+[Change::Classification] ? · sideways · policy_rule · 不含可执行内容 · 新增出网：无 · 新引用的密钥：无 · 软件包：无
+[Change::NoClassification] 归类：andromedad 的应答里没有
+[Change::Finding]   校验 warning secret_missing tools/x/tool.toml：the secret github_token is not stored yet
+[Change::Finding]   校验 error invalid_change
+[Change::Decision] 策略判定：ask（executable_content: the change has executable content）
+[Change::Decision] 策略判定：allow
+[Change::Operation]   put andromeda/tools/repo_digest/repo-digest 0755（可执行）
+[Change::Operation]   delete lisa/skills/old/SKILL.md
+[Change::Digest] 摘要 0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e
+[Change::Outcome] 结果：代际 18
+[Change::Outcome] 结果：失败：verify_failed: lisa.health
+[Change::Outcome] 结果：无法读取
+[Change::Effects] 影响：重启 lisa · 新增出网 api.github.com · 新引用的密钥 github_token · 安装 ripgrep · 移除 无
+[Change::Effects] 影响：重启 无 · 新增出网 无 · 新引用的密钥 无 · 安装 无 · 移除 无
+[Change::Effects] 影响：重启 ? · 新增出网 ? · 新引用的密钥 ? · 安装 ? · 移除 ?
+[Change::Confirmation] 需要人批准后才能应用：executable_content: the change has executable content
+[Change::Confirmation] 无需批准；用 `andromeda change apply` 应用。
+[Change::Confirmation] andromedad 没有说明是否需要人批准。
+[Change::ApplyTitle] 这会应用下面的变更；发回的摘要就是这里显示的那个。
+[Change::ApplyNeedsYes] 应用变更需要确认：没有终端可确认时请加 --yes
+[Change::ProposePlan] 这会基于代际 17 提出 3 个操作：
+[Change::ProposePlan] 这会基于代际 17 提出 1 个操作：
+[Change::ProposeNeedsYes] 提出变更需要确认：没有终端可确认时请加 --yes
+[Change::BadEntry] 无法读取 andromedad 的应答：有清单条目缺少路径、操作、摘要或权限
+[Change::BadRationale] 理由最多 2000 个字符
+[Change::Withdrawn] 已撤回变更 5d21aa07。
+[Change::Applied] 变更 5d21aa07 已应用为代际 18。
+[Change::Applied] 变更 5d21aa07 已提交应用。
+[Change::NoDigest] andromedad 没有给出这个变更的摘要，无法安全应用
+[Change::NoCurrent] andromedad 没有给出当前代际
+[Change::NoDomain] 目录里既没有 andromeda/ 也没有 lisa/（脚手架的两个域）
+[Change::NothingChanged] 目录内容与当前代际相同，没有可提出的变更
+[Change::TooManyOperations] 共 300 个操作；一个变更最多 256 个
+[Change::TooLarge] 请求体将有 8.6 MiB；一个变更请求最多 8 MiB
+[Change::FileTooLarge] /tmp/new/andromeda/tools/x/big 超过单个文件 2 MiB 的上限
+[Change::NotAFile] /tmp/new/lisa/skills/x/link 不是普通文件（不跟随符号链接）
+[Change::BadPath] /tmp/new/andromeda/x：路径不是 UTF-8，或长于 512 字节
+[Change::BadTitle] 标题须为 1–120 个字符
+[Change::Unreadable] 无法读取 /tmp/new/andromeda：Permission denied (os error 13)
+[Session::Head] 会话 7c3e0000-0000-4000-8000-000000000000 · open · 创建者 harness · 来源 interactive · 模式 auto
+[Session::Head] 会话 7c3e0000 · corrupt
+[Session::Times] 创建于 2026-12-03T15:04:05Z · 到期 2026-12-04T03:04:05Z · 客户端引用 lisa:sess_8f2a
+[Session::Times] 创建于 2026-12-03T15:04:05Z
+[Session::Lineage] 父会话 7c3e0000 · 子会话 9d210000, 9d220000 · 接续自 无 · 被接续为 ?
+[Session::Lineage] 父会话 无 · 子会话 无 · 接续自 无 · 被接续为 无
+[Session::Envelope] 信封：最新
+[Session::Envelope] 信封：已过时（生成之后代际或态势有变）
+[Session::Envelope] 信封：是否最新未知
+[Session::Taint] 污点：web https://example.com
+[Session::Taint] 污点：web https://example.com（另有 3 个来源未保留）
+[Session::Taint] 污点：无
+[Session::Taint] 污点：?（丢弃数：?）
+[Session::Usage] 用量/预算：uses 3/20000 · requests 12/5000
+[Session::Closed] 已于 2026-12-03T16:00:00Z 由 operator 关闭（operator）：done
+[Session::Closed] 已于 2026-12-03T16:00:00Z 由 harness 关闭（harness）
+[Session::Calls] 最近 2 次调用（共 14 次）：
+[Session::Calls] 最近 1 次调用：
+[Session::Call]   2026-12-03T15:21:07Z  7979a783  bash  allow → succeeded · 风险 high · 批准 ap_01J
+[Session::Call]   2026-12-03T15:21:07Z  8a8b0000  web_fetch  ask
+[Session::ClosedNow] 已关闭会话 7c3e0000，连同 2 个子代理会话。
+[Session::ClosedNow] 已关闭会话 7c3e0000，连同 1 个子代理会话。
+[Session::ClosedNow] 会话 7c3e0000 之前已关闭：2026-12-03T16:00:00Z 由 operator 关闭（operator）。
+[Session::ClosedNow] 会话 7c3e0000 已关闭；andromedad 没有说明是否由这次请求关闭。
+[Session::MessageTooLong] 说明最多 200 个字符
+[Session::NoSession] 无法读取 andromedad 的应答：其中没有 `session` 对象
 [Ops::ServicesHeader] 名称	账户	状态	PID	已运行	窗口内重启	内存
 [Ops::ServicesFooter] 共 1 个被管进程。内部组件：gateway ready · spawner ready · scheduler ready
 [Ops::Restarting] 正在重启 lisa（starting）
@@ -452,6 +528,8 @@
 [Exec::Ended] 执行器与沙箱助手失去连接，命令的结果未知
 [Exec::Ended] 命令已结束：rebooted（SIGTERM）
 [Exec::Ended] 命令被信号终止
+[Doctor::SafeModeNeedsPerson] 处于安全模式（因为 lisa）：从第 17 代回到第 15 代需要人来决定：generation 17 was proposed by the operator。在线：`andromeda gen rollback 15`；停掉 andromedad 时：`sudo andromeda rescue rollback --to 15`，再 `sudo andromeda rescue clear-safe-mode`，然后启动 andromedad；要在当前代际上重试：`andromeda services restart lisa`
+[Doctor::SafeModeNeedsPerson] 处于安全模式：从第 ? 代回到第 ? 代需要人来决定。在线：`andromeda gen rollback ?`；停掉 andromedad 时：`sudo andromeda rescue rollback --to ?`，再 `sudo andromeda rescue clear-safe-mode`，然后启动 andromedad；要在当前代际上重试：`andromeda services restart 它扣住的服务`
 [Doctor::ProbeUnreachable] andromedad 不应答（cannot connect to /srv/andromeda/andromedad.sock）。环境报告由 andromedad 采集，带着特权助手的沙箱事实与部署姿态；不经它能查的内容请用 `andromeda doctor`。
 [Doctor::ProbeNotServed] 这个 andromedad 还不提供 GET /v2/posture，没有环境报告可显示
 [Doctor::ProbeHidden] 环境报告只给 operator 与 host 看（挂载的根路径里可能有宿主的用户名）；你是 agent 主体
@@ -570,6 +648,33 @@
 [Doctor::OfflineStartupFailure] 启动     最近一次启动失败：config_invalid：bad toml。
 [Doctor::OfflineCheck] 自检     andromedad --check 以 78 退出：andromedad.toml: unknown key
 [Doctor::OfflineCheck] 自检     andromedad --check 未结束
+[Doctor::FootprintSampling] 正在测量足迹，需要 120 秒……
+[Doctor::FootprintHeader] 足迹自检 · profile cli · container · 预算限额 2 核 / 6.0 GiB · 本机 2.0 GiB · 空闲 ✔ · 窗口 120 s · 预算未校准（目标值，02 §10）
+[Doctor::FootprintHeader] 足迹自检 · profile cli · vm · 预算限额 1.5 核 / 4.0 GiB · 当前不空闲，结果仅供参考 · 单次采样 · 预算已校准
+[Doctor::FootprintHeader] 足迹自检 · profile cli · container · 预算限额 2 核 / 6.0 GiB · 本机 6.0 GiB · 空闲 ? · 窗口 120 s · 预算已校准
+[Doctor::FootprintColumns] 项	实测	预算	结果
+[Doctor::FootprintOver] harness 组 PSS 实测 402.0 MiB，超出预算（≤ 350.0 MiB）
+[Doctor::FootprintBudgets] 无法读取足迹预算，未做测量：No such file or directory (os error 2)
+[Doctor::FootprintSkipped] kernel 组 PSS 未判定（需要 root）
+[Doctor::FootprintSkipped] 启动到可对话 未判定
+[Doctor::FootprintItemName] kernel 组 PSS
+[Doctor::FootprintItemName] 工作集
+[Doctor::FootprintItemName] 空闲 CPU
+[Doctor::FootprintItemName] 授权判定 p99
+[Doctor::FootprintItemName] 启动到可对话
+[Doctor::FootprintNoteText] 需要 root
+[Doctor::FootprintNoteText] 虚拟机形态暂不测量
+[Doctor::FootprintNoteText] 当前不空闲
+[Doctor::FootprintNoteText] 启动后尚未稳定
+[Doctor::FootprintNoteText] andromedad 没有给出
+[Doctor::FootprintNoteText] budgets.toml 里没有预算
+[Doctor::FootprintNoteText] 只有 12 次
+[Doctor::FootprintNoteText] 9,822 次
+[Doctor::FootprintNoteText] 余量 5.7 GiB
+[Doctor::FootprintNoteText] 不含容器运行时
+[Doctor::FootprintNoteText] 无法判断是否空闲
+[Doctor::FootprintNoteText] lisa 之后重启过
+[Doctor::FootprintNoteText] 无法读取：/sys/fs/cgroup/memory.peak: No such file or directory
 [Console::NotOperator] console 只给 operator 用；这个账户是 viewer 主体（见 `andromeda whoami`）
 [Console::NotTerminal] console 需要 stdin 与 stdout 都是终端
 [Console::DumbTerminal] TERM=dumb 时 console 无法绘制
