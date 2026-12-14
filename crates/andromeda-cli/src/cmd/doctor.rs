@@ -352,7 +352,15 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
     } else {
         check("posture.harness", Status::Warn, DoctorMsg::HarnessUnknown)
     });
-    // T11 §4.11: tools can reach LISA's loopback-trusting web server.
+    // T11 §4.11, Q3 (release item 36): can tools reach LISA's
+    // loopback-trusting web server? T07 raises `lisa_web_loopback_trusted`
+    // when nothing closes the owner port, and says what does in
+    // `explain.owner_isolation`: the packet filter (`nft`) or Landlock's
+    // connect rule (`landlock_port`, which binds only the tools the
+    // executor starts; the message says so). Only a named mechanism passes; an
+    // answer without the field (an older andromedad), or `none` or an
+    // unknown value without the reason, confirms nothing (ADR 0007).
+    let isolation = body["explain"]["owner_isolation"].as_str();
     checks.push(if !listed {
         check("posture.lisa_web", Status::Fail, DoctorMsg::DegradedMissing)
     } else if reason("lisa_web_loopback_trusted").is_some() {
@@ -361,9 +369,15 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
             Status::Fail,
             DoctorMsg::LisaWebReachable,
         )
+    } else if let Some(mechanism @ ("nft" | "landlock_port")) = isolation {
+        check(
+            "posture.lisa_web",
+            Status::Pass,
+            DoctorMsg::LisaWebClosed {
+                mechanism: mechanism.to_owned(),
+            },
+        )
     } else {
-        // Nothing reports the code yet (T07 gains it with T11-10): its
-        // absence proves nothing, so this is not a pass (#245 review).
         check(
             "posture.lisa_web",
             Status::Skip,
@@ -2148,9 +2162,52 @@ mod tests {
         assert!(unknown(with("integrity"), report("integrity_unknown")));
     }
 
-    /// #245 re-review: nothing produces `lisa_web_loopback_trusted` yet,
-    /// so its absence is a skip, not a pass; a posture without a
-    /// `degraded` list fails the checks that read it.
+    /// Q3 (release item 36): LISA's owner port passes only when T07 names
+    /// what closes it (`explain.owner_isolation`: `nft` or `landlock_port`)
+    /// and does not raise `lisa_web_loopback_trusted`; the reason fails
+    /// whatever the field says; without the field, or with `none` or an
+    /// unknown value and no reason, nothing is confirmed (skip).
+    #[test]
+    fn the_owner_port_passes_only_when_a_mechanism_closes_it() {
+        let with = |isolation: Value, degraded: Value| {
+            let mut body = healthy();
+            body["explain"] = json!({"owner_isolation": isolation});
+            body["posture"]["degraded"] = degraded;
+            let checks = posture(&Answer::Body(body), "operator", "/x-sandbox/withdrawn.json");
+            let found = checks
+                .into_iter()
+                .find(|c| c.name == "posture.lisa_web")
+                .expect("the check");
+            (found.status, found.message)
+        };
+        let reason = json!([{"code": "lisa_web_loopback_trusted", "message": "x"}]);
+        for mechanism in ["nft", "landlock_port"] {
+            assert_eq!(
+                with(json!(mechanism), json!([])),
+                (
+                    Status::Pass,
+                    DoctorMsg::LisaWebClosed {
+                        mechanism: mechanism.to_owned()
+                    }
+                ),
+                "{mechanism}"
+            );
+            assert_eq!(with(json!(mechanism), reason.clone()).0, Status::Fail);
+        }
+        assert_eq!(with(json!("none"), reason.clone()).0, Status::Fail);
+        for unconfirmed in [json!("none"), json!("smoke"), Value::Null, json!(4)] {
+            assert_eq!(
+                with(unconfirmed.clone(), json!([])),
+                (Status::Skip, DoctorMsg::LisaWebNotReported),
+                "{unconfirmed}"
+            );
+        }
+    }
+
+    /// #245 re-review: without T07's `explain.owner_isolation` the absence of
+    /// `lisa_web_loopback_trusted` proves nothing, so it is a skip, not a
+    /// pass; a posture without a `degraded` list fails the checks that read
+    /// it.
     #[test]
     fn unobserved_and_unlisted_degradations_do_not_pass() {
         let checks = posture_of(&healthy());

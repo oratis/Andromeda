@@ -1827,8 +1827,15 @@ pub(crate) enum DoctorMsg {
     HarnessUnknown,
     /// T11 §4.11: tools can reach LISA's loopback-trusting web server.
     LisaWebReachable,
-    /// Nothing reports whether tools can reach it yet (T11-10).
+    /// Nothing says whether tools can reach it (an andromedad before Q3's
+    /// `explain.owner_isolation`, or no mechanism named).
     LisaWebNotReported,
+    /// LISA's owner port is closed: to the tool account by the packet filter
+    /// (`nft`), or to the tools the executor starts by Landlock's connect
+    /// rule (`landlock_port`) (Q3).
+    LisaWebClosed {
+        mechanism: String,
+    },
     /// The posture has no `degraded` list: what it would say is unknown.
     DegradedMissing,
     /// #187/#188: "integrity unknown" or "integrity", and where to clear it.
@@ -4221,6 +4228,7 @@ mod tests {
             DoctorMsg::HarnessUnknown => "HarnessUnknown",
             DoctorMsg::LisaWebReachable => "LisaWebReachable",
             DoctorMsg::LisaWebNotReported => "LisaWebNotReported",
+            DoctorMsg::LisaWebClosed { .. } => "LisaWebClosed",
             DoctorMsg::DegradedMissing => "DegradedMissing",
             DoctorMsg::ChannelWithdrawn { .. } => "ChannelWithdrawn",
             DoctorMsg::ChannelDetectionOnly => "ChannelDetectionOnly",
@@ -4301,6 +4309,7 @@ mod tests {
         "Identity",
         "LimitsDelegated",
         "LimitsNotDelegated",
+        "LisaWebClosed",
         "LisaWebNotReported",
         "LisaWebReachable",
         "NoNewPrivsClear",
@@ -4579,6 +4588,12 @@ mod tests {
             DoctorMsg::HarnessUnknown,
             DoctorMsg::LisaWebReachable,
             DoctorMsg::LisaWebNotReported,
+            DoctorMsg::LisaWebClosed {
+                mechanism: "nft".into(),
+            },
+            DoctorMsg::LisaWebClosed {
+                mechanism: "landlock_port".into(),
+            },
             DoctorMsg::DegradedMissing,
             DoctorMsg::ChannelWithdrawn {
                 integrity_unknown: true,
