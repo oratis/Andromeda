@@ -24,7 +24,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use andromeda_harness::reload::{Activation, Check, Outcome, ReloadPlan, checks, verify_result};
-use andromeda_harness::store::{StoreLock, VerifyResult};
+use andromeda_harness::store::VerifyResult;
 use tokio::time::Instant;
 
 /// A port's answer.
@@ -146,12 +146,12 @@ impl Verification {
     }
 }
 
-/// Steps 8 and 9 for `a`, under the store's lock (§4.8: the whole apply
-/// holds `generations/.lock`). `selftests`: the changed tools that declare
-/// a selftest in the new generation. Both steps share one deadline,
-/// `limits.total` from now.
+/// Steps 8 and 9 for `a`. Not under the store's lock (item 45, T08 §4.8):
+/// a restarted `lisa`'s preflight takes it; the caller holds it to read
+/// and to record (`activation::verify_with`). `selftests`: the changed
+/// tools that declare a selftest in the new generation. Both steps share
+/// one deadline, `limits.total` from now.
 pub async fn reload_and_verify(
-    _lock: &StoreLock,
     a: &Activation,
     selftests: &BTreeSet<String>,
     reloads: &dyn ReloadPorts,

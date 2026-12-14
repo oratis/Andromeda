@@ -1533,16 +1533,11 @@ async fn a_generation_without_a_default_route_verifies_with_model_route_skipped(
     .unwrap();
     next_generation(&f, &f.home(), &factory, None);
     let answers = kernel_parts.for_generation(generation);
-    let store_dir = tempfile::tempdir().unwrap();
-    let store =
-        andromeda_harness::store::GenerationStore::open(&store_dir.path().join("g")).unwrap();
-    let lock = store.lock().unwrap();
     let activation = Activation {
         kinds: [HarnessKind::ModelRoute].into_iter().collect(),
         ..Activation::default()
     };
     let verified = andromeda_daemon::reload::reload_and_verify(
-        &lock,
         &activation,
         &std::collections::BTreeSet::new(),
         &answers,
@@ -1600,10 +1595,6 @@ async fn a_harness_and_model_change_reloads_and_verifies() {
     .unwrap();
     fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(&next, &link).unwrap();
-    let store_dir = tempfile::tempdir().unwrap();
-    let store =
-        andromeda_harness::store::GenerationStore::open(&store_dir.path().join("g")).unwrap();
-    let lock = store.lock().unwrap();
     let activation = Activation {
         kinds: [HarnessKind::HarnessParam, HarnessKind::ModelRoute]
             .into_iter()
@@ -1613,7 +1604,6 @@ async fn a_harness_and_model_change_reloads_and_verifies() {
     let kernel_parts = kernel.kernel_parts();
     let answers = kernel_parts.for_generation(andromeda_core::GenerationId::new(2).unwrap());
     let verified = andromeda_daemon::reload::reload_and_verify(
-        &lock,
         &activation,
         &std::collections::BTreeSet::new(),
         &answers,

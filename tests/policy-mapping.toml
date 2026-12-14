@@ -1,7 +1,7 @@
 # LISA Warden 映射的共用测试文件（T02 §4.13，验收门 G-E2）。T02、T11、T17 共用。
 #   Rust 侧：cargo test -p andromeda-policy --test mapping（T02-12）；
 #            andromeda-cli 的 gate 翻译测试对每个用例运行 translate(tool, input, cwd)，结果必须等于 actions。
-#   LISA 侧：integrations/lisa/conformance/（T11-14）。
+#   LISA 侧：integrations/lisa/conformance/run.mjs（T11-14），CI 的 ci.yml / lisa-compat 用固定版本的 LISA 跑。
 #
 # 类别是 LISA 的十一个（src/warden/types.ts），Track C 按固定提交的 classify.ts 核对过每个工具的类别（T02 §4.13）。
 # 这里模拟的是 Warden 本身，不含 LISA Web 聊天那一层权限（T11 F8）：Web 聊天里还会多一道 LISA 自己的询问。
@@ -22,6 +22,8 @@
 #              Track C 按 LISA 016c44cf 的 classify 与 evaluate 核对（2026-12-13）。工作区内的 write/edit/apply_patch 算有沙箱
 #              （chat 未带污点即放行），删除、工作区外的写入、bash 以外的执行（含 task）询问；带污点的运行与 channel 类来源是底线。
 #              combined：两层合成——任一拒绝即拒绝，否则任一询问即询问，都放行才执行。
+#   warden_envelope、known_url  只给 LISA 侧（T11-14 的 run.mjs）的上下文，Andromeda 的判定不读：任务确认过的信封（Warden 的 TaskEnvelope），
+#              URL 已在对话里出现过（Warden 的 isKnownUrl）。省略即没有信封、URL 没出现过。
 #   pending    gate 还翻译不出 actions 时写明原因与负责方：actions 是设计给出的翻译（T11 §4.6），Andromeda 的判定按它检查；
 #              gate 的翻译测试要求这样的用例确实还翻译不出，补上之后去掉 pending。
 #
@@ -159,7 +161,7 @@ expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l0
 id = "pr_status_runs_gh"
 warden = "read"
 tool = "pr_status"
-input = { number = 42 }
+input = { mine = true }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "execute", program = "gh", args = [], cwd = "/workspace/app", env = { mode = "minimal" }, network = "allowlist", write_roots = [], limits = { wall_seconds = 65, output_bytes = 1048576 } }]
 expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l2_strong_isolation", reasons = [] }
@@ -169,7 +171,7 @@ expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l2
 id = "github_issue_list_reads"
 warden = "read"
 tool = "github"
-input = { action = "issue_list", repo = "oratis/Andromeda" }
+input = { action = "issue_list", state = "open" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "external_call", service = "github", operation = "read" }]
 expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required", "needs_confirmation"] }
@@ -197,7 +199,7 @@ expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_ext
 id = "draft_is_reasoning"
 warden = "draft"
 tool = "social_compose"
-input = { text = "v0.2 is out" }
+input = { action = "new_draft", draft = { text = "v0.2 is out" } }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "reason" }]
 expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l0_reasoning", reasons = [] }
@@ -264,7 +266,7 @@ expect = { warden = "ask", andromeda = "allow", combined = "ask", risk = "l0_rea
 id = "takoapi_call_asks"
 warden = "network"
 tool = "takoapi"
-input = { action = "call", agent = "weather" }
+input = { action = "call", slug = "weather", text = "forecast for Berlin" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "network_request", host = "takoapi.com" }]
 expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required"] }
@@ -279,10 +281,10 @@ actions = [{ kind = "external_call", service = "mcp.mail", operation = "send" }]
 expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required", "needs_confirmation"] }
 
 [[case]]
-id = "publish_release_confirms"
+id = "github_pr_merge_confirms"
 warden = "publish"
 tool = "github"
-input = { action = "create_release", repo = "oratis/Andromeda", tag = "v0.2.0" }
+input = { action = "pr_merge", number = 42, merge_method = "squash" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "external_call", service = "github", operation = "publish" }]
 expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required", "needs_confirmation"] }
@@ -418,3 +420,26 @@ input = { path = "/workspace/app/README.md" }
 context = { origin = "heartbeat", posture = "personal", mode = "read_only", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "read_file", path = "/workspace/app/README.md" }]
 expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }
+
+# 上两条 Warden 询问的情形，在 LISA 侧给出放行所需的上下文后各一条（T11-14）：
+# 任务会话里，任务确认过的信封覆盖 exec 时 Warden 预先批准（`preapproved`，policy.ts envelopeCovers）。
+[[case]]
+id = "exec_in_a_task_session_its_envelope_covers"
+warden = "exec"
+tool = "bash"
+input = { command = "cargo test" }
+context = { origin = "task", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
+warden_envelope = { categories = ["exec"] }
+actions = [{ kind = "execute", program = "cargo", args = ["test"], cwd = "/workspace/app", env = { mode = "minimal" }, network = "allowlist", write_roots = [], limits = { wall_seconds = 65, output_bytes = 1048576 } }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l2_strong_isolation", reasons = [] }
+
+# 带污点的会话里，对话里已经出现过的 URL 不是模型自拟的去处（policy.ts isTaintedEgress 只拦没出现过的）：Warden 放行。
+[[case]]
+id = "web_fetch_on_the_allowlist_in_a_tainted_session_to_a_url_already_seen"
+warden = "read"
+tool = "web_fetch"
+input = { url = "https://github.com:443/oratis/Andromeda" }
+context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = true, egress_control = "enforced", cwd = "/workspace/app" }
+known_url = true
+actions = [{ kind = "network_request", host = "github.com", port = 443 }]
+expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l3_external_side_effect", reasons = [] }

@@ -1145,6 +1145,28 @@ fn approvals_route(
     })
 }
 
+/// The session rows T03 §4.8 specifies (release item 42, PR A). `GET
+/// /v2/sessions` (the list) and `POST /v2/sessions/claim` are not mounted
+/// yet (PR B): they answer 404 as before.
+fn sessions_route(
+    method: Option<&axum::http::Method>,
+    path: &str,
+    state: &crate::session_routes::SessionsState,
+) -> Option<MethodRouter> {
+    use crate::session_routes::{authorize, close, create, outcomes, taint};
+    use axum::routing::post;
+    let post_row = method == Some(&axum::http::Method::POST);
+    Some(match path {
+        "/v2/sessions" if post_row => post(create).with_state(state.clone()),
+        "/v2/sessions/{id}" => get(crate::session_routes::get).with_state(state.clone()),
+        "/v2/sessions/{id}/authorize" => post(authorize).with_state(state.clone()),
+        "/v2/sessions/{id}/outcomes" => post(outcomes).with_state(state.clone()),
+        "/v2/sessions/{id}/taint" => post(taint).with_state(state.clone()),
+        "/v2/sessions/{id}/close" => post(close).with_state(state.clone()),
+        _ => return None,
+    })
+}
+
 /// Best effort: `logs/startup-failure.json` (F07 §3.5).
 fn record_failure(paths: &Paths, failure: &StartupFailure, at: DateTime<Utc>) {
     let body = json!({
@@ -2404,7 +2426,17 @@ impl Booted {
             broker: self.approvals.clone(),
             owns: {
                 let sessions = self.session_service.clone();
-                Arc::new(move |id| sessions.as_ref().is_some_and(|s| s.harness_owns(id)))
+                Arc::new(
+                    move |id| -> andromeda_runtime::sessions::PortFuture<'static, bool> {
+                        let sessions = sessions.clone();
+                        Box::pin(async move {
+                            match sessions {
+                                Some(s) => s.harness_owns(id).await,
+                                None => false,
+                            }
+                        })
+                    },
+                )
             },
             stopped: Arc::clone(&self.stopped),
             agents: vec![self.accounts.harness, self.accounts.tool],
@@ -2463,6 +2495,9 @@ impl Booted {
             store: changes.store.clone(),
             layout: changes.layout.clone(),
         };
+        let sessions = crate::session_routes::SessionsState {
+            sessions: self.session_service.clone(),
+        };
         ENDPOINTS
             .iter()
             .filter_map(|e| {
@@ -2497,6 +2532,9 @@ impl Booted {
                         .with_state(Arc::clone(&self.emergency)),
                     (method, path) if path.starts_with("/v2/changes") => {
                         change_route(method, path, &changes)?
+                    }
+                    (method, path) if path.starts_with("/v2/sessions") => {
+                        sessions_route(method.as_ref(), path, &sessions)?
                     }
                     (_, "/v2/harness") => {
                         get(crate::harness_route::get).with_state(harness.clone())
@@ -2855,8 +2893,11 @@ impl Booted {
     /// settles `rolled_back`; a factory update that fails stays current,
     /// its failed result the person's item. Not while safe mode holds
     /// services (their `service.ready` would fail for being held), nor
-    /// without the parts to check against.
-    fn verify_at_start(&self) -> Option<tokio::task::JoinHandle<()>> {
+    /// without the parts to check against. Until the task ends, however it
+    /// ends, applies answer 409 `start_verification_pending` (the window is
+    /// opened here, before `serve`'s listeners accept; coordinator,
+    /// 2026-12-14, #467): the verification holds no journal.
+    pub fn verify_at_start(&self) -> Option<tokio::task::JoinHandle<()>> {
         use crate::activation::{AtStart, Parts as _, Settle, Settled, verify_at_start};
         if self.safe_mode.active() {
             tracing::info!("safe mode: the current generation is not verified at this start");
@@ -2881,7 +2922,9 @@ impl Booted {
         };
         let paths = self.paths.clone();
         let changes = self.changes.service.clone();
+        let window = self.parts_cell.start_verifying();
         Some(tokio::spawn(async move {
+            let _window = window;
             let now = Utc::now();
             let Some(done) = verify_at_start(&settle, &*parts, &paths, now).await else {
                 return;
@@ -2910,7 +2953,7 @@ impl Booted {
                     if let Ok(Some(current)) = settle.store.pointers().map(|p| p.current) {
                         parts.settled(current);
                     }
-                    tracing::error!(%change, %why, "the current generation failed its verification at the start and was not rolled back: it stays, for a person");
+                    tracing::error!(%change, %why, "the current generation was not verified at the start and was not rolled back: it stays, for a person");
                 }
                 AtStart::Change {
                     change,
@@ -2918,6 +2961,20 @@ impl Booted {
                 } => {
                     if let Err(e) = changes.verified_at_start(change, Utc::now()).await {
                         tracing::error!(%change, error = %e, "the verified change's record could not say so");
+                    }
+                }
+                AtStart::Change {
+                    change,
+                    settled: Settled::Superseded { current, .. },
+                } => {
+                    // Another activation made `current` current (applies and
+                    // rollbacks are refused meanwhile, so not an operator's):
+                    // that activation settles itself. Not a failure, so not
+                    // the person's item; the record says why it stays
+                    // unverified (coordinator, 2026-12-14).
+                    tracing::info!(%change, %current, "the change was superseded during the start's verification: nothing rolled back");
+                    if let Err(e) = changes.superseded_at_start(change, Utc::now()).await {
+                        tracing::error!(%change, error = %e, "the superseded change's record could not say so");
                     }
                 }
                 other => tracing::info!(outcome = ?other, "the start's verification is done"),
