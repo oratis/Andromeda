@@ -4300,6 +4300,7 @@ mod tests {
     }
 
     /// The rescue variant's name, for the coverage test.
+    #[allow(clippy::too_many_lines, reason = "one arm per catalog variant")]
     fn rescue_variant(message: &RescueMsg) -> &'static str {
         match message {
             RescueMsg::NeedsRoot => "NeedsRoot",
