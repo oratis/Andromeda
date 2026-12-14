@@ -1830,8 +1830,9 @@ pub(crate) enum DoctorMsg {
     /// Nothing says whether tools can reach it (an andromedad before Q3's
     /// `explain.owner_isolation`, or no mechanism named).
     LisaWebNotReported,
-    /// Tools cannot reach LISA's owner port: the packet filter (`nft`) or
-    /// Landlock's connect rule (`landlock_port`) closes it (Q3).
+    /// LISA's owner port is closed: to the tool account by the packet filter
+    /// (`nft`), or to the tools the executor starts by Landlock's connect
+    /// rule (`landlock_port`) (Q3).
     LisaWebClosed {
         mechanism: String,
     },

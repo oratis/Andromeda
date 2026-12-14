@@ -1295,8 +1295,8 @@ fn doctor(message: &DoctorMsg) -> String {
             "未报告：andromedad 没有说明是什么挡住工具进程经回环连到 LISA 的 Web 服务".to_owned()
         }
         DoctorMsg::LisaWebClosed { mechanism } => match mechanism.as_str() {
-            "nft" => "工具进程连不到 LISA 的机主端口：由数据包过滤（nft）挡住".to_owned(),
-            "landlock_port" => "工具进程连不到 LISA 的机主端口：由 Landlock 的连接规则挡住".to_owned(),
+            "nft" => "工具账户（agent）连不到 LISA 的机主端口：数据包过滤（nft）拒绝它的连接".to_owned(),
+            "landlock_port" => "执行器启动的工具连不到 LISA 的机主端口：由 Landlock 的连接规则挡住（执行器没有启动的进程，如 docker exec -u agent，不在其内）".to_owned(),
             other => format!("工具进程连不到 LISA 的机主端口：{other}"),
         },
         DoctorMsg::DegradedMissing => "姿态里没有降级列表，无法确认这一项".to_owned(),

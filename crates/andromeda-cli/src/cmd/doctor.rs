@@ -356,7 +356,8 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
     // loopback-trusting web server? T07 raises `lisa_web_loopback_trusted`
     // when nothing closes the owner port, and says what does in
     // `explain.owner_isolation`: the packet filter (`nft`) or Landlock's
-    // connect rule (`landlock_port`). Only a named mechanism passes; an
+    // connect rule (`landlock_port`, which binds only the tools the
+    // executor starts; the message says so). Only a named mechanism passes; an
     // answer without the field (an older andromedad), or `none` or an
     // unknown value without the reason, confirms nothing (ADR 0007).
     let isolation = body["explain"]["owner_isolation"].as_str();
