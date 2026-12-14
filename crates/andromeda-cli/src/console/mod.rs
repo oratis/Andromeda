@@ -336,7 +336,7 @@ fn run_keys(client: &Client, output: Output, app: &mut App, key: event::KeyEvent
             Command::Quit => return true,
             Command::Open { id } => {
                 match client.send(Method::Get, &approvals::item_path(&id), None) {
-                    Ok(answer) => app.opened(answer["approval"].clone(), Utc::now()),
+                    Ok(answer) => opened(client, output, app, answer["approval"].clone()),
                     Err(error) => app.failed(failure_text(output, client, &error)),
                 }
             }
@@ -376,6 +376,21 @@ fn run_keys(client: &Client, output: Output, app: &mut App, key: event::KeyEvent
         }
     }
     false
+}
+
+/// An item opened. A pending change is checked against andromedad's record
+/// of it and a fresh preview, as `approvals approve` checks it, and shows
+/// that preview; one that does not check out opens deniable only.
+fn opened(client: &Client, output: Output, app: &mut App, item: Value) {
+    let now = Utc::now();
+    if item["digest_kind"] != "change" || item["state"] != "pending" {
+        return app.opened(item, now);
+    }
+    let digest = item["digest"].as_str().unwrap_or_default().to_owned();
+    match approvals::live_change(output, client, &item, &digest) {
+        Ok(shown) => app.opened(shown, now),
+        Err(refused) => app.opened_unverified(item, sanitize_line(&refused.message), now),
+    }
 }
 
 /// `r`: the shown screen now.

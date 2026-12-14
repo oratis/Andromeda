@@ -1,0 +1,32 @@
+# cargo-fuzz target for the state archive reader (T10-18). Not a member of
+# the root workspace: it has its own workspace and lockfile, so
+# libfuzzer-sys never enters the root Cargo.lock (as the executor's,
+# T06-19). The target calls `andromeda_pax::fuzzing::read`, which the
+# stable smoke test `tests/fuzz_smoke.rs` also runs. See README.md.
+
+[package]
+name = "andromeda-pax-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+andromeda-pax = { path = ".." }
+libfuzzer-sys = "0.4.10"
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "reader"
+path = "fuzz_targets/reader.rs"
+test = false
+doc = false
+bench = false
