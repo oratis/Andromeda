@@ -2893,8 +2893,11 @@ impl Booted {
     /// settles `rolled_back`; a factory update that fails stays current,
     /// its failed result the person's item. Not while safe mode holds
     /// services (their `service.ready` would fail for being held), nor
-    /// without the parts to check against.
-    fn verify_at_start(&self) -> Option<tokio::task::JoinHandle<()>> {
+    /// without the parts to check against. Until the task ends, however it
+    /// ends, applies answer 409 `start_verification_pending` (the window is
+    /// opened here, before `serve`'s listeners accept; coordinator,
+    /// 2026-12-14, #467): the verification holds no journal.
+    pub fn verify_at_start(&self) -> Option<tokio::task::JoinHandle<()>> {
         use crate::activation::{AtStart, Parts as _, Settle, Settled, verify_at_start};
         if self.safe_mode.active() {
             tracing::info!("safe mode: the current generation is not verified at this start");
@@ -2919,7 +2922,9 @@ impl Booted {
         };
         let paths = self.paths.clone();
         let changes = self.changes.service.clone();
+        let window = self.parts_cell.start_verifying();
         Some(tokio::spawn(async move {
+            let _window = window;
             let now = Utc::now();
             let Some(done) = verify_at_start(&settle, &*parts, &paths, now).await else {
                 return;
@@ -2948,7 +2953,7 @@ impl Booted {
                     if let Ok(Some(current)) = settle.store.pointers().map(|p| p.current) {
                         parts.settled(current);
                     }
-                    tracing::error!(%change, %why, "the current generation failed its verification at the start and was not rolled back: it stays, for a person");
+                    tracing::error!(%change, %why, "the current generation was not verified at the start and was not rolled back: it stays, for a person");
                 }
                 AtStart::Change {
                     change,
@@ -2956,6 +2961,20 @@ impl Booted {
                 } => {
                     if let Err(e) = changes.verified_at_start(change, Utc::now()).await {
                         tracing::error!(%change, error = %e, "the verified change's record could not say so");
+                    }
+                }
+                AtStart::Change {
+                    change,
+                    settled: Settled::Superseded { current, .. },
+                } => {
+                    // Another activation made `current` current (applies and
+                    // rollbacks are refused meanwhile, so not an operator's):
+                    // that activation settles itself. Not a failure, so not
+                    // the person's item; the record says why it stays
+                    // unverified (coordinator, 2026-12-14).
+                    tracing::info!(%change, %current, "the change was superseded during the start's verification: nothing rolled back");
+                    if let Err(e) = changes.superseded_at_start(change, Utc::now()).await {
+                        tracing::error!(%change, error = %e, "the superseded change's record could not say so");
                     }
                 }
                 other => tracing::info!(outcome = ?other, "the start's verification is done"),
