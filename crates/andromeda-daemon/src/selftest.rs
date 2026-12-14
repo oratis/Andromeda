@@ -3,17 +3,22 @@
 //! only on exit 0 within its time.
 //!
 //! The run goes through the kernel's own exec path (`Booted.executor`,
-//! `ExecService::start` as `ExecOrigin::Kernel`, as T08's package step
-//! does), never a second one: as the tool account, in the sandbox, under
+//! `ExecService::start` as `ExecOrigin::KernelTool`: the kernel's origin,
+//! as T08's package step uses, with a tool run's environment), never a
+//! second one: as the tool account, in the sandbox, under
 //! the tool's own manifest, as it runs when the harness calls it (T09
 //! §4.6): the program inside the new generation's tool directory, `cwd`
 //! the workspace, the minimal environment, the write roots its
 //! `requires.files` grants, its profile, its memory and output limits, and
-//! the selftest's `timeout_seconds` as the wall clock. Without an executor
-//! the check fails (the change rolls back), saying so.
+//! the selftest's `timeout_seconds` as the wall clock. Its environment is
+//! a tool run's (coordinator 2026-12-13, #402): a private, empty,
+//! read-only HOME, no Python user site, none of `TOOL_RUN_UNSET`; so a
+//! tool that needs a writable HOME fails here, at its Tool change, not
+//! later. Without an executor the check fails (the change rolls back),
+//! saying so.
 //!
 //! **No network** (#387 review): a kernel-origin execution cannot name
-//! hosts (`ExecOrigin::Kernel` carries none), so an `allowlist` run would
+//! hosts (`ExecOrigin::KernelTool` carries none), so an `allowlist` run would
 //! get T06's `Live` egress grant, which the gateway refuses today
 //! (`live_grant_pending`) and which, once it is decided, would reach beyond
 //! the tool's `requires.network`. The selftest runs offline instead: one
@@ -58,7 +63,7 @@ impl SelftestRunner for ExecService {
     ) -> Pin<Box<dyn Future<Output = Result<Ended, String>> + Send + '_>> {
         Box::pin(async move {
             let mut stream = self
-                .start(ExecOrigin::Kernel, request)
+                .start(ExecOrigin::KernelTool, request)
                 .await
                 .map_err(|e| format!("the executor refused it: {e}"))?;
             let mut stderr = String::new();
