@@ -267,10 +267,11 @@ job = "gates"
 # 2026-12-13, release item 36): with IP sockets a run reaches the egress
 # proxy's port and not LISA's owner port; `full` is refused without the
 # packet filter; evidence from tests/release/owner_isolation.py --mode port.
-# Enforced once it first runs green (T17 §4.6).
+# Enforced since its first green run with every probe (49242099424 at
+# c7eca1a4: landlock_port, Landlock ABI 6, kernel 7.0; T17 §4.6).
 [[gate.part]]
 name = "q3"
-enforced = false
+enforced = true
 script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
 job = "gates"
