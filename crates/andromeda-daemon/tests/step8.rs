@@ -2115,3 +2115,29 @@ async fn the_kernel_looks_a_tool_up_by_its_entry() {
     assert_eq!(lookup.tool(&entry, g(2)).unwrap(), Some(found));
     assert_eq!(lookup.tool(&entry, g(3)).unwrap(), None);
 }
+
+/// A tripwire for G-S1 (T17 §4.6, #433 review): its probe accepts 404 for
+/// `POST /v2/generations/rollback` only because this kernel does not mount
+/// that row, so the router answers 404 before any identity check. Once it
+/// is mounted, `tests/adversarial/g-s1-tool-isolation.sh` must require 403
+/// `forbidden` for it (the tool account is not `HUMAN`), and this test goes.
+#[tokio::test]
+async fn g_s1_accepts_404_for_rollback_only_while_it_is_unmounted() {
+    use andromeda_daemon::endpoints::ENDPOINTS;
+    let row = |e: &&andromeda_daemon::endpoints::Endpoint| {
+        e.path() == "/v2/generations/rollback" && e.method() == Some(axum::http::Method::POST)
+    };
+    assert!(
+        ENDPOINTS.iter().any(|e| row(&e)),
+        "the rollback row is in the table"
+    );
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let mounted = kernel.mounted();
+    assert!(mounted.iter().any(|e| e.path() == "/v2/changes/{id}/apply"));
+    assert!(
+        !mounted.iter().any(row),
+        "rollback is mounted now: make G-S1 require 403 for control_rollback and remove this test"
+    );
+    kernel.stop("test").await;
+}
