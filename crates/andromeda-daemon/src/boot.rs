@@ -102,7 +102,7 @@ pub const MAINTAIN_EVERY: Duration = Duration::from_secs(60);
 pub const PENDING_STEPS: [u8; 0] = [];
 
 /// The file under `kernel/keys/` that holds the kernel's Ed25519 seed.
-pub const SIGNING_KEY_FILE: &str = "signing.key";
+pub const SIGNING_KEY_FILE: &str = andromeda_runtime::sessions::SIGNING_KEY_FILE;
 
 /// What the process brings to startup; tests substitute each part.
 pub struct BootEnv {
@@ -1237,6 +1237,9 @@ fn volume_failure(e: &MigrationError) -> StartupFailure {
     let code = e.code();
     let fix = match code {
         "volume_too_new" => "start a newer image, or follow runbook D",
+        "import_pending" => {
+            "run `sudo andromeda state import --resume` (andromedad stopped) to finish or roll back the import"
+        }
         "insufficient_space" => "free space on the state volume and start again",
         "migration_failed" => {
             "report the defect; if the commit had begun, start this release again or undo it with `rescue restore-backup`"
