@@ -1449,6 +1449,503 @@ fn the_link_file_is_golden() {
     assert!(v.dirs.read_link("other").is_err());
 }
 
+// `parse_line` (#406 review follow-up): a session line read straight into
+// its record when `type` comes first, the derived (internally tagged)
+// `Deserialize` deciding everything else. The two must accept and reject
+// exactly the same lines: checked against the derived read, kept here as
+// the oracle, over real lines of every record kind and a fixed-seed
+// corpus of their corruptions.
+
+/// A deterministic generator for the corpus (xorshift64*).
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        usize::try_from(self.next() % u64::try_from(n).unwrap()).unwrap()
+    }
+}
+
+/// An object as its ordered fields, keys and values as JSON text, so the
+/// corpus can reorder, repeat and drop fields (which `Value` cannot hold).
+fn fields_of(object: &Value) -> Vec<(String, String)> {
+    object
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (Value::from(k.as_str()).to_string(), v.to_string()))
+        .collect()
+}
+
+fn object_of(fields: &[(String, String)]) -> String {
+    let inner: Vec<String> = fields.iter().map(|(k, v)| format!("{k}:{v}")).collect();
+    format!("{{{}}}", inner.join(","))
+}
+
+/// `line` with its own fields in written order and `rec` as given.
+fn with_rec(line: &Value, rec: &str) -> String {
+    format!(
+        r#"{{"v":{},"seq":{},"ts":{},"prev":{},"rec":{rec}}}"#,
+        line["v"], line["seq"], line["ts"], line["prev"]
+    )
+}
+
+/// The corpus for one real line: the line, truncations, byte changes, and
+/// structural changes to its record and to the line around it.
+#[allow(clippy::too_many_lines)] // one list of cases
+fn corpus_of(real: &str, rng: &mut Rng) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = vec![real.as_bytes().to_vec()];
+    let bytes = real.as_bytes();
+    let step = (bytes.len() / 48).max(1);
+    for cut in (0..bytes.len()).step_by(step).chain([bytes.len() - 1]) {
+        out.push(bytes[..cut].to_vec());
+    }
+    let noise = [
+        b'{', b'}', b'"', b',', b':', b'0', b'a', b' ', b'\\', b'[', 0xff,
+    ];
+    for _ in 0..48 {
+        let mut changed = bytes.to_vec();
+        let at = rng.below(changed.len());
+        changed[at] = noise[rng.below(noise.len())];
+        out.push(changed);
+    }
+    let line: Value = serde_json::from_str(real).unwrap();
+    let all = fields_of(&line["rec"]);
+    let ty = all.iter().find(|(k, _)| k == r#""type""#).unwrap().clone();
+    let rest: Vec<(String, String)> = all
+        .iter()
+        .filter(|(k, _)| k != r#""type""#)
+        .cloned()
+        .collect();
+    let first = |fields: &[(String, String)]| {
+        let mut f = vec![ty.clone()];
+        f.extend_from_slice(fields);
+        f
+    };
+    let mut recs: Vec<String> = Vec::new();
+    // `type` at every position, repeated, missing, with other values.
+    for k in 0..=rest.len() {
+        let mut f = rest.clone();
+        f.insert(k, ty.clone());
+        recs.push(object_of(&f));
+    }
+    let mut twice = first(&rest);
+    twice.push(ty.clone());
+    recs.push(object_of(&twice));
+    let mut other = first(&rest);
+    other.push((ty.0.clone(), r#""closed""#.into()));
+    recs.push(object_of(&other));
+    recs.push(object_of(&rest));
+    for value in [
+        r#""Call""#,
+        r#""unknown""#,
+        r#""call ""#,
+        "0",
+        "1",
+        "6",
+        "7",
+        "null",
+        "{}",
+        "[]",
+        "true",
+    ] {
+        recs.push(object_of(&first_with(&ty, value, &rest)));
+    }
+    // Unknown fields before `type`, after it, at the end.
+    let unknown = (r#""unknown""#.to_owned(), "1".to_owned());
+    let mut f = vec![unknown.clone()];
+    f.extend(first(&rest));
+    recs.push(object_of(&f));
+    let mut f = first(&rest);
+    f.insert(1, unknown.clone());
+    recs.push(object_of(&f));
+    let mut f = first(&rest);
+    f.push(unknown.clone());
+    recs.push(object_of(&f));
+    // Each field missing, repeated, or of another type.
+    for i in 0..rest.len() {
+        let mut f = rest.clone();
+        f.remove(i);
+        recs.push(object_of(&first(&f)));
+        let mut f = rest.clone();
+        f.push(rest[i].clone());
+        recs.push(object_of(&first(&f)));
+        for value in [
+            r#""x""#,
+            "0",
+            "-1",
+            "1.5",
+            "null",
+            "[]",
+            "{}",
+            "true",
+            "18446744073709551616",
+        ] {
+            let mut f = rest.clone();
+            value.clone_into(&mut f[i].1);
+            recs.push(object_of(&first(&f)));
+        }
+        // An unknown field inside an object value (the envelope, a grant
+        // list's first grant, the decision, ...).
+        if rest[i].1.starts_with('{') && rest[i].1.len() > 2 {
+            let mut f = rest.clone();
+            f[i].1 = format!(r#"{{"unknown":1,{}"#, &rest[i].1[1..]);
+            recs.push(object_of(&first(&f)));
+        }
+        if let Some(grants) = rest[i].1.find(r#""grants":[{"#) {
+            let mut f = rest.clone();
+            let at = grants + r#""grants":[{"#.len();
+            f[i].1 = format!(r#"{}"unknown":1,{}"#, &rest[i].1[..at], &rest[i].1[at..]);
+            recs.push(object_of(&first(&f)));
+        }
+    }
+    // An escaped key, and whitespace.
+    let mut f = first(&rest);
+    f[0].0 = r#""type""#.into();
+    recs.push(object_of(&f));
+    let spaced: Vec<String> = first(&rest)
+        .iter()
+        .map(|(k, v)| format!(" {k} : {v} "))
+        .collect();
+    recs.push(format!("{{ {} }}", spaced.join(" , ")));
+    out.extend(recs.iter().map(|r| with_rec(&line, r).into_bytes()));
+    // The line around the record.
+    let rec = object_of(&first(&rest));
+    for text in [
+        format!(
+            r#"{{"v":{},"seq":{},"ts":{},"prev":{},"rec":{rec},"unknown":1}}"#,
+            line["v"], line["seq"], line["ts"], line["prev"]
+        ),
+        format!(
+            r#"{{"rec":{rec},"v":{},"seq":{},"ts":{},"prev":{}}}"#,
+            line["v"], line["seq"], line["ts"], line["prev"]
+        ),
+        format!(
+            r#"{{"v":{},"seq":{},"seq":{},"ts":{},"prev":{},"rec":{rec}}}"#,
+            line["v"], line["seq"], line["seq"], line["ts"], line["prev"]
+        ),
+        format!(
+            r#"{{"v":{},"seq":{},"ts":{},"prev":{}}}"#,
+            line["v"], line["seq"], line["ts"], line["prev"]
+        ),
+        format!(
+            r#"{{"v":2,"seq":{},"ts":{},"prev":{},"rec":{rec}}}"#,
+            line["seq"], line["ts"], line["prev"]
+        ),
+        format!(
+            r#"{{"v":{},"seq":"1","ts":{},"prev":{},"rec":{rec}}}"#,
+            line["v"], line["ts"], line["prev"]
+        ),
+        format!(
+            r#"{{"v":{},"seq":{},"ts":{},"prev":{},"rec":[]}}"#,
+            line["v"], line["seq"], line["ts"], line["prev"]
+        ),
+        format!(
+            r#"{{"v":{},"seq":{},"ts":{},"prev":{},"rec":null}}"#,
+            line["v"], line["seq"], line["ts"], line["prev"]
+        ),
+        format!(
+            r#"{{"v":{},"seq":{},"ts":{},"prev":{},"rec":{rec}}} trailing"#,
+            line["v"], line["seq"], line["ts"], line["prev"]
+        ),
+    ] {
+        out.push(text.into_bytes());
+    }
+    out
+}
+
+fn first_with(
+    ty: &(String, String),
+    value: &str,
+    rest: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut f = vec![(ty.0.clone(), value.to_owned())];
+    f.extend_from_slice(rest);
+    f
+}
+
+/// Real lines of every record kind, as the writer writes them: a session
+/// with each record (an envelope of 256 grants, calls allowed, denied and
+/// asked, a confirmation, an outcome, an execution, a taint, a re-issue,
+/// the close); then the session records of the golden files (re-encoded,
+/// so their fields are in another order). How many were written.
+async fn real_lines() -> (Vec<String>, usize) {
+    let v = volume();
+    let w = writer(&v);
+    let id = "7979a783-3202-4c37-81e0-5504bb5f00c8".to_owned();
+    let SessionRec::Opened(mut first) = opened(&id, None, 1) else {
+        unreachable!()
+    };
+    first.envelope.grants = (0..256)
+        .map(|n| {
+            serde_json::from_value(json!({
+                "id": format!("7979a783-3202-4c37-8300-{n:012x}"),
+                "resource": {"type": "files", "root": "/workspace", "access": "read"},
+                "issued_to": "harness", "session": id,
+                "issued_at": "2026-12-03T00:00:00Z", "expires_at": null,
+                "confirmation": "never", "budget": null,
+                "source": {"from": "generation", "generation": 1},
+                "signature": {"key_id": "kernel", "sig": "ab".repeat(64)}}))
+            .unwrap()
+        })
+        .collect();
+    let executed = SessionRec::Executed(
+        serde_json::from_value(
+            json!({"call": call_id(1), "exec": "7979a783-3202-4c37-8400-000000000001"}),
+        )
+        .unwrap(),
+    );
+    written(
+        &v,
+        &w,
+        &id,
+        vec![
+            SessionRec::Opened(first),
+            call(1, "allow", 2),
+            decided(2, "deny", 3),
+            decided(3, "ask", 4),
+            confirming(4, 1, 5),
+            outcome(1, 6),
+            executed,
+            tainted(7),
+            resigned(8),
+            closed(9),
+        ],
+    )
+    .await;
+    w.shutdown().unwrap();
+    let mut lines: Vec<String> = fs::read_to_string(events(&v, &id))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let written_lines = lines.len();
+    let golden = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden");
+    for entry in fs::read_dir(golden).unwrap() {
+        for text in fs::read_to_string(entry.unwrap().path()).unwrap().lines() {
+            let Ok(value) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            collect_session_lines(&value, &mut lines);
+        }
+    }
+    (lines, written_lines)
+}
+
+/// `call` with a denying or asking decision, which carries a reason.
+fn decided(n: u32, effect: &str, audit_seq: u64) -> SessionRec {
+    let SessionRec::Call(mut rec) = call(n, "allow", audit_seq) else {
+        unreachable!()
+    };
+    rec.charges.clear();
+    rec.newly_confirmed.clear();
+    rec.decision = serde_json::from_value(json!({"call": call_id(n), "effect": effect,
+        "risk": "l3_external_side_effect",
+        "reasons": [{"code": if effect == "deny" { "no_grant" } else { "mode_ask_mutating" },
+                     "message": "the reason"}],
+        "approval": (effect == "ask").then_some("7979a783-3202-4c37-8500-000000000001"),
+        "constraints": null, "audit_seq": audit_seq}))
+    .unwrap();
+    SessionRec::Call(rec)
+}
+
+/// Every object in `value` shaped as a session line.
+fn collect_session_lines(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(o) => {
+            if ["v", "seq", "ts", "prev", "rec"]
+                .iter()
+                .all(|k| o.contains_key(*k))
+            {
+                out.push(value.to_string());
+            }
+            o.values().for_each(|v| collect_session_lines(v, out));
+        }
+        Value::Array(a) => a.iter().for_each(|v| collect_session_lines(v, out)),
+        _ => {}
+    }
+}
+
+/// `parse_line` accepts and rejects exactly what the derived read does,
+/// with the same value or the same error, over real lines of every record
+/// kind and their corruptions; whatever its direct read takes, the derived
+/// read takes too, the same; and it takes every line the crate writes.
+#[tokio::test]
+async fn the_direct_line_parse_is_the_derived_one() {
+    use andromeda_runtime::sessions::{parse_line, parse_line_direct};
+    let (real, written_lines) = real_lines().await;
+    assert_eq!(written_lines, 10);
+    assert!(real.len() > written_lines, "the golden records too");
+    for line in &real[..written_lines] {
+        assert!(
+            parse_line_direct(line.as_bytes()).is_ok(),
+            "the direct read takes every written line: {}",
+            &line[..line.len().min(200)]
+        );
+    }
+    let mut rng = Rng(0x00c0_ffee_1234_5678);
+    let (mut inputs, mut direct, mut accepted) = (0, 0, 0);
+    for line in &real {
+        for input in corpus_of(line, &mut rng) {
+            inputs += 1;
+            let oracle = serde_json::from_slice::<SessionLine>(&input);
+            let parsed = parse_line(&input);
+            let shown = || String::from_utf8_lossy(&input[..input.len().min(300)]).into_owned();
+            match (&oracle, &parsed) {
+                (Ok(a), Ok(b)) => {
+                    accepted += 1;
+                    assert_eq!(a, b, "{}", shown());
+                }
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string(), "{}", shown()),
+                _ => panic!("oracle {oracle:?} parsed {parsed:?}: {}", shown()),
+            }
+            if let Ok(d) = parse_line_direct(&input) {
+                direct += 1;
+                assert_eq!(
+                    oracle.as_ref().ok(),
+                    Some(&d),
+                    "taken directly: {}",
+                    shown()
+                );
+            }
+        }
+    }
+    // The corpus reaches both sides: lines the direct read takes beyond the
+    // real ones (whitespace, the escaped key), and many it leaves.
+    assert!(inputs > 2_000, "{inputs}");
+    assert!(direct > written_lines, "{direct}");
+    assert!(accepted > direct, "{accepted} {direct}");
+}
+
+/// #441 review: `find_newest` (`GET ?calls=n` past the window) shows a
+/// call decided again once, at the newest place, as a new entry: without
+/// the outcome its earlier decision had, with the one reported after it.
+/// Call 4 (reported) is decided again 45 calls later, after it left a
+/// window of 40; call 46 (reported) while still in it, and reported
+/// again. For each `n` the answer is what a fold whose window kept `n`
+/// shows (`keep_newest`, the read it replaced), and for `n` = 40 the order
+/// is spelled out.
+#[tokio::test]
+async fn find_newest_shows_a_call_decided_again_once_at_the_newest_place() {
+    use andromeda_runtime::sessions::RecentCallView;
+    let v = volume();
+    let w = writer(&v);
+    let mut records = vec![opened(SESSION, None, 1)];
+    let mut audit_seq = 1;
+    let mut next = || {
+        audit_seq += 1;
+        audit_seq
+    };
+    for n in 0..50 {
+        records.push(call(n, "allow", next()));
+        if n % 2 == 0 {
+            records.push(outcome(n, next()));
+        }
+    }
+    records.push(call(4, "allow", next()));
+    records.push(call(46, "allow", next()));
+    records.push(outcome(46, next()));
+    for n in 50..53 {
+        records.push(call(n, "allow", next()));
+    }
+    let seq = u64::try_from(records.len()).unwrap();
+    written(&v, &w, SESSION, records.clone()).await;
+    w.shutdown().unwrap();
+    let id: SessionId = SESSION.parse().unwrap();
+    for n in [RECENT_CALLS, 40, 200] {
+        let mut state = SessionState::first(&line(1, records[0].clone())).unwrap();
+        state.keep_newest(n);
+        for (rec, at) in records[1..].iter().zip(2..) {
+            state.apply(&line(at, rec.clone())).unwrap();
+        }
+        let folded: Vec<RecentCallView> = state.recent.newest(n).map(RecentCallView::of).collect();
+        assert_eq!(v.dirs.find_newest(id, n, seq).unwrap(), folded, "n = {n}");
+    }
+    let read = v.dirs.find_newest(id, 40, seq).unwrap();
+    let shown: Vec<(String, bool)> = read
+        .iter()
+        .map(|c| (c.call.to_string(), c.outcome.is_some()))
+        .collect();
+    let want: Vec<(String, bool)> = [52, 51, 50, 46, 4]
+        .into_iter()
+        .chain((14..50).rev().filter(|n| *n != 46))
+        // Reported: the even calls before 50, but call 4's report was
+        // for its earlier decision.
+        .map(|n| (call_id(n), n < 50 && n != 4 && n % 2 == 0))
+        .collect();
+    assert_eq!(shown, want);
+}
+
+/// #406 review follow-up: the whole-log lookups fold only what their answer
+/// needs (the envelope in force and the one call, or the newest calls),
+/// not the session's state; they still refuse a log that is no session: a
+/// second `opened`, or a first line that is not `opened` (each as the full
+/// fold refused it), so the log is corrupt there as before.
+#[tokio::test]
+async fn whole_log_lookups_still_refuse_a_log_that_is_no_session() {
+    let v = volume();
+    let w = writer(&v);
+    let (twice, headless) = (
+        "7979a783-3202-4c37-81e0-5504bb5f00d1".to_owned(),
+        "7979a783-3202-4c37-81e0-5504bb5f00d2".to_owned(),
+    );
+    written(
+        &v,
+        &w,
+        &twice,
+        vec![
+            opened(&twice, None, 1),
+            call(1, "allow", 2),
+            opened(&twice, None, 3),
+        ],
+    )
+    .await;
+    written(
+        &v,
+        &w,
+        &headless,
+        vec![opened(&headless, None, 4), call(2, "allow", 5)],
+    )
+    .await;
+    w.shutdown().unwrap();
+    // `headless` without its `opened` line, re-chained from genesis.
+    let path = events(&v, &headless);
+    let lines: Vec<String> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let mut rest: Value = serde_json::from_str(&lines[1]).unwrap();
+    rest["seq"] = json!(1);
+    rest["prev"] = json!("0".repeat(64));
+    fs::write(&path, rest.to_string() + "\n").unwrap();
+    let corrupt =
+        |r: Result<(), SessionStoreError>| matches!(r, Err(SessionStoreError::Corrupt { .. }));
+    let id = |s: &str| -> SessionId { s.parse().unwrap() };
+    let call_of = |n: u32| -> andromeda_core::CallId { call_id(n).parse().unwrap() };
+    assert!(corrupt(
+        v.dirs.find_call(id(&twice), call_of(1), 3).map(|_| ())
+    ));
+    assert!(corrupt(v.dirs.find_newest(id(&twice), 200, 3).map(|_| ())));
+    assert!(corrupt(
+        v.dirs
+            .find_call_building(id(&twice), call_of(1), 3)
+            .map(|_| ())
+    ));
+    assert!(corrupt(
+        v.dirs.find_call(id(&headless), call_of(2), 1).map(|_| ())
+    ));
+    assert!(corrupt(
+        v.dirs.find_newest(id(&headless), 200, 1).map(|_| ())
+    ));
+}
+
 // T03-19 (release item 21): `verify_session_logs`, every session log end to
 // end on demand (`audit verify --sessions`).
 
