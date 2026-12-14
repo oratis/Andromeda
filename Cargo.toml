@@ -52,7 +52,7 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 
 # Unified diffs for harness change previews (T08-12).
-similar = { version = "2.7.0", default-features = false, features = ["text"] }
+similar = { version = "3.2.1", default-features = false, features = ["text"] }
 
 # The v2 schema drift tests evaluate `pattern` (T01-12, #322 review). Already in
 # `Cargo.lock` with these dependencies.
