@@ -1,12 +1,16 @@
 //! v2 commands (T10 §4.5). One function per command; each returns a
 //! [`CliError`] carrying its exit code.
 
+pub(crate) mod approvals;
+pub(crate) mod audit;
 pub(crate) mod completions;
 pub(crate) mod control;
 pub(crate) mod doctor;
 pub(crate) mod exec;
 pub(crate) mod keys;
+pub(crate) mod opchange;
 pub(crate) mod rescue;
+pub(crate) mod setup;
 
 use std::path::PathBuf;
 

@@ -726,3 +726,55 @@ class StageScriptTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LisaInstallTests(unittest.TestCase):
+    """T12 §4.2, T11 §4.2.1 (#413): LISA is installed where andromedad looks for it,
+    from integrations/lisa/runtime/, without install scripts."""
+
+    # The FHS layout's lib_dir (andromeda_core::paths, InstallLayout::LinuxFhs).
+    LIB = "/usr/lib/andromeda"
+
+    def lisa_package(self):
+        """`launch::lisa_package`'s path under lib_dir, read from launch.rs itself."""
+        text = (ROOT / "integrations/lisa/src/launch.rs").read_text()
+        body = re.search(r"pub fn lisa_package\(paths: &Paths\) -> PathBuf \{(.*?)\n\}", text, re.S)
+        self.assertIsNotNone(body, "launch.rs has no lisa_package")
+        [relative] = re.findall(r'lib_dir\(\)\.join\("([^"]+)"\)', body.group(1))
+        return f"{self.LIB}/{relative}"
+
+    def test_the_image_puts_lisa_where_the_daemon_reads_it(self):
+        # #391: the image installed lisa/<version> and preflight P1 never found
+        # package.json, so step 13 never started lisa.
+        package = self.lisa_package()
+        self.assertEqual(package, "/usr/lib/andromeda/lisa/node_modules/@oratis/lisa")
+        containerfile = CONTAINERFILE.read_text()
+        self.assertIn("COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa\n", containerfile)
+        for text, needles in [
+            (containerfile, [f"{package}/package.json", f"{package}/dist/cli.js"]),
+            ((IMAGE / "config/lisa.sh").read_text(), [f"{package}/dist/cli.js"]),
+            ((ROOT / "tests/images/test-container-boot.sh").read_text(), [f"{package}/package.json"]),
+        ]:
+            for needle in needles:
+                self.assertIn(needle, text)
+        for path in [CONTAINERFILE, IMAGE / "config/lisa.sh", ROOT / "tests/images/test-container-boot.sh",
+                     ROOT / "tests/images/image_checks.py"]:
+            self.assertNotIn("lisa/current", path.read_text(), path)
+
+    def test_lisa_comes_from_the_runtime_lock_without_install_scripts(self):
+        steps = [tuple((line.split(None, 1) + [""])[:2]) for line in instructions(CONTAINERFILE.read_text())]
+        stage, lisa = None, []
+        for keyword, args in steps:
+            if keyword == "FROM":
+                stage = args.split()[-1]
+            elif stage == "lisa":
+                lisa.append((keyword, args))
+        self.assertIn(("COPY", "integrations/lisa/runtime/package.json integrations/lisa/runtime/package-lock.json ./"),
+                      lisa)
+        runs = " ".join(args for keyword, args in lisa if keyword == "RUN")
+        npm = re.findall(r"npm (\w+)([^&]*)", runs)
+        self.assertEqual([command for command, _ in npm], ["ci"], "only npm ci installs LISA")
+        flags = npm[0][1].split()
+        for flag in ("--omit=dev", "--omit=optional", "--ignore-scripts"):
+            self.assertIn(flag, flags)
+        self.assertNotIn("git", runs.split())

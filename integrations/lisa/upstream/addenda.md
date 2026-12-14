@@ -101,3 +101,64 @@ environment variable (about 128 KiB on Linux). Passing hook payloads on stdin
 Posted 2026-12-06: [comment](https://github.com/oratis/LISA/issues/558#issuecomment-7457831003).
 
 No new requirement; T11-16 (the Improve bridge) stays blocked on this issue.
+
+---
+
+## L11 · path-scoped Warden rules (draft, **not posted**)
+
+> Draft only (T11 §4.10, coordinator 2026-12-13). Posting it on oratis/LISA is
+> an outward action that needs the user's own yes; it has not been posted.
+
+Checked against v0.34.0 (016c44c).
+
+A host that already confines what a tool can touch would like to say "write and
+delete inside the workspace don't ask" without saying it for every path the
+LISA process can write. Today `rules.json` can't express that:
+
+- `categories.write` / `categories.delete` apply to the category wherever the
+  call lands (`src/warden/rules.ts:45`);
+- `targets` match an exact recipient, host or path (`rules.ts:47-49`), so a
+  directory can't be named once for everything below it;
+- `delete` has no sandboxed shortcut in `defaultBehavior` (`policy.ts:151-153`),
+  so even a delete inside a bounded workspace asks in the attended chat, while a
+  write there is auto (`policy.ts:158-163`).
+
+Proposal: a path-scoped rule, e.g.
+
+```json
+{ "paths": [{ "root": "/workspace", "categories": { "write": "auto", "delete": "auto" } }] }
+```
+
+matched on the call's resolved targets (all of them inside `root`, after the
+same realpath handling `classify.ts` already does for `withinWorkspace`),
+loosening only when every target is inside, never applying to Warden's own state
+or the task files, and keeping the taint and remote-origin floors. With it,
+Andromeda's seed could implement its "write and delete in the workspace: allow"
+row exactly instead of leaving workspace deletes asking.
+
+---
+
+## L12 · the proxy bootstrap honours `NO_PROXY` (draft, **not posted**)
+
+> Draft only (T11 §9 #13, coordinator 2026-12-13). Posting it on oratis/LISA
+> is an outward action that needs the user's own yes; it has not been posted.
+> (L11, path-scoped Warden rules, is drafted in #388.)
+
+Checked against v0.34.0 (016c44c).
+
+`src/proxy-bootstrap.ts` (`configureProxyFromEnv`, called first in `cli.ts`)
+installs a global undici `ProxyAgent` whenever `HTTPS_PROXY` or `HTTP_PROXY`
+is set, and that agent sends every `fetch` through the proxy: `NO_PROXY` is
+never read. `cli/pair.ts:95-98` already works around it for its loopback
+calls. A host that gives LISA a proxy for outbound traffic and a model
+endpoint on loopback (`ANTHROPIC_BASE_URL=http://127.0.0.1:…`) then sees the
+model calls, with their keys, arrive at the proxy in absolute form.
+
+Proposal: build the dispatcher with undici's `EnvHttpProxyAgent` (it reads
+`HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, lower-case forms included), or
+check `NO_PROXY` before routing a request through the `ProxyAgent`; keep the
+`Accept-Encoding: identity` workaround for both. Then `pair.ts` needs no
+special case, and a loopback model endpoint is reached directly.
+
+Andromeda serves such requests itself until then: its listener treats an
+absolute-form request to its own origin as an ordinary gateway request.

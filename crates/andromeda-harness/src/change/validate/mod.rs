@@ -183,7 +183,16 @@ pub enum PackageAvailability {
 
 /// Which package managers this deployment can run, and when (V11).
 pub trait PackageManagers {
+    /// Whether `manager`'s packages can be removed (and, unless
+    /// [`PackageManagers::install_availability`] says otherwise, installed).
     fn availability(&self, manager: PackageManager) -> PackageAvailability;
+
+    /// Whether `manager`'s packages can be installed: an install may need
+    /// what a removal does not (the network). [`Self::availability`] unless
+    /// a deployment says otherwise.
+    fn install_availability(&self, manager: PackageManager) -> PackageAvailability {
+        self.availability(manager)
+    }
 }
 
 /// `apt`, `npm`, … as `packages.toml` spells them.
@@ -200,21 +209,28 @@ fn manager_name(manager: PackageManager) -> String {
 /// `package-install` profile (T06 §4.2) when their program is in the
 /// running image: the v0.2 `cli` image ships npm only, so pip and cargo
 /// need their package (`python3-pip`, `cargo`) added through apt first.
-/// `pkg` and `other` have no channel here.
+/// Their installs also need T06-11's egress proxy (the allowlist network):
+/// without it they are refused at proposal (coordinator 2026-12-13, #380
+/// review), not after approval; their removals run offline. `pkg` and
+/// `other` have no channel here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImagePackageManagers {
-    /// T06's `privileged_executor()`, not the helper's `available` alone.
+    /// T06's `privileged_executor()`, not the helper's `available` alone,
+    /// and the egress proxy running (the root channel's index update and
+    /// downloads go through it).
     pub apt_channel: bool,
     /// The managers whose program the running image has
     /// ([`ImagePackageManagers::probe`]).
     pub programs: Vec<PackageManager>,
+    /// T06-11's egress proxy runs (the executor's `ExecConfig.egress`).
+    pub egress_proxy: bool,
 }
 
 impl ImagePackageManagers {
     /// The programs `npm`, `pip3` (or `pip`) and `cargo` found in `dirs`
     /// (the `package-install` profile's `PATH`).
     #[must_use]
-    pub fn probe(apt_channel: bool, dirs: &[&std::path::Path]) -> Self {
+    pub fn probe(apt_channel: bool, egress_proxy: bool, dirs: &[&std::path::Path]) -> Self {
         let has = |names: &[&str]| {
             dirs.iter()
                 .any(|d| names.iter().any(|n| d.join(n).is_file()))
@@ -231,6 +247,7 @@ impl ImagePackageManagers {
         Self {
             apt_channel,
             programs,
+            egress_proxy,
         }
     }
 }
@@ -239,9 +256,13 @@ impl PackageManagers for ImagePackageManagers {
     fn availability(&self, manager: PackageManager) -> PackageAvailability {
         match manager {
             PackageManager::Apt if self.apt_channel => PackageAvailability::Now,
+            // What the next start does (#380 review): `andromeda-init`
+            // installs `[[apt]]`; it removes nothing, and what it installs
+            // is not counted as Andromeda's, so a later removal leaves it.
             PackageManager::Apt => PackageAvailability::NextStart(
                 "the root package channel is off or unavailable here, so apt packages are \
-                 installed or removed at the next start"
+                 installed at the next start; one taken off the list stays installed (an \
+                 operator removes it)"
                     .into(),
             ),
             PackageManager::Npm | PackageManager::Pip | PackageManager::Cargo
@@ -258,6 +279,24 @@ impl PackageManagers for ImagePackageManagers {
             PackageManager::Pkg | PackageManager::Other => PackageAvailability::Unavailable(
                 format!("there is no package channel for {}", manager_name(manager)),
             ),
+        }
+    }
+
+    fn install_availability(&self, manager: PackageManager) -> PackageAvailability {
+        match self.availability(manager) {
+            PackageAvailability::Now
+                if !self.egress_proxy
+                    && matches!(
+                        manager,
+                        PackageManager::Npm | PackageManager::Pip | PackageManager::Cargo
+                    ) =>
+            {
+                PackageAvailability::Unavailable(format!(
+                    "{} installs need the egress proxy, which is not running here",
+                    manager_name(manager)
+                ))
+            }
+            other => other,
         }
     }
 }
@@ -1063,8 +1102,15 @@ impl Check<'_, '_, '_> {
             }
         }
         let (mut deferred, mut why_deferred) = (Vec::new(), None);
-        for (manager, entry) in diff.install.iter().chain(&diff.remove) {
-            match self.v.package_managers.availability(*manager) {
+        let installs = diff.install.iter().map(|e| (e, true));
+        for ((manager, entry), install) in installs.chain(diff.remove.iter().map(|e| (e, false))) {
+            let managers = &self.v.package_managers;
+            let availability = if install {
+                managers.install_availability(*manager)
+            } else {
+                managers.availability(*manager)
+            };
+            match availability {
                 PackageAvailability::Now => {}
                 PackageAvailability::NextStart(why) => {
                     deferred.push(format!("{}: {}", manager_name(*manager), entry.name));
