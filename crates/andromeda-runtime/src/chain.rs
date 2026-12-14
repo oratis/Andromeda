@@ -171,6 +171,14 @@ pub struct ChainedLog {
     durable: u64,
     accept: Accept,
     poisoned: Option<String>,
+    #[cfg(feature = "fault-injection")]
+    injected: Injected,
+}
+
+/// The test hooks' state (`fault-injection` only).
+#[cfg(feature = "fault-injection")]
+#[derive(Debug, Default)]
+struct Injected {
     partial_write: bool,
     sync_failure: bool,
 }
@@ -211,8 +219,8 @@ impl ChainedLog {
             durable: 0,
             accept,
             poisoned: None,
-            partial_write: false,
-            sync_failure: false,
+            #[cfg(feature = "fault-injection")]
+            injected: Injected::default(),
         })
     }
 
@@ -257,8 +265,8 @@ impl ChainedLog {
                 durable,
                 accept,
                 poisoned: None,
-                partial_write: false,
-                sync_failure: false,
+                #[cfg(feature = "fault-injection")]
+                injected: Injected::default(),
             },
             recovery,
         ))
@@ -283,8 +291,8 @@ impl ChainedLog {
             durable: head.offset,
             accept,
             poisoned: None,
-            partial_write: false,
-            sync_failure: false,
+            #[cfg(feature = "fault-injection")]
+            injected: Injected::default(),
         })
     }
 
@@ -313,17 +321,42 @@ impl ChainedLog {
         self.accept
     }
 
-    /// Test hook: the next append writes half its bytes, then fails.
-    #[doc(hidden)]
+    /// Test hook (`fault-injection`): the next append writes half its
+    /// bytes, then fails.
+    #[cfg(feature = "fault-injection")]
     pub fn inject_partial_write(&mut self) {
-        self.partial_write = true;
+        self.injected.partial_write = true;
     }
 
-    /// Test hook: the next sync that has data to sync fails, as a failed
-    /// `fdatasync` would, and poisons the handle.
-    #[doc(hidden)]
+    /// Test hook (`fault-injection`): the next sync that has data to sync
+    /// fails, as a failed `fdatasync` would, and poisons the handle.
+    #[cfg(feature = "fault-injection")]
     pub fn inject_sync_failure(&mut self) {
-        self.sync_failure = true;
+        self.injected.sync_failure = true;
+    }
+
+    /// Whether an injected partial write is due (consumes it).
+    #[cfg(feature = "fault-injection")]
+    fn take_partial_write(&mut self) -> bool {
+        std::mem::take(&mut self.injected.partial_write)
+    }
+
+    #[cfg(not(feature = "fault-injection"))]
+    #[allow(clippy::unused_self)]
+    const fn take_partial_write(&self) -> bool {
+        false
+    }
+
+    /// Whether an injected sync failure is due (consumes it).
+    #[cfg(feature = "fault-injection")]
+    fn take_sync_failure(&mut self) -> bool {
+        std::mem::take(&mut self.injected.sync_failure)
+    }
+
+    #[cfg(not(feature = "fault-injection"))]
+    #[allow(clippy::unused_self)]
+    const fn take_sync_failure(&self) -> bool {
+        false
     }
 
     /// The I/O error that disabled this handle, if any.
@@ -394,8 +427,7 @@ impl ChainedLog {
         let mut bytes = Vec::with_capacity(line.len() + 1);
         bytes.extend_from_slice(line);
         bytes.push(b'\n');
-        let written = if self.partial_write {
-            self.partial_write = false;
+        let written = if self.take_partial_write() {
             self.file
                 .write_all(&bytes[..bytes.len() / 2])
                 .and(Err(io::Error::other("injected partial write")))
@@ -424,7 +456,7 @@ impl ChainedLog {
     pub fn sync(&mut self) -> Result<(), ChainError> {
         self.check_usable()?;
         if !self.is_durable() {
-            let synced = if std::mem::take(&mut self.sync_failure) {
+            let synced = if self.take_sync_failure() {
                 Err(io::Error::other("injected sync failure"))
             } else {
                 self.file.sync_data()

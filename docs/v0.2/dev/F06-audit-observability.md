@@ -66,7 +66,7 @@
   "started_at": "2026-12-03T13:08:02Z", "uptime_seconds": 7980,
   "stopped": {"active": false, "since": null, "by": null},
   "safe_mode": {"active": false, "since": null, "service": null, "needs_person": null},
-  "generation": {"current": 17, "good": 15, "current_tainted": true},
+  "generation": {"current": 17, "good": 15, "current_tainted": true, "current_verified": true},
   "approvals": {"pending": 2, "oldest_pending_age_seconds": 79},
   "posture": {"kind": "disposable", "boundary": "container", "principal_separation": "full",
               "egress_control": "enforced", "degraded_count": 0, "digest": "a03c…"},
@@ -80,8 +80,11 @@
 
 - `image` 取自 `/usr/lib/andromeda/image.json`（T12 §4.6），启动时读一次；文件不存在（开发环境）时为 `null`。
 - `status` 取第一个成立的：`stopped`（紧急停止）→ `audit_unwritable`（T03 写者处于失败态）→ `safe_mode`（F07 §5.1 的标记存在）→
-  `degraded`（姿态有降级原因、特权助手断开、执行器服务没有打开（`executor.open = false`，T06-10）、漂移升级（`drift.escalated`：还原失败、扫描截断等，T08 §4.9、T04 §4.6）、或任一非关键服务 `failed`）→ `ok`。
-- `drift` 只含标志、计数与时间戳（`escalated`、`since`、`unreverted` 与 `truncated` 两个计数、`checked_at`、`interval_seconds`），不含路径、技能名或摘要：health 可读的范围比审计更广，哪些路径还原失败、扫描停在哪里只记在审计（`drift.reverted`）。
+  `degraded`（姿态有降级原因、特权助手断开、执行器服务没有打开（`executor.open = false`，T06-10）、漂移升级（`drift.escalated`：还原失败、扫描截断等，T08 §4.9、T04 §4.6）、当前代际的验证失败（`generation.current_verified == false`）、或任一非关键服务 `failed`）→ `ok`。
+- `generation`：`current` 是当前代际，`good` 是 `good` 指向的代际（没有时为 `null`），`current_tainted` 是当前代际的待复核标记（T08 §4.9），`current_verified` 是当前代际记录的验证结果，不论它的来源（变更、回滚、出厂更新）（`true`、`false`，还没记录时为 `null`；在验证失败的代际（任何来源）上面做的漂移收编不验证，被盖住的失败仍生效，报 `false`）；只有代际编号与标志，没有变更内容与失败详情，所以 viewer 与 tool 得到同一个对象（§3.7）。存储读不了时为 `null`。
+  `current_verified == false` 让 `status` 为 `degraded`，另一个代际成为当前代际时随之消失（同一个代际上后来记下的验证结果至多 2 秒后显示）；`null`（激活之后、验证记录之前的正常状态）不降级。
+  这是守护进程运行中的“要人处理”状态（T04-16）：不写安全模式标记，也不自动回滚（T04 §4.6），由人回滚或批准修正。
+- `drift` 只含标志、计数、时间戳与配置的扫描间隔（`escalated`、`since`、`unreverted` 与 `truncated` 两个计数、`checked_at`、`interval_seconds`），不含路径、技能名或摘要：health 可读的范围比审计更广，哪些路径还原失败、扫描停在哪里只记在审计（`drift.reverted`）。
   `escalated` 在还原或删除失败、视图修不好、扫描截断、出厂的系统技能缺失（`system_skills_missing`）时置位（`lisa` 启动前的 P4 遇到 `lisa_tree_unsafe` 也置位），`since` 是这一段升级里第一次的时间，之后失败的扫描不改它；
   **只有**一次看到全部、什么都没失败的扫描（定时扫描或 P4）清除它，待定的还原变更被批准、拒绝或撤回都不影响它（那是还原找到的内容的去留，不是树的状态）。
   扫描因其他原因跑不了（存储读不了、有未确认的应用日志）既不置位也不清除。所以原因还在就一直是 `degraded`，原因消失后下一次扫描（每 `[drift] scan_interval_seconds`）就清除，不会卡住，也不会在同一原因下来回跳。
@@ -169,6 +172,8 @@ operator、host、viewer 可调（00 §4.3），三者看到的内容相同。
 连接中断或守护进程重启时当作无变化，按 1、2、5、10 秒退避重连（T10 §4.10），`after_seq` 不变所以不会漏记录。新记录唤醒长轮询的延迟目标 ≤ 100 ms（目标值）。
 
 ### 3.5 `audit verify`：按哈希链校验
+
+`audit verify` 只校验内核审计日志（`kernel/audit/`）。会话日志在启动恢复与每次完整读取时从创世起整条校验（关闭会话的载入或 `GET`、`find_newest`、冷路径的整条扫描回退），见 T03 §4.3.3；按需校验会话日志另行跟进。
 
 依据（T03 §4.3.1、§4.4）：分段 `kernel/audit/<首序号,20 位补零>.jsonl` 按首序号排列，链跨分段连续；每条的 `prev` 是上一行**不含结尾换行符的原始字节**的 sha256，首条为 64 个 `0`；
 清理早期分段时先写 `audit.pruned`，再向 `audit/anchors.jsonl` 追加 `{"pruned_through_seq","last_hash","ts"}`，再删文件。

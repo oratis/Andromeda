@@ -143,7 +143,7 @@ pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Actio
         ));
     }
     let actions = if let Some(rest) = tool.strip_prefix("mcp__andromeda__") {
-        andromeda_mcp(rest, input, cwd)?
+        andromeda_mcp(rest, input, cwd, &layout_paths())?
     } else if let Some(rest) = tool.strip_prefix("mcp__") {
         other_mcp(rest)?
     } else if let Some(row) = row(tool) {
@@ -284,15 +284,28 @@ const MAX_EXEC_SECONDS: u64 = 3600;
 
 /// Tools of the `andromeda` MCP server (T09 §4.5.1): `andromeda_exec` runs
 /// a command; the closed list of the others query or go through the change
-/// pipeline, where the real decision is made. Any other name under
+/// pipeline, where the real decision is made. A tool of the current
+/// generation (T09 §4.6, read through `paths`' `harness` link) runs the
+/// `Execute` its manifest describes, the one `andromeda mcp serve` sends
+/// ([`andromeda_harness::tool_call::call`]); a manifest that does not
+/// validate, or an input it cannot pass, is refused. Any other name under
 /// `mcp__andromeda__` (for example a user-configured server that reuses the
 /// name) is an external call like any third-party tool.
-fn andromeda_mcp(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
+fn andromeda_mcp(
+    tool: &str,
+    input: &Value,
+    cwd: &Path,
+    paths: &Paths,
+) -> Result<Vec<Action>, Refusal> {
     if ANDROMEDA_QUERY_TOOLS.contains(&tool) {
         return Ok(vec![Action::Reason]);
     }
     if tool != "andromeda_exec" {
-        return other_mcp(&format!("andromeda__{tool}"));
+        return match andromeda_harness::tool_call::call(paths, tool, input) {
+            Ok(Some(call)) => Ok(vec![call.action]),
+            Ok(None) => other_mcp(&format!("andromeda__{tool}")),
+            Err(reason) => Err(refuse("invalid_tool_input", reason)),
+        };
     }
     let invalid = |message: String| refuse("invalid_tool_input", message);
     let fields = input
@@ -673,7 +686,7 @@ fn network_url(url: &str) -> Result<Action, Refusal> {
     })
 }
 
-fn layout_paths() -> Paths {
+pub(crate) fn layout_paths() -> Paths {
     let layout = install_layout().unwrap_or(InstallLayout::LinuxFhs);
     Paths::for_layout(&layout).expect("the Linux and FreeBSD layouts need no configuration")
 }
@@ -682,6 +695,48 @@ fn layout_paths() -> Paths {
 /// environment.
 fn lisa_home() -> PathBuf {
     layout_paths().lisa_home()
+}
+
+/// A tool manifest for the tests of generation tools (T09 §4.6).
+#[cfg(test)]
+pub(crate) const REPO_DIGEST: &str = r#"
+schema = 1
+name = "repo_digest"
+description = "a digest of a repository"
+taint_output = "repository"
+
+[entry]
+type = "command"
+argv = ["./repo-digest", "--json"]
+
+[requires]
+network = []
+
+[limits]
+wall_seconds = 60
+memory_bytes = 268435456
+output_bytes = 1048576
+"#;
+
+/// A volume whose `harness` link names a view with the one tool
+/// `repo_digest`, `manifest` its `tool.toml`.
+#[cfg(test)]
+pub(crate) fn generation(manifest: &str) -> (tempfile::TempDir, Paths) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let paths = Paths::resolve(
+        &InstallLayout::LinuxFhs,
+        &andromeda_core::paths::PathsConfig {
+            home: Some(dir.path().join("home")),
+            workspace: Some(dir.path().join("workspace")),
+            ..andromeda_core::paths::PathsConfig::default()
+        },
+    )
+    .unwrap();
+    let view = dir.path().join("home/harness.d/3");
+    std::fs::create_dir_all(view.join("tools/repo_digest")).unwrap();
+    std::fs::write(view.join("tools/repo_digest/tool.toml"), manifest).unwrap();
+    std::os::unix::fs::symlink(&view, paths.harness_view()).unwrap();
+    (dir, paths)
 }
 
 #[cfg(test)]
@@ -1150,6 +1205,51 @@ mod tests {
             json_of(&actions("mcp__andromeda__delete_everything", &json!({}), &root).unwrap()),
             json!([{"kind": "external_call", "service": "mcp.andromeda", "operation": "delete"}])
         );
+    }
+
+    /// A tool of the current generation runs the `Execute` its manifest
+    /// describes (T09 §4.6), built by the function `andromeda mcp serve`
+    /// uses, so `/v2/exec` gets what the hook authorized. A manifest that
+    /// does not validate is refused, not passed on as some other server's
+    /// call; a name the generation has no tool for stays an external call.
+    #[test]
+    fn a_generation_tool_runs_its_manifest() {
+        let (_temp, cwd) = cwd();
+        let (_volume, paths) = generation(REPO_DIGEST);
+        let input = json!({"path": "/workspace/app"});
+        let translated = andromeda_mcp("repo_digest", &input, &cwd, &paths).unwrap();
+        let built = andromeda_harness::tool_call::call(&paths, "repo_digest", &input)
+            .unwrap()
+            .unwrap();
+        assert_eq!(translated, vec![built.action]);
+        assert_eq!(
+            json_of(&translated)[0]["program"],
+            json!(
+                paths
+                    .harness_view()
+                    .join("tools/repo_digest/repo-digest")
+                    .display()
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            json_of(&translated)[0]["args"],
+            json!(["--json", r#"{"path":"/workspace/app"}"#])
+        );
+        assert_eq!(
+            json_of(&andromeda_mcp("delete_everything", &json!({}), &cwd, &paths).unwrap()),
+            json!([{"kind": "external_call", "service": "mcp.andromeda", "operation": "delete"}])
+        );
+        let (_broken, broken) = generation(&REPO_DIGEST.replace("[limits]", "[limitz]"));
+        let (code, message) = andromeda_mcp("repo_digest", &input, &cwd, &broken).unwrap_err();
+        assert_eq!(code, "invalid_tool_input");
+        assert!(message.contains("repo_digest"), "{message}");
+        // An input over 64 KiB is refused with a reason, never cut
+        // (coordinator, 2026-12-13: Linux's 128 KiB per argument).
+        let large = json!({"text": "x".repeat(andromeda_harness::tool_call::INPUT_BYTES)});
+        let (code, message) = andromeda_mcp("repo_digest", &large, &cwd, &paths).unwrap_err();
+        assert_eq!(code, "invalid_tool_input");
+        assert!(message.contains("larger than 65536 bytes"), "{message}");
     }
 
     /// Every tool of the `andromeda` server reads as an ordinary `write` to
