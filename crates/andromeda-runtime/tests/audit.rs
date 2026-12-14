@@ -318,6 +318,51 @@ async fn concurrent_appends_rotate_once_per_crossing() {
     );
 }
 
+/// T03-18: 16 concurrent `Sync` appends share the writer's `fdatasync`.
+/// An append that crosses no threshold takes no lock and asks the writer
+/// nothing, so appends reach the writer together; before, each waited for
+/// the one before it (`after_append` took the rotation lock and asked the
+/// writer for its heads every time), one record per sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_sync_appends_share_fsyncs() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let dir = tempfile::tempdir().unwrap();
+    let (audit, writer, _) = start(dir.path(), &settings());
+    let stats = writer.stats();
+    let (records0, syncs0) = (stats.records.load(SeqCst), stats.syncs.load(SeqCst));
+    let mut tasks = Vec::new();
+    for t in 0..16 {
+        let audit = audit.clone();
+        tasks.push(tokio::spawn(async move {
+            for i in 0..40 {
+                audit
+                    .append(
+                        event("service.started", t * 100 + i),
+                        Durability::Sync,
+                        now(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let records = stats.records.load(SeqCst) - records0;
+    let syncs = stats.syncs.load(SeqCst) - syncs0;
+    assert_eq!(records, 640);
+    #[allow(clippy::cast_precision_loss)] // small counts
+    let per_sync = records as f64 / syncs.max(1) as f64;
+    assert!(
+        per_sync >= 2.0,
+        "{records} records in {syncs} syncs: {per_sync:.2} per sync"
+    );
+    audit.settle().await.unwrap();
+    writer.shutdown().unwrap();
+    assert_eq!(verify_all(dir.path()).unwrap().last_seq, 640);
+}
+
 #[tokio::test]
 async fn age_rotation_counts_from_the_first_record_not_the_start() {
     let dir = tempfile::tempdir().unwrap();

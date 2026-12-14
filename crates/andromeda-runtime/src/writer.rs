@@ -69,6 +69,9 @@ pub struct Assigned {
     pub log: LogId,
     pub seq: u64,
     pub hash: String,
+    /// Where its log ends after it (bytes): the audit log decides rotation
+    /// from it without asking the writer (T03-18).
+    pub offset: u64,
 }
 
 /// What a record builder sees: its own `seq` and `prev`, and the records
@@ -810,6 +813,7 @@ impl State {
                         log: append.log.clone(),
                         seq: head.seq,
                         hash: head.hash,
+                        offset: head.offset,
                     });
                     #[cfg(feature = "fault-injection")]
                     if fires(&self.faults.kill_after_writes) {
