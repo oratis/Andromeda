@@ -2316,6 +2316,7 @@ async fn health(
         json!(safe_mode)
     };
     let drift = s.drift.escalation();
+    let held = s.drift.adoption_hold();
     // Numbers and flags only: the same for every principal (F06 §3.7).
     let generation = s.generation.get().await;
     // F06 §3.2: the first that holds. At most `degraded` while a startup
@@ -2365,6 +2366,12 @@ async fn health(
             "checked_at": s.drift.checked_at(),
             // The effective `drift.scan_interval_seconds` (T08 §4.9).
             "interval_seconds": s.drift_interval.as_secs(),
+            // Release item 37: why skill text is not adopted now
+            // (`verify_pending`, `current_unverified`), as the drift
+            // handling last decided, and since when; `null` when it is not
+            // held. A code, not a path: the same for every principal.
+            "adoption_held": held.map(|h| h.code),
+            "adoption_held_since": held.map(|h| h.since),
         },
         "audit": {"tail_seq": tail.as_ref().map(|t| t.seq), "tail_hash": tail.map(|t| t.hash),
                   "writable": writable},

@@ -877,7 +877,12 @@ T08 §4.9 的守护进程一侧与 T11 §4.2.4 的 P2–P4，在 [`drift.rs`](..
     它保持当前，等人回滚或批准修正：守护进程运行中不自动回滚（§4.6）；health 显示为 `generation.current_verified: false`、`status: degraded`（T04-16）。
     生效的代际还没在启动时验证（`needs_start_verify`：变更或出厂层更新的代际，没有验证结果）时也不收编（发布项 17，§4.3 第 8 步）：第 13 步的 P4 早于启动时的验证，收编出的漂移代际会让它不再验证；验证通过后恢复，验证失败则转为上面那条（失败即关闭）。
     还原照做。被扣住的技能正文审计 `drift.reverted{held: "adoption", code, generation, paths}`，`code` 为 `current_unverified`（验证失败的代际）或 `verify_pending`（等启动时的验证），`generation` 是那一代；
-    只在扣住开始或原因变化时写一次，不是每次扫描都写（`verify_pending` 转为 `current_unverified` 时再写一条）；扣住不算升级。`verify_pending` 的扣住不改变 health（没有验证结果不算失败，`status` 不是 `degraded`）。
+    只在扣住开始或原因变化时写一次，不是每次扫描都写（`verify_pending` 转为 `current_unverified` 时再写一条）；扣住不算升级。`verify_pending` 的扣住不让 health 降级（没有验证结果不算失败，`status` 不是 `degraded`）。
+    **health 里看得到扣住**（发布项 37）：`drift.adoption_held` 是扣住的码（`adoption_held` 返回的两个：`verify_pending`、`current_unverified`，没有别的），没有扣住时为 `null`；`drift.adoption_held_since` 是这次扣住开始的时间
+    （换了码算新的一次扣住，与那条 `drift.reverted` 一致），没有扣住时为 `null`。值是漂移处理上一次的决定（`DriftGuard::adoption_hold`），不是每次请求重新遍历：P4 或定时扫描扣住技能正文时设上，
+    某一轮判定可以收编时清掉；没有技能正文的一轮、读不了存储的一轮都不改它（读不了存储同样不收编，health 里是 `generation: null`）。它只在内存里：重启后为 `null`，直到下一次扣住技能正文的 P4 或扫描（那时再审计一次扣住，`since` 重新开始）。
+    这一项只有码与时间，不含路径，各主体（`viewer` 在内）看到的相同（F06 §3.2、§3.7）。测试 `drift_is_adopted_only_after_the_start_verifies_an_image_update`（`verify_pending`，验证通过后下一轮收编时变回 `null`）、
+    `drift_is_never_adopted_over_a_factory_update_that_failed`（转为 `current_unverified`，新的 `since`，之后的轮次保持）、`a_hold_shows_in_health_as_its_code_and_since_when`（golden 的 `held`）。
     两处遍历（`failed_in_force` 与生效代际）最多读 `DRIFT_WALK_LIMIT`（4096）代；更长的漂移代际链是错误，不当作“没有生效的代际”，扣住把错误当扣住（不收编，ADR 0007 失败即关闭；#436 评审），health 为 `generation: null`。
     扣住期间技能正文留在 `LISA_HOME`。`settle_after` 的回滚（`rollback_if_current`，变更验证失败时）不像安全模式的回退那样先收编再重试：自由漂移在回滚要改的 LISA 路径上时，
     回滚以 `Unrecovered` 结束，失败记录留给人（失败即关闭）。
@@ -886,11 +891,12 @@ T08 §4.9 的守护进程一侧与 T11 §4.2.4 的 P2–P4，在 [`drift.rs`](..
     会出现在：第 8 步补完一次中断的收编（中断前已写了日志，`an_interrupted_adoption_is_caught_up_as_one`）；卷来自本项之前的版本（那时 P4 会在没验证的出厂层更新上收编）；
     或安全模式的回退（`fallback.rs` 的 `adopt_drift`）：T08-11 遇到 `drift_pending` 时先收编自由漂移再重试，不经过这道闸门，重试没有做出回滚时（`NotMade`、`NeedsPerson`），
     收编出的漂移代际就留在还没验证的出厂层更新或变更上面（做出了回滚时，回滚代际在上面，那一代不再生效）。
-    看得到的：审计里一条 `drift.reverted{held: "adoption", code: "verify_pending", generation: <下面那一代>}`（只写一次）；技能正文一直留在 `LISA_HOME` 里没有收编；health 不因此变成 `degraded`（当前的漂移代际没有验证结果）。
+    看得到的：审计里一条 `drift.reverted{held: "adoption", code: "verify_pending", generation: <下面那一代>}`（只写一次）；技能正文一直留在 `LISA_HOME` 里没有收编；
+    health 的 `drift.adoption_held` 为 `verify_pending`（`adoption_held_since` 是扣住开始的时间，重启后从下一次扣住算起），但不因此变成 `degraded`（当前的漂移代际没有验证结果）。
     人怎么出来：停掉 `andromedad`，`sudo andromeda rescue rollback --to <那条记录的 generation>`（或 `--last-good`、`sudo andromeda rescue factory-reset --level harness`）。rescue 的回滚做出一个新的当前代际，
     来源是回滚，启动时不再验证（rescue 会说明），扣住随之结束，回滚本身会先收编自由漂移（T08 §4.10）。v0.2.x 的后续（Track B）会让 `verify_at_start` 穿过漂移收编，把结果记在生效的那一代上；失败时绝不穿过漂移收编回滚，失败成为给人的待处理项。
-    doctor 还没有这个情形的信号（Track C 的 doctor 读审计）：要找的是最近一条 `drift.reverted{held: "adoption", code: "verify_pending", generation: G}`，同时当前代际是 G 之上的漂移代际、G 仍没有验证结果，
-    这时扣住不会自己结束，应指向上面的出路。
+    health 的信号就是上面的 `drift.adoption_held`（发布项 37）；doctor 的告警由 Track C 据此加上：`verify_pending` 持续、同时当前代际是那一代（最近一条 `drift.reverted{held: "adoption", code: "verify_pending", generation: G}` 的 G）之上的漂移代际、G 仍没有验证结果时，
+    扣住不会自己结束，应指向上面的出路。
     还原有失败的那一轮也不收编（P4 那一轮直接拒绝启动；定时扫描先看失败）。
     测试 `p4_never_adopts_over_a_failed_change`、`p4_never_adopts_over_a_failed_rollback_or_factory_update`、`a_pass_never_adopts_over_a_failed_change_and_records_the_hold_once`、`a_pass_never_adopts_in_a_round_where_a_revert_failed`。
   - **收编之后内核报的代际**（#372 复审阻塞 2）：收编确认之后调用 `BootContext::set_generation(收编出的代际, None)`（规则不变：只有技能正文变了）。
@@ -914,7 +920,7 @@ T08 §4.9 的守护进程一侧与 T11 §4.2.4 的 P2–P4，在 [`drift.rs`](..
   4. `skills/` 下不是 UTF-8 的名字交给 `remove_unnamed`，结果像还原一样审计；删不掉的（在别处）每个路径审计一次。
   5. 截断：照常处理上报的，升级；这一轮有进展就立即再扫，否则等下一个间隔。
 - **升级**（`Escalation`）：还原或删除失败、视图修不好、扫描截断、`system_skills_missing` 时置位（扫描跑不了的这种在升级开始或原因变化时审计一次 `drift.reverted{failed, code}`，不是每个间隔一次；P4 遇到 `lisa_tree_unsafe` 也置位；运行中扫描遇到它按 T08 只告警，还没准备过的家目录本来就没有 `skills/`、`plugins/`），直到一轮看到全部、什么都没失败的扫描为止。
-  审计是上面那些 `drift.reverted`（失败项带 `failed`）；`GET /v2/health` 在此期间至多 `degraded`，并多一项 `drift: {escalated, since, unreverted, truncated, checked_at, interval_seconds}`
+  审计是上面那些 `drift.reverted`（失败项带 `failed`）；`GET /v2/health` 在此期间至多 `degraded`，并多一项 `drift: {escalated, since, unreverted, truncated, checked_at, interval_seconds, adoption_held, adoption_held_since}`
   （只有标志、计数与时间戳，F06 §3.2；形状由 golden `tests/golden/health_drift.json` 锁定）。清除规则同 F06 §3.2：只有干净的扫描清除，待定的还原变更怎样了不影响；连续失败时 `since` 不变。
   测试 `a_failed_revert_while_serving_escalates_to_health_until_a_clean_scan`（置位、连续失败保持 `since`、干净的扫描清除且保持清除）、`a_pass_reverts_at_once_and_adopts_skill_text_after_coalescing`。
   `checked_at` 是最近一次跑完的扫描（P4 或定时扫描，干净与否）的时间，第一次跑完之前为 `null`；被可重试的错误打断的扫描不改它（`checked_at_is_the_last_completed_scan`）。

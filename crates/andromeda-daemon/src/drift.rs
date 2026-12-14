@@ -503,6 +503,19 @@ pub struct AdoptionHeld {
     pub generation: GenerationId,
 }
 
+/// A hold on adopting skill text as the drift handling last decided it
+/// ([`DriftGuard::adoption_hold`], `GET /v2/health`'s
+/// `drift.adoption_held`, release item 37).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdoptionHold {
+    /// [`adoption_held`]'s code: [`VERIFY_PENDING`] or
+    /// [`CURRENT_UNVERIFIED`].
+    pub code: &'static str,
+    /// When the hold with this code began (another code is another hold,
+    /// as its `drift.reverted{held: "adoption"}` record is another).
+    pub since: DateTime<Utc>,
+}
+
 /// May drift be adopted over the current generation? The one place that
 /// says (#372 review): not while a generation whose verification failed is
 /// in force, whatever its source ([`failed_in_force`], [`CURRENT_UNVERIFIED`]):
@@ -576,8 +589,9 @@ pub struct DriftGuard {
     first_free: StdMutex<Option<tokio::time::Instant>>,
     /// Names that are not UTF-8 outside `skills/` already audited.
     unnamed_seen: StdMutex<BTreeSet<String>>,
-    /// The reason skill text is held back now, once recorded.
-    held: StdMutex<Option<&'static str>>,
+    /// The hold on skill text now, once recorded: its reason and when it
+    /// began (`GET /v2/health`).
+    held: StdMutex<Option<AdoptionHold>>,
 }
 
 impl std::fmt::Debug for DriftGuard {
@@ -665,6 +679,20 @@ impl DriftGuard {
 
     fn checked(&self) {
         *lock(&self.checked_at) = Some(Utc::now());
+    }
+
+    /// The hold on adopting skill text as the drift handling last decided
+    /// it, for `GET /v2/health` (release item 37), not a new walk of the
+    /// store. Set when a pass or P4 holds skill text back
+    /// ([`adoption_held`], [`DriftGuard::hold`]); cleared by a pass or P4
+    /// that finds adoption allowed. A pass with no skill text to adopt
+    /// changes nothing, nor does one that cannot read the store (that holds
+    /// too, and shows as health's `generation: null`). In memory only:
+    /// `None` after a restart until a pass or P4 holds skill text again,
+    /// which audits the hold again and starts a new `since`.
+    #[must_use]
+    pub fn adoption_hold(&self) -> Option<AdoptionHold> {
+        *lock(&self.held)
     }
 
     fn escalate(&self, unreverted: Vec<String>, truncated: Vec<String>) {
@@ -874,9 +902,15 @@ impl DriftGuard {
     /// review). Nothing is escalated: the generation in force is for a
     /// person.
     async fn hold(&self, check: &str, held: AdoptionHeld, free: &[String]) {
-        let new = lock(&self.held).replace(held.code) != Some(held.code);
-        if !new {
-            return;
+        {
+            let mut current = lock(&self.held);
+            if current.is_some_and(|hold| hold.code == held.code) {
+                return;
+            }
+            *current = Some(AdoptionHold {
+                code: held.code,
+                since: Utc::now(),
+            });
         }
         let why = match held.code {
             VERIFY_PENDING => format!(
