@@ -475,10 +475,12 @@ class ContainerTests(unittest.TestCase):
         self.assertEqual(build["context"], ["andromeda-mock-ca.crt"])
         self.assertNotEqual(self.lib(f'andromeda_test_image img "{self.tmp / "none"}" t').returncode, 0)
 
-    def test_lisa_turn_refuses_until_defined(self):
-        out = bash(". tests/lib/lisa.sh; lisa_turn x hello")
+    def test_lisa_turn_is_defined(self):
+        # tests/ci/test_lisa_turn.py drives it against a fake LISA.
+        self.assertEqual(bash(". tests/lib/lisa.sh; lisa_turn_ready").returncode, 0)
+        out = bash(". tests/lib/lisa.sh; lisa_turn x")
         self.assertEqual(out.returncode, 2)
-        self.assertIn("not defined yet", out.stderr)
+        self.assertIn("usage", out.stderr)
 
 
 class ContainerfileTestImage(unittest.TestCase):

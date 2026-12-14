@@ -1,0 +1,33 @@
+{
+  "schema": 2,
+  "profile": "cli",
+  "commit": "89dacc49c60b6c51ebf4f97842cf4be32e679304",
+  "date": "2026-12-13T14:28:25.495972+00:00",
+  "arch": "arm64",
+  "kernel": "7.0.0-1020-azure",
+  "limits": {
+    "cpus": 2,
+    "memory_bytes": 6442450944,
+    "swap_bytes": 0
+  },
+  "image": "andromeda:cli-arm64",
+  "image_id": "sha256:c45a5f227f07866510b8afdb51c07f9e07a1f229b771c2441a92badc7f1746f8",
+  "build_id": "86c2e58a221c1321",
+  "profile_label": "cli",
+  "ready_seconds": 0.699,
+  "andromedad": "/usr/bin/andromedad --config /etc/andromeda/andromedad.toml",
+  "idle": {
+    "samples": 25,
+    "window_seconds": 120.005,
+    "cpu_percent_of_one_core": 0.16317709991520643,
+    "working_set_bytes": 84389888,
+    "group_pss_bytes": {
+      "base": 6608896,
+      "harness": 133668864,
+      "kernel": 15302656,
+      "tool": 0
+    }
+  },
+  "load": "idle",
+  "exceeded_targets": []
+}
