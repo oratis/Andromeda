@@ -828,15 +828,27 @@ async fn a_store_that_moved_during_verification_gets_no_result() {
     // recorded; the change says so (`generation_conflict`), naming the
     // re-check's finding.
     let (status, answer) = applying.await.unwrap();
-    assert_ne!(status, 200, "{answer}");
-    let text = answer.to_string();
-    assert!(text.contains("generation_conflict"), "{answer}");
-    assert!(text.contains("verify.superseded"), "{answer}");
+    assert_eq!(status, 409, "{answer}");
+    assert_eq!(answer["error"], "generation_conflict", "{answer}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .unwrap()
+            .contains("verify.superseded"),
+        "{answer}"
+    );
     assert!(
         store.meta(made).unwrap().verify.is_none(),
         "nothing recorded"
     );
     let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
+    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
+    assert_eq!(record["state"], "superseded", "{record}");
+    assert_ne!(
+        k.generation(),
+        made.get(),
+        "the kernel context is not settled on it"
+    );
     assert!(
         k.booted
             .paths
@@ -846,6 +858,105 @@ async fn a_store_that_moved_during_verification_gets_no_result() {
             .exists(),
         "the journal stays for the next start"
     );
+    k.booted.stop("test").await;
+}
+
+/// An unverified factory update made current, as an image update leaves
+/// it: generation `n`, generation `n - 1`'s content. The start verifies it
+/// (T04 §4.3 step 8).
+fn factory_update(k: &Kernel, n: u64) {
+    let g = |n| GenerationId::new(n).unwrap();
+    let store = k.store();
+    let lock = store.lock().unwrap();
+    let mut manifest = store.manifest(g(n - 1)).unwrap();
+    manifest.generation = g(n);
+    let mut meta = store.meta(g(n - 1)).unwrap();
+    meta.generation = g(n);
+    meta.parent = Some(g(n - 1));
+    meta.created_at = chrono::Utc::now();
+    meta.source = andromeda_harness::store::Source::FactoryUpdate {};
+    meta.proposer = "system".into();
+    meta.session = None;
+    meta.classification = None;
+    meta.title = "an image update".into();
+    meta.verify = None;
+    meta.marked_good_at = None;
+    store.write(&lock, &manifest, &meta).unwrap();
+    store.set_current(&lock, g(n)).unwrap();
+    drop(lock);
+    k.booted.context.set_generation(g(n), None);
+}
+
+/// The coordinator's ruling on #467 (2026-12-14): the start's verification
+/// holds no journal, so from the moment `Booted::verify_at_start` begins it
+/// (here held at its first step, the store's lock, which the test holds) an
+/// apply answers 409 `generation_conflict` with
+/// `details.reason: "start_verification_pending"` at once, before it would
+/// wait for that lock: nothing moved, the change still `approved`, its
+/// approval unused. Once the verification is recorded the same apply goes
+/// through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn while_the_start_verifies_an_apply_answers_start_verification_pending() {
+    let Some(f) = Fixture::new() else { return };
+    if !lisa_ready() {
+        return;
+    }
+    let mut k = kernel(f).await;
+    k.serve_parts();
+    k.lisa_up().await;
+    factory_update(&k, 2);
+    let change = k
+        .submit(
+            "scan for drift every minute",
+            vec![put(
+                "harness.toml",
+                "schema = 1\n[drift]\nscan_interval_seconds = 60\n",
+                "0644",
+            )],
+        )
+        .await;
+    k.approve(&change).await;
+    let store = k.store();
+    let lock = store.lock().unwrap();
+    let verifying = k
+        .booted
+        .verify_at_start()
+        .expect("an unverified factory update is verified at the start");
+    assert!(k.booted.parts_cell.start_verification_pending());
+    let (status, answer) = tokio::time::timeout(Duration::from_secs(10), k.apply(&change))
+        .await
+        .expect("refused at once, not waiting for the store's lock");
+    assert_eq!(status, 409, "{answer}");
+    assert_eq!(answer["error"], "generation_conflict", "{answer}");
+    assert_eq!(
+        answer["details"]["reason"], "start_verification_pending",
+        "{answer}"
+    );
+    let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
+    let record = serde_json::to_value(k.booted.changes.service.get(id).unwrap()).unwrap();
+    assert_eq!(record["state"], "approved", "{record}");
+    let item: andromeda_core::ApprovalId = change["decision"]["approval"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(k.booted.approvals.get(item).unwrap().consumed_at.is_none());
+    let two = GenerationId::new(2).unwrap();
+    assert_eq!(store.pointers().unwrap().current, Some(two));
+
+    drop(lock);
+    tokio::time::timeout(Duration::from_secs(30), verifying)
+        .await
+        .expect("the start's verification ends")
+        .unwrap();
+    assert!(!k.booted.parts_cell.start_verification_pending());
+    assert!(
+        store.meta(two).unwrap().verify.is_some(),
+        "the start's result is recorded on the factory update"
+    );
+    let (status, answer) = k.apply(&change).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(store.pointers().unwrap().current.unwrap().get(), 3);
     k.booted.stop("test").await;
 }
 

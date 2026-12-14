@@ -1074,11 +1074,79 @@ fn a_switched_activations_journal_lets_the_scan_and_the_reverts_run() {
     assert_eq!(drift.protected, ["mcp.json"], "{drift:?}");
     home.revert(&strings(&["mcp.json"])).unwrap();
     assert_eq!(fs::read(home.lisa("mcp.json")).unwrap(), b"{}\n");
+    andromeda_harness::apply::remove_unnamed(&home.store, &home.layout, &[]).unwrap();
     let pending = |err: ApplyError| matches!(err, ApplyError::RecoveryPending(ref c) if c.contains(&change.to_string()));
     assert!(pending(
         home.adopt(&strings(&["skills/a/SKILL.md"])).unwrap_err()
     ));
     assert!(pending(repair_view(&home.store, &home.layout).unwrap_err()));
+}
+
+/// Track B's review of #467: a `Switched` journal whose `to` is not current
+/// (current 2, the journal from 2 to 3: a switch not made, or undone) is no
+/// activation waiting for its verification, so the scan, the reverts and
+/// the unnamed removals still wait for recovery; so do two journals, one of
+/// them a waiting activation's.
+#[test]
+fn a_switched_journal_whose_to_is_not_current_still_stops_the_scan() {
+    let home = Home::new();
+    home.apply(&[put("mcp.json", b"{}\n")]).unwrap();
+    assert_eq!(home.current(), g(2));
+    let journal = |change: ChangeId, from: u64, to: u64| {
+        let dir = home.layout.changes.join(change.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(JOURNAL),
+            serde_json::to_vec(&json!({"change": change, "from": from, "to": to, "phase": "switched", "paths": ["mcp.json"], "packages_planned": [], "packages": null}))
+                .unwrap(),
+        )
+        .unwrap();
+    };
+    let ahead = ChangeId::new();
+    journal(ahead, 2, 3);
+    fs::write(home.lisa("mcp.json"), b"{\"planted\":1}\n").unwrap();
+    let pending = |err: ApplyError, change: ChangeId| matches!(err, ApplyError::RecoveryPending(ref c) if c.contains(&change.to_string()));
+    let refused = |change: ChangeId| {
+        assert!(pending(
+            scan(&home.store, &home.layout).unwrap_err(),
+            change
+        ));
+        assert!(pending(
+            home.revert(&strings(&["mcp.json"])).unwrap_err(),
+            change
+        ));
+        assert!(pending(
+            andromeda_harness::apply::remove_unnamed(&home.store, &home.layout, &[]).unwrap_err(),
+            change
+        ));
+    };
+    refused(ahead);
+    assert_eq!(
+        fs::read(home.lisa("mcp.json")).unwrap(),
+        b"{\"planted\":1}\n"
+    );
+    // Two journals, one of them an activation waiting for its verification.
+    fs::remove_dir_all(home.layout.changes.join(ahead.to_string())).unwrap();
+    let waiting = ChangeId::new();
+    journal(waiting, 1, 2);
+    let other = ChangeId::new();
+    journal(other, 1, 2);
+    assert!(matches!(
+        scan(&home.store, &home.layout).unwrap_err(),
+        ApplyError::RecoveryPending(_)
+    ));
+    assert!(matches!(
+        home.revert(&strings(&["mcp.json"])).unwrap_err(),
+        ApplyError::RecoveryPending(_)
+    ));
+    assert!(matches!(
+        andromeda_harness::apply::remove_unnamed(&home.store, &home.layout, &[]).unwrap_err(),
+        ApplyError::RecoveryPending(_)
+    ));
+    assert_eq!(
+        fs::read(home.lisa("mcp.json")).unwrap(),
+        b"{\"planted\":1}\n"
+    );
 }
 
 /// Minor 4 (#250): skill text over 2 MiB cannot be adopted, so it is

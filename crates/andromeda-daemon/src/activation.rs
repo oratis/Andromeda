@@ -778,10 +778,12 @@ async fn verify(s: &Settle, parts: &dyn Parts, applied: &Applied) -> Verified {
 /// `apply`, T08-11's `rollback` and drift adoption all refuse while one is
 /// pending; P4 may put protected drift back, which makes no generation.
 /// The start's verification has no journal (step 8 acknowledged it; a
-/// factory update never had one), so an operator's apply or rollback may
-/// run during its checks. Either way the result is recorded only after
-/// [`record`]'s re-check, and a run the store moved under comes back as
-/// moved ([`Verified::moved`]): superseded, not failed.
+/// factory update never had one): the kernel's applier refuses applies and
+/// rollbacks while it runs instead (`start_verification_pending`,
+/// `PartsCell::start_verifying`; coordinator, 2026-12-14, #467). Either
+/// way the result is recorded only after [`record`]'s re-check, the
+/// backstop, and a run the store moved under anyway comes back as moved
+/// ([`Verified::moved`]): superseded, not failed.
 async fn verify_with(
     s: &Settle,
     parts: &dyn Parts,
@@ -1021,7 +1023,8 @@ async fn settle_after(
         return unrecovered(
             failed,
             applied,
-            "the failed verification could not be recorded (an activation's journal stays)".into(),
+            "the verification's result could not be recorded (an activation's journal stays)"
+                .into(),
         );
     }
     if !acknowledge_logged(&s.layout, applied).await {
@@ -1232,7 +1235,8 @@ pub async fn verify_at_start(
     };
     // Under the store's lock: still current and still unverified (#395
     // review). [`verify_with`] releases it for the reloads and the checks
-    // (no journal here: an operator's apply or rollback may run meanwhile)
+    // (no journal here: the applier refuses applies and rollbacks meanwhile,
+    // `start_verification_pending`)
     // and records the result only after its re-check, so a concurrent
     // activation never gets this start's result on its generation; a
     // superseded run says so ([`AtStart::FactoryUpdateSuperseded`],
