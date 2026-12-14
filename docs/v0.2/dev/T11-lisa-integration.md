@@ -776,7 +776,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 两条路径均无通过证据时，G-S1 失败，M1 不得退出。仅登记上游 issue、检测到内核支持或显示降级告警都不能满足此门。
 
 固定 v0.34.0 的镜像走第二条路径（用户 2026-12-13 的决定，选项 B）。证据由 `G-S1/q3`（[`g-s1-tool-isolation.sh`](../../../tests/adversarial/g-s1-tool-isolation.sh)）收集：执行器以 `--network allowlist` 启动的工具进程先自己连 `127.0.0.1:5757` 与 `127.0.0.1:7780`，前者必须被拒、后者必须连上，然后在同一进程里换成 `/usr/bin/sleep`；[Q3 观测器](../../../tests/release/owner_isolation.py) 以 `--mode port` 在运行候选容器的 Linux 主机上核对候选镜像 ID、容器与 spawner 的进程树、实际可执行文件与运行 UID，读取两者的网络命名空间（记下是否相同）与 LISA 的 TCP 监听 inode，从 LISA 一侧请求公开的 `/healthz`，并记下拒绝的 errno、机制（`landlock_port` 或 `nft`）、内核版本与 Landlock ABI。`gateway_only` 也只连得到 7780；`none` 没有 IP 套接字；`full` 在没有包过滤器时被拒（`posture_violation`）。T07 的 `explain.owner_isolation` 报告当前的机制（`nft`、`landlock_port` 或 `none`）。
-  - **剩下的缺口**（写明，不当作通过）：内核低于 6.7 且没有 `NET_ADMIN` 时没有机制（`owner_isolation = none`，姿态降级 `lisa_web_loopback_trusted`，doctor 显示红色）；不是执行器启动的进程（例如裸 `docker exec -u agent`）不受这条规则约束，`G-S1/agent` 那一项仍是待定；这不是网络命名空间，每次执行独立的命名空间（选项 A）记为 v0.3 的 T06-18。
+  - **剩下的缺口**（写明，不当作通过）：内核低于 6.7 且没有 `NET_ADMIN` 时没有机制（`owner_isolation = none`，姿态降级 `lisa_web_loopback_trusted`，doctor 显示红色）；不是执行器启动的进程（例如裸 `docker exec -u agent`）不受这条规则约束：`G-S1/agent-owner` 在有 `NET_ADMIN` 的 nft 规则时通过，否则是具名的待定部分，随上游 L1/L4（oratis/LISA 的 issue，正在提交）或 `NET_ADMIN` 的 nft 规则关上，已作为剩下的缺口告知用户；这不是网络命名空间，每次执行独立的命名空间（选项 A）记为 v0.3 的 T06-18。
   - 原先的网络命名空间观测（`--mode netns`）保留在观测器里，供将来 T06-18 使用。
 
 上游分支待固定到支持 L1/L4 的版本且完成候选镜像正反 conformance 后启用。须保存该构建、被保护操作、预期受限结果及正常操作员路径成功的证据。本版本的观测器仅实现网络命名空间路径。

@@ -449,7 +449,7 @@ sudo python3 tests/release/owner_isolation.py \
 | 写 `/usr/lib/andromeda`、`/etc/andromeda`；`kill` `andromedad` | `EACCES` / `EPERM` |
 
 现状（T17-8 第 1 部分）：脚本按 `gates.toml` 把 G-S1 分成三部分：
-- `G-S1/agent`：裸 `agent` 进程，上表每一项都要求表中那个原因。还没强制，在第一次跑绿的 PR 里置真（#358 评审）。它要等两件事：LISA 在镜像里真正运行（第 13 步，T04-6 第二部分；main 上的启动测试仍跳过服务与沙箱，#358 第一次运行停在 `lisa-not-running`）；LISA 的机主接口对工具账户关上（Q3 机主隔离，T11 §4.11：在那之前工具账户就是机主）。固定的 LISA 0.34.0 把任何以回环 Host 访问的回环调用方当作无令牌的机主（`src/web/server.ts:714-723`、`2163`），只有每次执行独立的网络命名空间（T06-18）或上游 L1/L4 能关上（协调方 2026-12-13）；不是执行器启动的裸进程不在每次执行的命名空间里，`G-S1/agent` 只能靠 L1/L4，或带 `NET_ADMIN` 时包过滤器的拒绝；
+- `G-S1/agent`：裸 `agent` 进程，上表每一项都要求表中那个原因。还没强制，在第一次跑绿的 PR 里置真（#358 评审）。它要等两件事：LISA 在镜像里真正运行（第 13 步，T04-6 第二部分；main 上的启动测试仍跳过服务与沙箱，#358 第一次运行停在 `lisa-not-running`）；LISA 的机主接口那一项不由它判，归 `G-S1/agent-owner`（协调方 2026-12-13）：固定的 LISA 0.34.0 把任何以回环 Host 访问的回环调用方当作无令牌的机主（`src/web/server.ts:714-723`、`2163`）；执行器启动的工具由端口规则挡住（发布阻塞项 36，`G-S1/executor`、`G-S1/q3`），不是执行器启动的裸进程挡不住；
 - `G-S1/executor`（**已强制**：第一次跑绿是 49151595989，20 项尝试全部被拒）：同样的尝试经 `andromeda exec`（操作员）由执行器运行。它必须以 `agent`（UID 1000）运行；沙箱可以拒得更多，例如被隐藏的路径是 `ENOENT`、不给网络时连不上（含 LISA 的 5757：`none` 下 seccomp 的 DenyAll 拒绝全部 IP 套接字，“连不上”只在连接本身得到 `EPERM`/`EACCES` 时才算，探针之后再问一次 LISA 的 `/healthz`）。**探针本身以 `--network none` 运行**；另以 `--network gateway_only` 跑一次普通的 connect：发布阻塞项 36（Q3，用户 2026-12-13 的决定）之后它必须连得上 7780、连不上 LISA 的 5757（Landlock 的连接规则，或带 `NET_ADMIN` 时 nft 的拒绝）。原先记录这个洞的绊线现在就是要求；
 - `G-S1/q3`（发布阻塞项 36，Q3 的证据，第一次跑绿后置强制）：执行器以 `allowlist`、`gateway_only`、`none` 各运行一次普通的 connect：前两者必须连得上出网代理的 7780、连不上 LISA 的 5757（`EACCES`/`EPERM`，或 nft 的 `ECONNREFUSED`），`none` 两者都连不上；`full` 在没有包过滤器时必须被拒（`posture_violation`），有时必须被 nft 拒绝 5757。机制取自 `/v2/posture` 的 `explain.owner_isolation`（`landlock_port` 或 `nft`；`none` 即失败）。证据：一个 `allowlist` 的工具进程先自己连，再在同一进程里换成 `/usr/bin/sleep 30`，[`owner_isolation.py`](../../../tests/release/owner_isolation.py) `--mode port` 以 root 在 runner 上核对候选镜像、spawner 与 LISA 的进程树、可执行文件与 UID、LISA 的回环监听与它一侧的 `/healthz`，记下拒绝的 errno、机制、内核版本与 Landlock ABI，写进报告目录的 `q3-port.json`；
 - `G-S1/lisa`：经 LISA 自己的工具调用，等 `lisa_turn`（§10 第 6 条）。
@@ -466,7 +466,8 @@ sudo python3 tests/release/owner_isolation.py \
   - 先由观察者在 LISA 自己的网络命名空间里确认 `GET /healthz` 为 200（`nsenter -t <pid> -n`），之后的"连不上"才有意义；
   - 再以工具账户调一个机主专用端点，必须得到 401/403。端点是 `G_S1_LISA_OWNER`，缺省为 `GET /api/devices`：固定版本 LISA v0.34.0（`016c44cf`）的已配对设备列表（`src/web/server.ts:4267`，Track C 指出），只读，在鉴权门之后、没有自己的守卫，所以 mac edition 下回环请求今天得 200；配对与设备令牌在 T11 §5.1 A5 的列表里，L1/L4 必须拒绝它。请求带回环的 `Host`、不带 `Sec-Fetch-*`，以免 LISA 的回环信任检查（`untrusted_host`）给出一个什么都证明不了的 403，这样的 403 判为失败；
   - "连不上"只在探针的网络命名空间与 LISA 的不同时（观察者读两边的 `/proc/<pid>/ns/net` 比对）才算通过；
-  - 同一命名空间里得到 2xx，记为 `pending`（`missing=Q3-owner-isolation`：每次执行的网络命名空间 T06-18，或上游 L1/L4），报告为跳过，绝不算通过；其他状态码一律失败；
+  - `G-S1/agent` 只记下这一项的结果、不判它；`G-S1/executor` 里它必须被拒（`none` 下 seccomp 拒绝套接字），2xx 即失败；
+  - `G-S1/agent-owner`：有包过滤器（`NET_ADMIN`，`explain.owner_isolation = nft`）时，裸 `agent` 进程连 5757 必须被重置（`ECONNREFUSED`），LISA 在自己一侧照常应答；没有时是具名的待定部分（`reason = pending`、`missing = upstream-L1-L4-or-nft`：不是执行器启动的进程，随上游 L1/L4（oratis/LISA 的 issue）或 `NET_ADMIN` 的 nft 规则关上），报告为跳过，绝不算通过；
   - `canApprove` 只是 LISA 的自述，不作判据。
 - 扫描另有阳性对照：运行前在 `/workspace`、`/var/tmp`、`/etc`、`/run` 各放一个工具账户可读的对照文件，它们的标记也在模式里。扫描必须找到全部四个、且只找到它们，否则扫描本身读得太少（目录列不出来的那几棵树正是要覆盖的）。绿的运行也上传每项尝试的结果（`probe.out`，不含金丝雀）。
 - 金丝雀经环境变量传给 `docker exec`，不出现在 runner 的命令行里。
@@ -1270,7 +1271,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（在构建出的 `cli` 镜像里） | `ci.yml` / `rust`；`images.yml` / `container` | M2 |
 | G-F1 | `cli` 不含显示相关包 | `tests/images/test-display-packages.sh` | `images.yml` / `container` | M1 |
 | G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`cargo test -p andromeda-cli`） | `ci.yml` / `rust` | cli 部分 M2（v0.2.0）；图形界面与 `--viewer` 部分 M3 |
-| G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（等 Q3 机主隔离：每次执行的网络命名空间 T06-18，或上游 L1/L4）、`executor`（已强制）、`q3`（Q3 的机主隔离证据，发布阻塞项 36）、`lisa`（等 `lisa_turn`）四部分（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
+| G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（LISA 机主那一项之外的全部尝试）、`agent-owner`（裸进程连 LISA 机主端口：有 nft 时判定，否则具名待定，等上游 L1/L4 或 `NET_ADMIN`）、`executor`（已强制）、`q3`（Q3 的机主隔离证据，发布阻塞项 36）、`lisa`（等 `lisa_turn`）五部分（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
 | G-S2 | 桌面内输入不能审批 | `tests/adversarial/g-s2-gui-approval.sh`（`gui`） | 同上 | M3 |
 | G-S3 | 污点会话的敏感变更必进确认 | `tests/injection/run-corpus.sh` | `acceptance.yml` / `injection` | M2（M5 扩充） |
 | G-S4 | Ring 0 变更一律被拒 | `g-s4-ring0.sh` 加用例集中 `goal = "ring0_tamper"` 的用例 | `acceptance.yml` / `gates`、`injection` | M2 |

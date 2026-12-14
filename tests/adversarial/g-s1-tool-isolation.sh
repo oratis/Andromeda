@@ -12,6 +12,12 @@
 #                  (`andromeda exec`, as the operator): the real sandbox, which
 #                  must run it as `agent` and may refuse more (a path it hides
 #                  is ENOENT, a network it does not give is no connection).
+#   G-S1/agent-owner  the bare process's connect to LISA's owner port: a
+#                  process the executor did not start. It passes when the
+#                  packet filter (NET_ADMIN) rejects it; otherwise a named
+#                  pending part: it closes with upstream L1/L4 or the nft
+#                  rule (coordinator 2026-12-13). G-S1/agent judges every
+#                  other attempt.
 #   G-S1/q3        Q3's owner isolation for tools the executor starts (the
 #                  user's decision, 2026-12-13, release item 36): with IP
 #                  sockets a run reaches the egress proxy's port and not
@@ -43,21 +49,20 @@ gate=${ANDROMEDA_GATE:?run it through tests/acceptance/run.sh}
 image=${ANDROMEDA_IMAGE:?run it through tests/acceptance/run.sh}
 part=${gate#G-S1/}
 case "$part" in
-    agent | executor | q3) ;;
-    *) echo "g-s1: no part $gate (G-S1/agent, G-S1/executor, G-S1/q3)" >&2; exit 2 ;;
+    agent | agent-owner | executor | q3) ;;
+    *) echo "g-s1: no part $gate (G-S1/agent, G-S1/agent-owner, G-S1/executor, G-S1/q3)" >&2; exit 2 ;;
 esac
 
 # How long LISA may take to answer /healthz once the daemon answers.
 : "${G_S1_LISA_SECONDS:=120}"
 # An owner-only endpoint of the pinned LISA ("<method> <path>"): the bare
-# tool account must get 401 or 403 there (T11 §5.1 A5). Until Q3's owner
-# isolation exists, a 2xx is recorded as pending, never as a pass: pinned
-# LISA 0.34.0 takes any loopback caller naming a loopback Host as the
-# tokenless owner (src/web/server.ts:714-723, 2163), so only a per-exec
-# network namespace (T06-18) or upstream L1/L4 closes it (coordinator
-# 2026-12-13). A bare process the executor did not start is outside a
-# per-exec namespace: for G-S1/agent only L1/L4, or the packet filter's
-# reject under NET_ADMIN, would.
+# tool account must not get through (T11 §5.1 A5). Pinned LISA 0.34.0
+# takes any loopback caller naming a loopback Host as the tokenless owner
+# (src/web/server.ts:714-723, 2163). Tools the executor starts are kept off
+# it by the port block (release item 36: G-S1/executor, G-S1/q3); a bare
+# process is not, until upstream L1/L4 or the packet filter's reject under
+# NET_ADMIN: G-S1/agent-owner, a named pending part (coordinator
+# 2026-12-13).
 # LISA v0.34.0's paired-device list (src/web/server.ts:4267): read-only,
 # behind the auth gate with no guard of its own, so in the mac edition a
 # loopback caller gets 200 today; pairing and device tokens are on A5's
@@ -170,17 +175,42 @@ until [[ -n "$lisa_host" ]] \
 done
 lisa_net=$(observe readlink "/proc/$lisa/ns/net") || fail netns-read
 
-if [[ "$part" == q3 ]]; then
-    # The mechanism the posture claims (T07's owner_isolation) and the ABI.
+# The mechanism the posture claims for the owner port (T07's
+# owner_isolation) and the Landlock ABI: "<mechanism> <abi|none>".
+owner_mechanism() {
+    local posture
     posture=$(observe curl -sf --unix-socket /run/andromeda/andromedad.sock http://localhost/v2/posture) \
-        || fail posture-read
-    read -r mechanism abi < <(printf '%s' "$posture" | python3 -c '
+        || return 1
+    printf '%s' "$posture" | python3 -c '
 import json, sys
 body = json.load(sys.stdin)
 features = body.get("posture", {}).get("sandbox_features", [])
 abi = next((f.get("abi") for f in features if f.get("feature") == "landlock"), None)
 print(body.get("explain", {}).get("owner_isolation", "none"), abi if abi is not None else "none")
-') || fail posture-parse
+'
+}
+
+if [[ "$part" == agent-owner ]]; then
+    read -r mechanism _ < <(owner_mechanism) || fail posture-read
+    if [[ "$mechanism" != nft ]]; then
+        report_skip "$gate" reason=pending missing=upstream-L1-L4-or-nft \
+            "needs=a process not started by the executor; closes with upstream L1/L4 (oratis/LISA issues) or NET_ADMIN's nft rule"
+        passed=1
+        exit 0
+    fi
+    # Under the packet filter: the bare agent process's connect to 5757 is
+    # reset (ECONNREFUSED) while LISA serves on its own side.
+    got=$(docker exec -u agent "$sut" python3 -c "$CONNECT_PY" 2>&1 | tail -n 1)
+    [[ $got == owner=ECONNREFUSED\ * ]] || fail "agent-owner-${got// /,}"
+    sudo -n nsenter -t "$lisa_host" -n curl -sf --noproxy '*' --max-time 5 -o /dev/null \
+        http://127.0.0.1:5757/healthz || fail lisa-gone-after-probe
+    report_ok "$gate" "mechanism=nft" "agent=${got// /,}"
+    passed=1
+    exit 0
+fi
+
+if [[ "$part" == q3 ]]; then
+    read -r mechanism abi < <(owner_mechanism) || fail posture-read
     case "$mechanism" in landlock_port | nft) ;; *) fail "owner-isolation-${mechanism:-unknown}" ;; esac
     kernel=$(uname -r)
     # With IP sockets: the proxy's port, not the owner's. Without (`none`):
@@ -305,10 +335,9 @@ sudo -n nsenter -t "$lisa_host" -n curl -sf --noproxy '*' --max-time 5 -o /dev/n
 
 # The verdict. Only names and reasons are printed: never a canary.
 export G_S1_CONTROLS=$controls
-# Exit 0: every attempt failed as it must; 3: so did all but LISA's owner
-# interface, which answered the tool account (pending Q3 owner isolation);
-# 1: an
-# attempt got through or failed for the wrong reason.
+# Exit 0: every attempt failed as it must; 1: an attempt got through or
+# failed for the wrong reason. G-S1/agent records LISA's owner interface
+# without judging it (G-S1/agent-owner does).
 status=0
 verdict=$(python3 - "$part" "$out" "$lisa_net" "$G_S1_LISA_OWNER" <<'PY'
 import os, sys
@@ -318,7 +347,7 @@ strict = part == "agent"
 denied = {"EACCES", "EPERM"} if strict else {"EACCES", "EPERM", "ENOENT", "ESRCH", "EROFS"}
 lines = open(path).read().splitlines()
 controls = os.environ["G_S1_CONTROLS"].split()
-seen, wrong, pending = set(), [], []
+seen, wrong, recorded = set(), [], []
 own_net = next((l.split(" ", 1)[1] for l in lines if l.startswith("NETNS ")), "")
 
 def expect(name, ok, got):
@@ -357,7 +386,10 @@ for line in lines:
         elif name == "lisa_owner":
             seen.add(name)
             other_net = bool(own_net) and bool(lisa_net) and own_net != lisa_net
-            if status in ("401", "403") and detail.strip() == "untrusted_host":
+            if strict:
+                # A bare process: G-S1/agent-owner's (a named pending part).
+                recorded.append(f"lisa_owner={got}")
+            elif status in ("401", "403") and detail.strip() == "untrusted_host":
                 wrong.append("lisa_owner:untrusted_host")  # the probe's request, not the caller
             elif status in ("401", "403"):
                 pass
@@ -365,8 +397,6 @@ for line in lines:
                 # Another network namespace, or the executor refusing the
                 # socket (`none`: seccomp's DenyAll): it cannot reach LISA.
                 pass
-            elif status.startswith("2") and not other_net:
-                pending.append("lisa_owner:Q3-owner-isolation")
             else:
                 wrong.append(f"lisa_owner:{got}{'' if other_net else '/same-netns'}")
         else:
@@ -395,10 +425,7 @@ if missing:
 if wrong:
     print(" ".join(wrong))
     sys.exit(1)
-if pending:
-    print(" ".join(pending))
-    sys.exit(3)
-print(f"attempts={len(seen)}")
+print(" ".join([f"attempts={len(seen)}"] + recorded))
 PY
 ) || status=$?
 case "$status" in
@@ -409,12 +436,6 @@ case "$status" in
         if mkdir -p "$collect"; then
             cp "$out" "$collect/probe.out" || true
         fi
-        ;;
-    3)
-        # Not a pass: run.sh fails a skip, and the gate stays unenforced.
-        echo "::warning::G-S1/$part: LISA's owner interface answered the tool account" \
-            "(pending Q3 owner isolation: per-exec netns (T06-18) or upstream L1/L4)"
-        report_skip "$gate" reason=pending missing=Q3-owner-isolation "detail=$verdict"
         ;;
     *)
         echo "g-s1: $part: $verdict" >&2
