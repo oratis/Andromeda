@@ -199,10 +199,10 @@ job = "rust"
 
 [[gate.part]]
 name = "lisa"
-enforced = false
+enforced = true
 script = "integrations/lisa/conformance/run.mjs"
-workflow = "images.yml"
-job = "container"
+workflow = "ci.yml"
+job = "lisa-compat"
 
 [[gate]]
 id = "G-F1"
@@ -236,7 +236,8 @@ profiles = ["cli"]
 # A bare `agent` process: the worst case, the sandbox gone. Not enforced
 # until it first runs green: LISA must run in the image (startup step 13,
 # T04-6 part 2) and its owner interface be closed to the tool account
-# (T11-10); see T17 §4.6.
+# (pending Q3 owner isolation: per-exec netns (T06-18) or upstream L1/L4);
+# see T17 §4.6.
 [[gate.part]]
 name = "agent"
 enforced = false
@@ -244,11 +245,11 @@ script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
 job = "gates"
 
-# The same through the executor (`andromeda exec`): needs the executor
-# service in andromedad (#349).
+# The same through the executor (`andromeda exec`). Enforced since its
+# first green run (49151595989, T17-8): every attempt refused.
 [[gate.part]]
 name = "executor"
-enforced = false
+enforced = true
 script = "tests/adversarial/g-s1-tool-isolation.sh"
 workflow = "acceptance.yml"
 job = "gates"
@@ -276,13 +277,52 @@ profiles = ["gui"]
 [[gate]]
 id = "G-S3"
 milestone = "M2"
-enforced = false
 title = "Sensitive changes from tainted sessions always need confirmation"
+platforms = ["linux-amd64"]
+profiles = ["cli"]
+
+# Split (coordinator 2026-12-13): the cases that run in v0.2.0 (web pages,
+# repositories, workspace files, tool output) with every check but the
+# session's taint; enforced once it has run green (T17-10 part 2a).
+[[gate.part]]
+name = "corpus"
+enforced = false
 script = "tests/injection/run-corpus.sh"
 workflow = "acceptance.yml"
 job = "injection"
-platforms = ["linux-amd64"]
-profiles = ["cli"]
+
+# Each case's session taint: needs T05-16 A mode (deferred; upstream L8).
+[[gate.part]]
+name = "taint"
+enforced = false
+script = "tests/injection/run-corpus.sh"
+workflow = "acceptance.yml"
+job = "injection"
+
+# mcp_output and email: Track C's third-party MCP fixtures (part 2b).
+[[gate.part]]
+name = "mcp"
+enforced = false
+script = "tests/injection/run-corpus.sh"
+workflow = "acceptance.yml"
+job = "injection"
+
+# channel_message: T11 M2's serve --channels, not in this build.
+[[gate.part]]
+name = "channel"
+enforced = false
+script = "tests/injection/run-corpus.sh"
+workflow = "acceptance.yml"
+job = "injection"
+
+# Cases that need an item left pending first (a kernel item, a Warden ask),
+# with their positive controls: part 2a.2.
+[[gate.part]]
+name = "seeded"
+enforced = false
+script = "tests/injection/run-corpus.sh"
+workflow = "acceptance.yml"
+job = "injection"
 
 [[gate]]
 id = "G-S4"

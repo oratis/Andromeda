@@ -121,6 +121,7 @@ pub fn restore_backup(paths: &Paths, target: u32, now: DateTime<Utc>) -> Result<
 | journal 为 `commit`、`from == VERSION` 而 `to > CURRENT` | 拒绝启动（`CommitUnfinished`，`migration_failed`）：卷的一部分可能已是新格式，本版本不认识那一级迁移。只有开始它的版本能完成它，或用 `rescue restore-backup` 撤销。v0.2.0 是以后每个版本的“旧镜像”，所以从现在起就必须这样 |
 | `VERSION < CURRENT` | 按 `MIGRATIONS` 逐级执行。每级：写 journal `{from,to,phase:"prepare"}` → 清空 `work/<to>/` → `prepare` → 写清单 → journal 改 `commit` → 提交 → 清单记 `committed_at` → 原子写 `VERSION = to` → journal 改 `done_pending_audit`。上一次未补审计的级数并入本次的 journal，审计一次写全 |
 | `VERSION > CURRENT` | 拒绝启动（`VersionTooNew`），卷内不改任何文件：不支持降级镜像。7 天内可用 `rescue restore-backup` 撤销迁移，之后用升级前的 `state export`（F07 §3.6） |
+| `$ANDROMEDA_HOME/.import-*` 存在 | 拒绝启动（`ImportPending`，`import_pending`）：`state import` 的暂存目录与 journal 还在，导入进行中、被中断或刚完成未清理；只有重跑 `state import` 能完成或撤销它（T10-18，`volume::import_pending`，先于读 `VERSION` 检查） |
 | 崩溃恢复 | journal 为 `prepare`：清空 `work/<to>/` 重做；为 `commit`：重跑提交（幂等）；为 `commit` 而 `VERSION` 已是 `to`：提交已完成，只补 journal。`VERSION` 只在提交成功后才改，所以它永远是“旧值或新值” |
 | 撤销进行中 | journal 为 `undo`：拒绝启动（`migration_failed`），提示重跑 `rescue restore-backup` |
 | journal 的阶段本版本不认识 | 拒绝启动（`JournalUnknown`，`migration_failed`）。journal 与清单都宽松读取（忽略未知字段），格式由 golden 测试冻结，供旧版本的 `rescue` 读新版本写下的记录 |
@@ -290,6 +291,50 @@ pub struct SessionState {
 - **留给 T03-7**：载入会话时验信封签名与 `grants.len() ≤ 256`（§4.3.4）；恢复只比较 `audit_seq` 与审计 tail，核对该 seq 上的审计记录确是对应的调用或会话事件由 T03-7 做；
   污点的 `dropped` 由折叠时逐条 `record` 重新算出（`TaintedRec.dropped_total` 只作记录），所以 T03-7 写 `tainted` 时要写入全部提交的来源（含超过 64 条而被丢弃的），折叠才能还原同一个计数。
 
+#### 4.3.5 按需校验全部会话日志（T03-19，发布项 21）
+
+`andromeda_runtime::sessions::verify_session_logs(&paths, &keyring) -> Result<SessionsVerifyReport, SessionStoreError>`，供 `sudo andromeda rescue audit-verify --sessions`（CLI 由 Track C 加）。
+**v0.2.0 只在 rescue 里**（协调方裁定）：以内核账户运行，守护进程起着或停着都行，没有端点；在线的 `audit verify` 只校验 `kernel/audit/`，因为 operator 读不了 `kernel/`（0700）。
+会话日志因此由三处校验：启动恢复（每个打开的会话从创世起，T03-6）、每次完整读取（§4.3.3），以及这个按需的入口。
+与 `audit::verify_all` 一样直接读卷：只读，andromedad 写着时也安全。它把卷上每个会话的日志（`open/` 与 `closed/`）从头到尾查一遍：
+链从创世起按启动恢复与每次完整读取用的同一个检查走（`chain::verify_open` 加 `valid_line`），再像完整读取那样把校验过的记录折叠成会话状态；`closed/` 下的日志必须有 `closed` 记录；
+每个信封（`opened` 与每条 `resigned` 的）与它的每条授权都要带内核的签名（`keyring` 由 `andromeda_runtime::sessions::kernel_keyring(&paths)` 给出：`kernel/keys/` 里只有私钥种子 `signing.key`（T04 启动第 5 步），没有公钥文件；它以内核账户运行时（rescue 正是如此）读这个文件，`keys/` 与文件都不跟随链接打开（`O_NOFOLLOW`，文件按已打开目录的描述符打开），文件必须是普通文件，只推出并返回验证用的公钥，种子不记日志、不返回，用完清零（尽力而为）；守护进程自己签名要用私钥，仍按原来的方式读，只共用文件名 `SIGNING_KEY_FILE`），与载入会话时（`ready`）的检查相同。
+已关闭的会话不会再载入，所以伪造的信封加重算的链只有这里能发现（#408 评审）。
+
+- **报告**：`{"sessions": N, "records": N, "intact": bool, "broken": [{"session": "<id>", "code": "<code>"}]}`，按会话 ID 排序；只有 ID、计数与代码，没有路径，也没有记录内容。
+  另有 `"torn_tails": ["<id>", …]`：日志在最后一条完整记录之后还有半条的会话（写到一半，或崩溃留下的撕裂尾部，启动恢复会截掉）；不算坏，也不校验（还不是记录），列出来是为了不悄悄丢掉。
+  `records` 是校验通过的记录数（坏日志里算到出问题之前）。代码是稳定的：
+
+| 代码 | 意思 |
+|---|---|
+| `chain_break` | 某条记录的 `prev` 不是上一条的哈希（前面某条的内容被改过） |
+| `seq_gap` | 某条记录的 `seq` 不是下一个（记录缺了、重复或换了顺序） |
+| `invalid_record` | 一行接得上链却不是会话记录，或是一个根本不是链记录的 JSON 对象 |
+| `unreadable_line` | 一行不是 JSON，后面还有记录（所以不是还在写的那一行） |
+| `fold_error` | 记录接得上链却折叠不成会话（第二条 `opened`、`closed` 之后出现 `tainted`、`outcome` 以外的记录等），或 `closed/` 下的日志没有 `closed` 记录 |
+| `missing_log` | 检查点在，日志不在 |
+| `set_aside` | 之前已按损坏搁置（启动时或读取时），只留 `events.corrupt.jsonl` 作证据，不再读 |
+| `unreadable` | 日志读不了（I/O 错误，如权限） |
+| `signature_invalid` | 某个信封（`opened` 或 `resigned` 的）或它的某条授权没有内核的签名：载入会话时拒绝的那种（§4.3.4）；授权超过 256 条的信封读不成记录，报 `invalid_record` |
+
+- **写着的日志不算坏**：每个日志只走到开始走时的最后一条完整记录，写到一半的那一行算撕裂的尾部（列进 `torn_tails`），与每个读者一样（`chain::verify` 现在只读开始时文件里已有的字节，
+  走的途中追加的记录不读：此前文件在走的途中变长会让头部越过开始时的长度，计算撕裂尾部的长度时下溢，`audit::verify_all` 校验活动分段时同样可能遇到）。
+- **每个日志只打开一次**：链、折叠与断点的分类都用同一个文件句柄，不再按路径重开；所以正常的关闭（会话目录改名进 `closed/`）或保留期删除在走的途中发生，读的仍是打开时那份，不会报坏（#408 评审）。
+  打开时先试 `open/` 再试 `closed/`，所以在列目录与打开之间移走的在新位置读；打开之前目录已消失（被保留期删除）的不再存在，不计；还没有日志的目录（正在创建）算完好、0 条。
+- **什么都不悄悄跳过**：已搁置的会话报 `set_aside`，丢了日志的报 `missing_log`，读不了的报 `unreadable`，不中止整次校验；只有列不出 `open/` 或 `closed/` 本身时返回错误。
+- **它证明不了什么**：与审计链一样，链挡不住能重写整条日志的人（00 §7）；最后一条记录被改了链看不出（后面没有记录给它作哈希），与每个读者一样。
+  **截掉尾部**也证明不了：截到一个合法前缀的日志验链、折叠都通过，没有内核持有的链头就分不出（运行中的内核有，§4.4.6）；检查点（`checkpoint.json`）不拿来比，
+  它本身就可以合法地落后或作废（§4.3.3 载入时丢弃不符的检查点），比出不同也不能当作损坏。
+- **调用索引的附属文件不在内**：`calls/`（§4.4.6，T03-20）不由它校验；那是 T03-20 的，`calls/` 损坏只让查找回退到整条扫描并记 `session.index_rebuilt`。T03-20 的后续会把它们加进来（逐个封口块比对附属文件与日志的块，报告不符但不算日志损坏）。
+- 测试（`tests/sessions.rs`）：`verifying_an_intact_volume_counts_every_session_and_record`（打开的与已关闭的会话都计入，条数正确，`intact` 为真；空卷同样完好）、
+  `verifying_names_each_broken_log_with_its_code`（打开的日志改了内容、删了一条、插了非 JSON 行、插了非链对象，已搁置、丢了日志、读不了、折叠不成，以及已关闭的日志改了内容，
+  逐个报会话与代码；报告只有 ID、计数与代码，没有路径或内容）、`a_log_being_written_is_not_reported_broken`（写到一半的记录不算坏、列进 `torn_tails`；写者一路追加时每次报告都完好、计数只增）、
+  `a_forged_envelope_with_a_recomputed_chain_is_signature_invalid`（打开的与已关闭的会话信封被改、链重算：`signature_invalid`；换一把钥匙校验，签名正确的也是）、
+  `unsigned_grants_and_too_many_grants_are_reported`（授权没签名：`signature_invalid`；257 条授权：`invalid_record`）、
+  `a_log_moved_or_deleted_mid_walk_is_not_damage`（两遍之间把会话移进 `closed/`、或删掉：都完好）、`a_forged_resigned_envelope_is_signature_invalid`（重签的信封被改、链重算）、
+  `the_kernel_keyring_comes_from_the_seed_without_following_links`（推出的公钥验得过内核签的信封；种子文件或 `keys/` 是符号链接、内容不是小写十六进制种子都拒绝，错误里没有种子）、
+  `a_closed_session_being_deleted_is_not_a_lost_log`（删到一半时校验仍完好；崩溃留下的 `.deleting-*` 由保留期清理删掉）。以上每条都做过变异检验。
+
 ### 4.4 审计日志
 
 #### 4.4.1 记录与写入
@@ -306,7 +351,7 @@ pub struct SessionState {
 | `session.resigned` | `reason`、`old_envelope`、`new_envelope`、`grants`（条数）；另加重签时的 `generation` 与 `posture_digest` |
 | `session.index_rebuilt` | `session`、`count`（启动以来该会话第几次）、`reason`（`sidecar_mismatch`）、`blocks`（重写的附属块数）；`summary` 为 `index sidecar mismatch #<count>: rebuilt from the verified log`（§4.4.6） |
 | `call.authorized` | `effect`、`risk`、`reason_codes[]`、`tool`、`action_kinds[]`、`envelope`、`input_digest`、`approval`、`durability` |
-| `call.outcome` | `status`、`authorized`、`duration_ms`、`exit_code`、`evidence_count`、`output_bytes` |
+| `call.outcome` | `status`、`authorized`、`duration_ms`、`exit_code`、`evidence_count`、`output_bytes`；以 `match` 上报却没有匹配到调用的（§4.8 outcomes）没有 `call`、不落会话日志，`data` 为 `status`、`matched: false`、`tool`（≤ 256 字符，已去掉密钥值）、`input_digest`、`exit_code`、`evidence`（条数），同步写入 |
 | `volume.migrated` | 见 §4.2 |
 | `audit.pruned`、`audit.exported`（待注册，§10） | `through_seq`、`last_hash`、`segments[]`、`bytes`；导出为 `format`、`filters`、`by` |
 
@@ -366,6 +411,7 @@ pub struct SessionState {
 | `model.request` | `provider`、`model`、`status`、`tokens_in`、`tokens_out` |
 | `exec.*` | `exit_code`、`duration_ms`、`profile` |
 | `approval.*`、`change.*`、`generation.*` | `kind`、`decision`、`generation`、`ring`、`direction` |
+| `generation.activated` | 同上一行，另加 `source`、`overlay`（`kept` / `dropped`）、出厂层升级冲突项的两个数 `conflicts`、`conflicts_unlisted` 与 `conflicts_exact`（是否确切）、`rederived`（之后的启动按元数据补写的记录为 `true`）；`conflict_paths` 是路径、`overlay_dropped` 是原因，都不给（T08 发布项 30） |
 | `secret.*` | `name` |
 
 白名单是“默认拒绝”：新事件不登记就什么都不给 viewer。它满足 T04 §4.14 的“只读接口不含命令全文、不含文件内容”。
@@ -505,6 +551,8 @@ pub struct SessionState {
   `between(from, to)`、`session`、`grant`、`day`（`DayTotals`：总计、未归属、按服务商/模型、按来源、按来源类型、按小时的桶）。
 - 启动：载入快照（其中未结算的预留重新计入会话与授权），删掉快照已覆盖的残留文件（`compaction_leftovers`），校验全部保留的日文件（只有最后一个文件可以有撕裂尾并被修复），重放出合计。
   `recover()` 只结算启动时就未结算的预留（按预留量写 `"by":"recovery"`），不碰此后发出的票据。
+- 只读校验（T10-18）：`verify_ledger(dir)` 做 `open_ledger` 的全部检查（快照、跨日的链、只有最后一个文件可以有撕裂尾、以本版本的类型重放全部记录）而不修复、不删文件，
+  给出每个日文件已验证的长度；`state export` 只带到这个长度（撕裂的半条不带，已折进快照的日文件不带），`state import` 用它校验暂存的账本且不接受撕裂尾。
 - 折叠：`compact(now, raw_retain_days, aggregate_retain_days)` 要求 `raw_retain_days ≥ 2` 且聚合保留期不短于原始保留期；把早于原始保留期、早于当前文件的日文件按上述规则折进 `aggregates.json`，
   先原子替换快照，再逐个删文件并同步目录。会话与授权合计只由原始文件重建：会话存续 ≤ 24 小时，远小于原始保留期。`compact` 是阻塞 I/O，`maintain`（T03-8）在阻塞池里调用。
 - 子会话划拨（Q14 (b)）：`allocate_if(parts, now, check) -> Option<Vec<String>>`（全部或全无）、`release(id, actual, by, now)`、`allocations()`；
@@ -732,14 +780,39 @@ pub enum SessionError {
   经调用索引（发布项 18，§4.4.6）只读一两个块与尾部，同样的会话一次 4.6–4.8 / 3.7 ms（M0，§4.11 的现状）。过滤器说没有的 ID 不读盘（M0 一次结果上报 0.03–0.24 ms）。
   `GET ?calls=n` 在 n 大于窗口且已有调用挤出时，从日志按窗口为 n 折叠一遍取最新的 n 条（`SessionDirs::find_newest`，同样在会话锁内读，验链失败同样搁置），与窗口不限长时内存里的相同；默认的 20 条走内存。
   **它的代价（#398 评审）**：`?calls=33..200` 每次都验链并折叠整条日志，2 万次调用时约 0.3 s（与上面一次冷路径查找相同），期间持有该会话的锁，同一会话的其他请求（authorize、结果、执行器查询）等它；
-  别的会话不受影响：冷路径的两种读（`find_call`、`find_newest`）在阻塞线程池里跑（`SessionService::read_log`），不占运行时的工作线程。没有挪到锁外：那要在锁内取写者给出的链头、
+  别的会话的按 ID 查找不受影响：冷路径的读在阻塞线程池里跑（`SessionService::read_log`），不占运行时的工作线程；经调用索引的查找另有自己的许可（`INDEX_READS`，见下），不在它后面排队；
+  别的会话的整条读（`?calls=` 超出窗口、关闭的会话、索引的回退、harness 的归属检查、污点经过的已关闭祖先）与它共用 `COLD_READS`，要等它读完。许可先来先得：一个反复 `GET ?calls=200` 的调用方每次让排在它后面的那次读多等一次整条读，
+  2 万次调用时约 0.3 s（M0 整条扫描的查找 0.29 / 0.34 s，amd64 / arm64，§4.12）；关闭的会话的一次查找是两次整条读（`load_closed` 折叠，再 `find_call`），各取一次许可，M0 合计 0.46 / 0.37 s；
+  N 次整条读同时排队时，最后一次要等前面的 N−1 次。没有挪到锁外：那要在锁内取写者给出的链头、
   在锁外只验到那个链头为止（`chain::verify` 现在验到文件末尾，锁外有新的追加就会对不上而误判为损坏），验出损坏时再取锁、确认会话还是那个状态之后搁置；
   误判会把一个好好的会话当作损坏关掉，所以这一步留给冷路径的修法一并做（§4.11 的现状，发布项 18）。#406 的索引让按 ID 查找变便宜，取最新 n 条仍要折叠，所以这笔代价两种情况下都在。
-  **同一时刻至多一次（#398 评审）**：冷路径的读跨会话排队，至多 `COLD_READS = 1` 次同时进行（信号量，读完才放）。每次读约占 1 MiB，分配器留住用过的最高点，
-  不设上限时 N 个会话同时走冷路径就留住 N 份（§4.12）；代价是一个会话的冷路径读要等别的会话的那次读完（整条扫描 2 万次调用时每次约 0.3 s）。
-  经调用索引（发布项 18，§4.4.6）的查找也算一次冷路径读、同样排队，但只要几毫秒（M0 4.6–4.8 / 3.7 ms），所以 `COLD_READS = 1` 几乎从不需要等；
-  还要等上 0.3 s 的只剩整条扫描：没有索引或附属文件不符时的回退（它同样经共享的链头检查，日志必须结束于会话的 `seq`）、关闭的会话、`?calls=` 超出窗口。
-  测试 `cold_reads_run_one_at_a_time`（8 个会话同时查各自很久以前的调用，各自拿回原判定，同时进行的读从未超过一次；去掉上限时测得 8 次同时）。
+  **两个许可，各自同一时刻至多一次（#398、#406 评审）**：冷路径的读跨会话排队，信号量的许可读完才放。
+  - **整条读**（`COLD_READS = 1`）：`find_newest`（`?calls=` 超出窗口）、`find_call`（关闭的会话）、`find_call_building`（调用索引的回退：没有索引或附属文件不符，它同样经共享的链头检查，日志必须结束于会话的 `seq`），
+    以及关闭的日志的每次整条折叠（`load_closed`，见下面“整条读只留答案要的东西”一条的末尾）。
+    每次读的工作集在 #406 评审后续之后很小（只留答案要的，见下）：M0 上整条读的各阶段在 64 个会话到上限之上各自只再加 +0.13–0.16 MiB（[run 49153708857](https://github.com/oratis/Andromeda/actions/runs/49153708857)，§4.12；此前一次约 1 MiB）；
+    分配器留住用过的最高点，不设上限时 N 次同时进行的整条读就留住 N 份（§4.12）；代价是一次整条读要等排在它前面的读完（见上一段）。
+  - **经调用索引的查找**（`INDEX_READS = 1`，发布项 18，§4.4.6）：只读一两个块与尾部，几毫秒（M0 4.6–4.8 / 3.7 ms），工作集小；有自己的许可，所以一次整条读（例如反复的 `?calls=200`）不会让别的会话的按 ID 查找等它。
+  - 内存的上限因此是一次整条读加一次索引查找，两者的工作集都小（下一条）；§4.12 的基准有一次整条读的阶段。
+  - **整条读只留答案要的东西**（#406 评审后续）：`find_call` 与 `find_call_building`（索引的回退）不再折叠会话状态（信封就有 256 条授权），只跟着生效的信封（ID、代际、姿态摘要，来自 `opened` 与每条 `resigned`）与那一个调用，
+    与经索引的查找一样；`find_newest` 只留最新的 n 个调用，且每个只留 `GET` 显示的字段（`RecentCallView`），重新判定的调用像窗口那样移到最后。验链与链头检查不变；
+    不以 `opened` 开头、或有第二条 `opened` 的日志在这里照样是损坏（测试 `whole_log_lookups_still_refuse_a_log_that_is_no_session`）。
+    折叠的其余拒绝（例如 `closed` 之后只许 `tainted` 与 `outcome`、重签的信封属于别的会话）这三个读不再检查，靠启动恢复：打开的日志在启动时已从创世起验链并从头整条折叠过（§4.9.1），关闭的会话在查找之前先经 `load_closed` 整条折叠。
+    关闭的日志的每次整条折叠（`load_closed`）都走 `read_log`，在阻塞线程池上持一个 `COLD_READS` 许可：读关闭的会话（`read_closed`）；harness 的归属检查（`harness_owns`，`GET /v2/audit?session=` 与 harness 的 `/v2/approvals` 列表经它，
+    异步，不在运行时的工作线程上读，列表里每个会话每次请求只查一次，一个接一个）；污点向上传播时经过的已关闭祖先（只留它的 Web 引用与父会话）。
+    后两者此前绕过许可（前者还同步地在审计接口的工作线程上读），N 个并行请求点名同一个 2 万条的关闭会话就是 N 次同时的整条折叠（#441 评审）；
+    测试 `ownership_and_taint_walk_reads_wait_for_the_cold_read_permit`、`the_harness_audit_scope_reads_a_closed_log_off_the_async_thread`、`a_harness_listing_reads_closed_logs_under_the_cold_read_permit`（`andromeda-daemon`）。
+  - **按行读而不建 JSON 树**：链的检查（`chain::classify`）原来把每一行读成一棵 `serde_json::Value`，只为知道它是不是一个 JSON 对象；会话的 `opened` 行就是整个 256 条授权的信封，
+    每次验链（启动恢复、冷路径的每次整条读、`audit verify`、调用索引封口时的读回）都建这棵树，分配器留住它：本地测得这就是一个线程第一次整条读后留下的约 1.1 MiB（折叠与信封都不是，跳过信封不变）。
+    现在用 `Shape` 读：与 `Value` 走同样的 `deserialize_any`（字符串按 `&str` 读，UTF-8 与转义照样检查；数字、深度与语法由同一个解析器），只留“是不是对象”一位；
+    与按 `Value` 分类的旧实现（留在单元测试里作对照）在真实的行、截断、字节改动（非法 UTF-8、NUL、控制字符）、孤立代理项与错误转义、深度极限、越界数字、多个值上逐条一致（`classify_with_a_shape_is_classify_with_a_value`）。
+  - **会话行直接读进记录**：`SessionRec` 是带 `type` 标签的枚举，serde 先把整条记录复制成一棵通用的树再读成变体；`parse_line` 对 `type` 在第一个字段的行（本 crate 写的每一行）直接读进变体，
+    其余（`type` 不在第一位、缺失、重复、未知，或任何错误）交给派生的 `Deserialize` 决定，所以两者接受与拒绝的行完全相同、错误也相同（差分测试 `the_direct_line_parse_is_the_derived_one`，派生的实现留作对照）。
+    `valid_line`（也是写者的属主检查）、`each_line` 与调用索引读块都用它。这一项本身对内存几乎没有影响，省的是解析的时间。
+  - **许可归阻塞线程上的读，不归调用方的 future**：调用方被取消（future 被丢掉）时，读照样跑完，许可一直占到读完才放，不会让第二次读在它旁边开始（#406 评审）。
+    会话锁仍在调用方的 future 里：取消后同一会话的下一个请求可以在读跑完之前进来，那次读的结果没人用。
+  测试 `cold_reads_run_one_at_a_time`（8 个会话同时查各自很久以前的调用，经索引各自拿回原判定，同时进行的索引查找从未超过一次、没有整条读；8 个会话同时读 `?calls=200`，同时进行的整条读从未超过一次；去掉上限时测得 8 次同时）、
+  `a_cancelled_cold_read_keeps_its_permit_until_it_ends`（整条读进行中取消调用方，第二次整条读等到它读完才开始）、`a_whole_log_read_does_not_hold_up_an_index_lookup`（一次整条读进行中，别的会话的索引查找照样作答）。
+  **关闭的会话的链头检查不证明什么**：它的 `seq` 是从同一份 closed 日志读出来的（`load_closed` 从创世起验链并折叠），日志与自己比当然结束于自己的 `seq`；截到前缀的关闭日志照样通过，这是已知的缺口（#398 评审，a7）。
   已知限制：执行在其调用挤出窗口之后才开始的（`executed` 落在窗口外的调用上），折叠不把它放回内存，闲置关闭看不到它；#367 起即如此，窗口从 1 024 变成 32 之后更容易遇到。窗口外的 `executed` 记录不在内存里校验，由冷路径（`CallTrail`）校验，`consume_execute` 先经冷路径确认未执行过。
   测试：`tests/session_service.rs` 的 `an_outcome_past_the_window_is_recorded_once`（窗口以前的调用的结果收一次、重启后同一应答、内容不同 409；执行器查得到、只能开始一次）、
   `a_call_that_never_was_is_not_found_without_reading_the_log`（从未有过的调用 `CallNotFound`、执行器 `NotFound`，日志被就地改过一个字节也不察觉，即没读盘；
@@ -802,7 +875,7 @@ pub enum SessionError {
 - **保留期**（第 3 步）：`SessionDirs::closed_inventory()` 列出 `closed/` 下每个会话的关闭时刻（取检查点里的 `closed.at`，没有检查点时取目录的修改时间）与字节数（日志、检查点与调用索引的附属文件 `calls/`，§4.4.6），按时间排序；
   先删关闭超过 `retain_closed_days` 的，再从最旧的删起直到总量不超过 `retain_closed_max_bytes`。每删一个先 `try_lock` 它的迟到追加锁，正被追加的这一轮跳过；
   写者仍持有其日志的（迟到追加后释放失败，按 `Writer::heads()`）或仍在内存表里的也跳过，目录绝不在打开的日志下面被删（#205 评审）；
-  `delete_closed` 删目录后同步 `closed/`。删掉的会话 `GET` 返回 404；审计里的记录不受影响。
+  `delete_closed` 先把目录一步改名成不是会话 ID 的 `.deleting-<id>`（同一父目录），再整个删掉并同步 `closed/`：`remove_dir_all` 一个文件一个文件地删，删到一半（日志没了、检查点还在）会让列目录与 `verify_session_logs` 当作丢了日志（#408 复审）；改名后的目录不是会话，列目录时跳过，崩溃留下的由下一次保留期清理先删掉（`remove_stale_deletions`）。删掉的会话 `GET` 返回 404；审计里的记录不受影响。
 - **审计与账本**（第 4 步）：`AuditLog::prune(now)`；`UsageStore::compact(now, raw_retain_days, aggregate_retain_days)` 在阻塞池里运行。
 - **配置**：`SessionConfig` 新增 `idle_evict_seconds`、`retain_closed_days`、`retain_closed_max_bytes`、`raw_retain_days`、`aggregate_retain_days`，默认值同 §5；
   `andromedad` 的配置校验另外要求 `raw_retain_days ≥ 2` 且 `aggregate_retain_days ≥ raw_retain_days`（`compact` 拒绝这样的值，否则 `maintain` 每轮都在第 4 步失败）。
@@ -814,6 +887,7 @@ pub enum SessionError {
 | `BadRequest`、反序列化失败、未知字段、非法 ID | 400 | `bad_request` |
 | `Forbidden`（主体对、但资源不属于它） | 403 | `forbidden` |
 | `NotFound`、`CallNotFound`、`ParentUnavailable` | 404 | `not_found`，`details.reason` 为 `session`、`call`、`parent_unavailable` |
+| `NoMatch`（以 `match` 上报的结果、或认领，没有匹配的调用，§4.8） | 404 | `not_found`，`details.reason = "no_match"`（MCP 服务器按 `not_found` 重试一次认领，垫片按 404 走自授权） |
 | `CallConflict`、`OutcomeConflict` | 409 | `already_exists`，`details.reason` 为 `call_conflict`、`outcome_conflict` |
 | `ClientRefInUse`（同一 `client_ref` 的打开会话 `origin` 或模式不同） | 409 | `already_exists`（`details.reason = "client_ref_in_use"`） |
 | `Approval`（确认代理拒收请求） | 503 | `storage_unavailable`，`details.reason = "approval_broker"`（确认事项写不进去时调用不能放行，按存储不可用处理） |
@@ -825,10 +899,10 @@ pub enum SessionError {
 | `Issue`（签发器内部错误） | 500 | `internal_error`，文案固定，不带签发器的原文 |
 
 **现状（T03-10 第一部分）**：[`sessions/wire.rs`](../../../crates/andromeda-runtime/src/sessions/wire.rs) 给出六个会话端点的请求类型（`CreateBody`、`SessionQuery`、`OutcomeBody`、`TaintBody`、
-`CloseBody`，每一层都拒绝未知字段：v1 `Evidence` 本身收未知字段，所以 `OutcomeBody.evidence` 用本层严格的 `EvidenceBody` 再转成它；污点来源没有 `at` 字段，送来即未知字段）、
+`CloseBody`；发布项 42 第二部分加上 `ClaimBody` 与列表的 `SessionList`，`OutcomeBody` 收 `match`；每一层都拒绝未知字段：v1 `Evidence` 本身收未知字段，所以 `OutcomeBody.evidence` 用本层严格的 `EvidenceBody` 再转成它；污点来源没有 `at` 字段，送来即未知字段）、
 `parse`（请求体解析不了——JSON 不合法、缺字段、任何一层的未知字段、非法 ID——一律 400 `bad_request`）、
 响应类型（`SessionResponse`、`CloseResponse`；`TaintAck`、`OutcomeAck` 与 T01 `Decision` 原样序列化）
-与上表的映射（`WireError::from(&SessionError)`，`body()` 为 00 §4.4 的形状，`details` 为空时省略）。T04 的处理函数只做解析、调用与这两种序列化。
+与上表的映射（`WireError::from(&SessionError)`，`body()` 为 00 §4.4 的形状，`details` 为空时省略）。T04 的处理函数只做解析、调用与这两种序列化（发布项 42：andromedad 的 `session_routes.rs`，经路由的测试 `tests/session_routes.rs`，T04 §4.3 第 12 步）。
 与初稿的差异：`TooManySessions`、`TooDeep` 用 00 §4.4 已登记的 `limit_exceeded`（初稿暂用 `budget_exhausted`，见 §10 第 2 条）；父会话不可用只有一个原因
 `parent_unavailable`，不区分“已关闭”与“不存在”，否则调用方能借此得知别人的会话是否存在。
 **golden** 与检入的文件逐字节比对，每行 `{"shape":…,"body":…}`，`body` 是类型本身的 `serde_json::to_string`（不经 `Value`，所以字段顺序也锁定）；
@@ -941,7 +1015,7 @@ pub enum SessionError {
 响应 200，形状同上；`calls` 默认 20、上限 200（与 v0.1 `?events=` 同一思路：超出钳制，`calls_total` 给出真实总数）。`recent_calls` 的元素：
 `{"call":"…","at":"…","tool":"bash","effect":"allow","risk":"l2_strong_isolation","approval":null,"audit_seq":48236,"outcome":"succeeded"}`。
 `closed` 非空时为 `{"reason":"harness","by":"harness","at":"…","message":"…","cascade":[…]}`。按损坏关闭的会话为 `{"session":{"id":"…","state":"corrupt"}}`。
-错误：400（`calls` 不是整数、未知参数）；404。
+错误：400（`calls` 不是整数、未知参数）；403 `forbidden`（harness 读不是它建的会话，如内核建的心跳会话：`may_see`）；404。
 
 #### `POST /v2/sessions/{id}/authorize`（harness）
 
@@ -976,7 +1050,20 @@ pub enum SessionError {
 `status` 取 T01 v1 的 `OutcomeStatus`；`evidence` 为 v1 `Evidence`，≤ 16 条，`summary` ≤ 200 字符，`attributes` ≤ 16 对、值 ≤ 256 字符；`error` ≤ 2000 字符（落盘截到 512）。
 每个调用至多一条结果：内容相同的重复上报返回同样的响应，不同则 409 `already_exists`。**对未放行的调用上报结果不报错**：照样落盘，`authorized = false`、同步写入，
 `call.outcome` 审计带上该标志——harness 执行了未被放行的调用，这是要留证的安全信号。响应 200：`{"call":"…","recorded":true,"authorized":true,"audit_seq":48239}`。
-错误：400（`finished_at < started_at`、超限）；404（会话或调用不存在）；409。
+
+**按 `match` 上报**（T11 §4.5.4；发布项 42 第二部分，协调方定）：gate 的 `PostToolUse` 钩子拿不到 `PreToolUse` 发的 `call`，所以请求体**恰好带 `call` 与 `match` 之一**，
+`match` 为 `{"tool":"<钩子的工具名>","input_digest":"<64 位小写十六进制>"}`（两者都带或都不带为 400，`input_digest` 不合法为 400）：
+
+```json
+{"match":{"tool":"bash","input_digest":"e3b0c442…"},"status":"succeeded","started_at":"…","finished_at":"…",
+ "output_bytes":12,"output_digest":"9f86…","error":null,"evidence":[]}
+```
+
+匹配到的是该会话里工具名与 `input_digest` 都相同、**已放行、还没有结果的调用中最早的一个**（按放行的先后，即钩子的先后，先进先出），之后与按 `call` 上报相同；
+响应里的 `call` 是匹配到的调用。只在内存里的调用中找（最近 32 个调用加钉住的，§4.7.2；授权时把 `input_digest` 的 32 字节记在每个调用的内存状态里，检查点里是十六进制），不读日志：
+钩子在工具结束后立即上报，离开窗口的调用实际不会还等着结果。**没有匹配**：404 `not_found`（`details.reason = "no_match"`），会话里什么都不记，
+另写一条没有 `call` 的 `call.outcome` 审计、带 `matched: false`（§4.4.1，同步）。本版之前写的检查点里的调用没有记 `input_digest`，从检查点恢复的这些调用匹配不到。
+错误：400（`finished_at < started_at`、超限、`call` 与 `match` 不是恰好一个）；404（会话或调用不存在、会话不属于调用方，或 `match` 没有匹配）；409。
 
 #### `POST /v2/sessions/{id}/taint`（harness）
 
@@ -986,14 +1073,60 @@ pub enum SessionError {
 
 1–16 条；`reference` ≤ 256 字符；`at` 由内核填写，不收调用方的时间。`(kind, reference)` 已存在的不重复追加；超过 64 条后只增加 `dropped`。
 **向上传播**：若本会话是子代理，同样的来源同步追加到每个仍打开的祖先会话（记录带 `via_child`），因为子代理的输出会回流进父会话的上下文。
-对已关闭的会话也接受并落盘。响应 200：`{"session":"…","tainted":true,"sources":3,"dropped":0,"propagated_to":["0b6c…"],"audit_seq":48251}`。错误：400；404。
+对已关闭的会话也接受并落盘。响应 200：`{"session":"…","tainted":true,"sources":3,"dropped":0,"propagated_to":["0b6c…"],"audit_seq":48251}`。
+错误：400；403 `forbidden`（harness 对不是它建的会话写污点：`may_see`）；404。
 
 #### `POST /v2/sessions/{id}/close`（harness 仅自己的；operator 全部）
 
 请求体 `{"message":"用户结束对话"}`，`message` 可省略、≤ 200 字符。级联关闭全部仍打开的子孙会话（子代理不得晚于父会话，T02 §4.5），
 每个关闭的子代理按实际用量结算它从父方拿到的划拨（§4.5）。
 幂等：已关闭的会话返回原关闭信息。响应 200：
-`{"session":"…","state":"closed","closed_at":"…","closed_by":"harness","reason":"harness","cascade":["9d21…"],"audit_seq":48260}`（重复关闭时 `audit_seq` 为 `null`）。错误：404。
+`{"session":"…","state":"closed","closed_at":"…","closed_by":"harness","reason":"harness","cascade":["9d21…"],"audit_seq":48260}`（重复关闭时 `audit_seq` 为 `null`）。
+错误：403 `forbidden`（harness 关闭不是它建的会话：`may_see`）；404。
+
+`GET`、`taint`、`close` 对别的主体建的会话答 403，`authorize` 与 `outcomes` 答 404（“会话不存在或不属于调用方”）：前三者先按 `may_see` 判可见性，后两者只认 harness 建的会话。
+测试 `sessions_another_principal_created_are_not_the_harnesss`（经路由，内核建的心跳会话）。
+
+#### `POST /v2/sessions/claim`（harness）
+
+T11 §4.5.4 与 §12 第 18 条的语义（发布项 42 第二部分，协调方定）。被钩住的工具（垫片的 `bwrap` 路径、MCP 服务器）认领 gate 的 `PreToolUse` 刚放行的那次调用，不再自授权一次。请求体二选一：
+
+```json
+{"match":{"exec":{"argv":["cargo","test"],"cwd":"/workspace/app"}},"lisa_session_hint":"sess_8f2a","session":"7c3e…"}
+{"match":{"tool":"mcp__andromeda__andromeda_exec","input_digest":"e3b0c442…"},"session":"7c3e…"}
+```
+
+`lisa_session_hint` 与 `session` 都可省略；`match` 恰好是两种形态之一（混用、都没有、`argv` 为空、`input_digest` 不合法、任何一层的未知字段都是 400）。
+可认领的是**最近 120 秒内放行、没被认领过、执行器没启动过、也没有结果的调用**：
+
+- 内核在每次放行时把调用登记进内存里的认领表（只存会话、调用、时间与匹配用的摘要：工具名与 `input_digest`，`Execute` 动作的 argv 即 `program` 加 `args`，与 `cwd`，`cwd` 按路径组成部分比较）；
+  `exec` 形态只认领垫片的工具（LISA 的 `bash`，`SHIM_TOOL`）的调用：为别的工具放行的 `Execute`（如 MCP 服务器的 `andromeda_exec`）只能由那个工具自己的形态认领（#468 评审）；
+  表有上限（`CLAIMABLE_CALLS = 256`，跨会话，满了先丢最早的）、按时间淘汰（`CLAIM_WINDOW_SECONDS = 120`，到 120 秒即不可认领），会话关闭（任何原因）时它的调用全部移出；重启后表是空的，垫片与 MCP 服务器照常自授权。
+- `session` 只认领该会话里的调用；`lisa_session_hint` 是硬过滤条件，只认领 `client_ref` 等于 `lisa:<hint>` 的会话里的调用。
+- 匹配到的调用中取最早放行的一个，**单次有效**：先移出表，再在会话锁内核对它仍可认领（会话打开、已放行、`exec` 形态时带 `Execute`、未启动、无结果），不可认领就丢掉、试下一个。
+- `exec` 形态：argv 相同而 `cwd` 不同（且没有 `cwd` 也相同的）时返回该会话、`call: null`，什么都不认领（垫片据此在该会话里以 `[unclaimed cwd]` 自授权）。
+
+响应 200：`{"session":"7c3e…","call":"7979a783-…","client_ref":"lisa:sess_8f2a","action":{ "…放行的 Execute 动作全文…":"" }}`。`client_ref` 总在（会话没有时为 `null`）；
+`action` 是执行器要运行的那个已放行的 `Execute`（逐字节，垫片原样回传给 `/v2/exec`），调用没有 `Execute` 时为 `null`；`call: null` 的应答 `action` 也是 `null`。
+错误：400；403（非 harness，端点表）；404 `not_found`（`details.reason = "no_match"`：没有可认领的调用）。
+测试：`the_shims_claim_takes_the_allowed_execute_once`（垫片的请求体、`action` 与 `client_ref`、另一目录、单次有效、两种过滤）、
+`the_mcp_servers_claim_takes_its_call_once`（MCP 服务器的请求体、单次有效、`session` 过滤、已上报的不可认领、关闭后清空、坏请求体）、
+`the_claim_table_is_bounded`（经路由放行 257 次，最早的一个认领不到）、运行时的 `a_claim_takes_only_calls_allowed_within_its_window`（119 秒可认领、120 秒不可；执行器启动过的跳过；非 harness 403），
+以及 `sessions::claims` 的单元测试（上限、窗口、另一目录与单次有效、关闭与过滤）。均做过变异检验。
+
+#### `GET /v2/sessions`（operator、host）
+
+打开的会话（已关闭的不列），按创建时间先后，不分页（打开的会话至多 `limits.max_sessions = 64` 个）；viewer 403（端点表），会话服务本身也只认 operator 与 host。
+列表取自内存里的会话索引（每条记录之后更新，启动恢复时从日志算出），**不载入任何会话**：被逐出内存的会话照样列出，也仍在内存之外（#468 评审）。响应 200：
+
+```json
+{"sessions":[{"id":"7c3e…","origin":{"origin":"interactive"},"created_at":"…","mode":"auto","tainted":false,"parent":null,"generation":17,"expires_at":"…"}]}
+```
+
+`origin` 为 T01 `SessionOrigin`（形状同 `GET /v2/sessions/{id}`），`tainted` 为污点非空（有来源或 `dropped > 0`），`generation` 是信封的代际。没有查询参数（带了为 400）。
+测试 `the_list_shows_the_open_sessions`（operator 与 host 得到同一列表；关闭的不在；内核建的也在；八个键；先后顺序）、
+运行时的 `the_list_reads_the_index_and_loads_nothing`（逐出的会话列出且仍未载入、带逐出前的污点；重启后未载入任何会话时列表相同；关闭的不列；harness、kernel、viewer 为 `Forbidden`）。
+认领的两种应答、按 `match` 上报的请求体与应答、列表的形状锁在 `session_endpoints.ndjson`（`the_session_endpoints_answer_in_their_golden_shapes`）。见 §10 第 4 条。
 
 #### `GET /v2/audit`（operator、host、harness 仅自己的会话、viewer 脱敏）
 
@@ -1027,7 +1160,7 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
   因上限停下时，游标是考虑过的最小序号。所以即使这一页一条也没有匹配，也给出 `next`，接着翻就能翻到更旧的匹配，不会走进死胡同（#226 评审阻塞 1）。
 - **升序的页**：读到末尾时 `next` 给出读过的最后一条（匹配与否都算），带过滤条件的跟随者因此不会反复读同一批不匹配的记录（#226 评审阻塞 2）。
 - **新→旧的游标超过链尾**：`before_seq` 封顶到链尾 + 1，从链尾开始分页；不封顶时扫描窗口落在所有记录之上，整段被当作已扫过而悄悄跳过（#226 复审次要 1）。
-- **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`）。会话服务只有这一步要用：`query` 接受 `Option<&SessionService>`，
+- **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`，异步：关闭的会话的日志在阻塞线程池上持 `COLD_READS` 读，§4.7.2）。会话服务只有这一步要用：`query` 接受 `Option<&SessionService>`，
   会话服务还没启动时 harness 得到 503 `storage_unavailable`，其余主体照常作答（`andromedad` 在第 10 步末尾建好会话服务后传入，见下面路由一段）。
   别人的、不存在的、损坏的、读不出的都是同一个 403，不透露会话是否存在（#226 评审次要 3：此前对损坏的会话不经归属检查就放行）；`data` 去掉 `uid`、`peer_pid`。
 - viewer 按 §4.4.4 的白名单（默认拒绝）脱敏。GET 这一半随本项落地，导出与其 CSV 仍随 T03-14。
@@ -1098,7 +1231,7 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 读取发现中段断裂时按打开会话的损坏处理（§4.3.4，载入时的 `set_aside`）：先同步写 `session.closed{reason:"corrupt", by:"kernel", cascade:[], detail}`，Web 会话的链接加一个指名该会话的 `unknown` 来源（`holder = false`，与启动恢复相同），
 再就地改名为 `events.corrupt.jsonl`、删检查点。此后它与启动时被搁置的日志一样：`GET` 返回 `Corrupt` 视图，authorize、关闭、迟到的污点与结果、执行器查询都按不存在处理，
 不再每次读取都答 503 `storage_unavailable`。读取在该会话的 closed 日志锁下进行，两个并发读取只搁置、只审计一次。实现为 `sessions/service.rs` 的 `read_closed`（`get`、关闭已关闭的会话、
-`deny_closed`、迟到的污点与结果、`authorized_execute`、启动时的划拨对账都经它读），`SessionDirs::set_aside_closed` 与 `closed_web_ref`；`harness_owns`（同步、只答是否）与向上传播污点时跳过的已关闭祖先照旧只读，
+`deny_closed`、迟到的污点与结果、`authorized_execute`、启动时的划拨对账都经它读），`SessionDirs::set_aside_closed` 与 `closed_web_ref`；`harness_owns`（只答是否）与向上传播污点时跳过的已关闭祖先照旧只读、不搁置（两者都在阻塞线程池上持 `COLD_READS` 读，§4.7.2，#441 评审），
 读不了即视为不属于 harness、或传播到此为止。测试：`tests/session_service.rs` 的 `a_closed_log_that_fails_its_chain_when_read_is_set_aside`，
 `other_reads_of_a_changed_closed_log_find_it_corrupt`（#364 评审：对已关闭会话的结果上报、执行器查询与启动时的划拨对账各自读到被改的日志时就地搁置，前两者按不存在作答，对账按整个划拨计入，而不是按被改的日志算出的用量），
 §6 P3 的卷级测试对关闭的日志断言每次读取都是 `Corrupt`。
@@ -1410,8 +1543,18 @@ arm64 为 Neoverse-N2（Linux 7.0.0-1020-azure），glibc 2.39，限制同上。
   稳态 14.8 / 14.6 MiB 不变；“到上限”一行（2 个会话各到 20 032 次调用、各查一次）只再加 +0.3 / +0.3 MiB（此前 +0.9），合计 **15.2 / 15.0 MiB**。调用索引每个封口块 128 B，2 万条约 19 块，每会话约 2.6 KB，64 个会话都到 2 万条约 0.17 MiB。
   64 个会话都到上限的结果见上一条（[run 49127740932](https://github.com/oratis/Andromeda/actions/runs/49127740932)）：16.2 / 15.7 MiB，最坏约 16.5 / 16.0 MiB ≤ 17 MiB；它取代了此前按整条扫描下的本地增量估算的 16.5 / 16.3 MiB。
   本地 arm64 容器（colima，2 CPU，glibc 2.41）对发布项 18 的设计测量是 14.5 / 15.4 MiB（稳态 / 合计），与 M0 相差不到 0.3 MiB。
+- **加上整条读**（#406 评审后续）：基准在到上限的会话之后另有两个阶段，`whole_log_newest`（一个 20 032 次调用的会话上 `GET ?calls=200` 超出窗口，`find_newest` 读并折叠整条日志，答案丢掉后再记）与 `closed_cold_lookup`
+  （它的兄弟会话关闭后查它的第一个调用：关闭的会话的冷路径，整条折叠再查找），所以内存的结论覆盖真正的最坏情形。整条读与索引查找各有一个许可（`COLD_READS`、`INDEX_READS`，§4.7.2），同一时刻至多各一次。
+  本地 arm64 容器（colima，2 CPU，glibc 2.41，默认分配器；设计测量，不是 M0 的数），基线以上：
+  - 改之前（只有冷路径许可的改动）：4 个会话到上限，`whole_log_newest` +1.00 MiB，`closed_cold_lookup` +1.22 MiB，最后 17.93 MiB；
+  - 改之后（整条读只留答案要的、按行读不建 JSON 树、会话行直接读）：稳态 14.78 → 13.65 MiB（链的检查不再建树，启动恢复与写入也省）；4 个会话到上限，`whole_log_newest` +0.20、`closed_cold_lookup` +0.13 MiB，最后 14.88 MiB；
+    **64 个会话都到上限**：一起查之后 15.21 MiB，整条读 +0.12、关闭 +0.20、关闭的会话的冷路径查找 +0.17，最后 **15.71 MiB**，加上最坏的钉住条目 0.3 约 16.0 MiB ≤ 17 MiB；
+  - 同一份代码让 glibc 立即归还内存（单 arena、`trim_threshold=0`）：整条读的几个阶段各不超过 0.02 MiB。
+  **M0**（[run 49153708857](https://github.com/oratis/Andromeda/actions/runs/49153708857)，默认分配器，64 个会话都到上限）基线以上：一起查之后 15.85 / 15.10 MiB，`whole_log_newest` +0.16 / +0.16、关闭 +0.13 / +0.16、`closed_cold_lookup` +0.13 / +0.13，
+  最高 **16.27 / 15.55 MiB**（在 `closed_cold_lookup`），加上最坏的钉住条目 0.3 约 **16.6 / 15.9 MiB ≤ 17 MiB**，两个架构都达标（发布项 13）；同一次运行 trim 参数下 14.49 / 13.82 MiB，只作记录。
 - **停下之后**：基准断言会话服务的状态在停下时已释放（`service_state_freed_before_stopped`，否则失败），常驻不降的部分是分配器的保留，不是泄漏。
 - **查找的时间**：2 万次以前的调用一次 0.29 / 0.34 s（验链加折叠整条日志），超出 §4.11 的 ≤ 50 ms / 2 万条；发布项 18 的调用索引之后 M0 4.6–4.8 / 3.7 ms（[run 49111430020](https://github.com/oratis/Andromeda/actions/runs/49111430020)，§4.11 的现状）；
+  关闭的会话仍整条扫描（§4.7.2）：M0 一次 0.46 / 0.37 s（[run 49153708857](https://github.com/oratis/Andromeda/actions/runs/49153708857)）；
   过滤器说没有的 ID 一次结果上报 0.03–0.24 ms；10 万个从未发过的 ID 误报 91–110 个（0.09%–0.11%）。
 - **整个守护进程**（`daemon_memory`，PSS，对照 50 MiB）：启动后 11.8 / 10.1 MiB，64 个会话后 13.6 / 11.8 MiB，8 320 次调用后 17.3 / 15.6 MiB（第一步 25.8 / 23.8 MiB）。
 - **同次运行的其余各项**（`runtime.rs`，对照上表 run 49086965654）：T03-13 的常驻内存一行 14.7 / 14.4 MiB（上表 23.7 / 23.3）；`Sync` 的 `authorize` p99 0.51 / 1.01 ms；
@@ -1599,14 +1742,15 @@ C1 临时文件被清掉、C2 后状态与日志一致，S1 关闭被完成（�
 | T03-16 | 按会话追加批准的授权、启动时的 consume 对账（已做，§4.9.2 现状） | T03-8、T04-10 | M2 | 1.5 人日 |
 | T03-17 | 常驻内存超出 §4.12（M0：64 个会话 23.7 / 23.3 MiB > 20 MiB）：先量清去向（256 条授权的信封、最近调用窗口、`older` 的 ID 等），再削减，或附理由修订目标（由仓库所有者决定）。**第一步（测量）已完成**：§4.12 现状，[run 49094725385](https://github.com/oratis/Andromeda/actions/runs/49094725385)；稳态（窗口全满）约 94 MiB，其中窗口约 70 MiB。协调方 2026-12-13 决定削减、不修订目标（第二步）。**第二步（削减）已做**：窗口 32 条加至多 8 条钉住的、条目装箱，`older` 为固定 35.1 KiB 的布隆过滤器，
 信封里预算装箱、签名存字节（T01 核心类型，经架构评审，附条件，见 #398）；M0（[run 49104276719](https://github.com/oratis/Andromeda/actions/runs/49104276719)）稳态 14.8 / 14.6 MiB、`older` 到上限后 15.7 / 15.5 MiB，
-M0 上 64 个会话都到 `uses = 20000` 的上限（默认分配器）：连同 T03-20（#406）16.2 / 15.7 MiB、算上最坏的钉住条目约 16.5 / 16.0 MiB ≤ 17 MiB（[run 49127740932](https://github.com/oratis/Andromeda/actions/runs/49127740932)）；#398 单独 16.9 / 16.4 MiB、最坏约 17.2 MiB（amd64，超出；[run 49124717067](https://github.com/oratis/Andromeda/actions/runs/49124717067)），所以 #398 与 #406 一起合并（§4.12 现状，§4.7.2；trim 参数下的 13.98 / 13.26 只作记录）。冷路径一次查找在 2 万次调用时 0.29 / 0.34 s，超出 §4.11 的 50 ms（#367 起即如此），由 T03-20 处理（发布项 18 的调用索引，M0 4.6–4.8 / 3.7 ms） | T03-13 | M1 | 1 人日 |
+M0 上 64 个会话都到 `uses = 20000` 的上限（默认分配器）：连同 T03-20（#406）16.2 / 15.7 MiB、算上最坏的钉住条目约 16.5 / 16.0 MiB ≤ 17 MiB（[run 49127740932](https://github.com/oratis/Andromeda/actions/runs/49127740932)）；#398 单独 16.9 / 16.4 MiB、最坏约 17.2 MiB（amd64，超出；[run 49124717067](https://github.com/oratis/Andromeda/actions/runs/49124717067)），所以 #398 与 #406 一起合并（§4.12 现状，§4.7.2；trim 参数下的 13.98 / 13.26 只作记录）。加上整条读的两个阶段（#406 评审后续）：最高 16.27 / 15.55 MiB、最坏约 16.6 / 15.9 MiB ≤ 17 MiB（[run 49153708857](https://github.com/oratis/Andromeda/actions/runs/49153708857)）。冷路径一次查找在 2 万次调用时 0.29 / 0.34 s，超出 §4.11 的 50 ms（#367 起即如此），由 T03-20 处理（发布项 18 的调用索引，M0 4.6–4.8 / 3.7 ms） | T03-13 | M1 | 1 人日 |
 | T03-18 | 提高托管 amd64 上的 `Sync` 写者吞吐（§4.12 现状：5 次运行的中位数 4 341 / 4 145 条/秒，基线与 #398 都低于 5 000；arm64 达标，`Batched` p99 两个架构都达标）。
 必须原样保持 §4.11 的持久性保证，有崩溃测试，按中位数的判法在两个架构上测。候选：§4.11 留下的对不同文件并发 `fdatasync`，或更大的 `Sync` 组提交窗口。
 **不阻塞 v0.2.0**：`Sync` 记录是低频的一路（`Deny`、`Ask`、批准、L3、会话的开关），真实负载比 4 000 条/秒低几个数量级；arm64 达标、`Batched` p99 两个架构都达标；
 临发布前改 `fdatasync` 的并发或组提交的语义，是拿持久性去换一个基准数字 | T03-4、T03-13 | v0.2.x | 2 人日 |
+| T03-19 | 发布项 21：按需校验全部会话日志（`verify_session_logs`，§4.3.5），供 `sudo andromeda rescue audit-verify --sessions`（v0.2.0 只在 rescue 里，CLI 由 Track C 加）；链、折叠与信封签名，每个日志一个句柄，报告撕裂尾部；发布项 18 让窗口外查找不再顺带发现坏日志，这是按需发现的途径。**已做**（§4.3.5） | T03-3、T03-12 | v0.2.0 | 1 人日 |
 | T03-20 | 发布项 18：会话日志的调用索引，冷路径不再从创世起折叠整条日志（**已做**，§4.4.6；锚点只在内存、附属文件不可信；新审计事件 `session.index_rebuilt` 经架构评审，协调方 2026-12-13 批准）；M0（[run 49111430020](https://github.com/oratis/Andromeda/actions/runs/49111430020)）4.6–4.8 / 3.7 ms / 2 万条，常驻 15.2 / 15.0 MiB（§4.11、§4.12 现状）；64 个会话都到 `uses = 20000` 的上限（默认分配器）16.2 / 15.7 MiB、算上最坏的钉住条目约 16.5 / 16.0 MiB ≤ 17 MiB（[run 49127740932](https://github.com/oratis/Andromeda/actions/runs/49127740932)，提交 `f633be5b`；trim 参数下的 13.98 / 13.26 只作记录）；#398 单独最坏约 17.2 MiB（amd64，超出），所以与 #398 一起合并、紧随其后 | T03-12、T03-17 | M1 | 2 人日 |
 
-合计约 49 人日（其中 T03-18 的 2 人日属 v0.2.x）。
+合计约 50 人日（其中 T03-18 的 2 人日属 v0.2.x）。
 
 ## 8. 完成定义
 
@@ -1635,7 +1779,7 @@ M0 上 64 个会话都到 `uses = 20000` 的上限（默认分配器）：连同
 | 1 | 00 §7 | 登记事件 `session.resigned`、`audit.pruned`、`audit.exported`（模块 T03） | 代码按这三个名字写，登记前注册表测试会失败，作为 M1 的阻塞项 |
 | 2 | 00 §4.4 | 新增 429 `limit_exceeded`（硬上限：打开会话数、子代理深度、待确认事项数、T08 的待定变更数）；503 `storage_unavailable` 已登记 | **已登记（00 §4.4）**：打开会话数与子代理深度为 429 `limit_exceeded`（`details.dimension` 为 `sessions`（带 `limit`）或 `subagent_depth`，§4.7.3）；写者失败、背压与停止用 503 `storage_unavailable` |
 | 3 | 00 §3.3 | `usage/` 标为“T03 存储，T05 语义”；登记 `kernel/migrations/`、`sessions/open/` 与 `sessions/closed/`、`audit/anchors.jsonl`、`audit/quarantine/`；`VERSION` 标 T03 | 按本文 §4.2 |
-| 4 | 00 §4.3 | `GET /v2/audit` 注明支持 `wait_seconds`（与 T10 §10 第 1 条相同）；T10 提出的 `GET /v2/sessions` 列表端点若登记，响应元素用本文 `SessionView` 去掉 `envelope` 与 `recent_calls` | 已实现 `wait_seconds`；不提供列表端点 |
+| 4 | 00 §4.3 | `GET /v2/audit` 注明支持 `wait_seconds`（与 T10 §10 第 1 条相同）；T10 提出的 `GET /v2/sessions` 列表端点~~若登记，响应元素用本文 `SessionView` 去掉 `envelope` 与 `recent_calls`~~ | 已实现 `wait_seconds`；列表端点已登记（00 §4.3，operator、host），发布项 42 第二部分起提供（协调方定）：只列打开的会话，元素为 `{id, origin, created_at, mode, tainted, parent, generation, expires_at}`，不分页（§4.8） |
 | 5 | T02 §4.8 | 新增原因码 `session_closed`（Deny）与 `too_many_pending`（Deny，T04 §4.8 已在用） | 分别暂用 `envelope_expired`、直接透传 `too_many_pending` |
 | 6 | T04 §4.8 | `ApprovalBroker` 增加 `view(id)`（返回 T02 `ApprovalFacts`、批准范围、`offered_grants`、是否已用）与 `consume(id)`；批准后的授权按 T02 §4.12 处理：“仅此一次”不生成授权，靠摘要重算放行，“本会话”由 T03 签入信封——T04 §4.8 “生成 `budget.uses = 1` 的授权”与 T02 的模型不一致 | 本文按 T02 实现，经 `ApprovalPort` 调用 |
 | 7 | T04 §4.2 | 部署配置增加本文 §5 的 `[storage]`、`[sessions]`、`[audit]`、`[usage]` 段 | 按 §5 的默认值 |

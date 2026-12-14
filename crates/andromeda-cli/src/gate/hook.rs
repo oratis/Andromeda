@@ -256,6 +256,12 @@ pub(crate) fn lisa_home() -> PathBuf {
     paths().lisa_home()
 }
 
+/// The workspace from the install layout (`LISA_CHAT_WORKSPACE` in LISA's
+/// launch), never from the hook's environment.
+pub(crate) fn workspace() -> PathBuf {
+    paths().workspace()
+}
+
 /// How LISA's session log says the session was created (T11 F13).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SessionLog {
@@ -272,6 +278,26 @@ pub(crate) enum SessionLog {
 /// Returns why a log that exists cannot be read as JSON; the caller fails
 /// closed.
 pub(crate) fn session_log(lisa_home: &Path, id: &str) -> Result<SessionLog, String> {
+    Ok(
+        match session_header(lisa_home, id)?
+            .as_ref()
+            .and_then(|header| header.get("sandboxMode"))
+            .and_then(Value::as_str)
+        {
+            Some("danger-full-access") => SessionLog::FullAccess,
+            _ => SessionLog::Sandboxed,
+        },
+    )
+}
+
+/// The header of LISA session `id`: the first line of
+/// `<lisa_home>/sessions/<id>.jsonl` (at most 64 KiB) as JSON, or `None`
+/// when there is no log yet or it is empty.
+///
+/// # Errors
+/// Returns why a log that exists cannot be read as JSON; the caller fails
+/// closed.
+pub(crate) fn session_header(lisa_home: &Path, id: &str) -> Result<Option<Value>, String> {
     const MAX_LINE: u64 = 64 * 1024;
     if id.is_empty() || id.contains('/') || id.contains("..") || id.contains('\0') {
         return Err(format!("LISA session id {id:?} is not a file name"));
@@ -279,9 +305,7 @@ pub(crate) fn session_log(lisa_home: &Path, id: &str) -> Result<SessionLog, Stri
     let path = lisa_home.join("sessions").join(format!("{id}.jsonl"));
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(SessionLog::Sandboxed);
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("cannot read the LISA session log: {error}")),
     };
     let mut first = Vec::new();
@@ -290,17 +314,184 @@ pub(crate) fn session_log(lisa_home: &Path, id: &str) -> Result<SessionLog, Stri
         .read_until(b'\n', &mut first)
         .map_err(|error| format!("cannot read the LISA session log: {error}"))?;
     if first.iter().all(u8::is_ascii_whitespace) {
-        return Ok(SessionLog::Sandboxed);
+        return Ok(None);
     }
-    let value: Value = serde_json::from_slice(&first)
-        .map_err(|error| format!("the LISA session log does not start with JSON: {error}"))?;
-    Ok(
-        if value.get("sandboxMode").and_then(Value::as_str) == Some("danger-full-access") {
-            SessionLog::FullAccess
-        } else {
-            SessionLog::Sandboxed
-        },
-    )
+    serde_json::from_slice(&first)
+        .map(Some)
+        .map_err(|error| format!("the LISA session log does not start with JSON: {error}"))
+}
+
+/// `path` collapsed as Node's `path.resolve` collapses it: `.` dropped and
+/// `..` removing the component before it (never above `/`), with no link
+/// looked at.
+pub(crate) fn collapse(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                out = PathBuf::from("/");
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(name) => out.push(name),
+        }
+    }
+    out
+}
+
+/// LISA's `realPath` (`warden/paths.ts:17-32`): the absolute path collapsed
+/// textually, then its deepest existing ancestor resolved through its links
+/// with the rest appended.
+pub(crate) fn real_path(path: &Path) -> PathBuf {
+    let absolute = collapse(path);
+    let mut current = absolute.clone();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(mut real) = std::fs::canonicalize(&current) {
+            for part in tail.iter().rev() {
+                real.push(part);
+            }
+            return real;
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                current = parent.to_path_buf();
+            }
+            _ => return absolute,
+        }
+    }
+}
+
+/// LISA's `isBroadWorkspace` (`warden/paths.ts:67-78`): not absolute, a
+/// file-system root, or (by real path) the home directory, a Lisa home, or
+/// an ancestor of one.
+fn broad(root: &Path, home: &Path, lisa_homes: &[&Path]) -> bool {
+    if !root.is_absolute() {
+        return true;
+    }
+    let real = real_path(root);
+    real == Path::new("/")
+        || std::iter::once(home)
+            .chain(lisa_homes.iter().copied())
+            .any(|inner| real_path(inner).starts_with(&real))
+}
+
+/// LISA's `resolveChatWorkspaceRoot` (`warden/paths.ts:95-118`), the
+/// directory the Web server runs a turn's tools in (`server.ts:6446`): the
+/// real path of `cwd` unless it is broad (a relative `cwd` is); then
+/// `configured` (`LISA_CHAT_WORKSPACE`) when it is absolute, not broad and
+/// outside every Lisa home; else the real path of `cwd` (unconfined), a
+/// relative one taken from `process_cwd` as Node's `path.resolve` takes it.
+pub(crate) fn chat_workspace_root(
+    cwd: &Path,
+    process_cwd: &Path,
+    home: &Path,
+    lisa_homes: &[&Path],
+    configured: Option<&Path>,
+) -> PathBuf {
+    if !broad(cwd, home, lisa_homes) {
+        return real_path(cwd);
+    }
+    if let Some(candidate) = configured
+        && candidate.is_absolute()
+        && !broad(candidate, home, lisa_homes)
+        && !lisa_homes
+            .iter()
+            .any(|lisa| real_path(candidate).starts_with(real_path(lisa)))
+    {
+        return real_path(candidate);
+    }
+    if cwd.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        real_path(&process_cwd.join(cwd))
+    }
+}
+
+/// The working directory LISA's file tools use for this call, against
+/// which their paths are collapsed (T11 §4.6).
+///
+/// - **Web surface**: LISA's server runs a turn's tools in
+///   `resolveChatWorkspaceRoot(header.cwd || process.cwd())`, not in
+///   `CLAUDE_PROJECT_DIR` (its `process.cwd()`, `server.ts:6555`), and the
+///   Web can open any stored session, CLI ones included (#394 review). So:
+///   the session header's `cwd` as written, else `CLAUDE_PROJECT_DIR`,
+///   through [`chat_workspace_root`] with what Andromeda's launch gives
+///   LISA (`HOME` = `<lisa_home>/.home`, `LISA_CHAT_WORKSPACE` =
+///   `workspace`; `launch.rs`), taken from the layout, not from the hook's
+///   environment. The log exists before any hooked call there, so a
+///   missing log, or a first line that is not this session's header
+///   (`{"type":"session","id":SESSION_ID}`), is an error (ADR 0007).
+/// - **CLI, prompt, heartbeat, channel**: `CLAUDE_PROJECT_DIR` as given
+///   (`cli.ts:961`, the session's cwd), not resolved; the process directory
+///   without it.
+/// - **A surface not set or not known** (a `lisa serve --web` started
+///   without `ANDROMEDA_LISA_SURFACE`): both readings, refused unless they
+///   agree (#394 review). Without a `SESSION_ID` there is only the second:
+///   LISA's Web server names the session to every hook (`server.ts:6553`).
+///
+/// # Errors
+/// Why LISA's directory for this call cannot be told; the caller refuses
+/// rather than guess.
+pub(crate) fn lisa_cwd(
+    env: &HookEnv,
+    lisa_home: &Path,
+    workspace: &Path,
+) -> Result<PathBuf, String> {
+    let given = env
+        .project_dir
+        .clone()
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| std::env::current_dir().ok())
+        .ok_or_else(|| "no working directory".to_owned())?;
+    let web = || -> Result<PathBuf, String> {
+        let id = env
+            .session_id
+            .as_deref()
+            .ok_or_else(|| "no LISA session id, so its working directory is unknown".to_owned())?;
+        let header = session_header(lisa_home, id)?.ok_or_else(|| {
+            format!("LISA session {id} has no log, so its working directory is unknown")
+        })?;
+        if header.get("type").and_then(Value::as_str) != Some("session")
+            || header.get("id").and_then(Value::as_str) != Some(id)
+        {
+            return Err(format!(
+                "the first line of LISA session {id}'s log is not its header"
+            ));
+        }
+        let cwd = match header.get("cwd").and_then(Value::as_str) {
+            Some(text) if !text.is_empty() => PathBuf::from(text),
+            _ => given.clone(),
+        };
+        Ok(chat_workspace_root(
+            &cwd,
+            &given,
+            &lisa_home.join(".home"),
+            &[lisa_home],
+            Some(workspace),
+        ))
+    };
+    match env.surface() {
+        Surface::Web => web(),
+        Surface::Unknown if env.session_id.is_none() => Ok(given),
+        Surface::Unknown => {
+            let served = web()?;
+            if served == given {
+                Ok(given)
+            } else {
+                Err(format!(
+                    "the LISA surface is not known, and its directory reads as {} on the Web but \
+                     {} elsewhere",
+                    served.display(),
+                    given.display()
+                ))
+            }
+        }
+        Surface::Cli | Surface::Prompt | Surface::Heartbeat | Surface::Channel => Ok(given),
+    }
 }
 
 fn path_vars() -> PathVars {
@@ -443,6 +634,156 @@ mod tests {
                 .map(|(key, value)| (OsString::from(key), OsString::from(value))),
         )
         .unwrap()
+    }
+
+    /// #394 review: the directory LISA's Web server runs a turn's tools in
+    /// is `resolveChatWorkspaceRoot`'s, case by case from
+    /// `chat-workspace.json`, which the compat check holds against LISA's
+    /// own function at 016c44cf: a linked directory is its target; `/`, a
+    /// home, a Lisa home, an ancestor of one and a relative directory are
+    /// broad and give the configured root, unless it is broad or inside a
+    /// Lisa home.
+    #[test]
+    fn the_chat_workspace_is_lisas() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../integrations/lisa/conformance/upgrade/chat-workspace.json"
+        ))
+        .unwrap();
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        for dir in fixture["tree"]["dirs"].as_array().unwrap() {
+            std::fs::create_dir_all(root.join(dir.as_str().unwrap())).unwrap();
+        }
+        for (link, target) in fixture["tree"]["links"].as_object().unwrap() {
+            std::os::unix::fs::symlink(root.join(target.as_str().unwrap()), root.join(link))
+                .unwrap();
+        }
+        let at_root =
+            |text: &str| PathBuf::from(text.replace("<root>", &root.display().to_string()));
+        let home = root.join(fixture["home"].as_str().unwrap());
+        let lisa_homes: Vec<PathBuf> = fixture["lisa_homes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| root.join(h.as_str().unwrap()))
+            .collect();
+        let lisa_homes: Vec<&Path> = lisa_homes.iter().map(PathBuf::as_path).collect();
+        for (name, case) in fixture["cases"].as_object().unwrap() {
+            let configured = at_root(
+                case.get("configured")
+                    .unwrap_or(&fixture["configured"])
+                    .as_str()
+                    .unwrap(),
+            );
+            let found = chat_workspace_root(
+                &at_root(case["cwd"].as_str().unwrap()),
+                &root,
+                &home,
+                &lisa_homes,
+                Some(&configured),
+            );
+            let shown = found
+                .strip_prefix(&root)
+                .map_or_else(|_| found.display().to_string(), |p| p.display().to_string());
+            assert_eq!(shown, case["root"].as_str().unwrap(), "{name}");
+        }
+    }
+
+    /// #394 review: on the Web surface LISA runs a turn's file tools in the
+    /// session's own directory (its header's `cwd`, real path), not in
+    /// `CLAUDE_PROJECT_DIR`; any stored session, a CLI one included, can be
+    /// opened there. A relative header `cwd` is broad (the workspace). The
+    /// log exists before a hooked call there: no log, a first line that is
+    /// not this session's header, or no session id is an error (the hook
+    /// refuses). CLI and the scheduled surfaces: `CLAUDE_PROJECT_DIR` as
+    /// given. A surface not set: both readings, refused unless they agree.
+    #[test]
+    fn lisas_working_directory_follows_the_surface() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let lisa_home = root.join("lisa");
+        std::fs::create_dir_all(lisa_home.join("sessions")).unwrap();
+        std::fs::create_dir_all(lisa_home.join(".home")).unwrap();
+        std::fs::create_dir_all(root.join("workspace/proj")).unwrap();
+        std::fs::create_dir_all(root.join("deep/real")).unwrap();
+        std::os::unix::fs::symlink(root.join("deep/real"), root.join("workspace/linked")).unwrap();
+        let workspace = root.join("workspace");
+        let log = |id: &str, header: &Value| {
+            std::fs::write(
+                lisa_home.join(format!("sessions/{id}.jsonl")),
+                format!("{header}\n"),
+            )
+            .unwrap();
+        };
+        log(
+            "cli",
+            &json!({"type": "session", "id": "cli", "cwd": root.join("workspace/linked")}),
+        );
+        log(
+            "relative",
+            &json!({"type": "session", "id": "relative", "cwd": "proj"}),
+        );
+        log(
+            "proj",
+            &json!({"type": "session", "id": "proj", "cwd": root.join("workspace/proj")}),
+        );
+        log(
+            "other",
+            &json!({"type": "session", "id": "someone-else", "cwd": "/"}),
+        );
+        log("message", &json!({"type": "message", "id": "message"}));
+        std::fs::write(lisa_home.join("sessions/garbled.jsonl"), "not json\n").unwrap();
+        let web = |id: &str| {
+            env(&[
+                ("ANDROMEDA_LISA_SURFACE", "web"),
+                ("SESSION_ID", id),
+                ("CLAUDE_PROJECT_DIR", "/"),
+            ])
+        };
+        assert_eq!(
+            lisa_cwd(&web("cli"), &lisa_home, &workspace),
+            Ok(root.join("deep/real"))
+        );
+        assert_eq!(
+            lisa_cwd(&web("relative"), &lisa_home, &workspace),
+            Ok(workspace.clone())
+        );
+        for id in ["new", "garbled", "other", "message"] {
+            assert!(lisa_cwd(&web(id), &lisa_home, &workspace).is_err(), "{id}");
+        }
+        let no_id = env(&[
+            ("ANDROMEDA_LISA_SURFACE", "web"),
+            ("CLAUDE_PROJECT_DIR", "/"),
+        ]);
+        assert!(lisa_cwd(&no_id, &lisa_home, &workspace).is_err());
+        // The CLI and the scheduled surfaces: as given, not resolved.
+        let linked = root.join("workspace/linked");
+        for surface in ["cli", "heartbeat", "prompt", "channel"] {
+            let given = env(&[
+                ("ANDROMEDA_LISA_SURFACE", surface),
+                ("SESSION_ID", "cli"),
+                ("CLAUDE_PROJECT_DIR", linked.to_str().unwrap()),
+            ]);
+            assert_eq!(
+                lisa_cwd(&given, &lisa_home, &workspace),
+                Ok(linked.clone()),
+                "{surface}"
+            );
+        }
+        // No surface: both readings, refused unless they agree.
+        let unset = |id: &str, dir: &Path| {
+            env(&[
+                ("SESSION_ID", id),
+                ("CLAUDE_PROJECT_DIR", dir.to_str().unwrap()),
+            ])
+        };
+        let proj = root.join("workspace/proj");
+        assert_eq!(
+            lisa_cwd(&unset("proj", &proj), &lisa_home, &workspace),
+            Ok(proj.clone())
+        );
+        assert!(lisa_cwd(&unset("cli", &linked), &lisa_home, &workspace).is_err());
+        assert!(lisa_cwd(&unset("new", &proj), &lisa_home, &workspace).is_err());
     }
 
     #[test]

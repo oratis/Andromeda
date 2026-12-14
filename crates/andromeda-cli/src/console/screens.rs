@@ -484,7 +484,7 @@ impl App {
                     lines.extend(json_lines(&answer["factory"]));
                 }
                 for file in answer["files"].as_array().into_iter().flatten() {
-                    lines.extend(super::app::file_lines(self.output, file));
+                    lines.extend(approvals::file_lines(self.output, file));
                 }
                 if lines.is_empty() {
                     lines.push(self.render(ConsoleMsg::DiffNone));

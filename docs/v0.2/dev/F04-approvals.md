@@ -33,7 +33,7 @@ CLI 与 TUI 的布局和按键（[T10](./T10-cli-console.md)）；宿主应用�
 | 来源 | 触发 | 原因码（T02 §4.8） | `kind` | 有效期默认 |
 |---|---|---|---|---|
 | 一次工具调用 | `/authorize` 判定为 `ask`（T02 §4.7 第 10 步） | `grant_required`、`needs_confirmation`、`mode_ask_mutating`、`tainted_session`、`egress_not_enforced` | `call` | 600 秒 |
-| 一次变更 | `POST /v2/changes` 判定为 `ask`（T02 §4.10） | `ring1_loosen`、`executable_content`、`adds_egress`、`adds_secret_ref`、`adds_package`、`tainted_session` | `change` | 86 400 秒 |
+| 一次变更 | `POST /v2/changes` 判定为 `ask`（T02 §4.10） | `ring1_loosen`、`executable_content`、`adds_egress`、`adds_secret_ref`、`adds_package`、`removes_default_route`、`tainted_session`；另有审批详情 `tool_program_exposed`（harness 会话将能执行的确切程序路径，T02 §4.5），不决定效果 | `change` | 86 400 秒 |
 
 **永远不会出现**：模型请求（T02 §4.11 预先放行或直接拒绝）；`human_only` 操作（购买、凭据，永远拒绝并交还给人）；触及 Ring 0 的变更（直接拒绝）；
 操作员自己提出的变更（T02 §4.10 第 3 行）。批准只能把 `ask` 变成 `allow`，不能把 `deny` 变成 `allow`（T02 §4.7 的属性测试 P6）。
@@ -333,6 +333,7 @@ files, effects, warnings, why, taint_sources, ask_stats}`，其中 `files`、`ef
 **变更**：`digest = ` T08 §4.5 的变更摘要（`andromeda_harness::change::change_digest`），即 `{base_generation, proposer, operations, classification}` 的规范化 JSON 的 sha256：
 put 取 `{op,domain,path,mode,sha256}`，delete 只取 `{op,domain,path}`。定义以 T08 §4.5 为准。
 文件内容经 sha256 进入摘要；`apply` 再次核对 `expected_digest` 与基础代际（T08 §4.8 第 1、2 步），物化时按 sha256 从对象库取内容。
+两个人类界面（`approvals approve` 与 console）都用同一个函数从事项的 `details` 重算这个摘要（`andromeda_harness::change::DigestInput`，与 `andromedad` 同一份实现），批准前还对照 `andromedad` 的变更记录与一次新的预览（T10 §4.6.3，发布事项 35）；对不上就不批准。
 
 **不参与摘要**：`summary`、`title`、`rationale`（自由文本）、时间戳、`ApprovalId`、`scope`（由批准人选择，签名决定里另行签入）。
 
