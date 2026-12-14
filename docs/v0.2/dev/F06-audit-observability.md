@@ -216,6 +216,10 @@ for 每一行 L（去掉结尾 \n 的字节）:
 ```
 
 有任何 `problems` 即失败，退出码 8（T10 §4.4）。守护进程启动时的中段断裂处理（拒绝启动或隔离）见 T03 §4.4.3 与 F07 §3.5。
+在线的 `audit verify` 只校验 `kernel/audit/`（审计日志）：operator 读不了 `kernel/`（0700），会话日志不在它的范围里。
+会话日志由三处校验：启动恢复（每个打开的会话从创世起）、每次完整读取，以及按需的 `sudo andromeda rescue audit-verify --sessions`（v0.2.0 只在 rescue 里，守护进程起着或停着都行，没有端点；协调方裁定）。
+后者把每个会话日志（打开的与已关闭的）从头到尾校验一遍（T03 §4.3.5 的 `verify_session_logs`：链、折叠，以及每个信封与授权的签名，只读，守护进程写着时也安全），
+输出 `{"sessions","records","intact","broken":[{"session","code"}],"torn_tails":[…]}`，`intact` 为假即失败；日常查找不会顺带校验整条会话日志，所以要知道有没有坏的，就跑它。
 **它证明不了什么**：拥有 root 或 `andromeda` 账户的人可以重写整条链（00 §7）；守护进程停止期间从尾部整条删除记录，离线校验发现不了。
 对后者的缓解是把在线校验输出的链尾（`last_seq` 与 `last_hash`）存到机器之外，下次核对它仍在链上。
 
@@ -257,6 +261,7 @@ CSV 会被电子表格打开：以 `=`、`+`、`-`、`@`、制表符、回车开
 | `model.request` | `provider`、`model`、`status`、`tokens_in`、`tokens_out` |
 | `exec.*` | `exit_code`、`duration_ms`、`profile` |
 | `approval.*`、`change.*`、`generation.*` | `kind`、`decision`、`generation`、`ring`、`direction` |
+| `generation.activated` | 同上一行，另加 `source`、`overlay`（`kept` / `dropped`）、出厂层升级冲突项的两个数 `conflicts`、`conflicts_unlisted` 与 `conflicts_exact`（是否确切）、`rederived`（之后的启动按元数据补写的记录为 `true`）；`conflict_paths` 是路径、`overlay_dropped` 是原因，都不给（T08 发布项 30） |
 | `secret.*` | `name` |
 
 原则：viewer 是图形桌面里的面板，`agent` 也读得到，所以没有命令行、路径、主机、URL、备注、标题、理由与污点来源；白名单默认拒绝，新事件不登记就什么都不给。

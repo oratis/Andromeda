@@ -1023,6 +1023,91 @@ pub(crate) fn remove_untracked(
     keep: &[String],
     structure: &[&str],
 ) -> Result<Vec<String>, LisaError> {
+    let mut removed = Vec::new();
+    walk_untracked(root, keep, structure, &mut |dir, raw, path| {
+        remove_tree(dir, raw, path, Closed::MoveAside)?;
+        removed.push(path.to_owned());
+        Ok(())
+    })?;
+    removed.sort();
+    Ok(removed)
+}
+
+/// What [`remove_untracked`] would remove, removing nothing (the same
+/// walk): every entry it would remove, a removed directory and everything
+/// in it, each with whether it is a directory, sorted. A directory that
+/// cannot be opened is an error, never taken for an empty one. At most
+/// [`MAX_SCAN_ENTRIES`] entries.
+pub(crate) fn untracked(
+    root: &Path,
+    keep: &[String],
+    structure: &[&str],
+) -> Result<Vec<(String, bool)>, LisaError> {
+    let mut found = Vec::new();
+    walk_untracked(root, keep, structure, &mut |dir, raw, path| {
+        list_tree(dir, raw, path, &mut found, 0)
+    })?;
+    found.sort();
+    Ok(found)
+}
+
+/// `name` in `dir` and everything below it, into `found`.
+fn list_tree(
+    dir: &OwnedFd,
+    raw: &CStr,
+    path: &str,
+    found: &mut Vec<(String, bool)>,
+    depth: usize,
+) -> Result<(), LisaError> {
+    if found.len() >= MAX_SCAN_ENTRIES || depth >= MAX_DEPTH {
+        return Err(LisaError::Unsafe {
+            path: path.to_owned(),
+            why: format!("holds more than {MAX_SCAN_ENTRIES} entries or is nested too deep"),
+        });
+    }
+    let Ok(name) = raw.to_str() else {
+        found.push((path.to_owned(), false));
+        return Ok(());
+    };
+    if !matches!(stat_at(dir, name, path)?, Node::Directory) {
+        found.push((path.to_owned(), false));
+        return Ok(());
+    }
+    found.push((path.to_owned(), true));
+    // A directory that cannot be opened is not taken for an empty one.
+    let Some(sub) = open_dir_at(dir, name, path)? else {
+        // Gone meanwhile.
+        return Ok(());
+    };
+    let (entries, more) = names(&sub, path, MAX_SCAN_ENTRIES)?;
+    if more {
+        return Err(LisaError::Unsafe {
+            path: path.to_owned(),
+            why: format!("has more than {MAX_SCAN_ENTRIES} entries"),
+        });
+    }
+    for entry in entries {
+        let raw = match entry {
+            Ok(name) => CString::new(name).map_err(|_| LisaError::Unsafe {
+                path: path.to_owned(),
+                why: "has a NUL in a name".into(),
+            })?,
+            Err(raw) => raw,
+        };
+        let below = format!("{path}/{}", raw.to_string_lossy());
+        list_tree(&sub, &raw, &below, found, depth + 1)?;
+    }
+    Ok(())
+}
+
+/// The walk of [`remove_untracked`]: `untracked` is called for each entry
+/// it does not keep (and so does not descend into).
+fn walk_untracked(
+    root: &Path,
+    keep: &[String],
+    structure: &[&str],
+    untracked: &mut dyn FnMut(&OwnedFd, &CStr, &str) -> Result<(), LisaError>,
+) -> Result<(), LisaError> {
     let keep: BTreeSet<&str> = keep.iter().map(String::as_str).collect();
     let mut on_way: BTreeSet<String> = structure.iter().map(|s| (*s).to_owned()).collect();
     for path in &keep {
@@ -1033,10 +1118,7 @@ pub(crate) fn remove_untracked(
         }
     }
     let top = open_root(root)?;
-    let mut removed = Vec::new();
-    clear_below(&top, "", &keep, &on_way, &mut removed, 0)?;
-    removed.sort();
-    Ok(removed)
+    clear_below(&top, "", &keep, &on_way, untracked, 0)
 }
 
 fn clear_below(
@@ -1044,7 +1126,7 @@ fn clear_below(
     prefix: &str,
     keep: &BTreeSet<&str>,
     on_way: &BTreeSet<String>,
-    removed: &mut Vec<String>,
+    untracked: &mut dyn FnMut(&OwnedFd, &CStr, &str) -> Result<(), LisaError>,
     depth: usize,
 ) -> Result<(), LisaError> {
     let shown = if prefix.is_empty() { "." } else { prefix };
@@ -1086,12 +1168,11 @@ fn clear_below(
         }
         if on_way.contains(&path) && matches!(stat_at(dir, &name, &path)?, Node::Directory) {
             if let Some(sub) = open_dir_at(dir, &name, &path)? {
-                clear_below(&sub, &path, keep, on_way, removed, depth + 1)?;
+                clear_below(&sub, &path, keep, on_way, untracked, depth + 1)?;
             }
             continue;
         }
-        remove_tree(dir, &raw, &path, Closed::MoveAside)?;
-        removed.push(path);
+        untracked(dir, &raw, &path)?;
     }
     Ok(())
 }
