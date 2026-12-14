@@ -826,6 +826,35 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
   改动以 `PrepareReport` 返回，`reverted` 一项由 T04 记 `drift.reverted`。“`lisa` 不能删除、改名、替换 `mcp.json`、`config.env`、`.home/*`，不能在 `.home/` 里建文件”
   由一条以第二个 UID 运行 `sh` 的测试验证（只在 root 下运行，`the_harness_account_cannot_touch_kernel_entries`）。
 
+#### 4.12.1 凭据与配对状态（状态导出排除，F07 §11 第 7 条）
+
+`andromeda state export`（T10 §4.6.9，T10-18）默认不带下列路径，**也没有加回它们的选项**：备份从不携带 LISA 的凭据。清单按 LISA 016c44cf 的源码核对（对照它自己的目录清单 `src/sovereignty/coverage.ts`），
+路径相对 `LISA_HOME`；每条在 `users/*/` 下的同名路径同样排除（云版的其他账户主目录，单用户部署里没有）。清单归 T11 维护：LISA 升级加了新的凭据存储，就在这里补上。
+
+| 路径 | 是什么 | 出处（LISA 源码） |
+|---|---|---|
+| `warden/secret.key` | 加密 LISA 密钥库的本地密钥（0600） | `src/warden/secrets-open.ts` |
+| `warden/secrets.enc.json`、`warden/secrets.index.json` | LISA 的加密密钥库：邮件密码、连接器与 OAuth 令牌等；密钥就在同一目录，所以按明文对待 | `src/warden/secrets-open.ts` |
+| `warden/digest.key` | 批准载荷摘要的 HMAC 密钥 | `src/warden/store.ts` |
+| `warden/game-library/snapshot.key`、`warden/game-library/snapshots.enc.json` | 游戏库连接器的加密快照与它的密钥 | `src/connectors/gaming/import.ts` |
+| `session-secret` | 账户会话令牌（`s1.<载荷>.<MAC>`）的签名密钥，也用来派生多用户密钥库的租户密钥 | `src/web/sessions-auth.ts`、`src/warden/secrets-file.ts` 的 `tenantKey` |
+| `devices.json` | 每台设备的配对令牌（`/api/devices`，二维码配对），叠在 `LISA_WEB_TOKEN` 之上 | `src/web/devices.ts` |
+| `remote-link.json` | 已配对设备与远程访问授权 | `src/remote/host.ts` |
+| `accounts.json` | 云版账户目录：邮箱加密码账户的口令散列、Apple 登录 | `src/web/accounts.ts` |
+| `otp.json` | 按邮箱存的一次性登录码 | `src/web/otp.ts` |
+| `push.json`、`live-activities.json` | 推送主题与设备令牌、Live Activity 令牌 | `src/web/push.ts`、`coverage.ts` |
+| `sense/social/connector-accounts.json` | Bluesky 的 `accessJwt`/`refreshJwt`、Mastodon 的 `accessToken`，**明文** | `src/sense/social/connectors/accounts.ts` |
+| `fleet/identity.key`、`fleet/identity.enc.json`、`fleet/identity.index.json` | 远程 fleet 的身份密钥与加密的身份 | `src/remote/fleet/api.ts` |
+| `mail/secrets.json` | 邮件账户的密钥引用；旧版的明文值要到被访问时才迁进密钥库，所以可能仍含明文 | `src/mail/accounts.ts` |
+| `config.env` | 设置与服务商 key。Andromeda 里它只有一行注释，andromedad 每次启动 `lisa` 前重写（§4.12），照样不导出 | `coverage.ts` |
+
+说明：
+- **没有网关令牌文件**：LISA 的网关令牌与 `LISA_WEB_TOKEN` 只经环境变量传入（T05 `LisaModelEnv`、`launch.rs`），不写进 `LISA_HOME`；`.home/` 每次启动前重建，里面不留 shell 历史。
+- **受代际跟踪的配置不在此列**：`channels.json`、`mcp.json`、插件随能力存储的代际导出（T08）。按 V5 它们只能经 `${VAR}` 引用变量、不得引用保留变量，但用户直接写进去的字面令牌会随代际一起导出；是否要在导出时检查，归 T10-18 决定。
+- **不是凭据、但可能带秘密的用户内容**：`warden/` 里待定批准的工具输入、`sessions/` 的对话记录、`fleet/` 的工作区时间线与 Git 检查点。会话只在 `--include sessions` 时导出（T10 §4.6.9），其余按 T10-18 的取舍。
+- **`lisa` 级出厂重置清除的目录**（F07 §11 第 7 条的后半）：T08 的 `clear_untracked_lisa` 删掉除受跟踪路径、`config.env` 与 `.home/` 之外的一切，上面的凭据都在其中（T08 §4.8，T10 §4.8）。
+- **后续**：升级检查（T11-11）可以把 `coverage.ts` 的路径集合固定下来比对，LISA 新增存储时让这里的清单必须跟着复核。
+
 ### 4.13 失败路径
 
 | 情况 | 行为 |
