@@ -243,12 +243,17 @@ pub struct Judgement {
 /// with its taint; an operator untainted, a person present (T02 §4.10
 /// row 3); the kernel's own changes (drift reverts) as tainted.
 pub trait ChangeJudge: Send + Sync + 'static {
+    /// `validation` is the T08-6 report the change passed: required, so
+    /// what T02 reads from it (V5's `removes_default_route`) is never
+    /// judged without it (ADR 0007).
+    ///
     /// # Errors
     /// T02 or the session service is unavailable.
     fn judge<'a>(
         &'a self,
         change: ChangeId,
         proposal: &'a Proposal,
+        validation: &'a Validation,
     ) -> PortFuture<'a, Result<Judgement, String>>;
 }
 
@@ -969,7 +974,7 @@ impl ChangeService {
             return self.end(rec, ChangeState::Rejected, None, now).await;
         }
         let mut rec = self.advance(rec, ChangeState::Validated, now)?;
-        let judged = match self.judge.judge(id, &rec.proposal).await {
+        let judged = match self.judge.judge(id, &rec.proposal, validation).await {
             Ok(j) => j,
             Err(e) => return Err(self.give_up(rec, "policy_unavailable", e, now).await),
         };

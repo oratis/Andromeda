@@ -6796,6 +6796,8 @@ async fn judge_at(
         content_digest: digest,
         base_generation: andromeda_core::GenerationId::new(base).unwrap(),
         classification: c,
+        // These changes touch no model files: V5 has nothing to remove.
+        removes_default_route: andromeda_policy::RouteRemoval::No,
     };
     svc.judge_change(session, &facts, at).await
 }

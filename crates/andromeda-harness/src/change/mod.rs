@@ -29,8 +29,8 @@ pub use propose::{
 };
 pub use table::{Category, PathClass, PathError, classify_path};
 pub use validate::{
-    AfterOrder, ChannelHosts, ChannelUrls, Finding, ImagePackageManagers, MAX_PACKAGES,
-    MAX_SCHEDULES, MAX_SERVICES, MAX_TOOLS, ModelFacts, ModelRegistry, ModelsText,
+    AfterOrder, ChannelHosts, ChannelUrls, DEFAULT_ROUTE_UNKNOWN, Finding, ImagePackageManagers,
+    MAX_PACKAGES, MAX_SCHEDULES, MAX_SERVICES, MAX_TOOLS, ModelFacts, ModelRegistry, ModelsText,
     PackageAvailability, PackageManagers, PolicyRules, REMOVES_DEFAULT_ROUTE, SecretValues,
     ServiceManifests, Severity, TextFile, ToolProfiles, Validation, Validators, generation_hosts,
     harness_direction, host_text, url_host, validate,

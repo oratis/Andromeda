@@ -38,13 +38,15 @@ use andromeda_gateway::registry::{compile_models, models_direction, upstream_hos
 use andromeda_harness::change::{
     ChangeError as ProposeError, ChangeRequest, ChannelUrls, ImagePackageManagers, ModelFacts,
     ModelRegistry, ModelsText, Operation, PolicyRules, Proposal, SecretValues, ServiceManifests,
-    Submitter, TextFile, Validators, preview, propose, validate,
+    Submitter, TextFile, Validation, Validators, preview, propose, validate,
 };
+use andromeda_harness::change::{DEFAULT_ROUTE_UNKNOWN, REMOVES_DEFAULT_ROUTE};
 use andromeda_harness::store::GenerationStore;
 use andromeda_harness::view::Layout;
 use andromeda_harness::{ManifestError, ServiceManifest, ServiceSource, start_order};
 use andromeda_policy::{
-    ChangeFacts, ChangeRule, PathVars, RuleSet, RuleSource, change_rows, rules_direction,
+    ChangeFacts, ChangeRule, PathVars, RouteRemoval, RuleSet, RuleSource, change_rows,
+    rules_direction,
 };
 use andromeda_runtime::sessions::{KernelContext, SessionError, SessionService, SessionView};
 use axum::Extension;
@@ -255,13 +257,37 @@ fn kernel_asks(mut judged: Judgement) -> Judgement {
     judged
 }
 
+/// What V5 found about the base generation's default (`chat`) model route
+/// (release item 46), from the report the change passed: removed when it
+/// warned [`REMOVES_DEFAULT_ROUTE`]; unknown when it warned
+/// [`DEFAULT_ROUTE_UNKNOWN`] (the base's model files do not compile), or the
+/// report did not pass, so V5 may not have run (ADR 0007: never taken as
+/// "no"); otherwise kept.
+fn route_removal(validation: &Validation) -> RouteRemoval {
+    let warned = |code: &str| validation.findings.iter().any(|f| f.code == code);
+    if warned(REMOVES_DEFAULT_ROUTE) {
+        RouteRemoval::Yes
+    } else if !validation.ok || warned(DEFAULT_ROUTE_UNKNOWN) {
+        RouteRemoval::Unknown
+    } else {
+        RouteRemoval::No
+    }
+}
+
 fn by_table(
     proposal: &Proposal,
+    removes_default_route: RouteRemoval,
     principal: Principal,
     separation: PrincipalSeparation,
     tainted: bool,
 ) -> Judgement {
-    let rows = change_rows(&proposal.classification, principal, separation, tainted);
+    let rows = change_rows(
+        &proposal.classification,
+        removes_default_route,
+        principal,
+        separation,
+        tainted,
+    );
     let effect = match rows.rule {
         ChangeRule::Deny => Effect::Deny,
         ChangeRule::Allow | ChangeRule::Confirm(andromeda_core::ConfirmationPolicy::Never) => {
@@ -286,9 +312,12 @@ impl ChangeJudge for KernelJudge {
         &'a self,
         change: ChangeId,
         proposal: &'a Proposal,
+        validation: &'a Validation,
     ) -> PortFuture<'a, Result<Judgement, String>> {
         Box::pin(async move {
-            let mut judgement = self.judged(change, proposal).await?;
+            let mut judgement = self
+                .judged(change, proposal, route_removal(validation))
+                .await?;
             // A detail for the person approving: a denied change has no
             // one to approve it, and its own code stays its result.
             if judgement.effect == Effect::Deny {
@@ -308,7 +337,12 @@ impl ChangeJudge for KernelJudge {
 
 impl KernelJudge {
     /// The judgement by the proposer, before the approval details.
-    async fn judged(&self, change: ChangeId, proposal: &Proposal) -> Result<Judgement, String> {
+    async fn judged(
+        &self,
+        change: ChangeId,
+        proposal: &Proposal,
+        removes_default_route: RouteRemoval,
+    ) -> Result<Judgement, String> {
         {
             let snapshot = self.context.snapshot();
             let facts = ChangeFacts {
@@ -316,6 +350,7 @@ impl KernelJudge {
                 content_digest: proposal.digest.as_str(),
                 base_generation: proposal.base_generation,
                 classification: &proposal.classification,
+                removes_default_route,
             };
             let separation = snapshot.posture.principal_separation;
             match proposal.proposer {
@@ -365,7 +400,13 @@ impl KernelJudge {
                         ));
                     }
                     Ok(if proposer == Submitter::Operator {
-                        by_table(proposal, Principal::Operator, separation, false)
+                        by_table(
+                            proposal,
+                            removes_default_route,
+                            Principal::Operator,
+                            separation,
+                            false,
+                        )
                     } else {
                         // The kernel's own change counts as tainted (T02
                         // §4.10), and it is content found outside the
@@ -373,7 +414,13 @@ impl KernelJudge {
                         // decides, even where T02's table would let a
                         // tainted Ring 2 change through unasked (#372
                         // review). A denial stays a denial.
-                        kernel_asks(by_table(proposal, Principal::Kernel, separation, true))
+                        kernel_asks(by_table(
+                            proposal,
+                            removes_default_route,
+                            Principal::Kernel,
+                            separation,
+                            true,
+                        ))
                     })
                 }
             }
