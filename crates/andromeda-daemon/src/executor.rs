@@ -305,6 +305,25 @@ pub fn kill_on_new_mounts(
     })
 }
 
+/// The tool account's `HOME` (T06 §10 #6), kept with the workspace: the
+/// executor runs tools there, and the package step plans npm, pip and
+/// cargo installs into it.
+#[must_use]
+pub fn tool_home(paths: &andromeda_core::Paths) -> std::path::PathBuf {
+    paths.workspace().join(".home")
+}
+
+/// Whether `exec` runs with the egress proxy (T06-11): its own
+/// `ExecConfig.egress`, which boot sets from the model gateway's listener
+/// (#400). The one place that says so: the package step (`ExecPackages`)
+/// and V11 (`KernelChecks`) both read it, so npm, pip and cargo installs
+/// are refused at proposal exactly when the step could not run them (#380
+/// review), and both open together.
+#[must_use]
+pub fn egress_proxy(exec: &ExecService) -> bool {
+    exec.egress().is_some()
+}
+
 /// What the executor service is made of at startup.
 pub struct Parts<'a> {
     pub paths: &'a andromeda_core::Paths,
@@ -414,8 +433,7 @@ pub async fn open(parts: Parts<'_>) -> Result<ExecService, String> {
         inflight_path: inflight_dir.join("inflight.json"),
         control_socket: parts.config.control_socket(paths),
         tool_account: parts.config.accounts.tool.clone(),
-        // T06 §10 #6: the tool account's HOME, kept with the workspace.
-        tool_home: paths.workspace().join(".home"),
+        tool_home: tool_home(paths),
         kernel_uid: parts.accounts.kernel,
         egress: parts.egress,
         tools: Some(Arc::new(KernelTools::new(paths.clone()))),

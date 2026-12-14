@@ -8,7 +8,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-const pkg = path.resolve(process.argv[2] || "/usr/lib/andromeda/lisa/current");
+const pkg = path.resolve(process.argv[2] || "/usr/lib/andromeda/lisa/node_modules/@oratis/lisa");
 const manifest = JSON.parse(await readFile(path.join(pkg, "package.json"), "utf8"));
 assert.equal(manifest.name, "@oratis/lisa");
 assert.equal(manifest.version, "0.34.0");

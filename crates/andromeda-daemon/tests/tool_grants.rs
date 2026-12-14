@@ -191,6 +191,7 @@ async fn a_reissue_after_a_generation_change_follows_the_tools() {
                 created_at: Utc::now(),
                 not_after: None,
                 carry_grants: &[],
+                replaces: None,
                 now: Utc::now(),
             })
             .unwrap();
@@ -233,6 +234,7 @@ async fn a_generation_whose_tools_cannot_be_read_gets_no_tool_grants_until_they_
                 created_at: Utc::now(),
                 not_after: None,
                 carry_grants: &[],
+                replaces: None,
                 now: Utc::now(),
             })
             .expect("issued even when the tools cannot be read");
@@ -308,6 +310,7 @@ async fn the_approved_program_is_the_granted_one_byte_for_byte() {
             created_at: Utc::now(),
             not_after: None,
             carry_grants: &[],
+            replaces: None,
             now: Utc::now(),
         })
         .unwrap();

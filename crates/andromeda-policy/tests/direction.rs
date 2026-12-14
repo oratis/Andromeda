@@ -652,6 +652,7 @@ fn issued(rules: &RuleSet, origin: &SessionOrigin, posture: &Posture) -> Option<
             parent: None,
             model_routes: &routes,
             tools: &[],
+            replaces: None,
             now: now(),
         },
     )
