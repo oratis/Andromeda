@@ -4,11 +4,30 @@
 //! deliberately does not execute model-proposed tools. Executors are added
 //! behind separately attested isolation and broker interfaces.
 
+/// A named crash point of T03 §6 (`fault::CrashPoint`), optionally only
+/// `if` a condition holds: with the `fault-injection` feature, a test child
+/// process armed at it aborts there; without it, nothing, not even the
+/// condition.
+macro_rules! crash_point {
+    ($point:ident) => {
+        #[cfg(feature = "fault-injection")]
+        $crate::fault::reached($crate::fault::CrashPoint::$point);
+    };
+    ($point:ident if $cond:expr) => {
+        #[cfg(feature = "fault-injection")]
+        if $cond {
+            $crate::fault::reached($crate::fault::CrashPoint::$point);
+        }
+    };
+}
+
 pub mod audit;
 pub mod audit_export;
 pub mod audit_offline;
 pub mod audit_wire;
 pub mod chain;
+#[cfg(feature = "fault-injection")]
+pub mod fault;
 pub mod sessions;
 mod tasks;
 pub mod usage;

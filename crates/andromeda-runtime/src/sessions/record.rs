@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use andromeda_core::{
-    Action, CallId, CapabilityId, Decision, Envelope, Evidence, OutcomeStatus, PermissionMode,
-    Principal, SessionId, SessionOrigin, TaintSource, Usage,
+    Action, ApprovalId, CallId, CapabilityId, Decision, Envelope, Evidence, OutcomeStatus,
+    PermissionMode, Principal, Resource, SessionId, SessionOrigin, TaintSource, Usage,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,12 @@ pub struct OpenedRec {
     pub predecessor: Option<SessionId>,
     pub envelope: Envelope,
     pub audit_seq: u64,
+    /// The key of the session's filter of calls that left its window (T03
+    /// §4.7.2), 32 hex characters, random at creation. Only the kernel's
+    /// log holds it, so a harness cannot choose call IDs that collide in
+    /// the filter. Absent from logs written before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_key: Option<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if signature
@@ -83,6 +89,16 @@ pub struct CallRec {
     pub decision: Decision,
     /// Set for an allowed call with an `Execute` action.
     pub execute: Option<AuthorizedExec>,
+    /// The approval that allowed this call (T01 keeps it out of the
+    /// decision): marked used after this record, or at the next start
+    /// (T03-16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_approval: Option<ApprovalId>,
+    /// What that approval gave for the rest of the session (`scope =
+    /// session`, F04 §3.3): its `offered_grants`, signed and added to the
+    /// envelope after this record (§4.9.2 step ⑨).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_grants: Vec<Resource>,
 }
 
 /// The executor started an allowed call's `Execute` (`consume_execute`):
