@@ -275,6 +275,53 @@ pub(crate) fn rematerialize(
     Ok(name)
 }
 
+/// The directory under `harness.d/` holding a view of `generation`: the
+/// one the link names when it names one of that generation's, otherwise
+/// the newest kept one (`000017.2` over `000017.1` over `000017`); `None`
+/// when there is none (§4.4 keeps the current and the previous
+/// generation's). Views are sealed, so a file in one is that generation's,
+/// whatever the link names later (T02-15, `tool_exec`).
+///
+/// # Errors
+/// The link or `harness.d/` cannot be read.
+pub(crate) fn view_of(
+    layout: &Layout,
+    generation: GenerationId,
+) -> Result<Option<String>, ViewError> {
+    if let Some((linked, name)) = linked_generation(layout)?
+        && linked == generation
+        && fs::symlink_metadata(layout.views.join(&name)).is_ok_and(|m| m.is_dir())
+    {
+        return Ok(Some(name));
+    }
+    let entries = match fs::read_dir(&layout.views) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other.map_err(io_at(&layout.views))?,
+    };
+    let mut best: Option<(u32, String)> = None;
+    for entry in entries {
+        let entry = entry.map_err(io_at(&layout.views))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if parse_view_name(&name) != Some(generation)
+            || !entry.file_type().map_err(io_at(&entry.path()))?.is_dir()
+        {
+            continue;
+        }
+        let Some(k) = name
+            .split_once('.')
+            .map_or(Some(0), |(_, k)| k.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(newest, _)| k > *newest) {
+            best = Some((k, name));
+        }
+    }
+    Ok(best.map(|(_, name)| name))
+}
+
 fn previous_view(layout: &Layout, generation: GenerationId) -> Result<Option<String>, ViewError> {
     let entries = match fs::read_dir(&layout.views) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),

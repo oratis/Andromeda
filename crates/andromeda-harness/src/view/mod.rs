@@ -15,5 +15,5 @@ pub use materialize::{
     ensure_active_with, factory_update_of, linked_generation, materialize, switch_to,
 };
 pub(crate) use materialize::{
-    activate, conflicts_between, prune, rematerialize, remove_view, remove_views_of,
+    activate, conflicts_between, prune, rematerialize, remove_view, remove_views_of, view_of,
 };

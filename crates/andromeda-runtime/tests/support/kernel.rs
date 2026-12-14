@@ -191,6 +191,7 @@ impl EnvelopeIssuer for Issuer {
                 posture: &req.ctx.posture,
                 parent,
                 model_routes: &req.ctx.model_routes,
+                tools: &[],
                 replaces: req.replaces,
                 now: req.now,
             },

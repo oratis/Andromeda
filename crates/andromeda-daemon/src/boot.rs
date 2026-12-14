@@ -102,7 +102,7 @@ pub const MAINTAIN_EVERY: Duration = Duration::from_secs(60);
 pub const PENDING_STEPS: [u8; 0] = [];
 
 /// The file under `kernel/keys/` that holds the kernel's Ed25519 seed.
-pub const SIGNING_KEY_FILE: &str = "signing.key";
+pub const SIGNING_KEY_FILE: &str = andromeda_runtime::sessions::SIGNING_KEY_FILE;
 
 /// What the process brings to startup; tests substitute each part.
 pub struct BootEnv {
@@ -928,7 +928,10 @@ impl SessionsStart<'_> {
             .map_err(|e| fail("the approval broker", e))?;
         let context = Arc::clone(self.context);
         let ports = Ports {
-            issuer: Arc::new(KernelIssuer::new(self.key.key.clone())),
+            // With the generation's command tools (T02 §4.5, T02-15).
+            issuer: Arc::new(
+                KernelIssuer::new(self.key.key.clone()).with_tools(self.paths.clone()),
+            ),
             approvals: Arc::new(broker.clone()),
             ctx: Arc::clone(&context) as Arc<dyn andromeda_runtime::sessions::KernelContext>,
             secrets: Arc::new(StoredSecrets {
@@ -1053,6 +1056,8 @@ impl ChangesStart<'_> {
             )
         };
         let audit: Arc<dyn crate::approvals::ApprovalAudit> = Arc::new(self.storage.audit.clone());
+        let store = GenerationStore::open(&self.paths.generations_dir())
+            .map_err(|e| fail(e.to_string()))?;
         let service = crate::changes::ChangeService::open(
             self.paths.changes_dir(),
             self.approvals.clone(),
@@ -1060,12 +1065,12 @@ impl ChangesStart<'_> {
             Arc::new(KernelJudge {
                 sessions: self.sessions.clone(),
                 context: Arc::clone(self.context),
+                store: store.clone(),
+                layout: Layout::of(self.paths),
             }),
             Arc::new(self.applier.clone()),
         )
         .map_err(fail)?;
-        let store = GenerationStore::open(&self.paths.generations_dir())
-            .map_err(|e| fail(e.to_string()))?;
         crate::change_routes::settle_recovered(&service, self.recovered, now).await;
         // Then what the store says of every change still being applied
         // (#345's `start_recovery::outcome_of`): it still knows after a
@@ -1257,6 +1262,9 @@ fn volume_failure(e: &MigrationError) -> StartupFailure {
     let code = e.code();
     let fix = match code {
         "volume_too_new" => "start a newer image, or follow runbook D",
+        "import_pending" => {
+            "run `sudo andromeda state import --resume` (andromedad stopped) to finish or roll back the import"
+        }
         "insufficient_space" => "free space on the state volume and start again",
         "migration_failed" => {
             "report the defect; if the commit had begun, start this release again or undo it with `rescue restore-backup`"
