@@ -4720,6 +4720,10 @@ impl SessionService {
     /// its log (a late append whose release failed): its directory is never
     /// deleted under an open log.
     async fn prune_closed(&self, now: DateTime<Utc>, report: &mut MaintainReport) {
+        // What a deletion a crash interrupted left (renamed, not removed).
+        if let Err(e) = self.inner.dirs.remove_stale_deletions() {
+            report.fail("retention", None, &e);
+        }
         let cfg = &self.inner.cfg;
         let cutoff = now - chrono::TimeDelta::days(i64::from(cfg.retain_closed_days));
         let inventory = match self.inner.dirs.closed_inventory() {

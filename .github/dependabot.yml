@@ -9,6 +9,11 @@ updates:
     directory: "/crates/andromeda-executor/fuzz"
     schedule:
       interval: weekly
+  # The state archive reader's cargo-fuzz crate (T10-18), the same way.
+  - package-ecosystem: cargo
+    directory: "/crates/andromeda-pax/fuzz"
+    schedule:
+      interval: weekly
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

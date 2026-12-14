@@ -1016,7 +1016,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
 |---|---|---|---|---|
 | T11-1 | 对接验证：假网关、钩子阻断、MCP 注册、`bwrap` 垫片原型、核对本文“待核实”项 | — | M0 | 3 人日 |
-| T11-2 | `runtime/package.json` 与锁文件、`lisa.lock.toml`、与 T12 的 `lisa-prune.txt` 对齐并验证裁剪后可用。现状见 §4.2.1：锁文件与 CI 核对已有；镜像改装本目录、裁剪与 G-E1 校验已由 Track B 完成（T12 §4.2） | T12-4 | M1 | 1.5 人日 |
+| T11-2 | `runtime/package.json` 与锁文件、`lisa.lock.toml`、与 T12 的 `lisa-prune.txt` 对齐并验证裁剪后可用。现状见 §4.2.1：锁文件与 CI 核对已有；镜像改装本目录、裁剪与 G-E1 校验归 T12（Track B，协调方 2026-12-13），已由 Track B 完成（T12 §4.2） | T12-4 | M1 | 1.5 人日 |
 | T11-3 | `lisa` 服务清单、环境注入、预检 P1–P5 | T04-6、T05 | M1 | 3 人日 |
 | T11-4 | LISA_HOME 布局初始化、占位文件、属主与模式 | T04-7 | M1 | 2 人日 |
 | T11-5 | 插件内容：`plugin.json`、两档 `hooks.json`、`.mcp.json` | T11-4 | M1 | 1 人日 |
@@ -1030,8 +1030,8 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-13 | 六个系统技能 | T09-6 | M2 | 3 人日 |
 | T11-14 | G-E2 一致性测试（LISA 侧）。现状：已实现，见 §8 | T02-12 | M2 | 3 人日 |
 | T11-15 | `andromeda mcp wrap` 与 `mcp.json` 校验规则 | T06 stdin 流、T08-6 | M2 | 3 人日 |
-| T11-16 | Improve 桥接（依赖 L5） | L5 | M2 | 2 人日 |
-| T11-17 | 上游 issue L1–L10 撰写与跟进；L1/L2/L9 落地后切到 `full` 档与终态路由；L8 落地后为单会话进程设 `LISA_MODEL_EXTRA_HEADERS`、为 `serve --web` 打开上下文头 | — | M0–M2 | 3 人日 |
+| T11-16 | Improve 桥接（依赖 L5）。现状：**不在 v0.2.0**，上游 L5 落地后跟进（协调方 2026-12-13） | L5 | M2 | 2 人日 |
+| T11-17 | 上游 issue L1–L10 撰写与跟进；L1/L2/L9 落地后切到 `full` 档与终态路由；L8 落地后为单会话进程设 `LISA_MODEL_EXTRA_HEADERS`、为 `serve --web` 打开上下文头。现状：L1–L10 已立项、跟进评论已发布；**切到 `full` 档与终态路由不在 v0.2.0**，上游 L1/L2/L9 落地后跟进，L8 的头同样等上游（协调方 2026-12-13） | — | M0–M2 | 3 人日 |
 | T11-18 | FreeBSD 与 Android 的启动差异。现状：方案 A 下属 v0.4，不在 v0.2.0 | T15、T16 | M4 | 3 人日 |
 
 合计约 47 人日。

@@ -121,6 +121,7 @@ pub fn restore_backup(paths: &Paths, target: u32, now: DateTime<Utc>) -> Result<
 | journal 为 `commit`、`from == VERSION` 而 `to > CURRENT` | 拒绝启动（`CommitUnfinished`，`migration_failed`）：卷的一部分可能已是新格式，本版本不认识那一级迁移。只有开始它的版本能完成它，或用 `rescue restore-backup` 撤销。v0.2.0 是以后每个版本的“旧镜像”，所以从现在起就必须这样 |
 | `VERSION < CURRENT` | 按 `MIGRATIONS` 逐级执行。每级：写 journal `{from,to,phase:"prepare"}` → 清空 `work/<to>/` → `prepare` → 写清单 → journal 改 `commit` → 提交 → 清单记 `committed_at` → 原子写 `VERSION = to` → journal 改 `done_pending_audit`。上一次未补审计的级数并入本次的 journal，审计一次写全 |
 | `VERSION > CURRENT` | 拒绝启动（`VersionTooNew`），卷内不改任何文件：不支持降级镜像。7 天内可用 `rescue restore-backup` 撤销迁移，之后用升级前的 `state export`（F07 §3.6） |
+| `$ANDROMEDA_HOME/.import-*` 存在 | 拒绝启动（`ImportPending`，`import_pending`）：`state import` 的暂存目录与 journal 还在，导入进行中、被中断或刚完成未清理；只有重跑 `state import` 能完成或撤销它（T10-18，`volume::import_pending`，先于读 `VERSION` 检查） |
 | 崩溃恢复 | journal 为 `prepare`：清空 `work/<to>/` 重做；为 `commit`：重跑提交（幂等）；为 `commit` 而 `VERSION` 已是 `to`：提交已完成，只补 journal。`VERSION` 只在提交成功后才改，所以它永远是“旧值或新值” |
 | 撤销进行中 | journal 为 `undo`：拒绝启动（`migration_failed`），提示重跑 `rescue restore-backup` |
 | journal 的阶段本版本不认识 | 拒绝启动（`JournalUnknown`，`migration_failed`）。journal 与清单都宽松读取（忽略未知字段），格式由 golden 测试冻结，供旧版本的 `rescue` 读新版本写下的记录 |
@@ -290,6 +291,50 @@ pub struct SessionState {
 - **留给 T03-7**：载入会话时验信封签名与 `grants.len() ≤ 256`（§4.3.4）；恢复只比较 `audit_seq` 与审计 tail，核对该 seq 上的审计记录确是对应的调用或会话事件由 T03-7 做；
   污点的 `dropped` 由折叠时逐条 `record` 重新算出（`TaintedRec.dropped_total` 只作记录），所以 T03-7 写 `tainted` 时要写入全部提交的来源（含超过 64 条而被丢弃的），折叠才能还原同一个计数。
 
+#### 4.3.5 按需校验全部会话日志（T03-19，发布项 21）
+
+`andromeda_runtime::sessions::verify_session_logs(&paths, &keyring) -> Result<SessionsVerifyReport, SessionStoreError>`，供 `sudo andromeda rescue audit-verify --sessions`（CLI 由 Track C 加）。
+**v0.2.0 只在 rescue 里**（协调方裁定）：以内核账户运行，守护进程起着或停着都行，没有端点；在线的 `audit verify` 只校验 `kernel/audit/`，因为 operator 读不了 `kernel/`（0700）。
+会话日志因此由三处校验：启动恢复（每个打开的会话从创世起，T03-6）、每次完整读取（§4.3.3），以及这个按需的入口。
+与 `audit::verify_all` 一样直接读卷：只读，andromedad 写着时也安全。它把卷上每个会话的日志（`open/` 与 `closed/`）从头到尾查一遍：
+链从创世起按启动恢复与每次完整读取用的同一个检查走（`chain::verify_open` 加 `valid_line`），再像完整读取那样把校验过的记录折叠成会话状态；`closed/` 下的日志必须有 `closed` 记录；
+每个信封（`opened` 与每条 `resigned` 的）与它的每条授权都要带内核的签名（`keyring` 由 `andromeda_runtime::sessions::kernel_keyring(&paths)` 给出：`kernel/keys/` 里只有私钥种子 `signing.key`（T04 启动第 5 步），没有公钥文件；它以内核账户运行时（rescue 正是如此）读这个文件，`keys/` 与文件都不跟随链接打开（`O_NOFOLLOW`，文件按已打开目录的描述符打开），文件必须是普通文件，只推出并返回验证用的公钥，种子不记日志、不返回，用完清零（尽力而为）；守护进程自己签名要用私钥，仍按原来的方式读，只共用文件名 `SIGNING_KEY_FILE`），与载入会话时（`ready`）的检查相同。
+已关闭的会话不会再载入，所以伪造的信封加重算的链只有这里能发现（#408 评审）。
+
+- **报告**：`{"sessions": N, "records": N, "intact": bool, "broken": [{"session": "<id>", "code": "<code>"}]}`，按会话 ID 排序；只有 ID、计数与代码，没有路径，也没有记录内容。
+  另有 `"torn_tails": ["<id>", …]`：日志在最后一条完整记录之后还有半条的会话（写到一半，或崩溃留下的撕裂尾部，启动恢复会截掉）；不算坏，也不校验（还不是记录），列出来是为了不悄悄丢掉。
+  `records` 是校验通过的记录数（坏日志里算到出问题之前）。代码是稳定的：
+
+| 代码 | 意思 |
+|---|---|
+| `chain_break` | 某条记录的 `prev` 不是上一条的哈希（前面某条的内容被改过） |
+| `seq_gap` | 某条记录的 `seq` 不是下一个（记录缺了、重复或换了顺序） |
+| `invalid_record` | 一行接得上链却不是会话记录，或是一个根本不是链记录的 JSON 对象 |
+| `unreadable_line` | 一行不是 JSON，后面还有记录（所以不是还在写的那一行） |
+| `fold_error` | 记录接得上链却折叠不成会话（第二条 `opened`、`closed` 之后出现 `tainted`、`outcome` 以外的记录等），或 `closed/` 下的日志没有 `closed` 记录 |
+| `missing_log` | 检查点在，日志不在 |
+| `set_aside` | 之前已按损坏搁置（启动时或读取时），只留 `events.corrupt.jsonl` 作证据，不再读 |
+| `unreadable` | 日志读不了（I/O 错误，如权限） |
+| `signature_invalid` | 某个信封（`opened` 或 `resigned` 的）或它的某条授权没有内核的签名：载入会话时拒绝的那种（§4.3.4）；授权超过 256 条的信封读不成记录，报 `invalid_record` |
+
+- **写着的日志不算坏**：每个日志只走到开始走时的最后一条完整记录，写到一半的那一行算撕裂的尾部（列进 `torn_tails`），与每个读者一样（`chain::verify` 现在只读开始时文件里已有的字节，
+  走的途中追加的记录不读：此前文件在走的途中变长会让头部越过开始时的长度，计算撕裂尾部的长度时下溢，`audit::verify_all` 校验活动分段时同样可能遇到）。
+- **每个日志只打开一次**：链、折叠与断点的分类都用同一个文件句柄，不再按路径重开；所以正常的关闭（会话目录改名进 `closed/`）或保留期删除在走的途中发生，读的仍是打开时那份，不会报坏（#408 评审）。
+  打开时先试 `open/` 再试 `closed/`，所以在列目录与打开之间移走的在新位置读；打开之前目录已消失（被保留期删除）的不再存在，不计；还没有日志的目录（正在创建）算完好、0 条。
+- **什么都不悄悄跳过**：已搁置的会话报 `set_aside`，丢了日志的报 `missing_log`，读不了的报 `unreadable`，不中止整次校验；只有列不出 `open/` 或 `closed/` 本身时返回错误。
+- **它证明不了什么**：与审计链一样，链挡不住能重写整条日志的人（00 §7）；最后一条记录被改了链看不出（后面没有记录给它作哈希），与每个读者一样。
+  **截掉尾部**也证明不了：截到一个合法前缀的日志验链、折叠都通过，没有内核持有的链头就分不出（运行中的内核有，§4.4.6）；检查点（`checkpoint.json`）不拿来比，
+  它本身就可以合法地落后或作废（§4.3.3 载入时丢弃不符的检查点），比出不同也不能当作损坏。
+- **调用索引的附属文件不在内**：`calls/`（§4.4.6，T03-20）不由它校验；那是 T03-20 的，`calls/` 损坏只让查找回退到整条扫描并记 `session.index_rebuilt`。T03-20 的后续会把它们加进来（逐个封口块比对附属文件与日志的块，报告不符但不算日志损坏）。
+- 测试（`tests/sessions.rs`）：`verifying_an_intact_volume_counts_every_session_and_record`（打开的与已关闭的会话都计入，条数正确，`intact` 为真；空卷同样完好）、
+  `verifying_names_each_broken_log_with_its_code`（打开的日志改了内容、删了一条、插了非 JSON 行、插了非链对象，已搁置、丢了日志、读不了、折叠不成，以及已关闭的日志改了内容，
+  逐个报会话与代码；报告只有 ID、计数与代码，没有路径或内容）、`a_log_being_written_is_not_reported_broken`（写到一半的记录不算坏、列进 `torn_tails`；写者一路追加时每次报告都完好、计数只增）、
+  `a_forged_envelope_with_a_recomputed_chain_is_signature_invalid`（打开的与已关闭的会话信封被改、链重算：`signature_invalid`；换一把钥匙校验，签名正确的也是）、
+  `unsigned_grants_and_too_many_grants_are_reported`（授权没签名：`signature_invalid`；257 条授权：`invalid_record`）、
+  `a_log_moved_or_deleted_mid_walk_is_not_damage`（两遍之间把会话移进 `closed/`、或删掉：都完好）、`a_forged_resigned_envelope_is_signature_invalid`（重签的信封被改、链重算）、
+  `the_kernel_keyring_comes_from_the_seed_without_following_links`（推出的公钥验得过内核签的信封；种子文件或 `keys/` 是符号链接、内容不是小写十六进制种子都拒绝，错误里没有种子）、
+  `a_closed_session_being_deleted_is_not_a_lost_log`（删到一半时校验仍完好；崩溃留下的 `.deleting-*` 由保留期清理删掉）。以上每条都做过变异检验。
+
 ### 4.4 审计日志
 
 #### 4.4.1 记录与写入
@@ -366,6 +411,7 @@ pub struct SessionState {
 | `model.request` | `provider`、`model`、`status`、`tokens_in`、`tokens_out` |
 | `exec.*` | `exit_code`、`duration_ms`、`profile` |
 | `approval.*`、`change.*`、`generation.*` | `kind`、`decision`、`generation`、`ring`、`direction` |
+| `generation.activated` | 同上一行，另加 `source`、`overlay`（`kept` / `dropped`）、出厂层升级冲突项的两个数 `conflicts`、`conflicts_unlisted` 与 `conflicts_exact`（是否确切）、`rederived`（之后的启动按元数据补写的记录为 `true`）；`conflict_paths` 是路径、`overlay_dropped` 是原因，都不给（T08 发布项 30） |
 | `secret.*` | `name` |
 
 白名单是“默认拒绝”：新事件不登记就什么都不给 viewer。它满足 T04 §4.14 的“只读接口不含命令全文、不含文件内容”。
@@ -505,6 +551,8 @@ pub struct SessionState {
   `between(from, to)`、`session`、`grant`、`day`（`DayTotals`：总计、未归属、按服务商/模型、按来源、按来源类型、按小时的桶）。
 - 启动：载入快照（其中未结算的预留重新计入会话与授权），删掉快照已覆盖的残留文件（`compaction_leftovers`），校验全部保留的日文件（只有最后一个文件可以有撕裂尾并被修复），重放出合计。
   `recover()` 只结算启动时就未结算的预留（按预留量写 `"by":"recovery"`），不碰此后发出的票据。
+- 只读校验（T10-18）：`verify_ledger(dir)` 做 `open_ledger` 的全部检查（快照、跨日的链、只有最后一个文件可以有撕裂尾、以本版本的类型重放全部记录）而不修复、不删文件，
+  给出每个日文件已验证的长度；`state export` 只带到这个长度（撕裂的半条不带，已折进快照的日文件不带），`state import` 用它校验暂存的账本且不接受撕裂尾。
 - 折叠：`compact(now, raw_retain_days, aggregate_retain_days)` 要求 `raw_retain_days ≥ 2` 且聚合保留期不短于原始保留期；把早于原始保留期、早于当前文件的日文件按上述规则折进 `aggregates.json`，
   先原子替换快照，再逐个删文件并同步目录。会话与授权合计只由原始文件重建：会话存续 ≤ 24 小时，远小于原始保留期。`compact` 是阻塞 I/O，`maintain`（T03-8）在阻塞池里调用。
 - 子会话划拨（Q14 (b)）：`allocate_if(parts, now, check) -> Option<Vec<String>>`（全部或全无）、`release(id, actual, by, now)`、`allocations()`；
@@ -802,7 +850,7 @@ pub enum SessionError {
 - **保留期**（第 3 步）：`SessionDirs::closed_inventory()` 列出 `closed/` 下每个会话的关闭时刻（取检查点里的 `closed.at`，没有检查点时取目录的修改时间）与字节数（日志、检查点与调用索引的附属文件 `calls/`，§4.4.6），按时间排序；
   先删关闭超过 `retain_closed_days` 的，再从最旧的删起直到总量不超过 `retain_closed_max_bytes`。每删一个先 `try_lock` 它的迟到追加锁，正被追加的这一轮跳过；
   写者仍持有其日志的（迟到追加后释放失败，按 `Writer::heads()`）或仍在内存表里的也跳过，目录绝不在打开的日志下面被删（#205 评审）；
-  `delete_closed` 删目录后同步 `closed/`。删掉的会话 `GET` 返回 404；审计里的记录不受影响。
+  `delete_closed` 先把目录一步改名成不是会话 ID 的 `.deleting-<id>`（同一父目录），再整个删掉并同步 `closed/`：`remove_dir_all` 一个文件一个文件地删，删到一半（日志没了、检查点还在）会让列目录与 `verify_session_logs` 当作丢了日志（#408 复审）；改名后的目录不是会话，列目录时跳过，崩溃留下的由下一次保留期清理先删掉（`remove_stale_deletions`）。删掉的会话 `GET` 返回 404；审计里的记录不受影响。
 - **审计与账本**（第 4 步）：`AuditLog::prune(now)`；`UsageStore::compact(now, raw_retain_days, aggregate_retain_days)` 在阻塞池里运行。
 - **配置**：`SessionConfig` 新增 `idle_evict_seconds`、`retain_closed_days`、`retain_closed_max_bytes`、`raw_retain_days`、`aggregate_retain_days`，默认值同 §5；
   `andromedad` 的配置校验另外要求 `raw_retain_days ≥ 2` 且 `aggregate_retain_days ≥ raw_retain_days`（`compact` 拒绝这样的值，否则 `maintain` 每轮都在第 4 步失败）。
@@ -828,7 +876,7 @@ pub enum SessionError {
 `CloseBody`，每一层都拒绝未知字段：v1 `Evidence` 本身收未知字段，所以 `OutcomeBody.evidence` 用本层严格的 `EvidenceBody` 再转成它；污点来源没有 `at` 字段，送来即未知字段）、
 `parse`（请求体解析不了——JSON 不合法、缺字段、任何一层的未知字段、非法 ID——一律 400 `bad_request`）、
 响应类型（`SessionResponse`、`CloseResponse`；`TaintAck`、`OutcomeAck` 与 T01 `Decision` 原样序列化）
-与上表的映射（`WireError::from(&SessionError)`，`body()` 为 00 §4.4 的形状，`details` 为空时省略）。T04 的处理函数只做解析、调用与这两种序列化。
+与上表的映射（`WireError::from(&SessionError)`，`body()` 为 00 §4.4 的形状，`details` 为空时省略）。T04 的处理函数只做解析、调用与这两种序列化（发布项 42 第一部分：andromedad 的 `session_routes.rs`，经路由的测试 `tests/session_routes.rs`，T04 §4.3 第 12 步）。
 与初稿的差异：`TooManySessions`、`TooDeep` 用 00 §4.4 已登记的 `limit_exceeded`（初稿暂用 `budget_exhausted`，见 §10 第 2 条）；父会话不可用只有一个原因
 `parent_unavailable`，不区分“已关闭”与“不存在”，否则调用方能借此得知别人的会话是否存在。
 **golden** 与检入的文件逐字节比对，每行 `{"shape":…,"body":…}`，`body` 是类型本身的 `serde_json::to_string`（不经 `Value`，所以字段顺序也锁定）；
@@ -1604,9 +1652,10 @@ M0 上 64 个会话都到 `uses = 20000` 的上限（默认分配器）：连同
 必须原样保持 §4.11 的持久性保证，有崩溃测试，按中位数的判法在两个架构上测。候选：§4.11 留下的对不同文件并发 `fdatasync`，或更大的 `Sync` 组提交窗口。
 **不阻塞 v0.2.0**：`Sync` 记录是低频的一路（`Deny`、`Ask`、批准、L3、会话的开关），真实负载比 4 000 条/秒低几个数量级；arm64 达标、`Batched` p99 两个架构都达标；
 临发布前改 `fdatasync` 的并发或组提交的语义，是拿持久性去换一个基准数字 | T03-4、T03-13 | v0.2.x | 2 人日 |
+| T03-19 | 发布项 21：按需校验全部会话日志（`verify_session_logs`，§4.3.5），供 `sudo andromeda rescue audit-verify --sessions`（v0.2.0 只在 rescue 里，CLI 由 Track C 加）；链、折叠与信封签名，每个日志一个句柄，报告撕裂尾部；发布项 18 让窗口外查找不再顺带发现坏日志，这是按需发现的途径。**已做**（§4.3.5） | T03-3、T03-12 | v0.2.0 | 1 人日 |
 | T03-20 | 发布项 18：会话日志的调用索引，冷路径不再从创世起折叠整条日志（**已做**，§4.4.6；锚点只在内存、附属文件不可信；新审计事件 `session.index_rebuilt` 经架构评审，协调方 2026-12-13 批准）；M0（[run 49111430020](https://github.com/oratis/Andromeda/actions/runs/49111430020)）4.6–4.8 / 3.7 ms / 2 万条，常驻 15.2 / 15.0 MiB（§4.11、§4.12 现状）；64 个会话都到 `uses = 20000` 的上限（默认分配器）16.2 / 15.7 MiB、算上最坏的钉住条目约 16.5 / 16.0 MiB ≤ 17 MiB（[run 49127740932](https://github.com/oratis/Andromeda/actions/runs/49127740932)，提交 `f633be5b`；trim 参数下的 13.98 / 13.26 只作记录）；#398 单独最坏约 17.2 MiB（amd64，超出），所以与 #398 一起合并、紧随其后 | T03-12、T03-17 | M1 | 2 人日 |
 
-合计约 49 人日（其中 T03-18 的 2 人日属 v0.2.x）。
+合计约 50 人日（其中 T03-18 的 2 人日属 v0.2.x）。
 
 ## 8. 完成定义
 
