@@ -11,10 +11,12 @@
 //!   Before a decision it goes to stderr, beside the prompt.
 //!   Every daemon string is escaped (T10 §4.4 rule 7).
 //! - **The digest is checked here** before a decision is sent (F04 §3.2
-//!   rule 5): a call's is recomputed from its `subject`; one that differs
-//!   is an internal error and nothing is sent. A change's digest (T08 §4.5)
-//!   cannot be recomputed by this CLI yet, so a change is never approved
-//!   here; denying one sends the digest it was shown.
+//!   rule 5): a call's is recomputed from its `subject`; a change's (T08
+//!   §4.5) from its details with the harness's own function (`DigestInput`,
+//!   #427). Before a change is approved, andromedad's record of it and a
+//!   fresh preview must agree with the item too (release item 35,
+//!   [`live_change`]); what is shown is that preview. One that differs is
+//!   refused and nothing is sent.
 //! - **Approving asks for a code** (F04 §6.2.3): 4 characters from
 //!   `/dev/urandom`, typed-ahead input discarded first; anything else
 //!   cancels. Denying asks for Enter. Without a terminal both need the
@@ -37,7 +39,7 @@ use super::Context;
 use crate::client::http::{percent_encode, with_query};
 use crate::client::{Client, ClientError, Method};
 use crate::failure::{CliError, exit};
-use crate::messages::{ApprovalsMsg, Msg};
+use crate::messages::{ApprovalsMsg, ConsoleMsg, Msg};
 use crate::output::{Output, sanitize_line, table};
 
 /// `andromeda approvals …`
@@ -211,16 +213,16 @@ fn resolve(context: &Context, client: &Client, text: &str) -> Result<String, Cli
     }
 }
 
-fn items(answer: &Value) -> Vec<Value> {
+pub(crate) fn items(answer: &Value) -> Vec<Value> {
     answer["approvals"].as_array().cloned().unwrap_or_default()
 }
 
-fn item_path(id: &str) -> String {
+pub(crate) fn item_path(id: &str) -> String {
     format!("/v2/approvals/{}", percent_encode(id))
 }
 
 /// `L3` for `l3_external_side_effect`.
-fn risk(item: &Value) -> String {
+pub(crate) fn risk(item: &Value) -> String {
     item["risk"]
         .as_str()
         .and_then(|risk| risk.split('_').next())
@@ -231,7 +233,7 @@ fn risk(item: &Value) -> String {
 }
 
 /// Time left until `expires_at`: `08:41` under an hour, `23:58h` beyond.
-fn left(item: &Value, now: DateTime<Utc>) -> Option<String> {
+pub(crate) fn left(item: &Value, now: DateTime<Utc>) -> Option<String> {
     let until: DateTime<Utc> = item["expires_at"].as_str()?.parse().ok()?;
     let seconds = (until - now).num_seconds().max(0);
     Some(if seconds < 3600 {
@@ -241,7 +243,7 @@ fn left(item: &Value, now: DateTime<Utc>) -> Option<String> {
     })
 }
 
-fn short(id: &Value) -> String {
+pub(crate) fn short(id: &Value) -> String {
     id.as_str().map_or_else(
         || "—".to_owned(),
         |id| sanitize_line(&id.chars().take(8).collect::<String>()),
@@ -508,7 +510,7 @@ fn action_lines(index: usize, action: &Value) -> Vec<String> {
     }
 }
 
-fn text(value: &Value) -> Option<String> {
+pub(crate) fn text(value: &Value) -> Option<String> {
     value.as_str().map(sanitize_line)
 }
 
@@ -623,9 +625,14 @@ fn body_lines(output: Output, item: &Value) -> Vec<String> {
     lines
 }
 
-/// Why it asks: the kernel's reasons with their messages, else the codes.
+/// Why it asks: the kernel's reasons with their messages (a call's
+/// `details.reasons`, a change's `details.why`, changes.rs), else the codes.
 fn reasons_of(item: &Value) -> Vec<String> {
-    item["details"]["reasons"].as_array().map_or_else(
+    let details = &item["details"];
+    let reasons = details["reasons"]
+        .as_array()
+        .or_else(|| details["why"].as_array());
+    reasons.map_or_else(
         || {
             item["reason_codes"]
                 .as_array()
@@ -651,13 +658,106 @@ fn reasons_of(item: &Value) -> Vec<String> {
 
 /// Whether the item is tainted: the checked subject's flag (the digest
 /// binds it), or the item's.
-fn tainted(item: &Value) -> bool {
+pub(crate) fn tainted(item: &Value) -> bool {
     item["subject"]["tainted"] == true || item["tainted"] == true
 }
 
 /// The item as `show` prints it (F04 §3.2's order: the taint and what it
 /// would do first).
-fn show_lines(output: Output, item: &Value, now: DateTime<Utc>) -> Vec<String> {
+pub(crate) fn show_lines(output: Output, item: &Value, now: DateTime<Utc>) -> Vec<String> {
+    show_parts(output, item, now).0
+}
+
+/// [`show_lines`], with where each file of a change starts among them
+/// (the console's `Tab`): a change item's lines end with [`change_lines`].
+pub(crate) fn show_parts(
+    output: Output,
+    item: &Value,
+    now: DateTime<Utc>,
+) -> (Vec<String>, Vec<usize>) {
+    let mut lines = head_lines(output, item, now);
+    let mut files = Vec::new();
+    if item["digest_kind"] == "change" {
+        let (more, starts) = change_lines(output, &item["details"]);
+        files = starts
+            .into_iter()
+            .map(|start| start + lines.len())
+            .collect();
+        lines.extend(more);
+    }
+    (lines, files)
+}
+
+/// What a change item's digest binds beyond its operations, and what it
+/// would do (F04 §3.2, §5.1): the proposer and base generation, the
+/// classification, the effects, T08-6's findings, then each file of the
+/// preview; with where each file starts.
+pub(crate) fn change_lines(output: Output, details: &Value) -> (Vec<String>, Vec<usize>) {
+    let render = |message: ConsoleMsg| output.render(&Msg::Console(message));
+    let json = |value: &Value| sanitize_line(&canonical_json::to_string(value));
+    let mut lines = vec![
+        render(ConsoleMsg::ChangeBase {
+            proposer: json(&details["proposer"]),
+            base_generation: json(&details["base_generation"]),
+        }),
+        render(ConsoleMsg::ChangeClassification {
+            text: json(&details["classification"]),
+        }),
+        render(ConsoleMsg::ChangeEffects {
+            text: json(&details["effects"]),
+        }),
+    ];
+    for warning in details["warnings"].as_array().into_iter().flatten() {
+        lines.push(render(ConsoleMsg::ChangeWarning {
+            text: json(warning),
+        }));
+    }
+    if details["files"]
+        .as_array()
+        .is_some_and(|files| !files.is_empty())
+    {
+        lines.push(render(ConsoleMsg::DiffsByDaemon));
+    }
+    let mut files = Vec::new();
+    for file in details["files"].as_array().into_iter().flatten() {
+        files.push(lines.len());
+        lines.extend(file_lines(output, file));
+    }
+    (lines, files)
+}
+
+/// One file of a change (T08 §4.11's preview) or of a generation diff: a
+/// heading, then the diff, or a binary's size and digest.
+pub(crate) fn file_lines(output: Output, file: &Value) -> Vec<String> {
+    let render = |message: ConsoleMsg| output.render(&Msg::Console(message));
+    let text = |key: &str| file[key].as_str().map(sanitize_line).unwrap_or_default();
+    let mut lines = vec![render(ConsoleMsg::FileHeader {
+        name: format!("{}:{}", text("domain"), text("path")),
+        op: text("op"),
+        mode: text("mode"),
+    })];
+    if file["is_text"] == true {
+        lines.extend(
+            file["diff"]
+                .as_str()
+                .unwrap_or_default()
+                .lines()
+                .map(sanitize_line),
+        );
+        if file["truncated"] == true {
+            lines.push(render(ConsoleMsg::FileTruncated));
+        }
+    } else if file["op"] == "put" {
+        lines.push(render(ConsoleMsg::FileBinary {
+            size: file["size"].as_u64(),
+            sha256: text("sha256"),
+        }));
+    }
+    lines
+}
+
+/// The head of [`show_lines`]: everything but a change's details.
+fn head_lines(output: Output, item: &Value, now: DateTime<Utc>) -> Vec<String> {
     let render = |message: ApprovalsMsg| output.render(&Msg::Approvals(message));
     let details = &item["details"];
     let mut lines = vec![
@@ -741,16 +841,114 @@ fn show(context: &Context, id: &str) -> Result<(), CliError> {
 
 /// A call's digest as F04 §5.3 defines it, from the subject andromedad
 /// sent.
-fn call_digest(subject: &Value) -> String {
+pub(crate) fn call_digest(subject: &Value) -> String {
     let mut hash = Sha256::new();
     hash.update(andromeda_policy::APPROVAL_DOMAIN.as_bytes());
     hash.update(canonical_json::to_string(subject).as_bytes());
     hex::encode(&hash.finalize())
 }
 
+/// A change's digest as T08 §4.5 defines it, from a change record or a
+/// change item's details as andromedad serves them: the harness's own
+/// `DigestInput` (#427), so this CLI and andromedad cannot drift. `None`
+/// when they do not carry what it covers.
+pub(crate) fn change_digest(served: &Value) -> Option<String> {
+    serde_json::from_value::<andromeda_harness::change::DigestInput>(served.clone())
+        .ok()
+        .map(|input| input.digest().as_str().to_owned())
+}
+
+/// Before a change is approved (release item 35): andromedad's own record
+/// of the change and a fresh preview (T08 §4.11) must agree with the item.
+/// The change is still awaiting approval; the digest recomputed from the
+/// record is the item's; the preview's digest is the item's and its files
+/// are the record's operations, one each, in order: the same domain, path
+/// and op, a put's mode, a binary's size and sha256. A text put's new
+/// content is served only as its diff, so its sha256 is held by the digest
+/// (andromedad's preview reads the content by it and refuses one that
+/// does not match). The item to show is returned, with the fresh
+/// preview's files and effects in place of those recorded when it asked.
+pub(crate) fn live_change(
+    output: Output,
+    client: &Client,
+    item: &Value,
+    digest: &str,
+) -> Result<Value, CliError> {
+    let differs = |what: &str| {
+        failed(
+            output,
+            exit::RUNTIME,
+            ApprovalsMsg::ChangeDiffers {
+                what: what.to_owned(),
+            },
+        )
+    };
+    let request = |method: Method, path: &str| {
+        client
+            .send(method, path, None)
+            .map_err(|error| CliError::from_client(&error, client, output))
+    };
+    let Some(id) = item["change"].as_str().filter(|id| whole(id)) else {
+        return Err(differs("change"));
+    };
+    let id = percent_encode(id);
+    let record = request(Method::Get, &format!("/v2/changes/{id}"))?
+        .get("change")
+        .cloned()
+        .unwrap_or_default();
+    if record["state"] != "awaiting_approval" {
+        return Err(failed(
+            output,
+            exit::CONFLICT,
+            ApprovalsMsg::ChangeNotAwaiting {
+                state: sanitize_line(record["state"].as_str().unwrap_or("?")),
+            },
+        ));
+    }
+    if record["id"] != item["change"] || change_digest(&record).as_deref() != Some(digest) {
+        return Err(differs("record"));
+    }
+    let preview = request(Method::Post, &format!("/v2/changes/{id}/preview"))?;
+    if preview["digest"] != digest {
+        return Err(differs("preview.digest"));
+    }
+    let operations = record["operations"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let files = preview["files"].as_array().map_or(&[][..], Vec::as_slice);
+    if files.len() != operations.len() {
+        return Err(differs("preview.files"));
+    }
+    for (file, op) in files.iter().zip(operations) {
+        let same = |key: &str| file[key] == op[key];
+        let put = op["op"] == "put";
+        // What is shown as binary (anything but `is_text: true`) is checked
+        // as binary; a flag that is not a boolean is not read at all (#428
+        // review, ADR 0007).
+        let binary = file["is_text"] != true;
+        if !file["is_text"].is_boolean()
+            || !same("domain")
+            || !same("path")
+            || !same("op")
+            || (put && !same("mode"))
+            || (put && binary && !(same("sha256") && same("size")))
+        {
+            return Err(differs(&format!(
+                "preview.files: {}:{}",
+                text(&op["domain"]).unwrap_or_default(),
+                text(&op["path"]).unwrap_or_default()
+            )));
+        }
+    }
+    let mut shown = item.clone();
+    shown["details"]["files"] = preview["files"].clone();
+    shown["details"]["effects"] = preview["effects"].clone();
+    Ok(shown)
+}
+
 /// What a decision needs before it is sent: the item pending, a digest
 /// given matching, and the digest checked here (F04 §3.2 rule 5).
-fn checked(
+pub(crate) fn checked(
     output: Output,
     item: &Value,
     given: Option<&str>,
@@ -778,9 +976,22 @@ fn checked(
                 return Err(failed(output, exit::RUNTIME, ApprovalsMsg::DigestDiffers));
             }
         }
+        Some("change") if approving => {
+            if change_digest(&item["details"]).as_deref() != Some(digest.as_str()) {
+                return Err(failed(output, exit::RUNTIME, ApprovalsMsg::DigestDiffers));
+            }
+        }
         // A denial cannot widen anything; it carries the digest shown.
         _ if !approving => {}
-        _ => return Err(failed(output, exit::RUNTIME, ApprovalsMsg::CannotVerify)),
+        other => {
+            return Err(failed(
+                output,
+                exit::RUNTIME,
+                ApprovalsMsg::CannotVerify {
+                    kind: sanitize_line(other.unwrap_or("(none)")),
+                },
+            ));
+        }
     }
     Ok(digest)
 }
@@ -809,7 +1020,7 @@ fn decide(context: &Context, client: &Client, id: &str, body: &Value) -> Result<
 }
 
 /// F04 §4.2's refusals of a decision, said plainly.
-fn decision_failed(output: Output, client: &Client, error: &ClientError) -> CliError {
+pub(crate) fn decision_failed(output: Output, client: &Client, error: &ClientError) -> CliError {
     let ClientError::Http(failure) = error else {
         return CliError::from_client(error, client, output);
     };
@@ -892,6 +1103,11 @@ fn approve(context: &Context, args: &ApproveArgs) -> Result<(), CliError> {
     let id = resolve(context, &client, &args.id)?;
     let item = fetch(context, &client, &id)?;
     let digest = checked(output, &item, args.digest.as_deref(), true)?;
+    let shown = if item["digest_kind"] == "change" {
+        live_change(output, &client, &item, &digest)?
+    } else {
+        item.clone()
+    };
     let scope = args.scope.wire();
     let offered: Vec<String> = item["scopes"]
         .as_array()
@@ -908,8 +1124,8 @@ fn approve(context: &Context, args: &ApproveArgs) -> Result<(), CliError> {
         ));
     }
     if !unattended {
-        present(output, &item);
-        let tainted = tainted(&item);
+        present(output, &shown);
+        let tainted = tainted(&shown);
         let yes = super::control::code_confirmed(output, |code| {
             Msg::Approvals(ApprovalsMsg::CodePrompt { code, tainted })
         })?;
@@ -987,6 +1203,46 @@ mod tests {
             Some("00:00")
         );
         assert_eq!(risk(&json!({"risk": "l3_external_side_effect"})), "L3");
+    }
+
+    /// Release item 35: a change's digest recomputed here is T08 §4.5's, as
+    /// the harness's shared golden vector has it (computed independently,
+    /// a non-ASCII path among its operations); read from the file, so a
+    /// change to the definition fails here as well. Any covered field
+    /// changed gives another digest; what it does not cover does not.
+    #[test]
+    fn a_change_digest_is_the_harness_golden_vector() {
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../../andromeda-harness/tests/golden/change_digest.json"
+        ))
+        .unwrap();
+        let served = &golden["served"];
+        assert_eq!(change_digest(served).as_deref(), golden["digest"].as_str());
+        let mut uncovered = served.clone();
+        uncovered["title"] = json!("something else");
+        uncovered["operations"][0]["size"] = json!(999);
+        assert_eq!(
+            change_digest(&uncovered).as_deref(),
+            golden["digest"].as_str()
+        );
+        for (path, value) in [
+            ("/base_generation", json!(8)),
+            ("/proposer", json!("operator")),
+            ("/operations/0/mode", json!("0755")),
+            ("/operations/2/path", json!("skills/日记 ete/SKILL.md")),
+            ("/classification/executable", json!(false)),
+        ] {
+            let mut changed = served.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert_ne!(
+                change_digest(&changed).as_deref(),
+                golden["digest"].as_str(),
+                "{path}"
+            );
+        }
+        let mut missing = served.clone();
+        missing.as_object_mut().unwrap().remove("classification");
+        assert_eq!(change_digest(&missing), None);
     }
 
     /// F04 §5.3: the digest recomputed here from a subject's JSON is the

@@ -30,6 +30,6 @@ pub use rules::{PathVars, RuleError, RuleErrorKind, RuleSet, RuleSource};
 pub use session_confirm::{ConfirmKey, ConfirmOrigin, kept_confirm_rules};
 pub use template::{
     EnvelopeRequest, EnvelopeSpec, GrantAllocation, GrantSpec, ParentFacts, TemplateError,
-    envelope_spec, template_budget,
+    ToolExec, envelope_spec, template_budget,
 };
 pub use v1::{DecisionEffect, EvaluationContext, PolicyDecision, PolicyEngine, PolicySet};

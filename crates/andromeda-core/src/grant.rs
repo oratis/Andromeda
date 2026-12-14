@@ -431,7 +431,9 @@ pub struct Grant {
     pub issued_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     pub confirmation: ConfirmationPolicy,
-    pub budget: Option<Budget>,
+    /// Boxed: most grants have none, and a session's envelope holds up to
+    /// 256 grants (T03-17; the wire form is unchanged).
+    pub budget: Option<Box<Budget>>,
     pub source: GrantSource,
     pub signature: CapabilitySignature,
 }

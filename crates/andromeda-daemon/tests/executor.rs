@@ -816,3 +816,271 @@ async fn boot_starts_the_mount_watcher_with_the_executor() {
     assert!(booted.executor.is_none() && booted.mount_watch.is_none());
     booted.stop("test").await;
 }
+
+/// Plays a helper whose every spawn starts, writes `stderr` and ends as
+/// scripted; records each spawn.
+struct Scripted {
+    exit_code: Option<i32>,
+    signal: Option<&'static str>,
+    stderr: &'static [u8],
+    seen: Arc<std::sync::Mutex<Vec<andromeda_executor::proto::SpawnRequest>>>,
+}
+
+impl SandboxBackend for Scripted {
+    fn name(&self) -> String {
+        handshake().backend
+    }
+    fn capabilities(&self) -> Option<HelperCapabilities> {
+        Some(handshake())
+    }
+    fn spawn(
+        &self,
+        request: andromeda_executor::proto::SpawnRequest,
+    ) -> andromeda_executor::backend::BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        use andromeda_executor::proto::{Exit, ExitUsage, Started};
+        self.seen.lock().unwrap().push(request.clone());
+        let (exit_code, signal, stderr) = (self.exit_code, self.signal, self.stderr);
+        Box::pin(async move {
+            let (events_tx, events) = tokio::sync::mpsc::channel(8);
+            let (control, control_rx) = tokio::sync::mpsc::channel(8);
+            tokio::spawn(async move {
+                let applied = applied(&request);
+                let _ = events_tx
+                    .send(ProcessEvent::Started(Started {
+                        spawn_id: request.spawn_id,
+                        program_resolved: applied.program_resolved.clone(),
+                        launch_digest: applied.launch_digest.clone(),
+                        applied: Box::new(applied),
+                    }))
+                    .await;
+                if !stderr.is_empty() {
+                    let _ = events_tx.send(ProcessEvent::Stderr(stderr.to_vec())).await;
+                }
+                let _ = events_tx
+                    .send(ProcessEvent::Exit(Exit {
+                        spawn_id: request.spawn_id,
+                        exit_code,
+                        signal: signal.map(str::to_owned),
+                        usage: ExitUsage {
+                            cpu_user_ms: None,
+                            cpu_sys_ms: None,
+                            memory_peak_bytes: None,
+                        },
+                        oom_kill: false,
+                        leftovers_killed: 0,
+                        backstop: false,
+                    }))
+                    .await;
+                // Keep the control end alive until the run has ended.
+                drop(control_rx);
+            });
+            Ok(ProcessConnection { events, control })
+        })
+    }
+    fn apt(
+        &self,
+        _: andromeda_executor::proto::AptRequest,
+    ) -> andromeda_executor::backend::BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        Box::pin(async { Err(BackendError::Unavailable) })
+    }
+    fn attach(
+        &self,
+        _: andromeda_executor::proto::SpawnId,
+    ) -> andromeda_executor::backend::BoxFut<'_, Result<ProcessConnection, BackendError>> {
+        Box::pin(async { Err(BackendError::Unavailable) })
+    }
+    fn list(
+        &self,
+    ) -> andromeda_executor::backend::BoxFut<
+        '_,
+        Result<Vec<andromeda_executor::proto::LiveSpawn>, BackendError>,
+    > {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn kill_all(
+        &self,
+        accounts: Vec<andromeda_executor::proto::Account>,
+        blocked: bool,
+    ) -> andromeda_executor::backend::BoxFut<
+        '_,
+        Result<andromeda_executor::proto::KillAllOk, BackendError>,
+    > {
+        Box::pin(async move {
+            Ok(andromeda_executor::proto::KillAllOk {
+                accounts,
+                killed_spawns: 0,
+                swept_pids: Some(0),
+                remaining: Some(0),
+                blocked,
+            })
+        })
+    }
+    fn unblock(
+        &self,
+        _: Vec<andromeda_executor::proto::Account>,
+    ) -> andromeda_executor::backend::BoxFut<'_, Result<(), BackendError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<ControlEvent> {
+        tokio::sync::broadcast::channel(1).1
+    }
+}
+
+const SELFTEST_TOOL: &str = r#"
+schema = 1
+name = "repo_digest"
+description = "a digest of a repository"
+
+[entry]
+type = "command"
+argv = ["./repo-digest", "--json"]
+
+[requires]
+network = [".example.org"]
+
+[limits]
+wall_seconds = 60
+memory_bytes = 268435456
+output_bytes = 1048576
+
+[selftest]
+argv = ["./repo-digest", "--selftest"]
+timeout_seconds = 10
+"#;
+
+/// Points the `harness` link at a view whose one tool declares a selftest.
+fn selftest_generation(booted: &andromeda_daemon::boot::Booted) {
+    let view = booted.paths.home().join("harness.d/selftest-view");
+    std::fs::create_dir_all(view.join("tools/repo_digest")).unwrap();
+    std::fs::write(view.join("tools/repo_digest/tool.toml"), SELFTEST_TOOL).unwrap();
+    let link = booted.paths.harness_view();
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&view, &link).unwrap();
+}
+
+/// #387 review M4: `kernel_parts()` gives the tool selftest the kernel's
+/// executor (`Booted.executor`): with the service open and no helper, the
+/// check is the executor's own refusal through the real runner
+/// (`ExecService::start`), not "no executor is open".
+#[tokio::test]
+async fn kernel_parts_give_the_selftest_the_executor() {
+    use andromeda_daemon::reload::CheckPorts as _;
+    use andromeda_harness::reload::Check;
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let booted = f.boot().await.unwrap();
+    assert!(booted.executor.is_some());
+    selftest_generation(&booted);
+    let generation = andromeda_core::GenerationId::new(2).unwrap();
+    let checked = booted
+        .kernel_parts()
+        .for_generation(generation)
+        .run(
+            Check::ToolSelftest("repo_digest".into()),
+            Duration::from_secs(10),
+        )
+        .await;
+    booted.stop("test").await;
+    let refused = checked.unwrap_err();
+    assert!(!refused.contains("no executor"), "{refused}");
+    assert!(refused.contains("sandbox"), "{refused}");
+}
+
+/// #387 review M4: the real runner (`ExecService` as `SelftestRunner`)
+/// over a helper that plays the run: exit 0 passes; exit 3 fails quoting
+/// the end of its stderr; a KILL fails naming the signal. The spawn is the
+/// tool's selftest, as the tool account, offline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_selftest_runner_reads_the_executions_end() {
+    use andromeda_daemon::posture::{Inputs, PostureState};
+    use andromeda_daemon::selftest::{SelftestRunner, check};
+    use andromeda_env::Trigger;
+    let Some(f) = Fixture::new_in(Path::new("/var/tmp")) else {
+        return;
+    };
+    let booted = f.boot().await.unwrap();
+    let exec = Arc::clone(booted.executor.as_ref().unwrap());
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let table = root.path().join("proc/self/mountinfo");
+    std::fs::create_dir_all(table.parent().unwrap()).unwrap();
+    std::fs::write(&table, "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+    let state = PostureState::new(
+        Inputs {
+            deploy: andromeda_env::overrides::DeployPosture::default(),
+            harness_toml: root.path().join("none/harness.toml"),
+            identity: andromeda_env::report::IdentityFinding {
+                kernel_uid: Some(f.me),
+                harness_uid: Some(f.me + 1),
+                tool_uid: Some(f.me + 2),
+            },
+            ours: Vec::new(),
+            workspace: Vec::new(),
+            host_channel_vsock: false,
+            egress_proxy_running: false,
+            profile: Err("not needed".into()),
+            fs: Arc::new(andromeda_env::hostfs::FixtureFs::new(root.path())),
+            sys: Arc::new(andromeda_env::hostfs::RealSys),
+        },
+        Arc::clone(&booted.context),
+        booted.audit.clone(),
+    );
+    state
+        .evaluate(Trigger::Startup, Some(Some(handshake())), Utc::now())
+        .await
+        .unwrap();
+    selftest_generation(&booted);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut outcomes = Vec::new();
+    for (exit_code, signal, stderr) in [
+        (Some(0), None, &b""[..]),
+        (Some(3), None, &b"digest mismatch\n"[..]),
+        (None, Some("KILL"), &b""[..]),
+    ] {
+        exec.replace_backend(Arc::new(Scripted {
+            exit_code,
+            signal,
+            stderr,
+            seen: Arc::clone(&seen),
+        }));
+        let runner: &dyn SelftestRunner = &*exec;
+        outcomes.push(check(Some(runner), &booted.paths, "repo_digest").await);
+    }
+    booted.stop("test").await;
+    assert_eq!(outcomes[0], Ok(()));
+    let failed = outcomes[1].clone().unwrap_err();
+    assert!(
+        failed.contains('3') && failed.contains("digest mismatch"),
+        "{failed}"
+    );
+    assert!(outcomes[2].is_err(), "{:?}", outcomes[2]);
+    let spawned = seen.lock().unwrap();
+    assert_eq!(spawned.len(), 3);
+    assert_eq!(spawned[0].args, ["--selftest"]);
+    assert!(
+        spawned[0].program.ends_with("repo-digest"),
+        "{}",
+        spawned[0].program
+    );
+    // A tool run's environment (ExecOrigin::KernelTool, #402): its own
+    // private HOME, never the shared tool home, and no Python user site, so
+    // a tool that needs a writable HOME fails at its Tool change.
+    for run in spawned.iter() {
+        let home = std::path::Path::new(&run.env["HOME"]);
+        assert!(
+            home.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("andromeda-tool-home-"),
+            "{}",
+            home.display()
+        );
+        assert_eq!(
+            run.env.get("PYTHONNOUSERSITE").map(String::as_str),
+            Some("1")
+        );
+        for name in andromeda_executor::service::TOOL_RUN_UNSET {
+            assert!(!run.env.contains_key(name), "{name}");
+        }
+    }
+}

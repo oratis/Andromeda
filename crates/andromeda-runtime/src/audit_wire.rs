@@ -247,6 +247,22 @@ fn viewer_keys(kind: &str) -> &'static [&'static str] {
         ("call.authorized", _) => &["effect", "risk", "reason_codes", "tool"],
         ("call.outcome", _) => &["status", "duration_ms"],
         ("model.request", _) => &["provider", "model", "status", "tokens_in", "tokens_out"],
+        // A factory update: what it was and the counts, never paths or
+        // the reason an overlay was dropped.
+        ("generation.activated", _) => &[
+            "kind",
+            "decision",
+            "generation",
+            "ring",
+            "direction",
+            "source",
+            "overlay",
+            "conflicts",
+            "conflicts_unlisted",
+            "conflicts_exact",
+            "rederived",
+        ],
+        ("session.index_rebuilt", _) => &["count", "reason", "blocks"],
         (_, "session") => &["origin", "mode", "reason"],
         (_, "exec") => &["exit_code", "duration_ms", "profile"],
         (_, "approval" | "change" | "generation") => {

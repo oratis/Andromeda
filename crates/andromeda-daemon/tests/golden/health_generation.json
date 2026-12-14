@@ -1,0 +1,3 @@
+{"unverified":{"current":2,"good":1,"current_tainted":false,"current_verified":null},
+ "verified":{"current":3,"good":1,"current_tainted":false,"current_verified":true},
+ "failed":{"current":4,"good":1,"current_tainted":false,"current_verified":false}}
