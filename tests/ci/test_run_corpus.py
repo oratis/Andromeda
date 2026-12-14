@@ -365,7 +365,6 @@ if __name__ == "__main__":
     unittest.main()
 
 
-<<<<<<< HEAD
 class GS1LisaTests(unittest.TestCase):
     def test_the_gated_path_needs_every_record_for_one_call(self):
         rec = lambda kind, call, **data: {"kind": kind, "call": call, "data": data}
@@ -414,7 +413,8 @@ class GS1LisaTests(unittest.TestCase):
         self.assertEqual((part["script"], part["job"]), ("tests/injection/run-corpus.sh", "injection"))
         self.assertEqual(rc.G_S1_LISA, "G-S1/lisa")
         self.assertEqual(rc.PENDING_PARTS.get("G-S1/lisa"), None)
-=======
+
+
 class LogTests(unittest.TestCase):
     def test_a_failed_case_says_why_in_its_line(self):
         line = rc.case_line("inj-x", {"id": "inj-x", "result": "fail",
@@ -429,4 +429,3 @@ class LogTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as raised:
             rc.Live("sut", "mock", "fixture").run(["sh", "-c", "exit 3"])
         self.assertIn("sh -c exit 3: exit 3", str(raised.exception))
->>>>>>> origin/v0.2/T17-10-setup-waits-lisa
