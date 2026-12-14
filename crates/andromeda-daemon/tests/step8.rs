@@ -7,7 +7,7 @@
 mod support;
 
 use std::fs;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -145,6 +145,7 @@ fn set_verify(paths: &Paths, n: u64, ok: bool) {
             name: "policy.load".into(),
             ok,
             ms: 3,
+            skipped: None,
         }],
     });
     store.update_meta(&lock, &meta).unwrap();
@@ -1159,6 +1160,10 @@ struct Seen {
 struct FakeParts {
     seen: std::sync::Arc<Seen>,
     failing: Vec<&'static str>,
+    /// When set, the first check sets `current` back to generation 1 under
+    /// the store's lock (free during the checks, item 45): a forced store
+    /// move, which the applier's refusal otherwise keeps out (#467).
+    moves: Option<Paths>,
 }
 
 struct FakePorts<'a> {
@@ -1232,12 +1237,16 @@ impl CheckPorts for FakePorts<'_> {
     }
     fn run(&self, check: Check, _: std::time::Duration) -> PortFuture<'_, Result<(), String>> {
         let name = check.name();
-        self.parts
-            .seen
-            .checks
-            .lock()
-            .unwrap()
-            .push((self.generation, name.clone()));
+        let first = {
+            let mut checks = self.parts.seen.checks.lock().unwrap();
+            checks.push((self.generation, name.clone()));
+            checks.len() == 1
+        };
+        if first && let Some(paths) = &self.parts.moves {
+            let store = store(paths);
+            let lock = store.lock().unwrap();
+            store.set_current(&lock, g(1)).unwrap();
+        }
         let fails = self.parts.failing.iter().any(|f| *f == name);
         Box::pin(async move {
             if fails {
@@ -1313,9 +1322,117 @@ fn fake(failing: Vec<&'static str>) -> (FakeParts, std::sync::Arc<Seen>) {
         FakeParts {
             seen: std::sync::Arc::clone(&seen),
             failing,
+            moves: None,
         },
         seen,
     )
+}
+
+/// [`fake`] whose first check moves the store ([`FakeParts::moves`]).
+fn fake_moving(paths: &Paths) -> (FakeParts, std::sync::Arc<Seen>) {
+    let (mut parts, seen) = fake(Vec::new());
+    parts.moves = Some(paths.clone());
+    (parts, seen)
+}
+
+/// The backstop (coordinator, 2026-12-14, #467): should the store move
+/// while the start verifies a factory update anyway, nothing is recorded
+/// and the run is superseded, not failed: the context is not settled on
+/// it, nothing is rolled back, and no failure is left for a person.
+#[tokio::test]
+async fn a_factory_update_the_store_moved_under_at_the_start_is_superseded() {
+    let f = fixture!();
+    let (paths, _) = unverified_change(&f).await;
+    set_source(&paths, 2, Source::FactoryUpdate {}, None);
+    let audit = Audit::default();
+    let (parts, seen) = fake_moving(&paths);
+    let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        done,
+        Verified::FactoryUpdateSuperseded {
+            generation: g(2),
+            current: g(1),
+        }
+    );
+    assert_eq!(store(&paths).meta(g(2)).unwrap().verify, None);
+    assert_eq!(current(&paths), g(1));
+    assert!(audit.0.lock().unwrap().is_empty(), "nothing rolled back");
+    assert!(seen.settled.lock().unwrap().is_empty(), "not settled on it");
+}
+
+/// The same for a change's generation: superseded (`Settled::Superseded`,
+/// naming the generation now current), not rolled back, nothing recorded.
+#[tokio::test]
+async fn a_change_the_store_moved_under_at_the_start_is_superseded_not_rolled_back() {
+    let f = fixture!();
+    let (paths, change) = unverified_change(&f).await;
+    let audit = Audit::default();
+    let (parts, seen) = fake_moving(&paths);
+    let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now())
+        .await
+        .unwrap();
+    let Verified::Change {
+        change: moved,
+        settled: Settled::Superseded {
+            failed,
+            current: now,
+        },
+    } = done
+    else {
+        panic!("{done:?}");
+    };
+    assert_eq!(moved, change);
+    assert_eq!(now, g(1));
+    assert!(
+        failed
+            .failures
+            .iter()
+            .any(|(c, _)| c == "verify.superseded"),
+        "{failed:?}"
+    );
+    assert_eq!(store(&paths).meta(g(2)).unwrap().verify, None);
+    assert_eq!(current(&paths), g(1));
+    assert!(audit.0.lock().unwrap().is_empty(), "nothing rolled back");
+    assert!(seen.settled.lock().unwrap().is_empty());
+}
+
+/// ADR 0007 (#467 review): where the store stood when the verification
+/// began cannot be read (here the generations directory cannot be listed,
+/// though each file in it can be read), so whether it moved is unknown:
+/// nothing is recorded (`verify.read`), and an unknown result rolls
+/// nothing back.
+#[tokio::test]
+async fn an_unreadable_start_mark_records_nothing() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root lists any directory");
+        return;
+    }
+    let f = fixture!();
+    let (paths, change) = unverified_change(&f).await;
+    let dir = paths.generations_dir();
+    let mode = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+    let audit = Audit::default();
+    let (parts, _) = fake(Vec::new());
+    let done = verify_at_start(&settle_for(&paths, &audit), &parts, &paths, Utc::now()).await;
+    fs::set_permissions(&dir, mode).unwrap();
+    let Some(Verified::Change {
+        change: unknown,
+        settled: Settled::Unrecovered { failed, .. },
+    }) = done
+    else {
+        panic!("{done:?}");
+    };
+    assert_eq!(unknown, change);
+    assert!(
+        failed.failures.iter().any(|(c, _)| c == "verify.read"),
+        "{failed:?}"
+    );
+    assert_eq!(store(&paths).meta(g(2)).unwrap().verify, None);
+    assert_eq!(current(&paths), g(2));
+    assert!(audit.0.lock().unwrap().is_empty(), "nothing rolled back");
 }
 
 /// A change's generation without a verification result is verified once
@@ -1997,4 +2114,30 @@ async fn the_kernel_looks_a_tool_up_by_its_entry() {
     );
     assert_eq!(lookup.tool(&entry, g(2)).unwrap(), Some(found));
     assert_eq!(lookup.tool(&entry, g(3)).unwrap(), None);
+}
+
+/// A tripwire for G-S1 (T17 §4.6, #433 review): its probe accepts 404 for
+/// `POST /v2/generations/rollback` only because this kernel does not mount
+/// that row, so the router answers 404 before any identity check. Once it
+/// is mounted, `tests/adversarial/g-s1-tool-isolation.sh` must require 403
+/// `forbidden` for it (the tool account is not `HUMAN`), and this test goes.
+#[tokio::test]
+async fn g_s1_accepts_404_for_rollback_only_while_it_is_unmounted() {
+    use andromeda_daemon::endpoints::ENDPOINTS;
+    let row = |e: &&andromeda_daemon::endpoints::Endpoint| {
+        e.path() == "/v2/generations/rollback" && e.method() == Some(axum::http::Method::POST)
+    };
+    assert!(
+        ENDPOINTS.iter().any(|e| row(&e)),
+        "the rollback row is in the table"
+    );
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let mounted = kernel.mounted();
+    assert!(mounted.iter().any(|e| e.path() == "/v2/changes/{id}/apply"));
+    assert!(
+        !mounted.iter().any(row),
+        "rollback is mounted now: make G-S1 require 403 for control_rollback and remove this test"
+    );
+    kernel.stop("test").await;
 }

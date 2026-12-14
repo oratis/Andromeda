@@ -844,6 +844,7 @@
 [State::NewSigningKey] andromedad 下次启动时生成新的签名密钥
 [State::LisaInUse] 目标卷的 lisa/ 正在使用（设备 1 · Warden 存储 4 · Warden 规则 1 · 记忆 12 · 设置 1 · andromedad 的插件与系统技能 2）；它只能有 `sudo andromeda rescue factory-reset --level lisa` 留下的内容（--yes 不能越过这一条）
 [State::UnknownGroup] [accounts] workspace_group 指定的 andromeda-ws 在本机不是一个组
+[State::CallTtl] 部署配置被拒绝：approvals.call_ttl_seconds must be within 60–3600, not 30（andromedad 同样拒绝它）；什么都没有读取或改动
 [State::NothingToResume] 没有中断的导入：无需继续
 [State::FinishedEarlier] 之前的一次导入（.import-5e0c）已完成，现在卷上就是它；这个导出包没有导入
 [State::ResumeFirst] 有一次导入中断了（/tmp/t/home/.import-5e0c）：请先运行 `sudo andromeda state import --resume`，它会完成或撤销那次导入

@@ -428,6 +428,10 @@ pub(crate) enum StateMsg {
     UnknownGroup {
         group: String,
     },
+    /// `[approvals] call_ttl_seconds` is not one andromedad accepts.
+    CallTtl {
+        error: String,
+    },
     /// `--resume` found no import cut short.
     NothingToResume,
     /// A rerun finished an earlier import: this archive was not imported.
@@ -4280,6 +4284,7 @@ mod tests {
             StateMsg::NewSigningKey => "NewSigningKey",
             StateMsg::LisaInUse { .. } => "LisaInUse",
             StateMsg::UnknownGroup { .. } => "UnknownGroup",
+            StateMsg::CallTtl { .. } => "CallTtl",
             StateMsg::NothingToResume => "NothingToResume",
             StateMsg::FinishedEarlier { .. } => "FinishedEarlier",
             StateMsg::ResumeFirst { .. } => "ResumeFirst",
@@ -4324,6 +4329,7 @@ mod tests {
         "NewSigningKey",
         "LisaInUse",
         "UnknownGroup",
+        "CallTtl",
         "NothingToResume",
         "FinishedEarlier",
         "ResumeFirst",
@@ -4471,6 +4477,9 @@ mod tests {
             },
             StateMsg::UnknownGroup {
                 group: text("andromeda-ws"),
+            },
+            StateMsg::CallTtl {
+                error: text("approvals.call_ttl_seconds must be within 60–3600, not 30"),
             },
             StateMsg::NothingToResume,
             StateMsg::FinishedEarlier {

@@ -64,6 +64,7 @@ codes! {
     AddsEgress => "adds_egress", Ask;
     AddsSecretRef => "adds_secret_ref", Ask;
     AddsPackage => "adds_package", Ask;
+    RemovesDefaultRoute => "removes_default_route", Ask;
     EgressNotEnforced => "egress_not_enforced", Ask;
     ToolProgramExposed => "tool_program_exposed", Ask;
     ApprovalPending => "approval_pending", Ask;

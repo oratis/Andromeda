@@ -844,6 +844,7 @@
 [State::NewSigningKey] andromedad makes a new signing key at its next start
 [State::LisaInUse] the target's lisa/ is in use (devices 1 · the Warden store 4 · the Warden rules 1 · memory 12 · settings 1 · andromedad's plugin and system skills 2); it must hold only what `sudo andromeda rescue factory-reset --level lisa` leaves (--yes does not override this)
 [State::UnknownGroup] [accounts] workspace_group names andromeda-ws, which is no group on this host
+[State::CallTtl] the deployment configuration is refused: approvals.call_ttl_seconds must be within 60–3600, not 30 (andromedad refuses it too); nothing was read or changed
 [State::NothingToResume] no import was cut short: nothing to resume
 [State::FinishedEarlier] an earlier import (.import-5e0c) was finished and is now the volume's; this archive was not imported
 [State::ResumeFirst] an import was cut short (/tmp/t/home/.import-5e0c): run `sudo andromeda state import --resume` first, which finishes or rolls it back
