@@ -1,8 +1,10 @@
-//! The six session endpoints of T03 §4.8 (release item 42, PR A) through
-//! the booted kernel's control router: the real session service, approvals
-//! broker and stored secrets, the endpoint table in front. LISA (`lisa`,
-//! uid `me + 1`) is the harness, `alice` (`me + 3`) the operator, `agent`
-//! (`me + 2`) a tool; the viewer is the viewer socket's router.
+//! The session endpoints of T03 §4.8 (release item 42) through the booted
+//! kernel's control router: the real session service, approvals broker and
+//! stored secrets, the endpoint table in front. LISA (`lisa`, uid `me + 1`)
+//! is the harness, `alice` (`me + 3`) the operator, `agent` (`me + 2`) a
+//! tool; the viewer and the host are their sockets' routers. The bodies
+//! are the ones Track C's clients send: `andromeda gate` (open, outcomes by
+//! `match`, close), the shim's and the MCP server's claims.
 #![cfg(unix)]
 
 mod support;
@@ -40,6 +42,23 @@ fn isolated(kernel: &Booted) {
         .replace(andromeda_runtime::sessions::ContextSnapshot {
             posture_digest: posture.digest().unwrap(),
             posture: std::sync::Arc::new(posture),
+            ..(*snap).clone()
+        });
+}
+
+/// An executor that attests a sandbox (as the runtime's tests have it), so
+/// an execute in the workspace is asked about rather than refused for the
+/// isolation this host lacks.
+fn sandboxed(kernel: &Booted) {
+    let attestation: andromeda_core::IsolationAttestation = serde_json::from_value(
+        json!({"level":"sandbox","features":[],"boundary":"vm","backend":"linux-landlock"}),
+    )
+    .unwrap();
+    let snap = kernel.context.snapshot();
+    kernel
+        .context
+        .replace(andromeda_runtime::sessions::ContextSnapshot {
+            executor: std::sync::Arc::new(attestation),
             ..(*snap).clone()
         });
 }
@@ -311,9 +330,8 @@ async fn outcomes_taint_and_close_through_the_router() {
 }
 
 /// The endpoint table's principals: a tool and the viewer are refused
-/// everywhere; the operator may read and close but not create, authorize,
-/// report or taint; LISA may not read a session it did not create (403,
-/// the session service's `may_see`).
+/// everywhere; the operator may read, list and close but not create,
+/// authorize, report, taint or claim; LISA may not list.
 #[tokio::test]
 async fn only_the_tables_principals_reach_the_session_endpoints() {
     let f = fixture!();
@@ -333,6 +351,8 @@ async fn only_the_tables_principals_reach_the_session_endpoints() {
         ("POST", format!("/v2/sessions/{id}/outcomes"), "{}".into()),
         ("POST", format!("/v2/sessions/{id}/taint"), "{}".into()),
         ("POST", format!("/v2/sessions/{id}/close"), "{}".into()),
+        ("POST", "/v2/sessions/claim".into(), "{}".into()),
+        ("GET", "/v2/sessions".into(), String::new()),
     ];
     for (method, path, body) in &rows {
         let (status, refused) = call(&router, tool(&f), method, path, body).await;
@@ -341,11 +361,13 @@ async fn only_the_tables_principals_reach_the_session_endpoints() {
             call(&kernel.viewer_router(), operator(&f), method, path, body).await;
         assert_eq!(status, 403, "viewer {method} {path}: {refused}");
     }
-    for i in [0, 2, 3, 4] {
+    for i in [0, 2, 3, 4, 6] {
         let (method, path, body) = &rows[i];
         let (status, refused) = call(&router, operator(&f), method, path, body).await;
         assert_eq!(status, 403, "operator {method} {path}: {refused}");
     }
+    let (status, refused) = call(&router, harness(&f), "GET", "/v2/sessions", "").await;
+    assert_eq!(status, 403, "LISA does not list sessions: {refused}");
     let (status, read_back) = call(
         &router,
         operator(&f),
@@ -355,9 +377,15 @@ async fn only_the_tables_principals_reach_the_session_endpoints() {
     )
     .await;
     assert_eq!(status, 200, "operators read every session: {read_back}");
-    // The operator's own session is not LISA's to see.
-    let svc = kernel.session_service.clone().unwrap();
-    let theirs = svc
+    kernel.stop("test").await;
+}
+
+/// A heartbeat session the kernel created (not LISA): its ID.
+async fn kernels_session(kernel: &Booted) -> String {
+    let created = kernel
+        .session_service
+        .clone()
+        .unwrap()
         .create(
             andromeda_core::Principal::Kernel,
             andromeda_runtime::sessions::CreateSession {
@@ -367,23 +395,103 @@ async fn only_the_tables_principals_reach_the_session_endpoints() {
             },
             Utc::now(),
         )
-        .await;
-    if let Ok(created) = theirs {
-        let andromeda_runtime::sessions::SessionView::Full(view) = created.view else {
-            panic!("not a full view");
-        };
-        let (status, _) = call(
-            &router,
-            harness(&f),
-            "GET",
-            &format!("/v2/sessions/{}", view.id),
-            "",
-        )
-        .await;
-        // The service's own answer, pinned by the runtime's error golden
-        // (`may_see`): 403 for a session the harness did not create.
-        assert_eq!(status, 403, "the harness sees only sessions it created");
+        .await
+        .expect("the kernel creates a heartbeat session");
+    let andromeda_runtime::sessions::SessionView::Full(view) = created.view else {
+        panic!("not a full view");
+    };
+    view.id.to_string()
+}
+
+/// A session the kernel created is not LISA's: reading, tainting and
+/// closing it are 403 (the service's `may_see`, pinned by the runtime's
+/// error golden); authorizing in it and reporting to it are 404 (the
+/// session "does not exist or is not the caller's", T03 §4.8). The
+/// operator and the host read it, and the operator closes an open LISA
+/// session.
+#[tokio::test]
+async fn sessions_another_principal_created_are_not_the_harnesss() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    isolated(&kernel);
+    let router = kernel.control_router();
+    let theirs = kernels_session(&kernel).await;
+    let taint = json!({"sources": [{"kind": "unknown", "reference": "lisa:surface"}]}).to_string();
+    let outcome = json!({"call": new_call(), "status": "succeeded"}).to_string();
+    for (method, path, body, want) in [
+        ("GET", format!("/v2/sessions/{theirs}"), String::new(), 403),
+        ("POST", format!("/v2/sessions/{theirs}/taint"), taint, 403),
+        (
+            "POST",
+            format!("/v2/sessions/{theirs}/close"),
+            r#"{"message":"LISA session ended"}"#.to_owned(),
+            403,
+        ),
+        (
+            "POST",
+            format!("/v2/sessions/{theirs}/authorize"),
+            read(&new_call()),
+            404,
+        ),
+        (
+            "POST",
+            format!("/v2/sessions/{theirs}/outcomes"),
+            outcome,
+            404,
+        ),
+    ] {
+        let (status, answer) = call(&router, harness(&f), method, &path, &body).await;
+        assert_eq!(status, want, "harness {method} {path}: {answer}");
     }
+    // Still open: nothing above closed it.
+    let host = kernel.router_on(andromeda_daemon::peer::ListenerKind::Host);
+    let (status, seen) = call(&host, 0, "GET", &format!("/v2/sessions/{theirs}"), "").await;
+    assert_eq!(status, 200, "the host reads every session: {seen}");
+    assert_eq!(seen["session"]["state"], "open");
+    let (status, seen) = call(
+        &router,
+        operator(&f),
+        "GET",
+        &format!("/v2/sessions/{theirs}"),
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{seen}");
+
+    // The operator closes an open LISA session.
+    let (_, session) = open(&f, &router, "lisa:conv_op").await;
+    let id = session["id"].as_str().unwrap().to_owned();
+    let (status, closed) = call(
+        &router,
+        operator(&f),
+        "POST",
+        &format!("/v2/sessions/{id}/close"),
+        r#"{"message":"closed by the operator"}"#,
+    )
+    .await;
+    assert_eq!(status, 200, "{closed}");
+    assert_eq!(
+        (
+            closed["state"].clone(),
+            closed["closed_by"].clone(),
+            closed["reason"].clone()
+        ),
+        (json!("closed"), json!("operator"), json!("operator")),
+        "{closed}"
+    );
+    assert!(
+        closed["audit_seq"].is_u64(),
+        "a new close is audited: {closed}"
+    );
+    let (_, after) = call(
+        &router,
+        harness(&f),
+        "GET",
+        &format!("/v2/sessions/{id}"),
+        "",
+    )
+    .await;
+    assert_eq!(after["session"]["state"], "closed", "{after}");
     kernel.stop("test").await;
 }
 
@@ -504,5 +612,520 @@ async fn stored_secrets_in_harness_text_are_refused_through_the_router() {
         !refused.to_string().contains(value),
         "the value never comes back"
     );
+    kernel.stop("test").await;
+}
+
+/// The gate's `PostToolUse` body (`andromeda gate post`): the outcome of
+/// the call the hook's tool name and input digest match.
+fn gate_outcome(tool: &str, input_digest: &str) -> String {
+    json!({"match": {"tool": tool, "input_digest": input_digest},
+        "status": "succeeded", "started_at": "2026-12-14T01:00:00.000Z",
+        "finished_at": "2026-12-14T01:00:00.000Z", "output_bytes": 12,
+        "output_digest": "c".repeat(64), "error": null, "evidence": []})
+    .to_string()
+}
+
+/// T03 §4.8: an outcome by `match` is the oldest allowed call with that
+/// tool and input digest that has no outcome yet (the order of the hooks);
+/// once none is left it is 404, nothing is recorded, and `call.outcome`
+/// is audited with `matched: false` and no call. A body with both `call`
+/// and `match`, or neither, is 400.
+#[tokio::test]
+async fn outcomes_by_match_take_the_oldest_unreported_call() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    isolated(&kernel);
+    let router = kernel.control_router();
+    let (_, session) = open(&f, &router, "lisa:conv_m").await;
+    let id = session["id"].as_str().unwrap().to_owned();
+    let authorize = format!("/v2/sessions/{id}/authorize");
+    let outcomes = format!("/v2/sessions/{id}/outcomes");
+    let (first, second) = (new_call(), new_call());
+    for c in [&first, &second] {
+        let (_, allowed) = call(&router, harness(&f), "POST", &authorize, &read(c)).await;
+        assert_eq!(allowed["effect"], "allow", "{allowed}");
+    }
+    // Another tool with the same digest is never matched for `think`.
+    let (_, other) = call(
+        &router,
+        harness(&f),
+        "POST",
+        &authorize,
+        &read(&new_call()).replace("\"think\"", "\"recall\""),
+    )
+    .await;
+    assert_eq!(other["effect"], "allow", "{other}");
+    let digest = "f".repeat(64);
+    for want in [&first, &second] {
+        let (status, ack) = call(
+            &router,
+            harness(&f),
+            "POST",
+            &outcomes,
+            &gate_outcome("think", &digest),
+        )
+        .await;
+        assert_eq!(status, 200, "{ack}");
+        assert_eq!(ack["call"], json!(want), "oldest first: {ack}");
+        assert_eq!(ack["recorded"], true);
+    }
+    let (status, none) = call(
+        &router,
+        harness(&f),
+        "POST",
+        &outcomes,
+        &gate_outcome("think", &digest),
+    )
+    .await;
+    assert_eq!(status, 404, "{none}");
+    assert_eq!(
+        (none["error"].clone(), none["details"]["reason"].clone()),
+        (json!("not_found"), json!("no_match")),
+        "{none}"
+    );
+    let (_, audit) = call(
+        &router,
+        operator(&f),
+        "GET",
+        &format!("/v2/audit?kind=call.outcome&session={id}"),
+        "",
+    )
+    .await;
+    let records = audit["records"].as_array().unwrap();
+    let unmatched: Vec<&Value> = records
+        .iter()
+        .filter(|r| r["data"]["matched"] == json!(false))
+        .collect();
+    assert_eq!(unmatched.len(), 1, "{audit}");
+    assert_eq!(unmatched[0]["call"], Value::Null);
+    assert_eq!(unmatched[0]["data"]["tool"], "think");
+    assert_eq!(unmatched[0]["data"]["input_digest"], json!(digest));
+    assert_eq!(
+        records.iter().filter(|r| !r["call"].is_null()).count(),
+        2,
+        "the two matched outcomes are audited with their calls: {audit}"
+    );
+    // Nothing recorded for the miss: the session holds two outcomes.
+    let (_, got) = call(
+        &router,
+        harness(&f),
+        "GET",
+        &format!("/v2/sessions/{id}"),
+        "",
+    )
+    .await;
+    let reported = got["session"]["recent_calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| !c["outcome"].is_null())
+        .count();
+    assert_eq!(reported, 2, "{got}");
+
+    let both = json!({"call": first, "match": {"tool": "think", "input_digest": digest},
+        "status": "succeeded"});
+    let neither = json!({"status": "succeeded"});
+    let bad_digest = gate_outcome("think", "F");
+    for body in [both.to_string(), neither.to_string(), bad_digest] {
+        let (status, refused) = call(&router, harness(&f), "POST", &outcomes, &body).await;
+        assert_eq!(status, 400, "{body}: {refused}");
+    }
+    kernel.stop("test").await;
+}
+
+/// `run_tests`'s execute with `args` in `cwd`, decided until allowed: the
+/// posture asks about an execute, and the operator approves it.
+async fn allowed_exec(
+    f: &Fixture,
+    router: &axum::Router,
+    id: &str,
+    c: &str,
+    args: &[&str],
+    cwd: &str,
+) -> Value {
+    let mut body: Value = serde_json::from_str(&run_tests(c)).unwrap();
+    body["actions"][0]["args"] = json!(args);
+    body["actions"][0]["cwd"] = json!(cwd);
+    let authorize = format!("/v2/sessions/{id}/authorize");
+    let (_, mut decided) = call(router, harness(f), "POST", &authorize, &body.to_string()).await;
+    if decided["effect"] == "ask" {
+        decide(f, router, decided["approval"].as_str().unwrap(), "approve").await;
+        decided = call(router, harness(f), "POST", &authorize, &body.to_string())
+            .await
+            .1;
+    }
+    assert_eq!(decided["effect"], "allow", "{decided}");
+    body["actions"][0].clone()
+}
+
+/// `andromeda lisa-shim`'s claim (`bwrap` path) and the MCP server's.
+fn shim_claim(argv: &[&str], cwd: &str, hint: Option<&str>, session: Option<&str>) -> String {
+    let mut body = json!({"match": {"exec": {"argv": argv, "cwd": cwd}}});
+    if let Some(hint) = hint {
+        body["lisa_session_hint"] = json!(hint);
+    }
+    if let Some(session) = session {
+        body["session"] = json!(session);
+    }
+    body.to_string()
+}
+
+fn mcp_claim(tool: &str, input_digest: &str, session: Option<&str>) -> String {
+    let mut body = json!({"match": {"tool": format!("mcp__andromeda__{tool}"),
+        "input_digest": input_digest}});
+    if let Some(session) = session {
+        body["session"] = json!(session);
+    }
+    body.to_string()
+}
+
+/// A self-allowed call of an MCP tool (`mcp__andromeda__<tool>`).
+fn mcp_call(c: &str, tool: &str, input_digest: &str) -> String {
+    json!({"call": c, "tool": format!("mcp__andromeda__{tool}"), "summary": "query",
+        "input_digest": input_digest, "actions": [{"kind": "reason"}]})
+    .to_string()
+}
+
+/// `POST /v2/sessions/claim` as LISA.
+async fn claim(f: &Fixture, router: &axum::Router, body: String) -> (u16, Value) {
+    call(router, harness(f), "POST", "/v2/sessions/claim", &body).await
+}
+
+/// T03 §4.8 `claim`, as the shim sends it: its argv and cwd take the
+/// allowed execute (with its `action` and `client_ref`), once; the same
+/// argv in another directory names the session with `call: null` and takes
+/// nothing; `session` and `lisa_session_hint` filter; once the session is
+/// closed, neither form answers.
+#[tokio::test]
+async fn the_shims_claim_takes_the_allowed_execute_once() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    kernel.origin_check = |_, _, _| None;
+    isolated(&kernel);
+    sandboxed(&kernel);
+    let router = kernel.control_router();
+    let (_, session) = open(&f, &router, "lisa:conv_c").await;
+    let id = session["id"].as_str().unwrap().to_owned();
+    let claim = |body: String| claim(&f, &router, body);
+    let exec_call = new_call();
+    let action = allowed_exec(&f, &router, &id, &exec_call, &["test"], "/workspace").await;
+
+    // Another directory: the session, no call, nothing taken.
+    let (status, elsewhere) = claim(shim_claim(
+        &["cargo", "test"],
+        "/workspace/app",
+        None,
+        Some(&id),
+    ))
+    .await;
+    assert_eq!(status, 200, "{elsewhere}");
+    assert_eq!(
+        (elsewhere["session"].clone(), elsewhere["call"].clone()),
+        (json!(id), Value::Null),
+        "{elsewhere}"
+    );
+    assert_eq!(elsewhere["client_ref"], "lisa:conv_c");
+    // Filtered out: another session, another conversation's hint.
+    let stranger = andromeda_core::SessionId::new().to_string();
+    let (status, _) = claim(shim_claim(
+        &["cargo", "test"],
+        "/workspace",
+        None,
+        Some(&stranger),
+    ))
+    .await;
+    assert_eq!(status, 404, "only the named session");
+    let (status, _) = claim(shim_claim(
+        &["cargo", "test"],
+        "/workspace",
+        Some("conv_x"),
+        None,
+    ))
+    .await;
+    assert_eq!(status, 404, "only lisa:<hint>");
+    // The hint of its own conversation takes it, with the stored action.
+    let (status, claimed) = claim(shim_claim(
+        &["cargo", "test"],
+        "/workspace",
+        Some("conv_c"),
+        None,
+    ))
+    .await;
+    assert_eq!(status, 200, "{claimed}");
+    assert_eq!(claimed["call"], json!(exec_call), "{claimed}");
+    assert_eq!(claimed["session"], json!(id));
+    assert_eq!(claimed["client_ref"], "lisa:conv_c");
+    assert_eq!(
+        claimed["action"], action,
+        "the allowed action, byte for byte"
+    );
+    let (status, again) = claim(shim_claim(
+        &["cargo", "test"],
+        "/workspace",
+        Some("conv_c"),
+        None,
+    ))
+    .await;
+    assert_eq!(status, 404, "single use: {again}");
+    assert_eq!(
+        again["error"], "not_found",
+        "the MCP server retries on this code"
+    );
+
+    // Closing the session ends its claims: not even another directory's
+    // answer names it then.
+    let pending = new_call();
+    allowed_exec(&f, &router, &id, &pending, &["build"], "/workspace").await;
+    let (status, _) = call(
+        &router,
+        harness(&f),
+        "POST",
+        &format!("/v2/sessions/{id}/close"),
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    // Also by its session (the hint looks among open sessions only), and
+    // another directory first: the exact one would take the call.
+    for cwd in ["/workspace/app", "/workspace"] {
+        for (hint, only) in [(Some("conv_c"), None), (None, Some(id.as_str()))] {
+            let (status, gone) = claim(shim_claim(&["cargo", "build"], cwd, hint, only)).await;
+            assert_eq!(status, 404, "{cwd} {hint:?} {only:?}: {gone}");
+        }
+    }
+    kernel.stop("test").await;
+}
+
+/// T03 §4.8 `claim`, as the MCP server sends it: its tool and the hook's
+/// input digest take its call, once; `session` filters; a call reported
+/// since it was allowed is not claimable; a closed session's calls are
+/// gone; a body with both forms, neither, an unknown field, a bad digest
+/// or an empty argv is 400.
+#[tokio::test]
+async fn the_mcp_servers_claim_takes_its_call_once() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    isolated(&kernel);
+    let router = kernel.control_router();
+    let (_, session) = open(&f, &router, "lisa:conv_q").await;
+    let id = session["id"].as_str().unwrap().to_owned();
+    let claim = |body: String| claim(&f, &router, body);
+    let stranger = andromeda_core::SessionId::new().to_string();
+    let digest = "d".repeat(64);
+    let mcp = new_call();
+    let (_, allowed) = call(
+        &router,
+        harness(&f),
+        "POST",
+        &format!("/v2/sessions/{id}/authorize"),
+        &mcp_call(&mcp, "andromeda_query", &digest),
+    )
+    .await;
+    assert_eq!(allowed["effect"], "allow", "{allowed}");
+    let (status, _) = claim(mcp_claim("andromeda_query", &digest, Some(&stranger))).await;
+    assert_eq!(status, 404, "only the named session");
+    let (status, _) = claim(mcp_claim("andromeda_exec", &digest, Some(&id))).await;
+    assert_eq!(status, 404, "another tool");
+    let (status, claimed) = claim(mcp_claim("andromeda_query", &digest, Some(&id))).await;
+    assert_eq!(status, 200, "{claimed}");
+    assert_eq!(
+        (
+            claimed["session"].clone(),
+            claimed["call"].clone(),
+            claimed["action"].clone()
+        ),
+        (json!(id), json!(mcp), Value::Null),
+        "{claimed}"
+    );
+    let (status, _) = claim(mcp_claim("andromeda_query", &digest, Some(&id))).await;
+    assert_eq!(status, 404, "single use");
+
+    // A call already reported is not claimable.
+    let reported = new_call();
+    let (_, allowed) = call(
+        &router,
+        harness(&f),
+        "POST",
+        &format!("/v2/sessions/{id}/authorize"),
+        &mcp_call(&reported, "andromeda_query", &digest),
+    )
+    .await;
+    assert_eq!(allowed["effect"], "allow");
+    let (status, _) = call(
+        &router,
+        harness(&f),
+        "POST",
+        &format!("/v2/sessions/{id}/outcomes"),
+        &json!({"call": reported, "status": "succeeded"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = claim(mcp_claim("andromeda_query", &digest, None)).await;
+    assert_eq!(status, 404, "reported since it was allowed");
+
+    // Closing the session ends its claims.
+    let pending = new_call();
+    let (_, allowed) = call(
+        &router,
+        harness(&f),
+        "POST",
+        &format!("/v2/sessions/{id}/authorize"),
+        &mcp_call(&pending, "andromeda_query", &digest),
+    )
+    .await;
+    assert_eq!(allowed["effect"], "allow");
+    let (status, _) = call(
+        &router,
+        harness(&f),
+        "POST",
+        &format!("/v2/sessions/{id}/close"),
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = claim(mcp_claim("andromeda_query", &digest, None)).await;
+    assert_eq!(status, 404, "a closed session's calls are not claimable");
+
+    // Bodies: both forms, neither, an unknown field, a bad digest.
+    for body in [
+        json!({"match": {"tool": "t", "input_digest": digest, "exec": {"argv": ["a"], "cwd": "/"}}}),
+        json!({"match": {}}),
+        json!({"match": {"tool": "t", "input_digest": digest}, "extra": 1}),
+        json!({"match": {"exec": {"argv": ["a"], "cwd": "/", "env": {}}}}),
+        json!({"match": {"tool": "t", "input_digest": "F"}}),
+        json!({"match": {"exec": {"argv": [], "cwd": "/"}}}),
+    ] {
+        let (status, refused) = claim(body.to_string()).await;
+        assert_eq!(status, 400, "{body}: {refused}");
+    }
+    kernel.stop("test").await;
+}
+
+/// The claim table holds at most `CLAIMABLE_CALLS` calls: past it the
+/// oldest is forgotten and cannot be claimed; the others still can.
+#[tokio::test]
+async fn the_claim_table_is_bounded() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    isolated(&kernel);
+    let router = kernel.control_router();
+    let (_, session) = open(&f, &router, "lisa:conv_b").await;
+    let id = session["id"].as_str().unwrap().to_owned();
+    let cap = andromeda_runtime::sessions::CLAIMABLE_CALLS;
+    let digest = |i: usize| format!("{i:064x}");
+    for i in 0..=cap {
+        let (_, allowed) = call(
+            &router,
+            harness(&f),
+            "POST",
+            &format!("/v2/sessions/{id}/authorize"),
+            &mcp_call(&new_call(), "andromeda_query", &digest(i)),
+        )
+        .await;
+        assert_eq!(allowed["effect"], "allow", "{i}: {allowed}");
+    }
+    for (i, want) in [(0, 404), (1, 200), (cap, 200)] {
+        let (status, answer) = call(
+            &router,
+            harness(&f),
+            "POST",
+            "/v2/sessions/claim",
+            &mcp_claim("andromeda_query", &digest(i), Some(&id)),
+        )
+        .await;
+        assert_eq!(status, want, "call {i}: {answer}");
+    }
+    kernel.stop("test").await;
+}
+
+/// T03 §10 item 4: `GET /v2/sessions` lists the open sessions, oldest
+/// first, each as `{id, origin, created_at, mode, tainted, parent,
+/// generation, expires_at}`, to the operator and the host; a closed
+/// session is not listed; a query is 400.
+#[tokio::test]
+async fn the_list_shows_the_open_sessions() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let (_, plain) = open(&f, &router, "lisa:conv_l1").await;
+    let (_, tainted) = open(&f, &router, "lisa:conv_l2").await;
+    let (_, gone) = open(&f, &router, "lisa:conv_l3").await;
+    let taint = json!({"sources": [{"kind": "web", "reference": "https://example.com/a"}]});
+    let (status, _) = call(
+        &router,
+        harness(&f),
+        "POST",
+        &format!("/v2/sessions/{}/taint", tainted["id"].as_str().unwrap()),
+        &taint.to_string(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = call(
+        &router,
+        harness(&f),
+        "POST",
+        &format!("/v2/sessions/{}/close", gone["id"].as_str().unwrap()),
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let theirs = kernels_session(&kernel).await;
+    let host = kernel.router_on(andromeda_daemon::peer::ListenerKind::Host);
+    let (status, listed) = call(&router, operator(&f), "GET", "/v2/sessions", "").await;
+    assert_eq!(status, 200, "{listed}");
+    let (status, by_host) = call(&host, 0, "GET", "/v2/sessions", "").await;
+    assert_eq!(status, 200, "{by_host}");
+    assert_eq!(by_host, listed, "the host sees the same list");
+    let sessions = listed["sessions"].as_array().unwrap();
+    let ids: Vec<&str> = sessions.iter().map(|s| s["id"].as_str().unwrap()).collect();
+    assert!(
+        !ids.contains(&gone["id"].as_str().unwrap()),
+        "closed: {listed}"
+    );
+    for want in [&plain["id"], &tainted["id"]] {
+        assert!(ids.contains(&want.as_str().unwrap()), "{listed}");
+    }
+    assert!(ids.contains(&theirs.as_str()), "every creator's: {listed}");
+    let created: Vec<&str> = sessions
+        .iter()
+        .map(|s| s["created_at"].as_str().unwrap())
+        .collect();
+    assert!(
+        created.windows(2).all(|w| w[0] <= w[1]),
+        "oldest first: {listed}"
+    );
+    for entry in sessions {
+        let mut keys: Vec<&str> = entry
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "created_at",
+                "expires_at",
+                "generation",
+                "id",
+                "mode",
+                "origin",
+                "parent",
+                "tainted"
+            ],
+            "{entry}"
+        );
+        assert!(entry["generation"].is_u64(), "{entry}");
+        let want = entry["id"] == tainted["id"];
+        assert_eq!(entry["tainted"], json!(want), "{entry}");
+    }
+    let lisa = sessions.iter().find(|s| s["id"] == plain["id"]).unwrap();
+    assert_eq!(lisa["origin"], json!({"origin": "interactive"}));
+    assert_eq!(lisa["parent"], Value::Null);
+    assert_eq!(lisa["mode"], plain["mode"]);
+    assert_eq!(lisa["expires_at"], plain["expires_at"]);
+    let (status, _) = call(&router, operator(&f), "GET", "/v2/sessions?state=all", "").await;
+    assert_eq!(status, 400, "no query");
     kernel.stop("test").await;
 }

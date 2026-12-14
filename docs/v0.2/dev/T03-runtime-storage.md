@@ -351,7 +351,7 @@ pub struct SessionState {
 | `session.resigned` | `reason`、`old_envelope`、`new_envelope`、`grants`（条数）；另加重签时的 `generation` 与 `posture_digest` |
 | `session.index_rebuilt` | `session`、`count`（启动以来该会话第几次）、`reason`（`sidecar_mismatch`）、`blocks`（重写的附属块数）；`summary` 为 `index sidecar mismatch #<count>: rebuilt from the verified log`（§4.4.6） |
 | `call.authorized` | `effect`、`risk`、`reason_codes[]`、`tool`、`action_kinds[]`、`envelope`、`input_digest`、`approval`、`durability` |
-| `call.outcome` | `status`、`authorized`、`duration_ms`、`exit_code`、`evidence_count`、`output_bytes` |
+| `call.outcome` | `status`、`authorized`、`duration_ms`、`exit_code`、`evidence_count`、`output_bytes`；以 `match` 上报却没有匹配到调用的（§4.8 outcomes）没有 `call`、不落会话日志，`data` 为 `status`、`matched: false`、`tool`（≤ 256 字符，已去掉密钥值）、`input_digest`、`exit_code`、`evidence`（条数），同步写入 |
 | `volume.migrated` | 见 §4.2 |
 | `audit.pruned`、`audit.exported`（待注册，§10） | `through_seq`、`last_hash`、`segments[]`、`bytes`；导出为 `format`、`filters`、`by` |
 
@@ -862,6 +862,7 @@ pub enum SessionError {
 | `BadRequest`、反序列化失败、未知字段、非法 ID | 400 | `bad_request` |
 | `Forbidden`（主体对、但资源不属于它） | 403 | `forbidden` |
 | `NotFound`、`CallNotFound`、`ParentUnavailable` | 404 | `not_found`，`details.reason` 为 `session`、`call`、`parent_unavailable` |
+| `NoMatch`（以 `match` 上报的结果、或认领，没有匹配的调用，§4.8） | 404 | `not_found`，`details.reason = "no_match"`（MCP 服务器按 `not_found` 重试一次认领，垫片按 404 走自授权） |
 | `CallConflict`、`OutcomeConflict` | 409 | `already_exists`，`details.reason` 为 `call_conflict`、`outcome_conflict` |
 | `ClientRefInUse`（同一 `client_ref` 的打开会话 `origin` 或模式不同） | 409 | `already_exists`（`details.reason = "client_ref_in_use"`） |
 | `Approval`（确认代理拒收请求） | 503 | `storage_unavailable`，`details.reason = "approval_broker"`（确认事项写不进去时调用不能放行，按存储不可用处理） |
@@ -873,10 +874,10 @@ pub enum SessionError {
 | `Issue`（签发器内部错误） | 500 | `internal_error`，文案固定，不带签发器的原文 |
 
 **现状（T03-10 第一部分）**：[`sessions/wire.rs`](../../../crates/andromeda-runtime/src/sessions/wire.rs) 给出六个会话端点的请求类型（`CreateBody`、`SessionQuery`、`OutcomeBody`、`TaintBody`、
-`CloseBody`，每一层都拒绝未知字段：v1 `Evidence` 本身收未知字段，所以 `OutcomeBody.evidence` 用本层严格的 `EvidenceBody` 再转成它；污点来源没有 `at` 字段，送来即未知字段）、
+`CloseBody`；发布项 42 第二部分加上 `ClaimBody` 与列表的 `SessionList`，`OutcomeBody` 收 `match`；每一层都拒绝未知字段：v1 `Evidence` 本身收未知字段，所以 `OutcomeBody.evidence` 用本层严格的 `EvidenceBody` 再转成它；污点来源没有 `at` 字段，送来即未知字段）、
 `parse`（请求体解析不了——JSON 不合法、缺字段、任何一层的未知字段、非法 ID——一律 400 `bad_request`）、
 响应类型（`SessionResponse`、`CloseResponse`；`TaintAck`、`OutcomeAck` 与 T01 `Decision` 原样序列化）
-与上表的映射（`WireError::from(&SessionError)`，`body()` 为 00 §4.4 的形状，`details` 为空时省略）。T04 的处理函数只做解析、调用与这两种序列化（发布项 42 第一部分：andromedad 的 `session_routes.rs`，经路由的测试 `tests/session_routes.rs`，T04 §4.3 第 12 步）。
+与上表的映射（`WireError::from(&SessionError)`，`body()` 为 00 §4.4 的形状，`details` 为空时省略）。T04 的处理函数只做解析、调用与这两种序列化（发布项 42：andromedad 的 `session_routes.rs`，经路由的测试 `tests/session_routes.rs`，T04 §4.3 第 12 步）。
 与初稿的差异：`TooManySessions`、`TooDeep` 用 00 §4.4 已登记的 `limit_exceeded`（初稿暂用 `budget_exhausted`，见 §10 第 2 条）；父会话不可用只有一个原因
 `parent_unavailable`，不区分“已关闭”与“不存在”，否则调用方能借此得知别人的会话是否存在。
 **golden** 与检入的文件逐字节比对，每行 `{"shape":…,"body":…}`，`body` 是类型本身的 `serde_json::to_string`（不经 `Value`，所以字段顺序也锁定）；
@@ -989,7 +990,7 @@ pub enum SessionError {
 响应 200，形状同上；`calls` 默认 20、上限 200（与 v0.1 `?events=` 同一思路：超出钳制，`calls_total` 给出真实总数）。`recent_calls` 的元素：
 `{"call":"…","at":"…","tool":"bash","effect":"allow","risk":"l2_strong_isolation","approval":null,"audit_seq":48236,"outcome":"succeeded"}`。
 `closed` 非空时为 `{"reason":"harness","by":"harness","at":"…","message":"…","cascade":[…]}`。按损坏关闭的会话为 `{"session":{"id":"…","state":"corrupt"}}`。
-错误：400（`calls` 不是整数、未知参数）；404。
+错误：400（`calls` 不是整数、未知参数）；403 `forbidden`（harness 读不是它建的会话，如内核建的心跳会话：`may_see`）；404。
 
 #### `POST /v2/sessions/{id}/authorize`（harness）
 
@@ -1024,7 +1025,20 @@ pub enum SessionError {
 `status` 取 T01 v1 的 `OutcomeStatus`；`evidence` 为 v1 `Evidence`，≤ 16 条，`summary` ≤ 200 字符，`attributes` ≤ 16 对、值 ≤ 256 字符；`error` ≤ 2000 字符（落盘截到 512）。
 每个调用至多一条结果：内容相同的重复上报返回同样的响应，不同则 409 `already_exists`。**对未放行的调用上报结果不报错**：照样落盘，`authorized = false`、同步写入，
 `call.outcome` 审计带上该标志——harness 执行了未被放行的调用，这是要留证的安全信号。响应 200：`{"call":"…","recorded":true,"authorized":true,"audit_seq":48239}`。
-错误：400（`finished_at < started_at`、超限）；404（会话或调用不存在）；409。
+
+**按 `match` 上报**（T11 §4.5.4；发布项 42 第二部分，协调方定）：gate 的 `PostToolUse` 钩子拿不到 `PreToolUse` 发的 `call`，所以请求体**恰好带 `call` 与 `match` 之一**，
+`match` 为 `{"tool":"<钩子的工具名>","input_digest":"<64 位小写十六进制>"}`（两者都带或都不带为 400，`input_digest` 不合法为 400）：
+
+```json
+{"match":{"tool":"bash","input_digest":"e3b0c442…"},"status":"succeeded","started_at":"…","finished_at":"…",
+ "output_bytes":12,"output_digest":"9f86…","error":null,"evidence":[]}
+```
+
+匹配到的是该会话里工具名与 `input_digest` 都相同、**已放行、还没有结果的调用中最早的一个**（按放行的先后，即钩子的先后，先进先出），之后与按 `call` 上报相同；
+响应里的 `call` 是匹配到的调用。只在内存里的调用中找（最近 32 个调用加钉住的，§4.7.2；授权时把 `input_digest` 记在每个调用的内存状态里），不读日志：
+钩子在工具结束后立即上报，离开窗口的调用实际不会还等着结果。**没有匹配**：404 `not_found`（`details.reason = "no_match"`），会话里什么都不记，
+另写一条没有 `call` 的 `call.outcome` 审计、带 `matched: false`（§4.4.1，同步）。本版之前写的检查点里的调用没有记 `input_digest`，从检查点恢复的这些调用匹配不到。
+错误：400（`finished_at < started_at`、超限、`call` 与 `match` 不是恰好一个）；404（会话或调用不存在、会话不属于调用方，或 `match` 没有匹配）；409。
 
 #### `POST /v2/sessions/{id}/taint`（harness）
 
@@ -1034,14 +1048,56 @@ pub enum SessionError {
 
 1–16 条；`reference` ≤ 256 字符；`at` 由内核填写，不收调用方的时间。`(kind, reference)` 已存在的不重复追加；超过 64 条后只增加 `dropped`。
 **向上传播**：若本会话是子代理，同样的来源同步追加到每个仍打开的祖先会话（记录带 `via_child`），因为子代理的输出会回流进父会话的上下文。
-对已关闭的会话也接受并落盘。响应 200：`{"session":"…","tainted":true,"sources":3,"dropped":0,"propagated_to":["0b6c…"],"audit_seq":48251}`。错误：400；404。
+对已关闭的会话也接受并落盘。响应 200：`{"session":"…","tainted":true,"sources":3,"dropped":0,"propagated_to":["0b6c…"],"audit_seq":48251}`。
+错误：400；403 `forbidden`（harness 对不是它建的会话写污点：`may_see`）；404。
 
 #### `POST /v2/sessions/{id}/close`（harness 仅自己的；operator 全部）
 
 请求体 `{"message":"用户结束对话"}`，`message` 可省略、≤ 200 字符。级联关闭全部仍打开的子孙会话（子代理不得晚于父会话，T02 §4.5），
 每个关闭的子代理按实际用量结算它从父方拿到的划拨（§4.5）。
 幂等：已关闭的会话返回原关闭信息。响应 200：
-`{"session":"…","state":"closed","closed_at":"…","closed_by":"harness","reason":"harness","cascade":["9d21…"],"audit_seq":48260}`（重复关闭时 `audit_seq` 为 `null`）。错误：404。
+`{"session":"…","state":"closed","closed_at":"…","closed_by":"harness","reason":"harness","cascade":["9d21…"],"audit_seq":48260}`（重复关闭时 `audit_seq` 为 `null`）。
+错误：403 `forbidden`（harness 关闭不是它建的会话：`may_see`）；404。
+
+`GET`、`taint`、`close` 对别的主体建的会话答 403，`authorize` 与 `outcomes` 答 404（“会话不存在或不属于调用方”）：前三者先按 `may_see` 判可见性，后两者只认 harness 建的会话。
+测试 `sessions_another_principal_created_are_not_the_harnesss`（经路由，内核建的心跳会话）。
+
+#### `POST /v2/sessions/claim`（harness）
+
+T11 §4.5.4 与 §12 第 18 条的语义（发布项 42 第二部分，协调方定）。被钩住的工具（垫片的 `bwrap` 路径、MCP 服务器）认领 gate 的 `PreToolUse` 刚放行的那次调用，不再自授权一次。请求体二选一：
+
+```json
+{"match":{"exec":{"argv":["cargo","test"],"cwd":"/workspace/app"}},"lisa_session_hint":"sess_8f2a","session":"7c3e…"}
+{"match":{"tool":"mcp__andromeda__andromeda_exec","input_digest":"e3b0c442…"},"session":"7c3e…"}
+```
+
+`lisa_session_hint` 与 `session` 都可省略；`match` 恰好是两种形态之一（混用、都没有、`argv` 为空、`input_digest` 不合法、任何一层的未知字段都是 400）。
+可认领的是**最近 120 秒内放行、没被认领过、执行器没启动过、也没有结果的调用**：
+
+- 内核在每次放行时把调用登记进内存里的认领表（只存会话、调用、时间与匹配用的摘要：工具名与 `input_digest`，`Execute` 动作的 argv 即 `program` 加 `args`，与 `cwd`，`cwd` 按路径组成部分比较）；
+  表有上限（`CLAIMABLE_CALLS = 256`，跨会话，满了先丢最早的）、按时间淘汰（`CLAIM_WINDOW_SECONDS = 120`，到 120 秒即不可认领），会话关闭（任何原因）时它的调用全部移出；重启后表是空的，垫片与 MCP 服务器照常自授权。
+- `session` 只认领该会话里的调用；`lisa_session_hint` 是硬过滤条件，只认领 `client_ref` 等于 `lisa:<hint>` 的会话里的调用。
+- 匹配到的调用中取最早放行的一个，**单次有效**：先移出表，再在会话锁内核对它仍可认领（会话打开、已放行、`exec` 形态时带 `Execute`、未启动、无结果），不可认领就丢掉、试下一个。
+- `exec` 形态：argv 相同而 `cwd` 不同（且没有 `cwd` 也相同的）时返回该会话、`call: null`，什么都不认领（垫片据此在该会话里以 `[unclaimed cwd]` 自授权）。
+
+响应 200：`{"session":"7c3e…","call":"7979a783-…","client_ref":"lisa:sess_8f2a","action":{ "…放行的 Execute 动作全文…":"" }}`。`client_ref` 总在（会话没有时为 `null`）；
+`action` 是执行器要运行的那个已放行的 `Execute`（逐字节，垫片原样回传给 `/v2/exec`），调用没有 `Execute` 时为 `null`；`call: null` 的应答 `action` 也是 `null`。
+错误：400；403（非 harness，端点表）；404 `not_found`（`details.reason = "no_match"`：没有可认领的调用）。
+测试：`the_shims_claim_takes_the_allowed_execute_once`（垫片的请求体、`action` 与 `client_ref`、另一目录、单次有效、两种过滤）、
+`the_mcp_servers_claim_takes_its_call_once`（MCP 服务器的请求体、单次有效、`session` 过滤、已上报的不可认领、关闭后清空、坏请求体）、
+`the_claim_table_is_bounded`（经路由放行 257 次，最早的一个认领不到）、运行时的 `a_claim_takes_only_calls_allowed_within_its_window`（119 秒可认领、120 秒不可；执行器启动过的跳过；非 harness 403），
+以及 `sessions::claims` 的单元测试（上限、窗口、另一目录与单次有效、关闭与过滤）。均做过变异检验。
+
+#### `GET /v2/sessions`（operator、host）
+
+打开的会话（已关闭的不列），按创建时间先后，不分页（打开的会话至多 `limits.max_sessions = 64` 个）；viewer 403（端点表）。响应 200：
+
+```json
+{"sessions":[{"id":"7c3e…","origin":{"origin":"interactive"},"created_at":"…","mode":"auto","tainted":false,"parent":null,"generation":17,"expires_at":"…"}]}
+```
+
+`origin` 为 T01 `SessionOrigin`（形状同 `GET /v2/sessions/{id}`），`tainted` 为污点非空（有来源或 `dropped > 0`），`generation` 是信封的代际。没有查询参数（带了为 400）。
+测试 `the_list_shows_the_open_sessions`（operator 与 host 得到同一列表；关闭的不在；内核建的也在；八个键；先后顺序）。见 §10 第 4 条。
 
 #### `GET /v2/audit`（operator、host、harness 仅自己的会话、viewer 脱敏）
 
@@ -1684,7 +1740,7 @@ M0 上 64 个会话都到 `uses = 20000` 的上限（默认分配器）：连同
 | 1 | 00 §7 | 登记事件 `session.resigned`、`audit.pruned`、`audit.exported`（模块 T03） | 代码按这三个名字写，登记前注册表测试会失败，作为 M1 的阻塞项 |
 | 2 | 00 §4.4 | 新增 429 `limit_exceeded`（硬上限：打开会话数、子代理深度、待确认事项数、T08 的待定变更数）；503 `storage_unavailable` 已登记 | **已登记（00 §4.4）**：打开会话数与子代理深度为 429 `limit_exceeded`（`details.dimension` 为 `sessions`（带 `limit`）或 `subagent_depth`，§4.7.3）；写者失败、背压与停止用 503 `storage_unavailable` |
 | 3 | 00 §3.3 | `usage/` 标为“T03 存储，T05 语义”；登记 `kernel/migrations/`、`sessions/open/` 与 `sessions/closed/`、`audit/anchors.jsonl`、`audit/quarantine/`；`VERSION` 标 T03 | 按本文 §4.2 |
-| 4 | 00 §4.3 | `GET /v2/audit` 注明支持 `wait_seconds`（与 T10 §10 第 1 条相同）；T10 提出的 `GET /v2/sessions` 列表端点若登记，响应元素用本文 `SessionView` 去掉 `envelope` 与 `recent_calls` | 已实现 `wait_seconds`；不提供列表端点 |
+| 4 | 00 §4.3 | `GET /v2/audit` 注明支持 `wait_seconds`（与 T10 §10 第 1 条相同）；T10 提出的 `GET /v2/sessions` 列表端点~~若登记，响应元素用本文 `SessionView` 去掉 `envelope` 与 `recent_calls`~~ | 已实现 `wait_seconds`；列表端点已登记（00 §4.3，operator、host），发布项 42 第二部分起提供（协调方定）：只列打开的会话，元素为 `{id, origin, created_at, mode, tainted, parent, generation, expires_at}`，不分页（§4.8） |
 | 5 | T02 §4.8 | 新增原因码 `session_closed`（Deny）与 `too_many_pending`（Deny，T04 §4.8 已在用） | 分别暂用 `envelope_expired`、直接透传 `too_many_pending` |
 | 6 | T04 §4.8 | `ApprovalBroker` 增加 `view(id)`（返回 T02 `ApprovalFacts`、批准范围、`offered_grants`、是否已用）与 `consume(id)`；批准后的授权按 T02 §4.12 处理：“仅此一次”不生成授权，靠摘要重算放行，“本会话”由 T03 签入信封——T04 §4.8 “生成 `budget.uses = 1` 的授权”与 T02 的模型不一致 | 本文按 T02 实现，经 `ApprovalPort` 调用 |
 | 7 | T04 §4.2 | 部署配置增加本文 §5 的 `[storage]`、`[sessions]`、`[audit]`、`[usage]` 段 | 按 §5 的默认值 |

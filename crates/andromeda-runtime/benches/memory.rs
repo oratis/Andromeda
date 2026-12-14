@@ -186,8 +186,9 @@ async fn older_at_bound(kernel: &Kernel, sessions: &[SessionId], stages: &mut St
             again, decided,
             "a call long out of the window is found with its decision"
         );
+        let call = CallId::new();
         let stranger = OutcomeReport {
-            call: CallId::new(),
+            call: andromeda_runtime::sessions::OutcomeCall::Id(call),
             status: OutcomeStatus::Succeeded,
             started_at: Some(Utc::now()),
             finished_at: Some(Utc::now()),
@@ -198,7 +199,6 @@ async fn older_at_bound(kernel: &Kernel, sessions: &[SessionId], stages: &mut St
             evidence: vec![],
             error: None,
         };
-        let call = stranger.call;
         let start = Instant::now();
         let answer = kernel
             .svc

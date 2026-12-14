@@ -4,6 +4,7 @@
 //! them.
 
 pub mod callindex;
+pub mod claims;
 pub mod ports;
 pub mod record;
 mod service;
@@ -11,6 +12,7 @@ pub mod state;
 pub mod store;
 pub mod wire;
 
+pub use claims::{CLAIM_WINDOW_SECONDS, CLAIMABLE_CALLS, ClaimMatch, ClaimRequest, Claimed};
 pub use ports::{
     ApprovalPort, ApprovalRequest, CallDetails, ContextSnapshot, EnvelopeIssuer, GrantLending,
     IssueError, IssueRequest, Issued, KernelContext, NoSecrets, ParentUsage, PortFuture, Ports,
@@ -23,9 +25,9 @@ pub use record::{
 pub use service::{
     AuthorizedCall, COLD_READS, ChangeJudgement, CloseAck, CreateSession, Created,
     EXEC_OUTCOME_GRACE_SECONDS, ExecLookup, FullView, GRANTS_CHANGED, MaintainFailure,
-    MaintainReport, ModelCallGrant, OutcomeAck, OutcomeReport, RecentCallView, SessionConfig,
-    SessionError, SessionService, SessionView, StoreError, TaintAck, TaintInput, TaintView,
-    request_digest,
+    MaintainReport, ModelCallGrant, OutcomeAck, OutcomeCall, OutcomeReport, RecentCallView,
+    SessionConfig, SessionError, SessionService, SessionView, StoreError, TaintAck, TaintInput,
+    TaintView, request_digest,
 };
 pub use state::{
     CallEntry, CallTrail, ClosedInfo, OLDER_CAPACITY, PINNED_CALLS, Pin, RECENT_CALLS, RecentCalls,

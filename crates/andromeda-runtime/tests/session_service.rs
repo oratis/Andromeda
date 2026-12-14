@@ -1238,7 +1238,7 @@ async fn records_carry_their_audit_sequence_and_survive_a_restart() {
 
 use andromeda_core::{CallId, CallRequest, Effect, OutcomeStatus};
 use andromeda_runtime::SettledBy;
-use andromeda_runtime::sessions::{ExecLookup, ModelCallGrant, OutcomeReport};
+use andromeda_runtime::sessions::{ExecLookup, ModelCallGrant, OutcomeCall, OutcomeReport};
 
 fn request(call: CallId, actions: serde_json::Value) -> CallRequest {
     serde_json::from_value(
@@ -1264,7 +1264,7 @@ fn codes(d: &andromeda_core::Decision) -> Vec<String> {
 
 fn report(call: CallId, status: OutcomeStatus) -> OutcomeReport {
     OutcomeReport {
-        call,
+        call: OutcomeCall::Id(call),
         status,
         started_at: Some(now()),
         finished_at: Some(now()),
@@ -1275,6 +1275,71 @@ fn report(call: CallId, status: OutcomeStatus) -> OutcomeReport {
         evidence: vec![],
         error: None,
     }
+}
+
+/// T03 §4.8 `claim` (T11 §4.5.4): a call allowed at `t` is claimable
+/// until `t + 120 s` (not at it), with its allowed action; a call the
+/// executor already started is not; only the harness claims.
+#[tokio::test]
+async fn a_claim_takes_only_calls_allowed_within_its_window() {
+    use andromeda_runtime::sessions::{CLAIM_WINDOW_SECONDS, ClaimMatch, ClaimRequest};
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let shim = || ClaimRequest {
+        matched: ClaimMatch::Exec {
+            argv: vec!["cargo".into(), "test".into()],
+            cwd: "/workspace".into(),
+        },
+        session: Some(id),
+        lisa_session_hint: None,
+    };
+    let (started, early, late) = (CallId::new(), CallId::new(), CallId::new());
+    for c in [started, early, late] {
+        let d = k
+            .svc
+            .authorize(
+                Principal::Harness,
+                id,
+                request(c, json!([execute(&["test"], "none")])),
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d.effect, Effect::Allow, "{:?}", d.reasons);
+    }
+    assert!(
+        k.svc
+            .consume_execute(id, started, "exec-1".into(), now())
+            .await
+            .unwrap()
+    );
+    let window = TimeDelta::seconds(CLAIM_WINDOW_SECONDS);
+    let claimed = k
+        .svc
+        .claim(
+            Principal::Harness,
+            shim(),
+            now() + window - TimeDelta::seconds(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claimed.call, Some(early), "the started call is skipped");
+    assert!(
+        matches!(&claimed.action, Some(andromeda_core::Action::Execute { args, .. }) if args == &["test"]),
+        "{claimed:?}"
+    );
+    assert!(matches!(
+        k.svc
+            .claim(Principal::Harness, shim(), now() + window)
+            .await,
+        Err(SessionError::NoMatch)
+    ));
+    assert!(matches!(
+        k.svc.claim(Principal::Operator, shim(), now()).await,
+        Err(SessionError::Forbidden)
+    ));
+    k.stop().await;
 }
 
 /// An allowed call asked again with the same content gets the stored
@@ -3768,7 +3833,8 @@ async fn the_session_endpoints_answer_in_their_golden_shapes() {
     assert_eq!(
         body,
         OutcomeBody {
-            call,
+            call: Some(call),
+            matched: None,
             status: OutcomeStatus::Succeeded,
             started_at: Some(now()),
             finished_at: Some(now() + TimeDelta::seconds(32)),
@@ -3786,7 +3852,7 @@ async fn the_session_endpoints_answer_in_their_golden_shapes() {
     );
     let ack = k
         .svc
-        .record_outcome(Principal::Harness, id, body.into(), now())
+        .record_outcome(Principal::Harness, id, body.try_into().unwrap(), now())
         .await
         .unwrap();
     shapes.push(("POST /v2/sessions/{id}/outcomes 200", names.body(&ack)));
@@ -3989,6 +4055,7 @@ fn session_errors_map_to_their_wire_codes() {
             404,
             "not_found",
         ),
+        ("NoMatch", SessionError::NoMatch, 404, "not_found"),
         (
             "ParentUnavailable",
             SessionError::ParentUnavailable(sid),
