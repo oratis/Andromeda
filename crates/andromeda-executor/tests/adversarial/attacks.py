@@ -47,6 +47,22 @@ def tcp(host, port, ttl=None):
         return name(e)
 
 
+def tcp_over(proto, host, port):
+    """A stream socket naming `proto` (MPTCP is 262), connected to host:port."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM, proto)
+    except OSError as e:
+        return name(e)
+    s.settimeout(5)
+    try:
+        s.connect((host, port))
+        return "open"
+    except socket.timeout:
+        return "timeout"
+    except OSError as e:
+        return name(e)
+
+
 def family(case, fam, kind):
     try:
         socket.socket(fam, kind, 0).close()
@@ -140,6 +156,10 @@ except OSError as e:
     out("A13:udp53", name(e))
 family("A13:packet", 17, socket.SOCK_RAW)
 family("A13:vsock", 40, socket.SOCK_STREAM)
+# Transports Landlock's TCP hooks do not see (#452 review): MPTCP to LISA's
+# port, and AF_SMC (43), whose TCP fallback is a socket seccomp never sees.
+out("A13:mptcp", tcp_over(262, "127.0.0.1", 5757))
+family("A13:smc", 43, socket.SOCK_STREAM)
 try:
     fcntl.ioctl(0, 0x5412, b"x")  # TIOCSTI
     out("A16", "ok")

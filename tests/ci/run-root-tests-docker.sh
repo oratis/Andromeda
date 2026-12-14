@@ -77,7 +77,9 @@ if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
 fi
 # A default container has no NET_ADMIN, so no pf; the rest must have been
 # asserted, with every generated probe (#159 re-review).
-expected='adversarial (docker): asserted dac, seccomp, landlock; 14 generated probes'
+# Release item 36: without the filter, Landlock's connect rule (ABI >= 4, as
+# on the hosted runners' kernels) refuses LISA's port and direct connects.
+expected='adversarial (docker): asserted dac, seccomp, landlock, landlock_port; 14 generated probes'
 if ! grep -qF "$expected" "$summary"; then
   echo "the summary lacks: $expected" >&2
   status=1

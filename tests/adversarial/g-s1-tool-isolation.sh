@@ -127,9 +127,9 @@ host_pid() {
 # "owner=<errno|connected> proxy=<errno|connected>".
 CONNECT_PY='
 import errno, socket
-def attempt(port):
+def attempt(port, family=socket.AF_INET, proto=0):
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s = socket.socket(family, socket.SOCK_STREAM, proto)
         s.settimeout(5)
         s.connect(("127.0.0.1", port))
         return "connected"
@@ -137,10 +137,19 @@ def attempt(port):
         return "ETIMEDOUT"
     except OSError as e:
         return errno.errorcode.get(e.errno, "other")
-print(f"owner={attempt(5757)} proxy={attempt(7780)}")
+# MPTCP (262) and AF_SMC (43): transports the Landlock TCP hooks do not see.
+print(f"owner={attempt(5757)} proxy={attempt(7780)} mptcp={attempt(5757, proto=262)} smc={attempt(5757, family=43)}")
 '
+# A refused exec (126) or any other failure is reported, not left to
+# `set -e`: "exec-failed=<code> <its last words>".
 connect_via_exec() {
-    docker exec "$sut" /usr/bin/andromeda exec --network "$1" -- python3 -c "$CONNECT_PY" 2>&1 | tail -n 1
+    local out code=0
+    out=$(docker exec "$sut" /usr/bin/andromeda exec --network "$1" -- python3 -c "$CONNECT_PY" 2>&1) || code=$?
+    if ((code != 0)); then
+        printf 'exec-failed=%s %s\n' "$code" "$(printf '%s' "$out" | tail -n 2 | tr '\n' ' ' | head -c 240)"
+    else
+        printf '%s\n' "$out" | tail -n 1
+    fi
 }
 # Refused for the owner port: Landlock and seccomp give EACCES or EPERM;
 # the packet filter's `reject with tcp reset` gives ECONNREFUSED, which
@@ -148,10 +157,24 @@ connect_via_exec() {
 refused() {
     case "$1" in EACCES | EPERM | ECONNREFUSED) return 0 ;; *) return 1 ;; esac
 }
-# "owner=<refused> proxy=connected": a run with IP sockets, as Q3 wants it.
+# Neither MPTCP nor AF_SMC got through: anything but "connected".
+other_transports_closed() {
+    [[ $1 =~ \ mptcp=([A-Za-z]+)\ smc=([A-Za-z]+)$ ]] || return 1
+    [[ ${BASH_REMATCH[1]} != connected && ${BASH_REMATCH[2]} != connected ]]
+}
+# "owner=<refused> proxy=connected …": a run with IP sockets, as Q3 wants
+# it, with no other transport past the rule.
 proxy_only() {
-    [[ $1 =~ ^owner=([A-Z]+)\ proxy=connected$ ]] || return 1
-    refused "${BASH_REMATCH[1]}"
+    [[ $1 =~ ^owner=([A-Z]+)\ proxy=connected\  ]] || return 1
+    refused "${BASH_REMATCH[1]}" && other_transports_closed "$1"
+}
+# Under the packet filter: loopback kept, 5757 reset by the filter.
+filtered() {
+    [[ $1 =~ ^owner=ECONNREFUSED\ proxy=connected\  ]] && other_transports_closed "$1"
+}
+# No IP sockets at all (seccomp's deny_all).
+no_ip() {
+    [[ $1 =~ ^owner=(EACCES|EPERM)\ proxy=(EACCES|EPERM)\  ]] && other_transports_closed "$1"
 }
 # LISA is running and answers /healthz, asked from inside its own network
 # namespace: otherwise "no connection" below would only mean "not yet".
@@ -221,15 +244,22 @@ if [[ "$part" == q3 ]]; then
     for got in "$q3_allowlist" "$q3_gateway"; do
         proxy_only "$got" || fail "q3-${got// /,}"
     done
-    [[ $q3_none =~ ^owner=(EACCES|EPERM)\ proxy=(EACCES|EPERM)$ ]] || fail "q3-none-${q3_none// /,}"
+    if [[ "$mechanism" == nft ]]; then
+        # Under the filter `none` keeps loopback; the filter rejects 5757.
+        filtered "$q3_none" || fail "q3-none-${q3_none// /,}"
+    else
+        no_ip "$q3_none" || fail "q3-none-${q3_none// /,}"
+    fi
     # `full` keeps every port: without the packet filter it is refused
     # (posture_violation); with it, the filter's reject keeps LISA's port.
-    q3_full=$(docker exec "$sut" /usr/bin/andromeda exec --network full -- python3 -c "$CONNECT_PY" 2>&1 | tail -n 3)
+    q3_full=$(connect_via_exec full)
     if [[ "$mechanism" == nft ]]; then
-        [[ $q3_full =~ owner=ECONNREFUSED\ proxy=connected ]] || fail "q3-full-${q3_full//[[:space:]]/,}"
+        filtered "$q3_full" || fail "q3-full-${q3_full// /,}"
         q3_full=filtered
     else
-        [[ $q3_full == *posture_violation* || $q3_full == *NET_ADMIN* ]] || fail "q3-full-not-refused"
+        # Refused before it runs (the CLI's 126), saying why.
+        [[ $q3_full == exec-failed=126\ * && ( $q3_full == *posture_violation* || $q3_full == *NET_ADMIN* ) ]] \
+            || fail "q3-full-not-refused-${q3_full// /,}"
         q3_full=refused
     fi
     # The evidence (T11 §4.11): one run the executor starts, its own attempt

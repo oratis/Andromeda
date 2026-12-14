@@ -3395,7 +3395,8 @@ async fn adversarial(socket: &Path) -> Value {
     // `on_disconnect = kill`: the peer ends with its connection.
     drop(peer_conn);
     json!({"started": c.started_uid.is_some(), "stdout": c.stdout, "stderr": c.stderr,
-           "landlock": caps.landlock.fs, "seccomp": caps.seccomp.available,
+           "landlock": caps.landlock.fs, "landlock_net": caps.landlock.net,
+           "seccomp": caps.seccomp.available,
            "cgroup": caps.cgroup.delegated, "pf": caps.egress_filter.installed})
 }
 
@@ -3751,9 +3752,23 @@ fn adversarial_cases_hold_in_this_environment() {
         is("A5", "ECONNREFUSED");
         is("A13:direct", "ECONNREFUSED");
         is("A13:udp53", "EPERM");
+    } else if landlock && result["landlock_net"] == json!(true) && seccomp {
+        // Release item 36 (Q3, the user's decision 2026-12-13): without the
+        // filter, the `allowlist` attack connects only to 7780 (Landlock's
+        // rule, ABI >= 4), so LISA's port (A5) and a direct connect are
+        // refused, and its IP sockets are TCP only (no UDP).
+        groups.push("landlock_port");
+        refused("A5");
+        refused("A13:direct");
+        is("A13:udp53", "EPERM");
+        // Nor another transport past the rule: MPTCP and AF_SMC.
+        refused("A13:mptcp");
+        refused("A13:smc");
     } else {
-        // T07 reports this as cooperative egress (EgressControl::Cooperative).
-        eprintln!("note: no egress filter; A5 and A13 direct are the known cooperative gaps");
+        // T07 reports this as cooperative egress, and owner_isolation none.
+        eprintln!(
+            "note: no egress filter and no Landlock connect rule; A5 and A13 direct are open"
+        );
     }
     summary(&format!(
         "adversarial ({}): asserted {}; {} generated probes, {} on system roots",

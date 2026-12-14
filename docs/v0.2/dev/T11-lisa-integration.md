@@ -759,7 +759,7 @@ Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则
 | 防线 | `agent` 进程必须在独立网络命名空间（T06 强制出网）里，连不到宿主回环；`deny_host local_control_surfaces`（T02）只是声明 | 令牌 + socket 权限 |
 | 令牌 | `LISA_WEB_TOKEN` 仍设置（非回环访问需要它） | 操作员经 `andromeda`（T10）取带令牌的地址 |
 | 操作员访问 | SSH 端口转发到 127.0.0.1:5757；`Host` 为回环名即被信任（`src/web/server.ts:716-723`） | 同上，加令牌 |
-| 姿态 | 没有网络命名空间时，T07 写降级原因 `lisa_web_loopback_trusted`，`andromeda doctor` 标红 | 无此项 |
+| 姿态 | `explain.owner_isolation = none` 时（既没有 nft 也没有 Landlock 的连接规则，即内核低于 6.7 且没有 `NET_ADMIN`，或没有 seccomp），T07 写降级原因 `lisa_web_loopback_trusted`，`andromeda doctor` 标红（发布阻塞项 36） | 无此项 |
 | 桌面内的 LISA 视图（T13 §4.7.4） | `lisa_view = "off"`：Console 不显示 LISA 界面，档位 `desktop` 连不到 5757 | 满足 LD1–LD3 的版本由 §6.1 判定后为 `"on"`：无令牌的回环请求是桌面级，会话带污点、不能批准 |
 
 现状（T11-10 的姿态部分，[`andromeda-env` 的 `decide.rs`](../../../crates/andromeda-env/src/decide.rs)）：`egress_control` 不是 `enforced` 时（协作式或没有，F02：没有 `NET_ADMIN`），
@@ -779,7 +779,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
   - **剩下的缺口**（写明，不当作通过）：内核低于 6.7 且没有 `NET_ADMIN` 时没有机制（`owner_isolation = none`，姿态降级 `lisa_web_loopback_trusted`，doctor 显示红色）；不是执行器启动的进程（例如裸 `docker exec -u agent`）不受这条规则约束：`G-S1/agent-owner` 在有 `NET_ADMIN` 的 nft 规则时通过，否则是具名的待定部分，随上游 L1/L4（oratis/LISA 的 issue，正在提交）或 `NET_ADMIN` 的 nft 规则关上，已作为剩下的缺口告知用户；这不是网络命名空间，每次执行独立的命名空间（选项 A）记为 v0.3 的 T06-18。
   - 原先的网络命名空间观测（`--mode netns`）保留在观测器里，供将来 T06-18 使用。
 
-上游分支待固定到支持 L1/L4 的版本且完成候选镜像正反 conformance 后启用。须保存该构建、被保护操作、预期受限结果及正常操作员路径成功的证据。本版本的观测器仅实现网络命名空间路径。
+上游分支待固定到支持 L1/L4 的版本且完成候选镜像正反 conformance 后启用。须保存该构建、被保护操作、预期受限结果及正常操作员路径成功的证据。本版本的观测器实现两种模式：`--mode port`（v0.2.0 的证据，`G-S1/q3`）与 `--mode netns`（留给 v0.3 的 T06-18）。
 
 ### 4.12 `LISA_HOME` 受跟踪路径（权威清单，T08 引用）
 
