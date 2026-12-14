@@ -217,7 +217,7 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 | 5 | 被策略拒绝或需要先获批准：403 `ring0_immutable`、422 `approval_required`、`posture_violation`、等待的批准被拒绝或过期 |
 | 6 | 冲突：409 的各个码 |
 | 7 | 不存在：404 |
-| 8 | 检查未通过：`doctor` 有失败项、`audit verify` 链损坏、`keys test` 探测失败、`rescue reset-routes` 在线应用的新代际没有通过验证（已回滚，或没能回滚、需要人处理） |
+| 8 | 检查未通过：`doctor` 有失败项、`audit verify` 或 `rescue audit-verify` 链损坏（链的错误优先于一切会话日志的结果）、`rescue audit-verify --sessions` 有会话日志校验不通过、`keys test` 探测失败、`rescue reset-routes` 在线应用的新代际没有通过验证（已回滚，或没能回滚、需要人处理） |
 | 9 | 系统处于紧急停止，或预算用尽（429） |
 | — | `exec` 透传子进程退出码；自身的失败用 125（连接或内部）、126（被拒绝）、127（程序不存在）、128+n（被信号 n 终止） |
 
@@ -1176,10 +1176,12 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
   - **`--sessions`**（发布项 21，T03 §4.3.5、T03-19）：链之后再以内核账户读 `kernel/keys/signing.key` 推出内核的验证密钥（`kernel_keyring`，只返回公钥），用 `verify_session_logs` 从创世起校验每个打开与关闭的会话日志（链、折叠、每个信封与授权的签名），同样只读。
     人读输出先给链的那一行（完整时），再给“会话日志：N 个会话、R 条记录”与损坏的个数，每个损坏的会话一行：会话 ID、稳定码（`chain_break`、`seq_gap`、`invalid_record`、`unreadable_line`、`fold_error`、`missing_log`、`set_aside`、`unreadable`、`signature_invalid`）与它的说明；
     之后是只供参考、不算发现的几行：以不完整记录结尾的日志（正在写入，或启动恢复会截掉的残尾）、缺少的调用索引文件个数（下次读取时重建）、与日志不符的调用索引文件（会话、块、应有与实有的 ID 个数；日志仍然完好，下次读取时重建）。
-    `--json` 在原有的链字段（链不完整时为 `{"intact": false, "error": …}`）之外加 `sessions`：T03 的 `SessionsVerifyReport` 原样（`sessions`、`records`、`intact`、`broken[]`、`torn_tails[]`、`sidecars_missing`、`index_mismatches[]`）。
-    链或任一会话日志不完整 → 退出 8（链的错误优先）；读不了内核密钥或列不出会话目录 → 退出 1，不把任何日志当作已校验。
-    测试 `audit_verify_sessions_checks_every_session_log`（没有会话时完好；一个日志的非 JSON 行后还有记录为 `unreadable_line`、关闭会话只有检查点为 `missing_log`，退出 8 并逐个点名；`--json` 的报告；卷上除锁文件外不变；没有内核密钥时退出 1）与单元测试 `session_lines_name_every_finding`（损坏、残尾、缺少与不符的索引文件各一行）。
-    在线的 `audit verify --sessions` 拒绝并指向这里（退出 2），随 #281 之后的后续。
+    `--json` 在原有的链字段（链不完整时为 `{"intact": false, "error": …}`）之外加 `sessions`：T03 的 `SessionsVerifyReport` 原样（`sessions`、`records`、`intact`、`broken[]`、`torn_tails[]`、`sidecars_missing`、`index_mismatches[]`）；读不了内核密钥或列不出会话目录时 `sessions` 为 `{"intact": false, "error": …}`，链字段照样给出。
+    链先报告、先判定，与会话日志的结果无关：链不完整 → 退出 8，报链的错误，读不了内核密钥或列不出会话目录时把它作为原因（`caused by:`、`--json` 的 `causes`）附上（#457 审查）；
+    链完整时：读不了内核密钥或列不出会话目录 → 退出 1，不把任何日志当作已校验；有会话日志不完整 → 退出 8。
+    损坏码的名称与两种语言的说明对 `BrokenLogCode` 穷举匹配（新增一个码，不补上就编译不过；单元测试 `every_broken_log_code_is_named_and_explained`）。
+    测试 `audit_verify_sessions_checks_every_session_log`（没有会话时完好；一个日志的非 JSON 行后还有记录为 `unreadable_line`、关闭会话只有检查点为 `missing_log`，退出 8 并逐个点名；`--json` 的报告；卷上除锁文件外不变；没有内核密钥时退出 1；）、`a_broken_chain_comes_first_whatever_the_session_logs_say`（链断时不论有没有密钥都退出 8、报链的错误，有密钥时仍报告会话日志，没有时密钥缺失作为原因，`--json` 两边的结果都在）、`online_audit_verify_sessions_reads_the_logs_directly`（在线模式同样直接读、校验，不向守护进程发任何 POST）与单元测试 `session_lines_name_every_finding`（损坏、残尾、缺少与不符的索引文件各一行）。
+    在线的 `audit verify --sessions` 拒绝并指向这里（退出 2）是 T10-14（#281）的后续项，见 §7 T10-14 一行。
 - **`rescue.invoked`**：
   - 改动前经 `OfflineAudit` 追加并同步，`data` 为 `{"mode":"direct","action":…,"args":{"without_audit":…},"uid":…,"sudo_user":…}`，打开审计时对断链一律拒绝、不隔离。
     `uid` 是启动 rescue 的真实 uid（降权之前取得，容器里是 0），不是执行这一步的内核账户。
@@ -1452,7 +1454,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | T10-11 | `audit tail|query`、`usage`、`services`、`stop`、`resume`、`harness describe` | T03、T05、T04-8、T08-4 | M1 | 3 人日 |
 | T10-12 | `approvals` 四条子命令：确认码、摘要回传、文本转义 | T04-10、F04 | M2 | 3 人日 |
 | T10-13 | `gen`、`change`、`session` | T08-5 至 T08-12 | M2 | 3 人日 |
-| T10-14 | `audit verify|export`、`doctor --footprint` | T03、F06 | M2 | 2.5 人日 |
+| T10-14 | `audit verify|export`、`doctor --footprint`。后续项（#281 合入之后，Track C）：在线的 `audit verify --sessions` 拒绝，说明会话日志只由 `sudo andromeda rescue audit-verify --sessions` 校验（退出 2，§4.8） | T03、F06 | M2 | 2.5 人日 |
 | T10-15 | console 框架：事件循环、轮询线程、顶栏、待确认列表与两种详情。现状见 §4.7 | T10-12 | M2 | 5 人日 |
 | T10-16 | console 其余各屏与 `--viewer` 模式。现状：方案 A 下 `--viewer` 属 v0.3（图形桌面的面板），其余各屏在 v0.2.0；各屏的现状见 §4.7 | T10-15、T04-13 | M2（`--viewer` 在 M3） | 4 人日 |
 | T10-17 | rescue：模式判定、直接模式各步骤、在线模式 | T03 与 T08 的离线接口、F07 | M2 | 5 人日 |

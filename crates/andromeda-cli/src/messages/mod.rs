@@ -628,7 +628,7 @@ pub(crate) enum RescueMsg {
     /// One broken session log, by its stable code (T03 §4.3.5).
     SessionBroken {
         session: String,
-        code: String,
+        code: andromeda_runtime::sessions::BrokenLogCode,
     },
     /// Logs ending with an incomplete record: a write in progress or a
     /// torn tail startup recovery cuts (informational).
@@ -1992,6 +1992,24 @@ pub(crate) enum DoctorMsg {
         principal: String,
     },
     ProbeNotCollected,
+}
+
+/// A broken session log's stable code as `--json` writes it (T03 §4.3.5).
+/// Exhaustive, so a new code does not compile until it is named here and
+/// explained in both languages (#457 review).
+pub(crate) fn broken_log_code(code: andromeda_runtime::sessions::BrokenLogCode) -> &'static str {
+    use andromeda_runtime::sessions::BrokenLogCode as C;
+    match code {
+        C::ChainBreak => "chain_break",
+        C::SeqGap => "seq_gap",
+        C::InvalidRecord => "invalid_record",
+        C::UnreadableLine => "unreadable_line",
+        C::FoldError => "fold_error",
+        C::MissingLog => "missing_log",
+        C::SetAside => "set_aside",
+        C::Unreadable => "unreadable",
+        C::SignatureInvalid => "signature_invalid",
+    }
 }
 
 /// `41.2 GiB`, `512.0 MiB`: one decimal, binary units.
@@ -5336,11 +5354,11 @@ mod tests {
             },
             RescueMsg::SessionBroken {
                 session: text("7979a783-3202-4c37-81e0-5504bb5f0001"),
-                code: text("chain_break"),
+                code: andromeda_runtime::sessions::BrokenLogCode::ChainBreak,
             },
             RescueMsg::SessionBroken {
                 session: text("7979a783-3202-4c37-81e0-5504bb5f0002"),
-                code: text("signature_invalid"),
+                code: andromeda_runtime::sessions::BrokenLogCode::SignatureInvalid,
             },
             RescueMsg::SessionsTorn {
                 sessions: vec![text("7979a783-3202-4c37-81e0-5504bb5f0003")],
@@ -5415,6 +5433,35 @@ mod tests {
     fn every_rescue_variant_has_a_sample() {
         let sampled: BTreeSet<&str> = rescue_samples().iter().map(rescue_variant).collect();
         assert_eq!(sampled, name_set(RESCUE_NAMES));
+    }
+
+    /// #457 review: every broken-log code is named as `--json` writes it and
+    /// explained in both languages, each differently.
+    #[test]
+    fn every_broken_log_code_is_named_and_explained() {
+        use andromeda_runtime::sessions::BrokenLogCode as C;
+        let all = [
+            C::ChainBreak,
+            C::SeqGap,
+            C::InvalidRecord,
+            C::UnreadableLine,
+            C::FoldError,
+            C::MissingLog,
+            C::SetAside,
+            C::Unreadable,
+            C::SignatureInvalid,
+        ];
+        let mut en = BTreeSet::new();
+        let mut zh = BTreeSet::new();
+        for code in all {
+            assert_eq!(
+                serde_json::to_value(code).unwrap(),
+                serde_json::Value::from(broken_log_code(code)),
+                "{code:?}"
+            );
+            assert!(en.insert(super::en::session_code_en(code)), "{code:?}");
+            assert!(zh.insert(super::zh::session_code_zh(code)), "{code:?}");
+        }
     }
 
     #[test]

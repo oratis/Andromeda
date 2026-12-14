@@ -1673,9 +1673,11 @@ fn rescue(message: &RescueMsg) -> String {
                 format!("会话日志：校验了 {sessions} 个会话、{records} 条记录；{broken} 个日志损坏：")
             }
         }
-        RescueMsg::SessionBroken { session, code } => {
-            format!("  会话 {session}：{code}（{}）", session_code_zh(code))
-        }
+        RescueMsg::SessionBroken { session, code } => format!(
+            "  会话 {session}：{}（{}）",
+            super::broken_log_code(*code),
+            session_code_zh(*code)
+        ),
         RescueMsg::SessionsTorn { sessions } => format!(
             "{} 个日志以不完整的记录结尾（正在写入，或启动恢复会截掉的残尾；不算损坏，也不校验）：{}",
             sessions.len(),
@@ -1690,9 +1692,12 @@ fn rescue(message: &RescueMsg) -> String {
             expected,
             found,
         } => {
-            let found = found.map_or_else(|| "读不出个数的".to_owned(), |f| format!("{f} 个"));
+            let found = found.map_or_else(
+                || "文件不是整数个 ID 或读不了".to_owned(),
+                |f| format!("实有 {f} 个"),
+            );
             format!(
-                "会话 {session} 第 {block} 块的调用索引与日志不符（应有 {expected} 个 ID，实有 {found}）；仅供参考：日志完好，andromedad 下次读取时重建索引文件。"
+                "会话 {session} 第 {block} 块的调用索引与日志不符（应有 {expected} 个 ID，{found}）；仅供参考：日志完好，andromedad 下次读取时重建索引文件。"
             )
         }
         RescueMsg::SessionsKeyUnreadable { error } => format!(
@@ -2480,17 +2485,17 @@ fn console_act(message: &ConsoleMsg) -> String {
     }
 }
 
-fn session_code_zh(code: &str) -> &'static str {
+pub(super) fn session_code_zh(code: andromeda_runtime::sessions::BrokenLogCode) -> &'static str {
+    use andromeda_runtime::sessions::BrokenLogCode as C;
     match code {
-        "chain_break" => "有记录的 prev 不是前一条的哈希",
-        "seq_gap" => "记录缺失、重复或乱序",
-        "invalid_record" => "有一行接在链上却不是会话记录",
-        "unreadable_line" => "有一行不是 JSON，且后面还有记录",
-        "fold_error" => "这些记录拼不成一个会话",
-        "missing_log" => "有检查点却没有日志",
-        "set_aside" => "之前已作为损坏放到一边（保留为 events.corrupt.jsonl）",
-        "unreadable" => "日志读不了",
-        "signature_invalid" => "有信封或授权不带本内核的签名",
-        _ => "这个 CLI 不认识的问题",
+        C::ChainBreak => "有记录的 prev 不是前一条的哈希",
+        C::SeqGap => "记录缺失、重复或乱序",
+        C::InvalidRecord => "有一行接在链上却不是会话记录",
+        C::UnreadableLine => "有一行不是 JSON，且后面还有记录",
+        C::FoldError => "这些记录拼不成一个会话",
+        C::MissingLog => "有检查点却没有日志",
+        C::SetAside => "之前已作为损坏放到一边（保留为 events.corrupt.jsonl）",
+        C::Unreadable => "日志读不了",
+        C::SignatureInvalid => "有信封或授权不带本内核的签名",
     }
 }

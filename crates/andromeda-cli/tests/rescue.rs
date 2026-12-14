@@ -391,15 +391,9 @@ fn audit_verify_reports_the_chain() {
     assert!(text(&output.stderr).contains("does not verify"));
 }
 
-/// `audit-verify --sessions` (T03 §4.3.5, release item 21): the chain, then
-/// every session log against the kernel's own key, read only. Intact with
-/// no session; a log with a line that is not JSON before a record, and a
-/// checkpoint whose log is gone, are each named with their code (exit 8);
-/// `--json` carries the report; without the kernel's key nothing is
-/// verified (exit 1). Nothing on the volume changes.
-#[test]
-fn audit_verify_sessions_checks_every_session_log() {
-    let v = volume();
+/// The session directories and the kernel's signing key, as andromedad
+/// leaves them; returns the key's path.
+fn session_logs_and_key(v: &Volume) -> PathBuf {
     fs::create_dir_all(v.paths.open_sessions()).unwrap();
     fs::create_dir_all(v.paths.closed_sessions()).unwrap();
     let keys = v.paths.keys_dir();
@@ -409,6 +403,28 @@ fn audit_verify_sessions_checks_every_session_log() {
     fs::write(&key, format!("{}\n", "3a".repeat(32))).unwrap();
     fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
     v.kernel_owned();
+    key
+}
+
+/// An open session whose log has a line that is not JSON before a record
+/// (`unreadable_line`).
+fn unreadable_session_log(v: &Volume, session: &str) {
+    let dir = v.paths.open_sessions().join(session);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("events.jsonl"), "not json\n{\"seq\":0}\n").unwrap();
+    v.kernel_owned();
+}
+
+/// `audit-verify --sessions` (T03 §4.3.5, release item 21): the chain, then
+/// every session log against the kernel's own key, read only. Intact with
+/// no session; a log with a line that is not JSON before a record, and a
+/// checkpoint whose log is gone, are each named with their code (exit 8);
+/// `--json` carries the report; without the kernel's key nothing is
+/// verified (exit 1). Nothing on the volume changes.
+#[test]
+fn audit_verify_sessions_checks_every_session_log() {
+    let v = volume();
+    let key = session_logs_and_key(&v);
 
     let output = v.rescue(&["audit-verify", "--sessions"], true);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
@@ -420,9 +436,7 @@ fn audit_verify_sessions_checks_every_session_log() {
     );
 
     let unreadable = "7979a783-3202-4c37-81e0-5504bb5f0001";
-    let dir = v.paths.open_sessions().join(unreadable);
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("events.jsonl"), "not json\n{\"seq\":0}\n").unwrap();
+    unreadable_session_log(&v, unreadable);
     let missing = "7979a783-3202-4c37-81e0-5504bb5f0002";
     let dir = v.paths.closed_sessions().join(missing);
     fs::create_dir_all(&dir).unwrap();
@@ -485,6 +499,85 @@ fn audit_verify_sessions_checks_every_session_log() {
         text(&output.stderr).contains("Cannot read the kernel's verifying key"),
         "{}",
         text(&output.stderr)
+    );
+}
+
+/// A broken chain is reported first and exits 8 whatever the session logs
+/// say (#457 review): with the key, the logs are still reported; without
+/// it, the missing key is a cause, and `--json` keeps both answers.
+#[test]
+fn a_broken_chain_comes_first_whatever_the_session_logs_say() {
+    let v = volume();
+    let key = session_logs_and_key(&v);
+    unreadable_session_log(&v, "7979a783-3202-4c37-81e0-5504bb5f0001");
+    let segments = list_segments(&v.paths.audit_dir()).unwrap();
+    let first = &segments[0].1;
+    let edited = fs::read_to_string(first)
+        .unwrap()
+        .replacen("event 0", "event X", 1);
+    fs::write(first, edited).unwrap();
+
+    let output = v.rescue(&["audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("error: The audit chain does not verify"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(text(&output.stdout).contains("1 log(s) broken:"));
+
+    fs::remove_file(&key).unwrap();
+    let output = v.rescue(&["audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    let err = text(&output.stderr);
+    assert!(
+        err.contains("error: The audit chain does not verify"),
+        "{err}"
+    );
+    assert!(
+        err.contains("caused by: Cannot read the kernel's verifying key"),
+        "{err}"
+    );
+    let output = v.rescue(&["--json", "audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["intact"], false, "the chain");
+    assert!(report["error"].is_string(), "{report}");
+    assert_eq!(report["sessions"]["intact"], false, "{report}");
+    assert!(report["sessions"]["error"].is_string(), "{report}");
+}
+
+/// Online too (F06 §3.5: andromedad running or stopped): `--sessions`
+/// reads the logs directly as the kernel account, and asks andromedad to
+/// change nothing.
+#[test]
+fn online_audit_verify_sessions_reads_the_logs_directly() {
+    let v = volume();
+    session_logs_and_key(&v);
+    let socket = v.dir.path().join("andromedad.sock");
+    let seen = andromedad(&socket, r#"{"status":"ok","stopped":{"active":false}}"#);
+    let output = rescue_on(&socket, &v.config, &["audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let out = text(&output.stdout);
+    assert!(out.contains("Audit chain intact: records 1–3"), "{out}");
+    assert!(
+        out.contains("Session logs: 0 session(s), 0 record(s) verified: intact."),
+        "{out}"
+    );
+
+    let session = "7979a783-3202-4c37-81e0-5504bb5f0003";
+    unreadable_session_log(&v, session);
+    let output = rescue_on(&socket, &v.config, &["audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).contains(&format!("session {session}: unreadable_line")),
+        "{}",
+        text(&output.stdout)
+    );
+    let requests = seen.lock().unwrap().clone();
+    assert!(
+        !requests.iter().any(|r| r.starts_with("POST")),
+        "{requests:?}"
     );
 }
 

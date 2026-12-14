@@ -287,25 +287,30 @@ pub(super) fn audit_verify(output: Output, paths: &Paths, sessions: bool) -> Res
         return audit_chain(output, paths);
     }
     let chain = verify_all(&paths.audit_dir());
-    let ring = andromeda_runtime::sessions::kernel_keyring(paths).map_err(|error| {
-        failed(
-            output,
-            exit::RUNTIME,
-            RescueMsg::SessionsKeyUnreadable {
-                error: sanitize_line(&error.to_string()),
-            },
-        )
-    })?;
-    let report =
-        andromeda_runtime::sessions::verify_session_logs(paths, &ring).map_err(|error| {
-            failed(
-                output,
-                exit::RUNTIME,
-                RescueMsg::SessionsUnreadable {
-                    error: sanitize_line(&error.to_string()),
+    // The chain is reported and judged whatever happens to the session
+    // logs: an unreadable key or session directory never hides a broken
+    // chain, whose error comes first (T10 §4.4; #457 review).
+    let sessions = andromeda_runtime::sessions::kernel_keyring(paths)
+        .map_err(|error| {
+            let error = sanitize_line(&error.to_string());
+            (
+                RescueMsg::SessionsKeyUnreadable {
+                    error: error.clone(),
                 },
+                error,
             )
-        })?;
+        })
+        .and_then(|ring| {
+            andromeda_runtime::sessions::verify_session_logs(paths, &ring).map_err(|error| {
+                let error = sanitize_line(&error.to_string());
+                (
+                    RescueMsg::SessionsUnreadable {
+                        error: error.clone(),
+                    },
+                    error,
+                )
+            })
+        });
     if output.json {
         let mut data = match &chain {
             Ok(chain) => json!({
@@ -314,7 +319,10 @@ pub(super) fn audit_verify(output: Output, paths: &Paths, sessions: bool) -> Res
             }),
             Err(error) => json!({"intact": false, "error": sanitize_line(&error.to_string())}),
         };
-        data["sessions"] = json!(report);
+        data["sessions"] = match &sessions {
+            Ok(report) => json!(report),
+            Err((_, error)) => json!({"intact": false, "error": error}),
+        };
         Output::data(&data)?;
     } else {
         if let Ok(chain) = &chain {
@@ -325,19 +333,26 @@ pub(super) fn audit_verify(output: Output, paths: &Paths, sessions: bool) -> Res
                 bridges: chain.bridges,
             }))?;
         }
-        for line in session_lines(&report) {
-            output.line(&Msg::Rescue(line))?;
+        if let Ok(report) = &sessions {
+            for line in session_lines(report) {
+                output.line(&Msg::Rescue(line))?;
+            }
         }
     }
     if let Err(error) = chain {
-        return Err(failed(
+        let mut failure = failed(
             output,
             exit::CHECK_FAILED,
             RescueMsg::AuditBroken {
                 error: sanitize_line(&error.to_string()),
             },
-        ));
+        );
+        if let Err((message, _)) = sessions {
+            failure.causes.push(output.render(&Msg::Rescue(message)));
+        }
+        return Err(failure);
     }
+    let report = sessions.map_err(|(message, _)| failed(output, exit::RUNTIME, message))?;
     if !report.intact {
         return Err(failed(
             output,
@@ -365,7 +380,7 @@ pub(super) fn session_lines(
     for broken in &report.broken {
         lines.push(RescueMsg::SessionBroken {
             session: broken.session.to_string(),
-            code: code_of(&broken.code),
+            code: broken.code,
         });
     }
     if !report.torn_tails.is_empty() {
@@ -387,14 +402,6 @@ pub(super) fn session_lines(
         });
     }
     lines
-}
-
-/// A stable code as `--json` writes it (`chain_break`, …).
-fn code_of(code: &impl serde::Serialize) -> String {
-    serde_json::to_value(code)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default()
 }
 
 /// The chain alone (`rescue audit-verify` without `--sessions`).
@@ -677,7 +684,7 @@ mod tests {
                 },
                 RescueMsg::SessionBroken {
                     session: id(1).to_string(),
-                    code: "signature_invalid".to_owned()
+                    code: BrokenLogCode::SignatureInvalid
                 },
                 RescueMsg::SessionsTorn {
                     sessions: vec![id(2).to_string()]

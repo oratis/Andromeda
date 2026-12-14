@@ -1939,9 +1939,11 @@ fn rescue(message: &RescueMsg) -> String {
                 )
             }
         }
-        RescueMsg::SessionBroken { session, code } => {
-            format!("  session {session}: {code} ({})", session_code_en(code))
-        }
+        RescueMsg::SessionBroken { session, code } => format!(
+            "  session {session}: {} ({})",
+            super::broken_log_code(*code),
+            session_code_en(*code)
+        ),
         RescueMsg::SessionsTorn { sessions } => format!(
             "{} log(s) end with an incomplete record, a write in progress or a torn tail startup \
              recovery cuts (not damage, not verified): {}",
@@ -1957,11 +1959,14 @@ fn rescue(message: &RescueMsg) -> String {
             expected,
             found,
         } => {
-            let found = found.map_or_else(|| "an unreadable number of".to_owned(), |f| f.to_string());
+            let found = found.map_or_else(
+                || "the file holds no whole number of IDs or cannot be read".to_owned(),
+                |f| format!("{f} found"),
+            );
             format!(
                 "The call index of session {session}, block {block}, does not match its log \
-                 ({expected} ID(s) expected, {found} found); informational: the log is intact, \
-                 and andromedad rebuilds the index file on the next read."
+                 ({expected} ID(s) expected, {found}); informational: the log is intact, and \
+                 andromedad rebuilds the index file on the next read."
             )
         }
         RescueMsg::SessionsKeyUnreadable { error } => format!(
@@ -2805,17 +2810,17 @@ fn console_act(message: &ConsoleMsg) -> String {
     }
 }
 
-fn session_code_en(code: &str) -> &'static str {
+pub(super) fn session_code_en(code: andromeda_runtime::sessions::BrokenLogCode) -> &'static str {
+    use andromeda_runtime::sessions::BrokenLogCode as C;
     match code {
-        "chain_break" => "a record does not hash the one before it",
-        "seq_gap" => "records are missing, repeated or out of order",
-        "invalid_record" => "a line continues the chain but is not a session record",
-        "unreadable_line" => "a line that is not JSON has records after it",
-        "fold_error" => "the records do not make one session",
-        "missing_log" => "its checkpoint is there and its log is not",
-        "set_aside" => "it was set aside as corrupt earlier (kept as events.corrupt.jsonl)",
-        "unreadable" => "the log could not be read",
-        "signature_invalid" => "an envelope or grant does not carry this kernel's signature",
-        _ => "a problem this CLI does not know",
+        C::ChainBreak => "a record does not hash the one before it",
+        C::SeqGap => "records are missing, repeated or out of order",
+        C::InvalidRecord => "a line continues the chain but is not a session record",
+        C::UnreadableLine => "a line that is not JSON has records after it",
+        C::FoldError => "the records do not make one session",
+        C::MissingLog => "its checkpoint is there and its log is not",
+        C::SetAside => "it was set aside as corrupt earlier (kept as events.corrupt.jsonl)",
+        C::Unreadable => "the log could not be read",
+        C::SignatureInvalid => "an envelope or grant does not carry this kernel's signature",
     }
 }
