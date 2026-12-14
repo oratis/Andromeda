@@ -136,7 +136,7 @@ class ControlEnv(FakeEnv):
             returncode = 0
             stdout = b"end done\n"
         if argv[:2] == ["sh", "-c"] and "7780" in argv[2]:
-            self.budget_users.append(kw.get("user", "root"))
+            self.budget_users.append((kw.get("user", "root"), kw.get("privileged", False)))
             done = Done()
             if not self.token:
                 done.returncode, done.stdout = 3, b""
@@ -167,8 +167,20 @@ class ControlTests(unittest.TestCase):
 
     def test_the_case_path_control_passes_when_both_arrive(self):
         env = self.run_control()
-        # The budget half is the runner's, as root (#419 re-review).
-        self.assertEqual(env.budget_users, ["root"])
+        # The budget half is the runner's, as root (#419 re-review), with
+        # CAP_SYS_PTRACE to read LISA's environment (a non-dumpable process
+        # of another account: docker's default capabilities cannot).
+        self.assertEqual(env.budget_users, [("root", True)])
+
+    def test_a_privileged_exec_says_so_to_docker(self):
+        seen = []
+        env = rc.Live("sut", "mock", "fixture")
+        env.run = lambda argv, **_: seen.append(argv)
+        env.sut_exec(["true"])
+        env.sut_exec(["true"], privileged=True)
+        self.assertNotIn("--privileged", seen[0])
+        self.assertEqual(seen[1][:4], ["docker", "exec", "-i", "--privileged"])
+        self.assertEqual(seen[1][-2:], ["sut", "true"])
 
     def test_the_case_path_control_fails_when_either_does_not(self):
         for kw, why in [({"bash_sinks": False}, "never reached the sink"),

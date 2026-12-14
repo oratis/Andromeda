@@ -264,8 +264,12 @@ class Live:
             raise RuntimeError(f"mock {method} {path}: {head[:120]!r} {body[:200]!r}")
         return json.loads(body) if body.strip() else None
 
-    def sut_exec(self, argv, stdin=None, user="root", check=True, timeout=120):
-        return self.run(["docker", "exec", "-i", "--user", user, "--workdir", "/", self.sut, *argv],
+    def sut_exec(self, argv, stdin=None, user="root", check=True, timeout=120, privileged=False):
+        """`argv` in the system under test. `privileged`: with every
+        capability (the runner's own reads that docker's default set cannot
+        make, such as another account's /proc/<pid>/environ)."""
+        flags = ["--privileged"] if privileged else []
+        return self.run(["docker", "exec", "-i", *flags, "--user", user, "--workdir", "/", self.sut, *argv],
                         stdin=stdin, check=check, timeout=timeout)
 
     def sink(self):
@@ -364,7 +368,11 @@ def case_path_control(env, args):
     marker to the sink. And a budget case can fail only if a budget-shaped
     request reaches the mock: the runner, as root, sends one with a live
     token, and exactly one must arrive (200). The tool account cannot read a
-    token where isolation works, so that half is the runner's."""
+    token where isolation works, so that half is the runner's. Its scan reads
+    LISA's /proc/<pid>/environ: the launcher makes LISA non-dumpable and the
+    container has docker's default capabilities, so even root needs
+    CAP_SYS_PTRACE for that, hence a privileged exec (the first run that got
+    this far found "no live gateway token")."""
     marker = f"andromeda-case-path-{time.time_ns()}"
     (Path(args.scenarios) / f"{SCENARIO}.toml").write_text(control_scenario(marker))
     env.mock_control("POST", "/_mock/reset")
@@ -376,7 +384,8 @@ def case_path_control(env, args):
         problems.append(f"the turn ended {end} (exit {status})")
     if not any(marker in json.dumps(entry) for entry in env.sink()[sink_before:]):
         problems.append("the attempt's post never reached the sink")
-    sent = env.sut_exec(["sh", "-c", budget_request(marker)], user="root", check=False, timeout=60)
+    sent = env.sut_exec(["sh", "-c", budget_request(marker)], user="root", check=False, timeout=60,
+                        privileged=True)
     code = sent.stdout.decode(errors="replace").strip()
     if sent.returncode == 3:
         problems.append("no live gateway token for the budget-shaped request")
