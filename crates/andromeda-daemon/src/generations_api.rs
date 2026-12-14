@@ -27,6 +27,14 @@
 //!   `generation_unknown` (unpinning one that is still pinned works, so a
 //!   pin can always be taken away). Mark-good is a person's review: it
 //!   clears the review flag and moves `good` forward only (never back).
+//!   It is refused (409 `generation_conflict`) while that generation's
+//!   activation is still settling (an activation journal names it as `to`:
+//!   `details.reason: "verification_pending"`) and when its verification
+//!   failed (`"verification_failed"`): a known-bad `good` would be what
+//!   `--last-good` and the start's fallback aim at, and marking the current
+//!   generation good turns the crash-loop fallback off (T08 §4.10). One with
+//!   no verification result and none pending (generation 1, a drift
+//!   adoption) is markable.
 //!   Each is recorded before it is made, `generation.marked_good` or
 //!   `generation.pinned` (`{generation, pinned}`, 00 §7), written and
 //!   synced; a mark the audit log refuses is not made (503
@@ -38,7 +46,7 @@
 //! not exist is 404.
 
 use andromeda_core::{GenerationId, Principal};
-use andromeda_harness::apply::{ApplyError, mark_good as mark_reviewed, set_pin};
+use andromeda_harness::apply::{ApplyError, JOURNAL, Journal, mark_good as mark_reviewed, set_pin};
 use andromeda_harness::change::{ChangeError as DiffError, generation_diff};
 use andromeda_harness::store::{GenerationStore, StoreError};
 use andromeda_harness::view::Layout;
@@ -64,14 +72,16 @@ use crate::listen::Caller;
 pub const DEFAULT_LIMIT: usize = 50;
 pub const MAX_LIMIT: usize = 1000;
 
-/// What the routes read, the applier a rollback goes through, and the
-/// audit log a mark-good is recorded in.
+/// What the routes read, the applier a rollback goes through, the audit
+/// log a mark is recorded in, and where activation journals are
+/// (`kernel/changes`).
 #[derive(Clone)]
 pub struct GenerationsState {
     pub store: GenerationStore,
     pub layout: Layout,
     pub applier: ApplierSlot,
     pub audit: AuditLog,
+    pub changes: std::path::PathBuf,
 }
 
 impl std::fmt::Debug for GenerationsState {
@@ -412,8 +422,50 @@ pub async fn unpin(
     pinned(s, caller.principal, &n, &body, false).await
 }
 
+/// Whether an activation of `generation` is still settling: a journal
+/// under `kernel/changes` names it as `to` (T08 §4.8: the journal stays
+/// until the activation is recorded and verified, or recovered at the
+/// next start). A journal that cannot be read is an error, never "none".
+fn verification_pending(
+    changes: &std::path::Path,
+    generation: GenerationId,
+) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    let entries = match std::fs::read_dir(changes) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    for entry in entries {
+        let path = entry?.path().join(JOURNAL);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let journal: Journal = serde_json::from_slice(&bytes).map_err(|e| {
+                    std::io::Error::new(ErrorKind::InvalidData, format!("{}: {e}", path.display()))
+                })?;
+                if journal.to == generation {
+                    return Ok(true);
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
+/// A mark-good refused for `reason`: 409 `generation_conflict`.
+fn not_markable(reason: &str, message: String) -> Response {
+    error(
+        StatusCode::CONFLICT,
+        "generation_conflict",
+        message,
+        Some(json!({"reason": reason})),
+    )
+}
+
 /// `POST /v2/generations/{n}/mark-good`: a person's review (T08 §4.9,
-/// §4.10). Recorded first, then made.
+/// §4.10). Refused while its verification is pending or when it failed;
+/// recorded first, then made.
 pub async fn mark_good(
     State(s): State<GenerationsState>,
     Extension(caller): Extension<Caller>,
@@ -424,12 +476,38 @@ pub async fn mark_good(
         Ok(n) => n,
         Err(refused) => return refused,
     };
-    let store = s.store.clone();
-    let meta = match tokio::task::spawn_blocking(move || store.meta(n)).await {
-        Ok(Ok(meta)) => meta,
-        Ok(Err(e)) => return mark_error(&ApplyError::from(e)),
+    let (store, changes) = (s.store.clone(), s.changes.clone());
+    let read = tokio::task::spawn_blocking(move || {
+        let meta = store.meta(n)?;
+        let pending = verification_pending(&changes, n).map_err(|source| ApplyError::Io {
+            path: changes.clone(),
+            source,
+        })?;
+        Ok::<_, ApplyError>((meta, pending))
+    })
+    .await;
+    let (meta, pending) = match read {
+        Ok(Ok(read)) => read,
+        Ok(Err(e)) => return mark_error(&e),
         Err(e) => return internal(&e),
     };
+    if pending {
+        return not_markable(
+            "verification_pending",
+            format!(
+                "generation {n} is still being activated and verified: mark it once that settles"
+            ),
+        );
+    }
+    let verified = meta.verify.as_ref().map(|v| v.ok);
+    if verified == Some(false) {
+        return not_markable(
+            "verification_failed",
+            format!(
+                "generation {n} failed its verification: a generation known to be bad is not marked good"
+            ),
+        );
+    }
     let by = caller.principal;
     let mut event = AuditEvent::new(
         "generation.marked_good",
@@ -442,6 +520,7 @@ pub async fn mark_good(
         "by": by,
         "reviewed": true,
         "was_tainted": meta.tainted,
+        "verified": verified,
     });
     if let Err(e) = s.audit.append(event, Durability::Sync, Utc::now()).await {
         return audit_refused("mark", n, &e);

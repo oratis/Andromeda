@@ -1207,6 +1207,7 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 **现状（T05-13，[`views/`](../../../crates/andromeda-gateway/src/views/mod.rs)）**：三个只读端点的 JSON 由 `views::providers`、`views::routes`、`views::usage` 生成，形状是 `views` 里的线上 DTO（`ProvidersView`、`RoutesView`、`UsageView`，00 §8），各有 golden（`golden/view_*.json`）。
 `andromedad` 路由了 `/v2/usage`（发布项 41，T04 §4.3 第 10 步）：响应体就是 `views::usage` 的，`viewer` 因没有脱敏器得到 403；**v0.2.0 不记录按会话的用量历史**：内核的账本适配器（`KernelLedger`）只有按服务商、模型的小时桶，没有会话。
 operator、host 按会话问（`by=session` 或 `session=`）答 400 `bad_request`，`details.reason` 为 `per_session_usage_not_recorded`（不是 503：账本没坏，只是没记；ADR 0007，协调方 2026-12-14）；harness 照旧先得到 403。
+由账本自己说：`UsageLedger::records_sessions`（默认 `true`），`KernelLedger` 为 `false`，`views::usage` 据此直接回答、不去问账本。
 在账本里记下按会话的用量是 v0.2.x 的工作项。
 另外两个读接口随 #453 路由。与上文的出入与补充（#212 评审后）：
 

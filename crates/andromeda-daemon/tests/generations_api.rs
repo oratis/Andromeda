@@ -1034,7 +1034,13 @@ async fn mark_good_is_a_persons_review_and_moves_good_forward_only() {
     assert_eq!(record["generation"], 2);
     assert_eq!(
         record["data"],
-        json!({"generation": 2, "by": "operator", "reviewed": true, "was_tainted": true})
+        json!({
+            "generation": 2,
+            "by": "operator",
+            "reviewed": true,
+            "was_tainted": true,
+            "verified": true
+        })
     );
     // Again: the first time it was marked stays.
     let (status, _) = k.mark(2, "mark-good", "{}").await;
@@ -1061,6 +1067,98 @@ async fn mark_good_is_a_persons_review_and_moves_good_forward_only() {
         before,
         "nothing recorded for a refusal"
     );
+    k.booted.stop("test").await;
+}
+
+/// An activation journal naming `to` (T08 §4.8), as an activation that
+/// is still settling leaves it.
+fn pending_journal(k: &Kernel, to: u64) -> std::path::PathBuf {
+    let journal = andromeda_harness::apply::Journal {
+        change: andromeda_core::ChangeId::new(),
+        from: id(to - 1),
+        to: id(to),
+        phase: andromeda_harness::apply::Phase::Switched,
+        paths: Vec::new(),
+        packages_planned: Vec::new(),
+        packages: None,
+    };
+    let dir = k
+        .booted
+        .paths
+        .changes_dir()
+        .join(journal.change.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(andromeda_harness::apply::JOURNAL);
+    std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    path
+}
+
+/// #471 review: mark-good refuses (409 `generation_conflict`) a
+/// generation whose activation is still settling (`verification_pending`:
+/// a journal names it as `to`) and one whose verification failed
+/// (`verification_failed`): a known-bad `good` would be what
+/// `--last-good` and the start's fallback aim at. Nothing is recorded and
+/// nothing moves. One with no verification result and none pending
+/// (generation 1, a drift adoption) is markable, recorded with `verified:
+/// null`.
+#[tokio::test]
+async fn mark_good_refuses_a_generation_still_verifying_or_known_bad() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    k.with_schedule().await;
+    let store = k.store();
+    let refused = |body: &Value, reason: &str| {
+        assert_eq!(
+            (&body["error"], &body["details"]["reason"]),
+            (&json!("generation_conflict"), &json!(reason)),
+            "{body}"
+        );
+    };
+
+    // Still settling: refused; another generation is not held up by it.
+    let journal = pending_journal(&k, 2);
+    let (status, body) = k.mark(2, "mark-good", "").await;
+    assert_eq!(status, 409, "{body}");
+    refused(&body, "verification_pending");
+    let (status, body) = k.mark(1, "mark-good", "").await;
+    assert_eq!(status, 200, "{body}");
+    std::fs::remove_dir_all(journal.parent().unwrap()).unwrap();
+
+    // Known bad: refused.
+    let mut meta = store.meta(id(2)).unwrap();
+    {
+        let lock = store.lock().unwrap();
+        meta.verify = Some(andromeda_harness::store::VerifyResult {
+            ok: false,
+            checks: Vec::new(),
+        });
+        store.update_meta(&lock, &meta).unwrap();
+    }
+    let (status, body) = k.mark(2, "mark-good", "").await;
+    assert_eq!(status, 409, "{body}");
+    refused(&body, "verification_failed");
+    assert_eq!(store.meta(id(2)).unwrap().marked_good_at, None);
+    assert_eq!(store.pointers().unwrap().good, Some(id(1)));
+    let marks = records(&k.f, "generation.marked_good");
+    assert_eq!(marks.len(), 1, "only generation 1's: {marks:?}");
+    assert_eq!(marks[0]["data"]["generation"], 1);
+    assert_eq!(
+        marks[0]["data"]["verified"],
+        Value::Null,
+        "generation 1 has none"
+    );
+
+    // No result and none pending, as a drift adoption: markable.
+    {
+        let lock = store.lock().unwrap();
+        meta.verify = None;
+        store.update_meta(&lock, &meta).unwrap();
+    }
+    let (status, body) = k.mark(2, "mark-good", "").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["good"], 2);
+    let marks = records(&k.f, "generation.marked_good");
+    assert_eq!(marks.last().unwrap()["data"]["verified"], Value::Null);
     k.booted.stop("test").await;
 }
 

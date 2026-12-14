@@ -2481,6 +2481,7 @@ impl Booted {
             layout: self.changes.layout.clone(),
             applier: self.applier.clone(),
             audit: self.audit.clone(),
+            changes: self.paths.changes_dir(),
         }
     }
 
