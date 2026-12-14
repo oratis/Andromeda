@@ -227,8 +227,9 @@ pub struct Booted {
     /// What each of step 13's spawns hid (T06 §4.14).
     pub hidden_at_spawn: Arc<crate::start::HiddenAtSpawn>,
     /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
-    /// before that, or when step 13 could not build one. During an
-    /// emergency stop it exists, with every service registered `stopped`
+    /// before that, or when step 13 could not build one (no helper), and
+    /// `/v2/services` then answers 503 `sandbox_unavailable` (#266). During
+    /// an emergency stop it exists, with every service registered `stopped`
     /// (T04-6 part 2).
     pub supervisor: Option<Arc<crate::supervisor::Supervisor>>,
     /// Step 14's scheduler, once [`Booted::serve`] has run it (T04-9);
@@ -2445,6 +2446,10 @@ impl Booted {
             gateway: Arc::clone(&self.model_gateway.gateway),
             audit: self.audit.clone(),
         };
+        let services = crate::services::ServicesState {
+            supervisor: self.supervisor.clone(),
+            audit: self.audit.clone(),
+        };
         let audit = crate::audit_api::AuditState {
             audit: self.audit.clone(),
             sessions: self.session_service.clone(),
@@ -2501,6 +2506,10 @@ impl Booted {
                     }
                     (Some(m), "/v2/secrets/{name}") if m == axum::http::Method::DELETE => {
                         axum::routing::delete(crate::secrets::delete).with_state(secrets.clone())
+                    }
+                    (_, "/v2/services") => get(crate::services::list).with_state(services.clone()),
+                    (Some(m), "/v2/services/{name}/restart") if m == axum::http::Method::POST => {
+                        axum::routing::post(crate::services::restart).with_state(services.clone())
                     }
                     _ => return None,
                 };

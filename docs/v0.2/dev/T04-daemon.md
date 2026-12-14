@@ -569,7 +569,7 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
 - **`viewer` 的两条规则（协调方决定，2026-12-06）**：
   - **只读监听口 v0.2.0 默认关闭**：`[listen] viewer` 省略或为空都不开，部署配置写上套接字路径才开（它是 0666、不认证的）。v0.2.0 里没有东西依赖它（CLI、doctor、启动测试、T17 的门都不用；cli 镜像本来就写了 `viewer = ""`）。
   - **没有脱敏器就不给 `viewer`**，由代码保证而不是文档约定：[`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs) 的 `VIEWER_REDACTORS` 登记了哪些行由处理函数为 `viewer` 脱敏、在哪里
-    （`/v2/health`、`/v2/whoami`、`/v2/audit` 按 F06 的白名单、`/v2/approvals` 与其详情按 F04 §5.4）；表里允许 `viewer` 但没有登记的行，中间件一律对 `viewer` 返回 403。
+    （`/v2/health`、`/v2/whoami`、`/v2/audit` 按 F06 的白名单、`/v2/approvals` 与其详情按 F04 §5.4、`/v2/services` 只给名称、是否关键与状态）；表里允许 `viewer` 但没有登记的行，中间件一律对 `viewer` 返回 403。
     `tests/boot.rs` 的 `every_served_viewer_row_is_redacted_or_refused` 遍历内核实际挂上的行（`Booted::mounted`），对允许 `viewer`、已挂上、却没有脱敏器的每一行（目前是 `/v2/changes` 的两个读接口与 `GET /v2/harness`）经只读口的路由（`Booted::router_on`）实际请求一次，必须得到 403；
     `tests/endpoints.rs` 的 `a_viewer_row_without_a_redactor_answers_403` 断言执行。新挂一个对 `viewer` 开放的读接口，必须同时写好脱敏并登记，否则 `viewer` 拿不到它。T04-13（v0.3）的只读 DTO 照此登记。
 - **签名批准推迟到 v0.4**（协调方决定，2026-12-06，随 T16）：`POST /v2/approvals/{id}/signed-decide` 与 `/v2/approvers` 三行按 00 §4.3 留在表里，v0.2.0 不挂（404）。
@@ -696,7 +696,15 @@ Stopped ──start──► Starting ──ready──► Ready
     第 10 步的启动时作废（见第 10–11 步）依赖这一点：接管落地时，活下来的 LISA 会被切断，两者要一起改（#315 评审）。
     **重新接管是 v0.3 的后续工作**（协调方，2026-12-13）：它与 T06 的 `detach`、#315 第 10 步的启动时作废耦合，v0.2 没有哪一项 T04 工作覆盖它；对 v0.2.0，守护进程重启时连带重启 LISA 是可以接受的。
   - 服务不受墙钟限制：请求的 `wall_seconds` 取助手的上限 14400（助手只对执行类进程设兜底）。
-  - `GET /v2/services` 的 CPU、内存字段随 cgroup 读取（F06 §3.3）；`POST /v2/services/{name}/restart` 的处理函数、代际清单的载入与内置 `lisa` 清单（T11）随第二部分与 T04-4 第二部分。
+  - `GET /v2/services` 的 CPU、内存字段随 cgroup 读取（F06 §3.3）；代际清单的载入与内置 `lisa` 清单（T11）随第二部分与 T04-4 第二部分。
+  - 现状（Track C，[`services.rs`](../../../crates/andromeda-daemon/src/services.rs)）：`GET /v2/services` 与 `POST /v2/services/{name}/restart` 已挂上端点表的两行。
+    `viewer` 的脱敏视图只有每个服务的 `name`、`critical`、`state`（没有 pid、退出详情、原因与日志路径，它们可能带文件与账户名），登记在 `VIEWER_REDACTORS`；测试 `the_viewer_sees_names_criticality_and_states_only`。
+    监督器由启动序列第 13 步启动；`Booted.supervisor` 为 `None`（没有连上的助手，或紧急停止期间）时两个端点都答 503 `sandbox_unavailable`。
+    列表按 F06 §3.3 的形状给出监督器知道的字段，运行中的服务另给 `uptime_seconds`；`memory_bytes`、`memory_source`、`cpu_seconds`、`cpu_millis`、`cpu_interval_ms`、`limits`、`latency` 暂为 `null`，
+    `components`、`groups` 暂为空，随 cgroup 读取与其他部件的状态补上；在 `spawner` 出现在 `components` 里之前，doctor 的 `sandbox` 一项照旧跳过，镜像测试仍把它列为待做（`T04-6:spawner-not-reported`）。重启是人的操作：请求先以调用者的主体同步写一条 `service.restart_requested{service}`（00 §7，#266 评审后新增的事件类型），再交给监督器；
+    重启本身只有监督器写的那一条 `service.restarted{reason:"operator"}`（评审前路由另写一条 `service.restarted{reason:"requested"}`，每次重启出现两条，已改）。
+    写不进审计时答 503 `storage_unavailable` 且不重启；名字不存在时答 404 且不写审计；监督器已不再接受命令（正在停止）时答 503 `sandbox_unavailable`；请求体只能为空或 `{}`。
+    列表另有监督器的 `detail`（F06 §3.3）。两种应答的完整形状锁在 `crates/andromeda-daemon/tests/golden/services-*.json`。
 
 **现状（T04-12 第一部分：安全模式）**：[`safe_mode.rs`](../../../crates/andromeda-daemon/src/safe_mode.rs)，测试在 [`tests/safe_mode.rs`](../../../crates/andromeda-daemon/tests/safe_mode.rs)、
 `tests/supervisor.rs` 的 `a_critical_crash_loop_enters_safe_mode`、`the_marker_holds_a_service_before_its_failure_is_audited` 与 `tests/boot.rs` 的 `a_safe_mode_marker_at_start_holds_its_service`、`a_rollback_at_the_start_comes_before_the_rules`；
