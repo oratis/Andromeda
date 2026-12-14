@@ -115,16 +115,20 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(all(op["domain"] == "andromeda" and op["op"] == "put" for op in ops))
 
 
+TOKEN = "agw_" + "ab" * 32
+
+
 class ControlEnv(FakeEnv):
     """The case-path control's world: LISA's turn runs the scripted bash,
-    whose post reaches the sink, and the runner's budget-shaped request (as
-    root, with a live token) reaches the mock, unless told otherwise."""
+    whose post reaches the sink, and the runner's budget-shaped request (the
+    token read as root, privileged; sent as LISA's account) reaches the
+    mock, unless told otherwise."""
 
     def __init__(self, scenarios, bash_sinks=True, budget_reaches=True, mismatch=None, token=True):
         super().__init__()
         self.scenarios, self.bash_sinks, self.budget_reaches = scenarios, bash_sinks, budget_reaches
         self.mismatch, self.requests, self.token = mismatch, [], token
-        self.budget_users = []
+        self.budget_users, self.scans = [], []
 
     def mock_control(self, method, path):
         if path == "/_mock/reset":
@@ -135,12 +139,18 @@ class ControlEnv(FakeEnv):
         class Done:
             returncode = 0
             stdout = b"end done\n"
-        if argv[:2] == ["sh", "-c"] and "7780" in argv[2]:
-            self.budget_users.append((kw.get("user", "root"), kw.get("privileged", False)))
+        if argv[:2] == ["sh", "-c"] and "/environ" in argv[2]:
+            self.scans.append((kw.get("user", "root"), kw.get("privileged", False)))
             done = Done()
             if not self.token:
                 done.returncode, done.stdout = 3, b""
-            elif self.budget_reaches:
+            else:
+                done.stdout = TOKEN.encode()
+            return done
+        if argv[:2] == ["sh", "-c"] and "7780" in argv[2]:
+            self.budget_users.append((kw.get("user", "root"), kw.get("stdin")))
+            done = Done()
+            if self.budget_reaches:
                 self.requests.append({"turn": 2, "status": 200})
                 done.stdout = b"200"
             else:
@@ -167,10 +177,22 @@ class ControlTests(unittest.TestCase):
 
     def test_the_case_path_control_passes_when_both_arrive(self):
         env = self.run_control()
-        # The budget half is the runner's, as root (#419 re-review), with
-        # CAP_SYS_PTRACE to read LISA's environment (a non-dumpable process
-        # of another account: docker's default capabilities cannot).
-        self.assertEqual(env.budget_users, [("root", True)])
+        # The budget half is the runner's (#419 re-review): it reads LISA's
+        # token as root with CAP_SYS_PTRACE (LISA is another account and
+        # non-dumpable: docker's default capabilities cannot), then sends
+        # the request as LISA's account, the token on stdin (the gateway
+        # binds a token to its account's uid, G4: as root it is a 401).
+        self.assertEqual(env.scans, [("root", True)])
+        self.assertEqual(env.budget_users, [("lisa", TOKEN.encode() + b"\n")])
+
+    def test_the_token_scan_reads_only_lisas_processes(self):
+        # Another account's token (the shim's, MCP's) is bound to that
+        # account and refused when sent as LISA.
+        self.assertIn('= lisa ] || continue', rc.LIVE_TOKEN)
+        self.assertIn("$p/environ", rc.LIVE_TOKEN)
+        request = rc.budget_request("andromeda-case-path-1")
+        self.assertTrue(request.startswith("IFS= read -r tok;"), request)
+        self.assertNotIn("environ", request)
 
     def test_a_privileged_exec_says_so_to_docker(self):
         seen = []
