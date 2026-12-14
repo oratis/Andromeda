@@ -5,12 +5,13 @@
 //!   Track A runs: the policy engine (the kernel context's rules), the
 //!   supervisor (services stopped, restarted and started while it runs;
 //!   `lisa`), the scheduler, and the checks `policy.load`,
-//!   `service.ready:<name>` and `lisa.health`. The parts of other tracks
-//!   (the gateway, the MCP tool list, the interface panels, the channel
-//!   services) and their checks (`model.route`, `tool.selftest`,
-//!   `packages.present`) have no API to call yet: each port fails, saying
-//!   what is missing, so a change that needs one is rolled back rather
-//!   than taken as verified.
+//!   `service.ready:<name>` and `lisa.health`; `packages.present` through
+//!   the kernel's package step ([`PresentProbe`], when the executor is
+//!   open). The parts of other tracks (the gateway, the MCP tool list, the
+//!   interface panels, the channel services) and their checks
+//!   (`model.route`, `tool.selftest`) have no API to call yet: each port
+//!   fails, saying what is missing, so a change that needs one is rolled
+//!   back rather than taken as verified.
 //! - [`settle`] runs steps 8 and 9 for what T08-8's `apply` (or T08-11's
 //!   `rollback`) made current, under the store's lock, records the result
 //!   in `meta.json`, and only then calls T08-8's `acknowledge` (#282
@@ -70,9 +71,9 @@ pub mod missing {
     pub const UI_PANELS: &str = "interface panels are T13's (T08-16, deferred to v0.3)";
     /// `reload.channels` (T11).
     pub const CHANNELS: &str = "this build runs no channel service (T11 M2 `serve --channels`)";
-    /// `packages.present` (T08-10, Track B).
-    pub const PACKAGES: &str = "querying installed packages through the executor's package \
-        channel (T08-10, Track B)";
+    /// `packages.present` without the executor (T08-10).
+    pub const PACKAGES: &str = "querying installed packages needs the executor, which is not \
+        open here";
 }
 
 /// How much of a check's time the port keeps to say why it ran out (the
@@ -141,6 +142,19 @@ pub struct KernelParts {
     gateway: Option<Arc<crate::gateway::GatewayPorts>>,
     /// The kernel's executor, for `tool.selftest` (T08 §4.8).
     selftests: Option<Arc<dyn crate::selftest::SelftestRunner>>,
+    /// `packages.present`'s query; none without the executor (no package
+    /// step runs then either).
+    present: Option<Arc<dyn PresentProbe>>,
+}
+
+/// `packages.present` (T08 §4.8): whether the packages an activation added
+/// are installed, queried through the executor (T08-10's
+/// `check_present`). `Err` names those missing or that cannot be told.
+pub trait PresentProbe: Send + Sync {
+    fn present<'a>(
+        &'a self,
+        added: &'a [(PackageManager, andromeda_harness::PackageEntry)],
+    ) -> PortFuture<'a, Result<(), String>>;
 }
 
 impl std::fmt::Debug for KernelParts {
@@ -195,7 +209,15 @@ impl KernelParts {
             lisa_loop: StdMutex::new(lisa_loop),
             gateway: None,
             selftests: None,
+            present: None,
         }
+    }
+
+    /// With `packages.present`'s query (the kernel's package step).
+    #[must_use]
+    pub fn with_present(mut self, present: Arc<dyn PresentProbe>) -> Self {
+        self.present = Some(present);
+        self
     }
 
     /// The ports for reloading and verifying `generation`, now current.
@@ -558,7 +580,10 @@ impl CheckPorts for KernelPorts<'_> {
                 crate::selftest::check(self.parts.selftests.as_deref(), &self.parts.paths, &name)
                     .await
             }),
-            Check::PackagesPresent(_) => not_wired(missing::PACKAGES),
+            Check::PackagesPresent(added) => match &self.parts.present {
+                Some(present) => Box::pin(async move { present.present(&added).await }),
+                None => not_wired(missing::PACKAGES),
+            },
         }
     }
 }

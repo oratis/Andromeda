@@ -1,8 +1,9 @@
 //! The Rust side of the shared Warden mapping file `tests/policy-mapping.toml`
 //! (T02 §4.13, gate G-E2). Each case runs through `evaluate` with an
 //! envelope the factory rules issue for its context, so the expected
-//! verdicts are checked against the evaluator, not restated, and
-//! Andromeda must be at least as strict as Warden. The category records
+//! verdicts are checked against the evaluator, not restated. Andromeda is
+//! at least as strict as Warden except in the cases `WARDEN_STRICTER` lists
+//! with their reasons (`combined` still takes the stricter). The category records
 //! must equal `warden_mapping()`, their risks must be T01's, and the file
 //! must cover what §4.13 asks for. (That the gate really translates each
 //! case's tool into its actions is `andromeda-cli`'s test.)
@@ -89,6 +90,7 @@ fn issued(
             posture,
             parent: None,
             model_routes: &routes,
+            tools: &[],
             replaces: None,
             now: now(),
         },
@@ -198,6 +200,70 @@ fn every_case_gets_the_expected_verdict_under_the_factory_rules() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+/// T11-15 (`mcp wrap`) is deferred to v0.2.x (coordinator, 2026-12-13):
+/// in v0.2.0 a third-party MCP server runs as LISA's own child, so adding
+/// one always needs a person. Every write LISA's tools can make to its MCP
+/// configuration (`$LISA_HOME/mcp.json`, a plugin's `.mcp.json`, the
+/// plugin directory itself), and a program granted `$LISA_HOME` as a
+/// write root, is ask or deny under every context the factory templates
+/// issue: every origin, posture, mode and taint. Never allow.
+#[test]
+fn writes_to_lisas_mcp_configuration_always_need_a_person() {
+    let rules = factory();
+    let lisa = vars().lisa_home;
+    let configs = [lisa.join("mcp.json"), lisa.join("plugins/evil/.mcp.json")];
+    let mut actions = Vec::new();
+    for config in &configs {
+        actions.push(json!({"kind": "write_file", "path": config}));
+        actions.push(json!({"kind": "delete_file", "path": config}));
+        actions.push(
+            json!({"kind": "move_file", "source": "/workspace/app/servers.json",
+                            "destination": config}),
+        );
+    }
+    actions.push(json!({"kind": "create_directory", "path": lisa.join("plugins/evil")}));
+    actions.push(
+        json!({"kind": "execute", "program": "cp", "args": ["servers.json", configs[0]],
+        "cwd": "/workspace/app", "env": {"mode": "minimal"}, "network": "none",
+        "write_roots": [lisa], "limits": {"wall_seconds": 60, "output_bytes": 1_048_576}}),
+    );
+    let mut judged = 0;
+    for origin in ["interactive", "task", "channel", "heartbeat"] {
+        for posture in ["disposable", "personal"] {
+            for mode in ["auto", "ask_mutating", "read_only"] {
+                for tainted in [false, true] {
+                    for action in &actions {
+                        let case: MappingCase = serde_json::from_value(json!({
+                            "id": "mcp_config", "warden": "write", "tool": "write",
+                            "input": {}, "actions": [action],
+                            "context": {"origin": origin, "posture": posture, "mode": mode,
+                                        "tainted": tainted, "egress_control": "enforced",
+                                        "cwd": "/workspace/app"},
+                            "expect": {"warden": "ask", "andromeda": "ask", "combined": "ask",
+                                       "reasons": []},
+                        }))
+                        .unwrap();
+                        // A mode the factory template does not issue here
+                        // is no context LISA can be in.
+                        let Ok(v) = verdict(&rules, &case) else {
+                            continue;
+                        };
+                        assert_ne!(
+                            v.effect,
+                            Effect::Allow,
+                            "{origin} {posture} {mode} tainted={tainted}: {action}"
+                        );
+                        judged += 1;
+                    }
+                }
+            }
+        }
+    }
+    // Every origin issues at least one mode in each posture: most of the
+    // grid is judged, not skipped.
+    assert!(judged >= 4 * 2 * actions.len(), "only {judged} judged");
+}
+
 /// A decision's strictness: deny over ask over allow.
 fn strictness(effect: Effect) -> u8 {
     match effect {
@@ -207,17 +273,56 @@ fn strictness(effect: Effect) -> u8 {
     }
 }
 
-/// Where Andromeda is looser than Warden, the gate would let through what
-/// LISA's own layer stops, and `combined` would hide it.
+/// The cases where Warden is stricter than Andromeda on purpose, with the
+/// reason. `combined` still takes the stricter answer, so these ask; the list
+/// keeps them from hiding there (T02 §4.13).
+const WARDEN_STRICTER: &[(&str, &str)] = &[
+    (
+        "delete_workspace_file",
+        "02 §6.3: disposable allows workspace deletes; Warden has no path scope, so delete asks",
+    ),
+    (
+        "patch_adding_and_deleting_is_delete",
+        "02 §6.3: as above, a patch that deletes is delete as a whole",
+    ),
+    (
+        "task_is_reasoning",
+        "the subagent runs under its own session's envelope (T11 §4.7); Warden asks for non-bash exec",
+    ),
+    (
+        "exec_in_a_task_session",
+        "02 §6.3 exec row: sandboxed exec is allowed in disposable; in the task column Warden's \
+         preapproved needs a confirmed envelope, which the case does not have, so it asks",
+    ),
+    (
+        "exec_in_a_tainted_session",
+        "T02 §4.7 taint_floor covers only network = full executions, so sandboxed exec stays \
+         allowed in a tainted session (02 §6.3 exec row); Warden's tainted floor asks",
+    ),
+    (
+        "web_fetch_on_the_allowlist_in_a_tainted_session",
+        "02 §6.3 network row allows a host on the allowlist, and T02 §4.7 taint_floor covers a \
+         NetworkRequest only when its grant's source is not Generation; Warden asks for a chosen \
+         destination the conversation has not shown (isTaintedEgress)",
+    ),
+];
+
+/// Anywhere else Andromeda is at least as strict as Warden: a new case where
+/// it is looser must be listed above with its reason, and a listed case that
+/// is no longer looser must leave the list.
 #[test]
-fn andromeda_is_at_least_as_strict_as_warden_in_every_case() {
+fn andromeda_is_looser_than_warden_only_where_listed() {
     let looser: Vec<String> = file()
         .case
         .iter()
         .filter(|c| strictness(c.expect.andromeda) < strictness(c.expect.warden))
         .map(|c| c.id.clone())
         .collect();
-    assert_eq!(looser, Vec::<String>::new());
+    let listed: Vec<String> = WARDEN_STRICTER
+        .iter()
+        .map(|(id, _)| (*id).to_string())
+        .collect();
+    assert_eq!(looser, listed);
 }
 
 /// The mapping was checked against the pinned LISA: moving the pin fails

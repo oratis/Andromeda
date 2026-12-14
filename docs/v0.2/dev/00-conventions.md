@@ -222,8 +222,8 @@ Android 单 UID，无法用对端凭据区分，改用按主体发放的令牌�
 “主体”一栏是**允许调用的主体**；未列出的主体一律 403 `forbidden`。请求与响应体的定义在所属模块文档里。
 
 **`viewer` 的例外（v0.2.0，协调方决定，2026-12-06）**：一行列了 `viewer` 还不够，只有处理函数为 `viewer` 脱敏、并已登记脱敏器的行才对它提供服务，其余行对 `viewer` 一律 403 `forbidden`（T04 §4.5）。
-v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名单）、`/v2/approvals` 与 `/v2/approvals/{id}`（F04 §5.4）；
-下表其余列了 `viewer` 的行（变更、代际、harness、模型、用量、服务、事件）在登记脱敏器之前对它都是 403。§2.3 的 viewer 一栏同样以此为准。
+v0.2.0 登记的只有 `/v2/health`、`/v2/whoami`、`/v2/audit`（F06 的白名单）、`/v2/approvals` 与 `/v2/approvals/{id}`（F04 §5.4）、`/v2/services`（每个服务只有名称、是否关键与状态，#266）；
+下表其余列了 `viewer` 的行（变更、代际、harness、模型、用量、事件）在登记脱敏器之前对它都是 403。§2.3 的 viewer 一栏同样以此为准。
 
 | 方法 | 路径 | 主体 | 作用 | 模块 |
 |---|---|---|---|---|
@@ -376,6 +376,7 @@ LISA 进程环境里出现的是网关令牌，不是真实 key。
 | `daemon.started`、`daemon.stopping` | 守护进程启动、停止 | T04 |
 | `posture.determined` | 启动时或姿态变化时 | T07 |
 | `session.created`、`session.closed`、`session.tainted`、`session.resigned` | 会话生命周期；`resigned` 为姿态或代际变化后重签信封 | T03 |
+| `session.index_rebuilt` | 会话的调用索引附属文件与内核持有的哈希不符，已从验过的日志重建，会话照常服务（`data`：`session`、`count`（启动以来该会话第几次）、`reason`、`blocks`）；架构变更，协调方 2026-12-13 批准 | T03 |
 | `call.authorized` | 每次授权判定（放行、拒绝、需确认都记） | T02 / T03 |
 | `call.outcome` | 调用结果上报 | T03 |
 | `exec.started`、`exec.finished`、`exec.rejected` | 执行器启动、结束一个进程，或拒绝一次执行请求 | T06 |
@@ -392,6 +393,7 @@ LISA 进程环境里出现的是网关令牌，不是真实 key。
 | `model.request` | 每次模型请求的元数据（服务商、模型、用量、状态），**不含内容** | T05 |
 | `budget.exceeded` | 预算拦截 | T05 |
 | `service.started`、`service.exited`、`service.restarted` | 被监督进程 | T04 |
+| `service.restart_requested` | 人经 `POST /v2/services/{name}/restart` 请求重启：以调用者的主体同步写入，`data = {"service"}`；真正的重启仍由监督器记 `service.restarted` | T04 |
 | `stop_all`、`resume` | 紧急停止与恢复 | T04 |
 | `rescue.invoked` | 使用了救援入口 | T10 |
 | `volume.migrated` | 状态卷 schema 迁移 | T03 |

@@ -24,6 +24,7 @@ pub mod exec;
 pub mod executor;
 pub mod fallback;
 pub mod gateway;
+pub mod harness_route;
 pub mod health_generation;
 pub mod init;
 pub mod kernel;
@@ -31,6 +32,7 @@ pub mod kernel;
 pub mod listen;
 #[cfg(unix)]
 pub mod origin;
+pub mod packages;
 #[cfg(unix)]
 pub mod peer;
 pub mod posture;
@@ -40,6 +42,7 @@ pub mod safe_mode;
 pub mod scheduler;
 pub mod secrets;
 pub mod selftest;
+pub mod services;
 pub mod start;
 pub mod start_recovery;
 pub mod startup;

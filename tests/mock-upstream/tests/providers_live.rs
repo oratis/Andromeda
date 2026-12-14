@@ -354,8 +354,8 @@ fn fake_docker(dir: &Path) -> PathBuf {
     bin
 }
 
-/// #168 review: until the image has `andromeda keys add` (T10-5), T11
-/// defines `lisa_turn` and the live egress relay exists, phase 2 is a
+/// #168 review: until the image has `andromeda keys add` (T10-5) and the
+/// live egress relay exists, phase 2 is a (`lisa_turn` exists since #414)
 /// `skip` (reason `pending`, which never satisfies the gate), with a
 /// warning and exit 0, and the key is never handed to docker.
 #[tokio::test(flavor = "multi_thread")]
@@ -365,10 +365,7 @@ async fn phase_two_is_pending_until_keys_add_and_lisa_turn_exist() {
     }
     let server = server("pending").await;
     let bin = fake_docker(&server.dir);
-    for (keys_exit, missing) in [
-        ("2", "keys-add,lisa-turn,live-egress"),
-        ("0", "lisa-turn,live-egress"),
-    ] {
+    for (keys_exit, missing) in [("2", "keys-add,live-egress"), ("0", "live-egress")] {
         let log = server.dir.join(format!("docker-{keys_exit}.log"));
         let options = Options {
             image: Some(("andromeda:test", &bin)),

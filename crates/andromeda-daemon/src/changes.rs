@@ -47,7 +47,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::approvals::{
-    ApprovalAudit, ApprovalBroker, AuditEntry, ChangeApprovalRequest, State as ItemState, Unsynced,
+    ApprovalAudit, ApprovalBroker, AuditEntry, ChangeApprovalRequest, ChangeFollower,
+    State as ItemState, Unsynced,
 };
 
 /// The record's file inside `kernel/changes/<id>/` (T08-8 keeps
@@ -358,6 +359,26 @@ pub struct Activated {
     pub previous: GenerationId,
 }
 
+/// The reason a rejected change records as its `result` (#386 review): the
+/// last one whose registered effect is a denial, the code that decided
+/// (T02 lists a verdict's other reasons, e.g. `needs_confirmation`, after
+/// it); otherwise the last that is not an approval detail
+/// (`ReasonCode::detail`, which never decides).
+fn deciding(reasons: &[Reason]) -> Option<&Reason> {
+    use andromeda_policy::ReasonCode;
+    let code = |r: &Reason| ReasonCode::from_code(&r.code);
+    reasons
+        .iter()
+        .rev()
+        .find(|r| code(r).is_some_and(|c| c.effect() == andromeda_core::Effect::Deny))
+        .or_else(|| {
+            reasons
+                .iter()
+                .rev()
+                .find(|r| code(r).is_none_or(|c| !c.detail()))
+        })
+}
+
 /// T08-8 refused or failed; `code` is `ApplyError::code()`, or one of
 /// T08-9's: [`VERIFICATION_FAILED`] (rolled back), [`VERIFICATION_UNRECOVERED`]
 /// (current, unverified), or [`APPLY_NOT_WIRED`] and
@@ -387,8 +408,8 @@ pub const VERIFICATION_UNRECOVERED: &str = "verification_unrecovered";
 /// ([`Applier::unwired_part`], then with `details.part`). An apply answers
 /// 503 `apply_unavailable` with this `details.reason`, and the change stays
 /// `approved`, untouched. A production build answers it only for a change
-/// to `packages.toml` (`part: "packages"`), until the package step (#380)
-/// is in.
+/// to `packages.toml` (`part: "packages"`) when its executor service could
+/// not open, so there is no package step.
 pub const APPLY_NOT_WIRED: &str = "not_wired";
 
 /// The applier is wired but the kernel's parts it reloads are not up yet
@@ -700,6 +721,21 @@ impl std::fmt::Debug for ChangeService {
     }
 }
 
+/// The broker's [`ChangeFollower`]: each change whose item moved follows
+/// it at once (T08 §4.6). What fails is logged; the periodic follow
+/// (`change_routes::maintain`) tries again.
+impl ChangeFollower for ChangeService {
+    fn items_moved(&self, changes: Vec<ChangeId>, now: DateTime<Utc>) -> PortFuture<'_, ()> {
+        Box::pin(async move {
+            for change in changes {
+                if let Err(e) = self.sync_change(change, now).await {
+                    tracing::warn!(%change, error = %e, "a change could not follow its item");
+                }
+            }
+        })
+    }
+}
+
 impl ChangeService {
     /// Load every `kernel/changes/<id>/change.json`. A directory without
     /// one (an apply journal alone) is not a change of ours; an unreadable
@@ -946,6 +982,13 @@ impl ChangeService {
                         ChangeState::AwaitingApproval
                     }
                     Requested::Refused { code, message } => {
+                        // The approval details are for the person who
+                        // would approve (T02 §4.5): a request the broker
+                        // refused has none, so they leave the reasons as
+                        // they do for a denied change.
+                        decision.reasons.retain(|r| {
+                            r.code != andromeda_policy::ReasonCode::ToolProgramExposed.as_str()
+                        });
                         decision.reasons.push(Reason {
                             code: code.as_str().to_owned(),
                             message,
@@ -956,10 +999,8 @@ impl ChangeService {
             }
         };
         if next == ChangeState::Rejected {
-            rec.result = decision
-                .reasons
-                .last()
-                .map(|r| json!({"code": r.code, "message": r.message}));
+            rec.result =
+                deciding(&decision.reasons).map(|r| json!({"code": r.code, "message": r.message}));
             rec.decision = Some(decision);
             return self.end(rec, next, None, now).await;
         }
@@ -1065,8 +1106,11 @@ impl ChangeService {
     /// interrupted `submit` left (it holds the write lock throughout, so
     /// nothing else is seen here): it is rejected (`submit_interrupted`)
     /// and an item it made cancelled (`change_rejected`). Idempotent; run
-    /// at start and after every decision and closed session. Returns the
-    /// changes moved.
+    /// at start, every 30 seconds (`change_routes::maintain`) and after
+    /// every change request; the broker has one change follow at once when
+    /// it decides, cancels or expires its item or closes its session
+    /// ([`ChangeFollower`], [`Self::sync_change`]), and `apply` follows
+    /// its change before looking at its state. Returns the changes moved.
     ///
     /// # Errors
     /// A record could not be stored or audited, or an item cancelled.
@@ -1080,37 +1124,61 @@ impl ChangeService {
             .cloned()
             .collect();
         let mut moved = Vec::new();
-        for mut rec in open {
+        for rec in open {
             let id = rec.id;
-            if matches!(rec.state, ChangeState::Proposed | ChangeState::Validated) {
-                self.broker
-                    .cancel_change(id, "change_rejected", now)
-                    .await
-                    .map_err(ChangeError::Unavailable)?;
-                rec.result = Some(json!({"code": "submit_interrupted"}));
-                self.end(rec, ChangeState::Rejected, None, now).await?;
+            if self.follow_locked(rec, now).await?.1 {
                 moved.push(id);
-                continue;
             }
-            // Allowed by T02: no item to follow.
-            let Some(approval) = rec.decision.as_ref().and_then(|d| d.approval) else {
-                continue;
-            };
-            let state = match self.grant(id, approval) {
-                Grant::Granted { .. } if rec.state == ChangeState::AwaitingApproval => {
-                    self.advance(rec, ChangeState::Approved, now)?;
-                    moved.push(id);
-                    continue;
-                }
-                Grant::Pending | Grant::Granted { .. } => continue,
-                Grant::Gone(state) => state,
-                Grant::Foreign => "foreign",
-            };
-            rec.result = Some(not_granted(approval, state));
-            self.end(rec, ChangeState::Rejected, None, now).await?;
-            moved.push(id);
         }
         Ok(moved)
+    }
+
+    /// [`Self::sync`] for one change: whether it moved. A change not
+    /// pending, or unknown, is left as it is.
+    ///
+    /// # Errors
+    /// As [`Self::sync`].
+    pub async fn sync_change(&self, id: ChangeId, now: DateTime<Utc>) -> Result<bool, ChangeError> {
+        let _w = self.writes.lock().await;
+        match self.get(id) {
+            Some(rec) => Ok(self.follow_locked(rec, now).await?.1),
+            None => Ok(false),
+        }
+    }
+
+    /// One record's step of [`Self::sync`], the write lock held: the
+    /// record as it now stands, and whether it moved.
+    async fn follow_locked(
+        &self,
+        mut rec: ChangeRecord,
+        now: DateTime<Utc>,
+    ) -> Result<(ChangeRecord, bool), ChangeError> {
+        if !rec.state.pending() {
+            return Ok((rec, false));
+        }
+        let id = rec.id;
+        if matches!(rec.state, ChangeState::Proposed | ChangeState::Validated) {
+            self.broker
+                .cancel_change(id, "change_rejected", now)
+                .await
+                .map_err(ChangeError::Unavailable)?;
+            rec.result = Some(json!({"code": "submit_interrupted"}));
+            return Ok((self.end(rec, ChangeState::Rejected, None, now).await?, true));
+        }
+        // Allowed by T02: no item to follow.
+        let Some(approval) = rec.decision.as_ref().and_then(|d| d.approval) else {
+            return Ok((rec, false));
+        };
+        let state = match self.grant(id, approval) {
+            Grant::Granted { .. } if rec.state == ChangeState::AwaitingApproval => {
+                return Ok((self.advance(rec, ChangeState::Approved, now)?, true));
+            }
+            Grant::Pending | Grant::Granted { .. } => return Ok((rec, false)),
+            Grant::Gone(state) => state,
+            Grant::Foreign => "foreign",
+        };
+        rec.result = Some(not_granted(approval, state));
+        Ok((self.end(rec, ChangeState::Rejected, None, now).await?, true))
     }
 
     /// `POST /v2/changes/{id}/withdraw` (T08 §4.11): by the proposing
@@ -1222,6 +1290,14 @@ impl ChangeService {
             {
                 return Err(ChangeError::Forbidden);
             }
+            // Its item first (#409 review): what the broker's follower did
+            // not pass on is the change's state before it is looked at: a
+            // follow that failed (logged; the periodic one tries again), no
+            // follower registered (a service opened alone), and a decision
+            // a long-poll waiter saw before the follower moved its change
+            // (the broker wakes waiters as it commits, `send_replace`, and
+            // tells the follower only once its lock is let go).
+            let (rec, _) = self.follow_locked(rec, now).await?;
             match rec.state {
                 ChangeState::Approved => {}
                 s if s.terminal() => return Err(ChangeError::Finished(s.as_str())),
@@ -1258,6 +1334,11 @@ impl ChangeService {
                         let rec = self.end(rec, ChangeState::Rejected, None, now).await?;
                         return Err(ChangeError::Finished(rec.state.as_str()));
                     }
+                    // Pending: only a record `approved` while its item still
+                    // waits, i.e. one changed on disk (`follow_locked` moves
+                    // nothing for it). Foreign: `follow_locked` has just
+                    // rejected it (an item's kind and change never change),
+                    // so this is a second guard, kept.
                     Grant::Pending | Grant::Foreign => {
                         return Err(ChangeError::ApprovalRequired(
                             "approved, not by its own item",

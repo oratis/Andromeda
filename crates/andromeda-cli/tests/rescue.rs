@@ -2290,6 +2290,32 @@ fn rollback_online_tells_an_unknown_generation_from_a_missing_route() {
     }
 }
 
+/// #424 re-review: a factory reset while an import is cut short is refused,
+/// pointing to `state import --resume`: the reset would clear what the
+/// import already put in place.
+#[test]
+fn a_factory_reset_waits_for_an_import_cut_short() {
+    let v = volume();
+    three_generations(&v);
+    let staging = v.paths.home().join(".import-5e0c");
+    fs::create_dir(&staging).unwrap();
+    v.kernel_owned();
+    let kept = v.paths.lisa_home().join("memory/notes.md");
+    fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    fs::write(&kept, "imported\n").unwrap();
+    for level in ["lisa", "all"] {
+        let output = v.rescue(&["--yes", "factory-reset", "--level", level], true);
+        assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+        assert!(
+            text(&output.stderr).contains("state import --resume"),
+            "{}",
+            text(&output.stderr)
+        );
+    }
+    assert!(kept.exists(), "the reset ran");
+    assert!(staging.exists());
+}
+
 /// A daemon answering by request line: the first `(prefix, answers)` whose
 /// prefix starts the line answers with its next `(status, body)`, the last
 /// one again once they run out; status 0 closes the connection without an
