@@ -1372,6 +1372,10 @@ fn the_wizard_enables_local_only_over_the_factory_file() {
             "{name}: {shown}"
         );
         assert!(
+            shown.contains("`andromeda change propose`"),
+            "{name}: {shown}"
+        );
+        assert!(
             shown.contains("The change was withdrawn"),
             "{name}: {shown}"
         );
@@ -1434,6 +1438,12 @@ fn the_wizard_refuses_to_enable_what_the_view_shows_in_the_way() {
         assert_eq!(code, Some(exit), "{name}: {shown}");
         assert!(shown.contains(says), "{name}: {shown}");
         assert!(!shown.contains("Model id: "), "{name}: {shown}");
+        if exit == 1 && !says.starts_with("did not carry") {
+            assert!(
+                shown.contains("`andromeda change propose`"),
+                "{name}: {shown}"
+            );
+        }
         assert_eq!(
             sent(&log, "POST /v2/changes"),
             Vec::<Option<Value>>::new(),
