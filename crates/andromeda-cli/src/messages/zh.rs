@@ -4,8 +4,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    ApprovalsMsg, AuditMsg, BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership,
-    Msg, OpsMsg, RescueMsg, RescueTarget, Step, Who,
+    ApprovalsMsg, AuditMsg, BasisSignal, Code, ConsoleMsg, ConsoleState, DoctorMsg, ExecEnd,
+    ExecMsg, KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget, Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -265,6 +265,7 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } => format!("andromedad 的应答无法读取：{detail}"),
         Msg::InvalidRequest { detail } => format!("请求无法构造：{detail}"),
         Msg::Keys(message) => keys(message),
+        Msg::Console(message) => console(message),
         Msg::Ops(message) => ops(message),
         Msg::Approvals(message) => approvals(message),
         Msg::Audit(message) => audit(message),
@@ -1817,4 +1818,412 @@ fn gib(bytes: u64) -> String {
     #[allow(clippy::cast_precision_loss, reason = "a display value, one decimal")]
     let gib = bytes as f64 / f64::from(1u32 << 30);
     format!("{gib:.1} GiB")
+}
+
+fn console(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::NotOperator { principal } => format!(
+            "console 只给 operator 用；这个账户是 {principal} 主体（见 `andromeda whoami`）"
+        ),
+        ConsoleMsg::NotTerminal => "console 需要 stdin 与 stdout 都是终端".to_owned(),
+        ConsoleMsg::DumbTerminal => "TERM=dumb 时 console 无法绘制".to_owned(),
+        ConsoleMsg::AgentEnvironment { evidence } => {
+            format!("这是 agent 的工作环境（{evidence}），不要在这里做批准")
+        }
+        ConsoleMsg::TopBar { .. } | ConsoleMsg::Tabs { .. } => console_frame(message),
+        ConsoleMsg::ListHeader => {
+            "   ID        种类    风险  污点   剩余     会话      摘要".to_owned()
+        }
+        ConsoleMsg::ListRow { .. } | ConsoleMsg::HandledRow { .. } => console_row(message),
+        ConsoleMsg::ListEmpty => "   没有等人决定的事项。".to_owned(),
+        ConsoleMsg::ListNotServed => "   这个 andromedad 还不提供 /v2/approvals。".to_owned(),
+        ConsoleMsg::ListFilter { filter, shown, total } => {
+            format!("   过滤“{filter}”：{total} 项中的 {shown} 项")
+        }
+        ConsoleMsg::ListKeys => " Enter 详情   d 拒绝   Space 标记   D 拒绝已标记   / 过滤   \
+                                  h 显示已处理   r 刷新   q 退出"
+            .to_owned(),
+        ConsoleMsg::HandledTitle => "   最近处理".to_owned(),
+        ConsoleMsg::HandledNone => "   还没有处理过的事项。".to_owned(),
+        ConsoleMsg::FileHeader { name, op, mode } => format!("── {op} {name} {mode} ──"),
+        ConsoleMsg::FileBinary { size, sha256 } => format!(
+            "   二进制，{} 字节，sha256 {sha256}",
+            size.map_or_else(|| "?".to_owned(), |s| s.to_string())
+        ),
+        ConsoleMsg::FileTruncated => "   （差异超过 64 KiB，在此截断）".to_owned(),
+        ConsoleMsg::DetailEnd => "── 已到末尾 ──".to_owned(),
+        ConsoleMsg::DetailMore { from, to, total } => {
+            format!("── 第 {from}–{to} 行，共 {total} 行 · PgDn 继续 ──")
+        }
+        ConsoleMsg::DetailKeys {
+            can_approve,
+            files,
+            session,
+        } => format!(
+            " {}   d 拒绝   x 原始 JSON{}   Esc 返回",
+            match (can_approve, session) {
+                (true, true) => "a 批准一次   s 本会话内允许",
+                (true, false) => "a 批准一次",
+                (false, _) => "（逐页翻完后才能批准）",
+            },
+            if *files { "   Tab 切换文件" } else { "" }
+        ),
+        ConsoleMsg::ApprovePrompt { .. }
+        | ConsoleMsg::DenyPrompt
+        | ConsoleMsg::DenyMarkedPrompt { .. }
+        | ConsoleMsg::FilterPrompt { .. } => console_prompt(message),
+        ConsoleMsg::Approved { scope, seq } => format!(" 已批准（{scope}）{}", audit_seq(*seq)),
+        ConsoleMsg::Denied { seq } => format!(" 已拒绝{}", audit_seq(*seq)),
+        ConsoleMsg::BatchDenied { denied, refused } => {
+            format!(" 已拒绝 {denied} 项；{refused} 项没有拒绝")
+        }
+        ConsoleMsg::NothingMarked => " 先用 Space 标记事项".to_owned(),
+        ConsoleMsg::ReadToTheEnd => " 先逐页翻完（PgDn）才能批准".to_owned(),
+        ConsoleMsg::ScopeNotOffered { scope } => format!(" 这个事项不提供 {scope} 范围"),
+        ConsoleMsg::Refused { reason } => format!(" 没有做：{reason}"),
+        ConsoleMsg::Help => "   1–7 Tab：切换屏 · j k ↑ ↓ g G PgUp PgDn：移动 · Enter Esc：详情、返回 · \
+                             a s d：批准一次、本会话内允许、拒绝 · Space D：标记、拒绝已标记（没有批量批准）· \
+                             / 过滤 · h 已处理 · x 原始 JSON · c 取消任务 · f 跟随审计 · = 与当前代际对比 · \
+                             R 回滚、重启 · p 固定 · m 标记良好 · S S 紧急停止 · U 恢复 · r 刷新 · q 退出 · 按任意键关闭"
+            .to_owned(),
+        // The screens' lines (T10-16): each helper answers its own and
+        // leaves the rest empty; `no_message_renders_empty` holds them to it.
+        _ => [console_screen, console_state, console_act]
+            .iter()
+            .map(|render| render(message))
+            .find(|text| !text.is_empty())
+            .unwrap_or_default(),
+    }
+}
+
+fn audit_seq(seq: Option<u64>) -> String {
+    seq.map_or_else(String::new, |s| format!("，审计 #{s}"))
+}
+
+fn console_frame(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::TopBar {
+            operator,
+            generation,
+            posture,
+            state,
+            time,
+        } => format!(
+            " Andromeda console · operator {operator} · 代际 {} · {} · {}   {time}",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string()),
+            posture.as_deref().unwrap_or("姿态 ?"),
+            match state {
+                ConsoleState::Running => "● 运行中",
+                ConsoleState::Stopped => "■ 已停止",
+                ConsoleState::Lost => "连接中断，重试中",
+            }
+        ),
+        ConsoleMsg::Tabs { pending, active } => {
+            let pending = pending.map_or_else(|| "?".to_owned(), |n| n.to_string());
+            let names = [
+                format!("1 待确认 {pending}"),
+                "2 任务".to_owned(),
+                "3 审计".to_owned(),
+                "4 预算".to_owned(),
+                "5 代际".to_owned(),
+                "6 服务".to_owned(),
+                "7 紧急停止".to_owned(),
+            ];
+            format!(" {}   ? 帮助  q 退出", super::tab_row(&names, *active))
+        }
+        _ => String::new(),
+    }
+}
+
+fn console_row(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::ListRow {
+            id,
+            kind,
+            risk,
+            tainted,
+            left,
+            session,
+            summary,
+        } => format!(
+            "{id:<9} {kind:<7} {risk:<5} {:<6} {:<8} {session:<9} {summary}",
+            if *tainted { "是" } else { "否" },
+            left.as_deref().unwrap_or("-")
+        ),
+        ConsoleMsg::HandledRow {
+            id,
+            kind,
+            risk,
+            state,
+            session,
+            summary,
+        } => {
+            let state = match state.as_str() {
+                "approved" => "已批准",
+                "denied" => "已拒绝",
+                "expired" => "已过期",
+                "cancelled" => "已取消",
+                other => other,
+            };
+            format!(
+                "   {id:<9} {kind:<7} {risk:<5} {} {session:<9} {summary}",
+                pad_columns(state, 10)
+            )
+        }
+        _ => String::new(),
+    }
+}
+
+/// `text` padded to `columns` terminal columns: a CJK character takes two.
+fn pad_columns(text: &str, columns: usize) -> String {
+    let wide = |c: char| matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}');
+    let used: usize = text.chars().map(|c| if wide(c) { 2 } else { 1 }).sum();
+    format!("{text}{}", " ".repeat(columns.saturating_sub(used)))
+}
+
+fn console_prompt(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::ApprovePrompt {
+            scope,
+            code,
+            typed,
+            tainted,
+        } => format!(
+            " {}批准（{scope}）：输入 {code} 后回车，Esc 取消：{typed}",
+            if *tainted { "会话带污点。" } else { "" }
+        ),
+        ConsoleMsg::DenyPrompt => " 拒绝：回车拒绝，Esc 取消".to_owned(),
+        ConsoleMsg::DenyMarkedPrompt { count } => {
+            format!(" 拒绝已标记的 {count} 项：回车拒绝，Esc 取消")
+        }
+        ConsoleMsg::FilterPrompt { typed } => format!(" 过滤（回车应用，Esc 清除）：{typed}"),
+        _ => String::new(),
+    }
+}
+
+fn console_screen(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::NotServedRoute { route } => format!("   这个 andromedad 还不提供 {route}。"),
+        ConsoleMsg::Loading => "   正在询问 andromedad……".to_owned(),
+        ConsoleMsg::RefreshKeys => " r 刷新   q 退出".to_owned(),
+        ConsoleMsg::TasksHeader => {
+            "   任务      状态                修订  动作  事件   更新时间 意图".to_owned()
+        }
+        ConsoleMsg::TaskRow {
+            id,
+            state,
+            revision,
+            actions,
+            events,
+            updated,
+            intent,
+        } => format!(
+            "{id:<9} {state:<19} {revision:<5} {actions:<5} {events:<6} {updated:<8} {intent}"
+        ),
+        ConsoleMsg::TasksEmpty => "   没有任务。".to_owned(),
+        ConsoleMsg::TasksKeys => {
+            " Enter 详情（最近 50 条事件）   c 取消（转 cancelling）   r 刷新".to_owned()
+        }
+        ConsoleMsg::AuditHeader { follow, filter } => format!(
+            " 跟随 {} · 过滤 {}",
+            if *follow { "●" } else { "○" },
+            filter.as_deref().unwrap_or("无")
+        ),
+        ConsoleMsg::AuditRow {
+            seq,
+            ts,
+            principal,
+            kind,
+            session,
+            summary,
+        } => format!("{seq:<7} {ts:<10} {principal:<9} {kind:<20} {session:<9} {summary}"),
+        ConsoleMsg::AuditEmpty => "   还没有审计记录。".to_owned(),
+        ConsoleMsg::AuditKeys => " f 跟随开关   / 过滤   Enter 记录详情   g/G 首尾".to_owned(),
+        ConsoleMsg::BudgetHeader => {
+            "   范围               请求              输入 token             输出 token             花费"
+                .to_owned()
+        }
+        ConsoleMsg::BudgetScope { scope, key } => match scope.as_str() {
+            "day" => "今日合计".to_owned(),
+            "month" => "本月合计".to_owned(),
+            "session" => format!("会话 {key}"),
+            "source" => format!("来源 {key}"),
+            _ => format!("{scope} {key}"),
+        },
+        ConsoleMsg::BudgetRow {
+            scope,
+            requests,
+            tokens_in,
+            tokens_out,
+            cost,
+            exhausted,
+        } => format!(
+            "   {} {requests:<17} {tokens_in:<22} {tokens_out:<22} {cost}{}",
+            pad_columns(scope, 18),
+            exhausted
+                .as_ref()
+                .map_or_else(String::new, |d| format!("   {d} 已用尽"))
+        ),
+        ConsoleMsg::BudgetProviders { text } => format!("   按服务商：{text}"),
+        ConsoleMsg::BudgetNone => "   没有设了上限的预算。".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn console_state(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::GenerationsHeader => {
+            "    代际  时间         来源                            标记               标题".to_owned()
+        }
+        ConsoleMsg::GenerationRow { .. } => generation_row(message),
+        ConsoleMsg::GenerationsEmpty => "   没有代际。".to_owned(),
+        ConsoleMsg::GenerationsKeys => {
+            " Enter 详情   = 与当前对比   R 回滚到此   p 固定/取消   m 标记良好".to_owned()
+        }
+        ConsoleMsg::ServicesHeader => {
+            "   名称      账户     状态       PID     已运行   窗口内重启 内存".to_owned()
+        }
+        ConsoleMsg::ServiceRow {
+            name,
+            account,
+            state,
+            pid,
+            uptime,
+            restarts,
+            memory,
+        } => format!(
+            "{name:<9} {account:<8} {state:<10} {pid:<7} {uptime:<8} {restarts:<10} {memory}"
+        ),
+        ConsoleMsg::ServicesInternal { text } => format!("   内部：{text}"),
+        ConsoleMsg::ServicesEmpty => "   没有服务。".to_owned(),
+        ConsoleMsg::ServicesKeys => " R 重启所选   l 查看日志尾部   r 刷新".to_owned(),
+        ConsoleMsg::StopState { stopped, since, by } => match (stopped, since, by) {
+            (false, ..) => " 状态：● 运行中".to_owned(),
+            (true, since, by) => format!(
+                " 状态：■ 已停止（{} 起，{}）",
+                since.as_deref().unwrap_or("?"),
+                by.as_deref().unwrap_or("?")
+            ),
+        },
+        ConsoleMsg::StopWill => {
+            " 紧急停止会：终止全部 agent 身份的进程；停止 lisa 与常驻服务；模型网关拒绝一切请求；暂停日程。"
+                .to_owned()
+        }
+        ConsoleMsg::StopWont => {
+            " 不会：删除任何数据、回滚代际、撤销已发出的外部请求。停止状态跨重启保持。".to_owned()
+        }
+        ConsoleMsg::StopKeys { stopped } => if *stopped {
+            " U 恢复（输入确认码）"
+        } else {
+            " S 立即停止（再按一次 S 确认）"
+        }
+        .to_owned(),
+        ConsoleMsg::OverlayKeys => " j/k PgUp/PgDn 移动   Esc 返回".to_owned(),
+        ConsoleMsg::DiffNone => "   没有差异。".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn generation_row(message: &ConsoleMsg) -> String {
+    let ConsoleMsg::GenerationRow {
+        generation,
+        current,
+        good,
+        pinned,
+        review,
+        time,
+        source,
+        title,
+    } = message
+    else {
+        return String::new();
+    };
+    let marks: Vec<&str> = [
+        (*current, "当前"),
+        (*good, "良好"),
+        (*pinned, "已固定"),
+        (*review, "待复核"),
+    ]
+    .into_iter()
+    .filter_map(|(on, word)| on.then_some(word))
+    .collect();
+    let marks = if marks.is_empty() {
+        "-".to_owned()
+    } else {
+        marks.join("、")
+    };
+    let star = if *current { "*" } else { " " };
+    format!(
+        "{star}{generation:<5} {time:<12} {source:<31} {} {title}",
+        pad_columns(&marks, 18)
+    )
+}
+
+fn console_act(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::CancelPrompt { id, to } => {
+            format!(" 把任务 {id} 转为 {to}：回车确认，Esc 取消")
+        }
+        ConsoleMsg::CannotCancel { state } => format!(" {state} 状态的任务不能取消"),
+        ConsoleMsg::RollbackPrompt {
+            generation,
+            code,
+            typed,
+        } => format!(" 回滚到第 {generation} 代：输入 {code} 后回车，Esc 取消：{typed}"),
+        ConsoleMsg::PinPrompt { generation, pin } => format!(
+            " {}第 {generation} 代：回车确认，Esc 取消",
+            if *pin { "固定" } else { "取消固定" }
+        ),
+        ConsoleMsg::MarkGoodPrompt { generation } => {
+            format!(" 把第 {generation} 代标记为良好（并清除待复核）：回车确认，Esc 取消")
+        }
+        ConsoleMsg::RestartPrompt {
+            service,
+            code,
+            typed,
+        } => format!(" 重启 {service}：输入 {code} 后回车，Esc 取消：{typed}"),
+        ConsoleMsg::StopPrompt => " 再按一次 S 立即全部停止，按其他键取消".to_owned(),
+        ConsoleMsg::ResumePrompt { code, typed } => {
+            format!(" 恢复：输入 {code} 后回车，Esc 取消：{typed}")
+        }
+        ConsoleMsg::AuditFilterPrompt { typed } => {
+            format!(" 按种类过滤（回车应用，Esc 清除）：{typed}")
+        }
+        ConsoleMsg::TaskMoved { id, to } => format!(" 任务 {id} 已转为 {to}"),
+        ConsoleMsg::RolledBack { generation } => {
+            format!(" 已回滚：生成了内容同第 {generation} 代的新代际")
+        }
+        ConsoleMsg::PinDone { generation, pin } => format!(
+            " 第 {generation} 代已{}",
+            if *pin { "固定" } else { "取消固定" }
+        ),
+        ConsoleMsg::MarkedGood { generation } => format!(" 第 {generation} 代已标记为良好"),
+        ConsoleMsg::Restarting { service } => format!(" 正在重启 {service}"),
+        ConsoleMsg::StoppedNow => " 已停止。按 U 恢复。".to_owned(),
+        ConsoleMsg::ResumedNow => " 已恢复".to_owned(),
+        ConsoleMsg::AlreadyStopped => " 已经是停止状态".to_owned(),
+        ConsoleMsg::NotStopped => " 没有处于停止状态".to_owned(),
+        ConsoleMsg::LogsLater => " andromedad 还不提供服务日志：请看状态卷上的 logs/".to_owned(),
+        ConsoleMsg::StopUnknown => {
+            " 状态：不知道（andromedad 当前没有回答），S 与 U 都不起作用".to_owned()
+        }
+        ConsoleMsg::ScreenRefused { status, code } => format!("   andromedad 回答 {status} {code}"),
+        ConsoleMsg::TasksUnreadable { count } => {
+            format!("   有 {count} 条任务记录读不了（andromedad 的警告）")
+        }
+        ConsoleMsg::NotConfirmed => " andromedad 回答了，但回答里没有说已经完成".to_owned(),
+        ConsoleMsg::ChangeBase {
+            proposer,
+            base_generation,
+        } => format!("提出者 {proposer}，基于第 {base_generation} 代"),
+        ConsoleMsg::ChangeClassification { text } => format!("归类（计入摘要）：{text}"),
+        ConsoleMsg::ChangeEffects { text } => format!("影响：{text}"),
+        ConsoleMsg::ChangeWarning { text } => format!("警告：{text}"),
+        ConsoleMsg::PasteCancelled => " 粘贴会取消提示：请手动输入确认码".to_owned(),
+        ConsoleMsg::NoCode => " 无法生成确认码：不能批准".to_owned(),
+        ConsoleMsg::MesgFailed { error } => {
+            format!(" 其他用户仍能向这个终端写入（mesg n 失败：{error}）")
+        }
+        _ => String::new(),
+    }
 }

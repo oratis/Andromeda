@@ -240,6 +240,40 @@ fn taint(input: &Value, call: CallId) -> Option<Value> {
         .then(|| json!({"source": {"kind": "web", "reference": "curl", "call": call.to_string()}}))
 }
 
+/// The binary's translation of a generation tool's call, simplified: the
+/// tool's program with the input as its last argument; only `repo_digest`
+/// is a tool.
+fn tool_action(name: &str, input: &Value) -> Result<Action, String> {
+    if !matches!(name, "repo_digest" | "list_todos") {
+        return Err(format!("{name} is not a tool of the current generation"));
+    }
+    Ok(Action::Execute {
+        program: format!("/srv/andromeda-home/harness/tools/{name}/run"),
+        args: vec![
+            "--json".into(),
+            andromeda_core::encoding::canonical_json::to_string(input),
+        ],
+        cwd: PathBuf::from("/workspace"),
+        env: EnvPolicy::Minimal,
+        network: NetworkNeed::None,
+        write_roots: Vec::new(),
+        limits: ExecLimits {
+            wall_seconds: 60,
+            cpu_seconds: None,
+            memory_bytes: Some(268_435_456),
+            max_processes: None,
+            output_bytes: 1_048_576,
+        },
+    })
+}
+
+/// `repo_digest` declares `taint_output = "repository"`.
+fn tool_taint(name: &str, _: &Value, call: CallId) -> Option<Value> {
+    (name == "repo_digest").then(
+        || json!({"source": {"kind": "repository", "reference": name, "call": call.to_string()}}),
+    )
+}
+
 /// A server process: one execution table, one call table.
 struct Server {
     daemon: Daemon,
@@ -256,10 +290,26 @@ impl Server {
                 session: session.map(str::to_owned),
                 tokens: vec!["agw_secret_token_value_000000".to_owned()],
                 tools: crate::tools(),
-                exec: Some(ExecSupport::new(action, taint)),
+                exec: Some(ExecSupport::new(action, taint).with_tools(tool_action, tool_taint)),
             },
             calls: CallTable::default(),
         }
+    }
+
+    /// Calls generation tool `name`, as the server does: one handler, the
+    /// name in the context.
+    fn call_harness(&self, name: &'static str, input: &Value) -> Value {
+        let cancelled = AtomicBool::new(false);
+        let context = CallContext::new(
+            &self.daemon,
+            &self.config,
+            "2025-06-18",
+            &cancelled,
+            &self.calls,
+        )
+        .naming(name);
+        let tool = harness_tool(name, "[harness tool] a digest", json!({"type": "object"}));
+        (tool.handler)(&context, input)
     }
 
     fn call(&self, tool: &str, input: &Value) -> Value {
@@ -1563,4 +1613,168 @@ fn summaries_lose_bidi_controls_and_counts_come_from_the_exit() {
     let server = Server::new(daemon, None);
     let result = server.call("andromeda_exec", &json!({"argv": ["make"]}));
     assert_eq!(result["structuredContent"]["stdout_bytes_total"], 1_203_311);
+}
+
+/// T09 §4.6, T09-7: a generation tool's call claims the hook's call for
+/// `mcp__andromeda__<name>` and sends `/v2/exec` the gate's action for it,
+/// byte for byte; its output comes back fenced. One that exits non-zero,
+/// or is killed, answers `isError: true`.
+#[test]
+fn a_harness_tool_runs_the_gates_action_and_fails_unless_it_exits_zero() {
+    let daemon = Daemon::default();
+    finished(&daemon, "3 files changed\n", 0);
+    finished(&daemon, "", 3);
+    let killed = daemon.process();
+    for line in [
+        accepted(EXEC),
+        started(),
+        json!({"event": "exit", "exec": EXEC, "reason": "timeout", "exit_code": null,
+            "signal": "KILL", "wall_ms": 60_000, "truncated": false, "error": null}),
+    ] {
+        killed.send(line).unwrap();
+    }
+    let server = Server::new(daemon, None);
+    let input = json!({"path": "/workspace/app"});
+    let result = server.call_harness("repo_digest", &input);
+    assert_eq!(result["isError"], false, "{}", text(&result));
+    assert!(
+        text(&result).contains("3 files changed"),
+        "{}",
+        text(&result)
+    );
+    assert!(
+        text(&result).contains("andromeda:repo_digest/stdout"),
+        "{}",
+        text(&result)
+    );
+    let claims = server.daemon.bodies("/v2/sessions/claim");
+    assert_eq!(claims[0]["match"]["tool"], "mcp__andromeda__repo_digest");
+    assert_eq!(
+        claims[0]["match"]["input_digest"],
+        crate::input_digest(&input)
+    );
+    let exec = &server.daemon.bodies("/v2/exec")[0];
+    assert_eq!(
+        exec["action"],
+        json!(tool_action("repo_digest", &input).unwrap())
+    );
+    assert_eq!(
+        (exec["session"].as_str(), exec["call"].as_str()),
+        (Some(SESSION), Some(CLAIMED))
+    );
+    assert_eq!(
+        (exec["stdin"].as_str(), exec["tty"].as_bool()),
+        (Some("none"), Some(false))
+    );
+
+    let failed = server.call_harness("repo_digest", &input);
+    assert_eq!(failed["isError"], true, "{}", text(&failed));
+    assert!(text(&failed).contains("exit code 3"), "{}", text(&failed));
+    let timed_out = server.call_harness("repo_digest", &input);
+    assert_eq!(timed_out["isError"], true, "{}", text(&timed_out));
+    assert!(text(&timed_out).contains("timeout"), "{}", text(&timed_out));
+}
+
+/// T09 §4.3 for a generation tool (`ANDROMEDA_SESSION`, no hook call): the
+/// tool authorizes `mcp__andromeda__<name>` with the gate's action and a
+/// one-line summary of its input, records the taint its manifest declares
+/// before the process runs, and on `ask` names the approval and the tool
+/// to call again.
+#[test]
+fn a_harness_tool_authorizes_itself_with_its_own_name_and_taint() {
+    let daemon = Daemon {
+        claim: json!({"session": SESSION, "call": null}),
+        decisions: Mutex::new([ask(), allow()].into()),
+        ..Daemon::default()
+    };
+    finished(&daemon, "ok\n", 0);
+    let server = Server::new(daemon, Some(SESSION));
+    // JSON escapes the controls; a bidirectional override it keeps is
+    // blanked, so the approval reads as the input it is.
+    let input = json!({"path": "/workspace/app", "note": "line\none\u{202e}gpj.exe"});
+    let first = server.call_harness("repo_digest", &input);
+    assert_eq!(first["isError"], true);
+    assert!(
+        text(&first).contains(&format!(
+            "approval {APPROVAL}. Once it is approved, call repo_digest again with the same input"
+        )),
+        "{}",
+        text(&first)
+    );
+    assert!(!server.daemon.paths().contains(&"/v2/exec".to_owned()));
+    let second = server.call_harness("repo_digest", &input);
+    assert_eq!(second["isError"], false, "{}", text(&second));
+    let requests = server
+        .daemon
+        .bodies(&format!("/v2/sessions/{SESSION}/authorize"));
+    assert_eq!(requests[0]["tool"], "mcp__andromeda__repo_digest");
+    assert_eq!(
+        requests[0]["actions"],
+        json!([tool_action("repo_digest", &input).unwrap()])
+    );
+    assert_eq!(
+        requests[0]["summary"],
+        r#"repo_digest: {"note":"line\none gpj.exe","path":"/workspace/app"}"#
+    );
+    assert_eq!(requests[0]["call"], requests[1]["call"]);
+    let taints = server
+        .daemon
+        .bodies(&format!("/v2/sessions/{SESSION}/taint"));
+    assert_eq!(taints.len(), 1);
+    assert_eq!(taints[0]["source"]["kind"], "repository");
+    assert_eq!(taints[0]["source"]["call"], requests[1]["call"]);
+    let order = server.daemon.paths();
+    let tainted = order.iter().position(|p| p.ends_with("/taint")).unwrap();
+    let ran = order.iter().position(|p| p == "/v2/exec").unwrap();
+    assert!(tainted < ran, "{order:?}");
+}
+
+/// Adversarial (T09 §4.6): a name the gate does not translate to one of the
+/// generation's tools (removed since the listing, or never one) is refused
+/// before anything is claimed or run.
+#[test]
+fn a_harness_tool_the_gate_does_not_know_runs_nothing() {
+    let server = Server::new(Daemon::default(), None);
+    let result = server.call_harness("gone_since_listing", &json!({}));
+    assert_eq!(result["isError"], true);
+    assert!(
+        text(&result).contains("not a tool of the current generation"),
+        "{}",
+        text(&result)
+    );
+    let asked = server.daemon.paths();
+    assert!(
+        !asked
+            .iter()
+            .any(|p| p == "/v2/exec" || p.ends_with("/claim")),
+        "{asked:?}"
+    );
+}
+
+/// #392 review: a remembered call belongs to its tool. `repo_digest` asked
+/// for `{}`; `list_todos` called with `{}` gets a call of its own, so it
+/// cannot use (or spend) the other tool's approval, and `repo_digest`'s
+/// retry still finds its own.
+#[test]
+fn two_harness_tools_with_the_same_input_keep_their_own_calls() {
+    let daemon = Daemon {
+        claim: json!({"session": SESSION, "call": null}),
+        decisions: Mutex::new([ask(), allow(), allow()].into()),
+        ..Daemon::default()
+    };
+    finished(&daemon, "", 0);
+    finished(&daemon, "", 0);
+    let server = Server::new(daemon, Some(SESSION));
+    let asked = server.call_harness("repo_digest", &json!({}));
+    assert_eq!(asked["isError"], true);
+    let other = server.call_harness("list_todos", &json!({}));
+    assert_eq!(other["isError"], false, "{}", text(&other));
+    let retried = server.call_harness("repo_digest", &json!({}));
+    assert_eq!(retried["isError"], false, "{}", text(&retried));
+    let requests = server
+        .daemon
+        .bodies(&format!("/v2/sessions/{SESSION}/authorize"));
+    assert_eq!(requests[1]["tool"], "mcp__andromeda__list_todos");
+    assert_ne!(requests[1]["call"], requests[0]["call"]);
+    assert_eq!(requests[2]["call"], requests[0]["call"]);
 }

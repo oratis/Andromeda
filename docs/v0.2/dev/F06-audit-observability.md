@@ -173,6 +173,8 @@ operator、host、viewer 可调（00 §4.3），三者看到的内容相同。
 
 ### 3.5 `audit verify`：按哈希链校验
 
+`audit verify` 只校验内核审计日志（`kernel/audit/`）。会话日志在启动恢复与每次完整读取时从创世起整条校验（关闭会话的载入或 `GET`、`find_newest`、冷路径的整条扫描回退），见 T03 §4.3.3；按需校验会话日志另行跟进。
+
 依据（T03 §4.3.1、§4.4）：分段 `kernel/audit/<首序号,20 位补零>.jsonl` 按首序号排列，链跨分段连续；每条的 `prev` 是上一行**不含结尾换行符的原始字节**的 sha256，首条为 64 个 `0`；
 清理早期分段时先写 `audit.pruned`，再向 `audit/anchors.jsonl` 追加 `{"pruned_through_seq","last_hash","ts"}`，再删文件。
 `anchors.jsonl` 里另有带 `type` 的行：`quarantined`（隔离后跳号接续，T03 §4.4.3）与 `verified`（全量校验通过），清理锚点没有 `type`。算法：

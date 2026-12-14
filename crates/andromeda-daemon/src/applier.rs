@@ -29,13 +29,13 @@
 //! - before steps 13 and 14 have parts to reload ([`PartsCell`] empty):
 //!   [`COMPONENTS_NOT_READY`], the change still `approved`.
 //!
-//! **Not yet:** a change that touches `packages.toml` is refused before it
-//! moves ([`Applier::unwired_part`]: 503 `apply_unavailable`,
-//! `details.part: "packages"`), and stays `approved`, untouched; the check
-//! in `run` is a second line. T08-10's package step in
-//! `andromedad` (a [`PackageStep`] over `ExecRunner`, and the apt packages
-//! each generation owns) is a later PR. Without it the step could not run,
-//! and a rollback could not undo what a package step installed.
+//! **Packages:** T08-10's package step runs through the executor
+//! (`crate::packages::ExecPackages`). Only without an executor service is a
+//! change that touches `packages.toml` refused before it moves
+//! ([`Applier::unwired_part`]: 503 `apply_unavailable`,
+//! `details.part: "packages"`), staying `approved`, untouched; the check in
+//! `run` is a second line: without the step the change could not run, and a
+//! rollback could not undo what a package step installed.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -87,15 +87,24 @@ pub struct KernelApplier {
     paths: Paths,
     audit: AuditLog,
     parts: PartsCell,
+    /// T08-10's package step over the executor; `None` without an executor
+    /// service, when a change to `packages.toml` is refused before it moves.
+    packages: Option<Arc<crate::packages::ExecPackages>>,
 }
 
 impl KernelApplier {
     #[must_use]
-    pub const fn new(paths: Paths, audit: AuditLog, parts: PartsCell) -> Self {
+    pub const fn new(
+        paths: Paths,
+        audit: AuditLog,
+        parts: PartsCell,
+        packages: Option<Arc<crate::packages::ExecPackages>>,
+    ) -> Self {
         Self {
             paths,
             audit,
             parts,
+            packages,
         }
     }
 
@@ -111,18 +120,22 @@ impl KernelApplier {
                  and 14): apply it again once the kernel serves",
             ));
         };
-        if touches_packages(change.proposal()) {
+        if self.packages.is_none() && touches_packages(change.proposal()) {
             return Err(failure(
                 APPLY_NOT_WIRED,
-                "a change to packages.toml cannot be applied yet: the package step in \
-                 andromedad is not wired (T08-10)",
+                "a change to packages.toml cannot be applied here: the executor service is \
+                 not open, so andromedad has no package step (T08-10)",
             ));
         }
         let store = GenerationStore::open(&self.paths.generations_dir())
             .map_err(|e| failure("internal", format!("the generation store: {e}")))?;
         let layout = layout(&self.paths)?;
+        let packages: Arc<dyn PackageStep + Send + Sync> = match &self.packages {
+            Some(step) => Arc::clone(step) as Arc<dyn PackageStep + Send + Sync>,
+            None => Arc::new(NoPackages),
+        };
         let applied = {
-            let (store, layout) = (store.clone(), layout.clone());
+            let (store, layout, packages) = (store.clone(), layout.clone(), Arc::clone(&packages));
             let (id, proposal, digest, tainted) = (
                 change.change(),
                 change.proposal().clone(),
@@ -140,7 +153,7 @@ impl KernelApplier {
                         tainted,
                         now,
                     },
-                    &NoPackages,
+                    &*packages,
                 )
             })
             .await
@@ -188,14 +201,34 @@ impl KernelApplier {
         let settle = Settle {
             store,
             layout,
-            packages: Arc::new(NoPackages) as Arc<dyn PackageStep + Send + Sync>,
+            // A rollback runs the package step backwards.
+            packages,
             audit: Arc::new(self.audit.clone()),
-            // No package change reaches here (see the module).
-            apt_deferred: false,
+            // apt waits for the next start when the run deferred it: read
+            // from the run's own report, not asked of the channel again,
+            // which may have changed since (#380 review).
+            apt_deferred: applied
+                .packages
+                .as_ref()
+                .is_some_and(|(_, run)| deferred_apt(run)),
         };
         let settled = activation::settle(&settle, &*parts, &applied, now).await;
         answer(settled, activated, &*parts)
     }
+}
+
+/// Whether the package run deferred an apt step to the next start, by its
+/// report. One that cannot be read is taken as not deferred: the apt
+/// installs are then checked as present, and fail verification, the safe
+/// side.
+fn deferred_apt(run: &andromeda_harness::apply::PackageRun) -> bool {
+    use andromeda_harness::package_apply::{ApplyReport, Step};
+    serde_json::from_value::<ApplyReport>(run.0.clone()).is_ok_and(|report| {
+        report
+            .deferred
+            .iter()
+            .any(|s| matches!(s, Step::Apt { .. }))
+    })
 }
 
 /// The change service's answer for how the activation settled (T08-9).
@@ -209,8 +242,8 @@ impl KernelApplier {
 ///   but the change's record still says `applied`: a known gap, closed by
 ///   step 8's PR (the record settled `rolled_back`);
 /// - a rollback whose own verification failed (`RolledBack`, `again`
-///   failed) is not a change's: it stays current, and nothing shows it
-///   until Track A's health check (`generation.current_verified`).
+///   failed) is not a change's: it stays current, and the health check
+///   shows it (`generation.current_verified: false`, `degraded`, #385).
 fn answer(
     settled: Settled,
     activated: Activated,
@@ -267,7 +300,7 @@ impl Applier for KernelApplier {
     /// module): it stays `approved`, no journal, no generation, its
     /// approval unused.
     fn unwired_part(&self, proposal: &Proposal) -> Option<&'static str> {
-        touches_packages(proposal).then_some("packages")
+        (self.packages.is_none() && touches_packages(proposal)).then_some("packages")
     }
 
     fn apply<'a>(
@@ -377,6 +410,28 @@ mod tests {
 
     use super::*;
     use crate::reload::Verification;
+
+    /// Settle checks apt installs as present unless the run's own report
+    /// deferred them.
+    #[test]
+    fn apt_is_deferred_when_the_report_says_so() {
+        use andromeda_harness::apply::PackageRun;
+        use andromeda_harness::package_apply::{ApplyReport, Step};
+        let run = |report: &ApplyReport| PackageRun(serde_json::to_value(report).unwrap());
+        let apt = Step::Apt {
+            operation: andromeda_executor::proto::AptOperation::Install,
+            packages: vec!["ripgrep".into()],
+        };
+        let deferred = ApplyReport {
+            deferred: vec![apt],
+            ..ApplyReport::default()
+        };
+        assert!(deferred_apt(&run(&deferred)));
+        assert!(!deferred_apt(&run(&ApplyReport::default())));
+        assert!(!deferred_apt(&PackageRun(
+            serde_json::json!({"unknown": 1})
+        )));
+    }
 
     /// Records what the context was told is current.
     #[derive(Default)]

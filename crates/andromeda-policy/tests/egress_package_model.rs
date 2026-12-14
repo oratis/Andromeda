@@ -475,10 +475,10 @@ fn a_model_grant_budget_stops_model_calls() {
         130,
         json!({"type":"model","provider":"anthropic","models":["*"]}),
     );
-    limited.budget = Some(andromeda_core::Budget {
+    limited.budget = Some(Box::new(andromeda_core::Budget {
         requests: Some(1),
         ..Default::default()
-    });
+    }));
     f.grant_usage.insert(
         limited.id,
         andromeda_core::Usage {

@@ -1209,6 +1209,7 @@ fn whitelist(kind: &str) -> &'static [&'static str] {
         ("call.authorized", _) => &["effect", "risk", "reason_codes", "tool"],
         ("call.outcome", _) => &["status", "duration_ms"],
         ("model.request", _) => &["provider", "model", "status", "tokens_in", "tokens_out"],
+        ("session.index_rebuilt", _) => &["count", "reason", "blocks"],
         (_, "session") => &["origin", "mode", "reason"],
         (_, "exec") => &["exit_code", "duration_ms", "profile"],
         (_, "approval" | "change" | "generation") => {
@@ -1235,6 +1236,8 @@ const KEYS: &[&str] = &[
     "origin",
     "mode",
     "reason",
+    "count",
+    "blocks",
     "exit_code",
     "profile",
     "kind",

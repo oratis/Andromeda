@@ -282,6 +282,8 @@ pub(crate) enum Msg {
     InvalidRequest { detail: String },
     /// `andromeda keys` (T10 §4.6.1, F01 §3.5).
     Keys(KeysMsg),
+    /// `andromeda console` (T10 §4.7).
+    Console(ConsoleMsg),
     /// `andromeda services`, `stop` and `resume` (T10 §4.6.6).
     Ops(OpsMsg),
     /// `andromeda approvals` (T10 §4.6.3).
@@ -807,6 +809,307 @@ pub(crate) enum OpsMsg {
     ResumeIncomplete { detail: String },
     /// `services restart` with no name, `.` or `..`.
     BadService,
+}
+
+/// The console's tab row: the active one in brackets (T10 §4.7).
+pub(crate) fn tab_row(names: &[String], active: usize) -> String {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            if i + 1 == active {
+                format!("[{name}]")
+            } else {
+                name.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+/// What the console's top bar says about andromedad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConsoleState {
+    Running,
+    Stopped,
+    /// The connection dropped; retrying.
+    Lost,
+}
+
+/// The lines of `andromeda console` (T10 §4.7). Text from andromedad is
+/// sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConsoleMsg {
+    NotOperator {
+        principal: String,
+    },
+    NotTerminal,
+    DumbTerminal,
+    AgentEnvironment {
+        evidence: String,
+    },
+    TopBar {
+        operator: String,
+        generation: Option<u64>,
+        posture: Option<String>,
+        state: ConsoleState,
+        time: String,
+    },
+    Tabs {
+        pending: Option<usize>,
+        active: usize,
+    },
+    ListHeader,
+    ListRow {
+        id: String,
+        kind: String,
+        risk: String,
+        tainted: bool,
+        left: Option<String>,
+        session: String,
+        summary: String,
+    },
+    ListEmpty,
+    ListNotServed,
+    ListFilter {
+        filter: String,
+        shown: usize,
+        total: usize,
+    },
+    ListKeys,
+    HandledTitle,
+    HandledRow {
+        id: String,
+        kind: String,
+        risk: String,
+        state: String,
+        session: String,
+        summary: String,
+    },
+    HandledNone,
+    FileHeader {
+        name: String,
+        op: String,
+        mode: String,
+    },
+    FileBinary {
+        size: Option<u64>,
+        sha256: String,
+    },
+    FileTruncated,
+    DetailEnd,
+    DetailMore {
+        from: usize,
+        to: usize,
+        total: usize,
+    },
+    DetailKeys {
+        can_approve: bool,
+        files: bool,
+        session: bool,
+    },
+    ChangeBase {
+        proposer: String,
+        base_generation: String,
+    },
+    ChangeClassification {
+        text: String,
+    },
+    ChangeEffects {
+        text: String,
+    },
+    ChangeWarning {
+        text: String,
+    },
+    PasteCancelled,
+    NoCode,
+    MesgFailed {
+        error: String,
+    },
+    ApprovePrompt {
+        scope: String,
+        code: String,
+        typed: String,
+        tainted: bool,
+    },
+    DenyPrompt,
+    DenyMarkedPrompt {
+        count: usize,
+    },
+    FilterPrompt {
+        typed: String,
+    },
+    Approved {
+        scope: String,
+        seq: Option<u64>,
+    },
+    Denied {
+        seq: Option<u64>,
+    },
+    BatchDenied {
+        denied: usize,
+        refused: usize,
+    },
+    NothingMarked,
+    ReadToTheEnd,
+    ScopeNotOffered {
+        scope: String,
+    },
+    Refused {
+        reason: String,
+    },
+    Help,
+    NotServedRoute {
+        route: String,
+    },
+    Loading,
+    RefreshKeys,
+    TasksHeader,
+    TaskRow {
+        id: String,
+        state: String,
+        revision: String,
+        actions: String,
+        events: String,
+        updated: String,
+        intent: String,
+    },
+    TasksEmpty,
+    TasksKeys,
+    AuditHeader {
+        follow: bool,
+        filter: Option<String>,
+    },
+    AuditRow {
+        seq: String,
+        ts: String,
+        principal: String,
+        kind: String,
+        session: String,
+        summary: String,
+    },
+    AuditEmpty,
+    AuditKeys,
+    BudgetHeader,
+    BudgetScope {
+        scope: String,
+        key: String,
+    },
+    BudgetRow {
+        scope: String,
+        requests: String,
+        tokens_in: String,
+        tokens_out: String,
+        cost: String,
+        exhausted: Option<String>,
+    },
+    BudgetProviders {
+        text: String,
+    },
+    BudgetNone,
+    GenerationsHeader,
+    GenerationRow {
+        generation: String,
+        current: bool,
+        good: bool,
+        pinned: bool,
+        review: bool,
+        time: String,
+        source: String,
+        title: String,
+    },
+    GenerationsEmpty,
+    GenerationsKeys,
+    ServicesHeader,
+    ServiceRow {
+        name: String,
+        account: String,
+        state: String,
+        pid: String,
+        uptime: String,
+        restarts: String,
+        memory: String,
+    },
+    ServicesInternal {
+        text: String,
+    },
+    ServicesEmpty,
+    ServicesKeys,
+    StopState {
+        stopped: bool,
+        since: Option<String>,
+        by: Option<String>,
+    },
+    StopWill,
+    StopWont,
+    StopKeys {
+        stopped: bool,
+    },
+    OverlayKeys,
+    DiffNone,
+    CancelPrompt {
+        id: String,
+        to: String,
+    },
+    CannotCancel {
+        state: String,
+    },
+    RollbackPrompt {
+        generation: u64,
+        code: String,
+        typed: String,
+    },
+    PinPrompt {
+        generation: u64,
+        pin: bool,
+    },
+    MarkGoodPrompt {
+        generation: u64,
+    },
+    RestartPrompt {
+        service: String,
+        code: String,
+        typed: String,
+    },
+    StopPrompt,
+    ResumePrompt {
+        code: String,
+        typed: String,
+    },
+    AuditFilterPrompt {
+        typed: String,
+    },
+    TaskMoved {
+        id: String,
+        to: String,
+    },
+    RolledBack {
+        generation: u64,
+    },
+    PinDone {
+        generation: u64,
+        pin: bool,
+    },
+    MarkedGood {
+        generation: u64,
+    },
+    Restarting {
+        service: String,
+    },
+    StoppedNow,
+    ResumedNow,
+    AlreadyStopped,
+    NotStopped,
+    LogsLater,
+    StopUnknown,
+    ScreenRefused {
+        status: u16,
+        code: String,
+    },
+    TasksUnreadable {
+        count: usize,
+    },
+    NotConfirmed,
 }
 
 /// The lines of `andromeda keys`. Every text that came from the daemon or
@@ -1572,6 +1875,7 @@ mod tests {
             Msg::UnreadableResponse { .. } => "UnreadableResponse",
             Msg::InvalidRequest { .. } => "InvalidRequest",
             Msg::Keys(keys) => keys_variant(keys),
+            Msg::Console(console) => console_variant(console),
             Msg::Ops(ops) => match ops {
                 OpsMsg::ServicesHeader => "Ops::ServicesHeader",
                 OpsMsg::ServicesFooter { .. } => "Ops::ServicesFooter",
@@ -1642,6 +1946,105 @@ mod tests {
             Msg::Exec(_) => "Exec",
             Msg::Doctor(_) => "Doctor",
             Msg::Rescue(_) => "Rescue",
+        }
+    }
+
+    fn console_variant(message: &ConsoleMsg) -> &'static str {
+        match message {
+            ConsoleMsg::NotOperator { .. } => "Console::NotOperator",
+            ConsoleMsg::NotTerminal => "Console::NotTerminal",
+            ConsoleMsg::DumbTerminal => "Console::DumbTerminal",
+            ConsoleMsg::AgentEnvironment { .. } => "Console::AgentEnvironment",
+            ConsoleMsg::TopBar { .. } => "Console::TopBar",
+            ConsoleMsg::Tabs { .. } => "Console::Tabs",
+            ConsoleMsg::ListHeader => "Console::ListHeader",
+            ConsoleMsg::ListRow { .. } => "Console::ListRow",
+            ConsoleMsg::ListEmpty => "Console::ListEmpty",
+            ConsoleMsg::ListNotServed => "Console::ListNotServed",
+            ConsoleMsg::ListFilter { .. } => "Console::ListFilter",
+            ConsoleMsg::ListKeys => "Console::ListKeys",
+            ConsoleMsg::HandledTitle => "Console::HandledTitle",
+            ConsoleMsg::HandledRow { .. } => "Console::HandledRow",
+            ConsoleMsg::HandledNone => "Console::HandledNone",
+            ConsoleMsg::FileHeader { .. } => "Console::FileHeader",
+            ConsoleMsg::FileBinary { .. } => "Console::FileBinary",
+            ConsoleMsg::FileTruncated => "Console::FileTruncated",
+            ConsoleMsg::DetailEnd => "Console::DetailEnd",
+            ConsoleMsg::DetailMore { .. } => "Console::DetailMore",
+            ConsoleMsg::DetailKeys { .. } => "Console::DetailKeys",
+            ConsoleMsg::ChangeBase { .. } => "Console::ChangeBase",
+            ConsoleMsg::ChangeClassification { .. } => "Console::ChangeClassification",
+            ConsoleMsg::ChangeEffects { .. } => "Console::ChangeEffects",
+            ConsoleMsg::ChangeWarning { .. } => "Console::ChangeWarning",
+            ConsoleMsg::PasteCancelled => "Console::PasteCancelled",
+            ConsoleMsg::NoCode => "Console::NoCode",
+            ConsoleMsg::MesgFailed { .. } => "Console::MesgFailed",
+            ConsoleMsg::ApprovePrompt { .. } => "Console::ApprovePrompt",
+            ConsoleMsg::DenyPrompt => "Console::DenyPrompt",
+            ConsoleMsg::DenyMarkedPrompt { .. } => "Console::DenyMarkedPrompt",
+            ConsoleMsg::FilterPrompt { .. } => "Console::FilterPrompt",
+            ConsoleMsg::Approved { .. } => "Console::Approved",
+            ConsoleMsg::Denied { .. } => "Console::Denied",
+            ConsoleMsg::BatchDenied { .. } => "Console::BatchDenied",
+            ConsoleMsg::NothingMarked => "Console::NothingMarked",
+            ConsoleMsg::ReadToTheEnd => "Console::ReadToTheEnd",
+            ConsoleMsg::ScopeNotOffered { .. } => "Console::ScopeNotOffered",
+            ConsoleMsg::Refused { .. } => "Console::Refused",
+            ConsoleMsg::Help => "Console::Help",
+            ConsoleMsg::NotServedRoute { .. } => "Console::NotServedRoute",
+            ConsoleMsg::Loading => "Console::Loading",
+            ConsoleMsg::RefreshKeys => "Console::RefreshKeys",
+            ConsoleMsg::TasksHeader => "Console::TasksHeader",
+            ConsoleMsg::TaskRow { .. } => "Console::TaskRow",
+            ConsoleMsg::TasksEmpty => "Console::TasksEmpty",
+            ConsoleMsg::TasksKeys => "Console::TasksKeys",
+            ConsoleMsg::AuditHeader { .. } => "Console::AuditHeader",
+            ConsoleMsg::AuditRow { .. } => "Console::AuditRow",
+            ConsoleMsg::AuditEmpty => "Console::AuditEmpty",
+            ConsoleMsg::AuditKeys => "Console::AuditKeys",
+            ConsoleMsg::BudgetHeader => "Console::BudgetHeader",
+            ConsoleMsg::BudgetScope { .. } => "Console::BudgetScope",
+            ConsoleMsg::BudgetRow { .. } => "Console::BudgetRow",
+            ConsoleMsg::BudgetProviders { .. } => "Console::BudgetProviders",
+            ConsoleMsg::BudgetNone => "Console::BudgetNone",
+            ConsoleMsg::GenerationsHeader => "Console::GenerationsHeader",
+            ConsoleMsg::GenerationRow { .. } => "Console::GenerationRow",
+            ConsoleMsg::GenerationsEmpty => "Console::GenerationsEmpty",
+            ConsoleMsg::GenerationsKeys => "Console::GenerationsKeys",
+            ConsoleMsg::ServicesHeader => "Console::ServicesHeader",
+            ConsoleMsg::ServiceRow { .. } => "Console::ServiceRow",
+            ConsoleMsg::ServicesInternal { .. } => "Console::ServicesInternal",
+            ConsoleMsg::ServicesEmpty => "Console::ServicesEmpty",
+            ConsoleMsg::ServicesKeys => "Console::ServicesKeys",
+            ConsoleMsg::StopState { .. } => "Console::StopState",
+            ConsoleMsg::StopWill => "Console::StopWill",
+            ConsoleMsg::StopWont => "Console::StopWont",
+            ConsoleMsg::StopKeys { .. } => "Console::StopKeys",
+            ConsoleMsg::OverlayKeys => "Console::OverlayKeys",
+            ConsoleMsg::DiffNone => "Console::DiffNone",
+            ConsoleMsg::CancelPrompt { .. } => "Console::CancelPrompt",
+            ConsoleMsg::CannotCancel { .. } => "Console::CannotCancel",
+            ConsoleMsg::RollbackPrompt { .. } => "Console::RollbackPrompt",
+            ConsoleMsg::PinPrompt { .. } => "Console::PinPrompt",
+            ConsoleMsg::MarkGoodPrompt { .. } => "Console::MarkGoodPrompt",
+            ConsoleMsg::RestartPrompt { .. } => "Console::RestartPrompt",
+            ConsoleMsg::StopPrompt => "Console::StopPrompt",
+            ConsoleMsg::ResumePrompt { .. } => "Console::ResumePrompt",
+            ConsoleMsg::AuditFilterPrompt { .. } => "Console::AuditFilterPrompt",
+            ConsoleMsg::TaskMoved { .. } => "Console::TaskMoved",
+            ConsoleMsg::RolledBack { .. } => "Console::RolledBack",
+            ConsoleMsg::PinDone { .. } => "Console::PinDone",
+            ConsoleMsg::MarkedGood { .. } => "Console::MarkedGood",
+            ConsoleMsg::Restarting { .. } => "Console::Restarting",
+            ConsoleMsg::StoppedNow => "Console::StoppedNow",
+            ConsoleMsg::ResumedNow => "Console::ResumedNow",
+            ConsoleMsg::AlreadyStopped => "Console::AlreadyStopped",
+            ConsoleMsg::NotStopped => "Console::NotStopped",
+            ConsoleMsg::LogsLater => "Console::LogsLater",
+            ConsoleMsg::StopUnknown => "Console::StopUnknown",
+            ConsoleMsg::ScreenRefused { .. } => "Console::ScreenRefused",
+            ConsoleMsg::TasksUnreadable { .. } => "Console::TasksUnreadable",
+            ConsoleMsg::NotConfirmed => "Console::NotConfirmed",
         }
     }
 
@@ -1924,6 +2327,100 @@ mod tests {
         "ClosedWithoutAnswer",
         "Code",
         "ConnectFailed",
+        "Console::AgentEnvironment",
+        "Console::AlreadyStopped",
+        "Console::ApprovePrompt",
+        "Console::Approved",
+        "Console::AuditEmpty",
+        "Console::AuditFilterPrompt",
+        "Console::AuditHeader",
+        "Console::AuditKeys",
+        "Console::AuditRow",
+        "Console::BatchDenied",
+        "Console::BudgetHeader",
+        "Console::BudgetNone",
+        "Console::BudgetProviders",
+        "Console::BudgetRow",
+        "Console::BudgetScope",
+        "Console::CancelPrompt",
+        "Console::CannotCancel",
+        "Console::ChangeBase",
+        "Console::ChangeClassification",
+        "Console::ChangeEffects",
+        "Console::ChangeWarning",
+        "Console::Denied",
+        "Console::DenyMarkedPrompt",
+        "Console::DenyPrompt",
+        "Console::DetailEnd",
+        "Console::DetailKeys",
+        "Console::DetailMore",
+        "Console::DiffNone",
+        "Console::DumbTerminal",
+        "Console::FileBinary",
+        "Console::FileHeader",
+        "Console::FileTruncated",
+        "Console::FilterPrompt",
+        "Console::GenerationRow",
+        "Console::GenerationsEmpty",
+        "Console::GenerationsHeader",
+        "Console::GenerationsKeys",
+        "Console::HandledNone",
+        "Console::HandledRow",
+        "Console::HandledTitle",
+        "Console::Help",
+        "Console::ListEmpty",
+        "Console::ListFilter",
+        "Console::ListHeader",
+        "Console::ListKeys",
+        "Console::ListNotServed",
+        "Console::ListRow",
+        "Console::Loading",
+        "Console::LogsLater",
+        "Console::MarkGoodPrompt",
+        "Console::MarkedGood",
+        "Console::MesgFailed",
+        "Console::NoCode",
+        "Console::NotConfirmed",
+        "Console::NotOperator",
+        "Console::NotServedRoute",
+        "Console::NotStopped",
+        "Console::NotTerminal",
+        "Console::NothingMarked",
+        "Console::OverlayKeys",
+        "Console::PasteCancelled",
+        "Console::PinDone",
+        "Console::PinPrompt",
+        "Console::ReadToTheEnd",
+        "Console::RefreshKeys",
+        "Console::Refused",
+        "Console::RestartPrompt",
+        "Console::Restarting",
+        "Console::ResumePrompt",
+        "Console::ResumedNow",
+        "Console::RollbackPrompt",
+        "Console::RolledBack",
+        "Console::ScopeNotOffered",
+        "Console::ScreenRefused",
+        "Console::ServiceRow",
+        "Console::ServicesEmpty",
+        "Console::ServicesHeader",
+        "Console::ServicesInternal",
+        "Console::ServicesKeys",
+        "Console::StopKeys",
+        "Console::StopPrompt",
+        "Console::StopState",
+        "Console::StopUnknown",
+        "Console::StopWill",
+        "Console::StopWont",
+        "Console::StoppedNow",
+        "Console::Tabs",
+        "Console::TaskMoved",
+        "Console::TaskRow",
+        "Console::TasksEmpty",
+        "Console::TasksHeader",
+        "Console::TasksKeys",
+        "Console::TasksUnreadable",
+        "Console::TopBar",
         "DaemonSaid",
         "Doctor",
         "Exec",
@@ -2486,6 +2983,360 @@ mod tests {
         );
         samples.extend(exec_samples().into_iter().map(Msg::Exec));
         samples.extend(doctor_samples().into_iter().map(Msg::Doctor));
+        samples.extend(
+            vec![
+                ConsoleMsg::NotOperator {
+                    principal: "viewer".into(),
+                },
+                ConsoleMsg::NotTerminal,
+                ConsoleMsg::DumbTerminal,
+                ConsoleMsg::AgentEnvironment {
+                    evidence: "ANDROMEDA_SESSION is set".into(),
+                },
+                ConsoleMsg::TopBar {
+                    operator: "alice".into(),
+                    generation: Some(17),
+                    posture: Some("disposable/full/enforced".into()),
+                    state: ConsoleState::Running,
+                    time: "15:21:44Z".into(),
+                },
+                ConsoleMsg::TopBar {
+                    operator: "alice".into(),
+                    generation: None,
+                    posture: None,
+                    state: ConsoleState::Stopped,
+                    time: "15:21:44Z".into(),
+                },
+                ConsoleMsg::TopBar {
+                    operator: "alice".into(),
+                    generation: None,
+                    posture: None,
+                    state: ConsoleState::Lost,
+                    time: "15:21:44Z".into(),
+                },
+                ConsoleMsg::Tabs {
+                    pending: Some(2),
+                    active: 1,
+                },
+                ConsoleMsg::Tabs {
+                    pending: None,
+                    active: 3,
+                },
+                ConsoleMsg::ListHeader,
+                ConsoleMsg::ListRow {
+                    id: "0b6f2c1e".into(),
+                    kind: "call".into(),
+                    risk: "L3".into(),
+                    tainted: true,
+                    left: Some("08:41".into()),
+                    session: "7979a783".into(),
+                    summary: "git push origin main".into(),
+                },
+                ConsoleMsg::ListRow {
+                    id: "5d21aa07".into(),
+                    kind: "change".into(),
+                    risk: "L3".into(),
+                    tainted: false,
+                    left: None,
+                    session: "-".into(),
+                    summary: "repo_digest".into(),
+                },
+                ConsoleMsg::ListEmpty,
+                ConsoleMsg::ListNotServed,
+                ConsoleMsg::ListFilter {
+                    filter: "git".into(),
+                    shown: 1,
+                    total: 2,
+                },
+                ConsoleMsg::ListKeys,
+                ConsoleMsg::HandledTitle,
+                ConsoleMsg::HandledRow {
+                    id: "a41c9f03".into(),
+                    kind: "call".into(),
+                    risk: "L3".into(),
+                    state: "denied".into(),
+                    session: "7979a783".into(),
+                    summary: "curl -X POST https://hooks.example.net/".into(),
+                },
+                ConsoleMsg::HandledRow {
+                    id: "c0ffee00".into(),
+                    kind: "change".into(),
+                    risk: "L2".into(),
+                    state: "expired".into(),
+                    session: "-".into(),
+                    summary: "repo_digest".into(),
+                },
+                ConsoleMsg::HandledNone,
+                ConsoleMsg::FileHeader {
+                    name: "andromeda:tools/repo_digest/tool.toml".into(),
+                    op: "put".into(),
+                    mode: "0644".into(),
+                },
+                ConsoleMsg::FileBinary {
+                    size: Some(20480),
+                    sha256: "77ab".into(),
+                },
+                ConsoleMsg::FileBinary {
+                    size: None,
+                    sha256: String::new(),
+                },
+                ConsoleMsg::FileTruncated,
+                ConsoleMsg::DetailEnd,
+                ConsoleMsg::DetailMore {
+                    from: 1,
+                    to: 9,
+                    total: 31,
+                },
+                ConsoleMsg::DetailKeys {
+                    can_approve: true,
+                    files: false,
+                    session: true,
+                },
+                ConsoleMsg::DetailKeys {
+                    can_approve: false,
+                    files: true,
+                    session: false,
+                },
+                ConsoleMsg::ApprovePrompt {
+                    scope: "once".into(),
+                    code: "KQTW".into(),
+                    typed: "KQ".into(),
+                    tainted: true,
+                },
+                ConsoleMsg::DenyPrompt,
+                ConsoleMsg::ChangeBase {
+                    proposer: "\"harness\"".into(),
+                    base_generation: "17".into(),
+                },
+                ConsoleMsg::ChangeClassification {
+                    text: r#"{"direction":"neutral","executable":true,"ring":"ring2"}"#.into(),
+                },
+                ConsoleMsg::ChangeEffects {
+                    text: r#"{"restarts":["lisa"]}"#.into(),
+                },
+                ConsoleMsg::ChangeWarning {
+                    text: r#"{"code":"secret_missing","severity":"warning"}"#.into(),
+                },
+                ConsoleMsg::PasteCancelled,
+                ConsoleMsg::NoCode,
+                ConsoleMsg::MesgFailed {
+                    error: "Operation not permitted (os error 1)".into(),
+                },
+                ConsoleMsg::DenyMarkedPrompt { count: 3 },
+                ConsoleMsg::FilterPrompt {
+                    typed: "git".into(),
+                },
+                ConsoleMsg::Approved {
+                    scope: "session".into(),
+                    seq: Some(48231),
+                },
+                ConsoleMsg::Denied { seq: None },
+                ConsoleMsg::BatchDenied {
+                    denied: 2,
+                    refused: 1,
+                },
+                ConsoleMsg::NothingMarked,
+                ConsoleMsg::ReadToTheEnd,
+                ConsoleMsg::ScopeNotOffered {
+                    scope: "session".into(),
+                },
+                ConsoleMsg::Refused {
+                    reason: "the item is no longer pending (approved)".into(),
+                },
+                ConsoleMsg::Help,
+                ConsoleMsg::NotServedRoute {
+                    route: "/v2/usage".into(),
+                },
+                ConsoleMsg::Loading,
+                ConsoleMsg::RefreshKeys,
+                ConsoleMsg::TasksHeader,
+                ConsoleMsg::TaskRow {
+                    id: "4c1d9e20".into(),
+                    state: "running".into(),
+                    revision: "7".into(),
+                    actions: "3".into(),
+                    events: "12".into(),
+                    updated: "15:20Z".into(),
+                    intent: "Inspect /workspace/repo".into(),
+                },
+                ConsoleMsg::TasksEmpty,
+                ConsoleMsg::TasksKeys,
+                ConsoleMsg::AuditHeader {
+                    follow: true,
+                    filter: Some("call.".into()),
+                },
+                ConsoleMsg::AuditHeader {
+                    follow: false,
+                    filter: None,
+                },
+                ConsoleMsg::AuditRow {
+                    seq: "48236".into(),
+                    ts: "15:21:07Z".into(),
+                    principal: "harness".into(),
+                    kind: "call.authorized".into(),
+                    session: "7979a783".into(),
+                    summary: "execute: cargo test → allow".into(),
+                },
+                ConsoleMsg::AuditEmpty,
+                ConsoleMsg::AuditKeys,
+                ConsoleMsg::BudgetHeader,
+                ConsoleMsg::BudgetScope {
+                    scope: "day".into(),
+                    key: "2026-12-03".into(),
+                },
+                ConsoleMsg::BudgetScope {
+                    scope: "month".into(),
+                    key: "2026-12".into(),
+                },
+                ConsoleMsg::BudgetScope {
+                    scope: "session".into(),
+                    key: "7979a783".into(),
+                },
+                ConsoleMsg::BudgetScope {
+                    scope: "source".into(),
+                    key: "heartbeat".into(),
+                },
+                ConsoleMsg::BudgetRow {
+                    scope: "Today".into(),
+                    requests: "212/2k".into(),
+                    tokens_in: "1.84M/10M ██░░░░░░".into(),
+                    tokens_out: "96k/1M █░░░░░░░".into(),
+                    cost: "$3.12".into(),
+                    exhausted: None,
+                },
+                ConsoleMsg::BudgetRow {
+                    scope: "Session 7979a783".into(),
+                    requests: "200/200".into(),
+                    tokens_in: "402k".into(),
+                    tokens_out: "18k".into(),
+                    cost: "—".into(),
+                    exhausted: Some("requests".into()),
+                },
+                ConsoleMsg::BudgetProviders {
+                    text: "anthropic 198 · openrouter 14 (failed 14)".into(),
+                },
+                ConsoleMsg::BudgetNone,
+                ConsoleMsg::GenerationsHeader,
+                ConsoleMsg::GenerationRow {
+                    generation: "17".into(),
+                    current: true,
+                    good: false,
+                    pinned: false,
+                    review: true,
+                    time: "12-03 15:20".into(),
+                    source: "change 5d21aa07 (harness)".into(),
+                    title: "repo_digest".into(),
+                },
+                ConsoleMsg::GenerationRow {
+                    generation: "16".into(),
+                    current: false,
+                    good: true,
+                    pinned: true,
+                    review: false,
+                    time: "12-03 11:02".into(),
+                    source: "change 91c04e2b (operator)".into(),
+                    title: "routes".into(),
+                },
+                ConsoleMsg::GenerationsEmpty,
+                ConsoleMsg::GenerationsKeys,
+                ConsoleMsg::ServicesHeader,
+                ConsoleMsg::ServiceRow {
+                    name: "lisa".into(),
+                    account: "harness".into(),
+                    state: "ready".into(),
+                    pid: "412".into(),
+                    uptime: "2h13m".into(),
+                    restarts: "0".into(),
+                    memory: "212 MiB".into(),
+                },
+                ConsoleMsg::ServicesInternal {
+                    text: "gateway ready · spawner ready".into(),
+                },
+                ConsoleMsg::ServicesEmpty,
+                ConsoleMsg::ServicesKeys,
+                ConsoleMsg::StopState {
+                    stopped: false,
+                    since: None,
+                    by: None,
+                },
+                ConsoleMsg::StopState {
+                    stopped: true,
+                    since: Some("15:02Z".into()),
+                    by: Some("operator".into()),
+                },
+                ConsoleMsg::StopWill,
+                ConsoleMsg::StopWont,
+                ConsoleMsg::StopKeys { stopped: false },
+                ConsoleMsg::StopKeys { stopped: true },
+                ConsoleMsg::OverlayKeys,
+                ConsoleMsg::DiffNone,
+                ConsoleMsg::CancelPrompt {
+                    id: "4c1d9e20".into(),
+                    to: "cancelling".into(),
+                },
+                ConsoleMsg::CannotCancel {
+                    state: "succeeded".into(),
+                },
+                ConsoleMsg::RollbackPrompt {
+                    generation: 15,
+                    code: "KQTW".into(),
+                    typed: "K".into(),
+                },
+                ConsoleMsg::PinPrompt {
+                    generation: 16,
+                    pin: true,
+                },
+                ConsoleMsg::PinPrompt {
+                    generation: 16,
+                    pin: false,
+                },
+                ConsoleMsg::MarkGoodPrompt { generation: 17 },
+                ConsoleMsg::RestartPrompt {
+                    service: "lisa".into(),
+                    code: "KQTW".into(),
+                    typed: String::new(),
+                },
+                ConsoleMsg::StopPrompt,
+                ConsoleMsg::ResumePrompt {
+                    code: "KQTW".into(),
+                    typed: "KQT".into(),
+                },
+                ConsoleMsg::AuditFilterPrompt {
+                    typed: "approval.".into(),
+                },
+                ConsoleMsg::TaskMoved {
+                    id: "4c1d9e20".into(),
+                    to: "cancelling".into(),
+                },
+                ConsoleMsg::RolledBack { generation: 15 },
+                ConsoleMsg::PinDone {
+                    generation: 16,
+                    pin: true,
+                },
+                ConsoleMsg::PinDone {
+                    generation: 16,
+                    pin: false,
+                },
+                ConsoleMsg::MarkedGood { generation: 17 },
+                ConsoleMsg::Restarting {
+                    service: "lisa".into(),
+                },
+                ConsoleMsg::StoppedNow,
+                ConsoleMsg::ResumedNow,
+                ConsoleMsg::AlreadyStopped,
+                ConsoleMsg::NotStopped,
+                ConsoleMsg::LogsLater,
+                ConsoleMsg::StopUnknown,
+                ConsoleMsg::ScreenRefused {
+                    status: 503,
+                    code: "storage_unavailable".into(),
+                },
+                ConsoleMsg::TasksUnreadable { count: 2 },
+                ConsoleMsg::NotConfirmed,
+            ]
+            .into_iter()
+            .map(Msg::Console),
+        );
         samples.extend(rescue_samples().into_iter().map(Msg::Rescue));
         samples
     }
@@ -4068,6 +4919,21 @@ mod tests {
         assert_eq!(sampled, name_set(VARIANTS));
     }
 
+    /// No message says nothing, in either language: the console's helpers
+    /// answer only their own variants and leave the rest empty.
+    #[test]
+    fn no_message_renders_empty() {
+        for message in samples() {
+            for lang in [Lang::En, Lang::Zh] {
+                assert!(
+                    !message.render(lang).trim().is_empty(),
+                    "{} is empty in {lang:?}",
+                    variant(&message)
+                );
+            }
+        }
+    }
+
     /// The Chinese catalog is Chinese: every message has CJK text, apart
     /// from the few that are only names and numbers in both languages.
     #[test]
@@ -4082,6 +4948,16 @@ mod tests {
                     | Msg::WhoamiLine { listener: None, .. }
                     // andromedad's own wording of a key, under a translated title.
                     | Msg::Approvals(ApprovalsMsg::ConfirmsForSessionKey { .. })
+                    // A file's operation, path and mode, above its diff;
+                    // rows of andromedad's names and numbers, under a
+                    // translated header line.
+                    | Msg::Console(
+                        ConsoleMsg::FileHeader { .. }
+                            | ConsoleMsg::TaskRow { .. }
+                            | ConsoleMsg::AuditRow { .. }
+                            | ConsoleMsg::ServiceRow { .. }
+                            | ConsoleMsg::BudgetRow { .. }
+                    )
             );
             assert!(cjk(&zh) || same_in_both, "untranslated: {zh}");
             assert!(!zh.contains('\n'), "one line: {zh:?}");
