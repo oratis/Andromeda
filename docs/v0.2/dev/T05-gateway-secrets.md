@@ -1205,7 +1205,8 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 `limit` 只列有限的维度；`exhausted` 为第一个用尽的维度名或 `null`；未启用价格表时 `cost_usd_micros` 为 `null`。
 
 **现状（T05-13，[`views/`](../../../crates/andromeda-gateway/src/views/mod.rs)）**：三个只读端点的 JSON 由 `views::providers`、`views::routes`、`views::usage` 生成，形状是 `views` 里的线上 DTO（`ProvidersView`、`RoutesView`、`UsageView`，00 §8），各有 golden（`golden/view_*.json`）。
-**`andromedad` 还没有路由它们**（按角色路由并给出代际号随网关接入，Track A）；`/v2/usage` 需要 `Metering`，#203 合入之后才可以接（#201 的约定）。与上文的出入与补充（#212 评审后）：
+`andromedad` 路由了 `/v2/usage`（发布项 41，T04 §4.3 第 10 步）：响应体就是 `views::usage` 的，`viewer` 因没有脱敏器得到 403；内核的账本适配器（`KernelLedger`）只有小时桶，按会话的问法（`by=session`、`session=`）答 503 `storage_unavailable`。
+另外两个读接口随 #453 路由。与上文的出入与补充（#212 评审后）：
 
 - **`/v2/models/providers`**：`last_probe` 取自密钥元数据（T05-12 写入），只在记录里的 `provider` 就是本服务商时显示（注册表不要求 secret 名唯一，别的服务商的探测不算）；不需要 key 的服务商 `secret_present` 为 `null`；`degraded` 由 `andromedad` 传入。
 - **`/v2/models/routes`**：

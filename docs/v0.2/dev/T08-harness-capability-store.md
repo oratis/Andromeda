@@ -919,6 +919,14 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 
 - `POST /v2/generations/rollback`（operator、host），请求体 `{"to": 15}`：生成第 N+1 代，其清单等于第 15 代的清单，
   来源记为 `rollback`。**代际号永不回退**，历史完整保留。之后走 §4.8 的第 4 步起的全部流程，包括验证。
+  **现状（发布项 41）**：经生产 `Applier` 的同一顺序（`Applier::roll_back`）：T08-11 的 `rollback`（提出者为调用方 `operator` 或 `host`，软件包步骤照做），
+  同步写 `generation.activated`（`source: "rollback"`、`to`、`by`、`previous`），再 T04-11 的结算（重载、验证、确认日志），不建变更记录。
+  回答 200 `{"generation","previous","to","verify"}`（`verify` 是新一代 `meta.json` 的验证结果；验证没做成而仍是当前代时另有 `code`、`message`，与已应用但未验证的变更相同）。
+  拒绝：目标不存在 404 `generation_unknown`（`andromeda rescue` 据此与没有路由的 404 区分，T10 §4.8）；目标就是当前或覆盖相同 409 `nothing_to_roll_back`；
+  `generation_conflict`、`drift_pending`、`recovery_pending` 409；部件没起来 503 `apply_unavailable`；请求体不是 `{"to": N}` 400。
+  回滚自己验证失败时按 #378 的升级：结算再回滚到它之前那一代，答 422 `invalid_change`（`details.reason` 为 `verification_failed`），审计 `generation.rolled_back`；
+  那次回滚的验证也失败时它留在当前，是给人的待处理项，health 显示 `generation.current_verified: false` 与 `degraded`（#385）。
+  测试 `tests/generations_api.rs` 的 `a_rollback_activates_verifies_and_settles`、`a_rollback_that_fails_its_verification_is_the_persons_item`；会重启 `lisa` 的回滚与任何这样的激活一样受发布项 45 的锁问题影响（这里的测试不跑真正的预检）。
 - 启动时回退：当前代际未标记良好，且上次运行留下了关键服务崩溃循环的标记 → 激活 `good` 指向的代际（生成新代际，来源 `rollback`）。
 - `pin` / `unpin`：被固定的代际不参与清理。
 - `mark-good`：手动标记；或观察期结束且期间没有关键服务进入 `Failed` 时自动标记。
@@ -1032,6 +1040,15 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 `GET /v2/generations/{a}/diff/{b}`：与预览相同的 `files` 结构，表示从 a 到 b 的变化。
 `POST /v2/generations/{n}/pin`、`/unpin`、`/mark-good`：返回更新后的 `{"current":…,"good":…,"pinned":[…]}`。
 
+**现状（发布项 41，第一部分）**：列表、单代、差异三个读接口与回滚已挂上（[`generations_api.rs`](../../../crates/andromeda-daemon/src/generations_api.rs)），形状由 golden [`tests/golden/generations_api.json`](../../../crates/andromeda-daemon/tests/golden/generations_api.json) 锁定：
+- **列表**：顶层 `current`、`good`、`pinned`、`generations`，新到旧；`generations` 每项是该代完整的 `meta.json`（上面例子的字段的超集：另有 `verify`、`session`、`factory_conflicts`，`andromeda gen list` 读 `verify.ok`）。
+  `limit` 为 1–1000，默认 50；`before` 是代际号，只列更早的；别的参数、重复的参数、读不懂的值一律 400。`?limit=1` 就是 `andromeda rescue` 与在线 `reset-routes` 读 `current`、`good` 的那一问。
+- **单代**：`{"meta": <meta.json>, "entries": [<清单条目>]}`，条目照存储的样子（`domain`、`path`、`op` 为 `put` 或 `whiteout`，`put` 另有 `mode`、`sha256`、`size`）；没有这一代 404 `not_found`，不是代际号 400。
+- **差异**：T08-12 的 `generation_diff` 原样（`{"factory"?: {"from","to"}, "files": […]}`）；任一代不存在 404。
+- **回滚**：见 §4.10 的现状。
+- 主体按端点表：读接口除 `tool` 外都可（`viewer` 没有脱敏器，403：`meta.json` 带会话 ID），回滚只给 operator、host（紧急停止时也可）。存储读不出答 503 `storage_unavailable`，`details.reason` 为 `generations`。
+- `pin`、`unpin`、`mark-good` 随第二部分（目前 404，登记在 `endpoints::UNSERVED`）。
+
 `GET /v2/harness`：按 harness 部件分组的当前能力。
 
 ```json
@@ -1056,7 +1073,7 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 ```
 
 `component` 的取值与 [目标架构 §4.2](../02-target-architecture.md) 的映射表一致。出厂层的条目 `source` 为 `factory`。
-**现状**：andromedad 已挂上这一行，原样返回 `harness_view` 的结果；`viewer` 暂答 403（还没有脱敏器，T04-13）。其余 `/v2/generations*` 读接口仍是 404。
+**现状**：andromedad 已挂上这一行，原样返回 `harness_view` 的结果；`viewer` 暂答 403（还没有脱敏器，T04-13）。`/v2/generations*` 的读接口与回滚见上面的现状（发布项 41）。
 
 ### 4.12 失败路径
 
