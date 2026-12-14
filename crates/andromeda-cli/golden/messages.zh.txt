@@ -420,6 +420,7 @@
 [Approvals::Approved] 已批准（session）。
 [Approvals::Denied] 已拒绝。审计序号 48232。
 [Approvals::Denied] 已拒绝。
+[Approvals::Withdrawn] 已撤销 a1b2c3d4：没有做出决定就撤回了它，等待它的一方被拒绝，什么都没有授予（审计为 approval.cancelled）。
 [Approvals::Replaced] 该事项在显示之后变了（andromedad 记的摘要不同）；请重新查看。
 [Approvals::AgentSurface] andromedad 拒绝了：这个终端属于 agent 的桌面（controlling tty /dev/pts/3 owned by agent）。请在操作员自己的终端里决定。
 [Approvals::AgentSurfaceNoNewPrivs] andromedad 拒绝了：当前 shell 带着 no_new_privs，与 agent 起的每个进程一样，所以不接受从这里做出的决定（process 4242 runs with no_new_privs, as every spawn of the privileged helper does）。常见原因：容器以 --security-opt no-new-privileges 启动（docker exec 进来的 shell 会继承），或终端是从带 NoNewPrivileges= 的 systemd 单元里起的。请换一个不带它的 shell 来批准。
