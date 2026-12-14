@@ -698,7 +698,7 @@ class SbomTests(unittest.TestCase):
 # reports them (sorted), each a pending step with its reason (#245).
 DOCTOR_PENDING = ",".join("DOCTOR_" + name for name in
                           ["APPROVALS", "DISK", "POSTURE_LISA_WEB",
-                           "PROVIDERS", "SANDBOX", "SERVICES"])
+                           "PROVIDERS", "SANDBOX"])
 
 FAKE_DOCKER = r'''#!PYTHON
 import io, json, os, sys, tarfile
@@ -910,7 +910,10 @@ if command == "exec":
             if doctor == "started_and_failed":
                 offline["startup_failure"] = {"step": 5, "code": "x"}
             say(json.dumps({"health": None, "offline": offline, "checks": checks[:1]}) + "\n", 3)
-        pending = ["sandbox", "services", "approvals", "disk", "operator_tty"]
+        # GET /v2/services is served (#266): its services check answers; the
+        # sandbox one waits for the spawner in its components.
+        checks.append({"name": "services", "status": "pass", "message": ""})
+        pending = ["sandbox", "approvals", "disk", "operator_tty"]
         if doctor == "posture_not_served":
             pending.append("posture")
         if doctor == "providers_served":

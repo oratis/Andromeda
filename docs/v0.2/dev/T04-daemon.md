@@ -158,8 +158,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
 - `--check` 目前做第 1 步与第 3 步的权限部分：`kernel` 必须是目录；其下目录宽于 0700、文件宽于 0600，或出现符号链接、FIFO、套接字、设备，即 `kernel_permissions`，报第一处并计数。
   账户解析（第 2 步，不含“自身 UID”）与 `volume_owner` 已在 T04-2 加入；`VERSION`（第 4 步）随 T04-4 与 T03 的迁移接入。
 - **过渡期**：自 T04-4 起，`--config`（或 `ANDROMEDA_CONFIG`，00 §6）不带 `--check` 即执行 v2 启动序列（§4.3 现状）；两者都没有时仍按 v0.1 的命令行参数启动任务接口，
-  因为 VM 单元与足迹测量（T12、T17）还在用它们（单元不设 `ANDROMEDA_CONFIG`）。T04-5 已把任务接口挂到新端点表（下文 §4.5 现状）；
-  v0.1 参数要等 VM 单元、`tests/footprint/measure-daemon.py` 与 `andromeda-cli` 的 `taskd` 改用控制 socket 后再删（各属 Track B、C，删除与它们同一个 PR）。
+  因为 VM 单元（T12）还在用它们（单元不设 `ANDROMEDA_CONFIG`，仍用 `ANDROMEDA_LISTEN` 等 v0.1 变量）；足迹测量（T17）自 #391 起测 cli 镜像里按部署文件启动的 v2 内核，已不用它们。T04-5 已把任务接口挂到新端点表（下文 §4.5 现状）；
+  v0.1 参数要等 VM 单元与 `andromeda-cli` 的 `taskd` 改用控制 socket 后再删（各属 Track B、C，删除与它们同一个 PR）。
   开发主机（`install_layout()` 不认识的平台，如 macOS）按 Linux 布局解析，再由 `[paths]` 覆盖。
 
 进程的 umask 固定为 `0077`；需要组可读的目录（`logs/`、`harness.d/`）在创建时显式设权限。
@@ -297,7 +297,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
 - **第 2 步**：`accounts::resolve` 与 `check_own_uid`，同 `--check`，另加“自己是 `kernel` 账户且不是 root”。
 - **第 3 步**：首次启动时建卷根（0755）与 `kernel/`（0700）；以 `O_NOFOLLOW` 打开 `kernel/.lock`（0600）并取独占锁，取到后把本进程 pid 写进去；
   取不到时 `instance_running`（75）的说明带持锁者的 pid。之后做与 `--check` 相同的属主与权限检查（锁文件也在其中）。
-- **第 4 步**：T03 `ensure_volume`，错误码取 `MigrationError::code`。
+- **第 4 步**：T03 `ensure_volume`，错误码取 `MigrationError::code`。`state import` 的暂存目录（`$ANDROMEDA_HOME/.import-*`）存在时以 `import_pending`（65）拒绝，
+  修法是以 root 停机重跑 `andromeda state import`（T10-18）；`tests/boot.rs` 的 `a_bad_volume_is_refused_at_the_step_that_finds_it` 覆盖。
 - **第 5 步**：内核签名密钥是 `kernel/keys/signing.key`：64 个小写十六进制字符加换行，0600，原子写入（临时文件、fsync、rename、fsync 目录）。
   只在卷刚初始化、或 `keys/` 整个不存在（`factory-reset --level all`、状态导入：F07 §4.4 规定密钥永不导出）时生成（种子 = SHA-256(4 个 v4 UUID)，即工作区现有的 CSPRNG）；
   新的 `keys/` 先在 `kernel/.keys.<uuid>.tmp/` 里写好密钥再整个改名到位，所以中途被打断的首次启动不会留下一个没有密钥的 `keys/`（下次启动会清掉残留的临时目录）；
@@ -332,6 +333,10 @@ change_ttl_seconds = 86400              # 变更类（F04）
       - 回滚产生的代际（人提的 `rollback_to` 也是变更记录）、漂移采纳都按它自己的验证结果报告，不假定通过；回滚被 LISA 的写入挡住时报告为仍是当前、未验证，不报告为已回滚（复审次要 1）。
       - 没有日志时，变更的软件包步骤装了什么不知道，`packages_left` 记 `null`，不记空（ADR 0007，复审次要 4）。
     - **激活的审计**：首次启动写第 1 代、出厂层更新写新代际，各记一条 `generation.activated`（`source` 为 `factory` 或 `factory_update`）。覆盖层被丢弃时带 `overlay_dropped`，这条记录就是给 operator 的通知（另有日志）。
+      出厂层更新里覆盖仍压着新出厂内容的文件（冲突项）记在同一条的 `conflicts`、`conflict_paths`（前 32 条）、`conflicts_unlisted`，覆盖保留与否记在 `overlay`（`kept` / `dropped`；丢弃时冲突项为 0）（T08 T08-14 的“冲突项”，发布项 30），
+      冲突项是否确切记在 `conflicts_exact`（旧出厂列表读不了时为 `false`，是上限），另记一条警告日志；当前代际是 `factory_update` 而审计里没有它的这条记录时（上次启动在激活与记录之间结束），按元数据补写一次，记 `rederived: true`（#410 评审）；
+      日志被裁到那次升级之后、查询到了上限或读失败时说不清有没有，只记警告、不补写，所以至多补一次（T08 §4.1，#410 复审 N1）；
+      激活结果是 `Booted.activated`（`Activation`，带全部冲突项）。
     - **启动计数**（`kernel/boot.json`，F07 §5.1 的格式，0600，原子写）：每次启动在激活当前代际之后计一次。
       - 同一代际已有 3 次没稳定、且 `good` 存在而不是当前代际时，这次内核自己的崩溃循环进入安全模式（服务名 `andromedad`）。紧接着的安全模式决定按 F07 §4.3 第 2 步经启动的回滚端口回退到 `good`：每个代际一次，要人时是标记里的待处理项（#345 评审阻塞 1）。
       - `good` 就是当前代际时没有可回退的，只写日志。
@@ -564,7 +569,7 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
 - **`viewer` 的两条规则（协调方决定，2026-12-06）**：
   - **只读监听口 v0.2.0 默认关闭**：`[listen] viewer` 省略或为空都不开，部署配置写上套接字路径才开（它是 0666、不认证的）。v0.2.0 里没有东西依赖它（CLI、doctor、启动测试、T17 的门都不用；cli 镜像本来就写了 `viewer = ""`）。
   - **没有脱敏器就不给 `viewer`**，由代码保证而不是文档约定：[`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs) 的 `VIEWER_REDACTORS` 登记了哪些行由处理函数为 `viewer` 脱敏、在哪里
-    （`/v2/health`、`/v2/whoami`、`/v2/audit` 按 F06 的白名单、`/v2/approvals` 与其详情按 F04 §5.4）；表里允许 `viewer` 但没有登记的行，中间件一律对 `viewer` 返回 403。
+    （`/v2/health`、`/v2/whoami`、`/v2/audit` 按 F06 的白名单、`/v2/approvals` 与其详情按 F04 §5.4、`/v2/services` 只给名称、是否关键与状态）；表里允许 `viewer` 但没有登记的行，中间件一律对 `viewer` 返回 403。
     `tests/boot.rs` 的 `every_served_viewer_row_is_redacted_or_refused` 遍历内核实际挂上的行（`Booted::mounted`），对允许 `viewer`、已挂上、却没有脱敏器的每一行（目前是 `/v2/changes` 的两个读接口与 `GET /v2/harness`）经只读口的路由（`Booted::router_on`）实际请求一次，必须得到 403；
     `tests/endpoints.rs` 的 `a_viewer_row_without_a_redactor_answers_403` 断言执行。新挂一个对 `viewer` 开放的读接口，必须同时写好脱敏并登记，否则 `viewer` 拿不到它。T04-13（v0.3）的只读 DTO 照此登记。
 - **签名批准推迟到 v0.4**（协调方决定，2026-12-06，随 T16）：`POST /v2/approvals/{id}/signed-decide` 与 `/v2/approvers` 三行按 00 §4.3 留在表里，v0.2.0 不挂（404）。
@@ -691,7 +696,15 @@ Stopped ──start──► Starting ──ready──► Ready
     第 10 步的启动时作废（见第 10–11 步）依赖这一点：接管落地时，活下来的 LISA 会被切断，两者要一起改（#315 评审）。
     **重新接管是 v0.3 的后续工作**（协调方，2026-12-13）：它与 T06 的 `detach`、#315 第 10 步的启动时作废耦合，v0.2 没有哪一项 T04 工作覆盖它；对 v0.2.0，守护进程重启时连带重启 LISA 是可以接受的。
   - 服务不受墙钟限制：请求的 `wall_seconds` 取助手的上限 14400（助手只对执行类进程设兜底）。
-  - `GET /v2/services` 的 CPU、内存字段随 cgroup 读取（F06 §3.3）；`POST /v2/services/{name}/restart` 的处理函数、代际清单的载入与内置 `lisa` 清单（T11）随第二部分与 T04-4 第二部分。
+  - `GET /v2/services` 的 CPU、内存字段随 cgroup 读取（F06 §3.3）；代际清单的载入与内置 `lisa` 清单（T11）随第二部分与 T04-4 第二部分。
+  - 现状（Track C，[`services.rs`](../../../crates/andromeda-daemon/src/services.rs)）：`GET /v2/services` 与 `POST /v2/services/{name}/restart` 已挂上端点表的两行。
+    `viewer` 的脱敏视图只有每个服务的 `name`、`critical`、`state`（没有 pid、退出详情、原因与日志路径，它们可能带文件与账户名），登记在 `VIEWER_REDACTORS`；测试 `the_viewer_sees_names_criticality_and_states_only`。
+    监督器由启动序列第 13 步启动；`Booted.supervisor` 为 `None`（没有连上的助手，或紧急停止期间）时两个端点都答 503 `sandbox_unavailable`。
+    列表按 F06 §3.3 的形状给出监督器知道的字段，运行中的服务另给 `uptime_seconds`；`memory_bytes`、`memory_source`、`cpu_seconds`、`cpu_millis`、`cpu_interval_ms`、`limits`、`latency` 暂为 `null`，
+    `components`、`groups` 暂为空，随 cgroup 读取与其他部件的状态补上；在 `spawner` 出现在 `components` 里之前，doctor 的 `sandbox` 一项照旧跳过，镜像测试仍把它列为待做（`T04-6:spawner-not-reported`）。重启是人的操作：请求先以调用者的主体同步写一条 `service.restart_requested{service}`（00 §7，#266 评审后新增的事件类型），再交给监督器；
+    重启本身只有监督器写的那一条 `service.restarted{reason:"operator"}`（评审前路由另写一条 `service.restarted{reason:"requested"}`，每次重启出现两条，已改）。
+    写不进审计时答 503 `storage_unavailable` 且不重启；名字不存在时答 404 且不写审计；监督器已不再接受命令（正在停止）时答 503 `sandbox_unavailable`；请求体只能为空或 `{}`。
+    列表另有监督器的 `detail`（F06 §3.3）。两种应答的完整形状锁在 `crates/andromeda-daemon/tests/golden/services-*.json`。
 
 **现状（T04-12 第一部分：安全模式）**：[`safe_mode.rs`](../../../crates/andromeda-daemon/src/safe_mode.rs)，测试在 [`tests/safe_mode.rs`](../../../crates/andromeda-daemon/tests/safe_mode.rs)、
 `tests/supervisor.rs` 的 `a_critical_crash_loop_enters_safe_mode`、`the_marker_holds_a_service_before_its_failure_is_audited` 与 `tests/boot.rs` 的 `a_safe_mode_marker_at_start_holds_its_service`、`a_rollback_at_the_start_comes_before_the_rules`；
@@ -813,10 +826,10 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
   编译不过的不装进去、这一步失败。装进去之后也替换内核上下文的 `model_routes`（`BootContext::set_model_routes`，#383 评审）：此后签发的会话按新代际的模型授权，不再是启动时的；回滚重载旧代际时同样换回。`LisaTokens` 按网关当前的注册表构造 LISA 与每次运行的环境，并记下上一次给 LISA 启动的环境摘要：摘要变了才重启 `lisa`，LISA 还没启动过时不必重启（它下一次启动就拿新环境）。
   `model.route` 由网关的 `Prober` 以内核主体探测缺省（`chat`）路由的服务商，模型须在其列表里（`ProbeResult::route_ok`）；`route_key_stored` 看缺省路由的服务商是否不需要 key 或 key 已录入；没有缺省路由时也计划这项检查，让它报错失败，而不是被跳过（#383 评审，ADR 0007）。没有网关的 `KernelParts`（部分测试）对这两项写明缺网关。
 - **工具的端口**：`reload.tools` 没有东西要发：MCP 服务器（T09）是 LISA 的子进程，启动时读代际的工具（T09 §4.6；LISA 不处理 `list_changed`，T11 §12 第 10 条），而每个 `Tool` 变更都重启 `lisa`（`ReloadPlan`），这次重启就是它的重载。
-- **`tool.selftest`**（[`selftest.rs`](../../../crates/andromeda-daemon/src/selftest.rs)）：改变的工具声明了自检时，经内核自己的执行路径（`Booted.executor`，`ExecService::start` 以 `ExecOrigin::Kernel`，与 T08 的软件包步骤相同，`KernelParts::with_selftests`）运行，
+- **`tool.selftest`**（[`selftest.rs`](../../../crates/andromeda-daemon/src/selftest.rs)）：改变的工具声明了自检时，经内核自己的执行路径（`Booted.executor`，`ExecService::start` 以 `ExecOrigin::KernelTool`：内核的来源，同 T08 的软件包步骤，加上工具运行的环境，即私有、空、只读的 HOME，没有 user site，去掉 `TOOL_RUN_UNSET`，T06 §4.12.11，#402；`KernelParts::with_selftests`）运行，需要可写 HOME 的工具在工具变更时就自检失败，
   按工具被调用时的样子（T09 §4.6）：程序在新代际的工具目录里（视图解析一次，不跟着链接走）、`cwd` 为工作区、最小环境、`requires.files` 给出的写根、它的 profile 与内存和输出上限、自检的 `timeout_seconds` 作墙钟；
   退出码 0 才通过，其余结束方式（非零、超时、被杀）与起不来都失败并带上 stderr 的末尾。没有执行器时失败并说明，变更回滚。
-  **不联网**（#387 评审）：内核来源的执行带不了主机（`ExecOrigin::Kernel` 没有这一项），`allowlist` 只能得到 T06 的 `Live` 出网授权：今天网关一律拒绝（`live_grant_pending`），将来判定时又会比工具的 `requires.network` 宽。
+  **不联网**（#387 评审）：内核来源的执行带不了主机（`ExecOrigin::KernelTool` 与 `Kernel` 都没有这一项），`allowlist` 只能得到 T06 的 `Live` 出网授权：今天网关一律拒绝（`live_grant_pending`），将来判定时又会比工具的 `requires.network` 宽。
   所以自检一律离线运行，需要联网的自检会失败，直到执行器能带上主机（T06 后续）；它不会拿到清单之外的东西。
 - **别的部分的端口**一律失败并写明缺什么（`activation::missing`），而不是默认通过，所以需要它们的变更会被回滚：界面面板（T13，T08-16 推迟到 v0.3）、通道服务（T11 M2，本构建不运行）。`packages.present` 经 T08-10 的包步骤查询（#380），只在没有执行器时回答未接线。
 - **生产用的 `Applier`**（T08-7 第二部分，#378，[`applier.rs`](../../../crates/andromeda-daemon/src/applier.rs)）：在 `apply` 与写下 `generation.activated` 之后调用 `settle`。`RolledBack` 转 `rolled_back`（`verification_failed`），`Superseded` 转 `superseded`（`generation_conflict`），`Unrecovered` 转 `applied` 未验证并让内核上下文指向这一代。
