@@ -286,10 +286,10 @@ fn step5_personal_mounts_need_a_grant_a_person_issued() {
 fn step6_grant_and_session_budgets_count_this_call_too() {
     let mut f = fixture();
     let mut limited = grant(50, json!({"type":"files","root":"/data","access":"read"}));
-    limited.budget = Some(andromeda_core::Budget {
+    limited.budget = Some(Box::new(andromeda_core::Budget {
         uses: Some(2),
         ..Default::default()
-    });
+    }));
     f.env.grants.insert(0, limited.clone());
     f.env.grants.retain(|g| !matches!(&g.resource, andromeda_core::Resource::Files { root, .. } if root.as_os_str() == "/"));
     f.grant_usage.insert(
