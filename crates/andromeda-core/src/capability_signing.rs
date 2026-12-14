@@ -356,8 +356,9 @@ mod tests {
         let mut capability = capability();
         key.sign_in_place(&mut capability, "issuer-2026").unwrap();
         let signature = capability.signature.clone().expect("signature");
-        assert_eq!(signature.sig.len(), 128);
-        assert!(signature.sig.bytes().all(|b| b.is_ascii_hexdigit()));
+        let text = signature.sig.to_string();
+        assert_eq!(text.len(), 128);
+        assert!(text.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_eq!(
             verify_capability_signature(&capability, &keyring_with("issuer-2026", &key)),
             CapabilitySignatureStatus::Verified {
@@ -468,7 +469,7 @@ mod tests {
         let mut capability = capability();
         capability.signature = Some(CapabilitySignature {
             key_id: "issuer-2026".to_owned(),
-            sig: "not-hex".to_owned(),
+            sig: "not-hex".into(),
         });
         assert!(matches!(
             verify_capability_signature(&capability, &keyring_with("issuer-2026", &signing_key())),
@@ -481,12 +482,39 @@ mod tests {
         let mut capability = capability();
         capability.signature = Some(CapabilitySignature {
             key_id: "issuer-2026".to_owned(),
-            sig: hex::encode(&[0u8; 32]),
+            sig: hex::encode(&[0u8; 32]).into(),
         });
         assert!(matches!(
             verify_capability_signature(&capability, &keyring_with("issuer-2026", &signing_key())),
             CapabilitySignatureStatus::Malformed { .. }
         ));
+    }
+
+    /// T01 (strict, #398): a v1 capability's own signature, upper case or
+    /// padded, is `Malformed`; only the lowercase text it was signed as
+    /// verifies.
+    #[test]
+    fn a_noncanonical_text_of_a_valid_signature_is_malformed() {
+        let key = signing_key();
+        let ring = keyring_with("issuer-2026", &key);
+        let mut capability = capability();
+        key.sign_in_place(&mut capability, "issuer-2026").unwrap();
+        assert!(matches!(
+            verify_capability_signature(&capability, &ring),
+            CapabilitySignatureStatus::Verified { .. }
+        ));
+        let lower = capability.signature.as_ref().unwrap().sig.to_string();
+        for text in [lower.to_uppercase(), format!("{lower} ")] {
+            let mut other = capability.clone();
+            other.signature.as_mut().unwrap().sig = text.as_str().into();
+            assert!(
+                matches!(
+                    verify_capability_signature(&other, &ring),
+                    CapabilitySignatureStatus::Malformed { .. }
+                ),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]

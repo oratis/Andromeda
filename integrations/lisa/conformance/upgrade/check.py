@@ -103,6 +103,15 @@ def main():
         failures.append(f"LISA no longer adds a tool named {name!r} outside its registry")
     for name in sorted(rows - tools - (UNREGISTERED & unregistered)):
         failures.append(f"tool-map.toml has a row for {name!r}, which LISA no longer has")
+    # T11 §9 #13 (way 1): LISA's model call with the proxy variables set
+    # arrives as the absolute-form line the gateway serves as its own.
+    proxy_call = json.loads((HERE / "lisa-proxy-call.json").read_text())
+    got = probe["proxy_call"]
+    want = {"lines": [proxy_call["line"]], "connect": proxy_call["connect"],
+            "proxy_authorization": proxy_call["proxy_authorization"]}
+    if got != want:
+        failures.append(f"LISA's model call with HTTPS_PROXY set arrives as {json.dumps(got)}, "
+                        f"lisa-proxy-call.json says {json.dumps(want)} (T11 §9 #13)")
     # The input key the gate reads for each row (gate/translate.rs's
     # `from_row`: `field`, or `path` for the file kinds) must be one LISA's
     # schema names, or the gate refuses every real call.
@@ -161,6 +170,15 @@ def main():
             if got != expected:
                 failures.append(f"Warden reads the {section} tool {name!r} as {got!r}, "
                                 f"warden-names.json says {expected!r} (update the gate's port too)")
+    seed_cases = json.loads((HERE / "warden-seed-cases.json").read_text())["cases"]
+    for name, case in seed_cases.items():
+        got = probe["warden_seed"].get(name) or {}
+        if got.get("verdict") != case["verdict"]:
+            failures.append(f"under the seeded rules.json Warden answers {got.get('verdict')!r} for {name}, "
+                            f"warden-seed-cases.json says {case['verdict']!r} (T11 §4.10)")
+        if "taints" in case and got.get("taints") != case["taints"]:
+            failures.append(f"under the seeded rules.json a {name} result taints: {got.get('taints')!r}, "
+                            f"warden-seed-cases.json says {case['taints']!r} (T11 §4.10)")
     for name, words in ported_words().items():
         if words != probe["warden_words"][name]:
             failures.append(f"warden.rs's copy of {name} is {json.dumps(words)}, LISA's is "

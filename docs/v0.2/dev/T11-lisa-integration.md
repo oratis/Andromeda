@@ -122,8 +122,8 @@ desktop_view = false                # §6.1 的 LD 检查结果；T12 据此生�
 - **实装核对**（2026-12-13）：`npm ci --omit=dev --omit=optional --ignore-scripts` 逐个按上游的 integrity 校验并装出 178 个包，node-pty 不在其中，npm 没有改写锁文件；`npm-licenses.py`（#267 的 GPL 原生插件检查）通过。
   许可：MIT 142、BSD-3-Clause 14、Apache-2.0 11（另有 1 个写作 `Apache 2.0`）、ISC 8，BSD-2-Clause、Unlicense 与 `(MIT OR EUPL-1.1+)` 各 1；版本有变或新增的 41 个包是 MIT、Apache-2.0 与 BSD-3-Clause。
 - **升级时**：换 LISA 的 commit 后，从新 commit 的 `package-lock.json` 按同样的规则重新生成（非开发项加 `@oratis/lisa` 一项），不在注册表上重新解析。
-- **还没做，也还没有工作项**：镜像仍从源码构建 LISA、按 LISA 自己的锁文件装依赖，装在 `lisa/<版本>`；而 [`launch.rs`](../../../integrations/lisa/src/launch.rs) 期望 `lisa/node_modules/@oratis/lisa`，也就是把本目录 `npm ci` 到 `/usr/lib/andromeda/lisa` 的结果。
-  Containerfile 改为安装本目录、`lisa-prune.txt` 及其裁剪后的可用性验证，T12 的工作项里都没有（T12-4 是多架构），由协调方指派；T12 §4.2 的现状记着这个缺口。
+- **镜像安装本目录**（协调方 2026-12-13 指派给 Track B，T12 §4.2 的现状）：Containerfile 的 `lisa` 阶段把本目录 `npm ci` 到 `/usr/lib/andromeda/lisa`，LISA 在 [`launch.rs`](../../../integrations/lisa/src/launch.rs) 期望的 `lisa/node_modules/@oratis/lisa`，不再从源码构建。
+  裁剪按 T12 的 [`lisa-prune.txt`](../../../images/linux/lisa-prune.txt)（`packaging/` 与 Web 房间的背景音乐）；G-E1 的“除清单所列路径外与上游 tarball 逐文件一致”由 [`verify-lisa.py`](../../../images/linux/scripts/verify-lisa.py) 证明（本节原先计划的 `verify-lisa-pristine.sh`），它同时核对装出的树等于锁文件。删除后 Web 界面是否正常仍待 T11-1 确认。
 
 #### 4.2.2 服务清单
 
@@ -359,7 +359,11 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
     - 软件包：在策略白名单内的不需要确认；npm、pip、cargo 的表；apt 可能到下次启动才应用；
     - 模型名照服务商的写法，不写网关生成的 `@<provider>/<model>`，也不借 LISA 的名字前缀选服务商；
     - 救援命令写作 `sudo andromeda rescue`。
-- **放在哪里**：编进二进制（`include_str!`），不放在出厂层。上文 §4.1、00 §3.1、T12 写的是 `integrations/lisa/plugin/system-skills/` → `defaults/lisa-plugin/system-skills/`。两者对 LISA 是一样的：
+- **放在哪里**：一份源文件 `integrations/lisa/skills/andromeda-*/SKILL.md`，产出两份副本（#370）：
+  - **编进二进制**（`include_str!`，`SYSTEM_SKILLS`）：P3 的 `materialize_skills` 从这里写进 `$LISA_HOME/skills/`；
+  - **出厂副本**（镜像暂存为 `/usr/lib/andromeda/defaults/lisa-plugin/system-skills/andromeda-*/SKILL.md`，T12 §4.4）：T08-13 的漂移扫描从这里读期望的系统技能。少了它，扫描会把 P3 刚写的技能当作多余的删掉。
+  - 两份逐字节相同，目录恰为这六个、每个只有一个 `SKILL.md`（`plugin.rs` 的测试与暂存脚本都检查）：多一个文件（哪怕是点文件）都会让每次启动的 P3 与扫描各回退一次漂移。
+  - 两份副本对 LISA 是一样的：
   - 写进 `$LISA_HOME/skills/` 的文件是 `andromeda:andromeda` 的 0755/0644，位于粘滞位 3770 的 `skills/` 下，`lisa` 改不了；
   - 内容随 `andromeda` 二进制一起升级，不需要另外安装文件。
 - **`materialize_skills(lisa_home, owners)`**：写入 `$LISA_HOME/skills/andromeda-<名>/SKILL.md`，属主与权限取路径表（Ring 0：内核所有，目录 0755、文件 0644）。
@@ -429,7 +433,7 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 会话：`--session` → `ANDROMEDA_SESSION` → `SESSION_ID`（`POST /v2/sessions`，`client_ref = lisa:<SESSION_ID>`；Web 以外的表面在返回 201 新建时，先写
 `unknown: taint-untracked:<表面>` 的污点再做任何授权；`ANDROMEDA_LISA_SURFACE` 缺失或不认识时按看不全污点来源处理）。第 4a 步按 LISA 会话日志首行的
 `sandboxMode` 拒绝 `bash`，文案码 `danger_full_access_session`。等待批准按 F04 §4.1：期限取 `--wait-seconds` 与事项 `expires_at + 5 s` 中较早者；
-长轮询连不上或被重置视为无变化，按 1、2、5 秒退避；批准后原样重发同一个请求体；第二次仍为 `ask` 时只有原因含 `approval_stale` 才继续等，至多两次。
+长轮询连不上或被重置视为无变化，按 1、2、5 秒退避；批准后原样重发同一个请求体；第二次仍为 `ask` 时只有原因含 `approval_stale` 才继续等，至多两次；只因同会话另一项批准重签了授权而过时的（每条 `approval_stale` 原因的 message 都等于 `andromeda_runtime::sessions::GRANTS_CHANGED`，F04 §10 第 8 条）不计入这两次，另计至多八次（`GRANTS_RESTAGES`）。
 `prompt` 检查 `GET /v2/health` 的 `stopped.active` 与 `GET /v2/sessions/{id}` 的 `budget`、`usage`。第 5 步（Warden 污点导入）与第 8 步（放行后的钩子侧污点）
 随 T11-8；第 6 步的翻译按 §4.6 的表；表里没有的工具按最后一行（`ExternalCall{service:"lisa.<工具名>", operation: Warden 对该名称的类别}`）处理，内核没有授权时即拒绝，仍是失败即拒绝。
 工具名不是合法的 `ItemName` 时本地以 `invalid_tool_name` 拒绝。
@@ -659,7 +663,7 @@ LISA 不再执行该工具，复用 `src/agent.ts:588-594` 已有的 `cachedResu
 | 文件工具 | 不经执行器（§4.9） | 不变；可在 L2 第二阶段委托 |
 | LISA 的 `read-only` 沙箱模式 | 不传达：垫片忽略 bwrap 的挂载，`read-only` 会话的 `bash` 当作普通 `Shell` 调用经执行器运行（快照测试 `the_pinned_lisas_bwrap_argv_is_read` 锁住这一点），只读意图不到达执行器。部署固定 `workspace-write`，只有 LISA 自己选 `read-only` 的会话受影响 | 待定：要执行请求能带只读意图（T06） |
 | 钩子失败即拒绝 | SIGTERM、panic、不可达：是；SIGKILL/OOM：否 | 是 |
-| 导入的 `danger-full-access` 旧会话 | 钩子表面拒绝 `bash`；无钩子表面不能拦截 | L1 edition 下不可用 |
+| 导入的 `danger-full-access` 旧会话 | 钩子表面拒绝 `bash`；无钩子表面不能拦截，只剩 Warden 的默认询问；`rules.json` 里放宽 `bash` 的规则不看 `sandboxed`，会连这道询问也去掉（§4.10） | L1 edition 下不可用 |
 | 任务引擎里的 `bash` | 拒绝（cwd 在 LISA_HOME） | L9 提供宿主指定的任务工作根 |
 | 子进程拿不到模型凭据与 `LISA_WEB_TOKEN` | 是，见 §4.8.4；例外是未垫片的原生 spawn 程序（镜像里不安装） | 是（L2 改 `childEnv()`） |
 
@@ -716,7 +720,26 @@ LISA 的 `childEnv()` 把 API key、base URL 与 `LISA_WEB_TOKEN` 传给每个�
 | 看不全污点来源的表面 | 会话创建时带污点（§4.7） | `unknown` |
 | 桌面级 Web 访问（T13 LD2） | 会话创建时带污点 | `channel`，reference `desktop-console` |
 
-Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则的 `trustedMcpServers` 里（`src/warden/classify.ts:871-889`）。不处理的话，任何一次 `andromeda_harness_describe` 都会经 `tainted.json` 污染会话。因此 LISA_HOME 首次初始化时，andromedad 预建 `warden/`（`andromeda:lisa 2770`）并写入种子 `warden/rules.json`：`{"version":1,"categories":{},"tools":{},"targets":{},"trustedMcpServers":["andromeda"]}`（0660；格式见 `src/warden/rules.ts:27-72`）。之后它归 LISA 所有、不跟踪；`andromeda` 服务器里会带回外部内容的工具（`andromeda_exec` 等）由 gate 自己按上表打污点，不依赖 Warden。
+Warden 把每个 `mcp__*` 结果都当污点源，除非服务器列在其规则的 `trustedMcpServers` 里（`src/warden/classify.ts:871-889`）。不处理的话，任何一次 `andromeda_harness_describe` 都会经 `tainted.json` 污染会话。因此 LISA_HOME 首次初始化时，andromedad 预建 `warden/`（`andromeda:lisa 2770`）并写入种子 `warden/rules.json`（[`warden-rules.seed.json`](../../../integrations/lisa/warden-rules.seed.json)：`{"version":1,"categories":{},"tools":{},"targets":{},"trustedMcpServers":["andromeda"]}`，0660；格式见 `src/warden/rules.ts:27-72`）。之后它归 LISA 所有、不跟踪（已有的 LISA_HOME 保留原来的文件）；`andromeda` 服务器里会带回外部内容的工具（`andromeda_exec` 等）由 gate 自己按上表打污点，不依赖 Warden。
+
+**种子不放宽任何调用**（协调方 2026-12-13 复议：先前提议的 `tools.bash: auto` 不采用；按 LISA 016c44cf 的源码核对）。各类调用照 Warden 自己的默认：
+- `bash`：没有对话策略时（CLI），对话列（`chat`、`cli`）里本来就放行：有界模式、工作区不宽，`classify.ts:919` 的 `confined` 成立，`bash` 算 `sandboxed`。
+  任务列（`task`、`routine`、`watcher`：任务、例行与观察者，heartbeat 的例行也在内，`types.ts:68-84` 的 `originColumn`）是“预先批准才做”，没有确认过的任务信封就询问（见下面的已知缺口）。
+  **Web 对话**：LISA 每轮都带对话权限（F8，缺省 `smart`），`chatApprovalReason` 对每个 exec 类调用都要逐次批准（`chat-permissions.ts:107-108`），在规则之前判定，`full` 也一样。
+  **残余风险**：导入的 `danger-full-access` 会话（F13）里 `bash` 绕过垫片、不受执行器约束；钩子表面拒绝它，无钩子表面（子代理）上只剩 Warden 的默认询问（不 `confined`），那不是 Andromeda 的控制点。
+  而且放宽的规则只看来源列、不看 `sandboxed`（`policy.ts:317-323` 的 `ruleAppliesTo`）：`rules.json` 归 LISA、不跟踪，日后谁在其中加上 `tools.bash: auto`，这道询问也没了（§4.4 的表同一行）。
+- **工作区内的写入不用种子**：`write`、`edit`、`apply_patch` 的路径都在工作区内时 Warden 也算 `sandboxed`（`classify.ts:1182`），未带污点的对话里本来就自动放行（`policy.ts:158-163`，F02 第 ① 行）。
+- **不放宽 `write`、`delete` 类别**：Warden 的规则不能按路径限定（`targets` 是精确的收件人、主机或路径，`rules.ts:47-49`），类别规则会同样放行工作区外 `lisa` 能写的地方（LISA_HOME 的自由部分、`/tmp`）。LISA 自己的文件工具在它的进程里运行，不经执行器、不受 Landlock 写根约束（§4.9），只有 LISA 自己的沙箱与 DAC，所以无范围的放宽会比 §6.3 的“工作区内”宽。
+- 不碰：`send`、`publish`（每次确认）、`purchase`、`credential`（Warden 锁定，交还给人）、污点（`floorFor`、`isTaintedEgress`）、远程来源与 Warden 自己的不变量。
+- **已知缺口**：工作区内的删除仍会询问（`delete` 没有沙箱捷径，Warden 不能只放行工作区内的，§6.3 的 `delete` 一行要上游支持按路径限定的规则，底稿见 [addenda.md](../../../integrations/lisa/upstream/addenda.md) 的 L11，未发布）；
+  任务列里的 `bash` 与工作区内的写入都是“预先批准才做”，要有确认过的任务信封，否则询问。
+- **MCP**：`trustedMcpServers` 只决定结果是否污染（`classify.ts:871`），不放行调用：MCP 调用对 Warden 总是外发，名字里没有读词的（`andromeda_exec`、`andromeda_posture`……）算 `write`，没有对话策略时也询问；Web 对话里每个 MCP 工具都逐次批准（F8）。
+  信任按服务器名认：LISA 取 `mcp__` 之后第一个 `__` 之前的部分（`classify.ts:849-851`），所以名为 `andromeda__x` 或 `andromeda_` 的 stdio 服务器（工具名 `mcp__andromeda__x__…`、`mcp__andromeda___…`）也被当作 `andromeda`，结果不污染。
+  `mcp.json` 受保护，只有经批准的变更能加服务器；T11-15 的校验应拒绝以 `andromeda_` 开头或含 `andromeda__` 的服务器名（待做）。
+- **核对**：升级检查（§6）用 LISA 自己的 `buildActionRequest` 与 `evaluate` 按种子评估 [`warden-seed-cases.json`](../../../integrations/lisa/conformance/upgrade/warden-seed-cases.json) 的调用，判定与“结果是否污染”都必须一致；LISA 改了 `confined`、来源列、对话保护或判定矩阵就会失败。
+  上下文：没有授权、受保护路径与任务状态路径；带 `chat` 的用例加上 Web 对话的权限策略（`ctx.chat`），不带的是没有对话策略的上下文（CLI、任务、例行）。
+  用例：工作区内写入放行（Web 对话 `smart` 也放行，`ask` 询问）、工作区外写入与删除询问、对话列（`chat`、`cli`）的 `bash` 放行、任务列（`task`、`routine`）的 `bash` 询问、Web 对话的 `bash` 询问（`smart`、`full`）、带污点或远程来源询问、
+  `andromeda` 与别的服务器的 MCP 调用（询问；前者不污染、后者污染）、名为 `andromeda__x` 的服务器被当作 `andromeda`。种子本身由 `prepare.rs` 的测试逐键锁定。
 
 现状（T11-8，[`gate/taint.rs`](../../../crates/andromeda-cli/src/gate/taint.rs)）：Warden 导入只在 `ANDROMEDA_LISA_SURFACE=web` 时做；`tainted.json` 不存在视为无污点，
 读不出、不是 JSON、没有 `ids` 数组都按有污点处理。钩子侧污点按 `tool-map.toml` 的 `taint` 列，放行后立即上报并带上本次 `call`；`bash` 与 `andromeda_exec`
@@ -819,6 +842,35 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
   改动以 `PrepareReport` 返回，`reverted` 一项由 T04 记 `drift.reverted`。“`lisa` 不能删除、改名、替换 `mcp.json`、`config.env`、`.home/*`，不能在 `.home/` 里建文件”
   由一条以第二个 UID 运行 `sh` 的测试验证（只在 root 下运行，`the_harness_account_cannot_touch_kernel_entries`）。
 
+#### 4.12.1 凭据与配对状态（状态导出排除，F07 §11 第 7 条）
+
+`andromeda state export`（T10 §4.6.9，T10-18）默认不带下列路径，**也没有加回它们的选项**：备份从不携带 LISA 的凭据。清单按 LISA 016c44cf 的源码核对（对照它自己的目录清单 `src/sovereignty/coverage.ts`），
+路径相对 `LISA_HOME`；每条在 `users/*/` 下的同名路径同样排除（云版的其他账户主目录，单用户部署里没有）。清单归 T11 维护：LISA 升级加了新的凭据存储，就在这里补上。
+
+| 路径 | 是什么 | 出处（LISA 源码） |
+|---|---|---|
+| `warden/secret.key` | 加密 LISA 密钥库的本地密钥（0600） | `src/warden/secrets-open.ts` |
+| `warden/secrets.enc.json`、`warden/secrets.index.json` | LISA 的加密密钥库：邮件密码、连接器与 OAuth 令牌等；密钥就在同一目录，所以按明文对待 | `src/warden/secrets-open.ts` |
+| `warden/digest.key` | 批准载荷摘要的 HMAC 密钥 | `src/warden/store.ts` |
+| `warden/game-library/snapshot.key`、`warden/game-library/snapshots.enc.json` | 游戏库连接器的加密快照与它的密钥 | `src/connectors/gaming/import.ts` |
+| `session-secret` | 账户会话令牌（`s1.<载荷>.<MAC>`）的签名密钥，也用来派生多用户密钥库的租户密钥 | `src/web/sessions-auth.ts`、`src/warden/secrets-file.ts` 的 `tenantKey` |
+| `devices.json` | 每台设备的配对令牌（`/api/devices`，二维码配对），叠在 `LISA_WEB_TOKEN` 之上 | `src/web/devices.ts` |
+| `remote-link.json` | 已配对设备与远程访问授权 | `src/remote/host.ts` |
+| `accounts.json` | 云版账户目录：邮箱加密码账户的口令散列、Apple 登录 | `src/web/accounts.ts` |
+| `otp.json` | 按邮箱存的一次性登录码 | `src/web/otp.ts` |
+| `push.json`、`live-activities.json` | 推送主题与设备令牌、Live Activity 令牌 | `src/web/push.ts`、`coverage.ts` |
+| `sense/social/connector-accounts.json` | Bluesky 的 `accessJwt`/`refreshJwt`、Mastodon 的 `accessToken`，**明文** | `src/sense/social/connectors/accounts.ts` |
+| `fleet/identity.key`、`fleet/identity.enc.json`、`fleet/identity.index.json` | 远程 fleet 的身份密钥与加密的身份 | `src/remote/fleet/api.ts` |
+| `mail/secrets.json` | 邮件账户的密钥引用；旧版的明文值要到被访问时才迁进密钥库，所以可能仍含明文 | `src/mail/accounts.ts` |
+| `config.env` | 设置与服务商 key。Andromeda 里它只有一行注释，andromedad 每次启动 `lisa` 前重写（§4.12），照样不导出 | `coverage.ts` |
+
+说明：
+- **没有网关令牌文件**：LISA 的网关令牌与 `LISA_WEB_TOKEN` 只经环境变量传入（T05 `LisaModelEnv`、`launch.rs`），不写进 `LISA_HOME`；`.home/` 每次启动前重建，里面不留 shell 历史。
+- **受代际跟踪的配置不在此列**：`channels.json`、`mcp.json`、插件随能力存储的代际导出（T08）。按 V5 它们只能经 `${VAR}` 引用变量、不得引用保留变量，但用户直接写进去的字面令牌会随代际一起导出；是否要在导出时检查，归 T10-18 决定。
+- **不是凭据、但可能带秘密的用户内容**：`warden/` 里待定批准的工具输入、`sessions/` 的对话记录、`fleet/` 的工作区时间线与 Git 检查点。会话只在 `--include sessions` 时导出（T10 §4.6.9），其余按 T10-18 的取舍。
+- **`lisa` 级出厂重置清除的目录**（F07 §11 第 7 条的后半）：T08 的 `clear_untracked_lisa` 删掉除受跟踪路径、`config.env` 与 `.home/` 之外的一切，上面的凭据都在其中（T08 §4.8，T10 §4.8）。
+- **后续**：升级检查（T11-11）可以把 `coverage.ts` 的路径集合固定下来比对，LISA 新增存储时让这里的清单必须跟着复核。
+
 ### 4.13 失败路径
 
 | 情况 | 行为 |
@@ -908,9 +960,16 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
   快照里的 `no_network_bash` 带 `--unshare-net`，垫片拒绝它：LISA 只在 `LISA_SANDBOX_NETWORK=0` 时加这个参数，而这个变量在 `NEVER` 名单里，部署里不会出现。
 - 失败的检查会说出哪一项不同，参数以 JSON 打印；probe 自己失败时打印它的 stderr；`check.py --update-snapshot` 重写 `bwrap.json`（先改垫片）；probe 用完删除它的临时目录。
   故意删掉一行 `tool-map.toml`、加一行注册表里没有的工具、改动一处快照，都已核对确实失败。
+- **插件布局与钩子语义**（[`plugin.mjs`](../../../integrations/lisa/conformance/upgrade/plugin.mjs)，`lisa-compat` 在升级检查之前跑它）：
+  - 布局：两档渲染结果（`plugin.rs` 的 `render` 逐字节锁定的 golden，[`tests/golden/plugin/`](../../../integrations/lisa/tests/golden/plugin/)）按 `materialize` 的样子写进临时 `LISA_HOME` 的 `plugins/andromeda/`，
+    LISA 自己的 `loadAllPlugins` 必须读回同一份：清单；每个钩子为 `{event, matcher, command, timeout_ms}`，文件里的 `timeout` 当作毫秒；`andromeda` 这个 stdio MCP 服务器的命令与参数（F5、F7）；没有技能、命令与子代理。
+  - 运行器（LISA 的 `fireHooks`、`hookMatches`，黑盒）：钩子在 `bash` 下、在给定目录里运行，带 `TOOL_NAME` 与 `TOOL_INPUT`；PreToolUse 与 UserPromptSubmit 退出 2 即阻断、stderr 为原因；PostToolUse 退出 2 时 stdout 替换结果；
+    退出 0 与 1 放行；被信号杀死放行（F2 的失败放行）。gate 失败即阻断所靠的两点也核对：超时（毫秒）是钩子能捕获的 SIGTERM，钩子自己随后退出 2 仍然阻断（gate 捕获它）；LISA 启动不了的钩子（输入大到超出环境的限制，E2BIG）阻断，原因是 `hook error: spawn E2BIG`。
+    没捕获的超时放行（这个用例像插件的钩子一样 `exec`：bash 的子进程会把管道留着，LISA 要等它们关上）。SessionEnd 的钩子会运行、不能阻断；matcher 是正则表达式，不写锚就不锚定；钩子只对自己的事件触发。每个结果都整体比较（阻断的原因与替换的结果）。
+  - 在 LISA 副本上故意改动四处（`timeout` 换个字段名读、清单目录改名、退出 1 才阻断、被信号杀死算阻断），检查都失败，各自说出哪一项不同。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
 - **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件；probe 还从 LISA 构建出的 `classify.js` 读出 `*_WORDS` 词表，`check.py` 与移植里抄的词表逐个比对。所以 LISA 改了词表，两边要一起改。
-- **还没做**：钩子格式与插件布局的黑盒测试、MCP 握手（T09）、G-E2 一致性测试、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查。
+- **还没做**：MCP 握手（T09）、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查（G-E2 一致性测试见 T11-14）。
 
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3
 
@@ -946,7 +1005,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 编号 | 内容 | 依赖 | 里程碑 | 估时 |
 |---|---|---|---|---|
 | T11-1 | 对接验证：假网关、钩子阻断、MCP 注册、`bwrap` 垫片原型、核对本文“待核实”项 | — | M0 | 3 人日 |
-| T11-2 | `runtime/package.json` 与锁文件、`lisa.lock.toml`、与 T12 的 `lisa-prune.txt` 对齐并验证裁剪后可用。现状见 §4.2.1：锁文件与 CI 核对已有；镜像改装本目录与裁剪还没有工作项 | T12-4 | M1 | 1.5 人日 |
+| T11-2 | `runtime/package.json` 与锁文件、`lisa.lock.toml`、与 T12 的 `lisa-prune.txt` 对齐并验证裁剪后可用。现状见 §4.2.1：锁文件与 CI 核对已有；镜像改装本目录、裁剪与 G-E1 校验已由 Track B 完成（T12 §4.2） | T12-4 | M1 | 1.5 人日 |
 | T11-3 | `lisa` 服务清单、环境注入、预检 P1–P5 | T04-6、T05 | M1 | 3 人日 |
 | T11-4 | LISA_HOME 布局初始化、占位文件、属主与模式 | T04-7 | M1 | 2 人日 |
 | T11-5 | 插件内容：`plugin.json`、两档 `hooks.json`、`.mcp.json` | T11-4 | M1 | 1 人日 |
@@ -955,7 +1014,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-8 | 污点导入与钩子侧污点 | T11-6 | M1 | 1.5 人日 |
 | T11-9 | `bwrap` 垫片、程序垫片、认领、自授权、兜底会话 | T06 `/v2/exec`、认领端点 | M1 | 5 人日 |
 | T11-10 | Web 服务加固、`lisa_web_token`、姿态降级原因 | T05、T07 | M1 | 1.5 人日 |
-| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异与 bwrap 快照已有，其余检查待做 | T11-2、T17 | M1 | 2 人日 |
+| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异、bwrap 快照、插件布局与钩子语义已有；MCP 握手、F24/F25 与 §6.1 的 LD 检查待做（G-E2 见 T11-14） | T11-2、T17 | M1 | 2 人日 |
 | T11-12 | 调度器动作命令行、出生检查 | T04-9 | M2 | 1.5 人日 |
 | T11-13 | 六个系统技能 | T09-6 | M2 | 3 人日 |
 | T11-14 | G-E2 一致性测试（LISA 侧） | T02-12 | M2 | 3 人日 |
@@ -1000,7 +1059,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 10 | T08 §4.8 | 重载表按本文结论改：`Tool`（经 MCP 暴露）需重启 `lisa`（客户端不处理 `list_changed`，F7）；`Channel` 只重启对应通道服务；`Schedule`（`heartbeat.json`）不重启；`Hook`、`LisaConfig` 重启 `lisa` |
 | 11 | T02 | `builtin.toml` 增加 `[[deny_tool]]`（Ring 0，Ring 1 可追加），出厂含 `lisa_unconfined_spawn`；增加 harness 对 `${lisa_home}` 受保护文件的只拒写规则；§4.13 的 `read` 类可映射到 `Reason`；`policy-mapping.toml` 的 `bash` 用例改为 `input = {command = "cargo test"}`、新增 `context.cwd`、`limits` 中未请求的维度为 null、`network` 为 `allowlist`。**后两项已随 T02-12（#344）做好**：见 [`tests/policy-mapping.toml`](../../../tests/policy-mapping.toml) 与 T02 §4.13 现状（`read` 可映射到 `Reason`、`Execute`、`NetworkRequest`）；`[[deny_tool]]` 与受保护文件的拒写未做 |
 | 12 | T05 §4.7 | A 模式另接受 `X-Lisa-Session`（加 `X-Lisa-Parent-Session`、`X-Lisa-Purpose`），按会话 `client_ref` 解析：多会话的 `serve --web` 不知道 Andromeda 的 `SessionId`，只能发 LISA 自己的对话 ID；`X-Andromeda-Session` 的直接形式留给单会话进程（L8 接口 a） |
-| 13 | T05 §4.5.4 与 T06 | **冲突**：T05 要求 LISA 环境不含任何代理变量，而 T06 若对 `lisa` 只能做协作式出网控制，就需要代理变量让 `web_fetch` 走代理。须二选一：协作式出网对 `lisa` 改用透明方式，或 T05 放宽为“允许 `HTTPS_PROXY`，`NO_PROXY` 必须覆盖回环” |
+| 13 | T05 §4.5.4 与 T06 | ~~**冲突**：T05 要求 LISA 环境不含任何代理变量，而 T06 若对 `lisa` 只能做协作式出网控制，就需要代理变量让 `web_fetch` 走代理~~ **已决定**（协调方 2026-12-13，选项 a）：LISA 的环境可以带 `HTTPS_PROXY`、`HTTP_PROXY`（T06 的 harness-* 凭据，`127.0.0.1:7780`），`NO_PROXY=127.0.0.1,localhost,::1` 必须同在，`ALL_PROXY` 与小写形式仍不设；只有签发了 harness-* 凭据时才设，见 T05 §4.5.4 |
 | 14 | T05 | 网关令牌按 `sock_diag` 取得的对端 UID 绑定主体（LISA 的 `read /proc/self/environ` 可把令牌读进模型上下文，§4.9）；保留密钥名 `lisa_web_token`；§4.5.3 的待核实项已核：`@` 别名在本地 edition 不影响功能，只影响 LISA 自己的费用估算（F25） |
 | 15 | T01 §4.7 | `SessionOrigin::Task` 允许外部引用（如 `{task: Option<TaskId>, external: Option<String>}`），用于 LISA 任务与日程提示 |
 | 16 | 02 §6.4 | 上游改动编号定为：L8 模型请求带会话归属（T05 提出）、L9 钩子覆盖与失败即拒绝（含不用登录 shell）、L10 插件技能与 MCP 热更新；L1、L4 的验收条件并入 T13 的 LD1–LD3 |

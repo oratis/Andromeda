@@ -153,6 +153,7 @@ async fn raw(
                 uid,
                 gid: uid,
                 pid: None,
+                pid_start: None,
             },
         ))));
     let response = router.clone().oneshot(request).await.unwrap();
@@ -312,7 +313,9 @@ async fn refusals_keep_the_services_codes() {
             "sandbox_unavailable" => assert_eq!(body["details"]["profile"], "workspace"),
             _ => assert!(body.get("details").is_none()),
         }
-        drop(kernel);
+        // Stopped, not dropped: the next boot of this volume must not find
+        // the audit writer of this one still holding it.
+        kernel.stop("test").await;
     }
 }
 
@@ -429,6 +432,7 @@ async fn nobody_else_runs_anything_and_a_vanished_client_is_noticed() {
                     uid: f.me + 3,
                     gid: f.me + 3,
                     pid: None,
+                    pid_start: None,
                 },
             ))));
         let response = router.clone().oneshot(request).await.unwrap();
