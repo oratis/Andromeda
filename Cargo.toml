@@ -14,6 +14,8 @@ members = [
     "integrations/lisa",
     "crates/andromeda-harness",
     "tests/injection",
+    "crates/andromeda-pax",
+    "crates/andromeda-state",
 ]
 resolver = "2"
 
@@ -32,6 +34,8 @@ andromeda-runtime = { version = "0.1.0", path = "crates/andromeda-runtime" }
 andromeda-daemon = { version = "0.1.0", path = "crates/andromeda-daemon" }
 andromeda-executor = { version = "0.1.0", path = "crates/andromeda-executor" }
 andromeda-harness = { version = "0.1.0", path = "crates/andromeda-harness" }
+andromeda-pax = { version = "0.1.0", path = "crates/andromeda-pax" }
+andromeda-state = { version = "0.1.0", path = "crates/andromeda-state" }
 andromeda-gateway = { version = "0.1.0", path = "crates/andromeda-gateway" }
 axum = "0.8.4"
 chrono = { version = "0.4.41", features = ["serde"] }

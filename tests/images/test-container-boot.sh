@@ -772,8 +772,7 @@ import json, sys
 # no longer skips, so no entry outlives its step. The posture is served
 # since startup step 7 (T07-9, T07-10): its checks are hard ones.
 PENDING_SKIPS = {
-    "sandbox": "T04-6:services-not-served",
-    "services": "T04-6:services-not-served",
+    "sandbox": "T04-6:spawner-not-reported",
     "providers": "T05-13:providers-not-served",
     "approvals": "T04-3:health-approvals-null",
     "disk": "T04-3:health-disk-null",
