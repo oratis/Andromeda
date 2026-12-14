@@ -2433,6 +2433,17 @@ fn session(message: &SessionMsg) -> String {
         }
         SessionMsg::MessageTooLong => "说明最多 200 个字符".to_owned(),
         SessionMsg::NoSession => "无法读取 andromedad 的应答：其中没有 `session` 对象".to_owned(),
+        SessionMsg::ListHeader => "会话\t来源\t模式\t污点\t父会话\t代际\t创建于\t过期于".to_owned(),
+        SessionMsg::NoneOpen => "没有打开的会话。".to_owned(),
+        SessionMsg::NoSessionList => {
+            "无法读取 andromedad 的应答：其中没有 `sessions` 列表".to_owned()
+        }
+        SessionMsg::TaintCell { tainted } => match tainted {
+            Some(true) => "有污点",
+            Some(false) => "无",
+            None => "?",
+        }
+        .to_owned(),
     }
 }
 

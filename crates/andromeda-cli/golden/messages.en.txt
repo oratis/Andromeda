@@ -353,6 +353,12 @@
 [Session::ClosedNow] Session 7c3e0000 is closed; andromedad does not say whether this request closed it.
 [Session::MessageTooLong] the message must be at most 200 characters
 [Session::NoSession] cannot read andromedad's answer: it has no `session` object
+[Session::ListHeader] SESSION	ORIGIN	MODE	TAINT	PARENT	GENERATION	CREATED	EXPIRES
+[Session::NoneOpen] No session is open.
+[Session::NoSessionList] cannot read andromedad's answer: it has no `sessions` list
+[Session::TaintCell] tainted
+[Session::TaintCell] clean
+[Session::TaintCell] ?
 [Ops::ServicesHeader] NAME	ACCOUNT	STATE	PID	UPTIME	RESTARTS	MEMORY
 [Ops::ServicesFooter] 1 supervised process. Internal components: gateway ready · spawner ready · scheduler ready
 [Ops::Restarting] restarting lisa (starting)

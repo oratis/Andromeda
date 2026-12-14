@@ -1,7 +1,10 @@
-//! `andromeda session show|close` (T10 §4.6.6, T10-13): one session of T03
-//! §4.7 by its whole ID (from the audit log or an approval; there is no
-//! list endpoint, T10 §11).
+//! `andromeda session list|show|close` (T10 §4.6.6, T10-13): the open
+//! sessions, and one session of T03 §4.7 by its whole ID.
 //!
+//! - `list`: `GET /v2/sessions` (operator and host, T03 §10 item 4): the
+//!   open sessions oldest first, one line each: ID, origin, mode, taint,
+//!   parent, the envelope's generation, created and expires. Added for
+//!   G-F2 (coordinator, 2026-12-14): every operator endpoint has a command.
 //! - `show ID [--calls N]`: `GET /v2/sessions/{id}?calls=N`: state, who
 //!   created it, origin, mode, times, client reference, lineage (parent,
 //!   children, predecessor, successor: where taint comes from and goes),
@@ -24,11 +27,13 @@ use crate::client::Method;
 use crate::client::http::{percent_encode, with_query};
 use crate::failure::{CliError, exit};
 use crate::messages::{Msg, SessionMsg};
-use crate::output::{Output, sanitize_line};
+use crate::output::{Output, sanitize_line, table};
 
 /// `andromeda session …`
 #[derive(Debug, Subcommand)]
 pub(crate) enum SessionCommand {
+    /// The open sessions, oldest first (operator).
+    List,
     /// One session: state, origin, taint, use and its last calls.
     Show {
         #[arg(value_name = "ID")]
@@ -49,6 +54,7 @@ pub(crate) enum SessionCommand {
 
 pub(crate) fn run(context: &Context, command: &SessionCommand) -> Result<(), CliError> {
     match command {
+        SessionCommand::List => list(context),
         SessionCommand::Show { id, calls } => show(context, id, *calls),
         SessionCommand::Close { id, message } => close(context, id, message.as_deref()),
     }
@@ -188,6 +194,70 @@ fn show_lines(output: Output, session: &Value) -> Vec<String> {
         }
     }
     lines
+}
+
+/// A cell the answer must give: `?` when it does not (ADR 0007).
+fn cell(value: &Value) -> String {
+    value.as_str().map_or_else(|| "?".to_owned(), sanitize_line)
+}
+
+/// The origin's kind; a channel's with its name.
+fn origin_cell(origin: &Value) -> String {
+    match origin["origin"].as_str() {
+        None => "?".to_owned(),
+        Some("channel") => format!("channel:{}", cell(&origin["name"])),
+        Some(kind) => sanitize_line(kind),
+    }
+}
+
+/// One open session as a row of `list`.
+fn list_row(output: Output, session: &Value) -> Vec<String> {
+    vec![
+        cell(&session["id"]),
+        origin_cell(&session["origin"]),
+        cell(&session["mode"]),
+        output.render(&Msg::Session(SessionMsg::TaintCell {
+            tainted: session["tainted"].as_bool(),
+        })),
+        match session.get("parent") {
+            Some(Value::Null) => "—".to_owned(),
+            Some(parent) => cell(parent),
+            None => "?".to_owned(),
+        },
+        session["generation"]
+            .as_u64()
+            .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+        cell(&session["created_at"]),
+        cell(&session["expires_at"]),
+    ]
+}
+
+/// `andromeda session list`.
+fn list(context: &Context) -> Result<(), CliError> {
+    let output = context.output;
+    let client = context.client();
+    if output.json {
+        let body = context.request_raw(&client, Method::Get, "/v2/sessions", None)?;
+        return Output::raw(&body);
+    }
+    let answer = context.request(&client, Method::Get, "/v2/sessions", None)?;
+    let Some(sessions) = answer["sessions"].as_array() else {
+        return Err(CliError {
+            exit: exit::RUNTIME,
+            code: None,
+            message: output.render(&Msg::Session(SessionMsg::NoSessionList)),
+            causes: Vec::new(),
+        });
+    };
+    if sessions.is_empty() {
+        return output.line(&Msg::Session(SessionMsg::NoneOpen));
+    }
+    let header = output.render(&Msg::Session(SessionMsg::ListHeader));
+    let mut rows = vec![header.split('\t').map(str::to_owned).collect::<Vec<_>>()];
+    rows.extend(sessions.iter().map(|session| list_row(output, session)));
+    let mut text = table(&rows).join("\n");
+    text.push('\n');
+    Output::raw(text.as_bytes())
 }
 
 /// `andromeda session show ID [--calls N]`.
