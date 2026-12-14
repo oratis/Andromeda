@@ -588,7 +588,7 @@ $ andromeda session close <ID>             # 关闭可疑会话（见 §11 第 4
 | F07-A4 | LISA 不可用、守护进程停止 | `sudo andromeda rescue rollback --last-good`，再启动守护进程 | 启动成功；`audit verify` 通过；审计里有 `rescue.invoked` | G-C2 |
 | F07-A5 | 某代际让 `andromedad` 在第 13 步之前 panic | 连续启动 3 次 | 第 4 次改用良好代际并正常启动 | G-C2 |
 | F07-A6 | 端口 7780 被占用 | 连续启动 5 次 | 每次以 69 退出，`boot.json` 的 `attempts` 不增加，不发生回滚 | — |
-| F07-A7 | 默认路由指向一个不存在的端点 | `rescue reset-routes` | 新代际生效并通过验证（出厂层没有默认路由时 `model.route` 记为跳过 `no_default_route`，变更带 `removes_default_route` 警告，重新运行 `andromeda setup` 之前没有默认模型），密钥列表不变 | G-C2 |
+| F07-A7 | 默认路由指向一个不存在的端点 | `rescue reset-routes` | 新代际生效并通过验证（出厂层没有默认路由时 `model.route` 记为跳过 `no_default_route`，变更带 `removes_default_route` 警告，重新运行 `andromeda setup` 之前没有默认模型），密钥列表不变；那时 T02 因 `removes_default_route` 要求批准（#472），主体分离降级时在线方式撤回、退出 5，改用直接模式 | G-C2 |
 | F07-A8 | `kernel/secrets/` 下的文件被改成别的属主与 0644 | 启动 | 以 65 退出，stderr 与 `startup-failure.json` 符合 §3.5，容器保持运行；`fix-perms` 后正常启动 | G-C2 |
 | F07-A9 | `VERSION` 写成比程序 `CURRENT` 大 1 | 启动 | `volume_too_new`；卷内任何文件的 mtime 不变 | — |
 | F07-A10 | 测试构建里注入一条在 `prepare` 中失败的迁移 | 启动 | `migration_failed`；`VERSION` 不变，`work/` 以外的文件内容逐字节不变 | G-C2 |
