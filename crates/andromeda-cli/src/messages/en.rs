@@ -1227,6 +1227,10 @@ fn approvals(message: &ApprovalsMsg) -> String {
         }
         ApprovalsMsg::Approved { scope, seq } => format!("Approved ({scope}).{}", seq_text(*seq)),
         ApprovalsMsg::Denied { seq } => format!("Denied.{}", seq_text(*seq)),
+        ApprovalsMsg::Withdrawn { id } => format!(
+            "Cancelled {id}: withdrawn without a decision, so whatever waited for it is refused \
+             and nothing was granted (audited as approval.cancelled)."
+        ),
         ApprovalsMsg::Replaced => "The approval changed after it was shown (andromedad has \
                                    another digest for it); look at it again."
             .to_owned(),

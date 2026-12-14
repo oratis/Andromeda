@@ -1332,6 +1332,10 @@ pub(crate) enum ApprovalsMsg {
     Denied {
         seq: Option<u64>,
     },
+    /// `cancel`: the item withdrawn without a decision (T10 §4.6.3).
+    Withdrawn {
+        id: String,
+    },
     Replaced,
     AgentSurface {
         evidence: String,
@@ -3012,6 +3016,7 @@ mod tests {
                 ApprovalsMsg::ChangeNotAwaiting { .. } => "Approvals::ChangeNotAwaiting",
                 ApprovalsMsg::Approved { .. } => "Approvals::Approved",
                 ApprovalsMsg::Denied { .. } => "Approvals::Denied",
+                ApprovalsMsg::Withdrawn { .. } => "Approvals::Withdrawn",
                 ApprovalsMsg::Replaced => "Approvals::Replaced",
                 ApprovalsMsg::AgentSurface { .. } => "Approvals::AgentSurface",
                 ApprovalsMsg::AgentSurfaceNoNewPrivs { .. } => "Approvals::AgentSurfaceNoNewPrivs",
@@ -3432,6 +3437,7 @@ mod tests {
         "Approvals::Tool",
         "Approvals::Untrusted",
         "Approvals::WatchHeader",
+        "Approvals::Withdrawn",
         "Approvals::Yes",
         "Audit::ExportExists",
         "Audit::ExportIncomplete",
@@ -4331,6 +4337,9 @@ mod tests {
                 },
                 ApprovalsMsg::Denied { seq: Some(48232) },
                 ApprovalsMsg::Denied { seq: None },
+                ApprovalsMsg::Withdrawn {
+                    id: "a1b2c3d4".into(),
+                },
                 ApprovalsMsg::Replaced,
                 ApprovalsMsg::AgentSurface {
                     evidence: "controlling tty /dev/pts/3 owned by agent".into(),

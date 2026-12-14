@@ -1058,6 +1058,9 @@ fn approvals(message: &ApprovalsMsg) -> String {
         }
         ApprovalsMsg::Approved { scope, seq } => format!("已批准（{scope}）。{}", seq_text(*seq)),
         ApprovalsMsg::Denied { seq } => format!("已拒绝。{}", seq_text(*seq)),
+        ApprovalsMsg::Withdrawn { id } => format!(
+            "已撤销 {id}：没有做出决定就撤回了它，等待它的一方被拒绝，什么都没有授予（审计为 approval.cancelled）。"
+        ),
         ApprovalsMsg::Replaced => {
             "该事项在显示之后变了（andromedad 记的摘要不同）；请重新查看。".to_owned()
         }
