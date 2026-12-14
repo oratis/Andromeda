@@ -2316,6 +2316,7 @@ async fn health(
         json!(safe_mode)
     };
     let drift = s.drift.escalation();
+    let held = s.drift.adoption_hold();
     // Numbers and flags only: the same for every principal (F06 §3.7).
     let generation = s.generation.get().await;
     // F06 §3.2: the first that holds. At most `degraded` while a startup
@@ -2365,6 +2366,12 @@ async fn health(
             "checked_at": s.drift.checked_at(),
             // The effective `drift.scan_interval_seconds` (T08 §4.9).
             "interval_seconds": s.drift_interval.as_secs(),
+            // Release item 37: why skill text is not adopted now
+            // (`verify_pending`, `current_unverified`), as the drift
+            // handling last decided, and since when; `null` when it is not
+            // held. A code, not a path: the same for every principal.
+            "adoption_held": held.map(|h| h.code),
+            "adoption_held_since": held.map(|h| h.since),
         },
         "audit": {"tail_seq": tail.as_ref().map(|t| t.seq), "tail_hash": tail.map(|t| t.hash),
                   "writable": writable},
@@ -2428,7 +2435,17 @@ impl Booted {
             broker: self.approvals.clone(),
             owns: {
                 let sessions = self.session_service.clone();
-                Arc::new(move |id| sessions.as_ref().is_some_and(|s| s.harness_owns(id)))
+                Arc::new(
+                    move |id| -> andromeda_runtime::sessions::PortFuture<'static, bool> {
+                        let sessions = sessions.clone();
+                        Box::pin(async move {
+                            match sessions {
+                                Some(s) => s.harness_owns(id).await,
+                                None => false,
+                            }
+                        })
+                    },
+                )
             },
             stopped: Arc::clone(&self.stopped),
             agents: vec![self.accounts.harness, self.accounts.tool],
@@ -2885,8 +2902,11 @@ impl Booted {
     /// settles `rolled_back`; a factory update that fails stays current,
     /// its failed result the person's item. Not while safe mode holds
     /// services (their `service.ready` would fail for being held), nor
-    /// without the parts to check against.
-    fn verify_at_start(&self) -> Option<tokio::task::JoinHandle<()>> {
+    /// without the parts to check against. Until the task ends, however it
+    /// ends, applies answer 409 `start_verification_pending` (the window is
+    /// opened here, before `serve`'s listeners accept; coordinator,
+    /// 2026-12-14, #467): the verification holds no journal.
+    pub fn verify_at_start(&self) -> Option<tokio::task::JoinHandle<()>> {
         use crate::activation::{AtStart, Parts as _, Settle, Settled, verify_at_start};
         if self.safe_mode.active() {
             tracing::info!("safe mode: the current generation is not verified at this start");
@@ -2911,7 +2931,9 @@ impl Booted {
         };
         let paths = self.paths.clone();
         let changes = self.changes.service.clone();
+        let window = self.parts_cell.start_verifying();
         Some(tokio::spawn(async move {
+            let _window = window;
             let now = Utc::now();
             let Some(done) = verify_at_start(&settle, &*parts, &paths, now).await else {
                 return;
@@ -2940,7 +2962,7 @@ impl Booted {
                     if let Ok(Some(current)) = settle.store.pointers().map(|p| p.current) {
                         parts.settled(current);
                     }
-                    tracing::error!(%change, %why, "the current generation failed its verification at the start and was not rolled back: it stays, for a person");
+                    tracing::error!(%change, %why, "the current generation was not verified at the start and was not rolled back: it stays, for a person");
                 }
                 AtStart::Change {
                     change,
@@ -2948,6 +2970,20 @@ impl Booted {
                 } => {
                     if let Err(e) = changes.verified_at_start(change, Utc::now()).await {
                         tracing::error!(%change, error = %e, "the verified change's record could not say so");
+                    }
+                }
+                AtStart::Change {
+                    change,
+                    settled: Settled::Superseded { current, .. },
+                } => {
+                    // Another activation made `current` current (applies and
+                    // rollbacks are refused meanwhile, so not an operator's):
+                    // that activation settles itself. Not a failure, so not
+                    // the person's item; the record says why it stays
+                    // unverified (coordinator, 2026-12-14).
+                    tracing::info!(%change, %current, "the change was superseded during the start's verification: nothing rolled back");
+                    if let Err(e) = changes.superseded_at_start(change, Utc::now()).await {
+                        tracing::error!(%change, error = %e, "the superseded change's record could not say so");
                     }
                 }
                 other => tracing::info!(outcome = ?other, "the start's verification is done"),

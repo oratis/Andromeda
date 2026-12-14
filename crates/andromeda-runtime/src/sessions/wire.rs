@@ -17,8 +17,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use andromeda_core::{
-    CallId, Evidence, GenerationId, OutcomeStatus, PermissionMode, SessionId, SessionOrigin,
-    TaintKind,
+    CallId, Evidence, OutcomeStatus, PermissionMode, SessionId, SessionOrigin, TaintKind,
 };
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
@@ -28,8 +27,8 @@ use serde_json::{Value, json};
 use super::claims::{ClaimMatch, ClaimRequest};
 use super::record::CloseReason;
 use super::service::{
-    CloseAck, CreateSession, FullView, OutcomeCall, OutcomeReport, SessionError, SessionView,
-    StoreError, TaintInput,
+    CloseAck, CreateSession, FullView, ListedSession, OutcomeCall, OutcomeReport, SessionError,
+    SessionView, StoreError, TaintInput,
 };
 use andromeda_core::Principal;
 
@@ -234,38 +233,10 @@ impl TryFrom<ClaimBody> for ClaimRequest {
 }
 
 /// `GET /v2/sessions` (T03 §10 item 4): `{"sessions": […]}`, the open
-/// sessions oldest first.
+/// sessions oldest first, each a [`ListedSession`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionList {
-    pub sessions: Vec<SessionListEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SessionListEntry {
-    pub id: SessionId,
-    pub origin: SessionOrigin,
-    pub created_at: DateTime<Utc>,
-    pub mode: PermissionMode,
-    pub tainted: bool,
-    pub parent: Option<SessionId>,
-    /// The generation of its envelope.
-    pub generation: GenerationId,
-    pub expires_at: DateTime<Utc>,
-}
-
-impl From<&FullView> for SessionListEntry {
-    fn from(v: &FullView) -> Self {
-        Self {
-            id: v.id,
-            origin: v.origin.clone(),
-            created_at: v.created_at,
-            mode: v.mode,
-            tainted: !v.taint.sources.is_empty() || v.taint.dropped != 0,
-            parent: v.parent,
-            generation: v.envelope.generation,
-            expires_at: v.expires_at,
-        }
-    }
+    pub sessions: Vec<ListedSession>,
 }
 
 /// One source of `POST /v2/sessions/{id}/taint`; `at` is the kernel's.
