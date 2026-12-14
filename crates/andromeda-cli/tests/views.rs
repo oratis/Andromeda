@@ -13,16 +13,20 @@ use serde_json::{Value, json};
 /// Answers by path (without the query); every request target is logged.
 #[derive(Clone, Default)]
 struct Daemon {
-    answers: Arc<Mutex<HashMap<String, String>>>,
+    answers: Arc<Mutex<HashMap<String, (u16, String)>>>,
     seen: Arc<Mutex<Vec<String>>>,
 }
 
 impl Daemon {
     fn answer(self, path: &str, body: &Value) -> Self {
+        self.answer_with(path, 200, body)
+    }
+
+    fn answer_with(self, path: &str, status: u16, body: &Value) -> Self {
         self.answers
             .lock()
             .unwrap()
-            .insert(path.to_owned(), body.to_string());
+            .insert(path.to_owned(), (status, body.to_string()));
         self
     }
 
@@ -54,7 +58,7 @@ fn handle(mut stream: UnixStream, daemon: &Daemon) {
                 json!({"error": "not_found", "message": "no such route"}).to_string(),
             )
         },
-        |body| (200, body.clone()),
+        |(status, body)| (*status, body.clone()),
     );
     let _ = write!(
         stream,
@@ -259,6 +263,63 @@ fn usage_options_shape_the_query() {
         );
     }
     assert_eq!(server.daemon.requests().len(), 1);
+}
+
+/// andromedad keeps no per-session usage history in v0.2.0: `--by session`
+/// and `--session` get its 400 `per_session_usage_not_recorded`, which the
+/// CLI says plainly (en and zh), pointing at the totals, with exit 1, in
+/// `--json` too. Another 400 keeps the usual explanation.
+#[test]
+fn per_session_usage_is_said_to_be_unrecorded() {
+    let refusal = json!({"error": "bad_request",
+        "message": "per-session usage is not recorded",
+        "details": {"reason": "per_session_usage_not_recorded"}});
+    let server = serve(Daemon::default().answer_with("/v2/usage", 400, &refusal));
+    for args in [
+        &["usage", "--by", "session"][..],
+        &["usage", "--session", "7979a783-3202-4c37-81e0-5504bb5f6049"],
+    ] {
+        let output = andromeda(&server.path, args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr.contains("per-session usage history isn't recorded in this version"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("see the totals of andromeda usage"),
+            "{stderr}"
+        );
+        assert_eq!(text(&output.stdout), "");
+    }
+    let output = andromeda(&server.path, &["--lang", "zh", "usage", "--by", "session"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr).contains("不记录按会话的用量历史"),
+        "{}",
+        text(&output.stderr)
+    );
+    let output = andromeda(&server.path, &["--json", "usage", "--by", "session"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"], "bad_request");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("per-session usage history isn't recorded"),
+        "{error}"
+    );
+    assert_eq!(text(&output.stdout), "");
+
+    let other = json!({"error": "bad_request", "message": "since is in the future",
+        "details": {"reason": "since_in_future"}});
+    let server = serve(Daemon::default().answer_with("/v2/usage", 400, &other));
+    let output = andromeda(&server.path, &["usage", "--by", "session"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = text(&output.stderr);
+    assert!(!stderr.contains("per-session usage history"), "{stderr}");
+    assert!(stderr.contains("since is in the future"), "{stderr}");
 }
 
 #[test]

@@ -223,6 +223,9 @@ c0a4e1f2  heartbeat     6/200      51k/4M        2k/400k      9/1000     40s/180
 `估算` 列是用量靠保守估计入账的请求数（T05 §4.8.1），非零说明该服务商没返回用量或返回不完整。
 以 harness 身份调用时只看得到全局预算与自己的会话；只读接口（viewer）不能按会话查看（T05 §4.11.4）。
 
+**v0.2.0 的现状（协调方 2026-12-14 裁定）**：内核账本不按会话、按小时保存数据，所以 `--by session` 与 `--session` 还回答不了：`GET /v2/usage` 以 400 `bad_request`（`details.reason = "per_session_usage_not_recorded"`）拒绝，
+CLI 说明“这个版本不记录按会话的用量历史”并指向不按会话的合计，退出码非零（T10 §4.6.5）。上面 `--by session` 的示例是记录之后的样子，记录按会话的用量是 v0.2.x 的后续。
+
 ### 3.8 价格表（可选，默认关闭）
 
 金额维度依赖用户自己维护的价格表，位置与 schema 见 T05 §4.4.4（`harness/models/providers.toml` 的 `[pricing]` 与 `[[price]]`）。
