@@ -1141,6 +1141,16 @@ pub(crate) enum SessionMsg {
     MessageTooLong,
     /// The answer has no `session` object.
     NoSession,
+    /// `list`'s column titles, tab-separated.
+    ListHeader,
+    /// `list`: no session is open.
+    NoneOpen,
+    /// `list`'s answer has no `sessions` array.
+    NoSessionList,
+    /// `list`'s taint cell: tainted, clean, or not said (`None`).
+    TaintCell {
+        tainted: Option<bool>,
+    },
 }
 
 /// Where a generation came from (T08 §4.4 `meta.json`).
@@ -2852,6 +2862,10 @@ mod tests {
                 SessionMsg::ClosedNow { .. } => "Session::ClosedNow",
                 SessionMsg::MessageTooLong => "Session::MessageTooLong",
                 SessionMsg::NoSession => "Session::NoSession",
+                SessionMsg::ListHeader => "Session::ListHeader",
+                SessionMsg::NoneOpen => "Session::NoneOpen",
+                SessionMsg::NoSessionList => "Session::NoSessionList",
+                SessionMsg::TaintCell { .. } => "Session::TaintCell",
             },
             Msg::Change(message) => match message {
                 ChangeMsg::ListColumns => "Change::ListColumns",
@@ -3753,9 +3767,13 @@ mod tests {
         "Session::Envelope",
         "Session::Head",
         "Session::Lineage",
+        "Session::ListHeader",
         "Session::MessageTooLong",
         "Session::NoSession",
+        "Session::NoSessionList",
+        "Session::NoneOpen",
         "Session::Taint",
+        "Session::TaintCell",
         "Session::Times",
         "Session::Usage",
         "SocketMissing",
@@ -4122,6 +4140,16 @@ mod tests {
                 },
                 SessionMsg::MessageTooLong,
                 SessionMsg::NoSession,
+                SessionMsg::ListHeader,
+                SessionMsg::NoneOpen,
+                SessionMsg::NoSessionList,
+                SessionMsg::TaintCell {
+                    tainted: Some(true),
+                },
+                SessionMsg::TaintCell {
+                    tainted: Some(false),
+                },
+                SessionMsg::TaintCell { tainted: None },
             ]
             .into_iter()
             .map(Msg::Session),
@@ -7388,7 +7416,9 @@ mod tests {
                             | GenMsg::Source(GenSource::Other { .. })
                     )
                     | Msg::Change(ChangeMsg::Operation { .. } | ChangeMsg::Digest { .. })
-                    | Msg::Session(SessionMsg::Call { .. })
+                    | Msg::Session(
+                        SessionMsg::Call { .. } | SessionMsg::TaintCell { tainted: None }
+                    )
                     // andromedad's own wording of a key, under a translated title.
                     | Msg::Approvals(ApprovalsMsg::ConfirmsForSessionKey { .. })
                     // A file's operation, path and mode, above its diff;

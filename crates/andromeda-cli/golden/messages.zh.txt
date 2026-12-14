@@ -353,6 +353,12 @@
 [Session::ClosedNow] 会话 7c3e0000 已关闭；andromedad 没有说明是否由这次请求关闭。
 [Session::MessageTooLong] 说明最多 200 个字符
 [Session::NoSession] 无法读取 andromedad 的应答：其中没有 `session` 对象
+[Session::ListHeader] 会话	来源	模式	污点	父会话	代际	创建于	过期于
+[Session::NoneOpen] 没有打开的会话。
+[Session::NoSessionList] 无法读取 andromedad 的应答：其中没有 `sessions` 列表
+[Session::TaintCell] 有污点
+[Session::TaintCell] 无
+[Session::TaintCell] ?
 [Ops::ServicesHeader] 名称	账户	状态	PID	已运行	窗口内重启	内存
 [Ops::ServicesFooter] 共 1 个被管进程。内部组件：gateway ready · spawner ready · scheduler ready
 [Ops::Restarting] 正在重启 lisa（starting）
