@@ -219,8 +219,10 @@
 [Approvals::AskStats] 本会话最近 60 分钟内被询问 3 次，拒绝 1 次。
 [Approvals::NotPending] 该事项已不是待确认状态（现在是 expired）；没有发出任何决定。
 [Approvals::NotThisDigest] 给出的摘要不是该事项的；没有发出任何决定。
-[Approvals::DigestDiffers] 该事项的摘要与本 CLI 按其动作算出的不符；没有发出任何决定。请报告此问题。
-[Approvals::CannotVerify] 本 CLI 还不能核对变更的摘要，所以不批准变更；请在 console 里批准。拒绝可以在这里做。
+[Approvals::DigestDiffers] 该事项的摘要与本 CLI 按它绑定的内容算出的不符；没有发出任何决定。请报告此问题。
+[Approvals::CannotVerify] 本 CLI 不能核对 some_future_kind 类的摘要，所以不批准这个事项。拒绝可以在这里做。
+[Approvals::ChangeDiffers] andromedad 对这个变更的记录与该事项不符（preview.files: andromeda:tools/repo_digest/tool.toml）；没有发出任何决定。请报告此问题。
+[Approvals::ChangeNotAwaiting] 这个变更已不在等待批准（现在是 withdrawn）；没有发出任何决定。
 [Approvals::Approved] 已批准（once）。审计序号 48231。
 [Approvals::Approved] 已批准（session）。
 [Approvals::Denied] 已拒绝。审计序号 48232。
@@ -419,6 +421,7 @@
 [Console::ChangeClassification] 归类（计入摘要）：{"direction":"neutral","executable":true,"ring":"ring2"}
 [Console::ChangeEffects] 影响：{"restarts":["lisa"]}
 [Console::ChangeWarning] 警告：{"code":"secret_missing","severity":"warning"}
+[Console::DiffsByDaemon] 下面的文件差异由 andromedad 绘出；摘要按 sha256 绑定每个文件的内容。
 [Console::PasteCancelled]  粘贴会取消提示：请手动输入确认码
 [Console::NoCode]  无法生成确认码：不能批准
 [Console::MesgFailed]  其他用户仍能向这个终端写入（mesg n 失败：Operation not permitted (os error 1)）

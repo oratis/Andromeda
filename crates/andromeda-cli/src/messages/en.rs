@@ -1031,13 +1031,20 @@ fn approvals(message: &ApprovalsMsg) -> String {
         ApprovalsMsg::NotThisDigest => {
             "The digest given is not this approval's; nothing was sent.".to_owned()
         }
-        ApprovalsMsg::DigestDiffers => "The approval's digest does not match its actions as \
-                                        this CLI computes them; nothing was sent. Report this."
+        ApprovalsMsg::DigestDiffers => "The approval's digest does not match what it binds as \
+                                        this CLI computes it; nothing was sent. Report this."
             .to_owned(),
-        ApprovalsMsg::CannotVerify => "This CLI cannot check a change's digest yet, so it does \
-                                       not approve changes; approve it in the console. Denying \
-                                       works here."
-            .to_owned(),
+        ApprovalsMsg::CannotVerify { kind } => format!(
+            "This CLI cannot check a digest of kind {kind}, so it does not approve this item. \
+             Denying works here."
+        ),
+        ApprovalsMsg::ChangeDiffers { what } => format!(
+            "andromedad's record of the change does not agree with the approval ({what}); nothing \
+             was sent. Report this."
+        ),
+        ApprovalsMsg::ChangeNotAwaiting { state } => {
+            format!("The change is no longer awaiting approval (it is {state}); nothing was sent.")
+        }
         ApprovalsMsg::Approved { scope, seq } => format!("Approved ({scope}).{}", seq_text(*seq)),
         ApprovalsMsg::Denied { seq } => format!("Denied.{}", seq_text(*seq)),
         ApprovalsMsg::Replaced => "The approval changed after it was shown (andromedad has \
@@ -2428,6 +2435,9 @@ fn console_act(message: &ConsoleMsg) -> String {
         }
         ConsoleMsg::ChangeEffects { text } => format!("Effects: {text}"),
         ConsoleMsg::ChangeWarning { text } => format!("Warning: {text}"),
+        ConsoleMsg::DiffsByDaemon => "The files below are as andromedad draws them; the digest \
+                                      binds each file's content by its sha256."
+            .to_owned(),
         ConsoleMsg::PasteCancelled => " A paste cancels the prompt: type the code".to_owned(),
         ConsoleMsg::MesgFailed { error } => {
             format!(" Other users can still write to this terminal (mesg n failed: {error})")
