@@ -3,9 +3,10 @@
 use std::fmt::Write as _;
 
 use super::{
-    ApprovalsMsg, AuditMsg, BasisSignal, ChainProblem, Code, ConsoleMsg, ConsoleState, DoctorMsg,
-    ExecEnd, ExecMsg, GenMsg, GenSource, KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget,
-    StateMsg, StateResumed, Step, ViewMsg, Who, grouped,
+    ApprovalsMsg, AuditMsg, BasisSignal, ChainProblem, ChangeMsg, Code, ConsoleMsg, ConsoleState,
+    DoctorMsg, ExecEnd, ExecMsg, FootprintItem, FootprintNote, GenMsg, GenSource, KeysMsg,
+    Membership, Msg, OpsMsg, RescueMsg, RescueTarget, SessionMsg, StateMsg, StateResumed, Step,
+    ViewMsg, Who, bytes, grouped,
 };
 
 fn who(who: &Who) -> String {
@@ -309,6 +310,8 @@ pub(super) fn render(message: &Msg) -> String {
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
         Msg::Keys(message) => keys(message),
         Msg::Gen(message) => generation(message),
+        Msg::Change(message) => change(message),
+        Msg::Session(message) => session(message),
         Msg::Console(message) => console(message),
         Msg::Ops(message) => ops(message),
         Msg::Approvals(message) => approvals(message),
@@ -496,6 +499,30 @@ fn list_or_none(items: Option<&[String]>) -> String {
         Some([]) => "none".to_owned(),
         Some(items) => items.join(", "),
     }
+}
+
+/// The note on a factory update's count when it had no earlier list.
+fn inexact(exact: bool) -> &'static str {
+    if exact {
+        ""
+    } else {
+        " (the update had no earlier factory list, so this may count files it did not change)"
+    }
+}
+
+/// The note when a later generation is current: what the update did then.
+fn later(since: Option<u64>) -> String {
+    since.map_or_else(String::new, |now| {
+        format!(
+            "; that was then: generation {now} is current now, and whether they still differ is \
+             not checked"
+        )
+    })
+}
+
+/// A number, or "unknown".
+fn known(value: Option<u64>) -> String {
+    value.map_or_else(|| "unknown".to_owned(), |v| v.to_string())
 }
 
 fn or_unknown(value: Option<&str>) -> &str {
@@ -1811,6 +1838,30 @@ fn doctor(message: &DoctorMsg) -> String {
             Some(service) => format!("in safe mode (because of {service})"),
             None => "in safe mode".to_owned(),
         },
+        DoctorMsg::SafeModeNeedsPerson {
+            service,
+            from,
+            to,
+            why,
+        } => {
+            let number = |n: &Option<u64>| n.map_or_else(|| "?".to_owned(), |n| n.to_string());
+            let held = service.as_deref().unwrap_or("its service");
+            format!(
+                "in safe mode{}: going back from generation {} to generation {} needs a \
+                 person{}. Online: `andromeda gen rollback {to}`; with andromedad stopped: \
+                 `sudo andromeda rescue rollback --to {to}`, then `sudo andromeda rescue \
+                 clear-safe-mode`, then start andromedad; to retry the current generation: \
+                 `andromeda services restart {held}`",
+                service
+                    .as_deref()
+                    .map_or_else(String::new, |s| format!(" (because of {s})")),
+                number(from),
+                number(to),
+                why.as_deref()
+                    .map_or_else(String::new, |why| format!(": {why}")),
+                to = number(to),
+            )
+        }
         DoctorMsg::ProvidersOk { providers } => {
             format!("the last probe passed: {}", list(providers))
         }
@@ -1838,6 +1889,76 @@ fn doctor(message: &DoctorMsg) -> String {
                 line.push_str(", awaiting review");
             }
             line
+        }
+        DoctorMsg::FactoryPinned {
+            generation,
+            count,
+            paths,
+            unlisted,
+            since,
+            exact,
+        } => {
+            let more = if *unlisted == 0 {
+                String::new()
+            } else {
+                format!(" and {unlisted} more")
+            };
+            format!(
+                "the image update to generation {} kept the overlay's content in {count} file(s) \
+                 over the newer factory version: {}{more}{}{}; review them against the new defaults \
+                 (`andromeda rescue reset-routes` takes the factory's model routes)",
+                known(*generation),
+                paths.join(", "),
+                inexact(*exact),
+                later(*since)
+            )
+        }
+        DoctorMsg::FactoryCounted {
+            generation,
+            count,
+            since,
+            exact,
+        } => format!(
+            "the image update to generation {} kept the overlay's content in {count} file(s) over \
+             the newer factory version{}{}; the operator's `andromeda doctor` names them",
+            known(*generation),
+            inexact(*exact),
+            later(*since)
+        ),
+        DoctorMsg::FactoryOverlayDropped {
+            generation,
+            previous,
+            reason,
+        } => {
+            let why = reason
+                .as_ref()
+                .map_or_else(String::new, |r| format!(": {r}"));
+            let earlier = previous.map_or_else(
+                || "an earlier generation".to_owned(),
+                |p| format!("generation {p}"),
+            );
+            format!(
+                "the image update (generation {}) dropped the overlay, which did not pass the \
+                 check on the new factory layer{why}; every overlay file is the factory's now. \
+                 The overlay is still in {earlier}: once what failed is fixed, roll back to it",
+                known(*generation)
+            )
+        }
+        DoctorMsg::FactoryKept { generation } => format!(
+            "the latest factory layer (generation {}) kept no overlay over a file it changed",
+            known(*generation)
+        ),
+        DoctorMsg::FactoryNoUpdate => "no image update recorded".to_owned(),
+        DoctorMsg::FactoryPruned => "neither an image update nor the first start is in what the \
+                                     audit log still holds: older records were pruned, so what an \
+                                     image update kept is not known"
+            .to_owned(),
+        DoctorMsg::FactoryNotRecent { looked } => format!(
+            "no image update among the latest {looked} generation activations; older ones were \
+             not read"
+        ),
+        DoctorMsg::FactoryNotRecorded => {
+            "this andromedad does not record what an image update kept".to_owned()
         }
         DoctorMsg::Approvals {
             pending,
@@ -1936,6 +2057,93 @@ fn doctor(message: &DoctorMsg) -> String {
                 format!("check    andromedad --check {status}: {output}")
             }
         }
+        DoctorMsg::FootprintSampling { seconds } => {
+            format!("measuring the footprint for {seconds} s…")
+        }
+        DoctorMsg::FootprintHeader {
+            profile,
+            form,
+            cpus,
+            memory,
+            machine,
+            idle,
+            window_seconds,
+            calibrated,
+        } => {
+            let machine = machine
+                .as_ref()
+                .map(|machine| format!(" · this machine {machine}"))
+                .unwrap_or_default();
+            let idle = match idle {
+                Some(true) => "idle ✔",
+                Some(false) => "not idle: results for reference only",
+                None => "idle ?",
+            };
+            let window = if *window_seconds == 0 {
+                "one sample".to_owned()
+            } else {
+                format!("window {window_seconds} s")
+            };
+            let calibrated = if *calibrated {
+                "budgets calibrated"
+            } else {
+                "budgets not calibrated (targets, 02 §10)"
+            };
+            format!(
+                "Footprint · profile {profile} · {form} · budget limits {cpus} CPUs / {memory}\
+                 {machine} · {idle} · {window} · {calibrated}"
+            )
+        }
+        DoctorMsg::FootprintColumns => "ITEM\tMEASURED\tBUDGET\tRESULT".to_owned(),
+        DoctorMsg::FootprintItemName { item } => footprint_item(item),
+        DoctorMsg::FootprintNoteText { note } => footprint_note(note),
+        DoctorMsg::FootprintOver {
+            item,
+            measured,
+            budget,
+        } => format!(
+            "{} is {measured}, over its budget ({budget})",
+            footprint_item(item)
+        ),
+        DoctorMsg::FootprintSkipped { item, note } => match note {
+            Some(note) => format!(
+                "{} was not judged ({})",
+                footprint_item(item),
+                footprint_note(note)
+            ),
+            None => format!("{} was not judged", footprint_item(item)),
+        },
+        DoctorMsg::FootprintBudgets { error } => {
+            format!("the footprint budgets could not be read, so nothing was measured: {error}")
+        }
+    }
+}
+
+fn footprint_item(item: &FootprintItem) -> String {
+    match item {
+        FootprintItem::Pss(group) => format!("{group} PSS"),
+        FootprintItem::WorkingSet => "working set".to_owned(),
+        FootprintItem::IdleCpu => "idle CPU".to_owned(),
+        FootprintItem::AuthorizeP99 => "authorization p99".to_owned(),
+        FootprintItem::Startup => "start to chat".to_owned(),
+    }
+}
+
+fn footprint_note(note: &FootprintNote) -> String {
+    match note {
+        FootprintNote::NeedsRoot => "needs root".to_owned(),
+        FootprintNote::VmNotMeasured => "not measured in a VM yet".to_owned(),
+        FootprintNote::NotIdle => "not idle".to_owned(),
+        FootprintNote::Settling => "still settling after start".to_owned(),
+        FootprintNote::NotReported => "andromedad does not report it".to_owned(),
+        FootprintNote::NoBudget => "no budget in budgets.toml".to_owned(),
+        FootprintNote::FewSamples { count } => format!("only {count} samples"),
+        FootprintNote::Samples { count } => format!("{} samples", grouped(*count)),
+        FootprintNote::Headroom { bytes: left } => format!("{} left", bytes(*left)),
+        FootprintNote::ExcludesRuntime => "without the container runtime".to_owned(),
+        FootprintNote::IdleUnknown => "idle could not be told".to_owned(),
+        FootprintNote::Restarted => "lisa restarted since".to_owned(),
+        FootprintNote::Unreadable { error } => format!("could not read: {error}"),
     }
 }
 
@@ -2161,6 +2369,357 @@ fn gen_source(source: &GenSource) -> String {
         GenSource::FactoryUpdate => "factory update".to_owned(),
         GenSource::Other { kind: Some(kind) } => kind.clone(),
         GenSource::Other { kind: None } => "unknown".to_owned(),
+    }
+}
+
+/// `andromeda change` (T10-13).
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn change(message: &ChangeMsg) -> String {
+    // A list the answer does not give is unknown, never "none".
+    let or_none = |text: &Option<String>| match text.as_deref() {
+        None => "?".to_owned(),
+        Some("") => "none".to_owned(),
+        Some(text) => text.to_owned(),
+    };
+    match message {
+        ChangeMsg::ListColumns => "ID\tSTATE\tBASE\tPROPOSER\tTITLE".to_owned(),
+        ChangeMsg::NoChanges => "no changes match".to_owned(),
+        ChangeMsg::Head { id, state, title } => match title {
+            Some(title) => format!("Change {id} · {state} · {title}"),
+            None => format!("Change {id} · {state}"),
+        },
+        ChangeMsg::Facts {
+            base,
+            proposer,
+            tainted,
+            session,
+        } => {
+            let base = base.map_or_else(|| "?".to_owned(), |base| base.to_string());
+            let proposer = proposer.as_deref().unwrap_or("?");
+            let session = session
+                .as_deref()
+                .map(|session| format!(" in session {session}"))
+                .unwrap_or_default();
+            let taint = match tainted {
+                Some(true) => " · from a tainted session",
+                Some(false) => "",
+                None => " · tainted: ?",
+            };
+            format!("on generation {base} · proposed by {proposer}{session}{taint}")
+        }
+        ChangeMsg::Rationale { text } => format!("rationale: {text}"),
+        ChangeMsg::Classification {
+            ring,
+            direction,
+            kinds,
+            executable,
+            egress,
+            secrets,
+            packages,
+        } => {
+            let direction = match direction.as_str() {
+                "loosen" => "loosens",
+                "tighten" => "tightens",
+                "neutral" => "neither loosens nor tightens",
+                other => other,
+            };
+            let executable = match executable {
+                Some(true) => "executable content",
+                Some(false) => "no executable content",
+                None => "executable content: ?",
+            };
+            format!(
+                "{ring} · {direction} · {} · {executable} · new egress: {} · new secret \
+                 references: {} · packages: {}",
+                or_none(kinds),
+                or_none(egress),
+                or_none(secrets),
+                or_none(packages)
+            )
+        }
+        ChangeMsg::NoClassification => "classification: not in andromedad's answer".to_owned(),
+        ChangeMsg::Finding {
+            severity,
+            code,
+            path,
+            message,
+        } => {
+            let path = path
+                .as_deref()
+                .map(|path| format!(" {path}"))
+                .unwrap_or_default();
+            let message = message
+                .as_deref()
+                .map(|message| format!(": {message}"))
+                .unwrap_or_default();
+            format!("  {severity} {code}{path}{message}")
+        }
+        ChangeMsg::Decision { effect, reasons } => {
+            if reasons.is_empty() {
+                format!("policy: {effect}")
+            } else {
+                format!("policy: {effect} ({reasons})")
+            }
+        }
+        ChangeMsg::Operation {
+            op,
+            domain,
+            path,
+            mode,
+        } => match mode.as_deref() {
+            Some("0755") => format!("  {op} {domain}/{path} 0755 (executable)"),
+            Some(mode) => format!("  {op} {domain}/{path} {mode}"),
+            None => format!("  {op} {domain}/{path}"),
+        },
+        ChangeMsg::Digest { digest } => format!("digest {digest}"),
+        ChangeMsg::Outcome {
+            generation,
+            failure,
+        } => match (generation, failure) {
+            (Some(generation), _) => format!("result: generation {generation}"),
+            (None, Some(failure)) => format!("result: failed: {failure}"),
+            (None, None) => "result: not readable".to_owned(),
+        },
+        ChangeMsg::Effects {
+            restarts,
+            egress,
+            secrets,
+            install,
+            remove,
+        } => format!(
+            "Effects: restarts {} · new egress {} · new secret references {} · installs {} · removes {}",
+            or_none(restarts),
+            or_none(egress),
+            or_none(secrets),
+            or_none(install),
+            or_none(remove)
+        ),
+        ChangeMsg::Confirmation {
+            needed: Some(true),
+            why,
+        } => {
+            if why.is_empty() {
+                "A person must approve it before it can be applied.".to_owned()
+            } else {
+                format!("A person must approve it before it can be applied: {why}")
+            }
+        }
+        ChangeMsg::Confirmation {
+            needed: Some(false),
+            ..
+        } => "No approval needed; `andromeda change apply` applies it.".to_owned(),
+        ChangeMsg::Confirmation { needed: None, .. } => {
+            "andromedad does not say whether a person must approve it.".to_owned()
+        }
+        ChangeMsg::ApplyTitle => {
+            "This applies the change below; the digest sent back is the one shown.".to_owned()
+        }
+        ChangeMsg::ApplyNeedsYes => "applying a change needs a confirmation: pass --yes when \
+                                     there is no terminal to confirm on"
+            .to_owned(),
+        ChangeMsg::ProposePlan { generation, count } => {
+            let count = if *count == 1 {
+                "1 operation".to_owned()
+            } else {
+                format!("{count} operations")
+            };
+            format!("This proposes {count} on generation {generation}:")
+        }
+        ChangeMsg::ProposeNeedsYes => "proposing a change needs a confirmation: pass --yes when \
+                                       there is no terminal to confirm on"
+            .to_owned(),
+        ChangeMsg::BadEntry => "cannot read andromedad's answer: a manifest entry has no path, \
+                                op, digest or mode"
+            .to_owned(),
+        ChangeMsg::BadRationale => "the rationale must be at most 2000 characters".to_owned(),
+        ChangeMsg::Withdrawn { id } => format!("Change {id} is withdrawn."),
+        ChangeMsg::Applied {
+            id,
+            state,
+            generation,
+        } => match (state, generation) {
+            (_, Some(generation)) => format!("Change {id} is applied as generation {generation}."),
+            (Some(state), None) => format!("Change {id}: {state}."),
+            (None, None) => format!("Change {id} was sent for applying."),
+        },
+        ChangeMsg::NoDigest => {
+            "andromedad gave no digest for this change, so it cannot be applied safely".to_owned()
+        }
+        ChangeMsg::NoCurrent => "andromedad reports no current generation".to_owned(),
+        ChangeMsg::NoDomain => {
+            "the directory has neither andromeda/ nor lisa/ (the scaffold's two domains)".to_owned()
+        }
+        ChangeMsg::NothingChanged => {
+            "the directory has the content of the current generation: nothing to propose".to_owned()
+        }
+        ChangeMsg::TooManyOperations { count } => {
+            format!("{count} operations; a change has at most 256")
+        }
+        ChangeMsg::TooLarge { bytes } => {
+            format!(
+                "the request would be {}; a change request has at most 8 MiB",
+                bytes_text(*bytes)
+            )
+        }
+        ChangeMsg::FileTooLarge { path } => format!("{path} is over 2 MiB, the limit for one file"),
+        ChangeMsg::NotAFile { path } => {
+            format!("{path} is not a regular file (symlinks are not followed)")
+        }
+        ChangeMsg::BadPath { path } => {
+            format!("{path}: the path is not UTF-8 or is longer than 512 bytes")
+        }
+        ChangeMsg::BadTitle => "the title must be 1-120 characters".to_owned(),
+        ChangeMsg::Unreadable { path, error } => format!("cannot read {path}: {error}"),
+    }
+}
+
+fn bytes_text(value: u64) -> String {
+    super::bytes(value)
+}
+
+/// `andromeda session` (T10-13).
+#[allow(clippy::too_many_lines)] // One arm per message.
+fn session(message: &SessionMsg) -> String {
+    match message {
+        SessionMsg::Head {
+            id,
+            state,
+            created_by,
+            origin,
+            mode,
+        } => {
+            let mut line = format!("Session {id} · {state}");
+            for (label, value) in [
+                ("created by", created_by),
+                ("origin", origin),
+                ("mode", mode),
+            ] {
+                if let Some(value) = value {
+                    let _ = write!(line, " · {label} {value}");
+                }
+            }
+            line
+        }
+        SessionMsg::Times {
+            created,
+            expires,
+            client_ref,
+        } => {
+            let mut line = format!("created {created}");
+            if let Some(expires) = expires {
+                let _ = write!(line, " · expires {expires}");
+            }
+            if let Some(client_ref) = client_ref {
+                let _ = write!(line, " · client reference {client_ref}");
+            }
+            line
+        }
+        SessionMsg::Lineage {
+            parent,
+            children,
+            predecessor,
+            successor,
+        } => {
+            let shown = |value: &Option<String>| match value.as_deref() {
+                None => "?".to_owned(),
+                Some("") => "none".to_owned(),
+                Some(value) => value.to_owned(),
+            };
+            format!(
+                "parent {} · children {} · continues {} · continued by {}",
+                shown(parent),
+                shown(children),
+                shown(predecessor),
+                shown(successor)
+            )
+        }
+        SessionMsg::Envelope {
+            current: Some(true),
+        } => "envelope: current".to_owned(),
+        SessionMsg::Envelope {
+            current: Some(false),
+        } => "envelope: stale (the generation or the posture changed since it was made)".to_owned(),
+        SessionMsg::Envelope { current: None } => "envelope: current?".to_owned(),
+        SessionMsg::Taint { sources, dropped } => {
+            let mut line = match sources.as_deref() {
+                None => "taint: ?".to_owned(),
+                Some("") => "taint: none".to_owned(),
+                Some(sources) => format!("taint: {sources}"),
+            };
+            match dropped {
+                Some(0) => {}
+                Some(dropped) => {
+                    let _ = write!(line, " (and {dropped} more, not kept)");
+                }
+                None => line.push_str(" (dropped: ?)"),
+            }
+            line
+        }
+        SessionMsg::Usage { line } => format!("use/budget: {line}"),
+        SessionMsg::Closed {
+            at,
+            by,
+            reason,
+            message,
+        } => match message {
+            Some(message) => format!("closed {at} by {by} ({reason}): {message}"),
+            None => format!("closed {at} by {by} ({reason})"),
+        },
+        SessionMsg::Calls {
+            shown,
+            total: Some(total),
+        } => format!("last {shown} of {total} calls:"),
+        SessionMsg::Calls { shown, total: None } => format!("last {shown} calls:"),
+        SessionMsg::Call {
+            at,
+            tool,
+            effect,
+            outcome,
+            call,
+            risk,
+            approval,
+        } => {
+            let mut line = match outcome {
+                Some(outcome) => format!("  {at}  {call}  {tool}  {effect} → {outcome}"),
+                None => format!("  {at}  {call}  {tool}  {effect}"),
+            };
+            if let Some(risk) = risk {
+                let _ = write!(line, " · risk {risk}");
+            }
+            if let Some(approval) = approval {
+                let _ = write!(line, " · approval {approval}");
+            }
+            line
+        }
+        SessionMsg::ClosedNow {
+            id,
+            again: Some(true),
+            at,
+            by,
+            reason,
+            ..
+        } => format!(
+            "Session {id} was closed already, at {} by {} ({}).",
+            at.as_deref().unwrap_or("?"),
+            by.as_deref().unwrap_or("?"),
+            reason.as_deref().unwrap_or("?")
+        ),
+        SessionMsg::ClosedNow {
+            id, again: None, ..
+        } => format!(
+            "Session {id} is closed; andromedad does not say whether this request closed it."
+        ),
+        SessionMsg::ClosedNow { id, cascade: 0, .. } => format!("Session {id} is closed."),
+        SessionMsg::ClosedNow { id, cascade: 1, .. } => {
+            format!("Session {id} is closed, with 1 subagent session.")
+        }
+        SessionMsg::ClosedNow { id, cascade, .. } => {
+            format!("Session {id} is closed, with {cascade} subagent sessions.")
+        }
+        SessionMsg::MessageTooLong => "the message must be at most 200 characters".to_owned(),
+        SessionMsg::NoSession => {
+            "cannot read andromedad's answer: it has no `session` object".to_owned()
+        }
     }
 }
 
