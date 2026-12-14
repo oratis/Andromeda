@@ -30,6 +30,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 pub use direction::harness_direction;
+pub(crate) use egress::mcp_servers;
 pub use egress::{ChannelUrls, host_text, url_host};
 pub use manifests::AfterOrder;
 
@@ -39,7 +40,7 @@ use crate::manifest::{ManifestError, parse};
 use crate::store::{Domain, GenerationStore};
 use crate::view::Layout;
 use crate::{HarnessToml, PackagesToml, ToolManifest};
-use egress::{ModelsOwned, mcp_servers, tree_hosts};
+use egress::{ModelsOwned, tree_hosts};
 use tree::Tree;
 
 /// Most packages one `packages.toml` declares.

@@ -53,7 +53,8 @@ Andromeda 仓库里没有对应实现。可借鉴的两处：
 
 这样做的后果要写清楚：
 
-- 镜像升级带来新的出厂层时，启动时自动生成一个来源为 `factory_update` 的新代际并走验证；覆盖与新出厂层同路径时覆盖优先，并在该代际的元数据里列出冲突项。
+- 镜像升级带来新的出厂层时，启动时自动生成一个来源为 `factory_update` 的新代际并走验证；覆盖与新出厂层同路径时覆盖优先，并在该代际的元数据里列出冲突项，
+  启动的 `generation.activated` 审计与激活结果（`Booted.activated`）也带上它们（发布项 30，见下面 T08-14 的“冲突项”），所以模型路由之类被固定的文件在升级后仍是旧内容时有人看得到。
 - 回滚到旧代际时使用的是**当前镜像**的出厂层，旧镜像的出厂内容拿不回来。
 
 **实现（T08-14）**：在 [`view/materialize.rs`](../../../crates/andromeda-harness/src/view/materialize.rs) 的 `ensure_active`，测试在 [`tests/view.rs`](../../../crates/andromeda-harness/tests/view.rs)。
@@ -62,7 +63,19 @@ Andromeda 仓库里没有对应实现。可借鉴的两处：
 - **判断换了出厂层**：当前代际的 `factory_digest` 与新摘要不同。
 - **新代际**：写第 N+1 代，来源 `factory_update`，覆盖原样照抄，`factory_digest` 为新摘要，待复核标记 `tainted` 也从父代际照抄（§4.9）。
   - **冲突项**：覆盖条目与新旧两份列表里有变化的路径相交，记作 `<域>:<路径>`。相交包括同一路径、变化发生在条目之下（对整个目录的 `whiteout` 或 `put`），以及条目在一个变成了文件的路径之下。覆盖优先；`whiteout` 保持删除（§9 第 2 条）。
-  - **没有可用的旧列表**（列表出现之前的存储，或列表已损坏）：凡新出厂层里有的路径都算变化。这份列表只用来生成参考性的冲突项，损坏不会让启动失败。
+    **它们不再只在元数据里**（发布项 30，ADR 0007）：守护进程启动时（T04 第 8 步）把这次出厂层升级写进 `generation.activated` 的 `data`：
+    `overlay`（出厂层升级为 `"kept"` 或 `"dropped"`，首次启动没有覆盖，为 `null`），以及冲突项三项：`conflicts`（数）、`conflict_paths`（排序后的前 32 条 `<域>:<路径>`）、`conflicts_unlisted`（其余的条数），
+    另有 `conflicts_exact`：平常为 `true`；旧出厂层的列表读不了时（见下）凡新出厂层里有的覆盖路径都计入，冲突项只是上限，为 `false`，`summary` 也写成“可能在至多 K 个文件里保留自己的内容（旧的出厂列表读不了）”（ADR 0007，#410 评审）。
+    冲突项三项**只指**“覆盖在出厂层改过的文件上保留了自己的内容”的条目：没有冲突、首次启动、以及覆盖被丢弃（什么都没保留）时都是 `0`、`[]`、`0`；丢弃的情形由 `overlay: "dropped"` 与只给 operator 的 `overlay_dropped`（原因）说明（Track C，#410）。
+    `summary` 写出保留的文件数，丢弃时写明覆盖被丢弃；启动日志另记一条警告。激活结果 `andromeda_daemon::boot::Activation`（`Booted.activated`）带全部冲突项（丢弃时为空）与 `conflicts_exact`。
+    viewer 看到 `source`、`overlay`、两个数 `conflicts`、`conflicts_unlisted`、`conflicts_exact` 与补写记录的 `rederived`（T03 §4.4.4、F06 §3.7）；`conflict_paths`（路径）与 `overlay_dropped`（原因，可能带路径）不给 viewer。
+    **启动在两者之间结束时**（`ensure_active` 已让升级成为当前代际，记录还没写，或追加被拒）：之后的启动摘要不变、不再写；所以第 8 步在当前代际是 `factory_update` 时查审计里有没有它的 `generation.activated`
+    （一次从最新往回、按种类与代际的查询，记录在日志哪里都找得到，时钟之后被调回也不影响），没有就按该代际的元数据补写一条（同样的字段与 `summary`，另加 `rederived: true`；`andromeda_harness::view::factory_update_of`）。
+    “没有”只在这次查询读完了整个日志（在 `[audit] query_scan_max_records` 之内）、且日志最旧的一条不晚于 `created_at`（日志还够得着那次升级）时才算；保留期或隔离把日志裁到升级之后、查询到了上限或读失败，都是“说不清”，记一条警告，不补写，所以至多补一次（#410 复审 N1）；
+    读失败也不让启动失败、不另设启动失败代码：不补写永远不会写出重复的记录，也不改 F07 §3.5 的代码表。
+    当前代际是出厂层升级期间，每次启动的代价是这次有上限的查询加从最旧一端读一条。补写时 `conflicts_exact` 只在确知时为 `true`：覆盖被丢弃的为 `true`（没有冲突项）；否则两份出厂列表此刻都要读得出，且由它们与父代际的覆盖重算的冲突项要与元数据里存的相同，任一读不出或存的是上限（升级时旧列表读不了，哪怕只是一时）都为 `false`（ADR 0007，Track B），只补一次（#410 评审，同 #219 的做法）。
+    数据的形状锁在 andromedad 的 [`tests/golden/generation_activated.json`](../../../crates/andromeda-daemon/tests/golden/generation_activated.json)（首次启动、保留、丢弃、上限四种）。
+  - **没有可用的旧列表**（列表出现之前的存储，或列表已损坏）：凡新出厂层里有的路径都算变化，冲突项只是上限（记录里 `conflicts_exact: false`）。这份列表只用来生成参考性的冲突项，损坏不会让启动失败。
 - **检查**：物化后检查一遍，缺省只检查本模块定义的清单能否解析（`harness.toml`、`packages.toml`、各 `tool.toml`，V5）；调用方可以换一个检查。
   - **通过**：激活。
   - **不通过**（§4.12），或者覆盖根本无法带过来：覆盖的对象损坏（第 N+1 代写不进去），或在新出厂层上物化失败。这时再写一代，只有新出厂层、覆盖为空，冲突项列出被丢弃的全部覆盖，标题写明原因，然后激活。覆盖仍在之前的代际里，修好后可以回滚过去。启动照常继续，不会每次启动都失败、各留下一个代际。
@@ -190,7 +203,8 @@ timeout_seconds = 10
 `requires.secrets` 里的名称符合 `SecretName`（密钥不存在只给警告，不拒绝）；`${workspace}` 是唯一允许的变量。
 
 工具被调用时，信任内核按 `limits` 生成约束；授权在会话信封里预置：每个暴露的命令工具一条只覆盖其入口程序的 `Exec` 授权（T02 §4.5“代际工具的授权”）。
-`requires.files`、`requires.network` 与 `requires.secrets` 在 v0.2.0 不变成会话级授权（T01 的授权不按程序限定），工具只能用会话本来就有的；按程序限定留给 v0.3。工具自己在运行时拿不到清单之外的东西。
+`requires.files` 与 `requires.network` 在 v0.2.0 不变成会话级授权（T01 的授权不按程序限定），工具只能用会话本来就有的；按程序限定留给 v0.3。工具自己在运行时拿不到清单之外的东西。
+要密钥的工具在 v0.2.0 不提供，见 T02 §4.5。
 **输入**（协调方 2026-12-13）：LISA 调用 `expose_to_harness` 的命令工具时，参数对象的规范 JSON 作为**最后一个参数**传入，排在 `entry.argv[1..]` 之后，**从不经 stdin**（v0.2 的执行接口不转发 stdin，T09 §4.6 现状）。
 输入因此是被授权动作的一部分：判定、`action_mismatch` 的比对与审批都覆盖它。工作目录是工作区，环境是最小环境。以上例：`repo-digest --json '{"path":"/workspace/app"}'`。`selftest.argv` 原样运行，不带输入。
 - **至多 64 KiB**，gate 与 `andromeda mcp serve` 都在发出之前拒绝更大的输入（报错，不截断）：Linux 单个参数至多 128 KiB（`MAX_ARG_STRLEN`），动作的全部参数合计也至多 128 KiB，64 KiB 给 `entry.argv` 留出余地。
@@ -200,12 +214,14 @@ timeout_seconds = 10
 
 **按程序路径查工具**（T06 的出网快照用，T06 §4.9.3；协调方并入 Track B 的出网接线，2026-12-13）：
 `tool_by_program(store, layout, generation, program: &Path) -> Result<Option<ToolExecFacts>, ApplyError>`。
-- `program` 是该代际里某个 `expose_to_harness = true`、`entry.type = "command"` 工具入口的绝对路径时，返回 `ToolExecFacts { name, program, network, profile, limits, requires_secrets }`：
+- `program` 是该代际里某个 `expose_to_harness = true`、`entry.type = "command"` 工具入口的绝对路径时，返回 `ToolExecFacts { name, program, sealed_program, argv, network, profile, limits, requires_secrets }`：
   `program` 是入口的绝对路径，`network` 是 `requires.network` 排序去重后的主机（`HostPattern`，照清单写的，不按姿态或 Ring 0 收窄，由调用方做），
-  `profile` 与 `limits` 照清单，`requires_secrets` 表示 `requires.secrets` 非空；否则返回 `None`。只读这一个工具的 `tool.toml`，不缓存。
+  `sealed_program` 是该代际自己的封存视图里的同一文件（`harness.d/<视图>/tools/<名字>/<argv[0]>`）：按这些事实执行的一方执行它，不经此刻可能已指向别的代际的 `harness` 链接；
+  `argv` 是清单的 `entry.argv` 原样；`profile` 与 `limits` 照清单，`requires_secrets` 表示 `requires.secrets` 非空；否则返回 `None`。
+  只读这一个工具的 `tool.toml`，从该代际的封存视图读（事实与要执行的文件出自一处，不受此后替换的出厂层影响），不缓存；该代际没有保留视图时返回错误（失败关闭，#386 评审）。
 - 只按这一代的清单判断，不信调用里的任何字段。`program` 先按字面规范化（含 `..` 或不是绝对路径即 `None`，不跟随符号链接），再与 `$ANDROMEDA_HOME/harness/tools/<名字>/<argv[0]>` 逐字节比较。
 - T06 给代际工具的 `allowlist` 执行建代理快照时用它：`network` 的主机再受姿态与 Ring 0 约束，不从调用里取；返回 `None`（不是代际工具）时照旧用信封的 `Network` 授权。
-- 实现随 T02-15（守护进程签发信封时已在读这些清单）；读不了清单时返回错误，T06 按失败关闭处理（不发出网凭据）。
+- 实现随 T02-15（已做，#382、#386；守护进程签发信封时已在读这些清单）；读不了清单时返回错误，T06 按失败关闭处理：拒绝这次执行（`tool_unreadable`，既不执行链接路径，也不发凭据）。
 
 #### `packages.toml`
 
@@ -255,6 +271,8 @@ global = true
   `PackagesToml::diff(old, new)` 按身份比较：新增或改了版本的条目（按新清单顺序）与不再声明的条目（按旧清单顺序），T08-10 据此执行；`replaced` 另列改了版本的条目在旧清单里的样子，回滚时不卸它们（§4.8 实现说明）。npm 包在全局与本地之间移动 = 删一个、装一个，只改 pip 名字的写法不产生任何动作。
   这些规则只挡住已知会被包管理器另作解释的写法；T08-10 仍须按包管理器自己构造 argv（名字与版本分开传，加 `--` 等），不能把字符串原样拼进命令。
 - **留给 T08-6**（已在 T08-6 完成，见 §4.7）：档位名是否属于 harness 可用的档位（接缝 `tool_profiles`）；argv 的大小上限（core 的 `MAX_ARGV_BYTES`）；清单数量的上限（`packages.toml` 至多 1024 项，工具、服务、日程各至多 256、64、64 个）。`diff` 按身份建表比较，单文件 2 MiB 的上限也限住了它的规模。
+
+**工具的出网（T02-15 与出网接线第三部分，协调方 2026-12-13）**：[`tool_exec::tool_by_program`](../../../crates/andromeda-harness/src/tool_exec.rs)（#386）已实现并接入。`andromedad` 的 `KernelTools`（[`executor.rs`](../../../crates/andromeda-daemon/src/executor.rs)）对授权的执行，以**授权时的代际**与执行的程序调用它：程序是一个暴露的命令工具的入口时，执行的总是该代际封存视图里的入口文件；只有工具自己的运行（参数恰好是 `argv[1..]` 加一个输入参数、环境 `Minimal`、工作目录是工作区）在 `allowlist` 时把 `requires.network` 的主机并入出网快照，并得到私有的空 HOME、没有 user site 与解释器变量；主机只来自清单，从不来自调用；`deny_host` 与禁止网段照样在前；清单读不了时拒绝这次执行（T06 §4.12.11）。这种按工具限定主机是合作式的，不是对同账户代码的边界（T06 §4.12，协调方 2026-12-13）。
 
 ### 4.4 磁盘布局
 
@@ -351,6 +369,9 @@ $ANDROMEDA_HOME/
 - **`harness_view`**：`GET /v2/harness` 的内容。11 个部件按 §4.11 的顺序给出。
   - **Andromeda 域**：从生效的树里读，工具的 `summary` 取自 `tool.toml` 的 `description`。
   - **LISA 域**：从当前代际的覆盖里读，另把出厂插件列为 Ring 0 的 `plugins/andromeda`。`mcp.json` 归在 tools 部件，`heartbeat.json` 归在 schedules 部件。
+  - **`mcp_servers`**：`mcp.json` 条目与插件条目多这一项，按名字排序列出配置的 MCP 服务器，**只有名字**（不含命令、参数、环境或 URL，它们可能带密钥）；没有 `.mcp.json` 的插件为空列表，其余条目没有这个键（没有这个键因此不等于“没有服务器”）。
+    解析与 V9 用同一个函数（`mcpServers`，插件的 `.mcp.json` 也可以就是这张表）；解析不了时没有 `mcp_servers`，`summary` 写明哪个文件、什么原因。供 `doctor` 的 `mcp_servers` 一项列出第三方服务器（T11-15 推迟，T11 §4.4.4 末尾）；
+    测试 `the_view_names_lisas_mcp_servers`（两种形式、没有 `.mcp.json` 的插件为空列表、出厂插件不带、不解析的说明原因、JSON 里不出现命令与 URL）。
   - **`since_generation`**：沿 `parent` 链回溯，找到该项（文件，或目录及其下全部条目）内容未变的最早代际。祖先代际已被清理（T08-15）时，历史从仍在的最老一代算起。
   - **`source`**：只来自出厂层的项为 `factory`；其余取 `since_generation` 那一代的来源。
 - **接线（Track A，T04）**：
@@ -664,7 +685,7 @@ approved ─批准的事项在使用前被取消（会话关闭）─► rejecte
   - `channels: ChannelHosts`：默认 `ChannelUrls`，取通道配置里每个 URL 的主机；没有 URL 的通道拒绝，因为新增通道必须记入 `adds_egress`，而 T02 对没有任何标记的 Ring 2 变更直接放行。T11 给出通道表后替换。
   - `pricing_enabled`：成本预算的警告用。
 - **留给后续**：
-  - `mcp.json` 的 stdio 服务器必须经 `andromeda mcp wrap`（T11-15）；
+  - `mcp.json` 的 stdio 服务器必须经 `andromeda mcp wrap`（T11-15，推迟到 v0.2.x）；
   - `ui/` 的完整校验（T08-16）；
   - V11 改为调用 T08-10 的 `PackagePlan::validate`（两者谁后合入谁接上；版本号、名字与数量现在已由 V11 自己检查）；
   - `tree.rs` 的 `next_entries` 与 T08-8 的同名函数合为一份。
@@ -984,7 +1005,9 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
   - `restarts` 按 §4.8 的重载表：钩子、LISA 配置、通道改动重启 `lisa`；每个改动的服务记为 `service:<名>`。
   - `new_egress`、`new_secret_refs` 取自归类（由 T08-6 填）。
   - `packages` 按 T08-2 的 `PackagesToml::diff` 给出 `<管理器>:<名>`。
-- **`requires_confirmation` 与 `why`**：来自策略判定，由变更记录给出（T08-7），不在这里算。
+- **`requires_confirmation` 与 `why`**：来自策略判定，由变更记录给出（T08-7），不在这里算。放入暴露给 harness 的命令工具的变更，`why` 里另有 `tool_program_exposed`：harness 会话将能执行的确切程序路径（T02 §4.5 的代际工具授权，T02-15）。
+  工具的 `requires.network` 非空时，这条消息还列出它的主机，并写明“other code running in the session's account may also be able to reach these hosts”：按工具限定主机对同一账户里运行的其他代码只是协作式的，是 v0.2.0 的残余风险（T06 §4.9.3，#402），批准的人要看到真实的范围。
+  工具变更都是可执行内容（第 7 行），判定里没有 `adds_egress` 这条原因，新增的主机只出现在 `classification.adds_egress` 与预览的 `new_egress` 里。被拒绝的变更（判定拒绝，或确认代理拒绝询问）不带 `tool_program_exposed`。
 - **`generation_diff(store, layout, a, b)`**：给 `GET /v2/generations/{a}/diff/{b}` 用，对两代覆盖涉及的路径比较生效内容与权限位，返回 `{"factory": {"from","to"}?, "files": [...]}`，`files` 的格式与预览相同。两代基于不同的出厂层时给出 `factory`：只能读到现在装着的出厂层，`files` 只是覆盖那部分，出厂层也变了要明说（ADR 0007）。代际不存在时错误码为 `not_found`（404），不是 `internal`（#222 review）。
 
 `GET /v2/changes?state=<状态>&limit=<n>`：返回变更摘要列表（不含文件内容）。
@@ -1117,6 +1140,7 @@ harness 应用时必须带它自己未关闭的会话，而且只能应用它自
 | T08-14 | 出厂层升级处理 | T08-4 | M2 | 3 人日 |
 | T08-15 | 清理与对象回收 | T08-3 | M2 | 1.5 人日 |
 | T08-16 | 界面清单接入归类与重载 | T13 | M3（推迟到 v0.3，README §4 方案 A） | 1.5 人日 |
+| T08-17 | 发布项 30：出厂层升级的冲突项不再静默，进入 `generation.activated` 的 `data` 与激活结果（**已做**，§4.1、T08-14 的“冲突项”） | T08-14、T04 | v0.2.0 | 0.5 人日 |
 
 ## 8. 完成定义
 

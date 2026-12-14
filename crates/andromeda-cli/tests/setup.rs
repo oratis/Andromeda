@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 const KEY: &str = "sk-test-0123456789abcdef";
 const CHANGE: &str = "0b6f2c1e-7a2d-4c3b-9e1f-5a6b7c8d9e0f";
+const APPROVAL: &str = "7d1e4b2a-9c3f-4e5d-8a1b-2c3d4e5f6a7b";
 
 type Log = Arc<Mutex<Vec<(String, Option<Value>)>>>;
 
@@ -555,28 +556,41 @@ fn a_failed_probe_or_a_refused_change_leaves_the_routes() {
     );
     assert_eq!(sent(&log, "POST /v2/changes"), Vec::<Option<Value>>::new());
 
+    // T02 asks: the change is left waiting (release item 35), the
+    // approval and the change to apply named, exit 6; nothing withdrawn,
+    // decided or applied.
     let ask = json!({"change": {"id": CHANGE, "state": "awaiting_approval", "digest": "ab".repeat(32),
-        "decision": {"effect": "ask", "reasons": [{"code": "adds_egress"}], "approval": "x"}}});
-    let withdraw = format!("POST /v2/changes/{CHANGE}/withdraw");
-    let (output, log) = run(
-        "ask",
-        vec![
-            (
-                withdraw.as_str(),
-                vec![(200, json!({"change": {"id": CHANGE, "state": "withdrawn"}}))],
-            ),
-            ("POST /v2/changes", vec![(201, ask)]),
-        ],
-    );
-    assert_eq!(output.status.code(), Some(5), "{}", text(&output.stderr));
+        "decision": {"effect": "ask", "reasons": [{"code": "adds_egress"}], "approval": APPROVAL}}});
+    let (output, log) = run("ask", vec![("POST /v2/changes", vec![(201, ask)])]);
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    let err = text(&output.stderr);
+    for part in [
+        format!("`andromeda approvals approve {APPROVAL}`"),
+        format!("`andromeda change apply {CHANGE}`"),
+        "The key is stored".to_owned(),
+    ] {
+        assert!(err.contains(&part), "{part}: {err}");
+    }
+    let requests: Vec<String> = log.lock().unwrap().iter().map(|(l, _)| l.clone()).collect();
     assert!(
-        text(&output.stderr).contains("it was withdrawn"),
+        !requests
+            .iter()
+            .any(|r| r.contains("/withdraw") || r.contains("/decide") || r.contains("/apply")),
+        "{requests:?}"
+    );
+
+    // An approval andromedad did not name (ADR 0007: none is made up).
+    let unnamed = json!({"change": {"id": CHANGE, "state": "awaiting_approval",
+        "digest": "ab".repeat(32), "decision": {"effect": "ask", "reasons": [], "approval": "x y"}}});
+    let (output, _) = run(
+        "ask-unnamed",
+        vec![("POST /v2/changes", vec![(201, unnamed)])],
+    );
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("`andromeda approvals list` shows it"),
         "{}",
         text(&output.stderr)
-    );
-    assert_eq!(
-        sent(&log, &format!("POST /v2/changes/{CHANGE}/apply")),
-        Vec::<Option<Value>>::new()
     );
 
     let apply = format!("POST /v2/changes/{CHANGE}/apply");
@@ -1429,39 +1443,47 @@ fn the_wizard_refuses_to_enable_what_the_view_shows_in_the_way() {
 }
 
 /// #435 review: without full principal separation, enabling is a Ring 1
-/// loosening T02 asks about. Step 1 says so; the change is withdrawn
-/// (exit 5), and the message names the enabling, not a key never stored.
+/// loosening T02 asks about. Step 1 says so; the change is left waiting
+/// (release item 35) with the approval and the apply to run, exit 6, and
+/// the message names the enabling, not a key never stored.
 #[test]
-fn enabling_without_full_separation_is_said_and_withdrawn() {
+fn enabling_without_full_separation_is_said_and_left_waiting() {
     let dir = tempfile::tempdir().unwrap();
-    let awaiting = (
-        201,
-        json!({"change": {"id": CHANGE, "state": "awaiting_approval",
-        "digest": "ab".repeat(32), "decision": {"effect": "ask",
-        "reasons": [{"code": "ring1_loosen", "message": "x"}]}}}),
-    );
+    let digest = "ab".repeat(32);
+    let preview_route = format!("POST /v2/changes/{CHANGE}/preview");
     let withdraw_route = format!("POST /v2/changes/{CHANGE}/withdraw");
-    let (code, shown, log) = enable_local(
-        dir.path(),
-        "degraded",
-        vec![
-            (
-                "GET /v2/posture",
-                vec![(
-                    200,
-                    json!({"posture": {"kind": "disposable",
-                "boundary": "container", "principal_separation": "degraded",
-                "egress_control": "enforced"}}),
-                )],
-            ),
-            (
-                withdraw_route.as_str(),
-                vec![(200, json!({"change": {"id": CHANGE, "state": "withdrawn"}}))],
-            ),
-            ("POST /v2/changes HTTP", vec![awaiting]),
-        ],
-    );
-    assert_eq!(code, Some(5), "{shown}");
+    let run = |name: &str, diff: &str| {
+        let awaiting = (
+            201,
+            json!({"change": {"id": CHANGE, "state": "awaiting_approval",
+            "digest": digest, "decision": {"effect": "ask",
+            "reasons": [{"code": "ring1_loosen", "message": "x"}], "approval": APPROVAL}}}),
+        );
+        enable_local(
+            dir.path(),
+            name,
+            vec![
+                (
+                    "GET /v2/posture",
+                    vec![(
+                        200,
+                        json!({"posture": {"kind": "disposable", "boundary": "container",
+                        "principal_separation": "degraded", "egress_control": "enforced"}}),
+                    )],
+                ),
+                (preview_route.as_str(), vec![preview(&digest, diff)]),
+                (
+                    withdraw_route.as_str(),
+                    vec![(200, json!({"change": {"id": CHANGE, "state": "withdrawn"}}))],
+                ),
+                ("POST /v2/changes HTTP", vec![awaiting]),
+            ],
+        )
+    };
+
+    // Over the factory file: proven, then left waiting (exit 6).
+    let (code, shown, log) = run("degraded", &preview_diff(FACTORY));
+    assert_eq!(code, Some(6), "{shown}");
     assert!(
         shown.contains("With principal separation degraded, enabling a provider needs an approval"),
         "{shown}"
@@ -1470,9 +1492,42 @@ fn enabling_without_full_separation_is_said_and_withdrawn() {
         shown.contains("Enabling local is a Ring 1 loosening"),
         "{shown}"
     );
-    assert!(shown.contains("it was withdrawn"), "{shown}");
+    assert!(
+        shown.contains(&format!("`andromeda approvals approve {APPROVAL}`")),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!("`andromeda change apply {CHANGE}`")),
+        "{shown}"
+    );
     assert!(!shown.contains("The key is stored"), "{shown}");
-    assert!(!requested(&log).iter().any(|l| l.contains("/apply")));
+    let order = requested(&log);
+    assert!(order.iter().any(|l| l.contains("/preview")), "{order:?}");
+    assert!(
+        !order
+            .iter()
+            .any(|l| l.contains("/apply") || l.contains("/withdraw") || l.contains("/decide")),
+        "{order:?}"
+    );
+
+    // #439 review: a waiting change is proven too. Over a price table it
+    // is withdrawn (exit 1), and nobody is told to approve it.
+    let priced = preview_diff(&format!(
+        "{FACTORY}\n[[price]]\nprovider = \"anthropic\"\nmodels = [\"claude-*\"]\n\
+         input_usd_micros_per_mtok = 1\noutput_usd_micros_per_mtok = 1\n"
+    ));
+    let (code, shown, log) = run("degraded-priced", &priced);
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("would remove settings from it"), "{shown}");
+    assert!(!shown.contains("approvals approve"), "{shown}");
+    let order = requested(&log);
+    assert!(order.iter().any(|l| l.contains("/withdraw")), "{order:?}");
+    assert!(
+        !order
+            .iter()
+            .any(|l| l.contains("/apply") || l.contains("/decide")),
+        "{order:?}"
+    );
 }
 
 /// F01-A15 on a terminal too: under the emergency stop the wizard asks
@@ -1817,4 +1872,155 @@ fn the_menu_says_enabling_needs_an_approval() {
     terminal.end_input();
     let (code, shown) = terminal.finish();
     assert_eq!(code, Some(1), "{shown}");
+}
+
+/// #439 review: exit 6 is both "left waiting" and "superseded", so
+/// `--json` tells them apart by code (`awaiting_approval`,
+/// `generation_conflict`).
+#[test]
+fn a_waiting_change_has_its_own_json_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let digest = "ab".repeat(32);
+    let ask = json!({"change": {"id": CHANGE, "state": "awaiting_approval", "digest": digest,
+        "decision": {"effect": "ask", "reasons": [{"code": "adds_egress"}], "approval": APPROVAL}}});
+    let stale = json!({"change": {"id": CHANGE, "state": "rejected", "digest": digest,
+        "decision": {"effect": "deny", "reasons": [{"code": "generation_conflict"}]},
+        "result": {"code": "generation_conflict"}}});
+    let run = |name: &str, extra: Vec<(String, Vec<(u16, Value)>)>| {
+        let socket = dir.path().join(format!("{name}.sock"));
+        let extra: Vec<(&str, Vec<(u16, Value)>)> =
+            extra.iter().map(|(p, a)| (p.as_str(), a.clone())).collect();
+        let log = daemon(&socket, routes(extra, &provider(true, ""), false));
+        let mut args = vec!["--json".to_owned()];
+        args.extend(flags("claude-x"));
+        let output = andromeda(
+            &socket,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            KEY.as_bytes(),
+        );
+        (output, log)
+    };
+
+    let (output, _) = run(
+        "coded",
+        vec![("POST /v2/changes HTTP".to_owned(), vec![(201, ask.clone())])],
+    );
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains(r#""error":"awaiting_approval""#),
+        "{}",
+        text(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["change"], CHANGE);
+
+    let (output, _) = run(
+        "stale",
+        vec![("POST /v2/changes HTTP".to_owned(), vec![(201, stale)])],
+    );
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains(r#""error":"generation_conflict""#),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+/// A rerun does not pile up waiting changes (#439 review): an equivalent
+/// change (the same digest, read back still waiting) is named and this
+/// run's copy withdrawn; a change id that is not one is put in no command
+/// or request path.
+#[test]
+fn a_rerun_names_the_change_already_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let digest = "ab".repeat(32);
+    let earlier = "5a1c2d3e-4f50-4a6b-9c7d-8e9f0a1b2c3d";
+    let approval_earlier = "1e2d3c4b-5a69-4788-9a0b-1c2d3e4f5a6b";
+    let ask = json!({"change": {"id": CHANGE, "state": "awaiting_approval", "digest": digest,
+        "decision": {"effect": "ask", "reasons": [{"code": "adds_egress"}], "approval": APPROVAL}}});
+    let run = |name: &str, extra: Vec<(String, Vec<(u16, Value)>)>| {
+        let socket = dir.path().join(format!("{name}.sock"));
+        let extra: Vec<(&str, Vec<(u16, Value)>)> =
+            extra.iter().map(|(p, a)| (p.as_str(), a.clone())).collect();
+        let log = daemon(&socket, routes(extra, &provider(true, ""), false));
+        let mut args = vec!["--json".to_owned()];
+        args.extend(flags("claude-x"));
+        let output = andromeda(
+            &socket,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+            KEY.as_bytes(),
+        );
+        (output, log)
+    };
+
+    let (output, log) = run(
+        "again",
+        vec![
+            (
+                "GET /v2/changes?state=awaiting_approval".to_owned(),
+                vec![(
+                    200,
+                    json!({"changes": [{"id": CHANGE, "digest": digest},
+                    {"id": earlier, "digest": "cd".repeat(32)}, {"id": earlier, "digest": digest}]}),
+                )],
+            ),
+            (
+                format!("GET /v2/changes/{earlier}"),
+                vec![(
+                    200,
+                    json!({"change": {"id": earlier, "state": "awaiting_approval",
+                    "digest": digest, "decision": {"effect": "ask",
+                    "reasons": [{"code": "adds_egress"}], "approval": approval_earlier}}}),
+                )],
+            ),
+            (
+                format!("POST /v2/changes/{CHANGE}/withdraw"),
+                vec![(200, json!({"change": {"id": CHANGE, "state": "withdrawn"}}))],
+            ),
+            ("POST /v2/changes HTTP".to_owned(), vec![(201, ask)]),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(6), "{}", text(&output.stderr));
+    let err = text(&output.stderr);
+    for part in [
+        format!("`andromeda approvals approve {approval_earlier}`"),
+        format!("`andromeda change apply {earlier}`"),
+        "already waiting from an earlier run".to_owned(),
+    ] {
+        assert!(err.contains(&part), "{part}: {err}");
+    }
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["change"], earlier);
+    assert_eq!(
+        sent(&log, &format!("POST /v2/changes/{CHANGE}/withdraw")).len(),
+        1
+    );
+    assert_eq!(
+        sent(&log, &format!("POST /v2/changes/{earlier}/apply")),
+        Vec::<Option<Value>>::new()
+    );
+
+    // A change id that is not one (a v4 UUID) is put in no command and no
+    // request path: unclear, exit 1, nothing more sent.
+    let odd = json!({"change": {"id": "../health", "state": "awaiting_approval", "digest": digest,
+        "decision": {"effect": "ask", "reasons": [], "approval": APPROVAL}}});
+    let (output, log) = run(
+        "odd-id",
+        vec![("POST /v2/changes HTTP".to_owned(), vec![(201, odd)])],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("change.id"),
+        "{}",
+        text(&output.stderr)
+    );
+    let after: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(line, _)| line.clone())
+        .skip_while(|line| !line.starts_with("POST /v2/changes "))
+        .skip(1)
+        .collect();
+    assert_eq!(after, Vec::<String>::new());
 }

@@ -282,6 +282,12 @@ pub(crate) enum Msg {
     InvalidRequest { detail: String },
     /// `andromeda keys` (T10 §4.6.1, F01 §3.5).
     Keys(KeysMsg),
+    /// `andromeda gen` (T10 §4.6.4).
+    Gen(GenMsg),
+    /// `andromeda change` (T10 §4.6.4).
+    Change(ChangeMsg),
+    /// `andromeda session` (T10 §4.6.6).
+    Session(SessionMsg),
     /// `andromeda console` (T10 §4.7).
     Console(ConsoleMsg),
     /// `andromeda services`, `stop` and `resume` (T10 §4.6.6).
@@ -290,12 +296,152 @@ pub(crate) enum Msg {
     Approvals(ApprovalsMsg),
     /// `andromeda audit tail|query` (T10 §4.6.5).
     Audit(AuditMsg),
+    /// `andromeda usage` and `harness describe` (T10 §4.6.4, §4.6.5).
+    View(ViewMsg),
     /// `andromeda exec` (T10 §4.6.7).
     Exec(ExecMsg),
     /// `andromeda doctor` (T10 §4.6.2, F06 §3.1).
     Doctor(DoctorMsg),
     /// `andromeda rescue` (T10 §4.8).
     Rescue(RescueMsg),
+    /// `andromeda state export|import` (T10 §4.6.9, F07 §5.3).
+    State(StateMsg),
+}
+
+/// What a rerun of `state import` found of an earlier one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateResumed {
+    RolledBack,
+    Finished,
+    Cleaned,
+}
+
+/// The lines of `andromeda state export|import`. Paths, errors and names
+/// from the volume or the archive are sanitized by the caller; credential
+/// paths are never shown, only counts per class (`excluded`, keyed by the
+/// `EXPORT.json` class names).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StateMsg {
+    NeedsRoot,
+    Held {
+        pid: String,
+    },
+    NeverStarted {
+        home: String,
+    },
+    Locked {
+        home: String,
+        created: bool,
+    },
+    OutputExists {
+        path: String,
+    },
+    OutputInVolume {
+        path: String,
+    },
+    StdoutJson,
+    StdoutTerminal,
+    ArchiveMissing {
+        path: String,
+    },
+    Exported {
+        generations: u64,
+        current: Option<u64>,
+        audit: Option<u64>,
+        sessions: bool,
+        workspace: bool,
+    },
+    LeftOut {
+        workspace: bool,
+    },
+    Excluded {
+        counts: Vec<(String, u64)>,
+    },
+    Written {
+        path: String,
+        bytes: u64,
+        sha256: String,
+    },
+    WrittenStdout {
+        bytes: u64,
+        sha256: String,
+    },
+    Posture {
+        posture: Option<String>,
+    },
+    WorkspaceNotice,
+    Unaudited {
+        error: String,
+    },
+    AuditRefused {
+        error: String,
+    },
+    Refused {
+        error: String,
+    },
+    Verify {
+        error: String,
+    },
+    Version {
+        error: String,
+    },
+    Target {
+        error: String,
+    },
+    Pending {
+        error: String,
+    },
+    Io {
+        error: String,
+    },
+    Resumed {
+        what: StateResumed,
+        staging: String,
+    },
+    Verified {
+        export_id: String,
+        created_at: String,
+        version: String,
+        generations: u64,
+        current: Option<u64>,
+        audit: Option<u64>,
+    },
+    Replaces {
+        never_started: bool,
+    },
+    Prompt,
+    NeedsYes,
+    NeedsYesStdin,
+    Cancelled,
+    Imported {
+        current: Option<u64>,
+    },
+    AuditArchive {
+        path: String,
+    },
+    ReenterKeys {
+        names: String,
+    },
+    NewSigningKey,
+    /// The target's `lisa/` holds more than `rescue factory-reset --level
+    /// lisa` leaves: by class and count.
+    LisaInUse {
+        classes: Vec<(String, u64)>,
+    },
+    /// `[accounts] workspace_group` names no group.
+    UnknownGroup {
+        group: String,
+    },
+    /// `--resume` found no import cut short.
+    NothingToResume,
+    /// A rerun finished an earlier import: this archive was not imported.
+    FinishedEarlier {
+        staging: String,
+    },
+    /// An import was cut short: `state import --resume` first.
+    ResumeFirst {
+        staging: String,
+    },
 }
 
 /// What `rescue clear-*` clears.
@@ -392,6 +538,11 @@ pub(crate) enum RescueMsg {
     RestoreFailed {
         code: String,
         error: String,
+    },
+    /// A factory reset while an import was cut short (`state import
+    /// --resume` first).
+    ResetImportPending {
+        staging: String,
     },
     ResetEmpties {
         path: String,
@@ -589,7 +740,11 @@ pub(crate) enum RescueMsg {
     RoutesOnlineNeedsApproval {
         change: String,
         reasons: String,
-        withdrawn: bool,
+        /// The approval to approve, when andromedad named it.
+        approval: Option<String>,
+        /// An equivalent change was already waiting; this run's copy was
+        /// withdrawn.
+        again: bool,
     },
     RoutesOnlineMoved {
         view: Option<u64>,
@@ -627,6 +782,440 @@ pub(crate) enum RescueMsg {
         stopped: Option<bool>,
         safe_mode: Option<bool>,
         tail_seq: Option<u64>,
+    },
+}
+
+/// The lines of `andromeda gen` (T10 §4.6.4). Text from the daemon is
+/// sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GenMsg {
+    /// The `gen list` column names, tab-separated.
+    ListColumns,
+    /// Where a generation came from.
+    Source(GenSource),
+    /// Its verification: passed, failed, or not run (`None`).
+    Verified {
+        ok: Option<bool>,
+    },
+    /// Its marks: pending review (tainted; `None` when the answer does not
+    /// say), pinned, good.
+    Marks {
+        tainted: Option<bool>,
+        pinned: bool,
+        good: bool,
+    },
+    /// `gen list` found none.
+    NoGenerations,
+    /// The answer has no list `key`, or not as a list.
+    Unreadable {
+        key: &'static str,
+    },
+    /// `gen show`: the first line.
+    ShowTitle {
+        generation: u64,
+        title: Option<String>,
+    },
+    /// `gen show`: parent, time, source and marks.
+    ShowFacts {
+        parent: Option<u64>,
+        created: String,
+        source: String,
+        tainted: Option<bool>,
+        good_since: Option<String>,
+    },
+    /// `gen show`: the change classification of a generation (T01 §4.5).
+    Classification {
+        ring: String,
+        kinds: String,
+        executable: bool,
+        egress: String,
+    },
+    /// `gen show`: factory files that changed under the overlay (T08 §4.4).
+    FactoryConflicts {
+        paths: String,
+    },
+    /// One verification check.
+    Check {
+        name: String,
+        ok: bool,
+        ms: Option<u64>,
+    },
+    /// The manifest entries' column names, tab-separated.
+    EntryColumns,
+    /// A file in a diff: its header.
+    File {
+        domain: String,
+        path: String,
+        op: String,
+    },
+    /// The daemon cut a long text diff.
+    DiffCut,
+    /// A binary file in a diff.
+    Binary {
+        size: Option<u64>,
+        sha256: Option<String>,
+    },
+    /// A binary file a diff deletes.
+    BinaryDeleted,
+    /// Two generations with the same content.
+    NoDifference {
+        from: u64,
+        to: u64,
+    },
+    /// No current generation.
+    NoCurrent,
+    /// `rollback --previous`: the current generation has no parent.
+    NoPrevious,
+    /// `rollback --last-good`: none is marked good.
+    NoGood,
+    /// A rollback to the current generation.
+    AlreadyCurrent {
+        generation: u64,
+    },
+    /// What a rollback will do (on stderr, before asking): the files that
+    /// change from the current generation `from`.
+    RollbackPlan {
+        from: u64,
+        to: u64,
+        files: usize,
+    },
+    /// One file of the plan.
+    PlanFile {
+        domain: String,
+        path: String,
+        op: String,
+    },
+    /// The plan changes `packages.toml`.
+    RollbackPackages,
+    /// The target's review mark, which the new generation inherits, and
+    /// its verification.
+    RollbackTarget {
+        generation: u64,
+        tainted: Option<bool>,
+        verified: Option<bool>,
+    },
+    /// The plan does not judge the policy: `gen diff` shows the content.
+    RollbackUnassessed {
+        from: u64,
+        to: u64,
+    },
+    /// The current generation is not the one the plan was made from.
+    CurrentMoved {
+        was: u64,
+        now: u64,
+    },
+    /// The confirmation prompt (no newline: the answer follows).
+    Prompt,
+    /// No terminal to ask on and no `--yes`.
+    RollbackNeedsYes,
+    /// The answer was not yes.
+    Cancelled,
+    /// The rollback is done.
+    RolledBack {
+        generation: Option<u64>,
+        to: u64,
+        verified: Option<bool>,
+    },
+    Pinned {
+        generation: u64,
+    },
+    Unpinned {
+        generation: u64,
+    },
+    /// `mark-good` without a number: which generation, and whether it is
+    /// pending review.
+    MarkGoodTarget {
+        generation: u64,
+        tainted: Option<bool>,
+    },
+    /// No terminal to ask on and no `--yes`.
+    MarkGoodNeedsYes,
+    /// Marked good; `good` is the good pointer when it stays elsewhere.
+    MarkedGood {
+        generation: u64,
+        good: Option<u64>,
+    },
+}
+
+/// The lines of `andromeda change` (T10 §4.6.4). Text from the daemon and
+/// file names are sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChangeMsg {
+    /// The `change list` column names, tab-separated.
+    ListColumns,
+    NoChanges,
+    /// A change's first line.
+    Head {
+        id: String,
+        state: String,
+        title: Option<String>,
+    },
+    /// Its base generation, proposer, session and taint (`None`: the
+    /// answer does not say).
+    Facts {
+        base: Option<u64>,
+        proposer: Option<String>,
+        tainted: Option<bool>,
+        session: Option<String>,
+    },
+    /// Why, as the proposer says.
+    Rationale {
+        text: String,
+    },
+    /// T08 §4.7's classification. A list the answer does not give is
+    /// `None` (shown as `?`); an empty one is "none".
+    Classification {
+        ring: String,
+        direction: String,
+        kinds: Option<String>,
+        executable: Option<bool>,
+        egress: Option<String>,
+        secrets: Option<String>,
+        packages: Option<String>,
+    },
+    /// The answer has no classification.
+    NoClassification,
+    /// A validation finding.
+    Finding {
+        severity: String,
+        code: String,
+        path: Option<String>,
+        message: Option<String>,
+    },
+    /// The policy decision and its reasons.
+    Decision {
+        effect: String,
+        reasons: String,
+    },
+    /// One operation.
+    Operation {
+        op: String,
+        domain: String,
+        path: String,
+        mode: Option<String>,
+    },
+    /// The digest a person approves and `apply` sends back.
+    Digest {
+        digest: String,
+    },
+    /// In a final state: the generation made, or why not.
+    Outcome {
+        generation: Option<u64>,
+        failure: Option<String>,
+    },
+    /// The preview's effects (`None`: not in the answer).
+    Effects {
+        restarts: Option<String>,
+        egress: Option<String>,
+        secrets: Option<String>,
+        install: Option<String>,
+        remove: Option<String>,
+    },
+    /// Whether a person must confirm, and why (`None`: not said).
+    Confirmation {
+        needed: Option<bool>,
+        why: String,
+    },
+    /// `apply`: the change follows, on stderr, before the question.
+    ApplyTitle,
+    /// `apply`: no terminal to ask on and no `--yes`.
+    ApplyNeedsYes,
+    /// `propose`: the operations follow, on stderr, before the question.
+    ProposePlan {
+        generation: u64,
+        count: usize,
+    },
+    /// `propose`: no terminal to ask on and no `--yes`.
+    ProposeNeedsYes,
+    /// A manifest entry without its path, op, digest or mode.
+    BadEntry,
+    /// `propose --rationale` over 2000 characters.
+    BadRationale,
+    Withdrawn {
+        id: String,
+    },
+    /// `apply` done.
+    Applied {
+        id: String,
+        state: Option<String>,
+        generation: Option<u64>,
+    },
+    /// The change has no digest to send back.
+    NoDigest,
+    NoCurrent,
+    /// `propose --from`: neither `andromeda/` nor `lisa/` in DIR.
+    NoDomain,
+    /// `propose --from`: DIR equals the current generation.
+    NothingChanged,
+    TooManyOperations {
+        count: usize,
+    },
+    TooLarge {
+        bytes: u64,
+    },
+    FileTooLarge {
+        path: String,
+    },
+    NotAFile {
+        path: String,
+    },
+    BadPath {
+        path: String,
+    },
+    BadTitle,
+    Unreadable {
+        path: String,
+        error: String,
+    },
+}
+
+/// The lines of `andromeda session` (T10 §4.6.6). Text from the daemon is
+/// sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionMsg {
+    /// The first line.
+    Head {
+        id: String,
+        state: String,
+        created_by: Option<String>,
+        origin: Option<String>,
+        mode: Option<String>,
+    },
+    Times {
+        created: String,
+        expires: Option<String>,
+        client_ref: Option<String>,
+    },
+    /// Parent, children, predecessor, successor: `Some("")` for none,
+    /// `None` when the answer does not give it.
+    Lineage {
+        parent: Option<String>,
+        children: Option<String>,
+        predecessor: Option<String>,
+        successor: Option<String>,
+    },
+    /// Whether the envelope's generation and posture are the current ones.
+    Envelope {
+        current: Option<bool>,
+    },
+    /// Taint sources, joined (empty for none, `None` when not given), and
+    /// how many were dropped past the cap.
+    Taint {
+        sources: Option<String>,
+        dropped: Option<u64>,
+    },
+    /// Use against budget, preformatted per dimension.
+    Usage {
+        line: String,
+    },
+    Closed {
+        at: String,
+        by: String,
+        reason: String,
+        message: Option<String>,
+    },
+    /// Before the calls.
+    Calls {
+        shown: usize,
+        total: Option<u64>,
+    },
+    Call {
+        at: String,
+        tool: String,
+        effect: String,
+        outcome: Option<String>,
+        call: String,
+        risk: Option<String>,
+        approval: Option<String>,
+    },
+    /// `close`: done; `again` when it was closed already (`None`: not
+    /// said), with when, by whom and why.
+    ClosedNow {
+        id: String,
+        cascade: usize,
+        again: Option<bool>,
+        at: Option<String>,
+        by: Option<String>,
+        reason: Option<String>,
+    },
+    MessageTooLong,
+    /// The answer has no `session` object.
+    NoSession,
+}
+
+/// Where a generation came from (T08 §4.4 `meta.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GenSource {
+    Change {
+        change: String,
+        proposer: Option<String>,
+    },
+    Rollback {
+        to: Option<u64>,
+    },
+    Factory,
+    Drift,
+    FactoryUpdate,
+    Other {
+        kind: Option<String>,
+    },
+}
+
+/// The lines of `andromeda usage` and `harness describe`. Every text from
+/// the daemon is sanitized by the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ViewMsg {
+    /// The window's start, the session attribution, pricing on or off.
+    UsageHeader {
+        since: String,
+        attribution: String,
+        pricing: bool,
+    },
+    /// The budgets' header, tab-separated.
+    BudgetsHeader,
+    BudgetToday,
+    BudgetMonth,
+    BudgetUnattributedToday,
+    BudgetOriginToday {
+        origin: String,
+    },
+    BudgetSession {
+        id: String,
+    },
+    BudgetOther {
+        scope: String,
+        key: String,
+    },
+    /// The dimension a budget ran out of.
+    Exhausted {
+        dimension: String,
+    },
+    /// The title over the rows: by provider, model, session or day.
+    RowsTitle {
+        by: String,
+    },
+    /// The rows' header, tab-separated; the first column follows `by`.
+    RowsHeader {
+        by: String,
+    },
+    /// The totals row's name.
+    Total,
+    /// No requests in the window.
+    NoRows,
+    /// When the budgets reset.
+    Resets {
+        list: String,
+    },
+    /// `harness describe`'s header, tab-separated.
+    HarnessHeader,
+    /// `--component` names one the generation does not have.
+    NoComponent {
+        name: String,
+        known: String,
+    },
+    /// The generation described.
+    Generation {
+        generation: u64,
     },
 }
 
@@ -771,6 +1360,159 @@ pub(crate) enum AuditMsg {
     ScanLimitHit,
     /// `tail -f`: andromedad did not answer; the next try is after this.
     Reconnecting { seconds: u64 },
+    /// `audit verify`: how many records were checked, from which to which
+    /// sequence number, and whether the chain starts at a pruning anchor.
+    VerifyRecords {
+        records: u64,
+        first_seq: Option<u64>,
+        last_seq: Option<u64>,
+        anchored: bool,
+        /// The `audit.pruned` record that confirms the anchor.
+        confirmed_by: Option<u64>,
+    },
+    /// The F06 §3.5 checks; `None` when not run (over the whole export).
+    VerifyChecks {
+        seq_continuous: Option<bool>,
+        chain_intact: Option<bool>,
+        tail: Option<bool>,
+    },
+    /// One problem; hashes already shortened by the caller.
+    VerifyProblem {
+        problem: ChainProblem,
+        seq: Option<u64>,
+        line: Option<u64>,
+        expected: Option<String>,
+        actual: Option<String>,
+    },
+    /// Problems found beyond those listed.
+    VerifyMore { count: u64 },
+    /// Warning: records earlier than the one before them.
+    TimeWentBack { count: u64 },
+    /// Warning: records of kinds this CLI does not know.
+    UnknownKinds { count: u64 },
+    /// The chain's tail, to keep off the machine (F06 §3.5).
+    VerifyTail { seq: u64, hash: String },
+    /// The chain verified.
+    VerifyPassed,
+    /// No problem, but no record either: nothing was checked.
+    VerifyNothing,
+    /// An export across a quarantine: how to verify each side.
+    QuarantineHint {
+        after_seq: Option<u64>,
+        resume_seq: Option<u64>,
+        /// `--from-seq` for the first side: its first record, when the
+        /// chain starts after pruned ones (its anchor's `audit.pruned`
+        /// record lies past the skip).
+        first_from: Option<u64>,
+    },
+    /// andromedad's tail kept moving: not compared.
+    TailMoving,
+    /// The exit-8 error: the chain did not verify.
+    VerifyFailed { problems: u64 },
+    /// andromedad's health has no audit tail: not compared.
+    TailUnknown,
+    /// `--from-seq` after `--to-seq`.
+    FromAfterTo,
+    /// `--file` could not be read.
+    FileUnreadable { error: String },
+    /// `audit export` (NDJSON) is written.
+    ExportedRecords {
+        records: u64,
+        first_seq: Option<u64>,
+        last_seq: Option<u64>,
+        path: String,
+    },
+    /// `audit export --format csv` is written.
+    ExportedBytes { bytes: u64, path: String },
+    /// `audit export --kind`: a selection, whose chain cannot be checked.
+    ExportSelection,
+    /// `audit export`: the target exists already.
+    ExportExists { path: String },
+    /// `audit export`: writing failed.
+    ExportWriteFailed { error: String },
+    /// `audit export`: what andromedad sent is incomplete or altered.
+    ExportIncomplete { problem: ChainProblem },
+    /// After a failed export: the partial file is gone.
+    PartialRemoved,
+    /// `audit export -` with stdout on a terminal.
+    ExportToTerminal,
+}
+
+/// What `audit verify` can find wrong (F06 §3.5, plus what an export can
+/// get wrong). The code is the `--json` `problems[].code`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ChainProblem {
+    /// The first line is not an export header of version 1.
+    BadHeader,
+    /// The export is a selection (`kinds`): its chain cannot be checked.
+    NotVerifiable,
+    /// The header names another first record than the one that follows.
+    HeaderMismatch,
+    /// A line is not an `AuditRecord` v1.
+    ParseError,
+    SeqDuplicate,
+    SeqGap,
+    ChainBroken,
+    /// The end line never came.
+    Incomplete,
+    /// The end line disagrees with what was read.
+    EndMismatch,
+    /// Lines after the end line.
+    TrailingData,
+    /// The chain's end is not andromedad's tail (online only).
+    TailMismatch,
+    /// A start past seq 1 that no `audit.pruned` record confirms (online,
+    /// the whole log; F06 §3.5).
+    AnchorUnconfirmed,
+    /// The export crosses a quarantine: its sequence skips, and the chain
+    /// past the skip is not checked.
+    QuarantineCrossed,
+}
+
+impl ChainProblem {
+    /// A problem of the export rather than of the chain in it: what is
+    /// read is not a whole, verifiable export.
+    pub(crate) fn of_export(self) -> bool {
+        matches!(
+            self,
+            Self::BadHeader
+                | Self::NotVerifiable
+                | Self::Incomplete
+                | Self::EndMismatch
+                | Self::TrailingData
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 13] = [
+        Self::BadHeader,
+        Self::NotVerifiable,
+        Self::HeaderMismatch,
+        Self::ParseError,
+        Self::SeqDuplicate,
+        Self::SeqGap,
+        Self::ChainBroken,
+        Self::Incomplete,
+        Self::EndMismatch,
+        Self::TrailingData,
+        Self::TailMismatch,
+        Self::AnchorUnconfirmed,
+        Self::QuarantineCrossed,
+    ];
+}
+
+/// `48239` as `48,239`.
+pub(crate) fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// The lines of `andromeda services`, `stop` and `resume`. Every text that
@@ -1309,7 +2051,11 @@ pub(crate) enum KeysMsg {
     SetupNeedsApproval {
         change: String,
         reasons: String,
-        withdrawn: bool,
+        /// The approval to approve, when andromedad named it.
+        approval: Option<String>,
+        /// An equivalent change was already waiting; this run's copy was
+        /// withdrawn.
+        again: bool,
         /// A key was stored by this command.
         stored: bool,
         /// The provider the change enables too, when it does.
@@ -1567,7 +2313,7 @@ pub(crate) struct BasisSignal {
 
 /// The lines and check messages of `andromeda doctor`. Daemon text is
 /// sanitized by the caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DoctorMsg {
     /// The posture block (T07 §4.10), six lines: the posture itself. In
     /// every line, `None` is a value the body did not carry, or carried in
@@ -1727,6 +2473,13 @@ pub(crate) enum DoctorMsg {
     SafeMode {
         service: Option<String>,
     },
+    /// Safe mode's rollback waits for a person (`safe_mode.needs_person`).
+    SafeModeNeedsPerson {
+        service: Option<String>,
+        from: Option<u64>,
+        to: Option<u64>,
+        why: Option<String>,
+    },
     ProvidersOk {
         providers: Vec<String>,
     },
@@ -1742,6 +2495,63 @@ pub(crate) enum DoctorMsg {
         good: Option<u64>,
         tainted: bool,
     },
+    /// `mcp_servers`: no third-party MCP server is configured for LISA.
+    McpServersNone,
+    /// Third-party MCP servers (`name` or `name (plugin p)`) and the
+    /// configurations whose servers are not named, by path: not sandboxed
+    /// by the executor in v0.2.0 (T11-15, `mcp wrap`, is v0.2.x).
+    McpServersUnsandboxed {
+        servers: Vec<String>,
+        unnamed: Vec<String>,
+        /// Plugins the answer does not say about.
+        unreported: Vec<String>,
+    },
+    /// Plugins andromedad does not say about, and nothing else to warn of.
+    McpServersUnreported {
+        plugins: Vec<String>,
+    },
+    /// `factory_update` (release item 30): the latest image update kept
+    /// the overlay's content in `count` files it also changed.
+    FactoryPinned {
+        generation: Option<u64>,
+        count: u64,
+        paths: Vec<String>,
+        unlisted: u64,
+        /// The current generation, when it is a later one than the update's.
+        since: Option<u64>,
+        /// `false` when the update had no earlier factory list (#410).
+        exact: bool,
+    },
+    /// The same counted, for a principal not shown the paths (a viewer).
+    FactoryCounted {
+        generation: Option<u64>,
+        count: u64,
+        since: Option<u64>,
+        exact: bool,
+    },
+    /// The image update dropped the overlay: it did not pass the check on
+    /// the new factory layer, so every overlay file is the factory's.
+    FactoryOverlayDropped {
+        generation: Option<u64>,
+        previous: Option<u64>,
+        /// The operator's only.
+        reason: Option<String>,
+    },
+    /// The latest factory layer activated kept no overlay over a file it
+    /// changed.
+    FactoryKept {
+        generation: Option<u64>,
+    },
+    FactoryNoUpdate,
+    /// No image update and no first start in what the log still holds.
+    FactoryPruned,
+    /// Not among the latest `looked` generation activations.
+    FactoryNotRecent {
+        looked: u64,
+    },
+    /// The image update's record does not say what it kept (an
+    /// andromedad before release item 30).
+    FactoryNotRecorded,
     Approvals {
         pending: u64,
         oldest_seconds: Option<u64>,
@@ -1810,6 +2620,137 @@ pub(crate) enum DoctorMsg {
         principal: String,
     },
     ProbeNotCollected,
+    /// `--footprint` (F06 §3.10): sampling for this long (a note).
+    FootprintSampling {
+        seconds: u64,
+    },
+    /// The footprint section's first line.
+    FootprintHeader {
+        profile: String,
+        form: String,
+        cpus: f64,
+        /// The budgets' `[limits]` memory.
+        memory: String,
+        /// The machine's own memory limit, when andromedad tells it.
+        machine: Option<String>,
+        /// `None`: could not be told.
+        idle: Option<bool>,
+        window_seconds: u64,
+        calibrated: bool,
+    },
+    /// The footprint table's column names, tab-separated.
+    FootprintColumns,
+    /// An item's name in the table.
+    FootprintItemName {
+        item: FootprintItem,
+    },
+    /// Why a result is what it is, after its mark.
+    FootprintNoteText {
+        note: FootprintNote,
+    },
+    /// The check of an item over its budget (`footprint.<name>`).
+    FootprintOver {
+        item: FootprintItem,
+        measured: String,
+        budget: String,
+    },
+    /// The budgets could not be read: nothing was measured.
+    FootprintBudgets {
+        error: String,
+    },
+    /// An item not judged, and why (a skip `--strict` counts).
+    FootprintSkipped {
+        item: FootprintItem,
+        note: Option<FootprintNote>,
+    },
+}
+
+// `cpus` is a budget read from a file: never NaN.
+impl Eq for DoctorMsg {}
+
+/// What `doctor --footprint` judges (F06 §3.10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FootprintItem {
+    /// A group's PSS: `kernel`, `harness`, `base`, `tool`.
+    Pss(String),
+    WorkingSet,
+    IdleCpu,
+    AuthorizeP99,
+    Startup,
+}
+
+impl FootprintItem {
+    /// The name in `--json` and in `footprint.<name>` checks.
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Self::Pss(group) => format!("{group}_pss"),
+            Self::WorkingSet => "working_set".to_owned(),
+            Self::IdleCpu => "idle_cpu".to_owned(),
+            Self::AuthorizeP99 => "authorize_p99".to_owned(),
+            Self::Startup => "startup".to_owned(),
+        }
+    }
+
+    pub(crate) fn unit(&self) -> &'static str {
+        match self {
+            Self::Pss(_) | Self::WorkingSet => "bytes",
+            Self::IdleCpu => "percent",
+            Self::AuthorizeP99 => "ms",
+            Self::Startup => "seconds",
+        }
+    }
+}
+
+/// Why a footprint item is skipped, or what to know about its result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FootprintNote {
+    /// PSS of other accounts needs root.
+    NeedsRoot,
+    /// The VM form's PSS is not measured yet.
+    VmNotMeasured,
+    /// A tool process or a recent model request.
+    NotIdle,
+    /// Up for less than the settle time.
+    Settling,
+    /// andromedad does not report it.
+    NotReported,
+    /// `budgets.toml` has no budget for it.
+    NoBudget,
+    /// Too few authorizations for a p99.
+    FewSamples { count: u64 },
+    /// How many authorizations the p99 is of.
+    Samples { count: u64 },
+    /// Memory limit minus working set.
+    Headroom { bytes: u64 },
+    /// Startup does not count the container runtime.
+    ExcludesRuntime,
+    /// Whether the machine is idle could not be told.
+    IdleUnknown,
+    /// lisa restarted: its first ready time is gone.
+    Restarted,
+    /// The cgroup sample failed.
+    Unreadable { error: String },
+}
+
+impl FootprintNote {
+    /// The note's code in `--json`.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::NeedsRoot => "needs_root",
+            Self::VmNotMeasured => "vm_not_measured",
+            Self::NotIdle => "not_idle",
+            Self::Settling => "settling",
+            Self::NotReported => "not_reported",
+            Self::NoBudget => "no_budget",
+            Self::FewSamples { .. } => "few_samples",
+            Self::Samples { .. } => "samples",
+            Self::Headroom { .. } => "headroom",
+            Self::ExcludesRuntime => "excludes_runtime",
+            Self::IdleUnknown => "idle_unknown",
+            Self::Restarted => "restarted",
+            Self::Unreadable { .. } => "unreadable",
+        }
+    }
 }
 
 /// `41.2 GiB`, `512.0 MiB`: one decimal, binary units.
@@ -1898,6 +2839,93 @@ mod tests {
             Msg::UnreadableResponse { .. } => "UnreadableResponse",
             Msg::InvalidRequest { .. } => "InvalidRequest",
             Msg::Keys(keys) => keys_variant(keys),
+            Msg::Session(message) => match message {
+                SessionMsg::Head { .. } => "Session::Head",
+                SessionMsg::Times { .. } => "Session::Times",
+                SessionMsg::Lineage { .. } => "Session::Lineage",
+                SessionMsg::Envelope { .. } => "Session::Envelope",
+                SessionMsg::Taint { .. } => "Session::Taint",
+                SessionMsg::Usage { .. } => "Session::Usage",
+                SessionMsg::Closed { .. } => "Session::Closed",
+                SessionMsg::Calls { .. } => "Session::Calls",
+                SessionMsg::Call { .. } => "Session::Call",
+                SessionMsg::ClosedNow { .. } => "Session::ClosedNow",
+                SessionMsg::MessageTooLong => "Session::MessageTooLong",
+                SessionMsg::NoSession => "Session::NoSession",
+            },
+            Msg::Change(message) => match message {
+                ChangeMsg::ListColumns => "Change::ListColumns",
+                ChangeMsg::NoChanges => "Change::NoChanges",
+                ChangeMsg::Head { .. } => "Change::Head",
+                ChangeMsg::Facts { .. } => "Change::Facts",
+                ChangeMsg::Rationale { .. } => "Change::Rationale",
+                ChangeMsg::Classification { .. } => "Change::Classification",
+                ChangeMsg::NoClassification => "Change::NoClassification",
+                ChangeMsg::Finding { .. } => "Change::Finding",
+                ChangeMsg::Decision { .. } => "Change::Decision",
+                ChangeMsg::Operation { .. } => "Change::Operation",
+                ChangeMsg::Digest { .. } => "Change::Digest",
+                ChangeMsg::Outcome { .. } => "Change::Outcome",
+                ChangeMsg::Effects { .. } => "Change::Effects",
+                ChangeMsg::Confirmation { .. } => "Change::Confirmation",
+                ChangeMsg::ApplyTitle => "Change::ApplyTitle",
+                ChangeMsg::ApplyNeedsYes => "Change::ApplyNeedsYes",
+                ChangeMsg::ProposePlan { .. } => "Change::ProposePlan",
+                ChangeMsg::ProposeNeedsYes => "Change::ProposeNeedsYes",
+                ChangeMsg::BadEntry => "Change::BadEntry",
+                ChangeMsg::BadRationale => "Change::BadRationale",
+                ChangeMsg::Withdrawn { .. } => "Change::Withdrawn",
+                ChangeMsg::Applied { .. } => "Change::Applied",
+                ChangeMsg::NoDigest => "Change::NoDigest",
+                ChangeMsg::NoCurrent => "Change::NoCurrent",
+                ChangeMsg::NoDomain => "Change::NoDomain",
+                ChangeMsg::NothingChanged => "Change::NothingChanged",
+                ChangeMsg::TooManyOperations { .. } => "Change::TooManyOperations",
+                ChangeMsg::TooLarge { .. } => "Change::TooLarge",
+                ChangeMsg::FileTooLarge { .. } => "Change::FileTooLarge",
+                ChangeMsg::NotAFile { .. } => "Change::NotAFile",
+                ChangeMsg::BadPath { .. } => "Change::BadPath",
+                ChangeMsg::BadTitle => "Change::BadTitle",
+                ChangeMsg::Unreadable { .. } => "Change::Unreadable",
+            },
+            Msg::Gen(message) => match message {
+                GenMsg::ListColumns => "Gen::ListColumns",
+                GenMsg::Source(_) => "Gen::Source",
+                GenMsg::Verified { .. } => "Gen::Verified",
+                GenMsg::Marks { .. } => "Gen::Marks",
+                GenMsg::NoGenerations => "Gen::NoGenerations",
+                GenMsg::Unreadable { .. } => "Gen::Unreadable",
+                GenMsg::ShowTitle { .. } => "Gen::ShowTitle",
+                GenMsg::ShowFacts { .. } => "Gen::ShowFacts",
+                GenMsg::Classification { .. } => "Gen::Classification",
+                GenMsg::FactoryConflicts { .. } => "Gen::FactoryConflicts",
+                GenMsg::Check { .. } => "Gen::Check",
+                GenMsg::EntryColumns => "Gen::EntryColumns",
+                GenMsg::File { .. } => "Gen::File",
+                GenMsg::DiffCut => "Gen::DiffCut",
+                GenMsg::Binary { .. } => "Gen::Binary",
+                GenMsg::BinaryDeleted => "Gen::BinaryDeleted",
+                GenMsg::NoDifference { .. } => "Gen::NoDifference",
+                GenMsg::NoCurrent => "Gen::NoCurrent",
+                GenMsg::NoPrevious => "Gen::NoPrevious",
+                GenMsg::NoGood => "Gen::NoGood",
+                GenMsg::AlreadyCurrent { .. } => "Gen::AlreadyCurrent",
+                GenMsg::RollbackPlan { .. } => "Gen::RollbackPlan",
+                GenMsg::PlanFile { .. } => "Gen::PlanFile",
+                GenMsg::RollbackPackages => "Gen::RollbackPackages",
+                GenMsg::RollbackTarget { .. } => "Gen::RollbackTarget",
+                GenMsg::RollbackUnassessed { .. } => "Gen::RollbackUnassessed",
+                GenMsg::CurrentMoved { .. } => "Gen::CurrentMoved",
+                GenMsg::Prompt => "Gen::Prompt",
+                GenMsg::RollbackNeedsYes => "Gen::RollbackNeedsYes",
+                GenMsg::Cancelled => "Gen::Cancelled",
+                GenMsg::RolledBack { .. } => "Gen::RolledBack",
+                GenMsg::Pinned { .. } => "Gen::Pinned",
+                GenMsg::Unpinned { .. } => "Gen::Unpinned",
+                GenMsg::MarkGoodTarget { .. } => "Gen::MarkGoodTarget",
+                GenMsg::MarkGoodNeedsYes => "Gen::MarkGoodNeedsYes",
+                GenMsg::MarkedGood { .. } => "Gen::MarkedGood",
+            },
             Msg::Console(console) => console_variant(console),
             Msg::Ops(ops) => match ops {
                 OpsMsg::ServicesHeader => "Ops::ServicesHeader",
@@ -1916,6 +2944,25 @@ mod tests {
                 OpsMsg::StillStopped { .. } => "Ops::StillStopped",
                 OpsMsg::ResumeIncomplete { .. } => "Ops::ResumeIncomplete",
                 OpsMsg::BadService => "Ops::BadService",
+            },
+            Msg::View(view) => match view {
+                ViewMsg::UsageHeader { .. } => "View::UsageHeader",
+                ViewMsg::BudgetsHeader => "View::BudgetsHeader",
+                ViewMsg::BudgetToday => "View::BudgetToday",
+                ViewMsg::BudgetMonth => "View::BudgetMonth",
+                ViewMsg::BudgetUnattributedToday => "View::BudgetUnattributedToday",
+                ViewMsg::BudgetOriginToday { .. } => "View::BudgetOriginToday",
+                ViewMsg::BudgetSession { .. } => "View::BudgetSession",
+                ViewMsg::BudgetOther { .. } => "View::BudgetOther",
+                ViewMsg::Exhausted { .. } => "View::Exhausted",
+                ViewMsg::RowsTitle { .. } => "View::RowsTitle",
+                ViewMsg::RowsHeader { .. } => "View::RowsHeader",
+                ViewMsg::Total => "View::Total",
+                ViewMsg::NoRows => "View::NoRows",
+                ViewMsg::Resets { .. } => "View::Resets",
+                ViewMsg::HarnessHeader => "View::HarnessHeader",
+                ViewMsg::NoComponent { .. } => "View::NoComponent",
+                ViewMsg::Generation { .. } => "View::Generation",
             },
             Msg::Approvals(approvals) => match approvals {
                 ApprovalsMsg::BadId => "Approvals::BadId",
@@ -1967,10 +3014,34 @@ mod tests {
                 AuditMsg::More { .. } => "Audit::More",
                 AuditMsg::ScanLimitHit => "Audit::ScanLimitHit",
                 AuditMsg::Reconnecting { .. } => "Audit::Reconnecting",
+                AuditMsg::VerifyRecords { .. } => "Audit::VerifyRecords",
+                AuditMsg::VerifyChecks { .. } => "Audit::VerifyChecks",
+                AuditMsg::VerifyProblem { .. } => "Audit::VerifyProblem",
+                AuditMsg::VerifyMore { .. } => "Audit::VerifyMore",
+                AuditMsg::TimeWentBack { .. } => "Audit::TimeWentBack",
+                AuditMsg::UnknownKinds { .. } => "Audit::UnknownKinds",
+                AuditMsg::VerifyTail { .. } => "Audit::VerifyTail",
+                AuditMsg::VerifyPassed => "Audit::VerifyPassed",
+                AuditMsg::VerifyNothing => "Audit::VerifyNothing",
+                AuditMsg::QuarantineHint { .. } => "Audit::QuarantineHint",
+                AuditMsg::TailMoving => "Audit::TailMoving",
+                AuditMsg::VerifyFailed { .. } => "Audit::VerifyFailed",
+                AuditMsg::TailUnknown => "Audit::TailUnknown",
+                AuditMsg::FromAfterTo => "Audit::FromAfterTo",
+                AuditMsg::FileUnreadable { .. } => "Audit::FileUnreadable",
+                AuditMsg::ExportedRecords { .. } => "Audit::ExportedRecords",
+                AuditMsg::ExportedBytes { .. } => "Audit::ExportedBytes",
+                AuditMsg::ExportSelection => "Audit::ExportSelection",
+                AuditMsg::ExportExists { .. } => "Audit::ExportExists",
+                AuditMsg::ExportWriteFailed { .. } => "Audit::ExportWriteFailed",
+                AuditMsg::ExportIncomplete { .. } => "Audit::ExportIncomplete",
+                AuditMsg::PartialRemoved => "Audit::PartialRemoved",
+                AuditMsg::ExportToTerminal => "Audit::ExportToTerminal",
             },
             Msg::Exec(_) => "Exec",
             Msg::Doctor(_) => "Doctor",
             Msg::Rescue(_) => "Rescue",
+            Msg::State(_) => "State",
         }
     }
 
@@ -2348,10 +3419,66 @@ mod tests {
         "Approvals::Untrusted",
         "Approvals::WatchHeader",
         "Approvals::Yes",
+        "Audit::ExportExists",
+        "Audit::ExportIncomplete",
+        "Audit::ExportSelection",
+        "Audit::ExportToTerminal",
+        "Audit::ExportWriteFailed",
+        "Audit::ExportedBytes",
+        "Audit::ExportedRecords",
+        "Audit::FileUnreadable",
+        "Audit::FromAfterTo",
         "Audit::More",
         "Audit::NoRecords",
+        "Audit::PartialRemoved",
+        "Audit::QuarantineHint",
         "Audit::Reconnecting",
         "Audit::ScanLimitHit",
+        "Audit::TailMoving",
+        "Audit::TailUnknown",
+        "Audit::TimeWentBack",
+        "Audit::UnknownKinds",
+        "Audit::VerifyChecks",
+        "Audit::VerifyFailed",
+        "Audit::VerifyMore",
+        "Audit::VerifyNothing",
+        "Audit::VerifyPassed",
+        "Audit::VerifyProblem",
+        "Audit::VerifyRecords",
+        "Audit::VerifyTail",
+        "Change::Applied",
+        "Change::ApplyNeedsYes",
+        "Change::ApplyTitle",
+        "Change::BadEntry",
+        "Change::BadPath",
+        "Change::BadRationale",
+        "Change::BadTitle",
+        "Change::Classification",
+        "Change::Confirmation",
+        "Change::Decision",
+        "Change::Digest",
+        "Change::Effects",
+        "Change::Facts",
+        "Change::FileTooLarge",
+        "Change::Finding",
+        "Change::Head",
+        "Change::ListColumns",
+        "Change::NoChanges",
+        "Change::NoClassification",
+        "Change::NoCurrent",
+        "Change::NoDigest",
+        "Change::NoDomain",
+        "Change::NotAFile",
+        "Change::NothingChanged",
+        "Change::Operation",
+        "Change::Outcome",
+        "Change::ProposeNeedsYes",
+        "Change::ProposePlan",
+        "Change::Rationale",
+        "Change::TooLarge",
+        "Change::TooManyOperations",
+        "Change::Unreadable",
+        "Change::Withdrawn",
         "ClosedWithoutAnswer",
         "Code",
         "ConnectFailed",
@@ -2453,6 +3580,42 @@ mod tests {
         "DaemonSaid",
         "Doctor",
         "Exec",
+        "Gen::AlreadyCurrent",
+        "Gen::Binary",
+        "Gen::BinaryDeleted",
+        "Gen::Cancelled",
+        "Gen::Check",
+        "Gen::Classification",
+        "Gen::CurrentMoved",
+        "Gen::DiffCut",
+        "Gen::EntryColumns",
+        "Gen::FactoryConflicts",
+        "Gen::File",
+        "Gen::ListColumns",
+        "Gen::MarkGoodNeedsYes",
+        "Gen::MarkGoodTarget",
+        "Gen::MarkedGood",
+        "Gen::Marks",
+        "Gen::NoCurrent",
+        "Gen::NoDifference",
+        "Gen::NoGenerations",
+        "Gen::NoGood",
+        "Gen::NoPrevious",
+        "Gen::Pinned",
+        "Gen::PlanFile",
+        "Gen::Prompt",
+        "Gen::RollbackNeedsYes",
+        "Gen::RollbackPackages",
+        "Gen::RollbackPlan",
+        "Gen::RollbackTarget",
+        "Gen::RollbackUnassessed",
+        "Gen::RolledBack",
+        "Gen::ShowFacts",
+        "Gen::ShowTitle",
+        "Gen::Source",
+        "Gen::Unpinned",
+        "Gen::Unreadable",
+        "Gen::Verified",
         "HttpFailed",
         "InvalidRequest",
         "Keys::BadByte",
@@ -2583,7 +3746,20 @@ mod tests {
         "Refused",
         "Rescue",
         "Ring0Immutable",
+        "Session::Call",
+        "Session::Calls",
+        "Session::Closed",
+        "Session::ClosedNow",
+        "Session::Envelope",
+        "Session::Head",
+        "Session::Lineage",
+        "Session::MessageTooLong",
+        "Session::NoSession",
+        "Session::Taint",
+        "Session::Times",
+        "Session::Usage",
         "SocketMissing",
+        "State",
         "Stopped",
         "StreamInterrupted",
         "TimedOut",
@@ -2595,6 +3771,23 @@ mod tests {
         "VersionDaemonMismatch",
         "VersionDaemonRefused",
         "VersionDaemonUnreachable",
+        "View::BudgetMonth",
+        "View::BudgetOriginToday",
+        "View::BudgetOther",
+        "View::BudgetSession",
+        "View::BudgetToday",
+        "View::BudgetUnattributedToday",
+        "View::BudgetsHeader",
+        "View::Exhausted",
+        "View::Generation",
+        "View::HarnessHeader",
+        "View::NoComponent",
+        "View::NoRows",
+        "View::Resets",
+        "View::RowsHeader",
+        "View::RowsTitle",
+        "View::Total",
+        "View::UsageHeader",
         "WhoamiLine",
     ];
 
@@ -2791,6 +3984,148 @@ mod tests {
         }
         samples.extend(Code::ALL.into_iter().map(|code| Msg::Code { code }));
         samples.extend(keys_samples().into_iter().map(Msg::Keys));
+        samples.extend(gen_samples().into_iter().map(Msg::Gen));
+        samples.extend(change_samples().into_iter().map(Msg::Change));
+        samples.extend(
+            [
+                SessionMsg::Head {
+                    id: "7c3e0000-0000-4000-8000-000000000000".into(),
+                    state: "open".into(),
+                    created_by: Some("harness".into()),
+                    origin: Some("interactive".into()),
+                    mode: Some("auto".into()),
+                },
+                SessionMsg::Head {
+                    id: "7c3e0000".into(),
+                    state: "corrupt".into(),
+                    created_by: None,
+                    origin: None,
+                    mode: None,
+                },
+                SessionMsg::Times {
+                    created: "2026-12-03T15:04:05Z".into(),
+                    expires: Some("2026-12-04T03:04:05Z".into()),
+                    client_ref: Some("lisa:sess_8f2a".into()),
+                },
+                SessionMsg::Times {
+                    created: "2026-12-03T15:04:05Z".into(),
+                    expires: None,
+                    client_ref: None,
+                },
+                SessionMsg::Lineage {
+                    parent: Some("7c3e0000".into()),
+                    children: Some("9d210000, 9d220000".into()),
+                    predecessor: Some(String::new()),
+                    successor: None,
+                },
+                SessionMsg::Lineage {
+                    parent: Some(String::new()),
+                    children: Some(String::new()),
+                    predecessor: Some(String::new()),
+                    successor: Some(String::new()),
+                },
+                SessionMsg::Envelope {
+                    current: Some(true),
+                },
+                SessionMsg::Envelope {
+                    current: Some(false),
+                },
+                SessionMsg::Envelope { current: None },
+                SessionMsg::Taint {
+                    sources: Some("web https://example.com".into()),
+                    dropped: Some(0),
+                },
+                SessionMsg::Taint {
+                    sources: Some("web https://example.com".into()),
+                    dropped: Some(3),
+                },
+                SessionMsg::Taint {
+                    sources: Some(String::new()),
+                    dropped: Some(0),
+                },
+                SessionMsg::Taint {
+                    sources: None,
+                    dropped: None,
+                },
+                SessionMsg::Usage {
+                    line: "uses 3/20000 · requests 12/5000".into(),
+                },
+                SessionMsg::Closed {
+                    at: "2026-12-03T16:00:00Z".into(),
+                    by: "operator".into(),
+                    reason: "operator".into(),
+                    message: Some("done".into()),
+                },
+                SessionMsg::Closed {
+                    at: "2026-12-03T16:00:00Z".into(),
+                    by: "harness".into(),
+                    reason: "harness".into(),
+                    message: None,
+                },
+                SessionMsg::Calls {
+                    shown: 2,
+                    total: Some(14),
+                },
+                SessionMsg::Calls {
+                    shown: 1,
+                    total: None,
+                },
+                SessionMsg::Call {
+                    at: "2026-12-03T15:21:07Z".into(),
+                    tool: "bash".into(),
+                    effect: "allow".into(),
+                    outcome: Some("succeeded".into()),
+                    call: "7979a783".into(),
+                    risk: Some("high".into()),
+                    approval: Some("ap_01J".into()),
+                },
+                SessionMsg::Call {
+                    at: "2026-12-03T15:21:07Z".into(),
+                    tool: "web_fetch".into(),
+                    effect: "ask".into(),
+                    outcome: None,
+                    call: "8a8b0000".into(),
+                    risk: None,
+                    approval: None,
+                },
+                SessionMsg::ClosedNow {
+                    id: "7c3e0000".into(),
+                    cascade: 2,
+                    again: Some(false),
+                    at: None,
+                    by: None,
+                    reason: None,
+                },
+                SessionMsg::ClosedNow {
+                    id: "7c3e0000".into(),
+                    cascade: 1,
+                    again: Some(false),
+                    at: None,
+                    by: None,
+                    reason: None,
+                },
+                SessionMsg::ClosedNow {
+                    id: "7c3e0000".into(),
+                    cascade: 0,
+                    again: Some(true),
+                    at: Some("2026-12-03T16:00:00Z".into()),
+                    by: Some("operator".into()),
+                    reason: Some("operator".into()),
+                },
+                SessionMsg::ClosedNow {
+                    id: "7c3e0000".into(),
+                    cascade: 0,
+                    again: None,
+                    at: None,
+                    by: None,
+                    reason: None,
+                },
+                SessionMsg::MessageTooLong,
+                SessionMsg::NoSession,
+            ]
+            .into_iter()
+            .map(Msg::Session),
+        );
         samples.extend(
             [
                 OpsMsg::ServicesHeader,
@@ -3014,10 +4349,183 @@ mod tests {
                 },
                 AuditMsg::ScanLimitHit,
                 AuditMsg::Reconnecting { seconds: 5 },
+                AuditMsg::VerifyRecords {
+                    records: 48_239,
+                    first_seq: Some(1),
+                    last_seq: Some(48_239),
+                    anchored: false,
+                    confirmed_by: None,
+                },
+                AuditMsg::VerifyRecords {
+                    records: 3,
+                    first_seq: Some(1001),
+                    last_seq: Some(1003),
+                    anchored: true,
+                    confirmed_by: Some(1002),
+                },
+                AuditMsg::VerifyRecords {
+                    records: 3,
+                    first_seq: Some(1001),
+                    last_seq: Some(1003),
+                    anchored: true,
+                    confirmed_by: None,
+                },
+                AuditMsg::VerifyRecords {
+                    records: 0,
+                    first_seq: None,
+                    last_seq: None,
+                    anchored: false,
+                    confirmed_by: None,
+                },
+                AuditMsg::VerifyChecks {
+                    seq_continuous: Some(true),
+                    chain_intact: Some(true),
+                    tail: Some(true),
+                },
+                AuditMsg::VerifyChecks {
+                    seq_continuous: Some(false),
+                    chain_intact: Some(false),
+                    tail: None,
+                },
+                AuditMsg::VerifyChecks {
+                    seq_continuous: Some(true),
+                    chain_intact: Some(true),
+                    tail: Some(false),
+                },
+                AuditMsg::VerifyChecks {
+                    seq_continuous: None,
+                    chain_intact: None,
+                    tail: None,
+                },
+                AuditMsg::VerifyProblem {
+                    problem: ChainProblem::Incomplete,
+                    seq: None,
+                    line: None,
+                    expected: None,
+                    actual: None,
+                },
+                AuditMsg::VerifyMore { count: 12 },
+                AuditMsg::TimeWentBack { count: 2 },
+                AuditMsg::UnknownKinds { count: 1 },
+                AuditMsg::VerifyTail {
+                    seq: 48_239,
+                    hash: "4e0a5c2e9b1d7f3a8c6e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a".into(),
+                },
+                AuditMsg::VerifyPassed,
+                AuditMsg::VerifyNothing,
+                AuditMsg::QuarantineHint {
+                    after_seq: Some(40_000),
+                    resume_seq: Some(40_100),
+                    first_from: None,
+                },
+                AuditMsg::QuarantineHint {
+                    after_seq: Some(40_000),
+                    resume_seq: Some(40_100),
+                    first_from: Some(1_002),
+                },
+                AuditMsg::QuarantineHint {
+                    after_seq: None,
+                    resume_seq: None,
+                    first_from: None,
+                },
+                AuditMsg::TailMoving,
+                AuditMsg::VerifyFailed { problems: 1 },
+                AuditMsg::TailUnknown,
+                AuditMsg::FromAfterTo,
+                AuditMsg::FileUnreadable {
+                    error: "No such file or directory (os error 2)".into(),
+                },
+                AuditMsg::ExportedRecords {
+                    records: 48_239,
+                    first_seq: Some(1),
+                    last_seq: Some(48_239),
+                    path: "/safe/place.ndjson".into(),
+                },
+                AuditMsg::ExportedRecords {
+                    records: 0,
+                    first_seq: None,
+                    last_seq: None,
+                    path: "/safe/place.ndjson".into(),
+                },
+                AuditMsg::ExportedBytes {
+                    bytes: 1_048_576,
+                    path: "/safe/place.csv".into(),
+                },
+                AuditMsg::ExportSelection,
+                AuditMsg::ExportExists {
+                    path: "/safe/place.ndjson".into(),
+                },
+                AuditMsg::ExportWriteFailed {
+                    error: "No space left on device (os error 28)".into(),
+                },
+                AuditMsg::ExportIncomplete {
+                    problem: ChainProblem::EndMismatch,
+                },
+                AuditMsg::PartialRemoved,
+                AuditMsg::ExportToTerminal,
             ]
             .into_iter()
             .map(Msg::Audit),
         );
+        samples.extend(ChainProblem::ALL.into_iter().map(|problem| {
+            Msg::Audit(AuditMsg::VerifyProblem {
+                problem,
+                seq: Some(31_877),
+                line: Some(31_878),
+                expected: Some("4e0a5c2e9b1d…".into()),
+                actual: Some("77c2d1f0a3b5…".into()),
+            })
+        }));
+        let mut views = vec![
+            ViewMsg::UsageHeader {
+                since: "2026-12-03 00:00 UTC".into(),
+                attribution: "unattributed".into(),
+                pricing: false,
+            },
+            ViewMsg::UsageHeader {
+                since: "2026-12-03 00:00 UTC".into(),
+                attribution: "session".into(),
+                pricing: true,
+            },
+            ViewMsg::UsageHeader {
+                since: "2026-12-03 00:00 UTC".into(),
+                attribution: "per_hook".into(),
+                pricing: false,
+            },
+            ViewMsg::BudgetsHeader,
+            ViewMsg::BudgetToday,
+            ViewMsg::BudgetMonth,
+            ViewMsg::BudgetUnattributedToday,
+            ViewMsg::BudgetOriginToday {
+                origin: "heartbeat".into(),
+            },
+            ViewMsg::BudgetSession {
+                id: "7979a783".into(),
+            },
+            ViewMsg::BudgetOther {
+                scope: "run".into(),
+                key: "r1".into(),
+            },
+            ViewMsg::Exhausted {
+                dimension: "tokens_out".into(),
+            },
+            ViewMsg::Total,
+            ViewMsg::NoRows,
+            ViewMsg::Resets {
+                list: "today 2026-12-04 00:00 UTC".into(),
+            },
+            ViewMsg::HarnessHeader,
+            ViewMsg::NoComponent {
+                name: "tool".into(),
+                known: "tools, skills".into(),
+            },
+            ViewMsg::Generation { generation: 17 },
+        ];
+        for by in ["provider", "model", "session", "day", "week"] {
+            views.push(ViewMsg::RowsTitle { by: by.into() });
+            views.push(ViewMsg::RowsHeader { by: by.into() });
+        }
+        samples.extend(views.into_iter().map(Msg::View));
         samples.extend(exec_samples().into_iter().map(Msg::Exec));
         samples.extend(doctor_samples().into_iter().map(Msg::Doctor));
         samples.extend(
@@ -3376,6 +4884,661 @@ mod tests {
             .map(Msg::Console),
         );
         samples.extend(rescue_samples().into_iter().map(Msg::Rescue));
+        samples.extend(state_samples().into_iter().map(Msg::State));
+        samples
+    }
+
+    /// The state variant's name, for the coverage test.
+    fn state_variant(message: &StateMsg) -> &'static str {
+        match message {
+            StateMsg::NeedsRoot => "NeedsRoot",
+            StateMsg::Held { .. } => "Held",
+            StateMsg::NeverStarted { .. } => "NeverStarted",
+            StateMsg::Locked { .. } => "Locked",
+            StateMsg::OutputExists { .. } => "OutputExists",
+            StateMsg::OutputInVolume { .. } => "OutputInVolume",
+            StateMsg::StdoutJson => "StdoutJson",
+            StateMsg::StdoutTerminal => "StdoutTerminal",
+            StateMsg::ArchiveMissing { .. } => "ArchiveMissing",
+            StateMsg::Exported { .. } => "Exported",
+            StateMsg::LeftOut { .. } => "LeftOut",
+            StateMsg::Excluded { .. } => "Excluded",
+            StateMsg::Written { .. } => "Written",
+            StateMsg::WrittenStdout { .. } => "WrittenStdout",
+            StateMsg::Posture { .. } => "Posture",
+            StateMsg::WorkspaceNotice => "WorkspaceNotice",
+            StateMsg::Unaudited { .. } => "Unaudited",
+            StateMsg::AuditRefused { .. } => "AuditRefused",
+            StateMsg::Refused { .. } => "Refused",
+            StateMsg::Verify { .. } => "Verify",
+            StateMsg::Version { .. } => "Version",
+            StateMsg::Target { .. } => "Target",
+            StateMsg::Pending { .. } => "Pending",
+            StateMsg::Io { .. } => "Io",
+            StateMsg::Resumed { .. } => "Resumed",
+            StateMsg::Verified { .. } => "Verified",
+            StateMsg::Replaces { .. } => "Replaces",
+            StateMsg::Prompt => "Prompt",
+            StateMsg::NeedsYes => "NeedsYes",
+            StateMsg::NeedsYesStdin => "NeedsYesStdin",
+            StateMsg::Cancelled => "Cancelled",
+            StateMsg::Imported { .. } => "Imported",
+            StateMsg::AuditArchive { .. } => "AuditArchive",
+            StateMsg::ReenterKeys { .. } => "ReenterKeys",
+            StateMsg::NewSigningKey => "NewSigningKey",
+            StateMsg::LisaInUse { .. } => "LisaInUse",
+            StateMsg::UnknownGroup { .. } => "UnknownGroup",
+            StateMsg::NothingToResume => "NothingToResume",
+            StateMsg::FinishedEarlier { .. } => "FinishedEarlier",
+            StateMsg::ResumeFirst { .. } => "ResumeFirst",
+        }
+    }
+
+    const STATE_NAMES: &[&str] = &[
+        "NeedsRoot",
+        "Held",
+        "NeverStarted",
+        "Locked",
+        "OutputExists",
+        "OutputInVolume",
+        "StdoutJson",
+        "StdoutTerminal",
+        "ArchiveMissing",
+        "Exported",
+        "LeftOut",
+        "Excluded",
+        "Written",
+        "WrittenStdout",
+        "Posture",
+        "WorkspaceNotice",
+        "Unaudited",
+        "AuditRefused",
+        "Refused",
+        "Verify",
+        "Version",
+        "Target",
+        "Pending",
+        "Io",
+        "Resumed",
+        "Verified",
+        "Replaces",
+        "Prompt",
+        "NeedsYes",
+        "NeedsYesStdin",
+        "Cancelled",
+        "Imported",
+        "AuditArchive",
+        "ReenterKeys",
+        "NewSigningKey",
+        "LisaInUse",
+        "UnknownGroup",
+        "NothingToResume",
+        "FinishedEarlier",
+        "ResumeFirst",
+    ];
+
+    #[allow(clippy::too_many_lines, reason = "one sample per variant and branch")]
+    fn state_samples() -> Vec<StateMsg> {
+        let text = |s: &str| s.to_owned();
+        vec![
+            StateMsg::NeedsRoot,
+            StateMsg::Held {
+                pid: text("pid 812"),
+            },
+            StateMsg::NeverStarted {
+                home: text("/tmp/t/home"),
+            },
+            StateMsg::Locked {
+                home: text("/tmp/t/home"),
+                created: false,
+            },
+            StateMsg::Locked {
+                home: text("/tmp/t/home"),
+                created: true,
+            },
+            StateMsg::OutputExists {
+                path: text("/backup/a.tar"),
+            },
+            StateMsg::OutputInVolume {
+                path: text("/tmp/t/home/a.tar"),
+            },
+            StateMsg::StdoutJson,
+            StateMsg::StdoutTerminal,
+            StateMsg::ArchiveMissing {
+                path: text("/backup/a.tar"),
+            },
+            StateMsg::Exported {
+                generations: 17,
+                current: Some(17),
+                audit: Some(48_240),
+                sessions: false,
+                workspace: false,
+            },
+            StateMsg::Exported {
+                generations: 2,
+                current: None,
+                audit: None,
+                sessions: true,
+                workspace: true,
+            },
+            StateMsg::LeftOut { workspace: false },
+            StateMsg::LeftOut { workspace: true },
+            StateMsg::Excluded {
+                counts: vec![
+                    (text("lisa_secret_store"), 12),
+                    (text("lisa_sessions"), 2),
+                    (text("scratch"), 1),
+                    (text("link"), 3),
+                ],
+            },
+            StateMsg::Written {
+                path: text("/backup/a.tar"),
+                bytes: 88_213_504,
+                sha256: text("4be19c"),
+            },
+            StateMsg::WrittenStdout {
+                bytes: 1024,
+                sha256: text("4be19c"),
+            },
+            StateMsg::Posture {
+                posture: Some(text("disposable")),
+            },
+            StateMsg::Posture { posture: None },
+            StateMsg::WorkspaceNotice,
+            StateMsg::Unaudited {
+                error: text("disk full"),
+            },
+            StateMsg::AuditRefused {
+                error: text("disk full"),
+            },
+            StateMsg::Refused {
+                error: text("lisa/x is a Symlink"),
+            },
+            StateMsg::Verify {
+                error: text("the tree digest is 1; EXPORT.json says 2"),
+            },
+            StateMsg::Version {
+                error: text("export format 2 (this release reads 1)"),
+            },
+            StateMsg::Target {
+                error: text("the target volume has usage records"),
+            },
+            StateMsg::Pending {
+                error: text("a volume migration is in progress"),
+            },
+            StateMsg::Io {
+                error: text("No space left on device"),
+            },
+            StateMsg::Resumed {
+                what: StateResumed::RolledBack,
+                staging: text(".import-5e0c"),
+            },
+            StateMsg::Resumed {
+                what: StateResumed::Finished,
+                staging: text(".import-5e0c"),
+            },
+            StateMsg::Resumed {
+                what: StateResumed::Cleaned,
+                staging: text(".import-5e0c.done"),
+            },
+            StateMsg::Verified {
+                export_id: text("5e0c"),
+                created_at: text("2026-12-03T16:00:00Z"),
+                version: text("0.2.0"),
+                generations: 17,
+                current: Some(17),
+                audit: Some(48_240),
+            },
+            StateMsg::Replaces {
+                never_started: false,
+            },
+            StateMsg::Replaces {
+                never_started: true,
+            },
+            StateMsg::Prompt,
+            StateMsg::NeedsYes,
+            StateMsg::NeedsYesStdin,
+            StateMsg::Cancelled,
+            StateMsg::Imported { current: Some(17) },
+            StateMsg::AuditArchive {
+                path: text("kernel/audit/imported/5e0c"),
+            },
+            StateMsg::ReenterKeys {
+                names: text("anthropic_api_key, openrouter_api_key"),
+            },
+            StateMsg::NewSigningKey,
+            StateMsg::LisaInUse {
+                classes: vec![
+                    (text("devices"), 1),
+                    (text("warden_store"), 4),
+                    (text("warden_rules"), 1),
+                    (text("memory"), 12),
+                    (text("settings"), 1),
+                    (text("plugins"), 2),
+                ],
+            },
+            StateMsg::UnknownGroup {
+                group: text("andromeda-ws"),
+            },
+            StateMsg::NothingToResume,
+            StateMsg::FinishedEarlier {
+                staging: text(".import-5e0c"),
+            },
+            StateMsg::ResumeFirst {
+                staging: text("/tmp/t/home/.import-5e0c"),
+            },
+        ]
+    }
+
+    #[test]
+    fn every_state_variant_has_a_sample() {
+        let sampled: BTreeSet<&str> = state_samples().iter().map(state_variant).collect();
+        assert_eq!(sampled, name_set(STATE_NAMES));
+    }
+
+    #[allow(clippy::too_many_lines)] // One literal per sample.
+    fn change_samples() -> Vec<ChangeMsg> {
+        vec![
+            ChangeMsg::ListColumns,
+            ChangeMsg::NoChanges,
+            ChangeMsg::Head {
+                id: "5d21aa07-0000-4000-8000-000000000000".into(),
+                state: "awaiting_approval".into(),
+                title: Some("新增 repo_digest 工具".into()),
+            },
+            ChangeMsg::Head {
+                id: "5d21aa07".into(),
+                state: "applied".into(),
+                title: None,
+            },
+            ChangeMsg::Facts {
+                base: Some(17),
+                proposer: Some("harness".into()),
+                tainted: Some(true),
+                session: Some("ses_01J".into()),
+            },
+            ChangeMsg::Facts {
+                base: None,
+                proposer: None,
+                tainted: Some(false),
+                session: None,
+            },
+            ChangeMsg::Facts {
+                base: Some(17),
+                proposer: Some("operator".into()),
+                tainted: None,
+                session: None,
+            },
+            ChangeMsg::Rationale {
+                text: "用户要求能快速了解陌生仓库".into(),
+            },
+            ChangeMsg::Classification {
+                ring: "ring2".into(),
+                direction: "neutral".into(),
+                kinds: Some("tool".into()),
+                executable: Some(true),
+                egress: Some("api.github.com".into()),
+                secrets: Some("github_token".into()),
+                packages: Some("apt:ripgrep".into()),
+            },
+            ChangeMsg::Classification {
+                ring: "ring1".into(),
+                direction: "loosen".into(),
+                kinds: Some("policy_rule".into()),
+                executable: Some(false),
+                egress: Some(String::new()),
+                secrets: Some(String::new()),
+                packages: Some(String::new()),
+            },
+            ChangeMsg::Classification {
+                ring: "ring1".into(),
+                direction: "tighten".into(),
+                kinds: None,
+                executable: None,
+                egress: None,
+                secrets: None,
+                packages: None,
+            },
+            ChangeMsg::Classification {
+                ring: "?".into(),
+                direction: "sideways".into(),
+                kinds: Some("policy_rule".into()),
+                executable: Some(false),
+                egress: Some(String::new()),
+                secrets: Some(String::new()),
+                packages: Some(String::new()),
+            },
+            ChangeMsg::NoClassification,
+            ChangeMsg::Finding {
+                severity: "warning".into(),
+                code: "secret_missing".into(),
+                path: Some("tools/x/tool.toml".into()),
+                message: Some("the secret github_token is not stored yet".into()),
+            },
+            ChangeMsg::Finding {
+                severity: "error".into(),
+                code: "invalid_change".into(),
+                path: None,
+                message: None,
+            },
+            ChangeMsg::Decision {
+                effect: "ask".into(),
+                reasons: "executable_content: the change has executable content".into(),
+            },
+            ChangeMsg::Decision {
+                effect: "allow".into(),
+                reasons: String::new(),
+            },
+            ChangeMsg::Operation {
+                op: "put".into(),
+                domain: "andromeda".into(),
+                path: "tools/repo_digest/repo-digest".into(),
+                mode: Some("0755".into()),
+            },
+            ChangeMsg::Operation {
+                op: "delete".into(),
+                domain: "lisa".into(),
+                path: "skills/old/SKILL.md".into(),
+                mode: None,
+            },
+            ChangeMsg::Digest {
+                digest: "0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e".into(),
+            },
+            ChangeMsg::Outcome {
+                generation: Some(18),
+                failure: None,
+            },
+            ChangeMsg::Outcome {
+                generation: None,
+                failure: Some("verify_failed: lisa.health".into()),
+            },
+            ChangeMsg::Outcome {
+                generation: None,
+                failure: None,
+            },
+            ChangeMsg::Effects {
+                restarts: Some("lisa".into()),
+                egress: Some("api.github.com".into()),
+                secrets: Some("github_token".into()),
+                install: Some("ripgrep".into()),
+                remove: Some(String::new()),
+            },
+            ChangeMsg::Effects {
+                restarts: Some(String::new()),
+                egress: Some(String::new()),
+                secrets: Some(String::new()),
+                install: Some(String::new()),
+                remove: Some(String::new()),
+            },
+            ChangeMsg::Effects {
+                restarts: None,
+                egress: None,
+                secrets: None,
+                install: None,
+                remove: None,
+            },
+            ChangeMsg::Confirmation {
+                needed: Some(true),
+                why: "executable_content: the change has executable content".into(),
+            },
+            ChangeMsg::Confirmation {
+                needed: Some(false),
+                why: String::new(),
+            },
+            ChangeMsg::Confirmation {
+                needed: None,
+                why: String::new(),
+            },
+            ChangeMsg::ApplyTitle,
+            ChangeMsg::ApplyNeedsYes,
+            ChangeMsg::ProposePlan {
+                generation: 17,
+                count: 3,
+            },
+            ChangeMsg::ProposePlan {
+                generation: 17,
+                count: 1,
+            },
+            ChangeMsg::ProposeNeedsYes,
+            ChangeMsg::BadEntry,
+            ChangeMsg::BadRationale,
+            ChangeMsg::Withdrawn {
+                id: "5d21aa07".into(),
+            },
+            ChangeMsg::Applied {
+                id: "5d21aa07".into(),
+                state: Some("applied".into()),
+                generation: Some(18),
+            },
+            ChangeMsg::Applied {
+                id: "5d21aa07".into(),
+                state: None,
+                generation: None,
+            },
+            ChangeMsg::NoDigest,
+            ChangeMsg::NoCurrent,
+            ChangeMsg::NoDomain,
+            ChangeMsg::NothingChanged,
+            ChangeMsg::TooManyOperations { count: 300 },
+            ChangeMsg::TooLarge { bytes: 9_000_000 },
+            ChangeMsg::FileTooLarge {
+                path: "/tmp/new/andromeda/tools/x/big".into(),
+            },
+            ChangeMsg::NotAFile {
+                path: "/tmp/new/lisa/skills/x/link".into(),
+            },
+            ChangeMsg::BadPath {
+                path: "/tmp/new/andromeda/x".into(),
+            },
+            ChangeMsg::BadTitle,
+            ChangeMsg::Unreadable {
+                path: "/tmp/new/andromeda".into(),
+                error: "Permission denied (os error 13)".into(),
+            },
+        ]
+    }
+
+    #[allow(clippy::too_many_lines)] // One literal per sample.
+    fn gen_samples() -> Vec<GenMsg> {
+        let mut samples = vec![
+            GenMsg::ListColumns,
+            GenMsg::Verified { ok: Some(true) },
+            GenMsg::Verified { ok: Some(false) },
+            GenMsg::Verified { ok: None },
+            GenMsg::Marks {
+                tainted: Some(true),
+                pinned: true,
+                good: true,
+            },
+            GenMsg::Marks {
+                tainted: Some(false),
+                pinned: false,
+                good: false,
+            },
+            GenMsg::Marks {
+                tainted: None,
+                pinned: false,
+                good: true,
+            },
+            GenMsg::NoGenerations,
+            GenMsg::Unreadable { key: "files" },
+            GenMsg::ShowTitle {
+                generation: 17,
+                title: Some("新增 repo_digest 工具".into()),
+            },
+            GenMsg::ShowTitle {
+                generation: 1,
+                title: None,
+            },
+            GenMsg::ShowFacts {
+                parent: Some(16),
+                created: "2026-12-03 15:20 UTC".into(),
+                source: "change 5d21aa07 (harness)".into(),
+                tainted: Some(true),
+                good_since: None,
+            },
+            GenMsg::ShowFacts {
+                parent: None,
+                created: "2026-12-01 09:00 UTC".into(),
+                source: "factory".into(),
+                tainted: Some(false),
+                good_since: Some("2026-12-01 09:05 UTC".into()),
+            },
+            GenMsg::ShowFacts {
+                parent: Some(16),
+                created: "2026-12-03 15:20 UTC".into(),
+                source: "drift".into(),
+                tainted: None,
+                good_since: None,
+            },
+            GenMsg::Classification {
+                ring: "ring2".into(),
+                kinds: "tool".into(),
+                executable: true,
+                egress: "api.github.com".into(),
+            },
+            GenMsg::Classification {
+                ring: "ring2".into(),
+                kinds: String::new(),
+                executable: false,
+                egress: String::new(),
+            },
+            GenMsg::FactoryConflicts {
+                paths: "policy/base.toml".into(),
+            },
+            GenMsg::Check {
+                name: "lisa.health".into(),
+                ok: true,
+                ms: Some(212),
+            },
+            GenMsg::Check {
+                name: "reload.policy".into(),
+                ok: false,
+                ms: None,
+            },
+            GenMsg::EntryColumns,
+            GenMsg::File {
+                domain: "andromeda".into(),
+                path: "tools/repo_digest/tool.toml".into(),
+                op: "put".into(),
+            },
+            GenMsg::DiffCut,
+            GenMsg::Binary {
+                size: Some(20480),
+                sha256: Some("9f2c41d7a0e3".into()),
+            },
+            GenMsg::Binary {
+                size: None,
+                sha256: None,
+            },
+            GenMsg::BinaryDeleted,
+            GenMsg::NoDifference { from: 15, to: 18 },
+            GenMsg::NoCurrent,
+            GenMsg::NoPrevious,
+            GenMsg::NoGood,
+            GenMsg::AlreadyCurrent { generation: 17 },
+            GenMsg::RollbackPlan {
+                from: 17,
+                to: 15,
+                files: 2,
+            },
+            GenMsg::RollbackPlan {
+                from: 17,
+                to: 15,
+                files: 1,
+            },
+            GenMsg::RollbackPlan {
+                from: 17,
+                to: 15,
+                files: 0,
+            },
+            GenMsg::PlanFile {
+                domain: "andromeda".into(),
+                path: "policy/base.toml".into(),
+                op: "delete".into(),
+            },
+            GenMsg::RollbackPackages,
+            GenMsg::RollbackTarget {
+                generation: 15,
+                tainted: Some(true),
+                verified: Some(false),
+            },
+            GenMsg::RollbackTarget {
+                generation: 15,
+                tainted: Some(false),
+                verified: Some(true),
+            },
+            GenMsg::RollbackTarget {
+                generation: 15,
+                tainted: None,
+                verified: None,
+            },
+            GenMsg::RollbackUnassessed { from: 17, to: 15 },
+            GenMsg::CurrentMoved { was: 17, now: 18 },
+            GenMsg::Prompt,
+            GenMsg::RollbackNeedsYes,
+            GenMsg::Cancelled,
+            GenMsg::RolledBack {
+                generation: Some(18),
+                to: 15,
+                verified: Some(true),
+            },
+            GenMsg::RolledBack {
+                generation: None,
+                to: 15,
+                verified: None,
+            },
+            GenMsg::RolledBack {
+                generation: Some(18),
+                to: 15,
+                verified: Some(false),
+            },
+            GenMsg::Pinned { generation: 9 },
+            GenMsg::Unpinned { generation: 9 },
+            GenMsg::MarkGoodTarget {
+                generation: 17,
+                tainted: Some(true),
+            },
+            GenMsg::MarkGoodTarget {
+                generation: 17,
+                tainted: Some(false),
+            },
+            GenMsg::MarkGoodTarget {
+                generation: 17,
+                tainted: None,
+            },
+            GenMsg::MarkGoodNeedsYes,
+            GenMsg::MarkedGood {
+                generation: 17,
+                good: None,
+            },
+            GenMsg::MarkedGood {
+                generation: 12,
+                good: Some(17),
+            },
+        ];
+        samples.extend(
+            [
+                GenSource::Change {
+                    change: "5d21aa07".into(),
+                    proposer: Some("harness".into()),
+                },
+                GenSource::Change {
+                    change: "91c04e2b".into(),
+                    proposer: None,
+                },
+                GenSource::Rollback { to: Some(12) },
+                GenSource::Rollback { to: None },
+                GenSource::Factory,
+                GenSource::Drift,
+                GenSource::FactoryUpdate,
+                GenSource::Other {
+                    kind: Some("imported".into()),
+                },
+                GenSource::Other { kind: None },
+            ]
+            .map(GenMsg::Source),
+        );
         samples
     }
 
@@ -3563,21 +5726,24 @@ mod tests {
             KeysMsg::SetupNeedsApproval {
                 change: "0b6f2c1e".into(),
                 reasons: "adds_egress".into(),
-                withdrawn: true,
+                approval: Some("7d1e".into()),
+                again: false,
                 stored: true,
                 enabling: None,
             },
             KeysMsg::SetupNeedsApproval {
                 change: "0b6f2c1e".into(),
                 reasons: "adds_egress".into(),
-                withdrawn: false,
+                approval: None,
+                again: true,
                 stored: true,
                 enabling: None,
             },
             KeysMsg::SetupNeedsApproval {
                 change: "0b6f2c1e".into(),
                 reasons: "ring1_loosen".into(),
-                withdrawn: true,
+                approval: Some("7d1e".into()),
+                again: false,
                 stored: false,
                 enabling: Some("local".into()),
             },
@@ -3786,6 +5952,7 @@ mod tests {
     }
 
     /// The doctor variant's name, for the coverage test.
+    #[allow(clippy::too_many_lines, reason = "one arm per catalog variant")]
     fn doctor_variant(message: &DoctorMsg) -> &'static str {
         match message {
             DoctorMsg::ProbeUnreachable { .. } => "ProbeUnreachable",
@@ -3841,11 +6008,23 @@ mod tests {
             DoctorMsg::ServicesNotReady { .. } => "ServicesNotReady",
             DoctorMsg::ServicesFailed { .. } => "ServicesFailed",
             DoctorMsg::SafeMode { .. } => "SafeMode",
+            DoctorMsg::SafeModeNeedsPerson { .. } => "SafeModeNeedsPerson",
             DoctorMsg::ProvidersOk { .. } => "ProvidersOk",
             DoctorMsg::ProvidersFailed { .. } => "ProvidersFailed",
             DoctorMsg::ProvidersNotProbed { .. } => "ProvidersNotProbed",
             DoctorMsg::ProvidersNoKey => "ProvidersNoKey",
             DoctorMsg::Generation { .. } => "Generation",
+            DoctorMsg::McpServersNone => "McpServersNone",
+            DoctorMsg::McpServersUnsandboxed { .. } => "McpServersUnsandboxed",
+            DoctorMsg::McpServersUnreported { .. } => "McpServersUnreported",
+            DoctorMsg::FactoryPinned { .. } => "FactoryPinned",
+            DoctorMsg::FactoryCounted { .. } => "FactoryCounted",
+            DoctorMsg::FactoryOverlayDropped { .. } => "FactoryOverlayDropped",
+            DoctorMsg::FactoryKept { .. } => "FactoryKept",
+            DoctorMsg::FactoryNoUpdate => "FactoryNoUpdate",
+            DoctorMsg::FactoryPruned => "FactoryPruned",
+            DoctorMsg::FactoryNotRecent { .. } => "FactoryNotRecent",
+            DoctorMsg::FactoryNotRecorded => "FactoryNotRecorded",
             DoctorMsg::Approvals { .. } => "Approvals",
             DoctorMsg::NotStopped => "NotStopped",
             DoctorMsg::Stopped { .. } => "Stopped",
@@ -3871,6 +6050,14 @@ mod tests {
             DoctorMsg::OfflineVolume { .. } => "OfflineVolume",
             DoctorMsg::OfflineStartupFailure { .. } => "OfflineStartupFailure",
             DoctorMsg::OfflineCheck { .. } => "OfflineCheck",
+            DoctorMsg::FootprintSampling { .. } => "FootprintSampling",
+            DoctorMsg::FootprintHeader { .. } => "FootprintHeader",
+            DoctorMsg::FootprintColumns => "FootprintColumns",
+            DoctorMsg::FootprintItemName { .. } => "FootprintItemName",
+            DoctorMsg::FootprintNoteText { .. } => "FootprintNoteText",
+            DoctorMsg::FootprintOver { .. } => "FootprintOver",
+            DoctorMsg::FootprintBudgets { .. } => "FootprintBudgets",
+            DoctorMsg::FootprintSkipped { .. } => "FootprintSkipped",
         }
     }
 
@@ -3898,6 +6085,22 @@ mod tests {
         "DegradedMissing",
         "Disk",
         "Egress",
+        "FactoryCounted",
+        "FactoryKept",
+        "FactoryNoUpdate",
+        "FactoryNotRecent",
+        "FactoryNotRecorded",
+        "FactoryOverlayDropped",
+        "FactoryPinned",
+        "FactoryPruned",
+        "FootprintBudgets",
+        "FootprintColumns",
+        "FootprintHeader",
+        "FootprintItemName",
+        "FootprintNoteText",
+        "FootprintOver",
+        "FootprintSampling",
+        "FootprintSkipped",
         "Generation",
         "HarnessSandboxed",
         "HarnessUnknown",
@@ -3909,6 +6112,9 @@ mod tests {
         "LimitsNotDelegated",
         "LisaWebNotReported",
         "LisaWebReachable",
+        "McpServersNone",
+        "McpServersUnreported",
+        "McpServersUnsandboxed",
         "NoNewPrivsClear",
         "NoNewPrivsSet",
         "NoNewPrivsUnknown",
@@ -3948,6 +6154,7 @@ mod tests {
         "RequestFailed",
         "Resources",
         "SafeMode",
+        "SafeModeNeedsPerson",
         "Sandbox",
         "SandboxReady",
         "SandboxUnavailable",
@@ -3967,6 +6174,18 @@ mod tests {
     fn doctor_samples() -> Vec<DoctorMsg> {
         let names = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
         vec![
+            DoctorMsg::SafeModeNeedsPerson {
+                service: Some("lisa".into()),
+                from: Some(17),
+                to: Some(15),
+                why: Some("generation 17 was proposed by the operator".into()),
+            },
+            DoctorMsg::SafeModeNeedsPerson {
+                service: None,
+                from: None,
+                to: None,
+                why: None,
+            },
             DoctorMsg::ProbeUnreachable {
                 detail: "cannot connect to /srv/andromeda/andromedad.sock".to_owned(),
             },
@@ -4267,6 +6486,73 @@ mod tests {
                 pending: 2,
                 oldest_seconds: Some(301),
             },
+            DoctorMsg::McpServersNone,
+            DoctorMsg::McpServersUnsandboxed {
+                servers: vec!["github".into(), "notes-db (plugin notes)".into()],
+                unnamed: vec![],
+                unreported: vec![],
+            },
+            DoctorMsg::McpServersUnsandboxed {
+                servers: vec!["github".into()],
+                unnamed: vec!["plugins/broken".into()],
+                unreported: vec!["plugins/old".into()],
+            },
+            DoctorMsg::McpServersUnsandboxed {
+                servers: vec![],
+                unnamed: vec!["mcp.json".into()],
+                unreported: vec![],
+            },
+            DoctorMsg::McpServersUnreported {
+                plugins: vec!["plugins/notes".into(), "plugins/quiet".into()],
+            },
+            DoctorMsg::FactoryPinned {
+                generation: Some(7),
+                count: 34,
+                paths: vec![
+                    "andromeda:models/routes.toml".into(),
+                    "lisa:skills/demo/SKILL.md".into(),
+                ],
+                unlisted: 2,
+                since: None,
+                exact: true,
+            },
+            DoctorMsg::FactoryPinned {
+                generation: Some(7),
+                count: 1,
+                paths: vec!["andromeda:models/routes.toml".into()],
+                unlisted: 0,
+                since: Some(9),
+                exact: false,
+            },
+            DoctorMsg::FactoryCounted {
+                generation: Some(7),
+                count: 3,
+                since: None,
+                exact: true,
+            },
+            DoctorMsg::FactoryCounted {
+                generation: Some(7),
+                count: 3,
+                since: Some(9),
+                exact: false,
+            },
+            DoctorMsg::FactoryOverlayDropped {
+                generation: Some(7),
+                previous: Some(6),
+                reason: Some("harness.toml: unknown key `loop.max`".into()),
+            },
+            DoctorMsg::FactoryOverlayDropped {
+                generation: Some(7),
+                previous: None,
+                reason: None,
+            },
+            DoctorMsg::FactoryKept {
+                generation: Some(7),
+            },
+            DoctorMsg::FactoryNoUpdate,
+            DoctorMsg::FactoryPruned,
+            DoctorMsg::FactoryNotRecent { looked: 5000 },
+            DoctorMsg::FactoryNotRecorded,
             DoctorMsg::NotStopped,
             DoctorMsg::Stopped {
                 since: Some("2026-12-04T10:00:00Z".into()),
@@ -4343,10 +6629,93 @@ mod tests {
                 exit_code: None,
                 output: String::new(),
             },
+            DoctorMsg::FootprintSampling { seconds: 120 },
+            DoctorMsg::FootprintHeader {
+                profile: "cli".into(),
+                form: "container".into(),
+                cpus: 2.0,
+                memory: "6.0 GiB".into(),
+                machine: Some("2.0 GiB".into()),
+                idle: Some(true),
+                window_seconds: 120,
+                calibrated: false,
+            },
+            DoctorMsg::FootprintHeader {
+                profile: "cli".into(),
+                form: "vm".into(),
+                cpus: 1.5,
+                memory: "4.0 GiB".into(),
+                machine: None,
+                idle: Some(false),
+                window_seconds: 0,
+                calibrated: true,
+            },
+            DoctorMsg::FootprintHeader {
+                profile: "cli".into(),
+                form: "container".into(),
+                cpus: 2.0,
+                memory: "6.0 GiB".into(),
+                machine: Some("6.0 GiB".into()),
+                idle: None,
+                window_seconds: 120,
+                calibrated: true,
+            },
+            DoctorMsg::FootprintColumns,
+            DoctorMsg::FootprintOver {
+                item: FootprintItem::Pss("harness".into()),
+                measured: "402.0 MiB".into(),
+                budget: "≤ 350.0 MiB".into(),
+            },
+            DoctorMsg::FootprintBudgets {
+                error: "No such file or directory (os error 2)".into(),
+            },
+            DoctorMsg::FootprintSkipped {
+                item: FootprintItem::Pss("kernel".into()),
+                note: Some(FootprintNote::NeedsRoot),
+            },
+            DoctorMsg::FootprintSkipped {
+                item: FootprintItem::Startup,
+                note: None,
+            },
         ]
+        .into_iter()
+        .chain(
+            [
+                FootprintItem::Pss("kernel".into()),
+                FootprintItem::WorkingSet,
+                FootprintItem::IdleCpu,
+                FootprintItem::AuthorizeP99,
+                FootprintItem::Startup,
+            ]
+            .map(|item| DoctorMsg::FootprintItemName { item }),
+        )
+        .chain(
+            [
+                FootprintNote::NeedsRoot,
+                FootprintNote::VmNotMeasured,
+                FootprintNote::NotIdle,
+                FootprintNote::Settling,
+                FootprintNote::NotReported,
+                FootprintNote::NoBudget,
+                FootprintNote::FewSamples { count: 12 },
+                FootprintNote::Samples { count: 9822 },
+                FootprintNote::Headroom {
+                    bytes: 6_140_461_056,
+                },
+                FootprintNote::ExcludesRuntime,
+                FootprintNote::IdleUnknown,
+                FootprintNote::Restarted,
+                FootprintNote::Unreadable {
+                    error: "/sys/fs/cgroup/memory.peak: No such file or directory".into(),
+                },
+            ]
+            .map(|note| DoctorMsg::FootprintNoteText { note }),
+        )
+        .collect()
     }
 
     /// The rescue variant's name, for the coverage test.
+    #[allow(clippy::too_many_lines, reason = "one arm per catalog variant")]
     fn rescue_variant(message: &RescueMsg) -> &'static str {
         match message {
             RescueMsg::NeedsRoot => "NeedsRoot",
@@ -4375,6 +6744,7 @@ mod tests {
             RescueMsg::Restored { .. } => "Restored",
             RescueMsg::RestoreNext { .. } => "RestoreNext",
             RescueMsg::RestoreOnline => "RestoreOnline",
+            RescueMsg::ResetImportPending { .. } => "ResetImportPending",
             RescueMsg::RestoreFailed { .. } => "RestoreFailed",
             RescueMsg::ResetEmpties { .. } => "ResetEmpties",
             RescueMsg::ResetKeeps { .. } => "ResetKeeps",
@@ -4517,6 +6887,7 @@ mod tests {
         "RestoreNeedsYes",
         "RestoreNext",
         "RestoreOnline",
+        "ResetImportPending",
         "RestorePrompt",
         "Restored",
         "RollbackAlready",
@@ -4641,12 +7012,14 @@ mod tests {
             RescueMsg::RoutesOnlineNeedsApproval {
                 change: text("0b6f2c1e"),
                 reasons: text("adds_egress"),
-                withdrawn: true,
+                approval: Some(text("7d1e")),
+                again: false,
             },
             RescueMsg::RoutesOnlineNeedsApproval {
                 change: text("0b6f2c1e"),
                 reasons: text("adds_egress"),
-                withdrawn: false,
+                approval: None,
+                again: true,
             },
             RescueMsg::RoutesOnlineMoved {
                 view: Some(17),
@@ -4797,6 +7170,9 @@ mod tests {
             },
             RescueMsg::RestoreNext { schema: 1 },
             RescueMsg::RestoreOnline,
+            RescueMsg::ResetImportPending {
+                staging: "/tmp/t/home/.import-5e0c".into(),
+            },
             RescueMsg::RestoreFailed {
                 code: text("restore_refused"),
                 error: text("backup/1/sessions.json does not match its manifest"),
@@ -4933,6 +7309,7 @@ mod tests {
                 Msg::Exec(exec) => format!("Exec::{}", exec_variant(exec)),
                 Msg::Doctor(doctor) => format!("Doctor::{}", doctor_variant(doctor)),
                 Msg::Rescue(rescue) => format!("Rescue::{}", rescue_variant(rescue)),
+                Msg::State(state) => format!("State::{}", state_variant(state)),
                 other => variant(other).to_owned(),
             };
             let _ = writeln!(text, "[{label}] {}", message.render(lang));
@@ -5000,6 +7377,18 @@ mod tests {
                 message,
                 Msg::VersionDaemon { .. }
                     | Msg::WhoamiLine { listener: None, .. }
+                    | Msg::Gen(
+                        GenMsg::Marks {
+                            tainted: Some(false),
+                            pinned: false,
+                            good: false,
+                        } | GenMsg::Check { ms: None, .. }
+                            | GenMsg::File { .. }
+                            | GenMsg::PlanFile { .. }
+                            | GenMsg::Source(GenSource::Other { .. })
+                    )
+                    | Msg::Change(ChangeMsg::Operation { .. } | ChangeMsg::Digest { .. })
+                    | Msg::Session(SessionMsg::Call { .. })
                     // andromedad's own wording of a key, under a translated title.
                     | Msg::Approvals(ApprovalsMsg::ConfirmsForSessionKey { .. })
                     // A file's operation, path and mode, above its diff;
@@ -5211,7 +7600,7 @@ mod tests {
 
     /// Commands the catalog names that are not built yet, with the work item
     /// that adds each. A command leaves this list in the PR that builds it.
-    const PLANNED: [(&str, &str); 2] = [("change", "T10-13"), ("usage", "T10-11")];
+    const PLANNED: [(&str, &str); 0] = [];
 
     /// #179 review: every `andromeda <command>` a message tells the user to
     /// run (always in backticks) exists in the CLI, or is listed in

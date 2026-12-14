@@ -333,6 +333,29 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
 
 协议与工具见 [T09](./T09-mcp-server.md)。工具名在 LISA 里是 `mcp__andromeda__<tool>`（F7）。
 
+**v0.2.0 里的第三方 MCP 服务器**（T11-15 推迟到 v0.2.x，协调方 2026-12-13）。`andromeda mcp wrap` 不在 v0.2.0 里，所以：
+- **直说**：在 v0.2.0 里，为 LISA 配置的第三方 MCP 服务器（`mcp.json` 与插件的 `.mcp.json` 里除出厂 `andromeda` 之外的服务器）**不在执行器的沙箱中**。
+  - **本地（stdio）服务器**由 LISA 直接派生（`src/mcp/client.ts:63-66`），**不经任何沙箱**（LISA 的 bwrap 只包 `bash`；垫片与执行器都不经过），以 `lisa` 账户、在 LISA 进程的工作目录里运行：
+    - **环境**是 LISA 的 `childEnv()` 加服务器配置里的 `env`（F7、F12），§4.8.4 的清除对它不适用。所以它拿到**网关令牌**（`ANTHROPIC_API_KEY`、`OPENAI_API_KEY`，连同指向网关 `127.0.0.1:7780` 的 base URL：能以 LISA 的令牌花模型预算）、
+      **`LISA_WEB_TOKEN`**（LISA Web 服务的机主级访问）与 `ANDROMEDA_SOCKET`；
+    - **网络**与 LISA 相同（同一个网络命名空间）：能连网关 `127.0.0.1:7780`；能连 LISA 的 Web 服务 `127.0.0.1:5757`，M1 里回环即机主（F15），它又有令牌，所以能批准 Warden 的询问、驱动对话（§4.11）；
+      能以 `lisa` 的身份连 andromedad 的 socket（与 gate、垫片同一身份）；对外的出网受 T06 对 `lisa` 的出网控制；
+    - **文件**：`lisa` 能读写的它都能读写（`LISA_HOME` 里 LISA 的自有状态、`/workspace`）。
+  - **远程（HTTP）服务器**由 LISA 的进程连接，出网经 T05 的代理按出网规则（V9 把它们的主机计入 `adds_egress`）。
+  - 每次工具调用都在 gate 上按 `ExternalCall{mcp.<server>, <类别>}` 判定（§4.6），但服务器进程本身做什么内核看不见。它们的结果照常给会话打上污点（`third_party_mcp`，§4.10）。
+    §4.12 的 V5 规则“stdio 服务器必须经 `mcp wrap`”随 T11-15 推迟，**没有实现**。
+- **新增服务器总要有人**（已经成立，有测试钉住）：LISA 自己的工具能走的每条路都不放行。
+  - `mcp` 工具的 `add`/`remove`、文件工具写 `mcp.json`、补丁新增插件的 `.mcp.json`：gate 都是 ask（`grant_required`：出厂模板没有任何信封给 `LISA_HOME` 写权限）。
+    Warden 也是 ask：Web 对话里 `chatApprovalReason`（`mcp` 是宿主工具；`LISA_HOME` 下的写是“LISA 的私有状态”），其余表面按默认矩阵（工作区外、没有沙箱的写）。
+    用例见 `tests/policy-mapping.toml` 的 `mcp_tool_adding_a_server_asks`、`write_to_lisas_mcp_json_asks`、`patch_adding_a_plugin_mcp_json_asks`；
+    `andromeda-policy` 的 `writes_to_lisas_mcp_configuration_always_need_a_person` 对两份配置的写、删、移入、建插件目录，以及以 `LISA_HOME` 为写根的程序，在出厂模板签发的每种来源、姿态、模式与污点下断言都不是 allow。
+  - 磁盘上 `lisa` 也写不了：`mcp.json` 是 `andromeda:lisa` 0640，所在目录带 sticky，`lisa` 不能删除、改名或替换它；`plugins/` 是 `andromeda:andromeda` 0755（§4.12，`the_harness_account_cannot_touch_kernel_entries`）。
+  - 真正新增服务器只能走变更管线：`mcp.json` 与插件都是可执行内容（T08 §4.2），harness 提出的这类变更恒为 ask（T02 §4.10 第 7 行，`executable_content`）；只有 operator 自己提出的才直接放行。
+    T08 的 `validate.rs` 断言 `mcp.json` 与 `plugins/<名>/.mcp.json` 都按路径算可执行。
+- **doctor 列出它们**：`GET /v2/harness` 的 `mcp.json` 条目与带 `.mcp.json` 的插件条目多一个 `mcp_servers`（只有服务器名，不含命令、参数、环境或 URL，T08 的 `harness_view`）；
+  `andromeda doctor` 的 `mcp_servers` 一项列出这些名字，并说明本版本里它们不在沙箱中、带着 LISA 的权限、网络与环境（网关令牌与 `LISA_WEB_TOKEN` 在内）（有则 `warn`，没有则 `pass`，说不清则 `skip`，T10 §4.6.2）。
+  andromedad 自 #418 起路由 `GET /v2/harness`（T08-4），所以这一项在容器里就会给出结果（出厂时没有第三方服务器，为 `pass`）。
+
 #### 4.4.5 系统技能
 
 放在 `$LISA_HOME/skills/andromeda-<名>/SKILL.md`（F6），Ring 0。正文用英文写给模型，对用户的措辞跟随用户语言。
@@ -355,7 +378,7 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
     - F04 §3.6 的通知要求：给出短 id、去哪里批准，并说明回复不等于批准；
     - F03 §3.1 第 4、5 步：告诉用户待确认事项的编号；变为 `approved` 后用同一摘要调用 apply；`superseded` 时重新 describe、重新 propose；报告验证是否通过；
     - 清单模板：`tool.toml`、服务、日程、`packages.toml`。日程模板按 T04 §4.7 写（`prompt` 放在 `[action]` 下），T04-9 的解析器落地时要核对；
-    - `mcp.json` 的 stdio 服务器必须以 `/usr/bin/andromeda mcp wrap --` 开头；技能里的 `tool.js`、`approved.json` 被拒绝（F20）；
+    - 新增 MCP 服务器（`mcp.json` 或插件的 `.mcp.json`）总要用户批准，并向用户说明本版本里第三方服务器不在沙箱中，本地服务器作为 LISA 的子进程、带着 LISA 的权限、网络与环境运行（`mcp wrap` 随 T11-15 推迟到 v0.2.x，§4.4.4 末尾）；技能里的 `tool.js`、`approved.json` 被拒绝（F20）；
     - 软件包：在策略白名单内的不需要确认；npm、pip、cargo 的表；apt 可能到下次启动才应用；
     - 模型名照服务商的写法，不写网关生成的 `@<provider>/<model>`，也不借 LISA 的名字前缀选服务商；
     - 救援命令写作 `sudo andromeda rescue`。
@@ -516,7 +539,7 @@ Warden 类别取自 `src/warden/classify.ts:68-1223`。
 | `run_checks`、`redeploy`、`dispatch_agent`、`run_on_plan`、`compare_agents`、`signal_agent` | `Execute{…}`（`redeploy` 另加 `SystemChange{key:"lisa.restart"}`） | exec | — | ✔ | M1 拒绝（F11） |
 | `scheduled_dispatch` | `list` → `Reason`；其余 → `Execute{program: 编码 CLI}` | read / exec | — | ✔ | `add`、`remove` M1 拒绝 |
 | `dispatch_status`、`inspect_agent`、`agent_recap` | `Reason` | read | `unknown` | — | |
-| `mcp`（LISA 的 MCP 配置工具） | `list` → `Inspect{$LISA_HOME/mcp.json}`；其余 → `WriteFile{$LISA_HOME/mcp.json}` | read / write | — | ✔ | 写入由 T02 受保护路径规则拒绝，提示改用 `andromeda_change_propose` |
+| `mcp`（LISA 的 MCP 配置工具） | `list` → `Inspect{$LISA_HOME/mcp.json}`；其余 → `WriteFile{$LISA_HOME/mcp.json}` | read / write | — | ✔ | 写入为 ask（`grant_required`，没有信封给 `LISA_HOME` 写权限）；磁盘上 `lisa` 也写不了 `mcp.json`（§4.12），新增服务器走变更管线（§4.4.4 末尾） |
 | `memory`、`skill_manage` | 读动作 → `Reason`；其余 → `Reason` | read / self | — | — | 写 LISA_HOME，由 DAC 与 §4.12 约束 |
 | `soul_patch`、`soul_journal`、`soul_feel`、`soul_object`、`desire_progress_log`、`desire_revise`、`desire_close`、`set_mood`、`room_decorate`、`kb_add`、`kb_write`、`task_cancel`、`speak` | `Reason` | self | — | — | |
 | `memory_search`、`soul_read`、`soul_history`、`soul_diff`、`kb_search`、`kb_read`、`kb_list`、`kb_links`、`task_list`、`list_agents`、`advise_now`、`provenance` | `Reason` | read | — | — | 无路径的读类工具 |
@@ -649,7 +672,7 @@ LISA 不再执行该工具，复用 `src/agent.ts:588-594` 已有的 `cachedResu
 | 钩子失败即拒绝 | SIGTERM、panic、不可达：是；SIGKILL/OOM：否 | 是 |
 | 导入的 `danger-full-access` 旧会话 | 钩子表面拒绝 `bash`；无钩子表面不能拦截，只剩 Warden 的默认询问；`rules.json` 里放宽 `bash` 的规则不看 `sandboxed`，会连这道询问也去掉（§4.10） | L1 edition 下不可用 |
 | 任务引擎里的 `bash` | 拒绝（cwd 在 LISA_HOME） | L9 提供宿主指定的任务工作根 |
-| 子进程拿不到模型凭据与 `LISA_WEB_TOKEN` | 是，见 §4.8.4；例外是未垫片的原生 spawn 程序（镜像里不安装） | 是（L2 改 `childEnv()`） |
+| 子进程拿不到模型凭据与 `LISA_WEB_TOKEN` | 是，见 §4.8.4；例外是未垫片的原生 spawn 程序（镜像里不安装），以及第三方 stdio MCP 服务器（v0.2.0 里由 LISA 直接派生、两者都继承，§4.4.4 末尾） | 是（L2 改 `childEnv()`） |
 
 **接受的残余风险：`serve --web` 的共用身份**（用户授权的设计决定，2026-12-06；[dev README §8](./README.md#8-已知残余风险)）。
 `serve --web` 是一个进程里的多个 Web 会话加上它们的子代理与任务引擎，`LISA_SESSION_ID` 是进程级的“当前 Web 会话”指针（F14），钩子载荷里没有按调用区分的身份。
@@ -678,7 +701,7 @@ LISA 的 `childEnv()` 把 API key、base URL 与 `LISA_WEB_TOKEN` 传给每个�
 | `bash`（有界会话）→ `bwrap` 垫片 → `/v2/exec` | 执行器以 `EnvPolicy::Minimal` 重建（T06），LISA 的环境不传入 |
 | `grep` → `bwrap` 垫片直通；程序垫片直通（`git` 在 `$LISA_HOME/soul`、`$LISA_HOME/kb`；`git`/`gh` 的 `--version`） | 垫片先删除清单 `S` 中的变量再 `exec` |
 | 程序垫片转执行器（`git`、`gh`、`npm` 等在工作区） | 同第一行 |
-| 第三方 stdio MCP 服务器（M2 起必须 `andromeda mcp wrap`） | 同第一行 |
+| 第三方 stdio MCP 服务器 | v0.2.0 里**不能清除**：LISA 直接派生，环境 = `childEnv()` ⊕ `env`，网关令牌与 `LISA_WEB_TOKEN` 都到达（§4.4.4 末尾）；经 `andromeda mcp wrap` 改为同第一行随 T11-15 推迟到 v0.2.x |
 | `danger-full-access` 旧会话的 `bash`、未垫片的原生 spawn | 不能清除：前者在钩子面被拒（§4.5.2 步骤 4a），后者的目标程序（`claude`、`codex`、`xdg-open` 等）镜像不安装 |
 | 钩子与本插件的 MCP 服务器（`andromeda` 自身） | 保留：gate 用令牌原文做结果改写（§4.5.2）；`andromeda` 不把它们传给任何子进程 |
 
@@ -806,7 +829,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 
 - “常在”的占位文件保证路径由 `andromeda` 持有，`lisa` 不能在扫描间隔内抢先创建；删除语义用占位内容表达，不删文件。
 - `skills/` 带 sticky：`lisa` 能新建技能目录（自由类），不能删改能力仓或出厂的目录。LISA 的 `skill_manage delete` 对后者失败，改走变更管线。
-- `mcp.json`、`channels.json` 的校验（T08 V5）另加两条：stdio 服务器的 `command` 必须是 `/usr/bin/andromeda` 且 `args` 以 `["mcp","wrap","--"]` 开头（M2，把第三方服务器放进执行器）；
+- `mcp.json`、`channels.json` 的校验（T08 V5）另加两条：stdio 服务器的 `command` 必须是 `/usr/bin/andromeda` 且 `args` 以 `["mcp","wrap","--"]` 开头（把第三方服务器放进执行器；随 T11-15 推迟到 v0.2.x，**未实现**，见 §4.4.4 末尾）；
   `${VAR}` 展开（`src/channels/config.ts:32-38`）不得引用网关令牌变量、`LISA_WEB_TOKEN` 与 `ANDROMEDA_*`。
 - 不跟踪（LISA 自有状态，不进代际）：`memory/`、`soul/`、`sessions/`、`reflections/`、`kb/`、`tasks/`、`task-workspaces/`、`warden/`、`improvements/`、
   `autonomy/`、`heartbeat-state.json`、`heartbeat.lock`、`active-web-session.txt`、`.cache/`、`.local/` 以及其余一切。
@@ -1002,12 +1025,18 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-12 | 调度器动作命令行、出生检查 | T04-9 | M2 | 1.5 人日 |
 | T11-13 | 六个系统技能 | T09-6 | M2 | 3 人日 |
 | T11-14 | G-E2 一致性测试（LISA 侧） | T02-12 | M2 | 3 人日 |
-| T11-15 | `andromeda mcp wrap` 与 `mcp.json` 校验规则 | T06 stdin 流、T08-6 | M2 | 3 人日 |
+| T11-15 | `andromeda mcp wrap` 与 `mcp.json` 校验规则。**推迟到 v0.2.x**（协调方 2026-12-13），v0.2.0 的替代措施见 §4.4.4 末尾 | T06 stdin 流、T08-6 | v0.2.x | 约 6–7 人日（执行器侧 4–5，CLI 侧 1.5–2）加 T02 的决定 |
 | T11-16 | Improve 桥接（依赖 L5） | L5 | M2 | 2 人日 |
 | T11-17 | 上游 issue L1–L10 撰写与跟进；L1/L2/L9 落地后切到 `full` 档与终态路由；L8 落地后为单会话进程设 `LISA_MODEL_EXTRA_HEADERS`、为 `serve --web` 打开上下文头 | — | M0–M2 | 3 人日 |
 | T11-18 | FreeBSD 与 Android 的启动差异。现状：方案 A 下属 v0.4，不在 v0.2.0 | T15、T16 | M4 | 3 人日 |
 
 合计约 47 人日。
+
+**T11-15 的估算与主要风险**（Track B 估执行器侧，2026-12-13）：执行器侧约 4–5 人日——`ExecRequest` 的 `stdin: "pipe"`（harness 与 operator 可用，助手把输入送进子进程的 stdin 管道并能显式关闭，约 1.5 天）、
+把 `/stdin` 开给 harness 自己的管道模式执行并加关闭调用（约 1 天）、寿命（MCP 服务器活得和 LISA 会话一样久，超出 T02 `[exec].max` 的墙钟：要么一个有自己上限且断开即杀的长寿执行类别，要么受监督的服务形式；需与 Track A/T02 定，约 1 天加决定）、
+新输入路径的对抗性测试与变异检查（约 1 天）；CLI 侧的 `andromeda mcp wrap`（在 LISA 的 stdio 与 `/v2/exec` 的 NDJSON 流、`/stdin` 之间转发，EOF、退出码与测试）约 1.5–2 人日。
+**主要风险在策略而不在管道**：内核只授权一次服务器启动，之后转发流里的每次 MCP 工具调用对内核不透明，没有逐次授权与审计（不同于 T09 的内核侧 MCP）。
+除非 T02 接受“批准覆盖该服务器及其全部工具”，否则 wrap 需要一个懂 MCP 的转发器，或把服务器标为不可信沙箱（没有密钥、网络 `none`）。这个决定比 stdin 管道更左右估算。
 
 ## 10. 完成定义
 
@@ -1037,9 +1066,9 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 4 | T10 §4.6.8 | `gate` 的会话解析改为 `--session` → `ANDROMEDA_SESSION` → 由钩子环境的 `SESSION_ID` 按 `client_ref = lisa:<id>` 映射（`serve --web` 是多会话进程，不能设 `ANDROMEDA_SESSION`）；LISA v0.34.0 的钩子输入在环境变量里，不在 stdin（stdin JSON 要等 L9）；增加 `gate end` |
 | 5 | T06 | `/v2/exec` 请求体至少含 `call`、`argv`、`cwd`、可选 `stdin_b64`；NDJSON 帧至少有 `started`（含 `IsolationAttestation`）、`stdout`、`stderr`、`exit`；客户端断开即终止进程组；M2 支持双向 stdin 流（`mcp wrap`） |
 | 6 | 00 §6 | 新增 `ANDROMEDA_LISA_SURFACE`（`web`/`cli`/`prompt`/`heartbeat`/`channel`）；写明 `ANDROMEDA_SESSION` 只设给单会话 LISA 进程，永不设给 `serve --web` |
-| 7 | 00 §1.3 | `andromeda` 增加内部子命令 `lisa-shim`、`gate translate`、`gate end`、`mcp wrap`，以及 T10 的 `andromeda chat`（以 `lisa` 身份在 PTY 里启动 LISA REPL） |
+| 7 | 00 §1.3 | `andromeda` 增加内部子命令 `lisa-shim`、`gate translate`、`gate end`、`mcp wrap`，以及 T10 的 `andromeda chat`（以 `lisa` 身份在 PTY 里启动 LISA REPL）。其中 `mcp wrap` 随 T11-15 **推迟到 v0.2.x** |
 | 8 | T04 §4.2 | 部署配置增加 `[lisa] hook_profile`；`andromedad --check` 校验 §4.4.2 的 `<W>`、`<T>` 不变量；T04 §4.7 `lisa_prompt` 的来源暂限 `heartbeat` |
-| 9 | T08 §4.2 | LISA 域表增加：`skills/andromeda-*/**` 为 Ring 0；`skills/*/tool.js`、`approved.json` 拒绝；`config.env`、`.home/` 不进代际；占位文件常在；`mcp.json` stdio 必须经 `mcp wrap`；`${VAR}` 不得引用保留变量 |
+| 9 | T08 §4.2 | LISA 域表增加：`skills/andromeda-*/**` 为 Ring 0；`skills/*/tool.js`、`approved.json` 拒绝；`config.env`、`.home/` 不进代际；占位文件常在；`mcp.json` stdio 必须经 `mcp wrap`（随 T11-15 **推迟到 v0.2.x**，v0.2.0 不校验）；`${VAR}` 不得引用保留变量 |
 | 10 | T08 §4.8 | 重载表按本文结论改：`Tool`（经 MCP 暴露）需重启 `lisa`（客户端不处理 `list_changed`，F7）；`Channel` 只重启对应通道服务；`Schedule`（`heartbeat.json`）不重启；`Hook`、`LisaConfig` 重启 `lisa` |
 | 11 | T02 | `builtin.toml` 增加 `[[deny_tool]]`（Ring 0，Ring 1 可追加），出厂含 `lisa_unconfined_spawn`；增加 harness 对 `${lisa_home}` 受保护文件的只拒写规则；§4.13 的 `read` 类可映射到 `Reason`；`policy-mapping.toml` 的 `bash` 用例改为 `input = {command = "cargo test"}`、新增 `context.cwd`、`limits` 中未请求的维度为 null、`network` 为 `allowlist`。**后两项已随 T02-12（#344）做好**：见 [`tests/policy-mapping.toml`](../../../tests/policy-mapping.toml) 与 T02 §4.13 现状（`read` 可映射到 `Reason`、`Execute`、`NetworkRequest`）；`[[deny_tool]]` 与受保护文件的拒写未做 |
 | 12 | T05 §4.7 | A 模式另接受 `X-Lisa-Session`（加 `X-Lisa-Parent-Session`、`X-Lisa-Purpose`），按会话 `client_ref` 解析：多会话的 `serve --web` 不知道 Andromeda 的 `SessionId`，只能发 LISA 自己的对话 ID；`X-Andromeda-Session` 的直接形式留给单会话进程（L8 接口 a） |

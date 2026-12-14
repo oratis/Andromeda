@@ -31,9 +31,72 @@ struct Server {
 /// A daemon that answers `routes` (path → status and body) and 404 for
 /// everything else, as andromedad does for what it does not serve.
 fn serve(routes: Vec<(&'static str, StatusCode, Value)>) -> Server {
+    serve_router(router(routes))
+}
+
+fn router(routes: Vec<(&'static str, StatusCode, Value)>) -> Router {
     let mut app = Router::new();
     for (path, status, body) in routes {
         app = app.route(path, get(move || async move { v2(status, &body) }));
+    }
+    app
+}
+
+fn serve_router(app: Router) -> Server {
+    let app = app.fallback(|| async {
+        v2(
+            StatusCode::NOT_FOUND,
+            &json!({"error": "not_found", "message": "no such endpoint"}),
+        )
+    });
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("andromedad.sock");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime.block_on(async { tokio::net::UnixListener::bind(&path).unwrap() });
+    runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Server {
+        path,
+        _dir: dir,
+        _runtime: runtime,
+    }
+}
+
+/// [`serve`], with `/v2/audit` answering `audit` in turn (the last one
+/// repeating): a model request that shows up while the window runs.
+/// `factory_update`'s read of the activations gets an empty page and
+/// takes no turn.
+fn serve_with_audit(routes: Vec<(&'static str, StatusCode, Value)>, audit: Vec<Value>) -> Server {
+    let answers = std::sync::Arc::new(std::sync::Mutex::new(audit));
+    let mut app = Router::new().route(
+        "/v2/audit",
+        get(move |query: axum::extract::RawQuery| {
+            let answers = std::sync::Arc::clone(&answers);
+            async move {
+                // factory_update's own read of the activations: none, and
+                // not one of the answers in turn.
+                if query
+                    .0
+                    .as_deref()
+                    .is_some_and(|q| q.contains("kind=generation.activated"))
+                {
+                    let none = json!({"records": [], "next": null,
+                                      "scanned_limit_hit": false, "tail_seq": 3});
+                    return v2(StatusCode::OK, &none);
+                }
+                let mut answers = answers.lock().unwrap();
+                let answer = if answers.len() > 1 {
+                    answers.remove(0)
+                } else {
+                    answers[0].clone()
+                };
+                v2(StatusCode::OK, &answer)
+            }
+        }),
+    );
+    for (path, status, body) in routes {
+        if path != "/v2/audit" {
+            app = app.route(path, get(move || async move { v2(status, &body) }));
+        }
     }
     let app = app.fallback(|| async {
         v2(
@@ -126,8 +189,75 @@ fn complete() -> Vec<(&'static str, StatusCode, Value)> {
             json!({"providers": [{"id": "anthropic", "enabled": true, "secret_present": true,
                 "last_probe": {"ok": true, "http_status": 200}}]}),
         ),
+        ("/v2/harness", StatusCode::OK, harness(&[])),
+        (
+            "/v2/audit",
+            StatusCode::OK,
+            audit_page(
+                vec![activated(
+                    40,
+                    json!({"generation": 3, "previous": 2, "source": "factory_update", "overlay": "kept",
+                       "overlay_dropped": null, "conflicts": 0, "conflict_paths": [],
+                       "conflicts_unlisted": 0}),
+                )],
+                None,
+            ),
+        ),
     ]);
     routes
+}
+
+/// `GET /v2/harness` with the factory plugin, an Andromeda tool, and
+/// `lisa` (extra LISA-domain items).
+fn harness(lisa: &[Value]) -> Value {
+    let mut hooks = vec![
+        json!({"kind": "hook", "name": "andromeda", "domain": "lisa",
+        "path": "plugins/andromeda", "ring": "ring0", "since_generation": 1,
+        "source": "factory", "summary": "the policy gate (Ring 0)"}),
+    ];
+    let mut tools = vec![
+        json!({"kind": "tool", "name": "repo_digest", "domain": "andromeda",
+        "path": "tools/repo_digest", "ring": "ring2", "since_generation": 1,
+        "source": "factory", "summary": "summarise a repository"}),
+    ];
+    for item in lisa {
+        if item["path"] == "mcp.json" {
+            tools.push(item.clone());
+        } else {
+            hooks.push(item.clone());
+        }
+    }
+    json!({"generation": 3, "components": [
+        {"component": "tools", "items": tools},
+        {"component": "hooks", "items": hooks}]})
+}
+
+/// A LISA-domain item of `GET /v2/harness`.
+fn lisa_item(path: &str, servers: Option<&[&str]>, summary: &str) -> Value {
+    let mut item = json!({"kind": if path == "mcp.json" { "lisa_config" } else { "hook" },
+        "name": path.rsplit('/').next().unwrap(), "domain": "lisa", "path": path,
+        "ring": "ring2", "since_generation": 2, "source": "change", "summary": summary});
+    if let Some(servers) = servers {
+        item["mcp_servers"] = json!(servers);
+    }
+    item
+}
+
+/// A `generation.activated` record as `GET /v2/audit` gives the operator.
+fn activated(seq: u64, data: Value) -> Value {
+    let mut record = json!({"seq": seq, "ts": "2026-12-13T10:00:00Z",
+                            "kind": "generation.activated", "principal": "kernel",
+                            "summary": "a generation"});
+    record["data"] = data;
+    record
+}
+
+/// A page of `GET /v2/audit`, newest first; `before` continues it.
+fn audit_page(records: Vec<Value>, before: Option<u64>) -> Value {
+    let mut page = json!({"next": before.map_or(Value::Null, |b| json!({"before_seq": b})),
+                          "scanned_limit_hit": false, "tail_seq": 100});
+    page["records"] = Value::Array(records);
+    page
 }
 
 /// A directory with an `andromeda` file, standing in for `PATH`.
@@ -196,11 +326,13 @@ fn a_healthy_system_passes_and_reports_json() {
             "sandbox",
             "services",
             "providers",
+            "mcp_servers",
             "generation",
             "approvals",
             "stopped",
             "audit",
             "disk",
+            "factory_update",
             "cli_path",
             "approval_provenance",
             "approval_no_new_privs",
@@ -482,6 +614,18 @@ fn every_daemon_string_is_sanitized() {
                 body["providers"] = json!([{"id": evil, "enabled": true, "secret_present": true,
                     "last_probe": {"ok": false}}]);
             }
+            "/v2/harness" => *body = harness(&[lisa_item("mcp.json", Some(&[evil]), "")]),
+            "/v2/audit" => {
+                *body = audit_page(
+                    vec![activated(
+                        9,
+                        json!({"generation": 3, "source": "factory_update", "overlay": "kept",
+                               "overlay_dropped": null, "conflicts": 1,
+                               "conflict_paths": [evil], "conflicts_unlisted": 0}),
+                    )],
+                    None,
+                );
+            }
             _ => {}
         }
     }
@@ -584,6 +728,913 @@ fn probe_refuses_what_it_cannot_show() {
         &["doctor", "--probe", "--strict"],
     );
     assert_eq!(output.status.code(), Some(2));
+}
+
+/// Budgets as T17 writes them, with a 2-second window so the test is quick.
+const BUDGETS: &str = r#"
+schema = 1
+calibrated = false
+
+[limits]
+cpus = 2
+memory_bytes = 6442450944
+
+[idle.cli]
+settle_seconds = 60
+window_seconds = 2
+interval_seconds = 1
+cpu_percent_of_one_core = 1.0
+working_set_bytes = 629145600
+groups = [
+  { name = "kernel", pss_bytes = 52428800 },
+  { name = "tool", pss_bytes = 0 },
+]
+
+[startup]
+container_cli_seconds = 5
+
+[latency]
+authorize_p99_ms = 5
+"#;
+
+/// A healthy, idle andromedad for `--footprint`: up for long enough, no
+/// tool process, no recent model request, and the services' numbers.
+fn measurable(working_set: u64, tools: u64) -> Vec<(&'static str, StatusCode, Value)> {
+    let mut routes = complete();
+    routes[0].2["uptime_seconds"] = json!(7980);
+    routes[0].2["started_at"] = json!("2026-12-03T13:08:02Z");
+    routes[0].2["image"] = json!({"profile": "cli", "form": "container"});
+    let services = routes
+        .iter_mut()
+        .find(|(path, ..)| *path == "/v2/services")
+        .unwrap();
+    services.2 = json!({
+        "services": [{"name": "lisa", "critical": true, "state": "ready",
+            "started_at": "2026-12-03T13:08:03Z", "ready_at": "2026-12-03T13:08:05.400Z"}],
+        "components": [{"name": "spawner", "state": "ready", "backend": "linux-landlock"}],
+        "groups": [{"group": "kernel", "processes": 1, "memory_bytes": 38_797_312, "cpu_seconds": 21.7},
+                   {"group": "tool", "processes": tools, "memory_bytes": 0, "cpu_seconds": 0.0}],
+        "limits": {"memory_limit_bytes": 6_442_450_944_u64, "cpu_limit_millis": 2000,
+                   "working_set_bytes": working_set},
+        "latency": {"since_start": {"authorize": {"count": 9822, "p99_ms": 3.1}}}});
+    // The idle check's audit, in place of factory_update's (which then
+    // finds no record and skips).
+    routes.retain(|(path, ..)| *path != "/v2/audit");
+    routes.push((
+        "/v2/audit",
+        StatusCode::OK,
+        json!({"records": [], "next": null, "scanned_limit_hit": false, "tail_seq": 3}),
+    ));
+    routes
+}
+
+fn budgets_file(dir: &Path) -> PathBuf {
+    let path = dir.join("budgets.toml");
+    std::fs::write(&path, BUDGETS).unwrap();
+    path
+}
+
+fn items(report: &Value) -> Vec<(String, String, Option<String>)> {
+    report["footprint"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["name"].as_str().unwrap().to_owned(),
+                item["status"].as_str().unwrap().to_owned(),
+                item["note"].as_str().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+/// F06 §3.10 without root: PSS is skipped ("needs root"), never passed;
+/// the working set, CPU, authorization p99 and startup are judged from
+/// andromedad's numbers over the window.
+#[test]
+fn footprint_without_root_judges_what_andromedad_reports() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let server = serve(measurable(288 << 20, 0));
+    let bin = bin();
+    let budgets = budgets_file(bin.path());
+    let budgets = budgets.to_str().unwrap();
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &["--json", "doctor", "--footprint", "--budgets", budgets],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["footprint"]["idle"], true);
+    assert_eq!(report["footprint"]["window_seconds"], 2);
+    assert_eq!(
+        items(&report),
+        [
+            (
+                "kernel_pss".into(),
+                "skip".into(),
+                Some("needs_root".into())
+            ),
+            ("tool_pss".into(), "skip".into(), Some("needs_root".into())),
+            ("working_set".into(), "pass".into(), Some("headroom".into())),
+            ("idle_cpu".into(), "pass".into(), None),
+            (
+                "authorize_p99".into(),
+                "pass".into(),
+                Some("samples".into())
+            ),
+            (
+                "startup".into(),
+                "pass".into(),
+                Some("excludes_runtime".into())
+            ),
+        ]
+    );
+    assert_eq!(report["footprint"]["items"][2]["measured"], 288 << 20);
+    assert_eq!(report["footprint"]["items"][5]["measured"], 3.4);
+    // The whole object, as `--json` gives it.
+    assert_eq!(
+        report["footprint"],
+        json!({"profile": "cli", "form": "container", "machine_memory_bytes": 6_442_450_944_u64,
+            "idle": true, "window_seconds": 2, "calibrated": false, "items": [
+            {"name": "kernel_pss", "measured": null, "budget": 52_428_800, "unit": "bytes",
+             "status": "skip", "note": "needs_root"},
+            {"name": "tool_pss", "measured": null, "budget": 0, "unit": "bytes",
+             "status": "skip", "note": "needs_root"},
+            {"name": "working_set", "measured": 288 << 20, "budget": 629_145_600, "unit": "bytes",
+             "status": "pass", "note": "headroom"},
+            {"name": "idle_cpu", "measured": 0.0, "budget": 1.0, "unit": "percent",
+             "status": "pass", "note": null},
+            {"name": "authorize_p99", "measured": 3.1, "budget": 5.0, "unit": "ms",
+             "status": "pass", "note": "samples"},
+            {"name": "startup", "measured": 3.4, "budget": 5.0, "unit": "seconds",
+             "status": "pass", "note": "excludes_runtime"}]})
+    );
+    // Skipped items are skips in the checks, which `--strict` counts.
+    let listed = checks(&report);
+    assert_eq!(status_of(&listed, "footprint.kernel_pss"), "skip");
+    assert_eq!(status_of(&listed, "footprint.tool_pss"), "skip");
+    assert!(
+        !listed
+            .iter()
+            .any(|(name, status)| name.starts_with("footprint") && status != "skip")
+    );
+
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &["doctor", "--footprint", "--budgets", budgets],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains(
+            "Footprint · profile cli · container · budget limits 2 CPUs / 6.0 GiB · this machine \
+             6.0 GiB · idle ✔ · window 2 s"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("kernel PSS"), "{stdout}");
+    assert!(stdout.contains("- (needs root)"), "{stdout}");
+    assert!(stdout.contains("288.0 MiB"), "{stdout}");
+    assert!(text(&output.stderr).contains("measuring the footprint for 2 s"));
+}
+
+/// Over budget: a failed `footprint.<name>` check, exit 8.
+#[test]
+fn a_footprint_over_budget_fails() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let server = serve(measurable(700 << 20, 0));
+    let bin = bin();
+    let budgets = budgets_file(bin.path());
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &[
+            "--json",
+            "doctor",
+            "--footprint",
+            "--budgets",
+            budgets.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status_of(&checks(&report), "footprint.working_set"), "fail");
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "footprint.working_set")
+        .unwrap();
+    assert_eq!(
+        check["message"],
+        "working set is 700.0 MiB, over its budget (≤ 600.0 MiB)"
+    );
+}
+
+/// Not idle (a tool process): one sample, every item that needs idle
+/// skipped, never failed.
+#[test]
+fn a_busy_machine_is_not_judged() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let server = serve(measurable(900 << 20, 1));
+    let bin = bin();
+    let budgets = budgets_file(bin.path());
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &[
+            "--json",
+            "doctor",
+            "--footprint",
+            "--budgets",
+            budgets.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["footprint"]["idle"], false);
+    assert_eq!(report["footprint"]["window_seconds"], 0);
+    let items = items(&report);
+    assert_eq!(
+        items[2],
+        ("working_set".into(), "skip".into(), Some("not_idle".into()))
+    );
+    assert_eq!(items[3].2.as_deref(), Some("not_idle"));
+    assert_eq!(report["footprint"]["items"][2]["measured"], 900 << 20);
+    assert!(!text(&output.stderr).contains("measuring the footprint"));
+}
+
+/// Budgets that cannot be read: a warning (8 under `--strict`), nothing
+/// measured. `--budgets` needs `--footprint`.
+#[test]
+fn unreadable_budgets_are_a_warning() {
+    let server = serve(measurable(288 << 20, 0));
+    let bin = bin();
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &[
+            "--json",
+            "doctor",
+            "--footprint",
+            "--budgets",
+            "/nonexistent/budgets.toml",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status_of(&checks(&report), "footprint"), "warn");
+    assert_eq!(report["footprint"], Value::Null);
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &[
+            "doctor",
+            "--strict",
+            "--footprint",
+            "--budgets",
+            "/nonexistent/budgets.toml",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(8));
+    let output = doctor(&server.path, bin.path(), &["doctor", "--budgets", "/x"]);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+/// ADR 0007 (#285 review): when idle cannot be told (no audit answer), or
+/// andromedad has just started, nothing that needs idle is judged, and
+/// `--strict` fails on those skips.
+#[test]
+fn unknown_or_settling_idle_is_not_judged() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let bin = bin();
+    let budgets = budgets_file(bin.path());
+    let budgets = budgets.to_str().unwrap();
+    let mut routes = measurable(288 << 20, 0);
+    routes.retain(|(path, ..)| *path != "/v2/audit");
+    let server = serve(routes);
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &["--json", "doctor", "--footprint", "--budgets", budgets],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["footprint"]["idle"], Value::Null);
+    let listed = items(&report);
+    assert_eq!(
+        listed[2],
+        (
+            "working_set".into(),
+            "skip".into(),
+            Some("idle_unknown".into())
+        )
+    );
+    assert_eq!(listed[3].2.as_deref(), Some("idle_unknown"));
+    let strict = doctor(
+        &server.path,
+        bin.path(),
+        &["doctor", "--strict", "--footprint", "--budgets", budgets],
+    );
+    assert_eq!(strict.status.code(), Some(8));
+
+    let mut routes = measurable(288 << 20, 0);
+    routes[0].2["uptime_seconds"] = json!(10);
+    let server = serve(routes);
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &["--json", "doctor", "--footprint", "--budgets", budgets],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(items(&report)[2].2.as_deref(), Some("settling"));
+}
+
+/// The blocking item of the #285 review, each signal: a model request in
+/// the last minute is busy; one that shows up while the window runs is
+/// busy too; no audit and no services, no uptime, or services without a
+/// `tool` group, is unknown. Nothing that needs idle is judged.
+#[test]
+fn every_idle_signal_counts() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let bin = bin();
+    let budgets = budgets_file(bin.path());
+    let budgets = budgets.to_str().unwrap();
+    let request = json!({"records": [{"seq": 9, "kind": "model.request"}], "next": null,
+        "scanned_limit_hit": false, "tail_seq": 9});
+    let none = json!({"records": [], "next": null, "scanned_limit_hit": false, "tail_seq": 3});
+    let run = |server: &Server| -> Value {
+        let output = doctor(
+            &server.path,
+            bin.path(),
+            &["--json", "doctor", "--footprint", "--budgets", budgets],
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let server = serve_with_audit(measurable(288 << 20, 0), vec![request.clone()]);
+    let report = run(&server);
+    assert_eq!(report["footprint"]["idle"], false);
+    assert_eq!(items(&report)[2].2.as_deref(), Some("not_idle"));
+    assert_eq!(report["footprint"]["window_seconds"], 0);
+
+    // Quiet when asked first, a request by the end of the window.
+    let server = serve_with_audit(measurable(288 << 20, 0), vec![none, request]);
+    let report = run(&server);
+    assert_eq!(report["footprint"]["idle"], false, "{report}");
+    assert_eq!(report["footprint"]["window_seconds"], 2);
+    assert_eq!(items(&report)[2].2.as_deref(), Some("not_idle"));
+
+    let mut neither = measurable(288 << 20, 0);
+    neither.retain(|(path, ..)| *path != "/v2/audit" && *path != "/v2/services");
+    let mut no_uptime = measurable(288 << 20, 0);
+    no_uptime[0].2["uptime_seconds"] = Value::Null;
+    let mut no_tool_group = measurable(288 << 20, 0);
+    for (path, _, body) in &mut no_tool_group {
+        if *path == "/v2/services" {
+            body["groups"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|group| group["group"] != "tool");
+        }
+    }
+    for (case, routes) in [
+        ("no audit, no services", neither),
+        ("no uptime", no_uptime),
+        ("no tool group", no_tool_group),
+    ] {
+        let report = run(&serve(routes));
+        assert_eq!(report["footprint"]["idle"], Value::Null, "{case}");
+        assert_eq!(
+            items(&report)[2].2.as_deref(),
+            Some("idle_unknown"),
+            "{case}"
+        );
+    }
+}
+
+/// #285 review: the headroom is the machine's limit less the working
+/// set, and the header names the machine's limit beside the budget's.
+#[test]
+fn the_headroom_is_the_machines() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let mut routes = measurable(288 << 20, 0);
+    for (path, _, body) in &mut routes {
+        if *path == "/v2/services" {
+            body["limits"]["memory_limit_bytes"] = json!(2_u64 << 30);
+        }
+    }
+    let server = serve(routes);
+    let bin = bin();
+    let budgets = budgets_file(bin.path());
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &[
+            "doctor",
+            "--footprint",
+            "--budgets",
+            budgets.to_str().unwrap(),
+        ],
+    );
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.contains("budget limits 2 CPUs / 6.0 GiB · this machine 2.0 GiB"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("1.7 GiB left"), "{stdout}");
+}
+
+/// `--footprint` with an andromedad that fails before health: the report
+/// has `"footprint": null`, not a missing key.
+#[test]
+fn an_unmeasured_footprint_is_null() {
+    let server = serve(vec![(
+        "/v2/health",
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({"error": "internal_error", "message": "x"}),
+    )]);
+    let bin = bin();
+    let budgets = budgets_file(bin.path());
+    let output = doctor(
+        &server.path,
+        bin.path(),
+        &[
+            "--json",
+            "doctor",
+            "--footprint",
+            "--budgets",
+            budgets.to_str().unwrap(),
+        ],
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report.as_object().unwrap().contains_key("footprint"),
+        "{report}"
+    );
+    assert_eq!(report["footprint"], Value::Null);
+}
+
+/// `complete()` with `/v2/audit` answering `status` and `body`.
+fn with_audit(status: StatusCode, body: Value) -> Vec<(&'static str, StatusCode, Value)> {
+    let mut routes = complete();
+    routes.retain(|(path, _, _)| *path != "/v2/audit");
+    routes.push(("/v2/audit", status, body));
+    routes
+}
+
+/// `routes` with health's current generation set to `current`.
+fn with_current(
+    mut routes: Vec<(&'static str, StatusCode, Value)>,
+    current: u64,
+) -> Vec<(&'static str, StatusCode, Value)> {
+    for (path, _, body) in &mut routes {
+        if *path == "/v2/health" {
+            body["generation"]["current"] = json!(current);
+        }
+    }
+    routes
+}
+
+/// `factory_update`'s status and message from `--json doctor`, and its
+/// human line.
+fn factory_check(server: &Server) -> (String, String, String) {
+    let path = bin();
+    let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "factory_update")
+        .unwrap_or_else(|| panic!("{report}"))
+        .clone();
+    let human = text(&doctor(&server.path, path.path(), &["doctor"]).stdout);
+    let line = human
+        .lines()
+        .find(|l| l.contains(" factory_update "))
+        .unwrap_or_else(|| panic!("{human}"))
+        .to_owned();
+    (
+        check["status"].as_str().unwrap().to_owned(),
+        check["message"].as_str().unwrap().to_owned(),
+        line,
+    )
+}
+
+/// Release item 30 (F06 §3.1): the latest image update's record says
+/// which files kept the overlay's content over a newer factory version;
+/// doctor warns and names them. A dropped overlay is said as that, not as
+/// kept files.
+#[test]
+fn factory_update_names_the_files_the_overlay_kept() {
+    let mut paths = vec![json!("andromeda:models/routes.toml")];
+    paths.extend((1..32).map(|n| json!(format!("lisa:skills/s{n:02}/SKILL.md"))));
+    // A change (generation 9) came after the update: said as history.
+    let server = serve(with_current(
+        with_audit(
+            StatusCode::OK,
+            audit_page(
+                vec![
+                    activated(90, json!({"generation": 9, "source": "change"})),
+                    activated(
+                        80,
+                        json!({"generation": 8, "previous": 7, "source": "factory_update",
+                           "overlay_dropped": null, "conflicts": 34, "conflict_paths": paths,
+                           "conflicts_unlisted": 2}),
+                    ),
+                    activated(
+                        40,
+                        json!({"generation": 4, "source": "factory_update",
+                           "overlay_dropped": null, "conflicts": 0, "conflict_paths": [],
+                           "conflicts_unlisted": 0}),
+                    ),
+                ],
+                None,
+            ),
+        ),
+        9,
+    ));
+    let (status, message, line) = factory_check(&server);
+    assert_eq!(status, "warn", "{message}");
+    for part in [
+        "the image update to generation 8 kept the overlay's content in 34 file(s)",
+        "andromeda:models/routes.toml, lisa:skills/s01/SKILL.md",
+        "lisa:skills/s31/SKILL.md and 2 more",
+        "that was then: generation 9 is current now",
+        "rescue reset-routes",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(!message.contains("may count files"), "{message}");
+    assert!(line.starts_with("! factory_update "), "{line}");
+
+    // Still current, and counted without an earlier factory list (#410).
+    let server = serve(with_current(
+        with_audit(
+            StatusCode::OK,
+            audit_page(
+                vec![activated(
+                    80,
+                    json!({"generation": 8, "source": "factory_update", "overlay": "kept",
+                           "overlay_dropped": null, "conflicts": 1,
+                           "conflict_paths": ["andromeda:models/routes.toml"],
+                           "conflicts_unlisted": 0, "conflicts_exact": false}),
+                )],
+                None,
+            ),
+        ),
+        8,
+    ));
+    let (status, message, _) = factory_check(&server);
+    assert_eq!(status, "warn", "{message}");
+    assert!(
+        message.contains("may count files it did not change"),
+        "{message}"
+    );
+    assert!(!message.contains("is current now"), "{message}");
+
+    let server = serve(with_audit(
+        StatusCode::OK,
+        audit_page(
+            vec![activated(
+                80,
+                json!({"generation": 8, "previous": 7, "source": "factory_update",
+                       "overlay": "dropped", "overlay_dropped": "harness.toml: unknown key",
+                       "conflicts": 0, "conflict_paths": [], "conflicts_unlisted": 0}),
+            )],
+            None,
+        ),
+    ));
+    let (status, message, _) = factory_check(&server);
+    assert_eq!(status, "warn", "{message}");
+    assert!(
+        message.contains("dropped the overlay")
+            && message.contains("harness.toml: unknown key")
+            && message.contains("still in generation 7"),
+        "{message}"
+    );
+    assert!(!message.contains("keep the overlay's content"), "{message}");
+}
+
+/// The other outcomes: a record from before release item 30 is skipped;
+/// only the first start, or nothing, passes as no image update; an update
+/// that kept nothing passes; 404 and 403 skip as for any endpoint.
+#[test]
+fn factory_update_without_kept_files() {
+    for (records, status, part) in [
+        (
+            vec![activated(
+                80,
+                json!({"generation": 8, "source": "factory_update", "overlay_dropped": null}),
+            )],
+            "skip",
+            "does not record what an image update kept",
+        ),
+        (
+            vec![
+                activated(20, json!({"generation": 2, "source": "change"})),
+                activated(
+                    1,
+                    json!({"generation": 1, "source": "factory", "overlay": "kept", "overlay_dropped": null,
+                           "conflicts": 0, "conflict_paths": [], "conflicts_unlisted": 0}),
+                ),
+            ],
+            "pass",
+            "no image update recorded",
+        ),
+        // Records run out before the first start: pruned, so unknown.
+        (vec![], "skip", "older records were pruned"),
+        (
+            vec![activated(20, json!({"generation": 2, "source": "change"}))],
+            "skip",
+            "older records were pruned",
+        ),
+        (
+            vec![activated(
+                80,
+                json!({"generation": 8, "source": "factory_update", "overlay": "kept",
+                       "overlay_dropped": null, "conflicts": 0, "conflict_paths": [], "conflicts_unlisted": 0}),
+            )],
+            "pass",
+            "(generation 8) kept no overlay over a file it changed",
+        ),
+    ] {
+        let server = serve(with_audit(StatusCode::OK, audit_page(records, None)));
+        let (got, message, _) = factory_check(&server);
+        assert_eq!(got, status, "{message}");
+        assert!(message.contains(part), "{part}: {message}");
+    }
+
+    for (code, part) in [
+        (StatusCode::NOT_FOUND, "does not report it yet"),
+        (StatusCode::FORBIDDEN, "not shown to the operator principal"),
+    ] {
+        let server = serve(with_audit(code, json!({"error": "x", "message": "x"})));
+        let (got, message, _) = factory_check(&server);
+        assert_eq!(got, "skip", "{message}");
+        assert!(message.contains(part), "{part}: {message}");
+    }
+}
+
+/// A viewer's records carry `source`, `overlay` and the counts, never
+/// the paths or the reason (F06 §3.7, #410): doctor warns with the count,
+/// names no path, and says the operator's doctor does; a dropped overlay
+/// is said as dropped, without its reason.
+#[test]
+fn factory_update_for_a_viewer_is_the_count_only() {
+    let viewer = |update: Value| {
+        let mut routes = with_audit(
+            StatusCode::OK,
+            audit_page(
+                vec![
+                    json!({"seq": 90, "kind": "generation.activated", "summary": null,
+                           "redacted": true, "data": {"generation": 9, "kind": "change"}}),
+                    json!({"seq": 80, "kind": "generation.activated", "summary": null,
+                           "redacted": true, "data": update}),
+                ],
+                None,
+            ),
+        );
+        for (path, _, body) in &mut routes {
+            if *path == "/v2/whoami" {
+                body["principal"] = json!("viewer");
+            }
+        }
+        serve(routes)
+    };
+    let server = viewer(
+        json!({"generation": 8, "source": "factory_update", "overlay": "dropped",
+                               "conflicts": 0, "conflicts_unlisted": 0}),
+    );
+    let (status, message, _) = factory_check(&server);
+    assert_eq!(status, "warn", "{message}");
+    assert!(
+        message.contains(
+            "dropped the overlay, which did not pass the check on the new factory layer;"
+        ),
+        "no reason for a viewer: {message}"
+    );
+    assert!(message.contains("an earlier generation"), "{message}");
+
+    let server = viewer(
+        json!({"generation": 8, "source": "factory_update", "overlay": "kept",
+                               "conflicts": 3, "conflicts_unlisted": 0}),
+    );
+    let (status, message, _) = factory_check(&server);
+    assert_eq!(status, "warn", "{message}");
+    assert!(
+        message.contains("generation 8") && message.contains("3 file(s)"),
+        "{message}"
+    );
+    assert!(
+        message.contains("operator's `andromeda doctor`"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("andromeda:") && !message.contains("lisa:"),
+        "{message}"
+    );
+}
+
+/// The latest image update may be older than a page: doctor follows
+/// `next.before_seq`, newest first, and reads at most 5 pages of 1000.
+#[test]
+fn factory_update_pages_back_for_the_latest_image_update() {
+    use std::sync::{Arc, Mutex};
+    let serve_pages = |found_on: Option<&'static str>| {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&seen);
+        let mut routes = complete();
+        routes.retain(|(path, _, _)| *path != "/v2/audit");
+        let app = router(routes).route(
+            "/v2/audit",
+            get(
+                move |axum::extract::RawQuery(query): axum::extract::RawQuery| {
+                    let log = Arc::clone(&log);
+                    async move {
+                        let query = query.unwrap_or_default();
+                        log.lock().unwrap().push(query.clone());
+                        let body = if found_on.is_some_and(|cursor| query.contains(cursor)) {
+                            audit_page(
+                                vec![activated(
+                                    12,
+                                    json!({"generation": 5, "source": "factory_update", "overlay": "kept",
+                                       "overlay_dropped": null, "conflicts": 1,
+                                       "conflict_paths": ["andromeda:models/routes.toml"],
+                                       "conflicts_unlisted": 0}),
+                                )],
+                                None,
+                            )
+                        } else {
+                            audit_page(
+                                vec![activated(
+                                    600,
+                                    json!({"generation": 60, "source": "change"}),
+                                )],
+                                Some(500),
+                            )
+                        };
+                        v2(StatusCode::OK, &body)
+                    }
+                },
+            ),
+        );
+        (serve_router(app), seen)
+    };
+
+    let (server, seen) = serve_pages(Some("before_seq=500"));
+    let (status, message, _) = factory_check(&server);
+    assert_eq!(status, "warn", "{message}");
+    assert!(message.contains("generation 5"), "{message}");
+    let queries = seen.lock().unwrap().clone();
+    assert_eq!(
+        queries[0], "kind=generation.activated&limit=1000",
+        "{queries:?}"
+    );
+    assert_eq!(
+        queries[1], "kind=generation.activated&limit=1000&before_seq=500",
+        "{queries:?}"
+    );
+
+    let (server, seen) = serve_pages(None);
+    let (status, message, _) = factory_check(&server);
+    assert_eq!(status, "skip", "{message}");
+    assert!(message.contains("latest 5000"), "{message}");
+    // Two runs (JSON and human), five pages each.
+    assert_eq!(seen.lock().unwrap().len(), 10);
+}
+
+/// T11-15 deferred (coordinator, 2026-12-13): doctor names the third-party
+/// MCP servers LISA has, and says they run unsandboxed in this version,
+/// with LISA's credentials. The factory plugin and Andromeda's tools are
+/// not among them; a plugin without a `.mcp.json` (`[]`) adds none; a
+/// configuration whose servers the answer does not name (it does not
+/// parse, or `mcp.json` on an andromedad from before `mcp_servers`) is
+/// said by path; none passes. Unknown is not none (ADR 0007): a plugin the
+/// answer says nothing about, or no `components`, skips; a plugin name is
+/// sanitized.
+#[test]
+fn mcp_servers_are_named_and_said_to_run_unsandboxed() {
+    let run = |items: Vec<Value>| {
+        let mut routes = complete();
+        for (path, _, body) in &mut routes {
+            if *path == "/v2/harness" {
+                *body = harness(&items);
+            }
+        }
+        let server = serve(routes);
+        let path = bin();
+        let output = doctor(&server.path, path.path(), &["--json", "doctor"]);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let check = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "mcp_servers")
+            .unwrap()
+            .clone();
+        (
+            check["status"].as_str().unwrap().to_owned(),
+            check["message"].as_str().unwrap().to_owned(),
+        )
+    };
+
+    let (status, message) = run(vec![]);
+    assert_eq!(
+        (status.as_str(), message.as_str()),
+        ("pass", "no third-party MCP server is configured for LISA")
+    );
+
+    let (status, message) = run(vec![
+        lisa_item("mcp.json", Some(&["github", "zeta"]), ""),
+        lisa_item("plugins/notes", Some(&["notes-db"]), ""),
+        lisa_item("plugins/quiet", Some(&[]), ""),
+        lisa_item("plugins/broken", None, "plugins/broken/.mcp.json: not JSON"),
+    ]);
+    assert_eq!(status, "warn", "{message}");
+    for part in [
+        "3 third-party MCP server(s): github, zeta, notes-db (plugin notes)",
+        "also in plugins/broken (servers not named here)",
+        "not sandboxed by the executor",
+        "LISA's own child with LISA's privileges, network and environment",
+        "the model gateway token and LISA_WEB_TOKEN included",
+        "`andromeda mcp wrap` (v0.2.x)",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(
+        !message.contains("quiet") && !message.contains("andromeda (plugin"),
+        "{message}"
+    );
+
+    // An andromedad from before `mcp_servers`: the configuration is said.
+    let (status, message) = run(vec![lisa_item("mcp.json", None, "")]);
+    assert_eq!(status, "warn", "{message}");
+    assert!(
+        message.starts_with("LISA has third-party MCP configuration in mcp.json"),
+        "{message}"
+    );
+
+    // A plugin the answer says nothing about is not "none".
+    let (status, message) = run(vec![lisa_item("plugins/old", None, "")]);
+    assert_eq!(status, "skip", "{message}");
+    assert!(
+        message.contains("did not say whether plugins/old"),
+        "{message}"
+    );
+    let (status, message) = run(vec![
+        lisa_item("mcp.json", Some(&["github"]), ""),
+        lisa_item("plugins/old", None, ""),
+    ]);
+    assert_eq!(status, "warn", "{message}");
+    assert!(
+        message.contains("did not say about plugins/old"),
+        "{message}"
+    );
+
+    // The plugin's name comes from andromedad: sanitized.
+    let (_, message) = run(vec![lisa_item("plugins/x\u{1b}[2Jy", Some(&["s"]), "")]);
+    assert!(!message.contains('\u{1b}'), "{message}");
+
+    // No `components`: skip, not pass.
+    let mut routes = complete();
+    for (path, _, body) in &mut routes {
+        if *path == "/v2/harness" {
+            *body = json!({"generation": 3});
+        }
+    }
+    let server = serve(routes);
+    let path = bin();
+    let report: Value =
+        serde_json::from_slice(&doctor(&server.path, path.path(), &["--json", "doctor"]).stdout)
+            .unwrap();
+    assert_eq!(status_of(&checks(&report), "mcp_servers"), "skip");
+
+    let mut routes = complete();
+    routes.retain(|(path, _, _)| *path != "/v2/harness");
+    let server = serve(routes);
+    let path = bin();
+    let report: Value =
+        serde_json::from_slice(&doctor(&server.path, path.path(), &["--json", "doctor"]).stdout)
+            .unwrap();
+    assert_eq!(status_of(&checks(&report), "mcp_servers"), "skip");
 }
 
 /// F04 §6.2.2 check 4(a): from a shell with `no_new_privs` (here a thread

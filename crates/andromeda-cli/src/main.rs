@@ -99,6 +99,17 @@ struct Cli {
     command: Command,
 }
 
+/// `andromeda harness …`
+#[derive(Debug, Subcommand)]
+enum HarnessCommand {
+    /// What the current generation gives the harness, by component.
+    Describe {
+        /// Only this component (tools, skills, models, policy, …).
+        #[arg(long, value_name = "NAME")]
+        component: Option<String>,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Show the principal andromedad identifies you as.
@@ -117,6 +128,21 @@ enum Command {
     Keys {
         #[command(subcommand)]
         command: cmd::keys::KeysCommand,
+    },
+    /// The harness's generations: list, compare, roll back, pin, mark good.
+    Gen {
+        #[command(subcommand)]
+        command: cmd::generation::GenCommand,
+    },
+    /// Changes to the harness: list, inspect, propose, preview, apply.
+    Change {
+        #[command(subcommand)]
+        command: cmd::change::ChangeCommand,
+    },
+    /// One session: show it, or close it with its subagents (operator).
+    Session {
+        #[command(subcommand)]
+        command: cmd::session::SessionCommand,
     },
     /// The supervised processes: list them, restart one (operator).
     Services {
@@ -146,6 +172,25 @@ enum Command {
         #[command(subcommand)]
         command: cmd::audit::AuditCommand,
     },
+    /// Model usage and budgets (operator, host and viewer; the harness sees
+    /// its own sessions).
+    Usage {
+        /// Group the rows by provider, model, session or day.
+        #[arg(long, value_enum, default_value = "provider")]
+        by: cmd::usage::By,
+        /// From this time on: RFC 3339, or `15m`, `2h`, `3d` ago [default:
+        /// today 00:00 UTC].
+        #[arg(long, value_name = "TIME", value_parser = cmd::audit::time)]
+        since: Option<String>,
+        /// Only this session.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+    },
+    /// The current harness: its capabilities by component.
+    Harness {
+        #[command(subcommand)]
+        command: HarnessCommand,
+    },
     /// Check andromedad, the posture, services, providers and this machine;
     /// the first stop when something is wrong.
     Doctor(cmd::doctor::DoctorArgs),
@@ -154,6 +199,12 @@ enum Command {
     Rescue {
         #[command(subcommand)]
         command: Option<cmd::rescue::RescueCommand>,
+    },
+    /// Export the state volume to an archive, or import one into an empty
+    /// volume (root, andromedad stopped).
+    State {
+        #[command(subcommand)]
+        command: cmd::state::StateCommand,
     },
     /// Run a command as `agent` through the executor; its output and exit
     /// code pass through.
@@ -644,6 +695,9 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Completions { shell } => cmd::completions::run(&Cli::command(), shell),
         Command::Setup(args) => cmd::setup::run(&context, &args),
         Command::Keys { command } => cmd::keys::run(&context, &command),
+        Command::Gen { command } => cmd::generation::run(&context, &command),
+        Command::Change { command } => cmd::change::run(&context, &command),
+        Command::Session { command } => cmd::session::run(&context, &command),
         Command::Services { command } => cmd::control::services(&context, &command),
         Command::Stop { reason } => cmd::control::stop(&context, reason.as_deref()),
         Command::Approvals { command } => cmd::approvals::run(&context, &command),
@@ -651,8 +705,15 @@ fn run(cli: Cli, output: Output) -> Result<(), CliError> {
         Command::Console => console::run(&context),
         Command::Resume => cmd::control::resume(&context),
         Command::Audit { command } => cmd::audit::run(&context, &command),
+        Command::Usage { by, since, session } => {
+            cmd::usage::usage(&context, by, since.as_deref(), session.as_deref())
+        }
+        Command::Harness {
+            command: HarnessCommand::Describe { component },
+        } => cmd::usage::describe(&context, component.as_deref()),
         Command::Doctor(args) => cmd::doctor::run(&context, &args),
         Command::Rescue { command } => cmd::rescue::run(&context, command.as_ref()),
+        Command::State { command } => cmd::state::run(&context, &command),
         Command::Exec(args) => cmd::exec::exec(&context, &args),
         Command::Task { command } => run_task(
             &context,
