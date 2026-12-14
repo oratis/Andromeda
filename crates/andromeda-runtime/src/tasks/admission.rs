@@ -237,7 +237,7 @@ mod tests {
         let mut capability = capability();
         capability.signature = Some(CapabilitySignature {
             key_id: KEY_ID.to_owned(),
-            sig: "not-hex".to_owned(),
+            sig: "not-hex".into(),
         });
         let error = admission().admit(&[capability], 10).unwrap_err();
         assert!(
