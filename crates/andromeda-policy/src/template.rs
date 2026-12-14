@@ -396,7 +396,7 @@ fn inherited(
             .as_ref()
             .map(|b| b.half_remaining(parent.grant_usage.get(&g.id).unwrap_or(&zero)));
         if grants.scoped(g.resource.clone(), floor, budget.clone())? {
-            if let (Some(lent), Some(own)) = (&budget, &g.budget)
+            if let (Some(lent), Some(own)) = (&budget, g.budget.as_deref())
                 && own != &Budget::default()
                 && let Some(last) = grants.items.last_mut()
             {

@@ -29,6 +29,9 @@ pub struct CallContext<'a> {
     pub protocol: &'static str,
     /// Set when the client cancelled the call; long-running tools poll it.
     pub cancelled: &'a AtomicBool,
+    /// The name of the tool called: one handler serves every generation
+    /// tool (T09 §4.6). Empty in tests that build a context by hand.
+    pub tool: &'static str,
     /// Calls remembered per input, shared by every call of this server.
     calls: &'a CallTable,
     /// The same interface, owned, for a request that may outlive the call
@@ -54,9 +57,17 @@ impl<'a> CallContext<'a> {
             config,
             protocol,
             cancelled,
+            tool: "",
             calls,
             owned: None,
         }
+    }
+
+    /// Names the tool the context calls.
+    #[must_use]
+    pub(crate) fn naming(mut self, tool: &'static str) -> Self {
+        self.tool = tool;
+        self
     }
 
     /// Gives the context an owned handle on its interface, for
@@ -131,41 +142,51 @@ impl<'a> CallContext<'a> {
         }
     }
 
-    /// The call a self-authorizing tool uses for `arguments` in `session`:
-    /// the remembered one if the same input got `ask` within
-    /// [`crate::CALL_REUSE`], so a retry finds its approval (T09 §4.3);
-    /// otherwise a new one.
+    /// The call a self-authorizing `tool` uses for `arguments` in
+    /// `session`: the remembered one if the same tool got `ask` for the same
+    /// input within [`crate::CALL_REUSE`], so a retry finds its approval
+    /// (T09 §4.3); otherwise a new one. Keyed by tool too: two generation
+    /// tools called with `{}` must not take each other's call (#392 review).
     #[must_use]
     pub fn call_for(
         &self,
         session: andromeda_core::SessionId,
+        tool: &str,
         arguments: &Value,
     ) -> andromeda_core::CallId {
-        self.calls
-            .call_for(session, &crate::input_digest(arguments), Instant::now())
+        self.calls.call_for(
+            session,
+            tool,
+            &crate::input_digest(arguments),
+            Instant::now(),
+        )
     }
 
-    /// Remembers `call` for `arguments` in `session`: the kernel answered
-    /// `ask`, so the model's retry of the same input must send it again.
-    /// Never for an allowed call, whose stored Allow would be replayed.
+    /// Remembers `call` for `tool` and `arguments` in `session`: the kernel
+    /// answered `ask`, so the model's retry of the same input must send it
+    /// again. Never for an allowed call, whose stored Allow would be
+    /// replayed.
     pub fn remember_call(
         &self,
         session: andromeda_core::SessionId,
+        tool: &str,
         arguments: &Value,
         call: andromeda_core::CallId,
     ) {
         self.calls.remember(
             session,
+            tool,
             &crate::input_digest(arguments),
             call,
             Instant::now(),
         );
     }
 
-    /// Forgets the call for `arguments` in `session` once it has run: the
-    /// next identical input is a new call.
-    pub fn forget_call(&self, session: andromeda_core::SessionId, arguments: &Value) {
-        self.calls.forget(session, &crate::input_digest(arguments));
+    /// Forgets the call for `tool` and `arguments` in `session` once it has
+    /// run: the next identical input is a new call.
+    pub fn forget_call(&self, session: andromeda_core::SessionId, tool: &str, arguments: &Value) {
+        self.calls
+            .forget(session, tool, &crate::input_digest(arguments));
     }
 
     /// Sends one control request for a tool. A daemon that could not be
@@ -725,7 +746,8 @@ fn call(shared: &mut Shared, protocol: &'static str, id: &Value, params: &Value)
         .spawn(move || {
             let _entry = entry;
             let context = CallContext::new(api.as_ref(), &config, protocol, &flag, &calls)
-                .owning(Arc::clone(&api));
+                .owning(Arc::clone(&api))
+                .naming(tool.name);
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Every tool, whatever it does, runs only as the harness.
                 match harness.verify(&context) {

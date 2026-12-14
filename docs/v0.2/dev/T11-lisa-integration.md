@@ -845,6 +845,35 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
   改动以 `PrepareReport` 返回，`reverted` 一项由 T04 记 `drift.reverted`。“`lisa` 不能删除、改名、替换 `mcp.json`、`config.env`、`.home/*`，不能在 `.home/` 里建文件”
   由一条以第二个 UID 运行 `sh` 的测试验证（只在 root 下运行，`the_harness_account_cannot_touch_kernel_entries`）。
 
+#### 4.12.1 凭据与配对状态（状态导出排除，F07 §11 第 7 条）
+
+`andromeda state export`（T10 §4.6.9，T10-18）默认不带下列路径，**也没有加回它们的选项**：备份从不携带 LISA 的凭据。清单按 LISA 016c44cf 的源码核对（对照它自己的目录清单 `src/sovereignty/coverage.ts`），
+路径相对 `LISA_HOME`；每条在 `users/*/` 下的同名路径同样排除（云版的其他账户主目录，单用户部署里没有）。清单归 T11 维护：LISA 升级加了新的凭据存储，就在这里补上。
+
+| 路径 | 是什么 | 出处（LISA 源码） |
+|---|---|---|
+| `warden/secret.key` | 加密 LISA 密钥库的本地密钥（0600） | `src/warden/secrets-open.ts` |
+| `warden/secrets.enc.json`、`warden/secrets.index.json` | LISA 的加密密钥库：邮件密码、连接器与 OAuth 令牌等；密钥就在同一目录，所以按明文对待 | `src/warden/secrets-open.ts` |
+| `warden/digest.key` | 批准载荷摘要的 HMAC 密钥 | `src/warden/store.ts` |
+| `warden/game-library/snapshot.key`、`warden/game-library/snapshots.enc.json` | 游戏库连接器的加密快照与它的密钥 | `src/connectors/gaming/import.ts` |
+| `session-secret` | 账户会话令牌（`s1.<载荷>.<MAC>`）的签名密钥，也用来派生多用户密钥库的租户密钥 | `src/web/sessions-auth.ts`、`src/warden/secrets-file.ts` 的 `tenantKey` |
+| `devices.json` | 每台设备的配对令牌（`/api/devices`，二维码配对），叠在 `LISA_WEB_TOKEN` 之上 | `src/web/devices.ts` |
+| `remote-link.json` | 已配对设备与远程访问授权 | `src/remote/host.ts` |
+| `accounts.json` | 云版账户目录：邮箱加密码账户的口令散列、Apple 登录 | `src/web/accounts.ts` |
+| `otp.json` | 按邮箱存的一次性登录码 | `src/web/otp.ts` |
+| `push.json`、`live-activities.json` | 推送主题与设备令牌、Live Activity 令牌 | `src/web/push.ts`、`coverage.ts` |
+| `sense/social/connector-accounts.json` | Bluesky 的 `accessJwt`/`refreshJwt`、Mastodon 的 `accessToken`，**明文** | `src/sense/social/connectors/accounts.ts` |
+| `fleet/identity.key`、`fleet/identity.enc.json`、`fleet/identity.index.json` | 远程 fleet 的身份密钥与加密的身份 | `src/remote/fleet/api.ts` |
+| `mail/secrets.json` | 邮件账户的密钥引用；旧版的明文值要到被访问时才迁进密钥库，所以可能仍含明文 | `src/mail/accounts.ts` |
+| `config.env` | 设置与服务商 key。Andromeda 里它只有一行注释，andromedad 每次启动 `lisa` 前重写（§4.12），照样不导出 | `coverage.ts` |
+
+说明：
+- **没有网关令牌文件**：LISA 的网关令牌与 `LISA_WEB_TOKEN` 只经环境变量传入（T05 `LisaModelEnv`、`launch.rs`），不写进 `LISA_HOME`；`.home/` 每次启动前重建，里面不留 shell 历史。
+- **受代际跟踪的配置不在此列**：`channels.json`、`mcp.json`、插件随能力存储的代际导出（T08）。按 V5 它们只能经 `${VAR}` 引用变量、不得引用保留变量，但用户直接写进去的字面令牌会随代际一起导出；是否要在导出时检查，归 T10-18 决定。
+- **不是凭据、但可能带秘密的用户内容**：`warden/` 里待定批准的工具输入、`sessions/` 的对话记录、`fleet/` 的工作区时间线与 Git 检查点。会话只在 `--include sessions` 时导出（T10 §4.6.9），其余按 T10-18 的取舍。
+- **`lisa` 级出厂重置清除的目录**（F07 §11 第 7 条的后半）：T08 的 `clear_untracked_lisa` 删掉除受跟踪路径、`config.env` 与 `.home/` 之外的一切，上面的凭据都在其中（T08 §4.8，T10 §4.8）。
+- **后续**：升级检查（T11-11）可以把 `coverage.ts` 的路径集合固定下来比对，LISA 新增存储时让这里的清单必须跟着复核。
+
 ### 4.13 失败路径
 
 | 情况 | 行为 |
@@ -935,9 +964,16 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 - **工具输入快照**：probe 导出每个工具 schema 的输入键与 JSON 类型，必须等于 [`tool-inputs.json`](../../../integrations/lisa/tool-inputs.json)（gate 的输入白名单，§4.6）；出现 gate 查不了的类型也失败。
 - 失败的检查会说出哪一项不同，参数以 JSON 打印；probe 自己失败时打印它的 stderr；`check.py --update-snapshot` 重写 `bwrap.json`（先改垫片）；probe 用完删除它的临时目录。
   故意删掉一行 `tool-map.toml`、加一行注册表里没有的工具、改动一处快照，都已核对确实失败。
+- **插件布局与钩子语义**（[`plugin.mjs`](../../../integrations/lisa/conformance/upgrade/plugin.mjs)，`lisa-compat` 在升级检查之前跑它）：
+  - 布局：两档渲染结果（`plugin.rs` 的 `render` 逐字节锁定的 golden，[`tests/golden/plugin/`](../../../integrations/lisa/tests/golden/plugin/)）按 `materialize` 的样子写进临时 `LISA_HOME` 的 `plugins/andromeda/`，
+    LISA 自己的 `loadAllPlugins` 必须读回同一份：清单；每个钩子为 `{event, matcher, command, timeout_ms}`，文件里的 `timeout` 当作毫秒；`andromeda` 这个 stdio MCP 服务器的命令与参数（F5、F7）；没有技能、命令与子代理。
+  - 运行器（LISA 的 `fireHooks`、`hookMatches`，黑盒）：钩子在 `bash` 下、在给定目录里运行，带 `TOOL_NAME` 与 `TOOL_INPUT`；PreToolUse 与 UserPromptSubmit 退出 2 即阻断、stderr 为原因；PostToolUse 退出 2 时 stdout 替换结果；
+    退出 0 与 1 放行；被信号杀死放行（F2 的失败放行）。gate 失败即阻断所靠的两点也核对：超时（毫秒）是钩子能捕获的 SIGTERM，钩子自己随后退出 2 仍然阻断（gate 捕获它）；LISA 启动不了的钩子（输入大到超出环境的限制，E2BIG）阻断，原因是 `hook error: spawn E2BIG`。
+    没捕获的超时放行（这个用例像插件的钩子一样 `exec`：bash 的子进程会把管道留着，LISA 要等它们关上）。SessionEnd 的钩子会运行、不能阻断；matcher 是正则表达式，不写锚就不锚定；钩子只对自己的事件触发。每个结果都整体比较（阻断的原因与替换的结果）。
+  - 在 LISA 副本上故意改动四处（`timeout` 换个字段名读、清单目录改名、退出 1 才阻断、被信号杀死算阻断），检查都失败，各自说出哪一项不同。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
 - **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件；probe 还从 LISA 构建出的 `classify.js` 读出 `*_WORDS` 词表，`check.py` 与移植里抄的词表逐个比对。所以 LISA 改了词表，两边要一起改。
-- **还没做**：钩子格式与插件布局的黑盒测试、MCP 握手（T09）、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查。G-E2 的 LISA 侧已由 T11-14 接上（§8）。
+- **还没做**：MCP 握手（T09）、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查。G-E2 的 LISA 侧已由 T11-14 接上（§8）。
 
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3
 
@@ -989,7 +1025,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-8 | 污点导入与钩子侧污点 | T11-6 | M1 | 1.5 人日 |
 | T11-9 | `bwrap` 垫片、程序垫片、认领、自授权、兜底会话 | T06 `/v2/exec`、认领端点 | M1 | 5 人日 |
 | T11-10 | Web 服务加固、`lisa_web_token`、姿态降级原因 | T05、T07 | M1 | 1.5 人日 |
-| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异与 bwrap 快照已有，其余检查待做 | T11-2、T17 | M1 | 2 人日 |
+| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异、bwrap 快照、插件布局与钩子语义已有；MCP 握手、F24/F25 与 §6.1 的 LD 检查待做（G-E2 见 T11-14） | T11-2、T17 | M1 | 2 人日 |
 | T11-12 | 调度器动作命令行、出生检查 | T04-9 | M2 | 1.5 人日 |
 | T11-13 | 六个系统技能 | T09-6 | M2 | 3 人日 |
 | T11-14 | G-E2 一致性测试（LISA 侧）。现状：已实现，见 §8 | T02-12 | M2 | 3 人日 |

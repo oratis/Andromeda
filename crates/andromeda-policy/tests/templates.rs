@@ -390,10 +390,10 @@ fn child_follows_the_verified_parent_scope_and_borrows_finite_allowances() {
     assert_eq!(lent.allocation.tokens_out, 50);
     env.budget = Budget::default();
     // A parent grant with one use left cannot be spent twice: its copy gets none of it.
-    env.grants[0].budget = Some(Budget {
+    env.grants[0].budget = Some(Box::new(Budget {
         uses: Some(1),
         ..Budget::default()
-    });
+    }));
     let lent = issue(&env, 0).unwrap();
     assert_eq!(lent.grants[0].budget.as_ref().unwrap().uses, Some(0));
     assert_eq!(
@@ -759,10 +759,10 @@ fn child_grants_are_a_narrowed_subset_of_live_parent_grants() {
     let mut harness = grant(
         &json!({"type":"harness","max_ring":"ring1","kinds":["tool"],"allow_executable":true}),
     );
-    harness.budget = Some(Budget {
+    harness.budget = Some(Box::new(Budget {
         uses: Some(1),
         ..Budget::default()
-    });
+    }));
     let exec =
         grant(&json!({"type":"exec","programs":"any","cwd_roots":["/workspace"],"network":"full"}));
     env.grants.extend([
@@ -836,11 +836,11 @@ fn a_child_borrows_at_most_half_of_what_its_parent_has_left() {
     };
     let ten_uses = CapabilityId::new();
     parent.grants[0].id = ten_uses;
-    parent.grants[0].budget = Some(Budget {
+    parent.grants[0].budget = Some(Box::new(Budget {
         uses: Some(10),
         egress_bytes: Some(4096),
         ..Budget::default()
-    });
+    }));
     let spent = Spent {
         // What the parent used, counting what earlier children still hold.
         usage: Usage {
@@ -915,7 +915,7 @@ fn a_child_borrows_at_most_half_of_what_its_parent_has_left() {
     assert_eq!(child.allocation.tokens_out, 20);
 
     // A grant whose budget limits nothing is copied as is and lends nothing.
-    parent.grants[0].budget = Some(Budget::default());
+    parent.grants[0].budget = Some(Box::default());
     let child = child_after(&rules, &parent, &p, &routes, None, &capped).unwrap();
     assert_eq!(child.grants[0].budget, Some(Budget::default()));
     assert_eq!(child.grants[0].allocated_from, None);
@@ -1085,10 +1085,10 @@ fn a_subagents_reissue_keeps_what_it_was_lent() {
     };
     let ten_uses = CapabilityId::new();
     parent.grants[0].id = ten_uses;
-    parent.grants[0].budget = Some(Budget {
+    parent.grants[0].budget = Some(Box::new(Budget {
         uses: Some(10),
         ..Budget::default()
-    });
+    }));
     let spent = Spent {
         template_budget: Budget {
             tokens_out: Some(1000),
@@ -1148,10 +1148,10 @@ fn a_subagents_reissue_keeps_what_it_was_lent() {
     // The template is smaller now, and so is the parent grant: the kept
     // share is capped by both.
     let mut smaller = parent.clone();
-    smaller.grants[0].budget = Some(Budget {
+    smaller.grants[0].budget = Some(Box::new(Budget {
         uses: Some(2),
         ..Budget::default()
-    });
+    }));
     let capped = Spent {
         template_budget: Budget {
             tokens_out: Some(20),
