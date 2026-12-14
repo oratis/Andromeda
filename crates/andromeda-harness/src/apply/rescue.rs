@@ -61,9 +61,11 @@ const ROUTES: [&str; 2] = ["models/providers.toml", "models/routes.toml"];
 /// generation 1): [`super::rollback`] with no package step, proposed by
 /// `operator`.
 ///
-/// A rollback reads the current generation's manifest and objects: when
-/// the current generation itself is damaged it fails, as F07 §4.1's open
-/// item says (T08 §4.10).
+/// A current generation whose own objects are missing or do not match (F07
+/// §4.1's "cannot be materialized") is rolled back from without reading
+/// them: what it cannot say counts as changed, and a LISA path's `before`
+/// is what is on disk (T08 §4.10). This is the way back the start's
+/// `no_usable_generation` names.
 ///
 /// # Errors
 /// As [`super::rollback`], `drift_pending` included (see the module).
@@ -152,6 +154,7 @@ pub fn reset_routes(
             layout,
             generation: current,
             manifest: &base,
+            damaged: false,
         },
         &change,
         &manifest,

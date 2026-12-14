@@ -7,6 +7,12 @@ cpus = 2
 memory_bytes = 6442450944
 swap_bytes = 0
 
+# The release's idle budgets are 02 §10's targets (the kernel within 50 MiB,
+# T03-17's release blocker), held as they are, not a margin over a reading.
+# The profile = "cli" calibrations below (measure-daemon.py on the shipped
+# image, LISA ready, 2026-12-13) show the headroom: kernel 14.6-17.3 MiB,
+# harness 127.5-129.4 MiB, base 6.3-7.7 MiB, working set 80.5-81.0 MiB,
+# CPU 0.16-0.38% of one core (arm64-amd64).
 [idle.cli]
 settle_seconds = 60
 window_seconds = 120
@@ -18,6 +24,20 @@ groups = [
   { name = "harness", pss_bytes = 367001600 },
   { name = "base", pss_bytes = 209715200 },
   { name = "tool", pss_bytes = 0 },
+]
+
+# Warning only, never failing the job (coordinator 2026-12-13, #391): 1.5x the
+# larger of the two profile = "cli" calibrations below, memory rounded up to
+# 16 MiB, CPU to 0.25%. A reading above it is printed in the report
+# (`watch_exceeded`) and the job summary, so a regression shows before it
+# reaches the targets above, which alone gate.
+[idle.cli.watch]
+cpu_percent_of_one_core = 0.75
+working_set_bytes = 134217728
+groups = [
+  { name = "kernel", pss_bytes = 33554432 },
+  { name = "harness", pss_bytes = 218103808 },
+  { name = "base", pss_bytes = 16777216 },
 ]
 
 [startup]
@@ -89,3 +109,31 @@ ready_seconds = 0.508
 chat_sampled_peak_bytes = 83054592
 through_chat_kernel_peak_bytes = 121651200
 compressed_bytes = 184077954
+
+[[calibration]]
+date = "2026-12-13T14:29:01.381476+00:00"
+arch = "amd64"
+profile = "cli"
+source = "hosted"
+report = "calibration/2026-12-13-hosted-amd64-cli.json"
+kernel_pss_bytes = 18105344
+harness_pss_bytes = 135713792
+base_pss_bytes = 8113152
+working_set_bytes = 84963328
+cpu_percent_of_one_core = 0.375266
+ready_seconds = 0.677
+run_url = "https://github.com/oratis/Andromeda/actions/runs/49120655028"
+
+[[calibration]]
+date = "2026-12-13T14:28:25.495972+00:00"
+arch = "arm64"
+profile = "cli"
+source = "hosted"
+report = "calibration/2026-12-13-hosted-arm64-cli.json"
+kernel_pss_bytes = 15302656
+harness_pss_bytes = 133668864
+base_pss_bytes = 6608896
+working_set_bytes = 84389888
+cpu_percent_of_one_core = 0.163177
+ready_seconds = 0.699
+run_url = "https://github.com/oratis/Andromeda/actions/runs/49120655028"

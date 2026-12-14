@@ -1,0 +1,44 @@
+ENV date=2026-12-13T11:32:09Z commit=46147b7ab5e105fb0efba7cdd8687e0e50236e10 kernel=Linux 7.0.0-1020-azure arch=aarch64
+ENV nproc=4 cpu=Neoverse-N2
+ENV volume=/dev/sda1 ext4   rw,relatime,discard,journal_async_commit,nobarrier,errors=remount-ro,commit=30,data=writeback
+ENV limits cpus=2 memory_bytes=6442450944 swap_bytes=0
+ENV libc=ldd (Ubuntu GLIBC 2.39-0ubuntu8.12) 2.39
+RUN evaluate-d1dff3840ba4d3b1 
+LIMITS cpu.max=200000 100000 memory.max=6442450944 memory.swap.max=0
+evaluate_16_actions_256_grants: p50 800.373µs, p99 832.189µs (5000 calls)
+evaluate_16_actions_256_grants
+                        time:   [798.50 µs 798.82 µs 799.13 µs]
+Found 1 outliers among 100 measurements (1.00%)
+  1 (1.00%) high mild
+
+evaluate_model_call: p50 4.944µs, p99 5.12µs (50000 calls)
+evaluate_model_call     time:   [4.9337 µs 4.9463 µs 4.9598 µs]
+Found 16 outliers among 100 measurements (16.00%)
+  9 (9.00%) low mild
+  1 (1.00%) high mild
+  6 (6.00%) high severe
+
+RUN memory-586de6f2d1dda9a6 
+LIMITS cpu.max=200000 100000 memory.max=6442450944 memory.swap.max=0
+BENCH {"allocator":"default","bound_sessions":2,"calls":8320,"grants_per_envelope":256,"name":"memory_stages","older_capacity":20000,"service_state_freed_before_stopped":true,"sessions":64,"stages":[{"pss_bytes":1728512,"pss_growth_bytes":null,"rss_bytes":3153920,"rss_growth_bytes":null,"stage":"baseline"},{"pss_bytes":2867200,"pss_growth_bytes":1138688,"rss_bytes":4292608,"rss_growth_bytes":1138688,"stage":"rules"},{"pss_bytes":3661824,"pss_growth_bytes":794624,"rss_bytes":5087232,"rss_growth_bytes":794624,"stage":"writer_and_logs"},{"pss_bytes":3792896,"pss_growth_bytes":131072,"rss_bytes":5218304,"rss_growth_bytes":131072,"stage":"service"},{"pss_bytes":15334400,"pss_growth_bytes":11541504,"rss_bytes":16875520,"rss_growth_bytes":11657216,"stage":"sessions"},{"pss_bytes":16915456,"pss_growth_bytes":1581056,"rss_bytes":18456576,"rss_growth_bytes":1581056,"stage":"calls"},{"pss_bytes":17873920,"pss_growth_bytes":958464,"rss_bytes":19415040,"rss_growth_bytes":958464,"stage":"older_at_bound"},{"pss_bytes":16761856,"pss_growth_bytes":-1112064,"rss_bytes":18366464,"rss_growth_bytes":-1048576,"stage":"stopped"}],"window_cap":32}
+BENCH {"calls_per_session":20032,"found_ms":[340.063784,338.87309799999997],"long_evicted_call_found":true,"name":"older_at_bound","never_issued_id_unknown":true,"sessions":2,"unknown_ms":[0.149851,0.062265]}
+BENCH {"bound_false_positives":91,"bound_older_bytes":35944,"bound_older_calls":20000,"envelope_json_bytes_per_session":138408.0,"grants_per_session":256.0,"name":"memory_estimates","older_bytes_per_session":35944.0,"rules_json_bytes":7879,"sessions":62,"size_of":{"CallEntry":384,"Envelope":392,"Grant":248,"SessionState":952},"strangers":100000,"window_entries_per_session":32.0,"window_json_bytes_per_session":90808.85483870968}
+RUN runtime-0730ba436a2ff69e 
+LIMITS cpu.max=200000 100000 memory.max=6442450944 memory.swap.max=0
+BENCH {"bytes_per_write":4096,"distribution":{"max_us":38445.797,"n":2000,"p50_us":284.75,"p90_us":364.343,"p999_us":33002.566,"p99_us":652.189},"name":"fdatasync"}
+BENCH {"distribution":{"max_us":10569.015,"n":6400,"p50_us":201.676,"p90_us":230.805,"p999_us":9674.14,"p99_us":4607.621},"grants_per_envelope":256,"name":"authorize_batched","sessions":64}
+BENCH {"distribution":{"max_us":1417.853,"n":1920,"p50_us":565.819,"p90_us":763.432,"p999_us":1398.6280000000002,"p99_us":1010.133},"grants_per_envelope":256,"name":"authorize_sync","sessions":64}
+BENCH {"after_bytes":18579456,"before_bytes":3485696,"delta_bytes":15093760,"grants_per_envelope":256,"name":"resident_memory","peak_bytes":18579456,"sessions":64}
+BENCH {"audit_records":8384,"distribution":{"max_us":446574.527,"n":3,"p50_us":446495.82,"p90_us":446574.527,"p999_us":446574.527,"p99_us":446574.527},"name":"startup_recovery","session_log_bytes":31068367,"sessions":64}
+BENCH {"best_seconds":0.047015893,"bytes":4274322,"mb_per_second":90.91227938603653,"name":"chain_verify_sessions","records":8384}
+BENCH {"name":"writer_throughput_batched","records":32000,"records_per_second":29711.583558240658,"seconds":1.077021019,"submitters":16}
+BENCH {"name":"writer_throughput_sync","records":8000,"records_per_second":4028.421182172353,"seconds":1.985889667,"submitters":16}
+BENCH {"best_seconds":0.13062563,"bytes":10708875,"mb_per_second":81.98142278816188,"name":"chain_verify","records":40000}
+RUN daemon_memory-3fc5144b3eaf1b2d 
+LIMITS cpu.max=200000 100000 memory.max=6442450944 memory.swap.max=0
+BENCH {"budget_pss_bytes":52428800,"calls":8320,"effects":{"\"deny\"":8320},"grants_per_envelope":20,"name":"daemon_memory","sessions":64,"stages":[{"pss_bytes":2400256,"rss_bytes":3760128,"stage":"baseline"},{"pss_bytes":10590208,"rss_bytes":12263424,"stage":"booted"},{"pss_bytes":12331008,"rss_bytes":14004224,"stage":"sessions"},{"pss_bytes":16369664,"rss_bytes":18042880,"stage":"calls"}]}
+RUN memory-586de6f2d1dda9a6 GLIBC_TUNABLES=glibc.malloc.trim_threshold=0:glibc.malloc.arena_max=1
+LIMITS cpu.max=200000 100000 memory.max=6442450944 memory.swap.max=0
+BENCH {"allocator":"glibc.malloc.trim_threshold=0:glibc.malloc.arena_max=1","bound_sessions":2,"calls":8320,"grants_per_envelope":256,"name":"memory_stages","older_capacity":20000,"service_state_freed_before_stopped":true,"sessions":64,"stages":[{"pss_bytes":1728512,"pss_growth_bytes":null,"rss_bytes":3153920,"rss_growth_bytes":null,"stage":"baseline"},{"pss_bytes":2859008,"pss_growth_bytes":1130496,"rss_bytes":4288512,"rss_growth_bytes":1134592,"stage":"rules"},{"pss_bytes":3657728,"pss_growth_bytes":798720,"rss_bytes":5087232,"rss_growth_bytes":798720,"stage":"writer_and_logs"},{"pss_bytes":3788800,"pss_growth_bytes":131072,"rss_bytes":5218304,"rss_growth_bytes":131072,"stage":"service"},{"pss_bytes":11987968,"pss_growth_bytes":8199168,"rss_bytes":13533184,"rss_growth_bytes":8314880,"stage":"sessions"},{"pss_bytes":15330304,"pss_growth_bytes":3342336,"rss_bytes":16875520,"rss_growth_bytes":3342336,"stage":"calls"},{"pss_bytes":15817728,"pss_growth_bytes":487424,"rss_bytes":17362944,"rss_growth_bytes":487424,"stage":"older_at_bound"},{"pss_bytes":15819776,"pss_growth_bytes":2048,"rss_bytes":17428480,"rss_growth_bytes":65536,"stage":"stopped"}],"window_cap":32}
+BENCH {"calls_per_session":20032,"found_ms":[337.839714,338.76984300000004],"long_evicted_call_found":true,"name":"older_at_bound","never_issued_id_unknown":true,"sessions":2,"unknown_ms":[0.064625,0.066386]}
+BENCH {"bound_false_positives":110,"bound_older_bytes":35944,"bound_older_calls":20000,"envelope_json_bytes_per_session":138408.0,"grants_per_session":256.0,"name":"memory_estimates","older_bytes_per_session":35944.0,"rules_json_bytes":7879,"sessions":62,"size_of":{"CallEntry":384,"Envelope":392,"Grant":248,"SessionState":952},"strangers":100000,"window_entries_per_session":32.0,"window_json_bytes_per_session":90808.85483870968}
