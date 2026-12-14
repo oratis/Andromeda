@@ -56,7 +56,7 @@ use andromeda_harness::change::{
 };
 use andromeda_harness::store::{GenerationStore, Source};
 use andromeda_harness::view::ViewDamage;
-use andromeda_lisa::{HookProfile, HookTiming, Owners};
+use andromeda_lisa::{Owners, P3Inputs};
 use andromeda_runtime::{AuditEvent, AuditLog, Durability};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -554,8 +554,8 @@ fn owners(paths: &Paths) -> Result<Owners, String> {
 /// The kernel's drift handling: P2–P4 and the periodic scan.
 pub struct DriftGuard {
     paths: Paths,
-    timing: Result<HookTiming, String>,
-    profile: HookProfile,
+    /// P3's hook profile and timing (`andromeda_lisa::P3Inputs`).
+    inputs: Result<P3Inputs, String>,
     audit: AuditLog,
     /// The generation the kernel names, set after an adoption made here
     /// (#372 review blocker 2).
@@ -598,11 +598,13 @@ fn joined<T>(r: Result<T, tokio::task::JoinError>) -> Result<T, String> {
 }
 
 impl DriftGuard {
-    /// `call_ttl_seconds` is `[approvals]`'s: the plugin's hook timings
-    /// derive from it (T11 §4.4.2). The hook profile is T11's default,
-    /// `minimal`, until the deployment configuration has `[lisa]
-    /// hook_profile` (T11 §12 item 8). What was reverted is proposed
-    /// through `proposals`.
+    /// `call_ttl_seconds` is `[approvals]`'s: P3's inputs, the hook timings
+    /// (T11 §4.4.2) and the hook profile (T11's default, `minimal`, until
+    /// the deployment configuration has `[lisa] hook_profile`, T11 §12
+    /// item 8), come from it through `andromeda_lisa::P3Inputs`, the one
+    /// place `andromeda state import`'s target check takes them from too
+    /// (`p3_files`, #424 review): the two never render differently. What
+    /// was reverted is proposed through `proposals`.
     #[must_use]
     pub fn new(
         paths: Paths,
@@ -613,8 +615,7 @@ impl DriftGuard {
     ) -> Self {
         Self {
             paths,
-            timing: HookTiming::from_call_ttl(call_ttl_seconds).map_err(|e| e.to_string()),
-            profile: HookProfile::default(),
+            inputs: P3Inputs::from_deployment(call_ttl_seconds).map_err(|e| e.to_string()),
             audit,
             context,
             proposals,
@@ -1015,9 +1016,8 @@ impl DriftGuard {
     /// system skills.
     async fn materialize(&self, owners: Owners) -> Result<(), RequestError> {
         let p3 = |e: String| RequestError::Fatal(format!("preflight P3: {e}"));
-        let timing = self.timing.clone().map_err(p3)?;
+        let inputs = self.inputs.clone().map_err(p3)?;
         let paths = self.paths.clone();
-        let profile = self.profile;
         let reverted = joined(
             // `andromeda_lisa::p3`: what `andromeda state import` renders
             // a target's lisa/ against (`p3_files`, #424).
@@ -1025,8 +1025,8 @@ impl DriftGuard {
                 andromeda_lisa::p3(
                     &paths.lisa_home(),
                     &paths,
-                    profile,
-                    timing,
+                    inputs.profile,
+                    inputs.timing,
                     env!("CARGO_PKG_VERSION"),
                     &owners,
                 )

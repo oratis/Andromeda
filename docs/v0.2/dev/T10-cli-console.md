@@ -948,14 +948,17 @@ andromedad 未运行，已取得状态卷锁。
   导入要求输入 `import` 确认（`--yes` 跳过）；没有终端或导出包来自 stdin、又没有 `--yes` 时以 6 拒绝，而且在取锁、续做先前的导入与读导出包之前就拒绝
   （导出包来自 stdin 时提示只能加 `--yes`）；有终端时先校验、显示，再询问，取消则删掉暂存副本。
   目标的 `lisa/` 里有出厂重置或守护进程启动留下的以外的东西时以 6 拒绝（P2 写入的按 `andromeda_lisa::seed_files`、P3 写入的插件与系统技能按 `andromeda_lisa::p3_files` 逐字节比较，
-  渲染用部署配置的 `[approvals] call_ttl_seconds` 与本程序版本；按类给个数，不列文件名，`--yes` 越不过），
+  渲染用部署配置的 `[approvals] call_ttl_seconds` 与本程序版本，输入取自 `andromeda_lisa::P3Inputs`，与守护进程的 `DriftGuard::new` 同一处；按类给个数，不列文件名，`--yes` 越不过），
+  插件是另一个版本渲染的（`plugins/andromeda/.lisa-plugin/plugin.json` 的 `version` 不是本程序的）时以 6 拒绝并说明卷升级时没有重置、提示 `sudo andromeda rescue factory-reset --level lisa`（#424 评审），
   能命名的几类在取锁之前就拒绝，卷上什么都不变（#424 评审，协调方的裁定）。
   有中断的导入时在取锁之前就以 6 提示先 `--resume`，不查 `lisa/`（那时的 `lisa/` 可能已是导出包的）；`rescue factory-reset` 这时也以 6 拒绝并给出同样的提示；
   查不出有没有中断的导入时以 1 拒绝。之后的顺序是取锁、续做（只在取锁前后之间刚出现的中断导入才会遇到；它完成了那次导入时，这次的导出包不再导入，6）、查目标卷。
   `[accounts] workspace_group` 解析不到组时拒绝（1），不拿内核账户的组顶替。
+  `[approvals] call_ttl_seconds` 按守护进程的同一个检查（`andromeda_lisa::check_call_ttl_seconds`，60–3600 的整数）读：不合格的（超出范围、负数、不是整数）在取锁与读导出包之前以 1 拒绝，
+  不拿默认值顶替（#424 评审）；导出与 `--resume` 不渲染，不受它影响。
 - 内容、校验与导入规则见 [F07 §5.3](./F07-recovery-update.md)：导出按描述符读、从不跟随链接；`state.exported` 与 `state.imported` 先写（`--without-audit` 时改写到 `logs/rescue.log`）；
   导入全程持有 `kernel/.lock`，暂存、全部校验通过、再查完能事先知道的一切（工作区为空、没有要挪开的挂载点、目标目录与暂存目录在同一个文件系统）之后才追加审计（每次导入只写一次），
-  按 journal 到位；移动失败时逐步撤回、目标卷回到导入之前；中途中断时 `--resume` 完成或撤销，journal 读不了时拒绝并保留暂存目录；暂存期间守护进程以 `import_pending` 拒绝启动；导入的当前代际置“待复核”。
+  按 journal 到位；移动失败时逐步撤回、目标卷回到导入之前；暂存目录改名 `….done` 之后的同步失败时如实说导入已到位、最后一步可能经不起崩溃，提示检查磁盘后 `--resume`，不撤回（#424 评审）；中途中断时 `--resume` 完成或撤销，journal 读不了时拒绝并保留暂存目录；暂存期间守护进程以 `import_pending` 拒绝启动；导入的当前代际置“待复核”。
   导出时 LISA 文件与工作区里的链接（符号链接、硬链接、特殊文件）跳过并按 `link` 类计数，`kernel/` 与代际仓里的仍让导出拒绝；工作区里其他人可写的那一位不导出，导入时有这一位的拒绝。
 - **密钥**：v0.2 永不导出 `kernel/secrets/`、`kernel/keys/`，也永不导出 LISA 的凭据与配对文件（T11 §4.12.1 的清单，`lisa/` 与每个 `users/*/` 下，没有包含它们的选项），
   `EXPORT.json` 只记密钥名，输出按类给略去的个数、不列路径。代际内容原样导出，`channels.json`、`mcp.json` 里的字面密钥靠变更流程的密钥扫描（T08 校验，启发式）挡在仓外。
@@ -967,7 +970,8 @@ andromedad 未运行，已取得状态卷锁。
 - 测试：`andromeda-state` 的 `tests/state.rs`（往返、凭据、每种篡改、版本、有历史的目标、出厂与从未启动的目标、中断后重跑；#424 评审之后：非空工作区与没有 `kernel/` 的导出包在记录之前处理、
   放置中途失败时逐步撤回、旧 `lisa/` 留到完成、正在使用的 `lisa/` 什么都不动就拒绝、未跟踪的 LISA 文件、读不了的 journal 保留、记录只写一次、解包的边界与空间、链接跳过计数、工作区不可被他人写；
   每个拒绝都做过变异检查），`tests/state_root.rs`（真 root 与不同账户：属主，挂载点与跨挂载的目标目录在记录之前拒绝，后两者需要 CAP_SYS_ADMIN），
-  `andromeda-cli` 的 `tests/state.rs`（经二进制的往返、`--json`、各退出码、无终端时的确认、`lisa/` 正在使用时连 `--yes` 也拒绝且卷不变、`--resume`），`andromeda-pax` 的单元测试（每种拒绝一个）与 `tests/fuzz_smoke.rs`，以及 `fuzz/` 下的 cargo-fuzz 目标与种子语料。
+  `andromeda-cli` 的 `tests/state.rs`（经二进制的往返、`--json`、各退出码、无终端时的确认、`lisa/` 正在使用时连 `--yes` 也拒绝且卷不变、`--resume`、
+  非默认的 `call_ttl_seconds` 用到渲染上、不合格的拒绝而不顶替），`andromeda-pax` 的单元测试（每种拒绝一个）与 `tests/fuzz_smoke.rs`，以及 `fuzz/` 下的 cargo-fuzz 目标与种子语料。
 
 #### 4.6.10 `task` 与被移除的命令
 
@@ -1260,7 +1264,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
 |---|---|---|---|
 | `rescue status [--json]` | 读 `VERSION`、`generations/{current,good}`、`kernel/stopped` 与 `kernel/stopped.resuming`（任一存在即为紧急停止）、安全模式标记、`kernel/` 权限、磁盘余量、日志尾部、最后 20 条审计；运行 `andromedad --check` | 读各 GET 端点 | 否 |
 | `rescue rollback (--last-good \| --to <N>)` | T08 离线回滚：生成来源为 `rollback` 的新代际、物化、对齐 LISA 域、切换指针。**不跑验证，不动软件包**，留待下次启动 | `POST /v2/generations/rollback` | 是 |
-| `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更，T02 允许时应用，由守护进程验证（T02 要求批准时暂时撤回变更、指向直接模式；发布事项 35 让 `approvals approve` 能批准变更后，改为留着待批准、打印 `andromeda approvals approve <id>` 与 `andromeda change apply <id>`、退出 6）；与直接模式不同，两处覆盖条目留着、等于今天的出厂内容（见第三部分现状） | 是 |
+| `rescue reset-routes` | 生成一个新代际，把 `models/providers.toml` 与 `models/routes.toml` 换成出厂层的内容 | operator 提交等价的变更，T02 允许时应用，由守护进程验证（T02 要求批准时暂时撤回变更、指向直接模式；发布事项 35 让 `approvals approve` 能批准变更后，改为留着待批准、打印 `andromeda approvals approve <id>` 与 `andromeda change apply <id>`、退出 6）；与直接模式不同，两处覆盖条目留着、等于今天的出厂内容（见第三部分现状）。出厂层没有默认路由时，换回出厂路由就是去掉默认路由（`removes_default_route`，T02 §4.10 第 8 行一律要批准，#472），主体分离降级时 operator 批准不了，在线方式总是撤回、退出 5，只能用直接模式 | 是 |
 | `rescue fix-perms [--dry-run]` | 按 [00 §3.3](./00-conventions.md) 的表逐项比对 `kernel/` 的属主与权限，先列出将要做的修改，确认后执行（现状见下） | 不适用（守护进程在跑说明权限没问题） | 是 |
 | `rescue audit-verify` | 直接读 `kernel/audit/` 校验（F06 §3.5） | 等同 `audit verify` | 否 |
 | `rescue clear-stop` | 删除 `kernel/stopped` 与 `kernel/stopped.resuming`（两者都在或只剩一个都删；中途断开时重跑即可） | `POST /v2/resume` | 是 |
@@ -1442,7 +1446,7 @@ Andromeda rescue · 直接模式（andromedad 未运行，已持有状态卷锁�
     - `approved`：接着应用；
     - `awaiting_approval`（主体分离降级，或放宽了什么）：批准走 §4.6.3 的流程（协调方 2026-12-13），而那个流程**还不在本 CLI 批准变更**（变更的摘要含守护进程的分类，CLI 核对不了，见 `approvals approve`；在 CLI 批准变更是后续工作）。
       在 console 批准它什么都不会应用（没有自动应用，也还没有 `change apply`），重跑又会提交一个新变更，所以暂时 `POST /v2/changes/{id}/withdraw` 撤回它（协调方 2026-12-13 定为过渡做法；发布事项 35 落地后改为留着待批准，打印 `andromeda approvals approve <id>`、再 `andromeda change apply <id>`，退出 6，不等待也不轮询）；
-      说出变更 id、T02 的原因码与是否撤回（没能撤回时说它在等待批准、但批准它什么都不应用），并指向直接模式：停掉 andromedad，再 `sudo andromeda rescue reset-routes`；什么都不应用、退出 5（§4.4 第 5 行）。`--yes` 不批准任何东西；
+      说出变更 id、T02 的原因码与是否撤回（没能撤回时说它在等待批准、但批准它什么都不应用），并指向直接模式：停掉 andromedad，再 `sudo andromeda rescue reset-routes`；什么都不应用、退出 5（§4.4 第 5 行）。出厂层没有默认路由、主体分离又降级时这就是常态：变更带 `removes_default_route`，T02 第 8 行要求批准（#472）。`--yes` 不批准任何东西；
     - `rejected`：原因码为 `generation_conflict`（提交时基准代际已过期，#434 评审）时与应用时的 409 相同，没有应用、退出 6、重新运行；否则 `decision.effect` 为 `deny` 或原因码是策略码（`failure.rs`）时退出 5；否则（`decision` 为空，如校验失败）退出 1，与 422 `invalid_change` 相同；原因码取 `decision.reasons`，没有时取 `result.code`；不应用；
     - 其他状态说结果不知道、点名变更、退出 1。
     应答缺 `current`、`id` 或 `digest` 时说出缺了哪项（有变更 id 时点名它）、退出 1；缺 `current` 时什么都没有提交，提交的应答缺 `id` 或 `digest` 时说不知道变更是否已提交、什么都没有应用。
