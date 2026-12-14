@@ -216,6 +216,9 @@ grace_seconds = 10
   `found` 截到 80 个字符且控制字符换成 `?`。读文件、跑 `node --version`、发 HTTP 请求都是 `andromedad` 的事。P2、P3 见 `prepare.rs`，P4 是 T08 §4.9 的漂移检查，P6 随 T11-10。
 - 现状（T04-6 第二部分，#314）：`andromedad` 在每次拉起 `lisa` 之前运行 P1（`start::InstalledLisa`）；不一致时 `lisa` 立即 `failed`，不重试，不进安全模式。
   P2–P4 等 T08 的漂移检查接入，P5 等本文（T11）这一侧的接线；T04 §4.3 的现状记的是同一件事。
+- 现状（#424 及其后续）：P2 写入的是 `andromeda_lisa::prepare_lisa_home`，写入清单是 `seed_files`（与 `SEED_DIRS`）；P3 写入的是 `andromeda_lisa::p3`，
+  它写入的内容是 `p3_files`。andromedad 的预检与 `andromeda state import` 判断目标卷 `lisa/` 是否为出厂状态都只用这两组函数，没有第二份清单。
+  P3 的输入（钩子档、由 `[approvals] call_ttl_seconds` 推出的时限）取自 `P3Inputs::from_deployment`，`[lisa] hook_profile`（§12 第 8 条）到时就在那里读。
 
 ### 4.3 调度器动作（T04 §4.7）的命令行
 
