@@ -689,3 +689,105 @@ async fn retention_counts_and_removes_the_sidecar() {
     assert!(!closed.exists(), "deleted with its sidecar");
     k.stop().await;
 }
+
+/// What the test kernel's issuer signs envelopes with (`support::kernel`).
+fn kernel_ring() -> andromeda_core::Keyring {
+    let mut ring = andromeda_core::Keyring::new();
+    ring.insert(andromeda_core::SigningKey::from_bytes(&[7; 32]).verifying_key());
+    ring
+}
+
+/// T03 §4.3.5, the offline check of the sidecars (#406's index, #408's
+/// verifier): no anchors in memory, so `verify_session_logs` compares each
+/// sealed block's sidecar with what the verified log yields for it. A
+/// correct one is no finding; a changed ID, a dropped ID, a truncated file
+/// and a file for no sealed block are each `index_mismatch` (session,
+/// block and counts) without marking the log broken; a missing one is
+/// counted, not flagged.
+#[tokio::test]
+async fn the_verifier_compares_each_sidecar_with_its_block() {
+    use andromeda_runtime::sessions::IndexCode;
+    let dir = tempfile::tempdir().unwrap();
+    let k = start(dir.path()).await;
+    let (id, _) = session(&k, CALLS).await;
+    let calls = block_file(&k, id, 0).parent().unwrap().to_owned();
+    let file = |n: usize| calls.join(format!("{n:06}.idx"));
+    let dirs = k.dirs.clone();
+    let kept = std::fs::read(file(1)).unwrap();
+    assert_eq!(kept.len() % 16, 0);
+    let ids = kept.len() as u64 / 16;
+    k.stop().await;
+    let check = || dirs.verify_logs(&kernel_ring()).unwrap();
+    let report = check();
+    assert!(report.intact, "{report:?}");
+    assert_eq!(report.index_mismatches, vec![], "correct sidecars");
+    assert_eq!(report.sidecars_missing, 0);
+
+    let restore = || std::fs::write(file(1), &kept).unwrap();
+    let mut changed = kept.clone();
+    changed[3] ^= 0x01;
+    for (what, bytes, found) in [
+        ("a changed ID", changed, Some(ids)),
+        ("a dropped ID", kept[16..].to_vec(), Some(ids - 1)),
+        ("a truncated file", kept[..kept.len() - 5].to_vec(), None),
+    ] {
+        std::fs::write(file(1), &bytes).unwrap();
+        let report = check();
+        assert!(
+            report.intact && report.broken.is_empty(),
+            "{what}: {report:?}"
+        );
+        assert_eq!(report.index_mismatches.len(), 1, "{what}: {report:?}");
+        let found_one = &report.index_mismatches[0];
+        assert_eq!(found_one.session, id, "{what}");
+        assert_eq!(found_one.code, IndexCode::IndexMismatch, "{what}");
+        assert_eq!(
+            (
+                found_one.sidecar.block,
+                found_one.sidecar.expected,
+                found_one.sidecar.found
+            ),
+            (1, ids, found),
+            "{what}"
+        );
+        // The session, the block and counts: no call ID, no path.
+        let wire = serde_json::to_value(&report.index_mismatches[0]).unwrap();
+        let keys: Vec<&String> = wire.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["block", "code", "expected", "found", "session"]);
+        assert_eq!(wire["code"], "index_mismatch");
+        assert!(!wire.to_string().contains(&dir.path().display().to_string()));
+        restore();
+    }
+
+    // A file for a block past the sealed ones.
+    let sealed = std::fs::read_dir(&calls)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".idx")
+        })
+        .count();
+    std::fs::write(file(sealed + 3), &kept[..16]).unwrap();
+    let report = check();
+    assert!(report.intact, "{report:?}");
+    assert_eq!(report.index_mismatches.len(), 1, "{report:?}");
+    assert_eq!(
+        (
+            report.index_mismatches[0].sidecar.block,
+            report.index_mismatches[0].sidecar.expected,
+            report.index_mismatches[0].sidecar.found
+        ),
+        ((sealed + 3) as u64, 0, Some(1))
+    );
+    std::fs::remove_file(file(sealed + 3)).unwrap();
+
+    // A missing one is counted, not flagged.
+    std::fs::remove_file(file(2)).unwrap();
+    let report = check();
+    assert!(report.intact, "{report:?}");
+    assert_eq!(report.index_mismatches, vec![]);
+    assert_eq!(report.sidecars_missing, 1);
+}

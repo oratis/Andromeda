@@ -670,6 +670,64 @@ impl Builder {
         Ok(rewritten)
     }
 
+    /// Each sealed block's sidecar in `dir` against the ID list this pass
+    /// built, read only (T03 §4.3.5, the offline check: no anchors in
+    /// memory, so the verified log is the reference). A missing file is
+    /// counted; one that holds anything else (changed, truncated, not a
+    /// whole number of IDs, over a block's size) is a mismatch. With
+    /// `extra`, a block file for no sealed block is a mismatch too; without
+    /// it (the log grew after this pass, so a block may have sealed since)
+    /// such files are not judged. Temporaries a crash left (`.tmp`) and
+    /// other names are not sidecars.
+    #[must_use]
+    pub fn compare(&self, dir: &Path, extra: bool) -> Compared {
+        let mut compared = Compared::default();
+        if self.broken {
+            return compared;
+        }
+        let found = |bytes: &[u8]| {
+            bytes
+                .len()
+                .is_multiple_of(16)
+                .then_some(bytes.len() as u64 / 16)
+        };
+        for (n, (_, ids)) in self.sealed.iter().enumerate() {
+            let want: Vec<u8> = ids.iter().flatten().copied().collect();
+            let mismatch = |found| SidecarMismatch {
+                block: n as u64,
+                expected: ids.len() as u64,
+                found,
+            };
+            match read_capped(&block_file(dir, n), self.block) {
+                Ok(Some(have)) if have == want => {}
+                Ok(Some(have)) => compared.mismatched.push(mismatch(found(&have))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => compared.missing += 1,
+                // Over a block's size, or unreadable.
+                Ok(None) | Err(_) => compared.mismatched.push(mismatch(None)),
+            }
+        }
+        if extra && let Ok(entries) = fs::read_dir(dir.join(CALLS_DIR)) {
+            let mut beyond: Vec<usize> = entries
+                .filter_map(Result::ok)
+                .filter_map(|e| block_number(&e.file_name().to_string_lossy()))
+                .filter(|n| *n >= self.sealed.len())
+                .collect();
+            beyond.sort_unstable();
+            for n in beyond {
+                let found = read_capped(&block_file(dir, n), self.block)
+                    .ok()
+                    .flatten()
+                    .and_then(|have| found(&have));
+                compared.mismatched.push(SidecarMismatch {
+                    block: n as u64,
+                    expected: 0,
+                    found,
+                });
+            }
+        }
+        compared
+    }
+
     /// [`Self::write`], then [`Self::index`].
     ///
     /// # Errors
@@ -684,6 +742,37 @@ impl Builder {
         };
         Ok((Some(index), rewritten))
     }
+}
+
+/// The block number of a sidecar file's name (`NNNNNN.idx`), if it is one.
+fn block_number(name: &str) -> Option<usize> {
+    let digits = name.strip_suffix(".idx")?;
+    (digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+/// What [`Builder::compare`] found in a session's sidecars.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Compared {
+    /// Sealed blocks with no sidecar (a crash may leave that; an online
+    /// read rebuilds it without a word).
+    pub missing: u64,
+    pub mismatched: Vec<SidecarMismatch>,
+}
+
+/// A sidecar that does not hold what the verified log yields for its
+/// block: counts only, never the IDs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SidecarMismatch {
+    /// The block (0-based; the file `calls/<block>.idx`).
+    pub block: u64,
+    /// Call IDs the log yields for the block (0 for a file of no sealed
+    /// block).
+    pub expected: u64,
+    /// Call IDs the file holds; `None` when it is not a whole number of IDs,
+    /// is over a block's size, or cannot be read.
+    pub found: Option<u64>,
 }
 
 /// What [`Builder::write`] rewrote: sidecar blocks that were missing (a
