@@ -467,6 +467,10 @@ CI 使用原生 Linux GNU release 构建（PR 测试提交 `f219b67`），本地
 | 镜像体积（压缩后） | ≤ 350 MB | ≤ 900 MB |
 | 逐次工具调用的授权判定 | p99 ≤ 5 ms | 同左 |
 
+**实测**（`cli` 容器空闲，2026-12-13，[运行 49120655028](https://github.com/oratis/Andromeda/actions/runs/49120655028)，T17 §4.5 的 `measure-daemon.py`：出货镜像、v2 内核、LISA 就绪；目标值不变）：
+信任内核 14.6–17.3 MiB（目标 ≤ 50）；LISA 127.5–129.4 MiB（≤ 350）；基础系统 6.3–7.7 MiB（≤ 200，容器形态）；空闲工作集 80.5–81.0 MiB（≤ 600）；空闲 CPU 0.16–0.38% 单核（< 1%）；控制 socket 就绪 0.68–0.70 秒。
+范围为 arm64–amd64 两次读数；原始 JSON 与校准记录见 [`budgets.toml`](../../tests/footprint/budgets.toml) 的 `profile = "cli"` 两条。授权判定的 p99 按 T03 §4.12 的方法另测。
+
 测量方法：在 cgroup 限制为 2 CPU、6 GiB 的环境里启动，稳定后采集各进程组的常驻内存与 CPU，
 并跑一组固定的 agent 负载（克隆仓库并运行测试、一次无头浏览器任务、一次并行子代理任务），
 确认不触发 OOM。足迹门进入 CI，超预算即失败。

@@ -26,6 +26,20 @@ groups = [
   { name = "tool", pss_bytes = 0 },
 ]
 
+# Warning only, never failing the job (coordinator 2026-12-13, #391): 1.5x the
+# larger of the two profile = "cli" calibrations below, memory rounded up to
+# 16 MiB, CPU to 0.25%. A reading above it is printed in the report
+# (`watch_exceeded`) and the job summary, so a regression shows before it
+# reaches the targets above, which alone gate.
+[idle.cli.watch]
+cpu_percent_of_one_core = 0.75
+working_set_bytes = 134217728
+groups = [
+  { name = "kernel", pss_bytes = 33554432 },
+  { name = "harness", pss_bytes = 218103808 },
+  { name = "base", pss_bytes = 16777216 },
+]
+
 [startup]
 container_cli_seconds = 5
 

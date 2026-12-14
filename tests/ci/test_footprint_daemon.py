@@ -84,6 +84,36 @@ class BudgetTests(unittest.TestCase):
                          ["working_set_bytes", "cpu_percent_of_one_core", "harness PSS"])
 
 
+class WatchTests(unittest.TestCase):
+    """[idle.cli.watch] (coordinator 2026-12-13): 1.5x the calibrated readings,
+    warning only; the targets alone gate."""
+
+    def test_the_watch_layer_is_below_the_targets_and_above_the_readings(self):
+        watch = IDLE["watch"]
+        targets = {g["name"]: g["pss_bytes"] for g in IDLE["groups"]}
+        readings = [c for c in BUDGETS["calibration"] if c["profile"] == "cli"]
+        self.assertEqual({c["arch"] for c in readings}, {"amd64", "arm64"})
+        for group in watch["groups"]:
+            name = group["name"]
+            self.assertLess(group["pss_bytes"], targets[name], name)
+            self.assertGreater(group["pss_bytes"], max(c[f"{name}_pss_bytes"] for c in readings), name)
+        self.assertLess(watch["working_set_bytes"], IDLE["working_set_bytes"])
+        self.assertGreater(watch["working_set_bytes"], max(c["working_set_bytes"] for c in readings))
+        self.assertLess(watch["cpu_percent_of_one_core"], IDLE["cpu_percent_of_one_core"])
+
+    def test_over_the_watch_warns_and_never_fails(self):
+        observed = {"working_set_bytes": 200 * MIB, "cpu_percent_of_one_core": 0.5,
+                    "group_pss_bytes": {"kernel": 40 * MIB, "harness": 150 * MIB, "base": 10 * MIB}}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            warnings = measure_daemon.watch_warnings(observed, IDLE)
+        self.assertEqual(warnings, ["working_set_bytes", "kernel PSS"])
+        self.assertIn("::warning title=footprint watch::kernel PSS", err.getvalue())
+        # The gate itself: still within the targets.
+        self.assertEqual(measure_daemon.exceeded_budgets(observed, IDLE), [])
+        self.assertEqual(measure_daemon.watch_warnings(observed, {}), [])
+
+
 class WindowTests(unittest.TestCase):
     """#391 review: the window measures LISA serving, the same processes
     throughout, and the uploaded report never holds LISA's web token."""
