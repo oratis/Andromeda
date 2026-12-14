@@ -1081,6 +1081,9 @@ fn audit(message: &AuditMsg) -> String {
 
 fn view(message: &ViewMsg) -> String {
     match message {
+        ViewMsg::UsagePerSessionUnrecorded => {
+            "这个版本的 andromedad 不记录按会话的用量历史，所以 --by session 与 --session 无法回答；请看 andromeda usage 的合计（按服务商、模型或天）".to_owned()
+        }
         ViewMsg::UsageHeader {
             since,
             attribution,

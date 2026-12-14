@@ -292,6 +292,7 @@
 [Audit::More] 可能还有匹配的记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页
 [Audit::ScanLimitHit] andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录
 [Audit::Reconnecting] andromedad 没有应答；5 秒后重试
+[View::UsagePerSessionUnrecorded] 这个版本的 andromedad 不记录按会话的用量历史，所以 --by session 与 --session 无法回答；请看 andromeda usage 的合计（按服务商、模型或天）
 [View::UsageHeader] 用量 · 2026-12-03 00:00 UTC 起 · 会话归属：未归属（LISA 尚未声明会话） · 价格表：未启用
 [View::UsageHeader] 用量 · 2026-12-03 00:00 UTC 起 · 会话归属：按会话 · 价格表：已启用
 [View::UsageHeader] 用量 · 2026-12-03 00:00 UTC 起 · 会话归属：per_hook · 价格表：未启用

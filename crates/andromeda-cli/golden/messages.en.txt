@@ -292,6 +292,7 @@
 [Audit::More] more records may match; narrow with --since and --until, or page oldest first with --after-seq or --reverse
 [Audit::ScanLimitHit] andromedad stopped at its scan limit; the records shown may not be all that match
 [Audit::Reconnecting] andromedad did not answer; trying again in 5 s
+[View::UsagePerSessionUnrecorded] per-session usage history isn't recorded in this version of andromedad, so --by session and --session cannot be answered; see the totals of andromeda usage (by provider, model or day)
 [View::UsageHeader] Usage since 2026-12-03 00:00 UTC · session attribution: unattributed (LISA has not declared sessions) · pricing: off
 [View::UsageHeader] Usage since 2026-12-03 00:00 UTC · session attribution: per session · pricing: on
 [View::UsageHeader] Usage since 2026-12-03 00:00 UTC · session attribution: per_hook · pricing: off
