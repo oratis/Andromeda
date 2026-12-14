@@ -252,6 +252,9 @@ impl KernelApplier {
                  and 14): roll back again once the kernel serves",
             ));
         };
+        // The start's verification holds no journal: nothing activates
+        // meanwhile, a rollback no more than an apply (#467).
+        self.refuse_while_start_verifies()?;
         // The endpoint table admits only a person (00 §4.3); anyone else
         // here is a wiring error, refused before anything moves.
         let proposer = match by {
