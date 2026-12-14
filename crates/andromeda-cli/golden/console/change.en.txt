@@ -19,6 +19,8 @@ Effects: {"new_egress":[],"new_secret_refs":[],"packages":{"install":[],"remove"
 :[]},"restarts":["lisa"]}
 Warning: {"code":"secret_missing","message":"github_token is not stored yet","pa
 th":"tools/repo_digest/tool.toml","severity":"warning"}
+The files below are as andromedad draws them; the digest binds each file's conte
+nt by its sha256.
 ── put andromeda:tools/repo_digest/tool.toml 0644 ──
 new file mode 0644
 --- /dev/null
@@ -33,8 +35,6 @@ new file mode 0644
 +line 7
 +line 8
 +line 9
-+line 10
-+line 11
-── lines 1–35 of 55 · PgDn for more ──
+── lines 1–35 of 57 · PgDn for more ──
 
  (page through all of it before approving)   d deny   x raw JSON   Tab next file
