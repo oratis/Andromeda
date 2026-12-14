@@ -31,6 +31,8 @@ pub mod kernel;
 #[cfg(unix)]
 pub mod listen;
 #[cfg(unix)]
+pub mod models_api;
+#[cfg(unix)]
 pub mod origin;
 pub mod packages;
 #[cfg(unix)]

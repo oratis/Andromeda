@@ -436,20 +436,22 @@ async fn boot_locked(
             routes: generation_file(paths, active, "models/routes.toml")?,
             invalid: &invalid,
         };
-        crate::secrets::open(paths, &config, now, &layer).map(|(store, models, tokens)| {
-            (
-                active,
-                safe_mode,
-                held,
-                rules,
-                budgets,
-                store,
-                models,
-                tokens,
-                recovered_changes,
-                activated,
-            )
-        })
+        crate::secrets::open(paths, &config, now, &layer).map(
+            |(store, models, findings, tokens)| {
+                (
+                    active,
+                    safe_mode,
+                    held,
+                    rules,
+                    budgets,
+                    store,
+                    (models, findings),
+                    tokens,
+                    recovered_changes,
+                    activated,
+                )
+            },
+        )
     }
     .await;
     let (
@@ -459,7 +461,7 @@ async fn boot_locked(
         rules,
         budgets,
         secrets,
-        models,
+        (models, findings),
         tokens,
         recovered_changes,
         activated,
@@ -528,6 +530,8 @@ async fn boot_locked(
         config: &config,
         secrets: &secrets,
         models: &models,
+        generation,
+        findings,
         tokens,
         budgets,
         context: &context,
@@ -1127,6 +1131,18 @@ fn change_route(
         (_, "/v2/changes/{id}/preview") => post(preview_one).with_state(state.clone()),
         (_, "/v2/changes/{id}/withdraw") => post(withdraw).with_state(state.clone()),
         (_, "/v2/changes/{id}/apply") => post(apply).with_state(state.clone()),
+        _ => return None,
+    })
+}
+
+/// The T05-12/13 `/v2/models/*` rows (T05 §4.11), split out of
+/// `Booted::routes` as `approvals_route` is.
+fn models_route(path: &str, state: &crate::models_api::ModelsState) -> Option<MethodRouter> {
+    use crate::models_api::{probe, providers, routes};
+    Some(match path {
+        "/v2/models/providers" => get(providers).with_state(state.clone()),
+        "/v2/models/routes" => get(routes).with_state(state.clone()),
+        "/v2/models/probe" => axum::routing::post(probe).with_state(state.clone()),
         _ => return None,
     })
 }
@@ -2458,6 +2474,9 @@ impl Booted {
             exec: self.exec.clone(),
         };
         let approvals = self.approvals_state();
+        let models = crate::models_api::ModelsState {
+            ports: self.model_gateway.ports(),
+        };
         let changes = self.changes.clone();
         let harness = crate::harness_route::HarnessState {
             store: changes.store.clone(),
@@ -2487,6 +2506,7 @@ impl Booted {
                     (_, path) if path.starts_with("/v2/approvals") => {
                         approvals_route(path, &approvals)?
                     }
+                    (_, path) if path.starts_with("/v2/models/") => models_route(path, &models)?,
                     (_, "/v2/audit") => get(crate::audit_api::query).with_state(audit.clone()),
                     (_, "/v2/audit/export") => {
                         axum::routing::post(crate::audit_api::export).with_state(audit.clone())

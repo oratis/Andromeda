@@ -48,9 +48,10 @@ use andromeda_gateway::meter::{
     Attribution, Budgets, LedgerError, LedgerFuture, LedgerKey, Metering, ModelUsageRecord,
     UsageBy, UsageLedger, UsageQuery, UsageRow,
 };
-use andromeda_gateway::probe::Prober;
+use andromeda_gateway::probe::{ProbeResult, Prober};
 use andromeda_gateway::proxy::{ConnectionSlot, Forward, Gateway, GatewayParts, Handoff};
-use andromeda_gateway::registry::{CompiledModels, LisaModelEnv};
+use andromeda_gateway::registry::{CompiledModels, Finding, LisaModelEnv};
+use andromeda_gateway::secrets::api::{ApiError, Reply};
 use andromeda_gateway::upstream::{
     Client, Roots, StopSwitch, SystemResolver, TappedForward, Upstream,
 };
@@ -1266,6 +1267,10 @@ pub struct StepTen<'a> {
     pub config: &'a DeploymentConfig,
     pub secrets: &'a Arc<SecretStore>,
     pub models: &'a Arc<CompiledModels>,
+    /// The generation `models` was compiled from, and that compilation's
+    /// findings (`GET /v2/models/*`).
+    pub generation: GenerationId,
+    pub findings: Vec<Finding>,
     /// Loaded with the secret store (`kernel/secrets/gateway_tokens.json`).
     pub tokens: TokenStore,
     /// The current generation's (`generation_budgets`).
@@ -1308,10 +1313,24 @@ pub struct GatewayPorts {
     metering: Arc<Metering>,
     secrets: Arc<SecretStore>,
     lisa: Arc<LisaTokens>,
+    /// One prober for `POST /v2/models/probe` and `model.route`, so both
+    /// share its five-second cache (T05 §4.11.3).
     prober: Prober,
     /// The kernel context, whose model routes a reload replaces (#383
     /// review): new sessions are granted what the gateway now serves.
     context: Arc<crate::kernel::BootContext>,
+    /// What `GET /v2/models/providers` and `/v2/models/routes` show: the
+    /// models installed last, with their generation and findings.
+    shown: std::sync::RwLock<Shown>,
+}
+
+/// The models step 10 or the last reload installed, the generation they
+/// were compiled from and that compilation's findings, set together so
+/// a view never pairs one generation's models with another's number.
+struct Shown {
+    models: Arc<CompiledModels>,
+    generation: GenerationId,
+    findings: Vec<Finding>,
 }
 
 impl std::fmt::Debug for GatewayPorts {
@@ -1334,7 +1353,7 @@ impl GatewayPorts {
     /// # Errors
     /// The new generation's models or budgets do not compile; nothing is
     /// installed then.
-    pub fn reload(&self, paths: &Paths) -> Result<bool, String> {
+    pub fn reload(&self, paths: &Paths, generation: GenerationId) -> Result<bool, String> {
         let builtin = paths.builtin_providers();
         let builtin = std::fs::read_to_string(&builtin)
             .map_err(|e| format!("cannot read {}: {e}", builtin.display()))?;
@@ -1370,8 +1389,68 @@ impl GatewayPorts {
             models,
             budgets,
         );
+        *self.shown.write().unwrap_or_else(PoisonError::into_inner) = Shown {
+            models: self.gateway.models(),
+            generation,
+            findings,
+        };
         self.context.set_model_routes(model_routes);
         Ok(started.is_some() && outcome.lisa_env_changed)
+    }
+
+    /// `GET /v2/models/providers` (T05 §4.11.1): the registry installed
+    /// last, each provider's key stored or not, and its last probe.
+    /// `degraded` is always `null`: a generation whose model layer does
+    /// not compile is refused (step 8's `no_usable_generation`, or the
+    /// activation's `reload.gateway`), so the kernel never runs on the
+    /// built-in layer alone (T04 §4.3).
+    #[must_use]
+    pub fn providers_view(&self) -> serde_json::Value {
+        let shown = self.shown.read().unwrap_or_else(PoisonError::into_inner);
+        andromeda_gateway::views::providers(
+            &shown.models,
+            &self.secrets,
+            shown.generation.get(),
+            None,
+        )
+    }
+
+    /// `GET /v2/models/routes` (T05 §4.11.2): the routes installed last,
+    /// what T02 is granted, LISA's model variables (no token), and the
+    /// generation's findings with `secret_missing` taken from the keys
+    /// stored now.
+    #[must_use]
+    pub fn routes_view(&self) -> serde_json::Value {
+        let shown = self.shown.read().unwrap_or_else(PoisonError::into_inner);
+        let env = LisaModelEnv::build(&shown.models, &self.lisa.deploy);
+        andromeda_gateway::views::routes(
+            &shown.models,
+            &shown.findings,
+            &self.secrets,
+            &env,
+            shown.generation.get(),
+        )
+    }
+
+    /// `POST /v2/models/probe` (T05 §4.11.3) for `caller`, on the registry
+    /// new requests take. The endpoint table admits the harness, operator
+    /// and host; T05's `Prober::handle` does the rest: route admission for
+    /// the harness, `models_sample` for operator and host only. The
+    /// result is data, so a failed probe (no key, disabled, refused by the
+    /// gateway or by the provider) is still a 200 with `ok: false`.
+    ///
+    /// # Errors
+    /// 400 `bad_request` for a body that is not `{"provider", "model"?}`;
+    /// 422 `provider_unknown`.
+    pub async fn probe(
+        &self,
+        body: &[u8],
+        caller: Principal,
+        now: DateTime<Utc>,
+    ) -> Result<Reply<ProbeResult>, ApiError> {
+        self.prober
+            .handle(&self.gateway.models(), body, caller, now)
+            .await
     }
 
     /// Whether `model.route` is planned (T08 §4.8): the default (`chat`)
@@ -1582,6 +1661,11 @@ impl ModelGateway {
             lisa: Arc::clone(&lisa),
             prober: Prober::new(Arc::clone(&metering), Arc::clone(step.secrets)),
             context: Arc::clone(step.context),
+            shown: std::sync::RwLock::new(Shown {
+                models: Arc::clone(step.models),
+                generation: step.generation,
+                findings: step.findings,
+            }),
         });
         Ok(Self {
             gateway,
