@@ -124,8 +124,7 @@ pub fn egress_tier(network: NetworkNeed, packet_filter: bool) -> InetRule {
     }
 }
 
-/// The model gateway and egress proxy port (00 §4.2).
-pub const GATEWAY_PORT: u16 = 7780;
+pub use super::{GATEWAY_PORT, connect_ports};
 
 /// The claims a spawn is resolved against. Clients get the current report
 /// (after the selftest); the selfcheck gets the startup report, because it
@@ -189,10 +188,7 @@ fn resolve(
                 .iter()
                 .map(|s| s.as_str().to_owned())
                 .collect(),
-            connect_ports: (profile.landlock_net
-                && request.network == NetworkNeed::GatewayOnly
-                && !packet_filter)
-                .then(|| vec![GATEWAY_PORT]),
+            connect_ports: connect_ports(profile.landlock_net, request.network, packet_filter),
         }),
     })
 }
@@ -1057,6 +1053,7 @@ async fn run(
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     /// A stand-in for a launcher that reports `failed`, closes the status

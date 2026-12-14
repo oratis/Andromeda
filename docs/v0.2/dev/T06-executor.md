@@ -843,16 +843,18 @@ expand(R, X)        # R：授予根；X：排除集合（拒绝集合 ∪ hidden
 | `landlock_net` | Landlock ABI ≥ 4（内核 6.7+，待核实） | 进程级：只能按**端口**限制 TCP connect/bind，不能按地址，不管 UDP |
 | `seccomp_inet` | seccomp 可用 | 进程级：整族拒绝 `AF_INET*`，或只拒其中的 UDP/RAW |
 | `proxy_env` | 恒有 | 协作式：只设置 `HTTP(S)_PROXY`，程序可以无视 |
-| `netns`（M5，未实现） | 助手持有 `CAP_SYS_ADMIN`，或可用非特权 user namespace | 每次执行一个网络命名空间，代理入口靠把监听 fd 经 `SCM_RIGHTS` 交给 `andromedad`。M1 不做：目标平台上这两项条件很少满足，而 `pf` 已能给出强制语义 |
+| `netns`（v0.3，T06-18，未实现） | 助手持有 `CAP_SYS_ADMIN`，或可用非特权 user namespace | 每次执行一个网络命名空间，代理入口靠把监听 fd 经 `SCM_RIGHTS` 交给 `andromedad`。v0.2.0 不做（用户 2026-12-13 为 Q3 选了端口规则，选项 B；这是选项 A，记为 v0.3）：Docker 里要 `--cap-add SYS_ADMIN`，默认的 `docker run` 没有 |
 
 #### 4.9.2 四种需求 × 可用层级
 
 | `NetworkNeed` | 有 `pf` | 无 `pf`，有 `landlock_net` | 只有 seccomp | 本次执行的强制等级 |
 |---|---|---|---|---|
 | `none` | 不发代理凭据；回环可用（含本机测试服务），外网被 `pf` 丢弃 | 同右 | `seccomp.inet = deny_all`：**回环也不可用** | `kernel` |
-| `gateway_only` | 不发代理凭据；可达 `127.0.0.1:7780` 与其他回环服务 | 档位 `landlock_net = true` 时只允许 connect 到端口 7780（任意地址）；另加 `deny_dgram_raw` | `deny_dgram_raw`，TCP 不限 | `kernel` / `partial` / `cooperative` |
-| `allowlist` | 发凭据，代理按信封的 `Network` 授权放行 | 只设代理环境变量 | 同左 | `kernel` / `cooperative` / `cooperative` |
-| `full` | 发凭据，代理放行任意主机（`deny_host` 与内网段仍拒） | 不限制 | 不限制 | `kernel`（仅限经代理的 TCP）/ `none` / `none` |
+| `gateway_only` | 不发代理凭据；可达 `127.0.0.1:7780` 与其他回环服务，工具账户到 LISA 的 5757 被拒 | 档位 `landlock_net = true` 时只允许 connect 到端口 7780（任意地址）；另加 `deny_dgram_raw` | `deny_dgram_raw`，TCP 不限 | `kernel` / `partial` / `cooperative` |
+| `allowlist` | 发凭据，代理按信封的 `Network` 授权放行 | 档位 `landlock_net = true` 时只允许 connect 到端口 7780（Q3，发布阻塞项 36）；代理环境变量 | 只设代理环境变量 | `kernel` / `partial` / `cooperative` |
+| `full` | 发凭据，代理放行任意主机（`deny_host` 与内网段仍拒） | **拒绝执行**（`posture_violation`）：Landlock 只能放行列出的端口，无法“放行其余、只拒 5757” | 同左 | `kernel`（仅限经代理的 TCP）/ 拒绝 / 拒绝 |
+
+**Q3 的机主隔离（用户 2026-12-13 的决定，选项 B，发布阻塞项 36）**：执行器启动的工具进程连不到 LISA 的机主端口 5757。有 `pf`（容器带 `NET_ADMIN`）时，nft 对工具账户发往回环 5757 的包 `reject with tcp reset`（§4.9.4）。没有 `pf` 时：`none` 没有 IP 套接字（seccomp `deny_all`）；`gateway_only`、`allowlist` 由 Landlock（ABI ≥ 4，内核 6.7+）只放行 connect 到 7780，LISA 的 5757 与回环上的其他服务一律 `EACCES`（`allowlist` 的强制等级因此从 `cooperative` 升到 `partial`），出厂档位里会执行工具的 `workspace`、`readonly`、`desktop`、`network-none`、`package-install` 都设 `landlock_net = true`（`connect_ports`，[`spawner/process.rs`](../../../crates/andromeda-executor/src/spawner/process.rs)）；`full` 保留所有端口，Landlock 表达不了，所以在没有 `pf` 时 `ExecService::start` 以 `posture_violation` 拒绝，而不是让 LISA 的端口开着运行（T02 的出厂模板在 v0.2 不授予 `full`，T09 §9 第 4 条）。T07 的 `explain.owner_isolation` 报告机制：`nft`、`landlock_port` 或 `none`；`none`（内核低于 6.7 且没有 `NET_ADMIN`）时姿态降级 `lisa_web_loopback_trusted`。缺口：Landlock 只管 TCP（UDP 由 `allowlist` 的代理语义约束，LISA 不听 UDP）；不是执行器启动的进程不受这条规则约束；这不是网络命名空间（选项 A 记为 v0.3 的 T06-18）。测试：`spawner/process.rs` 的 `without_the_filter_ip_runs_connect_only_to_the_proxy_port`、`tests/exec_service.rs` 的 `full_network_needs_the_packet_filter`，端到端证据是 `G-S1/q3`（T17 §4.6）。
 
 强制等级写进 `started` 事件与 `exec.started`。`pf` 模式下不认代理的程序（自己解析 DNS、直连 IP、UDP）无法出网，这是强制的代价。curl、git（HTTPS）、pip、npm、cargo、apt 是否都读取代理环境变量**待核实**；Node 内置 `fetch` 默认不读（待核实，T11 需为 LISA 自身处理）。
 
@@ -1594,7 +1596,7 @@ G-S1 对抗用例（经 `andromeda exec` 或 harness 已授权的执行发起，
 | T06-15 | 与 `andromeda-init`（T04-7）和 systemd 单元（T12）联调 | T06-6 | M1 | 1.5 人日 |
 | T06-16 | FreeBSD、Android 后端桩与 trait 一致性测试 | T06-10 | M4（推迟到 v0.4，README §4 方案 A） | 1 人日 |
 | T06-17 | 受限 root 的 apt 通道（§4.4.3，仓库所有者批准 2026-12-05）：工作进程、root 模式启动器、分阶段计划、预检、完整性检查与恢复、审计清单 | T06-4 至 T06-12 | M2 | 3 人日 |
-| T06-18 | 命名空间层（`netns`、mount namespace）与 PTY | — | M5 | 6 人日 |
+| T06-18 | 命名空间层（`netns`、mount namespace）与 PTY。mount namespace（apt 通道）与 PTY 已做；每次执行的 `netns`（Q3 的选项 A）记为 v0.3：v0.2.0 的 Q3 走端口规则（选项 B，用户 2026-12-13，发布阻塞项 36，§4.9.2） | — | M5（`netns`：v0.3） | 6 人日 |
 | T06-19 | 协议模糊测试；评估助手自身的 seccomp | T06-6 | M5 | 2 人日 |
 
 M1 合计约 50.5 人日。
