@@ -9,10 +9,12 @@
 //! of every start of `lisa`: a new token, the previous one revoked
 //! (`gateway::LisaTokens`, step 13's `LisaEnvSource`). [`Booted::serve`]
 //! runs step 12, serves the gateway, runs step 13 (the supervisor,
-//! [`Booted::start_services`], spawning through the helper link) and
-//! step 14 (the scheduler, [`Booted::start_scheduler`], only with step
-//! 13's supervisor; the pid file; `READY=1` to `$NOTIFY_SOCKET`,
-//! [`crate::ready`]), keeps the helper link and the posture current, and
+//! [`Booted::start_services`], spawning through the helper link; each
+//! start of `lisa` after T11 §4.2.4's P1–P4, P2–P4 being T04-11's
+//! [`crate::drift`]) and step 14 (the scheduler, [`Booted::start_scheduler`],
+//! only with step 13's supervisor, each run after the same preflight; the
+//! pid file; `READY=1` to `$NOTIFY_SOCKET`, [`crate::ready`]), scans for
+//! drift (T08 §4.9), keeps the helper link and the posture current, and
 //! shuts down within init's 30 s ([`SERVICES_SHUTDOWN`] has the budget).
 //! Every refusal is a [`StartupFailure`] in the F07 §3.5 shape, also
 //! written to `logs/startup-failure.json` once the layout is known. There
@@ -24,12 +26,14 @@
 //! as `generation.activated`), and the boot counter, whose boot loop
 //! enters safe mode so the decision after it falls back to `good`.
 //!
-//! The steps still pending, and who brings each (coordinator,
-//! 2026-12-06); `daemon.started.data.pending_steps` lists them, so the
-//! audit says what this start did not do:
-//! - the rest of 8, the fallback when the current generation cannot be
-//!   materialized and verifying a factory update at the start (T04-11's
-//!   reload ports): Track B (the T08 stack).
+//! No step is pending (coordinator, 2026-12-13):
+//! `daemon.started.data.pending_steps` is empty. The current generation's
+//! verification at the start runs once the kernel serves
+//! ([`crate::activation::verify_at_start`]). When the current generation
+//! cannot be materialized the start refuses (`no_usable_generation`) and
+//! names the way back, `rescue rollback --last-good`, which works on a
+//! damaged current (T08 §4.10); falling back by itself, through the #244
+//! gate, is left for v0.3.
 //!
 //! After step 8, before step 9, the safe-mode marker is read (T04-12), and
 //! the rollback to `good` it allows is T08-11's fallback
@@ -91,8 +95,11 @@ pub const SCHEDULER_SHUTDOWN: Duration = Duration::from_secs(5);
 /// 4 s), then `daemon.stopping`: at most about 25 s.
 pub const SERVICES_SHUTDOWN: Duration = Duration::from_secs(15);
 
-/// The steps this build does not run yet (owners in the module doc).
-pub const PENDING_STEPS: [u8; 1] = [8];
+/// How often [`Booted::maintain`] runs while serving (T03 §4.9.4).
+pub const MAINTAIN_EVERY: Duration = Duration::from_secs(60);
+
+/// The steps this build does not run yet (none: see the module doc).
+pub const PENDING_STEPS: [u8; 0] = [];
 
 /// The file under `kernel/keys/` that holds the kernel's Ed25519 seed.
 pub const SIGNING_KEY_FILE: &str = "signing.key";
@@ -164,16 +171,19 @@ pub struct Booted {
     /// start that returns; an `Option` so routes can be built in tests
     /// before it.
     pub session_service: Option<SessionService>,
+    /// The origin check of a decision (F04 §6.2.2):
+    /// [`crate::origin::agent_surface`]. Tests, whose requests carry no
+    /// peer PID, replace it.
+    pub origin_check: crate::approvals_api::OriginCheck,
     /// T08-7: the change service and what `/v2/changes` needs.
     pub changes: crate::change_routes::ChangesState,
     /// The applier `/v2/changes/{id}/apply` uses: not wired until the
     /// production applier is put in (`applier.set(…)`, T08-7 part 2).
     pub applier: crate::change_routes::ApplierSlot,
-    /// Step 10: the secret store and the providers registry (T05). Not
-    /// public: the store's unaudited `put`/`delete` are reached only
+    /// Step 10: the secret store (T05; the registry is the gateway's,
+    /// `ModelGateway::gateway`, which a reload replaces). Not public: the store's unaudited `put`/`delete` are reached only
     /// through the audited endpoints.
     secrets: Arc<andromeda_gateway::SecretStore>,
-    models: Arc<andromeda_gateway::registry::CompiledModels>,
     pub started_at: DateTime<Utc>,
     /// The emergency-stop flag the guard reads (and the scheduler, once
     /// wired). The gateway is told by the stop's hooks instead, and starts
@@ -198,9 +208,18 @@ pub struct Booted {
     /// Step 10: the model gateway and the egress proxy on `[listen]
     /// gateway`, bound by [`boot`] and served by [`Booted::serve`].
     pub model_gateway: crate::gateway::ModelGateway,
-    /// T11 §4.2.4's checks before each start of `lisa` (P1; tests that
-    /// have no LISA installed put their own).
+    /// T11 §4.2.4's checks before each start of `lisa`: P1, then P2–P4
+    /// through [`Booted::drift`] (`drift::KernelPreflight`; tests that have
+    /// no LISA installed put their own).
     pub lisa_preflight: Arc<dyn crate::start::LisaPreflight>,
+    /// T04-11: LISA's preflight P2–P4 and the drift scan while serving
+    /// (T08 §4.9, T11 §4.2.4).
+    pub drift: Arc<crate::drift::DriftGuard>,
+    /// `[drift] scan_interval_seconds` of the generation in force at the
+    /// start (the reload after an activation is T04-11 part 2's).
+    pub drift_interval: Duration,
+    /// `GET /v2/health`'s `generation` (F06 §3.2, T04-12).
+    generation_view: Arc<crate::health_generation::GenerationView>,
     /// What each of step 13's spawns hid (T06 §4.14).
     pub hidden_at_spawn: Arc<crate::start::HiddenAtSpawn>,
     /// Step 13's supervisor, once [`Booted::serve`] has run it; `None`
@@ -216,6 +235,9 @@ pub struct Booted {
     /// [`Booted::serve`] has run steps 13 and 14: T08-7's `Applier` hands
     /// it to `activation::settle`.
     pub parts: Option<Arc<crate::activation::KernelParts>>,
+    /// The same parts, for the production applier ([`Booted::set_parts`]):
+    /// until set it answers `components_not_ready`.
+    pub parts_cell: crate::applier::PartsCell,
     /// `$NOTIFY_SOCKET` as the process found it (`main` sets it): step 14
     /// sends `READY=1` there once (T12's unit is `Type=notify`). `None`:
     /// nothing is sent.
@@ -514,6 +536,7 @@ async fn boot_locked(
         secrets: &secrets,
         kernel_values: &model_gateway.kernel_values,
         context: &context,
+        stopped: &stopped,
     };
     let (approvals, context, session_service) =
         stopping_on_failure(&storage, sessions.start(now).await).await?;
@@ -525,6 +548,7 @@ async fn boot_locked(
         posture_step(paths, &config, &resolved, &context, &storage, now).await,
     )
     .await?;
+    catch_up_approvals(&approvals, &session_service, &context, now).await;
     let helper = crate::posture::HelperLink::new(helper);
     // The executor service over the link (T06-10): it serves `/v2/exec`
     // and the kernel's own runs whether or not the helper is connected yet
@@ -562,7 +586,36 @@ async fn boot_locked(
     // T08-7: the change service over `kernel/changes`, judged through the
     // proposer's session (and the posture step 7 just put in force),
     // applying through the kernel's slot.
+    // The production applier (T08-7 part 2), answering
+    // `components_not_ready` until `serve` has the parts it reloads.
     let applier = crate::change_routes::ApplierSlot::default();
+    let parts_cell = crate::applier::PartsCell::default();
+    let packages = exec.as_ref().map(|service| {
+        Arc::new(crate::packages::ExecPackages::new(
+            Arc::clone(service),
+            paths.clone(),
+            Arc::clone(&context),
+            crate::executor::egress_proxy(service),
+        ))
+    });
+    // An interrupted apply's packages, which step 8 could not undo
+    // without the executor (#380 review): undone now, or left for the
+    // operator, so its journal does not refuse every later apply.
+    if let Some(packages) = &packages {
+        crate::start_recovery::recover_packages(
+            paths,
+            &storage.audit,
+            Arc::clone(packages) as Arc<dyn andromeda_harness::apply::PackageStep + Send + Sync>,
+            now,
+        )
+        .await;
+    }
+    applier.set(Arc::new(crate::applier::KernelApplier::new(
+        paths.clone(),
+        storage.audit.clone(),
+        parts_cell.clone(),
+        packages,
+    )));
     let changes = stopping_on_failure(
         &storage,
         ChangesStart {
@@ -573,6 +626,12 @@ async fn boot_locked(
             context: &context,
             secrets: &secrets,
             pricing: models.providers().pricing().enabled,
+            package_channels: crate::change_routes::PackageChannels {
+                privileged_executor: exec.as_ref().is_some_and(|s| s.privileged_executor()),
+                egress_proxy: exec
+                    .as_ref()
+                    .is_some_and(|s| crate::executor::egress_proxy(s)),
+            },
             applier: &applier,
             // Step 8's per-change outcomes (#345): what a crash left in
             // `applying` settled; `Unknown` is dropped.
@@ -587,6 +646,24 @@ async fn boot_locked(
         .await,
     )
     .await?;
+    // F06 §3.2's `generation` for `GET /v2/health` (T04-12).
+    let generation_view = Arc::new(crate::health_generation::GenerationView::new(
+        paths.clone(),
+        Arc::clone(&context),
+    ));
+    // T04-11: P2–P4 before each start of `lisa`, and the drift scan.
+    let drift = Arc::new(crate::drift::DriftGuard::new(
+        paths.clone(),
+        storage.audit.clone(),
+        Arc::clone(&context),
+        config.approvals.call_ttl_seconds,
+        // What a revert finds goes to a person as the kernel's own
+        // pending change (T08 §4.9, T08-7).
+        Arc::new(crate::drift::ChangeProposals {
+            changes: changes.clone(),
+            audit: storage.audit.clone(),
+        }),
+    ));
     Ok(Booted {
         paths: paths.clone(),
         config,
@@ -609,10 +686,10 @@ async fn boot_locked(
         .with_rules(&rules),
         rules,
         secrets,
-        models,
         approvals,
         context,
         session_service: Some(session_service),
+        origin_check: crate::origin::agent_surface,
         changes,
         applier,
         started_at: now,
@@ -626,11 +703,18 @@ async fn boot_locked(
             runs: Arc::clone(&model_gateway.lisa) as Arc<dyn crate::gateway::RunEnvSource>,
         },
         model_gateway,
-        lisa_preflight: Arc::new(crate::start::InstalledLisa),
+        lisa_preflight: Arc::new(crate::drift::KernelPreflight {
+            installed: Arc::new(crate::start::InstalledLisa),
+            home: Arc::clone(&drift),
+        }),
+        drift_interval: crate::drift::interval(paths),
+        drift,
+        generation_view,
         hidden_at_spawn: Arc::default(),
         supervisor: None,
         scheduler: None,
         parts: None,
+        parts_cell,
         notify_socket: None,
         generation,
         exec: exec
@@ -773,6 +857,8 @@ struct SessionsStart<'a> {
     /// `lisa_web_token`, kept outside the store, scanned all the same.
     kernel_values: &'a Arc<crate::gateway::KernelValues>,
     context: &'a Arc<crate::kernel::BootContext>,
+    /// The emergency stop's flag, which the approval broker reads itself.
+    stopped: &'a Arc<AtomicBool>,
 }
 
 /// A part of the session service that cannot be started. Started at the
@@ -809,6 +895,7 @@ impl SessionsStart<'_> {
             self.paths.approvals_dir(),
             usize::try_from(c.limits.max_pending_approvals).unwrap_or(usize::MAX),
         )
+        .with_stop_flag(Arc::clone(self.stopped))
         .with_call_ttl_seconds(c.approvals.call_ttl_seconds)
         .map_err(|e| fail("the approval broker", e))?;
         let audit: Arc<dyn ApprovalAudit> = Arc::new(self.storage.audit.clone());
@@ -851,6 +938,45 @@ impl SessionsStart<'_> {
     }
 }
 
+/// Approvals that allowed their call before the kernel stopped, not yet
+/// marked used (T03-16), are settled first, so they are neither expired
+/// nor cancelled as stale. Then the items that cannot be decided any more
+/// (T04-10 part 2b): those past their time, those of sessions closed while
+/// the kernel was down, and calls asked under another generation or
+/// posture. They could never be used again, so a failure here is logged,
+/// not fatal. It runs after step 7: before it the context holds a
+/// provisional posture, under which every item would look stale.
+async fn catch_up_approvals(
+    broker: &crate::approvals::ApprovalBroker,
+    service: &SessionService,
+    context: &crate::kernel::BootContext,
+    now: DateTime<Utc>,
+) {
+    match service
+        .settle_approvals(broker.approved_unused(), now)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "approvals used before the stop were settled"),
+        Err(e) => tracing::warn!(error = %e, "used approvals could not be settled at start"),
+    }
+    if let Err(e) = broker.expire(now, true).await {
+        tracing::warn!(error = %e, "overdue approvals could not be expired at start");
+    }
+    let snap = andromeda_runtime::sessions::KernelContext::snapshot(context);
+    if let Err(e) = broker
+        .cancel_stale(
+            |id| service.is_open(id),
+            snap.generation,
+            &snap.posture_digest,
+            now,
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "stale approvals could not be cancelled at start");
+    }
+}
+
 /// The changes' upkeep at shutdown: a panic, which stopped the changes
 /// from following the broker, is logged, never swallowed (#347 review).
 async fn upkeep_joined(upkeep: tokio::task::JoinHandle<()>) {
@@ -872,6 +998,9 @@ struct ChangesStart<'a> {
     context: &'a Arc<crate::kernel::BootContext>,
     secrets: &'a Arc<andromeda_gateway::SecretStore>,
     pricing: bool,
+    /// What V11 says about package managers: the same facts the package
+    /// step reads (#380 review).
+    package_channels: crate::change_routes::PackageChannels,
     applier: &'a crate::change_routes::ApplierSlot,
     /// Step 8's per-change outcomes (#345), settled before the first sync.
     recovered: Vec<(andromeda_core::ChangeId, crate::changes::Recovered)>,
@@ -926,8 +1055,18 @@ impl ChangesStart<'_> {
         if let Err(e) = service.sync(now).await {
             tracing::warn!(error = %e, "changes could not follow the approval broker at start");
         }
-        let checks =
-            KernelChecks::of(self.paths, Arc::clone(self.secrets), self.pricing).map_err(fail)?;
+        // From here a decision, a cancel, an expiry or a closed session
+        // moves its change before the broker answers (#409 review), not at
+        // the next periodic follow.
+        let follower: Arc<dyn crate::approvals::ChangeFollower> = Arc::new(service.clone());
+        self.approvals.follow_changes(Arc::downgrade(&follower));
+        let checks = KernelChecks::of(
+            self.paths,
+            Arc::clone(self.secrets),
+            self.pricing,
+            self.package_channels,
+        )
+        .map_err(fail)?;
         Ok(ChangesState {
             service,
             sessions: self.sessions.clone(),
@@ -935,8 +1074,45 @@ impl ChangesStart<'_> {
             layout: Layout::of(self.paths),
             checks: Arc::new(checks),
             staging: Arc::default(),
+            _follower: follower,
         })
     }
+}
+
+/// The `/v2/approvals` routes (F04 §5).
+/// The T08-7 `/v2/changes` rows, by method and path (split out of
+/// `Booted::routes` as `approvals_route` is, to keep that one readable).
+fn change_route(
+    method: Option<axum::http::Method>,
+    path: &str,
+    state: &crate::change_routes::ChangesState,
+) -> Option<MethodRouter> {
+    use crate::change_routes::{apply, get_one, list, preview_one, submit, withdraw};
+    use axum::http::Method;
+    use axum::routing::post;
+    Some(match (method, path) {
+        (Some(m), "/v2/changes") if m == Method::POST => post(submit).with_state(state.clone()),
+        (Some(m), "/v2/changes") if m == Method::GET => get(list).with_state(state.clone()),
+        (_, "/v2/changes/{id}") => get(get_one).with_state(state.clone()),
+        (_, "/v2/changes/{id}/preview") => post(preview_one).with_state(state.clone()),
+        (_, "/v2/changes/{id}/withdraw") => post(withdraw).with_state(state.clone()),
+        (_, "/v2/changes/{id}/apply") => post(apply).with_state(state.clone()),
+        _ => return None,
+    })
+}
+
+fn approvals_route(
+    path: &str,
+    state: &crate::approvals_api::ApprovalsState,
+) -> Option<MethodRouter> {
+    use crate::approvals_api::{cancel, decide, list};
+    Some(match path {
+        "/v2/approvals" => get(list).with_state(state.clone()),
+        "/v2/approvals/{id}" => get(crate::approvals_api::get).with_state(state.clone()),
+        "/v2/approvals/{id}/decide" => axum::routing::post(decide).with_state(state.clone()),
+        "/v2/approvals/{id}/cancel" => axum::routing::post(cancel).with_state(state.clone()),
+        _ => return None,
+    })
 }
 
 /// Best effort: `logs/startup-failure.json` (F07 §3.5).
@@ -1495,9 +1671,11 @@ async fn safe_mode_at_start(
 }
 
 /// The operator's fix when the current generation is unusable. This build
-/// never falls back to `good` (T04 §4.3 status), so while a different good
-/// generation may still work the fix is to roll back to it, never a reset
-/// or a restore (#274 review); `otherwise` when there is no such one.
+/// never falls back to `good` by itself (T04 §4.3 status), so while a
+/// different good generation may still work the fix is to roll back to it,
+/// never a reset or a restore (#274 review); the rollback works on a
+/// damaged current too (T08 §4.10, tested in `tests/step8.rs`).
+/// `otherwise` when there is no such one.
 fn unusable_generation_fix(
     current: Option<GenerationId>,
     good: Option<GenerationId>,
@@ -1548,11 +1726,10 @@ fn activate_generation(
         );
         fail(message, unusable_generation_fix(current, good, &otherwise))
     })?;
-    // A new factory layer (T08-14). Until the reload ports run the
-    // verification at start (T04-11 part 2, T08-9), an unverified update
-    // and a dropped overlay are only logged, on every start until the
-    // generation has a verification result (`Started` derives both from
-    // the store each time).
+    // A new factory layer (T08-14). An unverified update is verified once
+    // the kernel serves (`activation::verify_at_start`); until it has a
+    // result, it and a dropped overlay are logged on every start
+    // (`Started` derives both from the store each time).
     if let Some(reason) = &started.overlay_dropped {
         tracing::warn!(
             generation = %started.current,
@@ -1563,7 +1740,7 @@ fn activate_generation(
     if started.unverified_update {
         tracing::warn!(
             generation = %started.current,
-            "the current generation is a factory update without a verification result (T08-9)"
+            "the current generation is a factory update without a verification result: it is verified once the kernel serves (T08-9)"
         );
     }
     let good = store.pointers().ok().and_then(|p| p.good);
@@ -1884,6 +2061,13 @@ struct HealthState {
     /// Whether the executor service opened (T06-10): one that did not is
     /// its own reason in the health body (#349 review).
     executor_open: bool,
+    /// A drift escalation (T08 §4.9) makes the status at most `degraded`.
+    drift: Arc<crate::drift::DriftGuard>,
+    /// The drift scan's effective interval (`drift.interval_seconds`).
+    drift_interval: Duration,
+    /// F06 §3.2's `generation` (T04-12): a failed verification of the
+    /// current generation makes the status `degraded`.
+    generation: Arc<crate::health_generation::GenerationView>,
 }
 
 /// The posture in force as `GET /v2/health` summarizes it (F06 §3.2).
@@ -1920,25 +2104,24 @@ async fn health(
     } else {
         json!(safe_mode)
     };
-    // F06 §3.2: the first that holds.
-    let status = if stopped {
-        "stopped"
-    } else if !writable {
-        "audit_unwritable"
-    } else if in_safe_mode {
-        "safe_mode"
-    } else {
-        // At most `degraded` while a startup step is not run
-        // (`PENDING_STEPS`, also listed in `daemon.started`) or the
-        // executor service did not open (#349 review).
-        #[allow(clippy::const_is_empty)] // empty once every step runs
-        let pending = !PENDING_STEPS.is_empty();
-        if pending || !s.executor_open {
-            "degraded"
-        } else {
-            "ok"
-        }
-    };
+    let drift = s.drift.escalation();
+    // Numbers and flags only: the same for every principal (F06 §3.7).
+    let generation = s.generation.get().await;
+    // F06 §3.2: the first that holds. At most `degraded` while a startup
+    // step is not run (`PENDING_STEPS`, also listed in `daemon.started`),
+    // the executor service did not open (#349 review), drift is escalated
+    // (T08 §4.9), or the current generation failed its verification
+    // (T04-12: a person rolls back or fixes it).
+    #[allow(clippy::const_is_empty)] // empty once every step runs
+    let status = crate::health_generation::status(&crate::health_generation::StatusFacts {
+        stopped,
+        audit_writable: writable,
+        safe_mode: in_safe_mode,
+        steps_pending: !PENDING_STEPS.is_empty(),
+        executor_open: s.executor_open,
+        drift_escalated: drift.is_some(),
+        current_verified: generation.and_then(|g| g.current_verified),
+    });
     let tail = s
         .writer
         .heads()
@@ -1956,10 +2139,22 @@ async fn health(
         "image": null,
         "stopped": {"active": stopped, "since": stop.since, "by": stop.by},
         "safe_mode": safe_mode,
-        "generation": null,
+        "generation": generation,
         "approvals": null,
         "posture": posture_summary(&s.context),
         "executor": {"open": s.executor_open},
+        // Counts only: the body is the same for every principal (F06 §3.2).
+        "drift": {
+            "escalated": drift.is_some(),
+            "since": drift.as_ref().map(|d| d.since),
+            "unreverted": drift.as_ref().map_or(0, |d| d.unreverted.len()),
+            "truncated": drift.as_ref().map_or(0, |d| d.truncated.len()),
+            // ADR 0007: clean only as of the last completed scan; `null`
+            // before the first (F06 §3.2).
+            "checked_at": s.drift.checked_at(),
+            // The effective `drift.scan_interval_seconds` (T08 §4.9).
+            "interval_seconds": s.drift_interval.as_secs(),
+        },
         "audit": {"tail_seq": tail.as_ref().map(|t| t.seq), "tail_hash": tail.map(|t| t.hash),
                   "writable": writable},
         "disk": null,
@@ -2016,6 +2211,30 @@ impl Booted {
     }
 
     /// Each served row with its handler.
+    /// What `/v2/approvals` needs (F04 §5).
+    fn approvals_state(&self) -> crate::approvals_api::ApprovalsState {
+        crate::approvals_api::ApprovalsState {
+            broker: self.approvals.clone(),
+            owns: {
+                let sessions = self.session_service.clone();
+                Arc::new(move |id| sessions.as_ref().is_some_and(|s| s.harness_owns(id)))
+            },
+            stopped: Arc::clone(&self.stopped),
+            agents: vec![self.accounts.harness, self.accounts.tool],
+            // Check 2's base, from step 7's link at each decision (the
+            // connection current then), never copied here once: the link
+            // reconnects, and a new handshake may report another base
+            // (#287 re-review). Only a delegated helper's base counts.
+            cgroup_base: {
+                let helper = self.helper.clone();
+                Arc::new(move || {
+                    crate::approvals_api::delegated_cgroup_base(helper.handshake().as_deref())
+                })
+            },
+            origin: self.origin_check,
+        }
+    }
+
     fn routes(&self) -> Vec<(&'static endpoints::Endpoint, MethodRouter)> {
         let health_state = HealthState {
             started_at: self.started_at,
@@ -2024,6 +2243,9 @@ impl Booted {
             writer: self.writer.clone(),
             safe_mode: self.safe_mode.clone(),
             executor_open: self.executor.is_some(),
+            drift: Arc::clone(&self.drift),
+            drift_interval: self.drift_interval,
+            generation: Arc::clone(&self.generation_view),
             volume_schema: match &self.volume {
                 VolumeStatus::Initialized { version } | VolumeStatus::Current { version } => {
                     *version
@@ -2034,7 +2256,7 @@ impl Booted {
         let tasks = crate::task_routes(Arc::new(self.tasks.clone()));
         let secrets = crate::secrets::SecretsState {
             store: Arc::clone(&self.secrets),
-            models: Arc::clone(&self.models),
+            gateway: Arc::clone(&self.model_gateway.gateway),
             audit: self.audit.clone(),
         };
         let services = crate::services::ServicesState {
@@ -2048,7 +2270,12 @@ impl Booted {
         let exec = crate::exec::ExecState {
             exec: self.exec.clone(),
         };
+        let approvals = self.approvals_state();
         let changes = self.changes.clone();
+        let harness = crate::harness_route::HarnessState {
+            store: changes.store.clone(),
+            layout: changes.layout.clone(),
+        };
         ENDPOINTS
             .iter()
             .filter_map(|e| {
@@ -2070,6 +2297,9 @@ impl Booted {
                         .find(|(p, _)| *p == path)
                         .map(|(_, r)| r.clone())?,
                     (_, "/v2/secrets") => get(crate::secrets::list).with_state(secrets.clone()),
+                    (_, path) if path.starts_with("/v2/approvals") => {
+                        approvals_route(path, &approvals)?
+                    }
                     (_, "/v2/audit") => get(crate::audit_api::query).with_state(audit.clone()),
                     (_, "/v2/audit/export") => {
                         axum::routing::post(crate::audit_api::export).with_state(audit.clone())
@@ -2078,26 +2308,11 @@ impl Booted {
                         .with_state(Arc::clone(&self.emergency)),
                     (_, "/v2/resume") => axum::routing::post(crate::stop::resume)
                         .with_state(Arc::clone(&self.emergency)),
-                    (Some(m), "/v2/changes") if m == axum::http::Method::POST => {
-                        axum::routing::post(crate::change_routes::submit)
-                            .with_state(changes.clone())
+                    (method, path) if path.starts_with("/v2/changes") => {
+                        change_route(method, path, &changes)?
                     }
-                    (Some(m), "/v2/changes") if m == axum::http::Method::GET => {
-                        get(crate::change_routes::list).with_state(changes.clone())
-                    }
-                    (_, "/v2/changes/{id}") => {
-                        get(crate::change_routes::get_one).with_state(changes.clone())
-                    }
-                    (_, "/v2/changes/{id}/preview") => {
-                        axum::routing::post(crate::change_routes::preview_one)
-                            .with_state(changes.clone())
-                    }
-                    (_, "/v2/changes/{id}/withdraw") => {
-                        axum::routing::post(crate::change_routes::withdraw)
-                            .with_state(changes.clone())
-                    }
-                    (_, "/v2/changes/{id}/apply") => {
-                        axum::routing::post(crate::change_routes::apply).with_state(changes.clone())
+                    (_, "/v2/harness") => {
+                        get(crate::harness_route::get).with_state(harness.clone())
                     }
                     (Some(m), "/v2/secrets/{name}") if m == axum::http::Method::PUT => {
                         axum::routing::put(crate::secrets::put).with_state(secrets.clone())
@@ -2128,6 +2343,26 @@ impl Booted {
             out.push((ListenerKind::Viewer, viewer));
         }
         out
+    }
+
+    /// One round of maintenance: the sessions' (T03 §4.9.4: expiry, idle
+    /// subagents, retention, the audit and the ledger), then the approvals':
+    /// expiry, the cancellation of what can never be decided or used again
+    /// (`ApprovalBroker::cancel_stale`: the items of sessions no longer
+    /// open, which `session_closed` missed, and calls asked under another
+    /// generation or posture), and retention (F04 §5.2). Each part runs
+    /// whatever the others did; failures are logged. [`Booted::serve`] runs
+    /// it every [`MAINTAIN_EVERY`].
+    pub async fn maintain(&self, now: DateTime<Utc>) {
+        self.maintainer().run(now).await;
+    }
+
+    fn maintainer(&self) -> Maintainer {
+        Maintainer {
+            sessions: self.session_service.clone(),
+            approvals: self.approvals.clone(),
+            context: Arc::clone(&self.context),
+        }
     }
 
     /// Stop without serving: write `daemon.stopping` and stop the writer.
@@ -2212,10 +2447,15 @@ impl Booted {
         // the listeners serve.
         self.start_services();
         self.start_scheduler();
-        self.parts = Some(Arc::new(self.kernel_parts()));
+        self.set_parts(Arc::new(self.kernel_parts()));
+        let start_verify = self.verify_at_start();
         let pid_file = self.write_pid_file();
         let (tx, rx) = tokio::sync::watch::channel(false);
+        // T04-11: the drift scan while serving (T08 §4.9).
+        let drift = Arc::clone(&self.drift).watch(self.drift_interval, rx.clone());
         let mut servers = tokio::task::JoinSet::new();
+        // Maintenance every minute until the stop (T03 §4.9.4, F04 §5.2).
+        servers.spawn(self.maintainer().every_minute(rx.clone()));
         for (kind, path, listener) in bound {
             let router = self.router(kind, &guard);
             let mut rx = rx.clone();
@@ -2251,6 +2491,11 @@ impl Booted {
         shutdown.await;
         tracing::info!("shutting down");
         settling.stopped();
+        // A start's verification still running is cut short: its result is
+        // not recorded, so the next start verifies again.
+        if let Some(verifying) = start_verify {
+            verifying.abort();
+        }
         let _ = tx.send(true);
         // A panic would have stopped the posture from being kept current
         // without a word (#313 review).
@@ -2260,8 +2505,24 @@ impl Booted {
             tracing::error!("the posture task panicked; the posture was not kept current");
         }
         // The same for the changes' upkeep (#347 review).
-        self.shut_down(gateway, upkeep, servers, pid_file).await;
+        self.shut_down(gateway, upkeep, servers, (drift, pid_file))
+            .await;
         Ok(())
+    }
+
+    /// The drift scan at shutdown (T04-11, #372 review): the pass in
+    /// progress finishes (its reverts audited, their proposals handed
+    /// over), then the proposals on their way, all within `limit`; what is
+    /// still running then is cut short, and a proposal cut short is
+    /// audited. An adoption cut short is caught up by the next start's
+    /// step 8.
+    async fn stop_drift(&self, mut pass: tokio::task::JoinHandle<()>, limit: Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        if tokio::time::timeout_at(deadline, &mut pass).await.is_err() {
+            tracing::warn!("the drift scan's pass did not finish in time: cut short");
+            pass.abort();
+        }
+        self.drift.finish(deadline).await;
     }
 
     /// The shutdown after the listeners stopped accepting (T04 §4.3),
@@ -2271,7 +2532,7 @@ impl Booted {
         gateway: Option<tokio::task::JoinHandle<()>>,
         upkeep: tokio::task::JoinHandle<()>,
         mut servers: tokio::task::JoinSet<()>,
-        pid_file: bool,
+        (drift, pid_file): (tokio::task::JoinHandle<()>, bool),
     ) {
         // The gateway stops accepting with the control sockets, at once;
         // its requests in flight run on while the services stop.
@@ -2294,7 +2555,13 @@ impl Booted {
                 servers.abort_all();
             }
         };
-        tokio::join!(self.stop_scheduler(SCHEDULER_SHUTDOWN), requests);
+        // The drift scan's pass and proposals finish alongside, within the
+        // same 5 s.
+        tokio::join!(
+            self.stop_scheduler(SCHEDULER_SHUTDOWN),
+            requests,
+            self.stop_drift(drift, SHUTDOWN_GRACE)
+        );
         // TERM, then KILL after each service's grace, in reverse start
         // order (T04 §4.6, shutdown), within SERVICES_SHUTDOWN.
         if let Some(supervisor) = &self.supervisor
@@ -2393,16 +2660,114 @@ impl Booted {
         )
     }
 
+    /// T08 §4.8 step 9 at the start (T04 §4.3 step 8): the current
+    /// generation, when it has no verification result and is a change's or
+    /// a factory update's, checked once the kernel serves
+    /// ([`crate::activation::verify_at_start`]), in the background. A
+    /// change's generation that fails is rolled back, and its record
+    /// settles `rolled_back`; a factory update that fails stays current,
+    /// its failed result the person's item. Not while safe mode holds
+    /// services (their `service.ready` would fail for being held), nor
+    /// without the parts to check against.
+    fn verify_at_start(&self) -> Option<tokio::task::JoinHandle<()>> {
+        use crate::activation::{AtStart, Parts as _, Settle, Settled, verify_at_start};
+        if self.safe_mode.active() {
+            tracing::info!("safe mode: the current generation is not verified at this start");
+            return None;
+        }
+        let parts = Arc::clone(self.parts.as_ref()?);
+        let layout = match crate::start_recovery::layout(&self.paths) {
+            Ok(layout) => layout,
+            Err(e) => {
+                tracing::error!(error = %e.message, "the start's verification has no layout");
+                return None;
+            }
+        };
+        let settle = Settle {
+            store: self.changes.store.clone(),
+            layout,
+            // The executor's package step comes with T08-10 (#380): a
+            // rollback here leaves what the change installed.
+            packages: Arc::new(andromeda_harness::apply::NoPackages),
+            audit: Arc::new(self.audit.clone()),
+            apt_deferred: true,
+        };
+        let paths = self.paths.clone();
+        let changes = self.changes.service.clone();
+        Some(tokio::spawn(async move {
+            let now = Utc::now();
+            let Some(done) = verify_at_start(&settle, &*parts, &paths, now).await else {
+                return;
+            };
+            match done {
+                AtStart::Change {
+                    change,
+                    settled: Settled::RolledBack { failed, .. },
+                } => {
+                    let failures = failed
+                        .failures
+                        .into_iter()
+                        .map(|(check, _)| check)
+                        .collect();
+                    let outcome = crate::changes::Recovered::RolledBack { failures };
+                    if let Err(e) = changes.recovered(change, outcome, Utc::now()).await {
+                        tracing::error!(%change, error = %e, "the rolled-back change's record could not be settled");
+                    }
+                }
+                AtStart::Change {
+                    change,
+                    settled: Settled::Unrecovered { why, .. },
+                } => {
+                    // Current although not verified: the context names it
+                    // (#378 review), its failed result the person's item.
+                    if let Ok(Some(current)) = settle.store.pointers().map(|p| p.current) {
+                        parts.settled(current);
+                    }
+                    tracing::error!(%change, %why, "the current generation failed its verification at the start and was not rolled back: it stays, for a person");
+                }
+                AtStart::Change {
+                    change,
+                    settled: Settled::Verified(_),
+                } => {
+                    if let Err(e) = changes.verified_at_start(change, Utc::now()).await {
+                        tracing::error!(%change, error = %e, "the verified change's record could not say so");
+                    }
+                }
+                other => tracing::info!(outcome = ?other, "the start's verification is done"),
+            }
+        }))
+    }
+
+    /// Steps 13 and 14 are up: activations reload and verify through
+    /// `parts`, the production applier's included (T08-7 part 2).
+    pub fn set_parts(&mut self, parts: Arc<crate::activation::KernelParts>) {
+        self.parts_cell
+            .set(Arc::clone(&parts) as Arc<dyn crate::activation::Parts>);
+        self.parts = Some(parts);
+    }
+
     /// The parts an activation reloads (T04-11): the kernel context, and
     /// steps 13 and 14's supervisor and scheduler as they are now.
     #[must_use]
     pub fn kernel_parts(&self) -> crate::activation::KernelParts {
-        crate::activation::KernelParts::new(
+        let parts = crate::activation::KernelParts::new(
             self.paths.clone(),
             Arc::clone(&self.context),
             self.supervisor.clone(),
             self.scheduler.clone(),
         )
+        .with_gateway(self.model_gateway.ports());
+        match &self.executor {
+            Some(exec) => parts
+                .with_selftests(Arc::clone(exec) as Arc<dyn crate::selftest::SelftestRunner>)
+                .with_present(Arc::new(crate::packages::ExecPackages::new(
+                    Arc::clone(exec),
+                    self.paths.clone(),
+                    Arc::clone(&self.context),
+                    crate::executor::egress_proxy(exec),
+                ))),
+            None => parts,
+        }
     }
 
     /// Shutdown: no new scheduled run; those running are killed, their
@@ -2548,6 +2913,69 @@ impl Booted {
             Services::Failed(e) => {
                 tracing::error!(error = %e, "step 13 started no service");
             }
+        }
+    }
+}
+
+/// What [`Booted::maintain`] works on, cheap to move to its task.
+struct Maintainer {
+    sessions: Option<SessionService>,
+    approvals: crate::approvals::ApprovalBroker,
+    /// The generation and posture now in force.
+    context: Arc<crate::kernel::BootContext>,
+}
+
+impl Maintainer {
+    /// [`Self::run`] every [`MAINTAIN_EVERY`], the first a minute after
+    /// start, until `stop` turns true.
+    async fn every_minute(self, mut stop: tokio::sync::watch::Receiver<bool>) {
+        let stop = async move {
+            let _ = stop.wait_for(|s| *s).await;
+        };
+        tokio::pin!(stop);
+        let mut tick = tokio::time::interval(MAINTAIN_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                () = &mut stop => break,
+                _ = tick.tick() => self.run(Utc::now()).await,
+            }
+        }
+    }
+
+    async fn run(&self, now: DateTime<Utc>) {
+        if let Some(sessions) = &self.sessions {
+            match sessions.maintain(now).await {
+                Ok(report) if !report.failed.is_empty() => {
+                    tracing::warn!(failed = ?report.failed, "session maintenance did not complete");
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "session maintenance did not run"),
+            }
+        }
+        if let Err(e) = self.approvals.expire(now, false).await {
+            tracing::warn!(error = %e, "overdue approvals could not be expired");
+        }
+        // Which sessions are open is the session service's to say: without
+        // it, nothing is cancelled for that.
+        if let Some(sessions) = &self.sessions {
+            let snap = andromeda_runtime::sessions::KernelContext::snapshot(&*self.context);
+            if let Err(e) = self
+                .approvals
+                .cancel_stale(
+                    |id| sessions.is_open(id),
+                    snap.generation,
+                    &snap.posture_digest,
+                    now,
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "stale approvals could not be cancelled");
+            }
+        }
+        if let Err(e) = self.approvals.retain(now).await {
+            tracing::warn!(error = %e, "finished approvals could not be retained");
         }
     }
 }

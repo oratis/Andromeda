@@ -90,6 +90,9 @@ impl Home {
         let factory = dir.0.join("lib/defaults/harness");
         fs::create_dir_all(&factory).unwrap();
         fs::write(factory.join("harness.toml"), "schema = 1\n").unwrap();
+        // An install ships the factory's system skills (none here): without
+        // the directory every scan refuses (`system_skills_missing`).
+        fs::create_dir_all(dir.0.join("lib/defaults/lisa-plugin/system-skills")).unwrap();
         let view = Layout {
             factory_harness: factory,
             factory_lisa: dir.0.join("lib/defaults/lisa-plugin"),
@@ -1474,4 +1477,34 @@ fn names_that_are_not_utf8_beyond_the_budget_go_round_by_round() {
     assert!(p4(&home, 8) >= 2);
     assert!(!home.lisa("skills/zzz/tool.js").exists());
     assert_eq!(fs::read(home.lisa("skills/a/SKILL.md")).unwrap(), b"a\n");
+}
+
+/// #370 review, ADR 0007: an install without the factory's system skills
+/// is broken, not one with none. The scan, a revert and the rescue's view
+/// of what is tracked all refuse with `system_skills_missing`, and the
+/// skill P3 put in place stays. Adversarial: reading the missing directory
+/// as "no system skills" made every `skills/andromeda-*` planted content,
+/// which a revert deletes.
+#[test]
+fn missing_factory_system_skills_refuse_the_scan_and_delete_nothing() {
+    let home = Home::new();
+    home.write("skills/andromeda-system/SKILL.md", b"# andromeda-system\n");
+    fs::remove_dir(home.layout.view.factory_lisa.join("system-skills")).unwrap();
+    let refused = scan(&home.store, &home.layout).unwrap_err();
+    assert_eq!(refused.code(), "system_skills_missing", "{refused}");
+    let refused = home
+        .revert(&["skills/andromeda-system".to_owned()])
+        .unwrap_err();
+    assert_eq!(refused.code(), "system_skills_missing", "{refused}");
+    for refused in [
+        andromeda_harness::apply::tracked_lisa_paths(&home.store, &home.layout).map(|_| ()),
+        andromeda_harness::apply::clear_untracked_lisa(&home.store, &home.layout).map(|_| ()),
+    ] {
+        assert_eq!(refused.unwrap_err().code(), "system_skills_missing");
+    }
+    assert_eq!(
+        fs::read(home.lisa("skills/andromeda-system/SKILL.md")).unwrap(),
+        b"# andromeda-system\n",
+        "nothing deleted"
+    );
 }
