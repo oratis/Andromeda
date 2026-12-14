@@ -204,6 +204,13 @@ def measure(args, report, secrets):
         if report["exceeded_targets"] and budgets["calibrated"]:
             raise RuntimeError("idle budgets exceeded: " + ", ".join(report["exceeded_targets"]))
     except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError):
+        # LISA's web token even when LISA never got ready (#422 review): the
+        # kernel keeps it in kernel/secrets/, and the leak check needs it
+        # before the diagnostics below go into the report.
+        kept = subprocess.run(["docker", "exec", name, "cat", f"{HOME}/kernel/secrets/lisa_web_token"],
+                              capture_output=True, timeout=30)
+        if kept.returncode == 0 and kept.stdout.strip():
+            secrets.append(kept.stdout.decode(errors="replace").strip())
         # What the container said, for the report (the run fails anyway).
         logs = subprocess.run(["docker", "logs", "--tail", "60", name], capture_output=True,
                               text=True, timeout=30)
