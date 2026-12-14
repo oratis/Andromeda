@@ -61,10 +61,14 @@
 [Code exec_not_authorized] This execution has no allowing decision: authorize the call first.
 [Code host_managed] On this platform the host app manages the keys: add or remove them there, not in the guest.
 [Code not_found] No such object: check the id.
+[Code generation_unknown] No such generation: it never existed, or was pruned. Nothing was changed.
 [Code already_exists] It already exists.
 [Code revision_conflict] It changed meanwhile (or is no longer pending): fetch it again and retry.
 [Code generation_conflict] The system moved to another generation meanwhile: review the current generation and propose again.
 [Code approval_digest_mismatch] The item changed or was replaced since you looked at it: open it again and confirm what it says now.
+[Code nothing_to_roll_back] Nothing to roll back: that generation is current, or has the same content.
+[Code drift_pending] Files were changed outside the change pipeline and are not adopted yet: andromedad adopts or reverts them first. Try again shortly; see `andromeda doctor`.
+[Code recovery_pending] An earlier activation was interrupted and is not recovered yet: andromedad recovers it when it next starts. Restart it, then try again.
 [Code invalid_task] The task is not valid.
 [Code invalid_change] The change did not pass validation.
 [Code approval_required] This needs an approval first: find it with `andromeda approvals list`, decide it, then retry.
@@ -73,6 +77,7 @@
 [Code posture_violation] The current isolation posture does not allow this: see `andromeda doctor`.
 [Code action_mismatch] What would run differs from what was authorized, so it was not run.
 [Code authorization_stale] The authorization is too old to execute: authorize the call again.
+[Code package_failed] The package step failed, so nothing took effect: see the change's result and `andromeda doctor`.
 [Code budget_exhausted] The budget is exhausted: see `andromeda usage`.
 [Code limit_exceeded] A count limit was reached (sessions, pending items and the like): finish or close some first.
 [Code sandbox_unavailable] No sandbox backend is available and degrading is not allowed: see `andromeda doctor`.
