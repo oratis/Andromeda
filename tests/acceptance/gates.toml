@@ -218,13 +218,28 @@ profiles = ["cli"]
 [[gate]]
 id = "G-F2"
 milestone = "M3"
-enforced = false
 title = "Every control-plane operation has a CLI equivalent"
+platforms = ["linux-amd64"]
+profiles = ["cli", "gui"]
+
+# T10-20's cli part (v0.2.0, scheme A): every row of andromedad's endpoint
+# table the operator may call has a command that sends it.
+[[gate.part]]
+name = "cli"
+milestone = "M2"
+enforced = true
 script = "crates/andromeda-cli/tests/cli_equivalents.rs"
 workflow = "ci.yml"
 job = "rust"
-platforms = ["linux-amd64"]
-profiles = ["cli", "gui"]
+
+# The interface and `console --viewer` part (F08-A8, F08-A15): v0.3, with
+# T10-16's --viewer, T13 and T14; it extends the same test.
+[[gate.part]]
+name = "viewer"
+enforced = false
+script = "crates/andromeda-cli/tests/cli_equivalents.rs"
+workflow = "ci.yml"
+job = "rust"
 
 [[gate]]
 id = "G-S1"

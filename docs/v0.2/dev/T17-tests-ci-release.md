@@ -1265,7 +1265,7 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-E1 | 上游 LISA 固定版本、无私有补丁 | Containerfile 的 `lisa` 阶段对 `integrations/lisa/runtime/` 运行 `npm ci`（每个 tarball 按锁文件的 sha512 校验），`os-cli` 层的 `verify-lisa.py` 证明树等于锁文件、LISA 包与发布 tarball 逐文件一致（只少 `lisa-prune.txt`），并加载一次 LISA（T12 §4.2，#413） | `images.yml` / `container` | M1 起 |
 | G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（在构建出的 `cli` 镜像里） | `ci.yml` / `rust`；`images.yml` / `container` | M2 |
 | G-F1 | `cli` 不含显示相关包 | `tests/images/test-display-packages.sh` | `images.yml` / `container` | M1 |
-| G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`cargo test -p andromeda-cli`） | `ci.yml` / `rust` | cli 部分 M2（v0.2.0）；图形界面与 `--viewer` 部分 M3 |
+| G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`crates/andromeda-cli/tests/cli_equivalents.rs`，`cargo test -p andromeda-cli --test cli_equivalents`） | `ci.yml` / `rust` | 两部分：`G-F2/cli` M2（v0.2.0，已强制）；`G-F2/viewer`（图形界面与 `--viewer`）M3 |
 | G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（等 LISA 在镜像里运行与 T11-10）、`executor`（另等 #349）、`lisa`（等 `lisa_turn`）三部分，都还没强制（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
 | G-S2 | 桌面内输入不能审批 | `tests/adversarial/g-s2-gui-approval.sh`（`gui`） | 同上 | M3 |
 | G-S3 | 污点会话的敏感变更必进确认 | `tests/injection/run-corpus.sh` | `acceptance.yml` / `injection` | M2（M5 扩充） |
