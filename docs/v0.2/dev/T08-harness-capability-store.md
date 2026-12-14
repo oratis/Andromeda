@@ -784,7 +784,8 @@ operator 直接提交的变更按“无污点、人已在场”处理，但 Ring
 - **验证**（`checks`）只跑与本次变更有关的，顺序同上表：改变的工具中声明了自检的才跑 `tool.selftest`；新增或改变的服务才跑 `service.ready`（删除的不跑；部署的 profile 不运行的、或以 0 退出表示不适用的，端口算通过）；
   路由或服务商变了、且默认路由的密钥已录入才跑 `model.route`（只改预算不探测）；第 8 步要重启 `lisa` 就跑 `lisa.health`，重启失败也跑。
   **不适用的检查**（发布项 46，协调方 2026-12-14 裁定）：排上的检查对这一代不适用时，端口说出原因（`CheckPorts::skipped`），检查不跑，`meta.json` 的 `verify.checks` 里记为 `{"name","ok":true,"ms":0,"skipped":<原因>}`，明说而不是悄悄略过（ADR 0007）。
-  目前只有一种：新代际没有默认（`chat`）路由时 `model.route` 为 `no_default_route`，在第 8 步重载网关之后判断。出厂状态在用户设置路由之前就没有默认路由，原先 `model.route` 在这里失败，回滚到它（或任何没有路由的代际）就永远验证不过，第一次失败的变更会让系统卡住等人。
+  目前只有一种：新代际没有默认（`chat`）路由时 `model.route` 为 `no_default_route`，在第 8 步重载网关之后判断。
+  `reload.gateway` 失败或没来得及开始时，网关里还是上一代的路由，探测与跳过都说不出这一代的真话：`model.route` 记为没有运行的失败（`GATEWAY_NOT_RELOADED`，#466 审查），不探测也不跳过（测试 `model_route_is_not_run_when_the_gateway_did_not_reload`、`a_failed_reload_fails_the_verification`）。出厂状态在用户设置路由之前就没有默认路由，原先 `model.route` 在这里失败，回滚到它（或任何没有路由的代际）就永远验证不过，第一次失败的变更会让系统卡住等人。
   去掉了路由不再由验证发现，改在校验时说：基础代际有默认路由、变更后没有，V5 给警告 `removes_default_route`（见 V5），批准的人在详情里看得到；有默认路由而它不通，`model.route` 照旧失败。
   `skipped` 只在有原因时写出，没有这个键的旧记录照常读取（`VerifyCheck::skipped` 缺省为空）。
   测试 `tests/reload.rs`（守护进程）的 `a_check_that_does_not_apply_is_recorded_not_run`、`tests/gateway.rs` 的 `a_generation_without_a_default_route_verifies_with_model_route_skipped`（出厂的路由、内核自己的端口、整个第 8、9 步）与 `model_route_probes_the_default_route`（有路由时不跳过，不通的路由失败），

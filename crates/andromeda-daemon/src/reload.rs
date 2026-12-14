@@ -165,6 +165,9 @@ pub async fn reload_and_verify(
         outcomes: Vec::new(),
     };
     let lisa_restarted = reload(&plan, reloads, &mut run).await;
+    // A failed reload is recorded, a successful one is not: whether the
+    // gateway holds this generation's routes (#466 review).
+    let gateway_failed = run.outcomes.iter().any(|o| o.name == "reload.gateway");
     for check in checks(
         &plan,
         a,
@@ -174,6 +177,19 @@ pub async fn reload_and_verify(
     ) {
         let own = (check == Check::LisaHealth).then_some(limits.lisa_health);
         let name = check.name();
+        // `model.route` (and whether it applies) is read from the gateway:
+        // when its reload failed or never started, the gateway still holds
+        // the previous generation's routes, and neither a probe nor a skip
+        // would say anything true of this one (#466 review, ADR 0007).
+        if check == Check::ModelRoute && gateway_failed {
+            run.outcomes.push(Outcome {
+                name,
+                failure: Some(GATEWAY_NOT_RELOADED.to_owned()),
+                ms: 0,
+                skipped: None,
+            });
+            continue;
+        }
         if let Some(reason) = ports.skipped(&check) {
             run.outcomes.push(Outcome {
                 name,
@@ -196,6 +212,9 @@ pub async fn reload_and_verify(
         not_run: ports.not_run(),
     }
 }
+
+/// `model.route`'s failure when `reload.gateway` did not succeed.
+pub const GATEWAY_NOT_RELOADED: &str = "not run: reload.gateway did not succeed, so the gateway does not hold this generation's routes";
 
 /// One deadline for steps 8 and 9, and what they recorded.
 struct Run {

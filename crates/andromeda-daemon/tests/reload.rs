@@ -268,6 +268,61 @@ async fn a_check_that_does_not_apply_is_recorded_not_run() {
     assert!(!v.result.ok, "{v:?}");
 }
 
+/// #466 review: when `reload.gateway` failed (here, or never started), the
+/// gateway still holds the previous generation's routes, so `model.route`
+/// is neither probed nor skipped on them: it is recorded not run, saying
+/// why, never `skipped: no_default_route` for routes that are not this
+/// generation's.
+#[tokio::test]
+async fn model_route_is_not_run_when_the_gateway_did_not_reload() {
+    let (_store, lock) = locked();
+    let a = Activation {
+        kinds: kinds(&[HarnessKind::ModelRoute]),
+        ..Activation::default()
+    };
+    for route_skipped in [None, Some("no_default_route")] {
+        let fake = Fake {
+            key: true,
+            route_skipped,
+            fail: ["gateway".to_owned()].into_iter().collect(),
+            ..Fake::default()
+        };
+        let v = reload_and_verify(
+            &lock,
+            &a,
+            &BTreeSet::new(),
+            &fake,
+            &fake,
+            limits(5_000, 1_000),
+        )
+        .await;
+        assert!(!v.result.ok, "{v:?}");
+        let route = v
+            .result
+            .checks
+            .iter()
+            .find(|c| c.name == "model.route")
+            .expect("recorded");
+        assert!(!route.ok);
+        assert_eq!(route.skipped, None, "{route_skipped:?}");
+        assert!(
+            v.failures
+                .iter()
+                .any(|(name, why)| name == "model.route" && why.contains("reload.gateway")),
+            "{:?}",
+            v.failures
+        );
+        assert!(
+            !fake
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("check model.route")),
+            "{:?}",
+            fake.calls()
+        );
+    }
+}
+
 /// A change nothing reloads or checks (skills): no call, nothing recorded,
 /// and it passes.
 #[tokio::test]
@@ -292,7 +347,9 @@ async fn a_change_of_skills_tells_nobody() {
 }
 
 /// A reload that fails is a failed `reload.<part>` in the result, so the
-/// change rolls back; the other parts and the checks still run.
+/// change rolls back; the other parts and the checks still run, but for
+/// `model.route`, which reads the gateway and is recorded not run when its
+/// reload failed (#466 review).
 #[tokio::test]
 async fn a_failed_reload_fails_the_verification() {
     let (_store, lock) = locked();
@@ -316,15 +373,23 @@ async fn a_failed_reload_fails_the_verification() {
     .await;
     assert!(!v.result.ok);
     let failed: Vec<_> = v.result.checks.iter().filter(|c| !c.ok).collect();
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].name, "reload.gateway");
+    assert_eq!(
+        failed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        ["reload.gateway", "model.route"]
+    );
     assert_eq!(
         v.failures,
-        [("reload.gateway".to_owned(), "gateway failed".to_owned())]
+        [
+            ("reload.gateway".to_owned(), "gateway failed".to_owned()),
+            (
+                "model.route".to_owned(),
+                andromeda_daemon::reload::GATEWAY_NOT_RELOADED.to_owned()
+            ),
+        ]
     );
     let calls = fake.calls();
     assert!(calls.iter().any(|c| c.starts_with("check policy.load")));
-    assert!(calls.iter().any(|c| c.starts_with("check model.route")));
+    assert!(!calls.iter().any(|c| c.starts_with("check model.route")));
 }
 
 /// The gateway reports new launch arguments for LISA: `lisa` restarts
