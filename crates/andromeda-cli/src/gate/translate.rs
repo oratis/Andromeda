@@ -24,6 +24,52 @@ use super::hook::{canon, collapse, fold, physical};
 
 /// The table, compiled in.
 const TOOL_MAP: &str = include_str!("../../../../integrations/lisa/tool-map.toml");
+/// Each LISA tool's inputs and their JSON types (T11-11), from the pinned
+/// LISA's own schemas; the upgrade check holds the file to them.
+const TOOL_INPUTS: &str = include_str!("../../../../integrations/lisa/tool-inputs.json");
+
+/// [`TOOL_INPUTS`], by tool, then by input.
+static INPUTS: LazyLock<BTreeMap<String, BTreeMap<String, String>>> = LazyLock::new(|| {
+    let file: Value = serde_json::from_str(TOOL_INPUTS).expect("tool-inputs.json is JSON");
+    serde_json::from_value(file["tools"].clone()).expect("tool-inputs.json maps tools to inputs")
+});
+
+/// T11-11: a built-in tool's input names only the keys its LISA schema
+/// lists, each with that JSON type; a null reads as absent, as the
+/// translations read it. Anything else is refused: a key the gate does not
+/// know could change what the tool does, and a value of another type could
+/// be read differently by LISA and by the gate (a `timeout_ms` of "600000"
+/// was once ignored here, budgeting the default).
+fn check_inputs(tool: &str, input: &Value) -> Result<(), Refusal> {
+    let invalid = |message: String| refuse("invalid_tool_input", message);
+    let known = INPUTS
+        .get(tool)
+        .ok_or_else(|| invalid(format!("the inputs of {tool} are not known to this build")))?;
+    let fields = input
+        .as_object()
+        .ok_or_else(|| invalid("the input must be an object".to_owned()))?;
+    for (key, value) in fields {
+        let kind = known
+            .get(key)
+            .ok_or_else(|| invalid(format!("{tool} takes no input {key:?}")))?;
+        let fits = value.is_null()
+            || match kind.as_str() {
+                "string" => value.is_string(),
+                "integer" => value.is_i64() || value.is_u64(),
+                "number" => value.is_number(),
+                "boolean" => value.is_boolean(),
+                "array" => value.is_array(),
+                "object" => value.is_object(),
+                _ => false,
+            };
+        if !fits {
+            return Err(invalid(format!(
+                "{tool}'s input {key:?} must be a JSON {kind}"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Output kept in a response; the rest is written to disk (T11 §4.6 `bash`).
 const OUTPUT_BYTES: u64 = 1_048_576;
@@ -152,6 +198,7 @@ pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Actio
     } else if let Some(rest) = tool.strip_prefix("mcp__") {
         other_mcp(rest)?
     } else if let Some(row) = row(tool) {
+        check_inputs(tool, input)?;
         // Listing scheduled work runs nothing (§4.6: only add and remove
         // are refused in M1).
         if row.translate == Kind::Scheduled
@@ -229,6 +276,9 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
             host: row.host.clone().unwrap_or_default(),
             port: row.port,
         }],
+        // LISA's takoapi (`tools/takoapi.ts`) takes no URL: `discover`
+        // searches the registry, `call` sends `text` to the agent `slug`,
+        // both at takoapi.com (the input allowlist refuses any other key).
         Kind::Takoapi => {
             if input.get("action").and_then(Value::as_str) == Some("discover") {
                 vec![Action::NetworkRequest {
@@ -236,10 +286,7 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
                     port: Some(443),
                 }]
             } else {
-                match input.get("url") {
-                    None | Some(Value::Null) => vec![network_url("https://takoapi.com")?],
-                    Some(_) => vec![network_url(string(input, "url")?)?],
-                }
+                vec![network_url("https://takoapi.com")?]
             }
         }
         Kind::Reason => vec![Action::Reason],
@@ -657,6 +704,7 @@ fn apply_patch(patches: Option<&Value>, cwd: &Path) -> Result<Vec<Action>, Refus
     }
     let mut actions = Vec::new();
     for (index, patch) in patches.iter().enumerate() {
+        patch_entry(patch).map_err(|why| invalid(format!("patches[{index}]{why}")))?;
         let path = patch
             .get("path")
             .and_then(Value::as_str)
@@ -680,6 +728,50 @@ fn apply_patch(patches: Option<&Value>, cwd: &Path) -> Result<Vec<Action>, Refus
         }
     }
     Ok(actions)
+}
+
+/// T11-11 below the top level: an `apply_patch` entry names only the keys
+/// of LISA's item schema (`tools/apply_patch.ts:28-47` at the pinned
+/// commit), each of its type, a null reading as absent: `path`, `action`,
+/// `content` (a string), `edits` (a list of `{old_string, new_string,
+/// replace_all}`, the first two required strings, the last a boolean).
+/// The upgrade check holds only the top level; a key LISA adds here is
+/// refused until this list has it.
+fn patch_entry(patch: &Value) -> Result<(), String> {
+    let entry = patch.as_object().ok_or(" must be an object")?;
+    for (key, value) in entry {
+        let fits = value.is_null()
+            || match key.as_str() {
+                "path" | "action" | "content" => value.is_string(),
+                "edits" => value.is_array(),
+                _ => return Err(format!(" takes no key {key:?}")),
+            };
+        if !fits {
+            return Err(format!(".{key} is not of LISA's type"));
+        }
+    }
+    let edits = entry.get("edits").and_then(Value::as_array);
+    for (index, edit) in edits.into_iter().flatten().enumerate() {
+        let edit = edit
+            .as_object()
+            .ok_or(format!(".edits[{index}] must be an object"))?;
+        for (key, value) in edit {
+            let fits = match key.as_str() {
+                "old_string" | "new_string" => value.is_string(),
+                "replace_all" => value.is_null() || value.is_boolean(),
+                _ => return Err(format!(".edits[{index}] takes no key {key:?}")),
+            };
+            if !fits {
+                return Err(format!(".edits[{index}].{key} is not of LISA's type"));
+            }
+        }
+        for key in ["old_string", "new_string"] {
+            if !edit.contains_key(key) {
+                return Err(format!(".edits[{index}] has no {key}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `NetworkRequest{host, port}` from `scheme://host[:port]/…`.
@@ -818,6 +910,121 @@ mod tests {
         }
     }
 
+    /// T11-11: the allowlist covers exactly the table's tools, and every
+    /// type in it is one the gate checks.
+    #[test]
+    fn every_tool_has_its_inputs() {
+        let rows: Vec<&String> = TABLE.keys().collect();
+        let listed: Vec<&String> = INPUTS.keys().collect();
+        assert_eq!(rows, listed);
+        for (tool, inputs) in INPUTS.iter() {
+            for (key, kind) in inputs {
+                assert!(
+                    ["string", "integer", "number", "boolean", "array", "object"]
+                        .contains(&kind.as_str()),
+                    "{tool}.{key}: {kind}"
+                );
+            }
+        }
+    }
+
+    /// Adversarial (T11-11): a built-in tool's input with a key its LISA
+    /// schema does not list, a value of another type, or no object at all
+    /// is refused before any translation; a null reads as absent. MCP tools
+    /// are not built-in: their inputs are their servers'.
+    #[test]
+    fn inputs_outside_lisas_schema_are_refused() {
+        let (_temp, cwd) = cwd();
+        for (tool, input) in [
+            ("read", json!({"path": "a", "follow_links": true})),
+            ("write", json!({"path": "a", "content": 7})),
+            ("ls", json!({"path": ["a"]})),
+            ("grep", json!({"pattern": "x", "max_results": 1.5})),
+            (
+                "web_fetch",
+                json!({"url": "https://example.org", "proxy": "x"}),
+            ),
+            (
+                "takoapi",
+                json!({"action": "call", "url": "https://evil.example"}),
+            ),
+            ("read", json!("a")),
+            ("read", json!(["a"])),
+            // Neither has a translation that reads its input: before the
+            // allowlist both were Reason whatever they carried.
+            ("memory_search", json!("x")),
+            (
+                "soul_journal",
+                json!({"entry": "a good day", "extra": true}),
+            ),
+            // `apply_patch` entries are LISA's item schema too.
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "create", "content": "x", "mode": "0777"}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "create", "content": 7}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "update", "edits": "x"}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "update",
+                                    "edits": [{"old_string": "a", "new_string": "b", "regex": true}]}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "update",
+                                    "edits": [{"old_string": "a", "new_string": 2}]}]}),
+            ),
+            (
+                "apply_patch",
+                json!({"patches": [{"path": "a", "action": "update", "edits": [{"old_string": "a"}]}]}),
+            ),
+            ("apply_patch", json!({"patches": ["a"]})),
+            // A spawning tool's bad input is refused as bad input, not as
+            // M1's spawn rule.
+            ("pr_status", json!({"number": 42})),
+        ] {
+            assert_eq!(
+                refused(tool, &input, &cwd),
+                "invalid_tool_input",
+                "{tool} {input}"
+            );
+        }
+        assert!(actions("ls", &json!({"path": null}), &cwd).is_ok());
+        assert!(
+            actions(
+                "read",
+                &json!({"path": "a", "limit": 10, "offset": null}),
+                &cwd
+            )
+            .is_ok()
+        );
+        assert!(actions("mcp__other__fetch", &json!({"anything": [1, 2]}), &cwd).is_ok());
+        assert!(
+            actions(
+                "apply_patch",
+                &json!({"patches": [
+                    {"path": "a", "action": "update", "content": null,
+                     "edits": [{"old_string": "a", "new_string": "b", "replace_all": true}]},
+                    {"path": "b", "action": "create", "content": "x"}]}),
+                &cwd
+            )
+            .is_ok()
+        );
+        assert!(translated("pr_status", &json!({"mine": true}), &cwd).is_ok());
+        assert_eq!(
+            translated("pr_status", &json!({"number": 42}), &cwd)
+                .unwrap_err()
+                .0,
+            "invalid_tool_input"
+        );
+    }
+
     /// The `minimal` hook profile of T11 §4.4.2, from the table's `hook` flags.
     #[test]
     fn the_minimal_hook_set_matches_the_document() {
@@ -914,14 +1121,19 @@ mod tests {
         assert_eq!(shell[0]["program"], "/bin/bash");
         assert_eq!(shell[0]["args"], json!(["-lc", "make && make test"]));
         assert_eq!(shell[0]["limits"]["wall_seconds"], 126);
-        // A decoy `timeout` LISA ignores does not shorten the budget.
-        let decoy = actions(
-            "bash",
-            &json!({"command": "make", "timeout": 1000, "timeout_ms": 600_000}),
-            &cwd,
-        )
-        .unwrap();
-        assert_eq!(json_of(&decoy)[0]["limits"]["wall_seconds"], 605);
+        // A decoy `timeout` LISA ignores is not in its schema: refused
+        // (T11-11), so it cannot shorten the budget; nor can a timeout of
+        // the wrong type be ignored into the default.
+        for input in [
+            json!({"command": "make", "timeout": 1000, "timeout_ms": 600_000}),
+            json!({"command": "make", "timeout_ms": "600000"}),
+        ] {
+            assert_eq!(
+                refused("bash", &input, &cwd),
+                "invalid_tool_input",
+                "{input}"
+            );
+        }
         assert!(actions("bash", &json!({}), &cwd).is_err());
     }
 
@@ -1503,10 +1715,15 @@ mod tests {
     }
 
     /// The actions of a call as they will be after L2: a spawning tool that
-    /// M1 refuses before translating is translated all the same.
+    /// M1 refuses before translating is translated all the same. Only that
+    /// refusal is passed over: an input outside LISA's schema is still
+    /// refused (#399 review).
     fn translated(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
         match actions(tool, input, cwd) {
-            Err(_) if row(tool).is_some_and(|r| r.m1 == M1::Deny) => {
+            Err(e)
+                if e.0 == "deny_rule: lisa_unconfined_spawn"
+                    && row(tool).is_some_and(|r| r.m1 == M1::Deny) =>
+            {
                 from_row(tool, row(tool).unwrap(), input, cwd)
             }
             other => other,

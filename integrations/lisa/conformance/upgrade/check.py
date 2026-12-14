@@ -13,6 +13,8 @@
   (UNREGISTERED, names read from LISA by the probe), has a row in
   tool-map.toml (a missing row fails: `andromeda gate` could not translate
   the tool); a row for any other tool fails too;
+- each tool's inputs and their JSON types are integrations/lisa/tool-inputs.json,
+  the gate's input allowlist (T11-11; `--update-snapshot` rewrites it);
 - the bwrap argv LISA builds for the deployed configuration is the snapshot
   in bwrap.json, which the shim's parser is tested against
   (crates/andromeda-cli/src/shim): a new argv fails here until the shim and
@@ -57,6 +59,8 @@ SANDBOX = {"mode": "workspace-write", "allowNetwork": True}
 UNREGISTERED = {"task"}
 
 
+# The JSON types the gate's input allowlist can check (gate/translate.rs).
+JSON_TYPES = {"string", "integer", "number", "boolean", "array", "object"}
 # The tool-map kinds whose translation reads `field` from the input.
 FIELD_KINDS = {"read_file", "inspect", "write_file", "apply_patch", "network_url"}
 # What the gate reads of a `bash` call: the command, and its timeout in ms.
@@ -153,6 +157,24 @@ def main():
     if {"category": patch["category"], "targets": patch["targets"]} != patch_case["warden"]:
         failures.append(f"LISA classifies apply-patch-input.json as {patch['category']} on "
                         f"{patch['targets']}, the file says {patch_case['warden']}")
+    # The gate's input allowlist (T11-11): each tool's inputs and their JSON
+    # types, exactly as LISA's schemas give them.
+    inputs_file = LISA_DIR / "tool-inputs.json"
+    inputs = json.loads(inputs_file.read_text())
+    if args.update_snapshot:
+        inputs["tools"] = probe["input_types"]
+        inputs_file.write_text(json.dumps(inputs, indent=2, ensure_ascii=False) + "\n")
+        print("tool-inputs.json rewritten from the probe; review what the gate now accepts")
+    elif inputs["tools"] != probe["input_types"]:
+        for name in sorted(set(inputs["tools"]) | set(probe["input_types"])):
+            was, now = inputs["tools"].get(name), probe["input_types"].get(name)
+            if was != now:
+                failures.append(f"{name}'s inputs are {json.dumps(now)} in LISA, tool-inputs.json says "
+                                f"{json.dumps(was)} (--update-snapshot)")
+    for name, types in probe["input_types"].items():
+        for key, kind in types.items():
+            if kind not in JSON_TYPES:
+                failures.append(f"{name}.{key} has a schema type the gate cannot check: {kind!r}")
     expected = json.loads((HERE / "bwrap.json").read_text())
     if args.update_snapshot:
         (HERE / "bwrap.json").write_text(json.dumps(probe["bwrap"], indent=2) + "\n")

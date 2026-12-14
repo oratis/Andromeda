@@ -558,7 +558,10 @@ M1 拒绝的原生 spawn 工具在表里写 `execute_program`（程序名为 `gi
 第三方 `mcp__<server>__<t>` 与表里没有的工具，操作名都是 Warden 对工具名的类别（[`gate/warden.rs`](../../../crates/andromeda-cli/src/gate/warden.rs) 移植 `classify.ts` 的 `nameTokens` 与 `categoryFromName`，词表照抄）：`credential`、`purchase`、`delete`、`send`、`publish`，推断不出时为 `write`。于是 T02 的 `human_only`（`purchase`、`credential`）与授权永不覆盖这两种操作的规则，作用在 Warden 认定的那些调用上（#344 评审）。gate 看不到 MCP 工具的 annotations（钩子只带名称与输入）：没有 `readOnlyHint`，名称像只读的工具也是 `write`（Warden 带着提示可能说 `read`）；没有 `destructiveHint`，Warden 会把 `read`/`write` 改成 `delete` 的地方 gate 说 `write`。后者是 gate 唯一不更严的地方，但 T02 对 `ExternalCall` 的 `delete` 与 `write` 处理相同（都要确认，都不是 `human_only`，授权都可覆盖），判定不变。未知工具的服务名带上工具名（`lisa.<工具名>`），一次授权只覆盖这一个工具。移植与 LISA 自己的分类器对同一份 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 比对（每个词表的每个词至少一个名称），词表本身也与 LISA 构建出的 `classify.js` 比对（§6）；`mcp__andromeda__andromeda_exec`
 按 T09 §4.5.1 的公式生成 `Execute`，只认 T09 §4.5.3 的输入（多余的键、`argv` 与 `command` 同时给或都不给、`timeout_seconds` 不在 1–3600、`network`/`env` 类型不对都拒绝）；
 T09 §4.5.1 封闭列表里的其余 `andromeda` 工具为 `Reason`，不在列表里的 `mcp__andromeda__<名>`（例如用户自配的同名服务器）按第三方工具处理。表里 `hook = true` 的工具集合等于 §4.4.2 的 `minimal` 匹配列表（测试锁定）。
-尚未做的（启用 `full` 档之前必须补上，T11-11）：其余工具按行声明带类型的输入白名单，未知键与类型不符一律拒绝；钩子测试改为解析随仓库提供的 `hooks.minimal.json` 的 matcher（含 `mcp__.+`），检查每个 `hook = false` 的行都匹配不上（#120 合并后）。
+**带类型的输入白名单**（T11-11）：每个内置工具的输入键与 JSON 类型取自固定的 LISA 自己的 schema，存在 [`tool-inputs.json`](../../../integrations/lisa/tool-inputs.json)（61 个工具，含 `registry` 外的 `task`），编进 `andromeda`；gate 在翻译前拒绝 schema 没列的键与类型不符的值（`invalid_tool_input`），`null` 当作没给（与各翻译读它的方式一致）；
+`apply_patch` 的每个条目同样按 LISA 的条目 schema（`tools/apply_patch.ts:28-47`）检查：只认 `path`、`action`、`content`（字符串）、`edits`（`{old_string, new_string, replace_all}` 的列表，前两个是必需的字符串，最后一个是布尔），别的键（如 `mode`）与类型不符都拒绝；升级检查只核对顶层，条目里 LISA 新增的键在这里加上之前一律拒绝；MCP 工具不在此列，其输入归各自的服务器。升级检查要求这个文件与 LISA 的 schema 完全相等，`check.py --update-snapshot` 重写它，改动按代码评审。这样 `bash` 的 `timeout_ms` 写成字符串、`takoapi` 带一个 `url`（LISA 没有这个键，gate 原来会读它）都在翻译前被拒绝。映射文件里五个用例的输入改成了 LISA 真实的形状（`social_compose` 的 `{action, draft}`、`takoapi` 的 `{action, slug, text}`、`pr_status` 的 `{mine}`、`github` 的 `issue_list` 带 `state`；LISA 的 `github` 没有建发布的动作，原来的 `create_release` 用例换成 `pr_merge`，id 为 `github_pr_merge_confirms`），`actions` 与 `expect` 不变。
+映射用例的翻译测试只跳过 M1 的原生 spawn 拒绝（`deny_rule: lisa_unconfined_spawn`），输入不合 schema 照样失败（#399 评审）。
+尚未做的（T11-11）：钩子测试改为解析随仓库提供的 `hooks.minimal.json` 的 matcher（含 `mcp__.+`），检查每个 `hook = false` 的行都匹配不上（#120 合并后）。
 
 ### 4.7 会话生命周期映射
 
@@ -958,6 +961,7 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
   它固定了会让参数随主机变化的一切：受保护的 `warden` 目录、`TMPDIR`、一个回答 `--version` 的 `bwrap` 替身、`process.platform`，临时路径写作 `<home>`、`<tmp>`。
   结果必须等于 [`bwrap.json`](../../../integrations/lisa/conformance/upgrade/bwrap.json)；垫片的解析器 `shim::bwrap_call` 对同一份快照有单元测试 `the_pinned_lisas_bwrap_argv_is_read`，所以参数一变，两边要一起改。
   快照里的 `no_network_bash` 带 `--unshare-net`，垫片拒绝它：LISA 只在 `LISA_SANDBOX_NETWORK=0` 时加这个参数，而这个变量在 `NEVER` 名单里，部署里不会出现。
+- **工具输入快照**：probe 导出每个工具 schema 的输入键与 JSON 类型，必须等于 [`tool-inputs.json`](../../../integrations/lisa/tool-inputs.json)（gate 的输入白名单，§4.6）；出现 gate 查不了的类型也失败。
 - 失败的检查会说出哪一项不同，参数以 JSON 打印；probe 自己失败时打印它的 stderr；`check.py --update-snapshot` 重写 `bwrap.json`（先改垫片）；probe 用完删除它的临时目录。
   故意删掉一行 `tool-map.toml`、加一行注册表里没有的工具、改动一处快照，都已核对确实失败。
 - **插件布局与钩子语义**（[`plugin.mjs`](../../../integrations/lisa/conformance/upgrade/plugin.mjs)，`lisa-compat` 在升级检查之前跑它）：
