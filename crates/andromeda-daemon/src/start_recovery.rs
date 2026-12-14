@@ -25,10 +25,17 @@
 //!   [`forgive`] takes back the attempt of a start that ended for a reason
 //!   the generation is not to blame for.
 //!
-//! The executor starts after step 8 (step 7 and later), so nothing here
-//! runs the package step: an interrupted apply's packages stay as they are
-//! (its journal says so and stays until they are undone), and a rollback
-//! made here leaves what the change installed, and says so.
+//! The executor starts after step 8 (step 7 and later), so step 8 itself
+//! runs no package step: an interrupted apply whose package step ran keeps
+//! its journal, and a rollback made here leaves what the change installed,
+//! and says so. Once the executor is open, [`recover_packages`] (boot,
+//! before the change service) recovers those journals again with the real
+//! step (#380 review): an undo that works clears the journal; one that
+//! fails, or packages nobody can tell about, are recorded for the operator
+//! (`generation.rolled_back`, reason `interrupted_apply`, `packages_left`)
+//! and the journal is acknowledged. That is one try per start: with the
+//! helper not connected the undo fails and the packages go to the operator
+//! at once, so no journal refuses every later apply.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
@@ -38,7 +45,8 @@ use std::time::Duration;
 use andromeda_core::{ChangeId, GenerationId, Paths, Principal};
 use andromeda_harness::PackageDiff;
 use andromeda_harness::apply::{
-    self, Applied, ApplyLayout, Groups, Journal, PackageFailure, PackageRun, PackageStep, Recovery,
+    self, Applied, ApplyLayout, Groups, Journal, PackageFailure, PackageRun, PackageStep,
+    PackagesBack, Recovery,
 };
 use andromeda_harness::store::{GenerationStore, Source};
 use andromeda_runtime::{AuditEvent, AuditLog, Durability};
@@ -64,7 +72,7 @@ pub const KERNEL_SERVICE: &str = "andromedad";
 
 /// Skill text an interrupted fallback's drift scan takes in counts as
 /// tainted (as #336's): nobody can tell which sessions ran meanwhile.
-const ADOPTED_TAINTED: bool = true;
+const ADOPTED_TAINTED: bool = crate::drift::ADOPTED_TAINTED;
 
 /// The package step of step 8: there is none yet.
 struct NotYet;
@@ -107,7 +115,7 @@ fn store_failure(what: &str, e: &dyn std::fmt::Display) -> StartupFailure {
 
 /// The groups LISA-domain files get are those `andromeda-init` gave the
 /// volume: the kernel's (`kernel/`) and the harness's (`LISA_HOME`).
-fn layout(paths: &Paths) -> Result<ApplyLayout, StartupFailure> {
+pub(crate) fn layout(paths: &Paths) -> Result<ApplyLayout, StartupFailure> {
     let gid = |p: &Path| {
         std::fs::metadata(p)
             .map(|m| m.gid())
@@ -593,25 +601,118 @@ async fn adopt_drift(
     else {
         return Ok(false);
     };
-    let generation = adopted.applied.generation;
-    record(
-        audit,
-        "drift.adopted",
-        format!("generation {generation} takes in LISA's skill text"),
-        generation,
-        None,
-        json!({
-            "generation": generation,
-            "previous": adopted.applied.previous,
-            "paths": adopted.paths,
-            "tainted": ADOPTED_TAINTED,
-        }),
-        now,
-    )
-    .await?;
+    // The same record as the running daemon's drift scan (T04-11).
+    audit
+        .append(
+            crate::drift::adopted_event(&adopted, ADOPTED_TAINTED),
+            Durability::Sync,
+            now,
+        )
+        .await
+        .map_err(|e| crate::boot::audit_failure(&e))?;
     apply::acknowledge(layout, &adopted.applied.change)
         .map_err(|e| store_failure("acknowledging the adoption", &e))?;
     Ok(true)
+}
+
+/// Once the executor serves (after step 7; #380 review blocker): an
+/// interrupted apply whose package step ran kept its journal at step 8,
+/// where nothing could undo the packages yet ([`NotYet`]), and every later
+/// apply would be refused `recovery_pending` for good. Recovered again now
+/// with the real package step (`packages`): an undo that works clears the
+/// journal. One that still fails, or packages nobody can tell about, are
+/// recorded for the operator (`generation.rolled_back`, reason
+/// `interrupted_apply`, with `packages_left`), and then the journal is
+/// acknowledged. An activation still waiting for its record is left to
+/// step 8 of the next start. Failures are logged: the start goes on.
+pub async fn recover_packages(
+    paths: &Paths,
+    audit: &AuditLog,
+    packages: Arc<dyn PackageStep + Send + Sync>,
+    now: DateTime<Utc>,
+) {
+    match journals(&paths.changes_dir()) {
+        Ok(false) => return,
+        Ok(true) => {}
+        Err(e) => {
+            tracing::error!(error = %e.message, "cannot look for interrupted applies after the executor opened");
+            return;
+        }
+    }
+    let (store, layout) = match (
+        GenerationStore::open(&paths.generations_dir()),
+        layout(paths),
+    ) {
+        (Ok(store), Ok(layout)) => (store, layout),
+        (Err(e), _) => {
+            tracing::error!(error = %e, "the store cannot be opened to undo an interrupted apply's packages");
+            return;
+        }
+        (_, Err(e)) => {
+            tracing::error!(error = %e.message, "no layout to undo an interrupted apply's packages");
+            return;
+        }
+    };
+    let run_layout = layout.clone();
+    let recovered =
+        tokio::task::spawn_blocking(move || apply::recover(&store, &run_layout, &*packages)).await;
+    let recovered = match recovered {
+        Ok(Ok(recovered)) => recovered,
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "an interrupted apply's packages could not be undone");
+            return;
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "an interrupted apply's packages could not be undone");
+            return;
+        }
+    };
+    for done in recovered {
+        let left = match &done.outcome {
+            Recovery::RolledBack {
+                packages: PackagesBack::Failed(why),
+                ..
+            } => {
+                tracing::error!(change = %done.journal.change, %why, "an interrupted apply's packages could not be undone: left for the operator");
+                done.journal.packages_planned.clone()
+            }
+            Recovery::RolledBack {
+                packages: PackagesBack::Unknown(left),
+                ..
+            } => {
+                tracing::error!(change = %done.journal.change, ?left, "an interrupted apply's packages may be installed: left for the operator");
+                left.clone()
+            }
+            // Undone (its journal went), nothing run, or an activation
+            // that step 8 records.
+            _ => continue,
+        };
+        let recorded = record(
+            audit,
+            "generation.rolled_back",
+            format!(
+                "an interrupted apply of generation {} is undone; its packages are left for the operator",
+                done.journal.to
+            ),
+            done.current,
+            Some(done.journal.change),
+            json!({
+                "from": done.journal.to,
+                "to": done.current,
+                "reason": "interrupted_apply",
+                "recovered": true,
+                "packages_left": left,
+            }),
+            now,
+        )
+        .await;
+        // Unrecorded, the journal stays: the next start tries again.
+        if recorded.is_ok()
+            && let Err(e) = apply::acknowledge(&layout, &done.journal.change)
+        {
+            tracing::error!(change = %done.journal.change, error = %e, "the interrupted apply's journal could not be removed");
+        }
+    }
 }
 
 async fn record(

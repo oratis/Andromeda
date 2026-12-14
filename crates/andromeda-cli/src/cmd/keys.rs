@@ -49,7 +49,7 @@ use crate::output::{Output, sanitize_line, table, when};
 
 /// Longest key (F01 §3.2's local check), and how much is read to tell.
 const MAX_KEY_BYTES: usize = 8192;
-const READ_LIMIT: usize = MAX_KEY_BYTES + 3;
+pub(crate) const READ_LIMIT: usize = MAX_KEY_BYTES + 3;
 /// The shipped provider registry: the ids `keys add` accepts when
 /// andromedad does not list providers yet.
 const SHIPPED_PROVIDERS: &str = include_str!("../../../andromeda-gateway/builtin/providers.toml");
@@ -117,7 +117,7 @@ pub(crate) fn run(context: &Context, command: &KeysCommand) -> Result<(), CliErr
     }
 }
 
-fn failed(output: Output, exit: u8, message: &KeysMsg) -> CliError {
+pub(crate) fn failed(output: Output, exit: u8, message: &KeysMsg) -> CliError {
     CliError {
         exit,
         code: None,
@@ -126,7 +126,7 @@ fn failed(output: Output, exit: u8, message: &KeysMsg) -> CliError {
     }
 }
 
-fn note(output: Output, message: KeysMsg) {
+pub(crate) fn note(output: Output, message: KeysMsg) {
     output.note(&Msg::Keys(message));
 }
 
@@ -137,7 +137,7 @@ fn secret_name(output: Output, name: &str) -> Result<SecretName, CliError> {
 }
 
 /// T10 §4.6.1's default: the provider id with `-` as `_`, then `_api_key`.
-fn default_name(provider: &ProviderId) -> String {
+pub(crate) fn default_name(provider: &ProviderId) -> String {
     format!("{}_api_key", provider.as_str().replace('-', "_"))
 }
 
@@ -162,7 +162,7 @@ fn shipped(provider: &ProviderId) -> bool {
 }
 
 /// Whether andromedad answered that it does not serve this request yet.
-fn unserved(error: &ClientError) -> bool {
+pub(crate) fn unserved(error: &ClientError) -> bool {
     error.status() == Some(404)
 }
 
@@ -244,7 +244,7 @@ fn confirm(output: Output, prompt: &KeysMsg) -> Result<bool, CliError> {
 
 /// F01 §3.2's local check: 1 to 8192 bytes, each in `0x21..=0x7E`. The
 /// failure names a position, never a byte.
-fn check_key(bytes: &[u8]) -> Result<(), KeysMsg> {
+pub(crate) fn check_key(bytes: &[u8]) -> Result<(), KeysMsg> {
     if bytes.is_empty() {
         return Err(KeysMsg::Empty);
     }
@@ -260,7 +260,7 @@ fn check_key(bytes: &[u8]) -> Result<(), KeysMsg> {
 }
 
 /// The length without one trailing newline (`\n`, or `\r\n`).
-fn chomped(bytes: &[u8]) -> usize {
+pub(crate) fn chomped(bytes: &[u8]) -> usize {
     match bytes {
         [rest @ .., b'\r', b'\n'] | [rest @ .., b'\n'] => rest.len(),
         _ => bytes.len(),
@@ -272,6 +272,16 @@ fn chomped(bytes: &[u8]) -> usize {
 /// blocking, so a FIFO is refused rather than waited on. The error never
 /// repeats the path: it could be a key in the wrong place.
 fn read_file(output: Output, path: &Path) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    read_key_file(output, path, false)
+}
+
+/// [`read_file`], and with `owned` the file must belong to this user or
+/// to root (`setup --key-file`, F01 §3.4), checked on the same open file.
+pub(crate) fn read_key_file(
+    output: Output,
+    path: &Path,
+    owned: bool,
+) -> Result<Zeroizing<Vec<u8>>, CliError> {
     let unreadable = |error: std::io::Error| {
         failed(
             output,
@@ -293,12 +303,25 @@ fn read_file(output: Output, path: &Path) -> Result<Zeroizing<Vec<u8>>, CliError
     if meta.permissions().mode() & 0o077 != 0 {
         return Err(failed(output, exit::USAGE, &KeysMsg::FileExposed));
     }
+    if owned
+        && !owned_by(
+            std::os::unix::fs::MetadataExt::uid(&meta),
+            rustix::process::geteuid().as_raw(),
+        )
+    {
+        return Err(failed(output, exit::USAGE, &KeysMsg::FileNotOwned));
+    }
     let mut out = Zeroizing::new(Vec::with_capacity(READ_LIMIT + 1));
     (&mut file)
         .take(READ_LIMIT as u64)
         .read_to_end(&mut out)
         .map_err(unreadable)?;
     Ok(out)
+}
+
+/// F01 §3.4: a key file belongs to the user running setup, or to root.
+fn owned_by(file_uid: u32, euid: u32) -> bool {
+    file_uid == 0 || file_uid == euid
 }
 
 /// The terminal settings to put back if a signal ends the process while
@@ -421,7 +444,7 @@ fn read_key(
 
 /// `{"value":…,"source":…}` as bytes in a wiped buffer. The key holds only
 /// `0x21..=0x7E` (checked), so `"` and `\` are all there is to escape.
-fn put_body(key: &[u8], source: &str) -> Zeroizing<Vec<u8>> {
+pub(crate) fn put_body(key: &[u8], source: &str) -> Zeroizing<Vec<u8>> {
     let mut body = Zeroizing::new(Vec::with_capacity(2 * key.len() + 48));
     body.extend_from_slice(b"{\"value\":\"");
     for &byte in key {
@@ -438,7 +461,7 @@ fn put_body(key: &[u8], source: &str) -> Zeroizing<Vec<u8>> {
 
 /// No core file can hold the key: the process is not dumpable (Linux) and
 /// its core size limit is 0.
-fn no_core_dumps() {
+pub(crate) fn no_core_dumps() {
     let _ = rustix::process::setrlimit(
         rustix::process::Resource::Core,
         rustix::process::Rlimit {
@@ -666,13 +689,13 @@ fn add(context: &Context, args: &AddArgs) -> Result<(), CliError> {
     }
 }
 
-fn status_of(result: &Value) -> Option<u16> {
+pub(crate) fn status_of(result: &Value) -> Option<u16> {
     result["http_status"]
         .as_u64()
         .and_then(|status| u16::try_from(status).ok())
 }
 
-fn probe_failure(provider: &ProviderId, result: &Value) -> KeysMsg {
+pub(crate) fn probe_failure(provider: &ProviderId, result: &Value) -> KeysMsg {
     KeysMsg::ProbeFailed {
         provider: provider.to_string(),
         kind: sanitize_line(result["error"]["kind"].as_str().unwrap_or("unknown")),
@@ -999,6 +1022,17 @@ fn test(context: &Context, args: &TestArgs) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F01 §3.4: root's file or the caller's own, never another user's
+    /// (as root, setup could read any of them).
+    #[test]
+    fn a_key_file_is_the_callers_or_roots() {
+        assert!(owned_by(0, 1000));
+        assert!(owned_by(1000, 1000));
+        assert!(owned_by(0, 0));
+        assert!(!owned_by(1001, 1000));
+        assert!(!owned_by(1000, 0));
+    }
 
     #[test]
     fn the_local_check_names_positions_not_bytes() {

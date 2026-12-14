@@ -21,6 +21,7 @@ use andromeda_daemon::gateway::KernelLedger;
 use andromeda_daemon::gateway::LisaEnv;
 use andromeda_daemon::gateway::LisaEnvError;
 use andromeda_daemon::gateway::RulesEgress;
+use andromeda_daemon::reload::{CheckPorts, ReloadPorts};
 use andromeda_daemon::startup::StartupFailure;
 use andromeda_executor::egress::{CredentialKind, Decision, EgressGrant, EgressPolicy, Holder};
 use andromeda_executor::proto::SpawnId;
@@ -28,6 +29,7 @@ use andromeda_gateway::meter::{Attribution, ModelUsageRecord, UsageBy, UsageLedg
 use andromeda_gateway::upstream::Outcome;
 use andromeda_gateway::usage::{Source, Tokens};
 use andromeda_gateway::{FileBackend, SecretSource, SecretStore, SecretValue, TokenLabel};
+use andromeda_harness::reload::Check;
 use andromeda_runtime::sessions::KernelContext;
 use chrono::{DurationRound as _, Utc};
 use support::Fixture;
@@ -286,8 +288,8 @@ async fn an_emergency_stop_revokes_lisas_token_and_issues_none() {
 
 /// `Booted::serve` serves step 10's listener: a model request without a
 /// token is refused by the gateway (401), and `CONNECT` goes to the
-/// egress proxy: 407 without a credential, 403 for a `Live` grant (closed
-/// until step 7 decides it) and for an address a `deny_host` rule names
+/// egress proxy: 407 without a credential, 403 for a host LISA's `Live`
+/// list does not hold (egress wiring part 2) and for an address a `deny_host` rule names
 /// even when granted. The gateway stops accepting with the kernel, and the
 /// refusals are audited before `daemon.stopping`.
 #[tokio::test]
@@ -335,8 +337,9 @@ async fn the_kernel_serves_the_gateway_and_the_egress_proxy() {
         ),
     )
     .await;
+    // LISA's list (egress wiring part 2): example.com is not on it.
     assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
-    assert!(reply.contains("live_grant_pending"), "{reply}");
+    assert!(reply.contains("not_granted"), "{reply}");
     let reply = exchange(
         addr,
         format!(
@@ -923,6 +926,8 @@ async fn a_broken_token_source_is_a_counted_failure_and_a_missing_one_a_wait() {
             std::sync::Arc::new(andromeda_daemon::kernel::pending_posture(chrono::Utc::now()))
         }),
         hidden: std::sync::Arc::default(),
+        egress: None,
+        issued: andromeda_daemon::start::HarnessIssued::default(),
     };
     let broken = requests(LisaEnvError::Broken("lisa_web_token is damaged".into()))
         .request(&lisa, SpawnId::new())
@@ -1278,6 +1283,335 @@ async fn a_restart_revokes_every_lisa_and_run_token() {
     kernel.stop("test").await;
 }
 
+// ── T04-11's ports into the gateway (T05-14): `reload.gateway`, `model.route` ──
+
+/// Point the `harness` link at a view of the next generation whose
+/// `models/routes.toml` is `routes` (and `harness.toml`, when given).
+fn next_generation(f: &support::Fixture, home: &Path, routes: &str, harness: Option<&str>) {
+    let link = home.join("harness");
+    let next = f.dir.path().join(format!(
+        "next-view-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(next.join("models")).unwrap();
+    fs::write(next.join("models/routes.toml"), routes).unwrap();
+    if let Some(harness) = harness {
+        fs::write(next.join("harness.toml"), harness).unwrap();
+    }
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&next, &link).unwrap();
+}
+
+/// Routes to another of the mock's models.
+const OTHER_ROUTES: &str = "schema = 1\n[routes]\nchat = { provider = \"anthropic\", model = \"claude-mock-other\" }\n\
+                            [[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-mock-*\"]\n";
+
+/// `reload.gateway` (T04-11, T05-14): the next generation's routes are
+/// what the gateway serves and what LISA's next start is given, and the
+/// change of LISA's model environment against the one it was last started
+/// with restarts `lisa`. Before LISA's first start there is nothing to
+/// restart. Routes that do not compile are refused, and the gateway keeps
+/// serving the ones it had.
+#[tokio::test]
+async fn reload_gateway_installs_the_next_generations_models() {
+    let f = fixture!();
+    let models = f.dir.path().join("lib/defaults/harness/models");
+    fs::create_dir_all(&models).unwrap();
+    fs::write(models.join("routes.toml"), ROUTES).unwrap();
+    let kernel = f.boot().await.unwrap();
+    let served = || {
+        kernel
+            .model_gateway
+            .gateway
+            .models()
+            .routes()
+            .strong()
+            .map(|r| r.model.clone())
+    };
+    assert_eq!(served().as_deref(), Some("claude-mock-smoke"));
+    let generation = andromeda_core::GenerationId::new(2).unwrap();
+    let parts = kernel.kernel_parts();
+
+    // LISA never started: nothing to restart, the routes installed.
+    next_generation(&f, &f.home(), OTHER_ROUTES, None);
+    let reloaded = parts.for_generation(generation).gateway().await.unwrap();
+    assert!(!reloaded.lisa_args_changed);
+    assert_eq!(served().as_deref(), Some("claude-mock-other"));
+    // New sessions are granted what the gateway now serves (#383 review).
+    let granted = || {
+        andromeda_runtime::sessions::KernelContext::snapshot(&*kernel.context)
+            .model_routes
+            .iter()
+            .flat_map(|(_, models)| models.clone())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        granted().iter().any(|m| m.contains("claude-mock-other")),
+        "{:?}",
+        granted()
+    );
+
+    // LISA started with these routes; the next generation changes them:
+    // `lisa` restarts, and its next start names the new model.
+    let started = env(&kernel.gateway_start.lisa.for_next_start().await.unwrap());
+    assert!(started.values().any(|v| v.contains("claude-mock-other")));
+    next_generation(&f, &f.home(), ROUTES, None);
+    let reloaded = parts.for_generation(generation).gateway().await.unwrap();
+    assert!(reloaded.lisa_args_changed);
+    let next = env(&kernel.gateway_start.lisa.for_next_start().await.unwrap());
+    assert!(
+        next.values().any(|v| v.contains("claude-mock-smoke")),
+        "{next:?}"
+    );
+    // The same routes again: nothing for LISA to restart for.
+    let reloaded = parts.for_generation(generation).gateway().await.unwrap();
+    assert!(!reloaded.lisa_args_changed);
+
+    // Routes that do not compile: refused, nothing installed.
+    next_generation(&f, &f.home(), "schema = 1\n[routes]\nchat = 7\n", None);
+    let refused = parts
+        .for_generation(generation)
+        .gateway()
+        .await
+        .unwrap_err();
+    assert!(refused.contains("models/"), "{refused}");
+    assert_eq!(served().as_deref(), Some("claude-mock-smoke"));
+    // A `harness.toml` that does not validate refuses the budgets the same
+    // way, before anything is installed.
+    next_generation(
+        &f,
+        &f.home(),
+        OTHER_ROUTES,
+        Some("schema = 1\n[budget]\nnot_a_field = 1\n"),
+    );
+    let refused = parts
+        .for_generation(generation)
+        .gateway()
+        .await
+        .unwrap_err();
+    assert!(refused.contains("harness.toml"), "{refused}");
+    assert_eq!(served().as_deref(), Some("claude-mock-smoke"));
+    kernel.stop("test").await;
+}
+
+/// `model.route` (T08 §4.8, T05 §4.11.3): the default route's provider is
+/// probed as the kernel and must list the routed model; one it does not
+/// list fails the check. Without the provider's key there is nothing to
+/// probe (`route_key_stored`), so the check is not planned.
+#[tokio::test]
+async fn model_route_probes_the_default_route() {
+    use andromeda_mock_upstream::{Mock, scenario, serve, tls, upstream};
+    let f = fixture!();
+    let pki = tls::generate(&["localhost"]).unwrap();
+    let ca = f.dir.path().join("ca.pem");
+    fs::write(&ca, &pki.ca_pem).unwrap();
+    let key = "sk-openai-provider-key-for-the-mock";
+    let scenarios = scenario::load_dir(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/mock-upstream/scenarios"),
+    )
+    .unwrap();
+    let mock = Mock::new(
+        scenarios,
+        Mock::parse_keys(&format!("schema = 1\n[keys]\n\"localhost\" = \"{key}\"\n")).unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = upstream(std::sync::Arc::clone(&mock));
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::clone(&pki.server));
+    tokio::spawn(async move { match serve::tls(listener, app, acceptor).await {} });
+    let providers = f.dir.path().join("lib/providers/builtin.toml");
+    let shipped = fs::read_to_string(&providers).unwrap();
+    fs::write(
+        &providers,
+        shipped.replacen(
+            "base_url = \"https://api.openai.com/v1\"",
+            &format!("base_url = \"https://localhost:{port}/v1\"\nnetwork = \"local\""),
+            1,
+        ),
+    )
+    .unwrap();
+    let good = fs::read_to_string(&f.config).unwrap();
+    fs::write(
+        &f.config,
+        format!("{good}[gateway]\nca_bundle = \"{}\"\n", ca.display()),
+    )
+    .unwrap();
+    let models = f.dir.path().join("lib/defaults/harness/models");
+    fs::create_dir_all(&models).unwrap();
+    // The OpenAI family: the mock tells it by its host, `localhost`.
+    fs::write(
+        models.join("routes.toml"),
+        "schema = 1\n[routes]\nchat = { provider = \"openai\", model = \"gpt-mock-smoke\" }\n\
+         [[allow]]\nprovider = \"openai\"\nmodels = [\"gpt-mock-*\"]\n",
+    )
+    .unwrap();
+    // No key yet: nothing to probe.
+    let kernel = f.boot().await.unwrap();
+    let generation = andromeda_core::GenerationId::new(2).unwrap();
+    assert!(
+        !kernel
+            .kernel_parts()
+            .for_generation(generation)
+            .route_key_stored()
+    );
+    kernel.stop("test").await;
+    {
+        let (backend, _) = FileBackend::open(&f.kernel().join("secrets")).unwrap();
+        let store = SecretStore::open(Box::new(backend)).unwrap();
+        store
+            .put(
+                SecretName::new("openai_api_key").unwrap(),
+                SecretValue::new(key.as_bytes().to_vec()).unwrap(),
+                Principal::Operator,
+                SecretSource::Stdin,
+                Utc::now(),
+            )
+            .unwrap();
+    }
+    let kernel = f.boot().await.unwrap();
+    let kernel_parts = kernel.kernel_parts();
+    let answers = kernel_parts.for_generation(generation);
+    assert!(answers.route_key_stored());
+    let limit = Duration::from_secs(10);
+    let listed = answers.run(Check::ModelRoute, limit).await;
+    let unlisted = {
+        next_generation(
+            &f,
+            &f.home(),
+            "schema = 1\n[routes]\nchat = { provider = \"openai\", model = \"gpt-not-served\" }\n\
+             [[allow]]\nprovider = \"openai\"\nmodels = [\"gpt-*\"]\n",
+            None,
+        );
+        kernel_parts
+            .for_generation(generation)
+            .gateway()
+            .await
+            .unwrap();
+        kernel_parts
+            .for_generation(generation)
+            .run(Check::ModelRoute, limit)
+            .await
+    };
+    kernel.stop("test").await;
+    assert_eq!(listed, Ok(()), "the mock lists gpt-mock-smoke");
+    let refused = unlisted.unwrap_err();
+    assert!(refused.contains("gpt-not-served"), "{refused}");
+}
+
+/// No default route at all: `model.route` is still planned and fails
+/// saying so, never dropped, so a change that removes `chat` cannot verify
+/// hollow (#383 review, ADR 0007).
+#[tokio::test]
+async fn a_missing_default_route_fails_model_route() {
+    let f = fixture!();
+    let models = f.dir.path().join("lib/defaults/harness/models");
+    fs::create_dir_all(&models).unwrap();
+    fs::write(models.join("routes.toml"), ROUTES).unwrap();
+    let kernel = f.boot().await.unwrap();
+    let generation = andromeda_core::GenerationId::new(2).unwrap();
+    let kernel_parts = kernel.kernel_parts();
+    next_generation(
+        &f,
+        &f.home(),
+        "schema = 1\n[routes]\n[[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-mock-*\"]\n",
+        None,
+    );
+    kernel_parts
+        .for_generation(generation)
+        .gateway()
+        .await
+        .unwrap();
+    let answers = kernel_parts.for_generation(generation);
+    let planned = answers.route_key_stored();
+    let checked = answers
+        .run(Check::ModelRoute, Duration::from_secs(10))
+        .await;
+    kernel.stop("test").await;
+    assert!(planned, "model.route is planned without a chat route");
+    assert!(checked.is_err(), "{checked:?}");
+}
+
+/// A `harness.toml` and model change reloads and verifies through the
+/// kernel's own ports, the way T08-7's applier settles an activation (steps
+/// 8 and 9, `reload_and_verify`): the rules reload, the gateway takes the
+/// new routes and budgets, `policy.load` passes, and the activation is
+/// verified, where `reload.gateway` used to roll every such change back.
+#[tokio::test]
+async fn a_harness_and_model_change_reloads_and_verifies() {
+    use andromeda_core::HarnessKind;
+    use andromeda_harness::reload::Activation;
+    let f = fixture!();
+    let models = f.dir.path().join("lib/defaults/harness/models");
+    fs::create_dir_all(&models).unwrap();
+    fs::write(models.join("routes.toml"), ROUTES).unwrap();
+    let kernel = f.boot().await.unwrap();
+    // The next generation: the current policy, other routes, a budget.
+    let link = kernel.paths.harness_view();
+    let next = f.dir.path().join("next-generation");
+    fs::create_dir_all(next.join("policy")).unwrap();
+    for entry in fs::read_dir(link.join("policy")).unwrap() {
+        let path = entry.unwrap().path();
+        fs::copy(&path, next.join("policy").join(path.file_name().unwrap())).unwrap();
+    }
+    fs::create_dir_all(next.join("models")).unwrap();
+    fs::write(next.join("models/routes.toml"), OTHER_ROUTES).unwrap();
+    fs::write(
+        next.join("harness.toml"),
+        "schema = 1\n[budget.daily]\nrequests = 1000\n",
+    )
+    .unwrap();
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&next, &link).unwrap();
+    let store_dir = tempfile::tempdir().unwrap();
+    let store =
+        andromeda_harness::store::GenerationStore::open(&store_dir.path().join("g")).unwrap();
+    let lock = store.lock().unwrap();
+    let activation = Activation {
+        kinds: [HarnessKind::HarnessParam, HarnessKind::ModelRoute]
+            .into_iter()
+            .collect(),
+        ..Activation::default()
+    };
+    let kernel_parts = kernel.kernel_parts();
+    let answers = kernel_parts.for_generation(andromeda_core::GenerationId::new(2).unwrap());
+    let verified = andromeda_daemon::reload::reload_and_verify(
+        &lock,
+        &activation,
+        &std::collections::BTreeSet::new(),
+        &answers,
+        &answers,
+        andromeda_daemon::reload::Limits {
+            total: Duration::from_secs(30),
+            lisa_health: Duration::from_secs(10),
+        },
+    )
+    .await;
+    assert!(verified.result.ok, "{:?}", verified.failures);
+    assert!(verified.failures.is_empty(), "{:?}", verified.failures);
+    assert!(
+        verified
+            .result
+            .checks
+            .iter()
+            .any(|c| c.name == "policy.load" && c.ok)
+    );
+    assert_eq!(
+        kernel
+            .model_gateway
+            .gateway
+            .models()
+            .routes()
+            .strong()
+            .map(|r| r.model.clone())
+            .as_deref(),
+        Some("claude-mock-other")
+    );
+    kernel.stop("test").await;
+}
+
 /// The egress wiring (T06 §4.9.3), part 1: the executor hands out its
 /// `exec-*` credentials from the very table the proxy behind step 10's
 /// listener authenticates against, and points them at that listener.
@@ -1309,8 +1643,9 @@ async fn executions_get_their_credentials_from_the_proxys_table() {
 async fn a_live_grant_reaches_the_generations_egress_hosts() {
     let f = fixture!();
     let kernel = f.boot().await.unwrap();
-    let policy =
-        RulesEgress(std::sync::Arc::clone(&kernel.context) as std::sync::Arc<dyn KernelContext>);
+    let policy = RulesEgress::new(
+        std::sync::Arc::clone(&kernel.context) as std::sync::Arc<dyn KernelContext>
+    );
     let holder = |kind| Holder {
         user: "x".into(),
         kind,
@@ -1359,5 +1694,415 @@ async fn the_posture_knows_the_egress_proxy_runs() {
         andromeda_core::EgressControl::None,
         "{posture:?}"
     );
+    kernel.stop("test").await;
+}
+
+// --- egress wiring part 2: LISA's harness-* credential (T06 §4.9.3) ----------
+
+/// Step 13's requests over a booted kernel's real LISA source, with the
+/// proxy's table.
+fn harness_requests(kernel: &Booted) -> andromeda_daemon::start::KernelRequests {
+    andromeda_daemon::start::KernelRequests {
+        basic: andromeda_daemon::supervisor::BasicRequests {
+            path: "/usr/bin:/bin".into(),
+            network: andromeda_core::NetworkNeed::None,
+            require: andromeda_executor::proto::Requirements {
+                landlock: false,
+                seccomp: false,
+                cgroup: false,
+            },
+        },
+        paths: kernel.paths.clone(),
+        lisa: std::sync::Arc::clone(&kernel.gateway_start.lisa) as _,
+        preflight: std::sync::Arc::new(Installed),
+        stopped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        posture: std::sync::Arc::new(|| {
+            std::sync::Arc::new(andromeda_daemon::kernel::pending_posture(chrono::Utc::now()))
+        }),
+        hidden: std::sync::Arc::default(),
+        egress: Some(andromeda_executor::EgressConfig {
+            credentials: std::sync::Arc::clone(&kernel.model_gateway.egress_credentials),
+            listen: kernel.model_gateway.addr,
+        }),
+        issued: andromeda_daemon::start::HarnessIssued::default(),
+    }
+}
+
+/// The user name and password in a proxy URL.
+fn user_password(url: &str) -> (String, String) {
+    let rest = url.strip_prefix("http://").unwrap();
+    let (user, rest) = rest.split_once(':').unwrap();
+    let (password, _) = rest.split_once('@').unwrap();
+    (user.to_owned(), password.to_owned())
+}
+
+/// Coordinator 2026-12-13 (T11 §9 #13, option a): `lisa` gets a
+/// `harness-*` credential of its own for each start, as `HTTPS_PROXY` and
+/// `HTTP_PROXY` (no lowercase forms, no `ALL_PROXY`), with `NO_PROXY`
+/// keeping the loopback direct. A restart's request revokes the previous
+/// spawn's, and the end of the attempt revokes the live one (Track A's
+/// rules: one per spawn, revoked on every end). A generation's service
+/// gets none and keeps no network (v0.2.0: svc-* is a v0.3 gap).
+#[tokio::test]
+async fn lisa_gets_a_harness_credential_for_each_start_and_loses_it_at_the_end() {
+    use andromeda_daemon::supervisor::ServiceRequests as _;
+    use andromeda_executor::egress::{CredentialKind, EgressGrant};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let table = std::sync::Arc::clone(&kernel.model_gateway.egress_credentials);
+    let requests = harness_requests(&kernel);
+    let lisa = andromeda_daemon::start::lisa_manifest(&kernel.paths).unwrap();
+
+    let first = SpawnId::new();
+    let request = requests.request(&lisa, first).await.unwrap();
+    let url = request.env["HTTPS_PROXY"].clone();
+    assert_eq!(request.env["HTTP_PROXY"], url);
+    for absent in ["https_proxy", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        assert!(!request.env.contains_key(absent), "{absent}");
+    }
+    assert!(request.env["NO_PROXY"].split(',').any(|h| h == "127.0.0.1"));
+    let (user, password) = user_password(&url);
+    assert_eq!(user, format!("harness-{first}"));
+    let holder = table.authenticate(&user, &password).unwrap();
+    assert_eq!(
+        (holder.kind, holder.grant),
+        (CredentialKind::Harness, EgressGrant::Live)
+    );
+
+    // The next start: a fresh credential, the old one revoked first.
+    let second = requests.request(&lisa, SpawnId::new()).await.unwrap();
+    let (user2, password2) = user_password(&second.env["HTTPS_PROXY"]);
+    assert!(
+        table.authenticate(&user, &password).is_none(),
+        "the old one goes"
+    );
+    assert!(table.authenticate(&user2, &password2).is_some());
+    // The attempt ends (exit, crash, stop: `Service::after` calls this).
+    requests.ended(&lisa).await;
+    assert!(table.authenticate(&user2, &password2).is_none());
+    assert_eq!(table.live_count(), 0);
+
+    // A generation's service: no credential, no network.
+    let web = andromeda_harness::ServiceManifest::parse(
+        "harness/services/web.toml",
+        "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
+         cwd = \"/workspace\"\nprofile = \"desktop\"\n",
+        andromeda_harness::ServiceSource::Generation,
+    )
+    .unwrap();
+    let request = requests.request(&web, SpawnId::new()).await.unwrap();
+    assert!(
+        !request
+            .env
+            .keys()
+            .any(|k| k.to_ascii_uppercase().ends_with("_PROXY"))
+    );
+    assert_eq!(request.network, andromeda_core::NetworkNeed::None);
+    assert_eq!(table.live_count(), 0);
+    kernel.stop("test").await;
+}
+
+/// Through the real listener and proxy behind step 10: LISA's credential
+/// reaches nothing on the loopback (CONNECT to `127.0.0.1:7780`,
+/// `localhost:7780` and `[::1]:7780`, and an absolute URI to another
+/// loopback service, are refused 403), and once its attempt ends the same
+/// credential is a 407.
+#[tokio::test]
+async fn lisas_credential_reaches_no_loopback_and_is_void_after_its_end() {
+    use andromeda_daemon::supervisor::ServiceRequests as _;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let addr = kernel.model_gateway.addr;
+    let requests = harness_requests(&kernel);
+    let lisa = andromeda_daemon::start::lisa_manifest(&kernel.paths).unwrap();
+    let url = requests.request(&lisa, SpawnId::new()).await.unwrap().env["HTTPS_PROXY"].clone();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(kernel.serve(async {
+        let _ = stopped.await;
+    }));
+    wait_for(&f.control()).await;
+    let auth = basic(&url);
+    for (line, host) in [
+        ("CONNECT 127.0.0.1:7780 HTTP/1.1", "127.0.0.1:7780"),
+        ("CONNECT localhost:7780 HTTP/1.1", "localhost:7780"),
+        ("CONNECT [::1]:7780 HTTP/1.1", "[::1]:7780"),
+        // Another loopback service in absolute form (LISA's web, 5757).
+        // The gateway's own origin in absolute form is not here: it is
+        // served as a gateway request (#403), which is how LISA 016c44cf,
+        // ignoring NO_PROXY, reaches its models.
+        ("GET http://127.0.0.1:5757/ HTTP/1.1", "127.0.0.1:5757"),
+    ] {
+        let reply = exchange(
+            addr,
+            format!("{line}\r\nHost: {host}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"),
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 403"), "{line}: {reply}");
+    }
+    // Revoked: a destination the listener would otherwise judge (not
+    // loopback, which #403 refuses before any credential is read) now
+    // answers 407.
+    requests.ended(&lisa).await;
+    let reply = exchange(
+        addr,
+        format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(reply.starts_with("HTTP/1.1 407"), "{reply}");
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+}
+
+/// LISA's `Live` list (T06 §4.9.3): T02 `harness_egress_hosts` over the
+/// current generation's manifest hosts (its provider upstreams among them)
+/// and the posture, plus the live harness envelopes' approved `Network`
+/// grants on their ports; anything else is `not_granted`, `deny_host`
+/// first. Adversarial: taking LISA's `Live` grant as `full`, or leaving the
+/// approved grants out, would be caught here.
+#[tokio::test]
+async fn lisas_live_list_is_the_generations_hosts_and_the_approved_grants() {
+    use andromeda_daemon::gateway::{ApprovedNetwork, HarnessEgress};
+    struct Approved;
+    impl ApprovedNetwork for Approved {
+        fn approved_network(
+            &self,
+            _: chrono::DateTime<Utc>,
+        ) -> std::sync::Arc<[(andromeda_core::HostPattern, Option<u16>)]> {
+            std::sync::Arc::from(vec![(
+                andromeda_core::HostPattern::exact("approved.example.test").unwrap(),
+                Some(443),
+            )])
+        }
+    }
+    let f = fixture!();
+    // The posture pinned personal, the same on every host (a Linux runner
+    // or a container is otherwise `disposable`): the override only tightens.
+    let mut config = fs::read_to_string(&f.config).unwrap();
+    config.push_str("[posture]\nforce_kind = \"personal\"\n");
+    fs::write(&f.config, config).unwrap();
+    // Generation 2 declares a tool reaching `tool.example.test`; the kernel
+    // then starts on it, so its context names it.
+    let paths = {
+        let kernel = f.boot().await.unwrap();
+        let paths = kernel.paths.clone();
+        kernel.stop("test").await;
+        paths
+    };
+    fs::create_dir_all(paths.lisa_home()).unwrap();
+    apply_tool(&paths, "tool.example.test");
+    let kernel = f.boot().await.unwrap();
+    let (backend, _) = FileBackend::open(&f.kernel().join("secrets")).unwrap();
+    let secrets = std::sync::Arc::new(SecretStore::open(Box::new(backend)).unwrap());
+    let policy = RulesEgress::new(
+        std::sync::Arc::clone(&kernel.context) as std::sync::Arc<dyn KernelContext>
+    )
+    .with_harness(HarnessEgress::new(
+        kernel.paths.clone(),
+        secrets,
+        std::sync::Arc::new(Approved),
+    ));
+    let lisa = Holder {
+        user: "harness-x".into(),
+        kind: CredentialKind::Harness,
+        spawn_id: SpawnId::new(),
+        grant: EgressGrant::Live,
+    };
+    let allowed = Decision::Allow { literal: None };
+    let denied = |rule: &str| Decision::Deny { rule: rule.into() };
+    // A host the generation's manifests declare (its tool's).
+    assert_eq!(policy.decide(&lisa, "tool.example.test", 443), allowed);
+    assert_eq!(policy.decide(&lisa, "approved.example.test", 443), allowed);
+    assert_eq!(
+        policy.decide(&lisa, "approved.example.test", 80),
+        denied("not_granted")
+    );
+    assert_eq!(
+        policy.decide(&lisa, "example.com", 443),
+        denied("not_granted")
+    );
+    assert_eq!(
+        policy.decide(&lisa, "127.0.0.1", 7780),
+        denied("local_control_surfaces")
+    );
+    // On a personal posture the generation's own `[[egress]]` hosts
+    // (factory `os_packages`) are an execution's, never LISA's: T02 gives
+    // LISA the manifest alone there.
+    assert_eq!(
+        kernel.context.snapshot().posture.kind,
+        andromeda_core::PostureKind::Personal
+    );
+    assert_eq!(
+        policy.decide(&lisa, "deb.debian.org", 80),
+        denied("not_granted")
+    );
+    // The generation's hosts cannot be read (the provider registry gone):
+    // refused, even the tool's host (fail closed).
+    let registry = kernel.paths.builtin_providers();
+    let aside = registry.with_extension("aside");
+    fs::rename(&registry, &aside).unwrap();
+    let (backend, _) = FileBackend::open(&f.kernel().join("secrets")).unwrap();
+    let blind = RulesEgress::new(
+        std::sync::Arc::clone(&kernel.context) as std::sync::Arc<dyn KernelContext>
+    )
+    .with_harness(HarnessEgress::new(
+        kernel.paths.clone(),
+        std::sync::Arc::new(SecretStore::open(Box::new(backend)).unwrap()),
+        std::sync::Arc::new(Approved),
+    ));
+    let unknown = denied(andromeda_daemon::gateway::HARNESS_HOSTS_UNKNOWN);
+    assert_eq!(blind.decide(&lisa, "tool.example.test", 443), unknown);
+    assert_eq!(blind.decide(&lisa, "approved.example.test", 443), unknown);
+    fs::rename(&aside, &registry).unwrap();
+    kernel.stop("test").await;
+}
+
+/// Apply, outside any kernel, a change adding tool `hello` whose manifest
+/// declares `host` (`requires.network`).
+fn apply_tool(paths: &andromeda_core::Paths, host: &str) {
+    use andromeda_harness::apply::{self, ApplyLayout, Groups, NoPackages};
+    use andromeda_harness::change::{ChangeRequest, Submitter, propose};
+    use andromeda_harness::store::GenerationStore;
+    use std::os::unix::fs::MetadataExt as _;
+    let tool = format!(
+        "schema = 1\nname = \"hello\"\ndescription = \"Say hello\"\nexpose_to_harness = true\n\n\
+         [entry]\ntype = \"command\"\nargv = [\"run.sh\"]\n\n[input]\nschema = \"schema/input.json\"\n\n\
+         [requires]\nprofile = \"workspace\"\nnetwork = [\"{host}\"]\n\n\
+         [limits]\nwall_seconds = 60\nmemory_bytes = 268435456\noutput_bytes = 1048576\n"
+    );
+    let put = |path: &str, mode: &str, bytes: &[u8]| {
+        serde_json::json!({"op": "put", "domain": "andromeda", "path": path, "mode": mode,
+                           "content_b64": base64(bytes)})
+    };
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let base = store.pointers().unwrap().current.unwrap().get();
+    let request: ChangeRequest = serde_json::from_value(serde_json::json!({
+        "base_generation": base,
+        "title": "a tool",
+        "rationale": "asked for",
+        "session": andromeda_core::SessionId::new(),
+        "operations": [
+            put("tools/hello/tool.toml", "0644", tool.as_bytes()),
+            put("tools/hello/run.sh", "0755", b"#!/bin/sh\necho hello\n"),
+            put("tools/hello/schema/input.json", "0644",
+                b"{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{}}\n"),
+        ],
+    }))
+    .unwrap();
+    let layout = andromeda_harness::view::Layout::of(paths);
+    let proposal = propose(&store, &layout, &request, Submitter::Harness).unwrap();
+    let gid = |p: &std::path::Path| fs::metadata(p).unwrap().gid();
+    let apply_layout = ApplyLayout::of(
+        paths,
+        Groups {
+            kernel: gid(&paths.kernel_dir()),
+            harness: gid(&paths.lisa_home()),
+        },
+    );
+    let change = andromeda_core::ChangeId::new();
+    apply::apply(
+        &store,
+        &apply_layout,
+        &apply::Request {
+            change: &change,
+            proposal: &proposal,
+            expected_digest: &proposal.digest,
+            tainted: false,
+            now: Utc::now(),
+        },
+        &NoPackages,
+    )
+    .unwrap();
+    apply::acknowledge(&apply_layout, &change).unwrap();
+}
+
+/// A helper whose first spawn crashes (exit 1) right after it started; the
+/// later ones run until signalled.
+#[derive(Default)]
+struct CrashOnce(std::sync::Mutex<Vec<andromeda_executor::proto::SpawnRequest>>);
+
+impl andromeda_daemon::supervisor::Launch for CrashOnce {
+    fn spawn(
+        &self,
+        request: andromeda_executor::proto::SpawnRequest,
+    ) -> andromeda_daemon::supervisor::BoxFut<
+        '_,
+        Result<andromeda_daemon::supervisor::ServiceProcess, String>,
+    > {
+        use andromeda_daemon::supervisor::{ExitInfo, ServiceEvent, ServiceProcess};
+        let first = {
+            let mut seen = self.0.lock().unwrap();
+            seen.push(request);
+            seen.len() == 1
+        };
+        Box::pin(async move {
+            let (events, rx) = tokio::sync::mpsc::channel(16);
+            let (signals, mut signalled) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                let _ = events.send(ServiceEvent::Started { pid: Some(7) }).await;
+                let code = if first {
+                    Some(1)
+                } else {
+                    let _ = signalled.recv().await;
+                    Some(0)
+                };
+                let _ = events
+                    .send(ServiceEvent::Exited(ExitInfo {
+                        code,
+                        signal: None,
+                        oom_kill: false,
+                    }))
+                    .await;
+            });
+            Ok(ServiceProcess {
+                events: rx,
+                signals,
+            })
+        })
+    }
+}
+
+/// Track A's rules for LISA's `harness-*` credential, through the real
+/// supervisor: a crash revokes the spawn's credential and the restart gets
+/// a fresh one; stopping every service leaves none live. Nothing survives
+/// an andromedad restart either: the table lives in memory only and starts
+/// empty.
+#[tokio::test]
+async fn lisas_credential_goes_with_each_attempt_through_the_supervisor() {
+    let f = fixture!();
+    let mut kernel = f.boot().await.unwrap();
+    let table = std::sync::Arc::clone(&kernel.model_gateway.egress_credentials);
+    assert_eq!(table.live_count(), 0, "a new kernel's table is empty");
+    kernel.lisa_preflight = std::sync::Arc::new(Installed);
+    let launch = std::sync::Arc::new(CrashOnce::default());
+    kernel.start_services_with(Some(std::sync::Arc::clone(&launch) as _));
+    let supervisor = kernel.supervisor.clone().unwrap();
+    // The crash, then the restart after its back-off.
+    for _ in 0..1500 {
+        if launch.0.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let spawns = launch.0.lock().unwrap().clone();
+    assert!(spawns.len() >= 2, "LISA was not restarted after its crash");
+    let (crashed_user, crashed_password) = user_password(&spawns[0].env["HTTPS_PROXY"]);
+    let (user, password) = user_password(&spawns[1].env["HTTPS_PROXY"]);
+    assert_ne!(crashed_user, user, "one credential per spawn");
+    assert!(
+        table
+            .authenticate(&crashed_user, &crashed_password)
+            .is_none(),
+        "the crash revoked it"
+    );
+    assert!(table.authenticate(&user, &password).is_some());
+    assert_eq!(table.live_count(), 1);
+    supervisor.stop_all().await;
+    assert!(
+        table.authenticate(&user, &password).is_none(),
+        "the stop revoked it"
+    );
+    assert_eq!(table.live_count(), 0);
     kernel.stop("test").await;
 }
