@@ -61,6 +61,9 @@ jobs:
       # executor's dependencies (#199 review). Stable, no instrumentation.
       - run: cargo check --locked --manifest-path crates/andromeda-executor/fuzz/Cargo.toml --bins
         if: matrix.runner == 'ubuntu-24.04'
+      # The state archive reader's cargo-fuzz crate (T10-18), the same way.
+      - run: cargo check --locked --manifest-path crates/andromeda-pax/fuzz/Cargo.toml --bins
+        if: matrix.runner == 'ubuntu-24.04'
       - run: cargo test --workspace --locked
       - run: tests/ci/check-cli-deps.sh
         if: runner.os == 'Linux'
@@ -169,6 +172,16 @@ jobs:
           python3 integrations/lisa/conformance/upgrade/check.py
           --node "$RUNNER_TEMP/node/bin/node"
           --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+      # G-E2, the LISA side (T11 §8, T11-14): every case of the shared
+      # mapping file through this LISA's own Warden; the Rust side is the
+      # rust job's `mapping` test.
+      - name: G-E2, the LISA side (T11 §8)
+        # Like the steps above: it reports whichever of them failed.
+        if: ${{ !cancelled() }}
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/run.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
+          --mapping tests/policy-mapping.toml
 
   supply-chain:
     runs-on: ubuntu-24.04

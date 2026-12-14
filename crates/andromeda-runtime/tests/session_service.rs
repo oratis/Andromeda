@@ -249,6 +249,7 @@ impl EnvelopeIssuer for Issuer {
                 posture: &req.ctx.posture,
                 parent,
                 model_routes: &req.ctx.model_routes,
+                tools: &[],
                 replaces: req.replaces,
                 now: req.now,
             },
@@ -7471,14 +7472,17 @@ async fn start_execution(k: &Kernel, id: SessionId) -> CallId {
     call
 }
 
-/// #398 review: the cold path's log reads run [`COLD_READS`] (one) at a
-/// time across sessions, so the memory they hold is one read's worth
-/// however many sessions need the cold path together (T03 §4.12). Eight
-/// sessions ask a call long out of their window at the same moment: each
-/// gets its own decision back, and no two reads were ever in flight.
+/// #398 review: the cold path's reads run one at a time across sessions,
+/// per permit, so the memory they hold is bounded however many sessions
+/// need the cold path together (T03 §4.12). Eight sessions ask a call long
+/// out of their window at the same moment: each gets its own decision back
+/// through its call index, and no two index lookups were ever in flight
+/// ([`INDEX_READS`]); no whole-log read was needed. Then all eight read
+/// `?calls=200` past the window at once: no two whole-log reads were ever
+/// in flight ([`COLD_READS`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cold_reads_run_one_at_a_time() {
-    use andromeda_runtime::sessions::COLD_READS;
+    use andromeda_runtime::sessions::{COLD_READS, INDEX_READS};
     let vol = Volume {
         lazy_sync: true,
         ..Volume::new()
@@ -7497,6 +7501,7 @@ async fn cold_reads_run_one_at_a_time() {
         old.push((id, first, decided));
     }
     assert_eq!(k.svc.cold_reads_at_once(), 0);
+    let ids: Vec<SessionId> = old.iter().map(|(id, _, _)| *id).collect();
     let mut together = tokio::task::JoinSet::new();
     for (id, first, decided) in old {
         let svc = k.svc.clone();
@@ -7511,6 +7516,343 @@ async fn cold_reads_run_one_at_a_time() {
     while let Some(done) = together.join_next().await {
         done.unwrap();
     }
+    assert_eq!(k.svc.index_reads_at_once(), INDEX_READS);
+    assert_eq!(k.svc.cold_reads_at_once(), 0, "the index answered");
+    let mut together = tokio::task::JoinSet::new();
+    for id in ids {
+        let svc = k.svc.clone();
+        together.spawn(async move {
+            let SessionView::Full(view) = svc.get(Principal::Operator, id, 200).await.unwrap()
+            else {
+                panic!("corrupt")
+            };
+            assert_eq!(view.recent_calls.len(), 200);
+        });
+    }
+    while let Some(done) = together.join_next().await {
+        done.unwrap();
+    }
     assert_eq!(k.svc.cold_reads_at_once(), COLD_READS);
+    k.stop().await;
+}
+
+/// A session whose window has dropped calls (`?calls=200` reads its whole
+/// log, `find_newest`), with the call it made first, long out of its window
+/// (asked again, it is looked up through its call index), and that call's
+/// decision.
+async fn cold_session(k: &Kernel) -> (SessionId, CallRequest, andromeda_core::Decision) {
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let first = run_tests_call();
+    let decided = k
+        .svc
+        .authorize(Principal::Harness, id, first.clone(), now())
+        .await
+        .unwrap();
+    fill(k, id, 300).await;
+    (id, first, decided)
+}
+
+/// Holds every whole-log read before it reads while alive, and lets them
+/// go when dropped, also when the test fails: a held blocking read would
+/// otherwise keep the runtime from shutting down, and the test would hang
+/// instead of failing.
+struct Held<'a>(&'a andromeda_runtime::sessions::SessionService);
+
+impl<'a> Held<'a> {
+    fn on(svc: &'a andromeda_runtime::sessions::SessionService) -> Self {
+        svc.hold_whole_log_reads(true);
+        Self(svc)
+    }
+
+    /// Only the whole-log reads of `id`.
+    fn of(svc: &'a andromeda_runtime::sessions::SessionService, id: SessionId) -> Self {
+        svc.hold_whole_log_reads_of(id);
+        Self(svc)
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.hold_whole_log_reads(false);
+    }
+}
+
+/// Wait (at most 10 s) until `pred` holds.
+async fn eventually(what: &str, pred: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !pred() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting: {what}"));
+}
+
+/// #406 review: a cold read's permit belongs to the blocking read, not to
+/// the caller's future. A caller is cancelled (its future dropped) while
+/// its whole-log read runs: the read keeps the permit until it ends, so a
+/// second whole-log read waits instead of running beside it (two such
+/// reads at once is what [`COLD_READS`] bounds, T03 §4.12).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_cold_read_keeps_its_permit_until_it_ends() {
+    let vol = Volume {
+        lazy_sync: true,
+        ..Volume::new()
+    };
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (first, _, _) = cold_session(&k).await;
+    let (second, _, _) = cold_session(&k).await;
+    let held = Held::on(&k.svc);
+    let svc = k.svc.clone();
+    let cancelled = tokio::spawn(async move { svc.get(Principal::Operator, first, 200).await });
+    eventually("the first read runs", || k.svc.cold_reads_now() == 1).await;
+    cancelled.abort();
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+    let svc = k.svc.clone();
+    let waiting = tokio::spawn(async move { svc.get(Principal::Operator, second, 200).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        k.svc.cold_reads_now(),
+        1,
+        "the cancelled read still holds the permit; the second waits"
+    );
+    assert!(!waiting.is_finished());
+    drop(held);
+    let SessionView::Full(view) = waiting.await.unwrap().unwrap() else {
+        panic!("corrupt")
+    };
+    assert_eq!(view.recent_calls.len(), 200);
+    eventually("the cancelled read ended", || k.svc.cold_reads_now() == 0).await;
+    assert_eq!(k.svc.cold_reads_at_once(), 1);
+    k.stop().await;
+}
+
+/// #406 review: index lookups have their own permit ([`INDEX_READS`]), so
+/// a whole-log read in progress (here a `?calls=200` held mid-read, as a
+/// long one would be at 20 000 calls) does not hold up another session's
+/// lookup of an old call by ID: it is answered, with its decision, while
+/// the whole-log read still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_log_read_does_not_hold_up_an_index_lookup() {
+    let vol = Volume {
+        lazy_sync: true,
+        ..Volume::new()
+    };
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let (long, _, _) = cold_session(&k).await;
+    let (other, old, decided) = cold_session(&k).await;
+    let held = Held::on(&k.svc);
+    let svc = k.svc.clone();
+    let reading = tokio::spawn(async move { svc.get(Principal::Operator, long, 200).await });
+    eventually("the whole-log read runs", || k.svc.cold_reads_now() == 1).await;
+    let again = tokio::time::timeout(
+        Duration::from_secs(5),
+        k.svc.authorize(Principal::Harness, other, old, now()),
+    )
+    .await
+    .expect("the lookup is not held up")
+    .unwrap();
+    assert_eq!(again, decided);
+    assert_eq!(
+        k.svc.cold_reads_now(),
+        1,
+        "the whole-log read is still running"
+    );
+    assert_eq!(k.svc.index_reads_at_once(), 1);
+    drop(held);
+    reading.await.unwrap().unwrap();
+    k.stop().await;
+}
+
+/// #441 review: every whole-log read of a closed log takes the
+/// [`COLD_READS`] permit on the blocking pool, also the two that bypassed
+/// it: the harness's ownership check (`harness_owns`, which `GET
+/// /v2/audit?session=` and the harness's `/v2/approvals` listing ask) and
+/// each closed ancestor a taint walks past. A late taint of a closed
+/// grandchild is held at its closed root's read, inside the walk: that
+/// read holds the permit, so ownership checks of closed sessions asked
+/// meanwhile wait (one whole-log read in flight, never two; an open
+/// session's is answered from memory), and once it goes every answer is
+/// the one it was: the harness owns its own closed session, not the
+/// kernel's, nor one that does not exist or is corrupt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ownership_and_taint_walk_reads_wait_for_the_cold_read_permit() {
+    use andromeda_runtime::sessions::COLD_READS;
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let root = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(root)).await.unwrap();
+    let grandchild = k.create(sub(child)).await.unwrap();
+    let mine = k.create(SessionOrigin::Interactive).await.unwrap();
+    let theirs = k
+        .create_by(Principal::Kernel, SessionOrigin::Interactive)
+        .await
+        .unwrap();
+    let open = k.create(SessionOrigin::Interactive).await.unwrap();
+    // Closing the root closes its subagents.
+    for id in [root, mine, theirs] {
+        k.svc
+            .close(Principal::Operator, id, None, now())
+            .await
+            .unwrap();
+    }
+    assert_eq!(k.svc.open_sessions(), BTreeSet::from([open]));
+    let held = Held::of(&k.svc, root);
+    let svc = k.svc.clone();
+    let tainting = tokio::spawn(async move {
+        svc.taint(
+            Principal::Harness,
+            grandchild,
+            vec![web_taint("https://a.test/")],
+            now(),
+        )
+        .await
+    });
+    // Its own log and its parent's are read; its root's waits.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(k.svc.cold_reads_now(), 1, "the walk holds the permit");
+    assert!(!tainting.is_finished(), "the walk waits at its closed root");
+    let asking: Vec<_> = [mine, theirs, mine, theirs]
+        .into_iter()
+        .map(|id| {
+            let svc = k.svc.clone();
+            tokio::spawn(async move { (id, svc.harness_owns(id).await) })
+        })
+        .collect();
+    let from_memory = tokio::time::timeout(Duration::from_secs(5), k.svc.harness_owns(open))
+        .await
+        .expect("an open session's owner needs no read");
+    assert!(from_memory);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        k.svc.cold_reads_now(),
+        1,
+        "the ownership checks wait for the permit"
+    );
+    assert!(asking.iter().all(|a| !a.is_finished()));
+    assert!(!tainting.is_finished());
+    drop(held);
+    let ack = tainting.await.unwrap().unwrap();
+    assert!(ack.tainted);
+    assert_eq!(ack.propagated_to, NONE, "every ancestor is closed");
+    for a in asking {
+        let (id, owns) = a.await.unwrap();
+        assert_eq!(owns, id == mine, "{id}");
+    }
+    assert_eq!(k.view(grandchild).await.taint.sources.len(), 1);
+    // A corrupt closed session (its creator unknown), and none at all.
+    let corrupt = SessionId::new();
+    let dir = vol.paths.closed_sessions().join(corrupt.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("events.corrupt.jsonl"), b"x\n").unwrap();
+    for other in [corrupt, SessionId::new()] {
+        assert!(!k.svc.harness_owns(other).await, "{other}");
+    }
+    assert_eq!(k.svc.cold_reads_at_once(), COLD_READS);
+    k.stop().await;
+}
+
+/// #441 review: the harness's `GET /v2/audit?session=` checks a closed
+/// session's owner off the async thread. On this one-thread runtime the
+/// check's read waits on the blocking pool, holding the [`COLD_READS`]
+/// permit, while the runtime's thread stays free (the timeout fires);
+/// once it goes the harness gets its session's audit, as before, and
+/// someone else's closed session is the same 403.
+#[tokio::test]
+async fn the_harness_audit_scope_reads_a_closed_log_off_the_async_thread() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let mine = k.create(SessionOrigin::Interactive).await.unwrap();
+    let theirs = k
+        .create_by(Principal::Kernel, SessionOrigin::Interactive)
+        .await
+        .unwrap();
+    for id in [mine, theirs] {
+        k.svc
+            .close(Principal::Operator, id, None, now())
+            .await
+            .unwrap();
+    }
+    let query = format!("session={mine}");
+    let held = Held::on(&k.svc);
+    let mut asking = Box::pin(audit_get(&k, Principal::Harness, &query));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut asking)
+            .await
+            .is_err(),
+        "the check waits for its read, and this thread is free meanwhile"
+    );
+    assert_eq!(
+        k.svc.cold_reads_now(),
+        1,
+        "the read holds the permit on the blocking pool"
+    );
+    drop(held);
+    let own = asking.await.unwrap();
+    let records = own["records"].as_array().unwrap();
+    assert!(!records.is_empty(), "{own}");
+    assert!(records.iter().all(|r| r["session"] == json!(mine)));
+    assert_eq!(
+        audit_get(&k, Principal::Harness, &format!("session={theirs}"))
+            .await
+            .unwrap_err(),
+        (403, "forbidden".into())
+    );
+    k.stop().await;
+}
+
+/// #441 review: a call asked, and past the window when it is approved and
+/// decided again, is shown once by `GET ?calls=200` (`find_newest`), at the
+/// newest place with its new decision, as a window that kept every call
+/// would show it; the newest 20 are the window's own, open and closed.
+#[tokio::test]
+async fn get_past_the_window_shows_a_call_decided_again_once() {
+    use andromeda_runtime::sessions::{FullView, RECENT_CALLS};
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let call = CallId::new();
+    let req = request(call, json!([network("a.example.com")]));
+    let asked = k
+        .svc
+        .authorize(Principal::Harness, id, req.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(asked.effect, Effect::Ask, "{:?}", asked.reasons);
+    fill(&k, id, RECENT_CALLS + 8).await;
+    let state = k.svc.state_in_memory(id).await.unwrap();
+    assert!(state.recent.get(call).is_none(), "past the window");
+    k.approvals
+        .decide(asked.approval.unwrap(), ApprovalStatus::Approved);
+    let allowed = k
+        .svc
+        .authorize(Principal::Harness, id, req, now())
+        .await
+        .unwrap();
+    assert_eq!(allowed.effect, Effect::Allow, "{:?}", allowed.reasons);
+    fill(&k, id, 2).await;
+    let check = |all: &FullView, window: &FullView| {
+        let shown: Vec<_> = all.recent_calls.iter().filter(|c| c.call == call).collect();
+        assert_eq!(shown.len(), 1, "once");
+        assert_eq!(all.recent_calls[2].call, call, "behind the two newer calls");
+        assert_eq!(
+            (shown[0].effect, shown[0].audit_seq, shown[0].approval),
+            (Effect::Allow, allowed.audit_seq, allowed.approval)
+        );
+        assert_eq!(all.recent_calls.len(), 1 + RECENT_CALLS + 8 + 2);
+        assert_eq!(all.recent_calls[..20], window.recent_calls[..]);
+    };
+    check(
+        &full(&k.svc.get(Principal::Operator, id, 200).await.unwrap()),
+        &k.view(id).await,
+    );
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    check(
+        &full(&k.svc.get(Principal::Operator, id, 200).await.unwrap()),
+        &k.view(id).await,
+    );
     k.stop().await;
 }

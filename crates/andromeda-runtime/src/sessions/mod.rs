@@ -16,13 +16,16 @@ pub use ports::{
     IssueError, IssueRequest, Issued, KernelContext, NoSecrets, ParentUsage, PortFuture, Ports,
     Requested, SecretScan,
 };
+#[cfg(feature = "fault-injection")]
+pub use record::parse_line_direct;
 pub use record::{
     AuthorizedExec, CallRec, ChargeRec, CloseReason, ClosedRec, ExecutedRec, OpenedRec, OutcomeRec,
     RecordDurability, ResignReason, ResignedRec, SessionLine, SessionRec, TaintedRec, UsageCarry,
+    parse_line,
 };
 pub use service::{
     AuthorizedCall, COLD_READS, ChangeJudgement, CloseAck, CreateSession, Created,
-    EXEC_OUTCOME_GRACE_SECONDS, ExecLookup, FullView, GRANTS_CHANGED, MaintainFailure,
+    EXEC_OUTCOME_GRACE_SECONDS, ExecLookup, FullView, GRANTS_CHANGED, INDEX_READS, MaintainFailure,
     MaintainReport, ModelCallGrant, OutcomeAck, OutcomeReport, RecentCallView, SessionConfig,
     SessionError, SessionService, SessionView, StoreError, TaintAck, TaintInput, TaintView,
     request_digest,
@@ -32,6 +35,10 @@ pub use state::{
     SessionState, merge_taint, with_dropped,
 };
 pub use store::{
-    ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, RefLink, SessionCache, SessionDirs,
-    SessionStoreError, children_of, log_id, op, op_after_audit,
+    BrokenLogCode, BrokenSession, ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, RefLink,
+    SessionCache, SessionDirs, SessionStoreError, SessionsVerifyReport, children_of, log_id, op,
+    op_after_audit, verify_session_logs,
 };
+pub use store::{KernelKeyError, SIGNING_KEY_FILE, kernel_keyring};
+#[cfg(feature = "fault-injection")]
+pub use store::{on_delete_closed_between, on_verify_between_passes};
