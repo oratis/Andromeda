@@ -3,6 +3,7 @@
 //! recovery and the in-memory cache; and the session service (T03-7) over
 //! them.
 
+pub mod callindex;
 pub mod ports;
 pub mod record;
 mod service;
@@ -20,13 +21,15 @@ pub use record::{
     RecordDurability, ResignReason, ResignedRec, SessionLine, SessionRec, TaintedRec, UsageCarry,
 };
 pub use service::{
-    AuthorizedCall, ChangeJudgement, CloseAck, CreateSession, Created, EXEC_OUTCOME_GRACE_SECONDS,
-    ExecLookup, FullView, GRANTS_CHANGED, MaintainFailure, MaintainReport, ModelCallGrant,
-    OutcomeAck, OutcomeReport, RecentCallView, SessionConfig, SessionError, SessionService,
-    SessionView, StoreError, TaintAck, TaintInput, TaintView, request_digest,
+    AuthorizedCall, COLD_READS, ChangeJudgement, CloseAck, CreateSession, Created,
+    EXEC_OUTCOME_GRACE_SECONDS, ExecLookup, FullView, GRANTS_CHANGED, MaintainFailure,
+    MaintainReport, ModelCallGrant, OutcomeAck, OutcomeReport, RecentCallView, SessionConfig,
+    SessionError, SessionService, SessionView, StoreError, TaintAck, TaintInput, TaintView,
+    request_digest,
 };
 pub use state::{
-    CallEntry, ClosedInfo, RECENT_CALLS, RecentCalls, SessionState, merge_taint, with_dropped,
+    CallEntry, CallTrail, ClosedInfo, OLDER_CAPACITY, PINNED_CALLS, Pin, RECENT_CALLS, RecentCalls,
+    SessionState, merge_taint, with_dropped,
 };
 pub use store::{
     ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, RefLink, SessionCache, SessionDirs,

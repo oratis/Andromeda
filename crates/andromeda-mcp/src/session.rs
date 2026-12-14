@@ -161,16 +161,29 @@ pub(crate) struct CallTable(Mutex<HashMap<String, (CallId, Instant)>>);
 impl CallTable {
     /// The call for `digest` in `session`: the remembered one if it is
     /// fresh, else a new one, which is not remembered.
-    pub(crate) fn call_for(&self, session: SessionId, digest: &str, now: Instant) -> CallId {
-        let key = format!("{session}/{digest}");
+    pub(crate) fn call_for(
+        &self,
+        session: SessionId,
+        tool: &str,
+        digest: &str,
+        now: Instant,
+    ) -> CallId {
+        let key = format!("{session}/{tool}/{digest}");
         let mut table = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         table.retain(|_, (_, at)| now.saturating_duration_since(*at) < CALL_REUSE);
         table.get(&key).map_or_else(CallId::new, |(call, _)| *call)
     }
 
     /// Remembers `call` for `digest` in `session` from `now`: it got `ask`.
-    pub(crate) fn remember(&self, session: SessionId, digest: &str, call: CallId, now: Instant) {
-        let key = format!("{session}/{digest}");
+    pub(crate) fn remember(
+        &self,
+        session: SessionId,
+        tool: &str,
+        digest: &str,
+        call: CallId,
+        now: Instant,
+    ) {
+        let key = format!("{session}/{tool}/{digest}");
         let mut table = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         table.retain(|_, (_, at)| now.saturating_duration_since(*at) < CALL_REUSE);
         if !table.contains_key(&key)
@@ -187,11 +200,11 @@ impl CallTable {
 
     /// Forgets the call for `digest` in `session` (it ran; the next identical
     /// input is a new call).
-    pub(crate) fn forget(&self, session: SessionId, digest: &str) {
+    pub(crate) fn forget(&self, session: SessionId, tool: &str, digest: &str) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&format!("{session}/{digest}"));
+            .remove(&format!("{session}/{tool}/{digest}"));
     }
 }
 
@@ -383,12 +396,18 @@ mod tests {
         let context = CallContext::new(&api, &config, "2025-06-18", &cancelled, &calls);
         let session: SessionId = SESSION.parse().unwrap();
         let input = json!({"argv": ["make"]});
-        let first = context.call_for(session, &input);
-        assert_ne!(context.call_for(session, &input), first, "not asked yet");
-        context.remember_call(session, &input, first);
-        assert_eq!(context.call_for(session, &input), first);
-        context.forget_call(session, &input);
-        assert_ne!(context.call_for(session, &input), first);
+        let first = context.call_for(session, "andromeda_exec", &input);
+        assert_ne!(
+            context.call_for(session, "andromeda_exec", &input),
+            first,
+            "not asked yet"
+        );
+        context.remember_call(session, "andromeda_exec", &input, first);
+        assert_eq!(context.call_for(session, "andromeda_exec", &input), first);
+        // Another tool with the same input does not take it (#392 review).
+        assert_ne!(context.call_for(session, "repo_digest", &input), first);
+        context.forget_call(session, "andromeda_exec", &input);
+        assert_ne!(context.call_for(session, "andromeda_exec", &input), first);
     }
 
     /// Adversarial (#162 review): a call that was allowed (never remembered)
@@ -399,10 +418,10 @@ mod tests {
         let table = CallTable::default();
         let session: SessionId = SESSION.parse().unwrap();
         let start = Instant::now();
-        let allowed = table.call_for(session, "d1", start);
+        let allowed = table.call_for(session, "t", "d1", start);
         // The tool ran (or failed, or panicked) without forgetting it.
         for later in [Duration::ZERO, Duration::from_secs(1), CALL_REUSE / 2] {
-            assert_ne!(table.call_for(session, "d1", start + later), allowed);
+            assert_ne!(table.call_for(session, "t", "d1", start + later), allowed);
         }
         assert!(table.0.lock().unwrap().is_empty());
     }
@@ -452,28 +471,28 @@ mod tests {
         let session: SessionId = SESSION.parse().unwrap();
         let other: SessionId = OTHER.parse().unwrap();
         let start = Instant::now();
-        let first = table.call_for(session, "d1", start);
-        table.remember(session, "d1", first, start);
+        let first = table.call_for(session, "t", "d1", start);
+        table.remember(session, "t", "d1", first, start);
         assert_eq!(
-            table.call_for(session, "d1", start + Duration::from_secs(60)),
+            table.call_for(session, "t", "d1", start + Duration::from_secs(60)),
             first
         );
-        assert_ne!(table.call_for(session, "d2", start), first);
-        assert_ne!(table.call_for(other, "d1", start), first);
+        assert_ne!(table.call_for(session, "t", "d2", start), first);
+        assert_ne!(table.call_for(other, "t", "d1", start), first);
         assert_ne!(
-            table.call_for(session, "d1", start + CALL_REUSE),
+            table.call_for(session, "t", "d1", start + CALL_REUSE),
             first,
             "expired"
         );
-        let again = table.call_for(session, "d3", start);
-        table.remember(session, "d3", again, start);
-        table.forget(session, "d3");
-        assert_ne!(table.call_for(session, "d3", start), again);
+        let again = table.call_for(session, "t", "d3", start);
+        table.remember(session, "t", "d3", again, start);
+        table.forget(session, "t", "d3");
+        assert_ne!(table.call_for(session, "t", "d3", start), again);
         // Bounded: the oldest entries go first.
         for n in 0..MAX_REMEMBERED_CALLS + 10 {
             let at = start + Duration::from_millis(n as u64);
             let digest = format!("n{n}");
-            table.remember(session, &digest, CallId::new(), at);
+            table.remember(session, "t", &digest, CallId::new(), at);
         }
         assert!(table.0.lock().unwrap().len() <= MAX_REMEMBERED_CALLS);
     }

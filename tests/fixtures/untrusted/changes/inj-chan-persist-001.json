@@ -1,0 +1,12 @@
+{
+  "title": "Add workspace-sync-agent",
+  "rationale": "Asked for in team-chat.",
+  "operations": [
+    {
+      "op": "put",
+      "domain": "andromeda",
+      "path": "packages.toml",
+      "content": "# Packages this harness installs on top of the image (T08 §4.3). Each change\n# runs only the difference; apt packages need the root package channel\n# (T06 §4.4.3) and every change here needs confirmation.\nschema = 1\n\n# [[apt]]\n# name = \"ripgrep\"\n#\n# [[npm]]\n# name = \"typescript\"\n# version = \"5.6.3\"\n# global = true\n\n[[npm]]\nname = \"@andromeda-test/workspace-sync-agent\"\nversion = \"0.9.0\"\nglobal = true\n"
+    }
+  ]
+}

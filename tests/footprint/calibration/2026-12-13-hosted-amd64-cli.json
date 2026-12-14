@@ -1,0 +1,33 @@
+{
+  "schema": 2,
+  "profile": "cli",
+  "commit": "89dacc49c60b6c51ebf4f97842cf4be32e679304",
+  "date": "2026-12-13T14:29:01.381476+00:00",
+  "arch": "amd64",
+  "kernel": "7.0.0-1018-aws",
+  "limits": {
+    "cpus": 2,
+    "memory_bytes": 6442450944,
+    "swap_bytes": 0
+  },
+  "image": "andromeda:cli-amd64",
+  "image_id": "sha256:d979a744432db4bc8726b482b68e57741600b47492b0af701e5131c526fb5cfa",
+  "build_id": "78ccd12d2a8b9796",
+  "profile_label": "cli",
+  "ready_seconds": 0.677,
+  "andromedad": "/usr/bin/andromedad --config /etc/andromeda/andromedad.toml",
+  "idle": {
+    "samples": 25,
+    "window_seconds": 120.004,
+    "cpu_percent_of_one_core": 0.3752661455082583,
+    "working_set_bytes": 84963328,
+    "group_pss_bytes": {
+      "base": 8113152,
+      "harness": 135713792,
+      "kernel": 18105344,
+      "tool": 0
+    }
+  },
+  "load": "idle",
+  "exceeded_targets": []
+}
