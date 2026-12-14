@@ -135,7 +135,6 @@
 [Keys::RemoveNeedsYes] 删除 anthropic_api_key 需要确认：没有可以确认的终端时请带 --yes。
 [Keys::Removed] 已删除 anthropic_api_key。
 [Keys::FileNotOwned] key 文件属于别的用户：必须属于你或 root。
-[Keys::SetupWizardLater] 交互式向导还没做（T10-5 第二部分）。请运行 `andromeda setup --non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]`，或 `andromeda keys add`。
 [Keys::SetupNeedsFlags] setup --non-interactive 需要 --provider 与 --key-file。
 [Keys::SetupStopped] Andromeda 处于紧急停止：没有写入任何东西。请先恢复（`andromeda resume`）。
 [Keys::SetupNotServed] 这个 andromedad 还不提供 GET /v2/models/routes：没有写入任何东西。
@@ -148,14 +147,63 @@
 [Keys::SetupActivated] 已激活代际 2（变更 0b6f2c1e）：chat · plan · execute · triage · summarize → anthropic claude-mock-x。验证通过。
 [Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更：已撤回它。key 已保存，路由不变。
 [Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更：没能撤回，它在等待批准，但批准它什么都不会应用。key 已保存，路由不变。
+[Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（ring1_loosen），这个 CLI 还不能批准变更：已撤回它。启用 local 是 Ring 1 的放宽，只有主体分离为 full 时 T02 才不问就允许。路由不变。
 [Keys::SetupRefused] andromedad 拒绝了变更 0b6f2c1e（manifest_invalid）：key 已保存，路由不变。
+[Keys::SetupRefused] andromedad 拒绝了变更 0b6f2c1e（manifest_invalid）：路由不变。
 [Keys::SetupRolledBack] 变更 0b6f2c1e 已回滚：新代际没有通过验证（model.route failed）。key 已保存，路由保持原样。
+[Keys::SetupRolledBack] 变更 0b6f2c1e 已回滚：新代际没有通过验证（model.route failed）。路由保持原样。
+[Keys::SetupProvidersNotFactory] 启用服务商会替换整个 models/providers.toml，而变更 0b6f2c1e 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。已撤回该变更，什么都没有应用。key 已保存。
+[Keys::SetupProvidersNotFactory] 启用服务商会替换整个 models/providers.toml，而变更 0b6f2c1e 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。没能撤回该变更：它仍是已批准、未应用（POST /v2/changes/0b6f2c1e/withdraw 可撤回），什么都没有应用。
 [Keys::SetupSuperseded] 变更 0b6f2c1e 等待期间有别的代际生效：它没有被应用。请再运行一次。
 [Keys::SetupUnverified] 代际 2（变更 0b6f2c1e）已应用，但没有通过验证，也没能回滚（verification_unrecovered）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。
 [Keys::SetupUnknown] 变更 0b6f2c1e 已提交，但结果不知道（the connection closed）：`andromeda doctor` 显示当前代际。
 [Keys::SetupUnclear] andromedad 关于变更 0b6f2c1e 的应答里没有 change.digest：key 已保存，什么都没有应用。
 [Keys::SetupUnclear] andromedad 对变更的应答里没有 change.id：key 已保存，不知道变更是否已提交，什么都没有应用。
 [Keys::SetupUnclear] andromedad 的应答里没有 generation：没有写入任何东西。
+[Keys::SetupNeedsTerminal] setup 需要在终端上提问；脚本里请用 setup --non-interactive。
+[Keys::WizardTitle] Andromeda 0.2.0 · 首次配置
+[Keys::WizardIdentity] 身份     operator（uid 0）
+[Keys::WizardPostureNote]          向导不修改姿态。要调严为 personal：编辑 /opt/example/andromedad.toml 的 [posture] force_kind，然后重启 andromedad。
+[Keys::WizardState] 现状     没有已录入的 key，没有默认模型。
+[Keys::WizardStep] 第 1 步 / 共 4 步  选择服务商（之后可用 andromeda keys add 继续添加）
+[Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   当前未启用；在第 3 步设为默认服务商时，第 4 步一并启用
+[Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   当前未启用；录入 key 不会启用它（菜单 2 设为默认时一并启用）
+[Keys::WizardEnableNeedsApproval] 主体分离为 degraded 时，启用服务商需要批准，而 setup 还不能给：启用服务商的变更会被撤回（退出码 5）。
+[Keys::WizardKeepsKey] anthropic_api_key 保持不变。
+[Keys::WizardKeyNotDeleted] andromedad 没有删除 anthropic_api_key：它仍然保存着。
+[Keys::WizardChooseProviders] 输入编号，多个用逗号分隔: 
+[Keys::WizardBadChoice] 不是可选的一项，请重新输入。
+[Keys::WizardNoKeyNeeded] local 不需要 key。
+[Keys::WizardRetryOptions]   r) 重新输入   k) 保留并继续（之后用 andromeda keys test openrouter 复查）   s) 删除这个 key 并跳过该服务商
+[Keys::WizardRetryPrompt] 选择 [r]: 
+[Keys::WizardNoKeyedProvider] 选中的服务商都没有 key：没有可选的默认模型。
+[Keys::WizardDefaultProvider] 默认服务商  1) anthropic   2) openrouter
+[Keys::WizardDefaultPrompt] 选择 [1]: 
+[Keys::WizardModelListTitle] anthropic 的模型列表（来自服务商，9 个）:
+[Keys::WizardModelRow]   2) claude-mock-b      ← 发行版推荐
+[Keys::WizardModelHint]   m) 手动输入模型 ID      / 输入关键字过滤
+[Keys::WizardModelListUnavailable] local 没有给出模型列表：请手动输入模型 ID。
+[Keys::WizardStrongPrompt] 对话、规划与执行（strong 档）[2]: 
+[Keys::WizardSmallPrompt] 后台小任务（small 档：分诊、分类、摘要；回车 = 与上面相同）: 
+[Keys::WizardManualPrompt] 模型 ID: 
+[Keys::WizardUnroutable] LISA 无法把这个模型名路由到 anthropic（LISA 按 claude- 前缀识别该服务商）。请换一个模型。
+[Keys::WizardNotListed] claude-mock-x 不在 anthropic 返回的模型列表中，仍要使用？[y/N]: 
+[Keys::WizardPlanTitle] 将生成一个新代际，内容：
+[Keys::WizardPlanStrong]   models/routes.toml   chat · plan · execute（对话、规划、执行）   anthropic   claude-mock-b
+[Keys::WizardPlanSmall]                        triage · summarize（分诊、摘要）      anthropic   claude-mock-a
+[Keys::WizardPlanEnable]   models/providers.toml   启用 local（替换整个文件；它现在只有出厂内容）
+[Keys::WizardPlanRestart] LISA 会重启一次以使用新路由；进行中的对话由 LISA 自行恢复。
+[Keys::WizardConfirm] 继续？[Y/n]: 
+[Keys::WizardActivated] 已激活代际 2（变更 0b6f2c1e），验证通过。
+[Keys::WizardDone] 完成。查看用量：andromeda usage。管理 key：andromeda keys list。
+[Keys::WizardEnded] 已中止：已录入的 key 保留（anthropic_api_key）；没有写路由。再运行 andromeda setup 选择默认模型。
+[Keys::WizardCannotEnable] 无法在这里启用 local：models/providers.toml 已有别的覆盖，向导不改写它们。
+[Keys::WizardCannotEnablePriced] 无法在这里启用 local：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。
+[Keys::WizardViewsDiffer] andromedad 的服务商（代际 3）与路由（代际 4）来自不同的代际：请再运行 andromeda setup。
+[Keys::WizardMenu] 1) 添加服务商  2) 更换默认模型  3) 测试全部 key  q) 退出
+[Keys::WizardMenuPrompt] 选择: 
+[Keys::WizardCurrentProvider]   anthropic    已录入 key
+[Keys::WizardCurrentRoute]   路由 chat       → anthropic claude-mock-b
 [Keys::ProbeFailed auth_failed] openrouter ✘ 鉴权失败（HTTP 401）：key 无效或已撤销。重新录入：`andromeda keys add openrouter`
 [Keys::ProbeFailed auth_failed] openrouter ✘ 鉴权失败：key 无效或已撤销。重新录入：`andromeda keys add openrouter`
 [Keys::ProbeFailed network] openrouter ✘ 网络错误：could not resolve openrouter.ai。检查本机 DNS 与出网；key 本身未被验证。
