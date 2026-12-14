@@ -1045,10 +1045,15 @@ fn v10_lists_the_secret_references_a_change_adds() {
 fn removing_the_default_route_is_warned_of() {
     let (_dir, layout, store) = home();
     let w = World::default();
+    // The constant T02's `ChangeFacts` is set from is the code V5 writes.
+    assert_eq!(
+        andromeda_harness::change::REMOVES_DEFAULT_ROUTE,
+        "removes_default_route"
+    );
     let removes = |v: &Validation| {
         v.findings
             .iter()
-            .filter(|f| f.code == "removes_default_route")
+            .filter(|f| f.code == andromeda_harness::change::REMOVES_DEFAULT_ROUTE)
             .count()
     };
     // The base has no route (the factory state): nothing removed.

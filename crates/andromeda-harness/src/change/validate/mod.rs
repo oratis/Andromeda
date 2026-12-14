@@ -112,6 +112,13 @@ pub struct ModelsText<'a> {
     pub routes: Option<&'a str>,
 }
 
+/// V5's warning code when a change leaves the generation without the
+/// default (`chat`) route its base has (release item 46). T02's
+/// `ChangeFacts.removes_default_route` is set from a finding with this code,
+/// so the change asks a person (coordinator, 2026-12-14): match on this
+/// constant, never a copy of the string.
+pub const REMOVES_DEFAULT_ROUTE: &str = "removes_default_route";
+
 /// What a compiled model configuration declares.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelFacts {
@@ -811,7 +818,7 @@ impl Check<'_, '_, '_> {
                     .is_ok_and(|base| base.default_route)
                 {
                     self.warn(
-                        "removes_default_route",
+                        REMOVES_DEFAULT_ROUTE,
                         Some("models/routes.toml"),
                         "the change removes the default (chat) model route the current \
                          generation has: model.route will not apply to the new generation, \
