@@ -481,7 +481,8 @@ gate 捕获所有默认会终止进程、又能被捕获的信号（见 §4.5.2 
 - `POST /v2/sessions/claim`（harness）：`{"match":{"tool":"<名>","input_digest":"<hex>"}}` 或 `{"match":{"exec":{"argv":[…],"cwd":"…"}},"lisa_session_hint":"…"}`
   （T11-9 评审后补充：可选 `"session":"<SessionId>"`，给出时只在该会话内认领；响应另带已授权的 `action`，见 §12 第 18 条）
   → `{"session":"…","call":"…"|null,"client_ref":"…"}`；只认领 120 s 内放行、未认领、未执行的调用，单次有效；argv 相同而 cwd 不同时返回 `call: null`；没有则 404。
-- outcomes 支持以 `{"match":{"tool":…,"input_digest":…}}` 代替 `call`，匹配最近一次放行且未上报的调用（Post 钩子拿不到 Pre 生成的 `call`）。taint 的去重 T03 已有。
+- outcomes 支持以 `{"match":{"tool":…,"input_digest":…}}` 代替 `call`（Post 钩子拿不到 Pre 生成的 `call`），匹配该会话里工具名与 `input_digest` 都相同、已放行、还没有结果的调用中**最早的一个**
+  （按放行的先后，即钩子的先后，先进先出；协调方裁定，T03 §4.8）；没有可匹配的调用时 404 `no_match`。同一工具以相同输入连着调用两次时，两个 Post 依次对上两次放行，不会都记到后一次上。taint 的去重 T03 已有。
 
 #### 4.5.5 时延预算（目标值，M1 在 2 CPU / 6 GiB 测量环境实测）
 
