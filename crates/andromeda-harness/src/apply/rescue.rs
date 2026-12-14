@@ -33,7 +33,7 @@
 //! completed, a rollback answers `nothing_to_roll_back` and a reset
 //! `nothing_to_reset`; the CLI treats both as done (F07 §6).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use andromeda_core::{ChangeId, GenerationId};
 use chrono::{DateTime, Utc};
@@ -212,12 +212,45 @@ pub fn clear_untracked_lisa(
     let _lock = store.lock()?;
     super::no_journal(layout)?;
     let manifest = store.manifest(current(store)?)?;
-    let mut keep = super::drift::tracked_paths(&manifest, &layout.view.factory_lisa)?;
-    keep.extend(["config.env", ".home"].map(str::to_owned));
+    let tracked = super::drift::tracked_paths(&manifest, &layout.view.factory_lisa)?;
     Ok(super::lisa::remove_untracked(
         &layout.lisa_home,
-        &keep,
-        &["skills", "plugins"],
+        &reset_keeps(tracked),
+        &RESET_STRUCTURE,
+    )?)
+}
+
+/// What `factory-reset --level lisa` keeps whole besides the tracked paths:
+/// the fixed files andromedad rewrites before every start of `lisa`.
+const RESET_KEEPS: [&str; 2] = ["config.env", ".home"];
+
+/// The directories it keeps as directories.
+const RESET_STRUCTURE: [&str; 2] = ["skills", "plugins"];
+
+fn reset_keeps(mut tracked: Vec<String>) -> Vec<String> {
+    tracked.extend(RESET_KEEPS.map(str::to_owned));
+    tracked
+}
+
+/// What [`clear_untracked_lisa`] would remove from `lisa_home`, given the
+/// paths the current generation tracks (from [`tracked_lisa_paths`];
+/// none when the store cannot be read yet), removing nothing: every entry
+/// it would remove, a removed directory and everything in it, each with
+/// whether it is a directory, sorted. The same keeps and the same walk as
+/// the reset, so `andromeda state import`'s target check agrees with it
+/// (#424). Through descriptors, never following a link.
+///
+/// # Errors
+/// `lisa_tree_unsafe` for a tree too deep or too wide to look through
+/// (more than 16384 entries), or a link where a directory belongs; I/O.
+pub fn untracked_lisa(
+    lisa_home: &Path,
+    tracked: &[String],
+) -> Result<Vec<(String, bool)>, ApplyError> {
+    Ok(super::lisa::untracked(
+        lisa_home,
+        &reset_keeps(tracked.to_vec()),
+        &RESET_STRUCTURE,
     )?)
 }
 
