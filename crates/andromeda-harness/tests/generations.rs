@@ -259,7 +259,8 @@ fn meta_has_the_documented_shape() {
             checks: vec![VerifyCheck {
                 name: "tool.selftest:repo_digest".into(),
                 ok: true,
-                ms: 412
+                ms: 412,
+                skipped: None,
             }]
         })
     );
