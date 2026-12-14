@@ -1251,6 +1251,21 @@ fn doctor(message: &DoctorMsg) -> String {
             crate::client::API_VERSION
         ),
         DoctorMsg::NotServed => "this andromedad does not report it yet".to_owned(),
+        DoctorMsg::ProbeUnreachable { detail } => format!(
+            "andromedad does not answer ({detail}). The environment report is collected by \
+             andromedad, with its privileged helper's sandbox facts and the deployment's posture; \
+             `andromeda doctor` shows what can be checked without it."
+        ),
+        DoctorMsg::ProbeNotServed => "this andromedad does not serve GET /v2/posture yet, so it \
+                                      has no environment report to show"
+            .to_owned(),
+        DoctorMsg::ProbeHidden { principal } => format!(
+            "only the operator and the host see the environment report (its mount roots can name \
+             host users); you are the {principal} principal"
+        ),
+        DoctorMsg::ProbeNotCollected => "andromedad has no environment report yet: its posture \
+                                         stays pending until startup step 7 collects one"
+            .to_owned(),
         DoctorMsg::NotVisible { principal } => {
             format!("not shown to the {principal} principal")
         }
@@ -1301,9 +1316,14 @@ fn doctor(message: &DoctorMsg) -> String {
             other => format!("outbound network {other}: nothing controls outbound traffic"),
         },
         DoctorMsg::LimitsDelegated => "cgroup limits delegated".to_owned(),
-        DoctorMsg::LimitsNotDelegated => {
-            "cgroups not delegated: limits fall back to rlimits".to_owned()
-        }
+        DoctorMsg::LimitsNotDelegated => "cgroups not delegated: per-execution cgroup limits \
+                                          and approval-origin check 2 are unavailable (limits \
+                                          fall back to rlimits). The default Docker container \
+                                          cannot delegate them; use the VM unit \
+                                          (Delegate=yes), or set [spawner] cgroup_base to a \
+                                          root-owned subtree with the cpu, memory and pids \
+                                          controllers"
+            .to_owned(),
         DoctorMsg::Resources {
             cpu_millis,
             memory_bytes,

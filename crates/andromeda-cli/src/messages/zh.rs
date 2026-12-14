@@ -1094,6 +1094,19 @@ fn doctor(message: &DoctorMsg) -> String {
             crate::client::API_VERSION
         ),
         DoctorMsg::NotServed => "这个 andromedad 还不报告这一项".to_owned(),
+        DoctorMsg::ProbeUnreachable { detail } => format!(
+            "andromedad 不应答（{detail}）。环境报告由 andromedad 采集，带着特权助手的沙箱事实与部署姿态；\
+             不经它能查的内容请用 `andromeda doctor`。"
+        ),
+        DoctorMsg::ProbeNotServed => {
+            "这个 andromedad 还不提供 GET /v2/posture，没有环境报告可显示".to_owned()
+        }
+        DoctorMsg::ProbeHidden { principal } => format!(
+            "环境报告只给 operator 与 host 看（挂载的根路径里可能有宿主的用户名）；你是 {principal} 主体"
+        ),
+        DoctorMsg::ProbeNotCollected => {
+            "andromedad 还没有环境报告：启动第 7 步采集之前，姿态一直是待定".to_owned()
+        }
         DoctorMsg::NotVisible { principal } => format!("不向 {principal} 主体显示"),
         DoctorMsg::RequestFailed { detail } => format!("无法读取：{detail}"),
         DoctorMsg::NotReported => "andromedad 没有报告这一项".to_owned(),
@@ -1134,7 +1147,11 @@ fn doctor(message: &DoctorMsg) -> String {
             other => format!("出网控制 {other}：出站流量不受控制"),
         },
         DoctorMsg::LimitsDelegated => "cgroup 限额已委派".to_owned(),
-        DoctorMsg::LimitsNotDelegated => "cgroup 未委派：限额退回 rlimit".to_owned(),
+        DoctorMsg::LimitsNotDelegated => "cgroup 未委派：每次执行的 cgroup 限额与批准来源检查第 2 条都不可用\
+                                          （限额退回 rlimit）。默认的 Docker 容器无法委派；请改用 VM 单元\
+                                          （Delegate=yes），或把 [spawner] cgroup_base 设为一个属 root、\
+                                          cpu、memory 与 pids 控制器可用的子树"
+            .to_owned(),
         DoctorMsg::Resources {
             cpu_millis,
             memory_bytes,

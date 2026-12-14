@@ -193,7 +193,7 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
    现状（T10-3 评审后）：逐字节原样输出（`Client::send_raw`，只校验是 JSON），不重新排版——重新序列化会给键排序。末尾没有换行时补一个；
    组合型命令（`doctor`、`rescue status`）的形状在本文给出。流式命令输出 NDJSON。
 3. `--json` 下出错：stdout 为空，stderr 最后一行是 `{"error":"forbidden","message":"…","exit_code":4}`。
-   现状（T10-3 评审后）：错误有原因链时另加 `"causes":[…]`；clap 的用法错误（`"error":"usage"`）与已归档命令（`"error":"archived"`）同样以这一行结束，退出码 2。
+   现状（T10-3 评审后）：错误有原因链时另加 `"causes":[…]`；clap 的用法错误（`"error":"usage"`）、已归档命令（`"error":"archived"`）与有接替者的占位（`"error":"replaced"`，`hardware probe`）同样以这一行结束，退出码 2。
    stdout 被关闭时（例如接到 `head -0`）写入失败按运行时失败退出 1，不会 panic（101）；`-q` 也压住 `task` 的横幅与提示行。
 4. 人读表格：非 TTY 时不着色、不截断；TTY 时按终端宽度截断最后一列并以 `…` 结尾。中文按显示宽度对齐。
 5. 时间：人读用 `YYYY-MM-DD HH:MM UTC`；JSON 用 RFC 3339。
@@ -411,7 +411,15 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   为 0 时 `pass`；为 1 时 `warn`（不是 `fail`，其他功能照常），说明从这个 shell 做出的每个批准决定都会被拒（失败关闭），点名常见原因（以 `--security-opt no-new-privileges` 启动的容器，`docker exec` 进来的 shell 会继承；
   从带 `NoNewPrivileges=` 的 systemd 单元里起的终端），并让操作员换一个不带它的 shell 批准；读不到、没有这一行或层数过深时也是 `warn`（“未知”，andromedad 同样拒绝）；只有根本没有 `/proc` 时 `skip`（#318 评审）。CLI 自己从不设置这个标志（`src/privs.rs`；测试见下）；
   `cli_path` 的期望路径取自安装布局（`Paths::bin(Andromeda)`）；离线信息与 `cli_path` 用安装布局的缺省路径，不读部署配置的 `[paths]` 覆盖。
-- **未实现**：`--probe`（T07 的探测需要守护进程才有的上下文：特权助手的沙箱事实与部署姿态，待 `GET /v2/posture` 的 `report` 接入后由它给出；随 T07-10 之后的 T10-6 后续）与 `--footprint`（M2，F06 §3.10），`hardware probe` 暂留。
+- **`--probe`**（T10-6 的后续）：只做这一件事，不跑检查（与 `--strict` 互斥，退出 2）。读 `GET /v2/posture`，把其中的 `report`（T07 的 `EnvReport`）整份按收到的顺序打到 stdout，退出 0：
+  `--json` 原样输出它的字节（规则 2）；人读形式把同一段字节按两格缩进重排（不改键序），字符串里终端会执行的字符（DEL、C1 如 U+009B 即 CSI、零宽与双向控制符、U+2028/2029）
+  写成 `\uXXXX`，仍是同一份合法 JSON（报告里有宿主路径与名称）。测试 `every_daemon_string_is_sanitized` 的 `--probe` 一段、单元测试 `the_raw_report_is_indented_in_order_and_escaped`。
+  拿不到时不当作空报告：`report` 只给 operator、host（挂载的根路径里可能有宿主用户名），别的主体退出 4（`forbidden`）并说出自己是谁（主体取自 `GET /v2/whoami`；`whoami` 本身失败时就是那个失败：连不上 3，其余按规则 3，不当作无权）；
+  operator、host 却没有 `report`（第 7 步采集之前姿态待定）退出 1；守护进程不提供这个端点（404）退出 7（`not_found`，按 §4.4 的表）；连不上退出 3，不在本地自己探测：
+  报告要带特权助手的沙箱事实与部署姿态，只有守护进程有。**`GET /v2/posture` 随启动第 7 步（T07-9/T07-10，#313）接入**；在那之前守护进程回 404，`--probe` 退出 7。
+  测试 `probe_prints_the_operators_environment_report`、`probe_refuses_what_it_cannot_show`。
+  `hardware probe` 成了隐藏的占位：打印“已由 `andromeda doctor --probe` 取代”，退出 2（`--json` 的错误码 `replaced`）；CLI 不再依赖 `andromeda-env`。
+- **未实现**：`--footprint`（M2，F06 §3.10）。
 - 测试：`tests/doctor.rs`（真实二进制 + UNIX socket 上的模拟 `andromedad`：健康、今天的 `andromedad`、失败、姿态降级与撤回、401、其他主体、守护进程各处字符串的净化、离线），
   单元测试覆盖每项的判定（T07 §4.10 每一行失败条件各一例）。容器启动测试的 `DOCTOR` 随本项改为硬检查（T12 §6.2）。
 
@@ -767,7 +775,7 @@ stderr 的目标横幅保留，写明连的是哪个 socket、被识别成了哪
 横幅写成 `andromeda task: reading andromedad at <socket> as <主体>`；随后的请求与 `--connect` 完全相同（同一个 `TaskApi`：同样的路径、请求体与 `?events=`），
 失败沿用 §4.4 的退出码与说明（拒绝 4、连不上 3）。`--auth-token-file` 只对 `--connect` 有意义：没给 `--connect` 时报错且不发任何请求（socket 按 UID 识别调用者，不用令牌）。
 目标参数自相矛盾（同时给 `--connect` 与 `--state-dir`，或单给 `--auth-token-file`）是用法错误，退出 2（#276 评审后；v0.1 是 1）。`--connect` 的帮助写明它是 v0.1 的回环 TCP 监听口、只在打开 `legacy_tasks_tcp` 时可连。
-`--events` 对守护进程（socket 或 `--connect`）都可用，只有本地 store 拒绝。`hardware probe` 暂留：它的接替者 `doctor --probe` 还没有实现（T10-6 的后续），实现后再变成占位。
+`--events` 对守护进程（socket 或 `--connect`）都可用，只有本地 store 拒绝。`hardware probe` 已由 `doctor --probe` 接替，只剩占位（见 §4.6.2 现状）。
 测试：`tests/task.rs`（真实二进制 + UNIX socket 上的模拟 `andromedad`）覆盖默认目标与横幅、`show --events` 与 `transition` 的请求、退出码 4 与 3、令牌文件被拒。
 
 | v0.1 命令 | v0.2 | 原因 |
@@ -777,7 +785,7 @@ stderr 的目标横幅保留，写明连的是哪个 socket、被识别成了哪
 | `hardware check`、`keygen`、`sign` | 移除 | HCM 分级与认证归档（[路线图 §2.1](../04-roadmap.md)） |
 | `migration scan` | 移除 | `andromeda-migration` 归档 |
 
-被移除的命令在 v0.2.x 里保留隐藏的占位：运行时打印“该命令已随桌面路线归档，见 `legacy/desktop` 分支”，退出码 2。v0.3 删除占位。
+被移除的命令在 v0.2.x 里保留隐藏的占位：运行时打印“该命令已随桌面路线归档，见 `legacy/desktop` 分支”，退出码 2；有接替者的（`hardware probe`）改为说出接替者。v0.3 删除占位。
 
 #### 4.6.11 `completions` 与 `version`
 
@@ -1358,7 +1366,7 @@ Golden 的更新方式：设置 `UPDATE_GOLDEN=1` 运行测试后人工审阅差
 | T10-3 | 全局参数、输出规则、退出码、主体错误说明、`whoami`、`version` | T10-1 | M1 | 2 人日 |
 | T10-4 | 消息目录（中、英）与 golden 测试框架 | T10-3 | M1 | 2 人日 |
 | T10-5 | `setup`、`keys` | T05 的密钥与探测端点、F01 | M1 | 3 人日 |
-| T10-6 | `doctor`（含离线分支、`--probe`）。现状：`--probe` 与 T07-11 的姿态块排版留作后续（T07-10 接入之后） | T07、F06 的响应体 | M1 | 2 人日 |
+| T10-6 | `doctor`（含离线分支、`--probe`）。现状：`--probe` 已实现，要等 `GET /v2/posture` 随启动第 7 步（#313）接入才有报告；姿态块排版是 T07-11（#296）；`--footprint` 是 M2 | T07、F06 的响应体 | M1 | 2 人日 |
 | T10-7 | `gate pre|post|prompt` 外壳 | T11 的协议、T10-2 | M1 | 2 人日 |
 | T10-8 | `exec`（流式、信号、退出码透传） | T06、T10-2 | M1 | 2 人日 |
 | T10-9 | `task` 默认目标改为 socket；移除 `hardware`、`migration` 并留占位 | T18、T04-5 | M1 | 1.5 人日 |
