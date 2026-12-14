@@ -349,7 +349,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
       - 其他启动被拒，除非是代际自己的原因（第 8 步，或 `generation_policy_invalid`），也退回本次的计数（F07-A6）。
     - **启动时的验证**（T08 §4.8 第 9 步，Track A 的 T04-12 回答，协调方 2026-12-13）：内核开始服务之后（第 13、14 步之后，LISA 与各服务刚按这一代拉起），当前代际没有验证结果、来源是变更或出厂层更新、又不是第 1 代时（`Meta::needs_start_verify`），后台跑一次与激活相同的检查：`policy.load`、这一代每个服务的 `service.ready`、`lisa.health`、相对父代际变了的工具的 `tool.selftest`，模型可能变了且录入了 key 时的 `model.route`。什么都不重载（每个部件已经跑着这一代），结果写进 `meta.json`。实现在 [`activation.rs`](../../../crates/andromeda-daemon/src/activation.rs) 的 `verify_at_start`，由 `serve` 调用，测试在 `tests/step8.rs`。
       - 变更的代际按 `settle` 收尾：失败时在它仍是当前时回滚到它替换掉的代际（`rollback_if_current`，提出者 `system`，审计 `generation.rolled_back`），变更记录随之转 `rolled_back`；通过时记录的 `result` 改为 `verified: true`（`verified_at: "start"`），之后的启动不再当它未验证；回滚不成时保持当前、内核上下文指向它，失败记录是给人的待处理项。
-      - `policy.load` 用真实的重载（重新编译这一代的规则并生效，即第 9 步做过的），不是假答；当前代际在存储锁下重新确认（仍是当前、仍未验证）后才开始检查，锁一直持有到结果写下，并发的激活不会让结果记到别的代际上（#395 评审）。
+      - `policy.load` 用真实的重载（重新编译这一代的规则并生效，即第 9 步做过的），不是假答；当前代际在存储锁下重新确认（仍是当前、仍未验证）后才开始检查；检查期间锁放开（发布项 45，T08 §4.8“锁”），记录前持锁复查，并发的激活不会让结果记到别的代际上（#395 评审）。
+      - **验证期间不激活**（协调方 2026-12-14，#467）：启动时的验证没有日志，所以 `Booted::verify_at_start` 在开始服务之前就打开窗口（`PartsCell::start_verifying`），到验证的任务结束（含失败后的回滚）才关上；期间内核的 applier 拒绝变更的应用与代际回滚：409 `generation_conflict`，`details.reason: "start_verification_pending"`，什么都没动，变更仍是 `approved`、批准未用，客户端重试。记录前的复查是兜底：存储仍被挪动时（例如强制改了 `current`）算被取代，只记日志，变更记录的 `result` 加 `reason: "superseded_at_start"`（仍是 `verified: false`），不算人要处理的事项。
       - **漂移收编等启动时的验证**（发布项 17）：LISA 预检 P4（#372）在第 13 步拉起 `lisa` 之前收编自由漂移，比这里的验证（第 13、14 步之后）早；收编出的漂移代际会成为当前代际，而这里只验证当前代际，
         还没验证的出厂层更新或变更代际就永远不会验证。所以 `drift::adoption_held` 在生效的代际（当前代际，或在它上面只有漂移收编时的下面那一代）`needs_start_verify()` 时扣住收编（`verify_pending`），
         P4 与运行中的扫描都一样：受保护的漂移照常还原，技能正文留着，扣住审计一次（§4.6“漂移扫描的接线”）。这里记下的结果通过后收编恢复；
@@ -823,8 +824,8 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
     这里不放宽判断：运行中的回退正需要那次重启（运行中的回滚仍是 `NoRollback`，见上）。
     测试：`tests/supervisor.rs` 的 `a_reload_leaves_a_held_service_held`、`a_reload_leaves_a_stop_parked_service_for_the_resume`，`tests/boot.rs` 的 `a_reload_during_a_stop_leaves_its_services_for_the_resume`，`tests/activation.rs` 的 `a_service_the_reload_keeps_parked_passes_service_ready`。
 - **调用处**（`settle(&Settle, &dyn Parts, &Applied, now)`，在 T08-8 的 `apply` 或 T08-11 的 `rollback` 之后、调用方写完 `generation.activated` 之后调用）：
-  1. 取 `generations/.lock`（阻塞的部分不在异步线程上），由 `Applied` 填 `Activation`（`Affected` 的各项；`changed_tools` 比较两代，出厂层不同时取新代际的全部工具；声明了自检的改变的工具；本次装上的包，apt 推迟到下次启动时不算），`Limits` 取新代际 `harness.toml` 的 `[verify]`；
-  2. `reload_and_verify`，结果写进该代际 `meta.json` 的 `verify`（写不进去也算失败）；
+  1. 取 `generations/.lock`（阻塞的部分不在异步线程上）读这次验证要的事实与存储的状态，然后放开（发布项 45：重启的 `lisa` 的预检 P4 自己要拿这把锁），由 `Applied` 填 `Activation`（`Affected` 的各项；`changed_tools` 比较两代，出厂层不同时取新代际的全部工具；声明了自检的改变的工具；本次装上的包，apt 推迟到下次启动时不算），`Limits` 取新代际 `harness.toml` 的 `[verify]`；
+  2. 不持锁 `reload_and_verify`；再取锁复查（`current` 与开始时相同、没写过新代际、仍无结果）后把结果写进该代际 `meta.json` 的 `verify`（写不进去也算失败；`current` 变了的什么都不记，`Settled::Superseded`）；
   3. 通过：然后才 `acknowledge`，内核上下文改为这一代（`Settled::Verified`）；
   4. 失败：结果已记下才 `acknowledge` 这次的日志（T08-11 在有未完成的日志时拒绝回滚），以 `system` 回滚到上一代的内容（第 N+2 代，`rollback` 会经 T08-10 的步骤卸掉这次装上的包），审计 `generation.rolled_back`（`from`、`to`、`content_of`、`reason: "verification_failed"`、`failures`），
      对回滚同样重载与验证并记下结果；回滚的审计记录与验证结果都写下之后才 `acknowledge` 回滚的日志，否则日志留给下次启动（#340 评审）（`Settled::RolledBack`，回滚自己验证失败时只记日志，不再回滚）；
@@ -853,7 +854,7 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
     另外：一个在就绪前挂住的 `lisa` 不会崩溃循环，也就触发不了安全模式（F07 §3.2）。升级由调用方处理。
     下次启动时：第 8 步的 `failed_current` 把验证失败的**变更**代际回滚（能回滚时），但那个变更的记录仍写着 `applied`，这是已知的缺口，由第 8 步的 PR 补上（经 `ChangeService::recovered` 记为 `rolled_back`）；回滚自己验证失败时，那个回滚代际不是变更的代际，`failed_current` 不管它，它留在当前，在 Track A 的健康检查（`generation.current_verified`，v0.2.0 的发布阻塞项）之前没有地方显示它。
   - ADR 0007（缺失的观测要显式表示）：`KernelParts::new` 读不了当前的 `[loop]` 时取默认值，应当记为未知、下一次策略重载当作已变化；`all_tools` 读不了 `tools/` 时得到空集合，于是出厂层更新后一个自检都不跑。
-  - `settle` 在 `restart_lisa` 期间持有 `generations/.lock`：等 LISA 的预检 P2–P4 也拿这把锁时会死锁，届时预检要在锁外做，或由 `settle` 把锁交给它。
+  - ~~`settle` 在 `restart_lisa` 期间持有 `generations/.lock`~~：发布项 45（协调方 2026-12-14）起验证在重载与检查期间放开锁、记录前持锁复查（T08 §4.8“锁”），重启的 `lisa` 的预检 P4 不再等它；P4 的 `scan` 容忍正在验证的那份日志（T08 §4.9）。复现与回归测试在 `tests/e2e_apply.rs`（LISA 的预检是真的）。
   - 运行中安全模式的回滚端口仍是 `NoRollback`（第 13 步的 `Entry`；启动时是 #336 的 `FallbackToGood`）：#311 与 #336 的潜在问题（运行中回滚无条件删标记；`Verified{lisa_health: false}` 留下没人结束的 `rolled_back`）因此仍在休眠，运行中换成能回滚的端口（可以用本节的端口验证）时必须先修掉。
 
 #### 漂移扫描的接线（T04-11）
@@ -1114,7 +1115,7 @@ impl ApprovalBroker {
   - **决定**按 F04 §4.2：请求体 ≤ 4 KiB、无未知字段、`digest` 为 64 位小写十六进制、`note` ≤ 500 字符；紧急停止中只能拒绝；经控制 socket 的 `operator` 过来源检查，不过返回 403 `agent_surface` 带证据并记警告；其余由 broker 查。
     `decided_by.listener` 记监听口。`Booted.origin_check` 默认是真实的检查，测试（请求不带 PID）替换它。
   - **撤销**：`POST …/cancel` 的请求体为 `{}` 或空，harness 只能撤自己会话的，operator、host 任意；原因记 `abandoned`（F04 §5.1）。
-  - **评审 #287 之后**：来源检查核对 PID 的启动时间、加登录 UID、查不清一律拒绝（F04 §6.2.2 现状）；harness 的归属每个会话每次请求只查一次，在阻塞线程上（`harness_owns` 读已关闭会话的日志）；列表、详情、撤销前先把过了时限的待定事项置为 `expired`（`maintain` 的定时器接上之前），详情的长轮询最多等到过期；`approval.cancelled` 记撤销者为主体，过期的事项不能撤销；broker 在写锁内自己再读紧急停止标志（`BrokerConfig::with_stop_flag`），等锁期间停止开始的批准也会被拒；各主体视图与列表外层有 golden（`tests/golden/approvals_api.json`）。
+  - **评审 #287 之后**：来源检查核对 PID 的启动时间、加登录 UID、查不清一律拒绝（F04 §6.2.2 现状）；harness 的归属每个会话每次请求只查一次，一个接一个（`harness_owns` 是异步的：已关闭会话的日志在阻塞线程池上持会话服务的 `COLD_READS` 读，T03 §4.7.2，#441 评审）；列表、详情、撤销前先把过了时限的待定事项置为 `expired`（`maintain` 的定时器接上之前），详情的长轮询最多等到过期；`approval.cancelled` 记撤销者为主体，过期的事项不能撤销；broker 在写锁内自己再读紧急停止标志（`BrokerConfig::with_stop_flag`），等锁期间停止开始的批准也会被拒；各主体视图与列表外层有 golden（`tests/golden/approvals_api.json`）。
   - **#305 之后**：来源检查第 2 条不再认固定的 `/andromeda`，改按助手握手报告的 cgroup 基（`OriginFacts.cgroup_base`，严格在其下、不是 `<base>/supervisor`，逐级比较分量）；握手接入启动第 7 步之前为空，这一条跳过；第 7 步接入时只在 `cgroup.delegated` 为真时填它（§4.3 第 7 步，#287 评审后写明）。
     **#287 再评审后接上**：`ApprovalsState.cgroup_base` 在每次决定时读第 7 步链接（`Booted.helper`）当时那条连接的握手（`approvals_api::delegated_cgroup_base`：委派时为 `cgroup.base`，否则或没有助手时为空），
     不在启动时抄一份。测试：`tests/approval_origin.rs`（经 `boot` 与一个假助手：委派时决定被拿着这个基检查，未委派或没有助手时第 2 条没有证据）、

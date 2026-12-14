@@ -971,9 +971,18 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
     退出 0 与 1 放行；被信号杀死放行（F2 的失败放行）。gate 失败即阻断所靠的两点也核对：超时（毫秒）是钩子能捕获的 SIGTERM，钩子自己随后退出 2 仍然阻断（gate 捕获它）；LISA 启动不了的钩子（输入大到超出环境的限制，E2BIG）阻断，原因是 `hook error: spawn E2BIG`。
     没捕获的超时放行（这个用例像插件的钩子一样 `exec`：bash 的子进程会把管道留着，LISA 要等它们关上）。SessionEnd 的钩子会运行、不能阻断；matcher 是正则表达式，不写锚就不锚定；钩子只对自己的事件触发。每个结果都整体比较（阻断的原因与替换的结果）。
   - 在 LISA 副本上故意改动四处（`timeout` 换个字段名读、清单目录改名、退出 1 才阻断、被信号杀死算阻断），检查都失败，各自说出哪一项不同。
+- **MCP 握手**（T09；[`mcp.mjs`](../../../integrations/lisa/conformance/upgrade/mcp.mjs)，`lisa-compat` 在插件检查之后跑它）：LISA 自己的 `connectMcpServers` 像插件的 `.mcp.json` 启动 `andromeda mcp serve` 那样启动一个替身 stdio 服务器（[`mcp-standin.mjs`](../../../integrations/lisa/conformance/upgrade/mcp-standin.mjs)），
+  替身回放服务器自己的测试锁定的 golden：[`lisa-handshake.json`](../../../crates/andromeda-mcp/golden/lisa-handshake.json)（服务器讲的版本、`initialize` 应答、每个版本下 `andromeda_posture` 对 harness 的结果与对 operator 的拒绝，`the_handshake_lisa_gets_is_locked`）与 `tools-list.json`。核对：
+  - 握手：LISA 以客户端名 `lisa` 询问，服务器按 `negotiate` 应答它讲的版本，LISA 接受，并在别的消息之前发 `notifications/initialized`，服务器连上；
+  - 工具：每个列出的工具都成为 `mcp__andromeda__<名>`，在模型服务商的 `^[a-zA-Z0-9_-]{1,64}$` 之内，描述前缀 `[mcp:andromeda]`，输入 schema 与 annotations 不变；
+  - 结果（F7）：工具的文本原样、不加围栏地到达 LISA；拒绝（`isError`）以原文抛出，所以 `[andromeda:<码>]` 按服务器写的样子到达模型。
+  - 现状：固定的 LISA 带的 MCP SDK 1.32.2 询问 `2025-11-25`；服务器不讲这个版本，按 `negotiate` 应答最新的 `2025-06-18`，SDK 仍支持它，所以能连上。SDK 一旦不再接受 `2025-06-18`（服务器对它不讲的版本总是答这一个），这项检查就以 SDK 的原话失败（“Server's protocol version is not supported”）。
+    改名工具、给本地服务器的结果加围栏，在 LISA 副本上也都已核对确实失败。
+  - 回放不覆盖的：真实的 `mcp serve` 进程本身——它的令牌与环境（`tokens_never_leave_the_server`、CLI 的 `tests/mcp.rs` 里缺 `LISA_WEB_TOKEN` 时的警告）、到 andromedad 的 socket（`tests/mcp.rs` 以真实二进制走管道与 `--socket`）、
+    `whoami` 的主体（`a_harness_connection_asks_whoami_once`、`served-results.txt` 里 operator 得到 `principal_mismatch`）、会话认领（`session.rs` 的 `a_claimed_call_is_used_as_is` 等）。这些在 andromeda-mcp 与 andromeda-cli 的测试里，不在这项检查里；逐个调用每个工具也不在（T09 §6，待补）。
 - `lisa-compat` 不在每晚的定时运行里跑（T17 §4.8.1：每晚只跑 `supply-chain` 与 `audit`）；固定的 LISA 不变，每个 PR 与 main 的 push 已经覆盖它。
 - **Warden 的名称推断**：probe 用 LISA 的 `classifyToolCall` 给 [`warden-names.json`](../../../integrations/lisa/conformance/upgrade/warden-names.json) 里的名称分类（无 annotations 的 `mcp__server__<名>`，以及表里没有的工具，输入为空），结果必须等于文件；gate 的移植（`gate/warden.rs`）有单元测试对同一份文件；probe 还从 LISA 构建出的 `classify.js` 读出 `*_WORDS` 词表，`check.py` 与移植里抄的词表逐个比对。所以 LISA 改了词表，两边要一起改。
-- **还没做**：MCP 握手（T09）、T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查（G-E2 一致性测试见 T11-14）。
+- **还没做**：T05 契约里的模型变量（F24、F25）、§6.1 的 LD 检查。G-E2 的 LISA 侧已由 T11-14 接上（§8）。
 
 ### 6.1 LD4：判定 LISA 版本是否满足 LD1–LD3
 
@@ -1000,7 +1009,14 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | 集成（容器、多 UID） | 会话幂等与重签；认领只能一次；cwd 不同时走自授权；子代理 `bash` 落到兜底会话且带污点；`danger-full-access` 旧会话被拒；Web 污点导入 |
 | 对抗：钩子失败即拒绝（真实 LISA，目标工具为写一个标记文件的 `bash`，断言标记文件不存在） | ① gate 在等待批准时被 SIGTERM；② 把 `<T>` 调到 2 s 让 LISA 超时杀钩子；③ 停掉 andromedad；④ 让桩 andromedad 返回非 JSON、缺 `effect`、HTTP 500、半截响应；⑤ 以 `lisa` 身份创建或改写 `~/.bash_profile`、`~/.profile`、`~/.bashrc`（应 EACCES），再以 root 植入 `exec(){ :; }` 后确认测试环境的 P3 预检把它还原；⑥ gate 被 SIGKILL：**预期调用会执行**——此用例锁定已知残余风险，L9 落地后翻转为“不执行” |
 | 对抗：隔离 | `agent` 进程读 `/proc/<lisa>/environ`、`LISA_HOME`、连 5757（有命名空间时失败）；`lisa` 写受保护文件、删 `plugins/andromeda`、创建 `skills/andromeda-x`；超大 `TOOL_INPUT`；`grep` 直通与程序垫片的子进程环境里没有清单 `S` 的变量 |
-| **G-E2 一致性** | `integrations/lisa/conformance/`：Node 脚本加载固定版本 LISA 的 `dist/warden/classify.js` 与 `dist/warden/policy.js`，读 `tests/policy-mapping.toml`。对每个 case：`classifyToolCall(tool, input, undefined, {workspaceRoot: context.cwd, sandboxMode:"workspace-write"})` 的 category 等于 `warden`；按 context 构造 `ActionRequest`（来源 interactive→chat、task→task、heartbeat→routine、channel→channel）调 `evaluate`（不带 `chat` 策略，`handoff` 视为 deny）得到的 verdict 等于 `expect.warden`；`andromeda gate translate --tool T --input J --cwd C` 打印的动作与 `actions` 按 JSON 相等。另有一组用例记录 Web 对话保护（F8）额外产生的询问 |
+| **G-E2 一致性** | `integrations/lisa/conformance/`：Node 脚本加载固定版本 LISA 的 `dist/warden/classify.js` 与 `dist/warden/policy.js`，读 `tests/policy-mapping.toml`。对每个 case：`classifyToolCall(tool, input, undefined, {workspaceRoot: context.cwd, sandboxMode:"workspace-write"})` 的 category 等于 `warden`；按 context 构造 `ActionRequest`（来源 interactive→chat、task→task、heartbeat→routine、channel→channel）调 `evaluate`（不带 `chat` 策略，`handoff` 视为 deny）得到的 verdict 等于 `expect.warden`；`andromeda gate translate --tool T --input J --cwd C` 打印的动作与 `actions` 按 JSON 相等。另有一组用例记录 Web 对话保护（F8）额外产生的询问。**现状（T11-14）**：见表下 |
+
+**现状（T11-14，[`conformance/run.mjs`](../../../integrations/lisa/conformance/run.mjs)）**：按上表做，细节上照 LISA 自己的 Warden 会话（`src/warden/session.ts` 的 `pipeline`）构造与判定，`LISA_HOME` 取 Linux 布局的 `/var/lib/andromeda/lisa`（表里路径用的就是它）：
+- `buildActionRequest` 带上 `LISA_HOME` 的敏感路径（`warden/`、`config.env`）与 `lisaHomes`；`evaluate` 带 Warden 的受保护路径（`warden/`）与任务状态路径（`tasks/`），不带 `chat` 策略；exec 提到 Warden 状态时同会话一样标记 `guarded`；
+  规则取 Andromeda 播种的 `warden-rules.seed.json` 或 `--rules` 指定的文件；`--rules defaults` 才用 LISA 自己的缺省（对这些用例二者判定相同）。文件不存在、不是 JSON、不是 JSON 对象，或带规则文件没有的键（别的文件），都是用法错误、退出 2，**不会悄悄换成缺省**（#425 评审）；用例可以给只供 LISA 侧读的 `warden_envelope`（任务确认过的信封）与 `known_url`（URL 已在对话里出现过），Rust 侧接受并忽略。
+- 另核对映射文件的 `lisa_version` 等于这个 LISA 的版本，类别集合等于 LISA 的 `ACTION_CATEGORIES`（顺序按 `warden_mapping()`）。映射文件一个 `[[case]]` 都没有时退出 2（什么都没核对不算通过）；末行写明用例数与两项文件检查。gate 的翻译由 `andromeda-cli` 的 `the_gate_translates_every_mapping_case` 核对，不在这里重复。
+- 映射文件由 `run.mjs` 自带的严格读取器读（镜像里的 Node 没有 TOML 库）：只接受文件用到的子集，其余拒绝；`--parse` 打印读到的结果，[`tests/ci/test_lisa_conformance.py`](../../../tests/ci/test_lisa_conformance.py) 拿它与 Python 的 `tomllib` 比对真实的映射文件与边界写法，并用一个桩 LISA 包核对判定逻辑（一致、类别或判定不同、`handoff` 记为 deny、版本、未知来源、用法、规则文件缺失或不是规则、没有用例、计数行）。
+- CI：`ci.yml` 的 `lisa-compat` 作业（按镜像的方式安装固定的 LISA）在升级检查之后跑它；`tests/acceptance/gates.toml` 的 `G-E2/lisa` 指向这个作业并标为强制。对 LISA 0.34.0：38/38 一致（36 个用例加两项文件检查，播种规则与 LISA 缺省下都是；含 #390 把 Warden 更严的四例改为 ask、`mapping.rs` 的 `WARDEN_STRICTER` 名单）。
 
 对应验收门：G-E1、G-E2、G-S1、G-S3（经 T09/T08）。
 
@@ -1018,10 +1034,10 @@ T07 写降级原因 `lisa_web_loopback_trusted`（安全级），前提是 `LISA
 | T11-8 | 污点导入与钩子侧污点 | T11-6 | M1 | 1.5 人日 |
 | T11-9 | `bwrap` 垫片、程序垫片、认领、自授权、兜底会话 | T06 `/v2/exec`、认领端点 | M1 | 5 人日 |
 | T11-10 | Web 服务加固、`lisa_web_token`、姿态降级原因 | T05、T07 | M1 | 1.5 人日 |
-| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异、bwrap 快照、插件布局与钩子语义已有；MCP 握手、F24/F25 与 §6.1 的 LD 检查待做（G-E2 见 T11-14） | T11-2、T17 | M1 | 2 人日 |
+| T11-11 | 兼容检查与升级流水线（注册表差异、参数快照）。现状见 §6：版本、注册表差异、bwrap 快照、插件布局与钩子语义、MCP 握手已有；F24/F25 与 §6.1 的 LD 检查待做（G-E2 见 T11-14） | T11-2、T17 | M1 | 2 人日 |
 | T11-12 | 调度器动作命令行、出生检查 | T04-9 | M2 | 1.5 人日 |
 | T11-13 | 六个系统技能 | T09-6 | M2 | 3 人日 |
-| T11-14 | G-E2 一致性测试（LISA 侧） | T02-12 | M2 | 3 人日 |
+| T11-14 | G-E2 一致性测试（LISA 侧）。现状：已实现，见 §8 | T02-12 | M2 | 3 人日 |
 | T11-15 | `andromeda mcp wrap` 与 `mcp.json` 校验规则 | T06 stdin 流、T08-6 | M2 | 3 人日 |
 | T11-16 | Improve 桥接（依赖 L5）。现状：**不在 v0.2.0**，上游 L5 落地后跟进（协调方 2026-12-13） | L5 | M2 | 2 人日 |
 | T11-17 | 上游 issue L1–L10 撰写与跟进；L1/L2/L9 落地后切到 `full` 档与终态路由；L8 落地后为单会话进程设 `LISA_MODEL_EXTRA_HEADERS`、为 `serve --web` 打开上下文头。现状：L1–L10 已立项、跟进评论已发布；**切到 `full` 档与终态路由不在 v0.2.0**，上游 L1/L2/L9 落地后跟进，L8 的头同样等上游（协调方 2026-12-13） | — | M0–M2 | 3 人日 |
