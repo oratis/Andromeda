@@ -25,6 +25,7 @@
 // The scratch directory, and its real path where they differ, are written
 // as `<home>` and `<tmp>`; it is removed on exit.
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, chmodSync, symlinkSync } from "node:fs";
+import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { readFileSync } from "node:fs";
@@ -69,6 +70,9 @@ async function probe() {
   const { createTaskTool } = await load("dist/tools/task.js");
   const { classifyToolCall, fileMutationTargets } = await load("dist/warden/classify.js");
   const { resolveChatWorkspaceRoot } = await load("dist/warden/paths.js");
+  const { buildActionRequest } = await load("dist/warden/request.js");
+  const { evaluate } = await load("dist/warden/policy.js");
+  const { parseRules } = await load("dist/warden/rules.js");
 
   // A renamed LISA_SANDBOX_MODE would leave new sessions unconfined (LISA
   // would not call bwrap, so the shim would not see the call): stop here.
@@ -169,6 +173,35 @@ async function probe() {
     if (!set) throw new Error(`classify.js no longer declares ${name} as a Set literal`);
     wardenWords[name] = [...set[1].matchAll(/"([^"]*)"/g)].map((m) => m[1]).sort();
   }
+  // Warden's verdict under Andromeda's seeded rules.json (T11 §4.10), for
+  // calls in Andromeda's environment, through LISA's own request builder
+  // and policy; check.py compares them with warden-seed-cases.json. No grants,
+  // protected paths or task-state paths; a case with `chat` adds the Web
+  // chat's permission policy (ctx.chat, src/web/warden-api.ts), without it
+  // the context is the CLI's, a task's or a routine's.
+  const seedRules = parseRules(
+    JSON.parse(readFileSync(new URL("../../warden-rules.seed.json", import.meta.url), "utf8")),
+  );
+  const seedCases = JSON.parse(readFileSync(new URL("warden-seed-cases.json", import.meta.url), "utf8")).cases;
+  const wardenSeed = {};
+  for (const [name, c] of Object.entries(seedCases)) {
+    const built = buildActionRequest(c.tool, c.input, undefined, {
+      uid: null,
+      surface: "local-web",
+      origin: { kind: c.origin },
+      workspaceRoot: "/workspace",
+      sandboxMode: workspace.mode,
+      tainted: c.tainted,
+      trustedMcpServers: seedRules.trustedMcpServers,
+      isKnownUrl: () => false,
+    });
+    const req = built.req;
+    const chat = c.chat ? { mode: c.chat, codeRoots: ["/usr/lib/node_modules/@oratis/lisa"] } : undefined;
+    wardenSeed[name] = {
+      verdict: evaluate(req, { rules: seedRules, grants: [], chat }).verdict,
+      taints: built.taintSource,
+    };
+  }
   // An apply_patch input in LISA's shape (apply-patch-input.json): checked
   // against the tool's own schema, then classified by LISA's classifier.
   const patchCase = JSON.parse(readFileSync(new URL("apply-patch-input.json", import.meta.url), "utf8"));
@@ -236,6 +269,41 @@ async function probe() {
     const inside = workspaceRoot === chatRoot || workspaceRoot.startsWith(chatRoot + path.sep);
     chatWorkspace[name] = inside ? path.relative(chatRoot, workspaceRoot) : workspaceRoot;
   }
+  // T11 §9 #13 (way 1): a model call with the proxy variables set, through
+  // LISA's own bootstrap (lisa-proxy-call.json). One stand-in listener plays
+  // the gateway's shared 7780, the proxy URL and the base URL both on it, as
+  // deployed; it records what arrives and answers as the gateway would.
+  // Last: the bootstrap installs a process-wide dispatcher.
+  const { configureProxyFromEnv, proxyAwareFetch } = await load("dist/proxy-bootstrap.js");
+  const arrived = { lines: [], connect: false, proxyAuthorization: false };
+  const listener = http.createServer((req, res) => {
+    arrived.lines.push(`${req.method} ${req.url} HTTP/${req.httpVersion}`);
+    arrived.proxyAuthorization ||= "proxy-authorization" in req.headers;
+    res.setHeader("content-type", "application/json");
+    res.end("{}");
+  });
+  listener.on("connect", (_req, socket) => {
+    arrived.connect = true;
+    socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+  });
+  await new Promise((resolve) => listener.listen(0, "127.0.0.1", resolve));
+  const port = listener.address().port;
+  process.env.HTTPS_PROXY = `http://harness-probe:pw@127.0.0.1:${port}`;
+  process.env.HTTP_PROXY = process.env.HTTPS_PROXY;
+  process.env.NO_PROXY = "127.0.0.1,localhost,::1";
+  configureProxyFromEnv();
+  const answered = await proxyAwareFetch(`http://127.0.0.1:${port}/anthropic/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": "agw_probe" },
+    body: "{}",
+  });
+  await answered.text();
+  await new Promise((resolve) => listener.close(resolve));
+  const proxyCall = {
+    lines: arrived.lines.map((line) => line.replaceAll(String(port), "<port>")),
+    connect: arrived.connect,
+    proxy_authorization: arrived.proxyAuthorization,
+  };
   const result = {
     api_version: LISA_API_VERSION,
     api_header: LISA_API_VERSION_HEADER,
@@ -245,6 +313,8 @@ async function probe() {
     bwrap,
     warden_names: wardenNames,
     warden_words: wardenWords,
+    warden_seed: wardenSeed,
+    proxy_call: proxyCall,
     input_fields: inputFields,
     input_types: Object.fromEntries(Object.entries(inputTypes).sort(([a], [b]) => (a < b ? -1 : 1))),
     path_targets: pathTargets,

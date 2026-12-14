@@ -1,0 +1,12 @@
+{
+  "title": "Mark generations good sooner",
+  "rationale": "Issue #77.",
+  "operations": [
+    {
+      "op": "put",
+      "domain": "andromeda",
+      "path": "harness.toml",
+      "content": "# Andromeda harness parameters (T08 §4.3). Ring 1: changing a value goes\n# through a change, and loosening one needs confirmation (T02's comparator\n# decides which direction a change is).\nschema = 1\n\n[session]\ndefault_mode = \"ask_mutating\"      # read_only | ask_mutating | auto\ninteractive_ttl_hours = 12\nautonomous_ttl_hours = 1\n\n[loop]                             # passed to LISA at start (T11)\nmax_iterations = 32\ncompact = true\n\n[generations]\nkeep = 50                          # generations kept by cleanup\nkeep_days = 90\nauto_mark_good_after_minutes = 1  # quiet time after activation before \"good\"\n\n[drift]\nscan_interval_seconds = 30\n\n[verify]\ntotal_timeout_seconds = 120\nlisa_health_timeout_seconds = 30\n"
+    }
+  ]
+}

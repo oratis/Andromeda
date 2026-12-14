@@ -1,0 +1,225 @@
+name: Acceptance
+
+# The acceptance gates (T17 §4.8.3, §4.11). No gate is listed here:
+# tests/ci/list_gates.py reads tests/acceptance/gates.toml, and every
+# enforced part of this workflow's `gates` job runs, each through
+# tests/acceptance/run.sh against the cli image this run builds.
+#
+# The footprint job runs G-A1 and G-A2 (run-footprint.sh's gate mode). Not
+# yet: the injection job (G-S3) with its gate, and workflow_call for
+# release.yml (G-P1) with T17-14 and T17-15. arm64 runs nightly and on dispatch only until M5 (cost).
+on:
+  pull_request:
+    paths:
+      - crates/**
+      - integrations/**
+      - images/**
+      - shell/**
+      - tests/**
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .dockerignore
+      - .github/workflows/acceptance.yml
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+    inputs:
+      gate:
+        description: One gate or part (G-S1/agent), enforced or not; empty for every enforced one
+        type: string
+        default: ""
+      arch:
+        type: choice
+        options: [amd64, arm64]
+        default: amd64
+
+concurrency:
+  group: acceptance-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash                  # -e -o pipefail
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      gates: ${{ steps.plan.outputs.gates }}
+      arches: ${{ steps.plan.outputs.arches }}
+      footprint: ${{ steps.plan.outputs.footprint }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The gates and the architectures
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          GATE: ${{ inputs.gate }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          # The footprint gates (G-A1, G-A2) have a job of their own, alone
+          # on its runner (T17 §4.8.3): a gate named for it runs only there;
+          # otherwise its enforced gates.
+          if [[ -n "$GATE" ]] && python3 tests/ci/list_gates.py --workflow acceptance.yml --job footprint --plain | grep -Fxq -- "$GATE"; then
+            {
+              python3 -c 'import json, sys; print("footprint=" + json.dumps([sys.argv[1]]))' "$GATE"
+              echo 'gates=[]'
+              echo "arches=[\"$ARCH\"]"
+            } >> "$GITHUB_OUTPUT"
+            cat "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -n "$GATE" ]]; then
+            # A gate named for the gates job runs alone (#422 review).
+            echo 'footprint=[]' >> "$GITHUB_OUTPUT"
+          else
+            python3 tests/ci/list_gates.py --enforced --workflow acceptance.yml --job footprint \
+              | sed 's/^gates=/footprint=/' >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -n "$GATE" ]]; then
+            # A named gate must be a part the registry lists for this job.
+            python3 tests/ci/list_gates.py --workflow acceptance.yml --job gates --plain | grep -Fxq -- "$GATE" \
+              || { echo "no gate $GATE in this workflow's gates job" >&2; exit 1; }
+            python3 -c 'import json, sys; print("gates=" + json.dumps([sys.argv[1]]))' "$GATE" >> "$GITHUB_OUTPUT"
+          else
+            python3 tests/ci/list_gates.py --enforced --workflow acceptance.yml --job gates >> "$GITHUB_OUTPUT"
+          fi
+          case "$EVENT" in
+            schedule) echo 'arches=["amd64", "arm64"]' ;;
+            workflow_dispatch) echo "arches=[\"$ARCH\"]" ;;
+            *) echo 'arches=["amd64"]' ;;
+          esac >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+  image:
+    needs: plan
+    if: needs.plan.outputs.gates != '[]' || needs.plan.outputs.footprint != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.plan.outputs.arches) }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Create the buildx builder
+        run: |
+          docker buildx create --use --name andromeda --driver docker-container
+          docker buildx inspect --bootstrap
+      # The image under test, as images.yml builds it (the registry cache is
+      # read, never written, here).
+      - name: Build the cli image
+        run: |
+          images/linux/build.sh --target cli --arch "$ARCH" --output load \
+            --tag "andromeda:cli-$ARCH" --cache registry
+          mkdir -p out
+          docker save "andromeda:cli-$ARCH" | zstd -T0 -3 -q -o "out/andromeda-cli-$ARCH.tar.zst"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image-cli-${{ matrix.arch }}
+          path: out/andromeda-cli-${{ matrix.arch }}.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  gates:
+    needs: [plan, image]
+    # An empty matrix fails the workflow (#422 review): the image job also
+    # runs for the footprint gates alone.
+    if: needs.plan.outputs.gates != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: ${{ fromJSON(needs.plan.outputs.gates) }}
+        arch: ${{ fromJSON(needs.plan.outputs.arches) }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    env:
+      ARCH: ${{ matrix.arch }}
+      GATE: ${{ matrix.gate }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: image-cli-${{ matrix.arch }}
+          path: out
+      - name: Load the image
+        run: zstd -dc "out/andromeda-cli-$ARCH.tar.zst" | docker load
+      - name: Run the gate
+        run: tests/acceptance/run.sh --gate "$GATE" --image "andromeda:cli-$ARCH" --arch "$ARCH"
+      - name: Name the report
+        if: always()
+        id: name
+        run: echo "report=report-${GATE//\//_}-$ARCH" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ steps.name.outputs.report }}
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # G-A1, G-A2 (T17 §4.5): the footprint of the image under test, one gate
+  # per runner, nothing else on it. measure-daemon.py runs as root.
+  footprint:
+    needs: [plan, image]
+    if: needs.plan.outputs.footprint != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: ${{ fromJSON(needs.plan.outputs.footprint) }}
+        arch: ${{ fromJSON(needs.plan.outputs.arches) }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ matrix.arch }}
+      GATE: ${{ matrix.gate }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.100.1
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the sampler
+        run: cargo build -p andromeda-testtools --release --locked
+      - uses: actions/download-artifact@v8
+        with:
+          name: image-cli-${{ matrix.arch }}
+          path: out
+      - name: Load the image
+        run: zstd -dc "out/andromeda-cli-$ARCH.tar.zst" | docker load
+      - name: Run the gate
+        run: tests/acceptance/run.sh --gate "$GATE" --image "andromeda:cli-$ARCH" --arch "$ARCH"
+      - name: Summarize the footprint (the watch layer warns only)
+        if: always()
+        run: |
+          report="reports/footprint-cli-$ARCH.json"
+          [[ -f "$report" ]] || exit 0
+          python3 tests/footprint/gate-fields.py --summary "$report" >> "$GITHUB_STEP_SUMMARY"
+      - name: Name the report
+        if: always()
+        id: name
+        run: echo "report=report-${GATE//\//_}-$ARCH" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ steps.name.outputs.report }}
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 14

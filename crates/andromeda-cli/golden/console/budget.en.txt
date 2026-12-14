@@ -1,0 +1,12 @@
+ Andromeda console · operator alice · generation 17 · disposable/full/enforced · ● running   15:21:44Z
+ 1 Pending ?  2 Tasks  3 Audit  [4 Budget]  5 Generations  6 Services  7 Stop   ? help  q quit
+   SCOPE              REQUESTS          TOKENS IN              TOKENS OUT             COST
+   Today              212/2k █░░░░░░░   1.84M/10M ██░░░░░░     96k/1M █░░░░░░░        $3.12
+   Session 7979a783   200/200 ████████  402k                   18k                    —   requests used up
+   By provider: anthropic 198 · openrouter 14 (14 ✗)
+
+
+
+
+
+ r refresh   q quit
