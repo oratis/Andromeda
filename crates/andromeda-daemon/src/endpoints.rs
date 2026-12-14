@@ -150,6 +150,10 @@ pub const VIEWER_REDACTORS: &[(&str, &str)] = &[
         "/v2/approvals/{id}",
         "approvals_api::render: F04 §5.4's outline (T04-10)",
     ),
+    (
+        "/v2/services",
+        "services::list: each service's name, criticality and state only",
+    ),
 ];
 
 use Principal::{Harness, Host, Kernel, Operator, Tool, Viewer};

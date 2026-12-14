@@ -530,6 +530,8 @@ async fn world(present: &[&str]) -> World {
             credentials: Arc::new(CredentialTable::default()),
             listen: "127.0.0.1:7780".parse().unwrap(),
         }),
+        tools: None,
+        tool_run_homes: root.join("homes"),
     };
     let service = ExecService::open(
         helper.clone(),

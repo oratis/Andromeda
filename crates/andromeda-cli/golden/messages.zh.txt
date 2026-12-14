@@ -135,7 +135,6 @@
 [Keys::RemoveNeedsYes] 删除 anthropic_api_key 需要确认：没有可以确认的终端时请带 --yes。
 [Keys::Removed] 已删除 anthropic_api_key。
 [Keys::FileNotOwned] key 文件属于别的用户：必须属于你或 root。
-[Keys::SetupWizardLater] 交互式向导还没做（T10-5 第二部分）。请运行 `andromeda setup --non-interactive --provider <ID> --key-file <PATH|-> [--model <NAME>]`，或 `andromeda keys add`。
 [Keys::SetupNeedsFlags] setup --non-interactive 需要 --provider 与 --key-file。
 [Keys::SetupStopped] Andromeda 处于紧急停止：没有写入任何东西。请先恢复（`andromeda resume`）。
 [Keys::SetupNotServed] 这个 andromedad 还不提供 GET /v2/models/routes：没有写入任何东西。
@@ -148,14 +147,63 @@
 [Keys::SetupActivated] 已激活代际 2（变更 0b6f2c1e）：chat · plan · execute · triage · summarize → anthropic claude-mock-x。验证通过。
 [Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更：已撤回它。key 已保存，路由不变。
 [Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（adds_egress），这个 CLI 还不能批准变更：没能撤回，它在等待批准，但批准它什么都不会应用。key 已保存，路由不变。
+[Keys::SetupNeedsApproval] andromedad 要求批准变更 0b6f2c1e（ring1_loosen），这个 CLI 还不能批准变更：已撤回它。启用 local 是 Ring 1 的放宽，只有主体分离为 full 时 T02 才不问就允许。路由不变。
 [Keys::SetupRefused] andromedad 拒绝了变更 0b6f2c1e（manifest_invalid）：key 已保存，路由不变。
+[Keys::SetupRefused] andromedad 拒绝了变更 0b6f2c1e（manifest_invalid）：路由不变。
 [Keys::SetupRolledBack] 变更 0b6f2c1e 已回滚：新代际没有通过验证（model.route failed）。key 已保存，路由保持原样。
+[Keys::SetupRolledBack] 变更 0b6f2c1e 已回滚：新代际没有通过验证（model.route failed）。路由保持原样。
+[Keys::SetupProvidersNotFactory] 启用服务商会替换整个 models/providers.toml，而变更 0b6f2c1e 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。已撤回该变更，什么都没有应用。key 已保存。
+[Keys::SetupProvidersNotFactory] 启用服务商会替换整个 models/providers.toml，而变更 0b6f2c1e 的预览显示会删去其中的设置，而不只是注释（或读不到预览）：setup 不替换一个不只有出厂内容的文件。没能撤回该变更：它仍是已批准、未应用（POST /v2/changes/0b6f2c1e/withdraw 可撤回），什么都没有应用。
 [Keys::SetupSuperseded] 变更 0b6f2c1e 等待期间有别的代际生效：它没有被应用。请再运行一次。
 [Keys::SetupUnverified] 代际 2（变更 0b6f2c1e）已应用，但没有通过验证，也没能回滚（verification_unrecovered）：当前代际需要人来处理。`andromeda doctor` 显示哪里不通过；`sudo andromeda rescue rollback --last-good` 回到最近一个良好的代际。
 [Keys::SetupUnknown] 变更 0b6f2c1e 已提交，但结果不知道（the connection closed）：`andromeda doctor` 显示当前代际。
 [Keys::SetupUnclear] andromedad 关于变更 0b6f2c1e 的应答里没有 change.digest：key 已保存，什么都没有应用。
 [Keys::SetupUnclear] andromedad 对变更的应答里没有 change.id：key 已保存，不知道变更是否已提交，什么都没有应用。
 [Keys::SetupUnclear] andromedad 的应答里没有 generation：没有写入任何东西。
+[Keys::SetupNeedsTerminal] setup 需要在终端上提问；脚本里请用 setup --non-interactive。
+[Keys::WizardTitle] Andromeda 0.2.0 · 首次配置
+[Keys::WizardIdentity] 身份     operator（uid 0）
+[Keys::WizardPostureNote]          向导不修改姿态。要调严为 personal：编辑 /opt/example/andromedad.toml 的 [posture] force_kind，然后重启 andromedad。
+[Keys::WizardState] 现状     没有已录入的 key，没有默认模型。
+[Keys::WizardStep] 第 1 步 / 共 4 步  选择服务商（之后可用 andromeda keys add 继续添加）
+[Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   当前未启用；在第 3 步设为默认服务商时，第 4 步一并启用
+[Keys::WizardProviderRow]   8) Local OpenAI-compatible endpoint local   当前未启用；录入 key 不会启用它（菜单 2 设为默认时一并启用）
+[Keys::WizardEnableNeedsApproval] 主体分离为 degraded 时，启用服务商需要批准，而 setup 还不能给：启用服务商的变更会被撤回（退出码 5）。
+[Keys::WizardKeepsKey] anthropic_api_key 保持不变。
+[Keys::WizardKeyNotDeleted] andromedad 没有删除 anthropic_api_key：它仍然保存着。
+[Keys::WizardChooseProviders] 输入编号，多个用逗号分隔: 
+[Keys::WizardBadChoice] 不是可选的一项，请重新输入。
+[Keys::WizardNoKeyNeeded] local 不需要 key。
+[Keys::WizardRetryOptions]   r) 重新输入   k) 保留并继续（之后用 andromeda keys test openrouter 复查）   s) 删除这个 key 并跳过该服务商
+[Keys::WizardRetryPrompt] 选择 [r]: 
+[Keys::WizardNoKeyedProvider] 选中的服务商都没有 key：没有可选的默认模型。
+[Keys::WizardDefaultProvider] 默认服务商  1) anthropic   2) openrouter
+[Keys::WizardDefaultPrompt] 选择 [1]: 
+[Keys::WizardModelListTitle] anthropic 的模型列表（来自服务商，9 个）:
+[Keys::WizardModelRow]   2) claude-mock-b      ← 发行版推荐
+[Keys::WizardModelHint]   m) 手动输入模型 ID      / 输入关键字过滤
+[Keys::WizardModelListUnavailable] local 没有给出模型列表：请手动输入模型 ID。
+[Keys::WizardStrongPrompt] 对话、规划与执行（strong 档）[2]: 
+[Keys::WizardSmallPrompt] 后台小任务（small 档：分诊、分类、摘要；回车 = 与上面相同）: 
+[Keys::WizardManualPrompt] 模型 ID: 
+[Keys::WizardUnroutable] LISA 无法把这个模型名路由到 anthropic（LISA 按 claude- 前缀识别该服务商）。请换一个模型。
+[Keys::WizardNotListed] claude-mock-x 不在 anthropic 返回的模型列表中，仍要使用？[y/N]: 
+[Keys::WizardPlanTitle] 将生成一个新代际，内容：
+[Keys::WizardPlanStrong]   models/routes.toml   chat · plan · execute（对话、规划、执行）   anthropic   claude-mock-b
+[Keys::WizardPlanSmall]                        triage · summarize（分诊、摘要）      anthropic   claude-mock-a
+[Keys::WizardPlanEnable]   models/providers.toml   启用 local（替换整个文件；它现在只有出厂内容）
+[Keys::WizardPlanRestart] LISA 会重启一次以使用新路由；进行中的对话由 LISA 自行恢复。
+[Keys::WizardConfirm] 继续？[Y/n]: 
+[Keys::WizardActivated] 已激活代际 2（变更 0b6f2c1e），验证通过。
+[Keys::WizardDone] 完成。查看用量：andromeda usage。管理 key：andromeda keys list。
+[Keys::WizardEnded] 已中止：已录入的 key 保留（anthropic_api_key）；没有写路由。再运行 andromeda setup 选择默认模型。
+[Keys::WizardCannotEnable] 无法在这里启用 local：models/providers.toml 已有别的覆盖，向导不改写它们。
+[Keys::WizardCannotEnablePriced] 无法在这里启用 local：models/providers.toml 开启了计价（[pricing]），setup 会替换整个文件。
+[Keys::WizardViewsDiffer] andromedad 的服务商（代际 3）与路由（代际 4）来自不同的代际：请再运行 andromeda setup。
+[Keys::WizardMenu] 1) 添加服务商  2) 更换默认模型  3) 测试全部 key  q) 退出
+[Keys::WizardMenuPrompt] 选择: 
+[Keys::WizardCurrentProvider]   anthropic    已录入 key
+[Keys::WizardCurrentRoute]   路由 chat       → anthropic claude-mock-b
 [Keys::ProbeFailed auth_failed] openrouter ✘ 鉴权失败（HTTP 401）：key 无效或已撤销。重新录入：`andromeda keys add openrouter`
 [Keys::ProbeFailed auth_failed] openrouter ✘ 鉴权失败：key 无效或已撤销。重新录入：`andromeda keys add openrouter`
 [Keys::ProbeFailed network] openrouter ✘ 网络错误：could not resolve openrouter.ai。检查本机 DNS 与出网；key 本身未被验证。
@@ -166,6 +214,145 @@
 [Keys::ProbeFailed disabled] openrouter ✘ 该服务商未启用；运行 `andromeda setup` 选择它。
 [Keys::ProbeFailed upstream_error] openrouter ✘ 服务商返回错误（HTTP 500）：could not resolve openrouter.ai
 [Keys::ProbeFailed something_new] openrouter ✘ 服务商返回错误：could not resolve openrouter.ai
+[Gen::ListColumns] 	代际	时间	来源	验证	标记
+[Gen::Verified] 通过
+[Gen::Verified] 失败
+[Gen::Verified] 未验证
+[Gen::Marks] 待复核、已固定、良好
+[Gen::Marks] -
+[Gen::Marks] 待复核：?、良好
+[Gen::NoGenerations] andromedad 没有列出任何代际
+[Gen::Unreadable] 无法读取 andromedad 的应答：其中没有 `files` 列表
+[Gen::ShowTitle] 代际 17：新增 repo_digest 工具
+[Gen::ShowTitle] 代际 1
+[Gen::ShowFacts] 上一代 16 · 创建于 2026-12-03 15:20 UTC · 来源 change 5d21aa07 (harness) · 待复核
+[Gen::ShowFacts] 上一代 无 · 创建于 2026-12-01 09:00 UTC · 来源 factory · 自 2026-12-01 09:05 UTC 起良好
+[Gen::ShowFacts] 上一代 16 · 创建于 2026-12-03 15:20 UTC · 来源 drift · 待复核：?
+[Gen::Classification] ring2 · tool · 含可执行内容 · 新增出网：api.github.com
+[Gen::Classification] ring2 · 无 · 不含可执行内容 · 新增出网：无
+[Gen::FactoryConflicts] 出厂层在这一覆盖层之下有变化的文件：policy/base.toml
+[Gen::Check]   ✔ lisa.health（212 毫秒）
+[Gen::Check]   ✘ reload.policy
+[Gen::EntryColumns] 域	路径	操作	权限	SHA256
+[Gen::File] === andromeda/tools/repo_digest/tool.toml（put）
+[Gen::DiffCut] ……（差异在 64 KiB 处截断）
+[Gen::Binary] 二进制，20480 字节，sha256 9f2c41d7a0e3…
+[Gen::Binary] 二进制，大小未知
+[Gen::BinaryDeleted] 二进制，已删除
+[Gen::NoDifference] 代际 15 与 18 的内容相同
+[Gen::NoCurrent] andromedad 没有给出当前代际
+[Gen::NoPrevious] 当前代际没有上一代可以回到
+[Gen::NoGood] 没有标记为良好的代际
+[Gen::AlreadyCurrent] 代际 17 就是当前代际，无需回滚
+[Gen::RollbackPlan] 将生成一个新代际，内容等于代际 15；代际号不回退，历史保留。相对当前代际 17，2 个文件有变化：
+[Gen::RollbackPlan] 将生成一个新代际，内容等于代际 15；代际号不回退，历史保留。相对当前代际 17，1 个文件有变化：
+[Gen::RollbackPlan] 将生成一个新代际，内容等于代际 15；代际号不回退，历史保留。相对当前代际 17，没有文件内容变化。
+[Gen::PlanFile]   andromeda/policy/base.toml（delete）
+[Gen::RollbackPackages] packages.toml 有变化：回滚会安装或卸载软件包。
+[Gen::RollbackTarget] 代际 15 待复核，新代际也会待复核。它当时的验证失败。
+[Gen::RollbackTarget] 代际 15 不在待复核状态。它当时的验证通过。
+[Gen::RollbackTarget] andromedad 没有说明代际 15 是否待复核；新代际沿用它的标记。它没有验证过。
+[Gen::RollbackUnassessed] 这里不评估策略是否变宽松：确认之前请看 `andromeda gen diff 17 15`。
+[Gen::CurrentMoved] 显示计划之后当前代际从 17 变成了 18，没有发送回滚：请重新运行
+[Gen::Prompt] 继续？[y/N] 
+[Gen::RollbackNeedsYes] 回滚需要确认：没有终端可确认时请加 --yes
+[Gen::Cancelled] 已取消，没有任何改动
+[Gen::RolledBack] 已激活代际 18，内容等于代际 15。验证通过。
+[Gen::RolledBack] 已激活新代际，内容等于代际 15。
+[Gen::RolledBack] 已激活代际 18，内容等于代际 15。验证失败：见 `andromeda gen show`。
+[Gen::Pinned] 已固定代际 9。
+[Gen::Unpinned] 已取消固定代际 9。
+[Gen::MarkGoodTarget] 这会把当前代际 17 标记为良好，并清除它的“待复核”标记：请先看 `andromeda gen show 17`。
+[Gen::MarkGoodTarget] 这会把当前代际 17 标记为良好。
+[Gen::MarkGoodTarget] 这会把当前代际 17 标记为良好，并清除可能存在的“待复核”标记（andromedad 没有说明它是否待复核）。
+[Gen::MarkGoodNeedsYes] 把可能待复核的代际标记为良好需要确认：没有终端可确认时请加 --yes
+[Gen::MarkedGood] 已把代际 17 标记为良好，它不再待复核。
+[Gen::MarkedGood] 已把代际 12 标记为良好，它不再待复核。良好指针仍指向代际 17，`rollback --last-good` 会回到那里。
+[Gen::Source] 变更 5d21aa07（harness）
+[Gen::Source] 变更 91c04e2b
+[Gen::Source] 回滚 → 12
+[Gen::Source] 回滚
+[Gen::Source] 出厂
+[Gen::Source] 采纳漂移
+[Gen::Source] 出厂层更新
+[Gen::Source] imported
+[Gen::Source] 未知
+[Change::ListColumns] ID	状态	基于代际	提出者	标题
+[Change::NoChanges] 没有匹配的变更
+[Change::Head] 变更 5d21aa07-0000-4000-8000-000000000000 · awaiting_approval · 新增 repo_digest 工具
+[Change::Head] 变更 5d21aa07 · applied
+[Change::Facts] 基于代际 17 · 提出者 harness（会话 ses_01J） · 来自有污点的会话
+[Change::Facts] 基于代际 ? · 提出者 ?
+[Change::Facts] 基于代际 17 · 提出者 operator · 污点：?
+[Change::Rationale] 理由：用户要求能快速了解陌生仓库
+[Change::Classification] ring2 · 既不放宽也不收紧 · tool · 含可执行内容 · 新增出网：api.github.com · 新引用的密钥：github_token · 软件包：apt:ripgrep
+[Change::Classification] ring1 · 放宽 · policy_rule · 不含可执行内容 · 新增出网：无 · 新引用的密钥：无 · 软件包：无
+[Change::Classification] ring1 · 收紧 · ? · 是否含可执行内容：? · 新增出网：? · 新引用的密钥：? · 软件包：?
+[Change::Classification] ? · sideways · policy_rule · 不含可执行内容 · 新增出网：无 · 新引用的密钥：无 · 软件包：无
+[Change::NoClassification] 归类：andromedad 的应答里没有
+[Change::Finding]   校验 warning secret_missing tools/x/tool.toml：the secret github_token is not stored yet
+[Change::Finding]   校验 error invalid_change
+[Change::Decision] 策略判定：ask（executable_content: the change has executable content）
+[Change::Decision] 策略判定：allow
+[Change::Operation]   put andromeda/tools/repo_digest/repo-digest 0755（可执行）
+[Change::Operation]   delete lisa/skills/old/SKILL.md
+[Change::Digest] 摘要 0ca8cf69b131cb3fca8d8bd9b7a5aaa48da969e6ee5e752db2262e17c28bd27e
+[Change::Outcome] 结果：代际 18
+[Change::Outcome] 结果：失败：verify_failed: lisa.health
+[Change::Outcome] 结果：无法读取
+[Change::Effects] 影响：重启 lisa · 新增出网 api.github.com · 新引用的密钥 github_token · 安装 ripgrep · 移除 无
+[Change::Effects] 影响：重启 无 · 新增出网 无 · 新引用的密钥 无 · 安装 无 · 移除 无
+[Change::Effects] 影响：重启 ? · 新增出网 ? · 新引用的密钥 ? · 安装 ? · 移除 ?
+[Change::Confirmation] 需要人批准后才能应用：executable_content: the change has executable content
+[Change::Confirmation] 无需批准；用 `andromeda change apply` 应用。
+[Change::Confirmation] andromedad 没有说明是否需要人批准。
+[Change::ApplyTitle] 这会应用下面的变更；发回的摘要就是这里显示的那个。
+[Change::ApplyNeedsYes] 应用变更需要确认：没有终端可确认时请加 --yes
+[Change::ProposePlan] 这会基于代际 17 提出 3 个操作：
+[Change::ProposePlan] 这会基于代际 17 提出 1 个操作：
+[Change::ProposeNeedsYes] 提出变更需要确认：没有终端可确认时请加 --yes
+[Change::BadEntry] 无法读取 andromedad 的应答：有清单条目缺少路径、操作、摘要或权限
+[Change::BadRationale] 理由最多 2000 个字符
+[Change::Withdrawn] 已撤回变更 5d21aa07。
+[Change::Applied] 变更 5d21aa07 已应用为代际 18。
+[Change::Applied] 变更 5d21aa07 已提交应用。
+[Change::NoDigest] andromedad 没有给出这个变更的摘要，无法安全应用
+[Change::NoCurrent] andromedad 没有给出当前代际
+[Change::NoDomain] 目录里既没有 andromeda/ 也没有 lisa/（脚手架的两个域）
+[Change::NothingChanged] 目录内容与当前代际相同，没有可提出的变更
+[Change::TooManyOperations] 共 300 个操作；一个变更最多 256 个
+[Change::TooLarge] 请求体将有 8.6 MiB；一个变更请求最多 8 MiB
+[Change::FileTooLarge] /tmp/new/andromeda/tools/x/big 超过单个文件 2 MiB 的上限
+[Change::NotAFile] /tmp/new/lisa/skills/x/link 不是普通文件（不跟随符号链接）
+[Change::BadPath] /tmp/new/andromeda/x：路径不是 UTF-8，或长于 512 字节
+[Change::BadTitle] 标题须为 1–120 个字符
+[Change::Unreadable] 无法读取 /tmp/new/andromeda：Permission denied (os error 13)
+[Session::Head] 会话 7c3e0000-0000-4000-8000-000000000000 · open · 创建者 harness · 来源 interactive · 模式 auto
+[Session::Head] 会话 7c3e0000 · corrupt
+[Session::Times] 创建于 2026-12-03T15:04:05Z · 到期 2026-12-04T03:04:05Z · 客户端引用 lisa:sess_8f2a
+[Session::Times] 创建于 2026-12-03T15:04:05Z
+[Session::Lineage] 父会话 7c3e0000 · 子会话 9d210000, 9d220000 · 接续自 无 · 被接续为 ?
+[Session::Lineage] 父会话 无 · 子会话 无 · 接续自 无 · 被接续为 无
+[Session::Envelope] 信封：最新
+[Session::Envelope] 信封：已过时（生成之后代际或态势有变）
+[Session::Envelope] 信封：是否最新未知
+[Session::Taint] 污点：web https://example.com
+[Session::Taint] 污点：web https://example.com（另有 3 个来源未保留）
+[Session::Taint] 污点：无
+[Session::Taint] 污点：?（丢弃数：?）
+[Session::Usage] 用量/预算：uses 3/20000 · requests 12/5000
+[Session::Closed] 已于 2026-12-03T16:00:00Z 由 operator 关闭（operator）：done
+[Session::Closed] 已于 2026-12-03T16:00:00Z 由 harness 关闭（harness）
+[Session::Calls] 最近 2 次调用（共 14 次）：
+[Session::Calls] 最近 1 次调用：
+[Session::Call]   2026-12-03T15:21:07Z  7979a783  bash  allow → succeeded · 风险 high · 批准 ap_01J
+[Session::Call]   2026-12-03T15:21:07Z  8a8b0000  web_fetch  ask
+[Session::ClosedNow] 已关闭会话 7c3e0000，连同 2 个子代理会话。
+[Session::ClosedNow] 已关闭会话 7c3e0000，连同 1 个子代理会话。
+[Session::ClosedNow] 会话 7c3e0000 之前已关闭：2026-12-03T16:00:00Z 由 operator 关闭（operator）。
+[Session::ClosedNow] 会话 7c3e0000 已关闭；andromedad 没有说明是否由这次请求关闭。
+[Session::MessageTooLong] 说明最多 200 个字符
+[Session::NoSession] 无法读取 andromedad 的应答：其中没有 `session` 对象
 [Ops::ServicesHeader] 名称	账户	状态	PID	已运行	窗口内重启	内存
 [Ops::ServicesFooter] 共 1 个被管进程。内部组件：gateway ready · spawner ready · scheduler ready
 [Ops::Restarting] 正在重启 lisa（starting）
@@ -219,8 +406,10 @@
 [Approvals::AskStats] 本会话最近 60 分钟内被询问 3 次，拒绝 1 次。
 [Approvals::NotPending] 该事项已不是待确认状态（现在是 expired）；没有发出任何决定。
 [Approvals::NotThisDigest] 给出的摘要不是该事项的；没有发出任何决定。
-[Approvals::DigestDiffers] 该事项的摘要与本 CLI 按其动作算出的不符；没有发出任何决定。请报告此问题。
-[Approvals::CannotVerify] 本 CLI 还不能核对变更的摘要，所以不批准变更；请在 console 里批准。拒绝可以在这里做。
+[Approvals::DigestDiffers] 该事项的摘要与本 CLI 按它绑定的内容算出的不符；没有发出任何决定。请报告此问题。
+[Approvals::CannotVerify] 本 CLI 不能核对 some_future_kind 类的摘要，所以不批准这个事项。拒绝可以在这里做。
+[Approvals::ChangeDiffers] andromedad 对这个变更的记录与该事项不符（preview.files: andromeda:tools/repo_digest/tool.toml）；没有发出任何决定。请报告此问题。
+[Approvals::ChangeNotAwaiting] 这个变更已不在等待批准（现在是 withdrawn）；没有发出任何决定。
 [Approvals::Approved] 已批准（once）。审计序号 48231。
 [Approvals::Approved] 已批准（session）。
 [Approvals::Denied] 已拒绝。审计序号 48232。
@@ -242,6 +431,78 @@
 [Audit::More] 可能还有匹配的记录；用 --since 与 --until 缩小范围，或用 --after-seq、--reverse 从旧到新翻页
 [Audit::ScanLimitHit] andromedad 达到了单次扫描上限；列出的可能不是全部匹配的记录
 [Audit::Reconnecting] andromedad 没有应答；5 秒后重试
+[Audit::VerifyRecords] 审计链：48,239 条（seq 1 → 48239）
+[Audit::VerifyRecords] 审计链：3 条（seq 1001 → 1003），起点在 seq 1000 之后（已清理；seq 1002 的 audit.pruned 确认了锚点）
+[Audit::VerifyRecords] 审计链：3 条（seq 1001 → 1003），起点在 seq 1000 之后，这里没有 audit.pruned 记录确认它
+[Audit::VerifyRecords] 审计链：没有记录
+[Audit::VerifyChecks]   ✔ 序号连续   ✔ 哈希链完整   ✔ 链尾与守护进程一致
+[Audit::VerifyChecks]   ✘ 序号连续   ✘ 哈希链完整   – 未核对链尾
+[Audit::VerifyChecks]   ✔ 序号连续   ✔ 哈希链完整   ✘ 链尾与守护进程一致
+[Audit::VerifyChecks]   – 未检查序号   – 未检查哈希链   – 未核对链尾
+[Audit::VerifyProblem]   ✘ 导出在末行之前就结束了
+[Audit::VerifyMore]   ……另有 12 个未列出
+[Audit::TimeWentBack]   ! 2 条记录的时间早于前一条（时钟被回拨）
+[Audit::UnknownKinds]   ! 1 条记录的事件类型本版本不认识（较新版本写入）
+[Audit::VerifyTail] 链尾：seq 48239，哈希 4e0a5c2e9b1d7f3a8c6e0b2d4f6a8c0e2b4d6f8a0c2e4b6d8f0a2c4e6b8d0f2a。把两者存到这台机器之外，之后可以核对它们仍在链上。
+[Audit::VerifyPassed] 通过
+[Audit::VerifyNothing] 什么都没有检查：这个范围里没有记录
+[Audit::QuarantineHint] 日志从 seq 40000 跳到 seq 40100（导出首行说范围内有一次隔离）。请分别校验两侧：`andromeda audit verify --to-seq 40000` 与 `andromeda audit verify --from-seq 40101`。跨过跳号的那一步两边都不检查：两侧都通过不等于整份日志通过。
+[Audit::QuarantineHint] 日志从 seq 40000 跳到 seq 40100（导出首行说范围内有一次隔离）。请分别校验两侧：`andromeda audit verify --from-seq 1002 --to-seq 40000` 与 `andromeda audit verify --from-seq 40101`。跨过跳号的那一步两边都不检查：两侧都通过不等于整份日志通过。
+[Audit::QuarantineHint] 导出首行说范围内有一次隔离。请用 --to-seq 与 --from-seq 分别校验两侧；跨过隔离的那一步两边都不检查。
+[Audit::TailMoving] 核对链尾时 andromedad 的日志一直在增长，所以没有核对链尾
+[Audit::VerifyFailed] 审计链未通过校验：1 个问题
+[Audit::TailUnknown] andromedad 没有给出审计链尾，未核对链尾
+[Audit::FromAfterTo] --from-seq 在 --to-seq 之后
+[Audit::FileUnreadable] 无法读取导出文件：No such file or directory (os error 2)
+[Audit::ExportedRecords] 已导出 48,239 条记录（seq 1 → 48239）到 /safe/place.ndjson。
+[Audit::ExportedRecords] 没有记录可导出；已写入 /safe/place.ndjson。
+[Audit::ExportedBytes] 已导出 CSV（1,048,576 字节）到 /safe/place.csv。
+[Audit::ExportSelection] 带 --kind 的导出只是部分记录，无法校验它的链。
+[Audit::ExportExists] /safe/place.ndjson 已存在；请导出到一个新文件
+[Audit::ExportWriteFailed] 无法写入导出：No space left on device (os error 28)
+[Audit::ExportIncomplete] andromedad 给出的导出不完整或被改动：末行与读到的内容不符
+[Audit::PartialRemoved] 已删除不完整的文件。
+[Audit::ExportToTerminal] 不会把审计日志写到终端：其中有 harness 与模型的原话。请给一个文件，或者用管道。
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：不是审计导出（没有版本 1 的导出首行）；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：导出只含部分记录（--kind），无法校验链；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：导出首行说的第一条记录与实际不符；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：不是审计记录；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：序号重复；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：序号有缺口；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：哈希链断裂；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：导出在末行之前就结束了；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：末行与读到的内容不符；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：末行之后还有内容；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：链的末端与 andromedad 的日志末端不一致；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：链从已清理的记录之后开始，但没有 audit.pruned 记录确认这个锚点；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[Audit::VerifyProblem]   ✘ seq 31877（第 31878 行）：导出跨越了一次隔离：序号在那里跳过，之后的链没有检查；应为 4e0a5c2e9b1d…，实为 77c2d1f0a3b5…
+[View::UsageHeader] 用量 · 2026-12-03 00:00 UTC 起 · 会话归属：未归属（LISA 尚未声明会话） · 价格表：未启用
+[View::UsageHeader] 用量 · 2026-12-03 00:00 UTC 起 · 会话归属：按会话 · 价格表：已启用
+[View::UsageHeader] 用量 · 2026-12-03 00:00 UTC 起 · 会话归属：per_hook · 价格表：未启用
+[View::BudgetsHeader] 预算	请求	输入 token	输出 token	花费
+[View::BudgetToday] 今日
+[View::BudgetMonth] 本月
+[View::BudgetUnattributedToday] 未归属 今日
+[View::BudgetOriginToday] heartbeat 今日
+[View::BudgetSession] 会话 7979a783
+[View::BudgetOther] run r1（预算）
+[View::Exhausted] 已用尽：tokens_out
+[View::Total] 合计
+[View::NoRows] 这段时间没有模型请求
+[View::Resets] 重置：today 2026-12-04 00:00 UTC
+[View::HarnessHeader] 部件	名称	环	域	自代际	来源	说明
+[View::NoComponent] 这个代际没有部件 tool；现有：tools, skills
+[View::Generation] 当前代际 17
+[View::RowsTitle] 按服务商
+[View::RowsHeader] 服务商	请求	失败	输入 token	其中缓存	输出 token	估算	花费
+[View::RowsTitle] 按模型
+[View::RowsHeader] 模型	请求	失败	输入 token	其中缓存	输出 token	估算	花费
+[View::RowsTitle] 按会话
+[View::RowsHeader] 会话	请求	失败	输入 token	其中缓存	输出 token	估算	花费
+[View::RowsTitle] 按日期
+[View::RowsHeader] 日期	请求	失败	输入 token	其中缓存	输出 token	估算	花费
+[View::RowsTitle] 按 week
+[View::RowsHeader] week	请求	失败	输入 token	其中缓存	输出 token	估算	花费
 [Exec::NotRun] 命令没有运行。
 [Exec::Invalid] 命令无法交给执行器：invalid or reserved environment variable name or value
 [Exec::Forwarded] 已向命令发送 SIGINT；再按一次 Ctrl-C 将其杀掉
@@ -267,6 +528,12 @@
 [Exec::Ended] 执行器与沙箱助手失去连接，命令的结果未知
 [Exec::Ended] 命令已结束：rebooted（SIGTERM）
 [Exec::Ended] 命令被信号终止
+[Doctor::SafeModeNeedsPerson] 处于安全模式（因为 lisa）：从第 17 代回到第 15 代需要人来决定：generation 17 was proposed by the operator。在线：`andromeda gen rollback 15`；停掉 andromedad 时：`sudo andromeda rescue rollback --to 15`，再 `sudo andromeda rescue clear-safe-mode`，然后启动 andromedad；要在当前代际上重试：`andromeda services restart lisa`
+[Doctor::SafeModeNeedsPerson] 处于安全模式：从第 ? 代回到第 ? 代需要人来决定。在线：`andromeda gen rollback ?`；停掉 andromedad 时：`sudo andromeda rescue rollback --to ?`，再 `sudo andromeda rescue clear-safe-mode`，然后启动 andromedad；要在当前代际上重试：`andromeda services restart 它扣住的服务`
+[Doctor::ProbeUnreachable] andromedad 不应答（cannot connect to /srv/andromeda/andromedad.sock）。环境报告由 andromedad 采集，带着特权助手的沙箱事实与部署姿态；不经它能查的内容请用 `andromeda doctor`。
+[Doctor::ProbeNotServed] 这个 andromedad 还不提供 GET /v2/posture，没有环境报告可显示
+[Doctor::ProbeHidden] 环境报告只给 operator 与 host 看（挂载的根路径里可能有宿主的用户名）；你是 agent 主体
+[Doctor::ProbeNotCollected] andromedad 还没有环境报告：启动第 7 步采集之前，姿态一直是待定
 [Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · 状态卷 schema 1 · profile cli
 [Doctor::Header] Andromeda 9.9.9 · andromedad（未报告版本） · API v2
 [Doctor::HeaderOffline] Andromeda 9.9.9 · 连不上 andromedad
@@ -357,6 +624,17 @@
 [Doctor::McpServersUnsandboxed] 1 个第三方 MCP 服务器：github；另在 plugins/broken（这里列不出服务器名）；andromedad 没有说 plugins/old。本版本里它们不在执行器的沙箱中：本地服务器作为 LISA 自己的子进程运行，带着 LISA 的权限、网络与环境（模型网关令牌与 LISA_WEB_TOKEN 在内），直到 `andromeda mcp wrap`（v0.2.x）；它们的结果会给会话打上污点
 [Doctor::McpServersUnsandboxed] LISA 有第三方 MCP 配置，在 mcp.json（这里列不出服务器名）。本版本里它们不在执行器的沙箱中：本地服务器作为 LISA 自己的子进程运行，带着 LISA 的权限、网络与环境（模型网关令牌与 LISA_WEB_TOKEN 在内），直到 `andromeda mcp wrap`（v0.2.x）；它们的结果会给会话打上污点
 [Doctor::McpServersUnreported] andromedad 没有说 plugins/notes、plugins/quiet 是否配置了 MCP 服务器（`mcp_servers` 之前的 andromedad）
+[Doctor::FactoryPinned] 镜像更新到代际 7 时，34 个文件保留了覆盖的内容，没有用较新的出厂版本：andromeda:models/routes.toml、lisa:skills/demo/SKILL.md 等，另有 2 个；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）
+[Doctor::FactoryPinned] 镜像更新到代际 7 时，1 个文件保留了覆盖的内容，没有用较新的出厂版本：andromeda:models/routes.toml（这次更新没有之前的出厂清单，所以可能把它没改动的文件也算进去）；那是当时的情形：现在的当前代际是 9，它们是否仍不同没有核对；请对照新的出厂内容检查（`andromeda rescue reset-routes` 取回出厂的模型路由）
+[Doctor::FactoryCounted] 镜像更新到代际 7 时，3 个文件保留了覆盖的内容，没有用较新的出厂版本；operator 的 `andromeda doctor` 会列出它们
+[Doctor::FactoryCounted] 镜像更新到代际 7 时，3 个文件保留了覆盖的内容，没有用较新的出厂版本（这次更新没有之前的出厂清单，所以可能把它没改动的文件也算进去）；那是当时的情形：现在的当前代际是 9，它们是否仍不同没有核对；operator 的 `andromeda doctor` 会列出它们
+[Doctor::FactoryOverlayDropped] 镜像更新（代际 7）丢弃了覆盖，它在新的出厂层上没有通过检查：harness.toml: unknown key `loop.max`；覆盖的文件现在都是出厂的内容。覆盖仍在代际 6里：修好失败的原因后可以回滚过去
+[Doctor::FactoryOverlayDropped] 镜像更新（代际 7）丢弃了覆盖，它在新的出厂层上没有通过检查；覆盖的文件现在都是出厂的内容。覆盖仍在更早的代际里：修好失败的原因后可以回滚过去
+[Doctor::FactoryKept] 最近的出厂层（代际 7）没有在它改过的文件上保留覆盖
+[Doctor::FactoryNoUpdate] 没有记录到镜像更新
+[Doctor::FactoryPruned] 审计日志现存的记录里既没有镜像更新，也没有首次启动：更早的记录已被清理，镜像更新保留了什么无从知道
+[Doctor::FactoryNotRecent] 最近 5000 次代际激活里没有镜像更新；更早的没有读
+[Doctor::FactoryNotRecorded] 这个 andromedad 不记录镜像更新保留了什么
 [Doctor::NotStopped] 未处于紧急停止
 [Doctor::Stopped] 系统处于紧急停止状态（自 2026-12-04T10:00:00Z 起，由 operator 触发）。恢复：`andromeda resume`
 [Doctor::Stopped] 系统处于紧急停止状态。恢复：`andromeda resume`
@@ -386,6 +664,33 @@
 [Doctor::OfflineStartupFailure] 启动     最近一次启动失败：config_invalid：bad toml。
 [Doctor::OfflineCheck] 自检     andromedad --check 以 78 退出：andromedad.toml: unknown key
 [Doctor::OfflineCheck] 自检     andromedad --check 未结束
+[Doctor::FootprintSampling] 正在测量足迹，需要 120 秒……
+[Doctor::FootprintHeader] 足迹自检 · profile cli · container · 预算限额 2 核 / 6.0 GiB · 本机 2.0 GiB · 空闲 ✔ · 窗口 120 s · 预算未校准（目标值，02 §10）
+[Doctor::FootprintHeader] 足迹自检 · profile cli · vm · 预算限额 1.5 核 / 4.0 GiB · 当前不空闲，结果仅供参考 · 单次采样 · 预算已校准
+[Doctor::FootprintHeader] 足迹自检 · profile cli · container · 预算限额 2 核 / 6.0 GiB · 本机 6.0 GiB · 空闲 ? · 窗口 120 s · 预算已校准
+[Doctor::FootprintColumns] 项	实测	预算	结果
+[Doctor::FootprintOver] harness 组 PSS 实测 402.0 MiB，超出预算（≤ 350.0 MiB）
+[Doctor::FootprintBudgets] 无法读取足迹预算，未做测量：No such file or directory (os error 2)
+[Doctor::FootprintSkipped] kernel 组 PSS 未判定（需要 root）
+[Doctor::FootprintSkipped] 启动到可对话 未判定
+[Doctor::FootprintItemName] kernel 组 PSS
+[Doctor::FootprintItemName] 工作集
+[Doctor::FootprintItemName] 空闲 CPU
+[Doctor::FootprintItemName] 授权判定 p99
+[Doctor::FootprintItemName] 启动到可对话
+[Doctor::FootprintNoteText] 需要 root
+[Doctor::FootprintNoteText] 虚拟机形态暂不测量
+[Doctor::FootprintNoteText] 当前不空闲
+[Doctor::FootprintNoteText] 启动后尚未稳定
+[Doctor::FootprintNoteText] andromedad 没有给出
+[Doctor::FootprintNoteText] budgets.toml 里没有预算
+[Doctor::FootprintNoteText] 只有 12 次
+[Doctor::FootprintNoteText] 9,822 次
+[Doctor::FootprintNoteText] 余量 5.7 GiB
+[Doctor::FootprintNoteText] 不含容器运行时
+[Doctor::FootprintNoteText] 无法判断是否空闲
+[Doctor::FootprintNoteText] lisa 之后重启过
+[Doctor::FootprintNoteText] 无法读取：/sys/fs/cgroup/memory.peak: No such file or directory
 [Console::NotOperator] console 只给 operator 用；这个账户是 viewer 主体（见 `andromeda whoami`）
 [Console::NotTerminal] console 需要 stdin 与 stdout 都是终端
 [Console::DumbTerminal] TERM=dumb 时 console 无法绘制
@@ -420,6 +725,7 @@
 [Console::ChangeClassification] 归类（计入摘要）：{"direction":"neutral","executable":true,"ring":"ring2"}
 [Console::ChangeEffects] 影响：{"restarts":["lisa"]}
 [Console::ChangeWarning] 警告：{"code":"secret_missing","severity":"warning"}
+[Console::DiffsByDaemon] 下面的文件差异由 andromedad 绘出；摘要按 sha256 绑定每个文件的内容。
 [Console::PasteCancelled]  粘贴会取消提示：请手动输入确认码
 [Console::NoCode]  无法生成确认码：不能批准
 [Console::MesgFailed]  其他用户仍能向这个终端写入（mesg n 失败：Operation not permitted (os error 1)）
@@ -582,6 +888,7 @@
 [Rescue::Restored] 已还原：schema 2 → 1（撤销了 1 级；它们新建的文件留在 kernel/migrations/undone/）。
 [Rescue::RestoreNext] 请用支持 schema 1 的镜像启动：用更新的镜像启动会再次迁移。
 [Rescue::RestoreOnline] restore-backup 只在 andromedad 停止时（直接模式）可用：请先停掉它再运行。
+[Rescue::ResetImportPending] 有一次导入中断了（/tmp/t/home/.import-5e0c）；现在重置可能清掉它已放好的内容：请先运行 `sudo andromeda state import --resume`
 [Rescue::RestoreFailed] 还原没有完成（restore_refused）：backup/1/sessions.json does not match its manifest。被拒绝的还原什么都没改；做到一半停下的，再运行同一条命令即从停下处继续。
 [Rescue::PermsRefusedLeft] 有 2 项保持原样（见上）。请逐项查看，不该在的手工删除，再运行一次 fix-perms：andromedad 启动第 3 步会拒绝链接与特殊文件，而有别的名字的文件不只属于内核。
 [Rescue::SafeModeUnknown] andromedad 的健康状态没有说是否处于安全模式，所以什么都没改：请看 `andromeda rescue status`，或停掉 andromedad，在直接模式下运行 `andromeda rescue clear-safe-mode`。
@@ -614,3 +921,50 @@
 [Rescue::NextStep] rescue 不负责拉起 andromedad：重启容器（或让 andromeda-init 重新拉起）；VM 上运行 `systemctl start andromedad`。
 [Rescue::Online] andromedad degraded · 代际 17 · 紧急停止 否 · 安全模式 是 · 审计尾 #48231
 [Rescue::Online] andromedad stopped · 代际 未知 · 紧急停止 未知 · 安全模式 未知 · 审计尾 未知
+[State::NeedsRoot] state export 与 state import 需要 root：请用 sudo 运行
+[State::Held] kernel/.lock 被 pid 812 持有：andromedad、rescue 或另一条 state 命令正在运行；请先停掉它
+[State::NeverStarted] andromedad 从未在 /tmp/t/home 上启动过：没有可导出的状态
+[State::Locked] andromedad 未运行，已取得状态卷锁（/tmp/t/home）
+[State::Locked] andromedad 从未在 /tmp/t/home 上启动过：已建好 kernel/ 与它的锁，属主为内核账户
+[State::OutputExists] /backup/a.tar 已存在；请给一个新路径（导出从不覆盖文件）
+[State::OutputInVolume] /tmp/t/home/a.tar 在状态卷上；请把导出写到别处
+[State::StdoutJson] --json 不能与 `-` 同用：导出包本身写到 stdout
+[State::StdoutTerminal] 拒绝把导出包的内容写到终端：请给一个路径，或把 stdout 重定向
+[State::ArchiveMissing] /backup/a.tar 不存在
+[State::Exported] 导出：代际 17 个（当前 17）· 审计 48240 条 · LISA 的目录
+[State::Exported] 导出：代际 2 个（当前 无）· 审计日志未包含 · LISA 的目录（含会话） · 工作区
+[State::LeftOut] 不含：密钥、内核签名密钥、会话、待确认事项与变更、工作区、日志
+[State::LeftOut] 不含：密钥、内核签名密钥、会话、待确认事项与变更、日志
+[State::Excluded] 略去：LISA 的密钥库 12 个 · LISA 的会话 2 个 · 锁与中断的写入 1 个 · LISA 文件与工作区里的链接 3 个
+[State::Written] 已写入 /backup/a.tar：88213504 字节，sha256 4be19c
+[State::WrittenStdout] 已写到 stdout：1024 字节，sha256 4be19c
+[State::Posture] 源机器的姿态是 disposable；只作记录：导入处的姿态由 andromedad 在那里判定
+[State::Posture] 源机器没有记录过姿态
+[State::WorkspaceNotice] 工作区原样导出：里面可能有任何东西，包括凭据
+[State::Unaudited] 审计记录写不进去（disk full）；因为给了 --without-audit，已改写到 logs/rescue.log
+[State::AuditRefused] 审计记录写不进去：disk full；什么都没做（--without-audit 会改写到 logs/rescue.log）
+[State::Refused] 拒绝：lisa/x is a Symlink
+[State::Verify] 校验未通过：the tree digest is 1; EXPORT.json says 2
+[State::Version] 不是本版本能导入的导出包：export format 2 (this release reads 1)
+[State::Target] 这个卷不能接受导入：the target volume has usage records
+[State::Pending] 有未完成的操作：a volume migration is in progress
+[State::Io] 读写失败：No space left on device
+[State::Resumed] 已删除一次尚未生效、被中断的导入（.import-5e0c）
+[State::Resumed] 已完成一次被中断的导入（.import-5e0c）
+[State::Resumed] 已清理一次完成的导入留下的文件（.import-5e0c.done）
+[State::Verified] 校验通过：导出 5e0c（2026-12-03T16:00:00Z，andromeda 0.2.0）· 代际 17 个（当前 17）· 审计 48240 条
+[State::Replaces] 导入会替换这个卷的代际、用量、任务与 LISA 的目录；审计日志保留
+[State::Replaces] 导入会给这个卷建立状态；它还没有任何状态
+[State::Prompt] 输入 `import` 继续：
+[State::NeedsYes] 导入需要确认：请在终端上运行，或加 --yes
+[State::NeedsYesStdin] 导出包来自 stdin 时没有终端可以确认：请加 --yes
+[State::Cancelled] 未导入；暂存的副本已删除
+[State::Imported] 已导入。当前代际 17 已标为“待复核”：它是在另一台机器上批准的
+[State::AuditArchive] 导出包里的审计日志单独放在 kernel/audit/imported/5e0c
+[State::ReenterKeys] 需要重新录入的密钥：anthropic_api_key, openrouter_api_key（andromeda keys add）
+[State::NewSigningKey] andromedad 下次启动时生成新的签名密钥
+[State::LisaInUse] 目标卷的 lisa/ 正在使用（设备 1 · Warden 存储 4 · Warden 规则 1 · 记忆 12 · 设置 1 · andromedad 的插件与系统技能 2）；它只能有 `sudo andromeda rescue factory-reset --level lisa` 留下的内容（--yes 不能越过这一条）
+[State::UnknownGroup] [accounts] workspace_group 指定的 andromeda-ws 在本机不是一个组
+[State::NothingToResume] 没有中断的导入：无需继续
+[State::FinishedEarlier] 之前的一次导入（.import-5e0c）已完成，现在卷上就是它；这个导出包没有导入
+[State::ResumeFirst] 有一次导入中断了（/tmp/t/home/.import-5e0c）：请先运行 `sudo andromeda state import --resume`，它会完成或撤销那次导入

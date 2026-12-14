@@ -11,7 +11,13 @@
 //!
 //! `--json` prints the report (T10 §4.6.2's shape) even when the exit
 //! status is 8 or 3: the report is the answer, not an error.
+//!
+//! `--footprint` (T10-14, F06 §3.10) adds the footprint check of
+//! [`super::footprint`]: a table after the checks, `footprint` in
+//! `--json`, and every item over its budget as a failed `footprint.<name>`
+//! check.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -22,17 +28,30 @@ use andromeda_core::paths::{Executable, InstallLayout, Paths, install_layout};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use super::footprint::{self, Footprint};
 use super::{COMMIT, Context, VERSION};
 use crate::client::{API_VERSION, Client, ClientError, Method};
 use crate::failure::{CliError, exit, local_message};
 use crate::messages::{BasisSignal, DoctorMsg, Membership, Msg};
-use crate::output::{Output, sanitize_line};
+use crate::output::{Output, sanitize_line, table};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct DoctorArgs {
     /// Count warnings as failures (exit 8).
     #[arg(long)]
     strict: bool,
+    /// Also measure memory, CPU, authorization latency and startup against
+    /// the image's footprint budgets (PSS needs root).
+    #[arg(long)]
+    footprint: bool,
+    /// Budgets to judge against instead of the image's (with --footprint;
+    /// for tests and development).
+    #[arg(long, value_name = "PATH", requires = "footprint")]
+    budgets: Option<PathBuf>,
+    /// Print T07's environment report as andromedad collected it (operator
+    /// and host only) instead of the checks; replaces `hardware probe`.
+    #[arg(long, conflicts_with = "strict")]
+    probe: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -47,14 +66,14 @@ pub(crate) enum Status {
 /// One check: its F06 §3.1 name, status and message.
 #[derive(Debug, Clone)]
 struct Check {
-    name: &'static str,
+    name: Cow<'static, str>,
     status: Status,
     message: DoctorMsg,
 }
 
 fn check(name: &'static str, status: Status, message: DoctorMsg) -> Check {
     Check {
-        name,
+        name: Cow::Borrowed(name),
         status,
         message,
     }
@@ -67,6 +86,11 @@ const DISK_FAIL_BYTES: u64 = 256 << 20;
 const APPROVAL_WARN_SECONDS: u64 = 300;
 /// How long `andromedad --check` may take in the offline branch.
 const CHECK_SECONDS: u64 = 10;
+/// `factory_update` reads `generation.activated` newest first, this many
+/// pages of [`ACTIVATIONS_PER_PAGE`] (the audit query's most), looking for
+/// the latest image update.
+const ACTIVATION_PAGES: u64 = 5;
+const ACTIVATIONS_PER_PAGE: u64 = 1000;
 
 /// What a request to andromedad gave.
 enum Answer {
@@ -401,6 +425,26 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
     checks
 }
 
+/// `services` in safe mode (F07 §3.3): the service it holds, and when the
+/// rollback to `good` waits for a person (`safe_mode.needs_person`, #336,
+/// the coordinator's condition for `AskFirst`) which generations, why
+/// (`null` for `viewer`) and the ways out.
+fn safe_mode_check(health: &Value) -> Check {
+    let service = text(&health["safe_mode"]["service"]);
+    let person = &health["safe_mode"]["needs_person"];
+    let message = if person.is_object() {
+        DoctorMsg::SafeModeNeedsPerson {
+            service,
+            from: person["generation"].as_u64(),
+            to: person["to"].as_u64(),
+            why: text(&person["why"]),
+        }
+    } else {
+        DoctorMsg::SafeMode { service }
+    };
+    check("services", Status::Fail, message)
+}
+
 /// `sandbox` and `services` from `GET /v2/services` (F06 §3.3), and the
 /// safe mode `health` reports.
 fn services(answer: &Answer, principal: &str, health: &Value) -> [Check; 2] {
@@ -411,13 +455,7 @@ fn services(answer: &Answer, principal: &str, health: &Value) -> [Check; 2] {
                 .unwrap_or_else(|| check(name, Status::Skip, DoctorMsg::NotReported))
         };
         let services = if safe_mode {
-            check(
-                "services",
-                Status::Fail,
-                DoctorMsg::SafeMode {
-                    service: text(&health["safe_mode"]["service"]),
-                },
-            )
+            safe_mode_check(health)
         } else {
             skipped("services")
         };
@@ -468,13 +506,7 @@ fn services(answer: &Answer, principal: &str, health: &Value) -> [Check; 2] {
         .filter_map(|service| text(&service["name"]))
         .collect();
     let services = if safe_mode {
-        check(
-            "services",
-            Status::Fail,
-            DoctorMsg::SafeMode {
-                service: text(&health["safe_mode"]["service"]),
-            },
-        )
+        safe_mode_check(health)
     } else if !critical_failed.is_empty() {
         check(
             "services",
@@ -711,6 +743,116 @@ fn mcp_servers(answer: &Answer, principal: &str) -> Check {
         );
     }
     check(NAME, Status::Pass, DoctorMsg::McpServersNone)
+}
+
+/// `factory_update` (release item 30, F06 §3.1): what the latest image
+/// update did with the overlay, from its `generation.activated` record
+/// (`GET /v2/audit`, newest first; there is no health field). Only the
+/// activations a start makes carry `source`, for every principal: the
+/// first `factory_update` is the one; reaching `factory` (the first start)
+/// means there was none. Other activations (changes, rollbacks, recovery,
+/// rescue) are passed over.
+fn factory_update(client: &Client, output: Output, principal: &str, current: Option<u64>) -> Check {
+    const NAME: &str = "factory_update";
+    let mut cursor = None;
+    for _ in 0..ACTIVATION_PAGES {
+        let path = format!(
+            "/v2/audit?kind=generation.activated&limit={ACTIVATIONS_PER_PAGE}{}",
+            cursor.map_or_else(String::new, |before| format!("&before_seq={before}"))
+        );
+        let body = match ask(client, output, &path) {
+            Answer::Body(body) => body,
+            other => {
+                return unanswered(NAME, &other, principal)
+                    .unwrap_or_else(|| check(NAME, Status::Skip, DoctorMsg::NotReported));
+            }
+        };
+        for record in body["records"].as_array().into_iter().flatten() {
+            let data = &record["data"];
+            match data["source"].as_str() {
+                Some("factory_update") => return factory_conflicts(NAME, data, current),
+                Some("factory") => return check(NAME, Status::Pass, DoctorMsg::FactoryNoUpdate),
+                _ => {}
+            }
+        }
+        cursor = body["next"]["before_seq"].as_u64();
+        if cursor.is_none() {
+            // Neither an image update nor the first start in what the log
+            // still holds: retention pruned the older records (ADR 0007:
+            // unknown, never "none").
+            return check(NAME, Status::Skip, DoctorMsg::FactoryPruned);
+        }
+    }
+    check(
+        NAME,
+        Status::Skip,
+        DoctorMsg::FactoryNotRecent {
+            looked: ACTIVATION_PAGES * ACTIVATIONS_PER_PAGE,
+        },
+    )
+}
+
+/// One image update's `generation.activated` data, as [`factory_update`]
+/// found it (#410): `overlay` is `kept` or `dropped`; `conflicts` counts
+/// the overlay files that kept their content over a changed factory file
+/// (0 when dropped). `conflict_paths` and the `overlay_dropped` reason are
+/// the operator's only: without them only the count is said.
+fn factory_conflicts(name: &'static str, data: &Value, current: Option<u64>) -> Check {
+    let generation = data["generation"].as_u64();
+    if data["overlay"] == "dropped" || !data["overlay_dropped"].is_null() {
+        return check(
+            name,
+            Status::Warn,
+            DoctorMsg::FactoryOverlayDropped {
+                generation,
+                previous: data["previous"].as_u64(),
+                reason: text(&data["overlay_dropped"]),
+            },
+        );
+    }
+    let Some(count) = data["conflicts"].as_u64() else {
+        return check(name, Status::Skip, DoctorMsg::FactoryNotRecorded);
+    };
+    if count == 0 {
+        return check(name, Status::Pass, DoctorMsg::FactoryKept { generation });
+    }
+    // The record says what the update did then; a later generation is
+    // said, since a rollback or a reset may have changed it since. The count
+    // is exact unless the old factory list was missing (#410: every path of
+    // the new layer then counts as changed).
+    let since = current.filter(|now| Some(*now) != generation);
+    let exact = data["conflicts_exact"] != false;
+    let Some(listed) = data.get("conflict_paths").and_then(Value::as_array) else {
+        return check(
+            name,
+            Status::Warn,
+            DoctorMsg::FactoryCounted {
+                generation,
+                count,
+                since,
+                exact,
+            },
+        );
+    };
+    let paths = listed.iter().filter_map(text).collect::<Vec<_>>();
+    let shown = u64::try_from(paths.len()).unwrap_or(u64::MAX);
+    // What the record counts beyond its list, or beyond what it listed.
+    let unlisted = data["conflicts_unlisted"]
+        .as_u64()
+        .unwrap_or(0)
+        .max(count.saturating_sub(shown));
+    check(
+        name,
+        Status::Warn,
+        DoctorMsg::FactoryPinned {
+            generation,
+            count,
+            paths,
+            unlisted,
+            since,
+            exact,
+        },
+    )
 }
 
 /// `cli_path`: where `andromeda` resolves on `PATH`, against the install
@@ -993,7 +1135,7 @@ fn render_checks(output: Output, checks: &[Check]) -> Vec<Value> {
 fn print_checks(output: Output, checks: &[Check]) -> Result<(), CliError> {
     let width = checks
         .iter()
-        .map(|check| check.name.len())
+        .map(|check| check.name.chars().count())
         .max()
         .unwrap_or(0);
     let mut text = String::new();
@@ -1040,13 +1182,177 @@ fn finish(status: u8, output: Output) -> Result<(), CliError> {
     })
 }
 
+/// `andromeda doctor --probe` (T10 §4.6.2): T07's environment report as
+/// andromedad collected it, the `report` of `GET /v2/posture` (T07 §4.9),
+/// printed whole and in the order sent: `--json` prints its bytes as they
+/// came; the human form re-indents them ([`indented`]) with the characters
+/// a terminal would act on written as `\uXXXX` (the report holds host
+/// paths and names). Only the operator and the host see it (mount roots
+/// can name host users). It needs andromedad: the report carries the
+/// privileged helper's sandbox facts and the deployment's posture, which
+/// the CLI alone does not have.
+fn probe(context: &Context) -> Result<(), CliError> {
+    #[derive(serde::Deserialize)]
+    struct Answer<'a> {
+        #[serde(borrow, default)]
+        report: Option<&'a serde_json::value::RawValue>,
+    }
+    let output = context.output;
+    let client = context.client();
+    let refused = |exit: u8, code: Option<&str>, message: DoctorMsg| CliError {
+        exit,
+        code: code.map(str::to_owned),
+        message: output.render(&Msg::Doctor(message)),
+        causes: Vec::new(),
+    };
+    let unreachable = |error: &ClientError| {
+        refused(
+            exit::UNREACHABLE,
+            None,
+            DoctorMsg::ProbeUnreachable {
+                detail: sanitize_line(&output.render(&local_message(error))),
+            },
+        )
+    };
+    let body = match client.send_raw(Method::Get, "/v2/posture", None) {
+        Ok(body) => body,
+        Err(error) if error.may_be_restart() => return Err(unreachable(&error)),
+        Err(error) if error.status() == Some(404) => {
+            return Err(refused(
+                exit::NOT_FOUND,
+                Some("not_found"),
+                DoctorMsg::ProbeNotServed,
+            ));
+        }
+        Err(error) => return Err(CliError::from_client(&error, &client, output)),
+    };
+    let answer: Answer<'_> = serde_json::from_slice(&body)
+        .map_err(|e| CliError::runtime(format!("GET /v2/posture: {e}")))?;
+    if let Some(report) = answer
+        .report
+        .filter(|r| r.get().trim_start().starts_with('{'))
+    {
+        return if output.json {
+            Output::raw(report.get().as_bytes())
+        } else {
+            Output::raw(indented(report.get()).as_bytes())
+        };
+    }
+    // Not this caller's to see, or not collected yet: who is asking says
+    // which. A failed `whoami` is that failure, never a refusal.
+    let whoami = match client.send(Method::Get, "/v2/whoami", None) {
+        Ok(whoami) => whoami,
+        Err(error) if error.may_be_restart() => return Err(unreachable(&error)),
+        Err(error) => return Err(CliError::from_client(&error, &client, output)),
+    };
+    match text(&whoami["principal"]).as_deref() {
+        Some("operator" | "host") => {
+            Err(refused(exit::RUNTIME, None, DoctorMsg::ProbeNotCollected))
+        }
+        other => Err(refused(
+            exit::PRINCIPAL,
+            Some("forbidden"),
+            DoctorMsg::ProbeHidden {
+                principal: other.unwrap_or("unknown").to_owned(),
+            },
+        )),
+    }
+}
+
+/// Characters a terminal acts on that JSON leaves unescaped: DEL and C1
+/// (U+009B is CSI), the zero-width and bidirectional marks, and the line
+/// and paragraph separators. C0 controls are never raw in valid JSON.
+fn acts_on_terminal(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// `json` (valid; the daemon sends it compact) indented two spaces, the
+/// keys in the order they came, and every character [`acts_on_terminal`]
+/// inside a string written as `\uXXXX`: the same JSON, safe to print.
+fn indented(json: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(json.len() * 2);
+    let mut depth = 0usize;
+    let (mut in_string, mut escaped) = (false, false);
+    let newline = |out: &mut String, depth: usize| {
+        out.push('\n');
+        out.push_str(&"  ".repeat(depth));
+    };
+    let mut chars = json.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                out.push(c);
+            } else if c == '\\' {
+                escaped = true;
+                out.push(c);
+            } else if c == '"' {
+                in_string = false;
+                out.push(c);
+            } else if acts_on_terminal(c) {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            } else {
+                out.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            '{' | '[' => {
+                let close = if c == '{' { '}' } else { ']' };
+                while chars.peek().is_some_and(|n| n.is_whitespace()) {
+                    chars.next();
+                }
+                out.push(c);
+                if chars.peek() == Some(&close) {
+                    chars.next();
+                    out.push(close);
+                } else {
+                    depth += 1;
+                    newline(&mut out, depth);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                newline(&mut out, depth);
+                out.push(c);
+            }
+            ',' => {
+                out.push(',');
+                newline(&mut out, depth);
+            }
+            ':' => out.push_str(": "),
+            c if c.is_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// `andromeda doctor`.
 pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> {
+    if args.probe {
+        return probe(context);
+    }
     let output = context.output;
     let client = context.client();
     let health = match client.send(Method::Get, "/v2/health", None) {
         Ok(health) => health,
-        Err(error) => return without_health(context, &client, error, args.strict),
+        Err(error) => {
+            return without_health(context, &client, error, args.strict, args.footprint);
+        }
     };
     let whoami = ask(&client, output, "/v2/whoami");
     let posture_answer = ask(&client, output, "/v2/posture");
@@ -1077,6 +1383,12 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
     checks.push(providers(&providers_answer, &principal));
     checks.push(mcp_servers(&harness_answer, &principal));
     checks.extend(from_health(&health));
+    checks.push(factory_update(
+        &client,
+        output,
+        &principal,
+        health["generation"]["current"].as_u64(),
+    ));
     checks.extend(local_checks());
     let mut bodies = Map::new();
     for (key, answer) in [
@@ -1099,7 +1411,134 @@ pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> 
             _ => Value::Null,
         },
     );
-    report(output, &health, &bodies, &checks, args.strict)
+    let footprint = args
+        .footprint
+        .then(|| {
+            footprint_checks(
+                context,
+                &client,
+                args,
+                &health,
+                &services_answer,
+                &mut checks,
+            )
+        })
+        .flatten();
+    report(
+        output,
+        &health,
+        &bodies,
+        &checks,
+        args.strict,
+        match (&footprint, args.footprint) {
+            (_, false) => Part::NotAsked,
+            (Some(footprint), true) => Part::Measured(footprint),
+            (None, true) => Part::Unread,
+        },
+    )
+}
+
+/// `--footprint`: the check, and a failed `footprint.<name>` check for
+/// every item over its budget; unreadable budgets are a warning.
+fn footprint_checks(
+    context: &Context,
+    client: &Client,
+    args: &DoctorArgs,
+    health: &Value,
+    services: &Answer,
+    checks: &mut Vec<Check>,
+) -> Option<Footprint> {
+    let services = match services {
+        Answer::Body(body) => Some(body),
+        _ => None,
+    };
+    let path = args
+        .budgets
+        .clone()
+        .unwrap_or_else(|| paths().footprint_budgets());
+    match footprint::run(context.output, client, health, services, &path) {
+        Ok(result) => {
+            // A failed item fails; a skipped one is a skip, which
+            // `--strict` counts as a failure (#245; #285 review).
+            for item in &result.items {
+                let message = match item.status {
+                    Status::Fail => DoctorMsg::FootprintOver {
+                        item: item.what.clone(),
+                        measured: item.shown_measured(),
+                        budget: item.shown_budget(),
+                    },
+                    Status::Skip => DoctorMsg::FootprintSkipped {
+                        item: item.what.clone(),
+                        note: item.note.clone(),
+                    },
+                    Status::Pass | Status::Warn => continue,
+                };
+                checks.push(Check {
+                    name: Cow::Owned(format!("footprint.{}", item.what.name())),
+                    status: item.status,
+                    message,
+                });
+            }
+            Some(result)
+        }
+        Err(error) => {
+            checks.push(check(
+                "footprint",
+                Status::Warn,
+                DoctorMsg::FootprintBudgets {
+                    error: sanitize_line(&error),
+                },
+            ));
+            None
+        }
+    }
+}
+
+/// The footprint part of a report.
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    NotAsked,
+    /// `--footprint`, but its budgets could not be read.
+    Unread,
+    Measured(&'a Footprint),
+}
+
+/// The footprint section: its header and table (F06 §3.10).
+fn print_footprint(output: Output, footprint: &Footprint) -> Result<(), CliError> {
+    let render = |message: DoctorMsg| output.render(&Msg::Doctor(message));
+    let mut rows = vec![
+        render(DoctorMsg::FootprintColumns)
+            .split('\t')
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+    ];
+    for item in &footprint.items {
+        let mark = match item.status {
+            Status::Pass => "✔",
+            Status::Warn => "!",
+            Status::Fail => "✘",
+            Status::Skip => "-",
+        };
+        let result = match &item.note {
+            Some(note) => format!(
+                "{mark} ({})",
+                render(DoctorMsg::FootprintNoteText { note: note.clone() })
+            ),
+            None => mark.to_owned(),
+        };
+        rows.push(vec![
+            render(DoctorMsg::FootprintItemName {
+                item: item.what.clone(),
+            }),
+            item.shown_measured(),
+            item.shown_budget(),
+            result,
+        ]);
+    }
+    let mut text = format!("\n{}\n", render(footprint.header()));
+    text.push_str(&table(&rows).join("\n"));
+    text.push('\n');
+    Output::raw(text.as_bytes())
 }
 
 /// The endpoint bodies of a report none of which could be read: every key
@@ -1125,8 +1564,16 @@ fn without_health(
     client: &Client,
     error: ClientError,
     strict: bool,
+    footprint: bool,
 ) -> Result<(), CliError> {
     let output = context.output;
+    // Asked for and not measured: `footprint: null`, never a missing key
+    // (#285 review).
+    let part = if footprint {
+        Part::Unread
+    } else {
+        Part::NotAsked
+    };
     match error {
         error if error.may_be_restart() => offline(context, &error),
         ClientError::VersionMismatch { found, .. } => {
@@ -1148,7 +1595,7 @@ fn without_health(
                 ),
             ];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
         // It answered, but not to this caller: the daemon is up (F06 §3.1)
         // and the identity is the problem, explained as for any command
@@ -1173,7 +1620,7 @@ fn without_health(
                 ),
             ];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
         error => {
             let mut checks = vec![check(
@@ -1184,7 +1631,7 @@ fn without_health(
                 },
             )];
             checks.extend(local_checks());
-            report(output, &json!(null), &unread(), &checks, strict)
+            report(output, &json!(null), &unread(), &checks, strict, part)
         }
     }
 }
@@ -1196,6 +1643,7 @@ fn report(
     bodies: &Map<String, Value>,
     checks: &[Check],
     strict: bool,
+    footprint: Part<'_>,
 ) -> Result<(), CliError> {
     let status = exit_status(checks, strict);
     if output.json {
@@ -1208,6 +1656,12 @@ fn report(
             document[key] = value.clone();
         }
         document["checks"] = Value::Array(render_checks(output, checks));
+        match footprint {
+            Part::NotAsked => {}
+            // Asked for but unread: `null`, every key kept (T10 §4.6.2).
+            Part::Unread => document["footprint"] = Value::Null,
+            Part::Measured(footprint) => document["footprint"] = footprint.json(),
+        }
         Output::data(&document)?;
         return finish(status, output);
     }
@@ -1221,6 +1675,9 @@ fn report(
         output.line(&Msg::Doctor(line))?;
     }
     print_checks(output, checks)?;
+    if let Part::Measured(footprint) = footprint {
+        print_footprint(output, footprint)?;
+    }
     finish(status, output)
 }
 
@@ -1618,7 +2075,10 @@ mod tests {
     fn statuses(checks: &[Check]) -> Vec<(&'static str, Status)> {
         checks
             .iter()
-            .map(|check| (check.name, check.status))
+            .map(|check| match check.name {
+                Cow::Borrowed(name) => (name, check.status),
+                Cow::Owned(ref name) => panic!("a footprint check here: {name}"),
+            })
             .collect()
     }
 
@@ -1670,6 +2130,22 @@ mod tests {
         assert_eq!(from_health(&low)[4].status, Status::Warn);
     }
 
+    /// `doctor --probe`'s human form: indented, keys in the order sent,
+    /// empty containers kept, what a terminal acts on escaped, and the
+    /// same JSON as the input.
+    #[test]
+    fn the_raw_report_is_indented_in_order_and_escaped() {
+        let raw = "{\"b\":1,\"a\":[],\"c\":{\"x\":\"q\\\"\u{202e}\",\"y\":{}},\"d\":[1,2]}";
+        let shown = super::indented(raw);
+        assert_eq!(
+            shown,
+            "{\n  \"b\": 1,\n  \"a\": [],\n  \"c\": {\n    \"x\": \"q\\\"\\u202e\",\n    \"y\": {}\n  },\n  \"d\": [\n    1,\n    2\n  ]\n}"
+        );
+        let before: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(before, after);
+    }
+
     #[test]
     fn providers_need_a_key_and_a_passing_probe() {
         let list = |providers: Value| Answer::Body(json!({"providers": providers}));
@@ -1691,6 +2167,37 @@ mod tests {
 
     fn providers_status(answer: &Answer) -> Status {
         providers(answer, "operator").status
+    }
+
+    /// #336: safe mode whose rollback to `good` waits for a person fails
+    /// `services` with the generations, the reason (none for `viewer`) and
+    /// the ways out; daemon text is sanitized.
+    #[test]
+    fn safe_mode_waiting_for_a_person_says_what_to_do() {
+        let render = |health: &Value| {
+            let check = safe_mode_check(health);
+            assert_eq!(check.status, Status::Fail);
+            Msg::Doctor(check.message).render(crate::messages::Lang::En)
+        };
+        let shown = render(&json!({"safe_mode": {"active": true, "service": "lisa",
+            "needs_person": {"generation": 17, "to": 15,
+                             "why": "proposed by the operator\u{1b}[2J"}}}));
+        for part in [
+            "in safe mode (because of lisa)",
+            "from generation 17 to generation 15 needs a person: proposed by the operator",
+            "`andromeda gen rollback 15`",
+            "`sudo andromeda rescue rollback --to 15`",
+            "`andromeda services restart lisa`",
+        ] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        let viewer = render(&json!({"safe_mode": {"active": true, "service": "lisa",
+            "needs_person": {"generation": 17, "to": 15, "why": null}}}));
+        assert!(viewer.contains("needs a person. Online"), "{viewer}");
+        let plain = render(&json!({"safe_mode": {"active": true, "service": "lisa",
+            "needs_person": null}}));
+        assert_eq!(plain, "in safe mode (because of lisa)");
     }
 
     #[test]

@@ -90,11 +90,134 @@ pub const MAX_LIST: usize = 500;
 /// - the kernel's own change (a drift revert, `system`) is the table as a
 ///   tainted proposer.
 ///
+/// Whatever the proposer, each exposed command tool the proposal puts gets
+/// a `tool_program_exposed` reason ([`tool_program_reasons`]): an approval
+/// detail, not a change of the effect.
+///
 /// A change on another base than the context's generation is denied
 /// `generation_conflict`, as `evaluate` does for a session.
 pub struct KernelJudge {
     pub sessions: SessionService,
     pub context: Arc<BootContext>,
+    /// Where a proposal's staged content is read from, and the layout its
+    /// tool paths resolve in.
+    pub store: GenerationStore,
+    pub layout: Layout,
+}
+
+/// The reason code of [`tool_program_reasons`], registered in T02 §4.8
+/// (`ReasonCode::ToolProgramExposed`, an approval detail).
+pub const TOOL_PROGRAM_EXPOSED: &str = andromeda_policy::ReasonCode::ToolProgramExposed.as_str();
+
+/// The scope of a tool's hosts, as the person approving must read it
+/// (#402 review): per-tool host scoping is cooperative against other code
+/// running in the same account, a v0.2.0 residual (T06 §4.9.3). Added to a
+/// tool's `tool_program_exposed` message when its `requires.network` is not
+/// empty; a tool change never carries `adds_egress` as a reason (every
+/// `tools/` path is executable content, row 7), so this is its only text.
+pub const SHARED_ACCOUNT_HOSTS: &str =
+    "other code running in the session's account may also be able to reach these hosts";
+
+/// T02 §4.5's approval detail (#386): one reason per tool whose files the
+/// proposal puts anything under (`tools/<name>/…`) when the resulting tool
+/// (the base generation's, with the proposal's `tool.toml` if it puts one)
+/// is an exposed command tool (`expose_to_harness = true`, `entry.type =
+/// "command"`), naming the exact program harness sessions will be able to
+/// run: the path its envelope grant names, resolved the same way
+/// (`tool_exec::exposed_program`). Nothing for a tool the proposal
+/// deletes, one not exposed, or `mcp_*`.
+///
+/// # Errors
+/// A manifest that cannot be read or parsed (ADR 0007: the detail is not
+/// left out silently; the judgement fails, `policy_unavailable`).
+pub fn tool_program_reasons(
+    store: &GenerationStore,
+    layout: &Layout,
+    proposal: &Proposal,
+) -> Result<Vec<Reason>, String> {
+    use andromeda_harness::ToolManifest;
+    use andromeda_harness::change::Operation;
+    use andromeda_harness::store::Domain;
+    use andromeda_harness::tool_exec::{exposed_program, generation_tool};
+    let tool_of = |path: &str| -> Option<String> {
+        let rest = path.strip_prefix("tools/")?;
+        let (name, _) = rest.split_once('/')?;
+        (!name.is_empty()).then(|| name.to_owned())
+    };
+    let mut names = std::collections::BTreeSet::new();
+    let mut manifests = std::collections::BTreeMap::new();
+    let mut deleted = std::collections::BTreeSet::new();
+    for op in &proposal.operations {
+        match op {
+            Operation::Put {
+                domain: Domain::Andromeda,
+                path,
+                sha256,
+                ..
+            } => {
+                let Some(name) = tool_of(path) else { continue };
+                if path == &format!("tools/{name}/tool.toml") {
+                    manifests.insert(name.clone(), sha256.clone());
+                }
+                names.insert(name);
+            }
+            Operation::Delete {
+                domain: Domain::Andromeda,
+                path,
+            } => {
+                if let Some(name) = path
+                    .strip_prefix("tools/")
+                    .map(|rest| rest.strip_suffix("/tool.toml").unwrap_or(rest))
+                    .filter(|n| !n.is_empty() && !n.contains('/'))
+                {
+                    deleted.insert(name.to_owned());
+                }
+            }
+            Operation::Put { .. } | Operation::Delete { .. } => {}
+        }
+    }
+    let mut reasons = Vec::new();
+    for name in names.difference(&deleted) {
+        let tool = match manifests.get(name) {
+            Some(sha256) => {
+                let bytes = store
+                    .objects()
+                    .get(sha256)
+                    .map_err(|e| format!("tools/{name}/tool.toml: {e}"))?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|e| format!("tools/{name}/tool.toml: {e}"))?;
+                Some(ToolManifest::parse(name, text).map_err(|e| e.to_string())?)
+            }
+            None => {
+                generation_tool(store, layout, proposal.base_generation, name).map_err(|e| {
+                    format!(
+                        "tools/{name}/tool.toml in generation {}: {e}",
+                        proposal.base_generation
+                    )
+                })?
+            }
+        };
+        let Some(tool) = tool else { continue };
+        let Some(program) = exposed_program(layout, name, &tool) else {
+            continue;
+        };
+        let program = program
+            .to_str()
+            .ok_or_else(|| format!("tools/{name}: the program path is not UTF-8"))?;
+        let base = format!(
+            "harness sessions will be able to run {program} (a generation tool, T02 §4.5), even where the session's Exec template restricts programs"
+        );
+        let message = if tool.requires.network.is_empty() {
+            base
+        } else {
+            format!(
+                "{base}; its runs reach {} (requires.network), and {SHARED_ACCOUNT_HOSTS}",
+                tool.requires.network.join(", ")
+            )
+        };
+        reasons.push(reason(TOOL_PROGRAM_EXPOSED, message));
+    }
+    Ok(reasons)
 }
 
 impl std::fmt::Debug for KernelJudge {
@@ -165,6 +288,28 @@ impl ChangeJudge for KernelJudge {
         proposal: &'a Proposal,
     ) -> PortFuture<'a, Result<Judgement, String>> {
         Box::pin(async move {
+            let mut judgement = self.judged(change, proposal).await?;
+            // A detail for the person approving: a denied change has no
+            // one to approve it, and its own code stays its result.
+            if judgement.effect == Effect::Deny {
+                return Ok(judgement);
+            }
+            let (store, layout, staged) =
+                (self.store.clone(), self.layout.clone(), proposal.clone());
+            let exposed =
+                tokio::task::spawn_blocking(move || tool_program_reasons(&store, &layout, &staged))
+                    .await
+                    .map_err(|e| format!("reading the proposal's tools: {e}"))??;
+            judgement.reasons.extend(exposed);
+            Ok(judgement)
+        })
+    }
+}
+
+impl KernelJudge {
+    /// The judgement by the proposer, before the approval details.
+    async fn judged(&self, change: ChangeId, proposal: &Proposal) -> Result<Judgement, String> {
+        {
             let snapshot = self.context.snapshot();
             let facts = ChangeFacts {
                 id: change,
@@ -232,7 +377,7 @@ impl ChangeJudge for KernelJudge {
                     })
                 }
             }
-        })
+        }
     }
 }
 

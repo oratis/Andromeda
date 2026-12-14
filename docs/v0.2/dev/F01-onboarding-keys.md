@@ -101,7 +101,7 @@ LISA 会重启一次以使用新路由；进行中的对话由 LISA 自行恢复
 | 探测 | 每个 key 写入后立即 `POST /v2/models/probe`，失败给出 r / k / s 三个选项（§6 的失败文案） |
 | 模型列表 | 取探测结果的 `models_sample`，按服务商的 `models` 白名单过滤，超过 20 项时分页并支持关键字过滤；列表不可用（`not_found`）时直接进入手动输入 |
 | 第 3 步的默认值 | 见 §3.3；没有可用的默认值时提示行不带 `[ ]`，必须明确选择 |
-| 第 4 步 | 以 operator 身份 `POST /v2/changes` 提交 `models/routes.toml`（选了 `local` 时一并提交 `models/providers.toml` 中 `enabled = true` 的覆盖），状态直接为 `approved`（T02 §4.10 第 3 行），再 `apply` 回传摘要；等待验证结果后打印 |
+| 第 4 步 | 以 operator 身份 `POST /v2/changes` 提交 `models/routes.toml`（选了 `local` 时一并提交 `models/providers.toml` 中 `enabled = true` 的覆盖），主体分离为 full 时状态直接为 `approved`（T02 §4.10 第 3 行），再 `apply` 回传摘要；等待验证结果后打印。启用服务商是 Ring 1 的放宽：主体分离不是 full 时命中第 5 行、要求批准，setup 撤回变更、退出码 5（第 1 步先说明）。`models/providers.toml` 是整份写入（价格表也在这个文件里），所以只在服务商视图显示没有覆盖、没开计价、与路由同一代际，且变更的预览显示这个文件删去的只有注释与空行（出厂文件的说明与示例）时才提交与应用（T10 §4.6.1 的 **向导**） |
 | 中途退出 | 已录入的 key 保留；未到第 4 步则不写路由；退出时列出已完成的步骤与下一步命令 |
 
 ### 3.3 默认模型的选择逻辑
@@ -298,7 +298,7 @@ key 不进代际，也不进 `state export`（T10 §4.6.9）。因此回滚代�
 
 ## 10. 未决问题
 
-1. **M1 的路由写入。** 写入一侧已解决：变更管线与生产用的 `Applier` 已有（#378），`setup` 以 operator 身份提交并应用 `models/routes.toml`（T10 §4.6.1 的 **`setup`**；非交互形式在 CLI 一侧已实现，交互式向导是 T10-5 第二部分）。
+1. **M1 的路由写入。** 写入一侧已解决：变更管线与生产用的 `Applier` 已有（#378），`setup` 以 operator 身份提交并应用 `models/routes.toml`（T10 §4.6.1 的 **`setup`** 与 **向导**；非交互形式、交互式向导与已配置后的菜单在 CLI 一侧已实现）。
    **仍有依赖**：`andromedad` 还没有路由 `GET /v2/models/providers`、`GET /v2/models/routes` 与 `POST /v2/models/probe`（T04 §4.3 第 10 步“没有接的部分”，端点本身是 T05-12、T05-13），今天回 404，`setup` 停在服务商列表处、退出码 7、什么都不写；路由之后才能端到端使用。
 2. **非交互的 small 档。** 目前 `--model` 同时用于两档。是否增加 `--small-model`（T10 参数表需同步）。
 3. **OpenAI 族的模型列表**会包含嵌入、语音等不能对话的模型，向导无法可靠筛选。倾向：不筛选，只按服务商 `models` 白名单过滤，并在提示里说明。
