@@ -1654,6 +1654,14 @@ pub(crate) enum DoctorMsg {
         exit_code: Option<i64>,
         output: String,
     },
+    ProbeUnreachable {
+        detail: String,
+    },
+    ProbeNotServed,
+    ProbeHidden {
+        principal: String,
+    },
+    ProbeNotCollected,
 }
 
 /// `41.2 GiB`, `512.0 MiB`: one decimal, binary units.
@@ -3363,6 +3371,10 @@ mod tests {
     /// The doctor variant's name, for the coverage test.
     fn doctor_variant(message: &DoctorMsg) -> &'static str {
         match message {
+            DoctorMsg::ProbeUnreachable { .. } => "ProbeUnreachable",
+            DoctorMsg::ProbeNotServed => "ProbeNotServed",
+            DoctorMsg::ProbeHidden { .. } => "ProbeHidden",
+            DoctorMsg::ProbeNotCollected => "ProbeNotCollected",
             DoctorMsg::PostureLine { .. } => "PostureLine",
             DoctorMsg::PostureBasis { .. } => "PostureBasis",
             DoctorMsg::PostureSandbox { .. } => "PostureSandbox",
@@ -3506,6 +3518,10 @@ mod tests {
         "PosturePersonal",
         "PostureSandbox",
         "PostureUnknown",
+        "ProbeHidden",
+        "ProbeNotCollected",
+        "ProbeNotServed",
+        "ProbeUnreachable",
         "ProcHidden",
         "ProcReadable",
         "ProvidersFailed",
@@ -3534,6 +3550,14 @@ mod tests {
     fn doctor_samples() -> Vec<DoctorMsg> {
         let names = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
         vec![
+            DoctorMsg::ProbeUnreachable {
+                detail: "cannot connect to /srv/andromeda/andromedad.sock".to_owned(),
+            },
+            DoctorMsg::ProbeNotServed,
+            DoctorMsg::ProbeHidden {
+                principal: "agent".to_owned(),
+            },
+            DoctorMsg::ProbeNotCollected,
             DoctorMsg::Header {
                 cli: "9.9.9".into(),
                 daemon: Some("9.9.9".into()),
