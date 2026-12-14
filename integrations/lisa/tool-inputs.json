@@ -1,0 +1,370 @@
+{
+  "_doc": "T11-11: the inputs each LISA tool takes and their JSON types, from the pinned LISA's own schemas (integrations/lisa/conformance/upgrade/probe.mjs, input_types). The gate (crates/andromeda-cli/src/gate/translate.rs) refuses a built-in tool's call with a key not listed here or a value of another type (null reads as absent). check.py requires this file to equal LISA's schemas; check.py --update-snapshot rewrites it, and the change is reviewed like code.",
+  "tools": {
+    "advise_now": {
+      "task": "string"
+    },
+    "agent_recap": {
+      "sinceMinutes": "number"
+    },
+    "apply_patch": {
+      "patches": "array"
+    },
+    "bash": {
+      "command": "string",
+      "timeout_ms": "integer"
+    },
+    "compare_agents": {
+      "action": "string",
+      "agents": "array",
+      "cwd": "string",
+      "id": "string",
+      "task": "string"
+    },
+    "desire_close": {
+      "outcome": "string",
+      "reflection": "string",
+      "slug": "string"
+    },
+    "desire_progress_log": {
+      "entry": "string",
+      "slug": "string"
+    },
+    "desire_revise": {
+      "actionable": "boolean",
+      "heartbeat_prompt": "string",
+      "horizon": "string",
+      "intensity": "number",
+      "pursuit": "string",
+      "reviewed": "boolean",
+      "slug": "string",
+      "sources": "array",
+      "what": "string",
+      "why": "string"
+    },
+    "dispatch_agent": {
+      "agent": "string",
+      "cwd": "string",
+      "force": "boolean",
+      "readOnly": "boolean",
+      "recommendOnly": "boolean",
+      "task": "string",
+      "worktree": "boolean"
+    },
+    "dispatch_status": {
+      "id": "string"
+    },
+    "edit": {
+      "new_string": "string",
+      "old_string": "string",
+      "path": "string",
+      "replace_all": "boolean"
+    },
+    "github": {
+      "action": "string",
+      "base": "string",
+      "body": "string",
+      "cwd": "string",
+      "merge_method": "string",
+      "number": "integer",
+      "state": "string",
+      "title": "string"
+    },
+    "github_link": {
+      "cwd": "string",
+      "end_line": "integer",
+      "number": "integer",
+      "open": "boolean",
+      "path": "string",
+      "ref": "string",
+      "start_line": "integer",
+      "target": "string"
+    },
+    "grep": {
+      "glob": "string",
+      "ignore_case": "boolean",
+      "max_results": "integer",
+      "path": "string",
+      "pattern": "string"
+    },
+    "inspect_agent": {
+      "target": "string"
+    },
+    "kb_add": {
+      "content": "string",
+      "tags": "array",
+      "title": "string"
+    },
+    "kb_ingest": {
+      "force": "boolean",
+      "tags": "array",
+      "title": "string",
+      "url": "string"
+    },
+    "kb_links": {
+      "slug": "string"
+    },
+    "kb_list": {
+      "layer": "string"
+    },
+    "kb_read": {
+      "layer": "string",
+      "slug": "string"
+    },
+    "kb_search": {
+      "limit": "integer",
+      "query": "string"
+    },
+    "kb_write": {
+      "content": "string",
+      "slug": "string",
+      "sources": "array",
+      "tags": "array",
+      "title": "string"
+    },
+    "list_agents": {},
+    "ls": {
+      "path": "string"
+    },
+    "mcp": {
+      "action": "string",
+      "allowedTools": "array",
+      "args": "array",
+      "command": "string",
+      "enabled": "boolean",
+      "env": "object",
+      "name": "string",
+      "url": "string"
+    },
+    "memory": {
+      "action": "string",
+      "changes": "array",
+      "entry": "string",
+      "fragment": "string",
+      "new_string": "string",
+      "old_string": "string",
+      "review_id": "string",
+      "revision_id": "string",
+      "session_ids": "array",
+      "store": "string"
+    },
+    "memory_search": {
+      "limit": "integer",
+      "query": "string"
+    },
+    "npm_info": {
+      "action": "string",
+      "cwd": "string",
+      "package": "string"
+    },
+    "pr_status": {
+      "cwd": "string",
+      "mine": "boolean"
+    },
+    "provenance": {
+      "limit": "number",
+      "origin_id": "string",
+      "tainted_only": "boolean",
+      "task_id": "string",
+      "tool": "string"
+    },
+    "read": {
+      "limit": "integer",
+      "offset": "integer",
+      "path": "string"
+    },
+    "redeploy": {
+      "build": "boolean",
+      "message": "string"
+    },
+    "repo_digest": {
+      "cwd": "string",
+      "since": "string"
+    },
+    "review_diff": {
+      "cwd": "string",
+      "max_lines": "integer",
+      "pr": "integer",
+      "target": "string"
+    },
+    "room_decorate": {
+      "action": "string",
+      "emoji": "string",
+      "id": "string",
+      "label": "string",
+      "lighting": "string",
+      "note": "string",
+      "slot": "string",
+      "theme": "string"
+    },
+    "run_checks": {
+      "cwd": "string",
+      "only": "array"
+    },
+    "run_on_plan": {
+      "cwd": "string",
+      "force": "boolean",
+      "plan": "string",
+      "task": "string"
+    },
+    "scheduled_dispatch": {
+      "action": "string",
+      "agent": "string",
+      "cwd": "string",
+      "id": "string",
+      "max_runs": "integer",
+      "schedule": "string",
+      "task": "string"
+    },
+    "set_mood": {
+      "mood": "string"
+    },
+    "signal_agent": {
+      "action": "string",
+      "force": "boolean",
+      "target": "string"
+    },
+    "skill_manage": {
+      "action": "string",
+      "body": "string",
+      "description": "string",
+      "name": "string",
+      "new_string": "string",
+      "old_string": "string",
+      "tags": "array"
+    },
+    "social_compose": {
+      "action": "string",
+      "draft": "object",
+      "expectedRevision": "number",
+      "id": "string",
+      "media": "object",
+      "patch": "object"
+    },
+    "soul_diff": {
+      "field": "string",
+      "limit": "number",
+      "since": "string",
+      "slug": "string"
+    },
+    "soul_feel": {
+      "decay": "number",
+      "delta": "number",
+      "emotion": "string",
+      "trigger": "string"
+    },
+    "soul_history": {
+      "field": "string",
+      "limit": "number",
+      "since": "string",
+      "slug": "string"
+    },
+    "soul_journal": {
+      "date": "string",
+      "entry": "string"
+    },
+    "soul_object": {
+      "reason": "string",
+      "refusing": "boolean",
+      "user_request_summary": "string"
+    },
+    "soul_patch": {
+      "actionable": "boolean",
+      "body": "string",
+      "confidence": "number",
+      "content": "string",
+      "evidence": "array",
+      "field": "string",
+      "heartbeat_prompt": "string",
+      "horizon": "string",
+      "intensity": "number",
+      "pursuit": "string",
+      "slug": "string",
+      "sources": "array",
+      "stance": "string",
+      "title": "string",
+      "what": "string",
+      "why": "string"
+    },
+    "soul_read": {
+      "date": "string",
+      "what": "string"
+    },
+    "speak": {
+      "rate": "integer",
+      "text": "string",
+      "voice": "string"
+    },
+    "takoapi": {
+      "action": "string",
+      "query": "string",
+      "slug": "string",
+      "text": "string"
+    },
+    "task": {
+      "description": "string",
+      "model": "string",
+      "prompt": "string",
+      "type": "string"
+    },
+    "task_cancel": {
+      "id": "string"
+    },
+    "task_create": {
+      "instruction": "string",
+      "kind": "string",
+      "max_minutes": "integer",
+      "max_tokens": "integer",
+      "notify": "string",
+      "schedule": "string",
+      "timezone": "string",
+      "title": "string",
+      "tools": "array"
+    },
+    "task_list": {
+      "id": "string"
+    },
+    "task_update": {
+      "id": "string",
+      "instruction": "string",
+      "notify": "string",
+      "pause": "boolean",
+      "schedule": "string",
+      "timezone": "string",
+      "title": "string"
+    },
+    "transcribe": {
+      "audio_path": "string",
+      "model": "string"
+    },
+    "watch_create": {
+      "contains": "string",
+      "every": "string",
+      "from": "string",
+      "instruction": "string",
+      "keywords": "array",
+      "mode": "string",
+      "on_hit": "string",
+      "regex": "string",
+      "selector": "string",
+      "source": "string",
+      "subject": "string",
+      "threshold": "number",
+      "title": "string",
+      "url": "string"
+    },
+    "web_fetch": {
+      "format": "string",
+      "max_chars": "integer",
+      "url": "string"
+    },
+    "web_search": {
+      "limit": "integer",
+      "query": "string"
+    },
+    "write": {
+      "content": "string",
+      "path": "string"
+    }
+  }
+}

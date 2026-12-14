@@ -427,7 +427,8 @@ cache_write_usd_micros_per_mtok = 1250000
 
 **现状（T05-14，[`reload.rs`](../../../crates/andromeda-gateway/src/reload.rs)）**：`reload(gateway, metering, deploy, running_digest, models, budgets) -> ReloadOutcome { lisa_env, lisa_env_changed }` 代替 §4.1 的 `Gateway::reload` 方法，因为监听器与 `Metering` 是两个对象。
 - 内核接线（T04-11 的 `reload.gateway` 与 `model.route`，[`andromeda-daemon/src/gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `GatewayPorts`）：激活时编译新代际的 `models/` 与 `[budget]` 后调用 `reload`，`running_digest` 是 `LisaTokens` 记下的上一次给 LISA 启动的环境摘要；
-  LISA 与每次运行的环境按网关当前的注册表（`Gateway::models()`）构造。`model.route` 用 `Prober` 以 `Principal::Kernel` 探测缺省路由（测试 `reload_gateway_installs_the_next_generations_models`、`model_route_probes_the_default_route`）。
+  LISA 与每次运行的环境按网关当前的注册表（`Gateway::models()`）构造。`model.route` 用 `Prober` 以 `Principal::Kernel` 探测缺省路由（测试 `reload_gateway_installs_the_next_generations_models`、`model_route_probes_the_default_route`）；
+  没有缺省路由时内核的端口报 `no_default_route`，检查不跑而记为跳过（发布项 46，测试 `a_generation_without_a_default_route_verifies_with_model_route_skipped`；此前 #383 让它失败）。
 - 新请求立即用上新的注册表、路由与预算，在途请求在它开始时的代际上完成（端到端测试 `a_reload_applies_to_new_requests_only`）。
 - `lisa_env_changed` 按 `LisaModelEnv` 的摘要比较，T04 只在它为真时重启 `lisa`。
 - 探测缓存不用清：缓存键里有结果所用的那一代注册表（条目持有它的 `Arc`），新代际查不到旧代际的结果，跨重载仍在运行的探测写入的也只是旧代际的键（#213 评审后，去掉了 `Prober::forget()`）；
@@ -491,8 +492,9 @@ LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每
 
 `@<provider>/<model>` 是网关的**模型别名**：`@` 不命中 LISA 任何内置前缀，于是落到 `LISA_BASE_URL` 兜底；网关在 `/compat/_auto`
 上按第一个 `/` 拆出服务商与上游模型名，并改写请求体的 `model` 字段（§4.6.4）。这就是 [02 §6.4](../02-target-architecture.md) L3 的退路，
-也让 xAI、Moonshot、DeepSeek 这些写死地址的预设**不需要等 L3**。LISA 对含 `@` 的模型名在计价、能力判断等处的表现待 T11 核实
-（预期：未知模型按 LISA 的兜底费率估算，不影响功能）。L3 落地后本约定继续有效，不必迁移。
+也让 xAI、Moonshot、DeepSeek 这些写死地址的预设**不需要等 L3**。LISA 对含 `@` 的模型名的表现已由 T11-11 的 `models.mjs` 核实：
+按兜底费率估算（价格表里没有行），经 `LISA_BASE_URL` 以 `LISA_API_KEY` 发到 `/compat/_auto`，请求体里的名字原样不变，`LISA_MODEL_SMALL` 设成别名时照样采用。
+同一检查还锁定：LISA 发送 Gemini 名字之前把它转成小写（`normalizeModelId`），而网关按大小写比较模型名，所以路由里的 `gemini-*` 名字应写小写（校验或比较时按小写处理，T05-5 的后续）。L3 落地后本约定继续有效，不必迁移。
 
 #### 4.5.4 注入 LISA 的模型相关环境（T11 启动规格的一部分）
 
@@ -500,7 +502,7 @@ LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每
 
 | 变量 | 值 | 依据 |
 |---|---|---|
-| `ANTHROPIC_BASE_URL` | `http://127.0.0.1:7780/anthropic` | SDK 在其后拼 `/v1/messages`（待核实，由契约测试锁定） |
+| `ANTHROPIC_BASE_URL` | `http://127.0.0.1:7780/anthropic` | SDK 在其后拼 `/v1/messages`（T11-11 的 `models.mjs` 对固定的 LISA 核实并锁定） |
 | `ANTHROPIC_API_KEY` | 网关令牌 | 以 `X-Api-Key` 发出（LISA 现状） |
 | `OPENAI_BASE_URL` | `http://127.0.0.1:7780/openai` | 供直接读它的代码路径（如 `codex.ts`）；SDK 在其后拼 `/chat/completions` |
 | `OPENAI_API_KEY` | 网关令牌 | `Authorization: Bearer` |
@@ -1159,6 +1161,8 @@ LISA 如何把这些错误呈现给用户待 T11 核实；T11 可以按 `[androm
 `models_sample` 至多 50 项，只在 operator、host 调用时返回。每个服务商 5 秒内的重复探测返回缓存结果。结果写入该密钥元数据的 `last_probe`；写入时核对元数据的 `updated_at` 与探测开始时读到的相同（`record_probe` 的 `expected_updated_at`），
 探测期间 key 被替换则丢弃结果。
 T08 的 `model.route` 验证项即对 `chat` 路由调用 `probe(provider, Some(model))`，要求 `ok && model_listed != Some(false)`。
+没有 `chat` 路由的代际（出厂状态在设置路由之前就是这样）上它**不适用**，不是失败：不探测，验证结果里记为 `skipped: "no_default_route"`（发布项 46，T08 §4.8；`ModelGateway::routes_a_default_model`）。
+变更去掉基础代际已有的默认路由时，校验给警告 `removes_default_route`（T08 V5，接缝的 `ModelFacts::default_route`）；有默认路由而探测不成功仍然失败。
 
 **现状（T05-12，[`probe/`](../../../crates/andromeda-gateway/src/probe/mod.rs)）**：`Prober::handle(models, body, caller, now)` 实现本端点；`andromedad` 还没有路由它（按角色 harness、operator、host 的路由随网关接入，Track A），`handle` 本身不检查角色。
 `Prober::probe(models, provider, model, caller, now)` 供进程内调用（T08 的 `model.route` 验证项以 `Principal::Kernel` 调用），判定用 `ProbeResult::route_ok()`。与上文的出入与补充（#210 评审后）：
@@ -1168,9 +1172,11 @@ T08 的 `model.route` 验证项即对 `chat` 路由调用 `probe(provider, Some(
   - **审计主体是调用方**：`model.request` 的主体取探测的调用方（operator、host、harness 或进程内的 kernel），不再一律写 harness。
   - **G11（路由准入）只对 operator、host 与 kernel 跳过**：`keys add`（operator）与 T08 的验证项探测的正是还没有路由的模型；harness 发起的探测与它的请求一样经过路由准入（不在路由与 `allow` 里的模型回 403 `model_not_routed`，什么都不发）。
     #210 复审后写成白名单（`meter::probe_admits_as_route`）：tool、viewer 等其他调用者同样要过路由准入；5 秒缓存的键用同一个判断，跳过准入的结果不会给要过准入的调用者。
+    `models` 探测的列表请求本身不带模型，所以对要过路由准入的调用者，列表请求带上被探测的模型（`prepared.model`），G11 照对 `chat` 探测那样判定：不在路由里的回 403 `model_not_routed`，什么都不发，记在调用者名下，结果里没有 `model_listed`，也不写 key 的 `last_probe`。
+    在这之前列表探测绕过了 G11，harness 问任何模型名都会得到 `model_listed`（协调方转来的 a7 发现，测试 `a_harness_list_probe_is_route_admitted_by_its_model`；去掉列表请求里的模型或让 harness 共用一份列表缓存时它失败）。
   - 它的标签是新增的 `TokenLabel::Probe`。`TokenStore::issue` 拒绝签发这个标签的令牌（对抗测试 `no_token_is_issued_as_a_probe`），所以没有客户端能把自己的请求冒充成探测。
 - **时限 15 秒**涵盖整个探测，包括在 G13 排队。
-- **缓存**：键是（编译出的注册表、服务商、模型、key 的 `updated_at`、是否经过路由准入）：换 key 或换代际都是新的探测。`models` 探测的键里不含模型：一次列表供所有模型判定 `model_listed`。
+- **缓存**：键是（编译出的注册表、服务商、模型、key 的 `updated_at`、是否经过路由准入）：换 key 或换代际都是新的探测。`models` 探测的键里不含模型：一次列表供所有模型判定 `model_listed`；只对跳过路由准入的调用者如此，要过准入的调用者按模型分开缓存，为一个模型取到的列表不会回答另一个模型。
   过期条目在插入时清掉，至多 64 条，满了淘汰最旧的；模型名至多 256 字节（否则 400）。没有 single-flight：同时到达的两个相同探测各发一次。
 - **列表不全时不下结论**：Anthropic 与 OpenAI 族的 `has_more: true`、Gemini 的非空 `nextPageToken`、读不全的正文（超过 4 MiB 或中途断开）、不是列表的正文，`model_listed` 都为 `null`，`models_sample` 为 `null`；
   `ok` 仍按服务商的状态。所以模型不在第一页时不会被判成“未列出”，T08 的路由检查不会因此误判。
@@ -1385,7 +1391,7 @@ Ring 1：`harness/models/providers.toml`（§4.4）、`harness/models/routes.tom
 | T05-13 | `/v2/models/providers`、`/v2/models/routes`、`/v2/usage` | T05-10 | M1 | 1.5 人日 |
 | T05-14 | 代际重载、`lisa_env` 摘要、`models_direction` | T05-5、T08-9 | M2 | 2 人日 |
 | T05-15 | 模拟上游、契约测试（G-D1）、金丝雀（G-D2）、新增服务商（G-D3）、对抗与基准、体积实测 | T05-1 至 T05-13、T11 启动规格 | M1 | 5 人日 |
-| T05-16 | A 模式：`X-Andromeda-Session`、`SessionLookup`、`evaluate_model_call` 接入（从 T05-10 移来）、`require_session` | T05-10、T02-6、T11 的 L8 | M2 | 1.5 人日 |
+| T05-16 | A 模式：`X-Andromeda-Session`、`SessionLookup`、`evaluate_model_call` 接入（从 T05-10 移来）、`require_session`。现状：网关一侧已有（#216）；**守护进程一侧的适配器不在 v0.2.0**，上游 L8 落地后跟进（协调方 2026-12-13），在那之前 A 模式保持关闭（§4.7） | T05-10、T02-6、T11 的 L8 | M2 | 1.5 人日 |
 | T05-17 | `host` 后端。现状：方案 A 下属 v0.3（macOS 应用），不在 v0.2.0 | T04-14、T14 | M3 | 2 人日 |
 | T05-18 | `android_keystore` 后端。现状：方案 A 下属 v0.4（Android），不在 v0.2.0 | T16 | M4 | 2 人日 |
 
