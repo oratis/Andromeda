@@ -2199,6 +2199,40 @@ async fn an_unverified_applied_change_is_settled_from_the_store() {
     assert!(!asked.into_inner().unwrap().contains(&verified.id));
 }
 
+/// #467 (coordinator, 2026-12-14): an unverified applied change whose
+/// generation another activation superseded during the start's verification
+/// keeps `verified: false` and says why (`reason: "superseded_at_start"`),
+/// so it is not taken for a failure; one verified already is left.
+#[tokio::test]
+async fn a_change_superseded_at_the_start_says_so() {
+    let f = Fixture::new().await;
+    let rec = applied(&f, false).await;
+    let done = f
+        .changes
+        .superseded_at_start(rec.id, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.state, ChangeState::Applied);
+    let result = done.result.as_ref().unwrap();
+    assert_eq!(result["verified"], json!(false));
+    assert_eq!(result["reason"], "superseded_at_start");
+    assert_eq!(result["generation"], json!(2));
+    assert_eq!(
+        f.on_disk(rec.id).result.unwrap()["reason"],
+        "superseded_at_start"
+    );
+    let verified = applied(&f, true).await;
+    assert_eq!(
+        f.changes
+            .superseded_at_start(verified.id, now())
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(f.on_disk(verified.id).result.unwrap().get("reason"), None);
+}
+
 /// #395 review: an unverified applied change whose generation the start's
 /// verification passed says `verified: true` from then on, so it is not
 /// taken for unverified at every later start; anything else is left.

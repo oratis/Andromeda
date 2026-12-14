@@ -209,6 +209,16 @@ pub struct MappingCase {
     /// checked against it.
     #[serde(default)]
     pub pending: Option<String>,
+    /// LISA-side context only (T11-14's runner, `integrations/lisa/
+    /// conformance/run.mjs`): the task envelope LISA's Warden session runs
+    /// under (its `TaskEnvelope`: categories, tools, targets). Andromeda's
+    /// verdict does not read it.
+    #[serde(default)]
+    pub warden_envelope: Option<serde_json::Value>,
+    /// LISA-side context only: the URL already appeared in the conversation
+    /// (Warden's `isKnownUrl`). Andromeda's verdict does not read it.
+    #[serde(default)]
+    pub known_url: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

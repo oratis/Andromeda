@@ -422,6 +422,18 @@ pub const APPLY_NOT_WIRED: &str = "not_wired";
 /// `details.reason`, the change `approved`, to retry.
 pub const COMPONENTS_NOT_READY: &str = "components_not_ready";
 
+/// The start's verification of the current generation (T04 §4.3 step 8,
+/// after steps 13 and 14) is in flight: it holds no journal, so nothing
+/// else may activate until it is done (coordinator, 2026-12-14, #467).
+/// 409 `generation_conflict` with this `details.reason`; nothing moved, the
+/// change stays `approved`, its approval unused, to retry.
+pub const START_VERIFICATION_PENDING: &str = "start_verification_pending";
+
+/// An unverified `applied` record's `result.reason` once another activation
+/// superseded its generation during the start's verification
+/// ([`ChangeService::superseded_at_start`]).
+pub const SUPERSEDED_AT_START: &str = "superseded_at_start";
+
 /// What step 8's recovery (#345) found for a change a crash left being
 /// applied ([`ChangeService::recovered`]). The variants and fields are
 /// #345's `ChangeOutcome`, so mapping it is one `match`.
@@ -519,6 +531,9 @@ impl ChangeError {
                 "generation_conflict" | "drift_pending" | "approval_digest_mismatch" => {
                     (409, code.as_str())
                 }
+                // Not superseded (no generation moved): a short window at
+                // the start, to retry (coordinator, 2026-12-14).
+                START_VERIFICATION_PENDING => (409, "generation_conflict"),
                 "package_failed" => (422, code.as_str()),
                 // The verification failed: rolled back, like a change that
                 // does not pass its checks (00 §4.4).
@@ -1521,6 +1536,33 @@ impl ChangeService {
         self.book.store(rec).map(Some)
     }
 
+    /// An `applied` record marked `verified: false` whose generation another
+    /// activation superseded during the start's verification (coordinator,
+    /// 2026-12-14, #467): its `result` keeps `verified: false` and gains
+    /// `reason: "superseded_at_start"`, so it is not taken for a failure.
+    /// Any other record is left as it is: `Ok(None)`.
+    ///
+    /// # Errors
+    /// The record could not be stored.
+    pub async fn superseded_at_start(
+        &self,
+        change: ChangeId,
+        now: DateTime<Utc>,
+    ) -> Result<Option<ChangeRecord>, ChangeError> {
+        let _w = self.writes.lock().await;
+        let Some(mut rec) = self.get(change) else {
+            return Ok(None);
+        };
+        if !unverified_applied(&rec) {
+            return Ok(None);
+        }
+        if let Some(result) = rec.result.as_mut().and_then(Value::as_object_mut) {
+            result.insert("reason".into(), json!(SUPERSEDED_AT_START));
+        }
+        rec.updated_at = now;
+        self.book.store(rec).map(Some)
+    }
+
     /// An `applied` record marked `verified: false` whose generation a
     /// start rolled back (step 8's `failed_current`, T04-12's person's
     /// item, coordinator 2026-12-13): `rolled_back`, its `result` keeping
@@ -1617,7 +1659,8 @@ impl ChangeService {
     }
 
     /// T08-8 refused or failed: nothing it made is active. One that
-    /// changed nothing (`drift_pending`, an internal error) leaves the
+    /// changed nothing (`drift_pending`, [`START_VERIFICATION_PENDING`], an
+    /// internal error) leaves the
     /// change `approved` to retry, its item unused; `generation_conflict`
     /// supersedes it (its item cancelled, `change_superseded`) and
     /// `package_failed` rolls it back. A rollback used the approval (the

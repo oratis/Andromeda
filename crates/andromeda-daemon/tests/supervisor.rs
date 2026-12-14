@@ -782,6 +782,77 @@ async fn a_tcp_probe_waits_for_the_port() {
     r.sup.stop_all().await;
 }
 
+/// Item 45: a restart while a service is still `Starting` (started, its
+/// readiness probe not yet passed) stops the old process and starts exactly
+/// one new one, and the readiness probe applies to the new run.
+#[tokio::test]
+async fn a_restart_while_starting_runs_one_new_process_whose_readiness_counts() {
+    // A port nothing listens on yet: the first run never becomes ready.
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let fake = Fake::new(Script::Run { stubborn: false });
+    let r = start(
+        vec![service(
+            "web",
+            &format!(
+                "[ready]\nkind = \"tcp\"\ntarget = \"127.0.0.1:{port}\"\ntimeout_seconds = 30\n"
+            ),
+        )],
+        Arc::clone(&fake),
+        &cfg(),
+    );
+    wait_for("started", || state(&r, "web").pid.is_some()).await;
+    assert_eq!(state(&r, "web").state, ServiceState::Starting);
+    r.sup
+        .restart_and_wait("web", andromeda_daemon::supervisor::RELOADED)
+        .await
+        .unwrap();
+    wait_for("the second run", || {
+        fake.spawned().len() == 2 && state(&r, "web").pid.is_some()
+    })
+    .await;
+    assert_eq!(fake.signals(), [Signal::Term], "the old run was stopped");
+    assert_eq!(state(&r, "web").state, ServiceState::Starting);
+    // The new run's probe passes once the port listens.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    wait_for("ready", || state(&r, "web").state == ServiceState::Ready).await;
+    assert_eq!(fake.spawned().len(), 2, "exactly one new run");
+    drop(listener);
+    r.sup.stop_all().await;
+}
+
+/// Item 45: a restart while a service waits out its backoff starts it
+/// again at once, exactly once.
+#[tokio::test]
+async fn a_restart_during_backoff_starts_one_run_at_once() {
+    let fake = Fake::new(Script::Exit {
+        code: 1,
+        after: Duration::ZERO,
+    });
+    let mut c = cfg();
+    c.backoff = vec![Duration::from_secs(3600)];
+    let r = start(vec![service("svc", "")], Arc::clone(&fake), &c);
+    wait_for("backoff", || {
+        state(&r, "svc").state == ServiceState::Backoff
+    })
+    .await;
+    assert_eq!(fake.spawned().len(), 1);
+    *fake.default.lock().unwrap() = Script::Run { stubborn: false };
+    r.sup
+        .restart_and_wait("svc", andromeda_daemon::supervisor::RELOADED)
+        .await
+        .unwrap();
+    wait_for("the new run", || {
+        state(&r, "svc").state == ServiceState::Ready
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fake.spawned().len(), 2, "one run, not one per waiting slot");
+    r.sup.stop_all().await;
+}
+
 /// Review minor 1 (#197): a helper refusal keeps its code. `blocked` (an
 /// emergency stop froze the account) parks the service without counting a
 /// crash or reporting a critical failure; an unreachable helper is retried
