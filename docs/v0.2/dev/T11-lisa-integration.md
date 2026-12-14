@@ -354,7 +354,7 @@ skills/<同 system-skills>  解析但不进索引（F6），为 L10 落地后保
     T08 的 `validate.rs` 断言 `mcp.json` 与 `plugins/<名>/.mcp.json` 都按路径算可执行。
 - **doctor 列出它们**：`GET /v2/harness` 的 `mcp.json` 条目与带 `.mcp.json` 的插件条目多一个 `mcp_servers`（只有服务器名，不含命令、参数、环境或 URL，T08 的 `harness_view`）；
   `andromeda doctor` 的 `mcp_servers` 一项列出这些名字，并说明本版本里它们不在沙箱中、带着 LISA 的权限、网络与环境（网关令牌与 `LISA_WEB_TOKEN` 在内）（有则 `warn`，没有则 `pass`，说不清则 `skip`，T10 §4.6.2）。
-  andromedad 路由 `GET /v2/harness`（T08-4）之前这一项是 `skip`，容器启动检查把它记作待完成步骤。
+  andromedad 自 #418 起路由 `GET /v2/harness`（T08-4），所以这一项在容器里就会给出结果（出厂时没有第三方服务器，为 `pass`）。
 
 #### 4.4.5 系统技能
 
