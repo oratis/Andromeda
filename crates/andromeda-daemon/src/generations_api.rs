@@ -62,8 +62,8 @@ use serde_json::{Value, json};
 
 use crate::change_routes::ApplierSlot;
 use crate::changes::{
-    APPLY_NOT_WIRED, Applier as _, ApplyFailure, COMPONENTS_NOT_READY, VERIFICATION_FAILED,
-    VERIFICATION_UNRECOVERED,
+    APPLY_NOT_WIRED, Applier as _, ApplyFailure, COMPONENTS_NOT_READY, START_VERIFICATION_PENDING,
+    VERIFICATION_FAILED, VERIFICATION_UNRECOVERED,
 };
 use crate::endpoints::error;
 use crate::listen::Caller;
@@ -250,6 +250,8 @@ fn refused(code: &str, message: String) -> Response {
         "nothing_to_roll_back" | "generation_conflict" | "drift_pending" | "recovery_pending" => {
             (StatusCode::CONFLICT, code)
         }
+        // The start's verification is running: a short window, to retry.
+        START_VERIFICATION_PENDING => (StatusCode::CONFLICT, "generation_conflict"),
         "package_failed" => (StatusCode::UNPROCESSABLE_ENTITY, code),
         VERIFICATION_FAILED => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_change"),
         APPLY_NOT_WIRED | COMPONENTS_NOT_READY => {

@@ -797,6 +797,77 @@ async fn a_refused_rollback_answers_by_its_code() {
     k.booted.stop("test").await;
 }
 
+/// An unverified factory update made current, as an image update leaves
+/// it: generation `n`, generation `n - 1`'s content. The start verifies it
+/// (T04 §4.3 step 8; as `tests/e2e_apply.rs` makes one).
+fn factory_update(k: &Kernel, n: u64) {
+    let g = |n| GenerationId::new(n).unwrap();
+    let store = k.store();
+    let lock = store.lock().unwrap();
+    let mut manifest = store.manifest(g(n - 1)).unwrap();
+    manifest.generation = g(n);
+    let mut meta = store.meta(g(n - 1)).unwrap();
+    meta.generation = g(n);
+    meta.parent = Some(g(n - 1));
+    meta.created_at = chrono::Utc::now();
+    meta.source = andromeda_harness::store::Source::FactoryUpdate {};
+    meta.proposer = "system".into();
+    meta.session = None;
+    meta.classification = None;
+    meta.title = "an image update".into();
+    meta.verify = None;
+    meta.marked_good_at = None;
+    store.write(&lock, &manifest, &meta).unwrap();
+    store.set_current(&lock, g(n)).unwrap();
+    drop(lock);
+    k.booted.context.set_generation(g(n), None);
+}
+
+/// #467's window (coordinator, 2026-12-14): the start's verification
+/// holds no journal, so while `Booted::verify_at_start` runs (held here at
+/// its first step, the store's lock, which the test holds) a rollback
+/// answers 409 `generation_conflict` with `details.reason:
+/// "start_verification_pending"` at once, before it would wait for that
+/// lock; nothing moved. A timeout keeps a missing gate from hanging the
+/// test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn while_the_start_verifies_a_rollback_answers_start_verification_pending() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    factory_update(&k, 2);
+    let store = k.store();
+    let lock = store.lock().unwrap();
+    let verifying = k
+        .booted
+        .verify_at_start()
+        .expect("an unverified factory update is verified at the start");
+    assert!(k.booted.parts_cell.start_verification_pending());
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), k.roll_back(r#"{"to": 1}"#))
+        .await
+        .expect("refused at once, not waiting for the store's lock");
+    assert_eq!(
+        (status, &body["error"], &body["details"]["reason"]),
+        (
+            409,
+            &json!("generation_conflict"),
+            &json!("start_verification_pending")
+        ),
+        "{body}"
+    );
+    assert_eq!(
+        store.pointers().unwrap().current,
+        Some(GenerationId::new(2).unwrap()),
+        "nothing moved"
+    );
+    drop(lock);
+    tokio::time::timeout(Duration::from_secs(60), verifying)
+        .await
+        .expect("the start's verification ends")
+        .unwrap();
+    assert!(!k.booted.parts_cell.start_verification_pending());
+    k.booted.stop("test").await;
+}
+
 /// The real refusals the route can meet before anything moves: the parts
 /// an activation reloads are not up yet (503 `apply_unavailable`,
 /// `components_not_ready`), and an activation journal is pending (409
