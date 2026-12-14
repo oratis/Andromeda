@@ -18,6 +18,7 @@ on:
       - shell/**
       - tests/mock-upstream/**
       - tests/tools/**
+      - tests/injection/**
       - tests/footprint/budgets.toml
       - tests/footprint/image_size.py
       - tests/images/**
@@ -37,6 +38,7 @@ on:
       - shell/**
       - tests/mock-upstream/**
       - tests/tools/**
+      - tests/injection/**
       - tests/footprint/budgets.toml
       - tests/footprint/image_size.py
       - tests/images/**
