@@ -374,7 +374,8 @@ pub struct IsolationFacts<'a> { pub executor: &'a IsolationAttestation, pub harn
 pub struct BrokerFacts { pub gateway: bool, pub privileged_executor: bool }
 pub struct ApprovalFacts { pub id: ApprovalId, pub digest: String, pub status: ApprovalStatus }  // Pending|Approved|Denied|Expired|Cancelled|Consumed
 pub struct ChangeFacts<'a> { pub id: ChangeId, pub content_digest: &'a str, pub base_generation: GenerationId,
-                             pub classification: &'a ChangeClassification }   // 由 T08 计算，不采信请求里的自报值
+                             pub classification: &'a ChangeClassification,    // 由 T08 计算，不采信请求里的自报值
+                             pub removes_default_route: RouteRemoval }        // No|Yes|Unknown：T08 V5 对基础代际默认路由的结论（§4.10 第 8 行）
 
 pub struct EvalContext<'a> {
     pub now: DateTime<Utc>, pub principal: Principal, pub stopped: bool, pub generation: GenerationId,
@@ -562,6 +563,7 @@ evaluate(rules, env, req, ctx):
 | `mode_ask_mutating` | Ask | `ask_mutating` 模式下的变更类动作 |
 | `tainted_session` | Ask | 污点会话的敏感动作 |
 | `ring1_loosen`、`executable_content`、`adds_egress`、`adds_secret_ref`、`adds_package` | Ask | `HarnessChange` 的各类需确认情形（§4.10） |
+| `removes_default_route` | Ask | `HarnessChange` 去掉基础代际的默认（`chat`）模型路由，或 T08 的 V5 判断不了它是否去掉（§4.10 第 8 行；发布项 46，协调方定） |
 | `egress_not_enforced` | Ask | 出网控制不是内核级强制，白名单外出网逐次确认 |
 | `tool_program_exposed` | Ask | 审批详情，不决定效果（`ReasonCode::detail`）：放入 `tools/<名字>/` 下任何文件、且结果（基础代际加提案）是暴露给 harness 的命令工具的变更，说明 harness 会话将能执行的确切程序路径（§4.5 代际工具的授权）。只随询问或放行出现，不随拒绝出现（确认代理拒绝询问的变更也去掉它），也从不作为被拒变更的 `result`；工具要出网时消息列出主机与同一账户的范围限制（§4.5） |
 | `approval_pending`、`approval_stale` | Ask | 待确认事项尚未决定；或内容已变、旧批准不适用 |
@@ -582,7 +584,8 @@ evaluate(rules, env, req, ctx):
 
 ### 4.10 `HarnessChange` 的三环规则
 
-归类（环、是否含可执行内容、新增出网、新增密钥引用、软件包）由 T08 计算并经 `ChangeFacts` 传入。本模块先核对
+归类（环、是否含可执行内容、新增出网、新增密钥引用、软件包）由 T08 计算并经 `ChangeFacts` 传入；是否去掉基础代际的默认模型路由（`removes_default_route`）也由 T08 的 V5 给出、经 `ChangeFacts` 传入，
+它不在 T01 的 `ChangeClassification` 里（核心类型与变更摘要所覆盖的字段都不变）。本模块先核对
 `action.classification == facts.classification`（不等 → `classification_mismatch`）与 `facts.base_generation == ctx.generation`（不等 → `generation_conflict`），再按下表判定，自上而下取第一条命中：
 
 | # | 条件 | 判定 | 原因码 |
@@ -592,12 +595,19 @@ evaluate(rules, env, req, ctx):
 | 3 | 提出者是 `operator`，且 `posture.principal_separation == full` | Allow | `operator_proposed` |
 | 4 | Ring 1 且会话有污点（不论方向） | Ask | `tainted_session` |
 | 5 | Ring 1 且 `direction == loosen` | Ask | `ring1_loosen` |
-| 6 | Ring 1 且 `tighten` 或 `neutral`，且不含第 7、8 行的内容（不可执行、没有 `adds_*`、没有软件包） | Allow | — |
+| 6 | Ring 1 且 `tighten` 或 `neutral`，且不含第 7、8 行的内容（不可执行、没有 `adds_*`、没有软件包、不去掉默认路由） | Allow | — |
 | 7 | Ring 1（未污染、未放宽）或 Ring 2，且 `executable` | Ask | `executable_content`（有污点时并列 `tainted_session`） |
-| 8 | Ring 1（未污染、未放宽）或 Ring 2，且 `adds_egress`、`adds_secret_refs`、`packages` 任一非空 | Ask | `adds_egress` / `adds_secret_ref` / `adds_package` |
+| 8 | Ring 1（未污染、未放宽）或 Ring 2，且 `adds_egress`、`adds_secret_refs`、`packages` 任一非空，或 `removes_default_route` 不是 `No` | Ask | `adds_egress` / `adds_secret_ref` / `adds_package` / `removes_default_route` |
 | 9 | Ring 2 其余 | Allow（L1） | — |
 
 第 4、7 行就是验收门 G-S3，第 1 行是 G-S4。凡判为 Ask 的，确认策略恒为 `always`，`once_per_session` 对变更不适用。
+
+**去掉默认路由**（发布项 46，协调方定）：路由的改动方向中性，按第 6 行本可直接放行；而自 #466 起没有默认路由的代际跳过 `model.route`，LISA 就能不经批准、也不触发回退地关掉自己的对话模型。
+所以 T08 的 V5 发现变更去掉了基础代际的默认（`chat`）路由（警告 `removes_default_route`）时，`removes_default_route = Yes`，第 8 行询问。
+V5 判断不了（基础代际的模型文件编译不过，警告 `default_route_unknown`），或校验报告没有通过（V5 可能没跑）时为 `Unknown`，同样询问、同一原因码（ADR 0007：判断不了的从不当作“没有”）；
+守护进程的 `ChangeJudge::judge` 必须拿到校验报告（类型里就要求），没有“缺省为否”的路径。operator 在主体完全分离时提交的仍是第 3 行（放行）；内核自己的变更照旧交给人。
+**污点下限不含它**：`taint_floor` 只看请求里的归类，这个事实不在归类里；而第 8 行不论有无污点都询问，凡污点下限会起作用之处（第 3 行以外），第 4、5、7、8 行都已是 `always`，加进去不改变任何判定。
+测试：`removing_the_default_route_asks`（`auto`、`disposable`：`Yes`、`Unknown` 询问并带原因码，`No` 放行；单独查表时 operator 未分离询问、分离时第 3 行放行）。
 
 **收紧与放宽怎么定。** 原则只有一条：**证明不了“新规则不比旧规则宽”的，一律按放宽处理。** 策略规则的方向由 `rules_direction(old, new)` 给出，
 它逐类比较编译后的规则，全部为“不变”则 `neutral`，全部为“不变或收紧”则 `tighten`，否则 `loosen`：

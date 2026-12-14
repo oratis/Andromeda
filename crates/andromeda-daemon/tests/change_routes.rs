@@ -13,7 +13,10 @@ use andromeda_daemon::change_routes::KernelJudge;
 use andromeda_daemon::changes::{
     Activated, Applier, ApplyFailure, ApprovedChange, ChangeJudge as _, ChangeState, Effect,
 };
-use andromeda_harness::change::{ChangeRequest, Submitter, propose};
+use andromeda_harness::change::{
+    ChangeRequest, DEFAULT_ROUTE_UNKNOWN, Finding, REMOVES_DEFAULT_ROUTE, Severity, Submitter,
+    Validation, propose,
+};
 use andromeda_runtime::sessions::PortFuture;
 use andromeda_runtime::sessions::{CreateSession, KernelContext as _, SessionView, TaintInput};
 use chrono::Utc;
@@ -47,6 +50,28 @@ const BEAT: &str =
 const SERVICE: &str = "services/web.toml";
 const WEB: &str = "schema = 1\nname = \"web\"\naccount = \"tool\"\nargv = [\"/usr/bin/web\"]\n\
                    cwd = \"/workspace\"\nprofile = \"desktop\"\n";
+
+/// A validation the change passed with nothing to say.
+fn passed() -> Validation {
+    Validation {
+        ok: true,
+        findings: Vec::new(),
+    }
+}
+
+/// A passed validation with one warning `code` on `models/routes.toml`.
+fn warned_of(code: &str) -> Validation {
+    Validation {
+        ok: true,
+        findings: vec![Finding {
+            severity: Severity::Warning,
+            code: code.to_owned(),
+            domain: None,
+            path: Some("models/routes.toml".to_owned()),
+            message: "a warning".to_owned(),
+        }],
+    }
+}
 
 fn put(path: &str, content: &str) -> Value {
     json!({"op": "put", "domain": "andromeda", "path": path, "mode": "0644",
@@ -191,7 +216,10 @@ async fn an_operators_change_is_judged_and_recorded() {
 /// drops the default (`chat`) route the current generation has carries
 /// `removes_default_route` (a warning: still valid, and shown with the
 /// change), since `model.route` does not apply without a route; one that
-/// keeps a default route (another model) does not.
+/// keeps a default route (another model) does not. The coordinator's
+/// ruling: the first asks a person (`awaiting_approval`, reason
+/// `removes_default_route`, T02 §4.10 row 8: principals are not separate
+/// here, so not row 3); the second, a neutral Ring 1 change, is approved.
 #[tokio::test]
 async fn dropping_the_default_route_is_warned_of() {
     let Some(f) = Fixture::new() else {
@@ -237,6 +265,15 @@ async fn dropping_the_default_route_is_warned_of() {
         [(json!("warning"), json!("models/routes.toml"))],
         "{body}"
     );
+    let asked_for = |body: &Value| {
+        body["change"]["decision"]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "removes_default_route")
+    };
+    assert_eq!(body["change"]["state"], "awaiting_approval", "{body}");
+    assert!(asked_for(&body), "{body}");
     let (status, body) = k
         .submit(
             k.operator(),
@@ -252,6 +289,73 @@ async fn dropping_the_default_route_is_warned_of() {
         .await;
     assert_eq!(status, 201, "{body}");
     assert!(warned(&body).is_empty(), "{body}");
+    assert_eq!(body["change"]["state"], "approved", "{body}");
+    assert!(!asked_for(&body), "{body}");
+    k.booted.stop("test").await;
+}
+
+/// ADR 0007: the judge reads what V5 found from the report the change
+/// passed, which it always gets. A plain change an operator proposes is
+/// allowed with a report that says nothing; it asks, with
+/// `removes_default_route`, when V5 warned the route is removed, when V5
+/// could not tell (`default_route_unknown`), and when the report did not
+/// pass (V5 may not have run): none of these is read as "kept". A
+/// harness session's judgement carries the same reason.
+#[tokio::test]
+async fn the_judge_reads_the_route_removal_from_the_validation() {
+    let k = kernel!();
+    let sessions = k.booted.session_service.clone().unwrap();
+    let judge = KernelJudge {
+        sessions: sessions.clone(),
+        context: std::sync::Arc::clone(&k.booted.context),
+        store: k.booted.changes.store.clone(),
+        layout: k.booted.changes.layout.clone(),
+    };
+    let proposal = |submitter: Submitter, session: Option<SessionId>| {
+        let request: ChangeRequest =
+            serde_json::from_str(&k.body(session, &[put(SCHEDULE, BEAT)])).unwrap();
+        propose(
+            &k.booted.changes.store,
+            &k.booted.changes.layout,
+            &request,
+            submitter,
+        )
+        .unwrap()
+    };
+    let asks_for_it = |j: &andromeda_daemon::changes::Judgement| {
+        j.reasons.iter().any(|r| r.code == "removes_default_route")
+    };
+    let operator = proposal(Submitter::Operator, None);
+    let kept = judge
+        .judge(ChangeId::new(), &operator, &passed())
+        .await
+        .unwrap();
+    assert_eq!(kept.effect, Effect::Allow, "{kept:?}");
+    assert!(!asks_for_it(&kept));
+    let failed = Validation {
+        ok: false,
+        findings: Vec::new(),
+    };
+    for (what, validation) in [
+        ("removed", warned_of(REMOVES_DEFAULT_ROUTE)),
+        ("unknown", warned_of(DEFAULT_ROUTE_UNKNOWN)),
+        ("not passed", failed),
+    ] {
+        let j = judge
+            .judge(ChangeId::new(), &operator, &validation)
+            .await
+            .unwrap();
+        assert_eq!(j.effect, Effect::Ask, "{what}: {j:?}");
+        assert!(asks_for_it(&j), "{what}: {j:?}");
+    }
+    let session = k.session().await;
+    let harness = proposal(Submitter::Harness, Some(session));
+    let j = judge
+        .judge(ChangeId::new(), &harness, &warned_of(DEFAULT_ROUTE_UNKNOWN))
+        .await
+        .unwrap();
+    assert_eq!(j.effect, Effect::Ask, "{j:?}");
+    assert!(asks_for_it(&j), "through the session's envelope: {j:?}");
     k.booted.stop("test").await;
 }
 
@@ -702,6 +806,7 @@ async fn the_judge_follows_the_proposer() {
         .judge(
             ChangeId::new(),
             &proposal(Submitter::Harness, Some(session)),
+            &passed(),
         )
         .await
         .unwrap();
@@ -709,14 +814,22 @@ async fn the_judge_follows_the_proposer() {
     assert_ne!(harness.taint_sources.len(), 0);
 
     let operator = judge
-        .judge(ChangeId::new(), &proposal(Submitter::Operator, None))
+        .judge(
+            ChangeId::new(),
+            &proposal(Submitter::Operator, None),
+            &passed(),
+        )
         .await
         .unwrap();
     assert!(!operator.tainted);
     assert_eq!(operator.effect, Effect::Allow);
 
     let system = judge
-        .judge(ChangeId::new(), &proposal(Submitter::System, None))
+        .judge(
+            ChangeId::new(),
+            &proposal(Submitter::System, None),
+            &passed(),
+        )
         .await
         .unwrap();
     assert!(system.tainted, "the kernel's own change counts as tainted");
@@ -729,6 +842,7 @@ async fn the_judge_follows_the_proposer() {
         .judge(
             ChangeId::new(),
             &proposal(Submitter::Harness, Some(session)),
+            &passed(),
         )
         .await
         .unwrap();
@@ -1625,7 +1739,7 @@ async fn a_tool_manifest_that_cannot_be_read_fails_the_judgement() {
         })
         .unwrap();
     std::fs::remove_file(k.booted.changes.store.objects().path(&manifest)).unwrap();
-    let failed = judge.judge(ChangeId::new(), &own).await;
+    let failed = judge.judge(ChangeId::new(), &own, &passed()).await;
     assert!(failed.is_err(), "{failed:?}");
     // The base generation's manifest unreadable (its view's copy broken).
     let program_only = proposal(&[put_program("tools/notes/bin/run")]);
@@ -1636,7 +1750,7 @@ async fn a_tool_manifest_that_cannot_be_read_fails_the_judgement() {
         .arg(&view_manifest)
         .status();
     std::fs::write(&view_manifest, "not toml [").unwrap();
-    let failed = judge.judge(ChangeId::new(), &program_only).await;
+    let failed = judge.judge(ChangeId::new(), &program_only, &passed()).await;
     assert!(failed.is_err(), "{failed:?}");
     let (status, body) = k
         .submit(

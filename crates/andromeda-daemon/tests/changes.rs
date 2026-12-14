@@ -122,6 +122,7 @@ impl ChangeJudge for Judge {
         &'a self,
         _change: ChangeId,
         _proposal: &'a Proposal,
+        _validation: &'a Validation,
     ) -> PortFuture<'a, Result<Judgement, String>> {
         Box::pin(async move {
             *self.asked.lock().unwrap() += 1;
