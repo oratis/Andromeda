@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    AuditMsg, BasisSignal, Code, DoctorMsg, ExecEnd, ExecMsg, KeysMsg, Membership, Msg, OpsMsg,
-    RescueMsg, RescueTarget, Step, Who,
+    ApprovalsMsg, AuditMsg, BasisSignal, Code, ConsoleMsg, ConsoleState, DoctorMsg, ExecEnd,
+    ExecMsg, KeysMsg, Membership, Msg, OpsMsg, RescueMsg, RescueTarget, Step, Who,
 };
 
 fn who(who: &Who) -> String {
@@ -189,23 +189,38 @@ pub(super) fn render(message: &Msg) -> String {
             }
             text
         }
-        Msg::ApplyUnavailable { reason } => match reason.as_deref() {
-            Some("not_wired") => "This build of andromedad cannot apply changes yet: the \
+        // `not_wired` with a part: only that part cannot apply yet, not
+        // the whole build (coordinator, 2026-12-13).
+        Msg::ApplyUnavailable {
+            reason: Some(reason),
+            part: Some(part),
+        } if reason == "not_wired" => {
+            format!("This build cannot yet apply changes to {part}; the change stays approved.")
+        }
+        Msg::ApplyUnavailable { reason, part } => {
+            let base = match reason.as_deref() {
+                Some("not_wired") => "This build of andromedad cannot apply changes yet: the \
                                   change stays approved. Applying it again will not help until \
                                   a build that can apply changes is installed."
-                .to_owned(),
-            Some("components_not_ready") => "The kernel's parts are not up yet: the change stays \
+                    .to_owned(),
+                Some("components_not_ready") => {
+                    "The kernel's parts are not up yet: the change stays \
                                              approved. Apply it again shortly; see `andromeda \
                                              doctor`."
-                .to_owned(),
-            Some(other) => format!(
-                "The approved change cannot take effect right now (reason: {other}); it stays \
+                        .to_owned()
+                }
+                Some(other) => format!(
+                    "The approved change cannot take effect right now (reason: {other}); it stays \
                  approved."
-            ),
-            None => {
-                "The approved change cannot take effect right now; it stays approved.".to_owned()
+                ),
+                None => "The approved change cannot take effect right now; it stays approved."
+                    .to_owned(),
+            };
+            match part {
+                Some(part) => format!("{base} The part that cannot take effect: {part}."),
+                None => base,
             }
-        },
+        }
         Msg::NeedsOperatorOther {
             principal,
             who: identity,
@@ -292,7 +307,9 @@ pub(super) fn render(message: &Msg) -> String {
         ),
         Msg::UnreadableResponse { detail } | Msg::InvalidRequest { detail } => detail.clone(),
         Msg::Keys(message) => keys(message),
+        Msg::Console(message) => console(message),
         Msg::Ops(message) => ops(message),
+        Msg::Approvals(message) => approvals(message),
         Msg::Audit(message) => audit(message),
         Msg::Exec(message) => exec(message),
         Msg::Doctor(message) => doctor(message),
@@ -659,6 +676,116 @@ fn keys(message: &KeysMsg) -> String {
              confirm on."
         ),
         KeysMsg::Removed { name } => format!("Deleted {name}."),
+        KeysMsg::FileNotOwned => "The key file belongs to another user: it must be yours or root's."
+            .to_owned(),
+        KeysMsg::SetupWizardLater => "The interactive wizard is not built yet (T10-5 part 2). Run \
+                                      `andromeda setup --non-interactive --provider <ID> --key-file \
+                                      <PATH|-> [--model <NAME>]`, or `andromeda keys add`."
+            .to_owned(),
+        KeysMsg::SetupNeedsFlags => "setup --non-interactive needs --provider and --key-file."
+            .to_owned(),
+        KeysMsg::SetupStopped => "Andromeda is in emergency stop: nothing was written. Resume it \
+                                  first (`andromeda resume`)."
+            .to_owned(),
+        KeysMsg::SetupNotServed { what, stored } => {
+            if *stored {
+                format!(
+                    "This andromedad does not serve {what} yet: the key is stored; the routes are \
+                     unchanged."
+                )
+            } else {
+                format!("This andromedad does not serve {what} yet: nothing was written.")
+            }
+        }
+        KeysMsg::SetupNotEnabled { provider } => format!(
+            "Provider {provider} is not enabled: setup --non-interactive does not enable providers \
+             (the interactive wizard will). Nothing was written."
+        ),
+        KeysMsg::SetupNeedsModel { provider } => format!(
+            "--model is needed: the built-in registry suggests no model for {provider}. Nothing was \
+             written."
+        ),
+        KeysMsg::SetupUnroutable { provider, prefix } => format!(
+            "LISA cannot route this model to {provider} (it recognises the provider by the {prefix} \
+             prefix). Choose another model. Nothing was written."
+        ),
+        KeysMsg::SetupModelNotListed { provider, model } => format!(
+            "{model} is not in the model list {provider} returned: the key is stored, the routes \
+             are unchanged (the activation's model.route check would fail)."
+        ),
+        KeysMsg::SetupRoutesKept => "Routes exist and no --model was given: only the key was stored; \
+                                     the routes are unchanged."
+            .to_owned(),
+        KeysMsg::SetupActivated {
+            generation,
+            provider,
+            model,
+            change,
+        } => format!(
+            "Generation {} is active (change {change}): chat · plan · execute · triage · summarize → \
+             {provider} {model}. It passed its verification.",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string())
+        ),
+        KeysMsg::SetupNeedsApproval {
+            change,
+            reasons,
+            withdrawn,
+        } => {
+            let state = if *withdrawn {
+                "it was withdrawn"
+            } else {
+                "it could not be withdrawn and waits for an approval, but approving it applies \
+                 nothing"
+            };
+            format!(
+                "andromedad asks for an approval of change {change} ({reasons}), which this CLI \
+                 does not give a change yet: {state}. The key is stored; the routes are unchanged."
+            )
+        }
+        KeysMsg::SetupRefused { change, reasons } => format!(
+            "andromedad refused change {change} ({reasons}): the key is stored; the routes are \
+             unchanged."
+        ),
+        KeysMsg::SetupRolledBack { change, reason } => format!(
+            "Change {change} was rolled back: the new generation failed its verification \
+             ({reason}). The key is stored; the routes are as they were."
+        ),
+        KeysMsg::SetupSuperseded { change } => format!(
+            "Another generation was activated while change {change} waited: it was not applied. \
+             Run the command again."
+        ),
+        KeysMsg::SetupUnverified {
+            generation,
+            change,
+            code,
+        } => format!(
+            "Generation {} (change {change}) was applied, but its verification failed and it could \
+             not be rolled back ({code}): the current generation needs a person. `andromeda doctor` \
+             shows what fails; `sudo andromeda rescue rollback --last-good` returns to the last \
+             good generation.",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string())
+        ),
+        KeysMsg::SetupUnknown { change, why } => format!(
+            "Change {change} was submitted, but what became of it is not known ({why}): \
+             `andromeda doctor` shows the current generation."
+        ),
+        KeysMsg::SetupUnclear {
+            field,
+            change,
+            stored,
+        } => match (change, stored) {
+            (Some(change), _) => format!(
+                "andromedad's answer about change {change} did not carry {field}: the key is \
+                 stored; nothing was applied."
+            ),
+            (None, true) => format!(
+                "andromedad answered the change without {field}: the key is stored; whether the \
+                 change was submitted is not known, and nothing was applied."
+            ),
+            (None, false) => {
+                format!("andromedad's answer did not carry {field}: nothing was written.")
+            }
+        },
         KeysMsg::KeyWorks {
             provider,
             status,
@@ -807,6 +934,151 @@ fn stop_since(since: Option<&String>, by: Option<&String>) -> String {
         (Some(since), None) => format!(" (since {since})"),
         (None, Some(by)) => format!(" (by {by})"),
         (None, None) => String::new(),
+    }
+}
+
+fn seq_text(seq: Option<u64>) -> String {
+    seq.map(|seq| format!(" Audit seq {seq}."))
+        .unwrap_or_default()
+}
+
+// One arm per message.
+#[allow(clippy::too_many_lines)]
+fn approvals(message: &ApprovalsMsg) -> String {
+    match message {
+        ApprovalsMsg::BadId => {
+            "An approval ID, or at least its first 8 characters, is expected.".to_owned()
+        }
+        ApprovalsMsg::NoSuchItem => {
+            "No approval among the 200 newest starts with that ID.".to_owned()
+        }
+        ApprovalsMsg::Ambiguous { count } => {
+            format!("That ID starts {count} approvals; give more of it.")
+        }
+        ApprovalsMsg::NoneListed { state } => format!("No approvals ({state})."),
+        ApprovalsMsg::ListHeader => "ID\tKIND\tRISK\tTAINT\tLEFT\tSESSION\tSUMMARY".to_owned(),
+        ApprovalsMsg::Yes => "yes".to_owned(),
+        ApprovalsMsg::No => "no".to_owned(),
+        ApprovalsMsg::ListFooter { pending } => {
+            format!("{pending} pending. Details: andromeda approvals show <ID>")
+        }
+        ApprovalsMsg::WatchHeader { at } => format!("— updated {at} —"),
+        ApprovalsMsg::Title { id, state, left } => match left {
+            Some(left) => format!("Approval {id} · state {state} · {left} left"),
+            None => format!("Approval {id} · state {state}"),
+        },
+        ApprovalsMsg::Facts {
+            kind,
+            risk,
+            session,
+            origin,
+            generation,
+        } => {
+            let mut text = format!("kind {kind} · risk {risk}");
+            if let Some(session) = session {
+                let _ = write!(text, " · session {session}");
+                if let Some(origin) = origin {
+                    let _ = write!(text, " ({origin})");
+                }
+            }
+            if let Some(generation) = generation {
+                let _ = write!(text, " · generation {generation}");
+            }
+            text
+        }
+        ApprovalsMsg::Tainted { sources, dropped } => {
+            let mut text = "TAINTED: this session read untrusted content".to_owned();
+            if sources.is_empty() && *dropped == 0 {
+                text.push_str(" (sources not reported)");
+            } else if !sources.is_empty() {
+                let _ = write!(text, " — {}", sources.join("; "));
+            }
+            if *dropped > 0 {
+                let _ = write!(text, " (and {dropped} more, not listed)");
+            }
+            text
+        }
+        ApprovalsMsg::Untrusted { text } => format!("The harness says (untrusted): {text}"),
+        ApprovalsMsg::OperationsTitle => "Files the change touches:".to_owned(),
+        ApprovalsMsg::ActionsTitle => "Actions the kernel resolved:".to_owned(),
+        ApprovalsMsg::Reasons { reasons } => format!("Why it asks: {}", reasons.join("; ")),
+        ApprovalsMsg::Tool { name } => format!("Tool: {name}"),
+        ApprovalsMsg::SessionGrants { grants } => format!(
+            "--scope session would also allow, for the rest of this session: {}",
+            grants.join("; ")
+        ),
+        ApprovalsMsg::ConfirmsForSession => "Approving also confirms for this session (later \
+                                             calls like these are not asked again):"
+            .to_owned(),
+        ApprovalsMsg::ConfirmsForSessionKey { key } => format!("  - {key}"),
+        ApprovalsMsg::ConfirmsForSessionUnknown => "Whether approving also confirms anything \
+                                                    for this session: unknown (andromedad did \
+                                                    not say)"
+            .to_owned(),
+        ApprovalsMsg::Binds { text } => format!("Also bound by the digest: {text}"),
+        ApprovalsMsg::Scopes { scopes } => format!("Scopes offered: {}", scopes.join(" | ")),
+        ApprovalsMsg::Digest { short } => format!("Digest: sha256 {short}"),
+        ApprovalsMsg::AskStats {
+            asked,
+            denied,
+            minutes,
+        } => format!(
+            "This session was asked {asked} times in the last {minutes} minutes, {denied} denied."
+        ),
+        ApprovalsMsg::NotPending { state } => {
+            format!("This approval is no longer pending (it is {state}); nothing was sent.")
+        }
+        ApprovalsMsg::NotThisDigest => {
+            "The digest given is not this approval's; nothing was sent.".to_owned()
+        }
+        ApprovalsMsg::DigestDiffers => "The approval's digest does not match its actions as \
+                                        this CLI computes them; nothing was sent. Report this."
+            .to_owned(),
+        ApprovalsMsg::CannotVerify => "This CLI cannot check a change's digest yet, so it does \
+                                       not approve changes; approve it in the console. Denying \
+                                       works here."
+            .to_owned(),
+        ApprovalsMsg::Approved { scope, seq } => format!("Approved ({scope}).{}", seq_text(*seq)),
+        ApprovalsMsg::Denied { seq } => format!("Denied.{}", seq_text(*seq)),
+        ApprovalsMsg::Replaced => "The approval changed after it was shown (andromedad has \
+                                   another digest for it); look at it again."
+            .to_owned(),
+        ApprovalsMsg::AgentSurface { evidence } => format!(
+            "andromedad refused: this terminal belongs to the agent's desktop ({evidence}). \
+             Decide from an operator's own terminal."
+        ),
+        ApprovalsMsg::AgentSurfaceNoNewPrivs { evidence } => format!(
+            "andromedad refused: this shell runs with no_new_privs, as every process the agent \
+             starts does, so no decision is taken from it ({evidence}). Usual causes: a \
+             container started with --security-opt no-new-privileges (its docker exec shells \
+             inherit it), or a terminal launched from a systemd unit with NoNewPrivileges=. \
+             Approve from a shell without it."
+        ),
+        ApprovalsMsg::NeedsDigest => "Without a terminal, approve and deny need the whole ID \
+                                      and --digest (`andromeda approvals show --json <ID>` shows \
+                                      both); --yes does not stand in for them."
+            .to_owned(),
+        ApprovalsMsg::HarnessContext => "approve does not run where ANDROMEDA_SESSION is set: \
+                                         that is the harness's context, and andromedad refuses it \
+                                         too. Approve from an operator's terminal."
+            .to_owned(),
+        ApprovalsMsg::ScopeNotOffered { offered } => {
+            format!(
+                "That scope is not offered; this approval offers: {}.",
+                offered.join(", ")
+            )
+        }
+        ApprovalsMsg::CodePrompt { code, tainted } => format!(
+            "{}Type {code} to approve, or press Enter to cancel: ",
+            if *tainted {
+                "This session read untrusted content. "
+            } else {
+                ""
+            }
+        ),
+        ApprovalsMsg::Cancelled => "Nothing was decided.".to_owned(),
+        ApprovalsMsg::ReasonTooLong => "The reason is longer than 500 characters.".to_owned(),
+        ApprovalsMsg::DenyPrompt => "Press Enter to deny, or Ctrl-D to cancel: ".to_owned(),
     }
 }
 
@@ -1022,9 +1294,14 @@ fn doctor(message: &DoctorMsg) -> String {
             other => format!("outbound network {other}: nothing controls outbound traffic"),
         },
         DoctorMsg::LimitsDelegated => "cgroup limits delegated".to_owned(),
-        DoctorMsg::LimitsNotDelegated => {
-            "cgroups not delegated: limits fall back to rlimits".to_owned()
-        }
+        DoctorMsg::LimitsNotDelegated => "cgroups not delegated: per-execution cgroup limits \
+                                          and approval-origin check 2 are unavailable (limits \
+                                          fall back to rlimits). The default Docker container \
+                                          cannot delegate them; use the VM unit \
+                                          (Delegate=yes), or set [spawner] cgroup_base to a \
+                                          root-owned subtree with the cpu, memory and pids \
+                                          controllers"
+            .to_owned(),
         DoctorMsg::Resources {
             cpu_millis,
             memory_bytes,
@@ -1191,6 +1468,18 @@ fn doctor(message: &DoctorMsg) -> String {
                                   from cannot be checked"
             .to_owned(),
         DoctorMsg::NoProc => "no /proc here".to_owned(),
+        DoctorMsg::NoNewPrivsClear => "this shell does not run with no_new_privs".to_owned(),
+        DoctorMsg::NoNewPrivsSet => "this shell runs with no_new_privs, as the agent's \
+                                     processes do: andromedad refuses every approval decision \
+                                     from it (fail closed). Usual causes: a container started \
+                                     with --security-opt no-new-privileges (its docker exec \
+                                     shells inherit it), or a terminal launched from a systemd \
+                                     unit with NoNewPrivileges=. Approve from a shell without it"
+            .to_owned(),
+        DoctorMsg::NoNewPrivsUnknown => "NoNewPrivs cannot be read for this shell or one of its \
+                                         parents: andromedad refuses every approval decision \
+                                         from it"
+            .to_owned(),
         DoctorMsg::TerminalPrivate => "this terminal is not writable by its group".to_owned(),
         DoctorMsg::TerminalGroupWritable => {
             "other users may write to this terminal: run `mesg n`".to_owned()
@@ -1590,10 +1879,90 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::LisaCleared { count } => {
             format!("{count} paths removed from LISA_HOME; what generations track stayed.")
         }
-        RescueMsg::ResetRoutesOnline => "andromedad is running: reset the routes through a change \
-                                          (`andromeda change propose`), or stop andromedad and run \
-                                          `rescue reset-routes` again."
+        RescueMsg::RoutesOnlinePrompt { current, files } => format!(
+            "andromedad is running: a change will make {files} the factory's in a new generation \
+             (the current one is {}), verified as for any activation; should andromedad ask for an \
+             approval, the change is withdrawn and nothing is applied. Continue? [y/N] ",
+            or_unknown(*current)
+        ),
+        RescueMsg::RoutesOnlineRefused { change, reasons } => format!(
+            "andromedad refused change {change} ({reasons}): the model routes are unchanged."
+        ),
+        RescueMsg::RoutesOnlineApplied { generation, change } => format!(
+            "Generation {} is active (change {change}): the model routes are the factory's again, \
+             and the generation passed its verification.",
+            or_unknown(*generation)
+        ),
+        RescueMsg::RoutesOnlineRolledBack { change, reason } => format!(
+            "Change {change} was rolled back: the new generation failed its verification ({reason}). \
+             The model routes are as they were."
+        ),
+        RescueMsg::RoutesOnlineSuperseded { change } => format!(
+            "Another generation was activated while change {change} waited: it was not applied. \
+             Run the command again."
+        ),
+        RescueMsg::RoutesOnlineUnknown { change, why } => format!(
+            "Change {change} was submitted, but what became of it is not known ({why}): \
+             `andromeda rescue status` shows the current generation."
+        ),
+        RescueMsg::RoutesOnlineUnverified {
+            generation,
+            change,
+            code,
+        } => format!(
+            "Generation {} (change {change}) was applied, but its verification failed and it could \
+             not be rolled back ({code}): the current generation needs a person. `andromeda doctor` \
+             shows what fails; `sudo andromeda rescue rollback --last-good` returns to the last \
+             good generation.",
+            or_unknown(*generation)
+        ),
+        RescueMsg::RoutesOnlineNeedsApproval {
+            change,
+            reasons,
+            withdrawn,
+        } => {
+            let state = if *withdrawn {
+                "it was withdrawn"
+            } else {
+                "it could not be withdrawn and waits for an approval, but approving it applies \
+                 nothing"
+            };
+            format!(
+                "andromedad asks for an approval of change {change} ({reasons}), which this CLI \
+                 does not give a change yet (it cannot check a change's digest): {state}. Nothing \
+                 was applied. To reset the routes, stop andromedad (restart the container, or \
+                 `systemctl stop andromedad`), then run `sudo andromeda rescue reset-routes`."
+            )
+        }
+        RescueMsg::RoutesOnlineUnclear {
+            field,
+            change,
+            submitted,
+        } => match change {
+            Some(change) => format!(
+                "andromedad's answer about change {change} did not carry {field}: nothing was \
+                 applied; `andromeda rescue status` shows the current generation."
+            ),
+            None if *submitted => format!(
+                "andromedad answered the change without {field}: whether it was submitted is not \
+                 known, and nothing was applied."
+            ),
+            None => format!("andromedad's answer did not carry {field}: nothing was submitted."),
+        },
+        RescueMsg::RoutesOnlineMoved { view, current } => format!(
+            "The active view is generation {}, andromedad's current one is {current}: a \
+             generation is being activated. Nothing was submitted; run the command again.",
+            or_unknown(*view)
+        ),
+        RescueMsg::RoutesPinned => "Done online: the two files keep an overlay equal to today's \
+                                     factory content, so a later image update that changes them keeps \
+                                     this content (listed as a factory-update conflict). With \
+                                     andromedad stopped, `andromeda rescue reset-routes` removes the \
+                                     overlay instead."
             .to_owned(),
+        RescueMsg::ChangesNotServed => {
+            "This andromedad does not serve /v2/changes yet: nothing was changed.".to_owned()
+        }
         RescueMsg::RollbackOnlinePrompt { current, to } => format!(
             "A new generation will have generation {to}'s content (the current one is {}); \
              andromedad verifies it as for any activation. Continue? [y/N] ",
@@ -1645,4 +2014,436 @@ fn gib(bytes: u64) -> String {
     #[allow(clippy::cast_precision_loss, reason = "a display value, one decimal")]
     let gib = bytes as f64 / f64::from(1u32 << 30);
     format!("{gib:.1} GiB")
+}
+
+fn console(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::NotOperator { principal } => format!(
+            "the console is for the operator; this account is the {principal} principal \
+             (see `andromeda whoami`)"
+        ),
+        ConsoleMsg::NotTerminal => "the console needs a terminal on stdin and stdout".to_owned(),
+        ConsoleMsg::DumbTerminal => "the console cannot draw on TERM=dumb".to_owned(),
+        ConsoleMsg::AgentEnvironment { evidence } => format!(
+            "this is the agent's working environment ({evidence}): do not make approvals here"
+        ),
+        ConsoleMsg::TopBar { .. } | ConsoleMsg::Tabs { .. } => console_frame(message),
+        ConsoleMsg::ListHeader => {
+            "   ID        KIND    RISK  TAINT  LEFT     SESSION   SUMMARY".to_owned()
+        }
+        ConsoleMsg::ListRow { .. } | ConsoleMsg::HandledRow { .. } => console_row(message),
+        ConsoleMsg::ListEmpty => "   Nothing is waiting for a person.".to_owned(),
+        ConsoleMsg::ListNotServed => {
+            "   This andromedad does not serve /v2/approvals yet.".to_owned()
+        }
+        ConsoleMsg::ListFilter {
+            filter,
+            shown,
+            total,
+        } => {
+            format!("   Filter \"{filter}\": {shown} of {total}")
+        }
+        ConsoleMsg::ListKeys => {
+            " Enter details   d deny   Space mark   D deny marked   / filter   \
+                                  h handled   r refresh   q quit"
+                .to_owned()
+        }
+        ConsoleMsg::HandledTitle => "   Recently handled".to_owned(),
+        ConsoleMsg::HandledNone => "   Nothing handled yet.".to_owned(),
+        ConsoleMsg::FileHeader { name, op, mode } => format!("── {op} {name} {mode} ──"),
+        ConsoleMsg::FileBinary { size, sha256 } => format!(
+            "   binary, {} bytes, sha256 {sha256}",
+            size.map_or_else(|| "?".to_owned(), |s| s.to_string())
+        ),
+        ConsoleMsg::FileTruncated => "   (the diff is cut here at 64 KiB)".to_owned(),
+        ConsoleMsg::DetailEnd => "── end ──".to_owned(),
+        ConsoleMsg::DetailMore { from, to, total } => {
+            format!("── lines {from}–{to} of {total} · PgDn for more ──")
+        }
+        ConsoleMsg::DetailKeys {
+            can_approve,
+            files,
+            session,
+        } => format!(
+            " {}   d deny   x raw JSON{}   Esc back",
+            match (can_approve, session) {
+                (true, true) => "a approve once   s allow for this session",
+                (true, false) => "a approve once",
+                (false, _) => "(page through all of it before approving)",
+            },
+            if *files { "   Tab next file" } else { "" }
+        ),
+        ConsoleMsg::ApprovePrompt { .. }
+        | ConsoleMsg::DenyPrompt
+        | ConsoleMsg::DenyMarkedPrompt { .. }
+        | ConsoleMsg::FilterPrompt { .. } => console_prompt(message),
+        ConsoleMsg::Approved { scope, seq } => format!(" Approved ({scope}){}", audit_seq(*seq)),
+        ConsoleMsg::Denied { seq } => format!(" Denied{}", audit_seq(*seq)),
+        ConsoleMsg::BatchDenied { denied, refused } => {
+            format!(" Denied {denied}; {refused} not denied")
+        }
+        ConsoleMsg::NothingMarked => " Mark items with Space first".to_owned(),
+        ConsoleMsg::ReadToTheEnd => {
+            " Page through all of it first (PgDn): only then can it be approved".to_owned()
+        }
+        ConsoleMsg::ScopeNotOffered { scope } => {
+            format!(" This item does not offer the {scope} scope")
+        }
+        ConsoleMsg::Refused { reason } => format!(" Not done: {reason}"),
+        ConsoleMsg::Help => "   1–7 Tab: screens · j k ↑ ↓ g G PgUp PgDn: move · Enter Esc: open, \
+                             back · a s d: approve once, for the session, deny · Space D: mark, \
+                             deny marked (there is no batch approval) · / filter · h handled · \
+                             x raw JSON · c cancel a task · f follow the audit · = compare with \
+                             the current generation · R roll back, restart · p pin · m mark good \
+                             · S S stop · U resume · r refresh · q quit · any key closes this"
+            .to_owned(),
+        // The screens' lines (T10-16): each helper answers its own and
+        // leaves the rest empty; `no_message_renders_empty` holds them to it.
+        _ => [console_screen, console_state, console_act]
+            .iter()
+            .map(|render| render(message))
+            .find(|text| !text.is_empty())
+            .unwrap_or_default(),
+    }
+}
+
+fn audit_seq(seq: Option<u64>) -> String {
+    seq.map_or_else(String::new, |s| format!(", audit #{s}"))
+}
+
+fn console_frame(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::TopBar {
+            operator,
+            generation,
+            posture,
+            state,
+            time,
+        } => format!(
+            " Andromeda console · operator {operator} · generation {} · {} · {}   {time}",
+            generation.map_or_else(|| "?".to_owned(), |g| g.to_string()),
+            posture.as_deref().unwrap_or("posture ?"),
+            match state {
+                ConsoleState::Running => "● running",
+                ConsoleState::Stopped => "■ stopped",
+                ConsoleState::Lost => "connection lost, retrying",
+            }
+        ),
+        ConsoleMsg::Tabs { pending, active } => {
+            let pending = pending.map_or_else(|| "?".to_owned(), |n| n.to_string());
+            let names = [
+                format!("1 Pending {pending}"),
+                "2 Tasks".to_owned(),
+                "3 Audit".to_owned(),
+                "4 Budget".to_owned(),
+                "5 Generations".to_owned(),
+                "6 Services".to_owned(),
+                "7 Stop".to_owned(),
+            ];
+            format!(" {}   ? help  q quit", super::tab_row(&names, *active))
+        }
+        _ => String::new(),
+    }
+}
+
+fn console_row(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::ListRow {
+            id,
+            kind,
+            risk,
+            tainted,
+            left,
+            session,
+            summary,
+        } => format!(
+            "{id:<9} {kind:<7} {risk:<5} {:<6} {:<8} {session:<9} {summary}",
+            if *tainted { "yes" } else { "no" },
+            left.as_deref().unwrap_or("-")
+        ),
+        ConsoleMsg::HandledRow {
+            id,
+            kind,
+            risk,
+            state,
+            session,
+            summary,
+        } => format!("   {id:<9} {kind:<7} {risk:<5} {state:<10} {session:<9} {summary}"),
+        _ => String::new(),
+    }
+}
+
+fn console_prompt(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::ApprovePrompt {
+            scope,
+            code,
+            typed,
+            tainted,
+        } => format!(
+            " {}Approve ({scope}): type {code} and Enter, Esc cancels: {typed}",
+            if *tainted {
+                "The session is tainted. "
+            } else {
+                ""
+            }
+        ),
+        ConsoleMsg::DenyPrompt => " Deny: Enter denies, Esc cancels".to_owned(),
+        ConsoleMsg::DenyMarkedPrompt { count } => {
+            format!(" Deny the {count} marked: Enter denies them, Esc cancels")
+        }
+        ConsoleMsg::FilterPrompt { typed } => {
+            format!(" Filter (Enter applies, Esc clears): {typed}")
+        }
+        _ => String::new(),
+    }
+}
+
+fn console_screen(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::NotServedRoute { route } => {
+            format!("   This andromedad does not serve {route} yet.")
+        }
+        ConsoleMsg::Loading => "   Asking andromedad…".to_owned(),
+        ConsoleMsg::RefreshKeys => " r refresh   q quit".to_owned(),
+        ConsoleMsg::TasksHeader => {
+            "   TASK      STATE               REV   ACTS  EVENTS UPDATED  INTENT".to_owned()
+        }
+        ConsoleMsg::TaskRow {
+            id,
+            state,
+            revision,
+            actions,
+            events,
+            updated,
+            intent,
+        } => format!(
+            "{id:<9} {state:<19} {revision:<5} {actions:<5} {events:<6} {updated:<8} {intent}"
+        ),
+        ConsoleMsg::TasksEmpty => "   No tasks.".to_owned(),
+        ConsoleMsg::TasksKeys => {
+            " Enter details (last 50 events)   c cancel   r refresh".to_owned()
+        }
+        ConsoleMsg::AuditHeader { follow, filter } => format!(
+            " Following {} · filter {}",
+            if *follow { "●" } else { "○" },
+            filter.as_deref().unwrap_or("none")
+        ),
+        ConsoleMsg::AuditRow {
+            seq,
+            ts,
+            principal,
+            kind,
+            session,
+            summary,
+        } => format!("{seq:<7} {ts:<10} {principal:<9} {kind:<20} {session:<9} {summary}"),
+        ConsoleMsg::AuditEmpty => "   No audit records yet.".to_owned(),
+        ConsoleMsg::AuditKeys => {
+            " f follow on/off   / filter   Enter record   g/G first/last".to_owned()
+        }
+        ConsoleMsg::BudgetHeader => {
+            "   SCOPE              REQUESTS          TOKENS IN              \
+                                     TOKENS OUT             COST"
+                .to_owned()
+        }
+        ConsoleMsg::BudgetScope { scope, key } => match scope.as_str() {
+            "day" => "Today".to_owned(),
+            "month" => "This month".to_owned(),
+            "session" => format!("Session {key}"),
+            "source" => format!("Source {key}"),
+            _ => format!("{scope} {key}"),
+        },
+        ConsoleMsg::BudgetRow {
+            scope,
+            requests,
+            tokens_in,
+            tokens_out,
+            cost,
+            exhausted,
+        } => format!(
+            "   {scope:<18} {requests:<17} {tokens_in:<22} {tokens_out:<22} {cost}{}",
+            exhausted
+                .as_ref()
+                .map_or_else(String::new, |d| format!("   {d} used up"))
+        ),
+        ConsoleMsg::BudgetProviders { text } => format!("   By provider: {text}"),
+        ConsoleMsg::BudgetNone => "   No budget has a limit.".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn console_state(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::GenerationsHeader => {
+            "    GEN   TIME         SOURCE                          MARKS              TITLE"
+                .to_owned()
+        }
+        ConsoleMsg::GenerationRow { .. } => generation_row(message),
+        ConsoleMsg::GenerationsEmpty => "   No generations.".to_owned(),
+        ConsoleMsg::GenerationsKeys => " Enter details   = compare with current   R roll back to \
+                                         this   p pin/unpin   m mark good"
+            .to_owned(),
+        ConsoleMsg::ServicesHeader => {
+            "   NAME      ACCOUNT  STATE      PID     UP       RESTARTS  MEMORY".to_owned()
+        }
+        ConsoleMsg::ServiceRow {
+            name,
+            account,
+            state,
+            pid,
+            uptime,
+            restarts,
+            memory,
+        } => format!(
+            "{name:<9} {account:<8} {state:<10} {pid:<7} {uptime:<8} {restarts:<9} {memory}"
+        ),
+        ConsoleMsg::ServicesInternal { text } => format!("   Internal: {text}"),
+        ConsoleMsg::ServicesEmpty => "   No services.".to_owned(),
+        ConsoleMsg::ServicesKeys => {
+            " R restart the selected one   l log tail   r refresh".to_owned()
+        }
+        ConsoleMsg::StopState { stopped, since, by } => match (stopped, since, by) {
+            (false, ..) => " State: ● running".to_owned(),
+            (true, since, by) => format!(
+                " State: ■ stopped since {} by {}",
+                since.as_deref().unwrap_or("?"),
+                by.as_deref().unwrap_or("?")
+            ),
+        },
+        ConsoleMsg::StopWill => " A stop kills every process of the agent account, stops lisa \
+                                 and the resident services, makes the model gateway refuse every \
+                                 request and pauses the schedules."
+            .to_owned(),
+        ConsoleMsg::StopWont => " It does not delete data, roll back a generation or take back \
+                                 requests already sent. The stop holds across restarts."
+            .to_owned(),
+        ConsoleMsg::StopKeys { stopped } => if *stopped {
+            " U resume (type the code)"
+        } else {
+            " S stop now (S again to confirm)"
+        }
+        .to_owned(),
+        ConsoleMsg::OverlayKeys => " j/k PgUp/PgDn move   Esc back".to_owned(),
+        ConsoleMsg::DiffNone => "   No differences.".to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn generation_row(message: &ConsoleMsg) -> String {
+    let ConsoleMsg::GenerationRow {
+        generation,
+        current,
+        good,
+        pinned,
+        review,
+        time,
+        source,
+        title,
+    } = message
+    else {
+        return String::new();
+    };
+    let marks: Vec<&str> = [
+        (*current, "current"),
+        (*good, "good"),
+        (*pinned, "pinned"),
+        (*review, "review"),
+    ]
+    .into_iter()
+    .filter_map(|(on, word)| on.then_some(word))
+    .collect();
+    let marks = if marks.is_empty() {
+        "-".to_owned()
+    } else {
+        marks.join(", ")
+    };
+    let star = if *current { "*" } else { " " };
+    format!("{star}{generation:<5} {time:<12} {source:<31} {marks:<18} {title}")
+}
+
+fn console_act(message: &ConsoleMsg) -> String {
+    match message {
+        ConsoleMsg::CancelPrompt { id, to } => {
+            format!(" Move task {id} to {to}: Enter, Esc cancels")
+        }
+        ConsoleMsg::CannotCancel { state } => {
+            format!(" A task that is {state} cannot be cancelled")
+        }
+        ConsoleMsg::RollbackPrompt {
+            generation,
+            code,
+            typed,
+        } => format!(
+            " Roll back to generation {generation}: type {code} and Enter, Esc cancels: {typed}"
+        ),
+        ConsoleMsg::PinPrompt { generation, pin } => format!(
+            " {} generation {generation}: Enter, Esc cancels",
+            if *pin { "Pin" } else { "Unpin" }
+        ),
+        ConsoleMsg::MarkGoodPrompt { generation } => format!(
+            " Mark generation {generation} good (clears the review mark): Enter, Esc cancels"
+        ),
+        ConsoleMsg::RestartPrompt {
+            service,
+            code,
+            typed,
+        } => format!(" Restart {service}: type {code} and Enter, Esc cancels: {typed}"),
+        ConsoleMsg::StopPrompt => {
+            " Press S again to stop everything now; any other key cancels".to_owned()
+        }
+        ConsoleMsg::ResumePrompt { code, typed } => {
+            format!(" Resume: type {code} and Enter, Esc cancels: {typed}")
+        }
+        ConsoleMsg::AuditFilterPrompt { typed } => {
+            format!(" Filter by kind (Enter applies, Esc clears): {typed}")
+        }
+        ConsoleMsg::TaskMoved { id, to } => format!(" Task {id} is now {to}"),
+        ConsoleMsg::RolledBack { generation } => {
+            format!(" Rolled back: a new generation with generation {generation}'s content")
+        }
+        ConsoleMsg::PinDone { generation, pin } => format!(
+            " Generation {generation} {}",
+            if *pin { "pinned" } else { "unpinned" }
+        ),
+        ConsoleMsg::MarkedGood { generation } => {
+            format!(" Generation {generation} marked good")
+        }
+        ConsoleMsg::Restarting { service } => format!(" Restarting {service}"),
+        ConsoleMsg::StoppedNow => " Stopped. U resumes.".to_owned(),
+        ConsoleMsg::ResumedNow => " Resumed".to_owned(),
+        ConsoleMsg::AlreadyStopped => " Already stopped".to_owned(),
+        ConsoleMsg::NotStopped => " Nothing is stopped".to_owned(),
+        ConsoleMsg::LogsLater => {
+            " andromedad does not serve service logs yet: see logs/ on the volume".to_owned()
+        }
+        ConsoleMsg::StopUnknown => {
+            " State: not known (no current answer from andromedad): S and U do nothing".to_owned()
+        }
+        ConsoleMsg::ScreenRefused { status, code } => {
+            format!("   andromedad answered {status} {code}")
+        }
+        ConsoleMsg::TasksUnreadable { count } => {
+            format!("   {count} task records could not be read (andromedad's warnings)")
+        }
+        ConsoleMsg::NotConfirmed => {
+            " andromedad answered, but its answer does not say it was done".to_owned()
+        }
+        ConsoleMsg::ChangeBase {
+            proposer,
+            base_generation,
+        } => format!("Proposed by {proposer}, on generation {base_generation}"),
+        ConsoleMsg::ChangeClassification { text } => {
+            format!("Classification (bound by the digest): {text}")
+        }
+        ConsoleMsg::ChangeEffects { text } => format!("Effects: {text}"),
+        ConsoleMsg::ChangeWarning { text } => format!("Warning: {text}"),
+        ConsoleMsg::PasteCancelled => " A paste cancels the prompt: type the code".to_owned(),
+        ConsoleMsg::MesgFailed { error } => {
+            format!(" Other users can still write to this terminal (mesg n failed: {error})")
+        }
+        ConsoleMsg::NoCode => {
+            " No confirmation code could be made: nothing can be approved".to_owned()
+        }
+        _ => String::new(),
+    }
 }

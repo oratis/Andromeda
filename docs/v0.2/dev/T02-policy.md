@@ -307,11 +307,13 @@ T02 的模板编译产物不带签名，模型授权只取 T05 当前路由与�
 - **重签不重新划拨**（Track C 的要求 (b)）：子代理信封重签（T03 §4.9.3）时，T03 不采用重新计算出的 `allocation` 与 `allocated_from`，
   而是沿用原信封的会话预算与各复制授权的预算（重签不放宽，也不随父会话此刻的剩余量变大或变小），账本里不写新的 `allocate`，也不结算原划拨。
   任一侧（子会话或父会话）重签后授权换了新 ID 时，结算按 `usage_carry` 把原授权 ID 映射到新 ID：子侧取新授权的实际用量，退款记回父侧的新授权。
+  **实现（T03-8 第三部分）**：重签时同一资源的授权沿用原 ID（`EnvelopeRequest.replaces` 让 `envelope_spec` 填 `GrantSpec.continues`），所以 ID 不变，不需要映射。
+  先配同一资源，再配被姿态或模型路由收窄的资源（`scoped` 改写的 exec 网络上限、模型选择器，只能更窄或相等），自动的收紧因此不会清零按授权计的用量；变宽的资源换新 ID，旧的确认不覆盖它（#308 评审）。
   例：父会话 `tokens_out` 上限 100，子会话 C 划走 5；无论父会话此后剩多少，C 重签后的 `tokens_out` 仍是 5，父会话为它扣着的仍是 5。由 T03-8 实现。
   - 沿用的预算再取与子代理模板此刻的值中较小者：后来的收紧照样生效，放宽不生效。
   - 重签时才出现的有限预算复制授权（旧的子信封里没有对应项，例如一次代际变化给父会话加了一条有预算的模板授权）**不复制给子会话**：
     它没有划拨，复制过去就会让父子各花一份（父 10 + 子 5 > 10）。子会话要用它，得在下一次新建子会话时按正常签发划拨。
-  - 账本把划拨的退款记到 `allocate` 行里的原父授权 ID 上，`release` 不能改指别的 ID；所以 T03-8 计父授权的用量时要沿 `usage_carry` 链把原 ID 的账本合计并进新授权，
+  - 账本把划拨的退款记到 `allocate` 行里的原父授权 ID 上，`release` 不能改指别的 ID；所以 T03-8 计父授权的用量时要沿 `usage_carry` 链把原 ID 的账本合计并进新授权（ID 沿用后不再需要），
     或给账本加一条 ID 映射。只在重签时拷一份快照会漏掉之后的退款（多扣父会话，方向安全，但会吃掉预算）。
 
 ### 4.6 公开接口
@@ -768,6 +770,11 @@ Warden 按工具归类，与路径无关：`read`、`write` 落在 LISA_HOME 内
 
 合成规则：两层都放行才执行，任一层拒绝即拒绝，任一层询问即询问。
 
+`expect.warden` 写的是 Warden 在 Andromeda 种下的 `rules.json`（T11，#388：`categories` 为空，没有放宽任何工具）下的判定，Track C 按固定的 LISA 核对（2026-12-13）。
+Warden 比 Andromeda 严的用例是有意的，逐条列在 `tests/mapping.rs` 的 `WARDEN_STRICTER`，各带理由：工作区内的删除（02 §6.3 在 disposable 下放行，Warden 没有路径范围，删除一律询问）、
+`task`（子代理在自己的会话信封下运行，T11 §4.7；Warden 对 bash 以外的执行询问）、task 来源的执行（Warden 的“预先批准”要有确认过的信封）、带污点的执行（Warden 的污点底线）、带污点运行里对话没出现过的出网目标。合成判定仍取较严的，所以这些都询问；
+别处 Andromeda 至少与 Warden 一样严，新出现的更宽用例必须列入并写明理由，否则测试失败。
+
 共用测试文件 `tests/policy-mapping.toml`（仓库根的 `tests/`，Rust 与 LISA 插件两边的测试读同一份；对应验收门 G-E2）：
 
 ```toml
@@ -811,7 +818,7 @@ pending = "T11 §4.6 (Track C, #369): the gate gives an MCP tool only the operat
 
 | 一侧 | 对每个 `case` 断言 |
 |---|---|
-| Rust 策略（`crates/andromeda-policy/tests/mapping.rs`） | 用出厂规则与 `context` 生成信封，对 `actions` 调 `evaluate`：`effect == expect.andromeda`，`risk == expect.risk`，原因码集合 `== expect.reasons`；`combined` 等于两侧判定按合成规则算出的值；Andromeda 至少和 Warden 一样严；`actions` 都在 `warden` 类别之内，评出的风险是该类别的一个。另查：`[[category]]` 与 `warden_mapping()` 逐项相等，类别的 `risk` 是其动作种类的 T01 `minimum_risk`，`lisa_version` 等于 `lisa.lock.toml` |
+| Rust 策略（`crates/andromeda-policy/tests/mapping.rs`） | 用出厂规则与 `context` 生成信封，对 `actions` 调 `evaluate`：`effect == expect.andromeda`，`risk == expect.risk`，原因码集合 `== expect.reasons`；`combined` 等于两侧判定按合成规则算出的值；Andromeda 比 Warden 宽的只能是 `WARDEN_STRICTER` 列出并写明理由的用例；`actions` 都在 `warden` 类别之内，评出的风险是该类别的一个。另查：`[[category]]` 与 `warden_mapping()` 逐项相等，类别的 `risk` 是其动作种类的 T01 `minimum_risk`，`lisa_version` 等于 `lisa.lock.toml` |
 | Rust gate（`andromeda-cli` 的 `gate/translate.rs`） | `translate(tool, input, context.cwd)` 等于 `actions`（M1 在翻译前拒绝的派生工具按 L2 之后的翻译比较）；有 `pending` 的用例必须仍不相等。另查 `tool-map.toml` 的每一行：`warden` 是一个类别，按该类别的输入翻译出的动作都被它接受 |
 | LISA 插件（`integrations/lisa` 的测试） | Warden 把 `tool` + `input` 归为 `warden` 类别；Warden 在对应模式下的判定 `== expect.warden` |
 
@@ -846,7 +853,10 @@ pending = "T11 §4.6 (Track C, #369): the gate gives an MCP tool only the operat
   出厂规则补足到 64 条拒绝根、256 条白名单，信封 256 条授权，16 个放行的动作（1 个执行、读写与出网各 5 个；一次调用至多一个执行）。
   除 `criterion` 的均值外，另逐次计时给出 p50 / p99。开发机（Apple M4，10 核，测量时有其他构建在跑，负载约 12）的结果：
   `evaluate` p50 ≈ 0.66 ms、p99 ≈ 1.4 ms，**p99 未达 1 ms 的目标**；`evaluate_model_call` p50 ≈ 3.5 µs、p99 ≈ 10 µs，达标。
-  2 CPU / 6 GiB 环境里的测量尚未做；若 p99 仍超标，优化覆盖扫描（按资源类型分桶、每个动作只归一化一次路径）另立工作项。
+  **2 CPU / 6 GiB 的测量已做（T03-13）**：[`m0-footprint.yml`](../../../.github/workflows/m0-footprint.yml) 的 `bench` 作业，[run 49086965654](https://github.com/oratis/Andromeda/actions/runs/49086965654)，2026-12-13，提交 `a94b37bb`，
+  cgroup 限制 `cpu.max = 200000 100000`、`memory.max = 6442450944`、无 swap（T03 §4.12 现状）。`evaluate` p50 / p99 = 0.62 / 0.65 ms（amd64，Intel Xeon 6975P-C）、
+  0.82 / 0.85 ms（arm64，Neoverse-N2），**达到 ≤ 1 ms**；`evaluate_model_call` p50 / p99 = 4.0 / 5.5 µs、4.9 / 5.0 µs，达到 ≤ 100 µs。
+  上面开发机的 p99 超标是在负载约 12 时测得，不代表测量环境；不另立优化工作项。原始报告：[amd64](../evidence/m0-footprint/2026-12-13-hosted-bench-amd64.txt)、[arm64](../evidence/m0-footprint/2026-12-13-hosted-bench-arm64.txt)。
 - **安全**：拒绝优先；Ring 1 不能削弱 Ring 0（合并是并集且上限取更严）；证明不了是收紧的按放宽；批准与内容绑定；原因码稳定便于审计检索。
   本模块的结论都是“声明层面”的：harness 进程内完成的动作内核无法强制（T01 §4.8），强制点在 T05、T06 与文件权限。
 - **平台差异**：路径前缀比较在 macOS、Windows 上按分量 ASCII 大小写不敏感（沿用现有实现），其余平台敏感。内置规则文件按平台各发一份

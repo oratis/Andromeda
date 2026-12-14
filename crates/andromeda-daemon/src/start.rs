@@ -217,11 +217,36 @@ impl HiddenAtSpawn {
 pub type CurrentPosture = Arc<dyn Fn() -> Arc<andromeda_core::Posture> + Send + Sync>;
 
 /// T11 §4.2.4's checks before each start of `lisa` that `andromedad` can
-/// make (P1 now; P2–P4 are T08's drift checks and come with them).
+/// make: P1 ([`InstalledLisa`]), and in production P2–P4 too
+/// (`drift::KernelPreflight`, T08 §4.9's drift check).
 pub trait LisaPreflight: Send + Sync + 'static {
+    /// Every check, as one reason: what a scheduled run is skipped with.
+    ///
     /// # Errors
-    /// Why this start must not happen ([`RequestError::Fatal`]).
+    /// Why this start must not happen.
     fn check(&self, paths: &Paths) -> BoxFut<'_, Result<(), String>>;
+
+    /// The same checks for step 13, each failing as T11 §4.2.4 says: a
+    /// wait ([`RequestError::Unavailable`]), a counted failure
+    /// ([`RequestError::Refused`]) or fatal ([`RequestError::Fatal`]).
+    /// By default [`LisaPreflight::check`]'s refusal is fatal, as P1's is.
+    ///
+    /// # Errors
+    /// Why this start must not happen, and how it fails.
+    fn before_start(&self, paths: &Paths) -> BoxFut<'_, Result<(), RequestError>> {
+        let checked = self.check(paths);
+        Box::pin(async move { checked.await.map_err(RequestError::Fatal) })
+    }
+}
+
+/// The reason a request was refused with, whatever the kind.
+#[must_use]
+pub fn reason(error: &RequestError) -> &str {
+    match error {
+        RequestError::Unavailable(why) | RequestError::Refused(why) | RequestError::Fatal(why) => {
+            why
+        }
+    }
 }
 
 /// P1: the installed `package.json` is the locked LISA version and
@@ -345,10 +370,9 @@ impl ServiceRequests for KernelRequests {
                 request.network = NetworkNeed::None;
                 return Ok(request);
             }
-            self.preflight
-                .check(&self.paths)
-                .await
-                .map_err(RequestError::Fatal)?;
+            // T11 §4.2.4: P1, then P2–P4 in production, before a token
+            // is issued.
+            self.preflight.before_start(&self.paths).await?;
             let env = self.lisa.for_next_start().await.map_err(|e| match e {
                 crate::gateway::LisaEnvError::Unavailable(why) => RequestError::Unavailable(why),
                 crate::gateway::LisaEnvError::Broken(why) => RequestError::Refused(why),

@@ -85,6 +85,9 @@ impl Home {
         let factory = dir.0.join("lib/defaults/harness");
         fs::create_dir_all(&factory).unwrap();
         fs::write(factory.join("harness.toml"), "schema = 1\n").unwrap();
+        // An install ships the factory's system skills (none here): without
+        // the directory every scan refuses (`system_skills_missing`).
+        fs::create_dir_all(dir.0.join("lib/defaults/lisa-plugin/system-skills")).unwrap();
         let view = Layout {
             factory_harness: factory,
             factory_lisa: dir.0.join("lib/defaults/lisa-plugin"),
@@ -2074,4 +2077,106 @@ fn direct_mode_recovers_without_claiming_packages_undone() {
     home.assert_untouched(2);
     let applied = rescue_rollback(&home, 1).unwrap();
     acknowledge(&home.layout, &applied.change).unwrap();
+}
+
+/// F07 §4.1's "current cannot be materialized" (T08 §4.10; coordinator
+/// 2026-12-13): a rescue rollback from a current generation whose own
+/// objects are missing does not read them. A LISA path it cannot say takes
+/// what is on disk as `before`, the target's content is written, and the
+/// rest of the rollback is as usual. Adversarial: reading the damaged
+/// current fails the rollback, which is the way back the start's refusal
+/// names.
+#[test]
+fn a_rescue_rollback_from_a_damaged_current_does_not_read_it() {
+    let home = two_changes();
+    // Generation 3's own objects: its harness.toml and skill b.
+    let own: Vec<_> = home
+        .store
+        .manifest(g(3))
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter_map(|e| match e.op {
+            EntryOp::Put { sha256, .. } => Some(sha256),
+            EntryOp::Whiteout => None,
+        })
+        .collect();
+    assert!(own.len() >= 2);
+    for digest in &own {
+        fs::remove_file(home.store.objects().path(digest)).unwrap();
+    }
+    assert!(home.store.check(g(3)).is_err(), "damaged");
+    // LISA's file there, whatever the damaged generation held.
+    let b = home.layout.lisa_home.join("skills/b/SKILL.md");
+    assert_eq!(fs::read(&b).unwrap(), b"b\n");
+    let applied = rescue_rollback(&home, 2).unwrap();
+    acknowledge(&home.layout, &applied.change).unwrap();
+    assert_eq!((applied.previous, applied.generation), (g(3), g(4)));
+    assert_eq!(home.current(), g(4));
+    // Generation 2's content: skill a back, b gone, its harness.toml.
+    assert_eq!(
+        fs::read(home.layout.lisa_home.join("skills/a/SKILL.md")).unwrap(),
+        b"a\n"
+    );
+    assert!(!b.exists());
+    assert_eq!(
+        fs::read_to_string(home.layout.view.link.join("harness.toml")).unwrap(),
+        "schema = 1\n# two\n"
+    );
+    // What could not be read counts as changed.
+    assert!(
+        applied
+            .affected
+            .kinds
+            .contains(&andromeda_core::HarnessKind::HarnessParam)
+    );
+}
+
+/// What a damaged current held but cannot say still counts: a service the
+/// target does not have is stopped (removed), and one it has is restarted
+/// (changed), never taken for one being added. Adversarial: taking the
+/// unknown for "absent" would skip the first (nothing to stop) and start
+/// the second as new.
+#[test]
+fn a_damaged_currents_services_count_as_changed() {
+    let home = Home::new();
+    let service = b"schema = 1\nname = \"web\"\ncommand = [\"/bin/true\"]\n";
+    let api = b"schema = 1\nname = \"api\"\ncommand = [\"/bin/true\"]\n";
+    home.apply(&home.propose(
+        1,
+        &[put("andromeda", "harness.toml", b"schema = 1\n# two\n")],
+    ))
+    .unwrap();
+    home.apply(&home.propose(
+        2,
+        &[
+            put("andromeda", "services/web.toml", service),
+            put("andromeda", "services/api.toml", api),
+        ],
+    ))
+    .unwrap();
+    // Damage generation 3: the objects only it has (its two services).
+    let target: Vec<_> = home
+        .store
+        .manifest(g(2))
+        .unwrap()
+        .entries
+        .into_iter()
+        .filter_map(|e| match e.op {
+            EntryOp::Put { sha256, .. } => Some(sha256),
+            EntryOp::Whiteout => None,
+        })
+        .collect();
+    for e in home.store.manifest(g(3)).unwrap().entries {
+        if let EntryOp::Put { sha256, .. } = e.op
+            && !target.contains(&sha256)
+        {
+            fs::remove_file(home.store.objects().path(&sha256)).unwrap();
+        }
+    }
+    assert!(home.store.check(g(3)).is_err(), "damaged");
+    let applied = rescue_rollback(&home, 2).unwrap();
+    let a = &applied.affected;
+    assert_eq!(a.services_removed, ["api", "web"], "{a:?}");
+    assert!(a.services_added.is_empty(), "{a:?}");
 }

@@ -426,6 +426,8 @@ cache_write_usd_micros_per_mtok = 1250000
   `pricing.enabled` 打开只在 `unpriced = "allow"` 时收紧。
 
 **现状（T05-14，[`reload.rs`](../../../crates/andromeda-gateway/src/reload.rs)）**：`reload(gateway, metering, deploy, running_digest, models, budgets) -> ReloadOutcome { lisa_env, lisa_env_changed }` 代替 §4.1 的 `Gateway::reload` 方法，因为监听器与 `Metering` 是两个对象。
+- 内核接线（T04-11 的 `reload.gateway` 与 `model.route`，[`andromeda-daemon/src/gateway.rs`](../../../crates/andromeda-daemon/src/gateway.rs) 的 `GatewayPorts`）：激活时编译新代际的 `models/` 与 `[budget]` 后调用 `reload`，`running_digest` 是 `LisaTokens` 记下的上一次给 LISA 启动的环境摘要；
+  LISA 与每次运行的环境按网关当前的注册表（`Gateway::models()`）构造。`model.route` 用 `Prober` 以 `Principal::Kernel` 探测缺省路由（测试 `reload_gateway_installs_the_next_generations_models`、`model_route_probes_the_default_route`）。
 - 新请求立即用上新的注册表、路由与预算，在途请求在它开始时的代际上完成（端到端测试 `a_reload_applies_to_new_requests_only`）。
 - `lisa_env_changed` 按 `LisaModelEnv` 的摘要比较，T04 只在它为真时重启 `lisa`。
 - 探测缓存不用清：缓存键里有结果所用的那一代注册表（条目持有它的 `Arc`），新代际查不到旧代际的结果，跨重载仍在运行的探测写入的也只是旧代际的键（#213 评审后，去掉了 `Prober::forget()`）；
@@ -946,7 +948,7 @@ pub trait UsageLedger: Send + Sync {
 
 账本写入失败时（磁盘满）网关拒绝新请求并返回 500 `internal_error`（`details.reason = "ledger_unavailable"`），与 T04 §4.12 “宁可不可用，不可无审计”同一原则。
 
-**T03 的实现（T03-9，见 T03 §4.5 现状）**：`record_model` 对应 `UsageStore::record(charge, at)`，是 async（经存储写者，`Batched` 落盘，内存立即生效且写失败不撤回）；
+**T03 的实现（T03-9，见 T03 §4.5 现状）**：`record_model` 对应 `UsageStore::record(charge, at)`，是 async（经存储写者，`Sync` 落盘（T03 §4.11，#363），内存立即生效且写失败不撤回）；
 `totals(&[LedgerKey])` 同名同义；`query` 的按小时桶（来源类型 × 服务商 × 模型 × 来源）由 `UsageStore::day(d).hours` 提供，折叠后仍保留在 `aggregates.json` 里。
 `TokenDetail` 与 `Outcome` 不进账本，写进 `model.request` 审计事件。A 模式下 T03 另有“先预留、后结算”的路径（`reserve_if` 与 `UsageTicket`），会话预算据此不少计。
 
