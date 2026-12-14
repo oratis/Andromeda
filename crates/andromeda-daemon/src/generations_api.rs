@@ -55,6 +55,7 @@ use serde_json::{Value, json};
 use crate::change_routes::ApplierSlot;
 use crate::changes::{
     APPLY_NOT_WIRED, Applier as _, ApplyFailure, COMPONENTS_NOT_READY, VERIFICATION_FAILED,
+    VERIFICATION_UNRECOVERED,
 };
 use crate::endpoints::error;
 use crate::listen::Caller;
@@ -265,12 +266,13 @@ pub async fn rollback(
     let (activated, unverified) = match done {
         Ok(activated) => (activated, None),
         // Current although not verified: done all the same, and said so,
-        // as an applied change is.
+        // as an applied change is. Only that code; any other failure is
+        // refused by its code even if it names a generation.
         Err(ApplyFailure {
             code,
             message,
             activated: Some(activated),
-        }) => (activated, Some((code, message))),
+        }) if code == VERIFICATION_UNRECOVERED => (activated, Some((code, message))),
         Err(failure) => return refused(&failure.code, failure.message),
     };
     let generation = activated.generation;

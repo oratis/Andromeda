@@ -85,6 +85,14 @@
       "ok": true
     }
   },
+  "rollback_unverified": {
+    "code": "verification_unrecovered",
+    "generation": 3,
+    "message": "<message>",
+    "previous": 2,
+    "to": 1,
+    "verify": null
+  },
   "show": {
     "entries": [
       {

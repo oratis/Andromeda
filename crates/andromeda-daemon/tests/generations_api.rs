@@ -657,6 +657,8 @@ async fn the_wire_shapes_are_golden() {
     let (_, pinned) = k.mark(2, "pin", "").await;
     let (_, unpinned) = k.mark(2, "unpin", "").await;
     let (_, marked) = k.mark(3, "mark-good", "").await;
+    k.booted.stop("test").await;
+    let unverified = left_unverified().await;
     golden(
         "generations_api.json",
         &normalized(json!({
@@ -664,12 +666,246 @@ async fn the_wire_shapes_are_golden() {
             "show": shown,
             "diff": diff,
             "rollback": rolled_back,
+            "rollback_unverified": unverified,
             "usage": usage,
             "pin": pinned,
             "unpin": unpinned,
             "mark_good": marked,
         })),
     );
+}
+
+/// A rollback whose `generation.activated` the audit log refuses (twice):
+/// the new generation is current but not verified, and the answer is 200
+/// with `code: verification_unrecovered` and the message (T08 §4.10), as an
+/// applied but unverified change. The message names the audit error, so
+/// it is checked here and shown as `<message>` in the golden.
+async fn left_unverified() -> Value {
+    let Some(mut k) = kernel().await else {
+        panic!("the fixture was there a moment ago")
+    };
+    k.serve_parts(true);
+    k.with_schedule().await;
+    k.booted
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let (status, mut answer) = k.roll_back(r#"{"to": 1}"#).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["code"], "verification_unrecovered", "{answer}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not be audited"),
+        "{answer}"
+    );
+    assert_eq!(answer["verify"], Value::Null, "not verified");
+    assert_eq!(k.generation(), 3, "current, and the kernel names it");
+    assert_eq!(
+        k.store().pointers().unwrap().current,
+        Some(GenerationId::new(3).unwrap())
+    );
+    answer["message"] = json!("<message>");
+    k.booted.stop("test").await;
+    answer
+}
+
+/// The kernel's slot answering every rollback with `code`, as T08-11 or
+/// settle would: the route's mapping of each code.
+struct Refuses(&'static str);
+
+impl andromeda_daemon::changes::Applier for Refuses {
+    fn apply<'a>(
+        &'a self,
+        _: &'a andromeda_daemon::changes::ApprovedChange,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> andromeda_runtime::sessions::PortFuture<
+        'a,
+        Result<andromeda_daemon::changes::Activated, andromeda_daemon::changes::ApplyFailure>,
+    > {
+        unreachable!("only rollbacks here")
+    }
+
+    fn roll_back(
+        &self,
+        to: GenerationId,
+        _: andromeda_core::Principal,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> andromeda_runtime::sessions::PortFuture<
+        '_,
+        Result<andromeda_daemon::changes::Activated, andromeda_daemon::changes::ApplyFailure>,
+    > {
+        let code = self.0;
+        Box::pin(async move {
+            Err(andromeda_daemon::changes::ApplyFailure {
+                code: code.into(),
+                message: format!("refused: {code}"),
+                // A generation named with a code other than
+                // `verification_unrecovered` is still a refusal.
+                activated: Some(andromeda_daemon::changes::Activated {
+                    generation: GenerationId::new(to.get() + 10).unwrap(),
+                    previous: to,
+                }),
+            })
+        })
+    }
+}
+
+/// T08 §4.10, through the router: each refusal by its code, with
+/// `details.reason` where the wire code is not the cause. 409 for
+/// `generation_conflict`, `drift_pending`, `recovery_pending` and
+/// `nothing_to_roll_back`; 404 `generation_unknown`; 422 for a package
+/// step that failed and for a verification that failed (`invalid_change`);
+/// 503 `apply_unavailable` when the parts are not up; anything else 500.
+/// A failure that names a generation is a refusal unless its code is
+/// `verification_unrecovered`.
+#[tokio::test]
+async fn a_refused_rollback_answers_by_its_code() {
+    let k = kernel!();
+    for (code, status, wire, reason) in [
+        ("generation_conflict", 409, "generation_conflict", None),
+        ("drift_pending", 409, "drift_pending", None),
+        ("recovery_pending", 409, "recovery_pending", None),
+        ("nothing_to_roll_back", 409, "nothing_to_roll_back", None),
+        ("generation_unknown", 404, "generation_unknown", None),
+        ("package_failed", 422, "package_failed", None),
+        (
+            "verification_failed",
+            422,
+            "invalid_change",
+            Some("verification_failed"),
+        ),
+        (
+            "components_not_ready",
+            503,
+            "apply_unavailable",
+            Some("components_not_ready"),
+        ),
+        ("not_wired", 503, "apply_unavailable", Some("not_wired")),
+        ("internal", 500, "internal_error", Some("internal")),
+    ] {
+        k.booted.applier.set(Arc::new(Refuses(code)));
+        let (got, body) = k.roll_back(r#"{"to": 1}"#).await;
+        assert_eq!(
+            (got, &body["error"], body["details"]["reason"].as_str()),
+            (status, &json!(wire), reason),
+            "{code}: {body}"
+        );
+    }
+    k.booted.stop("test").await;
+}
+
+/// The real refusals the route can meet before anything moves: the parts
+/// an activation reloads are not up yet (503 `apply_unavailable`,
+/// `components_not_ready`), and an activation journal is pending (409
+/// `recovery_pending`). Nothing changes either way.
+#[tokio::test]
+async fn a_rollback_waits_for_the_parts_and_for_recovery() {
+    let mut k = kernel!();
+    // Not served yet: no parts.
+    let (status, body) = k.roll_back(r#"{"to": 1}"#).await;
+    assert_eq!(
+        (status, &body["error"], &body["details"]["reason"]),
+        (
+            503,
+            &json!("apply_unavailable"),
+            &json!("components_not_ready")
+        ),
+        "{body}"
+    );
+    k.serve_parts(true);
+    k.with_schedule().await;
+    // An activation's journal left behind: step 8 recovers it first.
+    let journal = andromeda_harness::apply::Journal {
+        change: andromeda_core::ChangeId::new(),
+        from: GenerationId::new(2).unwrap(),
+        to: GenerationId::new(9).unwrap(),
+        phase: andromeda_harness::apply::Phase::Written,
+        paths: Vec::new(),
+        packages_planned: Vec::new(),
+        packages: None,
+    };
+    let dir = k
+        .booted
+        .paths
+        .changes_dir()
+        .join(journal.change.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(andromeda_harness::apply::JOURNAL),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+    let (status, body) = k.roll_back(r#"{"to": 1}"#).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (409, &json!("recovery_pending")),
+        "{body}"
+    );
+    assert_eq!(k.store().pointers().unwrap().current.unwrap().get(), 2);
+    k.booted.stop("test").await;
+}
+
+/// T08 §4.10: the host rolls back as the operator does (proposer and `by`
+/// are `host`), and a rollback still works during an emergency stop, for
+/// both (00 §4.3: the row is `Allow` when stopped).
+#[tokio::test]
+async fn the_host_rolls_back_and_a_stop_does_not_prevent_it() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    k.with_schedule().await;
+    let host = k.booted.router_on(ListenerKind::Host);
+    let host_rolls_back = || {
+        call(
+            &host,
+            k.operator(),
+            "POST",
+            "/v2/generations/rollback",
+            r#"{"to": 1}"#,
+        )
+    };
+    let (status, answer) = host_rolls_back().await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        (&answer["generation"], &answer["verify"]["ok"]),
+        (&json!(3), &json!(true))
+    );
+    let last = records(&k.f, "generation.activated").pop().unwrap();
+    assert_eq!(last["data"]["by"], "host");
+    assert_eq!(
+        k.store()
+            .meta(GenerationId::new(3).unwrap())
+            .unwrap()
+            .proposer,
+        "host"
+    );
+
+    // The stop is in effect even where nothing could be killed (no
+    // sandbox backend here: 503 `sandbox_unavailable`, `stopped: true`).
+    let (status, stopped) = call(&k.router, k.operator(), "POST", "/v2/stop-all", "").await;
+    assert!(
+        status == 200 || stopped["details"]["stopped"] == true,
+        "{status}: {stopped}"
+    );
+    let (_, health) = k.get("/v2/health").await;
+    assert_eq!(health["stopped"]["active"], true, "{health}");
+    // The operator, during the stop: back to 2's content.
+    let (status, answer) = k.roll_back(r#"{"to": 2}"#).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        (&answer["generation"], &answer["verify"]["ok"]),
+        (&json!(4), &json!(true))
+    );
+    // The host, during the stop: back to 1's again.
+    let (status, answer) = host_rolls_back().await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        (&answer["generation"], &answer["verify"]["ok"]),
+        (&json!(5), &json!(true))
+    );
+    assert!(journals(&k).is_empty(), "every one settled");
     k.booted.stop("test").await;
 }
 
