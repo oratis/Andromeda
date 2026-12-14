@@ -747,7 +747,6 @@ PENDING_SKIPS = {
     "sandbox": "T04-6:services-not-served",
     "services": "T04-6:services-not-served",
     "providers": "T05-13:providers-not-served",
-    "generation": "T04-3:health-generation-null",
     "approvals": "T04-3:health-approvals-null",
     "disk": "T04-3:health-disk-null",
     # Third-party MCP servers come from GET /v2/harness (T11-15 deferred,

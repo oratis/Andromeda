@@ -1,0 +1,15 @@
+{
+  "annotations": {
+    "readOnlyHint": false
+  },
+  "description": "[harness tool] a digest",
+  "inputSchema": {
+    "properties": {
+      "path": {
+        "type": "string"
+      }
+    },
+    "type": "object"
+  },
+  "name": "repo_digest"
+}

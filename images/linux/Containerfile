@@ -50,6 +50,7 @@ COPY crates ./crates
 COPY integrations/lisa ./integrations/lisa
 COPY tests/mock-upstream ./tests/mock-upstream
 COPY tests/tools ./tests/tools
+COPY tests/injection ./tests/injection
 # The base image carries exactly the toolchain rust-toolchain.toml names;
 # RUSTUP_TOOLCHAIN stops rustup from downloading the clippy and rustfmt
 # components that file also lists. andromeda-init (T04-7) is built as soon as

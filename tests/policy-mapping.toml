@@ -4,6 +4,7 @@
 #   LISA 侧：integrations/lisa/conformance/（T11-14）。
 #
 # 类别是 LISA 的十一个（src/warden/types.ts），Track C 按固定提交的 classify.ts 核对过每个工具的类别（T02 §4.13）。
+# 这里模拟的是 Warden 本身，不含 LISA Web 聊天那一层权限（T11 F8）：Web 聊天里还会多一道 LISA 自己的询问。
 #
 # [[category]]：每个类别恰好一条，与 andromeda_policy::warden_mapping() 逐项相等（同序）。
 #   actions    该类别的工具经 T11 的 gate 翻译后可能成为的动作种类（T11 §4.6）；有几项是 T11 的翻译而不是 Warden 的本意，见 T02 §4.13。
@@ -15,8 +16,11 @@
 #   tool、input LISA 侧的工具名与入参；context.cwd 是调用的工作目录（LISA 的 workspaceRoot、gate 的 --cwd）。
 #   actions    gate 把 tool + input 翻译成的 T01 动作，按 JSON 比较。TOML 没有 null：省略的可选字段就是 null。
 #   expect     andromeda：出厂规则按 context 签发的信封下 evaluate 的判定；risk 为其风险等级（省略 = null）；reasons 为其原因码集合。
-#              三者由 Rust 侧对真实的 evaluate 检查，不是转述；Andromeda 必须至少和 Warden 一样严。
-#              warden：Warden 在对应模式下的判定（按调研写的预期，由 T11-14 在 LISA 侧核对）。
+#              三者由 Rust 侧对真实的 evaluate 检查，不是转述；Andromeda 比 Warden 宽的用例只能是
+#              tests/mapping.rs 的 WARDEN_STRICTER 逐条列出、写明理由的那些（合成判定仍取较严的）。
+#              warden：Warden 在 Andromeda 种下的 rules.json（#388：categories 为空，没有放宽任何工具；task 来源的“预先批准”要有确认过的信封，用例里没有，所以询问）下的判定；
+#              Track C 按 LISA 016c44cf 的 classify 与 evaluate 核对（2026-12-13）。工作区内的 write/edit/apply_patch 算有沙箱
+#              （chat 未带污点即放行），删除、工作区外的写入、bash 以外的执行（含 task）询问；带污点的运行与 channel 类来源是底线。
 #              combined：两层合成——任一拒绝即拒绝，否则任一询问即询问，都放行才执行。
 #   pending    gate 还翻译不出 actions 时写明原因与负责方：actions 是设计给出的翻译（T11 §4.6），Andromeda 的判定按它检查；
 #              gate 的翻译测试要求这样的用例确实还翻译不出，补上之后去掉 pending。
@@ -215,7 +219,7 @@ tool = "write"
 input = { path = "/var/lib/andromeda/lisa/memory/MEMORY.md", content = "- prefers small PRs" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "write_file", path = "/var/lib/andromeda/lisa/memory/MEMORY.md" }]
-expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l1_sandboxed", reasons = ["grant_required"] }
+expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l1_sandboxed", reasons = ["grant_required"] }
 
 [[case]]
 id = "delete_workspace_file"
@@ -224,7 +228,7 @@ tool = "apply_patch"
 input = { patch = "*** Begin Patch\n*** Delete File: old.rs\n*** End Patch\n" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "delete_file", path = "/workspace/app/old.rs" }]
-expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }
+expect = { warden = "ask", andromeda = "allow", combined = "ask", risk = "l1_sandboxed", reasons = [] }
 
 # T11-15（`mcp wrap`）推迟到 v0.2.x（协调方，2026-12-13）：v0.2.0 里第三方 MCP 服务器作为 LISA 的子进程、以 LISA 的权限运行，
 # 所以 LISA 自己的工具新增服务器总要有人。写 MCP 配置的三条路——`mcp` 工具、文件工具写 `mcp.json`、补丁新增插件的 `.mcp.json`——
@@ -266,7 +270,7 @@ tool = "apply_patch"
 input = { patch = "*** Begin Patch\n*** Add File: new.rs\n+fn main() {}\n*** Delete File: old.rs\n*** End Patch\n" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "write_file", path = "/workspace/app/new.rs" }, { kind = "delete_file", path = "/workspace/app/old.rs" }]
-expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l1_sandboxed", reasons = [] }
+expect = { warden = "ask", andromeda = "allow", combined = "ask", risk = "l1_sandboxed", reasons = [] }
 
 [[case]]
 id = "exec_cargo_test_disposable_auto"
@@ -285,7 +289,7 @@ tool = "task"
 input = { prompt = "summarize the diff" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "reason" }]
-expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l0_reasoning", reasons = [] }
+expect = { warden = "ask", andromeda = "allow", combined = "ask", risk = "l0_reasoning", reasons = [] }
 
 # takoapi 是唯一的 network 内置工具（discover 除外，它是 read）。
 [[case]]
@@ -352,7 +356,7 @@ tool = "bash"
 input = { command = "cargo test" }
 context = { origin = "task", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "execute", program = "cargo", args = ["test"], cwd = "/workspace/app", env = { mode = "minimal" }, network = "allowlist", write_roots = [], limits = { wall_seconds = 65, output_bytes = 1048576 } }]
-expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l2_strong_isolation", reasons = [] }
+expect = { warden = "ask", andromeda = "allow", combined = "ask", risk = "l2_strong_isolation", reasons = [] }
 
 # 污点只让 network = full 的执行、对外调用等确认（§4.7 taint_floor）；白名单执行照常放行。
 [[case]]
@@ -362,7 +366,7 @@ tool = "bash"
 input = { command = "cargo test" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = true, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "execute", program = "cargo", args = ["test"], cwd = "/workspace/app", env = { mode = "minimal" }, network = "allowlist", write_roots = [], limits = { wall_seconds = 65, output_bytes = 1048576 } }]
-expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l2_strong_isolation", reasons = [] }
+expect = { warden = "ask", andromeda = "allow", combined = "ask", risk = "l2_strong_isolation", reasons = [] }
 
 [[case]]
 id = "send_in_a_tainted_session"
@@ -380,7 +384,7 @@ tool = "web_fetch"
 input = { url = "https://github.com:443/oratis/Andromeda" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = true, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "network_request", host = "github.com", port = 443 }]
-expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l3_external_side_effect", reasons = [] }
+expect = { warden = "ask", andromeda = "allow", combined = "ask", risk = "l3_external_side_effect", reasons = [] }
 
 [[case]]
 id = "web_fetch_on_the_allowlist_with_cooperative_egress"

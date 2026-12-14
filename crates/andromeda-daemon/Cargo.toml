@@ -79,10 +79,19 @@ zeroize = "1.9.0"
 # boot wires it, to TLS on a mock (tests/gateway.rs). Path crate and the
 # same tokio-rustls as the gateway: no package added.
 andromeda-mock-upstream = { version = "0.1.0", path = "../../tests/mock-upstream" }
+# The writer's fault hooks (`Writer::faults`) for the boot and posture
+# tests; off in the daemon itself (T03 §6, T03-12).
+andromeda-runtime = { workspace = true, features = ["fault-injection"] }
 chrono.workspace = true
 tempfile = "3.20.0"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tower = { version = "0.5.2", features = ["util"] }
+
+# T03-17: andromedad's whole resident memory with the v2 control plane
+# booted (measurement only), run by the M0 measurement workflow.
+[[bench]]
+name = "daemon_memory"
+harness = false
 
 [lints]
 workspace = true

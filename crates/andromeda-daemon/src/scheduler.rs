@@ -33,10 +33,19 @@
 //!   review). A run a stop ends is recorded `stopped`;
 //! - then, whatever happened, the token revoked and the session closed.
 //!   What a run holds is also noted in [`Scheduler`], so a run the
-//!   shutdown abandons after its limit is given back all the same.
+//!   shutdown abandons after its limit is given back all the same. Its
+//!   session is noted in `state.json` too, from when the run takes it to
+//!   the write that records how it ended, and stays noted while it could
+//!   not be closed: a run never outlives `andromedad`, so a session still
+//!   noted at a start (a shutdown whose limit ran out while it gave the run
+//!   back, a crash, a close that failed) is closed then; its token went with
+//!   step 10's revocation. Known window: a crash between the session's
+//!   creation and its note's write leaves it open, unnoted, until its
+//!   envelope expires.
 //!
 //! The last run of each schedule is kept in `kernel/scheduler/state.json`
-//! (written off the runtime's threads). Only the latest due time is kept:
+//! (written off the runtime's threads; one a start cannot read is moved
+//! aside for a person, not replaced). Only the latest due time is kept:
 //! that one never runs again, but a clock set back by more than an
 //! interval can run an earlier one again. Schedules are read at the start,
 //! and again after a generation is activated ([`Scheduler::reload`],
@@ -52,7 +61,9 @@ use andromeda_core::{Budget, NetworkNeed, Paths, Principal, SessionId, TaintKind
 use andromeda_executor::proto::{Signal, SpawnId, SpawnKind, SpawnRequest};
 use andromeda_harness::{ScheduleAction, ScheduleManifest};
 use andromeda_lisa::schedule::{self, Action};
-use andromeda_runtime::sessions::{CreateSession, SessionService, SessionView, TaintInput};
+use andromeda_runtime::sessions::{
+    CreateSession, SessionError, SessionService, SessionView, TaintInput,
+};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -239,6 +250,10 @@ pub enum Outcome {
     Failed,
     /// Its time passed while the scheduler could not wake.
     Missed,
+    /// How it ended never reached `state.json`: its session was found
+    /// closed (or gone) at a later start, or could not be closed then
+    /// (`detail` says which, with the session's own close message).
+    Unknown,
 }
 
 /// A schedule's last run, as `kernel/scheduler/state.json` keeps it.
@@ -281,6 +296,19 @@ impl LastRun {
 pub struct State {
     pub v: u32,
     pub schedules: BTreeMap<String, LastRun>,
+    /// The sessions runs hold now: each from when its run takes it to the
+    /// write that records how the run ended. One still here at a start was
+    /// not given back, and is then ([`Scheduler::start`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held: BTreeMap<SessionId, HeldSession>,
+}
+
+/// A session a run holds, as `state.json` notes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldSession {
+    pub schedule: String,
+    pub due: DateTime<Utc>,
+    pub at: DateTime<Utc>,
 }
 
 /// Where the state is kept.
@@ -289,21 +317,54 @@ pub fn state_path(paths: &Paths) -> PathBuf {
     paths.kernel_dir().join("scheduler").join("state.json")
 }
 
-/// The state as kept; none, or one that cannot be read, is an empty one
-/// (logged): it only says what ran last.
+/// The state as kept, or why it cannot be read; none is an empty one.
+fn read_state(path: &Path) -> Result<State, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The state as kept; none is an empty one, and so is one that cannot be
+/// read (logged). Read only: [`Scheduler::start`] moves an unreadable one
+/// aside first, so the runs and sessions it notes are kept for a person.
 #[must_use]
 pub fn load_state(path: &Path) -> State {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-            tracing::warn!(%error, path = %path.display(), "the scheduler's state is unreadable; starting afresh");
-            State::default()
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
-        Err(error) => {
-            tracing::warn!(%error, path = %path.display(), "the scheduler's state cannot be read; starting afresh");
-            State::default()
-        }
+    read_state(path).unwrap_or_else(|error| {
+        tracing::warn!(%error, path = %path.display(), "the scheduler's state cannot be read");
+        State::default()
+    })
+}
+
+/// The state for a start: as [`load_state`], but one that cannot be read
+/// is moved aside (`state.json.unreadable-<time>-<id>`) before anything
+/// replaces it, so what it notes (the last runs, the sessions runs held)
+/// is kept for a person (#438 review). The sessions it notes are not
+/// closed at this start.
+fn take_state(path: &Path) -> State {
+    let error = match read_state(path) {
+        Ok(state) => return state,
+        Err(error) => error,
+    };
+    let aside = path.with_file_name(format!(
+        "state.json.unreadable-{}-{}",
+        Utc::now().format("%Y%m%dT%H%M%SZ"),
+        &Uuid::new_v4().simple().to_string()[..8]
+    ));
+    match std::fs::rename(path, &aside) {
+        Ok(()) => tracing::error!(
+            %error, aside = %aside.display(),
+            "the scheduler's state cannot be read: moved aside for a person; the sessions it notes \
+             are not closed at this start, and the scheduler starts afresh"
+        ),
+        Err(moved) => tracing::error!(
+            %error, %moved, path = %path.display(),
+            "the scheduler's state cannot be read nor moved aside: the scheduler starts afresh, \
+             and its next write replaces it"
+        ),
     }
+    State::default()
 }
 
 /// Write the state: a 0600 file, replaced whole, in a 0700 directory.
@@ -371,9 +432,47 @@ type Kill = (tokio::time::Instant, Outcome, &'static str);
 
 /// What runs in progress hold: each one's session and, once issued, its
 /// token, until the run gives them back itself. The shutdown gives back
-/// what the runs it abandons still hold (#325 review).
+/// what the runs it abandons still hold (#325 review). With a journal
+/// (the scheduler's), each session is noted in `state.json` as well.
 #[derive(Debug, Default)]
-struct Held(Mutex<BTreeMap<SessionId, HeldRun>>);
+struct Held {
+    runs: Mutex<BTreeMap<SessionId, HeldRun>>,
+    journal: Option<Arc<Journal>>,
+}
+
+/// `state.json` as the scheduler has it, and its writes: one at a time,
+/// off the runtime's threads; each writes the state as it is when its turn
+/// comes, so a later write never carries less than an earlier one. The
+/// turn goes with the write ([`write_alone`]).
+#[derive(Debug)]
+struct Journal {
+    path: PathBuf,
+    state: Mutex<State>,
+    writes: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Journal {
+    /// `change` the state, then write it (synced, on a blocking thread,
+    /// never under the std lock: #325 review NOTE). In memory, then on
+    /// disk: `status()` can show a change a moment before `state.json` has
+    /// it. The order loses nothing the file would keep: the file is read
+    /// only at a start, and a crash before the write loses the change from
+    /// memory too, in either order. Memory first is what lets each write
+    /// carry every change made before its turn.
+    async fn update(&self, change: impl FnOnce(&mut State)) -> Result<(), String> {
+        change(&mut lock(&self.state));
+        let turn = Arc::clone(&self.writes).lock_owned().await;
+        let state = lock(&self.state).clone();
+        let path = self.path.clone();
+        match write_alone(turn, move || save_state(&path, &state)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(format!(
+                "the scheduler's state could not be written: {error}"
+            )),
+            Err(error) => Err(format!("the scheduler's state was not written: {error}")),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct HeldRun {
@@ -384,28 +483,74 @@ struct HeldRun {
 }
 
 impl Held {
-    fn session(&self, schedule: &str, last: &LastRun, session: SessionId) {
+    /// Note `session`, and with a journal write it into `state.json`
+    /// before the run goes on.
+    ///
+    /// # Errors
+    /// The journal could not be written.
+    async fn session(
+        &self,
+        schedule: &str,
+        last: &LastRun,
+        session: SessionId,
+    ) -> Result<(), String> {
         let run = HeldRun {
             schedule: schedule.to_owned(),
             due: last.due,
             at: last.at,
             token: None,
         };
-        lock(&self.0).insert(session, run);
+        lock(&self.runs).insert(session, run);
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
+        let noted = HeldSession {
+            schedule: schedule.to_owned(),
+            due: last.due,
+            at: last.at,
+        };
+        journal
+            .update(|state| {
+                state.held.insert(session, noted);
+            })
+            .await
     }
 
     fn token(&self, session: SessionId, token: Option<Uuid>) {
-        if let Some(run) = lock(&self.0).get_mut(&session) {
+        if let Some(run) = lock(&self.runs).get_mut(&session) {
             run.token = token;
         }
     }
 
+    /// The run gave `session` back itself. `state.json` forgets it with the
+    /// write that records the run (`Scheduler::record`).
     fn release(&self, session: SessionId) {
-        lock(&self.0).remove(&session);
+        lock(&self.runs).remove(&session);
     }
 
     fn take(&self) -> BTreeMap<SessionId, HeldRun> {
-        std::mem::take(&mut *lock(&self.0))
+        std::mem::take(&mut *lock(&self.runs))
+    }
+}
+
+/// What closing a run's session found (#438 review).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Closed {
+    /// This close closed it.
+    Now,
+    /// It was closed already (`CloseAck` without an audit record), with
+    /// its close message.
+    Already(Option<String>),
+    /// It is not there (`NotFound`): nothing is left to close.
+    Gone,
+    /// The close failed: it may still be open, so its note stays.
+    Failed(String),
+}
+
+impl Closed {
+    /// Its note in `state.json` may go: nothing is left open.
+    fn given_back(&self) -> bool {
+        !matches!(self, Self::Failed(_))
     }
 }
 
@@ -420,7 +565,30 @@ impl Runner {
         due: DateTime<Utc>,
         cancel: watch::Receiver<bool>,
     ) -> LastRun {
-        self.run_held(m, due, cancel, &Held::default()).await
+        self.run_held(m, due, cancel, &Held::default()).await.0
+    }
+
+    /// Close a run's `session` as the kernel, saying `message`.
+    async fn close_run(&self, session: SessionId, message: String) -> Closed {
+        let closed = self
+            .sessions
+            .close(Principal::Kernel, session, Some(message), self.clock.now())
+            .await;
+        match closed {
+            Ok(ack) if ack.audit_seq.is_some() => Closed::Now,
+            Ok(_) => {
+                let message = match self.sessions.get(Principal::Kernel, session, 0).await {
+                    Ok(SessionView::Full(view)) => view.closed.and_then(|c| c.message),
+                    _ => None,
+                };
+                Closed::Already(message)
+            }
+            Err(SessionError::NotFound(_)) => Closed::Gone,
+            Err(error) => {
+                tracing::warn!(%error, %session, "a scheduled run's session could not be closed: its note stays");
+                Closed::Failed(error.to_string())
+            }
+        }
     }
 
     /// Why a run due now must not start, if it must not: the shutdown, an
@@ -452,17 +620,18 @@ impl Runner {
     }
 
     /// [`Runner::run_once`], noting what the run holds in `held` until it
-    /// gives it back.
+    /// gives it back; with whether its session was given back (closed, or
+    /// already gone), so its note may go.
     async fn run_held(
         &self,
         m: &ScheduleManifest,
         due: DateTime<Utc>,
         cancel: watch::Receiver<bool>,
         held: &Held,
-    ) -> LastRun {
+    ) -> (LastRun, bool) {
         let last = LastRun::new(due, self.clock.now(), Outcome::Skipped);
         if let Some(why) = self.not_now(&cancel).await {
-            return last.because(Outcome::Skipped, why);
+            return (last.because(Outcome::Skipped, why), true);
         }
         let act = action(m);
         let created = self
@@ -480,31 +649,43 @@ impl Runner {
         let view = match created.map(|c| c.view) {
             Ok(SessionView::Full(view)) => view,
             Ok(SessionView::Corrupt { .. }) => {
-                return last.because(Outcome::Failed, "the new session is corrupt");
+                return (
+                    last.because(Outcome::Failed, "the new session is corrupt"),
+                    true,
+                );
             }
             Err(e) => {
-                return last.because(
-                    Outcome::Failed,
-                    format!("the session could not be created: {e}"),
-                );
+                let why = format!("the session could not be created: {e}");
+                return (last.because(Outcome::Failed, why), true);
             }
         };
         let session = view.id;
-        held.session(m.name.as_str(), &last, session);
-        let mut last = self
-            .in_session(m, &act, (session, held), &view.budget, last, cancel)
-            .await;
+        // A session `state.json` could not note would stay open after a
+        // crash until its envelope expires: the run does not go on.
+        let mut last = match held.session(m.name.as_str(), &last, session).await {
+            Ok(()) => {
+                self.in_session(m, &act, (session, held), &view.budget, last, cancel)
+                    .await
+            }
+            Err(e) => last.because(
+                Outcome::Failed,
+                format!("the run's session could not be noted: {e}"),
+            ),
+        };
         last.session = Some(session);
         let message = format!("scheduled run of {}: {:?}", m.name, last.outcome);
-        if let Err(error) = self
-            .sessions
-            .close(Principal::Kernel, session, Some(message), self.clock.now())
-            .await
-        {
-            tracing::warn!(%error, %session, "a scheduled run's session could not be closed");
+        let closed = self.close_run(session, message).await;
+        if let Closed::Failed(error) = &closed {
+            let detail = last
+                .detail
+                .take()
+                .map_or_else(String::new, |d| format!("{d}; "));
+            last.detail = Some(format!(
+                "{detail}its session could not be closed ({error}): the next start closes it"
+            ));
         }
         held.release(session);
-        last
+        (last, closed.given_back())
     }
 
     async fn in_session(
@@ -733,13 +914,8 @@ pub struct ScheduleStatus {
 pub struct Scheduler {
     runner: Runner,
     loaded: Mutex<Loaded>,
-    state_path: PathBuf,
-    state: Mutex<State>,
-    /// One write of the state file at a time, off the runtime's threads;
-    /// each writes the state as it is when its turn comes, so a later
-    /// write never carries less than an earlier one. The turn goes with
-    /// the write ([`write_alone`]).
-    writes: Arc<tokio::sync::Mutex<()>>,
+    /// `state.json`, shared with `held`.
+    journal: Arc<Journal>,
     next: Mutex<BTreeMap<String, DateTime<Utc>>>,
     running: Mutex<BTreeMap<String, usize>>,
     shutdown: watch::Sender<bool>,
@@ -754,26 +930,97 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Scheduler {
-    /// Start the enabled schedules of `loaded`.
+    /// Start the enabled schedules of `loaded`. Sessions `state.json`
+    /// still notes as held were not given back (a run never outlives
+    /// `andromedad`): they are closed first, as a task of their own
+    /// ([`Scheduler::reclaim`]).
     #[must_use]
     pub fn start(runner: Runner, loaded: Loaded) -> Arc<Self> {
-        let state_path = state_path(&runner.paths);
-        let state = load_state(&state_path);
+        let path = state_path(&runner.paths);
+        let state = take_state(&path);
+        let abandoned: Vec<(SessionId, HeldSession)> = state.held.clone().into_iter().collect();
+        let journal = Arc::new(Journal {
+            path,
+            state: Mutex::new(state),
+            writes: Arc::new(tokio::sync::Mutex::new(())),
+        });
         let scheduler = Arc::new(Self {
             runner,
             loaded: Mutex::new(Loaded::default()),
-            state_path,
-            state: Mutex::new(state),
-            writes: Arc::new(tokio::sync::Mutex::new(())),
+            journal: Arc::clone(&journal),
             next: Mutex::new(BTreeMap::new()),
             running: Mutex::new(BTreeMap::new()),
             shutdown: watch::channel(false).0,
             loops: Mutex::new(tokio::task::JoinSet::new()),
             runs: Mutex::new(tokio::task::JoinSet::new()),
-            held: Held::default(),
+            held: Held {
+                runs: Mutex::new(BTreeMap::new()),
+                journal: Some(journal),
+            },
         });
+        if !abandoned.is_empty() {
+            let me = Arc::clone(&scheduler);
+            lock(&scheduler.runs).spawn(async move { me.reclaim(abandoned).await });
+        }
         scheduler.install(loaded);
         scheduler
+    }
+
+    /// The runs the last `andromedad` left noted as holding a session: a
+    /// shutdown whose limit ran out while it gave them back, a crash, or a
+    /// close that failed. None can still run (its process went with the
+    /// helper's connection, its token with step 10's revocation), so each
+    /// session is closed now rather than left open until its envelope
+    /// expires, and the run recorded as what is known (#438 review): one
+    /// this start closed was abandoned (`killed`); one found closed or gone
+    /// had ended before, its record lost (`unknown`, with the session's own
+    /// close message); one that still cannot be closed stays noted for the
+    /// next start (`unknown`).
+    async fn reclaim(&self, abandoned: Vec<(SessionId, HeldSession)>) {
+        tracing::warn!(
+            runs = abandoned.len(),
+            "scheduled runs the last andromedad did not give back: closing their sessions"
+        );
+        for (session, run) in abandoned {
+            let message = format!(
+                "scheduled run of {}: abandoned when andromedad last stopped",
+                run.schedule
+            );
+            let closed = self.runner.close_run(session, message).await;
+            let (outcome, detail) = match &closed {
+                Closed::Now => (
+                    Outcome::Killed,
+                    "abandoned when andromedad last stopped: its session was closed at this start"
+                        .to_owned(),
+                ),
+                Closed::Already(said) => (
+                    Outcome::Unknown,
+                    format!(
+                        "its session was closed before andromedad last stopped, but how the run \
+                         ended never reached state.json: recorded at this start{}",
+                        said.as_ref()
+                            .map_or_else(String::new, |m| format!(" (the session says: {m})"))
+                    ),
+                ),
+                Closed::Gone => (
+                    Outcome::Unknown,
+                    "its session is gone, and how the run ended never reached state.json: \
+                     recorded at this start"
+                        .to_owned(),
+                ),
+                Closed::Failed(error) => (
+                    Outcome::Unknown,
+                    format!(
+                        "its session could not be closed at this start ({error}): it stays noted, \
+                         and the next start tries again"
+                    ),
+                ),
+            };
+            let mut last = LastRun::new(run.due, run.at, outcome).because(outcome, detail);
+            last.session = Some(session);
+            self.record_with(&run.schedule, last, closed.given_back())
+                .await;
+        }
     }
 
     /// The waiting tasks of `loaded`'s enabled schedules, which is what
@@ -831,7 +1078,7 @@ impl Scheduler {
     #[must_use]
     pub fn status(&self) -> Vec<ScheduleStatus> {
         let loaded = lock(&self.loaded);
-        let state = lock(&self.state);
+        let state = lock(&self.journal.state);
         let next = lock(&self.next);
         let running = lock(&self.running);
         loaded
@@ -886,8 +1133,8 @@ impl Scheduler {
         };
         if tokio::time::timeout_at(deadline, given_back).await.is_err() {
             tracing::error!(
-                "abandoned scheduled runs could not all be given back in time; their tokens are \
-                 revoked at the next start"
+                "abandoned scheduled runs could not all be given back in time: the next start \
+                 closes the sessions state.json still notes, and step 10 revokes their tokens"
             );
         }
     }
@@ -910,29 +1157,30 @@ impl Scheduler {
         }
         for (session, run) in left {
             let message = format!("scheduled run of {}: abandoned at shutdown", run.schedule);
-            if let Err(error) = self
-                .runner
-                .sessions
-                .close(
-                    Principal::Kernel,
-                    session,
-                    Some(message),
-                    self.runner.clock.now(),
-                )
-                .await
-            {
-                tracing::warn!(%error, %session, "an abandoned run's session could not be closed");
-            }
-            let mut last = LastRun::new(run.due, run.at, Outcome::Killed).because(
-                Outcome::Killed,
-                "abandoned at shutdown: it had not ended in time",
-            );
+            let closed = self.runner.close_run(session, message).await;
+            let detail = match &closed {
+                Closed::Failed(error) => format!(
+                    "abandoned at shutdown: it had not ended in time; its session could not be \
+                     closed ({error}): the next start closes it"
+                ),
+                _ => "abandoned at shutdown: it had not ended in time".to_owned(),
+            };
+            let mut last =
+                LastRun::new(run.due, run.at, Outcome::Killed).because(Outcome::Killed, detail);
             last.session = Some(session);
-            self.record(&run.schedule, last).await;
+            self.record_with(&run.schedule, last, closed.given_back())
+                .await;
         }
     }
 
+    /// Record a run that holds no session now.
     async fn record(&self, name: &str, last: LastRun) {
+        self.record_with(name, last, true).await;
+    }
+
+    /// Record a run; its session's note goes with the same write when it
+    /// was `given_back`, and stays (for the next start) when it was not.
+    async fn record_with(&self, name: &str, last: LastRun, given_back: bool) {
         match last.outcome {
             Outcome::Ran => {
                 tracing::info!(schedule = name, code = ?last.exit_code, "scheduled run ended");
@@ -941,16 +1189,17 @@ impl Scheduler {
                 tracing::warn!(schedule = name, outcome = ?last.outcome, detail = ?last.detail, "scheduled run");
             }
         }
-        lock(&self.state).schedules.insert(name.to_owned(), last);
-        // The file is written and synced on a blocking thread, never under
-        // the std lock (#325 review NOTE).
-        let turn = Arc::clone(&self.writes).lock_owned().await;
-        let state = lock(&self.state).clone();
-        let path = self.state_path.clone();
-        match write_alone(turn, move || save_state(&path, &state)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "the scheduler's state could not be written"),
-            Err(error) => tracing::warn!(%error, "the scheduler's state was not written"),
+        let written = self
+            .journal
+            .update(|state| {
+                if let Some(session) = last.session.filter(|_| given_back) {
+                    state.held.remove(&session);
+                }
+                state.schedules.insert(name.to_owned(), last);
+            })
+            .await;
+        if let Err(error) = written {
+            tracing::warn!(%error, "a scheduled run's record");
         }
     }
 
@@ -1006,7 +1255,7 @@ impl Scheduler {
             }
             // Only the latest due time is kept: this one has run (a clock
             // that went back, or a restart, within one interval).
-            let ran = lock(&self.state)
+            let ran = lock(&self.journal.state)
                 .schedules
                 .get(&name)
                 .is_some_and(|last| last.due == due);
@@ -1040,13 +1289,14 @@ impl Scheduler {
                 }
             }
             runs.spawn(async move {
-                let last = me.runner.run_held(&manifest, due, cancel, &me.held).await;
-                // Ended, token revoked and session closed: no longer
-                // running, before the state file is written.
+                let (last, given_back) = me.runner.run_held(&manifest, due, cancel, &me.held).await;
+                // Ended, token revoked and session closed (or noted for the
+                // next start): no longer running, before the state file is
+                // written.
                 if let Some(n) = lock(&me.running).get_mut(&key) {
                     *n = n.saturating_sub(1);
                 }
-                me.record(&key, last).await;
+                me.record_with(&key, last, given_back).await;
             });
         }
     }

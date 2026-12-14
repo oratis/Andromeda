@@ -1,0 +1,42 @@
+ENV date=2026-12-13T09:49:02Z commit=01a820bfd7e847414c061fc621236e9d373fee15 kernel=Linux 7.0.0-1020-azure arch=x86_64
+ENV nproc=4 cpu=AMD EPYC 7763 64-Core Processor
+ENV volume=/dev/sda1 ext4   rw,relatime,discard,journal_async_commit,nobarrier,errors=remount-ro,commit=30,data=writeback
+ENV limits cpus=2 memory_bytes=6442450944 swap_bytes=0
+ENV libc=ldd (Ubuntu GLIBC 2.39-0ubuntu8.12) 2.39
+RUN memory-fdd73f81810c175b 
+LIMITS cpu.max=200000 100000 memory.max=6442450944 memory.swap.max=0
+BENCH {"allocator":"default","calls":8320,"grants_per_envelope":256,"name":"memory_stages","sessions":64,"stages":[{"pss_bytes":2306048,"pss_growth_bytes":null,"rss_bytes":4255744,"rss_growth_bytes":null,"stage":"baseline"},{"pss_bytes":3465216,"pss_growth_bytes":1159168,"rss_bytes":5414912,"rss_growth_bytes":1159168,"stage":"rules"},{"pss_bytes":4222976,"pss_growth_bytes":757760,"rss_bytes":6172672,"rss_growth_bytes":757760,"stage":"writer_and_logs"},{"pss_bytes":4386816,"pss_growth_bytes":163840,"rss_bytes":6336512,"rss_growth_bytes":163840,"stage":"service"},{"pss_bytes":19814400,"pss_growth_bytes":15427584,"rss_bytes":21938176,"rss_growth_bytes":15601664,"stage":"sessions"},{"pss_bytes":26986496,"pss_growth_bytes":7172096,"rss_bytes":29110272,"rss_growth_bytes":7172096,"stage":"calls"},{"pss_bytes":100509696,"pss_growth_bytes":73523200,"rss_bytes":102633472,"rss_growth_bytes":73523200,"stage":"window_full"},{"pss_bytes":100515840,"pss_growth_bytes":6144,"rss_bytes":102764544,"rss_growth_bytes":131072,"stage":"stopped"}],"window_cap":1024}
+BENCH {"btreeset_call_id_resident_bytes_per_id":11.55072,"btreeset_call_ids":100000,"envelope_json_bytes_per_session":138408.0,"grants_per_session":256.0,"name":"memory_estimates","rules_json_bytes":7879,"sessions":64,"size_of":{"CallEntry":712,"CallId":16,"Envelope":344,"Grant":320,"SessionState":824},"window_entries_per_session":1024.0,"window_json_bytes_per_session":541875.796875}
+RUN evaluate-94e7b6f4d4bf6978 
+LIMITS cpu.max=200000 100000 memory.max=6442450944 memory.swap.max=0
+evaluate_16_actions_256_grants: p50 922.282µs, p99 1.010106ms (5000 calls)
+evaluate_16_actions_256_grants
+                        time:   [941.46 µs 944.97 µs 949.07 µs]
+Found 5 outliers among 100 measurements (5.00%)
+  4 (4.00%) high mild
+  1 (1.00%) high severe
+
+evaluate_model_call: p50 8.155µs, p99 12.694µs (50000 calls)
+evaluate_model_call     time:   [8.3773 µs 8.3894 µs 8.4045 µs]
+Found 8 outliers among 100 measurements (8.00%)
+  5 (5.00%) high mild
+  3 (3.00%) high severe
+
+RUN runtime-ad5e753ee4ae222a 
+LIMITS cpu.max=200000 100000 memory.max=6442450944 memory.swap.max=0
+BENCH {"bytes_per_write":4096,"distribution":{"max_us":1997.5069999999998,"n":2000,"p50_us":253.38200000000003,"p90_us":320.867,"p999_us":1644.01,"p99_us":603.303},"name":"fdatasync"}
+BENCH {"distribution":{"max_us":10221.281,"n":6400,"p50_us":229.73700000000002,"p90_us":261.497,"p999_us":8982.839,"p99_us":3214.193},"grants_per_envelope":256,"name":"authorize_batched","sessions":64}
+BENCH {"distribution":{"max_us":2474.585,"n":1920,"p50_us":550.217,"p90_us":764.938,"p999_us":2324.478,"p99_us":1076.736},"grants_per_envelope":256,"name":"authorize_sync","sessions":64}
+BENCH {"after_bytes":29401088,"before_bytes":4476928,"delta_bytes":24924160,"grants_per_envelope":256,"name":"resident_memory","peak_bytes":29401088,"sessions":64}
+BENCH {"audit_records":8384,"distribution":{"max_us":481820.941,"n":3,"p50_us":481537.66199999995,"p90_us":481820.941,"p999_us":481820.941,"p99_us":481820.941},"name":"startup_recovery","session_log_bytes":29668217,"sessions":64}
+BENCH {"best_seconds":0.054055299,"bytes":4274328,"mb_per_second":79.07324682451575,"name":"chain_verify_sessions","records":8384}
+BENCH {"name":"writer_throughput_batched","records":32000,"records_per_second":21090.74730474519,"seconds":1.517253018,"submitters":16}
+BENCH {"name":"writer_throughput_sync","records":8000,"records_per_second":4317.948052447742,"seconds":1.852731877,"submitters":16}
+BENCH {"best_seconds":0.159682994,"bytes":10708854,"mb_per_second":67.06320899769703,"name":"chain_verify","records":40000}
+RUN daemon_memory-ef7bed40fcf97454 
+LIMITS cpu.max=200000 100000 memory.max=6442450944 memory.swap.max=0
+BENCH {"budget_pss_bytes":52428800,"calls":8320,"effects":{"\"deny\"":8320},"grants_per_envelope":20,"name":"daemon_memory","sessions":64,"stages":[{"pss_bytes":3159040,"rss_bytes":4972544,"stage":"baseline"},{"pss_bytes":12494848,"rss_bytes":14749696,"stage":"booted"},{"pss_bytes":14620672,"rss_bytes":16875520,"stage":"sessions"},{"pss_bytes":27097088,"rss_bytes":29351936,"stage":"calls"}]}
+RUN memory-fdd73f81810c175b GLIBC_TUNABLES=glibc.malloc.trim_threshold=0:glibc.malloc.arena_max=1
+LIMITS cpu.max=200000 100000 memory.max=6442450944 memory.swap.max=0
+BENCH {"allocator":"glibc.malloc.trim_threshold=0:glibc.malloc.arena_max=1","calls":8320,"grants_per_envelope":256,"name":"memory_stages","sessions":64,"stages":[{"pss_bytes":2457600,"pss_growth_bytes":null,"rss_bytes":4403200,"rss_growth_bytes":null,"stage":"baseline"},{"pss_bytes":3620864,"pss_growth_bytes":1163264,"rss_bytes":5570560,"rss_growth_bytes":1167360,"stage":"rules"},{"pss_bytes":4222976,"pss_growth_bytes":602112,"rss_bytes":6172672,"rss_growth_bytes":602112,"stage":"writer_and_logs"},{"pss_bytes":4325376,"pss_growth_bytes":102400,"rss_bytes":6275072,"rss_growth_bytes":102400,"stage":"service"},{"pss_bytes":16247808,"pss_growth_bytes":11922432,"rss_bytes":18370560,"rss_growth_bytes":12095488,"stage":"sessions"},{"pss_bytes":27819008,"pss_growth_bytes":11571200,"rss_bytes":29941760,"rss_growth_bytes":11571200,"stage":"calls"},{"pss_bytes":126823424,"pss_growth_bytes":99004416,"rss_bytes":128946176,"rss_growth_bytes":99004416,"stage":"window_full"},{"pss_bytes":126830592,"pss_growth_bytes":7168,"rss_bytes":129077248,"rss_growth_bytes":131072,"stage":"stopped"}],"window_cap":1024}
+BENCH {"btreeset_call_id_resident_bytes_per_id":0.08192,"btreeset_call_ids":100000,"envelope_json_bytes_per_session":138408.0,"grants_per_session":256.0,"name":"memory_estimates","rules_json_bytes":7879,"sessions":64,"size_of":{"CallEntry":712,"CallId":16,"Envelope":344,"Grant":320,"SessionState":824},"window_entries_per_session":1024.0,"window_json_bytes_per_session":541875.984375}

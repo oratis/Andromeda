@@ -1,0 +1,24 @@
+ Andromeda console · operator alice · generation 17 · disposable/full/enforced · ● running   15:21:4
+ [1 Pending 2]  2 Tasks  3 Audit  4 Budget  5 Generations  6 Services  7 Stop   ? help  q quit
+Approval 0b6f2c1e-8d0a-4c57-9d1b-0f4f6a3c2e11 · state pending · 09:00 left
+kind call · risk L3 · session 7979a783
+Tool: bash
+Actions the kernel resolved:
+  1  execute   /usr/bin/git push origin-0
+               cwd null · network ?
+               env ?
+  2  execute   /usr/bin/git push origin-1
+               cwd null · network ?
+               env ?
+  3  execute   /usr/bin/git push origin-2
+               cwd null · network ?
+               env ?
+  4  execute   /usr/bin/git push origin-3
+               cwd null · network ?
+               env ?
+  5  execute   /usr/bin/git push origin-4
+               cwd null · network ?
+               env ?
+── lines 1–19 of 128 · PgDn for more ──
+
+ (page through all of it before approving)   d deny   x raw JSON   Esc back
