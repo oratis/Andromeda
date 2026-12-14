@@ -1172,13 +1172,20 @@ fn approvals(message: &ApprovalsMsg) -> String {
         ApprovalsMsg::NotThisDigest => {
             "The digest given is not this approval's; nothing was sent.".to_owned()
         }
-        ApprovalsMsg::DigestDiffers => "The approval's digest does not match its actions as \
-                                        this CLI computes them; nothing was sent. Report this."
+        ApprovalsMsg::DigestDiffers => "The approval's digest does not match what it binds as \
+                                        this CLI computes it; nothing was sent. Report this."
             .to_owned(),
-        ApprovalsMsg::CannotVerify => "This CLI cannot check a change's digest yet, so it does \
-                                       not approve changes; approve it in the console. Denying \
-                                       works here."
-            .to_owned(),
+        ApprovalsMsg::CannotVerify { kind } => format!(
+            "This CLI cannot check a digest of kind {kind}, so it does not approve this item. \
+             Denying works here."
+        ),
+        ApprovalsMsg::ChangeDiffers { what } => format!(
+            "andromedad's record of the change does not agree with the approval ({what}); nothing \
+             was sent. Report this."
+        ),
+        ApprovalsMsg::ChangeNotAwaiting { state } => {
+            format!("The change is no longer awaiting approval (it is {state}); nothing was sent.")
+        }
         ApprovalsMsg::Approved { scope, seq } => format!("Approved ({scope}).{}", seq_text(*seq)),
         ApprovalsMsg::Denied { seq } => format!("Denied.{}", seq_text(*seq)),
         ApprovalsMsg::Replaced => "The approval changed after it was shown (andromedad has \
@@ -1385,6 +1392,21 @@ fn doctor(message: &DoctorMsg) -> String {
             crate::client::API_VERSION
         ),
         DoctorMsg::NotServed => "this andromedad does not report it yet".to_owned(),
+        DoctorMsg::ProbeUnreachable { detail } => format!(
+            "andromedad does not answer ({detail}). The environment report is collected by \
+             andromedad, with its privileged helper's sandbox facts and the deployment's posture; \
+             `andromeda doctor` shows what can be checked without it."
+        ),
+        DoctorMsg::ProbeNotServed => "this andromedad does not serve GET /v2/posture yet, so it \
+                                      has no environment report to show"
+            .to_owned(),
+        DoctorMsg::ProbeHidden { principal } => format!(
+            "only the operator and the host see the environment report (its mount roots can name \
+             host users); you are the {principal} principal"
+        ),
+        DoctorMsg::ProbeNotCollected => "andromedad has no environment report yet: its posture \
+                                         stays pending until startup step 7 collects one"
+            .to_owned(),
         DoctorMsg::NotVisible { principal } => {
             format!("not shown to the {principal} principal")
         }
@@ -1435,9 +1457,14 @@ fn doctor(message: &DoctorMsg) -> String {
             other => format!("outbound network {other}: nothing controls outbound traffic"),
         },
         DoctorMsg::LimitsDelegated => "cgroup limits delegated".to_owned(),
-        DoctorMsg::LimitsNotDelegated => {
-            "cgroups not delegated: limits fall back to rlimits".to_owned()
-        }
+        DoctorMsg::LimitsNotDelegated => "cgroups not delegated: per-execution cgroup limits \
+                                          and approval-origin check 2 are unavailable (limits \
+                                          fall back to rlimits). The default Docker container \
+                                          cannot delegate them; use the VM unit \
+                                          (Delegate=yes), or set [spawner] cgroup_base to a \
+                                          root-owned subtree with the cpu, memory and pids \
+                                          controllers"
+            .to_owned(),
         DoctorMsg::Resources {
             cpu_millis,
             memory_bytes,
@@ -2549,6 +2576,9 @@ fn console_act(message: &ConsoleMsg) -> String {
         }
         ConsoleMsg::ChangeEffects { text } => format!("Effects: {text}"),
         ConsoleMsg::ChangeWarning { text } => format!("Warning: {text}"),
+        ConsoleMsg::DiffsByDaemon => "The files below are as andromedad draws them; the digest \
+                                      binds each file's content by its sha256."
+            .to_owned(),
         ConsoleMsg::PasteCancelled => " A paste cancels the prompt: type the code".to_owned(),
         ConsoleMsg::MesgFailed { error } => {
             format!(" Other users can still write to this terminal (mesg n failed: {error})")

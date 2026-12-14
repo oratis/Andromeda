@@ -713,7 +713,19 @@ pub(crate) enum ApprovalsMsg {
     },
     NotThisDigest,
     DigestDiffers,
-    CannotVerify,
+    /// An item whose digest kind this CLI cannot check: never approved.
+    CannotVerify {
+        kind: String,
+    },
+    /// andromedad's record of a change, or its preview, does not agree
+    /// with the item (release item 35): `what` names which part.
+    ChangeDiffers {
+        what: String,
+    },
+    /// The change the item is for is no longer awaiting approval.
+    ChangeNotAwaiting {
+        state: String,
+    },
     Approved {
         scope: String,
         seq: Option<u64>,
@@ -921,6 +933,9 @@ pub(crate) enum ConsoleMsg {
     ChangeWarning {
         text: String,
     },
+    /// Before a change's files: the diffs are andromedad's; the digest
+    /// binds each file's content.
+    DiffsByDaemon,
     PasteCancelled,
     NoCode,
     MesgFailed {
@@ -1787,6 +1802,14 @@ pub(crate) enum DoctorMsg {
         exit_code: Option<i64>,
         output: String,
     },
+    ProbeUnreachable {
+        detail: String,
+    },
+    ProbeNotServed,
+    ProbeHidden {
+        principal: String,
+    },
+    ProbeNotCollected,
 }
 
 /// `41.2 GiB`, `512.0 MiB`: one decimal, binary units.
@@ -1923,7 +1946,9 @@ mod tests {
                 ApprovalsMsg::NotPending { .. } => "Approvals::NotPending",
                 ApprovalsMsg::NotThisDigest => "Approvals::NotThisDigest",
                 ApprovalsMsg::DigestDiffers => "Approvals::DigestDiffers",
-                ApprovalsMsg::CannotVerify => "Approvals::CannotVerify",
+                ApprovalsMsg::CannotVerify { .. } => "Approvals::CannotVerify",
+                ApprovalsMsg::ChangeDiffers { .. } => "Approvals::ChangeDiffers",
+                ApprovalsMsg::ChangeNotAwaiting { .. } => "Approvals::ChangeNotAwaiting",
                 ApprovalsMsg::Approved { .. } => "Approvals::Approved",
                 ApprovalsMsg::Denied { .. } => "Approvals::Denied",
                 ApprovalsMsg::Replaced => "Approvals::Replaced",
@@ -1976,6 +2001,7 @@ mod tests {
             ConsoleMsg::ChangeClassification { .. } => "Console::ChangeClassification",
             ConsoleMsg::ChangeEffects { .. } => "Console::ChangeEffects",
             ConsoleMsg::ChangeWarning { .. } => "Console::ChangeWarning",
+            ConsoleMsg::DiffsByDaemon => "Console::DiffsByDaemon",
             ConsoleMsg::PasteCancelled => "Console::PasteCancelled",
             ConsoleMsg::NoCode => "Console::NoCode",
             ConsoleMsg::MesgFailed { .. } => "Console::MesgFailed",
@@ -2289,6 +2315,8 @@ mod tests {
         "Approvals::Binds",
         "Approvals::Cancelled",
         "Approvals::CannotVerify",
+        "Approvals::ChangeDiffers",
+        "Approvals::ChangeNotAwaiting",
         "Approvals::CodePrompt",
         "Approvals::ConfirmsForSession",
         "Approvals::ConfirmsForSessionKey",
@@ -2355,6 +2383,7 @@ mod tests {
         "Console::DetailKeys",
         "Console::DetailMore",
         "Console::DiffNone",
+        "Console::DiffsByDaemon",
         "Console::DumbTerminal",
         "Console::FileBinary",
         "Console::FileHeader",
@@ -2920,7 +2949,15 @@ mod tests {
                 },
                 ApprovalsMsg::NotThisDigest,
                 ApprovalsMsg::DigestDiffers,
-                ApprovalsMsg::CannotVerify,
+                ApprovalsMsg::CannotVerify {
+                    kind: "some_future_kind".into(),
+                },
+                ApprovalsMsg::ChangeDiffers {
+                    what: "preview.files: andromeda:tools/repo_digest/tool.toml".into(),
+                },
+                ApprovalsMsg::ChangeNotAwaiting {
+                    state: "withdrawn".into(),
+                },
                 ApprovalsMsg::Approved {
                     scope: "once".into(),
                     seq: Some(48231),
@@ -3117,6 +3154,7 @@ mod tests {
                 ConsoleMsg::ChangeWarning {
                     text: r#"{"code":"secret_missing","severity":"warning"}"#.into(),
                 },
+                ConsoleMsg::DiffsByDaemon,
                 ConsoleMsg::PasteCancelled,
                 ConsoleMsg::NoCode,
                 ConsoleMsg::MesgFailed {
@@ -3750,6 +3788,10 @@ mod tests {
     /// The doctor variant's name, for the coverage test.
     fn doctor_variant(message: &DoctorMsg) -> &'static str {
         match message {
+            DoctorMsg::ProbeUnreachable { .. } => "ProbeUnreachable",
+            DoctorMsg::ProbeNotServed => "ProbeNotServed",
+            DoctorMsg::ProbeHidden { .. } => "ProbeHidden",
+            DoctorMsg::ProbeNotCollected => "ProbeNotCollected",
             DoctorMsg::PostureLine { .. } => "PostureLine",
             DoctorMsg::PostureBasis { .. } => "PostureBasis",
             DoctorMsg::PostureSandbox { .. } => "PostureSandbox",
@@ -3893,6 +3935,10 @@ mod tests {
         "PosturePersonal",
         "PostureSandbox",
         "PostureUnknown",
+        "ProbeHidden",
+        "ProbeNotCollected",
+        "ProbeNotServed",
+        "ProbeUnreachable",
         "ProcHidden",
         "ProcReadable",
         "ProvidersFailed",
@@ -3921,6 +3967,14 @@ mod tests {
     fn doctor_samples() -> Vec<DoctorMsg> {
         let names = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect();
         vec![
+            DoctorMsg::ProbeUnreachable {
+                detail: "cannot connect to /srv/andromeda/andromedad.sock".to_owned(),
+            },
+            DoctorMsg::ProbeNotServed,
+            DoctorMsg::ProbeHidden {
+                principal: "agent".to_owned(),
+            },
+            DoctorMsg::ProbeNotCollected,
             DoctorMsg::Header {
                 cli: "9.9.9".into(),
                 daemon: Some("9.9.9".into()),

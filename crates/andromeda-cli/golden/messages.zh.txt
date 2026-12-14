@@ -267,8 +267,10 @@
 [Approvals::AskStats] 本会话最近 60 分钟内被询问 3 次，拒绝 1 次。
 [Approvals::NotPending] 该事项已不是待确认状态（现在是 expired）；没有发出任何决定。
 [Approvals::NotThisDigest] 给出的摘要不是该事项的；没有发出任何决定。
-[Approvals::DigestDiffers] 该事项的摘要与本 CLI 按其动作算出的不符；没有发出任何决定。请报告此问题。
-[Approvals::CannotVerify] 本 CLI 还不能核对变更的摘要，所以不批准变更；请在 console 里批准。拒绝可以在这里做。
+[Approvals::DigestDiffers] 该事项的摘要与本 CLI 按它绑定的内容算出的不符；没有发出任何决定。请报告此问题。
+[Approvals::CannotVerify] 本 CLI 不能核对 some_future_kind 类的摘要，所以不批准这个事项。拒绝可以在这里做。
+[Approvals::ChangeDiffers] andromedad 对这个变更的记录与该事项不符（preview.files: andromeda:tools/repo_digest/tool.toml）；没有发出任何决定。请报告此问题。
+[Approvals::ChangeNotAwaiting] 这个变更已不在等待批准（现在是 withdrawn）；没有发出任何决定。
 [Approvals::Approved] 已批准（once）。审计序号 48231。
 [Approvals::Approved] 已批准（session）。
 [Approvals::Denied] 已拒绝。审计序号 48232。
@@ -315,6 +317,10 @@
 [Exec::Ended] 执行器与沙箱助手失去连接，命令的结果未知
 [Exec::Ended] 命令已结束：rebooted（SIGTERM）
 [Exec::Ended] 命令被信号终止
+[Doctor::ProbeUnreachable] andromedad 不应答（cannot connect to /srv/andromeda/andromedad.sock）。环境报告由 andromedad 采集，带着特权助手的沙箱事实与部署姿态；不经它能查的内容请用 `andromeda doctor`。
+[Doctor::ProbeNotServed] 这个 andromedad 还不提供 GET /v2/posture，没有环境报告可显示
+[Doctor::ProbeHidden] 环境报告只给 operator 与 host 看（挂载的根路径里可能有宿主的用户名）；你是 agent 主体
+[Doctor::ProbeNotCollected] andromedad 还没有环境报告：启动第 7 步采集之前，姿态一直是待定
 [Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · 状态卷 schema 1 · profile cli
 [Doctor::Header] Andromeda 9.9.9 · andromedad（未报告版本） · API v2
 [Doctor::HeaderOffline] Andromeda 9.9.9 · 连不上 andromedad
@@ -362,7 +368,7 @@
 [Doctor::Egress] 出网控制 cooperative：允许清单不由内核强制
 [Doctor::Egress] 出网控制 none：出站流量不受控制
 [Doctor::LimitsDelegated] cgroup 限额已委派
-[Doctor::LimitsNotDelegated] cgroup 未委派：限额退回 rlimit
+[Doctor::LimitsNotDelegated] cgroup 未委派：每次执行的 cgroup 限额与批准来源检查第 2 条都不可用（限额退回 rlimit）。默认的 Docker 容器无法委派；请改用 VM 单元（Delegate=yes），或把 [spawner] cgroup_base 设为一个属 root、cpu、memory 与 pids 控制器可用的子树
 [Doctor::Resources] CPU 2000m · 内存 6.0 GiB（建议 2000m 与 5.5 GiB）
 [Doctor::Resources] CPU 未知 · 内存未知（建议 2000m 与 5.5 GiB）
 [Doctor::PersonalDataHidden] 没有对工具可见的个人数据
@@ -463,6 +469,7 @@
 [Console::ChangeClassification] 归类（计入摘要）：{"direction":"neutral","executable":true,"ring":"ring2"}
 [Console::ChangeEffects] 影响：{"restarts":["lisa"]}
 [Console::ChangeWarning] 警告：{"code":"secret_missing","severity":"warning"}
+[Console::DiffsByDaemon] 下面的文件差异由 andromedad 绘出；摘要按 sha256 绑定每个文件的内容。
 [Console::PasteCancelled]  粘贴会取消提示：请手动输入确认码
 [Console::NoCode]  无法生成确认码：不能批准
 [Console::MesgFailed]  其他用户仍能向这个终端写入（mesg n 失败：Operation not permitted (os error 1)）

@@ -33,6 +33,10 @@ pub(crate) struct DoctorArgs {
     /// Count warnings as failures (exit 8).
     #[arg(long)]
     strict: bool,
+    /// Print T07's environment report as andromedad collected it (operator
+    /// and host only) instead of the checks; replaces `hardware probe`.
+    #[arg(long, conflicts_with = "strict")]
+    probe: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -177,6 +181,29 @@ fn integrity_known(report: &Value, message: Option<&str>) -> bool {
     }
 }
 
+/// `posture.limits`: whether the helper has a cgroup subtree of its own
+/// to delegate. Its handshake says so (`report.sandbox.cgroup_delegated`,
+/// the operator's view); without it, the posture's prediction
+/// (`cgroup_limits`). A `cgroup_not_delegated` degradation always counts.
+/// Not delegated (default Docker: the helper's base is the cgroup root)
+/// is a warning, never a failure: commands still run, under rlimits, but
+/// per-execution cgroup limits and the approval origin check's cgroup
+/// test (F04 §6.2.2 row 2) are unavailable.
+fn limits(report: &Value, predicted: bool, degraded: bool) -> Check {
+    let delegated = report["sandbox"]["cgroup_delegated"]
+        .as_bool()
+        .unwrap_or(predicted);
+    if delegated && !degraded {
+        check("posture.limits", Status::Pass, DoctorMsg::LimitsDelegated)
+    } else {
+        check(
+            "posture.limits",
+            Status::Warn,
+            DoctorMsg::LimitsNotDelegated,
+        )
+    }
+}
+
 /// T07 §4.10's `posture.*` checks from `GET /v2/posture` (T07 §4.9). A
 /// security property that is missing or degraded fails: no boundary, no
 /// separation of principals, no sandbox, no egress control, personal data
@@ -273,15 +300,11 @@ fn posture(answer: &Answer, principal: &str, withdrawn: &str) -> Vec<Check> {
         },
         DoctorMsg::Egress { value: egress },
     ));
-    checks.push(if has("cgroup_limits") {
-        check("posture.limits", Status::Pass, DoctorMsg::LimitsDelegated)
-    } else {
-        check(
-            "posture.limits",
-            Status::Warn,
-            DoctorMsg::LimitsNotDelegated,
-        )
-    });
+    checks.push(limits(
+        &body["report"],
+        has("cgroup_limits"),
+        reason("cgroup_not_delegated").is_some(),
+    ));
     let cpu = posture["cpu_limit_millis"].as_u64();
     let memory = posture["memory_limit_bytes"].as_u64();
     checks.push(check(
@@ -950,8 +973,170 @@ fn finish(status: u8, output: Output) -> Result<(), CliError> {
     })
 }
 
+/// `andromeda doctor --probe` (T10 §4.6.2): T07's environment report as
+/// andromedad collected it, the `report` of `GET /v2/posture` (T07 §4.9),
+/// printed whole and in the order sent: `--json` prints its bytes as they
+/// came; the human form re-indents them ([`indented`]) with the characters
+/// a terminal would act on written as `\uXXXX` (the report holds host
+/// paths and names). Only the operator and the host see it (mount roots
+/// can name host users). It needs andromedad: the report carries the
+/// privileged helper's sandbox facts and the deployment's posture, which
+/// the CLI alone does not have.
+fn probe(context: &Context) -> Result<(), CliError> {
+    #[derive(serde::Deserialize)]
+    struct Answer<'a> {
+        #[serde(borrow, default)]
+        report: Option<&'a serde_json::value::RawValue>,
+    }
+    let output = context.output;
+    let client = context.client();
+    let refused = |exit: u8, code: Option<&str>, message: DoctorMsg| CliError {
+        exit,
+        code: code.map(str::to_owned),
+        message: output.render(&Msg::Doctor(message)),
+        causes: Vec::new(),
+    };
+    let unreachable = |error: &ClientError| {
+        refused(
+            exit::UNREACHABLE,
+            None,
+            DoctorMsg::ProbeUnreachable {
+                detail: sanitize_line(&output.render(&local_message(error))),
+            },
+        )
+    };
+    let body = match client.send_raw(Method::Get, "/v2/posture", None) {
+        Ok(body) => body,
+        Err(error) if error.may_be_restart() => return Err(unreachable(&error)),
+        Err(error) if error.status() == Some(404) => {
+            return Err(refused(
+                exit::NOT_FOUND,
+                Some("not_found"),
+                DoctorMsg::ProbeNotServed,
+            ));
+        }
+        Err(error) => return Err(CliError::from_client(&error, &client, output)),
+    };
+    let answer: Answer<'_> = serde_json::from_slice(&body)
+        .map_err(|e| CliError::runtime(format!("GET /v2/posture: {e}")))?;
+    if let Some(report) = answer
+        .report
+        .filter(|r| r.get().trim_start().starts_with('{'))
+    {
+        return if output.json {
+            Output::raw(report.get().as_bytes())
+        } else {
+            Output::raw(indented(report.get()).as_bytes())
+        };
+    }
+    // Not this caller's to see, or not collected yet: who is asking says
+    // which. A failed `whoami` is that failure, never a refusal.
+    let whoami = match client.send(Method::Get, "/v2/whoami", None) {
+        Ok(whoami) => whoami,
+        Err(error) if error.may_be_restart() => return Err(unreachable(&error)),
+        Err(error) => return Err(CliError::from_client(&error, &client, output)),
+    };
+    match text(&whoami["principal"]).as_deref() {
+        Some("operator" | "host") => {
+            Err(refused(exit::RUNTIME, None, DoctorMsg::ProbeNotCollected))
+        }
+        other => Err(refused(
+            exit::PRINCIPAL,
+            Some("forbidden"),
+            DoctorMsg::ProbeHidden {
+                principal: other.unwrap_or("unknown").to_owned(),
+            },
+        )),
+    }
+}
+
+/// Characters a terminal acts on that JSON leaves unescaped: DEL and C1
+/// (U+009B is CSI), the zero-width and bidirectional marks, and the line
+/// and paragraph separators. C0 controls are never raw in valid JSON.
+fn acts_on_terminal(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// `json` (valid; the daemon sends it compact) indented two spaces, the
+/// keys in the order they came, and every character [`acts_on_terminal`]
+/// inside a string written as `\uXXXX`: the same JSON, safe to print.
+fn indented(json: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(json.len() * 2);
+    let mut depth = 0usize;
+    let (mut in_string, mut escaped) = (false, false);
+    let newline = |out: &mut String, depth: usize| {
+        out.push('\n');
+        out.push_str(&"  ".repeat(depth));
+    };
+    let mut chars = json.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                out.push(c);
+            } else if c == '\\' {
+                escaped = true;
+                out.push(c);
+            } else if c == '"' {
+                in_string = false;
+                out.push(c);
+            } else if acts_on_terminal(c) {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            } else {
+                out.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            '{' | '[' => {
+                let close = if c == '{' { '}' } else { ']' };
+                while chars.peek().is_some_and(|n| n.is_whitespace()) {
+                    chars.next();
+                }
+                out.push(c);
+                if chars.peek() == Some(&close) {
+                    chars.next();
+                    out.push(close);
+                } else {
+                    depth += 1;
+                    newline(&mut out, depth);
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                newline(&mut out, depth);
+                out.push(c);
+            }
+            ',' => {
+                out.push(',');
+                newline(&mut out, depth);
+            }
+            ':' => out.push_str(": "),
+            c if c.is_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// `andromeda doctor`.
 pub(crate) fn run(context: &Context, args: &DoctorArgs) -> Result<(), CliError> {
+    if args.probe {
+        return probe(context);
+    }
     let output = context.output;
     let client = context.client();
     let health = match client.send(Method::Get, "/v2/health", None) {
@@ -1578,6 +1763,22 @@ mod tests {
         assert_eq!(from_health(&low)[4].status, Status::Warn);
     }
 
+    /// `doctor --probe`'s human form: indented, keys in the order sent,
+    /// empty containers kept, what a terminal acts on escaped, and the
+    /// same JSON as the input.
+    #[test]
+    fn the_raw_report_is_indented_in_order_and_escaped() {
+        let raw = "{\"b\":1,\"a\":[],\"c\":{\"x\":\"q\\\"\u{202e}\",\"y\":{}},\"d\":[1,2]}";
+        let shown = super::indented(raw);
+        assert_eq!(
+            shown,
+            "{\n  \"b\": 1,\n  \"a\": [],\n  \"c\": {\n    \"x\": \"q\\\"\\u202e\",\n    \"y\": {}\n  },\n  \"d\": [\n    1,\n    2\n  ]\n}"
+        );
+        let before: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&shown).unwrap();
+        assert_eq!(before, after);
+    }
+
     #[test]
     fn providers_need_a_key_and_a_passing_probe() {
         let list = |providers: Value| Answer::Body(json!({"providers": providers}));
@@ -1721,6 +1922,45 @@ mod tests {
 
     fn status_in(checks: &[(&'static str, Status)], name: &str) -> Status {
         checks.iter().find(|(found, _)| *found == name).unwrap().1
+    }
+
+    /// Cgroups not delegated (default Docker) warn and never fail, in both
+    /// the handshake's word and the posture's prediction; the warning says
+    /// what is missing and how to delegate.
+    #[test]
+    fn undelegated_cgroups_warn_with_the_fix() {
+        let limits_of = |body: &Value| status_in(&posture_of(body), "posture.limits");
+        let mut delegated = healthy();
+        delegated["report"]["sandbox"]["cgroup_delegated"] = json!(true);
+        assert_eq!(limits_of(&delegated), Status::Pass);
+        let mut docker = healthy();
+        docker["report"]["sandbox"]["cgroup_delegated"] = json!(false);
+        assert_eq!(limits_of(&docker), Status::Warn, "the handshake wins");
+        // No handshake reported: the posture's prediction decides.
+        assert_eq!(limits_of(&healthy()), Status::Pass);
+        let mut predicted = healthy();
+        predicted["posture"]["sandbox_features"] = json!([{"feature": "landlock"}]);
+        assert_eq!(limits_of(&predicted), Status::Warn);
+        // A degradation saying so counts whatever else is reported.
+        delegated["posture"]["degraded"] = json!([{"code": "cgroup_not_delegated"}]);
+        assert_eq!(limits_of(&delegated), Status::Warn);
+        let all = posture_of(&docker);
+        assert!(
+            all.iter().all(|(_, status)| *status != Status::Fail),
+            "{all:?}"
+        );
+        for language in [crate::messages::Lang::En, crate::messages::Lang::Zh] {
+            let text = Msg::Doctor(DoctorMsg::LimitsNotDelegated).render(language);
+            let check_two = match language {
+                crate::messages::Lang::En => "check 2",
+                crate::messages::Lang::Zh => "第 2 条",
+            };
+            assert!(text.contains(check_two), "{text}");
+            for fix in ["Delegate=yes", "cgroup_base"] {
+                assert!(text.contains(fix), "{fix}: {text}");
+            }
+            assert!(!text.contains("--cgroupns"), "an untested fix: {text}");
+        }
     }
 
     /// #245 review blocker: T07 §4.10's failure rows fail.

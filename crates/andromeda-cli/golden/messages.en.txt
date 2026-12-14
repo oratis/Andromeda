@@ -267,8 +267,10 @@
 [Approvals::AskStats] This session was asked 3 times in the last 60 minutes, 1 denied.
 [Approvals::NotPending] This approval is no longer pending (it is expired); nothing was sent.
 [Approvals::NotThisDigest] The digest given is not this approval's; nothing was sent.
-[Approvals::DigestDiffers] The approval's digest does not match its actions as this CLI computes them; nothing was sent. Report this.
-[Approvals::CannotVerify] This CLI cannot check a change's digest yet, so it does not approve changes; approve it in the console. Denying works here.
+[Approvals::DigestDiffers] The approval's digest does not match what it binds as this CLI computes it; nothing was sent. Report this.
+[Approvals::CannotVerify] This CLI cannot check a digest of kind some_future_kind, so it does not approve this item. Denying works here.
+[Approvals::ChangeDiffers] andromedad's record of the change does not agree with the approval (preview.files: andromeda:tools/repo_digest/tool.toml); nothing was sent. Report this.
+[Approvals::ChangeNotAwaiting] The change is no longer awaiting approval (it is withdrawn); nothing was sent.
 [Approvals::Approved] Approved (once). Audit seq 48231.
 [Approvals::Approved] Approved (session).
 [Approvals::Denied] Denied. Audit seq 48232.
@@ -315,6 +317,10 @@
 [Exec::Ended] the executor lost its sandbox helper; the command's outcome is unknown
 [Exec::Ended] the command ended: rebooted (SIGTERM)
 [Exec::Ended] the command was killed by a signal
+[Doctor::ProbeUnreachable] andromedad does not answer (cannot connect to /srv/andromeda/andromedad.sock). The environment report is collected by andromedad, with its privileged helper's sandbox facts and the deployment's posture; `andromeda doctor` shows what can be checked without it.
+[Doctor::ProbeNotServed] this andromedad does not serve GET /v2/posture yet, so it has no environment report to show
+[Doctor::ProbeHidden] only the operator and the host see the environment report (its mount roots can name host users); you are the agent principal
+[Doctor::ProbeNotCollected] andromedad has no environment report yet: its posture stays pending until startup step 7 collects one
 [Doctor::Header] Andromeda 9.9.9 · andromedad 9.9.9 · API v2 · state volume schema 1 · profile cli
 [Doctor::Header] Andromeda 9.9.9 · andromedad (version not reported) · API v2
 [Doctor::HeaderOffline] Andromeda 9.9.9 · andromedad is not reachable
@@ -362,7 +368,7 @@
 [Doctor::Egress] outbound network cooperative: the allowlist is not enforced by the kernel
 [Doctor::Egress] outbound network none: nothing controls outbound traffic
 [Doctor::LimitsDelegated] cgroup limits delegated
-[Doctor::LimitsNotDelegated] cgroups not delegated: limits fall back to rlimits
+[Doctor::LimitsNotDelegated] cgroups not delegated: per-execution cgroup limits and approval-origin check 2 are unavailable (limits fall back to rlimits). The default Docker container cannot delegate them; use the VM unit (Delegate=yes), or set [spawner] cgroup_base to a root-owned subtree with the cpu, memory and pids controllers
 [Doctor::Resources] CPU 2000m · memory 6.0 GiB (2000m and 5.5 GiB recommended)
 [Doctor::Resources] CPU unknown · memory unknown (2000m and 5.5 GiB recommended)
 [Doctor::PersonalDataHidden] no personal data visible to tools
@@ -463,6 +469,7 @@
 [Console::ChangeClassification] Classification (bound by the digest): {"direction":"neutral","executable":true,"ring":"ring2"}
 [Console::ChangeEffects] Effects: {"restarts":["lisa"]}
 [Console::ChangeWarning] Warning: {"code":"secret_missing","severity":"warning"}
+[Console::DiffsByDaemon] The files below are as andromedad draws them; the digest binds each file's content by its sha256.
 [Console::PasteCancelled]  A paste cancels the prompt: type the code
 [Console::NoCode]  No confirmation code could be made: nothing can be approved
 [Console::MesgFailed]  Other users can still write to this terminal (mesg n failed: Operation not permitted (os error 1))
