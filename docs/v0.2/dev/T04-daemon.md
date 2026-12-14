@@ -842,7 +842,7 @@ T08 在激活新代际后给出一份“受影响部件”清单，监督器据�
     另外：一个在就绪前挂住的 `lisa` 不会崩溃循环，也就触发不了安全模式（F07 §3.2）。升级由调用方处理。
     下次启动时：第 8 步的 `failed_current` 把验证失败的**变更**代际回滚（能回滚时），但那个变更的记录仍写着 `applied`，这是已知的缺口，由第 8 步的 PR 补上（经 `ChangeService::recovered` 记为 `rolled_back`）；回滚自己验证失败时，那个回滚代际不是变更的代际，`failed_current` 不管它，它留在当前，在 Track A 的健康检查（`generation.current_verified`，v0.2.0 的发布阻塞项）之前没有地方显示它。
   - ADR 0007（缺失的观测要显式表示）：`KernelParts::new` 读不了当前的 `[loop]` 时取默认值，应当记为未知、下一次策略重载当作已变化；`all_tools` 读不了 `tools/` 时得到空集合，于是出厂层更新后一个自检都不跑。
-  - `settle` 在 `restart_lisa` 期间持有 `generations/.lock`：等 LISA 的预检 P2–P4 也拿这把锁时会死锁，届时预检要在锁外做，或由 `settle` 把锁交给它。
+  - ~~`settle` 在 `restart_lisa` 期间持有 `generations/.lock`~~：发布项 45（协调方 2026-12-14）起验证在重载与检查期间放开锁、记录前持锁复查（T08 §4.8“锁”），重启的 `lisa` 的预检 P4 不再等它；P4 的 `scan` 容忍正在验证的那份日志（T08 §4.9）。复现与回归测试在 `tests/e2e_apply.rs`（LISA 的预检是真的）。
   - 运行中安全模式的回滚端口仍是 `NoRollback`（第 13 步的 `Entry`；启动时是 #336 的 `FallbackToGood`）：#311 与 #336 的潜在问题（运行中回滚无条件删标记；`Verified{lisa_health: false}` 留下没人结束的 `rolled_back`）因此仍在休眠，运行中换成能回滚的端口（可以用本节的端口验证）时必须先修掉。
 
 #### 漂移扫描的接线（T04-11）
