@@ -169,6 +169,8 @@ jobs:
       # mapping file through this LISA's own Warden; the Rust side is the
       # rust job's `mapping` test.
       - name: G-E2, the LISA side (T11 §8)
+        # Like the steps above: it reports whichever of them failed.
+        if: ${{ !cancelled() }}
         run: >-
           "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/run.mjs
           --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
