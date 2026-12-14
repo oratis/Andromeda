@@ -195,6 +195,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "andromeda-injection"
+version = "0.1.0"
+dependencies = [
+ "andromeda-core",
+ "andromeda-mcp",
+ "andromeda-mock-upstream",
+ "andromeda-policy",
+ "andromeda-runtime",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "andromeda-lisa"
 version = "0.1.0"
 dependencies = [
@@ -263,6 +277,7 @@ dependencies = [
  "andromeda-runtime",
  "chrono",
  "fs4",
+ "proptest",
  "rustix",
  "serde",
  "serde_json",

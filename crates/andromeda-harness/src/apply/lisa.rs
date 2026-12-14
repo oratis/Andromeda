@@ -637,6 +637,21 @@ pub(crate) fn preflight(root: &Path, changes: &[Change]) -> Result<Vec<String>, 
     Ok(drifted)
 }
 
+/// What a tracked path holds on disk now, reached strictly: the `before`
+/// of a rollback from a generation whose own content cannot be read (T08
+/// §4.10). A directory, a link or a special file there is refused.
+pub(crate) fn disk_content(root: &Path, path: &str) -> Result<Option<(u32, Vec<u8>)>, LisaError> {
+    check_tracked(path)?;
+    match look(root, path, WalkMode::Strict, None)? {
+        Found::Absent => Ok(None),
+        Found::File(bytes) => Ok(Some((expected_mode(path, 0o644), bytes))),
+        Found::Sized(_) | Found::Other => Err(LisaError::Unsafe {
+            path: path.to_owned(),
+            why: "not a regular file of the kernel account".into(),
+        }),
+    }
+}
+
 /// The order a set of changes is written in: removals first, the deepest
 /// first, then the rest by path, so a file that replaces a directory (or
 /// the other way round) in one change finds its place free.
