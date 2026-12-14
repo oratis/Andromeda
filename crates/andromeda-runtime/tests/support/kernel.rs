@@ -348,6 +348,12 @@ pub struct Boot {
     /// millisecond: only a `Sync` transaction syncs them, so a power cut
     /// (`fault::arm_power_loss`) can find them unsynced.
     pub lazy_sync: bool,
+    /// Records per call-index block (T03 §4.4.6); tests use small ones.
+    pub call_block: u64,
+    /// The unsynced bytes, and records, after which the writer syncs anyway
+    /// (with `lazy_sync`, raise both to keep `Batched` records unsynced).
+    pub writer_max_batch_bytes: usize,
+    pub writer_max_records: usize,
 }
 
 impl Default for Boot {
@@ -360,6 +366,9 @@ impl Default for Boot {
             release: None,
             die_before_migration_audit: false,
             lazy_sync: false,
+            call_block: andromeda_runtime::sessions::callindex::CALL_BLOCK,
+            writer_max_batch_bytes: WriterConfig::new(std::path::PathBuf::new()).max_batch_bytes,
+            writer_max_records: WriterConfig::new(std::path::PathBuf::new()).max_records,
         }
     }
 }
@@ -437,7 +446,7 @@ impl Kernel {
             .map_err(|e| e.to_string())
             .map_err(failed("the ledger"))?
             .into_parts();
-        let dirs = SessionDirs::new(paths);
+        let dirs = SessionDirs::new(paths).with_call_block(boot.call_block);
         let (index, _) = dirs
             .recover(audit_tail)
             .map_err(|e| e.to_string())
@@ -449,6 +458,8 @@ impl Kernel {
         } else {
             Duration::from_millis(1)
         };
+        wcfg.max_batch_bytes = boot.writer_max_batch_bytes;
+        wcfg.max_records = boot.writer_max_records;
         let writer = Writer::start(
             wcfg,
             vec![

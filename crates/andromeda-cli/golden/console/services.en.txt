@@ -1,0 +1,12 @@
+ Andromeda console · operator alice · generation 17 · disposable/full/enforced · ● running   15:21:44Z
+ 1 Pending ?  2 Tasks  3 Audit  4 Budget  5 Generations  [6 Services]  7 Stop   ? help  q quit
+   NAME      ACCOUNT  STATE      PID     UP       RESTARTS  MEMORY
+ ▸ lisa      harness  ready      412     2h13m    0         212 MiB
+   Internal: gateway ready · spawner ready
+
+
+
+
+
+
+ R restart the selected one   l log tail   r refresh

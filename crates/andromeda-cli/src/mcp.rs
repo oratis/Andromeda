@@ -28,6 +28,12 @@
 //!   translation builds ([`exec_action`]), so `/v2/exec` gets exactly what
 //!   the hook authorized, and a self-authorized call records the hook's
 //!   taint ([`exec_taint`]).
+//! - **Generation tools** (T09 §4.6, T09-7): the current generation's
+//!   exposed command tools are listed after T09's own, read once at start
+//!   through the `harness` link ([`harness_tools`]); a manifest or schema
+//!   that does not pass is left out with a line on stderr. A call sends the
+//!   gate's own translation ([`tool_action`]) and records the taint its
+//!   manifest declares ([`tool_taint`]).
 //!
 //! stdout carries protocol messages only; nothing else in this process
 //! writes to it.
@@ -38,9 +44,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use andromeda_core::paths::Paths;
 use andromeda_core::{Action, CallId};
 use andromeda_mcp::exec::{ExecSupport, ExecTable};
-use andromeda_mcp::{ApiError, Config, ControlApi, Frames, Shutdown};
+use andromeda_mcp::{ApiError, Config, ControlApi, Frames, Shutdown, Tool};
 use serde_json::Value;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -132,6 +139,61 @@ fn exec_action(input: &Value) -> Result<Action, String> {
 fn exec_taint(input: &Value, call: CallId) -> Option<Value> {
     let (kind, reference) = taint::hook_source(EXEC_TOOL, input)?;
     Some(taint::body(kind, &reference, Some(&call.to_string())))
+}
+
+/// The action of a call of generation tool `name` (T09 §4.6): the gate's own
+/// translation of `mcp__andromeda__<name>`, so `/v2/exec` gets exactly what
+/// the hook authorized. Anything but one `Execute` (a name the generation
+/// has no tool for) is refused.
+fn tool_action(name: &str, input: &Value) -> Result<Action, String> {
+    let cwd = std::env::current_dir().map_err(|error| format!("no current directory: {error}"))?;
+    let mut actions = translate::actions(&format!("mcp__andromeda__{name}"), input, &cwd)
+        .map_err(|(_, message)| message)?;
+    match (actions.pop(), actions.is_empty()) {
+        (Some(action @ Action::Execute { .. }), true) => Ok(action),
+        _ => Err(format!("{name} is not a tool of the current generation")),
+    }
+}
+
+/// The taint the hook records after allowing a call of generation tool
+/// `name`: what its manifest's `taint_output` declares (T11 §4.10).
+fn tool_taint(name: &str, input: &Value, call: CallId) -> Option<Value> {
+    let (kind, reference) = taint::hook_source(&format!("mcp__andromeda__{name}"), input)?;
+    Some(taint::body(kind, &reference, Some(&call.to_string())))
+}
+
+/// The current generation's tools for `tools/list` (T09 §4.6), read through
+/// `paths`' `harness` link, and a line for each one left out. A tool whose
+/// name Warden reads as anything but a plain write is left out too: LISA
+/// would hand every call to the person (`purchase`, `credential`) or ask
+/// each time (#392 review), so the tool could not serve its purpose. They
+/// are read once per process, so their names and descriptions live as long
+/// as it.
+fn harness_tools(paths: &Paths) -> (Vec<Tool>, Vec<String>) {
+    let (listed, mut skipped) = andromeda_harness::tool_call::listed(paths);
+    let tools = listed
+        .into_iter()
+        .filter(|tool| {
+            let category = crate::gate::warden::category(&tool.name);
+            let plain = category == "write";
+            if !plain {
+                skipped.push(format!(
+                    "tools/{}: Warden reads the name as {category}, not as a plain write, so \
+                     LISA would not let it run unasked; rename the tool",
+                    tool.name
+                ));
+            }
+            plain
+        })
+        .map(|tool| {
+            andromeda_mcp::exec::harness_tool(
+                Box::leak(tool.name.into_boxed_str()),
+                Box::leak(tool.description.into_boxed_str()),
+                tool.input_schema,
+            )
+        })
+        .collect();
+    (tools, skipped)
 }
 
 /// How long a signal waits for the running calls to end: the grace of the
@@ -254,7 +316,7 @@ fn config(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Config {
         session,
         tokens: tokens(vars),
         tools: andromeda_mcp::tools(),
-        exec: Some(ExecSupport::new(exec_action, exec_taint)),
+        exec: Some(ExecSupport::new(exec_action, exec_taint).with_tools(tool_action, tool_taint)),
     }
 }
 
@@ -310,7 +372,15 @@ pub(crate) fn run(command: &McpCommand, socket: &Path) -> Result<(), CliError> {
         McpCommand::Serve => {
             install_panic_hook();
             let vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-            let config = config(vars.iter().cloned());
+            let mut config = config(vars.iter().cloned());
+            let (harness, skipped) = harness_tools(&translate::layout_paths());
+            config.tools.extend(harness);
+            for line in skipped {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "andromeda mcp serve: warning: a harness tool is not offered: {line}"
+                );
+            }
             let api: Arc<dyn ControlApi> = Arc::new(SocketApi {
                 client: Client::unix(socket),
             });
@@ -341,6 +411,52 @@ pub(crate) fn run(command: &McpCommand, socket: &Path) -> Result<(), CliError> {
 mod tests {
     use super::*;
     use crate::client::HttpFailure;
+
+    /// T09 §4.6: `mcp serve` offers the current generation's exposed
+    /// command tools, read through the `harness` link, not read-only; one
+    /// whose manifest does not validate is left out with a line for stderr.
+    /// A name the gate does not translate to one program is refused.
+    #[test]
+    fn the_generations_tools_are_offered() {
+        let (_volume, paths) = translate::generation(translate::REPO_DIGEST);
+        let (tools, skipped) = harness_tools(&paths);
+        assert_eq!(
+            tools.iter().map(|tool| tool.name).collect::<Vec<_>>(),
+            ["repo_digest"]
+        );
+        assert_eq!(
+            tools[0].description,
+            "[harness tool] a digest of a repository"
+        );
+        assert!(!tools[0].read_only);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (_broken, broken) =
+            translate::generation(&translate::REPO_DIGEST.replace("[limits]", "[limitz]"));
+        let (tools, skipped) = harness_tools(&broken);
+        assert!(tools.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].starts_with("tools/repo_digest:"), "{skipped:?}");
+        let refused = tool_action("delete_everything", &serde_json::json!({})).unwrap_err();
+        assert!(refused.contains("not a tool"), "{refused}");
+    }
+
+    /// #392 review: a tool whose name Warden reads as anything but a plain
+    /// write (`withdraw` is a purchase word) is left out with a line: LISA
+    /// would never let it run unasked.
+    #[test]
+    fn a_tool_warden_would_not_run_unasked_is_left_out() {
+        let manifest = translate::REPO_DIGEST.replace("repo_digest", "withdraw_cache");
+        let (_volume, paths) = translate::generation(&manifest);
+        let tools = paths.harness_view().join("tools");
+        std::fs::rename(tools.join("repo_digest"), tools.join("withdraw_cache")).unwrap();
+        let (offered, skipped) = harness_tools(&paths);
+        assert!(offered.is_empty());
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert!(
+            skipped[0].starts_with("tools/withdraw_cache: Warden reads the name as purchase"),
+            "{skipped:?}"
+        );
+    }
 
     /// T09 §4.9: only "nothing was sent" is retryable.
     #[test]

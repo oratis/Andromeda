@@ -44,6 +44,7 @@ pub const EVENT_KINDS: &[&str] = &[
     "session.closed",
     "session.tainted",
     "session.resigned",
+    "session.index_rebuilt",
     "call.authorized",
     "call.outcome",
     "exec.started",

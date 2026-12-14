@@ -17,12 +17,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use andromeda_core::audit::previous_line_hash;
-use andromeda_core::{Paths, Principal, SessionId, TaintState};
+use andromeda_core::{CallId, Paths, Principal, SessionId, TaintState};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::record::{SessionLine, SessionRec, valid_line};
-use super::state::SessionState;
+use super::state::{CallEntry, CallTrail, SessionState};
 use crate::chain::{self, ChainError, ChainHead, ChainStart, ChainedLog, Recovery};
 use crate::writer::{Append, LogId};
 
@@ -218,6 +218,13 @@ pub struct IndexEntry {
     pub client_ref: Option<String>,
     /// The time of its last record.
     pub active_at: DateTime<Utc>,
+    /// Its call index from startup recovery's genesis pass (T03 §4.4.6),
+    /// for its first load (or parked there when the session is evicted
+    /// from memory); `None` when there is none.
+    pub calls: Option<std::sync::Arc<super::callindex::CallIndex>>,
+    /// The sidecar blocks startup recovery rewrote: a mismatched one is
+    /// audited (`session.index_rebuilt`) when the session service starts.
+    pub rewritten: super::callindex::Rewritten,
 }
 
 /// One directory in `closed/`.
@@ -344,6 +351,7 @@ pub struct SessionDirs {
     open: PathBuf,
     closed: PathBuf,
     links: PathBuf,
+    call_block: u64,
 }
 
 impl SessionDirs {
@@ -353,7 +361,20 @@ impl SessionDirs {
             open: paths.open_sessions(),
             closed: paths.closed_sessions(),
             links: paths.sessions_dir().join(LINKS),
+            call_block: super::callindex::CALL_BLOCK,
         }
+    }
+
+    /// Records per call-index block (tests use small ones).
+    #[must_use]
+    pub fn with_call_block(mut self, records: u64) -> Self {
+        self.call_block = records.max(1);
+        self
+    }
+
+    #[must_use]
+    pub fn call_block(&self) -> u64 {
+        self.call_block
     }
 
     #[must_use]
@@ -557,13 +578,19 @@ impl SessionDirs {
                         .map(DateTime::<Utc>::from)
                 })
                 .unwrap_or_default();
-            let bytes = fs::read_dir(&dir).map_or(0, |entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .filter_map(|e| e.metadata().ok())
-                    .map(|m| m.len())
-                    .sum()
-            });
+            // The log, its checkpoint and the call index's sidecar files
+            // (`calls/`, T03 §4.4.6): all of it is deleted with the session.
+            let size = |dir: &Path| -> u64 {
+                fs::read_dir(dir).map_or(0, |entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter_map(|e| e.metadata().ok())
+                        .filter(fs::Metadata::is_file)
+                        .map(|m| m.len())
+                        .sum()
+                })
+            };
+            let bytes = size(&dir) + size(&dir.join(super::callindex::CALLS_DIR));
             out.push(ClosedEntry { id, at, bytes });
         }
         out.sort_by_key(|e| (e.at, e.id));
@@ -749,6 +776,155 @@ impl SessionDirs {
         }
     }
 
+    /// The cold path (T03 §4.7.2): `call`'s entry as the session's state
+    /// would hold it if its window kept every call, read from its own log
+    /// (in `open/`, else in `closed/`) after verifying the chain from
+    /// genesis, as every read does. `None` when the log has no `call`
+    /// record for it. Read-only, so safe while the writer holds the log
+    /// (the caller holds the session's lock, so nothing is appended).
+    ///
+    /// # Errors
+    /// [`SessionStoreError::NotFound`] without a log, I/O errors, and
+    /// [`SessionStoreError::Corrupt`] for a log that fails the check.
+    ///
+    /// `expected_seq` is the seq of the session's state (in memory, or
+    /// read from `closed/` under the caller's lock): the log must end
+    /// there. One that ends anywhere else, a valid prefix included, is
+    /// [`SessionStoreError::Corrupt`]: cut between a call's record and its
+    /// `executed`, it would still verify and let the call run again (#367
+    /// review).
+    pub fn find_call(
+        &self,
+        id: SessionId,
+        call: CallId,
+        expected_seq: u64,
+    ) -> Result<Option<CallEntry>, SessionStoreError> {
+        let (events, end) = self.verified_events(id, expected_seq)?;
+        let mut state = None;
+        let mut trail = CallTrail::new(call);
+        each_line(&events, 0, end, |line, _| {
+            step(&mut state, &line)?;
+            if let Some(state) = &state {
+                trail.follow(state, &line)?;
+            }
+            Ok(true)
+        })
+        .map_err(|e| e.into_store(id, &events))?;
+        Ok(trail.into_entry())
+    }
+
+    /// [`Self::find_call`] for an open session that also builds its call
+    /// index from the same verified genesis pass (T03 §4.4.6): the full
+    /// scan a lookup falls back to when the session has no index or a
+    /// sidecar block did not hash to the held value. The log must end at
+    /// `expected_seq`, the same head check. The caller compares the anchors
+    /// with any it holds, then writes the ID lists.
+    ///
+    /// # Errors
+    /// As [`Self::find_call`].
+    pub fn find_call_building(
+        &self,
+        id: SessionId,
+        call: CallId,
+        expected_seq: u64,
+    ) -> Result<(Option<CallEntry>, super::callindex::Builder), SessionStoreError> {
+        let (events, end) = self.verified_events(id, expected_seq)?;
+        let mut state = None;
+        let mut trail = CallTrail::new(call);
+        let mut builder = super::callindex::Builder::new(self.call_block);
+        each_line(&events, 0, end, |line, head| {
+            step(&mut state, &line)?;
+            if let Some(state) = &state {
+                trail.follow(state, &line)?;
+            }
+            builder.visit(&line, &head);
+            Ok(true)
+        })
+        .map_err(|e| e.into_store(id, &events))?;
+        Ok((trail.into_entry(), builder))
+    }
+
+    /// `GET ?calls=n` past the window (T03 §4.7.2): the session's newest
+    /// `n` calls, newest first, as its state would hold them if its window
+    /// kept `n`: the log folded with that window, read and checked as
+    /// [`Self::find_call`] reads it, ending at `expected_seq` as it must.
+    ///
+    /// # Errors
+    /// As [`Self::find_call`].
+    pub fn find_newest(
+        &self,
+        id: SessionId,
+        n: usize,
+        expected_seq: u64,
+    ) -> Result<Vec<CallEntry>, SessionStoreError> {
+        let (events, end) = self.verified_events(id, expected_seq)?;
+        let mut state: Option<SessionState> = None;
+        each_line(&events, 0, end, |line, _| {
+            let first = state.is_none();
+            step(&mut state, &line)?;
+            if let (true, Some(state)) = (first, &mut state) {
+                state.keep_newest(n);
+            }
+            Ok(true)
+        })
+        .map_err(|e| e.into_store(id, &events))?;
+        Ok(state
+            .map(|s| s.recent.newest(n).cloned().collect())
+            .unwrap_or_default())
+    }
+
+    /// The log of `id` (in `open/`, else in `closed/`) and the end of its
+    /// chain, verified from genesis; [`SessionStoreError::Corrupt`] unless
+    /// the chain ends at `expected_seq`, the seq of the session's state.
+    /// With the filter of calls that left the window, "maybe, and the log
+    /// says no" means a new call: true only of a log read to its real head
+    /// (#367, #398 review).
+    fn verified_events(
+        &self,
+        id: SessionId,
+        expected_seq: u64,
+    ) -> Result<(PathBuf, u64), SessionStoreError> {
+        let open = self.open_dir(id).join(EVENTS);
+        let events = if exists(&open)? {
+            open
+        } else {
+            self.closed_dir(id).join(EVENTS)
+        };
+        if !exists(&events)? {
+            return Err(SessionStoreError::NotFound(id));
+        }
+        let (head, _) = chain::verify(&events, &ChainStart::genesis(), valid_line)
+            .map_err(|e| chain_fault(id, e))?;
+        if head.seq != expected_seq {
+            return Err(corrupt(
+                id,
+                format!(
+                    "the log ends at seq {}, the session is at seq {expected_seq}",
+                    head.seq
+                ),
+            ));
+        }
+        Ok((events, head.offset))
+    }
+
+    /// The `client_ref` of a closed Web session (none for a subagent),
+    /// for its link when its log turns out to fail a check.
+    #[must_use]
+    pub fn closed_web_ref(&self, id: SessionId) -> Option<String> {
+        Self::web_ref_in(id, &self.closed_dir(id))
+    }
+
+    /// Keep a closed session's log that failed a check as evidence, in
+    /// place, as startup recovery does: renamed `events.corrupt.jsonl`,
+    /// its checkpoint dropped (T03 §4.3.4). The session then reads as
+    /// corrupt ([`SessionDirs::is_corrupt`]).
+    ///
+    /// # Errors
+    /// I/O errors.
+    pub fn set_aside_closed(&self, id: SessionId) -> Result<(), SessionStoreError> {
+        set_aside(&self.closed_dir(id))
+    }
+
     /// A closed session marked corrupt: its directory holds only the
     /// renamed log.
     #[must_use]
@@ -930,6 +1106,7 @@ impl SessionDirs {
         let dir = self.open_dir(id);
         let events = dir.join(EVENTS);
         remove_stale_temporaries(&dir)?;
+        super::callindex::remove_stale_temporaries(&dir).map_err(io(&dir))?;
         if !exists(&events)? {
             if exists(&dir.join(CORRUPT))? {
                 // Set aside before a crash, not moved yet.
@@ -951,6 +1128,9 @@ impl SessionDirs {
         let end = log.head().clone();
         let mut state = None;
         let mut kept = ChainStart::genesis().head();
+        // The call index's anchors from this same pass over records the
+        // open above verified from genesis (no second pass, T03 §4.4.6).
+        let mut builder = super::callindex::Builder::new(self.call_block);
         each_line(&events, 0, end.offset, |line, head| {
             // The first record whose audit record is not on disk, and every
             // record after it, goes.
@@ -958,6 +1138,7 @@ impl SessionDirs {
                 return Ok(false);
             }
             step(&mut state, &line)?;
+            builder.visit(&line, &head);
             kept = head;
             Ok(true)
         })
@@ -988,6 +1169,16 @@ impl SessionDirs {
         if !current {
             self.write_checkpoint(&state, &kept)?;
         }
+        // Its ID lists are written (or rewritten) now; one that cannot be
+        // leaves the session without an index, to be built by its first
+        // lookup's full scan.
+        let (calls, rewritten) = match builder.finish(Some(&dir)) {
+            Ok((calls, rewritten)) => (calls.map(std::sync::Arc::new), rewritten),
+            Err(e) => {
+                tracing::warn!(session = %id, error = ?e, "the call index could not be written at start");
+                (None, super::callindex::Rewritten::default())
+            }
+        };
         Ok(Some(IndexEntry {
             id,
             created_by: state.created_by,
@@ -995,6 +1186,8 @@ impl SessionDirs {
             expires_at: state.envelope.expires_at,
             client_ref: state.client_ref.clone(),
             active_at: state.active_at,
+            calls,
+            rewritten,
         }))
     }
 

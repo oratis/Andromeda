@@ -60,7 +60,8 @@ pub trait ReloadPorts: Send + Sync {
     fn start_service(&self, name: String) -> PortFuture<'_, Result<(), String>>;
     /// The scheduler (T04 §4.7).
     fn schedules(&self) -> PortFuture<'_, Result<(), String>>;
-    /// `notifications/tools/list_changed` (T09).
+    /// The tools (T09): the restart of `lisa` every `Tool` change plans is
+    /// their reload; nothing is sent (T09 §4.6, T08 §4.8).
     fn tools(&self) -> PortFuture<'_, Result<(), String>>;
     /// Interface panels (T13).
     fn ui_panels(&self) -> PortFuture<'_, Result<(), String>>;
