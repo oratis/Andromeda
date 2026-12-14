@@ -3,7 +3,9 @@
 //   {"api_version", "api_header", "sandbox": {mode, allowNetwork},
 //    "tools": [sorted registry names], "unregistered": [sorted names],
 //    "bwrap": {case: argv}, "warden_names": {"mcp": {name: category},
-//    "unknown": {name: category}}, "warden_words": {SET_NAME: [words]}}
+//    "unknown": {name: category}}, "warden_words": {SET_NAME: [words]},
+//    "input_fields": {name: [inputSchema properties]}, "apply_patch":
+//    {problems: [schema mismatches], category, targets}}
 // usage: node probe.mjs <path to node_modules/@oratis/lisa>
 //
 // The sandbox settings are LISA's own: the environment is the deployed one
@@ -77,7 +79,15 @@ async function probe() {
   if (mode !== "workspace-write") {
     throw new Error(`LISA_SANDBOX_MODE=workspace-write resolves to ${JSON.stringify(mode)}`);
   }
-  const tools = [...new Set(buildToolRegistry({ includeVoice: true }).map((tool) => tool.name))].sort();
+  const registry = buildToolRegistry({ includeVoice: true });
+  const tools = [...new Set(registry.map((tool) => tool.name))].sort();
+  // The input keys each tool's schema names, for check.py to hold
+  // tool-map.toml's `field`s against (an `apply_patch` read as `patch`
+  // while LISA sends `patches` refused every real call).
+  const inputFields = {};
+  for (const tool of registry) {
+    inputFields[tool.name] = Object.keys(tool.inputSchema?.properties ?? {}).sort();
+  }
   // Tools LISA adds outside the registry (cli.ts): their names, from LISA.
   const none = () => [];
   const task = createTaskTool({
@@ -181,6 +191,38 @@ async function probe() {
       taints: built.taintSource,
     };
   }
+  // An apply_patch input in LISA's shape (apply-patch-input.json): checked
+  // against the tool's own schema, then classified by LISA's classifier.
+  const patchCase = JSON.parse(readFileSync(new URL("apply-patch-input.json", import.meta.url), "utf8"));
+  const patchTool = registry.find((tool) => tool.name === "apply_patch");
+  const problems = [];
+  const schema = patchTool?.inputSchema;
+  if (!schema) problems.push("LISA has no apply_patch tool");
+  for (const key of schema?.required ?? []) {
+    if (!(key in patchCase.input)) problems.push(`the input lacks ${key}`);
+  }
+  const item = schema?.properties?.patches?.items;
+  for (const [index, patch] of (patchCase.input.patches ?? []).entries()) {
+    for (const key of item?.required ?? []) {
+      if (!(key in patch)) problems.push(`patches[${index}] lacks ${key}`);
+    }
+    for (const key of Object.keys(patch)) {
+      if (!(key in (item?.properties ?? {}))) problems.push(`patches[${index}].${key} is not in the schema`);
+    }
+    const actions = item?.properties?.action?.enum ?? [];
+    if (!actions.includes(patch.action)) problems.push(`patches[${index}].action ${patch.action} is not one of ${actions}`);
+  }
+  const patchClass = classifyToolCall("apply_patch", patchCase.input, patchTool, {
+    workspaceRoot: "/workspace",
+    sandboxMode: workspace.mode,
+  });
+  const applyPatch = {
+    properties: Object.keys(item?.properties ?? {}).sort(),
+    actions: [...(item?.properties?.action?.enum ?? [])].sort(),
+    problems,
+    category: patchClass.category,
+    targets: [...new Set(patchClass.targets)].sort(),
+  };
   // T11 §9 #13 (way 1): a model call with the proxy variables set, through
   // LISA's own bootstrap (lisa-proxy-call.json). One stand-in listener plays
   // the gateway's shared 7780, the proxy URL and the base URL both on it, as
@@ -227,6 +269,8 @@ async function probe() {
     warden_words: wardenWords,
     warden_seed: wardenSeed,
     proxy_call: proxyCall,
+    input_fields: inputFields,
+    apply_patch: applyPatch,
   };
   process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 }

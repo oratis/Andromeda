@@ -24,7 +24,7 @@ const TOOL_MAP: &str = include_str!("../../../../integrations/lisa/tool-map.toml
 
 /// Output kept in a response; the rest is written to disk (T11 §4.6 `bash`).
 const OUTPUT_BYTES: u64 = 1_048_576;
-/// `bash` without a `timeout`: 60 s, plus 5 s for the executor (T11 §4.6).
+/// `bash` without a `timeout_ms`: 60 s, plus 5 s for the executor (T11 §4.6).
 const DEFAULT_BASH_WALL_SECONDS: u32 = 65;
 /// `andromeda_exec` without `timeout_seconds` (T09 §4.5.3).
 const DEFAULT_EXEC_WALL_SECONDS: u32 = 120;
@@ -188,9 +188,11 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
     Ok(match row.translate {
         Kind::Bash => {
             let command = string(input, "command")?;
+            // `timeout_ms` only: LISA reads nothing else (`tools/bash.ts`),
+            // so a decoy `timeout` must not shorten what is budgeted
+            // (#393 review).
             let wall = input
-                .get("timeout")
-                .or_else(|| input.get("timeout_ms"))
+                .get("timeout_ms")
                 .and_then(Value::as_u64)
                 .map_or(DEFAULT_BASH_WALL_SECONDS, |ms| {
                     u32::try_from(ms.div_ceil(1000).saturating_add(5)).unwrap_or(u32::MAX)
@@ -212,7 +214,7 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
         Kind::WriteFile => vec![Action::WriteFile {
             path: path(input, field, cwd)?,
         }],
-        Kind::ApplyPatch => apply_patch(string(input, field)?, cwd)?,
+        Kind::ApplyPatch => apply_patch(input.get(field), cwd)?,
         Kind::NetworkUrl => vec![network_url(string(input, field)?)?],
         Kind::NetworkFixed => vec![Action::NetworkRequest {
             host: row.host.clone().unwrap_or_default(),
@@ -578,67 +580,41 @@ fn resolve(text: &str, cwd: &Path) -> Result<PathBuf, Refusal> {
     canon(&joined).map_err(|reason| refuse("invalid_tool_input", reason))
 }
 
-/// `*** Add File: <path>`, `*** Update File: <path>`, `*** Delete File:`
-/// and `*** Move to:` headers of the `apply_patch` format (the exact format
-/// LISA accepts is to be verified against LISA's tool, T11-14).
-fn apply_patch(patch: &str, cwd: &Path) -> Result<Vec<Action>, Refusal> {
-    let mut actions = Vec::new();
-    // The file of the last `*** Update File:`, until a `*** Move to:` turns
-    // that update into a move.
-    let mut updated: Option<usize> = None;
-    for line in patch.lines() {
-        let line = line.trim_end();
-        let unknown_header = || {
-            refuse(
-                "invalid_tool_input",
-                format!("the patch has a header the gate does not know: {line:?}"),
-            )
-        };
-        if !line.trim_start().starts_with("***") {
-            continue;
-        }
-        // An indented header may still be one to some parser: refuse it.
-        if !line.starts_with("***") {
-            return Err(unknown_header());
-        }
-        if let Some(rest) = line.strip_prefix("*** Delete File: ") {
-            actions.push(Action::DeleteFile {
-                path: resolve(rest.trim(), cwd)?,
-            });
-            updated = None;
-        } else if let Some(rest) = line.strip_prefix("*** Add File: ") {
-            actions.push(Action::WriteFile {
-                path: resolve(rest.trim(), cwd)?,
-            });
-            updated = None;
-        } else if let Some(rest) = line.strip_prefix("*** Update File: ") {
-            actions.push(Action::WriteFile {
-                path: resolve(rest.trim(), cwd)?,
-            });
-            updated = Some(actions.len() - 1);
-        } else if let Some(rest) = line.strip_prefix("*** Move to: ") {
-            let index = updated.take().ok_or_else(unknown_header)?;
-            let Action::WriteFile { path: source } = actions[index].clone() else {
-                return Err(unknown_header());
-            };
-            actions[index] = Action::MoveFile {
-                source,
-                destination: resolve(rest.trim(), cwd)?,
-            };
-        } else if !matches!(
-            line,
-            "*** Begin Patch" | "*** End Patch" | "*** End of File"
-        ) {
-            return Err(unknown_header());
-        }
+/// LISA's `apply_patch` (`src/tools/apply_patch.ts`): `{"patches": [{path,
+/// action, content?, edits?}]}`. Every patch is judged: `create` and
+/// `update` write their file, `delete` deletes it, so a multi-file patch is
+/// one action per file. A relative path is resolved against the working
+/// directory the way the other file tools' paths are; that resolution does
+/// not yet match LISA's textual `path.resolve` (links followed before `..`),
+/// a separate v0.2.0 blocker (T11 §4.6). An action LISA does not know (which
+/// it would skip) and anything not shaped like a patch are refused.
+fn apply_patch(patches: Option<&Value>, cwd: &Path) -> Result<Vec<Action>, Refusal> {
+    let invalid = |message: String| refuse("invalid_tool_input", message);
+    let patches = patches
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("patches must be a list of {path, action}".to_owned()))?;
+    if patches.is_empty() {
+        return Err(invalid("the patch names no file".to_owned()));
     }
-    if actions.is_empty() {
-        return Err(refuse(
-            "invalid_tool_input",
-            "the patch names no file (*** Add/Update/Delete File: <path>)",
-        ));
-    }
-    Ok(actions)
+    patches
+        .iter()
+        .enumerate()
+        .map(|(index, patch)| {
+            let path = patch
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid(format!("patches[{index}].path must be a string")))?;
+            let path = resolve(path, cwd)?;
+            match patch.get("action").and_then(Value::as_str) {
+                Some("create" | "update") => Ok(Action::WriteFile { path }),
+                Some("delete") => Ok(Action::DeleteFile { path }),
+                other => Err(invalid(format!(
+                    "patches[{index}].action {} is not create, update or delete",
+                    other.map_or_else(|| "(missing)".to_owned(), |a| format!("{a:?}"))
+                ))),
+            }
+        })
+        .collect()
 }
 
 /// `NetworkRequest{host, port}` from `scheme://host[:port]/…`.
@@ -865,7 +841,7 @@ mod tests {
         );
         let shell = actions(
             "bash",
-            &json!({"command": "make && make test", "timeout": 120_500}),
+            &json!({"command": "make && make test", "timeout_ms": 120_500}),
             &cwd,
         )
         .unwrap();
@@ -873,6 +849,14 @@ mod tests {
         assert_eq!(shell[0]["program"], "/bin/bash");
         assert_eq!(shell[0]["args"], json!(["-lc", "make && make test"]));
         assert_eq!(shell[0]["limits"]["wall_seconds"], 126);
+        // A decoy `timeout` LISA ignores does not shorten the budget.
+        let decoy = actions(
+            "bash",
+            &json!({"command": "make", "timeout": 1000, "timeout_ms": 600_000}),
+            &cwd,
+        )
+        .unwrap();
+        assert_eq!(json_of(&decoy)[0]["limits"]["wall_seconds"], 605);
         assert!(actions("bash", &json!({}), &cwd).is_err());
     }
 
@@ -901,18 +885,35 @@ mod tests {
         assert!(actions("read", &json!({"path": 7}), &cwd).is_err());
     }
 
+    /// LISA's own `apply_patch` input (`{patches: [{path, action, …}]}`,
+    /// the shared `apply-patch-input.json` that the compat check holds
+    /// against LISA's schema and classifier): every file is judged, one
+    /// action each, a relative path against the working directory.
     #[test]
-    fn apply_patch_lists_every_file() {
+    fn apply_patch_judges_every_file_of_lisas_input() {
         let (_temp, cwd) = cwd();
-        let patch = "*** Begin Patch\n*** Add File: a.txt\n+x\n*** Update File: src/b.rs\n@@\n*** Delete File: old.txt\n*** End Patch\n";
-        let result = json_of(&actions("apply_patch", &json!({"patch": patch}), &cwd).unwrap());
+        let case: Value = serde_json::from_str(include_str!(
+            "../../../../integrations/lisa/conformance/upgrade/apply-patch-input.json"
+        ))
+        .unwrap();
+        let expected: Vec<Value> = case["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pair| json!({"kind": pair[0], "path": cwd.join(pair[1].as_str().unwrap())}))
+            .collect();
+        let translated = actions("apply_patch", &case["input"], &cwd).unwrap();
+        assert_eq!(json_of(&translated), Value::Array(expected));
+        let absolute = actions(
+            "apply_patch",
+            &json!({"patches": [{"path": cwd.join("a.rs"), "action": "update", "content": "x"}]}),
+            &cwd,
+        )
+        .unwrap();
         assert_eq!(
-            result,
-            json!([{"kind": "write_file", "path": cwd.join("a.txt")},
-                   {"kind": "write_file", "path": cwd.join("src/b.rs")},
-                   {"kind": "delete_file", "path": cwd.join("old.txt")}])
+            json_of(&absolute),
+            json!([{"kind": "write_file", "path": cwd.join("a.rs")}])
         );
-        assert!(actions("apply_patch", &json!({"patch": "no headers"}), &cwd).is_err());
     }
 
     #[test]
@@ -1113,30 +1114,32 @@ mod tests {
         assert!(network_url("https://user@a.example:8443/p?q=1#f").is_ok());
     }
 
+    /// Adversarial: an input that is not a list of `{path, action}` with an
+    /// action LISA applies is refused, not weakened: a patch whose file the
+    /// gate cannot name would go unjudged. The old text format
+    /// (`*** Begin Patch`) is not LISA's input and is refused too.
     #[test]
-    fn patches_with_unknown_headers_are_refused_and_moves_are_moves() {
+    fn patches_lisa_would_not_apply_are_refused() {
         let (_temp, root) = cwd();
-        for patch in [
-            "*** Begin Patch\n  *** Add File: x\n+hi\n*** End Patch",
-            "*** Begin Patch\n*** Rename File: x\n*** End Patch",
-            "*** Begin Patch\n*** Move to: y\n*** End Patch",
+        for input in [
+            json!({}),
+            json!({"patches": []}),
+            json!({"patches": "*** Begin Patch\n*** Delete File: x\n*** End Patch"}),
+            json!({"patch": "*** Begin Patch\n*** Delete File: x\n*** End Patch"}),
+            json!({"patches": [{"action": "delete"}]}),
+            json!({"patches": [{"path": 7, "action": "delete"}]}),
+            json!({"patches": [{"path": "", "action": "create"}]}),
+            json!({"patches": [{"path": "~/x", "action": "create"}]}),
+            json!({"patches": [{"path": "a.rs"}]}),
+            json!({"patches": [{"path": "a.rs", "action": "move"}]}),
+            json!({"patches": [{"path": "a.rs", "action": "create"}, "b.rs"]}),
         ] {
             assert_eq!(
-                refused("apply_patch", &json!({"patch": patch}), &root),
+                refused("apply_patch", &input, &root),
                 "invalid_tool_input",
-                "{patch:?}"
+                "{input}"
             );
         }
-        let moved = actions(
-            "apply_patch",
-            &json!({"patch": "*** Begin Patch\n*** Update File: a.rs\n*** Move to: b.rs\n@@\n-x\n+y\n*** End of File\n*** End Patch"}),
-            &root,
-        )
-        .unwrap();
-        assert_eq!(
-            json_of(&moved),
-            json!([{"kind": "move_file", "source": root.join("a.rs"), "destination": root.join("b.rs")}])
-        );
     }
 
     /// #132 review: wrong or extra inputs are refused, not weakened.
@@ -1351,11 +1354,15 @@ mod tests {
                 Kind::Inspect | Kind::Reason | Kind::NetworkFixed | Kind::ExecuteProgram => {
                     vec![json!({})]
                 }
-                Kind::ApplyPatch => vec![one(
-                    field,
-                    "*** Begin Patch\n*** Add File: a.txt\n+x\n*** Update File: b.txt\n\
-                     *** Move to: c.txt\n*** End Patch\n",
-                )],
+                Kind::ApplyPatch => {
+                    let mut input = serde_json::Map::new();
+                    input.insert(
+                        field.to_owned(),
+                        json!([{"path": "a.txt", "action": "create", "content": "x"},
+                               {"path": "b.txt", "action": "update", "content": "y"}]),
+                    );
+                    vec![Value::Object(input)]
+                }
                 Kind::NetworkUrl => vec![one(field, "https://example.org/x")],
                 Kind::Takoapi => vec![json!({"action": "discover"})],
                 Kind::Github => vec![json!({"action": "issue_list"})],
