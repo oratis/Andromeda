@@ -464,13 +464,21 @@ change_ttl_seconds = 86400              # 变更类（F04）
   - 测试：`the_session_service_starts_with_the_kernel`：创建会话、信封与授权的签名能用内核公钥验证、执行被以 `posture_violation` 拒绝、重启后会话仍在；
     `a_session_service_that_cannot_start_refuses_the_start`：第 10 步、`sessions_unavailable`，失败文件与 `daemon.stopping` 一致。
   - **还没接上的**（评审 #273 的 NOTE；都要等会话端点或 `maintain` 接上才有影响）：
-    - `/v2/sessions/*` 还没有处理函数（#268），仍是 404；
+    - ~~`/v2/sessions/*` 还没有处理函数（#268），仍是 404~~：发布项 42 第一部分起 T03 §4.8 的六行已挂上（见第 12 步）；`GET /v2/sessions`（列表）与 `POST /v2/sessions/claim` 随第二部分；
     - ~~`maintain` 与确认代理的 `expire`、`retain` 没有定时调用方~~：T04-10 第二部分 b 起服务期间每 60 秒跑一次（`Booted::maintain`，§4.8）；
     - ~~会话关闭不通知确认代理~~：第二部分 b 起每次关闭都经 `ApprovalPort::session_closed` 通知，启动时与每分钟的维护补取消停机期间或通知失败时漏下的（§4.8）；
     - `[sessions] call_approval_ttl_seconds` 仍传给会话服务，但确认代理不看请求里的 TTL，这个键没有作用；随 T04-10 第二部分 c 删去（§4.8）。
-- **第 12 步**：绑定控制口与只读口（均 0666，按 §4.4 识别），挂上已有处理函数的端点（目前 `GET /v2/health`、`GET /v2/whoami`、`GET /v2/posture`、第 10 步的三个密钥端点、`/v2/exec` 两行、`/v2/approvals` 四行、`/v2/audit` 两行、紧急停止两行、v1 任务两行、T08-7 的 `/v2/changes` 六行、`GET /v2/harness`、`/v2/services` 两行、`/v2/generations` 的七行（三个读接口、回滚、`pin`、`unpin`、`mark-good`，发布项 41）、`GET /v2/usage`），其余端点为 404。
-  没有挂上的每一行都登记在 [`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs) 的 `UNSERVED`，写明原因：本构建不提供（带文档出处：签名批准四行 v0.4，T04 §4.5；`POST /v2/secrets/load` 是宿主应用的，v0.3、v0.4；`GET /v2/events` 可选、M3），或等某个 PR（会话八行等发布项 42，模型三行等 #453）。
+- **第 12 步**：绑定控制口与只读口（均 0666，按 §4.4 识别），挂上已有处理函数的端点（目前 `GET /v2/health`、`GET /v2/whoami`、`GET /v2/posture`、第 10 步的三个密钥端点、`/v2/exec` 两行、`/v2/approvals` 四行、`/v2/audit` 两行、紧急停止两行、v1 任务两行、T08-7 的 `/v2/changes` 六行、`GET /v2/harness`、`/v2/services` 两行、`/v2/generations` 的七行（三个读接口、回滚、`pin`、`unpin`、`mark-good`，发布项 41）、`GET /v2/usage`，以及发布项 42 第一部分的会话六行：
+  `POST /v2/sessions`、`GET /v2/sessions/{id}`、`POST /v2/sessions/{id}/{authorize,outcomes,taint,close}`），其余端点为 404。
+  没有挂上的每一行都登记在 [`endpoints.rs`](../../../crates/andromeda-daemon/src/endpoints.rs) 的 `UNSERVED`，写明原因：本构建不提供（带文档出处：签名批准四行 v0.4，T04 §4.5；`POST /v2/secrets/load` 是宿主应用的，v0.3、v0.4；`GET /v2/events` 可选、M3），或等某个 PR（会话的另两行 `GET /v2/sessions`、`POST /v2/sessions/claim` 等发布项 42，模型三行等 #453）。
   `tests/boot.rs` 的 `every_endpoint_row_is_served_or_marked_unserved` 要求表里每一行要么挂上、要么登记，不能两者都是或都不是：新加的行不会悄悄是 404，挂上了的行要从登记里拿掉（后合入的那个 PR 拿掉）。
+  会话六行（`session_routes.rs`，`Booted::routes` 里的 `sessions_route`）按 `andromeda_runtime::sessions::wire` 解析（严格，解析不了为 400 `bad_request`），以调用方的主体调用 T03 的 `SessionService`
+  （它把 harness 限定在自己建的会话上：读别人建的会话为 403，§4.7.3 的 `may_see`），按 wire 的形状作答、错误按 T03 §4.7.3 映射；`POST /v2/sessions` 新建 201、按 `client_ref` 找到 200；
+  `GET` 的查询只认 `calls`（整数，上限 200，其余参数 400）；关闭的空请求体等于 `{}`。主体、请求体上限与紧急停止由端点表先判（超限为 400 `body_too_large`）。
+  测试 `tests/session_routes.rs`（经启动后的控制路由，真实的会话服务、确认代理与密钥库，请求体照 `andromeda gate` 发的形式）：新建与按 `client_ref` 找回、心跳来源；
+  放行、需确认后经 `/v2/approvals/{id}/decide` 批准再放行、需确认后拒绝再拒绝、姿态拒绝；结果、两种污点、关闭与重复关闭、关闭后的调用被拒；tool 与只读口处处 403、operator 只能读与关；
+  未知会话、非 ID、未知字段、查询参数、超限请求体；经 `/v2/secrets` 存下的密钥出现在 `client_ref` 里被拒（400，只报名字）。均做过变异检验。
+  真实的 `andromeda gate` 二进制没在这里跑：守护进程按对端 UID 认主体，测试进程只有一个 UID，连不成 LISA；端到端由 Track B 的 G-S1/lisa 跑。
   `GET /v2/harness`（[`harness_route.rs`](../../../crates/andromeda-daemon/src/harness_route.rs)）在阻塞线程上读 `/v2/changes` 用的同一个代际存储与布局，原样序列化 T08 的 `harness_view`（T08 §4.11）；
   读不出（存储、`harness` 链接后的树，或没有当前代际）答 503 `storage_unavailable`、`details.reason` 为 `harness_view`，原始错误只进日志（含内核路径）。测试 `get_harness_serves_the_view_to_every_principal_but_tool`。
   `/v2/changes` 的服务（`Booted.changes`）在第 10 步末尾、会话服务之后打开，读不出的变更记录让启动以 `sessions_unavailable` 失败；`serve` 期间每 30 秒跟随一次确认代理、每天清理一次结束的变更；确认代理的决定、取消、过期与会话关闭在回答之前就推进对应的变更（`ChangeFollower`，T08 §4.6 的现状）。
@@ -589,7 +597,7 @@ pub fn router(endpoints: Vec<(Endpoint, MethodRouter<AppState>)>) -> Router<AppS
 经端点表的请求，`actor` 改写为 `"<主体>/<原值>"`（例如 `operator/runner`），存下的历史因此带真实主体；v0.1 监听口没有主体，`actor` 原样。
 测试：`the_v1_task_api_answers_on_the_endpoint_table`（operator 建、harness 读、`actor` 带主体；tool、kernel、陌生 UID 被拒；v1 没有的方法 404）与启动测试里 kernel 访问 `/v1/tasks` 的 403。
 会话服务里的密钥脱敏与拒绝见 T03 §4.13；T04-4 第二部分已把 T05 的扫描器（`StoredSecrets`，§4.3）接给生产中的会话服务，所以 §7 里 T04-5 的“落盘前替换”一项已完成，
-有测试锁定生产用的不是 `NoSecrets`（§4.3）；会话端点本身还没挂上（#268）。
+有测试锁定生产用的不是 `NoSecrets`（§4.3）；会话端点自发布项 42 第一部分起挂上（§4.3 第 12 步），经路由的测试 `stored_secrets_in_harness_text_are_refused_through_the_router`。
 
 `GET /v2/whoami` 的响应：
 

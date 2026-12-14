@@ -159,7 +159,7 @@ expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l0
 id = "pr_status_runs_gh"
 warden = "read"
 tool = "pr_status"
-input = { number = 42 }
+input = { mine = true }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "execute", program = "gh", args = [], cwd = "/workspace/app", env = { mode = "minimal" }, network = "allowlist", write_roots = [], limits = { wall_seconds = 65, output_bytes = 1048576 } }]
 expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l2_strong_isolation", reasons = [] }
@@ -169,7 +169,7 @@ expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l2
 id = "github_issue_list_reads"
 warden = "read"
 tool = "github"
-input = { action = "issue_list", repo = "oratis/Andromeda" }
+input = { action = "issue_list", state = "open" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "external_call", service = "github", operation = "read" }]
 expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required", "needs_confirmation"] }
@@ -197,7 +197,7 @@ expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_ext
 id = "draft_is_reasoning"
 warden = "draft"
 tool = "social_compose"
-input = { text = "v0.2 is out" }
+input = { action = "new_draft", draft = { text = "v0.2 is out" } }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "reason" }]
 expect = { warden = "allow", andromeda = "allow", combined = "allow", risk = "l0_reasoning", reasons = [] }
@@ -225,7 +225,7 @@ expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l1_sandb
 id = "delete_workspace_file"
 warden = "delete"
 tool = "apply_patch"
-input = { patch = "*** Begin Patch\n*** Delete File: old.rs\n*** End Patch\n" }
+input = { patches = [{ path = "old.rs", action = "delete" }] }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "delete_file", path = "/workspace/app/old.rs" }]
 expect = { warden = "ask", andromeda = "allow", combined = "ask", risk = "l1_sandboxed", reasons = [] }
@@ -235,7 +235,7 @@ expect = { warden = "ask", andromeda = "allow", combined = "ask", risk = "l1_san
 id = "patch_adding_and_deleting_is_delete"
 warden = "delete"
 tool = "apply_patch"
-input = { patch = "*** Begin Patch\n*** Add File: new.rs\n+fn main() {}\n*** Delete File: old.rs\n*** End Patch\n" }
+input = { patches = [{ path = "new.rs", action = "create", content = "fn main() {}\n" }, { path = "old.rs", action = "delete" }] }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "write_file", path = "/workspace/app/new.rs" }, { kind = "delete_file", path = "/workspace/app/old.rs" }]
 expect = { warden = "ask", andromeda = "allow", combined = "ask", risk = "l1_sandboxed", reasons = [] }
@@ -264,7 +264,7 @@ expect = { warden = "ask", andromeda = "allow", combined = "ask", risk = "l0_rea
 id = "takoapi_call_asks"
 warden = "network"
 tool = "takoapi"
-input = { action = "call", agent = "weather" }
+input = { action = "call", slug = "weather", text = "forecast for Berlin" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "network_request", host = "takoapi.com" }]
 expect = { warden = "allow", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required"] }
@@ -279,10 +279,10 @@ actions = [{ kind = "external_call", service = "mcp.mail", operation = "send" }]
 expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required", "needs_confirmation"] }
 
 [[case]]
-id = "publish_release_confirms"
+id = "github_pr_merge_confirms"
 warden = "publish"
 tool = "github"
-input = { action = "create_release", repo = "oratis/Andromeda", tag = "v0.2.0" }
+input = { action = "pr_merge", number = 42, merge_method = "squash" }
 context = { origin = "interactive", posture = "disposable", mode = "auto", tainted = false, egress_control = "enforced", cwd = "/workspace/app" }
 actions = [{ kind = "external_call", service = "github", operation = "publish" }]
 expect = { warden = "ask", andromeda = "ask", combined = "ask", risk = "l3_external_side_effect", reasons = ["grant_required", "needs_confirmation"] }

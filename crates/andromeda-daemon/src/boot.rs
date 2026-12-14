@@ -1166,6 +1166,28 @@ fn approvals_route(
     })
 }
 
+/// The session rows T03 §4.8 specifies (release item 42, PR A). `GET
+/// /v2/sessions` (the list) and `POST /v2/sessions/claim` are not mounted
+/// yet (PR B): they answer 404 as before.
+fn sessions_route(
+    method: Option<&axum::http::Method>,
+    path: &str,
+    state: &crate::session_routes::SessionsState,
+) -> Option<MethodRouter> {
+    use crate::session_routes::{authorize, close, create, outcomes, taint};
+    use axum::routing::post;
+    let post_row = method == Some(&axum::http::Method::POST);
+    Some(match path {
+        "/v2/sessions" if post_row => post(create).with_state(state.clone()),
+        "/v2/sessions/{id}" => get(crate::session_routes::get).with_state(state.clone()),
+        "/v2/sessions/{id}/authorize" => post(authorize).with_state(state.clone()),
+        "/v2/sessions/{id}/outcomes" => post(outcomes).with_state(state.clone()),
+        "/v2/sessions/{id}/taint" => post(taint).with_state(state.clone()),
+        "/v2/sessions/{id}/close" => post(close).with_state(state.clone()),
+        _ => return None,
+    })
+}
+
 /// Best effort: `logs/startup-failure.json` (F07 §3.5).
 fn record_failure(paths: &Paths, failure: &StartupFailure, at: DateTime<Utc>) {
     let body = json!({
@@ -2443,6 +2465,15 @@ impl Booted {
         }
     }
 
+    /// What `GET /v2/harness` reads: the store and layout `/v2/changes`
+    /// uses.
+    fn harness_state(&self) -> crate::harness_route::HarnessState {
+        crate::harness_route::HarnessState {
+            store: self.changes.store.clone(),
+            layout: self.changes.layout.clone(),
+        }
+    }
+
     /// What `/v2/generations` reads, and the applier its rollback uses.
     fn generations_state(&self) -> crate::generations_api::GenerationsState {
         crate::generations_api::GenerationsState {
@@ -2498,9 +2529,8 @@ impl Booted {
         };
         let approvals = self.approvals_state();
         let changes = self.changes.clone();
-        let harness = crate::harness_route::HarnessState {
-            store: changes.store.clone(),
-            layout: changes.layout.clone(),
+        let sessions = crate::session_routes::SessionsState {
+            sessions: self.session_service.clone(),
         };
         ENDPOINTS
             .iter()
@@ -2537,8 +2567,11 @@ impl Booted {
                     (method, path) if path.starts_with("/v2/changes") => {
                         change_route(method, path, &changes)?
                     }
+                    (method, path) if path.starts_with("/v2/sessions") => {
+                        sessions_route(method.as_ref(), path, &sessions)?
+                    }
                     (_, "/v2/harness") => {
-                        get(crate::harness_route::get).with_state(harness.clone())
+                        get(crate::harness_route::get).with_state(self.harness_state())
                     }
                     (_, path) if path.starts_with("/v2/generations") => {
                         generations_route(path, &self.generations_state())?

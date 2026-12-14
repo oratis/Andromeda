@@ -1,0 +1,23 @@
+{
+  "_doc": "T11 §4.6, the v0.2.0 blocker from the #393 review: what a LISA file tool's path touches. LISA resolves it textually (path.resolve(cwd, p), capabilities/local.ts) and its Warden judges a mutation by two files (fileMutationTargets, classify.ts:288-307): the real path and the real parent joined with the final name. probe.mjs builds `tree` under a scratch root, asks LISA's fileMutationTargets for each case's `path` against <root>/<cwd>, and check.py requires `targets`. The gate's test (translate.rs, lisa_file_paths_touch_what_lisa_touches) builds the same tree and requires its translation of a write to name exactly `targets`. Paths are relative to the root; <root> in a case's path is the root.",
+  "tree": {
+    "dirs": ["app/x/y/z", "outside"],
+    "files": ["outside/target.txt", "app/x/y/z/deep.txt"],
+    "links": {
+      "app/l": "app/x/y/z",
+      "app/out": "outside",
+      "app/f": "outside/target.txt",
+      "outside/inlink": "app/x"
+    }
+  },
+  "cwd": "app",
+  "cases": {
+    "dot_dot_after_a_link_is_textual": {"path": "l/../../outside/x.txt", "targets": ["outside/x.txt"]},
+    "a_final_link_is_the_entry_and_its_target": {"path": "f", "targets": ["app/f", "outside/target.txt"]},
+    "a_linked_parent_is_followed": {"path": "out/new.txt", "targets": ["outside/new.txt"]},
+    "dot_dot_across_a_link": {"path": "out/../x/y", "targets": ["app/x/y"]},
+    "an_outside_link_into_the_workspace_is_both": {"path": "<root>/outside/inlink", "targets": ["app/x", "outside/inlink"]},
+    "a_file_through_a_link": {"path": "l/deep.txt", "targets": ["app/x/y/z/deep.txt"]},
+    "a_plain_file": {"path": "x/y/z/deep.txt", "targets": ["app/x/y/z/deep.txt"]}
+  }
+}
