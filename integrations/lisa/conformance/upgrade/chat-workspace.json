@@ -1,0 +1,21 @@
+{
+  "_doc": "T11 §4.6, #394 review: the directory LISA's Web server runs a turn's tools in, resolveChatWorkspaceRoot(header.cwd || process.cwd(), {homeDir, lisaHomes}) (warden/paths.ts:95-118, server.ts:6446). probe.mjs builds `tree` under a scratch root and asks LISA's resolveChatWorkspaceRoot for each case, with `home` as homeDir, `lisa_homes`, and the case's `configured` (default `configured`) as configuredRoot; check.py requires `root`. The gate's test (hook.rs, the_chat_workspace_is_lisas) builds the same tree and requires chat_workspace_root to give the same. Paths are relative to the root; <root> in a case is the root; a `root` that is absolute lies outside it.",
+  "tree": {
+    "dirs": ["home/lisa/.home", "work/proj", "elsewhere"],
+    "links": {"work/link": "elsewhere"}
+  },
+  "home": "home/lisa/.home",
+  "lisa_homes": ["home/lisa"],
+  "configured": "<root>/work/proj",
+  "cases": {
+    "a_plain_directory_is_its_real_path": {"cwd": "<root>/elsewhere", "root": "elsewhere"},
+    "a_linked_directory_is_its_target": {"cwd": "<root>/work/link", "root": "elsewhere"},
+    "the_file_system_root_is_broad": {"cwd": "/", "root": "work/proj"},
+    "an_ancestor_of_the_home_is_broad": {"cwd": "<root>/home", "root": "work/proj"},
+    "the_lisa_home_is_broad": {"cwd": "<root>/home/lisa", "root": "work/proj"},
+    "the_home_itself_is_broad": {"cwd": "<root>/home/lisa/.home", "root": "work/proj"},
+    "a_relative_directory_is_broad": {"cwd": "proj", "root": "work/proj"},
+    "a_configured_root_inside_the_lisa_home_is_not_used": {"cwd": "<root>/home", "configured": "<root>/home/lisa/ws", "root": "home"},
+    "a_broad_configured_root_is_not_used": {"cwd": "/", "configured": "<root>/home", "root": "/"}
+  }
+}

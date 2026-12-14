@@ -13,7 +13,7 @@ use std::process::{Command, Output, Stdio};
 use andromeda_core::{InstallLayout, Paths, PathsConfig, Principal};
 use andromeda_harness::store::{Digest, GenerationStore};
 use andromeda_runtime::audit::{AuditEvent, AuditSettings};
-use andromeda_runtime::audit_offline::{OfflineAudit, VolumeLock};
+use andromeda_runtime::audit_offline::{LockError, OfflineAudit, VolumeLock};
 use andromeda_runtime::chain::{ChainStart, ChainedLog};
 use serde_json::Value;
 
@@ -29,6 +29,36 @@ struct Volume {
     dir: tempfile::TempDir,
     config: PathBuf,
     paths: Paths,
+}
+
+/// `take`, waiting out only a hold naming this process (#376's race, as
+/// `state_root` and rescue's tests meet it): these tests run the `andromeda`
+/// binary, and a child forked just after another test dropped its last hold
+/// on a volume's lock keeps a copy of the descriptor, and with it the flock,
+/// until its exec closes it. Any other holder fails at once.
+fn locked<T, E: std::fmt::Display>(
+    take: impl Fn() -> Result<T, E>,
+    own_hold: impl Fn(&E) -> bool,
+) -> T {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match take() {
+            Ok(held) => return held,
+            Err(e) if own_hold(&e) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Whether `error` is a hold on the lock by this very process.
+fn held_by_me(error: &LockError) -> bool {
+    matches!(error, LockError::Held { holder: Some(pid), .. } if *pid == std::process::id())
+}
+
+fn take(paths: &Paths) -> VolumeLock {
+    locked(|| VolumeLock::take(paths), held_by_me)
 }
 
 /// A volume andromedad has started on (`started`), or an empty home.
@@ -97,7 +127,7 @@ impl Volume {
             .init_factory(&lock, &Digest::of(b"factory"), chrono::Utc::now())
             .unwrap();
         drop(lock);
-        let lock = VolumeLock::take(p).unwrap();
+        let lock = take(p);
         let mut audit =
             OfflineAudit::open(&lock, &AuditSettings::default(), chrono::Utc::now()).unwrap();
         audit
@@ -265,7 +295,7 @@ fn refusals_have_their_exit_codes() {
     assert_eq!(code(&out), 8, "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("verification failed"));
     // The lock held: andromedad (here, this test) runs.
-    let held = VolumeLock::take(&source.paths).unwrap();
+    let held = take(&source.paths);
     let out = source.state(
         &["export", source.dir.path().join("y.tar").to_str().unwrap()],
         true,
@@ -516,7 +546,10 @@ fn an_import_cut_short_is_resumed_first() {
         now: chrono::Utc::now(),
     };
     {
-        let (lock, _) = import::lock_volume(&target.paths, &accounts).unwrap();
+        let (lock, _) = locked(
+            || import::lock_volume(&target.paths, &accounts),
+            |e| matches!(e, andromeda_state::StateError::Lock(l) if held_by_me(l)),
+        );
         import::check_target(&lock, &target_settings()).unwrap();
         let staged = import::stage(
             &lock,
