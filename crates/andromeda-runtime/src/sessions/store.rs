@@ -1373,13 +1373,21 @@ pub struct SessionsVerifyReport {
     /// so nothing is dropped silently.
     pub torn_tails: Vec<SessionId>,
     /// Sealed call-index blocks of intact logs whose sidecar
-    /// (`calls/<block>.idx`, T03 §4.4.6) is missing: an online read
-    /// rebuilds one without a word, so they are counted, not flagged.
+    /// (`calls/<block>.idx`, T03 §4.4.6) is missing, counted, not flagged.
+    /// Benign causes: a crash between a block's seal and its file. A
+    /// session with no `calls/` at all (closed before the call index) is
+    /// not counted. An open session's files are written again at the next
+    /// start or when a lookup falls back to a full scan; a closed
+    /// session's never are.
     pub sidecars_missing: u64,
     /// Sidecars of intact logs that do not hold what the verified log
     /// yields for their block (`index_mismatch`). Informational: a sidecar
-    /// is untrusted and never decides, so the log stays intact; the next
-    /// online read of the session rebuilds the file.
+    /// is untrusted and never decides, so the log stays intact. Benign
+    /// causes: a failed sync after a block sealed (the writer cut back
+    /// records the file names) and startup recovery trimming records. An
+    /// open session's file is written again at the next start or when a
+    /// lookup falls back to a full scan; a closed session's never is, and
+    /// a file for no sealed block is never removed.
     pub index_mismatches: Vec<IndexMismatch>,
 }
 
@@ -1553,12 +1561,14 @@ impl SessionDirs {
             let events = dir.join(EVENTS);
             match File::open(&events) {
                 Ok(mut file) => {
+                    // Where its sidecars are if it closes during the walk.
+                    let moved = self.closed_dir(id);
                     return Some(verify_log(
                         &mut file,
                         &events,
                         *closed,
                         ring,
-                        self.call_block,
+                        (self.call_block, &moved),
                     ));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1755,7 +1765,7 @@ fn verify_log(
     events: &Path,
     closed: bool,
     ring: &andromeda_core::Keyring,
-    call_block: u64,
+    (call_block, moved): (u64, &Path),
 ) -> Verified {
     let (head, recovery) =
         match chain::verify_open(file, events, &ChainStart::genesis(), valid_line) {
@@ -1810,15 +1820,23 @@ fn verify_log(
     if closed && state.is_none_or(|s: SessionState| s.closed.is_none()) {
         return Verified::broken(head.seq, BrokenLogCode::FoldError);
     }
-    // A file for a block past this pass is judged only while the log has
-    // not grown since: andromedad may have sealed one meanwhile.
-    let still = file.metadata().is_ok_and(|m| m.len() == head.offset);
-    let dir = events.parent().unwrap_or(events);
+    // The sidecars where the session is now: a close during the walk
+    // moved its directory to `closed/`.
+    let found_at = events.parent().unwrap_or(events);
+    let dir = if found_at.exists() { found_at } else { moved };
+    let mut sidecars = builder.compare(dir);
+    // Block files past this pass are judged only if the log has not grown
+    // since, its length taken after `calls/` was listed: a block sealed
+    // before the listing shows here as growth (#454 review).
+    let beyond = std::mem::take(&mut sidecars.beyond);
+    if file.metadata().is_ok_and(|m| m.len() == head.offset) {
+        sidecars.mismatched.extend(beyond);
+    }
     Verified {
         records: head.seq,
         problem: None,
         torn,
-        sidecars: builder.compare(dir, still),
+        sidecars,
     }
 }
 

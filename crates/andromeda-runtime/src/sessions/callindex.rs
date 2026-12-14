@@ -210,6 +210,29 @@ fn read_capped(path: &Path, block: u64) -> std::io::Result<Option<Vec<u8>>> {
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
+/// A sidecar's bytes for the offline check, as [`read_capped`] but never
+/// following a link and never blocking: opened without following a link
+/// and non-blocking (a FIFO planted there would otherwise hang the open),
+/// and read only when it is a regular file. `None` when it is not one, or
+/// is larger than a block's list can be.
+fn read_sidecar(path: &Path, block: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let file = File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let limit = max_list_bytes(block);
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+
 /// Temporary block files a crash left behind.
 pub(super) fn remove_stale_temporaries(dir: &Path) -> std::io::Result<()> {
     let Ok(entries) = fs::read_dir(dir.join(CALLS_DIR)) else {
@@ -674,15 +697,18 @@ impl Builder {
     /// built, read only (T03 §4.3.5, the offline check: no anchors in
     /// memory, so the verified log is the reference). A missing file is
     /// counted; one that holds anything else (changed, truncated, not a
-    /// whole number of IDs, over a block's size) is a mismatch. With
-    /// `extra`, a block file for no sealed block is a mismatch too; without
-    /// it (the log grew after this pass, so a block may have sealed since)
-    /// such files are not judged. Temporaries a crash left (`.tmp`) and
-    /// other names are not sidecars.
+    /// whole number of IDs, over a block's size, not a regular file, or
+    /// unreadable) is a mismatch. Block files for no sealed block are
+    /// listed apart (`beyond`): the caller judges them only if the log has
+    /// not grown since this pass (a block may have sealed meanwhile).
+    /// Temporaries a crash left (`.tmp`) and other names are not sidecars.
+    /// A session with no `calls/` at all never had sidecars (closed before
+    /// the call index, release item 18): nothing is counted for it.
     #[must_use]
-    pub fn compare(&self, dir: &Path, extra: bool) -> Compared {
+    pub fn compare(&self, dir: &Path) -> Compared {
         let mut compared = Compared::default();
-        if self.broken {
+        let calls = dir.join(CALLS_DIR);
+        if self.broken || !fs::symlink_metadata(&calls).is_ok_and(|m| m.is_dir()) {
             return compared;
         }
         let found = |bytes: &[u8]| {
@@ -698,15 +724,15 @@ impl Builder {
                 expected: ids.len() as u64,
                 found,
             };
-            match read_capped(&block_file(dir, n), self.block) {
+            match read_sidecar(&block_file(dir, n), self.block) {
                 Ok(Some(have)) if have == want => {}
                 Ok(Some(have)) => compared.mismatched.push(mismatch(found(&have))),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => compared.missing += 1,
-                // Over a block's size, or unreadable.
+                // Over a block's size, not a regular file, or unreadable.
                 Ok(None) | Err(_) => compared.mismatched.push(mismatch(None)),
             }
         }
-        if extra && let Ok(entries) = fs::read_dir(dir.join(CALLS_DIR)) {
+        if let Ok(entries) = fs::read_dir(&calls) {
             let mut beyond: Vec<usize> = entries
                 .filter_map(Result::ok)
                 .filter_map(|e| block_number(&e.file_name().to_string_lossy()))
@@ -714,11 +740,11 @@ impl Builder {
                 .collect();
             beyond.sort_unstable();
             for n in beyond {
-                let found = read_capped(&block_file(dir, n), self.block)
+                let found = read_sidecar(&block_file(dir, n), self.block)
                     .ok()
                     .flatten()
                     .and_then(|have| found(&have));
-                compared.mismatched.push(SidecarMismatch {
+                compared.beyond.push(SidecarMismatch {
                     block: n as u64,
                     expected: 0,
                     found,
@@ -755,10 +781,12 @@ fn block_number(name: &str) -> Option<usize> {
 /// What [`Builder::compare`] found in a session's sidecars.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Compared {
-    /// Sealed blocks with no sidecar (a crash may leave that; an online
-    /// read rebuilds it without a word).
+    /// Sealed blocks with no sidecar.
     pub missing: u64,
     pub mismatched: Vec<SidecarMismatch>,
+    /// Block files for no sealed block of this pass: a mismatch only if the
+    /// log has not grown since (judged by the caller).
+    pub beyond: Vec<SidecarMismatch>,
 }
 
 /// A sidecar that does not hold what the verified log yields for its
@@ -770,8 +798,10 @@ pub struct SidecarMismatch {
     /// Call IDs the log yields for the block (0 for a file of no sealed
     /// block).
     pub expected: u64,
-    /// Call IDs the file holds; `None` when it is not a whole number of IDs,
-    /// is over a block's size, or cannot be read.
+    /// Call IDs the file holds; `None` when they cannot be counted: the
+    /// file is not a whole number of 16-byte IDs, is larger than a block's
+    /// list can be, is not a regular file (a link, a FIFO), or cannot be
+    /// read.
     pub found: Option<u64>,
 }
 
