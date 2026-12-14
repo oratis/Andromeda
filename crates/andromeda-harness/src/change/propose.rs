@@ -90,35 +90,109 @@ pub struct Proposal {
     pub digest: Digest,
 }
 
+/// One operation as the digest of §4.5 covers it: a put's op, domain,
+/// path, mode and content digest; a delete's op, domain and path. As
+/// served in a change record (`GET /v2/changes/{id}`) and a change item's
+/// details: a put's `size` is not covered and is ignored when read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DigestOp {
+    Put {
+        domain: Domain,
+        path: String,
+        mode: String,
+        sha256: Digest,
+    },
+    Delete {
+        domain: Domain,
+        path: String,
+    },
+}
+
+impl From<&Operation> for DigestOp {
+    fn from(op: &Operation) -> Self {
+        match op {
+            Operation::Put {
+                domain,
+                path,
+                mode,
+                sha256,
+                ..
+            } => Self::Put {
+                domain: *domain,
+                path: path.clone(),
+                mode: mode.clone(),
+                sha256: sha256.clone(),
+            },
+            Operation::Delete { domain, path } => Self::Delete {
+                domain: *domain,
+                path: path.clone(),
+            },
+        }
+    }
+}
+
+/// What the digest of §4.5 covers, read from a served change record or a
+/// change item's details: every other field there (title, rationale,
+/// session, state, a put's size, …) is ignored. For a client that checks
+/// the digest it is shown before it approves (Track C's `approvals
+/// approve`, release item 35).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DigestInput {
+    pub base_generation: GenerationId,
+    pub proposer: Submitter,
+    pub operations: Vec<DigestOp>,
+    pub classification: ChangeClassification,
+}
+
+impl DigestInput {
+    /// [`change_digest`] of these fields.
+    #[must_use]
+    pub fn digest(&self) -> Digest {
+        change_digest(
+            self.base_generation,
+            self.proposer,
+            &self.operations,
+            &self.classification,
+        )
+    }
+}
+
+/// The digest of §4.5, the one implementation: sha256 of the canonical
+/// JSON (keys sorted, `andromeda_core::encoding::canonical_json`) of
+/// `{base_generation, proposer, operations, classification}`, each
+/// operation as [`DigestOp`] serializes it (a put's op, domain, path, mode
+/// and sha256; a delete's op, domain and path), in the given order (a
+/// proposal's, sorted by domain and path). Title, rationale, session and
+/// sizes are not covered. An approval binds to it; apply (T08-8)
+/// recomputes it.
+#[must_use]
+pub fn change_digest(
+    base_generation: GenerationId,
+    proposer: Submitter,
+    operations: &[DigestOp],
+    classification: &ChangeClassification,
+) -> Digest {
+    let value = json!({
+        "base_generation": base_generation,
+        "proposer": proposer,
+        "operations": operations,
+        "classification": classification,
+    });
+    Digest::of(canonical_json::to_string(&value).as_bytes())
+}
+
 impl Proposal {
-    /// The digest of §4.5: sha256 of the canonical JSON of the base
-    /// generation, the operations (op, domain, path, mode, sha256) and the
-    /// classification.
+    /// The digest of §4.5: [`change_digest`] of this proposal.
     #[must_use]
     pub fn content_digest(&self) -> Digest {
-        let operations: Vec<serde_json::Value> = self
-            .operations
-            .iter()
-            .map(|op| match op {
-                Operation::Put {
-                    domain,
-                    path,
-                    mode,
-                    sha256,
-                    ..
-                } => json!({"op": "put", "domain": domain, "path": path, "mode": mode, "sha256": sha256}),
-                Operation::Delete { domain, path } => {
-                    json!({"op": "delete", "domain": domain, "path": path})
-                }
-            })
-            .collect();
-        let value = json!({
-            "base_generation": self.base_generation,
-            "proposer": self.proposer,
-            "operations": operations,
-            "classification": self.classification,
-        });
-        Digest::of(canonical_json::to_string(&value).as_bytes())
+        let operations: Vec<DigestOp> = self.operations.iter().map(DigestOp::from).collect();
+        change_digest(
+            self.base_generation,
+            self.proposer,
+            &operations,
+            &self.classification,
+        )
     }
 
     /// Recompute `digest`.

@@ -176,11 +176,11 @@ pub fn tools() -> Vec<Tool> {
             handler: change_status,
         },
         Tool {
-            name: "andromeda_change_withdraw",
+            name: "andromeda_change_retract",
             description: ANDROMEDA_CHANGE_WITHDRAW,
             input_schema: schema(&json!({"change": uuid_schema()}), &["change"]),
             read_only: false,
-            handler: change_withdraw,
+            handler: change_retract,
         },
         Tool {
             name: "andromeda_generation_list",
@@ -640,12 +640,12 @@ fn change_status(context: &CallContext<'_>, input: &Value) -> Value {
     }
 }
 
-fn change_withdraw(context: &CallContext<'_>, input: &Value) -> Value {
-    let mut output = Output::new("andromeda_change_withdraw");
+fn change_retract(context: &CallContext<'_>, input: &Value) -> Value {
+    let mut output = Output::new("andromeda_change_retract");
     let run = || {
         let object = arguments(input, &["change"])?;
         let id = required(uuid(object, "change")?, "change")?;
-        let session = session(context, "andromeda_change_withdraw", input)?;
+        let session = session(context, "andromeda_change_retract", input)?;
         context
             .request(
                 Method::Post,

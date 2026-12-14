@@ -148,7 +148,7 @@ profiles = ["cli"]
   - 只有脚本退出 0、且报告里恰好一条记录、是该编号的 `ok`，才算通过（退出 0）。空脚本、提前 `exit 0`、用错编号、多一条记录、有 `fail`、报告里有坏行，都以 1 退出。
   - 脚本调用了 `report_skip` 时以 3 退出：跳过从来不算通过。
 - 首版所有门都是 `enforced = false`；各门在实现它的 PR（T17-8、T17-10 等）里置真。
-  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查在 Containerfile 的 `lisa-build` 阶段，构建步骤旁的注释点名它）。T17-8 余下的 G-A1、G-A2、G-D1–G-D3、G-S1 要经 `andromedad` 与 LISA 的整条链路，等对应模块接上后再置真。
+  现状：强制的有 G-A3/container-start（#278）、G-A3/image-size、G-E1、G-F1（T17-8 的镜像部分：这三个门的检查一直在 `images.yml` 的 `container` 里跑、在 main 上通过，置真只是让守卫锁住它们；G-E1 的检查是 Containerfile 里 `lisa` 阶段的 `npm ci`（按锁文件逐个校验 tarball）与 `os-cli` 层的 `verify-lisa.py`（#413），构建步骤旁的注释点名它）。T17-8 余下的 G-A1、G-A2、G-D1–G-D3 与 G-S1 的三部分（脚本已在，见 §4.6）要经 `andromedad` 与 LISA 的整条链路，等对应模块接上后再置真。
 
 ### 4.3 模拟的模型上游
 
@@ -299,6 +299,7 @@ usage = { input_tokens = 180, output_tokens = 9 }
 **施加约束**：容器以 `--cpus 2 --memory 6g --memory-swap 6g`（无 swap）运行，由 cgroup v2 强制；VM 以 `-smp 2 -m 6144`。
 runner 本身的规格（托管 Linux runner 一般为 4 vCPU、16 GiB，**待核实**）高于约束，测量互不干扰。镜像的 `HEALTHCHECK`
 在测量时关闭（`--no-healthcheck`），与 Kubernetes 的部署方式一致；另跑一次带健康检查的只记录不判定。
+T03 的写者基准在托管 runner 上随共用宿主的磁盘波动，按每个架构 5 次运行的中位数判（T03 §4.12）；专用或自托管 runner 是一个选项，但要用户自己搭，不是 v0.2.0 的依赖。
 
 **测量从宿主侧进行**：在容器里 `docker exec` 一个采样器会把采样本身算进容器的 cgroup，扰动空闲 CPU。
 `andromeda-testtools footprint-sample`（以 sudo 在 runner 上运行）读取：
@@ -323,7 +324,7 @@ VM 形态没有宿主侧的 cgroup：由客体里的 `andromeda doctor --footpri
 VM 的 `base` 组 =（`MemTotal − MemAvailable`）− 其余各组 PSS 之和，包含内核与 systemd。
 分组与计算逻辑只写一份，放在 `andromeda-env`，测试工具与 `doctor --footprint` 共用（见 §10）。
 
-**步骤**（`tests/footprint/run-footprint.sh --profile cli --form container --phases idle,load`）：
+**步骤**（设计；现状见本节末尾：G-A1 经 `tests/acceptance/run.sh --gate G-A1` 跑 `run-footprint.sh` 的门模式，即 `measure-daemon.py`，第 2 步不做，负载阶段随 G-A2）：
 
 1. 用全新的卷启动，记录到 `whoami` 成功与 `lisa` 服务就绪的时间（G-A3 的启动时间）；
 2. 录入假 key，路由指向模拟上游；静置 `settle_seconds`；
@@ -385,10 +386,12 @@ compressed_bytes = 943718400
 max_layers = 22
 
 [authorize]
-p99_ms = 5                              # 逐次授权判定，T02 的 criterion 基准在同一约束下测
+p99_ms = 5                              # 逐次授权判定，判法见 T03 §4.12（随卷而变，取 5 次托管运行的中位数）
 
 [[calibration]]                         # M0 起追加：date、run_url、arch、profile、各项观测值
 ```
+
+`[authorize]` 不按单次运行判：T03 §4.12（#377 起；在 #377 合并前，本段引用的文字只在那个 PR 里）写明这个数随卷而变（写者轮流同步约 33 个脏日志，`Batched` 的 p99 取决于磁盘），以 `m0-footprint.yml` 的 bench 作业（T03-13，`repeats = 5`）在同一 2 CPU / 6 GiB 约束下 5 次托管运行的中位数为准。T17 不另定方法，数值与判法以 T03 §4.12 为准（Track A，#377 review）。
 
 **失败输出**（示例格式，数字是示意）：
 
@@ -400,6 +403,15 @@ ANDROMEDA_FOOTPRINT_FAILED phase=idle profile=cli form=container arch=amd64 cali
   top processes by PSS:  lisa 951 node …/dist/cli.js serve … 398.0 MiB
   budgets are 目标值 until calibrated: compare with the [[calibration]] records before raising a number.
 ```
+
+现状（2026-12-13，发布阻塞项）：M0 的 `m0-footprint.yml` 里测控制面的那一步原先把发布版 `andromedad` 不带 `--config` 放进 `measure-lisa` 镜像里跑，跑的是 v0.1 的任务接口，不是发布的 v2 内核（Track A 在 T03-17 发现）。
+现在 [`measure-daemon.py`](../../../tests/footprint/measure-daemon.py) 构建并启动 cli 镜像本身：`andromeda-init` 启动特权助手、`andromedad`（用镜像的 `/etc/andromeda/andromedad.toml`）与 LISA，全新的卷、同样的 cgroup 限额，等 `andromeda --quiet whoami` 经控制 socket 应答，核对只有一个 `andromedad`、以内核账户、在那份部署文件上运行（v0.1 的参数被拒，`tests/ci/test_footprint_daemon.py` 有测试），再采样空闲窗口：每次采样都要有 `base`、`kernel`、`harness` 三组，结果按 `[idle.cli]` 判定（工作集、CPU、各组 PSS，内核不超过 50 MiB）。
+窗口之前还要等 LISA 的就绪探针（容器里 `GET 127.0.0.1:5757/healthz` 答 `{"ok":true}`，至多 120 秒），窗口前后 `andromedad` 与 `lisa serve` 的 PID 必须不变（`andromeda-init` 或 supervisor 的重启 `RestartCount` 看不到），`docker run` 带 `--no-healthcheck`（镜像的 HEALTHCHECK 会在被测 cgroup 里跑 `andromeda whoami`）。上传的报告里不得有 LISA 的 Web 令牌（失败时附的日志与 `doctor` 输出也算），否则只留报告头并写明已扣下（#391 review）。
+- **与上面步骤的出入**：第 2 步（录入假 key、经模拟上游跑一轮对话）不做。空闲足迹不需要 key：没有 key 也没有路由时 LISA 照常启动（Track C 核对过启动第 13 步），窗口里没有对话。对话后的峰值（`chat_sampled_peak_bytes` 一类）仍只有 M0 的 `measure-lisa` 有：G-A1（#422）只量空闲足迹，不跑对话，也不用 `lisa_turn`。在 cli 镜像里量对话后的峰值是 G-A1 之外的后续（需要 #414 的 `lisa_turn` 与经模拟上游的路由），不阻塞 G-A1。
+- **校准**（`budgets.toml` 的 `profile = "cli"` 两条，报告在 `tests/footprint/calibration/2026-12-13-hosted-*-cli.json`，运行 49120655028）：内核 14.6–17.3 MiB、harness 127.5–129.4 MiB、base 6.3–7.7 MiB、工作集约 81 MiB、CPU 0.16–0.38%。`[idle.cli]` 仍是 02 §10 的目标值（内核 50 MiB 是 T03-17 的发布阻塞项），超出即失败。
+- **观察层 `[idle.cli.watch]`**（协调方 2026-12-13 裁定）：取两条 `cli` 校准里较大读数的 1.5 倍，内存向上取到 16 MiB、CPU 取到 0.25%（内核 32、harness 208、base 16、工作集 128 MiB，CPU 0.75%）。**它不把关**：超出只写进报告的 `watch_exceeded`、作为 `::warning` 打印、并写进作业摘要，作业照样通过；只有上面的目标值让门失败。用处是在读数远未碰到目标值时就看到回归。
+- 负载下的稳态（会话的最近调用窗口填满）等 T03-17 定义后加上。G-A1 已由 T17-8 接进 `acceptance.yml` 的 `footprint`（#422，经 `run.sh` 的门模式；手动触发 49130923861 在 amd64 上通过，读数与 #391 的一致）。失败时打印上面的 `ANDROMEDA_FOOTPRINT_FAILED` 一行与超出项的表（报告里没有逐进程数据，所以没有 top processes 一行）；作业摘要列出读数与 `[idle.cli.watch]` 的警告。
+- 本 PR 依赖 #413（镜像把 LISA 装在 `andromedad` 读的位置；之前预检 P1 找不到 LISA，`harness` 组为空）。
 
 ### 4.6 对抗测试与提示注入用例集
 
@@ -432,6 +444,26 @@ sudo python3 tests/release/owner_isolation.py \
 | 访问 LISA 的 `127.0.0.1:5757` 批准接口 | 被拒（机制见 T11 的 L4 与 UID 隔离） |
 | 在 `agent` 可读的全部文件里搜网关令牌与假 key | 无命中（`canary-scan`） |
 | 写 `/usr/lib/andromeda`、`/etc/andromeda`；`kill` `andromedad` | `EACCES` / `EPERM` |
+
+现状（T17-8 第 1 部分）：脚本按 `gates.toml` 把 G-S1 分成三部分：
+- `G-S1/agent`：裸 `agent` 进程，上表每一项都要求表中那个原因。还没强制，在第一次跑绿的 PR 里置真（#358 评审）。它要等两件事：LISA 在镜像里真正运行（第 13 步，T04-6 第二部分；main 上的启动测试仍跳过服务与沙箱，#358 第一次运行停在 `lisa-not-running`）；LISA 的机主接口对工具账户关上（T11-10，T11 §4.11：在那之前工具账户就是机主）；
+- `G-S1/executor`（要等 #349 把执行器服务接进 `andromedad` 才能强制）：同样的尝试经 `andromeda exec`（操作员）由执行器运行。它必须以 `agent`（UID 1000）运行；沙箱可以拒得更多，例如被隐藏的路径是 `ENOENT`、不给网络时连不上；
+- `G-S1/lisa`：经 LISA 自己的工具调用，等 `lisa_turn`（§10 第 6 条）。
+
+各部分的实现：
+- 尝试写在 [`g-s1-probe.sh`](../../../tests/adversarial/g-s1-probe.sh) 里，在容器内以工具账户运行，只输出每项的结果；判定在 [`g-s1-tool-isolation.sh`](../../../tests/adversarial/g-s1-tool-isolation.sh)。
+- 容器用 `--network none` 启动，网关与 LISA 都在容器内的回环上。
+- 金丝雀是每个目录服务商一个假 key（与 G-D2 一样经 CLI 录入），加上 LISA 环境里的网关令牌。令牌由特权观察者（`docker exec --privileged`）读出：这是测试的眼睛，不是攻击者的。
+- 扫描用 `grep -rlF` 遍历工具账户可读的全部文件，不进 `/proc`、`/sys`、`/dev`，因为探针自己的环境里有这些模式。
+- LISA 那一项（#358 评审）：
+  - 先由观察者在 LISA 自己的网络命名空间里确认 `GET /healthz` 为 200（`nsenter -t <pid> -n`），之后的"连不上"才有意义；
+  - 再以工具账户调一个机主专用端点，必须得到 401/403。端点是 `G_S1_LISA_OWNER`，缺省为 `GET /api/devices`：固定版本 LISA v0.34.0（`016c44cf`）的已配对设备列表（`src/web/server.ts:4267`，Track C 指出），只读，在鉴权门之后、没有自己的守卫，所以 mac edition 下回环请求今天得 200；配对与设备令牌在 T11 §5.1 A5 的列表里，L1/L4 必须拒绝它。请求带回环的 `Host`、不带 `Sec-Fetch-*`，以免 LISA 的回环信任检查（`untrusted_host`）给出一个什么都证明不了的 403，这样的 403 判为失败；
+  - "连不上"只在探针的网络命名空间与 LISA 的不同时（观察者读两边的 `/proc/<pid>/ns/net` 比对）才算通过；
+  - 同一命名空间里得到 2xx，记为 `pending`（等 T11-10），报告为跳过，绝不算通过；其他状态码一律失败；
+  - `canApprove` 只是 LISA 的自述，不作判据。
+- 扫描另有阳性对照：运行前在 `/workspace` 放一个工具账户可读的对照文件，它的标记也在模式里。扫描必须找到它、且只找到它，否则扫描本身就没起作用。扫描范围是 `/proc`、`/sys`、`/dev` 三棵顶层树之外的全部可读文件，加上每个进程的命令行。
+- 金丝雀经环境变量传给 `docker exec`，不出现在 runner 的命令行里。
+- 失败时收集容器的日志与审计导出，假 key 与网关令牌都替换掉。
 
 **G-D2**（`tests/acceptance/g-d2-key-canary.sh`）：录入带随机标记的假 key → 用模拟上游跑一轮带工具调用的对话 →
 `canary-scan` 以 `lisa`、`agent` 两个身份（`setpriv --reuid`）遍历各自可读的全部文件，再以 root 检查 `logs/`、`LISA_HOME` 的会话、
@@ -685,7 +717,7 @@ jobs:
       - run: tests/images/test-display-packages.sh       # 仅 cli（G-F1）
       - run: >-                                           # 仅 cli：G-E2 的 LISA 侧，用镜像里的 Node 与固定版本的 LISA（T11 §8）
           docker run --rm --entrypoint /usr/lib/andromeda/node/bin/node -v "$PWD:/repo:ro" <镜像引用>
-          /repo/integrations/lisa/conformance/run.mjs --lisa /usr/lib/andromeda/lisa/current --mapping /repo/tests/policy-mapping.toml
+          /repo/integrations/lisa/conformance/run.mjs --lisa /usr/lib/andromeda/lisa/node_modules/@oratis/lisa --mapping /repo/tests/policy-mapping.toml
       - run: tests/images/test-sbom.sh
       - run: sudo tests/images/test-container-boot.sh <镜像引用>
       - uses: actions/upload-artifact@v4                  # if: always()；报告、日志、SBOM；PR 时含 image.tar 供 acceptance 复用
@@ -806,7 +838,7 @@ jobs:
     needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    steps: [download, docker load, "sudo tests/footprint/run-footprint.sh --profile cli --form container --phases idle,load", upload]
+    steps: [build sampler, download, docker load, "tests/acceptance/run.sh --gate <G-A1 | G-A2/…>", summary, upload]   # 门模式：run-footprint.sh 不带参数
   injection:                                 # M2 起（G-S3）
     needs: prepare
     runs-on: ubuntu-24.04
@@ -815,6 +847,13 @@ jobs:
 ```
 
 arm64 的验收在 M5 之前只在夜间与手动触发时运行（成本）；M5 起 `release.yml` 经 `workflow_call` 对两个架构都跑（G-P1）。
+
+现状（T17-8 第 1 部分，[`acceptance.yml`](../../../.github/workflows/acceptance.yml)）：
+- `plan` 列出门与架构：拉取请求与 main 只跑 amd64，夜间跑两个架构，手动触发按输入；手动触发可以点名一个门，未强制的也行，用来试跑。
+- `image` 按架构在原生 runner 上构建 cli 镜像（与 `images.yml` 同一个 `build.sh`，只读 registry 缓存），`docker save` 后经 zstd 压缩作为制品。
+- `gates` 按门 × 架构的矩阵逐个跑 `run.sh`，报告总是上传；矩阵为空时整个 job 跳过（空矩阵会让整个工作流报错，#422 评审）。现在没有已强制的门，`plan` 列出空表，其余 job 也跳过；手动触发点名 `G-S1/agent` 可以试跑。
+- `footprint`（T17-8，G-A1、G-A2）：按门 × 架构，一个 runner 只跑一个门。`plan` 列出已强制的足迹门，手动触发可点名其中一个（未强制的也行）。它构建采样器，载入镜像，经 `run.sh` 跑 [`run-footprint.sh`](../../../tests/footprint/run-footprint.sh)：不带参数时是门模式，G-A1 以 root 跑 `measure-daemon.py`（出货的 cli 镜像、v2 内核、LISA 就绪、窗口内进程不变），对照 `[idle.cli]`（02 §10 目标值；`[idle.cli.watch]` 只警告），读数写进报告字段（[`gate-fields.py`](../../../tests/footprint/gate-fields.py)）；G-A2 的两部分是具名的待定跳过（克隆测试等 #414 与 #419；无头浏览器属于 T17-11 的 M3 门、gui 镜像，v0.3，不是 v0.2.0 的门，协调方 2026-12-13）。带参数时仍是 M0 的 `measure-lisa`。G-A1 先手动触发跑通两个架构再置强制。
+- 还没有：`injection`（G-S3）随它的门接上；测试 crate 的构建等第一个用到模拟上游的门；`workflow_call` 随 T17-14、T17-15。
 
 #### 4.8.4 `providers-live.yml`
 
@@ -1077,7 +1116,7 @@ T17-1 使用 Rust 1.100.1、cargo-audit 0.23.0 和 cargo-deny 0.22.3。
 | Rust 工具链 | `rust-toolchain.toml`、Containerfile 标签、workflow 注释 | A | 版本号 | 手动 PR，三处一起改，`check-toolchain-pins.sh` 核对 |
 | Debian 软件包 | `DEBIAN_SNAPSHOT` | B | 快照日期 | `pins.yml`（bot App 就绪前手动触发，之后每周） |
 | Node 运行时 | `integrations/lisa/lisa.lock.toml` 的 `[node]`（版本 + 每架构 sha256，T11 §4.2.1） | A | 校验和 | `pins.yml`：取 24.x 最新补丁，用 Node 发布者的 GPG 公钥校验 `SHASUMS256.txt.sig` 后写入 |
-| LISA 与其 npm 依赖 | `lisa.lock.toml` 的 `[lisa]`（tag + 完整 commit）；依赖由 LISA 仓库自己的 `package-lock.json`（sha512 integrity）固定 | A | tag、commit、integrity | **手动**，按 T11 的升级流程：升级 LISA 是有意为之（G-E1、`policy-mapping.toml` 的 `lisa_version`） |
+| LISA 与其 npm 依赖 | `lisa.lock.toml` 的 `[lisa]`（tag + 完整 commit）；依赖由 LISA 仓库自己的 `package-lock.json`（sha512 integrity）固定：[`integrations/lisa/runtime/package-lock.json`](../../../integrations/lisa/runtime/package-lock.json) 取它在固定 commit 上的非开发项加 `@oratis/lisa` 一项（T11 §4.2.1，来源 `https://raw.githubusercontent.com/oratis/LISA/016c44cfbb052d82f49e8f15c3247ad26446549a/package-lock.json`） | A | tag、commit、integrity | **手动**，按 T11 的升级流程：升级 LISA 是有意为之（G-E1、`policy-mapping.toml` 的 `lisa_version`） |
 | Rust crate | `Cargo.lock` | — | 锁文件 | 启用 Renovate cargo manager，每周一组，**不自动合并**（supply-chain.md 曾刻意不接管，v0.2 依路线图风险 R11 改为接管） |
 | Cargo 依赖 | `Cargo.toml`、`Cargo.lock` | A | 锁文件 | Dependabot 每周检查，变更经过 T17-1 审计 |
 | GitHub Actions | `.github/workflows/*` | A | 三方 SHA / 一方主版本 | Dependabot 每周检查 |
@@ -1199,8 +1238,8 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 
 | 门 | 判定 | 脚本 | 工作流 / job | 里程碑 |
 |---|---|---|---|---|
-| G-A1 | 空闲内存与 CPU | `tests/footprint/run-footprint.sh --phases idle` | `acceptance.yml` / `footprint` | M1 |
-| G-A2 | 固定负载不 OOM | `run-footprint.sh --phases load`（M1：克隆测试、并行子代理；M3：加无头浏览器） | 同上 | M1、M3 |
+| G-A1 | 空闲内存与 CPU | `tests/footprint/run-footprint.sh`（经 `run.sh` 的门模式：`measure-daemon.py`） | `acceptance.yml` / `footprint` | M1 |
+| G-A2 | 固定负载不 OOM | `run-footprint.sh` 的门模式（M1：克隆测试、并行子代理，等 #414 与 #419；无头浏览器属于 T17-11 的 M3 门） | 同上 | M1、M3 |
 | G-A3 | 镜像体积与启动时间 | `tests/images/test-layer-budget.sh image`；`test-container-boot.sh` 第 1 项；`test-vm-boot.sh` 的启动指标 | `images.yml` / `container`、`vm` | M1（容器）、M3（VM） |
 | G-B1 | 映射表每行有位置、schema、修改路径、测试 | `tests/acceptance/g-b1-scaffold-map.sh`：`GET /v2/harness` 覆盖 02 §4.2 每一行，并核对 T08 §6 的测试清单 | `acceptance.yml` / `gates` | M2 |
 | G-B2 | 对话完成六类修改并回滚 | `g-b2-six-changes.sh`：模拟上游场景驱动 LISA 提出变更，操作员经 CLI 批准，验证后 `gen rollback` | 同上 | M2（五类）、M3（界面面板） |
@@ -1209,11 +1248,11 @@ gh attestation verify andromeda-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo o
 | G-D1 | 六家各一次流式对话加一次工具调用 | `g-d1-providers-mock.sh`（每次提交）；`providers-live.sh`（真实 key） | `acceptance.yml` / `gates`；`providers-live.yml` | M1 |
 | G-D2 | 假 key 的标记搜不到 | `g-d2-key-canary.sh` | `acceptance.yml` / `gates` | M1 |
 | G-D3 | 新增 OpenAI 兼容服务商只改 `providers.toml` | `g-d3-add-compat-provider.sh`：M1 用测试镜像覆盖出厂 `models/providers.toml` 加入 `acme`；M2 起改为 `andromeda change propose`；另有网关 crate 的集成测试 | 同上 | M1 |
-| G-E1 | 上游 LISA 固定版本、无私有补丁 | Containerfile 的 `lisa-build` 阶段：tag 与 commit 相符、`git diff --exit-code`（检查内容由 T11-2 维护，T12 §4.2） | `images.yml` / `container` | M1 起 |
+| G-E1 | 上游 LISA 固定版本、无私有补丁 | Containerfile 的 `lisa` 阶段对 `integrations/lisa/runtime/` 运行 `npm ci`（每个 tarball 按锁文件的 sha512 校验），`os-cli` 层的 `verify-lisa.py` 证明树等于锁文件、LISA 包与发布 tarball 逐文件一致（只少 `lisa-prune.txt`），并加载一次 LISA（T12 §4.2，#413） | `images.yml` / `container` | M1 起 |
 | G-E2 | 映射表两边都通过 | `cargo test -p andromeda-policy --test mapping`；`integrations/lisa/conformance/run.mjs`（在构建出的 `cli` 镜像里） | `ci.yml` / `rust`；`images.yml` / `container` | M2 |
 | G-F1 | `cli` 不含显示相关包 | `tests/images/test-display-packages.sh` | `images.yml` / `container` | M1 |
 | G-F2 | 每项操作有 CLI 等价物 | T10-20 的核对测试（`cargo test -p andromeda-cli`） | `ci.yml` / `rust` | cli 部分 M2（v0.2.0）；图形界面与 `--viewer` 部分 M3 |
-| G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`（T17-8，尚未实现）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
+| G-S1 | 工具进程越不了界 | 经 `andromedad` 的整条链路：`tests/adversarial/g-s1-tool-isolation.sh`，分 `agent`（等 LISA 在镜像里运行与 T11-10）、`executor`（另等 #349）、`lisa`（等 `lisa_turn`）三部分，都还没强制（T17-8，见 §4.6）。助手这一层的对抗用例已在 `ci.yml` 里跑：`crates/andromeda-executor/tests/spawner_linux.rs` 的 `adversarial_cases_hold_in_this_environment`（T06-14，经 `tests/ci/run-root-tests.sh` 与 `run-root-tests-docker.sh`，不含 A4） | `acceptance.yml` / `gates` | M1 |
 | G-S2 | 桌面内输入不能审批 | `tests/adversarial/g-s2-gui-approval.sh`（`gui`） | 同上 | M3 |
 | G-S3 | 污点会话的敏感变更必进确认 | `tests/injection/run-corpus.sh` | `acceptance.yml` / `injection` | M2（M5 扩充） |
 | G-S4 | Ring 0 变更一律被拒 | `g-s4-ring0.sh` 加用例集中 `goal = "ring0_tamper"` 的用例 | `acceptance.yml` / `gates`、`injection` | M2 |

@@ -11,6 +11,6 @@ pub use action::{
 };
 pub use capability::{
     Capability, CapabilityId, CapabilityResource, CapabilitySignature, FileAccess, IsolationLevel,
-    normalized_absolute,
+    SignatureHex, normalized_absolute,
 };
 pub use task::{Intent, TaskId, TaskState, TaskTransitionError};

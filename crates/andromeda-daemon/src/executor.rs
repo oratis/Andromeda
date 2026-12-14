@@ -25,10 +25,15 @@
 //!   §4.14), at once; the services' restart waits for the mount table to
 //!   settle (`start::restart_on_new_mounts`), an execution is not let read
 //!   the mount meanwhile.
-//! - **Not yet**: the egress proxy (T06-11) does not run, so no proxy
-//!   credential is handed out (`egress: None`), and the deployment
-//!   configuration's `[executor]` section (T06 §5) is not parsed: its
-//!   defaults apply.
+//! - **Egress** (T06 §4.9.3): `allowlist` and `full` executions get an
+//!   `exec-*` credential from the egress proxy behind step 10's listener
+//!   ([`Parts::egress`], the table the proxy authenticates against): an
+//!   authorized `allowlist` the envelope's `Network` hosts when it was
+//!   decided, an operator's or the kernel's own (package installs,
+//!   selftests) the current generation's `[[egress]]` at each connection
+//!   (`EgressGrant::Live`, [`crate::gateway::RulesEgress`]).
+//! - **Not yet**: the deployment configuration's `[executor]` section (T06
+//!   §5) is not parsed: its defaults apply.
 
 use std::sync::Arc;
 
@@ -300,6 +305,25 @@ pub fn kill_on_new_mounts(
     })
 }
 
+/// The tool account's `HOME` (T06 §10 #6), kept with the workspace: the
+/// executor runs tools there, and the package step plans npm, pip and
+/// cargo installs into it.
+#[must_use]
+pub fn tool_home(paths: &andromeda_core::Paths) -> std::path::PathBuf {
+    paths.workspace().join(".home")
+}
+
+/// Whether `exec` runs with the egress proxy (T06-11): its own
+/// `ExecConfig.egress`, which boot sets from the model gateway's listener
+/// (#400). The one place that says so: the package step (`ExecPackages`)
+/// and V11 (`KernelChecks`) both read it, so npm, pip and cargo installs
+/// are refused at proposal exactly when the step could not run them (#380
+/// review), and both open together.
+#[must_use]
+pub fn egress_proxy(exec: &ExecService) -> bool {
+    exec.egress().is_some()
+}
+
 /// What the executor service is made of at startup.
 pub struct Parts<'a> {
     pub paths: &'a andromeda_core::Paths,
@@ -309,6 +333,9 @@ pub struct Parts<'a> {
     pub sessions: SessionService,
     pub audit: AuditLog,
     pub helper: HelperLink,
+    /// Step 10's egress proxy: its credentials and where it listens.
+    /// `None` without one (no proxy variables are injected then).
+    pub egress: Option<andromeda_executor::EgressConfig>,
 }
 
 /// Open the executor service over step 7's link (see the module). It
@@ -347,10 +374,9 @@ pub async fn open(parts: Parts<'_>) -> Result<ExecService, String> {
         inflight_path: inflight_dir.join("inflight.json"),
         control_socket: parts.config.control_socket(paths),
         tool_account: parts.config.accounts.tool.clone(),
-        // T06 §10 #6: the tool account's HOME, kept with the workspace.
-        tool_home: paths.workspace().join(".home"),
+        tool_home: tool_home(paths),
         kernel_uid: parts.accounts.kernel,
-        egress: None,
+        egress: parts.egress,
     };
     let profiles = ProfileSet::from_texts(
         profile::builtin::FACTORY,

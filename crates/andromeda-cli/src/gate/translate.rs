@@ -119,8 +119,8 @@ const ANDROMEDA_QUERY_TOOLS: [&str; 16] = [
     "andromeda_change_apply",
     "andromeda_change_preview",
     "andromeda_change_propose",
+    "andromeda_change_retract",
     "andromeda_change_status",
-    "andromeda_change_withdraw",
     "andromeda_exec_signal",
     "andromeda_exec_wait",
     "andromeda_generation_diff",
@@ -143,7 +143,7 @@ pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Actio
         ));
     }
     let actions = if let Some(rest) = tool.strip_prefix("mcp__andromeda__") {
-        andromeda_mcp(rest, input, cwd)?
+        andromeda_mcp(rest, input, cwd, &layout_paths())?
     } else if let Some(rest) = tool.strip_prefix("mcp__") {
         other_mcp(rest)?
     } else if let Some(row) = row(tool) {
@@ -165,9 +165,13 @@ pub(crate) fn actions(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Actio
         }
         from_row(tool, row, input, cwd)?
     } else {
+        // A tool the table does not list (a plugin, an executable skill, a
+        // newer builtin): Warden's reading of its name is the operation, so
+        // `purchase` and `credential` stay `human_only`; the service keeps
+        // the tool apart from every other (a grant names one service).
         vec![Action::ExternalCall {
-            service: "lisa".to_owned(),
-            operation: tool.to_owned(),
+            service: format!("lisa.{tool}"),
+            operation: super::warden::category(tool).to_owned(),
         }]
     };
     for action in &actions {
@@ -232,7 +236,12 @@ fn from_row(tool: &str, row: &Row, input: &Value, cwd: &Path) -> Result<Vec<Acti
             let action = input.get("action").and_then(Value::as_str).unwrap_or("");
             vec![Action::ExternalCall {
                 service: "github".to_owned(),
-                operation: if read_like(action) { "read" } else { "publish" }.to_owned(),
+                operation: if GITHUB_READS.contains(&action) {
+                    "read"
+                } else {
+                    "publish"
+                }
+                .to_owned(),
             }]
         }
         Kind::ExecuteProgram | Kind::Scheduled => vec![execute_program(row, tool, &folded()?)],
@@ -275,15 +284,28 @@ const MAX_EXEC_SECONDS: u64 = 3600;
 
 /// Tools of the `andromeda` MCP server (T09 §4.5.1): `andromeda_exec` runs
 /// a command; the closed list of the others query or go through the change
-/// pipeline, where the real decision is made. Any other name under
+/// pipeline, where the real decision is made. A tool of the current
+/// generation (T09 §4.6, read through `paths`' `harness` link) runs the
+/// `Execute` its manifest describes, the one `andromeda mcp serve` sends
+/// ([`andromeda_harness::tool_call::call`]); a manifest that does not
+/// validate, or an input it cannot pass, is refused. Any other name under
 /// `mcp__andromeda__` (for example a user-configured server that reuses the
 /// name) is an external call like any third-party tool.
-fn andromeda_mcp(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, Refusal> {
+fn andromeda_mcp(
+    tool: &str,
+    input: &Value,
+    cwd: &Path,
+    paths: &Paths,
+) -> Result<Vec<Action>, Refusal> {
     if ANDROMEDA_QUERY_TOOLS.contains(&tool) {
         return Ok(vec![Action::Reason]);
     }
     if tool != "andromeda_exec" {
-        return other_mcp(&format!("andromeda__{tool}"));
+        return match andromeda_harness::tool_call::call(paths, tool, input) {
+            Ok(Some(call)) => Ok(vec![call.action]),
+            Ok(None) => other_mcp(&format!("andromeda__{tool}")),
+            Err(reason) => Err(refuse("invalid_tool_input", reason)),
+        };
     }
     let invalid = |message: String| refuse("invalid_tool_input", message);
     let fields = input
@@ -360,10 +382,20 @@ fn andromeda_mcp(tool: &str, input: &Value, cwd: &Path) -> Result<Vec<Action>, R
     Ok(vec![action])
 }
 
+/// The `github` actions Warden counts as reads (`GITHUB_READ_ACTIONS`,
+/// `classify.ts`); any other action, an unknown one included, publishes.
+const GITHUB_READS: &[&str] = &[
+    "issue_list",
+    "issue_view",
+    "pr_view",
+    "run_list",
+    "run_view",
+    "release_list",
+];
+
 /// Third-party MCP tools: `mcp__<server>__<tool>` becomes
-/// `ExternalCall{service: "mcp.<server>", operation: <category>}`. The
-/// category follows the tool name, like Warden's name-based inference
-/// (`classify.ts`; the exact word list is to be verified, T11-14).
+/// `ExternalCall{service: "mcp.<server>", operation: <category>}`, the
+/// category Warden's name reading gives the tool ([`super::warden`]).
 fn other_mcp(rest: &str) -> Result<Vec<Action>, Refusal> {
     let (server, tool) = rest
         .split_once("__")
@@ -376,28 +408,8 @@ fn other_mcp(rest: &str) -> Result<Vec<Action>, Refusal> {
         })?;
     Ok(vec![Action::ExternalCall {
         service: format!("mcp.{server}"),
-        operation: if read_like(tool) { "read" } else { "write" }.to_owned(),
+        operation: super::warden::category(tool).to_owned(),
     }])
-}
-
-/// `get`, `get_x` and `getX` (and the other read verbs) read; anything else
-/// writes. The verb is compared without case; the camelCase boundary is
-/// checked on the original name.
-fn read_like(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        "get", "list", "read", "search", "fetch", "query", "describe", "show", "find", "view",
-        "status",
-    ]
-    .iter()
-    .any(|verb| {
-        lower == *verb
-            || lower.starts_with(&format!("{verb}_"))
-            || lower.starts_with(verb)
-                && name
-                    .get(verb.len()..)
-                    .is_some_and(|rest| rest.starts_with(char::is_uppercase))
-    })
 }
 
 fn limits(wall_seconds: u32) -> ExecLimits {
@@ -674,7 +686,7 @@ fn network_url(url: &str) -> Result<Action, Refusal> {
     })
 }
 
-fn layout_paths() -> Paths {
+pub(crate) fn layout_paths() -> Paths {
     let layout = install_layout().unwrap_or(InstallLayout::LinuxFhs);
     Paths::for_layout(&layout).expect("the Linux and FreeBSD layouts need no configuration")
 }
@@ -683,6 +695,48 @@ fn layout_paths() -> Paths {
 /// environment.
 fn lisa_home() -> PathBuf {
     layout_paths().lisa_home()
+}
+
+/// A tool manifest for the tests of generation tools (T09 §4.6).
+#[cfg(test)]
+pub(crate) const REPO_DIGEST: &str = r#"
+schema = 1
+name = "repo_digest"
+description = "a digest of a repository"
+taint_output = "repository"
+
+[entry]
+type = "command"
+argv = ["./repo-digest", "--json"]
+
+[requires]
+network = []
+
+[limits]
+wall_seconds = 60
+memory_bytes = 268435456
+output_bytes = 1048576
+"#;
+
+/// A volume whose `harness` link names a view with the one tool
+/// `repo_digest`, `manifest` its `tool.toml`.
+#[cfg(test)]
+pub(crate) fn generation(manifest: &str) -> (tempfile::TempDir, Paths) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let paths = Paths::resolve(
+        &InstallLayout::LinuxFhs,
+        &andromeda_core::paths::PathsConfig {
+            home: Some(dir.path().join("home")),
+            workspace: Some(dir.path().join("workspace")),
+            ..andromeda_core::paths::PathsConfig::default()
+        },
+    )
+    .unwrap();
+    let view = dir.path().join("home/harness.d/3");
+    std::fs::create_dir_all(view.join("tools/repo_digest")).unwrap();
+    std::fs::write(view.join("tools/repo_digest/tool.toml"), manifest).unwrap();
+    std::os::unix::fs::symlink(&view, paths.harness_view()).unwrap();
+    (dir, paths)
 }
 
 #[cfg(test)]
@@ -944,14 +998,23 @@ mod tests {
             .is_err()
         );
 
-        assert_eq!(
-            json_of(&actions("mcp__files__read_file", &json!({}), &cwd).unwrap()),
-            json!([{"kind": "external_call", "service": "mcp.files", "operation": "read"}])
-        );
-        assert_eq!(
-            json_of(&actions("mcp__slack__post_message", &json!({}), &cwd).unwrap()),
-            json!([{"kind": "external_call", "service": "mcp.slack", "operation": "write"}])
-        );
+        // Warden's categories, so T02's `human_only` operations are the ones
+        // Warden names (#344 review); without the annotations the gate never
+        // sees, a read-sounding name is a write, as Warden reads it.
+        for (tool, service, operation) in [
+            ("mcp__vault__read_secret", "mcp.vault", "credential"),
+            ("mcp__shop__checkout_cart", "mcp.shop", "purchase"),
+            ("mcp__mail__send_email", "mcp.mail", "send"),
+            ("mcp__slack__post_message", "mcp.slack", "publish"),
+            ("mcp__files__delete_file", "mcp.files", "delete"),
+            ("mcp__files__read_file", "mcp.files", "write"),
+        ] {
+            assert_eq!(
+                json_of(&actions(tool, &json!({}), &cwd).unwrap()),
+                json!([{"kind": "external_call", "service": service, "operation": operation}]),
+                "{tool}"
+            );
+        }
         assert!(actions("mcp__nodelimiter", &json!({}), &cwd).is_err());
     }
 
@@ -974,7 +1037,13 @@ mod tests {
         }
         assert_eq!(
             json_of(&actions("brand_new_tool", &json!({}), &cwd).unwrap()),
-            json!([{"kind": "external_call", "service": "lisa", "operation": "brand_new_tool"}])
+            json!([{"kind": "external_call", "service": "lisa.brand_new_tool", "operation": "write"}])
+        );
+        // An unlisted tool whose name buys something is a purchase, so
+        // T02's `human_only` holds for it (#344 review).
+        assert_eq!(
+            json_of(&actions("checkout", &json!({}), &cwd).unwrap()),
+            json!([{"kind": "external_call", "service": "lisa.checkout", "operation": "purchase"}])
         );
         let mcp_list = json_of(&actions("mcp", &json!({"action": "list"}), &cwd).unwrap());
         assert_eq!(mcp_list[0]["kind"], "inspect");
@@ -1134,17 +1203,91 @@ mod tests {
         );
         assert_eq!(
             json_of(&actions("mcp__andromeda__delete_everything", &json!({}), &root).unwrap()),
-            json!([{"kind": "external_call", "service": "mcp.andromeda", "operation": "write"}])
+            json!([{"kind": "external_call", "service": "mcp.andromeda", "operation": "delete"}])
         );
     }
 
+    /// A tool of the current generation runs the `Execute` its manifest
+    /// describes (T09 §4.6), built by the function `andromeda mcp serve`
+    /// uses, so `/v2/exec` gets what the hook authorized. A manifest that
+    /// does not validate is refused, not passed on as some other server's
+    /// call; a name the generation has no tool for stays an external call.
     #[test]
-    fn camel_case_read_verbs_are_read() {
-        assert!(read_like("getUser"));
-        assert!(read_like("list_repos"));
-        assert!(read_like("SEARCH"));
-        assert!(!read_like("getaway"));
-        assert!(!read_like("delete_repo"));
+    fn a_generation_tool_runs_its_manifest() {
+        let (_temp, cwd) = cwd();
+        let (_volume, paths) = generation(REPO_DIGEST);
+        let input = json!({"path": "/workspace/app"});
+        let translated = andromeda_mcp("repo_digest", &input, &cwd, &paths).unwrap();
+        let built = andromeda_harness::tool_call::call(&paths, "repo_digest", &input)
+            .unwrap()
+            .unwrap();
+        assert_eq!(translated, vec![built.action]);
+        assert_eq!(
+            json_of(&translated)[0]["program"],
+            json!(
+                paths
+                    .harness_view()
+                    .join("tools/repo_digest/repo-digest")
+                    .display()
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            json_of(&translated)[0]["args"],
+            json!(["--json", r#"{"path":"/workspace/app"}"#])
+        );
+        assert_eq!(
+            json_of(&andromeda_mcp("delete_everything", &json!({}), &cwd, &paths).unwrap()),
+            json!([{"kind": "external_call", "service": "mcp.andromeda", "operation": "delete"}])
+        );
+        let (_broken, broken) = generation(&REPO_DIGEST.replace("[limits]", "[limitz]"));
+        let (code, message) = andromeda_mcp("repo_digest", &input, &cwd, &broken).unwrap_err();
+        assert_eq!(code, "invalid_tool_input");
+        assert!(message.contains("repo_digest"), "{message}");
+        // An input over 64 KiB is refused with a reason, never cut
+        // (coordinator, 2026-12-13: Linux's 128 KiB per argument).
+        let large = json!({"text": "x".repeat(andromeda_harness::tool_call::INPUT_BYTES)});
+        let (code, message) = andromeda_mcp("repo_digest", &large, &cwd, &paths).unwrap_err();
+        assert_eq!(code, "invalid_tool_input");
+        assert!(message.contains("larger than 65536 bytes"), "{message}");
+    }
+
+    /// Every tool of the `andromeda` server reads as an ordinary `write` to
+    /// Warden's name rule (#369 review): a name with a word Warden reserves
+    /// (`andromeda_change_withdraw` had `withdraw`, a purchase word) would
+    /// be handed to the person every time, and LISA could never use it.
+    #[test]
+    fn andromeda_tool_names_are_plain_writes_to_warden() {
+        for tool in ANDROMEDA_QUERY_TOOLS.iter().chain(&["andromeda_exec"]) {
+            assert_eq!(super::super::warden::category(tool), "write", "{tool}");
+        }
+    }
+
+    /// `github` reads only for Warden's six read actions (#344 review): a
+    /// read-sounding action outside them publishes, as Warden says.
+    #[test]
+    fn github_reads_are_wardens_read_actions() {
+        let (_temp, cwd) = cwd();
+        for (action, operation) in [
+            ("issue_list", "read"),
+            ("release_list", "read"),
+            ("list_issues", "publish"),
+            ("create_release", "publish"),
+            ("", "publish"),
+        ] {
+            let translated = super::from_row(
+                "github",
+                row("github").unwrap(),
+                &json!({"action": action}),
+                &cwd,
+            )
+            .unwrap();
+            assert_eq!(
+                json_of(&translated),
+                json!([{"kind": "external_call", "service": "github", "operation": operation}]),
+                "{action:?}"
+            );
+        }
     }
 
     /// Every row has what its translation needs.
@@ -1182,13 +1325,10 @@ mod tests {
     }
 
     /// Rows whose translation is known not to fit their Warden category
-    /// yet, and why (Track C, T11 §4.6; #369 closes it). Each must still
-    /// fail, so closing the gap fails here until the row leaves this list.
-    const KNOWN_GAPS: [(&str, &str); 1] = [(
-        "github",
-        "read_like knows leading verbs only, so Warden's read actions \
-         (issue_list, issue_view, pr_view, run_list, run_view, release_list) become publish",
-    )];
+    /// yet, and why. Each must still fail, so closing a gap fails here
+    /// until the row leaves this list. Empty since #369: `github` reads for
+    /// Warden's six read actions.
+    const KNOWN_GAPS: [(&str, &str); 0] = [];
 
     /// T02 §4.13 and this table agree (#344 review): every row names one of
     /// Warden's categories, and what the gate translates the tool into is
