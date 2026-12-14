@@ -347,7 +347,7 @@ pub async fn delete(
     }
 }
 
-fn internal() -> ApiError {
+pub(crate) fn internal() -> ApiError {
     ApiError {
         status: 500,
         code: "internal_error",

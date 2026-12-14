@@ -10,8 +10,11 @@
 //! viewer exception). Nothing here repeats those checks.
 //!
 //! - The reads are T05's `views::providers` and `views::routes` on the
-//!   models step 10 or the last activation installed, with that
-//!   generation's number and findings. Neither carries a key or a token.
+//!   models step 10 or the last `reload.gateway` installed, with their
+//!   compilation's findings, under the generation in force as the kernel
+//!   context names it (set by every settled activation, so it moves with
+//!   a change that leaves the models alone). Neither carries a key or a
+//!   token.
 //! - The probe is T05's `Prober::handle` on the registry new requests take:
 //!   a probe's result is data (200, `ok: false` when it failed); 400 for a
 //!   body that is not `{"provider", "model"?}`, 422 `provider_unknown`.
@@ -50,10 +53,12 @@ pub async fn probe(
     body: Bytes,
 ) -> Response {
     match s.ports.probe(&body, caller.principal, Utc::now()).await {
-        Ok(reply) => crate::secrets::reply(
-            reply.status,
-            serde_json::to_value(reply.body).unwrap_or_default(),
-        ),
+        // A result that does not serialize is the kernel's fault: 500 with
+        // the standard body, never a 200 with nothing in it (#453 review).
+        Ok(reply) => match serde_json::to_value(reply.body) {
+            Ok(body) => crate::secrets::reply(reply.status, body),
+            Err(_) => crate::secrets::api_error(&crate::secrets::internal()),
+        },
         Err(error) => crate::secrets::api_error(&error),
     }
 }

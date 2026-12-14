@@ -439,12 +439,10 @@ impl ReloadPorts for KernelPorts<'_> {
             return not_wired(missing::GATEWAY);
         };
         let paths = self.parts.paths.clone();
-        let generation = self.generation;
         Box::pin(async move {
-            let lisa_args_changed =
-                tokio::task::spawn_blocking(move || gateway.reload(&paths, generation))
-                    .await
-                    .map_err(|e| format!("reloading the model gateway: {e}"))??;
+            let lisa_args_changed = tokio::task::spawn_blocking(move || gateway.reload(&paths))
+                .await
+                .map_err(|e| format!("reloading the model gateway: {e}"))??;
             Ok(GatewayReloaded { lisa_args_changed })
         })
     }

@@ -179,11 +179,14 @@ async fn the_model_reads_answer_their_readers_with_t05s_shapes() {
     }
 }
 
-/// T05 §4.11.1–§4.11.2: the reads show what the gateway took last, with
-/// that generation's number: a reload (T04-11's `reload.gateway`) of a
-/// generation with another default model shows its routes and number.
+/// T05 §4.11.1–§4.11.2: the reads show the models the gateway took last
+/// (here a `reload.gateway` of routes with another default model) under
+/// the generation the kernel context names, which moves on its own (#453
+/// review: an activation that leaves the models alone still moves it;
+/// `tests/applier.rs` drives that through a real activation).
 #[tokio::test]
-async fn the_model_reads_follow_a_reload() {
+async fn the_model_reads_follow_a_reload_and_the_generation_in_force() {
+    use andromeda_runtime::sessions::KernelContext as _;
     let f = fixture!();
     factory_routes(&f, ROUTES);
     let kernel = f.boot().await.unwrap();
@@ -196,15 +199,9 @@ async fn the_model_reads_follow_a_reload() {
         ROUTES.replace("claude-mock-smoke", "claude-mock-other"),
     )
     .unwrap();
-    let two = GenerationId::new(2).unwrap();
-    kernel
-        .model_gateway
-        .ports()
-        .reload(&kernel.paths, two)
-        .unwrap();
+    kernel.model_gateway.ports().reload(&kernel.paths).unwrap();
     let (status, routes) = call(&control, operator, "GET", "/v2/models/routes", "").await;
     assert_eq!(status, 200, "{routes}");
-    assert_eq!(routes["generation"], 2, "{routes}");
     assert!(
         routes["routes"]
             .as_array()
@@ -213,8 +210,17 @@ async fn the_model_reads_follow_a_reload() {
             .any(|r| r["purpose"] == "chat" && r["model"] == "claude-mock-other"),
         "{routes}"
     );
-    let (_, providers) = call(&control, operator, "GET", "/v2/models/providers", "").await;
-    assert_eq!(providers["generation"], 2, "{providers}");
+    assert_eq!(
+        routes["generation"],
+        kernel.context.snapshot().generation.get()
+    );
+    kernel
+        .context
+        .set_generation(GenerationId::new(2).unwrap(), None);
+    for path in ["/v2/models/providers", "/v2/models/routes"] {
+        let (_, view) = call(&control, operator, "GET", path, "").await;
+        assert_eq!(view["generation"], 2, "{path}: {view}");
+    }
 }
 
 /// The mock upstream (TLS, trusted through `[gateway] ca_bundle`) as

@@ -416,10 +416,13 @@ change_ttl_seconds = 86400              # 变更类（F04）
     - `GET /v2/usage`（T05-13）还没有路由。
   - **模型端点**（T05 §4.11.1–§4.11.3，T05-12、T05-13）：[`models_api.rs`](../../../crates/andromeda-daemon/src/models_api.rs) 挂上 `GET /v2/models/providers`、`GET /v2/models/routes` 与 `POST /v2/models/probe`，
     主体按端点表（两个读接口 harness、operator、host，探测 harness、operator、host 且紧急停止时 503）。两个读接口表里列了 `viewer`，但没有脱敏器，访问层对 `viewer` 一律 403（00 §4.3 的 `viewer` 例外）。
-    - 读接口是 T05 的 `views::providers` 与 `views::routes`，用网关最后装上的注册表与路由（第 10 步，或激活的 `reload.gateway`），连同它们的代际号与那次编译的 `Finding`（`GatewayPorts` 里一起换，不会把一代的模型配上另一代的号）；
+    - 读接口是 T05 的 `views::providers` 与 `views::routes`，用网关最后装上的注册表与路由（第 10 步，或激活的 `reload.gateway`）与那次编译的 `Finding`（`GatewayPorts` 里一起换）；
+      代际号取内核上下文的代际（`BootContext::set_generation`：每次激活结算，回滚与否，以及漂移收编与启动都设它，在引起它的请求回答之前），就是变更比对的代际，`setup` 拿它当 `base_generation`（#453 评审：此前只在 `reload.gateway` 时更新，不动模型的激活之后两个读接口仍报旧代际，`propose` 拒绝）。
+      不动模型文件的激活不重载网关，模型与它们的 `Finding` 不变，仍是生效代际的（改模型、路由或 `harness.toml` 的变更与它们的回滚才重载）；只有代际号前进。不用 health 的 `generation.current`：它读存储的指针、缓存 `GENERATION_TTL`，激活之后最多这么久仍是上一代。
       `secret_present` 与路由告警里的 `secret_missing` 按此刻存着的 key 算。`degraded` 恒为 `null`：模型层编译不过的代际在第 8 步（`no_usable_generation`）或激活时就被拒，内核从不只靠内置层运行（与 T05 §4.12 那一行不同）。
     - 探测是 T05 的 `Prober::handle`，用新请求所用的注册表；与 `model.route` 验证项共用一个 `Prober`，所以共用 5 秒缓存。结果是数据，失败也是 200（`ok: false`）；请求体不对 400，未注册的服务商 422 `provider_unknown`。
-    - 测试 `tests/models_api.rs`：各读接口的形状与谁拿得到（内核账户、tool 与 `viewer` 403），key 录入后 `secret_present` 与告警随之变化；`reload` 之后显示新一代的路由与代际号；
+    - 测试 `tests/models_api.rs`：各读接口的形状与谁拿得到（内核账户、tool 与 `viewer` 403），key 录入后 `secret_present` 与告警随之变化；`reload` 之后显示新的路由，代际号随内核上下文；
+      `tests/applier.rs` 的 `the_model_views_name_the_generation_an_activation_settled`：经真正的激活应用一个不动模型的变更（计划任务），两个读接口报新代际，以它为 `base_generation` 的变更被接受；
       探测经 TLS 的 mock 服务商：没有 key 是 `secret_missing`、被禁用的是 `disabled`（都不发请求），有 key 时 `ok`、列出模型、样本只给 operator 与 host，列表里没有的模型 `model_listed: false`（5 秒内用缓存的列表，不再问服务商），之后 `last_probe` 出现在服务商列表里；422、400、紧急停止时 503。
       mock 只把真实主机名之外的 `GET /v1/models` 当作 `OpenAI` 族，所以探测的测试用 `openai` 服务商。
 - **第 11 步（LISA 的网关令牌）**：第 13 步每次拉起 `lisa` 之前调用 `gateway.lisa.for_next_start()`（`LisaTokens`）。

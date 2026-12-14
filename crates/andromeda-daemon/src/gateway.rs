@@ -1267,9 +1267,7 @@ pub struct StepTen<'a> {
     pub config: &'a DeploymentConfig,
     pub secrets: &'a Arc<SecretStore>,
     pub models: &'a Arc<CompiledModels>,
-    /// The generation `models` was compiled from, and that compilation's
-    /// findings (`GET /v2/models/*`).
-    pub generation: GenerationId,
+    /// The findings of `models`' compilation (`GET /v2/models/routes`).
     pub findings: Vec<Finding>,
     /// Loaded with the secret store (`kernel/secrets/gateway_tokens.json`).
     pub tokens: TokenStore,
@@ -1320,16 +1318,21 @@ pub struct GatewayPorts {
     /// review): new sessions are granted what the gateway now serves.
     context: Arc<crate::kernel::BootContext>,
     /// What `GET /v2/models/providers` and `/v2/models/routes` show: the
-    /// models installed last, with their generation and findings.
+    /// models installed last and that compilation's findings.
     shown: std::sync::RwLock<Shown>,
 }
 
-/// The models step 10 or the last reload installed, the generation they
-/// were compiled from and that compilation's findings, set together so
-/// a view never pairs one generation's models with another's number.
+/// The models step 10 or the last `reload.gateway` installed and the
+/// findings of that compilation, set together so a view never pairs one
+/// compilation's models with another's findings. They are the models of
+/// the generation in force: an activation reloads the gateway whenever the
+/// generation's model files change (a model, route or `harness.toml`
+/// change, and the rollback of one). An activation that does not reload
+/// it leaves the model files, and so these models and their findings, as
+/// they were; only the generation's number moves, and the views take that
+/// from the kernel context (`GatewayPorts::in_force`, #453 review).
 struct Shown {
     models: Arc<CompiledModels>,
-    generation: GenerationId,
     findings: Vec<Finding>,
 }
 
@@ -1353,7 +1356,7 @@ impl GatewayPorts {
     /// # Errors
     /// The new generation's models or budgets do not compile; nothing is
     /// installed then.
-    pub fn reload(&self, paths: &Paths, generation: GenerationId) -> Result<bool, String> {
+    pub fn reload(&self, paths: &Paths) -> Result<bool, String> {
         let builtin = paths.builtin_providers();
         let builtin = std::fs::read_to_string(&builtin)
             .map_err(|e| format!("cannot read {}: {e}", builtin.display()))?;
@@ -1391,15 +1394,27 @@ impl GatewayPorts {
         );
         *self.shown.write().unwrap_or_else(PoisonError::into_inner) = Shown {
             models: self.gateway.models(),
-            generation,
             findings,
         };
         self.context.set_model_routes(model_routes);
         Ok(started.is_some() && outcome.lisa_env_changed)
     }
 
+    /// The generation the views name: the one the kernel context names,
+    /// which every settled activation (rolled back or not), drift adoption
+    /// and the start set (`Parts::settled`, `BootContext::set_generation`)
+    /// before the request that caused it answers. It is the generation
+    /// changes are judged against, so `setup` can post it as
+    /// `base_generation` (#453 review). Not health's `generation.current`,
+    /// which reads the store's pointer cached for `GENERATION_TTL` and can
+    /// name the previous generation for that long after an activation.
+    fn in_force(&self) -> u64 {
+        self.context.snapshot().generation.get()
+    }
+
     /// `GET /v2/models/providers` (T05 §4.11.1): the registry installed
-    /// last, each provider's key stored or not, and its last probe.
+    /// last, each provider's key stored or not, and its last probe, under
+    /// the generation in force ([`GatewayPorts::in_force`]).
     /// `degraded` is always `null`: a generation whose model layer does
     /// not compile is refused (step 8's `no_usable_generation`, or the
     /// activation's `reload.gateway`), so the kernel never runs on the
@@ -1407,18 +1422,14 @@ impl GatewayPorts {
     #[must_use]
     pub fn providers_view(&self) -> serde_json::Value {
         let shown = self.shown.read().unwrap_or_else(PoisonError::into_inner);
-        andromeda_gateway::views::providers(
-            &shown.models,
-            &self.secrets,
-            shown.generation.get(),
-            None,
-        )
+        andromeda_gateway::views::providers(&shown.models, &self.secrets, self.in_force(), None)
     }
 
     /// `GET /v2/models/routes` (T05 §4.11.2): the routes installed last,
-    /// what T02 is granted, LISA's model variables (no token), and the
-    /// generation's findings with `secret_missing` taken from the keys
-    /// stored now.
+    /// what T02 is granted, LISA's model variables (no token), and their
+    /// compilation's findings with `secret_missing` taken from the keys
+    /// stored now, under the generation in force
+    /// ([`GatewayPorts::in_force`]).
     #[must_use]
     pub fn routes_view(&self) -> serde_json::Value {
         let shown = self.shown.read().unwrap_or_else(PoisonError::into_inner);
@@ -1428,7 +1439,7 @@ impl GatewayPorts {
             &shown.findings,
             &self.secrets,
             &env,
-            shown.generation.get(),
+            self.in_force(),
         )
     }
 
@@ -1663,7 +1674,6 @@ impl ModelGateway {
             context: Arc::clone(step.context),
             shown: std::sync::RwLock::new(Shown {
                 models: Arc::clone(step.models),
-                generation: step.generation,
                 findings: step.findings,
             }),
         });

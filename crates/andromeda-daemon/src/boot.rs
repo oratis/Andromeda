@@ -530,7 +530,6 @@ async fn boot_locked(
         config: &config,
         secrets: &secrets,
         models: &models,
-        generation,
         findings,
         tokens,
         budgets,
