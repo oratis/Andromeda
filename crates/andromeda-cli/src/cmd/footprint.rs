@@ -100,6 +100,11 @@ struct Idle {
     cpu_percent_of_one_core: Num,
     working_set_bytes: u64,
     groups: Vec<Group>,
+    /// The CI job's warning-only thresholds (`[idle.<profile>.watch]`, T17
+    /// #391, read by `measure-daemon.py`): never a failure, and not judged
+    /// here.
+    #[serde(default, rename = "watch")]
+    _watch: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
