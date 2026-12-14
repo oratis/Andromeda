@@ -279,11 +279,13 @@ async fn a_first_start_initializes_serves_and_stops_cleanly() {
     assert_eq!(who["principal"], "kernel");
     let (status, health) = get(&socket, "/v2/health").await;
     assert_eq!(status, 200);
-    // Steps not run yet (`PENDING_STEPS`): never reported as "ok".
-    assert_eq!(health["status"], "degraded");
+    // No startup step pending (`PENDING_STEPS` is empty) and the executor open: "ok".
+    assert_eq!(health["status"], "ok");
     assert_eq!(health["volume_schema"], 1);
     // F06 §3.2 keys this build cannot fill yet are present as null.
-    for key in ["build", "image", "disk", "generation"] {
+    // T04-12: the first start's generation, the factory's (F06 §3.2).
+    assert_eq!(health["generation"]["current"], 1, "{health}");
+    for key in ["build", "image", "disk"] {
         assert!(health[key].is_null(), "{key}");
     }
     // Step 7's posture, summarized (F06 §3.2).
@@ -873,6 +875,9 @@ async fn every_served_viewer_row_is_redacted_or_refused() {
         .collect();
     assert!(bare.contains(&"/v2/changes"), "{bare:?}");
     assert!(bare.contains(&"/v2/changes/{id}"), "{bare:?}");
+    // 00 §4.3 opens it to every principal but `tool`; no redactor yet
+    // (T04-13, v0.3), so `viewer` is refused.
+    assert!(bare.contains(&"/v2/harness"), "{bare:?}");
     let viewer = kernel.router_on(andromeda_daemon::peer::ListenerKind::Viewer);
     for path in bare {
         let path = path.replace("{id}", "7979a783-3202-4c37-81e0-5504bb5f6049");
@@ -883,6 +888,92 @@ async fn every_served_viewer_row_is_redacted_or_refused() {
             "{path}"
         );
     }
+    kernel.stop("test").await;
+}
+
+/// `GET /v2/harness` (00 §4.3, T08 §4.11): every principal but `tool` on
+/// the control socket gets the current generation's view, exactly as
+/// `harness_view` gives it (its wire shape is `andromeda-harness`'s golden
+/// `harness_view.json`); `tool` is refused by the table (`viewer`: see
+/// `every_served_viewer_row_is_redacted_or_refused`). A view that cannot
+/// be read answers 503 `storage_unavailable` (`details.reason`
+/// `harness_view`), never a 500, and without the kernel's paths.
+#[tokio::test]
+async fn get_harness_serves_the_view_to_every_principal_but_tool() {
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, harness_view};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let store = GenerationStore::open(&kernel.paths.generations_dir()).unwrap();
+    let current = store.pointers().unwrap().current.unwrap();
+    let want =
+        serde_json::to_value(harness_view(&store, &Layout::of(&kernel.paths)).unwrap()).unwrap();
+    assert_eq!(want["generation"], current.get());
+    let components: Vec<&str> = want["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["component"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        components,
+        [
+            "tools",
+            "skills",
+            "models",
+            "policy",
+            "schedules",
+            "services",
+            "channels",
+            "ui",
+            "packages",
+            "hooks",
+            "params"
+        ]
+    );
+    // The factory layer's policy defaults are listed (keys checked as a
+    // subset: T08 may add fields, e.g. #412's `mcp_servers`).
+    let item = &want["components"][3]["items"][0];
+    for key in [
+        "kind",
+        "name",
+        "domain",
+        "path",
+        "ring",
+        "since_generation",
+        "source",
+        "summary",
+    ] {
+        assert!(item.get(key).is_some(), "{key}: {item}");
+    }
+    assert_eq!(item["source"], "factory", "{item}");
+    for (who, uid) in [
+        ("operator", f.me + 3),
+        ("harness", f.me + 1),
+        ("kernel", f.me),
+    ] {
+        let (status, body) = call(&router, uid, "GET", "/v2/harness", "").await;
+        assert_eq!(status, 200, "{who}: {body}");
+        assert_eq!(body, want, "{who}");
+    }
+    let (status, body) = call(&router, f.me + 2, "GET", "/v2/harness", "").await;
+    assert_eq!(status, 403, "tool: {body}");
+    assert_eq!(body["error"], "forbidden");
+    // The store's `current` pointer is unreadable: 503, not 500.
+    fs::write(
+        kernel.paths.generations_dir().join("current"),
+        "not a number",
+    )
+    .unwrap();
+    let (status, body) = call(&router, f.me + 3, "GET", "/v2/harness", "").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"], "storage_unavailable", "{body}");
+    assert_eq!(body["details"]["reason"], "harness_view", "{body}");
+    assert_eq!(
+        body["message"], "the harness view cannot be read now",
+        "the kernel's error is logged, not sent"
+    );
     kernel.stop("test").await;
 }
 
@@ -2587,7 +2678,7 @@ async fn a_safe_mode_marker_at_start_holds_its_service() {
     assert_eq!(kernel.held, AtStart::Normal);
     let router = kernel.control_router();
     let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
-    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["status"], "ok");
     assert_eq!(health["safe_mode"], health_golden("inactive"));
     kernel.stop("test").await;
 
@@ -2732,7 +2823,7 @@ async fn a_rollback_at_the_start_comes_before_the_rules() {
     assert!(kernel.safe_mode.lisa_ready().await.unwrap());
     assert!(!marker.exists());
     let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
-    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["status"], "ok");
     assert_eq!(
         f.kinds().last().map(String::as_str),
         Some("safe_mode.cleared")
@@ -3019,7 +3110,7 @@ async fn a_crash_loop_on_a_harness_generation_falls_back_to_good_at_the_start() 
     assert_eq!(health["status"], "safe_mode");
     assert!(kernel.safe_mode.lisa_ready().await.unwrap());
     let (_, health) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
-    assert_eq!(health["status"], "degraded");
+    assert_eq!(health["status"], "ok");
     kernel.stop("test").await;
 
     // `lisa` crash-loops on generation 3, the fallback to good.
@@ -4499,4 +4590,898 @@ async fn a_boot_loop_reaches_the_fallback_through_the_start_port() {
         ),
         (&serde_json::json!(KERNEL_SERVICE), &serde_json::json!(1))
     );
+}
+
+/// The last `generation.activated` record so far.
+fn last_activation(f: &Fixture) -> Value {
+    f.audit()
+        .into_iter()
+        .rfind(|r| r["kind"] == "generation.activated")
+        .expect("a generation.activated record")
+}
+
+/// The `generation.activated` records for generation `n`.
+fn activations_of(f: &Fixture, n: u64) -> Vec<Value> {
+    f.audit()
+        .into_iter()
+        .filter(|r| r["kind"] == "generation.activated" && r["data"]["generation"] == n)
+        .collect()
+}
+
+/// A factory update over an overlay (generation 2) that keeps its own
+/// `policy/50-confirm.toml`, which the new factory layer also changes (one
+/// conflict), with another factory file changed too.
+fn stage_factory_update(f: &Fixture) {
+    let factory = f.dir.path().join("lib/defaults/harness/policy");
+    let confirm = fs::read_to_string(factory.join("50-confirm.toml")).unwrap();
+    write_generation(
+        &f.home(),
+        2,
+        "policy/50-confirm.toml",
+        &format!("{confirm}\n# pinned by the operator\n"),
+    );
+    fs::write(
+        factory.join("50-confirm.toml"),
+        format!("{confirm}\n# a newer factory version\n"),
+    )
+    .unwrap();
+    let egress = fs::read_to_string(factory.join("10-egress.toml")).unwrap();
+    fs::write(
+        factory.join("10-egress.toml"),
+        format!("{egress}\n# newer too\n"),
+    )
+    .unwrap();
+}
+
+/// #410 review: a start that made a factory update current and ended (or
+/// had the append refused) before `generation.activated` was written. Here
+/// the update is made current outside the kernel, exactly that state. The
+/// next start finds the current generation a factory update with no record
+/// and writes it from the generation's metadata (the same fields and
+/// summary); a start after that writes no second one.
+#[tokio::test]
+async fn a_factory_update_without_its_record_gets_it_from_the_metadata_once() {
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, ensure_active};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    stage_factory_update(&f);
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let started = ensure_active(&store, &Layout::of(&paths), Utc::now()).unwrap();
+    let update = started.factory_update.expect("the update, made current");
+    assert_eq!(update.generation.get(), 3);
+    assert!(activations_of(&f, 3).is_empty(), "not recorded");
+
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.activated, None, "nothing made current at this start");
+    kernel.stop("test").await;
+    let records = activations_of(&f, 3);
+    assert_eq!(records.len(), 1, "{records:?}");
+    let data = &records[0]["data"];
+    assert_eq!(data["source"], "factory_update");
+    assert_eq!(data["previous"], 2);
+    assert_eq!(data["overlay"], "kept");
+    assert_eq!(data["conflicts"], 1);
+    assert_eq!(
+        data["conflict_paths"],
+        serde_json::json!(["andromeda:policy/50-confirm.toml"])
+    );
+    assert_eq!(data["conflicts_exact"], true);
+    assert_eq!(data["rederived"], true, "marked re-derived");
+    assert!(
+        records[0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("keeps its own content in 1 file(s)"),
+        "{}",
+        records[0]
+    );
+
+    f.boot().await.unwrap().stop("test").await;
+    assert_eq!(activations_of(&f, 3).len(), 1, "no second record");
+}
+
+/// #410 re-review N1: a record is re-derived at most once. With the
+/// update's `created_at` after every record (a clock stepped back since,
+/// or one that was ahead then), the record written at the next start is
+/// found at every start after it, wherever it is in the log; and with the
+/// update older than the log's oldest record (the log pruned past it by
+/// retention or quarantine), nothing tells whether it was recorded, so
+/// nothing is written.
+#[tokio::test]
+async fn a_factory_update_is_re_derived_at_most_once() {
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, ensure_active};
+    for (made_current, written) in [
+        (Utc::now() + chrono::TimeDelta::days(1), 1),
+        ("2020-01-01T00:00:00Z".parse().unwrap(), 0),
+    ] {
+        let f = fixture!();
+        let kernel = f.boot().await.unwrap();
+        let paths = kernel.paths.clone();
+        kernel.stop("test").await;
+        stage_factory_update(&f);
+        let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+        let started = ensure_active(&store, &Layout::of(&paths), made_current).unwrap();
+        assert_eq!(started.factory_update.unwrap().generation.get(), 3);
+        for _ in 0..3 {
+            f.boot().await.unwrap().stop("test").await;
+            assert_eq!(
+                activations_of(&f, 3).len(),
+                written,
+                "made current at {made_current}"
+            );
+        }
+    }
+}
+
+/// #410 review (Track B, ADR 0007): a re-derived record claims exact
+/// conflicts only when known. Here the update ran while the old factory
+/// listing could not be read (a transient failure: it reads again by the
+/// next start), so the generation stores the upper bound (both overlay
+/// files under the new layer, though the update changed only one): the
+/// listings read now, but the conflicts recomputed from them differ, so
+/// the re-derived record says `conflicts_exact: false`.
+#[tokio::test]
+async fn a_re_derived_upper_bound_is_not_called_exact() {
+    use andromeda_core::GenerationId;
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, ensure_active};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let factory = f.dir.path().join("lib/defaults/harness/policy");
+    let confirm = fs::read_to_string(factory.join("50-confirm.toml")).unwrap();
+    let exec = fs::read_to_string(factory.join("30-exec.toml")).unwrap();
+    write_generation_files(
+        &f.home(),
+        2,
+        &[
+            (
+                "policy/30-exec.toml",
+                &format!("{exec}\n# the operator's\n"),
+            ),
+            (
+                "policy/50-confirm.toml",
+                &format!("{confirm}\n# the operator's\n"),
+            ),
+        ],
+    );
+    fs::write(
+        factory.join("50-confirm.toml"),
+        format!("{confirm}\n# a newer factory version\n"),
+    )
+    .unwrap();
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let digest = store
+        .manifest(GenerationId::new(1).unwrap())
+        .unwrap()
+        .factory_digest;
+    let listing = paths
+        .generations_dir()
+        .join("factory")
+        .join(format!("{digest}.json"));
+    let kept = fs::read(&listing).unwrap();
+    fs::write(&listing, "unreadable for now").unwrap();
+    let started = ensure_active(&store, &Layout::of(&paths), Utc::now()).unwrap();
+    let update = started.factory_update.expect("the update");
+    assert!(!update.conflicts_exact);
+    assert_eq!(update.conflicts.len(), 2, "the upper bound: {update:?}");
+    fs::write(&listing, kept).unwrap();
+
+    f.boot().await.unwrap().stop("test").await;
+    let records = activations_of(&f, update.generation.get());
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["data"]["conflicts"], 2);
+    assert_eq!(
+        records[0]["data"]["conflicts_exact"], false,
+        "{}",
+        records[0]
+    );
+}
+
+/// #410 review (Track B): a dropped overlay's generation stores the whole
+/// dropped list, not the recomputed conflicts; its re-derived record is
+/// what it reports when dropped: no conflicts, exact.
+#[tokio::test]
+async fn a_re_derived_dropped_overlay_is_exact() {
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, ensure_active};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[
+            ("harness.toml", "not toml ["),
+            ("notes/kept.txt", "the overlay's\n"),
+        ],
+    );
+    let notes = f.dir.path().join("lib/defaults/harness/notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("kept.txt"), "the factory's\n").unwrap();
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let started = ensure_active(&store, &Layout::of(&paths), Utc::now()).unwrap();
+    let update = started.factory_update.expect("the update");
+    assert!(update.overlay_dropped.is_some(), "{update:?}");
+
+    f.boot().await.unwrap().stop("test").await;
+    let records = activations_of(&f, update.generation.get());
+    assert_eq!(records.len(), 1, "{records:?}");
+    let data = &records[0]["data"];
+    assert_eq!(data["overlay"], "dropped");
+    assert_eq!(data["conflicts"], 0);
+    assert_eq!(data["conflicts_exact"], true, "{}", records[0]);
+}
+
+/// #410 review (ADR 0007): when the earlier factory layer's listing cannot
+/// be read (here it is damaged), every overlay path the new layer has is
+/// counted: the record says so (`conflicts_exact: false`, a flag viewers
+/// see too) and its summary gives the count as an upper bound.
+#[tokio::test]
+async fn a_damaged_factory_listing_makes_the_conflicts_an_upper_bound() {
+    use andromeda_core::GenerationId;
+    use andromeda_harness::store::GenerationStore;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let digest = store
+        .manifest(GenerationId::new(1).unwrap())
+        .unwrap()
+        .factory_digest;
+    stage_factory_update(&f);
+    fs::write(
+        paths
+            .generations_dir()
+            .join("factory")
+            .join(format!("{digest}.json")),
+        "not a listing",
+    )
+    .unwrap();
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel.activated.clone().expect("a factory update");
+    assert!(!activation.conflicts_exact);
+    let (status, viewed) = call(
+        &kernel.viewer_router(),
+        f.me + 3,
+        "GET",
+        "/v2/audit?kind=generation.activated&limit=1",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{viewed}");
+    assert_eq!(
+        viewed["records"][0]["data"]["conflicts_exact"], false,
+        "{viewed}"
+    );
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["conflicts_exact"], false);
+    assert_eq!(record["data"]["conflicts"], 1);
+    assert!(
+        record["summary"].as_str().unwrap().contains(
+            "may keep its own content in up to 1 file(s) it also changed (the earlier factory listing could not be read)"
+        ),
+        "{record}"
+    );
+}
+
+/// #410 review: the record's data, locked for Track C (#411): the first
+/// start, a factory update that keeps the overlay (one conflict), one that
+/// drops it, and one whose conflicts are an upper bound. A dropped
+/// overlay's reason is the check's text, so it is shown as `<reason>`.
+#[tokio::test]
+async fn the_activation_record_is_golden() {
+    use andromeda_core::GenerationId;
+    use andromeda_harness::store::GenerationStore;
+    let data = |record: Value| {
+        let mut data = record["data"].clone();
+        if data["overlay_dropped"].is_string() {
+            data["overlay_dropped"] = Value::from("<reason>");
+        }
+        data
+    };
+    let mut cases = serde_json::Map::new();
+
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    cases.insert("first_start".into(), data(last_activation(&f)));
+    stage_factory_update(&f);
+    f.boot().await.unwrap().stop("test").await;
+    cases.insert("kept".into(), data(last_activation(&f)));
+
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[
+            ("harness.toml", "not toml ["),
+            ("notes/kept.txt", "the overlay's\n"),
+        ],
+    );
+    let notes = f.dir.path().join("lib/defaults/harness/notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("kept.txt"), "the factory's\n").unwrap();
+    f.boot().await.unwrap().stop("test").await;
+    cases.insert("dropped".into(), data(last_activation(&f)));
+
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let paths = kernel.paths.clone();
+    kernel.stop("test").await;
+    let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+    let digest = store
+        .manifest(GenerationId::new(1).unwrap())
+        .unwrap()
+        .factory_digest;
+    stage_factory_update(&f);
+    fs::write(
+        paths
+            .generations_dir()
+            .join("factory")
+            .join(format!("{digest}.json")),
+        "not a listing",
+    )
+    .unwrap();
+    f.boot().await.unwrap().stop("test").await;
+    cases.insert("inexact".into(), data(last_activation(&f)));
+
+    let got = Value::Object(cases);
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/golden/generation_activated.json"
+    );
+    if std::env::var_os("ANDROMEDA_UPDATE_GOLDEN").is_some() {
+        fs::write(path, serde_json::to_string_pretty(&got).unwrap() + "\n").unwrap();
+    }
+    let want: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(got, want);
+}
+
+/// Release item 30 (ADR 0007): at a factory update the overlay keeps its
+/// own content in files the new factory layer also changed. That is said
+/// in the start's `generation.activated` record (the count, the paths, how
+/// many more) and on the activation result, not only in the new
+/// generation's metadata; a file the update did not touch is no conflict.
+#[tokio::test]
+async fn a_factory_update_names_the_files_the_overlay_keeps() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    assert_eq!(kernel.activated.as_ref().unwrap().source, "factory");
+    kernel.stop("test").await;
+    let first = last_activation(&f);
+    assert_eq!(
+        (
+            &first["data"]["conflicts"],
+            &first["data"]["conflict_paths"],
+            &first["data"]["conflicts_unlisted"]
+        ),
+        (
+            &serde_json::json!(0),
+            &serde_json::json!([]),
+            &serde_json::json!(0)
+        ),
+        "the first start: none"
+    );
+    assert_eq!(
+        first["data"]["overlay"],
+        Value::Null,
+        "no overlay at the first start"
+    );
+    let factory = f.dir.path().join("lib/defaults/harness/policy");
+    let confirm = fs::read_to_string(factory.join("50-confirm.toml")).unwrap();
+    write_generation(
+        &f.home(),
+        2,
+        "policy/50-confirm.toml",
+        &format!("{confirm}\n# pinned by the operator\n"),
+    );
+    // The new image's factory layer changes that file, and another.
+    fs::write(
+        factory.join("50-confirm.toml"),
+        format!("{confirm}\n# a newer factory version\n"),
+    )
+    .unwrap();
+    let egress = fs::read_to_string(factory.join("10-egress.toml")).unwrap();
+    fs::write(
+        factory.join("10-egress.toml"),
+        format!("{egress}\n# newer too\n"),
+    )
+    .unwrap();
+
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel
+        .activated
+        .clone()
+        .expect("a factory update at this start");
+    assert_eq!(activation.source, "factory_update");
+    assert_eq!(activation.overlay_dropped, None);
+    assert_eq!(activation.conflicts, ["andromeda:policy/50-confirm.toml"]);
+    // A viewer sees the counts, never the paths (F06 §3.7).
+    let (status, viewed) = call(
+        &kernel.viewer_router(),
+        f.me + 3,
+        "GET",
+        "/v2/audit?kind=generation.activated&limit=1",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{viewed}");
+    let shown = &viewed["records"][0]["data"];
+    assert_eq!(shown["source"], "factory_update", "{viewed}");
+    assert_eq!(shown["overlay"], "kept", "{viewed}");
+    assert_eq!(shown["conflicts"], 1, "{viewed}");
+    assert_eq!(shown["conflicts_unlisted"], 0);
+    assert!(shown.get("conflict_paths").is_none(), "{viewed}");
+    assert!(shown.get("overlay_dropped").is_none(), "{viewed}");
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["overlay"], "kept");
+    assert_eq!(record["data"]["source"], "factory_update");
+    assert_eq!(record["data"]["conflicts"], 1);
+    assert_eq!(
+        record["data"]["conflict_paths"],
+        serde_json::json!(["andromeda:policy/50-confirm.toml"])
+    );
+    assert_eq!(record["data"]["conflicts_unlisted"], 0);
+    assert!(
+        record["summary"].as_str().unwrap().contains("in 1 file(s)"),
+        "{record}"
+    );
+    assert!(record["data"].get("rederived").is_none(), "{record}");
+    // A start after it finds the record: none is written again (#410
+    // re-review).
+    f.boot().await.unwrap().stop("test").await;
+    assert_eq!(activations_of(&f, 3).len(), 1, "written once");
+}
+
+/// The same with a factory update that changes only files the overlay does
+/// not hold: no conflicts, in the record (`0`, `[]`, `0`) and on the result.
+#[tokio::test]
+async fn a_factory_update_without_conflicts_names_none() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    let factory = f.dir.path().join("lib/defaults/harness/policy");
+    let confirm = fs::read_to_string(factory.join("50-confirm.toml")).unwrap();
+    write_generation(
+        &f.home(),
+        2,
+        "policy/50-confirm.toml",
+        &format!("{confirm}\n# pinned by the operator\n"),
+    );
+    let egress = fs::read_to_string(factory.join("10-egress.toml")).unwrap();
+    fs::write(
+        factory.join("10-egress.toml"),
+        format!("{egress}\n# newer\n"),
+    )
+    .unwrap();
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel
+        .activated
+        .clone()
+        .expect("a factory update at this start");
+    assert_eq!(activation.source, "factory_update");
+    assert_eq!(activation.conflicts, Vec::<String>::new());
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["conflicts"], 0);
+    assert_eq!(record["data"]["conflict_paths"], serde_json::json!([]));
+    assert_eq!(record["data"]["conflicts_unlisted"], 0);
+}
+
+/// Many conflicts: the record lists the first 32 paths (sorted) and counts
+/// the rest; the activation result has them all.
+#[tokio::test]
+async fn a_factory_update_lists_at_most_32_conflicts_and_counts_the_rest() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    let names: Vec<String> = (0..40).map(|i| format!("notes/f{i:02}.txt")).collect();
+    let files: Vec<(&str, &str)> = names
+        .iter()
+        .map(|n| (n.as_str(), "the overlay's\n"))
+        .collect();
+    write_generation_files(&f.home(), 2, &files);
+    let notes = f.dir.path().join("lib/defaults/harness/notes");
+    fs::create_dir_all(&notes).unwrap();
+    for i in 0..40 {
+        fs::write(notes.join(format!("f{i:02}.txt")), "the factory's\n").unwrap();
+    }
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel
+        .activated
+        .clone()
+        .expect("a factory update at this start");
+    assert_eq!(activation.conflicts.len(), 40);
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["conflicts"], 40);
+    let listed: Vec<String> = names
+        .iter()
+        .take(32)
+        .map(|n| format!("andromeda:{n}"))
+        .collect();
+    assert_eq!(record["data"]["conflict_paths"], serde_json::json!(listed));
+    assert_eq!(record["data"]["conflicts_unlisted"], 8);
+}
+
+/// Track C (#410): an overlay the new factory layer cannot carry (here a
+/// `harness.toml` that does not parse) is dropped, and nothing kept: the
+/// conflict fields count what the overlay kept over a changed factory
+/// file, so `0`, `[]`, `0`; `overlay: "dropped"` and the operator-only
+/// `overlay_dropped` reason say what happened. A viewer sees the source,
+/// `overlay` and the counts, not the reason.
+#[tokio::test]
+async fn a_dropped_overlay_keeps_nothing_and_says_so() {
+    let f = fixture!();
+    f.boot().await.unwrap().stop("test").await;
+    write_generation_files(
+        &f.home(),
+        2,
+        &[
+            ("harness.toml", "not toml ["),
+            ("notes/kept.txt", "the overlay's\n"),
+        ],
+    );
+    let notes = f.dir.path().join("lib/defaults/harness/notes");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("kept.txt"), "the factory's\n").unwrap();
+    let kernel = f.boot().await.unwrap();
+    let activation = kernel
+        .activated
+        .clone()
+        .expect("a factory update at this start");
+    assert_eq!(activation.source, "factory_update");
+    assert!(activation.overlay_dropped.is_some(), "{activation:?}");
+    assert_eq!(activation.conflicts, Vec::<String>::new(), "nothing kept");
+    let (status, viewed) = call(
+        &kernel.viewer_router(),
+        f.me + 3,
+        "GET",
+        "/v2/audit?kind=generation.activated&limit=1",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{viewed}");
+    let shown = &viewed["records"][0]["data"];
+    assert_eq!(shown["source"], "factory_update", "{viewed}");
+    assert_eq!(shown["overlay"], "dropped", "{viewed}");
+    assert_eq!(shown["conflicts"], 0, "{viewed}");
+    assert!(shown.get("overlay_dropped").is_none(), "{viewed}");
+    kernel.stop("test").await;
+    let record = last_activation(&f);
+    assert_eq!(record["data"]["overlay"], "dropped");
+    assert_eq!(record["data"]["conflicts"], 0);
+    assert_eq!(record["data"]["conflict_paths"], serde_json::json!([]));
+    assert_eq!(record["data"]["conflicts_unlisted"], 0);
+    assert!(record["data"]["overlay_dropped"].is_string(), "{record}");
+    assert!(
+        record["summary"]
+            .as_str()
+            .unwrap()
+            .contains("the overlay was dropped"),
+        "{record}"
+    );
+}
+
+/// F06 §3.2's `status` (T04-12): the first that holds, and a current
+/// generation whose verification failed makes it `degraded`; one not
+/// verified yet does not, nor one verified.
+#[test]
+fn health_status_degrades_only_for_a_failed_verification() {
+    use andromeda_daemon::health_generation::{StatusFacts, status};
+    let fine = StatusFacts {
+        audit_writable: true,
+        executor_open: true,
+        ..StatusFacts::default()
+    };
+    let with = |verified| StatusFacts {
+        current_verified: verified,
+        ..fine
+    };
+    assert_eq!(status(&with(None)), "ok", "not verified yet: not degraded");
+    assert_eq!(status(&with(Some(true))), "ok");
+    assert_eq!(status(&with(Some(false))), "degraded");
+    // The precedence: stopped, audit_unwritable, safe_mode, degraded.
+    let failed = with(Some(false));
+    assert_eq!(
+        status(&StatusFacts {
+            safe_mode: true,
+            ..failed
+        }),
+        "safe_mode"
+    );
+    assert_eq!(
+        status(&StatusFacts {
+            audit_writable: false,
+            safe_mode: true,
+            ..failed
+        }),
+        "audit_unwritable"
+    );
+    assert_eq!(
+        status(&StatusFacts {
+            stopped: true,
+            audit_writable: false,
+            ..failed
+        }),
+        "stopped"
+    );
+    for degraded in [
+        StatusFacts {
+            steps_pending: true,
+            ..fine
+        },
+        StatusFacts {
+            executor_open: false,
+            ..fine
+        },
+        StatusFacts {
+            drift_escalated: true,
+            ..fine
+        },
+    ] {
+        assert_eq!(status(&degraded), "degraded", "{degraded:?}");
+    }
+}
+
+/// `GET /v2/health`'s `generation` for `case` (F06 §3.2, pinned).
+fn generation_golden(case: &str) -> Value {
+    let golden: Value = serde_json::from_str(
+        &fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/health_generation.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    golden[case].clone()
+}
+
+/// A generation on top of the current one, made current, with `verify`
+/// as its recorded verification; the kernel then names it, as an
+/// activation does once its verification is recorded.
+fn next_generation(f: &Fixture, kernel: &Booted, n: u64, verify: Option<bool>) {
+    use andromeda_harness::store::{GenerationStore, VerifyCheck, VerifyResult};
+    write_generation_files(&f.home(), n, &[]);
+    let store = GenerationStore::open(&f.home().join("generations")).unwrap();
+    let g = andromeda_core::GenerationId::new(n).unwrap();
+    if let Some(ok) = verify {
+        let lock = store.lock().unwrap();
+        let mut meta = store.meta(g).unwrap();
+        meta.verify = Some(VerifyResult {
+            ok,
+            checks: vec![VerifyCheck {
+                name: "policy.load".into(),
+                ok,
+                ms: 3,
+            }],
+        });
+        store.update_meta(&lock, &meta).unwrap();
+    }
+    kernel.context.set_generation(g, None);
+}
+
+/// F06 §3.2's `generation` (T04-12): the current generation, `good`, the
+/// review flag and the recorded verification, as numbers and flags, the
+/// same for a viewer; `current_verified: false` while a failed generation
+/// is current (which makes the status `degraded`), cleared when another
+/// generation becomes current.
+#[tokio::test]
+async fn health_reports_the_generation_and_whether_it_verified() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let health = |uid| call(&router, uid, "GET", "/v2/health", "");
+
+    next_generation(&f, &kernel, 2, None);
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(
+        body["generation"],
+        generation_golden("unverified"),
+        "{body}"
+    );
+
+    next_generation(&f, &kernel, 3, Some(true));
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(body["generation"], generation_golden("verified"), "{body}");
+
+    next_generation(&f, &kernel, 4, Some(false));
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(body["generation"], generation_golden("failed"), "{body}");
+    assert_eq!(body["status"], "degraded");
+    // The tool account gets the same object, as a viewer does: it holds no
+    // free text (F06 §3.7).
+    let (_, tool) = health(f.me + 2).await;
+    assert_eq!(tool["generation"], body["generation"]);
+
+    // Another generation current (a person's rollback, say): cleared.
+    next_generation(&f, &kernel, 5, None);
+    let (_, body) = health(f.me + 3).await;
+    assert_eq!(body["generation"]["current"], 5);
+    assert_eq!(
+        body["generation"]["current_verified"],
+        Value::Null,
+        "{body}"
+    );
+    kernel.stop("test").await;
+}
+
+/// A store that cannot be read gives `generation: null`, never an error.
+#[tokio::test]
+async fn health_answers_without_the_generation_store() {
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    // The `current` pointer unreadable as a number.
+    let current = f.home().join("generations/current");
+    let kept = fs::read(&current).unwrap();
+    fs::write(&current, "not a number\n").unwrap();
+    let (status, body) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+    fs::write(&current, kept).unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["generation"], Value::Null, "{body}");
+    kernel.stop("test").await;
+}
+
+/// A generation `n` on top of the current one with `source`, made current,
+/// its recorded verification `verify`; the kernel then names it.
+fn generation_from(
+    f: &Fixture,
+    kernel: &Booted,
+    n: u64,
+    source: andromeda_harness::store::Source,
+    verify: Option<bool>,
+) {
+    use andromeda_harness::store::{GenerationStore, Manifest, Meta, VerifyCheck, VerifyResult};
+    let g = |n| andromeda_core::GenerationId::new(n).unwrap();
+    let store = GenerationStore::open(&f.home().join("generations")).unwrap();
+    let lock = store.lock().unwrap();
+    let manifest = Manifest {
+        generation: g(n),
+        factory_digest: store.manifest(g(1)).unwrap().factory_digest,
+        entries: Vec::new(),
+    };
+    let meta = Meta {
+        generation: g(n),
+        parent: Some(g(n - 1)),
+        created_at: Utc::now(),
+        source,
+        proposer: "system".into(),
+        session: None,
+        tainted: false,
+        classification: None,
+        title: format!("generation {n}"),
+        verify: verify.map(|ok| VerifyResult {
+            ok,
+            checks: vec![VerifyCheck {
+                name: "policy.load".into(),
+                ok,
+                ms: 3,
+            }],
+        }),
+        factory_conflicts: Vec::new(),
+        marked_good_at: None,
+    };
+    store.write(&lock, &manifest, &meta).unwrap();
+    store.set_current(&lock, g(n)).unwrap();
+    drop(lock);
+    kernel.context.set_generation(g(n), None);
+}
+
+/// T04-16 (a v0.2.0 release blocker): any current generation whose
+/// recorded verification failed degrades the status, whatever its
+/// source: a rollback's own failed verification (`settle` records it
+/// through the same `verify()`), and a drift adoption made on top of a
+/// failed generation of any source (an adoption verifies nothing; the
+/// failed one is still in force; #385 review: a failed rollback or factory
+/// update under an adoption too). A later generation that is not failed
+/// clears it.
+#[tokio::test]
+async fn any_failed_current_generation_degrades_whatever_its_source() {
+    use andromeda_daemon::health_generation::{StatusFacts, status};
+    use andromeda_harness::store::Source;
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let router = kernel.control_router();
+    let reported = || async {
+        let (_, body) = call(&router, f.me + 3, "GET", "/v2/health", "").await;
+        let verified = body["generation"]["current_verified"].as_bool();
+        let facts = StatusFacts {
+            audit_writable: true,
+            executor_open: true,
+            current_verified: verified,
+            ..StatusFacts::default()
+        };
+        (body["generation"].clone(), status(&facts))
+    };
+    let one = andromeda_core::GenerationId::new(1).unwrap();
+
+    generation_from(&f, &kernel, 2, Source::Rollback { to: one }, Some(false));
+    let (generation, degraded) = reported().await;
+    assert_eq!(generation["current"], 2);
+    assert_eq!(generation["current_verified"], false, "a failed rollback");
+    assert_eq!(degraded, "degraded");
+
+    let change = andromeda_core::ChangeId::new();
+    generation_from(&f, &kernel, 3, Source::Change { change }, Some(false));
+    generation_from(&f, &kernel, 4, Source::Drift {}, None);
+    let (generation, degraded) = reported().await;
+    assert_eq!(generation["current"], 4);
+    assert_eq!(
+        generation["current_verified"], false,
+        "a drift adoption over a failed change"
+    );
+    assert_eq!(degraded, "degraded");
+
+    generation_from(&f, &kernel, 5, Source::Rollback { to: one }, None);
+    let (generation, ok) = reported().await;
+    assert_eq!(generation["current_verified"], Value::Null, "cleared");
+    assert_eq!(ok, "ok");
+
+    for (n, source) in [
+        (6, Source::Rollback { to: one }),
+        (8, Source::FactoryUpdate {}),
+    ] {
+        let what = format!("a drift adoption over a failed {source:?}");
+        generation_from(&f, &kernel, n, source, Some(false));
+        generation_from(&f, &kernel, n + 1, Source::Drift {}, None);
+        let (generation, degraded) = reported().await;
+        assert_eq!(generation["current"], n + 1);
+        assert_eq!(generation["current_verified"], false, "{what}");
+        assert_eq!(degraded, "degraded", "{what}");
+    }
+
+    generation_from(&f, &kernel, 10, Source::Change { change }, None);
+    let (generation, ok) = reported().await;
+    assert_eq!(generation["current_verified"], Value::Null, "cleared again");
+    assert_eq!(ok, "ok");
+    kernel.stop("test").await;
+}
+
+/// #385 review: the object is re-read once its TTL is over even when the
+/// kernel names the same generation: a verification recorded for the
+/// generation already named shows after the TTL, not only at the next
+/// generation change.
+#[tokio::test]
+async fn the_generation_object_is_reread_after_its_ttl() {
+    use andromeda_daemon::health_generation::GenerationView;
+    use andromeda_harness::store::{GenerationStore, Source, VerifyCheck, VerifyResult};
+    let f = fixture!();
+    let kernel = f.boot().await.unwrap();
+    let ttl = std::time::Duration::from_millis(600);
+    let view = GenerationView::new(kernel.paths.clone(), std::sync::Arc::clone(&kernel.context))
+        .with_ttl(ttl);
+    let change = andromeda_core::ChangeId::new();
+    generation_from(&f, &kernel, 2, Source::Change { change }, None);
+    let verified = || async { view.get().await.unwrap().current_verified };
+    assert_eq!(verified().await, None, "not verified yet");
+    let store = GenerationStore::open(&f.home().join("generations")).unwrap();
+    let lock = store.lock().unwrap();
+    let two = andromeda_core::GenerationId::new(2).unwrap();
+    let mut meta = store.meta(two).unwrap();
+    meta.verify = Some(VerifyResult {
+        ok: false,
+        checks: vec![VerifyCheck {
+            name: "policy.load".into(),
+            ok: false,
+            ms: 3,
+        }],
+    });
+    store.update_meta(&lock, &meta).unwrap();
+    drop(lock);
+    tokio::time::sleep(ttl + std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        verified().await,
+        Some(false),
+        "re-read after the TTL, the same generation named"
+    );
+    kernel.stop("test").await;
 }

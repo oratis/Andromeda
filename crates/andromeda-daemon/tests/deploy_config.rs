@@ -169,6 +169,19 @@ fn unknown_keys_and_sections_are_refused_with_their_line() {
     );
 }
 
+/// T03-17 (#398): the session window is a fixed internal cache
+/// (`RECENT_CALLS`, T03 §4.7.2). The key that once named it was never read
+/// and is gone, so a file that still sets it is refused, not silently
+/// ignored, and the key cannot come back unread.
+#[test]
+fn the_removed_recent_calls_key_is_refused() {
+    let error = parse("schema = 1\n[sessions]\nrecent_calls_in_memory = 1024\n").unwrap_err();
+    assert_eq!(
+        error,
+        "line 3: unknown field \"recent_calls_in_memory\" in [sessions]"
+    );
+}
+
 #[test]
 #[allow(clippy::too_many_lines)] // one row per rule
 fn semantic_rules_name_the_offending_key() {

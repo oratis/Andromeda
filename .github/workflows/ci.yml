@@ -144,7 +144,16 @@ jobs:
           cp -R integrations/lisa/runtime "$RUNNER_TEMP/lisa"
           cd "$RUNNER_TEMP/lisa"
           PATH="$RUNNER_TEMP/node/bin:$PATH" npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund
+      # T11 §6, T11-11: the plugin Andromeda installs, read back by this
+      # LISA's own loader, and the hook exit codes, timeouts and matchers
+      # the gate relies on, from its own runner.
+      - name: Plugin layout and hook semantics (T11 §6)
+        run: >-
+          "$RUNNER_TEMP/node/bin/node" integrations/lisa/conformance/upgrade/plugin.mjs
+          --lisa "$RUNNER_TEMP/lisa/node_modules/@oratis/lisa"
       - name: Upgrade checks (T11 §6)
+        # Every check reports, whichever failed first.
+        if: ${{ !cancelled() }}
         run: >-
           python3 integrations/lisa/conformance/upgrade/check.py
           --node "$RUNNER_TEMP/node/bin/node"

@@ -29,12 +29,13 @@ uuid.workspace = true
 # Crash and failure injection for tests (T03 §6): the writer's `Faults`,
 # `ChainedLog`'s write and sync hooks, the volume's crash points with
 # `ensure_volume_with` and `restore_backup_with`, the named crash points
-# of `fault` (a test child process aborts at one), and
+# of `fault` (a test child process aborts at one),
 # `SessionService::state_in_memory` (the property tests compare it with
-# the fold of the session's log, P1). Off by default, so no
-# production build compiles them; this crate's tests turn it on through the
-# dev-dependency on itself below, which `cargo test --workspace` and
-# `cargo clippy --all-targets` pick up.
+# the fold of the session's log, P1), and the session-log hooks
+# `on_verify_between_passes` and `on_delete_closed_between` (T03-19). Off
+# by default, so no production build compiles them; this crate's tests
+# turn it on through the dev-dependency on itself below, which
+# `cargo test --workspace` and `cargo clippy --all-targets` pick up.
 fault-injection = []
 
 [dev-dependencies]
@@ -46,6 +47,11 @@ tempfile = "3.20.0"
 # T03-13: the T03 §4.12 budget, run by the M0 measurement workflow.
 [[bench]]
 name = "runtime"
+harness = false
+
+# T03-17: where the runtime's resident memory goes (measurement only).
+[[bench]]
+name = "memory"
 harness = false
 
 [lints]

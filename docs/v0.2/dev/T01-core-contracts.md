@@ -242,7 +242,7 @@ pub struct Grant {
     pub issued_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     pub confirmation: ConfirmationPolicy,
-    pub budget: Option<Budget>,
+    pub budget: Option<Box<Budget>>,           // 装箱：多数授权没有，信封每条省 120 B（T03-17）
     pub source: GrantSource,
     pub signature: CapabilitySignature,        // 必填：v2 里不存在未签名的授权
 }
@@ -596,6 +596,18 @@ pub fn sign<T: Signable>(key: &SigningKey, value: &T) -> Result<CapabilitySignat
 pub fn verify<T: Signable>(ring: &Keyring, value: &T, sig: &CapabilitySignature)
     -> SignatureStatus;
 ```
+
+`CapabilitySignature { key_id: String, sig: SignatureHex }`（T03-17：会话的信封每条授权一个签名）。**内存里的形式不改变线上的任何字节，大写也一样**：
+旧的 `sig` 是普通 `String`，收任何 JSON 字符串；新的收同样的字符串，在线上、`Display` 与 `Debug` 里原样交回。签名产生的规范形式（128 个小写十六进制字符）在内存里存成 64 字节，
+其他文本（大写、首尾空白、长度不对、不是十六进制）原样存着。
+**验签只认规范形式（协调方 2026-12-13，严格）**：`verify` 与 v1 的 `verify_capability_signature`（都经 `verify_detached`）对规范形式以外的任何文本答 `Malformed`，
+包括同一个签名的大写或带空白的写法；读取照旧宽松，这些文本原样读回、原样写出，只是永远验不过。理由：签名的可塑性（同一个签名不该有第二种被接受的文本），且信封只由我们自己的签发器产生。
+**这是行为变化**：旧的 `String` 字段经 `hex::decode` 验签，接受大写、忽略首尾空白，所以从前大写或带空白的签名也能验过。每个签发器都产生规范的小写形式：
+`sign` 与 v1 的签名都经 `sign_message`（`SignatureHex::from_bytes`），desktop-v0.1 的签名器用 `{:02x}`，`v0.1.0-beta.1` 还没有能力签名，没有别的语言的签名器，所以没有现存的签名受影响。
+同一个签名的非规范文本仍会让含它的授权或信封的 JSON（以及签名字节、摘要）不同，但那样的授权或信封验不过，不会被当作有效。
+测试：`tests/v2_signing.rs` 的 `a_noncanonical_signature_reads_back_byte_identical_and_never_verifies`（大写的信封签名与授权签名原样读回、签名字节就是收到的文本的；
+大写、前置空白、尾随换行的写法都是 `Malformed`，小写验过），`capability_signing.rs` 的 `a_noncanonical_text_of_a_valid_signature_is_malformed`（v1 的同一规则），
+`v1/capability.rs` 的 `signature_hex_reads_back_exactly`。
 
 - v1 的 [`canonical_signing_bytes`](../../../crates/andromeda-core/src/capability_signing.rs) 已使用固定域前缀 `b"andromeda-capability-v1\n"`（末字节为 LF）。前缀后直接拼接类型化 `Capability` 移除顶层 `signature` 后的规范 JSON 字节。签发和验签都保留该字节序列，历史签名继续可验。
 - 信任内核的签名密钥种子由 T04 在首次启动时生成并存入 `kernel/keys/`。本 crate 的签名接口使用调用方传入的密钥。

@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError, Weak};
 
 use andromeda_core::encoding::{canonical_json, hex};
 use andromeda_core::{ApprovalId, CallId, ChangeId, GenerationId, Principal, RiskLevel, SessionId};
@@ -508,6 +508,22 @@ enum Seq {
     None,
 }
 
+/// What follows the change items the broker moves: the change service
+/// (T08 §4.6), told the changes whose items a decision, a cancel, a closed
+/// session (`cancel_session`, and `cancel_stale` for what that missed) or
+/// an expiry moved, once that write is done and before the broker's
+/// caller is answered. So a change reflects its item's decision
+/// at once, not at the next periodic follow (#409 review).
+///
+/// Never told of what the change service itself does to items
+/// (`cancel_change`, `consume_at`): it does that holding its own lock,
+/// which telling it would wait for.
+pub trait ChangeFollower: Send + Sync {
+    /// Follow these changes' items now. Best effort: what fails is
+    /// logged, and the periodic follow tries again.
+    fn items_moved(&self, changes: Vec<ChangeId>, now: DateTime<Utc>) -> PortFuture<'_, ()>;
+}
+
 struct Inner {
     cfg: BrokerConfig,
     audit: Arc<dyn ApprovalAudit>,
@@ -515,6 +531,8 @@ struct Inner {
     /// Changes one at a time: file, revision, audit record, or nothing.
     writes: tokio::sync::Mutex<()>,
     rev: watch::Sender<u64>,
+    /// Held weakly: the follower holds the broker.
+    follower: StdMutex<Option<Weak<dyn ChangeFollower>>>,
 }
 
 /// The approval broker. Cheap to clone.
@@ -659,6 +677,7 @@ impl ApprovalBroker {
                 book: StdMutex::new(Book { items, rev }),
                 writes: tokio::sync::Mutex::new(()),
                 rev: tx,
+                follower: StdMutex::new(None),
             }),
         };
         broker.expire(now, true).await?;
@@ -1072,11 +1091,55 @@ impl ApprovalBroker {
         }
     }
 
-    /// F04 §4.2 steps 3 and 5–10.
+    /// The change service follows the change items this broker moves
+    /// ([`ChangeFollower`]); set once the service is open.
+    pub fn follow_changes(&self, follower: Weak<dyn ChangeFollower>) {
+        *self
+            .inner
+            .follower
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(follower);
+    }
+
+    /// Tell the follower which changes' items moved, if any did: after the
+    /// write lock is let go (the follower reads the broker).
+    async fn moved(&self, items: &[ApprovalId], now: DateTime<Utc>) {
+        let changes: Vec<ChangeId> = items
+            .iter()
+            .filter_map(|id| self.get(*id).and_then(|a| a.change))
+            .collect();
+        if changes.is_empty() {
+            return;
+        }
+        let follower = self
+            .inner
+            .follower
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(follower) = follower {
+            follower.items_moved(changes, now).await;
+        }
+    }
+
+    /// F04 §4.2 steps 3 and 5–10; then the change of a change item
+    /// follows the decision ([`ChangeFollower`]) before this returns.
     ///
     /// # Errors
     /// See [`ApprovalError`]; on any error the item is unchanged.
     pub async fn decide(
+        &self,
+        id: ApprovalId,
+        d: Decide,
+        now: DateTime<Utc>,
+    ) -> Result<Approval, ApprovalError> {
+        let decided = self.decided(id, d, now).await?;
+        self.moved(&[decided.id], now).await;
+        Ok(decided)
+    }
+
+    async fn decided(
         &self,
         id: ApprovalId,
         d: Decide,
@@ -1216,6 +1279,18 @@ impl ApprovalBroker {
         by: Principal,
         now: DateTime<Utc>,
     ) -> Result<Approval, ApprovalError> {
+        let cancelled = self.cancelled(id, cause, by, now).await?;
+        self.moved(&[cancelled.id], now).await;
+        Ok(cancelled)
+    }
+
+    async fn cancelled(
+        &self,
+        id: ApprovalId,
+        cause: &str,
+        by: Principal,
+        now: DateTime<Utc>,
+    ) -> Result<Approval, ApprovalError> {
         let _w = self.inner.writes.lock().await;
         let old = self.get(id).ok_or(ApprovalError::NotFound(id))?;
         if old.state != State::Pending {
@@ -1229,7 +1304,8 @@ impl ApprovalBroker {
             .map_err(ApprovalError::Unavailable)
     }
 
-    /// A closed session's live items (F04 §5.2: `session_closed`).
+    /// A closed session's live items (F04 §5.2: `session_closed`); then
+    /// the changes they belonged to follow ([`ChangeFollower`]).
     ///
     /// # Errors
     /// One could not be stored or audited.
@@ -1238,6 +1314,19 @@ impl ApprovalBroker {
         session: SessionId,
         now: DateTime<Utc>,
     ) -> Result<Vec<ApprovalId>, String> {
+        let mut cancelled = Vec::new();
+        let done = self.session_cancelled(session, now, &mut cancelled).await;
+        // Those cancelled before one failed move their changes too.
+        self.moved(&cancelled, now).await;
+        done.map(|()| cancelled)
+    }
+
+    async fn session_cancelled(
+        &self,
+        session: SessionId,
+        now: DateTime<Utc>,
+        out: &mut Vec<ApprovalId>,
+    ) -> Result<(), String> {
         let _w = self.inner.writes.lock().await;
         let live: Vec<Approval> = self
             .book()
@@ -1246,7 +1335,6 @@ impl ApprovalBroker {
             .filter(|a| a.live() && a.session == Some(session))
             .cloned()
             .collect();
-        let mut out = Vec::new();
         for a in live {
             out.push(
                 self.cancel_inner(a, "session_closed", None, Principal::Kernel, now)
@@ -1254,7 +1342,7 @@ impl ApprovalBroker {
                     .id,
             );
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Call items approved but not marked used, with the session and call
@@ -1276,7 +1364,8 @@ impl ApprovalBroker {
     /// call items asked under another generation or posture than the one
     /// now in force as `generation_changed` or `posture_changed`: their
     /// digests can never match again (F04 §5.1). Also the reload's, once a
-    /// generation or the posture changes while running (T04-11).
+    /// generation or the posture changes while running (T04-11). Then the
+    /// changes they belonged to follow ([`ChangeFollower`]).
     ///
     /// # Errors
     /// One could not be stored or audited.
@@ -1287,6 +1376,22 @@ impl ApprovalBroker {
         posture_digest: &str,
         now: DateTime<Utc>,
     ) -> Result<Vec<ApprovalId>, String> {
+        let mut cancelled = Vec::new();
+        let done = self
+            .stale_cancelled(is_open, generation, posture_digest, now, &mut cancelled)
+            .await;
+        self.moved(&cancelled, now).await;
+        done.map(|()| cancelled)
+    }
+
+    async fn stale_cancelled(
+        &self,
+        is_open: impl Fn(SessionId) -> bool,
+        generation: GenerationId,
+        posture_digest: &str,
+        now: DateTime<Utc>,
+        out: &mut Vec<ApprovalId>,
+    ) -> Result<(), String> {
         let _w = self.inner.writes.lock().await;
         let live: Vec<(Approval, &'static str)> = self
             .book()
@@ -1309,7 +1414,6 @@ impl ApprovalBroker {
                 Some((a.clone(), cause))
             })
             .collect();
-        let mut out = Vec::new();
         for (a, cause) in live {
             out.push(
                 self.cancel_inner(a, cause, None, Principal::Kernel, now)
@@ -1317,15 +1421,28 @@ impl ApprovalBroker {
                     .id,
             );
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Pending items past their time become `expired`, which is a refusal
-    /// (F04 §3.5). `late` marks those found at start.
+    /// (F04 §3.5). `late` marks those found at start. Then the changes
+    /// they belonged to follow ([`ChangeFollower`]).
     ///
     /// # Errors
     /// One could not be stored or audited.
     pub async fn expire(&self, now: DateTime<Utc>, late: bool) -> Result<Vec<ApprovalId>, String> {
+        let mut expired = Vec::new();
+        let done = self.expired(now, late, &mut expired).await;
+        self.moved(&expired, now).await;
+        done.map(|()| expired)
+    }
+
+    async fn expired(
+        &self,
+        now: DateTime<Utc>,
+        late: bool,
+        out: &mut Vec<ApprovalId>,
+    ) -> Result<(), String> {
         let _w = self.inner.writes.lock().await;
         let due: Vec<Approval> = self
             .book()
@@ -1334,7 +1451,6 @@ impl ApprovalBroker {
             .filter(|a| a.state == State::Pending && a.expires_at <= now)
             .cloned()
             .collect();
-        let mut out = Vec::new();
         for mut new in due {
             new.state = State::Expired;
             let entry = AuditEntry {
@@ -1350,7 +1466,7 @@ impl ApprovalBroker {
             };
             out.push(self.commit(new, entry, Seq::None).await?.id);
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Finished items older than the retention, or beyond the newest

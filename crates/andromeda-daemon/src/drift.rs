@@ -81,9 +81,14 @@ pub const ADOPTED_TAINTED: bool = true;
 /// The escalation's code when P4 ran out of rounds while every round put
 /// something back (#372 review minor 4).
 pub const SCAN_NOT_CONVERGING: &str = "scan_not_converging";
-/// Why skill text is not adopted while a change whose verification failed
-/// is in force (#372 review blocker 1).
+/// Why skill text is not adopted while a generation whose verification
+/// failed is in force, whatever its source (#372 review blocker 1, #385
+/// review).
 pub const CURRENT_UNVERIFIED: &str = "current_unverified";
+/// Why skill text is not adopted over a generation the start has yet to
+/// verify (release item 17): a change's or a factory update's with no
+/// verification result (`Meta::needs_start_verify`).
+pub const VERIFY_PENDING: &str = "verify_pending";
 /// How many paths a revert's pending change names in its rationale.
 const NAMED_PATHS: usize = 20;
 
@@ -407,71 +412,126 @@ pub fn adopted_event(adopted: &Adopted, tainted: bool) -> AuditEvent {
     event
 }
 
-/// A change whose recorded verification failed, still in force: current
-/// itself, or under drift adoptions made on top of it (by step 8 or #336's
-/// fallback, which verify nothing and must not bury it either).
+/// A generation whose recorded verification failed, still in force:
+/// current itself, or under drift adoptions made on top of it (by step 8 or
+/// #336's fallback, which verify nothing and must not bury it either).
+/// Whatever its source (#385 review): a change, a rollback, a factory
+/// update, the first generation, or a drift generation a failed
+/// verification was recorded for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FailedInForce {
     pub current: GenerationId,
-    /// The failed change's generation.
+    /// The failed generation.
     pub failed: GenerationId,
-    /// The generation it replaced: what a person's rollback goes back to.
-    pub to: GenerationId,
+    /// The generation it replaced: what a person's rollback goes back to;
+    /// `None` for the first generation.
+    pub to: Option<GenerationId>,
 }
 
-/// [`FailedInForce`] in `store`, if any: from the current generation down
-/// through `Source::Drift` parents to a change whose verification failed.
+/// How many generations the walk of [`failed_in_force`] and
+/// [`adoption_held`] reads at most: adoptions are at most one per scan.
+/// A longer chain of drift generations is an error, never "nothing in
+/// force" (ADR 0007, fail closed; #436 review): the hold reads an error as
+/// a hold, and health as `generation: null`.
+pub const DRIFT_WALK_LIMIT: usize = 4096;
+
+/// The error for a chain of drift generations longer than
+/// [`DRIFT_WALK_LIMIT`].
+fn walk_too_long() -> String {
+    format!(
+        "more than {DRIFT_WALK_LIMIT} drift generations on top of each other: the generation in \
+         force is not found"
+    )
+}
+
+/// Where the walk from the current generation down through `Source::Drift`
+/// parents stops: at a generation whose recorded verification failed,
+/// whatever its source, or else at the generation in force (the first that
+/// is not a drift adoption).
+enum Stop {
+    Failed(andromeda_harness::store::Meta),
+    InForce(andromeda_harness::store::Meta),
+}
+
+/// The one walk [`failed_in_force`] and [`adoption_held`] take, with the
+/// current generation; `None` without one.
 ///
 /// # Errors
-/// The store cannot be read.
-pub fn failed_in_force(store: &GenerationStore) -> Result<Option<FailedInForce>, String> {
+/// The store cannot be read, or the walk passes [`DRIFT_WALK_LIMIT`].
+fn walk(store: &GenerationStore) -> Result<Option<(GenerationId, Stop)>, String> {
     let Some(current) = store.pointers().map_err(|e| e.to_string())?.current else {
         return Ok(None);
     };
     let mut generation = current;
-    // A bound on the walk: adoptions are at most one per scan.
-    for _ in 0..4096 {
+    for _ in 0..DRIFT_WALK_LIMIT {
         let meta = store.meta(generation).map_err(|e| e.to_string())?;
-        match (&meta.source, &meta.verify, meta.parent) {
-            (Source::Change { .. }, Some(verify), Some(parent)) if !verify.ok => {
-                return Ok(Some(FailedInForce {
-                    current,
-                    failed: generation,
-                    to: parent,
-                }));
-            }
-            (Source::Drift {}, _, Some(parent)) => generation = parent,
-            _ => return Ok(None),
+        if meta.verify.as_ref().is_some_and(|v| !v.ok) {
+            return Ok(Some((current, Stop::Failed(meta))));
+        }
+        match (&meta.source, meta.parent) {
+            (Source::Drift {}, Some(parent)) => generation = parent,
+            _ => return Ok(Some((current, Stop::InForce(meta)))),
         }
     }
-    Ok(None)
+    Err(walk_too_long())
+}
+
+/// [`FailedInForce`] in `store`, if any: from the current generation down
+/// through `Source::Drift` parents to a generation whose recorded
+/// verification failed, whatever its source.
+///
+/// # Errors
+/// The store cannot be read, or the walk passes [`DRIFT_WALK_LIMIT`].
+pub fn failed_in_force(store: &GenerationStore) -> Result<Option<FailedInForce>, String> {
+    Ok(match walk(store)? {
+        Some((current, Stop::Failed(meta))) => Some(FailedInForce {
+            current,
+            failed: meta.generation,
+            to: meta.parent,
+        }),
+        _ => None,
+    })
 }
 
 /// Why skill text may not be adopted over the current generation now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdoptionHeld {
-    /// The reason's code: [`CURRENT_UNVERIFIED`].
+    /// The reason's code: [`CURRENT_UNVERIFIED`] or [`VERIFY_PENDING`].
     pub code: &'static str,
-    /// The generation that holds it: the failed change's.
+    /// The generation that holds it: the failed one, or the one waiting
+    /// for its verification.
     pub generation: GenerationId,
 }
 
 /// May drift be adopted over the current generation? The one place that
-/// says (#372 review): not while a change whose verification failed is in
-/// force ([`failed_in_force`]): an adoption would bury it (no later start
-/// rolls back a drift generation), and a failed change in force is for a
-/// person to roll back or fix (T04 §4.6: no automatic rollback while the
-/// kernel serves). Track B's start-time verification of generations never
-/// verified (`verify: None`) is expected to add its predicate here. `None`:
-/// it may.
+/// says (#372 review): not while a generation whose verification failed is
+/// in force, whatever its source ([`failed_in_force`], [`CURRENT_UNVERIFIED`]):
+/// an adoption would bury it (health would stop showing it, and no later
+/// start rolls back a drift generation), and a failed generation in force
+/// is for a person to roll back or fix (T04 §4.6: no automatic rollback
+/// while the kernel serves). Nor while the generation in force has yet to
+/// be verified at the start (`needs_start_verify`, [`VERIFY_PENDING`],
+/// release item 17): P4 (step 13) runs before the start's verification
+/// (after steps 13 and 14), which checks the current generation only, so an
+/// adoption on top of an image's factory update (or a recovered change)
+/// would leave it never verified. The hold ends once that verification
+/// records a result. `None`: it may.
 ///
 /// # Errors
-/// The store cannot be read.
+/// The store cannot be read, or the generation in force is not found
+/// within [`DRIFT_WALK_LIMIT`]: either holds the adoption (`may_adopt`).
 pub fn adoption_held(store: &GenerationStore) -> Result<Option<AdoptionHeld>, String> {
-    Ok(failed_in_force(store)?.map(|f| AdoptionHeld {
-        code: CURRENT_UNVERIFIED,
-        generation: f.failed,
-    }))
+    Ok(match walk(store)? {
+        None => None,
+        Some((_, Stop::Failed(meta))) => Some(AdoptionHeld {
+            code: CURRENT_UNVERIFIED,
+            generation: meta.generation,
+        }),
+        Some((_, Stop::InForce(meta))) => meta.needs_start_verify().then_some(AdoptionHeld {
+            code: VERIFY_PENDING,
+            generation: meta.generation,
+        }),
+    })
 }
 
 /// The owners and groups of the LISA domain: the kernel's account, and
@@ -818,14 +878,18 @@ impl DriftGuard {
         if !new {
             return;
         }
-        tracing::warn!(code = held.code, generation = %held.generation, "LISA's skill text is not adopted over a change whose verification failed");
+        let why = match held.code {
+            VERIFY_PENDING => format!(
+                "generation {} is not verified yet (the start verifies it)",
+                held.generation
+            ),
+            _ => format!("generation {} failed its verification", held.generation),
+        };
+        tracing::warn!(code = held.code, generation = %held.generation, %why, "LISA's skill text is not adopted");
         let mut event = AuditEvent::new(
             "drift.reverted",
             Principal::Kernel,
-            format!(
-                "{check}: LISA's skill text is held back: generation {} failed its verification",
-                held.generation
-            ),
+            format!("{check}: LISA's skill text is held back: {why}"),
         );
         event.data = json!({
             "check": check, "held": "adoption", "code": held.code,
@@ -835,8 +899,10 @@ impl DriftGuard {
     }
 
     /// May the round's skill text be adopted? `false` in a round where a
-    /// revert failed (not called then) or while [`adoption_held`] holds it
-    /// (recorded once, [`DriftGuard::hold`]).
+    /// revert failed (not called then), while [`adoption_held`] holds it
+    /// (recorded once per reason, [`DriftGuard::hold`]), or when it cannot
+    /// say (the store unreadable, the walk past [`DRIFT_WALK_LIMIT`]): fail
+    /// closed.
     async fn may_adopt(&self, check: &str, r: &Round) -> bool {
         match self.adoption().await {
             Ok(None) => {
