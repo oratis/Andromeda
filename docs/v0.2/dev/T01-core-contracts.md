@@ -707,7 +707,7 @@ impl Paths {
 `pattern` 用 `regex` 求值（这些模式在它与 ECMA-262 里含义相同）；`format` 只是注记（`date-time` 另有 `pattern`）。路径归一化、保留环境变量名、主机与后缀的标签语法（后缀以点开头、至少两个标签已写进 schema）、环与类的一致、`expires_at` 晚于 `issued_at`、未评级拒绝的原因码、签名等由解码器检查，schema 不表达。
 schema 比解码器更严的有四处，前三处是有意的：`CallRequest` 的动作按提议解码，数量与动作不变量由 `validate_actions` 判为拒绝（§4.8）；`ChangeClassification` 按解码 `Action` 时 `validate()` 的要求写（`kinds` 非空、包名合法、出网条目非空），单独解码归类不调用 `validate()`；时间戳须以 `Z` 结尾（00 §4.1）。
 第四处是已知的宽松：schema 都写 `type: object`，而 serde 为结构体与内部标签枚举派生的解码也接受按字段顺序排列的数组。
-`Action`、`CapabilitySignature`、`ChangeClassification`、`EnvPolicy`、`ExecLimits`、`Grant`、`GrantSource`、`HostPattern`、`Resource`、`SandboxFeature`、`SessionOrigin` 这 11 个类型如此（嵌套在哪里都一样）。
+`Action`、`CapabilitySignature`、`ChangeClassification`、`EnvPolicy`、`ExecLimits`、`Grant`、`GrantSource`、`HostPattern`、`Resource`、`SandboxFeature`、`SessionOrigin` 这 11 个类型如此，单独解码或嵌套时都是；只有两处嵌套字段经 `encoding::object` 读、在那里拒绝数组：`Action::Execute` 与 `ExecConstraints` 里的 `ExecLimits`，以及作为 `Envelope.signature` 的 `CapabilitySignature`。
 两种写法过同样的检查，摘要按 Rust 再序列化的对象计算，所以结论不变；这不是契约，客户端须发送对象。测试的 `ARRAY_FORMS` 锁定这张表。
 
 ## 7. 完成定义
