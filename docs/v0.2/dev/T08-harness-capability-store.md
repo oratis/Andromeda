@@ -68,9 +68,12 @@ Andromeda 仓库里没有对应实现。可借鉴的两处：
     另有 `conflicts_exact`：平常为 `true`；旧出厂层的列表读不了时（见下）凡新出厂层里有的覆盖路径都计入，冲突项只是上限，为 `false`，`summary` 也写成“可能在至多 K 个文件里保留自己的内容（旧的出厂列表读不了）”（ADR 0007，#410 评审）。
     冲突项三项**只指**“覆盖在出厂层改过的文件上保留了自己的内容”的条目：没有冲突、首次启动、以及覆盖被丢弃（什么都没保留）时都是 `0`、`[]`、`0`；丢弃的情形由 `overlay: "dropped"` 与只给 operator 的 `overlay_dropped`（原因）说明（Track C，#410）。
     `summary` 写出保留的文件数，丢弃时写明覆盖被丢弃；启动日志另记一条警告。激活结果 `andromeda_daemon::boot::Activation`（`Booted.activated`）带全部冲突项（丢弃时为空）与 `conflicts_exact`。
-    viewer 看到 `source`、`overlay`、两个数 `conflicts`、`conflicts_unlisted` 与 `conflicts_exact`（T03 §4.4.4、F06 §3.7）；`conflict_paths`（路径）与 `overlay_dropped`（原因，可能带路径）不给 viewer。
+    viewer 看到 `source`、`overlay`、两个数 `conflicts`、`conflicts_unlisted`、`conflicts_exact` 与补写记录的 `rederived`（T03 §4.4.4、F06 §3.7）；`conflict_paths`（路径）与 `overlay_dropped`（原因，可能带路径）不给 viewer。
     **启动在两者之间结束时**（`ensure_active` 已让升级成为当前代际，记录还没写，或追加被拒）：之后的启动摘要不变、不再写；所以第 8 步在当前代际是 `factory_update` 时查审计里有没有它的 `generation.activated`
-    （从 `created_at` 之前最新的一条往后读），没有就按该代际的元数据补写一条（同样的字段与 `summary`；`andromeda_harness::view::factory_update_of`）。补写时 `conflicts_exact` 只在确知时为 `true`：覆盖被丢弃的为 `true`（没有冲突项）；否则两份出厂列表此刻都要读得出，且由它们与父代际的覆盖重算的冲突项要与元数据里存的相同，任一读不出或存的是上限（升级时旧列表读不了，哪怕只是一时）都为 `false`（ADR 0007，Track B），只补一次（#410 评审，同 #219 的做法）。
+    （一次从最新往回、按种类与代际的查询，记录在日志哪里都找得到，时钟之后被调回也不影响），没有就按该代际的元数据补写一条（同样的字段与 `summary`，另加 `rederived: true`；`andromeda_harness::view::factory_update_of`）。
+    “没有”只在这次查询读完了整个日志（在 `[audit] query_scan_max_records` 之内）、且日志最旧的一条不晚于 `created_at`（日志还够得着那次升级）时才算；保留期或隔离把日志裁到升级之后、查询到了上限或读失败，都是“说不清”，记一条警告，不补写，所以至多补一次（#410 复审 N1）；
+    读失败也不让启动失败、不另设启动失败代码：不补写永远不会写出重复的记录，也不改 F07 §3.5 的代码表。
+    当前代际是出厂层升级期间，每次启动的代价是这次有上限的查询加从最旧一端读一条。补写时 `conflicts_exact` 只在确知时为 `true`：覆盖被丢弃的为 `true`（没有冲突项）；否则两份出厂列表此刻都要读得出，且由它们与父代际的覆盖重算的冲突项要与元数据里存的相同，任一读不出或存的是上限（升级时旧列表读不了，哪怕只是一时）都为 `false`（ADR 0007，Track B），只补一次（#410 评审，同 #219 的做法）。
     数据的形状锁在 andromedad 的 [`tests/golden/generation_activated.json`](../../../crates/andromeda-daemon/tests/golden/generation_activated.json)（首次启动、保留、丢弃、上限四种）。
   - **没有可用的旧列表**（列表出现之前的存储，或列表已损坏）：凡新出厂层里有的路径都算变化，冲突项只是上限（记录里 `conflicts_exact: false`）。这份列表只用来生成参考性的冲突项，损坏不会让启动失败。
 - **检查**：物化后检查一遍，缺省只检查本模块定义的清单能否解析（`harness.toml`、`packages.toml`、各 `tool.toml`，V5）；调用方可以换一个检查。

@@ -260,6 +260,7 @@ fn viewer_keys(kind: &str) -> &'static [&'static str] {
             "conflicts",
             "conflicts_unlisted",
             "conflicts_exact",
+            "rederived",
         ],
         ("session.index_rebuilt", _) => &["count", "reason", "blocks"],
         (_, "session") => &["origin", "mode", "reason"],

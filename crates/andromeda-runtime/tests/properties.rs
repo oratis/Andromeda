@@ -1223,6 +1223,7 @@ fn whitelist(kind: &str) -> &'static [&'static str] {
             "conflicts",
             "conflicts_unlisted",
             "conflicts_exact",
+            "rederived",
         ],
         (_, "session") => &["origin", "mode", "reason"],
         (_, "exec") => &["exit_code", "duration_ms", "profile"],
@@ -1267,6 +1268,7 @@ const KEYS: &[&str] = &[
     "conflict_paths",
     "overlay_dropped",
     "previous",
+    "rederived",
     "name",
     "uid",
     "peer_pid",
@@ -1318,6 +1320,22 @@ fn json_value() -> impl Strategy<Value = serde_json::Value> {
     })
 }
 
+/// Every key of [`KEYS`] at once, each with a plain value: a record that
+/// meets all of its kind's keys and hidden ones together. The seed is
+/// fixed, so a key drawn one at a time may never meet a given kind.
+fn every_key() -> impl Strategy<Value = serde_json::Value> {
+    use serde_json::Value;
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::from),
+        any::<i64>().prop_map(Value::from),
+        ".{0,16}".prop_map(Value::from),
+    ];
+    proptest::collection::vec(leaf, KEYS.len()).prop_map(|values| {
+        Value::Object(KEYS.iter().map(|k| (*k).to_owned()).zip(values).collect())
+    })
+}
+
 /// Any JSON, mostly an object.
 fn data() -> impl Strategy<Value = serde_json::Value> {
     prop_oneof![
@@ -1350,7 +1368,8 @@ fn event() -> impl Strategy<Value = Event> {
         4 => proptest::sample::select(andromeda_runtime::audit::EVENT_KINDS),
         1 => proptest::sample::select(OWN_KEYS),
     ];
-    (kind, principal, any::<bool>(), ".{0,64}", data()).prop_map(
+    let data = prop_oneof![6 => data(), 1 => every_key()];
+    (kind, principal, any::<bool>(), ".{0,64}", data).prop_map(
         |(kind, principal, session, summary, data)| Event {
             kind,
             principal,

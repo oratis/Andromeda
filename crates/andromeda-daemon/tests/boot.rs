@@ -4661,6 +4661,7 @@ async fn a_factory_update_without_its_record_gets_it_from_the_metadata_once() {
         serde_json::json!(["andromeda:policy/50-confirm.toml"])
     );
     assert_eq!(data["conflicts_exact"], true);
+    assert_eq!(data["rederived"], true, "marked re-derived");
     assert!(
         records[0]["summary"]
             .as_str()
@@ -4672,6 +4673,40 @@ async fn a_factory_update_without_its_record_gets_it_from_the_metadata_once() {
 
     f.boot().await.unwrap().stop("test").await;
     assert_eq!(activations_of(&f, 3).len(), 1, "no second record");
+}
+
+/// #410 re-review N1: a record is re-derived at most once. With the
+/// update's `created_at` after every record (a clock stepped back since,
+/// or one that was ahead then), the record written at the next start is
+/// found at every start after it, wherever it is in the log; and with the
+/// update older than the log's oldest record (the log pruned past it by
+/// retention or quarantine), nothing tells whether it was recorded, so
+/// nothing is written.
+#[tokio::test]
+async fn a_factory_update_is_re_derived_at_most_once() {
+    use andromeda_harness::store::GenerationStore;
+    use andromeda_harness::view::{Layout, ensure_active};
+    for (made_current, written) in [
+        (Utc::now() + chrono::TimeDelta::days(1), 1),
+        ("2020-01-01T00:00:00Z".parse().unwrap(), 0),
+    ] {
+        let f = fixture!();
+        let kernel = f.boot().await.unwrap();
+        let paths = kernel.paths.clone();
+        kernel.stop("test").await;
+        stage_factory_update(&f);
+        let store = GenerationStore::open(&paths.generations_dir()).unwrap();
+        let started = ensure_active(&store, &Layout::of(&paths), made_current).unwrap();
+        assert_eq!(started.factory_update.unwrap().generation.get(), 3);
+        for _ in 0..3 {
+            f.boot().await.unwrap().stop("test").await;
+            assert_eq!(
+                activations_of(&f, 3).len(),
+                written,
+                "made current at {made_current}"
+            );
+        }
+    }
 }
 
 /// #410 review (Track B, ADR 0007): a re-derived record claims exact
@@ -4993,6 +5028,11 @@ async fn a_factory_update_names_the_files_the_overlay_keeps() {
         record["summary"].as_str().unwrap().contains("in 1 file(s)"),
         "{record}"
     );
+    assert!(record["data"].get("rederived").is_none(), "{record}");
+    // A start after it finds the record: none is written again (#410
+    // re-review).
+    f.boot().await.unwrap().stop("test").await;
+    assert_eq!(activations_of(&f, 3).len(), 1, "written once");
 }
 
 /// The same with a factory update that changes only files the overlay does

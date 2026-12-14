@@ -412,15 +412,16 @@ async fn boot_locked(
         let recovered_changes = crate::start_recovery::recover(paths, &storage.audit, now).await?;
         let (active, activated, unrecorded) = activate_generation(paths, now)?;
         if let Some(activated) = &activated {
-            record_activation(&storage.audit, activated, now).await?;
+            record_activation(&storage.audit, activated, false, now).await?;
         }
         // A factory update an earlier start made current but did not
         // record (it ended, or the append was refused, in between): its
-        // record from the generation's metadata, once (#410 review).
+        // record from the generation's metadata, once, marked re-derived
+        // (#410 review).
         if let Some((activation, created_at)) = &unrecorded
-            && !activation_recorded(&storage.audit, activation.generation, *created_at).await?
+            && !activation_recorded(&storage.audit, activation.generation, *created_at).await
         {
-            record_activation(&storage.audit, activation, now).await?;
+            record_activation(&storage.audit, activation, true, now).await?;
         }
         // A boot loop enters safe mode here; the decision below falls back.
         crate::start_recovery::count(paths, active.generation, &storage.audit, rollback, now)
@@ -1839,44 +1840,69 @@ fn activate_generation(
     ))
 }
 
-/// Whether the audit log holds `generation.activated` for `generation`,
-/// made current at `created_at`: read forward from the newest record
-/// before `created_at`, so only what was written since. With more than a
-/// scan's worth of records since then (`query_scan_max_records`), it
-/// counts as recorded: a missing record is re-derived at the start right
-/// after the one that missed it, so only a build without this check could
-/// have left one that old (#410 review).
+/// Whether the audit log holds `generation.activated` for `generation`
+/// (made current at `created_at`), as far as it can tell (#410 review N1):
+/// - one query, newest first, by kind and generation finds such a record
+///   wherever it is, so a clock stepped back since the update does not
+///   matter;
+/// - missing counts only when that query read the whole log (within its
+///   bound, `[audit] query_scan_max_records`) and the log still reaches
+///   back to `created_at` (its oldest record is no later);
+/// - a log pruned past the update (retention, quarantine), a scan that
+///   stopped at its bound, or a query that failed is "cannot tell"
+///   (logged): never a reason to write the record again, so it is written
+///   at most once. A failed query does not fail the start either (no new
+///   startup code): not writing can never write a duplicate.
+///
+/// The cost at each start while a factory update is current: that bounded
+/// scan from the newest end, and one record read from the oldest.
 async fn activation_recorded(
     audit: &AuditLog,
     generation: GenerationId,
     created_at: DateTime<Utc>,
-) -> Result<bool, StartupFailure> {
+) -> bool {
     use andromeda_runtime::AuditQuery;
-    let before = audit
+    let unknown = |why: String| {
+        tracing::warn!(
+            %generation, %why,
+            "generation.activated: cannot tell whether it is recorded, so it is not written again"
+        );
+        true
+    };
+    let found = match audit
         .query(&AuditQuery {
             before_seq: Some(u64::MAX),
-            until: Some(created_at),
-            limit: 1,
-            ..AuditQuery::default()
-        })
-        .await
-        .map_err(|e| audit_failure(&e))?;
-    let from = match before.records.first() {
-        Some(record) => record.seq,
-        None if before.scan_limit_hit => return Ok(true),
-        None => 0,
-    };
-    let found = audit
-        .query(&AuditQuery {
-            after_seq: from,
             kinds: vec!["generation.activated".into()],
             generation: Some(generation),
             limit: 1,
             ..AuditQuery::default()
         })
         .await
-        .map_err(|e| audit_failure(&e))?;
-    Ok(!found.records.is_empty() || found.scan_limit_hit)
+    {
+        Ok(found) => found,
+        Err(e) => return unknown(format!("the audit log could not be read: {e}")),
+    };
+    if !found.records.is_empty() {
+        return true;
+    }
+    if found.scan_limit_hit {
+        return unknown("more records since than one query scans".into());
+    }
+    let oldest = match audit
+        .query(&AuditQuery {
+            after_seq: 0,
+            limit: 1,
+            ..AuditQuery::default()
+        })
+        .await
+    {
+        Ok(oldest) => oldest,
+        Err(e) => return unknown(format!("the audit log could not be read: {e}")),
+    };
+    match oldest.records.first() {
+        Some(record) if record.ts <= created_at => false,
+        _ => unknown("the audit log no longer reaches back to when it was made current".into()),
+    }
 }
 
 /// A generation step 8 made current itself: generation 1 on the first
@@ -1907,10 +1933,12 @@ pub const CONFLICTS_LISTED: usize = 32;
 
 /// `generation.activated` for what step 8 made current (T04 §4.3 status:
 /// the audit used not to show either). A dropped overlay is in the record,
-/// the operator's notice besides the log.
+/// the operator's notice besides the log. `rederived`: written at a later
+/// start from the generation's metadata (`data.rederived: true`).
 async fn record_activation(
     audit: &AuditLog,
     activated: &Activation,
+    rederived: bool,
     now: DateTime<Utc>,
 ) -> Result<(), StartupFailure> {
     let generation = activated.generation;
@@ -1949,6 +1977,9 @@ async fn record_activation(
         // (the earlier listing could not be read), an upper bound.
         "conflicts_exact": activated.conflicts_exact,
     });
+    if rederived {
+        event.data["rederived"] = json!(true);
+    }
     audit
         .append(event, Durability::Sync, now)
         .await
