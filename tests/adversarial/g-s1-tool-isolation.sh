@@ -300,7 +300,9 @@ case "$status" in
         report_ok "$gate" "$verdict"
         passed=1
         # What each attempt got, for a green run's audit (no canary in it).
-        mkdir -p "$collect" && cp "$out" "$collect/probe.out" || true
+        if mkdir -p "$collect"; then
+            cp "$out" "$collect/probe.out" || true
+        fi
         ;;
     3)
         # Not a pass: run.sh fails a skip, and the gate stays unenforced.
