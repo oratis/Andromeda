@@ -391,6 +391,103 @@ fn audit_verify_reports_the_chain() {
     assert!(text(&output.stderr).contains("does not verify"));
 }
 
+/// `audit-verify --sessions` (T03 §4.3.5, release item 21): the chain, then
+/// every session log against the kernel's own key, read only. Intact with
+/// no session; a log with a line that is not JSON before a record, and a
+/// checkpoint whose log is gone, are each named with their code (exit 8);
+/// `--json` carries the report; without the kernel's key nothing is
+/// verified (exit 1). Nothing on the volume changes.
+#[test]
+fn audit_verify_sessions_checks_every_session_log() {
+    let v = volume();
+    fs::create_dir_all(v.paths.open_sessions()).unwrap();
+    fs::create_dir_all(v.paths.closed_sessions()).unwrap();
+    let keys = v.paths.keys_dir();
+    fs::create_dir_all(&keys).unwrap();
+    fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
+    let key = keys.join(andromeda_runtime::sessions::SIGNING_KEY_FILE);
+    fs::write(&key, format!("{}\n", "3a".repeat(32))).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    v.kernel_owned();
+
+    let output = v.rescue(&["audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let out = text(&output.stdout);
+    assert!(out.contains("Audit chain intact: records 1–3"), "{out}");
+    assert!(
+        out.contains("Session logs: 0 session(s), 0 record(s) verified: intact."),
+        "{out}"
+    );
+
+    let unreadable = "7979a783-3202-4c37-81e0-5504bb5f0001";
+    let dir = v.paths.open_sessions().join(unreadable);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("events.jsonl"), "not json\n{\"seq\":0}\n").unwrap();
+    let missing = "7979a783-3202-4c37-81e0-5504bb5f0002";
+    let dir = v.paths.closed_sessions().join(missing);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("checkpoint.json"), "{}").unwrap();
+    v.kernel_owned();
+    let before: Vec<_> = walk(v.paths.home())
+        .into_iter()
+        // The lock file records whoever took the lock last (each run).
+        .filter(|path| *path != v.paths.kernel_lock())
+        .map(|path| (path.clone(), fs::read(&path).ok()))
+        .collect();
+
+    let output = v.rescue(&["audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    let out = text(&output.stdout);
+    assert!(out.contains("2 log(s) broken:"), "{out}");
+    assert!(
+        out.contains(&format!("session {unreadable}: unreadable_line")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("session {missing}: missing_log")),
+        "{out}"
+    );
+    assert!(
+        text(&output.stderr).contains("2 of 2 session log(s) do not verify"),
+        "{}",
+        text(&output.stderr)
+    );
+
+    let output = v.rescue(&["--json", "audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(8), "{}", text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["intact"], true, "the chain");
+    assert_eq!(report["sessions"]["intact"], false);
+    assert_eq!(report["sessions"]["sessions"], 2);
+    let codes: Vec<&str> = report["sessions"]["broken"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|broken| broken["code"].as_str().unwrap())
+        .collect();
+    assert!(
+        codes.contains(&"unreadable_line") && codes.contains(&"missing_log"),
+        "{codes:?}"
+    );
+    let after: Vec<_> = walk(v.paths.home())
+        .into_iter()
+        // The lock file records whoever took the lock last (each run).
+        .filter(|path| *path != v.paths.kernel_lock())
+        .map(|path| (path.clone(), fs::read(&path).ok()))
+        .collect();
+    assert_eq!(before, after, "read only");
+
+    // Without the kernel's key, no log is taken as verified.
+    fs::remove_file(&key).unwrap();
+    let output = v.rescue(&["audit-verify", "--sessions"], true);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("Cannot read the kernel's verifying key"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
 /// andromedad holds the lock but does not answer: rescue names its pid and
 /// does nothing, with no way to force past it.
 #[test]
