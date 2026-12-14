@@ -63,13 +63,26 @@ fn serve_router(app: Router) -> Server {
 
 /// [`serve`], with `/v2/audit` answering `audit` in turn (the last one
 /// repeating): a model request that shows up while the window runs.
+/// `factory_update`'s read of the activations gets an empty page and
+/// takes no turn.
 fn serve_with_audit(routes: Vec<(&'static str, StatusCode, Value)>, audit: Vec<Value>) -> Server {
     let answers = std::sync::Arc::new(std::sync::Mutex::new(audit));
     let mut app = Router::new().route(
         "/v2/audit",
-        get(move || {
+        get(move |query: axum::extract::RawQuery| {
             let answers = std::sync::Arc::clone(&answers);
             async move {
+                // factory_update's own read of the activations: none, and
+                // not one of the answers in turn.
+                if query
+                    .0
+                    .as_deref()
+                    .is_some_and(|q| q.contains("kind=generation.activated"))
+                {
+                    let none = json!({"records": [], "next": null,
+                                      "scanned_limit_hit": false, "tail_seq": 3});
+                    return v2(StatusCode::OK, &none);
+                }
                 let mut answers = answers.lock().unwrap();
                 let answer = if answers.len() > 1 {
                     answers.remove(0)
@@ -725,6 +738,9 @@ fn measurable(working_set: u64, tools: u64) -> Vec<(&'static str, StatusCode, Va
         "limits": {"memory_limit_bytes": 6_442_450_944_u64, "cpu_limit_millis": 2000,
                    "working_set_bytes": working_set},
         "latency": {"since_start": {"authorize": {"count": 9822, "p99_ms": 3.1}}}});
+    // The idle check's audit, in place of factory_update's (which then
+    // finds no record and skips).
+    routes.retain(|(path, ..)| *path != "/v2/audit");
     routes.push((
         "/v2/audit",
         StatusCode::OK,
