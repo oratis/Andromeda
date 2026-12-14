@@ -601,6 +601,8 @@ async fn the_judge_follows_the_proposer() {
     let judge = KernelJudge {
         sessions: sessions.clone(),
         context: std::sync::Arc::clone(&k.booted.context),
+        store: k.booted.changes.store.clone(),
+        layout: k.booted.changes.layout.clone(),
     };
     let proposal = |submitter: Submitter, session: Option<SessionId>| {
         let request: ChangeRequest =
@@ -1178,6 +1180,456 @@ async fn a_change_cut_short_before_the_switch_is_not_activated() {
         }]
     );
     assert_eq!(rec.state, ChangeState::Approved);
+}
+
+fn tool_toml(name: &str, kind: &str, argv0: &str, expose: bool) -> String {
+    format!(
+        "schema = 1\nname = \"{name}\"\ndescription = \"d\"\nexpose_to_harness = {expose}\n\
+         [entry]\ntype = \"{kind}\"\nargv = [\"{argv0}\"]\n\
+         [limits]\nwall_seconds = 60\nmemory_bytes = 268435456\noutput_bytes = 1048576\n"
+    )
+}
+
+fn put_program(path: &str) -> Value {
+    json!({"op": "put", "domain": "andromeda", "path": path, "mode": "0755",
+           "content_b64": b64(b"#!/bin/sh\nexit 0\n")})
+}
+
+/// The `tool_program_exposed` messages of a change's decision.
+fn exposed_programs(change: &Value) -> Vec<String> {
+    change["decision"]["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["code"] == "tool_program_exposed")
+        .map(|r| r["message"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// #386 (the coordinator's condition for "the template's `programs` need
+/// not list the tool"): a tool change that puts an exposed command tool
+/// says, in its approval details (the decision's reasons and the preview's
+/// `why`), the exact program harness sessions will be able to run: the
+/// absolute path its grant names (`./bin/run` resolved), the new one when
+/// `argv[0]` changes. A tool not exposed, or an MCP one, gets no such
+/// reason. The effect is unchanged (executable content asks already).
+#[tokio::test]
+async fn a_tool_change_names_the_program_sessions_may_run() {
+    let k = kernel!();
+    let tools = k.booted.paths.harness_view().join("tools");
+    let message = |path: &std::path::Path| exposed_message(path);
+    let mut submitted = Vec::new();
+    for ops in [
+        vec![
+            put(
+                "tools/notes/tool.toml",
+                &tool_toml("notes", "command", "./bin/run", true),
+            ),
+            put_program("tools/notes/bin/run"),
+        ],
+        vec![
+            put(
+                "tools/notes/tool.toml",
+                &tool_toml("notes", "command", "other", true),
+            ),
+            put_program("tools/notes/other"),
+        ],
+        vec![
+            put(
+                "tools/hidden/tool.toml",
+                &tool_toml("hidden", "command", "run", false),
+            ),
+            put_program("tools/hidden/run"),
+        ],
+        vec![
+            put(
+                "tools/local/tool.toml",
+                &tool_toml("local", "mcp_stdio", "server", true),
+            ),
+            put_program("tools/local/server"),
+        ],
+    ] {
+        let (status, body) = k.submit(k.operator(), &k.body(None, &ops)).await;
+        assert_eq!(status, 201, "{body}");
+        submitted.push(body["change"].clone());
+    }
+    assert_eq!(
+        exposed_programs(&submitted[0]),
+        [message(&tools.join("notes/bin/run"))],
+        "the resolved absolute path"
+    );
+    assert_eq!(
+        exposed_programs(&submitted[1]),
+        [message(&tools.join("notes/other"))],
+        "argv[0] changed: the new path"
+    );
+    assert_eq!(
+        exposed_programs(&submitted[2]),
+        Vec::<String>::new(),
+        "not exposed"
+    );
+    assert_eq!(
+        exposed_programs(&submitted[3]),
+        Vec::<String>::new(),
+        "mcp_stdio"
+    );
+    assert_eq!(
+        submitted[0]["decision"]["effect"], "ask",
+        "the effect is unchanged"
+    );
+    let id = submitted[0]["id"].as_str().unwrap();
+    let (_, preview) = call(
+        &k.router,
+        k.operator(),
+        "POST",
+        &format!("/v2/changes/{id}/preview"),
+        "",
+    )
+    .await;
+    assert!(
+        preview["why"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "tool_program_exposed"
+                && r["message"] == message(&tools.join("notes/bin/run"))),
+        "{preview}"
+    );
+    k.booted.stop("test").await;
+}
+
+/// #402 review: per-tool host scoping is cooperative against other code in
+/// the same account (a v0.2.0 residual), so the person approving reads the
+/// real scope: a tool whose `requires.network` names hosts has them, and
+/// the clause, in its `tool_program_exposed` message (decision and
+/// preview); one without hosts has neither. A tool change carries no
+/// `adds_egress` reason (it is executable content), so there is no other
+/// text to add the clause to.
+#[tokio::test]
+async fn a_tool_with_hosts_states_their_shared_scope() {
+    use andromeda_daemon::change_routes::SHARED_ACCOUNT_HOSTS;
+    let k = kernel!();
+    let tools = k.booted.paths.harness_view().join("tools");
+    let with_hosts = format!(
+        "{}[requires]\nnetwork = [\"api.example.com\", \".cdn.example.com\"]\n",
+        tool_toml("fetch", "command", "./bin/run", true)
+    );
+    let mut changes = Vec::new();
+    for ops in [
+        vec![
+            put("tools/fetch/tool.toml", &with_hosts),
+            put_program("tools/fetch/bin/run"),
+        ],
+        vec![
+            put(
+                "tools/notes/tool.toml",
+                &tool_toml("notes", "command", "./bin/run", true),
+            ),
+            put_program("tools/notes/bin/run"),
+        ],
+    ] {
+        let (status, body) = k.submit(k.operator(), &k.body(None, &ops)).await;
+        assert_eq!(status, 201, "{body}");
+        changes.push(body["change"].clone());
+    }
+    let scoped = format!(
+        "{}; its runs reach api.example.com, .cdn.example.com (requires.network), and {SHARED_ACCOUNT_HOSTS}",
+        exposed_message(&tools.join("fetch/bin/run"))
+    );
+    assert_eq!(exposed_programs(&changes[0]), std::slice::from_ref(&scoped));
+    assert_eq!(
+        SHARED_ACCOUNT_HOSTS,
+        "other code running in the session's account may also be able to reach these hosts",
+        "the coordinator's wording"
+    );
+    assert_eq!(
+        exposed_programs(&changes[1]),
+        [exposed_message(&tools.join("notes/bin/run"))],
+        "no hosts, no clause"
+    );
+    for change in &changes {
+        assert!(
+            !change["decision"]["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["code"] == "adds_egress"),
+            "{change}"
+        );
+    }
+    assert_eq!(
+        changes[0]["classification"]["adds_egress"],
+        json!([".cdn.example.com", "api.example.com"]),
+        "{}",
+        changes[0]
+    );
+    let id = changes[0]["id"].as_str().unwrap();
+    let (_, preview) = call(
+        &k.router,
+        k.operator(),
+        "POST",
+        &format!("/v2/changes/{id}/preview"),
+        "",
+    )
+    .await;
+    assert!(
+        preview["why"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["code"] == "tool_program_exposed" && r["message"] == scoped.as_str()),
+        "{preview}"
+    );
+    k.booted.stop("test").await;
+}
+
+/// The `tool_program_exposed` message for `program`.
+fn exposed_message(program: &std::path::Path) -> String {
+    format!(
+        "harness sessions will be able to run {} (a generation tool, T02 §4.5), even where the session's Exec template restricts programs",
+        program.display()
+    )
+}
+
+/// A kernel whose factory layer has an exposed command tool, `notes`
+/// (`./bin/run`), so a change can touch its files without its manifest.
+async fn kernel_with_tool() -> Option<Kernel> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let f = Fixture::new()?;
+    pin_posture(&f);
+    let tool = f.dir.path().join("lib/defaults/harness/tools/notes");
+    std::fs::create_dir_all(tool.join("bin")).unwrap();
+    std::fs::write(
+        tool.join("tool.toml"),
+        tool_toml("notes", "command", "./bin/run", true),
+    )
+    .unwrap();
+    std::fs::write(tool.join("bin/run"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(tool.join("bin/run"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let booted = f.boot().await.unwrap();
+    let router = booted.control_router();
+    Some(Kernel { f, booted, router })
+}
+
+/// #386 round 5: the approval detail is for a person approving. A change
+/// T02 denies (here a session in `read_only` mode) records its own code as
+/// its result, and carries no `tool_program_exposed`.
+#[tokio::test]
+async fn a_denied_tool_change_records_its_own_code() {
+    let k = kernel!();
+    let sessions = k.booted.session_service.as_ref().unwrap();
+    let created = sessions
+        .create(
+            Principal::Harness,
+            CreateSession {
+                origin: SessionOrigin::Interactive,
+                requested_mode: Some(andromeda_core::PermissionMode::ReadOnly),
+                client_ref: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let SessionView::Full(view) = created.view else {
+        panic!("corrupt")
+    };
+    let ops = [
+        put(
+            "tools/notes/tool.toml",
+            &tool_toml("notes", "command", "./bin/run", true),
+        ),
+        put_program("tools/notes/bin/run"),
+    ];
+    let (status, body) = k.submit(k.harness(), &k.body(Some(view.id), &ops)).await;
+    assert_eq!(status, 201, "{body}");
+    let change = &body["change"];
+    assert_eq!(change["state"], "rejected", "{body}");
+    assert_eq!(change["decision"]["effect"], "deny");
+    assert_eq!(change["result"]["code"], "mode_read_only", "{body}");
+    assert_eq!(exposed_programs(change), Vec::<String>::new());
+    k.booted.stop("test").await;
+}
+
+/// #386 round 6: a tool change the approval broker refuses to ask about
+/// (here too many approvals waiting: `max_pending_approvals = 1`, one
+/// change already waiting) is rejected with the broker's code as its
+/// result, and its reasons carry no `tool_program_exposed`: there is no
+/// person approving it (T02 §4.5), as for a change T02 denies.
+#[tokio::test]
+async fn a_refused_tool_change_carries_no_approval_detail() {
+    let Some(f) = Fixture::new() else {
+        return;
+    };
+    pin_posture(&f);
+    let mut config = std::fs::read_to_string(&f.config).unwrap();
+    config.push_str("[limits]\nmax_pending_approvals = 1\n");
+    std::fs::write(&f.config, config).unwrap();
+    let booted = f.boot().await.unwrap();
+    let router = booted.control_router();
+    let k = Kernel { f, booted, router };
+    let (status, body) = k
+        .submit(k.operator(), &k.body(None, &[put(SERVICE, WEB)]))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["change"]["state"], "awaiting_approval", "{body}");
+    let ops = [
+        put(
+            "tools/notes/tool.toml",
+            &tool_toml("notes", "command", "./bin/run", true),
+        ),
+        put_program("tools/notes/bin/run"),
+    ];
+    let (status, body) = k.submit(k.operator(), &k.body(None, &ops)).await;
+    assert_eq!(status, 201, "{body}");
+    let change = &body["change"];
+    assert_eq!(change["state"], "rejected", "{body}");
+    assert_eq!(change["decision"]["effect"], "ask");
+    assert_eq!(change["result"]["code"], "too_many_pending", "{body}");
+    assert_eq!(exposed_programs(change), Vec::<String>::new(), "{body}");
+    k.booted.stop("test").await;
+}
+
+/// #386 round 5: changing an exposed tool counts, not only its manifest: a
+/// change that puts anything under `tools/notes/` (its program, a file
+/// beside it) names the program, from the base generation's manifest.
+#[tokio::test]
+async fn a_change_to_an_exposed_tools_files_names_its_program() {
+    let Some(k) = kernel_with_tool().await else {
+        return;
+    };
+    let program = k.booted.paths.harness_view().join("tools/notes/bin/run");
+    for ops in [
+        vec![put_program("tools/notes/bin/run")],
+        vec![put("tools/notes/README", "notes\n")],
+    ] {
+        let (status, body) = k.submit(k.operator(), &k.body(None, &ops)).await;
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(
+            exposed_programs(&body["change"]),
+            [exposed_message(&program)],
+            "{ops:?}"
+        );
+    }
+    k.booted.stop("test").await;
+}
+
+/// ADR 0007: a manifest that cannot be read while judging does not drop the
+/// approval detail silently; the judgement fails (`policy_unavailable`).
+#[tokio::test]
+async fn a_tool_manifest_that_cannot_be_read_fails_the_judgement() {
+    let Some(k) = kernel_with_tool().await else {
+        return;
+    };
+    let judge = KernelJudge {
+        sessions: k.booted.session_service.clone().unwrap(),
+        context: std::sync::Arc::clone(&k.booted.context),
+        store: k.booted.changes.store.clone(),
+        layout: k.booted.changes.layout.clone(),
+    };
+    let proposal = |ops: &[Value]| {
+        let request: ChangeRequest = serde_json::from_str(&k.body(None, ops)).unwrap();
+        propose(
+            &k.booted.changes.store,
+            &k.booted.changes.layout,
+            &request,
+            Submitter::Operator,
+        )
+        .unwrap()
+    };
+    // The proposal's own manifest gone from the object store.
+    let own = proposal(&[
+        put(
+            "tools/fresh/tool.toml",
+            &tool_toml("fresh", "command", "run", true),
+        ),
+        put_program("tools/fresh/run"),
+    ]);
+    let manifest = own
+        .operations
+        .iter()
+        .find_map(|op| match op {
+            andromeda_harness::change::Operation::Put { path, sha256, .. }
+                if path == "tools/fresh/tool.toml" =>
+            {
+                Some(sha256.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    std::fs::remove_file(k.booted.changes.store.objects().path(&manifest)).unwrap();
+    let failed = judge.judge(ChangeId::new(), &own).await;
+    assert!(failed.is_err(), "{failed:?}");
+    // The base generation's manifest unreadable (its view's copy broken).
+    let program_only = proposal(&[put_program("tools/notes/bin/run")]);
+    let view_manifest = k.booted.paths.harness_view().join("tools/notes/tool.toml");
+    let _ = std::process::Command::new("chmod")
+        .arg("u+w")
+        .arg(view_manifest.parent().unwrap())
+        .arg(&view_manifest)
+        .status();
+    std::fs::write(&view_manifest, "not toml [").unwrap();
+    let failed = judge.judge(ChangeId::new(), &program_only).await;
+    assert!(failed.is_err(), "{failed:?}");
+    let (status, body) = k
+        .submit(
+            k.operator(),
+            &k.body(None, &[put_program("tools/notes/bin/run")]),
+        )
+        .await;
+    assert_eq!(status, 503, "{body}");
+    let recorded = k.booted.changes.service.list(None);
+    let rejected = recorded
+        .iter()
+        .find(|r| r.state == ChangeState::Rejected)
+        .expect("the change is recorded, rejected");
+    assert_eq!(
+        rejected.result.as_ref().unwrap()["code"],
+        "policy_unavailable",
+        "{rejected:?}"
+    );
+    k.booted.stop("test").await;
+}
+
+/// 00 §8: a judged tool change carrying `tool_program_exposed`, as the
+/// wire shows it (the volume's path written `<home>`).
+#[tokio::test]
+async fn a_judged_tool_change_is_golden() {
+    let k = kernel!();
+    let (_, submitted) = k
+        .submit(
+            k.operator(),
+            &k.body(
+                None,
+                &[
+                    put(
+                        "tools/notes/tool.toml",
+                        &tool_toml("notes", "command", "./bin/run", true),
+                    ),
+                    put_program("tools/notes/bin/run"),
+                ],
+            ),
+        )
+        .await;
+    let change = &submitted["change"];
+    let mut names = vec![
+        ("<change>", change["id"].as_str().unwrap().to_owned()),
+        ("<digest>", change["digest"].as_str().unwrap().to_owned()),
+    ];
+    for (n, op) in change["operations"].as_array().unwrap().iter().enumerate() {
+        names.push((
+            ["<sha256-0>", "<sha256-1>"][n],
+            op["sha256"].as_str().unwrap().to_owned(),
+        ));
+    }
+    if let Some(approval) = change["decision"]["approval"].as_str() {
+        names.push(("<approval>", approval.to_owned()));
+    }
+    let home = k.booted.paths.home().display().to_string();
+    let text = serde_json::to_string(&normalized(submitted.clone(), &names))
+        .unwrap()
+        .replace(&home, "<home>");
+    golden("change_tool.json", &serde_json::from_str(&text).unwrap());
+    k.booted.stop("test").await;
 }
 
 /// Release item 35: a client holding only what is served computes the
