@@ -1,10 +1,12 @@
 //! `GET /v2/generations`, `GET /v2/generations/{n}`,
-//! `GET /v2/generations/{a}/diff/{b}` and `POST /v2/generations/rollback`
-//! (T08 §4.10–§4.11; release item 41) over the generation store.
+//! `GET /v2/generations/{a}/diff/{b}`, `POST /v2/generations/rollback` and
+//! `POST /v2/generations/{n}/pin|unpin|mark-good` (T08 §4.10–§4.11;
+//! release item 41) over the generation store.
 //!
 //! The endpoint table has already decided who may call (00 §4.3): the
 //! reads every principal but `tool` (`viewer` gets 403: no redactor), the
-//! rollback operator and host, also during an emergency stop. Nothing here
+//! rollback operator and host, also during an emergency stop; pin, unpin
+//! and mark-good operator and host, refused during one. Nothing here
 //! repeats that.
 //!
 //! - **List** (`?limit=&before=`): `{"current", "good", "pinned",
@@ -19,6 +21,16 @@
 //!   applier ([`crate::changes::Applier::roll_back`]): the new generation,
 //!   `generation.activated`, then T04-11's settle (reload, verify,
 //!   acknowledge), answered `{"generation", "previous", "to", "verify"}`.
+//! - **Pin, unpin, mark-good** (no body, or `{}`): T08-11's `set_pin` and
+//!   `mark_good`, answered with the pointers after, `{"current", "good",
+//!   "pinned"}`. A generation that does not exist is 404
+//!   `generation_unknown` (unpinning one that is still pinned works, so a
+//!   pin can always be taken away). Mark-good is a person's review: it
+//!   clears the review flag and moves `good` forward only (never back).
+//!   Each is recorded before it is made, `generation.marked_good` or
+//!   `generation.pinned` (`{generation, pinned}`, 00 §7), written and
+//!   synced; a mark the audit log refuses is not made (503
+//!   `storage_unavailable`, T04 §4.12).
 //!
 //! The store is read on a blocking thread. A store that cannot be read is
 //! 503 `storage_unavailable` (`details.reason: "generations"`; the error,
@@ -26,9 +38,11 @@
 //! not exist is 404.
 
 use andromeda_core::{GenerationId, Principal};
+use andromeda_harness::apply::{ApplyError, mark_good as mark_reviewed, set_pin};
 use andromeda_harness::change::{ChangeError as DiffError, generation_diff};
 use andromeda_harness::store::{GenerationStore, StoreError};
 use andromeda_harness::view::Layout;
+use andromeda_runtime::{AuditEvent, AuditLog, Durability};
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, RawQuery, State};
@@ -49,12 +63,14 @@ use crate::listen::Caller;
 pub const DEFAULT_LIMIT: usize = 50;
 pub const MAX_LIMIT: usize = 1000;
 
-/// What the routes read and the applier a rollback goes through.
+/// What the routes read, the applier a rollback goes through, and the
+/// audit log a mark-good is recorded in.
 #[derive(Clone)]
 pub struct GenerationsState {
     pub store: GenerationStore,
     pub layout: Layout,
     pub applier: ApplierSlot,
+    pub audit: AuditLog,
 }
 
 impl std::fmt::Debug for GenerationsState {
@@ -274,4 +290,169 @@ pub async fn rollback(
         body["message"] = json!(message);
     }
     Json(body).into_response()
+}
+
+/// The pointers after a pin, an unpin or a mark-good (T08 §4.11).
+fn pointers(store: &GenerationStore) -> Result<Value, StoreError> {
+    let pointers = store.pointers()?;
+    Ok(json!({
+        "current": pointers.current,
+        "good": pointers.good,
+        "pinned": pointers.pinned,
+    }))
+}
+
+/// T08-11's refusals for a mark, by their codes.
+fn mark_error(e: &ApplyError) -> Response {
+    match e {
+        ApplyError::UnknownGeneration(generation)
+        | ApplyError::Store(StoreError::NotFound(generation)) => generation_unknown(*generation),
+        other => unavailable(other),
+    }
+}
+
+fn generation_unknown(generation: GenerationId) -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        "generation_unknown",
+        format!("generation {generation} does not exist"),
+        None,
+    )
+}
+
+/// The marks take no body: none, or `{}`.
+fn no_body(body: &[u8]) -> Result<(), Response> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(());
+    }
+    serde_json::from_slice::<Empty>(body)
+        .map(drop)
+        .map_err(|e| bad_request(format!("this endpoint takes no body: {e}")))
+}
+
+/// The audit log refused a mark's record: the mark is not made (T04
+/// §4.12: no audit, no operation).
+fn audit_refused(what: &str, generation: GenerationId, e: &dyn std::fmt::Display) -> Response {
+    tracing::warn!(%generation, error = %e, "the {what} could not be recorded: not made");
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "storage_unavailable",
+        format!("the audit log cannot record the {what}, so it was not made"),
+        None,
+    )
+}
+
+/// Pin or unpin `n` for `by`, recorded first (`generation.pinned`), then
+/// the pointers.
+async fn pinned(s: GenerationsState, by: Principal, n: &str, body: &[u8], pin: bool) -> Response {
+    let n = match generation(n).and_then(|n| no_body(body).map(|()| n)) {
+        Ok(n) => n,
+        Err(refused) => return refused,
+    };
+    let store = s.store.clone();
+    let known = tokio::task::spawn_blocking(move || {
+        if pin || !store.pointers()?.pinned.contains(&n) {
+            // A pin names one that exists; with nothing to take away, one
+            // that does not exist is named so.
+            store.meta(n)?;
+        }
+        Ok::<_, StoreError>(())
+    })
+    .await;
+    match known {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return mark_error(&ApplyError::from(e)),
+        Err(e) => return internal(&e),
+    }
+    let (what, verb) = if pin {
+        ("pin", "pinned")
+    } else {
+        ("unpin", "unpinned")
+    };
+    let mut event = AuditEvent::new("generation.pinned", by, format!("generation {n} {verb}"));
+    event.generation = Some(n);
+    event.data = json!({"generation": n, "pinned": pin});
+    if let Err(e) = s.audit.append(event, Durability::Sync, Utc::now()).await {
+        return audit_refused(what, n, &e);
+    }
+    let done = tokio::task::spawn_blocking(move || {
+        set_pin(&s.store, n, pin)?;
+        pointers(&s.store).map_err(ApplyError::from)
+    })
+    .await;
+    match done {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(e)) => mark_error(&e),
+        Err(e) => internal(&e),
+    }
+}
+
+/// `POST /v2/generations/{n}/pin`: never pruned (T08-15).
+pub async fn pin(
+    State(s): State<GenerationsState>,
+    Extension(caller): Extension<Caller>,
+    Path(n): Path<String>,
+    body: Bytes,
+) -> Response {
+    pinned(s, caller.principal, &n, &body, true).await
+}
+
+/// `POST /v2/generations/{n}/unpin`.
+pub async fn unpin(
+    State(s): State<GenerationsState>,
+    Extension(caller): Extension<Caller>,
+    Path(n): Path<String>,
+    body: Bytes,
+) -> Response {
+    pinned(s, caller.principal, &n, &body, false).await
+}
+
+/// `POST /v2/generations/{n}/mark-good`: a person's review (T08 §4.9,
+/// §4.10). Recorded first, then made.
+pub async fn mark_good(
+    State(s): State<GenerationsState>,
+    Extension(caller): Extension<Caller>,
+    Path(n): Path<String>,
+    body: Bytes,
+) -> Response {
+    let n = match generation(&n).and_then(|n| no_body(&body).map(|()| n)) {
+        Ok(n) => n,
+        Err(refused) => return refused,
+    };
+    let store = s.store.clone();
+    let meta = match tokio::task::spawn_blocking(move || store.meta(n)).await {
+        Ok(Ok(meta)) => meta,
+        Ok(Err(e)) => return mark_error(&ApplyError::from(e)),
+        Err(e) => return internal(&e),
+    };
+    let by = caller.principal;
+    let mut event = AuditEvent::new(
+        "generation.marked_good",
+        by,
+        format!("generation {n} marked good"),
+    );
+    event.generation = Some(n);
+    event.data = json!({
+        "generation": n,
+        "by": by,
+        "reviewed": true,
+        "was_tainted": meta.tainted,
+    });
+    if let Err(e) = s.audit.append(event, Durability::Sync, Utc::now()).await {
+        return audit_refused("mark", n, &e);
+    }
+    let store = s.store.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        mark_reviewed(&store, n, Utc::now())?;
+        pointers(&store).map_err(ApplyError::from)
+    })
+    .await;
+    match done {
+        Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(e)) => mark_error(&e),
+        Err(e) => internal(&e),
+    }
 }

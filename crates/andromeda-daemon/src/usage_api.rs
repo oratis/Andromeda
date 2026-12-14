@@ -9,6 +9,13 @@
 //! the window and the query's checks (400 for a parameter it does not
 //! take, 403 for a session question by anyone but the operator and the
 //! host, 503 when the ledger cannot be read).
+//!
+//! v0.2.0 records no per-session usage history, so the operator's and the
+//! host's question by session (`by=session`, `session=`) is 400
+//! `bad_request` with `details.reason: "per_session_usage_not_recorded"`:
+//! the ledger's own refusal ([`crate::gateway::PER_SESSION_NOT_RECORDED`]),
+//! told apart from a ledger that cannot be read (503). The harness keeps
+//! its 403 (T05 §4.11.4), which comes first.
 
 use std::sync::Arc;
 
@@ -61,6 +68,19 @@ pub async fn get(
     .await;
     match made {
         Ok(Ok(body)) => Json(body).into_response(),
+        Ok(Err(error))
+            if error.status == 503
+                && error
+                    .message
+                    .contains(crate::gateway::PER_SESSION_NOT_RECORDED) =>
+        {
+            api_error(&ApiError {
+                status: 400,
+                code: "bad_request",
+                message: crate::gateway::PER_SESSION_NOT_RECORDED.to_owned(),
+                details: Some(serde_json::json!({"reason": "per_session_usage_not_recorded"})),
+            })
+        }
         Ok(Err(error)) => api_error(&error),
         Err(e) => api_error(&ApiError {
             status: 500,

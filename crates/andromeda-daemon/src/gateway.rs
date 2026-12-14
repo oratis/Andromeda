@@ -337,15 +337,21 @@ impl UsageLedger for KernelLedger {
 /// The longest window `usage_rows` walks, day by day.
 pub const MAX_USAGE_DAYS: i64 = 400;
 
+/// Why `usage_rows` refuses a question by session: v0.2.0 does not record
+/// per-session usage history (T03's buckets have no session; recording it
+/// is a v0.2.x item). `GET /v2/usage` tells this refusal apart by it and
+/// answers 400 `per_session_usage_not_recorded`, not 503: the ledger is
+/// fine, the data was never kept (coordinator, 2026-12-14; ADR 0007).
+pub(crate) const PER_SESSION_NOT_RECORDED: &str =
+    "per-session usage is not recorded in this version (the ledger keeps hourly totals only)";
+
 /// `GET /v2/usage`'s rows from T03's hourly buckets (T05 §4.8.4): model
 /// requests whose hour starts in `since..until`. The buckets hold `Usage`
 /// only, so `failed`, the cache counts and `estimated_requests` stay
 /// `None`. They have no session: by session is not answered from them.
 fn usage_rows(store: &UsageStore, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
     if query.by == UsageBy::Session || query.session.is_some() {
-        return Err(LedgerError(
-            "usage by session is not kept by the hour (T03 §4.5)".into(),
-        ));
+        return Err(LedgerError(PER_SESSION_NOT_RECORDED.into()));
     }
     let mut rows: BTreeMap<BTreeMap<String, String>, UsageRow> = BTreeMap::new();
     let last = query.until.date_naive();

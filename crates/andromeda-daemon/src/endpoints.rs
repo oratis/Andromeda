@@ -180,7 +180,6 @@ pub const UNSERVED: &[(&str, &str, Unserved)] = {
     );
     const SESSIONS: Unserved = Pending("release item 42 (a8): the /v2/sessions routes");
     const MODELS: Unserved = Pending("#453: the /v2/models routes");
-    const GENERATION_MARKS: Unserved = Pending("release item 41, part 2: pin, unpin, mark-good");
     &[
         ("POST", "/v2/sessions", SESSIONS),
         ("GET", "/v2/sessions", SESSIONS),
@@ -194,9 +193,6 @@ pub const UNSERVED: &[(&str, &str, Unserved)] = {
         ("GET", "/v2/approvers", SIGNED),
         ("POST", "/v2/approvers", SIGNED),
         ("POST", "/v2/approvers/{id}/revoke", SIGNED),
-        ("POST", "/v2/generations/{n}/pin", GENERATION_MARKS),
-        ("POST", "/v2/generations/{n}/unpin", GENERATION_MARKS),
-        ("POST", "/v2/generations/{n}/mark-good", GENERATION_MARKS),
         (
             "POST",
             "/v2/secrets/load",

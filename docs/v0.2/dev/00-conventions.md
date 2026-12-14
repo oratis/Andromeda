@@ -384,6 +384,7 @@ LISA 进程环境里出现的是网关令牌，不是真实 key。
 | `approver.added`、`approver.revoked` | 审批设备登记与吊销（M5） | F04 |
 | `change.proposed`、`change.rejected`、`change.applied`、`change.withdrawn` | 变更管线 | T08 |
 | `generation.activated`、`generation.rolled_back`、`generation.marked_good`、`generation.pruned` | 代际 | T08 |
+| `generation.pinned` | 人经 `POST /v2/generations/{n}/pin` 或 `/unpin` 固定、取消固定一个代际：以调用者的主体在指针改变之前同步写入，写不进去就不改（503 `storage_unavailable`），`data = {"generation", "pinned"}`（`pinned` 为 `true` 固定、`false` 取消固定）；架构变更，协调方 2026-12-14 批准 | T08 |
 | `drift.adopted`、`drift.reverted` | 管线之外的修改被收编或被还原 | T08 |
 | `secret.set`、`secret.deleted`、`secret.loaded` | 密钥变更或宿主注入（只记名称） | T05 |
 | `audit.exported`、`audit.pruned` | 审计导出、按保留策略清理 | T03 |

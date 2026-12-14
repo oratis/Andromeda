@@ -69,6 +69,18 @@ impl Kernel {
         call(&self.router, self.operator(), "GET", path, "").await
     }
 
+    /// `POST /v2/generations/{n}/{action}` as the operator.
+    async fn mark(&self, n: u64, action: &str, body: &str) -> (u16, Value) {
+        call(
+            &self.router,
+            self.operator(),
+            "POST",
+            &format!("/v2/generations/{n}/{action}"),
+            body,
+        )
+        .await
+    }
+
     async fn roll_back(&self, body: &str) -> (u16, Value) {
         call(
             &self.router,
@@ -526,9 +538,10 @@ async fn a_rollback_that_fails_its_verification_is_the_persons_item() {
 /// T05 §4.11.4 through the kernel (F05's `andromeda usage --json` is this
 /// body): T05's view with its window, attribution, budgets, rows and
 /// totals; a parameter it does not take is 400; a session question is the
-/// operator's and the host's (the harness gets 403), and the kernel's
-/// ledger cannot answer it (503); `tool` and the kernel account are not
-/// in the table, and `viewer` has no redactor (403).
+/// operator's and the host's (the harness gets 403), and v0.2.0 records
+/// no per-session usage (400 `per_session_usage_not_recorded`); `tool`
+/// and the kernel account are not in the table, and `viewer` has no
+/// redactor (403).
 #[tokio::test]
 async fn usage_answers_t05s_view_to_whom_the_table_names() {
     let k = kernel!();
@@ -561,15 +574,26 @@ async fn usage_answers_t05s_view_to_whom_the_table_names() {
     assert_eq!(status, 200);
     let (status, refused) = call(&k.router, harness, "GET", "/v2/usage?by=session", "").await;
     assert_eq!(status, 403, "{refused}");
-    // The host may ask; the kernel's ledger keeps no sessions by the hour
-    // (T03 §4.5, `KernelLedger`), so the answer is 503, not a refusal.
+    // The host and the operator may ask, but v0.2.0 records no per-session
+    // usage: 400 with the reason, never 503 (the ledger is fine).
     let host = k.booted.router_on(ListenerKind::Host);
-    let (status, unkept) = call(&host, operator, "GET", "/v2/usage?by=session", "").await;
-    assert_eq!(
-        (status, &unkept["error"]),
-        (503, &json!("storage_unavailable")),
-        "{unkept}"
-    );
+    let session = "/v2/usage?session=6f2d4f3e-1b1e-4c55-9d0a-0d5f3b8e2a11";
+    for (router, path) in [
+        (&host, "/v2/usage?by=session"),
+        (&k.router, "/v2/usage?by=session"),
+        (&k.router, session),
+    ] {
+        let (status, unkept) = call(router, operator, "GET", path, "").await;
+        assert_eq!(
+            (status, &unkept["error"], &unkept["details"]["reason"]),
+            (
+                400,
+                &json!("bad_request"),
+                &json!("per_session_usage_not_recorded")
+            ),
+            "{path}: {unkept}"
+        );
+    }
     for uid in [tool, account] {
         assert_eq!(
             call(&k.router, uid, "GET", "/v2/usage", "").await.0,
@@ -630,6 +654,9 @@ async fn the_wire_shapes_are_golden() {
     let (status, rolled_back) = k.roll_back(r#"{"to": 1}"#).await;
     assert_eq!(status, 200, "{rolled_back}");
     let (_, usage) = k.get("/v2/usage").await;
+    let (_, pinned) = k.mark(2, "pin", "").await;
+    let (_, unpinned) = k.mark(2, "unpin", "").await;
+    let (_, marked) = k.mark(3, "mark-good", "").await;
     golden(
         "generations_api.json",
         &normalized(json!({
@@ -638,7 +665,285 @@ async fn the_wire_shapes_are_golden() {
             "diff": diff,
             "rollback": rolled_back,
             "usage": usage,
+            "pin": pinned,
+            "unpin": unpinned,
+            "mark_good": marked,
         })),
     );
+    k.booted.stop("test").await;
+}
+
+fn id(n: u64) -> GenerationId {
+    GenerationId::new(n).unwrap()
+}
+
+/// T08 §4.10–§4.11 (release item 41, part 2): pin and unpin answer the
+/// pointers after, `{current, good, pinned}`, and are idempotent; a
+/// generation that does not exist is 404 `generation_unknown` (unpinning
+/// one that is not pinned included), not a number 400, a body other than
+/// none or `{}` 400. Nothing changes on a refusal.
+#[tokio::test]
+async fn pin_and_unpin_answer_the_pointers() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    k.with_schedule().await;
+    let (status, pinned) = k.mark(2, "pin", "").await;
+    assert_eq!(status, 200, "{pinned}");
+    assert_eq!(pinned, json!({"current": 2, "good": 1, "pinned": [2]}));
+    let (status, again) = k.mark(2, "pin", "{}").await;
+    assert_eq!((status, &again), (200, &pinned), "pinning twice is once");
+    let (_, one) = k.mark(1, "pin", "").await;
+    assert_eq!(one["pinned"], json!([1, 2]));
+    let (_, list) = k.get("/v2/generations").await;
+    assert_eq!(list["pinned"], json!([1, 2]), "the list says so");
+    assert_eq!(
+        k.store().pointers().unwrap().pinned,
+        [id(1), id(2)].into(),
+        "pinned.json"
+    );
+    let (status, unpinned) = k.mark(2, "unpin", "").await;
+    assert_eq!(status, 200, "{unpinned}");
+    assert_eq!(unpinned, json!({"current": 2, "good": 1, "pinned": [1]}));
+    let (status, again) = k.mark(2, "unpin", "").await;
+    assert_eq!(
+        (status, &again),
+        (200, &unpinned),
+        "unpinning twice is once"
+    );
+    // Each request is recorded, by whom and which way (00 §7).
+    let pins: Vec<(Value, Value, Value)> = records(&k.f, "generation.pinned")
+        .into_iter()
+        .map(|r| {
+            (
+                r["principal"].clone(),
+                r["generation"].clone(),
+                r["data"].clone(),
+            )
+        })
+        .collect();
+    let pinned_record = |n: u64, pinned: bool| {
+        (
+            json!("operator"),
+            json!(n),
+            json!({"generation": n, "pinned": pinned}),
+        )
+    };
+    assert_eq!(
+        pins,
+        [
+            pinned_record(2, true),
+            pinned_record(2, true),
+            pinned_record(1, true),
+            pinned_record(2, false),
+            pinned_record(2, false),
+        ]
+    );
+
+    for action in ["pin", "unpin"] {
+        let (status, unknown) = k.mark(9, action, "").await;
+        assert_eq!(
+            (status, &unknown["error"]),
+            (404, &json!("generation_unknown")),
+            "{action}: {unknown}"
+        );
+        let (status, _) = call(
+            &k.router,
+            k.operator(),
+            "POST",
+            &format!("/v2/generations/x/{action}"),
+            "",
+        )
+        .await;
+        assert_eq!(status, 400, "{action}");
+        let (status, refused) = k.mark(2, action, r#"{"why": "x"}"#).await;
+        assert_eq!(status, 400, "{action}: {refused}");
+    }
+    assert_eq!(k.store().pointers().unwrap().pinned, [id(1)].into());
+    assert_eq!(
+        records(&k.f, "generation.pinned").len(),
+        5,
+        "nothing recorded for a refusal"
+    );
+    k.booted.stop("test").await;
+}
+
+/// T08 §4.9–§4.10: mark-good is a person's review. It records
+/// `generation.marked_good` (who, whether it was pending review), sets
+/// `marked_good_at`, clears the review flag and moves `good` forward,
+/// never back: marking an older generation leaves `good` where it is.
+#[tokio::test]
+async fn mark_good_is_a_persons_review_and_moves_good_forward_only() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    k.with_schedule().await;
+    // Generation 2 pending review, as a tainted session's change is.
+    let store = k.store();
+    {
+        let lock = store.lock().unwrap();
+        let mut meta = store.meta(id(2)).unwrap();
+        meta.tainted = true;
+        store.update_meta(&lock, &meta).unwrap();
+    }
+    let (status, marked) = k.mark(2, "mark-good", "").await;
+    assert_eq!(status, 200, "{marked}");
+    assert_eq!(marked, json!({"current": 2, "good": 2, "pinned": []}));
+    let meta = store.meta(id(2)).unwrap();
+    assert!(!meta.tainted, "a person's review clears the flag");
+    let at = meta.marked_good_at.expect("marked_good_at");
+    assert_eq!(store.pointers().unwrap().good, Some(id(2)));
+    let marks = records(&k.f, "generation.marked_good");
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    let record = &marks[0];
+    assert_eq!(record["principal"], "operator");
+    assert_eq!(record["generation"], 2);
+    assert_eq!(
+        record["data"],
+        json!({"generation": 2, "by": "operator", "reviewed": true, "was_tainted": true})
+    );
+    // Again: the first time it was marked stays.
+    let (status, _) = k.mark(2, "mark-good", "{}").await;
+    assert_eq!(status, 200);
+    assert_eq!(store.meta(id(2)).unwrap().marked_good_at, Some(at));
+
+    // An older one: marked, `good` stays on 2.
+    let (status, older) = k.mark(1, "mark-good", "").await;
+    assert_eq!(status, 200, "{older}");
+    assert_eq!(older["good"], 2, "good never moves back");
+    assert_eq!(store.pointers().unwrap().good, Some(id(2)));
+
+    let before = records(&k.f, "generation.marked_good").len();
+    let (status, unknown) = k.mark(9, "mark-good", "").await;
+    assert_eq!(
+        (status, &unknown["error"]),
+        (404, &json!("generation_unknown")),
+        "{unknown}"
+    );
+    let (status, _) = k.mark(2, "mark-good", r#"{"generation": 2}"#).await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        records(&k.f, "generation.marked_good").len(),
+        before,
+        "nothing recorded for a refusal"
+    );
+    k.booted.stop("test").await;
+}
+
+/// Audit first (T04 §4.12): a pin, an unpin or a mark-good the audit log
+/// refuses is not made. The answer is 503 `storage_unavailable`; the
+/// pointers and the generation's `meta.json` are as they were. Each
+/// action on a kernel of its own (a refused write leaves the log refusing).
+#[tokio::test]
+async fn a_mark_the_audit_log_refuses_is_not_made() {
+    for action in ["pin", "unpin", "mark-good"] {
+        let mut k = kernel!();
+        k.serve_parts(true);
+        k.with_schedule().await;
+        let store = k.store();
+        {
+            let lock = store.lock().unwrap();
+            let mut meta = store.meta(id(2)).unwrap();
+            meta.tainted = true;
+            store.update_meta(&lock, &meta).unwrap();
+        }
+        if action == "unpin" {
+            let (status, _) = k.mark(2, "pin", "").await;
+            assert_eq!(status, 200);
+        }
+        let pointers = store.pointers().unwrap();
+        let meta = store.meta(id(2)).unwrap();
+        k.booted
+            .writer
+            .faults()
+            .fail_write_in
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let (status, refused) = k.mark(2, action, "").await;
+        assert_eq!(
+            (status, &refused["error"]),
+            (503, &json!("storage_unavailable")),
+            "{action}: {refused}"
+        );
+        assert_eq!(
+            store.pointers().unwrap(),
+            pointers,
+            "{action}: the pointers"
+        );
+        assert_eq!(store.meta(id(2)).unwrap(), meta, "{action}: meta.json");
+        k.booted.stop("test").await;
+    }
+}
+
+/// The viewer sees a `generation.pinned` record's `generation` and
+/// `pinned` and nothing else of its `data` (T03 §4.4.4), no summary.
+#[tokio::test]
+async fn the_viewer_sees_which_generation_was_pinned_and_nothing_more() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    k.with_schedule().await;
+    assert_eq!(k.mark(2, "pin", "").await.0, 200);
+    assert_eq!(k.mark(2, "unpin", "").await.0, 200);
+    let viewer = k.booted.router_on(ListenerKind::Viewer);
+    let (status, page) = call(
+        &viewer,
+        k.operator(),
+        "GET",
+        "/v2/audit?kind=generation.pinned",
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{page}");
+    // Newest first (no cursor): the unpin, then the pin.
+    let shown: Vec<(&Value, &Value, &Value)> = page["records"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"))
+        .iter()
+        .map(|r| (&r["data"], &r["summary"], &r["redacted"]))
+        .collect();
+    let (unpinned, pinned) = (
+        json!({"generation": 2, "pinned": false}),
+        json!({"generation": 2, "pinned": true}),
+    );
+    let (null, yes) = (Value::Null, json!(true));
+    assert_eq!(
+        shown,
+        [(&unpinned, &null, &yes), (&pinned, &null, &yes)],
+        "{page}"
+    );
+    k.booted.stop("test").await;
+}
+
+/// 00 §4.3: pin, unpin and mark-good are the operator's and the host's
+/// only, and refused during an emergency stop (503 `stopped`), when the
+/// rollback still answers.
+#[tokio::test]
+async fn the_marks_answer_whom_the_table_names() {
+    let k = kernel!();
+    let (harness, tool, account) = (k.f.me + 1, k.f.me + 2, k.f.me);
+    let host = k.booted.router_on(ListenerKind::Host);
+    let viewer = k.booted.router_on(ListenerKind::Viewer);
+    for action in ["pin", "unpin", "mark-good"] {
+        let path = format!("/v2/generations/1/{action}");
+        for uid in [harness, tool, account] {
+            let (status, body) = call(&k.router, uid, "POST", &path, "").await;
+            assert_eq!(status, 403, "{action} {uid}: {body}");
+        }
+        let (status, body) = call(&viewer, k.operator(), "POST", &path, "").await;
+        assert_eq!(status, 403, "{action}: {body}");
+        let (status, body) = call(&host, k.operator(), "POST", &path, "").await;
+        assert_eq!(status, 200, "{action}: {body}");
+    }
+    let marks = records(&k.f, "generation.marked_good");
+    assert_eq!(marks.last().unwrap()["data"]["by"], "host");
+
+    let (status, stopped) = call(&k.router, k.operator(), "POST", "/v2/stop-all", "").await;
+    assert_eq!(status, 200, "{stopped}");
+    for action in ["pin", "unpin", "mark-good"] {
+        let path = format!("/v2/generations/1/{action}");
+        let (status, body) = call(&k.router, k.operator(), "POST", &path, "").await;
+        assert_eq!(
+            (status, &body["error"]),
+            (503, &json!("stopped")),
+            "{action}: {body}"
+        );
+    }
     k.booted.stop("test").await;
 }
