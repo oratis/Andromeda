@@ -100,7 +100,7 @@ images/linux/
 仓库根加 `.dockerignore`，排除 `target/`、`output/`、`images/out/`、`.git/`、`docs/`。
 
 **现状（T12-2）**：[`.dockerignore`](../../../.dockerignore) 写成白名单，只放进 Containerfile 读取的路径（工作区清单与 `rust-toolchain.toml`、`crates/`、
-`integrations/lisa/`、`tests/mock-upstream/`、`tests/tools/`、`tests/footprint/budgets.toml`、`images/linux/`、`LICENSE`），再排除任何层级的 `target/`、`node_modules/`。
+`integrations/lisa/`、`tests/mock-upstream/`、`tests/tools/`、`tests/injection/`、`tests/footprint/budgets.toml`、`images/linux/`、`LICENSE`），再排除任何层级的 `target/`、`node_modules/`。
 上面列出的目录因此都不进上下文，本地的 `.claude/` 工作树也不会。BuildKit 优先读 Containerfile 旁边的 `Containerfile.dockerignore`，
 T12-1 留下的那份（内容为 `**`，当时 `measure-lisa` 不读上下文）会让根目录的文件失效，已删除。
 
@@ -153,6 +153,7 @@ COPY crates ./crates
 COPY integrations/lisa ./integrations/lisa          # workspace 成员（andromeda-lisa），且 CLI include_str! 其中的文件
 COPY tests/mock-upstream ./tests/mock-upstream   # workspace 成员必须存在才能解析（T17）
 COPY tests/tools ./tests/tools
+COPY tests/injection ./tests/injection         # 同上（T17-10）
 # 基础镜像只带 rust-toolchain.toml 指定的那个工具链；先断言二者一致，再用 RUSTUP_TOOLCHAIN 固定它，
 # 免得 rustup 为文件里列的 clippy、rustfmt 组件联网下载。andromeda-init 在 workspace 里有这个二进制时才构建（T04-7）。
 RUN --mount=type=cache,id=andromeda-cargo-registry,target=/usr/local/cargo/registry \
