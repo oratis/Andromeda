@@ -1668,7 +1668,15 @@ async fn verifying_names_each_broken_log_with_its_code() {
     let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
     assert_eq!(
         keys(&wire),
-        ["broken", "intact", "records", "sessions", "torn_tails"]
+        [
+            "broken",
+            "index_mismatches",
+            "intact",
+            "records",
+            "sessions",
+            "sidecars_missing",
+            "torn_tails"
+        ]
     );
     assert_eq!(keys(&wire["broken"][0]), ["code", "session"]);
     assert_eq!(wire["broken"][1]["code"], "seq_gap");
