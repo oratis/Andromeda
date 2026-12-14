@@ -158,8 +158,8 @@ change_ttl_seconds = 86400              # 变更类（F04）
 - `--check` 目前做第 1 步与第 3 步的权限部分：`kernel` 必须是目录；其下目录宽于 0700、文件宽于 0600，或出现符号链接、FIFO、套接字、设备，即 `kernel_permissions`，报第一处并计数。
   账户解析（第 2 步，不含“自身 UID”）与 `volume_owner` 已在 T04-2 加入；`VERSION`（第 4 步）随 T04-4 与 T03 的迁移接入。
 - **过渡期**：自 T04-4 起，`--config`（或 `ANDROMEDA_CONFIG`，00 §6）不带 `--check` 即执行 v2 启动序列（§4.3 现状）；两者都没有时仍按 v0.1 的命令行参数启动任务接口，
-  因为 VM 单元与足迹测量（T12、T17）还在用它们（单元不设 `ANDROMEDA_CONFIG`）。T04-5 已把任务接口挂到新端点表（下文 §4.5 现状）；
-  v0.1 参数要等 VM 单元、`tests/footprint/measure-daemon.py` 与 `andromeda-cli` 的 `taskd` 改用控制 socket 后再删（各属 Track B、C，删除与它们同一个 PR）。
+  因为 VM 单元（T12）还在用它们（单元不设 `ANDROMEDA_CONFIG`，仍用 `ANDROMEDA_LISTEN` 等 v0.1 变量）；足迹测量（T17）自 #391 起测 cli 镜像里按部署文件启动的 v2 内核，已不用它们。T04-5 已把任务接口挂到新端点表（下文 §4.5 现状）；
+  v0.1 参数要等 VM 单元与 `andromeda-cli` 的 `taskd` 改用控制 socket 后再删（各属 Track B、C，删除与它们同一个 PR）。
   开发主机（`install_layout()` 不认识的平台，如 macOS）按 Linux 布局解析，再由 `[paths]` 覆盖。
 
 进程的 umask 固定为 `0077`；需要组可读的目录（`logs/`、`harness.d/`）在创建时显式设权限。
