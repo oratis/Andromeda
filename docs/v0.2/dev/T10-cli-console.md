@@ -223,12 +223,12 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 
 ### 4.5 命令树与端点对照
 
-这张表同时是验收门 G-F2 的核对清单：[00 §4.3](./00-conventions.md) 里操作员可调用的每个端点都要在这里出现。
+这张表列出 [00 §4.3](./00-conventions.md) 里操作员可调用的每个端点由哪条命令发出；验收门 G-F2 的清单本身不是这张表，而是守护进程的端点表（见表后的说明）。
 
 | 命令 | 端点 | 最低主体 | 里程碑 |
 |---|---|---|---|
 | `setup` | `/v2/posture`、`/v2/models/providers`、`PUT /v2/secrets/{name}`、`/v2/models/probe`、`/v2/changes` | operator | M1 |
-| `keys add\|list\|rm\|test` | `PUT`/`GET`/`DELETE /v2/secrets…`、`POST /v2/models/probe` | operator | M1 |
+| `keys add\|list\|rm\|test` | `PUT`/`GET`/`DELETE /v2/secrets…`、`POST /v2/models/probe`、`GET /v2/models/providers`、`GET /v2/models/routes` | operator | M1 |
 | `doctor` | `/v2/health`、`/v2/whoami`、`/v2/posture`、`/v2/services`、`/v2/models/providers` | 任意（内容随主体缩减） | M1 |
 | `whoami` | `GET /v2/whoami` | 任意 | M1 |
 | `console` | 下列各项的只读端点 + 决定类端点 | operator（`--viewer`：任意） | M2 |
@@ -255,7 +255,8 @@ CLI 在收到 401 或 403 之后，**再发一次 `GET /v2/whoami`**（401 时�
 - 清单就是守护进程自己的端点表里允许 `operator` 的每一行，不另抄一份：表里新加一行而这里没有命令（也没有豁免）时测试失败，名下的行不存在或不是操作员的也失败。
 - 每条命令都对着一个记录请求的模拟 andromedad 真正运行一次，必须发出它那一行的方法与路径（`{…}` 恰好匹配一段）；命令拿到应答之后怎么做由它自己的测试负责。
 - 豁免各有出处：签名批准与已登记设备的四行（v0.4，随 T16，T10-21）、`GET /v2/events`（v0.2.0 不提供，M3，00 §4.3）。
-- v0.1 的 `/v1/tasks…` 原样保留，按上表作为一组由 `task …` 覆盖（`task list` 必须发到 `/v1/tasks`）；`/v1/tasks/{task_id}/capabilities` 没有对应的子命令，列为已知缺口（协调方 2026-12-14）。
+- v0.1 的 `/v1/tasks…` 原样保留，按上表作为一组由 `task …` 覆盖：每一行都由一个已有的 `task` 子命令发出并照样运行一次（`list`、`show`、`record-outcome`、`evaluate`、`transition`；`ANY` 不限方法），`/v1/tasks/{task_id}/capabilities` 没有对应的子命令，列为已知缺口。
+- 这些裁定（`session list`、`approvals cancel`、`/v1/tasks…` 作为一组、`capabilities` 的已知缺口、依文档不提供的各行）记在 coordinator-release-blockers.md 第 27 行。
 - 只查“有命令发出”，不查真守护进程是否接上这一行；每组命令走一次真守护进程的路径在后续（T10-20 的 B 部分，随 #464 的 `Booted::mounted()`）。
 
 ### 4.6 命令详解

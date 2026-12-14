@@ -106,7 +106,6 @@ const EQUIVALENTS: &[Equivalent] = &[
             APPROVAL,
             "--digest",
             DIGEST,
-            "--yes",
         ],
     ),
     run(
@@ -209,19 +208,57 @@ const EQUIVALENTS: &[Equivalent] = &[
     },
 ];
 
-/// The v0.1 task interface (`/v1/tasks…`, every method), kept as it is:
-/// checked as one group covered by `task …` (T10 §4.5's row; coordinator,
-/// 2026-12-14). The command that must reach the group:
-const V1_GROUP: Equivalent = run("GET", "/v1/tasks", &["task", "list"]);
+/// The v0.1 task interface (`/v1/tasks…`, every method), kept as it is,
+/// is one group covered by `task …` (T10 §4.5's row; the coordinator's
+/// ruling, coordinator-release-blockers.md row 27). Each of its rows a
+/// `task` subcommand sends is run here like the others; `ANY` matches the
+/// method the subcommand uses.
+const V1_EQUIVALENTS: &[Equivalent] = &[
+    run("ANY", "/v1/tasks", &["task", "list"]),
+    run("ANY", "/v1/tasks/{task_id}", &["task", "show", TASK]),
+    run(
+        "ANY",
+        "/v1/tasks/{task_id}/outcomes",
+        &[
+            "task",
+            "record-outcome",
+            TASK,
+            "--action-id",
+            "a0000000-0000-4000-8000-000000000004",
+            "--expected-revision",
+            "1",
+        ],
+    ),
+    run(
+        "ANY",
+        "/v1/tasks/{task_id}/evaluate",
+        &["task", "evaluate", TASK],
+    ),
+    run(
+        "ANY",
+        "/v1/tasks/{task_id}/transition",
+        &[
+            "task",
+            "transition",
+            TASK,
+            "--to",
+            "running",
+            "--expected-revision",
+            "1",
+        ],
+    ),
+];
 
-/// Rows of the v0.1 group no `task` subcommand sends, and why.
+/// Rows of the v0.1 group no `task` subcommand sends, and why (row 27).
 const V1_KNOWN_GAPS: &[(&str, &str)] = &[(
     "/v1/tasks/{task_id}/capabilities",
-    "the v0.1 interface is kept as it is; `task …` covers it as a group and \
-     adds no capabilities subcommand (coordinator, 2026-12-14)",
+    "no task subcommand sends it; the v0.1 interface is kept as it is and \
+     gets none (coordinator-release-blockers.md row 27)",
 )];
 
-/// Rows the operator may call that have no command in v0.2.0, and why.
+/// Rows the operator may call that have no command in v0.2.0, and why: the
+/// documents' decisions, recorded with the rest of G-F2's rulings in
+/// coordinator-release-blockers.md row 27.
 const EXEMPT: &[(&str, &str, &str)] = &[
     (
         "POST",
@@ -282,18 +319,27 @@ fn the_table_is_every_operator_endpoint() {
             problems.push(format!("{} {} is named twice", pair[0].0, pair[0].1));
         }
     }
-    // The v0.1 group: every `ANY` row is one of `/v1/tasks…`; each known
-    // gap names such a row.
+    // The v0.1 group: every `ANY` row has a `task` subcommand or is a known
+    // gap, and every entry of either names such a row, once.
+    let v1: Vec<&str> = V1_EQUIVALENTS
+        .iter()
+        .map(|e| e.path)
+        .chain(V1_KNOWN_GAPS.iter().map(|(p, _)| *p))
+        .collect();
     for (method, path) in &rows {
-        if method == "ANY" && !path.starts_with(V1_GROUP.path) {
-            problems.push(format!("ANY {path} is outside the v0.1 task group"));
+        if method == "ANY" && v1.iter().filter(|p| *p == path).count() != 1 {
+            problems.push(format!(
+                "ANY {path}: not once a task subcommand or a known gap"
+            ));
         }
     }
-    for (path, why) in V1_KNOWN_GAPS {
-        assert_ne!(why.trim(), "", "say why");
+    for path in &v1 {
         if !rows.iter().any(|(m, p)| m == "ANY" && p == path) {
-            problems.push(format!("known gap {path} is no row of the v0.1 group"));
+            problems.push(format!("{path} is no row of the v0.1 group"));
         }
+    }
+    for (_, why) in V1_KNOWN_GAPS {
+        assert_ne!(why.trim(), "", "say why");
     }
     for (method, path) in &rows {
         if method == "ANY" {
@@ -314,6 +360,33 @@ fn the_table_is_every_operator_endpoint() {
         assert_ne!(why.trim(), "", "say why");
     }
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// Whether `seen` holds a request of `method` (any, for `ANY`) to a path of
+/// `template`: both, never either.
+fn sends(seen: &[(String, String)], method: &str, template: &str) -> bool {
+    seen.iter()
+        .any(|(m, p)| (method == "ANY" || m == method) && matches(template, p))
+}
+
+/// The command check's test of a request: the method (any for `ANY`) and
+/// the path, both.
+#[test]
+fn a_command_sends_its_row_only_by_method_and_path() {
+    let seen = |m: &str, p: &str| vec![(m.to_owned(), p.to_owned())];
+    assert!(sends(&seen("GET", "/v2/usage"), "GET", "/v2/usage"));
+    assert!(!sends(&seen("GET", "/v2/health"), "GET", "/v2/usage"));
+    assert!(!sends(&seen("POST", "/v2/usage"), "GET", "/v2/usage"));
+    assert!(sends(
+        &seen("PUT", "/v1/tasks/t1"),
+        "ANY",
+        "/v1/tasks/{task_id}"
+    ));
+    assert!(!sends(
+        &seen("GET", "/v1/tasks"),
+        "ANY",
+        "/v1/tasks/{task_id}"
+    ));
 }
 
 /// The matcher the command check leans on: `{…}` is exactly one
@@ -718,11 +791,18 @@ fn drive(server: &Server, equivalent: &Equivalent, dir: &Path) -> String {
         .iter()
         .map(|a| a.replace("{dir}", &dir.display().to_string()))
         .collect();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_andromeda"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_andromeda"));
+    // Nothing from the environment the tests run in (a session, a socket,
+    // a connect URL) steers the command.
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("ANDROMEDA_") {
+            command.env_remove(name);
+        }
+    }
+    let mut child = command
         .arg("--socket")
         .arg(&server.path)
         .args(&args)
-        .env_remove("ANDROMEDA_SOCKET")
         // `change propose`'s factory layer (a test-build hook): empty.
         .env("ANDROMEDA_TEST_FACTORY_HARNESS", dir.join("factory"))
         .env_remove("LC_ALL")
@@ -750,10 +830,22 @@ fn drive(server: &Server, equivalent: &Equivalent, dir: &Path) -> String {
         while server.daemon.seen().is_empty() && started.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        std::thread::sleep(Duration::from_millis(200));
-        let _ = Command::new("kill")
-            .args(["-INT", &child.id().to_string()])
-            .status();
+        // Again until the signal is forwarded (or the command is gone): an
+        // interrupt that lands before the CLI installs its handler is
+        // otherwise lost.
+        while !server
+            .daemon
+            .seen()
+            .iter()
+            .any(|(_, p)| p.ends_with("/signal"))
+            && child.try_wait().unwrap().is_none()
+            && started.elapsed() < Duration::from_secs(10)
+        {
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status();
+        }
     }
     loop {
         if child.try_wait().unwrap().is_some() {
@@ -786,7 +878,7 @@ fn every_operator_endpoint_is_sent_by_its_command() {
     )
     .unwrap();
     let mut missing = Vec::new();
-    for equivalent in EQUIVALENTS.iter().chain([&V1_GROUP]) {
+    for equivalent in EQUIVALENTS.iter().chain(V1_EQUIVALENTS) {
         let mut answers: Vec<(&'static str, &'static str, Answer)> = equivalent
             .answers
             .iter()
@@ -805,10 +897,7 @@ fn every_operator_endpoint_is_sent_by_its_command() {
         });
         let output = drive(&server, equivalent, dir.path());
         let seen = server.daemon.seen();
-        if !seen
-            .iter()
-            .any(|(m, p)| m == equivalent.method && matches(equivalent.path, p))
-        {
+        if !sends(&seen, equivalent.method, equivalent.path) {
             missing.push(format!(
                 "{} {} by `andromeda {}`: sent {:?}\n{output}",
                 equivalent.method,
