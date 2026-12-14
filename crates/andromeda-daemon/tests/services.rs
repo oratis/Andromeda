@@ -318,6 +318,8 @@ async fn the_viewer_sees_names_criticality_and_states_only() {
             principal,
             uid: None,
             listener,
+            pid: None,
+            pid_start: None,
         };
         async move {
             let response = andromeda_daemon::services::list(State(state), Extension(caller)).await;
