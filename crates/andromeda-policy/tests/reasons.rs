@@ -38,6 +38,7 @@ const LOCKED: &[(&str, &str)] = &[
     ("adds_secret_ref", "ask"),
     ("adds_package", "ask"),
     ("egress_not_enforced", "ask"),
+    ("tool_program_exposed", "ask"),
     ("approval_pending", "ask"),
     ("approval_stale", "ask"),
     ("approved", "allow"),
