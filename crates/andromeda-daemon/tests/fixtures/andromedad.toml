@@ -63,7 +63,6 @@ writer_queue = 1024
 [sessions]
 checkpoint_every_records = 1000
 cache_bytes = 16777216
-recent_calls_in_memory = 1024
 idle_evict_seconds = 600
 retain_closed_days = 7
 retain_closed_max_bytes = 536870912

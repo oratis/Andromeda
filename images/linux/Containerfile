@@ -11,6 +11,9 @@
 ARG DEBIAN_SNAPSHOT=20261201T000000Z
 # The Node and LISA pins come only from integrations/lisa/lisa.lock.toml (via
 # scripts/read-lock.py). They have no defaults: a build without them fails.
+# LISA itself is installed from integrations/lisa/runtime/'s lockfile (the
+# lisa stage), not built from LISA_REPO and LISA_COMMIT; LISA_TAG labels the
+# image.
 ARG NODE_VERSION
 ARG NODE_SHA256_AMD64
 ARG NODE_SHA256_ARM64
@@ -47,6 +50,7 @@ COPY crates ./crates
 COPY integrations/lisa ./integrations/lisa
 COPY tests/mock-upstream ./tests/mock-upstream
 COPY tests/tools ./tests/tools
+COPY tests/injection ./tests/injection
 # The base image carries exactly the toolchain rust-toolchain.toml names;
 # RUSTUP_TOOLCHAIN stops rustup from downloading the clippy and rustfmt
 # components that file also lists. andromeda-init (T04-7) is built as soon as
@@ -78,32 +82,34 @@ ARG NODE_VERSION
 ARG NODE_SHA256_AMD64
 ARG NODE_SHA256_ARM64
 RUN apt-get update \
- && apt-get install --no-install-recommends -y ca-certificates curl git xz-utils \
+ && apt-get install --no-install-recommends -y ca-certificates curl xz-utils \
  && rm -rf /var/lib/apt/lists/*
 RUN --mount=type=bind,source=images/linux/scripts/fetch-node.sh,target=/tmp/fetch-node.sh \
     sh /tmp/fetch-node.sh "$NODE_VERSION" "$TARGETARCH" "$NODE_SHA256_AMD64" "$NODE_SHA256_ARM64" /opt/node
 ENV PATH=/opt/node/bin:$PATH
 
-# T11 §4.2.1 build stage. The G-E1 checks (T11-2) run here: the tag must name
-# the pinned commit and the build must not modify tracked sources.
-FROM node AS lisa-build
-ARG LISA_REPO
-ARG LISA_TAG
-ARG LISA_COMMIT
-WORKDIR /src/lisa
-RUN git clone --depth 1 --branch "$LISA_TAG" "$LISA_REPO" . \
- && test "$(git rev-parse HEAD)" = "$LISA_COMMIT" \
- && npm ci --no-audit --no-fund && npm run build \
- && git diff --exit-code HEAD
-
-# Runtime stage: production dependencies only, no install scripts.
+# T11 §4.2.1: LISA's npm release, not a source build. integrations/lisa/runtime/
+# pins @oratis/lisa and every dependency by sha512; `npm ci` checks each tarball
+# against it and installs production dependencies only, no install scripts
+# (node-pty is optional and left out). Then lisa-prune.txt. The release tarball
+# npm installed from is taken out of npm's content-addressed cache (by the
+# lock's integrity) into /pristine for verify-lisa.py (the os-cli layer, G-E1);
+# it stays in this stage.
 FROM node AS lisa
 WORKDIR /opt/lisa
-COPY --from=lisa-build /src/lisa/package.json /src/lisa/package-lock.json ./
-RUN npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund
-COPY --from=lisa-build /src/lisa/dist ./dist
-COPY --from=lisa-build /src/lisa/contracts ./contracts
-COPY --from=lisa-build /src/lisa/src/web/assets ./src/web/assets
+COPY integrations/lisa/runtime/package.json integrations/lisa/runtime/package-lock.json ./
+COPY images/linux/lisa-prune.txt /tmp/lisa-prune.txt
+RUN npm ci --omit=dev --omit=optional --ignore-scripts --no-audit --no-fund --cache /tmp/npm-cache \
+ && while IFS= read -r line; do \
+      case "$line" in \
+        ''|'#'*) continue ;; \
+        /*|*..*) echo "lisa-prune.txt: $line is not a path inside the package" >&2; exit 1 ;; \
+      esac; \
+      rm -rf -- "node_modules/@oratis/lisa/${line%/}"; \
+    done < /tmp/lisa-prune.txt \
+ && hex=$(node -p "Buffer.from(require('./package-lock.json').packages['node_modules/@oratis/lisa'].integrity.replace(/^sha512-/, ''), 'base64').toString('hex')") \
+ && install -D -m 0644 "/tmp/npm-cache/_cacache/content-v2/sha512/${hex:0:2}/${hex:2:2}/${hex:4}" /pristine/lisa.tgz \
+ && rm -rf /tmp/npm-cache
 
 # The M0 measurement base (T12-1), kept minimal so the footprint calibration
 # in tests/footprint/budgets.toml stays comparable. Not a shipped image.
@@ -115,15 +121,14 @@ RUN apt-get update && apt-get install --no-install-recommends -y ca-certificates
  && useradd --system --uid 951 --gid lisa --home-dir /var/lib/lisa --create-home lisa \
  && install -d -o lisa -g lisa /workspace
 COPY --from=node /opt/node /usr/lib/andromeda/node
-COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa/${LISA_VERSION}
-RUN test "$(cd /usr/lib/andromeda/lisa/"$LISA_VERSION" && /usr/lib/andromeda/node/bin/node -p 'require("./package.json").version')" = "$LISA_VERSION" \
- && ln -s "$LISA_VERSION" /usr/lib/andromeda/lisa/current
+COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa
+RUN test "$(/usr/lib/andromeda/node/bin/node -p 'require("/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/package.json").version')" = "$LISA_VERSION"
 
 FROM measure-base AS measure-lisa
 USER lisa
 WORKDIR /workspace
 ENV HOME=/var/lib/lisa LISA_HOME=/var/lib/lisa NODE_ENV=production PATH=/usr/lib/andromeda/node/bin:$PATH
-ENTRYPOINT ["/usr/lib/andromeda/node/bin/node", "--max-old-space-size=256", "/usr/lib/andromeda/lisa/current/dist/cli.js"]
+ENTRYPOINT ["/usr/lib/andromeda/node/bin/node", "--max-old-space-size=256", "/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/dist/cli.js"]
 CMD ["serve", "--web", "--host", "127.0.0.1", "--port", "5757", "--no-idle"]
 
 # The cli operating-system layers (packages, accounts, Node, LISA). They hold
@@ -191,7 +196,7 @@ RUN groupadd --system --gid "$UID_ANDROMEDA" andromeda \
 # LISA_VERSION is declared only here, so a LISA bump keeps the apt layer cached.
 ARG LISA_VERSION
 COPY --from=node /opt/node /usr/lib/andromeda/node
-COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa/${LISA_VERSION}
+COPY --from=lisa /opt/lisa /usr/lib/andromeda/lisa
 COPY --chmod=0755 images/linux/config/lisa.sh /usr/bin/lisa
 # T11's npm shims exec /usr/bin/npm. The bundled npm's global configuration
 # sends a user's global installs to that user's home, and login shells get the
@@ -199,10 +204,20 @@ COPY --chmod=0755 images/linux/config/lisa.sh /usr/bin/lisa
 # images/linux/config. The licence notices of Node (its LICENSE covers the
 # bundled npm, OpenSSL, ICU, V8 and the rest) and of LISA's npm packages
 # (npm.txt) live in this layer, next to what they describe (T12 §4.13).
+# verify-lisa.py (G-E1): the installed tree is exactly the repository lock's,
+# the release tarball is the locked one, and the package is that tarball less
+# lisa-prune.txt, file by file. Then LISA is loaded once (`--version`), so a
+# prune that breaks it fails the build.
 RUN --mount=type=bind,source=images/linux/config,target=/tmp/config \
     --mount=type=bind,source=images/linux/scripts/npm-licenses.py,target=/tmp/npm-licenses.py \
-    test "$(cd /usr/lib/andromeda/lisa/"$LISA_VERSION" && /usr/lib/andromeda/node/bin/node -p 'require("./package.json").version')" = "$LISA_VERSION" \
- && ln -s "$LISA_VERSION" /usr/lib/andromeda/lisa/current \
+    --mount=type=bind,source=images/linux/scripts/verify-lisa.py,target=/tmp/verify-lisa.py \
+    --mount=type=bind,source=images/linux/lisa-prune.txt,target=/tmp/lisa-prune.txt \
+    --mount=type=bind,source=integrations/lisa/runtime/package-lock.json,target=/tmp/package-lock.json \
+    --mount=type=bind,from=lisa,source=/pristine,target=/tmp/pristine \
+    test "$(/usr/lib/andromeda/node/bin/node -p 'require("/usr/lib/andromeda/lisa/node_modules/@oratis/lisa/package.json").version')" = "$LISA_VERSION" \
+ && python3 /tmp/verify-lisa.py /usr/lib/andromeda/lisa /tmp/package-lock.json \
+      /tmp/pristine/lisa.tgz /tmp/lisa-prune.txt \
+ && test "$(HOME=/tmp /usr/lib/andromeda/node/bin/node /usr/lib/andromeda/lisa/node_modules/@oratis/lisa/dist/cli.js --version)" = "$LISA_VERSION" \
  && ln -s /usr/lib/andromeda/node/bin/node /usr/bin/node \
  && ln -s /usr/lib/andromeda/node/bin/npm /usr/bin/npm \
  && ln -s /usr/lib/andromeda/node/bin/npx /usr/bin/npx \
@@ -210,7 +225,7 @@ RUN --mount=type=bind,source=images/linux/config,target=/tmp/config \
  && install -m 0644 /tmp/config/andromeda-user-bin.sh /etc/profile.d/andromeda-user-bin.sh \
  && install -d -m 0755 /usr/share/doc/andromeda/third-party/node \
  && install -m 0644 /usr/lib/andromeda/node/LICENSE /usr/share/doc/andromeda/third-party/node/LICENSE \
- && python3 /tmp/npm-licenses.py /usr/lib/andromeda/lisa/"$LISA_VERSION" > /usr/share/doc/andromeda/third-party/npm.txt \
+ && python3 /tmp/npm-licenses.py /usr/lib/andromeda/lisa > /usr/share/doc/andromeda/third-party/npm.txt \
  && chmod 0644 /usr/share/doc/andromeda/third-party/npm.txt
 
 # Every Andromeda file, staged in the 00 §3.1 layout so the final image adds
