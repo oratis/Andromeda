@@ -221,6 +221,8 @@ struct Rows {
     broken: bool,
     /// Answer one total fewer than asked.
     short: bool,
+    /// Record no sessions ([`UsageLedger::records_sessions`]).
+    no_sessions: bool,
 }
 
 impl UsageLedger for Rows {
@@ -240,6 +242,10 @@ impl UsageLedger for Rows {
                 _ => Usage::default(),
             })
             .collect()
+    }
+
+    fn records_sessions(&self) -> bool {
+        !self.no_sessions
     }
 
     fn query(&self, query: &UsageQuery) -> Result<Vec<UsageRow>, LedgerError> {
@@ -444,6 +450,39 @@ fn usage_questions_are_checked() {
         now(),
     );
     assert!(plus.is_ok());
+}
+
+/// A ledger that records no sessions (v0.2.0's kernel ledger): the
+/// operator's and the host's question by session is 400 with
+/// `per_session_usage_not_recorded`, and the ledger is never asked; the
+/// harness's is still 403 first; other questions are answered.
+#[test]
+fn a_ledger_without_sessions_is_not_asked_by_session() {
+    let ledger = Arc::new(Rows {
+        no_sessions: true,
+        ..Rows::default()
+    });
+    let rig = metering(Arc::clone(&ledger));
+    let models = models(ROUTES, None);
+    let session = "session=7979a783-3202-4c37-81e0-5504bb5f6049";
+    for caller in [Principal::Operator, Principal::Host] {
+        for query in ["by=session", session] {
+            let error = usage(&rig, &models, Some(query), caller, now()).unwrap_err();
+            assert_eq!(
+                (error.status, error.code, error.details),
+                (
+                    400,
+                    "bad_request",
+                    Some(json!({"reason": "per_session_usage_not_recorded"}))
+                ),
+                "{caller:?} {query}"
+            );
+        }
+    }
+    assert!(ledger.asked.lock().unwrap().is_empty(), "never asked");
+    let error = usage(&rig, &models, Some("by=session"), Principal::Harness, now()).unwrap_err();
+    assert_eq!(error.status, 403);
+    assert!(usage(&rig, &models, Some("by=day"), Principal::Operator, now()).is_ok());
 }
 
 /// #212 review: a probe recorded under the secret by another provider (an

@@ -336,7 +336,7 @@ LISA                    网关（T05）                         账本（T03） 
 | F05-A11 | 让 LISA 把某模型价格降为 0 | 提交变更 | 判为放宽，进入待确认 | — |
 | F05-A12 | 心跳会话模板 `wall_seconds = 60` | 心跳会话运行累计超过 60 秒的命令 | 下一次工具调用被 `gate pre` 阻断，原因 `budget_exhausted`（`wall_seconds`） | — |
 | F05-A13 | 有用量 | 重启 `andromedad` | `usage` 的数字不变（允许少于 1 秒的批量损失） | — |
-| F05-A14 | B 模式 | `andromeda usage --by session` | 模型列显示未归属；`attribution` 为 `unattributed`。v0.2.0 不记录按会话的用量：说明本版本不记录（守护进程 400 `per_session_usage_not_recorded`），按会话的历史随 v0.2.x | — |
+| F05-A14 | B 模式 | `andromeda usage --by session` | v0.2.0 不记录按会话的用量：说明本版本不记录（守护进程 400 `per_session_usage_not_recorded`）；按会话的历史随 v0.2.x | — |
 | F05-A15 | 日程 `[budget] requests = 2` | 该日程一次运行中发出第三个模型请求 | 429；下一次运行重新计数 | — |
 
 ## 9. 涉及的技术模块与工作项

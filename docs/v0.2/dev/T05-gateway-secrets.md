@@ -491,8 +491,9 @@ LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每
 
 `@<provider>/<model>` 是网关的**模型别名**：`@` 不命中 LISA 任何内置前缀，于是落到 `LISA_BASE_URL` 兜底；网关在 `/compat/_auto`
 上按第一个 `/` 拆出服务商与上游模型名，并改写请求体的 `model` 字段（§4.6.4）。这就是 [02 §6.4](../02-target-architecture.md) L3 的退路，
-也让 xAI、Moonshot、DeepSeek 这些写死地址的预设**不需要等 L3**。LISA 对含 `@` 的模型名在计价、能力判断等处的表现待 T11 核实
-（预期：未知模型按 LISA 的兜底费率估算，不影响功能）。L3 落地后本约定继续有效，不必迁移。
+也让 xAI、Moonshot、DeepSeek 这些写死地址的预设**不需要等 L3**。LISA 对含 `@` 的模型名的表现已由 T11-11 的 `models.mjs` 核实：
+按兜底费率估算（价格表里没有行），经 `LISA_BASE_URL` 以 `LISA_API_KEY` 发到 `/compat/_auto`，请求体里的名字原样不变，`LISA_MODEL_SMALL` 设成别名时照样采用。
+同一检查还锁定：LISA 发送 Gemini 名字之前把它转成小写（`normalizeModelId`），而网关按大小写比较模型名，所以路由里的 `gemini-*` 名字应写小写（校验或比较时按小写处理，T05-5 的后续）。L3 落地后本约定继续有效，不必迁移。
 
 #### 4.5.4 注入 LISA 的模型相关环境（T11 启动规格的一部分）
 
@@ -500,7 +501,7 @@ LISA 按模型名前缀决定走哪个环境变量（§3）。网关因此为每
 
 | 变量 | 值 | 依据 |
 |---|---|---|
-| `ANTHROPIC_BASE_URL` | `http://127.0.0.1:7780/anthropic` | SDK 在其后拼 `/v1/messages`（待核实，由契约测试锁定） |
+| `ANTHROPIC_BASE_URL` | `http://127.0.0.1:7780/anthropic` | SDK 在其后拼 `/v1/messages`（T11-11 的 `models.mjs` 对固定的 LISA 核实并锁定） |
 | `ANTHROPIC_API_KEY` | 网关令牌 | 以 `X-Api-Key` 发出（LISA 现状） |
 | `OPENAI_BASE_URL` | `http://127.0.0.1:7780/openai` | 供直接读它的代码路径（如 `codex.ts`）；SDK 在其后拼 `/chat/completions` |
 | `OPENAI_API_KEY` | 网关令牌 | `Authorization: Bearer` |
@@ -1207,6 +1208,7 @@ harness 只能看全局预算与自己的会话；viewer 不能用 `by=session`�
 **现状（T05-13，[`views/`](../../../crates/andromeda-gateway/src/views/mod.rs)）**：三个只读端点的 JSON 由 `views::providers`、`views::routes`、`views::usage` 生成，形状是 `views` 里的线上 DTO（`ProvidersView`、`RoutesView`、`UsageView`，00 §8），各有 golden（`golden/view_*.json`）。
 `andromedad` 路由了 `/v2/usage`（发布项 41，T04 §4.3 第 10 步）：响应体就是 `views::usage` 的，`viewer` 因没有脱敏器得到 403；**v0.2.0 不记录按会话的用量历史**：内核的账本适配器（`KernelLedger`）只有按服务商、模型的小时桶，没有会话。
 operator、host 按会话问（`by=session` 或 `session=`）答 400 `bad_request`，`details.reason` 为 `per_session_usage_not_recorded`（不是 503：账本没坏，只是没记；ADR 0007，协调方 2026-12-14）；harness 照旧先得到 403。
+由账本自己说：`UsageLedger::records_sessions`（默认 `true`），`KernelLedger` 为 `false`，`views::usage` 据此直接回答、不去问账本。
 在账本里记下按会话的用量是 v0.2.x 的工作项。
 另外两个读接口随 #453 路由。与上文的出入与补充（#212 评审后）：
 

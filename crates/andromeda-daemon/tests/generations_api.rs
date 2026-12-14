@@ -657,6 +657,8 @@ async fn the_wire_shapes_are_golden() {
     let (_, pinned) = k.mark(2, "pin", "").await;
     let (_, unpinned) = k.mark(2, "unpin", "").await;
     let (_, marked) = k.mark(3, "mark-good", "").await;
+    k.booted.stop("test").await;
+    let unverified = left_unverified().await;
     golden(
         "generations_api.json",
         &normalized(json!({
@@ -664,12 +666,317 @@ async fn the_wire_shapes_are_golden() {
             "show": shown,
             "diff": diff,
             "rollback": rolled_back,
+            "rollback_unverified": unverified,
             "usage": usage,
             "pin": pinned,
             "unpin": unpinned,
             "mark_good": marked,
         })),
     );
+}
+
+/// A rollback whose `generation.activated` the audit log refuses (twice):
+/// the new generation is current but not verified, and the answer is 200
+/// with `code: verification_unrecovered` and the message (T08 §4.10), as an
+/// applied but unverified change. The message names the audit error, so
+/// it is checked here and shown as `<message>` in the golden.
+async fn left_unverified() -> Value {
+    let Some(mut k) = kernel().await else {
+        panic!("the fixture was there a moment ago")
+    };
+    k.serve_parts(true);
+    k.with_schedule().await;
+    k.booted
+        .writer
+        .faults()
+        .fail_write_in
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let (status, mut answer) = k.roll_back(r#"{"to": 1}"#).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["code"], "verification_unrecovered", "{answer}");
+    assert!(
+        answer["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not be audited"),
+        "{answer}"
+    );
+    assert_eq!(answer["verify"], Value::Null, "not verified");
+    assert_eq!(k.generation(), 3, "current, and the kernel names it");
+    assert_eq!(
+        k.store().pointers().unwrap().current,
+        Some(GenerationId::new(3).unwrap())
+    );
+    answer["message"] = json!("<message>");
+    k.booted.stop("test").await;
+    answer
+}
+
+/// The kernel's slot answering every rollback with `code`, as T08-11 or
+/// settle would: the route's mapping of each code.
+struct Refuses(&'static str);
+
+impl andromeda_daemon::changes::Applier for Refuses {
+    fn apply<'a>(
+        &'a self,
+        _: &'a andromeda_daemon::changes::ApprovedChange,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> andromeda_runtime::sessions::PortFuture<
+        'a,
+        Result<andromeda_daemon::changes::Activated, andromeda_daemon::changes::ApplyFailure>,
+    > {
+        unreachable!("only rollbacks here")
+    }
+
+    fn roll_back(
+        &self,
+        to: GenerationId,
+        _: andromeda_core::Principal,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> andromeda_runtime::sessions::PortFuture<
+        '_,
+        Result<andromeda_daemon::changes::Activated, andromeda_daemon::changes::ApplyFailure>,
+    > {
+        let code = self.0;
+        Box::pin(async move {
+            Err(andromeda_daemon::changes::ApplyFailure {
+                code: code.into(),
+                message: format!("refused: {code}"),
+                // A generation named with a code other than
+                // `verification_unrecovered` is still a refusal.
+                activated: Some(andromeda_daemon::changes::Activated {
+                    generation: GenerationId::new(to.get() + 10).unwrap(),
+                    previous: to,
+                }),
+            })
+        })
+    }
+}
+
+/// T08 §4.10, through the router: each refusal by its code, with
+/// `details.reason` where the wire code is not the cause. 409 for
+/// `generation_conflict`, `drift_pending`, `recovery_pending` and
+/// `nothing_to_roll_back`; 404 `generation_unknown`; 422 for a package
+/// step that failed and for a verification that failed (`invalid_change`);
+/// 503 `apply_unavailable` when the parts are not up; anything else 500.
+/// A failure that names a generation is a refusal unless its code is
+/// `verification_unrecovered`.
+#[tokio::test]
+async fn a_refused_rollback_answers_by_its_code() {
+    let k = kernel!();
+    for (code, status, wire, reason) in [
+        ("generation_conflict", 409, "generation_conflict", None),
+        ("drift_pending", 409, "drift_pending", None),
+        ("recovery_pending", 409, "recovery_pending", None),
+        ("nothing_to_roll_back", 409, "nothing_to_roll_back", None),
+        ("generation_unknown", 404, "generation_unknown", None),
+        ("package_failed", 422, "package_failed", None),
+        (
+            "verification_failed",
+            422,
+            "invalid_change",
+            Some("verification_failed"),
+        ),
+        (
+            "components_not_ready",
+            503,
+            "apply_unavailable",
+            Some("components_not_ready"),
+        ),
+        ("not_wired", 503, "apply_unavailable", Some("not_wired")),
+        ("internal", 500, "internal_error", Some("internal")),
+    ] {
+        k.booted.applier.set(Arc::new(Refuses(code)));
+        let (got, body) = k.roll_back(r#"{"to": 1}"#).await;
+        assert_eq!(
+            (got, &body["error"], body["details"]["reason"].as_str()),
+            (status, &json!(wire), reason),
+            "{code}: {body}"
+        );
+    }
+    k.booted.stop("test").await;
+}
+
+/// An unverified factory update made current, as an image update leaves
+/// it: generation `n`, generation `n - 1`'s content. The start verifies it
+/// (T04 §4.3 step 8; as `tests/e2e_apply.rs` makes one).
+fn factory_update(k: &Kernel, n: u64) {
+    let g = |n| GenerationId::new(n).unwrap();
+    let store = k.store();
+    let lock = store.lock().unwrap();
+    let mut manifest = store.manifest(g(n - 1)).unwrap();
+    manifest.generation = g(n);
+    let mut meta = store.meta(g(n - 1)).unwrap();
+    meta.generation = g(n);
+    meta.parent = Some(g(n - 1));
+    meta.created_at = chrono::Utc::now();
+    meta.source = andromeda_harness::store::Source::FactoryUpdate {};
+    meta.proposer = "system".into();
+    meta.session = None;
+    meta.classification = None;
+    meta.title = "an image update".into();
+    meta.verify = None;
+    meta.marked_good_at = None;
+    store.write(&lock, &manifest, &meta).unwrap();
+    store.set_current(&lock, g(n)).unwrap();
+    drop(lock);
+    k.booted.context.set_generation(g(n), None);
+}
+
+/// #467's window (coordinator, 2026-12-14): the start's verification
+/// holds no journal, so while `Booted::verify_at_start` runs (held here at
+/// its first step, the store's lock, which the test holds) a rollback
+/// answers 409 `generation_conflict` with `details.reason:
+/// "start_verification_pending"` at once, before it would wait for that
+/// lock; nothing moved. A timeout keeps a missing gate from hanging the
+/// test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn while_the_start_verifies_a_rollback_answers_start_verification_pending() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    factory_update(&k, 2);
+    let store = k.store();
+    let lock = store.lock().unwrap();
+    let verifying = k
+        .booted
+        .verify_at_start()
+        .expect("an unverified factory update is verified at the start");
+    assert!(k.booted.parts_cell.start_verification_pending());
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), k.roll_back(r#"{"to": 1}"#))
+        .await
+        .expect("refused at once, not waiting for the store's lock");
+    assert_eq!(
+        (status, &body["error"], &body["details"]["reason"]),
+        (
+            409,
+            &json!("generation_conflict"),
+            &json!("start_verification_pending")
+        ),
+        "{body}"
+    );
+    assert_eq!(
+        store.pointers().unwrap().current,
+        Some(GenerationId::new(2).unwrap()),
+        "nothing moved"
+    );
+    drop(lock);
+    tokio::time::timeout(Duration::from_secs(60), verifying)
+        .await
+        .expect("the start's verification ends")
+        .unwrap();
+    assert!(!k.booted.parts_cell.start_verification_pending());
+    k.booted.stop("test").await;
+}
+
+/// The real refusals the route can meet before anything moves: the parts
+/// an activation reloads are not up yet (503 `apply_unavailable`,
+/// `components_not_ready`), and an activation journal is pending (409
+/// `recovery_pending`). Nothing changes either way.
+#[tokio::test]
+async fn a_rollback_waits_for_the_parts_and_for_recovery() {
+    let mut k = kernel!();
+    // Not served yet: no parts.
+    let (status, body) = k.roll_back(r#"{"to": 1}"#).await;
+    assert_eq!(
+        (status, &body["error"], &body["details"]["reason"]),
+        (
+            503,
+            &json!("apply_unavailable"),
+            &json!("components_not_ready")
+        ),
+        "{body}"
+    );
+    k.serve_parts(true);
+    k.with_schedule().await;
+    // An activation's journal left behind: step 8 recovers it first.
+    let journal = andromeda_harness::apply::Journal {
+        change: andromeda_core::ChangeId::new(),
+        from: GenerationId::new(2).unwrap(),
+        to: GenerationId::new(9).unwrap(),
+        phase: andromeda_harness::apply::Phase::Written,
+        paths: Vec::new(),
+        packages_planned: Vec::new(),
+        packages: None,
+    };
+    let dir = k
+        .booted
+        .paths
+        .changes_dir()
+        .join(journal.change.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(andromeda_harness::apply::JOURNAL),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+    let (status, body) = k.roll_back(r#"{"to": 1}"#).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (409, &json!("recovery_pending")),
+        "{body}"
+    );
+    assert_eq!(k.store().pointers().unwrap().current.unwrap().get(), 2);
+    k.booted.stop("test").await;
+}
+
+/// T08 §4.10: the host rolls back as the operator does (proposer and `by`
+/// are `host`), and a rollback still works during an emergency stop, for
+/// both (00 §4.3: the row is `Allow` when stopped).
+#[tokio::test]
+async fn the_host_rolls_back_and_a_stop_does_not_prevent_it() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    k.with_schedule().await;
+    let host = k.booted.router_on(ListenerKind::Host);
+    let host_rolls_back = || {
+        call(
+            &host,
+            k.operator(),
+            "POST",
+            "/v2/generations/rollback",
+            r#"{"to": 1}"#,
+        )
+    };
+    let (status, answer) = host_rolls_back().await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        (&answer["generation"], &answer["verify"]["ok"]),
+        (&json!(3), &json!(true))
+    );
+    let last = records(&k.f, "generation.activated").pop().unwrap();
+    assert_eq!(last["data"]["by"], "host");
+    assert_eq!(
+        k.store()
+            .meta(GenerationId::new(3).unwrap())
+            .unwrap()
+            .proposer,
+        "host"
+    );
+
+    // The stop is in effect even where nothing could be killed (no
+    // sandbox backend here: 503 `sandbox_unavailable`, `stopped: true`).
+    let (status, stopped) = call(&k.router, k.operator(), "POST", "/v2/stop-all", "").await;
+    assert!(
+        status == 200 || stopped["details"]["stopped"] == true,
+        "{status}: {stopped}"
+    );
+    let (_, health) = k.get("/v2/health").await;
+    assert_eq!(health["stopped"]["active"], true, "{health}");
+    // The operator, during the stop: back to 2's content.
+    let (status, answer) = k.roll_back(r#"{"to": 2}"#).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        (&answer["generation"], &answer["verify"]["ok"]),
+        (&json!(4), &json!(true))
+    );
+    // The host, during the stop: back to 1's again.
+    let (status, answer) = host_rolls_back().await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        (&answer["generation"], &answer["verify"]["ok"]),
+        (&json!(5), &json!(true))
+    );
+    assert!(journals(&k).is_empty(), "every one settled");
     k.booted.stop("test").await;
 }
 
@@ -798,7 +1105,13 @@ async fn mark_good_is_a_persons_review_and_moves_good_forward_only() {
     assert_eq!(record["generation"], 2);
     assert_eq!(
         record["data"],
-        json!({"generation": 2, "by": "operator", "reviewed": true, "was_tainted": true})
+        json!({
+            "generation": 2,
+            "by": "operator",
+            "reviewed": true,
+            "was_tainted": true,
+            "verified": true
+        })
     );
     // Again: the first time it was marked stays.
     let (status, _) = k.mark(2, "mark-good", "{}").await;
@@ -825,6 +1138,154 @@ async fn mark_good_is_a_persons_review_and_moves_good_forward_only() {
         before,
         "nothing recorded for a refusal"
     );
+    k.booted.stop("test").await;
+}
+
+/// An activation journal naming `to` (T08 §4.8), as an activation that
+/// is still settling leaves it.
+fn pending_journal(k: &Kernel, to: u64) -> std::path::PathBuf {
+    let journal = andromeda_harness::apply::Journal {
+        change: andromeda_core::ChangeId::new(),
+        from: id(to - 1),
+        to: id(to),
+        phase: andromeda_harness::apply::Phase::Switched,
+        paths: Vec::new(),
+        packages_planned: Vec::new(),
+        packages: None,
+    };
+    let dir = k
+        .booted
+        .paths
+        .changes_dir()
+        .join(journal.change.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(andromeda_harness::apply::JOURNAL);
+    std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    path
+}
+
+/// #471 review: mark-good refuses (409 `generation_conflict`) a
+/// generation whose activation is still settling (`verification_pending`:
+/// a journal names it as `to`) and one whose verification failed
+/// (`verification_failed`): a known-bad `good` would be what
+/// `--last-good` and the start's fallback aim at. Nothing is recorded and
+/// nothing moves. One with no verification result and none pending
+/// (generation 1, a drift adoption) is markable, recorded with `verified:
+/// null`.
+#[tokio::test]
+async fn mark_good_refuses_a_generation_still_verifying_or_known_bad() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    k.with_schedule().await;
+    let store = k.store();
+    let refused = |body: &Value, reason: &str| {
+        assert_eq!(
+            (&body["error"], &body["details"]["reason"]),
+            (&json!("generation_conflict"), &json!(reason)),
+            "{body}"
+        );
+    };
+
+    // Still settling: refused; another generation is not held up by it.
+    let journal = pending_journal(&k, 2);
+    let (status, body) = k.mark(2, "mark-good", "").await;
+    assert_eq!(status, 409, "{body}");
+    refused(&body, "verification_pending");
+    let (status, body) = k.mark(1, "mark-good", "").await;
+    assert_eq!(status, 200, "{body}");
+    std::fs::remove_dir_all(journal.parent().unwrap()).unwrap();
+
+    // Known bad: refused.
+    let mut meta = store.meta(id(2)).unwrap();
+    {
+        let lock = store.lock().unwrap();
+        meta.verify = Some(andromeda_harness::store::VerifyResult {
+            ok: false,
+            checks: Vec::new(),
+        });
+        store.update_meta(&lock, &meta).unwrap();
+    }
+    let (status, body) = k.mark(2, "mark-good", "").await;
+    assert_eq!(status, 409, "{body}");
+    refused(&body, "verification_failed");
+    assert_eq!(store.meta(id(2)).unwrap().marked_good_at, None);
+    assert_eq!(store.pointers().unwrap().good, Some(id(1)));
+    let marks = records(&k.f, "generation.marked_good");
+    assert_eq!(marks.len(), 1, "only generation 1's: {marks:?}");
+    assert_eq!(marks[0]["data"]["generation"], 1);
+    assert_eq!(
+        marks[0]["data"]["verified"],
+        Value::Null,
+        "generation 1 has none"
+    );
+
+    // No result and none pending, as a drift adoption: markable.
+    {
+        let lock = store.lock().unwrap();
+        meta.verify = None;
+        store.update_meta(&lock, &meta).unwrap();
+    }
+    let (status, body) = k.mark(2, "mark-good", "").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["good"], 2);
+    let marks = records(&k.f, "generation.marked_good");
+    assert_eq!(marks.last().unwrap()["data"]["verified"], Value::Null);
+    k.booted.stop("test").await;
+}
+
+/// #467's window for mark-good: while the start verifies the current
+/// generation (no journal; the kernel's flag), marking it good is refused
+/// at once, 409 `generation_conflict` with `verification_pending`, nothing
+/// recorded. Another generation is not held up by it (here it waits only
+/// for the store's lock, which the test holds, then is marked).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn while_the_start_verifies_the_current_generation_it_is_not_marked_good() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    factory_update(&k, 2);
+    let store = k.store();
+    let lock = store.lock().unwrap();
+    let verifying = k
+        .booted
+        .verify_at_start()
+        .expect("an unverified factory update is verified at the start");
+    assert!(k.booted.parts_cell.start_verification_pending());
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), k.mark(2, "mark-good", ""))
+        .await
+        .expect("refused at once, not waiting for the store's lock");
+    assert_eq!(
+        (status, &body["error"], &body["details"]["reason"]),
+        (
+            409,
+            &json!("generation_conflict"),
+            &json!("verification_pending")
+        ),
+        "{body}"
+    );
+    assert_eq!(
+        records(&k.f, "generation.marked_good").len(),
+        0,
+        "nothing recorded"
+    );
+    // Generation 1 is not the one being verified: marked once the lock is
+    // free.
+    let router = k.router.clone();
+    let operator = k.operator();
+    let one = tokio::spawn(async move {
+        call(&router, operator, "POST", "/v2/generations/1/mark-good", "").await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(lock);
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), one)
+        .await
+        .expect("marked once the lock is free")
+        .unwrap();
+    assert_eq!(status, 200, "{body}");
+    tokio::time::timeout(Duration::from_secs(60), verifying)
+        .await
+        .expect("the start's verification ends")
+        .unwrap();
+    assert!(!k.booted.parts_cell.start_verification_pending());
     k.booted.stop("test").await;
 }
 
