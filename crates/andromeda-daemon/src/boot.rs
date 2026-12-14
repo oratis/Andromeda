@@ -1145,6 +1145,28 @@ fn approvals_route(
     })
 }
 
+/// The session rows T03 §4.8 specifies (release item 42, PR A). `GET
+/// /v2/sessions` (the list) and `POST /v2/sessions/claim` are not mounted
+/// yet (PR B): they answer 404 as before.
+fn sessions_route(
+    method: Option<&axum::http::Method>,
+    path: &str,
+    state: &crate::session_routes::SessionsState,
+) -> Option<MethodRouter> {
+    use crate::session_routes::{authorize, close, create, outcomes, taint};
+    use axum::routing::post;
+    let post_row = method == Some(&axum::http::Method::POST);
+    Some(match path {
+        "/v2/sessions" if post_row => post(create).with_state(state.clone()),
+        "/v2/sessions/{id}" => get(crate::session_routes::get).with_state(state.clone()),
+        "/v2/sessions/{id}/authorize" => post(authorize).with_state(state.clone()),
+        "/v2/sessions/{id}/outcomes" => post(outcomes).with_state(state.clone()),
+        "/v2/sessions/{id}/taint" => post(taint).with_state(state.clone()),
+        "/v2/sessions/{id}/close" => post(close).with_state(state.clone()),
+        _ => return None,
+    })
+}
+
 /// Best effort: `logs/startup-failure.json` (F07 §3.5).
 fn record_failure(paths: &Paths, failure: &StartupFailure, at: DateTime<Utc>) {
     let body = json!({
@@ -2463,6 +2485,9 @@ impl Booted {
             store: changes.store.clone(),
             layout: changes.layout.clone(),
         };
+        let sessions = crate::session_routes::SessionsState {
+            sessions: self.session_service.clone(),
+        };
         ENDPOINTS
             .iter()
             .filter_map(|e| {
@@ -2497,6 +2522,9 @@ impl Booted {
                         .with_state(Arc::clone(&self.emergency)),
                     (method, path) if path.starts_with("/v2/changes") => {
                         change_route(method, path, &changes)?
+                    }
+                    (method, path) if path.starts_with("/v2/sessions") => {
+                        sessions_route(method.as_ref(), path, &sessions)?
                     }
                     (_, "/v2/harness") => {
                         get(crate::harness_route::get).with_state(harness.clone())
