@@ -121,6 +121,11 @@ pub struct ModelFacts {
     pub secrets: Vec<SecretName>,
     /// T05's warnings, `(code, message)`.
     pub warnings: Vec<(String, String)>,
+    /// The routes name a default (`chat`) model. A change whose base has
+    /// one and whose result has none is warned of (`removes_default_route`,
+    /// release item 46): `model.route` does not apply without one, so the
+    /// verification would not notice.
+    pub default_route: bool,
 }
 
 /// T05's model registry (`models/providers.toml`, `models/routes.toml`).
@@ -792,6 +797,27 @@ impl Check<'_, '_, '_> {
                 .map_err(|m| invalid(Andromeda, "models", m))?;
             for (code, message) in facts.warnings {
                 self.warn(&code, Some("models"), message);
+            }
+            // Release item 46: a generation without a default route skips
+            // `model.route`, so removing the base's is said here, where the
+            // approver sees it. A base that does not compile has nothing to
+            // compare.
+            if !facts.default_route {
+                let base = ModelsOwned::of(self.old)?;
+                if self
+                    .v
+                    .models
+                    .compile(base.text())
+                    .is_ok_and(|base| base.default_route)
+                {
+                    self.warn(
+                        "removes_default_route",
+                        Some("models/routes.toml"),
+                        "the change removes the default (chat) model route the current \
+                         generation has: model.route will not apply to the new generation, \
+                         and LISA will have no default model until a route is set again",
+                    );
+                }
             }
         }
         if self.touched(Andromeda, is_policy) {

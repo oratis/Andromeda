@@ -79,6 +79,17 @@ pub trait CheckPorts: Send + Sync {
     fn route_key_stored(&self) -> bool;
     /// Run `check`, giving up after `limit`.
     fn run(&self, check: Check, limit: Duration) -> PortFuture<'_, Result<(), String>>;
+    /// Whether `check` does not apply to the generation being verified, and
+    /// why: it is then recorded passed with that reason
+    /// ([`VerifyCheck::skipped`](andromeda_harness::store::VerifyCheck)),
+    /// not run. `model.route` on a generation that routes no default
+    /// (`chat`) model is `no_default_route` (release item 46): a factory
+    /// state without a route must verify, or every first failed change
+    /// would strand the system. A change that removes the base's default
+    /// route is warned of at validation (`removes_default_route`).
+    fn skipped(&self, _check: &Check) -> Option<String> {
+        None
+    }
     /// The checks that passed without running, and why: a service a
     /// reload kept parked (held by safe mode, or parked by an emergency
     /// stop) has no run to verify (#340 re-review).
@@ -163,6 +174,15 @@ pub async fn reload_and_verify(
     ) {
         let own = (check == Check::LisaHealth).then_some(limits.lisa_health);
         let name = check.name();
+        if let Some(reason) = ports.skipped(&check) {
+            run.outcomes.push(Outcome {
+                name,
+                failure: None,
+                ms: 0,
+                skipped: Some(reason),
+            });
+            continue;
+        }
         run.step(name, own, |limit| ports.run(check, limit)).await;
     }
     let outcomes = run.outcomes;
@@ -204,6 +224,7 @@ impl Run {
                     self.total
                 )),
                 ms: 0,
+                skipped: None,
             });
             return None;
         }
@@ -218,6 +239,7 @@ impl Run {
                         name,
                         failure: None,
                         ms,
+                        skipped: None,
                     });
                 }
                 Some(value)
@@ -227,6 +249,7 @@ impl Run {
                     name,
                     failure: Some(failure),
                     ms,
+                    skipped: None,
                 });
                 None
             }

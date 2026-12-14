@@ -187,6 +187,74 @@ async fn an_operators_change_is_judged_and_recorded() {
     k.booted.stop("test").await;
 }
 
+/// Release item 46, through T05's own registry: an operator's change that
+/// drops the default (`chat`) route the current generation has carries
+/// `removes_default_route` (a warning: still valid, and shown with the
+/// change), since `model.route` does not apply without a route; one that
+/// keeps a default route (another model) does not.
+#[tokio::test]
+async fn dropping_the_default_route_is_warned_of() {
+    let Some(f) = Fixture::new() else {
+        return;
+    };
+    pin_posture(&f);
+    let models = f.dir.path().join("lib/defaults/harness/models");
+    std::fs::create_dir_all(&models).unwrap();
+    std::fs::write(
+        models.join("routes.toml"),
+        "schema = 1\n[routes]\nchat = { provider = \"anthropic\", model = \"claude-mock-smoke\" }\n\
+         [[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-mock-*\"]\n",
+    )
+    .unwrap();
+    let booted = f.boot().await.unwrap();
+    let router = booted.control_router();
+    let k = Kernel { f, booted, router };
+    let warned = |body: &Value| {
+        body["change"]["validation"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["code"] == "removes_default_route")
+            .map(|f| (f["severity"].clone(), f["path"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let (status, body) = k
+        .submit(
+            k.operator(),
+            &k.body(
+                None,
+                &[put(
+                    "models/routes.toml",
+                    "schema = 1\n[[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-mock-*\"]\n",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["change"]["validation"]["ok"], true, "{body}");
+    assert_eq!(
+        warned(&body),
+        [(json!("warning"), json!("models/routes.toml"))],
+        "{body}"
+    );
+    let (status, body) = k
+        .submit(
+            k.operator(),
+            &k.body(
+                None,
+                &[put(
+                    "models/routes.toml",
+                    "schema = 1\n[routes]\nchat = { provider = \"anthropic\", model = \"claude-mock-other\" }\n\
+                     [[allow]]\nprovider = \"anthropic\"\nmodels = [\"claude-mock-*\"]\n",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    assert!(warned(&body).is_empty(), "{body}");
+    k.booted.stop("test").await;
+}
+
 /// T08-6's service checks are T04's own (V5, V6): a service may come
 /// after the built-in `lisa`; one after a service that does not exist is
 /// rejected (`reference_invalid`), recorded as such.

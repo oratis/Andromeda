@@ -145,6 +145,7 @@ fn set_verify(paths: &Paths, n: u64, ok: bool) {
             name: "policy.load".into(),
             ok,
             ms: 3,
+            skipped: None,
         }],
     });
     store.update_meta(&lock, &meta).unwrap();

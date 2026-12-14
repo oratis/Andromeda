@@ -21,6 +21,9 @@ struct Fake {
     /// The policy reload reports new launch arguments (`[loop]`).
     loop_changed: bool,
     key: bool,
+    /// Why `model.route` does not apply, if it does not (release item 46:
+    /// the generation routes no default model).
+    route_skipped: Option<&'static str>,
 }
 
 impl Fake {
@@ -96,6 +99,11 @@ impl CheckPorts for Fake {
             format!("check {} {}ms", check.name(), limit.as_millis()),
             (),
         )
+    }
+    fn skipped(&self, check: &Check) -> Option<String> {
+        self.route_skipped
+            .filter(|_| *check == Check::ModelRoute)
+            .map(str::to_owned)
     }
 }
 
@@ -190,6 +198,74 @@ async fn every_part_is_told_in_order_then_checked() {
         calls.iter().any(|c| c == "check lisa.health 1000ms"),
         "{calls:?}"
     );
+}
+
+/// Release item 46: a check that does not apply to the generation (here
+/// `model.route` with no default route) is not run, and is recorded passed
+/// with its reason, never left out; the other checks run as usual, and one
+/// of them failing still fails the verification.
+#[tokio::test]
+async fn a_check_that_does_not_apply_is_recorded_not_run() {
+    let (_store, lock) = locked();
+    let a = Activation {
+        kinds: kinds(&[HarnessKind::ModelRoute, HarnessKind::PolicyRule]),
+        ..Activation::default()
+    };
+    let fake = Fake {
+        key: true,
+        route_skipped: Some("no_default_route"),
+        ..Fake::default()
+    };
+    let v = reload_and_verify(
+        &lock,
+        &a,
+        &BTreeSet::new(),
+        &fake,
+        &fake,
+        limits(5_000, 1_000),
+    )
+    .await;
+    assert!(v.result.ok, "{v:?}");
+    let route = v
+        .result
+        .checks
+        .iter()
+        .find(|c| c.name == "model.route")
+        .expect("recorded");
+    assert!(route.ok);
+    assert_eq!(route.skipped.as_deref(), Some("no_default_route"));
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("check model.route")),
+        "{:?}",
+        fake.calls()
+    );
+    let policy = v
+        .result
+        .checks
+        .iter()
+        .find(|c| c.name == "policy.load")
+        .expect("ran");
+    assert_eq!(policy.skipped, None);
+
+    let failing = Fake {
+        key: true,
+        route_skipped: Some("no_default_route"),
+        fail: ["check policy.load".to_owned()].into_iter().collect(),
+        ..Fake::default()
+    };
+    let v = reload_and_verify(
+        &lock,
+        &a,
+        &BTreeSet::new(),
+        &failing,
+        &failing,
+        limits(5_000, 1_000),
+    )
+    .await;
+    assert!(!v.result.ok, "{v:?}");
 }
 
 /// A change nothing reloads or checks (skills): no call, nothing recorded,

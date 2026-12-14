@@ -511,6 +511,10 @@ impl ReloadPorts for KernelPorts<'_> {
     }
 }
 
+/// [`CheckPorts::skipped`]'s reason for `model.route` on a generation that
+/// routes no default (`chat`) model (release item 46, T08 §4.8).
+pub const NO_DEFAULT_ROUTE: &str = "no_default_route";
+
 impl KernelPorts<'_> {
     /// Record `check` as passed without running when its service was
     /// kept parked.
@@ -541,6 +545,22 @@ impl CheckPorts for KernelPorts<'_> {
             .gateway
             .as_ref()
             .is_none_or(|gateway| gateway.route_key_stored())
+    }
+
+    /// `model.route` does not apply to a generation that routes no default
+    /// (`chat`) model (release item 46): recorded `no_default_route`. Read
+    /// after step 8 reloaded the gateway, so it is the new generation's
+    /// routes. Without a gateway it runs, and fails saying so.
+    fn skipped(&self, check: &Check) -> Option<String> {
+        match check {
+            Check::ModelRoute => self
+                .parts
+                .gateway
+                .as_ref()
+                .filter(|gateway| !gateway.routes_a_default_model())
+                .map(|_| NO_DEFAULT_ROUTE.to_owned()),
+            _ => None,
+        }
     }
 
     fn run(&self, check: Check, limit: Duration) -> PortFuture<'_, Result<(), String>> {
@@ -635,6 +655,7 @@ fn not_verified(mut v: Verification, name: &str, why: String) -> Verification {
         name: name.to_owned(),
         ok: false,
         ms: 0,
+        skipped: None,
     });
     v.failures.push((name.to_owned(), why));
     v
@@ -1203,6 +1224,9 @@ impl ReloadPorts for Started<'_> {
 impl CheckPorts for Started<'_> {
     fn route_key_stored(&self) -> bool {
         self.0.route_key_stored()
+    }
+    fn skipped(&self, check: &Check) -> Option<String> {
+        self.0.skipped(check)
     }
     fn run(&self, check: Check, limit: Duration) -> PortFuture<'_, Result<(), String>> {
         self.0.run(check, limit)
