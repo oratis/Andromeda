@@ -56,7 +56,7 @@ use andromeda_harness::change::{
 };
 use andromeda_harness::store::{GenerationStore, Source};
 use andromeda_harness::view::ViewDamage;
-use andromeda_lisa::{HookProfile, HookTiming, Owners, PluginTemplates};
+use andromeda_lisa::{HookProfile, HookTiming, Owners};
 use andromeda_runtime::{AuditEvent, AuditLog, Durability};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -1019,23 +1019,18 @@ impl DriftGuard {
         let paths = self.paths.clone();
         let profile = self.profile;
         let reverted = joined(
+            // `andromeda_lisa::p3`: what `andromeda state import` renders
+            // a target's lisa/ against (`p3_files`, #424).
             tokio::task::spawn_blocking(move || {
-                let templates = PluginTemplates::load(&paths.defaults_lisa_plugin())
-                    .map_err(|e| e.to_string())?;
-                let files = andromeda_lisa::render(
-                    &templates,
+                andromeda_lisa::p3(
+                    &paths.lisa_home(),
+                    &paths,
                     profile,
                     timing,
-                    &paths,
                     env!("CARGO_PKG_VERSION"),
+                    &owners,
                 )
-                .map_err(|e| e.to_string())?;
-                let home = paths.lisa_home();
-                let plugin = andromeda_lisa::materialize(&home, &files, &owners)
-                    .map_err(|e| e.to_string())?;
-                let skills = andromeda_lisa::materialize_skills(&home, &owners)
-                    .map_err(|e| e.to_string())?;
-                Ok::<_, String>([plugin.reverted, skills.reverted].concat())
+                .map_err(|e| e.to_string())
             })
             .await,
         )

@@ -382,7 +382,10 @@ fn restore_on_signals() -> Result<(), CliError> {
 
 /// Asks for the key on the terminal, echo off, until it passes the local
 /// check; end of input cancels.
-fn read_typed(output: Output, provider: Option<&str>) -> Result<Zeroizing<Vec<u8>>, CliError> {
+pub(crate) fn read_typed(
+    output: Output,
+    provider: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, CliError> {
     restore_on_signals()?;
     let terminal = |error: std::io::Error| {
         CliError::runtime(format!("cannot read the key from the terminal: {error}"))
@@ -929,6 +932,12 @@ fn refused_one(error: &ClientError) -> bool {
 
 /// `andromeda keys test [<PROVIDER>]` (F01 §3.5): one line per provider on
 /// stdout; exit 8 when any failed.
+/// `keys test` with no provider: every provider with a stored key
+/// (`setup`'s menu, F01 §3.1).
+pub(crate) fn test_all(context: &Context) -> Result<(), CliError> {
+    test(context, &TestArgs { provider: None })
+}
+
 fn test(context: &Context, args: &TestArgs) -> Result<(), CliError> {
     let output = context.output;
     let client = context.client();

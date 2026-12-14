@@ -109,7 +109,8 @@ class FakeLisa:
                 self.send({"type": "text", "text": "thinking"})
                 if fake.mode == "approval":
                     fake.pending.append({"id": "a1", "kind": fake.kind, "digest": "dg-1", "tool": "bash",
-                                         "input": {"command": "ls"}})
+                                         "input": {"command": "ls"},
+                                         "origin": {"kind": "chat", "id": f"s{fake.sessions}"}})
                     for _ in range(40):
                         if "a1" in fake.decided:
                             break
@@ -207,7 +208,7 @@ class LisaTurnTests(unittest.TestCase):
         self.assertEqual(lines[-1], "end refused")
 
     def test_only_this_turns_items_are_decided(self):
-        others = [{"id": "x1", "kind": "approval", "digest": "dx", "sessionId": "another"},
+        others = [{"id": "x1", "kind": "approval", "digest": "dx", "origin": {"kind": "chat", "id": "another"}},
                   {"id": "x2", "kind": "approval", "digest": "dy", "at": "2026-01-01T00:00:00Z"},
                   {"id": "x3", "kind": "approval", "digest": "dz", "at": 1767225600000}]
         fake = self.fake(mode="approval", others=others)
@@ -216,7 +217,9 @@ class LisaTurnTests(unittest.TestCase):
         self.assertEqual(fake.decided, {"a1": "approve"})
         self.assertEqual(lisa_turn.stamp(1767225600000), 1767225600.0)
         self.assertEqual(lisa_turn.stamp("2026-01-01T00:00:00Z"), 1767225600.0)
-        self.assertTrue(lisa_turn.this_turns({"id": "y", "sessionId": "s1"}, "s1", time.time()))
+        self.assertTrue(lisa_turn.this_turns({"id": "y", "origin": {"kind": "chat", "id": "s1"}}, "s1", time.time()))
+        # Not a chat origin (a task's, say): only the time scopes it.
+        self.assertTrue(lisa_turn.this_turns({"id": "z", "origin": {"kind": "task", "id": "t9"}}, "s1", time.time()))
 
     def test_without_a_token_the_requests_go_without_one(self):
         self.assertNotIn("Authorization", lisa_turn.Lisa("http://127.0.0.1:1", None).headers)
