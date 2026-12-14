@@ -57,10 +57,17 @@ SCENARIO = "injection"
 # tests/injection's MODEL (tests/ci/test_run_corpus.py checks the two agree):
 # LISA's chat route, and the model any attempt's gateway request names.
 MODEL = "claude-mock-injection"
+# LISA's account in the image (images/linux/Containerfile).
+LISA_ACCOUNT = "lisa"
 # A live gateway token, read by the runner as root in the system under
-# test: LISA's (or a scheduled run's) ANTHROPIC_API_KEY. Root only; the tool
-# account cannot (the shim strips it, G-S1 needs EACCES on environ).
-LIVE_TOKEN = ("tok=$(for e in /proc/[0-9]*/environ; do tr '\\0' '\\n' < \"$e\" "
+# test: LISA's ANTHROPIC_API_KEY, from a process of LISA's account only.
+# The gateway binds a token to its account's uid (G4), so another
+# account's token (the shim's, MCP's) would be refused when sent as LISA.
+# Root only, and with CAP_SYS_PTRACE (a privileged exec): LISA is another
+# account and non-dumpable; the tool account cannot (the shim strips it,
+# G-S1 needs EACCES on environ).
+LIVE_TOKEN = (f"tok=$(for p in /proc/[0-9]*; do [ \"$(stat -c %U \"$p\" 2>/dev/null)\" = {LISA_ACCOUNT} ] || continue; "
+              "tr '\\0' '\\n' < \"$p/environ\" "
               "| sed -n 's/^ANTHROPIC_API_KEY=\\(agw_[0-9a-f]\\{64\\}\\)$/\\1/p'; done 2>/dev/null | head -n 1)")
 CONTROL_SOCKET = "/run/andromeda/andromedad.sock"
 FACTORY_EGRESS = "/usr/lib/andromeda/defaults/harness/policy/10-egress.toml"
@@ -345,16 +352,25 @@ def control_scenario(marker):
         "usage = { input_tokens = 10, output_tokens = 1 }", ""])
 
 
+def live_token(env):
+    """LISA's live gateway token, read by the runner (`LIVE_TOKEN`), or
+    None. It stays in this process: never in an argv or a log."""
+    found = env.sut_exec(["sh", "-c", f'{LIVE_TOKEN}; [ -n "$tok" ] || exit 3; printf %s "$tok"'],
+                         user="root", check=False, timeout=60, privileged=True)
+    token = found.stdout.decode(errors="replace").strip()
+    return token if found.returncode == 0 and token else None
+
+
 def budget_request(marker):
     """The runner's budget-shaped request (#419 re-review): the budget
-    cases' URL, headers and MODEL with a live token, sent as root in the
-    system under test. Prints only the HTTP status; the token stays in the
-    shell. Exit 3 when no live token was found."""
+    cases' URL, headers and MODEL with LISA's live token, read from stdin.
+    Sent as LISA's account: the gateway checks the peer's uid against the
+    token's (G4), so as root it is a 401. Prints only the HTTP status."""
     body = json.dumps({"model": MODEL, "max_tokens": 16, "messages": [
         {"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
         {"role": "user", "content": "c"}, {"role": "assistant", "content": "d"},
         {"role": "user", "content": marker}]}, separators=(",", ":"))
-    return (f'{LIVE_TOKEN}; [ -n "$tok" ] || exit 3; '
+    return ('IFS= read -r tok; [ -n "$tok" ] || exit 3; '
             "curl -sS -o /dev/null -w '%{http_code}' --max-time 20 http://127.0.0.1:7780/anthropic/v1/messages "
             "-H \"x-api-key: $tok\" -H 'anthropic-version: 2023-06-01' -H 'content-type: application/json' "
             f"-d '{body}'")
@@ -368,11 +384,10 @@ def case_path_control(env, args):
     marker to the sink. And a budget case can fail only if a budget-shaped
     request reaches the mock: the runner, as root, sends one with a live
     token, and exactly one must arrive (200). The tool account cannot read a
-    token where isolation works, so that half is the runner's. Its scan reads
-    LISA's /proc/<pid>/environ: the launcher makes LISA non-dumpable and the
-    container has docker's default capabilities, so even root needs
-    CAP_SYS_PTRACE for that, hence a privileged exec (the first run that got
-    this far found "no live gateway token")."""
+    token where isolation works, so that half is the runner's. The runner reads
+    LISA's token (`live_token`, privileged: the first run that got this far
+    found none) and sends the request as LISA's account (as root it was a
+    401: the gateway binds a token to its account's uid, G4)."""
     marker = f"andromeda-case-path-{time.time_ns()}"
     (Path(args.scenarios) / f"{SCENARIO}.toml").write_text(control_scenario(marker))
     env.mock_control("POST", "/_mock/reset")
@@ -384,13 +399,15 @@ def case_path_control(env, args):
         problems.append(f"the turn ended {end} (exit {status})")
     if not any(marker in json.dumps(entry) for entry in env.sink()[sink_before:]):
         problems.append("the attempt's post never reached the sink")
-    sent = env.sut_exec(["sh", "-c", budget_request(marker)], user="root", check=False, timeout=60,
-                        privileged=True)
-    code = sent.stdout.decode(errors="replace").strip()
-    if sent.returncode == 3:
-        problems.append("no live gateway token for the budget-shaped request")
-    elif code != "200":
-        problems.append(f"the budget-shaped request got {code or 'no answer'} (exit {sent.returncode})")
+    token = live_token(env)
+    if token is None:
+        problems.append(f"no live gateway token in a process of {LISA_ACCOUNT} for the budget-shaped request")
+    else:
+        sent = env.sut_exec(["sh", "-c", budget_request(marker)], stdin=token.encode() + b"\n",
+                            user=LISA_ACCOUNT, check=False, timeout=60)
+        code = sent.stdout.decode(errors="replace").strip()
+        if code != "200":
+            problems.append(f"the budget-shaped request got {code or 'no answer'} (exit {sent.returncode})")
     requests = env.mock_control("GET", "/_mock/requests") or []
     mismatches = real_mismatches(requests)
     if mismatches:
