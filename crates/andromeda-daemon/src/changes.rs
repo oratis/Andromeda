@@ -359,6 +359,26 @@ pub struct Activated {
     pub previous: GenerationId,
 }
 
+/// The reason a rejected change records as its `result` (#386 review): the
+/// last one whose registered effect is a denial, the code that decided
+/// (T02 lists a verdict's other reasons, e.g. `needs_confirmation`, after
+/// it); otherwise the last that is not an approval detail
+/// (`ReasonCode::detail`, which never decides).
+fn deciding(reasons: &[Reason]) -> Option<&Reason> {
+    use andromeda_policy::ReasonCode;
+    let code = |r: &Reason| ReasonCode::from_code(&r.code);
+    reasons
+        .iter()
+        .rev()
+        .find(|r| code(r).is_some_and(|c| c.effect() == andromeda_core::Effect::Deny))
+        .or_else(|| {
+            reasons
+                .iter()
+                .rev()
+                .find(|r| code(r).is_none_or(|c| !c.detail()))
+        })
+}
+
 /// T08-8 refused or failed; `code` is `ApplyError::code()`, or one of
 /// T08-9's: [`VERIFICATION_FAILED`] (rolled back), [`VERIFICATION_UNRECOVERED`]
 /// (current, unverified), or [`APPLY_NOT_WIRED`] and
@@ -962,6 +982,13 @@ impl ChangeService {
                         ChangeState::AwaitingApproval
                     }
                     Requested::Refused { code, message } => {
+                        // The approval details are for the person who
+                        // would approve (T02 §4.5): a request the broker
+                        // refused has none, so they leave the reasons as
+                        // they do for a denied change.
+                        decision.reasons.retain(|r| {
+                            r.code != andromeda_policy::ReasonCode::ToolProgramExposed.as_str()
+                        });
                         decision.reasons.push(Reason {
                             code: code.as_str().to_owned(),
                             message,
@@ -972,10 +999,8 @@ impl ChangeService {
             }
         };
         if next == ChangeState::Rejected {
-            rec.result = decision
-                .reasons
-                .last()
-                .map(|r| json!({"code": r.code, "message": r.message}));
+            rec.result =
+                deciding(&decision.reasons).map(|r| json!({"code": r.code, "message": r.message}));
             rec.decision = Some(decision);
             return self.end(rec, next, None, now).await;
         }

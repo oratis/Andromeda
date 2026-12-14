@@ -903,7 +903,10 @@ impl SessionsStart<'_> {
             .map_err(|e| fail("the approval broker", e))?;
         let context = Arc::clone(self.context);
         let ports = Ports {
-            issuer: Arc::new(KernelIssuer::new(self.key.key.clone())),
+            // With the generation's command tools (T02 §4.5, T02-15).
+            issuer: Arc::new(
+                KernelIssuer::new(self.key.key.clone()).with_tools(self.paths.clone()),
+            ),
             approvals: Arc::new(broker.clone()),
             ctx: Arc::clone(&context) as Arc<dyn andromeda_runtime::sessions::KernelContext>,
             secrets: Arc::new(StoredSecrets {
@@ -1028,6 +1031,8 @@ impl ChangesStart<'_> {
             )
         };
         let audit: Arc<dyn crate::approvals::ApprovalAudit> = Arc::new(self.storage.audit.clone());
+        let store = GenerationStore::open(&self.paths.generations_dir())
+            .map_err(|e| fail(e.to_string()))?;
         let service = crate::changes::ChangeService::open(
             self.paths.changes_dir(),
             self.approvals.clone(),
@@ -1035,12 +1040,12 @@ impl ChangesStart<'_> {
             Arc::new(KernelJudge {
                 sessions: self.sessions.clone(),
                 context: Arc::clone(self.context),
+                store: store.clone(),
+                layout: Layout::of(self.paths),
             }),
             Arc::new(self.applier.clone()),
         )
         .map_err(fail)?;
-        let store = GenerationStore::open(&self.paths.generations_dir())
-            .map_err(|e| fail(e.to_string()))?;
         crate::change_routes::settle_recovered(&service, self.recovered, now).await;
         // Then what the store says of every change still being applied
         // (#345's `start_recovery::outcome_of`): it still knows after a
