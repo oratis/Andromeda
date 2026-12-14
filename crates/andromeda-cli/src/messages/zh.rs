@@ -1662,6 +1662,48 @@ fn rescue(message: &RescueMsg) -> String {
         RescueMsg::AuditBroken { error } => {
             format!("审计哈希链校验不通过：{error}。什么都没有改动。")
         }
+        RescueMsg::SessionsChecked {
+            sessions,
+            records,
+            broken,
+        } => {
+            if *broken == 0 {
+                format!("会话日志：校验了 {sessions} 个会话、{records} 条记录，完好。")
+            } else {
+                format!("会话日志：校验了 {sessions} 个会话、{records} 条记录；{broken} 个日志损坏：")
+            }
+        }
+        RescueMsg::SessionBroken { session, code } => {
+            format!("  会话 {session}：{code}（{}）", session_code_zh(code))
+        }
+        RescueMsg::SessionsTorn { sessions } => format!(
+            "{} 个日志以不完整的记录结尾（正在写入，或启动恢复会截掉的残尾；不算损坏，也不校验）：{}",
+            sessions.len(),
+            sessions.join("、")
+        ),
+        RescueMsg::SidecarsMissing { count } => {
+            format!("缺少 {count} 个调用索引文件（下次读取时重建）。")
+        }
+        RescueMsg::IndexMismatch {
+            session,
+            block,
+            expected,
+            found,
+        } => {
+            let found = found.map_or_else(|| "读不出个数的".to_owned(), |f| format!("{f} 个"));
+            format!(
+                "会话 {session} 第 {block} 块的调用索引与日志不符（应有 {expected} 个 ID，实有 {found}）；仅供参考：日志完好，andromedad 下次读取时重建索引文件。"
+            )
+        }
+        RescueMsg::SessionsKeyUnreadable { error } => format!(
+            "读不了内核的验证密钥（kernel/keys/signing.key）：{error}。没有校验任何会话日志。"
+        ),
+        RescueMsg::SessionsUnreadable { error } => {
+            format!("列不出会话日志：{error}。没有校验任何会话日志。")
+        }
+        RescueMsg::SessionsNotIntact { broken, sessions } => {
+            format!("{sessions} 个会话日志中有 {broken} 个校验不通过。什么都没有改动。")
+        }
         RescueMsg::NothingToClear {
             target: RescueTarget::Stop,
         } => "没有需要清除的紧急停止。".to_owned(),
@@ -2435,5 +2477,20 @@ fn console_act(message: &ConsoleMsg) -> String {
             format!(" 其他用户仍能向这个终端写入（mesg n 失败：{error}）")
         }
         _ => String::new(),
+    }
+}
+
+fn session_code_zh(code: &str) -> &'static str {
+    match code {
+        "chain_break" => "有记录的 prev 不是前一条的哈希",
+        "seq_gap" => "记录缺失、重复或乱序",
+        "invalid_record" => "有一行接在链上却不是会话记录",
+        "unreadable_line" => "有一行不是 JSON，且后面还有记录",
+        "fold_error" => "这些记录拼不成一个会话",
+        "missing_log" => "有检查点却没有日志",
+        "set_aside" => "之前已作为损坏放到一边（保留为 events.corrupt.jsonl）",
+        "unreadable" => "日志读不了",
+        "signature_invalid" => "有信封或授权不带本内核的签名",
+        _ => "这个 CLI 不认识的问题",
     }
 }

@@ -279,8 +279,126 @@ pub(super) fn status(
 }
 
 /// `rescue audit-verify` (F06 §3.5): the whole chain, read only; it is
-/// safe while andromedad writes, so online mode uses it too.
-pub(super) fn audit_verify(output: Output, paths: &Paths) -> Result<(), CliError> {
+/// safe while andromedad writes, so online mode uses it too. With
+/// `sessions`, every session log as well (T03 §4.3.5, release item 21):
+/// read only too, against the kernel's own verifying key.
+pub(super) fn audit_verify(output: Output, paths: &Paths, sessions: bool) -> Result<(), CliError> {
+    if !sessions {
+        return audit_chain(output, paths);
+    }
+    let chain = verify_all(&paths.audit_dir());
+    let ring = andromeda_runtime::sessions::kernel_keyring(paths).map_err(|error| {
+        failed(
+            output,
+            exit::RUNTIME,
+            RescueMsg::SessionsKeyUnreadable {
+                error: sanitize_line(&error.to_string()),
+            },
+        )
+    })?;
+    let report =
+        andromeda_runtime::sessions::verify_session_logs(paths, &ring).map_err(|error| {
+            failed(
+                output,
+                exit::RUNTIME,
+                RescueMsg::SessionsUnreadable {
+                    error: sanitize_line(&error.to_string()),
+                },
+            )
+        })?;
+    if output.json {
+        let mut data = match &chain {
+            Ok(chain) => json!({
+                "intact": true, "first_seq": chain.first_seq, "last_seq": chain.last_seq,
+                "last_hash": chain.last_hash, "segments": chain.segments, "bridges": chain.bridges,
+            }),
+            Err(error) => json!({"intact": false, "error": sanitize_line(&error.to_string())}),
+        };
+        data["sessions"] = json!(report);
+        Output::data(&data)?;
+    } else {
+        if let Ok(chain) = &chain {
+            output.line(&Msg::Rescue(RescueMsg::AuditIntact {
+                first: chain.first_seq,
+                last: chain.last_seq,
+                segments: chain.segments,
+                bridges: chain.bridges,
+            }))?;
+        }
+        for line in session_lines(&report) {
+            output.line(&Msg::Rescue(line))?;
+        }
+    }
+    if let Err(error) = chain {
+        return Err(failed(
+            output,
+            exit::CHECK_FAILED,
+            RescueMsg::AuditBroken {
+                error: sanitize_line(&error.to_string()),
+            },
+        ));
+    }
+    if !report.intact {
+        return Err(failed(
+            output,
+            exit::CHECK_FAILED,
+            RescueMsg::SessionsNotIntact {
+                broken: report.broken.len(),
+                sessions: report.sessions,
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// What `--sessions` says, in order: the count, each broken session with
+/// its code, then what is informational (a torn tail, a missing or
+/// mismatched call-index file), never a finding.
+pub(super) fn session_lines(
+    report: &andromeda_runtime::sessions::SessionsVerifyReport,
+) -> Vec<RescueMsg> {
+    let mut lines = vec![RescueMsg::SessionsChecked {
+        sessions: report.sessions,
+        records: report.records,
+        broken: report.broken.len(),
+    }];
+    for broken in &report.broken {
+        lines.push(RescueMsg::SessionBroken {
+            session: broken.session.to_string(),
+            code: code_of(&broken.code),
+        });
+    }
+    if !report.torn_tails.is_empty() {
+        lines.push(RescueMsg::SessionsTorn {
+            sessions: report.torn_tails.iter().map(ToString::to_string).collect(),
+        });
+    }
+    if report.sidecars_missing > 0 {
+        lines.push(RescueMsg::SidecarsMissing {
+            count: report.sidecars_missing,
+        });
+    }
+    for mismatch in &report.index_mismatches {
+        lines.push(RescueMsg::IndexMismatch {
+            session: mismatch.session.to_string(),
+            block: mismatch.sidecar.block,
+            expected: mismatch.sidecar.expected,
+            found: mismatch.sidecar.found,
+        });
+    }
+    lines
+}
+
+/// A stable code as `--json` writes it (`chain_break`, …).
+fn code_of(code: &impl serde::Serialize) -> String {
+    serde_json::to_value(code)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// The chain alone (`rescue audit-verify` without `--sessions`).
+fn audit_chain(output: Output, paths: &Paths) -> Result<(), CliError> {
     match verify_all(&paths.audit_dir()) {
         Ok(report) => {
             if output.json {
@@ -509,4 +627,69 @@ pub(super) fn audited_with(
         ));
     }
     unaudited(output, lock.paths(), &data, &error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--sessions` says the count, each broken log with its code, then the
+    /// informational lines (torn tails, missing or mismatched call-index
+    /// files), which never make it fail.
+    #[test]
+    fn session_lines_name_every_finding() {
+        use andromeda_runtime::sessions::callindex::SidecarMismatch;
+        use andromeda_runtime::sessions::{
+            BrokenLogCode, BrokenSession, IndexCode, IndexMismatch, SessionsVerifyReport,
+        };
+        let id = |n: u32| -> andromeda_core::SessionId {
+            format!("7979a783-3202-4c37-81e0-5504bb5f{n:04x}")
+                .parse()
+                .unwrap()
+        };
+        let report = SessionsVerifyReport {
+            sessions: 5,
+            records: 812,
+            intact: false,
+            broken: vec![BrokenSession {
+                session: id(1),
+                code: BrokenLogCode::SignatureInvalid,
+            }],
+            torn_tails: vec![id(2)],
+            sidecars_missing: 3,
+            index_mismatches: vec![IndexMismatch {
+                session: id(3),
+                code: IndexCode::IndexMismatch,
+                sidecar: SidecarMismatch {
+                    block: 2,
+                    expected: 4096,
+                    found: None,
+                },
+            }],
+        };
+        assert_eq!(
+            session_lines(&report),
+            vec![
+                RescueMsg::SessionsChecked {
+                    sessions: 5,
+                    records: 812,
+                    broken: 1
+                },
+                RescueMsg::SessionBroken {
+                    session: id(1).to_string(),
+                    code: "signature_invalid".to_owned()
+                },
+                RescueMsg::SessionsTorn {
+                    sessions: vec![id(2).to_string()]
+                },
+                RescueMsg::SidecarsMissing { count: 3 },
+                RescueMsg::IndexMismatch {
+                    session: id(3).to_string(),
+                    block: 2,
+                    expected: 4096,
+                    found: None
+                },
+            ]
+        );
+    }
 }

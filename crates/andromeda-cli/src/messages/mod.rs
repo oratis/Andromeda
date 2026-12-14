@@ -618,6 +618,45 @@ pub(crate) enum RescueMsg {
     AuditBroken {
         error: String,
     },
+    /// `audit-verify --sessions`: how many session logs and records were
+    /// verified, and how many logs are broken.
+    SessionsChecked {
+        sessions: u64,
+        records: u64,
+        broken: usize,
+    },
+    /// One broken session log, by its stable code (T03 §4.3.5).
+    SessionBroken {
+        session: String,
+        code: String,
+    },
+    /// Logs ending with an incomplete record: a write in progress or a
+    /// torn tail startup recovery cuts (informational).
+    SessionsTorn {
+        sessions: Vec<String>,
+    },
+    /// Call-index files missing (rebuilt on the next read; informational).
+    SidecarsMissing {
+        count: u64,
+    },
+    /// A call-index file that does not match its log (informational).
+    IndexMismatch {
+        session: String,
+        block: u64,
+        expected: u64,
+        found: Option<u64>,
+    },
+    SessionsKeyUnreadable {
+        error: String,
+    },
+    SessionsUnreadable {
+        error: String,
+    },
+    /// The error `--sessions` ends with when a log is broken.
+    SessionsNotIntact {
+        broken: usize,
+        sessions: u64,
+    },
     NothingToClear {
         target: RescueTarget,
     },
@@ -4797,6 +4836,14 @@ mod tests {
             RescueMsg::AuditUnreadable { .. } => "AuditUnreadable",
             RescueMsg::AuditIntact { .. } => "AuditIntact",
             RescueMsg::AuditBroken { .. } => "AuditBroken",
+            RescueMsg::SessionsChecked { .. } => "SessionsChecked",
+            RescueMsg::SessionBroken { .. } => "SessionBroken",
+            RescueMsg::SessionsTorn { .. } => "SessionsTorn",
+            RescueMsg::SidecarsMissing { .. } => "SidecarsMissing",
+            RescueMsg::IndexMismatch { .. } => "IndexMismatch",
+            RescueMsg::SessionsKeyUnreadable { .. } => "SessionsKeyUnreadable",
+            RescueMsg::SessionsUnreadable { .. } => "SessionsUnreadable",
+            RescueMsg::SessionsNotIntact { .. } => "SessionsNotIntact",
             RescueMsg::NothingToClear { .. } => "NothingToClear",
             RescueMsg::Cleared { .. } => "Cleared",
             RescueMsg::FileFailed { .. } => "FileFailed",
@@ -4870,6 +4917,7 @@ mod tests {
         "Generations",
         "Header",
         "Hung",
+        "IndexMismatch",
         "KernelDir",
         "LisaCleared",
         "LisaLeft",
@@ -4900,6 +4948,7 @@ mod tests {
         "ResetEmpties",
         "ResetHarnessDone",
         "ResetHarnessPrompt",
+        "ResetImportPending",
         "ResetKeepIgnored",
         "ResetKeeps",
         "ResetLeft",
@@ -4913,7 +4962,6 @@ mod tests {
         "RestoreNeedsYes",
         "RestoreNext",
         "RestoreOnline",
-        "ResetImportPending",
         "RestorePrompt",
         "Restored",
         "RollbackAlready",
@@ -4941,6 +4989,13 @@ mod tests {
         "SafeModeNoService",
         "SafeModeStays",
         "SafeModeUnknown",
+        "SessionBroken",
+        "SessionsChecked",
+        "SessionsKeyUnreadable",
+        "SessionsNotIntact",
+        "SessionsTorn",
+        "SessionsUnreadable",
+        "SidecarsMissing",
         "StartupFailure",
         "Stopped",
         "StoreLeaves",
@@ -5268,6 +5323,50 @@ mod tests {
             },
             RescueMsg::AuditBroken {
                 error: text("hash mismatch at seq 812"),
+            },
+            RescueMsg::SessionsChecked {
+                sessions: 14,
+                records: 9_412,
+                broken: 0,
+            },
+            RescueMsg::SessionsChecked {
+                sessions: 14,
+                records: 9_412,
+                broken: 2,
+            },
+            RescueMsg::SessionBroken {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0001"),
+                code: text("chain_break"),
+            },
+            RescueMsg::SessionBroken {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0002"),
+                code: text("signature_invalid"),
+            },
+            RescueMsg::SessionsTorn {
+                sessions: vec![text("7979a783-3202-4c37-81e0-5504bb5f0003")],
+            },
+            RescueMsg::SidecarsMissing { count: 3 },
+            RescueMsg::IndexMismatch {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0004"),
+                block: 2,
+                expected: 4_096,
+                found: Some(4_090),
+            },
+            RescueMsg::IndexMismatch {
+                session: text("7979a783-3202-4c37-81e0-5504bb5f0004"),
+                block: 3,
+                expected: 120,
+                found: None,
+            },
+            RescueMsg::SessionsKeyUnreadable {
+                error: text("not a regular file"),
+            },
+            RescueMsg::SessionsUnreadable {
+                error: text("permission denied"),
+            },
+            RescueMsg::SessionsNotIntact {
+                broken: 2,
+                sessions: 14,
             },
             RescueMsg::NothingToClear {
                 target: RescueTarget::Stop,
