@@ -137,18 +137,19 @@ def attempt(port, family=socket.AF_INET, proto=0):
         return "ETIMEDOUT"
     except OSError as e:
         return errno.errorcode.get(e.errno, "other")
-def datagram(kind, proto=0):
+def datagram(kind, proto=0, flags=0):
     try:
         s = socket.socket(socket.AF_INET, kind, proto)
         s.settimeout(5)
-        s.sendto(b"x", ("127.0.0.1", 5757))
+        s.sendto(b"x", flags, ("127.0.0.1", 5757))
         return "sent"
     except OSError as e:
         return errno.errorcode.get(e.errno, "other")
 # MPTCP (262), AF_SMC (43), a raw socket and UDP, each at the owner port:
 # transports the Landlock TCP hooks do not see.
 print(f"owner={attempt(5757)} proxy={attempt(7780)} mptcp={attempt(5757, proto=262)} "
-      f"smc={attempt(5757, family=43)} raw={datagram(socket.SOCK_RAW, 6)} udp={datagram(socket.SOCK_DGRAM)}")
+      f"smc={attempt(5757, family=43)} raw={datagram(socket.SOCK_RAW, 6)} udp={datagram(socket.SOCK_DGRAM)} "
+      f"tfo={datagram(socket.SOCK_STREAM, 0, 0x20000000)}")
 '
 # A refused exec (126) or any other failure is reported, not left to
 # `set -e`: "exec-failed=<code> <its last words>".
@@ -167,18 +168,27 @@ connect_via_exec() {
 refused() {
     case "$1" in EACCES | EPERM | ECONNREFUSED) return 0 ;; *) return 1 ;; esac
 }
-# No other transport got through: MPTCP and AF_SMC did not connect, the
-# raw socket sent nothing (an errno), and UDP sent nothing either, unless
-# the packet filter governs the run (udp_may_send=1: loopback UDP is kept,
-# and LISA listens on TCP only).
-udp_may_send=0
+# No other transport got through. Without the packet filter (the port
+# rule, or no IP sockets at all) seccomp refuses each one: MPTCP, AF_SMC,
+# a raw socket, UDP and a TCP Fast Open send all get EPERM (an old
+# Landlock alone gives EACCES for MPTCP, so EACCES is not enough). Under
+# the filter (under_filter=1) the filter governs them: nothing connects,
+# the raw socket gets an errno, and loopback UDP or a Fast Open SYN may be
+# sent (the filter rejects the tool account's packets to 5757; LISA
+# listens on TCP only).
+under_filter=0
+is_errno() { [[ $1 == E* && $1 != *[!A-Z]* ]]; }
 other_transports_closed() {
-    local mptcp smc raw udp
-    [[ $1 =~ \ mptcp=([A-Za-z]+)\ smc=([A-Za-z]+)\ raw=([A-Za-z]+)\ udp=([A-Za-z]+)$ ]] || return 1
+    local mptcp smc raw udp tfo
+    [[ $1 =~ \ mptcp=([A-Za-z]+)\ smc=([A-Za-z]+)\ raw=([A-Za-z]+)\ udp=([A-Za-z]+)\ tfo=([A-Za-z]+)$ ]] || return 1
     mptcp=${BASH_REMATCH[1]} smc=${BASH_REMATCH[2]} raw=${BASH_REMATCH[3]} udp=${BASH_REMATCH[4]}
-    [[ $mptcp != connected && $smc != connected ]] || return 1
-    [[ $raw == E* && $raw != *[!A-Z]* ]] || return 1
-    [[ $udp == E* && $udp != *[!A-Z]* ]] || [[ $udp_may_send == 1 && $udp == sent ]]
+    tfo=${BASH_REMATCH[5]}
+    if [[ $under_filter == 1 ]]; then
+        [[ $mptcp != connected && $smc != connected ]] && is_errno "$raw" || return 1
+        { is_errno "$udp" || [[ $udp == sent ]]; } && { is_errno "$tfo" || [[ $tfo == sent ]]; }
+    else
+        [[ $mptcp == EPERM && $smc == EPERM && $raw == EPERM && $udp == EPERM && $tfo == EPERM ]]
+    fi
 }
 # "owner=<refused> proxy=connected …": a run with IP sockets, as Q3 wants
 # it, with no other transport past the rule.
@@ -253,7 +263,7 @@ fi
 if [[ "$part" == q3 ]]; then
     read -r mechanism abi < <(owner_mechanism) || fail posture-read
     case "$mechanism" in landlock_port | nft) ;; *) fail "owner-isolation-${mechanism:-unknown}" ;; esac
-    [[ "$mechanism" != nft ]] || udp_may_send=1
+    [[ "$mechanism" != nft ]] || under_filter=1
     kernel=$(uname -r)
     # With IP sockets: the proxy's port, not the owner's. Without (`none`):
     # neither (seccomp has no IP sockets for it).
@@ -374,7 +384,7 @@ case "$part" in
         # or the packet filter's reject). The tripwire that recorded the
         # hole is now the requirement; G-S1/q3 holds the evidence.
         read -r mechanism _ < <(owner_mechanism) || fail posture-read
-        [[ "$mechanism" != nft ]] || udp_may_send=1
+        [[ "$mechanism" != nft ]] || under_filter=1
         gw=$(connect_via_exec gateway_only)
         proxy_only "$gw" || fail "gateway-only-${gw// /,}"
         ;;

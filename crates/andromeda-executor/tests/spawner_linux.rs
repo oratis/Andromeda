@@ -3761,9 +3761,12 @@ fn adversarial_cases_hold_in_this_environment() {
         refused("A5");
         refused("A13:direct");
         is("A13:udp53", "EPERM");
-        // Nor another transport past the rule: MPTCP and AF_SMC.
-        refused("A13:mptcp");
-        refused("A13:smc");
+        // Nor another transport past the rule: MPTCP and AF_SMC (seccomp's
+        // EPERM: an old Landlock alone gives EACCES for MPTCP), nor a TCP
+        // Fast Open send.
+        is("A13:mptcp", "EPERM");
+        is("A13:smc", "EPERM");
+        is("A13:tfo", "EPERM");
     } else {
         // T07 reports this as cooperative egress, and owner_isolation none.
         eprintln!(

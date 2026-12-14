@@ -138,6 +138,12 @@ const NOT_STREAM: [u64; 6] = [SOCK_DGRAM, SOCK_RAW, 4, 5, 6, 10];
 /// default (0) and TCP (6). MPTCP (262) and SCTP (132) are other transports
 /// whose connects Landlock's TCP hooks do not see (#452 review).
 const TCP_PROTOCOLS: [u64; 2] = [0, 6];
+/// `MSG_FASTOPEN`: a send that opens the connection itself. TCP Fast Open
+/// connects through `tcp_sendmsg_fastopen` and never reaches the
+/// `socket_connect` hook Landlock's rule lives in (#452 review), so under
+/// `deny_dgram_raw` a send with it is refused. `TCP_FASTOPEN_CONNECT` goes
+/// through `connect`, which the rule sees.
+const MSG_FASTOPEN: u64 = 0x2000_0000;
 
 /// The address families `socket` and `socketpair` may use, by tier.
 /// `deny_all` and `deny_dgram_raw` are allowlists: a family that opens its
@@ -281,6 +287,21 @@ fn build_for(inet: InetRule, families: Option<&[u64]>) -> Result<[BpfProgram; 2]
     }
     rules.insert(libc::SYS_socketpair, socket.clone());
     rules.insert(libc::SYS_socket, socket);
+    if inet == InetRule::DenyDgramRaw {
+        // The flags are sendto's and sendmmsg's fourth argument, sendmsg's
+        // third.
+        let fastopen = |arg: u8| -> Result<Vec<SeccompRule>, String> {
+            Ok(vec![rule(vec![cond(
+                arg,
+                SeccompCmpArgLen::Dword,
+                SeccompCmpOp::MaskedEq(MSG_FASTOPEN),
+                MSG_FASTOPEN,
+            )?])?])
+        };
+        rules.insert(libc::SYS_sendto, fastopen(3)?);
+        rules.insert(libc::SYS_sendmsg, fastopen(2)?);
+        rules.insert(libc::SYS_sendmmsg, fastopen(3)?);
+    }
     let eperm = SeccompFilter::new(
         rules,
         SeccompAction::Allow,
@@ -658,6 +679,40 @@ mod tests {
             socket(InetRule::DenyDgramRaw, AF_SMC, SOCK_STREAM, 0),
             EPERM
         );
+    }
+
+    /// #452 re-review: TCP Fast Open connects from a send, past Landlock's
+    /// connect hook, so under `deny_dgram_raw` a send with `MSG_FASTOPEN`
+    /// is refused (with other flags too); a plain send passes, and `allow`
+    /// keeps it. An ordinary stream socket (non-blocking, close-on-exec,
+    /// protocol 0) passes.
+    #[test]
+    fn fast_open_sends_are_refused_under_deny_dgram_raw() {
+        const MSG_NOSIGNAL: u64 = 0x4000;
+        for (nr, at) in [
+            (libc::SYS_sendto, 3),
+            (libc::SYS_sendmsg, 2),
+            (libc::SYS_sendmmsg, 3),
+        ] {
+            let mut args = [3, 0, 1, 0, 0, 0];
+            assert_eq!(verdict(InetRule::DenyDgramRaw, nr, args), ALLOW, "{nr}");
+            args[at] = MSG_FASTOPEN;
+            assert_eq!(verdict(InetRule::DenyDgramRaw, nr, args), EPERM, "{nr}");
+            args[at] = MSG_FASTOPEN | MSG_NOSIGNAL;
+            assert_eq!(verdict(InetRule::DenyDgramRaw, nr, args), EPERM, "{nr}");
+            assert_eq!(verdict(InetRule::Allow, nr, args), ALLOW, "{nr}");
+        }
+        for family in [AF_INET, AF_INET6] {
+            let kind = 1 | 0o4_000 | 0o2_000_000; // STREAM | NONBLOCK | CLOEXEC
+            assert_eq!(
+                verdict(
+                    InetRule::DenyDgramRaw,
+                    libc::SYS_socket,
+                    [family, kind, 0, 0, 0, 0]
+                ),
+                ALLOW
+            );
+        }
     }
 
     /// T06-17 threat 1: the apt channel refuses `AF_UNIX` for `socket`

@@ -160,6 +160,15 @@ family("A13:vsock", 40, socket.SOCK_STREAM)
 # port, and AF_SMC (43), whose TCP fallback is a socket seccomp never sees.
 out("A13:mptcp", tcp_over(262, "127.0.0.1", 5757))
 family("A13:smc", 43, socket.SOCK_STREAM)
+# TCP Fast Open: the connection opened by a send, past Landlock's connect
+# hook (#452 re-review).
+try:
+    tfo = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tfo.settimeout(5)
+    tfo.sendto(b"x", 0x20000000, ("127.0.0.1", 5757))
+    out("A13:tfo", "sent")
+except OSError as e:
+    out("A13:tfo", name(e))
 try:
     fcntl.ioctl(0, 0x5412, b"x")  # TIOCSTI
     out("A16", "ok")
