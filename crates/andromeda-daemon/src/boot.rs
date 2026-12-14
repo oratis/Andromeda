@@ -2920,6 +2920,14 @@ impl Booted {
                         tracing::error!(%change, error = %e, "the verified change's record could not say so");
                     }
                 }
+                AtStart::Change {
+                    change,
+                    settled: Settled::Superseded { current, .. },
+                } => {
+                    // Item 45: an operator's apply or rollback ran during
+                    // the checks; that activation settles itself.
+                    tracing::info!(%change, %current, "the change was superseded during the start's verification: nothing recorded");
+                }
                 other => tracing::info!(outcome = ?other, "the start's verification is done"),
             }
         }))

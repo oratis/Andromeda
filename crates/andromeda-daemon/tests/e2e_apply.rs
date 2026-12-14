@@ -449,7 +449,12 @@ async fn settled(k: &Kernel, change: &Value, answer: &Value, made: u64, checks: 
             .exists(),
         "the activation journal is acknowledged"
     );
-    // Health reads the generation's record again once its TTL is over.
+    health_shows_verified(k, made).await;
+}
+
+/// `GET /v2/health` names `made` current and verified (it reads the
+/// generation's record again once its TTL is over).
+async fn health_shows_verified(k: &Kernel, made: u64) {
     let deadline = std::time::Instant::now() + GENERATION_TTL * 5;
     loop {
         let (status, health) = call(&k.router, k.operator(), "GET", "/v2/health", "").await;
@@ -463,6 +468,19 @@ async fn settled(k: &Kernel, change: &Value, answer: &Value, made: u64, checks: 
             "health never showed {made} verified: {generation}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// No activation journal is pending under `changes/`: every activation,
+/// rollbacks included, was acknowledged.
+fn no_journal_pending(k: &Kernel) {
+    let changes = k.booted.paths.changes_dir();
+    for entry in std::fs::read_dir(&changes).unwrap() {
+        let journal = entry
+            .unwrap()
+            .path()
+            .join(andromeda_harness::apply::JOURNAL);
+        assert!(!journal.exists(), "{} is pending", journal.display());
     }
 }
 
@@ -764,8 +782,9 @@ async fn while_an_activation_is_verified_the_lock_is_free_and_nothing_else_activ
 /// Item 45's re-check: should the store move while the lock is free (here
 /// `current` set back under the store's own lock, which the activation's
 /// journal otherwise keeps every activation from doing), the verification
-/// records nothing on a generation no longer current. The change says why
-/// (`verify.superseded`), and the journal stays for the next start.
+/// records nothing on a generation no longer current: superseded
+/// (`generation_conflict`, naming `verify.superseded`), not rolled back,
+/// and the journal stays for the next start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_that_moved_during_verification_gets_no_result() {
     let Some(f) = Fixture::new() else { return };
@@ -804,16 +823,15 @@ async fn a_store_that_moved_during_verification_gets_no_result() {
             .unwrap();
     }
     held.release.notify_one();
-    // Applied but not verified (`verification_unrecovered`, T08-7): the
-    // change's result says the store moved.
+    // Superseded (#467 review): another activation made `current` current
+    // while it was verified, so nothing is rolled back and nothing is
+    // recorded; the change says so (`generation_conflict`), naming the
+    // re-check's finding.
     let (status, answer) = applying.await.unwrap();
-    assert_eq!(status, 200, "{answer}");
-    let result = &answer["change"]["result"];
-    assert_eq!(result["code"], "verification_unrecovered", "{answer}");
-    assert_eq!(result["verified"], false, "{answer}");
-    let message = result["message"].as_str().unwrap();
-    assert!(message.contains("verify.superseded"), "{message}");
-    assert!(message.contains("current moved from"), "{message}");
+    assert_ne!(status, 200, "{answer}");
+    let text = answer.to_string();
+    assert!(text.contains("generation_conflict"), "{answer}");
+    assert!(text.contains("verify.superseded"), "{answer}");
     assert!(
         store.meta(made).unwrap().verify.is_none(),
         "nothing recorded"
@@ -1317,6 +1335,16 @@ async fn a_tool_change_whose_selftest_fails_rolls_back() {
         before + 2,
         "the rollback is a generation of its own"
     );
+    // The rollback was verified in turn (#459 review): its result recorded
+    // and passed, its journal acknowledged, and health says so.
+    let verify = store
+        .meta(current)
+        .unwrap()
+        .verify
+        .expect("the rollback's verification is recorded");
+    assert!(verify.ok, "{verify:?}");
+    no_journal_pending(&k);
+    health_shows_verified(&k, current.get()).await;
     assert!(
         !k.booted
             .paths
