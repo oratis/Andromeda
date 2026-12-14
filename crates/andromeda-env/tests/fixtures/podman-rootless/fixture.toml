@@ -28,6 +28,8 @@ kind = "disposable"
 principal_separation = "full"
 egress_control = "cooperative"
 sandbox_backend = "linux-landlock"
-degraded = ["cgroup_not_delegated", "egress_not_enforced", "lisa_web_loopback_trusted"]
+# Landlock ABI ≥ 4 without the packet filter: LISA's owner port is closed to
+# executor-started tools by the connect rule (Q3, `owner_isolation = landlock_port`).
+degraded = ["cgroup_not_delegated", "egress_not_enforced"]
 cpu_limit_millis = 2000
 memory_limit_bytes = 6442450944

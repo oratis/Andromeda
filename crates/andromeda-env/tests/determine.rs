@@ -1408,33 +1408,63 @@ fn a_withdrawn_package_channel_is_a_reason_with_its_cause() {
     assert_eq!(facts.withdrawn, Some(PackageChannelWithdrawn::Integrity));
 }
 
-/// T11 §4.11, F02: cooperative or no egress control leaves LISA's
-/// loopback-trusting web server reachable from tools; enforced egress does
-/// not.
+/// T11 §4.11, F02, Q3 (the user's decision 2026-12-13, release item 36):
+/// LISA's loopback-trusting web server is kept from executor-started tools
+/// by the packet filter (`nft`) or, without it, by Landlock's connect rule
+/// (`landlock_port`, ABI ≥ 4); with neither (an older kernel and no
+/// `NET_ADMIN`) it is reachable, and the posture says so.
 #[test]
-fn unenforced_egress_reports_the_loopback_trusting_lisa() {
-    let enforced = determine(&capable(), &PostureConfig::default(), now());
-    assert!(
-        !enforced
+fn the_owner_port_is_isolated_by_the_filter_or_landlock_or_reported() {
+    use andromeda_env::OwnerIsolation;
+    let codes = |report: &EnvReport| {
+        let decision = determine(report, &PostureConfig::default(), now());
+        let codes: Vec<String> = decision
             .posture
             .degraded
             .iter()
-            .any(|r| r.code == "lisa_web_loopback_trusted")
+            .map(|r| r.code.clone())
+            .collect();
+        (decision.explain.owner_isolation, codes)
+    };
+    let with_abi = |report: &mut EnvReport, abi: Option<u8>| {
+        let sandbox = report.sandbox.as_mut().unwrap();
+        sandbox
+            .features
+            .retain(|f| !matches!(f, SandboxFeature::Landlock { .. }));
+        if let Some(abi) = abi {
+            sandbox.features.insert(SandboxFeature::Landlock { abi });
+        }
+    };
+    let (owner, found) = codes(&capable());
+    assert_eq!(owner, OwnerIsolation::Nft);
+    assert!(
+        !found.contains(&"lisa_web_loopback_trusted".to_owned()),
+        "{found:?}"
     );
     let mut cooperative = capable();
-    if let Some(sandbox) = cooperative.sandbox.as_mut() {
-        sandbox.egress_filter = false;
-    }
+    cooperative.sandbox.as_mut().unwrap().egress_filter = false;
     cooperative.egress_proxy_running = true;
-    let decision = determine(&cooperative, &PostureConfig::default(), now());
-    let codes: Vec<&str> = decision
-        .posture
-        .degraded
-        .iter()
-        .map(|r| r.code.as_str())
-        .collect();
-    assert!(codes.contains(&"egress_not_enforced"), "{codes:?}");
-    assert!(codes.contains(&"lisa_web_loopback_trusted"), "{codes:?}");
+    with_abi(&mut cooperative, Some(4));
+    let (owner, found) = codes(&cooperative);
+    assert_eq!(owner, OwnerIsolation::LandlockPort);
+    assert!(
+        found.contains(&"egress_not_enforced".to_owned()),
+        "{found:?}"
+    );
+    assert!(
+        !found.contains(&"lisa_web_loopback_trusted".to_owned()),
+        "{found:?}"
+    );
+    for abi in [Some(3), None] {
+        let mut older = cooperative.clone();
+        with_abi(&mut older, abi);
+        let (owner, found) = codes(&older);
+        assert_eq!(owner, OwnerIsolation::None, "{abi:?}");
+        assert!(
+            found.contains(&"lisa_web_loopback_trusted".to_owned()),
+            "{abi:?}: {found:?}"
+        );
+    }
 }
 
 /// The constant follows the pinned LISA: v0.34.0 trusts the loopback (F15),
