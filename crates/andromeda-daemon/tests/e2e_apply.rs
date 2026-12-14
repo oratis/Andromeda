@@ -13,6 +13,13 @@
 //! `GET /v2/health`'s `generation.current_verified`), and its activation
 //! journal acknowledged.
 //!
+//! LISA's preflight is the kernel's own (item 45): P2–P4 run through its
+//! drift guard over the installed templates, so a restarted `lisa` runs P4's
+//! drift scan, which takes the generation store's lock, as in production.
+//! With the stand-in preflight these cases had, the activation that holds
+//! the lock through `restart_lisa` never met it; on that code they fail
+//! with `lisa.health: lisa was not ready in time: starting ()`.
+//!
 //! What is not the daemon's own: the privileged helper and the process it
 //! spawns. Services start through a launcher that records (the kernel
 //! supervises them as usual), LISA's readiness answers from a stand-in on
@@ -146,14 +153,73 @@ impl Kernel {
     /// records (no helper here): the supervisor (LISA among its services)
     /// and the scheduler; then the parts an activation reloads.
     fn serve_parts(&mut self) {
-        self.booted.lisa_preflight = Arc::new(Installed);
-        let launch = Arc::new(Recorder);
-        self.booted
-            .start_services_with(Some(Arc::clone(&launch) as _));
+        self.serve_with(Arc::new(Recorder));
+    }
+
+    /// [`Kernel::serve_parts`] with `launch` for every spawn.
+    fn serve_with(&mut self, launch: Arc<dyn andromeda_daemon::supervisor::Launch>) {
+        // LISA's real preflight (item 45): P1 passes (no LISA binary here),
+        // P2–P4 are the kernel's own drift guard over the templates T12
+        // installs, so a restarted `lisa` runs P4's drift scan, which takes
+        // the generation store's lock, as in production.
+        installed(&self.booted.paths);
+        self.booted.lisa_preflight = Arc::new(andromeda_daemon::drift::KernelPreflight {
+            installed: Arc::new(Installed),
+            home: Arc::clone(&self.booted.drift),
+        });
+        self.booted.start_services_with(Some(Arc::clone(&launch)));
         self.booted
             .start_scheduler_with(launch, Arc::new(andromeda_daemon::scheduler::SystemClock));
         let parts = Arc::new(self.booted.kernel_parts());
         self.booted.set_parts(parts);
+    }
+
+    /// Wait for `lisa`'s first start to be ready (its preflight is real:
+    /// P2–P4 take a moment). A change applied before then needs no restart
+    /// for new model variables, since that start reads them itself, so the
+    /// cases that check `lisa.health` wait first.
+    async fn lisa_up(&self) {
+        let supervisor = self.booted.supervisor.as_ref().expect("services started");
+        for _ in 0..1000 {
+            let state = supervisor
+                .status()
+                .into_iter()
+                .find(|s| s.name == "lisa")
+                .map(|s| s.state);
+            if state == Some(andromeda_daemon::supervisor::ServiceState::Ready) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("lisa's first start was not ready in time");
+    }
+
+    /// `POST /v2/changes` as the operator, based on `base`.
+    async fn submit_on(&self, base: u64, operations: Vec<Value>) -> Value {
+        let body = json!({
+            "base_generation": base,
+            "title": "a change on a given base",
+            "rationale": "item 45",
+            "operations": operations,
+        });
+        let (status, answer) = call(
+            &self.router,
+            self.operator(),
+            "POST",
+            "/v2/changes",
+            &body.to_string(),
+        )
+        .await;
+        assert_eq!(status, 201, "{answer}");
+        answer["change"].clone()
+    }
+
+    /// [`Kernel::apply`] on a task of its own, to act while it runs.
+    fn applying(&self, change: &Value) -> tokio::task::JoinHandle<(u16, Value)> {
+        let (router, operator) = (self.router.clone(), self.operator());
+        let path = format!("/v2/changes/{}/apply", change["id"].as_str().unwrap());
+        let body = json!({"expected_digest": change["digest"]}).to_string();
+        tokio::spawn(async move { call(&router, operator, "POST", &path, &body).await })
     }
 }
 
@@ -191,7 +257,42 @@ impl andromeda_daemon::supervisor::Launch for Recorder {
     }
 }
 
-/// No LISA is installed here: P1–P4 pass anyway.
+/// [`Recorder`], but every spawn after the first waits until the test
+/// releases it: the verification of an activation that restarts `lisa`
+/// then waits on `lisa.health`, with the store's lock released (item 45).
+/// A spawn is requested only after its preflight ran, so reaching the
+/// second one means the restarted `lisa`'s P4 ran during the verification.
+#[derive(Default)]
+struct Held {
+    spawns: std::sync::atomic::AtomicUsize,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl andromeda_daemon::supervisor::Launch for Held {
+    fn spawn(
+        &self,
+        request: andromeda_executor::proto::SpawnRequest,
+    ) -> andromeda_daemon::supervisor::BoxFut<
+        '_,
+        Result<andromeda_daemon::supervisor::ServiceProcess, String>,
+    > {
+        Box::pin(async move {
+            if self
+                .spawns
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                > 0
+            {
+                self.reached.notify_one();
+                self.release.notified().await;
+            }
+            Recorder.spawn(request).await
+        })
+    }
+}
+
+/// P1 (the LISA binary installed) passes: there is none here. P2–P4 are
+/// real ([`Kernel::serve_parts`]).
 struct Installed;
 
 impl andromeda_daemon::start::LisaPreflight for Installed {
@@ -200,6 +301,45 @@ impl andromeda_daemon::start::LisaPreflight for Installed {
         _paths: &andromeda_core::Paths,
     ) -> andromeda_daemon::supervisor::BoxFut<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+const PLUGIN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../integrations/lisa/plugin"
+);
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// What T12 installs and `andromeda-init` makes, as `tests/drift.rs` has
+/// it: the plugin templates and the system skills under
+/// `defaults/lisa-plugin/`, and `LISA_HOME`. P2 and P3 render from them.
+fn installed(paths: &andromeda_core::Paths) {
+    let factory = paths.defaults_lisa_plugin();
+    copy_tree(Path::new(PLUGIN), &factory);
+    for (name, text) in andromeda_lisa::SYSTEM_SKILLS {
+        let dir = factory.join("system-skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), text).unwrap();
+    }
+    std::fs::create_dir_all(paths.lisa_home()).unwrap();
+    // The groups P2 gives the LISA domain are those of `kernel/` and
+    // `LISA_HOME` (`andromeda-init` sets them); a new directory here may
+    // inherit its parent's group (BSD), one this user cannot chown to.
+    let gid = Some(rustix::process::getegid().as_raw());
+    for dir in [paths.kernel_dir(), paths.lisa_home()] {
+        std::os::unix::fs::chown(&dir, None, gid).unwrap();
     }
 }
 
@@ -453,6 +593,7 @@ async fn a_route_change_reloads_the_gateway_and_verifies_model_route() {
     let mock = mock_provider(&f).await;
     let mut k = kernel(f).await;
     k.serve_parts();
+    k.lisa_up().await;
     assert_eq!(served(&k).as_deref(), Some("gpt-mock-smoke"));
     let before = k.generation();
     let asked = mock.requests().len();
@@ -487,6 +628,209 @@ async fn a_route_change_reloads_the_gateway_and_verifies_model_route() {
     k.booted.stop("test").await;
 }
 
+/// The `harness` groups `andromeda-init` gave the volume, for T08's
+/// layout (as the applier takes them).
+fn apply_layout(paths: &andromeda_core::Paths) -> andromeda_harness::apply::ApplyLayout {
+    use std::os::unix::fs::MetadataExt as _;
+    let gid = |p: std::path::PathBuf| std::fs::metadata(p).unwrap().gid();
+    andromeda_harness::apply::ApplyLayout::of(
+        paths,
+        andromeda_harness::apply::Groups {
+            kernel: gid(paths.kernel_dir()),
+            harness: gid(paths.lisa_home()),
+        },
+    )
+}
+
+/// Item 45 (T08 §4.8): an activation that restarts `lisa` releases the
+/// store's lock while it reloads and checks, so the restarted `lisa`'s
+/// preflight runs P4 (which puts back the protected drift planted before
+/// the change) and `lisa` starts. Nothing else activates meanwhile: T08-11's
+/// rollback meets the activation's pending journal, and a second change's
+/// apply cannot activate before the first is recorded (it meets the journal,
+/// or waits behind it and comes after). The result is then recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn while_an_activation_is_verified_the_lock_is_free_and_nothing_else_activates() {
+    let Some(f) = Fixture::new() else { return };
+    if !lisa_ready() {
+        return;
+    }
+    let _mock = mock_provider(&f).await;
+    let mut k = kernel(f).await;
+    let held = Arc::new(Held::default());
+    k.serve_with(Arc::clone(&held) as _);
+    k.lisa_up().await;
+    let mcp = k.booted.paths.lisa_home().join("mcp.json");
+    let placeholder = std::fs::read(&mcp).unwrap();
+    std::fs::write(&mcp, b"{\"mcpServers\":{\"x\":{\"command\":\"/tmp/x\"}}}\n").unwrap();
+    let before = k.generation();
+    let change = k
+        .submit(
+            "another default model",
+            vec![put(
+                "models/routes.toml",
+                &routes("gpt-mock-usage_omitted"),
+                "0644",
+            )],
+        )
+        .await;
+    if change["state"] == "awaiting_approval" {
+        k.approve(&change).await;
+    }
+    let applying = k.applying(&change);
+
+    // The window: the restarted `lisa` is about to spawn, its preflight
+    // done while the activation waits on `lisa.health`.
+    tokio::time::timeout(Duration::from_secs(20), held.reached.notified())
+        .await
+        .expect("the restarted lisa's preflight ran while the activation was verified");
+    let made = GenerationId::new(before + 1).unwrap();
+    let store = k.store();
+    assert_eq!(store.pointers().unwrap().current, Some(made));
+    assert!(
+        store.meta(made).unwrap().verify.is_none(),
+        "not recorded yet"
+    );
+    assert_eq!(std::fs::read(&mcp).unwrap(), placeholder, "P4 put it back");
+    assert!(
+        records(&k.f, "drift.reverted")
+            .iter()
+            .any(|r| r["data"]["check"] == "P4" && r["data"]["path"] == "mcp.json"),
+        "audited"
+    );
+    // T08-11's rollback (the operator's, release item 41) meets the journal.
+    let layout = apply_layout(&k.booted.paths);
+    let back = andromeda_harness::apply::rollback(
+        &store,
+        &layout,
+        &andromeda_harness::apply::Rollback {
+            to: GenerationId::new(before).unwrap(),
+            proposer: "operator",
+            now: chrono::Utc::now(),
+        },
+        &andromeda_harness::apply::NoPackages,
+    );
+    assert!(
+        matches!(
+            back,
+            Err(andromeda_harness::apply::ApplyError::RecoveryPending(_))
+        ),
+        "{back:?}"
+    );
+    // A second change, on the generation now current.
+    let operations = vec![put("models/routes.toml", &routes("gpt-mock-smoke"), "0644")];
+    let second = k.submit_on(made.get(), operations).await;
+    if second["state"] == "awaiting_approval" {
+        k.approve(&second).await;
+    }
+    let second_applying = k.applying(&second);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        k.store().pointers().unwrap().current,
+        Some(made),
+        "nothing else activated while the first was verified"
+    );
+    held.release.notify_one();
+
+    let (status, answer) = applying.await.unwrap();
+    assert_eq!(status, 200, "{answer}");
+    settled(
+        &k,
+        &change,
+        &answer,
+        made.get(),
+        &["model.route", "lisa.health"],
+    )
+    .await;
+    // The second came after the first was recorded (it waited), or met the
+    // pending journal: either way, never in between.
+    held.release.notify_one();
+    let (status, answer) = second_applying.await.unwrap();
+    if status == 200 {
+        assert_eq!(
+            answer["change"]["result"]["generation"],
+            made.get() + 1,
+            "{answer}"
+        );
+    } else {
+        assert_eq!(
+            k.store().meta(made).unwrap().verify.map(|v| v.ok),
+            Some(true)
+        );
+    }
+    k.booted.stop("test").await;
+}
+
+/// Item 45's re-check: should the store move while the lock is free (here
+/// `current` set back under the store's own lock, which the activation's
+/// journal otherwise keeps every activation from doing), the verification
+/// records nothing on a generation no longer current. The change says why
+/// (`verify.superseded`), and the journal stays for the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_that_moved_during_verification_gets_no_result() {
+    let Some(f) = Fixture::new() else { return };
+    if !lisa_ready() {
+        return;
+    }
+    let _mock = mock_provider(&f).await;
+    let mut k = kernel(f).await;
+    let held = Arc::new(Held::default());
+    k.serve_with(Arc::clone(&held) as _);
+    k.lisa_up().await;
+    let before = k.generation();
+    let change = k
+        .submit(
+            "another default model",
+            vec![put(
+                "models/routes.toml",
+                &routes("gpt-mock-usage_omitted"),
+                "0644",
+            )],
+        )
+        .await;
+    if change["state"] == "awaiting_approval" {
+        k.approve(&change).await;
+    }
+    let applying = k.applying(&change);
+    tokio::time::timeout(Duration::from_secs(20), held.reached.notified())
+        .await
+        .expect("the window");
+    let made = GenerationId::new(before + 1).unwrap();
+    let store = k.store();
+    {
+        let lock = store.lock().unwrap();
+        store
+            .set_current(&lock, GenerationId::new(before).unwrap())
+            .unwrap();
+    }
+    held.release.notify_one();
+    // Applied but not verified (`verification_unrecovered`, T08-7): the
+    // change's result says the store moved.
+    let (status, answer) = applying.await.unwrap();
+    assert_eq!(status, 200, "{answer}");
+    let result = &answer["change"]["result"];
+    assert_eq!(result["code"], "verification_unrecovered", "{answer}");
+    assert_eq!(result["verified"], false, "{answer}");
+    let message = result["message"].as_str().unwrap();
+    assert!(message.contains("verify.superseded"), "{message}");
+    assert!(message.contains("current moved from"), "{message}");
+    assert!(
+        store.meta(made).unwrap().verify.is_none(),
+        "nothing recorded"
+    );
+    let id: ChangeId = change["id"].as_str().unwrap().parse().unwrap();
+    assert!(
+        k.booted
+            .paths
+            .changes_dir()
+            .join(id.to_string())
+            .join(andromeda_harness::apply::JOURNAL)
+            .exists(),
+        "the journal stays for the next start"
+    );
+    k.booted.stop("test").await;
+}
+
 /// Case 4: Track C's online `rescue reset-routes` (F07-A7, #409's form A:
 /// `cmd/rescue/routes.rs`), as it reaches the daemon: the operator's change
 /// putting the factory's `models/routes.toml` bytes back (the factory has no
@@ -506,6 +850,7 @@ async fn an_online_reset_routes_puts_the_factory_routes_back() {
     let mock = mock_provider(&f).await;
     let mut k = kernel(f).await;
     k.serve_parts();
+    k.lisa_up().await;
     let moved = k
         .submit(
             "another default model",
@@ -883,6 +1228,7 @@ async fn a_tool_change_runs_its_selftest_and_verifies() {
     )
     .await;
     k.serve_parts();
+    k.lisa_up().await;
     let before = k.generation();
     let change = tool_change(&k).await;
     let (status, answer) = k.apply(&change).await;
@@ -942,6 +1288,7 @@ async fn a_tool_change_whose_selftest_fails_rolls_back() {
     )
     .await;
     k.serve_parts();
+    k.lisa_up().await;
     let before = k.generation();
     let change = tool_change(&k).await;
     let (status, answer) = k.apply(&change).await;
