@@ -65,6 +65,11 @@ jobs:
       - run: cargo check --locked --manifest-path crates/andromeda-pax/fuzz/Cargo.toml --bins
         if: matrix.runner == 'ubuntu-24.04'
       - run: cargo test --workspace --locked
+      # G-F2/cli (T10-20): crates/andromeda-cli/tests/cli_equivalents.rs,
+      # which the line above runs too; named here as the gate's script, on
+      # the gate's platform.
+      - run: cargo test -p andromeda-cli --locked --test cli_equivalents
+        if: matrix.runner == 'ubuntu-24.04'
       - run: tests/ci/check-cli-deps.sh
         if: runner.os == 'Linux'
       - name: Run root-only executor tests
