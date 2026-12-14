@@ -1899,6 +1899,26 @@ pub(crate) enum DoctorMsg {
     Disk {
         free_bytes: u64,
     },
+    /// `drift.adoption` (release item 37, T04 §4.6): skill-text drift is not
+    /// held from adoption.
+    AdoptionNotHeld,
+    /// Held while the start verifies the generation in force, for less than
+    /// doctor's threshold (`verify_pending`).
+    AdoptionVerifying {
+        since: String,
+    },
+    /// `verify_pending` past the threshold (or since an unknown time): the
+    /// verification will not come on its own (T04 §4.6's stuck case).
+    AdoptionStuck {
+        since: Option<String>,
+    },
+    /// `current_unverified`: a generation whose verification failed is in
+    /// force.
+    AdoptionFailedInForce,
+    /// A hold code this CLI does not know (a newer andromedad).
+    AdoptionUnknown {
+        code: String,
+    },
     CliPath {
         path: String,
     },
@@ -4246,6 +4266,11 @@ mod tests {
             DoctorMsg::AuditWritable => "AuditWritable",
             DoctorMsg::AuditUnwritable => "AuditUnwritable",
             DoctorMsg::Disk { .. } => "Disk",
+            DoctorMsg::AdoptionNotHeld => "AdoptionNotHeld",
+            DoctorMsg::AdoptionVerifying { .. } => "AdoptionVerifying",
+            DoctorMsg::AdoptionStuck { .. } => "AdoptionStuck",
+            DoctorMsg::AdoptionFailedInForce => "AdoptionFailedInForce",
+            DoctorMsg::AdoptionUnknown { .. } => "AdoptionUnknown",
             DoctorMsg::CliPath { .. } => "CliPath",
             DoctorMsg::CliPathOther { .. } => "CliPathOther",
             DoctorMsg::CliPathMissing => "CliPathMissing",
@@ -4272,6 +4297,11 @@ mod tests {
     /// reported by name (and two branches adding names rarely touch
     /// the same line).
     const DOCTOR_NAMES: &[&str] = &[
+        "AdoptionFailedInForce",
+        "AdoptionNotHeld",
+        "AdoptionStuck",
+        "AdoptionUnknown",
+        "AdoptionVerifying",
         "ApiVersion",
         "ApiVersionMismatch",
         "Approvals",
@@ -4674,6 +4704,18 @@ mod tests {
             DoctorMsg::AuditUnwritable,
             DoctorMsg::Disk {
                 free_bytes: 44_236_001_280,
+            },
+            DoctorMsg::AdoptionNotHeld,
+            DoctorMsg::AdoptionVerifying {
+                since: "2026-12-14T09:30:00Z".into(),
+            },
+            DoctorMsg::AdoptionStuck {
+                since: Some("2026-12-14T09:30:00Z".into()),
+            },
+            DoctorMsg::AdoptionStuck { since: None },
+            DoctorMsg::AdoptionFailedInForce,
+            DoctorMsg::AdoptionUnknown {
+                code: "checks_pending".into(),
             },
             DoctorMsg::CliPath {
                 path: "/opt/andromeda/bin/andromeda".into(),

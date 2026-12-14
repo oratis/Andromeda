@@ -413,6 +413,7 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 ✔ stopped                       未处于紧急停止
 ✔ audit                         审计日志可写
 ✔ disk                          剩余 41.2 GiB
+✔ drift.adoption                技能正文的漂移没有被扣住，照常收编
 ✔ cli_path                      /usr/bin/andromeda（已安装的位置）
 ✔ approval_provenance           /proc 能看到其他进程
 ✔ operator_tty                  当前终端的属组不可写
@@ -431,7 +432,7 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
 
 现状（T10-6，[`cmd/doctor.rs`](../../../crates/andromeda-cli/src/cmd/doctor.rs)）：`doctor [--strict]` 已实现，检查项与判定按 F06 §3.1 的表，姿态部分按 T07 §4.10 拆成十项 `posture.*`（第十项 `posture.lisa_web` 随 T11-10；T07 报告它的码之前为 skip，姿态里没有 `degraded` 列表时它与 `posture.personal_data` 失败）
 （`daemon`、`api_version`、`identity`、`posture.boundary`、`posture.principal_separation`、`posture.sandbox`、`posture.egress`、`posture.limits`、`posture.resources`、`posture.personal_data`、`posture.harness`、`posture.lisa_web`、`posture.package_channel`、
-`sandbox`、`services`、`providers`、`generation`、`approvals`、`stopped`、`audit`、`disk`、`cli_path`、`approval_provenance`、`approval_no_new_privs`、`operator_tty`，各为 `pass`、`warn`、`fail`、`skip`）。与上文不同或补充之处（含 #245 评审后）：
+`sandbox`、`services`、`providers`、`generation`、`approvals`、`stopped`、`audit`、`disk`、`drift.adoption`、`cli_path`、`approval_provenance`、`approval_no_new_privs`、`operator_tty`，各为 `pass`、`warn`、`fail`、`skip`）。与上文不同或补充之处（含 #245 评审后）：
 - **人读输出**：首行是版本行（`Andromeda <版本> · andromedad <版本> · API v2 · 状态卷 schema <n> · profile <p>`），之后是 T07 §4.10 的 6 行姿态块（T07-11，#296），
   再之后每项一行（`✔`、`!`、`✘`、`-` 加名称与说明，名称按最长的对齐），最后一行是各状态的计数，即上面的示例；名称不翻译，说明随 `--lang`。
 - **姿态**（T07 §4.10）：没有边界（`none`、`unknown`）、主体分离降级、`sandbox_backend` 为 `none`、出网不受控（`none`）、个人数据对工具可见（`personal_data_unhidden`）、
@@ -460,6 +461,13 @@ Andromeda 0.2.0 · andromedad 0.2.0 · API v2 · 状态卷 schema 2 · profile c
   报告要带特权助手的沙箱事实与部署姿态，只有守护进程有。**`GET /v2/posture` 随启动第 7 步（T07-9/T07-10，#313）接入**；在那之前守护进程回 404，`--probe` 退出 7。
   测试 `probe_prints_the_operators_environment_report`、`probe_refuses_what_it_cannot_show`。
   `hardware probe` 成了隐藏的占位：打印“已由 `andromeda doctor --probe` 取代”，退出 2（`--json` 的错误码 `replaced`）；CLI 不再依赖 `andromeda-env`。
+- **`drift.adoption`**（发布项 37，T04 §4.6 的“收编的闸门”）：读 `GET /v2/health` 的 `drift.adoption_held`（扣住的码或 `null`）与 `adoption_held_since`。
+  `null` → `pass`；`verify_pending`（启动时正在验证生效的代际）在 10 分钟内 → `pass` 并给出开始时间，超过 10 分钟或开始时间读不出 → `warn`：
+  这是 T04 §4.6 的“一直扣住的情形”（等验证的那一代上面已有漂移代际，验证不会自己到来），说明出路：停掉 `andromedad`，
+  `sudo andromeda rescue rollback --to <G>`（G 是最近一条 `held` 为 `adoption` 的 `drift.reverted` 记录里的 `generation`，可用 `andromeda audit query --kind drift.reverted` 查）或 `--last-good`；
+  `current_unverified`（验证失败的代际在生效）→ `warn`，让人回滚或批准修正（`generation` 一项也会因它没有标记良好而告警）；不认识的码 → `warn` 并原样给出；
+  应答里没有这个字段（#455 之前的守护进程）→ `skip`。G 不在 health 里（那里只有码与时间），所以说明指向那条审计记录，不另发请求。
+  单元测试 `a_drift_adoption_hold_that_does_not_end_warns`（每一种码、阈值两侧、读不出的开始时间、没有字段），`tests/doctor.rs` 的健康系统里它为 `pass`。
 - **未实现**：`--footprint`（M2，F06 §3.10）。
 - 测试：`tests/doctor.rs`（真实二进制 + UNIX socket 上的模拟 `andromedad`：健康、今天的 `andromedad`、失败、姿态降级与撤回、401、其他主体、守护进程各处字符串的净化、离线），
   单元测试覆盖每项的判定（T07 §4.10 每一行失败条件各一例）。容器启动测试的 `DOCTOR` 随本项改为硬检查（T12 §6.2）。

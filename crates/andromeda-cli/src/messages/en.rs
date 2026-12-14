@@ -1599,6 +1599,26 @@ fn doctor(message: &DoctorMsg) -> String {
                                        audited can run"
             .to_owned(),
         DoctorMsg::Disk { free_bytes } => format!("{} free", super::bytes(*free_bytes)),
+        DoctorMsg::AdoptionNotHeld => "skill-text drift is not held from adoption".to_owned(),
+        DoctorMsg::AdoptionVerifying { since } => format!(
+            "drift adoption is held while the start verifies the generation in force (since \
+             {since})"
+        ),
+        DoctorMsg::AdoptionStuck { since } => format!(
+            "drift adoption has been held since {}, waiting for a start verification that will \
+             not come on its own (a drift generation sits on the one awaiting it): stop \
+             andromedad, then run sudo andromeda rescue rollback --to <G>, G being the \
+             generation of the latest drift.reverted record with held \"adoption\" (andromeda \
+             audit query --kind drift.reverted), or --last-good",
+            since.as_deref().unwrap_or("an unknown time")
+        ),
+        DoctorMsg::AdoptionFailedInForce => "drift adoption is held: a generation whose \
+                                             verification failed is in force (roll it back or \
+                                             approve a fix)"
+            .to_owned(),
+        DoctorMsg::AdoptionUnknown { code } => {
+            format!("drift adoption is held for a reason this CLI does not know: {code}")
+        }
         DoctorMsg::CliPath { path } => path.clone(),
         DoctorMsg::CliPathOther { path, expected } => {
             format!("{path}, not {expected}: check it is the installed version")
