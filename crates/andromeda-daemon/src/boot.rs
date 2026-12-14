@@ -2492,6 +2492,7 @@ impl Booted {
             applier: self.applier.clone(),
             audit: self.audit.clone(),
             changes: self.paths.changes_dir(),
+            parts: self.parts_cell.clone(),
         }
     }
 

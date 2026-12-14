@@ -28,7 +28,8 @@
 //!   pin can always be taken away). Mark-good is a person's review: it
 //!   clears the review flag and moves `good` forward only (never back).
 //!   It is refused (409 `generation_conflict`) while that generation's
-//!   activation is still settling (an activation journal names it as `to`:
+//!   activation is still settling (an activation journal names it as `to`,
+//!   or it is current while the start verifies it, which holds no journal:
 //!   `details.reason: "verification_pending"`) and when its verification
 //!   failed (`"verification_failed"`): a known-bad `good` would be what
 //!   `--last-good` and the start's fallback aim at, and marking the current
@@ -73,8 +74,9 @@ pub const DEFAULT_LIMIT: usize = 50;
 pub const MAX_LIMIT: usize = 1000;
 
 /// What the routes read, the applier a rollback goes through, the audit
-/// log a mark is recorded in, and where activation journals are
-/// (`kernel/changes`).
+/// log a mark is recorded in, where activation journals are
+/// (`kernel/changes`), and the kernel's parts cell (whether the start's
+/// verification runs).
 #[derive(Clone)]
 pub struct GenerationsState {
     pub store: GenerationStore,
@@ -82,6 +84,7 @@ pub struct GenerationsState {
     pub applier: ApplierSlot,
     pub audit: AuditLog,
     pub changes: std::path::PathBuf,
+    pub parts: crate::applier::PartsCell,
 }
 
 impl std::fmt::Debug for GenerationsState {
@@ -481,18 +484,27 @@ pub async fn mark_good(
     let (store, changes) = (s.store.clone(), s.changes.clone());
     let read = tokio::task::spawn_blocking(move || {
         let meta = store.meta(n)?;
+        let current = store.pointers()?.current == Some(n);
         let pending = verification_pending(&changes, n).map_err(|source| ApplyError::Io {
             path: changes.clone(),
             source,
         })?;
-        Ok::<_, ApplyError>((meta, pending))
+        Ok::<_, ApplyError>((meta, pending, current))
     })
     .await;
-    let (meta, pending) = match read {
+    let (meta, pending, current) = match read {
         Ok(Ok(read)) => read,
         Ok(Err(e)) => return mark_error(&e),
         Err(e) => return internal(&e),
     };
+    // The start's verification of the current generation holds no journal
+    // (#467): the kernel's flag says it runs.
+    if current && s.parts.start_verification_pending() {
+        return not_markable(
+            "verification_pending",
+            format!("generation {n} is being verified at the start: mark it once that is done"),
+        );
+    }
     if pending {
         return not_markable(
             "verification_pending",

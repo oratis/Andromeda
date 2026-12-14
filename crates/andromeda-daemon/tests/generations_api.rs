@@ -1233,6 +1233,62 @@ async fn mark_good_refuses_a_generation_still_verifying_or_known_bad() {
     k.booted.stop("test").await;
 }
 
+/// #467's window for mark-good: while the start verifies the current
+/// generation (no journal; the kernel's flag), marking it good is refused
+/// at once, 409 `generation_conflict` with `verification_pending`, nothing
+/// recorded. Another generation is not held up by it (here it waits only
+/// for the store's lock, which the test holds, then is marked).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn while_the_start_verifies_the_current_generation_it_is_not_marked_good() {
+    let mut k = kernel!();
+    k.serve_parts(true);
+    factory_update(&k, 2);
+    let store = k.store();
+    let lock = store.lock().unwrap();
+    let verifying = k
+        .booted
+        .verify_at_start()
+        .expect("an unverified factory update is verified at the start");
+    assert!(k.booted.parts_cell.start_verification_pending());
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), k.mark(2, "mark-good", ""))
+        .await
+        .expect("refused at once, not waiting for the store's lock");
+    assert_eq!(
+        (status, &body["error"], &body["details"]["reason"]),
+        (
+            409,
+            &json!("generation_conflict"),
+            &json!("verification_pending")
+        ),
+        "{body}"
+    );
+    assert_eq!(
+        records(&k.f, "generation.marked_good").len(),
+        0,
+        "nothing recorded"
+    );
+    // Generation 1 is not the one being verified: marked once the lock is
+    // free.
+    let router = k.router.clone();
+    let operator = k.operator();
+    let one = tokio::spawn(async move {
+        call(&router, operator, "POST", "/v2/generations/1/mark-good", "").await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(lock);
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), one)
+        .await
+        .expect("marked once the lock is free")
+        .unwrap();
+    assert_eq!(status, 200, "{body}");
+    tokio::time::timeout(Duration::from_secs(60), verifying)
+        .await
+        .expect("the start's verification ends")
+        .unwrap();
+    assert!(!k.booted.parts_cell.start_verification_pending());
+    k.booted.stop("test").await;
+}
+
 /// Audit first (T04 §4.12): a pin, an unpin or a mark-good the audit log
 /// refuses is not made. The answer is 503 `storage_unavailable`; the
 /// pointers and the generation's `meta.json` are as they were. Each
