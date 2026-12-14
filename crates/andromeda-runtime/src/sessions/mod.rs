@@ -35,6 +35,10 @@ pub use state::{
     SessionState, merge_taint, with_dropped,
 };
 pub use store::{
-    ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, RefLink, SessionCache, SessionDirs,
-    SessionStoreError, children_of, log_id, op, op_after_audit,
+    BrokenLogCode, BrokenSession, ClosedEntry, IndexEntry, LoadedSession, RecoveryReport, RefLink,
+    SessionCache, SessionDirs, SessionStoreError, SessionsVerifyReport, children_of, log_id, op,
+    op_after_audit, verify_session_logs,
 };
+pub use store::{KernelKeyError, SIGNING_KEY_FILE, kernel_keyring};
+#[cfg(feature = "fault-injection")]
+pub use store::{on_delete_closed_between, on_verify_between_passes};
