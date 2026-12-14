@@ -209,7 +209,9 @@ timeout_seconds = 10
 输入因此是被授权动作的一部分：判定、`action_mismatch` 的比对与审批都覆盖它。工作目录是工作区，环境是最小环境。以上例：`repo-digest --json '{"path":"/workspace/app"}'`。`selftest.argv` 原样运行，不带输入。
 - **至多 64 KiB**，gate 与 `andromeda mcp serve` 都在发出之前拒绝更大的输入（报错，不截断）：Linux 单个参数至多 128 KiB（`MAX_ARG_STRLEN`），动作的全部参数合计也至多 128 KiB，64 KiB 给 `entry.argv` 留出余地。
 - **不要指望输入里有秘密**：参数对同一账户的其他进程可见（`/proc/<pid>/cmdline`），密钥不该经输入传递。
-- **v0.2.0 不提供需要密钥的工具**（`requires.secrets` 非空）：`mcp serve` 不列出，gate 拒绝调用（#392 评审：出厂的 `programs = "any"` 本会覆盖它，运行时却拿不到密钥）。
+- **运行环境**：工具运行时的 HOME 是空的、只读的（每次运行新建，运行结束即删，T06 §4.12.11）：临时文件写在 `$TMPDIR` 下。`$TMPDIR` 与账户里的其他代码共享，所以工具不得从那里加载代码或配置。`XDG_CACHE_HOME`、`XDG_CONFIG_HOME` 不设。
+  另设 `PYTHONNOUSERSITE=1`，不传 `PYTHONPATH`、`NODE_PATH`、`NODE_OPTIONS`、`PERL5LIB`、`RUBYLIB`、`LD_PRELOAD`、`LD_LIBRARY_PATH`、`BASH_ENV`、`ENV`（[`TOOL_RUN_UNSET`](../../../crates/andromeda-executor/src/service.rs)）。
+  工具的自检在同样的环境里运行，需要可写 HOME 的工具在工具变更时就自检失败。可写的每次运行 HOME 随 T06-18。
 - **名字**：至多 48 个字符（调用名 `mcp__andromeda__<name>` 是至多 64 个字符的 `ItemName`）；Warden 必须把名字读作普通的 `write`，含 `withdraw`、`delete`、`send` 这类词的名字 LISA 不会让它不经询问运行，`mcp serve` 不列出。
 
 **按程序路径查工具**（T06 的出网快照用，T06 §4.9.3；协调方并入 Track B 的出网接线，2026-12-13）：

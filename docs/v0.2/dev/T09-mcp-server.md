@@ -427,7 +427,7 @@ limits: {wall_seconds: timeout_seconds, cpu_seconds: null, memory_bytes: null, m
   不再当作别的服务器的调用；没有这个工具才照旧是 `ExternalCall{mcp.andromeda, …}`。污点按清单的 `taint_output`（没有就不打）；读不出清单或不是代际工具时照旧按 `unknown` 打（T11 §4.10）。
 - **列出**：`mcp serve` 启动时读一次，排在 §4.5.1 的工具之后，`readOnlyHint: false`；跳过的条目各记一行 stderr（#392 评审后）：
   - 名字超过 48 个字符（调用名要是至多 64 个字符的 `ItemName`）；
-  - 清单的 `requires.secrets` 非空：v0.2.0 不给工具密钥，gate 也拒绝调用；
+  - 要密钥的工具在 v0.2.0 不提供，见 T02 §4.5；
   - Warden 不把名字读作普通的 `write`（gate 的 `warden::category`，如 `withdraw_cache` 是 `purchase`）：LISA 不会让它不经询问运行；
   - `harness` 链接不存在或悬空、`tools` 读不出：各记一行，不当作“没有工具”（ADR 0007）。只读链接指向的代际，更新的 `harness.d/<N>` 里的工具不列出。
   条目的样子由 `golden/harness-tool-listed.json` 锁定。
