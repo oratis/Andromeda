@@ -266,7 +266,8 @@ pub fn valid_line(line: &[u8]) -> bool {
 /// take (another field first, a missing, repeated or unknown `type`, any
 /// error at all) is decided by the derived `Deserialize`, so the two
 /// accept and reject exactly the same lines, with the same errors for
-/// every line the direct read does not take (`tests/record_parse.rs`).
+/// every line the direct read does not take (`tests/sessions.rs`,
+/// `the_direct_line_parse_is_the_derived_one`).
 ///
 /// # Errors
 /// The derived `Deserialize`'s error.

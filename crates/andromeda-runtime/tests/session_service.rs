@@ -7562,6 +7562,12 @@ impl<'a> Held<'a> {
         svc.hold_whole_log_reads(true);
         Self(svc)
     }
+
+    /// Only the whole-log reads of `id`.
+    fn of(svc: &'a andromeda_runtime::sessions::SessionService, id: SessionId) -> Self {
+        svc.hold_whole_log_reads_of(id);
+        Self(svc)
+    }
 }
 
 impl Drop for Held<'_> {
@@ -7654,5 +7660,198 @@ async fn a_whole_log_read_does_not_hold_up_an_index_lookup() {
     assert_eq!(k.svc.index_reads_at_once(), 1);
     drop(held);
     reading.await.unwrap().unwrap();
+    k.stop().await;
+}
+
+/// #441 review: every whole-log read of a closed log takes the
+/// [`COLD_READS`] permit on the blocking pool, also the two that bypassed
+/// it: the harness's ownership check (`harness_owns`, which `GET
+/// /v2/audit?session=` and the harness's `/v2/approvals` listing ask) and
+/// each closed ancestor a taint walks past. A late taint of a closed
+/// grandchild is held at its closed root's read, inside the walk: that
+/// read holds the permit, so ownership checks of closed sessions asked
+/// meanwhile wait (one whole-log read in flight, never two; an open
+/// session's is answered from memory), and once it goes every answer is
+/// the one it was: the harness owns its own closed session, not the
+/// kernel's, nor one that does not exist or is corrupt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ownership_and_taint_walk_reads_wait_for_the_cold_read_permit() {
+    use andromeda_runtime::sessions::COLD_READS;
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let root = k.create(SessionOrigin::Interactive).await.unwrap();
+    let child = k.create(sub(root)).await.unwrap();
+    let grandchild = k.create(sub(child)).await.unwrap();
+    let mine = k.create(SessionOrigin::Interactive).await.unwrap();
+    let theirs = k
+        .create_by(Principal::Kernel, SessionOrigin::Interactive)
+        .await
+        .unwrap();
+    let open = k.create(SessionOrigin::Interactive).await.unwrap();
+    // Closing the root closes its subagents.
+    for id in [root, mine, theirs] {
+        k.svc
+            .close(Principal::Operator, id, None, now())
+            .await
+            .unwrap();
+    }
+    assert_eq!(k.svc.open_sessions(), BTreeSet::from([open]));
+    let held = Held::of(&k.svc, root);
+    let svc = k.svc.clone();
+    let tainting = tokio::spawn(async move {
+        svc.taint(
+            Principal::Harness,
+            grandchild,
+            vec![web_taint("https://a.test/")],
+            now(),
+        )
+        .await
+    });
+    // Its own log and its parent's are read; its root's waits.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(k.svc.cold_reads_now(), 1, "the walk holds the permit");
+    assert!(!tainting.is_finished(), "the walk waits at its closed root");
+    let asking: Vec<_> = [mine, theirs, mine, theirs]
+        .into_iter()
+        .map(|id| {
+            let svc = k.svc.clone();
+            tokio::spawn(async move { (id, svc.harness_owns(id).await) })
+        })
+        .collect();
+    let from_memory = tokio::time::timeout(Duration::from_secs(5), k.svc.harness_owns(open))
+        .await
+        .expect("an open session's owner needs no read");
+    assert!(from_memory);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        k.svc.cold_reads_now(),
+        1,
+        "the ownership checks wait for the permit"
+    );
+    assert!(asking.iter().all(|a| !a.is_finished()));
+    assert!(!tainting.is_finished());
+    drop(held);
+    let ack = tainting.await.unwrap().unwrap();
+    assert!(ack.tainted);
+    assert_eq!(ack.propagated_to, NONE, "every ancestor is closed");
+    for a in asking {
+        let (id, owns) = a.await.unwrap();
+        assert_eq!(owns, id == mine, "{id}");
+    }
+    assert_eq!(k.view(grandchild).await.taint.sources.len(), 1);
+    // A corrupt closed session (its creator unknown), and none at all.
+    let corrupt = SessionId::new();
+    let dir = vol.paths.closed_sessions().join(corrupt.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("events.corrupt.jsonl"), b"x\n").unwrap();
+    for other in [corrupt, SessionId::new()] {
+        assert!(!k.svc.harness_owns(other).await, "{other}");
+    }
+    assert_eq!(k.svc.cold_reads_at_once(), COLD_READS);
+    k.stop().await;
+}
+
+/// #441 review: the harness's `GET /v2/audit?session=` checks a closed
+/// session's owner off the async thread. On this one-thread runtime the
+/// check's read waits on the blocking pool, holding the [`COLD_READS`]
+/// permit, while the runtime's thread stays free (the timeout fires);
+/// once it goes the harness gets its session's audit, as before, and
+/// someone else's closed session is the same 403.
+#[tokio::test]
+async fn the_harness_audit_scope_reads_a_closed_log_off_the_async_thread() {
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let mine = k.create(SessionOrigin::Interactive).await.unwrap();
+    let theirs = k
+        .create_by(Principal::Kernel, SessionOrigin::Interactive)
+        .await
+        .unwrap();
+    for id in [mine, theirs] {
+        k.svc
+            .close(Principal::Operator, id, None, now())
+            .await
+            .unwrap();
+    }
+    let query = format!("session={mine}");
+    let held = Held::on(&k.svc);
+    let mut asking = Box::pin(audit_get(&k, Principal::Harness, &query));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut asking)
+            .await
+            .is_err(),
+        "the check waits for its read, and this thread is free meanwhile"
+    );
+    assert_eq!(
+        k.svc.cold_reads_now(),
+        1,
+        "the read holds the permit on the blocking pool"
+    );
+    drop(held);
+    let own = asking.await.unwrap();
+    let records = own["records"].as_array().unwrap();
+    assert!(!records.is_empty(), "{own}");
+    assert!(records.iter().all(|r| r["session"] == json!(mine)));
+    assert_eq!(
+        audit_get(&k, Principal::Harness, &format!("session={theirs}"))
+            .await
+            .unwrap_err(),
+        (403, "forbidden".into())
+    );
+    k.stop().await;
+}
+
+/// #441 review: a call asked, and past the window when it is approved and
+/// decided again, is shown once by `GET ?calls=200` (`find_newest`), at the
+/// newest place with its new decision, as a window that kept every call
+/// would show it; the newest 20 are the window's own, open and closed.
+#[tokio::test]
+async fn get_past_the_window_shows_a_call_decided_again_once() {
+    use andromeda_runtime::sessions::{FullView, RECENT_CALLS};
+    let vol = Volume::new();
+    let k = vol.run(Issuer::new(7), SessionConfig::default()).await;
+    let id = k.create(SessionOrigin::Interactive).await.unwrap();
+    let call = CallId::new();
+    let req = request(call, json!([network("a.example.com")]));
+    let asked = k
+        .svc
+        .authorize(Principal::Harness, id, req.clone(), now())
+        .await
+        .unwrap();
+    assert_eq!(asked.effect, Effect::Ask, "{:?}", asked.reasons);
+    fill(&k, id, RECENT_CALLS + 8).await;
+    let state = k.svc.state_in_memory(id).await.unwrap();
+    assert!(state.recent.get(call).is_none(), "past the window");
+    k.approvals
+        .decide(asked.approval.unwrap(), ApprovalStatus::Approved);
+    let allowed = k
+        .svc
+        .authorize(Principal::Harness, id, req, now())
+        .await
+        .unwrap();
+    assert_eq!(allowed.effect, Effect::Allow, "{:?}", allowed.reasons);
+    fill(&k, id, 2).await;
+    let check = |all: &FullView, window: &FullView| {
+        let shown: Vec<_> = all.recent_calls.iter().filter(|c| c.call == call).collect();
+        assert_eq!(shown.len(), 1, "once");
+        assert_eq!(all.recent_calls[2].call, call, "behind the two newer calls");
+        assert_eq!(
+            (shown[0].effect, shown[0].audit_seq, shown[0].approval),
+            (Effect::Allow, allowed.audit_seq, allowed.approval)
+        );
+        assert_eq!(all.recent_calls.len(), 1 + RECENT_CALLS + 8 + 2);
+        assert_eq!(all.recent_calls[..20], window.recent_calls[..]);
+    };
+    check(
+        &full(&k.svc.get(Principal::Operator, id, 200).await.unwrap()),
+        &k.view(id).await,
+    );
+    k.svc
+        .close(Principal::Harness, id, None, now())
+        .await
+        .unwrap();
+    check(
+        &full(&k.svc.get(Principal::Operator, id, 200).await.unwrap()),
+        &k.view(id).await,
+    );
     k.stop().await;
 }

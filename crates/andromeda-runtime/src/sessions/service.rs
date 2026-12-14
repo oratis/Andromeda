@@ -673,8 +673,7 @@ struct Inner {
     ports: Ports,
     cfg: SessionConfig,
     open: StdMutex<Open>,
-    /// [`COLD_READS`] permits: the cold path's whole-log reads, one at a
-    /// time.
+    /// [`COLD_READS`] permits: whole-log reads, one at a time.
     cold_reads: Arc<tokio::sync::Semaphore>,
     /// [`INDEX_READS`] permits: lookups through a call index.
     index_reads: Arc<tokio::sync::Semaphore>,
@@ -691,20 +690,47 @@ struct Inner {
         std::sync::atomic::AtomicUsize,
         std::sync::atomic::AtomicUsize,
     ),
-    /// Test hook (`fault-injection`): while set, a whole-log read waits,
-    /// holding its permit, before it reads.
+    /// Test hook (`fault-injection`): the whole-log reads that wait,
+    /// holding their permit, before they read.
     #[cfg(feature = "fault-injection")]
-    cold_hold: (StdMutex<bool>, std::sync::Condvar),
+    cold_hold: (StdMutex<Hold>, std::sync::Condvar),
 }
 
-/// The cold path's whole-log reads in flight at once, across all
-/// sessions: `find_newest` (`GET ?calls=` past the window), `find_call`
-/// (a closed session) and `find_call_building` (the call index's
-/// fallback). Each holds about 1 MiB while it verifies and folds a log
-/// (the 256-grant envelope parsed, the fold's state), and the allocator
-/// keeps the most ever held; one at a time bounds that to one read's
-/// worth however many sessions need the cold path together (T03 §4.12,
-/// #398 review). A read waits for the one before it.
+/// Test hook (`fault-injection`): which whole-log reads wait before they
+/// read ([`SessionService::hold_whole_log_reads`]).
+#[cfg(feature = "fault-injection")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Hold {
+    #[default]
+    Off,
+    All,
+    Of(SessionId),
+}
+
+#[cfg(feature = "fault-injection")]
+impl Hold {
+    fn stops(self, id: SessionId) -> bool {
+        match self {
+            Self::Off => false,
+            Self::All => true,
+            Self::Of(held) => held == id,
+        }
+    }
+}
+
+/// Whole-log reads in flight at once, across all sessions: the cold
+/// path's `find_newest` (`GET ?calls=` past the window), `find_call` (a
+/// closed session) and `find_call_building` (the call index's fallback),
+/// and every fold of a closed log (`load_closed`: reading a closed
+/// session, the harness's ownership check for `GET /v2/audit` and
+/// `/v2/approvals`, and each closed ancestor a taint walks past, #441
+/// review). Each one's working set is small since #406's review (it keeps
+/// only what its answer needs; M0 measured +0.13–0.16 MiB above the bound
+/// for each whole-log stage, run 49153708857), but the allocator keeps
+/// the most ever held, and unbounded N reads at once would keep N; one at
+/// a time bounds that to one read's worth however many requests need a
+/// whole log together (T03 §4.12, #398 review). The permit is fair: a
+/// read waits for those queued before it.
 pub const COLD_READS: usize = 1;
 
 /// Lookups through a call index in flight at once (T03 §4.4.6): one or two
@@ -2016,18 +2042,23 @@ impl SessionService {
     /// Whether the harness may read `id`'s audit (T03 §4.4.4): a session
     /// it created, open, or closed and readable. Anything else is `false`
     /// (someone else's, none, corrupt, unreadable), one answer for all, so
-    /// the caller never learns that a session exists.
-    #[must_use]
-    pub fn harness_owns(&self, id: SessionId) -> bool {
+    /// the caller never learns that a session exists. An open session is
+    /// answered from memory; any other is looked for in `closed/`, whose
+    /// log is verified from genesis and folded: a whole-log read, so on the
+    /// blocking pool under [`COLD_READS`], never on the caller's thread
+    /// and never beside another whole-log read (#441 review).
+    pub async fn harness_owns(&self, id: SessionId) -> bool {
         if let Some((_, index)) = self.slot(id) {
             return index.created_by == Principal::Harness;
         }
-        !self.inner.dirs.is_corrupt(id)
-            && self
-                .inner
-                .dirs
-                .load_closed(id)
-                .is_ok_and(|state| state.created_by == Principal::Harness)
+        self.read_log(id, ColdRead::WholeLog, move |d| {
+            Ok(!d.is_corrupt(id)
+                && d.load_closed(id)
+                    .is_ok_and(|state| state.created_by == Principal::Harness))
+        })
+        .await
+        // The permits are never closed: only a runtime shutting down.
+        .unwrap_or(false)
     }
 
     /// `GET /v2/sessions/{id}?calls=<n>`: the harness sees the sessions it
@@ -2586,13 +2617,21 @@ impl SessionService {
                 // An I/O error is a 503 and nothing is recorded, the
                 // session's own taint neither (one transaction): the harness
                 // retries. A corrupt or deleted ancestor ends the chain, its
-                // parent is unknown.
-                at = match self.inner.dirs.load_closed(ancestor) {
-                    Ok(state) => {
-                        if let Some(r) = web_ref(&state) {
-                            closed_root = closed_root.or(Some((r.to_owned(), ancestor)));
+                // parent is unknown. Its log is folded whole: on the
+                // blocking pool under `COLD_READS`, keeping only its Web
+                // reference and parent (#441 review).
+                at = match self
+                    .read_log(ancestor, ColdRead::WholeLog, move |d| {
+                        d.load_closed(ancestor)
+                            .map(|state| (web_ref(&state).map(str::to_owned), state.parent))
+                    })
+                    .await
+                {
+                    Ok((web, parent)) => {
+                        if let Some(r) = web {
+                            closed_root = closed_root.or(Some((r, ancestor)));
                         }
-                        state.parent
+                        parent
                     }
                     Err(SessionStoreError::Corrupt { .. } | SessionStoreError::NotFound(_)) => {
                         tracing::warn!(
@@ -3128,14 +3167,16 @@ impl SessionService {
         }
     }
 
-    /// The cold path's reads: on the blocking pool, so they hold no runtime
-    /// worker, and under their permit ([`COLD_READS`] for a whole-log read,
-    /// about 0.3 s at 20 000 calls; [`INDEX_READS`] for an index lookup), so
-    /// their memory is bounded. The permit belongs to the blocking read,
-    /// not to this future: a caller that is cancelled (its future dropped)
-    /// leaves the read running and the permit held until it ends (#406
-    /// review). The caller still holds the session's lock, so that
-    /// session's other requests wait (T03 §4.7.2).
+    /// A log read: on the blocking pool, so it holds no runtime worker, and
+    /// under its permit ([`COLD_READS`] for a whole-log read, 0.29 / 0.34 s
+    /// at 20 000 calls on M0, a closed session's lookup two of them in
+    /// 0.46 / 0.37 s; [`INDEX_READS`] for an index lookup), so the memory
+    /// reads hold is bounded. The permit belongs to the blocking
+    /// read, not to this future: a caller that is cancelled (its future
+    /// dropped) leaves the read running and the permit held until it ends
+    /// (#406 review). The cold path's callers still hold the session's lock
+    /// (or its closed-log lock), so that session's other requests wait
+    /// (T03 §4.7.2).
     async fn read_log<T: Send + 'static>(
         &self,
         id: SessionId,
@@ -3164,7 +3205,7 @@ impl SessionService {
             if kind == ColdRead::WholeLog {
                 let (held, released) = &inner.cold_hold;
                 let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
-                while *held {
+                while held.stops(id) {
                     held = released.wait(held).unwrap_or_else(PoisonError::into_inner);
                 }
             }
@@ -4893,8 +4934,21 @@ impl SessionService {
     /// waits before it reads, holding its permit; off lets them go.
     #[cfg(feature = "fault-injection")]
     pub fn hold_whole_log_reads(&self, on: bool) {
+        self.hold(if on { Hold::All } else { Hold::Off });
+    }
+
+    /// Test hook (`fault-injection`): from now on only the whole-log reads
+    /// of `id` wait before they read, holding their permit, until
+    /// `hold_whole_log_reads(false)`.
+    #[cfg(feature = "fault-injection")]
+    pub fn hold_whole_log_reads_of(&self, id: SessionId) {
+        self.hold(Hold::Of(id));
+    }
+
+    #[cfg(feature = "fault-injection")]
+    fn hold(&self, which: Hold) {
         let (held, released) = &self.inner.cold_hold;
-        *held.lock().unwrap_or_else(PoisonError::into_inner) = on;
+        *held.lock().unwrap_or_else(PoisonError::into_inner) = which;
         released.notify_all();
     }
 

@@ -733,17 +733,26 @@ pub enum SessionError {
   `GET ?calls=n` 在 n 大于窗口且已有调用挤出时，从日志按窗口为 n 折叠一遍取最新的 n 条（`SessionDirs::find_newest`，同样在会话锁内读，验链失败同样搁置），与窗口不限长时内存里的相同；默认的 20 条走内存。
   **它的代价（#398 评审）**：`?calls=33..200` 每次都验链并折叠整条日志，2 万次调用时约 0.3 s（与上面一次冷路径查找相同），期间持有该会话的锁，同一会话的其他请求（authorize、结果、执行器查询）等它；
   别的会话的按 ID 查找不受影响：冷路径的读在阻塞线程池里跑（`SessionService::read_log`），不占运行时的工作线程；经调用索引的查找另有自己的许可（`INDEX_READS`，见下），不在它后面排队；
-  别的会话的整条读（`?calls=` 超出窗口、关闭的会话、索引的回退）与它共用 `COLD_READS`，要等它读完，所以一个反复 `GET ?calls=200` 的调用方会让它们每次多等至多 0.3 s。没有挪到锁外：那要在锁内取写者给出的链头、
+  别的会话的整条读（`?calls=` 超出窗口、关闭的会话、索引的回退、harness 的归属检查、污点经过的已关闭祖先）与它共用 `COLD_READS`，要等它读完。许可先来先得：一个反复 `GET ?calls=200` 的调用方每次让排在它后面的那次读多等一次整条读，
+  2 万次调用时约 0.3 s（M0 整条扫描的查找 0.29 / 0.34 s，amd64 / arm64，§4.12）；关闭的会话的一次查找是两次整条读（`load_closed` 折叠，再 `find_call`），各取一次许可，M0 合计 0.46 / 0.37 s；
+  N 次整条读同时排队时，最后一次要等前面的 N−1 次。没有挪到锁外：那要在锁内取写者给出的链头、
   在锁外只验到那个链头为止（`chain::verify` 现在验到文件末尾，锁外有新的追加就会对不上而误判为损坏），验出损坏时再取锁、确认会话还是那个状态之后搁置；
   误判会把一个好好的会话当作损坏关掉，所以这一步留给冷路径的修法一并做（§4.11 的现状，发布项 18）。#406 的索引让按 ID 查找变便宜，取最新 n 条仍要折叠，所以这笔代价两种情况下都在。
   **两个许可，各自同一时刻至多一次（#398、#406 评审）**：冷路径的读跨会话排队，信号量的许可读完才放。
-  - **整条读**（`COLD_READS = 1`）：`find_newest`（`?calls=` 超出窗口）、`find_call`（关闭的会话）、`find_call_building`（调用索引的回退：没有索引或附属文件不符，它同样经共享的链头检查，日志必须结束于会话的 `seq`）。
-    每次读约占 1 MiB，分配器留住用过的最高点，不设上限时 N 个会话同时走冷路径就留住 N 份（§4.12）；代价是一次整条读要等别的会话的那次读完（2 万次调用时每次约 0.3 s）。
+  - **整条读**（`COLD_READS = 1`）：`find_newest`（`?calls=` 超出窗口）、`find_call`（关闭的会话）、`find_call_building`（调用索引的回退：没有索引或附属文件不符，它同样经共享的链头检查，日志必须结束于会话的 `seq`），
+    以及关闭的日志的每次整条折叠（`load_closed`，见下面“整条读只留答案要的东西”一条的末尾）。
+    每次读的工作集在 #406 评审后续之后很小（只留答案要的，见下）：M0 上整条读的各阶段在 64 个会话到上限之上各自只再加 +0.13–0.16 MiB（[run 49153708857](https://github.com/oratis/Andromeda/actions/runs/49153708857)，§4.12；此前一次约 1 MiB）；
+    分配器留住用过的最高点，不设上限时 N 次同时进行的整条读就留住 N 份（§4.12）；代价是一次整条读要等排在它前面的读完（见上一段）。
   - **经调用索引的查找**（`INDEX_READS = 1`，发布项 18，§4.4.6）：只读一两个块与尾部，几毫秒（M0 4.6–4.8 / 3.7 ms），工作集小；有自己的许可，所以一次整条读（例如反复的 `?calls=200`）不会让别的会话的按 ID 查找等它。
   - 内存的上限因此是一次整条读加一次索引查找，两者的工作集都小（下一条）；§4.12 的基准有一次整条读的阶段。
   - **整条读只留答案要的东西**（#406 评审后续）：`find_call` 与 `find_call_building`（索引的回退）不再折叠会话状态（信封就有 256 条授权），只跟着生效的信封（ID、代际、姿态摘要，来自 `opened` 与每条 `resigned`）与那一个调用，
     与经索引的查找一样；`find_newest` 只留最新的 n 个调用，且每个只留 `GET` 显示的字段（`RecentCallView`），重新判定的调用像窗口那样移到最后。验链与链头检查不变；
-    不以 `opened` 开头、或有第二条 `opened` 的日志在这里照样是损坏（测试 `whole_log_lookups_still_refuse_a_log_that_is_no_session`）。关闭的会话的整条折叠（`load_closed`）也走 `read_log`，在阻塞线程池上持一个 `COLD_READS` 许可。
+    不以 `opened` 开头、或有第二条 `opened` 的日志在这里照样是损坏（测试 `whole_log_lookups_still_refuse_a_log_that_is_no_session`）。
+    折叠的其余拒绝（例如 `closed` 之后只许 `tainted` 与 `outcome`、重签的信封属于别的会话）这三个读不再检查，靠启动恢复：打开的日志在启动时已从创世起验链并从头整条折叠过（§4.9.1），关闭的会话在查找之前先经 `load_closed` 整条折叠。
+    关闭的日志的每次整条折叠（`load_closed`）都走 `read_log`，在阻塞线程池上持一个 `COLD_READS` 许可：读关闭的会话（`read_closed`）；harness 的归属检查（`harness_owns`，`GET /v2/audit?session=` 与 harness 的 `/v2/approvals` 列表经它，
+    异步，不在运行时的工作线程上读，列表里每个会话每次请求只查一次，一个接一个）；污点向上传播时经过的已关闭祖先（只留它的 Web 引用与父会话）。
+    后两者此前绕过许可（前者还同步地在审计接口的工作线程上读），N 个并行请求点名同一个 2 万条的关闭会话就是 N 次同时的整条折叠（#441 评审）；
+    测试 `ownership_and_taint_walk_reads_wait_for_the_cold_read_permit`、`the_harness_audit_scope_reads_a_closed_log_off_the_async_thread`、`a_harness_listing_reads_closed_logs_under_the_cold_read_permit`（`andromeda-daemon`）。
   - **按行读而不建 JSON 树**：链的检查（`chain::classify`）原来把每一行读成一棵 `serde_json::Value`，只为知道它是不是一个 JSON 对象；会话的 `opened` 行就是整个 256 条授权的信封，
     每次验链（启动恢复、冷路径的每次整条读、`audit verify`、调用索引封口时的读回）都建这棵树，分配器留住它：本地测得这就是一个线程第一次整条读后留下的约 1.1 MiB（折叠与信封都不是，跳过信封不变）。
     现在用 `Shape` 读：与 `Value` 走同样的 `deserialize_any`（字符串按 `&str` 读，UTF-8 与转义照样检查；数字、深度与语法由同一个解析器），只留“是不是对象”一位；
@@ -1043,7 +1052,7 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
   因上限停下时，游标是考虑过的最小序号。所以即使这一页一条也没有匹配，也给出 `next`，接着翻就能翻到更旧的匹配，不会走进死胡同（#226 评审阻塞 1）。
 - **升序的页**：读到末尾时 `next` 给出读过的最后一条（匹配与否都算），带过滤条件的跟随者因此不会反复读同一批不匹配的记录（#226 评审阻塞 2）。
 - **新→旧的游标超过链尾**：`before_seq` 封顶到链尾 + 1，从链尾开始分页；不封顶时扫描窗口落在所有记录之上，整段被当作已扫过而悄悄跳过（#226 复审次要 1）。
-- **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`）。会话服务只有这一步要用：`query` 接受 `Option<&SessionService>`，
+- **范围**：harness 必须带 `session`，且该会话由 harness 创建并且可读（`SessionService::harness_owns`，异步：关闭的会话的日志在阻塞线程池上持 `COLD_READS` 读，§4.7.2）。会话服务只有这一步要用：`query` 接受 `Option<&SessionService>`，
   会话服务还没启动时 harness 得到 503 `storage_unavailable`，其余主体照常作答（`andromedad` 在第 10 步末尾建好会话服务后传入，见下面路由一段）。
   别人的、不存在的、损坏的、读不出的都是同一个 403，不透露会话是否存在（#226 评审次要 3：此前对损坏的会话不经归属检查就放行）；`data` 去掉 `uid`、`peer_pid`。
 - viewer 按 §4.4.4 的白名单（默认拒绝）脱敏。GET 这一半随本项落地，导出与其 CSV 仍随 T03-14。
@@ -1114,7 +1123,7 @@ T04 只传原始查询串与主体。`AuditParams::parse` 自己解析查询串�
 读取发现中段断裂时按打开会话的损坏处理（§4.3.4，载入时的 `set_aside`）：先同步写 `session.closed{reason:"corrupt", by:"kernel", cascade:[], detail}`，Web 会话的链接加一个指名该会话的 `unknown` 来源（`holder = false`，与启动恢复相同），
 再就地改名为 `events.corrupt.jsonl`、删检查点。此后它与启动时被搁置的日志一样：`GET` 返回 `Corrupt` 视图，authorize、关闭、迟到的污点与结果、执行器查询都按不存在处理，
 不再每次读取都答 503 `storage_unavailable`。读取在该会话的 closed 日志锁下进行，两个并发读取只搁置、只审计一次。实现为 `sessions/service.rs` 的 `read_closed`（`get`、关闭已关闭的会话、
-`deny_closed`、迟到的污点与结果、`authorized_execute`、启动时的划拨对账都经它读），`SessionDirs::set_aside_closed` 与 `closed_web_ref`；`harness_owns`（同步、只答是否）与向上传播污点时跳过的已关闭祖先照旧只读，
+`deny_closed`、迟到的污点与结果、`authorized_execute`、启动时的划拨对账都经它读），`SessionDirs::set_aside_closed` 与 `closed_web_ref`；`harness_owns`（只答是否）与向上传播污点时跳过的已关闭祖先照旧只读、不搁置（两者都在阻塞线程池上持 `COLD_READS` 读，§4.7.2，#441 评审），
 读不了即视为不属于 harness、或传播到此为止。测试：`tests/session_service.rs` 的 `a_closed_log_that_fails_its_chain_when_read_is_set_aside`，
 `other_reads_of_a_changed_closed_log_find_it_corrupt`（#364 评审：对已关闭会话的结果上报、执行器查询与启动时的划拨对账各自读到被改的日志时就地搁置，前两者按不存在作答，对账按整个划拨计入，而不是按被改的日志算出的用量），
 §6 P3 的卷级测试对关闭的日志断言每次读取都是 `Corrupt`。

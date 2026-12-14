@@ -1090,7 +1090,7 @@ impl ApprovalBroker {
   - **决定**按 F04 §4.2：请求体 ≤ 4 KiB、无未知字段、`digest` 为 64 位小写十六进制、`note` ≤ 500 字符；紧急停止中只能拒绝；经控制 socket 的 `operator` 过来源检查，不过返回 403 `agent_surface` 带证据并记警告；其余由 broker 查。
     `decided_by.listener` 记监听口。`Booted.origin_check` 默认是真实的检查，测试（请求不带 PID）替换它。
   - **撤销**：`POST …/cancel` 的请求体为 `{}` 或空，harness 只能撤自己会话的，operator、host 任意；原因记 `abandoned`（F04 §5.1）。
-  - **评审 #287 之后**：来源检查核对 PID 的启动时间、加登录 UID、查不清一律拒绝（F04 §6.2.2 现状）；harness 的归属每个会话每次请求只查一次，在阻塞线程上（`harness_owns` 读已关闭会话的日志）；列表、详情、撤销前先把过了时限的待定事项置为 `expired`（`maintain` 的定时器接上之前），详情的长轮询最多等到过期；`approval.cancelled` 记撤销者为主体，过期的事项不能撤销；broker 在写锁内自己再读紧急停止标志（`BrokerConfig::with_stop_flag`），等锁期间停止开始的批准也会被拒；各主体视图与列表外层有 golden（`tests/golden/approvals_api.json`）。
+  - **评审 #287 之后**：来源检查核对 PID 的启动时间、加登录 UID、查不清一律拒绝（F04 §6.2.2 现状）；harness 的归属每个会话每次请求只查一次，一个接一个（`harness_owns` 是异步的：已关闭会话的日志在阻塞线程池上持会话服务的 `COLD_READS` 读，T03 §4.7.2，#441 评审）；列表、详情、撤销前先把过了时限的待定事项置为 `expired`（`maintain` 的定时器接上之前），详情的长轮询最多等到过期；`approval.cancelled` 记撤销者为主体，过期的事项不能撤销；broker 在写锁内自己再读紧急停止标志（`BrokerConfig::with_stop_flag`），等锁期间停止开始的批准也会被拒；各主体视图与列表外层有 golden（`tests/golden/approvals_api.json`）。
   - **#305 之后**：来源检查第 2 条不再认固定的 `/andromeda`，改按助手握手报告的 cgroup 基（`OriginFacts.cgroup_base`，严格在其下、不是 `<base>/supervisor`，逐级比较分量）；握手接入启动第 7 步之前为空，这一条跳过；第 7 步接入时只在 `cgroup.delegated` 为真时填它（§4.3 第 7 步，#287 评审后写明）。
     **#287 再评审后接上**：`ApprovalsState.cgroup_base` 在每次决定时读第 7 步链接（`Booted.helper`）当时那条连接的握手（`approvals_api::delegated_cgroup_base`：委派时为 `cgroup.base`，否则或没有助手时为空），
     不在启动时抄一份。测试：`tests/approval_origin.rs`（经 `boot` 与一个假助手：委派时决定被拿着这个基检查，未委派或没有助手时第 2 条没有证据）、

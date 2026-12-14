@@ -18,6 +18,8 @@ use axum::routing::{get, post};
 use chrono::Utc;
 use serde_json::{Value, json};
 
+mod support;
+
 #[derive(Default)]
 struct Audit {
     records: Mutex<Vec<AuditEntry>>,
@@ -128,9 +130,9 @@ impl Fixture {
         let calls = Arc::clone(&self.owns_calls);
         ApprovalsState {
             broker: self.broker.clone(),
-            owns: Arc::new(move |id| {
+            owns: Arc::new(move |id| -> PortFuture<'static, bool> {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                id == mine
+                Box::pin(std::future::ready(id == mine))
             }),
             stopped: Arc::clone(&self.stopped),
             agents: vec![951, 1000],
@@ -916,4 +918,82 @@ fn only_a_delegated_helpers_cgroup_base_is_evidence() {
     caps.cgroup.delegated = false;
     assert_eq!(delegated_cgroup_base(Some(&caps)), None);
     assert_eq!(delegated_cgroup_base(None), None);
+}
+
+/// #441 review: as `andromedad` routes it, the harness's listing asks the
+/// session service whether it owns each item's session
+/// (`SessionService::harness_owns`), which reads a closed session's whole
+/// log on the blocking pool under `COLD_READS`, never on an async thread
+/// and never beside another whole-log read. While whole-log reads are held
+/// two listings wait, with one read in flight between them; once they go
+/// each lists the item of the harness's own closed session (cancelled by
+/// its close, so `state=all`) and not the kernel's, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_harness_listing_reads_closed_logs_under_the_cold_read_permit() {
+    use andromeda_core::SessionOrigin;
+    use andromeda_runtime::sessions::{CreateSession, SessionService, SessionView};
+    /// Lets the held reads go when dropped, also when the test fails.
+    struct Held(SessionService);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.hold_whole_log_reads(false);
+        }
+    }
+    let Some(f) = support::Fixture::new() else {
+        return; // running as root: the kernel account can never be root
+    };
+    let kernel = f.boot().await.unwrap();
+    let svc = kernel.session_service.clone().unwrap();
+    let mut items = Vec::new();
+    for by in [Principal::Harness, Principal::Kernel] {
+        let created = svc
+            .create(
+                by,
+                CreateSession {
+                    origin: SessionOrigin::Interactive,
+                    requested_mode: None,
+                    client_ref: None,
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let SessionView::Full(view) = created.view else {
+            panic!("a new session is readable");
+        };
+        let Requested::Asked(item) = kernel
+            .approvals
+            .request(request(view.id, &["push"]), Utc::now())
+            .await
+            .unwrap()
+        else {
+            panic!("refused");
+        };
+        svc.close(Principal::Operator, view.id, None, Utc::now())
+            .await
+            .unwrap();
+        items.push(item.to_string());
+    }
+    let router = kernel.control_router();
+    let lisa = f.me + 1;
+    svc.hold_whole_log_reads(true);
+    let held = Held(svc.clone());
+    let listings: Vec<_> = (0..2)
+        .map(|_| {
+            let router = router.clone();
+            tokio::spawn(async move {
+                support::call(&router, lisa, "GET", "/v2/approvals?state=all", "").await
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(svc.cold_reads_now(), 1, "one read holds the permit");
+    assert!(listings.iter().all(|l| !l.is_finished()), "both wait");
+    drop(held);
+    for listing in listings {
+        let (status, body) = listing.await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(ids(&body), [items[0].clone()], "{body}");
+    }
+    assert_eq!(svc.cold_reads_at_once(), 1);
 }

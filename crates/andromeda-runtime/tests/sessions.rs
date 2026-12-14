@@ -1823,6 +1823,65 @@ async fn the_direct_line_parse_is_the_derived_one() {
     assert!(accepted > direct, "{accepted} {direct}");
 }
 
+/// #441 review: `find_newest` (`GET ?calls=n` past the window) shows a
+/// call decided again once, at the newest place, as a new entry: without
+/// the outcome its earlier decision had, with the one reported after it.
+/// Call 4 (reported) is decided again 45 calls later, after it left a
+/// window of 40; call 46 (reported) while still in it, and reported
+/// again. For each `n` the answer is what a fold whose window kept `n`
+/// shows (`keep_newest`, the read it replaced), and for `n` = 40 the order
+/// is spelled out.
+#[tokio::test]
+async fn find_newest_shows_a_call_decided_again_once_at_the_newest_place() {
+    use andromeda_runtime::sessions::RecentCallView;
+    let v = volume();
+    let w = writer(&v);
+    let mut records = vec![opened(SESSION, None, 1)];
+    let mut audit_seq = 1;
+    let mut next = || {
+        audit_seq += 1;
+        audit_seq
+    };
+    for n in 0..50 {
+        records.push(call(n, "allow", next()));
+        if n % 2 == 0 {
+            records.push(outcome(n, next()));
+        }
+    }
+    records.push(call(4, "allow", next()));
+    records.push(call(46, "allow", next()));
+    records.push(outcome(46, next()));
+    for n in 50..53 {
+        records.push(call(n, "allow", next()));
+    }
+    let seq = u64::try_from(records.len()).unwrap();
+    written(&v, &w, SESSION, records.clone()).await;
+    w.shutdown().unwrap();
+    let id: SessionId = SESSION.parse().unwrap();
+    for n in [RECENT_CALLS, 40, 200] {
+        let mut state = SessionState::first(&line(1, records[0].clone())).unwrap();
+        state.keep_newest(n);
+        for (rec, at) in records[1..].iter().zip(2..) {
+            state.apply(&line(at, rec.clone())).unwrap();
+        }
+        let folded: Vec<RecentCallView> = state.recent.newest(n).map(RecentCallView::of).collect();
+        assert_eq!(v.dirs.find_newest(id, n, seq).unwrap(), folded, "n = {n}");
+    }
+    let read = v.dirs.find_newest(id, 40, seq).unwrap();
+    let shown: Vec<(String, bool)> = read
+        .iter()
+        .map(|c| (c.call.to_string(), c.outcome.is_some()))
+        .collect();
+    let want: Vec<(String, bool)> = [52, 51, 50, 46, 4]
+        .into_iter()
+        .chain((14..50).rev().filter(|n| *n != 46))
+        // Reported: the even calls before 50, but call 4's report was
+        // for its earlier decision.
+        .map(|n| (call_id(n), n < 50 && n != 4 && n % 2 == 0))
+        .collect();
+    assert_eq!(shown, want);
+}
+
 /// #406 review follow-up: the whole-log lookups fold only what their answer
 /// needs (the envelope in force and the one call, or the newest calls),
 /// not the session's state; they still refuse a log that is no session: a
